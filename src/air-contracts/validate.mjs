@@ -73,26 +73,95 @@ import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_BYTES, INSTANCE_STRIDE_FLOATS, QUAD_A
 import { PLATFORM_METHODS } from './platform-contract.mjs';
 import { AUDIT_ENGINE_TAG, AUDIT_GLOBAL_NAME } from './diagnostics-contract.mjs';
 
+function safeGet(obj, key) {
+  try {
+    return { ok: true, value: obj[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function safeEntries(obj) {
+  try {
+    return { ok: true, entries: Object.entries(obj) };
+  } catch {
+    return { ok: false, entries: [] };
+  }
+}
+
+function safeValues(obj) {
+  try {
+    return { ok: true, values: Object.values(obj) };
+  } catch {
+    return { ok: false, values: [] };
+  }
+}
+
+function isObjectLike(v) {
+  return v !== null && (typeof v === 'object' || typeof v === 'function');
+}
+
+function safeHasOwn(obj, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return false;
+  }
+}
+
+function safeIsArray(v) {
+  try {
+    return Array.isArray(v);
+  } catch {
+    return false;
+  }
+}
+
+function safeIsFrozen(obj) {
+  try {
+    return Object.isFrozen(obj);
+  } catch {
+    return false;
+  }
+}
+
+function describeNonInteger(v) {
+  if (typeof v === 'number' || typeof v === 'string' || typeof v === 'bigint' || typeof v === 'boolean' || v === null || v === undefined) {
+    return String(v);
+  }
+  return typeof v === 'object' ? '[object]' : typeof v;
+}
+
 function checkUniqueValues(obj, label, errors) {
-  if (!obj || typeof obj !== 'object' || Object.isFrozen(obj) !== true) {
+  if (!isObjectLike(obj) || safeIsFrozen(obj) !== true) {
     errors.push(`${label} must be a frozen object`);
     return;
   }
-  const vals = Object.values(obj);
+  const got = safeValues(obj);
+  if (!got.ok) {
+    errors.push(`${label} values are not readable`);
+    return;
+  }
   const seen = new Set();
-  for (const v of vals) {
-    if (!Number.isInteger(v)) errors.push(`${label} has non-integer value ${String(v)}`);
-    if (seen.has(v)) errors.push(`${label} has duplicate value ${String(v)}`);
+  for (const v of got.values) {
+    if (!Number.isInteger(v)) errors.push(`${label} has non-integer value ${describeNonInteger(v)}`);
+    if (seen.has(v)) errors.push(`${label} has duplicate value ${describeNonInteger(v)}`);
     seen.add(v);
   }
 }
 
 function checkEnumFromZero(obj, label, errors) {
   checkUniqueValues(obj, label, errors);
-  const vals = Object.values(obj).sort((a, b) => a - b);
+  const got = safeValues(obj);
+  if (!got.ok) return;
+  const vals = [...got.values].sort((a, b) => {
+    const av = typeof a === 'number' && Number.isFinite(a) ? a : Number.POSITIVE_INFINITY;
+    const bv = typeof b === 'number' && Number.isFinite(b) ? b : Number.POSITIVE_INFINITY;
+    return av - bv;
+  });
   for (let i = 0; i < vals.length; i++) {
     if (vals[i] !== i) {
-      errors.push(`${label} values must be contiguous 0..${vals.length - 1}, got ${vals.join(',')}`);
+      errors.push(`${label} values must be contiguous 0..${vals.length - 1}, got ${vals.map(describeNonInteger).join(',')}`);
       break;
     }
   }
@@ -100,14 +169,18 @@ function checkEnumFromZero(obj, label, errors) {
 
 function checkBitmask(obj, label, errors) {
   checkUniqueValues(obj, label, errors);
+  const got = safeValues(obj);
+  if (!got.ok) return;
   let union = 0;
-  for (const v of Object.values(obj)) {
-    if (v <= 0 || (v & (v - 1)) !== 0) {
-      errors.push(`${label} bitmask value ${v} is not a single-bit power of two`);
+  for (const v of got.values) {
+    if (!Number.isInteger(v) || v <= 0 || (v & (v - 1)) !== 0) {
+      errors.push(`${label} bitmask value ${describeNonInteger(v)} is not a single-bit power of two`);
+      continue;
     }
     union |= v;
   }
-  for (const v of Object.values(obj)) {
+  for (const v of got.values) {
+    if (!Number.isInteger(v) || v <= 0) continue;
     if ((v & ~union) !== 0) errors.push(`${label} bitmask overflow`);
   }
 }
@@ -127,21 +200,62 @@ function checkBitmask(obj, label, errors) {
  * @returns {{ ok: boolean, errors: string[] }}
  */
 export function validateSideRecordContracts(overrides) {
-  const opts = overrides && typeof overrides === 'object' ? overrides : {};
-  const fields = opts.fields && typeof opts.fields === 'object' ? opts.fields : {};
-  const fieldLists = {
-    TEXT_STROKE_FIELDS: fields.TEXT_STROKE_FIELDS !== undefined ? fields.TEXT_STROKE_FIELDS : TEXT_STROKE_FIELDS,
-    TEXT_STROKE_COLOR_FIELDS: fields.TEXT_STROKE_COLOR_FIELDS !== undefined ? fields.TEXT_STROKE_COLOR_FIELDS : TEXT_STROKE_COLOR_FIELDS,
-    ANIMATION_FIELDS: fields.ANIMATION_FIELDS !== undefined ? fields.ANIMATION_FIELDS : ANIMATION_FIELDS,
-    TRANSITION_FIELDS: fields.TRANSITION_FIELDS !== undefined ? fields.TRANSITION_FIELDS : TRANSITION_FIELDS,
-    TRANSFORM_ORIGIN_FIELDS: fields.TRANSFORM_ORIGIN_FIELDS !== undefined ? fields.TRANSFORM_ORIGIN_FIELDS : TRANSFORM_ORIGIN_FIELDS,
-    GRID_STYLE_FIELDS: fields.GRID_STYLE_FIELDS !== undefined ? fields.GRID_STYLE_FIELDS : GRID_STYLE_FIELDS,
+  const errors = [];
+  let opts = {};
+  if (overrides !== undefined && overrides !== null) {
+    if (!isObjectLike(overrides)) {
+      errors.push('overrides must be an object when provided');
+    } else {
+      opts = overrides;
+    }
+  }
+  const optFields = isObjectLike(opts) ? safeGet(opts, 'fields') : { ok: true, value: undefined };
+  const fieldsMalformed = optFields.ok && optFields.value !== undefined && !isObjectLike(optFields.value);
+  const fieldsRaw = optFields.ok && isObjectLike(optFields.value) ? optFields.value : {};
+  if (!optFields.ok) errors.push('overrides.fields is not readable');
+  else if (fieldsMalformed) errors.push('overrides.fields is not readable');
+  const fieldListNames = [
+    'TEXT_STROKE_FIELDS',
+    'TEXT_STROKE_COLOR_FIELDS',
+    'ANIMATION_FIELDS',
+    'TRANSITION_FIELDS',
+    'TRANSFORM_ORIGIN_FIELDS',
+    'GRID_STYLE_FIELDS',
+  ];
+  const fieldDefaults = {
+    TEXT_STROKE_FIELDS,
+    TEXT_STROKE_COLOR_FIELDS,
+    ANIMATION_FIELDS,
+    TRANSITION_FIELDS,
+    TRANSFORM_ORIGIN_FIELDS,
+    GRID_STYLE_FIELDS,
   };
-  const boxExtrasFields = opts.boxExtrasFields !== undefined ? opts.boxExtrasFields : BOX_EXTRAS_FIELDS;
-  const transformOriginSlot = opts.transformOriginSlot !== undefined ? opts.transformOriginSlot : TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD;
-  const trackKindNames = opts.trackKindNames !== undefined ? opts.trackKindNames : GRID_TRACK_KIND_NAMES;
-  const injected = opts.validators && typeof opts.validators === 'object' ? opts.validators : {};
-  const validators = {
+  const fieldLists = {};
+  const fieldListUnreadable = new Set();
+  for (const name of fieldListNames) {
+    const got = isObjectLike(fieldsRaw) ? safeGet(fieldsRaw, name) : { ok: true, value: undefined };
+    if (!got.ok) {
+      fieldLists[name] = undefined;
+      fieldListUnreadable.add(name);
+      errors.push(`${name} is not readable`);
+    } else {
+      fieldLists[name] = got.value !== undefined ? got.value : fieldDefaults[name];
+    }
+  }
+  const boxGot = safeGet(opts, 'boxExtrasFields');
+  const boxExtrasFields = boxGot.ok && boxGot.value !== undefined ? boxGot.value : BOX_EXTRAS_FIELDS;
+  if (!boxGot.ok) errors.push('overrides.boxExtrasFields is not readable');
+  const tosGot = safeGet(opts, 'transformOriginSlot');
+  const transformOriginSlot = tosGot.ok && tosGot.value !== undefined ? tosGot.value : TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD;
+  if (!tosGot.ok) errors.push('overrides.transformOriginSlot is not readable');
+  const trackGot = safeGet(opts, 'trackKindNames');
+  const trackKindNames = trackGot.ok && trackGot.value !== undefined ? trackGot.value : GRID_TRACK_KIND_NAMES;
+  if (!trackGot.ok) errors.push('overrides.trackKindNames is not readable');
+  const validatorsGot = safeGet(opts, 'validators');
+  const validatorsMalformed = validatorsGot.ok && validatorsGot.value !== undefined && !isObjectLike(validatorsGot.value);
+  const injectedRaw = validatorsGot.ok && isObjectLike(validatorsGot.value) ? validatorsGot.value : {};
+  if (!validatorsGot.ok || validatorsMalformed) errors.push('overrides.validators is not readable');
+  const defaults = {
     validateTextStrokeRecord,
     validateAnimationRecord,
     validateTransitionRecord,
@@ -161,59 +275,114 @@ export function validateSideRecordContracts(overrides) {
     validateTableStyleRecord,
     validateBackgroundSizeRecord,
     validateBackgroundPositionRecord,
-    ...injected,
   };
-  const errors = [];
-
-  for (const [name, list] of Object.entries(fieldLists)) {
-    if (!Array.isArray(list)) {
-      errors.push(`${name} must be an array`);
-      continue;
-    }
-    if (new Set(list).size !== list.length) errors.push(`${name} has duplicate field names`);
-    for (const field of list) {
-      if (typeof field !== 'string' || field === '') errors.push(`${name} has a non-string or empty field name`);
-    }
-  }
-  const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
-  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric', 'tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']) {
-    if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
-  }
-  if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {
-    errors.push('TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive transformOrigin slot outside BOX_EXTRAS_FIELDS');
-  }
-  if (Array.isArray(fieldLists.TRANSITION_FIELDS) && Array.isArray(fieldLists.ANIMATION_FIELDS)) {
-    if (!fieldLists.TRANSITION_FIELDS.includes('property')) errors.push('TRANSITION_FIELDS must include property');
-    for (const field of fieldLists.TRANSITION_FIELDS) {
-      if (field !== 'property' && !fieldLists.ANIMATION_FIELDS.includes(field)) {
-        errors.push(`TRANSITION_FIELDS.${String(field)} must be shared with ANIMATION_FIELDS`);
+  const validators = { ...defaults };
+  {
+    const injEntries = safeEntries(injectedRaw);
+    if (!injEntries.ok) errors.push('overrides.validators is not readable');
+    else {
+      for (const [key, value] of injEntries.entries) {
+        if (Object.prototype.hasOwnProperty.call(defaults, key)) validators[key] = value;
       }
     }
   }
-  const kindEntries = trackKindNames && typeof trackKindNames === 'object' ? Object.entries(trackKindNames) : [];
+
+  for (const name of fieldListNames) {
+    if (fieldListUnreadable.has(name)) continue;
+    const list = fieldLists[name];
+    if (!safeIsArray(list)) {
+      errors.push(`${name} must be an array`);
+      continue;
+    }
+    let items;
+    try {
+      items = [...list];
+    } catch {
+      errors.push(`${name} is not readable`);
+      continue;
+    }
+    if (new Set(items).size !== items.length) errors.push(`${name} has duplicate field names`);
+    for (const field of items) {
+      if (typeof field !== 'string' || field === '') errors.push(`${name} has a non-string or empty field name`);
+    }
+  }
+  const boxIsArray = safeIsArray(boxExtrasFields);
+  let boxList = [];
+  if (boxIsArray) {
+    try {
+      boxList = [...boxExtrasFields];
+    } catch {
+      boxList = [];
+      errors.push('BOX_EXTRAS_FIELDS is not readable');
+    }
+  }
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric', 'tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']) {
+    if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
+  }
+  if (!tosGot.ok || transformOriginSlot !== 'transformOrigin' || (boxIsArray && boxList.includes(transformOriginSlot))) {
+    errors.push('TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive transformOrigin slot outside BOX_EXTRAS_FIELDS');
+  }
+  if (safeIsArray(fieldLists.TRANSITION_FIELDS) && safeIsArray(fieldLists.ANIMATION_FIELDS)) {
+    let transitionItems;
+    let animationItems;
+    try {
+      transitionItems = [...fieldLists.TRANSITION_FIELDS];
+    } catch {
+      transitionItems = null;
+    }
+    try {
+      animationItems = [...fieldLists.ANIMATION_FIELDS];
+    } catch {
+      animationItems = null;
+    }
+    if (transitionItems === null || animationItems === null) {
+      errors.push('TRANSITION_FIELDS/ANIMATION_FIELDS are not readable');
+    } else {
+      const animationSet = new Set(animationItems);
+      if (!transitionItems.includes('property')) errors.push('TRANSITION_FIELDS must include property');
+      for (const field of transitionItems) {
+        if (field !== 'property' && !animationSet.has(field)) {
+          const label = typeof field === 'string' ? field : describeNonInteger(field);
+          errors.push(`TRANSITION_FIELDS.${label} must be shared with ANIMATION_FIELDS`);
+        }
+      }
+    }
+  }
+  const trackEntriesGot = isObjectLike(trackKindNames) ? safeEntries(trackKindNames) : { ok: false, entries: [] };
+  const kindEntries = trackEntriesGot.ok ? trackEntriesGot.entries : [];
   const enumEntries = Object.entries(GRID_TRACK_KIND);
   const enumValues = new Set(Object.values(GRID_TRACK_KIND));
-  if (kindEntries.length !== enumEntries.length) {
+  if (!trackEntriesGot.ok) {
+    errors.push('GRID_TRACK_KIND_NAMES is not readable');
+  } else if (kindEntries.length !== enumEntries.length) {
     errors.push('GRID_TRACK_KIND_NAMES must map GRID_TRACK_KIND 1:1');
   } else {
     const seenNames = new Set();
     const seenValues = new Set();
+    let valuesUnreadable = false;
     for (const [enumKey, enumValue] of enumEntries) {
       const expectedName = enumKey.toLowerCase().replace(/_/g, '-');
-      if (!Object.prototype.hasOwnProperty.call(trackKindNames, expectedName)) {
+      if (!safeHasOwn(trackKindNames, expectedName)) {
         errors.push(`GRID_TRACK_KIND_NAMES missing ${expectedName} for GRID_TRACK_KIND.${enumKey}`);
         continue;
       }
       seenNames.add(expectedName);
-      if (trackKindNames[expectedName] !== enumValue) {
+      const gotValue = safeGet(trackKindNames, expectedName);
+      if (!gotValue.ok) {
+        valuesUnreadable = true;
+        errors.push(`GRID_TRACK_KIND_NAMES.${expectedName} is not readable`);
+        continue;
+      }
+      const actual = gotValue.value;
+      if (typeof actual !== 'number' || !Number.isInteger(actual) || actual !== enumValue) {
         errors.push(`GRID_TRACK_KIND_NAMES.${expectedName} does not match GRID_TRACK_KIND.${enumKey}`);
       }
-      seenValues.add(trackKindNames[expectedName]);
+      seenValues.add(actual);
     }
-    if (seenValues.size !== enumValues.size) {
+    if (valuesUnreadable || seenValues.size !== enumValues.size) {
       errors.push('GRID_TRACK_KIND_NAMES must cover every GRID_TRACK_KIND value exactly once');
     }
-    for (const key of Object.keys(trackKindNames)) {
+    for (const [key] of kindEntries) {
       if (!seenNames.has(key)) errors.push(`GRID_TRACK_KIND_NAMES has unexpected entry ${key}`);
     }
   }
@@ -252,7 +421,12 @@ export function validateSideRecordContracts(overrides) {
     } catch {
       result = { ok: false };
     }
-    if (!result || result.ok !== true) errors.push(`${fnName} ${message}`);
+    let okValue = false;
+    if (result && typeof result === 'object') {
+      const got = safeGet(result, 'ok');
+      okValue = got.ok && got.value === true;
+    }
+    if (!okValue) errors.push(`${fnName} ${message}`);
   }
   return { ok: errors.length === 0, errors };
 }

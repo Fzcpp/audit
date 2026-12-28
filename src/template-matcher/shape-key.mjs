@@ -52,8 +52,45 @@ function codeUnitCompare(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+const MAX_NESTING_DEPTH = 512;
+
+function safeGet(obj, key) {
+  try {
+    if (obj == null) return undefined;
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function safeStringify(value) {
+  try {
+    if (typeof value === 'symbol') return '';
+    return String(value);
+  } catch {
+    return '';
+  }
+}
+
+function isArraySafe(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function safeOption(options, key) {
+  return safeGet(options, key);
+}
+
+function isTagLike(value) {
+  const t = typeof value;
+  return t === 'string' || t === 'number' || t === 'bigint';
+}
+
 function utf8Encode(input) {
-  const s = String(input);
+  const s = typeof input === 'string' ? input : safeStringify(input);
   const out = [];
   for (let i = 0; i < s.length; i += 1) {
     let cp = s.charCodeAt(i);
@@ -172,12 +209,13 @@ export function sha256Hex(input) {
 }
 
 function normalizeTagName(rawTag) {
-  const t = String(rawTag == null ? '' : rawTag).toLowerCase();
+  if (rawTag == null || !isTagLike(rawTag)) return '';
+  const t = safeStringify(rawTag).toLowerCase();
   return t.includes('__m0_expr_') ? '[dynamic]' : t;
 }
 
 function tokenizeHtmlFragment(input) {
-  const s = String(input == null ? '' : input);
+  const s = input == null ? '' : safeStringify(input);
   const n = s.length;
   const sLower = s.toLowerCase();
   const tokens = [];
@@ -307,32 +345,56 @@ function tokenizeHtmlFragment(input) {
 }
 
 export function parseHtmlFragmentTree(input) {
-  const tokens = Array.isArray(input) ? input : tokenizeHtmlFragment(input);
+  const tokens = isArraySafe(input) ? input : tokenizeHtmlFragment(input);
   const root = { tag: '#root', attrs: [], children: [] };
   const stack = [root];
 
-  for (const tok of tokens) {
-    if (tok.type === 'comment' || tok.type === 'decl') continue;
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    const tok = tokens[ti];
+    if (!tok || typeof tok !== 'object') continue;
+    const tokType = safeGet(tok, 'type');
+    if (tokType === 'comment' || tokType === 'decl') continue;
     const top = stack[stack.length - 1];
-    if (tok.type === 'text') {
-      if (tok.text) top.children.push({ tag: '#text', text: tok.text, attrs: [], children: [] });
+    if (tokType === 'text') {
+      const text = safeGet(tok, 'text');
+      if (text) top.children.push({ tag: '#text', text: typeof text === 'string' ? text : safeStringify(text), attrs: [], children: [] });
       continue;
     }
-    if (tok.type === 'open') {
-      const implied = IMPLIED_CLOSE[tok.tag];
+    if (tokType === 'open') {
+      const rawTag = safeGet(tok, 'tag');
+      const tag = isTagLike(rawTag) ? normalizeTagName(rawTag) : '';
+      if (!tag) continue;
+      const implied = Object.prototype.hasOwnProperty.call(IMPLIED_CLOSE, tag) ? IMPLIED_CLOSE[tag] : undefined;
       while (stack.length > 1 && implied && implied.has(stack[stack.length - 1].tag)) {
         stack.pop();
       }
-      const node = { tag: tok.tag, attrs: tok.attrs.map((a) => ({ name: a.name, nameLower: a.nameLower, value: a.value, hasValue: a.hasValue })), children: [] };
+      const rawAttrs = safeGet(tok, 'attrs');
+      const attrs = isArraySafe(rawAttrs) ? rawAttrs.map((a) => {
+        if (!a || typeof a !== 'object') return null;
+        const an = safeGet(a, 'name');
+        const al = safeGet(a, 'nameLower');
+        const av = safeGet(a, 'value');
+        const ah = safeGet(a, 'hasValue');
+        return {
+          name: typeof an === 'string' ? an : (an == null ? undefined : safeStringify(an)),
+          nameLower: typeof al === 'string' ? al : (al == null ? undefined : safeStringify(al)),
+          value: av == null ? '' : (typeof av === 'string' ? av : safeStringify(av)),
+          hasValue: ah === true,
+        };
+      }).filter(Boolean) : [];
+      const node = { tag, attrs, children: [] };
       stack[stack.length - 1].children.push(node);
-      if (!tok.selfClosing && !VOID_TAGS.has(tok.tag) && tok.tag !== '[dynamic]') {
-        stack.push(node);
+      if (!safeGet(tok, 'selfClosing') && !VOID_TAGS.has(tag) && tag !== '[dynamic]') {
+        if (stack.length <= MAX_NESTING_DEPTH) stack.push(node);
       }
       continue;
     }
-    if (tok.type === 'close') {
+    if (tokType === 'close') {
+      const rawTag = safeGet(tok, 'tag');
+      const tag = isTagLike(rawTag) ? normalizeTagName(rawTag) : '';
+      if (!tag) continue;
       for (let s = stack.length - 1; s >= 1; s -= 1) {
-        if (stack[s].tag === tok.tag) {
+        if (stack[s].tag === tag) {
           stack.length = s;
           break;
         }
@@ -345,9 +407,14 @@ export function parseHtmlFragmentTree(input) {
 
 function m0StaticClassesOf(node) {
   const out = new Set();
-  for (const a of node.attrs || []) {
-    if (a.nameLower === 'class') {
-      for (const cls of String(a.value || '').split(/\s+/)) {
+  const attrs = safeGet(node, 'attrs');
+  if (!isArraySafe(attrs)) return [];
+  for (const a of attrs) {
+    if (!a || typeof a !== 'object') continue;
+    if (safeGet(a, 'nameLower') === 'class') {
+      const v = safeGet(a, 'value');
+      const s = v == null ? '' : safeStringify(v);
+      for (const cls of s.split(/\s+/)) {
         if (cls && !cls.includes('__M0_EXPR_')) out.add(cls);
       }
     }
@@ -357,56 +424,133 @@ function m0StaticClassesOf(node) {
 
 function splitClassTokens(classValue) {
   if (classValue == null) return [];
-  if (Array.isArray(classValue)) {
+  if (isArraySafe(classValue)) {
     const out = [];
-    for (const item of classValue) {
+    for (let idx = 0; idx < classValue.length; idx += 1) {
+      let item;
+      try { item = classValue[idx]; } catch { continue; }
       if (item == null) continue;
-      for (const tok of String(item).split(/\s+/)) {
+      if (typeof item === 'number' && !Number.isFinite(item)) continue;
+      const s = typeof item === 'string' ? item : (typeof item === 'number' || typeof item === 'bigint' || typeof item === 'boolean' ? safeStringify(item) : safeStringify(item));
+      for (const tok of s.split(/\s+/)) {
         if (tok) out.push(tok);
       }
     }
     return out;
   }
-  if (typeof Set !== 'undefined' && classValue instanceof Set) {
-    return splitClassTokens(Array.from(classValue));
-  }
-  return String(classValue).split(/\s+/).filter(Boolean);
+  try {
+    if (typeof Set !== 'undefined' && classValue instanceof Set) {
+      let arr;
+      try { arr = Array.from(classValue); } catch { return []; }
+      return splitClassTokens(arr);
+    }
+  } catch { return []; }
+  const t = typeof classValue;
+  if (t === 'number') return Number.isFinite(classValue) ? safeStringify(classValue).split(/\s+/).filter(Boolean) : [];
+  if (t === 'string' || t === 'bigint' || t === 'boolean') return safeStringify(classValue).split(/\s+/).filter(Boolean);
+  if (t === 'symbol') return [];
+  if (t === 'function') return [];
+  return safeStringify(classValue).split(/\s+/).filter(Boolean);
 }
 
-function matchesDynamicToken(token, dynamicTokens) {
+function isFiniteNumberTokenOrBool(v) {
+  return v === undefined || (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'boolean';
+}
+
+function matchesDynamicToken(token, dynamicTokens, seen, depth) {
   if (!dynamicTokens) return false;
-  if (typeof dynamicTokens === 'function') return Boolean(dynamicTokens(token));
-  if (dynamicTokens instanceof RegExp) {
-    dynamicTokens.lastIndex = 0;
-    return dynamicTokens.test(token);
+  const d = depth || 0;
+  if (d > 32) return false;
+  const seenSet = seen || new Set();
+  if ((typeof dynamicTokens === 'object') || typeof dynamicTokens === 'function') {
+    if (seenSet.has(dynamicTokens)) return false;
+    if (typeof dynamicTokens === 'object') seenSet.add(dynamicTokens);
   }
-  if (Array.isArray(dynamicTokens) || dynamicTokens instanceof Set) {
-    for (const item of dynamicTokens) {
-      if (matchesDynamicToken(token, item)) return true;
+  try {
+    if (typeof dynamicTokens === 'function') {
+      try { return Boolean(dynamicTokens(token)); } catch { return false; }
     }
-    return false;
-  }
-  if (typeof dynamicTokens === 'string') return token === dynamicTokens;
-  if (typeof dynamicTokens === 'object') {
-    if (dynamicTokens.tokens && matchesDynamicToken(token, dynamicTokens.tokens)) return true;
-    if (dynamicTokens.patterns && matchesDynamicToken(token, dynamicTokens.patterns)) return true;
-    if (Array.isArray(dynamicTokens.prefixes)) {
-      for (const prefix of dynamicTokens.prefixes) {
-        if (prefix && token.startsWith(prefix)) return true;
+    if (dynamicTokens instanceof RegExp) {
+      try {
+        const saved = dynamicTokens.lastIndex;
+        let result = false;
+        try {
+          dynamicTokens.lastIndex = 0;
+          result = dynamicTokens.test(token);
+        } catch {
+          const clone = new RegExp(dynamicTokens.source, dynamicTokens.flags);
+          result = clone.test(token);
+        } finally {
+          try { dynamicTokens.lastIndex = typeof saved === 'number' ? saved : 0; } catch { /* ignore frozen */ }
+        }
+        return result;
+      } catch { return false; }
+    }
+    if (isArraySafe(dynamicTokens) || dynamicTokens instanceof Set) {
+      let items = [];
+      try { items = Array.isArray(dynamicTokens) ? dynamicTokens : Array.from(dynamicTokens); } catch { return false; }
+      for (let idx = 0; idx < items.length; idx += 1) {
+        let item;
+        try { item = items[idx]; } catch { continue; }
+        if (matchesDynamicToken(token, item, seenSet, d + 1)) return true;
+      }
+      return false;
+    }
+    if (typeof dynamicTokens === 'string') return token === dynamicTokens;
+    if (typeof dynamicTokens === 'object') {
+      const nestedTokens = safeGet(dynamicTokens, 'tokens');
+      if (nestedTokens && matchesDynamicToken(token, nestedTokens, seenSet, d + 1)) return true;
+      const nestedPatterns = safeGet(dynamicTokens, 'patterns');
+      if (nestedPatterns && matchesDynamicToken(token, nestedPatterns, seenSet, d + 1)) return true;
+      const prefixes = safeGet(dynamicTokens, 'prefixes');
+      const prefixList = normalizeStatePrefixes(prefixes, []);
+      for (const prefix of prefixList) {
+        if (typeof prefix === 'string' && prefix && token.startsWith(prefix)) return true;
       }
     }
+    return false;
+  } catch {
+    return false;
   }
-  return false;
+}
+
+function normalizeStatePrefixes(input) {
+  if (input === undefined) return undefined;
+  if (input == null) return [];
+  if (typeof input === 'string') return input ? [input] : [];
+  if (isArraySafe(input)) {
+    const out = [];
+    for (let idx = 0; idx < input.length; idx += 1) {
+      let item;
+      try { item = input[idx]; } catch { continue; }
+      if (item == null) continue;
+      if (typeof item !== 'string') continue;
+      out.push(item);
+    }
+    return out;
+  }
+  try {
+    if (input instanceof Set) {
+      const out = [];
+      for (const item of input) if (typeof item === 'string') out.push(item);
+      return out;
+    }
+  } catch { return []; }
+  return [];
 }
 
 export function normalizeClasses(classValue, dynamicTokens, options = {}) {
-  const opts = options || {};
-  const keepStateClasses = opts.keepStateClasses === true;
-  const keepRarity = opts.keepRarity === true || (keepStateClasses && opts.keepRarity === undefined);
-  const keepNumericClasses = opts.keepNumericClasses === true || (keepStateClasses && opts.keepNumericClasses === undefined);
-  const extraState = opts.stateClasses ? new Set(splitClassTokens(opts.stateClasses)) : null;
-  const prefixes = opts.statePrefixes !== undefined
-    ? (opts.statePrefixes || [])
+  const opts = options && typeof options === 'object' ? options : {};
+  const keepStateClasses = safeGet(opts, 'keepStateClasses') === true;
+  const keepRarityRaw = safeGet(opts, 'keepRarity');
+  const keepRarity = keepRarityRaw === true || (keepStateClasses && keepRarityRaw === undefined);
+  const keepNumericRaw = safeGet(opts, 'keepNumericClasses');
+  const keepNumericClasses = keepNumericRaw === true || (keepStateClasses && keepNumericRaw === undefined);
+  const stateClassesRaw = safeGet(opts, 'stateClasses');
+  const extraState = stateClassesRaw ? new Set(splitClassTokens(stateClassesRaw)) : null;
+  const statePrefixesRaw = safeGet(opts, 'statePrefixes');
+  const prefixes = statePrefixesRaw !== undefined
+    ? (normalizeStatePrefixes(statePrefixesRaw) || [])
     : (keepStateClasses ? [] : DEFAULT_STATE_PREFIXES);
 
   const out = new Set();
@@ -436,17 +580,29 @@ export function normalizeClasses(classValue, dynamicTokens, options = {}) {
 
 function attrValueFromList(attrs, wantedLower) {
   if (!attrs) return undefined;
-  if (Array.isArray(attrs)) {
-    for (const a of attrs) {
-      if (!a) continue;
-      const name = String(a.nameLower || a.name || '').toLowerCase();
-      if (name === wantedLower) return String(a.value == null ? '' : a.value);
+  if (isArraySafe(attrs)) {
+    for (let idx = 0; idx < attrs.length; idx += 1) {
+      let a;
+      try { a = attrs[idx]; } catch { continue; }
+      if (!a || typeof a !== 'object') continue;
+      let nameRaw = safeGet(a, 'nameLower');
+      if (nameRaw == null || nameRaw === '') nameRaw = safeGet(a, 'name');
+      const name = (typeof nameRaw === 'string' ? nameRaw : safeStringify(nameRaw || '')).toLowerCase();
+      if (name === wantedLower) {
+        const v = safeGet(a, 'value');
+        return v == null ? '' : safeStringify(v);
+      }
     }
     return undefined;
   }
   if (typeof attrs === 'object') {
-    for (const key of Object.keys(attrs)) {
-      if (key.toLowerCase() === wantedLower) return String(attrs[key] == null ? '' : attrs[key]);
+    let keys;
+    try { keys = Object.keys(attrs); } catch { return undefined; }
+    for (const key of keys) {
+      if (typeof key === 'string' && key.toLowerCase() === wantedLower) {
+        const v = safeGet(attrs, key);
+        return v == null ? '' : safeStringify(v);
+      }
     }
   }
   return undefined;
@@ -455,173 +611,270 @@ function attrValueFromList(attrs, wantedLower) {
 function makeElementNode(tag, classValue, childNodes) {
   const attrs = [];
   if (classValue !== undefined && classValue !== null) {
-    const value = Array.isArray(classValue) ? classValue.join(' ') : String(classValue);
+    let value = '';
+    if (isArraySafe(classValue)) {
+      value = classValue.map((c) => {
+        if (c == null) return '';
+        if (typeof c === 'number' && !Number.isFinite(c)) return '';
+        return typeof c === 'string' ? c : safeStringify(c);
+      }).filter(Boolean).join(' ');
+    } else if (typeof classValue === 'number') {
+      value = Number.isFinite(classValue) ? safeStringify(classValue) : '';
+    } else if (typeof classValue === 'string' || typeof classValue === 'bigint' || typeof classValue === 'boolean') {
+      value = safeStringify(classValue);
+    } else {
+      value = safeStringify(classValue);
+    }
     attrs.push({ name: 'class', nameLower: 'class', value, hasValue: true });
   }
-  return { tag: normalizeTagName(tag), attrs, children: childNodes || [] };
+  return { tag: normalizeTagName(tag), attrs, children: isArraySafe(childNodes) ? childNodes : [] };
 }
 
-function descriptorToNode(desc, options) {
-  const opts = options || {};
+function descriptorToNode(desc, options, depth) {
+  const d = depth || 0;
+  if (d > MAX_NESTING_DEPTH) return null;
   if (desc == null) return null;
   if (typeof desc === 'string') return makeElementNode(desc, undefined, []);
   if (typeof desc !== 'object') return null;
-  const rawTag = desc.tag !== undefined ? desc.tag : desc.tagName;
-  if (rawTag === '#text') return { tag: '#text', text: desc.text || '', attrs: [], children: [] };
+  let rawTag = safeGet(desc, 'tag');
+  if (rawTag === undefined) rawTag = safeGet(desc, 'tagName');
+  if (rawTag === '#text') {
+    const t = safeGet(desc, 'text');
+    return { tag: '#text', text: t == null ? '' : (typeof t === 'string' ? t : safeStringify(t)), attrs: [], children: [] };
+  }
   if (rawTag === undefined || rawTag === null || rawTag === '') return null;
+  if (!isTagLike(rawTag)) return null;
 
   const normalizedTag = normalizeTagName(rawTag);
+  if (!normalizedTag) return null;
   let classValue;
-  if (desc.classes !== undefined) classValue = desc.classes;
+  const classesRaw = safeGet(desc, 'classes');
+  if (classesRaw !== undefined) classValue = classesRaw;
   else {
-    const staticCls = attrValueFromList(desc.staticAttrs, 'class');
-    classValue = staticCls !== undefined ? staticCls : (desc.className !== undefined ? desc.className : attrValueFromList(desc.attrs, 'class'));
+    const staticCls = attrValueFromList(safeGet(desc, 'staticAttrs'), 'class');
+    const classNameRaw = safeGet(desc, 'className');
+    classValue = staticCls !== undefined ? staticCls : (classNameRaw !== undefined ? classNameRaw : attrValueFromList(safeGet(desc, 'attrs'), 'class'));
   }
-  const childList = descriptorChildren(desc, opts);
+  const childList = descriptorChildren(desc, options, d + 1);
   const node = makeElementNode(rawTag, classValue, childList);
   node.tag = normalizedTag;
   return node;
 }
 
-function descriptorChildren(desc, opts) {
-  if (desc.rawTagSignature !== undefined || desc.rawComponentSignature !== undefined) {
+function descriptorChildren(desc, opts, depth) {
+  const d = depth || 0;
+  if (d > MAX_NESTING_DEPTH) return [];
+  if (safeGet(desc, 'rawTagSignature') !== undefined || safeGet(desc, 'rawComponentSignature') !== undefined) {
     return [];
   }
-  if (Array.isArray(desc.children)) {
+  const childrenRaw = safeGet(desc, 'children');
+  if (isArraySafe(childrenRaw)) {
     const out = [];
-    for (const child of desc.children) {
-      const n = descriptorToNode(child, opts);
+    for (let idx = 0; idx < childrenRaw.length; idx += 1) {
+      let child;
+      try { child = childrenRaw[idx]; } catch { continue; }
+      const n = descriptorToNode(child, opts, d);
       if (n) out.push(n);
     }
     return out;
   }
-  if (desc.childSummary !== undefined && desc.childSummary !== null) {
-    if (Array.isArray(desc.childSummary)) {
+  const childSummaryRaw = safeGet(desc, 'childSummary');
+  if (childSummaryRaw !== undefined && childSummaryRaw !== null) {
+    if (isArraySafe(childSummaryRaw)) {
       const out = [];
-      for (const child of desc.childSummary) {
-        const n = descriptorToNode(child, opts);
+      for (let idx = 0; idx < childSummaryRaw.length; idx += 1) {
+        let child;
+        try { child = childSummaryRaw[idx]; } catch { continue; }
+        const n = descriptorToNode(child, opts, d);
         if (n) out.push(n);
       }
       return out;
     }
-    const text = String(desc.childSummary).trim();
+    if (typeof childSummaryRaw !== 'string') return [];
+    const text = childSummaryRaw.trim();
     if (!text) return [];
     if (text.includes('(')) return [{ tag: '#raw', rawChildSummary: text, attrs: [], children: [] }];
-    return text.split(/[\s,]+/).filter(Boolean).map((t) => makeElementNode(t, undefined, []));
+    return text.split(/[\s,]+/).filter(Boolean).map((t) => makeElementNode(t, undefined, [])).filter((n) => n.tag);
   }
-  if (desc.childTagNames !== undefined && desc.childTagNames !== null) {
-    const tags = Array.isArray(desc.childTagNames)
-      ? desc.childTagNames
-      : String(desc.childTagNames).split(/[\s,]+/).filter(Boolean);
+  const childTagNamesRaw = safeGet(desc, 'childTagNames');
+  if (childTagNamesRaw !== undefined && childTagNamesRaw !== null) {
+    let tags;
+    if (isArraySafe(childTagNamesRaw)) tags = childTagNamesRaw;
+    else if (typeof childTagNamesRaw === 'string') tags = childTagNamesRaw.split(/[\s,]+/).filter(Boolean);
+    else return [];
+    const childClassesRaw = safeGet(desc, 'childClasses');
+    const childClasses = isArraySafe(childClassesRaw) ? childClassesRaw : undefined;
     const out = [];
-    tags.forEach((item, idx) => {
+    for (let idx = 0; idx < tags.length; idx += 1) {
+      let item;
+      try { item = tags[idx]; } catch { continue; }
       if (item && typeof item === 'object') {
-        const n = descriptorToNode(item, opts);
+        const n = descriptorToNode(item, opts, d);
         if (n) out.push(n);
-      } else {
-        const childCls = Array.isArray(desc.childClasses) ? desc.childClasses[idx] : undefined;
-        out.push(makeElementNode(String(item), childCls, []));
+      } else if (isTagLike(item)) {
+        let childCls;
+        if (childClasses) {
+          try { childCls = childClasses[idx]; } catch { childCls = undefined; }
+        }
+        const n = makeElementNode(item, childCls, []);
+        if (n.tag) out.push(n);
       }
-    });
+    }
     return out;
   }
   return [];
 }
 
-function inputToTreeRoot(input, options = {}) {
+function inputToTreeRoot(input, options) {
   if (typeof input === 'string') {
     return parseHtmlFragmentTree(input);
   }
   if (input && typeof input === 'object') {
-    if (input.tag === '#root' || input.tag === 'root' || input.tagName === '#root' || input.fragment === true || options.asFragment === true) {
-      return { tag: '#root', attrs: [], children: descriptorChildren(input, options) };
+    const tag = safeGet(input, 'tag');
+    const tagName = safeGet(input, 'tagName');
+    const fragment = safeGet(input, 'fragment');
+    const asFragment = safeGet(options, 'asFragment');
+    if (tag === '#root' || tag === 'root' || tagName === '#root' || fragment === true || asFragment === true) {
+      return { tag: '#root', attrs: [], children: descriptorChildren(input, options, 0) };
     }
-    const node = descriptorToNode(input, options);
+    const node = descriptorToNode(input, options, 0);
     return { tag: '#root', attrs: [], children: node ? [node] : [] };
   }
   return { tag: '#root', attrs: [], children: [] };
 }
 
-function serializeTagShape(node) {
-  if (!node || node.tag === '#text') return '';
-  if (node.tag === '#raw') return String(node.rawTagShape || node.rawChildSummary || '');
-  const childShapes = (node.children || []).filter((c) => c && c.tag !== '#text').map(serializeTagShape).filter((s) => s !== '');
-  return `${node.tag}(${childShapes.join(',')})`;
+function serializeTagShape(node, depth) {
+  const d = depth || 0;
+  if (!node || typeof node !== 'object') return '';
+  const tag = safeGet(node, 'tag');
+  if (tag === '#text') return '';
+  if (tag === '#raw') {
+    const r = safeGet(node, 'rawTagShape') || safeGet(node, 'rawChildSummary') || '';
+    return typeof r === 'string' ? r : safeStringify(r);
+  }
+  if (d > MAX_NESTING_DEPTH) return '';
+  if (!tag) return '';
+  const children = safeGet(node, 'children');
+  const childList = isArraySafe(children) ? children.filter((c) => c && typeof c === 'object' && safeGet(c, 'tag') !== '#text') : [];
+  const childShapes = [];
+  for (const c of childList) {
+    const s = serializeTagShape(c, d + 1);
+    if (s !== '') childShapes.push(s);
+  }
+  return `${tag}(${childShapes.join(',')})`;
 }
 
-function serializeComponentShape(node) {
-  if (!node || node.tag === '#text') return '';
-  if (node.tag === '#raw') return String(node.rawChildSummary || '');
+function serializeComponentShape(node, depth) {
+  const d = depth || 0;
+  if (!node || typeof node !== 'object') return '';
+  const tag = safeGet(node, 'tag');
+  if (tag === '#text') return '';
+  if (tag === '#raw') {
+    const r = safeGet(node, 'rawChildSummary') || '';
+    return typeof r === 'string' ? r : safeStringify(r);
+  }
+  if (d > MAX_NESTING_DEPTH) return '';
+  if (!tag) return '';
   const classes = m0StaticClassesOf(node);
-  const tagPart = classes.length ? `${node.tag}.${classes.join('.')}` : node.tag;
-  const childShapes = (node.children || []).filter((c) => c && c.tag !== '#text').map(serializeComponentShape).filter((s) => s !== '');
+  const tagPart = classes.length ? `${tag}.${classes.join('.')}` : tag;
+  const children = safeGet(node, 'children');
+  const childList = isArraySafe(children) ? children.filter((c) => c && typeof c === 'object' && safeGet(c, 'tag') !== '#text') : [];
+  const childShapes = [];
+  for (const c of childList) {
+    const s = serializeComponentShape(c, d + 1);
+    if (s !== '') childShapes.push(s);
+  }
   return `${tagPart}(${childShapes.join(',')})`;
 }
 
-function countElementNodesInTree(node, isRoot = false) {
-  if (!node || node.tag === '#text') return 0;
-  let count = isRoot ? 0 : (node.tag === '#raw' ? 0 : 1);
-  for (const child of node.children || []) count += countElementNodesInTree(child, false);
+function countElementNodesInTree(node, isRoot, depth) {
+  const d = depth || 0;
+  if (!node || typeof node !== 'object') return 0;
+  const tag = safeGet(node, 'tag');
+  if (tag === '#text') return 0;
+  if (d > MAX_NESTING_DEPTH) return 0;
+  let count = isRoot ? 0 : (tag === '#raw' ? 0 : 1);
+  const children = safeGet(node, 'children');
+  if (isArraySafe(children)) {
+    for (const child of children) count += countElementNodesInTree(child, false, d + 1);
+  }
   return count;
 }
 
 function keysFromTreeRoot(root) {
-  const top = (root.children || []).filter((c) => c && c.tag !== '#text');
-  const tagShapeSignature = `root(${top.map(serializeTagShape).join(',')})`;
-  const componentShapeSignature = `root(${top.map(serializeComponentShape).join(',')})`;
+  const children = safeGet(root, 'children');
+  const top = isArraySafe(children) ? children.filter((c) => c && typeof c === 'object' && safeGet(c, 'tag') !== '#text') : [];
+  const tagShapeSignature = `root(${top.map((n) => serializeTagShape(n, 0)).filter((s) => s !== '').join(',')})`;
+  const componentShapeSignature = `root(${top.map((n) => serializeComponentShape(n, 0)).filter((s) => s !== '').join(',')})`;
   return {
     tagShapeSignature,
     tagShapeKey: tagShapeSignature,
     componentShapeSignature,
     componentShapeKey: `cs_${sha256Hex(componentShapeSignature).slice(0, 16)}`,
-    elementCount: countElementNodesInTree(root, true),
+    elementCount: countElementNodesInTree(root, true, 0),
   };
 }
 
-export function computeShapeKeys(input, options = {}) {
-  const root = inputToTreeRoot(input, options);
+export function computeShapeKeys(input, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const root = inputToTreeRoot(input, opts);
   const keys = keysFromTreeRoot(root);
-  if (options.includeTree === true) return { ...keys, tree: root };
+  if (safeGet(opts, 'includeTree') === true) return { ...keys, tree: root };
   return keys;
 }
 
-export function analyzeShapeKeys(input, options = {}) {
-  return computeShapeKeys(input, { ...options, includeTree: true });
+export function analyzeShapeKeys(input, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  let merged;
+  try { merged = { ...opts, includeTree: true }; } catch { merged = { includeTree: true }; }
+  return computeShapeKeys(input, merged);
 }
 
-export function tagShapeKey(input, options = {}) {
+export function tagShapeKey(input, options) {
   return computeShapeKeys(input, options).tagShapeKey;
 }
 
-export function componentShapeKey(input, options = {}) {
+export function componentShapeKey(input, options) {
   return computeShapeKeys(input, options).componentShapeKey;
 }
 
-function mapNodeClassesForBase(node, options) {
-  if (!node || node.tag === '#text') return;
-  const mapped = options && options.dynamicTokens ? options.dynamicTokens : undefined;
+function mapNodeClassesForBase(node, options, depth) {
+  const d = depth || 0;
+  if (!node || typeof node !== 'object') return;
+  const tag = safeGet(node, 'tag');
+  if (tag === '#text') return;
+  if (d > MAX_NESTING_DEPTH) return;
+  const mapped = safeGet(options, 'dynamicTokens') || undefined;
   const cleaned = normalizeClasses(m0StaticClassesOf(node), mapped, options);
-  node.attrs = [{ name: 'class', nameLower: 'class', value: cleaned.join(' '), hasValue: true }];
-  for (const child of node.children || []) mapNodeClassesForBase(child, options);
+  try {
+    node.attrs = [{ name: 'class', nameLower: 'class', value: cleaned.join(' '), hasValue: true }];
+  } catch { /* node may be frozen; internal nodes are ours, ignore */ }
+  const children = safeGet(node, 'children');
+  if (isArraySafe(children)) {
+    for (const child of children) mapNodeClassesForBase(child, options, d + 1);
+  }
 }
 
-export function computeBaseShapeKeys(input, options = {}) {
-  const opts = options || {};
+export function computeBaseShapeKeys(input, options) {
+  const opts = options && typeof options === 'object' ? options : {};
   const classOpts = {
-    keepRarity: opts.keepRarity === true,
-    keepStateClasses: opts.keepStateClasses === true,
-    keepNumericClasses: opts.keepNumericClasses === true,
-    stateClasses: opts.stateClasses,
-    statePrefixes: opts.statePrefixes,
-    dynamicTokens: opts.dynamicTokens,
+    keepRarity: safeGet(opts, 'keepRarity') === true,
+    keepStateClasses: safeGet(opts, 'keepStateClasses') === true,
+    keepNumericClasses: safeGet(opts, 'keepNumericClasses') === true,
+    stateClasses: safeGet(opts, 'stateClasses'),
+    statePrefixes: safeGet(opts, 'statePrefixes'),
+    dynamicTokens: safeGet(opts, 'dynamicTokens'),
   };
-  const root = inputToTreeRoot(input, options);
-  for (const child of root.children || []) mapNodeClassesForBase(child, classOpts);
+  const root = inputToTreeRoot(input, opts);
+  const children = safeGet(root, 'children');
+  if (isArraySafe(children)) {
+    for (const child of children) mapNodeClassesForBase(child, classOpts, 0);
+  }
   return keysFromTreeRoot(root);
 }
 
 export function parseShapeSignature(signature) {
-  const s = String(signature == null ? '' : signature);
+  const s = signature == null ? '' : (typeof signature === 'string' ? signature : safeStringify(signature));
   let i = 0;
   const n = s.length;
   function fail(message) {
@@ -630,19 +883,23 @@ export function parseShapeSignature(signature) {
   function skipWs() {
     while (i < n && /\s/.test(s[i])) i += 1;
   }
-  function readWord(stops) {
+  function isStop(ch) {
+    return ch === '.' || ch === '(' || ch === ',' || ch === ')' || /\s/.test(ch);
+  }
+  function readWord() {
     const start = i;
-    while (i < n && !stops.has(s[i])) i += 1;
+    while (i < n && !isStop(s[i])) i += 1;
     if (i === start) fail('expected token');
     return s.slice(start, i);
   }
-  function parseNode() {
+  function parseNode(depth) {
+    if (depth > MAX_NESTING_DEPTH) fail('nesting too deep');
     skipWs();
-    const tag = readWord(new Set(['.', '(', ',', ')', ' ']));
+    const tag = readWord();
     const classes = [];
     while (i < n && s[i] === '.') {
       i += 1;
-      classes.push(readWord(new Set(['.', '(', ',', ')', ' '])));
+      classes.push(readWord());
     }
     skipWs();
     if (s[i] !== '(') fail(`expected "(" after ${tag}`);
@@ -654,7 +911,7 @@ export function parseShapeSignature(signature) {
       return { tag, classes, children };
     }
     for (;;) {
-      children.push(parseNode());
+      children.push(parseNode(depth + 1));
       skipWs();
       if (s[i] === ',') {
         i += 1;
@@ -668,37 +925,75 @@ export function parseShapeSignature(signature) {
     }
     return { tag, classes, children };
   }
-  const root = parseNode();
+  const root = parseNode(0);
   skipWs();
   if (i !== n) fail('trailing characters');
   if (root.tag !== 'root') fail('signature must start with root(...)');
   return root;
 }
 
-function signatureNodeToInternal(node) {
+function signatureNodeToInternal(node, depth) {
+  const d = depth || 0;
+  if (d > MAX_NESTING_DEPTH) return null;
+  if (!node || typeof node !== 'object') return null;
+  const rawChildren = safeGet(node, 'children');
   const children = [];
-  for (const child of node.children || []) {
-    const c = signatureNodeToInternal(child);
-    if (c) children.push(c);
+  if (isArraySafe(rawChildren)) {
+    for (let idx = 0; idx < rawChildren.length; idx += 1) {
+      let child;
+      try { child = rawChildren[idx]; } catch { continue; }
+      if (!child || typeof child !== 'object') continue;
+      const c = signatureNodeToInternal(child, d + 1);
+      if (c) children.push(c);
+    }
   }
-  const attrs = node.classes && node.classes.length
-    ? [{ name: 'class', nameLower: 'class', value: node.classes.join(' '), hasValue: true }]
+  let classValue = '';
+  const classesRaw = safeGet(node, 'classes');
+  if (isArraySafe(classesRaw) && classesRaw.length) {
+    classValue = classesRaw.map((c) => {
+      if (c == null) return '';
+      if (typeof c === 'number' && !Number.isFinite(c)) return '';
+      return typeof c === 'string' ? c : safeStringify(c);
+    }).filter(Boolean).join(' ');
+  } else if (typeof classesRaw === 'string' && classesRaw) {
+    classValue = classesRaw;
+  }
+  const attrs = classValue
+    ? [{ name: 'class', nameLower: 'class', value: classValue, hasValue: true }]
     : [];
-  return { tag: normalizeTagName(node.tag), attrs, children };
+  const rawTag = safeGet(node, 'tag');
+  const tag = isTagLike(rawTag) ? normalizeTagName(rawTag) : '';
+  if (!tag) return null;
+  return { tag, attrs, children };
 }
 
-export function shapeKeysFromSignature(signature, options = {}) {
+export function shapeKeysFromSignature(signature, options) {
+  const opts = options && typeof options === 'object' ? options : {};
   const parsed = typeof signature === 'string' ? parseShapeSignature(signature) : signature;
-  const root = { tag: '#root', attrs: [], children: (parsed.children || []).map(signatureNodeToInternal) };
+  let childList = [];
+  if (parsed && typeof parsed === 'object') {
+    const rawChildren = safeGet(parsed, 'children');
+    if (isArraySafe(rawChildren)) {
+      childList = [];
+      for (let idx = 0; idx < rawChildren.length; idx += 1) {
+        let child;
+        try { child = rawChildren[idx]; } catch { continue; }
+        if (!child || typeof child !== 'object') continue;
+        const c = signatureNodeToInternal(child, 0);
+        if (c) childList.push(c);
+      }
+    }
+  }
+  const root = { tag: '#root', attrs: [], children: childList };
   const keys = keysFromTreeRoot(root);
-  if (options.normalized) {
+  if (safeGet(opts, 'normalized')) {
     const classOpts = {
-      keepRarity: options.keepRarity === true,
-      keepStateClasses: options.keepStateClasses === true,
-      keepNumericClasses: options.keepNumericClasses === true,
-      dynamicTokens: options.dynamicTokens,
+      keepRarity: safeGet(opts, 'keepRarity') === true,
+      keepStateClasses: safeGet(opts, 'keepStateClasses') === true,
+      keepNumericClasses: safeGet(opts, 'keepNumericClasses') === true,
+      dynamicTokens: safeGet(opts, 'dynamicTokens'),
     };
-    for (const child of root.children) mapNodeClassesForBase(child, classOpts);
+    for (const child of root.children) mapNodeClassesForBase(child, classOpts, 0);
     return keysFromTreeRoot(root);
   }
   return keys;

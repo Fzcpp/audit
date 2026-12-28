@@ -64,4 +64,7 @@ export {
   T_AUX_U,
   T_AUX_V,
   T_AUX_UV,
+  TS_COLOR_RGBA,
+  TS_FONT_KEY_ID,
+  TS_TEXT_STR_IDX,
 } from './vec-layout.mjs';

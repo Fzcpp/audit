@@ -410,7 +410,7 @@ test('filters: composeFilterMatrices multiplies affine steps in order (M2*M1, o2
 });
 
 test('filters: invalid filterMatrixFor/applyFilterMatrix arguments throw; out-of-range amounts clamp per CSS rules', () => {
-  assert.throws(() => filterMatrixFor('brightness', -1), RangeError);
+  assert.deepEqual(filterMatrixFor('brightness', -1), filterMatrixFor('brightness', 0), 'direct API clamps negative brightness to 0');
   assert.throws(() => filterMatrixFor('contrast', Number.NaN), RangeError);
   assert.throws(() => filterMatrixFor('nonexistent', 1), RangeError);
   assert.throws(() => applyFilterMatrix(null, [0, 0, 0]), TypeError);

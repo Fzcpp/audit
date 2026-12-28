@@ -270,6 +270,21 @@ function isBelowCanvasFullViewportItem(item, instances, index, viewport) {
  * root prefix, present, skip the empty suffix). Returns null when no split applies (no root
  * prefix items, or a draw input that does not carry parallel `items` + packed `instances`).
  *
+ * Cumulative backdrop segments (M1231): the runtime replays a growing packed
+ * prefix of the full drawn plan on every segment while the draw input keeps
+ * the full `items` array (`runtime.mjs` `packSegmentCumulative` /
+ * `drawSegmentPart` `items: drawPlan.items`). When the declared
+ * `count`/`instanceCount` (or, with no declared count, the packed buffer
+ * length) bounds a proper prefix of `items` — `0 < effectiveCount <
+ * items.length`, instances covering the prefix, and any carried `meta`
+ * aligned with the `items` lead — the split is decided against that
+ * effective view: prefix/suffix arithmetic runs over
+ * `items[0..effectiveCount)` and the result's `total` is `effectiveCount`
+ * (the slice end boot draws, matching `bufferedSegmentSplit`'s
+ * `{ prefix, total: buffered }`). Inconsistent stubs (counts disagreeing,
+ * `> items.length`, negative or non-integer, instances short of the
+ * effective prefix, misaligned `meta`) still return null.
+ *
  * M907 generalization: the root-id prefix can be EMPTY while the plan
  * still leads with root-propagated background paints — the assembly
  * syncs its own `buildDocumentFromHtml` parse, whose `html`/`body`
@@ -297,12 +312,103 @@ export function planPresentSplit(planArg, rootIds) {
   if (!planArg || typeof planArg !== 'object') return null;
   const items = Array.isArray(planArg.items) ? planArg.items : null;
   if (!items || items.length === 0) return null;
-  const total = items.length;
+  const fullTotal = items.length;
   const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
-  if (!instances || instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
-  const declaredCount = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
-  if (declaredCount !== undefined && declaredCount !== total) return null;
-  const prefix = rootBackgroundPrefixCount(items, rootIds);
+  if (!instances) return null;
+  // M1231: cumulative backdrop segments carry the FULL `items` array while
+  // `count`/`instanceCount` and `instances` hold only the cumulative packed
+  // prefix (`items[0..effectiveCount)` in order — runtime.mjs
+  // `packSegmentCumulative` + `buildDrawInput`, `items: drawPlan.items` on
+  // every segment). The segment-0 view (metro: 195 items, count=7) must
+  // split against that packed prefix instead of nulling on the declared
+  // count, or boot drains BEFORE the draw and the opaque html/body
+  // backgrounds repaint over the drained 3D frame. Accept the view only
+  // when both declared counts (when present) agree on one integer in
+  // [0, items.length], the packed buffer holds at least that many
+  // instances, and any carried `meta` aligns with the items lead (the
+  // runtime segment pack sets `meta` to the cumulative item list; a
+  // mismatched meta is a corrupt/segment-local shape, never a prefix).
+  // `total` in the result is then the effective (packed) count — the
+  // slice end boot draws — matching `bufferedSegmentSplit`'s
+  // `{ prefix, total: buffered }` contract. The runtime cumulative pack
+  // ALWAYS carries identity-aligned `meta` (packSegmentCumulative sets
+  // `view.meta` to the concatenated segment items, and
+  // `createSegmentDrawPlan` sets `view.meta = drawItems`) plus the
+  // segment's `backdropBlurs` mirror; boot's own `metaMatchesLead`
+  // verifier treats a MISSING meta as unverified, so a cumulative shape
+  // with NEITHER meta nor backdrop evidence keeps the legacy
+  // declared-count null (hand-made stubs stay fail-closed; boot's
+  // `bufferedSegmentSplit` / legacy fallbacks still own them).
+  // Genuinely inconsistent stubs
+  // keep the strict null: non-integer/negative/>items.length counts,
+  // count vs instanceCount disagreement, or instances shorter than
+  // effectiveCount * stride.
+  const hasCount = planArg.count !== undefined;
+  const hasInstanceCount = planArg.instanceCount !== undefined;
+  if (hasCount && hasInstanceCount && planArg.count !== planArg.instanceCount) return null;
+  const declaredCount = hasCount ? planArg.count : (hasInstanceCount ? planArg.instanceCount : undefined);
+  let total = fullTotal;
+  let cumulative = false;
+  if (declaredCount !== undefined) {
+    if (!Number.isInteger(declaredCount) || declaredCount < 0 || declaredCount > fullTotal) return null;
+    total = declaredCount;
+    cumulative = declaredCount < fullTotal;
+  } else if (instances.length < fullTotal * INSTANCE_STRIDE_FLOATS) {
+    // No declared count: the packed buffer bounds the view exactly like
+    // `bufferedInstanceCount`. A short buffer is a cumulative prefix;
+    // an empty effective view cannot split.
+    const buffered = Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+    if (buffered <= 0 || buffered >= fullTotal) return null;
+    total = buffered;
+    cumulative = true;
+  }
+  if (total <= 0) return null;
+  if (instances.length < total * INSTANCE_STRIDE_FLOATS) return null;
+  let metaVerified = false;
+  if (cumulative) {
+    const meta = Array.isArray(planArg.meta) ? planArg.meta : null;
+    if (meta) {
+      if (meta.length < total) return null;
+      for (let i = 0; i < total; i += 1) {
+        if (meta[i] !== items[i]) return null;
+      }
+      metaVerified = true;
+    }
+    const packedMetaSource = planArg.packed && typeof planArg.packed === 'object'
+      ? (Array.isArray(planArg.packed.meta) ? planArg.packed.meta : null)
+      : null;
+    if (packedMetaSource && packedMetaSource !== meta) {
+      if (packedMetaSource.length < total) return null;
+      for (let i = 0; i < total; i += 1) {
+        if (packedMetaSource[i] !== items[i]) return null;
+      }
+      metaVerified = true;
+    }
+  }
+  let hasBackdropEvidence = false;
+  if (cumulative) {
+    // Runtime-pack evidence gate: a cumulative prefix view is accepted
+    // only when it carries the runtime segment pack's own evidence —
+    // identity-aligned meta (plan or packed) and/or the segment's
+    // backdropBlurs mirror. Hand-made cumulative shapes with neither
+    // (meta-less stubs) keep the legacy declared-count null exactly;
+    // boot's bufferedSegmentSplit / legacy fallbacks still own them.
+    hasBackdropEvidence = (Array.isArray(planArg.backdropBlurs) && planArg.backdropBlurs.length > 0)
+      || (planArg.packed && typeof planArg.packed === 'object'
+        && Array.isArray(planArg.packed.backdropBlurs) && planArg.packed.backdropBlurs.length > 0);
+    if (!metaVerified && !hasBackdropEvidence) return null;
+    // Evidence-only cumulative splits (foreign/no ids) additionally need
+    // the segment's backdrop mirror — the same gate bufferedSegmentSplit
+    // applies — so a meta-only foreign shape keeps its legacy fallback;
+    // id-matched cumulative splits above are unaffected.
+    const idMatched = rootBackgroundPrefixCount(items.slice(0, total), rootIds) > 0;
+    if (!idMatched && !hasBackdropEvidence) return null;
+  }
+  // Bound every prefix sweep to the effective packed view: the unpacked
+  // tail of a cumulative segment must never extend (or be consulted for)
+  // the below-insert prefix of this draw.
+  const viewItems = cumulative ? items.slice(0, total) : items;
+  const prefix = rootBackgroundPrefixCount(viewItems, rootIds);
   if (prefix <= 0) {
     // M907: no id-matched root prefix. Fall back to the paint-evidence
     // prefix (propagated backdrop) — only role-bearing, full-viewport,
@@ -315,11 +421,21 @@ export function planPresentSplit(planArg, rootIds) {
     // known ids and no root backgrounds (M558: the lone opaque `.hud`
     // backdrop is followed by text, not a full-viewport veil, so the
     // legacy null stands there).
-    const propped = rootProppedBackgroundPrefixCount(items, instances);
-    if (propped <= 0) return null;
+    const propped = rootProppedBackgroundPrefixCount(viewItems, instances);
+    if (propped <= 0 || propped > total) return null;
+    if (cumulative && propped >= total) return null;
+    // M1231 evidence gate (see the guard comment above): on a cumulative
+    // view the paint-evidence prefix earns a split only with a verified
+    // runtime pack — identity-aligned meta on the plan or its packed
+    // view, or the segment's own backdropBlurs mirror. This mirrors
+    // `bufferedSegmentSplit`'s evidence gates: hand-made cumulative
+    // shapes without runtime-pack evidence keep the legacy
+    // drain-before-plan fallback. The id-matched path above is
+    // unaffected.
+    if (cumulative && !metaVerified && !hasBackdropEvidence) return null;
     const hasKnownIds = rootIds && typeof rootIds.has === 'function' && rootIds.size > 0;
     if (!hasKnownIds) return { prefix: propped, total };
-    const next = items[propped];
+    const next = viewItems[propped];
     if (!next || typeof next !== 'object') return null;
     if (next.role !== 'background' && next.role !== 'gradient' && next.role !== 'background-image') return null;
     if (next.pseudo !== undefined && next.pseudo !== null && next.pseudo !== '::before') return null;
@@ -341,7 +457,7 @@ export function planPresentSplit(planArg, rootIds) {
   // M840: extend the below-insert prefix over consecutive below-canvas
   // full-viewport layers (opaque propagation + zero-alpha gradients) so
   // the drain lands before the translucent veil that composites over it.
-  const veil = fullViewportVeilCount(items, rootIds, instances);
+  const veil = fullViewportVeilCount(viewItems, rootIds, instances);
   return { prefix: prefix + veil, total };
 }
 
@@ -420,7 +536,9 @@ function sliceBackgroundLayersMirror(entries, start, end) {
  * the full plan/pack are omitted so the renderer groups only the sliced instances. Plan
  * mirror arrays (`boxes`, `images`, `textRuns`, `backgroundLayers`, `backdropBlurs`) are
  * filtered and remapped to the slice's 0-based item indices so `itemCount` and mirrors agree
- * (M680 P3, mirroring `createDrawRenderPlan` index remapping).
+ * (M680 P3, mirroring `createDrawRenderPlan` index remapping). `meta` is kept aligned with
+ * the sliced instances only when the source `meta` was itself instance-aligned; otherwise
+ * it is omitted so the renderer falls back to the sliced `items` (M1066).
  */
 export function sliceDrawPlanView(planArg, packedArg, start, end) {
   const items = planArg.items.slice(start, end);
@@ -453,6 +571,22 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
     instanceCount: count,
     packed: packedSource ? packed : planArg.packed,
   };
+  const sourcePackedInstances = packedSource && ArrayBuffer.isView(packedSource.buffer)
+    ? Math.floor(packedSource.buffer.length / stride)
+    : -1;
+  const metaAligned = Array.isArray(planArg.meta) && (
+    planArg.meta.length === planArg.items.length
+    || (sourcePackedInstances >= 0 && planArg.meta.length === sourcePackedInstances)
+  );
+  if (metaAligned) {
+    plan.meta = planArg.meta.slice(start, end);
+  } else {
+    delete plan.meta;
+  }
+  if (packed && Array.isArray(packed.meta)) {
+    if (metaAligned) packed.meta = plan.meta;
+    else delete packed.meta;
+  }
   if ('boxes' in planArg) plan.boxes = sliceMirrorEntries(planArg.boxes, start, end);
   if ('images' in planArg) plan.images = sliceMirrorEntries(planArg.images, start, end);
   if ('backdropBlurs' in planArg) plan.backdropBlurs = sliceMirrorEntries(planArg.backdropBlurs, start, end);
@@ -467,4 +601,76 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
     plan.texturePages = [...pages].sort((a, b) => a - b);
   }
   return { plan, packed };
+}
+
+/**
+ * Count the instances actually packed into a draw input's buffer, bounded by
+ * `items.length` and the buffer length (M1066). Cumulative backdrop segments
+ * carry the full `items` array while `count`/`instanceCount` and `instances`
+ * hold only the cumulative packed prefix; a slice must never read past it.
+ */
+export function bufferedInstanceCount(planArg) {
+  if (!planArg || typeof planArg !== 'object') return 0;
+  const items = Array.isArray(planArg.items) ? planArg.items : null;
+  const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+  if (!items || !instances) return 0;
+  const total = items.length;
+  if (total === 0) return 0;
+  const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+  const raw = Number.isInteger(declared) && declared >= 0
+    ? declared
+    : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+  if (!Number.isInteger(raw) || raw <= 0) return 0;
+  return Math.min(total, raw, Math.floor(instances.length / INSTANCE_STRIDE_FLOATS));
+}
+
+/**
+ * Plan the tail range `[start, end)` of a cumulative backdrop-replay segment
+ * (`segmentIndex >= 1`) that still has to be painted this tick (M1066).
+ *
+ * air-runtime's segmented backdrop path replays cumulative instance buffers
+ * (`instances[0..buffered)` packs `items[0..buffered)` in order) on every
+ * segment. Segment 0 already painted `[0..seg0Drawn)` (root prefix before the
+ * game drain, the segment-0 tail after it). Re-painting `[0..prefix)` on later
+ * segments repaints the opaque html/body background over the already-drawn 3D
+ * scene while the once-per-tick drain is a no-op (clash-royale `#06090e` arena).
+ *
+ * This helper returns `{ start, end, buffered }` where `end === buffered`
+ * (only packed instances, never unpacked tail `items`) and
+ * `start = min(end, max(belowPrefix, verifiedLead))`. `verifiedLead` is used
+ * only when the caller has verified it is a leading prefix of THIS `items`
+ * array; pass 0 when there is no verified segment-0 lead. `belowPrefix` is
+ * always >= the root background + below-insert veil sweep so opaque root
+ * backgrounds can never land after the drain.
+ */
+export function planCumulativeTailRange(planArg, rootIds, verifiedLead = 0) {
+  const buffered = bufferedInstanceCount(planArg);
+  if (buffered <= 0) return null;
+  const items = planArg.items;
+  const instances = planArg.instances;
+  const belowPrefix = evidenceBelowPrefixCount(items, instances, rootIds);
+  const lead = Number.isInteger(verifiedLead) && verifiedLead > 0 ? verifiedLead : 0;
+  const rawStart = Math.max(Math.min(belowPrefix, buffered), lead);
+  const start = Math.max(0, Math.min(buffered, rawStart));
+  return { start, end: buffered, buffered };
+}
+
+/**
+ * Evidence prefix for a cumulative segment whose `items` are the DRAW VIEW
+ * (backdrop-blur items already excluded by `createDrawRenderPlan`) while its
+ * packed instances still lead with the plan's root-propagated backgrounds.
+ * `rootBackgroundPrefixCount`/`fullViewportVeilCount` key off nodeIds; for
+ * clash-shaped pages the boot's root ids come from a different parse than
+ * the plan's (live ids 811/867 vs boot 2/4), so the id-matched prefix reads
+ * 0 and the boot must fall back to `rootProppedBackgroundPrefixCount` —
+ * consecutive leading full-viewport opaque/zero-alpha paint layers —
+ * before a later segment is allowed to emit anything. Returns 0 when there
+ * is no such evidence run (role-less stubs keep the legacy behaviour).
+ */
+export function evidenceBelowPrefixCount(items, instances, rootIds) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  const idPrefix = rootBackgroundPrefixCount(items, rootIds)
+    + fullViewportVeilCount(items, rootIds, instances);
+  if (idPrefix > 0) return idPrefix;
+  return rootProppedBackgroundPrefixCount(items, instances);
 }

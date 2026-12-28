@@ -39,6 +39,12 @@ export const Z_CLASS = Object.freeze({
   POSITIVE: 'positive',
 });
 
+function failClosedTypeError(err, label) {
+  if (err instanceof TypeError || err instanceof RangeError) return err;
+  const detail = err && err.message ? err.message : (err === undefined ? 'undefined' : String(err));
+  return new TypeError(`${label}: unreadable value (${detail})`);
+}
+
 function requireBoolean(value, label) {
   if (typeof value !== 'boolean') throw new TypeError(`${label}: expected boolean, got ${typeof value}`);
   return value;
@@ -155,7 +161,7 @@ function normalizeGroupChain(value, label) {
 
 function normalizeId(value, label) {
   if (typeof value === 'string') return value;
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return value === 0 ? 0 : value;
   throw new TypeError(`${label}: item id must be string or finite number, got ${typeof value}`);
 }
 
@@ -163,7 +169,10 @@ function compareIds(a, b) {
   const ta = typeof a;
   const tb = typeof b;
   if (ta === tb) {
-    if (ta === 'number') return a - b;
+    if (ta === 'number') {
+      const diff = a - b;
+      return diff === 0 ? 0 : diff;
+    }
     return a < b ? -1 : (a > b ? 1 : 0);
   }
   return ta === 'number' ? -1 : 1;
@@ -359,11 +368,21 @@ function normalizeEntry(raw, index, ctx) {
   let islandChain = null;
   if (raw.islandChain !== undefined && raw.islandChain !== null) {
     if (!Array.isArray(raw.islandChain)) throw new TypeError(`items[${index}].islandChain: expected array`);
-    islandChain = raw.islandChain.map((isl, k) => {
-      const normalized = normalizePassIsland(isl);
+    islandChain = [];
+    for (let k = 0; k < raw.islandChain.length; k += 1) {
+      if (!Object.prototype.hasOwnProperty.call(raw.islandChain, k)) {
+        throw new TypeError(`items[${index}].islandChain[${k}]: island must not be null`);
+      }
+      const isl = raw.islandChain[k];
+      let normalized;
+      try {
+        normalized = normalizePassIsland(isl);
+      } catch (err) {
+        throw failClosedTypeError(err, `items[${index}].islandChain[${k}]`);
+      }
       if (!normalized) throw new TypeError(`items[${index}].islandChain[${k}]: island must not be null`);
-      return normalized;
-    });
+      islandChain.push(normalized);
+    }
   }
   const effectiveIsland = passIsland
     || (islandChain && islandChain.length > 0 ? islandChain[islandChain.length - 1] : null);
@@ -391,7 +410,13 @@ function normalizeEntry(raw, index, ctx) {
 
   let slotId;
   if (raw.slotId !== undefined && raw.slotId !== null) {
-    slotId = requireU32(raw.slotId, `items[${index}].slotId`);
+    let slotValue;
+    try {
+      slotValue = raw.slotId;
+    } catch (err) {
+      throw failClosedTypeError(err, `items[${index}].slotId`);
+    }
+    slotId = requireU32(slotValue, `items[${index}].slotId`);
   } else if (!explicitBarrier) {
     throw new TypeError(`items[${index}].slotId: required for drawable items`);
   }
@@ -743,13 +768,27 @@ function cloneSnapshotValue(value, seen = new Map()) {
   if (proto !== Object.prototype && proto !== null) return value;
   const out = {};
   seen.set(value, out);
-  for (const k of Object.keys(value)) out[k] = cloneSnapshotValue(value[k], seen);
+  for (const k of Object.keys(value)) {
+    Object.defineProperty(out, k, {
+      value: cloneSnapshotValue(value[k], seen),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
   return out;
 }
 
 function snapshotItem(raw) {
   const out = {};
-  for (const k of Object.keys(raw)) out[k] = cloneSnapshotValue(raw[k]);
+  for (const k of Object.keys(raw)) {
+    Object.defineProperty(out, k, {
+      value: cloneSnapshotValue(raw[k]),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
   return out;
 }
 
@@ -884,13 +923,21 @@ function isReorderEligible(entry) {
 export function buildDrawPlan(items, opts = {}) {
   if (!Array.isArray(items)) throw new TypeError('buildDrawPlan: items must be an array');
   if (!opts || typeof opts !== 'object') throw new TypeError('buildDrawPlan: opts must be an object');
-  const arrayMode = opts.instanceIndices === 'array' || opts.typedArrays === false;
-  const clipInterner = opts.clipInterner;
-  if (clipInterner !== undefined && (!clipInterner || typeof clipInterner.internClipSet !== 'function')) {
-    throw new TypeError('buildDrawPlan: opts.clipInterner must provide internClipSet(clips)');
+  let arrayMode;
+  let clipInterner;
+  let reorderNonOverlapping;
+  let cullZeroArea;
+  try {
+    arrayMode = opts.instanceIndices === 'array' || opts.typedArrays === false;
+    clipInterner = opts.clipInterner;
+    if (clipInterner !== undefined && (!clipInterner || typeof clipInterner.internClipSet !== 'function')) {
+      throw new TypeError('buildDrawPlan: opts.clipInterner must provide internClipSet(clips)');
+    }
+    reorderNonOverlapping = opts.reorderNonOverlapping === true;
+    cullZeroArea = opts.cullZeroArea === true;
+  } catch (err) {
+    throw failClosedTypeError(err, 'buildDrawPlan: opts');
   }
-  const reorderNonOverlapping = opts.reorderNonOverlapping === true;
-  const cullZeroArea = opts.cullZeroArea === true;
 
   const entries = [];
   let hiddenCount = 0;
@@ -898,10 +945,21 @@ export function buildDrawPlan(items, opts = {}) {
   const seenIds = new Map();
   const seenSlots = new Map();
   for (let i = 0; i < items.length; i += 1) {
-    const raw = items[i];
+    let raw;
+    try {
+      raw = items[i];
+    } catch (err) {
+      throw failClosedTypeError(err, `buildDrawPlan: items[${i}]`);
+    }
     if (!raw || typeof raw !== 'object') throw new TypeError(`buildDrawPlan: items[${i}] must be an object`);
-    if (raw.visible !== undefined) requireBoolean(raw.visible, `items[${i}].visible`);
-    if (raw.visible === false) {
+    let visibleValue;
+    try {
+      visibleValue = raw.visible;
+    } catch (err) {
+      throw failClosedTypeError(err, `items[${i}].visible`);
+    }
+    if (visibleValue !== undefined) requireBoolean(visibleValue, `items[${i}].visible`);
+    if (visibleValue === false) {
       hiddenCount += 1;
       continue;
     }
@@ -912,7 +970,12 @@ export function buildDrawPlan(items, opts = {}) {
       culledZeroAreaCount += 1;
       continue;
     }
-    const entry = normalizeEntry(raw, i, { clipInterner });
+    let entry;
+    try {
+      entry = normalizeEntry(raw, i, { clipInterner });
+    } catch (err) {
+      throw failClosedTypeError(err, `items[${i}]`);
+    }
     entry.paintRect = paintRect;
     const idKey = `${typeof entry.id}:${String(entry.id)}`;
     if (seenIds.has(idKey)) throw new RangeError(`buildDrawPlan: duplicate item id ${JSON.stringify(entry.id)}`);
@@ -1150,10 +1213,45 @@ export function buildDrawPlan(items, opts = {}) {
 }
 
 export function planItemIds(plan) {
+  if (!plan || typeof plan !== 'object') throw new TypeError('planItemIds: plan must be an object');
+  let commands;
+  try {
+    commands = plan.commands;
+  } catch (err) {
+    throw failClosedTypeError(err, 'planItemIds: plan.commands');
+  }
+  if (!Array.isArray(commands)) throw new TypeError('planItemIds: plan.commands must be an array');
   const out = [];
-  for (const cmd of plan.commands) {
-    if (!cmd.items) continue;
-    for (const item of cmd.items) out.push(item.id);
+  for (let c = 0; c < commands.length; c += 1) {
+    let cmd;
+    try {
+      cmd = commands[c];
+    } catch (err) {
+      throw failClosedTypeError(err, `planItemIds: commands[${c}]`);
+    }
+    if (!cmd || typeof cmd !== 'object') throw new TypeError(`planItemIds: commands[${c}] must be an object`);
+    let items;
+    try {
+      items = cmd.items;
+    } catch (err) {
+      throw failClosedTypeError(err, `planItemIds: commands[${c}].items`);
+    }
+    if (items === undefined || items === null) continue;
+    if (!Array.isArray(items)) throw new TypeError(`planItemIds: commands[${c}].items must be an array`);
+    for (let k = 0; k < items.length; k += 1) {
+      let item;
+      let id;
+      try {
+        item = items[k];
+        id = item && typeof item === 'object' ? item.id : undefined;
+      } catch (err) {
+        throw failClosedTypeError(err, `planItemIds: commands[${c}].items[${k}].id`);
+      }
+      if (!item || typeof item !== 'object') {
+        throw new TypeError(`planItemIds: commands[${c}].items[${k}] must be an object`);
+      }
+      out.push(normalizeId(id, `planItemIds: commands[${c}].items[${k}].id`));
+    }
   }
   return out;
 }

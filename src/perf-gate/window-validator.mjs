@@ -26,9 +26,17 @@ export const DEFAULT_WINDOW_POLICY = Object.freeze({
   }),
 });
 
+function safeIsArray(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
 function isPlainObject(value) {
   try {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
+    return value !== null && typeof value === 'object' && !safeIsArray(value);
   } catch {
     return false;
   }
@@ -56,12 +64,15 @@ function ratioWithin(value, min, max) {
   return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
 }
 
-function normalizeRatioList(input, baseline) {
+const RATIO_DEPTH_LIMIT = 4;
+
+function normalizeRatioList(input, baseline, depth = 0) {
   if (input === undefined || input === null) return null;
+  if (depth > RATIO_DEPTH_LIMIT) return [NaN];
   if (isPlainObject(input)) {
     const ratioValues = safeGet(input, 'ratioValues');
     if (ratioValues === READ_FAILED) return [NaN];
-    if (ratioValues !== undefined) return normalizeRatioList(ratioValues);
+    if (ratioValues !== undefined) return normalizeRatioList(ratioValues, baseline, depth + 1);
     const ratios = safeGet(input, 'ratios');
     if (ratios === READ_FAILED) return [NaN];
     if (ratios !== undefined && isPlainObject(ratios)) {
@@ -71,7 +82,7 @@ function normalizeRatioList(input, baseline) {
       } catch {
         return [NaN];
       }
-      return normalizeRatioList(values);
+      return normalizeRatioList(values, baseline, depth + 1);
     }
     const values = safeGet(input, 'values');
     if (values === READ_FAILED) return [NaN];
@@ -87,7 +98,7 @@ function normalizeRatioList(input, baseline) {
     }
     return null;
   }
-  if (!Array.isArray(input)) {
+  if (!safeIsArray(input)) {
     if (typeof input === 'number') {
       return [input];
     }
@@ -132,18 +143,19 @@ function ownValueOrUndefined(obj, key) {
 }
 
 function normalizeRawValuesWithBaseline(values, baseline) {
-  if (!Array.isArray(values) || values.length === 0) return [];
+  if (!safeIsArray(values)) return [];
   let len;
   try {
     len = values.length;
   } catch {
     return [NaN];
   }
+  if (len === 0) return [];
   if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) return [NaN];
   const out = [];
   for (let i = 0; i < len; i += 1) {
     let base;
-    if (Array.isArray(baseline)) {
+    if (safeIsArray(baseline)) {
       base = safeGet(baseline, i);
     } else if (isPlainObject(baseline)) {
       const primary = safeGet(baseline, 'primaryUs');
@@ -162,7 +174,7 @@ function normalizeRawValuesWithBaseline(values, baseline) {
 }
 
 function ratioListOk(list, p) {
-  if (!Array.isArray(list) || list.length === 0) return false;
+  if (!safeIsArray(list)) return false;
   let len;
   try {
     len = list.length;
@@ -181,7 +193,8 @@ function extraProbeWindowOk(extra, p, baseline) {
   if (extra === undefined || extra === null) return true;
   if (isPlainObject(extra)) {
     const passFlag = ownValueOrUndefined(extra, 'pass');
-    if (passFlag === READ_FAILED || passFlag === false) return false;
+    if (passFlag === READ_FAILED) return false;
+    if (passFlag !== undefined && passFlag !== true) return false;
   }
   const ratios = normalizeRatioList(extra, baseline);
   if (ratios === null) return false;
@@ -264,7 +277,7 @@ function resolvePolicy(policy) {
       requested: typeof requested === 'number' || typeof requested === 'string' || typeof requested === 'boolean' || requested === null
         ? requested
         : toSafeClampString(requested),
-      applied,
+      applied: isPlainObject(applied) ? { ...applied } : applied,
       defaultValue: key.startsWith('minSampleCounts.')
         ? def.minSampleCounts[key.slice('minSampleCounts.'.length)]
         : def[key],
@@ -352,7 +365,9 @@ export function evaluateCleanWindow(input = {}, options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const mRaw = ownProp(spec, 'outerMeta');
   const m = isPlainObject(mRaw) ? mRaw : {};
-  const p = resolvePolicy(ownProp(opts, 'policy') || ownProp(spec, 'policy'));
+  const optsPolicy = ownProp(opts, 'policy');
+  const specPolicy = ownProp(spec, 'policy');
+  const p = resolvePolicy(optsPolicy !== undefined && optsPolicy !== null ? optsPolicy : specPolicy);
   const checks = {};
 
   checks.drainTimedOutFalse = ownProp(m, 'drainTimedOut') === false;
@@ -360,7 +375,8 @@ export function evaluateCleanWindow(input = {}, options = {}) {
   checks.preSlotsBeforeLockZero = ownProp(m, 'preSlotsBeforeLock') === 0;
   checks.preChromeCountZero = ownProp(m, 'preChromeCount') === 0;
   checks.postChromeCountZero = ownProp(m, 'postChromeCount') === 0;
-  checks.lockCreatedByWrapper = ownProp(m, 'lockCreatedByWrapper') === true;
+  const lockCreatedByWrapperRaw = ownProp(m, 'lockCreatedByWrapper');
+  checks.lockCreatedByWrapper = lockCreatedByWrapperRaw === true;
   const lockMissing = ownProp(m, 'lockMissingDuringRunCount');
   const outerLockMissing = ownProp(m, 'outerLockMissingCount');
   checks.lockHeldThroughout = (ownProp(m, 'lockHeldThroughout') === true || ownProp(m, 'lockHeldThroughoutOuterRun') === true)
@@ -384,19 +400,22 @@ export function evaluateCleanWindow(input = {}, options = {}) {
   const mProbes = ownProp(m, 'probes');
   const probes = isPlainObject(mProbes) ? mProbes : {};
   const baseline = ownProp(spec, 'baselineProbes');
-  const baselineRatios = isPlainObject(baseline) && Array.isArray(ownProp(baseline, 'ratioValues'))
-    ? ownProp(baseline, 'ratioValues')
+  const baselineRatiosRaw = isPlainObject(baseline) ? ownProp(baseline, 'ratioValues') : undefined;
+  const baselineRatios = baselineRatiosRaw !== undefined && safeIsArray(baselineRatiosRaw)
+    ? baselineRatiosRaw
     : undefined;
 
   const preWindow = ownProp(probes, 'preWindow');
   const postWindow = ownProp(probes, 'postWindow');
   const preLockProbe = ownProp(probes, 'preLock');
 
-  const preWindowRatiosMeta = preWindow && Array.isArray(ownProp(preWindow, 'ratioValues'))
-    ? ownProp(preWindow, 'ratioValues')
+  const preWindowRatiosRaw = preWindow ? ownProp(preWindow, 'ratioValues') : undefined;
+  const preWindowRatiosMeta = preWindowRatiosRaw !== undefined && safeIsArray(preWindowRatiosRaw)
+    ? preWindowRatiosRaw
     : [];
-  const postWindowRatiosMeta = postWindow && Array.isArray(ownProp(postWindow, 'ratioValues'))
-    ? ownProp(postWindow, 'ratioValues')
+  const postWindowRatiosRaw = postWindow ? ownProp(postWindow, 'ratioValues') : undefined;
+  const postWindowRatiosMeta = postWindowRatiosRaw !== undefined && safeIsArray(postWindowRatiosRaw)
+    ? postWindowRatiosRaw
     : [];
 
   let preWindowOk = !!preWindow && ownProp(preWindow, 'pass') === true
@@ -411,12 +430,18 @@ export function evaluateCleanWindow(input = {}, options = {}) {
   const specPostWindowProbes = ownProp(spec, 'postWindowProbes');
   if (!mProbes && !preWindow && specPreWindowProbes !== undefined && specPreWindowProbes !== null) {
     const extraRatios = normalizeRatioList(specPreWindowProbes, isPlainObject(baseline) ? ownProp(baseline, 'preWindow') : baseline);
-    const extraPassFlag = isPlainObject(specPreWindowProbes) ? ownProp(specPreWindowProbes, 'pass') !== false : true;
+    const prePassRaw = isPlainObject(specPreWindowProbes) ? ownProp(specPreWindowProbes, 'pass') : undefined;
+    const extraPassFlag = isPlainObject(specPreWindowProbes)
+      ? (prePassRaw === undefined || prePassRaw === true)
+      : true;
     preWindowOk = extraPassFlag && ratioListOk(extraRatios, p);
   }
   if (!mProbes && !postWindow && specPostWindowProbes !== undefined && specPostWindowProbes !== null) {
     const extraRatios = normalizeRatioList(specPostWindowProbes, isPlainObject(baseline) ? ownProp(baseline, 'postWindow') : baseline);
-    const extraPassFlag = isPlainObject(specPostWindowProbes) ? ownProp(specPostWindowProbes, 'pass') !== false : true;
+    const postPassRaw = isPlainObject(specPostWindowProbes) ? ownProp(specPostWindowProbes, 'pass') : undefined;
+    const extraPassFlag = isPlainObject(specPostWindowProbes)
+      ? (postPassRaw === undefined || postPassRaw === true)
+      : true;
     postWindowOk = extraPassFlag && ratioListOk(extraRatios, p);
   }
 
@@ -436,9 +461,13 @@ export function evaluateCleanWindow(input = {}, options = {}) {
     const preLockRequired = ownProp(m, 'preLockProbeRequired');
     preLockOk = preLockRequired !== READ_FAILED && preLockRequired !== true;
   } else {
-    const preLockRatios = Array.isArray(ownProp(preLockProbe, 'ratioValues')) ? ownProp(preLockProbe, 'ratioValues') : [];
+    const preLockRatiosRaw = ownProp(preLockProbe, 'ratioValues');
+    const preLockRatios = preLockRatiosRaw !== undefined && safeIsArray(preLockRatiosRaw) ? preLockRatiosRaw : [];
     const preLockDev = ownProp(preLockProbe, 'maxDeviationPct');
-    preLockOk = preLockDev !== null
+    const preLockPassRaw = ownProp(preLockProbe, 'pass');
+    preLockOk = preLockPassRaw !== READ_FAILED
+      && (preLockPassRaw === undefined || preLockPassRaw === true)
+      && preLockDev !== null
       && preLockDev !== undefined
       && typeof preLockDev === 'number'
       && Number.isFinite(preLockDev)
@@ -462,7 +491,8 @@ export function evaluateCleanWindow(input = {}, options = {}) {
     ? strictNotFalse(m, 'allLoadsOk')
     : typeof maxLoad === 'number' && Number.isFinite(maxLoad) && maxLoad >= 0 && maxLoad < p.maxLoadPct && strictNotFalse(m, 'allLoadsOk');
 
-  const sampleCounts = isPlainObject(ownProp(m, 'sampleCounts')) ? ownProp(m, 'sampleCounts') : {};
+  const sampleCountsRaw = ownProp(m, 'sampleCounts');
+  const sampleCounts = isPlainObject(sampleCountsRaw) ? sampleCountsRaw : {};
   checks.sampleCountsMeetMinimum = Object.keys(p.minSampleCounts).every((block) => {
     const minN = p.minSampleCounts[block];
     if (!hasOwnKey(sampleCounts, block)) return 0 >= minN;
@@ -482,7 +512,7 @@ export function evaluateCleanWindow(input = {}, options = {}) {
     windowValidFailedChecks: failedChecks.slice(),
     checks,
     reasons,
-    exclusiveWindow: ownProp(m, 'lockCreatedByWrapper') === true
+    exclusiveWindow: lockCreatedByWrapperRaw === true
       && (ownProp(m, 'lockHeldThroughout') === true || ownProp(m, 'lockHeldThroughoutOuterRun') === true)
       && (lockMissing ?? 0) === 0
       && (outerLockMissing ?? 0) === 0,
@@ -515,7 +545,7 @@ function readCheckEvidence(check, m) {
     case 'functionalPass': return ownProp(m, 'functionalPass');
     case 'probesPass': return ownProp(m, 'probesPass');
     case 'allLoadsOk': return { maxLoadPctObserved: ownProp(m, 'maxLoadPctObserved'), allLoadsOk: ownProp(m, 'allLoadsOk') };
-    case 'sampleCountsMeetMinimum': return ownProp(m, 'sampleCounts');
+    case 'sampleCountsMeetMinimum': return undefined;
     default: return undefined;
   }
 }

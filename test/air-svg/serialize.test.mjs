@@ -326,8 +326,22 @@ test('drops elements with invalid or non-allowlisted SVG tag names (P1-1)', () =
   const doc = makeDoc();
   const svg = parseSvg(doc, '<svg viewBox="0 0 24 24"><circle r="2"/></svg>');
   const ns = 'http://www.w3.org/2000/svg';
-  svg.appendChild(doc.createElementNS(ns, 'g><script>globalThis.pwned=1</script>'));
-  svg.appendChild(doc.createElementNS(ns, 'g onclick="alert(1)"'));
+  // document.createElementNS now spec-validates names (M1033), so hostile names
+  // with markup/spaces can no longer be manufactured via the document. Probe the
+  // serializers defense-in-depth allowlist directly with element-like nodes
+  // pushed into childNodes (serializeSvgNode accepts duck-typed nodes), and keep
+  // the two spec-valid names via real createElementNS for the same drop path.
+  const hostile = (tagName) => ({
+    nodeType: 1,
+    tagName,
+    localName: tagName,
+    nodeName: tagName.toUpperCase(),
+    childNodes: [],
+    _attrs: new Map(),
+    style: {},
+  });
+  svg.childNodes.push(hostile('g><script>globalThis.pwned=1</script>'));
+  svg.childNodes.push(hostile('g onclick="alert(1)"'));
   svg.appendChild(doc.createElementNS(ns, 'SCRIPT'));
   svg.appendChild(doc.createElementNS(ns, 'unknown-widget'));
   const out = serializeSvgNode(svg);

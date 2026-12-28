@@ -1,0 +1,134 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { el, text, charMeasurer, makeStyle, getStyleRecord } from './helpers.mjs';
+import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
+
+const VP = { width: 200, height: 100 };
+function baseOpts(extra = {}) { return { getStyleRecord, viewport: { ...VP }, ...extra }; }
+function assertMatchesFresh(root, opts, actualRes, nodesToCheck) {
+  const fresh = createLayoutEngine().layoutTree(root, opts);
+  for (const n of nodesToCheck) {
+    const e = fresh.nodes.get(n), g = actualRes.nodes.get(n);
+    assert.ok(e && g);
+    assert.equal(g.x, e.x); assert.equal(g.y, e.y); assert.equal(g.w, e.w); assert.equal(g.h, e.h);
+  }
+}
+
+test('M1044 r2 P1: adding previously-absent hook does not throw and relayouts', () => {
+  const child = el({ width: 40, height: 20 });
+  const root = el({ width: 200 }, [child]);
+  const e = createLayoutEngine();
+  const r1 = e.layoutTree(root, baseOpts());
+  assert.equal(e.layoutTree(root, baseOpts()), r1, 'sanity hit');
+  for (const [name, val] of [['getFlexBasis', () => '60px'], ['getAspectRatio', () => '2'], ['getVerticalAlign', () => 'middle'], ['getMarginAuto', () => true], ['getPseudoContent', () => null]]) {
+    const r2 = e.layoutTree(root, baseOpts({ [name]: val }));
+    assert.ok(r2.nodes.get(child), name + ' relayout without throw');
+    // drop it again: previously-present -> absent also graceful
+    const r3 = e.layoutTree(root, baseOpts());
+    assert.ok(r3.nodes.get(child), name + ' removal without throw');
+  }
+});
+
+test('M1044 r2 P1: margin shorthand key (string + in-place array) and lowercase alias invalidate', () => {
+  // keep marginLeft pinned so that dropping it cannot mask the margin-key gap
+  const child = el({ width: 40, height: 20 }, [], { style: { marginLeft: '0', margin: ['0', '0'] } });
+  const root = el({ width: 200 }, [child]);
+  const e = createLayoutEngine();
+  const opts = baseOpts();
+  let r = e.layoutTree(root, opts);
+  assert.equal(r.nodes.get(child).x, 0);
+  assert.equal(e.layoutTree(root, opts), r);
+  child.style.margin[1] = 'auto';
+  r = e.layoutTree(root, opts);
+  assert.notEqual(r.nodes.get(child).x, 0, 'in-place margin array edit misses (x fresh=' + createLayoutEngine().layoutTree(root, opts).nodes.get(child).x + ')');
+  assertMatchesFresh(root, opts, r, [child]);
+  child.style.margin = '0 auto';
+  r = e.layoutTree(root, opts);
+  assertMatchesFresh(root, opts, r, [child]);
+  // lowercase alias
+  const c2 = el({ width: 40, height: 20 }, [], { style: { marginleft: '0' } });
+  const root2 = el({ width: 200 }, [c2]);
+  const e2 = createLayoutEngine();
+  const o2 = baseOpts();
+  const a = e2.layoutTree(root2, o2);
+  assert.equal(a.nodes.get(c2).x, 0);
+  c2.style.marginleft = 'auto';
+  const b = e2.layoutTree(root2, o2);
+  assert.equal(b.nodes.get(c2).x, 160, 'lowercase marginleft auto centers');
+  assertMatchesFresh(root2, o2, b, [c2]);
+});
+
+test('M1044 r2 P1: getPropertyValue consulted even when cssText is a string', () => {
+  // M679 shape: empty cssText decl falls through to getPropertyValue
+  const ib = el({ display: 'inline-block', width: 30, height: 10 }, [], {
+    style: {
+      cssText: 'vertical-align: ; color: red',
+      getPropertyValue: (p) => (p === 'vertical-align' ? 'baseline' : ''),
+    },
+  });
+  const root = el({ width: 800 }, [text('hi'), ib]);
+  const opts = baseOpts({ measureTextRun: charMeasurer(10, 20), viewport: { width: 800, height: 100 } });
+  const e = createLayoutEngine();
+  let r = e.layoutTree(root, opts);
+  assert.equal(r.nodes.get(ib).y, 10, 'baseline');
+  ib.style.getPropertyValue = (p) => (p === 'vertical-align' ? 'middle' : '');
+  r = e.layoutTree(root, opts);
+  assert.equal(r.nodes.get(ib).y, 5, 'middle after getPropertyValue change');
+  assertMatchesFresh(root, opts, r, [ib]);
+  // aspect-ratio via getPropertyValue with empty cssText
+  const box = el({ width: 40, height: 'auto' }, [], {
+    style: { cssText: '', getPropertyValue: (p) => (p === 'aspect-ratio' ? '' : '') },
+  });
+  const root2 = el({ width: 200 }, [box]);
+  const opts2 = baseOpts();
+  const e2 = createLayoutEngine();
+  const s1 = e2.layoutTree(root2, opts2);
+  assert.equal(s1.nodes.get(box).h, 0);
+  box.style.getPropertyValue = (p) => (p === 'aspect-ratio' ? '2' : '');
+  const s2 = e2.layoutTree(root2, opts2);
+  assert.notEqual(s2.nodes.get(box).h, 0, 'aspect-ratio via getPropertyValue invalidates');
+  assertMatchesFresh(root2, opts2, s2, [box]);
+});
+
+test('M1044 r2 P1: plain-object svg attributes.viewBox invalidates', () => {
+  const svg = {
+    tag: 'svg', nodeType: 1, record: makeStyle({}),
+    attributes: { viewBox: '0 0 24 24' },
+  };
+  const root = el({ width: 200 }, [svg]);
+  const opts = baseOpts();
+  const e = createLayoutEngine();
+  const r1 = e.layoutTree(root, opts);
+  const w1 = r1.nodes.get(svg).w;
+  assert.equal(e.layoutTree(root, opts), r1);
+  svg.attributes.viewBox = '0 0 48 24';
+  const r2 = e.layoutTree(root, opts);
+  assert.notEqual(r2.nodes.get(svg).w, w1, 'viewBox mutation misses');
+  assertMatchesFresh(root, opts, r2, [svg]);
+});
+
+test('M1044 r2 P2: StyleRecord side-field change with fresh hook closure invalidates (valueEq)', () => {
+  const child = el({ width: 40, height: 0 });
+  const root = el({ width: 200 }, [child]);
+  const makeHook = (ar) => () => {
+    const rec = makeStyle({ width: 40, height: 0 });
+    rec.aspectRatio = ar;
+    return rec;
+  };
+  // Drive aspect-ratio through pseudo style is awkward; use record side-field via getStyleRecord wrapper instead:
+  // Simpler: getPseudoStyle returning StyleRecord with side field, fresh closure each pass.
+  const origin = el({ width: 100, height: 100 });
+  const root2 = el({ width: 200 }, [origin]);
+  const e = createLayoutEngine();
+  const opts1 = baseOpts({ getPseudoStyle: (n, p) => (p === '::before' ? (() => { const r = makeStyle({ display: 'block', width: 'auto', height: 20 }); r.aspectRatio = '1 / 1'; return r; })() : null) });
+  const r1 = e.layoutTree(root2, opts1);
+  const before1 = r1.pseudos.get(origin)?.get('::before');
+  assert.ok(before1, 'pseudo box produced pass1');
+  const opts2 = baseOpts({ getPseudoStyle: (n, p) => (p === '::before' ? (() => { const r = makeStyle({ display: 'block', width: 'auto', height: 20 }); r.aspectRatio = '4 / 1'; return r; })() : null) });
+  const r2 = e.layoutTree(root2, opts2);
+  const fresh = createLayoutEngine().layoutTree(root2, opts2);
+  const fBefore = fresh.pseudos.get(origin)?.get('::before');
+  assert.ok(fBefore);
+  assert.equal(r2.pseudos.get(origin).get('::before').w, fBefore.w, 'pseudo width matches fresh engine (side field compared)');
+  assert.equal(e.getStats().cacheHits >= 0, true);
+});

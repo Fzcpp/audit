@@ -21,6 +21,25 @@
 // its (propagating) host release, so a throwing release still replaces the
 // entry instead of leaving the old ready texture registered under the new
 // descriptor.
+// M1054: flipY/premultiply orientation convention mirrors the uploader.
+// AIR batch TEXTURE_QUAD applies `toPremul(texel * vColor)` and blends
+// (ONE, ONE_MINUS_SRC_ALPHA), and batch packing never sets UV_FLIP_Y, so
+// DEFAULT uploads must be unpremultiplied + unflipped (texture-manager pins
+// UNPACK_PREMULTIPLY_ALPHA_WEBGL / UNPACK_FLIP_Y_WEBGL off and has no
+// flipY/premultiply support). Explicit `premultiplyAlpha: true` / `flipY: true`
+// hints are an OPT-OUT of that convention for pixel-data (`data`) loads
+// ONLY: the bytes are transformed ONCE in-process before createTexture and
+// `premultiplyAlpha: false, flipY: false` are forwarded to createTexture so
+// GL never transforms them a second time (same as air-assembly
+// texture-pipeline.mjs buildCreateOptions). Callers opting in must pair
+// matching blend/UV state themselves. A native source/image hint is never
+// applied (always false at upload). Precedence: decoded hint > entry hint >
+// registry option `premultiplyAlpha` / `flipY` default (false).
+//
+// GL context state preservation (M1054): `startLoad` wraps createTexture in
+// withUploadStatePreserved so the manager's pinned UNPACK_* states, unit-0
+// binding and active texture unit never leak into a game's Three.js
+// uploads/draws after load() resolves (or rejects).
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -111,6 +130,30 @@ function buildTextureOptions(entry, decoded) {
   if (format !== undefined) opts.format = format;
   if (entry.filter !== undefined) opts.filter = entry.filter;
   if (entry.wrap !== undefined) opts.wrap = entry.wrap;
+  // M1054: forward the uploader-default filter/wrap when the entry carries
+  // none, so a registry-level `filter: 'nearest'` / `wrap: 'repeat'`
+  // decision is not silently dropped (the manager would otherwise default
+  // to linear/clamp). Entry values above already won.
+  if (opts.filter === undefined && entry.defaultFilter !== undefined) opts.filter = entry.defaultFilter;
+  if (opts.wrap === undefined && entry.defaultWrap !== undefined) opts.wrap = entry.defaultWrap;
+  // M1054: flipY/premultiply. Request precedence: decoded hint > entry
+  // hint > registry default. Only a pixel-`data` payload applies the
+  // transform (in-process, below); GL flags are always forwarded false so
+  // createTexture never premultiplies/flips a second time and native
+  // sources land unpremultiplied + unflipped under the manager's UNPACK pin.
+  const premultiplyRequest = resolveBoolHintOf(decoded, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha'])
+    ?? entry.premultiplyHint
+    ?? (entry.defaultPremultiplyAlpha === true);
+  const flipYRequest = resolveBoolHintOf(decoded, ['flipY', 'flipYWebGL'])
+    ?? entry.flipYHint
+    ?? (entry.defaultFlipY === true);
+  const appliedPremultiply = data !== undefined ? premultiplyRequest : false;
+  const appliedFlipY = data !== undefined ? flipYRequest : false;
+  opts.premultiplyAlpha = false;
+  opts.flipY = false;
+  if (data !== undefined) {
+    opts.data = transformPixelData(data, width, height, appliedPremultiply, appliedFlipY);
+  }
   // M934: M912 sampling hints. A decoded result or the registered entry
   // carrying sampling:'nearest' / imageRendering:'pixelated'|'crisp-edges'
   // (or an explicit filter:'nearest' on the decoded result) forwards the
@@ -141,11 +184,328 @@ function buildTextureOptions(entry, decoded) {
   return opts;
 }
 
+// M1054: boolean transform-hint reader mirroring the uploader's
+// resolveBoolHint vocabulary — first present field wins, string spellings
+// ('true'/'premultiply'/'flip'...) resolve, hostile getters degrade to null.
+function resolveBoolHintOf(obj, names) {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return null;
+  for (const name of names) {
+    let raw;
+    try {
+      raw = obj[name];
+    } catch (_readError) {
+      return null;
+    }
+    if (raw === undefined || raw === null) continue;
+    if (typeof raw === 'string') {
+      const s = raw.trim().toLowerCase();
+      if (s === 'true' || s === '1' || s === 'yes' || s === 'premultiply' || s === 'premultiplied' || s === 'flip' || s === 'flipped') return true;
+      if (s === 'false' || s === '0' || s === 'no' || s === 'none' || s === 'unpremultiplied') return false;
+      continue;
+    }
+    return Boolean(raw);
+  }
+  return null;
+}
+
+// M1054: in-process premultiply/flipY for raw RGBA byte payloads (the only
+// path where the manager's UNPACK pin does not already decide the result).
+// Mirrors air-assembly texture-pipeline applyPixelTransforms.
+function transformPixelData(data, width, height, premultiply, flipY) {
+  if (!premultiply && !flipY) return data;
+  let bytes = null;
+  if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+  else if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) bytes = data;
+  else return data;
+  const out = new Uint8Array(bytes.length);
+  out.set(bytes);
+  if (premultiply) {
+    for (let i = 0; i + 3 < out.length; i += 4) {
+      const a = out[i + 3];
+      if (a === 255) continue;
+      out[i] = Math.round((out[i] * a) / 255);
+      out[i + 1] = Math.round((out[i + 1] * a) / 255);
+      out[i + 2] = Math.round((out[i + 2] * a) / 255);
+    }
+  }
+  if (flipY) {
+    const rowBytes = width * 4;
+    if (rowBytes > 0 && out.length >= rowBytes * height) {
+      const tmp = new Uint8Array(rowBytes);
+      for (let y = 0; y < Math.floor(height / 2); y += 1) {
+        const top = y * rowBytes;
+        const bottom = (height - 1 - y) * rowBytes;
+        tmp.set(out.subarray(top, top + rowBytes));
+        out.set(out.subarray(bottom, bottom + rowBytes), top);
+        out.set(tmp, bottom);
+      }
+    }
+  }
+  return out;
+}
+
 function safeCreateTextureRead(manager) {
   try {
     return manager ? manager.createTexture : undefined;
   } catch (_createReadError) {
     return undefined;
+  }
+}
+
+const UPLOAD_GL_ENUM_DEFAULTS = Object.freeze({
+  TEXTURE_2D: 0x0de1,
+  TEXTURE_BINDING_2D: 0x8069,
+  ACTIVE_TEXTURE: 0x84e0,
+  TEXTURE0: 0x84c0,
+  UNPACK_ALIGNMENT: 0x0cf5,
+  UNPACK_SKIP_PIXELS: 0x0cf4,
+  UNPACK_SKIP_ROWS: 0x0cf6,
+  UNPACK_FLIP_Y_WEBGL: 0x9240,
+  UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+});
+
+function readPropSafe(obj, name) {
+  try {
+    return obj ? obj[name] : undefined;
+  } catch (_err) {
+    return undefined;
+  }
+}
+
+function glEnumOf(gl, name) {
+  const value = readPropSafe(gl, name);
+  return typeof value === 'number' ? value : UPLOAD_GL_ENUM_DEFAULTS[name];
+}
+
+function readBoundTexture2DSafe(gl, getParameter, bindingEnum) {
+  // Mirror texture-manager savePrimaryBinding (M908): minimal mocks that omit
+  // the TEXTURE_BINDING_2D constant may return null from getParameter for
+  // unknown pnames even while a texture is bound — never unbind unit 0 based
+  // on that fake null.
+  const constVal = readPropSafe(gl, 'TEXTURE_BINDING_2D');
+  if (constVal === undefined || constVal === null) return { known: false, handle: null };
+  if (typeof getParameter !== 'function') return { known: false, handle: null };
+  try {
+    const handle = getParameter.call(gl, bindingEnum);
+    if (handle === null || typeof handle === 'object' || typeof handle === 'function') {
+      return { known: true, handle };
+    }
+    return { known: false, handle: null };
+  } catch (_err) {
+    return { known: false, handle: null };
+  }
+}
+
+function captureUploadGLState(manager, fallbackGl) {
+  const managerGl = readPropSafe(manager, 'gl');
+  const isContext = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
+  const gl = isContext(managerGl) ? managerGl : (isContext(fallbackGl) ? fallbackGl : null);
+  if (!gl) {
+    const saveForDraw = readPropSafe(manager, 'saveUploadContextForDraw');
+    if (typeof saveForDraw === 'function') {
+      try {
+        return { mode: 'manager', manager, saved: saveForDraw.call(manager) };
+      } catch (_err) {
+        // Fall through to a no-op token when even the manager snapshot fails.
+      }
+    }
+    return { mode: 'none' };
+  }
+
+  const getParameter = readPropSafe(gl, 'getParameter');
+  const activeTexture = readPropSafe(gl, 'activeTexture');
+  const pixelStorei = readPropSafe(gl, 'pixelStorei');
+  const bindTexture = readPropSafe(gl, 'bindTexture');
+  const canQuery = typeof getParameter === 'function';
+  const canSwitch = typeof activeTexture === 'function';
+  const texture0 = glEnumOf(gl, 'TEXTURE0');
+  const activeTexEnum = glEnumOf(gl, 'ACTIVE_TEXTURE');
+  const binding2dEnum = glEnumOf(gl, 'TEXTURE_BINDING_2D');
+  const texture2dEnum = glEnumOf(gl, 'TEXTURE_2D');
+
+  const unpack = [];
+  if (canQuery) {
+    for (const name of ['UNPACK_SKIP_PIXELS', 'UNPACK_SKIP_ROWS', 'UNPACK_FLIP_Y_WEBGL', 'UNPACK_PREMULTIPLY_ALPHA_WEBGL', 'UNPACK_ALIGNMENT']) {
+      const pname = glEnumOf(gl, name);
+      try {
+        const value = getParameter.call(gl, pname);
+        if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+          unpack.push([pname, value]);
+        }
+      } catch (_err) {
+        // Skip unreadable unpack state rather than guessing a host value.
+      }
+    }
+  }
+
+  let savedActiveUnit = null;
+  if (canQuery) {
+    try {
+      const v = getParameter.call(gl, activeTexEnum);
+      if (typeof v === 'number' && Number.isFinite(v)) savedActiveUnit = v;
+    } catch (_err) {
+      // Unknown active unit: never guess a switch target.
+    }
+  }
+
+  const activeBinding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+  let unit0Binding = { known: false, handle: null };
+  if (savedActiveUnit !== null && canSwitch) {
+    let switched = false;
+    try {
+      if (savedActiveUnit !== texture0) {
+        activeTexture.call(gl, texture0);
+        switched = true;
+      }
+      unit0Binding = readBoundTexture2DSafe(gl, getParameter, binding2dEnum);
+    } catch (_err) {
+      unit0Binding = { known: false, handle: null };
+    } finally {
+      if (switched) {
+        try {
+          activeTexture.call(gl, savedActiveUnit);
+        } catch (_restoreErr) {
+          savedActiveUnit = null;
+        }
+      }
+    }
+  }
+
+  let managerFallback = null;
+  const saveForDraw = readPropSafe(manager, 'saveUploadContextForDraw');
+  if (typeof saveForDraw === 'function') {
+    try { managerFallback = saveForDraw.call(manager); } catch (_err) { managerFallback = null; }
+  }
+
+  return {
+    mode: 'gl',
+    manager,
+    managerFallback,
+    gl,
+    unpack,
+    texture2dEnum,
+    texture0,
+    activeTexEnum,
+    savedActiveUnit,
+    activeBinding,
+    unit0Binding,
+    pixelStorei,
+    bindTexture,
+    activeTexture: canSwitch ? activeTexture : null,
+    getParameter: canQuery ? getParameter : null,
+  };
+}
+
+function restoreUploadGLState(state) {
+  if (!state || state.mode === 'none') return;
+  if (state.mode === 'manager') {
+    const restoreForDraw = readPropSafe(state.manager, 'restoreUploadContextForDraw');
+    if (typeof restoreForDraw === 'function') {
+      try { restoreForDraw.call(state.manager, state.saved); } catch (_err) { /* best-effort */ }
+    }
+    return;
+  }
+
+  const { gl, manager } = state;
+  const { pixelStorei, bindTexture, activeTexture, getParameter, texture2dEnum, texture0, savedActiveUnit } = state;
+  if (typeof pixelStorei === 'function') {
+    for (const [pname, value] of state.unpack) {
+      try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+    }
+  }
+
+  if (!state.unit0Binding.known && state.managerFallback) {
+    const restoreForDraw = readPropSafe(manager, 'restoreUploadContextForDraw');
+    if (typeof restoreForDraw === 'function') {
+      try {
+        restoreForDraw.call(manager, state.managerFallback);
+      } catch (_err) {
+        const invalidateU0 = readPropSafe(manager, 'invalidateUnitZeroBindingCache');
+        if (typeof invalidateU0 === 'function') {
+          try { invalidateU0.call(manager); } catch (_e) { /* best-effort */ }
+        }
+      }
+    }
+    // Re-apply raw-saved unpack values after any manager-context restore so
+    // every host unpack flag wins over manager defaults.
+    if (typeof pixelStorei === 'function') {
+      for (const [pname, value] of state.unpack) {
+        try { pixelStorei.call(gl, pname, value); } catch (_err) { /* best-effort */ }
+      }
+    }
+  }
+
+  let unit0HandledByManager = false;
+  if (state.unit0Binding.known) {
+    const restorePrimary = readPropSafe(manager, 'restorePrimaryBinding');
+    if (typeof restorePrimary === 'function') {
+      try {
+        restorePrimary.call(manager, state.unit0Binding.handle);
+        unit0HandledByManager = true;
+      } catch (_err) {
+        unit0HandledByManager = false;
+      }
+    }
+  }
+
+  if (!unit0HandledByManager && state.unit0Binding.known && typeof bindTexture === 'function') {
+    if (activeTexture) {
+      try {
+        activeTexture.call(gl, texture0);
+        bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
+      } catch (_err) {
+        // Fall through to active-unit restoration below.
+      }
+    } else if (savedActiveUnit === null || savedActiveUnit === texture0) {
+      try {
+        bindTexture.call(gl, texture2dEnum, state.unit0Binding.handle);
+      } catch (_err) { /* best-effort */ }
+    }
+  }
+
+  const targetActiveUnit = savedActiveUnit !== null
+    ? savedActiveUnit
+    : (() => {
+      if (!getParameter) return null;
+      try {
+        const v = getParameter.call(gl, state.activeTexEnum);
+        return typeof v === 'number' && Number.isFinite(v) ? v : null;
+      } catch (_err) {
+        return null;
+      }
+    })();
+
+  if (typeof bindTexture === 'function' && state.activeBinding.known) {
+    try {
+      if (activeTexture && targetActiveUnit !== null) {
+        activeTexture.call(gl, targetActiveUnit);
+      }
+      if (!activeTexture || targetActiveUnit === null || targetActiveUnit !== texture0 || !unit0HandledByManager) {
+        bindTexture.call(gl, texture2dEnum, state.activeBinding.handle);
+      }
+    } catch (_err) {
+      // best-effort
+    }
+  }
+
+  if (activeTexture && targetActiveUnit !== null) {
+    try { activeTexture.call(gl, targetActiveUnit); } catch (_err) { /* best-effort */ }
+  }
+
+  if (!unit0HandledByManager) {
+    const invalidateUnit0 = readPropSafe(manager, 'invalidateUnitZeroBindingCache');
+    if (typeof invalidateUnit0 === 'function') {
+      try { invalidateUnit0.call(manager); } catch (_err) { /* best-effort */ }
+    }
+  }
+}
+
+function withUploadStatePreserved(manager, fallbackGl, fn) {
+  const state = captureUploadGLState(manager, fallbackGl);
+  try {
+    return fn();
+  } finally {
+    restoreUploadGLState(state);
   }
 }
 
@@ -160,6 +520,32 @@ export function createImageRegistry(options = {}) {
   const decodeOption = readOption(options, 'decodeImageBytes');
   const decodeImageBytes = decodeOption === UNREADABLE_OPTION ? undefined : decodeOption;
   const textureManager = managerOption;
+  const glOption = readOption(options, 'gl');
+  const glFallback = glOption !== UNREADABLE_OPTION && glOption !== null && typeof glOption === 'object' ? glOption : null;
+
+  // M1054: registry-wide defaults forwarded to every load (an entry or
+  // decoded hint always wins). Guarded reads (M861 discipline): unreadable
+  // options degrade to the documented defaults (linear/clamp/false/false).
+  const defaultFilterOption = isObjectLike(options) ? readOption(options, 'filter') : undefined;
+  const defaultFilter = defaultFilterOption === UNREADABLE_OPTION || defaultFilterOption === undefined || defaultFilterOption === null
+    ? undefined
+    : (typeof defaultFilterOption === 'string' && (defaultFilterOption.trim().toLowerCase() === 'linear' || defaultFilterOption.trim().toLowerCase() === 'nearest')
+      ? defaultFilterOption.trim().toLowerCase()
+      : undefined);
+  const defaultWrapOption = isObjectLike(options) ? readOption(options, 'wrap') : undefined;
+  const defaultWrap = defaultWrapOption === UNREADABLE_OPTION || defaultWrapOption === undefined || defaultWrapOption === null
+    ? undefined
+    : (typeof defaultWrapOption === 'string' && (defaultWrapOption.trim().toLowerCase() === 'clamp' || defaultWrapOption.trim().toLowerCase() === 'repeat')
+      ? defaultWrapOption.trim().toLowerCase()
+      : undefined);
+  const premultiplyDefaultOption = isObjectLike(options) ? readOption(options, 'premultiplyAlpha') : undefined;
+  const defaultPremultiplyAlpha = premultiplyDefaultOption === UNREADABLE_OPTION || premultiplyDefaultOption === undefined || premultiplyDefaultOption === null
+    ? false
+    : resolveBoolHintOf({ premultiplyAlpha: premultiplyDefaultOption }, ['premultiplyAlpha']) === true;
+  const flipYDefaultOption = isObjectLike(options) ? readOption(options, 'flipY') : undefined;
+  const defaultFlipY = flipYDefaultOption === UNREADABLE_OPTION || flipYDefaultOption === undefined || flipYDefaultOption === null
+    ? false
+    : resolveBoolHintOf({ flipY: flipYDefaultOption }, ['flipY']) === true;
 
   const resources = new Map();
   let generation = 0;
@@ -208,6 +594,11 @@ export function createImageRegistry(options = {}) {
     // the existing entry is touched).
     const sampling = descriptor.sampling;
     const imageRendering = descriptor.imageRendering;
+    // M1054: snapshot the flipY/premultiply hints with the same
+    // no-displace discipline (a throwing hint getter fails the
+    // re-registration before the existing entry is touched).
+    const premultiplyHint = resolveBoolHintOf(descriptor, ['premultiply', 'premultiplyAlpha', 'premultipliedAlpha']);
+    const flipYHint = resolveBoolHintOf(descriptor, ['flipY', 'flipYWebGL']);
     const hasBytes = bytes !== undefined && bytes !== null;
     const hasSource = source !== undefined && source !== null;
     if (!hasBytes && !hasSource) {
@@ -233,6 +624,14 @@ export function createImageRegistry(options = {}) {
       format,
       filter,
       wrap,
+      // M1054: registry-wide defaults (buildTextureOptions forwards them
+      // when the entry carries no filter/wrap/hint of its own).
+      defaultFilter,
+      defaultWrap,
+      defaultPremultiplyAlpha,
+      defaultFlipY,
+      premultiplyHint,
+      flipYHint,
       sampling,
       imageRendering,
       state: 'registered',
@@ -274,14 +673,16 @@ export function createImageRegistry(options = {}) {
         // 'error', getError/getStats recorded) instead of escaping run().
         // On a failed read, re-read unguarded inside this try so the
         // getter's own error is the recorded settle.
-        const createTextureFn = safeCreateTextureRead(textureManager);
-        if (createTextureFn === undefined) {
-          texId = textureManager.createTexture(buildTextureOptions(entry, decoded));
-        } else if (typeof createTextureFn !== 'function') {
-          throw new TypeError('image-registry.load: textureManager.createTexture is not available');
-        } else {
-          texId = createTextureFn.call(textureManager, buildTextureOptions(entry, decoded));
-        }
+        texId = withUploadStatePreserved(textureManager, glFallback, () => {
+          const createTextureFn = safeCreateTextureRead(textureManager);
+          if (createTextureFn === undefined) {
+            return textureManager.createTexture(buildTextureOptions(entry, decoded));
+          }
+          if (typeof createTextureFn !== 'function') {
+            throw new TypeError('image-registry.load: textureManager.createTexture is not available');
+          }
+          return createTextureFn.call(textureManager, buildTextureOptions(entry, decoded));
+        });
 
         if (capturedGeneration !== generation || resources.get(resourceId) !== entry) {
           releaseTextureBestEffort(texId);

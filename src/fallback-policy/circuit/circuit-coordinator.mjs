@@ -35,7 +35,7 @@ function isObject(value) {
 }
 
 function isSlotHandle(value) {
-  return isObject(value) && Number.isInteger(value.slotId) && value.slotId > 0;
+  return slotIdOfHandle(value) !== null;
 }
 
 function isM20HandleObject(value) {
@@ -102,54 +102,183 @@ function tcRawOrNull(optTc, coordinator) {
   return null;
 }
 
+function safeDescribeValue(value) {
+  try {
+    if (typeof value === 'string') return "'" + value + "'";
+    return String(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
+function safeReadField(obj, key, label) {
+  try {
+    return obj[key];
+  } catch (err) {
+    const detail = err && typeof err.message === 'string' ? err.message : 'unknown error';
+    throw new TypeError(`UnifiedCircuitCoordinator: ${label} could not be read: ${detail}`);
+  }
+}
+
+function isThenableValue(value) {
+  if (!value || (typeof value !== 'object' && typeof value !== 'function')) return false;
+  try {
+    return typeof value.then === 'function';
+  } catch {
+    return false;
+  }
+}
+
+function safeErrorReasonCode(err) {
+  try {
+    if (!err || (typeof err !== 'object' && typeof err !== 'function')) return FALLBACK_REASON_CODES.OTHER;
+    return normalizeReasonCode(err.reasonCode);
+  } catch {
+    return FALLBACK_REASON_CODES.OTHER;
+  }
+}
+
+function safeErrorMessage(err) {
+  try {
+    if (err && typeof err.message === 'string') return err.message;
+    return String(err);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+function slotIdOfHandle(value) {
+  if (!value || typeof value !== 'object') return null;
+  try {
+    const slotId = value.slotId;
+    return Number.isInteger(slotId) && slotId > 0 ? slotId : null;
+  } catch {
+    return null;
+  }
+}
+
+function readMetricsSnapshot(metrics) {
+  try {
+    if (!metrics || typeof metrics.snapshot !== 'function') return null;
+    return metrics.snapshot() || null;
+  } catch {
+    return null;
+  }
+}
+
+function validateCoordinatorMetrics(metrics) {
+  if (!metrics || (typeof metrics !== 'object' && typeof metrics !== 'function')) {
+    throw new TypeError('UnifiedCircuitCoordinator: metrics from createMetrics() is required');
+  }
+  let recordFallback;
+  try {
+    recordFallback = metrics.recordFallback;
+  } catch (err) {
+    throw new TypeError(`UnifiedCircuitCoordinator: metrics.recordFallback could not be read: ${safeErrorMessage(err)}`);
+  }
+  if (typeof recordFallback !== 'function') {
+    throw new TypeError('UnifiedCircuitCoordinator: metrics from createMetrics() is required');
+  }
+  let tierCounts;
+  try {
+    tierCounts = metrics.tierCounts;
+  } catch (err) {
+    throw new TypeError(`UnifiedCircuitCoordinator: metrics.tierCounts could not be read: ${safeErrorMessage(err)}`);
+  }
+  if (!tierCounts || typeof tierCounts !== 'object') {
+    throw new TypeError('UnifiedCircuitCoordinator: metrics from createMetrics() is required');
+  }
+  for (const key of ['l1', 'l2', 'l3', 'pinnedComponents', 'circuitOpened']) {
+    let value;
+    try {
+      value = tierCounts[key];
+    } catch (err) {
+      throw new TypeError(`UnifiedCircuitCoordinator: metrics.tierCounts.${key} could not be read: ${safeErrorMessage(err)}`);
+    }
+    if (!Number.isInteger(value) || value < 0) {
+      throw new TypeError(
+        `UnifiedCircuitCoordinator: metrics.tierCounts.${key} must be a non-negative integer, got ${safeDescribeValue(value)}`,
+      );
+    }
+    let descriptor;
+    try {
+      descriptor = Object.getOwnPropertyDescriptor(tierCounts, key);
+    } catch (err) {
+      throw new TypeError(`UnifiedCircuitCoordinator: metrics.tierCounts.${key} could not be inspected: ${safeErrorMessage(err)}`);
+    }
+    if (!descriptor || descriptor.writable !== true) {
+      throw new TypeError(`UnifiedCircuitCoordinator: metrics.tierCounts.${key} must be writable`);
+    }
+  }
+}
+
 export class UnifiedCircuitCoordinator {
   constructor(options = {}) {
     if (!isObject(options)) {
       throw new TypeError('createUnifiedCircuitCoordinator: options must be an object');
     }
-    const clock = options.clock === undefined ? defaultClock : options.clock;
+    const clockRaw = safeReadField(options, 'clock', 'options.clock');
+    const clock = clockRaw === undefined ? defaultClock : clockRaw;
     if (typeof clock !== 'function') {
       throw new TypeError('UnifiedCircuitCoordinator: clock must be a function');
     }
     this.clock = clock;
 
-    const windowMs = options.windowMs === undefined ? L3_WINDOW_MS : options.windowMs;
+    const windowMsRaw = safeReadField(options, 'windowMs', 'options.windowMs');
+    const windowMs = windowMsRaw === undefined ? L3_WINDOW_MS : windowMsRaw;
     if (typeof windowMs !== 'number' || !Number.isFinite(windowMs) || windowMs <= 0) {
-      throw new RangeError(`UnifiedCircuitCoordinator: windowMs must be a positive finite number, got ${String(windowMs)}`);
+      throw new RangeError(`UnifiedCircuitCoordinator: windowMs must be a positive finite number, got ${safeDescribeValue(windowMs)}`);
     }
     this.windowMs = windowMs;
 
-    const maxL3PerWindow = options.maxL3PerWindow === undefined
-      ? (options.threshold === undefined ? L3_PIN_THRESHOLD : options.threshold)
-      : options.maxL3PerWindow;
+    const maxL3Raw = safeReadField(options, 'maxL3PerWindow', 'options.maxL3PerWindow');
+    let maxL3PerWindow;
+    if (maxL3Raw !== undefined) {
+      maxL3PerWindow = maxL3Raw;
+    } else {
+      const thresholdRaw = safeReadField(options, 'threshold', 'options.threshold');
+      maxL3PerWindow = thresholdRaw === undefined ? L3_PIN_THRESHOLD : thresholdRaw;
+    }
     if (!Number.isInteger(maxL3PerWindow) || maxL3PerWindow < 0 || maxL3PerWindow >= DEFAULT_RING_SIZE) {
       throw new RangeError(`UnifiedCircuitCoordinator: maxL3PerWindow must be an integer in [0, ${DEFAULT_RING_SIZE - 1}]`);
     }
     this.maxL3PerWindow = maxL3PerWindow;
 
-    this.ringSize = options.ringSize === undefined ? DEFAULT_RING_SIZE : options.ringSize;
+    const ringSizeRaw = safeReadField(options, 'ringSize', 'options.ringSize');
+    this.ringSize = ringSizeRaw === undefined ? DEFAULT_RING_SIZE : ringSizeRaw;
     if (!Number.isInteger(this.ringSize) || this.ringSize < 6 || this.maxL3PerWindow >= this.ringSize) {
       throw new RangeError('UnifiedCircuitCoordinator: ringSize must be >= 6 and > maxL3PerWindow');
     }
 
-    this.metrics = options.metrics || createMetrics();
+    const metricsRaw = safeReadField(options, 'metrics', 'options.metrics');
+    this.metrics = metricsRaw || createMetrics();
+    validateCoordinatorMetrics(this.metrics);
     this.fallbackEventsByReason = Object.create(null);
     for (const key of FALLBACK_REASON_KEYS) this.fallbackEventsByReason[key] = 0;
 
     this._bridges = new WeakSet();
     this._bridgeToRaw = new WeakMap();
     this._rawToBridge = new WeakMap();
-    this.tierController = options.tierController ? this._unwrapTierController(options.tierController) : null;
-    this.scheduler = options.scheduler || null;
-    this.policy = options.policy || options.fallbackPolicy || null;
-    this.l3Handler = typeof options.onL3 === 'function'
-      ? options.onL3
-      : (typeof options.l3Handler === 'function' ? options.l3Handler : null);
-    this.onTransition = typeof options.onTransition === 'function' ? options.onTransition : null;
-    this.forwardToTierController = options.forwardToTierController !== false;
-    this.autoRecordSchedulerL3 = options.autoRecordSchedulerL3 !== false;
-    this.reconcileDetachedTierControllers = options.reconcileDetachedTierControllers !== false;
-    this.hookSchedulerMethods = options.hookSchedulerMethods !== false;
+    const tierControllerRaw = safeReadField(options, 'tierController', 'options.tierController');
+    this.tierController = tierControllerRaw ? this._unwrapTierController(tierControllerRaw) : null;
+    this.scheduler = safeReadField(options, 'scheduler', 'options.scheduler') || null;
+    const policyRaw = safeReadField(options, 'policy', 'options.policy');
+    const fallbackPolicyRaw = safeReadField(options, 'fallbackPolicy', 'options.fallbackPolicy');
+    this.policy = policyRaw || fallbackPolicyRaw || null;
+    const onL3Raw = safeReadField(options, 'onL3', 'options.onL3');
+    const l3HandlerRaw = safeReadField(options, 'l3Handler', 'options.l3Handler');
+    this.l3Handler = typeof onL3Raw === 'function'
+      ? onL3Raw
+      : (typeof l3HandlerRaw === 'function' ? l3HandlerRaw : null);
+    const onTransitionRaw = safeReadField(options, 'onTransition', 'options.onTransition');
+    if (onTransitionRaw !== undefined && onTransitionRaw !== null && typeof onTransitionRaw !== 'function') {
+      throw new TypeError('UnifiedCircuitCoordinator: onTransition must be a function');
+    }
+    this.onTransition = typeof onTransitionRaw === 'function' ? onTransitionRaw : null;
+    this.forwardToTierController = safeReadField(options, 'forwardToTierController', 'options.forwardToTierController') !== false;
+    this.autoRecordSchedulerL3 = safeReadField(options, 'autoRecordSchedulerL3', 'options.autoRecordSchedulerL3') !== false;
+    this.reconcileDetachedTierControllers = safeReadField(options, 'reconcileDetachedTierControllers', 'options.reconcileDetachedTierControllers') !== false;
+    this.hookSchedulerMethods = safeReadField(options, 'hookSchedulerMethods', 'options.hookSchedulerMethods') !== false;
     this.hookErrors = [];
 
 
@@ -169,11 +298,21 @@ export class UnifiedCircuitCoordinator {
   }
 
   _recordHookError(err, context) {
-    this.hookErrors.push({ error: err, message: err && err.message ? String(err.message) : String(err), context });
+    const message = safeErrorMessage(err);
+    this.hookErrors.push({ error: err, message, context });
     if (this.onTransition) {
       try {
-        this.onTransition({ type: 'hook-error', context, message: err && err.message ? String(err.message) : String(err) });
+        this.onTransition({ type: 'hook-error', context, message });
       } catch {}
+    }
+  }
+
+  _emitTransition(event) {
+    if (!this.onTransition) return;
+    try {
+      this.onTransition(event);
+    } catch (err) {
+      this._recordHookError(err, 'onTransition');
     }
   }
 
@@ -181,14 +320,29 @@ export class UnifiedCircuitCoordinator {
     let current = tc;
     let hops = 0;
     while (current && isObject(current)) {
-      if (this._bridgeToRaw.has(current)) {
-        current = this._bridgeToRaw.get(current);
+      let mapped;
+      try {
+        mapped = this._bridgeToRaw.has(current) ? this._bridgeToRaw.get(current) : undefined;
+      } catch {
+        mapped = undefined;
+      }
+      if (mapped !== undefined) {
+        current = mapped;
         hops += 1;
         if (hops > 16) break;
         continue;
       }
-      if (current[BRIDGE_MARKER] === true && current.raw) {
-        current = current.raw;
+      let marked = false;
+      let raw;
+      try {
+        marked = current[BRIDGE_MARKER] === true;
+        raw = marked ? current.raw : undefined;
+      } catch {
+        marked = false;
+        raw = undefined;
+      }
+      if (marked && raw) {
+        current = raw;
         hops += 1;
         if (hops > 16) break;
         continue;
@@ -210,15 +364,37 @@ export class UnifiedCircuitCoordinator {
   _now(explicitNow) {
     if (explicitNow !== undefined && explicitNow !== null) {
       if (typeof explicitNow !== 'number' || !Number.isFinite(explicitNow)) {
-        throw new TypeError(`UnifiedCircuitCoordinator: timestamp must be a finite number, got ${String(explicitNow)}`);
+        throw new TypeError(`UnifiedCircuitCoordinator: timestamp must be a finite number, got ${safeDescribeValue(explicitNow)}`);
       }
       return explicitNow;
     }
-    const now = this.clock();
+    let now;
+    try {
+      now = this.clock();
+    } catch {
+      throw new TypeError('UnifiedCircuitCoordinator: clock must return a finite number, got a throwing clock');
+    }
     if (typeof now !== 'number' || !Number.isFinite(now)) {
-      throw new TypeError(`UnifiedCircuitCoordinator: clock must return a finite number, got ${String(now)}`);
+      throw new TypeError(`UnifiedCircuitCoordinator: clock must return a finite number, got ${safeDescribeValue(now)}`);
     }
     return now;
+  }
+
+  _tryNow(fallback = 0) {
+    try {
+      return this._now(undefined);
+    } catch {
+      return fallback;
+    }
+  }
+
+  _countInWindowSafe(state, nowMs) {
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : this._tryNow(0);
+    try {
+      return state.tracker.countInWindow(now);
+    } catch {
+      return 0;
+    }
   }
 
   _resolveKey(idOrHandle) {
@@ -244,10 +420,12 @@ export class UnifiedCircuitCoordinator {
     }
     // 2) Handle objects: look up namespaced M20 slot key (never bare numeric business IDs):
     if (isObject(idOrHandle)) {
-      const st2 = idOrHandle.mergedInto;
-      if (st2 && st2.aliases) return st2;
-      if (isSlotHandle(idOrHandle)) {
-        const slotKey = this._aliasToKey.get('m20slot:' + idOrHandle.slotId);
+      let mergedInto;
+      try { mergedInto = idOrHandle.mergedInto; } catch { mergedInto = undefined; }
+      if (mergedInto && mergedInto.aliases) return mergedInto;
+      const slotId = slotIdOfHandle(idOrHandle);
+      if (slotId !== null) {
+        const slotKey = this._aliasToKey.get('m20slot:' + slotId);
         if (slotKey !== undefined && this._components.has(slotKey)) {
           const st = this._components.get(slotKey);
           if (!st.mergedInto) return st;
@@ -257,12 +435,16 @@ export class UnifiedCircuitCoordinator {
           if (candidate.handles.has(idOrHandle)) return candidate;
         }
       }
-      if (idOrHandle.componentId !== undefined && idOrHandle.componentId !== null && idOrHandle.componentId !== idOrHandle) {
-        const viaComp = this._resolveState(idOrHandle.componentId);
+      let nestedComponentId;
+      let nestedInstanceId;
+      try { nestedComponentId = idOrHandle.componentId; } catch { nestedComponentId = undefined; }
+      try { nestedInstanceId = idOrHandle.instanceId; } catch { nestedInstanceId = undefined; }
+      if (nestedComponentId !== undefined && nestedComponentId !== null && nestedComponentId !== idOrHandle) {
+        const viaComp = this._resolveState(nestedComponentId);
         if (viaComp) return viaComp;
       }
-      if (idOrHandle.instanceId !== undefined && idOrHandle.instanceId !== null && idOrHandle.instanceId !== idOrHandle) {
-        const viaInst = this._resolveState(idOrHandle.instanceId);
+      if (nestedInstanceId !== undefined && nestedInstanceId !== null && nestedInstanceId !== idOrHandle) {
+        const viaInst = this._resolveState(nestedInstanceId);
         if (viaInst) return viaInst;
       }
       return null;
@@ -517,6 +699,9 @@ export class UnifiedCircuitCoordinator {
   }
 
   registerComponent(componentId, options = {}) {
+    if (componentId === undefined || componentId === null) {
+      throw new TypeError('registerComponent: componentId must not be null or undefined');
+    }
     if (!isObject(options)) throw new TypeError('registerComponent: options must be an object');
     const explicitHandle = options.handle || (isSlotHandle(componentId) ? componentId : null);
     const explicitSlotId = options.slotId !== undefined ? options.slotId : null;
@@ -653,9 +838,7 @@ export class UnifiedCircuitCoordinator {
       this._syncStateTargets(state, { syncVisibleTcPin: true });
     }
 
-    if (this.onTransition) {
-      this.onTransition({ type: 'register', componentId: state.componentId, pinned: state.pinned, visible: state.visible });
-    }
+    this._emitTransition({ type: 'register', componentId: state.componentId, pinned: state.pinned, visible: state.visible });
     return this.getComponentState(state.key);
   }
 
@@ -1901,13 +2084,21 @@ export class UnifiedCircuitCoordinator {
     }
 
     if (isObject(reasonOrEvent)) {
-      if (reasonOrEvent.reasonCode !== undefined) reasonCode = normalizeReasonCode(reasonOrEvent.reasonCode);
-      else if (reasonOrEvent.reason !== undefined) reasonCode = normalizeReasonCode(reasonOrEvent.reason);
-      if (typeof reasonOrEvent.reason === 'string') reason = reasonOrEvent.reason;
+      let rawReasonCode;
+      let rawReason;
+      let rawNowMs;
+      let rawTimestamp;
+      let rawT;
+      try { rawReasonCode = reasonOrEvent.reasonCode; } catch { rawReasonCode = undefined; }
+      try { rawReason = reasonOrEvent.reason; } catch { rawReason = undefined; }
+      try { rawNowMs = reasonOrEvent.nowMs; } catch { rawNowMs = undefined; }
+      try { rawTimestamp = reasonOrEvent.timestamp; } catch { rawTimestamp = undefined; }
+      try { rawT = reasonOrEvent.t; } catch { rawT = undefined; }
+      if (rawReasonCode !== undefined) reasonCode = normalizeReasonCode(rawReasonCode);
+      else if (rawReason !== undefined) reasonCode = normalizeReasonCode(rawReason);
+      if (typeof rawReason === 'string') reason = rawReason;
       if (!explicitTimestamp) {
-        const t = reasonOrEvent.nowMs !== undefined
-          ? reasonOrEvent.nowMs
-          : (reasonOrEvent.timestamp !== undefined ? reasonOrEvent.timestamp : reasonOrEvent.t);
+        const t = rawNowMs !== undefined ? rawNowMs : (rawTimestamp !== undefined ? rawTimestamp : rawT);
         if (t !== undefined && t !== null) {
           timestamp = this._now(t);
           explicitTimestamp = true;
@@ -2098,18 +2289,16 @@ export class UnifiedCircuitCoordinator {
     if (this.l3Handler) {
       try { this.l3Handler(state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId, reason || 'l3-fallback', state.pinned); } catch (err) { this._recordHookError(err, 'l3Handler'); }
     }
-    if (this.onTransition) {
-      this.onTransition({
-        type: state.pinned && circuitOpened ? 'circuit-open' : (state.pinned ? 'l3-pinned' : 'l3-fallback'),
-        componentId: state.componentId,
-        tier: 3,
-        pinned: state.pinned,
-        pinnedToL3: state.pinned,
-        reasonCode: state.lastReasonCode,
-        l3EventsInWindow: state.tracker.countInWindow(eventNow),
-        timestamp: eventNow,
-      });
-    }
+    this._emitTransition({
+      type: state.pinned && circuitOpened ? 'circuit-open' : (state.pinned ? 'l3-pinned' : 'l3-fallback'),
+      componentId: state.componentId,
+      tier: 3,
+      pinned: state.pinned,
+      pinnedToL3: state.pinned,
+      reasonCode: state.lastReasonCode,
+      l3EventsInWindow: this._countInWindowSafe(state, eventNow),
+      timestamp: eventNow,
+    });
 
     return {
       componentId: state.componentId,
@@ -2141,23 +2330,38 @@ export class UnifiedCircuitCoordinator {
     const code = bypassed
       ? FALLBACK_REASON_CODES.CIRCUIT_OPEN
       : (reasonCode === FALLBACK_REASON_CODES.OK ? FALLBACK_REASON_CODES.OTHER : reasonCode);
-    if (own.tierCounts) {
-      if (bypassed) {
-        // Record L3-level bypass route on own metrics (shared metrics return early above).
-        if (own.tierCounts.l3 !== undefined) own.tierCounts.l3 += 1;
-      } else {
-        if (own.tierCounts.l3 !== undefined) own.tierCounts.l3 += 1;
-        if (prevTier !== 3) {
-          const key = `l${prevTier}ToL3`;
-          if (own.tierCounts[key] !== undefined) own.tierCounts[key] += 1;
+    let tierCounts;
+    try {
+      tierCounts = own.tierCounts;
+    } catch (err) {
+      this._recordHookError(err, 'metrics');
+      return;
+    }
+    if (tierCounts) {
+      try {
+        if (bypassed) {
+          if (tierCounts.l3 !== undefined) tierCounts.l3 += 1;
+        } else {
+          if (tierCounts.l3 !== undefined) tierCounts.l3 += 1;
+          if (prevTier !== 3) {
+            const key = `l${prevTier}ToL3`;
+            if (tierCounts[key] !== undefined) tierCounts[key] += 1;
+          }
         }
-      }
-      if (!bypassed && circuitOpened && own.tierCounts.circuitOpened !== undefined) {
-        own.tierCounts.circuitOpened += 1;
-        if (own.tierCounts.pinnedComponents !== undefined) own.tierCounts.pinnedComponents += 1;
+        if (!bypassed && circuitOpened && tierCounts.circuitOpened !== undefined) {
+          tierCounts.circuitOpened += 1;
+          if (tierCounts.pinnedComponents !== undefined) tierCounts.pinnedComponents += 1;
+        }
+      } catch (err) {
+        this._recordHookError(err, 'metrics');
+        return;
       }
     }
-    if (typeof own.recordFallback === 'function') own.recordFallback(code);
+    try {
+      if (typeof own.recordFallback === 'function') own.recordFallback(code);
+    } catch (err) {
+      this._recordHookError(err, 'metrics');
+    }
   }
 
   recordFallback(componentId, reasonCode, nowMs) {
@@ -2168,17 +2372,25 @@ export class UnifiedCircuitCoordinator {
   }
 
   recordChange(componentId, event) {
-    if (isObject(event) && event.tier !== undefined && Number(event.tier) !== 3 && event.tier !== 'L3' && event.tier !== 'l3' && event.l3 !== true) {
+    let rawTier;
+    let rawL3Flag;
+    let rawReasonCode;
+    if (isObject(event)) {
+      try { rawTier = event.tier; } catch { rawTier = undefined; }
+      try { rawL3Flag = event.l3; } catch { rawL3Flag = undefined; }
+      try { rawReasonCode = event.reasonCode; } catch { rawReasonCode = undefined; }
+    }
+    if (isObject(event) && rawTier !== undefined && Number(rawTier) !== 3 && rawTier !== 'L3' && rawTier !== 'l3' && rawL3Flag !== true) {
       const state = this._ensureState(componentId, { tierController: this.tierController });
       state.irAttemptCount += 1;
-      const tierNum = Number(event.tier) === 2 || event.tier === 'L2' || event.tier === 'l2' ? 2 : 1;
+      const tierNum = Number(rawTier) === 2 || rawTier === 'L2' || rawTier === 'l2' ? 2 : 1;
       state.lastTier = tierNum;
       const tcs = this._resolveTargetTCs(state);
       const handles = this._resolveM20Handles(state, null);
       for (const tc of tcs) {
         for (const handle of handles) {
           if (!tc.isPinned(handle)) {
-            tc.recordTier(handle, tierNum, event.reasonCode || 0);
+            tc.recordTier(handle, tierNum, isValidReasonCodeNumber(rawReasonCode) ? rawReasonCode : 0);
             try { this._rememberHandleKey(state, handle); } catch {}
           }
         }
@@ -2191,7 +2403,7 @@ export class UnifiedCircuitCoordinator {
   getComponentState(componentId) {
     const state = this._resolveState(componentId);
     if (!state) return null;
-    const now = this.clock();
+    const now = this._tryNow(0);
     const pinned = this._isStatePinnedPure(state);
     for (const lid of state.explicitLogicalIds) {
       if (typeof lid === 'string' && !lid.startsWith('ck:') && !lid.startsWith('slot:') && !lid.startsWith('m20slot:')) {
@@ -2210,7 +2422,7 @@ export class UnifiedCircuitCoordinator {
       pinnedToL3: pinned,
       pinnedL3: pinned,
       currentTier: pinned ? 3 : state.lastTier,
-      l3EventsInWindow: state.tracker.countInWindow(now),
+      l3EventsInWindow: this._countInWindowSafe(state, now),
       l3FallbackCount: state.tracker.l3FallbackCount,
       l3EventsTotal: state.l3EventsTotal,
       bypassedL3Count: state.bypassedL3Count,
@@ -2237,9 +2449,15 @@ export class UnifiedCircuitCoordinator {
       instances.push(snap);
       if (this._isStatePinnedPure(state)) pinnedCount += 1;
     }
-    const fallbackCounts = Array.isArray(this.metrics?.fallbackCounts) || ArrayBuffer.isView(this.metrics?.fallbackCounts)
-      ? Array.from(this.metrics.fallbackCounts)
-      : new Array(FALLBACK_REASON_COUNT).fill(0).map((_, i) => this.fallbackEventsByReason[FALLBACK_REASON_KEYS[i]] || 0);
+    let fallbackCounts;
+    try {
+      const rawCounts = this.metrics ? this.metrics.fallbackCounts : undefined;
+      fallbackCounts = (Array.isArray(rawCounts) || ArrayBuffer.isView(rawCounts))
+        ? Array.from(rawCounts)
+        : new Array(FALLBACK_REASON_COUNT).fill(0).map((_, i) => this.fallbackEventsByReason[FALLBACK_REASON_KEYS[i]] || 0);
+    } catch {
+      fallbackCounts = new Array(FALLBACK_REASON_COUNT).fill(0).map((_, i) => this.fallbackEventsByReason[FALLBACK_REASON_KEYS[i]] || 0);
+    }
     return {
       windowMs: this.windowMs,
       maxL3PerWindow: this.maxL3PerWindow,
@@ -2251,7 +2469,7 @@ export class UnifiedCircuitCoordinator {
       instances,
       fallbackEventsByReason: Object.assign({}, this.fallbackEventsByReason),
       fallbackCounts,
-      metrics: this.metrics && typeof this.metrics.snapshot === 'function' ? this.metrics.snapshot() : null,
+      metrics: readMetricsSnapshot(this.metrics),
     };
   }
 
@@ -2321,28 +2539,35 @@ export class UnifiedCircuitCoordinator {
   }
 
   onVisibilityChange(componentId, visibleOrEvent, nowMs) {
-    const visible = isObject(visibleOrEvent)
-      ? Boolean(visibleOrEvent.visible !== undefined ? visibleOrEvent.visible : visibleOrEvent.isVisible)
-      : Boolean(visibleOrEvent);
+    let visible;
+    let eventNowMs;
+    if (isObject(visibleOrEvent)) {
+      let rawVisible;
+      let rawIsVisible;
+      try { rawVisible = visibleOrEvent.visible; } catch { rawVisible = undefined; }
+      try { rawIsVisible = visibleOrEvent.isVisible; } catch { rawIsVisible = undefined; }
+      try { eventNowMs = visibleOrEvent.nowMs; } catch { eventNowMs = undefined; }
+      visible = Boolean(rawVisible !== undefined ? rawVisible : rawIsVisible);
+    } else {
+      visible = Boolean(visibleOrEvent);
+    }
     const state = this._ensureState(componentId, {
       tierController: this.tierController,
       scheduler: this.scheduler,
       preserveInvisible: true,
       visible: true,
     });
-    const now = this._now(isObject(visibleOrEvent) && visibleOrEvent.nowMs !== undefined ? visibleOrEvent.nowMs : nowMs);
+    const now = this._now(eventNowMs !== undefined ? eventNowMs : nowMs);
     if (!visible) {
       const result = this._applyOffscreenState(state);
-      if (this.onTransition) {
-        this.onTransition({
-          type: result.unpinned ? 'circuit-reset-offscreen' : 'offscreen',
-          componentId: state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId,
-          pinned: false,
-          pinnedToL3: false,
-          unpinned: result.unpinned,
-          timestamp: now,
-        });
-      }
+      this._emitTransition({
+        type: result.unpinned ? 'circuit-reset-offscreen' : 'offscreen',
+        componentId: state.canonicalLabel !== undefined && state.canonicalLabel !== null ? state.canonicalLabel : state.componentId,
+        pinned: false,
+        pinnedToL3: false,
+        unpinned: result.unpinned,
+        timestamp: now,
+      });
       return result;
     }
 
@@ -2353,21 +2578,19 @@ export class UnifiedCircuitCoordinator {
     }
     if (state.pinned) state.tracker.pinnedToL3 = true;
     this._syncStateTargets(state, { allowTcCatchUp: state.pinned, unpinTierController: !state.pinned });
-    if (this.onTransition) {
-      this.onTransition({
-        type: 'visible',
-        componentId: state.componentId,
-        pinned: state.pinned,
-        pinnedToL3: state.pinned,
-        timestamp: now,
-      });
-    }
+    this._emitTransition({
+      type: 'visible',
+      componentId: state.componentId,
+      pinned: state.pinned,
+      pinnedToL3: state.pinned,
+      timestamp: now,
+    });
     return {
       componentId: state.componentId,
       visible: true,
       pinnedToL3: state.pinned,
       pinned: state.pinned,
-      l3EventsInWindow: state.tracker.countInWindow(now),
+      l3EventsInWindow: this._countInWindowSafe(state, now),
     };
   }
 
@@ -2468,16 +2691,22 @@ export class UnifiedCircuitCoordinator {
         reason: mode === 'bypass-l3' ? 'circuit-open' : 'attempt-error',
       };
       const decorate = (value) => {
-        const base = isObject(value) ? Object.assign({}, value) : { value };
-        base.tier = 3;
-        base.pinnedL3 = Boolean(state.pinned || mode === 'bypass-l3');
-        base.pinned = Boolean(state.pinned || mode === 'bypass-l3');
-        base.action = mode === 'bypass-l3' ? 'bypass-l3' : (base.action || 'fallback-l3');
-        if (mode === 'bypass-l3') base.reason = base.reason || 'circuit-open';
-        return base;
+        let base;
+        try {
+          base = isObject(value) ? Object.assign({}, value) : { value };
+        } catch {
+          base = { value };
+        }
+        const next = Object.assign({}, base);
+        next.tier = 3;
+        next.pinnedL3 = Boolean(state.pinned || mode === 'bypass-l3');
+        next.pinned = Boolean(state.pinned || mode === 'bypass-l3');
+        next.action = mode === 'bypass-l3' ? 'bypass-l3' : (next.action || 'fallback-l3');
+        if (mode === 'bypass-l3') next.reason = next.reason || 'circuit-open';
+        return next;
       };
       const out = l3Fn(ctx);
-      if (out && typeof out.then === 'function') return out.then(decorate);
+      if (isThenableValue(out)) return out.then(decorate);
       return decorate(out);
     };
 
@@ -2500,37 +2729,65 @@ export class UnifiedCircuitCoordinator {
       return runL3Callback(state.visible ? 'bypass-l3' : 'offscreen');
     }
 
+    const recoverAttemptFailure = (err) => {
+      const code = safeErrorReasonCode(err);
+      this._recordL3FallbackInternal(state.key, { reasonCode: code, reason: 'attempt-error' });
+      return runL3Callback('fallback-l3');
+    };
+
     let out;
     try {
       out = attemptFn({ componentId: state.componentId, pinned: false, action: 'attempt', halfOpen: false });
     } catch (err) {
-      const code = err && err.reasonCode !== undefined ? err.reasonCode : FALLBACK_REASON_CODES.OTHER;
-      this._recordL3FallbackInternal(state.key, { reasonCode: code, reason: 'attempt-error' });
-      return runL3Callback('fallback-l3');
+      return recoverAttemptFailure(err);
     }
 
     const settle = (value) => {
       if (isObject(value)) {
-        const isL3 = Number(value.tier) === 3 || value.tier === 'L3' || value.tier === 'l3' || value.l3 === true;
-        const isL2 = Number(value.tier) === 2 || value.tier === 'L2' || value.tier === 'l2';
-        const isL1 = Number(value.tier) === 1 || value.tier === 'L1' || value.tier === 'l1';
+        let rawTier;
+        let rawL3Flag;
+        let rawReasonCode;
+        let rawReason;
+        try { rawTier = value.tier; } catch { rawTier = undefined; }
+        try { rawL3Flag = value.l3; } catch { rawL3Flag = undefined; }
+        try { rawReasonCode = value.reasonCode; } catch { rawReasonCode = undefined; }
+        try { rawReason = value.reason; } catch { rawReason = undefined; }
+        const isL3 = Number(rawTier) === 3 || rawTier === 'L3' || rawTier === 'l3' || rawL3Flag === true;
+        const isL2 = Number(rawTier) === 2 || rawTier === 'L2' || rawTier === 'l2';
+        const isL1 = Number(rawTier) === 1 || rawTier === 'L1' || rawTier === 'l1';
         if (isL3) {
           const r = this._recordL3FallbackInternal(state.key, {
-            reasonCode: value.reasonCode !== undefined ? value.reasonCode : FALLBACK_REASON_CODES.OTHER,
-            reason: value.reason,
+            reasonCode: rawReasonCode !== undefined ? rawReasonCode : FALLBACK_REASON_CODES.OTHER,
+            reason: typeof rawReason === 'string' ? rawReason : undefined,
           });
-          if (r.blocked) return Object.assign({}, value, { action: 'bypass-l3', pinned: true, pinnedL3: true });
-          return Object.assign({}, value, { tier: 3, pinned: state.pinned, pinnedL3: state.pinned });
+          if (r.blocked) {
+            let blockedBase = { tier: 3, reasonCode: r.reasonCode };
+            try { blockedBase = Object.assign({}, value); } catch { /* hostile value keeps the fallback base */ }
+            return Object.assign({}, blockedBase, { action: 'bypass-l3', pinned: true, pinnedL3: true });
+          }
+          let merged = { tier: 3, reasonCode: r.reasonCode };
+          try { merged = Object.assign({}, value); } catch { /* hostile value keeps the fallback base */ }
+          return Object.assign({}, merged, { tier: 3, reasonCode: r.reasonCode, pinned: state.pinned, pinnedL3: state.pinned });
         }
         if (isL1 || isL2) {
-          this.recordChange(state.key, { tier: isL1 ? 1 : 2, reasonCode: value.reasonCode || 0 });
+          this.recordChange(state.key, { tier: isL1 ? 1 : 2, reasonCode: isValidReasonCodeNumber(rawReasonCode) ? rawReasonCode : 0 });
         }
       }
       return value;
     };
 
-    if (out && typeof out.then === 'function') return out.then(settle);
-    return settle(out);
+    if (isThenableValue(out)) {
+      try {
+        return out.then(settle, (err) => recoverAttemptFailure(err));
+      } catch (err) {
+        return Promise.resolve().then(() => recoverAttemptFailure(err));
+      }
+    }
+    try {
+      return settle(out);
+    } catch (err) {
+      return recoverAttemptFailure(err);
+    }
   }
 
   routeSlotChange(componentId, change = {}, handlers = {}) {
@@ -2862,14 +3119,22 @@ export class UnifiedCircuitCoordinator {
       isPinned(handle) {
         const state = (isPositiveInt(handle) ? coordinator._resolveState('m20slot:' + handle) : coordinator._resolveState(handle));
         if (state && !state.visible) return false;
-        if (base.isPinned(handle)) return true;
-        // Pure read (never mutates state): if coordinator state is pinned and handle belongs to it (or is explicitly bound to it), treat pinned as true
-        // provided handle is still attached in TC (if handle was externally detached, base.getState(handle) is null):
+        let basePinned = false;
+        try {
+          basePinned = Boolean(base.isPinned(handle));
+        } catch {
+          return false;
+        }
+        if (basePinned) return true;
         if (state && state.pinned && state.visible) {
-          if (typeof base.getState === 'function' && base.getState(handle) === null) return false;
+          try {
+            if (typeof base.getState === 'function' && base.getState(handle) === null) return false;
+          } catch {
+            return false;
+          }
           return true;
         }
-        return base.isPinned(handle);
+        return basePinned;
       },
       recordTier(handle, tier, reasonCode = 0) {
         let st0 = coordinator._resolveState(handle) || (isPositiveInt(handle) ? coordinator._resolveState('m20slot:' + handle) : null);
@@ -2999,7 +3264,12 @@ export class UnifiedCircuitCoordinator {
         return true;
       },
       getState(handle) {
-        const s = base.getState(handle);
+        let s = null;
+        try {
+          s = base.getState(handle);
+        } catch {
+          s = null;
+        }
         const pinned = bridge.isPinned(handle);
         if (!s && !pinned) return null;
         return {

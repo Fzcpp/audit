@@ -30,6 +30,58 @@ function isObject(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+function safeErrorMessage(err) {
+  try {
+    if (err !== null && err !== undefined) {
+      const message = err.message;
+      if (typeof message === 'string' && message.length > 0) return message;
+    }
+  } catch { /* hostile error object: message read itself threw */ }
+  try {
+    return String(err);
+  } catch {
+    return 'unknown error';
+  }
+}
+
+function safeReasonCodeOf(err) {
+  try {
+    return err ? err.reasonCode : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function safeStringKey(value) {
+  try {
+    return String(value);
+  } catch {
+    return 'unknown';
+  }
+}
+
+function setMirrorValue(mirror, slotName, value) {
+  Object.defineProperty(mirror, slotName, {
+    value: value === 0 ? 0 : value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function copyMirror(mirror) {
+  const copy = {};
+  for (const key of Object.keys(mirror)) {
+    Object.defineProperty(copy, key, {
+      value: mirror[key],
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  return copy;
+}
+
 function isPlainObject(value) {
   if (!isObject(value) || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
@@ -37,7 +89,7 @@ function isPlainObject(value) {
 }
 
 function normalizeReasonCode(value, fallback = FALLBACK_REASON_CODES.OTHER) {
-  if (Number.isInteger(value) && value >= 0 && value < 12) return value;
+  if (Number.isInteger(value) && value >= 0 && value < 12) return value === 0 ? 0 : value;
   if (typeof value === 'string') {
     const upper = value.trim().toUpperCase();
     if (Object.prototype.hasOwnProperty.call(FALLBACK_REASON_CODES, upper)) {
@@ -144,19 +196,19 @@ function isIrRuntimeDescriptor(descriptor) {
 }
 
 export function createOptInManager(options = {}) {
-  if (options === null || typeof options !== 'object') {
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
     throw new TypeError('createOptInManager: options must be an object');
   }
 
   const adapter = options.adapter || {};
-  if (!isObject(adapter)) throw new TypeError('createOptInManager: options.adapter must be an object');
+  if (!isObject(adapter) || Array.isArray(adapter)) throw new TypeError('createOptInManager: options.adapter must be an object');
 
   const clock = options.clock !== undefined ? options.clock : defaultClock;
   if (typeof clock !== 'function') throw new TypeError('createOptInManager: options.clock must be a function');
 
   const allowedGames = options.allowedGames;
   const circuitCoordinator = options.circuitCoordinator || null;
-  if (circuitCoordinator !== null && !isObject(circuitCoordinator)) {
+  if (circuitCoordinator !== null && (!isObject(circuitCoordinator) || Array.isArray(circuitCoordinator))) {
     throw new TypeError('createOptInManager: options.circuitCoordinator must be an object when provided');
   }
 
@@ -257,7 +309,7 @@ export function createOptInManager(options = {}) {
   function nowMs() {
     const value = clock();
     if (typeof value !== 'number' || !Number.isFinite(value)) {
-      throw new Error(`createOptInManager: clock must return a finite number, got ${String(value)}`);
+      throw new Error(`createOptInManager: clock must return a finite number, got ${safeStringKey(value)}`);
     }
     return value;
   }
@@ -267,20 +319,33 @@ export function createOptInManager(options = {}) {
       return nowMs();
     } catch (err) {
       stats.telemetryErrors += 1;
-      emitTrace('telemetry-clock-error', { message: err && err.message ? err.message : String(err) });
+      emitTrace('telemetry-clock-error', { message: safeErrorMessage(err) });
       return 0;
     }
   }
 
   function findEntry(componentKeyOrHost) {
-    if (typeof componentKeyOrHost === 'string' && byKey.has(componentKeyOrHost)) {
-      return byKey.get(componentKeyOrHost);
+    try {
+      if (componentKeyOrHost === null || componentKeyOrHost === undefined) return null;
+      if (typeof componentKeyOrHost === 'string' && byKey.has(componentKeyOrHost)) {
+        return byKey.get(componentKeyOrHost);
+      }
+      if (byHost.has(componentKeyOrHost)) return byHost.get(componentKeyOrHost);
+      if (isObject(componentKeyOrHost)) {
+        let nestedKey;
+        try {
+          nestedKey = componentKeyOrHost.componentKey;
+        } catch {
+          return null;
+        }
+        if (typeof nestedKey === 'string' && nestedKey.length > 0 && byKey.has(nestedKey)) {
+          return byKey.get(nestedKey);
+        }
+      }
+      return null;
+    } catch {
+      return null;
     }
-    if (byHost.has(componentKeyOrHost)) return byHost.get(componentKeyOrHost);
-    if (isObject(componentKeyOrHost) && componentKeyOrHost.componentKey && byKey.has(componentKeyOrHost.componentKey)) {
-      return byKey.get(componentKeyOrHost.componentKey);
-    }
-    return null;
   }
 
   function resolveRegistrationConfig(rawConfig, gameId, componentKey, templateDescriptor, callDescriptor) {
@@ -496,7 +561,7 @@ export function createOptInManager(options = {}) {
         if (stateMap && isPlainObject(stateMap) && Object.prototype.hasOwnProperty.call(stateMap, String(raw))) {
           raw = stateMap[String(raw)];
         }
-        value = raw;
+        value = raw === 0 ? 0 : raw;
         if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) return null;
         break;
       }
@@ -553,7 +618,7 @@ export function createOptInManager(options = {}) {
     let value = rawMapping.value !== undefined ? rawMapping.value : rawMapping.text;
     if (value === undefined && write.value !== undefined) value = write.value;
     const args = Array.isArray(rawMapping.args) ? rawMapping.args : [slotName, value];
-    const extra = { ...rawMapping };
+    const extra = copyMirror(rawMapping);
     for (const key of ['kind', 'slotName', 'slotType', 'type', 'method', 'args', 'value', 'text', 'tier', 'unsupported', 'fallbackL3']) {
       delete extra[key];
     }
@@ -724,7 +789,7 @@ export function createOptInManager(options = {}) {
           entry.runtime.unmountInstance(handle);
           released = true;
         } catch (err) {
-          emitTrace('unmount-error', { componentKey: entry.componentKey, message: err && err.message ? err.message : String(err), reason });
+          emitTrace('unmount-error', { componentKey: entry.componentKey, message: safeErrorMessage(err), reason });
         }
       } else if (typeof handle.unmount === 'function') {
         try { handle.unmount(); released = true; } catch { /* best-effort dispose */ }
@@ -818,7 +883,7 @@ export function createOptInManager(options = {}) {
         }
       } catch (err) {
         stats.telemetryErrors += 1;
-        emitTrace('coordinator-error', { method: 'recordL3Fallback', message: err && err.message ? err.message : String(err) });
+        emitTrace('coordinator-error', { method: 'recordL3Fallback', message: safeErrorMessage(err) });
       }
       return { externalPinned, alreadyRecordedOnTierController: false };
     }
@@ -830,7 +895,7 @@ export function createOptInManager(options = {}) {
         if (out && out.pinnedL3) externalPinned = true;
       } catch (err) {
         stats.telemetryErrors += 1;
-        emitTrace('coordinator-error', { method: 'recordTier', message: err && err.message ? err.message : String(err) });
+        emitTrace('coordinator-error', { method: 'recordTier', message: safeErrorMessage(err) });
       }
       return { externalPinned, alreadyRecordedOnTierController: isRuntimeTc };
     }
@@ -841,7 +906,7 @@ export function createOptInManager(options = {}) {
         if (out && (out.pinnedL3 || out.pinned || out.circuitOpened)) externalPinned = true;
       } catch (err) {
         stats.telemetryErrors += 1;
-        emitTrace('coordinator-error', { method: 'classifyResult', message: err && err.message ? err.message : String(err) });
+        emitTrace('coordinator-error', { method: 'classifyResult', message: safeErrorMessage(err) });
       }
     }
     return { externalPinned, alreadyRecordedOnTierController: false };
@@ -856,7 +921,7 @@ export function createOptInManager(options = {}) {
         entry.runtime.tierController.recordTier(entry.handle, 3, reasonCode);
       } catch (err) {
         stats.telemetryErrors += 1;
-        emitTrace('tier-telemetry-error', { message: err && err.message ? err.message : String(err) });
+        emitTrace('tier-telemetry-error', { message: safeErrorMessage(err) });
       }
     }
   }
@@ -931,7 +996,7 @@ export function createOptInManager(options = {}) {
       return { ok: true, result };
     } catch (err) {
       stats.nativeWriteErrors += 1;
-      const message = err && err.message ? err.message : String(err);
+      const message = safeErrorMessage(err);
       emitTrace('l3-native-write-error', { message });
       return { ok: false, errorMessage: message };
     }
@@ -949,7 +1014,7 @@ export function createOptInManager(options = {}) {
     try {
       const mapping = buildDefaultSlotMapping(entry, write);
       if (mapping && mapping.slotName) {
-        entry.slotMirror[mapping.slotName] = mapping.value;
+        setMirrorValue(entry.slotMirror, mapping.slotName, mapping.value);
       }
     } catch {
       // mirror update is best-effort
@@ -969,7 +1034,7 @@ export function createOptInManager(options = {}) {
       write,
       mapping,
       runtimeResult,
-      slotValues: { ...entry.slotMirror },
+      slotValues: copyMirror(entry.slotMirror),
     };
     if (tier === 2 && typeof adapter.onL2Update === 'function') {
       return adapter.onL2Update(entry.host, payload);
@@ -1158,7 +1223,7 @@ export function createOptInManager(options = {}) {
       : 1;
 
     if (tier === 1 && !(irResult && irResult.blocked)) {
-      entry.slotMirror[mapping.slotName] = mapping.value;
+      setMirrorValue(entry.slotMirror, mapping.slotName, mapping.value);
       entry.currentTier = 1;
       entry.lastReason = irResult && irResult.reason ? irResult.reason : 'ok';
       stats.l1Writes += 1;
@@ -1174,7 +1239,7 @@ export function createOptInManager(options = {}) {
         pinnedL3: false,
         reason: entry.lastReason,
         slotName: mapping.slotName,
-        value: mapping.value,
+        value: mapping.value === 0 ? 0 : mapping.value,
         changed: irResult && irResult.changed !== undefined ? Boolean(irResult.changed) : true,
         runtimeResult: irResult,
         result: irResult,
@@ -1342,7 +1407,7 @@ export function createOptInManager(options = {}) {
         return handleL3Fallback(entry, write, code, why, { l1Result, l2Result: l2Out, l2FlushResult: flushOut });
       }
 
-      entry.slotMirror[mapping.slotName] = mapping.value;
+      setMirrorValue(entry.slotMirror, mapping.slotName, mapping.value);
       if (mapping.slotType === 'text' && typeof mapping.value === 'string') {
         // P2-1: sync width + contentId + record.slotText after L2 so SoA, slotMirror, and DOM never drift.
         const explicitW = l1Result && typeof l1Result.nextWidth === 'number' && options.syncL2TextWidth !== false
@@ -1377,8 +1442,8 @@ export function createOptInManager(options = {}) {
       stats.caughtErrors += 1;
       const code = entry.fallbackEnabled === false
         ? FALLBACK_REASON_CODES.BRIDGE_REJECT
-        : normalizeReasonCode(err && err.reasonCode, FALLBACK_REASON_CODES.OTHER);
-      return handleL3Fallback(entry, write, code, `l2-error:${err && err.message ? err.message : String(err)}`, { l1Result });
+        : normalizeReasonCode(safeReasonCodeOf(err), FALLBACK_REASON_CODES.OTHER);
+      return handleL3Fallback(entry, write, code, `l2-error:${safeErrorMessage(err)}`, { l1Result });
     }
   }
 
@@ -1442,7 +1507,7 @@ export function createOptInManager(options = {}) {
         write,
         null,
         FALLBACK_REASON_CODES.BRIDGE_REJECT,
-        `reconcile-error:${err && err.message ? err.message : String(err)}`,
+        `reconcile-error:${safeErrorMessage(err)}`,
       );
     }
 
@@ -1554,7 +1619,7 @@ export function createOptInManager(options = {}) {
         write,
         decision,
         FALLBACK_REASON_CODES.BRIDGE_REJECT,
-        `reconcile-error:${err && err.message ? err.message : String(err)}`,
+        `reconcile-error:${safeErrorMessage(err)}`,
         { committedVia },
       );
     }
@@ -1568,7 +1633,7 @@ export function createOptInManager(options = {}) {
     if (Array.isArray(decision.slotUpdates)) {
       for (const update of decision.slotUpdates) {
         const name = update.slotName !== undefined ? update.slotName : update.name;
-        entry.slotMirror[String(name)] = update.value;
+        setMirrorValue(entry.slotMirror, String(name), update.value);
         markDirtySlot(entry, String(name));
       }
     }
@@ -1660,9 +1725,9 @@ export function createOptInManager(options = {}) {
       ownsHandle: false,
       handleMounted: false,
       runtimeHandleForTier: null,
-      initialSlotValues: initialSlotValues ? { ...initialSlotValues } : undefined,
+      initialSlotValues: initialSlotValues ? copyMirror(initialSlotValues) : undefined,
       slotLookup,
-      slotMirror: {},
+      slotMirror: Object.create(null),
       reconcileBaselineValid: true,
       mirrorInitialized: false,
       lastConfigSignature: null,
@@ -1734,7 +1799,7 @@ export function createOptInManager(options = {}) {
         emitTrace('engage', { componentKey, mode: entry.mode, gameId });
       } catch (err) {
         try { releaseEntryHandle(entry, 'register-rollback'); } catch { /* ignore */ }
-        emitTrace('register-failed', { componentKey, message: err && err.message ? err.message : String(err) });
+        emitTrace('register-failed', { componentKey, message: safeErrorMessage(err) });
         throw err;
       }
     } else {
@@ -1790,7 +1855,7 @@ export function createOptInManager(options = {}) {
       return applyDomWriteInner(componentKeyOrHost, write, callOptions);
     } catch (fatalErr) {
       stats.fatalCaughtErrors += 1;
-      const msg = fatalErr && fatalErr.message ? fatalErr.message : String(fatalErr);
+      const msg = safeErrorMessage(fatalErr);
       emitTrace('apply-dom-write-fatal-guard', { message: msg });
       if (!isPlainObject(write)) {
         return { tier: 3, fallback: true, nativeFallback: true, reason: 'invalid-write-descriptor', error: msg };
@@ -1935,7 +2000,7 @@ export function createOptInManager(options = {}) {
           return handleL3Fallback(entry, write, out && out.reasonCode !== undefined ? out.reasonCode : FALLBACK_REASON_CODES.BRIDGE_REJECT, 'ir-innerhtml-fallback', { irResult: out });
         }
         if (typeof adapter.onIrSlotUpdate === 'function') {
-          adapter.onIrSlotUpdate(entry.host, { componentKey: entry.componentKey, gameId: entry.gameId, slotName: mapping.slotName, value: mapping.value, tier: 1, write, runtimeResult: out, slotValues: { ...entry.slotMirror } });
+          adapter.onIrSlotUpdate(entry.host, { componentKey: entry.componentKey, gameId: entry.gameId, slotName: mapping.slotName, value: mapping.value, tier: 1, write, runtimeResult: out, slotValues: copyMirror(entry.slotMirror) });
           entry.lastHtml = htmlOfWrite(write);
         } else {
           writeNativeToAdapter(entry, write, 'ir-innerhtml-view-sync');
@@ -1985,11 +2050,11 @@ export function createOptInManager(options = {}) {
       return attemptIrWrite(entry, write, mapping);
     } catch (err) {
       stats.caughtErrors += 1;
-      const code = normalizeReasonCode(err && err.reasonCode, FALLBACK_REASON_CODES.OTHER);
+      const code = normalizeReasonCode(safeReasonCodeOf(err), FALLBACK_REASON_CODES.OTHER);
       if (activeFallbackOnce) {
-        return activeFallbackOnce(entry, write, code, `ir-apply-error:${err && err.message ? err.message : String(err)}`);
+        return activeFallbackOnce(entry, write, code, `ir-apply-error:${safeErrorMessage(err)}`);
       }
-      return handleL3Fallback(entry, write, code, `ir-apply-error:${err && err.message ? err.message : String(err)}`);
+      return handleL3Fallback(entry, write, code, `ir-apply-error:${safeErrorMessage(err)}`);
     }
   }
 
@@ -1997,8 +2062,8 @@ export function createOptInManager(options = {}) {
     const entry = findEntry(componentKey);
     if (!entry) {
       // Never throw to caller from lifecycle notification.
-      emitTrace('visibility-unknown-component', { componentKey: String(componentKey), visible: Boolean(visible) });
-      return { componentKey: String(componentKey), visible: Boolean(visible), pinnedL3: false, unpinned: false, released: false, remounted: false, status: 'unknown-component', mode: 'off' };
+      emitTrace('visibility-unknown-component', { componentKey: safeStringKey(componentKey), visible: Boolean(visible) });
+      return { componentKey: safeStringKey(componentKey), visible: Boolean(visible), pinnedL3: false, unpinned: false, released: false, remounted: false, status: 'unknown-component', mode: 'off' };
     }
     const nextVisible = Boolean(visible);
 
@@ -2138,17 +2203,17 @@ export function createOptInManager(options = {}) {
       if (!slotType) continue;
       try {
         if (slotType === 'text' && typeof value === 'string') {
-          entry.slotMirror[key] = value;
+          setMirrorValue(entry.slotMirror, key, value);
           syncTextSoAAfterWrite(entry, key, value);
         } else if (slotType === 'progress' && typeof value === 'number') {
-          entry.slotMirror[key] = Math.fround(value);
+          setMirrorValue(entry.slotMirror, key, Math.fround(value));
           writeScalarMirrorField(entry, key, Math.fround(value));
         } else if (slotType === 'visibility') {
           const vis = typeof value === 'boolean' ? value : value === 1;
-          entry.slotMirror[key] = vis;
+          setMirrorValue(entry.slotMirror, key, vis);
           writeScalarMirrorField(entry, key, vis);
         } else if (slotType === 'state' && Number.isInteger(value) && value >= 0) {
-          entry.slotMirror[key] = value;
+          setMirrorValue(entry.slotMirror, key, value);
           writeScalarMirrorField(entry, key, value);
         }
       } catch {
@@ -2358,7 +2423,7 @@ export function createOptInManager(options = {}) {
   // Explicit manual circuit reset API. setConfig NEVER calls this; only offscreen/unregister or direct caller invocation.
   function resetCircuit(componentKeyOrHost) {
     const entry = findEntry(componentKeyOrHost);
-    if (!entry) return { found: false, componentKey: String(componentKeyOrHost), pinnedL3: false, unpinned: false };
+    if (!entry) return { found: false, componentKey: safeStringKey(componentKeyOrHost), pinnedL3: false, unpinned: false };
     const unpinned = clearEntryPin(entry, 'manual-reset');
     if (!entry.pinnedL3) entry.currentTier = 1;
     return {
@@ -2432,7 +2497,7 @@ export function createOptInManager(options = {}) {
       pinnedL3: entry.pinnedL3,
       visible: entry.visible,
       handle: entry.handle,
-      slotValues: { ...entry.slotMirror },
+      slotValues: copyMirror(entry.slotMirror),
       dirtySlotCount: entry.dirtySlots.size,
       l3FallbackTotal: entry.l3FallbackTotal,
       nativeWriteCount: entry.nativeWriteCount,
@@ -2498,6 +2563,13 @@ export function createOptInManager(options = {}) {
     for (const key of Array.from(byKey.keys())) unregisterComponent(key);
   }
 
+  function statsSnapshot() {
+    return {
+      ...stats,
+      reconcileStats: { ...stats.reconcileStats },
+    };
+  }
+
   const manager = {
     registerComponent,
     applyDomWrite,
@@ -2540,7 +2612,9 @@ export function createOptInManager(options = {}) {
     get config() {
       return managerConfig;
     },
-    stats,
+    get stats() {
+      return statsSnapshot();
+    },
   };
 
   return manager;

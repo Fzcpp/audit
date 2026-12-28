@@ -105,7 +105,7 @@ export function applySlotOps(target, ops, dirtyRanges) {
   if (!target || (typeof target !== 'object' && !isTypedArray(target))) {
     throw new TypeError('applySlotOps: target must be an object of typed array views');
   }
-  if (!ops || typeof ops[Symbol.iterator] !== 'function') {
+  if (!ops || typeof ops === 'string' || typeof ops[Symbol.iterator] !== 'function') {
     throw new TypeError('applySlotOps: ops must be iterable');
   }
   const dirty = dirtyRanges === undefined ? [] : dirtyRanges;
@@ -114,9 +114,10 @@ export function applySlotOps(target, ops, dirtyRanges) {
   }
 
   const targetKind = isTypedArray(target) ? viewKindOf(target) : null;
-  const targetObj = isTypedArray(target)
-    ? (targetKind ? { [targetKind]: target } : { f32: target })
-    : target;
+  if (isTypedArray(target) && !targetKind) {
+    throw new TypeError(`applySlotOps: unsupported typed array target kind ${Object.prototype.toString.call(target)}`);
+  }
+  const targetObj = isTypedArray(target) ? { [targetKind]: target } : target;
   const f32 = pickView(targetObj, ['f32', 'float32', 'f32View', 'float32View']);
   const u32 = pickView(targetObj, ['u32', 'uint32', 'u32View', 'uint32View']);
   const i32 = pickView(targetObj, ['i32', 'int32', 'i32View', 'int32View']);
@@ -125,9 +126,10 @@ export function applySlotOps(target, ops, dirtyRanges) {
   const u8 = pickView(targetObj, ['u8', 'uint8', 'u8View', 'bytes', 'bytesView']);
   const visible = pickView(targetObj, ['visible', 'visibleView', 'visibleFlagView']);
 
-  const viewBasePoolOffset = targetObj.poolByteOffset !== undefined ? targetObj.poolByteOffset : (targetObj.viewByteOffset || 0);
+  const viewBasePoolOffset = targetObj.poolByteOffset !== undefined ? targetObj.poolByteOffset : (targetObj.viewByteOffset !== undefined ? targetObj.viewByteOffset : 0);
   assertNonNegInt(viewBasePoolOffset, 'target.poolByteOffset');
   const visibleBasePoolOffset = targetObj.visiblePoolByteOffset !== undefined ? targetObj.visiblePoolByteOffset : viewBasePoolOffset;
+  assertNonNegInt(visibleBasePoolOffset, 'target.visiblePoolByteOffset');
 
   let applying = false;
 
@@ -145,7 +147,7 @@ export function applySlotOps(target, ops, dirtyRanges) {
 
   const writeF32 = (byteOffset, value) => {
     requireView(f32, 'f32');
-    if (typeof value !== 'number' || Number.isNaN(value)) throw new TypeError(`applySlotOps: SET_F32 value must be a number, got ${value}`);
+    if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError(`applySlotOps: SET_F32 value must be a finite number, got ${value}`);
     if (byteOffset + 4 > f32.byteLength) throw new RangeError(`applySlotOps: f32 write at byteOffset ${byteOffset} out of bounds (${f32.byteLength})`);
     if (applying) {
       f32[byteOffset / 4] = value;
@@ -227,9 +229,19 @@ export function applySlotOps(target, ops, dirtyRanges) {
         break;
       }
       case SET_VISIBLE: {
-        const rawValue = Array.isArray(op) ? (op.length >= 3 ? op[2] : 1) : (op.value !== undefined ? op.value : (op.visible !== undefined ? op.visible : 1));
+        let rawValue;
+        if (Array.isArray(op)) {
+          if (op.length < 3) throw new RangeError('applySlotOps: SET_VISIBLE array form requires all three elements [SET_VISIBLE, byteOffset, value]');
+          rawValue = op[2];
+        } else if (op.value !== undefined) {
+          rawValue = op.value;
+        } else if (op.visible !== undefined) {
+          rawValue = op.visible;
+        } else {
+          rawValue = 1;
+        }
         const value = typeof rawValue === 'boolean' ? (rawValue ? 1 : 0) : rawValue;
-        if (!Number.isInteger(value) || value < 0) throw new RangeError(`applySlotOps: SET_VISIBLE value must be a non-negative integer, got ${value}`);
+        if (value !== 0 && value !== 1) throw new RangeError(`applySlotOps: SET_VISIBLE value must be boolean or 0/1, got ${value}`);
 
         if (visible) {
           const bpe = visible.BYTES_PER_ELEMENT;
@@ -275,7 +287,7 @@ export function applySlotOps(target, ops, dirtyRanges) {
           table = op.patches !== undefined ? op.patches : (op.patchTable !== undefined ? op.patchTable : (op.table !== undefined ? op.table : op.patch));
           basePoolOffset = op.instanceByteOffset !== undefined ? op.instanceByteOffset : (op.baseByteOffset !== undefined ? op.baseByteOffset : 0);
         }
-        if (!table || typeof table[Symbol.iterator] !== 'function') {
+        if (!table || typeof table === 'string' || typeof table[Symbol.iterator] !== 'function') {
           throw new TypeError('applySlotOps: APPLY_STATE_PATCH requires a patch table');
         }
         assertNonNegInt(basePoolOffset, 'APPLY_STATE_PATCH basePoolOffset');
@@ -335,6 +347,7 @@ export function applySlotOps(target, ops, dirtyRanges) {
 
 export function normalizeDirtyRange(item) {
   if (item == null) throw new TypeError('mergeDirtyRanges: range entry must not be null/undefined');
+  if (typeof item !== 'object') throw new TypeError('mergeDirtyRanges: range entry must be an array or object');
   let start;
   let end;
   if (Array.isArray(item)) {
@@ -356,6 +369,7 @@ export function normalizeDirtyRange(item) {
 
 export function mergeDirtyRanges(ranges) {
   if (ranges == null) return [];
+  if (typeof ranges === 'string') throw new TypeError('mergeDirtyRanges: expected an iterable of ranges');
   if (typeof ranges[Symbol.iterator] !== 'function') throw new TypeError('mergeDirtyRanges: expected an iterable of ranges');
   const input = Array.isArray(ranges) ? ranges : Array.from(ranges);
   let asTuples = false;

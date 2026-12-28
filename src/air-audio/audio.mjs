@@ -119,6 +119,22 @@
 // node's channel count; AnalyserNode float get*Data now fill only the
 // available samples instead of the whole oversized array. Natural-end /
 // onended timeline scheduling (M617 gap 5/6) still has no playback timeline.
+//
+// Localized follow-ups (M1061): unlock/resume, decode and playback error
+// resilience. Host/sink hooks and listeners returning Promises have rejections
+// caught (including autoplay NotAllowedError) so fire-and-forget game calls
+// never emit unhandledRejection; host play/start/stop/resume failures are
+// recorded as bounded structured audio errors (getAudioErrors()). resume()
+// dedupes concurrent in-flight calls in the same state epoch (suspend()/close()
+// invalidate the slot so a post-suspend gesture starts a fresh host resume)
+// and only flips suspended -> running once the host/native resume promise
+// fulfills (state stays suspended on rejection or resumeTimeoutMs timeout,
+// recorded via getAudioErrors(), and a later gesture can retry). Injected decodeAudioData hooks support both
+// promise-style (data, context) and legacy callback-style (data, success,
+// error) signatures with a settle-once guard so callback+promise doubles never
+// double-settle, double-count or double-notify. HTMLAudioElementShim.play()
+// catches host play() sync throws and Promise rejections, records them and
+// still resolves quietly.
 
 import { AIR_AUDIO_ERROR_CODES as CODES, createAirAudioError } from './errors.mjs';
 
@@ -136,6 +152,9 @@ const MAX_TRACKED_NODES = 2048;
 // Largest frame count the plain decoder-result wrap will allocate
 // (about 12.4 hours at 48 kHz); larger results fail closed as DECODE_FAILED.
 const MAX_DECODE_WRAP_FRAMES = 2 ** 31 - 1;
+const MAX_AUDIO_ERRORS = 64;
+const DEFAULT_CALLBACK_DECODE_TIMEOUT_MS = 5000;
+const DEFAULT_RESUME_TIMEOUT_MS = 5000;
 const NODE_KINDS = new Set([
   'destination', 'gain', 'oscillator', 'buffer-source', 'biquad-filter',
   'dynamics-compressor', 'stereo-panner', 'panner', 'wave-shaper', 'convolver',
@@ -199,7 +218,7 @@ function detachEdge(source, destination) {
 
 function notifyDisconnect(source, destination) {
   if (typeof source._onDisconnect === 'function') {
-    try { source._onDisconnect(source, destination || null); } catch { /* fail-safe teardown */ }
+    invokeSafeAsync(source._onDisconnect, source, [source, destination || null]);
   }
 }
 
@@ -208,8 +227,84 @@ function safeGet(value, key) {
 }
 
 function safeCall(fn, thisArg, args) {
-  try { fn.apply(thisArg, args); } catch { /* listener isolated */ }
+  invokeSafeAsync(fn, thisArg, args);
 }
+
+// Invoke a host/sink hook or listener that may be sync, return a Promise, or
+// return a thenable whose .then getter throws. Rejections are always absorbed
+// on a branch promise so fire-and-forget calls never emit unhandledRejection.
+// onError (when provided) receives structured error info; its own throws are
+// swallowed so error recording can never break the caller.
+function invokeSafeAsync(fn, thisArg, args, onError) {
+  let result;
+  try {
+    result = fn.apply(thisArg, args);
+  } catch (cause) {
+    if (typeof onError === 'function') {
+      try { onError(cause); } catch { /* error hook isolated */ }
+    }
+    return undefined;
+  }
+  if (result === null || result === undefined) return undefined;
+  let then;
+  try { then = result.then; } catch (cause) {
+    if (typeof onError === 'function') {
+      try { onError(cause); } catch { /* error hook isolated */ }
+    }
+    return undefined;
+  }
+  if (typeof then !== 'function') return result;
+  try {
+    Promise.resolve(result).then(
+      (value) => value,
+      (cause) => {
+        if (typeof onError === 'function') {
+          try { onError(cause); } catch { /* error hook isolated */ }
+        }
+        return undefined;
+      },
+    ).catch(() => {});
+  } catch (cause) {
+    if (typeof onError === 'function') {
+      try { onError(cause); } catch { /* error hook isolated */ }
+    }
+  }
+  return undefined;
+}
+
+function errorCauseName(cause) {
+  if (!cause || (typeof cause !== 'object' && typeof cause !== 'function')) return null;
+  const name = safeGet(cause, 'name');
+  return typeof name === 'string' && name ? name : null;
+}
+
+function errorCauseCode(cause) {
+  if (!cause || (typeof cause !== 'object' && typeof cause !== 'function')) return null;
+  const code = safeGet(cause, 'code');
+  if (typeof code === 'string' && code) return code;
+  if (typeof code === 'number' && Number.isFinite(code)) return code;
+  return null;
+}
+
+function errorCauseMessage(cause) {
+  if (cause === undefined || cause === null) return 'unknown audio host error';
+  const msg = safeGet(cause, 'message');
+  if (typeof msg === 'string' && msg) return msg;
+  try { return String(cause); } catch { return 'unprintable audio host error'; }
+}
+
+function toStructuredAudioError(cause, fallbackCode, operation, details) {
+  if (cause && safeGet(cause, 'name') === 'AirAudioError'
+    && typeof safeGet(cause, 'code') === 'string') {
+    return cause;
+  }
+  return createAirAudioError(Error, fallbackCode,
+    operation + ' failed: ' + errorCauseMessage(cause),
+    { operation, causeName: errorCauseName(cause), ...(details || {}) },
+    cause);
+}
+
+
 
 // Queue a zero-arg callback on a later microtask. Never runs synchronously:
 // game code that chains `.then()` / callbacks off audio promises must observe
@@ -417,7 +512,7 @@ export class AudioParamShim {
     rec.paramObject = this;
     this._events.push(rec);
     if (this._onEvent) {
-      try { this._onEvent(rec); } catch { /* diagnostics sink must not break automation */ }
+      invokeSafeAsync(this._onEvent, null, [rec]);
     }
     return this;
   }
@@ -736,7 +831,7 @@ export class AudioNodeShim {
       if (!this._paramConnections.has(destination)) {
         this._paramConnections.add(destination);
         if (this._onConnect) {
-          try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+          invokeSafeAsync(this._onConnect, this, [this, destination]);
         }
       }
       return destination;
@@ -761,7 +856,7 @@ export class AudioNodeShim {
       this._connections.add(destination);
       if (!destination._inputs.includes(this)) destination._inputs.push(this);
       if (this._onConnect) {
-        try { this._onConnect(this, destination); } catch { /* graph recording stays fail-safe */ }
+        invokeSafeAsync(this._onConnect, this, [this, destination]);
       }
     }
     return destination;
@@ -901,7 +996,11 @@ export class OscillatorNodeShim extends AudioNodeShim {
     this._started = true;
     this._startTime = t;
     if (typeof this._onStart === 'function') {
-      try { this._onStart(this, t); } catch { /* sink errors never break the graph */ }
+      invokeSafeAsync(this._onStart, null, [this, t], (cause) => {
+        if (this._context && typeof this._context._recordAudioError === 'function') {
+          this._context._recordAudioError('oscillator.start', cause, { kind: this.kind });
+        }
+      });
     }
     return this;
   }
@@ -925,7 +1024,12 @@ export class OscillatorNodeShim extends AudioNodeShim {
     this._stopped = true;
     this._stopTime = t;
     if (typeof this._onStop === 'function') {
-      try { this._onStop(this, t); } catch { /* fail-safe */ }
+      invokeSafeAsync(this._onStop, null, [this, t], (cause) => {
+        if (this._context && typeof this._context._recordAudioError === 'function') {
+          this._context._recordAudioError(this._kind === 'buffer-source' ? 'bufferSource.stop' : 'oscillator.stop',
+            cause, { kind: this.kind });
+        }
+      });
     }
     this._fireEndedSoon();
     return this;
@@ -936,7 +1040,11 @@ export class OscillatorNodeShim extends AudioNodeShim {
     this._endedFired = true;
     const fire = () => {
       if (typeof this.onended === 'function') {
-        try { this.onended.call(this); } catch { /* listener errors isolated */ }
+        invokeSafeAsync(this.onended, this, [], (cause) => {
+          if (this._context && typeof this._context._recordAudioError === 'function') {
+            this._context._recordAudioError('onended', cause, { kind: this.kind });
+          }
+        });
       }
       // Bounded graph (M917): an ended one-shot detaches from the context's
       // tracked set after onended so rapid retrigger loops cannot grow the
@@ -967,9 +1075,11 @@ export class OscillatorNodeShim extends AudioNodeShim {
 }
 
 function isBufferLike(value) {
-  return Boolean(value) && typeof value === 'object'
-    && typeof value.duration === 'number' && Number.isFinite(value.duration) && value.duration >= 0
-    && typeof value.getChannelData === 'function';
+  if (!value || typeof value !== 'object') return false;
+  const dur = safeGet(value, 'duration');
+  const gcd = safeGet(value, 'getChannelData');
+  return typeof dur === 'number' && Number.isFinite(dur) && dur >= 0
+    && typeof gcd === 'function';
 }
 
 export class BufferSourceNodeShim extends AudioNodeShim {
@@ -1093,7 +1203,11 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     this._startOffset = off;
     this._startDuration = dur;
     if (typeof this._onStart === 'function') {
-      try { this._onStart(this, { when: t, offset: off, duration: dur }); } catch { /* fail-safe */ }
+      invokeSafeAsync(this._onStart, null, [this, { when: t, offset: off, duration: dur }], (cause) => {
+        if (this._context && typeof this._context._recordAudioError === 'function') {
+          this._context._recordAudioError('bufferSource.start', cause, { kind: this.kind });
+        }
+      });
     }
     return this;
   }
@@ -1117,7 +1231,12 @@ export class BufferSourceNodeShim extends AudioNodeShim {
     this._stopped = true;
     this._stopTime = t;
     if (typeof this._onStop === 'function') {
-      try { this._onStop(this, t); } catch { /* fail-safe */ }
+      invokeSafeAsync(this._onStop, null, [this, t], (cause) => {
+        if (this._context && typeof this._context._recordAudioError === 'function') {
+          this._context._recordAudioError(this._kind === 'buffer-source' ? 'bufferSource.stop' : 'oscillator.stop',
+            cause, { kind: this.kind });
+        }
+      });
     }
     this._fireEndedSoon();
     return this;
@@ -1471,15 +1590,29 @@ export class AudioContextShim {
     this._onConnect = typeof d.onConnect === 'function' ? d.onConnect : null;
     this._onDisconnect = typeof d.onDisconnect === 'function' ? d.onDisconnect : null;
     this._sink = d.sink && isObjectLike(d.sink) ? d.sink : null;
+    this._audioErrors = [];
+    this._resumeInFlight = null;
+    this._stateEpoch = 0;
+    const hostForState = this._resolveHostContext();
+    const hostState = hostForState ? safeGet(hostForState, 'state') : null;
+    const sinkState = this._sink ? safeGet(this._sink, 'state') : null;
+    const requestedInitial = typeof d.initialState === 'string' ? d.initialState
+      : (typeof d.state === 'string' ? d.state : null);
+    const initialState = requestedInitial || hostState || sinkState;
+    if (initialState === 'suspended' || initialState === 'interrupted') {
+      this._state = initialState;
+      this._baseTime = 0;
+      this._baseNow = this._rawNow();
+    }
     this._paramHook = (event) => {
-      if (this._onParam) { try { this._onParam(event); } catch { /* fail-safe */ } }
+      if (this._onParam) { invokeSafeAsync(this._onParam, this, [event]); }
       const sink = this._sink;
       if (sink) {
         if (typeof sink.onParam === 'function') {
-          try { sink.onParam(event); } catch { /* sink fail-safe */ }
+          invokeSafeAsync(sink.onParam, sink, [event], (cause) => this._recordAudioError('param', cause));
         }
         if (typeof sink.onParamEvent === 'function') {
-          try { sink.onParamEvent(event); } catch { /* sink fail-safe */ }
+          invokeSafeAsync(sink.onParamEvent, sink, [event], (cause) => this._recordAudioError('param', cause));
         }
       }
     };
@@ -1496,23 +1629,37 @@ export class AudioContextShim {
       onConnect: (src, dest) => this._noteConnect(src, dest),
       onDisconnect: (src, dest) => this._noteDisconnect(src, dest),
       onOscillatorStart: (node, when) => {
-        if (this._sink && typeof this._sink.onOscillatorStart === 'function') {
-          try { this._sink.onOscillatorStart(node, when); } catch { /* sink fail-safe */ }
+        if (this._sink) {
+          if (typeof this._sink.onOscillatorStart === 'function') {
+            invokeSafeAsync(this._sink.onOscillatorStart, this._sink, [node, when],
+              (cause) => this._recordAudioError('oscillator.start', cause, { kind: 'oscillator' }));
+          } else if (typeof this._sink.play === 'function') {
+            invokeSafeAsync(this._sink.play, this._sink, [node, when],
+              (cause) => this._recordAudioError('play', cause, { kind: 'oscillator' }));
+          }
         }
       },
       onOscillatorStop: (node, when) => {
         if (this._sink && typeof this._sink.onOscillatorStop === 'function') {
-          try { this._sink.onOscillatorStop(node, when); } catch { /* fail-safe */ }
+          invokeSafeAsync(this._sink.onOscillatorStop, this._sink, [node, when],
+            (cause) => this._recordAudioError('oscillator.stop', cause, { kind: 'oscillator' }));
         }
       },
       onBufferSourceStart: (node, info) => {
-        if (this._sink && typeof this._sink.onBufferSourceStart === 'function') {
-          try { this._sink.onBufferSourceStart(node, info); } catch { /* fail-safe */ }
+        if (this._sink) {
+          if (typeof this._sink.onBufferSourceStart === 'function') {
+            invokeSafeAsync(this._sink.onBufferSourceStart, this._sink, [node, info],
+              (cause) => this._recordAudioError('bufferSource.start', cause, { kind: 'buffer-source' }));
+          } else if (typeof this._sink.play === 'function') {
+            invokeSafeAsync(this._sink.play, this._sink, [node, info],
+              (cause) => this._recordAudioError('play', cause, { kind: 'buffer-source' }));
+          }
         }
       },
       onBufferSourceStop: (node, when) => {
         if (this._sink && typeof this._sink.onBufferSourceStop === 'function') {
-          try { this._sink.onBufferSourceStop(node, when); } catch { /* fail-safe */ }
+          invokeSafeAsync(this._sink.onBufferSourceStop, this._sink, [node, when],
+            (cause) => this._recordAudioError('bufferSource.stop', cause, { kind: 'buffer-source' }));
         }
       },
     };
@@ -1678,18 +1825,52 @@ export class AudioContextShim {
     }
   }
 
+  _recordAudioError(operation, cause, details) {
+    try {
+      const fallbackCode = operation.indexOf('resume') !== -1
+        ? CODES.INVALID_STATE : CODES.INVALID_LIFECYCLE;
+      const err = toStructuredAudioError(cause, fallbackCode, operation, details);
+      const name = errorCauseName(cause);
+      if (name) {
+        try { err.causeName = name; } catch { /* ignore frozen */ }
+      }
+      const entry = {
+        operation,
+        code: safeGet(err, 'code') || CODES.INVALID_STATE,
+        name: name || safeGet(err, 'name') || 'Error',
+        causeName: name || safeGet(err, 'name') || 'Error',
+        message: safeGet(err, 'message') || String(err),
+        cause,
+        error: err,
+        time: (() => { try { return this.currentTime; } catch { return 0; } })(),
+        ...(details && typeof details === 'object' ? details : {}),
+      };
+      if (!Array.isArray(this._audioErrors)) this._audioErrors = [];
+      this._audioErrors.push(entry);
+      if (this._audioErrors.length > MAX_AUDIO_ERRORS) {
+        this._audioErrors.splice(0, this._audioErrors.length - MAX_AUDIO_ERRORS);
+      }
+    } catch { /* error recording never throws into game loop */ }
+  }
+
+  getAudioErrors() {
+    return Array.isArray(this._audioErrors) ? this._audioErrors.slice() : [];
+  }
+
   _noteConnect(src, dest) {
     if (this._sink && typeof this._sink.onConnect === 'function') {
-      try { this._sink.onConnect(src, dest); } catch { /* fail-safe */ }
+      invokeSafeAsync(this._sink.onConnect, this._sink, [src, dest],
+        (cause) => this._recordAudioError('connect', cause));
     }
-    if (this._onConnect) { try { this._onConnect(src, dest); } catch { /* fail-safe */ } }
+    if (this._onConnect) { invokeSafeAsync(this._onConnect, this, [src, dest]); }
   }
 
   _noteDisconnect(src, dest) {
     if (this._sink && typeof this._sink.onDisconnect === 'function') {
-      try { this._sink.onDisconnect(src, dest); } catch { /* fail-safe */ }
+      invokeSafeAsync(this._sink.onDisconnect, this._sink, [src, dest],
+        (cause) => this._recordAudioError('disconnect', cause));
     }
-    if (this._onDisconnect) { try { this._onDisconnect(src, dest); } catch { /* fail-safe */ } }
+    if (this._onDisconnect) { invokeSafeAsync(this._onDisconnect, this, [src, dest]); }
   }
 
   _setState(next) {
@@ -1706,12 +1887,13 @@ export class AudioContextShim {
     // caller run after the handler in call order. The transition itself is
     // already visible via `state` by the time the returned promise settles.
     deferMicrotask(() => {
-      if (this._onStateChange) { try { this._onStateChange(next, prev); } catch { /* fail-safe */ } }
+      if (this._onStateChange) { invokeSafeAsync(this._onStateChange, this, [next, prev]); }
       if (this._sink && typeof this._sink.onStateChange === 'function') {
-        try { this._sink.onStateChange(next, prev); } catch { /* fail-safe */ }
+        invokeSafeAsync(this._sink.onStateChange, this._sink, [next, prev],
+          (cause) => this._recordAudioError('statechange', cause));
       }
       if (typeof this.onstatechange === 'function') {
-        try { this.onstatechange.call(this); } catch { /* listener isolated */ }
+        invokeSafeAsync(this.onstatechange, this, []);
       }
     });
   }
@@ -1772,6 +1954,59 @@ export class AudioContextShim {
   get baseLatency() { return 0; }
   get outputLatency() { return 0; }
 
+  _resolveHostContext() {
+    const d = this._deps || {};
+    const env = isObjectLike(d.env) ? d.env : null;
+    const candidates = [
+      d.nativeContext,
+      d.audioContext,
+      env ? env.nativeAudioContext : null,
+      env ? env.audioContext : null,
+      this._sink && typeof safeGet(this._sink, 'resume') === 'function' ? this._sink : null,
+    ];
+    for (const candidate of candidates) {
+      if (isObjectLike(candidate) && candidate !== this && !(candidate instanceof AudioContextShim)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  _resolveHostControl(method) {
+    const sink = this._sink;
+    if (sink && typeof sink[method] === 'function') {
+      return { fn: sink[method], owner: sink };
+    }
+    const hostCtx = this._resolveHostContext();
+    if (hostCtx && typeof hostCtx[method] === 'function') {
+      return { fn: hostCtx[method], owner: hostCtx };
+    }
+    const deps = this._deps || {};
+    if (typeof deps[method] === 'function') {
+      return { fn: deps[method], owner: deps };
+    }
+    const hookName = 'on' + method.charAt(0).toUpperCase() + method.slice(1);
+    if (typeof deps[hookName] === 'function') {
+      return { fn: deps[hookName], owner: deps };
+    }
+    return null;
+  }
+
+  _runHostControl(method) {
+    const hook = this._resolveHostControl(method);
+    if (!hook) return null;
+    try {
+      const ret = hook.fn.call(hook.owner);
+      if (ret && (typeof ret === 'object' || typeof ret === 'function')) {
+        const then = safeGet(ret, 'then');
+        if (typeof then === 'function') return Promise.resolve(ret);
+      }
+      return null;
+    } catch (cause) {
+      return Promise.reject(cause);
+    }
+  }
+
   resume() {
     if (this._state === 'closed') {
       const err = createAirAudioError(Error, CODES.CLOSED,
@@ -1782,10 +2017,87 @@ export class AudioContextShim {
       p.catch(() => {});
       return p;
     }
+    const epochNow = this._stateEpoch || 0;
+    if (this._resumeInFlight && this._resumeInFlight.epoch === epochNow) {
+      this._resumeInFlight.promise.catch(() => {});
+      return this._resumeInFlight.promise;
+    }
+    if (this._state === 'suspended' || this._state === 'interrupted') {
+      const epochAtCall = epochNow;
+      let hostCall;
+      try {
+        hostCall = this._runHostControl('resume');
+      } catch (cause) {
+        hostCall = Promise.reject(cause);
+      }
+      if (hostCall) {
+        const timeoutRaw = this._deps.resumeTimeoutMs !== undefined
+          ? this._deps.resumeTimeoutMs
+          : (this._deps.env && isObjectLike(this._deps.env)
+            ? safeGet(this._deps.env, 'resumeTimeoutMs') : undefined);
+        const timeoutMs = typeof timeoutRaw === 'number' && Number.isFinite(timeoutRaw) && timeoutRaw > 0
+          ? timeoutRaw : DEFAULT_RESUME_TIMEOUT_MS;
+        const record = { promise: null, epoch: epochAtCall, timer: null };
+        let settled = false;
+        const clearTimer = () => {
+          if (record.timer !== null) {
+            try { clearTimeout(record.timer); } catch { /* ignore */ }
+            record.timer = null;
+          }
+        };
+        // State updates ONLY when the host resume promise fulfills in the
+        // same state epoch. On autoplay rejection or timeout the context
+        // stays suspended so the next user gesture can retry; fire-and-forget
+        // callers are protected from unhandledRejection via .catch branch.
+        const p = new Promise((resolve, reject) => {
+          const settleResolve = () => {
+            if (settled) return;
+            settled = true;
+            clearTimer();
+            if (this._resumeInFlight === record) this._resumeInFlight = null;
+            if (this._state !== 'closed'
+              && (this._stateEpoch || 0) === epochAtCall
+              && (this._state === 'suspended' || this._state === 'interrupted')) {
+              this._setState('running');
+            }
+            resolve(undefined);
+          };
+          const settleReject = (cause) => {
+            if (settled) return;
+            settled = true;
+            clearTimer();
+            if (this._resumeInFlight === record) this._resumeInFlight = null;
+            this._recordAudioError('resume', cause);
+            if (cause && safeGet(cause, 'name') === 'AirAudioError') {
+              reject(cause);
+              return;
+            }
+            const wrapped = toStructuredAudioError(cause, CODES.INVALID_STATE, 'resume');
+            try { wrapped.causeName = errorCauseName(cause) || 'Error'; } catch { /* ignore */ }
+            reject(wrapped);
+          };
+          try {
+            record.timer = setTimeout(() => {
+              const timeoutCause = new Error('resume timed out after ' + timeoutMs + 'ms without host settlement');
+              try { timeoutCause.name = 'TimeoutError'; } catch { /* ignore */ }
+              settleReject(timeoutCause);
+            }, timeoutMs);
+            if (record.timer && typeof record.timer.unref === 'function') record.timer.unref();
+          } catch { record.timer = null; }
+          Promise.resolve(hostCall).then(settleResolve, settleReject);
+        });
+        record.promise = p;
+        this._resumeInFlight = record;
+        p.catch(() => {});
+        return p;
+      }
+    }
     if (this._state === 'suspended' || this._state === 'interrupted') {
       this._setState('running');
     }
-    return Promise.resolve();
+    const done = Promise.resolve();
+    done.catch(() => {});
+    return done;
   }
 
   suspend() {
@@ -1796,16 +2108,45 @@ export class AudioContextShim {
       p.catch(() => {});
       return p;
     }
-    if (this._state === 'running') this._setState('suspended');
-    return Promise.resolve();
+    let hostCall = null;
+    try {
+      hostCall = this._runHostControl('suspend');
+    } catch (cause) {
+      hostCall = Promise.reject(cause);
+    }
+    this._stateEpoch = (this._stateEpoch || 0) + 1;
+    this._resumeInFlight = null;
+    if (!hostCall) {
+      if (this._state === 'running') this._setState('suspended');
+      return Promise.resolve();
+    }
+    const p = hostCall.then(() => {
+      if (this._state === 'running') this._setState('suspended');
+    }, (cause) => {
+      this._recordAudioError('suspend', cause);
+      throw toStructuredAudioError(cause, CODES.INVALID_STATE, 'suspend');
+    });
+    p.catch(() => {});
+    return p;
   }
 
   close() {
     if (this._state === 'closed') return Promise.resolve();
+    this._stateEpoch = (this._stateEpoch || 0) + 1;
+    this._resumeInFlight = null;
+    let hostCall = null;
+    try {
+      hostCall = this._runHostControl('close');
+    } catch (cause) {
+      hostCall = Promise.reject(cause);
+    }
     this._setState('closed');
     this._closed = true;
     teardownConnections(this);
-    return Promise.resolve();
+    if (hostCall) hostCall.catch((cause) => { this._recordAudioError('close', cause); });
+    const p = Promise.resolve();
+    p.catch(() => {});
+    return p;
   }
 
   _assertOpen(method) {
@@ -2072,70 +2413,214 @@ export class AudioContextShim {
   decodeAudioData(data, successCallback, errorCallback) {
     // Fully async (M917): the body runs in a microtask so callbacks and the
     // returned promise always settle after the caller returns — never
-    // synchronously inside the call. A legacy callback-only caller that
-    // ignores the promise must not leave an unhandled rejection, while a
-    // modern caller still observes the rejection via await/.catch().
+    // synchronously inside the call. Settle-once guards ensure the pair of
+    // (successCallback | errorCallback) and the returned promise can never
+    // double-notify, even if an underlying decoder fires callbacks AND settles
+    // a promise. A legacy caller that ignores the returned promise never leaves
+    // an unhandled rejection; modern await/.catch() callers still observe it.
     const hasCallback = typeof successCallback === 'function'
       || typeof errorCallback === 'function';
-    const promise = Promise.resolve().then(() => this._decodeAudioDataAsync(
-      data, successCallback, errorCallback,
-    ));
+    let notified = false;
+    const notifySuccess = (buffer) => {
+      if (notified) return;
+      notified = true;
+      if (typeof successCallback === 'function') {
+        invokeSafeAsync(successCallback, undefined, [buffer]);
+      }
+    };
+    const notifyError = (err) => {
+      if (notified) return;
+      notified = true;
+      if (typeof errorCallback === 'function') {
+        invokeSafeAsync(errorCallback, undefined, [err]);
+      }
+    };
+    const promise = Promise.resolve()
+      .then(() => this._decodeAudioDataAsync(data))
+      .then(
+        (buffer) => {
+          notifySuccess(buffer);
+          return buffer;
+        },
+        (err) => {
+          notifyError(err);
+          throw err;
+        },
+      );
     if (hasCallback) promise.catch(() => {});
     return promise;
   }
 
-  async _decodeAudioDataAsync(data, successCallback, errorCallback) {
-    // Closed-context failure takes the same callback channel as decode
-    // failures (legacy callers pass only errorCallback and ignore promises);
-    // the returned promise still rejects for modern callers. byteLength is
-    // read through safeGet so a throwing getter fails closed as a rejection
-    // instead of escaping synchronously (or as a raw non-AirAudio error).
+  _runInjectedDecoder(decoder, decoderOwner, data, nativeStyle) {
+    const self = this;
+    const timeoutRaw = this._deps.decodeTimeoutMs !== undefined
+      ? this._deps.decodeTimeoutMs
+      : (this._deps.env && isObjectLike(this._deps.env)
+        ? safeGet(this._deps.env, 'decodeTimeoutMs') : undefined);
+    const timeoutMs = typeof timeoutRaw === 'number' && Number.isFinite(timeoutRaw) && timeoutRaw > 0
+      ? timeoutRaw : DEFAULT_CALLBACK_DECODE_TIMEOUT_MS;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      const clearTimer = () => {
+        if (timer !== null) {
+          try { clearTimeout(timer); } catch { /* ignore */ }
+          timer = null;
+        }
+      };
+      const settleResolve = (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+        resolve(value);
+      };
+      const settleReject = (cause) => {
+        if (settled) return;
+        settled = true;
+        clearTimer();
+        reject(cause);
+      };
+
+      // Argument 2 for shim-style hooks must remain usable as `context`
+      // (context.createBuffer / context.sampleRate) for existing hooks, while
+      // legacy WebAudio callbacks expect a callable success callback in slot 2
+      // and error callback in slot 3. A callable Proxy bridges both shapes.
+      let successArg = (value) => settleResolve(value);
+      const errorArg = (cause) => settleReject(cause);
+      if (!nativeStyle) {
+        try {
+          successArg = new Proxy(successArg, {
+            get(target, prop, receiver) {
+              if (typeof prop === 'symbol' || prop in target || prop === 'then') {
+                return Reflect.get(target, prop, receiver);
+              }
+              const v = safeGet(self, prop);
+              return typeof v === 'function' ? v.bind(self) : v;
+            },
+            has(target, prop) {
+              return prop in target || (typeof prop !== 'symbol' && safeGet(self, prop) !== undefined);
+            },
+          });
+        } catch {
+          successArg = (value) => settleResolve(value);
+        }
+      }
+
+      let ret;
+      try {
+        ret = decoder.call(decoderOwner, data, successArg, errorArg);
+      } catch (cause) {
+        settleReject(cause);
+        return;
+      }
+      const armCallbackTimeout = () => {
+        if (settled || timer !== null) return;
+        try {
+          timer = setTimeout(() => {
+            settleReject(createAirAudioError(Error, CODES.DECODE_FAILED,
+              'decodeAudioData callback-only decoder did not settle'));
+          }, timeoutMs);
+          if (timer && typeof timer.unref === 'function') timer.unref();
+        } catch { timer = null; }
+      };
+      const declaresCallbackParam = nativeStyle || decoder.length >= 3;
+
+      if (isObjectLike(ret)) {
+        let then = null;
+        try { then = ret.then; } catch (cause) {
+          settleReject(cause);
+          return;
+        }
+        if (typeof then === 'function') {
+          // Absorb any rejection on the returned promise via .then(_, reject)
+          // so callback-style callers never see unhandledRejection.
+          Promise.resolve(ret).then(
+            (value) => {
+              if (settled) return;
+              if (value === undefined && declaresCallbackParam) {
+                // Callback-style async function returned a Promise<void>:
+                // keep waiting for its callback rather than treating undefined
+                // as the decoded buffer.
+                armCallbackTimeout();
+                return;
+              }
+              settleResolve(value);
+            },
+            settleReject,
+          );
+          return;
+        }
+        settleResolve(ret);
+        return;
+      }
+      if (ret !== undefined) {
+        settleResolve(ret);
+        return;
+      }
+      // Callback-only legacy implementation returned undefined (and non-
+      // promise-style hook with declared callbacks). Callbacks settle the
+      // promise above; guard against one that never calls back.
+      armCallbackTimeout();
+    });
+  }
+
+  async _decodeAudioDataAsync(data) {
+    // byteLength is read through safeGet so a throwing getter fails closed as
+    // a rejection instead of escaping synchronously.
     const byteLength = (!data || (typeof data !== 'object' && typeof data !== 'function'))
       ? undefined : safeGet(data, 'byteLength');
     if (this._state === 'closed') {
       this._decodeFailures += 1;
-      const err = createAirAudioError(Error, CODES.CLOSED,
+      throw createAirAudioError(Error, CODES.CLOSED,
         'AudioContext.decodeAudioData called on a closed context', { method: 'decodeAudioData' });
-      if (typeof errorCallback === 'function') {
-        try { errorCallback(err); } catch { /* isolated */ }
-      }
-      throw err;
     }
     if (typeof byteLength !== 'number'
       || !Number.isFinite(byteLength) || byteLength < 0) {
       this._decodeFailures += 1;
-      const err = createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
+      throw createAirAudioError(TypeError, CODES.INVALID_ARGUMENT,
         'decodeAudioData requires an ArrayBuffer-like value with byteLength');
-      if (typeof errorCallback === 'function') {
-        try { errorCallback(err); } catch { /* isolated */ }
-      }
-      throw err;
     }
     const env = this._deps.env && isObjectLike(this._deps.env) ? this._deps.env : null;
     let decoder = null;
     let decoderOwner = null;
+    let nativeStyle = false;
     if (typeof this._deps.decodeAudioData === 'function') {
       decoder = this._deps.decodeAudioData;
       decoderOwner = this._deps;
+      // Hooks explicitly injected via options.decodeAudioData follow the shim
+      // (data, context) contract unless they declare >=3 args (legacy callbacks).
+      nativeStyle = decoder.length >= 3 && this._deps.decodeAudioDataIsNative === true;
     } else if (env && typeof env.decodeAudioData === 'function') {
       decoder = env.decodeAudioData;
       decoderOwner = env;
     } else if (env && typeof env.audioDecode === 'function') {
       decoder = env.audioDecode;
       decoderOwner = env;
+    } else if (this._sink && typeof this._sink.decodeAudioData === 'function') {
+      decoder = this._sink.decodeAudioData;
+      decoderOwner = this._sink;
+      nativeStyle = true;
+    } else {
+      const hostCtx = this._resolveHostContext();
+      if (hostCtx && typeof hostCtx.decodeAudioData === 'function') {
+        decoder = hostCtx.decodeAudioData;
+        decoderOwner = hostCtx;
+        nativeStyle = true;
+      }
     }
     let buffer;
     if (typeof decoder === 'function') {
       try {
-        buffer = await decoder.call(decoderOwner, data, this);
+        buffer = await this._runInjectedDecoder(decoder, decoderOwner, data, nativeStyle);
       } catch (cause) {
         this._decodeFailures += 1;
-        const err = createAirAudioError(Error, CODES.DECODE_FAILED,
-          'injected decodeAudioData failed: ' + (cause && cause.message ? cause.message : String(cause)), {}, cause);
-        if (typeof errorCallback === 'function') {
-          try { errorCallback(err); } catch { /* isolated */ }
-        }
-        throw err;
+        this._recordAudioError('decodeAudioData', cause, { byteLength: Number(byteLength) || 0 });
+        const causeMsg = (() => {
+          try { return cause && cause.message ? cause.message : String(cause); } catch { return 'decode error'; }
+        })();
+        throw createAirAudioError(Error, CODES.DECODE_FAILED,
+          'injected decodeAudioData failed: ' + causeMsg, { causeName: errorCauseName(cause) }, cause);
       }
       // A decoder result must carry a finite, non-negative duration. An
       // infinite/negative/NaN duration fails closed as DECODE_FAILED below
@@ -2146,12 +2631,13 @@ export class AudioContextShim {
       // maximum wrap length, takes the same DECODE_FAILED branch (an absent
       // sampleRate still falls back to the context rate, as before).
       const durationValid = Boolean(buffer) && typeof buffer === 'object'
-        && typeof buffer.duration === 'number' && Number.isFinite(buffer.duration)
-        && buffer.duration >= 0;
+        && typeof safeGet(buffer, 'duration') === 'number'
+        && Number.isFinite(safeGet(buffer, 'duration'))
+        && safeGet(buffer, 'duration') >= 0;
       let wrapFailed = !durationValid;
-      if (durationValid && typeof buffer.getChannelData !== 'function') {
+      if (durationValid && typeof safeGet(buffer, 'getChannelData') !== 'function') {
         // Tolerate plain { duration, sampleRate, ... } shapes by wrapping.
-        const rawRate = buffer.sampleRate;
+        const rawRate = safeGet(buffer, 'sampleRate');
         const rate = rawRate === undefined || rawRate === null ? this._sampleRate : rawRate;
         const rateValid = typeof rate === 'number' && Number.isFinite(rate) && rate > 0;
         const len = rateValid ? Math.floor(buffer.duration * rate) : -1;
@@ -2176,9 +2662,7 @@ export class AudioContextShim {
         this._decodeFailures += 1;
         const err = createAirAudioError(Error, CODES.DECODE_FAILED,
           'injected decodeAudioData returned an invalid buffer');
-        if (typeof errorCallback === 'function') {
-          try { errorCallback(err); } catch { /* isolated */ }
-        }
+        this._recordAudioError('decodeAudioData', err, { byteLength: Number(byteLength) || 0 });
         throw err;
       }
     } else {
@@ -2198,9 +2682,6 @@ export class AudioContextShim {
       this._decodes.push({ byteLength: Number(byteLength) || 0, duration: buffer.duration, via: 'injected' });
     }
     if (!this._buffers.includes(buffer)) this._buffers.push(buffer);
-    if (typeof successCallback === 'function') {
-      try { successCallback(buffer); } catch { /* isolated */ }
-    }
     return buffer;
   }
 
@@ -2239,6 +2720,8 @@ export class AudioContextShim {
   // disconnect() closed-context guard so close/dispose always notify sinks
   // and clean peer graph state even after close() already ran.
   _dispose() {
+    this._stateEpoch = (this._stateEpoch || 0) + 1;
+    this._resumeInFlight = null;
     teardownConnections(this);
     this._nodes.clear();
     this._buffers.length = 0;
@@ -2299,6 +2782,10 @@ export function initMediaElementState(self, deps, src) {
     self._loop = false;
     self._listeners = new Map();
     self._playGeneration = 0;
+    self._audioErrors = [];
+    self._lastError = null;
+    self._hostMedia = isObjectLike(d.hostMedia) ? d.hostMedia
+      : (isObjectLike(d.nativeMedia) ? d.nativeMedia : null);
     self.onplay = null;
     self.onpause = null;
     self.onended = null;
@@ -2386,7 +2873,52 @@ export class HTMLAudioElementShim {
   get ended() { return this._ended; }
   get readyState() { return 4; }
   get networkState() { return 1; }
-  get error() { return null; }
+  get error() { return this._lastError || null; }
+
+  getAudioErrors() {
+    return Array.isArray(this._audioErrors) ? this._audioErrors.slice() : [];
+  }
+
+  _recordMediaError(operation, cause) {
+    try {
+      const err = toStructuredAudioError(cause, CODES.INVALID_STATE, operation);
+      const entry = {
+        operation,
+        code: safeGet(err, 'code') || CODES.INVALID_STATE,
+        name: errorCauseName(cause) || safeGet(err, 'name') || 'Error',
+        causeName: errorCauseName(cause) || safeGet(err, 'name') || 'Error',
+        message: safeGet(err, 'message') || String(err),
+        cause,
+        error: err,
+      };
+      if (!Array.isArray(this._audioErrors)) this._audioErrors = [];
+      this._audioErrors.push(entry);
+      if (this._audioErrors.length > MAX_AUDIO_ERRORS) {
+        this._audioErrors.splice(0, this._audioErrors.length - MAX_AUDIO_ERRORS);
+      }
+      this._lastError = err;
+    } catch { /* error recording never throws */ }
+  }
+
+  _resolveHostPlay() {
+    const deps = this._deps || {};
+    const env = isObjectLike(deps.env) ? deps.env : null;
+    const hostMedia = this._hostMedia
+      || (env && isObjectLike(env.hostMedia) ? env.hostMedia : null);
+    if (hostMedia && typeof hostMedia.play === 'function') {
+      return { fn: hostMedia.play, owner: hostMedia };
+    }
+    const hook = typeof deps.play === 'function' ? deps.play
+      : (typeof deps.onPlay === 'function' ? deps.onPlay : null)
+      || (env && typeof env.mediaPlay === 'function' ? env.mediaPlay : null);
+    if (hook) return { fn: hook, owner: deps };
+    const sink = isObjectLike(deps.sink) ? deps.sink
+      : (env && isObjectLike(env.sink) ? env.sink : null);
+    if (sink && typeof sink.onMediaPlay === 'function') {
+      return { fn: sink.onMediaPlay, owner: sink };
+    }
+    return null;
+  }
   get playbackRate() { return 1; }
   set playbackRate(_v) { /* silent clock: rate is accepted and ignored */ }
   get loop() { return this._loop; }
@@ -2451,24 +2983,64 @@ export class HTMLAudioElementShim {
   }
 
   play() {
-    const generation = ++this._playGeneration;
-    // Restart-from-end: a play() after natural end rewinds, like a media
-    // element. The returned promise always resolves (silent success) on a
-    // later microtask; it never rejects for missing src/device and never
-    // throws synchronously, so `.play().catch()` and `.then(unlock)` are safe.
-    if (this._ended || (Number.isFinite(this._duration) && this._currentTime >= this._duration && this._duration > 0)) {
-      this._currentTime = 0;
-      this._baseTime = 0;
-      this._ended = false;
+    let playResult;
+    try {
+      const generation = ++this._playGeneration;
+      if (this._ended || (Number.isFinite(this._duration) && this._currentTime >= this._duration && this._duration > 0)) {
+        this._currentTime = 0;
+        this._baseTime = 0;
+        this._ended = false;
+      }
+      this._playing = true;
+      this._baseNow = this._nowSeconds();
+      this._baseTime = this._currentTime;
+      deferMicrotask(() => {
+        if (generation !== this._playGeneration) return;
+        this._emit('play');
+      });
+
+      // Optional host media bridge: if a host play() implementation exists,
+      // invoke it inside try/catch and absorb any Promise rejection (autoplay
+      // NotAllowedError) without emitting unhandledRejection or rejecting
+      // el.play(). play() ALWAYS resolves quietly.
+      const hostPlay = this._resolveHostPlay();
+      if (hostPlay) {
+        let hostRet;
+        try {
+          hostRet = hostPlay.fn.call(hostPlay.owner, this);
+        } catch (cause) {
+          this._recordMediaError('play', cause);
+          hostRet = null;
+        }
+        if (isObjectLike(hostRet)) {
+          let then;
+          try { then = hostRet.then; } catch (cause) {
+            then = null;
+            this._recordMediaError('play', cause);
+          }
+          if (typeof then === 'function') {
+            playResult = Promise.resolve(hostRet).then(
+              () => undefined,
+              (cause) => {
+                this._recordMediaError('play', cause);
+                return undefined;
+              },
+            );
+          }
+        }
+      }
+    } catch (cause) {
+      try { this._recordMediaError('play', cause); } catch { /* ignore */ }
+      playResult = null;
     }
-    this._playing = true;
-    this._baseNow = this._nowSeconds();
-    this._baseTime = this._currentTime;
-    deferMicrotask(() => {
-      if (generation !== this._playGeneration) return;
-      this._emit('play');
-    });
-    return Promise.resolve();
+    const p = playResult
+      ? playResult.then(() => undefined, (cause) => {
+        try { this._recordMediaError('play', cause); } catch { /* ignore */ }
+        return undefined;
+      })
+      : Promise.resolve();
+    p.catch(() => {});
+    return p;
   }
 
   pause() {

@@ -164,7 +164,7 @@ test('M899 conicParamsForLayers only emits entries for conic layers', () => {
 // Layer adapter: concrete conicStops on the metadata-only marker
 // ---------------------------------------------------------------------------
 
-test('M899 adapter stamps concrete conicStops on conic markers without mutating input', () => {
+test('M899/M974 adapter stamps concrete conicStops on the paintable conic layer without mutating input', () => {
   const layers = [{
     type: 'gradient',
     gradient: {
@@ -177,7 +177,8 @@ test('M899 adapter stamps concrete conicStops on conic markers without mutating 
     },
   }];
   const adapted = adaptBackgroundLayersForPaint(layers, new Map([['--charge', '40%']]));
-  assert.equal(adapted[0].type, 'conic-gradient');
+  assert.equal(adapted[0].type, 'gradient', 'readable conic passes through paintable (M974)');
+  assert.equal(adapted[0].gradient.kind, 'conic');
   assert.equal(adapted[0].conicResolved, true);
   assert.deepEqual(adapted[0].conicStops.map((s) => s.offset), [0.4, 0]);
   assert.ok(Math.abs(adapted[0].conicStops[0].color[0] - 79 / 255) < 1e-9);
@@ -253,7 +254,7 @@ test('M899-r2 adapter never throws on a throwing stops element getter (conicStop
   const layer = { type: 'gradient', gradient: { type: 'conic', stops } };
 
   const adapted = adaptBackgroundLayersForPaint([layer]);
-  assert.equal(adapted[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  assert.equal(adapted[0].type, 'gradient', 'hostile stop element degrades per-stop, layer still converts (M974)');
   assert.equal(adapted[0].conicStops.length, 2);
   assert.deepEqual(adapted[0].conicStops[0], { offset: null, color: [0, 0, 0, 1] }, 'unreadable stop degrades, index kept');
   assert.deepEqual(adapted[0].conicStops[1], { offset: 0.5, color: [0, 0, 1, 1] }, 'readable sibling still stamps');
@@ -375,8 +376,8 @@ test('M899 charge orb conic params track per-frame --charge writes', () => {
       .find((entry) => entry.nodeId === orb.nodeId);
     const initial = orbMirror();
     assert.ok(initial, 'conic-only orb gains a mirror entry');
-    assert.equal(initial.layers[0].type, 'conic-gradient');
-    assert.equal(initial.layers[0].paint, 'metadata-only');
+    assert.equal(initial.layers[0].type, 'gradient');
+    assert.equal(initial.layers[0].paint, 'single');
     assert.equal(initial.layers[0].procedural.kind, 'conic');
     assert.equal(initial.layers[0].procedural.fromAngleDeg, -90);
     assert.equal(initial.layers[0].procedural.angleDeg, 270);

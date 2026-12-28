@@ -36,75 +36,189 @@
  *   - `rasterizeGlyph`, `loadFont`: injected overrides for the host hooks
  *
  * Missing env/host throws AirAssemblyError(BROWSER_ENV_REQUIRED); a host missing contract methods
- * throws AirAssemblyError(PLATFORM_INVALID).
+ * throws AirAssemblyError(PLATFORM_INVALID). A supplied-but-invalid env (non-object, hostile
+ * getter, revoked proxy) throws AirAssemblyError(INVALID_OPTIONS) with the original failure kept
+ * as `cause`; so does any hostile options read, including getters nested inside option values
+ * (e.g. a throwing `cssTexts` element), which fail closed at the bootstrap boundary instead of
+ * escaping as a bare engine error.
  */
 
 import { validatePlatform } from '../air-contracts/platform-contract.mjs';
 import { createBrowserHost } from '../air-platform/browser-host.mjs';
 import { createAir1RuntimeAssembly } from './assembly.mjs';
 import { createPlatformView, resolveViewportOption } from './platform-view.mjs';
-import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
+import { AIR_ASSEMBLY_ERROR, AirAssemblyError, airAssemblyError, errorMessage } from './errors.mjs';
+
+function isUsableEnv(value) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false;
+  // Probe the env once so a revoked proxy (every trap throws) fails closed
+  // at this boundary as INVALID_OPTIONS instead of surfacing later as an
+  // unrelated host-context failure deep inside assembly construction.
+  try {
+    Array.isArray(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function optionsObjectError() {
+  return airAssemblyError(
+    AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+    'browserBootstrapAir1: options object is required',
+  );
+}
 
 /**
  * @param {object} options
  * @returns {object} assembly handle (see createAir1RuntimeAssembly) with extra `host` field
  */
 export function browserBootstrapAir1(options = {}) {
-  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+  let optionsIsArray = false;
+  try {
+    optionsIsArray = Array.isArray(options);
+  } catch {
+    throw optionsObjectError();
+  }
+  if (!options || typeof options !== 'object' || optionsIsArray) {
+    throw optionsObjectError();
+  }
+  // Snapshot every field this wrapper owns exactly once, before any of them is
+  // consumed: a hostile getter must fail closed as a structured
+  // INVALID_OPTIONS at this boundary, with the original failure preserved as
+  // `cause`, instead of escaping as a bare engine error part-way through
+  // bootstrap. The remaining options are forwarded through one rest spread
+  // over a wrapper-owned shallow copy, so each caller-visible field is read
+  // exactly once and never re-read from the caller's object.
+  let restOptions;
+  let ownedEnv;
+  let ownedHost;
+  let ownedViewport;
+  let ownedFetchBytes;
+  let ownedRasterizeGlyph;
+  let ownedLoadFont;
+  try {
+    ownedEnv = options.env;
+    ownedHost = options.host;
+    ownedViewport = options.viewport;
+    ownedFetchBytes = options.fetchBytes;
+    ownedRasterizeGlyph = options.rasterizeGlyph;
+    ownedLoadFont = options.loadFont;
+    restOptions = {};
+    for (const key of Reflect.ownKeys(options)) {
+      if (
+        key === 'env' || key === 'host' || key === 'viewport' ||
+        key === 'fetchBytes' || key === 'rasterizeGlyph' || key === 'loadFont'
+      ) {
+        continue;
+      }
+      const descriptor = Object.getOwnPropertyDescriptor(options, key);
+      if (!descriptor || !descriptor.enumerable) continue;
+      Object.defineProperty(restOptions, key, {
+        value: options[key],
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  } catch (err) {
     throw airAssemblyError(
       AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
-      'browserBootstrapAir1: options object is required',
+      `browserBootstrapAir1: options could not be read: ${errorMessage(err)}`,
+      { cause: err },
     );
   }
-  const env = options.env !== undefined && options.env !== null ? options.env : null;
-  let host = options.host !== undefined && options.host !== null ? options.host : null;
-  if (!host) {
-    if (!env || typeof env !== 'object') {
-      throw airAssemblyError(
-        AIR_ASSEMBLY_ERROR.BROWSER_ENV_REQUIRED,
-        'browserBootstrapAir1: options.env (injected host environment) or options.host (prebuilt browser host) is required',
-      );
-    }
-    try {
-      host = createBrowserHost(env);
-    } catch (err) {
-      if (err && err.name === 'AirAssemblyError') throw err;
-      throw airAssemblyError(
-        AIR_ASSEMBLY_ERROR.BROWSER_HOST_FAILED,
-        `browserBootstrapAir1: browser host shell creation failed: ${errorMessage(err)}`,
-        { cause: err },
-      );
-    }
-  }
-  const hostCheck = validatePlatform(host);
-  if (!hostCheck.ok) {
+  const envSupplied = ownedEnv !== undefined && ownedEnv !== null;
+  const env = envSupplied ? ownedEnv : null;
+  if (envSupplied && !isUsableEnv(env)) {
     throw airAssemblyError(
-      AIR_ASSEMBLY_ERROR.PLATFORM_INVALID,
-      `browserBootstrapAir1: host platform missing required method(s): ${hostCheck.missing.join(', ')}`,
-      { missing: hostCheck.missing },
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'browserBootstrapAir1: options.env must be an injected host environment object',
+      { cause: new TypeError(`options.env must be an object or function, got ${typeof env}`) },
     );
   }
-  if (options.viewport !== undefined) {
-    // Validate eagerly so invalid viewport options fail before allocating any resources.
-    resolveViewportOption(host, options.viewport);
+  const hostSupplied = ownedHost !== undefined && ownedHost !== null;
+  let host = hostSupplied ? ownedHost : null;
+  let assemblyOptions;
+  try {
+    if (!hostSupplied) {
+      if (!envSupplied) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.BROWSER_ENV_REQUIRED,
+          'browserBootstrapAir1: options.env (injected host environment) or options.host (prebuilt browser host) is required',
+        );
+      }
+      try {
+        host = createBrowserHost(env);
+      } catch (err) {
+        if (err instanceof AirAssemblyError) throw err;
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.BROWSER_HOST_FAILED,
+          `browserBootstrapAir1: browser host shell creation failed: ${errorMessage(err)}`,
+          { cause: err },
+        );
+      }
+    }
+    const hostCheck = validatePlatform(host);
+    if (!hostCheck.ok) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.PLATFORM_INVALID,
+        `browserBootstrapAir1: host platform missing required method(s): ${hostCheck.missing.join(', ')}`,
+        { missing: hostCheck.missing },
+      );
+    }
+    if (ownedViewport !== undefined) {
+      // Validate eagerly so invalid viewport options fail before allocating any resources.
+      resolveViewportOption(host, ownedViewport);
+    }
+    const overrides = {};
+    if (typeof ownedFetchBytes === 'function') {
+      overrides.fetchBytes = (url) => ownedFetchBytes(url);
+    }
+    if (typeof ownedRasterizeGlyph === 'function') {
+      overrides.rasterizeGlyph = (codePoint, font) => ownedRasterizeGlyph(codePoint, font);
+    }
+    if (typeof ownedLoadFont === 'function') {
+      overrides.loadFont = (family, bytes) => ownedLoadFont(family, bytes);
+    }
+    const platform = createPlatformView(host, overrides);
+    assemblyOptions = {
+      ...restOptions,
+      env,
+      platform,
+      viewport: ownedViewport,
+      fetchBytes: ownedFetchBytes,
+      rasterizeGlyph: ownedRasterizeGlyph,
+      loadFont: ownedLoadFont,
+    };
+  } catch (err) {
+    if (err instanceof AirAssemblyError) throw err;
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `browserBootstrapAir1: options could not be read: ${errorMessage(err)}`,
+      { cause: err },
+    );
   }
-  const overrides = {};
-  if (typeof options.fetchBytes === 'function') {
-    overrides.fetchBytes = (url) => options.fetchBytes(url);
+  let assembly;
+  try {
+    assembly = createAir1RuntimeAssembly(assemblyOptions);
+  } catch (err) {
+    if (err instanceof AirAssemblyError) throw err;
+    if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string' && typeof err.errorCode === 'string') throw err;
+    if (err && err.name === 'AirAssemblyError' && typeof err.code === 'string') {
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, `browserBootstrapAir1: options could not be read: ${errorMessage(err)}`, { cause: err });
+    }
+    // Any other engine failure escaping createAir1RuntimeAssembly at this
+    // boundary is an unreadable option value the assembly reads directly
+    // (e.g. a throwing cssTexts element): the assembly owns no catch-all for
+    // raw getter errors, so the bootstrap fails it closed as a structured
+    // options error with the original failure preserved as `cause`.
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      `browserBootstrapAir1: options could not be read: ${errorMessage(err)}`,
+      { cause: err },
+    );
   }
-  if (typeof options.rasterizeGlyph === 'function') {
-    overrides.rasterizeGlyph = (codePoint, font) => options.rasterizeGlyph(codePoint, font);
-  }
-  if (typeof options.loadFont === 'function') {
-    overrides.loadFont = (family, bytes) => options.loadFont(family, bytes);
-  }
-  const platform = createPlatformView(host, overrides);
-  const assembly = createAir1RuntimeAssembly({
-    ...options,
-    env,
-    platform,
-    viewport: options.viewport,
-  });
   assembly.host = host;
   return assembly;
 }

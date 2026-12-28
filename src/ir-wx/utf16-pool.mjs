@@ -239,6 +239,16 @@ export function createUtf16StringPoolReader(input, options = undefined) {
   const explicit = optsExplicit
     || (input && typeof input === 'object' && !isArrayBufferLike(input) && !ArrayBuffer.isView(input));
 
+  if (explicit && (optByteOffset !== undefined || optByteLength !== undefined)) {
+    throw new TypeError(`${label}: pass byteOffset/byteLength only with a byte source (ArrayBuffer/byte view), not with a directory ({ offsets, codeUnits })`);
+  }
+  if (explicit && optAllowTrailingBytes !== undefined) {
+    throw new TypeError(`${label}: pass allowTrailingBytes only with an AIR1 byte-source pool, not with a directory ({ offsets, codeUnits })`);
+  }
+  if (!explicit && (optOffsetByteOffset !== undefined || optOffsetByteLength !== undefined || optCodeUnitByteOffset !== undefined || optCodeUnitByteLength !== undefined)) {
+    throw new TypeError(`${label}: pass offsetByteOffset/offsetByteLength/codeUnitByteOffset/codeUnitByteLength only with a directory ({ offsets, codeUnits } or options.offsets/codeUnits), not with a byte source`);
+  }
+
   let byteOffset = 0;
   let byteLength = 0;
   let offsets = null;
@@ -275,6 +285,9 @@ export function createUtf16StringPoolReader(input, options = undefined) {
     const unitInput = optUnitsAll !== undefined ? optUnitsAll : inUnitsAll;
 
     if (offInput instanceof Uint32Array) {
+      if (optOffsetByteOffset !== undefined || optOffsetByteLength !== undefined) {
+        throw new TypeError(`${label}: pass offsetByteOffset/offsetByteLength only with a byte range, not with a Uint32Array offsets view`);
+      }
       offsets = offInput;
     } else {
       const offNorm = normalizeByteSource(offInput, { allowSharedArrayBuffer: allowShared, byteOffset: optOffsetByteOffset, byteLength: optOffsetByteLength }, `${label} offsets`);
@@ -284,6 +297,9 @@ export function createUtf16StringPoolReader(input, options = undefined) {
       offsets = new Uint32Array(offNorm.buffer, offNorm.byteOffset, offNorm.byteLength / 4);
     }
     if (unitInput instanceof Uint16Array) {
+      if (optCodeUnitByteOffset !== undefined || optCodeUnitByteLength !== undefined) {
+        throw new TypeError(`${label}: pass codeUnitByteOffset/codeUnitByteLength only with a byte range, not with a Uint16Array codeUnits view`);
+      }
       codeUnits = unitInput;
     } else {
       const unitNorm = normalizeByteSource(unitInput, { allowSharedArrayBuffer: allowShared, byteOffset: optCodeUnitByteOffset, byteLength: optCodeUnitByteLength }, `${label} codeUnits`);

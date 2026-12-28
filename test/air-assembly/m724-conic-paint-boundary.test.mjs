@@ -108,13 +108,16 @@ test('M724 adaptBoxExtrasForPaint guards backgroundLayers and its alias without 
   const conicExtras = { objectFit: 'cover', backgroundLayers: [{ type: 'gradient', gradient: CONIC_GRADIENT }] };
   const adaptedConic = adaptBoxExtrasForPaint(conicExtras);
   assert.notEqual(adaptedConic, conicExtras);
-  assert.equal(adaptedConic.backgroundLayers[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  // M974: a readable conic layer converts to a paintable conic layer.
+  assert.equal(adaptedConic.backgroundLayers[0].type, 'gradient');
+  assert.equal(adaptedConic.backgroundLayers[0].gradient.kind, 'conic');
   assert.equal(adaptedConic.objectFit, 'cover', 'unrelated extras fields survive the copy');
   assert.equal(conicExtras.backgroundLayers[0].type, 'gradient', 'input record is not mutated');
 
   const aliasExtras = { background_layers: [{ type: 'gradient', gradient: CONIC_GRADIENT }] };
   const adaptedAlias = adaptBoxExtrasForPaint(aliasExtras);
-  assert.equal(adaptedAlias.backgroundLayers[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  assert.equal(adaptedAlias.backgroundLayers[0].type, 'gradient');
+  assert.equal(adaptedAlias.backgroundLayers[0].gradient.kind, 'conic');
   assert.equal(Object.prototype.hasOwnProperty.call(adaptedAlias, 'background_layers'), false, 'unadapted alias is dropped from the copy');
   assert.equal(aliasExtras.background_layers[0].type, 'gradient', 'input alias list is not mutated');
 
@@ -140,14 +143,16 @@ test('M724-r2 hostile index getter before the first rewrite preserves layer coun
   assert.equal(adapted[0], linear, 'clean layers before the hostile index are preserved by reference');
   assert.equal(adapted[1].type, CONIC_PAINT_UNSUPPORTED_TYPE);
   assert.equal(adapted[1].gradient, null);
-  assert.equal(adapted[2].type, CONIC_PAINT_UNSUPPORTED_TYPE, 'conic layers after the hostile index still rewrite');
+  assert.equal(adapted[2].type, 'gradient', 'readable conic layers after the hostile index still convert (M974)');
+  assert.equal(adapted[2].gradient.kind, 'conic');
 });
 
 test('M724-r2 adaptBoxExtrasForPaint falls through a present-but-null primary to the alias list', () => {
   const nullPrimary = { backgroundLayers: null, background_layers: [{ type: 'gradient', gradient: CONIC_GRADIENT }] };
   const adapted = adaptBoxExtrasForPaint(nullPrimary);
   assert.notEqual(adapted, nullPrimary);
-  assert.equal(adapted.backgroundLayers[0].type, CONIC_PAINT_UNSUPPORTED_TYPE);
+  assert.equal(adapted.backgroundLayers[0].type, 'gradient');
+  assert.equal(adapted.backgroundLayers[0].gradient.kind, 'conic');
   assert.equal(Object.prototype.hasOwnProperty.call(adapted, 'background_layers'), false);
   assert.equal(nullPrimary.background_layers[0].type, 'gradient', 'input record is not mutated');
 

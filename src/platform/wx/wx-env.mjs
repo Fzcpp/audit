@@ -200,11 +200,23 @@ function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
+// M1212: keys that must never be copied by assignment/spread during a clone —
+// `o['__proto__'] = obj` replaces o's prototype instead of creating an own
+// property, so a crafted systemInfo override could hijack the prototype of
+// every returned info object (and drop the key). Skip them at every depth;
+// skipping (not throwing) keeps a stray key from bricking env construction.
+function isDangerousCloneKey(k) {
+  return k === '__proto__' || k === 'constructor' || k === 'prototype';
+}
+
 function clonePlain(v) {
   if (Array.isArray(v)) return v.map(clonePlain);
   if (isPlainObject(v)) {
     const o = {};
-    for (const k of Object.keys(v)) o[k] = clonePlain(v[k]);
+    for (const k of Object.keys(v)) {
+      if (isDangerousCloneKey(k)) continue;
+      o[k] = clonePlain(v[k]);
+    }
     return o;
   }
   return v;
@@ -214,6 +226,7 @@ function mergeSystemInfo(base, override) {
   const out = clonePlain(base);
   if (!isPlainObject(override)) return out;
   for (const k of Object.keys(override)) {
+    if (isDangerousCloneKey(k)) continue;
     const v = override[k];
     if (v === undefined) continue;
     if (isPlainObject(v) && isPlainObject(out[k])) {
@@ -233,6 +246,14 @@ function validateSystemInfo(info, label) {
   }
   if (typeof h !== 'number' || !Number.isFinite(h) || h <= 0) {
     throw new WxShimError(`${label}: windowHeight must be a positive finite number, got ${String(h)}`, 'WX_SHIM_INVALID_SYSTEM_INFO');
+  }
+  // M1212: safeArea/host are nested plain objects in every real wx shape;
+  // a string/array override would otherwise replace them wholesale and leak
+  // a non-object safeArea through getWindowInfo/getSystemInfoSync.
+  for (const k of ['safeArea', 'host']) {
+    if (info[k] !== undefined && !isPlainObject(info[k])) {
+      throw new WxShimError(`${label}: ${k} must be a plain object, got ${Array.isArray(info[k]) ? 'array' : typeof info[k]}`, 'WX_SHIM_INVALID_SYSTEM_INFO');
+    }
   }
 }
 
@@ -292,22 +313,40 @@ function basenamePosix(p) {
 
 function validateMenuButton(rect, label) {
   if (!isPlainObject(rect)) throw new WxShimError(`${label}: menu button rect must be an object`, 'WX_SHIM_INVALID_MENU_BUTTON');
-  const keys = ['left', 'top', 'width', 'height', 'right', 'bottom'];
-  for (const k of keys) {
+  // M1212: left/top/width/height are required; right/bottom are derivable
+  // (the derivation below was dead code while every key was required).
+  // A rect whose right/bottom disagree with left+width / top+height breaks
+  // the geometric invariant callers (and the existing consistency test)
+  // rely on, so it is rejected instead of being returned verbatim.
+  // Negative origins are likewise rejected (width/height already were).
+  for (const k of ['left', 'top', 'width', 'height']) {
     if (typeof rect[k] !== 'number' || !Number.isFinite(rect[k])) {
+      throw new WxShimError(`${label}: menu button rect.${k} must be a finite number, got ${String(rect[k])}`, 'WX_SHIM_INVALID_MENU_BUTTON');
+    }
+  }
+  for (const k of ['right', 'bottom']) {
+    if (rect[k] !== undefined && (typeof rect[k] !== 'number' || !Number.isFinite(rect[k]))) {
       throw new WxShimError(`${label}: menu button rect.${k} must be a finite number, got ${String(rect[k])}`, 'WX_SHIM_INVALID_MENU_BUTTON');
     }
   }
   if (rect.width < 0 || rect.height < 0) {
     throw new WxShimError(`${label}: menu button rect width/height must be >= 0`, 'WX_SHIM_INVALID_MENU_BUTTON');
   }
+  if (rect.left < 0 || rect.top < 0) {
+    throw new WxShimError(`${label}: menu button rect left/top must be >= 0`, 'WX_SHIM_INVALID_MENU_BUTTON');
+  }
+  const right = rect.right !== undefined ? rect.right : rect.left + rect.width;
+  const bottom = rect.bottom !== undefined ? rect.bottom : rect.top + rect.height;
+  if (Math.abs(right - (rect.left + rect.width)) > 1e-9 || Math.abs(bottom - (rect.top + rect.height)) > 1e-9) {
+    throw new WxShimError(`${label}: menu button rect right/bottom must equal left+width / top+height`, 'WX_SHIM_INVALID_MENU_BUTTON');
+  }
   return {
     left: rect.left,
     top: rect.top,
     width: rect.width,
     height: rect.height,
-    right: rect.right !== undefined ? rect.right : rect.left + rect.width,
-    bottom: rect.bottom !== undefined ? rect.bottom : rect.top + rect.height,
+    right,
+    bottom,
   };
 }
 
@@ -436,6 +475,12 @@ class ShimCanvas {
 }
 
 function validateDimension(v, label) {
+  // M1212: a blank string coerces via Number('') === 0 and silently made a
+  // 0-sized canvas; treat empty/whitespace strings as invalid (numeric
+  // strings like '10' / '10.9' keep working for existing callers).
+  if (typeof v === 'string' && v.trim() === '') {
+    throw new WxShimError(`${label}: must be a non-negative finite number, got ${String(v)}`, 'WX_SHIM_INVALID_DIMENSION');
+  }
   const n = typeof v === 'string' ? Number(v) : v;
   if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
     throw new WxShimError(`${label}: must be a non-negative finite number, got ${String(v)}`, 'WX_SHIM_INVALID_DIMENSION');
@@ -551,7 +596,12 @@ class ListenerBag {
   // no-op）；不传参删整类（真实 wx 的 off* 要求传回调，缺省整删是垫片放宽，
   // 与浏览器 removeEventListener 不同、与 wx 官方签名「必须传回调」亦不同；
   // 本 shim 显式声明为放宽，便于测试清理）。返回是否实际删掉一条。
+  // M1212: 传了非函数非 undefined 的参数（如字符串/null/对象）不再静默删
+  // 整类——那是调用方笔误，与 on* 的 TypeError 口径对称，fail-closed 抛错。
   remove(name, fn) {
+    if (fn !== undefined && typeof fn !== 'function') {
+      throw new TypeError(`wx.off${name}: handler must be a function if provided`);
+    }
     const set = this._map.get(name);
     if (!set) return false;
     if (typeof fn !== 'function') {
@@ -567,7 +617,12 @@ class ListenerBag {
     const set = this._map.get(name);
     let count = 0;
     if (set) {
-      for (const fn of [...set]) { fn(payload); count += 1; }
+      // M1212: 与 canvas onload / FS 回调同口径隔离单个 handler 的异常——
+      // 一个抛错的 handler 不得阻断其余 handler、也不得穿透 __audit_dispatch*。
+      for (const fn of [...set]) {
+        try { fn(payload); } catch { /* consumer errors isolated */ }
+        count += 1;
+      }
     }
     return count;
   }
@@ -593,7 +648,9 @@ class ShimFileSystem {
       for (const k of Object.keys(seed)) {
         const v = seed[k];
         if (v instanceof Uint8Array || v instanceof ArrayBuffer || typeof v === 'string') {
-          this._files.set(normalizePath(k), v);
+          // M1212: copy binary seeds so later caller mutation cannot rewrite
+          // seeded bytes (strings are immutable and stored as-is).
+          this._files.set(normalizePath(k), typeof v === 'string' ? v : copyBytes(v));
           this._addParentDirs(k);
         }
       }
@@ -711,7 +768,7 @@ class ShimFileSystem {
       if (self._dirs.has(srcP)) throw coreErr(`cannot copy directory ${srcP}`, 'WX_SHIM_IS_DIRECTORY');
       const hit = lookupWritableFile(srcP);
       if (self._dirs.has(dstP)) throw coreErr(`cannot copy file onto directory ${dstP}`, 'WX_SHIM_IS_DIRECTORY');
-      self._files.set(dstP, toUint8Array(hit.value).slice());
+      self._files.set(dstP, copyBytes(hit.value));
       self._addParentDirs(dstP);
     };
     const renameEntryCore = (oldP, newP) => {
@@ -806,7 +863,7 @@ class ShimFileSystem {
       if (self._dirs.has(tempP)) throw coreErr(`cannot save directory ${tempP}`, 'WX_SHIM_IS_DIRECTORY');
       const hit = lookupWritableFile(tempP);
       const saved = `${self._userDataPath}/${basenamePosix(tempP)}`;
-      self._files.set(normalizePath(saved), toUint8Array(hit.value).slice());
+      self._files.set(normalizePath(saved), copyBytes(hit.value));
       self._addParentDirs(normalizePath(saved));
       return saved;
     };
@@ -823,7 +880,9 @@ class ShimFileSystem {
           if (hit.packageOnly) return done(cb, fsError('readFile', `package file ${p} is read-only via packageFiles; seed files map to read bytes`, 'WX_SHIM_PACKAGE_READONLY'));
           const bytes = toUint8Array(hit.value);
           if (o.encoding) return done(cb, null, { data: bytesToString(bytes, o.encoding), errMsg: 'readFile:ok' });
-          return done(cb, null, { data: bytes.slice().buffer, errMsg: 'readFile:ok' });
+          // copyBytes: a fresh plain-Uint8Array buffer (never a pooled Buffer
+          // slice, whose .buffer is the whole 8 KiB pool).
+          return done(cb, null, { data: copyBytes(bytes).buffer, errMsg: 'readFile:ok' });
         } catch (e) { return done(cb, fsError('readFile', e.message, e.code || 1)); }
       },
       readFileSync(filePath, encoding) {
@@ -835,7 +894,7 @@ class ShimFileSystem {
         if (hit.packageOnly) throw Object.assign(new Error(`readFileSync:fail package file ${p} has no seeded bytes`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
         const bytes = toUint8Array(hit.value);
         if (encoding) return bytesToString(bytes, encoding);
-        return bytes.slice();
+        return copyBytes(bytes);
       },
       writeFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
@@ -850,7 +909,7 @@ class ShimFileSystem {
           if (self._dirs.has(p)) return done(cb, fsError('writeFile', `cannot write to directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
           let bytes;
           if (typeof o.data === 'string') bytes = stringToBytes(o.data, o.encoding);
-          else bytes = toUint8Array(o.data);
+          else bytes = copyBytes(o.data);
           self._files.set(p, bytes);
           self._addParentDirs(p);
           return done(cb, null, { errMsg: 'writeFile:ok' });
@@ -862,14 +921,17 @@ class ShimFileSystem {
         if (self._packageFiles.has(p)) throw Object.assign(new Error(`writeFileSync:fail cannot overwrite package file ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
         if (isPackageSubtree(p)) throw Object.assign(new Error(`writeFileSync:fail cannot write into package directory ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
         if (self._dirs.has(p)) throw Object.assign(new Error(`writeFileSync:fail cannot write to directory ${p}`), { errCode: 'WX_SHIM_IS_DIRECTORY' });
-        const bytes = typeof data === 'string' ? stringToBytes(data, encoding) : toUint8Array(data);
+        const bytes = typeof data === 'string' ? stringToBytes(data, encoding) : copyBytes(data);
         self._files.set(p, bytes);
         self._addParentDirs(p);
       },
       access(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'access');
-        const p = normalizePath(String(o.filePath || ''));
+        // M1212: 与 sync 面同口径——缺失/空/非字符串/含 NUL 路径走 fail
+        // 回调（WX_SHIM_INVALID_PATH），不再 String() 拼起来查到根目录假成功。
+        try { assertFsPath(o.filePath, 'access'); } catch (e) { return done(cb, fsError('access', e.message, e.code || 1)); }
+        const p = normalizePath(o.filePath);
         if (self._lookup(p).found || self._dirs.has(p)) return done(cb, null, { errMsg: 'access:ok' });
         return done(cb, fsError('access', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
       },
@@ -955,7 +1017,12 @@ class ShimFileSystem {
       readdir(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'readdir');
-        const p = normalizePath(String(o.dirPath || '.')) || '.';
+        // M1212: 缺失 dirPath 仍默认根目录 '.'（保留既有放宽），但显式传
+        // 非字符串/含 NUL 时走 fail 回调而非 String() 沉默拼错路径。
+        if (o.dirPath !== undefined) {
+          try { assertFsPath(o.dirPath, 'readdir'); } catch (e) { return done(cb, fsError('readdir', e.message, e.code || 1)); }
+        }
+        const p = o.dirPath === undefined ? '.' : normalizePath(o.dirPath);
         if (!self._dirs.has(p) && p !== '.') return done(cb, fsError('readdir', `no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND'));
         const names = new Set();
         for (const f of self._files.keys()) {
@@ -983,7 +1050,9 @@ class ShimFileSystem {
       stat(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'stat');
-        const p = normalizePath(String(o.path || ''));
+        // M1212: 同步面 statSync 的 assertFsPath 口径下沉到 async 面。
+        try { assertFsPath(o.path, 'stat'); } catch (e) { return done(cb, fsError('stat', e.message, e.code || 1)); }
+        const p = normalizePath(o.path);
         const hit = self._lookup(p);
         if (hit.found) {
           const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
@@ -1077,7 +1146,9 @@ class ShimFileSystem {
       getFileInfo(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'getFileInfo');
-        const p = normalizePath(String(o.filePath || ''));
+        // M1212: 同步面 getFileInfoSync 的 assertFsPath 口径下沉到 async 面。
+        try { assertFsPath(o.filePath, 'getFileInfo'); } catch (e) { return done(cb, fsError('getFileInfo', e.message, e.code || 1)); }
+        const p = normalizePath(o.filePath);
         if (self._dirs.has(p)) return done(cb, fsError('getFileInfo', `cannot get file info for directory ${p}`, 'WX_SHIM_IS_DIRECTORY'));
         const hit = self._lookup(p);
         if (!hit.found) return done(cb, fsError('getFileInfo', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
@@ -1106,6 +1177,20 @@ function toUint8Array(v) {
   if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
   if (typeof v === 'string') return stringToBytes(v);
   throw new WxShimError('shim file value must be Uint8Array/ArrayBuffer/string', 'WX_SHIM_INVALID_FILE_VALUE');
+}
+
+// M1212: detached copy of a view's bytes into a fresh plain Uint8Array.
+// toUint8Array returns the caller's own view (or a view over the caller's
+// buffer), and Buffer#slice shares memory, so storing/returning those
+// references let caller-side mutation rewrite shim state after the fact
+// (and, for pooled Buffers, leak an 8 KiB pool buffer via `.buffer`).
+// Every FS store/read boundary now goes through this copy. SharedArrayBuffer
+// is deliberately not handled (browser-safe); a view over one copies fine.
+function copyBytes(v) {
+  const src = toUint8Array(v);
+  const out = new Uint8Array(src.byteLength);
+  out.set(src);
+  return out;
 }
 
 function stringToBytes(s, encoding) {
@@ -1533,8 +1618,12 @@ export function createWxEnv(options = {}) {
   // 等价形态不伪造——本垫片统一走 JSON 往返克隆，非 JSON 值（函数/循环）
   // fail-closed 抛 WxShimError，不静默存空。
   const storageMap = new Map();
+  // M1212: undefined slipped past the JSON guard (returned as-is) and was
+  // stored as a present key whose sync read returned undefined — neither
+  // the missing-key '' nor a JSON value. Undefined is now rejected like
+  // functions/symbols/BigInt/bigint-cycles, before any Map mutation, which
+  // keeps the sync/async surfaces and storageInfo accounting consistent.
   const cloneStorageValue = (v) => {
-    if (v === undefined) return undefined;
     let text;
     try { text = JSON.stringify(v); } catch { text = undefined; }
     if (text === undefined) {

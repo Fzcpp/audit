@@ -93,20 +93,39 @@
  *   U+00B7 `·`）或禁止句尾字符（`FALLBACK_PROHIBIT_END`）开头的拉丁词禁则左依附
  *   （`attachWordBoundaries`，前随空格一起并入前一词）；以禁止句首字符结尾的词不吸附
  *   下一词（`hello. world` 仍可在空格处合法断行）。`measureTextMinContent`
- *   与回退折行共用同一分词结果。
+ *   与回退折行共用同一分词结果。M1051（CJK kinsoku）：禁止行首/禁止行尾集合补
+ *   齐 CSS Text 3 / UAX #14 中文禁则——`，` `、` `）` `］` `｝` `】` `》`
+ *   `」` `』` `〕` `…` 及 ASCII `,.;:!?)]}:` 禁止行首（小假名/`ー`/迭代符号
+ *   同为禁止行首）；`（` `［` `｛` `【` `《` `「` `『` `〔` ASCII `([{` 及
+ *   `“` `‘` 禁止行尾（开括号不能单独留行尾，开引号紧跟下一字）。为此
+ *   `fallbackTokenizeLine` 在既存的禁止行首左依附与开括号 `attachNext` 之外，
+ *   再把单字单元与紧随的禁止行首单字、或前随的禁止行尾单字合并成不可断
+ *   片（`。` 不单独成行首、开括号不单独成行尾），且空格分隔的开括号词
+ *   （`bar ( foo`）同样左依附至前词；分词结果供 `measureTextMinContent`
+ *   共用。折行时（`wrapFallbackText`）保留空格/`pre-wrap` 路径与硬切分路径
+ *   同样不让禁止行首字单独开行、不让禁止行尾字单独结尾：行尾多出的
+ *   禁止行首字连同行内最后一个字一并移至下一行（行内只剩禁止行首字本身
+ *   时保留原样以免死循环）；行首硬切分若恰在禁止行尾字后切断，连同亲和
+ *   的下一个字一起切分（仅当下一字确能容纳）。
  * - `text-overflow: ellipsis` is declared by the host via
- *   `options.getTextOverflow(node)` / `options.textOverflow` / node `style`
- *   fields (`textOverflow` / `text-overflow`, incl. cssText and
- *   `getPropertyValue`); `clip` is the default (the 80-word record has no
- *   slot for it). Only when the text style chain (the node itself or any
- *   ancestor via `parentNode`) declares ellipsis, the line box is single-line
- *   (`white-space: nowrap` with a single-line host measurement), the
- *   available width is finite and the text overflows, the engine truncates
- *   the line to the longest fitting prefix plus U+2026 and flags
- *   `LayoutBox.ellipsis=true` with the line width equal to the available
- *   width; fitting text, non-clipping overflow, multi-line and soft-wrap
- *   flows stay intact. `getTextOverflow` may delegate to an `air-style`
- *   side-table parser (`clip` / `ellipsis`).
+ *   `options.getTextOverflow(node)` / `options.textOverflow` / style snapshot
+ *   `textOverflow` / node or style-record fields (`textOverflow` /
+ *   `text-overflow`, incl. cssText and `getPropertyValue`), accepting
+ *   `'clip'`/`'ellipsis'` strings (via air-style `parseTextOverflow`) and
+ *   numeric enums `TEXT_OVERFLOW_CLIP` (0) / `TEXT_OVERFLOW_ELLIPSIS` (1);
+ *   `clip` is the default (the 80-word record has no slot for it). Only when
+ *   the text style chain (the node itself, an ancestor via `parentNode`, or
+ *   the containing block element) declares ellipsis, the text style allows
+ *   no soft wrap (`!allowsSoftWrap`, measured on the same snapshot),
+ *   `overflow` clips (`hidden`/`clip`/`scroll`/`auto`, never `visible`), and
+ *   the untrimmed single-line text width exceeds the available content width,
+ *   the engine truncates to the longest grapheme-cluster prefix plus U+2026
+ *   whose measured width fits inside the available width, flags
+ *   `LayoutBox.ellipsis=true`, sets `LayoutBox.ellipsisText` (and non-
+ *   enumerable `lines[0].text`) to `prefix + '…'`, and keeps laid-out width
+ *   `<= availableWidth`. Fitting text (`<= width + 1e-3`), `clip` or
+ *   non-nowrap text, `overflow: visible`, multi-line and soft-wrap flows
+ *   stay intact without `…`. Non-finite widths never throw.
  * - display：支持 block / inline / inline-block / none / flex / inline-flex；display:grid / inline-grid
  *   在 `options.getGridStyle(node)` 返回声明对象时走下方 CSS Grid 近似实现；未提供回调或回调返回
  *   null/非对象时，GRID 按块流、INLINE_GRID 按行内块降级（与旧行为一致）。
@@ -291,6 +310,14 @@ import {
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
+import {
+  TEXT_OVERFLOW_CLIP,
+  TEXT_OVERFLOW_ELLIPSIS,
+  evaluateCalc,
+  parseTextOverflow,
+  textOverflowFromEnum,
+} from '../air-style/values.mjs';
+import { createGraphemeTracker } from '../air-font/grapheme-break.mjs';
 
 export const LAYOUT_ENGINE_SOURCE = 'js';
 export const LAYOUT_EPS = 1e-6;
@@ -320,10 +347,11 @@ export const LAYOUT_SPEC = Object.freeze({
   pseudoElementsVia: 'options.getPseudoStyle|options.getPseudoBox|options.getPseudoContent',
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
   emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
-  textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
+  textOverflowVia: 'options.getTextOverflow|options.textOverflow|style snapshot textOverflow|node/record/style textOverflow or text-overflow fields (string via parseTextOverflow or numeric TEXT_OVERFLOW_CLIP=0 / TEXT_OVERFLOW_ELLIPSIS=1; clip default; ellipsis truncates single nowrap line in clipping boxes to longest grapheme-cluster prefix + U+2026 exposed as ellipsisText and lines[0].text, width <= content width)',
   textAlignVia: 'block | ctx.textAlign | first inline item style TEXT_ALIGN (M817/R2; center/right/end offset per physical line frame on untrimmed extents, justify stretches non-last lines incl. single-node line frames; host-aligned line boxes pass through)',
   styleRecordVia: 'options.getStyleRecord|options.styleOf (getStyleRecord wins; M794) | default node fields styleRecord>record>style (real StyleRecord shape only)',
   aspectRatioVia: 'options.getAspectRatio|style-record/node.style aspectRatio|aspect-ratio string fields (M813; bare ratio or auto && ratio; applies when width or height is auto, on the content box, then min/max clamps; declared aspect-ratio wins over replaced intrinsic ratio)',
+  mathLengthVia: 'StyleRecord WIDTH/HEIGHT/MIN/MAX/LEFT/TOP/RIGHT/BOTTOM f32 slot carrying a { type: min|max|clamp, pct, px, cap, min } decomposition object (cssText bridge, M1166): resolved in resolveLength against the containing block (null base = auto)',
   replacedIntrinsicVia: 'node naturalWidth/naturalHeight|options.getIntrinsicSize (M813; CSS2 10.3.2/10.6.2 single-axis scaling; M841 inline <svg> viewBox/authored-attr intrinsic size and ratio)',
 });
 
@@ -344,7 +372,12 @@ function nonNegFinite(value) {
 }
 
 function isClippingOverflow(v) {
-  return v === OVERFLOW.HIDDEN || v === OVERFLOW.SCROLL || v === OVERFLOW.AUTO || v === OVERFLOW.CLIP;
+  if (v === OVERFLOW.HIDDEN || v === OVERFLOW.SCROLL || v === OVERFLOW.AUTO || v === OVERFLOW.CLIP) return true;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    return s === 'hidden' || s === 'scroll' || s === 'auto' || s === 'clip';
+  }
+  return false;
 }
 
 function isBlockLevelDisplay(d) {
@@ -1015,6 +1048,171 @@ function readLen(rec, unitKey) {
   return { u: readStyleU32(rec, base), v: readStyleF32(rec, base + 1) };
 }
 
+// M1166: hosts that need `min()`/`max()`/`clamp()` lengths in the
+// width/height/min/max/inset slots attach a decomposition object to
+// the record itself under a well-known key. It is read verbatim here
+// (fail-soft) so resolveLength can fold it against the containing
+// block; the plain numeric slots written by the resolver stay
+// untouched for every other reader.
+const MATH_LENGTH_KEY = '__airMathLengths';
+
+function mathLengthDecompOfRecord(env, node) {
+  try {
+    const cache = env && env.mathDecompCache;
+    if (cache && typeof cache.get === 'function' && node && typeof node === 'object') {
+      if (cache.has(node)) return cache.get(node);
+    }
+    let resolved = null;
+    const table = env && env.mathLengthDecomps;
+    if (table && typeof table === 'object') {
+      if (typeof table.get === 'function') {
+        const hit = table.get(node);
+        if (hit && typeof hit === 'object') resolved = hit;
+      } else if (!Array.isArray(table) && !ArrayBuffer.isView(table)) {
+        const hit = table[node];
+        if (hit && typeof hit === 'object') resolved = hit;
+      }
+    }
+    if (!resolved && table && typeof table === 'function') {
+      const hit = table(node);
+      if (hit && typeof hit === 'object') resolved = hit;
+    }
+    if (!resolved && env && typeof env.getMathLengthDecomps === 'function') {
+      const hit = env.getMathLengthDecomps(node);
+      if (hit && typeof hit === 'object') resolved = hit;
+    }
+    if (resolved) {
+      if (cache && typeof cache.set === 'function' && node && typeof node === 'object') cache.set(node, resolved);
+      return resolved;
+    }
+    const record = env && typeof env.getStyle === 'function' ? env.getStyle(node) : null;
+    if (record && typeof record === 'object') {
+      const attached = record[MATH_LENGTH_KEY];
+      if (attached && typeof attached === 'object') return attached;
+    }
+  } catch (_mathLengthError) {
+    return null;
+  }
+  return null;
+}
+
+function hasMathLengthDecomp(env, node) {
+  return mathLengthDecompOfRecord(env, node) !== null;
+}
+
+// M1166: fold one decomposed math length (`min(1180px, 100%)` etc.)
+// against a containing-block base. Returns null when the declaration
+// carries a percentage term and the base is indefinite (cyclic
+// percentage -> auto), mirroring resolveLength's PCT rule. Plain
+// `calc()`/`min()` expressions without any percentage term resolve
+// through evaluateCalc with the same contexts the resolver used.
+function resolveMathDecomp(decomp, base, S, vp, rootFontSize) {
+  if (!decomp || typeof decomp !== 'object') return null;
+  const type = typeof decomp.type === 'string' ? decomp.type.toLowerCase() : '';
+  const branchValue = (b) => {
+    if (!b || typeof b !== 'object') return null;
+    const pct = Number.isFinite(b.pct) ? b.pct : null;
+    const px = Number.isFinite(b.px) ? b.px : 0;
+    if (pct !== null && pct !== 0) {
+      if (base == null) return null;
+      return (base * pct) / 100 + px;
+    }
+    const expression = typeof b.expression === 'string' ? b.expression : '';
+    if (expression) {
+      try {
+        const fs = S && Number.isFinite(S.fontSize) && S.fontSize > 0 ? S.fontSize : 16;
+        const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+        const res = evaluateCalc(expression, {
+          parentFontSize: fs,
+          rootFontSize: remBase,
+          viewport: vp || undefined,
+          percentBase: base == null ? 0 : base,
+        });
+        if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
+      } catch (_mathEvalError) {
+        return null;
+      }
+      return null;
+    }
+    return px;
+  };
+  if (Array.isArray(decomp.branches) && decomp.branches.length > 0) {
+    const values = decomp.branches.map(branchValue);
+    if (values.some((v) => v === null)) {
+      // A percentage branch against an indefinite base stays auto
+      // (cyclic percentage), matching the PCT slot rule.
+      if (base == null) return null;
+      return null;
+    }
+    if (type === 'min') return Math.min(...values);
+    if (type === 'max') return Math.max(...values);
+    if (type === 'clamp' && values.length === 3) {
+      return Math.min(Math.max(values[1], values[0]), values[2]);
+    }
+    return values[0];
+  }
+  const pct = Number.isFinite(decomp.pct) ? decomp.pct : null;
+  const px = Number.isFinite(decomp.px) ? decomp.px : null;
+  const cap = Number.isFinite(decomp.cap) ? decomp.cap : null;
+  const lo = Number.isFinite(decomp.min) ? decomp.min : null;
+  if (pct !== null && pct !== 0) {
+    if (base == null) return null;
+    let out = (base * pct) / 100 + (px || 0);
+    if (type === 'max') { if (cap !== null) out = Math.max(out, cap); return out; }
+    if (type === 'clamp') {
+      if (lo !== null && out < lo) out = lo;
+      if (cap !== null && out > cap) out = cap;
+      return out;
+    }
+    if (cap !== null) out = Math.min(out, cap);
+    return out;
+  }
+  const expression = typeof decomp.expression === 'string' ? decomp.expression : '';
+  if (expression) {
+    try {
+      const fs = S && Number.isFinite(S.fontSize) && S.fontSize > 0 ? S.fontSize : 16;
+      const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+      const res = evaluateCalc(expression, {
+        parentFontSize: fs,
+        rootFontSize: remBase,
+        viewport: vp || undefined,
+        percentBase: base == null ? 0 : base,
+      });
+      if (res && res.unit === 'px' && Number.isFinite(res.value)) return res.value;
+    } catch (_mathEvalError) {
+      return null;
+    }
+    return null;
+  }
+  if (px !== null) {
+    if (type === 'max' && cap !== null) return Math.max(px, cap);
+    if (type === 'clamp') {
+      let out = px;
+      if (lo !== null && out < lo) out = lo;
+      if (cap !== null && out > cap) out = cap;
+      return out;
+    }
+    if (cap !== null && type !== 'max') return Math.min(px, cap);
+    return px;
+  }
+  return null;
+}
+
+function mathWidthOf(env, node, cbW, S, vp, rootFontSize) {
+  const decomp = mathLengthDecompOfRecord(env, node);
+  if (!decomp) return null;
+  const widthDecomp = decomp.width || decomp;
+  return resolveMathDecomp(widthDecomp, cbW, S, vp, rootFontSize);
+}
+
+function mathHeightOf(env, node, cbH, S, vp, rootFontSize) {
+  const decomp = mathLengthDecompOfRecord(env, node);
+  if (!decomp) return null;
+  const heightDecomp = decomp.height;
+  if (!heightDecomp || typeof heightDecomp !== 'object') return null;
+  return resolveMathDecomp(heightDecomp, cbH, S, vp, rootFontSize);
+}
+
 function readStyleSnapshot(rec) {
   const f = (key) => readStyleF32(rec, STYLE_U32[key]);
   const u = (key) => readStyleU32(rec, STYLE_U32[key]);
@@ -1054,6 +1252,7 @@ function readStyleSnapshot(rec) {
     fontWeight: f('FONT_WEIGHT'),
     textAlign: u('TEXT_ALIGN'),
     whiteSpace: u('WHITE_SPACE'),
+    textOverflow: textOverflowFromStyleFields(rec),
     textTransform: u('TEXT_TRANSFORM'),
     visibility: u('VISIBILITY'),
     opacity: f('OPACITY'),
@@ -1206,6 +1405,38 @@ function resolveLength(len, base, S, vp, rootFontSize) {
   const v = len.v;
   if (!Number.isFinite(v)) return null;
   const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
+  // M1166: StyleRecords stamped by the cssText bridge encode
+  // `width: min(1180px, 100%)`-style math lengths as UNIT.PX slots whose
+  // f32 value slot instead carries the { pct, px, cap } decomposition
+  // (a tiny object the contract readers pass through verbatim). Resolve
+  // them here against the containing block: value = min/max/clamp of
+  // (pct% of base + px) terms, capped at `cap` when present. Plain
+  // numbers keep the historical fast path below, and a null base keeps
+  // the cyclic-percentage auto behavior (callers treat null as auto).
+  if (v !== null && typeof v === 'object') {
+    if (base == null) return null;
+    const pctTerm = Number.isFinite(v.pct) ? (base * v.pct) / 100 : 0;
+    const constTerm = Number.isFinite(v.px) ? v.px : 0;
+    let out = pctTerm + constTerm;
+    const cap = Number.isFinite(v.cap) ? v.cap : null;
+    if (cap !== null) {
+      const type = typeof v.type === 'string' ? v.type.toLowerCase() : '';
+      if (type === 'max') out = Math.max(out, cap);
+      else if (type === 'clamp') {
+        const lo = Number.isFinite(v.min) ? v.min : null;
+        if (lo !== null && out < lo) out = lo;
+        if (cap !== null && out > cap) out = cap;
+      } else out = Math.min(out, cap);
+      return out;
+    }
+    const type = typeof v.type === 'string' ? v.type.toLowerCase() : '';
+    if (type === 'max') return out;
+    if (type === 'clamp') {
+      const lo = Number.isFinite(v.min) ? v.min : null;
+      return lo !== null && out < lo ? lo : out;
+    }
+    return out;
+  }
   switch (len.u) {
     case UNIT.PX: return v;
     case UNIT.PCT: return base == null ? null : (base * v) / 100;
@@ -1220,14 +1451,26 @@ function resolveLength(len, base, S, vp, rootFontSize) {
   }
 }
 
+function mathLengthDecompOf(len) {
+  if (!len || typeof len !== 'object') return null;
+  const v = len.v;
+  if (v === null || typeof v !== 'object') return null;
+  return v;
+}
+
+function isPercentageMathLength(len) {
+  const d = mathLengthDecompOf(len);
+  return !!d && Number.isFinite(d.pct) && d.pct !== 0;
+}
+
 function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, rootFontSize, intrinsicPct = false) {
   const pad = E.padH + E.borH;
   // M605: during intrinsic sizing a percentage min-width acts as 0 and a
   // percentage max-width as none (CSS Sizing §5.2 cyclic percentages),
   // instead of resolving against the outer containing block. Definite-CB
   // placement keeps resolving percentages normally.
-  const minV = intrinsicPct && S.minW && S.minW.u === UNIT.PCT ? null : resolveLength(S.minW, cbW, S, vp, rootFontSize);
-  const maxV = intrinsicPct && S.maxW && S.maxW.u === UNIT.PCT ? null : resolveLength(S.maxW, cbW, S, vp, rootFontSize);
+  const minV = intrinsicPct && S.minW && (S.minW.u === UNIT.PCT || isPercentageMathLength(S.minW)) ? null : resolveLength(S.minW, cbW, S, vp, rootFontSize);
+  const maxV = intrinsicPct && S.maxW && (S.maxW.u === UNIT.PCT || isPercentageMathLength(S.maxW)) ? null : resolveLength(S.maxW, cbW, S, vp, rootFontSize);
   let out = borderW;
   if (maxV != null) {
     const hi = isBorderBox ? maxV : maxV + pad;
@@ -1704,8 +1947,17 @@ function measureRunRaw(env, text, style, record, maxWidth) {
     // budgets and line positions match Chrome. A host that ignores
     // letterSpacing probes as not folded and keeps trailingTrim unset.
     const ls = letterSpacingOf(style);
+    // M993: a bounded center/right/end measure returns a container-wide box
+    // (measured.width == maxWidth, glyphs offset inside the line frame), so
+    // there is no folded trailing letter-spacing on the run extent to record;
+    // recording it made exact-fit inline packing treat the host-aligned box
+    // as an untrimmed run. The run extent is the line frame w, not width.
+    const hostAlignedBox = Number.isFinite(maxWidth) && maxWidth >= 0
+      && measured.lines.length === 1
+      && Math.abs(measured.width - maxWidth) <= LAYOUT_EPS
+      && Math.abs(finiteOr(measured.lines[0].x, 0)) > LAYOUT_EPS;
     const isCollapsedSpaceProbe = maxWidth == null && text === ' ';
-    if (!isCollapsedSpaceProbe && ls !== 0 && typeof text === 'string' && text.length > 0) {
+    if (!isCollapsedSpaceProbe && !hostAlignedBox && ls !== 0 && typeof text === 'string' && text.length > 0) {
       const trimmedText = text.replace(/[ \t\r\n\f]+$/, '');
       if (trimmedText !== text || trimmedText.length === 0) {
         // Trailing collapsible whitespace is already trimmed by the host
@@ -1747,8 +1999,31 @@ function measureRunRaw(env, text, style, record, maxWidth) {
   return { width, height, lines: [{ x: 0, y: 0, w: width, h: height }] };
 }
 
-const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）】』」》”’…％,.;:!?)]}%·'));
-const FALLBACK_PROHIBIT_END = new Set(Array.from('（【「『《‘“([{<'));
+const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）］｝】』」》〕”’…％,.;:!?)]}%·・ー'));
+const FALLBACK_PROHIBIT_END = new Set(Array.from('（［｛【「『《〔‘“([{'));
+const FALLBACK_PROHIBIT_START_EXTRA = new Set([
+  'ぁ', 'ぃ', 'ぅ', 'ぇ', 'ぉ', 'っ', 'ゃ', 'ゅ', 'ょ', 'ゎ',
+  'ァ', 'ィ', 'ゥ', 'ェ', 'ォ', 'ッ', 'ャ', 'ュ', 'ョ', 'ヮ',
+  'ー', '々', '〻', 'ゝ', 'ゞ', 'ヽ', 'ヾ', '〱', '〲', '〳', '〴', '〵',
+  '·', '・',
+]);
+function isProhibitLineStart(ch) {
+  return FALLBACK_PROHIBIT_START.has(ch) || FALLBACK_PROHIBIT_START_EXTRA.has(ch);
+}
+function isProhibitLineEnd(ch) {
+  return FALLBACK_PROHIBIT_END.has(ch);
+}
+function firstCodePointOf(text) {
+  return text ? String.fromCodePoint(text.codePointAt(0)) : '';
+}
+function lastCodePointOf(text) {
+  if (!text) return '';
+  for (let i = text.length - 1; i >= 0; i--) {
+    const cp = text.codePointAt(i);
+    if (cp !== undefined) return String.fromCodePoint(cp);
+  }
+  return '';
+}
 
 function isCjkFallbackChar(cp) {
   return (cp >= 0x2e80 && cp <= 0x303e)
@@ -1780,7 +2055,7 @@ function attachWordBoundaries(units) {
     const u = units[i];
     if (!u.space && u.text && merged.length) {
       const first = String.fromCodePoint(u.text.codePointAt(0));
-      if (FALLBACK_PROHIBIT_START.has(first) || FALLBACK_PROHIBIT_END.has(first)) {
+      if (isProhibitLineStart(first) || isProhibitLineEnd(first)) {
         const prev = merged[merged.length - 1];
         if (prev.space && merged.length > 1) {
           const beforeSpace = merged[merged.length - 2];
@@ -1806,13 +2081,13 @@ function fallbackTokenizeLine(line) {
   let word = '';
   const pushUnit = (text) => {
     if (!text) return;
-    if (units.length && !units[units.length - 1].space && FALLBACK_PROHIBIT_START.has(String.fromCodePoint(text.codePointAt(0)))) {
+    if (units.length && !units[units.length - 1].space && isProhibitLineStart(firstCodePointOf(text))) {
       const prev = units[units.length - 1];
       prev.text += text;
       return;
     }
     units.push({ text, space: false, attachNext: false });
-    if (FALLBACK_PROHIBIT_END.has(String.fromCodePoint(text.codePointAt(text.length - 1)))) {
+    if (isProhibitLineEnd(lastCodePointOf(text))) {
       units[units.length - 1].attachNext = true;
     }
   };
@@ -1845,13 +2120,46 @@ function fallbackTokenizeLine(line) {
       const prev = merged[merged.length - 1];
       if (prev.attachNext && !u.space) {
         prev.text += u.text;
-        prev.attachNext = FALLBACK_PROHIBIT_END.has(String.fromCodePoint(prev.text.codePointAt(prev.text.length - 1)));
+        prev.attachNext = isProhibitLineEnd(lastCodePointOf(prev.text));
         continue;
       }
     }
     merged.push(u);
   }
-  return attachWordBoundaries(merged);
+  // M1051: single-codepoint CJK units keep kinsoku adjacency even when the
+  // tokenizer produced separate units (e.g. a closing punctuation after an
+  // opening-bracket unit, or an opening bracket before a word unit). Merge
+  // a prohibit-line-start single char LEFT and a prohibit-line-end single
+  // char RIGHT until the chain is unbreakable; ASCII words keep their own
+  // break rules (multi-char words are never split by this sweep).
+  const swept = [];
+  for (let i = 0; i < merged.length; i++) {
+    const u = merged[i];
+    swept.push(u);
+    if (!u.space && Array.from(u.text).length === 1 && isProhibitLineEnd(u.text)) {
+      u.attachNext = true;
+    }
+  }
+  const finalUnits = [];
+  for (let i = 0; i < swept.length; i++) {
+    const u = swept[i];
+    if (finalUnits.length && !u.space) {
+      const prev = finalUnits[finalUnits.length - 1];
+      if (!prev.space && prev.attachNext) {
+        prev.text += u.text;
+        prev.attachNext = isProhibitLineEnd(lastCodePointOf(prev.text));
+        continue;
+      }
+      if (!prev.space && Array.from(u.text).length === 1
+        && isProhibitLineStart(u.text) && Array.from(prev.text).length >= 1) {
+        prev.text += u.text;
+        prev.attachNext = isProhibitLineEnd(lastCodePointOf(prev.text));
+        continue;
+      }
+    }
+    finalUnits.push(u);
+  }
+  return attachWordBoundaries(finalUnits);
 }
 
 function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
@@ -1862,6 +2170,30 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
     if (!piece) {
       m = { w: 0, h: baseHeight };
     } else if (typeof env.measureTextRun === 'function') {
+      // M993: measuring a lone collapsed space through measureRunRaw returns
+      // the edge-trimmed 0 from hosts that drop line-edge space (layoutText),
+      // so the fallback breaker packed words with no space advance
+      // (等级 1 -> 等级1). Measure the separator flanked ('X X' minus the two
+      // glyph advances) and synthesize the space piece from it; hosts that
+      // return a real space width keep their measurement untouched.
+      if (piece === ' ') {
+        const lone = measureRunRaw(env, piece, style, record, null);
+        if (!(lone.width > 0)) {
+          const flanked = normalizeMeasured(env.measureTextRun({ text: 'X X', style, record: record == null ? null : record }));
+          const glyph = normalizeMeasured(env.measureTextRun({ text: 'X', style, record: record == null ? null : record }));
+          const glyphNoLsStyle = style && typeof style === 'object' ? Object.assign({}, style, { letterSpacing: 0 }) : style;
+          const glyphNoLs = normalizeMeasured(env.measureTextRun({ text: 'X', style: glyphNoLsStyle, record: record == null ? null : record }));
+          const sepW = flanked.width - glyph.width - glyphNoLs.width;
+          if (Number.isFinite(sepW) && sepW > 0) {
+            m = { w: sepW, h: lone.height > 0 ? lone.height : baseHeight };
+            pieceCache.set(piece, m);
+            return m;
+          }
+          m = { w: lone.width, h: lone.height > 0 ? lone.height : baseHeight };
+          pieceCache.set(piece, m);
+          return m;
+        }
+      }
       const raw = measureRunRaw(env, piece, style, record, null);
       m = { w: raw.width, h: raw.height > 0 ? raw.height : baseHeight };
     } else {
@@ -1886,15 +2218,56 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
     collapseSpaces = !preserveSpaces;
   }
   const lineTexts = [];
+  // M1051 kinsoku carry: a prohibit-line-start glyph must not begin a line.
+  // When the next char would overflow and is prohibit-start, move the last
+  // char of the current chunk together with it to the next line (only when
+  // the chunk holds something besides the glyph itself, so degenerate
+  // widths cannot loop). A prohibit-line-end glyph must not end a line:
+  // when the following char would break after it, pull that char up too
+  // when it fits together with the bracket. ASCII words are unaffected:
+  // the carry only fires at the exact boundary char classes above.
+  const carryToNextLine = (chunk, chunkW, nextCh) => {
+    const cps = Array.from(chunk);
+    if (cps.length < 2) return null;
+    const last = cps[cps.length - 1];
+    if (!isProhibitLineStart(nextCh)) return null;
+    const moved = last + nextCh;
+    const movedW = measurePiece(moved).w;
+    const rest = cps.slice(0, -1).join('');
+    const restW = chunkW - measurePiece(last).w;
+    return { rest, restW, moved, movedW };
+  };
+  const pullDownProhibitEnd = (chunk, movedText) => {
+    const cps = Array.from(chunk);
+    if (cps.length < 2) return null;
+    const last = cps[cps.length - 1];
+    if (!isProhibitLineEnd(last)) return null;
+    const rest = cps.slice(0, -1).join('');
+    return { rest, restW: measurePiece(rest).w, moved: last + movedText, movedW: measurePiece(last + movedText).w };
+  };
   const wrapPreserveSegment = (segment) => {
     let chunk = '';
     let chunkW = 0;
     for (const ch of segment) {
       const cm = measurePiece(ch);
       if (chunk !== '' && chunkW + cm.w > maxWidth + LAYOUT_EPS) {
-        lineTexts.push(chunk);
-        chunk = ch;
-        chunkW = cm.w;
+        const carry = carryToNextLine(chunk, chunkW, ch);
+        if (carry) {
+          lineTexts.push(carry.rest);
+          chunk = carry.moved;
+          chunkW = carry.movedW;
+        } else {
+          const pull = pullDownProhibitEnd(chunk, ch);
+          if (pull) {
+            lineTexts.push(pull.rest);
+            chunk = pull.moved;
+            chunkW = pull.movedW;
+          } else {
+            lineTexts.push(chunk);
+            chunk = ch;
+            chunkW = cm.w;
+          }
+        }
       } else {
         chunk += ch;
         chunkW += cm.w;
@@ -1908,9 +2281,23 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
     for (const ch of tokenText) {
       const cm = measurePiece(ch);
       if (chunk !== '' && chunkW + cm.w > maxWidth + LAYOUT_EPS) {
-        lineTexts.push(chunk);
-        chunk = ch;
-        chunkW = cm.w;
+        const carry = carryToNextLine(chunk, chunkW, ch);
+        if (carry) {
+          lineTexts.push(carry.rest);
+          chunk = carry.moved;
+          chunkW = carry.movedW;
+        } else {
+          const pull = pullDownProhibitEnd(chunk, ch);
+          if (pull) {
+            lineTexts.push(pull.rest);
+            chunk = pull.moved;
+            chunkW = pull.movedW;
+          } else {
+            lineTexts.push(chunk);
+            chunk = ch;
+            chunkW = cm.w;
+          }
+        }
       } else {
         chunk += ch;
         chunkW += cm.w;
@@ -2050,12 +2437,15 @@ function measureCollapsedSpace(env, node, style) {
   if (env.spaceCache.has(recKey)) return env.spaceCache.get(recKey);
   if (typeof env.measureTextRun === 'function') env.measuredTextNodes.add(node);
   let measured = measureRunRaw(env, ' ', style, record == null ? null : record, null);
-  // M710/M940: a lone collapsed space measured under normal white-space collapses
-  // to width 0 in the font engine (edge-space trim). When the layout engine
-  // needs the separator width between inline siblings, fall back to a
-  // flanked probe ('X X' minus the two glyph advances) and synthesize the
-  // space box from it; hosts that already return a real space width (e.g.
-  // charMeasurer) keep their measurement untouched.
+  // M710/M940/M993: a lone collapsed space measured under normal white-space
+  // collapses to width 0 in the font engine (edge-space trim drops it at a
+  // line edge), but mid-line CSS collapses a whitespace sequence to ONE
+  // preserved space whose advance is the flanked space advance (space glyph
+  // advance + letter-spacing folded on it). A host that trims edge spaces
+  // (layoutText) and a host that keeps the space advance agree on that
+  // flanked value, so synthesize the separator from a flanked probe whenever
+  // the lone-space measure does not already equal it; hosts that already
+  // return the flanked width (e.g. charMeasurer) keep their measurement.
   if (!(measured.width > 0) && typeof env.measureTextRun === 'function') {
     const probeStyle = style && typeof style === 'object' ? style : null;
     const flanked = normalizeMeasured(env.measureTextRun({ text: 'X X', style: probeStyle, record: record == null ? null : record }));
@@ -2126,160 +2516,276 @@ function measureTextMinContent(env, node, styleOverride) {
 }
 
 // ---------------------------------------------------------------------------
-// M740: text-overflow: ellipsis（旁路声明，80 字记录无该槽位）
-// CSS Text 3 §5.2：ellipsis 只在单行（nowrap）溢出且容器 overflow 非 visible 时截断；
-// 字形替换（`…` U+2026 进 measureTextRun）属宿主度量层，布局只截断行框并标注
-// `LayoutBox.ellipsis`，不改写宿主返回的完整文本度量。
+// M740 / M963: text-overflow: ellipsis（旁路声明，80 字记录无该槽位）
+// CSS Text 3 §5.2：ellipsis 只在 nowrap 单行溢出且容器 overflow 非 visible 时截断。
+// M963：消费者接线——支持 M945 values.mjs 数值枚举（clip=0 / ellipsis=1）、
+// parseTextOverflow 字符串与样式快照 s.textOverflow；用与 measureText 同一文本样式
+// 快照判定 nowrap；按扩展字素簇二分最长可容纳前缀 + U+2026（measureRunRaw 实测宽
+// <= 可用宽才入选），行框宽取可用宽并输出 `ellipsisText`（非枚举 `lines[0].text`
+// 同步暴露渲染文本），盒宽/行宽恒 <= 可用内容宽。
 // ---------------------------------------------------------------------------
 
 const ELLIPSIS_CHAR = '…';
+const ELLIPSIS_FIT_EPS = 1e-3;
+const TEXT_OVERFLOW_MAX_SOURCE_LEN = 65536;
+const TEXT_OVERFLOW_MAX_DEPTH = 8;
 
-function normalizeTextOverflowValue(raw) {
-  if (raw == null) return null;
-  if (typeof raw === 'string') {
-    // M771: a trailing !important is declaration-wide, not part of the value.
-    const v = raw.trim().toLowerCase().replace(/\s*!important\s*$/, '');
-    return v === 'ellipsis' ? 'ellipsis' : (v === 'clip' ? 'clip' : null);
+function safeGet(obj, key) {
+  try {
+    if (obj == null) return undefined;
+    return obj[key];
+  } catch (_getError) {
+    return undefined;
   }
-  if (typeof raw === 'object') {
-    const inner = raw.textOverflow !== undefined ? raw.textOverflow
-      : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
-    return normalizeTextOverflowValue(inner);
+}
+
+function normalizeTextOverflowValue(raw, depth = 0) {
+  try {
+    if (raw === null || raw === undefined || depth > TEXT_OVERFLOW_MAX_DEPTH) return null;
+    if (typeof raw === 'number') {
+      if (raw === TEXT_OVERFLOW_CLIP) return 'clip';
+      if (raw === TEXT_OVERFLOW_ELLIPSIS) return 'ellipsis';
+      return textOverflowFromEnum(raw);
+    }
+    if (typeof raw === 'string') {
+      if (raw.length > TEXT_OVERFLOW_MAX_SOURCE_LEN) return null;
+      const parsed = parseTextOverflow(raw);
+      if (parsed) return parsed;
+      if (raw.indexOf(':') >= 0 || raw.indexOf(';') >= 0) return textOverflowFromDeclarations(raw);
+      return null;
+    }
+    if (typeof raw === 'object') {
+      const keys = ['textOverflow', 'text-overflow', 'value', 'text', 'keyword'];
+      for (let i = 0; i < keys.length; i++) {
+        const inner = safeGet(raw, keys[i]);
+        if (inner !== undefined && inner !== raw) {
+          const norm = normalizeTextOverflowValue(inner, depth + 1);
+          if (norm) return norm;
+        }
+      }
+      const css = safeGet(raw, 'cssText');
+      if (typeof css === 'string') {
+        const fromCss = textOverflowFromDeclarations(css);
+        if (fromCss) return fromCss;
+      }
+      const getProp = safeGet(raw, 'getPropertyValue');
+      if (typeof getProp === 'function') {
+        const v = getProp.call(raw, 'text-overflow');
+        const norm = normalizeTextOverflowValue(v, depth + 1);
+        if (norm) return norm;
+      }
+    }
+  } catch (_normError) {
+    return null;
   }
   return null;
 }
 
 function textOverflowFromDeclarations(text) {
-  let found = null;
-  const decls = String(text).split(';');
-  for (let i = 0; i < decls.length; i++) {
-    const decl = decls[i];
-    const idx = decl.indexOf(':');
-    if (idx < 0) continue;
-    if (decl.slice(0, idx).trim().toLowerCase() !== 'text-overflow') continue;
-    const val = decl.slice(idx + 1).trim().replace(/!important\s*$/i, '').trim();
-    const norm = normalizeTextOverflowValue(val);
-    if (norm) found = norm;
+  try {
+    if (typeof text !== 'string' || text.length > TEXT_OVERFLOW_MAX_SOURCE_LEN) return null;
+    let found = null;
+    const decls = text.split(';');
+    for (let i = 0; i < decls.length; i++) {
+      const decl = decls[i];
+      const idx = decl.indexOf(':');
+      if (idx < 0) continue;
+      if (decl.slice(0, idx).trim().toLowerCase() !== 'text-overflow') continue;
+      const norm = normalizeTextOverflowValue(decl.slice(idx + 1));
+      if (norm) found = norm;
+    }
+    return found;
+  } catch (_declError) {
+    return null;
   }
-  return found;
 }
 
 function textOverflowFromStyleFields(source) {
   if (source == null) return null;
-  if (typeof source === 'string') return textOverflowFromDeclarations(source);
+  if (typeof source === 'string') {
+    const bare = normalizeTextOverflowValue(source);
+    return bare || textOverflowFromDeclarations(source);
+  }
   if (typeof source !== 'object') return null;
-  try {
-    const direct = normalizeTextOverflowValue(
-      source.textOverflow !== undefined ? source.textOverflow : source['text-overflow']
-    );
+  const keys = ['textOverflow', 'text-overflow'];
+  for (let i = 0; i < keys.length; i++) {
+    const direct = normalizeTextOverflowValue(safeGet(source, keys[i]));
     if (direct) return direct;
-  } catch (_directError) { /* fall through */ }
-  try {
-    const css = source.cssText;
-    if (typeof css === 'string') {
-      const fromCss = textOverflowFromDeclarations(css);
-      if (fromCss) return fromCss;
-    }
-  } catch (_cssError) { /* ignore */ }
-  try {
-    const getProp = source.getPropertyValue;
-    if (typeof getProp === 'function') {
-      const v = getProp.call(source, 'text-overflow');
-      const norm = normalizeTextOverflowValue(v);
+  }
+  const css = safeGet(source, 'cssText');
+  if (typeof css === 'string') {
+    const fromCss = textOverflowFromDeclarations(css);
+    if (fromCss) return fromCss;
+  }
+  const getProp = safeGet(source, 'getPropertyValue');
+  if (typeof getProp === 'function') {
+    try {
+      const norm = normalizeTextOverflowValue(getProp.call(source, 'text-overflow'));
       if (norm) return norm;
-    }
-  } catch (_getError) { /* ignore */ }
+    } catch (_getError) { /* ignore */ }
+  }
   return null;
 }
 
-function textOverflowOfNode(env, node) {
+function textOverflowExplicitOfNode(env, node) {
   if (!node || typeof node !== 'object') return null;
   const cache = env.textOverflowCache || (env.textOverflowCache = new Map());
-  if (cache.has(node)) return cache.get(node);
+  try {
+    if (cache.has(node)) return cache.get(node);
+  } catch (_cacheError) { /* ignore */ }
   let value = null;
   try {
     const record = env.getStyle ? env.getStyle(node) : null;
     if (record != null) value = textOverflowFromStyleFields(record);
   } catch (_recordError) { value = null; }
+  if (value == null) value = textOverflowFromStyleFields(safeGet(node, 'styleRecord'));
+  if (value == null) value = textOverflowFromStyleFields(safeGet(node, 'record'));
+  if (value == null) value = textOverflowFromStyleFields(safeGet(node, 'style'));
   if (value == null) {
-    try { value = textOverflowFromStyleFields(node.style); } catch (_styleError) { value = null; }
+    value = normalizeTextOverflowValue(safeGet(node, 'textOverflow'));
+    if (value == null) value = normalizeTextOverflowValue(safeGet(node, 'text-overflow'));
   }
   if (value == null && typeof env.getTextOverflow === 'function') {
     try { value = normalizeTextOverflowValue(env.getTextOverflow(node)); } catch (_hookError) { value = null; }
   }
-  if (value == null && env.textOverflowDefault != null) {
-    value = env.textOverflowDefault;
-  }
-  cache.set(node, value);
+  try { cache.set(node, value); } catch (_cacheSetError) { /* ignore */ }
   return value;
 }
 
-function textOverflowDeclaredInChain(env, node) {
-  let cur = node;
-  const seen = new Set();
-  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+function textOverflowChainLookup(env, startNode, seen) {
+  let cur = startNode;
+  let hops = 0;
+  while (cur && typeof cur === 'object' && hops < 1024) {
+    if (seen.has(cur)) return null;
     seen.add(cur);
-    const v = textOverflowOfNode(env, cur);
-    if (v != null) return v === 'ellipsis';
-    cur = cur.parentNode && typeof cur.parentNode === 'object' ? cur.parentNode : null;
+    const v = textOverflowExplicitOfNode(env, cur);
+    if (v != null) return v;
+    const parent = safeGet(cur, 'parentNode');
+    cur = parent && typeof parent === 'object' ? parent : null;
+    hops++;
   }
-  return false;
+  return null;
 }
 
-function widestPrefixFitting(env, text, style, record, budget) {
-  const chars = Array.from(typeof text === 'string' ? text : '');
+function textOverflowDeclaredInChain(env, node, containerNode = null) {
+  const seen = new Set();
+  let v = textOverflowChainLookup(env, node, seen);
+  if (v == null && containerNode && typeof containerNode === 'object' && !seen.has(containerNode)) {
+    v = textOverflowChainLookup(env, containerNode, seen);
+  }
+  if (v != null) return v === 'ellipsis';
+  return env.textOverflowDefault === 'ellipsis';
+}
+
+function textOverflowAllowsEllipsis(env, node, styleOverride, containerNode = null) {
+  if (styleOverride && typeof styleOverride === 'object') {
+    const snapVal = normalizeTextOverflowValue(safeGet(styleOverride, 'textOverflow'));
+    if (snapVal != null) return snapVal === 'ellipsis';
+    const kebabVal = normalizeTextOverflowValue(safeGet(styleOverride, 'text-overflow'));
+    if (kebabVal != null) return kebabVal === 'ellipsis';
+  }
+  return textOverflowDeclaredInChain(env, node, containerNode);
+}
+
+function splitGraphemeClusters(text) {
+  const src = typeof text === 'string' ? text : '';
+  if (!src) return [];
+  let feed;
+  try { feed = createGraphemeTracker(); } catch (_trackerError) { feed = null; }
+  if (typeof feed !== 'function') return Array.from(src);
+  const clusters = [];
+  let start = 0;
+  let offset = 0;
+  let first = true;
+  for (const ch of src) {
+    if (!first) {
+      let join = false;
+      try { join = feed(ch.codePointAt(0)); } catch (_feedError) { join = false; }
+      if (!join) {
+        clusters.push(src.slice(start, offset));
+        start = offset;
+      }
+      offset += ch.length;
+    } else {
+      try { feed(ch.codePointAt(0)); } catch (_feedError) { /* ignore */ }
+      first = false;
+      offset += ch.length;
+    }
+  }
+  if (start < src.length) clusters.push(src.slice(start));
+  return clusters;
+}
+
+function widestEllipsisCandidate(env, clusters, style, record, budget) {
+  const maxIdx = clusters.length - 1;
+  if (maxIdx < 0) return null;
   let lo = 0;
-  let hi = chars.length;
-  let best = 0;
+  let hi = maxIdx;
+  let best = -1;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    const candidate = chars.slice(0, mid).join('') + ELLIPSIS_CHAR;
+    const candidate = clusters.slice(0, mid).join('') + ELLIPSIS_CHAR;
     const m = measureRunRaw(env, candidate, style, record, null);
-    if (m.width <= budget + LAYOUT_EPS) {
+    if (m && Number.isFinite(m.width) && m.width <= budget + ELLIPSIS_FIT_EPS) {
       best = mid;
       lo = mid + 1;
     } else {
       hi = mid - 1;
     }
   }
-  return best;
+  if (best < 0) return null;
+  return clusters.slice(0, best).join('') + ELLIPSIS_CHAR;
 }
 
-function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0, availableWidth = null) {
-  // M740: ellipsis truncation. Conditions (CSS Text 3 §5.2 + engine model):
-  // single line, nowrap text style, finite available width smaller than the
-  // measured text, clipping overflow on the nearest clipping ancestor (or a
-  // clipping container passed via availableWidth context), and an explicit
-  // ellipsis declaration on the text node or an ancestor (text-overflow is
-  // not inherited in CSS; the fruit-ninja `.mode-copy small` case declares it
-  // on the <small> itself, whose text child inherits the computed record in
-  // the real resolver — the ancestor walk covers host harnesses that put the
-  // declaration on the element instead). Truncation replaces the box's line
-  // with the longest fitting prefix + U+2026 measured through the host
-  // measurer; glyph painting of the ellipsis itself stays host-side.
+function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0, availableWidth = null, styleOverride = null, containerNode = null) {
+  // M740/M963 ellipsis truncation. Conditions (CSS Text 3 §5.2): single-line
+  // nowrap text style (the SAME snapshot item.S that measureText used, so a
+  // text node without its own StyleRecord does not fall back to DEFAULT_RECORD
+  // normal wrapping), finite non-negative available width, untrimmed measured
+  // width exceeding it by more than ELLIPSIS_FIT_EPS (1e-3), clipping overflow
+  // on the containing block (only clipping containers pass availableWidth;
+  // overflow: visible never truncates), and an explicit ellipsis declaration
+  // on the style snapshot or ancestor/container chain. Non-finite budgets
+  // (NaN/Infinity) and budgets narrower than U+2026 leave text untruncated.
   let ellipsisApplied = false;
+  let ellipsisText = null;
   let effectiveMeasured = measured;
-  if (availableWidth != null && Number.isFinite(availableWidth) && availableWidth >= 0
-    && measured.lines.length <= 1 && measured.width > availableWidth + LAYOUT_EPS) {
-    const style = getSnapshot(env, env.getStyle ? env.getStyle(node) : null);
-    const nowrap = !allowsSoftWrap(style.whiteSpace);
-    if (nowrap && textOverflowDeclaredInChain(env, node)) {
-      const record = env.getStyle ? env.getStyle(node) : null;
-      const fullText = getNodeText(node);
-      const ellipsisM = measureRunRaw(env, ELLIPSIS_CHAR, style, record == null ? null : record, null);
-      if (ellipsisM.width <= availableWidth + LAYOUT_EPS) {
-        const prefixLen = widestPrefixFitting(env, fullText, style, record == null ? null : record, availableWidth);
-        const prefix = Array.from(typeof fullText === 'string' ? fullText : '').slice(0, prefixLen).join('');
-        const truncated = measureRunRaw(env, prefix + ELLIPSIS_CHAR, style, record == null ? null : record, null);
-        const lineH = truncated.height > 0 ? truncated.height : measured.height;
-        effectiveMeasured = {
-          width: availableWidth,
-          height: lineH,
-          lines: [{ x: 0, y: 0, w: availableWidth, h: lineH }],
-          trailingTrim: 0,
-        };
-        ellipsisApplied = true;
+  if (typeof availableWidth === 'number' && Number.isFinite(availableWidth) && availableWidth >= 0
+    && measured && Array.isArray(measured.lines) && measured.lines.length <= 1
+    && Number.isFinite(measured.width) && measured.width > availableWidth + ELLIPSIS_FIT_EPS) {
+    let record = null;
+    try { record = env.getStyle ? env.getStyle(node) : null; } catch (_styleErr) { record = null; }
+    const style = styleOverride && typeof styleOverride === 'object'
+      ? styleOverride
+      : getSnapshot(env, record == null ? null : record);
+    const nowrap = !allowsSoftWrap(safeGet(style, 'whiteSpace'));
+    try {
+      if (nowrap && textOverflowAllowsEllipsis(env, node, style, containerNode)) {
+        const ellipsisM = measureRunRaw(env, ELLIPSIS_CHAR, style, record == null ? null : record, null);
+        if (ellipsisM && Number.isFinite(ellipsisM.width) && ellipsisM.width <= availableWidth + ELLIPSIS_FIT_EPS) {
+          const clusters = splitGraphemeClusters(getNodeText(node));
+          const pickedText = widestEllipsisCandidate(env, clusters, style, record == null ? null : record, availableWidth);
+          if (pickedText != null) {
+            const truncated = measureRunRaw(env, pickedText, style, record == null ? null : record, null);
+            const lineW = availableWidth;
+            const lineH = truncated && Number.isFinite(truncated.height) && truncated.height > 0
+              ? truncated.height
+              : (measured.height > 0 ? measured.height : estimateLineHeight(style));
+            effectiveMeasured = {
+              width: lineW,
+              height: lineH,
+              lines: [{ x: 0, y: 0, w: lineW, h: lineH }],
+              trailingTrim: truncated && Number.isFinite(truncated.trailingTrim) ? truncated.trailingTrim : 0,
+            };
+            ellipsisApplied = true;
+            ellipsisText = pickedText;
+          }
+        }
       }
+    } catch (_ellipsisError) {
+      effectiveMeasured = measured;
+      ellipsisApplied = false;
+      ellipsisText = null;
     }
   }
   measured = effectiveMeasured;
@@ -2289,6 +2795,13 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     w: l.w,
     h: l.h,
   }));
+  if (ellipsisApplied && lines.length > 0) {
+    try {
+      Object.defineProperty(lines[0], 'text', {
+        value: ellipsisText, enumerable: false, writable: true, configurable: true,
+      });
+    } catch (_textDefineError) { /* ignore */ }
+  }
   const boxH = measured.height + (measured.lines.length > 1 ? wrappedLineShiftY : 0);
   const box = {
     node,
@@ -2308,7 +2821,10 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     scrollWidth: undefined,
     selfClip: null,
   };
-  if (ellipsisApplied) box.ellipsis = true;
+  if (ellipsisApplied) {
+    box.ellipsis = true;
+    box.ellipsisText = ellipsisText;
+  }
   // M940: informational folded trailing letter-spacing (never consumed by
   // widths or alignment extents, so host-aligned and unaligned boxes agree).
   if (typeof measured.trailingTrim === 'number' && Number.isFinite(measured.trailingTrim) && measured.trailingTrim !== 0) {
@@ -2421,7 +2937,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   // Percentages likewise behave as auto during intrinsic sizing (CSS Sizing
   // §5.2 cyclic percentages; cf. the grid item rule in gridIntrinsicContentWCore).
   const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
-  const pctWidth = S.width && S.width.u === UNIT.PCT;
+  const pctWidth = S.width && (S.width.u === UNIT.PCT || isPercentageMathLength(S.width));
   // M740: empty inline with definite width keeps it intrinsically too (see
   // emptyInlineDeclaredBorderW note); non-empty inline keeps the ignore rule.
   const emptyInlineDeclared = intrinsicInline && !ignoreWidth && !pctWidth
@@ -3146,7 +3662,32 @@ function layoutInlineRun(env, items, ctx) {
       measured = measureTextItem(env, item, containerWidth);
       outerW = measured.width;
       const firstLine = measured.lines.length ? measured.lines[0] : null;
-      wrapW = measured.lines.length > 1 && firstLine ? Math.max(0, firstLine.x + firstLine.w) : outerW;
+      // M993: a single-line host-aligned run (bounded center/right/end
+      // measure) carries its glyphs at line frame x inside a container-wide
+      // box; the packing advance is the frame extent (x + w), never the
+      // alignment-box width. Normalize only when this run packs BESIDE
+      // siblings (items.length > 1): a lone-text row keeps the M561
+      // container-wide box and its host-aligned frame untouched.
+      wrapW = firstLine ? Math.max(0, firstLine.x + firstLine.w) : outerW;
+      if (items.length > 1 && measured.lines.length <= 1 && firstLine && Math.abs(firstLine.x) > LAYOUT_EPS
+        && (Math.abs(measured.width - ctx.width) <= LAYOUT_EPS
+          || Math.max(0, firstLine.w) < measured.width - LAYOUT_EPS)) {
+        // M993 r2: normalization must also fire when the frame fills the
+        // alignment box exactly (right/end: x + w == width == ctx.width),
+        // where the packing extent is still only the frame width w.
+        measured = {
+          width: Math.max(0, firstLine.w),
+          height: measured.height,
+          lines: measured.lines.map((l) => ({ x: 0, y: l.y, w: l.w, h: l.h })),
+          ...(measured.trailingTrim !== undefined ? { trailingTrim: measured.trailingTrim } : {}),
+        };
+        outerW = measured.width;
+        wrapW = measured.width;
+      } else if (items.length > 1 && measured.lines.length <= 1 && firstLine && Math.abs(firstLine.x) > LAYOUT_EPS) {
+        // Host-aligned single whose box is not the container box: pack by
+        // the frame extent, never by x + w against the container width.
+        wrapW = Math.max(0, firstLine.w);
+      }
     } else {
       const E = edgesFor(env, item.node, item.S);
       ml = E.marL;
@@ -3170,9 +3711,9 @@ function layoutInlineRun(env, items, ctx) {
     // below its preceding inline siblings. Soft-wrap text keeps the wrap.
     const isEllipsisCandidate = item.kind === 'text' && clipsOverflow
       && containerWidth != null && Number.isFinite(containerWidth)
-      && textOverflowDeclaredInChain(env, item.node)
-      && !allowsSoftWrap((item.S || getSnapshot(env, env.getStyle ? env.getStyle(item.node) : null)).whiteSpace)
-      && measured.lines.length <= 1;
+      && !allowsSoftWrap(safeGet(item.S || getSnapshot(env, env.getStyle ? env.getStyle(item.node) : null), 'whiteSpace'))
+      && measured.lines.length <= 1
+      && textOverflowAllowsEllipsis(env, item.node, item.S || null, ctx.blockNode || null);
     if (inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS && !isEllipsisCandidate) {
       finishLine();
       itemBaseY = lineBottom;
@@ -3204,7 +3745,7 @@ function layoutInlineRun(env, items, ctx) {
       const ellipsisAvail = clipsOverflow && Number.isFinite(ctx.width)
         ? Math.max(0, ctx.width - startCursorX)
         : null;
-      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY, ellipsisAvail);
+      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY, ellipsisAvail, item.S || null, ctx.blockNode || null);
       const lastLine = measured.lines.length ? measured.lines[measured.lines.length - 1] : null;
       const placedLast = box.lines.length ? box.lines[box.lines.length - 1] : null;
       const textBottom = y + Math.max(box.h, placedLast ? placedLast.y - y + placedLast.h : 0);
@@ -3213,19 +3754,30 @@ function layoutInlineRun(env, items, ctx) {
         kind: 'text',
         startIdx,
         endIdx: env.records.length,
-        top: measured.lines.length > 1 && placedLast ? placedLast.y : y,
+        top: !box.ellipsis && measured.lines.length > 1 && placedLast ? placedLast.y : y,
         firstTop: box.lines.length ? box.lines[0].y : y,
         marginBottom: textBottom,
         lineTop: itemBaseY,
-        multiLine: measured.lines.length > 1,
+        multiLine: box.ellipsis ? false : measured.lines.length > 1,
         collapsedSpace: !!item.collapsed,
-        hostAligned: measured.lines.length > 0 && Math.abs(measured.lines[0].x) > LAYOUT_EPS,
+        hostAligned: !box.ellipsis && measured.lines.length > 0 && Math.abs(measured.lines[0].x) > LAYOUT_EPS,
         verticalAlign: items.length > 1 ? verticalAlignOf(env, item.node, item.S && env.getStyle(item.node)) : null,
       });
-      if (lastLine) {
+      if (box.ellipsis) {
+        cursorX = startCursorX + box.w;
+        itemBaseY = placedLast ? placedLast.y : y;
+      } else if (lastLine) {
+        // M993: a single-line host-aligned frame already carries its
+        // alignment offset in lastLine.x; the packing cursor advances by
+        // the frame extent only (the offset belongs to line alignment,
+        // which finishLine settles per row), so following siblings pack
+        // immediately after the glyphs instead of after the container.
+        const hostAlignedSingle = measured.lines.length <= 1 && Math.abs(measured.lines[0].x) > LAYOUT_EPS;
         cursorX = box.lines.length && measured.lines.length > 1
           ? (box.lines[box.lines.length - 1].x - ctx.left) + lastLine.w
-          : startCursorX + lastLine.x + lastLine.w;
+          : startCursorX + (hostAlignedSingle
+            ? Math.max(0, lastLine.w)
+            : lastLine.x + lastLine.w);
         itemBaseY = placedLast ? placedLast.y : y + lastLine.y;
       } else {
         cursorX = startCursorX + measured.width;
@@ -3291,6 +3843,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       clipOwner: frame.clipOwner,
       clipsOverflow: box.clipsSelf === true,
       textAlign: S.textAlign,
+      blockNode: node,
     });
     inlineItems = [];
     pendingRunBottom = null;
@@ -3343,6 +3896,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
               clipOwner: frame.clipOwner,
               clipsOverflow: box.clipsSelf === true,
               textAlign: S.textAlign,
+              blockNode: node,
             }));
             pendingRunCount = inlineItems.length;
           }
@@ -4781,6 +5335,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       prepared.push({
         kind: 'text',
         node: kid,
+        S: tS,
         measured: m,
         base: mainSize,
         minMain: 0,
@@ -4825,7 +5380,15 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     const mainCb = isRow ? contentW : definiteContentH;
     const minVal = resolveLength(isRow ? kS.minW : kS.minH, mainCb, kS, vp, remBase);
     const maxVal = resolveLength(isRow ? kS.maxW : kS.maxH, mainCb, kS, vp, remBase);
-    const minMain = Math.max(0, minVal == null ? 0 : (isBorderBox ? minVal : minVal + padMain));
+    let minMain = Math.max(0, minVal == null ? 0 : (isBorderBox ? minVal : minVal + padMain));
+    // M1234 (CSS Flexbox §4.5): row items with an automatic (initial/unset)
+    // min-width get their automatic minimum main size below, once the flex
+    // base size (the outward specified-size suggestion) is known. Authored
+    // lengths (including min-width: 0) keep their exact floor here; a
+    // non-visible main-axis overflow zeroes the automatic minimum. Column
+    // min-height:auto is intentionally out of scope.
+    const minIsAutoRow = isRow && minVal == null
+      && (!kS.minW || kS.minW.u === UNIT.AUTO || !Number.isFinite(kS.minW.v));
     const maxMain = maxVal == null ? Infinity : Math.max(0, isBorderBox ? maxVal : maxVal + padMain);
     let base = null;
     const basisSpec = typeof env.getFlexBasis === 'function' ? normalizeBasisSpec(env.getFlexBasis(kid)) : null;
@@ -4923,6 +5486,18 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         clipOwner: null,
       }));
       base = spec.h;
+    }
+    if (minIsAutoRow && !isClippingOverflow(kS.overflowX)) {
+      // Automatic minimum size (Flexbox §4.5): the smaller of the
+      // content-based minimum (min-content border-box width, ignoring the
+      // item's own specified width) and the specified-size suggestion
+      // (the resolved flex base size). Min-content comes from the cached
+      // intrinsic helper (same one grid contributions use), so a line of
+      // items pays one intrinsic pass per distinct item.
+      const contentMin = Math.max(0, finiteOr(minContentBorderW(env, kid, contentW, true, true), 0));
+      const specBorder = Math.max(0, finiteOr(base, 0));
+      minMain = Math.min(contentMin, specBorder);
+      item.minMain = minMain;
     }
     item.base = Math.max(minMain, Math.min(maxMain, Math.max(0, finiteOr(base, 0))));
     prepared.push(item);
@@ -5184,7 +5759,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         const flexAvail = box.clipsSelf === true && Number.isFinite(contentW)
           ? Math.max(0, contentW - (physX - contentX))
           : null;
-        createTextBox(env, it.node, physX, physY, it.measured, clipOwner, null, 0, flexAvail);
+        createTextBox(env, it.node, physX, physY, it.measured, clipOwner, null, 0, flexAvail, it.S || null, node);
       } else {
         layoutElement(env, it.node, it.S, {
           mode: 'placed',
@@ -6310,20 +6885,20 @@ function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
   return Math.max(0, total);
 }
 
-function minContentBorderW(env, node, cbW, blockified = false) {
+function minContentBorderW(env, node, cbW, blockified = false, ignoreWidth = false) {
   let byNode = env.minWCache.get(node);
   if (!byNode) {
     byNode = new Map();
     env.minWCache.set(node, byNode);
   }
-  const key = (blockified ? 'b' : '') + (cbW == null ? 'n' : String(cbW));
+  const key = (ignoreWidth ? 'i' : '') + (blockified ? 'b' : '') + (cbW == null ? 'n' : String(cbW));
   if (byNode.has(key)) return byNode.get(key);
-  const out = minContentBorderWCore(env, node, cbW, blockified);
+  const out = minContentBorderWCore(env, node, cbW, blockified, ignoreWidth);
   byNode.set(key, out);
   return out;
 }
 
-function minContentBorderWCore(env, node, cbW, blockified) {
+function minContentBorderWCore(env, node, cbW, blockified, ignoreWidth) {
   if (isTextNode(node)) return measureTextMinContent(env, node);
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
@@ -6336,12 +6911,12 @@ function minContentBorderWCore(env, node, cbW, blockified) {
   // M579: same intrinsic rules as preferredBorderWCore — inline (non-blockified)
   // ignores width/min/max; percentages behave as auto during intrinsic sizing.
   const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
-  const pctWidth = S.width && S.width.u === UNIT.PCT;
+  const pctWidth = S.width && (S.width.u === UNIT.PCT || isPercentageMathLength(S.width));
   // M740: empty inline keeps its definite declared width in min-content too.
   const emptyInlineDeclared = intrinsicInline && !pctWidth
     ? emptyInlineDeclaredBorderW(env, node, S, cbW)
     : null;
-  const specW = (intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
+  const specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
     return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase, true));
@@ -6412,7 +6987,10 @@ function minContentBorderWCore(env, node, cbW, blockified) {
   }
   // M579: inline nodes ignore min/max-width in min-content contributions too.
   // M740: except an empty inline whose declared width participates normally.
-  if (emptyInlineDeclared != null) {
+  // M1234 (ignoreWidth): the caller's own specified width never contributes
+  // to its content-based automatic minimum; the empty-inline exception is
+  // skipped so a declared width cannot leak back in.
+  if (emptyInlineDeclared != null && !ignoreWidth) {
     return Math.max(0, clampWidthConstraint(S, E, emptyInlineDeclared, isBorderBox, cbW, vp, remBase, true));
   }
   // M841: min-content mirrors preferredBorderWCore — a childless inline
@@ -6439,7 +7017,7 @@ function minContentBorderWCore(env, node, cbW, blockified) {
       const derived = contentH * (ratio.w / ratio.h) + padH;
       return Math.max(0, clampWidthConstraint(S, E, derived, isBorderBox, cbW, vp, remBase, true));
     }
-    if (intrinsic && specH == null && (!S.width || S.width.u === UNIT.AUTO) && !hasChildNodes(node)) {
+    if (intrinsic && specH == null && (!S.width || S.width.u === UNIT.AUTO || ignoreWidth) && !hasChildNodes(node)) {
       return Math.max(0, clampWidthConstraint(S, E, intrinsic.width + padH, isBorderBox, cbW, vp, remBase, true));
     }
   }
@@ -6595,7 +7173,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
       // M740: grid text items truncate against their area width only when
       // the grid container clips overflow.
       const gridAvail = box.clipsSelf === true ? Math.max(0, areaW) : null;
-      createTextBox(env, it.node, tx, ty, m, clipOwner, null, 0, gridAvail);
+      createTextBox(env, it.node, tx, ty, m, clipOwner, null, 0, gridAvail, it.S || null, node);
       continue;
     }
     const kS = it.S;
@@ -6734,6 +7312,15 @@ function layoutElement(env, node, S, input) {
     insetR = resolveLength(S.right, cbW, S, vp, remBase);
     insetT = resolveLength(S.top, cbH, S, vp, remBase);
     insetB = resolveLength(S.bottom, cbH, S, vp, remBase);
+    if (insetL == null || insetR == null || insetT == null || insetB == null) {
+      const insetDecomp = mathLengthDecompOfRecord(env, node);
+      if (insetDecomp) {
+        if (insetL == null && insetDecomp.left) insetL = resolveMathDecomp(insetDecomp.left, cbW, S, vp, remBase);
+        if (insetR == null && insetDecomp.right) insetR = resolveMathDecomp(insetDecomp.right, cbW, S, vp, remBase);
+        if (insetT == null && insetDecomp.top) insetT = resolveMathDecomp(insetDecomp.top, cbH, S, vp, remBase);
+        if (insetB == null && insetDecomp.bottom) insetB = resolveMathDecomp(insetDecomp.bottom, cbH, S, vp, remBase);
+      }
+    }
   }
 
   // ---- width ----
@@ -6743,7 +7330,11 @@ function layoutElement(env, node, S, input) {
     borderW = input.forcedBorderW;
     widthDefinite = true;
   } else if (!ignoreBoxProps) {
-    const specW = resolveLength(S.width, cbW, S, vp, remBase);
+    let specW = resolveLength(S.width, cbW, S, vp, remBase);
+    {
+      const mathW = mathWidthOf(env, node, cbW, S, vp, remBase);
+      if (mathW != null) specW = mathW;
+    }
     if (specW != null) {
       borderW = isBorderBox ? specW : specW + padH;
       widthDefinite = true;
@@ -6840,7 +7431,11 @@ function layoutElement(env, node, S, input) {
     // stays ignoreBoxProps for non-empty inline boxes (M579). Empty sized
     // inline boxes get their height via forcedBorderH from the inline-run
     // placement (computeInlineItemBorderH), which takes precedence above.
-    const specH = resolveLength(S.height, cbH, S, vp, remBase);
+    let specH = resolveLength(S.height, cbH, S, vp, remBase);
+    {
+      const mathH = mathHeightOf(env, node, cbH, S, vp, remBase);
+      if (mathH != null) specH = mathH;
+    }
     if (specH != null) {
       borderH = isBorderBox ? specH : specH + padV;
       heightDefinite = true;
@@ -6933,10 +7528,19 @@ function layoutElement(env, node, S, input) {
 
   // ---- relative offset ----
   if (S.position === POSITION.RELATIVE) {
-    const rl = resolveLength(S.left, cbW, S, vp, remBase);
-    const rr = resolveLength(S.right, cbW, S, vp, remBase);
-    const rt = resolveLength(S.top, cbH, S, vp, remBase);
-    const rb = resolveLength(S.bottom, cbH, S, vp, remBase);
+    let rl = resolveLength(S.left, cbW, S, vp, remBase);
+    let rr = resolveLength(S.right, cbW, S, vp, remBase);
+    let rt = resolveLength(S.top, cbH, S, vp, remBase);
+    let rb = resolveLength(S.bottom, cbH, S, vp, remBase);
+    if (rl == null || rr == null || rt == null || rb == null) {
+      const relDecomp = mathLengthDecompOfRecord(env, node);
+      if (relDecomp) {
+        if (rl == null && relDecomp.left) rl = resolveMathDecomp(relDecomp.left, cbW, S, vp, remBase);
+        if (rr == null && relDecomp.right) rr = resolveMathDecomp(relDecomp.right, cbW, S, vp, remBase);
+        if (rt == null && relDecomp.top) rt = resolveMathDecomp(relDecomp.top, cbH, S, vp, remBase);
+        if (rb == null && relDecomp.bottom) rb = resolveMathDecomp(relDecomp.bottom, cbH, S, vp, remBase);
+      }
+    }
     if (rl != null) x += rl;
     else if (rr != null) x -= rr;
     if (rt != null) y += rt;
@@ -7211,7 +7815,19 @@ function finalizeRecords(env) {
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) out.scrollWidth = rec.scrollWidth;
-    if (rec.ellipsis) out.ellipsis = true;
+    if (rec.ellipsis) {
+      out.ellipsis = true;
+      if (typeof rec.ellipsisText === 'string') {
+        out.ellipsisText = rec.ellipsisText;
+        if (out.lines.length > 0) {
+          try {
+            Object.defineProperty(out.lines[0], 'text', {
+              value: rec.ellipsisText, enumerable: false, writable: true, configurable: true,
+            });
+          } catch (_textDefineError) { /* ignore */ }
+        }
+      }
+    }
     if (rec.resolvedTransform) out.resolvedTransform = rec.resolvedTransform.slice();
     // M940: informational trailing letter-spacing, surfaced like ellipsis
     // so hosts/tests can observe it without it affecting widths/positions.
@@ -7239,7 +7855,10 @@ function finalizeRecords(env) {
     };
     if (rec.scrollWidth !== undefined) box.scrollWidth = rec.scrollWidth;
     if (rec.trailingTrim !== undefined) box.trailingTrim = rec.trailingTrim;
-    if (textRec && textRec.ellipsis) box.ellipsis = true;
+    if (textRec && textRec.ellipsis) {
+      box.ellipsis = true;
+      if (typeof textRec.ellipsisText === 'string') box.ellipsisText = textRec.ellipsisText;
+    }
     let byPseudo = pseudos.get(origin);
     if (!byPseudo) {
       byPseudo = new Map();
@@ -7284,6 +7903,11 @@ function resolveRootFontSize(env, rootNode, opts) {
 function performLayout(env, rootNode, options) {
   const opts = options && typeof options === 'object' ? options : {};
   const vp = enforceViewport(opts.viewport);
+  env.mathLengthDecomps = typeof opts.mathLengthDecomps === 'function' || (opts.mathLengthDecomps && typeof opts.mathLengthDecomps === 'object')
+    ? opts.mathLengthDecomps
+    : null;
+  env.getMathLengthDecomps = typeof opts.getMathLengthDecomps === 'function' ? opts.getMathLengthDecomps : null;
+  env.mathDecompCache = new Map();
   if (!rootNode || typeof rootNode !== 'object') {
     throw new TypeError('layoutTree requires a root node object');
   }
@@ -7428,6 +8052,8 @@ export function createJsLayout(options = {}) {
     defaultGetFlexOrder: typeof opts.getFlexOrder === 'function' ? opts.getFlexOrder : null,
     defaultGetTableStyle: typeof opts.getTableStyle === 'function' ? opts.getTableStyle : null,
     defaultGetTableSpan: typeof opts.getTableSpan === 'function' ? opts.getTableSpan : null,
+    defaultGetMathLengthDecomps: typeof opts.getMathLengthDecomps === 'function' ? opts.getMathLengthDecomps : null,
+    defaultMathLengthDecomps: opts.mathLengthDecomps !== undefined ? opts.mathLengthDecomps : null,
     defaultSideTables: opts.sideTables !== undefined ? opts.sideTables : null,
     defaultGetSideTables: typeof opts.getSideTables === 'function' ? opts.getSideTables : null,
   };
@@ -7448,6 +8074,8 @@ export function createJsLayout(options = {}) {
     env.getFlexOrder = typeof callOpts.getFlexOrder === 'function' ? callOpts.getFlexOrder : baseEnv.defaultGetFlexOrder;
     env.getTableStyle = typeof callOpts.getTableStyle === 'function' ? callOpts.getTableStyle : baseEnv.defaultGetTableStyle;
     env.getTableSpan = typeof callOpts.getTableSpan === 'function' ? callOpts.getTableSpan : baseEnv.defaultGetTableSpan;
+    env.getMathLengthDecomps = typeof callOpts.getMathLengthDecomps === 'function' ? callOpts.getMathLengthDecomps : baseEnv.defaultGetMathLengthDecomps;
+    if (callOpts.mathLengthDecomps !== undefined) env.mathLengthDecomps = callOpts.mathLengthDecomps; else if (baseEnv.defaultMathLengthDecomps !== null) env.mathLengthDecomps = baseEnv.defaultMathLengthDecomps;
     const mergedOpts = Object.assign({}, callOpts);
     // M922: per-call side tables win over engine-level defaults.
     if (callOpts.sideTables === undefined && typeof callOpts.getSideTables !== 'function') {
@@ -7474,6 +8102,12 @@ export function createJsLayout(options = {}) {
     }
     if (mergedOpts.textOverflow === undefined && baseEnv.defaultTextOverflow !== undefined) {
       mergedOpts.textOverflow = baseEnv.defaultTextOverflow;
+    }
+    if (typeof mergedOpts.getMathLengthDecomps !== 'function' && typeof mergedOpts.mathLengthDecomps !== 'function' && baseEnv.defaultGetMathLengthDecomps) {
+      mergedOpts.getMathLengthDecomps = baseEnv.defaultGetMathLengthDecomps;
+    }
+    if (mergedOpts.mathLengthDecomps === undefined && baseEnv.defaultMathLengthDecomps !== null) {
+      mergedOpts.mathLengthDecomps = baseEnv.defaultMathLengthDecomps;
     }
     if (typeof mergedOpts.getAspectRatio !== 'function' && baseEnv.defaultGetAspectRatio) {
       mergedOpts.getAspectRatio = baseEnv.defaultGetAspectRatio;

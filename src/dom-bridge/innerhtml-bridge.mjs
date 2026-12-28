@@ -19,6 +19,11 @@
 //   (`offsetWidth`, `getBoundingClientRect`), `focus`/`blur`, synchronous event
 //   dispatch, or DOM queries. This module flushes pending net writes at every explicit
 //   barrier and supports synchronous visibility by flushing on demand.
+//   A failing coalesced write no longer throws out of
+//   `flushAll`/schedule-flush; it is isolated as `{ handled: false, error }` in
+//   the results, appended to `errors[]`, counted in `stats.errorCount`, and
+//   later writes still flush (a public-contract change from the pre-hardening
+//   throw-across-flush behavior).
 // - Plain text / empty-string innerHTML writes short-circuit before skeleton lookup,
 //   HTML parsing and reconcile (05 §8.2): `emptyClear` is strictly `=== ''` (whitespace
 //   such as `'   '` stays a Text node, matching Chrome), `textOnly` is a string with
@@ -39,13 +44,27 @@ const VIRTUAL_TREE_STATE = new WeakMap();
 let virtualIdCounter = 1;
 const ROOT_FALLBACK_KEY = {};
 
+function toBridgeString(value, label) {
+  if (typeof value === 'symbol') {
+    throw new TypeError(`DOMString conversion: ${label} must not be a Symbol`);
+  }
+  try {
+    return String(value);
+  } catch (e) {
+    throw new TypeError(`DOMString conversion: ${label} must not throw on string conversion${e && e.message ? `: ${e.message}` : ''}`, { cause: e });
+  }
+}
+
 function lenPrefix(value) {
-  const s = String(value);
+  const s = toBridgeString(value, 'key component');
   return s.length + ':' + s + '|';
 }
 
 export function encodeBridgeKey(skeletonFingerprint, targetTag, contextFingerprint, mode = 0) {
-  return lenPrefix(skeletonFingerprint) + lenPrefix(targetTag) + lenPrefix(contextFingerprint) + 'm' + mode;
+  const modeStr = typeof mode === 'symbol'
+    ? (() => { throw new TypeError('DOMString conversion: mode must not be a Symbol'); })()
+    : toBridgeString(mode, 'mode');
+  return lenPrefix(skeletonFingerprint) + lenPrefix(targetTag) + lenPrefix(contextFingerprint) + 'm' + modeStr;
 }
 
 // Collision-free canonical skeleton string for template literal parts:
@@ -54,70 +73,118 @@ export function skeletonFromParts(strings) {
   if (!Array.isArray(strings)) throw new TypeError('skeletonFromParts: strings must be an array');
   let out = 'S';
   for (let i = 0; i < strings.length; i += 1) {
-    out += 'T' + lenPrefix(strings[i]);
+    const part = strings[i];
+    let partStr;
+    if (typeof part === 'symbol') {
+      throw new TypeError('DOMString conversion: skeleton part must not be a Symbol');
+    }
+    try {
+      partStr = String(part);
+    } catch (e) {
+      throw new TypeError(`DOMString conversion: skeleton part must not throw on string conversion${e && e.message ? `: ${e.message}` : ''}`, { cause: e });
+    }
+    out += 'T' + partStr.length + ':' + partStr + '|';
     if (i < strings.length - 1) out += 'P' + i + '|';
   }
   return out;
 }
 
+function safeReadProp(obj, prop) {
+  try {
+    return obj != null ? obj[prop] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isTemplateStringsArray(value) {
-  return Array.isArray(value) && (value.raw !== undefined || value.every((x) => typeof x === 'string'));
+  return Array.isArray(value) && (safeReadProp(value, 'raw') !== undefined || value.every((x) => typeof x === 'string'));
+}
+
+function normalizeCallOptions(callOptions) {
+  if (callOptions == null || (typeof callOptions !== 'object' && typeof callOptions !== 'function')) return {};
+  const out = {};
+  let keys = [];
+  try { keys = Object.keys(callOptions); } catch { return out; }
+  for (const k of keys) {
+    try { out[k] = callOptions[k]; } catch { /* hostile getter reads as absent */ }
+  }
+  return out;
+}
+
+function stringValueOfInput(input) {
+  if (typeof input === 'symbol') {
+    throw new TypeError('DOMString conversion: innerHTML value must not be a Symbol');
+  }
+  if (input == null) return '';
+  try {
+    return String(input);
+  } catch (e) {
+    throw new TypeError(`DOMString conversion: innerHTML value must not throw on string conversion${e && e.message ? `: ${e.message}` : ''}`, { cause: e });
+  }
 }
 
 export function describeInnerHTMLInput(input, slotDataArg, callOptions = {}) {
   if (typeof input === 'symbol') {
     throw new TypeError('DOMString conversion: innerHTML value must not be a Symbol');
   }
+  const opts = normalizeCallOptions(callOptions);
   if (input !== null && typeof input === 'object' && !isTemplateStringsArray(input)) {
-    if (Array.isArray(input.strings)) {
-      const values = input.values || input.slotValues || slotDataArg || [];
+    const stringsField = safeReadProp(input, 'strings');
+    if (Array.isArray(stringsField)) {
+      const values = safeReadProp(input, 'values') || safeReadProp(input, 'slotValues') || slotDataArg || [];
+      const ownSkeleton = safeReadProp(input, 'skeleton');
+      const ownSlotData = safeReadProp(input, 'slotData');
       return {
-        skeleton: input.skeleton !== undefined ? input.skeleton : skeletonFromParts(input.strings),
-        slotData: input.slotData !== undefined ? input.slotData : values,
+        skeleton: ownSkeleton !== undefined ? ownSkeleton : skeletonFromParts(stringsField),
+        slotData: ownSlotData !== undefined ? ownSlotData : values,
         slotValues: values,
-        mode: callOptions.mode ?? input.mode ?? 0,
+        mode: opts.mode ?? safeReadProp(input, 'mode') ?? 0,
       };
     }
-    const skeleton = input.skeleton !== undefined ? input.skeleton
-      : (input.skeletonKey !== undefined ? input.skeletonKey
-        : (input.skeletonFingerprint !== undefined ? input.skeletonFingerprint : undefined));
+    const skeleton = safeReadProp(input, 'skeleton') !== undefined ? safeReadProp(input, 'skeleton')
+      : (safeReadProp(input, 'skeletonKey') !== undefined ? safeReadProp(input, 'skeletonKey')
+        : (safeReadProp(input, 'skeletonFingerprint') !== undefined ? safeReadProp(input, 'skeletonFingerprint') : undefined));
     if (skeleton !== undefined) {
-      const slotData = input.slotData !== undefined ? input.slotData
-        : (input.slots !== undefined ? input.slots
-          : (input.slotValues !== undefined ? input.slotValues : slotDataArg));
+      const ownSlotData = safeReadProp(input, 'slotData');
+      const ownSlots = safeReadProp(input, 'slots');
+      const ownSlotValues = safeReadProp(input, 'slotValues');
+      const slotData = ownSlotData !== undefined ? ownSlotData
+        : (ownSlots !== undefined ? ownSlots
+          : (ownSlotValues !== undefined ? ownSlotValues : slotDataArg));
       return {
         skeleton,
-        explicitFingerprint: input.skeletonFingerprint,
+        explicitFingerprint: safeReadProp(input, 'skeletonFingerprint'),
         slotData,
-        slotValues: input.slotValues || (Array.isArray(slotData) ? slotData : undefined),
-        slotSpecs: input.slotSpecs || input.slotsSpec,
-        mode: callOptions.mode ?? input.mode ?? 0,
-        preEscaped: input.preEscaped === true,
+        slotValues: ownSlotValues || (Array.isArray(slotData) ? slotData : undefined),
+        slotSpecs: safeReadProp(input, 'slotSpecs') || safeReadProp(input, 'slotsSpec'),
+        mode: opts.mode ?? safeReadProp(input, 'mode') ?? 0,
+        preEscaped: safeReadProp(input, 'preEscaped') === true,
       };
     }
   }
 
-  if (isTemplateStringsArray(input) && (input.raw !== undefined || (slotDataArg !== undefined && Array.isArray(slotDataArg)))) {
+  if (isTemplateStringsArray(input) && (safeReadProp(input, 'raw') !== undefined || (slotDataArg !== undefined && Array.isArray(slotDataArg)))) {
     const strings = input;
     return {
       skeleton: skeletonFromParts(strings),
       slotData: slotDataArg || [],
       slotValues: slotDataArg || [],
-      mode: callOptions.mode ?? 0,
+      mode: opts.mode ?? 0,
     };
   }
 
-  if (input !== null && typeof input === 'object' && Array.isArray(input.slots) && typeof input.skeleton === 'string') {
-    return { skeleton: input.skeleton, slotData: input.slots, slotValues: input.slots, mode: callOptions.mode ?? 0 };
+  if (input !== null && typeof input === 'object' && Array.isArray(safeReadProp(input, 'slots')) && typeof safeReadProp(input, 'skeleton') === 'string') {
+    return { skeleton: safeReadProp(input, 'skeleton'), slotData: safeReadProp(input, 'slots'), slotValues: safeReadProp(input, 'slots'), mode: opts.mode ?? 0 };
   }
 
-  const stringValue = String(input == null ? '' : input);
-  const fast = classifyPlainStringFastPath(input, stringValue, callOptions);
+  const stringValue = stringValueOfInput(input);
+  const fast = classifyPlainStringFastPath(input, stringValue, opts);
   const base = {
     skeleton: stringValue,
-    slotData: slotDataArg !== undefined ? slotDataArg : (callOptions.slotData !== undefined ? callOptions.slotData : {}),
-    slotValues: callOptions.slotValues,
-    mode: callOptions.mode ?? 0,
+    slotData: slotDataArg !== undefined ? slotDataArg : (opts.slotData !== undefined ? opts.slotData : {}),
+    slotValues: opts.slotValues,
+    mode: opts.mode ?? 0,
     pureStaticString: true,
     kind: fast.kind,
     handled: fast.handled,
@@ -133,7 +200,7 @@ function classifyPlainStringFastPath(input, stringValue, callOptions = {}) {
   if (typeof input !== 'string') {
     return { kind: 'markup', handled: false, text: stringValue, reason: 'non-string-input' };
   }
-  const mode = normalizeMode(callOptions.mode);
+  const mode = normalizeMode(safeReadProp(callOptions, 'mode'));
   if (mode !== 0) return { kind: 'markup', handled: false, text: stringValue, reason: 'non-innerHTML-mode' };
   if (stringValue === '') {
     return { kind: 'emptyClear', handled: true, text: '', reason: null };
@@ -141,61 +208,96 @@ function classifyPlainStringFastPath(input, stringValue, callOptions = {}) {
   if (stringValue.indexOf('<') !== -1) {
     return { kind: 'markup', handled: false, text: stringValue, reason: 'contains-lt' };
   }
-  if (callOptions.trustedPlainText !== true && stringValue.indexOf('&') !== -1) {
+  if (safeReadProp(callOptions, 'trustedPlainText') !== true && stringValue.indexOf('&') !== -1) {
     return { kind: 'markup', handled: false, text: stringValue, reason: 'contains-amp' };
   }
   const text = stringValue.indexOf('\r') !== -1 ? stringValue.replace(/\r\n?/g, '\n') : stringValue;
   return { kind: 'textOnly', handled: true, text, reason: null };
 }
 
+function safeStringify(value, fallback = '') {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value === 'symbol') return fallback;
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+}
+
 function skeletonFingerprintOf(desc, options) {
-  if (desc.explicitFingerprint !== undefined) return String(desc.explicitFingerprint);
-  if (typeof options.fingerprintOf === 'function') return String(options.fingerprintOf(desc.skeleton));
+  if (desc && desc.explicitFingerprint !== undefined) return safeStringify(desc.explicitFingerprint, '');
+  let fingerprintOf;
+  try { fingerprintOf = options && options.fingerprintOf; } catch { fingerprintOf = undefined; }
+  if (typeof fingerprintOf === 'function') {
+    try {
+      return safeStringify(fingerprintOf(desc ? desc.skeleton : undefined), '');
+    } catch {
+      return safeStringify(desc ? desc.skeleton : undefined, '');
+    }
+  }
   // Default key is the exact canonical skeleton string — zero hash-collision risk (05 §4.2).
-  return String(desc.skeleton);
+  return safeStringify(desc ? desc.skeleton : undefined, '');
 }
 
 function contextFingerprintOfTarget(contextFingerprintOf, target, callOptions) {
   if (typeof contextFingerprintOf === 'function') {
-    const v = contextFingerprintOf(target, callOptions);
-    return v === undefined || v === null ? '0' : v;
+    let v;
+    try {
+      v = contextFingerprintOf(target, callOptions);
+    } catch {
+      return '0';
+    }
+    if (v === undefined || v === null) return '0';
+    return safeStringify(v, '0') || '0';
   }
   return '0';
 }
 
 function targetTagOf(element, callOptions) {
-  if (callOptions.targetTag !== undefined) return String(callOptions.targetTag).toUpperCase();
-  const tag = element && element.tagName !== undefined ? String(element.tagName).toUpperCase() : '';
-  return tag;
+  const opts = callOptions && typeof callOptions === 'object' ? callOptions : {};
+  let explicit;
+  try { explicit = opts.targetTag; } catch { explicit = undefined; }
+  if (explicit !== undefined) return safeStringify(explicit, '').toUpperCase();
+  let tagName;
+  try { tagName = element && element.tagName !== undefined ? element.tagName : ''; } catch { tagName = ''; }
+  return safeStringify(tagName, '').toUpperCase();
 }
 
 function normalizeMode(mode) {
   if (mode === undefined || mode === null) return 0;
   if (typeof mode === 'number') return mode;
   const map = { innerHTML: 0, beforebegin: 1, afterbegin: 2, beforeend: 3, afterend: 4 };
-  return map[String(mode)] !== undefined ? map[String(mode)] : String(mode);
+  const s = safeStringify(mode, '');
+  return map[s] !== undefined ? map[s] : s;
 }
 
 function registryLookup(registry, keyMeta) {
   const { skeletonFingerprint, skeleton, targetTag, contextFingerprint, mode, element } = keyMeta;
   if (!registry) return null;
 
-  if (typeof registry.lookup === 'function') {
-    const r = registry.lookup({
-      skeletonFingerprint,
-      skeleton,
-      tagName: targetTag,
-      targetTag,
-      contextFingerprint,
-      contextKey: contextFingerprint,
-      mode,
-      element,
-    });
-    if (r) return r;
+  const lookupFn = safeReadProp(registry, 'lookup');
+  if (typeof lookupFn === 'function') {
+    try {
+      const r = lookupFn.call(registry, {
+        skeletonFingerprint,
+        skeleton,
+        tagName: targetTag,
+        targetTag,
+        contextFingerprint,
+        contextKey: contextFingerprint,
+        mode,
+        element,
+      });
+      if (r) return r;
+    } catch { /* hostile registry lookup degrades to container probes below */ }
   }
-  if (typeof registry.getTemplate === 'function') {
-    const r = registry.getTemplate(skeletonFingerprint, targetTag, contextFingerprint);
-    if (r) return r;
+  const getTemplateFn = safeReadProp(registry, 'getTemplate');
+  if (typeof getTemplateFn === 'function') {
+    try {
+      const r = getTemplateFn.call(registry, skeletonFingerprint, targetTag, contextFingerprint);
+      if (r) return r;
+    } catch { /* hostile registry lookup degrades to container probes below */ }
   }
 
   const innerKey = encodeBridgeKey(skeletonFingerprint, targetTag, contextFingerprint, normalizeMode(mode));
@@ -328,15 +430,18 @@ function currentChildrenOf(element) {
 }
 
 function directSetText(target, value) {
-  const s = value == null ? '' : String(value);
+  // Safe string conversion: a throwing toString writes '' instead of
+  // propagating out of the op loop (P2-1a).
+  const s = value == null ? '' : safeStringify(value, '');
   if (target.nodeType === 3 || target.tagName === '#TEXT') {
-    if (target._text !== s) target._text = s;
+    // Guarded write: a throwing _text setter must not abort later ops (P2-1b).
+    try { if (target._text !== s) target._text = s; } catch { /* hostile setter contained */ }
   } else {
     for (const c of (target._children || []).slice()) {
       unlinkChildDirect(c);
     }
-    if (target._children) target._children.length = 0;
-    target._text = s;
+    try { if (target._children) target._children.length = 0; } catch { /* hostile children array */ }
+    try { target._text = s; } catch { /* hostile setter contained */ }
   }
 }
 
@@ -1037,22 +1142,36 @@ function updateVirtualStateAfterApply(element, reconcileMeta, roundIdToReal, rea
 // Default op applier for adapters that do not provide applyOps/applyOp.
 // NEVER calls appendChild, innerHTML, className or style setters.
 export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResult = {}) {
-  const current = currentChildrenOf(element);
+  const safeAdapter = adapter && (typeof adapter === 'object' || typeof adapter === 'function') ? adapter : {};
+  const safeReconcileResult = reconcileResult && (typeof reconcileResult === 'object' || typeof reconcileResult === 'function') ? reconcileResult : {};
+  const opsList = Array.isArray(ops) ? ops.slice() : [];
+  let current = [];
+  try { current = currentChildrenOf(element); } catch { current = []; }
   const nodeMap = new Map();
   const indexLiveTree = (node) => {
     if (!node || typeof node !== 'object') return;
-    if (node.id !== undefined) nodeMap.set(node.id, node);
+    try {
+      const id = node.id;
+      if (id !== undefined) nodeMap.set(id, node);
+    } catch { /* hostile id getter */ }
     nodeMap.set(node, node);
-    if (Array.isArray(node._children)) for (const c of node._children) indexLiveTree(c);
+    let kids;
+    try { kids = node._children; } catch { kids = undefined; }
+    if (Array.isArray(kids)) for (const c of kids) indexLiveTree(c);
   };
   for (const n of current) indexLiveTree(n);
-  if (reconcileResult && reconcileResult.tree) {
+  let planTree;
+  try { planTree = safeReconcileResult.tree; } catch { planTree = undefined; }
+  if (planTree) {
     const walkPlan = (v) => {
       if (!v || typeof v !== 'object') return;
-      if (v.domRef && v.id !== undefined) nodeMap.set(v.id, resolveLiveNode(v.domRef, nodeMap) || v.domRef);
-      if (Array.isArray(v.children)) for (const c of v.children) walkPlan(c);
+      let domRef; let vid; let vchildren;
+      try { domRef = v.domRef; vid = v.id; } catch { return; }
+      if (domRef && vid !== undefined) nodeMap.set(vid, resolveLiveNode(domRef, nodeMap) || domRef);
+      try { vchildren = v.children; } catch { return; }
+      if (Array.isArray(vchildren)) for (const c of vchildren) walkPlan(c);
     };
-    walkPlan(reconcileResult.tree);
+    walkPlan(planTree);
   }
 
   let textChanged = false;
@@ -1066,10 +1185,15 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
   const styleChangedNodes = new Set();
   const styleChangedScopes = new Map();
   const styleRecordedNatively = new Set();
-  const vgDefault = adapter.valueGuardContext || {};
+  let vgDefault = {};
+  try {
+    const vgCtx = safeAdapter.valueGuardContext;
+    if (vgCtx && (typeof vgCtx === 'object' || typeof vgCtx === 'function')) vgDefault = vgCtx;
+  } catch { vgDefault = {}; }
   const recordTextTarget = (target) => {
     if (!target) return;
-    const p = target.nodeType === 3 ? (target.parentElement || element) : target;
+    let p;
+    try { p = target.nodeType === 3 ? (target.parentElement || element) : target; } catch { p = target; }
     if (p) textChangedParents.add(p);
   };
   const recordRemoved = (node, oldParent) => {
@@ -1078,45 +1202,68 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
     removedNodes.push({ node, oldParent: oldParent || null });
   };
 
-  const findParentFor = (op, fallback) => resolveLiveNode(op.parent, nodeMap) || op.parentNode || fallback || element;
+  const findParentFor = (op, fallback) => {
+    try {
+      return resolveLiveNode(safeReadProp(op, 'parent'), nodeMap) || safeReadProp(op, 'parentNode') || fallback || element;
+    } catch {
+      return fallback || element;
+    }
+  };
 
-  for (const rawOp of ops) {
-    if (!rawOp) continue;
-    const type = rawOp.op || rawOp.type || rawOp.kind;
+  for (const rawOp of opsList) {
+    let type;
+    try {
+      if (!rawOp || (typeof rawOp !== 'object' && typeof rawOp !== 'function')) continue;
+      type = safeReadProp(rawOp, 'op') || safeReadProp(rawOp, 'type') || safeReadProp(rawOp, 'kind');
+    } catch {
+      continue;
+    }
     if (type === 'reuse' || type === 'noop') continue;
 
     if (type === 'updateText' || type === 'text' || type === 'setText') {
-      const target = resolveLiveNode(rawOp.node || rawOp.target || rawOp.nodeId, nodeMap);
+      let target;
+      try { target = resolveLiveNode(safeReadProp(rawOp, 'node') || safeReadProp(rawOp, 'target') || safeReadProp(rawOp, 'nodeId'), nodeMap); } catch { target = null; }
       if (target) {
-        const val = rawOp.text !== undefined ? rawOp.text : rawOp.value;
-        if (target._text !== String(val == null ? '' : val)) {
+        let val;
+        try { val = safeReadProp(rawOp, 'text') !== undefined ? safeReadProp(rawOp, 'text') : safeReadProp(rawOp, 'value'); } catch { val = undefined; }
+        let curText;
+        try { curText = target._text; } catch { curText = undefined; }
+        let nextTextStr;
+        try { nextTextStr = String(val == null ? '' : val); } catch { nextTextStr = ''; }
+        if (curText !== nextTextStr) {
           directSetText(target, val);
           textChanged = true;
           recordTextTarget(target);
-          if (typeof adapter.markNodeTextDirty === 'function') adapter.markNodeTextDirty(target);
+          try {
+            const hook = safeAdapter.markNodeTextDirty;
+            if (typeof hook === 'function') hook.call(safeAdapter, target);
+          } catch { /* hostile adapter hook must not veto the landed text write */ }
         }
       }
       continue;
     }
 
     if (type === 'updateAttr' || type === 'attr' || type === 'setAttribute' || type === 'removeAttribute') {
-      const target = resolveLiveNode(rawOp.node || rawOp.target || rawOp.nodeId, nodeMap);
+      let target;
+      try { target = resolveLiveNode(safeReadProp(rawOp, 'node') || safeReadProp(rawOp, 'target') || safeReadProp(rawOp, 'nodeId'), nodeMap); } catch { target = null; }
       if (!target) continue;
-      const name = rawOp.name || rawOp.attribute;
-      const removing = rawOp.removed === true || type === 'removeAttribute';
+      const name = safeReadProp(rawOp, 'name') || safeReadProp(rawOp, 'attribute');
+      const removing = safeReadProp(rawOp, 'removed') === true || type === 'removeAttribute';
       let res;
-      if (removing || (rawOp.removed && rawOp.value === null)) {
+      if (removing || (safeReadProp(rawOp, 'removed') && safeReadProp(rawOp, 'value') === null)) {
         res = removeAttributeGuarded(target, name, vgDefault);
       } else {
-        const value = rawOp.value !== undefined ? rawOp.value : rawOp.newValue;
-        if (name === 'src' && String(target.tagName || '').toUpperCase() === 'IMG' && adapter.guardImgSrc !== false) {
+        const value = safeReadProp(rawOp, 'value') !== undefined ? safeReadProp(rawOp, 'value') : safeReadProp(rawOp, 'newValue');
+        let guardImgSrc = true;
+        try { guardImgSrc = safeAdapter.guardImgSrc !== false; } catch { guardImgSrc = true; }
+        if (name === 'src' && safeStringify(target.tagName, '').toUpperCase() === 'IMG' && guardImgSrc) {
           res = setSrcGuarded(target, value, vgDefault);
         } else {
           res = setAttributeGuarded(target, name, value, vgDefault);
         }
       }
       if (res && res.changed) {
-        if (typeof target.invalidateComputed === 'function' && !res.nativeRecordsPushed) target.invalidateComputed();
+        try { if (typeof target.invalidateComputed === 'function' && !res.nativeRecordsPushed) target.invalidateComputed(); } catch { /* hostile invalidate hook */ }
         styleChanged = true;
         styleChangedNodes.add(target);
         const dirtyLevel = res.dirty && res.dirty !== 'none' ? res.dirty : 'paint';
@@ -1131,9 +1278,11 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
     }
 
     if (type === 'updateClass' || type === 'class') {
-      const target = resolveLiveNode(rawOp.node || rawOp.target || rawOp.nodeId, nodeMap);
+      let target;
+      try { target = resolveLiveNode(safeReadProp(rawOp, 'node') || safeReadProp(rawOp, 'target') || safeReadProp(rawOp, 'nodeId'), nodeMap); } catch { target = null; }
       if (!target) continue;
-      const clsVal = Array.isArray(rawOp.classes) ? rawOp.classes.join(' ') : (rawOp.value !== undefined ? rawOp.value : '');
+      const classesField = safeReadProp(rawOp, 'classes');
+      const clsVal = Array.isArray(classesField) ? classesField.map((c) => safeStringify(c, '')).join(' ') : (safeReadProp(rawOp, 'value') !== undefined ? safeReadProp(rawOp, 'value') : '');
       const res = setAttributeGuarded(target, 'class', clsVal, vgDefault);
       if (res && res.changed) {
         styleChanged = true;
@@ -1145,7 +1294,8 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
     }
 
     if (type === 'updateStyle' || type === 'style') {
-      const target = resolveLiveNode(rawOp.node || rawOp.target || rawOp.nodeId, nodeMap);
+      let target;
+      try { target = resolveLiveNode(safeReadProp(rawOp, 'node') || safeReadProp(rawOp, 'target') || safeReadProp(rawOp, 'nodeId'), nodeMap); } catch { target = null; }
       if (!target) continue;
       const applied = applyStyleChangeToNode(target, rawOp, vgDefault);
       if (applied && applied.changed) {
@@ -1159,12 +1309,23 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
 
     if (type === 'insertBefore' || type === 'insert' || type === 'appendChild' || type === 'append') {
       const parentNode = findParentFor(rawOp, element);
-      let child = resolveLiveNode(rawOp.domNode || (rawOp.node && rawOp.node.tagName ? rawOp.node : null), nodeMap);
-      if (!child && rawOp.node) child = rawOp.node;
+      const opNode = safeReadProp(rawOp, 'node');
+      let child;
+      try {
+        let tagNameOk = false;
+        try { tagNameOk = !!(opNode && opNode.tagName); } catch { tagNameOk = false; }
+        child = resolveLiveNode(safeReadProp(rawOp, 'domNode') || (tagNameOk ? opNode : null), nodeMap);
+      } catch { child = null; }
+      if (!child && opNode) child = opNode;
       if (!child) continue;
-      const beforeRef = rawOp.before !== undefined ? rawOp.before : (rawOp.reference !== undefined ? rawOp.reference : null);
-      const beforeNode = beforeRef ? resolveLiveNode(beforeRef, nodeMap) : null;
-      if (child.parentElement === parentNode) {
+      const beforeField = safeReadProp(rawOp, 'before');
+      const referenceField = safeReadProp(rawOp, 'reference');
+      const beforeRef = beforeField !== undefined ? beforeField : (referenceField !== undefined ? referenceField : null);
+      let beforeNode = null;
+      try { beforeNode = beforeRef ? resolveLiveNode(beforeRef, nodeMap) : null; } catch { beforeNode = null; }
+      let childParent;
+      try { childParent = child.parentElement; } catch { childParent = undefined; }
+      if (childParent === parentNode) {
         // Pure reorder within same parent: move in array in place, never re-append.
         const idx = parentNode._children.indexOf(child);
         if (idx !== -1) parentNode._children.splice(idx, 1);
@@ -1173,40 +1334,46 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
         else parentNode._children.splice(at, 0, child);
         structureParents.add(parentNode);
       } else {
-        if (child.parentElement) recordRemoved(child, child.parentElement);
+        if (childParent) recordRemoved(child, childParent);
         unlinkChildDirect(child);
         const at = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
         if (at === -1) linkChildDirect(parentNode, child);
         else linkChildDirect(parentNode, child, at);
         structureParents.add(parentNode);
       }
-      if (child.id !== undefined) nodeMap.set(child.id, child);
+      try { if (child.id !== undefined) nodeMap.set(child.id, child); } catch { /* hostile id getter */ }
       structureChanged = true;
       continue;
     }
 
     if (type === 'moveBefore' || type === 'move') {
       const parentNode = findParentFor(rawOp, element);
-      const child = resolveLiveNode(rawOp.node || rawOp.nodeId, nodeMap);
-      if (!child || !parentNode._children) continue;
+      let child;
+      try { child = resolveLiveNode(safeReadProp(rawOp, 'node') || safeReadProp(rawOp, 'nodeId'), nodeMap); } catch { child = null; }
+      if (!child || !parentNode || !Array.isArray(parentNode._children)) continue;
       const oldIdx = parentNode._children.indexOf(child);
       if (oldIdx !== -1) parentNode._children.splice(oldIdx, 1);
-      const beforeRef = rawOp.before !== undefined ? rawOp.before : null;
-      const beforeNode = beforeRef ? resolveLiveNode(beforeRef, nodeMap) : null;
+      const beforeRef = safeReadProp(rawOp, 'before') !== undefined ? safeReadProp(rawOp, 'before') : null;
+      let beforeNode = null;
+      try { beforeNode = beforeRef ? resolveLiveNode(beforeRef, nodeMap) : null; } catch { beforeNode = null; }
       const at = beforeNode ? parentNode._children.indexOf(beforeNode) : -1;
       if (at === -1) parentNode._children.push(child);
       else parentNode._children.splice(at, 0, child);
-      child.parentElement = parentNode;
-      child.parentNode = parentNode;
+      try { child.parentElement = parentNode; } catch { /* getter-only */ }
+      try { child.parentNode = parentNode; } catch { /* getter-only */ }
       structureChanged = true;
       structureParents.add(parentNode);
       continue;
     }
 
     if (type === 'remove') {
-      const child = resolveLiveNode(rawOp.node || rawOp.nodeId, nodeMap) || rawOp.node;
+      let child;
+      try {
+        child = resolveLiveNode(safeReadProp(rawOp, 'node') || safeReadProp(rawOp, 'nodeId'), nodeMap) || safeReadProp(rawOp, 'node');
+      } catch { child = null; }
       if (child) {
-        const oldP = child.parentElement || null;
+        let oldP = null;
+        try { oldP = child.parentElement || null; } catch { oldP = null; }
         recordRemoved(child, oldP);
         unlinkChildDirect(child);
         structureChanged = true;
@@ -1217,8 +1384,15 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
 
     if (type === 'replaceNode' || type === 'replace') {
       const parentNode = findParentFor(rawOp, element);
-      const oldChild = resolveLiveNode(rawOp.oldNode || rawOp.oldNodeId, nodeMap);
-      const newChild = resolveLiveNode(rawOp.domNode || (rawOp.node && rawOp.node.tagName ? rawOp.node : null), nodeMap) || rawOp.node;
+      let oldChild = null;
+      let newChild = null;
+      try {
+        oldChild = resolveLiveNode(safeReadProp(rawOp, 'oldNode') || safeReadProp(rawOp, 'oldNodeId'), nodeMap);
+        const opNode = safeReadProp(rawOp, 'node');
+        let tagNameOk = false;
+        try { tagNameOk = !!(opNode && opNode.tagName); } catch { tagNameOk = false; }
+        newChild = resolveLiveNode(safeReadProp(rawOp, 'domNode') || (tagNameOk ? opNode : null), nodeMap) || opNode;
+      } catch { oldChild = null; newChild = null; }
       if (parentNode && oldChild && newChild && Array.isArray(parentNode._children)) {
         const idx = parentNode._children.indexOf(oldChild);
         if (idx !== -1) {
@@ -1233,19 +1407,22 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
     }
 
     if (type === 'fullReplace' || type === 'replaceChildren') {
-      if (rawOp.reason && !rawOp.children && !rawOp.nodes) {
+      if (safeReadProp(rawOp, 'reason') && !safeReadProp(rawOp, 'children') && !safeReadProp(rawOp, 'nodes')) {
         // Planner asked for host fallback instead of producing ops.
-        return { applied: false, needsFallback: true, reason: rawOp.reason };
+        return { applied: false, needsFallback: true, reason: safeReadProp(rawOp, 'reason') };
       }
-      const newList = rawOp.children || rawOp.nodes || [];
-      for (const c of currentChildrenOf(element).slice()) {
+      const newListField = safeReadProp(rawOp, 'children') || safeReadProp(rawOp, 'nodes') || [];
+      const newList = Array.isArray(newListField) ? newListField : [];
+      for (const c of (Array.isArray(currentChildrenOf(element)) ? currentChildrenOf(element).slice() : [])) {
         if (c && c._pseudo) continue;
         recordRemoved(c, element);
         unlinkChildDirect(c);
       }
       structureParents.add(element);
       for (const item of newList) {
-        const child = resolveLiveNode(item.domRef || item, nodeMap) || item.node;
+        if (!item || typeof item !== 'object') continue;
+        let child = null;
+        try { child = resolveLiveNode(safeReadProp(item, 'domRef') || item, nodeMap) || safeReadProp(item, 'node'); } catch { child = null; }
         if (child) linkChildDirect(element, child);
       }
       structureChanged = true;
@@ -1253,7 +1430,10 @@ export function applyBridgeOpsDefault(element, ops, adapter = {}, reconcileResul
     }
 
     // Unknown op kinds are forwarded via adapter hook if one exists; otherwise ignored safely.
-    if (typeof adapter.onUnknownOp === 'function') adapter.onUnknownOp(rawOp, element);
+    try {
+      const hook = safeAdapter.onUnknownOp;
+      if (typeof hook === 'function') hook.call(safeAdapter, rawOp, element);
+    } catch { /* hostile adapter hook must not abort later ops */ }
   }
 
   return {
@@ -1289,59 +1469,111 @@ function toKebabProp(prop) {
 // Apply updateStyle to a real node, preferring native style.setProperty/removeProperty
 // when available (native setter invalidates _computed and pushes exact style records).
 function applyStyleChangeToNode(target, rawOp, vgCtx) {
-  const canUseNativeStyle = target && typeof target.invalidateComputed === 'function'
-    && target.style && typeof target.style.setProperty === 'function'
-    && !(vgCtx && vgCtx.useNativeDomMethods === false);
-
-  const values = (target.style && target.style._values) || null;
+  if (!target || typeof target !== 'object') return { changed: false, nativeRecorded: false, scopeInfo: { scope: 'subtree', property: 'style', dirty: 'style' } };
+  const op = rawOp && (typeof rawOp === 'object' || typeof rawOp === 'function') ? rawOp : {};
+  let canUseNativeStyle = false;
+  let targetStyle;
+  let styleValues = null;
+  try {
+    targetStyle = target.style;
+    canUseNativeStyle = typeof target.invalidateComputed === 'function'
+      && targetStyle && typeof targetStyle.setProperty === 'function'
+      && !(vgCtx && safeReadProp(vgCtx, 'useNativeDomMethods') === false);
+    if (targetStyle) {
+      const rawValues = targetStyle._values;
+      if (rawValues && typeof rawValues === 'object') styleValues = rawValues;
+    }
+  } catch {
+    canUseNativeStyle = false;
+    targetStyle = undefined;
+    styleValues = null;
+  }
+  const values = styleValues;
   let nativeRecorded = false;
   let anyChanged = false;
   const touchedKeys = [];
 
   const desired = new Map(); // camel/normalized key -> next value or null (remove)
-  if (Array.isArray(rawOp.changes)) {
-    for (const ch of rawOp.changes || []) {
-      if (!ch || !ch.name) continue;
-      const k = String(ch.name).startsWith('--') ? String(ch.name) : kebabToCamelLocal(String(ch.name));
-      desired.set(k, ch.removed ? null : ch.value);
+  const changesField = safeReadProp(op, 'changes');
+  if (Array.isArray(changesField)) {
+    for (const ch of changesField) {
+      if (!ch || (typeof ch !== 'object' && typeof ch !== 'function')) continue;
+      const chName = safeReadProp(ch, 'name');
+      if (!chName) continue;
+      const nameStr = safeStringify(chName, null);
+      if (nameStr === null) continue;
+      const k = nameStr.startsWith('--') ? nameStr : kebabToCamelLocal(nameStr);
+      desired.set(k, safeReadProp(ch, 'removed') ? null : safeReadProp(ch, 'value'));
     }
-  } else if (rawOp.style && typeof rawOp.style === 'object') {
+  } else if (safeReadProp(op, 'style') && typeof safeReadProp(op, 'style') === 'object') {
+    const styleObj = safeReadProp(op, 'style');
     const nextMap = new Map();
-    for (const k of Object.keys(rawOp.style)) {
+    let styleKeys = [];
+    try { styleKeys = Object.keys(styleObj); } catch { styleKeys = []; }
+    for (const k of styleKeys) {
       const nk = k.startsWith('--') ? k : kebabToCamelLocal(k);
-      nextMap.set(nk, rawOp.style[k]);
+      nextMap.set(nk, safeReadProp(styleObj, k));
     }
-    if (values) for (const k of Object.keys(values)) if (!nextMap.has(k)) desired.set(k, null);
+    if (values) {
+      let valueKeys = [];
+      try { valueKeys = Object.keys(values); } catch { valueKeys = []; }
+      for (const k of valueKeys) if (!nextMap.has(k)) desired.set(k, null);
+    }
     for (const [k, v] of nextMap) desired.set(k, v);
-  } else if (rawOp.name !== undefined) {
-    desired.set(String(rawOp.name).startsWith('--') ? String(rawOp.name) : kebabToCamelLocal(String(rawOp.name)), rawOp.value);
+  } else if (safeReadProp(op, 'name') !== undefined) {
+    const nameStr = safeStringify(safeReadProp(op, 'name'), null);
+    if (nameStr !== null) {
+      desired.set(nameStr.startsWith('--') ? nameStr : kebabToCamelLocal(nameStr), safeReadProp(op, 'value'));
+    }
   }
 
   for (const [k, val] of desired) {
-    const prev = values ? values[k] : (target.style ? target.style[k] : undefined);
-    const nextStr = val === null ? undefined : String(val);
-    if ((prev === undefined || prev === null ? undefined : String(prev)) === nextStr) continue;
+    let prev;
+    try { prev = values ? values[k] : (targetStyle ? targetStyle[k] : undefined); } catch { prev = undefined; }
+    const nextStr = val === null ? undefined : safeStringify(val, null);
+    const prevStr = (prev === undefined || prev === null) ? undefined : safeStringify(prev, null);
+    if (prevStr === nextStr) continue;
     anyChanged = true;
     touchedKeys.push({ key: k, cssName: toKebabProp(k), value: val, removed: val === null });
 
     if (canUseNativeStyle) {
-      if (val === null) target.style.removeProperty(toKebabProp(k));
-      else target.style.setProperty(toKebabProp(k), String(val));
-      nativeRecorded = true;
+      try {
+        if (val === null) targetStyle.removeProperty(toKebabProp(k));
+        else targetStyle.setProperty(toKebabProp(k), safeStringify(val, ''));
+        nativeRecorded = true;
+      } catch { /* hostile native style setter: fall back below via touched keys */ }
     }
   }
 
-  if (!canUseNativeStyle) {
-    if (!target.style || !target.style._values) target.style = { node: target, _values: Object.create(null) };
-    for (const item of touchedKeys) {
-      if (item.removed) delete target.style._values[item.key];
-      else target.style._values[item.key] = item.value;
+  if (!canUseNativeStyle || !nativeRecorded) {
+    let styleBag = values;
+    try {
+      if (!targetStyle || !targetStyle._values) {
+        target.style = { node: target, _values: Object.create(null) };
+        styleBag = target.style._values;
+      } else {
+        styleBag = targetStyle._values;
+      }
+    } catch {
+      styleBag = styleValues;
+    }
+    if (styleBag) {
+      for (const item of touchedKeys) {
+        try {
+          if (item.removed) delete styleBag[item.key];
+          else styleBag[item.key] = item.value;
+        } catch { /* frozen style bag */ }
+      }
     }
     if (anyChanged) {
-      if (typeof target.invalidateComputed === 'function') target.invalidateComputed();
-      else if (target._computed !== undefined) target._computed = null;
-      if (typeof target.markDirty === 'function') target.markDirty('layout');
-      else if (target.dirty) { target.dirty.layout = true; target.dirty.paint = true; }
+      try {
+        if (typeof target.invalidateComputed === 'function') target.invalidateComputed();
+        else if (target._computed !== undefined) target._computed = null;
+      } catch { /* hostile hook */ }
+      try {
+        if (typeof target.markDirty === 'function') target.markDirty('layout');
+        else if (target.dirty) { target.dirty.layout = true; target.dirty.paint = true; }
+      } catch { /* hostile hook */ }
     }
   }
 
@@ -1433,31 +1665,35 @@ function commitTextTargetsFor(textChangedParents, element, textChangedConfirmed)
 }
 
 export function commitReconcileOutcome(commitInfo) {
-  const {
-    element,
-    adapter = null,
-    structureChanged = false,
-    valueChanged = false,
-    previous = [],
-    afterChildren = [],
-    fullRebuild = false,
-    reason = null,
-    suppressCommitNotifications = false,
-    textChangedParents = null,
-    structureParents = null,
-    removedNodes = null,
-    textChangedFlag = false,
-    styleChangedFlag = false,
-    styleChangedNodes = null,
-    styleChangedScopes = null,
-    styleRecordedNatively = null,
-    ranUnderSuspend = false,
-  } = commitInfo || {};
+  const info = commitInfo && (typeof commitInfo === 'object' || typeof commitInfo === 'function') ? commitInfo : {};
+  // Safe reads (never destructure): a hostile getter on commitInfo itself
+  // reads as absent so the dirty mark still runs (P2-2).
+  const element = safeReadProp(info, 'element');
+  const adapter = safeReadProp(info, 'adapter') ?? null;
+  const structureChanged = safeReadProp(info, 'structureChanged') ?? false;
+  const valueChanged = safeReadProp(info, 'valueChanged') ?? false;
+  const previousRaw = safeReadProp(info, 'previous');
+  const previous = Array.isArray(previousRaw) ? previousRaw : [];
+  const afterChildrenRaw = safeReadProp(info, 'afterChildren');
+  const afterChildren = Array.isArray(afterChildrenRaw) ? afterChildrenRaw : [];
+  const fullRebuild = safeReadProp(info, 'fullRebuild') ?? false;
+  const reason = safeReadProp(info, 'reason') ?? null;
+  const suppressCommitNotifications = safeReadProp(info, 'suppressCommitNotifications') ?? false;
+  const textChangedParents = safeReadProp(info, 'textChangedParents') ?? null;
+  const structureParents = safeReadProp(info, 'structureParents') ?? null;
+  const removedNodes = safeReadProp(info, 'removedNodes') ?? null;
+  const textChangedFlag = safeReadProp(info, 'textChangedFlag') ?? false;
+  const styleChangedFlag = safeReadProp(info, 'styleChangedFlag') ?? false;
+  const styleChangedNodes = safeReadProp(info, 'styleChangedNodes') ?? null;
+  const styleChangedScopes = safeReadProp(info, 'styleChangedScopes') ?? null;
+  const styleRecordedNatively = safeReadProp(info, 'styleRecordedNatively') ?? null;
+  const ranUnderSuspend = safeReadProp(info, 'ranUnderSuspend') ?? false;
 
   const result = {
     structureRecordsSent: 0,
     textRecordsSent: 0,
     dirtyMarks: 0,
+    styleRecordsSent: 0,
     channel: 'none',
   };
 
@@ -1482,34 +1718,48 @@ export function commitReconcileOutcome(commitInfo) {
     return result; // noop: zero records, zero dirty marks
   }
 
-  const adapterObj = adapter || {};
-  const hasOfficialPush = typeof adapterObj.pushTreeMutation === 'function';
-  const hasRecordStructure = typeof adapterObj.recordStructure === 'function';
-  const hasTextHook = typeof adapterObj.recordTextOnly === 'function';
+  const adapterObj = adapter && (typeof adapter === 'object' || typeof adapter === 'function') ? adapter : {};
+  const readHook = (name) => {
+    try {
+      const fn = adapterObj[name];
+      return typeof fn === 'function' ? fn : null;
+    } catch {
+      return null;
+    }
+  };
+  const pushTreeMutation = readHook('pushTreeMutation');
+  const recordStructure = readHook('recordStructure');
+  const recordTextOnly = readHook('recordTextOnly');
+  const hasOfficialPush = pushTreeMutation !== null;
+  const hasRecordStructure = recordStructure !== null;
+  const hasTextHook = recordTextOnly !== null;
 
   const markDirtyOnce = () => {
-    if (typeof adapterObj.markParentDirty === 'function') {
-      adapterObj.markParentDirty(element);
-      result.dirtyMarks += 1;
-      return;
+    const markParentDirty = readHook('markParentDirty');
+    if (markParentDirty) {
+      try { markParentDirty.call(adapterObj, element); result.dirtyMarks += 1; return; } catch { /* fall through */ }
     }
-    if (typeof adapterObj.markDirtyAggregate === 'function') {
-      adapterObj.markDirtyAggregate(element, 'layout');
-      result.dirtyMarks += 1;
-      return;
+    const markDirtyAggregate = readHook('markDirtyAggregate');
+    if (markDirtyAggregate) {
+      try { markDirtyAggregate.call(adapterObj, element, 'layout'); result.dirtyMarks += 1; return; } catch { /* fall through */ }
     }
     // R5-③: walk parent chain via element.markDirtyAggregate('layout') whenever available
     // (real UINode tree.js:5198), regardless of whether adapter is null or an object without
     // markParentDirty (e.g. {} or recordStructure-only) — so root.dirty.layout becomes true
     // and LAYOUT_VERSION increments, preventing boot.js:1756 early-return.
-    if (typeof element.markDirtyAggregate === 'function') {
-      element.markDirtyAggregate('layout');
-      result.dirtyMarks += 1;
-      return;
-    }
-    if (!element.dirty) element.dirty = { layout: true, paint: true };
-    element.dirty.layout = true;
-    element.dirty.paint = true;
+    try {
+      if (element && typeof element.markDirtyAggregate === 'function') {
+        element.markDirtyAggregate('layout');
+        result.dirtyMarks += 1;
+        return;
+      }
+    } catch { /* fall through to dirty-bag mark */ }
+    try {
+      if (!element || typeof element !== 'object') { result.dirtyMarks += 1; return; }
+      if (!element.dirty) element.dirty = { layout: true, paint: true };
+      element.dirty.layout = true;
+      element.dirty.paint = true;
+    } catch { /* frozen element: honest best-effort below */ }
     result.dirtyMarks += 1;
   };
 
@@ -1535,12 +1785,14 @@ export function commitReconcileOutcome(commitInfo) {
       // containers that are still attached) -> rust-backend collects them into detachedRoots.
       for (const { node: removedNode, oldParent } of effectiveRemoved) {
         const parentTarget = oldParent || element;
-        adapterObj.pushTreeMutation('structure', parentTarget, {
-          parent: parentTarget,
-          child: removedNode,
-          op: 'remove',
-        });
-        result.structureRecordsSent += 1;
+        try {
+          pushTreeMutation.call(adapterObj, 'structure', parentTarget, {
+            parent: parentTarget,
+            child: removedNode,
+            op: 'remove',
+          });
+          result.structureRecordsSent += 1;
+        } catch { /* hostile observer push must not veto later records or the dirty mark */ }
       }
       // R5-②: emit structure rebuild on EVERY actual parent container whose children changed
       // (inner div.wrap etc. — not just outer host) so inner new nodes get addDeepEntries and
@@ -1549,34 +1801,47 @@ export function commitReconcileOutcome(commitInfo) {
         ? Array.from(effectiveStructureParents)
         : [element];
       for (const p of parentsToRebuild) {
-        adapterObj.pushTreeMutation('structure', p, {
-          parent: p,
-          child: null,
-          op: 'rebuild',
-          previous: previous.slice(),
-          children: (p === element ? afterChildren : (p._children || [])).slice(),
-        });
-        result.structureRecordsSent += 1;
+        try {
+          let rebuildChildren;
+          if (p === element) rebuildChildren = Array.isArray(afterChildren) ? afterChildren.slice() : [];
+          else {
+            let kids;
+            try { kids = p && p._children; } catch { kids = undefined; }
+            rebuildChildren = Array.isArray(kids) ? kids.slice() : [];
+          }
+          pushTreeMutation.call(adapterObj, 'structure', p, {
+            parent: p,
+            child: null,
+            op: 'rebuild',
+            previous: Array.isArray(previous) ? previous.slice() : [],
+            children: rebuildChildren,
+          });
+          result.structureRecordsSent += 1;
+        } catch { /* hostile observer push must not veto later records or the dirty mark */ }
       }
     } else if (hasRecordStructure) {
       result.channel = 'recordStructure';
-      adapterObj.recordStructure(element, {
-        op: 'reconcile',
-        reason: reason || (fullRebuild ? reason : 'structure-changed'),
-        children: afterChildren.slice(),
-        previous: previous.slice(),
-        fullReplace: !!fullRebuild,
-        ...extraDetail,
-      });
-      result.structureRecordsSent += 1;
+      try {
+        recordStructure.call(adapterObj, element, {
+          op: 'reconcile',
+          reason: reason || (fullRebuild ? reason : 'structure-changed'),
+          children: Array.isArray(afterChildren) ? afterChildren.slice() : [],
+          previous: Array.isArray(previous) ? previous.slice() : [],
+          fullReplace: !!fullRebuild,
+          ...extraDetail,
+        });
+        result.structureRecordsSent += 1;
+      } catch { /* hostile record hook: dirty mark still runs below */ }
     } else if (hasTextHook) {
       result.channel = 'recordTextOnly';
-      adapterObj.recordTextOnly(element, Object.assign({
-        structureChanged: true,
-        previous: previous.slice(),
-        children: afterChildren.slice(),
-      }, extraDetail));
-      result.textRecordsSent += 1;
+      try {
+        recordTextOnly.call(adapterObj, element, Object.assign({
+          structureChanged: true,
+          previous: Array.isArray(previous) ? previous.slice() : [],
+          children: Array.isArray(afterChildren) ? afterChildren.slice() : [],
+        }, extraDetail));
+        result.textRecordsSent += 1;
+      } catch { /* hostile record hook: dirty mark still runs below */ }
     } else {
       result.channel = 'dirty-only';
     }
@@ -1600,32 +1865,42 @@ export function commitReconcileOutcome(commitInfo) {
       ? effectiveTextParents
       : (!hasStyleChanges && element ? [element] : []);
     for (const p of textTargets) {
-      adapterObj.pushTreeMutation('text', p, { node: p, scope: 'self' });
-      result.textRecordsSent += 1;
+      try {
+        pushTreeMutation.call(adapterObj, 'text', p, { node: p, scope: 'self' });
+        result.textRecordsSent += 1;
+      } catch { /* hostile observer push */ }
     }
     for (const n of styleNodesArr) {
       // P1-1: when doApply ran inside a suspend wrapper (TREE_MUTATION_SUSPEND > 0),
       // native style/classList setters' recordStyleMutation pushes were swallowed by
       // tree.js:92 — ignore styleRecordedNatively and push style records NOW (outside
       // suspend, where commitReconcileOutcome runs) so they actually enter TREE_MUTATION_RECORDS.
-      if (!ranUnderSuspend && styleRecordedNatively && styleRecordedNatively.has(n)) continue;
-      const info = (styleChangedScopes && styleChangedScopes.get(n)) || { scope: 'subtree', property: 'style' };
-      adapterObj.pushTreeMutation('style', n, { node: n, scope: info.scope || 'subtree', property: info.property || 'style' });
-      result.structureRecordsSent += 0; // not a structure record
-      result.textRecordsSent += 0;
-      result.styleRecordsSent = (result.styleRecordsSent || 0) + 1;
+      try {
+        if (!ranUnderSuspend && styleRecordedNatively && typeof styleRecordedNatively.has === 'function' && styleRecordedNatively.has(n)) continue;
+      } catch { /* hostile set-like: treat as not natively recorded */ }
+      let info = { scope: 'subtree', property: 'style' };
+      try {
+        const scoped = styleChangedScopes && typeof styleChangedScopes.get === 'function' ? styleChangedScopes.get(n) : undefined;
+        if (scoped) info = scoped;
+      } catch { /* keep default scope info */ }
+      try {
+        pushTreeMutation.call(adapterObj, 'style', n, { node: n, scope: info.scope || 'subtree', property: info.property || 'style' });
+        result.styleRecordsSent += 1;
+      } catch { /* hostile observer push */ }
     }
     markDirtyOnce();
   } else if (hasTextHook) {
     result.channel = 'recordTextOnly';
     const honestTextChanged = pureStyleOnly ? false : (hasTextChanges || (!hasStyleChanges && !!textChangedFlag));
-    adapterObj.recordTextOnly(element, Object.assign({}, extraDetail, {
-      structureChanged: false,
-      textChanged: honestTextChanged,
-      styleChanged: hasStyleChanges || styleChangedFlag,
-      styleChangedNodes: styleNodesArr.slice(),
-    }));
-    result.textRecordsSent += 1;
+    try {
+      recordTextOnly.call(adapterObj, element, Object.assign({}, extraDetail, {
+        structureChanged: false,
+        textChanged: honestTextChanged,
+        styleChanged: hasStyleChanges || styleChangedFlag,
+        styleChangedNodes: styleNodesArr.slice(),
+      }));
+      result.textRecordsSent += 1;
+    } catch { /* hostile record hook: dirty mark still runs below */ }
     markDirtyOnce();
   } else {
     result.channel = 'dirty-only';
@@ -1651,7 +1926,12 @@ function makeMissResult(reason, extra) {
 
 function isTextNodeLike(node) {
   if (!node || typeof node !== 'object') return false;
-  return node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#text';
+  try {
+    if (node.nodeType === 3) return true;
+  } catch { /* hostile nodeType getter reads as non-text */ }
+  let tagName;
+  try { tagName = node.tagName; } catch { return false; }
+  return tagName === '#TEXT' || tagName === '#text';
 }
 
 function findPropDescriptor(obj, prop) {
@@ -1684,13 +1964,13 @@ function safeWriteProp(obj, prop, value) {
 
 function textValueOfNode(node) {
   if (!node || typeof node !== 'object') return '';
-  if (typeof node._text === 'string') return node._text;
+  try { if (typeof node._text === 'string') return node._text; } catch { /* hostile getter */ }
   if (isTextNodeLike(node)) {
-    if (typeof node.data === 'string') return node.data;
-    if (typeof node.nodeValue === 'string') return node.nodeValue;
+    try { if (typeof node.data === 'string') return node.data; } catch { /* hostile getter */ }
+    try { if (typeof node.nodeValue === 'string') return node.nodeValue; } catch { /* hostile getter */ }
   }
-  if (typeof node.textContent === 'string') return node.textContent;
-  if (typeof node.text === 'string') return node.text;
+  try { if (typeof node.textContent === 'string') return node.textContent; } catch { /* hostile getter */ }
+  try { if (typeof node.text === 'string') return node.text; } catch { /* hostile getter */ }
   return '';
 }
 
@@ -2063,8 +2343,10 @@ function fastPathChildNodesOf(element) {
 }
 
 function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta = {}) {
-  const adapter = callOpts.adapter || opts.adapter || null;
-  const hookSources = [callOpts, adapter, opts];
+  const safeCallOpts = callOpts && (typeof callOpts === 'object' || typeof callOpts === 'function') ? callOpts : {};
+  const safeOpts = opts && (typeof opts === 'object' || typeof opts === 'function') ? opts : {};
+  const adapter = safeReadProp(safeCallOpts, 'adapter') || safeReadProp(safeOpts, 'adapter') || null;
+  const hookSources = [safeCallOpts, adapter, safeOpts];
   const nextText = kind === 'emptyClear' ? '' : String(text);
   const prevChildrenAll = fastPathChildNodesOf(element);
   const prevNonPseudo = prevChildrenAll.filter((c) => c && !c._pseudo);
@@ -2072,10 +2354,15 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
   ensureHostTextContentAccessor(element);
 
   const runDom = (fn) => {
-    const suspendFn = opts.suspend || (adapter && (adapter.suspend || adapter.suspendMutations));
+    let suspendFn = null;
+    try {
+      suspendFn = safeReadProp(safeOpts, 'suspend') || (adapter && (safeReadProp(adapter, 'suspend') || safeReadProp(adapter, 'suspendMutations')));
+    } catch { suspendFn = null; }
     if (typeof suspendFn === 'function') {
-      if (adapter && (adapter.suspend || adapter.suspendMutations)) return adapter.suspend(fn);
-      return suspendFn(fn);
+      let adapterSuspend = null;
+      try { adapterSuspend = adapter && (safeReadProp(adapter, 'suspend') || safeReadProp(adapter, 'suspendMutations')); } catch { adapterSuspend = null; }
+      if (typeof adapterSuspend === 'function') return adapterSuspend.call(adapter, fn);
+      return suspendFn.call(safeOpts, fn);
     }
     return fn();
   };
@@ -2404,14 +2691,88 @@ function applyPlainStringFastPath(element, kind, text, callOpts, opts, extraMeta
   };
 }
 
+function copyStateRecord(record) {
+  if (!record || typeof record !== 'object') return null;
+  let skeletonFingerprint; let targetTag; let contextFingerprint; let mode; let template; let slotData; let children; let writeCount; let kind; let text;
+  try { skeletonFingerprint = record.skeletonFingerprint; } catch { skeletonFingerprint = undefined; }
+  try { targetTag = record.targetTag; } catch { targetTag = undefined; }
+  try { contextFingerprint = record.contextFingerprint; } catch { contextFingerprint = undefined; }
+  try { mode = record.mode; } catch { mode = undefined; }
+  try { template = record.template; } catch { template = undefined; }
+  try { slotData = record.slotData; } catch { slotData = undefined; }
+  try { children = record.children; } catch { children = undefined; }
+  try { writeCount = record.writeCount; } catch { writeCount = undefined; }
+  try { kind = record.kind; } catch { kind = undefined; }
+  try { text = record.text; } catch { text = undefined; }
+  const out = {
+    skeletonFingerprint,
+    targetTag,
+    contextFingerprint,
+    mode,
+    template,
+    slotData: clonePlainData(slotData),
+    children: Array.isArray(children) ? children.slice() : [],
+    writeCount,
+  };
+  if (kind !== undefined) out.kind = kind;
+  if (text !== undefined) out.text = text;
+  // Carry every additional enumerable own field through to the copy;
+  // a hostile getter on any extra field reads as absent (P2-3).
+  try {
+    for (const k of Object.keys(record)) {
+      if (Object.hasOwn(out, k)) continue;
+      try { out[k] = record[k]; } catch { /* reads as absent */ }
+    }
+  } catch { /* keep allowlisted copy */ }
+  return out;
+}
+
+function clonePlainData(value, seen = new Set(), depth = 0) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) out.push(depth < 5 ? clonePlainData(item, seen, depth + 1) : item);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out = {};
+  for (const k of Object.keys(value)) {
+    try { out[k] = depth < 5 ? clonePlainData(value[k], seen, depth + 1) : value[k]; } catch { /* hostile reads as absent */ }
+  }
+  return out;
+}
+
+function cloneStats(stats) {
+  return {
+    totalWrites: (stats && stats.totalWrites) || 0,
+    fastPathWrites: (stats && stats.fastPathWrites) || 0,
+    textOnly: (stats && stats.textOnly) || 0,
+    emptyClear: (stats && stats.emptyClear) || 0,
+    noop: (stats && stats.noop) || 0,
+    domWriteCount: (stats && stats.domWriteCount) || 0,
+    parseTemplateCalls: (stats && stats.parseTemplateCalls) || 0,
+    planReconcileCalls: (stats && stats.planReconcileCalls) || 0,
+  };
+}
+
 export function makeInnerHTMLInterceptor(options = {}) {
-  const opts = options || {};
-  const templateRegistry = opts.templateRegistry || null;
-  const reconcileFn = opts.reconcileFn || opts.reconcile;
+  const opts = options && (typeof options === 'object' || typeof options === 'function') ? options : {};
+  const safeOpts = {};
+  try {
+    for (const k of Object.keys(opts)) {
+      try { safeOpts[k] = opts[k]; } catch { /* hostile getter reads as absent */ }
+    }
+  } catch { /* non-object options read as {} */ }
+  const effectiveOpts = safeOpts;
+  const templateRegistry = safeOpts.templateRegistry || null;
+  const reconcileFn = safeOpts.reconcileFn || safeOpts.reconcile;
   if (typeof reconcileFn !== 'function') {
     throw new TypeError('makeInnerHTMLInterceptor: reconcileFn is required');
   }
-  const contextFingerprintOf = opts.contextFingerprintOf;
+  const contextFingerprintOf = safeOpts.contextFingerprintOf;
   const fastPathStats = {
     totalWrites: 0,
     fastPathWrites: 0,
@@ -2426,26 +2787,38 @@ export function makeInnerHTMLInterceptor(options = {}) {
   function writeInnerHTML(element, htmlString, slotDataArg, callOptions = {}) {
     // Support writeInnerHTML(element, { html, slotData }) object call form too.
     let input = htmlString;
-    let callOpts = callOptions;
-    if (callOptions === undefined || callOptions === null || Object.keys(callOptions || {}).length === 0) {
-      if (htmlString && typeof htmlString === 'object' && htmlString.html !== undefined && htmlString.skeleton === undefined && htmlString.strings === undefined) {
-        input = htmlString.html;
-        callOpts = Object.assign({}, htmlString, callOptions || {});
+    let callOpts = normalizeCallOptions(callOptions);
+    let callOptsEmpty = true;
+    try { callOptsEmpty = Object.keys(callOpts).length === 0; } catch { callOptsEmpty = true; }
+    if (callOptsEmpty) {
+      if (htmlString && typeof htmlString === 'object') {
+        const htmlField = safeReadProp(htmlString, 'html');
+        if (htmlField !== undefined && safeReadProp(htmlString, 'skeleton') === undefined && safeReadProp(htmlString, 'strings') === undefined) {
+          input = htmlField;
+          const merged = {};
+          try {
+            for (const k of Object.keys(htmlString)) {
+              try { merged[k] = htmlString[k]; } catch { /* hostile getter reads as absent */ }
+            }
+          } catch { /* keep empty merge */ }
+          callOpts = Object.assign({}, merged, callOpts);
+        }
       }
     }
     callOpts = callOpts || {};
+    const effectiveOpts = safeOpts;
 
     if (!element || typeof element !== 'object') {
       return makeMissResult('invalid-target');
     }
     fastPathStats.totalWrites += 1;
     const planCallsBefore = fastPathStats.planReconcileCalls;
-    if (callOpts.disablePlainTextFastPath !== true && opts.disablePlainTextFastPath !== true
+    if (safeReadProp(callOpts, 'disablePlainTextFastPath') !== true && safeReadProp(effectiveOpts, 'disablePlainTextFastPath') !== true
       && typeof input === 'string') {
       const descFast = describeInnerHTMLInput(input, slotDataArg, callOpts);
       if (descFast.handled === true && (descFast.kind === 'textOnly' || descFast.kind === 'emptyClear')) {
         VIRTUAL_TREE_STATE.delete(element);
-        const fastRes = applyPlainStringFastPath(element, descFast.kind, descFast.text, callOpts, opts, {
+        const fastRes = applyPlainStringFastPath(element, descFast.kind, descFast.text, callOpts, effectiveOpts, {
           skeletonFingerprint: descFast.skeleton,
           targetTag: targetTagOf(element, callOpts),
           contextFingerprint: contextFingerprintOfTarget(contextFingerprintOf, element, callOpts),
@@ -2475,7 +2848,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
     const desc = describeInnerHTMLInput(input, slotDataArg, callOpts);
     const targetTag = targetTagOf(element, callOpts);
     const contextFingerprint = contextFingerprintOfTarget(contextFingerprintOf, element, callOpts);
-    const skeletonFingerprint = skeletonFingerprintOf(desc, opts);
+    const skeletonFingerprint = skeletonFingerprintOf(desc, effectiveOpts);
     const mode = normalizeMode(desc.mode);
 
     if (mode !== 0) {
@@ -2515,10 +2888,10 @@ export function makeInnerHTMLInterceptor(options = {}) {
     const currentChildren = currentChildrenOf(element).slice();
     const prevNonPseudoChildren = currentChildren.filter((c) => !(c && c._pseudo));
 
-    const adapter = callOpts.adapter || opts.adapter || null;
+    const adapter = safeReadProp(callOpts, "adapter") || safeReadProp(effectiveOpts, "adapter") || null;
     const prevState = INTERCEPTOR_STATE.get(element) || null;
     const prevVs = VIRTUAL_TREE_STATE.get(element) || null;
-    const inputMode = callOpts.reconcileInputMode || opts.reconcileInputMode || 'auto';
+    const inputMode = safeReadProp(callOpts, "reconcileInputMode") || safeReadProp(effectiveOpts, "reconcileInputMode") || 'auto';
     const reconcileContext = {
       element,
       target: element,
@@ -2574,12 +2947,17 @@ export function makeInnerHTMLInterceptor(options = {}) {
 
     const callReconcile = (inArg) => {
       fastPathStats.planReconcileCalls += 1;
-      return reconcileFn(inArg, template, slotData, reconcileContext);
+      try {
+        return reconcileFn(inArg, template, slotData, reconcileContext);
+      } catch (e) {
+        const evilMsg = e && e.message ? String(e.message) : String(e);
+        return { ops: [], fullReplace: true, reason: 'reconcile-threw:' + evilMsg };
+      }
     };
 
-    const looksLikePlanReconcile = reconcileFn && (reconcileFn.name === 'planReconcile' || opts.reconcileWorksOnVirtual === true);
+    const looksLikePlanReconcile = reconcileFn && (reconcileFn.name === 'planReconcile' || safeReadProp(effectiveOpts, "reconcileWorksOnVirtual") === true);
     let usedVirtualInput = inputMode === 'virtual'
-      || (inputMode === 'auto' && (opts.reconcileWorksOnVirtual === true || reconcileFn && reconcileFn.name === 'planReconcile'));
+      || (inputMode === 'auto' && (safeReadProp(effectiveOpts, "reconcileWorksOnVirtual") === true || reconcileFn && reconcileFn.name === 'planReconcile'));
     let built = usedVirtualInput ? buildVirtualInput() : { input: prevNonPseudoChildren.slice(), oldIdToReal: new Map(), oldTree: null };
     let reconcileInput = usedVirtualInput ? built.input : prevNonPseudoChildren.slice();
     let reconcileResult = callReconcile(reconcileInput);
@@ -2609,7 +2987,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
       }
     }
 
-    const mergedOptions = Object.assign({}, opts, callOpts);
+    const mergedOptions = Object.assign({}, effectiveOpts, callOpts);
 
     // When planner returns fullReplace due to shape divergence (switching two different
     // registered templates or after native innerHTML fallback / external DOM changes),
@@ -2620,7 +2998,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
     let fullRebuildReason = null;
     let effectiveMeta = reconcileMeta;
     if (reconcileMeta && reconcileMeta.fullReplace === true) {
-      const explicitlyDisallowed = callOpts.allowPlanFullReplace === false || opts.allowPlanFullReplace === false;
+      const explicitlyDisallowed = safeReadProp(callOpts, "allowPlanFullReplace") === false || safeReadProp(effectiveOpts, "allowPlanFullReplace") === false;
       const isDivergedRealShape = prevNonPseudoChildren.length > 0
         && (typeof reconcileMeta.reason !== 'string' || reconcileMeta.reason.startsWith('shape-mismatch') || reconcileMeta.reason.startsWith('template-key-mismatch'));
       if (!explicitlyDisallowed && isDivergedRealShape && usedVirtualInput) {
@@ -2646,11 +3024,25 @@ export function makeInnerHTMLInterceptor(options = {}) {
     let applyOutcome;
     const appendChildCalls = 0;
 
+    const runExternalApplyOps = (opsToRun, meta) => {
+      const optsApply = safeReadProp(effectiveOpts, 'applyOps');
+      if (typeof optsApply === 'function') return optsApply.call(effectiveOpts, element, opsToRun, meta, callOpts);
+      const callApply = safeReadProp(callOpts, 'applyOps');
+      if (typeof callApply === 'function') return callApply.call(callOpts, element, opsToRun, meta);
+      const adapterApplyOps = adapter && safeReadProp(adapter, 'applyOps');
+      if (typeof adapterApplyOps === 'function') return adapterApplyOps.call(adapter, element, opsToRun, meta);
+      for (const singleOp of opsToRun) {
+        const singleApply = adapter && safeReadProp(adapter, 'applyOp');
+        if (typeof singleApply === 'function') singleApply.call(adapter, singleOp, element, meta);
+      }
+      return { applied: true };
+    };
+
     const doApply = () => {
       if (forcedFullReplacePlan) {
-        const hasExternalApply = typeof opts.applyOps === 'function'
-          || typeof callOpts.applyOps === 'function'
-          || (adapter && (typeof adapter.applyOps === 'function' || typeof adapter.applyOp === 'function'));
+        const hasExternalApply = typeof safeReadProp(effectiveOpts, 'applyOps') === 'function'
+          || typeof safeReadProp(callOpts, 'applyOps') === 'function'
+          || (adapter && (typeof safeReadProp(adapter, 'applyOps') === 'function' || typeof safeReadProp(adapter, 'applyOp') === 'function'));
         if (hasExternalApply) {
           // Adapter-driven mode: materialize real children first and hand them to the
           // injected apply hook via a standard fullReplace op so adapter applies them.
@@ -2668,16 +3060,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
           }];
           opsToReport = fullOps;
           const metaForAdapter = Object.assign({}, forcedFullReplacePlan, { fullReplace: true });
-          if (typeof opts.applyOps === 'function') {
-            applyOutcome = opts.applyOps(element, fullOps, metaForAdapter, callOpts);
-          } else if (typeof callOpts.applyOps === 'function') {
-            applyOutcome = callOpts.applyOps(element, fullOps, metaForAdapter);
-          } else if (typeof adapter.applyOps === 'function') {
-            applyOutcome = adapter.applyOps(element, fullOps, metaForAdapter);
-          } else {
-            for (const op of fullOps) adapter.applyOp(op, element, metaForAdapter);
-            applyOutcome = { applied: true };
-          }
+          applyOutcome = runExternalApplyOps(fullOps, metaForAdapter);
           if (applyOutcome && !applyOutcome.needsFallback && applyOutcome.applied !== false) {
             applyOutcome = Object.assign({}, applyOutcome, { roundIdToReal: built.innerIdToReal, fullRebuildApplied: true });
           }
@@ -2704,9 +3087,9 @@ export function makeInnerHTMLInterceptor(options = {}) {
         return;
       }
 
-      const hasExternalApply = typeof opts.applyOps === 'function'
-        || typeof callOpts.applyOps === 'function'
-        || (adapter && (typeof adapter.applyOps === 'function' || typeof adapter.applyOp === 'function'));
+      const hasExternalApply = typeof safeReadProp(effectiveOpts, 'applyOps') === 'function'
+        || typeof safeReadProp(callOpts, 'applyOps') === 'function'
+        || (adapter && (typeof safeReadProp(adapter, 'applyOps') === 'function' || typeof safeReadProp(adapter, 'applyOp') === 'function'));
       // When ops target virtual plan nodes (old virtual id descriptors), resolve old-node
       // references to their real UINode counterparts before handing ops to adapter.applyOps
       // so injected adapters always receive real nodes for existing targets. Fresh (new)
@@ -2736,16 +3119,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
       };
       if (hasExternalApply) {
         const resolvedOps = resolveExternalApplyOps(ops);
-        if (typeof opts.applyOps === 'function') {
-          applyOutcome = opts.applyOps(element, resolvedOps, effectiveMeta, callOpts);
-        } else if (typeof callOpts.applyOps === 'function') {
-          applyOutcome = callOpts.applyOps(element, resolvedOps, effectiveMeta);
-        } else if (typeof adapter.applyOps === 'function') {
-          applyOutcome = adapter.applyOps(element, resolvedOps, effectiveMeta);
-        } else {
-          for (const op of resolvedOps) adapter.applyOp(op, element, effectiveMeta);
-          applyOutcome = { applied: true };
-        }
+        applyOutcome = runExternalApplyOps(resolvedOps, effectiveMeta);
         return;
       }
       if (effectiveIsVirtualPlan) {
@@ -2758,13 +3132,26 @@ export function makeInnerHTMLInterceptor(options = {}) {
       }
     };
 
-    const suspendFn = opts.suspend || (adapter && (adapter.suspend || adapter.suspendMutations));
+    const suspendFn = (safeReadProp(effectiveOpts, 'suspend') || (adapter && (safeReadProp(adapter, 'suspend') || safeReadProp(adapter, 'suspendMutations'))));
     const ranUnderSuspend = typeof suspendFn === 'function';
+    let applyThrew = null;
+    const guardedDoApply = () => {
+      try { doApply(); } catch (e) { applyThrew = e; }
+    };
     if (typeof suspendFn === 'function') {
-      if (adapter && (adapter.suspend || adapter.suspendMutations)) adapter.suspend(doApply);
-      else opts.suspend(doApply);
+      let adapterSuspend = null;
+      try { adapterSuspend = adapter && (safeReadProp(adapter, 'suspend') || safeReadProp(adapter, 'suspendMutations')); } catch { adapterSuspend = null; }
+      if (typeof adapterSuspend === 'function') {
+        try { adapterSuspend.call(adapter, guardedDoApply); } catch (e) { if (!applyThrew) applyThrew = e; }
+      } else {
+        try { suspendFn.call(effectiveOpts, guardedDoApply); } catch (e) { if (!applyThrew) applyThrew = e; }
+      }
     } else {
-      doApply();
+      guardedDoApply();
+    }
+    if (applyThrew) {
+      const evilMsg = applyThrew && applyThrew.message ? String(applyThrew.message) : String(applyThrew);
+      return failReturn('op-fallback:' + evilMsg, { skeletonFingerprint });
     }
 
     if (applyOutcome && applyOutcome.needsFallback) {
@@ -2800,7 +3187,7 @@ export function makeInnerHTMLInterceptor(options = {}) {
     });
     let valueChanged;
     if (applyOutcome && (typeof applyOutcome.textChanged === 'boolean' || typeof applyOutcome.styleChanged === 'boolean')
-      && !(opts.applyOps || callOpts.applyOps || (adapter && (adapter.applyOps || adapter.applyOp)))) {
+      && !(safeReadProp(effectiveOpts, "applyOps") || safeReadProp(callOpts, "applyOps") || (adapter && (safeReadProp(adapter, "applyOps") || safeReadProp(adapter, "applyOp"))))) {
       valueChanged = applyOutcome.textChanged === true || applyOutcome.styleChanged === true || nonReuseOps.some((op) => {
         const t = op && (op.op || op.type || op.kind);
         return t === 'updateAttr' || t === 'removeAttribute' || t === 'updateStyle' || t === 'style' || t === 'updateClass';
@@ -2876,9 +3263,22 @@ export function makeInnerHTMLInterceptor(options = {}) {
   writeInnerHTML.writeInnerHTML = writeInnerHTML;
   writeInnerHTML.apply = writeInnerHTML;
   writeInnerHTML.interceptor = true;
-  writeInnerHTML.options = opts;
-  writeInnerHTML.fastPathStats = fastPathStats;
-  writeInnerHTML.stateOf = (element) => INTERCEPTOR_STATE.get(element) || null;
+  writeInnerHTML.options = Object.assign({}, safeOpts);
+  Object.defineProperty(writeInnerHTML, 'fastPathStats', {
+    get() { return cloneStats(fastPathStats); },
+    set(v) { try { Object.assign(fastPathStats, v && typeof v === 'object' ? cloneStats(v) : {}); } catch { /* ignore */ } },
+    configurable: true,
+    enumerable: true,
+  });
+  writeInnerHTML.stateOf = (element) => {
+    if (!element || (typeof element !== 'object' && typeof element !== 'function')) return null;
+    try {
+      const record = INTERCEPTOR_STATE.get(element);
+      return record ? copyStateRecord(record) : null;
+    } catch {
+      return null;
+    }
+  };
   writeInnerHTML.computeKey = (element, htmlString, slotDataArg, callOptions = {}) => {
     const normalizedHtml = typeof htmlString === 'string' && htmlString.indexOf('\r') !== -1
       ? htmlString.replace(/\r\n?/g, '\n')
@@ -2887,17 +3287,27 @@ export function makeInnerHTMLInterceptor(options = {}) {
     const targetTag = targetTagOf(element, callOptions);
     const contextFingerprint = contextFingerprintOfTarget(contextFingerprintOf, element, callOptions);
     return {
-      skeletonFingerprint: skeletonFingerprintOf(desc, opts),
+      skeletonFingerprint: skeletonFingerprintOf(desc, effectiveOpts),
       targetTag,
       contextFingerprint,
       mode: normalizeMode(desc.mode),
-      encoded: encodeBridgeKey(skeletonFingerprintOf(desc, opts), targetTag, contextFingerprint, normalizeMode(desc.mode)),
+      encoded: encodeBridgeKey(skeletonFingerprintOf(desc, effectiveOpts), targetTag, contextFingerprint, normalizeMode(desc.mode)),
     };
   };
-  writeInnerHTML.createCoalescer = (coalesceOpts = {}) => coalesceSameFrameWrites((el, html, slotData, callOpts) => {
-    const mergedCallOpts = Object.assign({}, callOpts, { adapter: (callOpts && callOpts.adapter) || opts.adapter });
-    return writeInnerHTML(el, html, slotData, mergedCallOpts);
-  }, coalesceOpts);
+  writeInnerHTML.createCoalescer = (coalesceOpts = {}) => {
+    const safeCoalesceOpts = coalesceOpts && (typeof coalesceOpts === 'object' || typeof coalesceOpts === 'function') ? coalesceOpts : {};
+    const snapshot = {};
+    try {
+      for (const k of Object.keys(safeCoalesceOpts)) {
+        try { snapshot[k] = safeCoalesceOpts[k]; } catch { /* hostile getter reads as absent */ }
+      }
+    } catch { /* keep empty snapshot */ }
+    return coalesceSameFrameWrites((el, html, slotData, callOpts) => {
+      const safeCallOpts = callOpts && typeof callOpts === 'object' ? callOpts : {};
+      const mergedCallOpts = Object.assign({}, safeCallOpts, { adapter: safeReadProp(safeCallOpts, 'adapter') || safeReadProp(effectiveOpts, 'adapter') });
+      return writeInnerHTML(el, html, slotData, mergedCallOpts);
+    }, snapshot);
+  };
   return writeInnerHTML;
 }
 
@@ -2905,26 +3315,41 @@ export function makeInnerHTMLInterceptor(options = {}) {
 // Same-frame write coalescing with explicit flush boundaries.
 
 function isBarrierWrite(entry) {
-  if (!entry || typeof entry !== 'object') return false;
-  if (entry.type === 'barrier' || entry.kind === 'barrier' || entry.isBarrier === true) return true;
-  if (typeof entry.barrier === 'string' && entry.html === undefined && entry.write === undefined && entry.value === undefined && entry.slotData === undefined) return true;
+  if (!entry || (typeof entry !== 'object' && typeof entry !== 'function')) return false;
+  try {
+    if (safeReadProp(entry, 'type') === 'barrier' || safeReadProp(entry, 'kind') === 'barrier' || safeReadProp(entry, 'isBarrier') === true) return true;
+    const barrierVal = safeReadProp(entry, 'barrier');
+    if (typeof barrierVal === 'string'
+      && safeReadProp(entry, 'html') === undefined
+      && safeReadProp(entry, 'write') === undefined
+      && safeReadProp(entry, 'value') === undefined
+      && safeReadProp(entry, 'slotData') === undefined) return true;
+  } catch { return false; }
   return false;
 }
 
 function barrierReasonOf(entry) {
-  if (entry.reason) return String(entry.reason);
-  if (entry.barrier && typeof entry.barrier === 'string') return entry.barrier;
-  if (typeof entry.type === 'string' && entry.type !== 'barrier') return entry.type;
-  if (typeof entry.kind === 'string' && entry.kind !== 'barrier') return entry.kind;
+  try {
+    const reason = safeReadProp(entry, 'reason');
+    if (reason) return safeStringify(reason, 'barrier') || 'barrier';
+    const barrierVal = safeReadProp(entry, 'barrier');
+    if (barrierVal && typeof barrierVal === 'string') return barrierVal;
+    const typeVal = safeReadProp(entry, 'type');
+    if (typeVal && typeof typeVal === 'string' && typeVal !== 'barrier') return safeStringify(typeVal, 'barrier');
+    const kindVal = safeReadProp(entry, 'kind');
+    if (kindVal && typeof kindVal === 'string' && kindVal !== 'barrier') return safeStringify(kindVal, 'barrier');
+  } catch { /* hostile barrier entry degrades to the generic reason */ }
   return 'barrier';
 }
 
 function targetOfWriteEntry(entry) {
-  if (!entry || typeof entry !== 'object') return ROOT_FALLBACK_KEY;
-  if (entry.element !== undefined) return entry.element;
-  if (entry.target !== undefined) return entry.target;
-  if (entry.container !== undefined) return entry.container;
-  if (entry.host !== undefined) return entry.host;
+  if (!entry || (typeof entry !== 'object' && typeof entry !== 'function')) return ROOT_FALLBACK_KEY;
+  try {
+    if (safeReadProp(entry, 'element') !== undefined) return safeReadProp(entry, 'element');
+    if (safeReadProp(entry, 'target') !== undefined) return safeReadProp(entry, 'target');
+    if (safeReadProp(entry, 'container') !== undefined) return safeReadProp(entry, 'container');
+    if (safeReadProp(entry, 'host') !== undefined) return safeReadProp(entry, 'host');
+  } catch { return ROOT_FALLBACK_KEY; }
   return ROOT_FALLBACK_KEY;
 }
 
@@ -3019,28 +3444,42 @@ function isDescendantOrSelf(node, ancestor) {
 }
 
 function makeStatefulCoalescer(writeFn, options = {}) {
-  const opts = typeof options === 'function' ? { isBarrierTarget: options } : (options || {});
+  const rawOpts = typeof options === 'function' ? { isBarrierTarget: options } : (options && (typeof options === 'object' || typeof options === 'function') ? options : {});
+  const opts = {};
+  try {
+    for (const k of Object.keys(rawOpts)) {
+      try { opts[k] = rawOpts[k]; } catch { /* hostile getter reads as absent */ }
+    }
+  } catch { /* keep empty opts */ }
   const byTarget = new Map(); // target -> { seq, args, entry }
   let seqCounter = 0;
   let flushes = 0;
   let coalescedWrites = 0;
   let flushedCount = 0;
   let barrierCount = 0;
+  const errors = [];
 
   const invokeOne = (record, reason) => {
     byTarget.delete(record.key);
     flushedCount += 1;
-    if (Array.isArray(record.entry)) {
-      // push([element, html, slotData]) tuple form
-      return writeFn(...record.entry);
+    try {
+      if (Array.isArray(record.entry)) {
+        // push([element, html, slotData]) tuple form
+        return writeFn(...record.entry);
+      }
+      if (record.args) {
+        return writeFn(...record.args);
+      }
+      const e = record.entry;
+      const target = targetOfWriteEntry(e);
+      const html = safeReadProp(e, 'html') !== undefined ? safeReadProp(e, 'html') : safeReadProp(e, 'value');
+      const entryOptions = safeReadProp(e, 'options');
+      const mergedOptions = entryOptions && typeof entryOptions === 'object' ? Object.assign({}, entryOptions, { coalesceReason: reason }) : { coalesceReason: reason };
+      return writeFn(target, html, safeReadProp(e, 'slotData'), mergedOptions);
+    } catch (e) {
+      errors.push(e);
+      return { handled: false, error: e };
     }
-    if (record.args) {
-      return writeFn(...record.args);
-    }
-    const e = record.entry;
-    const target = targetOfWriteEntry(e);
-    const html = e.html !== undefined ? e.html : e.value;
-    return writeFn(target, html, e.slotData, Object.assign({}, e.options || {}, { coalesceReason: reason }));
   };
 
   const flushKeys = (keys, reason) => {
@@ -3057,8 +3496,16 @@ function makeStatefulCoalescer(writeFn, options = {}) {
 
   const controller = {
     write(target, ...rest) {
-      if (target !== null && typeof target === 'object' && rest.length === 0
-        && (target.html !== undefined || target.element !== undefined || target.target !== undefined || target.type === 'write')) {
+      let isObjectForm = false;
+      if (target !== null && typeof target === 'object' && rest.length === 0) {
+        try {
+          isObjectForm = safeReadProp(target, 'html') !== undefined
+            || safeReadProp(target, 'element') !== undefined
+            || safeReadProp(target, 'target') !== undefined
+            || safeReadProp(target, 'type') === 'write';
+        } catch { isObjectForm = false; }
+      }
+      if (isObjectForm) {
         return controller.push(target);
       }
       const key = target === undefined || target === null ? ROOT_FALLBACK_KEY : target;
@@ -3072,7 +3519,8 @@ function makeStatefulCoalescer(writeFn, options = {}) {
         return controller.barrier(barrierReasonOf(entry), targetOfWriteEntry(entry) === ROOT_FALLBACK_KEY ? undefined : targetOfWriteEntry(entry));
       }
       if (Array.isArray(entry)) {
-        const t = entry[0];
+        if (entry.length === 0) throw new TypeError('coalesceSameFrameWrites.push: entry tuple must not be empty');
+        const t = entry[0] === undefined || entry[0] === null ? ROOT_FALLBACK_KEY : entry[0];
         if (byTarget.has(t)) coalescedWrites += 1;
         seqCounter += 1;
         byTarget.set(t, { key: t, seq: seqCounter, entry, args: null });
@@ -3111,13 +3559,18 @@ function makeStatefulCoalescer(writeFn, options = {}) {
         for (const k of byTarget.keys()) {
           // Overlap test is bidirectional: pending writes on descendants of scope
           // OR on ancestors of scope (which change scope's layout/geometry) must flush.
-          if (isDescendantOrSelf(k, scopeElement) || isDescendantOrSelf(scopeElement, k)) keys.push(k);
+          let overlap = false;
+          try { overlap = isDescendantOrSelf(k, scopeElement) || isDescendantOrSelf(scopeElement, k); } catch { overlap = false; }
+          if (overlap) keys.push(k);
         }
       } else {
         keys = Array.from(byTarget.keys());
       }
       const results = flushKeys(keys, 'barrier:' + r);
-      if (typeof opts.onBarrier === 'function') opts.onBarrier(r, results);
+      try {
+        const onBarrier = safeReadProp(opts, 'onBarrier');
+        if (typeof onBarrier === 'function') onBarrier.call(opts, r, results);
+      } catch { /* hostile barrier hook must not veto the completed flush */ }
       return results;
     },
     beforeGeometryRead(scopeElement) { return controller.barrier('geometry-read', scopeElement); },
@@ -3126,14 +3579,18 @@ function makeStatefulCoalescer(writeFn, options = {}) {
     beforeQuery(scopeElement) { return controller.barrier('dom-query', scopeElement); },
     runWithBarrier(reason, scopeElement, fn) {
       controller.barrier(reason, scopeElement);
+      if (typeof fn !== 'function') throw new TypeError('runWithBarrier: fn must be a function');
       return fn();
     },
     get stats() {
-      return { flushes, coalescedWrites, flushedCount, barrierCount, pendingCount: byTarget.size };
+      return { flushes, coalescedWrites, flushedCount, barrierCount, pendingCount: byTarget.size, errorCount: errors.length };
+    },
+    get errors() {
+      return errors.slice();
     },
   };
 
-  if (opts.scheduleFlush === true && typeof Promise !== 'undefined') {
+  if (safeReadProp(opts, 'scheduleFlush') === true && typeof Promise !== 'undefined') {
     // Only when explicitly requested: microtask checkpoint flush. Default is OFF so callers
     // must cross an explicit flush()/barrier() — microtasks can observe DOM in Chrome!
     const origWrite = controller.write.bind(controller);
@@ -3144,7 +3601,7 @@ function makeStatefulCoalescer(writeFn, options = {}) {
         scheduled = true;
         Promise.resolve().then(() => {
           scheduled = false;
-          controller.flushAll();
+          try { controller.flushAll(); } catch { /* failing writes are collected into errors */ }
         });
       }
       return controller;
@@ -3162,11 +3619,15 @@ export function coalesceSameFrameWrites(arg, second, third) {
     return makeStatefulCoalescer(arg, second || {});
   }
   if (arg && typeof arg === 'object') {
-    const writeFn = arg.write || arg.applyWrite || arg.onWrite || arg.flushWrite;
+    const writeFn = safeReadProp(arg, 'write') || safeReadProp(arg, 'applyWrite') || safeReadProp(arg, 'onWrite') || safeReadProp(arg, 'flushWrite');
     if (typeof writeFn !== 'function') {
       throw new TypeError('coalesceSameFrameWrites(options): options.write/onWrite function is required');
     }
-    return makeStatefulCoalescer(writeFn.bind(arg.target), arg);
+    const boundTarget = safeReadProp(arg, 'target');
+    return makeStatefulCoalescer(writeFn.bind(boundTarget), arg);
   }
   throw new TypeError('coalesceSameFrameWrites: expected an array of writes, a write function, or options object');
 }
+
+
+

@@ -22,6 +22,29 @@
  * bypass the wrapped methods. Call `invalidateAtlasContent(atlas, page)` (or the pipeline's
  * `invalidate(page)`): the next sync re-hashes that page (or every page when `page` is omitted)
  * and uploads only pages whose pixel hash actually changed.
+ *
+ * Per-frame residency (M1056): dynamic text screens swap glyph subsets between frames
+ * (menu -> battle -> deck), so the tracker also records which atlas pages the glyph runs of
+ * the frame currently being built reference. The contract is a double buffer: while frame N
+ * is building (`beginFrame()` .. `endFrame()`), `isResident` / `residentPages` report the union
+ * of the completed frame N-1 pinned set and the building set, and `evictablePages()` excludes
+ * both sets — so neither pages from frame N-1 nor pages in frame N's active draw list can be
+ * evicted mid-frame. `endFrame()` swaps the building set in as the pinned set (unpinning
+ * everything frame N did not reference) and advances `frameIndex`.
+ *
+ * Page references may be an atlas page object from `getPages()`, a non-negative integer
+ * `pageIndex`, or any glyph record / quad carrying `pageIndex` (`getGlyph()`, `emitGlyphQuads()`).
+ * They are keyed by `pageIndex` when present (object identity otherwise), so repeated references
+ * through any of these shapes deduplicate under Set semantics. `recordPageReference` only records
+ * between `beginFrame()` and `endFrame()` (calls outside a frame are ignored), so an unbalanced
+ * `endFrame()` is always a safe no-op. `releasePageReference` during a frame removes only from the
+ * building set (never unpinning frame N-1 pages mid-frame); outside a frame it releases a pinned
+ * reference. Releasing a page that was never recorded is a safe no-op. Pages no longer returned by
+ * `getPages()` are pruned from the pinned set at frame boundaries — but only when `getPages()`
+ * succeeds; a transient `getPages()` failure or non-array return is treated as unknown (never as
+ * "zero pages"), and `evictablePages()` returns `[]` while the page list is unknown. Consult
+ * `isResident(page)` / `residentPages()` / `evictablePages()` before evicting atlas pages; note the
+ * atlas itself still owns placement and eviction, this tracker only reports residency.
  */
 
 const MUTATING_METHODS = Object.freeze([
@@ -86,11 +109,32 @@ function snapshotPages(atlas) {
   return states;
 }
 
+function pageIndexOf(ref) {
+  if (typeof ref === 'number') {
+    return Number.isInteger(ref) && ref >= 0 ? ref : null;
+  }
+  if (!ref || typeof ref !== 'object') return null;
+  const index = ref.pageIndex;
+  return Number.isInteger(index) && index >= 0 ? index : null;
+}
+
+function residencyKey(ref) {
+  const index = pageIndexOf(ref);
+  if (index !== null) return index;
+  if (ref && typeof ref === 'object') return ref;
+  return null;
+}
+
 /**
  * Install (or fetch) the idempotent mutation tracker for a glyph atlas.
  * @param {object} atlas
  * @returns {{ tracksPages: boolean, generation: number, invalidation: number,
- *   pageToken: function(object): string, invalidate: function(object=): void } | null}
+ *   pageToken: function(object): string, invalidate: function(object=): void,
+ *   beginFrame: function(): void, recordPageReference: function(object|number): void,
+ *   releasePageReference: function(object|number): boolean,
+ *   endFrame: function(): number, isResident: function(object|number): boolean,
+ *   residentPages: function(): object[], evictablePages: function(): object[],
+ *   frameIndex: number, buildingFrame: boolean } | null}
  */
 export function trackAtlasMutations(atlas) {
   if (!atlas || (typeof atlas !== 'object' && typeof atlas !== 'function')) return null;
@@ -102,6 +146,38 @@ export function trackAtlasMutations(atlas) {
   let generation = 0;
   let invalidation = 0;
   const tracksPages = snapshotPages(atlas) !== null;
+
+  let frameIndex = 0;
+  let building = null;
+  let pinned = new Set();
+  const representatives = new Map();
+
+  function livePageList() {
+    const states = snapshotPages(atlas);
+    return states ? states.map((state) => state.page) : null;
+  }
+
+  function pruneRepresentatives() {
+    for (const key of representatives.keys()) {
+      if (!pinned.has(key) && !(building !== null && building.has(key))) {
+        representatives.delete(key);
+      }
+    }
+  }
+
+  function unpinVanishedPages() {
+    if (pinned.size === 0) return;
+    const live = livePageList();
+    if (live === null) return;
+    const liveKeys = new Set();
+    for (const page of live) {
+      const key = residencyKey(page);
+      if (key !== null) liveKeys.add(key);
+    }
+    for (const key of pinned) {
+      if (!liveKeys.has(key)) pinned.delete(key);
+    }
+  }
 
   function markPage(page) {
     touchSeq += 1;
@@ -127,6 +203,79 @@ export function trackAtlasMutations(atlas) {
       } else {
         invalidation += 1;
       }
+    },
+    get frameIndex() {
+      return frameIndex;
+    },
+    get buildingFrame() {
+      return building !== null;
+    },
+    beginFrame() {
+      if (building !== null) return;
+      unpinVanishedPages();
+      pruneRepresentatives();
+      building = new Set();
+    },
+    recordPageReference(page) {
+      if (building === null) return;
+      const key = residencyKey(page);
+      if (key === null) return;
+      building.add(key);
+      if (page && typeof page === 'object') representatives.set(key, page);
+    },
+    releasePageReference(page) {
+      const key = residencyKey(page);
+      if (key === null) return false;
+      if (building !== null) {
+        const removed = building.delete(key);
+        pruneRepresentatives();
+        return removed;
+      }
+      const removed = pinned.delete(key);
+      pruneRepresentatives();
+      return removed;
+    },
+    endFrame() {
+      if (building === null) return frameIndex;
+      pinned = building;
+      building = null;
+      frameIndex += 1;
+      unpinVanishedPages();
+      pruneRepresentatives();
+      return frameIndex;
+    },
+    isResident(page) {
+      const key = residencyKey(page);
+      if (key === null) return false;
+      if (pinned.has(key)) return true;
+      return building !== null && building.has(key);
+    },
+    residentPages() {
+      const residentKeys = new Set(pinned);
+      if (building !== null) {
+        for (const key of building) residentKeys.add(key);
+      }
+      const live = livePageList();
+      if (live !== null) {
+        return live.filter((page) => {
+          const key = residencyKey(page);
+          return key !== null && residentKeys.has(key);
+        });
+      }
+      const ordered = [];
+      for (const [key, page] of representatives) {
+        if (residentKeys.has(key)) ordered.push(page);
+      }
+      return ordered;
+    },
+    evictablePages() {
+      const live = livePageList();
+      if (live === null) return [];
+      return live.filter((page) => {
+        const key = residencyKey(page);
+        if (key !== null && (pinned.has(key) || (building !== null && building.has(key)))) return false;
+        return true;
+      });
     },
   };
 

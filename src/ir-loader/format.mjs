@@ -88,8 +88,17 @@ export const SECTION_TYPES = Object.freeze({
   SEC_DRAW_PLAN,
   SEC_STATE_PATCH_DIR,
   SEC_STATE_PATCH_OPS,
+  SEC_STATE_PATCH_VALUES,
+  SEC_VAR_INDEX_DIR,
+  SEC_VAR_INDEX_FANOUT,
+  SEC_PROP_MAP,
+  SEC_MEDIA_VARIANTS,
+  SEC_MEDIA_VARIANT_ITEMS,
   SEC_STYLE_POOL_F32,
   SEC_STYLE_POOL_U32,
+  SEC_LK2_TEMPLATES,
+  SEC_LK2_FRAME_DIR,
+  SEC_LK2_VARINT5_SLOTS,
   SEC_STYLE_POOL_U16,
   SEC_STYLE_POOL_U8,
   SEC_TEMPLATE_EXT,
@@ -321,7 +330,7 @@ const VALUE_TYPE_INPUT_MAP = new Map([
 
 export function normalizePatchValueType(valueType) {
   if (typeof valueType === 'number') {
-    return PATCH_VALUE_SPEC[valueType] ? valueType : null;
+    return Number.isInteger(valueType) && PATCH_VALUE_SPEC[valueType] ? valueType : null;
   }
   if (typeof valueType === 'string') {
     return VALUE_TYPE_INPUT_MAP.get(valueType.toLowerCase()) ?? null;
@@ -330,19 +339,23 @@ export function normalizePatchValueType(valueType) {
 }
 
 export function normalizeSlotKind(kind) {
-  if (typeof kind === 'number') return SLOT_KIND_NAMES[kind] ? kind : null;
+  if (typeof kind === 'number') {
+    return Number.isInteger(kind) && SLOT_KIND_NAMES[kind] ? kind : null;
+  }
   if (typeof kind === 'string') {
     const lower = kind.toLowerCase();
-    return SLOT_KIND_BY_NAME[lower] ?? null;
+    return Object.hasOwn(SLOT_KIND_BY_NAME, lower) ? SLOT_KIND_BY_NAME[lower] : null;
   }
   return null;
 }
 
 export function normalizeTargetTypeCode(targetType) {
-  if (typeof targetType === 'number') return TARGET_TYPE_NAMES[targetType] ? targetType : null;
+  if (typeof targetType === 'number') {
+    return Number.isInteger(targetType) && TARGET_TYPE_NAMES[targetType] ? targetType : null;
+  }
   if (typeof targetType === 'string') {
     const lower = targetType.toLowerCase();
-    return SLOT_TARGET_TYPE[lower] ?? null;
+    return Object.hasOwn(SLOT_TARGET_TYPE, lower) ? SLOT_TARGET_TYPE[lower] : null;
   }
   return null;
 }
@@ -359,17 +372,27 @@ export function assertU32Value(value, label) {
   if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
     throw new RangeError(`${label}: expected u32 integer, got ${value}`);
   }
+  return value === 0 ? 0 : value;
+}
+
+function assertFloat32BitsArg(value, label) {
+  if (typeof value !== 'number') {
+    throw new TypeError(`${label}: expected number, got ${typeof value}`);
+  }
   return value;
 }
 
 const f32BitsScratch = new DataView(new ArrayBuffer(4));
 
 export function float32ToBits(value) {
+  assertFloat32BitsArg(value, 'float32ToBits value');
+  if (Number.isNaN(value)) return 0x7fc00000;
   f32BitsScratch.setFloat32(0, value, true);
   return f32BitsScratch.getUint32(0, true);
 }
 
 export function bitsToFloat32(bits) {
+  assertU32Value(bits, 'bitsToFloat32 bits');
   f32BitsScratch.setUint32(0, bits >>> 0, true);
   return f32BitsScratch.getFloat32(0, true);
 }

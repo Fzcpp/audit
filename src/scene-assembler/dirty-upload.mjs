@@ -9,54 +9,136 @@ export const DEFAULT_MAX_MERGE_GAP_BYTES = 64;
 export const VEC_MAT_T_BYTE_OFFSET = 32;
 export const VEC_ORIGIN_BYTE_LENGTH = 8;
 
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
 function requireNonNegativeInt(value, label) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${label}: expected non-negative integer, got ${String(value)}`);
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${label}: expected non-negative integer, got ${describeValue(value)}`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function requirePositiveInt(value, label) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    throw new RangeError(`${label}: expected positive integer, got ${describeValue(value)}`);
   }
   return value;
 }
 
-function requirePositiveInt(value, label) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`${label}: expected positive integer, got ${String(value)}`);
+function readProp(obj, key, label) {
+  try {
+    return obj[key];
+  } catch {
+    throw new TypeError(`${label}: unreadable property ${describeValue(key)}`);
   }
-  return value;
+}
+
+function getIteratorFn(obj) {
+  try {
+    return obj[Symbol.iterator];
+  } catch {
+    return undefined;
+  }
+}
+
+const BUILD_OPTION_KEYS = [
+  'maxMergeGapBytes', 'strideBytes', 'slotSpan',
+  'poolBaseByteOffset', 'baseByteOffset', 'poolByteLength',
+];
+const TRACKER_OPTION_KEYS = [
+  'strideBytes', 'maxMergeGapBytes', 'slotSpan', 'poolBaseByteOffset',
+  'originByteOffset', 'originOffset', 'originByteLength', 'originLength',
+];
+
+function snapshotOptions(options, keys, label, allowNumberShorthand) {
+  if (allowNumberShorthand && typeof options === 'number') {
+    return { maxMergeGapBytes: options };
+  }
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError(`${label}: options must be an object`);
+  }
+  const out = {};
+  for (const key of keys) {
+    const value = readProp(options, key, label);
+    if (value !== undefined) out[key] = value;
+  }
+  return out;
 }
 
 function isTypedArray(value) {
   return value != null && ArrayBuffer.isView(value) && typeof value.length === 'number';
 }
 
+function readOwn(obj, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+  } catch {
+    throw new TypeError(`range: unreadable property ${describeValue(key)}`);
+  }
+}
+
 function isRangeObject(value) {
-  return Boolean(value) && typeof value === 'object' && !Array.isArray(value) && !isTypedArray(value)
-    && (value.start !== undefined || value.end !== undefined || value.byteOffset !== undefined
-      || value.offset !== undefined || value.startByte !== undefined);
+  if (!value || typeof value !== 'object' || Array.isArray(value) || isTypedArray(value)) return false;
+  return readOwn(value, 'start') !== undefined || readOwn(value, 'end') !== undefined
+    || readOwn(value, 'byteOffset') !== undefined || readOwn(value, 'byteLength') !== undefined
+    || readOwn(value, 'offset') !== undefined || readOwn(value, 'length') !== undefined
+    || readOwn(value, 'startByte') !== undefined || readOwn(value, 'endByte') !== undefined;
 }
 
 function readRangeBounds(raw, label) {
   let start;
   let end;
-  if (Array.isArray(raw) || isTypedArray(raw)) {
-    if (raw.length < 2) throw new RangeError(`${label}: range tuple requires [start, end]`);
+  if (Array.isArray(raw)) {
+    let len;
+    try { len = raw.length; } catch { throw new TypeError(`${label}: unreadable range length`); }
+    if (typeof len !== 'number' || len < 2) throw new RangeError(`${label}: range tuple requires [start, end]`);
+    try {
+      start = raw[0];
+      end = raw[1];
+    } catch {
+      throw new TypeError(`${label}: unreadable range tuple element`);
+    }
+  } else if (isTypedArray(raw)) {
+    let len;
+    try { len = raw.length; } catch { throw new TypeError(`${label}: unreadable range length`); }
+    if (typeof len !== 'number' || len < 2) throw new RangeError(`${label}: range tuple requires [start, end]`);
     start = raw[0];
     end = raw[1];
   } else if (raw && typeof raw === 'object') {
-    if (raw.start !== undefined || raw.end !== undefined) {
-      start = raw.start;
-      end = raw.end;
-    } else if (raw.byteOffset !== undefined || raw.byteLength !== undefined) {
-      start = raw.byteOffset;
-      end = raw.byteOffset + raw.byteLength;
-    } else if (raw.offset !== undefined || raw.length !== undefined) {
-      start = raw.offset;
-      end = raw.offset + raw.length;
-    } else if (raw.startByte !== undefined || raw.endByte !== undefined) {
-      start = raw.startByte;
-      end = raw.endByte;
+    const vStart = readOwn(raw, 'start');
+    const vEnd = readOwn(raw, 'end');
+    const vByteOffset = readOwn(raw, 'byteOffset');
+    const vByteLength = readOwn(raw, 'byteLength');
+    const vOffset = readOwn(raw, 'offset');
+    const vLength = readOwn(raw, 'length');
+    const vStartByte = readOwn(raw, 'startByte');
+    const vEndByte = readOwn(raw, 'endByte');
+    if (vStart !== undefined || vEnd !== undefined) {
+      start = vStart;
+      end = vEnd;
+    } else if (vByteOffset !== undefined || vByteLength !== undefined) {
+      start = requireNonNegativeInt(vByteOffset, `${label}.start`);
+      const bl = requireNonNegativeInt(vByteLength, `${label}.byteLength`);
+      end = start + bl;
+      if (!Number.isSafeInteger(end)) throw new RangeError(`${label}.end: expected non-negative integer, got ${describeValue(end)}`);
+    } else if (vOffset !== undefined || vLength !== undefined) {
+      start = requireNonNegativeInt(vOffset, `${label}.start`);
+      const ln = requireNonNegativeInt(vLength, `${label}.length`);
+      end = start + ln;
+      if (!Number.isSafeInteger(end)) throw new RangeError(`${label}.end: expected non-negative integer, got ${describeValue(end)}`);
+    } else if (vStartByte !== undefined || vEndByte !== undefined) {
+      start = vStartByte;
+      end = vEndByte;
     }
   }
-  requireNonNegativeInt(start, `${label}.start`);
-  requireNonNegativeInt(end, `${label}.end`);
+  start = requireNonNegativeInt(start, `${label}.start`);
+  end = requireNonNegativeInt(end, `${label}.end`);
   if (end < start) throw new RangeError(`${label}: end ${end} < start ${start}`);
   return [start, end];
 }
@@ -66,7 +148,7 @@ function readRangeBounds(raw, label) {
 export function mergeByteRanges(ranges, maxGapBytes = 0) {
   requireNonNegativeInt(maxGapBytes, 'maxGapBytes');
   if (ranges == null) return [];
-  if (typeof ranges[Symbol.iterator] !== 'function') {
+  if (typeof ranges === 'string' || typeof getIteratorFn(ranges) !== 'function') {
     throw new TypeError('mergeByteRanges: ranges must be iterable');
   }
   const intervals = [];
@@ -91,13 +173,39 @@ export function mergeByteRanges(ranges, maxGapBytes = 0) {
 function normalizeRangesInput(input, label) {
   if (input === undefined || input === null) return [];
   if (isRangeObject(input)) return [input];
-  if (Array.isArray(input) || isTypedArray(input)) {
-    if (input.length === 2 && typeof input[0] === 'number' && typeof input[1] === 'number') {
-      return [input];
+  if (Array.isArray(input)) {
+    let len;
+    try { len = input.length; } catch { throw new TypeError(`${label}: unreadable ranges length`); }
+    if (len === 2) {
+      let first;
+      let second;
+      try {
+        first = input[0];
+        second = input[1];
+      } catch {
+        throw new TypeError(`${label}: unreadable range tuple element`);
+      }
+      if (typeof first === 'number' && typeof second === 'number') {
+        return [[requireNonNegativeInt(first, `${label}.start`), requireNonNegativeInt(second, `${label}.end`)]];
+      }
     }
-    return Array.from(input);
+    try {
+      return Array.from(input);
+    } catch {
+      throw new TypeError(`${label}: unreadable ranges`);
+    }
   }
-  if (typeof input[Symbol.iterator] === 'function') return Array.from(input);
+  if (isTypedArray(input)) {
+    let len;
+    try { len = input.length; } catch { throw new TypeError(`${label}: unreadable ranges length`); }
+    if (len === 2) {
+      return [[requireNonNegativeInt(input[0], `${label}.start`), requireNonNegativeInt(input[1], `${label}.end`)]];
+    }
+    const out = [];
+    for (let i = 0; i < len; i += 1) out.push(input[i]);
+    return out;
+  }
+  if (typeof getIteratorFn(input) === 'function') return Array.from(input);
   throw new TypeError(`${label}: expected a range or iterable of ranges`);
 }
 
@@ -127,24 +235,42 @@ export function normalizeDirtyRangesBySlot(dirtyRangesBySlot) {
     return bySlot;
   }
   if (Array.isArray(dirtyRangesBySlot)
-    || (typeof dirtyRangesBySlot === 'object' && typeof dirtyRangesBySlot[Symbol.iterator] === 'function')) {
+    || (typeof dirtyRangesBySlot === 'object' && typeof getIteratorFn(dirtyRangesBySlot) === 'function')) {
     for (const item of dirtyRangesBySlot) {
       if (Array.isArray(item)) {
-        if (item.length >= 3 && typeof item[0] === 'number' && typeof item[1] === 'number' && typeof item[2] === 'number') {
-          put(item[0], [[item[1], item[2]]]);
-        } else if (item.length >= 2) {
-          put(item[0], item[1]);
+        let len;
+        try { len = item.length; } catch { throw new TypeError('dirtyRangesBySlot: unreadable entry length'); }
+        let e0;
+        let e1;
+        let e2;
+        try {
+          e0 = len > 0 ? item[0] : undefined;
+          e1 = len > 1 ? item[1] : undefined;
+          e2 = len > 2 ? item[2] : undefined;
+        } catch {
+          throw new TypeError('dirtyRangesBySlot: unreadable tuple entry');
+        }
+        if (len >= 3 && typeof e0 === 'number' && typeof e1 === 'number' && typeof e2 === 'number') {
+          put(e0, [[e1, e2]]);
+        } else if (len >= 2) {
+          put(e0, e1);
         } else {
           throw new TypeError('dirtyRangesBySlot: tuple entries must be [slot, ranges] or [slot, start, end]');
         }
       } else if (item && typeof item === 'object') {
-        const slot = item.slotId !== undefined ? item.slotId
-          : (item.instanceSlot !== undefined ? item.instanceSlot : item.slot);
+        const vSlotId = readOwn(item, 'slotId');
+        const vInstanceSlot = readOwn(item, 'instanceSlot');
+        const vSlot = readOwn(item, 'slot');
+        const slot = vSlotId !== undefined ? vSlotId
+          : (vInstanceSlot !== undefined ? vInstanceSlot : vSlot);
         if (slot === undefined) throw new TypeError('dirtyRangesBySlot: entry requires slotId/instanceSlot');
+        const vRanges = readOwn(item, 'ranges');
+        const vDirtyRanges = readOwn(item, 'dirtyRanges');
+        const vFields = readOwn(item, 'fields');
         let rangesInput;
-        if (item.ranges !== undefined) rangesInput = item.ranges;
-        else if (item.dirtyRanges !== undefined) rangesInput = item.dirtyRanges;
-        else if (item.fields !== undefined) rangesInput = item.fields;
+        if (vRanges !== undefined) rangesInput = vRanges;
+        else if (vDirtyRanges !== undefined) rangesInput = vDirtyRanges;
+        else if (vFields !== undefined) rangesInput = vFields;
         else if (isRangeObject(item)) rangesInput = [item];
         else rangesInput = [];
         put(slot, rangesInput);
@@ -155,21 +281,30 @@ export function normalizeDirtyRangesBySlot(dirtyRangesBySlot) {
     return bySlot;
   }
   if (typeof dirtyRangesBySlot === 'object') {
-    const singleSlot = dirtyRangesBySlot.slotId !== undefined ? dirtyRangesBySlot.slotId
-      : (dirtyRangesBySlot.instanceSlot !== undefined ? dirtyRangesBySlot.instanceSlot : dirtyRangesBySlot.slot);
+    const vSlotId = readOwn(dirtyRangesBySlot, 'slotId');
+    const vInstanceSlot = readOwn(dirtyRangesBySlot, 'instanceSlot');
+    const vSlot = readOwn(dirtyRangesBySlot, 'slot');
+    const singleSlot = vSlotId !== undefined ? vSlotId
+      : (vInstanceSlot !== undefined ? vInstanceSlot : vSlot);
     if (singleSlot !== undefined && typeof singleSlot === 'number') {
+      const vRanges = readOwn(dirtyRangesBySlot, 'ranges');
+      const vDirtyRanges = readOwn(dirtyRangesBySlot, 'dirtyRanges');
       let rangesInput;
-      if (dirtyRangesBySlot.ranges !== undefined) rangesInput = dirtyRangesBySlot.ranges;
-      else if (dirtyRangesBySlot.dirtyRanges !== undefined) rangesInput = dirtyRangesBySlot.dirtyRanges;
+      if (vRanges !== undefined) rangesInput = vRanges;
+      else if (vDirtyRanges !== undefined) rangesInput = vDirtyRanges;
       else if (isRangeObject(dirtyRangesBySlot)) rangesInput = [dirtyRangesBySlot];
       else rangesInput = [];
-      put(singleSlot, rangesInput);
+      put(requireNonNegativeInt(singleSlot, 'instanceSlot'), rangesInput);
       return bySlot;
     }
     for (const key of Object.keys(dirtyRangesBySlot)) {
+      if (!/^(0|[1-9]\d*)$/.test(key)) {
+        throw new TypeError(`dirtyRangesBySlot: expected integer slot key, got ${key}`);
+      }
       const slot = Number(key);
-      if (!Number.isInteger(slot)) throw new TypeError(`dirtyRangesBySlot: expected integer slot key, got ${key}`);
-      put(slot, dirtyRangesBySlot[key]);
+      let rangesValue;
+      try { rangesValue = dirtyRangesBySlot[key]; } catch { throw new TypeError(`dirtyRangesBySlot: unreadable slot ${key}`); }
+      put(slot, rangesValue);
     }
     return bySlot;
   }
@@ -206,24 +341,24 @@ function makeUploadBatch(slotStart, slotCount, byteOffset, byteLength, slotSpan,
 // - Across consecutive slots sharing the same [byteOffset, byteEnd) span, slotCount is grouped
 //   so backends can emit contiguous slot runs instead of one upload call per field.
 export function buildUploadBatches(dirtyRangesBySlot, options = {}) {
-  if (typeof options === 'number') options = { maxMergeGapBytes: options };
-  if (options === null || typeof options !== 'object') {
-    throw new TypeError('buildUploadBatches: options must be an object or maxMergeGapBytes number');
-  }
-  const maxMergeGapBytes = options.maxMergeGapBytes !== undefined
-    ? requireNonNegativeInt(options.maxMergeGapBytes, 'maxMergeGapBytes')
+  const opts = snapshotOptions(options, BUILD_OPTION_KEYS, 'buildUploadBatches', true);
+  const maxMergeGapBytes = opts.maxMergeGapBytes !== undefined
+    ? requireNonNegativeInt(opts.maxMergeGapBytes, 'maxMergeGapBytes')
     : DEFAULT_MAX_MERGE_GAP_BYTES;
-  const strideBytes = options.strideBytes !== undefined
-    ? requirePositiveInt(options.strideBytes, 'strideBytes')
+  const strideBytes = opts.strideBytes !== undefined
+    ? requirePositiveInt(opts.strideBytes, 'strideBytes')
     : DEFAULT_STRIDE_BYTES;
-  const slotSpan = options.slotSpan !== undefined
-    ? requirePositiveInt(options.slotSpan, 'slotSpan')
+  const slotSpan = opts.slotSpan !== undefined
+    ? requirePositiveInt(opts.slotSpan, 'slotSpan')
     : strideBytes;
   if (slotSpan < strideBytes) throw new RangeError('buildUploadBatches: slotSpan must be >= strideBytes');
-  const poolBase = options.poolBaseByteOffset !== undefined
-    ? requireNonNegativeInt(options.poolBaseByteOffset, 'poolBaseByteOffset')
-    : (options.baseByteOffset !== undefined
-      ? requireNonNegativeInt(options.baseByteOffset, 'baseByteOffset') : 0);
+  const poolBase = opts.poolBaseByteOffset !== undefined
+    ? requireNonNegativeInt(opts.poolBaseByteOffset, 'poolBaseByteOffset')
+    : (opts.baseByteOffset !== undefined
+      ? requireNonNegativeInt(opts.baseByteOffset, 'baseByteOffset') : 0);
+  const poolByteLengthOpt = opts.poolByteLength !== undefined
+    ? requireNonNegativeInt(opts.poolByteLength, 'poolByteLength')
+    : undefined;
 
   const normalized = normalizeDirtyRangesBySlot(dirtyRangesBySlot);
   const perSlot = new Map();
@@ -275,8 +410,8 @@ export function buildUploadBatches(dirtyRangesBySlot, options = {}) {
   const touchedSlotCount = perSlot.size;
   const touchedSlotsBytes = touchedSlotCount * strideBytes;
   const maxSlot = batches.reduce((m, b) => Math.max(m, b.slotStart + b.slotCount), 0);
-  const fullPoolBytes = options.poolByteLength !== undefined
-    ? options.poolByteLength
+  const fullPoolBytes = poolByteLengthOpt !== undefined
+    ? poolByteLengthOpt
     : Math.max(touchedSlotsBytes, maxSlot * slotSpan);
   const savedVsSlotsBytes = Math.max(0, touchedSlotsBytes - uploadSpanBytes);
   const savedVsPoolBytes = Math.max(0, fullPoolBytes - uploadSpanBytes);
@@ -320,33 +455,33 @@ export function buildUploadBatches(dirtyRangesBySlot, options = {}) {
 
 export class UploadTracker {
   constructor(strideBytes = DEFAULT_STRIDE_BYTES, options = {}) {
-    if (strideBytes !== null && typeof strideBytes === 'object') {
-      options = strideBytes;
-      strideBytes = options.strideBytes !== undefined ? options.strideBytes : DEFAULT_STRIDE_BYTES;
-    }
-    if (options === null || typeof options !== 'object') {
-      throw new TypeError('createUploadTracker: options must be an object');
+    let opts;
+    if (strideBytes !== null && typeof strideBytes === 'object' && !Array.isArray(strideBytes)) {
+      opts = snapshotOptions(strideBytes, TRACKER_OPTION_KEYS, 'createUploadTracker', false);
+      strideBytes = opts.strideBytes !== undefined ? opts.strideBytes : DEFAULT_STRIDE_BYTES;
+    } else {
+      opts = snapshotOptions(options, TRACKER_OPTION_KEYS, 'createUploadTracker', false);
     }
     this.strideBytes = requirePositiveInt(strideBytes, 'strideBytes');
-    this.maxMergeGapBytes = options.maxMergeGapBytes !== undefined
-      ? requireNonNegativeInt(options.maxMergeGapBytes, 'maxMergeGapBytes')
+    this.maxMergeGapBytes = opts.maxMergeGapBytes !== undefined
+      ? requireNonNegativeInt(opts.maxMergeGapBytes, 'maxMergeGapBytes')
       : DEFAULT_MAX_MERGE_GAP_BYTES;
-    this.slotSpan = options.slotSpan !== undefined
-      ? requirePositiveInt(options.slotSpan, 'slotSpan')
+    this.slotSpan = opts.slotSpan !== undefined
+      ? requirePositiveInt(opts.slotSpan, 'slotSpan')
       : this.strideBytes;
     if (this.slotSpan < this.strideBytes) {
       throw new RangeError('createUploadTracker: slotSpan must be >= strideBytes');
     }
-    this.poolBaseByteOffset = options.poolBaseByteOffset !== undefined
-      ? requireNonNegativeInt(options.poolBaseByteOffset, 'poolBaseByteOffset') : 0;
-    this.originByteOffset = options.originByteOffset !== undefined
-      ? requireNonNegativeInt(options.originByteOffset, 'originByteOffset')
-      : (options.originOffset !== undefined
-        ? requireNonNegativeInt(options.originOffset, 'originOffset') : VEC_MAT_T_BYTE_OFFSET);
-    this.originByteLength = options.originByteLength !== undefined
-      ? requirePositiveInt(options.originByteLength, 'originByteLength')
-      : (options.originLength !== undefined
-        ? requirePositiveInt(options.originLength, 'originLength') : VEC_ORIGIN_BYTE_LENGTH);
+    this.poolBaseByteOffset = opts.poolBaseByteOffset !== undefined
+      ? requireNonNegativeInt(opts.poolBaseByteOffset, 'poolBaseByteOffset') : 0;
+    this.originByteOffset = opts.originByteOffset !== undefined
+      ? requireNonNegativeInt(opts.originByteOffset, 'originByteOffset')
+      : (opts.originOffset !== undefined
+        ? requireNonNegativeInt(opts.originOffset, 'originOffset') : VEC_MAT_T_BYTE_OFFSET);
+    this.originByteLength = opts.originByteLength !== undefined
+      ? requirePositiveInt(opts.originByteLength, 'originByteLength')
+      : (opts.originLength !== undefined
+        ? requirePositiveInt(opts.originLength, 'originLength') : VEC_ORIGIN_BYTE_LENGTH);
     if (this.originByteOffset + this.originByteLength > this.strideBytes) {
       throw new RangeError('createUploadTracker: origin byte range exceeds strideBytes');
     }
@@ -402,34 +537,58 @@ export class UploadTracker {
   }
 
   markOriginDirty(instanceSlotOrSlots, byteOffsetOrOptions, byteLength) {
-    if (Array.isArray(instanceSlotOrSlots) || isTypedArray(instanceSlotOrSlots)) {
-      const slots = Array.from(instanceSlotOrSlots);
-      for (const slot of slots) requireNonNegativeInt(slot, 'instanceSlot');
+    const resolveOrigin = () => {
+      let offset = this.originByteOffset;
+      let length = this.originByteLength;
       if (typeof byteOffsetOrOptions === 'number') {
-        requireNonNegativeInt(byteOffsetOrOptions, 'originByteOffset');
-        requireNonNegativeInt(byteLength !== undefined ? byteLength : this.originByteLength, 'originByteLength');
-      } else if (byteOffsetOrOptions && typeof byteOffsetOrOptions === 'object') {
-        if (byteOffsetOrOptions.byteOffset !== undefined) requireNonNegativeInt(byteOffsetOrOptions.byteOffset, 'originByteOffset');
-        else if (byteOffsetOrOptions.offset !== undefined) requireNonNegativeInt(byteOffsetOrOptions.offset, 'originByteOffset');
-        if (byteOffsetOrOptions.byteLength !== undefined) requireNonNegativeInt(byteOffsetOrOptions.byteLength, 'originByteLength');
-        else if (byteOffsetOrOptions.length !== undefined) requireNonNegativeInt(byteOffsetOrOptions.length, 'originByteLength');
+        offset = requireNonNegativeInt(byteOffsetOrOptions, 'originByteOffset');
+        length = byteLength !== undefined
+          ? requireNonNegativeInt(byteLength, 'originByteLength')
+          : this.originByteLength;
+      } else if (byteOffsetOrOptions === undefined || byteOffsetOrOptions === null) {
+        // defaults
+      } else if (typeof byteOffsetOrOptions === 'object' && !Array.isArray(byteOffsetOrOptions)) {
+        const vByteOffset = readProp(byteOffsetOrOptions, 'byteOffset', 'markOriginDirty');
+        const vOffset = readProp(byteOffsetOrOptions, 'offset', 'markOriginDirty');
+        const vByteLength = readProp(byteOffsetOrOptions, 'byteLength', 'markOriginDirty');
+        const vLength = readProp(byteOffsetOrOptions, 'length', 'markOriginDirty');
+        if (vByteOffset !== undefined) offset = requireNonNegativeInt(vByteOffset, 'originByteOffset');
+        else if (vOffset !== undefined) offset = requireNonNegativeInt(vOffset, 'originByteOffset');
+        if (vByteLength !== undefined) length = requireNonNegativeInt(vByteLength, 'originByteLength');
+        else if (vLength !== undefined) length = requireNonNegativeInt(vLength, 'originByteLength');
+      } else {
+        throw new TypeError('markOriginDirty: byteOffsetOrOptions must be a number, options object, null, or undefined');
       }
-      for (const slot of slots) this.markOriginDirty(slot, byteOffsetOrOptions, byteLength);
+      if (offset + length > this.strideBytes) {
+        throw new RangeError(
+          `markOriginDirty: range [${offset}, ${offset + length}) exceeds strideBytes ${this.strideBytes}`,
+        );
+      }
+      return [offset, length];
+    };
+    if (Array.isArray(instanceSlotOrSlots) || isTypedArray(instanceSlotOrSlots)) {
+      const slots = [];
+      if (Array.isArray(instanceSlotOrSlots)) {
+        let len;
+        try { len = instanceSlotOrSlots.length; } catch { throw new TypeError('markOriginDirty: unreadable slots length'); }
+        for (let i = 0; i < len; i += 1) {
+          let slot;
+          try { slot = instanceSlotOrSlots[i]; } catch { throw new TypeError('markOriginDirty: unreadable slot entry'); }
+          slots.push(requireNonNegativeInt(slot, 'instanceSlot'));
+        }
+      } else {
+        let len;
+        try { len = instanceSlotOrSlots.length; } catch { throw new TypeError('markOriginDirty: unreadable slots length'); }
+        for (let i = 0; i < len; i += 1) slots.push(requireNonNegativeInt(instanceSlotOrSlots[i], 'instanceSlot'));
+      }
+      const [offset, length] = resolveOrigin();
+      for (const slot of slots) {
+        if (length > 0) this.markInstanceFieldDirty(slot, offset, length);
+        else requireNonNegativeInt(slot, 'instanceSlot');
+      }
       return slots.map((slot) => this.getDirtyRanges(slot));
     }
-    let offset = this.originByteOffset;
-    let length = this.originByteLength;
-    if (typeof byteOffsetOrOptions === 'number') {
-      offset = requireNonNegativeInt(byteOffsetOrOptions, 'originByteOffset');
-      length = byteLength !== undefined
-        ? requireNonNegativeInt(byteLength, 'originByteLength')
-        : this.originByteLength;
-    } else if (byteOffsetOrOptions && typeof byteOffsetOrOptions === 'object') {
-      if (byteOffsetOrOptions.byteOffset !== undefined) offset = requireNonNegativeInt(byteOffsetOrOptions.byteOffset, 'originByteOffset');
-      else if (byteOffsetOrOptions.offset !== undefined) offset = requireNonNegativeInt(byteOffsetOrOptions.offset, 'originByteOffset');
-      if (byteOffsetOrOptions.byteLength !== undefined) length = requireNonNegativeInt(byteOffsetOrOptions.byteLength, 'originByteLength');
-      else if (byteOffsetOrOptions.length !== undefined) length = requireNonNegativeInt(byteOffsetOrOptions.length, 'originByteLength');
-    }
+    const [offset, length] = resolveOrigin();
     return this.markInstanceFieldDirty(instanceSlotOrSlots, offset, length);
   }
 
@@ -468,12 +627,13 @@ export class UploadTracker {
 
   buildUploadBatches(dirtyRangesBySlot, options = {}) {
     const source = dirtyRangesBySlot === undefined ? this.getDirtyRangesBySlot() : dirtyRangesBySlot;
+    const opts = snapshotOptions(options, BUILD_OPTION_KEYS, 'buildUploadBatches', true);
     return buildUploadBatches(source, {
       strideBytes: this.strideBytes,
       slotSpan: this.slotSpan,
       poolBaseByteOffset: this.poolBaseByteOffset,
       maxMergeGapBytes: this.maxMergeGapBytes,
-      ...options,
+      ...opts,
     });
   }
 
@@ -490,7 +650,7 @@ export class UploadTracker {
   }
 
   consumeUploads(options = {}) {
-    if (typeof options === 'number') options = { maxMergeGapBytes: options };
+    const opts = snapshotOptions(options, BUILD_OPTION_KEYS, 'consumeUploads', true);
     const dirty = this.getDirtyRangesBySlot();
     const hadMarks = this._markCount;
     const markedBytes = this._markedBytesTotal;
@@ -498,8 +658,8 @@ export class UploadTracker {
       strideBytes: this.strideBytes,
       slotSpan: this.slotSpan,
       poolBaseByteOffset: this.poolBaseByteOffset,
-      maxMergeGapBytes: options.maxMergeGapBytes !== undefined ? options.maxMergeGapBytes : this.maxMergeGapBytes,
-      ...options,
+      maxMergeGapBytes: opts.maxMergeGapBytes !== undefined ? opts.maxMergeGapBytes : this.maxMergeGapBytes,
+      ...opts,
     });
     const uploadBytes = batches.uploadBytes;
     const savedByDedupe = Math.max(0, markedBytes - uploadBytes);

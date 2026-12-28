@@ -200,12 +200,26 @@ function validateTypedValue(value, valueType, label) {
   throw new RangeError(`${label}: unsupported valueType '${valueType}'`);
 }
 
+function assertWriteByteOffset(byteOffset, valueType, view, label, visibleBpe) {
+  // SET_VISIBLE alignment follows the resolved visible element size (1-byte
+  // alignment for u8 pools, 2 for u16), matching applySlotOps which aligns by
+  // the target view's BYTES_PER_ELEMENT. Non-visible writes align by value type.
+  const alignment = view === 'visible'
+    ? ((Number.isInteger(visibleBpe) && visibleBpe >= 1) ? visibleBpe : 2)
+    : (TYPE_BYTES[valueType] || 4);
+  if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset % alignment !== 0) {
+    throw new RangeError(`${label}: byteOffset must be a non-negative ${alignment}-byte aligned integer, got ${String(byteOffset)}`);
+  }
+}
+
 function buildOpForWrite(write) {
   const { view, valueType, byteOffset, value } = write;
   if (view === 'visible' || write.opcode === SET_VISIBLE) {
     if (value !== 0 && value !== 1) throw new RangeError(`SET_VISIBLE value must be 0 or 1, got ${value}`);
+    assertWriteByteOffset(byteOffset, 'u16', 'visible', `SET_VISIBLE@${String(byteOffset)}`, write.visibleElementBytes);
     return [SET_VISIBLE, byteOffset, value];
   }
+  assertWriteByteOffset(byteOffset, valueType, view, `${valueType}@${String(byteOffset)}`);
   if (valueType === 'f32') {
     return [SET_F32, byteOffset, validateTypedValue(value, 'f32', `SET_F32@${byteOffset}`)];
   }
@@ -339,6 +353,7 @@ function compileInternal(inputEntries, options, mode) {
   let dirtyMask = 0;
   const rawRanges = [];
   const pendingWrites = [];
+  const borderStylesRecord = {};
   const knownPropsSeen = new Set();
 
   const addUnknown = (rawProperty) => {
@@ -361,19 +376,35 @@ function compileInternal(inputEntries, options, mode) {
   };
 
   const emitWrites = (propertyName, writes, localMask) => {
-    dirtyMask |= localMask;
-    for (const write of writes) {
-      const viewPoolBase = write.poolByteOffset !== undefined ? write.poolByteOffset : poolOffsetForView(write.view);
-      const normalized = { ...write, poolByteOffset: viewPoolBase };
-      if (normalized.view === 'visible' || normalized.opcode === SET_VISIBLE) {
-        normalized.visibleElementBytes = resolveVisibleBpe(normalized);
+    const pendingBefore = pendingWrites.length;
+    const opsBefore = out.ops.length;
+    const rangesBefore = rawRanges.length;
+    const stagedOps = [];
+    const stagedRanges = [];
+    try {
+      for (const write of writes) {
+        const viewPoolBase = write.poolByteOffset !== undefined ? write.poolByteOffset : poolOffsetForView(write.view);
+        const normalized = { ...write, poolByteOffset: viewPoolBase };
+        if (normalized.view === 'visible' || normalized.opcode === SET_VISIBLE) {
+          normalized.visibleElementBytes = resolveVisibleBpe(normalized);
+        }
+        const op = buildOpForWrite(normalized);
+        normalized.opcode = op[0];
+        pendingWrites.push(normalized);
+        stagedOps.push(op);
+        const range = describeWriteRange(normalized);
+        stagedRanges.push([range.start, range.end]);
       }
-      pendingWrites.push(normalized);
-      out.ops.push(buildOpForWrite(normalized));
-      const range = describeWriteRange(normalized);
-      rawRanges.push([range.start, range.end]);
+      for (const op of stagedOps) out.ops.push(op);
+      for (const range of stagedRanges) rawRanges.push(range);
+      dirtyMask |= localMask;
+      if (localMask & DIRTY_MASK.LAYOUT) out.layoutProperties.push(propertyName);
+    } catch (err) {
+      pendingWrites.length = pendingBefore;
+      out.ops.length = opsBefore;
+      rawRanges.length = rangesBefore;
+      throw err;
     }
-    if (localMask & DIRTY_MASK.LAYOUT) out.layoutProperties.push(propertyName);
   };
 
   const makeNumericF32Write = (byteOffset, value, view = 'f32') => ({
@@ -691,7 +722,13 @@ function compileInternal(inputEntries, options, mode) {
         const lower = text.toLowerCase();
         if (lower === 'none') {
           const writes = [];
-          const fillPrimParam = Number.isInteger(ctx.fillPrimParam) ? ctx.fillPrimParam : encodePrimParam(PRIM_MODE.FILL, ctx.subFlags || 0);
+          const fillPrimParam = ctx.fillPrimParam !== undefined ? ctx.fillPrimParam : encodePrimParam(PRIM_MODE.FILL, ctx.subFlags || 0);
+          // Encodable primParam domain is primMode + subFlags*256 in [0, 65295]
+          // (see encodePrimParam/decodePrimParam); the fallback above yields
+          // 256*subFlags for FILL, so the bound must cover the full domain.
+          if (!Number.isInteger(fillPrimParam) || fillPrimParam < 0 || fillPrimParam > 65295) {
+            throw new RangeError(`background-image: fillPrimParam ${fillPrimParam} must be an integer encodable primParam in [0, 65295]`);
+          }
           if (opts.setPrimMode !== false && ctx.setPrimMode !== false && !override) {
             writes.push(makeNumericF32Write(V_PRIM_PARAM, fillPrimParam, 'f32'));
           }
@@ -766,9 +803,10 @@ function compileInternal(inputEntries, options, mode) {
           return;
         }
         const styleKw = desc.transformValue(value, valueCtx);
-        const stylesCtx = ctx.borderStyles || {};
         const styleSide = desc.quadSide || 'all';
-        stylesCtx[styleSide] = styleKw;
+        // ctx may be shared/frozen across compiles; never mutate the caller's map.
+        // Keep an internal per-compile record instead of writing back into ctx.
+        borderStylesRecord[styleSide] = styleKw;
 
         if (override) {
           const view = override.view || 'f32';
@@ -1232,11 +1270,22 @@ export function applyCompiledStyleOps(target, compiled, dirtyRanges) {
 export function buildStatePatchTable(compiled, valueTypes) {
   if (!compiled || !Array.isArray(compiled.ops)) throw new TypeError('buildStatePatchTable: expected compiled result');
   const table = [];
+  const codeFor = (op) => {
+    const fallback = op === SET_F32 ? PATCH_VALUE_TYPES.F32 : (op === SET_U32 ? PATCH_VALUE_TYPES.U32 : PATCH_VALUE_TYPES.I32);
+    const key = op === SET_F32 ? 'F32' : (op === SET_U32 ? 'U32' : 'I32');
+    if (!valueTypes || typeof valueTypes !== 'object') return fallback;
+    const provided = valueTypes[key];
+    if (provided === undefined) return fallback;
+    if (!Number.isInteger(provided) || provided < 1 || provided > 6) {
+      throw new RangeError(`buildStatePatchTable: valueTypes.${key} must be an integer patch code in [1, 6], got ${String(provided)}`);
+    }
+    return provided;
+  };
   for (const op of compiled.ops) {
     if (!Array.isArray(op)) continue;
-    if (op[0] === SET_F32) table.push([op[1], valueTypes ? valueTypes.F32 : PATCH_VALUE_TYPES.F32, op[2]]);
-    else if (op[0] === SET_U32) table.push([op[1], valueTypes ? valueTypes.U32 : PATCH_VALUE_TYPES.U32, op[2]]);
-    else if (op[0] === SET_I32) table.push([op[1], valueTypes ? valueTypes.I32 : PATCH_VALUE_TYPES.I32, op[2]]);
+    if (op[0] === SET_F32) table.push([op[1], codeFor(SET_F32), op[2]]);
+    else if (op[0] === SET_U32) table.push([op[1], codeFor(SET_U32), op[2]]);
+    else if (op[0] === SET_I32) table.push([op[1], codeFor(SET_I32), op[2]]);
     else if (op[0] === APPLY_STATE_PATCH && Array.isArray(op[2])) {
       for (const entry of op[2]) table.push([entry[0], entry[1], entry[2]]);
     }

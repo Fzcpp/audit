@@ -2,8 +2,36 @@ import { readGlyphAdvanceFromSource, createKerningLookup, numericOrUndefined } f
 
 const DEFAULT_WHITE_SPACE = 'normal';
 
+// String() on a hostile object (throwing toString/valueOf/Symbol.toPrimitive,
+// a revoked Proxy, or a Symbol() value) must degrade to the fallback instead
+// of escaping the public contract. Callers pass either a string result or a
+// per-call-site sentinel ('' / undefined) and decide what it means.
+function safeString(value, fallback) {
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+}
+
+function safeToLowerString(value, fallback) {
+  try {
+    return String(value).toLowerCase();
+  } catch {
+    return fallback;
+  }
+}
+
+function safeIsObject(v) {
+  try {
+    return v != null && typeof v === 'object';
+  } catch {
+    return false;
+  }
+}
+
 export function iterateCodePoints(text, callback) {
-  const s = text == null ? '' : String(text);
+  const s = text == null ? '' : safeString(text, '');
   const fn = typeof callback === 'function' ? callback : null;
   let count = 0;
   for (let i = 0; i < s.length; ) {
@@ -16,7 +44,7 @@ export function iterateCodePoints(text, callback) {
 }
 
 export function codePointsOf(text) {
-  const s = text == null ? '' : String(text);
+  const s = text == null ? '' : safeString(text, '');
   let count = 0;
   for (let i = 0; i < s.length; ) {
     i += s.codePointAt(i) > 0xffff ? 2 : 1;
@@ -34,7 +62,7 @@ export function codePointsOf(text) {
 }
 
 export function countCodePoints(text) {
-  const s = text == null ? '' : String(text);
+  const s = text == null ? '' : safeString(text, '');
   let count = 0;
   for (let i = 0; i < s.length; i += 1) {
     const unit = s.charCodeAt(i);
@@ -117,8 +145,39 @@ function toFiniteNumber(value, fallback) {
   return fallback;
 }
 
+// Length of an array-like backing store, or 0 when it is missing or its
+// length is not a non-negative safe integer (throwing length getters and
+// revoked Proxies included). Bounds every count sanitization and every
+// cross-pen read so hostile backing shapes collapse to a safe bound.
+function safeArrayishLength(arr) {
+  if (arr == null) return 0;
+  try {
+    const len = arr.length;
+    return (typeof len === 'number' && Number.isSafeInteger(len) && len >= 0) ? len : 0;
+  } catch {
+    return 0;
+  }
+}
+
+// Valid glyph count from a pen: a non-negative safe integer no larger than
+// the backing codePoints length. Out-of-range, fractional, NaN, Infinity,
+// negative, BigInt, string or otherwise non-number counts collapse to the
+// backing length, so a hostile `count` can never drive its own diff loops
+// out of bounds (reading undefined) or trigger an oversized Float32Array.
+// Cross-pen reads are additionally bounded by each pen's backing lengths
+// in diffPenPositionsInner.
+function sanitizeGlyphCount(rawCount, backingLength) {
+  const backing = (typeof backingLength === 'number' && Number.isSafeInteger(backingLength) && backingLength >= 0)
+    ? backingLength
+    : 0;
+  if (typeof rawCount === 'number' && Number.isSafeInteger(rawCount) && rawCount >= 0 && rawCount <= backing) {
+    return rawCount;
+  }
+  return backing;
+}
+
 function normalizeTextAlign(align) {
-  const a = String(align == null ? 'left' : align).toLowerCase();
+  const a = safeToLowerString(align == null ? 'left' : align, '');
   if (a === 'center' || a === 'right' || a === 'left' || a === 'start' || a === 'end' || a === 'justify') return a;
   return 'left';
 }
@@ -198,8 +257,30 @@ function resolvePenOutPositional(out, count) {
     ox = undefined;
     ow = undefined;
   }
-  if (isTypedBufferView(ocp) && isTypedBufferView(ox) && isTypedBufferView(ow)
-    && ocp.length >= count && ox.length >= count && ow.length >= count) {
+  // Detached-buffer views whose buffer was detached after construction
+  // report a zero length in current engines (only a view created over an
+  // already-detached buffer keeps its nominal length), so the length
+  // check below rejects detached views in practice. A guarded probe
+  // round-trip also rejects any view that does not retain writes.
+  let usable = isTypedBufferView(ocp) && isTypedBufferView(ox) && isTypedBufferView(ow)
+    && ocp.length >= count && ox.length >= count && ow.length >= count;
+  if (usable && count > 0) {
+    try {
+      const ocpLenBefore = ocp.length;
+      const oxLenBefore = ox.length;
+      const owLenBefore = ow.length;
+      const ocp0 = ocp[0];
+      const ox0 = ox[0];
+      const ow0 = ow[0];
+      ocp[0] = ocp0;
+      ox[0] = ox0;
+      ow[0] = ow0;
+      usable = ocp.length === ocpLenBefore && ox.length === oxLenBefore && ow.length === owLenBefore;
+    } catch {
+      usable = false;
+    }
+  }
+  if (usable) {
     return [
       ocp.subarray(0, count),
       ox.subarray(0, count),
@@ -602,37 +683,48 @@ function countWrapLines(codePoints, widths, kernPrevArr, n, wrapLimit) {
 }
 
 export function penRun(spec = {}) {
-  if (spec == null || typeof spec !== 'object') spec = {};
-  const text = spec.text == null ? '' : String(spec.text);
-  const fontKeyId = spec.fontKeyId !== undefined ? spec.fontKeyId : 0;
-  const letterSpacing = toFiniteNumber(spec.letterSpacing, 0);
-  const includeLetterSpacingInRef = spec.advancesIncludeLetterSpacing === true || spec.letterSpacingIncluded === true;
+  if (!safeIsObject(spec)) spec = {};
+  const textRaw = safeField(spec, 'text');
+  const text = textRaw == null ? '' : safeString(textRaw, '');
+  const fontKeyIdRaw = safeField(spec, 'fontKeyId');
+  const fontKeyId = fontKeyIdRaw !== undefined ? fontKeyIdRaw : 0;
+  const letterSpacing = toFiniteNumber(safeField(spec, 'letterSpacing'), 0);
+  const includeLetterSpacingInRef = safeField(spec, 'advancesIncludeLetterSpacing') === true || safeField(spec, 'letterSpacingIncluded') === true;
   const letterSpacingToAdd = includeLetterSpacingInRef ? 0 : letterSpacing;
-  const whiteSpace = String(spec.whiteSpace == null ? DEFAULT_WHITE_SPACE : spec.whiteSpace).toLowerCase();
-  const textAlign = normalizeTextAlign(spec.textAlign);
-  const lineHeight = toFiniteNumber(spec.lineHeight, 0);
-  const intrinsicWidthIsolation = spec.intrinsicWidthIsolation;
-  const fixedWidth = spec.fixedWidth;
+  const whiteSpaceRaw = safeField(spec, 'whiteSpace');
+  const whiteSpace = safeToLowerString(whiteSpaceRaw == null ? DEFAULT_WHITE_SPACE : whiteSpaceRaw, '');
+  const textAlign = normalizeTextAlign(safeField(spec, 'textAlign'));
+  const lineHeight = toFiniteNumber(safeField(spec, 'lineHeight'), 0);
+  const intrinsicWidthIsolation = safeField(spec, 'intrinsicWidthIsolation');
+  const fixedWidth = safeField(spec, 'fixedWidth');
 
   const fixedWidthNum = typeof fixedWidth === 'number' && Number.isFinite(fixedWidth)
     ? Math.fround(fixedWidth)
     : undefined;
   const hasExplicitFixedWidth = fixedWidth === true || fixedWidthNum !== undefined;
-  const availWidthRaw = spec.availWidth !== undefined && spec.availWidth !== null
-    ? toFiniteNumber(spec.availWidth, NaN)
+  const availWidthField = safeField(spec, 'availWidth');
+  const availWidthRaw = availWidthField !== undefined && availWidthField !== null
+    ? toFiniteNumber(availWidthField, NaN)
     : undefined;
   const availWidth = Number.isFinite(availWidthRaw) ? Math.fround(availWidthRaw) : undefined;
 
-  const advancesRef = spec.advancesRef ?? spec.advanceProvider ?? spec.cache ?? spec.advanceTable ?? spec.glyphAdvances ?? null;
-  const advanceResolverArg = spec.advanceResolverArg ?? spec.advanceProviderArg ?? spec.resolverArg;
+  const advancesRef = safeField(spec, 'advancesRef') ?? safeField(spec, 'advanceProvider') ?? safeField(spec, 'cache') ?? safeField(spec, 'advanceTable') ?? safeField(spec, 'glyphAdvances') ?? null;
+  const advanceResolverArg = safeField(spec, 'advanceResolverArg') ?? safeField(spec, 'advanceProviderArg') ?? safeField(spec, 'resolverArg');
 
-  const kerningResolver = spec.kerningResolver;
-  const kerningTableRaw = spec.kerningTable ?? spec.kerning ?? spec.compactKerning ?? spec.kernTable ?? null;
+  const kerningResolver = safeField(spec, 'kerningResolver');
+  const kerningTableRaw = safeField(spec, 'kerningTable') ?? safeField(spec, 'kerning') ?? safeField(spec, 'compactKerning') ?? safeField(spec, 'kernTable') ?? null;
 
-  const dirRtl = String(spec.direction || '').toLowerCase() === 'rtl';
-  const boxX = spec.x !== undefined ? spec.x : (spec.boxX !== undefined ? spec.boxX : spec.left);
+  const directionRaw = safeField(spec, 'direction');
+  const dirRtl = safeToLowerString(directionRaw || '', '') === 'rtl';
+  const xField = safeField(spec, 'x');
+  const boxXField = safeField(spec, 'boxX');
+  const boxX = xField !== undefined ? xField : (boxXField !== undefined ? boxXField : safeField(spec, 'left'));
 
   const out = safeField(spec, 'out') || safeField(spec, 'penOut') || safeField(spec, 'buffer') || null;
+
+  const fixedLineCountField = safeField(spec, 'fixedLineCount');
+  const fixedLineCountNum = toFiniteNumber(fixedLineCountField !== undefined ? fixedLineCountField : safeField(spec, 'lineClamp'), NaN);
+  const epochField = safeField(spec, 'epoch');
 
   return penRunCore(
     text,
@@ -641,33 +733,33 @@ export function penRun(spec = {}) {
     advanceResolverArg,
     kerningResolver,
     kerningTableRaw,
-    spec.advancesRef ?? null,
+    safeField(spec, 'advancesRef') ?? null,
     letterSpacingToAdd,
     letterSpacing,
     whiteSpace,
     textAlign,
     lineHeight,
-    spec.baselineY,
-    spec.ascent,
+    safeField(spec, 'baselineY'),
+    safeField(spec, 'ascent'),
     boxX,
     fixedWidthNum,
     hasExplicitFixedWidth,
     availWidth,
     intrinsicWidthIsolation,
-    spec.direction,
+    directionRaw,
     dirRtl,
-    toFiniteNumber(spec.fixedLineCount !== undefined ? spec.fixedLineCount : spec.lineClamp, NaN),
-    spec.hasFirstLine,
-    spec.hasFirstLineRule,
-    spec.hasEmptySelector,
-    spec.hasHasSelector,
-    spec.fontGenerationMismatch,
-    spec.metricsRevMismatch,
-    spec.fontProfileMismatch,
-    spec.prebakedFontUnverified,
-    spec.prebakedVerified,
-    spec.metricsRev,
-    spec.epoch !== undefined ? spec.epoch : spec.fontGeneration,
+    fixedLineCountNum,
+    safeField(spec, 'hasFirstLine'),
+    safeField(spec, 'hasFirstLineRule'),
+    safeField(spec, 'hasEmptySelector'),
+    safeField(spec, 'hasHasSelector'),
+    safeField(spec, 'fontGenerationMismatch'),
+    safeField(spec, 'metricsRevMismatch'),
+    safeField(spec, 'fontProfileMismatch'),
+    safeField(spec, 'prebakedFontUnverified'),
+    safeField(spec, 'prebakedVerified'),
+    safeField(spec, 'metricsRev'),
+    epochField !== undefined ? epochField : safeField(spec, 'fontGeneration'),
     out,
   );
 }
@@ -808,7 +900,7 @@ function diffPenPositionsInner(prevPenOrResult, nextPenOrResult, optionsIn = {})
   if (prev && next && isGenerationChanged(prev, next)) {
     const prevCnt = safeField(prev, 'count');
     const prevCp = safeField(prev, 'codePoints');
-    const c = prevCnt !== undefined ? prevCnt : (prevCp ? prevCp.length : 0);
+    const c = sanitizeGlyphCount(prevCnt, safeArrayishLength(prevCp));
     return {
       sameTopology: false,
       topologyChanged: true,
@@ -839,13 +931,18 @@ function diffPenPositionsInner(prevPenOrResult, nextPenOrResult, optionsIn = {})
     return missingPenResult();
   }
 
+  const prevCpLen = safeArrayishLength(prevCp0);
+  const nextCpLen = safeArrayishLength(nextCp0);
+  const prevXLen = safeArrayishLength(prevX0);
+  const nextXLen = safeArrayishLength(nextX0);
   const prevCountRaw = safeField(prev, 'count');
   const nextCountRaw = safeField(next, 'count');
-  const prevCount = prevCountRaw !== undefined ? prevCountRaw : prevCp0.length;
-  const nextCount = nextCountRaw !== undefined ? nextCountRaw : nextCp0.length;
+  const prevCount = sanitizeGlyphCount(prevCountRaw, Math.min(prevCpLen, prevXLen));
+  const nextCount = sanitizeGlyphCount(nextCountRaw, Math.min(nextCpLen, nextXLen));
   const ignoreCodePoints = safeField(options, 'ignoreCodePoints') === true;
   const ignoreWidths = safeField(options, 'ignoreWidths') === true;
-  const tolerance = toFiniteNumber(safeField(options, 'tolerance'), 0);
+  const toleranceRaw = toFiniteNumber(safeField(options, 'tolerance'), 0);
+  const tolerance = toleranceRaw > 0 ? toleranceRaw : 0;
 
   const sameGlyphCount = prevCount === nextCount;
   let sameCodePoints = sameGlyphCount;
@@ -865,8 +962,15 @@ function diffPenPositionsInner(prevPenOrResult, nextPenOrResult, optionsIn = {})
   const nonL1 = (safeField(prev, 'needsLayout') === true || safeField(next, 'needsLayout') === true || safeField(prev, 'fastPath') === false || safeField(next, 'fastPath') === false) && safeField(options, 'allowNonL1') !== true;
   const canPatch = sameTopology && !nonL1;
   const xDelta = new Float32Array(nextCount);
+  // prevCount is sized by the previous pen's own backing arrays, so a
+  // previous pen shorter than the next pen leaves positions beyond
+  // prevCount without a counterpart: their delta stays 0 (which can
+  // never read past the previous backing) and the range computation still
+  // classifies the pair topology-changed via sameGlyphCount.
   for (let i = 0; i < nextCount; i += 1) {
-    xDelta[i] = Math.fround(nextX0[i] - prevX0[i]);
+    if (i < prevCount) {
+      xDelta[i] = Math.fround(nextX0[i] - prevX0[i]);
+    }
   }
 
   const ranges = [];
@@ -993,28 +1097,32 @@ function epochOfSource(source) {
 }
 
 export function measureSlotText(slotSpec, text, deps = {}) {
-  const slot = slotSpec && typeof slotSpec === 'object' ? slotSpec : {};
-  const d = deps && typeof deps === 'object' ? deps : {};
-  const controller = d.generation ?? d.controller ?? d.generationController ?? null;
+  const slot = safeIsObject(slotSpec) ? slotSpec : {};
+  const d = safeIsObject(deps) ? deps : {};
+  const controller = safeField(d, 'generation') ?? safeField(d, 'controller') ?? safeField(d, 'generationController') ?? null;
   const hasCtrl = Boolean(controller && typeof controller === 'object');
-  const epochNow = hasCtrl && controller.epoch !== undefined ? controller.epoch : (d.epoch !== undefined ? d.epoch : undefined);
-  const metricsRevNow = hasCtrl && controller.metricsRev !== undefined
-    ? controller.metricsRev
-    : (d.metricsRev !== undefined ? d.metricsRev : undefined);
+  const ctrlEpoch = hasCtrl ? safeField(controller, 'epoch') : undefined;
+  const depsEpoch = safeField(d, 'epoch');
+  const epochNow = ctrlEpoch !== undefined ? ctrlEpoch : (depsEpoch !== undefined ? depsEpoch : undefined);
+  const ctrlMetricsRev = hasCtrl ? safeField(controller, 'metricsRev') : undefined;
+  const depsMetricsRev = safeField(d, 'metricsRev');
+  const metricsRevNow = ctrlMetricsRev !== undefined
+    ? ctrlMetricsRev
+    : (depsMetricsRev !== undefined ? depsMetricsRev : undefined);
   const profileHashNow = hasCtrl
-    ? controller.fontProfileHash
-    : (d.fontProfileHash !== undefined ? d.fontProfileHash : undefined);
+    ? safeField(controller, 'fontProfileHash')
+    : (safeField(d, 'fontProfileHash') !== undefined ? safeField(d, 'fontProfileHash') : undefined);
 
-  const providerKind = slot.providerKind ?? slot.advanceProviderKind ?? d.providerKind ?? d.advanceProviderKind;
-  const rawProvider = slot.advanceProvider ?? d.advanceProvider ?? null;
-  const explicitAdvances = slot.advancesRef ?? d.advancesRef ?? slot.advanceTable ?? d.advanceTable ?? slot.cache ?? d.cache ?? null;
+  const providerKind = safeField(slot, 'providerKind') ?? safeField(slot, 'advanceProviderKind') ?? safeField(d, 'providerKind') ?? safeField(d, 'advanceProviderKind');
+  const rawProvider = safeField(slot, 'advanceProvider') ?? safeField(d, 'advanceProvider') ?? null;
+  const explicitAdvances = safeField(slot, 'advancesRef') ?? safeField(d, 'advancesRef') ?? safeField(slot, 'advanceTable') ?? safeField(d, 'advanceTable') ?? safeField(slot, 'cache') ?? safeField(d, 'cache') ?? null;
   const wholeTextProviderOnly = rawProvider != null && explicitAdvances == null && providerKind === 'text';
 
   const advancesRef = explicitAdvances
     ?? (providerKind === 'text' ? null : rawProvider);
 
   const refEpochBefore = epochOfSource(advancesRef);
-  const slotEpoch = slot.fontGeneration ?? slot.epoch ?? slot.prebakedEpoch;
+  const slotEpoch = safeField(slot, 'fontGeneration') ?? safeField(slot, 'epoch') ?? safeField(slot, 'prebakedEpoch');
   const declaredEpoch = slotEpoch !== undefined ? slotEpoch : refEpochBefore;
   const fontGenerationMismatch = Boolean(
     epochNow !== undefined
@@ -1024,25 +1132,33 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     ),
   );
 
-  const slotMetricsRev = slot.fontMetricsRev !== undefined ? slot.fontMetricsRev : slot.metricsRev;
+  const slotMetricsRevField = safeField(slot, 'fontMetricsRev');
+  const slotMetricsRev = slotMetricsRevField !== undefined ? slotMetricsRevField : safeField(slot, 'metricsRev');
   const metricsRevMismatch = slotMetricsRev !== undefined && metricsRevNow !== undefined && slotMetricsRev !== metricsRevNow;
-  const slotProfileHash = slot.fontProfileHash !== undefined ? slot.fontProfileHash : slot.profileHash;
+  const slotProfileHashField = safeField(slot, 'fontProfileHash');
+  const slotProfileHash = slotProfileHashField !== undefined ? slotProfileHashField : safeField(slot, 'profileHash');
   const fontProfileMismatch = slotProfileHash != null && profileHashNow != null && slotProfileHash !== profileHashNow;
 
-  const staticPrebaked = slot.usesStaticPrebaked !== undefined ? Boolean(slot.usesStaticPrebaked) : isStaticAdvanceTable(advancesRef);
-  const allowUnverified = (slot.allowUnverifiedAdvances === true || d.allowUnverifiedAdvances === true) && !staticPrebaked;
-  const hasUnverifiedFlag = hasCtrl && controller.prebakedVerified !== undefined;
-  const requireVerified = slot.requireVerifiedFont !== false && d.requireVerifiedFont !== false;
+  const usesStaticField = safeField(slot, 'usesStaticPrebaked');
+  const staticPrebaked = usesStaticField !== undefined ? Boolean(usesStaticField) : isStaticAdvanceTable(advancesRef);
+  const allowUnverified = (safeField(slot, 'allowUnverifiedAdvances') === true || safeField(d, 'allowUnverifiedAdvances') === true) && !staticPrebaked;
+  const ctrlPrebakedVerified = hasCtrl ? safeField(controller, 'prebakedVerified') : undefined;
+  const hasUnverifiedFlag = hasCtrl && ctrlPrebakedVerified !== undefined;
+  const requireVerified = safeField(slot, 'requireVerifiedFont') !== false && safeField(d, 'requireVerifiedFont') !== false;
   const prebakedFontUnverified = Boolean(
-    (hasUnverifiedFlag && controller.prebakedVerified === false && staticPrebaked && !allowUnverified && requireVerified)
-    || (slot.prebakedVerified === false)
-    || ((d.requireVerifiedFont === true || slot.requireVerifiedFont === true) && (hasCtrl ? controller.prebakedVerified !== true : true)),
+    (hasUnverifiedFlag && ctrlPrebakedVerified === false && staticPrebaked && !allowUnverified && requireVerified)
+    || (safeField(slot, 'prebakedVerified') === false)
+    || ((safeField(d, 'requireVerifiedFont') === true || safeField(slot, 'requireVerifiedFont') === true) && (hasCtrl ? ctrlPrebakedVerified !== true : true)),
   );
 
-  const fixedWidth = slot.fixedWidth !== undefined ? slot.fixedWidth : d.fixedWidth;
-  const availWidthRaw = slot.availWidth !== undefined
-    ? slot.availWidth
-    : (d.availWidth !== undefined ? d.availWidth : (typeof fixedWidth === 'number' ? fixedWidth : (typeof slot.width === 'number' ? slot.width : undefined)));
+  const slotFixedWidth = safeField(slot, 'fixedWidth');
+  const fixedWidth = slotFixedWidth !== undefined ? slotFixedWidth : safeField(d, 'fixedWidth');
+  const slotAvailWidth = safeField(slot, 'availWidth');
+  const depsAvailWidth = safeField(d, 'availWidth');
+  const slotWidthField = safeField(slot, 'width');
+  const availWidthRaw = slotAvailWidth !== undefined
+    ? slotAvailWidth
+    : (depsAvailWidth !== undefined ? depsAvailWidth : (typeof fixedWidth === 'number' && Number.isFinite(fixedWidth) ? fixedWidth : (typeof slotWidthField === 'number' && Number.isFinite(slotWidthField) ? slotWidthField : undefined)));
   const availWidth = availWidthRaw !== undefined && availWidthRaw !== null
     ? toFiniteNumber(availWidthRaw, NaN)
     : undefined;
@@ -1052,17 +1168,25 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     : undefined;
   const hasExplicitFixedWidth = fixedWidth === true || fixedWidthNum !== undefined;
 
-  const letterSpacingRaw = slot.letterSpacing !== undefined ? slot.letterSpacing : (d.letterSpacing !== undefined ? d.letterSpacing : 0);
+  const slotLetterSpacing = safeField(slot, 'letterSpacing');
+  const letterSpacingRaw = slotLetterSpacing !== undefined ? slotLetterSpacing : (safeField(d, 'letterSpacing') !== undefined ? safeField(d, 'letterSpacing') : 0);
   const letterSpacingNum = toFiniteNumber(letterSpacingRaw, 0);
-  const letterSpacingToAdd = (slot.advancesIncludeLetterSpacing === true || d.advancesIncludeLetterSpacing === true)
+  const letterSpacingToAdd = (safeField(slot, 'advancesIncludeLetterSpacing') === true || safeField(d, 'advancesIncludeLetterSpacing') === true)
     ? 0
     : letterSpacingNum;
-  const whiteSpace = String(slot.whiteSpace !== undefined ? slot.whiteSpace : (slot['white-space'] !== undefined ? slot['white-space'] : (d.whiteSpace !== undefined ? d.whiteSpace : DEFAULT_WHITE_SPACE))).toLowerCase();
-  const textAlign = normalizeTextAlign(slot.textAlign !== undefined ? slot.textAlign : (d.textAlign !== undefined ? d.textAlign : 'left'));
-  const lineHeight = toFiniteNumber(slot.lineHeight !== undefined ? slot.lineHeight : d.lineHeight, 0);
-  const textStr = text == null ? '' : String(text);
-  const fontKeyId = slot.fontKeyId !== undefined ? slot.fontKeyId : (d.fontKeyId !== undefined ? d.fontKeyId : 0);
-  const dirRtl = String(slot.direction !== undefined ? slot.direction : d.direction || '').toLowerCase() === 'rtl';
+  const slotWhiteSpace = safeField(slot, 'whiteSpace');
+  const slotWhiteSpaceHyphen = safeField(slot, 'white-space');
+  const whiteSpaceRaw = slotWhiteSpace !== undefined ? slotWhiteSpace : (slotWhiteSpaceHyphen !== undefined ? slotWhiteSpaceHyphen : (safeField(d, 'whiteSpace') !== undefined ? safeField(d, 'whiteSpace') : DEFAULT_WHITE_SPACE));
+  const whiteSpace = safeToLowerString(whiteSpaceRaw, '');
+  const slotTextAlign = safeField(slot, 'textAlign');
+  const textAlign = normalizeTextAlign(slotTextAlign !== undefined ? slotTextAlign : (safeField(d, 'textAlign') !== undefined ? safeField(d, 'textAlign') : 'left'));
+  const slotLineHeight = safeField(slot, 'lineHeight');
+  const lineHeight = toFiniteNumber(slotLineHeight !== undefined ? slotLineHeight : safeField(d, 'lineHeight'), 0);
+  const textStr = text == null ? '' : safeString(text, '');
+  const slotFontKeyId = safeField(slot, 'fontKeyId');
+  const fontKeyId = slotFontKeyId !== undefined ? slotFontKeyId : (safeField(d, 'fontKeyId') !== undefined ? safeField(d, 'fontKeyId') : 0);
+  const slotDirection = safeField(slot, 'direction');
+  const dirRtl = safeToLowerString(slotDirection !== undefined ? slotDirection : (safeField(d, 'direction') || ''), '') === 'rtl';
   const epochVal = epochNow !== undefined ? epochNow : slotEpoch;
 
   const slotPreviousPen = pickNullish(slot, ['previousPen', 'prevPen']);
@@ -1075,33 +1199,53 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     ? trySnapshotPen(previousPenEarly)
     : null;
 
+  const advanceResolverArg = safeField(slot, 'advanceResolverArg') ?? safeField(slot, 'advanceProviderArg') ?? safeField(d, 'advanceResolverArg') ?? safeField(d, 'advanceProviderArg');
+  const kerningResolver = safeField(slot, 'kerningResolver') ?? safeField(d, 'kerningResolver');
+  const kerningTable = safeField(slot, 'kerningTable') ?? safeField(slot, 'kerning') ?? safeField(d, 'kerningTable') ?? safeField(d, 'kerning');
+  const slotBaselineY = safeField(slot, 'baselineY');
+  const baselineYArg = slotBaselineY !== undefined ? slotBaselineY : safeField(d, 'baselineY');
+  const slotAscent = safeField(slot, 'ascent');
+  let ascentArg;
+  if (slotAscent !== undefined) {
+    ascentArg = slotAscent;
+  } else if (safeField(d, 'ascent') !== undefined) {
+    ascentArg = safeField(d, 'ascent');
+  } else {
+    const fontMetrics = safeField(slot, 'fontMetrics');
+    ascentArg = fontMetrics ? safeField(fontMetrics, 'ascent') : undefined;
+  }
+  const slotX = safeField(slot, 'x');
+  const boxXArg = slotX !== undefined ? slotX : (safeField(slot, 'boxX') !== undefined ? safeField(slot, 'boxX') : safeField(d, 'x'));
+  const slotIntrinsic = safeField(slot, 'intrinsicWidthIsolation');
+  const intrinsicWidthIsolationArg = slotIntrinsic !== undefined ? slotIntrinsic : safeField(d, 'intrinsicWidthIsolation');
+  const directionArg = slotDirection !== undefined ? slotDirection : safeField(d, 'direction');
   const pen = penRunCore(
     textStr,
     fontKeyId,
     wholeTextProviderOnly ? null : advancesRef,
-    slot.advanceResolverArg ?? slot.advanceProviderArg ?? d.advanceResolverArg ?? d.advanceProviderArg,
-    slot.kerningResolver ?? d.kerningResolver,
-    slot.kerningTable ?? slot.kerning ?? d.kerningTable ?? d.kerning,
+    advanceResolverArg,
+    kerningResolver,
+    kerningTable,
     wholeTextProviderOnly ? null : advancesRef,
     letterSpacingToAdd,
     letterSpacingNum,
     whiteSpace,
     textAlign,
     lineHeight,
-    slot.baselineY !== undefined ? slot.baselineY : d.baselineY,
-    slot.ascent !== undefined ? slot.ascent : (d.ascent !== undefined ? d.ascent : (slot.fontMetrics && slot.fontMetrics.ascent)),
-    slot.x !== undefined ? slot.x : (slot.boxX !== undefined ? slot.boxX : d.x),
+    baselineYArg,
+    ascentArg,
+    boxXArg,
     fixedWidthNum,
     hasExplicitFixedWidth,
     availWidthF,
-    slot.intrinsicWidthIsolation !== undefined ? slot.intrinsicWidthIsolation : d.intrinsicWidthIsolation,
-    slot.direction !== undefined ? slot.direction : d.direction,
+    intrinsicWidthIsolationArg,
+    directionArg,
     dirRtl,
-    toFiniteNumber(slot.fixedLineCount ?? slot.lineClamp ?? d.fixedLineCount, NaN),
-    Boolean(slot.hasFirstLine ?? slot.hasFirstLineRule ?? d.hasFirstLine ?? false),
-    Boolean(slot.hasFirstLineRule ?? false),
-    Boolean(slot.hasEmptySelector ?? d.hasEmptySelector ?? false),
-    Boolean(slot.hasHasSelector ?? d.hasHasSelector ?? false),
+    toFiniteNumber(safeField(slot, 'fixedLineCount') ?? safeField(slot, 'lineClamp') ?? safeField(d, 'fixedLineCount'), NaN),
+    Boolean(safeField(slot, 'hasFirstLine') ?? safeField(slot, 'hasFirstLineRule') ?? safeField(d, 'hasFirstLine') ?? false),
+    Boolean(safeField(slot, 'hasFirstLineRule') ?? false),
+    Boolean(safeField(slot, 'hasEmptySelector') ?? safeField(d, 'hasEmptySelector') ?? false),
+    Boolean(safeField(slot, 'hasHasSelector') ?? safeField(d, 'hasHasSelector') ?? false),
     fontGenerationMismatch,
     metricsRevMismatch,
     fontProfileMismatch,
@@ -1176,9 +1320,33 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   };
 }
 
+function safeSpread(...sources) {
+  const out = {};
+  for (let i = 0; i < sources.length; i += 1) {
+    const src = sources[i];
+    let keys;
+    try {
+      keys = src != null && (typeof src === 'object' || typeof src === 'function') ? Object.keys(src) : [];
+    } catch {
+      continue;
+    }
+    for (let k = 0; k < keys.length; k += 1) {
+      const key = keys[k];
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      out[key] = safeField(src, key);
+    }
+  }
+  return out;
+}
+
 export function createTextAdvanceProvider(slotSpecOrResolver, deps = {}) {
   return (text, context) => {
-    const slotSpec = typeof slotSpecOrResolver === 'function' ? slotSpecOrResolver(text, context) : slotSpecOrResolver;
+    let slotSpec;
+    try {
+      slotSpec = typeof slotSpecOrResolver === 'function' ? slotSpecOrResolver(text, context) : slotSpecOrResolver;
+    } catch {
+      return NaN;
+    }
     const result = measureSlotText(slotSpec, text, deps);
     return result.tier === 1 ? result.width : NaN;
   };
@@ -1186,15 +1354,15 @@ export function createTextAdvanceProvider(slotSpecOrResolver, deps = {}) {
 
 export class PenRunPlanner {
   constructor(defaults = {}, deps = {}) {
-    this.defaults = defaults || {};
-    this.deps = deps || {};
+    this.defaults = safeIsObject(defaults) ? defaults : {};
+    this.deps = safeIsObject(deps) ? deps : {};
     this.lastPen = null;
     this.lastResult = null;
   }
 
   plan(slotSpec, text, overrides = {}) {
-    const mergedSpec = { ...this.defaults, ...(slotSpec || {}) };
-    const mergedDeps = { ...this.deps, ...overrides };
+    const mergedSpec = safeSpread(this.defaults, slotSpec);
+    const mergedDeps = safeSpread(this.deps, overrides);
     if (mergedDeps.previousPen === undefined && this.lastPen) mergedDeps.previousPen = this.lastPen;
     const result = measureSlotText(mergedSpec, text, mergedDeps);
     this.lastResult = result;

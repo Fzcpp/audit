@@ -19,13 +19,33 @@ const REASON_CODE_BY_ALIAS = (() => {
   return map;
 })();
 
+function safeDescribe(value) {
+  try {
+    return String(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
+function safeGet(obj, key) {
+  try {
+    if (obj === null || obj === undefined) return undefined;
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function entry(code, fields) {
   const item = {
     code,
     key: FALLBACK_REASON_KEYS[code],
     ...fields,
   };
-  return Object.freeze({ ...item, recommendation: item.suggestion, fix: item.suggestion });
+  for (const key of Object.keys(item)) {
+    if (Array.isArray(item[key])) item[key] = Object.freeze(item[key].slice());
+  }
+  return Object.freeze({ ...item, recommendation: item.suggestion, fix: item.suggestion, known: true });
 }
 
 export const FALLBACK_DIAGNOSES = Object.freeze([
@@ -160,7 +180,7 @@ const REASON_BY_KEY = new Map(FALLBACK_DIAGNOSES.map((item) => [item.key, item])
 export function getFallbackDiagnosis(codeOrKey) {
   let code = null;
   if (Number.isInteger(codeOrKey) && codeOrKey >= 0 && codeOrKey < FALLBACK_REASON_COUNT) {
-    code = codeOrKey;
+    code = codeOrKey === 0 ? 0 : codeOrKey;
   } else if (typeof codeOrKey === 'string') {
     const trimmed = codeOrKey.trim();
     if (/^\d+$/.test(trimmed)) {
@@ -175,11 +195,50 @@ export function getFallbackDiagnosis(codeOrKey) {
   return REASON_BY_CODE.get(code);
 }
 
+function toFiniteNumber(value) {
+  try {
+    const num = Number(value);
+    return Number.isFinite(num) ? num : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function safeArrayFrom(value) {
+  try {
+    return Array.from(value);
+  } catch {
+    // A hostile element getter aborts Array.from wholesale; recover the
+    // well-formed length and read each index behind its own guard so one
+    // booby element degrades to UNKNOWN instead of dropping the whole list.
+    try {
+      const len = value.length;
+      if (Number.isInteger(len) && len >= 0) {
+        const out = new Array(len);
+        for (let i = 0; i < len; i += 1) out[i] = safeGet(value, i);
+        return out;
+      }
+    } catch {
+      // fall through to the empty default
+    }
+    return [];
+  }
+}
+
+function safeKeys(obj) {
+  try {
+    return Object.keys(obj);
+  } catch {
+    return [];
+  }
+}
+
 export function diagnoseFallback(codeOrKey, extra = undefined) {
   const base = getFallbackDiagnosis(codeOrKey);
   if (!base) {
+    const surfaced = typeof codeOrKey === 'number' && Number.isFinite(codeOrKey) ? codeOrKey : null;
     return {
-      code: typeof codeOrKey === 'number' ? codeOrKey : null,
+      code: surfaced,
       key: 'UNKNOWN',
       name: 'UNKNOWN',
       level: 'L3',
@@ -187,7 +246,7 @@ export function diagnoseFallback(codeOrKey, extra = undefined) {
       isFallback: true,
       severity: 'medium',
       title: '未知降级原因码',
-      description: `未识别的降级原因标识：${String(codeOrKey)}`,
+      description: `未识别的降级原因标识：${safeDescribe(codeOrKey)}`,
       suggestion: '核对 reasonCode 是否属于 FALLBACK_REASON_CODES（0..11）并补齐枚举映射。',
       recommendation: '核对 reasonCode 是否属于 FALLBACK_REASON_CODES（0..11）并补齐枚举映射。',
       fix: '核对 reasonCode 是否属于 FALLBACK_REASON_CODES（0..11）并补齐枚举映射。',
@@ -201,17 +260,18 @@ export function diagnoseFallback(codeOrKey, extra = undefined) {
 
 export function diagnoseReasons(codes, countOrMeta = undefined) {
   const list = Array.isArray(codes) || ArrayBuffer.isView(codes)
-    ? Array.from(codes)
+    ? safeArrayFrom(codes)
     : codes && typeof codes === 'object'
       ? codes
       : [];
-  const metaList = Array.isArray(countOrMeta) ? countOrMeta : null;
+  const metaIsArray = Array.isArray(countOrMeta);
+  const metaIsObject = countOrMeta !== null && typeof countOrMeta === 'object' && !metaIsArray;
   if (Array.isArray(list)) {
-    return list.map((code, index) => diagnoseFallback(code, metaList ? metaList[index] : undefined));
+    return list.map((code, index) => diagnoseFallback(code, metaIsArray ? safeGet(countOrMeta, index) : undefined));
   }
-  return Object.keys(list).map((key) => ({
-    ...diagnoseFallback(key, metaList ? metaList[key] : undefined),
-    count: Number.isFinite(Number(list[key])) ? Number(list[key]) : 0,
+  return safeKeys(list).map((key) => ({
+    ...diagnoseFallback(key, metaIsObject ? safeGet(countOrMeta, key) : undefined),
+    count: toFiniteNumber(safeGet(list, key)),
   }));
 }
 
@@ -228,12 +288,7 @@ function readReasonCount(counts, key) {
     return 0;
   }
   if (raw === undefined || raw === null || raw === '') return 0;
-  try {
-    const value = Number(raw);
-    return Number.isFinite(value) ? value : 0;
-  } catch {
-    return 0;
-  }
+  return toFiniteNumber(raw);
 }
 
 function safeInstanceObject(value) {
@@ -243,7 +298,7 @@ function safeInstanceObject(value) {
   try {
     keys = Object.keys(value);
   } catch {
-    return null;
+    return out;
   }
   for (const key of keys) {
     try {
@@ -260,9 +315,19 @@ function safeInstanceObject(value) {
 }
 
 export function diagnosePolicySnapshot(policySnapshot, options = {}) {
-  const topN = Number.isInteger(options.topN) && options.topN > 0 ? options.topN : 3;
-  const snapshot = policySnapshot || {};
-  const rawInstances = Array.isArray(snapshot.instances) ? snapshot.instances : [];
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawTopN = safeGet(opts, 'topN');
+  const topN = Number.isInteger(rawTopN) && rawTopN > 0 ? rawTopN : 3;
+  const snapshot = policySnapshot && typeof policySnapshot === 'object' ? policySnapshot : {};
+  const snapInstances = safeGet(snapshot, 'instances');
+  let rawInstances = [];
+  if (Array.isArray(snapInstances)) {
+    try {
+      rawInstances = snapInstances.slice();
+    } catch {
+      rawInstances = [];
+    }
+  }
   const instances = [];
   for (const raw of rawInstances) {
     const inst = safeInstanceObject(raw);
@@ -284,27 +349,30 @@ export function diagnosePolicySnapshot(policySnapshot, options = {}) {
     const primary = top[0] || (inst.pinned
       ? getFallbackDiagnosis(FALLBACK_REASON_CODES.CIRCUIT_OPEN)
       : getFallbackDiagnosis(FALLBACK_REASON_CODES.OK));
+    const retryAfterMs = toNonNegNumber(toFiniteNumber(inst.retryAfterMs));
     return {
       instanceId: inst.instanceId,
-      state: inst.state || (inst.pinned ? POLICY_STATE.OPEN : POLICY_STATE.CLOSED),
+      state: inst.state || inst.phase || (inst.pinned ? POLICY_STATE.OPEN : POLICY_STATE.CLOSED),
       pinned: Boolean(inst.pinned),
       halfOpen: Boolean(inst.halfOpen),
-      l3EventsInWindow: inst.l3EventsInWindow || 0,
-      cooldownMs: inst.cooldownMs || 0,
-      retryAfterMs: inst.retryAfterMs || 0,
+      l3EventsInWindow: toNonNegNumber(toFiniteNumber(inst.l3EventsInWindow)),
+      cooldownMs: toNonNegNumber(toFiniteNumber(inst.cooldownMs)),
+      retryAfterMs,
       primary,
       topReasons: top,
       suggestion: inst.pinned
-        ? `${primary.suggestion}（当前处于熔断 pin，剩余冷却约 ${Math.round(inst.retryAfterMs || 0)}ms）`
+        ? `${primary.suggestion}（当前处于熔断 pin，剩余冷却约 ${Math.round(retryAfterMs)}ms）`
         : primary.suggestion,
     };
   });
 
+  const pinnedInstancesRaw = safeGet(snapshot, 'pinnedInstances');
+  const pinnedInstancesLen = Array.isArray(pinnedInstancesRaw) ? pinnedInstancesRaw.length : 0;
   return {
-    timestamp: snapshot.timestamp,
-    pinnedCount: snapshot.pinnedCount ?? snapshot.pinnedInstances?.length ?? 0,
-    halfOpenCount: snapshot.halfOpenCount ?? 0,
-    closedCount: snapshot.closedCount ?? 0,
+    timestamp: safeGet(snapshot, 'timestamp'),
+    pinnedCount: Math.floor(safeNonNeg(() => safeGet(snapshot, 'pinnedCount') ?? pinnedInstancesLen)),
+    halfOpenCount: Math.floor(safeNonNeg(() => safeGet(snapshot, 'halfOpenCount'))),
+    closedCount: Math.floor(safeNonNeg(() => safeGet(snapshot, 'closedCount'))),
     instances: reports,
     circuits: reports.filter((item) => item.state !== POLICY_STATE.CLOSED),
   };
@@ -315,25 +383,38 @@ function toNonNegNumber(value) {
   return value;
 }
 
+function safeNonNeg(indexed) {
+  try {
+    const value = typeof indexed === 'function' ? indexed() : indexed;
+    return toNonNegNumber(toFiniteNumber(value));
+  } catch {
+    return 0;
+  }
+}
+
 function readTierCount(tierCounts, lower, upper) {
   if (!tierCounts || typeof tierCounts !== 'object') return 0;
-  if (tierCounts[lower] !== undefined) return toNonNegNumber(Number(tierCounts[lower]));
-  if (tierCounts[upper] !== undefined) return toNonNegNumber(Number(tierCounts[upper]));
+  const lowerValue = safeGet(tierCounts, lower);
+  if (lowerValue !== undefined) return safeNonNeg(lowerValue);
+  const upperValue = safeGet(tierCounts, upper);
+  if (upperValue !== undefined) return safeNonNeg(upperValue);
   const slotKey = `${lower}Slots`;
-  if (tierCounts[slotKey] !== undefined) return toNonNegNumber(Number(tierCounts[slotKey]));
+  const slotValue = safeGet(tierCounts, slotKey);
+  if (slotValue !== undefined) return safeNonNeg(slotValue);
   return 0;
 }
 
 function extractReasonArray(metricsObj) {
+  if (!metricsObj || typeof metricsObj !== 'object') return null;
   const candidates = [
-    metricsObj?.fallbackCounts,
-    metricsObj?.fallbackReasonCounts,
-    metricsObj?.fallbackReasons,
-    metricsObj?.reasonCounts,
-    metricsObj?.reasonCodes,
+    safeGet(metricsObj, 'fallbackCounts'),
+    safeGet(metricsObj, 'fallbackReasonCounts'),
+    safeGet(metricsObj, 'fallbackReasons'),
+    safeGet(metricsObj, 'reasonCounts'),
+    safeGet(metricsObj, 'reasonCodes'),
   ];
   for (const candidate of candidates) {
-    if (Array.isArray(candidate) || ArrayBuffer.isView(candidate)) return Array.from(candidate);
+    if (Array.isArray(candidate) || ArrayBuffer.isView(candidate)) return safeArrayFrom(candidate);
   }
   return null;
 }
@@ -345,51 +426,55 @@ function normalizeFallbackCounts(metricsObj) {
   const fromArray = extractReasonArray(sourceMetrics);
   if (fromArray) {
     for (let i = 0; i < FALLBACK_REASON_COUNT; i += 1) {
-      counts[i] = toNonNegNumber(Number(fromArray[i]));
+      counts[i] = safeNonNeg(() => fromArray[i]);
     }
   }
 
+  const fallbackCountsRaw = safeGet(sourceMetrics, 'fallbackCounts');
   const keyMapSources = [
-    sourceMetrics.fallbackReasonCounts,
-    sourceMetrics.fallbackReasons,
-    sourceMetrics.reasonCounts,
-    sourceMetrics.fallbacksByReason,
-    sourceMetrics.fallbackCountsByKey,
-    sourceMetrics.fallbackCounts && !Array.isArray(sourceMetrics.fallbackCounts) ? sourceMetrics.fallbackCounts : null,
+    safeGet(sourceMetrics, 'fallbackReasonCounts'),
+    safeGet(sourceMetrics, 'fallbackReasons'),
+    safeGet(sourceMetrics, 'reasonCounts'),
+    safeGet(sourceMetrics, 'fallbacksByReason'),
+    safeGet(sourceMetrics, 'fallbackCountsByKey'),
+    fallbackCountsRaw && !Array.isArray(fallbackCountsRaw) && !ArrayBuffer.isView(fallbackCountsRaw) ? fallbackCountsRaw : null,
   ];
   for (const src of keyMapSources) {
     if (!src || Array.isArray(src) || ArrayBuffer.isView(src) || typeof src !== 'object') continue;
     for (const key of FALLBACK_REASON_KEYS) {
       const code = FALLBACK_REASON_CODES[key];
-      if (src[key] !== undefined) counts[code] = toNonNegNumber(Number(src[key]));
+      const value = safeGet(src, key);
+      if (value !== undefined) counts[code] = safeNonNeg(value);
     }
-    for (const prop of Object.keys(src)) {
+    for (const prop of safeKeys(src)) {
       const code = Number(prop);
       if (Number.isInteger(code) && String(code) === prop && code >= 0 && code < FALLBACK_REASON_COUNT) {
-        counts[code] = toNonNegNumber(Number(src[prop]));
+        counts[code] = safeNonNeg(safeGet(src, prop));
       }
     }
   }
-  if (sourceMetrics.fallbackReasonsByKey && typeof sourceMetrics.fallbackReasonsByKey === 'object') {
+  const reasonsByKey = safeGet(sourceMetrics, 'fallbackReasonsByKey');
+  if (reasonsByKey && typeof reasonsByKey === 'object') {
     for (const key of FALLBACK_REASON_KEYS) {
       const code = FALLBACK_REASON_CODES[key];
-      if (sourceMetrics.fallbackReasonsByKey[key] !== undefined) {
-        counts[code] = toNonNegNumber(Number(sourceMetrics.fallbackReasonsByKey[key]));
-      }
+      const value = safeGet(reasonsByKey, key);
+      if (value !== undefined) counts[code] = safeNonNeg(value);
     }
   }
   return counts;
 }
 
 function deriveTierCounts(metricsObj, reasonCounts) {
-  const tc = metricsObj?.tierCounts;
+  const safeMetrics = metricsObj && typeof metricsObj === 'object' ? metricsObj : {};
+  const tc = safeGet(safeMetrics, 'tierCounts');
   let l1 = readTierCount(tc, 'l1', 'L1');
   let l2 = readTierCount(tc, 'l2', 'L2');
   let l3 = readTierCount(tc, 'l3', 'L3');
-  if (l1 === 0 && l2 === 0 && l3 === 0 && metricsObj?.tiers) {
-    l1 = readTierCount(metricsObj.tiers, 'l1', 'L1');
-    l2 = readTierCount(metricsObj.tiers, 'l2', 'L2');
-    l3 = readTierCount(metricsObj.tiers, 'l3', 'L3');
+  const tiersRaw = safeGet(safeMetrics, 'tiers');
+  if (l1 === 0 && l2 === 0 && l3 === 0 && tiersRaw) {
+    l1 = readTierCount(tiersRaw, 'l1', 'L1');
+    l2 = readTierCount(tiersRaw, 'l2', 'L2');
+    l3 = readTierCount(tiersRaw, 'l3', 'L3');
   }
   let source = 'tierCounts';
   if (l1 + l2 + l3 === 0) {
@@ -433,8 +518,16 @@ function extractPolicyStats(policySnapshot) {
   };
   if (!snap) return stats;
 
-  if (Array.isArray(snap.instances)) {
-    for (const rawInst of snap.instances) {
+  const snapInstances = safeGet(snap, 'instances');
+  const hasInstances = Array.isArray(snapInstances);
+  if (hasInstances) {
+    let instanceRows;
+    try {
+      instanceRows = snapInstances.slice();
+    } catch {
+      instanceRows = [];
+    }
+    for (const rawInst of instanceRows) {
       const inst = safeInstanceObject(rawInst);
       if (!inst) continue;
       const state = inst.state || inst.phase || (inst.pinned ? POLICY_STATE.OPEN : POLICY_STATE.CLOSED);
@@ -443,26 +536,44 @@ function extractPolicyStats(policySnapshot) {
       else stats.closedCount += 1;
     }
   } else {
-    stats.pinnedCount = toNonNegNumber(Number(snap.pinnedCount ?? snap.pinnedInstanceCount));
-    stats.halfOpenCount = toNonNegNumber(Number(snap.halfOpenCount));
+    stats.pinnedCount = safeNonNeg(safeGet(snap, 'pinnedCount') ?? safeGet(snap, 'pinnedInstanceCount'));
+    stats.halfOpenCount = safeNonNeg(safeGet(snap, 'halfOpenCount'));
   }
 
-  const sanitizeList = (list) => list.map((item) => safeInstanceObject(item)).filter(Boolean);
-  if (Array.isArray(snap.circuits)) stats.circuits = sanitizeList(snap.circuits);
-  else if (Array.isArray(snap.circuitList)) stats.circuits = sanitizeList(snap.circuitList);
-  else if (Array.isArray(snap.instances)) stats.circuits = sanitizeList(snap.instances).filter((i) => i.state !== POLICY_STATE.CLOSED);
+  const sanitizeList = (list) => {
+    let rows;
+    try {
+      rows = list.slice();
+    } catch {
+      return [];
+    }
+    return rows.map((item) => safeInstanceObject(item)).filter(Boolean);
+  };
+  const snapCircuits = safeGet(snap, 'circuits');
+  const snapCircuitList = safeGet(snap, 'circuitList');
+  const effectiveStateOf = (inst) => inst.state || inst.phase || (inst.pinned ? POLICY_STATE.OPEN : POLICY_STATE.CLOSED);
+  if (Array.isArray(snapCircuits)) stats.circuits = sanitizeList(snapCircuits);
+  else if (Array.isArray(snapCircuitList)) stats.circuits = sanitizeList(snapCircuitList);
+  else if (hasInstances) stats.circuits = sanitizeList(snapInstances).filter((i) => effectiveStateOf(i) !== POLICY_STATE.CLOSED);
 
-  if (Array.isArray(snap.pinnedInstances)) stats.pinnedList = snap.pinnedInstances.slice();
-  else stats.pinnedList = stats.circuits.filter((i) => i.pinned || i.state === POLICY_STATE.OPEN).map((i) => i.instanceId);
+  const snapPinnedInstances = safeGet(snap, 'pinnedInstances');
+  if (Array.isArray(snapPinnedInstances)) {
+    try {
+      stats.pinnedList = snapPinnedInstances.slice();
+    } catch {
+      stats.pinnedList = [];
+    }
+  } else stats.pinnedList = stats.circuits.filter((i) => i.pinned || effectiveStateOf(i) === POLICY_STATE.OPEN).map((i) => i.instanceId);
 
-  if (snap.halfOpen && typeof snap.halfOpen === 'object') {
-    stats.halfOpenTrials = toNonNegNumber(Number(snap.halfOpen.trials));
-    stats.halfOpenSuccesses = toNonNegNumber(Number(snap.halfOpen.successes));
-    stats.halfOpenFailures = toNonNegNumber(Number(snap.halfOpen.failures));
+  const snapHalfOpen = safeGet(snap, 'halfOpen');
+  if (snapHalfOpen && typeof snapHalfOpen === 'object') {
+    stats.halfOpenTrials = safeNonNeg(safeGet(snapHalfOpen, 'trials'));
+    stats.halfOpenSuccesses = safeNonNeg(safeGet(snapHalfOpen, 'successes'));
+    stats.halfOpenFailures = safeNonNeg(safeGet(snapHalfOpen, 'failures'));
   } else {
-    stats.halfOpenTrials = toNonNegNumber(Number(snap.halfOpenTrials));
-    stats.halfOpenSuccesses = toNonNegNumber(Number(snap.halfOpenSuccesses));
-    stats.halfOpenFailures = toNonNegNumber(Number(snap.halfOpenFailures));
+    stats.halfOpenTrials = safeNonNeg(safeGet(snap, 'halfOpenTrials'));
+    stats.halfOpenSuccesses = safeNonNeg(safeGet(snap, 'halfOpenSuccesses'));
+    stats.halfOpenFailures = safeNonNeg(safeGet(snap, 'halfOpenFailures'));
   }
   if (stats.halfOpenTrials === 0 && (stats.halfOpenSuccesses > 0 || stats.halfOpenFailures > 0)) {
     stats.halfOpenTrials = stats.halfOpenSuccesses + stats.halfOpenFailures;

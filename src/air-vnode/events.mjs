@@ -30,24 +30,27 @@ export class VEvent {
     if (type === undefined || type === null || String(type) === '') {
       throw new TypeError('VEvent requires a non-empty type');
     }
+    // options may be null/undefined/non-object (e.g. `new Event('x', null)`);
+    // WebIDL treats a null dictionary as an empty dictionary.
+    const init = options && typeof options === 'object' ? options : {};
     this.type = String(type);
-    this.bubbles = Boolean(options.bubbles);
-    this.cancelable = Boolean(options.cancelable);
-    this.composed = Boolean(options.composed);
+    this.bubbles = Boolean(init.bubbles);
+    this.cancelable = Boolean(init.cancelable);
+    this.composed = Boolean(init.composed);
     this.target = null;
     this.currentTarget = null;
     this.eventPhase = EVENT_PHASE_NONE;
     this.defaultPrevented = false;
-    this.timeStamp = typeof options.timeStamp === 'number' ? options.timeStamp : 0;
-    this.isTrusted = Boolean(options.isTrusted);
-    if (options.detail !== undefined) this.detail = options.detail;
-    if (options.clientX !== undefined) this.clientX = options.clientX;
-    if (options.clientY !== undefined) this.clientY = options.clientY;
-    if (typeof options.clientX === 'number' && this.x === undefined) this.x = options.clientX;
-    if (typeof options.clientY === 'number' && this.y === undefined) this.y = options.clientY;
+    this.timeStamp = typeof init.timeStamp === 'number' ? init.timeStamp : 0;
+    this.isTrusted = Boolean(init.isTrusted);
+    if (init.detail !== undefined) this.detail = init.detail;
+    if (init.clientX !== undefined) this.clientX = init.clientX;
+    if (init.clientY !== undefined) this.clientY = init.clientY;
+    if (typeof init.clientX === 'number' && this.x === undefined) this.x = init.clientX;
+    if (typeof init.clientY === 'number' && this.y === undefined) this.y = init.clientY;
     // 宿主注入的坐标字段（HostInputEvent 风格）直接透传。
     for (const k of ['x', 'y', 'button', 'buttons', 'key', 'code', 'deltaY', 'ctrlKey', 'shiftKey', 'altKey', 'pointerId']) {
-      if (options[k] !== undefined) this[k] = options[k];
+      if (init[k] !== undefined) this[k] = init[k];
     }
     this._stop = false;
     this._stopImmediate = false;
@@ -65,22 +68,49 @@ export class VEvent {
   }
 }
 export const Event = VEvent;
+export class CustomEvent extends VEvent {
+  constructor(type, init) {
+    const options = init && typeof init === 'object' ? init : {};
+    super(type, options);
+    this.detail = options.detail === undefined ? null : options.detail;
+  }
+}
+export const VCustomEvent = CustomEvent;
 export const EVENT_PHASE = Object.freeze({ NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 });
+
+/**
+ * 读取监听器选项中的单个字段；宿主对象不可读（throwing getter、
+ * revoked proxy）时回退 undefined 而不外抛。add/removeEventListener
+ * 的 never-throw 契约（M1008）覆盖桥接与游戏代码对 options 的任意用法，
+ * 缺失/不可读字段一律按默认值处理。
+ */
+function safeOptionField(options, key) {
+  try {
+    return options[key];
+  } catch {
+    return undefined;
+  }
+}
 
 export function parseListenerOptions(options) {
   if (typeof options === 'boolean') return { capture: options, once: false, passive: false, signal: null };
   if (!options || typeof options !== 'object') return { capture: false, once: false, passive: false, signal: null };
+  const signal = safeOptionField(options, 'signal');
   return {
-    capture: Boolean(options.capture),
-    once: Boolean(options.once),
-    passive: Boolean(options.passive),
-    signal: options.signal && typeof options.signal === 'object' ? options.signal : null,
+    capture: Boolean(safeOptionField(options, 'capture')),
+    once: Boolean(safeOptionField(options, 'once')),
+    passive: Boolean(safeOptionField(options, 'passive')),
+    signal: signal && typeof signal === 'object' ? signal : null,
   };
 }
 export function makeListenerRecord(listener, options) {
   const o = parseListenerOptions(options);
   const isObj = listener !== null && typeof listener === 'object';
-  const fn = isObj ? (listener.handleEvent != null ? listener : null) : listener;
+  let handleEvent = null;
+  if (isObj) {
+    try { handleEvent = listener.handleEvent; } catch { handleEvent = null; }
+  }
+  const fn = isObj ? (handleEvent != null ? listener : null) : listener;
   return {
     listener, fn, capture: o.capture, once: o.once, passive: o.passive, removed: false,
     signal: o.signal, abortHandler: null,
@@ -104,9 +134,20 @@ export function getListenerMap(target, create) {
   }
   return target._listeners;
 }
+/** 安全读取 signal.aborted；宿主 signal 不可读时回退 false。 */
+function safeSignalAborted(signal) {
+  try {
+    return signal.aborted === true;
+  } catch {
+    return false;
+  }
+}
 function detachAbortSignal(rec) {
-  if (rec.signal && rec.abortHandler && typeof rec.signal.removeEventListener === 'function') {
-    try { rec.signal.removeEventListener('abort', rec.abortHandler); } catch { /* 宿主 signal 异常忽略 */ }
+  if (rec.signal && rec.abortHandler) {
+    try {
+      const remove = rec.signal.removeEventListener;
+      if (typeof remove === 'function') remove.call(rec.signal, 'abort', rec.abortHandler);
+    } catch { /* 宿主 signal 异常忽略 */ }
   }
   rec.signal = null;
   rec.abortHandler = null;
@@ -127,12 +168,14 @@ export function addListener(target, type, listener, options) {
   if (listener == null) return;
   const rec = makeListenerRecord(listener, options);
   const validFn = typeof rec.fn === 'function';
-  const validObj = rec.listener !== null && typeof rec.listener === 'object'
-    && typeof rec.listener.handleEvent === 'function';
+  let validObj = false;
+  if (rec.listener !== null && typeof rec.listener === 'object') {
+    try { validObj = typeof rec.listener.handleEvent === 'function'; } catch { validObj = false; }
+  }
   if (!validFn && !validObj) {
     throw new TypeError('listener must be a function or an object with handleEvent');
   }
-  if (rec.signal && rec.signal.aborted === true) return;
+  if (rec.signal && safeSignalAborted(rec.signal)) return;
   const key = String(type);
   const map = getListenerMap(target, true);
   let list = map.get(key);
@@ -140,21 +183,40 @@ export function addListener(target, type, listener, options) {
   const dup = list.some((r) => !r.removed && r.capture === rec.capture && r.listener === rec.listener);
   if (dup) return;
   list.push(rec);
-  if (rec.signal && typeof rec.signal.addEventListener === 'function') {
+  if (rec.signal && !safeSignalAborted(rec.signal)) {
     const signal = rec.signal;
-    const onAbort = () => {
-      rec.removed = true;
-      detachAbortSignal(rec);
-      markRemovedInMap(target, key, rec);
-    };
-    rec.abortHandler = onAbort;
-    try { signal.addEventListener('abort', onAbort, { once: true }); } catch { /* ignore */ }
+    let addFn = null;
+    try { addFn = signal.addEventListener; } catch { addFn = null; }
+    if (typeof addFn === 'function') {
+      const onAbort = () => {
+        rec.removed = true;
+        detachAbortSignal(rec);
+        markRemovedInMap(target, key, rec);
+      };
+      rec.abortHandler = onAbort;
+      try { addFn.call(signal, 'abort', onAbort, { once: true }); } catch { /* ignore */ }
+      // A signal that aborted between the pre-check and addEventListener
+      // subscription (or one whose addEventListener never fires) must not
+      // keep the listener alive.
+      if (safeSignalAborted(signal)) {
+        rec.removed = true;
+        detachAbortSignal(rec);
+        markRemovedInMap(target, key, rec);
+      }
+    }
   }
 }
 export function removeListener(target, type, listener, options) {
-  const map = getListenerMap(target, false);
+  // removeEventListener never throws on hostile type/listener/options:
+  // an unusable target or unparsable capture flag simply matches nothing
+  // (in practice defaults to the bubble channel via parseListenerOptions).
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
+  if (listener == null) return;
+  let map = null;
+  try { map = getListenerMap(target, false); } catch { return; }
   if (!map) return;
-  const key = String(type);
+  let key;
+  try { key = String(type); } catch { return; }
   const list = map.get(key);
   if (!list) return;
   const { capture } = parseListenerOptions(options);

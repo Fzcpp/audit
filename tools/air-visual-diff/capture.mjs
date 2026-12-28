@@ -52,6 +52,32 @@
  * (drained between CDP steps), not synchronously inside `__advanceVirtual`.
  * Without the flag no init script is sent and the capture flow is
  * byte-identical to the legacy path.
+ *
+ * Scripted steps (M997, opt-in): `--steps-file <path>` / `--steps-json <json>`
+ * execute the AIR sample runner's step vocabulary (`tools/air-sample-runner/
+ * run-sample.mjs` M921/M978 `sanitizeSteps` schema — `wait`, `click`,
+ * `pointer`, `key`, `wheel`, `screenshot`, `eval`, `preset`) against the REAL
+ * document via CDP after load + `--wait-for`, before the settle/frozen-clock
+ * advance and the final screenshot, so survey drivers run identical step
+ * files on both arms. Two additive aliases are normalised before sanitising
+ * for hand-rolled survey drivers: `{type:'sleep', ms|sleep|durationMs}` maps
+ * to `wait`, `{type:'press'}` maps to `{type:'key', action:'press'}`, and
+ * `eval` accepts `expression`/`code` as aliases of `expr`. Actions use real
+ * CDP input (`Input.dispatchMouseEvent` at the element centre from
+ * `getBoundingClientRect`, `Input.dispatchKeyEvent` keyDown/keyUp/char) with
+ * an `el.click()` fallback when mouse dispatch itself fails; `eval` runs
+ * `Runtime.evaluate` with `awaitPromise: true, returnByValue: true` and page
+ * throws record `ok:false` without aborting the remaining steps.
+ * `screenshot` steps capture `Page.captureScreenshot` after a short bounded
+ * settle (per-step `settleMs` → `--step-screenshot-settle-ms` → 50ms, clamped
+ * to <=200ms; never the main capture's multi-second rAF streak poll) into
+ * `<stepsOutDir>/step-<NN>-<label>.png`. Under `--frozen-clock`, `wait` /
+ * click-settle / screenshot-settle steps pump the virtual clock
+ * (`__advanceVirtual`) instead of sleeping on the wall clock. Per-step
+ * results ride back as `steps`/`stepsResults` + `stepsPass` (`null` when no
+ * steps ran) + `stepScreenshots`; a failing step records `stepsPass:false`
+ * but never aborts the capture (the final screenshot is still taken as
+ * evidence).
  */
 
 import fs from 'node:fs';
@@ -70,7 +96,16 @@ import {
   removeDirWithRetry,
 } from '../air-demo/run-headless.mjs';
 import { resolveCdpWebSocketCtor } from '../air-sample-runner/ws-client.mjs';
-import { runSample, assertReportPathAllowed } from '../air-sample-runner/run-sample.mjs';
+import {
+  runSample,
+  assertReportPathAllowed,
+  sanitizeSteps as sanitizeAirSteps,
+  shapeStepResult,
+  boundStepEvalResult,
+  loadStepsSource as loadAirStepsSource,
+  STEPS_MAX_COUNT,
+  STEP_WAIT_MAX_MS,
+} from '../air-sample-runner/run-sample.mjs';
 import { validateGameId, resolveGameSiteDir, AUDIT_ROOT } from '../air-sample-runner/serve-sample.mjs';
 
 export const MODULE_PATH = fileURLToPath(import.meta.url);
@@ -348,6 +383,595 @@ export function derivePageLoadWaitMs(timeoutMs, fallback = DEFAULT_CAPTURE_TIMEO
   return positiveIntForLoadWait(timeoutMs, positiveIntForLoadWait(fallback, DEFAULT_CAPTURE_TIMEOUT_MS));
 }
 export const DEFAULT_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
+
+/**
+ * Scripted steps (M997): mirror the AIR sample runner's step vocabulary
+ * (`tools/air-sample-runner/run-sample.mjs` M921/M978 `sanitizeSteps`) on the
+ * original-Chrome capture so identical step files drive both arms. The
+ * per-step screenshot settle is clamped to <=200ms here (mission bound): the
+ * AIR runner allows up to 10000ms, but the original capture must never burn
+ * a multi-second rAF streak poll per screenshot step.
+ */
+export const STEPS_DEFAULT_MAX_WAIT_MS_ORIGINAL = 120000;
+export const STEP_SCREENSHOT_SETTLE_MAX_MS_ORIGINAL = 200;
+export const DEFAULT_STEP_SCREENSHOT_SETTLE_MS_ORIGINAL = 50;
+
+function origStepsError(message) {
+  const err = new Error(message);
+  err.code = 'ORIGINAL_STEPS_INVALID';
+  return err;
+}
+
+function parseOriginalStepsJsonText(text, sourceLabel) {
+  let parsed;
+  try {
+    parsed = JSON.parse(String(text));
+  } catch (err) {
+    throw origStepsError(`invalid steps JSON in ${sourceLabel}: ${err && err.message ? err.message : String(err)}`);
+  }
+  if (!Array.isArray(parsed)) {
+    throw origStepsError(`steps must be a JSON array in ${sourceLabel}`);
+  }
+  if (parsed.length > STEPS_MAX_COUNT) {
+    throw origStepsError(`steps count ${parsed.length} exceeds maximum ${STEPS_MAX_COUNT} in ${sourceLabel}`);
+  }
+  return parsed;
+}
+
+/**
+ * Normalise additive survey-driver aliases onto the AIR runner's canonical
+ * step fields, then defer to the runner's own `sanitizeSteps` (single source
+ * of truth for clamps/defaults): `sleep` -> `wait` (`ms`|`sleep`|
+ * `durationMs`), `press` -> `{type:'key', action:'press'}`, and `eval`'s
+ * `expression`/`code`/`script` -> `expr`. Unknown types pass through so the
+ * sanitiser records them as `ok:false` failures instead of throwing.
+ */
+export function normalizeOriginalStepAliases(rawSteps) {
+  if (!Array.isArray(rawSteps)) return rawSteps;
+  return rawSteps.map((raw) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+    let type = '';
+    try { type = typeof raw.type === 'string' ? raw.type.trim().toLowerCase() : ''; } catch { type = ''; }
+    if (type === 'sleep') {
+      const ms = raw.ms !== undefined ? raw.ms : (raw.sleep !== undefined ? raw.sleep : raw.durationMs);
+      return { ...raw, type: 'wait', ms };
+    }
+    if (type === 'press') {
+      return { ...raw, type: 'key', action: typeof raw.action === 'string' && raw.action ? raw.action : 'press' };
+    }
+    if (type === 'eval') {
+      const expr = raw.expr !== undefined ? raw.expr : (raw.expression !== undefined ? raw.expression : (raw.code !== undefined ? raw.code : raw.script));
+      return { ...raw, expr };
+    }
+    return raw;
+  });
+}
+
+/**
+ * Load scripted steps for the original capture from `--steps-file` /
+ * `--steps-json` / programmatic `options.steps` (M997). `--steps-file` wins
+ * when both are given (AIR runner parity). Returns `null` when no steps were
+ * requested; otherwise `{ steps, source, path }` with RAW steps (sanitise
+ * with `sanitizeOriginalSteps`). Malformed JSON / unreadable files throw an
+ * `ORIGINAL_STEPS_INVALID` error (usage class) BEFORE any Chrome launch.
+ */
+export function loadOriginalStepsSource(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  if (typeof opts.stepsFile === 'string' && opts.stepsFile.length > 0) {
+    let text;
+    try {
+      text = fs.readFileSync(opts.stepsFile, 'utf8');
+    } catch (err) {
+      throw origStepsError(`cannot read steps file ${opts.stepsFile}: ${err && err.message ? err.message : String(err)}`);
+    }
+    return { steps: parseOriginalStepsJsonText(text, opts.stepsFile), source: 'file', path: opts.stepsFile };
+  }
+  if (typeof opts.stepsJson === 'string' && opts.stepsJson.length > 0) {
+    return { steps: parseOriginalStepsJsonText(opts.stepsJson, '--steps-json'), source: 'inline', path: null };
+  }
+  if (Array.isArray(opts.steps)) {
+    return { steps: opts.steps.slice(), source: 'options', path: null };
+  }
+  return null;
+}
+
+/**
+ * Sanitise raw original-capture steps through the AIR runner's own
+ * `sanitizeSteps` after alias normalisation (M997). Non-array input
+ * sanitises to `[]` (never throws), mirroring the runner.
+ */
+export function sanitizeOriginalSteps(rawSteps) {
+  return sanitizeAirSteps(normalizeOriginalStepAliases(rawSteps));
+}
+
+/** Sanitise a step-screenshot wall settle (M997): finite [0, 10000] wins, then clamped to <=200; junk -> null. */
+export function sanitizeOriginalStepSettleMs(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+  return Math.min(Math.trunc(value), STEP_SCREENSHOT_SETTLE_MAX_MS_ORIGINAL);
+}
+
+function parseStepScreenshotSettleArg(raw, label = '--step-screenshot-settle-ms') {
+  const msg = `${label} must be a finite number >= 0 (<= ${STEP_SCREENSHOT_SETTLE_MAX_MS_ORIGINAL}), got ${JSON.stringify(raw)}`;
+  if (typeof raw !== 'string' && typeof raw !== 'number') throw new Error(msg);
+  if (typeof raw === 'string' && raw.trim() === '') throw new Error(msg);
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > STEP_SCREENSHOT_SETTLE_MAX_MS_ORIGINAL) throw new Error(msg);
+  return n;
+}
+
+/** Sanitise + validate the programmatic step-screenshot settle option (<=200ms bound; throws on junk). */
+export function sanitizeOriginalStepSettleOption(raw) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'number' && typeof raw !== 'string') {
+    throw new Error(`stepScreenshotSettleMs must be a finite number >= 0 (<= ${STEP_SCREENSHOT_SETTLE_MAX_MS_ORIGINAL}), got ${JSON.stringify(raw)}`);
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0 || n > STEP_SCREENSHOT_SETTLE_MAX_MS_ORIGINAL) {
+    throw new Error(`stepScreenshotSettleMs must be a finite number >= 0 (<= ${STEP_SCREENSHOT_SETTLE_MAX_MS_ORIGINAL}), got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+/** Sanitise the overall steps wall budget (M997): positive integer or the 120000ms default; throws on junk. */
+export function sanitizeOriginalStepsTimeoutMs(raw) {
+  if (raw === undefined || raw === null) return null;
+  const n = Number(raw);
+  if (typeof raw !== 'number' && typeof raw !== 'string') {
+    throw new Error(`stepsTimeoutMs must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`stepsTimeoutMs must be a positive integer, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+function parseOriginalStepsLabel(rawLabel, index, type) {
+  if (typeof rawLabel === 'string' && rawLabel.trim() !== '') return rawLabel.trim();
+  if (typeof rawLabel === 'number' && Number.isFinite(rawLabel)) return String(rawLabel);
+  return type || 'step';
+}
+
+/**
+ * Deterministic per-step screenshot file name (M997):
+ * `step-<NN>-<label>.png` with the 0-based index zero-padded to 2 digits
+ * (keeps the mission's `step-XX` shape for indices < 100) and the label
+ * sanitised to `[A-Za-z0-9_-]` (whitespace/other runs collapse to `-`,
+ * leading/trailing dashes trimmed, empty falls back to the step type).
+ */
+export function originalStepScreenshotFileName(index, label, type) {
+  const nn = String(Math.max(0, Math.trunc(Number(index) || 0))).padStart(2, '0');
+  const raw = parseOriginalStepsLabel(label, index, type);
+  const clean = raw.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  const safeLabel = clean.length > 0 ? clean : (type || 'step');
+  return `step-${nn}-${safeLabel}.png`;
+}
+
+/**
+ * Resolve a step-screenshot path under `outDir` (M997). Returns `null` for a
+ * missing outDir (steps then record `ok:false` rather than writing into a
+ * fabricated location) or a resolved path escaping the out dir.
+ */
+export function originalStepScreenshotPathFor(outDir, index, label, type) {
+  if (typeof outDir !== 'string' || outDir.length === 0) return null;
+  const base = path.resolve(outDir);
+  const target = path.resolve(base, originalStepScreenshotFileName(index, label, type));
+  if (!isPathInsideDir(base, target)) return null;
+  return target;
+}
+
+const ORIG_STEP_SELECTOR_EXPRESSION_REALDOC = [
+  'JSON.stringify((() => {',
+  '  const doc = window.document || null;',
+  '  if (!doc || typeof doc.querySelector !== "function") return { ok: false, error: "no document with querySelector available" };',
+  '  let el = null;',
+  '  try { el = doc.querySelector(window.__origStepsSelector); } catch (e) {',
+  '    return { ok: false, error: "selector query failed: " + String(e && e.message ? e.message : e) };',
+  '  }',
+  '  if (!el) return { ok: false, error: "element not found for selector " + String(window.__origStepsSelector) };',
+  '  let w = 0; let h = 0; let left = 0; let top = 0;',
+  '  try {',
+  '    if (typeof el.getBoundingClientRect === "function") {',
+  '      const r = el.getBoundingClientRect();',
+  '      if (r) { w = Number(r.width) || 0; h = Number(r.height) || 0; left = Number(r.left) || 0; top = Number(r.top) || 0; }',
+  '    }',
+  '  } catch (e) { return { ok: false, error: "rect read failed: " + String(e && e.message ? e.message : e) }; }',
+  '  if (!(w > 0) || !(h > 0)) { w = Number(el.clientWidth) || 0; left = 0; }',
+  '  if (!(w > 0) || !(h > 0)) { h = Number(el.clientHeight) || 0; top = 0; }',
+  '  if (!(w > 0) || !(h > 0)) return { ok: false, error: "element has zero-size box" };',
+  '  return { ok: true, x: left + w / 2, y: top + h / 2, width: w, height: h };',
+  '})())',
+].join('\n');
+
+const ORIG_STEP_CLICK_FALLBACK_EXPRESSION = [
+  'JSON.stringify((() => {',
+  '  const doc = window.document || null;',
+  '  if (!doc || typeof doc.querySelector !== "function") return { ok: false, error: "no document with querySelector available" };',
+  '  let el = null;',
+  '  try { el = doc.querySelector(window.__origStepsSelector); } catch (e) {',
+  '    return { ok: false, error: "selector query failed: " + String(e && e.message ? e.message : e) };',
+  '  }',
+  '  if (!el) return { ok: false, error: "element not found for selector " + String(window.__origStepsSelector) };',
+  '  if (typeof el.click !== "function") return { ok: false, error: "element has no click() method" };',
+  '  try { el.click(); } catch (e) { return { ok: false, error: "element click() failed: " + String(e && e.message ? e.message : e) }; }',
+  '  return { ok: true };',
+  '})())',
+].join('\n');
+
+function parseOrigStepJsonValue(rawVal) {
+  if (typeof rawVal !== 'string' || rawVal.length === 0) return null;
+  try {
+    const parsed = JSON.parse(rawVal);
+    return isObjectLike(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function origStepButtonsFor(cdpType, button, explicitButtons) {
+  if (explicitButtons !== null && explicitButtons !== undefined && Number.isFinite(explicitButtons)) return explicitButtons;
+  if (cdpType === 'mousePressed') {
+    if (button === 1) return 4;
+    if (button === 2) return 2;
+    if (button === 3) return 8;
+    if (button === 4) return 16;
+    return 1;
+  }
+  return 0;
+}
+
+function origStepResolveXY(step, viewport) {
+  const vw = Number.isFinite(viewport && viewport.width) && viewport.width > 0 ? viewport.width : DEFAULT_VIEWPORT.width;
+  const vh = Number.isFinite(viewport && viewport.height) && viewport.height > 0 ? viewport.height : DEFAULT_VIEWPORT.height;
+  let x = step.x;
+  let y = step.y;
+  if ((x === null || x === undefined) && step.xf !== null && step.xf !== undefined && Number.isFinite(step.xf)) x = step.xf * vw;
+  if ((y === null || y === undefined) && step.yf !== null && step.yf !== undefined && Number.isFinite(step.yf)) y = step.yf * vh;
+  return {
+    x: typeof x === 'number' && Number.isFinite(x) ? x : 0,
+    y: typeof y === 'number' && Number.isFinite(y) ? y : 0,
+  };
+}
+
+async function origStepAdvanceVirtual(cdp, sessionId, ms, stepMs) {
+  const total = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.trunc(ms) : 0;
+  if (total <= 0) {
+    const flush = await cdp.send('Runtime.evaluate', { expression: 'window.__advanceVirtual(0)', returnByValue: true }, sessionId);
+    if (flush && flush.exceptionDetails) throw new Error('frozen-clock step advance failed (page exception)');
+    return;
+  }
+  const step = typeof stepMs === 'number' && Number.isFinite(stepMs) && stepMs > 0 ? stepMs : FROZEN_CLOCK_DEFAULT_STEP_MS;
+  let remaining = total;
+  while (remaining > 0) {
+    const delta = Math.min(step, remaining);
+    const res = await cdp.send('Runtime.evaluate', {
+      expression: `window.__advanceVirtual(${JSON.stringify(delta)})`,
+      returnByValue: true,
+    }, sessionId);
+    if (res && res.exceptionDetails) throw new Error('frozen-clock step advance failed (page exception)');
+    remaining -= delta;
+  }
+}
+
+/**
+ * Execute scripted steps sequentially against the REAL document in a live
+ * CDP session (M997, mirror of the AIR runner's `executeRunnerSteps`).
+ *
+ * `ctx`: `{ cdp, sessionId, width, height, outDir, sleep?, now?,
+ * writeFileSync?, mkdirSync?, stepsTimeoutMs?, stepScreenshotSettleMs?,
+ * frozenClock?: { seedMs, advanceMs, stepMs } | null }`.
+ * `sanitizedSteps`: output of `sanitizeOriginalSteps` (or the runner's
+ * `sanitizeSteps`); raw arrays are tolerated by sanitising on the spot.
+ * `startedAt`: ms epoch the overall steps budget starts at (defaults to now).
+ *
+ * Each step resolves a runner-shaped `shapeStepResult` record
+ * (`{ index, type, ok, detail/error, elapsedMs, ... }`); failures never
+ * throw — a step that exhausts the overall budget records `ok:false` and
+ * the run stops (remaining steps are recorded failed 'steps budget
+ * exhausted'), mirroring the runner. Screenshot steps additionally return
+ * per-step screenshot records `{ index, type, label, path, fileName,
+ * byteLength }`. Under a frozen clock, `wait`/click-settle/screenshot
+ * settles pump `__advanceVirtual` instead of wall-sleeping.
+ */
+export async function executeOriginalSteps(ctx = {}, sanitizedSteps = [], startedAt) {
+  const c = isObjectLike(ctx) ? ctx : {};
+  const cdp = c.cdp;
+  const sessionId = c.sessionId;
+  const sleep = typeof c.sleep === 'function' ? c.sleep : ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const now = typeof c.now === 'function' ? c.now : Date.now;
+  const writeFile = typeof c.writeFileSync === 'function' ? c.writeFileSync : fs.writeFileSync;
+  const mkdir = typeof c.mkdirSync === 'function' ? c.mkdirSync : fs.mkdirSync;
+  const viewport = {
+    width: positiveInt(c.width, DEFAULT_VIEWPORT.width),
+    height: positiveInt(c.height, DEFAULT_VIEWPORT.height),
+  };
+  const budgetMs = positiveInt(c.stepsTimeoutMs, STEPS_DEFAULT_MAX_WAIT_MS_ORIGINAL);
+  let ctxStepSettleMs = DEFAULT_STEP_SCREENSHOT_SETTLE_MS_ORIGINAL;
+  {
+    const rawCtxSettle = Number(c.stepScreenshotSettleMs);
+    const cleanCtxSettle = Number.isFinite(rawCtxSettle) ? sanitizeOriginalStepSettleMs(rawCtxSettle) : null;
+    if (cleanCtxSettle !== null) ctxStepSettleMs = cleanCtxSettle;
+  }
+  const frozen = isObjectLike(c.frozenClock) ? c.frozenClock : null;
+  const frozenStepMs = frozen && typeof frozen.stepMs === 'number' && Number.isFinite(frozen.stepMs) && frozen.stepMs > 0
+    ? frozen.stepMs
+    : FROZEN_CLOCK_DEFAULT_STEP_MS;
+  const start = typeof startedAt === 'number' && Number.isFinite(startedAt) ? startedAt : now();
+  const list = Array.isArray(sanitizedSteps) ? sanitizedSteps : [];
+  const alreadySanitized = list.every((entry) => entry && typeof entry === 'object' && ('step' in entry || 'error' in entry));
+  const workList = alreadySanitized ? list : sanitizeOriginalSteps(sanitizedSteps);
+  const steps = [];
+  const stepScreenshots = [];
+  let timedOut = false;
+
+  function finishStep(index, type, ok, fields = {}) {
+    const rec = shapeStepResult({ index, type, ok, ...fields });
+    steps.push(rec);
+    return rec;
+  }
+
+  async function settleWallOrVirtual(ms) {
+    if (!(typeof ms === 'number' && Number.isFinite(ms) && ms > 0)) return;
+    if (frozen) {
+      await origStepAdvanceVirtual(cdp, sessionId, ms, frozenStepMs);
+    } else {
+      await sleep(ms);
+    }
+  }
+
+  for (let index = 0; index < workList.length; index += 1) {
+    const entry = workList[index];
+    const stepStart = now();
+    const elapsed = () => now() - stepStart;
+    if (now() - start > budgetMs) {
+      timedOut = true;
+      const type = entry && entry.ok && entry.step ? entry.step.type : ((entry && entry.rawType) || 'unknown');
+      finishStep(index, type, false, { error: 'steps budget exhausted', elapsedMs: elapsed() });
+      continue;
+    }
+    if (!entry || entry.ok !== true || !entry.step) {
+      const type = (entry && entry.rawType) || 'unknown';
+      finishStep(index, type, false, { error: (entry && entry.error) || 'invalid step', elapsedMs: elapsed() });
+      continue;
+    }
+    const step = entry.step;
+    try {
+      if (step.type === 'preset') {
+        finishStep(index, 'preset', true, { detail: 'seeded-before-navigation', elapsedMs: elapsed() });
+      } else if (step.type === 'wait') {
+        if (step.ms > 0) await settleWallOrVirtual(step.ms);
+        finishStep(index, 'wait', true, { detail: `waited ${step.ms}ms`, elapsedMs: elapsed() });
+      } else if (step.type === 'click') {
+        if (!step.selector) {
+          finishStep(index, 'click', false, { error: 'click step requires a selector', elapsedMs: elapsed() });
+          continue;
+        }
+        await cdp.send('Runtime.evaluate', {
+          expression: `window.__origStepsSelector = ${JSON.stringify(step.selector)};`,
+          returnByValue: true,
+        }, sessionId);
+        const probeRes = await cdp.send('Runtime.evaluate', { expression: ORIG_STEP_SELECTOR_EXPRESSION_REALDOC, returnByValue: true }, sessionId);
+        const probe = parseOrigStepJsonValue(probeRes && probeRes.result ? probeRes.result.value : null);
+        if (!probe || probe.ok !== true) {
+          finishStep(index, 'click', false, { error: (probe && probe.error) || 'selector probe failed', elapsedMs: elapsed() });
+          continue;
+        }
+        const cx = Number(probe.x);
+        const cy = Number(probe.y);
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+          finishStep(index, 'click', false, { error: 'selector centre is not finite', elapsedMs: elapsed() });
+          continue;
+        }
+        let via = 'cdp-mouse';
+        try {
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mousePressed', x: cx, y: cy, button: 'left', buttons: 1, clickCount: 1,
+          }, sessionId);
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mouseReleased', x: cx, y: cy, button: 'left', buttons: 0, clickCount: 1,
+          }, sessionId);
+        } catch (mouseErr) {
+          let fallbackPassed = false;
+          try {
+            const fbRes = await cdp.send('Runtime.evaluate', { expression: ORIG_STEP_CLICK_FALLBACK_EXPRESSION, returnByValue: true }, sessionId);
+            const fb = parseOrigStepJsonValue(fbRes && fbRes.result ? fbRes.result.value : null);
+            if (fb && fb.ok === true) fallbackPassed = true;
+          } catch {
+            fallbackPassed = false;
+          }
+          if (!fallbackPassed) {
+            finishStep(index, 'click', false, {
+              error: `mouse dispatch failed: ${mouseErr && mouseErr.message ? mouseErr.message : String(mouseErr)}`,
+              elapsedMs: elapsed(),
+            });
+            continue;
+          }
+          via = 'el-click-fallback';
+        }
+        if (step.settleMs > 0) await settleWallOrVirtual(step.settleMs);
+        finishStep(index, 'click', true, {
+          detail: `clicked ${step.selector} at (${Math.round(cx)}, ${Math.round(cy)})`,
+          via,
+          elapsedMs: elapsed(),
+        });
+      } else if (step.type === 'pointer') {
+        const { x, y } = origStepResolveXY(step, viewport);
+        const typeMap = { down: 'mousePressed', move: 'mouseMoved', up: 'mouseReleased', cancel: 'mouseCancelled' };
+        const cdpType = typeMap[step.action] || 'mousePressed';
+        const buttonNames = ['none', 'left', 'middle', 'right', 'back', 'forward'];
+        const buttonName = buttonNames[Number.isFinite(step.button) ? Math.trunc(step.button) : 0] || 'none';
+        const params = {
+          type: cdpType,
+          x,
+          y,
+          button: buttonName,
+          buttons: origStepButtonsFor(cdpType, step.button, step.buttons),
+          pointerType: step.pointerType,
+        };
+        if (cdpType === 'mousePressed' || cdpType === 'mouseReleased') params.clickCount = 1;
+        try {
+          await cdp.send('Input.dispatchMouseEvent', params, sessionId);
+        } catch (err) {
+          finishStep(index, 'pointer', false, { error: String(err && err.message ? err.message : err).slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        finishStep(index, 'pointer', true, { detail: `${cdpType} at (${Math.round(x)}, ${Math.round(y)})`, elapsedMs: elapsed() });
+      } else if (step.type === 'key') {
+        if (!step.key) {
+          finishStep(index, 'key', false, { error: 'key step requires a key', elapsedMs: elapsed() });
+          continue;
+        }
+        const modifiers = (step.ctrlKey ? 2 : 0) | (step.altKey ? 1 : 0) | (step.shiftKey ? 8 : 0) | (step.metaKey ? 4 : 0);
+        const phases = step.action === 'press'
+          ? ['keyDown', 'keyUp']
+          : [step.action === 'down' ? 'keyDown' : 'keyUp'];
+        let failed = false;
+        for (const phase of phases) {
+          const params = {
+            type: phase,
+            key: step.key,
+            code: step.code || '',
+            modifiers,
+            windowsVirtualKeyCode: typeof step.keyCode === 'number' && Number.isFinite(step.keyCode) ? Math.trunc(step.keyCode) : 0,
+          };
+          if (phase === 'keyDown' && typeof step.key === 'string' && step.key.length === 1) params.text = step.key;
+          try {
+            await cdp.send('Input.dispatchKeyEvent', params, sessionId);
+          } catch (err) {
+            finishStep(index, 'key', false, { error: String(err && err.message ? err.message : err).slice(0, 500), elapsedMs: elapsed() });
+            failed = true;
+            break;
+          }
+          if (phase === 'keyDown' && typeof step.key === 'string' && step.key.length === 1 && step.key !== ' ') {
+            try {
+              await cdp.send('Input.dispatchKeyEvent', {
+                type: 'char',
+                key: step.key,
+                code: step.code || '',
+                text: step.key,
+                unmodifiedText: step.key,
+                modifiers,
+              }, sessionId);
+            } catch {
+              // char is best-effort text insertion; keyDown already delivered the key.
+            }
+          }
+        }
+        if (!failed) {
+          finishStep(index, 'key', true, { detail: `${step.action} ${step.key}${step.code ? ` (${step.code})` : ''}`, elapsedMs: elapsed() });
+        }
+      } else if (step.type === 'wheel') {
+        const { x, y } = origStepResolveXY(step, viewport);
+        try {
+          await cdp.send('Input.dispatchMouseEvent', {
+            type: 'mouseWheel', x, y, deltaX: step.deltaX, deltaY: step.deltaY,
+          }, sessionId);
+        } catch (err) {
+          finishStep(index, 'wheel', false, { error: String(err && err.message ? err.message : err).slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        finishStep(index, 'wheel', true, { detail: `wheel (${step.deltaX}, ${step.deltaY}) at (${Math.round(x)}, ${Math.round(y)})`, elapsedMs: elapsed() });
+      } else if (step.type === 'screenshot') {
+        const label = parseOriginalStepsLabel(step.name, index, 'screenshot');
+        const targetPath = originalStepScreenshotPathFor(c.outDir, index, label, 'screenshot');
+        if (targetPath === null) {
+          finishStep(index, 'screenshot', false, {
+            error: typeof c.outDir === 'string' && c.outDir.length > 0
+              ? 'step screenshot path escapes the out dir'
+              : 'step screenshot requires an out dir (pass --out-dir / options.stepsOutDir)',
+            elapsedMs: elapsed(),
+          });
+          continue;
+        }
+        const effectiveSettleMs = step.settleMs !== null && step.settleMs !== undefined
+          && typeof step.settleMs === 'number' && Number.isFinite(step.settleMs)
+          ? sanitizeOriginalStepSettleMs(step.settleMs) ?? DEFAULT_STEP_SCREENSHOT_SETTLE_MS_ORIGINAL
+          : ctxStepSettleMs;
+        if (effectiveSettleMs > 0) await settleWallOrVirtual(effectiveSettleMs);
+        let shotBytes = null;
+        let shotError = null;
+        try {
+          const shotRes = await cdp.send('Page.captureScreenshot', {
+            format: 'png',
+            fromSurface: true,
+            captureBeyondViewport: false,
+          }, sessionId);
+          shotBytes = shotRes && shotRes.data ? new Uint8Array(Buffer.from(shotRes.data, 'base64')) : null;
+          if (shotBytes && shotBytes.byteLength === 0) shotBytes = null;
+        } catch (err) {
+          shotError = err;
+        }
+        if (shotBytes === null) {
+          const detail = shotError ? String(shotError.message || shotError) : 'empty capture';
+          finishStep(index, 'screenshot', false, { error: `step screenshot capture failed: ${detail}`.slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        let writeError = null;
+        try {
+          mkdir(path.dirname(targetPath), { recursive: true });
+          writeFile(targetPath, shotBytes);
+        } catch (err) {
+          writeError = err;
+        }
+        if (writeError) {
+          finishStep(index, 'screenshot', false, { error: `step screenshot write failed: ${writeError && writeError.message ? writeError.message : String(writeError)}`.slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        const fileName = path.basename(targetPath);
+        stepScreenshots.push({
+          index,
+          type: 'screenshot',
+          label,
+          path: targetPath,
+          fileName,
+          byteLength: shotBytes.byteLength,
+        });
+        finishStep(index, 'screenshot', true, {
+          detail: `step screenshot ${fileName}`,
+          checkpointName: label,
+          checkpointPath: targetPath,
+          byteLength: shotBytes.byteLength,
+          stepSettleMs: effectiveSettleMs,
+          elapsedMs: elapsed(),
+        });
+      } else if (step.type === 'eval') {
+        if (!step.expr) {
+          finishStep(index, 'eval', false, { error: 'eval step requires a non-empty expr', elapsedMs: elapsed() });
+          continue;
+        }
+        let evalRes = null;
+        let evalError = null;
+        try {
+          evalRes = await cdp.send('Runtime.evaluate', {
+            expression: step.expr,
+            awaitPromise: true,
+            returnByValue: true,
+          }, sessionId);
+        } catch (err) {
+          evalError = err;
+        }
+        if (evalError) {
+          finishStep(index, 'eval', false, { error: String(evalError.message || evalError).slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        const details = evalRes && isObjectLike(evalRes.exceptionDetails) ? evalRes.exceptionDetails : null;
+        if (details) {
+          const ex = isObjectLike(details.exception) ? details.exception : null;
+          const msg = (ex && typeof ex.description === 'string' && ex.description) || details.text || 'page exception';
+          finishStep(index, 'eval', false, { error: String(msg).slice(0, 500), elapsedMs: elapsed() });
+          continue;
+        }
+        const value = evalRes && evalRes.result ? evalRes.result.value : undefined;
+        finishStep(index, 'eval', true, { result: boundStepEvalResult(value), elapsedMs: elapsed() });
+      } else {
+        finishStep(index, step.type, false, { error: `unsupported step type ${step.type}`, elapsedMs: elapsed() });
+      }
+    } catch (err) {
+      finishStep(index, step.type, false, { error: String(err && err.message ? err.message : err).slice(0, 500), elapsedMs: elapsed() });
+    }
+  }
+
+  return { steps, stepScreenshots, stepsPass: steps.every((s) => s.ok === true) && !timedOut, timedOut };
+}
 /**
  * Console-error policy: console errors fail closed like uncaught page errors,
  * except entries whose text matches one of these explicit allowlist patterns
@@ -972,6 +1596,23 @@ export async function capturePageInChrome(options, deps = {}) {
     ? options.settleMs
     : DEFAULT_PAGE_SETTLE_MS;
   const frozenClock = resolveFrozenClockOptions(options, settleMs);
+  // M997 scripted steps: resolve + sanitise BEFORE launch so a malformed
+  // steps file is a usage refusal, never a half-run. `--steps-file` wins.
+  let sanitizedSteps = null;
+  let stepsSourceInfo = null;
+  if (Array.isArray(options.__sanitizedSteps)) {
+    sanitizedSteps = options.__sanitizedSteps;
+    stepsSourceInfo = { source: 'options', path: null };
+  } else if (options.steps !== undefined || options.stepsFile !== undefined || options.stepsJson !== undefined) {
+    const loaded = loadOriginalStepsSource(options);
+    sanitizedSteps = loaded ? sanitizeOriginalSteps(loaded.steps) : null;
+    stepsSourceInfo = loaded ? { source: loaded.source, path: loaded.path } : null;
+  }
+  const stepsTimeoutMsOption = sanitizeOriginalStepsTimeoutMs(options.stepsTimeoutMs);
+  const stepScreenshotSettleMsOption = sanitizeOriginalStepSettleOption(options.stepScreenshotSettleMs);
+  const stepsOutDir = typeof options.stepsOutDir === 'string' && options.stepsOutDir.length > 0
+    ? path.resolve(options.stepsOutDir)
+    : (typeof options.outDir === 'string' && options.outDir.length > 0 ? path.resolve(options.outDir) : null);
   const width = positiveInt(options.width, DEFAULT_VIEWPORT.width);
   const height = positiveInt(options.height, DEFAULT_VIEWPORT.height);
   const dpr = positiveNumber(options.dpr, DEFAULT_VIEWPORT.dpr);
@@ -998,6 +1639,12 @@ export async function capturePageInChrome(options, deps = {}) {
     pageErrors: [],
     chromeVersion: null,
     timedOut: false,
+    steps: null,
+    stepsResults: null,
+    stepsPass: null,
+    stepsTimedOut: false,
+    stepScreenshots: [],
+    stepsSource: stepsSourceInfo,
   };
 
   try {
@@ -1272,6 +1919,44 @@ export async function capturePageInChrome(options, deps = {}) {
       }
     }
 
+    // M997 scripted steps: run after load + --wait-for, before the
+    // settle/frozen advance, so step actions observe a ready document and
+    // any post-interaction settle/frozen advance frames the final shot.
+    // Step failures never throw (recorded ok:false, capture continues).
+    if (!timedOut && Array.isArray(sanitizedSteps)) {
+      try {
+        const stepsResult = await executeOriginalSteps({
+          cdp,
+          sessionId,
+          width,
+          height,
+          outDir: stepsOutDir,
+          stepsTimeoutMs: stepsTimeoutMsOption === null ? undefined : stepsTimeoutMsOption,
+          stepScreenshotSettleMs: stepScreenshotSettleMsOption === null ? undefined : stepScreenshotSettleMsOption,
+          sleep,
+          frozenClock,
+        }, sanitizedSteps, Date.now());
+        partial.steps = stepsResult.steps;
+        partial.stepsResults = stepsResult.steps;
+        partial.stepsPass = stepsResult.stepsPass;
+        partial.stepsTimedOut = stepsResult.timedOut === true;
+        partial.stepScreenshots = stepsResult.stepScreenshots;
+      } catch (err) {
+        const fallbackSteps = sanitizedSteps.map((entry, i) => shapeStepResult({
+          index: i,
+          type: (entry && entry.ok && entry.step ? entry.step.type : ((entry && entry.rawType) || 'unknown')),
+          ok: false,
+          error: `steps engine failed: ${err && err.message ? err.message : String(err)}`,
+          elapsedMs: 0,
+        }));
+        partial.steps = fallbackSteps;
+        partial.stepsResults = fallbackSteps;
+        partial.stepsPass = false;
+        partial.stepsTimedOut = false;
+        partial.stepScreenshots = [];
+      }
+    }
+
     if (frozenClock) {
       // M939: deterministic virtual advance replaces the real settle sleep:
       // pump `advanceMs` in `stepMs` steps (final step may be shorter so
@@ -1361,6 +2046,12 @@ export async function capturePageInChrome(options, deps = {}) {
       consoleMessages,
       pageErrors,
       timedOut,
+      steps: partial.steps,
+      stepsResults: partial.stepsResults,
+      stepsPass: partial.stepsPass,
+      stepsTimedOut: partial.stepsTimedOut,
+      stepScreenshots: partial.stepScreenshots,
+      stepsSource: partial.stepsSource,
       ...(frozenClock ? { frozenClock } : {}),
       stderrTail: stderrText.slice(-400),
     };
@@ -1376,6 +2067,12 @@ export async function capturePageInChrome(options, deps = {}) {
           pageErrors: partial.pageErrors.length ? [...partial.pageErrors] : (err.partial.pageErrors || []),
           chromeVersion: partial.chromeVersion ?? err.partial.chromeVersion ?? null,
           timedOut: partial.timedOut === true || err.partial.timedOut === true,
+          steps: partial.steps ?? err.partial.steps ?? null,
+          stepsResults: partial.stepsResults ?? err.partial.stepsResults ?? null,
+          stepsPass: partial.stepsPass ?? (err.partial.stepsPass !== undefined ? err.partial.stepsPass : null),
+          stepsTimedOut: partial.stepsTimedOut === true || err.partial.stepsTimedOut === true,
+          stepScreenshots: partial.stepScreenshots && partial.stepScreenshots.length ? [...partial.stepScreenshots] : (err.partial.stepScreenshots || []),
+          stepsSource: partial.stepsSource ?? err.partial.stepsSource ?? null,
           stderrTail: err.partial.stderrTail || stderrText.slice(-400),
         };
       }
@@ -1425,6 +2122,12 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
     consoleMessages: Array.isArray(partial.consoleMessages) ? partial.consoleMessages : [],
     pageErrors: Array.isArray(partial.pageErrors) ? partial.pageErrors : [],
     timedOut: partial.timedOut === true,
+    steps: Array.isArray(partial.steps) ? partial.steps : null,
+    stepsResults: Array.isArray(partial.stepsResults) ? partial.stepsResults : (Array.isArray(partial.steps) ? partial.steps : null),
+    stepsPass: partial.stepsPass === true ? true : (partial.stepsPass === false ? false : null),
+    stepsTimedOut: partial.stepsTimedOut === true,
+    stepScreenshots: Array.isArray(partial.stepScreenshots) ? partial.stepScreenshots : [],
+    stepsSource: partial.stepsSource && typeof partial.stepsSource === 'object' ? partial.stepsSource : null,
     error: error && error.message ? error.message : String(error),
   });
 
@@ -1490,6 +2193,16 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       timeoutMs,
     }, deps);
 
+    const stepsEvidence = isObjectLike(captured) ? {
+      steps: Array.isArray(captured.steps) ? captured.steps : null,
+      stepsResults: Array.isArray(captured.stepsResults) ? captured.stepsResults : (Array.isArray(captured.steps) ? captured.steps : null),
+      stepsPass: captured.stepsPass === true ? true : (captured.stepsPass === false ? false : null),
+      stepsTimedOut: captured.stepsTimedOut === true,
+      stepScreenshots: Array.isArray(captured.stepScreenshots) ? captured.stepScreenshots : [],
+      stepsSource: captured.stepsSource && typeof captured.stepsSource === 'object' ? captured.stepsSource : null,
+    } : {
+      steps: null, stepsResults: null, stepsPass: null, stepsTimedOut: false, stepScreenshots: [], stepsSource: null,
+    };
     const partialEvidence = {
       url,
       entryFile,
@@ -1497,6 +2210,7 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       consoleMessages: captured && Array.isArray(captured.consoleMessages) ? captured.consoleMessages : [],
       pageErrors: captured && Array.isArray(captured.pageErrors) ? captured.pageErrors : [],
       timedOut: captured ? captured.timedOut === true : false,
+      ...stepsEvidence,
     };
     const failClosedReasons = [];
     if (!isObjectLike(captured)) {
@@ -1547,6 +2261,12 @@ export async function captureOriginalScreenshot(options = {}, deps = {}) {
       pageErrors: partialEvidence.pageErrors,
       timedOut: false,
       consoleErrors: [],
+      steps: stepsEvidence.steps,
+      stepsResults: stepsEvidence.stepsResults,
+      stepsPass: stepsEvidence.stepsPass,
+      stepsTimedOut: stepsEvidence.stepsTimedOut,
+      stepScreenshots: stepsEvidence.stepScreenshots,
+      stepsSource: stepsEvidence.stepsSource,
       ...(captured && isObjectLike(captured.frozenClock) ? { frozenClock: captured.frozenClock } : {}),
       error: null,
     };
@@ -1755,6 +2475,11 @@ export function parseCaptureArgs(argv = process.argv.slice(2)) {
       case '--timeout-ms': options.timeoutMs = consumePositiveIntNumber('timeoutMs'); break;
       case '--settle-ms': options.settleMs = consumeNonNegativeIntNumber('settleMs'); break;
       case '--wait-for': options.waitForExpression = next(); break;
+      case '--steps-file': options.stepsFile = next(); break;
+      case '--steps-json': options.stepsJson = next(); break;
+      case '--steps-timeout-ms': options.stepsTimeoutMs = consumePositiveIntNumber('stepsTimeoutMs'); break;
+      case '--step-screenshot-settle-ms': options.stepScreenshotSettleMs = parseStepScreenshotSettleArg(next(), arg); break;
+      case '--out-dir': options.stepsOutDir = next(); break;
       case '--frozen-clock': {
         const seedToken = peekFrozenSeed();
         options.frozenClockMs = seedToken === null ? FROZEN_CLOCK_DEFAULT_SEED_MS : parseFrozenClockSeed(seedToken);
@@ -1804,6 +2529,11 @@ export function formatCaptureHelp() {
     '  Frozen clock notes: rAF and timers fire ONLY from virtual pump steps (host compositor rAF never ticks game callbacks); Date.now/performance.now share one timeline (timeOrigin=0); microtasks drain between CDP steps on real turns.',
     '  <out>                    Positional alias for --out (refused when --out is also given, given twice, or multiple positionals given)',
     '  --wait-for <js-expr>     Optional JS boolean expression polled after load before screenshot',
+    '  --steps-file <file.json> Scripted steps JSON array executed after load/--wait-for via real CDP input (M997; AIR runner step vocabulary; file wins over --steps-json)',
+    '  --steps-json <json>      Scripted steps as an inline JSON array (M997; alternative to --steps-file)',
+    '  --steps-timeout-ms <ms>  Overall scripted-steps wall budget (default: 120000)',
+    '  --step-screenshot-settle-ms <ms> Wall settle before step screenshots, fast bounded path only (M997; default: 50; per-step settleMs overrides, clamped <=200)',
+    '  --out-dir <dir>          Directory for step screenshots step-<NN>-<label>.png (default: directory of --out; required for screenshot steps)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
     'Exit codes: 0 = captured, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
@@ -1831,19 +2561,32 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
     const outPath = options.screenshotPath
       || (Array.isArray(options.positional) && options.positional[0])
       || path.join(AUDIT_ROOT, 'out', 'air-visual-diff', gameId, 'original.png');
+    const explicitStepsOutDir = typeof options.stepsOutDir === 'string' && options.stepsOutDir.length > 0
+      ? path.resolve(options.stepsOutDir)
+      : null;
     try {
       assertVisualDiffPathAllowed(outPath, {
         gameId,
         gameDir: options.gameDir,
         gamesRoot: options.gamesRoot,
       });
+      if (explicitStepsOutDir) {
+        assertVisualDiffPathAllowed(path.join(explicitStepsOutDir, originalStepScreenshotFileName(0, 'probe', 'screenshot')), {
+          gameId,
+          gameDir: options.gameDir,
+          gamesRoot: options.gamesRoot,
+        });
+      }
+      // Fail fast on malformed steps JSON before launching Chrome.
+      loadOriginalStepsSource(options);
     } catch (err) {
       console.error(err && err.message ? err.message : String(err));
       process.exit(2);
       return;
     }
     try {
-      const result = await captureOriginalScreenshot({ ...options, gameId });
+      const stepsOutDir = explicitStepsOutDir || path.dirname(path.resolve(outPath));
+      const result = await captureOriginalScreenshot({ ...options, gameId, stepsOutDir });
       if (!result.ok) {
         console.error(`capture failed: ${result.error}`);
         process.exit(1);
@@ -1859,6 +2602,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         chromeVersion: result.chromeVersion,
         screenshotBytes: result.screenshotBytes.byteLength,
         outPath: path.resolve(outPath),
+        stepsPass: result.stepsPass !== undefined ? result.stepsPass : null,
+        stepsResults: result.stepsResults || null,
+        stepScreenshots: result.stepScreenshots || [],
       }, null, 2));
       process.exit(0);
     } catch (err) {

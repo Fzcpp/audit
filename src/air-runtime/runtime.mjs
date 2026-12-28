@@ -167,7 +167,7 @@
  * returns `{ rendered: false, error, phase }` instead of throwing.
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
-import { OVERFLOW, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import { DISPLAY, FLEX_DIRECTION, OVERFLOW, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
 import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
@@ -1984,6 +1984,70 @@ export function createAirRuntime(deps) {
     return content > 0 ? content : 0;
   }
 
+  // M994: true when `node`'s nearest element ancestor is a flex container (the
+  // text is a direct flex item — an anonymous flex item when the node itself is
+  // the text). Accepts StyleRecord enums (DISPLAY.FLEX/INLINE_FLEX, flexDir
+  // ROW/ROW_REVERSE) and plain keyword/numeric style shapes; anything
+  // unrecognized is not a flex parent (fail soft to the legacy path).
+  function isFlexContainerStyle(rawStyle) {
+    if (!rawStyle || typeof rawStyle !== 'object') return false;
+    try {
+      const display = rawStyle.display;
+      if (typeof display === 'string') {
+        const kw = display.trim().toLowerCase();
+        if (kw !== 'flex' && kw !== 'inline-flex') {
+          if (kw === 'block' || kw === 'inline' || kw === 'inline-block' || kw === 'grid' || kw === 'inline-grid' || kw === 'none' || kw === 'contents') return false;
+        } else {
+          // Row flex only: in a column flex the inline axis is unconstrained
+          // by the item box width, so the legacy container width stays right.
+          let dir = rawStyle.flexDirection !== undefined ? rawStyle.flexDirection : rawStyle.flexDir;
+          if (typeof dir === 'string') {
+            const dk = dir.trim().toLowerCase();
+            return dk === 'row' || dk === 'row-reverse';
+          }
+          if (typeof dir === 'number' && Number.isFinite(dir)) {
+            return dir === FLEX_DIRECTION.ROW || dir === FLEX_DIRECTION.ROW_REVERSE;
+          }
+          return true;
+        }
+      }
+      if (typeof display === 'number' && Number.isFinite(display)) {
+        if (display !== DISPLAY.FLEX && display !== DISPLAY.INLINE_FLEX) return false;
+        let dir = rawStyle.flexDirection !== undefined ? rawStyle.flexDirection : rawStyle.flexDir;
+        if (typeof dir === 'string') {
+          const dk = dir.trim().toLowerCase();
+          return dk === 'row' || dk === 'row-reverse';
+        }
+        if (typeof dir === 'number' && Number.isFinite(dir)) {
+          return dir === FLEX_DIRECTION.ROW || dir === FLEX_DIRECTION.ROW_REVERSE;
+        }
+        return true;
+      }
+      if (isStyleRecordLike(rawStyle)) {
+        const d = Number(readStyleU32(rawStyle, STYLE_U32.DISPLAY));
+        if (d !== DISPLAY.FLEX && d !== DISPLAY.INLINE_FLEX) return false;
+        const fd = Number(readStyleU32(rawStyle, STYLE_U32.FLEX_DIR));
+        return fd === FLEX_DIRECTION.ROW || fd === FLEX_DIRECTION.ROW_REVERSE;
+      }
+    } catch (_flexStyleError) {
+      return false;
+    }
+    return false;
+  }
+
+  function hasFlexParent(node) {
+    let parent = node && typeof node === 'object' ? node.parentNode : null;
+    while (parent && typeof parent === 'object' && looksLikeTextNode(parent)) parent = parent.parentNode;
+    if (!parent || typeof parent !== 'object') return false;
+    let rawStyle = null;
+    try {
+      rawStyle = styleOf(parent);
+    } catch (_styleError) {
+      rawStyle = null;
+    }
+    return isFlexContainerStyle(rawStyle);
+  }
+
   const layoutEngine = deps.layoutEngine;
   const gradientTableBuilder = createGradientTableBuilder();
   let layoutTreeFn = null;
@@ -2186,7 +2250,15 @@ export function createAirRuntime(deps) {
     };
     const nodeWidth = rect ? finiteOr(rect.w, finiteOr(rect.width, 0)) : 0;
     const containerWidth = containingContentWidth(node);
-    const layoutWidth = containerWidth > 0 ? containerWidth : nodeWidth;
+    // M994: a text node that is a direct flex item (anonymous flex item) owns
+    // its layout box — its content is laid out and painted inside THAT box
+    // (emit origin = box x), never the flex container's content width. Using
+    // the container width here centered the glyphs against 880px while the
+    // emit origin stayed at the item x (91), shifting flippy `.eyebrow` text
+    // ~+325px right (M967 §4). Plain block text keeps the container width: in
+    // flow its layout box is the measured text width, not the line width.
+    const layoutWidth = (nodeWidth > 0 && hasFlexParent(node)) ? nodeWidth
+      : (containerWidth > 0 ? containerWidth : nodeWidth);
     if (layoutWidth > 0) {
       options.maxWidth = layoutWidth;
       options.width = layoutWidth;

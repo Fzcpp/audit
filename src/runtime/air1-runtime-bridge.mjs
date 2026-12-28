@@ -55,25 +55,90 @@ function isNonEmptyString(value) {
   return typeof value === 'string' && value.length > 0;
 }
 
+function isDetachedBuffer(buffer) {
+  try {
+    const detached = buffer.detached;
+    if (typeof detached === 'boolean') return detached;
+    // ArrayBuffer.prototype.detached is absent on Node 20: fall back to the
+    // spec probe — DataView throws only for detached ArrayBuffers.
+    if (buffer instanceof ArrayBuffer || buffer instanceof SharedArrayBuffer) {
+      try {
+        new DataView(buffer);
+        return false;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function describeValueType(value) {
+  return typeof value;
+}
+
 function isBinaryInput(value) {
-  return value instanceof ArrayBuffer || ArrayBuffer.isView(value);
+  try {
+    return value instanceof ArrayBuffer || ArrayBuffer.isView(value);
+  } catch {
+    return false;
+  }
 }
 
 function toUint8Array(value, label) {
-  if (value instanceof Uint8Array) return value;
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  throw new TypeError(`${label}: expected Uint8Array or ArrayBuffer`);
+  let buffer;
+  let byteOffset = 0;
+  let byteLength;
+  try {
+    if (value instanceof Uint8Array) {
+      buffer = value.buffer;
+      if (isDetachedBuffer(buffer)) throw new TypeError(`${label}: detached ArrayBuffer`);
+      return value;
+    }
+    if (value instanceof ArrayBuffer) {
+      buffer = value;
+    } else if (ArrayBuffer.isView(value)) {
+      buffer = value.buffer;
+      byteOffset = value.byteOffset;
+      byteLength = value.byteLength;
+    } else {
+      throw new TypeError(`${label}: expected Uint8Array or ArrayBuffer`);
+    }
+  } catch (err) {
+    if (err instanceof TypeError && (err.message.startsWith(label))) throw err;
+    throw new TypeError(`${label}: detached ArrayBuffer`);
+  }
+  if (isDetachedBuffer(buffer)) {
+    throw new TypeError(`${label}: detached ArrayBuffer`);
+  }
+  try {
+    return byteLength === undefined
+      ? new Uint8Array(buffer)
+      : new Uint8Array(buffer, byteOffset, byteLength);
+  } catch {
+    throw new TypeError(`${label}: detached ArrayBuffer`);
+  }
 }
 
 function normalizeOptions(options, label) {
   if (options === undefined || options === null) return {};
-  if (!isPlainObject(options)) throw new TypeError(`${label}: options must be an object`);
+  let plain = false;
+  try {
+    plain = isPlainObject(options);
+  } catch {
+    plain = false;
+  }
+  if (!plain) throw new TypeError(`${label}: options must be an object`);
   return options;
 }
 
 function assertOptionEnum(value, allowed, label) {
-  if (!allowed.has(value)) throw new Error(`${label}: unsupported value '${String(value)}'`);
+  if (!allowed.has(value)) {
+    const shown = typeof value === 'string' ? value : describeValueType(value);
+    throw new Error(`${label}: unsupported value '${shown}'`);
+  }
   return value;
 }
 
@@ -82,49 +147,110 @@ function align4(value) {
 }
 
 export function isAir1TemplateDescriptor(value) {
-  return Boolean(
-    value
-    && typeof value === 'object'
-    && !Array.isArray(value)
-    && value.defaultBytes
-    && typeof value.defaultBytes === 'object'
-    && Array.isArray(value.slots),
-  );
+  try {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const defaultBytes = value.defaultBytes;
+    if (!defaultBytes || typeof defaultBytes !== 'object') return false;
+    return Array.isArray(value.slots);
+  } catch {
+    return false;
+  }
 }
 
 function unwrapTemplateDescriptor(input) {
   if (isAir1TemplateDescriptor(input)) return input;
-  if (input && typeof input === 'object' && isAir1TemplateDescriptor(input.descriptor)) return input.descriptor;
-  if (input && typeof input === 'object' && isAir1TemplateDescriptor(input.decodedTemplate)) return input.decodedTemplate;
+  try {
+    if (input && typeof input === 'object' && isAir1TemplateDescriptor(input.descriptor)) return input.descriptor;
+  } catch {
+    return null;
+  }
+  try {
+    if (input && typeof input === 'object' && isAir1TemplateDescriptor(input.decodedTemplate)) return input.decodedTemplate;
+  } catch {
+    return null;
+  }
   return null;
+}
+
+function assertPlainObjectInput(value, label) {
+  try {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new TypeError(`${label}: expected a decoded AIR1 template descriptor object`);
+    }
+    return value;
+  } catch (err) {
+    if (err instanceof TypeError && err.message.startsWith(label)) throw err;
+    throw new TypeError(`${label}: expected a decoded AIR1 template descriptor object`);
+  }
+}
+
+function resolveNamespace(opts, desc) {
+  let namespace;
+  try {
+    namespace = opts.namespace !== undefined ? opts.namespace : (desc.namespace !== undefined ? desc.namespace : 'air1');
+  } catch {
+    throw new TypeError('namespace must be a string');
+  }
+  if (typeof namespace !== 'string') throw new TypeError('namespace must be a string');
+  return namespace;
+}
+
+function resolveTemplateIndex(opts, desc) {
+  let templateIndex;
+  try {
+    templateIndex = Number.isInteger(desc.templateIndex) ? desc.templateIndex : (opts.templateIndex || 0);
+  } catch {
+    throw new TypeError('deriveAir1RuntimeTemplateId: expected a decoded AIR1 template descriptor object');
+  }
+  if (!Number.isInteger(templateIndex) || templateIndex < 0) {
+    throw new RangeError(`deriveAir1RuntimeTemplateId: templateIndex must be a non-negative integer, got ${describeValueType(templateIndex)}`);
+  }
+  return templateIndex;
+}
+
+function readDescString(desc, key) {
+  try {
+    const value = desc[key];
+    return isNonEmptyString(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function readDescInteger(desc, key) {
+  try {
+    const value = desc[key];
+    return Number.isInteger(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 
 export function deriveAir1RuntimeTemplateId(decodedTemplate, options = {}) {
   const opts = normalizeOptions(options, 'deriveAir1RuntimeTemplateId');
-  const desc = unwrapTemplateDescriptor(decodedTemplate) || decodedTemplate;
-  if (!desc || typeof desc !== 'object' || Array.isArray(desc)) {
-    throw new TypeError('deriveAir1RuntimeTemplateId: expected a decoded AIR1 template descriptor object');
-  }
+  const desc = assertPlainObjectInput(unwrapTemplateDescriptor(decodedTemplate) || decodedTemplate, 'deriveAir1RuntimeTemplateId');
   if (isNonEmptyString(opts.templateId)) return opts.templateId;
 
-  const namespace = opts.namespace !== undefined ? opts.namespace : (desc.namespace !== undefined ? desc.namespace : 'air1');
-  if (typeof namespace !== 'string') throw new TypeError('namespace must be a string');
-  const templateIndex = Number.isInteger(desc.templateIndex) ? desc.templateIndex : (opts.templateIndex || 0);
-  const numericId = typeof desc.templateId === 'number' && Number.isInteger(desc.templateId) ? desc.templateId : null;
-  const keyU32 = Number.isInteger(desc.templateKeyU32) ? desc.templateKeyU32 >>> 0 : null;
+  const namespace = resolveNamespace(opts, desc);
+  const templateIndex = resolveTemplateIndex(opts, desc);
+  const numericId = readDescInteger(desc, 'templateId');
+  const keyRaw = readDescInteger(desc, 'templateKeyU32');
+  const keyU32 = keyRaw !== null ? keyRaw >>> 0 : null;
+  const templateSourceId = readDescString(desc, 'templateSourceId');
+  const variantKey = readDescString(desc, 'variantKey');
 
-  if (opts.preferSourceId === true && isNonEmptyString(desc.templateSourceId)) {
-    const variant = isNonEmptyString(desc.variantKey) ? desc.variantKey : `i${templateIndex}`;
-    return `${namespace}:${desc.templateSourceId}#${variant}#i${templateIndex}`;
+  if (opts.preferSourceId === true && templateSourceId) {
+    const variant = variantKey || `i${templateIndex}`;
+    return `${namespace}:${templateSourceId}#${variant}#i${templateIndex}`;
   }
 
   // Prefer package string identity: SEC_STRINGS templateSourceId + variantKey disambiguate u32 templateId
   // collisions across merged packages (e.g. lk2 per-game packages all starting templateId at 0x100000).
-  if (isNonEmptyString(desc.templateSourceId)) {
-    if (isNonEmptyString(desc.variantKey)) {
-      return `${namespace}:${desc.templateSourceId}#${desc.variantKey}`;
+  if (templateSourceId) {
+    if (variantKey) {
+      return `${namespace}:${templateSourceId}#${variantKey}`;
     }
-    return `${namespace}:${desc.templateSourceId}#variantless-i${templateIndex}`;
+    return `${namespace}:${templateSourceId}#variantless-i${templateIndex}`;
   }
 
   if (numericId !== null) return `${namespace}:tpl:${numericId}#i${templateIndex}`;
@@ -134,32 +260,105 @@ export function deriveAir1RuntimeTemplateId(decodedTemplate, options = {}) {
 
 export function deriveAir1ComponentShapeKey(decodedTemplate, options = {}) {
   const opts = normalizeOptions(options, 'deriveAir1ComponentShapeKey');
-  const desc = unwrapTemplateDescriptor(decodedTemplate) || decodedTemplate;
-  if (!desc || typeof desc !== 'object' || Array.isArray(desc)) {
-    throw new TypeError('deriveAir1ComponentShapeKey: expected a decoded AIR1 template descriptor object');
-  }
+  const desc = assertPlainObjectInput(unwrapTemplateDescriptor(decodedTemplate) || decodedTemplate, 'deriveAir1ComponentShapeKey');
   if (isNonEmptyString(opts.componentShapeKey)) return opts.componentShapeKey;
-  const namespace = opts.namespace !== undefined ? opts.namespace : (desc.namespace !== undefined ? desc.namespace : 'air1');
-  if (isNonEmptyString(desc.componentShapeKey)) return `${namespace}:${desc.componentShapeKey}`;
-  if (Number.isInteger(desc.templateKeyU32)) return `air1.shape:${namespace}:${desc.templateKeyU32 >>> 0}`;
-  const source = isNonEmptyString(desc.templateSourceId) ? desc.templateSourceId : `t${desc.templateIndex || 0}`;
-  return `air1.shape:${namespace}:${source}#${desc.variantKey || 'default'}`;
+  const namespace = resolveNamespace(opts, desc);
+  const descShapeKey = readDescString(desc, 'componentShapeKey');
+  if (descShapeKey) return `${namespace}:${descShapeKey}`;
+  const keyRaw = readDescInteger(desc, 'templateKeyU32');
+  if (keyRaw !== null) return `air1.shape:${namespace}:${keyRaw >>> 0}`;
+  const sourceId = readDescString(desc, 'templateSourceId');
+  const descIndex = readDescInteger(desc, 'templateIndex');
+  const source = sourceId || `t${descIndex !== null && descIndex > 0 ? descIndex : 0}`;
+  const variantKey = readDescString(desc, 'variantKey') || 'default';
+  return `air1.shape:${namespace}:${source}#${variantKey}`;
+}
+
+function assertIntegerDefaultRange(value, Ctor, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new RangeError(`${label}: expected integer default, got ${describeValueType(value)}`);
+  }
+  if (Ctor === Uint32Array && (value < 0 || value > 0xffffffff)) {
+    throw new RangeError(`${label}: expected u32 integer in [0, 4294967295], got ${value}`);
+  }
+  if (Ctor === Int32Array && (value < -0x80000000 || value > 0x7fffffff)) {
+    throw new RangeError(`${label}: expected i32 integer in [-2147483648, 2147483647], got ${value}`);
+  }
+  if (Ctor === Uint16Array && (value < 0 || value > 0xffff)) {
+    throw new RangeError(`${label}: expected u16 integer in [0, 65535], got ${value}`);
+  }
+  if (Ctor === Uint8Array && (value < 0 || value > 0xff)) {
+    throw new RangeError(`${label}: expected u8 integer in [0, 255], got ${value}`);
+  }
+  return value === 0 ? 0 : value;
 }
 
 function readDefaults(desc) {
-  const src = desc.defaultBytes || desc.defaults || {};
+  let src = {};
+  try {
+    src = desc.defaultBytes || desc.defaults || {};
+  } catch {
+    throw new TypeError('adaptAir1TemplateForRuntime: expected an M27 decoded template descriptor (with defaultBytes and slots)');
+  }
   const toArray = (value, Ctor, label) => {
     if (value === undefined || value === null) return new Ctor(0);
-    if (Array.isArray(value) || ArrayBuffer.isView(value)) return new Ctor(value);
+    let isView = false;
+    try {
+      isView = ArrayBuffer.isView(value);
+    } catch {
+      throw new TypeError(`${label}: expected array or TypedArray`);
+    }
+    if (isView) {
+      let buffer = value.buffer;
+      if (isDetachedBuffer(buffer)) throw new TypeError(`${label}: detached ArrayBuffer`);
+      try {
+        return new Ctor(value);
+      } catch {
+        throw new TypeError(`${label}: detached ArrayBuffer`);
+      }
+    }
+    if (Array.isArray(value)) {
+      const out = new Ctor(value.length);
+      for (let i = 0; i < value.length; i += 1) {
+        let element;
+        try {
+          element = value[i];
+        } catch {
+          throw new TypeError(`${label}: expected array or TypedArray`);
+        }
+        if (Ctor === Float32Array) {
+          if (typeof element !== 'number') {
+            throw new TypeError(`${label}[${i}]: expected f32 number, got ${describeValueType(element)}`);
+          }
+        } else {
+          assertIntegerDefaultRange(element, Ctor, `${label}[${i}]`);
+        }
+        out[i] = element;
+      }
+      return out;
+    }
     throw new TypeError(`${label}: expected array or TypedArray`);
   };
-  const i32Raw = src.i32 !== undefined ? src.i32 : src.defaultI32;
+  let i32Raw;
+  let f32Raw;
+  let u32Raw;
+  let u16Raw;
+  let u8Raw;
+  try {
+    i32Raw = src.i32 !== undefined ? src.i32 : src.defaultI32;
+    f32Raw = src.f32 !== undefined ? src.f32 : src.defaultF32;
+    u32Raw = src.u32 !== undefined ? src.u32 : src.defaultU32;
+    u16Raw = src.u16 !== undefined ? src.u16 : src.defaultU16;
+    u8Raw = src.u8 !== undefined ? src.u8 : src.defaultU8;
+  } catch {
+    throw new TypeError('adaptAir1TemplateForRuntime: expected an M27 decoded template descriptor (with defaultBytes and slots)');
+  }
   return {
-    f32: toArray(src.f32 !== undefined ? src.f32 : src.defaultF32, Float32Array, 'defaultBytes.f32'),
-    u32: toArray(src.u32 !== undefined ? src.u32 : src.defaultU32, Uint32Array, 'defaultBytes.u32'),
+    f32: toArray(f32Raw, Float32Array, 'defaultBytes.f32'),
+    u32: toArray(u32Raw, Uint32Array, 'defaultBytes.u32'),
     i32: i32Raw !== undefined ? toArray(i32Raw, Int32Array, 'defaultBytes.i32') : null,
-    u16: toArray(src.u16 !== undefined ? src.u16 : src.defaultU16, Uint16Array, 'defaultBytes.u16'),
-    u8: toArray(src.u8 !== undefined ? src.u8 : src.defaultU8, Uint8Array, 'defaultBytes.u8'),
+    u16: toArray(u16Raw, Uint16Array, 'defaultBytes.u16'),
+    u8: toArray(u8Raw, Uint8Array, 'defaultBytes.u8'),
   };
 }
 
@@ -216,69 +415,169 @@ function normalizePatchTuple(entry, label) {
   let offset;
   let vt;
   let value;
-  if (Array.isArray(entry)) {
-    [offset, vt, value] = entry;
+  let isArray = false;
+  try {
+    isArray = Array.isArray(entry);
+  } catch {
+    throw new TypeError(`${label}: patch entry must be an array or object`);
+  }
+  if (isArray) {
+    try {
+      offset = entry[0];
+      vt = entry[1];
+      value = entry[2];
+    } catch {
+      throw new TypeError(`${label}: patch entry must be an array or object`);
+    }
   } else if (isPlainObject(entry)) {
-    offset = entry.slotByteOffsetInPool !== undefined ? entry.slotByteOffsetInPool
-      : entry.byteOffsetInPool !== undefined ? entry.byteOffsetInPool
-        : entry.byteOffset !== undefined ? entry.byteOffset : entry.offset;
-    vt = entry.valueType !== undefined ? entry.valueType : (entry.valueTypeCode !== undefined ? entry.valueTypeCode : entry.type);
-    value = entry.value;
+    try {
+      offset = entry.slotByteOffsetInPool !== undefined ? entry.slotByteOffsetInPool
+        : entry.byteOffsetInPool !== undefined ? entry.byteOffsetInPool
+          : entry.byteOffset !== undefined ? entry.byteOffset : entry.offset;
+      vt = entry.valueType !== undefined ? entry.valueType : (entry.valueTypeCode !== undefined ? entry.valueTypeCode : entry.type);
+      value = entry.value;
+    } catch {
+      throw new TypeError(`${label}: patch entry must be an array or object`);
+    }
   } else {
     throw new TypeError(`${label}: patch entry must be an array or object`);
   }
   if (typeof vt === 'string') vt = VALUE_TYPE_CODES[vt.toLowerCase()];
-  if (!POOL_FOR_VALUE_TYPE_CODE[vt]) throw new Error(`${label}: unsupported patch valueType '${String(vt)}'`);
-  if (!Number.isInteger(offset) || offset < 0) throw new RangeError(`${label}: patch byteOffset must be a non-negative integer, got ${offset}`);
+  if (!POOL_FOR_VALUE_TYPE_CODE[vt]) {
+    const shown = typeof vt === 'number' ? String(vt) : describeValueType(vt);
+    throw new Error(`${label}: unsupported patch valueType '${shown}'`);
+  }
+  if (!Number.isInteger(offset) || offset < 0) {
+    const shown = typeof offset === 'number' ? String(offset) : describeValueType(offset);
+    throw new RangeError(`${label}: patch byteOffset must be a non-negative integer, got ${shown}`);
+  }
   return [offset, vt, value];
 }
 
 function extractAir1Entries(state, label) {
   if (state === undefined || state === null) return [];
-  if (Array.isArray(state)) return state.map((e, i) => normalizePatchTuple(e, `${label}[${i}]`));
+  let stateIsArray = false;
+  try {
+    stateIsArray = Array.isArray(state);
+  } catch {
+    throw new TypeError(`${label}: state descriptor must be an object or entry array`);
+  }
+  if (stateIsArray) return state.map((e, i) => normalizePatchTuple(e, `${label}[${i}]`));
   if (!isPlainObject(state)) throw new TypeError(`${label}: state descriptor must be an object or entry array`);
-  if (Array.isArray(state.entries)) return state.entries.map((e, i) => normalizePatchTuple(e, `${label}.entries[${i}]`));
-  if (Array.isArray(state.patches)) return state.patches.map((e, i) => normalizePatchTuple(e, `${label}.patches[${i}]`));
+  let entriesField;
+  let patchesField;
+  let opsField;
+  try {
+    entriesField = state.entries;
+    patchesField = state.patches;
+    opsField = state.ops;
+  } catch {
+    throw new TypeError(`${label}: state descriptor must be an object or entry array`);
+  }
+  if (Array.isArray(entriesField)) return entriesField.map((e, i) => normalizePatchTuple(e, `${label}.entries[${i}]`));
+  if (Array.isArray(patchesField)) return patchesField.map((e, i) => normalizePatchTuple(e, `${label}.patches[${i}]`));
 
-  const ops = state.ops;
-  if (!ops || typeof ops[Symbol.iterator] !== 'function') {
+  const ops = opsField;
+  let iteratorFn;
+  try {
+    iteratorFn = ops != null && typeof ops !== 'string' ? ops[Symbol.iterator] : undefined;
+  } catch {
+    throw new TypeError(`${label}: state descriptor requires entries, patches or ops`);
+  }
+  if (!ops || typeof iteratorFn !== 'function') {
     throw new TypeError(`${label}: state descriptor requires entries, patches or ops`);
   }
   const out = [];
   let opIdx = 0;
-  for (const op of ops) {
+  let opList;
+  try {
+    opList = Array.from(ops);
+  } catch {
+    throw new TypeError(`${label}: state descriptor requires entries, patches or ops`);
+  }
+  for (const op of opList) {
     const opLabel = `${label}.ops[${opIdx++}]`;
-    const code = Array.isArray(op) ? op[0] : (op.op !== undefined ? op.op : (op.opcode !== undefined ? op.opcode : op.type));
+    let code;
+    let opIsArray = false;
+    try {
+      opIsArray = Array.isArray(op);
+      code = opIsArray ? op[0] : (op && typeof op === 'object' ? (op.op !== undefined ? op.op : (op.opcode !== undefined ? op.opcode : op.type)) : undefined);
+    } catch {
+      throw new TypeError(`${opLabel}: op must be an array or object`);
+    }
     if (code === APPLY_STATE_PATCH) {
       let table;
       let base = 0;
-      if (Array.isArray(op)) {
-        if (op[1] != null && typeof op[1] !== 'number' && typeof op[1][Symbol.iterator] === 'function') table = op[1];
-        else {
-          base = op[1] || 0;
-          table = op[2];
+      try {
+        if (opIsArray) {
+          const second = op[1];
+          let secondIsTable = false;
+          try {
+            secondIsTable = second != null && typeof second !== 'number' && typeof second !== 'string' && typeof second[Symbol.iterator] === 'function';
+          } catch {
+            secondIsTable = false;
+          }
+          if (secondIsTable) table = second;
+          else {
+            base = second === undefined || second === null ? 0 : second;
+            table = op[2];
+          }
+        } else {
+          table = op.patches !== undefined ? op.patches : (op.patchTable !== undefined ? op.patchTable : (op.table !== undefined ? op.table : op.patch));
+          base = op.instanceByteOffset !== undefined ? op.instanceByteOffset : (op.baseByteOffset !== undefined ? op.baseByteOffset : (op.byteOffsetInPool || 0));
         }
-      } else {
-        table = op.patches !== undefined ? op.patches : (op.patchTable !== undefined ? op.patchTable : (op.table !== undefined ? op.table : op.patch));
-        base = op.instanceByteOffset !== undefined ? op.instanceByteOffset : (op.baseByteOffset !== undefined ? op.baseByteOffset : (op.byteOffsetInPool || 0));
+      } catch {
+        throw new TypeError(`${opLabel}: APPLY_STATE_PATCH requires table`);
       }
-      if (!table || typeof table[Symbol.iterator] !== 'function') throw new TypeError(`${opLabel}: APPLY_STATE_PATCH requires table`);
-      for (const e of table) {
+      let tableIterator;
+      try {
+        tableIterator = table != null && typeof table !== 'string' ? table[Symbol.iterator] : undefined;
+      } catch {
+        tableIterator = undefined;
+      }
+      if (!table || typeof tableIterator !== 'function') throw new TypeError(`${opLabel}: APPLY_STATE_PATCH requires table`);
+      if (!Number.isInteger(base) || base < 0) {
+        const shown = typeof base === 'number' ? String(base) : describeValueType(base);
+        throw new RangeError(`${opLabel}: patch byteOffset must be a non-negative integer, got ${shown}`);
+      }
+      let tableList;
+      try {
+        tableList = Array.from(table);
+      } catch {
+        throw new TypeError(`${opLabel}: APPLY_STATE_PATCH requires table`);
+      }
+      for (const e of tableList) {
         const [off, vt, val] = normalizePatchTuple(e, opLabel);
         out.push([off + base, vt, val]);
       }
     } else if (code === SET_F32 || code === SET_U32 || code === SET_I32) {
       const vt = code === SET_F32 ? 1 : code === SET_U32 ? 2 : 3;
-      const off = Array.isArray(op) ? op[1] : (op.byteOffset !== undefined ? op.byteOffset : op.offset);
-      const val = Array.isArray(op) ? op[2] : op.value;
+      let off;
+      let val;
+      try {
+        off = opIsArray ? op[1] : (op.byteOffset !== undefined ? op.byteOffset : op.offset);
+        val = opIsArray ? op[2] : op.value;
+      } catch {
+        throw new TypeError(`${opLabel}: op must be an array or object`);
+      }
       out.push([off, vt, val]);
     } else if (code === SET_VISIBLE) {
-      const off = Array.isArray(op) ? op[1] : (op.byteOffset !== undefined ? op.byteOffset : op.offset);
-      const raw = Array.isArray(op) ? op[2] : (op.value !== undefined ? op.value : op.visible);
+      let off;
+      let raw;
+      try {
+        off = opIsArray ? op[1] : (op.byteOffset !== undefined ? op.byteOffset : op.offset);
+        raw = opIsArray ? op[2] : (op.value !== undefined ? op.value : op.visible);
+      } catch {
+        throw new TypeError(`${opLabel}: op must be an array or object`);
+      }
       const val = raw === true ? 1 : raw === false ? 0 : raw;
+      if (val !== 0 && val !== 1) {
+        throw new RangeError(`${opLabel}: SET_VISIBLE value must be boolean or 0/1, got ${typeof val === 'number' ? String(val) : describeValueType(val)}`);
+      }
       out.push([off, PATCH_VALUE_TYPES.U16, val]);
     } else {
-      throw new Error(`${opLabel}: unsupported state op opcode ${String(code)}`);
+      const shown = typeof code === 'number' || typeof code === 'string' ? String(code) : describeValueType(code);
+      throw new Error(`${opLabel}: unsupported state op opcode ${shown}`);
     }
   }
   return out;
@@ -337,8 +636,34 @@ function translateEntryToM20(entry, regions, label) {
     const bits = rawValue < 0 ? rawValue + 0x10000 : rawValue;
     return { poolKey: 'u16', blockOffset: base + off, valueTypeCode: PATCH_VALUE_TYPES.U16, value: bits, tableEntry: [base + off, PATCH_VALUE_TYPES.U16, bits] };
   }
+  if (typeof rawValue !== 'number') {
+    throw new TypeError(`${label}: value for ${poolKey} must be a number, got ${describeValueType(rawValue)}`);
+  }
+  if (poolKey === 'u32' || poolKey === 'i32') {
+    if (!Number.isInteger(rawValue) || rawValue < 0 || rawValue > 0xffffffff) {
+      throw new RangeError(`${label}: ${poolKey} patch value must be an integer in [0, 4294967295], got ${rawValue}`);
+    }
+    const value = rawValue === 0 ? 0 : rawValue;
+    return { poolKey, blockOffset: base + off, valueTypeCode: vt, value, tableEntry: [base + off, vt, value] };
+  }
+  if (poolKey === 'u16') {
+    if (!Number.isInteger(rawValue) || rawValue < 0 || rawValue > 0xffff) {
+      throw new RangeError(`${label}: u16 patch value must be an integer in [0, 65535], got ${rawValue}`);
+    }
+    const value = rawValue === 0 ? 0 : rawValue;
+    return { poolKey, blockOffset: base + off, valueTypeCode: vt, value, tableEntry: [base + off, vt, value] };
+  }
+  if (poolKey === 'u8') {
+    if (!Number.isInteger(rawValue) || rawValue < 0 || rawValue > 0xff) {
+      throw new RangeError(`${label}: u8 patch value must be an integer in [0, 255], got ${rawValue}`);
+    }
+    const value = rawValue === 0 ? 0 : rawValue;
+    return { poolKey, blockOffset: base + off, valueTypeCode: vt, value, tableEntry: [base + off, vt, value] };
+  }
   return { poolKey, blockOffset: base + off, valueTypeCode: vt, value: rawValue, tableEntry: [base + off, vt, rawValue] };
 }
+
+const RESOLVE_PACKAGE_ERROR = 'buildRuntimeTemplatesFromAir1: expected AIR1 Uint8Array/ArrayBuffer, openTemplateDescriptors array, openTemplatePackage object, or { descriptors }';
 
 function resolvePackageDescriptorList(input, options) {
   if (isBinaryInput(input)) {
@@ -349,7 +674,14 @@ function resolvePackageDescriptorList(input, options) {
     if (options.validate !== false) {
       validation = validateFn(bytes, options.validationOptions);
       if (validation && validation.ok === false) {
-        const codes = validation.errors.map((e) => e.code || e.message).join(', ');
+        const codes = (Array.isArray(validation.errors) ? validation.errors : [])
+          .map((e) => {
+            try {
+              return e && (e.code || e.message) ? String(e.code || e.message) : describeValueType(e);
+            } catch {
+              return describeValueType(e);
+            }
+          }).join(', ');
         throw new Error(`buildRuntimeTemplatesFromAir1: validateAir1Bytes failed (${codes})`);
       }
     }
@@ -358,34 +690,71 @@ function resolvePackageDescriptorList(input, options) {
     return { descriptors, bytes, validation, sourceKind: 'bytes' };
   }
 
-  if (Array.isArray(input)) {
+  let inputIsArray = false;
+  try {
+    inputIsArray = Array.isArray(input);
+  } catch {
+    throw new TypeError(RESOLVE_PACKAGE_ERROR);
+  }
+  if (inputIsArray) {
     for (let i = 0; i < input.length; i += 1) {
-      if (!isAir1TemplateDescriptor(input[i])) {
+      let item;
+      try {
+        item = input[i];
+      } catch {
+        throw new TypeError(`buildRuntimeTemplatesFromAir1: descriptors[${i}] is not an M27 template descriptor`);
+      }
+      if (!isAir1TemplateDescriptor(item)) {
         throw new TypeError(`buildRuntimeTemplatesFromAir1: descriptors[${i}] is not an M27 template descriptor`);
       }
     }
     return { descriptors: input, bytes: null, validation: null, sourceKind: 'descriptors' };
   }
 
-  if (input && typeof input === 'object') {
+  let inputObject = false;
+  try {
+    inputObject = Boolean(input && typeof input === 'object');
+  } catch {
+    inputObject = false;
+  }
+  if (inputObject) {
     if (isAir1TemplateDescriptor(input)) {
       return { descriptors: [input], bytes: null, validation: null, sourceKind: 'single-template' };
     }
-    if (input.descriptors && Array.isArray(input.descriptors)) {
-      return { descriptors: input.descriptors, bytes: null, validation: input.validation || null, sourceKind: 'descriptors-envelope' };
+    let envelopeDescriptors;
+    let envelopeTemplates;
+    let envelopeValidation;
+    let envelopeBytes;
+    try {
+      envelopeDescriptors = input.descriptors;
+      envelopeTemplates = input.templates;
+      envelopeValidation = input.validation;
+      envelopeBytes = input.bytes;
+    } catch {
+      throw new TypeError(RESOLVE_PACKAGE_ERROR);
     }
-    if (input.templates && Array.isArray(input.templates) && input.descriptors === undefined) {
-      const list = input.templates.map((item) => (isAir1TemplateDescriptor(item) ? item : item && item.desc));
+    if (envelopeDescriptors && Array.isArray(envelopeDescriptors)) {
+      return { descriptors: envelopeDescriptors, bytes: null, validation: envelopeValidation || null, sourceKind: 'descriptors-envelope' };
+    }
+    if (envelopeTemplates && Array.isArray(envelopeTemplates) && envelopeDescriptors === undefined) {
+      const list = envelopeTemplates.map((item) => {
+        if (isAir1TemplateDescriptor(item)) return item;
+        try {
+          return item && item.desc;
+        } catch {
+          return null;
+        }
+      });
       if (list.every(isAir1TemplateDescriptor)) {
-        return { descriptors: list, bytes: null, validation: input.validation || null, sourceKind: 'templates-envelope' };
+        return { descriptors: list, bytes: null, validation: envelopeValidation || null, sourceKind: 'templates-envelope' };
       }
     }
-    if (isBinaryInput(input.bytes)) {
-      return resolvePackageDescriptorList(input.bytes, options);
+    if (isBinaryInput(envelopeBytes)) {
+      return resolvePackageDescriptorList(envelopeBytes, options);
     }
   }
 
-  throw new TypeError('buildRuntimeTemplatesFromAir1: expected AIR1 Uint8Array/ArrayBuffer, openTemplateDescriptors array, openTemplatePackage object, or { descriptors }');
+  throw new TypeError(RESOLVE_PACKAGE_ERROR);
 }
 
 function adaptSingleTemplate(decodedTemplate, options) {
@@ -399,14 +768,31 @@ function adaptSingleTemplate(decodedTemplate, options) {
   const poolLengths = poolByteLengthsOf(defaults);
   const syntheticSlotOffsets = ((desc.flags || 0) & TEMPLATE_FLAG_SYNTHETIC_SLOTS) !== 0;
 
-  const templateId = opts.templateId !== undefined
-    ? (isNonEmptyString(opts.templateId) ? opts.templateId : (() => { throw new TypeError('options.templateId must be a non-empty string'); })())
-    : deriveAir1RuntimeTemplateId(desc, { namespace: opts.namespace, preferSourceId: opts.preferSourceId, includeIndexSuffix: opts.includeIndexSuffix, templateIndex: desc.templateIndex });
-  const componentShapeKey = opts.componentShapeKey !== undefined
-    ? opts.componentShapeKey
-    : deriveAir1ComponentShapeKey(desc, { namespace: opts.namespace, componentShapeKey: desc.componentShapeKey });
+  let templateId;
+  let componentShapeKey;
+  let skeletonElementCount;
+  try {
+    const optTemplateId = opts.templateId;
+    const optComponentShapeKey = opts.componentShapeKey;
+    const optSkeletonElementCount = opts.skeletonElementCount;
+    const optNamespace = opts.namespace;
+    0;
+    templateId = optTemplateId !== undefined
+      ? (isNonEmptyString(optTemplateId) ? optTemplateId : (() => { throw new TypeError('options.templateId must be a non-empty string'); })())
+      : deriveAir1RuntimeTemplateId(desc, { namespace: optNamespace, preferSourceId: opts.preferSourceId, includeIndexSuffix: opts.includeIndexSuffix, templateIndex: readDescInteger(desc, 'templateIndex') });
+    componentShapeKey = optComponentShapeKey !== undefined
+      ? optComponentShapeKey
+      : deriveAir1ComponentShapeKey(desc, { namespace: optNamespace, componentShapeKey: readDescString(desc, 'componentShapeKey') });
+    skeletonElementCount = optSkeletonElementCount !== undefined ? optSkeletonElementCount : (readDescInteger(desc, 'nodeCount') ?? 0);
+  } catch (err) {
+    if (err instanceof TypeError && (err.message.startsWith('options.templateId') || err.message.startsWith('namespace must be a string')
+      || err.message.startsWith('deriveAir1RuntimeTemplateId:') || err.message.startsWith('deriveAir1ComponentShapeKey:')
+      || err.message.includes('componentShapeKey must be a non-empty string'))) throw err;
+    if (err instanceof RangeError && err.message.startsWith('deriveAir1RuntimeTemplateId:')) throw err;
+    if (err instanceof TypeError && err.message.includes('expected a decoded AIR1')) throw err;
+    throw new TypeError('namespace must be a string');
+  }
   if (!isNonEmptyString(componentShapeKey)) throw new TypeError(`${templateId}: componentShapeKey must be a non-empty string`);
-  const skeletonElementCount = opts.skeletonElementCount !== undefined ? opts.skeletonElementCount : (desc.nodeCount || 0);
   if (!Number.isInteger(skeletonElementCount) || skeletonElementCount < 0) {
     throw new RangeError(`${templateId}: skeletonElementCount must be a non-negative integer`);
   }
@@ -1222,7 +1608,8 @@ export function buildRuntimeTemplatesFromAir1(packageOrBytesOrDescriptors, optio
     if (!Array.isArray(opts.templateIndices)) throw new TypeError('options.templateIndices must be an array of indices');
     descriptors = opts.templateIndices.map((idx) => {
       if (!Number.isInteger(idx) || idx < 0 || idx >= resolved.descriptors.length) {
-        throw new RangeError(`templateIndices entry ${idx} out of range [0, ${resolved.descriptors.length})`);
+        const shown = typeof idx === 'number' ? String(idx) : describeValueType(idx);
+        throw new RangeError(`templateIndices entry ${shown} out of range [0, ${resolved.descriptors.length})`);
       }
       return resolved.descriptors[idx];
     });
@@ -1379,24 +1766,93 @@ function finalizeRenamedDescriptor(original, newId) {
 // InstanceStore.writeSlotOps routes APPLY_STATE_PATCH entries by blockOffset (fieldByBlockOffset)
 // and SET_F32/SET_U32/SET_VISIBLE by region-local byteOffset, so this op list works across regions.
 export function materializeRuntimeStateOps(template, slotName, stateId) {
-  if (!template || !template.slotMap || typeof template.slotMap.get !== 'function') {
+  let slotMap;
+  let templateId;
+  try {
+    if (!template || typeof template !== 'object') {
+      throw new TypeError('materializeRuntimeStateOps: expected a normalized M20 template (e.g. from registry.get or store.getTemplate)');
+    }
+    slotMap = template.slotMap;
+    if (!slotMap || typeof slotMap.get !== 'function') {
+      throw new TypeError('materializeRuntimeStateOps: expected a normalized M20 template (e.g. from registry.get or store.getTemplate)');
+    }
+    templateId = template.templateId;
+  } catch (err) {
+    if (err instanceof TypeError && err.message.startsWith('materializeRuntimeStateOps:')) throw err;
     throw new TypeError('materializeRuntimeStateOps: expected a normalized M20 template (e.g. from registry.get or store.getTemplate)');
   }
   if (typeof slotName !== 'string' || slotName.length === 0) {
     throw new TypeError('materializeRuntimeStateOps: slotName must be a non-empty string');
   }
-  const slot = template.slotMap.get(slotName);
-  if (!slot) throw new Error(`materializeRuntimeStateOps: unknown slot '${slotName}' in template '${template.templateId}'`);
-  if (slot.type !== 'state' || !slot.statePatch) {
-    throw new Error(`materializeRuntimeStateOps: slot '${slotName}' in template '${template.templateId}' has no compiled statePatch`);
+  let slot;
+  try {
+    slot = slotMap.get(slotName);
+  } catch {
+    throw new TypeError('materializeRuntimeStateOps: expected a normalized M20 template (e.g. from registry.get or store.getTemplate)');
   }
-  if (!Number.isInteger(stateId) || stateId < 0 || stateId >= slot.statePatch.stateCount) {
-    throw new RangeError(`materializeRuntimeStateOps: stateId ${stateId} out of range [0, ${slot.statePatch.stateCount}) for slot '${slotName}'`);
+  const templateLabel = typeof templateId === 'string' ? templateId : describeValueType(templateId);
+  if (!slot) throw new Error(`materializeRuntimeStateOps: unknown slot '${slotName}' in template '${templateLabel}'`);
+  let slotType;
+  let statePatch;
+  let slotNameValue;
+  try {
+    slotType = slot.type;
+    statePatch = slot.statePatch;
+    slotNameValue = slot.name;
+  } catch {
+    throw new Error(`materializeRuntimeStateOps: slot '${slotName}' in template '${templateLabel}' has no compiled statePatch`);
   }
-  const batches = slot.statePatch.compiledBatchesPerState[stateId] || [];
+  if (slotType !== 'state' || !statePatch) {
+    throw new Error(`materializeRuntimeStateOps: slot '${slotName}' in template '${templateLabel}' has no compiled statePatch`);
+  }
+  let stateCount;
+  let compiledBatchesPerState;
+  try {
+    stateCount = statePatch.stateCount;
+    compiledBatchesPerState = statePatch.compiledBatchesPerState;
+  } catch {
+    throw new Error(`materializeRuntimeStateOps: slot '${slotName}' in template '${templateLabel}' has no compiled statePatch`);
+  }
+  if (!Number.isInteger(stateCount) || stateCount < 1
+    || !Array.isArray(compiledBatchesPerState)
+    || compiledBatchesPerState.length !== stateCount) {
+    throw new Error(`materializeRuntimeStateOps: slot '${slotName}' in template '${templateLabel}' has no compiled statePatch`);
+  }
+  if (!Number.isInteger(stateId) || stateId < 0 || stateId >= stateCount) {
+    const shown = typeof stateId === 'number' ? String(stateId) : describeValueType(stateId);
+    throw new RangeError(`materializeRuntimeStateOps: stateId ${shown} out of range [0, ${stateCount}) for slot '${slotName}'`);
+  }
+  let batches;
+  try {
+    batches = compiledBatchesPerState[stateId];
+  } catch {
+    throw new TypeError(`materializeRuntimeStateOps: invalid compiled batch for slot '${slotName}' stateId ${stateId}`);
+  }
+  if (batches === null || batches === undefined) batches = [];
+  let batchList;
+  try {
+    if (typeof batches === 'string' || typeof batches[Symbol.iterator] !== 'function') {
+      throw new TypeError('not iterable');
+    }
+    batchList = Array.from(batches);
+  } catch {
+    throw new TypeError(`materializeRuntimeStateOps: invalid compiled batch for slot '${slotName}' stateId ${stateId}`);
+  }
   const ops = [];
-  for (const batch of batches) {
-    for (const batchOp of batch.ops) ops.push(batchOp);
+  for (let i = 0; i < batchList.length; i += 1) {
+    const batch = batchList[i];
+    let batchOps;
+    try {
+      if (!batch || typeof batch !== 'object') throw new TypeError('bad batch');
+      batchOps = batch.ops;
+      if (typeof batchOps === 'string' || !batchOps || typeof batchOps[Symbol.iterator] !== 'function') {
+        throw new TypeError('bad batch ops');
+      }
+      const collected = Array.from(batchOps);
+      for (const op of collected) ops.push(op);
+    } catch {
+      throw new TypeError(`materializeRuntimeStateOps: invalid compiled batch at index ${i} for slot '${slotName}' stateId ${stateId}`);
+    }
   }
   return ops;
 }

@@ -2,7 +2,10 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use crate::input::{FirstLineText, FontMetrics, InlineEntry, LineBox, TextMetrics, Viewport};
+use crate::input::{
+    bounded_table_span, is_valid_intrinsic_pair, is_valid_viewport_dimension, sanitized_intrinsic_pair, FirstLineText,
+    FontMetrics, InlineEntry, LineBox, TextMetrics, Viewport, MAX_TABLE_SPAN, MAX_TEXT_OFFSET,
+};
 
 /// M285: cheap Fx-style hasher (multiply-rotate) replacing SipHash for the
 /// kernel's internal maps. This drops the SipHash13 code that the FULL first
@@ -172,6 +175,12 @@ pub const AUDIT_OUT_LINE_COUNT: usize = 11;
 
 pub const AUDIT_OUT_FLAG_RECT: u32 = 1;
 pub const AUDIT_OUT_FLAG_CONTENT: u32 = 2;
+
+// M1217: cap on a single ensure-capacity grow. A forged u32::MAX request
+// must not abort the instance with a multi-GiB resize; legitimate frames
+// need at most node_count (<= 1M, enforced in step_on_input) * 64 B of
+// input plus style/aux of the same order.
+pub(crate) const MAX_BUFFER_BYTES: usize = 512 * 1024 * 1024;
 
 // M522: per-line LineBox output (read-only side buffer, 8 f32 per line row):
 // [node_id, line_index, start_char, end_char, x, width, baseline_y, flags].
@@ -641,8 +650,11 @@ fn sort_live_indices_large(items: &mut [usize]) {
     while width < n {
         let mut start = 0usize;
         while start < n {
-            let mid = (start + width).min(n);
-            let end = (start + width * 2).min(n);
+            // M1217: checked arithmetic; `start + width * 2` must not wrap
+            // when n approaches the 1M node cap (all three local sorts).
+            let mid = start.checked_add(width).map_or(n, |v| v.min(n));
+            let doubled = width.checked_mul(2).unwrap_or(n);
+            let end = start.checked_add(doubled).map_or(n, |v| v.min(n));
             let (mut left, mut right, mut out) = (start, mid, start);
             while left < mid && right < end {
                 let a = items[left];
@@ -669,7 +681,7 @@ fn sort_live_indices_large(items: &mut [usize]) {
             start = end;
         }
         items.copy_from_slice(&scratch[..n]);
-        width *= 2;
+        width = width.checked_mul(2).unwrap_or(n);
     }
 }
 
@@ -806,23 +818,23 @@ impl<'a> LayoutSource<'a> for AuditSource<'a> {
         self.tree.roots.as_slice()
     }
     fn children(&self, index: usize) -> &'a [usize] {
-        self.tree.slots[index].as_ref().map(|n| n.children.as_slice()).unwrap_or(&[])
+        self.tree.slots.get(index).and_then(|s| s.as_ref()).map(|n| n.children.as_slice()).unwrap_or(&[])
     }
     fn parent(&self, index: usize) -> Option<usize> {
-        self.tree.slots[index].as_ref().and_then(|n| n.parent)
+        self.tree.slots.get(index).and_then(|s| s.as_ref()).and_then(|n| n.parent)
     }
     fn lookup_path(&self, path: &str) -> Option<usize> {
         let id: u32 = path.strip_prefix('n')?.parse().ok()?;
         self.tree.id_to_slot.get(&id).copied()
     }
     fn style_index(&self, index: usize) -> usize {
-        self.tree.slots[index].as_ref().map(|n| n.style_idx).unwrap_or(0)
+        self.tree.slots.get(index).and_then(|s| s.as_ref()).map(|n| n.style_idx).unwrap_or(0)
     }
     fn first_line_style_index(&self, index: usize) -> Option<usize> {
-        self.tree.slots[index].as_ref()?.first_line.as_ref().map(|f| f.style_idx)
+        self.tree.slots.get(index).and_then(|s| s.as_ref())?.first_line.as_ref().map(|f| f.style_idx)
     }
     fn first_line_font_metrics(&self, index: usize) -> Option<&'a FontMetrics> {
-        self.tree.slots[index].as_ref()?.first_line.as_ref()?.font_metrics.as_ref()
+        self.tree.slots.get(index).and_then(|s| s.as_ref())?.first_line.as_ref()?.font_metrics.as_ref()
     }
     fn text(&self, index: usize) -> &'a str {
         self.bundle_of(index).map(|t| t.text.as_str()).unwrap_or("")
@@ -842,19 +854,26 @@ impl<'a> LayoutSource<'a> for AuditSource<'a> {
         }
     }
     fn tag_flags(&self, index: usize) -> u8 {
-        self.tree.slots[index].as_ref().map(|n| n.tag_flags).unwrap_or(0)
+        self.tree.slots.get(index).and_then(|s| s.as_ref()).map(|n| n.tag_flags).unwrap_or(0)
     }
     fn intrinsic(&self, index: usize) -> Option<[f32; 2]> {
-        self.tree.slots[index].as_ref().and_then(|n| n.intrinsic)
+        // M1217: drop non-finite/negative intrinsic sizes at the source
+        // boundary so ratio division downstream never sees NaN/Inf.
+        self.tree
+            .slots
+            .get(index)
+            .and_then(|s| s.as_ref())
+            .and_then(|n| n.intrinsic)
+            .and_then(|[w, h]| sanitized_intrinsic_pair(w, h))
     }
     fn col_span(&self, index: usize) -> usize {
-        self.tree.slots[index].as_ref().map(|n| n.col_span).unwrap_or(1)
+        self.tree.slots.get(index).and_then(|s| s.as_ref()).map(|n| bounded_table_span(n.col_span)).unwrap_or(1)
     }
     fn row_span(&self, index: usize) -> usize {
-        self.tree.slots[index].as_ref().map(|n| n.row_span).unwrap_or(1)
+        self.tree.slots.get(index).and_then(|s| s.as_ref()).map(|n| bounded_table_span(n.row_span)).unwrap_or(1)
     }
     fn transform_containing_block(&self, index: usize) -> bool {
-        self.tree.slots[index].as_ref().map(|n| n.transform_containing_block).unwrap_or(false)
+        self.tree.slots.get(index).and_then(|s| s.as_ref()).map(|n| n.transform_containing_block).unwrap_or(false)
     }
     fn text_metrics(&self, index: usize) -> Option<&'a TextMetrics> {
         self.bundle_of(index).and_then(|t| t.text_metrics.as_ref())
@@ -903,8 +922,11 @@ impl<'a> ByteReader<'a> {
         if n > self.remaining() {
             return Err(());
         }
-        let out = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        // M1217: end fits because n <= remaining <= len - pos, but spell
+        // the addition checked so the invariant is local, not derived.
+        let end = self.pos.checked_add(n).ok_or(())?;
+        let out = &self.data[self.pos..end];
+        self.pos = end;
         Ok(out)
     }
     fn u8(&mut self) -> Result<u8, ()> {
@@ -930,6 +952,15 @@ impl<'a> ByteReader<'a> {
     fn f32le(&mut self) -> Result<f32, ()> {
         Ok(f32::from_bits(self.u32le()?))
     }
+    // M1217: metric/geometry floats must be finite. The wire format carries
+    // f32 bits verbatim, so a forged NaN/Inf would otherwise poison layout
+    // (max() drops NaN asymmetrically, Inf propagates into box output).
+    // Style *numbers* already reject non-finite f64; do the same for f32 metrics.
+    #[inline(never)]
+    fn finite_f32le(&mut self) -> Result<f32, ()> {
+        let v = self.f32le()?;
+        if v.is_finite() { Ok(v) } else { Err(()) }
+    }
     fn varint(&mut self) -> Result<u32, ()> {
         let mut value = 0u32;
         for index in 0..5 {
@@ -937,7 +968,8 @@ impl<'a> ByteReader<'a> {
             if index == 4 && byte > 0x0F {
                 return Err(());
             }
-            value |= ((byte & 0x7F) as u32) << (index * 7);
+            // M1217: index <= 4 so shift <= 28; checked_shl keeps the bound explicit.
+            value |= ((byte & 0x7F) as u32).checked_shl((index * 7) as u32).ok_or(())?;
             if byte & 0x80 == 0 {
                 return Ok(value);
             }
@@ -954,7 +986,7 @@ impl<'a> ByteReader<'a> {
     #[inline(never)]
     fn opt_f32(&mut self) -> Result<Option<f32>, ()> {
         if self.bool_()? {
-            Ok(Some(self.f32le()?))
+            Ok(Some(self.finite_f32le()?))
         } else {
             Ok(None)
         }
@@ -971,7 +1003,7 @@ impl<'a> ByteReader<'a> {
             let len = self.count()?;
             let mut out = Vec::with_capacity(len.min(4096));
             for _ in 0..len {
-                out.push(self.f32le()?);
+                out.push(self.finite_f32le()?);
             }
             Ok(Some(out))
         } else {
@@ -1121,12 +1153,12 @@ fn decode_style_extras(
 
 fn read_font_metrics_from(r: &mut ByteReader) -> Result<FontMetrics, ()> {
     Ok(FontMetrics {
-        ascent: r.f32le()?,
-        descent: r.f32le()?,
-        strut_ascent: r.f32le()?,
+        ascent: r.finite_f32le()?,
+        descent: r.finite_f32le()?,
+        strut_ascent: r.finite_f32le()?,
         normal_line_height: r.opt_f32()?,
-        line_ascent: r.f32le()?,
-        line_box_height: r.f32le()?,
+        line_ascent: r.finite_f32le()?,
+        line_box_height: r.finite_f32le()?,
         primary_normal_line_height: r.opt_f32()?,
         primary_line_ascent: r.opt_f32()?,
     })
@@ -1134,14 +1166,14 @@ fn read_font_metrics_from(r: &mut ByteReader) -> Result<FontMetrics, ()> {
 
 fn read_text_metrics_from(r: &mut ByteReader) -> Result<TextMetrics, ()> {
     Ok(TextMetrics {
-        width: r.f32le()?,
-        ascent: r.f32le()?,
-        descent: r.f32le()?,
+        width: r.finite_f32le()?,
+        ascent: r.finite_f32le()?,
+        descent: r.finite_f32le()?,
         normal_line_height: r.opt_f32()?,
-        x_height: r.f32le()?,
-        strut_ascent: r.f32le()?,
-        line_ascent: r.f32le()?,
-        line_box_height: r.f32le()?,
+        x_height: r.finite_f32le()?,
+        strut_ascent: r.finite_f32le()?,
+        line_ascent: r.finite_f32le()?,
+        line_box_height: r.finite_f32le()?,
     })
 }
 
@@ -1149,15 +1181,15 @@ fn read_text_metrics_from(r: &mut ByteReader) -> Result<TextMetrics, ()> {
 #[inline(never)]
 fn decode_first_line_text(r: &mut ByteReader) -> Result<FirstLineText, ()> {
     Ok(FirstLineText {
-        width: r.f32le()?,
-        ascent: r.f32le()?,
-        descent: r.f32le()?,
+        width: r.finite_f32le()?,
+        ascent: r.finite_f32le()?,
+        descent: r.finite_f32le()?,
         normal_line_height: r.opt_f32()?,
         trim_width: r.opt_f32()?,
-        strut_ascent: r.f32le()?,
+        strut_ascent: r.finite_f32le()?,
         natural_line_height: r.opt_f32()?,
-        line_ascent: r.f32le()?,
-        line_box_height: r.f32le()?,
+        line_ascent: r.finite_f32le()?,
+        line_box_height: r.finite_f32le()?,
         advances: r.opt_f32_array()?,
     })
 }
@@ -1176,7 +1208,14 @@ fn decode_inline_text_fields(
         None
     };
     let text_offset = if r.bool_()? {
-        Some(r.varint()? as usize)
+        // M1217: text_offset is added to per-char indices in inline/flex
+        // layout (`offset + index`); a forged near-usize::MAX value would
+        // overflow those additions. Cap it and propagate the sum bound.
+        let v = r.varint()? as usize;
+        if v > MAX_TEXT_OFFSET {
+            return Err(());
+        }
+        Some(v)
     } else {
         None
     };
@@ -1184,7 +1223,7 @@ fn decode_inline_text_fields(
         let len = r.count()?;
         let mut out = Vec::with_capacity(len.min(4096));
         for _ in 0..len {
-            out.push(r.f32le()?);
+            out.push(r.finite_f32le()?);
         }
         Some(out)
     } else {
@@ -1196,15 +1235,15 @@ fn decode_inline_text_fields(
 fn decode_inline_entry(r: &mut ByteReader) -> Result<InlineEntry, ()> {
     match r.u8()? {
         0 => {
-            let width = r.f32le()?;
-            let ascent = r.f32le()?;
-            let descent = r.f32le()?;
+            let width = r.finite_f32le()?;
+            let ascent = r.finite_f32le()?;
+            let descent = r.finite_f32le()?;
             let normal_line_height = r.opt_f32()?;
             let trim_width = r.opt_f32()?;
-            let strut_ascent = r.f32le()?;
+            let strut_ascent = r.finite_f32le()?;
             let (text, text_offset, advances) = decode_inline_text_fields(r)?;
-            let line_ascent = r.f32le()?;
-            let line_box_height = r.f32le()?;
+            let line_ascent = r.finite_f32le()?;
+            let line_box_height = r.finite_f32le()?;
             let advance_only = r.bool_()?;
             let natural_line_height = r.opt_f32()?;
             let first_line = if r.bool_()? {
@@ -1299,7 +1338,9 @@ fn ensure_vec_capacity(slot: &'static std::thread::LocalKey<RefCell<Vec<u8>>>, c
 
 fn ensure_vec_inner(vec: &mut Vec<u8>, cap_cache: &'static std::thread::LocalKey<RefCell<u32>>, bytes: u32) -> *mut u8 {
     {
-    let target = (bytes as usize).max(64);
+    // M1217: cap the grow so a forged u32::MAX request cannot abort the
+    // instance with a multi-GiB resize; legitimate frames stay well under.
+    let target = (bytes as usize).min(MAX_BUFFER_BYTES).max(64);
     if vec.len() < target {
         vec.resize(target, 0);
     }
@@ -1403,7 +1444,7 @@ pub extern "C" fn audit_box_count() -> u32 {
 
 #[no_mangle]
 pub extern "C" fn audit_session_new(session_id: u32, width: f32, height: f32, dpr: f32) -> i32 {
-    if !width.is_finite() || !height.is_finite() || !dpr.is_finite() || width <= 0.0 || height <= 0.0 || dpr <= 0.0 {
+    if !is_valid_viewport_dimension(width) || !is_valid_viewport_dimension(height) || !dpr.is_finite() || dpr <= 0.0 {
         STATUS.with(|s| *s.borrow_mut() = AUDIT_STATUS_PROTOCOL_ERROR);
         return 2;
     }
@@ -1441,11 +1482,19 @@ pub extern "C" fn audit_debug_text_count(session_id: u32) -> u32 {
 }
 
 fn read_u32le_at(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+    // M1217: never panic on a forged/truncated frame. Callers validate
+    // lengths before reading header fields, but sort keys and record
+    // views also flow through here; an out-of-range read yields 0
+    // instead of trapping the instance.
+    let end = offset.checked_add(4).unwrap_or(usize::MAX);
+    match buf.get(offset..end) {
+        Some(b) if b.len() == 4 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+        _ => 0,
+    }
 }
 
 fn read_i32le_at(buf: &[u8], offset: usize) -> i32 {
-    i32::from_le_bytes([buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]])
+    read_u32le_at(buf, offset) as i32
 }
 
 fn read_f32le_at(buf: &[u8], offset: usize) -> f32 {
@@ -1583,11 +1632,13 @@ impl SessionTree {
             style_idx,
             text_ref,
             tag_flags,
-            col_span: col_span.max(1) as usize,
-            row_span: row_span.max(1) as usize,
+            col_span: bounded_table_span(col_span as usize),
+            row_span: bounded_table_span(row_span as usize),
             transform_containing_block: flags & AUDIT_NODE_FLAG_TRANSFORM_CB != 0,
             intrinsic: if flags & AUDIT_NODE_FLAG_HAS_INTRINSIC != 0 {
-                Some([intrinsic_w, intrinsic_h])
+                // M1217: negative/non-finite intrinsic poisons replaced
+                // ratio math; drop it (node behaves as auto-sized).
+                sanitized_intrinsic_pair(intrinsic_w, intrinsic_h)
             } else {
                 None
             },
@@ -1766,6 +1817,12 @@ fn step_on_input(
     let viewport = Viewport { width: viewport_w, height: viewport_h };
     let required = (node_count as usize).saturating_mul(AUDIT_NODE_STRIDE as usize);
     if node_count > 1_000_000 || input_bytes.len() < required {
+        return AUDIT_STATUS_PROTOCOL_ERROR;
+    }
+    // M1217: audit_step validates the viewport too, but step_on_input is
+    // also reachable via the test helper; absurd finite values (1e30)
+    // would overflow downstream layout arithmetic into Inf/NaN boxes.
+    if !is_valid_viewport_dimension(viewport_w) || !is_valid_viewport_dimension(viewport_h) {
         return AUDIT_STATUS_PROTOCOL_ERROR;
     }
 
@@ -1985,8 +2042,8 @@ fn apply_delta_body(
             }
         }
         if flags & AUDIT_NODE_FLAG_SET_SPAN != 0 {
-            let cs = rec.u32_field(AUDIT_NODE_OFF_COL_SPAN).max(1) as usize;
-            let rs = rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN).max(1) as usize;
+            let cs = bounded_table_span(rec.u32_field(AUDIT_NODE_OFF_COL_SPAN) as usize);
+            let rs = bounded_table_span(rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN) as usize);
             let changed = session.slots[slot].as_ref().map(|n| n.col_span != cs || n.row_span != rs).unwrap_or(false);
             if let Some(Some(node)) = session.slots.get_mut(slot) {
                 node.col_span = cs;
@@ -2050,7 +2107,10 @@ fn apply_delta_body(
         let old_intrinsic = session.slots[slot].as_ref().unwrap().intrinsic;
         let old_tcb = session.slots[slot].as_ref().unwrap().transform_containing_block;
         let new_intrinsic = if flags & AUDIT_NODE_FLAG_HAS_INTRINSIC != 0 {
-            Some((rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W), rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H)))
+            // M1217: reject (drop) non-finite/negative intrinsic pairs.
+            let w = rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W);
+            let h = rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H);
+            if is_valid_intrinsic_pair(w, h) { Some((w, h)) } else { None }
         } else {
             None
         };
@@ -2154,11 +2214,14 @@ fn build_full_session(
             style_idx,
             text_ref: 0,
             tag_flags: 0,
-            col_span: rec.u32_field(AUDIT_NODE_OFF_COL_SPAN).max(1) as usize,
-            row_span: rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN).max(1) as usize,
+            col_span: bounded_table_span(rec.u32_field(AUDIT_NODE_OFF_COL_SPAN) as usize),
+            row_span: bounded_table_span(rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN) as usize),
             transform_containing_block: rec.u32_field(AUDIT_NODE_OFF_FLAGS) & AUDIT_NODE_FLAG_TRANSFORM_CB != 0,
             intrinsic: if rec.u32_field(AUDIT_NODE_OFF_FLAGS) & AUDIT_NODE_FLAG_HAS_INTRINSIC != 0 {
-                Some([rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W), rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H)])
+                sanitized_intrinsic_pair(
+                    rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_W),
+                    rec.f32_field(AUDIT_NODE_OFF_INTRINSIC_H),
+                )
             } else {
                 None
             },
@@ -2273,6 +2336,12 @@ fn validate_parent_chains(parent_of: &[u32]) -> Result<(), ()> {
         }
         let mut cur = start;
         loop {
+            // M1217: a forged parent index >= len must be a clean Err,
+            // never an index panic (build_full_session pre-checks this,
+            // but the helper must stay sound on its own).
+            if cur >= parent_of.len() {
+                return Err(());
+            }
             if state[cur] == 2 {
                 break;
             }
@@ -2287,7 +2356,7 @@ fn validate_parent_chains(parent_of: &[u32]) -> Result<(), ()> {
             cur = parent as usize;
         }
         let mut cur = start;
-        while state[cur] == 1 {
+        while cur < parent_of.len() && state[cur] == 1 {
             state[cur] = 2;
             let parent = parent_of[cur];
             if parent == u32::MAX {
@@ -2343,8 +2412,12 @@ const LOCAL_SORT_INSERTION_MAX: usize = 32;
 
 #[inline]
 fn slot_sort_key(slots: &[Option<NodeSlot>], index: usize) -> (u32, u32) {
-    let node = slots[index].as_ref().expect("child slot");
-    (node.order, node.node_id)
+    // M1217: a stale child index (e.g. after remove_subtree races the
+    // children list) must sort as the neutral key instead of panicking.
+    match slots.get(index).and_then(|s| s.as_ref()) {
+        Some(node) => (node.order, node.node_id),
+        None => (0, 0),
+    }
 }
 
 fn stable_sort_slots_small(slots: &[Option<NodeSlot>], items: &mut [usize]) {
@@ -2380,8 +2453,11 @@ fn stable_sort_slots_large(slots: &[Option<NodeSlot>], items: &mut [usize]) {
     while width < n {
         let mut start = 0usize;
         while start < n {
-            let mid = (start + width).min(n);
-            let end = (start + width * 2).min(n);
+            // M1217: checked arithmetic; `start + width * 2` must not wrap
+            // when n approaches the 1M node cap (all three local sorts).
+            let mid = start.checked_add(width).map_or(n, |v| v.min(n));
+            let doubled = width.checked_mul(2).unwrap_or(n);
+            let end = start.checked_add(doubled).map_or(n, |v| v.min(n));
             let (mut left, mut right, mut out) = (start, mid, start);
             while left < mid && right < end {
                 let a = items[left];
@@ -2408,7 +2484,7 @@ fn stable_sort_slots_large(slots: &[Option<NodeSlot>], items: &mut [usize]) {
             start = end;
         }
         items.copy_from_slice(&scratch[..n]);
-        width *= 2;
+        width = width.checked_mul(2).unwrap_or(n);
     }
 }
 
@@ -2445,8 +2521,11 @@ fn stable_sort_roots_large(input_bytes: &[u8], items: &mut [usize]) {
     while width < n {
         let mut start = 0usize;
         while start < n {
-            let mid = (start + width).min(n);
-            let end = (start + width * 2).min(n);
+            // M1217: checked arithmetic; `start + width * 2` must not wrap
+            // when n approaches the 1M node cap (all three local sorts).
+            let mid = start.checked_add(width).map_or(n, |v| v.min(n));
+            let doubled = width.checked_mul(2).unwrap_or(n);
+            let end = start.checked_add(doubled).map_or(n, |v| v.min(n));
             let (mut left, mut right, mut out) = (start, mid, start);
             while left < mid && right < end {
                 let a = items[left];
@@ -2473,7 +2552,7 @@ fn stable_sort_roots_large(input_bytes: &[u8], items: &mut [usize]) {
             start = end;
         }
         items.copy_from_slice(&scratch[..n]);
-        width *= 2;
+        width = width.checked_mul(2).unwrap_or(n);
     }
 }
 
@@ -2483,7 +2562,7 @@ fn input_order(input_bytes: &[u8], index: usize) -> u32 {
 
 #[no_mangle]
 pub extern "C" fn audit_step(session_id: u32, kind: u32, node_count: u32, viewport_w: f32, viewport_h: f32) -> i32 {
-    if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w <= 0.0 || viewport_h <= 0.0 {
+    if !is_valid_viewport_dimension(viewport_w) || !is_valid_viewport_dimension(viewport_h) {
         STATUS.with(|s| *s.borrow_mut() = AUDIT_STATUS_PROTOCOL_ERROR);
         BOX_COUNT.with(|s| *s.borrow_mut() = 0);
         LINE_OUTPUT_BUF.with(|l| l.borrow_mut().clear());
@@ -4788,6 +4867,245 @@ mod tests {
         assert_eq!(LINE_OUTPUT_BUF.with(|l| l.borrow().len()), 0);
         assert_eq!(audit_step(sid, AUDIT_STEP_FULL, 1, 400.0, f32::NAN), 2);
         assert_eq!(audit_line_output_count(), 0);
+        audit_session_free(sid);
+    }
+
+    // ---- M1217 hardening tests (panic-safety / finite / bounds) ----
+
+    fn m1217_font_metrics_bytes(bad_ascent: Option<f32>) -> Vec<u8> {
+        // Wire shape from write_font_metrics_bytes, with one forged axis.
+        let ascent = bad_ascent.unwrap_or(14.0);
+        let mut aux = Vec::new();
+        for f in [ascent, 4.0f32, ascent] { aux.extend_from_slice(&f.to_le_bytes()); }
+        aux.push(1); aux.extend_from_slice(&20.0f32.to_le_bytes());
+        for f in [ascent, 20.0f32] { aux.extend_from_slice(&f.to_le_bytes()); }
+        aux.push(1); aux.extend_from_slice(&20.0f32.to_le_bytes());
+        aux.push(1); aux.extend_from_slice(&ascent.to_le_bytes());
+        aux
+    }
+
+    #[test]
+    fn m1217_read_u32le_at_never_panics_on_truncated_buf() {
+        assert_eq!(read_u32le_at(&[1, 2, 3, 4], 0), 0x0403_0201);
+        assert_eq!(read_u32le_at(&[1, 2], 0), 0, "short buf yields 0, not a panic");
+        assert_eq!(read_u32le_at(&[], 0), 0);
+        assert_eq!(read_u32le_at(&[1, 2, 3, 4], 3), 0, "partial tail yields 0");
+        assert_eq!(read_u32le_at(&[1, 2, 3, 4], usize::MAX - 1), 0, "near-MAX offset yields 0");
+        assert_eq!(read_i32le_at(&[0xff, 0xff, 0xff, 0xff], 0), -1);
+        assert_eq!(read_i32le_at(&[1], 0), 0);
+    }
+
+    #[test]
+    fn m1217_validate_parent_chains_rejects_oob_parent_without_panic() {
+        assert!(validate_parent_chains(&[u32::MAX, 0]).is_ok());
+        assert!(validate_parent_chains(&[5]).is_err(), "parent index 5 in a 1-node slice must Err, not panic");
+        assert!(validate_parent_chains(&[u32::MAX, 99]).is_err());
+        assert!(validate_parent_chains(&[1, 0]).is_err(), "2-cycle still rejected");
+        assert!(validate_parent_chains(&[]).is_ok());
+    }
+
+    #[test]
+    fn m1217_slot_sort_key_and_source_accessors_tolerate_stale_indices() {
+        let mut tree = SessionTree::new();
+        tree.slots.push(m337_sort_slot(7, 42));
+        tree.slots.push(None);
+        assert_eq!(slot_sort_key(&tree.slots, 0), (7, 42));
+        assert_eq!(slot_sort_key(&tree.slots, 1), (0, 0), "empty slot sorts neutral, no panic");
+        assert_eq!(slot_sort_key(&tree.slots, 999), (0, 0), "stale index sorts neutral, no panic");
+        let src = AuditSource { tree: &tree, bundles: &[] };
+        assert_eq!(src.col_span(999), 1);
+        assert_eq!(src.row_span(999), 1);
+        assert_eq!(src.style_index(999), 0);
+        assert_eq!(src.parent(999), None);
+        assert_eq!(src.children(999).len(), 0);
+        assert_eq!(src.tag_flags(999), 0);
+        assert_eq!(src.intrinsic(999), None);
+        assert!(!src.transform_containing_block(999));
+        assert_eq!(src.first_line_style_index(999), None);
+    }
+
+    #[test]
+    fn m1217_source_sanitizes_intrinsic_and_bounds_spans() {
+        let mut tree = SessionTree::new();
+        let mut slot = m337_sort_slot(0, 1).unwrap();
+        slot.intrinsic = Some([300.0, 150.0]);
+        slot.col_span = usize::MAX;
+        slot.row_span = 0;
+        tree.slots.push(Some(slot));
+        {
+            let src = AuditSource { tree: &tree, bundles: &[] };
+            assert_eq!(src.intrinsic(0), Some([300.0, 150.0]));
+            assert_eq!(src.col_span(0), MAX_TABLE_SPAN, "span capped at MAX_TABLE_SPAN");
+            assert_eq!(src.row_span(0), 1, "span 0 floors to 1");
+        }
+        tree.slots[0].as_mut().unwrap().intrinsic = Some([f32::NAN, 10.0]);
+        {
+            let src = AuditSource { tree: &tree, bundles: &[] };
+            assert_eq!(src.intrinsic(0), None, "NaN intrinsic dropped at source boundary");
+        }
+        tree.slots[0].as_mut().unwrap().intrinsic = Some([-5.0, 10.0]);
+        {
+            let src = AuditSource { tree: &tree, bundles: &[] };
+            assert_eq!(src.intrinsic(0), None, "negative intrinsic dropped at source boundary");
+        }
+    }
+
+    #[test]
+    fn m1217_finite_f32le_rejects_nan_and_inf() {
+        let mut ok = Vec::new();
+        ok.extend_from_slice(&14.0f32.to_le_bytes());
+        ok.extend_from_slice(&(-0.0f32).to_le_bytes());
+        let mut r = ByteReader::new(&ok);
+        assert_eq!(r.finite_f32le().unwrap(), 14.0);
+        assert_eq!(r.finite_f32le().unwrap().to_bits(), (-0.0f32).to_bits(), "-0.0 is finite and kept bit-exact");
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bytes = bad.to_le_bytes();
+            let mut br = ByteReader::new(&bytes);
+            assert!(br.finite_f32le().is_err(), "finite_f32le must reject {bad}");
+        }
+
+        let nan_metrics = m1217_font_metrics_bytes(Some(f32::NAN));
+        assert!(
+            read_font_metrics_from(&mut ByteReader::new(&nan_metrics)).is_err(),
+            "NaN font-metrics ascent must be PROTOCOL_ERROR-class Err"
+        );
+        let good_metrics = m1217_font_metrics_bytes(None);
+        assert!(read_font_metrics_from(&mut ByteReader::new(&good_metrics)).is_ok());
+
+        // opt_f32_array / advances path rejects a forged Inf advance.
+        let mut arr = vec![1u8]; // present
+        write_varint(&mut arr, 2);
+        arr.extend_from_slice(&10.0f32.to_le_bytes());
+        arr.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        assert!(ByteReader::new(&arr).opt_f32_array().is_err(), "Inf advance must be rejected");
+    }
+
+    #[test]
+    fn m1217_decode_inline_text_fields_rejects_huge_text_offset() {
+        // text present=false, offset present=true with a forged huge varint,
+        // advances present=false.
+        let mut bytes = vec![0u8, 1u8];
+        write_varint(&mut bytes, 999_999_999);
+        bytes.push(0);
+        assert!(
+            decode_inline_text_fields(&mut ByteReader::new(&bytes)).is_err(),
+            "textOffset above MAX_TEXT_OFFSET must Err"
+        );
+        let mut ok_bytes = vec![0u8, 1u8];
+        write_varint(&mut ok_bytes, 5);
+        ok_bytes.push(0);
+        let (_, off, _) = decode_inline_text_fields(&mut ByteReader::new(&ok_bytes)).unwrap();
+        assert_eq!(off, Some(5));
+    }
+
+    #[test]
+    fn m1217_byte_reader_take_and_varint_stay_in_bounds() {
+        let data = [1u8, 2, 3, 4, 5];
+        let mut r = ByteReader::new(&data);
+        assert_eq!(r.take(5).unwrap().len(), 5);
+        assert_eq!(r.remaining(), 0);
+        assert!(r.take(1).is_err(), "over-take errors, never panics");
+        let mut r2 = ByteReader::new(&data);
+        assert!(r2.take(usize::MAX).is_err());
+
+        // varint: 5-byte ceiling guards exist already; verify round-trip
+        // and that an overlong/truncated stream errs without panic.
+        let mut enc = Vec::new();
+        write_varint(&mut enc, 300);
+        assert_eq!(ByteReader::new(&enc).varint().unwrap(), 300);
+        let trunc = [0x80u8, 0x80];
+        assert!(ByteReader::new(&trunc).varint().is_err(), "truncated varint errs");
+        let overlong = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0x01];
+        assert!(ByteReader::new(&overlong).varint().is_err(), "6th byte / oversized 5th byte errs");
+    }
+
+    #[test]
+    fn m1217_ensure_capacity_caps_forged_huge_request() {
+        // A u32::MAX request must not abort with a multi-GiB resize.
+        let p = audit_input_ensure_capacity(u32::MAX);
+        assert!(!p.is_null());
+        assert!(
+            audit_input_capacity() <= MAX_BUFFER_BYTES as u32,
+            "capacity capped at MAX_BUFFER_BYTES, got {}",
+            audit_input_capacity()
+        );
+        // Normal requests still grow exactly as before.
+        let p2 = audit_input_ensure_capacity(1024);
+        assert!(!p2.is_null());
+        assert!(audit_input_capacity() >= 1024);
+    }
+
+    #[test]
+    fn m1217_full_and_delta_reject_nonfinite_intrinsic_without_poisoning_boxes() {
+        // Full with a NaN intrinsic must still lay out (intrinsic dropped)
+        // and every emitted box coordinate must stay finite.
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "100px"), ("height", "40px")]),
+        ]);
+        let (mut input, aux) = encode_nodes(&[
+            NodeSpec { id: 9191, parent_local: -1, style_id: 1, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+        ]);
+        put_u32(&mut input, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_HAS_INTRINSIC);
+        put_f32(&mut input, AUDIT_NODE_OFF_INTRINSIC_W as usize, f32::NAN);
+        put_f32(&mut input, AUDIT_NODE_OFF_INTRINSIC_H as usize, f32::INFINITY);
+        let sid = 8966101u32;
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, 1, 300.0, 200.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK,
+            "Full with forged intrinsic must not trap"
+        );
+        for row in row_map().values() {
+            assert!(row.iter().all(|v| v.is_finite()), "no NaN/Inf may reach box output: {row:?}");
+        }
+        audit_session_free(sid);
+    }
+
+    #[test]
+    fn m1217_oversize_viewport_rejected_at_abi_boundary() {
+        let (input, styles, aux) = flex_fixture();
+        for w in [1e30f32, f32::INFINITY] {
+            assert_eq!(
+                local_step_for_tests(8966102, AUDIT_STEP_FULL, 3, w, 100.0, &input, &styles, &aux),
+                AUDIT_STATUS_PROTOCOL_ERROR,
+                "step_on_input must reject viewport width {w}"
+            );
+            assert_eq!(audit_session_new(8966102, w, 100.0, 1.0), 2);
+        }
+        assert_eq!(
+            local_step_for_tests(8966102, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK,
+            "valid viewport still works after rejections"
+        );
+        audit_session_free(8966102);
+    }
+
+    #[test]
+    fn m1217_full_with_huge_table_span_is_bounded_not_fatal() {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "100px")]),
+            (2, &[("display", "block"), ("width", "100px"), ("height", "10px")]),
+        ]);
+        let (mut input, aux) = encode_nodes(&[
+            NodeSpec { id: 9201, parent_local: -1, style_id: 1, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+            NodeSpec { id: 9202, parent_local: 0, style_id: 2, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+        ]);
+        let base = AUDIT_NODE_STRIDE as usize;
+        put_u32(&mut input, base + AUDIT_NODE_OFF_COL_SPAN as usize, u32::MAX);
+        put_u32(&mut input, base + AUDIT_NODE_OFF_ROW_SPAN as usize, u32::MAX);
+        let sid = 8966103u32;
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, 2, 300.0, 200.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK,
+            "huge spans clamp to MAX_TABLE_SPAN instead of allocating GiBs"
+        );
+        let (cs, rs) = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            let tree = borrowed.get(&sid).unwrap();
+            let node = tree.slots[1].as_ref().unwrap();
+            (node.col_span, node.row_span)
+        });
+        assert_eq!((cs, rs), (MAX_TABLE_SPAN, MAX_TABLE_SPAN));
         audit_session_free(sid);
     }
 }

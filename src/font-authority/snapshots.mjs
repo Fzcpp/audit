@@ -1,4 +1,5 @@
-import { asUint8Array, ByteReader, decodeUtf8 } from '../ir/bytes.mjs';
+import { asUint8Array, ByteReader, decodeUtf8, encodeUtf8 } from '../ir/bytes.mjs';
+import { computeReferenceProbesHash } from '../text-l1/font-generation.mjs';
 import { fnv1a32 } from './fingerprint.mjs';
 
 export const RFA1_MAGIC = 'RFA1';
@@ -59,6 +60,31 @@ function readFiniteF32(reader, label, format) {
   const v = reader.f32();
   if (!Number.isFinite(v)) decodeFail(format, `${label} is not finite (${v})`);
   return v === 0 ? 0 : v;
+}
+
+function readCanonicalUtf8(reader, label, format) {
+  const len = reader.varint();
+  const raw = reader.raw(len);
+  const text = decodeUtf8(raw);
+  const roundtripped = encodeUtf8(text);
+  if (roundtripped.byteLength !== raw.byteLength) decodeFail(format, `${label} is not canonical UTF-8`);
+  for (let i = 0; i < raw.byteLength; i += 1) {
+    if (raw[i] !== roundtripped[i]) decodeFail(format, `${label} is not canonical UTF-8`);
+  }
+  return text;
+}
+
+function isScalarCodePoint(cp) {
+  return cp >= 0 && cp <= MAX_CODE_POINT && !(cp >= 0xd800 && cp <= 0xdfff);
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function canonicalKerningModeToken(value) {
+  if (typeof value !== 'string') return value;
+  return value.trim().toLowerCase();
 }
 
 export function decodeRfa1Snapshot(input) {
@@ -135,7 +161,7 @@ export function decodeRfa1Snapshot(input) {
   const kernF32 = new Float32Array(buf, base + kernByteOffset + 8 * kernCount, kernCount);
 
   for (let i = 0; i < codePointCount; i += 1) {
-    if (codePointU32[i] > MAX_CODE_POINT || (i > 0 && codePointU32[i] <= codePointU32[i - 1])) decodeFail(format, `codePointU32 unsorted/out of range at ${i}`);
+    if (!isScalarCodePoint(codePointU32[i]) || (i > 0 && codePointU32[i] <= codePointU32[i - 1])) decodeFail(format, `codePointU32 unsorted/out of range at ${i}`);
     if (!Number.isFinite(advanceF32[i]) || mappedFlags[i] > 1) decodeFail(format, `advance/mapped flag invalid at ${i}`);
   }
   let prevL = -1;
@@ -144,7 +170,7 @@ export function decodeRfa1Snapshot(input) {
     const l = kernLeftU32[i];
     const r = kernRightU32[i];
     const v = kernF32[i];
-    if (l > MAX_CODE_POINT || r > MAX_CODE_POINT || !Number.isFinite(v) || v === 0) decodeFail(format, `invalid kern entry at ${i}`);
+    if (!isScalarCodePoint(l) || !isScalarCodePoint(r) || !Number.isFinite(v) || v === 0) decodeFail(format, `invalid kern entry at ${i}`);
     if (i > 0 && (l < prevL || (l === prevL && r <= prevR))) decodeFail(format, `kern pairs unsorted at ${i}`);
     prevL = l;
     prevR = r;
@@ -232,6 +258,7 @@ export function decodeFbm1Snapshot(input) {
   if (dirEnd > totalByteLength || fnv1a32(bytes, FBM_HEADER_BYTES, totalByteLength) !== payloadChecksum) decodeFail(format, 'checksum or directory out of bounds');
 
   const byKind = new Map();
+  const sectionRanges = [];
   for (let i = 0; i < 4; i += 1) {
     const pos = directoryByteOffset + i * 12;
     const kind = dv.getUint32(pos, true);
@@ -240,29 +267,48 @@ export function decodeFbm1Snapshot(input) {
     if (kind < 1 || kind > 4 || byKind.has(kind)) decodeFail(format, 'invalid or duplicate section kind');
     if (byteOffset % 4 !== 0 || byteOffset < dirEnd || byteOffset + byteLength > totalByteLength) decodeFail(format, 'section range invalid');
     byKind.set(kind, { byteOffset, byteLength });
+    sectionRanges.push({ kind, byteOffset, byteLength });
+  }
+  sectionRanges.sort((a, b) => a.byteOffset - b.byteOffset);
+  let coveredEnd = dirEnd;
+  for (const range of sectionRanges) {
+    if (range.byteOffset < coveredEnd) decodeFail(format, `overlapping section ranges at kind ${range.kind}`);
+    for (let p = coveredEnd; p < range.byteOffset; p += 1) {
+      if (bytes[p] !== 0) decodeFail(format, 'non-zero alignment padding');
+    }
+    coveredEnd = range.byteOffset + range.byteLength;
+  }
+  for (let p = coveredEnd; p < totalByteLength; p += 1) {
+    if (bytes[p] !== 0) decodeFail(format, 'non-zero alignment padding');
   }
 
   const metaRange = byKind.get(FBM_SECTION.META);
   const mr = new ByteReader(bytes, metaRange.byteOffset, metaRange.byteLength);
-  const fontFamily = mr.utf8();
-  const fontString = mr.utf8();
-  const fontKey = mr.utf8();
-  const letterSpacingCss = mr.utf8();
-  const fontKerning = mr.utf8();
-  const fontVariantNumeric = mr.utf8();
-  const fontFeatureSettings = mr.utf8();
-  const fontWeight = mr.utf8();
-  const fontStyle = mr.utf8();
-  const environmentTag = mr.utf8();
-  const measureRule = mr.utf8();
+  const fontFamily = readCanonicalUtf8(mr, 'META fontFamily', format);
+  const fontString = readCanonicalUtf8(mr, 'META fontString', format);
+  const fontKey = readCanonicalUtf8(mr, 'META fontKey', format);
+  const letterSpacingCss = readCanonicalUtf8(mr, 'META letterSpacingCss', format);
+  const fontKerning = readCanonicalUtf8(mr, 'META fontKerning', format);
+  const fontVariantNumeric = readCanonicalUtf8(mr, 'META fontVariantNumeric', format);
+  const fontFeatureSettings = readCanonicalUtf8(mr, 'META fontFeatureSettings', format);
+  const fontWeight = readCanonicalUtf8(mr, 'META fontWeight', format);
+  const fontStyle = readCanonicalUtf8(mr, 'META fontStyle', format);
+  const environmentTag = readCanonicalUtf8(mr, 'META environmentTag', format);
+  const measureRule = readCanonicalUtf8(mr, 'META measureRule', format);
   const epoch = mr.u32();
   const revision = mr.u32();
   const metadataByteLength = mr.u32();
   if (metadataByteLength > MAX_METADATA_JSON_BYTES) decodeFail(format, 'metadata too large');
   const metadataSlice = mr.raw(metadataByteLength);
+  const metadataText = decodeUtf8(metadataSlice);
+  const metadataRoundtripped = encodeUtf8(metadataText);
+  if (metadataRoundtripped.byteLength !== metadataSlice.byteLength) decodeFail(format, 'META metadata is not canonical UTF-8');
+  for (let i = 0; i < metadataSlice.byteLength; i += 1) {
+    if (metadataSlice[i] !== metadataRoundtripped[i]) decodeFail(format, 'META metadata is not canonical UTF-8');
+  }
   let metadata = {};
   try {
-    metadata = JSON.parse(decodeUtf8(metadataSlice));
+    metadata = JSON.parse(metadataText);
   } catch (err) {
     decodeFail(format, `metadata JSON invalid: ${err && err.message ? err.message : String(err)}`);
   }
@@ -275,9 +321,13 @@ export function decodeFbm1Snapshot(input) {
   if (referenceProbeCount > pr.remaining()) decodeFail(format, 'referenceProbeCount too large');
   const referenceProbes = [];
   for (let i = 0; i < referenceProbeCount; i += 1) {
-    referenceProbes.push({ probeString: pr.utf8(), advance: readFiniteF32(pr, 'probe advance', format) });
+    const probeString = readCanonicalUtf8(pr, `PROBES[${i}].probeString`, format);
+    if (probeString === '') decodeFail(format, `PROBES[${i}].probeString must be non-empty`);
+    referenceProbes.push({ probeString, advance: readFiniteF32(pr, 'probe advance', format) });
   }
   if (pr.remaining() !== 0) decodeFail(format, 'PROBES trailing bytes');
+  const computedHash = computeReferenceProbesHash(referenceProbes);
+  if (computedHash.h1 !== hashH1 || computedHash.h2 !== hashH2) decodeFail(format, 'fontProfileHash mismatch with referenceProbes');
 
   const runsRange = byKind.get(FBM_SECTION.ADV_RUNS);
   if (runsRange.byteLength !== advanceRunCount * 12) decodeFail(format, 'ADV_RUNS length mismatch');
@@ -289,10 +339,17 @@ export function decodeFbm1Snapshot(input) {
     const startCp = rr.u32();
     const endCp = rr.u32();
     const advance = readFiniteF32(rr, 'advance', format);
+    // FBM1 bound check parity with tools/font-baker/format-fbm.mjs: only
+    // >MAX_CODE_POINT is rejected; surrogate-valued bounds are legal there.
     if (endCp > MAX_CODE_POINT || startCp > endCp || startCp <= prevEnd) decodeFail(format, `invalid advance run at ${i}`);
     advanceRuns.push({ startCp, endCp, advance });
     sumAdv += endCp - startCp + 1;
     prevEnd = endCp;
+  }
+  for (let i = 1; i < advanceRuns.length; i += 1) {
+    const prev = advanceRuns[i - 1];
+    const cur = advanceRuns[i];
+    if (cur.startCp === prev.endCp + 1 && Object.is(cur.advance, prev.advance)) decodeFail(format, `non-canonical adjacent equal-advance runs at index ${i - 1}`);
   }
   if (sumAdv !== advanceCount) decodeFail(format, 'advanceCount sum mismatch');
 
@@ -318,6 +375,9 @@ export function decodeFbm1Snapshot(input) {
       r = kr.u32();
       value = readFiniteF32(kr, 'kern value', format);
     }
+    // FBM1 kern parity with tools/font-baker/format-fbm.mjs: surrogate-valued
+    // code points are accepted by both its encoder and reference decoder.
+    if (l > MAX_CODE_POINT || r > MAX_CODE_POINT || !Number.isFinite(value) || value === 0) decodeFail(format, `invalid kern pair at index ${i}`);
     const key = l * CODE_POINT_RADIX + r;
     if (key <= prevKey) decodeFail(format, 'kern pairs unsorted');
     prevKey = key;
@@ -359,30 +419,45 @@ export function decodeFbm1Snapshot(input) {
 
 export function parseLetterSpacingPx(value, fallback = 0) {
   if (value === undefined || value === null || value === '' || value === 'normal') return fallback;
-  if (typeof value === 'number') return Number.isFinite(value) ? Math.fround(value) : NaN;
-  const s = String(value).trim().toLowerCase();
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return NaN;
+    const f = Math.fround(value);
+    return f === 0 ? 0 : f;
+  }
+  let s;
+  try {
+    s = String(value).trim().toLowerCase();
+  } catch {
+    return NaN;
+  }
   if (!s || s === 'normal') return fallback;
   if (s.endsWith('px')) {
     const n = Number(s.slice(0, -2));
-    return Number.isFinite(n) ? Math.fround(n) : NaN;
+    if (!Number.isFinite(n)) return NaN;
+    const f = Math.fround(n);
+    return f === 0 ? 0 : f;
   }
   const n = Number(s);
-  return Number.isFinite(n) ? Math.fround(n) : NaN;
+  if (!Number.isFinite(n)) return NaN;
+  const f = Math.fround(n);
+  return f === 0 ? 0 : f;
 }
 
 export function normalizeFontKerningMode(value, includeKerning) {
+  const token = canonicalKerningModeToken(value);
   if (includeKerning === false) return 'none';
   if (includeKerning === true) {
-    if (value === 'none' || value === 'off') return 'normal';
-    return value === undefined || value === null || value === 'auto' ? 'normal' : String(value);
+    if (token === 'none' || token === 'off') return 'normal';
+    return token === undefined || token === null || token === 'auto' ? 'normal' : (typeof token === 'string' ? token : String(token));
   }
-  if (value === undefined || value === null || value === '') return 'auto';
-  if (value === false || value === 'off' || value === 'none') return 'none';
-  return String(value);
+  if (token === undefined || token === null || token === '') return 'auto';
+  if (token === false || token === 'off' || token === 'none') return 'none';
+  return typeof token === 'string' ? token : String(token);
 }
 
 export function kerningEnabledFromMode(mode) {
-  return mode !== 'none' && mode !== false;
+  const token = canonicalKerningModeToken(mode);
+  return token !== 'none' && token !== 'off' && token !== false;
 }
 
 function pickFirstDefined(...values) {
@@ -429,7 +504,7 @@ function extractAdvanceCacheMetadata(cache) {
   const meta = authorityMeta && typeof authorityMeta === 'object' ? { ...authorityMeta } : {};
   if (cache) {
     if (meta.fontHash === undefined) meta.fontHash = pickFirstDefined(cache.boundFontHash, cache.fontHash);
-    if (meta.fontProfileHash === undefined) meta.fontProfileHash = cache.boundProfileHash || cache.fontProfileHash;
+    if (meta.fontProfileHash === undefined) meta.fontProfileHash = pickFirstDefined(cache.boundProfileHash, cache.fontProfileHash);
     if (meta.faceIndex === undefined) meta.faceIndex = cache.faceIndex;
     if (meta.fontSizePx === undefined) meta.fontSizePx = cache.fontSizePx;
     if (meta.letterSpacingPx === undefined) meta.letterSpacingPx = cache.letterSpacingPx;
@@ -448,30 +523,30 @@ export function normalizeSnapshot(input, kindHint = undefined) {
     return { ok: false, reasonCode: 'SNAPSHOT_INVALID', message: 'snapshot is null or undefined' };
   }
 
-  let kind = kindHint
-    || (typeof input.advanceTable === 'function' || input.kind === 'advance-table' ? 'advance-table' : undefined)
-    || input.kind || input.sourceKind || input.format || input.magic;
-  if (kind === 'RFA1' || kind === 'rfa1') kind = 'rfa1';
-  else if (kind === 'FBM1' || kind === 'fbm1') kind = 'fbm1';
-
-  if (!kind) {
-    if (isByteLike(input)) {
-      const bytes = toByteViewSafe(input);
-      if (bytes && bytes.length >= 4) {
-        const tag = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-        if (tag === 'RFA1') kind = 'rfa1';
-        else if (tag === 'FBM1') kind = 'fbm1';
-      }
-    } else if (typeof input.getCharAdvance === 'function' || typeof input.resolveBaseAdvance === 'function') {
-      kind = 'advance-cache';
-    } else if (input.codePointU32 || input.advanceF32) {
-      kind = 'rfa1';
-    } else if (input.advanceRuns) {
-      kind = 'fbm1';
-    }
-  }
-
   try {
+    let kind = kindHint
+      || (typeof input.advanceTable === 'function' || input.kind === 'advance-table' ? 'advance-table' : undefined)
+      || input.kind || input.sourceKind || input.format || input.magic;
+    if (kind === 'RFA1' || kind === 'rfa1') kind = 'rfa1';
+    else if (kind === 'FBM1' || kind === 'fbm1') kind = 'fbm1';
+
+    if (!kind) {
+      if (isByteLike(input)) {
+        const bytes = toByteViewSafe(input);
+        if (bytes && bytes.length >= 4) {
+          const tag = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+          if (tag === 'RFA1') kind = 'rfa1';
+          else if (tag === 'FBM1') kind = 'fbm1';
+        }
+      } else if (typeof input.getCharAdvance === 'function' || typeof input.resolveBaseAdvance === 'function') {
+        kind = 'advance-cache';
+      } else if (input.codePointU32 || input.advanceF32) {
+        kind = 'rfa1';
+      } else if (input.advanceRuns) {
+        kind = 'fbm1';
+      }
+    }
+
     if (kind === 'rfa1' || kind === 'rfa1-snapshot') {
       const table = isByteLike(input)
         ? decodeRfa1Snapshot(input)
@@ -482,8 +557,9 @@ export function normalizeSnapshot(input, kindHint = undefined) {
       const kernL = table.kernLeftU32 || new Uint32Array(0);
       const kernR = table.kernRightU32 || new Uint32Array(0);
       const kernV = table.kernF32 || new Float32Array(0);
+      const kernPairCount = Math.min(kernL.length, kernR.length, kernV.length);
       const kernPairs = [];
-      for (let i = 0; i < kernL.length && i < kernV.length; i += 1) {
+      for (let i = 0; i < kernPairCount; i += 1) {
         kernPairs.push([kernL[i], kernR[i], kernV[i]]);
       }
       const kernMap = buildKernMap(kernPairs);
@@ -522,10 +598,10 @@ export function normalizeSnapshot(input, kindHint = undefined) {
         },
         baseAdvanceOf: (cp) => lookupBsearchU32(keys, advs, cp),
         rawBaseAdvanceOf: (cp) => lookupBsearchU32(keys, advs, cp),
-        hasKernPairs: kernL.length > 0,
+        hasKernPairs: kernPairCount > 0,
         rawKernOf: (l, r) => {
-          if (kernL.length === 0) return 0;
-          const n = kernL.length;
+          if (kernPairCount === 0) return 0;
+          const n = kernPairCount;
           let lo = 0;
           let hi = n - 1;
           while (lo <= hi) {
@@ -540,8 +616,8 @@ export function normalizeSnapshot(input, kindHint = undefined) {
         },
         kernOf: (l, r) => {
           if (!kerningEnabledFromMode(fontKerning)) return 0;
-          if (kernL.length === 0) return 0;
-          const n = kernL.length;
+          if (kernPairCount === 0) return 0;
+          const n = kernPairCount;
           let lo = 0;
           let hi = n - 1;
           while (lo <= hi) {
@@ -566,9 +642,9 @@ export function normalizeSnapshot(input, kindHint = undefined) {
           environmentTag: pickFirstDefined(meta.environmentTag, input.environmentTag, table.environmentTag, metaOuter.environmentTag),
           metadata: { ...metaOuter, ...(meta.metadata || {}), ...meta },
           advancesIncludeLetterSpacing: Boolean(input.advancesIncludeLetterSpacing || table.advancesIncludeLetterSpacing),
-          hasKerning: table.hasKerning !== false && kernL.length > 0,
+          hasKerning: table.hasKerning !== false && kernPairCount > 0,
           unitsPerEm: Number(table.unitsPerEm || 0),
-          metrics: table.metrics || {
+          metrics: table.metrics ? { ...table.metrics } : {
             ascent: table.ascentPx || 0,
             descent: Math.abs(table.descentPx || 0),
             normalLineHeight: table.normalLineHeightPx || 0,
@@ -601,17 +677,17 @@ export function normalizeSnapshot(input, kindHint = undefined) {
         return { ok: false, reasonCode: 'SNAPSHOT_INVALID', message: 'FBM1 snapshot must be .fbm1 bytes or decoded advanceRuns package' };
       }
 
-      const kernPairs = pkg.kernPairs || [];
+      const kernPairs = Array.isArray(pkg.kernPairs) ? pkg.kernPairs : [];
       const kernMap = buildKernMap(kernPairs);
-      const runs = pkg.advanceRuns || [];
+      const runs = Array.isArray(pkg.advanceRuns) ? pkg.advanceRuns : [];
       const letterSpacingBasisPx = FBM_ADVANCES_LETTER_SPACING_BASIS_PX;
       const fontSizePx = Number(pkg.fontSizePx);
-      const faceIndexRaw = pickFirstDefined(pkg.faceIndex, pkg.metadata && pkg.metadata.faceIndex);
-      const fontHashRaw = pickFirstDefined(pkg.fontHash, pkg.metadata && pkg.metadata.fontHash);
+      const metadata = isPlainObject(pkg.metadata) ? { ...pkg.metadata } : {};
+      const faceIndexRaw = pickFirstDefined(pkg.faceIndex, metadata.faceIndex);
+      const fontHashRaw = pickFirstDefined(pkg.fontHash, metadata.fontHash);
       const fontKerning = normalizeFontKerningMode(pkg.fontKerning, undefined);
-      const metadata = pkg.metadata || {};
       const measureRule = pkg.measureRule || FBM_MEASURE_RULE_GLYPH0_PLUS_KERN;
-      const excludedCodePoints = Array.isArray(metadata.excludedCodePoints) ? metadata.excludedCodePoints : [];
+      const excludedCodePoints = Array.isArray(metadata.excludedCodePoints) ? metadata.excludedCodePoints.slice() : [];
       const screeningRule = metadata.screeningRule || '';
       const hasScreeningEvidence = Boolean(
         (Array.isArray(metadata.screeningOptions) ? true : false)
@@ -655,12 +731,12 @@ export function normalizeSnapshot(input, kindHint = undefined) {
           fontKeyId: pkg.fontKeyId,
           measureRule,
           metadata,
-          referenceProbes: pkg.referenceProbes,
+          referenceProbes: Array.isArray(pkg.referenceProbes) ? pkg.referenceProbes.map((p) => (p && typeof p === 'object' ? { ...p } : p)) : pkg.referenceProbes,
           metricsRev: pkg.metricsRev,
           advancesIncludeLetterSpacing: false,
           hasKerning: kernPairs.length > 0 && kerningEnabledFromMode(fontKerning),
           unitsPerEm: Number(pkg.unitsPerEm || 0),
-          metrics: pkg.fontMetrics || {},
+          metrics: isPlainObject(pkg.fontMetrics) ? { ...pkg.fontMetrics } : (pkg.fontMetrics || {}),
           contextStable,
           contextStabilitySource: contextStable ? 'm56-context-additivity-screen' : 'unscreened-or-missing-evidence',
           excludedCodePoints,

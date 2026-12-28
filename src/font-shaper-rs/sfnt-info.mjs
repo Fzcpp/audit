@@ -2,13 +2,67 @@ const TAG_TTC = 0x74746366;
 const TAG_OTTO = 0x4f54544f;
 const TAG_TRUE = 0x74727565;
 
-function asBytes(input) {
-  if (input instanceof Uint8Array) return input;
-  if (input instanceof ArrayBuffer) return new Uint8Array(input);
-  if (ArrayBuffer.isView(input)) {
-    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+const TYPE_ERROR_MESSAGE = 'fontBytes must be a Uint8Array, ArrayBuffer, or ArrayBufferView';
+
+function isArrayBufferLike(value) {
+  try {
+    new DataView(value);
+    return true;
+  } catch {
+    return false;
   }
-  throw new TypeError('fontBytes must be a Uint8Array, ArrayBuffer, or ArrayBufferView');
+}
+
+function asBytes(input) {
+  if (input instanceof Uint8Array) {
+    // A view over a detached buffer reports byteLength 0 without throwing,
+    // so probe the buffer itself; construction on a detached buffer throws
+    // on every Node version without relying on `.detached` existing.
+    try {
+      const probe = new DataView(input.buffer);
+      void probe;
+    } catch {
+      throw new TypeError(TYPE_ERROR_MESSAGE);
+    }
+    return input;
+  }
+  if (ArrayBuffer.isView(input)) {
+    try {
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    } catch {
+      throw new TypeError(TYPE_ERROR_MESSAGE);
+    }
+  }
+  if (isArrayBufferLike(input)) {
+    try {
+      return new Uint8Array(input);
+    } catch {
+      throw new TypeError(TYPE_ERROR_MESSAGE);
+    }
+  }
+  throw new TypeError(TYPE_ERROR_MESSAGE);
+}
+
+function normalizeFaceIndex(value) {
+  let face;
+  if (typeof value === 'number') {
+    face = value;
+  } else if (typeof value === 'string') {
+    const trimmed = value.trim();
+    face = trimmed === '' ? NaN : Number(trimmed);
+  } else {
+    face = NaN;
+  }
+  if (!Number.isInteger(face) || face < 0 || face > 0xffffffff) {
+    let got;
+    try {
+      got = String(value);
+    } catch {
+      got = '(unprintable)';
+    }
+    throw new RangeError(`faceIndex must be a non-negative u32 integer, got ${got}`);
+  }
+  return face === 0 ? 0 : face;
 }
 
 function tagAt(bytes, offset) {
@@ -52,18 +106,19 @@ function asciiTagFromText(text) {
 
 function pickCmapSubtable(cmapOffset, cmapLength, view, bytes) {
   if (cmapLength < 4) return null;
+  const cmapEnd = Math.min(cmapOffset + cmapLength, bytes.byteLength);
   const numTables = view.getUint16(cmapOffset + 2, false);
   let bestOffset = -1;
   let bestScore = -1;
   let bestFormat = 0;
   for (let i = 0; i < numTables; i += 1) {
     const rec = cmapOffset + 4 + i * 8;
-    if (rec + 8 > cmapOffset + cmapLength || rec + 8 > bytes.byteLength) continue;
+    if (rec + 8 > cmapEnd) continue;
     const platformId = view.getUint16(rec, false);
     const encodingId = view.getUint16(rec + 2, false);
     const subOffset = view.getUint32(rec + 4, false);
     const absolute = cmapOffset + subOffset;
-    if (absolute + 2 > bytes.byteLength || absolute < cmapOffset || absolute >= cmapOffset + cmapLength) continue;
+    if (absolute + 2 > cmapEnd || absolute < cmapOffset || absolute >= cmapEnd) continue;
     const format = view.getUint16(absolute, false);
     let score = -1;
     if (format === 12 && ((platformId === 3 && encodingId === 10) || platformId === 0)) score = 100;
@@ -125,10 +180,7 @@ function readFamilyFromName(bytes, nameTable) {
 
 export function resolveSfntOffset(fontBytes, faceIndex = 0) {
   const bytes = asBytes(fontBytes);
-  const face = Number(faceIndex);
-  if (!Number.isInteger(face) || face < 0 || face > 0xffffffff) {
-    throw new RangeError(`faceIndex must be a non-negative u32 integer, got ${faceIndex}`);
-  }
+  const face = normalizeFaceIndex(faceIndex);
   if (bytes.byteLength < 12) throw new RangeError('font bytes shorter than sfnt header');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const magic = view.getUint32(0, false);
@@ -156,6 +208,7 @@ export function readSfntFaceInfo(fontBytes, faceIndex = 0) {
     const hhea = findTable(bytes, sfntOffset, 'hhea');
     const maxp = findTable(bytes, sfntOffset, 'maxp');
     if (!head || !hhea || !maxp) return null;
+    if (head.length < 20 || hhea.length < 36 || maxp.length < 6) return null;
     const unitsPerEm = view.getUint16(head.offset + 18, false);
     const ascenderUnits = view.getInt16(hhea.offset + 4, false);
     const descenderUnits = view.getInt16(hhea.offset + 6, false);
@@ -167,7 +220,7 @@ export function readSfntFaceInfo(fontBytes, faceIndex = 0) {
     const nameTable = findTable(bytes, sfntOffset, 'name');
     const familyName = readFamilyFromName(bytes, nameTable);
     return {
-      faceIndex: Number(faceIndex) || 0,
+      faceIndex: normalizeFaceIndex(faceIndex),
       unitsPerEm,
       ascenderUnits,
       descenderUnits,
@@ -199,7 +252,16 @@ export function createSfntGlyphLookup(fontBytes, faceIndex = 0) {
     subLength = 0;
   }
   const end = base + subLength;
-  const safeEnd = Math.min(end, bytes.byteLength);
+  let cmapEnd = bytes.byteLength;
+  try {
+    const sfntOffset = resolveSfntOffset(bytes, faceIndex);
+    const cmapTable = sfntOffset >= 0 ? findTable(bytes, sfntOffset, 'cmap') : null;
+    if (cmapTable) cmapEnd = Math.min(bytes.byteLength, cmapTable.offset + cmapTable.length);
+  } catch {
+    cmapEnd = base;
+  }
+  const safeEnd = Math.min(end, bytes.byteLength, cmapEnd);
+  const glyphCount = info.glyphCount;
 
   let format4 = null;
   if (format === 4 && base + 16 <= safeEnd) {
@@ -221,9 +283,13 @@ export function createSfntGlyphLookup(fontBytes, faceIndex = 0) {
   }
 
   function glyphIndexOf(codePoint) {
-    const cp = typeof codePoint === 'string' && codePoint.length > 0 ? codePoint.codePointAt(0) : Number(codePoint);
+    let cp;
+    if (typeof codePoint === 'string') cp = codePoint.length > 0 ? codePoint.codePointAt(0) : NaN;
+    else if (typeof codePoint === 'number') cp = codePoint;
+    else return 0;
     if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return 0;
     try {
+      const inRange = (gid) => (gid > 0 && gid < glyphCount ? gid : 0);
       if (format4 && cp <= 0xffff) {
         const { segCount, endCodeOff, startCodeOff, idDeltaOff, idRangeOffsetOff } = format4;
         let lo = 0;
@@ -239,11 +305,11 @@ export function createSfntGlyphLookup(fontBytes, faceIndex = 0) {
         if (cp < startCode) return 0;
         const idDelta = view.getInt16(idDeltaOff + lo * 2, false);
         const rangeOffset = view.getUint16(idRangeOffsetOff + lo * 2, false);
-        if (rangeOffset === 0) return (cp + idDelta) & 0xffff;
+        if (rangeOffset === 0) return inRange((cp + idDelta) & 0xffff);
         const glyphAddr = idRangeOffsetOff + lo * 2 + rangeOffset + (cp - startCode) * 2;
         if (glyphAddr + 2 > safeEnd) return 0;
         const glyphId = view.getUint16(glyphAddr, false);
-        return glyphId === 0 ? 0 : (glyphId + idDelta) & 0xffff;
+        return glyphId === 0 ? 0 : inRange((glyphId + idDelta) & 0xffff);
       }
       if (format12) {
         let lo = 0;
@@ -255,7 +321,7 @@ export function createSfntGlyphLookup(fontBytes, faceIndex = 0) {
           const endChar = view.getUint32(rec + 4, false);
           if (cp < startChar) hi = mid - 1;
           else if (cp > endChar) lo = mid + 1;
-          else return view.getUint32(rec + 8, false) + (cp - startChar);
+          else return inRange(view.getUint32(rec + 8, false) + (cp - startChar));
         }
         return 0;
       }

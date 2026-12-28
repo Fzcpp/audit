@@ -285,6 +285,35 @@ test('m888/compare: identical images write triptych but no hotspot sheet; parse 
   assert.throws(() => parseCompareArgs(['--diff-amplify', '0']), /must be a finite number/);
   assert.throws(() => parseCompareArgs(['--hotspot-sheet-tiles', '-1']), /non-negative integer/);
 
+  // M997: this case used to run --no-air (self-diff: identical=true +
+  // triptych from the original vs itself). --no-air is now original-only
+  // with null parity and no triptych, so the identical-images gallery
+  // assertion runs OFFLINE with two identical PNG files instead.
+  await withTempDir('air-visual-diff-m888-', async (tmpDir) => {
+    const fixturesDir = path.join(tmpDir, 'fixtures');
+    fs.mkdirSync(fixturesDir, { recursive: true });
+    const originalPath = path.join(fixturesDir, 'original.png');
+    const airPath = path.join(fixturesDir, 'air.png');
+    fs.writeFileSync(originalPath, encodePng(makeOriginalTiny()));
+    fs.writeFileSync(airPath, encodePng(makeOriginalTiny()));
+    const outDir = path.join(tmpDir, 'out', 'diff');
+    const result = await runVisualDiffCompare({
+      gameId: 'brick-breaker',
+      outDir,
+      originalPath,
+      airPath,
+      ignoreBrowserLocks: true,
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.report.summary.identical, true);
+    assert.equal(fs.existsSync(result.outPaths.triptychOutPath), true);
+    assert.equal(fs.existsSync(result.outPaths.hotspotSheetOutPath), false);
+    assert.equal(result.report.images.hotspotSheet.present, false);
+    assert.equal(result.report.artifacts.hotspotSheet, null);
+    assert.equal(result.hotspotSheetBytes, null);
+  });
+
+  // M997 original-only: --no-air writes no triptych (self-diff trap removed).
   await withTempDir('air-visual-diff-m888-', async (tmpDir) => {
     const outDir = path.join(tmpDir, 'out', 'diff');
     const result = await runVisualDiffCompare({
@@ -296,8 +325,9 @@ test('m888/compare: identical images write triptych but no hotspot sheet; parse 
       captureOriginalFn: async () => makeFakeCaptureResult(),
     });
     assert.equal(result.exitCode, 0);
-    assert.equal(result.report.summary.identical, true);
-    assert.equal(fs.existsSync(result.outPaths.triptychOutPath), true);
+    assert.equal(result.report.mode, 'original-only');
+    assert.equal(result.report.summary, null);
+    assert.equal(fs.existsSync(result.outPaths.triptychOutPath), false);
     assert.equal(fs.existsSync(result.outPaths.hotspotSheetOutPath), false);
     assert.equal(result.report.images.hotspotSheet.present, false);
     assert.equal(result.report.artifacts.hotspotSheet, null);

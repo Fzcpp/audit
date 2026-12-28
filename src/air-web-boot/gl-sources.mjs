@@ -1,5 +1,5 @@
 /**
- * WebGL2 shared-context source unwrapping for air-web-boot (M558).
+ * WebGL2 shared-context source unwrapping for air-web-boot (M558, hardened M1180).
  *
  * In `webgl2-3d` mode the game receives the native shared WebGL2 context directly. A game
  * that creates canvases through the virtual document (`document.createElement('canvas')`)
@@ -11,6 +11,28 @@
  * context's texture-source upload methods that swap a virtual source for its host backing
  * canvas and forward every other source (real canvases, OffscreenCanvas, ImageBitmap,
  * typed arrays) unchanged.
+ *
+ * Overload dispatch (M1180, boxhead f5y): several upload overloads share one argument
+ * index for two different payloads — a `TexImageSource` or raw pixels
+ * (`ArrayBufferView`). `glSourceArgIndex` only reports the candidate index; the wrapper
+ * then decides at runtime: an `ArrayBuffer.isView(raw)` value (or null / non-object) is
+ * pixels, never a source, and is forwarded without consulting the backend at all. Only a
+ * plain object at the source index is offered to the backend resolvers. The 10-argument
+ * `texSubImage2D` form carries pixels plus `srcOffset` and has no source argument (-1).
+ *
+ * Source resolution order per registered backend: `getHostCanvas(source)`; when that
+ * misses and the source is a genuine virtual canvas, `getOrCreateHostCanvas(source)`
+ * mints/returns its host backing (records that exist but were never minted report null
+ * from `getHostCanvas`); finally, a wrapper object carrying the virtual canvas under
+ * `.image` / `.data` / `.canvas` / `.source` / `.__raw` unwraps through that inner
+ * element. A replacement is substituted only when it is non-null and !== the raw value,
+ * and every backend call is guarded so a throwing backend never breaks the upload call.
+ * The mint fallback is gated on a canvas-like shape so typed arrays, ImageBitmaps and
+ * other non-canvas payloads can never be turned into a blank host canvas.
+ *
+ * Callers that vend non-shared (isolated/detached) WebGL2 contexts must install this
+ * unwrap on those contexts too — `installGlSourceUnwrap` is idempotent per context, so
+ * installing on every acquired context is safe.
  *
  * Pure JS, browser-safe: zero Node imports, no host globals. The context and backend are
  * injected by the boot layer.
@@ -25,16 +47,27 @@ export const GL_SOURCE_UPLOAD_METHODS = Object.freeze([
 
 const STRIDE_SENTINEL = -1;
 
+const CANVAS_TAGS = new Set(['canvas', '#canvas']);
+
+// Wrapper fields probed (one level) when the source object itself does not resolve.
+// `image` / `data` cover THREE-style texture wrappers (`texture.image`,
+// `source.data`); `canvas` / `source` / `__raw` mirror the canvas backend's own
+// alias vocabulary.
+const WRAPPER_FIELDS = ['image', 'data', 'canvas', 'source', '__raw'];
+
 /**
- * Return the argument index carrying the WebIDL `TexImageSource` for a texture upload
- * method call, or -1 when the overload carries raw pixel data instead (typed array /
- * buffer view / offset forms). Argument counts follow the WebGL2 IDL overloads:
+ * Return the argument index carrying the candidate `TexImageSource` (or pixel payload)
+ * for a texture upload method call, or -1 when the overload carries no source position.
+ * Argument counts follow the WebGL2 IDL overloads:
  *   texImage2D(target, level, internalformat, format, type, source)            -> 5
  *   texImage2D(target, level, internalformat, w, h, border, format, type, src) -> 8
  *   texSubImage2D(target, level, x, y, format, type, source)                   -> 6
- *   texSubImage2D(target, level, x, y, w, h, format, type, source)             -> 8
- *   texImage3D(target, level, internalformat, w, h, d, border, fmt, type, src[, srcOffset]) -> 9
- *   texSubImage3D(target, level, x, y, z, w, h, d, format, type, src[, srcOffset])         -> 10
+ *   texSubImage2D(target, level, x, y, w, h, format, type, pixels|source)      -> 8 (ambiguous: runtime type decides)
+ *   texSubImage2D(target, level, x, y, w, h, format, type, pixels, srcOffset)  -> -1 (pixel-buffer form, no source)
+ *   texImage3D(target, level, internalformat, w, h, d, border, fmt, type, src[, srcOffset]) -> 9 (ambiguous when srcOffset present)
+ *   texSubImage3D(target, level, x, y, z, w, h, d, format, type, src[, srcOffset])         -> 10 (ambiguous when srcOffset present)
+ * For the ambiguous positions the wrapper forwards `ArrayBufferView` payloads untouched
+ * and only offers plain objects to the backend resolvers.
  */
 export function glSourceArgIndex(method, argCount) {
   if (typeof method !== 'string' || !Number.isInteger(argCount) || argCount < 0) return STRIDE_SENTINEL;
@@ -45,7 +78,7 @@ export function glSourceArgIndex(method, argCount) {
       return STRIDE_SENTINEL;
     case 'texSubImage2D':
       if (argCount === 7) return 6;
-      if (argCount >= 9) return 8;
+      if (argCount === 9) return 8;
       return STRIDE_SENTINEL;
     case 'texImage3D':
       if (argCount === 10 || argCount === 11) return 9;
@@ -58,27 +91,123 @@ export function glSourceArgIndex(method, argCount) {
   }
 }
 
-/**
- * Resolve a texture upload source against the canvas backend host-canvas map. Returns the
- * host backing canvas when the source is a virtual canvas with one (or otherwise mapped by
- * the backend); every other value is returned unchanged.
- */
-export function resolveGlUploadSource(source, backend) {
-  if (!source || typeof source !== 'object') return source;
-  if (!backend || typeof backend.getHostCanvas !== 'function') return source;
-  let host = null;
-  try {
-    host = backend.getHostCanvas(source);
-  } catch {
-    host = null;
+function isPixelPayload(value) {
+  return ArrayBuffer.isView(value);
+}
+
+function isSourceCandidate(value) {
+  return value !== null && typeof value === 'object' && !isPixelPayload(value);
+}
+
+function canvasTagOf(value) {
+  const fields = ['tagName', 'localName', 'nodeName'];
+  for (let i = 0; i < fields.length; i += 1) {
+    let tag = null;
+    try {
+      tag = value[fields[i]];
+    } catch {
+      tag = null;
+    }
+    if (typeof tag === 'string' && CANVAS_TAGS.has(tag.toLowerCase())) return true;
   }
-  if (host && host !== source) return host;
+  return false;
+}
+
+/**
+ * Conservative virtual-canvas shape test gating the `getOrCreateHostCanvas` mint
+ * fallback. Mirrors the canvas backend's own draw-source gate
+ * (`looksLikeCanvasElement(source) || isVirtualElementLike(source)`): a canvas tag, or
+ * a virtual element (attrs map / ownerDocument + getAttribute / attribute accessors)
+ * that also exposes `getContext`. Typed arrays and other pixel payloads never reach
+ * here (the wrapper filters them first); non-canvas virtual elements such as `<img>`
+ * without `getContext` are not minted.
+ */
+function looksLikeVirtualCanvasForMint(value) {
+  if (!isSourceCandidate(value)) return false;
+  if (canvasTagOf(value)) return true;
+  let hasGetContext = false;
+  try {
+    hasGetContext = typeof value.getContext === 'function';
+  } catch {
+    hasGetContext = false;
+  }
+  if (!hasGetContext) return false;
+  try {
+    if (value._attrs && typeof value._attrs.get === 'function') return true;
+    if (value.attributes && typeof value.attributes.get === 'function') return true;
+    if (value.ownerDocument && typeof value.getAttribute === 'function') return true;
+    if (typeof value.getAttribute === 'function' && typeof value.setAttribute === 'function') return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function safeBackendCall(fn, arg, onError) {
+  try {
+    return fn(arg);
+  } catch {
+    if (typeof onError === 'function') onError();
+    return null;
+  }
+}
+
+function safeFieldRead(source, field) {
+  try {
+    return source[field];
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Resolve one source candidate against one backend. `onError` (optional) is invoked once
+ * per throwing backend call. Returns the original source unchanged when nothing resolves.
+ */
+function resolveAgainstBackend(source, backend, onError) {
+  if (!backend || typeof backend !== 'object') return source;
+  if (typeof backend.getHostCanvas === 'function') {
+    const host = safeBackendCall(backend.getHostCanvas, source, onError);
+    if (host && host !== source) return host;
+  }
+  if (typeof backend.getOrCreateHostCanvas === 'function' && looksLikeVirtualCanvasForMint(source)) {
+    const minted = safeBackendCall(backend.getOrCreateHostCanvas, source, onError);
+    if (minted && minted !== source) return minted;
+  }
+  return source;
+}
+
+function resolveViaWrapperField(source, backend, onError) {
+  if (!backend || typeof backend !== 'object' || typeof backend.getHostCanvas !== 'function') return source;
+  for (let i = 0; i < WRAPPER_FIELDS.length; i += 1) {
+    const inner = safeFieldRead(source, WRAPPER_FIELDS[i]);
+    if (!isSourceCandidate(inner) || inner === source) continue;
+    const host = safeBackendCall(backend.getHostCanvas, inner, onError);
+    if (host && host !== source) return host;
+  }
   return source;
 }
 
 /**
- * Install (idempotently) texture-source unwrapping wrappers on a shared WebGL2 context.
- * Multiple backends may register on the same context; each wrapper consults the backends in
+ * Resolve a texture upload source against the canvas backend host-canvas map. Returns the
+ * host backing canvas when the source is a virtual canvas with one (or otherwise mapped by
+ * the backend, including the guarded mint and wrapper-field fallbacks); every other value
+ * — pixels, views, null, primitives — is returned unchanged without consulting the backend.
+ */
+export function resolveGlUploadSource(source, backend) {
+  if (!isSourceCandidate(source)) return source;
+  if (!backend || (typeof backend.getHostCanvas !== 'function' && typeof backend.getOrCreateHostCanvas !== 'function')) {
+    return source;
+  }
+  const onError = () => {};
+  const direct = resolveAgainstBackend(source, backend, onError);
+  if (direct !== source) return direct;
+  return resolveViaWrapperField(source, backend, onError);
+}
+
+/**
+ * Install (idempotently) texture-source unwrapping wrappers on a WebGL2 context. Multiple
+ * backends may register on the same context; each wrapper consults the backends in
  * registration order. Returns a stable result record `{ installed, methods, stats }` where
  * `stats` is live (`wrappedCalls`, `unwrappedSources`, `backendErrors`).
  */
@@ -107,19 +236,18 @@ export function installGlSourceUnwrap(gl, backend) {
   };
   state.result = result;
 
+  function countBackendError() {
+    state.stats.backendErrors += 1;
+  }
+
   function resolveHost(source) {
-    if (!source || typeof source !== 'object') return source;
     for (let i = 0; i < state.backends.length; i += 1) {
-      const candidate = state.backends[i];
-      if (!candidate || typeof candidate.getHostCanvas !== 'function') continue;
-      let host = null;
-      try {
-        host = candidate.getHostCanvas(source);
-      } catch {
-        state.stats.backendErrors += 1;
-        host = null;
-      }
-      if (host && host !== source) return host;
+      const resolved = resolveAgainstBackend(source, state.backends[i], countBackendError);
+      if (resolved !== source) return resolved;
+    }
+    for (let i = 0; i < state.backends.length; i += 1) {
+      const resolved = resolveViaWrapperField(source, state.backends[i], countBackendError);
+      if (resolved !== source) return resolved;
     }
     return source;
   }
@@ -141,10 +269,14 @@ export function installGlSourceUnwrap(gl, backend) {
       const index = glSourceArgIndex(method, args.length);
       if (index >= 0 && index < args.length) {
         const raw = args[index];
-        const resolved = resolveHost(raw);
-        if (resolved !== raw) {
-          args[index] = resolved;
-          state.stats.unwrappedSources += 1;
+        // Pixel payloads (typed arrays / DataView), null and primitives are never
+        // sources: forward them untouched without consulting any backend.
+        if (isSourceCandidate(raw)) {
+          const resolved = resolveHost(raw);
+          if (resolved !== raw) {
+            args[index] = resolved;
+            state.stats.unwrappedSources += 1;
+          }
         }
       }
       return original.apply(this, args);

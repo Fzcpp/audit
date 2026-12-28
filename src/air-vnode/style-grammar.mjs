@@ -124,7 +124,7 @@ function stripQuotedStrings(text) {
   return out;
 }
 
-const DYNAMIC_FUNCTION_RE = /\b(?:var|env|calc|clamp|min|max|attr|fit-content)\(/i;
+const DYNAMIC_FUNCTION_RE = /^-?(?:var|env|calc|clamp|min|max|attr|fit-content)\(/i;
 
 function isDynamicValue(value) {
   return DYNAMIC_FUNCTION_RE.test(stripQuotedStrings(value));

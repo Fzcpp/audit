@@ -45,10 +45,18 @@
  *   advance；face 已声明 proportional-nums 时 tabular 不生效，回退为 chUnitAdvancePx 的结果。
  *   isTabularNumeric / parseFontVariantNumericKeywords / fontNumericFeatureTag /
  *   fontVariantNumericFeatureSettings 只做关键词层归一（OpenType 别名 tnum/lnum/... 与冲突对
- *   口径和 air-style 的 parseFontVariantNumeric 一致，重复关键词去重）；tabular 的实际字形效果
- *   取决于 provider 是否按 face 的 fontVariantNumeric 整形——Rust FontShaper 当前只返回 hmtx
- *   原始 advance（GSUB/fvar 整形需上游协同，见 makeMetricReader 内 M678 注），此时助手如实报告
- *   provider 给出的数字。chLengthToPx(value, chUnitPx) 把 `Nch`/`Npx`/数值解析为 px
+ *   口径和 air-style 的 parseFontVariantNumeric 一致，重复关键词去重）。
+ *   layoutText 本身在有效数值特性要求 tabular 时等宽化数字步进：fontFeatureSettings 中
+ *   `"tnum"` 的最后一次声明（开启/关闭）优先，其后 fontVariantNumeric 的 tabular-nums/tnum，
+ *   其后 font-variant 简写中的 tabular-nums；proportional-nums / normal / 非法组合不触发。
+ *   触发时把 ASCII 数字（U+0030..U+0039）的 baseAdvance 归一为同一解析 face（按 getFontId
+ *   分组、回退 face 各自量取）内全部 `0`..`9`（不只是本文出现的数字，经 reader 备忘补测
+ *   未出现数字、按 face 绑定测宽而非只按码点）的共同（最大）advance——与 tabularNumericAdvancePx
+ *   的同一用尺（单数字计时如仅显示 `1` 也取 face 共同宽，不留比例宽跳变），kern 与 letterSpacing /
+ *   wordSpacing 仍按既有公式各叠加一次；provider 已返回等宽数字时保持原 advance（替换而非
+ *   叠加，故不会双倍计算），字形选择不变（只改步进、不替换字形轮廓）。Rust FontShaper 只返回
+ *   hmtx 原始 advance（GSUB/fvar 整形需上游协同，见 makeMetricReader 内 M678 注）时，计时/
+ *   分数文本的数字步进因此仍等宽。chLengthToPx(value, chUnitPx) 把 `Nch`/`Npx`/数值解析为 px
  *   （chUnitPx<=0 或未知单位返回 null）。
  *   软折行断点绝不落在扩展字素簇内部（含组合记号、ZWJ 序列、Hangul LV+T/LVT+T/L+L、Indic 连字簇、RI 对），
  *   并遵循 UAX #14 空白禁折：LB8/7 不在 ZWSP 前断、可在 ZWSP 后断；LB8a ZWJ 后不断；
@@ -82,6 +90,14 @@
  *   原始 advance；tabSize 显式传 0 时退化为 provider advance（旧契约）且结果中不回显该字段。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
+ *   center/right（M940/M927 Chrome 实测、M1222 复核确认）：对齐量度与 line.width 一样
+ *   使用含行尾 letterSpacing 的折叠宽（untrimmed），不减最后一个可见字素簇折叠的
+ *   trailing letterSpacing——Chrome span rect、居中 pen、右对齐 pen 与 flex/wrap 预算
+ *   均按未去尾宽（M940 在 js-layout 的 trailingTrim 仅记录信息、永不扣减对齐量度）。
+ *   FN .title-en 的 ink 中心与容器中心重合由同值 text-indent:.42em（== letter-spacing）
+ *   对居中首行 +indent/2 的位移解释（Blink 只在作者用 indent 补偿时才视觉居中），
+ *   而 BB .title-en 是左对齐块（left edge 不变），故 M1222 不改对齐量度：新增回归测试
+ *   钉住与 M940 intrinsic 契约一致的未去尾对齐（含无界 center 的 line.x===0）。
  *   textAlign justify（CSS Text 3 §7.3）把剩余宽度等额分摊到非段落末行的可展开空格推进
  *   （字形 advancePx 不变，分摊量记在空格字形的 justifyExtra 上，行宽按对齐盒宽计）：
  *   段落末行（硬换行前/段尾软折行收尾/末行）不拉伸；只有 kind 'space' 的 U+0020 空格
@@ -410,7 +426,7 @@ function normalizeWhiteSpaceText(rawText, mode) {
  * 保留制表符（pre/pre-wrap 的 \t char item）在 tabStops 启用时不取 provider advance：baseAdvance 置
  * undefined 待行内重排，重排按行内 pen 位置展开到下一个制表位（见 resolveTabAdvances）。
  */
-function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops, fontSpec = null) {
+function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops, fontSpec = null, tabularNumeric = false) {
   const items = [];
   const str = normalizedText;
   for (let i = 0; i < str.length;) {
@@ -530,6 +546,81 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
     }
     lastVisibleCp = it.cp;
     prevVisibleItem = it;
+  }
+  // M1001 tabular-nums 步进等宽化：在 kern/letterSpacing(wordSpacing) 叠加前把数字
+  // baseAdvance 归一为同 face 全部 `0`..`9` 的共同 advance（替换而非叠加，provider 已
+  // 等宽时无变化、不会双倍计算；letterSpacing 仍在下面公式里恰叠一次）。分组键复用 kern
+  // 的同 face 口径：reader 无 getFontId 时全篇单组（旧 provider 形态）；face 相同的数字
+  // 在混排回退文本里共用共同宽，不同 face 的数字各自量取（不跨 face 取最大）。共同宽是
+  // face 内 `0`..`9` 全部数字 advance 的最大值（与 tabularNumericAdvancePx 同一用尺）：
+  // 本文未出现的数字须按其真实解析 face 补测——reader 按 codePoint 备忘、getFontId 另有
+  // 备忘，故补测不重复调用已量取码点（M586/M607 唯一码点计数不受影响）；补测未出现数字
+  // 只在「tabular 请求且本文含数字」时发生，至多每 face 10 次有界查询。provider 已按
+  // face 声明应用 tnum 时补测取到的也是其等宽 advance，替换结果天然不变（不双倍计算）。
+  if (tabularNumeric) {
+    const faceKeys = [];
+    const seenFaces = new Set();
+    for (let i = 0; i < n; i += 1) {
+      const it = items[i];
+      if (it.kind !== 'char' || it.cp < 0x30 || it.cp > 0x39 || it.hidden) continue;
+      if (it.baseAdvance === undefined || !Number.isFinite(it.baseAdvance)) continue;
+      const key = it.fontId === undefined ? '' : it.fontId;
+      if (!seenFaces.has(key)) {
+        seenFaces.add(key);
+        faceKeys.push(key);
+      }
+    }
+    if (faceKeys.length > 0) {
+      const maxima = new Map();
+      for (let i = 0; i < n; i += 1) {
+        const it = items[i];
+        if (it.kind !== 'char' || it.cp < 0x30 || it.cp > 0x39 || it.hidden) continue;
+        if (it.baseAdvance === undefined || !Number.isFinite(it.baseAdvance)) continue;
+        const key = it.fontId === undefined ? '' : it.fontId;
+        const cur = maxima.get(key);
+        if (cur === undefined || it.baseAdvance > cur) maxima.set(key, it.baseAdvance);
+      }
+      // 按 face 补测未出现数字：getFontId 解析每只数字的真实 face 后在组内取最大；
+      // 无 getFontId 的 reader 只有单组，`0`..`9` 直接经同一 reader 测宽。
+      if (reader.getFontId) {
+        for (let d = 0x30; d <= 0x39; d += 1) {
+          let digitFontId;
+          try {
+            const adv = reader.getAdvance(d);
+            digitFontId = reader.getFontId(d);
+            if (Number.isFinite(adv)) {
+              const key = digitFontId === undefined ? '' : digitFontId;
+              if (seenFaces.has(key)) {
+                const cur = maxima.get(key);
+                if (cur === undefined || adv > cur) maxima.set(key, adv);
+              }
+            }
+          } catch (_e) {
+            // 补测量取失败（provider 对 absent 数字抛错等）：该数字不参与取最大，
+            // 已量取数字的等宽化照常生效，不让补测把整行排版打挂。
+          }
+        }
+      } else {
+        for (let d = 0x30; d <= 0x39; d += 1) {
+          try {
+            const adv = reader.getAdvance(d);
+            if (Number.isFinite(adv)) {
+              const cur = maxima.get('');
+              if (cur === undefined || adv > cur) maxima.set('', adv);
+            }
+          } catch (_e) {
+            // 同上：补测失败不参与取最大，也不中断排版。
+          }
+        }
+      }
+      for (let i = 0; i < n; i += 1) {
+        const it = items[i];
+        if (it.kind !== 'char' || it.cp < 0x30 || it.cp > 0x39 || it.hidden) continue;
+        if (it.baseAdvance === undefined || !Number.isFinite(it.baseAdvance)) continue;
+        const common = maxima.get(it.fontId === undefined ? '' : it.fontId);
+        if (common !== undefined && Number.isFinite(common)) it.baseAdvance = common;
+      }
+    }
   }
   for (let i = 0; i < n; i += 1) {
     const it = items[i];
@@ -820,6 +911,69 @@ export function parseFontVariantNumericKeywords(value) {
 export function isTabularNumeric(value) {
   const tokens = parseFontVariantNumericKeywords(value);
   return tokens !== null && tokens.includes('tabular-nums');
+}
+
+// font-feature-settings 里 tnum 条目的最后一次声明决定开启/关闭（CSS Fonts 4：
+// 同 tag 重复声明以最后一条为准）；returns true/false，tnum 未声明时返回 null。
+// 只接受字符串形态（带引号 tag + on/off 整数值，允许省略数值按 1）；非字符串/无 tnum 条目返回 null。
+// 数值按 CSS Fonts 语法判定：只接受整数（可选符号 + 数字），状态取「值 >= 1」
+// （0 与负整数均为关闭；带小数的形态不是合法 feature 值，按无意见处理、不改状态）。
+function featureSettingsTnumState(value) {
+  if (typeof value !== 'string') return null;
+  // 'normal'（含 wx-env 等宿主默认形态）无 tnum 条目即无意见（null），不掩盖
+  // fontVariantNumeric 的显式 tabular 声明；显式 '"tnum" 0/off' 才是否定。
+  let state = null;
+  const re = /(["'])([A-Za-z0-9]{4})\1\s*(on|off|[+-]?\d+(?:\.\d+)?)?/gi;
+  let m = null;
+  while ((m = re.exec(value)) !== null) {
+    if (m[2].toLowerCase() !== 'tnum') continue;
+    const raw = m[3];
+    if (raw === undefined) { state = true; continue; }
+    const word = raw.toLowerCase();
+    if (word === 'on') { state = true; continue; }
+    if (word === 'off') { state = false; continue; }
+    // 带小数点（1.5）或紧跟字母/数字的数值不是合法整数 feature 值：无意见、不改状态。
+    if (raw.indexOf('.') >= 0) continue;
+    const after = value.charAt(re.lastIndex);
+    if (after !== '' && /[A-Za-z0-9.]/.test(after)) continue;
+    // 纯整数：值 >= 1 开启，0/负整数关闭。
+    const num = Number(raw);
+    state = Number.isFinite(num) ? num >= 1 : true;
+  }
+  return state;
+}
+
+// font-variant 简写里 tabular-nums / proportional-nums 关键词的最后一次出现决定二者
+// 互斥对（CSS Fonts 4 中 font-variant 简写内 numeric 子集互斥，重复出现以最后者为准）；
+// 未出现任一返回 null。tnum 别名同样接受。逗号分隔的非法形态返回 null（与关键词解析口径一致）。
+function fontVariantShorthandTabularState(value) {
+  if (typeof value !== 'string') return null;
+  if (value.indexOf(',') >= 0) return null;
+  let state = null;
+  for (const rawToken of value.trim().split(/\s+/).filter(Boolean)) {
+    const token = normalizeFontVariantNumericWord(rawToken);
+    if (token === 'tabular-nums') state = true;
+    else if (token === 'proportional-nums') state = false;
+  }
+  return state;
+}
+
+// layoutText 的有效 tabular 请求判定（M1001）：
+// fontFeatureSettings 的 tnum 最后声明（存在时）> fontVariantNumeric >
+// font-variant 简写；任何一层非法（conflict 组合、unknown keyword、非字符串数组项、
+// 逗号形态等，parseFontVariantNumericKeywords 返回 null）都不触发——保持非 tabular
+// 文本与既有度量逐位不变。resolve 层默认 ['normal']（tabularNumericAdvancePx 的
+// 「强制量测」语义）在此不触发：layoutText 只响应显式 tabular 声明。
+// font-feature-settings 中的 pnum 条目在此不参与裁决：pnum 与 fontVariantNumeric
+// 是彼此独立的属性（CSS Fonts 4 允许同时声明），矛盾整形由 provider 自行裁决；
+// 本层只认 tnum 的最后一次声明，pnum 声明（含开启）从不取消 tabular 请求。
+function effectiveTabularNumericRequested(fontSpec) {
+  const spec = fontSpec && typeof fontSpec === 'object' ? fontSpec : {};
+  const fromFeatures = featureSettingsTnumState(safeGet(spec, 'fontFeatureSettings'));
+  if (fromFeatures !== null) return fromFeatures;
+  const declared = safeGet(spec, 'fontVariantNumeric');
+  if (declared !== undefined && declared !== null) return isTabularNumeric(declared);
+  return fontVariantShorthandTabularState(safeGet(spec, 'fontVariant')) === true;
 }
 
 /** OpenType feature tag ('tnum', 'lnum', ...) for a keyword, or null. */
@@ -1324,7 +1478,11 @@ export function layoutText(options = {}) {
     ? (rawTabSize !== undefined ? parsePxNumber(rawTabSize, fontSizePx, defaultTabPx(), false) : defaultTabPx())
     : 0;
   const tabStops = preserveSpaces && tabSizePx > 0;
-  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, { ...font, sizePx: fontSizePx });
+  // M1001: 有效 tabular-nums 请求（font-feature-settings tnum > fontVariantNumeric >
+  // font-variant 简写）时在 buildItems 内等宽化数字 baseAdvance；未请求/非法声明时
+  // 传入 false，排版与既有 provider 度量逐位不变。fontSpec 透传保留（buildItems
+  // 现行未消费，仅作既有签名兼容）。
+  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops, { ...font, sizePx: fontSizePx }, effectiveTabularNumericRequested(font));
   const sameCluster = items.sameCluster || new Uint8Array(0);
   const n = items.length;
 
@@ -1612,9 +1770,21 @@ export function layoutText(options = {}) {
   const lines = rawLines.map((rl, lineIndex) => {
     const lineTop = lineIndex * lineHeightPx;
     const baselineY = lineTop + (lineHeightPx - (ascentPx + descentPx)) / 2 + ascentPx;
+    // M940/M1222: center/right alignment measures the folded (untrimmed) width —
+    // letterSpacing on the last cluster stays in the extent, exactly like
+    // line.width. Chrome puts centred/right letter-spaced pens on the
+    // untrimmed geometry (M940 headless Range rects; js-layout keeps
+    // trailingTrim informational only and never subtracts it). Subtracting
+    // one step here (r1 of M1222) put capped/host layoutText at odds with
+    // js-layout finishLine/intrinsic (67.59/135.19 vs 68.2), and made an
+    // unbounded centred line report x = ls/2 instead of 0, which js-layout
+    // reads as host-aligned. FN ink centring is explained by
+    // text-indent == letter-spacing (+indent/2 on a centred first line);
+    // BB .title-en is left-aligned. Do not trim the alignment extent here.
     let xOffset = 0;
     if (textAlign === 'center') xOffset = (alignWidth - rl.width) / 2;
     else if (textAlign === 'right') xOffset = alignWidth - rl.width;
+    if (xOffset === 0) xOffset = 0; // normalize -0 produced by (W - W) edge cases
 
     // text-align: justify（CSS Text 3 §7.3）：仅软折行收尾的非段落末行参与拉伸——硬换行前
     // （endKind 'hard-break'）与段尾/末行（'paragraph-end'/末行）都是段落末行，不得拉伸。
@@ -1729,7 +1899,7 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       let hyphAdvance = Math.max(0, reader ? Number(reader.getAdvance(0x2d)) : 0);
       if (!Number.isFinite(hyphAdvance)) hyphAdvance = 0;
       const advancePx = hyphAdvance + (it.spacingAfter ? letterSpacing : 0);
-      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false };
+      const glyph = { codePoint: 0x2d, char: '-', advancePx, relX: pen, hidden: false, softHyphen: true, justifySpace: false, spacingAfter: !!it.spacingAfter };
       if (reader && reader.getFontId) {
         const hyphFontId = reader.getFontId(0x2d);
         if (hyphFontId !== undefined) glyph.fontId = hyphFontId;
@@ -1748,6 +1918,7 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, read
       relX: pen,
       hidden: !!it.hidden,
       justifySpace: it.kind === 'space',
+      spacingAfter: !!it.spacingAfter,
     };
     if (it.fontId !== undefined) glyph.fontId = it.fontId;
     glyphs.push(glyph);

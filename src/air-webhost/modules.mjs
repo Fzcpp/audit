@@ -218,8 +218,12 @@ function errorText(err) {
 
 /**
  * Resolve a static module specifier against the importing module URL.
- * Relative, root, protocol-relative and absolute URL specifiers are resolved
- * with resolveUrl(); bare and empty specifiers throw MODULE_IMPORT_UNRESOLVED.
+ * Relative (./, ../), root (/), protocol-relative (//), query-only (?)
+ * and absolute URL specifiers are resolved with resolveUrl() against the
+ * importing module URL (never the document base URL or cwd); the query
+ * string is kept so `?v=1` / `?v=2` resolve to distinct module URLs.
+ * Fragment-only (#...), bare and empty specifiers throw
+ * MODULE_IMPORT_UNRESOLVED.
  */
 export function resolveModuleSpecifier(specifier, importerUrl) {
   const raw = specifier === null || specifier === undefined ? '' : String(specifier);
@@ -233,7 +237,8 @@ export function resolveModuleSpecifier(specifier, importerUrl) {
   const relative = raw === '.' || raw === '..' || raw.startsWith('./') || raw.startsWith('../');
   const rootRelative = raw.startsWith('/');
   const protocolRelative = raw.startsWith('//');
-  if (!hasScheme && !relative && !rootRelative && !protocolRelative) {
+  const queryOnly = raw.startsWith('?');
+  if (!hasScheme && !relative && !rootRelative && !protocolRelative && !queryOnly) {
     throw createModuleError(MODULE_ERROR_CODES.RESOLVE, `Bare module specifier "${raw}" imported by ${importer} cannot be resolved without an import map`, {
       specifier: raw, importerUrl: importer, moduleUrl: importer,
     });

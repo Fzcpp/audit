@@ -67,121 +67,379 @@ export const PRIM_MODE = Object.freeze({
   SHADOW_TEXTURE: 4,
 });
 
+function describeValue(value) {
+  try {
+    if (typeof value === 'string') return JSON.stringify(value);
+    if (value === null || value === undefined) return String(value);
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (typeof value === 'symbol') return value.toString();
+    if (typeof value === 'function') return '[function]';
+    return Object.prototype.toString.call(value);
+  } catch (_) {
+    return '[unprintable]';
+  }
+}
+
 function requireNonNegativeInt(value, label) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${label}: expected non-negative integer, got ${String(value)}`);
+    throw new RangeError(`${label}: expected non-negative integer, got ${describeValue(value)}`);
   }
-  return value;
+  return value === 0 ? 0 : value;
 }
 
 function requirePositiveInt(value, label) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`${label}: expected positive integer, got ${String(value)}`);
+    throw new RangeError(`${label}: expected positive integer, got ${describeValue(value)}`);
+  }
+  return value;
+}
+
+function isPlainOptionsObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch (_) {
+    return false;
+  }
+}
+
+const KNOWN_OPTION_KEYS = Object.freeze([
+  'mode', 'model', 'overflowPolicy', 'capacitySlots', 'poolSlotCapacity', 'capacity',
+  'slotSpan', 'poolByteOffset', 'gpuByteOffset', 'packedBaseByteOffset',
+  'maxMergeGapBytes', 'mergeGapBytes', 'uploaderMergeGapBytes',
+  'defaultProgramFamily', 'programFamily', 'columns', 'clipInterner',
+  'mapUnmapped', 'mapping', 'slotCache', 'sceneBuilderOptions', 'sceneBuilder',
+  'gl', 'uploader', 'uploaderOptions', 'alignBytes', 'growthFactor',
+]);
+
+function readOption(options, key, fallback) {
+  let value;
+  try {
+    value = options[key];
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : 'unreadable option getter';
+    throw new TypeError(`createKernelSoaRenderBridge: option "${key}" could not be read: ${msg}`);
+  }
+  return value === undefined || value === null ? fallback : value;
+}
+
+function readEnumOption(options, key, allowed, fallback, label) {
+  const value = readOption(options, key, fallback);
+  if (!allowed.includes(value)) {
+    throw new RangeError(`${label}: expected one of ${allowed.join(', ')}, got ${describeValue(value)}`);
+  }
+  return value;
+}
+
+function snapshotOptions(options) {
+  let keys;
+  try {
+    keys = Object.keys(options);
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : 'unreadable options';
+    throw new TypeError(`createKernelSoaRenderBridge: options could not be read: ${msg}`);
+  }
+  const snap = {};
+  const copied = new Set();
+  for (const key of keys) {
+    let value;
+    try {
+      value = options[key];
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : 'unreadable option getter';
+      throw new TypeError(`createKernelSoaRenderBridge: option "${key}" could not be read: ${msg}`);
+    }
+    copied.add(key);
+    Object.defineProperty(snap, key, {
+      value,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    });
+  }
+  // Probe known bridge keys that were not own-enumerable: a proxy (or object
+  // with a throwing prototype getter) can hide every key from Object.keys yet
+  // still throw on read. Reading them here surfaces that as a TypeError
+  // instead of silently treating the options as empty.
+  for (const key of KNOWN_OPTION_KEYS) {
+    if (copied.has(key)) continue;
+    try {
+      void options[key];
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : 'unreadable option getter';
+      throw new TypeError(`createKernelSoaRenderBridge: option "${key}" could not be read: ${msg}`);
+    }
+  }
+  return Object.freeze(snap);
+}
+
+function isUploaderLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    return typeof value.writeBytes === 'function' && typeof value.flushUploads === 'function';
+  } catch (_) {
+    return false;
+  }
+}
+
+function isGlLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    return typeof value.createBuffer === 'function'
+      && typeof value.bindBuffer === 'function'
+      && typeof value.bufferData === 'function'
+      && typeof value.bufferSubData === 'function';
+  } catch (_) {
+    return false;
+  }
+}
+
+function isClipInternerLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    return typeof value.internClipSet === 'function';
+  } catch (_) {
+    return false;
+  }
+}
+
+function isSceneBuilderLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  try {
+    return typeof value.commitFrame === 'function';
+  } catch (_) {
+    return false;
+  }
+}
+
+function normalizeCallOptions(value, label) {
+  if (value === undefined || value === null) return {};
+  if (Array.isArray(value) || typeof value !== 'object') {
+    throw new TypeError(`${label}: options must be an object`);
+  }
+  return value;
+}
+
+function readCallOption(options, key, fallback) {
+  let value;
+  try {
+    value = options[key];
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : 'unreadable option getter';
+    throw new TypeError(`option "${key}" could not be read: ${msg}`);
+  }
+  return value === undefined ? fallback : value;
+}
+
+function requireBufferBytes(value, label) {
+  if (!value || typeof value !== 'object' || typeof value.byteLength !== 'number' || typeof value.subarray !== 'function') {
+    throw new TypeError(`${label}: expected a Uint8Array / ArrayBuffer view with byteLength`);
   }
   return value;
 }
 
 export function uploadPoolRangesWithBufferUploader(bufferUploader, poolBytes, ranges, options = {}) {
-  if (!bufferUploader || typeof bufferUploader.writeBytes !== 'function' || typeof bufferUploader.flushUploads !== 'function') {
+  if (!isUploaderLike(bufferUploader)) {
     throw new TypeError('uploadPoolRangesWithBufferUploader: expected a createInstanceBufferUploader instance');
   }
-  const cpuPoolByteOffset = options.poolByteOffset !== undefined
-    ? requireNonNegativeInt(options.poolByteOffset, 'options.poolByteOffset')
-    : 0;
-  const gpuByteOffset = options.gpuByteOffset !== undefined
-    ? requireNonNegativeInt(options.gpuByteOffset, 'options.gpuByteOffset')
-    : cpuPoolByteOffset;
+  requireBufferBytes(poolBytes, 'uploadPoolRangesWithBufferUploader: poolBytes');
+  const opts = normalizeCallOptions(options === undefined ? {} : options, 'uploadPoolRangesWithBufferUploader');
+  const poolOffsetRaw = readCallOption(opts, 'poolByteOffset', 0);
+  const cpuPoolByteOffset = poolOffsetRaw === null
+    ? 0
+    : requireNonNegativeInt(poolOffsetRaw, 'options.poolByteOffset');
+  const gpuOffsetRaw = readCallOption(opts, 'gpuByteOffset', cpuPoolByteOffset);
+  const gpuByteOffset = gpuOffsetRaw === null
+    ? cpuPoolByteOffset
+    : requireNonNegativeInt(gpuOffsetRaw, 'options.gpuByteOffset');
+  const mergeGapRaw = readCallOption(opts, 'mergeGapBytes', 0);
+  const mergeGapBytes = mergeGapRaw === null ? 0 : requireNonNegativeInt(mergeGapRaw, 'options.mergeGapBytes');
 
-  const mergedInput = mergeByteRanges(
-    (ranges || []).map((entry) => {
-      const start = Array.isArray(entry) ? entry[0] : entry.byteOffset;
-      const end = Array.isArray(entry) ? entry[1] : (entry.byteEnd !== undefined ? entry.byteEnd : entry.byteOffset + entry.byteLength);
-      return [start, end];
-    }),
-    options.mergeGapBytes || 0,
-  );
+  let rangeList = [];
+  if (ranges !== undefined && ranges !== null) {
+    if (typeof ranges !== 'object' || typeof ranges[Symbol.iterator] !== 'function') {
+      throw new TypeError('uploadPoolRangesWithBufferUploader: ranges must be an iterable of [start, end) entries');
+    }
+    try {
+      rangeList = Array.from(ranges);
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : 'unreadable ranges';
+      throw new TypeError(`uploadPoolRangesWithBufferUploader: ranges could not be read: ${msg}`);
+    }
+  }
+
+  const normalized = [];
+  for (let i = 0; i < rangeList.length; i += 1) {
+    const entry = rangeList[i];
+    let start;
+    let end;
+    try {
+      if (Array.isArray(entry) || ArrayBuffer.isView(entry)) {
+        if (entry.length < 2) {
+          throw new RangeError(`uploadPoolRangesWithBufferUploader: range[${i}] tuple requires [start, end]`);
+        }
+        start = entry[0];
+        end = entry[1];
+      } else if (entry && typeof entry === 'object') {
+        start = entry.byteOffset;
+        if (entry.byteEnd !== undefined) end = entry.byteEnd;
+        else if (entry.byteLength !== undefined) end = entry.byteOffset + entry.byteLength;
+        else end = undefined;
+      } else {
+        throw new TypeError(`uploadPoolRangesWithBufferUploader: range[${i}] must be a [start, end] tuple or { byteOffset, byteEnd|byteLength } object`);
+      }
+    } catch (err) {
+      if (err instanceof TypeError || err instanceof RangeError) throw err;
+      const msg = err && err.message ? String(err.message) : 'unreadable range';
+      throw new TypeError(`uploadPoolRangesWithBufferUploader: range[${i}] could not be read: ${msg}`);
+    }
+    const s = requireNonNegativeInt(start, `range[${i}].start`);
+    const e = requireNonNegativeInt(end, `range[${i}].end`);
+    if (e < s) {
+      throw new RangeError(`uploadPoolRangesWithBufferUploader: range[${i}] end ${e} < start ${s}`);
+    }
+    normalized.push([s, e]);
+  }
+
+  const mergedInput = mergeByteRanges(normalized, mergeGapBytes);
+
+  // Validate every range against the pool BEFORE any writeBytes/flush call so a
+  // late invalid range cannot leave a half-uploaded batch behind.
+  for (const [start, end] of mergedInput) {
+    const relStart = start - cpuPoolByteOffset;
+    const relEnd = end - cpuPoolByteOffset;
+    if (relStart < 0 || relEnd > poolBytes.byteLength) {
+      throw new RangeError(`uploadPoolRangesWithBufferUploader: range [${start}, ${end}) (relative [${relStart}, ${relEnd})) outside poolBytes (${poolBytes.byteLength})`);
+    }
+  }
 
   const uploaded = [];
   for (const [start, end] of mergedInput) {
     if (end <= start) continue;
     const relStart = start - cpuPoolByteOffset;
     const relEnd = end - cpuPoolByteOffset;
-    if (relStart < 0 || relEnd > poolBytes.byteLength) {
-      throw new RangeError(`uploadPoolRangesWithBufferUploader: range [${start}, ${end}) (relative [${relStart}, ${relEnd})) outside poolBytes (${poolBytes.byteLength})`);
-    }
     const length = relEnd - relStart;
     const dstOffset = gpuByteOffset + relStart;
     bufferUploader.writeBytes(dstOffset, poolBytes.subarray(relStart, relEnd), length);
     uploaded.push([dstOffset, dstOffset + length]);
   }
   const flushed = bufferUploader.flushUploads();
-  return { ...flushed, ranges: uploaded };
+  return { ...(flushed && typeof flushed === 'object' ? flushed : {}), ranges: uploaded };
 }
+
+const BRIDGE_MODES = Object.freeze(['pool', 'scene-builder']);
+const BRIDGE_MODELS = Object.freeze(['packed', 'fixed-slot']);
+const OVERFLOW_POLICIES = Object.freeze(['count', 'grow']);
 
 export class KernelSoaRenderBridge {
   constructor(options = {}) {
-    if (options === null || typeof options !== 'object') {
+    if (!isPlainOptionsObject(options)) {
       throw new TypeError('createKernelSoaRenderBridge: options must be an object');
     }
-    this.options = options;
-    this.mode = options.mode || 'pool';
-    if (this.mode !== 'pool' && this.mode !== 'scene-builder') {
-      throw new RangeError(`createKernelSoaRenderBridge: mode must be 'pool' or 'scene-builder', got ${String(this.mode)}`);
+    let snapshot;
+    try {
+      snapshot = snapshotOptions(options);
+    } catch (err) {
+      if (err instanceof TypeError) throw err;
+      const msg = err && err.message ? String(err.message) : 'unreadable options';
+      throw new TypeError(`createKernelSoaRenderBridge: options could not be read: ${msg}`);
     }
+    this.options = snapshot;
+    const opts = snapshot;
+    this.mode = readEnumOption(opts, 'mode', BRIDGE_MODES, 'pool', 'createKernelSoaRenderBridge: mode');
 
-    this.defaultProgramFamily = options.defaultProgramFamily !== undefined
-      ? options.defaultProgramFamily
-      : (options.programFamily !== undefined ? options.programFamily : 'vec-a');
+    const defaultFamilyRaw = readOption(opts, 'defaultProgramFamily', undefined);
+    const familyRaw = readOption(opts, 'programFamily', undefined);
+    this.defaultProgramFamily = defaultFamilyRaw !== undefined
+      ? defaultFamilyRaw
+      : (familyRaw !== undefined ? familyRaw : 'vec-a');
     this.programFamily = this.defaultProgramFamily;
-    this.columns = options.columns;
+    this.columns = readOption(opts, 'columns', undefined);
 
     // One persistent clip interner per bridge session (or shared if caller supplies one).
-    this.clipInterner = options.clipInterner || createNumericClipInterner();
+    const clipInternerRaw = readOption(opts, 'clipInterner', undefined);
+    if (clipInternerRaw !== undefined) {
+      if (!isClipInternerLike(clipInternerRaw)) {
+        throw new TypeError('createKernelSoaRenderBridge: clipInterner must expose internClipSet()');
+      }
+      this.clipInterner = clipInternerRaw;
+    } else {
+      this.clipInterner = createNumericClipInterner();
+    }
 
-    this.slotSpan = options.slotSpan !== undefined ? requirePositiveInt(options.slotSpan, 'options.slotSpan') : DEFAULT_SLOT_SPAN;
+    const slotSpanRaw = readOption(opts, 'slotSpan', undefined);
+    this.slotSpan = slotSpanRaw !== undefined ? requirePositiveInt(slotSpanRaw, 'options.slotSpan') : DEFAULT_SLOT_SPAN;
     if (this.slotSpan % 4 !== 0) {
       throw new RangeError(`options.slotSpan must be 4-byte aligned, got ${this.slotSpan}`);
     }
 
-    this.poolByteOffset = options.poolByteOffset !== undefined
-      ? requireNonNegativeInt(options.poolByteOffset, 'options.poolByteOffset')
+    const poolOffsetRaw = readOption(opts, 'poolByteOffset', undefined);
+    this.poolByteOffset = poolOffsetRaw !== undefined
+      ? requireNonNegativeInt(poolOffsetRaw, 'options.poolByteOffset')
       : 0;
-    this.gpuByteOffset = options.gpuByteOffset !== undefined
-      ? requireNonNegativeInt(options.gpuByteOffset, 'options.gpuByteOffset')
+    const gpuOffsetRaw = readOption(opts, 'gpuByteOffset', undefined);
+    this.gpuByteOffset = gpuOffsetRaw !== undefined
+      ? requireNonNegativeInt(gpuOffsetRaw, 'options.gpuByteOffset')
       : this.poolByteOffset;
-    this.packedBaseByteOffset = options.packedBaseByteOffset !== undefined
-      ? requireNonNegativeInt(options.packedBaseByteOffset, 'options.packedBaseByteOffset')
+    const packedOffsetRaw = readOption(opts, 'packedBaseByteOffset', undefined);
+    this.packedBaseByteOffset = packedOffsetRaw !== undefined
+      ? requireNonNegativeInt(packedOffsetRaw, 'options.packedBaseByteOffset')
       : 0;
-    this.defaultModel = options.model || 'packed';
+    this.defaultModel = readEnumOption(opts, 'model', BRIDGE_MODELS, 'packed', 'createKernelSoaRenderBridge: model');
 
-    this.capacitySlots = options.capacitySlots !== undefined
-      ? requirePositiveInt(options.capacitySlots, 'options.capacitySlots')
-      : (options.poolSlotCapacity !== undefined
-        ? requirePositiveInt(options.poolSlotCapacity, 'options.poolSlotCapacity')
-        : (options.capacity !== undefined ? requirePositiveInt(options.capacity, 'options.capacity') : 64));
-    this.overflowPolicy = options.overflowPolicy || 'count';
-    if (this.overflowPolicy !== 'count' && this.overflowPolicy !== 'grow') {
-      throw new RangeError(`overflowPolicy must be 'count' or 'grow', got ${String(this.overflowPolicy)}`);
-    }
-    this.maxMergeGapBytes = options.maxMergeGapBytes !== undefined
-      ? requireNonNegativeInt(options.maxMergeGapBytes, 'options.maxMergeGapBytes')
-      : (options.mergeGapBytes !== undefined ? requireNonNegativeInt(options.mergeGapBytes, 'options.mergeGapBytes') : 0);
-    this.uploaderMergeGapBytes = options.uploaderMergeGapBytes !== undefined
-      ? requireNonNegativeInt(options.uploaderMergeGapBytes, 'options.uploaderMergeGapBytes')
+    const capacityRaw = readOption(opts, 'capacitySlots', undefined);
+    const poolCapacityRaw = readOption(opts, 'poolSlotCapacity', undefined);
+    const capacityAliasRaw = readOption(opts, 'capacity', undefined);
+    this.capacitySlots = capacityRaw !== undefined
+      ? requirePositiveInt(capacityRaw, 'options.capacitySlots')
+      : (poolCapacityRaw !== undefined
+        ? requirePositiveInt(poolCapacityRaw, 'options.poolSlotCapacity')
+        : (capacityAliasRaw !== undefined ? requirePositiveInt(capacityAliasRaw, 'options.capacity') : 64));
+    this.overflowPolicy = readEnumOption(opts, 'overflowPolicy', OVERFLOW_POLICIES, 'count', 'createKernelSoaRenderBridge: overflowPolicy');
+    const maxMergeRaw = readOption(opts, 'maxMergeGapBytes', undefined);
+    const mergeAliasRaw = readOption(opts, 'mergeGapBytes', undefined);
+    this.maxMergeGapBytes = maxMergeRaw !== undefined
+      ? requireNonNegativeInt(maxMergeRaw, 'options.maxMergeGapBytes')
+      : (mergeAliasRaw !== undefined ? requireNonNegativeInt(mergeAliasRaw, 'options.mergeGapBytes') : 0);
+    const uploaderMergeRaw = readOption(opts, 'uploaderMergeGapBytes', undefined);
+    this.uploaderMergeGapBytes = uploaderMergeRaw !== undefined
+      ? requireNonNegativeInt(uploaderMergeRaw, 'options.uploaderMergeGapBytes')
       : this.maxMergeGapBytes;
 
-    this.mapUnmapped = options.mapUnmapped !== undefined ? Boolean(options.mapUnmapped) : undefined;
-    this.defaultMapping = options.mapping || null;
-    this.slotCache = options.slotCache instanceof Map ? options.slotCache : new Map();
+    const mapUnmappedRaw = readOption(opts, 'mapUnmapped', undefined);
+    this.mapUnmapped = mapUnmappedRaw !== undefined ? Boolean(mapUnmappedRaw) : undefined;
+    const mappingRaw = readOption(opts, 'mapping', undefined);
+    this.defaultMapping = mappingRaw !== undefined ? mappingRaw : null;
+    const slotCacheRaw = readOption(opts, 'slotCache', undefined);
+    if (slotCacheRaw !== undefined && !(slotCacheRaw instanceof Map)) {
+      throw new TypeError('createKernelSoaRenderBridge: slotCache must be a Map when supplied');
+    }
+    this.slotCache = slotCacheRaw !== undefined ? slotCacheRaw : new Map();
     this.slotMap = new Map();
     this.slotIdMap = new Map();
     this.slotIdToPoolIndex = new Map();
 
-    const sceneBuilderOpts = options.sceneBuilderOptions && typeof options.sceneBuilderOptions === 'object'
-      ? options.sceneBuilderOptions
-      : {};
-    this.sceneBuilder = options.sceneBuilder && typeof options.sceneBuilder.commitFrame === 'function'
-      ? options.sceneBuilder
+    const sceneBuilderOptionsRaw = readOption(opts, 'sceneBuilderOptions', undefined);
+    if (sceneBuilderOptionsRaw !== undefined && !isPlainOptionsObject(sceneBuilderOptionsRaw)
+      && !(sceneBuilderOptionsRaw && typeof sceneBuilderOptionsRaw === 'object' && !Array.isArray(sceneBuilderOptionsRaw))) {
+      throw new TypeError('createKernelSoaRenderBridge: sceneBuilderOptions must be an object');
+    }
+    let sceneBuilderOpts = {};
+    if (sceneBuilderOptionsRaw !== undefined) {
+      try {
+        sceneBuilderOpts = { ...sceneBuilderOptionsRaw };
+      } catch (err) {
+        const msg = err && err.message ? String(err.message) : 'unreadable sceneBuilderOptions';
+        throw new TypeError(`createKernelSoaRenderBridge: sceneBuilderOptions could not be read: ${msg}`);
+      }
+    }
+    const sceneBuilderRaw = readOption(opts, 'sceneBuilder', undefined);
+    if (sceneBuilderRaw !== undefined && !isSceneBuilderLike(sceneBuilderRaw)) {
+      throw new TypeError('createKernelSoaRenderBridge: sceneBuilder must expose commitFrame()');
+    }
+    this.sceneBuilder = sceneBuilderRaw !== undefined
+      ? sceneBuilderRaw
       : (this.mode === 'scene-builder'
         ? createSceneBuilder({
           slotSpan: this.slotSpan,
@@ -195,8 +453,8 @@ export class KernelSoaRenderBridge {
     if (this.sceneBuilder) {
       this.sceneBuilder.clipInterner = this.clipInterner;
       this.poolByteOffset = this.sceneBuilder.baseByteOffset;
-      if (options.gpuByteOffset === undefined && options.poolByteOffset !== undefined) {
-        this.gpuByteOffset = options.poolByteOffset;
+      if (gpuOffsetRaw === undefined && poolOffsetRaw !== undefined) {
+        this.gpuByteOffset = poolOffsetRaw;
       }
       this.slotSpan = this.sceneBuilder._poolSpan();
     }
@@ -225,16 +483,39 @@ export class KernelSoaRenderBridge {
       originByteLength: 8,
     });
 
-    this.gl = options.gl || null;
-    this.uploader = options.uploader || null;
+    const glRaw = readOption(opts, 'gl', undefined);
+    if (glRaw !== undefined && !isGlLike(glRaw)) {
+      throw new TypeError('createKernelSoaRenderBridge: gl must expose createBuffer/bindBuffer/bufferData/bufferSubData');
+    }
+    this.gl = glRaw !== undefined ? glRaw : null;
+    const uploaderRaw = readOption(opts, 'uploader', undefined);
+    if (uploaderRaw !== undefined && !isUploaderLike(uploaderRaw)) {
+      throw new TypeError('createKernelSoaRenderBridge: uploader must expose writeBytes() and flushUploads()');
+    }
+    this.uploader = uploaderRaw !== undefined ? uploaderRaw : null;
+    const uploaderOptionsRaw = readOption(opts, 'uploaderOptions', undefined);
+    if (uploaderOptionsRaw !== undefined && (!uploaderOptionsRaw || typeof uploaderOptionsRaw !== 'object' || Array.isArray(uploaderOptionsRaw))) {
+      throw new TypeError('createKernelSoaRenderBridge: uploaderOptions must be an object');
+    }
     if (!this.uploader && this.gl) {
+      let extraUploaderOpts = {};
+      if (uploaderOptionsRaw !== undefined) {
+        try {
+          extraUploaderOpts = { ...uploaderOptionsRaw };
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'unreadable uploaderOptions';
+          throw new TypeError(`createKernelSoaRenderBridge: uploaderOptions could not be read: ${msg}`);
+        }
+      }
+      const alignRaw = readOption(opts, 'alignBytes', undefined);
+      const growthRaw = readOption(opts, 'growthFactor', undefined);
       this.uploader = createInstanceBufferUploader(this.gl, {
         capacityInstances: Math.max(64, this.capacitySlots * 2),
         strideBytes: this.slotSpan,
         mergeGapBytes: this.uploaderMergeGapBytes,
-        alignBytes: options.alignBytes !== undefined ? options.alignBytes : 4,
-        growthFactor: options.growthFactor !== undefined ? options.growthFactor : 2,
-        ...(options.uploaderOptions || {}),
+        alignBytes: alignRaw !== undefined ? alignRaw : 4,
+        growthFactor: growthRaw !== undefined ? growthRaw : 2,
+        ...extraUploaderOpts,
       });
     }
     this._lastWrite = null;
@@ -262,31 +543,79 @@ export class KernelSoaRenderBridge {
   }
 
   getPoolSlotForKey(key) {
-    return this.slotMap.has(key) ? this.slotMap.get(key) : null;
+    try {
+      return this.slotMap.has(key) ? this.slotMap.get(key) : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   getSlotIdForKey(key) {
-    return this.slotIdMap.has(key) ? this.slotIdMap.get(key) : null;
+    try {
+      return this.slotIdMap.has(key) ? this.slotIdMap.get(key) : null;
+    } catch (_) {
+      return null;
+    }
   }
 
   attachGpu(glOrUploader, uploaderOptions = {}) {
-    if (glOrUploader && typeof glOrUploader.flushUploads === 'function' && typeof glOrUploader.writeBytes === 'function') {
+    let isUploader = false;
+    try {
+      isUploader = isUploaderLike(glOrUploader);
+    } catch (_) {
+      isUploader = false;
+    }
+    if (isUploader) {
+      let attachedGl = this.gl;
+      try {
+        attachedGl = glOrUploader.gl || this.gl;
+      } catch (_) {
+        attachedGl = this.gl;
+      }
       this.uploader = glOrUploader;
-      this.gl = glOrUploader.gl || this.gl;
+      this.gl = attachedGl;
       this._invalidateGpuMirrors();
       return this.uploader;
     }
-    if (!glOrUploader || typeof glOrUploader !== 'object') {
+    if (!glOrUploader || typeof glOrUploader !== 'object' || Array.isArray(glOrUploader)) {
       throw new TypeError('attachGpu: expected a WebGL2 context or createInstanceBufferUploader instance');
     }
-    this.gl = glOrUploader;
-    this.uploader = createInstanceBufferUploader(this.gl, {
-      capacityInstances: Math.max(64, this.capacitySlots * 2),
-      strideBytes: this.slotSpan,
-      mergeGapBytes: this.uploaderMergeGapBytes,
-      alignBytes: uploaderOptions.alignBytes !== undefined ? uploaderOptions.alignBytes : 4,
-      ...(uploaderOptions || {}),
-    });
+    if (!isGlLike(glOrUploader)) {
+      throw new TypeError('attachGpu: expected a WebGL2 context or createInstanceBufferUploader instance');
+    }
+    const opts = normalizeCallOptions(uploaderOptions, 'attachGpu');
+    let alignBytes = 4;
+    try {
+      alignBytes = opts.alignBytes !== undefined ? opts.alignBytes : 4;
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : 'unreadable uploaderOptions';
+      throw new TypeError(`attachGpu: uploaderOptions could not be read: ${msg}`);
+    }
+    let spreadOpts = {};
+    try {
+      spreadOpts = { ...opts };
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : 'unreadable uploaderOptions';
+      throw new TypeError(`attachGpu: uploaderOptions could not be read: ${msg}`);
+    }
+    const previousGl = this.gl;
+    const previousUploader = this.uploader;
+    try {
+      this.gl = glOrUploader;
+      this.uploader = createInstanceBufferUploader(this.gl, {
+        capacityInstances: Math.max(64, this.capacitySlots * 2),
+        strideBytes: this.slotSpan,
+        mergeGapBytes: this.uploaderMergeGapBytes,
+        alignBytes,
+        ...spreadOpts,
+      });
+    } catch (err) {
+      this.gl = previousGl;
+      this.uploader = previousUploader;
+      if (err instanceof TypeError || err instanceof RangeError) throw err;
+      const msg = err && err.message ? String(err.message) : 'attachGpu failed';
+      throw new TypeError(`attachGpu: ${msg}`);
+    }
     this._invalidateGpuMirrors();
     return this.uploader;
   }
@@ -368,11 +697,14 @@ export class KernelSoaRenderBridge {
   }
 
   _resolveCallOptions(opts = {}) {
-    const columns = opts.columns !== undefined ? opts.columns : (this._lastColumns !== undefined ? this._lastColumns : this.columns);
-    const programFamily = opts.programFamily !== undefined ? opts.programFamily : undefined;
-    const defaultProgramFamily = opts.defaultProgramFamily !== undefined
-      ? opts.defaultProgramFamily
-      : (opts.programFamily !== undefined ? this.defaultProgramFamily : (this._lastProgramFamily !== undefined ? this._lastProgramFamily : this.defaultProgramFamily));
+    const safeOpts = normalizeCallOptions(opts, 'createKernelSoaRenderBridge');
+    const columnsRaw = readCallOption(safeOpts, 'columns', undefined);
+    const columns = columnsRaw !== undefined ? columnsRaw : (this._lastColumns !== undefined ? this._lastColumns : this.columns);
+    const programFamily = readCallOption(safeOpts, 'programFamily', undefined);
+    const defaultRaw = readCallOption(safeOpts, 'defaultProgramFamily', undefined);
+    const defaultProgramFamily = defaultRaw !== undefined
+      ? defaultRaw
+      : (programFamily !== undefined ? this.defaultProgramFamily : (this._lastProgramFamily !== undefined ? this._lastProgramFamily : this.defaultProgramFamily));
     const poolWriteFamily = programFamily !== undefined ? programFamily : defaultProgramFamily;
     this._lastColumns = columns;
     this._lastProgramFamily = poolWriteFamily;
@@ -380,13 +712,14 @@ export class KernelSoaRenderBridge {
   }
 
   update(boxesSoA, mapping = undefined, updateOptions = {}) {
+    const opts = normalizeCallOptions(updateOptions, 'update');
+    const resolved = this._resolveCallOptions(opts);
+    const mapUnmappedRaw = readCallOption(opts, 'mapUnmapped', undefined);
+    const mapUnmapped = mapUnmappedRaw !== undefined ? Boolean(mapUnmappedRaw) : this.mapUnmapped;
     this._lastSoaSource = boxesSoA;
     this._sourceRevision += 1;
     const effectiveMapping = mapping !== undefined ? mapping : this.defaultMapping;
     if (mapping !== undefined) this.defaultMapping = mapping;
-    const opts = updateOptions || {};
-    const resolved = this._resolveCallOptions(opts);
-    const mapUnmapped = opts.mapUnmapped !== undefined ? Boolean(opts.mapUnmapped) : this.mapUnmapped;
 
     if (this.mode === 'scene-builder') {
       const committed = commitSceneBuilderFromSoa(boxesSoA, effectiveMapping, this.sceneBuilder, {
@@ -455,21 +788,41 @@ export class KernelSoaRenderBridge {
     let opts = {};
     if (viewportOrOptions !== undefined && viewportOrOptions !== null) {
       if (Array.isArray(viewportOrOptions) || ArrayBuffer.isView(viewportOrOptions)
-        || (viewportOrOptions.width !== undefined && viewportOrOptions.height !== undefined && viewportOrOptions.viewport === undefined)) {
+        || (typeof viewportOrOptions === 'object'
+          && viewportOrOptions.width !== undefined && viewportOrOptions.height !== undefined && viewportOrOptions.viewport === undefined)) {
         opts.viewport = viewportOrOptions;
+      } else if (typeof viewportOrOptions === 'object' && !Array.isArray(viewportOrOptions)) {
+        try {
+          opts = { ...viewportOrOptions };
+        } catch (err) {
+          const msg = err && err.message ? String(err.message) : 'unreadable options';
+          throw new TypeError(`commitFrame: options could not be read: ${msg}`);
+        }
       } else {
-        opts = { ...viewportOrOptions };
+        throw new TypeError('commitFrame: viewportOrOptions must be an object, array, or typed array');
       }
     }
-    if (maybeOptions && typeof maybeOptions === 'object') opts = { ...opts, ...maybeOptions };
+    if (maybeOptions !== undefined && maybeOptions !== null) {
+      if (typeof maybeOptions !== 'object' || Array.isArray(maybeOptions)) {
+        throw new TypeError('commitFrame: options must be an object');
+      }
+      try {
+        opts = { ...opts, ...maybeOptions };
+      } catch (err) {
+        const msg = err && err.message ? String(err.message) : 'unreadable options';
+        throw new TypeError(`commitFrame: options could not be read: ${msg}`);
+      }
+    }
     this._frameSerial += 1;
 
     const resolved = this._resolveCallOptions(opts);
     const columns = resolved.columns;
-    const mapping = opts.mapping !== undefined ? opts.mapping : this.defaultMapping;
-    const mapUnmapped = opts.mapUnmapped !== undefined ? Boolean(opts.mapUnmapped) : this.mapUnmapped;
+    const mappingRaw = readCallOption(opts, 'mapping', undefined);
+    const mapping = mappingRaw !== undefined ? mappingRaw : this.defaultMapping;
+    const mapUnmappedRaw = readCallOption(opts, 'mapUnmapped', undefined);
+    const mapUnmapped = mapUnmappedRaw !== undefined ? Boolean(mapUnmappedRaw) : this.mapUnmapped;
 
-    if (opts.mapping !== undefined) this.defaultMapping = opts.mapping;
+    if (mappingRaw !== undefined) this.defaultMapping = mappingRaw;
     if (opts.boxesSoA !== undefined && opts.boxesSoA !== null) this._lastSoaSource = opts.boxesSoA;
     if (this.mode === 'pool' && this._lastSoaSource) {
       const written = this._updatePoolMode(this._lastSoaSource, mapping, {
@@ -487,7 +840,7 @@ export class KernelSoaRenderBridge {
 
     const source = this._lastSoaSource;
     if (!source) {
-      throw new Error('commitFrame: no boxesSoA available; call update(boxesSoA, ...) first or pass { boxesSoA }');
+      throw new TypeError('commitFrame: no boxesSoA available; call update(boxesSoA, ...) first or pass { boxesSoA }');
     }
 
     const sharedPlanOpts = {
@@ -541,24 +894,46 @@ export class KernelSoaRenderBridge {
   }
 
   buildDrawPlan(boxesSoAOrOptions = undefined, mappingOrOptions = undefined, maybeOptions = undefined) {
-    if (boxesSoAOrOptions && typeof boxesSoAOrOptions === 'object' && boxesSoAOrOptions.boxesSoA !== undefined) {
-      const mapping = boxesSoAOrOptions.mapping !== undefined
-        ? boxesSoAOrOptions.mapping
-        : (mappingOrOptions && typeof mappingOrOptions === 'object' && mappingOrOptions.programFamily === undefined ? mappingOrOptions : this.defaultMapping);
-      return this.commitFrame({ ...boxesSoAOrOptions, ...(mappingOrOptions && typeof mappingOrOptions === 'object' ? mappingOrOptions : {}), mapping });
+    if (boxesSoAOrOptions && typeof boxesSoAOrOptions === 'object' && !Array.isArray(boxesSoAOrOptions) && boxesSoAOrOptions.boxesSoA !== undefined) {
+      let mapping;
+      try {
+        mapping = boxesSoAOrOptions.mapping !== undefined
+          ? boxesSoAOrOptions.mapping
+          : (mappingOrOptions && typeof mappingOrOptions === 'object' && mappingOrOptions.programFamily === undefined ? mappingOrOptions : this.defaultMapping);
+      } catch (err) {
+        const msg = err && err.message ? String(err.message) : 'unreadable options';
+        throw new TypeError(`buildDrawPlan: options could not be read: ${msg}`);
+      }
+      let merged;
+      try {
+        merged = { ...boxesSoAOrOptions, ...(mappingOrOptions && typeof mappingOrOptions === 'object' ? mappingOrOptions : {}), mapping };
+      } catch (err) {
+        const msg = err && err.message ? String(err.message) : 'unreadable options';
+        throw new TypeError(`buildDrawPlan: options could not be read: ${msg}`);
+      }
+      return this.commitFrame(merged);
     }
-    if (boxesSoAOrOptions && typeof boxesSoAOrOptions === 'object' && mappingOrOptions === undefined
+    if (boxesSoAOrOptions && typeof boxesSoAOrOptions === 'object' && !Array.isArray(boxesSoAOrOptions) && mappingOrOptions === undefined
       && boxesSoAOrOptions.nodeKeys === undefined && boxesSoAOrOptions.boxCount === undefined
       && boxesSoAOrOptions.raw === undefined && boxesSoAOrOptions.boxRect === undefined
       && boxesSoAOrOptions.x === undefined) {
       return this.commitFrame(boxesSoAOrOptions);
     }
+    if (maybeOptions !== undefined && maybeOptions !== null && (typeof maybeOptions !== 'object' || Array.isArray(maybeOptions))) {
+      throw new TypeError('buildDrawPlan: options must be an object');
+    }
     const extraOpts = maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {};
-    return this.commitFrame({
-      ...extraOpts,
-      boxesSoA: boxesSoAOrOptions !== undefined ? boxesSoAOrOptions : undefined,
-      mapping: mappingOrOptions !== undefined ? mappingOrOptions : this.defaultMapping,
-    });
+    try {
+      return this.commitFrame({
+        ...extraOpts,
+        boxesSoA: boxesSoAOrOptions !== undefined ? boxesSoAOrOptions : undefined,
+        mapping: mappingOrOptions !== undefined ? mappingOrOptions : this.defaultMapping,
+      });
+    } catch (err) {
+      if (err instanceof TypeError || err instanceof RangeError) throw err;
+      const msg = err && err.message ? String(err.message) : 'options could not be read';
+      throw new TypeError(`buildDrawPlan: ${msg}`);
+    }
   }
 
   _buildDrawSubmissions(plan, ib) {
@@ -706,7 +1081,9 @@ export class KernelSoaRenderBridge {
   }
 
   getDirtyByteRanges(options = {}) {
-    const mergeGap = options.mergeGapBytes !== undefined ? options.mergeGapBytes : this.maxMergeGapBytes;
+    const opts = normalizeCallOptions(options, 'getDirtyByteRanges');
+    const mergeGapRaw = readCallOption(opts, 'mergeGapBytes', undefined);
+    const mergeGap = mergeGapRaw !== undefined ? requireNonNegativeInt(mergeGapRaw, 'options.mergeGapBytes') : this.maxMergeGapBytes;
     if (this.mode === 'scene-builder' && this.sceneBuilder) {
       const dirtyBySlot = this.sceneBuilder.uploadTracker.getDirtyRangesBySlot();
       const span = this.sceneBuilder._poolSpan();
@@ -741,10 +1118,13 @@ export class KernelSoaRenderBridge {
   }
 
   consumeUploads(options = {}) {
+    const opts = normalizeCallOptions(options, 'consumeUploads');
+    const maxMergeRaw = readCallOption(opts, 'maxMergeGapBytes', undefined);
+    if (maxMergeRaw !== undefined) requireNonNegativeInt(maxMergeRaw, 'options.maxMergeGapBytes');
     if (this.mode === 'scene-builder' && this.sceneBuilder) {
-      return this.sceneBuilder.consumeUploads(options);
+      return this.sceneBuilder.consumeUploads(opts);
     }
-    return this.uploadTracker.consumeUploads(options);
+    return this.uploadTracker.consumeUploads(opts);
   }
 
   getPoolBytes() {
@@ -873,13 +1253,17 @@ export class KernelSoaRenderBridge {
   }
 
   syncGpu(syncOptions = {}) {
+    const syncOpts = normalizeCallOptions(syncOptions, 'syncGpu');
     if (!this.uploader) {
       throw new Error('syncGpu: no gpu-uploader attached; pass { gl } to createKernelSoaRenderBridge or call attachGpu');
     }
-    const model = syncOptions.model || this.defaultModel || 'packed';
+    const modelRaw = readCallOption(syncOpts, 'model', undefined);
+    const model = modelRaw !== undefined && modelRaw !== null ? modelRaw : (this.defaultModel || 'packed');
     if (model !== 'packed' && model !== 'fixed-slot') {
-      throw new RangeError(`syncGpu: model must be 'packed' or 'fixed-slot', got ${String(model)}`);
+      throw new RangeError(`syncGpu: model must be 'packed' or 'fixed-slot', got ${describeValue(model)}`);
     }
+    const mergeGapRaw = readCallOption(syncOpts, 'mergeGapBytes', undefined);
+    if (mergeGapRaw !== undefined) requireNonNegativeInt(mergeGapRaw, 'syncOptions.mergeGapBytes');
 
     // Fail-safe: switching the GPU layout model ('packed' vs 'fixed-slot') on the same VBO
     // invalidates BOTH CPU byte mirrors, and so does replacing the uploader or its VBO object.
@@ -893,36 +1277,36 @@ export class KernelSoaRenderBridge {
     this._lastGpuModel = model;
     this._lastGpuUploader = currentUploader;
 
-    if (syncOptions.boxesSoA) {
-      this.update(syncOptions.boxesSoA, syncOptions.mapping !== undefined ? syncOptions.mapping : this.defaultMapping, syncOptions);
+    if (syncOpts.boxesSoA) {
+      this.update(syncOpts.boxesSoA, syncOpts.mapping !== undefined ? syncOpts.mapping : this.defaultMapping, syncOpts);
     }
-    let planResult = syncOptions.planResult || syncOptions.drawPlanResult || null;
+    let planResult = syncOpts.planResult || syncOpts.drawPlanResult || null;
     if (!planResult) {
-      const columnsNow = syncOptions.columns !== undefined ? syncOptions.columns : (this._lastColumns !== undefined ? this._lastColumns : this.columns);
+      const columnsNow = syncOpts.columns !== undefined ? syncOpts.columns : (this._lastColumns !== undefined ? this._lastColumns : this.columns);
       const planIsFresh = this._lastPlanResult
         && this._lastPlanSourceRevision === this._sourceRevision
-        && syncOptions.boxesSoA === undefined
-        && syncOptions.mapping === undefined
+        && syncOpts.boxesSoA === undefined
+        && syncOpts.mapping === undefined
         && columnsNow === this._lastColumns
-        && syncOptions.viewport === undefined
-        && syncOptions.viewportRect === undefined
-        && syncOptions.cull === undefined
-        && syncOptions.cullMargin === undefined
-        && syncOptions.programFamily === undefined
-        && syncOptions.defaultProgramFamily === undefined
-        && syncOptions.mapUnmapped === undefined;
-      if (!planIsFresh || syncOptions.forcePlanRebuild === true) {
+        && syncOpts.viewport === undefined
+        && syncOpts.viewportRect === undefined
+        && syncOpts.cull === undefined
+        && syncOpts.cullMargin === undefined
+        && syncOpts.programFamily === undefined
+        && syncOpts.defaultProgramFamily === undefined
+        && syncOpts.mapUnmapped === undefined;
+      if (!planIsFresh || syncOpts.forcePlanRebuild === true) {
         planResult = this.commitFrame({
-          boxesSoA: syncOptions.boxesSoA !== undefined ? syncOptions.boxesSoA : undefined,
-          mapping: syncOptions.mapping !== undefined ? syncOptions.mapping : this.defaultMapping,
-          programFamily: syncOptions.programFamily,
-          defaultProgramFamily: syncOptions.defaultProgramFamily,
-          mapUnmapped: syncOptions.mapUnmapped,
-          columns: syncOptions.columns !== undefined ? syncOptions.columns : undefined,
-          viewport: syncOptions.viewport,
-          viewportRect: syncOptions.viewportRect,
-          cull: syncOptions.cull,
-          cullMargin: syncOptions.cullMargin,
+          boxesSoA: syncOpts.boxesSoA !== undefined ? syncOpts.boxesSoA : undefined,
+          mapping: syncOpts.mapping !== undefined ? syncOpts.mapping : this.defaultMapping,
+          programFamily: syncOpts.programFamily,
+          defaultProgramFamily: syncOpts.defaultProgramFamily,
+          mapUnmapped: syncOpts.mapUnmapped,
+          columns: syncOpts.columns !== undefined ? syncOpts.columns : undefined,
+          viewport: syncOpts.viewport,
+          viewportRect: syncOpts.viewportRect,
+          cull: syncOpts.cull,
+          cullMargin: syncOpts.cullMargin,
         });
       } else {
         planResult = this._lastPlanResult;
@@ -942,8 +1326,8 @@ export class KernelSoaRenderBridge {
     let dirtySpanBytes = 0;
     const slotDirtyInfo = this.getDirtyByteRanges({ mergeGapBytes: this.maxMergeGapBytes });
 
-    const effectiveMergeGap = syncOptions.mergeGapBytes !== undefined
-      ? syncOptions.mergeGapBytes
+    const effectiveMergeGap = syncOpts.mergeGapBytes !== undefined
+      ? syncOpts.mergeGapBytes
       : this.uploaderMergeGapBytes;
 
     if (model === 'packed') {
@@ -1109,7 +1493,21 @@ export function createKernelSoaRenderBridge(options = {}) {
 }
 
 export function buildPackedSubmissionsForPlan(plan, dirtyRangesBySlot, opts = {}) {
-  const options = { ...(opts || {}) };
+  if (!plan || typeof plan !== 'object' || Array.isArray(plan) || !Array.isArray(plan.commands)) {
+    throw new TypeError('buildPackedSubmissionsForPlan: plan must have a commands array');
+  }
+  if (dirtyRangesBySlot === undefined || dirtyRangesBySlot === null
+    || (typeof dirtyRangesBySlot !== 'object' && typeof dirtyRangesBySlot !== 'function')) {
+    throw new TypeError('buildPackedSubmissionsForPlan: dirtyRangesBySlot must be a Map or object');
+  }
+  const safeOpts = normalizeCallOptions(opts, 'buildPackedSubmissionsForPlan');
+  let options;
+  try {
+    options = { ...safeOpts };
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : 'unreadable options';
+    throw new TypeError(`buildPackedSubmissionsForPlan: options could not be read: ${msg}`);
+  }
   const ibOpts = { ...options };
   if (ibOpts.baseByteOffset === undefined && options.poolByteOffset !== undefined) {
     ibOpts.baseByteOffset = options.poolByteOffset;

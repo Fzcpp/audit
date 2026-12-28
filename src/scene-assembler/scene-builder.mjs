@@ -4,7 +4,7 @@
 
 import { buildDrawPlan } from '../render-plan/order.mjs';
 import { buildOrderIb, diffOrderIndex } from '../render-plan/order-ib.mjs';
-import { cullItemsByViewport, normalizeViewport } from '../render-plan/visibility.mjs';
+import { cullItemsByViewport, normalizeViewport, validateCullMargin } from '../render-plan/visibility.mjs';
 import { PROGRAM_FAMILY, BLEND_MODE } from '../render-plan/batch-key.mjs';
 import {
   createUploadTracker,
@@ -89,24 +89,59 @@ function isArrayLike(value) {
   return Array.isArray(value) || isTypedArray(value);
 }
 
+function describeValue(value) {
+  try {
+    if (typeof value === 'string') return JSON.stringify(value);
+    if (typeof value === 'bigint') return `${value}n`;
+    if (typeof value === 'symbol') return value.toString();
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    if (Array.isArray(value)) return `array(length=${describeLength(value)})`;
+    const tag = Object.prototype.toString.call(value);
+    return tag === '[object Object]' ? 'object' : tag;
+  } catch {
+    return 'unprintable';
+  }
+}
+
+function describeLength(value) {
+  try {
+    return String(value.length);
+  } catch {
+    return 'unknown';
+  }
+}
+
 function requireFiniteNumber(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new RangeError(`${label}: expected finite number, got ${String(value)}`);
+    throw new RangeError(`${label}: expected finite number, got ${describeValue(value)}`);
   }
   return value;
 }
 
 function requireNonNegativeInt(value, label) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${label}: expected non-negative integer, got ${String(value)}`);
+    throw new RangeError(`${label}: expected non-negative integer, got ${describeValue(value)}`);
   }
   return value;
 }
 
 function requireId(value, label) {
   if (typeof value === 'string' && value.length > 0) return value;
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  throw new TypeError(`${label}: expected non-empty string or finite number, got ${String(value)}`);
+  if (typeof value === 'number' && Number.isFinite(value)) return value === 0 ? 0 : value;
+  throw new TypeError(`${label}: expected non-empty string or finite number, got ${describeValue(value)}`);
+}
+
+// Strict numeric coercion for public numeric fields: only real numbers and
+// numeric strings pass; BigInt/boolean/hostile objects are rejected without
+// invoking user coercion (valueOf/toString/Symbol.toPrimitive) or leaking a
+// raw TypeError from Number(BigInt)/String(Symbol).
+function coerceFiniteNumber(value, label) {
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    throw new RangeError(`${label}: expected finite number, got ${describeValue(value)}`);
+  }
+  return requireFiniteNumber(Number(value), label);
 }
 
 function fround(value) {
@@ -152,9 +187,15 @@ function numericArraysEqual(a, b) {
   if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
+    const av = a[i];
+    const bv = b[i];
+    if (av !== bv && !(av === 0 && bv === 0)) return false;
   }
   return true;
+}
+
+function canonicalNumberKey(value) {
+  return value === 0 ? 0 : value;
 }
 
 // Normalize a 2D affine world matrix to 6 f32 numbers, identity when absent.
@@ -165,7 +206,7 @@ function normalizeWorldNumbers(world) {
   }
   const out = [];
   for (let i = 0; i < 6; i += 1) {
-    const v = fround(requireFiniteNumber(Number(world[i]), `world[${i}]`));
+    const v = fround(coerceFiniteNumber(world[i], `world[${i}]`));
     out.push(v);
   }
   return out;
@@ -179,30 +220,30 @@ function readRectEdges(rectInput, label) {
     : rectInput;
   if (isArrayLike(rect)) {
     if (rect.length !== 4) throw new RangeError(`${label}: rect array must be [x, y, w, h]`);
-    const x = requireFiniteNumber(Number(rect[0]), `${label}[0]`);
-    const y = requireFiniteNumber(Number(rect[1]), `${label}[1]`);
-    const w = requireFiniteNumber(Number(rect[2]), `${label}[2]`);
-    const h = requireFiniteNumber(Number(rect[3]), `${label}[3]`);
+    const x = coerceFiniteNumber(rect[0], `${label}[0]`);
+    const y = coerceFiniteNumber(rect[1], `${label}[1]`);
+    const w = coerceFiniteNumber(rect[2], `${label}[2]`);
+    const h = coerceFiniteNumber(rect[3], `${label}[3]`);
     const x1 = requireFiniteNumber(x + w, `${label}.x1`);
     const y1 = requireFiniteNumber(y + h, `${label}.y1`);
     return [x, y, x1, y1];
   }
   if (rect && typeof rect === 'object') {
     if (rect.x0 !== undefined || rect.x1 !== undefined) {
-      const x0 = requireFiniteNumber(Number(rect.x0), `${label}.x0`);
-      const y0 = requireFiniteNumber(Number(rect.y0), `${label}.y0`);
-      const x1 = requireFiniteNumber(Number(rect.x1), `${label}.x1`);
-      const y1 = requireFiniteNumber(Number(rect.y1), `${label}.y1`);
+      const x0 = coerceFiniteNumber(rect.x0, `${label}.x0`);
+      const y0 = coerceFiniteNumber(rect.y0, `${label}.y0`);
+      const x1 = coerceFiniteNumber(rect.x1, `${label}.x1`);
+      const y1 = coerceFiniteNumber(rect.y1, `${label}.y1`);
       return [x0, y0, x1, y1];
     }
     const x = rect.x !== undefined ? rect.x : (rect.left !== undefined ? rect.left : 0);
     const y = rect.y !== undefined ? rect.y : (rect.top !== undefined ? rect.top : 0);
     const w = rect.width !== undefined ? rect.width : (rect.w !== undefined ? rect.w : undefined);
     const h = rect.height !== undefined ? rect.height : (rect.h !== undefined ? rect.h : undefined);
-    const fx = requireFiniteNumber(Number(x), `${label}.x`);
-    const fy = requireFiniteNumber(Number(y), `${label}.y`);
-    const fw = requireFiniteNumber(Number(w), `${label}.width`);
-    const fh = requireFiniteNumber(Number(h), `${label}.height`);
+    const fx = coerceFiniteNumber(x, `${label}.x`);
+    const fy = coerceFiniteNumber(y, `${label}.y`);
+    const fw = coerceFiniteNumber(w, `${label}.width`);
+    const fh = coerceFiniteNumber(h, `${label}.height`);
     const fx1 = requireFiniteNumber(fx + fw, `${label}.x1`);
     const fy1 = requireFiniteNumber(fy + fh, `${label}.y1`);
     return [fx, fy, fx1, fy1];
@@ -229,8 +270,8 @@ function normalizeRadiiNumbers(entry, boxW, boxH) {
         return new Array(8).fill(fround(Math.max(0, requireFiniteNumber(radiusRaw, 'clip entry radius'))));
       }
       if (radiusRaw && typeof radiusRaw === 'object' && radiusRaw.pxW !== undefined) {
-        const pxW = fround(Math.max(0, requireFiniteNumber(Number(radiusRaw.pxW), 'clip entry radius.pxW')));
-        const pxH = fround(Math.max(0, requireFiniteNumber(Number(radiusRaw.pxH), 'clip entry radius.pxH')));
+        const pxW = fround(Math.max(0, coerceFiniteNumber(radiusRaw.pxW, 'clip entry radius.pxW')));
+        const pxH = fround(Math.max(0, coerceFiniteNumber(radiusRaw.pxH, 'clip entry radius.pxH')));
         return new Array(8).fill(0).map((_, i) => (i % 2 === 0 ? pxW : pxH));
       }
     }
@@ -241,18 +282,18 @@ function normalizeRadiiNumbers(entry, boxW, boxH) {
     return [v, v, v, v, v, v, v, v];
   }
   if (isArrayLike(raw)) {
-    if (raw.length === 8) return Array.from(raw, (v, i) => fround(Math.max(0, requireFiniteNumber(Number(v), `radii[${i}]`))));
+    if (raw.length === 8) return Array.from(raw, (v, i) => fround(Math.max(0, coerceFiniteNumber(v, `radii[${i}]`))));
     if (raw.length === 4) {
       const out = [];
       for (let i = 0; i < 4; i += 1) {
         const p = raw[i];
-        if (typeof p === 'number') {
-          const v = fround(Math.max(0, requireFiniteNumber(p, `radii[${i}]`)));
+        if (typeof p === 'number' || typeof p === 'string') {
+          const v = fround(Math.max(0, coerceFiniteNumber(p, `radii[${i}]`)));
           out.push(v, v);
         } else if (isArrayLike(p) && p.length === 2) {
           out.push(
-            fround(Math.max(0, requireFiniteNumber(Number(p[0]), `radii[${i}][0]`))),
-            fround(Math.max(0, requireFiniteNumber(Number(p[1]), `radii[${i}][1]`))),
+            fround(Math.max(0, coerceFiniteNumber(p[0], `radii[${i}][0]`))),
+            fround(Math.max(0, coerceFiniteNumber(p[1], `radii[${i}][1]`))),
           );
         } else {
           throw new TypeError(`radii[${i}]: expected number or [rx, ry]`);
@@ -260,9 +301,9 @@ function normalizeRadiiNumbers(entry, boxW, boxH) {
       }
       return out;
     }
-    if (raw.length === 2 && typeof raw[0] === 'number') {
-      const a = fround(Math.max(0, requireFiniteNumber(raw[0], 'radii[0]')));
-      const b = fround(Math.max(0, requireFiniteNumber(raw[1], 'radii[1]')));
+    if (raw.length === 2 && (typeof raw[0] === 'number' || typeof raw[0] === 'string')) {
+      const a = fround(Math.max(0, coerceFiniteNumber(raw[0], 'radii[0]')));
+      const b = fround(Math.max(0, coerceFiniteNumber(raw[1], 'radii[1]')));
       return [a, b, a, b, a, b, a, b];
     }
   }
@@ -276,6 +317,8 @@ const CLIP_ENTRY_WORD_COUNT = 22;
 export function canonicalClipEntryNumbers(entry, translateX = 0, translateY = 0) {
   if (entry === null || entry === undefined || entry === false) return null;
   if (typeof entry !== 'object') throw new TypeError('clip entry must be an object');
+  const tx = coerceFiniteNumber(translateX, 'clip.translateX');
+  const ty = coerceFiniteNumber(translateY, 'clip.translateY');
   let flags = entry.flags !== undefined ? requireNonNegativeInt(entry.flags, 'clip.flags') : 0;
   if (flags > 7) throw new RangeError(`clip.flags: expected 0..7, got ${flags}`);
   const setBit = (mask, val) => {
@@ -289,10 +332,10 @@ export function canonicalClipEntryNumbers(entry, translateX = 0, translateY = 0)
 
   const rawRect = entry.rect !== undefined ? entry.rect : (entry.geometry !== undefined ? entry.geometry : entry);
   const edges = readRectEdges(rawRect, 'clip.rect');
-  const x0 = fround(edges[0] + translateX);
-  const y0 = fround(edges[1] + translateY);
-  const x1 = fround(edges[2] + translateX);
-  const y1 = fround(edges[3] + translateY);
+  const x0 = fround(requireFiniteNumber(edges[0] + tx, 'clip.rect.x0'));
+  const y0 = fround(requireFiniteNumber(edges[1] + ty, 'clip.rect.y0'));
+  const x1 = fround(requireFiniteNumber(edges[2] + tx, 'clip.rect.x1'));
+  const y1 = fround(requireFiniteNumber(edges[3] + ty, 'clip.rect.y1'));
   const world = normalizeWorldNumbers(entry.world);
   const hasWorld = world[0] !== 1 || world[1] !== 0 || world[2] !== 0 || world[3] !== 1 || world[4] !== 0 || world[5] !== 0;
   flags = hasWorld ? (flags | 4) : (flags & ~4);
@@ -327,11 +370,19 @@ export function canonicalClipEntryNumbers(entry, translateX = 0, translateY = 0)
   return out;
 }
 
-function collectNumericLeaves(value, out = []) {
-  if (typeof value === 'number' && Number.isFinite(value)) out.push(value);
-  else if (Array.isArray(value)) for (const v of value) collectNumericLeaves(v, out);
-  else if (value && typeof value === 'object') {
-    for (const k of Object.keys(value).sort()) collectNumericLeaves(value[k], out);
+function collectNumericLeaves(value, out = [], seen = new Set()) {
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) out.push(canonicalNumberKey(value));
+    return out;
+  }
+  if (value && typeof value === 'object') {
+    if (seen.has(value)) return out;
+    seen.add(value);
+    if (Array.isArray(value)) {
+      for (const v of value) collectNumericLeaves(v, out, seen);
+    } else {
+      for (const k of Object.keys(value).sort()) collectNumericLeaves(value[k], out, seen);
+    }
   }
   return out;
 }
@@ -401,7 +452,7 @@ export class NumericClipInterner {
 
   internClipSet(clips) {
     if (clips === undefined || clips === null) return 0;
-    if (!isArrayLike(clips) && typeof clips.length !== 'number') {
+    if (!isArrayLike(clips)) {
       throw new TypeError('internClipSet: clips must be an array of clip entries');
     }
     if (clips.length === 0) return 0;
@@ -418,8 +469,13 @@ export class NumericClipInterner {
   }
 
   internNumericChain(numbersArray) {
+    if (numbersArray === undefined || numbersArray === null) return 0;
+    if (!isArrayLike(numbersArray)) {
+      throw new TypeError('internNumericChain: numbersArray must be an array of numeric arrays');
+    }
     let id = 0;
-    for (const nums of numbersArray) {
+    for (let i = 0; i < numbersArray.length; i += 1) {
+      const nums = numbersArray[i];
       if (!nums) continue;
       const shapeId = this._shapeIdFromNumbers(nums);
       id = this._internChild(id, shapeId);
@@ -428,24 +484,35 @@ export class NumericClipInterner {
   }
 
   _shapeIdFromNumbers(nums) {
-    const hash = hashNumbersFNV(nums);
+    if (!isArrayLike(nums)) {
+      throw new TypeError('_shapeIdFromNumbers: expected numeric array');
+    }
+    const normalized = new Float64Array(nums.length);
+    for (let i = 0; i < nums.length; i += 1) {
+      normalized[i] = canonicalNumberKey(coerceFiniteNumber(nums[i], `numbers[${i}]`));
+    }
+    const hash = hashNumbersFNV(normalized);
     let bucket = this._shapeBuckets.get(hash);
     if (bucket) {
       for (const shapeId of bucket) {
-        if (numericArraysEqual(this._shapes[shapeId], nums)) return shapeId;
+        if (numericArraysEqual(this._shapes[shapeId], normalized)) return shapeId;
       }
     } else {
       bucket = [];
       this._shapeBuckets.set(hash, bucket);
     }
     const shapeId = this._shapes.length;
-    this._shapes.push(Float64Array.from(nums));
+    this._shapes.push(Float64Array.from(normalized));
     bucket.push(shapeId);
     return shapeId;
   }
 
   lookup(clips) {
-    if (!clips || clips.length === 0) return 0;
+    if (clips === undefined || clips === null) return 0;
+    if (!isArrayLike(clips)) {
+      throw new TypeError('lookup: clips must be an array of clip entries');
+    }
+    if (clips.length === 0) return 0;
     let id = 0;
     for (let i = 0; i < clips.length; i += 1) {
       const nums = canonicalClipEntryNumbers(clips[i]);
@@ -510,19 +577,19 @@ export function normalizeColorValue(value, label = 'color') {
     if (value.length !== 3 && value.length !== 4) {
       throw new RangeError(`${label}: expected [r,g,b] or [r,g,b,a]`);
     }
-    const r = requireFiniteNumber(Number(value[0]), `${label}[0]`);
-    const g = requireFiniteNumber(Number(value[1]), `${label}[1]`);
-    const b = requireFiniteNumber(Number(value[2]), `${label}[2]`);
-    const a = value.length === 4 ? requireFiniteNumber(Number(value[3]), `${label}[3]`) : 1;
+    const r = coerceFiniteNumber(value[0], `${label}[0]`);
+    const g = coerceFiniteNumber(value[1], `${label}[1]`);
+    const b = coerceFiniteNumber(value[2], `${label}[2]`);
+    const a = value.length === 4 ? coerceFiniteNumber(value[3], `${label}[3]`) : 1;
     return [r, g, b, a];
   }
   if (value && typeof value === 'object') {
     if (value.r !== undefined) {
       return [
-        requireFiniteNumber(Number(value.r), `${label}.r`),
-        requireFiniteNumber(Number(value.g), `${label}.g`),
-        requireFiniteNumber(Number(value.b), `${label}.b`),
-        value.a !== undefined ? requireFiniteNumber(Number(value.a), `${label}.a`) : 1,
+        coerceFiniteNumber(value.r, `${label}.r`),
+        coerceFiniteNumber(value.g, `${label}.g`),
+        coerceFiniteNumber(value.b, `${label}.b`),
+        value.a !== undefined ? coerceFiniteNumber(value.a, `${label}.a`) : 1,
       ];
     }
   }
@@ -531,6 +598,9 @@ export function normalizeColorValue(value, label = 'color') {
     if (s.startsWith('#')) {
       const hex = s.slice(1);
       if (hex.length === 3 || hex.length === 4) {
+        if (!/^[0-9a-f]+$/i.test(hex)) {
+          throw new RangeError(`${label}: unsupported color string ${JSON.stringify(value)}`);
+        }
         const r = Number.parseInt(hex[0] + hex[0], 16) / 255;
         const g = Number.parseInt(hex[1] + hex[1], 16) / 255;
         const b = Number.parseInt(hex[2] + hex[2], 16) / 255;
@@ -538,6 +608,9 @@ export function normalizeColorValue(value, label = 'color') {
         return [r, g, b, a];
       }
       if (hex.length === 6 || hex.length === 8) {
+        if (!/^[0-9a-f]+$/i.test(hex)) {
+          throw new RangeError(`${label}: unsupported color string ${JSON.stringify(value)}`);
+        }
         const r = Number.parseInt(hex.slice(0, 2), 16) / 255;
         const g = Number.parseInt(hex.slice(2, 4), 16) / 255;
         const b = Number.parseInt(hex.slice(4, 6), 16) / 255;
@@ -553,7 +626,8 @@ export function normalizeColorValue(value, label = 'color') {
         return [toUnit(parts[0]), toUnit(parts[1]), toUnit(parts[2]), parts.length >= 4 ? parts[3] : 1];
       }
     }
-    const named = NAMED_COLORS[s.toLowerCase()];
+    const namedKey = s.toLowerCase();
+    const named = Object.prototype.hasOwnProperty.call(NAMED_COLORS, namedKey) ? NAMED_COLORS[namedKey] : undefined;
     if (named) return named.slice();
     throw new RangeError(`${label}: unsupported color string ${JSON.stringify(value)}`);
   }
@@ -579,6 +653,8 @@ export function normalizeProgressValue(value, label = 'progress') {
     num = Number.parseFloat(num.trim()) / 100;
   } else if (typeof num === 'string' && num.trim() !== '') {
     num = Number(num.trim());
+  } else if (typeof num !== 'number') {
+    throw new RangeError(`${label}: expected finite number, got ${describeValue(num)}`);
   }
   requireFiniteNumber(num, label);
   return num < 0 ? 0 : (num > 1 ? 1 : num);
@@ -608,31 +684,77 @@ export function normalizeVisibilityValue(value) {
   return Boolean(value);
 }
 
+function defineCloneProperty(out, key, value) {
+  Object.defineProperty(out, key, {
+    value,
+    enumerable: true,
+    configurable: true,
+    writable: true,
+  });
+}
+
 export function valuesEqual(a, b) {
+  return valuesEqualSeen(a, b, new Map());
+}
+
+function valuesEqualSeen(a, b, seen) {
   if (Object.is(a, b) || a === b) return true;
   if (typeof a !== typeof b) return false;
-  if (isArrayLike(a) && isArrayLike(b)) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) if (!valuesEqual(a[i], b[i])) return false;
-    return true;
-  }
-  if (a && b && typeof a === 'object' && typeof b === 'object') {
-    const ka = Object.keys(a);
-    const kb = Object.keys(b);
-    if (ka.length !== kb.length) return false;
-    for (const k of ka) {
-      if (!Object.prototype.hasOwnProperty.call(b, k) || !valuesEqual(a[k], b[k])) return false;
+  try {
+    if (isArrayLike(a) && isArrayLike(b)) {
+      if (a.length !== b.length) return false;
+      const paired = seen.get(a);
+      if (paired !== undefined) return paired === b;
+      seen.set(a, b);
+      const ba = seen.get(b);
+      if (ba !== undefined && ba !== a) return false;
+      for (let i = 0; i < a.length; i += 1) {
+        if (!valuesEqualSeen(a[i], b[i], seen)) return false;
+      }
+      return true;
     }
-    return true;
+    if (a && b && typeof a === 'object' && typeof b === 'object') {
+      const paired = seen.get(a);
+      if (paired !== undefined) return paired === b;
+      seen.set(a, b);
+      const ba = seen.get(b);
+      if (ba !== undefined && ba !== a) return false;
+      const ka = Object.keys(a);
+      const kb = Object.keys(b);
+      if (ka.length !== kb.length) return false;
+      for (const k of ka) {
+        if (!Object.prototype.hasOwnProperty.call(b, k) || !valuesEqualSeen(a[k], b[k], seen)) return false;
+      }
+      return true;
+    }
+  } catch {
+    return false;
   }
   return false;
 }
 
 function cloneValue(value) {
-  if (isArrayLike(value)) return Array.from(value);
+  return cloneValueSeen(value, new Map());
+}
+
+function cloneValueSeen(value, seen) {
+  if (isArrayLike(value)) {
+    if (seen.has(value)) return seen.get(value);
+    const out = Array.from(value);
+    seen.set(value, out);
+    for (let i = 0; i < out.length; i += 1) {
+      const child = out[i];
+      if (child && typeof child === 'object') out[i] = cloneValueSeen(child, seen);
+    }
+    return out;
+  }
   if (value && typeof value === 'object') {
+    if (seen.has(value)) return seen.get(value);
     const out = {};
-    for (const k of Object.keys(value)) out[k] = cloneValue(value[k]);
+    seen.set(value, out);
+    for (const k of Object.keys(value)) {
+      defineCloneProperty(out, k, cloneValueSeen(value[k], seen));
+    }
     return out;
   }
   return value;
@@ -650,17 +772,25 @@ function cloneClipChain(chain) {
 
 function freezeDeepClonedValue(value) {
   const cloned = cloneValue(value);
-  if (Array.isArray(cloned)) return Object.freeze(cloned.map((item) => (
-    item && typeof item === 'object' ? freezeDeepClonedValue(item) : item
-  )));
-  if (cloned && typeof cloned === 'object') {
-    for (const key of Object.keys(cloned)) {
-      const child = cloned[key];
-      if (child && typeof child === 'object') cloned[key] = freezeDeepClonedValue(child);
-    }
-    return Object.freeze(cloned);
-  }
+  freezeDeepInPlace(cloned, new Set());
   return cloned;
+}
+
+function freezeDeepInPlace(value, seen) {
+  if (!value || typeof value !== 'object' || seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const child = value[i];
+      if (child && typeof child === 'object') freezeDeepInPlace(child, seen);
+    }
+    return Object.freeze(value);
+  }
+  for (const key of Object.keys(value)) {
+    const child = value[key];
+    if (child && typeof child === 'object') freezeDeepInPlace(child, seen);
+  }
+  return Object.freeze(value);
 }
 
 function defaultByteLengthForKind(kind, _fieldByteOffset, binding) {
@@ -683,8 +813,8 @@ function defaultByteLengthForKind(kind, _fieldByteOffset, binding) {
 }
 
 function requirePositiveInt(value, label) {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`${label}: expected positive integer, got ${String(value)}`);
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    throw new RangeError(`${label}: expected positive integer, got ${describeValue(value)}`);
   }
   return value;
 }
@@ -887,19 +1017,19 @@ export function packRadiiFlat(radii) {
   }
   if (isArrayLike(radii)) {
     if (radii.length === 8) {
-      return Array.from(radii, (v, i) => clampRadius(requireFiniteNumber(Number(v), `radii[${i}]`)));
+      return Array.from(radii, (v, i) => clampRadius(coerceFiniteNumber(v, `radii[${i}]`)));
     }
     if (radii.length === 4) {
       const out = [];
       for (let i = 0; i < radii.length; i += 1) {
         const p = radii[i];
-        if (typeof p === 'number') {
-          const v = clampRadius(requireFiniteNumber(p, `radii[${i}]`));
+        if (typeof p === 'number' || typeof p === 'string') {
+          const v = clampRadius(coerceFiniteNumber(p, `radii[${i}]`));
           out.push(v, v);
         } else if (isArrayLike(p) && p.length === 2) {
           out.push(
-            clampRadius(requireFiniteNumber(Number(p[0]), `radii[${i}][0]`)),
-            clampRadius(requireFiniteNumber(Number(p[1]), `radii[${i}][1]`)),
+            clampRadius(coerceFiniteNumber(p[0], `radii[${i}][0]`)),
+            clampRadius(coerceFiniteNumber(p[1], `radii[${i}][1]`)),
           );
         } else {
           throw new TypeError('radii corner must be a number or [rx, ry]');
@@ -907,9 +1037,9 @@ export function packRadiiFlat(radii) {
       }
       return out;
     }
-    if (radii.length === 2 && typeof radii[0] === 'number') {
-      const a = clampRadius(requireFiniteNumber(radii[0], 'radii[0]'));
-      const b = clampRadius(requireFiniteNumber(radii[1], 'radii[1]'));
+    if (radii.length === 2 && (typeof radii[0] === 'number' || typeof radii[0] === 'string')) {
+      const a = clampRadius(coerceFiniteNumber(radii[0], 'radii[0]'));
+      const b = clampRadius(coerceFiniteNumber(radii[1], 'radii[1]'));
       return [a, b, a, b, a, b, a, b];
     }
   }
@@ -927,7 +1057,13 @@ export class SceneBuilder {
     this.clipInterner = options.clipInterner !== undefined
       ? options.clipInterner
       : new NumericClipInterner();
-    if (this.clipInterner && typeof this.clipInterner.internClipSet !== 'function') {
+    let clipInternerOk = false;
+    try {
+      clipInternerOk = Boolean(this.clipInterner) && typeof this.clipInterner.internClipSet === 'function';
+    } catch {
+      clipInternerOk = false;
+    }
+    if (!clipInternerOk) {
       throw new TypeError('createSceneBuilder: options.clipInterner must provide internClipSet(clips)');
     }
 
@@ -951,7 +1087,9 @@ export class SceneBuilder {
     this.packedBaseByteOffset = options.packedBaseByteOffset !== undefined
       ? requireNonNegativeInt(options.packedBaseByteOffset, 'packedBaseByteOffset') : 0;
 
-    this.cullMargin = options.cullMargin !== undefined ? options.cullMargin : 0;
+    this.cullMargin = options.cullMargin !== undefined && options.cullMargin !== null
+      ? validateCullMargin(options.cullMargin)
+      : 0;
     this.cullToViewport = options.cull !== false && options.viewportCull !== false;
     this.progressRounds = options.progressRounds === true;
     this.originOffset = options.originByteOffset !== undefined
@@ -2151,8 +2289,12 @@ export class SceneBuilder {
   }
 
   getInstanceBytes(slotId) {
+    requireNonNegativeInt(slotId, 'slotId');
     const span = this._poolSpan();
-    const idx = this.itemsBySlot.has(slotId) ? slotId - this.firstSlotId : slotId;
+    if (!this.itemsBySlot.has(slotId)) {
+      throw new RangeError(`getInstanceBytes: unknown slot ${describeValue(slotId)}`);
+    }
+    const idx = slotId - this.firstSlotId;
     const start = idx * span;
     return this.poolBytes.slice(start, start + this.slotStride);
   }

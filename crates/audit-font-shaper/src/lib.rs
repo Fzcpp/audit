@@ -33,6 +33,7 @@
 //! transient shared state: read it immediately; any later `fs_fill_advances` or `fs_glyph_bbox`
 //! call overwrites it. Failed queries leave the buffer untouched.
 
+mod safety;
 mod shaper;
 
 pub mod fixture;
@@ -683,5 +684,1021 @@ mod tests {
         assert_ne!(fnv1a_32(&a), fnv1a_32(&b));
         assert_eq!(fnv1a_32(&[]), 0x811c_9dc5);
         assert_eq!(fnv1a_32(b"a"), 0xe40c_292c);
+    }
+
+    /// M944: malformed host-controlled input (counts, byte buffers, code
+    /// points) must never panic. The crate builds with `panic = "abort"`,
+    /// so a panic in the wasm build traps the whole engine instantiation;
+    /// every entry point below is exercised with boundary/hostile values.
+    /// `catch_unwind` here is only a guard rail: the assertions on return
+    /// values (0 / .notdef advance / Ok) are the actual contract, and they
+    /// must hold *after* the call returns normally.
+    #[test]
+    fn hostile_inputs_never_panic() {
+        use std::panic::AssertUnwindSafe;
+
+        let ttf = fixture::build_minimal_ttf();
+        let mut engine = Engine::new();
+
+        // Engine with no face parsed: every query is a safe no-op.
+        assert_eq!(engine.fill_advances(3), 0);
+        assert_eq!(engine.check_shaping(3), ShapingCode::Ok.code());
+        assert_eq!(engine.glyph_bbox(0x41), GlyphBBoxCode::NoFace.code());
+        assert_eq!(engine.metrics().map(|m| m.advance_of(0x41)), None);
+        let _ = engine.input_ptr();
+        let _ = engine.output_ptr();
+
+        // ensure_input_capacity(0) then querying empty buffers.
+        engine.ensure_input_capacity(0);
+        assert_eq!(engine.input_len(), 0);
+        assert!(engine.read_code_points(0).unwrap().is_empty());
+        assert_eq!(engine.fill_advances(0), 0);
+        assert_ne!(
+            engine.parse_face(0, 16.0),
+            0,
+            "empty buffer must be rejected (UnknownMagic/MalformedFont), never a panic"
+        );
+
+        // Boundary counts: Max u32 must not overflow `count * 4`.
+        for count in [u32::MAX, u32::MAX / 4, u32::MAX / 4 + 1, 1_000_000] {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                engine.read_code_points(count)
+            }));
+            assert!(result.is_ok(), "read_code_points({count}) panicked");
+            assert_eq!(
+                result.unwrap(),
+                None,
+                "count {count} exceeds the empty input buffer"
+            );
+        }
+
+        // Valid face, then hostile code points / corruptions.
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        let m = engine.metrics().unwrap();
+
+        // Unpaired surrogates and out-of-range scalars meter as .notdef
+        // (glyph 0 advance 500 units -> 8.0px at 16px / 1000 upem),
+        // never panic; kern with them is 0.
+        for cp in [0xD800u32, 0xDFFF, 0x10_0000, 0x11_0000, u32::MAX, 0x110000] {
+            assert!(
+                (m.advance_of(cp) - 8.0).abs() < 1e-4,
+                "U+{cp:04X} must fall back to .notdef advance"
+            );
+            assert_eq!(m.kern_of(cp, 65), 0.0, "kern(U+{cp:04X}, A)");
+            assert_eq!(m.kern_of(65, cp), 0.0, "kern(A, U+{cp:04X})");
+            assert_eq!(
+                m.glyph_bbox(cp),
+                Err(GlyphBBoxCode::NoGlyph),
+                "bbox U+{cp:04X}"
+            );
+        }
+
+        // check_supported_shaping over hostile sequences: raw u32 buffer
+        // values (surrogates included) must not panic.
+        let seqs: [&[u32]; 4] = [
+            &[0xD800u32, 0xDFFF],
+            &[u32::MAX, 0x110000],
+            &[65, 0xD800, 86],
+            &[0x10_0000, 65],
+        ];
+        for seq in seqs {
+            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                m.check_supported_shaping(seq)
+            }));
+            assert!(result.is_ok(), "check_supported_shaping({seq:?}) panicked");
+            assert_eq!(result.unwrap(), ShapingCode::Ok);
+        }
+
+        // fill_advances count larger than the input buffer: fail-safe 0.
+        assert_eq!(engine.fill_advances(u32::MAX), 0);
+        assert_eq!(engine.check_shaping(u32::MAX), ShapingCode::Ok.code());
+    }
+
+    /// M944: every truncation length and single-byte corruption of the
+    /// fixture must be handled without panic: `FaceMetrics::parse`
+    /// either rejects (non-zero code) or parses; a parsed face answers
+    /// advance/kern/bbox queries with finite values for mapped and
+    /// unmapped code points.
+    #[test]
+    fn truncated_and_corrupted_fonts_never_panic() {
+        use std::panic::AssertUnwindSafe;
+
+        let ttf = fixture::build_minimal_ttf();
+
+        // Truncation at every byte length (0..=len). parse must never panic.
+        for len in 0..=ttf.len() {
+            let trunc = &ttf[..len];
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                FaceMetrics::parse(trunc, 0, 16.0)
+            }));
+            assert!(res.is_ok(), "parse panicked on truncation at {len} bytes");
+            if let Ok(m) = res.unwrap() {
+                for cp in [65u32, 86, 0x4E00, 0xD800, 0x11_0000] {
+                    assert!(
+                        m.advance_of(cp).is_finite(),
+                        "trunc {len} advance U+{cp:04X} not finite"
+                    );
+                    assert!(m.kern_of(cp, 65).is_finite());
+                }
+                assert!(m.line_height_px().is_finite());
+                assert!(m.ascender_px().is_finite());
+                assert!(m.descender_px().is_finite());
+            }
+        }
+
+        // Single-byte corruption at every offset: flip every bit pattern
+        // sampled (0xFF and 0x01). Parse must never panic; when it
+        // succeeds, queries stay finite and within plausible bounds.
+        for i in 0..ttf.len() {
+            for flip in [0xFFu8, 0x01] {
+                let mut bad = ttf.clone();
+                bad[i] ^= flip;
+                let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    FaceMetrics::parse(&bad, 0, 16.0)
+                }));
+                assert!(
+                    res.is_ok(),
+                    "parse panicked on corruption at byte {i} flip {flip:#04X}"
+                );
+                if let Ok(m) = res.unwrap() {
+                    // font_size is validated finite at parse, so every
+                    // derived metric must be finite.
+                    assert!(m.ascender_px().is_finite(), "corrupt {i} ascender");
+                    assert!(m.descender_px().is_finite(), "corrupt {i} descender");
+                    assert!(m.line_height_px().is_finite(), "corrupt {i} line height");
+                    for cp in [65u32, 0x4E00, 0x1F600] {
+                        let adv = m.advance_of(cp);
+                        assert!(adv.is_finite(), "corrupt {i} x{flip:02X} advance U+{cp:04X}");
+                        assert!(adv >= 0.0, "advance must never be negative");
+                    }
+                    assert!(m.kern_of(65, 86).is_finite(), "corrupt {i} kern");
+                }
+            }
+        }
+    }
+
+    /// Replace one or more tables in a fixture SFNT and rebuild the table
+    /// directory offsets/lengths so parser bounds checks see self-consistent
+    /// table records (isolating table-internal corruption from directory
+    /// corruption).
+    fn rebuild_sfnt_with_replacements(
+        base_ttf: &[u8],
+        replacements: &[([u8; 4], Vec<u8>)],
+    ) -> Vec<u8> {
+        let num_tables = u16::from_be_bytes([base_ttf[4], base_ttf[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables);
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = [
+                base_ttf[rec],
+                base_ttf[rec + 1],
+                base_ttf[rec + 2],
+                base_ttf[rec + 3],
+            ];
+            let offset = u32::from_be_bytes([
+                base_ttf[rec + 8],
+                base_ttf[rec + 9],
+                base_ttf[rec + 10],
+                base_ttf[rec + 11],
+            ]) as usize;
+            let length = u32::from_be_bytes([
+                base_ttf[rec + 12],
+                base_ttf[rec + 13],
+                base_ttf[rec + 14],
+                base_ttf[rec + 15],
+            ]) as usize;
+            let data = replacements
+                .iter()
+                .find(|(t, _)| *t == tag)
+                .map(|(_, d)| d.clone())
+                .unwrap_or_else(|| base_ttf[offset..offset + length].to_vec());
+            tables.push((tag, data));
+        }
+        tables.sort_by_key(|t| t.0);
+
+        let count = tables.len() as u16;
+        let entry_selector = (31u32 - u32::from(count).leading_zeros()) as u16;
+        let search_range = (1u16 << entry_selector) * 16;
+        let range_shift = count * 16 - search_range;
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+
+        let mut offset = 12 + tables.len() * 16;
+        let mut blobs = Vec::new();
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut padded = data.clone();
+            while padded.len() % 4 != 0 {
+                padded.push(0);
+            }
+            offset += padded.len();
+            blobs.extend_from_slice(&padded);
+        }
+        out.extend_from_slice(&blobs);
+        out
+    }
+
+    /// M944: cmap format 4 `idRangeOffset` arithmetic is u16-wrapping per the
+    /// OpenType spec. Deliberately point `idRangeOffset` past the end of the
+    /// subtable and past the end of the whole font file: lookup must either
+    /// resolve a glyph inside bounds or fall back to `.notdef` (advance of
+    /// glyph 0 = 500 units -> 8.0 px at 16px / 1000 upem), never panic or read
+    /// out-of-bounds memory. Also verify hmtx clamping for `glyphId >= numberOfHMetrics`
+    /// (TrueType spec: glyphs past `numberOfHMetrics` reuse the last advance).
+    #[test]
+    fn cmap_format4_id_range_offset_bounds_and_hmtx_clamp() {
+        use std::panic::AssertUnwindSafe;
+
+        let base = fixture::build_minimal_ttf();
+
+        // Single-segment format 4 + sentinel: segment [0x0041..=0x0043], delta=0,
+        // idRangeOffset pointing near/past subtable end.
+        let build_cmap_with_range_offset = |range_offset: u16, declared_len: u16| -> Vec<u8> {
+            let mut sub = Vec::new();
+            sub.extend_from_slice(&4u16.to_be_bytes());
+            sub.extend_from_slice(&declared_len.to_be_bytes());
+            sub.extend_from_slice(&0u16.to_be_bytes()); // language
+            sub.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 = 2 segments
+            sub.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+            sub.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+            sub.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+            sub.extend_from_slice(&[0x00, 0x43, 0xFF, 0xFF]); // endCode: 0x43, 0xFFFF
+            sub.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+            sub.extend_from_slice(&[0x00, 0x41, 0xFF, 0xFF]); // startCode: 0x41, 0xFFFF
+            sub.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]); // idDelta: 0, 1
+            sub.extend_from_slice(&range_offset.to_be_bytes()); // idRangeOffset[0]
+            sub.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+            // Pad or append glyphIdArray sentinel depending on declared length.
+            while sub.len() < usize::from(declared_len).min(128) {
+                sub.push(0xFF);
+            }
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+            cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+            cmap.extend_from_slice(&3u16.to_be_bytes()); // platform 3 (Windows)
+            cmap.extend_from_slice(&1u16.to_be_bytes()); // encoding 1 (Unicode BMP)
+            cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+            cmap.extend_from_slice(&sub);
+            cmap
+        };
+
+        let notdef_advance = {
+            let m = FaceMetrics::parse(&base, 0, 16.0).unwrap();
+            m.advance_of(0x1F600)
+        };
+        assert!((notdef_advance - 8.0).abs() < 1e-4);
+
+        // idRangeOffset values chosen to land: inside glyphIdArray, at exact end,
+        // past subtable end, and wrapping u16 address arithmetic.
+        for range_offset in [8u16, 10, 12, 14, 16, 0x7FF0, 0xFFFE, 0xFFFF] {
+            for declared_len in [28u16, 30, 32, 64, 1024, u16::MAX] {
+                let cmap = build_cmap_with_range_offset(range_offset, declared_len);
+                let ttf = rebuild_sfnt_with_replacements(&base, &[(*b"cmap", cmap)]);
+                let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    FaceMetrics::parse(&ttf, 0, 16.0)
+                }));
+                assert!(
+                    res.is_ok(),
+                    "parse panicked for format 4 range_offset={range_offset} len={declared_len}"
+                );
+                let Ok(m) = res.unwrap() else { continue };
+                for cp in [0x41u32, 0x42, 0x43, 0x44, 0xFFFF, 0xD800, u32::MAX] {
+                    let adv_res = std::panic::catch_unwind(AssertUnwindSafe(|| m.advance_of(cp)));
+                    assert!(
+                        adv_res.is_ok(),
+                        "advance_of panicked for range_offset={range_offset} len={declared_len} cp={cp:#X}"
+                    );
+                    let adv = adv_res.unwrap();
+                    assert!(adv.is_finite() && adv >= 0.0, "non-finite/negative advance {adv}");
+                    let bbox_res = std::panic::catch_unwind(AssertUnwindSafe(|| m.glyph_bbox(cp)));
+                    assert!(bbox_res.is_ok(), "glyph_bbox panicked for cp={cp:#X}");
+                }
+                assert_eq!(m.kern_of(0xD800, 0x41), 0.0);
+            }
+        }
+
+        // hmtx clamp: 4 glyphs in maxp, but only numberOfHMetrics=2 advances in
+        // hhea/hmtx. Glyph 0 advance=400 (6.4px), glyph 1 advance=700 (11.2px);
+        // glyph 2 (U+4E00) and glyph 3 must both reuse the last advance 700 (11.2px),
+        // never glyph 0 and never panic. Unmapped/surrogate still use glyph 0 (6.4px).
+        // Map U+4E00 to glyph 2 and U+4E01 to glyph 3
+        // via a clean single-record format 12 subtable with 2 groups.
+        let mut sub12 = Vec::new();
+        sub12.extend_from_slice(&12u16.to_be_bytes()); // format
+        sub12.extend_from_slice(&0u16.to_be_bytes()); // reserved
+        sub12.extend_from_slice(&40u32.to_be_bytes()); // length = 16 + 2*12
+        sub12.extend_from_slice(&0u32.to_be_bytes()); // language
+        sub12.extend_from_slice(&2u32.to_be_bytes()); // numGroups = 2
+        for (start, end, gid) in [(0x4E00u32, 0x4E00u32, 2u32), (0x4E01, 0x4E01, 3)] {
+            sub12.extend_from_slice(&start.to_be_bytes());
+            sub12.extend_from_slice(&end.to_be_bytes());
+            sub12.extend_from_slice(&gid.to_be_bytes());
+        }
+        let mut cmap12_only = Vec::new();
+        cmap12_only.extend_from_slice(&0u16.to_be_bytes());
+        cmap12_only.extend_from_slice(&1u16.to_be_bytes());
+        cmap12_only.extend_from_slice(&3u16.to_be_bytes());
+        cmap12_only.extend_from_slice(&10u16.to_be_bytes()); // Windows UCS-4
+        cmap12_only.extend_from_slice(&12u32.to_be_bytes());
+        cmap12_only.extend_from_slice(&sub12);
+
+        let mut hmtx = Vec::new();
+        for adv in [400u16, 700] {
+            hmtx.extend_from_slice(&adv.to_be_bytes());
+            hmtx.extend_from_slice(&0i16.to_be_bytes());
+        }
+        let ttf = rebuild_sfnt_with_replacements(
+            &base,
+            &[
+                (*b"cmap", cmap12_only),
+                (*b"hhea", fixture::build_hhea(800, -200, 0, 2)),
+                (*b"hmtx", hmtx),
+            ],
+        );
+        let m = FaceMetrics::parse(&ttf, 0, 16.0).expect("valid hmtx clamp fixture must parse");
+        assert!((m.advance_of(0x4E00) - 11.2).abs() < 1e-4, "glyph 2 uses last hmtx advance");
+        assert!((m.advance_of(0x4E01) - 11.2).abs() < 1e-4, "glyph 3 uses last hmtx advance");
+        assert!((m.advance_of(0xD800) - 6.4).abs() < 1e-4, "surrogate uses glyph 0 advance");
+        assert!((m.advance_of(0x0041) - 6.4).abs() < 1e-4, "unmapped uses glyph 0 advance");
+        assert_eq!(m.glyph_bbox(0x4E00).unwrap_err(), GlyphBBoxCode::NoOutline);
+
+        // Extreme numberOfHMetrics values: 0 and > numGlyphs / hmtx length must
+        // never panic at parse or query time.
+        for (num_hmetrics, hmtx_len) in [(0u16, 0usize), (0, 8), (u16::MAX, 4), (u16::MAX, 16), (10, 12)] {
+            let ttf = rebuild_sfnt_with_replacements(
+                &base,
+                &[
+                    (*b"hhea", fixture::build_hhea(800, -200, 0, num_hmetrics)),
+                    (*b"hmtx", vec![0x03; hmtx_len]),
+                ],
+            );
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&ttf, 0, 16.0)));
+            assert!(res.is_ok(), "parse panicked for numberOfHMetrics={num_hmetrics}");
+            if let Ok(m) = res.unwrap() {
+                for cp in [0x41u32, 0x4E00, 0xD800] {
+                    let adv = m.advance_of(cp);
+                    assert!(adv.is_finite() && adv >= 0.0);
+                }
+            }
+        }
+    }
+
+    /// M944: cmap format 12 segmented coverage with `numGroups` or `length`
+    /// inconsistent with the buffer size, overlapping/reversed groups, and
+    /// code points near `u32::MAX` must never panic: out-of-range lookups
+    /// return `.notdef` advance (glyph 0 = 8.0px) and glyph 0 never leaks out
+    /// of `glyph_bbox` as `Ok`.
+    #[test]
+    fn cmap_format12_malformed_groups_and_bounds() {
+        use std::panic::AssertUnwindSafe;
+
+        let base = fixture::build_minimal_ttf();
+
+        let make_cmap12 = |num_groups: u32, declared_len: u32, groups: &[(u32, u32, u32)]| -> Vec<u8> {
+            let mut sub = Vec::new();
+            sub.extend_from_slice(&12u16.to_be_bytes());
+            sub.extend_from_slice(&0u16.to_be_bytes());
+            sub.extend_from_slice(&declared_len.to_be_bytes());
+            sub.extend_from_slice(&0u32.to_be_bytes());
+            sub.extend_from_slice(&num_groups.to_be_bytes());
+            for &(s, e, g) in groups {
+                sub.extend_from_slice(&s.to_be_bytes());
+                sub.extend_from_slice(&e.to_be_bytes());
+                sub.extend_from_slice(&g.to_be_bytes());
+            }
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+            cmap.extend_from_slice(&1u16.to_be_bytes());
+            cmap.extend_from_slice(&0u16.to_be_bytes()); // Unicode platform
+            cmap.extend_from_slice(&4u16.to_be_bytes()); // encoding 4 (UCS-4)
+            cmap.extend_from_slice(&12u32.to_be_bytes());
+            cmap.extend_from_slice(&sub);
+            cmap
+        };
+
+        type Cmap12Case = (u32, u32, Vec<(u32, u32, u32)>);
+        let cases: Vec<Cmap12Case> = vec![
+            (0, 16, vec![]),
+            (1, 28, vec![(65, 65, 1)]),
+            (5, 76, vec![(65, 65, 1)]), // numGroups exceeds actual records
+            (u32::MAX, u32::MAX, vec![(65, 65, 1)]), // count overflow bait
+            (1, 16, vec![(65, 65, 1)]), // length smaller than groups
+            (1, 0, vec![(65, 65, 1)]),  // length = 0
+            (1, 28, vec![(100, 50, 2)]), // start > end reversed range
+            (2, 40, vec![(65, 70, 1), (60, 90, 2)]), // overlapping unsorted groups
+            (1, 28, vec![(0x10_FFFF, 0x10_FFFF, 2)]), // last valid scalar
+            (1, 28, vec![(0xD800, 0xDFFF, 2)]), // surrogate range in cmap
+            (1, 28, vec![(0xFFFF_FFFF, 0xFFFF_FFFF, 0xFFFF_FFFF)]), // max u32 code point
+            (1, 28, vec![(0xFFFF_FFFE, 0xFFFF_FFFF, u32::MAX)]), // glyphId overflow wrap
+            (1, 28, vec![(65, 65, 0x1_0000)]), // startGlyphID > u16::MAX
+            (1, 28, vec![(65, 65, 4)]), // glyphId >= maxp.numGlyphs (4)
+        ];
+
+        for (idx, (num_groups, len, groups)) in cases.iter().enumerate() {
+            let cmap = make_cmap12(*num_groups, *len, groups);
+            let ttf = rebuild_sfnt_with_replacements(&base, &[(*b"cmap", cmap)]);
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&ttf, 0, 16.0)));
+            assert!(res.is_ok(), "case {idx}: parse panicked");
+            let Ok(m) = res.unwrap() else { continue };
+            for cp in [0x40u32, 0x41, 0x46, 0x5A, 0xD800, 0x10_FFFF, 0x11_0000, 0xFFFF_FFFE, 0xFFFF_FFFF] {
+                let adv_res = std::panic::catch_unwind(AssertUnwindSafe(|| m.advance_of(cp)));
+                assert!(adv_res.is_ok(), "case {idx}: advance_of({cp:#X}) panicked");
+                let adv = adv_res.unwrap();
+                assert!(adv.is_finite() && adv >= 0.0, "case {idx}: bad advance {adv}");
+                // Format 12 lookup returning glyph 0 or out-of-maxp glyph must
+                // never panic in glyph_bbox; out-of-scalar/surrogates are NoGlyph.
+                let bbox_res = std::panic::catch_unwind(AssertUnwindSafe(|| m.glyph_bbox(cp)));
+                assert!(bbox_res.is_ok(), "case {idx}: glyph_bbox({cp:#X}) panicked");
+                if !(0xD800..=0xDFFF).contains(&cp) && cp <= 0x10_FFFF {
+                    if let Ok(bbox) = bbox_res.unwrap() {
+                        assert!(bbox.iter().all(|v| v.is_finite()));
+                    }
+                } else {
+                    assert_eq!(bbox_res.unwrap(), Err(GlyphBBoxCode::NoGlyph));
+                }
+            }
+            // Surrogates and > 0x10FFFF never kern even if cmap contains those codes.
+            assert_eq!(m.kern_of(0xD800, 65), 0.0);
+            assert_eq!(m.kern_of(0xFFFF_FFFF, 65), 0.0);
+            assert!(m.kern_of(65, 65).is_finite());
+        }
+
+        // Valid format 12 mapping to glyph 4 when maxp.numGlyphs = 4 (out of range
+        // for maxp): ttf-parser returns GlyphId(4); hmtx must clamp to last advance
+        // or return None -> 0.0, never panic.
+        let cmap = make_cmap12(1, 28, &[(0x20_000, 0x20_000, 4)]);
+        let ttf = rebuild_sfnt_with_replacements(&base, &[(*b"cmap", cmap)]);
+        if let Ok(m) = FaceMetrics::parse(&ttf, 0, 16.0) {
+            let adv = m.advance_of(0x20_000);
+            assert!(adv.is_finite() && adv >= 0.0);
+            assert!(m.glyph_bbox(0x20_000).is_err());
+        }
+    }
+
+    /// Wrap `body` as a single format subtable cmap with platform/encoding `(p, e)`.
+    fn single_cmap(p: u16, e: u16, sub: &[u8]) -> Vec<u8> {
+        let mut cmap = Vec::new();
+        cmap.extend_from_slice(&0u16.to_be_bytes());
+        cmap.extend_from_slice(&1u16.to_be_bytes());
+        cmap.extend_from_slice(&p.to_be_bytes());
+        cmap.extend_from_slice(&e.to_be_bytes());
+        cmap.extend_from_slice(&12u32.to_be_bytes());
+        cmap.extend_from_slice(sub);
+        cmap
+    }
+
+    /// Minimal OpenType CFF2 font with one non-empty glyph (`glyph 1`) whose
+    /// charstring is caller-supplied. No `glyf` table so `glyph_bbox` outlines via CFF2.
+    fn build_cff2_ttf_with_charstring(glyph1_cs: &[u8]) -> Vec<u8> {
+        // CFF2 header (5 bytes) + Top DICT.
+        // Top DICT: charStringsOffset (op 17) and variationStoreOffset (op 12 24).
+        // Use 5-byte `29` (i32 BE) operands so operand width never changes with offsets.
+        let top_dict_len = 5 + 1 + 5 + 1; // (29 cs_off) (17) (29 vs_off) (24)
+        let header_size = 5;
+        let global_subrs_offset = header_size + top_dict_len;
+        let global_subrs_len = 4; // count=0 INDEX: u32 0
+        let vs_offset = global_subrs_offset + global_subrs_len;
+        // ItemVariationStore (relative to vs_offset):
+        // format=1 (2), regionListOffset (4) -> 2+4+2+4 = 12, ivdCount=1 (2), dataOffset[0]=14 (4) -> 14? Let's compute:
+        // header part: format(2) + regionListOffset(4) + dataCount(2) + dataOffsets[0](4) = 12 bytes.
+        // dataOffsets[0] is relative to start of ItemVariationStore -> 14? Let's place regionList at 12, length 4 -> data subtable at 16.
+        // Wait: Stream::new_at(data, offset) in Table::parse skips length u16 BEFORE ItemVariationStore::parse!
+        // Look at cff2.rs: `s.skip::<u16>(); // length` then `ItemVariationStore::parse(s)`.
+        // So at vs_offset: length u16 (2 bytes), then ItemVariationStore starts at vs_offset + 2 (that's `s.data` inside parse!).
+        // Inside ItemVariationStore::parse, `data = s.tail()?` is from AFTER format field? Let's read parser.rs `tail()`:
+        // tail() returns &data[offset..] AFTER format u16? Let's verify tail() below — safer to put IVS data_offset pointing to vs_offset+2 + 12.
+        let ivs_len = 2 + 12 + 4 + 6; // length(2) + ivs header(12) + regionList(4) + dataSubtable(6)
+        let cs_offset = vs_offset + ivs_len;
+
+        // Top DICT bytes: [29, cs_off(4), 17, 29, vs_off(4), 12, 24]
+        let mut top_dict = Vec::new();
+        top_dict.push(29);
+        top_dict.extend_from_slice(&(cs_offset as i32).to_be_bytes());
+        top_dict.push(17);
+        top_dict.push(29);
+        top_dict.extend_from_slice(&(vs_offset as i32).to_be_bytes());
+        top_dict.push(24);
+        assert_eq!(top_dict.len(), top_dict_len);
+
+        let mut cff2 = Vec::new();
+        cff2.extend_from_slice(&[2, 0, header_size as u8]);
+        cff2.extend_from_slice(&(top_dict_len as u16).to_be_bytes());
+        cff2.extend_from_slice(&top_dict);
+        // Global Subrs INDEX (empty, u32 count = 0)
+        cff2.extend_from_slice(&0u32.to_be_bytes());
+        assert_eq!(cff2.len(), vs_offset);
+
+        // VariationStore block (prefixed with 2-byte length skipped by cff2.rs).
+        // Inside ItemVariationStore::parse, `data = s.tail()?` — let's check what `tail()` returns
+        // (offset 0 = start of ItemVariationStore, i.e. right after the skipped length).
+        // We'll point dataOffset[0] to 12 + 4 = 16 (after region list of axisCount=0, regionCount=0 -> 4 bytes).
+        cff2.extend_from_slice(&20u16.to_be_bytes()); // length (informational here)
+        cff2.extend_from_slice(&1u16.to_be_bytes()); // IVS format = 1
+        cff2.extend_from_slice(&12u32.to_be_bytes()); // regionListOffset = 12 (from start of IVS body)
+        cff2.extend_from_slice(&1u16.to_be_bytes()); // dataCount = 1
+        cff2.extend_from_slice(&16u32.to_be_bytes()); // dataOffsets[0] = 16
+        // regionList at body+12: axisCount = 0, regionCount = 0
+        cff2.extend_from_slice(&0u16.to_be_bytes());
+        cff2.extend_from_slice(&0u16.to_be_bytes());
+        // data subtable at body+16: itemCount=0, shortDeltaCount=0, regionIndexCount=0
+        cff2.extend_from_slice(&0u16.to_be_bytes());
+        cff2.extend_from_slice(&0u16.to_be_bytes());
+        cff2.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(cff2.len(), cs_offset);
+
+        // CharStrings INDEX (u32 count = 2, offsetSize = 1):
+        // 2 entries + end offset -> 3 offsets: [1, 1, 1 + glyph1_cs.len()] (1-based offsets)
+        cff2.extend_from_slice(&2u32.to_be_bytes());
+        cff2.push(1); // offsetSize = 1
+        cff2.push(1); // obj 0 start = 0
+        cff2.push(1); // obj 1 start = obj 0 end = 0 (empty charstring for .notdef)
+        cff2.push((1 + glyph1_cs.len()) as u8); // obj 1 end
+        cff2.extend_from_slice(glyph1_cs);
+
+        // SFNT tables: head, hhea, hmtx, maxp, cmap (format 4 maps 'A' -> glyph 1), CFF2 (no glyf/loca!).
+        let base = fixture::build_minimal_ttf();
+        // Remove glyf and loca from table directory so outline_glyph falls through to CFF2.
+        let num_tables = u16::from_be_bytes([base[4], base[5]]) as usize;
+        let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = [base[rec], base[rec + 1], base[rec + 2], base[rec + 3]];
+            if tag == *b"glyf" || tag == *b"loca" {
+                continue;
+            }
+            let offset = u32::from_be_bytes([
+                base[rec + 8], base[rec + 9], base[rec + 10], base[rec + 11],
+            ]) as usize;
+            let length = u32::from_be_bytes([
+                base[rec + 12], base[rec + 13], base[rec + 14], base[rec + 15],
+            ]) as usize;
+            tables.push((tag, base[offset..offset + length].to_vec()));
+        }
+        tables.push((*b"CFF2", cff2));
+        // Build SFNT manually with `tables` (including CFF2, excluding glyf/loca):
+        tables.sort_by_key(|t| t.0);
+        let count = tables.len() as u16;
+        let entry_selector = (31u32 - u32::from(count).leading_zeros()) as u16;
+        let search_range = (1u16 << entry_selector) * 16;
+        let range_shift = count * 16 - search_range;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        out.extend_from_slice(&count.to_be_bytes());
+        out.extend_from_slice(&search_range.to_be_bytes());
+        out.extend_from_slice(&entry_selector.to_be_bytes());
+        out.extend_from_slice(&range_shift.to_be_bytes());
+        let mut offset = 12 + tables.len() * 16;
+        let mut blobs = Vec::new();
+        for (tag, data) in &tables {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&(offset as u32).to_be_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let mut padded = data.clone();
+            while padded.len() % 4 != 0 {
+                padded.push(0);
+            }
+            offset += padded.len();
+            blobs.extend_from_slice(&padded);
+        }
+        out.extend_from_slice(&blobs);
+        out
+    }
+
+    /// M944: u32 array counts in `ttcf` header and `cmap` format 10/12/13/14
+    /// subtables must never reach ttf-parser's `read_array32` `debug_assert!`
+    /// (`offset + count*SIZE <= u32::MAX`) or 32-bit `usize` wrap. Reject with a
+    /// controlled `ShaperError` (non-zero code) / `.notdef` advance — never panic.
+    #[test]
+    fn u32_count_overflow_buffers_never_panic() {
+        use std::panic::AssertUnwindSafe;
+
+        // 1) TTC (`ttcf`) header with hostile `numFonts` u32 values.
+        let ttf = fixture::build_minimal_ttf();
+        for num_fonts in [0x3FFF_FFFFu32, 0x4000_0000, 0x4000_0001, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+            let mut ttc = Vec::new();
+            ttc.extend_from_slice(b"ttcf");
+            ttc.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+            ttc.extend_from_slice(&num_fonts.to_be_bytes());
+            ttc.extend_from_slice(&0u32.to_be_bytes()); // tiny offsets array, way smaller than num_fonts*4
+            ttc.extend_from_slice(&ttf);
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&ttc, 0, 16.0)));
+            assert!(res.is_ok(), "TTC parse panicked for numFonts={num_fonts:#X}: {res:?}");
+            let parsed = res.unwrap();
+            assert!(parsed.is_err(), "TTC with numFonts={num_fonts:#X} and no offsets array must be rejected");
+        }
+
+        // 2) cmap format 12 and 13 `numGroups` u32 overflow bait.
+        for format in [12u16, 13] {
+            for count in [357_913_940u32, 357_913_941, 0x4000_0000, 0x8000_0000, u32::MAX] {
+                let mut sub = Vec::new();
+                sub.extend_from_slice(&format.to_be_bytes());
+                sub.extend_from_slice(&0u16.to_be_bytes());
+                sub.extend_from_slice(&u32::MAX.to_be_bytes()); // declared length
+                sub.extend_from_slice(&0u32.to_be_bytes()); // language
+                sub.extend_from_slice(&count.to_be_bytes());
+                sub.extend_from_slice(&[0u8; 48]); // a few dummy group bytes, nowhere near count*12
+                let cmap = single_cmap(3, 10, &sub);
+                let font = rebuild_sfnt_with_replacements(&ttf, &[(*b"cmap", cmap)]);
+                let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&font, 0, 16.0)));
+                assert!(
+                    res.is_ok(),
+                    "cmap format {format} parse panicked for numGroups={count}: {res:?}"
+                );
+                if let Ok(Ok(m)) = res {
+                    let adv = m.advance_of(65);
+                    assert!(adv.is_finite());
+                }
+            }
+        }
+
+        // 3) cmap format 10 `numChars` u32 overflow bait (`GlyphId` SIZE = 2).
+        for count in [u32::MAX / 2, 0x8000_0001, 0xFFFF_FFF0] {
+            let mut sub = Vec::new();
+            sub.extend_from_slice(&10u16.to_be_bytes());
+            sub.extend_from_slice(&0u16.to_be_bytes());
+            sub.extend_from_slice(&u32::MAX.to_be_bytes());
+            sub.extend_from_slice(&0u32.to_be_bytes());
+            sub.extend_from_slice(&65u32.to_be_bytes()); // firstCodePoint
+            sub.extend_from_slice(&count.to_be_bytes());
+            sub.extend_from_slice(&[0u8; 16]);
+            // Non-unicode platform 2 (Mac) encoding 0: parsed by `for subtable in cmap.subtables`!
+            let cmap = single_cmap(2, 0, &sub);
+            let font = rebuild_sfnt_with_replacements(&ttf, &[(*b"cmap", cmap)]);
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&font, 0, 16.0)));
+            assert!(res.is_ok(), "cmap format 10 parse panicked for count={count}: {res:?}");
+        }
+
+        // 4) cmap format 14 `numVarSelectorRecords` u32 overflow bait (SIZE = 11).
+        // Format 14 is explicitly iterated by `check_cmap_unicode_formats` AND by
+        // `Face::glyph_index` even though it is not a base mapping subtable!
+        for count in [390_451_572u32, 390_451_573, 0x4000_0000, u32::MAX] {
+            let mut sub = Vec::new();
+            sub.extend_from_slice(&14u16.to_be_bytes());
+            sub.extend_from_slice(&u32::MAX.to_be_bytes());
+            sub.extend_from_slice(&count.to_be_bytes());
+            sub.extend_from_slice(&[0u8; 22]);
+            // Combine with a valid format 4 base cmap so cmap format check would
+            // otherwise pass and `parse_face` returns Ok!
+            let mut sub4 = fixture::build_cmap_format4();
+            // build_cmap_format4() is a full cmap table (version + 2 records); extract its subtable at offset 20.
+            sub4.drain(..20);
+            let mut cmap = Vec::new();
+            cmap.extend_from_slice(&0u16.to_be_bytes());
+            cmap.extend_from_slice(&2u16.to_be_bytes());
+            cmap.extend_from_slice(&0u16.to_be_bytes()); // Unicode platform
+            cmap.extend_from_slice(&3u16.to_be_bytes());
+            cmap.extend_from_slice(&20u32.to_be_bytes());
+            cmap.extend_from_slice(&3u16.to_be_bytes()); // Unicode platform
+            cmap.extend_from_slice(&5u16.to_be_bytes()); // UVS encoding
+            let off14 = 20 + sub4.len();
+            cmap.extend_from_slice(&(off14 as u32).to_be_bytes());
+            cmap.extend_from_slice(&sub4);
+            cmap.extend_from_slice(&sub);
+            let font = rebuild_sfnt_with_replacements(&ttf, &[(*b"cmap", cmap)]);
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&font, 0, 16.0)));
+            assert!(
+                res.is_ok(),
+                "cmap format 14 parse panicked for count={count}: {res:?}"
+            );
+            if let Ok(Ok(m)) = res {
+                let adv_res = std::panic::catch_unwind(AssertUnwindSafe(|| m.advance_of(65)));
+                assert!(adv_res.is_ok(), "cmap format 14 advance_of panicked for count={count}");
+                assert!(adv_res.unwrap().is_finite());
+            }
+        }
+    }
+
+    /// M944: CFF2 charstring `blend` operator on an empty argument stack must
+    /// not underflow ttf-parser's `ArgumentsStack` (which panics via `debug_assert`
+    /// in debug and `self.data[self.len]` OOB index panic in release -> wasm trap).
+    /// `glyph_bbox` must return a controlled `GlyphBBoxCode` error (`NoOutline`),
+    /// never panic.
+    #[test]
+    fn cff2_hostile_charstrings_never_panic_in_glyph_bbox() {
+        use std::panic::AssertUnwindSafe;
+
+        // `[16]` = blend with empty stack; also test blend after stack already popped dry.
+        let charstrings: Vec<Vec<u8>> = vec![
+            vec![16],
+            vec![28, 0, 0, 10, 16, 16], // push 0, callsubr(empty local subrs -> err), blend, blend
+            vec![28, 0, 1, 15, 16],     // push 1, vsindex (no IVS regions -> err or ok), blend
+            vec![16, 16, 16, 16],
+        ];
+        for (idx, cs) in charstrings.iter().enumerate() {
+            let font = build_cff2_ttf_with_charstring(cs);
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&font, 0, 16.0)));
+            assert!(res.is_ok(), "case {idx}: CFF2 parse panicked: {res:?}");
+            let Ok(Ok(m)) = res else { continue };
+            // 'A' maps to glyph 1 in the base fixture cmap. Query its bbox repeatedly.
+            let bbox_res = std::panic::catch_unwind(AssertUnwindSafe(|| m.glyph_bbox(65)));
+            assert!(
+                bbox_res.is_ok(),
+                "case {idx}: glyph_bbox panicked on hostile CFF2 charstring {cs:?}: {bbox_res:?}"
+            );
+            assert_eq!(
+                bbox_res.unwrap(),
+                Err(GlyphBBoxCode::NoOutline),
+                "case {idx}: malformed charstring must report NoOutline"
+            );
+        }
+
+        // Also fuzz every single-byte charstring and every pair of op bytes in CFF2
+        // to make sure no other operator combination panics `glyph_bbox`.
+        for b0 in 0u16..=255 {
+            for b1 in [0u8, 1, 16, 28, 29, 255] {
+                let font = build_cff2_ttf_with_charstring(&[b0 as u8, b1]);
+                if let Ok(m) = FaceMetrics::parse(&font, 0, 16.0) {
+                    let res = std::panic::catch_unwind(AssertUnwindSafe(|| m.glyph_bbox(65)));
+                    assert!(
+                        res.is_ok(),
+                        "glyph_bbox panicked on CFF2 charstring [{b0}, {b1}]"
+                    );
+                }
+            }
+        }
+    }
+
+    fn build_gpos_with_single_lookup(lookup_type: u16, subtable: &[u8]) -> Vec<u8> {
+        let mut script_list = Vec::new();
+        script_list.extend_from_slice(&1u16.to_be_bytes());
+        script_list.extend_from_slice(b"dflt");
+        script_list.extend_from_slice(&8u16.to_be_bytes());
+        script_list.extend_from_slice(&4u16.to_be_bytes());
+        script_list.extend_from_slice(&0u16.to_be_bytes());
+        script_list.extend_from_slice(&0u16.to_be_bytes());
+        script_list.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        script_list.extend_from_slice(&1u16.to_be_bytes());
+        script_list.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut feature_list = Vec::new();
+        feature_list.extend_from_slice(&1u16.to_be_bytes());
+        feature_list.extend_from_slice(b"kern");
+        feature_list.extend_from_slice(&8u16.to_be_bytes());
+        feature_list.extend_from_slice(&0u16.to_be_bytes());
+        feature_list.extend_from_slice(&1u16.to_be_bytes());
+        feature_list.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut lookup = Vec::new();
+        lookup.extend_from_slice(&lookup_type.to_be_bytes());
+        lookup.extend_from_slice(&0u16.to_be_bytes());
+        lookup.extend_from_slice(&1u16.to_be_bytes());
+        lookup.extend_from_slice(&8u16.to_be_bytes());
+        lookup.extend_from_slice(subtable);
+
+        let mut lookup_list = Vec::new();
+        lookup_list.extend_from_slice(&1u16.to_be_bytes());
+        lookup_list.extend_from_slice(&4u16.to_be_bytes());
+        lookup_list.extend_from_slice(&lookup);
+
+        let mut gpos = Vec::new();
+        gpos.extend_from_slice(&1u16.to_be_bytes());
+        gpos.extend_from_slice(&0u16.to_be_bytes());
+        gpos.extend_from_slice(&10u16.to_be_bytes());
+        gpos.extend_from_slice(&30u16.to_be_bytes());
+        gpos.extend_from_slice(&44u16.to_be_bytes());
+        gpos.extend_from_slice(&script_list);
+        gpos.extend_from_slice(&feature_list);
+        gpos.extend_from_slice(&lookup_list);
+        gpos
+    }
+
+    /// M944: hostile GPOS structures reachable from `kern_of` must never panic.
+    #[test]
+    fn hostile_gpos_lookups_never_panic() {
+        use std::panic::AssertUnwindSafe;
+
+        let base = fixture::build_minimal_ttf_with_options(1000, true, false);
+
+        // 1) Lookup type 4 (MarkToBase) inside `kern` feature with giant BaseArray AnchorMatrix.
+        let mut mark_base = Vec::new();
+        mark_base.extend_from_slice(&1u16.to_be_bytes()); // format 1
+        mark_base.extend_from_slice(&20u16.to_be_bytes()); // markCoverageOffset
+        mark_base.extend_from_slice(&24u16.to_be_bytes()); // baseCoverageOffset
+        mark_base.extend_from_slice(&0xFFFFu16.to_be_bytes()); // classCount = 65535
+        mark_base.extend_from_slice(&28u16.to_be_bytes()); // markArrayOffset
+        mark_base.extend_from_slice(&30u16.to_be_bytes()); // baseArrayOffset
+        mark_base.truncate(30);
+        mark_base.extend_from_slice(&0xFFFFu16.to_be_bytes()); // baseCount = 65535
+        mark_base.extend_from_slice(&0xFFFFu16.to_be_bytes()); // baseRecord[0]
+        let gpos = build_gpos_with_single_lookup(4, &mark_base);
+        let font = rebuild_sfnt_with_replacements(&base, &[(*b"GPOS", gpos)]);
+        let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&font, 0, 16.0)));
+        assert!(res.is_ok(), "parse panicked on hostile MarkToBase GPOS: {res:?}");
+        if let Ok(Ok(m)) = res {
+            let k = std::panic::catch_unwind(AssertUnwindSafe(|| m.kern_of(65, 86)));
+            assert!(k.is_ok(), "kern_of panicked on hostile MarkToBase GPOS");
+            assert!(k.unwrap().is_finite());
+        }
+
+        // 2) PairPos Format 2 with huge class counts (`class1Count * class2Count * record_len` > u32::MAX).
+        let mut pair2 = Vec::new();
+        pair2.extend_from_slice(&2u16.to_be_bytes());
+        pair2.extend_from_slice(&18u16.to_be_bytes());
+        pair2.extend_from_slice(&0x0004u16.to_be_bytes());
+        pair2.extend_from_slice(&0x0004u16.to_be_bytes());
+        pair2.extend_from_slice(&20u16.to_be_bytes());
+        pair2.extend_from_slice(&26u16.to_be_bytes());
+        pair2.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        pair2.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        pair2.extend_from_slice(&[0xFF, 0xFF]);
+        pair2.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00]);
+        let gpos2 = build_gpos_with_single_lookup(2, &pair2);
+        let font2 = rebuild_sfnt_with_replacements(&base, &[(*b"GPOS", gpos2)]);
+        let res2 = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&font2, 0, 16.0)));
+        assert!(res2.is_ok(), "parse panicked on hostile PairPos2 GPOS: {res2:?}");
+        if let Ok(Ok(m)) = res2 {
+            let k = std::panic::catch_unwind(AssertUnwindSafe(|| m.kern_of(65, 86)));
+            assert!(k.is_ok(), "kern_of panicked on hostile PairPos2 GPOS");
+            assert!(k.unwrap().is_finite());
+        }
+
+        // 3) GPOS header with FeatureVariations offset and huge `count`.
+        let gpos3 = fixture::build_gpos_kern();
+        let mut shifted = Vec::new();
+        shifted.extend_from_slice(&1u16.to_be_bytes());
+        shifted.extend_from_slice(&1u16.to_be_bytes()); // minor = 1
+        shifted.extend_from_slice(&14u16.to_be_bytes()); // scriptListOffset
+        shifted.extend_from_slice(&34u16.to_be_bytes()); // featureListOffset
+        shifted.extend_from_slice(&48u16.to_be_bytes()); // lookupListOffset
+        shifted.extend_from_slice(&84u32.to_be_bytes()); // variationsOffset placeholder
+        shifted.extend_from_slice(&gpos3[10..]);
+        let new_var_off = (shifted.len()) as u32;
+        shifted[10..14].copy_from_slice(&new_var_off.to_be_bytes());
+        shifted.extend_from_slice(&1u16.to_be_bytes()); // FeatureVariations major = 1
+        shifted.extend_from_slice(&0u16.to_be_bytes()); // minor = 0
+        shifted.extend_from_slice(&u32::MAX.to_be_bytes()); // featureVariationRecordCount
+        shifted.extend_from_slice(&[0u8; 16]);
+        let font3 = rebuild_sfnt_with_replacements(&base, &[(*b"GPOS", shifted)]);
+        let res3 = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&font3, 0, 16.0)));
+        assert!(res3.is_ok(), "parse panicked on hostile FeatureVariations count: {res3:?}");
+        if let Ok(Ok(m)) = res3 {
+            assert!(m.kern_of(65, 86).is_finite());
+        }
+
+        // Normal GPOS still kerns via GPOS PairPos (-40 units -> -0.64px at 16px / 1000 upem).
+        let gpos_only = fixture::build_minimal_ttf_with_options(1000, false, true);
+        let m2 = FaceMetrics::parse(&gpos_only, 0, 16.0).unwrap();
+        assert!((m2.kern_of(65, 86) - (-40.0 * 16.0 / 1000.0)).abs() < 1e-4);
+    }
+
+    fn build_minimal_fvar() -> Vec<u8> {
+        let mut fvar = Vec::new();
+        fvar.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        fvar.extend_from_slice(&10u16.to_be_bytes()); // axesArrayOffset
+        fvar.extend_from_slice(&2u16.to_be_bytes()); // reserved
+        fvar.extend_from_slice(&1u16.to_be_bytes()); // axisCount = 1
+        fvar.extend_from_slice(b"wght");
+        fvar.extend_from_slice(&100u32.to_be_bytes());
+        fvar.extend_from_slice(&400u32.to_be_bytes());
+        fvar.extend_from_slice(&900u32.to_be_bytes());
+        fvar.extend_from_slice(&0u16.to_be_bytes());
+        fvar.extend_from_slice(&256u16.to_be_bytes());
+        assert_eq!(fvar.len(), 30);
+        fvar
+    }
+
+    fn build_hvar_with_ivs_body(ivs_body: &[u8]) -> Vec<u8> {
+        let mut hvar = Vec::new();
+        hvar.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        hvar.extend_from_slice(&12u32.to_be_bytes()); // itemVariationStoreOffset = 12
+        hvar.extend_from_slice(&0u32.to_be_bytes()); // advanceWidthMappingOffset = 0
+        hvar.extend_from_slice(ivs_body);
+        hvar
+    }
+
+    #[test]
+    fn hostile_hvar_variation_store_never_panics() {
+        use std::panic::AssertUnwindSafe;
+
+        let base = fixture::build_minimal_ttf_with_options(1000, true, false);
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        {
+            let mut ivs = Vec::new();
+            ivs.extend_from_slice(&1u16.to_be_bytes());
+            ivs.extend_from_slice(&u32::MAX.to_be_bytes());
+            ivs.extend_from_slice(&0u16.to_be_bytes());
+            ivs.extend_from_slice(&[0u8; 64]);
+            cases.push(build_hvar_with_ivs_body(&ivs));
+        }
+        for (wdc, ric) in [(0x4000u16, 0x8000u16), (0x7FFFu16, 0xFFFFu16), (0x7FFFu16, 0x7FFFu16)] {
+            let mut ivs = Vec::new();
+            ivs.extend_from_slice(&1u16.to_be_bytes());
+            ivs.extend_from_slice(&12u32.to_be_bytes());
+            ivs.extend_from_slice(&1u16.to_be_bytes());
+            ivs.extend_from_slice(&16u32.to_be_bytes());
+            ivs.extend_from_slice(&[0u8; 4]);
+            ivs.extend_from_slice(&10u16.to_be_bytes());
+            ivs.extend_from_slice(&(0x8000u16 | wdc).to_be_bytes());
+            ivs.extend_from_slice(&ric.to_be_bytes());
+            ivs.extend_from_slice(&vec![0u8; (usize::from(ric) * 2) + 4096]);
+            cases.push(build_hvar_with_ivs_body(&ivs));
+        }
+
+        for (i, hvar) in cases.iter().enumerate() {
+            let font = rebuild_sfnt_with_replacements(
+                &base,
+                &[(*b"fvar", build_minimal_fvar()), (*b"HVAR", hvar.clone())],
+            );
+            let res = std::panic::catch_unwind(AssertUnwindSafe(|| FaceMetrics::parse(&font, 0, 16.0)));
+            assert!(res.is_ok(), "case {i}: parse panicked: {res:?}");
+            let Ok(Ok(m)) = res else { continue };
+            for cp in [65u32, 86, 0x4E00, 0xD800] {
+                let adv = std::panic::catch_unwind(AssertUnwindSafe(|| m.advance_of(cp)));
+                assert!(adv.is_ok(), "case {i}: advance_of({cp}) panicked");
+                assert!(adv.unwrap().is_finite(), "case {i}: non-finite advance");
+            }
+        }
+    }
+
+    /// Positive CFF2 control + exact `blend` underflow block through `glyph_bbox`.
+    #[test]
+    fn cff2_valid_box_still_outlines_and_empty_blend_is_blocked() {
+        let mut rect = Vec::new();
+        rect.push(239);
+        rect.push(239);
+        rect.push(21); // moveto(100, 100)
+        rect.extend_from_slice(&[28, 0, 200, 28, 0, 0, 5]); // line_to(200, 0)
+        rect.extend_from_slice(&[28, 0, 0, 28, 0, 200, 5]); // line_to(0, 200)
+        rect.extend_from_slice(&[28, 0xFF, 0x38, 28, 0, 0, 5]); // line_to(-200, 0)
+
+        let font_ok = build_cff2_ttf_with_charstring(&rect);
+        let m_ok = FaceMetrics::parse(&font_ok, 0, 16.0).expect("CFF2 rectangle font must parse");
+        let bbox_ok = m_ok.glyph_bbox(65).expect("valid CFF2 rectangle must have bbox");
+        assert_eq!(bbox_ok, [100.0, 100.0, 300.0, 300.0], "valid CFF2 rectangle bbox");
+
+        let mut vb = vec![139u8, 16]; // push 0; blend (n=0 -> valid non-empty entry, leaves empty stack)
+        vb.extend_from_slice(&rect);
+        let font_vb = build_cff2_ttf_with_charstring(&vb);
+        let m_vb = FaceMetrics::parse(&font_vb, 0, 16.0).expect("valid blend CFF2 font must parse");
+        assert_eq!(
+            m_vb.glyph_bbox(65).expect("valid blend + rectangle must produce bbox"),
+            [100.0, 100.0, 300.0, 300.0],
+            "valid `blend` (with 1 item on stack) must still allow CFF2 outlining"
+        );
+
+        let mut hostile = vec![16u8]; // blend on empty stack
+        hostile.extend_from_slice(&rect);
+        let font_h = build_cff2_ttf_with_charstring(&hostile);
+        let m_h = FaceMetrics::parse(&font_h, 0, 16.0).expect("font with CFF2 blend charstring must parse metrics");
+        assert_eq!(m_h.glyph_bbox(65), Err(GlyphBBoxCode::NoOutline));
+        assert!(m_h.advance_of(65).is_finite());
+    }
+
+    #[test]
+    fn real_system_fonts_match_stock_ttf_parser() {
+        let candidates = [
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/calibri.ttf",
+            "C:/Windows/Fonts/consola.ttf",
+            "C:/Windows/Fonts/tahoma.ttf",
+            "C:/Windows/Fonts/segoeui.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ];
+        for path in candidates {
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            let Ok(stock) = Face::parse(&bytes, 0) else { continue };
+            let m = FaceMetrics::parse(&bytes, 0, 18.0).expect("real font must parse");
+            assert_eq!(m.units_per_em(), u32::from(stock.units_per_em()), "{path} upem");
+            let upem = f32::from(stock.units_per_em());
+            let mut sample: Vec<u32> = (32u32..0x300).collect();
+            sample.extend((0x4E00u32..0x4E40).collect::<Vec<_>>());
+            sample.extend([0x1F600u32, 0xD800, 0x10FFFF, 0xFFFF, 0x110000]);
+            for &cp in &sample {
+                let ours = m.advance_of(cp);
+                assert!(ours.is_finite(), "{path} non-finite advance U+{cp:X}");
+                let expected = match char::from_u32(cp) {
+                    Some(ch) => {
+                        let g = stock.glyph_index(ch).unwrap_or(ttf_parser::GlyphId(0));
+                        f32::from(stock.glyph_hor_advance(g).unwrap_or(0)) * 18.0 / upem
+                    }
+                    None => {
+                        f32::from(stock.glyph_hor_advance(ttf_parser::GlyphId(0)).unwrap_or(0)) * 18.0 / upem
+                    }
+                };
+                if crate::shaper::is_combining_mark_or_variation_selector(cp) {
+                    assert_eq!(ours, 0.0, "{path} combining mark U+{cp:X}");
+                } else {
+                    assert!(
+                        (ours - expected).abs() < 1e-3,
+                        "{path} advance mismatch U+{cp:X}: ours={ours} stock={expected}"
+                    );
+                }
+                assert!(m.kern_of(cp, 86).is_finite());
+            }
+        }
     }
 }

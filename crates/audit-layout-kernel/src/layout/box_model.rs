@@ -1,8 +1,49 @@
 // Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
 use super::*;
 
-use super::block::FloatBox;
+use super::block::{finite_or_zero, FloatBox};
 use super::cache::CacheLookup;
+
+/// 几何量上限（px）：CSS 布局坐标按 f32 存储，超过此界的值在显示/命中/裁剪
+/// 阶段都会溢出瓦片与帧缓冲范围；且 `∞/NaN` 会污染所有下游比较
+/// （`f32::clamp` 对 NaN 直接传播、`.max()/.min()` 对 NaN 丢弃另一侧）。
+/// 任何来自未受信样式（width/height/percentage/calc/fr）的长度/尺寸在进入
+/// 盒模型加减与除法前先过 [`sanitize_len`]：非有限→0，有限但超出 ±上限→截断。
+/// 正常文档的长度远小于此上限（视口至多几万 px），故合法布局逐位不变。
+pub(super) const MAX_LAYOUT_LEN: f32 = 1.0e7;
+
+/// 清洗一条未受信长度：NaN/±∞ → 0（按 CSS「非法长度按 auto/0」回退语义，
+/// 与 `resolved_px` 对无法解析 token 返回 0.0 一致）；超出 ±[`MAX_LAYOUT_LEN`]
+/// 的有限值截断到上限，避免后续 `value * ratio`、`value / per_width`、
+/// `a + b` 溢出为 ∞ 并污染整盒几何。
+#[inline]
+pub(super) fn sanitize_len(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-MAX_LAYOUT_LEN, MAX_LAYOUT_LEN)
+    } else {
+        0.0
+    }
+}
+
+/// 清洗一条「非负几何量」（内容宽/高、padding、border、行高基数等）：
+/// 在 [`sanitize_len`] 之上把负数下限收为 0（CSS 规定 width/height/
+/// padding/border-width 的负值非法，calc 结果为负同样按 0 计）。
+#[inline]
+pub(super) fn sanitize_nonnegative(value: f32) -> f32 {
+    sanitize_len(value).max(0.0)
+}
+
+/// 清洗一条 min/max 约束值：`Some(非有限)` 视作「无约束」（CSS 中
+/// `min-width: calc(1/0)` 这类非法值应按初始值 none/0 处理，而非 0 长度
+/// 或 ∞ 上限）；有限值过 [`sanitize_len`]。调用方用 `Option::and_then`。
+#[inline]
+pub(super) fn sanitize_constraint(value: f32) -> Option<f32> {
+    if value.is_finite() {
+        Some(value.clamp(-MAX_LAYOUT_LEN, MAX_LAYOUT_LEN))
+    } else {
+        None
+    }
+}
 
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
@@ -158,6 +199,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let call_border_x = border_x;
         let call_border_y = border_y;
+        // 调用方传入的边框原点同样可能被上游非有限长度污染（缓存键保持原始
+        // bits 不变，仅几何计算用清洗值）：NaN/∞ 原点会让整棵子树的
+        // content_x/content_y 与 abs_base 全变 NaN。
+        let border_x = finite_or_zero(border_x);
+        let border_y = finite_or_zero(border_y);
         let style_value = match early_style {
             Some(style) => style,
             None => self.style_of(index),
@@ -167,24 +213,50 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
         let border_box = style_value.is_border_box();
-        let chrome = padding.horizontal() + border.horizontal();
-        let chrome_v = padding.vertical() + border.vertical();
+        // 未受信长度收口：padding/border 来自 calc/百分比/calc 乘法链，可能为
+        // NaN/∞（如 `calc(1/0)`、`calc(1e38 * 10px)`，numparse 的慢路径走
+        // f32::from_str 会直接得到 ±∞）。负 padding/border 按 CSS 契约钳 0。
+        // margin 允许负值（CSS 契约），只清洗非有限不钳负——但 margin 是解构
+        // 字段直接被多处读取，在此就地清洗，避免牵动 Edges 结构。
+        let margin = Edges {
+            top: sanitize_len(margin.top),
+            right: sanitize_len(margin.right),
+            bottom: sanitize_len(margin.bottom),
+            left: sanitize_len(margin.left),
+        };
+        let padding = Edges {
+            top: sanitize_nonnegative(padding.top),
+            right: sanitize_nonnegative(padding.right),
+            bottom: sanitize_nonnegative(padding.bottom),
+            left: sanitize_nonnegative(padding.left),
+        };
+        let border = Edges {
+            top: sanitize_nonnegative(border.top),
+            right: sanitize_nonnegative(border.right),
+            bottom: sanitize_nonnegative(border.bottom),
+            left: sanitize_nonnegative(border.left),
+        };
+        let chrome = sanitize_nonnegative(padding.horizontal() + border.horizontal());
+        let chrome_v = sanitize_nonnegative(padding.vertical() + border.vertical());
 
         let is_cell = style_value.is_table_cell();
         let is_flex_container = if crate::layout::WASM_BODY2_FAST { style_value.is_flex_container() } else { self.is_flex_container(index) };
         let is_table_container = if crate::layout::WASM_BODY2_FAST { style_value.is_table_container() } else { self.is_table_container(index) };
         let is_grid_container = if crate::layout::WASM_BODY2_FAST { style_value.is_grid_container() } else { self.is_grid_container(index) };
-        let width_css = if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { style_value.length_key("width", containing_width, font_size) };
+        let containing_width = sanitize_nonnegative(containing_width);
+        let width_css = if crate::layout::WASM_BODY6_FAST { style_value.width_len(containing_width, font_size) } else { style_value.length_key("width", containing_width, font_size) }
+            .map(sanitize_len);
         let mut content_w = match forced {
-            Some((value, _)) => value,
+            Some((value, _)) => sanitize_nonnegative(value),
             None => match width_css {
                 // 表格格子的 width 也是边框盒（见 cell_outer_width）。
-                Some(value) if border_box || is_cell => value - chrome,
-                Some(value) => value,
-                None => containing_width - margin.horizontal() - chrome,
+                Some(value) if border_box || is_cell => (value - chrome).max(0.0),
+                Some(value) => value.max(0.0),
+                None => (containing_width - margin.horizontal() - chrome).max(0.0),
             },
         };
         if content_w < 0.0 { content_w = 0.0; }
+        content_w = sanitize_nonnegative(content_w);
         // min/max-width 也受 box-sizing 影响：border-box 时它包含 padding+border，
         // 直接当内容宽 clamp 会让 `min-width:131px; padding:0 24px` 的按钮宽出 50px。
         // M396：min/max 解析与 border-box 折算冷分支 extracted to CompiledStyle。
@@ -197,6 +269,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 shrink(style_value.length_key("maxWidth", containing_width, font_size)),
             )
         };
+        // min/max 约束同样来自未受信样式：非有限值视作无约束（而不是让
+        // clamp_to 把 content_w 拉成 ∞ 或 NaN），有限值截断到布局上限内。
+        let min_w = min_w.and_then(sanitize_constraint);
+        let max_w = max_w.and_then(sanitize_constraint);
         content_w = clamp_to(content_w, min_w, max_w);
         // 表格 auto 宽是 shrink-to-fit（列自然宽 + 间距），不是填满包含块。
         // M396：表格 auto 宽判断与计算移入冷 helper（241-node 场景无 table 容器）。
@@ -221,6 +297,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 直接当内容盒夹会让 `min-height:84px; padding:16px 18px; border:1px` 的卡片高 118
         // 而不是 84（打砖块/水果忍者的模式卡整体高 34px，并把整页往下推）。
         // M396：min/max 解析与百分比保护 extracted to CompiledStyle cold helper。
+        let containing_height = sanitize_len(containing_height);
         let (min_h_css, max_h_css) = if crate::layout::WASM_BODY2_FAST {
             style_value.min_max_height_len(containing_height, font_size, border_box, chrome_v)
         } else {
@@ -237,6 +314,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             };
             (min_h_css, max_h_css)
         };
+        // min/max-height 约束与宽同规（见上）：非有限视作无约束。
+        let min_h_css = min_h_css.and_then(sanitize_constraint);
+        let max_h_css = max_h_css.and_then(sanitize_constraint);
 
         // `margin-left/right: auto`：定宽/受限宽块级盒的水平居中（CSS 2.1 §10.3.3）。
         // 少了它，`max-width:540px; margin:0 auto` 的文字整体贴左。
@@ -280,8 +360,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 Some(_) if height_raw.contains('%') && containing_height <= 0.0 => None,
                 other => other,
             }
-        };
-        let forced_h = if ignore_height { None } else { match forced { Some((_, value)) => value, None => None } };
+        }.map(sanitize_len);
+        let forced_h = if ignore_height { None } else { match forced { Some((_, Some(value))) => Some(sanitize_nonnegative(value)), _ => None } };
         let mut content_h = match forced_h {
             Some(value) => value.max(0.0),
             None => match height_css {
@@ -290,6 +370,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None => 0.0,
             },
         };
+        content_h = sanitize_nonnegative(content_h);
 
         // 表单控件（button/input/select/textarea）的 width:auto 是 shrink-to-fit，不是填满容器：
         // Chrome 把控件当「按内容定宽」的盒子，一个按钮在块流里不会横跨父级。
@@ -312,6 +393,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // （CSS 2.1 §10.3.2 / §10.6.2）。canvas 的 width/height 属性就是它的固有尺寸。
         let mut replaced_h: Option<f32> = None;
         if let Some(intrinsic) = self.nodes.intrinsic(index) {
+            // intrinsic 尺寸来自节点固有尺寸（canvas 属性等），同样可能非有限；
+            // 在 helper 内做除法前先清洗，helper 的返回值在上面统一再清洗。
+            let intrinsic = [sanitize_nonnegative(intrinsic[0]), sanitize_nonnegative(intrinsic[1])];
             let (next_w, next_h) = self.replaced_intrinsic_size(
                 intrinsic, width_css, height_css, forced_h, content_w, border_box, chrome_v,
                 style_value, containing_width, font_size,
@@ -333,8 +417,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
 
         if let Some(value) = replaced_h {
-            content_h = value.max(0.0);
+            content_h = sanitize_nonnegative(value);
         }
+        content_w = sanitize_nonnegative(content_w);
 
         // 高度 auto 时 min-height 先定下内容高度：交叉轴对齐（align-items:center）、
         // stretch 的拉伸目标与绝对定位基准都按它算，否则子盒会对齐进 0 高的内容盒、贴顶。
@@ -442,8 +527,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             content_h = clamp_to(content_h, min_h_css, max_h_css);
         }
+        // used_h（flex/grid/table/block 子布局的回传高度）不归本文件管辖，
+        // 且 forced/replaced 高度路径绕过上面的 clamp_to：记录矩形前做最后
+        // 一道收口，非有限/溢出尺寸截断为有限值，合法值逐位不变。
+        content_w = sanitize_nonnegative(content_w);
+        content_h = sanitize_nonnegative(content_h);
 
-        let rect = [border_x, border_y, content_w + chrome, content_h + chrome_v];
+        let rect = [border_x, border_y, sanitize_nonnegative(content_w + chrome), sanitize_nonnegative(content_h + chrome_v)];
         self.record(index, rect, [content_x, content_y, content_w, content_h]);
 
         let abs_base = [
@@ -546,6 +636,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // （§9.5），这里再按整行宽居中会叠加两次。
         if self.is_stretched_item(index) { return border_x; }
         let free = (containing_width - margin_h - chrome - content_w).max(0.0);
+        // auto margin 居中的增量来自包含块宽：非有限包含宽按无自由空间处理，
+        // 否则 border_x 被拖成 ∞/NaN 污染整棵子树原点。
+        let free = if free.is_finite() { free } else { 0.0 };
         border_x + if auto_left && auto_right { free / 2.0 } else if auto_left { free } else { 0.0 }
     }
 
@@ -627,6 +720,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     ) -> f32 {
         let natural = self.table_natural_width(index, containing_width, font_size);
         let avail = (containing_width - margin_h - chrome).max(0.0);
+        // 表格自然宽/可用宽非有限时按 0 收（clamp_to 对 NaN 直接透传）。
+        let natural = if natural.is_finite() { natural } else { 0.0 };
+        let avail = if avail.is_finite() { avail } else { 0.0 };
         clamp_to(natural.min(avail).max(0.0), min_w, max_w)
     }
 
@@ -640,6 +736,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         content_w: f32,
     ) -> f32 {
         let fit = self.intrinsic_width(index, containing_width, font_size);
+        // 固有宽非有限（NaN 恒假会错误地落回 content_w 还算安全，但 ∞ 会让
+        // `fit < content_w` 为假、同样回退——真正危险的是 finite 溢出值把
+        // 后续居中/对齐算成 ∞）：先清洗再比较。
+        let fit = sanitize_nonnegative(fit);
         if fit > 0.0 && fit < content_w { fit } else { content_w }
     }
 
@@ -662,7 +762,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let [intrinsic_w, intrinsic_h] = intrinsic;
         let mut content_w = content_w;
         let mut replaced_h: Option<f32> = None;
-        let ratio = if intrinsic_w > 0.0 && intrinsic_h > 0.0 { intrinsic_h / intrinsic_w } else { 0.0 };
+        let ratio = if intrinsic_w > 0.0 && intrinsic_h > 0.0 {
+            // 两轴都已清洗为有限正数，但极小 intrinsic_w（如 1e-30）仍会让
+            // 比值溢出为 ∞；按 0 比例回退到固有高，避免污染 content_h。
+            let r = intrinsic_h / intrinsic_w;
+            if r.is_finite() { r } else { 0.0 }
+        } else { 0.0 };
         match (width_css, height_css) {
             (Some(_), None) => {
                 if forced_h.is_none() {
@@ -671,19 +776,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             (None, Some(value)) => {
                 let inner_h = if border_box { (value - chrome_v).max(0.0) } else { value };
-                let width = if ratio > 0.0 { inner_h / ratio } else { intrinsic_w };
-                content_w = clamp_to(
-                    width,
-                    style_value.length_key("minWidth", containing_width, font_size),
-                    style_value.length_key("maxWidth", containing_width, font_size),
-                );
+                let raw_w = if ratio > 0.0 { inner_h / ratio } else { intrinsic_w };
+                let width = if raw_w.is_finite() { raw_w } else { intrinsic_w };
+                let min_w = style_value.length_key("minWidth", containing_width, font_size).and_then(sanitize_constraint);
+                let max_w = style_value.length_key("maxWidth", containing_width, font_size).and_then(sanitize_constraint);
+                content_w = clamp_to(width, min_w, max_w);
             }
             (None, None) => {
-                content_w = clamp_to(
-                    intrinsic_w,
-                    style_value.length_key("minWidth", containing_width, font_size),
-                    style_value.length_key("maxWidth", containing_width, font_size),
-                );
+                let min_w = style_value.length_key("minWidth", containing_width, font_size).and_then(sanitize_constraint);
+                let max_w = style_value.length_key("maxWidth", containing_width, font_size).and_then(sanitize_constraint);
+                content_w = clamp_to(intrinsic_w, min_w, max_w);
                 replaced_h = Some(intrinsic_h);
             }
             _ => {}
@@ -726,19 +828,24 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         };
         let mut content_w = content_w;
         let mut replaced_h: Option<f32> = None;
+        // rw/rh 来自 `rw/rh` 文本解析：`1e-40/1` 之类极小正数会让 per_width
+        // 溢出为 ∞，进而 `content_w * ∞` 与 `content_h / ∞` 污染整盒；
+        // 非有限比例按「无有效比例」处理（同 aspect-ratio: auto 回退）。
         if rw > 0.0 && rh > 0.0 {
             let per_width = rh / rw;
-            let width_auto = width_css.is_none() && !forced_any;
-            // 高度是否是「确定的」：CSS 写了 height，或外面强制给了高度。
-            let height_definite = height_css.is_some() || forced_h.is_some();
-            if !height_definite {
-                replaced_h = Some(content_w * per_width);
-            } else if width_auto {
-                content_w = clamp_to(
-                    content_h / per_width,
-                    style_value.length_key("minWidth", containing_width, font_size),
-                    style_value.length_key("maxWidth", containing_width, font_size),
-                );
+            if per_width.is_finite() && per_width > 0.0 {
+                let width_auto = width_css.is_none() && !forced_any;
+                // 高度是否是「确定的」：CSS 写了 height，或外面强制给了高度。
+                let height_definite = height_css.is_some() || forced_h.is_some();
+                if !height_definite {
+                    replaced_h = Some(sanitize_nonnegative(content_w * per_width));
+                } else if width_auto {
+                    let raw_w = content_h / per_width;
+                    let raw_w = if raw_w.is_finite() { raw_w } else { 0.0 };
+                    let min_w = style_value.length_key("minWidth", containing_width, font_size).and_then(sanitize_constraint);
+                    let max_w = style_value.length_key("maxWidth", containing_width, font_size).and_then(sanitize_constraint);
+                    content_w = clamp_to(raw_w, min_w, max_w);
+                }
             }
         }
         (content_w, replaced_h)
@@ -803,15 +910,69 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.get(Field::WebkitLineClamp) } else { self.field(index, Field::WebkitLineClamp) };
         let mut content_h = content_h;
         if let Ok(limit) = crate::layout::numparse::parse_f32(line_clamp_raw) {
-            if limit > 0.0 {
+            if limit > 0.0 && limit.is_finite() {
                 let line_height = if crate::layout::WASM_BODY6_FAST {
                     self.line_height_of_for_style(index, style_value, font_size)
                 } else {
                     self.line_height_of(index, font_size)
                 };
-                content_h = content_h.min(limit * line_height);
+                // limit×line_height 可能溢出为 ∞（limit 极大 × 行高极大）：
+                // min(x, ∞) 虽等于 x，但 line_height 本身为 NaN 时 min 会丢弃
+                // 约束方，结果回退为 NaN——先清洗行高再作乘法。
+                let line_height = sanitize_nonnegative(line_height);
+                let cap = limit * line_height;
+                if cap.is_finite() {
+                    content_h = content_h.min(cap);
+                }
             }
         }
         content_h
+    }
+}
+
+#[cfg(test)]
+mod audit_inv_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_len_rejects_nonfinite_and_clamps_to_cap() {
+        assert_eq!(sanitize_len(f32::NAN), 0.0);
+        assert_eq!(sanitize_len(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_len(f32::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_len(1.0e30), MAX_LAYOUT_LEN);
+        assert_eq!(sanitize_len(-1.0e30), -MAX_LAYOUT_LEN);
+        assert_eq!(sanitize_len(12.25), 12.25);
+        assert_eq!(sanitize_len(-12.25), -12.25, "sanitize_len 保留有限负数（margin 合法负值）");
+    }
+
+    #[test]
+    fn sanitize_nonnegative_floors_negative_and_nonfinite_to_zero() {
+        assert_eq!(sanitize_nonnegative(-5.0), 0.0);
+        assert_eq!(sanitize_nonnegative(f32::NAN), 0.0);
+        assert_eq!(sanitize_nonnegative(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_nonnegative(3.0e30), MAX_LAYOUT_LEN);
+        assert_eq!(sanitize_nonnegative(7.5), 7.5);
+    }
+
+    #[test]
+    fn sanitize_constraint_drops_nonfinite_to_unconstrained() {
+        assert_eq!(sanitize_constraint(f32::INFINITY), None);
+        assert_eq!(sanitize_constraint(f32::NAN), None);
+        assert_eq!(sanitize_constraint(f32::NEG_INFINITY), None);
+        assert_eq!(sanitize_constraint(1.0e30), Some(MAX_LAYOUT_LEN));
+        assert_eq!(sanitize_constraint(-2.0), Some(-2.0));
+    }
+
+    #[test]
+    fn sanitize_helpersnever_produce_nonfinite() {
+        // 组合语义：清洗后的值再做乘除/加减仍须有限（引擎里 ratio/clamp 链的契约）。
+        // MAX_LAYOUT_LEN * 2 远在 f32 范围内，2.0 * MAX_LAYOUT_LEN 有限。
+        let big = sanitize_nonnegative(3.0e38);
+        assert!(big.is_finite() && big <= MAX_LAYOUT_LEN);
+        assert!((big * 2.0).is_finite());
+        assert!((sanitize_len(f32::INFINITY) * 1.0e30).is_finite(), "清洗后的 0 乘任何有限值仍有限");
+        let zero = sanitize_len(f32::NAN);
+        assert!((zero / 0.0).is_nan() || !(zero / 0.0).is_finite(), "0/0 仍 NaN——除法守卫必须在 ratio 处，本 helper 不承诺除数");
+        assert!(sanitize_nonnegative(-0.0) == 0.0);
     }
 }

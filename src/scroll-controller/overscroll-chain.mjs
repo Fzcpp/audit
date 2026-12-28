@@ -9,9 +9,14 @@
 // - chain:   chain remaining delta, but suppress the overscroll affordance (no bounce).
 // - contain: swallow the remaining delta (no chaining); the affordance may still show.
 // - none:    swallow the remaining delta and suppress the affordance.
-// A container already at (or with no room from) its boundary — including maxScroll === 0 from
-// overflow:visible or content smaller than the viewport — applies zero locally, so an `auto`/
-// `chain` container propagates the whole delta and a `contain`/`none` one swallows it whole.
+// A container already at (or with no room from) its boundary — including maxScroll === 0 on a
+// scrollable overflow axis — applies zero locally, so an `auto`/`chain` container propagates
+// the whole delta and a `contain`/`none` one swallows it whole. An axis with non-scrollable
+// overflow (`visible`/`clip`, CSS Overflow 3 §3.1) is not in the element's scroll chain on that
+// axis at all: it never consumes locally, shows no local overscroll, and ignores overscroll-
+// behavior so the full delta passes through to the next ancestor. Longhands
+// `overscrollBehaviorX`/`overscrollBehaviorY` win over the `overscrollBehavior` shorthand when
+// a duck model supplies both; an absent value defaults to initial `auto` (never inherited).
 
 export const OVERSCROLL_BEHAVIORS = Object.freeze(['auto', 'chain', 'contain', 'none']);
 
@@ -98,6 +103,10 @@ export function computeAxisOverscroll(current, maxScroll, delta, mode, label = '
   };
 }
 
+function isNonScrollableOverflow(value) {
+  return value === 'visible' || value === 'clip';
+}
+
 function readModelScroll(model, index) {
   if (!model || typeof model.setScroll !== 'function') {
     throw new TypeError(`distributeScrollDelta: models[${index}] must expose setScroll(left, top)`);
@@ -106,9 +115,45 @@ function readModelScroll(model, index) {
   const scrollTop = assertFiniteNumber(model.scrollTop, `models[${index}].scrollTop`);
   const maxScrollLeft = assertFiniteNumber(model.maxScrollLeft, `models[${index}].maxScrollLeft`);
   const maxScrollTop = assertFiniteNumber(model.maxScrollTop, `models[${index}].maxScrollTop`);
-  const modeX = normalizeOverscrollBehavior(model.overscrollBehaviorX, `models[${index}].overscrollBehaviorX`);
-  const modeY = normalizeOverscrollBehavior(model.overscrollBehaviorY, `models[${index}].overscrollBehaviorY`);
-  return { scrollLeft, scrollTop, maxScrollLeft, maxScrollTop, modeX, modeY };
+  let shorthand = null;
+  const shorthandAxis = (axis) => {
+    if (shorthand === null) {
+      shorthand = model.overscrollBehavior !== undefined
+        ? parseOverscrollBehavior(model.overscrollBehavior, `models[${index}].overscrollBehavior`)
+        : { x: 'auto', y: 'auto' };
+    }
+    return shorthand[axis];
+  };
+  const modeX = normalizeOverscrollBehavior(
+    model.overscrollBehaviorX !== undefined ? model.overscrollBehaviorX : shorthandAxis('x'),
+    `models[${index}].overscrollBehaviorX`,
+  );
+  const modeY = normalizeOverscrollBehavior(
+    model.overscrollBehaviorY !== undefined ? model.overscrollBehaviorY : shorthandAxis('y'),
+    `models[${index}].overscrollBehaviorY`,
+  );
+  const scrollableX = !isNonScrollableOverflow(model.overflowX);
+  const scrollableY = !isNonScrollableOverflow(model.overflowY);
+  return { scrollLeft, scrollTop, maxScrollLeft, maxScrollTop, modeX, modeY, scrollableX, scrollableY };
+}
+
+function settleAxis(current, maxScroll, mode, remaining, requested, actual, consumedAttempt) {
+  let applied = 0;
+  if (consumedAttempt && requested !== 0) {
+    const base = clamp(current, 0, Math.max(0, maxScroll));
+    const moved = actual - base;
+    if (moved !== 0 && Math.sign(moved) === Math.sign(requested)) {
+      applied = normZero(Math.sign(requested) * Math.min(Math.abs(moved), Math.abs(requested)));
+    }
+  }
+  const rest = normZero(remaining - applied);
+  const allowsChain = overscrollAllowsChain(mode);
+  return {
+    applied,
+    propagated: allowsChain ? rest : 0,
+    swallowed: allowsChain ? 0 : rest,
+    bounce: rest !== 0 && overscrollShowsBounce(mode),
+  };
 }
 
 // Walk a scroll chain innermost-first applying (dx, dy): each container consumes what its
@@ -141,46 +186,37 @@ export function distributeScrollDelta(models, dx, dy) {
       if (remainingX === 0 && remainingY === 0) break;
       const model = models[i];
       const state = states[i];
-      const axisX = computeAxisOverscroll(state.scrollLeft, state.maxScrollLeft, remainingX, state.modeX, 'dx');
-      const axisY = computeAxisOverscroll(state.scrollTop, state.maxScrollTop, remainingY, state.modeY, 'dy');
-      const nextLeft = normZero(state.scrollLeft + axisX.applied);
-      const nextTop = normZero(state.scrollTop + axisY.applied);
+      const planX = state.scrollableX
+        ? computeAxisOverscroll(state.scrollLeft, state.maxScrollLeft, remainingX, state.modeX, 'dx')
+        : null;
+      const planY = state.scrollableY
+        ? computeAxisOverscroll(state.scrollTop, state.maxScrollTop, remainingY, state.modeY, 'dy')
+        : null;
+      // Write the computed in-bounds target on axes that actually consume (`applied !== 0`),
+      // not raw current + applied: for a stale offset above max (scrollTop 800, max 700, dy -50)
+      // the base clamps to 700 and target is 650, whereas `800 + (-50)` would land at 750 and
+      // then clamp to 700. An axis with `applied === 0` is never targeted by this delta.
+      const moveX = planX !== null && planX.applied !== 0;
+      const moveY = planY !== null && planY.applied !== 0;
+      const nextLeft = moveX ? planX.target : state.scrollLeft;
+      const nextTop = moveY ? planY.target : state.scrollTop;
       let actualLeft = state.scrollLeft;
       let actualTop = state.scrollTop;
-      if (axisX.applied !== 0 || axisY.applied !== 0) {
+      if (moveX || moveY) {
         written.push({ model, left: state.scrollLeft, top: state.scrollTop });
         model.setScroll(nextLeft, nextTop);
-        // Re-read: report what actually landed. A tighter clamp means part of `applied` never
-        // moved; that shortfall returns to the propagated remainder (same sign as the delta
-        // remainder) rather than being reported consumed.
+        // Re-read: report what actually landed. A tighter clamp means part of the target move
+        // never happened; that shortfall stays in the propagated/swallowed remainder (same
+        // sign as the incoming delta) rather than vanishing.
         actualLeft = assertFiniteNumber(model.scrollLeft, `models[${i}].scrollLeft`);
         actualTop = assertFiniteNumber(model.scrollTop, `models[${i}].scrollTop`);
-        if (actualLeft !== nextLeft || actualTop !== nextTop) {
-          const appliedX = normZero(actualLeft - clamp(state.scrollLeft, 0, Math.max(0, state.maxScrollLeft)));
-          const appliedY = normZero(actualTop - clamp(state.scrollTop, 0, Math.max(0, state.maxScrollTop)));
-          const restX = normZero(remainingX - appliedX);
-          const restY = normZero(remainingY - appliedY);
-          const allowsX = overscrollAllowsChain(state.modeX);
-          const allowsY = overscrollAllowsChain(state.modeY);
-          trail.push({
-            model,
-            containerId: model.containerId !== undefined ? model.containerId : null,
-            deltaX: appliedX,
-            deltaY: appliedY,
-            remainingDeltaX: allowsX ? restX : 0,
-            remainingDeltaY: allowsY ? restY : 0,
-            swallowedDeltaX: allowsX ? 0 : restX,
-            swallowedDeltaY: allowsY ? 0 : restY,
-            bounceX: restX !== 0 && overscrollShowsBounce(state.modeX),
-            bounceY: restY !== 0 && overscrollShowsBounce(state.modeY),
-            scrollLeft: actualLeft,
-            scrollTop: actualTop,
-          });
-          remainingX = allowsX ? restX : 0;
-          remainingY = allowsY ? restY : 0;
-          continue;
-        }
       }
+      const axisX = state.scrollableX
+        ? settleAxis(state.scrollLeft, state.maxScrollLeft, state.modeX, remainingX, moveX ? planX.applied : 0, actualLeft, moveX)
+        : { applied: 0, propagated: normZero(remainingX), swallowed: 0, bounce: false };
+      const axisY = state.scrollableY
+        ? settleAxis(state.scrollTop, state.maxScrollTop, state.modeY, remainingY, moveY ? planY.applied : 0, actualTop, moveY)
+        : { applied: 0, propagated: normZero(remainingY), swallowed: 0, bounce: false };
       trail.push({
         model,
         containerId: model.containerId !== undefined ? model.containerId : null,

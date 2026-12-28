@@ -41,6 +41,20 @@
  * `functions[]` positions would require re-snapshotting between stages;
  * that is deliberately deferred until M871 needs positional fidelity.
  *
+ * Identity fast path (M958): an item whose filter is provably identity (no
+ * shadows, blurPx <= 0, alpha === 1, every colour step exactly identity 3x3 +
+ * zero offset with tolerance 0, `supported` and not blocked/truncated, no
+ * backdrop flag and no independent `needsOffscreenPass` reason) skips ALL
+ * offscreen FBO allocation, snapshot copies, blur/shadow passes and group-layer
+ * snapshot composites. It draws the item quad once directly on the target with
+ * its original item opacity (`u_opacity = item.opacity`, `u_filterAlpha = 1`,
+ * `u_filterStepCount = 0`), marked `identity: true` / `result.identity: true`
+ * and counted in `result.identityCount`. Fail-closed `geo.skipped` items (e.g.
+ * `url(...)`, `chain>8`) are classified and skipped BEFORE the identity check
+ * and never take this path. In pre-draw `snapshot()` segments made up entirely
+ * of identity filters, no viewport snapshot FBO is acquired either
+ * (`snapshotFlushed: false`, `sourceTexture: null`, `identityFastPath: true`).
+ *
  * Fail-closed policies pinned alongside (M872 P2-2): an item whose
  * descriptor reports `supported: false` (including any `url()` function or
  * any other unsupported function name) is skipped with reason
@@ -97,8 +111,16 @@ import {
   normalizeTintColor,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
-import { buildFilterMatrix, buildFilterState, FILTER_MAX_OPS } from './filters.mjs';
+import {
+  buildFilterState,
+  FILTER_MAX_OPS,
+  isIdentityColorMatrix,
+  isIdentityFilterDescriptor,
+  isIdentityFilterPlan,
+} from './filters.mjs';
 import { normalizeGroupFilter, normalizeMatrix2D } from './group-layer.mjs';
+
+export { isIdentityFilterDescriptor, isIdentityFilterPlan };
 
 const LAYER_QUAD_KIND = 9;
 
@@ -202,6 +224,54 @@ function isArrayLike4(value) {
 
 function clamp01(value) {
   return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+function safeGetValue(obj, key) {
+  try {
+    return { ok: true, value: obj != null ? obj[key] : undefined };
+  } catch (err) {
+    return { ok: false, error: err };
+  }
+}
+
+function invalidItemFromGet(label, what, res, item) {
+  return fail(
+    ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+    `${label}: ${what} could not be read: ${res.error && res.error.message ? res.error.message : String(res.error)}`,
+    { item },
+    res.error,
+    RangeError,
+  );
+}
+
+function requireItemField(item, key, label) {
+  const res = safeGetValue(item, key);
+  if (!res.ok) throw invalidItemFromGet(label, `item field '${key}'`, res, item);
+  return res.value;
+}
+
+function collectionLengthOrThrow(collection, label) {
+  const lenRes = safeGetValue(collection, 'length');
+  if (!lenRes.ok) {
+    throw fail(
+      ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+      `${label}: drop-shadow collection could not be read: ${lenRes.error && lenRes.error.message ? lenRes.error.message : String(lenRes.error)}`,
+      { shadow: collection },
+      lenRes.error,
+      RangeError,
+    );
+  }
+  const lenNum = Number(lenRes.value);
+  if (!Number.isFinite(lenNum) || lenNum < 0) {
+    throw fail(
+      ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+      `${label}: drop-shadow collection length must be finite, got ${String(lenRes.value)}`,
+      { shadow: collection },
+      undefined,
+      RangeError,
+    );
+  }
+  return Math.floor(lenNum);
 }
 
 function isValidFboPool(pool) {
@@ -617,40 +687,81 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
 }
 
 export function isElementFilterItem(item) {
-  if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
-  // Bare `plan.filters` mirrors carry no role/kind — only the mirror marker
-  // fields M851 emits ({ nodeId, itemIndex, bounds/rect, filterAlpha, ... }).
-  if (item.role === undefined && item.kind === undefined
-    && Number.isInteger(item.itemIndex)
-    && (item.filterAlpha !== undefined || item.needsOffscreenPass !== undefined)
-    && (item.bounds !== undefined || item.rect !== undefined)) return true;
-  if (item.role === 'filter' || item.role === 'FILTER_FILTER') {
-    if (item.filterState && typeof item.filterState === 'object') return true;
-    const state = item.filter;
-    if (state && typeof state === 'object' && !Array.isArray(state)
-      && (Array.isArray(state.steps) || state.state !== undefined)) return true;
-    if (Array.isArray(item.steps)) return true;
-    if (item.itemIndex !== undefined && (item.filterAlpha !== undefined || item.needsOffscreenPass !== undefined)) return true;
-    return item.kind === LAYER_QUAD_KIND || item.kind === undefined || item.kind === null;
+  try {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
+    const role = safeGetValue(item, 'role');
+    if (!role.ok) return true;
+    const kind = safeGetValue(item, 'kind');
+    if (!kind.ok) return true;
+    // Bare `plan.filters` mirrors carry no role/kind — only the mirror marker
+    // fields M851 emits ({ nodeId, itemIndex, bounds/rect, filterAlpha, ... }).
+    if (role.value === undefined && kind.value === undefined) {
+      const itemIndex = safeGetValue(item, 'itemIndex');
+      const filterAlpha = safeGetValue(item, 'filterAlpha');
+      const needsOffscreen = safeGetValue(item, 'needsOffscreenPass');
+      const bounds = safeGetValue(item, 'bounds');
+      const rect = safeGetValue(item, 'rect');
+      if (!itemIndex.ok || !filterAlpha.ok || !needsOffscreen.ok || !bounds.ok || !rect.ok) return false;
+      if (Number.isInteger(itemIndex.value)
+        && (filterAlpha.value !== undefined || needsOffscreen.value !== undefined)
+        && (bounds.value !== undefined || rect.value !== undefined)) return true;
+    }
+    if (role.value === 'filter' || role.value === 'FILTER_FILTER') {
+      const filterState = safeGetValue(item, 'filterState');
+      if (filterState.ok && filterState.value && typeof filterState.value === 'object') return true;
+      if (!filterState.ok) return true;
+      const state = safeGetValue(item, 'filter');
+      if (!state.ok) return true;
+      if (state.value && typeof state.value === 'object' && !Array.isArray(state.value)) {
+        const stateSteps = safeGetValue(state.value, 'steps');
+        const stateState = safeGetValue(state.value, 'state');
+        if (stateSteps.ok && Array.isArray(stateSteps.value)) return true;
+        if (stateState.ok && stateState.value !== undefined) return true;
+      }
+      const steps = safeGetValue(item, 'steps');
+      if (steps.ok && Array.isArray(steps.value)) return true;
+      const itemIndex = safeGetValue(item, 'itemIndex');
+      const filterAlpha = safeGetValue(item, 'filterAlpha');
+      const needsOffscreen = safeGetValue(item, 'needsOffscreenPass');
+      if (itemIndex.ok && filterAlpha.ok && needsOffscreen.ok
+        && itemIndex.value !== undefined && (filterAlpha.value !== undefined || needsOffscreen.value !== undefined)) return true;
+      return kind.value === LAYER_QUAD_KIND || kind.value === undefined || kind.value === null;
+    }
+    if (kind.value !== undefined && kind.value !== null) {
+      return kind.value === 'filter' || kind.value === 'FILTER' || kind.value === 'element-filter';
+    }
+    return false;
+  } catch {
+    return false;
   }
-  if (item.kind !== undefined && item.kind !== null) {
-    return item.kind === 'filter' || item.kind === 'FILTER' || item.kind === 'element-filter';
-  }
-  return false;
 }
 
 function itemRawBounds(item) {
-  if (item.bounds !== undefined && item.bounds !== null) return item.bounds;
-  if (item.rect !== undefined && item.rect !== null) return item.rect;
-  if (item.x !== undefined || item.left !== undefined) {
-    return {
-      x: item.x !== undefined ? item.x : item.left,
-      y: item.y !== undefined ? item.y : item.top,
-      width: item.width !== undefined ? item.width : item.w,
-      height: item.height !== undefined ? item.height : item.h,
-    };
-  }
-  return undefined;
+  const boundsRes = safeGetValue(item, 'bounds');
+  if (!boundsRes.ok) throw invalidItemFromGet('item', "item field 'bounds'", boundsRes, item);
+  if (boundsRes.value !== undefined && boundsRes.value !== null) return boundsRes.value;
+  const rectRes = safeGetValue(item, 'rect');
+  if (!rectRes.ok) throw invalidItemFromGet('item', "item field 'rect'", rectRes, item);
+  if (rectRes.value !== undefined && rectRes.value !== null) return rectRes.value;
+  const read = (key) => {
+    const res = safeGetValue(item, key);
+    if (!res.ok) throw invalidItemFromGet('item', `item field '${key}'`, res, item);
+    return res.value;
+  };
+  const x = read('x');
+  const left = read('left');
+  const y = read('y');
+  const top = read('top');
+  const width = read('width');
+  const w = read('w');
+  const height = read('height');
+  const h = read('h');
+  return {
+    x: x !== undefined ? x : left,
+    y: y !== undefined ? y : top,
+    width: width !== undefined ? width : w,
+    height: height !== undefined ? height : h,
+  };
 }
 
 export function extractFilterSegmentItems(ctx, callOpts = {}) {
@@ -730,8 +841,14 @@ function extractItemList(input) {
       }
       return { list: input.filters, viewport: input.viewport };
     }
-    if (isElementFilterItem(input) && (input.bounds !== undefined || input.rect !== undefined)) {
-      return { list: [input], viewport: input.viewport };
+    if (isElementFilterItem(input)) {
+      const b = safeGetValue(input, 'bounds');
+      const r = safeGetValue(input, 'rect');
+      if ((b.ok && b.value !== undefined) || (r.ok && r.value !== undefined)) {
+        const vp = safeGetValue(input, 'viewport');
+        return { list: [input], viewport: vp.ok ? vp.value : undefined };
+      }
+      if (!b.ok || !r.ok) return { list: [input], viewport: undefined };
     }
   }
   throw fail(
@@ -828,10 +945,19 @@ function parseRadiiTarget(rawRadius, width, height, scale) {
 }
 
 function itemOpacityFilter(item, label) {
-  let raw = item.opacity;
+  const opacityRes = safeGetValue(item, 'opacity');
+  if (!opacityRes.ok) throw invalidItemFromGet(label, "item field 'opacity'", opacityRes, item);
+  let raw = opacityRes.value;
   if (raw === undefined || raw === null) {
-    if (item.color && (Array.isArray(item.color) || ArrayBuffer.isView(item.color)) && item.color.length >= 4 && item.color[3] !== undefined) {
-      raw = item.color[3];
+    const colorRes = safeGetValue(item, 'color');
+    if (!colorRes.ok) throw invalidItemFromGet(label, "item field 'color'", colorRes, item);
+    const color = colorRes.value;
+    if (color && (Array.isArray(color) || ArrayBuffer.isView(color))) {
+      const lenRes = safeGetValue(color, 'length');
+      const alphaRes = lenRes.ok && Number(lenRes.value) >= 4 ? safeGetValue(color, 3) : { ok: true, value: undefined };
+      if (!lenRes.ok) throw invalidItemFromGet(label, "item color field 'length'", lenRes, item);
+      if (!alphaRes.ok) throw invalidItemFromGet(label, "item color field '[3]'", alphaRes, item);
+      raw = alphaRes.value !== undefined ? alphaRes.value : 1;
     } else {
       raw = 1;
     }
@@ -999,13 +1125,29 @@ function parseShadowValue(value, label) {
     blur = lengths.length === 3 ? lengths[2] : 0;
     colorRaw = color;
   } else if (value && typeof value === 'object') {
-    dx = strictNum(value.offsetX !== undefined ? value.offsetX : (value.dx !== undefined ? value.dx : value.x));
-    dy = strictNum(value.offsetY !== undefined ? value.offsetY : (value.dy !== undefined ? value.dy : value.y));
-    blur = strictNum(value.blur !== undefined ? value.blur : (value.blurRadius !== undefined ? value.blurRadius : 0));
+    const readShadowField = (keys, fallback) => {
+      for (const key of keys) {
+        const res = safeGetValue(value, key);
+        if (!res.ok) {
+          throw fail(
+            ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+            `${label}: drop-shadow field '${key}' could not be read: ${res.error && res.error.message ? res.error.message : String(res.error)}`,
+            { shadow: value },
+            res.error,
+            RangeError,
+          );
+        }
+        if (res.value !== undefined) return res.value;
+      }
+      return fallback;
+    };
+    dx = strictNum(readShadowField(['offsetX', 'dx', 'x'], undefined));
+    dy = strictNum(readShadowField(['offsetY', 'dy', 'y'], undefined));
+    blur = strictNum(readShadowField(['blur', 'blurRadius'], 0));
     if (Number.isNaN(dx)) dx = 0;
     if (Number.isNaN(dy)) dy = 0;
     if (Number.isNaN(blur)) blur = 0;
-    colorRaw = value.color !== undefined ? value.color : value.shadowColor;
+    colorRaw = readShadowField(['color', 'shadowColor'], undefined);
   } else {
     throw fail(
       ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1025,6 +1167,21 @@ function parseShadowValue(value, label) {
     );
   }
   return { dx, dy, blur, color: normalizeShadowColor(colorRaw, label) };
+}
+
+function parseShadowValueForItem(value, label, item) {
+  try {
+    return parseShadowValue(value, label);
+  } catch (err) {
+    if (err && typeof err === 'object' && err.code === ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM) throw err;
+    throw fail(
+      ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+      `${label}: invalid drop-shadow: ${err && err.message ? err.message : String(err)}`,
+      { item },
+      err,
+      RangeError,
+    );
+  }
 }
 
 function transformRectAabb(rect, matrix) {
@@ -1052,82 +1209,273 @@ function finiteOrZero(value) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function hasDeclaredFilterSeats(item, label, seatCache = null) {
+  const entryFor = (key) => {
+    if (seatCache && seatCache.has(key)) return seatCache.get(key);
+    const res = requireItemField(item, key, label);
+    if (seatCache) seatCache.set(key, res);
+    return res;
+  };
+  const filterState = entryFor('filterState');
+  if (filterState && typeof filterState === 'object') return true;
+  const filter = entryFor('filter');
+  if (filter && typeof filter === 'object') return true;
+  if (Array.isArray(filter)) return true;
+  if (typeof filter === 'string') return true;
+  if (Array.isArray(entryFor('steps'))) return true;
+  return false;
+}
+
+function guardedIdentityFilterPlan(item, label) {
+  const probes = ['role', 'kind', 'itemIndex', 'filterState', 'filter', 'steps', 'functions', 'color', 'alpha', 'filterAlpha', 'blur', 'blurPx', 'extra', 'unsupported', 'supported', 'truncated', 'shadow', 'shadows', 'backdropBlur', 'backdropFilter', 'backdrop', 'needsBackdrop', 'needsOffscreenPass', 'textureRef', 'texture', 'uvRect', 'uv', 'matrix', 'clipRect', 'clip', 'radius'];
+  for (const key of probes) {
+    const res = safeGetValue(item, key);
+    if (!res.ok) throw invalidItemFromGet(label, `item field '${key}'`, res, item);
+  }
+  return isIdentityFilterPlan(item);
+}
+
 function resolveItemFilter(item, label) {
+  const seatCache = new Map();
+  const seatValue = (key) => {
+    if (seatCache.has(key)) return seatCache.get(key);
+    const value = requireItemField(item, key, label);
+    seatCache.set(key, value);
+    return value;
+  };
+  const filterStateSeat = seatValue('filterState');
+  const filterSeat = seatValue('filter');
+  const stepsSeat = seatValue('steps');
   let source = null;
-  if (item.filterState && typeof item.filterState === 'object') {
-    source = item.filterState;
-  } else if (item.filter && typeof item.filter === 'object' && !Array.isArray(item.filter)) {
-    source = item.filter.state && typeof item.filter.state === 'object' ? item.filter.state : item.filter;
-  } else if (Array.isArray(item.filter)) {
-    source = item.filter;
-  } else if (Array.isArray(item.steps)) {
+  if (filterStateSeat && typeof filterStateSeat === 'object') {
+    source = filterStateSeat;
+  } else if (filterSeat && typeof filterSeat === 'object' && !Array.isArray(filterSeat)) {
+    const nestedStateRes = safeGetValue(filterSeat, 'state');
+    if (!nestedStateRes.ok) throw invalidItemFromGet(label, "filter field 'state'", nestedStateRes, item);
+    source = nestedStateRes.value && typeof nestedStateRes.value === 'object' ? nestedStateRes.value : filterSeat;
+  } else if (Array.isArray(filterSeat)) {
+    source = filterSeat;
+  } else if (Array.isArray(stepsSeat)) {
     source = item;
-  } else if (typeof item.filter === 'string') {
-    source = item.filter;
+  } else if (typeof filterSeat === 'string') {
+    source = filterSeat;
   }
   let functions = [];
   let blurPxRaw = 0;
   let alphaRaw = 1;
   let unsupported = [];
   let supported = true;
+  const numericField = (owner, key) => {
+    const res = safeGetValue(owner, key);
+    if (!res.ok) throw invalidItemFromGet(label, `field '${key}'`, res, item);
+    return res.value;
+  };
+  const extraBlur = (owner) => {
+    const extra = safeGetValue(owner, 'extra');
+    if (!extra.ok) throw invalidItemFromGet(label, "field 'extra'", extra, item);
+    if (!extra.value) return undefined;
+    const first = safeGetValue(extra.value, 0);
+    if (!first.ok) throw invalidItemFromGet(label, "extra field '[0]'", first, item);
+    if (first.value === undefined || first.value === null) return undefined;
+    const n = Number(first.value);
+    return Number.isFinite(n) ? n : undefined;
+  };
+  const itemBlurPx = () => {
+    const blur = numericField(item, 'blur');
+    if (typeof blur === 'number' && Number.isFinite(blur)) return blur;
+    const blurPx = numericField(item, 'blurPx');
+    if (typeof blurPx === 'number' && Number.isFinite(blurPx)) return blurPx;
+    return extraBlur(item);
+  };
+  const itemFilterAlpha = () => {
+    const filterAlpha = numericField(item, 'filterAlpha');
+    if (typeof filterAlpha === 'number' && Number.isFinite(filterAlpha)) return filterAlpha;
+    const alpha = numericField(item, 'alpha');
+    if (typeof alpha === 'number' && Number.isFinite(alpha)) return alpha;
+    return undefined;
+  };
   if (source !== null) {
+    const sourceFunctions = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'functions') : { ok: true, value: undefined };
+    const sourceSteps = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'steps') : { ok: true, value: undefined };
     const state = (source && typeof source === 'object' && !Array.isArray(source)
-      && !Array.isArray(source.functions) && !Array.isArray(source.steps))
+      && !Array.isArray(sourceFunctions.value) && !Array.isArray(sourceSteps.value))
       ? buildFilterState(source)
       : source;
-    if (Array.isArray(state.functions)) functions = state.functions;
-    if (typeof state.blurPx === 'number' && Number.isFinite(state.blurPx)) blurPxRaw = state.blurPx;
-    else if (typeof state.blur === 'number' && Number.isFinite(state.blur)) blurPxRaw = state.blur;
-    else if (typeof item.blur === 'number' && Number.isFinite(item.blur)) blurPxRaw = item.blur;
-    else if (typeof item.blurPx === 'number' && Number.isFinite(item.blurPx)) blurPxRaw = item.blurPx;
-    else if (item.extra && item.extra[0] !== undefined && item.extra[0] !== null) {
-      const n = Number(item.extra[0]);
-      if (Number.isFinite(n)) blurPxRaw = n;
+    const stateFunctions = safeGetValue(state, 'functions');
+    if (!stateFunctions.ok) throw invalidItemFromGet(label, "state field 'functions'", stateFunctions, item);
+    if (Array.isArray(stateFunctions.value)) functions = stateFunctions.value;
+    const stateBlurPx = numericField(state, 'blurPx');
+    if (typeof stateBlurPx === 'number' && Number.isFinite(stateBlurPx)) blurPxRaw = stateBlurPx;
+    else if (typeof numericField(state, 'blur') === 'number' && Number.isFinite(numericField(state, 'blur'))) blurPxRaw = numericField(state, 'blur');
+    else {
+      const fallback = itemBlurPx();
+      if (fallback !== undefined) blurPxRaw = fallback;
     }
-    if (typeof state.alpha === 'number' && Number.isFinite(state.alpha)) alphaRaw = state.alpha;
-    else if (typeof state.filterAlpha === 'number' && Number.isFinite(state.filterAlpha)) alphaRaw = state.filterAlpha;
-    else if (typeof item.filterAlpha === 'number' && Number.isFinite(item.filterAlpha)) alphaRaw = item.filterAlpha;
-    else if (typeof item.alpha === 'number' && Number.isFinite(item.alpha)) alphaRaw = item.alpha;
-    if (Array.isArray(state.unsupported)) unsupported = state.unsupported.slice();
-    if (state.supported !== undefined) supported = state.supported !== false;
+    const stateAlpha = numericField(state, 'alpha');
+    if (typeof stateAlpha === 'number' && Number.isFinite(stateAlpha)) alphaRaw = stateAlpha;
+    else if (typeof numericField(state, 'filterAlpha') === 'number' && Number.isFinite(numericField(state, 'filterAlpha'))) alphaRaw = numericField(state, 'filterAlpha');
+    else {
+      const fallback = itemFilterAlpha();
+      if (fallback !== undefined) alphaRaw = fallback;
+    }
+    const stateUnsupported = safeGetValue(state, 'unsupported');
+    if (!stateUnsupported.ok) throw invalidItemFromGet(label, "state field 'unsupported'", stateUnsupported, item);
+    if (Array.isArray(stateUnsupported.value)) unsupported = stateUnsupported.value.slice();
+    const stateSupported = numericField(state, 'supported');
+    if (stateSupported !== undefined) supported = stateSupported !== false;
   } else {
-    if (typeof item.filterAlpha === 'number' && Number.isFinite(item.filterAlpha)) alphaRaw = item.filterAlpha;
-    else if (typeof item.alpha === 'number' && Number.isFinite(item.alpha)) alphaRaw = item.alpha;
-    if (typeof item.blur === 'number' && Number.isFinite(item.blur)) blurPxRaw = item.blur;
-    else if (typeof item.blurPx === 'number' && Number.isFinite(item.blurPx)) blurPxRaw = item.blurPx;
-    else if (item.extra && item.extra[0] !== undefined && item.extra[0] !== null) {
-      const n = Number(item.extra[0]);
-      if (Number.isFinite(n)) blurPxRaw = n;
-    }
+    const fa = itemFilterAlpha();
+    if (fa !== undefined) alphaRaw = fa;
+    const bl = itemBlurPx();
+    if (bl !== undefined) blurPxRaw = bl;
     // M872 P2-B: bare `plan.filters` mirrors self-declare support. Seed the
     // classification from the mirror fields so a mirror that declares itself
     // unsupported (e.g. mixed url()+brightness chains, or chain>8) is skipped
     // fail-closed by the shared blocked check below instead of blur-
     // compositing as identity.
-    if (Array.isArray(item.unsupported)) unsupported = item.unsupported.slice();
-    if (typeof item.supported === 'boolean') supported = item.supported;
-    else if (item.supported !== undefined) supported = item.supported !== false;
+    const itemUnsupported = safeGetValue(item, 'unsupported');
+    if (!itemUnsupported.ok) throw invalidItemFromGet(label, "item field 'unsupported'", itemUnsupported, item);
+    if (Array.isArray(itemUnsupported.value)) unsupported = itemUnsupported.value.slice();
+    const itemSupported = numericField(item, 'supported');
+    if (typeof itemSupported === 'boolean') supported = itemSupported;
+    else if (itemSupported !== undefined) supported = itemSupported !== false;
   }
   let blurPx = blurPxRaw > 0 ? blurPxRaw : 0;
   for (const fn of functions) {
-    if (fn && fn.name === 'blur' && typeof fn.value === 'number' && fn.value > 0 && blurPx <= 0) {
-      blurPx = fn.value;
+    if (!fn || typeof fn !== 'object') continue;
+    const nameRes = safeGetValue(fn, 'name');
+    if (!nameRes.ok) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: filter function field 'name' could not be read: ${nameRes.error && nameRes.error.message ? nameRes.error.message : String(nameRes.error)}`,
+        { item },
+        nameRes.error,
+        RangeError,
+      );
+    }
+    if (nameRes.value === 'blur' && blurPx <= 0) {
+      const valueRes = safeGetValue(fn, 'value');
+      if (valueRes.ok && typeof valueRes.value === 'number' && valueRes.value > 0) {
+        blurPx = valueRes.value;
+      }
     }
   }
   const shadows = [];
   for (const fn of functions) {
-    if (!fn || fn.name !== 'drop-shadow') continue;
-    shadows.push(parseShadowValue(fn.value, label));
+    if (!fn || typeof fn !== 'object') continue;
+    const nameRes = safeGetValue(fn, 'name');
+    if (!nameRes.ok) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: filter function field 'name' could not be read: ${nameRes.error && nameRes.error.message ? nameRes.error.message : String(nameRes.error)}`,
+        { item },
+        nameRes.error,
+        RangeError,
+      );
+    }
+    if (nameRes.value !== 'drop-shadow') continue;
+    const valueRes = safeGetValue(fn, 'value');
+    if (!valueRes.ok) {
+      throw fail(
+        ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+        `${label}: drop-shadow field 'value' could not be read: ${valueRes.error && valueRes.error.message ? valueRes.error.message : String(valueRes.error)}`,
+        { item },
+        valueRes.error,
+        RangeError,
+      );
+    }
+    shadows.push(parseShadowValueForItem(valueRes.value, label, item));
   }
-  if (Array.isArray(item.filter)) {
-    for (const entry of item.filter) {
+  if (Array.isArray(filterSeat)) {
+    const chain = filterSeat;
+    const chainLen = collectionLengthOrThrow(chain, label);
+    for (let i = 0; i < chainLen; i += 1) {
+      const entryRes = safeGetValue(chain, i);
+      if (!entryRes.ok) {
+        throw fail(
+          ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+          `${label}: filter chain entry ${i} could not be read: ${entryRes.error && entryRes.error.message ? entryRes.error.message : String(entryRes.error)}`,
+          { item },
+          entryRes.error,
+          RangeError,
+        );
+      }
+      const entry = entryRes.value;
       if (!entry || typeof entry !== 'object') continue;
-      const type = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : '';
+      const typeRes2 = safeGetValue(entry, 'type');
+      if (!typeRes2.ok) {
+        throw fail(
+          ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
+          `${label}: filter chain entry ${i} field 'type' could not be read: ${typeRes2.error && typeRes2.error.message ? typeRes2.error.message : String(typeRes2.error)}`,
+          { item },
+          typeRes2.error,
+          RangeError,
+        );
+      }
+      const type = typeof typeRes2.value === 'string' ? typeRes2.value.trim().toLowerCase() : '';
       if (type === 'drop-shadow' || type === 'drop_shadow' || type === 'dropshadow') {
-        shadows.push(parseShadowValue(entry, label));
+        shadows.push(parseShadowValueForItem(entry, label, item));
       }
     }
   }
+  // M958-r2 (P1): every declared filter seat must agree on fail-closed
+  // classification. The normalizer below refuses unsupported/truncated chains
+  // by throwing; that refusal is only converted into the structured per-item
+  // skip when the classification seeded from the declared state supports it.
+  // Seeding `unsupported`/`supported` from ALL seats (item.filterState, the
+  // item.filter object alias, a bare mirror's self-declaration, and a CSS
+  // string `filter` parsed via buildFilterState) closes the hole where a
+  // string-form `url(...)` item had no seeded evidence, ran the full
+  // offscreen path pre-M958, and became an identity pass-through post-M958.
+  // `blocked` is then guaranteed to fire for any classification refusal, and
+  // `identity` (checked after `blocked`) can never approve it.
+  const declaredSeats = [];
+  if (filterStateSeat && typeof filterStateSeat === 'object') declaredSeats.push(filterStateSeat);
+  if (filterSeat && typeof filterSeat === 'object' && !Array.isArray(filterSeat)) {
+    const nested = safeGetValue(filterSeat, 'state');
+    if (!nested.ok) throw invalidItemFromGet(label, "filter field 'state'", nested, item);
+    declaredSeats.push(nested.value && typeof nested.value === 'object' ? nested.value : filterSeat);
+  }
+  if (typeof filterSeat === 'string') {
+    try {
+      declaredSeats.push(buildFilterState(filterSeat));
+    } catch {
+      // A throwing parse of a declared string filter will surface through the
+      // normalizer below as a hard INVALID_ITEM; keep the structured seats.
+    }
+  }
+  let refusalBlocked = false;
+  for (const seat of declaredSeats) {
+    if (!seat || typeof seat !== 'object') continue;
+    const seatUnsupported = safeGetValue(seat, 'unsupported');
+    if (!seatUnsupported.ok) throw invalidItemFromGet(label, "seat field 'unsupported'", seatUnsupported, item);
+    if (Array.isArray(seatUnsupported.value)) {
+      for (const entry of seatUnsupported.value) {
+        if (!unsupported.includes(entry)) unsupported.push(entry);
+      }
+    }
+    const seatSupported = safeGetValue(seat, 'supported');
+    if (!seatSupported.ok) throw invalidItemFromGet(label, "seat field 'supported'", seatSupported, item);
+    if (seatSupported.value !== undefined && seatSupported.value === false) supported = false;
+    const seatTruncated = safeGetValue(seat, 'truncated');
+    if (!seatTruncated.ok) throw invalidItemFromGet(label, "seat field 'truncated'", seatTruncated, item);
+    if (seatTruncated.value === true && !unsupported.includes(`chain>${FILTER_MAX_OPS}`)) {
+      unsupported.push(`chain>${FILTER_MAX_OPS}`);
+    }
+  }
+  {
+    const itemUnsupported = safeGetValue(item, 'unsupported');
+    if (!itemUnsupported.ok) throw invalidItemFromGet(label, "item field 'unsupported'", itemUnsupported, item);
+    if (Array.isArray(itemUnsupported.value)) {
+      for (const entry of itemUnsupported.value) {
+        if (!unsupported.includes(entry)) unsupported.push(entry);
+      }
+    }
+    const itemSupported = safeGetValue(item, 'supported');
+    if (!itemSupported.ok) throw invalidItemFromGet(label, "item field 'supported'", itemSupported, item);
+    if (itemSupported.value !== undefined && itemSupported.value === false) supported = false;
+  }
+
   let groupFilter = null;
   let normalizeError = null;
   try {
@@ -1139,13 +1487,15 @@ function resolveItemFilter(item, label) {
     // P2-A: when the group-layer normalizer refused an unsupported/truncated
     // chain, convert the refusal into the pass's structured per-item skip
     // instead of a hard INVALID_ITEM failure. The blocked classification
-    // below (seeded from state/mirror `supported`/`unsupported`) already
-    // distinguishes url/unknown vs chain-too-long and the drop-shadow-only
-    // exception, so only genuinely malformed/hostile descriptors throw.
+    // below (seeded from every declared seat above) distinguishes
+    // url/unknown vs chain-too-long and the drop-shadow-only exception, so
+    // only genuinely malformed/hostile descriptors throw — and a refusal
+    // with NO blocking classification is malformed, never a pass-through.
     const message = normalizeError && normalizeError.message ? normalizeError.message : String(normalizeError);
-    const isClassificationRefusal = /unsupported filter function/.test(message)
-      || /chain exceeds the 8-step/.test(message)
+    const isUnsupportedRefusal = /unsupported filter function/.test(message);
+    const isChainRefusal = /chain exceeds the 8-step/.test(message)
       || /exceed the group shader bound/.test(message);
+    const isClassificationRefusal = isUnsupportedRefusal || isChainRefusal;
     if (!isClassificationRefusal) {
       throw fail(
         ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1155,10 +1505,30 @@ function resolveItemFilter(item, label) {
         normalizeError && normalizeError.name === 'TypeError' ? TypeError : RangeError,
       );
     }
+    const onlyDropShadowUnsupportedSeeded = unsupported.length > 0
+      && unsupported.every((entry) => entry === 'drop-shadow');
+    const hasBlockingSeeded = unsupported.some((entry) => entry !== 'drop-shadow')
+      || unsupported.includes(`chain>${FILTER_MAX_OPS}`)
+      || (supported === false && !onlyDropShadowUnsupportedSeeded);
+    if (isUnsupportedRefusal && !hasBlockingSeeded) {
+      // The normalizer refused a chain no declared seat classifies as
+      // blocking (e.g. a string filter beside structured seats that declare
+      // nothing): fail closed as a structured skip, never as pass-through.
+      // Seeded seats above already include the parsed string state, so this
+      // is the belt-and-suspenders branch; marking blocked here guarantees
+      // `geo.skipped` with 'unsupported-filter' before any identity check.
+      refusalBlocked = true;
+      if (supported !== false) supported = false;
+      if (!unsupported.includes('url')) unsupported.push('url');
+    }
+    if (isChainRefusal) {
+      refusalBlocked = true;
+      if (!unsupported.includes(`chain>${FILTER_MAX_OPS}`)) unsupported.push(`chain>${FILTER_MAX_OPS}`);
+    }
   }
   const alpha = groupFilter ? groupFilter.alpha : clamp01(alphaRaw);
   const effectiveBlurPx = groupFilter && groupFilter.blurPx > 0 ? groupFilter.blurPx : blurPx;
-  const hasColorSteps = Boolean(groupFilter && groupFilter.stepCount > 0);
+  const hasColorSteps = Boolean(groupFilter && groupFilter.stepCount > 0 && groupFilter.steps.some((s) => !isIdentityColorMatrix(s.matrix, s.offset)));
   const unsupportedFilter = unsupported.includes('url');
   // M872 P2-2: fail-closed classification. `supported` from filters.mjs is
   // false for `url()`, unknown functions AND for `drop-shadow` (which this
@@ -1177,7 +1547,34 @@ function resolveItemFilter(item, label) {
   const blocked = hasBlockingUnsupported
     || unsupportedFilter
     || (supported === false && !onlyDropShadowUnsupported)
-    || chainTooLong;
+    || chainTooLong
+    || refusalBlocked;
+  // M958: exact identity filter predicate — fail-closed `blocked` is checked
+  // FIRST so url()/unknown/chain>8 items never become identity pass-throughs.
+  // Item-level offscreen flags (backdropBlur/backdropFilter/needsOffscreenPass
+  // outside blur(0)) also disqualify identity.
+  const colorStepsIdentity = groupFilter === null || (
+    groupFilter.alpha === 1
+    && groupFilter.blurPx <= 0
+    && Array.isArray(groupFilter.steps)
+    && groupFilter.steps.every((step) => isIdentityColorMatrix(step.matrix, step.offset))
+  );
+  const identity = !blocked
+    && !chainTooLong
+    && shadows.length === 0
+    && !(effectiveBlurPx > 0)
+    && Number.isFinite(effectiveBlurPx)
+    && alpha === 1
+    && colorStepsIdentity
+    // M958-r2: `isIdentityFilterPlan` is the pure helper gate (string
+    // parsing, vacuity, item-form). For a bare mirror (no declared filter
+    // seats — `source === null`) the helper's item-form guard must not veto
+    // the pass's own degraded mirror path: mirrors carry no
+    // texture/uv/matrix/colour by contract, and the conjunction above plus
+    // the seeded `blocked` classification gate them. Any declared seat
+    // (filterState / filter object / filter string / steps array) is always
+    // gated by the helper.
+    && (source === null ? (() => { guardedIdentityFilterPlan(item, label); return true; })() : guardedIdentityFilterPlan(item, label));
   return {
     groupFilter,
     functions,
@@ -1185,6 +1582,7 @@ function resolveItemFilter(item, label) {
     blurPx: effectiveBlurPx,
     alpha,
     hasColorSteps,
+    identity: Boolean(identity),
     unsupportedFilter,
     supported: supported && !unsupportedFilter,
     unsupported,
@@ -1212,7 +1610,9 @@ function computeFilterRegion(item, context) {
       TypeError,
     );
   }
-  const label = `item${item.nodeId !== undefined ? `(nodeId=${String(item.nodeId)})` : ''}`;
+  const nodeIdRes = safeGetValue(item, 'nodeId');
+  if (!nodeIdRes.ok) throw invalidItemFromGet('item', "item field 'nodeId'", nodeIdRes, item);
+  const label = `item${nodeIdRes.value !== undefined ? `(nodeId=${String(nodeIdRes.value)})` : ''}`;
   const rawBounds = itemRawBounds(item);
   if (rawBounds === undefined) {
     throw fail(
@@ -1228,9 +1628,11 @@ function computeFilterRegion(item, context) {
   const filter = resolveItemFilter(item, label);
 
   let matrix = null;
-  if (item.matrix !== undefined && item.matrix !== null) {
+  const matrixRes = safeGetValue(item, 'matrix');
+  if (!matrixRes.ok) throw invalidItemFromGet(label, "item field 'matrix'", matrixRes, item);
+  if (matrixRes.value !== undefined && matrixRes.value !== null) {
     try {
-      matrix = normalizeMatrix2D(item.matrix);
+      matrix = normalizeMatrix2D(matrixRes.value);
     } catch (err) {
       throw fail(
         ELEMENT_FILTER_ERROR_CODES.INVALID_ITEM,
@@ -1262,12 +1664,20 @@ function computeFilterRegion(item, context) {
     const y1 = Math.max(extentCss[1] + extentCss[3], extentCss[1] + extentCss[3] + dy1);
     extentCss = [x0, y0, x1 - x0, y1 - y0];
   };
+  const blurReachCss = (blurValue) => {
+    const b = Number.isFinite(blurValue) && blurValue > 0 ? blurValue : 0;
+    if (b <= 0) return 2;
+    const sigma = b / 2;
+    const kernelRadius = Math.min(64, Math.ceil(sigma * 3));
+    const kawaseFootprint = Math.ceil(b * 1.5);
+    return Math.max(kernelRadius, kawaseFootprint) + 2;
+  };
   if (blurCss > 0) {
-    const reach = Math.ceil(blurCss * 1.5) + 2;
+    const reach = blurReachCss(blurCss);
     growBy(-reach, -reach, reach, reach);
   }
   for (const shadow of filter.shadows) {
-    const reach = Math.ceil(shadow.blur * 1.5) + 2;
+    const reach = blurReachCss(shadow.blur);
     const sx0 = contentCss[0] + shadow.dx - reach;
     const sy0 = contentCss[1] + shadow.dy - reach;
     const sx1 = contentCss[0] + contentCss[2] + shadow.dx + reach;
@@ -1291,7 +1701,11 @@ function computeFilterRegion(item, context) {
     Math.ceil(scaledContentRaw[1] + scaledContentRaw[3]) - Math.floor(scaledContentRaw[1]),
   ];
   let region = scaledExtent.slice();
-  let clipRectTarget = parseClipRect(item.clipRect !== undefined ? item.clipRect : item.clip, `${label}.clipRect`);
+  const clipRectRes = safeGetValue(item, 'clipRect');
+  if (!clipRectRes.ok) throw invalidItemFromGet(label, "item field 'clipRect'", clipRectRes, item);
+  const clipRes = clipRectRes.value !== undefined ? { ok: true, value: clipRectRes.value } : safeGetValue(item, 'clip');
+  if (!clipRes.ok) throw invalidItemFromGet(label, "item field 'clip'", clipRes, item);
+  let clipRectTarget = parseClipRect(clipRes.value, `${label}.clipRect`);
   const clipIntersected = Boolean(clipRectTarget);
   if (clipRectTarget) {
     clipRectTarget = rectScale(clipRectTarget, scale, scale);
@@ -1329,9 +1743,13 @@ function computeFilterRegion(item, context) {
   const skipped = Boolean(reason);
   const radiiRefW = skipped ? Math.max(0, scaledContent[2]) : Math.max(0, scaledContent[2]);
   const radiiRefH = skipped ? Math.max(0, scaledContent[3]) : Math.max(0, scaledContent[3]);
-  const rawRadius = item.radius !== undefined && item.radius !== null ? item.radius : 0;
+  const radiusRes = safeGetValue(item, 'radius');
+  if (!radiusRes.ok) throw invalidItemFromGet(label, "item field 'radius'", radiusRes, item);
+  const rawRadius = radiusRes.value !== undefined && radiusRes.value !== null ? radiusRes.value : 0;
   const radii = parseRadiiTarget(rawRadius, radiiRefW, radiiRefH, scale);
   const blurPx = blurCss * blurScale;
+
+  const identityFilter = !skipped && filter.identity === true;
 
   return {
     bounds: boundsCss,
@@ -1349,6 +1767,8 @@ function computeFilterRegion(item, context) {
     blur: blurPx,
     opacity,
     filterAlpha: filter.alpha,
+    identityFilter,
+    identity: identityFilter,
     matrix,
     groupFilter: filter.groupFilter,
     functions: filter.functions,
@@ -1358,8 +1778,8 @@ function computeFilterRegion(item, context) {
     unsupported: filter.unsupported,
     chainTooLong: filter.chainTooLong,
     blocked: filter.blocked,
-    algorithm: normalizeAlgorithm(item.algorithm !== undefined ? item.algorithm : algorithm),
-    levels: normalizeLevels(item.levels !== undefined ? item.levels : levels),
+    algorithm: normalizeAlgorithm((() => { const r = safeGetValue(item, 'algorithm'); if (!r.ok) throw invalidItemFromGet(label, "item field 'algorithm'", r, item); return r.value !== undefined ? r.value : algorithm; })()),
+    levels: normalizeLevels((() => { const r = safeGetValue(item, 'levels'); if (!r.ok) throw invalidItemFromGet(label, "item field 'levels'", r, item); return r.value !== undefined ? r.value : levels; })()),
     skipped,
     reason,
   };
@@ -1425,6 +1845,7 @@ export function computeElementFilterRegion(item, options = {}) {
     blurCss: geo.blurCss,
     opacity: geo.opacity,
     filterAlpha: geo.filterAlpha,
+    identityFilter: Boolean(geo.identityFilter && !geo.skipped),
     matrix: geo.matrix ? geo.matrix.slice() : null,
     algorithm: geo.algorithm,
     levels: geo.levels,
@@ -1459,6 +1880,87 @@ function makeUniformSetter(gl) {
     fv1(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniform1fv === 'function') gl.uniform1fv(l, v); },
     m3(program, name, v) { const l = loc(program, name); if (l !== null && l !== undefined && typeof gl.uniformMatrix3fv === 'function') gl.uniformMatrix3fv(l, false, v instanceof Float32Array ? v : new Float32Array(v)); },
   };
+}
+
+const IDENTITY_ITEM_VERTEX = `#version 300 es
+precision highp float;
+uniform mat3 u_matrix;
+uniform vec2 u_layerSize;
+uniform vec2 u_quadSizePx;
+uniform vec4 u_viewport;
+out vec2 v_uv;
+void main() {
+  vec2 q = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+  v_uv = q;
+  vec2 quadSize = (u_quadSizePx.x > 0.0 && u_quadSizePx.y > 0.0) ? u_quadSizePx : u_layerSize;
+  vec2 localPx = vec2(q.x, 1.0 - q.y) * quadSize;
+  vec2 page = (u_matrix * vec3(localPx, 1.0)).xy;
+  vec2 win = vec2(u_viewport.x + page.x, u_viewport.y + u_viewport.w - page.y);
+  vec2 ndc = ((win - u_viewport.xy) / u_viewport.zw) * 2.0 - 1.0;
+  gl_Position = vec4(ndc, 0.0, 1.0);
+}
+`;
+
+const IDENTITY_ITEM_FRAGMENT = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+uniform sampler2D u_texture;
+uniform int u_useTexture;
+uniform vec4 u_uvRect;
+uniform vec4 u_color;
+uniform float u_opacity;
+uniform float u_filterAlpha;
+uniform int u_filterStepCount;
+out vec4 outColor;
+void main() {
+  vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
+  vec4 src = u_useTexture == 1 ? texture(u_texture, uv) : u_color;
+  float a = clamp(src.a, 0.0, 1.0) * clamp(u_opacity, 0.0, 1.0);
+  outColor = vec4(clamp(src.rgb, 0.0, 1.0) * a, a);
+}
+`;
+
+const IDENTITY_PROGRAM_CACHE = new WeakMap();
+
+function getIdentityItemProgram(gl) {
+  if (!gl || typeof gl.createProgram !== 'function' || typeof gl.createShader !== 'function'
+    || typeof gl.shaderSource !== 'function' || typeof gl.attachShader !== 'function') {
+    return null;
+  }
+  if (IDENTITY_PROGRAM_CACHE.has(gl)) return IDENTITY_PROGRAM_CACHE.get(gl);
+  const compile = (type, source) => {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (typeof gl.getShaderParameter === 'function' && !gl.getShaderParameter(shader, enumOf(gl, 'COMPILE_STATUS'))) {
+      const log = typeof gl.getShaderInfoLog === 'function' ? gl.getShaderInfoLog(shader) : '';
+      callIf(gl, 'deleteShader', shader);
+      throw new Error(`createElementFilterPass: identity item shader compile failed: ${String(log || '')}`);
+    }
+    return shader;
+  };
+  const program = gl.createProgram();
+  let vs = null;
+  let fs = null;
+  try {
+    vs = compile(enumOf(gl, 'VERTEX_SHADER'), IDENTITY_ITEM_VERTEX);
+    fs = compile(enumOf(gl, 'FRAGMENT_SHADER'), IDENTITY_ITEM_FRAGMENT);
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (typeof gl.getProgramParameter === 'function' && !gl.getProgramParameter(program, enumOf(gl, 'LINK_STATUS'))) {
+      const log = typeof gl.getProgramInfoLog === 'function' ? gl.getProgramInfoLog(program) : '';
+      throw new Error(`createElementFilterPass: identity item program link failed: ${String(log || '')}`);
+    }
+  } catch (err) {
+    callIf(gl, 'deleteProgram', program);
+    throw err;
+  } finally {
+    if (vs) callIf(gl, 'deleteShader', vs);
+    if (fs) callIf(gl, 'deleteShader', fs);
+  }
+  IDENTITY_PROGRAM_CACHE.set(gl, program);
+  return program;
 }
 
 function windowUvClampFor(contentTarget, region) {
@@ -1621,12 +2123,22 @@ function resolveBlurExecutor(value, label) {
   );
 }
 
+function itemIdentityFields(item, itemIndex) {
+  const planRes = safeGetValue(item, 'itemIndex');
+  const nodeRes = safeGetValue(item, 'nodeId');
+  return {
+    planItemIndex: planRes.ok && planRes.value !== undefined ? planRes.value : itemIndex,
+    nodeId: nodeRes.ok && nodeRes.value !== undefined ? nodeRes.value : null,
+  };
+}
+
 function makeSkippedItemResult(item, itemIndex, order, geo) {
+  const ids = itemIdentityFields(item, itemIndex);
   return {
     order,
     itemIndex,
-    planItemIndex: item.itemIndex !== undefined ? item.itemIndex : itemIndex,
-    nodeId: item.nodeId !== undefined ? item.nodeId : null,
+    planItemIndex: ids.planItemIndex,
+    nodeId: ids.nodeId,
     bounds: geo.bounds.slice(),
     region: geo.region.slice(),
     rect: geo.region.slice(),
@@ -1643,6 +2155,8 @@ function makeSkippedItemResult(item, itemIndex, order, geo) {
     passCount: 0,
     drawCalls: 0,
     shadowsApplied: 0,
+    identity: false,
+    identityFilter: false,
     unsupportedFilter: geo.unsupportedFilter,
     supported: geo.supported,
     unsupported: geo.unsupported ? geo.unsupported.slice() : [],
@@ -1714,6 +2228,7 @@ export function createElementFilterPass(options = {}) {
   const stats = {
     runs: 0,
     applied: 0,
+    identityApplied: 0,
     skipped: 0,
     itemsSeen: 0,
     blurCalls: 0,
@@ -1799,6 +2314,7 @@ export function createElementFilterPass(options = {}) {
     const result = {
       ok: true,
       appliedCount: 0,
+      identityCount: 0,
       skippedCount: 0,
       itemCount: 0,
       count: 0,
@@ -1882,7 +2398,10 @@ export function createElementFilterPass(options = {}) {
           ? {
             ...item,
             clipRect: (() => {
-              const own = parseClipRect(item.clipRect !== undefined ? item.clipRect : item.clip, `item[${itemIndex}].clipRect`);
+              const ownRes = safeGetValue(item, 'clipRect');
+              if (!ownRes.ok) throw invalidItemFromGet(`item[${itemIndex}]`, "item field 'clipRect'", ownRes, item);
+              const clipRaw = ownRes.value !== undefined ? ownRes.value : (() => { const r = safeGetValue(item, 'clip'); if (!r.ok) throw invalidItemFromGet(`item[${itemIndex}]`, "item field 'clip'", r, item); return r.value; })();
+              const own = parseClipRect(clipRaw, `item[${itemIndex}].clipRect`);
               const mergedCss = own ? intersectRects(own, globalClip) : globalClip;
               return mergedCss.slice();
             })(),
@@ -1939,7 +2458,8 @@ export function createElementFilterPass(options = {}) {
           TypeError,
         );
       }
-      const pool = callPool || resolvePoolForCall(useDefaultExecutor);
+      const hasOffscreenItems = geos.some((geo) => !geo.skipped && !geo.identityFilter);
+      const pool = hasOffscreenItems ? (callPool || resolvePoolForCall(useDefaultExecutor)) : callPool || null;
 
       const targetFramebuffer = callOpts.targetFramebuffer !== undefined
         ? callOpts.targetFramebuffer
@@ -1949,7 +2469,10 @@ export function createElementFilterPass(options = {}) {
         : (input && typeof input === 'object' && input.sourceTexture !== undefined ? input.sourceTexture : undefined);
       result.liveCanvas = sourceTexture === undefined || sourceTexture === null;
       const earlyRelease = Boolean(callOpts.earlyRelease);
-      const programs = options.programs || createCompositePrograms(gl);
+      const programs = hasOffscreenItems ? (options.programs || createCompositePrograms(gl)) : (options.programs || null);
+      const drawItemHook = typeof callOpts.drawItem === 'function'
+        ? callOpts.drawItem
+        : (typeof options.drawItem === 'function' ? options.drawItem : null);
       const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
       const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
       const textureTarget = enumOf(gl, 'TEXTURE_2D');
@@ -1961,11 +2484,12 @@ export function createElementFilterPass(options = {}) {
         currentItemIndex = itemIndex;
         stats.itemsSeen += 1;
 
+        const ids = itemIdentityFields(item, itemIndex);
         const itemResult = {
           order,
           itemIndex,
-          planItemIndex: item.itemIndex !== undefined ? item.itemIndex : itemIndex,
-          nodeId: item.nodeId !== undefined ? item.nodeId : null,
+          planItemIndex: ids.planItemIndex,
+          nodeId: ids.nodeId,
           bounds: geo.bounds.slice(),
           region: geo.region.slice(),
           rect: geo.region.slice(),
@@ -1988,11 +2512,143 @@ export function createElementFilterPass(options = {}) {
           liveCanvas: sourceTexture === undefined || sourceTexture === null,
           snapshotFlushed: false,
           snapshotSource: sourceTexture !== undefined && sourceTexture !== null ? 'sourceTexture' : 'live-canvas',
+          identity: false,
+          identityFilter: false,
         };
 
         if (geo.skipped) {
           result.skippedCount += 1;
           stats.skipped += 1;
+          result.results.push(itemResult);
+          result.items.push(itemResult);
+          continue;
+        }
+
+        if (geo.identityFilter) {
+          // M958 identity fast path: zero FBO acquire, zero snapshot copy/blit,
+          // zero blur/shadow/offscreen composite passes. Draw the item itself
+          // once with its original item opacity (u_opacity = item.opacity,
+          // filterAlpha = 1, filterStepCount = 0). Never re-samples a captured
+          // sourceTexture over the target (which would double-blend pixels
+          // already painted there).
+          const content = geo.contentTarget;
+          const cw = Math.max(0, content[2]);
+          const ch = Math.max(0, content[3]);
+          const targetFb = targetFramebuffer !== undefined
+            ? targetFramebuffer
+            : safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING')) || null;
+          const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
+          const parentViewport = vpRaw && typeof vpRaw.length === 'number' && vpRaw.length >= 4
+            ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])]
+            : [0, 0, vpInfo.width || cw, vpInfo.height || ch];
+          const itemSaved = snapshotGLState(gl);
+          let itemDrawCalls = 0;
+          try {
+            callIf(gl, 'bindFramebuffer', enumOf(gl, 'DRAW_FRAMEBUFFER'), targetFb);
+            callIf(gl, 'viewport', parentViewport[0], parentViewport[1], parentViewport[2], parentViewport[3]);
+            if (drawItemHook) {
+              const hookRet = drawItemHook({
+                gl,
+                item,
+                itemIndex,
+                order,
+                nodeId: itemResult.nodeId,
+                bounds: geo.bounds.slice(),
+                rect: content.slice(),
+                region: content.slice(),
+                opacity: geo.opacity,
+                filterAlpha: 1,
+                identity: true,
+                viewport: parentViewport.slice(),
+                targetFramebuffer: targetFb,
+              });
+              itemDrawCalls = hookRet && Number.isFinite(hookRet.drawCalls) ? hookRet.drawCalls : 1;
+            } else {
+              const prog = getIdentityItemProgram(gl);
+              if (!prog) throw new Error('createElementFilterPass: identity item program is unavailable');
+              callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+              callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
+              callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
+              callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
+              callIf(gl, 'enable', enumOf(gl, 'BLEND'));
+              if (typeof gl.blendEquationSeparate === 'function') {
+                gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+              } else {
+                callIf(gl, 'blendEquation', enumOf(gl, 'FUNC_ADD'));
+              }
+              if (typeof gl.blendFuncSeparate === 'function') {
+                gl.blendFuncSeparate(enumOf(gl, 'ONE'), 0x0303, enumOf(gl, 'ONE'), 0x0303);
+              } else {
+                callIf(gl, 'blendFunc', enumOf(gl, 'ONE'), 0x0303);
+              }
+              callIf(gl, 'useProgram', prog);
+              if (typeof gl.bindVertexArray === 'function') {
+                const vao = resolveDefaultVao();
+                callIf(gl, 'bindVertexArray', vao || null);
+              }
+              callIf(gl, 'activeTexture', texture0);
+              callIf(gl, 'bindTexture', textureTarget, null);
+              const colorRes = safeGetValue(item, 'color');
+              if (!colorRes.ok) throw invalidItemFromGet(`item[${itemIndex}]`, "item field 'color'", colorRes, item);
+              const colorRaw = colorRes.value && (Array.isArray(colorRes.value) || ArrayBuffer.isView(colorRes.value)) ? colorRes.value : null;
+              const drawColor = colorRaw && colorRaw.length >= 4
+                ? [Number(colorRaw[0]), Number(colorRaw[1]), Number(colorRaw[2]), 1]
+                : [0, 0, 0, 0];
+              setU.i1(prog, 'u_useTexture', 0);
+              setU.i1(prog, 'u_texture', 0);
+              setU.f4(prog, 'u_uvRect', [0, 0, 1, 1]);
+              setU.f4(prog, 'u_color', drawColor);
+              setU.f1(prog, 'u_opacity', geo.opacity);
+              setU.f1(prog, 'u_filterAlpha', 1);
+              setU.i1(prog, 'u_filterStepCount', 0);
+              setU.f2(prog, 'u_layerSizePx', cw, ch);
+              setU.f2(prog, 'u_layerSize', cw, ch);
+              setU.f2(prog, 'u_quadSizePx', cw, ch);
+              setU.f2(prog, 'u_contentOffsetPx', 0, 0);
+              setU.f4(prog, 'u_viewport', parentViewport);
+              setU.f4(prog, 'u_radius', geo.radius);
+              setU.m3(prog, 'u_matrix', new Float32Array([1, 0, 0, 0, 1, 0, content[0], content[1], 1]));
+              callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
+              callIf(gl, 'bindTexture', textureTarget, null);
+              itemDrawCalls = 1;
+            }
+          } finally {
+            restoreGLState(gl, itemSaved);
+          }
+          itemResult.identity = true;
+          itemResult.identityFilter = true;
+          itemResult.snapshotSource = 'identity-direct';
+          itemResult.passCount = itemDrawCalls;
+          itemResult.drawCalls = itemDrawCalls;
+          itemResult.result = {
+            identity: true,
+            passCount: itemDrawCalls,
+            drawCalls: itemDrawCalls,
+            filterPassCount: 0,
+            offscreenDrawCalls: 0,
+            blurPx: 0,
+            region: geo.region.slice(),
+            contentRect: geo.content.slice(),
+            extent: geo.extent.slice(),
+            acquired: 0,
+            released: 0,
+            peakInUse: 0,
+            earlyRelease: false,
+            liveCanvas: sourceTexture === undefined || sourceTexture === null,
+            snapshotFlushed: false,
+            snapshotSource: 'identity-direct',
+            parentViewport: parentViewport.slice(),
+            targetFramebuffer: targetFb,
+          };
+          result.appliedCount += 1;
+          result.identityCount += 1;
+          result.passCount += itemDrawCalls;
+          result.drawCalls += itemDrawCalls;
+          if (itemResult.liveCanvas) result.liveCanvasItems += 1;
+          stats.applied += 1;
+          stats.identityApplied += 1;
+          stats.passCount += itemDrawCalls;
+          stats.drawCalls += itemDrawCalls;
           result.results.push(itemResult);
           result.items.push(itemResult);
           continue;
@@ -2223,16 +2879,19 @@ export function createElementFilterPass(options = {}) {
             }
             const dxPx = Math.round(shadow.dx * scales.scale);
             const dyPx = Math.round(shadow.dy * scales.scale);
+            const shadowViewportX = subViewport[0] + dxPx;
+            const shadowViewportY = subViewport[1] - dyPx;
             bindTarget();
+            callIf(gl, 'enable', enumOf(gl, 'BLEND'));
             callIf(gl, 'viewport',
-              subViewport[0] + dxPx, subViewport[1] + dyPx, rw, rh);
+              shadowViewportX, shadowViewportY, rw, rh);
             callIf(gl, 'useProgram', programs.shadow);
             callIf(gl, 'activeTexture', texture0);
             callIf(gl, 'bindTexture', textureTarget, shadowWorking.texture);
             setU.i1(programs.shadow, 'u_texture', 0);
             setU.f4(programs.shadow, 'u_uvRect', shadowWorking.uvRect);
             setU.f4(programs.shadow, 'u_shadowColor', shadow.color);
-            setU.f1(programs.shadow, 'u_shadowAlpha', geo.opacity * shadow.color[3]);
+            setU.f1(programs.shadow, 'u_shadowAlpha', clamp01(geo.opacity) * clamp01(geo.filterAlpha) * clamp01(shadow.color[3]));
             if (typeof gl.bindVertexArray === 'function') {
               const vao = resolveDefaultVao();
               callIf(gl, 'bindVertexArray', vao || null);
@@ -2295,6 +2954,7 @@ export function createElementFilterPass(options = {}) {
 
           const groupProgram = programs.groupLayer;
           bindTarget();
+          callIf(gl, 'enable', enumOf(gl, 'BLEND'));
           callIf(gl, 'useProgram', groupProgram);
           if (typeof gl.bindVertexArray === 'function') {
             const vao = resolveDefaultVao();
@@ -2450,7 +3110,6 @@ export function createElementFilterPass(options = {}) {
         TypeError,
       );
     }
-    const pool = resolvePoolForCall(true);
     const vpInput = callOpts.viewport !== undefined ? callOpts.viewport : ctx.viewport;
     const scales = resolveDprAndScales({ ...callOpts, viewport: vpInput }, factoryOptions);
     const vpInfo = resolveTargetViewport(gl, vpInput, scales.scale, 'snapshot');
@@ -2463,6 +3122,42 @@ export function createElementFilterPass(options = {}) {
         RangeError,
       );
     }
+    // M958: an all-identity filter segment needs no offscreen pre-draw snapshot
+    // at all — present() draws each item directly once with original alpha and
+    // never acquires an FBO or copies pixels.
+    const needsSnapshot = segmentItems.some((entry) => !isIdentityFilterPlan(entry));
+    if (!needsSnapshot) {
+      const presentIdentitySegment = (presentCtx, presentOpts = {}) => {
+        const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        const segItems = extractFilterSegmentItems(presentCtx, presentCallOpts) || segmentItems;
+        const fullPlan = presentCtx && typeof presentCtx === 'object' && presentCtx.plan !== undefined ? presentCtx.plan : presentCtx;
+        const mergedOpts = { ...presentCallOpts, earlyRelease: false };
+        delete mergedOpts.sourceTexture;
+        delete mergedOpts.sourceWidth;
+        delete mergedOpts.sourceHeight;
+        if (mergedOpts.viewport === undefined && presentCtx && presentCtx.viewport !== undefined) mergedOpts.viewport = presentCtx.viewport;
+        mergedOpts.filterItems = segItems;
+        const res = apply(fullPlan, mergedOpts);
+        return { ...res, segmentAppliedCount: res ? res.appliedCount || 0 : 0, snapshotTexture: null, identityFastPath: true };
+      };
+      return {
+        ok: true,
+        phase: 'pre-draw-snapshot',
+        segmentIndex: ctx.segmentIndex !== undefined ? ctx.segmentIndex : null,
+        backdropHover: ctx.backdropHover !== undefined ? ctx.backdropHover : null,
+        itemCount: segmentItems.length,
+        sourceTexture: null,
+        sourceWidth: 0,
+        sourceHeight: 0,
+        viewport: vpInfo.viewport.slice(),
+        snapshotFlushed: false,
+        liveCanvas: true,
+        identityFastPath: true,
+        present: presentIdentitySegment,
+        release: () => {},
+      };
+    }
+    const pool = resolvePoolForCall(true);
     const saved = snapshotGLState(gl);
     try {
       callIf(gl, 'flush');

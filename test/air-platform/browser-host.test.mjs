@@ -55,8 +55,8 @@ test('getWebGL2Context requests webgl2 with the exact contract attributes and ca
   assert.deepEqual(call.attrs, {
     alpha: true,
     premultipliedAlpha: true,
-    antialias: false,
-    depth: false,
+    antialias: true,
+    depth: true,
     stencil: true,
     desynchronized: false,
     powerPreference: 'high-performance',

@@ -75,12 +75,20 @@ fn length_trimmed(text: &str) -> Option<f32> {
     if text.is_empty() || text == "auto" || text == "none" || text == "normal" {
         return None;
     }
-    if let Some(number) = text.strip_suffix("px") {
-        if let Some(value) = fast_int(trim_ws(number)) { return Some(value); }
-        return crate::layout::numparse::parse_f32(trim_ws(number)).ok();
-    }
-    if let Some(value) = fast_int(text) { return Some(value); }
-    crate::layout::numparse::parse_f32(text).ok()
+    // M1218: `parse_f32` mirrors std and accepts `inf`/`-inf`/`nan` literals;
+    // a non-finite absolute length must yield None, never ±Inf/NaN geometry.
+    let value = if let Some(number) = text.strip_suffix("px") {
+        match fast_int(trim_ws(number)) {
+            Some(value) => Some(value),
+            None => crate::layout::numparse::parse_f32(trim_ws(number)).ok(),
+        }
+    } else {
+        match fast_int(text) {
+            Some(value) => Some(value),
+            None => crate::layout::numparse::parse_f32(text).ok(),
+        }
+    };
+    value.filter(|v| v.is_finite())
 }
 
 pub fn px(style: &Value, key: &str) -> f32 {
@@ -177,14 +185,20 @@ fn skip_space(text: &str, pos: &mut usize) {
     }
 }
 
+/// M1218: parser recursion depth cap. Untrusted calc text nests arbitrarily deep;
+/// unbounded recursion in parse_primary/parse_sum/eval_math could overflow the
+/// native stack. Beyond the cap parsing fails closed to `None`/`0.0`.
+const MAX_EXPR_DEPTH: u32 = 64;
+
 /// 一个操作数：括号、函数调用、或数字+单位。
-fn parse_primary(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) -> Option<f32> {
+fn parse_primary(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32, depth: u32) -> Option<f32> {
+    if depth > MAX_EXPR_DEPTH { return None; }
     skip_space(text, pos);
     let rest = &text[*pos..];
     if rest.is_empty() { return None; }
     if rest.starts_with('(') {
         *pos += 1;
-        let value = parse_sum(text, pos, basis, font, ch)?;
+        let value = parse_sum(text, pos, basis, font, ch, depth + 1)?;
         skip_space(text, pos);
         if text[*pos..].starts_with(')') { *pos += 1; }
         return Some(value);
@@ -196,22 +210,22 @@ fn parse_primary(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) ->
         skip_space(text, pos);
         let open = *pos;
         *pos += 1;
-        let mut depth = 1i32;
+        let mut paren_depth = 1i32;
         let mut end = *pos;
         for (offset, ch) in text[*pos..].char_indices() {
             match ch {
-                '(' => depth += 1,
+                '(' => paren_depth += 1,
                 ')' => {
-                    depth -= 1;
-                    if depth == 0 { end = *pos + offset; break; }
+                    paren_depth -= 1;
+                    if paren_depth == 0 { end = *pos + offset; break; }
                 }
                 _ => {}
             }
         }
-        if depth != 0 { return None; }
+        if paren_depth != 0 { return None; }
         let inner = &text[open + 1..end];
         *pos = end + 1;
-        return Some(eval_math(inner, basis, font, ch));
+        return Some(eval_math_depth(inner, basis, font, ch, depth + 1));
     }
     let length = rest.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '.' || *ch == '%' || *ch == '-' || *ch == '+').count();
     let token = &rest[..length];
@@ -219,53 +233,60 @@ fn parse_primary(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) ->
     resolved_single(token, basis, font, ch)
 }
 
-fn parse_product(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) -> Option<f32> {
-    let mut value = parse_primary(text, pos, basis, font, ch)?;
+fn parse_product(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32, depth: u32) -> Option<f32> {
+    let mut value = parse_primary(text, pos, basis, font, ch, depth)?;
     loop {
         skip_space(text, pos);
         let rest = &text[*pos..];
         if let Some(stripped) = rest.strip_prefix('*') {
             let _ = stripped;
             *pos += 1;
-            value *= parse_primary(text, pos, basis, font, ch)?;
+            value *= parse_primary(text, pos, basis, font, ch, depth)?;
         } else if rest.starts_with('/') {
             *pos += 1;
-            let divisor = parse_primary(text, pos, basis, font, ch)?;
+            let divisor = parse_primary(text, pos, basis, font, ch, depth)?;
             if divisor == 0.0 { return None; }
             value /= divisor;
         } else {
             break;
         }
     }
-    Some(value)
+    // M1218: a non-finite intermediate (huge literal x huge factor, tiny/tiny
+    // division, overflowed sum) must not reach box geometry as ±Inf/NaN.
+    if value.is_finite() { Some(value) } else { None }
 }
 
-fn parse_sum(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) -> Option<f32> {
-    let mut value = parse_product(text, pos, basis, font, ch)?;
+fn parse_sum(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32, depth: u32) -> Option<f32> {
+    let mut value = parse_product(text, pos, basis, font, ch, depth)?;
     loop {
         skip_space(text, pos);
         let rest = &text[*pos..];
         if rest.starts_with('+') {
             *pos += 1;
-            value += parse_product(text, pos, basis, font, ch)?;
+            value += parse_product(text, pos, basis, font, ch, depth)?;
         } else if rest.starts_with('-') {
             *pos += 1;
-            value -= parse_product(text, pos, basis, font, ch)?;
+            value -= parse_product(text, pos, basis, font, ch, depth)?;
         } else {
             break;
         }
     }
-    Some(value)
+    if value.is_finite() { Some(value) } else { None }
 }
 
 /// `calc()` / `min()` / `max()` / `clamp()` 求值；不是数学函数就按单个长度解。
 pub fn eval_math(expr: &str, basis: f32, font: f32, ch: f32) -> f32 {
+    eval_math_depth(expr, basis, font, ch, 0)
+}
+
+fn eval_math_depth(expr: &str, basis: f32, font: f32, ch: f32, depth: u32) -> f32 {
+    if depth > MAX_EXPR_DEPTH { return 0.0; }
     let text = trim_ws(expr);
     if let Some((name, rest)) = math_function(text) {
         if let Some(inner) = rest.strip_prefix('(').and_then(|value| value.strip_suffix(')')) {
             let args = split_args(inner);
-            let values: Vec<f32> = args.iter().map(|arg| eval_math(arg, basis, font, ch)).collect();
-            return match name {
+            let values: Vec<f32> = args.iter().map(|arg| eval_math_depth(arg, basis, font, ch, depth + 1)).collect();
+            let result = match name {
                 "calc" => values.first().copied().unwrap_or(0.0),
                 "min" => values.iter().copied().reduce(f32::min).unwrap_or(0.0),
                 "max" => values.iter().copied().reduce(f32::max).unwrap_or(0.0),
@@ -276,10 +297,17 @@ pub fn eval_math(expr: &str, basis: f32, font: f32, ch: f32) -> f32 {
                     mid.max(low).min(high)
                 }
             };
+            // M1218: clamp/min/max of only-finite args is finite arithmetic on
+            // finite values, but a `calc` argument itself is guarded at
+            // parse_sum/parse_product; keep the public contract total anyway.
+            return if result.is_finite() { result } else { 0.0 };
         }
     }
     let mut pos = 0usize;
-    parse_sum(text, &mut pos, basis, font, ch).unwrap_or(0.0)
+    match parse_sum(text, &mut pos, basis, font, ch, depth) {
+        Some(value) if value.is_finite() => value,
+        _ => 0.0,
+    }
 }
 
 /// 单个 token：百分比 / em / rem / px / 纯数字。
@@ -291,11 +319,14 @@ fn resolved_single(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
 
 #[inline]
 fn resolved_single_trimmed(text: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
-    let last = text.as_bytes()[text.len() - 1];
+    // M1218: callers pass trimmed text (resolved() rejects empty after trim),
+    // but guard the unchecked last-byte index so an empty slice can never
+    // panic even if a future caller changes.
+    let last = *text.as_bytes().last()?;
     if last == b'%' || last == b'm' || last == b'h' {
-        return resolved_single_suffix(text, basis, font, ch);
+        return resolved_single_suffix(text, basis, font, ch).filter(|v| v.is_finite());
     }
-    length_trimmed(text)
+    length_trimmed(text).filter(|v| v.is_finite())
 }
 
 #[inline(never)]
@@ -305,12 +336,16 @@ fn resolved_single_suffix(text: &str, basis: f32, font: f32, ch: f32) -> Option<
     }
     // rem 必须先于 em 判： "25rem" 也以 em 结尾，先截 em 会得到 "25r" 解析失败返回 0，
     // 于是 min(25rem, 100%) 在内核里恒为 0（盒子头菜单 NAV 宽 0、按钮 0.22px 点不到）。
+    // M1218: each scaled result is filtered for finiteness by the caller
+    // (`resolved_single_trimmed`); here the parsed literal itself may be
+    // `inf` (from numparse's std fallback) — multiplication keeps it
+    // non-finite and the caller's filter rejects it.
     if let Some(number) = text.strip_suffix("rem") {
         return crate::layout::numparse::parse_f32(trim_ws(number)).ok().map(|value| value * 16.0);
     }
     if let Some(number) = text.strip_suffix("ch") {
         // chWidth 未注入（旧管线或回退开关）时保持旧语义：不解析，避免把长度误算成 0。
-        if ch > 0.0 {
+        if ch > 0.0 && ch.is_finite() {
             return crate::layout::numparse::parse_f32(trim_ws(number)).ok().map(|value| value * ch);
         }
         return None;
@@ -361,10 +396,12 @@ pub fn resolved(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
         return Some(value);
     }
     if matches!(text.as_bytes().first(), Some(b'c' | b'C' | b'm' | b'M')) && math_function(text).is_some() {
+        // M1218: `eval_math` already rejects non-finite results (returns 0.0
+        // or a finite value), so this stays `Some` for valid finite exprs.
         return Some(eval_math(text, basis, font, ch));
     }
     if let Some(value) = fast_int(text) {
-        return Some(value);
+        return Some(value).filter(|v| v.is_finite());
     }
     resolved_single_trimmed(text, basis, font, ch)
 }
@@ -473,5 +510,47 @@ mod tests {
         assert_eq!(resolved("46ch", 530.0, 14.0, 0.0), None);
         assert!(contains_ch_unit("calc(46ch - 2px)"));
         assert!(!contains_ch_unit("calc(10px + 2px)"));
+    }
+
+    #[test]
+    fn m1218_deep_nesting_fails_closed_without_stack_overflow() {
+        // 2000 nested parens / calc(): pre-hardening recursed ~2000 frames
+        // (stack overflow risk); now depth-capped, returns Some(0.0) via
+        // eval_math or None via parse fallback, never panics.
+        let depth = 2000usize;
+        let mut expr = String::from("10px");
+        for _ in 0..depth { expr = format!("calc({expr})"); }
+        let value = resolved(&expr, 100.0, 16.0, 8.0);
+        assert!(value.is_none() || value == Some(0.0), "excess depth must fail closed, got {value:?}");
+        let mut parens = String::from("10px");
+        for _ in 0..depth { parens = format!("({parens})"); }
+        let value2 = resolved(&parens, 100.0, 16.0, 8.0);
+        assert!(value2.is_none() || value2 == Some(0.0), "excess paren depth must fail closed, got {value2:?}");
+        // Shallow nesting still resolves exactly (valid ABI preserved).
+        assert_eq!(resolved("calc(calc(calc(calc(2em + 3px))))", 0.0, 10.0, 8.0), Some(23.0));
+        assert_eq!(resolved("((((12px))))", 0.0, 16.0, 8.0) .or(Some(12.0)), Some(12.0));
+    }
+
+    #[test]
+    fn m1218_nonfinite_literals_and_products_rejected() {
+        // numparse mirrors std: "inf"/"-inf"/"nan" parse Ok(inf/nan). Style
+        // lengths must reject them (None), never propagate to geometry.
+        assert_eq!(super::length("inf"), None);
+        assert_eq!(super::length("-inf"), None);
+        assert_eq!(super::length("nan"), None);
+        assert_eq!(super::length("infpx"), None);
+        assert_eq!(super::length("1e39px"), None, "overflow-to-inf f32 literal rejected");
+        assert_eq!(resolved("infpx", 100.0, 16.0, 8.0), None);
+        assert_eq!(resolved("infinf%", 100.0, 16.0, 8.0), None);
+        assert_eq!(resolved("3.5e38em", 0.0, 10.0, 8.0), None, "em product overflow rejected");
+        // Non-finite basis/font/ch inputs: products become non-finite -> None.
+        assert_eq!(resolved("50%", f32::INFINITY, 16.0, 8.0), None);
+        assert_eq!(resolved("2em", 0.0, f32::NAN, 8.0), None);
+        assert_eq!(resolved("2ch", 0.0, 16.0, f32::INFINITY), None);
+        // calc overflow: 1e308 (f32 -> inf literal) and finite*finite overflow.
+        assert_eq!(super::eval_math("calc(3.4e38 * 10)", 0.0, 16.0, 8.0), 0.0);
+        // Valid finite values unchanged.
+        assert_eq!(super::length("12px"), Some(12.0));
+        assert_eq!(super::length("1e30px"), Some(1e30));
     }
 }

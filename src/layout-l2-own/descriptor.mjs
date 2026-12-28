@@ -32,6 +32,7 @@ export function isSlotStyleOpName(name) {
 }
 
 export function isRawPatchNamedOpName(name) {
+  if (typeof name !== 'string') return false;
   return RAW_PATCH_NAMED_OPS.has(name);
 }
 
@@ -125,14 +126,18 @@ export function containsExplicitInvalidate(ops, metaInvalidate = false) {
 }
 
 export function normalizeViewportInput(value, fallback = DEFAULT_VIEWPORT) {
+  const fb = isPlainObject(fallback) ? fallback : DEFAULT_VIEWPORT;
+  const fbWidth = Number.isFinite(Number(fb.width)) && Number(fb.width) > 0 ? Number(fb.width) : DEFAULT_VIEWPORT.width;
+  const fbHeight = Number.isFinite(Number(fb.height)) && Number(fb.height) > 0 ? Number(fb.height) : DEFAULT_VIEWPORT.height;
+  const fbDpr = Number.isFinite(Number(fb.dpr)) && Number(fb.dpr) > 0 ? Number(fb.dpr) : 1;
   const src = isPlainObject(value) ? value : {};
-  const width = Number(src.width !== undefined ? src.width : (src.w !== undefined ? src.w : fallback.width));
-  const height = Number(src.height !== undefined ? src.height : (src.h !== undefined ? src.h : fallback.height));
-  const dpr = Number(src.dpr !== undefined ? src.dpr : (fallback.dpr !== undefined ? fallback.dpr : 1));
+  const width = Number(src.width !== undefined ? src.width : (src.w !== undefined ? src.w : fbWidth));
+  const height = Number(src.height !== undefined ? src.height : (src.h !== undefined ? src.h : fbHeight));
+  const dpr = Number(src.dpr !== undefined ? src.dpr : fbDpr);
   return {
-    width: Number.isFinite(width) && width >= 0 ? width : fallback.width,
-    height: Number.isFinite(height) && height >= 0 ? height : fallback.height,
-    dpr: Number.isFinite(dpr) && dpr > 0 ? dpr : 1,
+    width: Number.isFinite(width) && width > 0 ? width : fbWidth,
+    height: Number.isFinite(height) && height > 0 ? height : fbHeight,
+    dpr: Number.isFinite(dpr) && dpr > 0 ? dpr : fbDpr,
   };
 }
 
@@ -175,7 +180,7 @@ export function extractNodeKey(raw, fallbackKey) {
 }
 
 function extractParentRef(raw) {
-  return firstDefined(raw, ['parentKey', 'parent_key', 'parentId', 'parent_id', 'parent']);
+  return firstDefined(raw, ['parentKey', 'parent_key', 'parentId', 'parent_id', 'parent', 'newParentId']);
 }
 
 function looksLikeLk2Full(input) {
@@ -218,7 +223,7 @@ function normalizeRawNodeStyle(raw, rootPx, fontMetricsProvider, metricsRev) {
 function applyTextFields(target, raw, rootPx, fontMetricsProvider, metricsRev) {
   const explicitBundle = firstDefined(raw, ['textBundle', 'text_bundle', 'bundle']);
   if (explicitBundle !== undefined && explicitBundle !== null) {
-    target.textBundle = explicitBundle;
+    target.textBundle = explicitBundle && typeof explicitBundle === 'object' ? cloneTextBundleValue(explicitBundle) : explicitBundle;
     target.hasTextPayload = true;
     delete target.text;
     return;
@@ -700,6 +705,24 @@ function cloneNodeEntry(node) {
   const copy = { ...node, style: { ...(node.style || {}) } };
   if (node.intrinsic) copy.intrinsic = Array.from(node.intrinsic);
   if (node.firstLine) copy.firstLine = { ...node.firstLine, style: { ...(node.firstLine.style || {}) } };
+  if (node.textBundle && typeof node.textBundle === 'object') {
+    copy.textBundle = cloneTextBundleValue(node.textBundle);
+  }
+  if (Array.isArray(node.inline)) {
+    copy.inline = node.inline.map((e) => (e && typeof e === 'object' ? { ...e } : e));
+  }
+  if (Array.isArray(node.advances)) copy.advances = node.advances.slice();
+  return copy;
+}
+
+function cloneTextBundleValue(bundle) {
+  const copy = { ...bundle };
+  if (Array.isArray(bundle.inline)) {
+    copy.inline = bundle.inline.map((e) => (e && typeof e === 'object' ? { ...e } : e));
+  }
+  if (bundle.textMetrics && typeof bundle.textMetrics === 'object') copy.textMetrics = { ...bundle.textMetrics };
+  if (bundle.fontMetrics && typeof bundle.fontMetrics === 'object') copy.fontMetrics = { ...bundle.fontMetrics };
+  if (Array.isArray(bundle.advances)) copy.advances = bundle.advances.slice();
   return copy;
 }
 
@@ -1094,7 +1117,8 @@ export function applyRawPatchToModel(prevModel, patchInput, options = {}) {
         const newParentRaw = firstDefined(op, ['parentKey', 'parentId', 'newParentId']);
         const resolvedParent = newParentRaw === undefined || newParentRaw === null || newParentRaw === -1 || newParentRaw === ROOT_SENTINEL ? null : resolveModelKey(next, newParentRaw);
         const moved = next.nodes.get(key);
-        if (moved && (resolvedParent === null || next.nodes.has(resolvedParent)) && resolvedParent !== key) {
+        const moveTargetKey = resolveExistingModelKey(next, targetRefRaw);
+        if (moved && (resolvedParent === null || next.nodes.has(resolvedParent)) && resolvedParent !== key && resolvedParent !== moveTargetKey) {
           placeNodeAtSiblingIndex(key, resolvedParent, op.order !== undefined ? Number(op.order) : null);
           changedKeys.add(key);
         } else {
@@ -2037,7 +2061,7 @@ export function serializeModelToDescriptor(model, options = {}) {
   for (const key of ordered) {
     const n = model.nodes.get(key);
     if (!n) continue;
-    const parentKey = n.parentKey !== null && n.parentKey !== undefined && model.nodes.has(n.parentKey) ? n.parentKey : null;
+    const parentKey = n.parentKey !== null && n.parentKey !== undefined && n.parentKey !== key && model.nodes.has(n.parentKey) ? n.parentKey : null;
     if (parentKey === null) roots.push(key);
     const rec = {
       key: n.key,
@@ -2304,7 +2328,7 @@ export function buildLk2FullForOracle(model, templateNodeIds = null, options = {
     const key = ordered[i];
     const n = model.nodes.get(key);
     if (!n) continue;
-    const parentKey = n.parentKey !== null && n.parentKey !== undefined && model.nodes.has(n.parentKey) ? n.parentKey : null;
+    const parentKey = n.parentKey !== null && n.parentKey !== undefined && n.parentKey !== key && model.nodes.has(n.parentKey) ? n.parentKey : null;
     if (parentKey === null) roots.push(ids[i]);
     const styleId = internStyle(n.style);
     let bundle = null;
@@ -2429,7 +2453,7 @@ export function extractDirectNodeChange(input, options = {}) {
   if (stylePatch) {
     return { targetRef, style: stylePatch };
   }
-  const prop = input.prop || input.property || input.cssProp || (typeof input.name === 'string' && isLayoutStyleProp(input.name) ? input.name : undefined);
+  const prop = input.prop || input.property || input.cssProp || (typeof input.name === 'string' && (isLayoutStyleProp(input.name) || isPaintOnlyStyleProp(input.name) || normalizeCssPropName(input.name) === 'opacity') ? input.name : undefined);
   if (prop && ('value' in input || 'newValue' in input)) {
     return { targetRef, style: { [prop]: 'value' in input ? input.value : input.newValue } };
   }

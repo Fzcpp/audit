@@ -53,6 +53,8 @@ const CACHE_KERN_VERIFICATION_PAIRS = [
   [0x57, 0x61], [0x4c, 0x54], [0x46, 0x41], [0x31, 0x32], [0x31, 0x30], [0x34, 0x2e],
 ];
 
+const ERROR_IDENTITY_FIELDS = new Set(['name', 'message', 'stack', 'code', 'errorCode', 'reasonCode', 'reason']);
+
 export class FontAuthorityError extends Error {
   constructor(message, code = 'FONT_AUTHORITY_ERROR', details = undefined) {
     super(message);
@@ -61,7 +63,14 @@ export class FontAuthorityError extends Error {
     this.errorCode = code;
     this.reasonCode = code;
     this.reason = code;
-    if (details && typeof details === 'object') Object.assign(this, details);
+    if (details && typeof details === 'object') {
+      try {
+        for (const key of Object.keys(details)) {
+          if (key === '__proto__' || ERROR_IDENTITY_FIELDS.has(key)) continue;
+          try { this[key] = details[key]; } catch { /* ignore hostile detail accessors */ }
+        }
+      } catch { /* hostile details objects must not break error construction */ }
+    }
   }
 }
 
@@ -69,7 +78,33 @@ function isByteSource(value) {
   return value instanceof Uint8Array
     || value instanceof ArrayBuffer
     || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
-    || (ArrayBuffer.isView(value) && !(value instanceof DataView));
+    || (ArrayBuffer.isView(value) && !(value instanceof DataView))
+    || (typeof DataView !== 'undefined' && value instanceof DataView);
+}
+
+// ArrayBuffer.prototype.detached exists on Node 21+ / modern browsers; on runtimes
+// without it, a zero-length probe construct distinguishes detached from empty.
+function bufferIsDetached(buffer) {
+  if (!buffer) return true;
+  try {
+    if (typeof buffer.detached === 'boolean') return buffer.detached;
+  } catch { /* fall through to the probe below */ }
+  try {
+    new Uint8Array(buffer, 0, 0);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function isDetachedByteSource(value) {
+  try {
+    if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
+      return bufferIsDetached(value);
+    }
+    if (ArrayBuffer.isView(value)) return bufferIsDetached(value.buffer);
+  } catch { /* fall through */ }
+  return false;
 }
 
 function toU8Copy(bytes) {
@@ -86,7 +121,7 @@ function readFontBytesMagic(bytes) {
 }
 
 function isSfntBytes(input) {
-  if (!isByteSource(input)) return false;
+  if (!isByteSource(input) || isDetachedByteSource(input)) return false;
   const bytes = toByteView(input);
   if (bytes.byteLength < 4) return false;
   const magic = readFontBytesMagic(bytes);
@@ -270,6 +305,34 @@ function assertFontSizePx(value, label = 'fontSizePx') {
   return Math.fround(n);
 }
 
+function assertMetricAlgoVersion(value) {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new RangeError(`metricAlgoVersion must be a non-empty string, got ${value}`);
+  }
+  return value;
+}
+
+function assertTolerancePx(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new RangeError(`tolerancePx must be a finite non-negative number, got ${value}`);
+  }
+  return value;
+}
+
+// Request-side size validation: only real numbers and non-empty numeric strings
+// count as a size constraint. Booleans, arrays, objects, CSS-unit strings and
+// non-numeric garbage must fail closed instead of coercing silently.
+function coerceRequestFontSizePx(value) {
+  if (typeof value === 'number') return { ok: Number.isFinite(value) && value > 0, value };
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed === '') return { ok: false, value: NaN };
+    const n = Number(trimmed);
+    return { ok: Number.isFinite(n) && n > 0, value: n };
+  }
+  return { ok: false, value: NaN };
+}
+
 function assertFaceIndex(value) {
   const n = value === undefined || value === null ? 0 : Number(value);
   if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) throw new RangeError(`faceIndex must be a non-negative u32 integer, got ${value}`);
@@ -278,6 +341,8 @@ function assertFaceIndex(value) {
 
 function parseRequestFaceIndex(value) {
   if (value === undefined || value === null) return { ok: true, value: undefined };
+  if (typeof value !== 'number' && typeof value !== 'string') return { ok: false, value: NaN };
+  if (typeof value === 'string' && value.trim() === '') return { ok: false, value: NaN };
   const n = Number(value);
   if (!Number.isInteger(n) || n < 0 || n > 0xffffffff) return { ok: false, value: n };
   return { ok: true, value: n };
@@ -344,16 +409,14 @@ export class FontMetricsAuthority {
   constructor(options = {}) {
     if (options == null || typeof options !== 'object') options = {};
     this.options = { ...options };
-    this._metricAlgoVersion = options.metricAlgoVersion !== undefined
-      ? String(options.metricAlgoVersion)
-      : DEFAULT_METRIC_ALGO_VERSION;
+    this._metricAlgoVersion = assertMetricAlgoVersion(options.metricAlgoVersion !== undefined ? options.metricAlgoVersion : DEFAULT_METRIC_ALGO_VERSION);
     this.defaultFontSizePx = options.fontSizePx !== undefined || options.fontSize !== undefined
       ? assertFontSizePx(options.fontSizePx !== undefined ? options.fontSizePx : options.fontSize)
       : 16;
     this.defaultLetterSpacingPx = letterSpacingInPx(resolveLetterSpacingRaw(options, 0), this.defaultFontSizePx);
     if (!Number.isFinite(this.defaultLetterSpacingPx)) throw new RangeError('letterSpacingPx must be finite');
     this.defaultFontKerning = normalizeFontKerningInput(options, 'auto');
-    this.defaultTolerancePx = Number.isFinite(options.tolerancePx) ? options.tolerancePx : DEFAULT_TOLERANCE_PX;
+    this.defaultTolerancePx = options.tolerancePx !== undefined ? assertTolerancePx(options.tolerancePx) : DEFAULT_TOLERANCE_PX;
     this.requireContextStable = options.requireContextStable !== false;
     this.requireFontKerningMatch = options.requireFontKerningMatch !== false;
     this.strictEnvironmentTag = options.strictEnvironmentTag !== false;
@@ -379,6 +442,9 @@ export class FontMetricsAuthority {
     this._shaperFactory = typeof options.shaperFactory === 'function' ? options.shaperFactory : null;
     this._wasmModule = options.wasmModule instanceof WebAssembly.Module ? options.wasmModule : null;
     if (!this._wasmModule && options.wasmBytes != null && isByteSource(options.wasmBytes)) {
+      if (isDetachedByteSource(options.wasmBytes)) {
+        throw new FontAuthorityError('wasmBytes must not be a detached ArrayBuffer', 'FONT_BYTES_INVALID');
+      }
       this._wasmModule = new WebAssembly.Module(toU8Copy(options.wasmBytes));
     }
     this._sharedShaper = isShaperLike(options.shaper) ? options.shaper : null;
@@ -478,7 +544,7 @@ export class FontMetricsAuthority {
   }
 
   set metricAlgoVersion(next) {
-    const value = String(next);
+    const value = assertMetricAlgoVersion(next);
     if (value === this._metricAlgoVersion) return;
     this._metricAlgoVersion = value;
     if (this._bindings) {
@@ -737,6 +803,10 @@ export class FontMetricsAuthority {
     }
 
     if (isByteSource(sourceOrSpec)) {
+      if (isDetachedByteSource(sourceOrSpec)) {
+        this._stats.bindRejects += 1;
+        return rejectResult('FONT_BYTES_INVALID', 'fontBytes must not be a detached ArrayBuffer');
+      }
       const bytes = toByteView(sourceOrSpec);
       if (!isSfntBytes(bytes)) {
         const tag = readFontBytesMagic(bytes);
@@ -747,6 +817,10 @@ export class FontMetricsAuthority {
     }
 
     const fontBytesInput = spec.fontBytes || spec.bytes || (isByteSource(sourceOrSpec) ? sourceOrSpec : null);
+    if (fontBytesInput && isDetachedByteSource(fontBytesInput)) {
+      this._stats.bindRejects += 1;
+      return rejectResult('FONT_BYTES_INVALID', 'fontBytes must not be a detached ArrayBuffer');
+    }
     const shaperInput = isShaperLike(sourceOrSpec) ? sourceOrSpec : (isShaperLike(spec.shaper) ? spec.shaper : null);
     const requestedFace = parseRequestFaceIndex(spec.faceIndex !== undefined ? spec.faceIndex : (shaperInput && shaperInput.face ? shaperInput.face.faceIndex : 0));
     if (!requestedFace.ok) {
@@ -1414,6 +1488,12 @@ export class FontMetricsAuthority {
     delete mergedOpts.data;
     delete mergedOpts.cache;
 
+    const detachedFontBytes = mergedOpts.fontBytes || mergedOpts.sfntBytes || null;
+    if (detachedFontBytes && isDetachedByteSource(detachedFontBytes)) {
+      this._stats.snapshotRejects += 1;
+      return rejectResult('FONT_BYTES_INVALID', 'fontBytes must not be a detached ArrayBuffer');
+    }
+
     const hintKind = normKindHint(mergedOpts, payload);
     const norm = normalizeSnapshot(payload, hintKind);
     if (!norm.ok) {
@@ -1897,11 +1977,23 @@ export class FontMetricsAuthority {
     if (!parsedFace.ok || (parsedFace.value !== undefined && parsedFace.value !== Number(face.faceIndex))) {
       return { ok: false, reasonCode: REJECT_REASONS.FACE_INDEX_MISMATCH, faceIndex: specInput.faceIndex };
     }
-    const fontSizePx = assertFontSizePx(
-      specInput.fontSizePx !== undefined ? specInput.fontSizePx : (specInput.fontSize !== undefined ? specInput.fontSize : face.fontSizePx || this.defaultFontSizePx),
-    );
+    const requestedSizeRaw = specInput.fontSizePx !== undefined ? specInput.fontSizePx : specInput.fontSize;
+    let derivedFontSizePx;
+    if (requestedSizeRaw !== undefined) {
+      const coerced = coerceRequestFontSizePx(requestedSizeRaw);
+      if (!coerced.ok) {
+        return { ok: false, reasonCode: REJECT_REASONS.FONT_SIZE_MISMATCH, fontSizePx: requestedSizeRaw };
+      }
+      derivedFontSizePx = Math.fround(coerced.value);
+    } else {
+      derivedFontSizePx = assertFontSizePx(face.fontSizePx || this.defaultFontSizePx);
+    }
+    const fontSizePx = derivedFontSizePx;
     const lsRaw = resolveLetterSpacingRaw(specInput, this.defaultLetterSpacingPx);
     const letterSpacingPx = letterSpacingInPx(lsRaw, fontSizePx);
+    if (!Number.isFinite(letterSpacingPx)) {
+      return { ok: false, reasonCode: REJECT_REASONS.LETTER_SPACING_MISMATCH, fontSizePx, letterSpacingPx: lsRaw };
+    }
     const fontKerning = normalizeFontKerningInput(specInput, face.defaultFontKerning || this.defaultFontKerning);
     const metricAlgoVersion = specInput.metricAlgoVersion !== undefined ? String(specInput.metricAlgoVersion) : this.metricAlgoVersion;
     if (metricAlgoVersion !== this.metricAlgoVersion) {
@@ -2096,15 +2188,18 @@ export class FontMetricsAuthority {
       return { reasonCode: REJECT_REASONS.FACE_INDEX_MISMATCH, expected: spec.faceIndex, actual: binding.faceIndex };
     }
     if (!ignoreSizeAndSpacing) {
-      const reqSize = spec.fontSizePx !== undefined ? spec.fontSizePx : (spec.fontSize !== undefined && typeof spec.fontSize === 'number' ? spec.fontSize : undefined);
-      if (reqSize !== undefined && Math.abs(Number(reqSize) - binding.fontSizePx) >= 1e-4) {
-        return { reasonCode: REJECT_REASONS.FONT_SIZE_MISMATCH, expected: reqSize, actual: binding.fontSizePx };
+      const reqSizeRaw = spec.fontSizePx !== undefined ? spec.fontSizePx : spec.fontSize;
+      if (reqSizeRaw !== undefined) {
+        const coerced = coerceRequestFontSizePx(reqSizeRaw);
+        if (!coerced.ok || Math.abs(coerced.value - binding.fontSizePx) >= 1e-4) {
+          return { reasonCode: REJECT_REASONS.FONT_SIZE_MISMATCH, expected: reqSizeRaw, actual: binding.fontSizePx };
+        }
       }
       if (spec.letterSpacingPx !== undefined || spec.letterSpacing !== undefined) {
         const lsRaw = resolveLetterSpacingRaw(spec, 0);
         const lsPx = letterSpacingInPx(lsRaw, binding.fontSizePx);
-        if (Number.isFinite(lsPx) && Math.abs(lsPx - binding.letterSpacingPx) > 1e-6) {
-          return { reasonCode: REJECT_REASONS.LETTER_SPACING_MISMATCH, expected: lsPx, actual: binding.letterSpacingPx };
+        if (!Number.isFinite(lsPx) || Math.abs(lsPx - binding.letterSpacingPx) > 1e-6) {
+          return { reasonCode: REJECT_REASONS.LETTER_SPACING_MISMATCH, expected: lsRaw, actual: binding.letterSpacingPx };
         }
       }
     }
@@ -2269,7 +2364,9 @@ export class FontMetricsAuthority {
     const face = active.face;
     if (face) {
       const b = this._resolveOrCreateFaceBinding(face, {
-        fontSizePx: spec.fontSizePx !== undefined ? spec.fontSizePx : (spec.fontSize !== undefined && typeof spec.fontSize === 'number' ? spec.fontSize : (active ? active.fontSizePx : undefined)),
+        fontSizePx: (spec.fontSizePx !== undefined || spec.fontSize !== undefined)
+          ? (() => { const raw = spec.fontSizePx !== undefined ? spec.fontSizePx : spec.fontSize; const coerced = coerceRequestFontSizePx(raw); return coerced.ok ? coerced.value : raw; })()
+          : (active ? active.fontSizePx : undefined),
         letterSpacing: resolveLetterSpacingRaw(spec, active ? active.letterSpacingPx : this.defaultLetterSpacingPx),
         fontKerning: spec.fontKerning !== undefined || spec.includeKerning !== undefined || spec.kerning !== undefined
           ? normalizeFontKerningInput(spec, active ? active.fontKerning : this.defaultFontKerning)
@@ -2303,6 +2400,29 @@ export class FontMetricsAuthority {
 
   _explainRequestMismatch(candidates, spec, opts) {
     const first = candidates.find((b) => !b.retired) || candidates[0];
+    // Invalid explicit size/spacing values fail closed with their own codes
+    // regardless of any coinciding identity constraint.
+    const sizeRaw = spec.fontSizePx !== undefined ? spec.fontSizePx : spec.fontSize;
+    if (sizeRaw !== undefined && !coerceRequestFontSizePx(sizeRaw).ok) {
+      return {
+        reasonCode: REJECT_REASONS.FONT_SIZE_MISMATCH,
+        code: REJECT_REASONS.FONT_SIZE_MISMATCH,
+        message: `fontSizePx must be a positive finite number, got ${sizeRaw}`,
+        actual: first ? first.authorityId : null,
+      };
+    }
+    if (spec.letterSpacingPx !== undefined || spec.letterSpacing !== undefined) {
+      const lsPx = letterSpacingInPx(resolveLetterSpacingRaw(spec, 0), first ? Number(first.fontSizePx) : this.defaultFontSizePx);
+      if (!Number.isFinite(lsPx)) {
+        const raw = resolveLetterSpacingRaw(spec, 0);
+        return {
+          reasonCode: REJECT_REASONS.LETTER_SPACING_MISMATCH,
+          code: REJECT_REASONS.LETTER_SPACING_MISMATCH,
+          message: `letterSpacingPx must be finite, got ${raw}`,
+          actual: first ? first.authorityId : null,
+        };
+      }
+    }
     const parsedFace = parseRequestFaceIndex(spec.faceIndex);
     const faceBad = spec.faceIndex !== undefined
       && (!parsedFace.ok || (first && parsedFace.value !== Number(first.faceIndex)));
@@ -2338,8 +2458,10 @@ export class FontMetricsAuthority {
       if (reqFaceDigest !== null && !this._requestDigestMatches(spec, this._bindingDigest(b))) continue;
       if (spec.metricAlgoVersion !== undefined && String(spec.metricAlgoVersion) !== String(b.metricAlgoVersion)) continue;
 
-      const reqSize = spec.fontSizePx !== undefined ? spec.fontSizePx : (spec.fontSize !== undefined && typeof spec.fontSize === 'number' ? spec.fontSize : undefined);
-      if (reqSize !== undefined && !allowSizeMismatch && Math.abs(Number(reqSize) - b.fontSizePx) >= 1e-4) continue;
+      const reqSizeRaw = spec.fontSizePx !== undefined ? spec.fontSizePx : spec.fontSize;
+      const coercedSize = reqSizeRaw !== undefined ? coerceRequestFontSizePx(reqSizeRaw) : undefined;
+      if (reqSizeRaw !== undefined && !allowSizeMismatch && (!coercedSize.ok || Math.abs(coercedSize.value - b.fontSizePx) >= 1e-4)) continue;
+      const reqSize = coercedSize && coercedSize.ok ? coercedSize.value : undefined;
       if (spec.letterSpacingPx !== undefined || spec.letterSpacing !== undefined) {
         if (!allowLsMismatch) {
           const lsPx = letterSpacingInPx(resolveLetterSpacingRaw(spec, 0), b.fontSizePx);
@@ -2830,7 +2952,7 @@ export class FontMetricsAuthority {
     const mergedSpec = mergeRequestFontSpec(fontSpec, isPlainRecord(fontSpec) && isPlainRecord(fontSpec.fontSpec) ? fontSpec : null, options);
     const opts = mergeExecutionOptions(fontSpec, null, options);
     const spec = { ...opts, ...mergedSpec };
-    const tolerancePx = Number.isFinite(opts.tolerancePx) ? opts.tolerancePx : this.defaultTolerancePx;
+    const tolerancePx = opts.tolerancePx !== undefined ? assertTolerancePx(opts.tolerancePx) : this.defaultTolerancePx;
 
     const routeDecision = opts.skipRouteCheck === true
       ? { route: L1_ROUTE, reasonCode: 'route-check-skipped', needsAdvancedShaping: false }
@@ -3406,9 +3528,24 @@ export class FontMetricsAuthority {
         : (Object.keys(baseKernInput).length > 0 ? normalizeFontKerningInput(baseKernInput, contextAnchor.fontKerning) : contextAnchor.fontKerning);
 
       const callLsExplicit = callOpts.letterSpacingPx !== undefined || callOpts.letterSpacing !== undefined;
-      const targetSize = callOpts.fontSizePx !== undefined || callOpts.fontSize !== undefined
-        ? Number(callOpts.fontSizePx !== undefined ? callOpts.fontSizePx : callOpts.fontSize)
-        : contextAnchor.fontSizePx;
+      const callSizeRaw = callOpts.fontSizePx !== undefined ? callOpts.fontSizePx : callOpts.fontSize;
+      let targetSize = contextAnchor.fontSizePx;
+      if (callSizeRaw !== undefined) {
+        const coerced = coerceRequestFontSizePx(callSizeRaw);
+        if (!coerced.ok) {
+          lastResolveError = { reasonCode: REJECT_REASONS.FONT_SIZE_MISMATCH, message: `createSlotPacker: fontSizePx must be a positive finite number, got ${callSizeRaw}` };
+          return null;
+        }
+        targetSize = Math.fround(coerced.value);
+      } else if (baseOptions.fontSizePx !== undefined || baseOptions.fontSize !== undefined) {
+        const baseRaw = baseOptions.fontSizePx !== undefined ? baseOptions.fontSizePx : baseOptions.fontSize;
+        const coerced = coerceRequestFontSizePx(baseRaw);
+        if (!coerced.ok) {
+          lastResolveError = { reasonCode: REJECT_REASONS.FONT_SIZE_MISMATCH, message: `createSlotPacker: fontSizePx must be a positive finite number, got ${baseRaw}` };
+          return null;
+        }
+        targetSize = Math.fround(coerced.value);
+      }
 
       let targetLs;
       if (callLsExplicit) {
@@ -3441,7 +3578,8 @@ export class FontMetricsAuthority {
           return created;
         }
         lastResolveError = {
-          reasonCode: callLsExplicit || hasFixedLetterSpacing ? REJECT_REASONS.LETTER_SPACING_MISMATCH : REJECT_REASONS.FONT_KERNING_MISMATCH,
+          reasonCode: (created && created.reasonCode)
+            || (callLsExplicit || hasFixedLetterSpacing ? REJECT_REASONS.LETTER_SPACING_MISMATCH : REJECT_REASONS.FONT_KERNING_MISMATCH),
         };
         return null;
       }

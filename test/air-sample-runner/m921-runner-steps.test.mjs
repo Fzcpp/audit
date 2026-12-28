@@ -121,6 +121,32 @@ function createStepsFakeCdp(options = {}) {
             };
             return { result: { value: JSON.stringify(metrics) } };
           }
+          // M978: eval steps stage the user expression then run the wrapper;
+          // the fake resolves the wrapper by replaying the staged expr
+          // through the responder (responder may also be keyed on the
+          // wrapper / staging expressions directly).
+          if (expr.startsWith('window.__airSampleStepEvalExpr = ')) {
+            return { result: { value: undefined } };
+          }
+          if (expr.includes('__airSampleStepEvalExpr')) {
+            // Replay: recover the staged user expr from the latest staging
+            // call and answer as if the wrapper returned its raw value.
+            // (Consulting the responder with the wrapper text first would
+            // swallow the replay: responders default to a null reply for
+            // unknown expressions instead of returning undefined.)
+            let staged = null;
+            for (const c of calls) {
+              const p = String((c.params && c.params.expression) || '');
+              if (p.startsWith('window.__airSampleStepEvalExpr = ')) {
+                try { staged = JSON.parse(p.slice('window.__airSampleStepEvalExpr = '.length).replace(/;$/, '')); } catch { staged = null; }
+              }
+            }
+            if (typeof options.evalResponder === 'function' && staged !== null) {
+              const replayReply = options.evalResponder(staged);
+              if (replayReply !== undefined) return replayReply;
+            }
+            return { result: { value: null } };
+          }
           if (options.evalResponder) return options.evalResponder(expr);
           // Stage-settle / frame-wait probes from captureSampleScreenshot.
           if (expr.includes('requestAnimationFrame')) return { result: { value: true } };

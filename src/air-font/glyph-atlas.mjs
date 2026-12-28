@@ -73,13 +73,70 @@ function makePixelBuffer(byteLength) {
   return new Uint8Array(byteLength);
 }
 
+function safeNumber(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'bigint') {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (typeof value === 'symbol') return null;
+  try {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function safeString(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'symbol') return null;
+  if (typeof value === 'bigint') return String(value);
+  try {
+    return String(value);
+  } catch (_e) {
+    return null;
+  }
+}
+
+function safeGet(obj, key) {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
+  try {
+    return obj[key];
+  } catch (_e) {
+    return undefined;
+  }
+}
+
+function tryGet(obj, key) {
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return { ok: true, value: undefined };
+  try {
+    return { ok: true, value: obj[key] };
+  } catch (_e) {
+    return { ok: false, value: undefined };
+  }
+}
+
+function normalizeIndexableCodePoint(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') {
+    const codePoints = Array.from(value);
+    if (codePoints.length !== 1) return null;
+    return codePoints[0].codePointAt(0) ?? null;
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0x10ffff) return null;
+  return value === 0 ? 0 : value;
+}
+
 function bytesPerPixel(format) {
-  const key = String(format || 'r8').toLowerCase();
+  const key = safeString(format || 'r8')?.toLowerCase();
+  if (!key) return 1;
   return ATLAS_FORMAT_BYTES_PER_PIXEL[key] || 1;
 }
 
 function normalizeFormat(format) {
-  const key = String(format || 'r8').toLowerCase();
+  const key = safeString(format || 'r8')?.toLowerCase();
+  if (!key) return null;
   if (key === 'rgba') return 'rgba8';
   if (key === 'alpha') return 'r8';
   return key;
@@ -87,21 +144,15 @@ function normalizeFormat(format) {
 
 function toNonNegInt(value, fallback) {
   if (value === undefined || value === null) return fallback;
-  const n = Number(value);
-  if (!Number.isFinite(n) || n < 0) return fallback;
-  return Math.floor(n);
+  const n = safeNumber(value);
+  if (n === null || n < 0) return fallback;
+  const floored = Math.floor(n);
+  return floored === 0 ? 0 : floored;
 }
 
 // codePoint 回查只接受整数 codePoint 或恰好单个 code point 的字符串；多字符字符串返回 null。
 function lookupCodePoint(key) {
-  if (typeof key === 'number') {
-    return Number.isInteger(key) && key >= 0 && key <= 0x10ffff ? key : null;
-  }
-  if (typeof key === 'string' && key.length > 0) {
-    const cps = Array.from(key);
-    if (cps.length === 1) return cps[0].codePointAt(0);
-  }
-  return null;
+  return normalizeIndexableCodePoint(key);
 }
 
 function codePointKey(cp) {
@@ -209,25 +260,31 @@ function normalizeAtlasWeight(value) {
     const w = value.trim().toLowerCase();
     if (w === 'normal') return 400;
     if (w === 'bold') return 700;
-    const n = Number(w);
-    if (Number.isFinite(n) && n > 0) return n;
+    const n = safeNumber(w);
+    if (n !== null && n > 0) return n;
     return 400;
   }
-  const weightNum = Number(value);
-  return Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
+  const weightNum = safeNumber(value);
+  return weightNum !== null && weightNum > 0 ? weightNum : 400;
 }
 
 function fontFields(font) {
   const f = font && typeof font === 'object' ? font : {};
-  const rawFamily = f.family !== undefined && f.family !== null && f.family !== '' ? f.family
-    : (f.fontFamily !== undefined && f.fontFamily !== null && f.fontFamily !== '' ? f.fontFamily : 'font');
-  const family = String(rawFamily).trim() || 'font';
-  const weight = normalizeAtlasWeight(f.weight);
-  const style = typeof f.style === 'string' && f.style.trim()
-    ? f.style.trim().toLowerCase().split(/\s+/)[0]
+  const rawFamily = safeGet(f, 'family') ?? safeGet(f, 'fontFamily') ?? 'font';
+  let familyText = '';
+  if (typeof rawFamily === 'string') familyText = rawFamily.trim();
+  else if (typeof rawFamily === 'number' || typeof rawFamily === 'boolean' || typeof rawFamily === 'bigint') {
+    familyText = String(rawFamily).trim();
+  }
+  const family = familyText || 'font';
+  const weight = normalizeAtlasWeight(safeGet(f, 'weight'));
+  const rawStyle = safeGet(f, 'style');
+  const style = typeof rawStyle === 'string' && rawStyle.trim()
+    ? rawStyle.trim().toLowerCase().split(/\s+/)[0]
     : 'normal';
-  const sizeNum = f.sizePx !== undefined ? Number(f.sizePx) : (f.fontSizePx !== undefined ? Number(f.fontSizePx) : 16);
-  const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
+  const rawSize = safeGet(f, 'sizePx') !== undefined ? safeGet(f, 'sizePx') : safeGet(f, 'fontSizePx');
+  const sizeNum = rawSize === undefined ? 16 : safeNumber(rawSize);
+  const sizePx = sizeNum !== null && sizeNum > 0 ? sizeNum : 16;
   return { family, weight, style, sizePx };
 }
 
@@ -237,22 +294,41 @@ function fontFields(font) {
 function canonicalPlatformFont(font) {
   if (!font || typeof font !== 'object') return font;
   const { family, weight, style, sizePx } = fontFields(font);
-  return { ...font, family, weight, style, sizePx };
+  const base = {};
+  for (const key of Object.keys(font)) {
+    const value = safeGet(font, key);
+    if (value !== undefined) base[key] = value;
+  }
+  const getAdvance = safeGet(font, 'getAdvance');
+  if (typeof getAdvance === 'function') base.getAdvance = getAdvance;
+  return { ...base, family, weight, style, sizePx };
 }
 
 // 与 M519 browser-glyph-rasterizer 的 key 格式一致（竖线分隔）；冒号格式作为历史兼容候选。
 function platformKeyFor(font, cp) {
   const { family, weight, style, sizePx } = fontFields(font);
-  if (font && font.keyPrefix !== undefined) return `${font.keyPrefix}|${cp}`;
-  if (font && font.cacheKey !== undefined) return `${font.cacheKey}|${cp}`;
+  const keyPrefix = safeGet(font, 'keyPrefix');
+  if (keyPrefix !== undefined) {
+    const prefix = safeString(keyPrefix);
+    if (prefix === null) return null;
+    return `${prefix}|${cp}`;
+  }
+  const cacheKey = safeGet(font, 'cacheKey');
+  if (cacheKey !== undefined) {
+    const prefix = safeString(cacheKey);
+    if (prefix === null) return null;
+    return `${prefix}|${cp}`;
+  }
   return `${family}|${weight}|${style}|${sizePx}|${cp}`;
 }
 
 function fontKeyCandidates(font, cp) {
   const { family, weight, style, sizePx } = fontFields(font);
   const cands = [];
-  if (font && font.keyPrefix !== undefined) cands.push(`${font.keyPrefix}|${cp}`, `${font.keyPrefix}:${cp}`);
-  if (font && font.cacheKey !== undefined) cands.push(`${font.cacheKey}|${cp}`, `${font.cacheKey}:${cp}`);
+  const keyPrefix = safeString(safeGet(font, 'keyPrefix'));
+  if (keyPrefix !== null) cands.push(`${keyPrefix}|${cp}`, `${keyPrefix}:${cp}`);
+  const cacheKey = safeString(safeGet(font, 'cacheKey'));
+  if (cacheKey !== null) cands.push(`${cacheKey}|${cp}`, `${cacheKey}:${cp}`);
   cands.push(`${family}|${weight}|${style}|${sizePx}|${cp}`);
   cands.push(`${family}:${weight}:${style}:${sizePx}:${cp}`);
   return cands;
@@ -273,23 +349,31 @@ function fontKeyCandidatesForPhase(font, cp, phase) {
 // q = round(penX * 4); phase = ((q % 4) + 4) % 4. penX here is the device-px
 // pen position the caller passes via glyph.x / glyph.penX (block-relative).
 function phaseForPenX(penX) {
-  const pen = Number(penX);
-  if (!Number.isFinite(pen)) return 0;
+  const pen = safeNumber(penX);
+  if (pen === null) return 0;
   const q = Math.round(pen * 4);
   return ((q % 4) + 4) % 4;
 }
 
 function resolvePlatformAdvance(raster, font, cp, extra) {
-  const finite = (v) => v !== undefined && v !== null && Number.isFinite(Number(v));
-  if (finite(extra.advancePx)) return { advancePx: Number(extra.advancePx), advanceSource: 'option' };
-  if (finite(raster.advancePx)) return { advancePx: Number(raster.advancePx), advanceSource: 'raster' };
-  if (finite(raster.advance)) return { advancePx: Number(raster.advance), advanceSource: 'raster' };
-  const provider = extra.metricsProvider || extra.fontMetricsProvider || extra.shaper
-    || (font && typeof font.getAdvance === 'function' ? font : null);
-  if (provider && typeof provider.getAdvance === 'function') {
+  const advanceFrom = (value, source) => {
+    const n = safeNumber(value);
+    return n === null ? null : { advancePx: n, advanceSource: source };
+  };
+  const fromOption = advanceFrom(safeGet(extra, 'advancePx'), 'option');
+  if (fromOption) return fromOption;
+  const fromRasterPx = advanceFrom(safeGet(raster, 'advancePx'), 'raster');
+  if (fromRasterPx) return fromRasterPx;
+  const fromRaster = advanceFrom(safeGet(raster, 'advance'), 'raster');
+  if (fromRaster) return fromRaster;
+  const provider = safeGet(extra, 'metricsProvider') || safeGet(extra, 'fontMetricsProvider') || safeGet(extra, 'shaper')
+    || (font && typeof safeGet(font, 'getAdvance') === 'function' ? font : null);
+  const providerGetAdvance = provider ? safeGet(provider, 'getAdvance') : undefined;
+  if (provider && typeof providerGetAdvance === 'function') {
     try {
-      const raw = provider.getAdvance.length >= 2 ? provider.getAdvance(font, cp) : provider.getAdvance(cp);
-      if (finite(raw)) return { advancePx: Number(raw), advanceSource: 'metrics-provider' };
+      const raw = providerGetAdvance.length >= 2 ? providerGetAdvance.call(provider, font, cp) : providerGetAdvance.call(provider, cp);
+      const fromProvider = advanceFrom(raw, 'metrics-provider');
+      if (fromProvider) return fromProvider;
     } catch (err) {
       // 度量 provider 失败不阻断栅格化；advancePx 记为 unresolved 由上层补全
     }
@@ -299,13 +383,35 @@ function resolvePlatformAdvance(raster, font, cp, extra) {
 
 export function createGlyphAtlas(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const maxWidth = toNonNegInt(opts.maxWidth, ATLAS_DEFAULTS.maxWidth);
-  const maxHeight = toNonNegInt(opts.maxHeight, ATLAS_DEFAULTS.maxHeight);
-  const padding = toNonNegInt(opts.padding, ATLAS_DEFAULTS.padding);
-  const format = normalizeFormat(opts.format || ATLAS_DEFAULTS.format);
-  const maxPages = toNonNegInt(opts.maxPages, ATLAS_DEFAULTS.maxPages);
-  const overflowPolicy = opts.overflowPolicy || (opts.evict === true ? 'evict-lru' : ATLAS_DEFAULTS.overflowPolicy);
+  const paddingProbe = tryGet(opts, 'padding');
+  const rawPadding = paddingProbe.value;
+  if (typeof rawPadding === 'symbol') {
+    throw new RangeError('atlas padding must be a non-negative finite number');
+  }
+  const maxWidthProbe = tryGet(opts, 'maxWidth');
+  const maxHeightProbe = tryGet(opts, 'maxHeight');
+  const formatProbe = tryGet(opts, 'format');
+  const maxPagesProbe = tryGet(opts, 'maxPages');
+  const overflowProbe = tryGet(opts, 'overflowPolicy');
+  const evictProbe = tryGet(opts, 'evict');
+  if (!maxWidthProbe.ok || !maxHeightProbe.ok || !formatProbe.ok || !maxPagesProbe.ok || !overflowProbe.ok || !evictProbe.ok || !paddingProbe.ok) {
+    throw new RangeError('atlas options must be readable plain values');
+  }
+  const maxWidth = toNonNegInt(maxWidthProbe.value, ATLAS_DEFAULTS.maxWidth);
+  const maxHeight = toNonNegInt(maxHeightProbe.value, ATLAS_DEFAULTS.maxHeight);
+  const padding = toNonNegInt(rawPadding, ATLAS_DEFAULTS.padding);
+  const rawFormat = formatProbe.value;
+  const format = normalizeFormat(
+    rawFormat === undefined || rawFormat === null || rawFormat === '' ? ATLAS_DEFAULTS.format : rawFormat,
+  );
+  const maxPages = toNonNegInt(maxPagesProbe.value, ATLAS_DEFAULTS.maxPages);
+  const rawOverflowPolicy = overflowProbe.value;
+  const overflowPolicy = rawOverflowPolicy
+    || (evictProbe.value === true ? 'evict-lru' : ATLAS_DEFAULTS.overflowPolicy);
 
+  if (format === null) {
+    throw new RangeError('atlas format must be a string format name');
+  }
   if (maxWidth <= 0 || maxHeight <= 0) {
     throw new RangeError(`atlas maxWidth and maxHeight must be positive integers, got ${maxWidth}x${maxHeight}`);
   }
@@ -313,7 +419,7 @@ export function createGlyphAtlas(options = {}) {
     throw new RangeError(`atlas maxPages must be a positive integer, got ${maxPages}`);
   }
   if (overflowPolicy !== 'fail' && overflowPolicy !== 'evict-lru') {
-    throw new RangeError(`unknown overflowPolicy "${String(overflowPolicy)}" (expected 'fail' or 'evict-lru')`);
+    throw new RangeError(`unknown overflowPolicy "${safeString(overflowPolicy) ?? typeof overflowPolicy}" (expected 'fail' or 'evict-lru')`);
   }
 
   const pages = [];
@@ -375,7 +481,7 @@ export function createGlyphAtlas(options = {}) {
   }
 
   function isIndexableCodePoint(cp) {
-    return typeof cp === 'number' && Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff;
+    return normalizeIndexableCodePoint(cp) === cp;
   }
 
   function addToCodePointIndex(key, cp) {
@@ -396,13 +502,15 @@ export function createGlyphAtlas(options = {}) {
     if (keys.size === 0) cpIndex.delete(cp);
   }
 
-  function recordGlyph(entry, page, x, y, isPreset) {
-    const key = entry.key;
-    const width = toNonNegInt(entry.width, 0);
-    const height = toNonNegInt(entry.height, 0);
+  function recordGlyph(rawEntry, page, x, y, isPreset) {
+    const entry = rawEntry && typeof rawEntry === 'object' ? rawEntry : {};
+    const key = safeGet(entry, 'key');
+    const width = toNonNegInt(safeGet(entry, 'width'), 0);
+    const height = toNonNegInt(safeGet(entry, 'height'), 0);
     const loc = formatLocation(page, x, y, width, height);
-    const inferredCp = entry.codePoint !== undefined
-      ? entry.codePoint
+    const rawCodePoint = safeGet(entry, 'codePoint');
+    const inferredCp = rawCodePoint !== undefined
+      ? normalizeIndexableCodePoint(rawCodePoint)
       : lookupCodePoint(key);
     const prev = glyphs.get(key);
     if (prev) {
@@ -412,32 +520,41 @@ export function createGlyphAtlas(options = {}) {
     }
     if (!keyOrder.has(key)) keyOrder.set(key, ++keyOrderSeq);
     clock += 1;
-    const rawBearingX = Number(entry.bearingX) || 0;
-    const anchorX = entry.anchorX !== undefined
-      ? (Number(entry.anchorX) || 0)
-      : (entry.penOffsetX !== undefined ? -(Number(entry.penOffsetX) || 0) : -rawBearingX);
+    const finiteOrZero = (value) => {
+      const n = safeNumber(value);
+      return n === null || n === 0 ? 0 : n;
+    };
+    const rawBearingX = finiteOrZero(safeGet(entry, 'bearingX'));
+    const rawAnchorX = safeGet(entry, 'anchorX');
+    const rawPenOffsetX = safeGet(entry, 'penOffsetX');
+    const anchorX = rawAnchorX !== undefined
+      ? finiteOrZero(rawAnchorX)
+      : (rawPenOffsetX !== undefined ? -finiteOrZero(rawPenOffsetX) : -rawBearingX);
     // penOffsetX：pen 原点到字形位图左缘的偏移（quadLeft = penScreenX + penOffsetX）。
     // 常规字形 penOffsetX = bearingX（LSB）；平台栅格化字形由 anchorX（位图内笔位）折算为 -anchorX。
-    const penOffsetX = entry.penOffsetX !== undefined
-      ? (Number(entry.penOffsetX) || 0)
-      : (entry.anchorX !== undefined ? -(Number(entry.anchorX) || 0) : rawBearingX);
-    const baselineY = entry.baselineY !== undefined
-      ? (Number(entry.baselineY) || 0)
-      : (entry.anchorY !== undefined ? (Number(entry.anchorY) || 0) : 0);
-    const anchorY = entry.anchorY !== undefined ? (Number(entry.anchorY) || 0) : baselineY;
+    const penOffsetX = rawPenOffsetX !== undefined
+      ? finiteOrZero(rawPenOffsetX)
+      : (rawAnchorX !== undefined ? -finiteOrZero(rawAnchorX) : rawBearingX);
+    const rawBaselineY = safeGet(entry, 'baselineY');
+    const rawAnchorY = safeGet(entry, 'anchorY');
+    const baselineY = rawBaselineY !== undefined
+      ? finiteOrZero(rawBaselineY)
+      : (rawAnchorY !== undefined ? finiteOrZero(rawAnchorY) : 0);
+    const anchorY = rawAnchorY !== undefined ? finiteOrZero(rawAnchorY) : baselineY;
 
     let advancePx;
-    let advanceSource = entry.advanceSource;
-    if (entry.advancePx === undefined) {
+    let advanceSource = safeGet(entry, 'advanceSource');
+    const rawAdvancePx = safeGet(entry, 'advancePx');
+    if (rawAdvancePx === undefined) {
       advancePx = width;
       if (!advanceSource) advanceSource = 'width-fallback';
-    } else if (entry.advancePx === null) {
+    } else if (rawAdvancePx === null) {
       advancePx = null;
       if (!advanceSource) advanceSource = 'unresolved';
     } else {
-      const adv = Number(entry.advancePx);
-      advancePx = Number.isFinite(adv) ? adv : null;
-      if (!advanceSource) advanceSource = Number.isFinite(adv) ? 'explicit' : 'unresolved';
+      const adv = safeNumber(rawAdvancePx);
+      advancePx = adv === null ? null : (adv === 0 ? 0 : adv);
+      if (!advanceSource) advanceSource = adv !== null ? 'explicit' : 'unresolved';
     }
 
     const record = {
@@ -459,7 +576,7 @@ export function createGlyphAtlas(options = {}) {
       advancePx,
       advanceSource,
       codePoint: inferredCp,
-      char: entry.char !== undefined ? entry.char : (inferredCp !== null && inferredCp !== undefined ? String.fromCodePoint(inferredCp) : undefined),
+      char: safeGet(entry, 'char') !== undefined ? safeGet(entry, 'char') : (normalizeIndexableCodePoint(inferredCp) !== null ? String.fromCodePoint(normalizeIndexableCodePoint(inferredCp)) : undefined),
       lastUsed: clock,
       preset: Boolean(isPreset),
     };
@@ -484,12 +601,17 @@ export function createGlyphAtlas(options = {}) {
     if (!prev || prev.pageIndex !== page.pageIndex) page.glyphCount += 1;
 
     // 若调用方给了 R8 alpha 字节数组，拷入页缓冲；其它宿主位图源保留在 source 由上传层处理。
-    if (!isPreset && entry.data != null) {
-      let src = entry.data;
-      if (src instanceof ArrayBuffer) src = new Uint8Array(src);
-      else if (ArrayBuffer.isView(src) && !(src instanceof Uint8Array)) src = new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
-      if (src instanceof Uint8Array || Array.isArray(src)) {
-        writeSubRect(page, x, y, width, height, src);
+    const rawData = safeGet(entry, 'data');
+    if (!isPreset && rawData != null) {
+      try {
+        let src = rawData;
+        if (src instanceof ArrayBuffer) src = new Uint8Array(src);
+        else if (ArrayBuffer.isView(src) && !(src instanceof Uint8Array)) src = new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
+        if (src instanceof Uint8Array || Array.isArray(src)) {
+          writeSubRect(page, x, y, width, height, src);
+        }
+      } catch (_e) {
+        // Hostile pixel sources degrade to metadata-only records.
       }
     }
     return publicGlyphInfo(record);
@@ -497,13 +619,18 @@ export function createGlyphAtlas(options = {}) {
 
   function writeSubRect(page, x, y, w, h, src) {
     if (w <= 0 || h <= 0) return;
-    const bpp = bytesPerPixel(page.format);
-    const expected = w * h * bpp;
-    if (src.length < expected) return; // 非裸像素源由上传层直接处理
-    for (let row = 0; row < h; row += 1) {
-      const dstStart = ((y + row) * page.width + x) * bpp;
-      const srcStart = row * w * bpp;
-      for (let k = 0; k < w * bpp; k += 1) page.data[dstStart + k] = src[srcStart + k];
+    try {
+      const bpp = bytesPerPixel(page.format);
+      const expected = w * h * bpp;
+      const length = safeNumber(safeGet(src, 'length'));
+      if (length === null || length < expected) return; // 非裸像素源由上传层直接处理
+      for (let row = 0; row < h; row += 1) {
+        const dstStart = ((y + row) * page.width + x) * bpp;
+        const srcStart = row * w * bpp;
+        for (let k = 0; k < w * bpp; k += 1) page.data[dstStart + k] = src[srcStart + k];
+      }
+    } catch (_e) {
+      // Hostile byte sources degrade to metadata-only records.
     }
   }
 
@@ -642,24 +769,32 @@ export function createGlyphAtlas(options = {}) {
     if (!g || typeof g !== 'object') {
       return { code: ATLAS_ADD_ERROR.INVALID_GLYPH, message: 'glyph must be an object' };
     }
-    if (g.key === undefined || g.key === null) {
+    const key = safeGet(g, 'key');
+    if (key === undefined || key === null || typeof key === 'symbol') {
       return { code: ATLAS_ADD_ERROR.INVALID_GLYPH, message: 'glyph.key is required' };
     }
-    const w = Number(g.width);
-    const h = Number(g.height);
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) {
-      return { code: ATLAS_ADD_ERROR.INVALID_DIMENSIONS, message: `glyph width/height must be non-negative finite numbers, got ${g.width}x${g.height}` };
+    const rawW = safeGet(g, 'width');
+    const rawH = safeGet(g, 'height');
+    const wNum = safeNumber(rawW);
+    const hNum = safeNumber(rawH);
+    if (wNum === null || hNum === null || wNum < 0 || hNum < 0) {
+      return {
+        code: ATLAS_ADD_ERROR.INVALID_DIMENSIONS,
+        message: `glyph width/height must be non-negative finite numbers, got ${safeString(rawW) ?? typeof rawW}x${safeString(rawH) ?? typeof rawH}`,
+      };
     }
-    return { ok: true, width: w, height: h };
+    const width = Math.floor(wNum) === 0 ? 0 : Math.floor(wNum);
+    const height = Math.floor(hNum) === 0 ? 0 : Math.floor(hNum);
+    return { ok: true, width, height, key };
   }
 
   function addGlyph(glyph) {
     const check = validateGlyphInput(glyph);
     if (!check.ok) return fail(check.code, check.message);
-    const { width, height } = check;
+    const { width, height, key } = check;
     lastError = null;
 
-    const existing = glyphs.get(glyph.key);
+    const existing = glyphs.get(key);
     if (existing) {
       existing.lastUsed = ++clock;
       return publicGlyphInfo(existing);
@@ -678,7 +813,7 @@ export function createGlyphAtlas(options = {}) {
       return fail(
         ATLAS_ADD_ERROR.GLYPH_TOO_LARGE,
         `glyph ${width}x${height} (+ padding ${padding}) exceeds page size ${maxWidth}x${maxHeight}`,
-        { width, height, key: glyph.key },
+        { width, height, key },
       );
     }
 
@@ -687,7 +822,7 @@ export function createGlyphAtlas(options = {}) {
       return fail(
         ATLAS_ADD_ERROR.MAX_PAGES,
         `maxPages (${maxPages}) reached with overflowPolicy '${overflowPolicy}'`,
-        { width, height, key: glyph.key },
+        { width, height, key },
       );
     }
 
@@ -763,52 +898,126 @@ export function createGlyphAtlas(options = {}) {
       fail(ATLAS_ADD_ERROR.MAX_PAGES, `cannot load preset page: maxPages (${maxPages}) already reached`);
       return null;
     }
-    const w = toNonNegInt(input.width, maxWidth);
-    const h = toNonNegInt(input.height, maxHeight);
-    if (w <= 0 || h <= 0) {
+    const rawWidth = safeGet(input, 'width');
+    const rawHeight = safeGet(input, 'height');
+    const w = toNonNegInt(rawWidth, maxWidth);
+    const h = toNonNegInt(rawHeight, maxHeight);
+    if (w <= 0 || h <= 0 || safeNumber(rawWidth) === null || safeNumber(rawHeight) === null) {
       throw new RangeError(`loadPresetPage width and height must be positive, got ${w}x${h}`);
     }
+    const rawFormat = safeGet(input, 'format');
     const page = makePage({
       width: w,
       height: h,
-      format: input.format || format,
-      data: input.data || null,
+      format: rawFormat || format,
+      data: safeGet(input, 'data') || null,
       preset: true,
-      source: input.source !== undefined ? input.source : (input.image !== undefined ? input.image : undefined),
+      source: safeGet(input, 'source') !== undefined ? safeGet(input, 'source') : (safeGet(input, 'image') !== undefined ? safeGet(input, 'image') : undefined),
     });
-    if (input.shelfState) {
-      page.shelf = { ...input.shelfState };
+    const rawShelfState = safeGet(input, 'shelfState');
+    if (rawShelfState && typeof rawShelfState === 'object') {
+      const cursorX = toNonNegInt(safeGet(rawShelfState, 'cursorX'), padding);
+      const cursorY = toNonNegInt(safeGet(rawShelfState, 'cursorY'), padding);
+      const shelfHeight = toNonNegInt(safeGet(rawShelfState, 'shelfHeight'), 0);
+      page.shelf = { cursorX, cursorY, shelfHeight };
     }
 
     const entries = [];
-    const raw = input.glyphs;
+    const raw = safeGet(input, 'glyphs');
     if (Array.isArray(raw)) {
-      for (const g of raw) entries.push(g);
+      try {
+        const length = safeNumber(safeGet(raw, 'length')) ?? 0;
+        for (let i = 0; i < length; i += 1) entries.push(safeGet(raw, i));
+      } catch (_e) {
+        // Hostile arrays degrade to the entries collected so far.
+      }
     } else if (raw instanceof Map) {
-      for (const [k, v] of raw.entries()) entries.push({ key: k, ...v });
+      try {
+        for (const key of raw.keys()) {
+          const value = raw.get(key);
+          const copy = value && typeof value === 'object' ? {} : {};
+          if (value && typeof value === 'object') {
+            for (const field of Object.keys(value)) {
+              const fieldValue = safeGet(value, field);
+              if (fieldValue !== undefined) copy[field] = fieldValue;
+            }
+          }
+          copy.key = key;
+          entries.push(copy);
+        }
+      } catch (_e) {
+        // Hostile maps degrade to the entries collected so far.
+      }
     } else if (raw && typeof raw === 'object') {
-      for (const [k, v] of Object.entries(raw)) entries.push({ key: k, ...v });
+      let keys = [];
+      try {
+        keys = Object.keys(raw);
+      } catch (_e) {
+        keys = [];
+      }
+      for (const key of keys) {
+        const value = safeGet(raw, key);
+        const copy = {};
+        if (value && typeof value === 'object') {
+          for (const field of Object.keys(value)) {
+            const fieldValue = safeGet(value, field);
+            if (fieldValue !== undefined) copy[field] = fieldValue;
+          }
+        }
+        copy.key = key;
+        entries.push(copy);
+      }
     }
 
     const out = [];
     for (const g of entries) {
-      if (!g || typeof g !== 'object' || g.key === undefined) continue;
+      if (!g || typeof g !== 'object') continue;
+      const glyphKey = safeGet(g, 'key');
+      if (glyphKey === undefined || glyphKey === null || typeof glyphKey === 'symbol') continue;
       let x;
       let y;
       let gw;
       let gh;
-      if (g.x === undefined && g.u0 !== undefined) {
-        x = Math.round(Number(g.u0) * page.width);
-        y = Math.round(Number(g.v0) * page.height);
-        gw = Math.round((Number(g.u1) - Number(g.u0)) * page.width);
-        gh = Math.round((Number(g.v1) - Number(g.v0)) * page.height);
+      const rawX = safeGet(g, 'x');
+      const rawU0 = safeGet(g, 'u0');
+      if (rawX === undefined && rawU0 !== undefined) {
+        const u0 = safeNumber(rawU0);
+        const v0 = safeNumber(safeGet(g, 'v0'));
+        const u1 = safeNumber(safeGet(g, 'u1'));
+        const v1 = safeNumber(safeGet(g, 'v1'));
+        if (u0 === null || v0 === null || u1 === null || v1 === null) continue;
+        x = Math.round(u0 * page.width);
+        y = Math.round(v0 * page.height);
+        gw = Math.round((u1 - u0) * page.width);
+        gh = Math.round((v1 - v0) * page.height);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(gw) || !Number.isFinite(gh)) continue;
+        if (gw < 0) gw = 0;
+        if (gh < 0) gh = 0;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
       } else {
-        x = toNonNegInt(g.x !== undefined ? g.x : g.sx, 0);
-        y = toNonNegInt(g.y !== undefined ? g.y : g.sy, 0);
-        gw = toNonNegInt(g.width !== undefined ? g.width : (g.w !== undefined ? g.w : g.bitmapWidth), 0);
-        gh = toNonNegInt(g.height !== undefined ? g.height : (g.h !== undefined ? g.h : g.bitmapHeight), 0);
+        const rawY = safeGet(g, 'y');
+        x = toNonNegInt(rawX !== undefined ? rawX : safeGet(g, 'sx'), 0);
+        y = toNonNegInt(rawY !== undefined ? rawY : safeGet(g, 'sy'), 0);
+        gw = toNonNegInt(
+          safeGet(g, 'width') !== undefined ? safeGet(g, 'width') : (safeGet(g, 'w') !== undefined ? safeGet(g, 'w') : safeGet(g, 'bitmapWidth')),
+          0,
+        );
+        gh = toNonNegInt(
+          safeGet(g, 'height') !== undefined ? safeGet(g, 'height') : (safeGet(g, 'h') !== undefined ? safeGet(g, 'h') : safeGet(g, 'bitmapHeight')),
+          0,
+        );
       }
-      const rec = recordGlyph({ ...g, width: gw, height: gh }, page, x, y, true);
+      if (x + gw > page.width || y + gh > page.height) continue;
+      const copy = {};
+      for (const field of Object.keys(g)) {
+        const value = safeGet(g, field);
+        if (value !== undefined) copy[field] = value;
+      }
+      copy.key = glyphKey;
+      copy.width = gw;
+      copy.height = gh;
+      const rec = recordGlyph(copy, page, x, y, true);
       out.push(rec);
     }
     lastError = null;
@@ -845,11 +1054,30 @@ export function createGlyphAtlas(options = {}) {
     clear,
     keyForCodePoint: codePointKey,
     ensureGlyph: (key, factoryOrDescriptor) => {
+      if (key === undefined || key === null || typeof key === 'symbol') {
+        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'ensureGlyph key is required');
+      }
       const hit = getGlyph(key);
       if (hit) return hit;
-      const desc = typeof factoryOrDescriptor === 'function' ? factoryOrDescriptor(key) : factoryOrDescriptor;
-      if (!desc) return null;
-      return addGlyph({ ...desc, key: desc.key !== undefined ? desc.key : key });
+      let desc;
+      try {
+        desc = typeof factoryOrDescriptor === 'function' ? factoryOrDescriptor(key) : factoryOrDescriptor;
+      } catch (_e) {
+        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'ensureGlyph factory failed');
+      }
+      if (!desc || typeof desc !== 'object') return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'ensureGlyph descriptor must be an object');
+      const descKey = safeGet(desc, 'key');
+      const nextKey = descKey !== undefined ? descKey : key;
+      if (nextKey === undefined || nextKey === null || typeof nextKey === 'symbol') {
+        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'ensureGlyph key is required');
+      }
+      const copy = {};
+      for (const field of Object.keys(desc)) {
+        const value = safeGet(desc, field);
+        if (value !== undefined) copy[field] = value;
+      }
+      copy.key = nextKey;
+      return addGlyph(copy);
     },
     /**
      * 通过 AirHostPlatform.rasterizeGlyph（或显式 rasterizeGlyph 注入函数）为 codePoint 确保字形已入图集。
@@ -871,45 +1099,70 @@ export function createGlyphAtlas(options = {}) {
     addGlyphFromPlatform: (platformOrFn, codePoint, font, extra = {}) => {
       const rasterize = typeof platformOrFn === 'function'
         ? platformOrFn
-        : (platformOrFn && typeof platformOrFn.rasterizeGlyph === 'function' ? platformOrFn.rasterizeGlyph.bind(platformOrFn) : null);
+        : (platformOrFn && typeof safeGet(platformOrFn, 'rasterizeGlyph') === 'function' ? safeGet(platformOrFn, 'rasterizeGlyph').bind(platformOrFn) : null);
       if (!rasterize) throw new TypeError('addGlyphFromPlatform requires platform.rasterizeGlyph or a rasterizeGlyph function');
-      const cp = typeof codePoint === 'string' ? codePoint.codePointAt(0) : codePoint;
-      if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) {
-        fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `invalid codePoint ${String(codePoint)}`);
+      const cp = normalizeIndexableCodePoint(codePoint);
+      if (cp === null) {
+        fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `invalid codePoint ${safeString(codePoint) ?? typeof codePoint}`);
         return null;
       }
       const extraOpts = extra && typeof extra === 'object' ? extra : {};
-      const provisionalKey = extraOpts.key !== undefined ? extraOpts.key : platformKeyFor(font, cp);
+      const fontFamilyCheck = font && typeof font === 'object' && safeGet(font, 'family') !== undefined && safeGet(font, 'family') !== null && safeGet(font, 'family') !== ''
+        ? safeGet(font, 'family')
+        : (font && typeof font === 'object' ? safeGet(font, 'fontFamily') : undefined);
+      if (fontFamilyCheck !== undefined && fontFamilyCheck !== null && fontFamilyCheck !== ''
+        && typeof fontFamilyCheck !== 'string' && typeof fontFamilyCheck !== 'number' && typeof fontFamilyCheck !== 'boolean' && typeof fontFamilyCheck !== 'bigint') {
+        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'invalid font family');
+      }
+      const rawExtraKey = safeGet(extraOpts, 'key');
+      if (typeof rawExtraKey === 'symbol') {
+        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'invalid glyph key');
+      }
+      const provisionalKey = rawExtraKey !== undefined ? rawExtraKey : platformKeyFor(font, cp);
+      if (provisionalKey === null || provisionalKey === undefined) {
+        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, 'invalid glyph key');
+      }
       const hit = getGlyph(provisionalKey);
       if (hit) return hit;
 
       const rasterFont = canonicalPlatformFont(font);
-      const raster = rasterize(cp, rasterFont);
+      let raster;
+      try {
+        raster = rasterize(cp, rasterFont);
+      } catch (_e) {
+        return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `rasterizeGlyph failed for codePoint ${cp}`);
+      }
       if (!raster || typeof raster !== 'object') {
         return fail(ATLAS_ADD_ERROR.INVALID_GLYPH, `rasterizeGlyph returned no glyph for codePoint ${cp}`);
       }
-      const width = raster.width !== undefined ? raster.width : (raster.bitmapWidth || 0);
-      const height = raster.height !== undefined ? raster.height : (raster.bitmapHeight || 0);
-      const data = raster.data !== undefined ? raster.data : (raster.pixels !== undefined ? raster.pixels : undefined);
+      const width = safeGet(raster, 'width') !== undefined ? safeGet(raster, 'width') : (safeGet(raster, 'bitmapWidth') || 0);
+      const height = safeGet(raster, 'height') !== undefined ? safeGet(raster, 'height') : (safeGet(raster, 'bitmapHeight') || 0);
+      const data = safeGet(raster, 'data') !== undefined ? safeGet(raster, 'data') : (safeGet(raster, 'pixels') !== undefined ? safeGet(raster, 'pixels') : undefined);
 
       // 平台栅格化器语义：bearingX/baselineY 是位图内 pen 锚点 (anchorX, anchorY)。
-      const rawAnchorX = extraOpts.anchorX !== undefined
-        ? Number(extraOpts.anchorX)
-        : (raster.bearingX !== undefined ? Number(raster.bearingX)
-          : (raster.anchorX !== undefined ? Number(raster.anchorX)
-            : (raster.left !== undefined ? -Number(raster.left) : 0)));
-      const anchorX = Number.isFinite(rawAnchorX) ? rawAnchorX : 0;
-      const rawAnchorY = extraOpts.anchorY !== undefined
-        ? Number(extraOpts.anchorY)
-        : (raster.baselineY !== undefined ? Number(raster.baselineY)
-          : (raster.anchorY !== undefined ? Number(raster.anchorY)
-            : (Number(height) + (Number(raster.bearingY) || 0))));
-      const anchorY = Number.isFinite(rawAnchorY) ? rawAnchorY : 0;
+      const anchorValue = (value) => {
+        const n = safeNumber(value);
+        return n === null || n === 0 ? 0 : n;
+      };
+      const heightForAnchor = safeNumber(height) ?? 0;
+      const rawAnchorX = safeGet(extraOpts, 'anchorX') !== undefined
+        ? safeGet(extraOpts, 'anchorX')
+        : (safeGet(raster, 'bearingX') !== undefined ? safeGet(raster, 'bearingX')
+          : (safeGet(raster, 'anchorX') !== undefined ? safeGet(raster, 'anchorX')
+            : (safeGet(raster, 'left') !== undefined ? -anchorValue(safeGet(raster, 'left')) : 0)));
+      const anchorX = anchorValue(rawAnchorX);
+      const rawAnchorY = safeGet(extraOpts, 'anchorY') !== undefined
+        ? safeGet(extraOpts, 'anchorY')
+        : (safeGet(raster, 'baselineY') !== undefined ? safeGet(raster, 'baselineY')
+          : (safeGet(raster, 'anchorY') !== undefined ? safeGet(raster, 'anchorY')
+            : heightForAnchor + anchorValue(safeGet(raster, 'bearingY'))));
+      const anchorY = anchorValue(rawAnchorY);
 
       const advance = resolvePlatformAdvance(raster, rasterFont, cp, extraOpts);
-      const canonicalKey = extraOpts.key !== undefined
-        ? extraOpts.key
-        : (typeof raster.key === 'string' && raster.key.length > 0 ? raster.key : provisionalKey);
+      const rasterKey = safeGet(raster, 'key');
+      const canonicalKey = rawExtraKey !== undefined
+        ? rawExtraKey
+        : (typeof rasterKey === 'string' && rasterKey.length > 0 ? rasterKey : provisionalKey);
 
       const entry = {
         key: canonicalKey,
@@ -929,7 +1182,7 @@ export function createGlyphAtlas(options = {}) {
       const info = addGlyph(entry);
       const stored = glyphs.get(canonicalKey);
       if (!stored) return info;
-      stored.source = raster.source || raster.bitmap || raster.image || null;
+      stored.source = safeGet(raster, 'source') || safeGet(raster, 'bitmap') || safeGet(raster, 'image') || null;
       if (canonicalKey !== provisionalKey) aliases.set(provisionalKey, canonicalKey);
       return publicGlyphInfo(stored);
     },
@@ -990,69 +1243,117 @@ export function createGlyphAtlas(options = {}) {
  * （即无描边）。本函数不做任何颜色到页面的烘焙，普通无描边文本零开销。
  */
 export function emitGlyphQuads(options = {}) {
-  const {
-    lines = [],
-    atlas,
-    originX = 0,
-    originY = 0,
-    color = [1, 1, 1, 1],
-    clipRect = null,
-    font,
-    keyResolver,
-    skipMissing = true,
-    advanceMissing = false,
-    fallbackFonts = [],
-    textStroke,
-    phases = 1,
-  } = options || {};
+  const opts = options && typeof options === 'object' ? options : {};
+  const lines = safeGet(opts, 'lines') ?? [];
+  const atlas = safeGet(opts, 'atlas');
+  const originX = safeGet(opts, 'originX') ?? 0;
+  const originY = safeGet(opts, 'originY') ?? 0;
+  const color = safeGet(opts, 'color') ?? [1, 1, 1, 1];
+  const clipRect = safeGet(opts, 'clipRect') ?? null;
+  const font = safeGet(opts, 'font');
+  const keyResolver = safeGet(opts, 'keyResolver');
+  const skipMissing = safeGet(opts, 'skipMissing') ?? true;
+  const advanceMissing = safeGet(opts, 'advanceMissing') ?? false;
+  const fallbackFonts = safeGet(opts, 'fallbackFonts') ?? [];
+  const textStroke = safeGet(opts, 'textStroke');
+  const phases = safeGet(opts, 'phases') ?? 1;
   // Only phases:4 switches to subpixel phase keys (bake `|p{phase}` suffix);
   // every other value keeps the historical phase-less lookup byte-identical.
   const fourPhase = phases === 4;
 
   const quads = [];
-  if (!atlas || typeof atlas.getGlyph !== 'function' || !Array.isArray(lines)) return quads;
+  if (!atlas || typeof safeGet(atlas, 'getGlyph') !== 'function' || !Array.isArray(lines)) return quads;
 
-  const defaultColor = Array.isArray(color) || ArrayBuffer.isView(color) ? Array.from(color) : color;
-  const baseLeft = Number(originX) || 0;
-  const baseTop = Number(originY) || 0;
+  let defaultColor = color;
+  try {
+    defaultColor = Array.isArray(color) || ArrayBuffer.isView(color) ? Array.from(color) : color;
+  } catch (_e) {
+    defaultColor = color;
+  }
+  const baseLeft = safeNumber(originX) ?? 0;
+  const baseTop = safeNumber(originY) ?? 0;
+  const finiteOrZero = (value) => {
+    const n = safeNumber(value);
+    return n === null || n === 0 ? 0 : n;
+  };
+  const cloneClipRect = () => cloneClipRectValue(clipRect);
+  const linesLength = safeNumber(safeGet(lines, 'length'));
+  if (linesLength === null) return quads;
+  const fallbackList = Array.isArray(fallbackFonts) ? fallbackFonts.slice() : [];
 
-  for (let li = 0; li < lines.length; li += 1) {
-    const line = lines[li];
-    if (!line || !Array.isArray(line.glyphs)) continue;
+  for (let li = 0; li < linesLength; li += 1) {
+    let line;
+    try {
+      line = lines[li];
+    } catch (_e) {
+      continue;
+    }
+    if (!line || typeof line !== 'object') continue;
+    const glyphsRaw = safeGet(line, 'glyphs');
+    if (!Array.isArray(glyphsRaw)) continue;
+    const glyphsLength = safeNumber(safeGet(glyphsRaw, 'length'));
+    if (glyphsLength === null) continue;
+    const glyphsSnapshot = [];
+    for (let gi = 0; gi < glyphsLength; gi += 1) {
+      try {
+        glyphsSnapshot.push(glyphsRaw[gi]);
+      } catch (_e) {
+        glyphsSnapshot.push(null);
+      }
+    }
 
     // layoutText 的 baselineY 定义为相对整个 text block 顶部的 y（lineTop + halfLeading + ascentPx）。
     // 若调用方给的是「行内 baselineY」可用 line.baselineFromTop / options.baselineMode 指定。
-    const mode = options.baselineMode || line.baselineMode || 'block-relative';
+    const mode = safeGet(opts, 'baselineMode') || safeGet(line, 'baselineMode') || 'block-relative';
     let baselineScreenY;
-    if (line.baselineScreenY !== undefined && Number.isFinite(Number(line.baselineScreenY))) {
-      baselineScreenY = Number(line.baselineScreenY);
+    const rawBaselineScreenY = safeGet(line, 'baselineScreenY');
+    const baselineScreenYNum = safeNumber(rawBaselineScreenY);
+    if (rawBaselineScreenY !== undefined && baselineScreenYNum !== null) {
+      baselineScreenY = baselineScreenYNum;
     } else if (mode === 'line-relative') {
-      const lineTop = line.top !== undefined ? Number(line.top) : li * (line.height || 0);
-      baselineScreenY = baseTop + lineTop + (Number(line.baselineY) || 0);
+      const rawTop = safeGet(line, 'top');
+      const lineTop = rawTop !== undefined ? finiteOrZero(rawTop) : li * finiteOrZero(safeGet(line, 'height'));
+      baselineScreenY = baseTop + lineTop + finiteOrZero(safeGet(line, 'baselineY'));
     } else {
-      baselineScreenY = baseTop + (Number(line.baselineY) || 0);
+      baselineScreenY = baseTop + finiteOrZero(safeGet(line, 'baselineY'));
     }
 
-    const lineLeft = line.x !== undefined ? Number(line.x) : 0;
-    for (let gi = 0; gi < line.glyphs.length; gi += 1) {
-      const g = line.glyphs[gi];
+    const rawLineX = safeGet(line, 'x');
+    const lineLeft = rawLineX !== undefined ? finiteOrZero(rawLineX) : 0;
+    for (let gi = 0; gi < glyphsSnapshot.length; gi += 1) {
+      const g = glyphsSnapshot[gi];
       if (!g || typeof g !== 'object') continue;
-      if (g.hidden === true || g.collapsed === true) continue;
+      if (safeGet(g, 'hidden') === true || safeGet(g, 'collapsed') === true) continue;
 
-      const cp = g.codePoint !== undefined
-        ? g.codePoint
-        : (g.char ? String(g.char).codePointAt(0) : undefined);
+      const rawCodePoint = safeGet(g, 'codePoint');
+      const rawChar = safeGet(g, 'char');
+      let cp;
+      if (rawCodePoint !== undefined) cp = normalizeIndexableCodePoint(rawCodePoint);
+      else if (rawChar) {
+        const charText = safeString(rawChar);
+        cp = charText ? normalizeIndexableCodePoint(charText) : null;
+      } else cp = null;
       if (cp === 10 || cp === 13) continue;
-
+      // A throwing x/penX getter makes this glyph unplaceable; skip only it
+      // instead of fabricating a pen position from a missing value.
+      const xProbe = tryGet(g, 'x');
+      const penXProbe = tryGet(g, 'penX');
+      if (!xProbe.ok || !penXProbe.ok) continue;
       let resolvedKey;
       let info = null;
-      if (g.key !== undefined && g.key !== null) {
+      const rawGlyphKey = safeGet(g, 'key');
+      if (rawGlyphKey !== undefined && rawGlyphKey !== null) {
         // 显式 key：严格命中；未命中即 missing，绝不按 codePoint 回退到其它字形
-        resolvedKey = g.key;
-        info = atlas.getGlyph(resolvedKey);
+        resolvedKey = rawGlyphKey;
+        info = safeGetGlyph(atlas, resolvedKey);
       } else if (typeof keyResolver === 'function') {
-        resolvedKey = keyResolver(g, line, font);
-        info = resolvedKey !== undefined && resolvedKey !== null ? atlas.getGlyph(resolvedKey) : null;
+        try {
+          resolvedKey = keyResolver(g, line, font);
+        } catch (_e) {
+          resolvedKey = undefined;
+          info = null;
+        }
+        info = resolvedKey !== undefined && resolvedKey !== null ? safeGetGlyph(atlas, resolvedKey) : null;
       } else {
         // phases:4 selects the subpixel variant by the glyph pen position
         // (glyph.x block-relative, or glyph.penX when present); x is quantized
@@ -1060,27 +1361,27 @@ export function emitGlyphQuads(options = {}) {
         // unchanged: the baked phase cell already carries its pen offset.
         let glyphPhase;
         if (fourPhase) {
-          const penForPhase = g.penX !== undefined && Number.isFinite(Number(g.penX))
-            ? Number(g.penX)
-            : (g.x !== undefined ? Number(g.x) : 0);
+          const rawPenX = safeGet(g, 'penX');
+          const penNum = safeNumber(rawPenX);
+          const penForPhase = penNum !== null ? penNum : finiteOrZero(safeGet(g, 'x'));
           glyphPhase = phaseForPenX(penForPhase);
         }
         // Phase mode with fallbackFonts but no primary font: the bare-codepoint
         // lookup would return an arbitrary phase variant, so go straight to the
         // exact-phase fallback chain instead.
-        info = (glyphPhase !== undefined && !font && Array.isArray(fallbackFonts) && fallbackFonts.length > 0)
+        info = (glyphPhase !== undefined && !font && fallbackList.length > 0)
           ? null
           : findGlyphForCodePoint(atlas, g, cp, font, glyphPhase);
         // 加法式回退：主 font 未命中时依次尝试 fallbackFonts（精确 key 命中优先，仍不回退裸 codePoint）
-        if (!info && Array.isArray(fallbackFonts)) {
-          for (const rawFb of fallbackFonts) {
+        if (!info && fallbackList.length > 0) {
+          for (const rawFb of fallbackList) {
             const fbFont = normalizeFallbackFont(rawFb);
             if (!fbFont || fbFont === font) continue;
             info = findGlyphForCodePoint(atlas, g, cp, fbFont, glyphPhase);
             if (info) break;
           }
         }
-        resolvedKey = info ? info.key : undefined;
+        resolvedKey = info ? safeGet(info, 'key') : undefined;
       }
 
       if (!info) {
@@ -1089,7 +1390,7 @@ export function emitGlyphQuads(options = {}) {
             x: 0, y: 0, w: 0, h: 0,
             u0: 0, v0: 0, u1: 0, v1: 0,
             color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
-            clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
+            clipRect: cloneClipRect(),
             pageIndex: -1,
             key: resolvedKey !== undefined ? resolvedKey : cp,
             codePoint: cp,
@@ -1102,63 +1403,69 @@ export function emitGlyphQuads(options = {}) {
 
       // layoutText 的 glyph.x 是文本块内相对 x（已包含行对齐偏移），所以屏幕 x = originX + glyph.x；
       // 若调用方显式给了相对行左缘的 glyph.localX（且未标 blockRelative=false）则退回 lineLeft + localX 分支。
-      const localX = g.x !== undefined ? Number(g.x) : 0;
-      const penScreenX = g.penX !== undefined && Number.isFinite(Number(g.penX))
-        ? baseLeft + Number(g.penX)
-        : (g.blockRelative === false ? baseLeft + lineLeft + localX : baseLeft + localX);
+      const rawGlyphX = safeGet(g, 'x');
+      const localX = rawGlyphX !== undefined ? finiteOrZero(rawGlyphX) : 0;
+      const rawPenX = safeGet(g, 'penX');
+      const penXNum = safeNumber(rawPenX);
+      const penScreenX = rawPenX !== undefined && penXNum !== null
+        ? baseLeft + penXNum
+        : (safeGet(g, 'blockRelative') === false ? baseLeft + lineLeft + localX : baseLeft + localX);
 
-      const penOffset = info.penOffsetX !== undefined && Number.isFinite(Number(info.penOffsetX))
-        ? Number(info.penOffsetX)
-        : (Number(info.bearingX) || 0);
+      const rawInfoPenOffset = safeGet(info, 'penOffsetX');
+      const infoPenOffsetNum = safeNumber(rawInfoPenOffset);
+      const penOffset = rawInfoPenOffset !== undefined && infoPenOffsetNum !== null
+        ? infoPenOffsetNum
+        : finiteOrZero(safeGet(info, 'bearingX'));
       const quadLeft = penScreenX + penOffset;
-      const quadTop = baselineScreenY - (Number(info.baselineY) || 0);
+      const quadTop = baselineScreenY - finiteOrZero(safeGet(info, 'baselineY'));
 
       // Per-glyph textStroke wins over the run-level option; missing glyphs
       // never reach here, so stroke quads always pair with a real glyph cell.
       let stroke = null;
-      const rawStroke = g.textStroke !== undefined && g.textStroke !== null ? g.textStroke : textStroke;
+      const rawGlyphStroke = safeGet(g, 'textStroke');
+      const rawStroke = rawGlyphStroke !== undefined && rawGlyphStroke !== null ? rawGlyphStroke : textStroke;
       if (rawStroke !== undefined && rawStroke !== null) {
         stroke = normalizeTextStroke(rawStroke, defaultColor);
       }
 
       let emitX = quadLeft;
       let emitY = quadTop;
-      let emitW = info.width;
-      let emitH = info.height;
-      let emitU0 = info.u0;
-      let emitV0 = info.v0;
-      let emitU1 = info.u1;
-      let emitV1 = info.v1;
-      if (stroke && info.width > 0 && info.height > 0) {
+      let emitW = safeGet(info, 'width');
+      let emitH = safeGet(info, 'height');
+      let emitU0 = safeGet(info, 'u0');
+      let emitV0 = safeGet(info, 'v0');
+      let emitU1 = safeGet(info, 'u1');
+      let emitV1 = safeGet(info, 'v1');
+      if (stroke && emitW > 0 && emitH > 0) {
         // Expand the quad by width on every side so the renderer's SDF
         // stroke branch has pixels to color; shift UVs by the same ratio so
         // the glyph body samples identically. The expanded ring samples the
         // page neighborhood (padding/transparent), never the glyph ink.
         const sw = stroke.width;
-        const pageW = info.width / Math.max(1e-9, info.u1 - info.u0 || 1);
-        const pageH = info.height / Math.max(1e-9, info.v1 - info.v0 || 1);
+        const pageW = emitW / Math.max(1e-9, emitU1 - emitU0 || 1);
+        const pageH = emitH / Math.max(1e-9, emitV1 - emitV0 || 1);
         emitX = quadLeft - sw;
         emitY = quadTop - sw;
-        emitW = info.width + sw * 2;
-        emitH = info.height + sw * 2;
-        emitU0 = info.u0 - sw / pageW;
-        emitV0 = info.v0 - sw / pageH;
-        emitU1 = info.u1 + sw / pageW;
-        emitV1 = info.v1 + sw / pageH;
+        emitW = emitW + sw * 2;
+        emitH = emitH + sw * 2;
+        emitU0 = emitU0 - sw / pageW;
+        emitV0 = emitV0 - sw / pageH;
+        emitU1 = emitU1 + sw / pageW;
+        emitV1 = emitV1 + sw / pageH;
       } else {
         stroke = null;
       }
       const strokeExtra = stroke
         ? {
-          pageIndex: info.pageIndex,
-          key: info.key,
+          pageIndex: safeGet(info, 'pageIndex'),
+          key: safeGet(info, 'key'),
           codePoint: cp,
           textStroke: { width: stroke.width, color: stroke.color.slice() },
           strokeVisible: true,
         }
         : {
-          pageIndex: info.pageIndex,
-          key: info.key,
+          pageIndex: safeGet(info, 'pageIndex'),
+          key: safeGet(info, 'key'),
           codePoint: cp,
         };
       quads.push(makeContractObject(
@@ -1172,13 +1479,41 @@ export function emitGlyphQuads(options = {}) {
           u1: emitU1,
           v1: emitV1,
           color: Array.isArray(defaultColor) ? defaultColor.slice() : defaultColor,
-          clipRect: clipRect ? (Array.isArray(clipRect) ? clipRect.slice() : { ...clipRect }) : clipRect,
+          clipRect: cloneClipRect(),
         },
         strokeExtra,
       ));
     }
   }
   return quads;
+}
+
+function safeGetGlyph(atlas, key) {
+  const getGlyphFn = safeGet(atlas, 'getGlyph');
+  if (typeof getGlyphFn !== 'function') return null;
+  try {
+    return getGlyphFn.call(atlas, key);
+  } catch (_e) {
+    return null;
+  }
+}
+
+function cloneClipRectValue(clipRect) {
+  if (!clipRect) return clipRect ?? null;
+  try {
+    if (Array.isArray(clipRect)) return clipRect.slice();
+    if (typeof clipRect === 'object') {
+      const copy = {};
+      for (const key of Object.keys(clipRect)) {
+        const value = safeGet(clipRect, key);
+        if (value !== undefined) copy[key] = value;
+      }
+      return copy;
+    }
+    return clipRect;
+  } catch (_e) {
+    return null;
+  }
 }
 
 // fallbackFonts 条目归一：字符串族名转 `{ family }`（与空串/空白/非对象/无标识对象一律跳过），对象原样保留。
@@ -1188,43 +1523,57 @@ function normalizeFallbackFont(fb) {
     return family ? { family } : null;
   }
   if (!fb || typeof fb !== 'object') return null;
-  const hasFamily = (fb.family !== undefined && fb.family !== null && fb.family !== '')
-    || (fb.fontFamily !== undefined && fb.fontFamily !== null && fb.fontFamily !== '');
-  if (!hasFamily && fb.keyPrefix === undefined && fb.cacheKey === undefined) return null;
-  return fb;
+  try {
+    const family = safeGet(fb, 'family');
+    const fontFamily = safeGet(fb, 'fontFamily');
+    const hasFamily = (family !== undefined && family !== null && family !== '')
+      || (fontFamily !== undefined && fontFamily !== null && fontFamily !== '');
+    if (!hasFamily && safeGet(fb, 'keyPrefix') === undefined && safeGet(fb, 'cacheKey') === undefined) return null;
+    return fb;
+  } catch (_e) {
+    return null;
+  }
 }
 
 function findGlyphForCodePoint(atlas, g, cp, font, phase) {
+  const normalizedCp = normalizeIndexableCodePoint(cp);
   if (font && typeof font === 'object') {
-    if (cp === undefined) return null;
+    if (normalizedCp === null) return null;
     const candidates = phase === undefined || phase === null
-      ? fontKeyCandidates(font, cp)
-      : fontKeyCandidatesForPhase(font, cp, phase);
+      ? fontKeyCandidates(font, normalizedCp)
+      : fontKeyCandidatesForPhase(font, normalizedCp, phase);
     for (const k of candidates) {
-      const info = atlas.getGlyph(k);
+      const info = safeGetGlyph(atlas, k);
       if (info) return info;
     }
     // 显式指定 font 但图集里没有该 font/size 的字形：返回 null 交由 skipMissing 处理，
     // 绝不按裸 codePoint 回退到其它字号或字体的字形；相位模式下同样不回退其它相位。
     return null;
   }
-  if (cp === undefined) {
-    if (g.char !== undefined && g.char !== null) return atlas.getGlyph(g.char);
+  const rawChar = safeGet(g, 'char');
+  if (normalizedCp === null) {
+    if (rawChar !== undefined && rawChar !== null) return safeGetGlyph(atlas, rawChar);
     return null;
   }
   const cands = [];
-  if (g.char !== undefined && g.char !== null) cands.push(g.char);
-  cands.push(String.fromCodePoint(cp));
-  cands.push(cp);
-  cands.push(`cp:${cp}`);
+  if (rawChar !== undefined && rawChar !== null) cands.push(rawChar);
+  cands.push(String.fromCodePoint(normalizedCp));
+  cands.push(normalizedCp);
+  cands.push(`cp:${normalizedCp}`);
   for (const k of cands) {
-    const info = atlas.getGlyph(k);
+    const info = safeGetGlyph(atlas, k);
     if (info) return info;
   }
-  if (typeof atlas.keyForCodePoint === 'function') {
-    const cpKey = atlas.keyForCodePoint(cp);
+  const keyForCodePointFn = safeGet(atlas, 'keyForCodePoint');
+  if (typeof keyForCodePointFn === 'function') {
+    let cpKey = null;
+    try {
+      cpKey = keyForCodePointFn.call(atlas, normalizedCp);
+    } catch (_e) {
+      cpKey = null;
+    }
     if (cpKey !== null && cpKey !== undefined) {
-      const info = atlas.getGlyph(cpKey);
+      const info = safeGetGlyph(atlas, cpKey);
       if (info) return info;
     }
   }

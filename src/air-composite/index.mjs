@@ -55,6 +55,10 @@ export {
   FILTER_MAX_OPS,
   IDENTITY_COLOR_MATRIX,
   IDENTITY_COLOR_OFFSET,
+  isIdentityColorMatrix,
+  isIdentityFilterDescriptor,
+  isIdentityFilterPlan,
+  hasIndependentGroupLayerReason,
 } from './filters.mjs';
 
 export {

@@ -339,8 +339,16 @@ export const STYLE_FIELD_ENUM = Object.freeze({
   MAX_H_U: UNIT,
 });
 
+function isWholeRecordCapacity(capacity) {
+  return Number.isInteger(capacity) && capacity >= STYLE_STRIDE_U32;
+}
+
 function resolveViews(record) {
   if (record instanceof ArrayBuffer) {
+    // SharedArrayBuffer is deliberately not this branch: `instanceof
+    // ArrayBuffer` excludes it, matching the pooled-record callers that
+    // gate on `instanceof ArrayBuffer` themselves. A bare SAB has no route
+    // below and falls through to the documented TypeError.
     return {
       f32: new Float32Array(record),
       u32: new Uint32Array(record),
@@ -362,38 +370,116 @@ function resolveViews(record) {
       return resolveViews(record.buffer);
     }
     if (record.f32 && record.u32) {
-      return {
-        f32: record.f32,
-        u32: record.u32,
-        i32: record.i32 || new Int32Array(record.u32.buffer, record.u32.byteOffset, record.u32.length),
-      };
+      const expected = record.buffer instanceof ArrayBuffer ? record.buffer : null;
+      const u32 = record.u32;
+      const f32 = record.f32;
+      const i32 = record.i32;
+      const u32Buf = u32 && u32.buffer;
+      const f32Buf = f32 && f32.buffer;
+      const i32Buf = i32 && i32.buffer;
+      // Two admission classes, both preserved from the pre-hardening
+      // contract:
+      //  - real records: f32/u32(/i32) are typed views over one buffer and,
+      //    when a `buffer` field is present, over that buffer (pooled
+      //    records declare it) — split writes cannot diverge;
+      //  - legacy test doubles: plain JS arrays (M679 untyped-slot records)
+      //    and disjoint typed views with no `buffer` field (air-input
+      //    "fake record" fixtures). They carry no backing store to diverge
+      //    from, so they stay accepted exactly as before.
+      const typedViews = ArrayBuffer.isView(u32) && ArrayBuffer.isView(f32)
+        && (!i32 || ArrayBuffer.isView(i32));
+      const sameBuffer = !typedViews
+        || (!expected ? true : (u32Buf === f32Buf && expected === u32Buf
+          && (!i32Buf || i32Buf === u32Buf)));
+      const sameWord = (view) => view && typeof view.length === 'number'
+        && (view.byteOffset === undefined || view.byteOffset % 4 === 0);
+      const sameOffset = (!typedViews || u32.byteOffset === f32.byteOffset)
+        && (!typedViews || !i32Buf || i32.byteOffset === u32.byteOffset);
+      const u32Len = u32 && u32.length;
+      const f32Len = f32 && f32.length;
+      const i32Len = i32 ? i32.length : u32Len;
+      const sameLen = u32Len === f32Len && i32Len === u32Len;
+      if (sameBuffer && sameWord(u32) && sameWord(f32) && sameOffset && sameLen) {
+        let derivedI32 = i32;
+        if (!derivedI32) {
+          try {
+            derivedI32 = new Int32Array(u32Buf, u32.byteOffset, u32Len);
+          } catch {
+            derivedI32 = u32; // untyped doubles: index reads still work
+          }
+        }
+        return { f32, u32, i32: derivedI32, legacyDouble: !typedViews };
+      }
+      // A typed wrapper whose views contradict the declared record (split
+      // buffers, mismatched offsets/lengths) is not a StyleRecord. Fall
+      // through to the TypeError below; historically this shape was
+      // silently accepted and f32/u32 writes diverged.
     }
   }
   throw new TypeError('StyleRecord must be {buffer,f32,u32}, a TypedArray, or an ArrayBuffer');
 }
 
+function assertStyleIndex(index) {
+  if (!Number.isInteger(index) || index < 0 || index >= STYLE_STRIDE_U32) {
+    throw new RangeError(`StyleRecord index must be an integer in [0, ${STYLE_STRIDE_U32}), got ${String(index)}`);
+  }
+}
+
+function assertRecordCapacity(views, forDefaults) {
+  const { f32, u32, i32 } = views;
+  const legacyDouble = views.legacyDouble === true;
+  // Legacy untyped doubles (plain arrays, no .buffer): the derived i32
+  // aliases u32, so judge capacity by the real f32/u32 lengths only.
+  const short = !isWholeRecordCapacity(u32 && u32.length)
+    || !isWholeRecordCapacity(f32 && f32.length)
+    || (!legacyDouble && !isWholeRecordCapacity(i32 && i32.length));
+  if (short) {
+    throw new RangeError(forDefaults
+      ? `StyleRecord too short for writeStyleDefaults: need ${STYLE_STRIDE_U32} words per view`
+      : `StyleRecord too short: need ${STYLE_STRIDE_U32} words per view`);
+  }
+}
+
 export function readStyleF32(record, index) {
-  return resolveViews(record).f32[index];
+  assertStyleIndex(index);
+  const views = resolveViews(record);
+  assertRecordCapacity(views, false);
+  return views.f32[index];
 }
 
 export function writeStyleF32(record, index, value) {
-  resolveViews(record).f32[index] = value;
+  assertStyleIndex(index);
+  const views = resolveViews(record);
+  assertRecordCapacity(views, false);
+  views.f32[index] = value;
 }
 
 export function readStyleU32(record, index) {
-  return resolveViews(record).u32[index];
+  assertStyleIndex(index);
+  const views = resolveViews(record);
+  assertRecordCapacity(views, false);
+  return views.u32[index];
 }
 
 export function writeStyleU32(record, index, value) {
-  resolveViews(record).u32[index] = value >>> 0;
+  assertStyleIndex(index);
+  const views = resolveViews(record);
+  assertRecordCapacity(views, false);
+  views.u32[index] = value >>> 0;
 }
 
 export function readStyleI32(record, index) {
-  return resolveViews(record).i32[index];
+  assertStyleIndex(index);
+  const views = resolveViews(record);
+  assertRecordCapacity(views, false);
+  return views.i32[index];
 }
 
 export function writeStyleI32(record, index, value) {
-  resolveViews(record).i32[index] = value | 0;
+  assertStyleIndex(index);
+  const views = resolveViews(record);
+  assertRecordCapacity(views, false);
+  views.i32[index] = value | 0;
 }
 
 export function createStyleRecord() {
@@ -409,7 +495,9 @@ export function createStyleRecord() {
 }
 
 export function writeStyleDefaults(record) {
-  const { f32, u32, i32 } = resolveViews(record);
+  const views = resolveViews(record);
+  assertRecordCapacity(views, true);
+  const { f32, u32, i32 } = views;
   u32.fill(0, 0, STYLE_STRIDE_U32);
 
   u32[STYLE_U32.DISPLAY] = DISPLAY.BLOCK;

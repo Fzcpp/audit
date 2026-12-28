@@ -98,6 +98,11 @@ function canMergeSlotPatch(prev, next) {
 
 function mergeTwoSlotPatches(prev, next) {
   const merged = { ...prev, ...next };
+  // An explicit undefined on next must not erase a defined prev field: the
+  // canMergeSlotPatch guard treats undefined as "unspecified" on either side.
+  for (const key of Object.keys(merged)) {
+    if (merged[key] === undefined && prev[key] !== undefined) merged[key] = prev[key];
+  }
   merged.slotUpdates = mergeSlotUpdates(prev.slotUpdates, next.slotUpdates);
   if (prev.slotData || next.slotData) {
     merged.slotData = { ...(prev.slotData || {}), ...(next.slotData || {}) };
@@ -136,6 +141,9 @@ function buildComposed(prev, next) {
 }
 
 export function mergeCommitDescriptors(prev, next, context = {}) {
+  if (next === null || next === undefined || typeof next !== 'object') {
+    throw new TypeError('mergeCommitDescriptors: next descriptor must be an object');
+  }
   if (prev === undefined) return next;
   const lastCommittedHtml = isPlainObject(context) ? context.lastCommittedHtml : undefined;
 
@@ -198,10 +206,35 @@ export function createCommitQueue(options = {}) {
   }
 
   const pending = new Map();
-  const flushCountByHost = Object.create(null);
+  // Flush counts are keyed by the exact host id (Map key identity) so numeric
+  // host 2 and string host '2' never alias; object/Symbol ids keep their own
+  // counts too. Snapshots keep the historical plain key for string hosts and
+  // use an 'id:number' key for numeric hosts so both stay readable.
+  const flushCounts = new Map();
+  let flushCountSeq = 0;
+  const countKeyOf = (hostId) => {
+    if (typeof hostId === 'string') return `s:${hostId}`;
+    if (typeof hostId === 'number') return `n:${hostId}`;
+    flushCountSeq += 1;
+    return `o#${flushCountSeq}`;
+  };
+  const setOwn = (obj, key, value) => {
+    Object.defineProperty(obj, key, { value, enumerable: true, configurable: true, writable: true });
+  };
+  const flushCountSnapshot = () => {
+    const out = {};
+    for (const rec of flushCounts.values()) {
+      if (rec.count <= 0) continue;
+      if (typeof rec.hostId === 'string') setOwn(out, rec.hostId, rec.count);
+      else if (typeof rec.hostId === 'number') setOwn(out, `${rec.hostId}:number`, rec.count);
+      else setOwn(out, rec.countKey, rec.count);
+    }
+    return out;
+  };
   const lastCommittedHtmlByHost = new Map();
   if (options.initialHtmlByHost instanceof Map) {
     for (const [key, value] of options.initialHtmlByHost.entries()) {
+      if (key === undefined || key === null) continue;
       if (typeof value === 'string') lastCommittedHtmlByHost.set(key, value);
     }
   } else if (isPlainObject(options.initialHtmlByHost)) {
@@ -217,10 +250,12 @@ export function createCommitQueue(options = {}) {
   const now = () => (typeof clock === 'function' ? clock() : null);
 
   const bumpFlushCount = (hostId) => {
-    if (typeof hostId === 'string' || typeof hostId === 'number') {
-      const key = String(hostId);
-      flushCountByHost[key] = (flushCountByHost[key] || 0) + 1;
+    let rec = flushCounts.get(hostId);
+    if (!rec) {
+      rec = { hostId, countKey: countKeyOf(hostId), count: 0 };
+      flushCounts.set(hostId, rec);
     }
+    rec.count += 1;
   };
 
   let flushing = false;
@@ -228,7 +263,7 @@ export function createCommitQueue(options = {}) {
     flushedCount: 0,
     coalescedCount: 0,
     descriptors: [],
-    flushCountByHost: { ...flushCountByHost },
+    flushCountByHost: flushCountSnapshot(),
     deferred: true,
   });
 
@@ -256,7 +291,10 @@ export function createCommitQueue(options = {}) {
             : undefined;
           flushFn(entry.hostId, entry.descriptor);
         } catch (err) {
-          pending.set(key, entry);
+          // Preserve a write re-enqueued for this host during flushFn: the
+          // live entry supersedes the in-flight one. Only restore when the
+          // slot is still empty (plain failed flush).
+          if (!pending.has(key)) pending.set(key, entry);
           throw err;
         }
         coalescedCount += Math.max(0, entry.count - 1);
@@ -273,12 +311,15 @@ export function createCommitQueue(options = {}) {
       flushing = false;
     }
 
-    return { flushedCount, coalescedCount, descriptors, flushCountByHost: { ...flushCountByHost } };
+    return { flushedCount, coalescedCount, descriptors, flushCountByHost: flushCountSnapshot() };
   };
 
   const api = {
     enqueue(hostId, descriptor) {
       assertHostId(hostId);
+      if (descriptor === null || descriptor === undefined || typeof descriptor !== 'object') {
+        throw new TypeError('enqueue: descriptor must be an object');
+      }
       const t = now();
       const hadCommitted = lastCommittedHtmlByHost.has(hostId);
       const priorCommitted = hadCommitted ? lastCommittedHtmlByHost.get(hostId) : undefined;
@@ -354,7 +395,8 @@ export function createCommitQueue(options = {}) {
     setCommittedHtml(hostId, html) {
       assertHostId(hostId);
       if (html === undefined || html === null) lastCommittedHtmlByHost.delete(hostId);
-      else lastCommittedHtmlByHost.set(hostId, String(html));
+      else if (typeof html === 'string') lastCommittedHtmlByHost.set(hostId, html);
+      else throw new TypeError('setCommittedHtml: html must be a string');
     },
 
     getCommittedHtml(hostId) {
@@ -362,9 +404,8 @@ export function createCommitQueue(options = {}) {
     },
 
     getFlushCount(hostId) {
-      if (typeof hostId !== 'string' && typeof hostId !== 'number') return 0;
-      const count = flushCountByHost[String(hostId)];
-      return typeof count === 'number' ? count : 0;
+      const rec = flushCounts.get(hostId);
+      return rec && typeof rec.count === 'number' ? rec.count : 0;
     },
 
     clear(hostId) {
@@ -382,7 +423,7 @@ export function createCommitQueue(options = {}) {
         totalEnqueued,
         totalFlushed,
         totalCoalesced,
-        flushCountByHost: { ...flushCountByHost },
+        flushCountByHost: flushCountSnapshot(),
       };
     },
   };
@@ -390,14 +431,16 @@ export function createCommitQueue(options = {}) {
   Object.defineProperty(api, 'flushCountByHost', {
     enumerable: true,
     get() {
-      return { ...flushCountByHost };
+      return flushCountSnapshot();
     },
   });
 
   Object.defineProperty(api, 'lastCommittedHtmlByHost', {
     enumerable: true,
     get() {
-      return lastCommittedHtmlByHost;
+      const out = {};
+      for (const [hostId, html] of lastCommittedHtmlByHost.entries()) setOwn(out, hostId, html);
+      return out;
     },
   });
 

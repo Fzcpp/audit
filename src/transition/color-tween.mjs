@@ -82,6 +82,698 @@ export function linearLightToSrgb(c) {
   return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
 }
 
+// ---------------------------------------------------------------------------
+// CSS <color> parsing and interpolation (CSS Color 4, CSS Transitions 1).
+//
+// Coordinate conventions (audited and fixed by existing module + WPT contracts):
+// - Numeric arrays `[r, g, b, a]` in this module and its consumers are STRAIGHT
+//   (unpremultiplied) gamma-encoded sRGB in [0, 1] (same as field-mapper/values.mjs,
+//   air-style/values.mjs parseColor, text-pack, and ColorTransitionTrack's view lanes).
+// - CSS transitions interpolate in premultiplied sRGB by default (CSS Color 4 §13.5,
+//   WPT color-transition-premultiplied.html and Web Animations `colorType`:
+//   `transparent` -> `green` midpoint is `rgba(0, 128, 0, 0.5)`, and
+//   `#ff000066` -> `#0000ffcc` midpoint is `rgba(85, 0, 170, 0.6)`). Premultiplied
+//   interpolation multiplies RGB by alpha BEFORE mixing and divides by interpolated
+//   alpha AFTER mixing, so hidden RGB of an `alpha = 0` endpoint (e.g. `transparent`
+//   black `[0,0,0,0]` or `rgba(255,0,0,0)`) never bleeds hue/darkness into visible
+//   interior frames. When interpolated alpha <= 0 (only reachable with zero-alpha
+//   endpoints for t in [0,1]), premultiplied RGB is 0 so straight RGB is [0,0,0]
+//   (never NaN, never garbage hue). `premul: false` selects straight (non-premultiplied)
+//   component-wise sRGB mixing (note: CSS Color 4 §13.5 premultiplies in sRGB; the
+//   non-premultiplied model is offered for explicit callers only).
+// - Interpolation space defaults to `'srgb'` (CSS Color 4 §13.3 compatibility rule for
+//   hex/named/rgb()/hsl() without missing components and WPT `colorType`, which
+//   interpolates `hsl(0,100%,50%)` -> `hsl(240,100%,50%)` as `rgb(128,0,128)` at t=0.5).
+//   Passing `space: 'hsl'` interpolates explicitly in polar HSL (CSS Color 4 §13.5 polar
+//   premultiplication: hue is NOT premultiplied, S and L ARE premultiplied; powerless
+//   hue at S=0 takes the other endpoint's hue; hue arc defaults to `'shorter'`).
+// - `mixRgba(a, b, t, out4, premul)` below/above remains the low-level UNCLAMPED numeric
+//   mixer used by ColorTransitionTrack (easing overshoot extrapolates; callers own gamut).
+//   The CSS-level helpers (`interpolateCssColor`, `mixCssColor`) clamp progress `t` to
+//   [0, 1] and output channels to [0, 1] and never return NaN for finite inputs.
+
+export const NAMED_COLORS = Object.freeze({
+  aliceblue: '#f0f8ff', antiquewhite: '#faebd7', aqua: '#00ffff', aquamarine: '#7fffd4',
+  azure: '#f0ffff', beige: '#f5f5dc', bisque: '#ffe4c4', black: '#000000',
+  blanchedalmond: '#ffebcd', blue: '#0000ff', blueviolet: '#8a2be2', brown: '#a52a2a',
+  burlywood: '#deb887', cadetblue: '#5f9ea0', chartreuse: '#7fff00', chocolate: '#d2691e',
+  coral: '#ff7f50', cornflowerblue: '#6495ed', cornsilk: '#fff8dc', crimson: '#dc143c',
+  cyan: '#00ffff', darkblue: '#00008b', darkcyan: '#008b8b', darkgoldenrod: '#b8860b',
+  darkgray: '#a9a9a9', darkgreen: '#006400', darkgrey: '#a9a9a9', darkkhaki: '#bdb76b',
+  darkmagenta: '#8b008b', darkolivegreen: '#556b2f', darkorange: '#ff8c00', darkorchid: '#9932cc',
+  darkred: '#8b0000', darksalmon: '#e9967a', darkseagreen: '#8fbc8f', darkslateblue: '#483d8b',
+  darkslategray: '#2f4f4f', darkslategrey: '#2f4f4f', darkturquoise: '#00ced1', darkviolet: '#9400d3',
+  deeppink: '#ff1493', deepskyblue: '#00bfff', dimgray: '#696969', dimgrey: '#696969',
+  dodgerblue: '#1e90ff', firebrick: '#b22222', floralwhite: '#fffaf0', forestgreen: '#228b22',
+  fuchsia: '#ff00ff', gainsboro: '#dcdcdc', ghostwhite: '#f8f8ff', gold: '#ffd700',
+  goldenrod: '#daa520', gray: '#808080', green: '#008000', greenyellow: '#adff2f',
+  grey: '#808080', honeydew: '#f0fff0', hotpink: '#ff69b4', indianred: '#cd5c5c',
+  indigo: '#4b0082', ivory: '#fffff0', khaki: '#f0e68c', lavender: '#e6e6fa',
+  lavenderblush: '#fff0f5', lawngreen: '#7cfc00', lemonchiffon: '#fffacd', lightblue: '#add8e6',
+  lightcoral: '#f08080', lightcyan: '#e0ffff', lightgoldenrodyellow: '#fafad2', lightgray: '#d3d3d3',
+  lightgreen: '#90ee90', lightgrey: '#d3d3d3', lightpink: '#ffb6c1', lightsalmon: '#ffa07a',
+  lightseagreen: '#20b2aa', lightskyblue: '#87cefa', lightslategray: '#778899', lightslategrey: '#778899',
+  lightsteelblue: '#b0c4de', lightyellow: '#ffffe0', lime: '#00ff00', limegreen: '#32cd32',
+  linen: '#faf0e6', magenta: '#ff00ff', maroon: '#800000', mediumaquamarine: '#66cdaa',
+  mediumblue: '#0000cd', mediumorchid: '#ba55d3', mediumpurple: '#9370db', mediumseagreen: '#3cb371',
+  mediumslateblue: '#7b68ee', mediumspringgreen: '#00fa9a', mediumturquoise: '#48d1cc', mediumvioletred: '#c71585',
+  midnightblue: '#191970', mintcream: '#f5fffa', mistyrose: '#ffe4e1', moccasin: '#ffe4b5',
+  navajowhite: '#ffdead', navy: '#000080', oldlace: '#fdf5e6', olive: '#808000',
+  olivedrab: '#6b8e23', orange: '#ffa500', orangered: '#ff4500', orchid: '#da70d6',
+  palegoldenrod: '#eee8aa', palegreen: '#98fb98', paleturquoise: '#afeeee', palevioletred: '#db7093',
+  papayawhip: '#ffefd5', peachpuff: '#ffdab9', peru: '#cd853f', pink: '#ffc0cb',
+  plum: '#dda0dd', powderblue: '#b0e0e6', purple: '#800080', rebeccapurple: '#663399',
+  red: '#ff0000', rosybrown: '#bc8f8f', royalblue: '#4169e1', saddlebrown: '#8b4513',
+  salmon: '#fa8072', sandybrown: '#f4a460', seagreen: '#2e8b57', seashell: '#fff5ee',
+  sienna: '#a0522d', silver: '#c0c0c0', skyblue: '#87ceeb', slateblue: '#6a5acd',
+  slategray: '#708090', slategrey: '#708090', snow: '#fffafa', springgreen: '#00ff7f',
+  steelblue: '#4682b4', tan: '#d2b48c', teal: '#008080', thistle: '#d8bfd8',
+  tomato: '#ff6347', turquoise: '#40e0d0', violet: '#ee82ee', wheat: '#f5deb3',
+  white: '#ffffff', whitesmoke: '#f5f5f5', yellow: '#ffff00', yellowgreen: '#9acd32',
+});
+
+const CSS_NUM_SRC = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
+const CSS_NUM_UNIT_RE = new RegExp(`^(${CSS_NUM_SRC})([a-zA-Z%]*)$`);
+const CSS_CURRENT_COLOR_MAX_DEPTH = 16;
+
+function clamp01(n) {
+  if (!(n > 0)) return 0;
+  return n >= 1 ? 1 : n;
+}
+
+function normalizeHueDeg(deg) {
+  if (!Number.isFinite(deg)) return 0;
+  const r = deg % 360;
+  if (r === 0) return 0;
+  return r < 0 ? r + 360 : r;
+}
+
+function stripCssComments(text) {
+  return text.replace(/\/\*[\s\S]*?(?:\*\/|$)/g, ' ');
+}
+
+function isPlainObjectLike(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v);
+}
+
+function colorComponentFromRgbaLike(input, label) {
+  const out = new Array(4);
+  if (input !== null && typeof input === 'object' && typeof input.length === 'number' && input.length >= 3) {
+    out[0] = input[0];
+    out[1] = input[1];
+    out[2] = input[2];
+    out[3] = input.length >= 4 ? input[3] : 1;
+  } else if (isPlainObjectLike(input) && ('r' in input || 'R' in input || 'g' in input || 'G' in input || 'b' in input || 'B' in input)) {
+    out[0] = input.r !== undefined ? input.r : input.R;
+    out[1] = input.g !== undefined ? input.g : input.G;
+    out[2] = input.b !== undefined ? input.b : input.B;
+    out[3] = input.a !== undefined ? input.a : (input.alpha !== undefined ? input.alpha : (input.A !== undefined ? input.A : 1));
+  } else {
+    throw new TypeError(`${label}: expected CSS color string or [r,g,b,a] array/object, got ${typeof input}`);
+  }
+  for (let i = 0; i < 4; i += 1) {
+    if (typeof out[i] !== 'number' || !Number.isFinite(out[i])) {
+      throw new RangeError(`${label}: color channel ${i} must be a finite number, got ${String(out[i])}`);
+    }
+    out[i] = clamp01(out[i]);
+  }
+  return out;
+}
+
+function resolveCurrentColor(currentColor, label, seen) {
+  // Unwrap object-form context wrappers iteratively (not recursively) so cyclic
+  // or arbitrarily deep `{ currentColor: ... }` chains hit the same documented
+  // depth/cycle RangeErrors as the string path instead of overflowing the stack.
+  while (isPlainObjectLike(currentColor) && !('r' in currentColor) && !('g' in currentColor) && !('b' in currentColor)
+    && ('currentColor' in currentColor || 'currentColorRaw' in currentColor || 'color' in currentColor)) {
+    if (seen.has(currentColor)) {
+      throw new RangeError(`${label}: cyclic or unresolved currentColor reference`);
+    }
+    if (seen.size >= CSS_CURRENT_COLOR_MAX_DEPTH) {
+      throw new RangeError(`${label}: currentColor resolution depth exceeded`);
+    }
+    seen.add(currentColor);
+    currentColor = currentColor.currentColor !== undefined ? currentColor.currentColor
+      : (currentColor.currentColorRaw !== undefined ? currentColor.currentColorRaw : currentColor.color);
+  }
+  if (currentColor === undefined || currentColor === null) {
+    throw new RangeError(`${label}: currentColor requires a currentColor context value`);
+  }
+  if (typeof currentColor === 'string') {
+    const t = stripCssComments(currentColor.replace(/\r\n?/g, '\n')).trim();
+    const key = t.toLowerCase();
+    if (!key || key === 'currentcolor' || seen.has(key)) {
+      throw new RangeError(`${label}: cyclic or unresolved currentColor reference`);
+    }
+    if (seen.size >= CSS_CURRENT_COLOR_MAX_DEPTH) {
+      throw new RangeError(`${label}: currentColor resolution depth exceeded`);
+    }
+    seen.add(key);
+    const out = parseCssColorInternal(t, undefined, seen, label);
+    seen.delete(key);
+    return out;
+  }
+  return colorComponentFromRgbaLike(currentColor, label);
+}
+
+function parseCssHex(text, label) {
+  const hex = text.slice(1);
+  if (!/^[0-9a-fA-F]+$/.test(hex)) throw new RangeError(`${label}: invalid hex digits in "${text}"`);
+  if (hex.length === 3 || hex.length === 4) {
+    const r = parseInt(hex[0] + hex[0], 16) / 255;
+    const g = parseInt(hex[1] + hex[1], 16) / 255;
+    const b = parseInt(hex[2] + hex[2], 16) / 255;
+    const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
+    return [r, g, b, a];
+  }
+  if (hex.length === 6 || hex.length === 8) {
+    const r = parseInt(hex.slice(0, 2), 16) / 255;
+    const g = parseInt(hex.slice(2, 4), 16) / 255;
+    const b = parseInt(hex.slice(4, 6), 16) / 255;
+    const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
+    return [r, g, b, a];
+  }
+  throw new RangeError(`${label}: hex color must have 3, 4, 6 or 8 digits, got "${text}"`);
+}
+
+function extractCssFunctionCall(text, label) {
+  const open = text.indexOf('(');
+  if (open <= 0 || text.charCodeAt(text.length - 1) !== 41) {
+    throw new RangeError(`${label}: malformed color function "${text}"`);
+  }
+  let depth = 0;
+  for (let i = open; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 40) depth += 1;
+    else if (c === 41) {
+      depth -= 1;
+      if (depth === 0 && i !== text.length - 1) {
+        throw new RangeError(`${label}: unexpected trailing content in "${text}"`);
+      }
+      if (depth < 0) throw new RangeError(`${label}: unbalanced parentheses in "${text}"`);
+    }
+  }
+  if (depth !== 0) throw new RangeError(`${label}: unclosed function in "${text}"`);
+  const name = text.slice(0, open).trim().toLowerCase();
+  return { name, body: text.slice(open + 1, text.length - 1) };
+}
+
+function splitCssColorFunctionArgs(body, label) {
+  const text = body.trim();
+  if (!text) throw new RangeError(`${label}: empty color function body`);
+  if (text.includes(',')) {
+    if (text.includes('/')) throw new RangeError(`${label}: cannot mix comma and slash syntax`);
+    const parts = text.split(',').map((p) => p.trim());
+    if (parts.length !== 3 && parts.length !== 4) {
+      throw new RangeError(`${label}: legacy comma syntax expects 3 or 4 arguments, got ${parts.length}`);
+    }
+    for (const p of parts) {
+      if (!p || /\s/.test(p)) throw new RangeError(`${label}: malformed legacy channel "${p}"`);
+    }
+    return {
+      channels: parts.slice(0, 3),
+      alphaToken: parts.length === 4 ? parts[3] : null,
+      legacy: true,
+    };
+  }
+  const slashParts = text.split('/');
+  if (slashParts.length > 2) throw new RangeError(`${label}: multiple '/' separators`);
+  const channels = slashParts[0].trim().split(/\s+/).filter(Boolean);
+  if (channels.length !== 3) {
+    throw new RangeError(`${label}: modern space syntax requires exactly 3 channels, got ${channels.length}`);
+  }
+  let alphaToken = null;
+  if (slashParts.length === 2) {
+    alphaToken = slashParts[1].trim();
+    if (!alphaToken || /\s/.test(alphaToken)) throw new RangeError(`${label}: invalid slash alpha token`);
+  }
+  return { channels, alphaToken, legacy: false };
+}
+
+function parseCssRgbComponent(token, legacy, label) {
+  const t = token.trim().toLowerCase();
+  if (t === 'none') {
+    if (legacy) throw new RangeError(`${label}: none is not allowed in legacy comma syntax`);
+    return { value: 0, percent: false };
+  }
+  const m = CSS_NUM_UNIT_RE.exec(t);
+  if (!m) throw new RangeError(`${label}: invalid rgb channel "${token}"`);
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite rgb channel "${token}"`);
+  const unit = m[2].toLowerCase();
+  if (unit === '') return { value: clamp01(n / 255), percent: false };
+  if (unit === '%') return { value: clamp01(n / 100), percent: true };
+  throw new RangeError(`${label}: unsupported rgb channel unit "${unit}"`);
+}
+
+function parseCssAlphaComponent(token, legacy, label) {
+  const t = token.trim().toLowerCase();
+  // CSS Color 4 §4.4: missing (`none`) components behave as 0 outside analogous
+  // component carry-forward (WPT none-components-treated-as-zero.html).
+  if (t === 'none') {
+    if (legacy) throw new RangeError(`${label}: none is not allowed in legacy comma syntax`);
+    return 0;
+  }
+  const m = CSS_NUM_UNIT_RE.exec(t);
+  if (!m) throw new RangeError(`${label}: invalid alpha "${token}"`);
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite alpha "${token}"`);
+  const unit = m[2].toLowerCase();
+  if (unit === '') return clamp01(n);
+  if (unit === '%') return clamp01(n / 100);
+  throw new RangeError(`${label}: unsupported alpha unit "${unit}"`);
+}
+
+function parseCssHueDegrees(token, legacy, label) {
+  const t = token.trim().toLowerCase();
+  if (t === 'none') {
+    if (legacy) throw new RangeError(`${label}: none is not allowed in legacy comma syntax`);
+    return 0;
+  }
+  const m = CSS_NUM_UNIT_RE.exec(t);
+  if (!m) throw new RangeError(`${label}: invalid hue "${token}"`);
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite hue "${token}"`);
+  const unit = m[2].toLowerCase();
+  let deg;
+  if (unit === '' || unit === 'deg') deg = n;
+  else if (unit === 'turn') deg = n * 360;
+  else if (unit === 'rad') deg = (n * 180) / Math.PI;
+  else if (unit === 'grad') deg = n * 0.9;
+  else throw new RangeError(`${label}: unsupported hue unit "${unit}"`);
+  return normalizeHueDeg(deg);
+}
+
+function parseCssHslSlComponent(token, legacy, label) {
+  const t = token.trim().toLowerCase();
+  if (t === 'none') {
+    if (legacy) throw new RangeError(`${label}: none is not allowed in legacy comma syntax`);
+    return 0;
+  }
+  const m = CSS_NUM_UNIT_RE.exec(t);
+  if (!m) throw new RangeError(`${label}: invalid HSL S/L channel "${token}"`);
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite HSL S/L channel "${token}"`);
+  const unit = m[2].toLowerCase();
+  if (unit === '%') return clamp01(n / 100);
+  if (unit === '') {
+    if (legacy) throw new RangeError(`${label}: legacy hsl() saturation/lightness must be percentages`);
+    return clamp01(n / 100);
+  }
+  throw new RangeError(`${label}: unsupported HSL S/L unit "${unit}"`);
+}
+
+function hslToSrgbUnit(hDeg, s, l) {
+  const hue = normalizeHueDeg(hDeg);
+  const f = (n) => {
+    const k = (n + hue / 30) % 12;
+    const a = s * Math.min(l, 1 - l);
+    return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+  };
+  return [clamp01(f(0)), clamp01(f(8)), clamp01(f(4))];
+}
+
+function srgbUnitToHsl(r, g, b) {
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d <= 0 || l <= 0 || l >= 1) return [0, 0, l];
+  const s = d / (1 - Math.abs(2 * l - 1));
+  let h;
+  if (max === r) h = ((g - b) / d) % 6;
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return [normalizeHueDeg(h * 60), clamp01(s), clamp01(l)];
+}
+
+function parseCssColorInternal(input, currentColor, seen, label) {
+  if (input !== null && typeof input === 'object') {
+    return colorComponentFromRgbaLike(input, label);
+  }
+  if (typeof input !== 'string') {
+    throw new TypeError(`${label}: expected a CSS color string, got ${typeof input}`);
+  }
+  const text = stripCssComments(input.replace(/\r\n?/g, '\n')).trim();
+  if (!text) throw new RangeError(`${label}: empty CSS color string`);
+  const lower = text.toLowerCase();
+
+  if (lower === 'transparent') return [0, 0, 0, 0];
+  if (lower === 'currentcolor') {
+    return resolveCurrentColor(currentColor, label, seen);
+  }
+
+  if (text[0] === '#') return parseCssHex(text, label);
+
+  if (text.includes('(')) {
+    const fn = extractCssFunctionCall(text, label);
+    if (fn.name === 'rgb' || fn.name === 'rgba') {
+      const { channels, alphaToken, legacy } = splitCssColorFunctionArgs(fn.body, label);
+      const c0 = parseCssRgbComponent(channels[0], legacy, label);
+      const c1 = parseCssRgbComponent(channels[1], legacy, label);
+      const c2 = parseCssRgbComponent(channels[2], legacy, label);
+      if (legacy && (c0.percent !== c1.percent || c1.percent !== c2.percent)) {
+        throw new RangeError(`${label}: legacy rgb()/rgba() channels must be all numbers or all percentages`);
+      }
+      const a = alphaToken !== null ? parseCssAlphaComponent(alphaToken, legacy, label) : 1;
+      return [c0.value, c1.value, c2.value, a];
+    }
+    if (fn.name === 'hsl' || fn.name === 'hsla') {
+      const { channels, alphaToken, legacy } = splitCssColorFunctionArgs(fn.body, label);
+      const h = parseCssHueDegrees(channels[0], legacy, label);
+      const s = parseCssHslSlComponent(channels[1], legacy, label);
+      const l = parseCssHslSlComponent(channels[2], legacy, label);
+      const a = alphaToken !== null ? parseCssAlphaComponent(alphaToken, legacy, label) : 1;
+      const rgb = s === 0 ? [l, l, l] : hslToSrgbUnit(h, s, l);
+      return [rgb[0], rgb[1], rgb[2], a];
+    }
+    if (fn.name === 'color') {
+      if (fn.body.includes(',')) throw new RangeError(`${label}: color() does not accept comma syntax`);
+      const body = fn.body.trim();
+      const slashParts = body.split('/');
+      if (slashParts.length > 2) throw new RangeError(`${label}: multiple '/' in color()`);
+      const toks = slashParts[0].trim().split(/\s+/).filter(Boolean);
+      if (toks.length !== 4 || toks[0].toLowerCase() !== 'srgb') {
+        throw new RangeError(`${label}: only color(srgb ...) is supported, got "${text}"`);
+      }
+      const ch = toks.slice(1, 4).map((tok) => {
+        const t = tok.toLowerCase();
+        if (t === 'none') return 0;
+        const m = CSS_NUM_UNIT_RE.exec(t);
+        if (!m) throw new RangeError(`${label}: invalid color(srgb) channel "${tok}"`);
+        const n = Number(m[1]);
+        if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite color(srgb) channel`);
+        if (m[2] === '') return clamp01(n);
+        if (m[2] === '%') return clamp01(n / 100);
+        throw new RangeError(`${label}: invalid color(srgb) unit "${m[2]}"`);
+      });
+      const a = slashParts.length === 2 ? parseCssAlphaComponent(slashParts[1], false, label) : 1;
+      return [ch[0], ch[1], ch[2], a];
+    }
+    throw new RangeError(`${label}: unsupported CSS color function "${fn.name}()"`);
+  }
+
+  if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, lower)) {
+    return parseCssHex(NAMED_COLORS[lower], label);
+  }
+  throw new RangeError(`${label}: unsupported or invalid CSS color "${input}"`);
+}
+
+/**
+ * Parse a CSS `<color>` into straight (unpremultiplied) gamma-encoded sRGB `[r, g, b, a]`
+ * with every channel clamped to `[0, 1]`.
+ *
+ * Supported:
+ * - Hex `#rgb`, `#rgba` (each nibble duplicated: `#f00a` -> r=1, g=0, b=0, a=0xaa/255),
+ *   `#rrggbb`, `#rrggbbaa` (case-insensitive).
+ * - `rgb()` / `rgba()` (full CSS Color 4 aliases in both comma and space/slash forms):
+ *   numbers (`100` -> 100/255) and percentages (`100%` -> 1), alpha as number or `%`
+ *   (`50%` -> 0.5), out-of-range values clamped to [0, 1]. Legacy comma syntax follows
+ *   CSS Color 4 / WPT rules: all-number or all-% RGB channels (no mixing in legacy),
+ *   S/L only % in legacy hsl, and no `none` keyword or slash in legacy syntax.
+ * - `hsl()` / `hsla()` (aliases): hue in unitless degrees, `deg`, `turn`, `rad`, `grad`
+ *   normalized into `[0, 360)` (e.g. `120deg`, `0.5turn`, `2rad` -> 114.591559...deg,
+ *   `-120` -> 240, `780` -> 60); S/L percentages or (modern syntax) numbers.
+ * - `color(srgb r g b [/ a])`, `transparent` (`[0,0,0,0]`), all 148 CSS named colors
+ *   (including `rebeccapurple`, `gray`/`grey` aliases), and `currentcolor` resolved from
+ *   `currentColor` (a CSS color string, `[r,g,b,a]` array, `{r,g,b,a}` object, or a
+ *   `{ currentColor: ... }` context object). Unresolved `currentcolor` throws RangeError.
+ * - `none` components in modern syntax behave as `0` per CSS Color 4 §4.4 / WPT
+ *   (`none-components-treated-as-zero.html`); omitted alpha defaults to `1`.
+ *
+ * Invalid/malformed colors throw `RangeError` (wrong input type throws `TypeError`).
+ * If `out` is supplied (Array or TypedArray of length >= 4), writes into `out[0..3]`
+ * and returns that exact reference; otherwise returns a fresh plain Array `[r,g,b,a]`.
+ *
+ * @param {string|ArrayLike<number>|{r:number,g:number,b:number,a?:number}} input
+ * @param {*} [currentColor]
+ * @param {Array<number>|TypedArray} [out]
+ * @returns {Array<number>|TypedArray}
+ */
+export function parseCssColor(input, currentColor = undefined, out = undefined) {
+  if (out !== undefined && out !== null) {
+    if ((typeof out !== 'object' && typeof out !== 'function') || typeof out.length !== 'number' || out.length < 4) {
+      throw new RangeError('parseCssColor: out must be an Array or TypedArray of length >= 4');
+    }
+  }
+  const rgba = parseCssColorInternal(input, currentColor, new Set(), 'parseCssColor');
+  if (out !== undefined && out !== null) {
+    out[0] = rgba[0];
+    out[1] = rgba[1];
+    out[2] = rgba[2];
+    out[3] = rgba[3];
+    return out;
+  }
+  return rgba;
+}
+
+export const parseCssColorRGBA = parseCssColor;
+export const parseColorString = parseCssColor;
+
+/**
+ * CSS Color 4 §13.6 hue angle fixup (angles in degrees; both angles are first
+ * normalized modulo 360 into [0, 360)). Returns `[adjustedTheta1, adjustedTheta2]`
+ * such that linear interpolation `theta1' + (theta2' - theta1') * p` follows the
+ * selected hue arc:
+ *  - `'shorter'` (default): θ₂ - θ₁ ∈ [-180, 180]. At exact ±180° the raw sign is
+ *    preserved per spec pseudo-code (`> 180` / `< -180`).
+ *  - `'longer'`: θ₂ - θ₁ ∈ (-360, -180] ∪ [180, 360); equal-modulo-360 hues take a
+ *    +360° full turn (θ₂' = θ₁' + 360, midpoint θ₁' + 180°).
+ *  - `'increasing'`: θ₂ - θ₁ ∈ [0, 360).
+ *  - `'decreasing'`: θ₂ - θ₁ ∈ (-360, 0].
+ */
+export function fixupHueAngles(theta1, theta2, method = 'shorter') {
+  if (typeof theta1 !== 'number' || !Number.isFinite(theta1) || typeof theta2 !== 'number' || !Number.isFinite(theta2)) {
+    throw new TypeError(`fixupHueAngles: hue angles must be finite numbers, got (${String(theta1)}, ${String(theta2)})`);
+  }
+  let t1 = normalizeHueDeg(theta1);
+  let t2 = normalizeHueDeg(theta2);
+  const m = normalizeHueMethod(method);
+  const d = t2 - t1;
+  if (m === 'shorter') {
+    if (d > 180) t1 += 360;
+    else if (d < -180) t2 += 360;
+  } else if (m === 'longer') {
+    if (d > 0 && d < 180) t1 += 360;
+    else if (d > -180 && d <= 0) t2 += 360;
+  } else if (m === 'increasing') {
+    if (t2 < t1) t2 += 360;
+  } else if (m === 'decreasing') {
+    if (t1 < t2) t1 += 360;
+  }
+  return [t1, t2];
+}
+
+function normalizeHueMethod(method) {
+  if (method === undefined || method === null) return 'shorter';
+  const m = String(method).trim().toLowerCase().replace(/\s+hue$/, '');
+  if (m === 'shorter' || m === 'longer' || m === 'increasing' || m === 'decreasing') return m;
+  throw new RangeError(`Unknown CSS hue interpolation method: ${String(method)}`);
+}
+
+/**
+ * Interpolate two hue angles (in degrees) with CSS Color 4 §13.6 hue fixing, returning
+ * a hue normalized to [0, 360). `method` defaults to `'shorter'` (shorter arc, with
+ * angles adjusted so θ₂ - θ₁ ∈ [-180, 180] before linear interpolation).
+ */
+export function interpolateHue(h1, h2, t, method = 'shorter') {
+  if (typeof t !== 'number' || Number.isNaN(t)) {
+    throw new TypeError(`hue progress must be a non-NaN number (got ${String(t)})`);
+  }
+  const pair = fixupHueAngles(h1, h2, method);
+  return normalizeHueDeg(pair[0] + (pair[1] - pair[0]) * t);
+}
+
+function normalizeColorSpace(space) {
+  if (space === undefined || space === null) return 'srgb';
+  const s = String(space).trim().toLowerCase();
+  if (s === 'srgb' || s === 'rgb' || s === 'in srgb') return 'srgb';
+  if (s === 'hsl' || s === 'in hsl') return 'hsl';
+  throw new RangeError(`Unsupported CSS color interpolation space: ${String(space)} (expected 'srgb' or 'hsl')`);
+}
+
+function normalizeCssInterpolationOptions(options) {
+  if (typeof options === 'boolean') return { premul: options };
+  if (Array.isArray(options) || ArrayBuffer.isView(options)) return { out: options };
+  return options && typeof options === 'object' ? options : {};
+}
+
+/**
+ * Interpolate between two CSS `<color>` endpoints (strings, or straight `[r,g,b,a]`
+ * arrays / `{r,g,b,a}` objects) and return a straight `[r, g, b, a]` Array (or `opts.out`).
+ *
+ * Contract (documented at top of CSS color section):
+ * - `t` must be a non-NaN number (NaN / non-number throws `TypeError`); progress `t` is
+ *   clamped to `[0, 1]` (`t <= 0` -> exact `from`, `t >= 1` -> exact `to`, including
+ *   `±Infinity`). `opts.clamp === false` disables t clamping for callers wanting numeric
+ *   extrapolation, while still keeping channels finite.
+ * - Default space is `'srgb'` with `premul = true` (CSS Color 4 §13.5 premultiplied sRGB,
+ *   matching `TransitionManager`/`ColorTransitionTrack` and downstream `render-plan.mjs`
+ *   `mixAnimatedColors`). Hidden RGB of `alpha = 0` endpoints never bleeds: from
+ *   `rgba(255,0,0,0)` to `rgba(0,0,255,1)` at `t = 0.5` yields `[0, 0, 1, 0.5]`.
+ * - Pass `premul: false` for straight (non-premultiplied) RGBA channel interpolation.
+ * - Pass `space: 'hsl'` (and optional `hue: 'shorter' | 'longer' | 'increasing' | 'decreasing'`,
+ *   default `'shorter'`) for CSS polar HSL interpolation with §13.5 polar premultiplication
+ *   and §13.6 hue arc fixing.
+ * - Output channels are clamped to `[0, 1]` (unless `opts.clamp === false`, in which case
+ *   only non-finite values are guarded to 0 so output is never NaN).
+ * - `opts.currentColor` supplies the `currentColor` resolution context (a single endpoint
+ *   override can be given via `opts.fromCurrentColor` / `opts.toCurrentColor`).
+ *
+ * @param {string|ArrayLike<number>|{r:number,g:number,b:number,a?:number}} from
+ * @param {string|ArrayLike<number>|{r:number,g:number,b:number,a?:number}} to
+ * @param {number} t
+ * @param {object|boolean} [options]
+ * @returns {Array<number>|TypedArray} straight sRGB `[r, g, b, a]` in [0, 1]
+ */
+export function interpolateCssColor(from, to, t, options = undefined) {
+  if (typeof t !== 'number' || Number.isNaN(t)) {
+    throw new TypeError(`color progress must be a non-NaN number (got ${String(t)})`);
+  }
+  const opts = normalizeCssInterpolationOptions(options);
+  const clamp = opts.clamp !== false;
+  const tc = clamp ? (t < 0 ? 0 : (t > 1 ? 1 : t)) : t;
+  if (!Number.isFinite(tc)) throw new RangeError(`color progress must be finite when clamp is false (got ${String(t)})`);
+  const space = normalizeColorSpace(opts.space !== undefined ? opts.space : opts.colorSpace);
+  const premul = opts.premul !== undefined ? Boolean(opts.premul)
+    : (opts.premultiplied !== undefined ? Boolean(opts.premultiplied) : true);
+  const hueMethod = normalizeHueMethod(opts.hue !== undefined ? opts.hue : opts.hueInterpolation);
+
+  let target = opts.out !== undefined ? opts.out : opts.out4;
+  if (target !== undefined && target !== null) {
+    if ((typeof target !== 'object' && typeof target !== 'function') || typeof target.length !== 'number' || target.length < 4) {
+      throw new RangeError('interpolateCssColor: out must be an Array or TypedArray of length >= 4');
+    }
+  } else {
+    target = [0, 0, 0, 1];
+  }
+
+  const curCtx = opts.currentColor;
+  const a = parseCssColorInternal(from, opts.fromCurrentColor !== undefined ? opts.fromCurrentColor : curCtx, new Set(), 'interpolateCssColor(from)');
+  const b = parseCssColorInternal(to, opts.toCurrentColor !== undefined ? opts.toCurrentColor : curCtx, new Set(), 'interpolateCssColor(to)');
+
+  if (tc === 0) {
+    target[0] = a[0]; target[1] = a[1]; target[2] = a[2]; target[3] = a[3];
+    return target;
+  }
+  if (tc === 1) {
+    target[0] = b[0]; target[1] = b[1]; target[2] = b[2]; target[3] = b[3];
+    return target;
+  }
+
+  if (space === 'hsl') {
+    const ha = srgbUnitToHsl(a[0], a[1], a[2]);
+    const hb = srgbUnitToHsl(b[0], b[1], b[2]);
+    // Powerless hue (S = 0) acts as a missing hue component: fill from the other endpoint.
+    if (ha[1] === 0 && hb[1] !== 0) ha[0] = hb[0];
+    else if (hb[1] === 0 && ha[1] !== 0) hb[0] = ha[0];
+    const fixed = fixupHueAngles(ha[0], hb[0], hueMethod);
+    const h = fixed[0] + (fixed[1] - fixed[0]) * tc;
+    const aA = a[3];
+    const aB = b[3];
+    const outA = aA + (aB - aA) * tc;
+    let s;
+    let l;
+    if (premul) {
+      const pSa = ha[1] * aA;
+      const pLa = ha[2] * aA;
+      const pSb = hb[1] * aB;
+      const pLb = hb[2] * aB;
+      const pS = pSa + (pSb - pSa) * tc;
+      const pL = pLa + (pLb - pLa) * tc;
+      if (outA <= 0) {
+        target[0] = 0; target[1] = 0; target[2] = 0; target[3] = 0;
+        return target;
+      }
+      s = pS / outA;
+      l = pL / outA;
+    } else {
+      s = ha[1] + (hb[1] - ha[1]) * tc;
+      l = ha[2] + (hb[2] - ha[2]) * tc;
+    }
+    if (outA <= 0) {
+      target[0] = 0; target[1] = 0; target[2] = 0; target[3] = 0;
+      return target;
+    }
+    const rgb = hslToSrgbUnit(h, clamp01(s), clamp01(l));
+    target[0] = rgb[0];
+    target[1] = rgb[1];
+    target[2] = rgb[2];
+    target[3] = clamp01(outA);
+    return target;
+  }
+
+  mixRgba(a, b, tc, target, premul);
+  for (let i = 0; i < 4; i += 1) {
+    const v = target[i];
+    if (!Number.isFinite(v)) target[i] = 0;
+    else if (clamp) target[i] = clamp01(v);
+  }
+  return target;
+}
+
+/**
+ * Alias-friendly CSS color mixer supporting both `mixCssColor(from, to, t, opts)` and
+ * `mixCssColor(from, to, t, out4[, opts])` (writes and returns `out4` when supplied).
+ * Delegates to `interpolateCssColor` (same defaults: premultiplied sRGB, `t` clamped to
+ * [0, 1], straight `[r, g, b, a]` output in [0, 1]).
+ */
+export function mixCssColor(from, to, t, outOrOptions = undefined, maybeOptions = undefined) {
+  if (outOrOptions !== null && typeof outOrOptions === 'object'
+    && (Array.isArray(outOrOptions) || ArrayBuffer.isView(outOrOptions))
+    && typeof outOrOptions.length === 'number' && outOrOptions.length >= 4) {
+    const opts = normalizeCssInterpolationOptions(maybeOptions);
+    const merged = {};
+    for (const k of Object.keys(opts)) merged[k] = opts[k];
+    merged.out = outOrOptions;
+    return interpolateCssColor(from, to, t, merged);
+  }
+  return interpolateCssColor(from, to, t, outOrOptions);
+}
+
+export const interpolateColor = interpolateCssColor;
+export const tweenColor = interpolateCssColor;
+
+/**
+ * Serialize a CSS color (string, `[r,g,b,a]` array, or `{r,g,b,a}` object) into a CSS
+ * string. Default format is computed-style style `rgb(r, g, b)` / `rgba(r, g, b, a)`
+ * (8-bit rounded RGB, alpha rounded to 6 decimals). `format: 'hex'` emits `#rrggbb`
+ * (or `#rrggbbaa` when alpha < 1 or `includeAlpha: true`).
+ */
+export function formatCssColor(color, options = undefined) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rgba = parseCssColorInternal(color, opts.currentColor, new Set(), 'formatCssColor');
+  const fmt = String(opts.format || opts.syntax || (opts.hex ? 'hex' : 'rgba')).trim().toLowerCase();
+  if (fmt === 'hex' || fmt === 'hexadecimal') {
+    const toHex = (v) => Math.round(clamp01(v) * 255).toString(16).padStart(2, '0');
+    const includeAlpha = opts.includeAlpha === true || opts.alpha === true || rgba[3] < 1;
+    return `#${toHex(rgba[0])}${toHex(rgba[1])}${toHex(rgba[2])}${includeAlpha ? toHex(rgba[3]) : ''}`;
+  }
+  const r = Math.round(clamp01(rgba[0]) * 255);
+  const g = Math.round(clamp01(rgba[1]) * 255);
+  const b = Math.round(clamp01(rgba[2]) * 255);
+  const a = clamp01(rgba[3]);
+  if (a >= 1) return `rgb(${r}, ${g}, ${b})`;
+  const aStr = String(Number(a.toFixed(6)));
+  return `rgba(${r}, ${g}, ${b}, ${aStr})`;
+}
+
+/**
+ * True when a string argument in `TransitionManager.startProperty` is a CSS `<color>`
+ * string (and therefore a color endpoint rather than a timing/easing specification).
+ * Timing strings such as `'200ms linear'`, `'ease-in-out'`, `'opacity 200ms ease'` are false.
+ */
+export function isCssColorString(value) {
+  if (typeof value !== 'string') return false;
+  const t = stripCssComments(value).trim();
+  if (!t) return false;
+  const lower = t.toLowerCase();
+  if (lower === 'transparent' || lower === 'currentcolor') return true;
+  if (t[0] === '#') return true;
+  if (/^(?:rgba?|hsla?|color)\s*\(/i.test(t)) return true;
+  return Object.prototype.hasOwnProperty.call(NAMED_COLORS, lower);
+}
+
 /**
  * Ordinary CSS discrete interpolation (CSS Values / CSS Transitions 2):
  * `p` is the EASED progress (output of the transition timing function).
@@ -941,7 +1633,11 @@ export class TransitionManager {
    * Overloads:
    *   startProperty(view, byteOffset, fromVal, toVal, timingSpec, nowMs, opts?)
    *   startProperty(view, byteOffset, toVal, timingSpec, nowMs, opts?)        (fromVal = current lane)
-   * `fromVal`/`toVal` may each be a 4-channel array/TypedArray (RGBA color mode).
+   * `fromVal`/`toVal` may each be a 4-channel array/TypedArray OR a CSS `<color>` string
+   * (`'#f00'`, `'rgba(0,0,255,0.5)'`, `'hsl(120deg 100% 50%)'`, `'red'`, `'transparent'`,
+   * `'currentColor'` with `opts.currentColor`) in RGBA color mode. CSS color strings are
+   * parsed to straight `[r,g,b,a]` arrays on this cold configure path; the track tick
+   * path stays numeric and zero-allocation.
    */
   startProperty(targetF32View, byteOffsetInF32, fromVal, toVal, timingSpec, nowMs, opts) {
     let spec = timingSpec;
@@ -952,7 +1648,8 @@ export class TransitionManager {
 
     // 5-arg overload: startProperty(view, offset, toVal, timingSpec, nowMs[, opts]).
     // Standard 6-arg signature is (view, offset, fromVal, toVal, timingSpec, nowMs).
-    const toValIsSpec = typeof toVal === 'string'
+    // A CSS <color> string is an endpoint value, never a timing specification.
+    const toValIsSpec = (typeof toVal === 'string' && !isCssColorString(toVal))
       || typeof toVal === 'function'
       || (toVal !== null && typeof toVal === 'object' && !isRgbaValue(toVal));
     const nowMsIsOptsObj = nowMs !== null && typeof nowMs === 'object';
@@ -969,7 +1666,9 @@ export class TransitionManager {
       startVal = undefined;
     }
 
-    const colorMode = isRgbaValue(targetVal) || isRgbaValue(startVal);
+    const colorMode = isRgbaValue(targetVal) || isRgbaValue(startVal)
+      || (typeof targetVal === 'string' && isCssColorString(targetVal))
+      || (typeof startVal === 'string' && isCssColorString(startVal));
     validateTarget(targetF32View, byteOffsetInF32, colorMode ? 16 : 4);
     if (colorMode) {
       return this._startColor(targetF32View, byteOffsetInF32, startVal, targetVal, spec, timeArg, options);
@@ -1081,8 +1780,12 @@ export class TransitionManager {
   }
 
   _startColor(view, byteOffset, fromVal, toVal, timingSpec, nowMs, options) {
+    const currentColorCtx = options && options.currentColor !== undefined ? options.currentColor : undefined;
+    if (typeof toVal === 'string') {
+      toVal = parseCssColor(toVal, currentColorCtx);
+    }
     if (!isRgbaValue(toVal)) {
-      throw new TypeError('RGBA color transition requires toVal to be a 4-channel array/TypedArray');
+      throw new TypeError('RGBA color transition requires toVal to be a 4-channel array/TypedArray or CSS color string');
     }
     const time = this._resolveNow(nowMs);
     const timing = normalizeTimingSpec(timingSpec, this._defaultsFrom(options));
@@ -1093,6 +1796,9 @@ export class TransitionManager {
     const forceUseFromVal = Boolean(options && (options.useFromVal === true || options.fromCurrent === false));
 
     const existing = this._lookupTrack(view, byteOffset);
+    if ((forceUseFromVal || (!existing || !existing.active)) && typeof fromVal === 'string') {
+      fromVal = parseCssColor(fromVal, currentColorCtx);
+    }
     if (existing && existing.active && existing.isColor && !forceRestart && !restartIfSame) {
       let same = true;
       for (let i = 0; i < 4; i += 1) {

@@ -115,15 +115,42 @@ const FACTOR_CODES = new Map([
   ['ONEMINUSSRCALPHA', BLEND_FACTOR.ONE_MINUS_SRC_ALPHA], [BLEND_FACTOR.ONE_MINUS_SRC_ALPHA, BLEND_FACTOR.ONE_MINUS_SRC_ALPHA],
 ]);
 
+function safeDescribeValue(value) {
+  try {
+    if (value === null || value === undefined) return String(value);
+    const t = typeof value;
+    if (t === 'string') return JSON.stringify(value);
+    if (t === 'number' || t === 'boolean' || t === 'bigint') return String(value);
+    if (t === 'symbol') return value.toString();
+    return `[${t}]`;
+  } catch (_) {
+    return '[unprintable]';
+  }
+}
+
 function requireInteger(value, min, max, label) {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
-    throw new RangeError(`${label}: expected integer in [${min}, ${max}], got ${String(value)}`);
+    throw new RangeError(`${label}: expected integer in [${min}, ${max}], got ${safeDescribeValue(value)}`);
   }
-  return value;
+  return value === 0 ? 0 : value;
 }
 
 function isTypedArray(value) {
-  return value != null && ArrayBuffer.isView(value) && typeof value.length === 'number';
+  try {
+    // DataView is an ArrayBuffer view without indexed elements; only genuine
+    // typed arrays (numeric BYTES_PER_ELEMENT) count as word/entry sequences.
+    return value != null && ArrayBuffer.isView(value) && typeof value.BYTES_PER_ELEMENT === 'number';
+  } catch (_) {
+    return false;
+  }
+}
+
+function isDataView(value) {
+  try {
+    return value != null && typeof value === 'object' && value instanceof DataView;
+  } catch (_) {
+    return false;
+  }
 }
 
 function requireArrayLike(value, label) {
@@ -141,7 +168,7 @@ export function normalizeProgramKind(input) {
     if (/^[0-7]$/.test(key)) return Number(key);
     if (/^kind-[4-7]$/.test(key)) return Number(key.slice(5));
   }
-  throw new RangeError(`programFamily: unsupported value ${String(input)}`);
+  throw new RangeError(`programFamily: unsupported value ${safeDescribeValue(input)}`);
 }
 
 export function programFamilyName(kind) {
@@ -157,17 +184,17 @@ export function normalizeSamplerMode(input) {
     if (SAMPLER_MODE_ALIASES.has(key)) return SAMPLER_MODE_ALIASES.get(key);
     if (/^[0-7]$/.test(key)) return Number(key);
   }
-  throw new RangeError(`samplerMode: unsupported value ${String(input)}`);
+  throw new RangeError(`samplerMode: unsupported value ${safeDescribeValue(input)}`);
 }
 
 function normalizeFactor(value, label) {
   if (typeof value === 'string') {
     const key = value.trim().toUpperCase().replace(/\s+/g, '_');
     if (FACTOR_CODES.has(key)) return FACTOR_CODES.get(key);
-    throw new RangeError(`${label}: unsupported blend factor ${String(value)}`);
+    throw new RangeError(`${label}: unsupported blend factor ${safeDescribeValue(value)}`);
   }
-  if (FACTOR_CODES.has(value)) return FACTOR_CODES.get(value);
-  throw new RangeError(`${label}: unsupported blend factor ${String(value)}`);
+  if (typeof value === 'number' && FACTOR_CODES.has(value)) return FACTOR_CODES.get(value);
+  throw new RangeError(`${label}: unsupported blend factor ${safeDescribeValue(value)}`);
 }
 
 function blendStateFromFactors(input) {
@@ -220,7 +247,7 @@ export function normalizeBlendState(input) {
     if (BLEND_NAME_ALIASES.has(key)) return BLEND_NAME_ALIASES.get(key);
     const compact = key.replace(/\s+/g, '-');
     if (BLEND_NAME_ALIASES.has(compact)) return BLEND_NAME_ALIASES.get(compact);
-    throw new RangeError(`blendMode: unsupported value ${String(input)}`);
+    throw new RangeError(`blendMode: unsupported value ${safeDescribeValue(input)}`);
   }
   if (typeof input === 'object') return blendStateFromFactors(input);
   throw new TypeError(`blendMode: expected number/string/factors, got ${typeof input}`);
@@ -259,7 +286,7 @@ export function normalizeTextureSet(value) {
       samplerMode: value.samplerMode !== undefined ? normalizeSamplerMode(value.samplerMode) : undefined,
     };
   }
-  throw new TypeError(`textureSet: unsupported value ${String(value)}`);
+  throw new TypeError(`textureSet: unsupported value ${safeDescribeValue(value)}`);
 }
 
 export function packPassIslandId(kind, slot) {
@@ -275,7 +302,7 @@ export function normalizePassIslandKind(kind) {
     if (PASS_ISLAND_KIND_ALIASES.has(key)) return PASS_ISLAND_KIND_ALIASES.get(key);
     if (/^[1-7]$/.test(key)) return Number(key);
   }
-  throw new RangeError(`passIsland.kind: unsupported value ${String(kind)}`);
+  throw new RangeError(`passIsland.kind: unsupported value ${safeDescribeValue(kind)}`);
 }
 
 export function passIslandKindName(kindCode) {
@@ -308,7 +335,7 @@ export function normalizePassIsland(input) {
     kindRaw = input.kind !== undefined ? input.kind : input.passKind;
     slotRaw = input.id !== undefined ? input.id : (input.slot !== undefined ? input.slot : input.targetId);
   } else {
-    throw new TypeError(`passIsland: unsupported value ${String(input)}`);
+    throw new TypeError(`passIsland: unsupported value ${safeDescribeValue(input)}`);
   }
   if (kindRaw === undefined || kindRaw === null) throw new TypeError('passIsland: missing kind');
   const kindCode = normalizePassIslandKind(kindRaw);
@@ -357,14 +384,17 @@ function checkReservedInput(input) {
   for (const key of ['reserved', 'reserved0', 'reservedWord0', 'reserved2', 'reservedWord2', 'reservedBits']) {
     if (hasOwn(input, key) && input[key] !== undefined) {
       const v = input[key];
-      if (v !== 0) throw new RangeError(`batchKey: reserved bits must be zero (${key}=${String(v)})`);
+      if (!(typeof v === 'number' && v === 0)) {
+        throw new RangeError(`batchKey: reserved bits must be zero (${key}=${safeDescribeValue(v)})`);
+      }
     }
   }
 }
 
 function isPackedShape(value) {
-  return Boolean(value) && typeof value === 'object'
-    && value.word0 !== undefined && value.word1 !== undefined && value.word2 !== undefined;
+  if (!value || typeof value !== 'object') return false;
+  if (Array.isArray(value) || isTypedArray(value)) return false;
+  return value.word0 !== undefined && value.word1 !== undefined && value.word2 !== undefined;
 }
 
 function checkPackedDescriptiveConsistency(input, unpacked) {
@@ -384,10 +414,13 @@ function checkPackedDescriptiveConsistency(input, unpacked) {
   ];
   for (const [field, provided, canonical] of desc) {
     if (provided === undefined) continue;
+    // samplerMode:null is the documented "absent" marker (see normalizeSamplerMode
+    // and the descriptive path in normalizeBatchKey), so it never disagrees.
+    if (field === 'samplerMode' && provided === null) continue;
     if (field === 'flags') {
       requireInteger(provided, 0, 15, 'flags');
       if (provided !== canonical) {
-        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${String(provided)} vs ${canonical})`);
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${safeDescribeValue(provided)} vs ${canonical})`);
       }
     } else if (field === 'programKind') {
       const normalized = normalizeProgramKind(provided);
@@ -417,12 +450,12 @@ function checkPackedDescriptiveConsistency(input, unpacked) {
     } else if (field === 'targetId') {
       requireInteger(provided, 0, 63, 'targetId');
       if (provided !== canonical) {
-        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${String(provided)} vs ${canonical})`);
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${safeDescribeValue(provided)} vs ${canonical})`);
       }
     } else if (field === 'scissorId' || field === 'fragVariant' || field === 'clipSetId' || field === 'texBinding' || field === 'auxTexId') {
       requireInteger(provided, 0, field === 'clipSetId' ? U32_MAX : (field === 'texBinding' ? 0xffff : (field === 'auxTexId' ? 0xff : (field === 'fragVariant' ? 15 : 0xff))), field);
       if (provided !== canonical) {
-        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${String(provided)} vs ${canonical})`);
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${safeDescribeValue(provided)} vs ${canonical})`);
       }
     }
   }
@@ -444,11 +477,28 @@ function checkPackedDescriptiveConsistency(input, unpacked) {
 }
 
 export function normalizeBatchKey(input) {
+  try {
+    return normalizeBatchKeyInner(input);
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw err;
+    // Hostile property getters on the input must fail closed with the same
+    // error classes the descriptive path raises, never leak the raw getter error.
+    throw asFailClosedTypeError('normalizeBatchKey: unreadable input', err);
+  }
+}
+
+function normalizeBatchKeyInner(input) {
+  if (Array.isArray(input) || isTypedArray(input)) {
+    // A bare word triple is the unpacked-words shape, not descriptive fields;
+    // route it through the packed path instead of silently zeroing every field.
+    const unpacked = unpackBatchKey(input);
+    return normalizeBatchKeyInner(unpacked);
+  }
   if (!input || typeof input !== 'object') throw new TypeError('normalizeBatchKey: expected an object');
   if (isPackedShape(input)) {
     const unpacked = unpackBatchKey(input);
     checkPackedDescriptiveConsistency(input, unpacked);
-    return normalizeBatchKey(unpacked);
+    return normalizeBatchKeyInner(unpacked);
   }
   checkReservedInput(input);
 
@@ -511,12 +561,12 @@ export function normalizeBatchKey(input) {
     targetId = input.targetId !== undefined ? requireInteger(input.targetId, 0, 63, 'targetId') : 0;
   }
 
-  if (input.samplerMode !== undefined && textureSet.samplerMode !== undefined) {
+  if (input.samplerMode !== undefined && input.samplerMode !== null && textureSet.samplerMode !== undefined) {
     if (normalizeSamplerMode(input.samplerMode) !== textureSet.samplerMode) {
       throw new RangeError('normalizeBatchKey: samplerMode/textureSet.samplerMode mismatch');
     }
   }
-  const samplerModeRaw = input.samplerMode !== undefined ? input.samplerMode : textureSet.samplerMode;
+  const samplerModeRaw = input.samplerMode !== undefined && input.samplerMode !== null ? input.samplerMode : textureSet.samplerMode;
   let samplerMode;
   if (samplerModeRaw !== undefined) samplerMode = normalizeSamplerMode(samplerModeRaw);
   else if (programKind === PROGRAM_KIND.CLIP_TEXT_B) samplerMode = SAMPLER_MODE.DUAL_TEXTURE;
@@ -549,6 +599,25 @@ export function normalizeBatchKey(input) {
 }
 
 export function packBatchKey(input) {
+  try {
+    return packBatchKeyInner(input);
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw err;
+    // Mirror normalizeBatchKey: hostile getters fail closed, never leak raw.
+    throw asFailClosedTypeError('packBatchKey: unreadable input', err);
+  }
+}
+
+function packBatchKeyInner(input) {
+  if (Array.isArray(input) || isTypedArray(input)) {
+    const [word0, word1, word2] = readTriple(input);
+    const reserved0 = (word0 >>> 26) & 0x3f;
+    const reserved2 = (word2 >>> 24) & 0xff;
+    if (reserved0 !== 0 || reserved2 !== 0) {
+      throw new RangeError(`packBatchKey: reserved bits must be zero (reserved0=${reserved0}, reserved2=${reserved2})`);
+    }
+    return { word0, word1, word2 };
+  }
   if (isPackedShape(input)) {
     checkPackedDescriptiveConsistency(input, unpackBatchKey(input));
     const [word0, word1, word2] = readTriple(input);
@@ -586,9 +655,14 @@ function readTriple(packed) {
     if (packed.length !== 3) throw new RangeError('unpackBatchKey: word array must have length 3');
     [w0, w1, w2] = packed;
   } else if (packed && typeof packed === 'object') {
-    w0 = packed.word0 !== undefined ? packed.word0 : (packed.w0 !== undefined ? packed.w0 : (packed[0]));
-    w1 = packed.word1 !== undefined ? packed.word1 : (packed.w1 !== undefined ? packed.w1 : (packed[1]));
-    w2 = packed.word2 !== undefined ? packed.word2 : (packed.w2 !== undefined ? packed.w2 : (packed[2]));
+    try {
+      w0 = packed.word0 !== undefined ? packed.word0 : (packed.w0 !== undefined ? packed.w0 : (packed[0]));
+      w1 = packed.word1 !== undefined ? packed.word1 : (packed.w1 !== undefined ? packed.w1 : (packed[1]));
+      w2 = packed.word2 !== undefined ? packed.word2 : (packed.w2 !== undefined ? packed.w2 : (packed[2]));
+    } catch (err) {
+      if (err instanceof RangeError || err instanceof TypeError) throw err;
+      throw asFailClosedTypeError('unpackBatchKey: unreadable packed words', err);
+    }
   } else {
     throw new TypeError('unpackBatchKey: expected {word0,word1,word2} or a 3-element word array');
   }
@@ -639,18 +713,47 @@ export function unpackBatchKey(packed) {
 // precomputed clipSetId and an item carrying the equal clip chain canonicalize identically;
 // without an interner a chain input throws (mirroring buildDrawPlan) instead of silently
 // dropping the clip to clipSetId 0.
+function asFailClosedTypeError(prefix, err) {
+  const detail = safeDescribeValue(err && err.message !== undefined ? err.message : err);
+  return new TypeError(`${prefix} (${detail})`);
+}
+
 export function canonicalizeStyleState(input, opts = {}) {
   if (!input || typeof input !== 'object') throw new TypeError('canonicalizeStyleState: expected an object');
-  const interner = opts && typeof opts === 'object' ? opts.clipInterner : undefined;
-  let clipSetId = input.clipSetId;
+  let interner;
+  try {
+    interner = opts && typeof opts === 'object' ? opts.clipInterner : undefined;
+  } catch (_) {
+    interner = undefined;
+  }
+  let clipSetId;
+  let chain;
+  try {
+    clipSetId = input.clipSetId;
+    if (clipSetId === undefined || clipSetId === null) {
+      chain = input.clipChain !== undefined ? input.clipChain
+        : (input.clips !== undefined ? input.clips : input.clipSet);
+    }
+  } catch (err) {
+    throw asFailClosedTypeError('canonicalizeStyleState: unreadable style state', err);
+  }
   if (clipSetId === undefined || clipSetId === null) {
-    const chain = input.clipChain !== undefined ? input.clipChain
-      : (input.clips !== undefined ? input.clips : input.clipSet);
     if (chain !== undefined && chain !== null) {
-      if (!interner || typeof interner.internClipSet !== 'function') {
+      let internFn;
+      try {
+        internFn = interner ? interner.internClipSet : undefined;
+      } catch (err) {
+        throw asFailClosedTypeError('canonicalizeStyleState: unreadable clipInterner', err);
+      }
+      if (!interner || typeof internFn !== 'function') {
         throw new TypeError('canonicalizeStyleState: clipChain/clips/clipSet requires opts.clipInterner or a precomputed clipSetId');
       }
-      clipSetId = interner.internClipSet(chain);
+      try {
+        clipSetId = internFn.call(interner, chain);
+      } catch (err) {
+        if (err instanceof RangeError || err instanceof TypeError) throw err;
+        throw asFailClosedTypeError('canonicalizeStyleState: clipInterner failed', err);
+      }
     } else {
       clipSetId = 0;
     }
@@ -663,7 +766,7 @@ export function canonicalizeStyleState(input, opts = {}) {
     // fail closed with the same error class normalizeBatchKey would raise on a plain
     // descriptor, never leak the raw getter error type.
     if (err instanceof RangeError || err instanceof TypeError) throw err;
-    throw new TypeError(`canonicalizeStyleState: unreadable style state (${err && err.message ? err.message : String(err)})`);
+    throw asFailClosedTypeError('canonicalizeStyleState: unreadable style state', err);
   }
   const packed = packBatchKey(normalized);
   return Object.freeze({
@@ -724,10 +827,61 @@ export function fnv1a32(input) {
     }
     return hash >>> 0;
   }
-  if (input && (typeof input[Symbol.iterator] === 'function' || typeof input.length === 'number')) {
-    const list = typeof input.length === 'number' ? input : Array.from(input);
+  if (input && typeof input === 'object') {
+    // DataView has no indexed elements; treating it as a word sequence would
+    // silently hash as the empty sequence (and break the clip-chain path,
+    // which routes through this hash only via canonical key strings).
+    if (isDataView(input)) {
+      throw new TypeError('fnv1a32: expected string or numeric sequence');
+    }
+    const isArrayLike = Array.isArray(input) || isTypedArray(input);
+    let list;
+    if (isArrayLike) {
+      list = input;
+    } else {
+      let len;
+      try {
+        len = typeof input.length === 'number' ? input.length : undefined;
+      } catch (_) {
+        throw new TypeError('fnv1a32: unreadable numeric sequence');
+      }
+      if (len !== undefined) {
+        // Empty-input contract is uniform: every empty numeric sequence
+        // (string '', [], typed array) hashes to the FNV basis; invalid
+        // lengths fail closed instead of silently hashing as empty.
+        if (!Number.isInteger(len) || len < 0) {
+          throw new TypeError('fnv1a32: expected string or numeric sequence');
+        }
+        list = input;
+      } else {
+        let iterable = false;
+        try {
+          iterable = typeof input[Symbol.iterator] === 'function';
+        } catch (_) {
+          throw new TypeError('fnv1a32: unreadable numeric sequence');
+        }
+        if (!iterable) throw new TypeError('fnv1a32: expected string or numeric sequence');
+        try {
+          list = Array.from(input);
+        } catch (_) {
+          throw new TypeError('fnv1a32: expected string or numeric sequence');
+        }
+        if (!Array.isArray(list)) {
+          throw new TypeError('fnv1a32: expected string or numeric sequence');
+        }
+      }
+    }
     for (let i = 0; i < list.length; i += 1) {
-      let word = Number(list[i]) >>> 0;
+      let raw;
+      try {
+        raw = list[i];
+      } catch (_) {
+        throw new TypeError(`fnv1a32: unreadable word at index ${i}`);
+      }
+      if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+        throw new TypeError(`fnv1a32: expected finite integer word at index ${i}, got ${safeDescribeValue(raw)}`);
+      }
+      let word = raw >>> 0;
       for (let b = 0; b < 4; b += 1) {
         hash ^= word & 0xff;
         hash = Math.imul(hash, 0x01000193);
@@ -741,11 +895,16 @@ export function fnv1a32(input) {
 
 function normalizeF32(value, label) {
   if (typeof value !== 'number' || Number.isNaN(value) || !Number.isFinite(value)) {
-    throw new RangeError(`${label}: finite number required, got ${String(value)}`);
+    throw new RangeError(`${label}: finite number required, got ${safeDescribeValue(value)}`);
   }
   const rounded = Math.fround(value);
-  if (!Number.isFinite(rounded)) throw new RangeError(`${label}: out of f32 range: ${value}`);
+  if (!Number.isFinite(rounded)) throw new RangeError(`${label}: out of f32 range: ${safeDescribeValue(value)}`);
   return rounded === 0 ? 0 : rounded;
+}
+
+function requireNonNegativeF32(value, label) {
+  const v = normalizeF32(value, label);
+  return v < 0 ? 0 : v;
 }
 
 function f32ToU32(value) {
@@ -796,9 +955,17 @@ function fnv1a32Reverse(input) {
     }
     return hash >>> 0;
   }
-  const list = typeof input?.length === 'number' ? input : Array.from(input);
-  for (let i = list.length - 1; i >= 0; i -= 1) {
-    let word = Number(list[i]) >>> 0;
+  // Internally only ever called with the canonical key string; accept numeric
+  // sequences under the same fail-closed word contract as fnv1a32.
+  if (!Array.isArray(input) && !isTypedArray(input)) {
+    throw new TypeError('fnv1a32Reverse: expected string or numeric sequence');
+  }
+  for (let i = input.length - 1; i >= 0; i -= 1) {
+    const raw = input[i];
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw)) {
+      throw new TypeError(`fnv1a32Reverse: expected finite integer word at index ${i}, got ${safeDescribeValue(raw)}`);
+    }
+    let word = raw >>> 0;
     for (let b = 0; b < 4; b += 1) {
       hash ^= word & 0xff;
       hash = Math.imul(hash, 0x01000193);
@@ -840,23 +1007,41 @@ function canonicalizeClipPathValue(raw, label) {
       }
       if (typeof value === 'string' || typeof value === 'boolean') return value;
       if (Array.isArray(value) || isTypedArray(value)) {
-        return Array.from(value, (item, idx) => walk(item, `${pathLabel}[${idx}]`));
+        try {
+          return Array.from(value, (item, idx) => walk(item, `${pathLabel}[${idx}]`));
+        } catch (err) {
+          if (err instanceof RangeError || err instanceof TypeError) throw err;
+          throw new TypeError(`${pathLabel}: unreadable clipPath array (${safeDescribeValue(err && err.message !== undefined ? err.message : err)})`);
+        }
       }
       if (typeof value === 'object') {
         if (seen.has(value)) throw new TypeError(`${pathLabel}: cyclic clipPath object`);
         seen.add(value);
-        const keys = Object.keys(value).sort();
-        const out = {};
-        for (const key of keys) {
-          if (value[key] === undefined) continue;
-          out[key] = walk(value[key], `${pathLabel}.${key}`);
+        try {
+          const keys = Object.keys(value).sort();
+          const out = Object.create(null);
+          for (const key of keys) {
+            const leaf = value[key];
+            if (leaf === undefined) continue;
+            out[key] = walk(leaf, `${pathLabel}.${key}`);
+          }
+          return out;
+        } catch (err) {
+          if (err instanceof RangeError || err instanceof TypeError) throw err;
+          throw new TypeError(`${pathLabel}: unreadable clipPath object (${safeDescribeValue(err && err.message !== undefined ? err.message : err)})`);
+        } finally {
+          seen.delete(value);
         }
-        seen.delete(value);
-        return out;
       }
       throw new TypeError(`${pathLabel}: unsupported clipPath value ${typeof value}`);
     };
-    const normalized = walk(raw, label);
+    let normalized;
+    try {
+      normalized = walk(raw, label);
+    } catch (err) {
+      if (err instanceof RangeError || err instanceof TypeError) throw err;
+      throw new TypeError(`${label}: unreadable clipPath (${safeDescribeValue(err && err.message !== undefined ? err.message : err)})`);
+    }
     return { flagOnly: false, text: JSON.stringify(normalized) };
   }
   throw new TypeError(`${label}: unsupported clipPath type ${typeof raw}`);
@@ -871,12 +1056,40 @@ function readVec(value, length, label) {
 }
 
 function parseCssRadiusToken(rawToken, width, height) {
+  if (typeof rawToken === 'number') {
+    // Route through the same f32 clamp as every numeric radius form so the
+    // same semantic radius canonicalizes identically (and f32 overflow throws).
+    const v = requireNonNegativeF32(rawToken, 'borderRadius');
+    return [v, v];
+  }
   const raw = String(rawToken === undefined || rawToken === null ? '0px' : rawToken).trim().split(/\s+/)[0] || '0px';
   if (raw.endsWith('%')) {
-    const pct = (Number.parseFloat(raw) || 0) / 100;
-    return [pct * width, pct * height];
+    const parsedPct = Number.parseFloat(raw);
+    if (parsedPct === Infinity || parsedPct === -Infinity) {
+      throw new RangeError(`borderRadius: finite radius required, got ${safeDescribeValue(raw)}`);
+    }
+    const pct = (Number.isNaN(parsedPct) ? 0 : parsedPct) / 100;
+    const axis = (base) => {
+      const v = pct * base;
+      if (!Number.isFinite(v)) {
+        throw new RangeError(`borderRadius: non-finite radius from ${safeDescribeValue(raw)}`);
+      }
+      // Negative percents clamp to 0 exactly like the numeric forms; positive
+      // values must be f32-representable before any box scaling, like every
+      // other radius form (a percent of a huge box can overflow f32 even
+      // when the f64 product is finite).
+      return v <= 0 ? 0 : requireNonNegativeF32(v, 'borderRadius');
+    };
+    return [axis(width), axis(height)];
   }
-  const value = Number.parseFloat(raw) || 0;
+  const parsed = Number.parseFloat(raw);
+  if (parsed === Infinity || parsed === -Infinity) {
+    throw new RangeError(`borderRadius: finite radius required, got ${safeDescribeValue(raw)}`);
+  }
+  if (Number.isNaN(parsed) || parsed < 0) return [0, 0];
+  // f64-finite but f32-overflowing radii throw here, consistent with the
+  // numeric forms, instead of slipping into the canonical key.
+  const value = requireNonNegativeF32(parsed, 'borderRadius');
   return [value, value];
 }
 
@@ -894,13 +1107,37 @@ function radiiFromStyle(style, width, height, label) {
     }
     return parseCssRadiusToken(raw, width, height);
   });
+  // Non-finite sums are overflow, not "no radius": fail closed instead of
+  // letting scale = width / Infinity = 0 collapse distinct huge radii onto
+  // the zero-radius key.
+  for (const pairIdx of [0, 1, 2, 3]) {
+    for (let axisIdx = 0; axisIdx < 2; axisIdx += 1) {
+      if (!Number.isFinite(pairs[pairIdx][axisIdx])) {
+        throw new RangeError(`${label}.style.borderRadius: non-finite radius`);
+      }
+    }
+  }
   const sumsX = [pairs[0][0] + pairs[1][0], pairs[3][0] + pairs[2][0]];
   const sumsY = [pairs[0][1] + pairs[3][1], pairs[1][1] + pairs[2][1]];
   let scale = 1;
-  for (const sum of sumsX) if (sum > 0) scale = Math.min(scale, width / sum);
-  for (const sum of sumsY) if (sum > 0) scale = Math.min(scale, height / sum);
+  for (const sum of sumsX) {
+    if (!Number.isFinite(sum)) throw new RangeError(`${label}.style.borderRadius: non-finite radius sum`);
+    if (sum > 0) scale = Math.min(scale, width / sum);
+  }
+  for (const sum of sumsY) {
+    if (!Number.isFinite(sum)) throw new RangeError(`${label}.style.borderRadius: non-finite radius sum`);
+    if (sum > 0) scale = Math.min(scale, height / sum);
+  }
+  if (!Number.isFinite(scale)) throw new RangeError(`${label}.style.borderRadius: non-finite radius scale`);
   const flat = [];
   for (const pair of pairs) flat.push(pair[0] * scale, pair[1] * scale);
+  // Single-corner scaling still needs the f32 contract: huge radii that fit
+  // f64 but overflow f32 must throw here, like the numeric forms, rather
+  // than slip into the canonical key as f32-Infinity words.
+  for (let i = 0; i < flat.length; i += 1) {
+    if (!Number.isFinite(flat[i])) throw new RangeError(`${label}.style.borderRadius: non-finite radius`);
+    flat[i] = requireNonNegativeF32(flat[i], `${label}.style.borderRadius[${i}]`);
+  }
   return flat;
 }
 
@@ -910,7 +1147,7 @@ function readRadiiShapes(raw, label) {
   }
   if (raw.length === 8 && !Array.isArray(raw[0]) && !isTypedArray(raw[0])) {
     const flat = [];
-    for (let i = 0; i < 8; i += 1) flat.push(normalizeF32(raw[i], `${label}[${i}]`));
+    for (let i = 0; i < 8; i += 1) flat.push(requireNonNegativeF32(raw[i], `${label}[${i}]`));
     return flat;
   }
   if (raw.length === 4) {
@@ -921,7 +1158,7 @@ function readRadiiShapes(raw, label) {
         throw new TypeError(`${label}[${i}]: expected [rx, ry] pair`);
       }
       if (pair.length !== 2) throw new RangeError(`${label}[${i}]: radius pair must have length 2`);
-      flat.push(normalizeF32(pair[0], `${label}[${i}][0]`), normalizeF32(pair[1], `${label}[${i}][1]`));
+      flat.push(requireNonNegativeF32(pair[0], `${label}[${i}][0]`), requireNonNegativeF32(pair[1], `${label}[${i}][1]`));
     }
     return flat;
   }
@@ -934,17 +1171,19 @@ function resolveEntryRadii(entry, width, height, clipPathOnly, label) {
     const raw = entry.radius;
     if (Array.isArray(raw) || isTypedArray(raw)) {
       if (raw.length === 2 && !Array.isArray(raw[0]) && !isTypedArray(raw[0])) {
-        const pair = [normalizeF32(raw[0], `${label}.radius[0]`), normalizeF32(raw[1], `${label}.radius[1]`)];
+        const pair = [requireNonNegativeF32(raw[0], `${label}.radius[0]`), requireNonNegativeF32(raw[1], `${label}.radius[1]`)];
         return [...pair, ...pair, ...pair, ...pair];
       }
       return readRadiiShapes(raw, `${label}.radius`);
     }
     if (typeof raw === 'number') {
-      const v = normalizeF32(raw, `${label}.radius`);
+      const v = requireNonNegativeF32(raw, `${label}.radius`);
       return [v, v, v, v, v, v, v, v];
     }
     if (typeof raw === 'string') {
-      const pair = parseCssRadiusToken(raw, width, height);
+      const pair = parseCssRadiusToken(raw, width, height).map(
+        (v, idx) => requireNonNegativeF32(v, `${label}.radius[${idx}]`),
+      );
       return [...pair, ...pair, ...pair, ...pair];
     }
     throw new TypeError(`${label}.radius: unsupported value type ${typeof raw}`);
@@ -1035,8 +1274,16 @@ export function canonicalizeClipChain(clips) {
   if (clips === undefined || clips === null) {
     return Object.freeze({ entries: Object.freeze([]), key: '' });
   }
+  // A DataView is not an entry sequence: fail closed instead of silently
+  // dropping a non-empty chain to the empty key.
+  if (isDataView(clips)) {
+    throw new TypeError('clipChain: expected an array of clip entries');
+  }
   if (!Array.isArray(clips) && !isTypedArray(clips)) {
     if (typeof clips !== 'object' || typeof clips.length !== 'number') {
+      throw new TypeError('clipChain: expected an array of clip entries');
+    }
+    if (!Number.isInteger(clips.length) || clips.length < 0) {
       throw new TypeError('clipChain: expected an array of clip entries');
     }
   }
@@ -1058,9 +1305,17 @@ function mixClipHash(base, secondary) {
 
 export class ClipSetInterner {
   constructor(options = {}) {
-    const hash = options.hash !== undefined ? options.hash : fnv1a32;
+    let hash;
+    let secondaryHash;
+    try {
+      const opts = options == null ? {} : options;
+      hash = opts.hash !== undefined ? opts.hash : fnv1a32;
+      secondaryHash = opts.secondaryHash !== undefined ? opts.secondaryHash : fnv1a32Reverse;
+    } catch (err) {
+      if (err instanceof RangeError || err instanceof TypeError) throw err;
+      throw asFailClosedTypeError('ClipSetInterner: unreadable options', err);
+    }
     if (typeof hash !== 'function') throw new TypeError('ClipSetInterner: hash must be a function');
-    const secondaryHash = options.secondaryHash !== undefined ? options.secondaryHash : fnv1a32Reverse;
     if (typeof secondaryHash !== 'function') throw new TypeError('ClipSetInterner: secondaryHash must be a function');
     this._hash = hash;
     this._secondaryHash = secondaryHash;
@@ -1099,11 +1354,23 @@ export class ClipSetInterner {
     const existing = this._keyToId.get(key);
     if (existing !== undefined) return existing;
 
-    const digest = this._hash(key);
+    let digest;
+    try {
+      digest = this._hash(key);
+    } catch (err) {
+      if (err instanceof RangeError || err instanceof TypeError) throw err;
+      throw asFailClosedTypeError('ClipSetInterner: hash function failed', err);
+    }
     if (typeof digest !== 'number' || !Number.isInteger(digest) || digest < 0 || digest > U32_MAX) {
       throw new RangeError('ClipSetInterner: hash function must return a u32 integer');
     }
-    const secondary = this._secondaryHash(key);
+    let secondary;
+    try {
+      secondary = this._secondaryHash(key);
+    } catch (err) {
+      if (err instanceof RangeError || err instanceof TypeError) throw err;
+      throw asFailClosedTypeError('ClipSetInterner: secondaryHash function failed', err);
+    }
     if (typeof secondary !== 'number' || !Number.isInteger(secondary) || secondary < 0 || secondary > U32_MAX) {
       throw new RangeError('ClipSetInterner: secondaryHash function must return a u32 integer');
     }

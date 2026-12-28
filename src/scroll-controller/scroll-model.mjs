@@ -41,8 +41,13 @@ import {
 // - maxScroll = max(0, contentSize - clientSize), so contentSize < clientSize gives maxScroll = 0.
 // - scrollWidth/scrollHeight are max(clientWidth/clientHeight, contentSize.w/h), so they never
 //   read smaller than clientWidth/clientHeight and reflect contentSize increases immediately.
-// - Shrinking contentSize does not synchronously rewrite scrollLeft/scrollTop; clampToBounds()
-//   (called by coordinator.commit()) clamps any out-of-range offset back to legal bounds.
+// - Shrinking contentSize or growing viewport size (shrinking maxScroll) does not synchronously
+//   rewrite scrollLeft/scrollTop; clampToBounds() (called by coordinator.commit()) and every model
+//   geometry read clamp any out-of-range offset back to legal bounds so no stale negative or
+//   above-max offset drives positions, culling, or target origins.
+// - scrollLeft/scrollTop property setters follow CSSOM View: non-finite numbers (NaN/±Infinity)
+//   are ignored without throwing. setScroll()/scrollBy() reject non-finite inputs atomically
+//   (TypeError before any mutation). All offsets and deltas are CSS px (never scaled by DPR).
 // - scrollBehavior: 'smooth' is recorded and validated but applied synchronously (no fake inertia
 //   physics); rAF-driven smooth animation can feed intermediate targets through setScroll.
 //
@@ -338,6 +343,7 @@ export class ScrollModel {
   }
 
   set scrollLeft(value) {
+    if (typeof value === 'number' && !Number.isFinite(value)) return;
     this.setScroll(value, this._scrollTop);
   }
 
@@ -346,6 +352,7 @@ export class ScrollModel {
   }
 
   set scrollTop(value) {
+    if (typeof value === 'number' && !Number.isFinite(value)) return;
     this.setScroll(this._scrollLeft, value);
   }
 
@@ -484,6 +491,7 @@ export class ScrollModel {
   }
 
   get originOffsets() {
+    this.clampToBounds();
     this._ensureOriginTableSynced();
     return this._originTable;
   }
@@ -824,15 +832,23 @@ export class ScrollModel {
     let offX = dx;
     let offY = dy;
     if (dx !== null && typeof dx === 'object') {
-      offX = dx.left !== undefined ? dx.left : dx.x;
-      offY = dx.top !== undefined ? dx.top : dx.y;
+      offX = dx.left !== undefined ? dx.left : (dx.x !== undefined ? dx.x : dx.dx);
+      offY = dx.top !== undefined ? dx.top : (dx.y !== undefined ? dx.y : dx.dy);
     }
     if (offX === undefined) offX = 0;
     if (offY === undefined) offY = 0;
     // Validate both deltas before mutating: a NaN on either axis must not move the other axis.
     assertFiniteNumber(offX, 'scrollBy.dx');
     assertFiniteNumber(offY, 'scrollBy.dy');
-    return this.setScroll(this._scrollLeft + offX, this._scrollTop + offY);
+    // Accumulate in CSS px from a clamped base without overflowing to Infinity on huge
+    // (but finite) deltas: compare against remaining room before adding.
+    const maxX = this.maxScrollForAxis('x');
+    const maxY = this.maxScrollForAxis('y');
+    const curX = this._overflowX === 'visible' ? 0 : Math.min(Math.max(this._scrollLeft, 0), maxX);
+    const curY = this._overflowY === 'visible' ? 0 : Math.min(Math.max(this._scrollTop, 0), maxY);
+    const nextX = offX >= maxX - curX ? maxX : (offX <= -curX ? 0 : curX + offX);
+    const nextY = offY >= maxY - curY ? maxY : (offY <= -curY ? 0 : curY + offY);
+    return this.setScroll(nextX, nextY);
   }
 
   scrollTo(x, y) {
@@ -844,6 +860,7 @@ export class ScrollModel {
       throw new TypeError('registerChild: childKey must not be null or undefined');
     }
     if (!options || typeof options !== 'object') throw new TypeError('registerChild: options must be an object');
+    this.clampToBounds();
 
     const existing = this._children.get(childKey);
     const localX = normZero(assertFiniteNumber(pickNumber(options, ['localX', 'x'], existing ? existing.localX : 0), 'localX'));
@@ -1235,9 +1252,12 @@ export class ScrollModel {
     return item;
   }
 
-  getChildPosition(childKey, scrollLeft = this._scrollLeft, scrollTop = this._scrollTop) {
+  getChildPosition(childKey, scrollLeft, scrollTop) {
     const child = this._requireChild(childKey, 'getChildPosition');
-    const pos = this._computePositionForRecord(child, scrollLeft, scrollTop);
+    if (scrollLeft === undefined || scrollTop === undefined) this.clampToBounds();
+    const sx = scrollLeft !== undefined ? scrollLeft : this._scrollLeft;
+    const sy = scrollTop !== undefined ? scrollTop : this._scrollTop;
+    const pos = this._computePositionForRecord(child, sx, sy);
     return {
       key: child.key,
       childKey: child.key,
@@ -1256,11 +1276,16 @@ export class ScrollModel {
     };
   }
 
-  computeOriginShift(fromScrollLeft, fromScrollTop, toScrollLeft = this._scrollLeft, toScrollTop = this._scrollTop, opts = {}) {
+  computeOriginShift(fromScrollLeft, fromScrollTop, toScrollLeft, toScrollTop, opts = {}) {
     assertFiniteNumber(fromScrollLeft, 'fromScrollLeft');
     assertFiniteNumber(fromScrollTop, 'fromScrollTop');
-    assertFiniteNumber(toScrollLeft, 'toScrollLeft');
-    assertFiniteNumber(toScrollTop, 'toScrollTop');
+    if (toScrollLeft !== undefined) assertFiniteNumber(toScrollLeft, 'toScrollLeft');
+    if (toScrollTop !== undefined) assertFiniteNumber(toScrollTop, 'toScrollTop');
+    if (toScrollLeft === undefined || toScrollTop === undefined) {
+      this.clampToBounds();
+      if (toScrollLeft === undefined) toScrollLeft = this._scrollLeft;
+      if (toScrollTop === undefined) toScrollTop = this._scrollTop;
+    }
     const includeUnapplied = Boolean(opts && opts.includeUnapplied);
     const items = [];
     // M120 candidate sets: only children that can actually change origin between the two scroll
@@ -1329,6 +1354,7 @@ export class ScrollModel {
 
   readChildRect(childKey) {
     const child = this._requireChild(childKey, 'readChildRect');
+    this.clampToBounds();
     const pos = this._computePositionForRecord(child, this._scrollLeft, this._scrollTop);
     return makeDomRect(pos.x, pos.y, child.width, child.height, {
       key: child.key,
@@ -1347,6 +1373,7 @@ export class ScrollModel {
 
   getChildOrigin(childKey) {
     const child = this._requireChild(childKey, 'getChildOrigin');
+    this.clampToBounds();
     const pos = this._computePositionForRecord(child, this._scrollLeft, this._scrollTop);
     return { x: pos.originX, y: pos.originY };
   }
@@ -1380,6 +1407,7 @@ export class ScrollModel {
   }
 
   hasPendingTargetSync() {
+    this.clampToBounds();
     this._ensureOriginTableSynced();
     // Drift check is O(targets), never O(N): probe only target-bearing children. "Applied"
     // only proves this model pushed the origin once; it cannot prove an external writer has
@@ -1422,6 +1450,7 @@ export class ScrollModel {
   }
 
   applyOriginShiftToTargets(itemsOrShift) {
+    this.clampToBounds();
     this._ensureOriginTableSynced();
     const items = Array.isArray(itemsOrShift)
       ? itemsOrShift
@@ -1457,6 +1486,7 @@ export class ScrollModel {
   }
 
   buildCullItems() {
+    this.clampToBounds();
     this._ensureOriginTableSynced();
     const list = [];
     for (const child of this.getChildren({ sorted: true })) {
@@ -1480,6 +1510,7 @@ export class ScrollModel {
   hitTest(x, y, options = {}) {
     assertFiniteNumber(x, 'hitTest.x');
     assertFiniteNumber(y, 'hitTest.y');
+    this.clampToBounds();
     const clip = options.clipToViewport !== false
       && (this._overflowX !== 'visible' || this._overflowY !== 'visible');
     if (clip) {

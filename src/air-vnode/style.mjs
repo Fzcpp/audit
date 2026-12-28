@@ -47,42 +47,161 @@
  * CSS 属性名 get 返回 '' 但 `in` 为 false；symbol 键委托 Reflect.has。
  * 不改 ownKeys（仍只含已存条目的长手名）。
  */
-import { toCamelStyleProp, toKebabStyleProp } from './helpers.mjs';
+import { camelToKebab, toCamelStyleProp } from './helpers.mjs';
 import { isValidLonghandValue, isDynamicDeclarationValue } from './style-grammar.mjs';
 
 function normalizePriority(p) {
   return String(p == null ? '' : p).trim().toLowerCase() === 'important' ? 'important' : '';
 }
+/**
+ * 规范化声明名（M1004）：标准属性名 ASCII 大小写不敏感，一律小写后转 camel；
+ * `--custom` 保留原大小写（自定义属性大小写敏感）；`cssFloat` 特殊映射走 helpers。
+ * helpers.toCamelStyleProp 对全大写 kebab 名（如 `COLOR`/`FONT-WEIGHT`）会逐字
+ * 加连字符，此处先小写再转换，避免 `-c-o-l-o-r` 这类坏名。
+ */
+function canonicalStyleName(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  if (s.startsWith('--')) return s;
+  if (s.toLowerCase() === 'cssfloat' || s.toLowerCase() === 'css-float') return 'float';
+  if (s.includes('-')) return toCamelStyleProp(s.toLowerCase());
+  // 无连字符即 camel 形态：小写 vendor 前缀（`webkitTransform`）归一到规范大写首字；
+  // 全大写或首字大写单词（`COLOR`/`Color`）小写化；其余（`fontWeight`、规范
+  // `WebkitTransform`、`cssFloat`）原样走 helpers 映射。
+  if (/^(?:webkit|moz|ms|o)[A-Z]/.test(s)) return s[0].toUpperCase() + s.slice(1);
+  if (/^[A-Z]+$/.test(s) || /^[A-Z][a-z]+$/.test(s)) return s.toLowerCase();
+  return toCamelStyleProp(s);
+}
+/**
+ * camel 存储名 -> kebab 序列名（M1004）：规范大写 vendor 键（`WebkitTransform`）
+ * 经 camelToKebab 自带前导连字符；小写 vendor 键（`webkitTransform`，历史直写）
+ * 补回前导连字符，不产生双连字符。自定义属性原样返回。
+ */
+function styleNameToKebab(camelName) {
+  const s = String(camelName);
+  if (s.startsWith('--')) return s;
+  if (s === 'cssFloat') return 'float';
+  const kebab = camelToKebab(s);
+  return /^(?:webkit|moz|ms|o)[A-Z]/.test(s) ? `-${kebab}` : kebab;
+}
+/** CSS escape 消费终点（CSS Syntax L3 §4.3.7）：反斜杠 + 1-6 位十六进制
+ * （其后至多一个空白，CRLF 算一个）为一个转义；反斜杠 + 换行是行连续
+ * （产出空）；其余反斜杠 + 单字符（含串尾孤反斜杠）为一个转义。返回转义
+ * 在串中占据的区间终点下标。既有各扫描器的「反斜杠后一字」近似会把
+ * `\72l` 误切（`l` 本应留在转义外与 `r` 合成标识符），统一走这里。 */
+function consumeCssEscapeEnd(s, i) {
+  if (i + 1 >= s.length) return i + 1;
+  const next = s[i + 1];
+  if (next === '\r') return s[i + 2] === '\n' ? i + 3 : i + 2;
+  if (next === '\n' || next === '\f') return i + 2;
+  if (/[0-9a-fA-F]/.test(next)) {
+    let j = i + 1;
+    let count = 0;
+    while (j < s.length && count < 6 && /[0-9a-fA-F]/.test(s[j])) { j += 1; count += 1; }
+    if (j < s.length) {
+      if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+      else if (' \t\n\r\f'.includes(s[j])) j += 1;
+    }
+    return j;
+  }
+  return i + 2;
+}
+/** 剥离 CSS 注释（`/* … *\/`）；引号内、转义与未闭合注释按 CSS 词法处理：
+ * 引号内注释字面量保留，未闭合注释吞至串尾（CSSOM 解析容错）。注释在
+ * 标识符中间出现时（如 `u/**\/rl`）按 CSS 词法整段消失、两侧粘连（注释
+ * 不是空白分隔符），在此删除而不写入空格，避免把 `url()` 拆坏后漏过
+ * 下游按标识符扫描的消毒器；declaration 边界处两侧本有空白，粘连同样
+ * 不影响切分（既有 `/* warm *\/ red` 用例：注释两侧空白仍在）。 */
+function stripCssComments(text) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === '\\') {
+      const end = consumeCssEscapeEnd(text, i);
+      out += text.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (quote) { out += c; if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; out += c; i++; continue; }
+    if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) break;
+      i = end + 2;
+      continue;
+    }
+    out += c;
+    i++;
+  }
+  return out;
+}
+/** 顶层 `:` 索引（括号/引号内不算）；无则 -1。 */
+function indexOfTopLevelColon(text) {
+  let depth = 0; let quote = null;
+  for (let i = 0; i < text.length;) {
+    const c = text[i];
+    if (c === '\\') { i = consumeCssEscapeEnd(text, i); continue; }
+    if (quote) { if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; i++; continue; }
+    if (c === '(') { depth++; i++; continue; }
+    if (c === ')' && depth > 0) { depth--; i++; continue; }
+    if (c === ':' && depth === 0) return i;
+    i++;
+  }
+  return -1;
+}
+/** 尾部 `!important` 切分（引号内的 ! 不算）；返回 { value, priority }。 */
+function splitTrailingImportant(value) {
+  const s = String(value == null ? '' : value);
+  let quote = null;
+  let lastBang = -1;
+  for (let i = 0; i < s.length;) {
+    const c = s[i];
+    if (c === '\\') { i = consumeCssEscapeEnd(s, i); continue; }
+    if (quote) { if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; i++; continue; }
+    if (c === '!') lastBang = i;
+    i++;
+  }
+  if (lastBang >= 0 && /^\s*important\s*$/i.test(s.slice(lastBang + 1))) {
+    return { value: s.slice(0, lastBang).trim(), priority: 'important' };
+  }
+  return { value: s.trim(), priority: '' };
+}
 /** 按顶层 `;` 切分 cssText（括号与引号内的 `;` 不切，如 `url(data:...;base64,...)`）。 */
 function splitTopLevelSemicolons(text) {
   const out = [];
   let depth = 0; let quote = null; let cur = '';
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length;) {
     const c = text[i];
-    if (c === '\\' && i + 1 < text.length) { cur += c + text[i + 1]; i++; continue; }
-    if (quote) { cur += c; if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
-    if (c === '(') depth++;
-    else if (c === ')' && depth > 0) depth--;
-    if (c === ';' && depth === 0) { out.push(cur); cur = ''; continue; }
+    if (c === '\\') {
+      const end = consumeCssEscapeEnd(text, i);
+      cur += text.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (quote) { cur += c; if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; i++; continue; }
+    if (c === '(') { depth++; cur += c; i++; continue; }
+    if (c === ')' && depth > 0) { depth--; cur += c; i++; continue; }
+    if (c === ';' && depth === 0) { out.push(cur); cur = ''; i++; continue; }
     cur += c;
+    i++;
   }
   out.push(cur);
   return out;
 }
 function parseCssText(text) {
   const out = [];
-  for (const chunk of splitTopLevelSemicolons(String(text == null ? '' : text))) {
+  for (const chunk of splitTopLevelSemicolons(stripCssComments(String(text == null ? '' : text)))) {
     const t = chunk.trim();
     if (!t) continue;
-    const idx = t.indexOf(':');
+    const idx = indexOfTopLevelColon(t);
     if (idx < 0) continue;
-    const name = t.slice(0, idx).trim();
-    let value = t.slice(idx + 1).trim();
-    let priority = '';
-    const m = /\s*!\s*important\s*$/i.exec(value);
-    if (m) { priority = 'important'; value = value.slice(0, m.index).trim(); }
-    if (name) out.push([toCamelStyleProp(name), value, priority]);
+    const rawName = t.slice(0, idx).trim();
+    if (!rawName || /\s/.test(rawName)) continue;
+    const { value, priority } = splitTrailingImportant(t.slice(idx + 1));
+    out.push([canonicalStyleName(rawName), value, priority]);
   }
   return out;
 }
@@ -92,7 +211,7 @@ function serializeEntries(entries) {
   // 否则按长手逐条序列化。条目本身仍是长手（length/item 按长手计）。
   // 快速门：无 backgroundImage 条目时跳过合成尝试（热路径零额外扫描语义）。
   if (!entries.some((e) => e[0] === 'backgroundImage')) {
-    return entries.map(([k, v, p]) => `${toKebabStyleProp(k)}: ${v}${p ? ' !important' : ''}`).join('; ');
+    return entries.map(([k, v, p]) => `${styleNameToKebab(k)}: ${v}${p ? ' !important' : ''}`).join('; ');
   }
   const out = [];
   const synth = (() => {
@@ -134,29 +253,31 @@ function serializeEntries(entries) {
         if (!placed) { out.push(`background: ${synth.value}${synth.priority ? ' !important' : ''}`); placed = true; }
         continue;
       }
-      out.push(`${toKebabStyleProp(e[0])}: ${e[1]}${e[2] ? ' !important' : ''}`);
+      out.push(`${styleNameToKebab(e[0])}: ${e[1]}${e[2] ? ' !important' : ''}`);
     }
     return out.join('; ');
   }
-  return entries.map(([k, v, p]) => `${toKebabStyleProp(k)}: ${v}${p ? ' !important' : ''}`).join('; ');
+  return entries.map(([k, v, p]) => `${styleNameToKebab(k)}: ${v}${p ? ' !important' : ''}`).join('; ');
 }
 
 /** 按顶层空白切分 shorthand 值（`()`、引号内空白不切，分隔符为 ASCII 空白）。 */
 function splitTopLevelWhitespace(text) {
   const out = [];
   let depth = 0; let quote = null; let cur = '';
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length;) {
     const c = text[i];
-    if (c === '\\' && i + 1 < text.length) { cur += c + text[i + 1]; i++; continue; }
-    if (quote) { cur += c; if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '\\') { const end = consumeCssEscapeEnd(text, i); cur += text.slice(i, end); i = end; continue; }
+    if (quote) { cur += c; if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; i++; continue; }
     if (c === '(') depth++;
     else if (c === ')' && depth > 0) depth--;
     if (depth === 0 && (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f')) {
       if (cur) { out.push(cur); cur = ''; }
+      i++;
       continue;
     }
     cur += c;
+    i++;
   }
   if (cur) out.push(cur);
   return out;
@@ -220,14 +341,15 @@ function splitTopLevelSlash(text) {
   const s = String(text == null ? '' : text);
   const cuts = [];
   let depth = 0; let quote = null;
-  for (let i = 0; i < s.length; i++) {
+  for (let i = 0; i < s.length;) {
     const c = s[i];
-    if (c === '\\' && i + 1 < s.length) { i++; continue; }
-    if (quote) { if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '\\') { i = consumeCssEscapeEnd(s, i); continue; }
+    if (quote) { if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; i++; continue; }
     if (c === '(') depth++;
     else if (c === ')' && depth > 0) depth--;
     else if (c === '/' && depth === 0) cuts.push(i);
+    i++;
   }
   if (cuts.length === 0) return null;
   if (cuts.length > 1) return 'invalid';
@@ -314,15 +436,16 @@ const BG_LENGTH_TOKEN_RE = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?(?:[a-
 function splitTopLevelCommas(text) {
   const out = [];
   let depth = 0; let quote = null; let cur = '';
-  for (let i = 0; i < text.length; i++) {
+  for (let i = 0; i < text.length;) {
     const c = text[i];
-    if (c === '\\' && i + 1 < text.length) { cur += c + text[i + 1]; i++; continue; }
-    if (quote) { cur += c; if (c === quote) quote = null; continue; }
-    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '\\') { const end = consumeCssEscapeEnd(text, i); cur += text.slice(i, end); i = end; continue; }
+    if (quote) { cur += c; if (c === quote) quote = null; i++; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; i++; continue; }
     if (c === '(') depth++;
     else if (c === ')' && depth > 0) depth--;
-    if (c === ',' && depth === 0) { out.push(cur); cur = ''; continue; }
+    if (c === ',' && depth === 0) { out.push(cur); cur = ''; i++; continue; }
     cur += c;
+    i++;
   }
   out.push(cur);
   return out;
@@ -526,10 +649,10 @@ export class VStyleDeclaration {
         if (prop === 'length') return target._entries.length;
         if (/^\d+$/.test(prop)) {
           const e = target._entries[Number(prop)];
-          return e ? toKebabStyleProp(e[0]) : '';
+          return e ? styleNameToKebab(e[0]) : '';
         }
         // 驼峰与短横线键（如 style["font-size"]）统一映射到内部 camelCase 存储键。
-        const camel = toCamelStyleProp(prop);
+        const camel = canonicalStyleName(prop);
         const hit = target._entries.find((e) => e[0] === camel);
         if (hit) return hit[1];
         // shorthand 读取：全部长手存在且同优先级时合成（M664）。
@@ -549,7 +672,7 @@ export class VStyleDeclaration {
           return true;
         }
         if (typeof prop === 'string' && !prop.startsWith('_')) {
-          const camel = toCamelStyleProp(prop);
+          const camel = canonicalStyleName(prop);
           if (camel === 'length') return true;
           target._setProp(camel, String(value == null ? '' : value), '');
           return true;
@@ -558,7 +681,7 @@ export class VStyleDeclaration {
       },
       deleteProperty(target, prop) {
         if (typeof prop === 'string') {
-          const camel = toCamelStyleProp(prop);
+          const camel = canonicalStyleName(prop);
           const longhands = shorthandLonghands(camel);
           const before = target._entries.length;
           target._entries = target._entries.filter(
@@ -573,7 +696,7 @@ export class VStyleDeclaration {
         if (typeof prop !== 'string') return Reflect.has(target, prop);
         if (prop === 'cssText') return true;
         if (/^(0|[1-9]\d*)$/.test(prop)) return Number(prop) < target._entries.length;
-        const camel = toCamelStyleProp(prop);
+        const camel = canonicalStyleName(prop);
         if (target._entries.some((e) => e[0] === camel)) return true;
         if (Array.isArray(shorthandLonghands(camel)) && target._synthesizeShorthand(camel) !== null) return true;
         return prop in target;
@@ -584,7 +707,7 @@ export class VStyleDeclaration {
       },
       getOwnPropertyDescriptor(target, prop) {
         if (typeof prop === 'string') {
-          const camel = toCamelStyleProp(prop);
+          const camel = canonicalStyleName(prop);
           const hit = target._entries.find((e) => e[0] === camel);
           if (hit) return { value: hit[1], writable: true, enumerable: true, configurable: true };
           if (shorthandLonghands(camel)) {
@@ -716,6 +839,9 @@ export class VStyleDeclaration {
     const parsed = parseCssText(value);
     const next = [];
     for (const [name, v, p] of parsed) {
+      // 空值声明在 cssText 中丢弃（真实 CSSOM：`--x:;` 为空值自定义、
+      // 标准属性空值非法；本实现统一丢弃以保证 cssText 往返幂等）。
+      if (v === '') continue;
       if (shorthandLonghands(name)) {
         const expanded = this._expandForWrite(name, v, p);
         if (!expanded) continue;
@@ -735,6 +861,12 @@ export class VStyleDeclaration {
   }
   _setProp(camelName, value, priority) {
     const prio = normalizePriority(priority);
+    // 空值判定（M1004）：纯空白视为清除声明（与空串同路）；其余值原样保留
+    // 存储（历史契约：' block ' 等带空白值按原文往返、grammar 自行 trim 校验）。
+    // 直写 `red !important` 在真实 CSSOM 中整条无效（优先级只能走
+    // setProperty/cssText），此处保持忽略既有条目。
+    value = String(value == null ? '' : value);
+    if (value.trim() === '') value = '';
     // border-radius 角长手只接受 1-2 个顶层 token（M673）；非法整条忽略。
     if (RADIUS_LONGHANDS.has(camelName) && value !== '') {
       const norm = normalizeRadiusLonghandValue(value);
@@ -786,7 +918,8 @@ export class VStyleDeclaration {
     // 非法条目丢弃、其余按序后写覆盖先写（与 _applyCssText 同口径）。
     const next = [];
     for (const e of entries || []) {
-      const name = e[0]; const v = e[1]; const p = e[2] || '';
+      const name = e[0]; const v = String(e[1] == null ? '' : e[1]).trim(); const p = e[2] || '';
+      if (v === '') continue;
       if (shorthandLonghands(name)) {
         const expanded = this._expandForWrite(name, v, p);
         if (!expanded) continue;
@@ -805,11 +938,11 @@ export class VStyleDeclaration {
   get cssText() { return serializeEntries(this._entries); }
   set cssText(v) { this._applyCssText(v); }
   setProperty(name, value, priority) {
-    const camel = toCamelStyleProp(String(name).trim());
+    const camel = canonicalStyleName(name);
     this._setProp(camel, value == null ? '' : String(value), normalizePriority(priority));
   }
   getPropertyValue(name) {
-    const camel = toCamelStyleProp(String(name).trim());
+    const camel = canonicalStyleName(name);
     const hit = this._entries.find((e) => e[0] === camel);
     if (hit) return hit[1];
     if (shorthandLonghands(camel)) {
@@ -819,7 +952,7 @@ export class VStyleDeclaration {
     return '';
   }
   getPropertyPriority(name) {
-    const camel = toCamelStyleProp(String(name).trim());
+    const camel = canonicalStyleName(name);
     const hit = this._entries.find((e) => e[0] === camel);
     if (hit) return hit[2];
     if (shorthandLonghands(camel)) {
@@ -836,7 +969,7 @@ export class VStyleDeclaration {
     return '';
   }
   removeProperty(name) {
-    const camel = toCamelStyleProp(String(name).trim());
+    const camel = canonicalStyleName(name);
     if (shorthandLonghands(camel)) {
       const old = this.getPropertyValue(camel);
       const longhands = shorthandLonghands(camel);
@@ -854,7 +987,7 @@ export class VStyleDeclaration {
   }
   item(index) {
     const e = this._entries[Number(index)];
-    return e ? toKebabStyleProp(e[0]) : '';
+    return e ? styleNameToKebab(e[0]) : '';
   }
   get length() { return this._entries.length; }
 }

@@ -98,7 +98,7 @@ function validateM476Source({ style, compiledStyle, engine, abi, layoutSources }
   need(styleCode, 'pub fn length(token: &str) -> Option<f32> {\n    length_trimmed(trim_ws(token))\n}', 'length delegates through trim_ws + length_trimmed');
   need(styleCode, 'fn resolved_single_trimmed(text: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {', 'resolved_single_trimmed helper');
   need(styleCode, '    if text.is_empty() {\n        return None;\n    }\n    if let Some(value) = fast_px(text) {', 'resolved empty early-out');
-  need(styleCode, '    if let Some(value) = fast_int(text) {\n        return Some(value);\n    }\n    resolved_single_trimmed(text, basis, font, ch)', 'resolved fast_int fast path');
+  need(styleCode, '    if let Some(value) = fast_int(text) {\n        return Some(value).filter(|v| v.is_finite());\n    }\n    resolved_single_trimmed(text, basis, font, ch)', 'resolved fast_int fast path');
   const suffixTrimSites = (styleCode.match(/parse_f32\(trim_ws\(number\)\)/g) || []).length;
   if (suffixTrimSites !== 5) errors.push(`length_trimmed/resolved_single_suffix must trim numeric parts via trim_ws (expected 5 sites, got ${suffixTrimSites})`);
   forbid(styleCode, 'parse_f32(number.trim())', 'number.trim() suffix parse');
@@ -137,7 +137,14 @@ function validateM476Source({ style, compiledStyle, engine, abi, layoutSources }
   forbid(abi, 'let text_ref = tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);', 'legacy bundle_of HashMap probe');
   need(abi, '        let (mut out_boxes, cache_out) = {\n            let tree: &SessionTree = &*self;\n            let bundles: Vec<Option<&TextBundle>> = tree\n                .slots\n                .iter()\n                .map(|slot| slot.as_ref().and_then(|node| tree.texts.get(&node.text_ref)))\n                .collect();\n            let source = AuditSource { tree, bundles: &bundles };\n            run_layout_source(&viewport, source, &tree.styles, Some(cache))\n        };', 'layout_and_write slot bundle table build');
   const emptyBundleCtor = (abi.match(/AuditSource \{ tree: &tree, bundles: &\[\] \}/g) || []).length;
-  if (emptyBundleCtor !== 3) errors.push(`cfg(test) AuditSource constructors must carry bundles: &[] (expected 3, got ${emptyBundleCtor})`);
+  if (emptyBundleCtor < 3) errors.push(`cfg(test) AuditSource constructors must carry bundles: &[] (expected at least 3, got ${emptyBundleCtor})`);
+  const auditSourceLiterals = abi.match(/AuditSource\s*\{[^}]*\}/g) || [];
+  const bundlesLiterals = auditSourceLiterals.filter((literal) => literal.includes('bundles'));
+  if (bundlesLiterals.length === 0) errors.push('no AuditSource literal with a bundles field found');
+  for (const literal of bundlesLiterals) {
+    if (!/bundles\s*:\s*&/.test(literal)) errors.push(`every AuditSource literal must borrow its bundles table via bundles: &... (never an owned heap Vec), offending literal: ${literal}`);
+    if (/Vec::new|vec!/.test(literal)) errors.push(`AuditSource literal must not allocate its bundles table inline (Vec::new/vec!), offending literal: ${literal}`);
+  }
 
   // P4 text ref bookkeeping + single entry() probe in build_full_session.
   const refCounts = (abi.match(/text_ref_counts/g) || []).length;
@@ -185,7 +192,7 @@ test('M476 source contract checker has teeth: every P1/P2c/P3/P4 mutation is rej
     },
     {
       name: 'P1 resolved fast_int path removed',
-      apply: (s) => { s.style = s.style.replace('    if let Some(value) = fast_int(text) {\n        return Some(value);\n    }\n    resolved_single_trimmed(text, basis, font, ch)', '    resolved_single_trimmed(text, basis, font, ch)'); },
+      apply: (s) => { s.style = s.style.replace('    if let Some(value) = fast_int(text) {\n        return Some(value).filter(|v| v.is_finite());\n    }\n    resolved_single_trimmed(text, basis, font, ch)', '    resolved_single_trimmed(text, basis, font, ch)'); },
     },
     {
       name: 'P1 suffix parser uses number.trim() again',
@@ -238,6 +245,10 @@ test('M476 source contract checker has teeth: every P1/P2c/P3/P4 mutation is rej
     {
       name: 'P3 AuditSource bundles field removed',
       apply: (s) => { s.abi = s.abi.replace("    bundles: &'a [Option<&'a TextBundle>],\n", ''); },
+    },
+    {
+      name: 'P3 AuditSource bundles literal owned instead of borrowed',
+      apply: (s) => { s.abi = s.abi.replace('AuditSource { tree: &tree, bundles: &[] }', 'AuditSource { tree: &tree, bundles: Vec::new() }'); },
     },
     {
       name: 'P4 text_ref_counts field reintroduced',

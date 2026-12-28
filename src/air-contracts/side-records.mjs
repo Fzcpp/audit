@@ -566,7 +566,7 @@ function validateAnimationLikeInner(record, strict, kind) {
   const iterationCount = readOptionalField(record, 'iterationCount', label, errors);
   if (iterationCount.ok && iterationCount.present) {
     const okNumber = isFiniteNumber(iterationCount.value) && iterationCount.value > 0;
-    if (!okNumber && iterationCount.value !== 'infinite') {
+    if (!okNumber && !(typeof iterationCount.value === 'string' && iterationCount.value.toLowerCase() === 'infinite')) {
       errors.push(`${label}.iterationCount must be a positive finite number or 'infinite', got ${describeValue(iterationCount.value)}`);
     }
   }
@@ -2126,8 +2126,18 @@ function validateBoxExtrasInner(record, strict) {
         }
       }
     } else if (isPlainRecord(tfc)) {
+      // Mirror validateTextStrokeInner's object-color tolerance: a missing
+      // channel falls back the way the element-color default does in
+      // non-strict mode (normalizeColor4 likewise defaults alpha), while a
+      // present channel must be a finite number in [0, 1]. Strict mode
+      // requires all four channels below via the closed-shape check.
       tfcOk = true;
+      const tfcKeys = safeOwnKeys(tfc);
       for (const channel of TEXT_STROKE_COLOR_FIELDS) {
+        if (tfcKeys !== null && !tfcKeys.includes(channel)) {
+          if (strict) { tfcOk = false; break; }
+          continue;
+        }
         const ch = safeGet(tfc, channel);
         if (!ch.ok || !isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) { tfcOk = false; break; }
       }
@@ -2813,7 +2823,7 @@ function validateBackgroundSizeInner(value, label, errors) {
       const bad = tokens.some((token) => {
         const low = token.toLowerCase();
         return (low === 'cover' || low === 'contain')
-          || !(low === 'auto' || isBackgroundLengthPercentToken(token, true));
+          || (low === 'auto' ? low !== token : !isBackgroundLengthPercentToken(token, true));
       });
       if (bad) {
         errors.push(`${layerLabel} must be two auto/length/percentage tokens (cover/contain cannot combine), got ${describeValue(layers[i].trim())}`);

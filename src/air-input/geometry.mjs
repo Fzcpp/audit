@@ -95,6 +95,108 @@ export function rectContainsPoint(rect, px, py) {
 }
 
 /**
+ * 滚动偏移归一化：接受 `{scrollX, scrollY}`（window 别名）或 `{scrollLeft, scrollTop}`
+ * （元素别名），返回有限 `{scrollX, scrollY}`；缺失/非有限分量按 0 回退（不抛错、不产生 NaN）。
+ * @param {any} scroll
+ * @returns {{ scrollX: number, scrollY: number }}
+ */
+export function normalizeScrollOffsets(scroll) {
+  const src = scroll && typeof scroll === 'object' ? scroll : {};
+  const sx = firstFinite(src.scrollX, src.scrollLeft);
+  const sy = firstFinite(src.scrollY, src.scrollTop);
+  return { scrollX: sx === null ? 0 : sx, scrollY: sy === null ? 0 : sy };
+}
+
+/**
+ * 字段归一化到文档（页）坐标：优先 `clientX/clientY` 加滚动偏移（`page = client + scroll`），
+ * 缺失时回退 `pageX/pageY` 原样，再回退 `x/y`（文档坐标原样）。返回有限 `{x, y}` 或 null
+ * （全部字段缺失/非有限）。布局矩形以文档（页）坐标表达，与之比较前须统一到该口径；
+ * 纯 `{x, y}` 点不加滚动，避免与数值坐标调用点重复加偏移。
+ *
+ * 注意（M1043 P2-2，桥接缝已知缺口）：`bridge.mjs` 的 `readNormalized` 目前只读
+ * `x/clientX`（且按文档坐标原样使用，不读 `pageX/pageY`、不加滚动），其坐标系与本
+ * 函数的文档口径不同。本函数供 `screenToLocalPoint`/`offsetPointOf` 与未来桥接改造
+ * 共用；在桥采用本归一化（另立 bridge 作用域任务）之前，不要把桥的 `x/y` 直接当作
+ * 本函数的返回值相互替换。
+ * @param {any} point
+ * @param {any} [scroll] 滚动偏移 `{scrollX, scrollY}` / `{scrollLeft, scrollTop}`
+ * @returns {{ x: number, y: number }|null}
+ */
+export function normalizeClientPoint(point, scroll) {
+  if (!point || typeof point !== 'object') return null;
+  const offsets = normalizeScrollOffsets(scroll);
+  const clientX = firstFinite(point.clientX);
+  const clientY = firstFinite(point.clientY);
+  const pageX = firstFinite(point.pageX);
+  const pageY = firstFinite(point.pageY);
+  const x = clientX !== null
+    ? clientX + offsets.scrollX
+    : (pageX !== null ? pageX : firstFinite(point.x));
+  const y = clientY !== null
+    ? clientY + offsets.scrollY
+    : (pageY !== null ? pageY : firstFinite(point.y));
+  if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+  return { x, y };
+}
+
+/**
+ * 文档（页）点 → 「屏幕」点 `{x, y}`：减滚动偏移后同时以 `clientX/clientY` 别名呈现，
+ * 供数值坐标与对象坐标两种调用点共用同一往返口径。
+ * @param {number|{x:number,y:number}} x
+ * @param {number|any} [y]
+ * @param {any} [scroll]
+ * @returns {{x:number,y:number,clientX:number,clientY:number}|null}
+ */
+export function documentToScreenPoint(x, y, scroll) {
+  const client = documentToClientPoint(x, y, scroll);
+  if (!client) return null;
+  return { x: client.x, y: client.y, clientX: client.x, clientY: client.y };
+}
+
+/**
+ * 文档（页）坐标 → 客户端（视口）坐标：减滚动偏移。口径与 `normalizeClientPoint` 互为逆：
+ * `clientToDocumentPoint(documentToClientPoint(p))` 在有限输入时回到 p 本身。
+ * @param {number|{x:number,y:number}} x
+ * @param {number} [y]
+ * @param {any} [scroll]
+ * @returns {{ x: number, y: number }|null}
+ */
+export function documentToClientPoint(x, y, scroll) {
+  const isPointObj = !!(x && typeof x === 'object');
+  const px = isPointObj ? finiteNumber(x.x) : finiteNumber(x);
+  const py = isPointObj && (y === undefined || (y && typeof y === 'object'))
+    ? finiteNumber(x.y)
+    : finiteNumber(y);
+  if (px === null || py === null) return null;
+  const offsets = normalizeScrollOffsets(isPointObj && y && typeof y === 'object' ? y : scroll);
+  const cx = px - offsets.scrollX;
+  const cy = py - offsets.scrollY;
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return null;
+  return { x: cx, y: cy };
+}
+
+/**
+ * 客户端（视口）坐标 → 文档（页）坐标：加滚动偏移。与 `documentToClientPoint` 互为逆。
+ * @param {number|{x:number,y:number}} x
+ * @param {number} [y]
+ * @param {any} [scroll]
+ * @returns {{ x: number, y: number }|null}
+ */
+export function clientToDocumentPoint(x, y, scroll) {
+  const isPointObj = !!(x && typeof x === 'object');
+  const px = isPointObj ? finiteNumber(x.x) : finiteNumber(x);
+  const py = isPointObj && (y === undefined || (y && typeof y === 'object'))
+    ? finiteNumber(x.y)
+    : finiteNumber(y);
+  if (px === null || py === null) return null;
+  const offsets = normalizeScrollOffsets(isPointObj && y && typeof y === 'object' ? y : scroll);
+  const dx = px + offsets.scrollX;
+  const dy = py + offsets.scrollY;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return null;
+  return { x: dx, y: dy };
+}
+
+/**
  * 裁剪矩形交集；任一方为 null 返回另一方；无正面积交集返回 null。
  * @param {{ x: number, y: number, width: number, height: number }|null} a
  * @param {{ x: number, y: number, width: number, height: number }|null} b

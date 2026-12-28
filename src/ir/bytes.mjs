@@ -449,10 +449,13 @@ export function writeFixedAscii(target, byteOffsetOrStr, strOrLength, lengthOrOf
   assertInt(fixedLength, 0, 0x7fffffff, 'writeFixedAscii length');
   const bytes = asUint8Array(target);
   checkRange(bytes, byteOffset, fixedLength, 'writeFixedAscii');
-  for (let i = 0; i < fixedLength; i += 1) {
-    const code = i < str.length ? str.charCodeAt(i) : 0;
+  const limit = Math.min(str.length, fixedLength);
+  for (let i = 0; i < limit; i += 1) {
+    const code = str.charCodeAt(i);
     if (code > 0x7f) throw new RangeError(`writeFixedAscii: non-ASCII code unit ${code} at index ${i}`);
-    bytes[byteOffset + i] = code;
+  }
+  for (let i = 0; i < fixedLength; i += 1) {
+    bytes[byteOffset + i] = i < str.length ? str.charCodeAt(i) : 0;
   }
   return bytes;
 }
@@ -537,9 +540,15 @@ export class ByteReader {
   }
 
   utf8() {
-    const len = this.varint();
-    const slice = this.raw(len);
-    return decodeUtf8(slice);
+    const start = this.offset;
+    try {
+      const len = this.varint();
+      const slice = this.raw(len);
+      return decodeUtf8(slice);
+    } catch (error) {
+      this.offset = start;
+      throw error;
+    }
   }
 
   string() { return this.utf8(); }
@@ -585,6 +594,7 @@ export class ByteWriter {
   }
 
   reserve(extra) {
+    assertInt(extra, 0, 0x7fffffff, 'ByteWriter.reserve');
     const needed = this.length + extra;
     if (needed <= this.bytes.byteLength) return;
     if (this.fixed) {

@@ -38,6 +38,21 @@
  * the assembly keeps frames fail-closed (IMAGE_DECODE_FAILED) instead of drawing with missing
  * image textures. Pending loads hold scheduled frames (images-pending).
  *
+ * Intrinsic dimension exposure (layout `aspect-ratio: auto` and render-plan `object-fit` read
+ * `naturalWidth`/`naturalHeight`, and `{ width, height }` for `getIntrinsicSize` hooks):
+ *   - Element-like handles (`createImageElementLike` / `loader.createImageElement`) expose
+ *     integer `naturalWidth`/`naturalHeight`: both `0` before `src`, while pending, on empty
+ *     reset and after a failed/broken load; both positive integers once loaded. Decoded
+ *     dimensions must be positive on both axes after integer truncation (otherwise the load
+ *     fails as broken with `0`/`0`, never partial `0xH` or NaN/negative values). `width`/`height`
+ *     on these handles are authored attribute mirrors, not intrinsic dimensions.
+ *   - Batch resource entries (`loader.resourceMap[src]`, aliases, `loader.getEntries()`) are
+ *     published only after decode AND texture upload succeed, carrying positive integer
+ *     `width`/`height` and `naturalWidth`/`naturalHeight`. Before decode completes or after a
+ *     decode/upload failure the descriptor's keys are absent from `loader.resourceMap` (unless
+ *     supplied by the caller's `resourceMap`, which always wins) — documented absent, never
+ *     NaN/negative, and never a placeholder entry that would shadow node `naturalWidth` readback.
+ *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
@@ -727,6 +742,422 @@ export function normalizeImageDescriptors(images) {
   throw invalid('options.images must be an array, Map, plain object or URL string of image descriptors');
 }
 
+// --- M984: image-element lifecycle (decode() promise + async load events) ---
+// Ownership map (checked M984): the real `<img>` element surface in virtual
+// documents lives in `air-vnode/nodes.mjs` (`installImageSurface` /
+// `requestImageLoad`, driven by `document._imageLoader`); this module owns the
+// assembly-side decode pipeline (`createImageResourceLoader`) and, with M984,
+// a standalone element-like object (`createImageElementLike`) for hosts that
+// load images outside a virtual document (game loaders awaiting `img.decode()`
+// or attaching `onload`/`onerror`). The element-like never fires load/error
+// synchronously from the `src` setter, `decode()` always returns a Promise
+// that settles asynchronously, stale loads are generation-guarded, and every
+// public entry is never-throws on hostile input (throwing getters, Proxies,
+// Symbols, NaN dimensions degrade to an async `EncodingError` settle).
+
+/**
+ * DOMException-like decode failure (`name === 'EncodingError'`, the failure
+ * browsers reject `HTMLImageElement.decode()` with). Carries the assembly
+ * `IMAGE_DECODE_FAILED` code and preserves the underlying cause.
+ */
+export function createImageEncodingError(message, cause) {
+  let err;
+  try {
+    err = new Error(typeof message === 'string' && message !== '' ? message : 'image decode failed');
+  } catch (_ctorError) {
+    err = new Error('image decode failed');
+  }
+  try { err.name = 'EncodingError'; } catch (_nameError) { /* keep the default name */ }
+  try { err.code = AIR_ASSEMBLY_ERROR.IMAGE_DECODE_FAILED; } catch (_codeError) { /* advisory only */ }
+  if (cause !== undefined) {
+    try { err.cause = cause; } catch (_causeError) { /* advisory only */ }
+  }
+  return err;
+}
+
+function toEncodingError(err, fallbackMessage) {
+  try {
+    if (err && typeof err === 'object' && err.name === 'EncodingError') return err;
+  } catch (_readError) { /* fall through to wrapping */ }
+  let message = fallbackMessage;
+  try {
+    const text = errorMessage(err);
+    if (typeof text === 'string' && text !== '') message = text;
+  } catch (_messageError) { /* keep the fallback message */ }
+  return createImageEncodingError(message, err);
+}
+
+function readOptionValue(obj, key) {
+  try {
+    return obj && (typeof obj === 'object' || typeof obj === 'function') ? obj[key] : undefined;
+  } catch (_readError) {
+    return undefined;
+  }
+}
+
+/** Accept a loader function or `{ load }` / `{ decodeImage }` / `{ loadImage }` shapes. */
+function resolveElementLoader(candidate) {
+  if (typeof candidate === 'function') return candidate;
+  if (!candidate || (typeof candidate !== 'object' && typeof candidate !== 'function')) return null;
+  try {
+    if (typeof candidate.load === 'function') return (src, el) => candidate.load(src, el);
+  } catch (_loadReadError) { /* try the next shape */ }
+  try {
+    if (typeof candidate.loadImage === 'function') return (src, el) => candidate.loadImage(src, el);
+  } catch (_loadImageReadError) { /* try the next shape */ }
+  try {
+    if (typeof candidate.decodeImage === 'function') return (src, el) => candidate.decodeImage(src, el);
+  } catch (_decodeReadError) { /* no usable loader */ }
+  return null;
+}
+
+function elementLoaderFromOptions(options) {
+  if (!options || (typeof options !== 'object' && typeof options !== 'function')) return null;
+  return resolveElementLoader(readOptionValue(options, 'loadImage'))
+    || resolveElementLoader(readOptionValue(options, 'decodeImage'))
+    || resolveElementLoader(readOptionValue(options, 'loader'));
+}
+
+function elementDimensionOf(value) {
+  try {
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+  } catch (_numberError) {
+    return null;
+  }
+}
+
+/**
+ * Create a standalone image-element-like object with spec-shaped lifecycle
+ * semantics, backed by an injected loader (fakeable in pure Node tests — no
+ * network): `options.loadImage` / `options.decodeImage` / `options.loader`
+ * (function `(src, el) => decoded | Promise<decoded>`, or `{ load }` /
+ * `{ decodeImage }` objects). `decoded` is `{ image?, width, height }`
+ * (`naturalWidth`/`naturalHeight` also accepted; a bare `{ width, height }` object
+ * is itself the image handle when `image`/`source` is omitted). Both axes must
+ * be positive after integer truncation. An optional string
+ * `options.src` starts loading immediately (still asynchronously).
+ *
+ * Surface: `src` (get/set), `currentSrc`, `complete`, `naturalWidth`,
+ * `naturalHeight`, `decodedImage`, `onload`/`onerror`,
+ * `addEventListener`/`removeEventListener` for `load`/`error`, `decode()`,
+ * writable `width`/`height` attribute mirrors (unused by loading).
+ *
+ * Semantics:
+ * - The `src` setter NEVER fires `load`/`error` synchronously (not even for
+ *   a synchronous loader or a same-tick resolution): completion is deferred
+ *   through microtasks, so `img.src = u; img.onload = fn;` always catches it.
+ * - `decode()` ALWAYS returns a Promise and never throws synchronously: it
+ *   resolves `undefined` after a microtask when loaded, rejects with an
+ *   `EncodingError` when broken/empty/superseded. A pending `decode()` tracks
+ *   the in-flight load; reassigning `src` rejects superseded waiters.
+ * - Exactly one of `load`/`error` fires per load generation; late completions
+ *   from a superseded `src` are ignored (generation token).
+ * - `complete` is false only while pending (true when loaded, broken-settled
+ *   or empty); `naturalWidth`/`naturalHeight` are >0 only when loaded with
+ *   known dimensions, 0 while pending or broken. Re-setting the same `src`
+ *   while loaded/pending is a no-op; after a failure it retries. Setting an
+ *   empty `src` resets to the empty state without firing events.
+ */
+export function createImageElementLike(options) {
+  const loader = elementLoaderFromOptions(options);
+  let currentSrc = '';
+  let status = 'empty'; // 'empty' | 'pending' | 'loaded' | 'broken'
+  let naturalW = 0;
+  let naturalH = 0;
+  let generation = 0;
+  let decodedImage = null;
+  let loadError = null;
+  let pending = null; // { promise, resolve, reject, settled }
+  const listeners = { load: [], error: [] };
+
+  function newPending() {
+    let resolveFn = null;
+    let rejectFn = null;
+    const promise = new Promise((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    // A failed load nobody awaited through decode() must not surface as an
+    // unhandled rejection; callers awaiting this promise still see the
+    // rejection (the catch below only marks this branch handled).
+    try { promise.catch(() => {}); } catch (_catchError) { /* advisory */ }
+    return { promise, resolve: resolveFn, reject: rejectFn, settled: false };
+  }
+
+  function settlePendingReject(err) {
+    if (pending && !pending.settled) {
+      pending.settled = true;
+      try { pending.reject(err); } catch (_rejectError) { /* advisory */ }
+    }
+  }
+
+  function fire(kind, error) {
+    const event = { type: kind, target: element };
+    if (kind === 'error') {
+      try { event.error = error; } catch (_eventError) { /* advisory */ }
+    }
+    let fns = [];
+    try { fns = listeners[kind].slice(); } catch (_listenersError) { fns = []; }
+    for (const fn of fns) {
+      try { fn.call(element, event); } catch (_listenerError) { /* consumer errors are isolated */ }
+    }
+    let handler;
+    try {
+      handler = kind === 'load' ? element.onload : element.onerror;
+    } catch (_handlerReadError) {
+      handler = undefined;
+    }
+    if (typeof handler === 'function') {
+      try { handler.call(element, event); } catch (_handlerError) { /* consumer errors are isolated */ }
+    }
+  }
+
+  function finishError(gen, pend, err) {
+    try {
+      if (gen !== generation) return;
+      const enc = toEncodingError(err, `image load failed: ${currentSrc}`);
+      status = 'broken';
+      naturalW = 0;
+      naturalH = 0;
+      decodedImage = null;
+      loadError = enc;
+      const toSettle = pend && !pend.settled ? pend : null;
+      if (toSettle) toSettle.settled = true;
+      // Defense-in-depth (M1050): settle this generation's decode() waiter
+      // BEFORE dispatching, so a handler that reassigns `src` (list
+      // recycling) can never retroactively reject this load's settled
+      // outcome as superseded. The invariant already held on the base code
+      // via startLoad's `status === 'pending'` guard (status is set to
+      // 'broken' above before dispatch), so the reorder is behavioral
+      // defense-in-depth rather than a fix for an observable rejection.
+      if (toSettle) {
+        try { toSettle.reject(enc); } catch (_rejectError) { /* advisory */ }
+      }
+      fire('error', enc);
+    } catch (_ignored) {
+      // Never-throws discipline: load settlement must not leak into callers.
+    }
+  }
+
+  function finishLoad(gen, pend, rawDecoded) {
+    try {
+      if (gen !== generation) return;
+      if (!rawDecoded || typeof rawDecoded !== 'object') {
+        finishError(gen, pend, createImageEncodingError(`image decode returned no decoded image for ${currentSrc}`));
+        return;
+      }
+      const widthRaw = safeGetValue(rawDecoded, 'width') !== undefined && safeGetValue(rawDecoded, 'width') !== null
+        ? safeGetValue(rawDecoded, 'width')
+        : safeGetValue(rawDecoded, 'naturalWidth');
+      const heightRaw = safeGetValue(rawDecoded, 'height') !== undefined && safeGetValue(rawDecoded, 'height') !== null
+        ? safeGetValue(rawDecoded, 'height')
+        : safeGetValue(rawDecoded, 'naturalHeight');
+      const width = elementDimensionOf(widthRaw);
+      const height = elementDimensionOf(heightRaw);
+      if (width === null || height === null || width <= 0 || height <= 0) {
+        finishError(gen, pend, createImageEncodingError(
+          `image decode returned invalid dimensions for ${currentSrc}`,
+        ));
+        return;
+      }
+      let image = safeGetValue(rawDecoded, 'image');
+      if (image === undefined || image === null) image = safeGetValue(rawDecoded, 'source');
+      if (image === undefined || image === null) image = rawDecoded;
+      status = 'loaded';
+      naturalW = width;
+      naturalH = height;
+      loadError = null;
+      decodedImage = { image, width, height, naturalWidth: width, naturalHeight: height, src: currentSrc };
+      const toSettle = pend && !pend.settled ? pend : null;
+      if (toSettle) toSettle.settled = true;
+      // Defense-in-depth (see finishError): settle before dispatch so a
+      // load handler swapping `src` can never retroactively reject this
+      // successful load's decode() waiter (already guaranteed on base by
+      // the status==='pending' supersede guard; kept as belt-and-braces).
+      if (toSettle) {
+        try { toSettle.resolve(undefined); } catch (_resolveError) { /* advisory */ }
+      }
+      fire('load');
+    } catch (err) {
+      try { finishError(gen, pend, err); } catch (_ignored) { /* never-throws */ }
+    }
+  }
+
+  function startLoad(srcValue, previousSrc) {
+    if (status === 'pending') {
+      settlePendingReject(createImageEncodingError(`image load superseded: ${previousSrc}`));
+    }
+    generation += 1;
+    const gen = generation;
+    status = 'pending';
+    naturalW = 0;
+    naturalH = 0;
+    decodedImage = null;
+    loadError = null;
+    const pend = newPending();
+    pending = pend;
+    const runLoader = () => {
+      if (gen !== generation) return;
+      if (!loader) {
+        finishError(gen, pend, createImageEncodingError(`no image decoder available for ${srcValue}`));
+        return;
+      }
+      let result;
+      try {
+        result = loader(srcValue, element);
+      } catch (err) {
+        finishError(gen, pend, err);
+        return;
+      }
+      let wrapped;
+      try {
+        wrapped = Promise.resolve(result);
+      } catch (err) {
+        finishError(gen, pend, err);
+        return;
+      }
+      wrapped.then(
+        (decoded) => { if (gen === generation) finishLoad(gen, pend, decoded); },
+        (err) => { if (gen === generation) finishError(gen, pend, err); },
+      );
+    };
+    // Microtask deferral: neither the setter nor a synchronous loader may
+    // fire load/error inside the `src = ...` assignment itself, so a handler
+    // attached on the next line always catches the completion.
+    Promise.resolve().then(() => {
+      try {
+        runLoader();
+      } catch (err) {
+        if (gen === generation) finishError(gen, pend, err);
+      }
+    });
+  }
+
+  function setSrcValue(value) {
+    let next = '';
+    try {
+      next = value === null || value === undefined ? '' : String(value);
+    } catch (_stringError) {
+      next = '';
+    }
+    if (next === currentSrc && (status === 'loaded' || status === 'pending')) return;
+    const previousSrc = currentSrc;
+    currentSrc = next;
+    if (next === '') {
+      if (status === 'pending') {
+        settlePendingReject(createImageEncodingError(`image load superseded: ${previousSrc}`));
+      }
+      generation += 1;
+      status = 'empty';
+      naturalW = 0;
+      naturalH = 0;
+      decodedImage = null;
+      loadError = null;
+      pending = null;
+      return;
+    }
+    startLoad(next, previousSrc);
+  }
+
+  function decode() {
+    try {
+      if (status === 'loaded') {
+        return Promise.resolve().then(() => undefined);
+      }
+      if (status === 'empty') {
+        return Promise.resolve().then(() => {
+          throw createImageEncodingError('image decode failed: no src');
+        });
+      }
+      if (status === 'broken') {
+        const enc = loadError || createImageEncodingError(`image decode failed: ${currentSrc}`);
+        return Promise.resolve().then(() => { throw enc; });
+      }
+      if (pending && !pending.settled) return pending.promise;
+      return Promise.resolve().then(() => {
+        throw createImageEncodingError('image decode failed: load not settled');
+      });
+    } catch (err) {
+      const enc = toEncodingError(err, 'image decode failed');
+      return Promise.resolve().then(() => { throw enc; });
+    }
+  }
+
+  function addElementListener(kind, fn) {
+    try {
+      const key = typeof kind === 'string' ? kind : String(kind);
+      if (key !== 'load' && key !== 'error') return;
+      if (typeof fn !== 'function') return;
+      if (!listeners[key].includes(fn)) listeners[key].push(fn);
+    } catch (_listenerError) { /* never-throws */ }
+  }
+
+  function removeElementListener(kind, fn) {
+    try {
+      const key = typeof kind === 'string' ? kind : String(kind);
+      if (key !== 'load' && key !== 'error') return;
+      const index = listeners[key].indexOf(fn);
+      if (index >= 0) listeners[key].splice(index, 1);
+    } catch (_listenerError) { /* never-throws */ }
+  }
+
+  const element = {
+    onload: null,
+    onerror: null,
+    width: 0,
+    height: 0,
+    addEventListener(kind, fn) { addElementListener(kind, fn); },
+    removeEventListener(kind, fn) { removeElementListener(kind, fn); },
+    decode() { return decode(); },
+  };
+  Object.defineProperties(element, {
+    src: {
+      configurable: true,
+      enumerable: false,
+      get() { return currentSrc; },
+      set(v) { setSrcValue(v); },
+    },
+    currentSrc: {
+      configurable: true,
+      enumerable: false,
+      get() { return currentSrc; },
+    },
+    complete: {
+      configurable: true,
+      enumerable: false,
+      get() { return status !== 'pending'; },
+    },
+    naturalWidth: {
+      configurable: true,
+      enumerable: false,
+      get() { return status === 'loaded' ? naturalW : 0; },
+      set(v) {
+        const dim = elementDimensionOf(v);
+        if (dim !== null) naturalW = dim;
+      },
+    },
+    naturalHeight: {
+      configurable: true,
+      enumerable: false,
+      get() { return status === 'loaded' ? naturalH : 0; },
+      set(v) {
+        const dim = elementDimensionOf(v);
+        if (dim !== null) naturalH = dim;
+      },
+    },
+    decodedImage: {
+      configurable: true,
+      enumerable: false,
+      get() { return status === 'loaded' ? decodedImage : null; },
+    },
+  });
+
+  const initialSrc = readOptionValue(options, 'src');
+  if (initialSrc !== undefined && initialSrc !== null) setSrcValue(initialSrc);
+  return element;
+}
+
 function createMergedContainer(userResourceMap) {
   if (userResourceMap instanceof Map) {
     return { container: new Map(userResourceMap), isMap: true };
@@ -779,6 +1210,25 @@ export function createImageResourceLoader(options = {}) {
     ? (input) => envOption.decodeImage(input)
     : (typeof opts.envDecodeImage === 'function' ? (input) => opts.envDecodeImage(input) : null);
 
+  const elementLoader = (src, el) => decodeDescriptorForElement(src, el);
+
+  // An explicit per-element loader in any supported shape (`loadImage`,
+  // `decodeImage` or `loader`, function or {load}/{decodeImage} object)
+  // wins over the assembly decoder; otherwise elements route through it.
+  const createElement = (imageOptions) => {
+    let base = {};
+    try {
+      base = imageOptions && typeof imageOptions === 'object' ? { ...imageOptions } : {};
+    } catch (_spreadError) {
+      base = {};
+    }
+    const explicitLoader = elementLoaderFromOptions(imageOptions);
+    return createImageElementLike({
+      ...base,
+      loadImage: explicitLoader || elementLoader,
+    });
+  };
+
   if (descriptors.length === 0) {
     return {
       active: false,
@@ -788,6 +1238,7 @@ export function createImageResourceLoader(options = {}) {
       load: () => Promise.resolve({ ok: true, entries: [] }),
       getEntries: () => [],
       getStats: () => ({ requested: 0, loaded: 0, pages: [] }),
+      createImageElement: createElement,
       dispose: () => ({ disposed: true, alreadyDisposed: false }),
     };
   }
@@ -844,19 +1295,47 @@ export function createImageResourceLoader(options = {}) {
     if (!decoded || typeof decoded !== 'object') {
       throw new Error('decodeImage returned no decoded image object');
     }
-    const image = decoded.image !== undefined && decoded.image !== null
+    const explicitImage = decoded.image !== undefined && decoded.image !== null
       ? decoded.image
       : (decoded.source !== undefined && decoded.source !== null ? decoded.source : null);
-    const data = decoded.data !== undefined && decoded.data !== null ? binaryBytes(decoded.data) : null;
-    const widthRaw = decoded.width !== undefined && decoded.width !== null ? decoded.width : descriptor.width;
-    const heightRaw = decoded.height !== undefined && decoded.height !== null ? decoded.height : descriptor.height;
-    const width = Number(widthRaw);
-    const height = Number(heightRaw);
+    const hasRawData = decoded.data !== undefined && decoded.data !== null;
+    const data = hasRawData ? binaryBytes(decoded.data) : null;
+    const image = explicitImage !== null ? explicitImage : (hasRawData ? null : decoded);
+    const widthRaw = decoded.width !== undefined && decoded.width !== null
+      ? decoded.width
+      : (decoded.naturalWidth !== undefined && decoded.naturalWidth !== null ? decoded.naturalWidth : descriptor.width);
+    const heightRaw = decoded.height !== undefined && decoded.height !== null
+      ? decoded.height
+      : (decoded.naturalHeight !== undefined && decoded.naturalHeight !== null ? decoded.naturalHeight : descriptor.height);
+    const width = Math.trunc(Number(widthRaw));
+    const height = Math.trunc(Number(heightRaw));
     if (!image && !data) throw new Error('decoded image has neither image handle nor pixel data');
     if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
       throw new Error(`decoded image has invalid dimensions ${String(widthRaw)}x${String(heightRaw)}`);
     }
-    return { image, data, width: Math.trunc(width), height: Math.trunc(height) };
+    return { image, data, width, height };
+  }
+
+  async function decodeDescriptorForElement(src, el) {
+    let srcText = '';
+    try { srcText = src === null || src === undefined ? '' : String(src); } catch (_srcError) { srcText = ''; }
+    const pseudo = {
+      src: srcText,
+      sourceInput: srcText,
+      bytes: null,
+      image: null,
+      width: null,
+      height: null,
+      aliases: [],
+      filter: 'linear',
+      wrap: 'clamp',
+      imageRendering: 'auto',
+      sampling: 'linear',
+      decodeImage: null,
+    };
+    void el;
+    const decoded = await decodeDescriptor(pseudo);
+    return { image: decoded.image, width: decoded.width, height: decoded.height, src: srcText };
   }
 
   async function decodeDescriptor(descriptor) {
@@ -955,7 +1434,14 @@ export function createImageResourceLoader(options = {}) {
         filter: descriptor.imageRendering === 'pixelated' || descriptor.imageRendering === 'crisp-edges' ? 'nearest' : descriptor.filter,
       });
       publishResourceEntry(descriptor, entry);
-      entries.push({ src: descriptor.src, page, width: decoded.width, height: decoded.height });
+      entries.push({
+        src: descriptor.src,
+        page,
+        width: decoded.width,
+        height: decoded.height,
+        naturalWidth: decoded.width,
+        naturalHeight: decoded.height,
+      });
       created.push({ src: descriptor.src, page, width: decoded.width, height: decoded.height });
       loadedCount = created.length;
     }
@@ -968,6 +1454,15 @@ export function createImageResourceLoader(options = {}) {
     resourceMap: merged.container,
     descriptors: Object.freeze(descriptors.slice()),
     load: () => run(),
+    /**
+     * Create an element-like image (`src`/`complete`/`naturalWidth`/`onload`/
+     * `onerror`/`decode()` per `createImageElementLike`) backed by this
+     * loader's decoder chain (descriptor hooks do not apply; the descriptor
+     * pipeline above remains the batch path). An explicit per-element
+     * `loadImage`/`decodeImage`/`loader` in `imageOptions` wins over the
+     * assembly decoder. The `src` setter never fires synchronously.
+     */
+    createImageElement: createElement,
     getEntries: () => entries.map((entry) => ({ ...entry })),
     getStats: () => ({
       requested: descriptors.length,

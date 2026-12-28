@@ -390,7 +390,11 @@ test('M699 transition paint properties: transform, border-width, border-color an
   assert.equal(settled[AIR_PLAN_TRANSITION_META].runningCount, 0);
   const settledItem = scene.itemOf(settled);
   close(settledItem.borderWidth, 10, 1e-9);
-  closeArray(settledItem.radius, [10, 20, 30, 40], 1e-9);
+  // M992: settled [10,20,30,40] on the 50x50 fixture box breaches the bottom
+  // edge (30+40=70 > 50), so CSS Backgrounds corner-overlap scaling f=50/70
+  // applies at paint time. The transition sampler still targets the authored
+  // values; the painted radius is the overlap-scaled tuple below.
+  closeArray(settledItem.radius, [10 * 50 / 70, 20 * 50 / 70, 30 * 50 / 70, 40 * 50 / 70], 1e-9);
   close(settledItem.matrix[4], 100, 1e-9);
 });
 

@@ -44,7 +44,13 @@
  *     offsets resolve against height (top/bottom) and width (left/right);
  *     negative offsets enlarge the rect (CSS allows them). `round` is
  *     `null` or `{ horizontal: [px x4], vertical: [px x4] | null }` in CSS
- *     corner order, resolved against width/height respectively.
+ *     corner order, resolved against width/height respectively. A single
+ *     radius list (no `/` pair) re-resolves the same tokens on the height
+ *     axis so percentage/calc radii resolve per axis (matching the
+ *     air-style oracle: `inset(0 round 10%)` on 200x100 gives horizontal
+ *     20px / vertical 10px); `vertical` stays `null` only for the degenerate
+ *     case where the two axes coincide (square reference box, length-only
+ *     radii, or zero radii).
  *   - `rect` / `xywh` (parser records from `parseBasicClipPath`) resolve to
  *     the same canonical `inset` output: `rect(top right bottom left)` values
  *     are distances from the reference box's top/left edges (`right`/`bottom`
@@ -628,6 +634,19 @@ function resolveInset(clipPath, box, ctx) {
     if (verticalRaw.value !== undefined && verticalRaw.value !== null) {
       vertical = resolveFixedFour(verticalRaw.value, box.h, ctx);
       if (vertical === null) return null;
+    } else {
+      // Single radius list (no `/` pair): percentages resolve per axis
+      // (horizontal against width, vertical against height), matching the
+      // air-style resolveClipPath oracle (`inset(0 round 10%)` on 200x100 ->
+      // horizontal 20, vertical 10). Keep `vertical: null` only when the
+      // height-axis re-resolution is indistinguishable from horizontal:
+      // square reference box, length-only radii (no %/calc expression), or
+      // all-zero radii. Downstream render/batch code already treats
+      // `vertical: null` as "reuse horizontal", so the legacy shape stays.
+      const heightResolved = resolveFixedFour(horizontalRaw.value, box.h, ctx);
+      if (heightResolved === null) return null;
+      const axesDiffer = horizontal.some((v, i) => v !== heightResolved[i]);
+      if (axesDiffer) vertical = heightResolved;
     }
     round = { horizontal, vertical };
   }

@@ -735,6 +735,7 @@ export class LayoutScheduler {
 
     this.batchDepth = 0;
     this.flushing = false;
+    this.lastCommitObserverError = null;
     this.flushCount = 0;
     this.flushCalls = 0;
     this._nextInsertionOrder = 0;
@@ -802,6 +803,7 @@ export class LayoutScheduler {
       unrecoverableErrorsRequeued: 0,
       l3HandlerCalls: 0,
       l3SkipsPinned: 0,
+      commitObserverErrors: 0,
     };
   }
 
@@ -1885,25 +1887,25 @@ export class LayoutScheduler {
   _processFieldOnly(record, reason) {
     const startFieldEpoch = record.dirtyEpoch;
     this._writeAbsoluteInto(record);
-    record.dirtyMask &= ~MASK_FIELD;
     this.metrics.fieldOnlySkips += 1;
     this.tierCounts.l1 += 1;
     record.lastFlushReason = reason;
-    this._finishNonLayoutItem(record, startFieldEpoch, false);
     this._emitCommit(record, { kind: 'field', tier: 'L1', reason, kernelSteps: 0 });
+    if (record.dirtyEpoch === startFieldEpoch) record.dirtyMask &= ~MASK_FIELD;
+    this._finishNonLayoutItem(record, startFieldEpoch, false);
     this._syncDirtyLevel(record);
   }
 
   _processGeomOnly(record, reason) {
     const startGeomEpoch = record.dirtyEpoch;
     this._writeAbsoluteInto(record);
-    record.dirtyMask &= ~MASK_GEOM;
     this.metrics.geomOnlySkips += 1;
     this.tierCounts.l1 += 1;
     record.lastCommittedAbsRects.set(record.absoluteRects);
     record.lastFlushReason = reason;
-    this._finishNonLayoutItem(record, startGeomEpoch, false);
     this._emitCommit(record, { kind: 'geom', tier: 'GEOM', reason, kernelSteps: 0 });
+    if (record.dirtyEpoch === startGeomEpoch) record.dirtyMask &= ~MASK_GEOM;
+    this._finishNonLayoutItem(record, startGeomEpoch, false);
     this._syncDirtyLevel(record);
   }
 
@@ -1941,6 +1943,14 @@ export class LayoutScheduler {
     if ((record.dirtyMask & MASK_FIELD) !== 0) this.fieldQueue.add(record.instanceId);
     if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
     if (record.originDirty) this.originQueue.add(record.instanceId);
+  }
+
+  _noteCommitObserverError(record, err) {
+    this.metrics.commitObserverErrors += 1;
+    // Sticky-first: only the first observer error since init/reset is retained
+    // on the scheduler; the per-record field below always tracks the latest.
+    if (this.lastCommitObserverError == null) this.lastCommitObserverError = err;
+    record._lastCommitObserverError = err;
   }
 
   _writeAbsoluteInto(record) {
@@ -2661,9 +2671,19 @@ export class LayoutScheduler {
       unionRect: record.lastCompare ? record.lastCompare.unionRect : null,
       boxesChanged: record.lastCompare ? record.lastCompare.changed : false,
     }, info);
-    if (this.onBoxesCommitted) this.onBoxesCommitted(event, record);
+    if (this.onBoxesCommitted) {
+      try {
+        this.onBoxesCommitted(event, record);
+      } catch (observerError) {
+        this._noteCommitObserverError(record, observerError);
+      }
+    }
     if (this.geometryStore && typeof this.geometryStore.onCommit === 'function') {
-      this.geometryStore.onCommit(event, record);
+      try {
+        this.geometryStore.onCommit(event, record);
+      } catch (observerError) {
+        this._noteCommitObserverError(record, observerError);
+      }
     }
     if ((record.dirtyMask & MASK_FIELD) !== 0) this.fieldQueue.add(record.instanceId);
     if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
@@ -2888,6 +2908,8 @@ export class LayoutScheduler {
 
   resetMetrics() {
     this.metrics = this._createInitialMetrics();
+    this.lastCommitObserverError = null;
+    for (const record of this.records.values()) record._lastCommitObserverError = null;
     this.flushCount = 0;
     this.flushCalls = 0;
     for (const key of Object.keys(this.tierCounts)) this.tierCounts[key] = 0;

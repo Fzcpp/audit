@@ -1,6 +1,60 @@
 // Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
 use super::*;
 
+/// Finite, non-negative cap for parsed grid lengths (CSS lengths are
+/// non-negative for track sizes; huge magnitudes collapse to this cap).
+pub(super) const GRID_MAX_TRACK_LENGTH: f32 = 1_000_000_000.0;
+
+pub(super) const MAX_GRID_TRACKS: usize = 10_000;
+
+pub(super) const MAX_GRID_LINE: i64 = 1_000_000;
+
+pub(super) const MAX_GRID_LINE_SPAN: usize = 10_000;
+
+pub(super) fn grid_sane_length(value: f32) -> f32 {
+    if value.is_finite() { value.max(0.0).min(GRID_MAX_TRACK_LENGTH) } else { 0.0 }
+}
+
+pub(super) fn grid_sane_fr(value: f32) -> f32 {
+    let value = if value.is_finite() && value > 0.0 { value } else { 0.0 };
+    value.min(GRID_MAX_TRACK_LENGTH)
+}
+
+pub(super) fn grid_sane_available(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 { value } else { 0.0 }
+}
+
+pub(super) fn grid_sane_size(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+pub(super) fn grid_sane_repeat_count(head: &str) -> usize {
+    head.parse::<usize>().unwrap_or(1).clamp(1, MAX_GRID_TRACKS)
+}
+
+/// Effective repeat count: the requested count clamped so that
+/// `existing + count * body_len` never exceeds MAX_GRID_TRACKS, even for
+/// multi-track repeat bodies. An empty body adds no tracks, so the count
+/// passes through unchanged (named-repeat line names still expand).
+fn grid_repeat_budget(existing: usize, body_len: usize, requested: usize) -> usize {
+    if body_len == 0 {
+        return requested;
+    }
+    requested.min(MAX_GRID_TRACKS.saturating_sub(existing) / body_len)
+}
+
+fn grid_clamp_position(value: usize) -> usize {
+    value.min(MAX_GRID_TRACKS)
+}
+
+fn grid_sane_span_usize(value: usize) -> usize {
+    value.clamp(1, MAX_GRID_LINE_SPAN)
+}
+
+fn grid_sane_axis_end(position: usize, span: usize) -> usize {
+    position.saturating_add(span).min(MAX_GRID_TRACKS)
+}
+
 
 /// grid 的 justify-items / align-items 归一化：normal 就是 stretch。
 pub(super) fn grid_align_keyword(value: &str) -> &'static str {
@@ -84,17 +138,18 @@ pub(super) fn track_min(token: &str, available: f32) -> f32 {
     if text == "auto" || text == "none" {
         return 0.0;
     }
+    let available = grid_sane_available(available);
     if let Some(value) = text.strip_suffix('%') {
-        return available * crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0) / 100.0;
+        return grid_sane_length(available * crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0) / 100.0);
     }
     if let Some(value) = text.strip_suffix("px") {
-        return crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0);
+        return grid_sane_length(crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0));
     }
     if let Some(value) = text.strip_suffix("fr") {
         let _ = value;
         return 0.0;
     }
-    style::resolved(text, available, 16.0, 0.0).unwrap_or(0.0)
+    grid_sane_length(style::resolved(text, available, 16.0, 0.0).unwrap_or(0.0))
 }
 
 /// 轨道列表：支持 `Npx`、`Nfr`、`auto`、`minmax(a,b)`、`repeat(N, ...)`，
@@ -119,22 +174,26 @@ pub(super) fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> V
                 // auto-fill 的轨道数：满足“所有轨道 + 轨道间 gap”不超过可用宽度。
                 // 例如 752 宽、gap 8、minmax(90px,1fr)：floor((752+8)/(90+8)) = 7。
                 let inner_tokens = split_top(style::trim_ws(rest));
-                let inner_count = inner_tokens.len().max(1);
+                let inner_count = inner_tokens.len().max(1).min(MAX_GRID_TRACKS);
                 let min_total: f32 = inner_tokens.iter().map(|item| track_min(item, available)).sum();
-                let per_repeat = min_total + gap * inner_count as f32;
+                let gap_sane = if gap.is_finite() && gap > 0.0 { gap } else { 0.0 };
+                let per_repeat = min_total + gap_sane * inner_count as f32;
+                let available_sane = if available.is_finite() && available > 0.0 { available } else { 0.0 };
                 let count = if per_repeat > 0.01 {
-                    (((available + gap) / per_repeat).floor() as usize).max(inner_count)
+                    (((available_sane + gap_sane) / per_repeat).floor() as usize).clamp(inner_count, MAX_GRID_TRACKS)
                 } else {
                     inner_count
                 };
-                let repeats = (count / inner_count).max(1);
+                let repeats = (count / inner_count).clamp(1, MAX_GRID_TRACKS);
+                let repeats = grid_repeat_budget(out.len(), single.len(), repeats);
                 for _ in 0..repeats {
                     out.extend(single.iter().map(|spec| clone_track(spec)));
                 }
                 continue;
             }
-            let count = head.parse::<usize>().unwrap_or(1);
-            for _ in 0..count.max(1) {
+            let count = grid_sane_repeat_count(head);
+            let count = grid_repeat_budget(out.len(), single.len(), count);
+            for _ in 0..count {
                 out.extend(single.iter().map(|spec| clone_track(spec)));
             }
             continue;
@@ -215,22 +274,26 @@ pub(super) fn parse_tracks_b6(text: &str, available: f32, font: f32, gap: f32) -
             let single = parse_tracks_b6(rest, available, font, gap);
             if head == "auto-fill" || head == "auto-fit" {
                 let inner_tokens = split_top_b6(style::trim_ws(rest));
-                let inner_count = inner_tokens.len().max(1);
+                let inner_count = inner_tokens.len().max(1).min(MAX_GRID_TRACKS);
                 let min_total: f32 = inner_tokens.iter().map(|item| track_min(item, available)).sum();
-                let per_repeat = min_total + gap * inner_count as f32;
+                let gap_sane = if gap.is_finite() && gap > 0.0 { gap } else { 0.0 };
+                let per_repeat = min_total + gap_sane * inner_count as f32;
+                let available_sane = if available.is_finite() && available > 0.0 { available } else { 0.0 };
                 let count = if per_repeat > 0.01 {
-                    (((available + gap) / per_repeat).floor() as usize).max(inner_count)
+                    (((available_sane + gap_sane) / per_repeat).floor() as usize).clamp(inner_count, MAX_GRID_TRACKS)
                 } else {
                     inner_count
                 };
-                let repeats = (count / inner_count).max(1);
+                let repeats = (count / inner_count).clamp(1, MAX_GRID_TRACKS);
+                let repeats = grid_repeat_budget(out.len(), single.len(), repeats);
                 for _ in 0..repeats {
                     out.extend(single.iter().map(|spec| clone_track(spec)));
                 }
                 continue;
             }
-            let count = head.parse::<usize>().unwrap_or(1);
-            for _ in 0..count.max(1) {
+            let count = grid_sane_repeat_count(head);
+            let count = grid_repeat_budget(out.len(), single.len(), count);
+            for _ in 0..count {
                 out.extend(single.iter().map(|spec| clone_track(spec)));
             }
             continue;
@@ -263,25 +326,30 @@ pub(super) fn parse_named_tracks_b6(text: &str, available: f32, font: f32, gap: 
             let (inner_tracks, inner_lines) = parse_named_tracks_b6(rest, available, font, gap);
             let repeats = if head == "auto-fill" || head == "auto-fit" {
                 let inner_tokens = split_track_tokens_b6(style::trim_ws(rest));
-                let inner_count = inner_tokens.iter().filter(|t| !t.starts_with('[')).count().max(1);
+                let inner_count = inner_tokens.iter().filter(|t| !t.starts_with('[')).count().max(1).min(MAX_GRID_TRACKS);
                 let min_total: f32 = inner_tokens.iter().filter(|t| !t.starts_with('[')).map(|item| track_min(item, available)).sum();
-                let per_repeat = min_total + gap * inner_count as f32;
+                let gap_sane = if gap.is_finite() && gap > 0.0 { gap } else { 0.0 };
+                let per_repeat = min_total + gap_sane * inner_count as f32;
+                let available_sane = if available.is_finite() && available > 0.0 { available } else { 0.0 };
                 let count = if per_repeat > 0.01 {
-                    (((available + gap) / per_repeat).floor() as usize).max(inner_count)
+                    (((available_sane + gap_sane) / per_repeat).floor() as usize).clamp(inner_count, MAX_GRID_TRACKS)
                 } else {
                     inner_count
                 };
-                (count / inner_count).max(1)
+                (count / inner_count).clamp(1, MAX_GRID_TRACKS)
             } else {
-                head.parse::<usize>().unwrap_or(1).max(1)
+                grid_sane_repeat_count(head)
             };
+            let repeats = grid_repeat_budget(tracks.len(), inner_tracks.len(), repeats);
             for _ in 0..repeats {
                 for (i, spec) in inner_tracks.iter().enumerate() {
-                    lines.last_mut().unwrap().extend(inner_lines[i].iter().cloned());
+                    let names: &[String] = inner_lines.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                    if let Some(last) = lines.last_mut() { last.extend(names.iter().cloned()); }
                     tracks.push(copy_track(spec));
                     lines.push(Vec::new());
                 }
-                lines.last_mut().unwrap().extend(inner_lines[inner_tracks.len()].iter().cloned());
+                let names: &[String] = inner_lines.get(inner_tracks.len()).map(|v| v.as_slice()).unwrap_or(&[]);
+                if let Some(last) = lines.last_mut() { last.extend(names.iter().cloned()); }
             }
             continue;
         }
@@ -312,21 +380,22 @@ fn track_min_px(text: &str, available: f32, font: f32) -> f32 {
     if t.is_empty() || matches!(t, "auto" | "none" | "min-content" | "max-content" | "fit-content") {
         return 0.0;
     }
-    style::resolved(t, available, font, 0.0).unwrap_or(0.0).max(0.0)
+    grid_sane_length(style::resolved(t, grid_sane_available(available), font, 0.0).unwrap_or(0.0))
 }
 
-fn parse_bare_track_token(token: &str, available: f32) -> TrackSpec {
+fn parse_bare_track_token(token: &str, available_in: f32) -> TrackSpec {
+    let available = grid_sane_available(available_in);
     match token {
         "auto" | "none" => TrackSpec::Auto,
         _ => {
             if let Some(value) = token.strip_suffix("fr") {
-                TrackSpec::Fr(crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0))
+                TrackSpec::Fr(grid_sane_fr(crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0)))
             } else if let Some(value) = token.strip_suffix('%') {
-                TrackSpec::Fixed(available * crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0) / 100.0)
+                TrackSpec::Fixed(grid_sane_length(available * crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0) / 100.0))
             } else if let Some(value) = token.strip_suffix("px") {
-                TrackSpec::Fixed(crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0))
+                TrackSpec::Fixed(grid_sane_length(crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0)))
             } else {
-                TrackSpec::Fixed(style::length(token).unwrap_or(0.0))
+                TrackSpec::Fixed(grid_sane_length(style::length(token).unwrap_or(0.0)))
             }
         }
     }
@@ -337,8 +406,9 @@ pub(super) fn parse_track_token_with_font(token: &str, available: f32, font: f32
     if let Some(inner) = token.strip_prefix("minmax(").and_then(|rest| rest.strip_suffix(')')) {
         let (min_part, max_part) = split_minmax_args(inner);
         if let Some(value) = max_part.strip_suffix("fr") {
-            if let Ok(fr) = crate::layout::numparse::parse_f32(style::trim_ws(value)) {
-                return TrackSpec::MinMaxFr(track_min_px(min_part, available, font), fr);
+            if let Ok(fr_in) = crate::layout::numparse::parse_f32(style::trim_ws(value)) {
+                let fr = grid_sane_fr(fr_in);
+                return TrackSpec::MinMaxFr(grid_sane_length(track_min_px(min_part, available, font)), fr);
             }
         }
         return parse_bare_track_token(max_part, available);
@@ -377,25 +447,30 @@ pub(super) fn parse_named_tracks(text: &str, available: f32, font: f32, gap: f32
             let (inner_tracks, inner_lines) = parse_named_tracks(rest, available, font, gap);
             let repeats = if head == "auto-fill" || head == "auto-fit" {
                 let inner_tokens = split_track_tokens(style::trim_ws(rest));
-                let inner_count = inner_tokens.iter().filter(|t| !t.starts_with('[')).count().max(1);
+                let inner_count = inner_tokens.iter().filter(|t| !t.starts_with('[')).count().max(1).min(MAX_GRID_TRACKS);
                 let min_total: f32 = inner_tokens.iter().filter(|t| !t.starts_with('[')).map(|item| track_min(item, available)).sum();
-                let per_repeat = min_total + gap * inner_count as f32;
+                let gap_sane = if gap.is_finite() && gap > 0.0 { gap } else { 0.0 };
+                let per_repeat = min_total + gap_sane * inner_count as f32;
+                let available_sane = if available.is_finite() && available > 0.0 { available } else { 0.0 };
                 let count = if per_repeat > 0.01 {
-                    (((available + gap) / per_repeat).floor() as usize).max(inner_count)
+                    (((available_sane + gap_sane) / per_repeat).floor() as usize).clamp(inner_count, MAX_GRID_TRACKS)
                 } else {
                     inner_count
                 };
-                (count / inner_count).max(1)
+                (count / inner_count).clamp(1, MAX_GRID_TRACKS)
             } else {
-                head.parse::<usize>().unwrap_or(1).max(1)
+                grid_sane_repeat_count(head)
             };
+            let repeats = grid_repeat_budget(tracks.len(), inner_tracks.len(), repeats);
             for _ in 0..repeats {
                 for (i, spec) in inner_tracks.iter().enumerate() {
-                    lines.last_mut().unwrap().extend(inner_lines[i].iter().cloned());
+                    let names: &[String] = inner_lines.get(i).map(|v| v.as_slice()).unwrap_or(&[]);
+                    if let Some(last) = lines.last_mut() { last.extend(names.iter().cloned()); }
                     tracks.push(copy_track(spec));
                     lines.push(Vec::new());
                 }
-                lines.last_mut().unwrap().extend(inner_lines[inner_tracks.len()].iter().cloned());
+                let names: &[String] = inner_lines.get(inner_tracks.len()).map(|v| v.as_slice()).unwrap_or(&[]);
+                if let Some(last) = lines.last_mut() { last.extend(names.iter().cloned()); }
             }
             continue;
         }
@@ -450,21 +525,33 @@ pub(super) enum LineTok {
     SpanName(String, i64),
 }
 
+fn grid_sane_line_index(value: i64) -> i64 {
+    value.clamp(-MAX_GRID_LINE, MAX_GRID_LINE)
+}
+
+fn grid_sane_span_count(value: i64) -> usize {
+    (value.max(1) as i64).clamp(1, MAX_GRID_LINE_SPAN as i64) as usize
+}
+
+fn grid_sane_nth(value: i64) -> i64 {
+    value.clamp(-MAX_GRID_LINE, MAX_GRID_LINE)
+}
+
 pub(super) fn parse_line_token(token: &str) -> LineTok {
     let parts: Vec<&str> = token.split_whitespace().filter(|p| !p.is_empty()).collect();
     match parts.as_slice() {
         [] | ["auto"] => LineTok::Auto,
         ["span"] => LineTok::SpanCount(1),
         ["span", value] => match value.parse::<i64>() {
-            Ok(n) => LineTok::SpanCount(n.max(1) as usize),
+            Ok(n) => LineTok::SpanCount(grid_sane_span_count(n)),
             Err(_) => LineTok::SpanName(value.to_string(), 1),
         },
-        ["span", name, nth] => LineTok::SpanName(name.to_string(), nth.parse::<i64>().unwrap_or(1)),
+        ["span", name, nth] => LineTok::SpanName(name.to_string(), grid_sane_nth(nth.parse::<i64>().unwrap_or(1))),
         [value] => match value.parse::<i64>() {
-            Ok(n) => LineTok::Index(n),
+            Ok(n) => LineTok::Index(grid_sane_line_index(n)),
             Err(_) => LineTok::Name(value.to_string(), 1),
         },
-        [name, nth] => LineTok::Name(name.to_string(), nth.parse::<i64>().unwrap_or(1)),
+        [name, nth] => LineTok::Name(name.to_string(), grid_sane_nth(nth.parse::<i64>().unwrap_or(1))),
         _ => LineTok::Auto,
     }
 }
@@ -493,7 +580,7 @@ pub(super) fn find_named_span(lines: &[Vec<String>], name: &str, nth: i64, from:
     }
     if nth > 0 {
         let mut seen = 0i64;
-        for (i, ns) in lines.iter().enumerate().skip(from + 1) {
+        for (i, ns) in lines.iter().enumerate().skip(from.saturating_add(1)) {
             if ns.iter().any(|n| n == name) {
                 seen += 1;
                 if seen == nth { return Some(i); }
@@ -515,9 +602,12 @@ pub(super) fn find_named_span(lines: &[Vec<String>], name: &str, nth: i64, from:
 /// 解析一根轴的起止词条：返回 (0 基起点, 跨度)。整数（含负数）、span 计数、
 /// 命名线（`name`、`name 2`、`span name`）都认；解析不出的名字按 auto 处理。
 pub(super) fn resolve_grid_axis(start: &str, end: &str, lines: &[Vec<String>], explicit: usize) -> (Option<usize>, usize) {
+    let explicit = explicit.min(MAX_GRID_TRACKS);
     let resolve_index = |n: i64| -> Option<usize> {
         if n > 0 {
-            Some((n - 1) as usize)
+            // Clamp the resolved start to the track cap here (parse/resolve time)
+            // so placement never has to relocate an explicit cell.
+            Some(((n - 1) as usize).min(MAX_GRID_TRACKS - 1))
         } else if n < 0 {
             // -1 是最后一条显式线（线数 = 轨道数 + 1）。
             Some((explicit as i64 + 1 + n).max(0) as usize)
@@ -543,14 +633,14 @@ pub(super) fn resolve_grid_axis(start: &str, end: &str, lines: &[Vec<String>], e
         (LineTok::Index(_) | LineTok::Name(..), LineTok::SpanName(name, nth)) => {
             match start_abs {
                 Some(i) => match find_named_span(lines, name, *nth, i) {
-                    Some(j) if j > i => (Some(i), j - i),
+                    Some(j) if j > i => (Some(i), (j - i).clamp(1, MAX_GRID_LINE_SPAN).min(MAX_GRID_TRACKS.saturating_sub(i).max(1))),
                     _ => (Some(i), 1),
                 },
                 None => (None, 1),
             }
         }
         (_, LineTok::Index(_) | LineTok::Name(..)) => match (start_abs, absolute(&end_tok)) {
-            (Some(i), Some(j)) => (Some(i), if j > i { j - i } else { 1 }),
+            (Some(i), Some(j)) => (Some(i), if j > i { (j - i).clamp(1, MAX_GRID_LINE_SPAN) } else { 1 }),
             (Some(i), None) => (Some(i), 1),
             // 起点 auto、终点定线：旧行为是自动放置跨 1（不回推起点），保持一致。
             _ => (None, 1),
@@ -632,7 +722,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             (&parent.row_sizes, &parent.row_lines, origin_row, span_row)
         };
-        let end = (origin + span).min(sizes.len());
+        let end = origin.saturating_add(span).min(sizes.len());
         let start = origin.min(end);
         let tracks: Vec<TrackSpec> = sizes[start..end].iter().map(|v| TrackSpec::Fixed(*v)).collect();
         let line_end = (end + 1).min(all_lines.len());
@@ -663,8 +753,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     ) -> f32 {
         let style_value = self.style_of(index);
         let font_size = if crate::layout::WASM_BODY6_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
-        let column_gap = if crate::layout::WASM_BODY6_FAST { style_value.column_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) };
-        let row_gap = if crate::layout::WASM_BODY6_FAST { style_value.row_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "rowGap", 0.0, font_size) };
+        let column_gap = grid_sane_length(if crate::layout::WASM_BODY6_FAST { style_value.column_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "columnGap", 0.0, font_size) });
+        let row_gap = grid_sane_length(if crate::layout::WASM_BODY6_FAST { style_value.row_gap_len(0.0, font_size).unwrap_or(0.0) } else { self.resolved_px_key(index, "rowGap", 0.0, font_size) });
         let cols_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("gridTemplateColumns") } else { self.raw(index, "gridTemplateColumns") };
         let rows_raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("gridTemplateRows") } else { self.raw(index, "gridTemplateRows") };
         // subgrid：沿父网格的轨道与命名线切片（起源在父格定型时已登记在 subgrid_origins）；
@@ -773,12 +863,21 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             for row in occupied.iter_mut() { while row.len() < cols.max(1) { row.push(false); } }
         };
         let take = |occupied: &mut Vec<Vec<bool>>, row: usize, col: usize, row_span: usize, col_span: usize| {
-            ensure(occupied, row + row_span, col + col_span);
-            for r in row..row + row_span { for c in col..col + col_span { occupied[r][c] = true; } }
+            // Positions are never mutated here: only the allocation/marks are
+            // bounded to MAX_GRID_TRACKS (span fits are owned by callers via
+            // grid_sane_span_usize + grid_sane_axis_end).
+            let end_row = grid_sane_axis_end(row, row_span);
+            let end_col = grid_sane_axis_end(col, col_span);
+            ensure(occupied, end_row, end_col);
+            let rows_to_mark = end_row.saturating_sub(row);
+            let cols_to_mark = end_col.saturating_sub(col);
+            for r in row..row.saturating_add(rows_to_mark) {
+                for c in col..col.saturating_add(cols_to_mark) { occupied[r][c] = true; }
+            }
         };
         let free = |occupied: &Vec<Vec<bool>>, row: usize, col: usize, row_span: usize, col_span: usize| -> bool {
-            for r in row..row + row_span {
-                for c in col..col + col_span {
+            for r in row..row.saturating_add(row_span.max(1)) {
+                for c in col..col.saturating_add(col_span.max(1)) {
                     if let Some(line) = occupied.get(r) {
                         if *line.get(c).unwrap_or(&false) { return false; }
                     }
@@ -798,10 +897,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // copy(自动)、best(grid-column:2)；提前放 best 会把它按在第 2 列第 1 行，
         // copy 掉到第 1 列第 2 行，整张卡多一行（高 101.5 而非 80.3，整块内容顶高 14px）。
         let mut placed: Vec<usize> = Vec::new();
-        for (slot, cell) in cells.iter().enumerate() {
-            if cell.explicit_col && cell.explicit_row {
-                column_count = column_count.max(cell.col + cell.col_span);
-                take(&mut occupied, cell.row, cell.col, cell.row_span, cell.col_span);
+        for slot in 0..cells.len() {
+            let (explicit_col, explicit_row, row, col, row_span, col_span) = {
+                let cell = &cells[slot];
+                let col_span = grid_sane_span_usize(cell.col_span).min(MAX_GRID_TRACKS.saturating_sub(cell.col).max(1));
+                let row_span = grid_sane_span_usize(cell.row_span).min(MAX_GRID_TRACKS.saturating_sub(cell.row).max(1));
+                (cell.explicit_col, cell.explicit_row, cell.row, cell.col, row_span, col_span)
+            };
+            if explicit_col && explicit_row {
+                cells[slot].row = row;
+                cells[slot].col = col;
+                cells[slot].row_span = row_span;
+                cells[slot].col_span = col_span;
+                column_count = column_count.max(grid_sane_axis_end(col, col_span));
+                take(&mut occupied, row, col, row_span, col_span);
                 placed.push(slot);
             }
         }
@@ -810,14 +919,28 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if placed.contains(&slot) { continue; }
             let (row, row_span, col_span, explicit_row, explicit_col) = {
                 let cell = &cells[slot];
-                (cell.row, cell.row_span, cell.col_span, cell.explicit_row, cell.explicit_col)
+                let row_span = grid_sane_span_usize(cell.row_span);
+                let col_span = grid_sane_span_usize(cell.col_span);
+                (cell.row, row_span, col_span, cell.explicit_row, cell.explicit_col)
             };
+            cells[slot].row = row;
+            cells[slot].row_span = row_span;
+            cells[slot].col_span = col_span;
+            // Keep the explicit cell's position verbatim; allocation bounds
+            // live in take/ensure. Only a row-explicit cell gets its col
+            // assigned below (bounded search), so leave col untouched here.
             if !explicit_row || explicit_col { continue; }
             let mut col = 0usize;
-            while !free(&occupied, row, col, row_span, col_span) { col += 1; }
+            let mut attempts = 0usize;
+            while !free(&occupied, row, col, row_span, col_span) {
+                col = col.saturating_add(1);
+                attempts = attempts.saturating_add(1);
+                if attempts > MAX_GRID_TRACKS + 1 { break; }
+            }
             cells[slot].col = col;
-            column_count = column_count.max(col + col_span);
-            take(&mut occupied, row, col, row_span, col_span);
+            cells[slot].col_span = grid_sane_span_usize(col_span).min(MAX_GRID_TRACKS.saturating_sub(col).max(1));
+            column_count = column_count.max(grid_sane_axis_end(cells[slot].col, cells[slot].col_span));
+            take(&mut occupied, row, cells[slot].col, row_span, cells[slot].col_span);
             placed.push(slot);
         }
         // 自动填充：行优先，从左到右找第一个放得下的位置（只定列的项把游标移到那一列）。
@@ -834,13 +957,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if placed.contains(&slot) { continue; }
                 let (col_span, row_span, explicit_col, cell_col) = {
                     let cell = &cells[slot];
-                    (cell.col_span, cell.row_span, cell.explicit_col, cell.col)
+                    (grid_sane_span_usize(cell.col_span), grid_sane_span_usize(cell.row_span), cell.explicit_col, cell.col)
                 };
                 let (mut row, mut col) = if explicit_col {
                     (0, cell_col)
                 } else if dense {
                     let mut found = (0usize, 0usize);
-                    'search: for candidate_col in 0.. {
+                    'search: for candidate_col in 0..=MAX_GRID_TRACKS {
                         for candidate_row in 0..row_limit {
                             if free(&occupied, candidate_row, candidate_col, row_span, col_span) {
                                 found = (candidate_row, candidate_col);
@@ -850,29 +973,39 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                     found
                 } else {
+                    let mut guard = 0usize;
                     loop {
-                        if cursor_row + row_span > row_limit {
-                            cursor_col += 1;
+                        if cursor_row.saturating_add(row_span) > row_limit {
+                            cursor_col = cursor_col.saturating_add(1);
                             cursor_row = 0;
                         }
                         if free(&occupied, cursor_row, cursor_col, row_span, col_span) {
                             break (cursor_row, cursor_col);
                         }
-                        cursor_row += 1;
+                        cursor_row = cursor_row.saturating_add(1);
+                        guard = guard.saturating_add(1);
+                        if guard > MAX_GRID_TRACKS + row_limit + 2 { break (cursor_row, cursor_col); }
+                        if cursor_col > MAX_GRID_TRACKS { break (cursor_row, cursor_col); }
                     }
                 };
+                let col_span = col_span.min(MAX_GRID_TRACKS.saturating_sub(col).max(1));
                 if col_span > 1 && explicit_col && !dense {
                     // 只定列的项仍从当前列向下找，游标按它的行推进。
                     row = cursor_row;
-                    while !free(&occupied, row, col, row_span, col_span) { row += 1; }
+                    let mut guard = 0usize;
+                    while !free(&occupied, row, col, row_span, col_span) && guard <= MAX_GRID_TRACKS {
+                        row = row.saturating_add(1);
+                        guard = guard.saturating_add(1);
+                    }
                 }
                 cells[slot].row = row;
                 cells[slot].col = col;
-                column_count = column_count.max(col + col_span);
-                take(&mut occupied, row, col, row_span, col_span);
-                cursor_col = col;
-                cursor_row = row + row_span;
-                if cursor_row >= row_limit { cursor_col += 1; cursor_row = 0; }
+                cells[slot].col_span = col_span;
+                column_count = column_count.max(grid_sane_axis_end(cells[slot].col, col_span));
+                take(&mut occupied, cells[slot].row, cells[slot].col, row_span, col_span);
+                cursor_col = cells[slot].col;
+                cursor_row = cells[slot].row.saturating_add(row_span);
+                if cursor_row >= row_limit { cursor_col = cursor_col.saturating_add(1); cursor_row = 0; }
                 placed.push(slot);
             }
         } else {
@@ -882,27 +1015,35 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if placed.contains(&slot) { continue; }
             let (col_span, row_span, explicit_col, cell_col) = {
                 let cell = &cells[slot];
-                (cell.col_span, cell.row_span, cell.explicit_col, cell.col)
+                (grid_sane_span_usize(cell.col_span), grid_sane_span_usize(cell.row_span), cell.explicit_col, cell.col)
             };
             if explicit_col {
                 // 游标列往回退就换行，然后在这一列向下找空位（sparse 语义）。
-                if cell_col < cursor_col { cursor_row += 1; }
+                let cell_col = cell_col;
+                if cell_col < cursor_col { cursor_row = cursor_row.saturating_add(1); }
                 cursor_col = cell_col;
+                let col_span = col_span.min(MAX_GRID_TRACKS.saturating_sub(cursor_col).max(1));
+                cells[slot].col_span = col_span;
                 let mut explicit_row_at = cursor_row;
-                while !free(&occupied, explicit_row_at, cursor_col, row_span, col_span) { explicit_row_at += 1; }
+                let mut guard = 0usize;
+                while !free(&occupied, explicit_row_at, cursor_col, row_span, col_span) {
+                    explicit_row_at = explicit_row_at.saturating_add(1);
+                    guard = guard.saturating_add(1);
+                    if guard > MAX_GRID_TRACKS + 1 { break; }
+                }
                 cells[slot].row = explicit_row_at;
                 cells[slot].col = cursor_col;
-                column_count = column_count.max(cursor_col + col_span);
-                take(&mut occupied, explicit_row_at, cursor_col, row_span, col_span);
-                cursor_row = explicit_row_at;
+                column_count = column_count.max(grid_sane_axis_end(cursor_col, col_span));
+                take(&mut occupied, cells[slot].row, cursor_col, row_span, col_span);
+                cursor_row = cells[slot].row;
                 placed.push(slot);
                 continue;
             }
             let (row, col) = if dense {
                 let mut found = (0usize, 0usize);
-                'search: for candidate_row in 0.. {
-                    for candidate_col in 0..column_count.max(1) {
-                        if candidate_col + col_span > column_count.max(1) { continue; }
+                'search: for candidate_row in 0..=MAX_GRID_TRACKS {
+                    for candidate_col in 0..column_count.max(1).min(MAX_GRID_TRACKS) {
+                        if candidate_col.saturating_add(col_span) > column_count.max(1) { continue; }
                         if free(&occupied, candidate_row, candidate_col, row_span, col_span) {
                             found = (candidate_row, candidate_col);
                             break 'search;
@@ -913,15 +1054,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 let mut row = cursor_row;
                 let mut col = cursor_col;
+                let mut guard = 0usize;
                 loop {
-                    if col + col_span > column_count.max(1) {
+                    if col.saturating_add(col_span) > column_count.max(1) {
                         col = 0;
-                        row += 1;
+                        row = row.saturating_add(1);
+                        guard = guard.saturating_add(1);
+                        if guard > MAX_GRID_TRACKS + 2 { break; }
                         continue;
                     }
                     if free(&occupied, row, col, row_span, col_span) { break; }
-                    col += 1;
-                    if col > column_count.max(1) { col = 0; row += 1; }
+                    col = col.saturating_add(1);
+                    guard = guard.saturating_add(1);
+                    if guard > MAX_GRID_TRACKS + 2 { break; }
+                    if col > column_count.max(1) { col = 0; row = row.saturating_add(1); }
                 }
                 (row, col)
             };
@@ -929,13 +1075,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             cells[slot].row = row;
             take(&mut occupied, row, col, row_span, col_span);
             cursor_row = row;
-            cursor_col = col + col_span;
+            cursor_col = col.saturating_add(col_span);
             placed.push(slot);
         }
         }
         for cell in &cells {
-            column_count = column_count.max(cell.col + cell.col_span);
-            row_count = row_count.max(cell.row + cell.row_span);
+            column_count = column_count.max(grid_sane_axis_end(cell.col, cell.col_span));
+            row_count = row_count.max(grid_sane_axis_end(cell.row, cell.row_span));
         }
 
         // subgrid 子容器的格子起源：它切片时按 (列线, 行线, 列跨, 行跨) 取父轨道。
@@ -951,7 +1097,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // auto-fit：没有用到的尾部轨道会塌缩，剩余空间分给有内容的轨道。
         // auto-fill 保留空轨道（本函数上面已按可用宽算好数量）。
         if style::contains_sub(cols_raw, "auto-fit") {
-            let used_columns = cells.iter().map(|cell| cell.col + cell.col_span).max().unwrap_or(0);
+            let used_columns = cells.iter().map(|cell| grid_sane_axis_end(cell.col, cell.col_span)).max().unwrap_or(0);
             if used_columns > 0 && used_columns < columns.len() {
                 columns.truncate(used_columns);
                 column_count = used_columns;
@@ -1001,15 +1147,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let _ = slot;
             }
         }
+        column_count = column_count.min(MAX_GRID_TRACKS);
         let gaps_w = column_gap * (column_count as f32 - 1.0).max(0.0);
         let fixed_w: f32 = column_sizes.iter().sum();
         let fr_sum: f32 = columns.iter().map(|spec| match spec {
-            TrackSpec::Fr(value) => *value,
-            TrackSpec::MinMaxFr(_, fr) => *fr,
+            TrackSpec::Fr(value) => grid_sane_fr(*value),
+            TrackSpec::MinMaxFr(_, fr) => grid_sane_fr(*fr),
             _ => 0.0,
         }).sum();
-        if fr_sum > 0.0 {
-            let leftover = (cw - fixed_w - gaps_w).max(0.0);
+        if fr_sum.is_finite() && fr_sum > 0.0 {
+            let leftover = (grid_sane_available(cw) - fixed_w - gaps_w).max(0.0);
             for (col, spec) in columns.iter().enumerate() {
                 match spec {
                     TrackSpec::Fr(value) => { column_sizes[col] = leftover * *value / fr_sum; }
@@ -1091,6 +1238,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if let TrackSpec::Fixed(value) = spec { row_sizes[row] = *value; }
         }
         for cell in &cells {
+            if cell.row >= row_sizes.len() { continue; }
             if row_sizes[cell.row] > 0.0 { continue; }
             // 跨行项不参与 per-row 的 max：它按 CSS Grid §8.5 均摊（见下面那趟）。
             if cell.row_span > 1 { continue; }
@@ -1102,7 +1250,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 match if crate::layout::WASM_BODY6_FAST { kid_style.height_len(0.0, kid_font) } else { self.length_key(cell.index, "height", 0.0, kid_font) } {
                     Some(value) => value,
                     None => {
-                        let laid = self.layout_box_measure(cell.index, 0.0, 0.0, column_sizes[cell.col].max(0.0), ch, kid_font, base, None, &[]);
+                        let laid = self.layout_box_measure(cell.index, 0.0, 0.0, column_sizes.get(cell.col).copied().unwrap_or(0.0).max(0.0), ch, kid_font, base, None, &[]);
                         laid.rect[3]
                     }
                 }
@@ -1122,7 +1270,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 match if crate::layout::WASM_BODY6_FAST { kid_style.height_len(0.0, kid_font) } else { self.length_key(cell.index, "height", 0.0, kid_font) } {
                     Some(value) => value,
                     None => {
-                        let col_last = (cell.col + cell.col_span).min(column_sizes.len());
+                        let col_last = cell.col.saturating_add(cell.col_span).min(column_sizes.len());
                         let mut col_w = column_gap * (col_last.saturating_sub(cell.col).saturating_sub(1) as f32);
                         for col in cell.col..col_last { col_w += column_sizes[col]; }
                         let laid = self.layout_box_measure(cell.index, 0.0, 0.0, col_w.max(0.0), ch, kid_font, base, None, &[]);
@@ -1130,7 +1278,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                 }
             };
-            let last = (cell.row + cell.row_span).min(row_sizes.len());
+            let last = cell.row.saturating_add(cell.row_span).min(row_sizes.len());
             if last <= cell.row { continue; }
             let mut current = row_gap * ((last - cell.row).saturating_sub(1) as f32);
             for row in cell.row..last { current += row_sizes[row]; }
@@ -1143,11 +1291,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 否则 stretch 会把 Fr 未吃的剩余空间全灌进 Auto 行（#208 因此 row1=0、Auto 行被抬到 710）。
         // 这里直接覆写 Fr 行的临时内容测量值；minmax Fr 行满足 max(min, fr份额)。
         let row_fr_sum: f32 = rows.iter().map(|spec| match spec {
-            TrackSpec::Fr(value) => *value,
-            TrackSpec::MinMaxFr(_, fr) => *fr,
+            TrackSpec::Fr(value) => grid_sane_fr(*value),
+            TrackSpec::MinMaxFr(_, fr) => grid_sane_fr(*fr),
             _ => 0.0,
         }).sum();
-        if row_fr_sum > 0.0 {
+        if row_fr_sum.is_finite() && row_fr_sum > 0.0 {
             if ch_definite && ch > 0.0 {
                 let gaps_for_fr = row_gap * (row_count as f32 - 1.0).max(0.0);
                 let mut non_fr_h = 0.0f32;
@@ -1325,7 +1473,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 None => 0.0,
             };
-            if used > row_sizes[cell.row] + 0.01 {
+            if cell.row < row_sizes.len() && used > row_sizes[cell.row] + 0.01 {
                 row_sizes[cell.row] = used;
                 grew = true;
             }
@@ -1335,9 +1483,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         self.place_grid(&cells, &rows, &column_sizes, &row_sizes, column_gap, row_gap, cx + offset_x, cy + offset_y, ch, font_size, base, index, true);
 
         self.grid_parents.truncate(grid_depth);
-let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f32 - 1.0).max(0.0);
+let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * ((row_count as f32 - 1.0).max(0.0));
         // 非定高（height:auto，ch 仅来自 min-height 下限或 0）取 max(min-height 下限, 轨道总高)，不按 min-height 截断内容（#220）。
-        if ch_definite && ch > 0.0 { ch } else { ch.max(total_rows).max(0.0) }
+        if ch_definite && ch > 0.0 { ch } else if ch.is_finite() { ch.max(if total_rows.is_finite() { total_rows } else { 0.0 }).max(0.0) } else { 0.0 }
     }
 
 
@@ -1380,19 +1528,19 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
         let _ = rows;
         for cell in cells {
             let mut x = cx;
-            for col in 0..cell.col { x += column_sizes[col] + column_gap; }
+            for col in 0..cell.col.min(column_sizes.len()) { x += column_sizes[col] + column_gap; }
             let mut y = cy;
-            for row in 0..cell.row { y += row_sizes[row] + row_gap; }
+            for row in 0..cell.row.min(row_sizes.len()) { y += row_sizes[row] + row_gap; }
             let mut width = 0.0f32;
             for offset in 0..cell.col_span {
-                if let Some(size) = column_sizes.get(cell.col + offset) { width += *size; }
+                if let Some(size) = column_sizes.get(cell.col.saturating_add(offset)) { width += *size; }
             }
-            width += column_gap * (cell.col_span as f32 - 1.0).max(0.0);
+            width += column_gap * (cell.col_span.saturating_sub(1) as f32);
             let mut height = 0.0f32;
             for offset in 0..cell.row_span {
-                if let Some(size) = row_sizes.get(cell.row + offset) { height += *size; }
+                if let Some(size) = row_sizes.get(cell.row.saturating_add(offset)) { height += *size; }
             }
-            height += row_gap * (cell.row_span as f32 - 1.0).max(0.0);
+            height += row_gap * (cell.row_span.saturating_sub(1) as f32);
 
             if cell.index == ANON {
                 // 匿名文本项：justify-items / align-items 决定它在格子里的位置；
@@ -1455,8 +1603,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
             };
             let forced = Some((content_w, content_h));
             let laid = self.layout_box(cell.index, x + kid_margin.left, y + kid_margin.top, avail_w, ch, kid_font, base, forced, &[]);
-            let used_w = laid.rect[2] + kid_margin.horizontal();
-            let used_h = laid.rect[3] + kid_margin.vertical();
+            let used_w = grid_sane_size(laid.rect[2]) + grid_sane_size(kid_margin.horizontal());
+            let used_h = grid_sane_size(laid.rect[3]) + grid_sane_size(kid_margin.vertical());
             let dx = match cell_justify {
                 "center" => (width - used_w) / 2.0,
                 "end" => width - used_w,
@@ -1467,6 +1615,8 @@ let total_rows: f32 = row_sizes.iter().sum::<f32>() + row_gap * (row_count as f3
                 "end" => height - used_h,
                 _ => 0.0,
             };
+            let dx = grid_sane_size(dx);
+            let dy = grid_sane_size(dy);
             if dx.abs() > 0.01 || dy.abs() > 0.01 {
                 self.layout_box(cell.index, x + kid_margin.left + dx, y + kid_margin.top + dy, avail_w, ch, kid_font, base, forced, &[]);
             }
@@ -1516,5 +1666,169 @@ mod n12_grid_tests {
         assert!(matches!(parse_track_token_with_font("1fr", 400.0, 16.0), TrackSpec::Fr(v) if (v - 1.0).abs() < 1e-6));
         assert!(matches!(parse_track_token_with_font("auto", 400.0, 16.0), TrackSpec::Auto));
         assert!(matches!(parse_track_token_with_font("24px", 400.0, 16.0), TrackSpec::Fixed(v) if (v - 24.0).abs() < 1e-4));
+    }
+}
+
+#[cfg(test)]
+mod audit_inv_tests {
+    use super::*;
+
+    fn finite_nonnegative(value: f32) -> bool {
+        value.is_finite() && value >= 0.0
+    }
+
+    #[test]
+    fn grid_parse_rejects_nonfinite_and_negative_lengths_and_fr() {
+        for token in ["infpx", "nanpx", "1e999px", "-5px", "inffr", "nanfr", "-2fr", "inf%", "nan%", "-25%"] {
+            match parse_track_token_with_font(token, 400.0, 16.0) {
+                TrackSpec::Fixed(value) => assert!(finite_nonnegative(value), "{token} -> Fixed({value})"),
+                TrackSpec::Fr(value) => assert!(finite_nonnegative(value), "{token} -> Fr({value})"),
+                TrackSpec::Auto => {}
+                TrackSpec::MinMaxFr(min, fr) => {
+                    assert!(finite_nonnegative(min), "{token} min {min}");
+                    assert!(finite_nonnegative(fr), "{token} fr {fr}");
+                }
+            }
+        }
+        assert!(matches!(parse_track_token_with_font("inffr", 400.0, 16.0), TrackSpec::Fr(0.0)));
+        assert!(matches!(parse_track_token_with_font("-2fr", 400.0, 16.0), TrackSpec::Fr(0.0)));
+        assert!(matches!(parse_track_token_with_font("infpx", 400.0, 16.0), TrackSpec::Fixed(0.0)));
+        assert!(matches!(parse_track_token_with_font("-5px", 400.0, 16.0), TrackSpec::Fixed(0.0)));
+        assert!(matches!(parse_track_token_with_font("minmax(infpx, 1fr)", 400.0, 16.0), TrackSpec::MinMaxFr(min, fr) if min == 0.0 && fr == 1.0));
+        assert!(matches!(parse_track_token_with_font("minmax(10px, inffr)", 400.0, 16.0), TrackSpec::MinMaxFr(min, fr) if min == 10.0 && fr == 0.0));
+        assert_eq!(track_min("infpx", 400.0), 0.0);
+        assert_eq!(track_min("-5px", 400.0), 0.0);
+        assert_eq!(track_min("nan%", 400.0), 0.0);
+    }
+
+    #[test]
+    fn grid_parse_caps_huge_magnitudes_and_handles_bad_available() {
+        match parse_track_token_with_font("1e30px", 400.0, 16.0) {
+            TrackSpec::Fixed(value) => assert!(value <= GRID_MAX_TRACK_LENGTH, "{value}"),
+            other => panic!("expected Fixed, got {}", match other { TrackSpec::Auto => "Auto", TrackSpec::Fr(_) => "Fr", TrackSpec::MinMaxFr(..) => "MinMaxFr", TrackSpec::Fixed(_) => "Fixed" }),
+        }
+        match parse_track_token_with_font("1e30fr", 400.0, 16.0) {
+            TrackSpec::Fr(value) => assert!(value <= GRID_MAX_TRACK_LENGTH, "{value}"),
+            _ => panic!("expected Fr cap"),
+        }
+        for available in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -100.0] {
+            assert!(matches!(parse_track_token_with_font("50%", available, 16.0), TrackSpec::Fixed(0.0)), "available {available}");
+            assert_eq!(track_min("50%", available), 0.0);
+        }
+        assert!(matches!(parse_track_token_with_font("50%", 400.0, 16.0), TrackSpec::Fixed(v) if (v - 200.0).abs() < 1e-4));
+        assert!(matches!(parse_track_token_with_font("2fr", 400.0, 16.0), TrackSpec::Fr(2.0)));
+        assert!(matches!(parse_track_token_with_font("24px", 400.0, 16.0), TrackSpec::Fixed(24.0)));
+    }
+
+    #[test]
+    fn grid_repeat_and_auto_fill_counts_are_bounded() {
+        assert!(parse_tracks("repeat(100000000, 1fr)", 800.0, 16.0, 0.0).len() <= MAX_GRID_TRACKS);
+        assert!(parse_tracks_b6("repeat(100000000, 1fr)", 800.0, 16.0, 0.0).len() <= MAX_GRID_TRACKS);
+        let (tracks, _) = parse_named_tracks("repeat(100000000, 10px)", 800.0, 16.0, 0.0);
+        assert!(tracks.len() <= MAX_GRID_TRACKS, "{}", tracks.len());
+        let (tracks_b6, _) = parse_named_tracks_b6("repeat(100000000, 10px)", 800.0, 16.0, 0.0);
+        assert!(tracks_b6.len() <= MAX_GRID_TRACKS, "{}", tracks_b6.len());
+        assert!(parse_tracks("repeat(auto-fill, minmax(0px, 1fr))", 800.0, 16.0, 0.0).len() <= MAX_GRID_TRACKS);
+        assert!(parse_tracks_b6("repeat(auto-fill, minmax(0px, 1fr))", 800.0, 16.0, 0.0).len() <= MAX_GRID_TRACKS);
+        assert!(parse_tracks("repeat(auto-fill, minmax(90px, 1fr))", 752.0, 16.0, 8.0).len() >= 7);
+        assert_eq!(parse_tracks("repeat(3, 1fr)", 300.0, 16.0, 0.0).len(), 3);
+    }
+
+    #[test]
+    fn grid_named_repeat_with_malformed_inner_lines_does_not_panic() {
+        // Empty repeat body: the b6 path used to index inner_lines[0] on an empty vec.
+        let (tracks, lines) = parse_named_tracks_b6("repeat(2,)", 800.0, 16.0, 0.0);
+        assert!(tracks.is_empty());
+        assert!(lines.is_empty() || lines.len() <= MAX_GRID_TRACKS);
+        let (tracks2, _lines2) = parse_named_tracks("repeat(2,)", 800.0, 16.0, 0.0);
+        assert!(tracks2.is_empty());
+        let (tracks3, lines3) = parse_named_tracks_b6("repeat(auto-fill,)", 800.0, 16.0, 0.0);
+        assert!(tracks3.is_empty());
+        assert!(lines3.is_empty() || lines3.len() <= MAX_GRID_TRACKS);
+        let (tracks4, _) = parse_named_tracks_b6("repeat(2, []", 800.0, 16.0, 0.0);
+        assert!(tracks4.len() <= MAX_GRID_TRACKS);
+    }
+
+    #[test]
+    fn grid_line_tokens_clamp_span_and_index() {
+        assert!(matches!(parse_line_token("span 999999999"), LineTok::SpanCount(n) if n <= MAX_GRID_LINE_SPAN));
+        assert!(matches!(parse_line_token("span 0"), LineTok::SpanCount(1)));
+        assert!(matches!(parse_line_token("span -5"), LineTok::SpanCount(1)));
+        assert!(matches!(parse_line_token("9999999999"), LineTok::Index(n) if n == MAX_GRID_LINE));
+        let (start, span) = resolve_grid_axis("span 999999999", "auto", &[], 4);
+        assert_eq!(start, None);
+        assert!(span >= 1 && span <= MAX_GRID_LINE_SPAN, "{span}");
+        let (start2, span2) = resolve_grid_axis("1", "999999999999999999", &[], 4);
+        assert_eq!(start2, Some(0));
+        assert!(span2 >= 1 && span2 <= MAX_GRID_TRACKS, "{span2}");
+        let (start3, span3) = resolve_grid_axis("auto", "span 999999999", &[], 4);
+        let _ = start3;
+        assert!(span3 >= 1 && span3 <= MAX_GRID_LINE_SPAN, "{span3}");
+        let (start4, span4) = resolve_grid_axis("-999999999999", "auto", &[], 4);
+        assert_eq!(start4, Some(0));
+        assert_eq!(span4, 1);
+    }
+
+    #[test]
+    fn grid_track_min_and_token_keep_valid_values() {
+        assert_eq!(track_min("120px", 400.0), 120.0);
+        assert_eq!(track_min("25%", 400.0), 100.0);
+        assert_eq!(track_min("minmax(30px, 1fr)", 400.0), 30.0);
+        assert!(matches!(parse_track_token_with_font("minmax(10rem,1fr)", 728.0, 16.0), TrackSpec::MinMaxFr(min, fr) if (min - 160.0).abs() < 1e-4 && fr == 1.0));
+    }
+
+    #[test]
+    fn grid_multi_track_repeat_bodies_are_capped_per_body_len() {
+        for tracks in [
+            parse_tracks("repeat(10000, 1fr 2fr)", 800.0, 16.0, 0.0),
+            parse_tracks_b6("repeat(10000, 1fr 2fr)", 800.0, 16.0, 0.0),
+            parse_tracks("repeat(10000, 1fr 2fr 3fr)", 800.0, 16.0, 0.0),
+            parse_tracks("repeat(10000, repeat(10000, 1fr 2fr))", 800.0, 16.0, 0.0),
+            parse_tracks("repeat(auto-fill, minmax(0px, 1fr) minmax(0px, 2fr))", 800.0, 16.0, 0.0),
+            parse_tracks("1fr repeat(10000, 1fr 2fr)", 800.0, 16.0, 0.0),
+        ] {
+            assert!(tracks.len() <= MAX_GRID_TRACKS, "{}", tracks.len());
+        }
+        let (named, _) = parse_named_tracks("repeat(10000, 1fr 2fr)", 800.0, 16.0, 0.0);
+        assert!(named.len() <= MAX_GRID_TRACKS, "{}", named.len());
+        let (named_b6, _) = parse_named_tracks_b6("repeat(10000, 1fr 2fr)", 800.0, 16.0, 0.0);
+        assert!(named_b6.len() <= MAX_GRID_TRACKS, "{}", named_b6.len());
+        assert_eq!(parse_tracks("repeat(3, 1fr 2fr)", 800.0, 16.0, 0.0).len(), 6);
+        assert_eq!(parse_tracks("repeat(auto-fill, minmax(90px, 1fr))", 752.0, 16.0, 8.0).len(), 7);
+    }
+
+    #[test]
+    fn grid_resolve_caps_line_at_parse_time_and_span_within_cap() {
+        let (start, span) = resolve_grid_axis("999999999999999999", "auto", &[], 4);
+        assert_eq!(start, Some(MAX_GRID_TRACKS - 1));
+        assert_eq!(span, 1);
+        let () = {
+            let (s2, span2) = resolve_grid_axis("1", "999999999999999999", &[], 4);
+            assert_eq!(s2, Some(0));
+            assert!(span2 >= 1 && span2 <= MAX_GRID_LINE_SPAN, "{span2}");
+            assert!(span2 <= MAX_GRID_TRACKS, "{span2}");
+        };
+        let (start3, span3) = resolve_grid_axis("1", "span 999999999", &[], 4);
+        assert_eq!(start3, Some(0));
+        assert!(span3 >= 1 && span3 <= MAX_GRID_LINE_SPAN, "{span3}");
+        let (start4, span4) = resolve_grid_axis("2", "4", &[], 4);
+        assert_eq!((start4, span4), (Some(1), 2));
+        // Placement-side helpers agree with resolve: in-cap values pass
+        // through verbatim and the axis end never exceeds the cap.
+        assert_eq!(grid_sane_axis_end(MAX_GRID_TRACKS - 1, 1), MAX_GRID_TRACKS);
+        assert_eq!(grid_sane_axis_end(0, MAX_GRID_LINE_SPAN), MAX_GRID_LINE_SPAN);
+        assert_eq!(grid_sane_span_usize(3), 3);
+        assert_eq!(grid_sane_span_usize(0), 1);
+        assert!(grid_sane_span_usize(usize::MAX) <= MAX_GRID_LINE_SPAN);
+    }
+
+    #[test]
+    fn grid_track_min_sanitizes_calc_and_unit_tokens() {
+        for token in ["calc(1e999px)", "calc(-5px)", "calc(10px / 0)", "calc(infpx)", "1e999em", "-2em", "infem"] {
+            let value = track_min(token, 400.0);
+            assert!(value.is_finite() && value >= 0.0 && value <= GRID_MAX_TRACK_LENGTH, "{token} -> {value}");
+        }
+        assert_eq!(track_min("calc(10px + 5px)", 400.0), 15.0);
+        assert_eq!(track_min("120px", 400.0), 120.0);
     }
 }

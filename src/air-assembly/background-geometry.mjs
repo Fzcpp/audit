@@ -170,12 +170,15 @@ export function parseBackgroundPositionEntry(text) {
     // (`left 10px` == `left 10px center`, `top 10px` == `center top 10px`):
     // the offset belongs to the keyword's axis and the other axis centers.
     // Two bare lengths are plain (x, y); two keywords may appear in either
-    // axis order ('bottom right' == 'right bottom'). `center` + length has
-    // no valid reading here (a center offset would need the 3/4-value form)
-    // and degrades with the rest of the invalid entries.
+    // axis order ('bottom right' == 'right bottom'). `center`+length has no
+    // valid reading (a center offset would need the 3/4-value form), and a
+    // length-first pair whose second token is a keyword (`10px top`,
+    // `10% center`) is an invalid keyword/length mix per CSS Backgrounds 3
+    // §2.6 (50% left / 10px top is invalid) — both degrade to 0% 0%.
     const first = parsePositionToken(tokens[0]);
     const second = parsePositionToken(tokens[1]);
     if (!first || !second) return fallback;
+    if (first.type === 'length' && second.type === 'keyword') return fallback;
     if (first.type === 'keyword' && second.type === 'length') {
       if (first.keyword === 'center') return fallback;
       const axisToken = { type: 'keyword', keyword: first.keyword, offset: second.length };
@@ -184,12 +187,16 @@ export function parseBackgroundPositionEntry(text) {
         : { x: keywordToken('center'), y: axisToken };
     }
     if (first.type === 'keyword' && second.type === 'keyword') {
+      // Two edge keywords on one axis (`left right`, `top bottom`) and any
+      // `center` beside an edge of the same axis are invalid (CSS
+      // Backgrounds 3 §2.6); `center center` is the one valid pair.
       const firstIsVertical = first.keyword === 'top' || first.keyword === 'bottom';
       const secondIsHorizontal = second.keyword === 'left' || second.keyword === 'right';
       if (firstIsVertical && secondIsHorizontal) return { x: second, y: first };
       const firstIsHorizontal = first.keyword === 'left' || first.keyword === 'right';
       const secondIsVertical = second.keyword === 'top' || second.keyword === 'bottom';
       if (firstIsHorizontal && secondIsVertical) return { x: first, y: second };
+      if (first.keyword === 'center' && second.keyword === 'center') return { x: first, y: second };
       if (first.keyword === 'center' && secondIsVertical) return { x: first, y: second };
       if (firstIsHorizontal && second.keyword === 'center') return { x: first, y: second };
       if (firstIsVertical && second.keyword === 'center') return { x: second, y: first };
@@ -205,11 +212,23 @@ export function parseBackgroundPositionEntry(text) {
     // ('center right 10px') fills the axis the edge keyword does not occupy
     // and never takes an offset (CSS Backgrounds 3 <bg-position>).
     const axes = { x: null, y: null };
+    let centers = 0;
     let i = 0;
     while (i < tokens.length) {
       const token = parsePositionToken(tokens[i]);
       if (!token || token.type !== 'keyword') return fallback;
+      // A bare length here (e.g. a trailing token after the edge+offset
+      // pairs, or the `10px` in `left top 10px`) has no valid reading:
+      // every length in a 3/4-value form must follow its edge keyword.
+      // parsePositionToken classifies it as `length`, so the check above
+      // rejects it; the offset lookahead below is the only length read.
       if (token.keyword === 'center') {
+        // `center` never takes an offset here and may appear once; two
+        // centers (`center center right`, 3 tokens) or a center beside an
+        // already-claimed axis are invalid per CSS Backgrounds 3 §2.6
+        // (`[center | [left|right] offset?] && [center | [top|bottom] offset?]`).
+        centers += 1;
+        if (centers > 1) return fallback;
         if (axes.x !== null && axes.y !== null) return fallback;
         i += 1;
         continue;
@@ -217,6 +236,9 @@ export function parseBackgroundPositionEntry(text) {
       let offset = null;
       if (i + 1 < tokens.length) {
         const next = parsePositionToken(tokens[i + 1]);
+        // A `center` immediately after an edge keyword is that keyword's
+        // paired axis token, not an offset (`right center 10px`): leave it
+        // so the next iteration counts it as the other axis's center.
         if (next && next.type === 'length') {
           offset = next.length;
           i += 1;
@@ -226,6 +248,11 @@ export function parseBackgroundPositionEntry(text) {
       if (axes[axis] !== null) return fallback;
       axes[axis] = { type: 'keyword', keyword: token.keyword, offset };
       i += 1;
+    }
+    if (centers > 0) {
+      if (centers !== 1) return fallback;
+      if (axes.x !== null && axes.y !== null) return fallback;
+      if (axes.x === null && axes.y === null) return fallback;
     }
     if (axes.x === null && axes.y === null) return fallback;
     return {
@@ -359,6 +386,10 @@ export function resolveBackgroundGeometry(effective, ctx = {}) {
     const sizes = cycleList(sizeList, layerCount, () => ({ kind: 'length', width: null, height: null }));
     const positions = cycleList(positionList, layerCount, () => parseBackgroundPositionEntry('0% 0%'));
     const repeats = cycleList(repeatList, layerCount, () => ({ x: 'repeat', y: 'repeat' }));
+    // Omitted origin/clip stay null (the pre-M1006 record shape the M854
+    // tests and plan consumers pin); `areaForBoxKeyword` already treats null
+    // as the CSS initials — padding-box for origin, border-box for clip — so
+    // consumers get concrete boxes without a record-shape change.
     const origins = cycleList(originList, layerCount, () => null);
     const clips = cycleList(clipList, layerCount, () => null);
     const layers = [];
@@ -469,6 +500,13 @@ function areaForBoxKeyword(box, keyword, geometry) {
     });
   }
   return { ...box };
+}
+
+// An omitted/invalid origin defaults to padding-box (CSS Backgrounds 3
+// §2.8 initial), distinct from clip's border-box initial.
+function resolveOriginArea(box, origin, geometry) {
+  const keyword = origin === 'content-box' || origin === 'border-box' ? origin : 'padding-box';
+  return areaForBoxKeyword(box, keyword, geometry);
 }
 
 function resolveSizeLengthPx(len, areaSize, ctx) {
@@ -592,11 +630,14 @@ function sanitizeArea(area) {
     const n = finiteNumber(value);
     return n === null ? 0 : n;
   };
+  // Hostile areas can throw on property access; read through safeGet so the
+  // pure helpers never throw even for a throwing-getter area object.
+  const read = (key) => safeGet(area, key).value;
   return {
-    x: start(area && area.x),
-    y: start(area && area.y),
-    w: dim(area && area.w),
-    h: dim(area && area.h),
+    x: start(read('x')),
+    y: start(read('y')),
+    w: dim(read('w')),
+    h: dim(read('h')),
   };
 }
 
@@ -773,7 +814,7 @@ export function resolveLayerImageGeometry(box, geom, geometry, natural, ctx = {}
     if (!(safeBox.w > 0) || !(safeBox.h > 0)) return null;
     const sizeCtx = sizeCtxOf(ctx);
     const origin = typeof geom.origin === 'string' ? geom.origin : null;
-    const area = sanitizeArea(areaForBoxKeyword(safeBox, origin, geometry));
+    const area = sanitizeArea(resolveOriginArea(safeBox, origin, geometry));
     if (!(area.w > 0) || !(area.h > 0)) return null;
     const imageSize = resolveBackgroundSizePx(geom.size, area, natural, sizeCtx);
     if (!(imageSize.w > 0) || !(imageSize.h > 0)) return null;
@@ -813,7 +854,7 @@ export function resolveLayerTileRects(box, geom, geometry, natural, ctx = {}) {
       rootFontSize: finiteNumber(ctx.rootFontSize) ?? 16,
       viewport: ctx.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : { width: 0, height: 0 },
     };
-    const area = areaForBoxKeyword(box, geom.origin, geometry);
+    const area = resolveOriginArea(box, geom.origin, geometry);
     if (!(area.w > 0) || !(area.h > 0)) return [];
     const clipArea = geom.clip && geom.clip !== 'text'
       ? areaForBoxKeyword(box, geom.clip, geometry)
@@ -1267,6 +1308,148 @@ function mirrorKey(nodeId, pseudo) {
   return `${nodeId}|${pseudo || ''}`;
 }
 
+// M974: numeric CSS-px value of one M854 conic center axis token (the
+// `parseConicCenter` output shape) against one box axis. Percent lengths
+// resolve against that axis; px lengths are raw; keywords map to the
+// start/center/end fractions. Returns null when the token cannot resolve
+// (unknown keyword, unsupported unit, hostile shape) so the caller keeps
+// the M900 box-center default for that axis only. Never throws.
+function conicCenterAxisPx(token, axisSize) {
+  try {
+    if (!token || typeof token !== 'object') return null;
+    const typeRes = safeGet(token, 'type');
+    const type = typeRes.ok ? typeRes.value : null;
+    if (type === 'keyword') {
+      const kwRes = safeGet(token, 'keyword');
+      if (!kwRes.ok || typeof kwRes.value !== 'string') return null;
+      const keyword = kwRes.value.trim().toLowerCase();
+      if (keyword === 'left' || keyword === 'top') return 0;
+      if (keyword === 'center') return axisSize * 0.5;
+      if (keyword === 'right' || keyword === 'bottom') {
+        const offRes = safeGet(token, 'offset');
+        const off = offRes.ok ? offRes.value : null;
+        if (off && typeof off === 'object') {
+          const v = finiteNumber(safeGet(off, 'value').value);
+          const u = safeGet(off, 'unit').value;
+          if (v !== null && typeof u === 'string' && u.trim().toLowerCase() === 'px') return axisSize - v;
+        }
+        return axisSize;
+      }
+      return null;
+    }
+    if (type === 'length') {
+      const lenRes = safeGet(token, 'length');
+      if (!lenRes.ok || !lenRes.value || typeof lenRes.value !== 'object') return null;
+      const v = finiteNumber(safeGet(lenRes.value, 'value').value);
+      const u = safeGet(lenRes.value, 'unit').value;
+      if (v === null || typeof u !== 'string') return null;
+      const unit = u.trim().toLowerCase();
+      if (unit === '%') return (v / 100) * axisSize;
+      if (unit === 'px' || unit === '') return v;
+      return null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// M974: convert one runtime-emitted linear-gradient plan item that carries
+// a conic gradient (the adapter's paintable conic layer, emitted by the
+// runtime as LINEAR_GRAD because `air-runtime/render-plan` has no conic
+// branch — out of M974 scope) into the exact M900 conic plan item shape
+// `air-render/batch.createInstanceFields` already packs: numeric kind 10
+// (`CONIC_GRAD`), `extra = [fromAngleDeg, centerX, centerY, borderWidth]`,
+// `uvRect = [stopBase, stopCount, 0, 0]` (radial slot discipline), and
+// `gradient = { kind: 'conic', angleDeg, fromAngleDeg, center, stops,
+// repeating }` with NO pre-interned `stopBase`, so the renderer's
+// `planItemHasConicGradient` repack interns the stops into the render
+// gradient table and stamps the packed slots. The item's stops already
+// carry the runtime's opacity scaling and CSS fixup (and the adapter's
+// concrete var-resolved offsets), and its rect/radius/clip/matrix/colors
+// pass through untouched, so the M900 shader sweep starts at the CSS
+// `from` angle (shader angle 0 = 12 o'clock, clockwise positive — the
+// authored `fromAngleDeg`, negative angles included, wraps in the shader's
+// `fract`). Tile clones reuse this conversion (their gradient already
+// carries the conic carrier). Returns null when the procedural params
+// cannot produce a paintable conic gradient (no stops, hostile fields);
+// the caller then keeps the metadata-only mirror and drops the item.
+// Never throws.
+function conicPlanItemFromLinear(item, procedural) {
+  try {
+    if (!item || typeof item !== 'object' || !procedural || typeof procedural !== 'object') return null;
+    const kindRes = safeGet(procedural, 'kind');
+    if (!kindRes.ok || kindRes.value !== 'conic') return null;
+    const stopsRes = safeGet(item, 'gradient');
+    const sourceGradient = stopsRes.ok ? stopsRes.value : null;
+    const stopsRawRes = sourceGradient && typeof sourceGradient === 'object'
+      ? safeGet(sourceGradient, 'stops') : { ok: false, value: null };
+    const stopsRaw = stopsRawRes.ok && Array.isArray(stopsRawRes.value) ? stopsRawRes.value : null;
+    if (!stopsRaw || stopsRaw.length === 0) return null;
+    const stops = [];
+    for (const stop of stopsRaw) {
+      if (!stop || typeof stop !== 'object') return null;
+      const offRes = safeGet(stop, 'offset');
+      const offset = offRes.ok ? finiteNumber(offRes.value) : null;
+      if (offset === null) return null;
+      const colRes = safeGet(stop, 'color');
+      const color = colRes.ok && Array.isArray(colRes.value) && colRes.value.length >= 4
+        ? colRes.value.slice(0, 4) : null;
+      if (!color || !color.every((n) => Number.isFinite(n))) return null;
+      stops.push({ offset, color });
+    }
+    const rectRes = safeGet(item, 'rect');
+    const rect = rectRes.ok && Array.isArray(rectRes.value) && rectRes.value.length >= 4 ? rectRes.value : null;
+    if (!rect) return null;
+    const w = finiteNumber(rect[2]);
+    const h = finiteNumber(rect[3]);
+    if (w === null || h === null || !(w > 0) || !(h > 0)) return null;
+    const fromRes = safeGet(procedural, 'fromAngleDeg');
+    const fromAngleDeg = fromRes.ok ? finiteNumber(fromRes.value) : null;
+    const angleRes = safeGet(procedural, 'angleDeg');
+    const angleDeg = angleRes.ok ? finiteNumber(angleRes.value) : null;
+    const effectiveFrom = fromAngleDeg !== null ? fromAngleDeg : (angleDeg !== null ? angleDeg : 0);
+    const centerRes = safeGet(procedural, 'center');
+    const center = centerRes.ok && centerRes.value && typeof centerRes.value === 'object' ? centerRes.value : null;
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    if (center) {
+      const cxToken = safeGet(center, 'x').value;
+      const cyToken = safeGet(center, 'y').value;
+      const px = conicCenterAxisPx(cxToken, w);
+      const py = conicCenterAxisPx(cyToken, h);
+      if (px !== null) cx = px;
+      if (py !== null) cy = py;
+    }
+    const repRes = safeGet(procedural, 'repeating');
+    const repeating = repRes.ok && repRes.value === true;
+    const gradient = {
+      kind: 'conic',
+      type: 'conic',
+      angleDeg: effectiveFrom,
+      fromAngleDeg: effectiveFrom,
+      center: {
+        x: cx,
+        y: cy,
+      },
+      stops,
+      repeating,
+    };
+    const extraRes = safeGet(item, 'extra');
+    const bw = extraRes.ok && Array.isArray(extraRes.value) && extraRes.value.length >= 4
+      ? Math.max(0, finiteNumber(extraRes.value[3]) ?? 0) : 0;
+    return {
+      ...item,
+      kind: 10,
+      gradient,
+      extra: [effectiveFrom, cx, cy, bw],
+      uvRect: [0, stops.length, 0, 0],
+    };
+  } catch {
+    return null;
+  }
+}
+
 function cloneGradientForTile(gradient) {
   if (!gradient || typeof gradient !== 'object') return gradient;
   const copy = { ...gradient };
@@ -1294,7 +1477,7 @@ function cloneTileUv(uvRect, geom, box, tile, natural, geometry, ctx) {
       rootFontSize: finiteNumber(ctx?.rootFontSize) ?? 16,
       viewport: ctx?.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : { width: 0, height: 0 },
     };
-    const area = areaForBoxKeyword(box, geom.origin, geometry);
+    const area = resolveOriginArea(box, geom.origin, geometry);
     if (!(area.w > 0) || !(area.h > 0)) return null;
     const image = resolveImageSize(geom.size, area, natural, sizeCtx);
     if (!(image.w > 0) || !(image.h > 0)) return null;
@@ -1418,6 +1601,37 @@ export function applyBackgroundGeometryToPlan(plan, infoByKey, opts = {}) {
           });
           continue;
         }
+        // M974: a paintable conic layer reached the runtime as a
+        // LINEAR_GRAD item (`air-runtime/render-plan` coerces non-radial
+        // kinds to linear). Convert its single item to the exact M900
+        // conic item shape; sized conic layers fall through to the tiled
+        // path below, whose clones keep the conic carrier (per-tile
+        // center re-resolution). Without geometry the converted item is
+        // the replacement itself.
+        const conicProcedural = info.conic && info.conic.has(index)
+          ? info.conic.get(index) : null;
+        if (conicProcedural && layer.type === 'gradient' && layer.paint === 'single'
+          && Number.isInteger(layer.itemIndex) && Number.isInteger(layer.itemCount)
+          && layer.itemCount === 1 && !geom) {
+          const sourceItem = items[layer.itemIndex];
+          const converted = sourceItem ? conicPlanItemFromLinear(sourceItem, conicProcedural) : null;
+          if (converted) {
+            replacements.set(layer.itemIndex, { count: 1, items: [converted] });
+            noteLayer(entry, index, {
+              procedural: conicProcedural,
+              paint: 'single',
+            });
+          } else {
+            replacements.set(layer.itemIndex, { count: 1, items: [] });
+            noteLayer(entry, index, {
+              procedural: conicProcedural,
+              paint: 'metadata-only',
+              reason: 'conic-unresolved',
+              itemCount: 0,
+            });
+          }
+          continue;
+        }
         if (!geom) continue;
         const paint = layer.paint;
         const tileable = (paint === 'single' && layer.type === 'gradient')
@@ -1444,6 +1658,32 @@ export function applyBackgroundGeometryToPlan(plan, infoByKey, opts = {}) {
           viewport: info.viewport,
         });
         if (tiles === null) {
+          // M974: full-box geometry keeps the legacy paint rect, but a
+          // conic layer still converts to its M900 item shape here.
+          if (conicProcedural && layer.type === 'gradient' && layer.paint === 'single'
+            && layer.itemCount === 1) {
+            const converted = conicPlanItemFromLinear(source, conicProcedural);
+            if (converted) {
+              replacements.set(layer.itemIndex, { count: 1, items: [converted] });
+              noteLayer(entry, index, {
+                procedural: conicProcedural,
+                paint: 'single',
+                backgroundGeometry: geom,
+                backgroundRepeat: coerceRepeatEntry(geom.repeat),
+              });
+              continue;
+            }
+            replacements.set(layer.itemIndex, { count: 1, items: [] });
+            noteLayer(entry, index, {
+              procedural: conicProcedural,
+              paint: 'metadata-only',
+              reason: 'conic-unresolved',
+              itemCount: 0,
+              backgroundGeometry: geom,
+              backgroundRepeat: coerceRepeatEntry(geom.repeat),
+            });
+            continue;
+          }
           noteLayer(entry, index, { backgroundGeometry: geom, backgroundRepeat: coerceRepeatEntry(geom.repeat) });
           continue;
         }
@@ -1464,6 +1704,17 @@ export function applyBackgroundGeometryToPlan(plan, infoByKey, opts = {}) {
             rect: [tile.x, tile.y, tile.w, tile.h],
             ...(source.gradient ? { gradient: cloneGradientForTile(source.gradient) } : {}),
           };
+          // M974: conic tile clones must keep the M900 conic carrier (kind
+          // 10 + conic extra/uvRect) with per-tile center resolution.
+          if (conicProcedural && layer.type === 'gradient') {
+            const reConic = conicPlanItemFromLinear(clone, conicProcedural);
+            if (reConic) {
+              clone.kind = reConic.kind;
+              clone.gradient = reConic.gradient;
+              clone.extra = reConic.extra;
+              clone.uvRect = reConic.uvRect;
+            }
+          }
           // Url tiles sample the sub-rectangle each tile covers of the
           // positioned image: the source item spans the whole entry box with
           // the full resource uvRect, so a tile at (tile - origin) inside a
@@ -1484,6 +1735,7 @@ export function applyBackgroundGeometryToPlan(plan, infoByKey, opts = {}) {
         noteLayer(entry, index, {
           backgroundGeometry: geom,
           backgroundRepeat: coerceRepeatEntry(geom.repeat),
+          ...(conicProcedural ? { procedural: conicProcedural } : {}),
           ...(paint === 'single' ? { paint: 'tiles' } : {}),
           tileCount: clones.length,
           itemCount: clones.length,

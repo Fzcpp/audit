@@ -43,16 +43,33 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+// Safe one-shot description for error messages. String() on a hostile value
+// (throwing toString/valueOf, a Proxy whose traps throw) must never replace
+// the intended RangeError/TypeError with the attacker's own error.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return '[unprintable]';
+  }
+}
+
+// Canonicalize -0 to +0 so offsets/lengths never surface signed zero
+// (Object.is distinguishes them) in results, snapshots, or staging keys.
+function normalizeZero(value) {
+  return value === 0 ? 0 : value;
+}
+
 function requireNonNegInt(value, label) {
   if (!Number.isInteger(value) || value < 0) {
-    throw new RangeError(`${label}: expected non-negative integer, got ${String(value)}`);
+    throw new RangeError(`${label}: expected non-negative integer, got ${describeValue(value)}`);
   }
-  return value;
+  return normalizeZero(value);
 }
 
 function requirePositiveInt(value, label) {
   if (!Number.isInteger(value) || value <= 0) {
-    throw new RangeError(`${label}: expected positive integer, got ${String(value)}`);
+    throw new RangeError(`${label}: expected positive integer, got ${describeValue(value)}`);
   }
   return value;
 }
@@ -61,9 +78,52 @@ const MAX_INT32_BYTE_LENGTH = 0x7fffffff;
 
 function requireByteLengthWithinInt32(byteLength, label) {
   if (!(byteLength <= MAX_INT32_BYTE_LENGTH)) {
-    throw new RangeError(`${label}: byteLength ${String(byteLength)} exceeds the Int32 dirty-range limit ${MAX_INT32_BYTE_LENGTH}`);
+    throw new RangeError(`${label}: byteLength ${describeValue(byteLength)} exceeds the Int32 dirty-range limit ${MAX_INT32_BYTE_LENGTH}`);
   }
   return byteLength;
+}
+
+// Read one property with a safe fallback for hostile inputs. Throwing
+// getters and throwing Proxy traps must not leak the caller's error (or,
+// worse, abort halfway with ranges half-committed) through tolerant APIs.
+function safeGet(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function safeNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? normalizeZero(value) : NaN;
+}
+
+function safePositiveInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 ? value : undefined;
+}
+
+// Own-property-only length read (prototype lengths are ignored) that rejects
+// anything but a true in-range array-index-style count. Returns -1 when the
+// value cannot be trusted as a length (Symbol, NaN, fraction, negative,
+// overflow, throwing getter, inherited/non-own "length").
+function safeOwnLength(value) {
+  let raw;
+  try {
+    const desc = Object.getOwnPropertyDescriptor(value, 'length');
+    if (desc && 'value' in desc) {
+      raw = desc.value;
+    } else if (ArrayBuffer.isView(value)) {
+      // Typed-array length lives on the prototype, not as an own data
+      // property; it is engine-controlled, so a validated read is trusted.
+      raw = safeGet(value, 'length');
+    } else {
+      return -1;
+    }
+  } catch {
+    return -1;
+  }
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xfffffffe) return -1;
+  return normalizeZero(raw);
 }
 
 function byteViewOf(source, label) {
@@ -76,7 +136,19 @@ function byteViewOf(source, label) {
     return new Uint8Array(source);
   }
   if (Array.isArray(source)) {
-    return Uint8Array.from(source);
+    const len = safeOwnLength(source);
+    if (len < 0) {
+      throw new TypeError(`${label}: expected Float32Array, Uint8Array, typed array view, or ArrayBuffer`);
+    }
+    const view = new Uint8Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const el = safeGet(source, i);
+      if (typeof el !== 'number' || !Number.isFinite(el)) {
+        throw new TypeError(`${label}: plain-array byte source at [${i}] must be a finite number, got ${describeValue(el)}`);
+      }
+      view[i] = el & 0xff;
+    }
+    return view;
   }
   throw new TypeError(`${label}: expected Float32Array, Uint8Array, typed array view, or ArrayBuffer`);
 }
@@ -85,54 +157,74 @@ function normalizeBoundsInto(raw, label, out) {
   let start;
   let end;
   if (Array.isArray(raw) || (ArrayBuffer.isView(raw) && typeof raw.BYTES_PER_ELEMENT === 'number')) {
-    if (raw.length < 2) throw new RangeError(`${label}: tuple range requires [start, end]`);
-    start = raw[0];
-    end = raw[1];
+    if (safeOwnLength(raw) < 2) throw new RangeError(`${label}: tuple range requires [start, end]`);
+    start = safeGet(raw, 0);
+    end = safeGet(raw, 1);
   } else if (raw && typeof raw === 'object') {
+    // Branch selection keeps the original lazy read shape (condition read,
+    // then assignment re-read): a throwing getter still aborts the whole
+    // call before anything is committed, and fields of unselected branches
+    // are never touched. Arithmetic branches pass values through
+    // safeNumber first, so Symbol/BigInt/hostile values can never reach
+    // arithmetic that coerce-throws with the wrong error class.
     if (raw.byteStart !== undefined || raw.byteEnd !== undefined) {
       start = raw.byteStart;
       end = raw.byteEnd;
     } else if (raw.indexStart !== undefined || raw.indexEnd !== undefined) {
-      start = raw.indexStart * 4;
-      end = raw.indexEnd * 4;
+      const s = safeNumber(raw.indexStart);
+      const e = safeNumber(raw.indexEnd);
+      start = Number.isNaN(s) ? undefined : s * 4;
+      end = Number.isNaN(e) ? undefined : e * 4;
     } else if (raw.byteOffset !== undefined && raw.byteLength !== undefined) {
-      start = raw.byteOffset;
-      end = raw.byteOffset + raw.byteLength;
+      const s = safeNumber(raw.byteOffset);
+      const l = safeNumber(raw.byteLength);
+      start = Number.isNaN(s) || Number.isNaN(l) ? undefined : s;
+      end = Number.isNaN(s) || Number.isNaN(l) ? undefined : s + l;
     } else if (raw.start !== undefined || raw.end !== undefined) {
       start = raw.start;
       end = raw.end;
     } else if (raw.offset !== undefined && raw.length !== undefined) {
-      start = raw.offset;
-      end = raw.offset + raw.length;
+      const s = safeNumber(raw.offset);
+      const l = safeNumber(raw.length);
+      start = Number.isNaN(s) || Number.isNaN(l) ? undefined : s;
+      end = Number.isNaN(s) || Number.isNaN(l) ? undefined : s + l;
     }
   }
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
-    throw new RangeError(`${label}: invalid byte range [${String(start)}, ${String(end)})`);
+    throw new RangeError(`${label}: invalid byte range [${describeValue(start)}, ${describeValue(end)})`);
   }
-  out[0] = start;
-  out[1] = end;
+  out[0] = normalizeZero(start);
+  out[1] = normalizeZero(end);
 }
 
 function normalizeMergeBoundsInto(raw, out) {
   let start;
   let end;
   if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
-    start = raw[0];
-    end = raw[1];
+    start = safeGet(raw, 0);
+    end = safeGet(raw, 1);
   } else if (raw && typeof raw === 'object') {
-    if (raw.start !== undefined || raw.end !== undefined) {
-      start = raw.start;
-      end = raw.end;
-    } else if (raw.byteOffset !== undefined && raw.byteLength !== undefined) {
-      start = raw.byteOffset;
-      end = raw.byteOffset + raw.byteLength;
+    const startField = safeGet(raw, 'start');
+    const endField = safeGet(raw, 'end');
+    if (startField !== undefined || endField !== undefined) {
+      start = startField;
+      end = endField;
     } else {
-      start = raw.byteStart;
-      end = raw.byteEnd;
+      const byteOffset = safeGet(raw, 'byteOffset');
+      const byteLength = safeGet(raw, 'byteLength');
+      if (byteOffset !== undefined && byteLength !== undefined) {
+        const s = safeNumber(byteOffset);
+        const l = safeNumber(byteLength);
+        start = s;
+        end = Number.isNaN(s) || Number.isNaN(l) ? NaN : s + l;
+      } else {
+        start = safeGet(raw, 'byteStart');
+        end = safeGet(raw, 'byteEnd');
+      }
     }
   }
-  out[0] = start;
-  out[1] = end;
+  out[0] = typeof start === 'number' ? normalizeZero(start) : start;
+  out[1] = typeof end === 'number' ? normalizeZero(end) : end;
 }
 
 function siftDownFlatPairs(arr, root, size) {
@@ -197,6 +289,20 @@ function normalizeGap(gapBytes) {
   return typeof gapBytes === 'number' && Number.isFinite(gapBytes) && gapBytes > 0 ? gapBytes : 0;
 }
 
+// Tolerant numeric option sanitizers for mergeByteRanges/order merges: bad
+// types (Symbol, BigInt, strings) can never throw or corrupt ranges; they
+// degrade to the documented defaults instead.
+function sanitizeAlignBytes(value) {
+  const align = safePositiveInt(value);
+  return align === undefined ? 1 : align;
+}
+
+function sanitizeMaxByteLength(value) {
+  // Negative finite maxima are kept: every range clamps to an empty end and
+  // is dropped, matching the pre-hardening behavior.
+  return typeof value === 'number' && !Number.isNaN(value) ? normalizeZero(value) : Infinity;
+}
+
 function mergeFlatPairsInPlace(flat, pairCount, gapBytes) {
   if (pairCount === 0) return 0;
   sortFlatPairs(flat, pairCount);
@@ -238,22 +344,38 @@ function mergeNormalizedFlatInto(srcFlat, srcCount, gapBytes, alignBytes, maxByt
 }
 
 function isPairTuple(value) {
-  return Array.isArray(value) && value.length === 2
-    && typeof value[0] === 'number' && typeof value[1] === 'number';
+  // Safe reads: a Proxy/getter that throws must classify as "not a pair",
+  // never leak its own error. -0 elements are normalized by the bound
+  // normalizers, so pair detection does not need to special-case them.
+  return Array.isArray(value) && safeOwnLength(value) === 2
+    && typeof safeGet(value, 0) === 'number' && typeof safeGet(value, 1) === 'number';
 }
 
 function mergeByteRanges(ranges, options = {}) {
+  // Tolerant utility contract (see the hostile-input tests): bad option
+  // types, throwing getters/Proxies and throwing iterators degrade to
+  // defaults / dropped entries instead of throwing. Every option and entry
+  // field is read once through safeGet into a local.
   let gapBytes = 0;
   let alignBytes = 1;
   let maxByteLength = Infinity;
   if (typeof options === 'number') {
     gapBytes = options;
   } else if (options && typeof options === 'object') {
-    if (options.gapBytes !== undefined) gapBytes = options.gapBytes;
-    else if (options.maxGapBytes !== undefined) gapBytes = options.maxGapBytes;
-    else if (options.maxGap !== undefined) gapBytes = options.maxGap;
-    if (options.alignBytes !== undefined) alignBytes = options.alignBytes;
-    if (options.maxByteLength !== undefined) maxByteLength = options.maxByteLength;
+    const gapOption = safeGet(options, 'gapBytes');
+    if (gapOption !== undefined) gapBytes = gapOption;
+    else {
+      const maxGapBytesOption = safeGet(options, 'maxGapBytes');
+      if (maxGapBytesOption !== undefined) gapBytes = maxGapBytesOption;
+      else {
+        const maxGapOption = safeGet(options, 'maxGap');
+        if (maxGapOption !== undefined) gapBytes = maxGapOption;
+      }
+    }
+    const alignOption = safeGet(options, 'alignBytes');
+    if (alignOption !== undefined) alignBytes = sanitizeAlignBytes(alignOption);
+    const maxOption = safeGet(options, 'maxByteLength');
+    if (maxOption !== undefined) maxByteLength = sanitizeMaxByteLength(maxOption);
   }
   if (ranges === undefined || ranges === null) return [];
 
@@ -264,19 +386,55 @@ function mergeByteRanges(ranges, options = {}) {
     singleEntry = true;
     entryCount = 1;
   } else if (Array.isArray(ranges)) {
-    entryCount = ranges.length;
-  } else if (typeof ranges !== 'string' && typeof ranges[Symbol.iterator] === 'function') {
-    entries = Array.from(ranges);
-    entryCount = entries.length;
+    const len = safeOwnLength(ranges);
+    if (len < 0) return [];
+    entryCount = len;
   } else {
-    singleEntry = true;
-    entryCount = 1;
+    const iteratorFn = typeof ranges === 'string' ? undefined : safeGet(ranges, Symbol.iterator);
+    if (typeof iteratorFn === 'function') {
+      const collected = [];
+      try {
+        const iterator = iteratorFn.call(ranges);
+        if (iterator && (typeof iterator === 'object' || typeof iterator === 'function')) {
+          for (;;) {
+            let step;
+            try {
+              step = iterator.next();
+            } catch {
+              break;
+            }
+            if (!step || (typeof step !== 'object' && typeof step !== 'function')) break;
+            let done;
+            try {
+              done = step.done;
+            } catch {
+              break;
+            }
+            if (done) break;
+            let value;
+            try {
+              value = step.value;
+            } catch {
+              break;
+            }
+            collected.push(value);
+          }
+        }
+      } catch {
+        // Keep whatever was collected before the iterator misbehaved.
+      }
+      entries = collected;
+      entryCount = collected.length;
+    } else {
+      singleEntry = true;
+      entryCount = 1;
+    }
   }
 
   const flat = [];
   let pairCount = 0;
   for (let i = 0; i < entryCount; i += 1) {
-    const raw = singleEntry ? entries : entries[i];
+    const raw = singleEntry ? entries : safeGet(entries, i);
     normalizeMergeBoundsInto(raw, BOUNDS_SCRATCH);
     let start = BOUNDS_SCRATCH[0];
     let end = BOUNDS_SCRATCH[1];
@@ -287,15 +445,19 @@ function mergeByteRanges(ranges, options = {}) {
       start = Math.floor(start / alignBytes) * alignBytes;
       end = Math.min(maxByteLength, Math.ceil(end / alignBytes) * alignBytes);
     }
+    // Non-finite bounds are not byte ranges: an Infinity end that no finite
+    // maxByteLength clamped (e.g. [[0, Infinity]] with defaults) is dropped
+    // rather than emitted as a bogus tuple.
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
     if (end > start) {
-      flat.push(start, end);
+      flat.push(normalizeZero(start), normalizeZero(end));
       pairCount += 1;
     }
   }
   const mergedCount = mergeFlatPairsInPlace(flat, pairCount, gapBytes);
   const result = new Array(mergedCount);
   for (let i = 0; i < mergedCount; i += 1) {
-    result[i] = [flat[i * 2], flat[i * 2 + 1]];
+    result[i] = [normalizeZero(flat[i * 2]), normalizeZero(flat[i * 2 + 1])];
   }
   return result;
 }
@@ -308,43 +470,72 @@ function nextPowerOfTwo(value) {
 
 export function createInstanceBufferUploader(gl, options = {}) {
   if (!isObjectLike(gl)) throw new TypeError('createInstanceBufferUploader: gl must be a WebGL2 context or mock object');
+  // null options mean "defaults" (like a missing argument); any other
+  // non-object-like value is a programmer error.
+  if (options === null) options = {};
   if (!isObjectLike(options)) throw new TypeError('createInstanceBufferUploader: options must be an object');
 
-  const target = options.target !== undefined ? options.target
+  // Snapshot every option exactly once into a local. A hostile getter that
+  // changes its answer between reads (or that reenters the constructor)
+  // must not be able to validate one value and then install another.
+  const optTarget = options.target;
+  const optUsage = options.usage;
+  const optMergeGapBytes = options.mergeGapBytes;
+  const optAlignBytes = options.alignBytes;
+  const optGrowthFactor = options.growthFactor;
+  const optOrderMergeGapBytes = options.orderMergeGapBytes;
+  const optOrderTarget = options.orderTarget;
+  const optOrderUsage = options.orderUsage;
+  const suppliedStateCache = options.stateCache;
+  const optBuffer = options.buffer;
+  const optOrderBuffer = options.orderBuffer;
+  const optStrideBytes = options.strideBytes;
+  const optCapacityInstances = options.capacityInstances;
+
+  const target = optTarget !== undefined ? optTarget
     : (gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892);
-  const usage = options.usage !== undefined ? options.usage
+  const usage = optUsage !== undefined ? optUsage
     : (gl.DYNAMIC_DRAW !== undefined ? gl.DYNAMIC_DRAW : 0x88E8);
-  const mergeGapBytes = options.mergeGapBytes !== undefined ? options.mergeGapBytes : DEFAULT_MERGE_GAP_BYTES;
-  const alignBytes = options.alignBytes !== undefined ? options.alignBytes : 4;
-  const growthFactor = options.growthFactor !== undefined ? options.growthFactor : DEFAULT_GROWTH_FACTOR;
+  const mergeGapBytes = optMergeGapBytes !== undefined ? optMergeGapBytes : DEFAULT_MERGE_GAP_BYTES;
+  const alignBytes = optAlignBytes !== undefined ? optAlignBytes : 4;
+  const growthFactor = optGrowthFactor !== undefined ? optGrowthFactor : DEFAULT_GROWTH_FACTOR;
   if (typeof mergeGapBytes !== 'number' || !Number.isFinite(mergeGapBytes) || mergeGapBytes < 0) {
-    throw new RangeError(`createInstanceBufferUploader: invalid mergeGapBytes ${String(mergeGapBytes)}`);
+    throw new RangeError(`createInstanceBufferUploader: invalid mergeGapBytes ${describeValue(mergeGapBytes)}`);
   }
   if (!Number.isInteger(alignBytes) || alignBytes < 1) {
-    throw new RangeError(`createInstanceBufferUploader: invalid alignBytes ${String(alignBytes)}`);
+    throw new RangeError(`createInstanceBufferUploader: invalid alignBytes ${describeValue(alignBytes)}`);
   }
   if (typeof growthFactor !== 'number' || !Number.isFinite(growthFactor) || growthFactor < 1) {
-    throw new RangeError(`createInstanceBufferUploader: invalid growthFactor ${String(growthFactor)}`);
+    throw new RangeError(`createInstanceBufferUploader: invalid growthFactor ${describeValue(growthFactor)}`);
   }
-  const orderMergeGapOption = options.orderMergeGapBytes !== undefined ? options.orderMergeGapBytes : 0;
+  const orderMergeGapOption = optOrderMergeGapBytes !== undefined ? optOrderMergeGapBytes : 0;
   if (typeof orderMergeGapOption !== 'number' || !Number.isFinite(orderMergeGapOption) || orderMergeGapOption < 0) {
-    throw new RangeError(`createInstanceBufferUploader: invalid orderMergeGapBytes ${String(orderMergeGapOption)}`);
+    throw new RangeError(`createInstanceBufferUploader: invalid orderMergeGapBytes ${describeValue(orderMergeGapOption)}`);
   }
 
-  const orderTarget = options.orderTarget !== undefined ? options.orderTarget
+  const orderTarget = optOrderTarget !== undefined ? optOrderTarget
     : (gl.ELEMENT_ARRAY_BUFFER !== undefined ? gl.ELEMENT_ARRAY_BUFFER : target);
-  const orderUsage = options.orderUsage !== undefined ? options.orderUsage : usage;
-  const ownsStateCache = !options.stateCache;
+  const orderUsage = optOrderUsage !== undefined ? optOrderUsage : usage;
+  const ownsStateCache = !suppliedStateCache;
   // Uploaders on one gl must share one state cache to coordinate raw buffer
   // bindings: omitted stateCache defaults to the per-gl shared cache; callers
   // supplying options.stateCache are responsible for sharing that cache.
-  let stateCache = options.stateCache || defaultStateCacheFor(gl);
+  // A supplied cache must actually implement bindBuffer + invalidateAll;
+  // anything else is rejected now instead of failing mid-upload later.
+  if (suppliedStateCache) {
+    const bindOk = isObjectLike(suppliedStateCache) && typeof safeGet(suppliedStateCache, 'bindBuffer') === 'function';
+    const invalidateOk = isObjectLike(suppliedStateCache) && typeof safeGet(suppliedStateCache, 'invalidateAll') === 'function';
+    if (!bindOk || !invalidateOk) {
+      throw new TypeError('createInstanceBufferUploader: options.stateCache must implement bindBuffer and invalidateAll');
+    }
+  }
+  let stateCache = suppliedStateCache || defaultStateCacheFor(gl);
 
-  let buffer = options.buffer !== undefined ? options.buffer : null;
-  let orderBuffer = options.orderBuffer !== undefined ? options.orderBuffer : null;
+  let buffer = optBuffer !== undefined ? optBuffer : null;
+  let orderBuffer = optOrderBuffer !== undefined ? optOrderBuffer : null;
   let initialized = false;
   let capacityInstances = 0;
-  let strideBytes = options.strideBytes !== undefined ? options.strideBytes : 0;
+  let strideBytes = optStrideBytes !== undefined ? optStrideBytes : 0;
   let staging = null;
   let stagingF32 = null;
 
@@ -492,16 +683,23 @@ export function createInstanceBufferUploader(gl, options = {}) {
     let entryCount = 0;
     let singleEntry = false;
     if (Array.isArray(rangesInput)) {
-      entryCount = rangesInput.length;
-    } else if (rangesInput && typeof rangesInput !== 'string' && typeof rangesInput[Symbol.iterator] === 'function') {
-      entries = Array.from(rangesInput);
-      entryCount = entries.length;
+      const len = safeOwnLength(rangesInput);
+      if (len < 0) {
+        throw new RangeError('setOrderIndex.dirtyRanges: expected an array with a non-negative integer length');
+      }
+      entryCount = len;
     } else {
-      singleEntry = true;
-      entryCount = 1;
+      const iteratorFn = typeof rangesInput === 'string' ? undefined : safeGet(rangesInput, Symbol.iterator);
+      if (typeof iteratorFn === 'function') {
+        entries = Array.from(rangesInput);
+        entryCount = entries.length;
+      } else {
+        singleEntry = true;
+        entryCount = 1;
+      }
     }
     for (let i = 0; i < entryCount; i += 1) {
-      const raw = singleEntry ? entries : entries[i];
+      const raw = singleEntry ? entries : safeGet(entries, i);
       normalizeBoundsInto(raw, `setOrderIndex.dirtyRanges[${i}]`, boundsScratch);
       count = appendOrderClampedPair(boundsScratch[0], boundsScratch[1], limit, count);
     }
@@ -678,13 +876,14 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
 
     init(cap, stride, initOptions = {}) {
-      requireNonNegInt(cap, 'init.capacityInstances');
-      requirePositiveInt(stride, 'init.strideBytes');
+      cap = requireNonNegInt(cap, 'init.capacityInstances');
+      stride = requirePositiveInt(stride, 'init.strideBytes');
       const opts = initOptions && typeof initOptions === 'object' ? initOptions : {};
+      const force = opts.force === true;
       if (flushDepth > 0 || orderDepth > 0) {
         throw new Error('init: reentrant call during bufferSubData upload');
       }
-      if (initialized && opts.force !== true) {
+      if (initialized && !force) {
         // Changing stride without force is rejected at every capacity: silently
         // reallocating the layout would strand consumers holding the old stride,
         // and silently keeping it would lie about the requested geometry. The
@@ -709,6 +908,11 @@ export function createInstanceBufferUploader(gl, options = {}) {
         else throw new Error('markDirtyRanges: uploader is not initialized');
       }
       if (ranges === undefined || ranges === null) return 0;
+      // Strict entry-count snapshot: a trusted length must be an own
+      // non-negative integer. Anything else (Symbol, NaN, fraction, negative,
+      // overflow, inherited, accessor) is rejected before any range is read,
+      // copied, or committed. Iterables are fully collected first (their
+      // errors propagate) so the snapshot loop below only sees plain data.
       let entries = ranges;
       let entryCount = 0;
       let singleEntry = false;
@@ -716,13 +920,20 @@ export function createInstanceBufferUploader(gl, options = {}) {
         singleEntry = true;
         entryCount = 1;
       } else if (Array.isArray(ranges)) {
-        entryCount = ranges.length;
-      } else if (typeof ranges !== 'string' && typeof ranges[Symbol.iterator] === 'function') {
-        entries = Array.from(ranges);
-        entryCount = entries.length;
+        const len = safeOwnLength(ranges);
+        if (len < 0) {
+          throw new RangeError('markDirtyRanges.ranges: expected an array with a non-negative integer length');
+        }
+        entryCount = len;
       } else {
-        singleEntry = true;
-        entryCount = 1;
+        const iteratorFn = typeof ranges === 'string' ? undefined : safeGet(ranges, Symbol.iterator);
+        if (typeof iteratorFn === 'function') {
+          entries = Array.from(ranges);
+          entryCount = entries.length;
+        } else {
+          singleEntry = true;
+          entryCount = 1;
+        }
       }
       if (entryCount === 0) return 0;
       const hasExternalSrc = sourceBytes !== undefined && sourceBytes !== null;
@@ -744,7 +955,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
       markSnapshotFlat = null;
       try {
         for (let i = 0; i < entryCount; i += 1) {
-          const raw = singleEntry ? entries : entries[i];
+          const raw = singleEntry ? entries : safeGet(entries, i);
           normalizeBoundsInto(raw, `markDirtyRanges.ranges[${i}]`, boundsScratch);
           const start = boundsScratch[0];
           const end = boundsScratch[1];
@@ -772,9 +983,9 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
 
     writeInstance(instanceIndex, f32ViewOrBytes, byteOffsetWithinInstance = 0, byteLength) {
-      requireNonNegInt(instanceIndex, 'writeInstance.instanceIndex');
-      requireNonNegInt(byteOffsetWithinInstance, 'writeInstance.byteOffsetWithinInstance');
-      if (byteLength !== undefined && byteLength !== null) requireNonNegInt(byteLength, 'writeInstance.byteLength');
+      instanceIndex = requireNonNegInt(instanceIndex, 'writeInstance.instanceIndex');
+      byteOffsetWithinInstance = requireNonNegInt(byteOffsetWithinInstance, 'writeInstance.byteOffsetWithinInstance');
+      if (byteLength !== undefined && byteLength !== null) byteLength = requireNonNegInt(byteLength, 'writeInstance.byteLength');
       if (!initialized) {
         if (strideBytes > 0) init(Math.max(capacityInstances, instanceIndex + 1), strideBytes);
         else throw new Error('writeInstance: uploader is not initialized; call init(capacityInstances, strideBytes) first');
@@ -805,8 +1016,8 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
 
     writeBytes(bufferByteOffset, source, byteLength) {
-      requireNonNegInt(bufferByteOffset, 'writeBytes.bufferByteOffset');
-      if (byteLength !== undefined && byteLength !== null) requireNonNegInt(byteLength, 'writeBytes.byteLength');
+      bufferByteOffset = requireNonNegInt(bufferByteOffset, 'writeBytes.bufferByteOffset');
+      if (byteLength !== undefined && byteLength !== null) byteLength = requireNonNegInt(byteLength, 'writeBytes.byteLength');
       if (!initialized) {
         if (strideBytes > 0) init(Math.max(capacityInstances, 1), strideBytes);
         else throw new Error('writeBytes: uploader is not initialized');
@@ -827,7 +1038,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
 
     grow(minCapacityInstances) {
-      requirePositiveInt(minCapacityInstances, 'grow.minCapacityInstances');
+      minCapacityInstances = requirePositiveInt(minCapacityInstances, 'grow.minCapacityInstances');
       if (!initialized) {
         if (strideBytes <= 0) throw new Error('grow: strideBytes is unknown before init');
         allocateInstanceBuffer(Math.max(minCapacityInstances, 1), strideBytes, false);
@@ -962,7 +1173,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
       if (orderBuilding) {
         throw new Error('setOrderIndex: reentrant call during order range normalization');
       }
-      if (!indices || (typeof indices.length !== 'number')) {
+      if (!indices) {
         throw new TypeError('setOrderIndex: indices must be a Uint32Array or array of u32 integers');
       }
       const orderOpts = orderOptions && typeof orderOptions === 'object' ? orderOptions : {};
@@ -970,20 +1181,28 @@ export function createInstanceBufferUploader(gl, options = {}) {
       if (indices instanceof Uint32Array) {
         nextU32 = indices;
       } else if (ArrayBuffer.isView(indices)) {
-        nextU32 = new Uint32Array(indices.length);
-        for (let i = 0; i < indices.length; i += 1) {
-          const v = indices[i];
+        const len = safeOwnLength(indices);
+        if (len < 0) {
+          throw new TypeError('setOrderIndex: indices must be a Uint32Array or array of u32 integers');
+        }
+        nextU32 = new Uint32Array(len);
+        for (let i = 0; i < len; i += 1) {
+          const v = safeGet(indices, i);
           if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 0xffffffff) {
-            throw new RangeError(`setOrderIndex: invalid u32 index at [${i}]: ${String(v)}`);
+            throw new RangeError(`setOrderIndex: invalid u32 index at [${i}]: ${describeValue(v)}`);
           }
           nextU32[i] = v >>> 0;
         }
       } else if (Array.isArray(indices)) {
-        nextU32 = new Uint32Array(indices.length);
-        for (let i = 0; i < indices.length; i += 1) {
-          const v = indices[i];
+        const len = safeOwnLength(indices);
+        if (len < 0) {
+          throw new TypeError('setOrderIndex: indices must be a Uint32Array or array of u32 integers');
+        }
+        nextU32 = new Uint32Array(len);
+        for (let i = 0; i < len; i += 1) {
+          const v = safeGet(indices, i);
           if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 0xffffffff) {
-            throw new RangeError(`setOrderIndex: invalid u32 index at [${i}]: ${String(v)}`);
+            throw new RangeError(`setOrderIndex: invalid u32 index at [${i}]: ${describeValue(v)}`);
           }
           nextU32[i] = v >>> 0;
         }
@@ -1004,9 +1223,17 @@ export function createInstanceBufferUploader(gl, options = {}) {
       try {
         // Snapshot mergeGapBytes (single read) while the guard is still held:
         // a hostile getter reentering setOrderIndex is rejected above instead
-        // of overwriting orderRangesFlat before the outer merge.
+        // of overwriting orderRangesFlat before the outer merge. A supplied
+        // gap must be a finite non-negative number; anything else (Symbol,
+        // BigInt, NaN, Infinity, negative) is rejected instead of being
+        // silently degraded by the merge helper.
         const optionMergeGap = orderOpts.mergeGapBytes;
-        if (optionMergeGap !== undefined) mergeGapForCall = optionMergeGap;
+        if (optionMergeGap !== undefined) {
+          if (typeof optionMergeGap !== 'number' || !Number.isFinite(optionMergeGap) || optionMergeGap < 0) {
+            throw new RangeError(`setOrderIndex: invalid mergeGapBytes ${describeValue(optionMergeGap)}`);
+          }
+          mergeGapForCall = normalizeZero(optionMergeGap);
+        }
         ensureOrderCapacity(nextU32.length, prevOrderLengthSnapshot);
         ensureOrderRangesScratch(Math.max(nextU32.length, 16) + 64);
 
@@ -1218,13 +1445,13 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
   };
 
-  const hasInitCap = options.capacityInstances !== undefined && options.capacityInstances !== null;
-  const hasStride = options.strideBytes !== undefined && options.strideBytes !== null;
+  const hasInitCap = optCapacityInstances !== undefined && optCapacityInstances !== null;
+  const hasStride = optStrideBytes !== undefined && optStrideBytes !== null;
   if (hasInitCap || hasStride) {
     if (!hasInitCap || !hasStride) {
       throw new TypeError('createInstanceBufferUploader: capacityInstances and strideBytes must be provided together');
     }
-    uploader.init(options.capacityInstances, options.strideBytes);
+    uploader.init(optCapacityInstances, optStrideBytes);
   }
 
   return uploader;

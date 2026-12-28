@@ -55,37 +55,175 @@ const STAMP_FIELDS = Object.freeze({
   inheritRev: '_computedInheritRev',
 });
 
-function firstDefined(...values) {
-  for (const v of values) if (v !== undefined) return v;
-  return undefined;
+// ---- input hardening ----------------------------------------------------
+// Every leaf cluster (node fields, computed bags, options bags) is read through
+// these guards: a throwing accessor or revoked-proxy trap degrades to the
+// UNREADABLE sentinel instead of failing the caller with a foreign exception.
+// Equality checks treat an unreadable leaf as unequal (identical references
+// still short-circuit first), so hostile input can only force a recompute or
+// a miss — never a false "unchanged" verdict. Writes stay fail-fast: storing
+// onto a frozen/unwritable node throws TypeError rather than pretending the
+// cache was stored.
+
+const UNREADABLE = Symbol('computed-cache:unreadable-value');
+// Depth cap for ancestor freshness walks (see ensureAncestorsFresh): past
+// this many ancestors we stop resolving and rely on the caller's own
+// freshness check; bounded termination beats an unbounded stack walk.
+const MAX_ANCESTOR_DEPTH = 512;
+const MAX_VALUE_COMPARE_DEPTH = 32;
+
+function safeGet(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return UNREADABLE;
+  }
+}
+
+function safeOwnKeys(obj) {
+  try {
+    return Object.keys(obj);
+  } catch {
+    return null;
+  }
+}
+
+function safeHasOwn(obj, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return null;
+  }
+}
+
+function safeIsArray(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function safeString(value) {
+  try {
+    return String(value);
+  } catch {
+    return '';
+  }
+}
+
+function safeOptions(options) {
+  return options && typeof options === 'object' ? options : {};
+}
+
+function parentOf(node) {
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return null;
+  const fromElement = safeGet(node, 'parentElement');
+  if (fromElement && fromElement !== UNREADABLE) return fromElement;
+  const fromNode = safeGet(node, 'parentNode');
+  return fromNode && fromNode !== UNREADABLE ? fromNode : null;
+}
+
+// Normalizes an inherited-props bag (Set / array / iterable / single name) to
+// a snapshot array. Returns null when the bag cannot be enumerated; callers
+// treat that as "changed" (inheritedComputedEqual) or fall back to the
+// default set (resolveAndStore), never as "unchanged".
+function normalizeInheritedProps(value) {
+  if (value === null || value === undefined) return DEFAULT_INHERITED_PROPS;
+  if (typeof value === 'string') return [value];
+  try {
+    if (value instanceof Set || safeIsArray(value)) return Array.from(value);
+  } catch {
+    return null;
+  }
+  try {
+    const iteratorFn = safeGet(value, Symbol.iterator);
+    if (typeof iteratorFn === 'function') return Array.from(value);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function inheritedSetHas(setLike, key) {
+  if (!setLike || setLike === UNREADABLE) return false;
+  try {
+    if (typeof setLike.has === 'function') return !!setLike.has(key);
+    if (safeIsArray(setLike)) return setLike.includes(key);
+    if (typeof setLike === 'object') return Object.prototype.hasOwnProperty.call(setLike, key);
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+// inheritRev is an int32 revision counter: bump within range, wrap to 0 at
+// the ceiling (stamp mismatch then forces descendants to recompute once),
+// and sanitize NaN/Infinity/non-numeric revisions to a defined base.
+function nextInheritRev(current) {
+  const base = typeof current === 'number' && Number.isFinite(current) ? current : 0;
+  const stepped = base + 1;
+  if (stepped > 2147483647 || stepped < -2147483648) return 0;
+  return stepped | 0;
+}
+
+// Shallow-copies enumerable own string keys through safeGet, skipping values
+// whose accessor throws. Used where Object.assign would propagate a hostile
+// getter from a caller-supplied options/spec bag.
+function shallowCopyOptions(source) {
+  const out = {};
+  const keys = safeOwnKeys(source);
+  if (keys === null) return out;
+  for (const k of keys) {
+    const v = safeGet(source, k);
+    if (v !== UNREADABLE) out[k] = v;
+  }
+  return out;
 }
 
 function defaultParentVarsRef(node) {
   if (!node) return undefined;
-  const parent = node.parentElement || node.parentNode || null;
+  const parent = parentOf(node);
   if (!parent) return undefined;
-  const vars = parent._computed && parent._computed._vars ? parent._computed._vars : parent._vars;
-  return vars !== undefined ? vars : null;
+  const computed = safeGet(parent, '_computed');
+  let vars = computed && computed !== UNREADABLE ? safeGet(computed, '_vars') : undefined;
+  if (!vars || vars === UNREADABLE) vars = safeGet(parent, '_vars');
+  return vars === UNREADABLE || vars === undefined ? null : vars;
+}
+
+// Reads one meta dimension from an options bag. A throwing accessor or a
+// throwing callback degrades the dimension to undefined (skipped), matching
+// the long-standing "expected === undefined means no constraint" rule.
+function optionMetaValue(options, key, node) {
+  const raw = safeGet(options, key);
+  if (raw === UNREADABLE) return undefined;
+  if (typeof raw === 'function') {
+    try {
+      const value = raw(node);
+      return value === UNREADABLE ? undefined : value;
+    } catch {
+      return undefined;
+    }
+  }
+  return raw;
 }
 
 function expectedMetaFor(node, options = {}) {
-  const ctxSig = typeof options.contextSignature === 'function'
-    ? options.contextSignature(node)
-    : options.contextSignature;
-  const ruleRev = firstDefined(
-    typeof options.ruleRev === 'function' ? options.ruleRev(node) : options.ruleRev,
-    typeof options.rulesRev === 'function' ? options.rulesRev(node) : options.rulesRev,
-    options.activeRulesVersion,
-  );
-  const mediaEpoch = typeof options.mediaEpoch === 'function' ? options.mediaEpoch(node) : options.mediaEpoch;
-  const containerEpoch = typeof options.containerEpoch === 'function' ? options.containerEpoch(node) : options.containerEpoch;
+  const opts = safeOptions(options);
+  const ctxSig = optionMetaValue(opts, 'contextSignature', node);
+  let ruleRev = optionMetaValue(opts, 'ruleRev', node);
+  if (ruleRev === undefined) ruleRev = optionMetaValue(opts, 'rulesRev', node);
+  if (ruleRev === undefined) {
+    const activeRulesVersion = safeGet(opts, 'activeRulesVersion');
+    ruleRev = activeRulesVersion === UNREADABLE ? undefined : activeRulesVersion;
+  }
+  const mediaEpoch = optionMetaValue(opts, 'mediaEpoch', node);
+  const containerEpoch = optionMetaValue(opts, 'containerEpoch', node);
   // parentVarsRef (passed at get time) and inheritedVarsRef (passed at attach time) are
   // two names for ONE dimension. If neither is supplied, derive it from the parent node's
   // current `_vars` so attach/get never diverge by parameter name.
-  let parentVarsRef = firstDefined(
-    typeof options.parentVarsRef === 'function' ? options.parentVarsRef(node) : options.parentVarsRef,
-    typeof options.inheritedVarsRef === 'function' ? options.inheritedVarsRef(node) : options.inheritedVarsRef,
-  );
+  let parentVarsRef = optionMetaValue(opts, 'parentVarsRef', node);
+  if (parentVarsRef === undefined) parentVarsRef = optionMetaValue(opts, 'inheritedVarsRef', node);
   if (parentVarsRef === undefined) parentVarsRef = defaultParentVarsRef(node);
   return {
     contextSignature: ctxSig,
@@ -99,15 +237,26 @@ function expectedMetaFor(node, options = {}) {
 function stampOf(node, key, options) {
   if (!node) return undefined;
   const field = STAMP_FIELDS[key] || key;
-  if (node[field] !== undefined) return node[field];
-  if (node._computedMeta && typeof node._computedMeta === 'object' && node._computedMeta[key] !== undefined) {
-    return node._computedMeta[key];
+  const direct = safeGet(node, field);
+  if (direct === UNREADABLE) return UNREADABLE;
+  if (direct !== undefined) return direct;
+  const meta = safeGet(node, '_computedMeta');
+  if (meta && (typeof meta === 'object' || typeof meta === 'function')) {
+    const fromMeta = safeGet(meta, key);
+    if (fromMeta === UNREADABLE) return UNREADABLE;
+    if (fromMeta !== undefined) return fromMeta;
   }
   if (key === 'parentVarsRef') {
-    if (node._computedInheritVarsRef !== undefined) return node._computedInheritVarsRef;
+    const legacy = safeGet(node, '_computedInheritVarsRef');
+    if (legacy === UNREADABLE) return UNREADABLE;
+    if (legacy !== undefined) return legacy;
     // Legacy caches without a stored _computedParentVarsRef fall back to the parent
     // ref recorded at resolve time (tracked via WeakMap) or current parent _vars.
-    if (lastResolvedParentVars.has(node)) return lastResolvedParentVars.get(node);
+    try {
+      if (lastResolvedParentVars.has(node)) return lastResolvedParentVars.get(node);
+    } catch {
+      // Primitive key: WeakMap throws; fall through to the default derivation.
+    }
     return defaultParentVarsRef(node);
   }
   return undefined;
@@ -121,14 +270,27 @@ function writeStamp(node, key, value) {
 }
 
 export function checkComputedFreshness(target, options = {}) {
-  if (!target || typeof target !== 'object') {
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) {
     return { fresh: false, stale: true, reasons: ['no-target'], mismatches: ['target'] };
   }
-  if (target._computed === null || target._computed === undefined) {
-    return { fresh: false, stale: true, reasons: ['missing-computed'], mismatches: [] };
+  const computed = safeGet(target, '_computed');
+  if (computed === UNREADABLE || computed === null || computed === undefined) {
+    return {
+      fresh: false,
+      stale: true,
+      reasons: [computed === UNREADABLE ? 'unreadable-target' : 'missing-computed'],
+      mismatches: [],
+    };
   }
-  if (target._selfStyleInvalid === true || target._computedInvalid === true) {
-    return { fresh: false, stale: true, reasons: ['self-invalid'], mismatches: [] };
+  const selfInvalid = safeGet(target, '_selfStyleInvalid');
+  const computedInvalid = safeGet(target, '_computedInvalid');
+  if (selfInvalid === UNREADABLE || computedInvalid === UNREADABLE || selfInvalid === true || computedInvalid === true) {
+    return {
+      fresh: false,
+      stale: true,
+      reasons: [selfInvalid === UNREADABLE || computedInvalid === UNREADABLE ? 'unreadable-target' : 'self-invalid'],
+      mismatches: [],
+    };
   }
 
   const expected = expectedMetaFor(target, options);
@@ -144,11 +306,16 @@ export function checkComputedFreshness(target, options = {}) {
     }
   }
 
-  const parent = target.parentElement || target.parentNode || null;
-  if (parent && typeof parent.inheritRev === 'number' && target._computedInheritRev !== undefined) {
-    if (target._computedInheritRev !== parent.inheritRev) {
-      reasons.push('parent-inheritRev');
-      mismatches.push('inheritRev');
+  const parent = parentOf(target);
+  if (parent) {
+    const parentRev = safeGet(parent, 'inheritRev');
+    const recordedRev = safeGet(target, '_computedInheritRev');
+    const parentRevIsNumber = typeof parentRev === 'number';
+    if ((parentRevIsNumber || parentRev === UNREADABLE) && recordedRev !== undefined) {
+      if (recordedRev !== parentRev) {
+        reasons.push('parent-inheritRev');
+        mismatches.push('inheritRev');
+      }
     }
   }
 
@@ -164,26 +331,40 @@ function writeStampsFromOptions(node, options = {}) {
   for (const key of META_KEYS) {
     if (expected[key] !== undefined) {
       writeStamp(node, key, expected[key]);
-      if (key === 'parentVarsRef') lastResolvedParentVars.set(node, expected[key]);
+      if (key === 'parentVarsRef') {
+        try {
+          lastResolvedParentVars.set(node, expected[key]);
+        } catch {
+          // Non-object node key: the direct stamp above is still written.
+        }
+      }
     }
   }
-  if (options.inheritRev !== undefined) {
-    writeStamp(node, 'inheritRev', options.inheritRev);
+  const explicitRev = safeGet(safeOptions(options), 'inheritRev');
+  if (explicitRev !== undefined && explicitRev !== UNREADABLE) {
+    writeStamp(node, 'inheritRev', explicitRev === null ? null : explicitRev);
   } else {
-    const parent = node.parentElement || node.parentNode || null;
-    if (parent && typeof parent.inheritRev === 'number') {
-      writeStamp(node, 'inheritRev', parent.inheritRev);
+    const parent = parentOf(node);
+    if (parent) {
+      const parentRev = safeGet(parent, 'inheritRev');
+      if (typeof parentRev === 'number') writeStamp(node, 'inheritRev', parentRev);
     }
   }
 }
 
 export function attachComputedCache(node, options = {}) {
-  if (!node || typeof node !== 'object') {
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) {
     throw new TypeError('attachComputedCache: node must be an object');
   }
-  const computed = options.computed !== undefined
-    ? options.computed
-    : (node._computed !== undefined ? node._computed : null);
+  const opts = safeOptions(options);
+  const provided = safeGet(opts, 'computed');
+  let computed;
+  if (provided !== UNREADABLE && provided !== undefined) {
+    computed = provided;
+  } else {
+    const existing = safeGet(node, '_computed');
+    computed = existing === UNREADABLE || existing === undefined ? null : existing;
+  }
   node._computed = computed;
   node._computedStale = null;
   node._computedTouched = true;
@@ -192,87 +373,220 @@ export function attachComputedCache(node, options = {}) {
   node._computedInvalidReason = null;
   node._inheritDirtyCandidate = false;
 
-  writeStampsFromOptions(node, options);
+  writeStampsFromOptions(node, opts);
 
-  if (typeof node.inheritRev !== 'number') {
-    node.inheritRev = Number.isFinite(options.selfInheritRev) ? options.selfInheritRev : 0;
+  if (typeof safeGet(node, 'inheritRev') !== 'number') {
+    const selfRev = safeGet(opts, 'selfInheritRev');
+    node.inheritRev = typeof selfRev === 'number' && Number.isFinite(selfRev) ? selfRev | 0 : 0;
   }
 
-  if (options.freeze === true && computed && typeof computed === 'object' && !Object.isFrozen(computed)) {
-    Object.freeze(computed);
+  if (safeGet(opts, 'freeze') === true && computed && typeof computed === 'object') {
+    let frozen = true;
+    try {
+      frozen = Object.isFrozen(computed);
+    } catch {
+      frozen = true;
+    }
+    if (!frozen) {
+      try {
+        Object.freeze(computed);
+      } catch {
+        // Revoked proxy: nothing to freeze; the reference is still attached.
+      }
+    }
   }
   return computed;
 }
 
+// Compares an `important` bag by element membership. Only Set-like bags
+// (`has` function) compare by membership; arrays/objects/strings compare by
+// enumerated keys, exactly as before. A bag whose accessor throws (or whose
+// `has` throws) compares unequal to anything but an identical reference,
+// and a cyclic candidate cannot loop forever.
 function sameStringSet(a, b) {
   if (a === b) return true;
-  const sa = a && typeof a.has === 'function' ? a : new Set(a ? Object.keys(a) : []);
-  const sb = b && typeof b.has === 'function' ? b : new Set(b ? Object.keys(b) : []);
-  if (sa.size !== sb.size) return false;
-  for (const k of sa) if (!sb.has(k)) return false;
+  if (a === UNREADABLE || b === UNREADABLE) return false;
+  const hasA = a ? safeGet(a, 'has') : UNREADABLE;
+  const hasB = b ? safeGet(b, 'has') : UNREADABLE;
+  if (hasA !== UNREADABLE && typeof hasA === 'function') {
+    if (hasB === UNREADABLE || typeof hasB !== 'function') return false;
+    let sizeA;
+    try {
+      sizeA = a.size;
+    } catch {
+      return false;
+    }
+    let sizeB;
+    try {
+      sizeB = b.size;
+    } catch {
+      return false;
+    }
+    if (sizeA !== sizeB) return false;
+    try {
+      for (const k of a) {
+        if (!b.has(k)) return false;
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+  const keysA = a ? safeOwnKeys(a) : [];
+  const keysB = b ? safeOwnKeys(b) : [];
+  if (keysA === null || keysB === null) return false;
+  if (keysA.length !== keysB.length) return false;
+  const setB = new Set(keysB);
+  for (const k of keysA) if (!setB.has(k)) return false;
   return true;
 }
 
 function shallowValueEqual(a, b) {
   if (Object.is(a, b)) return true;
-  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  const ka = Object.keys(a);
-  const kb = Object.keys(b);
+  if (!a || !b || a === UNREADABLE || b === UNREADABLE || typeof a !== 'object' || typeof b !== 'object') return false;
+  const ka = safeOwnKeys(a);
+  const kb = safeOwnKeys(b);
+  if (ka === null || kb === null) return false;
   if (ka.length !== kb.length) return false;
   for (const k of ka) {
-    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+    const hasB = safeHasOwn(b, k);
+    if (hasB === null || !hasB) return false;
+    const va = safeGet(a, k);
+    const vb = safeGet(b, k);
+    if (va === UNREADABLE || vb === UNREADABLE || !Object.is(va, vb)) return false;
   }
   return true;
 }
 
-function valueEquals(a, b) {
+function valueEquals(a, b, depth = 0, seen = null) {
   if (Object.is(a, b)) return true;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) if (!valueEquals(a[i], b[i])) return false;
-    return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (depth > MAX_VALUE_COMPARE_DEPTH) return false;
+  if (safeIsArray(a) && safeIsArray(b)) {
+    // A revoked or accessor-promoted array exposes no trustworthy length.
+    if (safeGet(a, 'length') !== safeGet(b, 'length')) return false;
+    const la = safeGet(a, 'length');
+    const lb = safeGet(b, 'length');
+    if (typeof la !== 'number' || la < 0 || !Number.isFinite(la)) return false;
+    const pairings = seen || new WeakMap();
+    let partners = pairings.get(a);
+    if (partners && partners.has(b)) return true;
+    if (!partners) {
+      partners = new WeakSet();
+      pairings.set(a, partners);
+    }
+    partners.add(b);
+    const result = (function compareElements() {
+      let lenA;
+      try {
+        lenA = a.length;
+      } catch {
+        return false;
+      }
+      let lenB;
+      try {
+        lenB = b.length;
+      } catch {
+        return false;
+      }
+      if (lenA !== lenB) return false;
+      for (let i = 0; i < lenA; i += 1) {
+        let ea;
+        try {
+          ea = a[i];
+        } catch {
+          return false;
+        }
+        let eb;
+        try {
+          eb = b[i];
+        } catch {
+          return false;
+        }
+        if (!valueEquals(ea, eb, depth + 1, pairings)) return false;
+      }
+      return true;
+    })();
+    if (!result) partners.delete(b);
+    return result;
   }
-  if (a && b && typeof a === 'object' && typeof b === 'object') return shallowValueEqual(a, b);
-  return false;
+  return shallowValueEqual(a, b);
 }
 
 export function sameComputedValues(a, b) {
   if (a === b) return true;
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
-  const ka = Object.keys(a);
-  const kb = Object.keys(b);
+  const ka = safeOwnKeys(a);
+  const kb = safeOwnKeys(b);
+  if (ka === null || kb === null) return false;
   if (ka.length !== kb.length) return false;
+  const vb = safeOwnKeys(b);
+  if (vb === null) return false;
+  const bKeys = new Set(vb);
   for (const k of ka) {
-    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
-    if (!valueEquals(a[k], b[k])) return false;
+    if (!bKeys.has(k)) return false;
+    const va = safeGet(a, k);
+    const other = safeGet(b, k);
+    if (va === UNREADABLE || other === UNREADABLE) return false;
+    if (!valueEquals(va, other)) return false;
   }
-  if (!sameStringSet(a.important, b.important)) return false;
-  if (!!a._vars !== !!b._vars) return false;
-  if (a._vars && b._vars && !shallowValueEqual(a._vars, b._vars)) return false;
-  if (a._inheritsColor !== b._inheritsColor) return false;
-  if ((a._currentColorRaw || null) !== (b._currentColorRaw || null)) {
-    if (!shallowValueEqual(a._currentColorRaw, b._currentColorRaw)) return false;
-  }
+  const importantA = safeGet(a, 'important');
+  const importantB = safeGet(b, 'important');
+  if (importantA === UNREADABLE || importantB === UNREADABLE) return false;
+  if (!sameStringSet(importantA, importantB)) return false;
+  const varsA = safeGet(a, '_vars');
+  const varsB = safeGet(b, '_vars');
+  if (varsA === UNREADABLE || varsB === UNREADABLE) return false;
+  if (!!varsA !== !!varsB) return false;
+  if (varsA && varsB && !shallowValueEqual(varsA, varsB)) return false;
+  const inheritsA = safeGet(a, '_inheritsColor');
+  const inheritsB = safeGet(b, '_inheritsColor');
+  if (inheritsA === UNREADABLE || inheritsB === UNREADABLE) return false;
+  if (inheritsA !== inheritsB) return false;
+  const rawA = safeGet(a, '_currentColorRaw');
+  const rawB = safeGet(b, '_currentColorRaw');
+  if (rawA === UNREADABLE || rawB === UNREADABLE) return false;
+  if ((rawA || null) !== (rawB || null) && !shallowValueEqual(rawA, rawB)) return false;
   return true;
 }
 
 export function inheritedComputedEqual(a, b, inheritedProps = DEFAULT_INHERITED_PROPS) {
+  if (Object.is(a, b)) return true;
   if (a === b) return true;
   if (!a || !b) return false;
-  for (const key of inheritedProps) {
-    if (a[key] !== b[key]) return false;
+  const props = normalizeInheritedProps(inheritedProps);
+  if (props === null) return false;
+  for (const key of props) {
+    const va = safeGet(a, key);
+    const vb = safeGet(b, key);
+    if (va === UNREADABLE || vb === UNREADABLE) return false;
+    if (!Object.is(va, vb)) return false;
   }
-  if (!!a._vars !== !!b._vars) return false;
-  if (a._vars && b._vars && !shallowValueEqual(a._vars, b._vars)) return false;
-  if ((a._inheritsColor !== undefined || b._inheritsColor !== undefined) && a._inheritsColor !== b._inheritsColor) return false;
-  if ((a._currentColorRaw || null) !== (b._currentColorRaw || null) && !shallowValueEqual(a._currentColorRaw, b._currentColorRaw)) return false;
+  const varsA = safeGet(a, '_vars');
+  const varsB = safeGet(b, '_vars');
+  if (varsA === UNREADABLE || varsB === UNREADABLE) return false;
+  if (!!varsA !== !!varsB) return false;
+  if (varsA && varsB && !shallowValueEqual(varsA, varsB)) return false;
+  const inheritsA = safeGet(a, '_inheritsColor');
+  const inheritsB = safeGet(b, '_inheritsColor');
+  if (inheritsA === UNREADABLE || inheritsB === UNREADABLE) return false;
+  if ((inheritsA !== undefined || inheritsB !== undefined) && inheritsA !== inheritsB) return false;
+  const rawA = safeGet(a, '_currentColorRaw');
+  const rawB = safeGet(b, '_currentColorRaw');
+  if (rawA === UNREADABLE || rawB === UNREADABLE) return false;
+  if ((rawA || null) !== (rawB || null) && !shallowValueEqual(rawA, rawB)) return false;
   return true;
 }
 
 const READONLY_PROXY_CACHE = new WeakMap();
 
 function readonlyViewOf(computed) {
-  let wrapped = READONLY_PROXY_CACHE.get(computed);
+  let wrapped;
+  try {
+    wrapped = READONLY_PROXY_CACHE.get(computed);
+  } catch {
+    wrapped = undefined;
+  }
   if (!wrapped) {
     wrapped = new Proxy(computed, {
       set() { return false; },
@@ -280,45 +594,69 @@ function readonlyViewOf(computed) {
       defineProperty() { return false; },
       setPrototypeOf() { return false; },
     });
-    READONLY_PROXY_CACHE.set(computed, wrapped);
+    try {
+      READONLY_PROXY_CACHE.set(computed, wrapped);
+    } catch {
+      // Revoked target: serve an uncached view.
+    }
   }
   return wrapped;
 }
 
 function finalizeResult(node, options) {
-  const computed = node._computed;
-  if ((options.readonly || options.wrapReadonly || options.wrap) === true && computed && typeof computed === 'object' && !Object.isFrozen(computed)) {
-    return readonlyViewOf(computed);
+  const computed = safeGet(node, '_computed');
+  const opts = safeOptions(options);
+  const wantsReadonly = safeGet(opts, 'readonly') === true
+    || safeGet(opts, 'wrapReadonly') === true
+    || safeGet(opts, 'wrap') === true;
+  if (wantsReadonly && computed && typeof computed === 'object' && computed !== UNREADABLE) {
+    let frozen = false;
+    try {
+      frozen = Object.isFrozen(computed);
+    } catch {
+      return computed;
+    }
+    if (!frozen) return readonlyViewOf(computed);
   }
   return computed;
 }
 
 export function ensureAncestorsFresh(target, hostResolveComputedStyle, options = {}) {
-  if (options.ensureParentFresh === false) return;
+  const opts = safeOptions(options);
+  if (safeGet(opts, 'ensureParentFresh') === false) return;
+  if (!target || (typeof target !== 'object' && typeof target !== 'function')) return;
   const chain = [];
-  let p = target.parentElement || target.parentNode || null;
-  while (p) {
+  let p = parentOf(target);
+  const maxDepth = typeof safeGet(opts, 'maxAncestorDepth') === 'number' && Number.isFinite(safeGet(opts, 'maxAncestorDepth'))
+    ? Math.min(4096, Math.max(0, Math.floor(safeGet(opts, 'maxAncestorDepth'))))
+    : MAX_ANCESTOR_DEPTH;
+  const seenAncestors = new Set();
+  while (p && (typeof p === 'object' || typeof p === 'function') && chain.length < maxDepth && !seenAncestors.has(p)) {
+    seenAncestors.add(p);
     chain.push(p);
-    p = p.parentElement || p.parentNode || null;
+    p = parentOf(p);
   }
+  const ensureUntouched = safeGet(opts, 'ensureUntouchedAncestors') === true;
   for (let i = chain.length - 1; i >= 0; i -= 1) {
     const ancestor = chain[i];
     // Skip ancestors that have no cached `_computed` and were never touched by the bridge
     // (their host resolution may not use this hook at all). If `ensureUntouchedAncestors`
     // is explicitly true, also materialize untouched ancestors.
-    const untouchedUncached = ancestor._computed == null && !ancestor._computedTouched
-      && ancestor._selfStyleInvalid !== true && ancestor._computedInvalid !== true
-      && typeof ancestor.inheritRev !== 'number';
-    if (untouchedUncached && options.ensureUntouchedAncestors !== true) continue;
+    const comp = safeGet(ancestor, '_computed');
+    const rev = safeGet(ancestor, 'inheritRev');
+    const untouchedUncached = (comp === null || comp === undefined)
+      && !safeGet(ancestor, '_computedTouched')
+      && safeGet(ancestor, '_selfStyleInvalid') !== true
+      && safeGet(ancestor, '_computedInvalid') !== true
+      && typeof rev !== 'number';
+    if (untouchedUncached && !ensureUntouched) continue;
     // Let expectedMetaFor derive the ancestor's own parentVarsRef from ITS parent
     // (never carry child's parentVarsRef — which refers to this ancestor's _vars!).
-    const ancestorOptions = Object.assign({}, options, {
-      parentVarsRef: undefined,
-      inheritedVarsRef: undefined,
-      pseudoElement: undefined,
-    });
-    const checkOpts = ancestorOptions;
-    if (isComputedCacheStale(ancestor, checkOpts)) {
+    const ancestorOptions = shallowCopyOptions(opts);
+    ancestorOptions.parentVarsRef = undefined;
+    ancestorOptions.inheritedVarsRef = undefined;
+    ancestorOptions.pseudoElement = undefined;
+    if (isComputedCacheStale(ancestor, ancestorOptions)) {
       // Recurse via ensureAncestorsFresh already ordered root->leaf: parent at chain[i-1] is now fresh.
       resolveAndStore(ancestor, hostResolveComputedStyle, ancestorOptions);
     }
@@ -326,28 +664,65 @@ export function ensureAncestorsFresh(target, hostResolveComputedStyle, options =
 }
 
 function resolveAndStore(target, hostResolveComputedStyle, options) {
-  const prev = target._computed || null;
-  const parent = target.parentElement || target.parentNode || null;
-  const prevParentInheritRev = parent && typeof parent.inheritRev === 'number' ? parent.inheritRev : undefined;
+  const opts = safeOptions(options);
+  const rawPrev = safeGet(target, '_computed');
+  const prev = rawPrev === UNREADABLE || rawPrev === undefined ? null : rawPrev;
+  const parent = parentOf(target);
+  const parentRevBefore = parent ? safeGet(parent, 'inheritRev') : undefined;
+  const prevParentInheritRev = typeof parentRevBefore === 'number' ? parentRevBefore : undefined;
 
-  const next = hostResolveComputedStyle(target, options);
+  const next = hostResolveComputedStyle(target, opts);
   if (next === undefined) {
     throw new Error('getComputedStyleBridged: hostResolveComputedStyle returned undefined');
   }
+  if (next === null || (typeof next !== 'object' && typeof next !== 'function')) {
+    throw new TypeError('getComputedStyleBridged: hostResolveComputedStyle must return a computed-style object');
+  }
 
-  const inheritedProps = options.inheritedProps || DEFAULT_INHERITED_PROPS;
+  const rawInheritedProps = safeGet(opts, 'inheritedProps');
+  const inheritedProps = rawInheritedProps === UNREADABLE
+    ? DEFAULT_INHERITED_PROPS
+    : (normalizeInheritedProps(rawInheritedProps) || DEFAULT_INHERITED_PROPS);
+
+  const sameComputedHook = safeGet(opts, 'sameComputed');
+  const sameInheritedHook = safeGet(opts, 'sameInherited');
   let chosen = next;
-  if (prev && next && prev !== next) {
-    const equal = options.sameComputed ? options.sameComputed(prev, next) : sameComputedValues(prev, next);
+  if (prev && prev !== next) {
+    let equal = false;
+    if (typeof sameComputedHook === 'function') {
+      try {
+        equal = !!sameComputedHook(prev, next);
+      } catch {
+        equal = false;
+      }
+    } else if (sameComputedHook !== UNREADABLE && sameComputedHook !== undefined) {
+      // A non-function override is a programmer error, not a silent recompute.
+      throw new TypeError('getComputedStyleBridged: options.sameComputed must be a function');
+    } else {
+      equal = sameComputedValues(prev, next);
+    }
     if (equal) chosen = prev;
   }
 
-  if (typeof target.inheritRev !== 'number') {
-    target.inheritRev = Number.isFinite(options.initialInheritRev) ? options.initialInheritRev : 0;
+  const currentRev = safeGet(target, 'inheritRev');
+  if (typeof currentRev !== 'number') {
+    const initial = safeGet(opts, 'initialInheritRev');
+    target.inheritRev = typeof initial === 'number' && Number.isFinite(initial) ? initial | 0 : 0;
   } else if (prev) {
-    const inheritedChanged = !(options.sameInherited ? options.sameInherited(prev, chosen) : inheritedComputedEqual(prev, chosen, inheritedProps));
+    let inheritedChanged;
+    if (typeof sameInheritedHook === 'function') {
+      try {
+        inheritedChanged = !sameInheritedHook(prev, chosen);
+      } catch {
+        inheritedChanged = true;
+      }
+    } else if (sameInheritedHook !== UNREADABLE && sameInheritedHook !== undefined) {
+      throw new TypeError('getComputedStyleBridged: options.sameInherited must be a function');
+    } else {
+      inheritedChanged = !inheritedComputedEqual(prev, chosen, inheritedProps);
+    }
     if (inheritedChanged) {
-      target.inheritRev = (target.inheritRev + 1) | 0;
+      target.inheritRev = nextInheritRev(currentRev);
     }
   }
 
@@ -358,13 +733,11 @@ function resolveAndStore(target, hostResolveComputedStyle, options) {
   target._computedInvalid = false;
   target._computedInvalidReason = null;
   target._inheritDirtyCandidate = false;
-  writeStampsFromOptions(target, options);
-  if (prevParentInheritRev !== undefined) {
-    target._computedInheritRev = prevParentInheritRev;
-  } else {
-    target._computedInheritRev = target.inheritRev;
-  }
-  return target._computed;
+  writeStampsFromOptions(target, opts);
+  target._computedInheritRev = prevParentInheritRev !== undefined
+    ? prevParentInheritRev
+    : safeGet(target, 'inheritRev');
+  return safeGet(target, '_computed');
 }
 
 export function getComputedStyleBridged(target, hostResolveComputedStyle, options = {}) {
@@ -376,11 +749,19 @@ export function getComputedStyleBridged(target, hostResolveComputedStyle, option
   if (typeof hostResolveComputedStyle !== 'function') {
     throw new TypeError('getComputedStyleBridged: hostResolveComputedStyle must be a function');
   }
+  const opts = safeOptions(options);
+  // A throwing pseudoElement accessor degrades to "no pseudo-element" (the
+  // normal element path), never a leaked accessor exception. The normal path
+  // includes ensuring ancestors are fresh, so freshness must be decided
+  // independently of pseudoElement readability: coupling them would serve a
+  // stale child whose own stamps still match while its parent is dirty.
+  const pseudoElement = safeGet(opts, 'pseudoElement');
+  const ensureFresh = safeGet(opts, 'ensureParentFresh') !== false;
 
   // Pseudo-elements (::before/::after/::first-line) do not live in `_computed` on tree.js
   // (shim.js:503-517 handles them separately); pass straight through to the host.
-  if (options.pseudoElement) {
-    return hostResolveComputedStyle(target, options);
+  if (pseudoElement && pseudoElement !== UNREADABLE) {
+    return hostResolveComputedStyle(target, opts);
   }
 
   // Crucial: ensure ancestors are fresh BEFORE checking the child's freshness.
@@ -389,52 +770,74 @@ export function getComputedStyleBridged(target, hostResolveComputedStyle, option
   // only THEN can the child's `_computedInheritRev` / parentVarsRef comparison tell
   // whether the child is still clean. Without this, a dirty-but-not-yet-resolved
   // parent returns stale inherited styles to children (review P1-1).
-  const hasParent = !!(target.parentElement || target.parentNode);
-  if (hasParent && options.ensureParentFresh !== false) {
-    ensureAncestorsFresh(target, hostResolveComputedStyle, options);
+  const hasParent = !!parentOf(target);
+  if (hasParent && ensureFresh) {
+    ensureAncestorsFresh(target, hostResolveComputedStyle, opts);
   }
 
-  const freshness = checkComputedFreshness(target, options);
+  const freshness = checkComputedFreshness(target, opts);
   if (freshness.fresh) {
-    return finalizeResult(target, options);
+    return finalizeResult(target, opts);
   }
 
-  if (!hasParent && options.ensureParentFresh !== false) {
-    ensureAncestorsFresh(target, hostResolveComputedStyle, options);
+  if (!hasParent && ensureFresh) {
+    ensureAncestorsFresh(target, hostResolveComputedStyle, opts);
   }
 
-  resolveAndStore(target, hostResolveComputedStyle, options);
-  return finalizeResult(target, options);
+  resolveAndStore(target, hostResolveComputedStyle, opts);
+  return finalizeResult(target, opts);
 }
 
 export function invalidateComputedSelf(node, detail = {}) {
-  if (!node || typeof node !== 'object') return false;
-  if (node._computed === null && !node._computedTouched) {
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return false;
+  // Function-typed detail fields are not hostile accessors (accessors throw;
+  // they do not return functions), so they follow normal JS semantics here:
+  // truthy flags mark the node, and a non-string reason coerces to 'self' at
+  // :800. Bail-out on function values would silently lose the invalidation.
+  const bag = safeOptions(detail);
+  const computed = safeGet(node, '_computed');
+  if (computed === null && !safeGet(node, '_computedTouched')) {
     // Never materialized: nothing cached to invalidate.
-    if (detail.forceFlag) node._selfStyleInvalid = true;
+    if (safeGet(bag, 'forceFlag')) node._selfStyleInvalid = true;
     return false;
   }
   node._selfStyleInvalid = true;
   node._computedInvalid = true;
-  node._computedInvalidReason = detail.reason || 'self';
-  if (detail.affectsInherited || detail.hasVar) {
+  const reason = safeGet(bag, 'reason');
+  node._computedInvalidReason = typeof reason === 'string' && reason !== '' ? reason : 'self';
+  if (safeGet(bag, 'affectsInherited') || safeGet(bag, 'hasVar')) {
     node._inheritDirtyCandidate = true;
   }
   return true;
 }
 
 function nodeReferencesVar(node, varNames) {
-  if (!varNames || varNames.length === 0) return true;
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return false;
+  if (!varNames || (safeIsArray(varNames) && varNames.length === 0)) return true;
+  const names = safeIsArray(varNames) ? varNames : Array.from(varNames || []);
+  if (names.length === 0) return true;
+  const needles = names.map((name) => 'var(' + safeString(name));
+  const needlesSpaced = names.map((name) => 'var( ' + safeString(name));
   const bags = [];
-  if (node.style && node.style._values) bags.push(node.style._values);
-  if (node._computed) bags.push(node._computed);
-  if (node.attrs && typeof node.attrs.style === 'string') bags.push({ style: node.attrs.style });
+  const style = safeGet(node, 'style');
+  if (style && style !== UNREADABLE) {
+    const values = safeGet(style, '_values');
+    if (values && values !== UNREADABLE && (typeof values === 'object' || typeof values === 'function')) bags.push(values);
+  }
+  const computed = safeGet(node, '_computed');
+  if (computed && computed !== UNREADABLE && (typeof computed === 'object' || typeof computed === 'function')) bags.push(computed);
+  const attrs = safeGet(node, 'attrs');
+  if (attrs && attrs !== UNREADABLE) {
+    const inline = safeGet(attrs, 'style');
+    if (typeof inline === 'string') bags.push({ style: inline });
+  }
   if (bags.length === 0) return false;
-  const needles = varNames.map((name) => 'var(' + String(name));
-  const needlesSpaced = varNames.map((name) => 'var( ' + String(name));
   for (const bag of bags) {
-    for (const key of Object.keys(bag)) {
-      const v = bag[key];
+    const keys = safeOwnKeys(bag);
+    if (keys === null) return true;
+    for (const key of keys) {
+      const v = safeGet(bag, key);
+      if (v === UNREADABLE) return true;
       if (typeof v !== 'string' || v.indexOf('var(') === -1) continue;
       for (let i = 0; i < needles.length; i += 1) {
         if (v.indexOf(needles[i]) !== -1 || v.indexOf(needlesSpaced[i]) !== -1) return true;
@@ -446,11 +849,18 @@ function nodeReferencesVar(node, varNames) {
 
 function matchesSelectorBridged(node, selector, options) {
   if (!selector) return true;
-  if (typeof options.matches === 'function') {
-    try { return !!options.matches(node, selector); } catch { return true; }
+  const opts = options && typeof options === 'object' ? options : {};
+  const hook = safeGet(opts, 'matches');
+  if (typeof hook === 'function') {
+    try { return !!hook(node, selector); } catch { return true; }
   }
-  if (node && typeof node.matches === 'function') {
-    try { return !!node.matches(selector); } catch { return true; }
+  const method = node && (typeof node === 'object' || typeof node === 'function') ? safeGet(node, 'matches') : null;
+  if (typeof method === 'function') {
+    try { return !!method.call(node, selector); } catch { return true; }
+  }
+  const hostMatches = safeGet(opts, 'matchesSelector');
+  if (typeof hostMatches === 'function') {
+    try { return !!hostMatches(node, selector); } catch { return true; }
   }
   return true;
 }
@@ -458,13 +868,32 @@ function matchesSelectorBridged(node, selector, options) {
 function normalizeScopedSpec(reason, changes) {
   let spec = {};
   let label = 'scoped';
+  let reasonIsObject = false;
   if (reason && typeof reason === 'object') {
-    spec = Object.assign({}, reason);
-    label = spec.reason || spec.kind || spec.type || 'scoped';
+    reasonIsObject = true;
+    spec = shallowCopyOptions(reason);
+    const rReason = safeGet(spec, 'reason');
+    const rKind = safeGet(spec, 'kind');
+    const rType = safeGet(spec, 'type');
+    if (typeof rReason === 'string' && rReason !== '') label = rReason;
+    else if (typeof rKind === 'string' && rKind !== '') label = rKind;
+    else if (typeof rType === 'string' && rType !== '') label = rType;
   } else {
     label = typeof reason === 'string' ? reason : 'scoped';
-    if (changes && typeof changes === 'object') spec = Object.assign({}, changes);
+    if (changes && typeof changes === 'object') spec = shallowCopyOptions(changes);
     else if (changes !== undefined && (label === 'context' || label === 'contextSignature')) spec.contextSignature = changes;
+  }
+  // A reason/kind/type field inside the changes bag is diagnostics only: the
+  // caller's explicit string argument already fixed the label (base behavior),
+  // so it must never re-scope an invalidation away from that argument. Only a
+  // default 'scoped' label may still adopt the bag's reason.
+  if (label === 'scoped') {
+    const bagLabel = safeGet(spec, 'reason');
+    const bagKind = safeGet(spec, 'kind');
+    const bagType = safeGet(spec, 'type');
+    if (typeof bagLabel === 'string' && bagLabel !== '') label = bagLabel;
+    else if (typeof bagKind === 'string' && bagKind !== '') label = bagKind;
+    else if (typeof bagType === 'string' && bagType !== '') label = bagType;
   }
 
   switch (label) {
@@ -504,16 +933,24 @@ function normalizeScopedSpec(reason, changes) {
 }
 
 export function invalidateComputedScoped(root, reason = 'scoped', changes = undefined) {
-  if (!root || typeof root !== 'object') {
-    return { visited: 0, invalidated: 0, pruned: 0, affected: [], prunedNodes: [], reason: String(reason || 'scoped') };
+  if (!root || (typeof root !== 'object' && typeof root !== 'function')) {
+    return { visited: 0, invalidated: 0, pruned: 0, affected: [], prunedNodes: [], reason: safeString(reason || 'scoped') };
   }
 
   const { spec, label } = normalizeScopedSpec(reason, changes);
-  const mismatchKeys = Array.isArray(spec.mismatchKeys)
-    ? spec.mismatchKeys
-    : META_KEYS.filter((k) => spec[k] !== undefined);
+  const mismatchKeys = safeIsArray(safeGet(spec, 'mismatchKeys'))
+    ? safeGet(spec, 'mismatchKeys').filter((k) => META_KEYS.includes(k))
+    : META_KEYS.filter((k) => safeGet(spec, k) !== undefined && safeGet(spec, k) !== UNREADABLE);
   const expectedMeta = expectedMetaFor(root, spec);
-  const explicitMismatch = mismatchKeys.length > 0 && mismatchKeys.some((k) => spec[k] !== undefined || expectedMeta[k] !== undefined);
+  const explicitMismatch = mismatchKeys.length > 0 && mismatchKeys.some(
+    (k) => safeGet(spec, k) !== undefined && safeGet(spec, k) !== UNREADABLE || expectedMeta[k] !== undefined,
+  );
+  const onlyMismatch = safeGet(spec, 'onlyMismatch') !== false;
+  const selfOnly = !!safeGet(spec, 'selfOnly');
+  const respectBoundary = safeGet(spec, 'respectBoundary') !== false;
+  const pruneUnrelatedVars = safeGet(spec, 'pruneUnrelatedVars') !== false;
+  const markUntouched = safeGet(spec, 'markUntouched') === true;
+  const stopAtRootBoundary = safeGet(spec, 'stopAtRootBoundary') === true;
 
   const affected = [];
   const prunedNodes = [];
@@ -522,13 +959,14 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
   let prunedCount = 0;
   let skippedClean = 0;
 
-  const boundaryFn = typeof spec.pruneWhen === 'function'
-    ? spec.pruneWhen
-    : (typeof spec.boundary === 'function' ? spec.boundary : (spec.boundary === true ? null : null));
-  const boundarySelector = typeof spec.boundary === 'string' ? spec.boundary : spec.boundarySelector;
+  const pruneWhen = safeGet(spec, 'pruneWhen');
+  const specBoundary = safeGet(spec, 'boundary');
+  const boundaryFn = typeof pruneWhen === 'function' ? pruneWhen : (typeof specBoundary === 'function' ? specBoundary : null);
+  const specBoundarySelector = safeGet(spec, 'boundarySelector');
+  const boundarySelector = typeof specBoundary === 'string' ? specBoundary : (typeof specBoundarySelector === 'string' ? specBoundarySelector : specBoundarySelector);
   const isBoundary = (node, isRoot) => {
-    if (isRoot && spec.stopAtRootBoundary !== true) return false;
-    if (spec.respectBoundary === false) return false;
+    if (isRoot && !stopAtRootBoundary) return false;
+    if (!respectBoundary) return false;
     if (boundaryFn) {
       try { return !!boundaryFn(node); } catch { return false; }
     }
@@ -538,25 +976,52 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
     return false;
   };
 
-  const nonInheritedOnly = spec.selfOnly || spec.affectsInherited === false || spec.inherited === false
-    || (typeof spec.property === 'string' && isNonInheritedProp(spec.property, spec));
+  const specProperty = safeGet(spec, 'property');
+  const nonInheritedOnly = selfOnly || safeGet(spec, 'affectsInherited') === false || safeGet(spec, 'inherited') === false
+    || (typeof specProperty === 'string' && specProperty !== '' && isNonInheritedProp(specProperty, spec));
 
   const varNames = [];
-  if (Array.isArray(spec.varNames)) varNames.push(...spec.varNames.map(String));
-  else if (spec.varNames instanceof Set) for (const v of spec.varNames) varNames.push(String(v));
-  if (typeof spec.variable === 'string') varNames.push(spec.variable);
-  if (typeof spec.varName === 'string') varNames.push(spec.varName);
-  if (typeof spec.property === 'string' && spec.property.startsWith('--')) varNames.push(spec.property);
+  const rawVarNames = safeGet(spec, 'varNames');
+  // A revoked-proxy varNames bag throws on ANY property read (including the
+  // Symbol.iterator probe below), so the whole collection stays inside one
+  // guard and degrades to spec.variable/varName instead of leaking.
+  const collectVarNames = () => {
+    try {
+      if (safeIsArray(rawVarNames)) {
+        for (const v of rawVarNames) varNames.push(safeString(v));
+      } else if (rawVarNames) {
+        const iteratorFn = safeGet(rawVarNames, Symbol.iterator);
+        if (typeof iteratorFn === 'function') {
+          for (const v of rawVarNames) varNames.push(safeString(v));
+        }
+      }
+    } catch {
+      // Non-enumerable var bag: degrade to spec.variable/varName below.
+    }
+  };
+  collectVarNames();
+  const specVariable = safeGet(spec, 'variable');
+  const specVarName = safeGet(spec, 'varName');
+  if (typeof specVariable === 'string') varNames.push(specVariable);
+  if (typeof specVarName === 'string') varNames.push(specVarName);
+  if (typeof specProperty === 'string' && specProperty.startsWith('--')) varNames.push(specProperty);
 
+  const dependsOnVarFn = safeGet(spec, 'dependsOnVar');
+  const predicateFn = safeGet(spec, 'predicate');
+  const selectorValue = safeGet(spec, 'selector');
   const shouldInvalidateNode = (node) => {
-    if (spec.selfOnly && node !== root) return false;
-    if (typeof spec.predicate === 'function') {
-      return !!spec.predicate(node);
+    if (selfOnly && node !== root) return false;
+    if (typeof predicateFn === 'function') {
+      try {
+        return !!predicateFn(node);
+      } catch {
+        return true;
+      }
     }
-    if (spec.selector) {
-      if (!matchesSelectorBridged(node, spec.selector, spec)) return false;
+    if (selectorValue) {
+      if (!matchesSelectorBridged(node, selectorValue, spec)) return false;
     }
-    if (mismatchKeys.length > 0 && spec.onlyMismatch !== false) {
+    if (mismatchKeys.length > 0 && onlyMismatch) {
       const expected = expectedMetaFor(node, spec);
       if (!explicitMismatch) {
         // Epoch-dimension invalidation without a specific target epoch value:
@@ -564,9 +1029,9 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
         let participates = false;
         for (const key of mismatchKeys) {
           const st = stampOf(node, key);
-          if (st !== undefined && st !== null) participates = true;
-          if (key === 'mediaEpoch' && node.mediaIndependent === true) participates = false;
-          if (key === 'containerEpoch' && node.containerIndependent === true) participates = false;
+          if (st !== undefined && st !== null && st !== UNREADABLE) participates = true;
+          if (key === 'mediaEpoch' && safeGet(node, 'mediaIndependent') === true) participates = false;
+          if (key === 'containerEpoch' && safeGet(node, 'containerIndependent') === true) participates = false;
         }
         if (!participates && node !== root) return false;
       } else {
@@ -579,10 +1044,15 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
       }
     }
     if (varNames.length > 0 && node !== root) {
-      if (typeof spec.dependsOnVar === 'function') {
+      if (typeof dependsOnVarFn === 'function') {
         let used = false;
         for (const vn of varNames) {
-          if (spec.dependsOnVar(node, vn)) { used = true; break; }
+          try {
+            if (dependsOnVarFn(node, vn)) { used = true; break; }
+          } catch {
+            used = true;
+            break;
+          }
         }
         if (!used) return false;
       } else if (!nodeReferencesVar(node, varNames)) {
@@ -593,19 +1063,85 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
   };
 
   const mark = (node) => {
-    if (node._computed !== null || node._computedTouched || spec.markUntouched === true) {
+    if (safeGet(node, '_computed') !== null
+      || !!safeGet(node, '_computedTouched')
+      || markUntouched) {
       node._selfStyleInvalid = true;
       node._computedInvalid = true;
       node._computedInvalidReason = label;
-      if (varNames.length > 0 || nonInheritedOnly === false) {
-        if (varNames.length > 0) node._inheritDirtyCandidate = true;
-      }
+      if (varNames.length > 0) node._inheritDirtyCandidate = true;
       invalidated += 1;
       affected.push(node);
     }
   };
 
   const stack = [root];
+  const queued = new Set([root]);
+  const childrenOf = (node) => {
+    const out = [];
+    const children = safeGet(node, '_children');
+    if (safeIsArray(children)) {
+      const snapshot = [];
+      try {
+        // Snapshot cap: hostile/degenerate child lists are truncated rather
+        // than materialized without bound; traversal then covers a prefix.
+        const count = Math.min(safeGet(children, 'length') || 0, 1000000);
+        for (let i = 0; i < count; i += 1) snapshot.push(safeGet(children, i));
+      } catch {
+        return out;
+      }
+      for (let i = snapshot.length - 1; i >= 0; i -= 1) {
+        const child = snapshot[i];
+        if (child && child !== UNREADABLE && safeGet(child, '_pseudo') !== true) out.push(child);
+      }
+      return out;
+    }
+    const legacy = safeGet(node, 'children');
+    if (legacy && (typeof legacy === 'object' || typeof legacy === 'function') && legacy !== UNREADABLE) {
+      if (safeIsArray(legacy)) {
+        const snapshot = [];
+        try {
+          const count = Math.min(safeGet(legacy, 'length') || 0, 1000000);
+          for (let i = 0; i < count; i += 1) snapshot.push(safeGet(legacy, i));
+        } catch {
+          return out;
+        }
+        for (let i = snapshot.length - 1; i >= 0; i -= 1) {
+          const child = snapshot[i];
+          if (child && child !== UNREADABLE) out.push(child);
+        }
+      } else {
+        try {
+          const countRaw = safeGet(legacy, 'length');
+          const count = typeof countRaw === 'number' && Number.isFinite(countRaw) ? Math.min(countRaw, 1000000) : 0;
+          const snapshot = [];
+          for (let i = 0; i < count; i += 1) snapshot.push(safeGet(legacy, i));
+          for (let i = snapshot.length - 1; i >= 0; i -= 1) {
+            const child = snapshot[i];
+            if (child && child !== UNREADABLE) out.push(child);
+          }
+        } catch {
+          // Non-indexable children bag: no descent.
+        }
+      }
+    }
+    return out;
+  };
+  const countBranches = (node, directChildren) => {
+    let count = 0;
+    const localSeen = new Set();
+    const localStack = directChildren.slice();
+    while (localStack.length > 0) {
+      const current = localStack.pop();
+      if (!current || localSeen.has(current)) continue;
+      localSeen.add(current);
+      count += 1;
+      for (const child of childrenOf(current)) {
+        if (!localSeen.has(child)) localStack.push(child);
+      }
+    }
+    return count;
+  };
   while (stack.length > 0) {
     const node = stack.pop();
     if (!node) continue;
@@ -614,35 +1150,34 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
     if (shouldInvalidateNode(node)) mark(node);
     else skippedClean += 1;
 
+    const directChildren = childrenOf(node);
+
     if (nonInheritedOnly) {
-      prunedCount += countChildBranches(node);
+      prunedCount += countBranches(node, directChildren);
       continue;
     }
 
     if (isBoundary(node, node === root)) {
-      prunedCount += countChildBranches(node);
+      prunedCount += countBranches(node, directChildren);
       prunedNodes.push(node);
       continue;
     }
 
     // Variable-scoped pruning: do not descend into a branch that cannot consume the var.
-    if (varNames.length > 0 && node !== root && spec.pruneUnrelatedVars !== false) {
-      const subtreeUsesVar = branchUsesVar(node, varNames, spec);
+    if (varNames.length > 0 && node !== root && pruneUnrelatedVars) {
+      const dependsFn = safeGet(spec, 'dependsOnVar');
+      const subtreeUsesVar = branchUsesVar(node, varNames, spec, dependsFn);
       if (!subtreeUsesVar) {
-        prunedCount += countChildBranches(node);
+        prunedCount += countBranches(node, directChildren);
         prunedNodes.push(node);
         continue;
       }
     }
 
-    const children = node._children;
-    if (Array.isArray(children)) {
-      for (let i = children.length - 1; i >= 0; i -= 1) {
-        if (children[i] && !children[i]._pseudo) stack.push(children[i]);
-      }
-    } else if (typeof node.children === 'object' && node.children !== null) {
-      const list = Array.isArray(node.children) ? node.children : null;
-      if (list) for (let i = list.length - 1; i >= 0; i -= 1) stack.push(list[i]);
+    for (const child of directChildren) {
+      if (queued.has(child)) continue;
+      queued.add(child);
+      stack.push(child);
     }
   }
 
@@ -658,30 +1193,76 @@ export function invalidateComputedScoped(root, reason = 'scoped', changes = unde
 }
 
 function isNonInheritedProp(prop, spec) {
+  if (typeof prop !== 'string' || prop === '') return false;
   if (prop.startsWith('--')) return false;
-  const kebab = prop.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
-  const camel = kebab.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-  const set = spec.inheritedProps || DEFAULT_INHERITED_PROPS;
-  return !set.has(camel) && !set.has(prop);
+  try {
+    const kebab = prop.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+    const camel = kebab.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    const rawSet = spec && typeof spec === 'object' ? safeGet(spec, 'inheritedProps') : undefined;
+    const set = normalizeInheritedProps(rawSet === UNREADABLE ? null : rawSet) || DEFAULT_INHERITED_PROPS;
+    return !inheritedSetHas(set, camel) && !inheritedSetHas(set, prop);
+  } catch {
+    return false;
+  }
 }
 
-function branchUsesVar(node, varNames, spec) {
+function branchUsesVar(node, varNames, spec, dependsOnVarFn = undefined) {
   if (nodeReferencesVar(node, varNames)) return true;
-  if (typeof spec.dependsOnVar === 'function' && spec.conservativeVarBranches !== false) return true;
-  if (node._children) {
-    for (const child of node._children) {
-      if (child && !child._pseudo && branchUsesVar(child, varNames, spec)) return true;
+  const dependsFn = dependsOnVarFn !== undefined ? dependsOnVarFn : safeGet(spec, 'dependsOnVar');
+  const conservative = !(spec && safeGet(spec, 'conservativeVarBranches') === false);
+  if (typeof dependsFn === 'function' && conservative) return true;
+  const seen = new Set();
+  const pending = [node];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || current === UNREADABLE || seen.has(current)) continue;
+    seen.add(current);
+    if (current !== node && nodeReferencesVar(current, varNames)) return true;
+    const children = safeGet(current, '_children');
+    if (safeIsArray(children)) {
+      const count = typeof safeGet(children, 'length') === 'number' ? safeGet(children, 'length') : 0;
+      for (let i = Math.min(count, 1000000) - 1; i >= 0; i -= 1) {
+        const child = safeGet(children, i);
+        if (child && child !== UNREADABLE && safeGet(child, '_pseudo') !== true) pending.push(child);
+      }
     }
   }
   return false;
 }
 
+function childrenListOf(node) {
+  const out = [];
+  if (!node) return out;
+  const children = safeGet(node, '_children');
+  if (safeIsArray(children)) {
+    const count = typeof safeGet(children, 'length') === 'number' ? safeGet(children, 'length') : 0;
+    for (let i = 0; i < Math.min(count, 1000000); i += 1) {
+      const child = safeGet(children, i);
+      if (child && child !== UNREADABLE && safeGet(child, '_pseudo') !== true) out.push(child);
+    }
+    return out;
+  }
+  const legacy = safeGet(node, 'children');
+  if (legacy && (typeof legacy === 'object' || typeof legacy === 'function') && safeIsArray(legacy)) {
+    const count = typeof safeGet(legacy, 'length') === 'number' ? safeGet(legacy, 'length') : 0;
+    for (let i = 0; i < Math.min(count, 1000000); i += 1) {
+      const child = safeGet(legacy, i);
+      if (child && child !== UNREADABLE) out.push(child);
+    }
+  }
+  return out;
+}
+
 function countChildBranches(node) {
   let count = 0;
-  if (node && Array.isArray(node._children)) {
-    for (const child of node._children) {
-      if (child && !child._pseudo) count += 1 + countChildBranches(child);
-    }
+  const seen = new Set();
+  const pending = childrenListOf(node);
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current || seen.has(current)) continue;
+    seen.add(current);
+    count += 1;
+    for (const child of childrenListOf(current)) pending.push(child);
   }
   return count;
 }

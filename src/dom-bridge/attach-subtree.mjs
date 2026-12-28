@@ -51,10 +51,16 @@ const VOID_TAGS = new Set([
 ]);
 
 export function setOwnerDocumentSafe(node, doc) {
-  if (!node) return;
-  node._ownerDocument = doc || null;
-  const proto = Object.getPrototypeOf(node);
-  const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'ownerDocument') : null;
+  if (!node || (typeof node !== 'object' && typeof node !== 'function')) return;
+  try { node._ownerDocument = doc || null; } catch { /* frozen/hostile node: never throw */ }
+  let proto;
+  let desc;
+  try {
+    proto = Object.getPrototypeOf(node);
+    desc = proto ? Object.getOwnPropertyDescriptor(proto, 'ownerDocument') : null;
+  } catch {
+    return;
+  }
   if (desc && desc.get && !desc.set) {
     // Prototype getter-only (real UINode tree.js:4053): never shadow with an own data
     // property — the getter reads _ownerDocument and walks parentElement on its own.
@@ -64,7 +70,7 @@ export function setOwnerDocumentSafe(node, doc) {
     try { node.ownerDocument = doc || null; } catch { /* ignore */ }
   } else if (!desc) {
     // Plain object without an ownerDocument getter: plain field is safe and expected.
-    node.ownerDocument = doc || null;
+    try { node.ownerDocument = doc || null; } catch { /* frozen/hostile node */ }
   }
 }
 
@@ -77,17 +83,39 @@ function hierarchyCycleError() {
 function assertNoHierarchyCycle(parent, child) {
   if (!parent || !child) return;
   let cur = parent;
+  // Unreadable/repeating parent links fail closed: a getter that throws or
+  // an ancestry that revisits a node cannot be proven acyclic, so refuse
+  // the insertion instead of silently linking a possible cycle. The
+  // 10000-step cap only bounds work on corrupt (already cyclic) chains —
+  // acyclic walks terminate at the root long before it.
+  const seen = new Set();
   let guard = 0;
-  while (cur && guard++ < 10000) {
+  while (cur) {
     if (cur === child) throw hierarchyCycleError();
-    cur = cur.parentElement || cur.parentNode || null;
+    if (seen.has(cur)) throw hierarchyCycleError();
+    seen.add(cur);
+    if (guard++ >= 10000) throw hierarchyCycleError();
+    let next;
+    try {
+      next = cur.parentElement || cur.parentNode || null;
+    } catch {
+      throw hierarchyCycleError();
+    }
+    cur = next;
   }
 }
 
 export function linkChildDirect(parent, child, index = -1) {
+  if (!parent || (typeof parent !== 'object' && typeof parent !== 'function')) {
+    throw new TypeError('linkChildDirect: parent node is required');
+  }
+  if (!child || (typeof child !== 'object' && typeof child !== 'function')) {
+    throw new TypeError('linkChildDirect: child node is required');
+  }
   assertNoHierarchyCycle(parent, child);
-  if (!parent._children) parent._children = [];
+  if (!Array.isArray(parent._children)) parent._children = [];
   const kids = parent._children;
+  const insertAt = typeof index === 'number' && Number.isFinite(index) ? Math.trunc(index) : -1;
 
   // Already linked under this exact parent: never duplicate in _children.
   if (child.parentElement === parent || child.parentNode === parent) {
@@ -98,7 +126,7 @@ export function linkChildDirect(parent, child, index = -1) {
     }
     const currentIdx = kids.indexOf(child);
     if (currentIdx !== -1) {
-      if (index < 0 || index >= kids.length) {
+      if (insertAt < 0 || insertAt >= kids.length) {
         // Append to end: already at end -> no-op; otherwise move to end.
         if (currentIdx === kids.length - 1) {
           child.parentElement = parent;
@@ -108,13 +136,13 @@ export function linkChildDirect(parent, child, index = -1) {
         kids.splice(currentIdx, 1);
         kids.push(child);
       } else {
-        if (currentIdx === index) {
+        if (currentIdx === insertAt) {
           child.parentElement = parent;
           child.parentNode = parent;
           return child;
         }
         kids.splice(currentIdx, 1);
-        kids.splice(index, 0, child);
+        kids.splice(insertAt, 0, child);
       }
       child.parentElement = parent;
       child.parentNode = parent;
@@ -137,10 +165,10 @@ export function linkChildDirect(parent, child, index = -1) {
   const staleIdx = kids.indexOf(child);
   if (staleIdx !== -1) kids.splice(staleIdx, 1);
 
-  if (index < 0 || index >= kids.length) {
+  if (insertAt < 0 || insertAt >= kids.length) {
     kids.push(child);
   } else {
-    kids.splice(index, 0, child);
+    kids.splice(insertAt, 0, child);
   }
   child.parentElement = parent;
   child.parentNode = parent;
@@ -150,16 +178,32 @@ export function linkChildDirect(parent, child, index = -1) {
   return child;
 }
 
+// Detach from BOTH parent pointers: real hosts (dom-storage-adapter) keep
+// parentElement and parentNode as distinct live views, so clearing only the
+// parentElement list would leave the child visibly linked under parentNode.
+function detachChildFromList(child, parent) {
+  if (!parent) return;
+  let kids;
+  try { kids = parent._children; } catch { return; }
+  if (!Array.isArray(kids)) return;
+  for (let i = kids.length - 1; i >= 0; i -= 1) {
+    if (kids[i] === child) kids.splice(i, 1);
+  }
+}
+
 export function unlinkChildDirect(child) {
-  const parent = child && child.parentElement;
-  if (parent && Array.isArray(parent._children)) {
-    const idx = parent._children.indexOf(child);
-    if (idx !== -1) parent._children.splice(idx, 1);
+  if (!child || (typeof child !== 'object' && typeof child !== 'function')) return;
+  let peParent = null;
+  let pnParent = null;
+  try { peParent = child.parentElement || null; } catch {
+    // Unreadable parent link: still try the other pointer and the null writes
+    // below (best-effort) instead of leaking the hostile getter.
   }
-  if (child) {
-    child.parentElement = null;
-    child.parentNode = null;
-  }
+  try { pnParent = child.parentNode || null; } catch { pnParent = null; }
+  detachChildFromList(child, peParent);
+  if (pnParent !== peParent) detachChildFromList(child, pnParent);
+  try { child.parentElement = null; } catch { /* frozen/hostile child */ }
+  try { child.parentNode = null; } catch { /* frozen/hostile child */ }
 }
 
 function splitCssDeclarationsSafe(text) {
@@ -214,8 +258,14 @@ export function parseInlineStyleSafe(styleInput) {
     return values;
   }
   if (typeof styleInput === 'object') {
-    for (const k of Object.keys(styleInput)) {
-      const v = styleInput[k];
+    // A throwing key enumeration or value getter degrades to "property
+    // skipped" (same containment as value-guards): the remaining readable
+    // declarations still land instead of aborting the whole build.
+    let keys;
+    try { keys = Object.keys(styleInput); } catch { return values; }
+    for (const k of keys) {
+      let v;
+      try { v = styleInput[k]; } catch { continue; }
       if (v === undefined || v === null || v === '') continue;
       values[stylePropKey(k)] = typeof v === 'string' ? v.trim() : v;
     }
@@ -224,17 +274,28 @@ export function parseInlineStyleSafe(styleInput) {
 }
 
 function isNodeLikeObject(obj, UINodeClass) {
-  if (!obj || typeof obj !== 'object') return false;
-  if (UINodeClass && obj instanceof UINodeClass) return true;
-  return !!(Array.isArray(obj._children) && ('parentElement' in obj || obj.tagName) && obj.tagName !== undefined
-    && (obj.nodeType === 1 || obj.nodeType === 3 || obj.nodeType === 11) && !('tag' in obj && !obj.attrs));
+  if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return false;
+  if (UINodeClass) {
+    let isInstance = false;
+    try { isInstance = obj instanceof UINodeClass; } catch { isInstance = false; }
+    if (isInstance) return true;
+  }
+  try {
+    return !!(Array.isArray(obj._children) && ('parentElement' in obj || obj.tagName) && obj.tagName !== undefined
+      && (obj.nodeType === 1 || obj.nodeType === 3 || obj.nodeType === 11) && !('tag' in obj && !obj.attrs));
+  } catch {
+    return false;
+  }
 }
 
 function normalizeSpecKind(spec) {
   const nodeType = spec.nodeType;
   const rawTag = spec.tag ?? spec.tagName ?? spec.name ?? spec.type ?? 'div';
-  const tagStr = String(rawTag);
-  const isText = nodeType === 3 || spec.type === 'text' || tagStr.toLowerCase() === '#text' || tagStr === '#TEXT';
+  const rawTagStr = String(rawTag);
+  // An empty/whitespace tag is a programmer error, not a nameless element:
+  // fall back to the same default the missing-tag path uses.
+  const tagStr = rawTagStr.trim() === '' ? 'div' : rawTagStr;
+  const isText = nodeType === 3 || spec.type === 'text' || tagStr.toLowerCase() === '#text';
   return {
     isText,
     tagLower: isText ? '#text' : tagStr.toLowerCase(),
@@ -388,6 +449,58 @@ function collectAttrMap(spec, isText, preserveCase) {
   return attrs;
 }
 
+// Elements drained from one-shot child iterables (generators) by the
+// attach pre-vetting walk, keyed by the iterable itself. The factory
+// reads the snapshot back so vetting never starves its own build.
+const iteratedChildrenSnapshots = new WeakMap();
+
+// Hard bound for draining a single iterable children collection. Tens of
+// thousands is far above any real children list; an infinite generator
+// must fail fast with a named error instead of hanging the vetting gate
+// (or a direct factory build) forever.
+const MAX_ITERABLE_CHILDREN = 10000;
+
+function oversizedIterableError(context) {
+  return new TypeError(`${context}: iterable children exceed the maximum of ${MAX_ITERABLE_CHILDREN} elements`);
+}
+
+function drainIterableChildrenWithIterator(iterable, iteratorFn, context) {
+  const iterator = iteratorFn.call(iterable);
+  const elements = [];
+  while (true) {
+    const step = iterator.next();
+    if (!step || step.done) break;
+    if (elements.length >= MAX_ITERABLE_CHILDREN) {
+      try { if (typeof iterator.return === 'function') iterator.return(); } catch { /* ignore */ }
+      throw oversizedIterableError(context);
+    }
+    elements.push(step.value);
+  }
+  return { elements, iterator };
+}
+
+function drainIterableChildren(iterable, iteratorFn, context) {
+  return drainIterableChildrenWithIterator(iterable, iteratorFn, context).elements;
+}
+
+function isOneShotIterable(iterable) {
+  if (!iterable || (typeof iterable !== 'object' && typeof iterable !== 'function')) return false;
+  try {
+    const iteratorFn = iterable[Symbol.iterator];
+    if (typeof iteratorFn !== 'function') return false;
+    if (Array.isArray(iterable)) return false;
+    try {
+      const iterator = iteratorFn.call(iterable);
+      if (iterator === iterable) return true;
+    } catch { return false; }
+  } catch { return false; }
+  return false;
+}
+
+function sharedOneShotIterableError() {
+  return new TypeError('attachCompiledSubtree: the same one-shot iterable children collection is reused by more than one spec in a single attach');
+}
+
 function isSlotKey(value) {
   return (typeof value === 'object' && value !== null) || typeof value === 'function';
 }
@@ -484,9 +597,12 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
     // Constructor-shaped fields (UINode ctor tree.js:3984-4017) — direct writes only.
     node.tagName = kind.tagUpper;
     node.nodeType = kind.nodeType;
-    const idCandidate = spec.id !== undefined && spec.id !== null
-      ? spec.id
-      : (spec.attrs && spec.attrs.id !== undefined && spec.attrs.id !== null ? spec.attrs.id : '');
+    let idCandidate = '';
+    try {
+      idCandidate = spec.id !== undefined && spec.id !== null
+        ? spec.id
+        : (spec.attrs && spec.attrs.id !== undefined && spec.attrs.id !== null ? spec.attrs.id : '');
+    } catch { idCandidate = ''; }
     node._id = String(idCandidate || '');
     node.role = spec.role !== undefined ? spec.role : (attrs.role !== undefined ? attrs.role : null);
     node.attrs = attrs;
@@ -513,10 +629,16 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
     if (typeof opts.initHostProxies === 'function') {
       opts.initHostProxies(node, spec);
     }
-    if (!node.style || (styleClass && !(node.style instanceof styleClass) && opts.preferStyleClass)) {
+    const styleAlreadyInjected = styleClass
+      && typeof opts.initHostProxies === 'function'
+      && opts.preferStyleClass !== true;
+    if (!node.style) {
       node.style = createStyleObject(node);
-    } else if (!node.style) {
+    } else if (styleClass && !styleAlreadyInjected && !(node.style instanceof styleClass)) {
       node.style = createStyleObject(node);
+    }
+    if (!node.style || (typeof node.style !== 'object' && typeof node.style !== 'function')) {
+      node.style = { node, _values: Object.create(null) };
     }
     if (!node.classList) {
       node.classList = classListInstance || createClassListObject(node);
@@ -600,6 +722,12 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
     if (typeof spec === 'string' || typeof spec === 'number') {
       return createTextNode(String(spec));
     }
+    if (typeof spec !== 'object') {
+      throw new TypeError('createLazyNodeFactory: spec must be an object, string, or number');
+    }
+    if (Array.isArray(spec)) {
+      throw new TypeError('createLazyNodeFactory: spec must be a node spec object, not an array');
+    }
     // A spec whose children (transitively) contain itself is a programming
     // error; fail fast instead of overflowing the stack. Shared DAG specs
     // are fine: entries leave the active set when their build completes.
@@ -618,11 +746,14 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
     const kind = normalizeSpecKind(spec);
 
     // Identity caching ONLY for explicit per-instance slot keys (never tag+class!).
+    // Primitive slotHandle/slotKey values cannot key a WeakMap; they are ignored
+    // (no caching) rather than leaking the engine's "Invalid value used as
+    // weak map key" TypeError.
     const slotKey = spec.slotHandle !== undefined ? spec.slotHandle
       : (spec.slotKey !== undefined ? spec.slotKey
         : (typeof spec.identity !== 'undefined' && isSlotKey(spec.identity) ? spec.identity
           : (isSlotKey(spec.slot) && typeof spec.slot === 'object' ? spec.slot : null)));
-    const useCache = opts.cacheIdentity !== false && slotKey !== null && spec.forceNew !== true;
+    const useCache = opts.cacheIdentity !== false && isSlotKey(slotKey) && spec.forceNew !== true;
     if (useCache && slotCache.has(slotKey)) {
       return slotCache.get(slotKey);
     }
@@ -663,16 +794,49 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
     }
 
     if (!kind.isText && kind.tagLower !== 'canvas') {
-      const childSpecs = spec.children || spec._children || [];
+      // Child lists come in three shapes: `children` array (or iterable),
+      // `_children` array on host specs, and a single child spec. Strings and
+      // non-iterable objects are programmer errors, not char-lists or silent
+      // no-ops. The list is snapshotted so a hook mutating it mid-build
+      // cannot skip or replay entries.
+      const rawChildSpecs = spec.children !== undefined && spec.children !== null
+        ? spec.children
+        : (spec._children !== undefined && spec._children !== null ? spec._children : []);
+      let childSpecs;
+      if (Array.isArray(rawChildSpecs)) {
+        childSpecs = rawChildSpecs.slice();
+      } else if (typeof rawChildSpecs === 'string') {
+        throw new TypeError('createLazyNodeFactory: spec.children must be an array or a single spec');
+      } else if (typeof rawChildSpecs === 'object' || typeof rawChildSpecs === 'function') {
+        let iteratorFn;
+        let iteratorErr;
+        try { iteratorFn = rawChildSpecs[Symbol.iterator]; } catch (e) { iteratorErr = e; }
+        if (iteratorErr) throw iteratorErr;
+        const snapshot = iteratedChildrenSnapshots.get(rawChildSpecs);
+        if (snapshot !== undefined) {
+          childSpecs = snapshot;
+        } else if (typeof iteratorFn === 'function') {
+          childSpecs = drainIterableChildren(rawChildSpecs, iteratorFn, 'createLazyNodeFactory: spec.children');
+        } else if (isNodeLikeObject(rawChildSpecs, UINodeClass) || 'tag' in rawChildSpecs || 'tagName' in rawChildSpecs || 'type' in rawChildSpecs || rawChildSpecs.nodeType !== undefined || 'text' in rawChildSpecs || '_text' in rawChildSpecs || 'textContent' in rawChildSpecs || 'children' in rawChildSpecs || '_children' in rawChildSpecs || 'name' in rawChildSpecs || 'attrs' in rawChildSpecs || 'style' in rawChildSpecs || 'class' in rawChildSpecs || 'id' in rawChildSpecs) {
+          childSpecs = [rawChildSpecs];
+        } else {
+          throw new TypeError('createLazyNodeFactory: spec.children must be an array or a single spec');
+        }
+      } else {
+        throw new TypeError('createLazyNodeFactory: spec.children must be an array or a single spec');
+      }
       for (const childSpec of childSpecs) {
         const childNode = createInternal(childSpec);
-        if (childNode) linkChildDirect(node, childNode);
+        if (childNode && childNode !== node) linkChildDirect(node, childNode);
       }
+      // A prebuilt child that IS this fresh node (self-referential hostile
+      // spec) is skipped above; dropping it means this build detaches
+      // nothing and links no cycle.
     }
 
     if (useCache) {
-      slotCache.set(slotKey, node);
-      nodeToSlot.set(node, slotKey);
+      try { slotCache.set(slotKey, node); } catch { /* revoked/hostile slot key: skip caching */ }
+      try { nodeToSlot.set(node, slotKey); } catch { /* revoked/hostile slot key */ }
     }
     return node;
   }
@@ -697,12 +861,14 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
   create.isCreatedByFactory = (n) => createdNodesSet.has(n);
   create.nodeForSlot = (slotKey, specOrFn) => {
     if (!isSlotKey(slotKey)) throw new TypeError('nodeForSlot: slotKey must be an object or function');
-    if (slotCache.has(slotKey)) return slotCache.get(slotKey);
+    let cached;
+    try { cached = slotCache.has(slotKey) ? slotCache.get(slotKey) : undefined; } catch { cached = undefined; }
+    if (cached !== undefined) return cached;
     const spec = typeof specOrFn === 'function' ? specOrFn(slotKey) : specOrFn;
     const specObj = typeof spec === 'string' ? { tag: spec } : Object.assign({}, spec || {}, { forceNew: true });
     const node = createInternal(specObj);
-    slotCache.set(slotKey, node);
-    nodeToSlot.set(node, slotKey);
+    try { slotCache.set(slotKey, node); } catch { /* revoked/hostile slot key: return uncached */ }
+    try { nodeToSlot.set(node, slotKey); } catch { /* revoked/hostile slot key */ }
     return node;
   };
   create.peekSlot = (slotKey) => (isSlotKey(slotKey) && slotCache.has(slotKey) ? slotCache.get(slotKey) : undefined);
@@ -713,26 +879,52 @@ export function createLazyNodeFactory(UINodeClass, options = {}) {
 export function createNodeIdentityCache() {
   const bySlot = new WeakMap();
   const slotByNode = new WeakMap();
+  // WeakMap keys must be objects/functions. Primitive slots degrade to the
+  // empty answer / no-op instead of leaking engine TypeErrors; callers keep
+  // single-instance semantics for every valid (object/function) slot.
+  const usableKey = (k) => (typeof k === 'object' && k !== null) || typeof k === 'function';
   return {
-    get(slot) { return bySlot.get(slot); },
-    has(slot) { return bySlot.has(slot); },
-    set(slot, node) { bySlot.set(slot, node); slotByNode.set(node, slot); return node; },
+    get(slot) { return usableKey(slot) ? bySlot.get(slot) : undefined; },
+    has(slot) { return usableKey(slot) ? bySlot.has(slot) : false; },
+    set(slot, node) {
+      if (usableKey(slot) && usableKey(node)) {
+        try { bySlot.set(slot, node); } catch { /* revoked/hostile key */ }
+        try { slotByNode.set(node, slot); } catch { /* revoked/hostile key */ }
+      } else if (usableKey(slot)) {
+        try { bySlot.set(slot, node); } catch { /* revoked/hostile key */ }
+      }
+      return node;
+    },
     delete(slot) {
-      const node = bySlot.get(slot);
-      bySlot.delete(slot);
-      if (node) slotByNode.delete(node);
+      if (!usableKey(slot)) return undefined;
+      let node;
+      try { node = bySlot.get(slot); } catch { return undefined; }
+      try { bySlot.delete(slot); } catch { /* revoked/hostile key */ }
+      if (node && usableKey(node)) {
+        try {
+          if (slotByNode.get(node) === slot) slotByNode.delete(node);
+        } catch { /* revoked/hostile key */ }
+      }
       return node;
     },
     nodeFor(slot, factoryOrFn, spec) {
-      if (bySlot.has(slot)) return bySlot.get(slot);
+      if (usableKey(slot)) {
+        try {
+          if (bySlot.has(slot)) return bySlot.get(slot);
+        } catch { /* revoked/hostile key: fall through to the factory */ }
+      }
       const node = typeof factoryOrFn === 'function'
         ? factoryOrFn(spec !== undefined ? spec : { tag: 'div' })
         : factoryOrFn;
-      bySlot.set(slot, node);
-      slotByNode.set(node, slot);
+      if (usableKey(slot)) {
+        try { bySlot.set(slot, node); } catch { /* revoked/hostile key */ }
+      }
+      if (usableKey(node)) {
+        try { slotByNode.set(node, slot); } catch { /* revoked/hostile key */ }
+      }
       return node;
     },
-    slotOf(node) { return slotByNode.get(node); },
+    slotOf(node) { return usableKey(node) ? slotByNode.get(node) : undefined; },
   };
 }
 
@@ -751,7 +943,8 @@ function isPlainIRSpec(item, UINodeClass) {
 }
 
 function callSuspend(adapter, fn) {
-  const suspendFn = adapter && (adapter.suspend || adapter.suspendMutations);
+  let suspendFn = null;
+  try { suspendFn = adapter && (adapter.suspend || adapter.suspendMutations); } catch { suspendFn = null; }
   if (typeof suspendFn !== 'function') {
     return { result: fn(), usedSuspend: false };
   }
@@ -779,33 +972,70 @@ function peekSizeSafe(source) {
       return null;
     } catch { return null; }
   }
-  if (typeof source.size === 'number') return source.size;
+  try {
+    if (typeof source.size === 'number') return source.size;
+  } catch { return null; }
   if (Array.isArray(source)) return source.length;
   return null;
 }
 
+// Commit hooks are host telemetry/registration: a throwing hook must never
+// abort the remaining commit steps after the subtree already linked (the
+// "never throw after the value landed" rule from value-guards). Failures are
+// collected for the stats bag instead of disappearing or propagating.
+function tryCommitHook(errors, name, fn) {
+  try {
+    fn();
+    return true;
+  } catch (err) {
+    errors.push({ hook: name, error: err });
+    return false;
+  }
+}
+
 export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
-  if (!parent || typeof parent !== 'object') {
+  if (!parent || (typeof parent !== 'object' && typeof parent !== 'function')) {
     throw new TypeError('attachCompiledSubtree: parent node is required');
   }
-  const childrenInput = irChildren == null ? [] : (Array.isArray(irChildren) ? irChildren : [irChildren]);
+  const adp = adapter && (typeof adapter === 'object' || typeof adapter === 'function') ? adapter : {};
+  let childrenInput;
+  if (irChildren == null) {
+    childrenInput = [];
+  } else if (Array.isArray(irChildren)) {
+    childrenInput = irChildren.slice();
+  } else if (typeof irChildren === 'object' && typeof irChildren[Symbol.iterator] === 'function' && !isNodeLikeObject(irChildren, null)) {
+    // Iterable collections (Set/Map values/…) attach element-wise; a single
+    // node/spec object (non-iterable in practice) still attaches as one child.
+    childrenInput = drainIterableChildren(irChildren, irChildren[Symbol.iterator], 'attachCompiledSubtree: irChildren');
+  } else {
+    childrenInput = [irChildren];
+  }
 
-  let factory = adapter.nodeFactory || adapter.factory || null;
-  const UINodeClass = adapter.UINodeClass || adapter.UINode || (factory && factory.UINodeClass) || null;
+  let factory = adp.nodeFactory || adp.factory || null;
+  if (factory && typeof factory !== 'function') {
+    throw new TypeError('attachCompiledSubtree: adapter factory must be a function');
+  }
+  const UINodeClass = adp.UINodeClass || adp.UINode || (factory && factory.UINodeClass) || null;
   if (!factory) {
     if (!UINodeClass) {
-      // Fallback: only works when all irChildren are already real node instances.
+      // No factory/class: attach only works when every input is already a
+      // real node. Plain specs fail fast instead of being linked verbatim
+      // as fake "nodes" with no tagName/_children shape.
+      const allPrebuilt = childrenInput.every((item) => item == null || !isPlainIRSpec(item, UINodeClass));
+      if (!allPrebuilt) {
+        throw new TypeError('attachCompiledSubtree: UINodeClass or factory required');
+      }
       factory = (spec) => spec;
     } else {
-      factory = createLazyNodeFactory(UINodeClass, adapter.factoryOptions || adapter);
+      factory = createLazyNodeFactory(UINodeClass, adp.factoryOptions || adp);
     }
   }
 
-  const replaceExisting = adapter.replace === true || adapter.mode === 'replace' || adapter.mode === 'innerHTML';
-  const preservePseudo = adapter.preservePseudo !== false;
+  const replaceExisting = adp.replace === true || adp.mode === 'replace' || adp.mode === 'innerHTML';
+  const preservePseudo = adp.preservePseudo !== false;
 
-  const paintSourcesBefore = peekSizeSafe(adapter.paintSources || adapter.peekPaintSources);
-  const observerRecordsBefore = getCountSafe(adapter.pendingMutationCount || (adapter.observer && adapter.observer.pendingCount), adapter.observer || adapter);
+  const paintSourcesBefore = peekSizeSafe(adp.paintSources || adp.peekPaintSources);
+  const observerRecordsBefore = getCountSafe(adp.pendingMutationCount || (adp.observer && adp.observer.pendingCount), adp.observer || adp);
 
   const created = [];
   const reusedPrebuilt = [];
@@ -835,11 +1065,15 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
     return n;
   };
 
-  const factoryCreatedBefore = factory.stats && typeof factory.stats.totalCreated === 'number'
-    ? factory.stats.totalCreated
-    : null;
+  let factoryCreatedBefore = null;
+  try {
+    factoryCreatedBefore = factory.stats && typeof factory.stats.totalCreated === 'number'
+      ? factory.stats.totalCreated
+      : null;
+  } catch { factoryCreatedBefore = null; }
 
-  const linkResult = callSuspend(adapter, () => {
+  const commitErrors = [];
+  const linkResult = callSuspend(adp, () => {
     // Reject hierarchy cycles (parent itself or any ancestor) before building
     // or linking anything, so a bad call cannot leave a partial cyclic tree.
     for (const item of childrenInput) {
@@ -847,22 +1081,127 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
       assertNoHierarchyCycle(parent, item);
     }
     // Offscreen prebuild: all children built detached with direct links only.
+    // The factory builds each spec detached, but a prebuilt node embedded in
+    // a spec gets linked during that build — so every input (spec trees and
+    // prebuilt subtrees alike) is vetted against the parent BEFORE building
+    // anything, and each built subtree is re-vetted before any attach-level
+    // detachment or linking. A bad spec that embeds the parent therefore
+    // cannot steal nodes from their previous parents first.
+    const subtreeContains = (root, target) => {
+      const stack = [root];
+      const seen = new Set();
+      while (stack.length) {
+        const cur = stack.pop();
+        if (!cur || (typeof cur !== 'object' && typeof cur !== 'function')) continue;
+        if (cur === target) return true;
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        let kids;
+        try { kids = cur._children; } catch { continue; }
+        if (Array.isArray(kids)) {
+          for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+        }
+      }
+      return false;
+    };
+    const claimedOneShotIterables = new Set();
+    const iterableDrainClaims = new Map();
+    const specTreeContains = (spec) => {
+      const stack = [spec];
+      const seen = new Set();
+      while (stack.length) {
+        const cur = stack.pop();
+        if (!cur || (typeof cur !== 'object' && typeof cur !== 'function')) continue;
+        if (cur === parent) return true;
+        if (seen.has(cur)) continue;
+        seen.add(cur);
+        let rawKids;
+        try {
+          rawKids = cur.children !== undefined && cur.children !== null
+            ? cur.children
+            : (cur._children !== undefined && cur._children !== null ? cur._children : []);
+        } catch { continue; }
+        if (Array.isArray(rawKids)) {
+          for (let i = rawKids.length - 1; i >= 0; i -= 1) stack.push(rawKids[i]);
+        } else if (rawKids && (typeof rawKids === 'object' || typeof rawKids === 'function')) {
+          let iteratorFn = null;
+          try { iteratorFn = rawKids[Symbol.iterator]; } catch { iteratorFn = null; }
+          if (typeof iteratorFn === 'function') {
+            // Iterable children carry the same embedding risk as arrays: the
+            // factory drains them element-wise, so a parent hidden inside a
+            // Set must be spotted here — before the build links it and
+            // steals it from its previous home. One-shot iterables
+            // (generators) are snapshotted for the factory build below.
+            // A one-shot iterable claimed by two specs in one attach cannot
+            // supply both builds (the first drain exhausts it; replaying
+            // the snapshot into a second twin would silently duplicate or
+            // drop children), so the second claim is a named TypeError.
+            // The self-return check (iterator === iterable) alone misses
+            // delegated wrappers ({[Symbol.iterator]() { return sharedGen; }})
+            // and fresh-iterator/shared-cursor iterables, so every drain in
+            // this attach records (iterator, element count) per iterable
+            // identity: a second drain whose iterator is identical to the
+            // first, or whose length differs, proves the cursor is shared
+            // and the second build would silently drop children. Genuinely
+            // repeatable collections (Set/array/Map.values(), wrappers over
+            // a generator function) hand out a fresh iterator with an
+            // equal-length drain and stay allowed.
+            const priorClaim = iterableDrainClaims.get(rawKids);
+            if (priorClaim === undefined && isOneShotIterable(rawKids)) {
+              if (claimedOneShotIterables.has(rawKids)) {
+                throw sharedOneShotIterableError();
+              }
+              claimedOneShotIterables.add(rawKids);
+            }
+            const drained = drainIterableChildrenWithIterator(rawKids, iteratorFn, 'attachCompiledSubtree: spec children');
+            const elements = drained.elements;
+            if (priorClaim !== undefined) {
+              if (drained.iterator === priorClaim.iterator || elements.length !== priorClaim.length) {
+                throw sharedOneShotIterableError();
+              }
+            } else {
+              iterableDrainClaims.set(rawKids, { iterator: drained.iterator, length: elements.length });
+            }
+            try { iteratedChildrenSnapshots.set(rawKids, elements); } catch { /* revoked/hostile iterable */ }
+            for (let i = elements.length - 1; i >= 0; i -= 1) stack.push(elements[i]);
+          } else {
+            stack.push(rawKids);
+          }
+        }
+      }
+      return false;
+    };
+    for (const item of childrenInput) {
+      if (item == null || typeof item !== 'object') continue;
+      if (isPlainIRSpec(item, UINodeClass)) {
+        if (specTreeContains(item)) throw hierarchyCycleError();
+      } else if (subtreeContains(item, parent)) {
+        throw hierarchyCycleError();
+      }
+    }
     const built = [];
     for (const item of childrenInput) {
       if (item == null) continue;
       if (isPlainIRSpec(item, UINodeClass)) {
         const node = factory(item);
-        if (node) {
-          assertNoHierarchyCycle(parent, node);
-          built.push(node);
-        }
+        if (node) built.push(node);
       } else {
         reusedPrebuilt.push(item);
         built.push(item);
       }
     }
+    const seenTop = new Set();
+    const dedupedBuilt = [];
+    for (const node of built) {
+      if (seenTop.has(node)) continue;
+      seenTop.add(node);
+      dedupedBuilt.push(node);
+    }
+    for (const node of dedupedBuilt) {
+      if (subtreeContains(node, parent)) throw hierarchyCycleError();
+    }
 
-    if (!parent._children) parent._children = [];
+    if (!Array.isArray(parent._children)) parent._children = [];
 
     if (replaceExisting) {
       const keep = [];
@@ -880,12 +1219,13 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
       parent._children = keep;
     }
 
-    for (const node of built) {
+    for (const node of dedupedBuilt) {
       // Avoid double-parenting if a reused prebuilt node already belonged to this parent.
-      if (node.parentElement === parent) {
-        const idx = parent._children.indexOf(node);
-        if (idx !== -1) parent._children.splice(idx, 1);
-      } else if (node.parentElement) {
+      if (node.parentElement === parent || node.parentNode === parent) {
+        for (let i = parent._children.length - 1; i >= 0; i -= 1) {
+          if (parent._children[i] === node) parent._children.splice(i, 1);
+        }
+      } else if (node.parentElement || node.parentNode) {
         unlinkChildDirect(node);
       }
       linkChildDirect(parent, node);
@@ -893,6 +1233,8 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
       nextTopLevel.push(node);
       nodesLinked += 1;
     }
+    // Reused-prebuilt accounting counts distinct top-level nodes linked.
+    reusedPrebuilt.length = dedupedBuilt.filter((n) => childrenInput.includes(n) && !isPlainIRSpec(n, UINodeClass)).length;
 
     const allBuiltNodes = [];
     const collectAll = (n) => {
@@ -900,7 +1242,7 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
       allBuiltNodes.push(n);
       if (n._children) for (const ch of n._children) collectAll(ch);
     };
-    for (const top of built) collectAll(top);
+    for (const top of dedupedBuilt) collectAll(top);
     for (const n of allBuiltNodes) {
       if (typeof factory.isCreatedByFactory === 'function') {
         if (factory.isCreatedByFactory(n)) created.push(n);
@@ -910,69 +1252,78 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
     }
     for (const node of created) collectNewImages(node);
     imageLoadsDeferred = newImages.length;
-    return built;
+    return dedupedBuilt;
   });
 
-  const factoryCreatedDelta = factoryCreatedBefore !== null && factory.stats && typeof factory.stats.totalCreated === 'number'
-    ? factory.stats.totalCreated - factoryCreatedBefore
-    : created.length;
+  let factoryCreatedDelta = created.length;
+  if (factoryCreatedBefore !== null) {
+    try {
+      if (factory.stats && typeof factory.stats.totalCreated === 'number') {
+        factoryCreatedDelta = factory.stats.totalCreated - factoryCreatedBefore;
+      }
+    } catch { factoryCreatedDelta = created.length; }
+  }
 
   const usedSuspend = linkResult.usedSuspend;
   const builtTopLevel = nextTopLevel;
 
-  const paintSourcesAfterLink = peekSizeSafe(adapter.paintSources || adapter.peekPaintSources);
-  const observerRecordsAfterLink = getCountSafe(adapter.pendingMutationCount || (adapter.observer && adapter.observer.pendingCount), adapter.observer || adapter);
+  const paintSourcesAfterLink = peekSizeSafe(adp.paintSources || adp.peekPaintSources);
+  const observerRecordsAfterLink = getCountSafe(adp.pendingMutationCount || (adp.observer && adp.observer.pendingCount), adp.observer || adp);
 
   // ---- Post-suspend commit: single unified external registration ----
-  if (typeof adapter.invalidateSelectorCache === 'function') {
-    adapter.invalidateSelectorCache();
+  // Each hook is contained: a failure is recorded in commitErrors and the
+  // remaining commit steps (mount record, dirty mark) still run.
+  if (typeof adp.invalidateSelectorCache === 'function') {
+    tryCommitHook(commitErrors, 'invalidateSelectorCache', () => adp.invalidateSelectorCache());
   }
-  if (typeof adapter.noteStructureInvalidation === 'function') {
-    adapter.noteStructureInvalidation(parent, builtTopLevel, prevTopLevel);
+  if (typeof adp.noteStructureInvalidation === 'function') {
+    tryCommitHook(commitErrors, 'noteStructureInvalidation', () => adp.noteStructureInvalidation(parent, builtTopLevel.slice(), prevTopLevel.slice()));
   }
 
   let imagesStarted = 0;
-  if (typeof adapter.hydrateImages === 'function') {
-    adapter.hydrateImages(builtTopLevel);
-    imagesStarted = imageLoadsDeferred;
-  } else if (typeof adapter.startImgLoad === 'function') {
+  if (typeof adp.hydrateImages === 'function') {
+    if (tryCommitHook(commitErrors, 'hydrateImages', () => adp.hydrateImages(builtTopLevel.slice()))) {
+      imagesStarted = imageLoadsDeferred;
+    }
+  } else if (typeof adp.startImgLoad === 'function') {
     for (const img of newImages) {
-      adapter.startImgLoad(img, img.attrs.src, false); // force=false idempotent after mount
-      imagesStarted += 1;
+      const ok = tryCommitHook(commitErrors, 'startImgLoad', () => adp.startImgLoad(img, img.attrs.src, false)); // force=false idempotent after mount
+      if (ok) imagesStarted += 1;
     }
   }
 
   let mountRecorded = false;
-  if (typeof adapter.recordMount === 'function') {
+  if (typeof adp.recordMount === 'function') {
     // Exact 2-arg contract: recordMount(parent, children)
-    adapter.recordMount(parent, builtTopLevel.slice());
-    mountRecorded = true;
+    mountRecorded = tryCommitHook(commitErrors, 'recordMount', () => adp.recordMount(parent, builtTopLevel.slice()));
   }
 
   // Exactly ONE parent dirty mark, never per-child markDirtySource.
   let parentDirtyMarks = 0;
-  if (typeof adapter.markParentDirty === 'function') {
-    adapter.markParentDirty(parent);
-    parentDirtyMarks += 1;
-  } else if (typeof adapter.markDirtyAggregate === 'function') {
-    adapter.markDirtyAggregate(parent, 'layout');
-    parentDirtyMarks += 1;
-  } else if (adapter.markDirtyFallback !== false) {
-    if (!parent.dirty) parent.dirty = { layout: true, paint: true };
-    parent.dirty.layout = true;
-    parent.dirty.paint = true;
-    if (adapter.onParentDirtyFallback) adapter.onParentDirtyFallback(parent);
-    parentDirtyMarks += 1;
+  if (typeof adp.markParentDirty === 'function') {
+    if (tryCommitHook(commitErrors, 'markParentDirty', () => adp.markParentDirty(parent))) parentDirtyMarks += 1;
+  } else if (typeof adp.markDirtyAggregate === 'function') {
+    if (tryCommitHook(commitErrors, 'markDirtyAggregate', () => adp.markDirtyAggregate(parent, 'layout'))) parentDirtyMarks += 1;
+  } else if (adp.markDirtyFallback !== false) {
+    try {
+      if (!parent.dirty) parent.dirty = { layout: true, paint: true };
+      parent.dirty.layout = true;
+      parent.dirty.paint = true;
+      parentDirtyMarks += 1;
+    } catch { /* frozen/hostile parent dirty bag: commit already landed */ }
+    if (typeof adp.onParentDirtyFallback === 'function') {
+      tryCommitHook(commitErrors, 'onParentDirtyFallback', () => adp.onParentDirtyFallback(parent));
+    }
   }
 
   // Paint-source timing rule (05 §5.5.3): never set/clear _paintSource on internal nodes
   // here. If the host adapter supplies a mount-source hook, it may register ONE mount
   // source that stays alive until scene.paint's clearDirty.
-  if (typeof adapter.markMountPaintSource === 'function' && builtTopLevel.length > 0) {
-    adapter.markMountPaintSource(parent, builtTopLevel.slice());
+  if (typeof adp.markMountPaintSource === 'function' && builtTopLevel.length > 0) {
+    tryCommitHook(commitErrors, 'markMountPaintSource', () => adp.markMountPaintSource(parent, builtTopLevel.slice()));
   }
 
-  const paintSourcesAfterCommit = peekSizeSafe(adapter.paintSources || adapter.peekPaintSources);
+  const paintSourcesAfterCommit = peekSizeSafe(adp.paintSources || adp.peekPaintSources);
 
   const stats = {
     nodesCreated: factoryCreatedDelta,
@@ -995,6 +1346,7 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
       : 0,
     removed: prevTopLevel.slice(),
     children: builtTopLevel.slice(),
+    commitErrors,
   };
   for (const key of Object.keys(extraStats)) {
     Object.defineProperty(stats, key, {
@@ -1008,7 +1360,13 @@ export function attachCompiledSubtree(parent, irChildren, adapter = {}) {
 }
 
 export function makeTyporaTreeSuspend(suspendCounter) {
+  if (!suspendCounter || (typeof suspendCounter !== 'object' && typeof suspendCounter !== 'function')) {
+    throw new TypeError('makeTyporaTreeSuspend: suspend counter object is required');
+  }
   return function suspend(fn) {
+    if (typeof fn !== 'function') {
+      throw new TypeError('makeTyporaTreeSuspend: suspend callback must be a function');
+    }
     const prev = suspendCounter.value;
     suspendCounter.value = prev + 1;
     try {

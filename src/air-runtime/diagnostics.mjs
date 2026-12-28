@@ -10,6 +10,20 @@
  *     property is dropped so snapshots always pass validation;
  *   - nonBlankSample.alphaPixelRatio is always a finite number in [0, 1];
  *   - `error` / `errorCount` expose the most recent frame failure (null / 0 when none).
+ *
+ * Timing / counter semantics (M1035):
+ *   - Timing fields are `null` when unmeasured (never fabricated `0`); a measured `0` stays `0`.
+ *     Negative / NaN / Infinity inputs are treated as unmeasured (`null`), never propagated.
+ *   - Optional `options.now` clock: `beginFrame()` samples it once at the outermost frame;
+ *     `endFrame()` derives `frameMs` from the delta only when no valid `frameMs` was supplied.
+ *     A non-monotonic delta clamps to `0`; a throwing / non-finite clock yields `null` (unmeasured).
+ *   - Per-frame counters (`lastFrame.instanceCount/drawCalls/textureUploads`) reset every `endFrame()`
+ *     (missing values become `0`, the count contract); cumulative counters (`frameCount`, `layoutCount`)
+ *     only grow. `layoutCount` increments only when layout actually ran (`layoutRan` or a measured
+ *     finite `layoutMs >= 0`), so an idle frame without layout keeps it flat. A negative/NaN `layoutMs`
+ *     is unmeasured (`null`) and does not count as a layout run. Aborted frames count neither.
+ *   - `snapshot()` returns fresh copies; `frozenSnapshot()` returns a deep-frozen snapshot that
+ *     callers cannot mutate (attempts throw in strict mode / silently no-op otherwise).
  */
 import {
   AUDIT_ENGINE_TAG,
@@ -23,6 +37,64 @@ function isNonNegInt(value) {
 
 function nullableMs(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function safeCount(value) {
+  try {
+    return isNonNegInt(value) ? value : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function safeNullableMs(value) {
+  try {
+    return nullableMs(value);
+  } catch {
+    return null;
+  }
+}
+
+function safeRead(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function safeHasOwn(obj, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return false;
+  }
+}
+
+function readNowSafe(nowFn) {
+  if (typeof nowFn !== 'function') return null;
+  try {
+    const value = nowFn();
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function deltaMs(start, end) {
+  if (typeof start !== 'number' || !Number.isFinite(start)) return null;
+  if (typeof end !== 'number' || !Number.isFinite(end)) return null;
+  const delta = end - start;
+  if (!Number.isFinite(delta)) return null;
+  return delta > 0 ? delta : 0;
+}
+
+function deepFreeze(value) {
+  if (!value || typeof value !== 'object') return value;
+  for (const key of Object.keys(value)) {
+    deepFreeze(value[key]);
+  }
+  return Object.freeze(value);
 }
 
 function countOrZero(value) {
@@ -91,6 +163,7 @@ function emptyTiming() {
  */
 export function createDiagnosticsCollector(options = {}) {
   const publishFn = options && typeof options.publish === 'function' ? options.publish : null;
+  const nowFn = options && typeof options.now === 'function' ? options.now : null;
 
   let ready = false;
   let inFlight = false;
@@ -108,6 +181,8 @@ export function createDiagnosticsCollector(options = {}) {
   let errorCount = 0;
   let errorPhase = null;
   let lastPublished = null;
+  let frameStartNow = null;
+  let frameDepth = 0;
 
   function copyTiming() {
     return {
@@ -137,8 +212,8 @@ export function createDiagnosticsCollector(options = {}) {
   function recordMountTimings(timings) {
     if (timings && typeof timings === 'object') {
       for (const key of TIMING_REQUIRED_FIELDS) {
-        if (Object.prototype.hasOwnProperty.call(timings, key)) {
-          timing[key] = nullableMs(timings[key]);
+        if (safeHasOwn(timings, key)) {
+          timing[key] = safeNullableMs(safeRead(timings, key));
         }
       }
     }
@@ -146,43 +221,57 @@ export function createDiagnosticsCollector(options = {}) {
   }
 
   function beginFrame() {
+    if (frameDepth === 0) {
+      frameStartNow = readNowSafe(nowFn);
+    }
+    frameDepth += 1;
     inFlight = true;
     return frameCount + 1;
   }
 
   function endFrame(stats = {}) {
     const s = stats && typeof stats === 'object' ? stats : {};
-    inFlight = false;
+    const isOutermost = frameDepth <= 1;
+    if (frameDepth > 0) frameDepth -= 1;
+    inFlight = frameDepth > 0;
     frameCount += 1;
-    const layoutRan = s.layoutRan === true || (typeof s.layoutMs === 'number' && Number.isFinite(s.layoutMs));
+    const layoutMs = safeNullableMs(safeRead(s, 'layoutMs'));
+    const layoutRan = safeRead(s, 'layoutRan') === true || layoutMs !== null;
     if (layoutRan) layoutCount += 1;
+    let frameMs = safeNullableMs(safeRead(s, 'frameMs'));
+    if (frameMs === null && isOutermost && frameStartNow !== null) {
+      frameMs = deltaMs(frameStartNow, readNowSafe(nowFn));
+    }
     lastFrame = {
-      frameMs: nullableMs(s.frameMs),
-      layoutMs: nullableMs(s.layoutMs),
-      buildMs: nullableMs(s.buildMs),
-      uploadMs: nullableMs(s.uploadMs),
-      drawMs: nullableMs(s.drawMs),
-      instanceCount: countOrZero(s.instanceCount),
-      drawCalls: countOrZero(s.drawCalls),
-      textureUploads: countOrZero(s.textureUploads),
+      frameMs,
+      layoutMs,
+      buildMs: safeNullableMs(safeRead(s, 'buildMs')),
+      uploadMs: safeNullableMs(safeRead(s, 'uploadMs')),
+      drawMs: safeNullableMs(safeRead(s, 'drawMs')),
+      instanceCount: safeCount(safeRead(s, 'instanceCount')),
+      drawCalls: safeCount(safeRead(s, 'drawCalls')),
+      textureUploads: safeCount(safeRead(s, 'textureUploads')),
     };
     drawCalls = lastFrame.drawCalls;
+    if (isOutermost) frameStartNow = null;
     return copyLastFrame();
   }
 
   function abortFrame() {
-    inFlight = false;
+    if (frameDepth > 0) frameDepth -= 1;
+    inFlight = frameDepth > 0;
+    if (!inFlight) frameStartNow = null;
     return copyLastFrame();
   }
 
   function setCounts(counts = {}) {
     const c = counts && typeof counts === 'object' ? counts : {};
-    if (Object.prototype.hasOwnProperty.call(c, 'drawnBoxes')) drawnBoxes = countOrZero(c.drawnBoxes);
-    if (Object.prototype.hasOwnProperty.call(c, 'drawnTextRuns')) drawnTextRuns = countOrZero(c.drawnTextRuns);
-    if (Object.prototype.hasOwnProperty.call(c, 'drawnGlyphs')) drawnGlyphs = countOrZero(c.drawnGlyphs);
-    if (Object.prototype.hasOwnProperty.call(c, 'drawCalls')) drawCalls = countOrZero(c.drawCalls);
-    if (Object.prototype.hasOwnProperty.call(c, 'renderedRuns')) renderedRuns = sanitizeRenderedRuns(c.renderedRuns);
-    if (Object.prototype.hasOwnProperty.call(c, 'nonBlankAlphaRatio')) alphaPixelRatio = ratioOrZero(c.nonBlankAlphaRatio);
+    if (safeHasOwn(c, 'drawnBoxes')) drawnBoxes = safeCount(safeRead(c, 'drawnBoxes'));
+    if (safeHasOwn(c, 'drawnTextRuns')) drawnTextRuns = safeCount(safeRead(c, 'drawnTextRuns'));
+    if (safeHasOwn(c, 'drawnGlyphs')) drawnGlyphs = safeCount(safeRead(c, 'drawnGlyphs'));
+    if (safeHasOwn(c, 'drawCalls')) drawCalls = safeCount(safeRead(c, 'drawCalls'));
+    if (safeHasOwn(c, 'renderedRuns')) renderedRuns = sanitizeRenderedRuns(safeRead(c, 'renderedRuns'));
+    if (safeHasOwn(c, 'nonBlankAlphaRatio')) alphaPixelRatio = ratioOrZero(safeRead(c, 'nonBlankAlphaRatio'));
     return getCounts();
   }
 
@@ -243,12 +332,22 @@ export function createDiagnosticsCollector(options = {}) {
   function publish() {
     const snap = snapshot();
     lastPublished = snap;
-    if (publishFn) publishFn(snap);
+    if (publishFn) {
+      try {
+        publishFn(snap);
+      } catch {
+        // A throwing publisher must not corrupt collector state or escape publish().
+      }
+    }
     return snap;
   }
 
   function getLastPublished() {
     return lastPublished ? JSON.parse(JSON.stringify(lastPublished)) : null;
+  }
+
+  function frozenSnapshot() {
+    return deepFreeze(snapshot());
   }
 
   return {
@@ -262,6 +361,7 @@ export function createDiagnosticsCollector(options = {}) {
     recordError,
     clearError,
     snapshot,
+    frozenSnapshot,
     publish,
     getLastPublished,
   };

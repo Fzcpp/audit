@@ -53,22 +53,64 @@ export const SYSTEM_FONTS_SCHEMA = 'air-sample-system-fonts/1';
 
 /**
  * Default local system font descriptors served (opt-in) for font-metric parity tests. The
- * families mirror the games' CSS stacks (`Segoe UI`, `Bahnschrift`, `Microsoft YaHei`,
- * `Microsoft YaHei UI`, `Consolas`, plus a SimHei CJK fallback) with regular/bold weights.
+ * families mirror the games' CSS stacks (`Segoe UI`, `Bahnschrift`, `Arial Black`, `Arial`,
+ * `Microsoft YaHei`, `Microsoft YaHei UI`, `Consolas`, `Cascadia Code`, `Cascadia Mono`,
+ * plus a SimHei CJK fallback) with regular/bold/heavy weights and italics. Descriptors whose
+ * files are absent on the host are skipped by `resolveSystemFontsConfig`, so listing standard
+ * Windows Fonts entries is safe on machines missing one.
+ *
  * `msyh.ttc` / `msyhbd.ttc` are TrueType collections: face 0 is `Microsoft YaHei`, face 1 is
- * `Microsoft YaHei UI`.
+ * `Microsoft YaHei UI`. `msyhl.ttc` (OS/2 weight 290) is the YaHei Light collection, served
+ * as its own `Microsoft YaHei Light` family at weight 300 so `font-weight: 300` stacks match
+ * a real face instead of synthesizing from 400.
+ *
+ * `bahnschrift.ttf`, `CascadiaCode.ttf` and `CascadiaMono.ttf` are variable fonts (wght axis
+ * 300-700 / 200-700 / 200-700): several descriptors point at the same file with distinct
+ * weights so CSS/canvas weight selection (e.g. `900 48px Bahnschrift`, `700 12px
+ * "Cascadia Code"`) lands on a matching face in the stack matcher instead of falling back
+ * to the 400 face. The stack matcher clamps out-of-axis requests (900) to the nearest
+ * declared face, which is the closest available glyphs Chrome's variable-font matching
+ * would synthesize from the same file.
+ *
+ * `Segoe UI Symbol` (`seguisym.ttf`, weight 400) and `Segoe UI Emoji` (`seguiemj.ttf`,
+ * weight 400) are appended last: Windows Chrome reaches them through its system symbol/
+ * emoji fallback for music-note and pause glyphs in `Segoe UI`/`sans-serif` HUD stacks
+ * (e.g. crossy-road `♪` U+266A and `Ⅱ` U+2161 round buttons, brick-breaker `♥` U+2665).
+ * Serving them makes the faces discoverable by name (`Segoe UI Symbol` / `Segoe UI Emoji`)
+ * to the font stack's generic/symbol fallback and the font-engine symbol rescue; files
+ * absent on a host are skipped by `resolveSystemFontsConfig`.
  */
 export const SYSTEM_FONT_DESCRIPTORS = Object.freeze([
   { family: 'Microsoft YaHei', file: 'msyh.ttc', weight: 400, style: 'normal', faceIndex: 0 },
   { family: 'Microsoft YaHei UI', file: 'msyh.ttc', weight: 400, style: 'normal', faceIndex: 1 },
   { family: 'Microsoft YaHei', file: 'msyhbd.ttc', weight: 700, style: 'normal', faceIndex: 0 },
   { family: 'Microsoft YaHei UI', file: 'msyhbd.ttc', weight: 700, style: 'normal', faceIndex: 1 },
+  { family: 'Microsoft YaHei Light', file: 'msyhl.ttc', weight: 300, style: 'normal', faceIndex: 0 },
   { family: 'Segoe UI', file: 'segoeui.ttf', weight: 400, style: 'normal', faceIndex: 0 },
   { family: 'Segoe UI', file: 'segoeuib.ttf', weight: 700, style: 'normal', faceIndex: 0 },
+  { family: 'Segoe UI', file: 'segoeuii.ttf', weight: 400, style: 'italic', faceIndex: 0 },
+  { family: 'Segoe UI', file: 'segoeuiz.ttf', weight: 700, style: 'italic', faceIndex: 0 },
+  { family: 'Segoe UI', file: 'segoeuil.ttf', weight: 300, style: 'normal', faceIndex: 0 },
+  { family: 'Segoe UI', file: 'segoeuisl.ttf', weight: 350, style: 'normal', faceIndex: 0 },
   { family: 'Bahnschrift', file: 'bahnschrift.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Bahnschrift', file: 'bahnschrift.ttf', weight: 700, style: 'normal', faceIndex: 0 },
+  { family: 'Bahnschrift', file: 'bahnschrift.ttf', weight: 900, style: 'normal', faceIndex: 0 },
+  { family: 'Arial Black', file: 'ariblk.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Arial Black', file: 'ariblk.ttf', weight: 900, style: 'normal', faceIndex: 0 },
+  { family: 'Arial', file: 'arial.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Arial', file: 'arialbd.ttf', weight: 700, style: 'normal', faceIndex: 0 },
+  { family: 'Arial', file: 'ariali.ttf', weight: 400, style: 'italic', faceIndex: 0 },
   { family: 'Consolas', file: 'consola.ttf', weight: 400, style: 'normal', faceIndex: 0 },
   { family: 'Consolas', file: 'consolab.ttf', weight: 700, style: 'normal', faceIndex: 0 },
+  { family: 'Consolas', file: 'consolai.ttf', weight: 400, style: 'italic', faceIndex: 0 },
+  { family: 'Consolas', file: 'consolaz.ttf', weight: 700, style: 'italic', faceIndex: 0 },
+  { family: 'Cascadia Code', file: 'CascadiaCode.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Cascadia Code', file: 'CascadiaCode.ttf', weight: 700, style: 'normal', faceIndex: 0 },
+  { family: 'Cascadia Mono', file: 'CascadiaMono.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Cascadia Mono', file: 'CascadiaMono.ttf', weight: 700, style: 'normal', faceIndex: 0 },
   { family: 'SimHei', file: 'simhei.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Segoe UI Symbol', file: 'seguisym.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Segoe UI Emoji', file: 'seguiemj.ttf', weight: 400, style: 'normal', faceIndex: 0 },
 ]);
 
 export const MIME_TYPES = Object.freeze({

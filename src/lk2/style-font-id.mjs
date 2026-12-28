@@ -79,6 +79,9 @@ function readFontSignatureStrings(style) {
     const key = keys[i];
     if (typeof style[key] === 'string') {
       const value = style[key];
+      // Mirrors filterFontSignatureInputs: keep only when the assignment read is
+      // still a string (a string -> number/undefined getter flip hashes as absent).
+      if (typeof value !== 'string') continue;
       const index = FONT_SIGNATURE_KEY_INDEX.get(key);
       if (index !== undefined) {
         if (out === null) out = new Array(FONT_SIGNATURE_SLOT_COUNT);
@@ -233,8 +236,21 @@ function splitFamilyTokens(source) {
   return parts;
 }
 
+// String() coercion that never throws: Symbol and BigInt coerce normally, while
+// objects whose Symbol.toPrimitive/toString throws (and null-prototype objects,
+// which have no toString at all) fall back to '' — i.e. the default sans-serif
+// family — instead of propagating an arbitrary conversion error.
+function safeStringValue(value) {
+  if (value == null) return '';
+  try {
+    return String(value);
+  } catch {
+    return '';
+  }
+}
+
 export function normalizeFamilyList(value) {
-  const source = value == null ? '' : String(value);
+  const source = safeStringValue(value);
   if (source.length > 0) {
     // Fast path: single unquoted family token that is already whitespace-normalized.
     // Quotes, escapes and commas need splitFamilyTokens(); tabs/newlines/multi-spaces/edge
@@ -556,11 +572,27 @@ function asciiBytes(text) {
   return bytes;
 }
 
+// Contract: `bytes` is a byte sequence (Uint8Array / plain array of byte numbers).
+// - null/undefined and zero-length inputs keep the pinned 0 result (frame.test).
+// - `length` is read exactly once and coerced the way ToLength would (truncate
+//   toward zero, clamp to [0, 2^53-1]); non-numeric lengths (string, BigInt,
+//   object) hash as empty instead of being reparsed on every iteration or
+//   looping forever on Infinity.
+// - each element is truncated to a byte via `& 0xff` number coercion, except
+//   BigInt elements, which throw a TypeError naming the offending index rather
+//   than surfacing the raw `hash ^= bigint` mixing error.
 export function fnv1a32Bytes(bytes) {
-  if (!bytes || bytes.length === 0) return 0;
+  if (bytes == null) return 0;
+  const rawLength = bytes.length;
+  if (typeof rawLength !== 'number' || !(rawLength > 0) || !Number.isFinite(rawLength)) return 0;
+  const length = Math.min(9007199254740991, Math.floor(rawLength));
   let hash = 0x811c9dc5;
-  for (let index = 0; index < bytes.length; index += 1) {
-    hash ^= bytes[index] & 0xff;
+  for (let index = 0; index < length; index += 1) {
+    const byte = bytes[index];
+    if (typeof byte === 'bigint') {
+      throw new TypeError(`fnv1a32Bytes: byte at index ${index} must be a number, got BigInt`);
+    }
+    hash ^= Number(byte) & 0xff;
     hash = Math.imul(hash, 0x01000193);
   }
   return hash >>> 0;
@@ -591,9 +623,25 @@ function fnv1a32AsciiString(text) {
 // 非字符串值；JS font-signature.js oracle 直接读原始值，测试对比时需先做同样的字符串投影。
 export function filterFontSignatureInputs(style = {}) {
   const source = style && typeof style === 'object' ? style : {};
+  // '__proto__' as an own enumerable string key is routed through defineProperty so it
+  // lands as data instead of invoking the Object.prototype __proto__ setter; the result
+  // keeps a plain Object.prototype so deepStrictEqual against literals still holds.
   const filtered = {};
   for (const key of Object.keys(source)) {
-    if (typeof source[key] === 'string') filtered[key] = source[key];
+    // Keep the documented two-read accessor semantics (typeof probe, then assignment
+    // read), but only keep the entry when the second read is still a string: a getter
+    // that flips string -> number must not leak a non-string into the projection,
+    // and a getter that flips number -> string stays dropped after its single probe.
+    if (typeof source[key] === 'string') {
+      const value = source[key];
+      if (typeof value === 'string') {
+        if (key === '__proto__') {
+          Object.defineProperty(filtered, key, { value, enumerable: true, configurable: true, writable: true });
+        } else {
+          filtered[key] = value;
+        }
+      }
+    }
   }
   return filtered;
 }

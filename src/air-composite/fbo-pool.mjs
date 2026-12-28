@@ -21,10 +21,18 @@ const GL_FALLBACK = Object.freeze({
   RENDERBUFFER: 0x8d41,
   RENDERBUFFER_BINDING: 0x8ca7,
   DEPTH24_STENCIL8: 0x88f0,
+  DEPTH32F_STENCIL8: 0x8f03,
+  RGBA16F: 0x881a,
+  RGBA32F: 0x8814,
+  HALF_FLOAT: 0x140b,
+  FLOAT: 0x1406,
   DEPTH_STENCIL_ATTACHMENT: 0x821a,
   VIEWPORT: 0x0ba2,
   ACTIVE_TEXTURE: 0x84e0,
   TEXTURE0: 0x84c0,
+  COLOR_BUFFER_BIT: 0x4000,
+  DEPTH_BUFFER_BIT: 0x0100,
+  STENCIL_BUFFER_BIT: 0x0400,
 });
 
 function enumOf(gl, key) {
@@ -49,6 +57,88 @@ function safeParameter(gl, pname) {
 export const FBO_COLOR_BYTES_PER_PIXEL = 4;
 export const FBO_DEPTH_STENCIL_BYTES_PER_PIXEL = 4;
 export const FBO_DEFAULT_BUCKET_SIZE = 32;
+export const FBO_DEFAULT_MAX_SLOTS = 64;
+export const FBO_DEFAULT_MAX_BYTES = 256 * 1024 * 1024;
+
+const COLOR_FORMATS = new Map([
+  ['rgba8', Object.freeze({ key: 'rgba8', internalFormat: 'RGBA8', format: 'RGBA', type: 'UNSIGNED_BYTE', bytesPerPixel: 4 })],
+  ['rgba16f', Object.freeze({ key: 'rgba16f', internalFormat: 'RGBA16F', format: 'RGBA', type: 'HALF_FLOAT', bytesPerPixel: 8 })],
+  ['rgba32f', Object.freeze({ key: 'rgba32f', internalFormat: 'RGBA32F', format: 'RGBA', type: 'FLOAT', bytesPerPixel: 16 })],
+]);
+
+const DEPTH_FORMATS = new Map([
+  ['depth24stencil8', Object.freeze({ key: 'depth24stencil8', internalFormat: 'DEPTH24_STENCIL8', bytesPerPixel: 4 })],
+  ['depth32fstencil8', Object.freeze({ key: 'depth32fstencil8', internalFormat: 'DEPTH32F_STENCIL8', bytesPerPixel: 8 })],
+]);
+
+export const FBO_COLOR_FORMATS = Object.freeze(['rgba8', 'rgba16f', 'rgba32f']);
+export const FBO_DEPTH_FORMATS = Object.freeze(['depth24_stencil8', 'depth32f_stencil8']);
+
+function normalizeFormatName(value, label) {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string') {
+    throw new TypeError(`createFboPool: ${label} must be a string, got ${typeof value}`);
+  }
+  return value.trim().toLowerCase().replace(/[_-]/g, '');
+}
+
+function isResolvedFormatObject(value) {
+  return Boolean(value && typeof value === 'object' && typeof value.key === 'string'
+    && 'internalFormat' in value && 'bytesPerPixel' in value);
+}
+
+function resolveColorFormat(options, fallback) {
+  const raw = options.format !== undefined ? options.format
+    : options.colorFormat !== undefined ? options.colorFormat
+    : options.internalFormat !== undefined ? options.internalFormat
+    : fallback;
+  if (isResolvedFormatObject(raw)) return raw;
+  if (raw !== undefined && raw !== null && typeof raw === 'number') {
+    const numeric = new Map([
+      [GL_FALLBACK.RGBA8, COLOR_FORMATS.get('rgba8')],
+    ]);
+    const hit = numeric.get(raw);
+    if (hit) return hit;
+    // Numeric GL enums for other formats are resolved against the live context in createSlot.
+    return Object.freeze({ key: `enum:${raw}`, internalFormat: raw, format: 'RGBA', type: 'UNSIGNED_BYTE', bytesPerPixel: 4, enumValue: raw });
+  }
+  const name = normalizeFormatName(raw, 'format');
+  const hit = COLOR_FORMATS.get(name);
+  if (!hit) {
+    throw new RangeError(`createFboPool: unsupported color format ${String(raw)}; expected one of ${FBO_COLOR_FORMATS.join(', ')} (or a numeric RGBA8 enum)`);
+  }
+  return hit;
+}
+
+function resolveDepthFormat(options, fallback, needDepth) {
+  const raw = options.depthFormat !== undefined ? options.depthFormat
+    : options.depthInternalFormat !== undefined ? options.depthInternalFormat
+    : fallback;
+  if (!needDepth && (raw === undefined || raw === null || raw === '')) return null;
+  if (isResolvedFormatObject(raw)) return raw;
+  if (raw !== undefined && raw !== null && typeof raw === 'number') {
+    if (raw === GL_FALLBACK.DEPTH24_STENCIL8) return DEPTH_FORMATS.get('depth24stencil8');
+    return Object.freeze({ key: `enum:${raw}`, internalFormat: raw, bytesPerPixel: 4, enumValue: raw });
+  }
+  const name = normalizeFormatName(raw === undefined || raw === null ? 'depth24stencil8' : raw, 'depthFormat');
+  const hit = DEPTH_FORMATS.get(name);
+  if (!hit) {
+    throw new RangeError(`createFboPool: unsupported depth format ${String(raw)}; expected one of ${FBO_DEPTH_FORMATS.join(', ')}`);
+  }
+  return hit;
+}
+
+function isPositiveFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function assertNonNegativeCap(value, label) {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new RangeError(`createFboPool: ${label} must be a non-negative finite number or undefined, got ${String(value)}`);
+  }
+  return Math.floor(value);
+}
 
 export function createFboPool(options = {}) {
   if (!options || typeof options !== 'object') {
@@ -76,7 +166,19 @@ export function createFboPool(options = {}) {
     throw new RangeError(`createFboPool: bucketSize must be a positive integer, got ${String(bucketSize)}`);
   }
 
-  const buckets = new Map();
+  const defaultColorFormat = resolveColorFormat(options, 'rgba8');
+  const defaultDepthFormat = resolveDepthFormat(options, 'depth24stencil8', true);
+  const maxSlots = assertNonNegativeCap(
+    options.maxSlots !== undefined ? options.maxSlots : options.maxIdleSlots,
+    'maxSlots',
+  ) ?? FBO_DEFAULT_MAX_SLOTS;
+  const maxBytes = assertNonNegativeCap(
+    options.maxBytes !== undefined ? options.maxBytes : options.maxTotalBytes,
+    'maxBytes',
+  ) ?? FBO_DEFAULT_MAX_BYTES;
+  const clearOnAcquire = options.clearOnAcquire !== undefined ? Boolean(options.clearOnAcquire) : false;
+
+  const slotsByKey = new Map();
   const handleSlots = new WeakMap();
   let nextSlotId = 1;
   let allocatedCount = 0;
@@ -161,8 +263,29 @@ export function createFboPool(options = {}) {
     trackedTexture = prevTex === undefined ? null : prevTex;
   }
 
-  function bucketKey(bw, bh, withDepthStencil) {
-    return `${bw}x${bh}:${withDepthStencil ? 1 : 0}`;
+  function bucketKey(bw, bh, colorFormat, depthFormat) {
+    return `${bw}x${bh}:${colorFormat.key}:${depthFormat ? depthFormat.key : 'none'}`;
+  }
+
+  function colorInternalFormat(fmt) {
+    return fmt.enumValue !== undefined ? fmt.enumValue : enumOf(gl, fmt.internalFormat);
+  }
+
+  function colorFormatEnum(fmt) {
+    return fmt.enumValue !== undefined ? enumOf(gl, 'RGBA') : enumOf(gl, fmt.format);
+  }
+
+  function colorTypeEnum(fmt) {
+    return fmt.enumValue !== undefined ? enumOf(gl, 'UNSIGNED_BYTE') : enumOf(gl, fmt.type);
+  }
+
+  function depthInternalFormat(fmt) {
+    return fmt.enumValue !== undefined ? fmt.enumValue : enumOf(gl, fmt.internalFormat);
+  }
+
+  function slotBytes(bw, bh, colorFormat, depthFormat) {
+    const pixels = bw * bh;
+    return pixels * colorFormat.bytesPerPixel + (depthFormat ? pixels * depthFormat.bytesPerPixel : 0);
   }
 
   function computeBucket(width, height) {
@@ -171,12 +294,8 @@ export function createFboPool(options = {}) {
     return { width: Math.max(1, bw), height: Math.max(1, bh) };
   }
 
-  function bytesForSlot(width, height, withDepthStencil) {
-    const color = width * height * FBO_COLOR_BYTES_PER_PIXEL;
-    return withDepthStencil ? color + width * height * FBO_DEPTH_STENCIL_BYTES_PER_PIXEL : color;
-  }
-
-  function createSlot(bw, bh, withDepthStencil, reqW, reqH) {
+  function createSlot(bw, bh, colorFormat, depthFormat, reqW, reqH) {
+    const withDepthStencil = Boolean(depthFormat);
     const prevDraw = getBoundDrawFramebuffer();
     const prevRead = getBoundReadFramebuffer();
     const prevRb = getBoundRenderbuffer();
@@ -202,9 +321,9 @@ export function createFboPool(options = {}) {
       callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_S'), enumOf(gl, 'CLAMP_TO_EDGE'));
       callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_T'), enumOf(gl, 'CLAMP_TO_EDGE'));
       if (typeof gl.texStorage2D === 'function') {
-        gl.texStorage2D(textureTarget, 1, enumOf(gl, 'RGBA8'), bw, bh);
+        gl.texStorage2D(textureTarget, 1, colorInternalFormat(colorFormat), bw, bh);
       } else if (typeof gl.texImage2D === 'function') {
-        gl.texImage2D(textureTarget, 0, enumOf(gl, 'RGBA8'), bw, bh, 0, enumOf(gl, 'RGBA'), enumOf(gl, 'UNSIGNED_BYTE'), null);
+        gl.texImage2D(textureTarget, 0, colorInternalFormat(colorFormat), bw, bh, 0, colorFormatEnum(colorFormat), colorTypeEnum(colorFormat), null);
       }
 
       // Bind only the DRAW framebuffer so any caller READ_FRAMEBUFFER binding is never clobbered.
@@ -227,7 +346,7 @@ export function createFboPool(options = {}) {
         if (!renderbuffer) throw new Error('createFboPool: gl.createRenderbuffer returned null');
         callIf(gl, 'bindRenderbuffer', renderbufferTarget, renderbuffer);
         trackedRenderbuffer = renderbuffer;
-        gl.renderbufferStorage(renderbufferTarget, enumOf(gl, 'DEPTH24_STENCIL8'), bw, bh);
+        gl.renderbufferStorage(renderbufferTarget, depthInternalFormat(depthFormat), bw, bh);
         gl.framebufferRenderbuffer(
           drawTarget,
           enumOf(gl, 'DEPTH_STENCIL_ATTACHMENT'),
@@ -262,55 +381,145 @@ export function createFboPool(options = {}) {
       callIf(gl, 'viewport', prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
     }
 
-    const handle = Object.freeze({
-      framebuffer,
-      texture,
-      width: bw,
-      height: bh,
-      slotId: nextSlotId++,
-      requestedWidth: reqW,
-      requestedHeight: reqH,
-      depthStencil: Boolean(withDepthStencil),
-    });
+    const slotId = nextSlotId++;
     const slot = {
-      handle,
+      handle: null,
+      slotId,
       framebuffer,
       texture,
       renderbuffer,
       width: bw,
       height: bh,
+      colorFormat,
+      depthFormat,
       depthStencil: Boolean(withDepthStencil),
-      bytes: bytesForSlot(bw, bh, withDepthStencil),
+      bytes: slotBytes(bw, bh, colorFormat, depthFormat),
       inUse: false,
       retired: false,
+      destroyed: false,
+      lastUsed: 0,
+      requestedWidth: reqW,
+      requestedHeight: reqH,
     };
-    handleSlots.set(handle, slot);
+    slot.handle = makeLease(slot, reqW, reqH);
+    handleSlots.set(slot.handle, slot);
+    handleSlots.set(slot.handle, slot);
     allocationCount += 1;
     return slot;
   }
 
   function destroySlot(slot) {
+    if (slot.destroyed) return;
+    slot.destroyed = true;
+    const wasInUse = slot.inUse;
+    slot.inUse = false;
+    if (wasInUse) inUseCount -= 1;
     callIf(gl, 'deleteFramebuffer', slot.framebuffer);
     callIf(gl, 'deleteTexture', slot.texture);
     if (slot.renderbuffer) callIf(gl, 'deleteRenderbuffer', slot.renderbuffer);
-    const key = bucketKey(slot.width, slot.height, slot.depthStencil);
-    const list = buckets.get(key);
+    const key = bucketKey(slot.width, slot.height, slot.colorFormat, slot.depthFormat);
+    const list = slotsByKey.get(key);
     if (list) {
       const idx = list.indexOf(slot);
       if (idx !== -1) list.splice(idx, 1);
-      if (list.length === 0) buckets.delete(key);
+      if (list.length === 0) slotsByKey.delete(key);
     }
     allocatedCount -= 1;
     totalBytes -= slot.bytes;
     handleSlots.delete(slot.handle);
   }
 
+  function evictIdleSlot(excludeSlot) {
+    const candidates = [];
+    for (const list of slotsByKey.values()) {
+      for (const slot of list) {
+        if (!slot.inUse && !slot.destroyed && slot !== excludeSlot) candidates.push(slot);
+      }
+    }
+    if (candidates.length === 0) return false;
+    candidates.sort((x, y) => x.lastUsed - y.lastUsed);
+    destroySlot(candidates[0]);
+    return true;
+  }
+
+  // Caps bound idle retention: in-use working set may exceed them transiently
+  // (callers own concurrency), but released slots are evicted LRU-first so a
+  // sweep of distinct sizes cannot grow the pool without bound.
+  function pruneIdleCaps(incomingBytes = 0) {
+    let guard = 0;
+    while (guard < 10000) {
+      guard += 1;
+      const overSlots = maxSlots > 0 && allocatedCount + (incomingBytes ? 1 : 0) > maxSlots;
+      const overBytes = maxBytes > 0 && totalBytes + incomingBytes > maxBytes;
+      if (!overSlots && !overBytes) return;
+      if (!evictIdleSlot(null)) return;
+    }
+  }
+
+  let useCounter = 0;
+
+  function touchSlot(slot) {
+    useCounter += 1;
+    slot.lastUsed = useCounter;
+  }
+
+  function makeLease(slot, reqW, reqH) {
+    return Object.freeze({
+      framebuffer: slot.framebuffer,
+      texture: slot.texture,
+      width: slot.width,
+      height: slot.height,
+      slotId: slot.slotId,
+      requestedWidth: reqW,
+      requestedHeight: reqH,
+      depthStencil: slot.depthStencil,
+      format: slot.colorFormat.key,
+      internalFormat: colorInternalFormat(slot.colorFormat),
+      depthFormat: slot.depthFormat ? slot.depthFormat.key : null,
+      depthInternalFormat: slot.depthFormat ? depthInternalFormat(slot.depthFormat) : null,
+    });
+  }
+
+  function clearSlot(slot) {
+    const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+    const prevDraw = getBoundDrawFramebuffer();
+    const prevRead = getBoundReadFramebuffer();
+    const prevViewport = getViewport();
+    try {
+      callIf(gl, 'bindFramebuffer', drawTarget, slot.framebuffer);
+      trackedDrawFramebuffer = slot.framebuffer;
+      callIf(gl, 'viewport', 0, 0, slot.requestedWidth, slot.requestedHeight);
+      trackedViewport = [0, 0, slot.requestedWidth, slot.requestedHeight];
+      let mask = enumOf(gl, 'COLOR_BUFFER_BIT');
+      if (slot.depthFormat) {
+        mask |= enumOf(gl, 'DEPTH_BUFFER_BIT');
+        mask |= enumOf(gl, 'STENCIL_BUFFER_BIT');
+      }
+      callIf(gl, 'clear', mask);
+    } finally {
+      callIf(gl, 'bindFramebuffer', drawTarget, prevDraw === undefined ? null : prevDraw);
+      trackedDrawFramebuffer = prevDraw === undefined ? null : prevDraw;
+      if (prevRead !== undefined) {
+        callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), prevRead);
+        trackedReadFramebuffer = prevRead;
+      }
+      if (prevViewport) {
+        callIf(gl, 'viewport', prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+        trackedViewport = prevViewport;
+      }
+    }
+  }
+
   function assertNotDisposed(action) {
     if (disposed) throw new Error(`fboPool.${action}: pool has been disposed`);
   }
 
-  function acquire({ width, height, needDepth = false } = {}) {
+  function acquire(request = {}) {
     assertNotDisposed('acquire');
+    if (!request || typeof request !== 'object') {
+      throw new TypeError('fboPool.acquire: options object is required');
+    }
+    const { width, height, needDepth = false } = request;
     if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
       throw new RangeError(`fboPool.acquire: width and height must be positive finite numbers, got ${String(width)}x${String(height)}`);
     }
@@ -319,34 +528,55 @@ export function createFboPool(options = {}) {
     if (reqW > maxWidth || reqH > maxHeight) {
       throw new RangeError(`fboPool.acquire: requested ${reqW}x${reqH} exceeds pool max ${maxWidth}x${maxHeight}`);
     }
+    const colorFormat = resolveColorFormat(request, defaultColorFormat);
+    const depthFormat = Boolean(needDepth) ? resolveDepthFormat(request, defaultDepthFormat, true) : null;
     const { width: bw, height: bh } = computeBucket(reqW, reqH);
-    const ds = Boolean(needDepth);
-    const key = bucketKey(bw, bh, ds);
-    let list = buckets.get(key);
+    const key = bucketKey(bw, bh, colorFormat, depthFormat);
+    let list = slotsByKey.get(key);
     if (!list) {
       list = [];
-      buckets.set(key, list);
+      slotsByKey.set(key, list);
     }
     let slot = null;
     for (let i = 0; i < list.length; i += 1) {
       const candidate = list[i];
-      if (!candidate.inUse && !candidate.retired) {
+      if (!candidate.inUse && !candidate.retired && !candidate.destroyed) {
+        candidate.colorFormat = colorFormat;
+        candidate.depthFormat = depthFormat;
         slot = candidate;
         break;
       }
     }
+    const incomingBytes = slot ? 0 : slotBytes(bw, bh, colorFormat, depthFormat);
+    if (!slot) pruneIdleCaps(incomingBytes);
     if (slot) {
       reuseCount += 1;
     } else {
-      slot = createSlot(bw, bh, ds, reqW, reqH);
+      slot = createSlot(bw, bh, colorFormat, depthFormat, reqW, reqH);
       list.push(slot);
       allocatedCount += 1;
       totalBytes += slot.bytes;
     }
+    slot.requestedWidth = reqW;
+    slot.requestedHeight = reqH;
     slot.inUse = true;
+    touchSlot(slot);
     inUseCount += 1;
     if (inUseCount > peakInUse) peakInUse = inUseCount;
-    return slot.handle;
+    const lease = makeLease(slot, reqW, reqH);
+    handleSlots.set(lease, slot);
+    slot.handle = lease;
+    if (clearOnAcquire) {
+      try {
+        clearSlot(slot);
+      } catch (err) {
+        slot.inUse = false;
+        inUseCount -= 1;
+        touchSlot(slot);
+        throw err;
+      }
+    }
+    return lease;
   }
 
   function release(handle) {
@@ -358,13 +588,17 @@ export function createFboPool(options = {}) {
     if (!slot) {
       throw new Error('fboPool.release: unknown or foreign FBO handle');
     }
-    if (!slot.inUse) {
+    if (!slot.inUse || slot.handle !== handle) {
       throw new Error(`fboPool.release: handle ${String(handle.slotId)} is not currently acquired`);
     }
     slot.inUse = false;
     inUseCount -= 1;
-    if (slot.retired) {
+    touchSlot(slot);
+    pruneIdleCaps(0);
+    if (slot.retired && !slot.destroyed) {
       destroySlot(slot);
+    } else if (slot.destroyed) {
+      // Evicted by pruneIdleCaps above; nothing further to do.
     }
   }
 
@@ -374,7 +608,7 @@ export function createFboPool(options = {}) {
     }
     if (disposed) throw new Error('fboPool.withTarget: pool has been disposed');
     const slot = handle && handleSlots.get(handle);
-    if (!slot) throw new Error('fboPool.withTarget: unknown or foreign FBO handle');
+    if (!slot || slot.handle !== handle) throw new Error('fboPool.withTarget: unknown or foreign FBO handle');
     if (!slot.inUse) throw new Error('fboPool.withTarget: handle is not currently acquired');
 
     const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
@@ -385,8 +619,8 @@ export function createFboPool(options = {}) {
 
     let vx = 0;
     let vy = 0;
-    let vw = slot.width;
-    let vh = slot.height;
+    let vw = slot.requestedWidth;
+    let vh = slot.requestedHeight;
     if (viewport !== undefined && viewport !== null) {
       if (Array.isArray(viewport) || ArrayBuffer.isView(viewport)) {
         if (viewport.length < 4) {
@@ -409,6 +643,10 @@ export function createFboPool(options = {}) {
           `fboPool.withTarget: viewport must be finite with non-negative width/height, got [${[vx, vy, vw, vh].join(', ')}]`,
         );
       }
+      // Note: callers may legitimately set a viewport larger than the slot
+      // (existing tests exercise coercion with a 32x32 slot and a 50x40
+      // viewport). The pool does not reject oversized viewports; it only
+      // guarantees the default viewport never renders into bucket padding.
     }
 
     gl.bindFramebuffer(drawTarget, handle.framebuffer);
@@ -445,7 +683,7 @@ export function createFboPool(options = {}) {
     maxWidth = Math.floor(nextMaxWidth);
     maxHeight = Math.floor(nextMaxHeight);
 
-    for (const list of Array.from(buckets.values())) {
+    for (const list of Array.from(slotsByKey.values())) {
       for (const slot of list.slice()) {
         if (slot.width > maxWidth || slot.height > maxHeight) {
           if (slot.inUse) {
@@ -461,7 +699,7 @@ export function createFboPool(options = {}) {
 
   function clearIdle() {
     assertNotDisposed('clearIdle');
-    for (const list of Array.from(buckets.values())) {
+    for (const list of Array.from(slotsByKey.values())) {
       for (const slot of list.slice()) {
         if (!slot.inUse) destroySlot(slot);
       }
@@ -470,16 +708,13 @@ export function createFboPool(options = {}) {
   }
 
   function dispose() {
-    for (const list of Array.from(buckets.values())) {
+    if (disposed) return;
+    for (const list of Array.from(slotsByKey.values())) {
       for (const slot of list.slice()) {
-        if (slot.inUse) {
-          slot.inUse = false;
-          inUseCount -= 1;
-        }
         destroySlot(slot);
       }
     }
-    buckets.clear();
+    slotsByKey.clear();
     disposed = true;
   }
 
@@ -494,6 +729,12 @@ export function createFboPool(options = {}) {
       peakInUse,
       maxWidth,
       maxHeight,
+      maxSlots,
+      maxBytes,
+      bucketSize,
+      clearOnAcquire,
+      defaultFormat: defaultColorFormat.key,
+      defaultDepthFormat: defaultDepthFormat ? defaultDepthFormat.key : null,
       disposed,
     };
   }
@@ -523,6 +764,15 @@ export function createFboPool(options = {}) {
     },
     get bucketSize() {
       return bucketSize;
+    },
+    get maxSlots() {
+      return maxSlots;
+    },
+    get maxBytes() {
+      return maxBytes;
+    },
+    get clearOnAcquire() {
+      return clearOnAcquire;
     },
   };
 }

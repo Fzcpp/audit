@@ -425,8 +425,13 @@ function splitTopLevel(text, sep) {
   out.push(cur);
   return out;
 }
+/** DOMString 转换（WebIDL）：null→"null"、undefined→"undefined"，不匹配而非空选择器抛错。 */
+function toSelectorString(selector) {
+  if (typeof selector === 'symbol') throw new SelectorSyntaxError('selector must not be a Symbol', selector);
+  return String(selector);
+}
 export function parseSelectorGroup(selector) {
-  const s = String(selector == null ? '' : selector).trim();
+  const s = toSelectorString(selector).trim();
   if (!s) throw new SelectorSyntaxError('selector must not be empty', selector);
   return splitTopLevel(s, ',').map((part) => {
     const t = part.trim();
@@ -488,7 +493,7 @@ function compileIdList(groups) {
   return ids.length ? ids : null;
 }
 export function compileSelector(selector) {
-  const key = String(selector == null ? '' : selector);
+  const key = toSelectorString(selector);
   const cached = COMPILED_SELECTOR_CACHE.get(key);
   if (cached) return cached;
   let groups;
@@ -1095,6 +1100,10 @@ export function queryOne(root, selector, includeRoot) {
   if (compiled.idList && compiled.idList.length === 1 && isDocumentScope(root, includeRoot)) {
     return queryDocumentById(root, compiled.idList[0]);
   }
+  // Multi-#id lists (e.g. "#note, #a") have no single-id fast path and fall
+  // through to the tree-order scan below: matchesAnyGroup checks each element
+  // in depth-first pre-order, so the result is the tree-order first match —
+  // never list-order or reverse order (M1023 review P2-2: no dedicated branch).
   const groups = compiled.groups;
   for (const el of collectElements(root, includeRoot)) {
     if (matchesAnyGroup(el, groups, root)) return el;
@@ -1102,12 +1111,35 @@ export function queryOne(root, selector, includeRoot) {
   return null;
 }
 export function matchesElement(el, selector, scopeRoot = el) {
+  if (!isElement(el)) {
+    // 非元素恒不匹配；选择器仍须求值以便无效语法抛错（与 DOM 一致）。
+    compileSelector(selector);
+    return false;
+  }
   const compiled = compileSelector(selector);
   if (compiled.idList) {
-    if (!isElement(el)) return false;
     const id = readAttr(el, 'id');
     return compiled.idList.includes(id);
   }
   return matchesAnyGroup(el, compiled.groups, scopeRoot);
+}
+/** closest 助手（nodes.mjs 调用）：自 el 起沿祖先链逐个求值。WHATWG DOM
+ *  Element.closest 步骤以「scoping root this」对每个候选求值——:scope 在整条
+ *  祖先链上恒绑定调用起点 el（el.closest(':scope') 命中起点自身；祖先候选
+ *  永不等于 :scope，除非候选即 el 本身）。选择器预编译一次，无效语法在遍历前
+ *  抛错，与 Element.matches 对同一选择器的抛错口径一致。逐候选以候选自身为
+ *  :scope 的求值是 Element.matches 的语义（候选即 this 时两者一致）。 */
+export function closestMatch(el, selector) {
+  const compiled = compileSelector(selector);
+  let cur = el;
+  while (cur && cur.nodeType === 1) {
+    if (compiled.idList) {
+      if (compiled.idList.includes(readAttr(cur, 'id'))) return cur;
+    } else if (matchesAnyGroup(cur, compiled.groups, el)) {
+      return cur;
+    }
+    cur = cur.parentNode;
+  }
+  return null;
 }
 export { STRUCTURAL_PSEUDOS, STATE_PSEUDOS };

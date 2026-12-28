@@ -1410,6 +1410,7 @@ export function createCompositePipeline(options = {}) {
       const rawPresent = passSnap && typeof passSnap.present === 'function' ? passSnap.present : null;
       const rawRelease = passSnap && typeof passSnap.release === 'function' ? passSnap.release : null;
       let released = false;
+      let presentDone = false;
       const releaseOnce = () => {
         if (released) return;
         released = true;
@@ -1418,8 +1419,29 @@ export function createCompositePipeline(options = {}) {
           try { rawRelease(); } catch { /* best-effort */ }
         }
       };
+      // M1032: once a present succeeds, the pass's own present() has already
+      // released the snapshot lease (backdrop/filter presentSegment releases
+      // its pool handle after applying, even on throw). Re-presenting would
+      // either re-acquire under a dead texture or sample a pooled texture that
+      // another pass may have recycled as a draw target — a feedback loop.
+      // Fail closed instead; releasing is always safe and idempotent.
       const present = (presentCtx, presentOpts = {}) => {
         const presentCallOpts = presentOpts && typeof presentOpts === 'object' ? presentOpts : {};
+        if (presentDone) {
+          releaseOnce();
+          const presentThrow = presentCallOpts.throwOnError !== undefined
+            ? Boolean(presentCallOpts.throwOnError)
+            : (presentCallOpts.errorMode === 'return' ? false : factoryThrowOnError);
+          const presentErr = makeError(
+            COMPOSITE_PIPELINE_ERROR_CODES.FAILED,
+            'createCompositePipeline.snapshot.present: segment already presented; the snapshot lease has been released and must not be re-presented',
+            { stage: 'snapshot', phase: 'pre-draw-snapshot' },
+            undefined,
+            Error,
+          );
+          if (presentThrow) throw presentErr;
+          return makeFailureResult(presentErr, exec);
+        }
         // A consumer wrapping handle.composite (test spies / host hooks as in
         // assembly tests) must still observe this segment through
         // composite(ctx). Only a single-segment frame is forwarded: multiple
@@ -1468,6 +1490,7 @@ export function createCompositePipeline(options = {}) {
           } finally {
             releaseOnce();
           }
+          presentDone = true;
           let normalizedWrapped = result;
           if (result && result.backdropResult === undefined
             && (result.appliedCount !== undefined || result.itemCount !== undefined || result.skippedCount !== undefined)) {
@@ -1515,6 +1538,7 @@ export function createCompositePipeline(options = {}) {
         } finally {
           releaseOnce();
         }
+        presentDone = true;
         let normalized = result;
         if (result && result.backdropResult === undefined
           && (result.appliedCount !== undefined || result.itemCount !== undefined || result.skippedCount !== undefined)) {

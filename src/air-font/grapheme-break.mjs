@@ -216,6 +216,10 @@ function graphemeClass(cp) {
 /**
  * 创建有状态逐码点馈入的字素簇连接判定器：按文本顺序对每个码点调用返回的函数，
  * 返回 true 表示该码点与前一码点属于同一扩展字素簇（与 Intl.Segmenter 扩展字素簇口径对拍验证）。
+ * 入参为码点（`String.prototype.codePointAt` 口径）：合法代理对由调用方合并为
+ * 超过 U+FFFF 的码点后喂入，孤立代理码元（U+D800–U+DFFF）按普通码点喂入即各自成簇。
+ * 纯区间表实现，不依赖 `Intl.Segmenter`，微信小游戏环境无该 API 时同样成立
+ * （`Intl.Segmenter` 仅作测试期 oracle 对拍，见 test/air-font/grapheme-spec-*.test.mjs）。
  */
 export function createGraphemeTracker() {
   let prevCp = -1;
@@ -232,7 +236,8 @@ export function createGraphemeTracker() {
     let join = false;
 
     if (prevCp >= 0) {
-      if (prevCls === "C" || c === "C") join = false; // GB4 / GB5
+      if (prevCp === 0x0d && cp === 0x0a) join = true; // GB3 CR × LF（须先于 GB4/GB5 的 Control 断行）
+      else if (prevCls === "C" || c === "C") join = false; // GB4 / GB5
       else if (c === "E") join = true; // GB9 / GB9a（SpacingMark / ZWJ 同在 E 类）
       else if (prevCls === "L" && (c === "L" || c === "V" || c === "LV" || c === "LVT")) join = true; // GB6
       else if ((prevCls === "LV" || prevCls === "V") && (c === "V" || c === "T")) join = true; // GB7
@@ -263,5 +268,52 @@ export function createGraphemeTracker() {
     prevCls = c;
     return join;
   };
+}
+
+/**
+ * 按扩展字素簇切分字符串并返回簇文本数组（拼接必恒等还原原文）。
+ * 以码点迭代喂入 tracker，故合法代理对（表情等超 BMP 字符）恒为单簇的一员、
+ * 永不被拆成两个半码元；字符串中的孤立代理码元按 Intl.Segmenter 口径各自成簇
+ * （其后若紧跟组合记号仍按 GB9 并入，如 "\uD83D\u0301" 为单簇）。
+ * 空串 / null / undefined 返回 []；其余非字符串抛 TypeError。
+ */
+export function splitGraphemeClusters(text) {
+  if (text === null || text === undefined || text === '') return [];
+  if (typeof text !== 'string') throw new TypeError('splitGraphemeClusters: text must be a string');
+  const feed = createGraphemeTracker();
+  const clusters = [];
+  let start = 0;
+  let index = 0;
+  for (const ch of text) {
+    const joined = feed(ch.codePointAt(0));
+    if (!joined && index > start) {
+      clusters.push(text.slice(start, index));
+      start = index;
+    }
+    index += ch.length;
+  }
+  if (index > start) clusters.push(text.slice(start, index));
+  return clusters;
+}
+
+/**
+ * 返回文本的扩展字素簇边界（UTF-16 码元下标数组，含首尾 0 与 text.length）。
+ * 供 letter-spacing / 软折行等消费方核对断点：合法断点只能落在返回集合内，
+ * 代理对内部、VS16 / ZWJ 序列内部、区域指示符对内部与 CR–LF 之间都不在集合中。
+ * 空串 / null / undefined 返回 []；其余非字符串抛 TypeError。
+ */
+export function graphemeClusterBoundaries(text) {
+  if (text === null || text === undefined || text === '') return [];
+  if (typeof text !== 'string') throw new TypeError('graphemeClusterBoundaries: text must be a string');
+  const feed = createGraphemeTracker();
+  const boundaries = [0];
+  let index = 0;
+  for (const ch of text) {
+    const joined = feed(ch.codePointAt(0));
+    if (!joined && index > 0) boundaries.push(index);
+    index += ch.length;
+  }
+  if (index > 0) boundaries.push(index);
+  return boundaries;
 }
 

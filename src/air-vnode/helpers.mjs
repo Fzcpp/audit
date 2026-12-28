@@ -107,7 +107,17 @@ export function canonicalSvgTagName(tag) {
   const raw = String(tag == null ? '' : tag);
   if (/[A-Z]/.test(raw)) return raw;
   const lower = raw.toLowerCase();
-  return SVG_TAG_CASE_MAP[lower] || lower;
+  return Object.prototype.hasOwnProperty.call(SVG_TAG_CASE_MAP, lower)
+    ? SVG_TAG_CASE_MAP[lower] : lower;
+}
+
+function compareByCreation(x, y) {
+  const ix = x && typeof x.nodeId === 'number' ? x.nodeId : null;
+  const iy = y && typeof y.nodeId === 'number' ? y.nodeId : null;
+  if (ix !== null && iy !== null) return ix - iy;
+  if (ix !== null) return -1;
+  if (iy !== null) return 1;
+  return 0;
 }
 
 /** 文档树顺序比较（同树节点；a 在 b 前返回负数）。 */
@@ -125,8 +135,14 @@ export function compareTreeOrder(a, b) {
   for (let i = 0; i < len; i++) {
     if (pa[i] !== pb[i]) {
       const parent = pa[i - 1];
-      const sibs = parent && parent.childNodes ? parent.childNodes : [];
-      return sibs.indexOf(pa[i]) - sibs.indexOf(pb[i]);
+      const cn = parent && parent.childNodes;
+      const sibs = cn && typeof cn.indexOf === 'function' ? cn : [];
+      const ia = sibs.indexOf(pa[i]);
+      const ib = sibs.indexOf(pb[i]);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return compareByCreation(pa[i], pb[i]);
     }
   }
   return pa.length - pb.length;
@@ -204,10 +220,9 @@ export const SVG_ATTR_CASE_MAP = Object.freeze({
  * @returns {string}
  */
 export function canonicalAttrName(name, isSvg) {
-  const lower = String(name).toLowerCase();
-  if (isSvg) {
-    const mapped = SVG_ATTR_CASE_MAP[lower];
-    if (mapped) return mapped;
+  const lower = String(name == null ? '' : name).toLowerCase();
+  if (isSvg && Object.prototype.hasOwnProperty.call(SVG_ATTR_CASE_MAP, lower)) {
+    return SVG_ATTR_CASE_MAP[lower];
   }
   return lower;
 }
@@ -226,7 +241,7 @@ export function isAncestorFieldsetDisabled(el) {
   let cur = el.parentNode;
   while (cur) {
     if (cur.nodeType === 1 && cur._tagLower === 'fieldset') {
-      if (cur._attrs && cur._attrs.has('disabled')) {
+      if (cur._attrs && typeof cur._attrs.has === 'function' && cur._attrs.has('disabled')) {
         // 直接子级 legend 中的后代豁免（仅当该 legend 是首个 legend element 子级）。
         let par = el.parentNode;
         let inFirstLegend = false;

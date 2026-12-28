@@ -39,7 +39,7 @@ test('flex row: white-space nowrap label reuses the intrinsic measurement at nar
 
 test('flex row: overflowing wrapping label still measures at maxWidth and splits into lines', () => {
   const label = text('ABCD');
-  const child = el({}, [label]);
+  const child = el({ minWidth: 0 }, [label]);
   const root = el({ display: 'flex', flexDirection: 'row', width: 20, height: 40 }, [child]);
   const measureTextRun = charMeasurer(10, 20);
   const res = layout(root, { measureTextRun });

@@ -230,7 +230,7 @@ test('M935 repeat-x/repeat-y/no-repeat survive the adapter pass-through path', (
   assert.equal(mixed[1].backgroundRepeat, undefined, 'carrier-free sibling stays untouched');
 });
 
-test('M935 repeat flags survive the conic rewrite path', () => {
+test('M935 repeat flags survive the conic conversion path (M974)', () => {
   const conicLayer = {
     type: 'gradient',
     gradient: {
@@ -243,7 +243,7 @@ test('M935 repeat flags survive the conic rewrite path', () => {
     repeat: 'no-repeat',
   };
   const out = adaptBackgroundLayersForPaint([conicLayer]);
-  assert.equal(out[0].type, 'conic-gradient');
+  assert.equal(out[0].type, 'gradient', 'readable conic converts to a paintable layer carrying the flags');
   assert.deepEqual(out[0].backgroundRepeat, { x: 'no-repeat', y: 'no-repeat' });
   assert.ok(Array.isArray(out[0].conicStops), 'M899 conic stamps still attach');
 

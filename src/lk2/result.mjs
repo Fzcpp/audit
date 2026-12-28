@@ -22,16 +22,288 @@ export const RESULT_STATS_FIELDS = Object.freeze([
   'templateBytes',
 ]);
 
+function safeOptionGet(obj, key) {
+  if (obj === null || obj === undefined) return undefined;
+  const type = typeof obj;
+  if (type !== 'object' && type !== 'function') return undefined;
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function safeReadProp(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return undefined;
+  }
+}
+
+function readState(obj, key, label) {
+  try {
+    return obj[key];
+  } catch {
+    throw new TypeError(`${label}: could not read ${key}`);
+  }
+}
+
+function isSafeNonNegativeInt(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+const SOA_META_WRITE_FIELDS = [
+  'frameId', 'status', 'flags', 'fullSnapshot',
+  'frameStamp', 'boxCount', 'lineGroupCount', 'lineCount', 'removedCount',
+];
+
+function findDescriptor(obj, key) {
+  let cur = obj;
+  while (cur !== null && cur !== undefined) {
+    const desc = Object.getOwnPropertyDescriptor(cur, key);
+    if (desc !== undefined) return desc;
+    cur = Object.getPrototypeOf(cur);
+  }
+  return undefined;
+}
+
+function assertWritableDataField(obj, key, label) {
+  let desc;
+  try {
+    desc = findDescriptor(obj, key);
+  } catch {
+    throw new TypeError(`readResultToSoA: ${label} must be writable (use createResultSoA())`);
+  }
+  if (desc === undefined) {
+    let extensible;
+    try {
+      extensible = Object.isExtensible(obj);
+    } catch {
+      throw new TypeError(`readResultToSoA: ${label} must be writable (use createResultSoA())`);
+    }
+    if (!extensible) {
+      throw new TypeError(`readResultToSoA: ${label} must be writable (use createResultSoA())`);
+    }
+    return;
+  }
+  if (!('value' in desc) || desc.writable !== true) {
+    throw new TypeError(`readResultToSoA: ${label} must be writable (use createResultSoA())`);
+  }
+}
+
+function assertSoaMetaWritable(soa) {
+  for (const field of SOA_META_WRITE_FIELDS) {
+    assertWritableDataField(soa, field, `soa.${field}`);
+  }
+}
+
+function assertSoaStatsWritable(stats) {
+  for (let i = 0; i < 8; i += 1) {
+    assertWritableDataField(stats, String(i), 'soa.stats');
+  }
+}
+
+function assertSoaSectionsWritable(soa, counts) {
+  const statics = [
+    'boxDirtyStamp', 'lineDirtyStamp', 'removedSlots',
+    'boxIds', 'boxFlags', 'boxRect', 'boxContent',
+    'lineNodeIds', 'lineNodeRev', 'nodeLineOffset', 'nodeLineCount',
+    'lineStart', 'lineEnd', 'lineX', 'lineWidth',
+    'lineBaseline', 'removedIds',
+  ];
+  for (const name of statics) {
+    let arr;
+    try {
+      arr = soa[name];
+    } catch {
+      throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+    }
+    if (arr === undefined || arr === null) continue;
+    const isIdx = (idx) => {
+      if (typeof idx !== 'number' || !Number.isInteger(idx) || idx < 0) return;
+      const isTypedView = ArrayBuffer.isView(arr);
+      if (isTypedView) return;
+      let desc;
+      try {
+        desc = findDescriptor(arr, String(idx));
+      } catch {
+        throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+      }
+      if (desc === undefined || desc === null) {
+        let arrExtensible;
+        try {
+          arrExtensible = Object.isExtensible(arr);
+        } catch {
+          throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+        }
+        if (!arrExtensible) {
+          throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+        }
+        return;
+      }
+      if (!('value' in desc) || desc.writable !== true) {
+        throw new TypeError(`readResultToSoA: soa.${name} must be writable (use createResultSoA())`);
+      }
+    };
+    if (name === 'boxDirtyStamp' || name === 'lineDirtyStamp' || name === 'removedSlots') {
+      if (counts.removedCount > 0) isIdx(0);
+      if (counts.boxCount > 0 && name !== 'removedSlots') isIdx(0);
+      if (counts.lineGroupCount > 0 && name === 'lineDirtyStamp') isIdx(0);
+    } else if (name === 'removedIds') {
+      if (counts.removedCount > 0) isIdx(0);
+    } else if (name.startsWith('box')) {
+      if (counts.boxCount > 0) isIdx(0);
+    } else if (name.startsWith('lineNode') || name.startsWith('nodeLine')) {
+      if (counts.lineGroupCount > 0) isIdx(0);
+    } else {
+      if (counts.lineCount > 0) isIdx(0);
+    }
+  }
+}
+
+function readNonNegIntOption(obj, key, label) {
+  const value = safeOptionGet(obj, key);
+  if (value === undefined) return undefined;
+  if (!isSafeNonNegativeInt(value)) {
+    throw new TypeError(`${label}: ${key} must be a non-negative safe integer`);
+  }
+  return value + 0;
+}
+
+function readByteLengthOption(obj, label) {
+  const value = safeOptionGet(obj, 'byteLength');
+  if (value === undefined) return undefined;
+  if (!isSafeNonNegativeInt(value)) {
+    throw new TypeError(`${label}: byteLength must be a non-negative safe integer`);
+  }
+  return value + 0;
+}
+
+function readExpectedFrameIdOption(obj, label) {
+  const value = safeOptionGet(obj, 'expectedFrameId');
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new TypeError(`${label}: expectedFrameId must be a u32 integer`);
+  }
+  return value + 0;
+}
+
+function readAllowNonZeroStatus(obj) {
+  return safeOptionGet(obj, 'allowNonZeroStatus') === true;
+}
+
+function readIdToSlotForCreate(obj) {
+  const value = safeOptionGet(obj, 'idToSlot');
+  if (value === undefined || value === null) return null;
+  let length;
+  try {
+    length = value.length;
+  } catch {
+    throw new TypeError('createResultSoA idToSlot: expected Uint32Array-like mapping (value = slot + 1, 0 = none)');
+  }
+  if (!isSafeNonNegativeInt(length)) {
+    throw new TypeError('createResultSoA idToSlot: expected Uint32Array-like mapping (value = slot + 1, 0 = none)');
+  }
+  return value;
+}
+
+function readIdToSlotFromSoa(soa, label) {
+  let value;
+  try {
+    value = soa.idToSlot;
+  } catch {
+    throw new TypeError(`${label}: soa.idToSlot must be Uint32Array-like or null`);
+  }
+  if (value === undefined || value === null) return null;
+  let length;
+  try {
+    length = value.length;
+  } catch {
+    throw new TypeError(`${label}: soa.idToSlot must be Uint32Array-like or null`);
+  }
+  if (!isSafeNonNegativeInt(length)) {
+    throw new TypeError(`${label}: soa.idToSlot must be Uint32Array-like or null`);
+  }
+  return value;
+}
+
+function readIdToSlotFromOptions(obj) {
+  const value = safeOptionGet(obj, 'idToSlot');
+  if (value === undefined || value === null) return null;
+  return value;
+}
+
+function validateIdToSlotLength(idToSlot, label) {
+  if (idToSlot === null || idToSlot === undefined) return null;
+  let length;
+  try {
+    length = idToSlot.length;
+  } catch {
+    throw new TypeError(`${label}: idToSlot must be Uint32Array-like or null`);
+  }
+  if (!isSafeNonNegativeInt(length)) {
+    throw new TypeError(`${label}: idToSlot must be Uint32Array-like or null`);
+  }
+  return idToSlot;
+}
+
+function readMappedSlot(idToSlot, id, capacity, label) {
+  let mapped;
+  try {
+    mapped = idToSlot[id];
+  } catch {
+    throw new TypeError(`${label}: idToSlot[${id}] must be a u32 integer mapping`);
+  }
+  if (typeof mapped !== 'number' || !Number.isInteger(mapped) || mapped < 0 || mapped > 0xffffffff) {
+    throw new TypeError(`${label}: idToSlot[${id}] must be a u32 integer mapping (value = slot + 1, 0 = none), got ${typeof mapped}`);
+  }
+  const slot = mapped + 0 - 1;
+  if (slot >= capacity) {
+    throw new RangeError(`${label}: idToSlot[${id}] slot ${slot} exceeds capacity ${capacity}`);
+  }
+  return slot;
+}
+
+function isPlainCreateOptions(obj) {
+  if (obj === null || obj === undefined) return true;
+  let isView = false;
+  try {
+    isView = ArrayBuffer.isView(obj);
+  } catch {
+    isView = false;
+  }
+  if (isView) return false;
+  if (obj instanceof Number || obj instanceof String || obj instanceof Boolean) return false;
+  const type = typeof obj;
+  return type === 'object' && !Array.isArray(obj);
+}
+
 export class Lko2DecodeError extends Error {
   constructor(message, info = {}) {
     super(message);
-    this.name = 'Lko2DecodeError';
-    this.code = info.code || 'LKO2_DECODE_ERROR';
-    if (info.offset !== undefined) this.offset = info.offset;
-    if (info.byteLength !== undefined) this.byteLength = info.byteLength;
-    if (info.status !== undefined) this.status = info.status;
-    if (info.frameId !== undefined) this.frameId = info.frameId;
-    if (info.stats !== undefined) this.stats = info.stats;
+    Object.defineProperty(this, 'name', {
+      value: 'Lko2DecodeError',
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+    const infoObj = info !== null && (typeof info === 'object' || typeof info === 'function') ? info : {};
+    const fields = ['code', 'offset', 'byteLength', 'status', 'frameId', 'stats'];
+    const values = {};
+    for (const field of fields) {
+      try {
+        values[field] = infoObj[field];
+      } catch {
+        values[field] = undefined;
+      }
+    }
+    this.code = typeof values.code === 'string' && values.code.length > 0 ? values.code : 'LKO2_DECODE_ERROR';
+    if (values.offset !== undefined) this.offset = values.offset;
+    if (values.byteLength !== undefined) this.byteLength = values.byteLength;
+    if (values.status !== undefined) this.status = values.status;
+    if (values.frameId !== undefined) this.frameId = values.frameId;
+    if (values.stats !== undefined) this.stats = values.stats;
   }
 }
 
@@ -152,12 +424,13 @@ function parseHeader(scanner, options, label) {
   }
   const stats = new Array(8);
   for (let i = 0; i < 8; i += 1) stats[i] = scanner.varint(`stats[${RESULT_STATS_FIELDS[i]}]`);
-  if (options.expectedFrameId !== undefined) {
-    if (!Number.isInteger(options.expectedFrameId) || options.expectedFrameId < 0 || options.expectedFrameId > 0xffffffff) {
+  const expectedFrameId = options.expectedFrameId;
+  if (expectedFrameId !== undefined) {
+    if (typeof expectedFrameId !== 'number' || !Number.isInteger(expectedFrameId) || expectedFrameId < 0 || expectedFrameId > 0xffffffff) {
       throw new TypeError(`${label}: expectedFrameId must be a u32 integer`);
     }
-    if (frameId !== options.expectedFrameId) {
-      throw new Lko2DecodeError(`${label}: frame_id mismatch: result has ${frameId}, expected ${options.expectedFrameId}`, {
+    if (frameId !== expectedFrameId) {
+      throw new Lko2DecodeError(`${label}: frame_id mismatch: result has ${frameId}, expected ${expectedFrameId}`, {
         code: 'FRAME_ID_MISMATCH',
         offset: scanner.pos,
         byteLength: scanner.length,
@@ -191,10 +464,27 @@ function scanSections(scanner, header, limits, options) {
   };
   const mapSlot = (id, what, ordinal) => {
     if (idToSlot) {
-      if (id >= idToSlot.length) {
-        scanner.error('ID_UNMAPPED', `${what}: node id ${id} out of SoA idToSlot range (length=${idToSlot.length})`);
+      let mapLength;
+      try {
+        mapLength = idToSlot.length;
+      } catch {
+        throw new TypeError(`${label}: idToSlot must be Uint32Array-like or null`);
       }
-      const mapped = idToSlot[id];
+      if (!isSafeNonNegativeInt(mapLength)) {
+        throw new TypeError(`${label}: idToSlot must be Uint32Array-like or null`);
+      }
+      if (id >= mapLength) {
+        scanner.error('ID_UNMAPPED', `${what}: node id ${id} out of SoA idToSlot range (length=${mapLength})`);
+      }
+      let mapped;
+      try {
+        mapped = idToSlot[id];
+      } catch {
+        throw new TypeError(`${label}: idToSlot[${id}] must be a u32 integer mapping`);
+      }
+      if (typeof mapped !== 'number' || !Number.isInteger(mapped) || mapped < 0 || mapped > 0xffffffff) {
+        throw new TypeError(`${label}: idToSlot[${id}] must be a u32 integer mapping (value = slot + 1, 0 = none)`);
+      }
       if (mapped === 0) scanner.error('ID_UNMAPPED', `${what}: node id ${id} not mapped in SoA idToSlot`);
       const slot = mapped - 1;
       if (slot >= capacity) {
@@ -315,70 +605,129 @@ function resolveView(source, byteLengthOrSoa, soaOrOptions, maybeOptions, label)
     const soa = soaOrOptions;
     options = maybeOptions || {};
     byteLength = byteLengthOrSoa;
-    if (!Number.isInteger(source) || source < 0) throw new RangeError(`${label}: result pointer must be a non-negative integer, got ${source}`);
-    if (!Number.isInteger(byteLength) || byteLength < 0) throw new RangeError(`${label}: byteLength must be a non-negative integer, got ${byteLength}`);
-    let memory = options.memory || (soa && soa.memory);
-    if (!memory && options && options.buffer && typeof options.buffer.byteLength === 'number') memory = options;
-    const buffer = memory && memory.buffer;
-    if (!buffer || typeof buffer.byteLength !== 'number') {
+    if (!isSafeNonNegativeInt(source)) throw new RangeError(`${label}: result pointer must be a non-negative integer, got ${source}`);
+    if (!isSafeNonNegativeInt(byteLength)) throw new RangeError(`${label}: byteLength must be a non-negative integer, got ${typeof byteLength === 'number' ? byteLength : typeof byteLength}`);
+    const ptr = source + 0;
+    const len = byteLength + 0;
+    let memory = safeOptionGet(options, 'memory');
+    if (!memory && soa !== null && (typeof soa === 'object' || typeof soa === 'function')) {
+      memory = safeOptionGet(soa, 'memory');
+    }
+    if (!memory && options !== null && (typeof options === 'object' || typeof options === 'function')) {
+      const buf = safeOptionGet(options, 'buffer');
+      if (buf !== null && buf !== undefined && typeof safeOptionGet(buf, 'byteLength') === 'number') memory = options;
+    }
+    const buffer = memory !== null && memory !== undefined ? safeOptionGet(memory, 'buffer') : undefined;
+    const bufferByteLength = buffer !== null && buffer !== undefined ? safeOptionGet(buffer, 'byteLength') : undefined;
+    if (!buffer || typeof bufferByteLength !== 'number' || !Number.isSafeInteger(bufferByteLength) || bufferByteLength < 0) {
       throw new TypeError(`${label}: pointer input requires options.memory (WebAssembly.Memory)`);
     }
-    if (source + byteLength > buffer.byteLength) {
-      throw new RangeError(`${label}: result range [${source}, ${source + byteLength}) exceeds wasm memory (${buffer.byteLength})`);
+    if (ptr > bufferByteLength || len > bufferByteLength - ptr) {
+      throw new RangeError(`${label}: result range [${ptr}, ${ptr + len}) exceeds wasm memory (${bufferByteLength})`);
     }
-    view = new DataView(buffer, source, byteLength);
-    return { view, byteLength, soa, options };
+    view = new DataView(buffer, ptr, len);
+    return { view, byteLength: len, soa, options };
   }
-  let bytes = asUint8Array(source);
+  if (source === null || source === undefined || (typeof source !== 'object' && typeof source !== 'function')) {
+    throw new TypeError('Expected a Uint8Array or ArrayBuffer');
+  }
+  let bytes;
+  try {
+    bytes = asUint8Array(source);
+  } catch {
+    throw new TypeError('Expected a Uint8Array or ArrayBuffer');
+  }
   let soa;
-  if (byteLengthOrSoa !== null && typeof byteLengthOrSoa === 'object' && !ArrayBuffer.isView(byteLengthOrSoa)) {
+  const isOptionsObject = byteLengthOrSoa !== null && typeof byteLengthOrSoa === 'object' && !ArrayBuffer.isView(byteLengthOrSoa);
+  if (isOptionsObject) {
     soa = byteLengthOrSoa;
     options = soaOrOptions || {};
-    byteLength = bytes.byteLength;
+    const optByteLength = readByteLengthOption(options, label);
+    if (optByteLength !== undefined) {
+      if (optByteLength > bytes.byteLength) {
+        throw new RangeError(`${label}: byteLength ${optByteLength} exceeds source length ${bytes.byteLength}`);
+      }
+      byteLength = optByteLength;
+    } else {
+      byteLength = bytes.byteLength;
+    }
   } else {
-    byteLength = byteLengthOrSoa === undefined ? bytes.byteLength : byteLengthOrSoa;
     soa = soaOrOptions;
     options = maybeOptions || {};
-    if (!Number.isInteger(byteLength) || byteLength < 0) throw new RangeError(`${label}: byteLength must be a non-negative integer, got ${byteLength}`);
+    if (byteLengthOrSoa === undefined) {
+      const optByteLength = readByteLengthOption(options, label);
+      byteLength = optByteLength === undefined ? bytes.byteLength : optByteLength;
+    } else if (byteLengthOrSoa === null) {
+      byteLength = bytes.byteLength;
+    } else {
+      byteLength = byteLengthOrSoa;
+    }
+    if (!isSafeNonNegativeInt(byteLength)) throw new RangeError(`${label}: byteLength must be a non-negative integer, got ${typeof byteLength === 'number' ? byteLength : typeof byteLength}`);
+    byteLength = byteLength + 0;
     if (byteLength > bytes.byteLength) {
       throw new RangeError(`${label}: byteLength ${byteLength} exceeds source length ${bytes.byteLength}`);
     }
-  }
-  if (bytes.byteOffset + byteLength > bytes.byteLength) {
-    throw new RangeError(`${label}: byte range exceeds source buffer`);
   }
   view = new DataView(bytes.buffer, bytes.byteOffset, byteLength);
   return { view, byteLength, soa, options };
 }
 
-function normalizeOptions(options) {
-  const opts = options || {};
-  const maxCount = opts.maxCount === undefined ? MAX_RESULT_COUNT : opts.maxCount;
-  if (!Number.isInteger(maxCount) || maxCount < 0) throw new TypeError('maxCount must be a non-negative integer');
+function normalizeOptions(options, label = 'options') {
+  const rawMaxCount = readNonNegIntOption(options, 'maxCount', label);
+  const maxCount = rawMaxCount === undefined ? MAX_RESULT_COUNT : rawMaxCount;
+  const expectedFrameId = readExpectedFrameIdOption(options, label);
   return {
     maxCount,
-    expectedFrameId: opts.expectedFrameId,
-    allowNonZeroStatus: opts.allowNonZeroStatus === true,
-    memory: opts.memory,
-    idToSlot: opts.idToSlot,
+    expectedFrameId,
+    allowNonZeroStatus: readAllowNonZeroStatus(options),
+    memory: safeOptionGet(options, 'memory'),
+    idToSlot: readIdToSlotFromOptions(options),
   };
 }
 
 function assertNonNegativeInt(value, label) {
-  if (!Number.isInteger(value) || value < 0) throw new RangeError(`${label}: expected non-negative integer, got ${value}`);
-  return value;
+  if (!isSafeNonNegativeInt(value)) throw new RangeError(`${label}: expected non-negative integer, got ${typeof value === 'number' ? value : typeof value}`);
+  return value + 0;
 }
 
+const MAX_SOA_CAPACITY = 0x40000000;
+
 export function createResultSoA(options = {}) {
-  const opts = typeof options === 'number' ? { capacity: options } : (options || {});
-  const capacity = opts.capacity === undefined ? 256 : assertNonNegativeInt(opts.capacity, 'createResultSoA capacity');
-  const lineCapacity = opts.lineCapacity === undefined
-    ? Math.max(4, capacity * 4)
-    : assertNonNegativeInt(opts.lineCapacity, 'createResultSoA lineCapacity');
-  const idToSlot = opts.idToSlot === undefined || opts.idToSlot === null ? null : opts.idToSlot;
-  if (idToSlot !== null && typeof idToSlot.length !== 'number') {
-    throw new TypeError('createResultSoA idToSlot: expected Uint32Array-like mapping (value = slot + 1, 0 = none)');
+  let opts;
+  if (typeof options === 'number') {
+    if (!isSafeNonNegativeInt(options) || options > MAX_SOA_CAPACITY) {
+      throw new RangeError(`createResultSoA capacity: expected non-negative integer <= ${MAX_SOA_CAPACITY}, got ${options}`);
+    }
+    opts = { capacity: options + 0 };
+  } else if (!isPlainCreateOptions(options)) {
+    throw new TypeError('createResultSoA options must be an object or a non-negative integer capacity');
+  } else {
+    opts = options === null || options === undefined ? {} : options;
   }
+  const rawCapacity = safeOptionGet(opts, 'capacity');
+  let capacity;
+  if (rawCapacity === undefined) {
+    capacity = 256;
+  } else {
+    if (!isSafeNonNegativeInt(rawCapacity) || rawCapacity > MAX_SOA_CAPACITY) {
+      throw new RangeError(`createResultSoA capacity: expected non-negative integer <= ${MAX_SOA_CAPACITY}, got ${typeof rawCapacity === 'number' ? rawCapacity : typeof rawCapacity}`);
+    }
+    capacity = rawCapacity + 0;
+  }
+  const rawLineCapacity = safeOptionGet(opts, 'lineCapacity');
+  let lineCapacity;
+  if (rawLineCapacity === undefined) {
+    lineCapacity = Math.max(4, capacity * 4);
+    if (lineCapacity > MAX_SOA_CAPACITY) {
+      throw new RangeError(`createResultSoA lineCapacity: expected non-negative integer <= ${MAX_SOA_CAPACITY}, got ${lineCapacity}`);
+    }
+  } else {
+    if (!isSafeNonNegativeInt(rawLineCapacity) || rawLineCapacity > MAX_SOA_CAPACITY) {
+      throw new RangeError(`createResultSoA lineCapacity: expected non-negative integer <= ${MAX_SOA_CAPACITY}, got ${typeof rawLineCapacity === 'number' ? rawLineCapacity : typeof rawLineCapacity}`);
+    }
+    lineCapacity = rawLineCapacity + 0;
+  }
+  const idToSlot = readIdToSlotForCreate(opts);
   return {
     capacity,
     lineCapacity,
@@ -413,24 +762,58 @@ export function createResultSoA(options = {}) {
   };
 }
 
+function readTypedArrayLength(arr, name, label) {
+  let length;
+  let bytesPerElement;
+  try {
+    length = arr.length;
+  } catch {
+    throw new TypeError(`${label}: soa.${name} must be a preallocated typed array (use createResultSoA())`);
+  }
+  try {
+    bytesPerElement = arr.BYTES_PER_ELEMENT;
+  } catch {
+    throw new TypeError(`${label}: soa.${name} must be a preallocated typed array (use createResultSoA())`);
+  }
+  if (!isSafeNonNegativeInt(length) || !isSafeNonNegativeInt(bytesPerElement)) {
+    throw new TypeError(`${label}: soa.${name} must be a preallocated typed array (use createResultSoA())`);
+  }
+  return length;
+}
+
 function assertSoA(soa, label) {
-  if (!soa || typeof soa !== 'object') throw new TypeError(`${label}: soa must be an object (use createResultSoA())`);
+  if (!soa || (typeof soa !== 'object' && typeof soa !== 'function')) throw new TypeError(`${label}: soa must be an object (use createResultSoA())`);
   const requiredArrays = [
-    ['boxIds', 'Uint32Array'], ['boxFlags', 'Uint8Array'], ['boxRect', 'Float32Array'], ['boxContent', 'Float32Array'],
-    ['lineNodeIds', 'Uint32Array'], ['lineNodeRev', 'Uint32Array'], ['nodeLineOffset', 'Uint32Array'], ['nodeLineCount', 'Uint32Array'],
-    ['lineStart', 'Uint32Array'], ['lineEnd', 'Uint32Array'], ['lineX', 'Float32Array'], ['lineWidth', 'Float32Array'],
-    ['lineBaseline', 'Float32Array'], ['removedIds', 'Uint32Array'],
+    'boxIds', 'boxFlags', 'boxRect', 'boxContent',
+    'lineNodeIds', 'lineNodeRev', 'nodeLineOffset', 'nodeLineCount',
+    'lineStart', 'lineEnd', 'lineX', 'lineWidth',
+    'lineBaseline', 'removedIds',
   ];
-  for (const [name] of requiredArrays) {
-    const arr = soa[name];
-    if (!arr || typeof arr.length !== 'number' || typeof arr.BYTES_PER_ELEMENT !== 'number') {
+  const lengths = {};
+  for (const name of requiredArrays) {
+    let arr;
+    try {
+      arr = soa[name];
+    } catch {
       throw new TypeError(`${label}: soa.${name} must be a preallocated typed array (use createResultSoA())`);
     }
+    if (!arr || (typeof arr !== 'object' && typeof arr !== 'function')) {
+      throw new TypeError(`${label}: soa.${name} must be a preallocated typed array (use createResultSoA())`);
+    }
+    lengths[name] = readTypedArrayLength(arr, name, label);
   }
-  const capacity = soa.capacity === undefined ? soa.boxIds.length : soa.capacity;
-  const lineCapacity = soa.lineCapacity === undefined ? soa.lineStart.length : soa.lineCapacity;
-  assertNonNegativeInt(capacity, `${label} soa.capacity`);
-  assertNonNegativeInt(lineCapacity, `${label} soa.lineCapacity`);
+  const rawCapacity = readState(soa, 'capacity', label);
+  const capacityValue = rawCapacity === undefined ? lengths.boxIds : rawCapacity;
+  if (!isSafeNonNegativeInt(capacityValue)) {
+    throw new RangeError(`${label} soa.capacity: expected non-negative integer, got ${typeof capacityValue === 'number' ? capacityValue : typeof capacityValue}`);
+  }
+  const capacity = capacityValue + 0;
+  const rawLineCapacity = readState(soa, 'lineCapacity', label);
+  const lineCapacityValue = rawLineCapacity === undefined ? lengths.lineStart : rawLineCapacity;
+  if (!isSafeNonNegativeInt(lineCapacityValue)) {
+    throw new RangeError(`${label} soa.lineCapacity: expected non-negative integer, got ${typeof lineCapacityValue === 'number' ? lineCapacityValue : typeof lineCapacityValue}`);
+  }
+  const lineCapacity = lineCapacityValue + 0;
   const minLengths = [
     ['boxIds', capacity], ['boxFlags', capacity], ['boxRect', capacity * 4], ['boxContent', capacity * 4],
     ['lineNodeIds', capacity], ['lineNodeRev', capacity], ['nodeLineOffset', capacity], ['nodeLineCount', capacity],
@@ -438,34 +821,62 @@ function assertSoA(soa, label) {
     ['lineWidth', lineCapacity], ['lineBaseline', lineCapacity],
   ];
   for (const [name, min] of minLengths) {
-    if (soa[name].length < min) {
-      throw new RangeError(`${label}: soa.${name} length ${soa[name].length} < required ${min}`);
+    const len = lengths[name];
+    if (!Number.isSafeInteger(min) || len < min) {
+      throw new RangeError(`${label}: soa.${name} length ${len} < required ${min}`);
     }
   }
   for (const [name, min] of [['boxDirtyStamp', capacity], ['lineDirtyStamp', capacity], ['removedSlots', capacity]]) {
-    if (soa[name] !== undefined && soa[name] !== null) {
-      if (typeof soa[name].length !== 'number' || soa[name].length < min) {
+    let arr;
+    try {
+      arr = soa[name];
+    } catch {
+      throw new TypeError(`${label}: soa.${name} must be a preallocated typed array (use createResultSoA())`);
+    }
+    if (arr !== undefined && arr !== null) {
+      let len;
+      try {
+        len = arr.length;
+      } catch {
+        throw new TypeError(`${label}: soa.${name} must be a preallocated typed array (use createResultSoA())`);
+      }
+      if (!isSafeNonNegativeInt(len) || len < min) {
         throw new RangeError(`${label}: soa.${name} length must be >= ${min}`);
       }
     }
   }
-  if (soa.stats !== undefined && soa.stats !== null && (typeof soa.stats.length !== 'number' || soa.stats.length < 8)) {
+  let statsArr;
+  try {
+    statsArr = soa.stats;
+  } catch {
+    throw new TypeError(`${label}: soa.stats must be a preallocated typed array (use createResultSoA())`);
+  }
+  if (statsArr === undefined || statsArr === null) {
+    throw new TypeError(`${label}: soa.stats must be a preallocated typed array (use createResultSoA())`);
+  }
+  let statsLength;
+  try {
+    statsLength = statsArr.length;
+  } catch {
+    throw new TypeError(`${label}: soa.stats must be a preallocated typed array (use createResultSoA())`);
+  }
+  if (!isSafeNonNegativeInt(statsLength) || statsLength < 8) {
     throw new RangeError(`${label}: soa.stats length must be >= 8`);
   }
-  const idToSlot = soa.idToSlot === undefined ? null : soa.idToSlot;
-  if (idToSlot !== null && typeof idToSlot.length !== 'number') {
-    throw new TypeError(`${label}: soa.idToSlot must be Uint32Array-like or null`);
-  }
+  const idToSlot = readIdToSlotFromSoa(soa, label);
   return { capacity, lineCapacity, idToSlot };
 }
 
 function parseAndScan(source, byteLengthOrSoa, soaOrOptions, maybeOptions, label, withSoA) {
   const resolved = resolveView(source, byteLengthOrSoa, soaOrOptions, maybeOptions, label);
-  const options = normalizeOptions(resolved.options);
+  const options = normalizeOptions(resolved.options, label);
   let soaMeta = null;
   if (withSoA) {
     soaMeta = assertSoA(resolved.soa, label);
-    if (options.idToSlot !== undefined && options.idToSlot !== null) soaMeta = { ...soaMeta, idToSlot: options.idToSlot };
+    if (options.idToSlot !== undefined && options.idToSlot !== null) {
+      validateIdToSlotLength(options.idToSlot, label);
+      soaMeta = { ...soaMeta, idToSlot: options.idToSlot };
+    }
   }
   const scanner = new Scanner(resolved.view, resolved.byteLength, label);
   const header = parseHeader(scanner, options, label);
@@ -478,6 +889,14 @@ function writeSoASections(view, header, soa, soaMeta, counts, options) {
   const lineCapacity = soaMeta.lineCapacity;
   const idToSlot = soaMeta.idToSlot;
   let pos = header.endPos;
+  const currentStamp = safeReadProp(soa, 'frameStamp');
+  let nextStamp = 1;
+  if (typeof currentStamp === 'number' && Number.isSafeInteger(currentStamp) && currentStamp >= 0) {
+    nextStamp = ((currentStamp >>> 0) + 1) >>> 0 || 1;
+  }
+  assertSoaMetaWritable(soa);
+  assertSoaStatsWritable(soa.stats);
+  assertSoaSectionsWritable(soa, counts);
   for (let i = 0; i < 8; i += 1) soa.stats[i] = header.stats[i];
   soa.frameId = header.frameId;
   soa.status = header.status;
@@ -492,7 +911,7 @@ function writeSoASections(view, header, soa, soaMeta, counts, options) {
     return;
   }
 
-  const frameStamp = ((soa.frameStamp >>> 0) + 1) >>> 0 || 1;
+  const frameStamp = nextStamp;
   soa.frameStamp = frameStamp;
   const dirtyStamp = soa.boxDirtyStamp;
   const lineDirtyStamp = soa.lineDirtyStamp;
@@ -540,7 +959,35 @@ function writeSoASections(view, header, soa, soaMeta, counts, options) {
     for (let i = 0; i < removedCount; i += 1) {
       const id = readVarint();
       removedIds[i] = id;
-      if (removedSlots) removedSlots[i] = idToSlot && id < idToSlot.length && idToSlot[id] !== 0 ? idToSlot[id] - 1 : 0xffffffff;
+      if (removedSlots) {
+        if (idToSlot) {
+          let mapLen;
+          try {
+            mapLen = idToSlot.length;
+          } catch {
+            throw new TypeError('readResultToSoA: idToSlot must be Uint32Array-like or null');
+          }
+          if (!isSafeNonNegativeInt(mapLen)) {
+            throw new TypeError('readResultToSoA: idToSlot must be Uint32Array-like or null');
+          }
+          if (id < mapLen) {
+            let mapped;
+            try {
+              mapped = idToSlot[id];
+            } catch {
+              throw new TypeError(`readResultToSoA: idToSlot[${id}] must be a u32 integer mapping`);
+            }
+            if (typeof mapped !== 'number' || !Number.isInteger(mapped) || mapped < 0 || mapped > 0xffffffff) {
+              throw new TypeError(`readResultToSoA: idToSlot[${id}] must be a u32 integer mapping (value = slot + 1, 0 = none)`);
+            }
+            removedSlots[i] = mapped === 0 ? 0xffffffff : mapped - 1;
+          } else {
+            removedSlots[i] = 0xffffffff;
+          }
+        } else {
+          removedSlots[i] = 0xffffffff;
+        }
+      }
     }
   }
 
@@ -548,7 +995,7 @@ function writeSoASections(view, header, soa, soaMeta, counts, options) {
   for (let i = 0; i < boxCount; i += 1) {
     const id = readVarint();
     const flags = readU8();
-    const slot = idToSlot ? idToSlot[id] - 1 : i;
+    const slot = idToSlot ? readMappedSlot(idToSlot, id, capacity, 'readResultToSoA') : i;
     boxIds[slot] = id;
     boxFlags[slot] = flags;
     const base = slot * 4;
@@ -569,7 +1016,7 @@ function writeSoASections(view, header, soa, soaMeta, counts, options) {
     const id = readVarint();
     const rev = readU32();
     const count = readVarint();
-    const slot = idToSlot ? idToSlot[id] - 1 : i;
+    const slot = idToSlot ? readMappedSlot(idToSlot, id, capacity, 'readResultToSoA') : i;
     lineNodeIds[slot] = id;
     lineNodeRev[slot] = rev;
     nodeLineOffset[slot] = lineCursor;
@@ -605,10 +1052,27 @@ function throwForStatus(header, label) {
 
 export function peekLko2Header(source, byteLengthOrOptions, maybeOptions) {
   const label = 'peekLko2Header';
-  const resolved = typeof source === 'number'
-    ? resolveView(source, byteLengthOrOptions, undefined, maybeOptions, label)
-    : resolveView(source, undefined, undefined, byteLengthOrOptions, label);
-  const options = normalizeOptions(resolved.options);
+  let resolved;
+  if (typeof source === 'number') {
+    resolved = resolveView(source, byteLengthOrOptions, undefined, maybeOptions, label);
+  } else if (isSafeNonNegativeInt(byteLengthOrOptions)) {
+    resolved = resolveView(source, byteLengthOrOptions, undefined, maybeOptions, label);
+  } else if (byteLengthOrOptions === undefined || byteLengthOrOptions === null) {
+    resolved = resolveView(source, undefined, undefined, byteLengthOrOptions, label);
+  } else if (typeof byteLengthOrOptions === 'object' || typeof byteLengthOrOptions === 'function') {
+    resolved = resolveView(source, undefined, undefined, byteLengthOrOptions, label);
+  } else if (
+    typeof byteLengthOrOptions === 'number'
+    || typeof byteLengthOrOptions === 'string'
+    || typeof byteLengthOrOptions === 'bigint'
+    || typeof byteLengthOrOptions === 'symbol'
+    || typeof byteLengthOrOptions === 'boolean'
+  ) {
+    throw new TypeError(`${label}: byteLength must be a non-negative safe integer`);
+  } else {
+    resolved = resolveView(source, undefined, undefined, byteLengthOrOptions, label);
+  }
+  const options = normalizeOptions(resolved.options, label);
   const scanner = new Scanner(resolved.view, resolved.byteLength, label);
   const header = parseHeader(scanner, options, label);
   return {

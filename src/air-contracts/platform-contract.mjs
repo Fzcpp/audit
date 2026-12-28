@@ -46,11 +46,16 @@ export const PLATFORM_METHODS = Object.freeze([
  * @returns {{ ok: boolean, missing: string[] }}
  */
 export function validatePlatform(p) {
+  const usable = p !== null && (typeof p === 'object' || typeof p === 'function');
   const missing = [];
   for (const name of PLATFORM_METHODS) {
-    if (!p || (typeof p !== 'object' && typeof p !== 'function') || typeof p[name] !== 'function') {
-      missing.push(name);
+    let member;
+    try {
+      member = usable ? p[name] : undefined;
+    } catch {
+      member = undefined;
     }
+    if (typeof member !== 'function') missing.push(name);
   }
   return { ok: missing.length === 0, missing };
 }

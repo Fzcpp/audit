@@ -54,8 +54,115 @@ const PRIMITIVE_KIND_BY_PRIM_MODE = Object.freeze({
 
 export { resolveInstanceStride, resolveSlotSpan, VEC_STRIDE, TEX_STRIDE, DEFAULT_SLOT_SPAN };
 
+function safeDescribeDrawValue(value) {
+  try {
+    if (typeof value === 'string') return JSON.stringify(value.slice(0, 64));
+    if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    return typeof value;
+  } catch {
+    return typeof value;
+  }
+}
+
+function requireDrawOptionsObject(options, label) {
+  if (options === undefined || options === null) return {};
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError(`${label}: expected an options object, got ${safeDescribeDrawValue(options)}`);
+  }
+  return options;
+}
+
+function readDrawOption(options, key, label) {
+  try {
+    return options[key];
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw err;
+    throw new RangeError(`${label}: failed to read field ${key}`);
+  }
+}
+
+function requireFiniteDrawNumber(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`${label}: expected finite number, got ${safeDescribeDrawValue(value)}`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function requireByteOffsetDraw(value, label) {
+  const v = requireNonNegativeInt(value, label);
+  if (v % 4 !== 0) {
+    throw new RangeError(`${label}: expected 4-byte aligned non-negative integer, got ${safeDescribeDrawValue(value)}`);
+  }
+  return v;
+}
+
+function requireDrawOverflowPolicy(rawPolicy) {
+  if (rawPolicy === undefined || rawPolicy === null) return 'count';
+  if (rawPolicy === 'count' || rawPolicy === 'grow') return rawPolicy;
+  throw new RangeError(`overflowPolicy must be 'count' or 'grow', got ${safeDescribeDrawValue(rawPolicy)}`);
+}
+
+function resolveDrawCapacitySlots(options) {
+  const cap = readDrawOption(options, 'capacitySlots', 'options');
+  const poolCap = readDrawOption(options, 'poolSlotCapacity', 'options');
+  const hasCap = cap !== undefined && cap !== null;
+  const hasPool = poolCap !== undefined && poolCap !== null;
+  if (hasCap && hasPool) {
+    const a = requirePositiveInt(cap, 'options.capacitySlots');
+    const b = requirePositiveInt(poolCap, 'options.poolSlotCapacity');
+    if (a !== b) throw new RangeError(`capacitySlots (${a}) and poolSlotCapacity (${b}) disagree`);
+    return a;
+  }
+  if (hasCap) return requirePositiveInt(cap, 'options.capacitySlots');
+  if (hasPool) return requirePositiveInt(poolCap, 'options.poolSlotCapacity');
+  return null;
+}
+
+function resolveDrawSlotSpanOptions(options) {
+  const slotSpan = readDrawOption(options, 'slotSpan', 'options');
+  const poolByteOffset = readDrawOption(options, 'poolByteOffset', 'options');
+  const packedBaseByteOffset = readDrawOption(options, 'packedBaseByteOffset', 'options');
+  const gpuByteOffset = readDrawOption(options, 'gpuByteOffset', 'options');
+  return {
+    slotSpan: slotSpan === undefined ? undefined : requirePositiveInt(slotSpan, 'options.slotSpan'),
+    poolByteOffset: poolByteOffset === undefined ? undefined : requireByteOffsetDraw(poolByteOffset, 'options.poolByteOffset'),
+    packedBaseByteOffset: packedBaseByteOffset === undefined ? undefined : requireByteOffsetDraw(packedBaseByteOffset, 'options.packedBaseByteOffset'),
+    gpuByteOffset: gpuByteOffset === undefined ? undefined : requireByteOffsetDraw(gpuByteOffset, 'options.gpuByteOffset'),
+  };
+}
+
+function requireDrawSpecStride(spec, label) {
+  let raw;
+  try {
+    raw = spec.stride;
+  } catch {
+    throw new RangeError('spec.stride: failed to read stride');
+  }
+  if (raw === undefined || raw === null) return undefined;
+  return requirePositiveInt(raw, 'spec.stride');
+}
+
+function readSpecFieldForDraw(spec, key, label) {
+  try {
+    return spec[key];
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw err;
+    throw new RangeError(`${label}.${key}: failed to read field`);
+  }
+}
+
 function primitiveKindOf(spec, familyKind = 'vec') {
-  if (spec.primitiveKind !== undefined) return String(spec.primitiveKind);
+  if (spec.primitiveKind !== undefined) {
+    if (spec.primitiveKind === null) {
+      // Fall through to primKind/primMode resolution below; the pool field-patch
+      // path treats a null primitiveKind the same way, so the draw item must agree.
+    } else {
+      resolvePrimMode(spec);
+      return String(spec.primitiveKind);
+    }
+  }
   if (spec.primKind !== undefined && typeof spec.primKind === 'string') {
     const lower = spec.primKind.toLowerCase();
     if (lower === 'fill' || lower === 'rect' || lower === 'border' || lower === 'ring'
@@ -162,7 +269,8 @@ function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator, options) 
   const programFamily = programFamilyName(key.programKind);
   const family = resolveInstanceFamily(programFamily);
   const defaultId = `soa:${typeof entry.nodeKey}:${String(entry.nodeKey)}`;
-  const id = idAllocator(spec.id !== undefined ? spec.id : defaultId);
+  const rawId = readSpecFieldForDraw(spec, 'id', 'spec');
+  const id = idAllocator(rawId !== undefined ? rawId : defaultId);
   const primMode = safePrimModeForItem(spec, family);
 
   const item = {
@@ -191,8 +299,10 @@ function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator, options) 
     stride: family === 'vec' ? VEC_STRIDE : TEX_STRIDE,
   };
 
-  if (spec.opacity !== undefined) item.opacity = spec.opacity;
-  if (spec.subFlags !== undefined) item.subFlags = spec.subFlags;
+  const rawOpacity = readSpecFieldForDraw(spec, 'opacity', 'spec');
+  if (rawOpacity !== undefined) item.opacity = requireFiniteDrawNumber(rawOpacity, 'spec.opacity');
+  const rawSubFlags = readSpecFieldForDraw(spec, 'subFlags', 'spec');
+  if (rawSubFlags !== undefined) item.subFlags = requireNonNegativeInt(rawSubFlags, 'spec.subFlags');
 
   const barrier = normalizeBarrierForInput(spec);
   if (barrier !== undefined) {
@@ -215,9 +325,11 @@ function buildDrawItemForEntry(soa, entry, normalizedKey, idAllocator, options) 
     if (spec.unbatchable !== undefined) item.unbatchable = Boolean(spec.unbatchable);
   }
 
-  if (spec.extraItemFields && typeof spec.extraItemFields === 'object') {
-    for (const k of Object.keys(spec.extraItemFields)) {
-      if (!(k in item) && spec.extraItemFields[k] !== undefined) item[k] = spec.extraItemFields[k];
+  const extraFields = readSpecFieldForDraw(spec, 'extraItemFields', 'spec');
+  if (extraFields && typeof extraFields === 'object') {
+    for (const k of Object.keys(extraFields)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (!(k in item) && extraFields[k] !== undefined) item[k] = extraFields[k];
     }
   }
 
@@ -354,7 +466,25 @@ function summarizeBatchGroups(plan) {
 function makeUniqueIdAllocator() {
   const usedIds = new Set();
   return (rawId) => {
-    let candidate = (typeof rawId === 'string' || typeof rawId === 'number') ? rawId : String(rawId);
+    let candidate;
+    if (typeof rawId === 'string') {
+      candidate = rawId;
+    } else if (typeof rawId === 'number') {
+      if (!Number.isFinite(rawId)) {
+        throw new RangeError(`spec.id: expected finite number id, got ${safeDescribeDrawValue(rawId)}`);
+      }
+      candidate = rawId === 0 ? 0 : rawId;
+    } else if (rawId !== null && (typeof rawId === 'object' || typeof rawId === 'function')) {
+      // Deprecated coercion path: plain objects with a safe toString still
+      // stringify, but symbols/BigInt/throwing coercion fail closed.
+      try {
+        candidate = String(rawId);
+      } catch {
+        throw new RangeError(`spec.id: unsupported value ${safeDescribeDrawValue(rawId)}`);
+      }
+    } else {
+      throw new RangeError(`spec.id: unsupported value ${safeDescribeDrawValue(rawId)}`);
+    }
     const base = candidate;
     let suffix = 1;
     while (usedIds.has(candidate)) {
@@ -369,8 +499,17 @@ function makeUniqueIdAllocator() {
 // Core shared assembly: SoA + mapping + resolved (soaIndex, slotIndexInPool, slotId) entries
 // -> cull -> buildDrawPlan -> buildOrderIb. Identical for pool and scene-builder modes.
 function assembleSharedPlan(soa, entries, meta, options) {
-  const clipInterner = options.clipInterner || createNumericClipInterner();
-  const familyOpts = familyOptionsOf(options);
+  const opts = requireDrawOptionsObject(options, 'options');
+  const byteOpts = resolveDrawSlotSpanOptions(opts);
+  let clipInternerRaw;
+  try {
+    clipInternerRaw = opts.clipInterner;
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw err;
+    throw new RangeError('options.clipInterner: failed to read clipInterner');
+  }
+  const clipInterner = clipInternerRaw || createNumericClipInterner();
+  const familyOpts = familyOptionsOf(opts);
   const idAllocator = makeUniqueIdAllocator();
   const items = [];
   const slotIdToPoolIndex = new Map();
@@ -379,7 +518,8 @@ function assembleSharedPlan(soa, entries, meta, options) {
 
   for (const entry of entries) {
     const familyInput = resolveSpecProgramFamilyInput(entry.spec, familyOpts);
-    const stride = entry.spec.stride !== undefined ? entry.spec.stride : resolveInstanceStride(familyInput);
+    const explicitStride = requireDrawSpecStride(entry.spec, 'spec');
+    const stride = explicitStride !== undefined ? explicitStride : resolveInstanceStride(familyInput);
     if (stride > maxStride) maxStride = stride;
 
     const normalizedKey = buildNormalizedBatchInput(entry.spec, options, clipInterner);
@@ -399,13 +539,13 @@ function assembleSharedPlan(soa, entries, meta, options) {
   const cull = applySharedViewportCulling(items, options);
   const plan = buildDrawPlan(cull.itemsForPlan, { clipInterner });
 
-  const requestedSlotSpan = options.slotSpan !== undefined ? requirePositiveInt(options.slotSpan, 'options.slotSpan') : DEFAULT_SLOT_SPAN;
+  const requestedSlotSpan = byteOpts.slotSpan !== undefined ? byteOpts.slotSpan : DEFAULT_SLOT_SPAN;
   const ibSlotSpan = resolveSlotSpan(maxStride, { slotSpan: requestedSlotSpan });
   const ibOpts = {
     slotSpan: ibSlotSpan,
-    baseByteOffset: options.poolByteOffset !== undefined ? options.poolByteOffset : 0,
-    packedBaseByteOffset: options.packedBaseByteOffset !== undefined ? options.packedBaseByteOffset : 0,
-    poolSlotIndexResolver: options.poolSlotIndexResolver || ((slotId) => {
+    baseByteOffset: byteOpts.poolByteOffset !== undefined ? byteOpts.poolByteOffset : 0,
+    packedBaseByteOffset: byteOpts.packedBaseByteOffset !== undefined ? byteOpts.packedBaseByteOffset : 0,
+    poolSlotIndexResolver: readDrawOption(opts, 'poolSlotIndexResolver', 'options') || ((slotId) => {
       const mapped = slotIdToPoolIndex.get(slotId);
       return mapped !== undefined ? mapped : slotId;
     }),
@@ -450,7 +590,7 @@ function assembleSharedPlan(soa, entries, meta, options) {
     poolByteOffset: ib.poolBaseByteOffset,
     poolByteLength: ib.poolByteLength,
     batchGroups: summarizeBatchGroups(plan),
-    drawSubmissions: buildDrawSubmissionsList(plan, ib, options.gpuByteOffset !== undefined ? options.gpuByteOffset : (options.poolByteOffset || 0), ibOpts.packedBaseByteOffset),
+    drawSubmissions: buildDrawSubmissionsList(plan, ib, byteOpts.gpuByteOffset !== undefined ? byteOpts.gpuByteOffset : (byteOpts.poolByteOffset || 0), ibOpts.packedBaseByteOffset),
     clipInterner,
     stats,
     drawCalls: plan.stats.drawCalls,
@@ -462,17 +602,15 @@ function assembleSharedPlan(soa, entries, meta, options) {
 }
 
 export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
-  if (options === null || typeof options !== 'object') {
-    throw new TypeError('buildDrawPlanFromSoa: options must be an object');
-  }
-  const soa = options.normalizedSoa || readKernelSoa(boxesSoA, { columns: options.columns });
-  const capacitySlots = options.capacitySlots !== undefined && options.capacitySlots !== null
-    ? requirePositiveInt(options.capacitySlots, 'options.capacitySlots')
-    : (options.poolSlotCapacity !== undefined && options.poolSlotCapacity !== null ? requirePositiveInt(options.poolSlotCapacity, 'options.poolSlotCapacity') : null);
-  const overflowPolicy = options.overflowPolicy || 'count';
+  const opts = requireDrawOptionsObject(options, 'buildDrawPlanFromSoa: options');
+  const normalizedSoaOpt = readDrawOption(opts, 'normalizedSoa', 'options');
+  const columnsOpt = readDrawOption(opts, 'columns', 'options');
+  const soa = normalizedSoaOpt || readKernelSoa(boxesSoA, { columns: columnsOpt });
+  const capacitySlots = resolveDrawCapacitySlots(opts);
+  const overflowPolicy = requireDrawOverflowPolicy(readDrawOption(opts, 'overflowPolicy', 'options'));
 
   const resolved = resolveSoaMapping(boxesSoA, mapping, {
-    ...options,
+    ...opts,
     normalizedSoa: soa,
     capacitySlots: overflowPolicy === 'grow' ? null : capacitySlots,
   });
@@ -497,21 +635,32 @@ export function buildDrawPlanFromSoa(boxesSoA, mapping, options = {}) {
   const assembled = assembleSharedPlan(soa, keptEntries, {
     unmappedCount: resolved.unmappedCount,
     overflowCount,
-  }, options);
+  }, opts);
 
   assembled.slotReassignments = resolved.slotReassignments;
   assembled.slotConflicts = resolved.slotConflicts;
   assembled.overflowKeys = overflowKeys;
   assembled.getPoolSlotForKey = (k) => (assembled.slotMap.has(k) ? assembled.slotMap.get(k) : null);
-  assembled.columns = options.columns;
+  assembled.columns = columnsOpt;
   return assembled;
 }
 
 export function buildPackedUploadsFromSoa(drawPlanResult, dirtyRangesBySlot, options = {}) {
-  if (!drawPlanResult || !drawPlanResult.ib) {
+  let ib;
+  try {
+    if (!drawPlanResult || typeof drawPlanResult !== 'object') {
+      throw new TypeError('buildPackedUploadsFromSoa: expected result from buildDrawPlanFromSoa with ib');
+    }
+    ib = drawPlanResult.ib;
+  } catch (err) {
+    if (err instanceof TypeError || err instanceof RangeError) throw err;
     throw new TypeError('buildPackedUploadsFromSoa: expected result from buildDrawPlanFromSoa with ib');
   }
-  return buildPackedSubmissions(drawPlanResult.ib, dirtyRangesBySlot, { ...(options || {}) });
+  if (!ib) {
+    throw new TypeError('buildPackedUploadsFromSoa: expected result from buildDrawPlanFromSoa with ib');
+  }
+  const opts = requireDrawOptionsObject(options, 'buildPackedUploadsFromSoa: options');
+  return buildPackedSubmissions(ib, dirtyRangesBySlot, { ...opts });
 }
 
 export { diffOrderIndex };
@@ -609,11 +758,34 @@ function addComponentAtSceneSlot(builder, componentId, templateId, sceneSlot, no
   comp._soaNodeKey = nodeKey;
 }
 
+function isValidSceneState(state) {
+  try {
+    return Boolean(state)
+      && typeof state === 'object'
+      && state.nodeSlots instanceof Map
+      && Array.isArray(state.freeSlots)
+      && typeof state.highWater === 'number'
+      && Number.isFinite(state.highWater)
+      && state.compIdByNodeKey instanceof Map;
+  } catch {
+    return false;
+  }
+}
+
 export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = {}, maybeOptions = {}) {
-  const builderGiven = builderOrOptions && typeof builderOrOptions.commitFrame === 'function';
-  const builderOpts = builderGiven ? {} : (builderOrOptions && typeof builderOrOptions === 'object' ? builderOrOptions : {});
-  const options = (maybeOptions && typeof maybeOptions === 'object') ? maybeOptions : {};
-  const poolBaseOpt = options.poolByteOffset !== undefined ? options.poolByteOffset : builderOpts.poolByteOffset;
+  let builderGiven = false;
+  try {
+    builderGiven = Boolean(builderOrOptions && typeof builderOrOptions === 'object' && typeof builderOrOptions.commitFrame === 'function');
+  } catch (err) {
+    if (err instanceof RangeError || err instanceof TypeError) throw err;
+    throw new TypeError('commitSceneBuilderFromSoa: builderOrOptions must be a SceneBuilder or an options object');
+  }
+  const builderOpts = builderGiven ? {} : requireDrawOptionsObject(builderOrOptions, 'commitSceneBuilderFromSoa: builderOrOptions');
+  const options = requireDrawOptionsObject(maybeOptions, 'commitSceneBuilderFromSoa: options');
+  const poolBaseOptRaw = readDrawOption(options, 'poolByteOffset', 'options');
+  const poolBaseOpt = poolBaseOptRaw !== undefined && poolBaseOptRaw !== null
+    ? requireByteOffsetDraw(poolBaseOptRaw, 'options.poolByteOffset')
+    : readDrawOption(builderOpts, 'poolByteOffset', 'builderOrOptions');
   const builder = builderGiven
     ? builderOrOptions
     : createSceneBuilder({
@@ -622,16 +794,21 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
       ...builderOpts,
       ...(poolBaseOpt !== undefined ? { baseByteOffset: poolBaseOpt } : {}),
     });
-  const templateCache = options.templateCache instanceof Map ? options.templateCache : new Map();
-  const state = options.sceneState || createSceneState();
+  const templateCacheRaw = readDrawOption(options, 'templateCache', 'options');
+  const templateCache = templateCacheRaw instanceof Map ? templateCacheRaw : new Map();
+  const sceneStateRaw = readDrawOption(options, 'sceneState', 'options');
+  if (sceneStateRaw !== undefined && sceneStateRaw !== null && !isValidSceneState(sceneStateRaw)) {
+    throw new TypeError('commitSceneBuilderFromSoa: options.sceneState must be a scene state created by commitSceneBuilderFromSoa');
+  }
+  const state = sceneStateRaw || createSceneState();
   const familyOpts = familyOptionsOf(options);
   const defaultProgramFamily = familyOpts.defaultProgramFamily || 'vec-a';
-  const capacitySlots = options.capacitySlots !== undefined && options.capacitySlots !== null
-    ? requirePositiveInt(options.capacitySlots, 'options.capacitySlots')
-    : null;
-
-  const soa = options.normalizedSoa || readKernelSoa(boxesSoA, { columns: options.columns });
-  const mapUnmapped = options.mapUnmapped !== undefined ? Boolean(options.mapUnmapped) : mapping == null;
+  const capacitySlots = resolveDrawCapacitySlots(options);
+  const overflowPolicy = requireDrawOverflowPolicy(readDrawOption(options, 'overflowPolicy', 'options'));
+  const normalizedSoaOpt = readDrawOption(options, 'normalizedSoa', 'options');
+  const soa = normalizedSoaOpt || readKernelSoa(boxesSoA, { columns: readDrawOption(options, 'columns', 'options') });
+  const mapUnmappedRaw = readDrawOption(options, 'mapUnmapped', 'options');
+  const mapUnmapped = mapUnmappedRaw !== undefined ? Boolean(mapUnmappedRaw) : mapping == null;
 
   const mappingLookup = (nodeKey, nodeId) => {
     if (mapping == null) return undefined;
@@ -693,8 +870,9 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   // scan itself is bounded by the tracker stride), so reject them loudly instead of truncating.
   const trackableStrideBytes = builder.uploadTracker.strideBytes;
   for (const candidate of aliveCandidates) {
-    const specStride = candidate.spec.stride !== undefined
-      ? candidate.spec.stride
+    const explicitStride = requireDrawSpecStride(candidate.spec, 'spec');
+    const specStride = explicitStride !== undefined
+      ? explicitStride
       : resolveInstanceStride(resolveSpecProgramFamilyInput(candidate.spec, familyOpts));
     if (specStride > trackableStrideBytes) {
       throw new RangeError(
@@ -781,7 +959,8 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
       captureBaseline(sceneSlot);
       const componentId = stableComponentIdForKey(stateKey);
       const programFamily = resolveSpecProgramFamilyInput(spec, familyOpts);
-      const stride = spec.stride !== undefined ? spec.stride : resolveInstanceStride(programFamily);
+      const explicitStride = requireDrawSpecStride(spec, 'spec');
+      const stride = explicitStride !== undefined ? explicitStride : resolveInstanceStride(programFamily);
       const tpl = registerGenericTemplate(builder, templateCache, programFamily, stride);
       addComponentAtSceneSlot(builder, componentId, tpl.templateId, sceneSlot, stateKey, spec);
       state.nodeSlots.set(stateKey, sceneSlot);
@@ -838,9 +1017,11 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   // below from the exact byte delta against the pre-frame slot baselines.
   builder.commitFrame(null, { cull: false });
 
-  const mergeGap = options.maxMergeGapBytes !== undefined ? options.maxMergeGapBytes : 0;
+  const mergeGapRaw = readDrawOption(options, 'maxMergeGapBytes', 'options');
+  const mergeGap = mergeGapRaw !== undefined ? requireNonNegativeInt(mergeGapRaw, 'options.maxMergeGapBytes') : 0;
   for (const entry of entries) {
-    const specStride = entry.spec.stride !== undefined ? entry.spec.stride : resolveInstanceStride(resolveSpecProgramFamilyInput(entry.spec, familyOpts));
+    const patchExplicitStride = requireDrawSpecStride(entry.spec, 'spec');
+    const specStride = patchExplicitStride !== undefined ? patchExplicitStride : resolveInstanceStride(resolveSpecProgramFamilyInput(entry.spec, familyOpts));
     if (specStride > slotSpan) {
       throw new RangeError(`SceneBuilder pool slotSpan ${slotSpan} is smaller than instance stride ${specStride}`);
     }
@@ -895,7 +1076,7 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   builder._lastIbResult = assembled.ib;
 
   const dirtyBySlot = builder.uploadTracker.getDirtyRangesBySlot();
-  const uploadMergeGap = options.maxMergeGapBytes !== undefined ? options.maxMergeGapBytes : builder.maxMergeGapBytes;
+  const uploadMergeGap = readDrawOption(options, 'maxMergeGapBytes', 'options') !== undefined ? mergeGap : builder.maxMergeGapBytes;
   const poolByteIntervals = [];
   for (const [slotIdx, ranges] of dirtyBySlot) {
     const base = builder.baseByteOffset + slotIdx * slotSpan;
@@ -931,7 +1112,7 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
     poolByteOffset: builder.baseByteOffset,
     poolSlotCount: aliveCandidates.length,
     overflowCount,
-    overflowKeys: options.overflowPolicy === 'grow' ? [] : overflowKeys,
+    overflowKeys: overflowPolicy === 'grow' ? [] : overflowKeys,
     unmappedCount,
     allocatedSlotCount: aliveCandidates.length,
     allocatedSlotHighWater: state.highWater,
@@ -948,7 +1129,8 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
 }
 
 export function soaColumnSnapshot(soaInput, options = {}) {
-  const soa = readKernelSoa(soaInput, { columns: options.columns });
+  const opts = requireDrawOptionsObject(options, 'soaColumnSnapshot: options');
+  const soa = readKernelSoa(soaInput, { columns: readDrawOption(opts, 'columns', 'options') });
   const rows = new Array(soa.boxCount);
   for (let i = 0; i < soa.boxCount; i += 1) {
     rows[i] = {

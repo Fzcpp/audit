@@ -45,18 +45,198 @@
  *   path able to paint conic as linear. Records without conic/hostile
  *   layers are returned by reference unchanged.
  *
- * True conic rendering needs a conic kind in the frozen gradient record and
- * shader (air-runtime / air-render follow-up, outside M709/M724 scope).
+ * M974: air-render M900 shipped the conic paint primitive (kind
+ * `CONIC_GRAD` = 10, `createInstanceFields`/`conicGradientGeometry`), so the
+ * adapter no longer rewrites readable conic layers to the unsupported
+ * marker. A conic layer whose stops resolve (concrete offsets via the M899
+ * folding above, falling back to the CSS fixup downstream) passes through
+ * as a structured paintable gradient layer
+ * (`{ type: 'gradient', gradient: { kind: 'conic', type: 'conic', angle,
+ * fromAngleDeg, angleDeg, descriptor, stops: [{offset, color}], repeating:
+ * false }, conicStops, conicResolved? }`): the `repeating` flag is cleared
+ * on the runtime-facing copy only (the M900 shader wraps the angular
+ * parameter itself, and the full procedural params keep the authored flag),
+ * so the runtime emits exactly one paint item per conic layer and the
+ * assembly draw boundary converts that item to the exact M900 conic item
+ * shape (`background-geometry.applyBackgroundGeometryToPlan`). The
+ * unsupported marker is now fail-closed only: hostile/unreadable layers and
+ * malformed conic layers (no readable stops at all) still become
+ * `{ type: 'conic-gradient', gradient: null | original }` markers and
+ * never paint as linear. `attachConicParamsToLayers` keeps its M899
+ * marker-stamping contract for direct callers, and hostile non-conic
+ * behavior is unchanged.
  *
  * M935: every layer emitted through this adapter carries its
  * `background-repeat` flags as a normalized `backgroundRepeat: {x, y}`
  * record (see `normalizeBackgroundRepeatEntry`), on pass-through layers
  * and on the conic rewrite path alike. Lists whose layers carry no
  * repeat carrier at all keep the M709 by-reference fast path untouched.
+ *
+ * M1039 (paint order + list cycling audit): the layer list this adapter
+ * returns is in CSS-declared order — index 0 is the FIRST/topmost layer
+ * (`background-image: linear-gradient(...), url(card.png)` means the
+ * gradient paints OVER the url). This adapter therefore never reorders,
+ * reverses, sorts, or drops entries: rewrites keep the entry index, and
+ * the render plan (`buildRenderPlan`) is the sole reversal point, painting
+ * the last CSS layer first (bottom) and the topmost layer last. Do not
+ * "fix" the apparent reverse paint order here.
+ *
+ * Comma splitting and per-layer list cycling live upstream/downstream of
+ * this adapter, not in it (this module consumes already-parsed layer
+ * records and joins no CSS text): `air-style/values.splitTopLevel` splits
+ * `background`/`background-image` values only at top-level commas
+ * (parenthesis depth and quotes tracked, so commas inside
+ * `linear-gradient(90deg, red, blue)`, `rgba(...)`, and quoted `url(...)`
+ * texts never split layers), and `background-geometry.resolveBackgroundGeometry`
+ * cycles shorter size/position/repeat lists modulo their length over the
+ * layer count (CSS Backgrounds 3 §3.4). `background-color` is a single
+ * value painted under every image layer by the render plan; it is never
+ * a per-layer entry here. The helpers exported below make that contract
+ * explicit and testable at this boundary without duplicating the parsers:
+ * `splitBackgroundLayerList` (top-level comma split, same algorithm),
+ * `cycleBackgroundLayerList` (modulo cycling), and
+ * `backgroundLayerPaintOrder` (CSS indices in bottom-first paint order).
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
 export const CONIC_PAINT_UNSUPPORTED_TYPE = 'conic-gradient';
+
+// ---------------------------------------------------------------------------
+// M1039: multi-layer order / top-level splitting / list cycling contract
+// ---------------------------------------------------------------------------
+//
+// CSS Backgrounds 3 paints the FIRST listed background layer topmost. The
+// upstream parser (`air-style/values.parseBackgroundImageLayers`, built on
+// `splitTopLevel`) already returns layers in that CSS-declared order, and
+// this adapter preserves it entry-for-entry. The render plan reverses at
+// paint time (last CSS layer first). The helpers below pin the same
+// contract at this boundary so layer-text splitting and per-layer list
+// cycling can be tested against the adapter consumers without re-parsing
+// CSS in the frame path. None of them throws on hostile input.
+
+/**
+ * Split a CSS background layer list on top-level commas only: commas
+ * nested inside parentheses (gradients, `rgba()`, `url(...)`, `calc()`, …)
+ * or inside single/double quotes never split, and a backslash escape
+ * inside quotes protects the following character. Mirrors
+ * `air-style/values.splitTopLevel(text, ',')` (kept local so this adapter
+ * stays dependency-free for its hostile-input boundary tests). Returns
+ * `[]` for non-string input; an empty string yields `['']` like the
+ * upstream splitter, so callers can distinguish "no layers" from
+ * "one empty layer" the same way `parseBackgroundImageLayers` does.
+ *
+ * @param {*} text
+ * @returns {string[]}
+ */
+export function splitBackgroundLayerList(text) {
+  if (typeof text !== 'string') return [];
+  const out = [];
+  let cur = '';
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote !== null) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        cur += text[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+    if (ch === ',' && depth === 0) {
+      out.push(cur);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+/**
+ * Cycle a per-layer CSS list (repeat/size/position/…) to `layerCount`
+ * entries per CSS Backgrounds 3 §3.4: entry `i` is
+ * `list[i % list.length]`, so a one-entry list (e.g.
+ * `background-repeat: no-repeat`) repeats for every layer instead of
+ * leaving trailing layers undefined. An empty/absent list falls back to
+ * `fallback` (called with the index) for every layer; a non-positive or
+ * non-integer `layerCount` yields `[]`. Never returns a shorter array
+ * than `layerCount` when `layerCount > 0` — the exact failure mode of
+ * indexing a short list directly (`list[i]` → `undefined`).
+ *
+ * @param {Array<*>|*} list
+ * @param {*} layerCount
+ * @param {function(number): *} [fallback]
+ * @returns {Array<*>}
+ */
+export function cycleBackgroundLayerList(list, layerCount, fallback) {
+  let count = 0;
+  try {
+    count = typeof layerCount === 'number' && Number.isFinite(layerCount)
+      && layerCount > 0 ? Math.floor(layerCount) : 0;
+  } catch {
+    count = 0;
+  }
+  if (count === 0) return [];
+  let length = 0;
+  try {
+    length = Array.isArray(list) ? list.length : 0;
+  } catch {
+    length = 0;
+  }
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    if (length > 0) {
+      const read = safeGet(list, i % length);
+      out[i] = read.ok ? read.value : (typeof fallback === 'function' ? fallback(i) : undefined);
+    } else {
+      out[i] = typeof fallback === 'function' ? fallback(i) : undefined;
+    }
+  }
+  return out;
+}
+
+/**
+ * CSS paint order for a layer list in CSS-declared order (index 0 =
+ * topmost): the bottom-most (last) layer paints first, so the result is
+ * `[layerCount - 1, ..., 1, 0]`. This is the order the render plan emits
+ * items in; the adapter itself keeps CSS order and never applies this
+ * reversal. Non-positive counts yield `[]`.
+ *
+ * @param {*} layerCount
+ * @returns {number[]}
+ */
+export function backgroundLayerPaintOrder(layerCount) {
+  let count = 0;
+  try {
+    count = typeof layerCount === 'number' && Number.isFinite(layerCount)
+      && layerCount > 0 ? Math.floor(layerCount) : 0;
+  } catch {
+    count = 0;
+  }
+  const order = [];
+  for (let i = count - 1; i >= 0; i -= 1) order.push(i);
+  return order;
+}
 
 const GRADIENT_KIND_FIELDS = Object.freeze(['type', 'kind', 'gradientType']);
 
@@ -160,6 +340,18 @@ export function normalizeBackgroundRepeatEntry(layer) {
       const x = axis(xRead.value);
       const y = axis(yRead.value);
       if (x === null && y === null) return null;
+      // M1039: a bogus/absent axis degrades to the CSS initial (`repeat`,
+      // per `background-geometry.parseBackgroundRepeatEntry`/`coerceRepeatEntry`),
+      // never by copying the sibling axis — `{x:'bogus', y:'space'}` must not
+      // silently become `{x:'space', y:'space'}`. The `|| sibling` fill below
+      // remains only for the genuinely-absent-axis computed form, where the
+      // present axis already holds a valid keyword.
+      if (xRead.ok && xRead.value !== undefined && xRead.value !== null && x === null) {
+        return { x: 'repeat', y: y || 'repeat' };
+      }
+      if (yRead.ok && yRead.value !== undefined && yRead.value !== null && y === null) {
+        return { x: x || 'repeat', y: 'repeat' };
+      }
       return { x: x || y, y: y || x };
     };
     for (const field of ['backgroundRepeat', 'repeatX', 'repeatString']) {
@@ -196,6 +388,82 @@ function unsupportedMarker(layer) {
   return {
     type: CONIC_PAINT_UNSUPPORTED_TYPE,
     gradient: gradient.ok && gradient.value && typeof gradient.value === 'object' ? gradient.value : null,
+    ...(repeat ? { backgroundRepeat: repeat } : {}),
+  };
+}
+
+// M974: structured paintable copy of a readable conic layer (see header).
+// `conicStops` comes from the M899 folding above (`{ offset, color }` with
+// numeric/concrete offsets or null); the runtime gradient reaches its CSS
+// fixup with those same concrete offsets, so the only stops kept here are
+// the ones the fold could read. The authored `repeating` flag is cleared
+// on this copy (M900 conic wraps angularly regardless); the full procedural
+// params stamped downstream keep the authored flag. `descriptor` (the raw
+// `at ...` text) rides along so `conicProceduralParams` downstream keeps
+// honoring `at x y`. Angle carriers mirror background-geometry: a numeric
+// `angle`/`fromAngleDeg` wins, then a string `from`. Returns null when the
+// gradient has no readable stops at all (malformed conic -> fail-closed
+// marker). Never throws.
+function paintableConicLayer(layer, vars) {
+  if (!layer || typeof layer !== 'object') return null;
+  const gradientRead = safeGet(layer, 'gradient');
+  if (!gradientRead.ok || !gradientRead.value || typeof gradientRead.value !== 'object') return null;
+  const gradient = gradientRead.value;
+  const offsets = conicStopOffsets(gradient, vars);
+  if (offsets.length === 0) return null;
+  const stopsRead = safeGet(gradient, 'stops');
+  const rawStops = stopsRead.ok && safeIsArray(stopsRead.value) ? stopsRead.value : [];
+  const stops = offsets.map((offset, index) => {
+    const stopRead = safeGet(rawStops, index);
+    const stop = stopRead.ok ? stopRead.value : null;
+    return { offset, color: conicStopColor(stop) };
+  });
+  let angle = null;
+  const numericCarrier = (field) => {
+    const read = safeGet(gradient, field);
+    if (read.ok && typeof read.value === 'number' && Number.isFinite(read.value)) return read.value;
+    return null;
+  };
+  angle = numericCarrier('angle');
+  if (angle === null) angle = numericCarrier('fromAngleDeg');
+  if (angle === null) angle = numericCarrier('angleDeg');
+  if (angle === null) {
+    const fromRead = safeGet(gradient, 'from');
+    const raw = fromRead.ok ? fromRead.value : null;
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      angle = raw;
+    } else if (typeof raw === 'string') {
+      const match = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(raw.trim());
+      if (match) {
+        const value = Number(match[1]);
+        const unit = match[2].toLowerCase();
+        angle = unit === 'deg' ? value
+          : unit === 'rad' ? (value * 180) / Math.PI
+            : unit === 'grad' ? value * 0.9
+              : value * 360;
+      }
+    }
+  }
+  const descriptor = (() => {
+    const read = safeGet(gradient, 'descriptor');
+    return read.ok && typeof read.value === 'string' ? read.value : null;
+  })();
+  const repeat = normalizeBackgroundRepeatEntry(layer);
+  const conicStops = stops.map((stop) => ({ offset: stop.offset, color: stop.color.slice() }));
+  return {
+    type: 'gradient',
+    gradient: {
+      type: 'conic',
+      kind: 'conic',
+      fromAngleDeg: angle,
+      angle:
+        angle === null ? 0 : ((angle % 360) + 360) % 360,
+      descriptor,
+      repeating: false,
+      stops,
+    },
+    conicStops,
+    ...(offsets.some((offset) => offset !== null) ? { conicResolved: true } : {}),
     ...(repeat ? { backgroundRepeat: repeat } : {}),
   };
 }
@@ -310,6 +578,21 @@ function conicStopColor(stop) {
   if (!stop || typeof stop !== 'object') return color;
   const colorRead = safeGet(stop, 'color');
   const raw = colorRead.ok ? colorRead.value : null;
+  if (Array.isArray(raw)) {
+    // M974: the paintable conic copy carries `[r,g,b,a]` array colors;
+    // re-stamping it must keep them instead of degrading to opaque black.
+    const channel = (value, fallback) => {
+      const n = typeof value === 'number' ? value : Number(value);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.min(1, Math.max(0, n));
+    };
+    return [
+      channel(raw[0], 0),
+      channel(raw[1], 0),
+      channel(raw[2], 0),
+      channel(raw[3], 1),
+    ];
+  }
   if (raw && typeof raw === 'object') {
     const channel = (value, fallback) => {
       const n = typeof value === 'number' ? value : Number(value);
@@ -460,9 +743,13 @@ function attachConicParamsToLayersInner(layers, vars) {
 
 /**
  * Convert a resolver background layer list into a paint-safe list for the
- * runtime render plan. Conic gradient layers (and layers that cannot be
- * inspected) become unsupported metadata-only markers; all other layers are
- * passed through untouched. Never throws and never mutates the input list.
+ * runtime render plan. Readable conic gradient layers pass through as
+ * structured paintable conic layers carrying concrete `conicStops`
+ * (M974; the runtime linear emission is converted to the M900 conic paint
+ * item at the assembly draw boundary); layers that cannot be inspected
+ * and malformed conic layers become unsupported metadata-only markers; all
+ * other layers are passed through untouched. Never throws and never
+ * mutates the input list.
  *
  * @param {Array<object>|null|undefined} layers
  * @returns {Array<object>|null|undefined} new list when a layer was rewritten, otherwise the input
@@ -483,6 +770,23 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
       const prior = safeGet(layers, j);
       if (!prior.ok || !prior.value || typeof prior.value !== 'object') {
         out.push(prior.ok ? prior.value : { type: CONIC_PAINT_UNSUPPORTED_TYPE, gradient: null });
+        continue;
+      }
+      // M974: a readable conic layer ahead of the rewrite trigger must
+      // still become its paintable copy; a hostile one degrades per-layer
+      // (index kept) instead of riding through unadapted.
+      const priorClass = classifyBackgroundLayer(prior.value);
+      if (priorClass === 'hostile') {
+        out.push(unsupportedMarker(prior.value));
+        continue;
+      }
+      if (priorClass === 'conic') {
+        const priorPaintable = paintableConicLayer(prior.value, vars);
+        if (priorPaintable !== null) {
+          out.push(priorPaintable);
+          continue;
+        }
+        out.push(unsupportedMarker(prior.value));
         continue;
       }
       const priorRepeat = normalizeBackgroundRepeatEntry(prior.value);
@@ -506,9 +810,24 @@ export function adaptBackgroundLayersForPaint(layers, vars) {
       continue;
     }
     const classification = classifyBackgroundLayer(layer.value);
-    if (classification === 'conic' || classification === 'hostile') {
+    if (classification === 'hostile') {
       materialize(i);
       out.push(unsupportedMarker(layer.value));
+      continue;
+    }
+    if (classification === 'conic') {
+      // M974: readable conic layers paint through M900; only a conic layer
+      // with no readable stops stays fail-closed as the marker.
+      const paintable = layer.value && typeof layer.value === 'object'
+        ? paintableConicLayer(layer.value, vars)
+        : null;
+      if (paintable === null) {
+        materialize(i);
+        out.push(unsupportedMarker(layer.value));
+        continue;
+      }
+      materialize(i);
+      out.push(paintable);
       continue;
     }
     // M935: a non-conic layer carrying a repeat carrier is stamped with its

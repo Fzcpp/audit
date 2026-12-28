@@ -43,10 +43,22 @@ function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }
 
+function toFiniteCount(value) {
+  try {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function sourceByteLength(data) {
-  if (typeof data === 'number') return data;
-  if (data && typeof data.byteLength === 'number') return data.byteLength;
-  return 0;
+  if (typeof data === 'number') return toFiniteCount(data);
+  try {
+    return data && typeof data.byteLength === 'number' ? toFiniteCount(data.byteLength) : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function createFrameCounters() {
@@ -148,19 +160,48 @@ function isExternalScope(name, externalScopeSet) {
   return externalScopeSet.has(name);
 }
 
+const RESERVED_SCOPE_NAMES = new Set([UI_SCOPE, AUDIT_UI_SCOPE, 'ui', 'ui-ir-frame']);
+
+function resolveDefaultScope(options) {
+  try {
+    const value = options?.defaultScope;
+    return typeof value === 'string' && value.length > 0 ? value : UI_SCOPE;
+  } catch {
+    return UI_SCOPE;
+  }
+}
+
+function resolveOnDraw(options) {
+  try {
+    const value = options?.onDraw;
+    return typeof value === 'function' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 export function instrumentGL(gl, options = {}) {
   if (!isObjectLike(gl)) throw new TypeError('instrumentGL: gl must be a WebGL2 context or mock object');
+  if (options == null) options = {};
   if (!isObjectLike(options)) throw new TypeError('instrumentGL: options must be an object');
 
+  const defaultScope = resolveDefaultScope(options);
+  const onDraw = resolveOnDraw(options);
   const externalScopeSet = new Set(DEFAULT_EXTERNAL_SCOPES);
   if (options.externalScopes) {
     if (typeof options.externalScopes === 'string') {
       externalScopeSet.add(options.externalScopes);
     } else {
-      for (const name of options.externalScopes) externalScopeSet.add(name);
+      let sawNonString = false;
+      for (const name of options.externalScopes) {
+        if (typeof name === 'string') externalScopeSet.add(name);
+        else sawNonString = true;
+      }
+      if (sawNonString) throw new TypeError('instrumentGL: options.externalScopes entries must be strings');
     }
   }
-  const scopeStack = [options.defaultScope || UI_SCOPE];
+  for (const reserved of RESERVED_SCOPE_NAMES) externalScopeSet.delete(reserved);
+  const scopeStack = [defaultScope];
 
   let currentFrame = createFrameCounters();
   let cumulative = createFrameCounters();
@@ -200,18 +241,17 @@ export function instrumentGL(gl, options = {}) {
       }
 
       let instances = 0;
-      if (name === 'drawArraysInstanced') instances = Number(args[3]) || 0;
-      else if (name === 'drawElementsInstanced') instances = Number(args[4]) || 0;
-      instances = typeof instances === 'number' && Number.isFinite(instances) && instances > 0 ? instances : 0;
+      if (name === 'drawArraysInstanced') instances = toFiniteCount(args[3]);
+      else if (name === 'drawElementsInstanced') instances = toFiniteCount(args[4]);
       if (instances > 0) {
         currentFrame.instancesDrawn += instances;
         cumulative.instancesDrawn += instances;
         currentFrame[`${prefix}InstancesDrawn`] += instances;
         cumulative[`${prefix}InstancesDrawn`] += instances;
       }
-      if (typeof options.onDraw === 'function') {
+      if (onDraw) {
         try {
-          options.onDraw(name, args, scopeLabel);
+          onDraw(name, args.slice(), scopeLabel);
         } catch {
           // Observer errors must never suppress the underlying draw call.
         }
@@ -241,7 +281,7 @@ export function instrumentGL(gl, options = {}) {
       case 'useProgram': {
         currentFrame.useProgram += 1;
         cumulative.useProgram += 1;
-        if (!hasProgram || args[0] !== lastProgram) {
+        if (!hasProgram || !Object.is(args[0], lastProgram)) {
           currentFrame.programSwitches += 1;
           cumulative.programSwitches += 1;
           lastProgram = args[0];
@@ -283,8 +323,14 @@ export function instrumentGL(gl, options = {}) {
         cumulative.bufferSubData += 1;
         let bytes = 0;
         if (args.length >= 5) {
-          const elemSize = (args[2] && args[2].BYTES_PER_ELEMENT) || 1;
-          bytes = (args[4] || 0) * elemSize;
+          let elemSize = 1;
+          try {
+            const raw = args[2] && args[2].BYTES_PER_ELEMENT;
+            if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) elemSize = Math.floor(raw);
+          } catch {
+            elemSize = 1;
+          }
+          bytes = toFiniteCount(args[4]) * elemSize;
         } else {
           bytes = sourceByteLength(args[2]);
         }
@@ -344,27 +390,43 @@ export function instrumentGL(gl, options = {}) {
         throw new TypeError('markExternalThreeFrame: fn must be a function');
       }
       const savedLength = scopeStack.length;
+      const frameAtEntry = frameIndex;
       scopeStack.push(EXTERNAL_THREE_SCOPE);
       try {
         return fn();
       } finally {
-        scopeStack.length = savedLength;
+        // A re-entrant resetFrameCounters collapses the stack to the single
+        // default entry; honour that reset instead of truncating back to a
+        // depth the stack no longer has (which would leave a hole entry).
+        if (frameIndex !== frameAtEntry) {
+          scopeStack.length = 1;
+          scopeStack[0] = defaultScope;
+        } else if (scopeStack.length > savedLength) {
+          scopeStack.length = savedLength;
+        }
       }
     },
 
     enterExternalThree() {
       scopeStack.push(EXTERNAL_THREE_SCOPE);
+      return EXTERNAL_THREE_SCOPE;
     },
 
     exitExternalThree() {
-      if (scopeStack.length > 1) scopeStack.pop();
+      if (scopeStack.length > 1 && currentScope() === EXTERNAL_THREE_SCOPE) {
+        return scopeStack.pop();
+      }
+      return currentScope();
     },
 
     resetFrameCounters() {
       deriveCounters(currentFrame);
       currentFrame = createFrameCounters();
+      // Restore the stack in place; a reset triggered from inside
+      // markExternalThreeFrame leaves this valid single-entry stack for
+      // the finally block to honour.
       scopeStack.length = 1;
-      scopeStack[0] = options.defaultScope || UI_SCOPE;
+      scopeStack[0] = defaultScope;
       frameIndex += 1;
       return snapshotCounters(currentFrame);
     },
