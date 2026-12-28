@@ -4,6 +4,12 @@
  * side tables for shadows / transforms / gradients / images / font families /
  * background layer metadata and node-keyed side tables for grid layout, box
  * extras, background layers, margin auto markers and pseudo-element content.
+ * Phase B: every computed entry also emits a StyleRecord v2 (128 u32 words)
+ * plus typed side-table rows at compute time (see `getStyleRecordV2`,
+ * `getStyleRecordV2SideTables`, and the `stylesV2` / `sideTablesV2`
+ * resolve results) — a pure function of the entry's v1 record and side
+ * getters, cached with the entry, so cache hits never re-emit and the
+ * 80-word record / side getters keep working unchanged.
  *
  * Pure JS (browser / Node compatible): no host builtin module imports, no host global
  * access. Viewport, pseudo states and inline style are passed in via arguments.
@@ -356,6 +362,10 @@ import {
   buildTableStyle,
   isValidTableStyleValue,
 } from './table-style.mjs';
+import {
+  buildStyleRecordV2FromResolved,
+  createStyleRecordV2EmitContext,
+} from './style-record-v2-emit.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
 
@@ -4981,6 +4991,70 @@ function nodePseudoKeyFast(pseudoStates, node, ctx) {
   return key;
 }
 
+// Phase B runtime emission: snapshot one computed entry into the field
+// shape `buildStyleRecordV2FromResolved` reads (the same objects the
+// public side getters return), then emit its 128-word StyleRecord v2 into
+// the resolver's typed side-tables container. Runs exactly once per
+// computed entry — cache hits reuse the words. A rev-0-unrepresentable
+// computed style yields null words plus the emitter error on the entry;
+// it never fails the v1 resolve.
+function emitEntryStyleRecordV2(resolver, entry, viewport) {
+  const record = entry.record;
+  const gradRef = readStyleU32(record, STYLE_U32.GRAD_REF);
+  const imageRef = readStyleU32(record, STYLE_U32.BG_IMAGE_RES_ID);
+  const fontRef = readStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID);
+  const transformRef = readStyleU32(record, STYLE_U32.TRANSFORM_REF);
+  const table = resolver._tables;
+  const effective = entry.effective;
+  const resolved = {
+    record,
+    boxExtras: entry.boxExtras,
+    gridStyle: entry.gridStyle,
+    tableStyle: entry.tableStyle,
+    flexBasis: entry.flexBasis === undefined ? null : entry.flexBasis,
+    marginAuto: entry.marginAuto,
+    animationStyle: entry.animationStyle,
+    backgroundLayers: entry.backgroundLayers,
+    styleShadows: {
+      boxShadow: entry.boxShadow || EMPTY_SHADOWS,
+      textShadow: entry.textShadow || EMPTY_SHADOWS,
+      shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
+    },
+    transformRecord: transformRef !== AUX_NONE
+      ? (table.transforms[transformRef] ?? null)
+      : null,
+    gradient: gradRef !== AUX_NONE
+      ? (table.gradients[gradRef] ?? null)
+      : null,
+    image: imageRef !== AUX_NONE
+      ? (table.images[imageRef] ?? null)
+      : null,
+    fontFamily: fontRef !== AUX_NONE
+      ? (table.fontFamilies[fontRef] ?? null)
+      : null,
+    fontSize: entry.fontSize,
+    rootFontSize: entry.rootFontSizeForChildren,
+    background: effective && typeof effective.get === 'function'
+      ? {
+        size: effective.get('background-size') ?? null,
+        position: effective.get('background-position') ?? null,
+        repeat: effective.get('background-repeat') ?? null,
+        clip: effective.get('background-clip') ?? null,
+        origin: effective.get('background-origin') ?? null,
+        attachment: effective.get('background-attachment') ?? null,
+      }
+      : null,
+    viewport,
+  };
+  try {
+    entry.styleRecordV2 = buildStyleRecordV2FromResolved(resolved, resolver._styleRecordV2Context);
+    entry.styleRecordV2Error = null;
+  } catch (err) {
+    entry.styleRecordV2 = null;
+    entry.styleRecordV2Error = err instanceof Error ? err : new Error(String(err));
+  }
+}
+
 function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudoElement = null, depPseudoKey = '') {
   if (resolver._computeSpy) resolver._computeSpy(node, pseudoElement);
   const viewport = ctx.viewport;
@@ -5622,7 +5696,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     tbl: tableStyle,
   });
 
-  return {
+  const entry = {
     node,
     record: rec,
     contextKey: ctx.contextKey,
@@ -5664,7 +5738,11 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     textStroke,
     textPaint,
     backgroundLayers,
+    styleRecordV2: null,
+    styleRecordV2Error: null,
   };
+  emitEntryStyleRecordV2(resolver, entry, viewport);
+  return entry;
 }
 
 function normalizeKeyframeBlock(block) {
@@ -6125,6 +6203,8 @@ export class StyleResolver {
     this._cache = new Map();
     this._pseudoCache = new Map();
     this._tables = createSideTables();
+    this._styleRecordV2Context = createStyleRecordV2EmitContext();
+    this._styleRecordV2Tables = this._styleRecordV2Context.tables;
     this._styles = null;
     this._keyframes = new Map();
     this._generation = 1;
@@ -6279,6 +6359,8 @@ export class StyleResolver {
     this._cache.clear();
     this._pseudoCache.clear();
     this._tables = createSideTables();
+    this._styleRecordV2Context = createStyleRecordV2EmitContext();
+    this._styleRecordV2Tables = this._styleRecordV2Context.tables;
     this._lastContextKey = null;
     // M1282: track object-form media identities (strings are immutable;
     // arrays recurse) so in-place mutation is detected per resolve.
@@ -6733,6 +6815,57 @@ export class StyleResolver {
     return missingCounter ? null : text;
   }
 
+  /**
+   * Read the runtime-emitted StyleRecord v2 (128 u32 words) of a resolved
+   * node (or of its resolved pseudo-element when `pseudoElement` is given).
+   * The record is built once, alongside the entry's v1 StyleRecord, by the
+   * production v2 emitter and cached on the entry — reading it here never
+   * recomputes the cascade or re-emits. Ref words 108..119 address rows in
+   * `getStyleRecordV2SideTables()` (this resolver's typed side tables).
+   * Returns null when the node is unresolved / not an element / the
+   * pseudo-element is malformed or not resolved, or when the rev-0 emitter
+   * cannot represent this node's computed style (see
+   * `getStyleRecordV2Error`); the legacy 80-word record and side getters
+   * stay available in that case.
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {Uint32Array|null}
+   */
+  getStyleRecordV2(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? (entry.styleRecordV2 || null) : null;
+  }
+
+  /**
+   * Read the emitter failure recorded for a resolved node (or its resolved
+   * pseudo-element), or null when its v2 record emitted successfully /
+   * the node is unresolved. Lets Phase C/D consumers distinguish
+   * "not resolved yet" from "resolved but rev-0 unrepresentable".
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {Error|null}
+   */
+  getStyleRecordV2Error(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? entry.styleRecordV2Error : null;
+  }
+
+  /**
+   * The resolver-local typed StyleRecord v2 side-table container (12
+   * tables keyed by `SIDE_TABLE_KIND`, rows addressed by the 1-based ids
+   * in emitted ref words 108..119). One container per resolver, replaced
+   * by `setRules` together with the v1 side tables; emitted records from
+   * an earlier rule set keep addressing the container current at their
+   * resolve. Rows are shared, deduplicated objects — treat as read-only.
+   *
+   * @returns {object}
+   */
+  getStyleRecordV2SideTables() {
+    return this._styleRecordV2Tables;
+  }
+
   /** Clear cached entries (side tables stay valid and deduplicated). */
   invalidateAll() {
     this._cache.clear();
@@ -7044,7 +7177,9 @@ export class StyleResolver {
           ctx.counters.cacheHits += 1;
           this.stats.cacheHitCount += 1;
           ctx.styles.set(node, cached.record);
+          if (ctx.stylesV2) ctx.stylesV2.set(node, cached.styleRecordV2);
           if (node.styleRecord !== cached.record) node.styleRecord = cached.record;
+          if (node.styleRecordV2 !== cached.styleRecordV2) node.styleRecordV2 = cached.styleRecordV2;
           if (ctx.visited) ctx.visited.add(node);
           return cached;
         }
@@ -7056,7 +7191,9 @@ export class StyleResolver {
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
+    if (ctx.stylesV2) ctx.stylesV2.set(node, entry.styleRecordV2);
     if (node.styleRecord !== entry.record) node.styleRecord = entry.record;
+    if (node.styleRecordV2 !== entry.styleRecordV2) node.styleRecordV2 = entry.styleRecordV2;
     if (ctx.visited) ctx.visited.add(node);
     ctx.counters.recomputed += 1;
     this.stats.recomputedCount += 1;
@@ -7087,7 +7224,11 @@ export class StyleResolver {
    * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
    * `env` / `media` duck-types carry pointer/hover/any/aspect state
    * for media evaluation (viewport fields win; M848).
-   * @returns {{styles: Map<object, object>, sideTables: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
+   * @returns {{styles: Map<object, object>, stylesV2: Map<object, Uint32Array|null>, sideTables: object, sideTablesV2: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
+   * `stylesV2` mirrors `styles` node-for-node (null where the rev-0 emitter
+   * cannot represent the node — see `getStyleRecordV2Error`);
+   * `sideTablesV2` is the resolver's typed side-table container addressed
+   * by those records' ref words 108..119.
    */
   resolveTree(root, options = {}) {
     this._enterPass();
@@ -7096,12 +7237,14 @@ export class StyleResolver {
       const prepared = this._prepareContext(options);
       const styles = new Map();
       this._styles = styles;
+      const stylesV2 = new Map();
       const ctx = {
         viewport: prepared.viewport,
         pseudoStates: prepared.pseudoStates,
         contextKey: prepared.contextKey,
         vpMediaKey: prepared.vpMediaKey,
         styles,
+        stylesV2,
         counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
         visited: new Set(),
         mediaCache: this._mediaCache,
@@ -7118,7 +7261,9 @@ export class StyleResolver {
       }
       return {
         styles,
+        stylesV2,
         sideTables: sideTablesView(this._tables),
+        sideTablesV2: this._styleRecordV2Tables,
         recomputedCount: ctx.counters.recomputed,
         cacheHitCount: ctx.counters.cacheHits,
         recomputedNodes: ctx.counters.recomputedNodes,
@@ -7197,7 +7342,9 @@ export class StyleResolver {
         for (let i = 0; i < count; i++) {
           const e = entries[i];
           if (ctx.styles) ctx.styles.set(memo.chainNodes[i], e.record);
+          if (ctx.stylesV2) ctx.stylesV2.set(memo.chainNodes[i], e.styleRecordV2);
           if (memo.chainNodes[i].styleRecord !== e.record) memo.chainNodes[i].styleRecord = e.record;
+          if (memo.chainNodes[i].styleRecordV2 !== e.styleRecordV2) memo.chainNodes[i].styleRecordV2 = e.styleRecordV2;
         }
         ctx.counters.cacheHits += count;
         this.stats.cacheHitCount += count;
@@ -7431,7 +7578,9 @@ export class StyleResolver {
         ctx.counters.cacheHits += 1;
         this.stats.cacheHitCount += 1;
         ctx.styles.set(node, cached.record);
+        if (ctx.stylesV2) ctx.stylesV2.set(node, cached.styleRecordV2);
         if (node.styleRecord !== cached.record) node.styleRecord = cached.record;
+        if (node.styleRecordV2 !== cached.styleRecordV2) node.styleRecordV2 = cached.styleRecordV2;
         if (ctx.passThrough && ctx.passThrough.has(node)) {
           const passKids = Array.isArray(node.childNodes) ? node.childNodes : [];
           for (let k = 0; k < passKids.length; k++) {
@@ -7447,7 +7596,9 @@ export class StyleResolver {
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
+    if (ctx.stylesV2) ctx.stylesV2.set(node, entry.styleRecordV2);
     if (node.styleRecord !== entry.record) node.styleRecord = entry.record;
+    if (node.styleRecordV2 !== entry.styleRecordV2) node.styleRecordV2 = entry.styleRecordV2;
     ctx.counters.recomputed += 1;
     this.stats.recomputedCount += 1;
     ctx.counters.recomputedNodes.push(node);
@@ -7690,7 +7841,8 @@ export class StyleResolver {
    *
    * @param {Array<object>|object} dirtyNodes
    * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
-   * @returns {{styles: Map<object, object>, sideTables: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
+   * @returns {{styles: Map<object, object>, stylesV2: Map<object, Uint32Array|null>, sideTables: object, sideTablesV2: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
+   * `stylesV2` / `sideTablesV2` mirror `resolveTree` (see there).
    */
   resolveDirty(dirtyNodes, options = {}) {
     this._enterPass();
@@ -7704,12 +7856,14 @@ export class StyleResolver {
   _resolveDirtyInner(dirtyNodes, options) {
     const prepared = this._prepareContext(options);
     const styles = this._styles || (this._styles = new Map());
+    const stylesV2 = new Map();
     const ctx = {
       viewport: prepared.viewport,
       pseudoStates: prepared.pseudoStates,
       contextKey: prepared.contextKey,
       vpMediaKey: prepared.vpMediaKey,
       styles,
+      stylesV2,
       counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
       mediaCache: this._mediaCache,
       ruleMediaMemo: this._ruleMediaMemo,
@@ -7830,7 +7984,9 @@ export class StyleResolver {
     }
     return {
       styles,
+      stylesV2,
       sideTables: sideTablesView(this._tables),
+      sideTablesV2: this._styleRecordV2Tables,
       recomputedCount: ctx.counters.recomputed,
       cacheHitCount: ctx.counters.cacheHits,
       recomputedNodes: ctx.counters.recomputedNodes,
