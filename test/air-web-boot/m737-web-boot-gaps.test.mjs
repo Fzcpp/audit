@@ -54,7 +54,7 @@ function compositeDriverAssembly({ events = [], ctxForTick } = {}) {
   return async (assemblyOptions) => {
     const record = { options: assemblyOptions, renderFrameCalls: [] };
     const { buildDocumentFromHtml } = await import('../../src/air-vnode/html-builder.mjs');
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = {
       beginFrame() { return renderer; },
       drawPlan() { return { drawCalls: 1, instanceCount: 1 }; },

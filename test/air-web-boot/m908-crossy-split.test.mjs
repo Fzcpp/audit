@@ -199,7 +199,7 @@ function glGameEvaluator(events) {
 
 function createCrossyLikeAssembly(events) {
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = {
       beginFrame() {
         events.push('beginFrame');
@@ -292,7 +292,7 @@ test('m908 boot split: id-matched crossy plan keeps the legacy prefix (no double
   // Assembly doc roots ARE the plan roots here (945/947-style): build the
   // plan from the handle's own doc ids inside renderFrame.
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const [htmlId, bodyId] = [...collectRootNodeIds(doc)];
     const renderer = {
       beginFrame() {

@@ -15,6 +15,23 @@ function docWith(html) {
   return buildDocumentFromHtml(html);
 }
 
+function makeResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  return resolver;
+}
+
+function resolverFromDoc(doc) {
+  const texts = [];
+  for (const el of doc.querySelectorAll("style")) {
+    const text = el.textContent || "";
+    if (text.trim()) texts.push(text);
+  }
+  return makeResolver(texts.length > 0 ? texts : [""]);
+}
+
 test('M903: window.getComputedStyle returns animation longhands from shorthand and longhand declarations', () => {
   const doc = docWith(
     '<html><head><style>'
@@ -22,7 +39,7 @@ test('M903: window.getComputedStyle returns animation longhands from shorthand a
     + '.b { animation-name: pulse; animation-duration: 1.5s; animation-iteration-count: infinite; animation-delay: -0.5s; }'
     + '</style></head><body><div class="a" id="x"></div><div class="b" id="y"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverFromDoc(doc) });
   const win = host.window;
   assert.equal(typeof win.getComputedStyle, 'function');
   assert.equal(host.getComputedStyle, win.getComputedStyle);
@@ -57,7 +74,7 @@ test('M903: transition longhands and shorthand serialize consistently for pollin
     + '.b { transition-property: width, height; transition-duration: .2s, .4s; }'
     + '</style></head><body><div class="a" id="x"></div><div class="b" id="y"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverFromDoc(doc) });
   const win = host.window;
 
   const a = win.getComputedStyle(doc.getElementById('x'));
@@ -83,7 +100,7 @@ test('M903: transform computed matrix, none fallback and multi-function composit
     + '.c { transform: rotate(90deg); }'
     + '</style></head><body><div class="a" id="x"></div><div class="b" id="y"></div><div class="c" id="z"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverFromDoc(doc) });
   const win = host.window;
   assert.equal(win.getComputedStyle(doc.getElementById('x')).transform, 'matrix(2, 0, 0, 2, 10, 0)');
   assert.equal(win.getComputedStyle(doc.getElementById('y')).transform, 'none');
@@ -104,7 +121,7 @@ test('M903: custom properties resolve var() chains and inline overrides win over
     + '.a { width: var(--gap); color: var(--c); }'
     + '</style></head><body><div class="a" id="x" style="--gap: 9px"></div><div class="a" id="y"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverFromDoc(doc) });
   const win = host.window;
 
   const x = win.getComputedStyle(doc.getElementById('x'));
@@ -128,7 +145,7 @@ test('M903: resolved lengths cover em, rem, vw, vh, calc and percentages', () =>
     + '.a { font-size: 10px; width: 2em; height: 3rem; margin-top: 50vw; padding-left: 10vh; top: calc(10px + 5px); left: 25%; }'
     + '</style></head><body><div class="a" id="x"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 } });
+  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 }, styleResolver: resolverFromDoc(doc) });
   const s = host.window.getComputedStyle(doc.getElementById('x'));
   assert.equal(s.fontSize, '10px');
   // air-style re-bases `em` box lengths to the parent font size (resolver
@@ -151,7 +168,7 @@ test('M903: resolved lengths cover em, rem, vw, vh, calc and percentages', () =>
 
 test('M903: snapshot is read-only, frozen at call time and refreshes on re-poll', () => {
   const doc = docWith('<html><body><div id="x" style="animation: spin 1s"></div></body></html>');
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverFromDoc(doc) });
   const win = host.window;
   const el = doc.getElementById('x');
 
@@ -179,7 +196,7 @@ test('M903: pseudo-element queries resolve pseudo rules and fall back to inherit
     + '.a::before { content: "x"; animation-name: glow; animation-duration: .5s; }'
     + '</style></head><body><div class="a" id="x"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverFromDoc(doc) });
   const win = host.window;
   const el = doc.getElementById('x');
 
@@ -228,28 +245,26 @@ test('M903: injected host style getter hook wins and borrowed resolver mode neve
   host.dispose();
 });
 
-test('M903: attachStyleResolver late-binds an assembly resolver with a node mapper', () => {
+test('M903: attachStyleResolver late-binds the single borrowed resolver on the same live node', () => {
   const liveDoc = docWith('<html><body><div class="card" id="live"></div></body></html>');
-  const asmDoc = docWith('<html><body><div class="card" id="asm"></div></body></html>');
-  const compiled = compileCssTextsToRules(['.card { transition: width .4s; }']);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
+  const resolver = makeResolver(['.card { transition: width .4s; }']);
   const liveEl = liveDoc.getElementById('live');
-  const asmEl = asmDoc.getElementById('asm');
 
   const host = createAirWebHost({ doc: liveDoc, viewport: VIEWPORT });
   assert.equal(host.window.getComputedStyle(liveEl).transitionProperty, 'all');
 
-  const attached = host.attachStyleResolver(resolver, (node) => (node === liveEl ? asmEl : node));
+  const attached = host.attachStyleResolver(resolver);
   assert.equal(attached, true);
   const s = host.window.getComputedStyle(liveEl);
   assert.equal(s.transitionProperty, 'width');
   assert.equal(s.transitionDuration, '0.4s');
+  assert.equal(liveEl.styleRecord, resolver._cache.get(liveEl).record, 'record stamped on the live node');
 
+  // Backward-compatible setNodeMapper is accepted as a no-op: the single
+  // tree resolves the queried node directly.
   host.computedStyleService.setNodeMapper(() => liveEl);
   const remapped = host.window.getComputedStyle(liveEl);
-  assert.equal(remapped.transitionProperty, 'width', 'remapping still resolves through the borrowed resolver');
+  assert.equal(remapped.transitionProperty, 'width', 'resolution stays on the same node resolver');
 
   host.detachStyleResolver();
   const detached = host.window.getComputedStyle(liveEl);
@@ -257,12 +272,14 @@ test('M903: attachStyleResolver late-binds an assembly resolver with a node mapp
   host.dispose();
 });
 
-test('M903: service-direct API, setCssTexts rebuild and snapshot enumeration surface', () => {
+test('M903: service-direct API resolves through the borrowed resolver and snapshot enumeration surface', () => {
   const doc = docWith('<html><body><div id="x"></div></body></html>');
+  const resolver = makeResolver(['#x { animation-name: one; }']);
+  const rulesBefore = resolver._rules;
   const service = createComputedStyleService({
     doc,
     getViewport: () => ({ width: 400, height: 300 }),
-    cssTexts: ['#x { animation-name: one; }'],
+    resolver,
   });
   const el = doc.getElementById('x');
   const first = service.getComputedStyle(el);
@@ -277,11 +294,19 @@ test('M903: service-direct API, setCssTexts rebuild and snapshot enumeration sur
   assert.match(first.cssText, /animation-name: one/);
   assert.deepEqual(Object.keys(first).includes('animationName'), true);
 
+  // Backward-compatible rule-list mutators are no-ops: the owner resolver
+  // keeps its rule set; the service never builds a second cascade.
   service.setCssTexts(['#x { animation-name: two; transition-property: opacity; }']);
+  assert.equal(service.getComputedStyle(el).animationName, 'one', 'setCssTexts does not replace the borrowed rules');
+  assert.equal(resolver._rules, rulesBefore, 'borrowed rule array identity unchanged');
+  assert.equal(service.getResolver(), resolver);
+
+  // The single owner resolver updates its own rules; the next poll reflects them.
+  resolver.setRules(compileCssTextsToRules(['#x { animation-name: two; transition-property: opacity; }']).rules);
   const second = service.getComputedStyle(el);
   assert.equal(second.animationName, 'two');
   assert.equal(second.transitionProperty, 'opacity');
-  assert.equal(first.animationName, 'one', 'prior snapshot unchanged by rule rebuild');
+  assert.equal(first.animationName, 'one', 'prior snapshot stays frozen');
   service.dispose();
 });
 
@@ -299,7 +324,7 @@ test('M903 P2-b: lone animation-name none serializes shorthand as empty string',
     + '<div class="spin" id="restart"></div>'
     + '</body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverFromDoc(doc) });
   const win = host.window;
 
   const noneInline = win.getComputedStyle(doc.getElementById('noneInline'));
@@ -347,7 +372,7 @@ test('M903 P2-c: all-caps property tokens resolve while custom properties stay c
     + '.spin { animation: spin 1s; }'
     + '</style></head><body><div class="spin" id="x"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverFromDoc(doc) });
   const win = host.window;
   const s = win.getComputedStyle(doc.getElementById('x'));
 

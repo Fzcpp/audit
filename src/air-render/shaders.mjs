@@ -90,16 +90,27 @@
  *                            内层 a=1 时 fillCov=1 不透光）。输出 = stroke 色 * strokeCov 与填充色 *
  *                            fillCov 的预乘合成（描边在下、填充在上）；color 透明（a=0）时内部与
  *                            远处空白 strokeCov=0 被 discard，只画空心描边，不铺灰底。非 GLYPH 忽略本位。
- *   bit9 (512) OUTLINE       CSS outline 空心带（M852，M836 G9）：仅纯描边实例生效（kind 取 BOX，
- *                            rect/radius 为元素边框盒，填充色即描边色）。打包约定（batch.mjs
- *                            createInstanceFields 的 role='outline' 实例）：aExtra =
- *                            [outlineWidthPx, outlineOffsetPx, 0, 0]（CSS px；offset 可负，
- *                            向内收），aColor 为描边色（非预乘 RGBA），aRadius 为元素圆角。
- *                            片元以同一 sdRoundedBox 算外缘（盒 + offset + width）与内缘
- *                            （盒 + offset）两条 SDF 带的覆盖差，只画环带、不铺内部。
+ *   bit9 (512) OUTLINE       CSS outline 空心带（M852，M836 G9；M1435 非 solid 样式）：仅纯描边实例
+ *                            生效（kind 取 BOX，rect/radius 为元素边框盒，填充色即描边色）。
+ *                            打包约定（batch.mjs createInstanceFields 的 role='outline' 实例）：
+ *                            aExtra = [outlineWidthPx, outlineOffsetPx, outlineStyleCode, 0]（CSS px；
+ *                            offset 可负，向内收；outlineStyleCode 取 OUTLINE_STYLE：0=solid，
+ *                            2=dashed，3=dotted，4=double，5=groove，6=ridge，7=inset，8=outset，
+ *                            其中 2/3 与 M1391 BORDER_PATTERN 同值；solid 恒为 0 保持逐字节不变），
+ *                            aColor 为描边色（非预乘 RGBA），aRadius 为元素圆角。片元以同一
+ *                            sdRoundedBox 算外缘（盒 + offset + width）与内缘（盒 + offset）两条
+ *                            SDF 带的覆盖差，只画环带、不铺内部。非 solid 样式：
+ *                            dashed/dotted 在**外缘盒**圆弧弧长上复用 borderPerimeterS /
+ *                            borderDashCoverage（dash=gap=2w / dash=gap=w，与 M1391 边框口径一致，
+ *                            周期从外缘盒左上角起算，圆角连续无断点）；double 在外缘/内缘 SDF 间
+ *                            解析取两条宽 width/3 的实线带（外带 dOuter∈[-w/3,0]、内带
+ *                            dInner∈[0,w/3]），中间 width/3 透明缝；groove/ridge/inset/outset 按
+ *                            盒四象限/对角分界做双色明暗（groove/inset 上/左暗、下/右亮；
+ *                            ridge/outset 相反；暗色 = color*0.5，亮色 = mix(color, white, 0.35)）。
  *                            顶点着色器按 max(width + offset, 0) + 1 外扩 quad（负 offset
  *                            不外扩）。阴影分支优先于本位（同置时走阴影，本位须由打包对账
- *                            清除）；dashed/dotted 等非 solid 样式在打包层不置本位（不绘制）。
+ *                            清除）；none/hidden/auto 仍在打包层声明不绘制（auto 取决于平台焦点环，
+ *                            不在本模型内）。
  *   bit10 (1024) FORM_CONTROL  原生表单控件原语（M873，M836 G16/G23）：仅纯控件实例生效
  *                            （kind 取 BOX，rect 为控件盒）。打包约定（batch.mjs
  *                            createInstanceFields 的 formControl 声明）：aExtra =
@@ -199,6 +210,22 @@ export const BORDER_PATTERN = Object.freeze({
   DOTTED: 3,
 });
 
+// M1435: OUTLINE style code packed in aExtra[EXTRA_SLOTS.outlineStyle]
+// (vExtra.z in MAIN_FRAGMENT_SHADER). DASHED/DOTTED deliberately reuse the
+// M1391 BORDER_PATTERN numeric values so the fragment branch feeds vExtra.z
+// straight into borderDashCoverage(); SOLID=0 keeps every solid outline
+// instance byte-identical to the M852 packing [width, offset, 0, 0].
+export const OUTLINE_STYLE = Object.freeze({
+  SOLID: 0,
+  DASHED: 2,
+  DOTTED: 3,
+  DOUBLE: 4,
+  GROOVE: 5,
+  RIDGE: 6,
+  INSET: 7,
+  OUTSET: 8,
+});
+
 // M788 clip-path shader bound: the polygon branch rasterizes at most this
 // many vertices by texelFetch from the clip data texture (see batch.mjs
 // ClipShapeTableBuilder). Matches air-composite blur.mjs MAX_MASK_POINTS.
@@ -253,6 +280,9 @@ export const GRADIENT_TABLE_LAYOUT = Object.freeze({
 export const EXTRA_SLOTS = Object.freeze({
   outlineWidth: 0,
   outlineOffset: 1,
+  // M1435: OUTLINE style code (OUTLINE_STYLE: 0 solid, 2 dashed, 3 dotted,
+  // 4 double, 5 groove, 6 ridge, 7 inset, 8 outset). GLSL reads vExtra.z.
+  outlineStyle: 2,
   borderWidth: 0,
   // M1391: BOX border style code (0 solid/none, 2 dashed, 3 dotted). GLSL
   // reads vExtra.y = aExtra[1]; render-plan packs the same slot.
@@ -413,6 +443,13 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_FORM_CONTROL = ${INSTANCE_FLAGS.FORM_CONTROL};`,
   `const int BORDER_PATTERN_DASHED = ${BORDER_PATTERN.DASHED};`,
   `const int BORDER_PATTERN_DOTTED = ${BORDER_PATTERN.DOTTED};`,
+  `const int OUTLINE_STYLE_DASHED = ${OUTLINE_STYLE.DASHED};`,
+  `const int OUTLINE_STYLE_DOTTED = ${OUTLINE_STYLE.DOTTED};`,
+  `const int OUTLINE_STYLE_DOUBLE = ${OUTLINE_STYLE.DOUBLE};`,
+  `const int OUTLINE_STYLE_GROOVE = ${OUTLINE_STYLE.GROOVE};`,
+  `const int OUTLINE_STYLE_RIDGE = ${OUTLINE_STYLE.RIDGE};`,
+  `const int OUTLINE_STYLE_INSET = ${OUTLINE_STYLE.INSET};`,
+  `const int OUTLINE_STYLE_OUTSET = ${OUTLINE_STYLE.OUTSET};`,
   `const int MAX_CLIP_POINTS = ${MAX_CLIP_POLYGON_POINTS};`,
   `const int CLIP_KIND_POLYGON = ${CLIP_SHAPE_KIND.POLYGON};`,
   `const int CLIP_KIND_INSET = ${CLIP_SHAPE_KIND.INSET};`,
@@ -777,16 +814,46 @@ export const MAIN_FRAGMENT_SHADER = [
   '  if ((flags & FLAG_OUTLINE) != 0) {',
   '    float ow = max(vExtra.x * uDpr, 0.0);',
   '    float off = vExtra.y * uDpr;',
+  '    int oStyle = int(vExtra.z + 0.5);',
   '    vec2 bOuter = max(vHalfSizePx + vec2(off + ow), vec2(0.0));',
-  '    float covOuterO = clamp(0.5 - sdRoundedBox(vLocalPx, bOuter, max(radiiPx + vec4(off + ow), vec4(0.0))), 0.0, 1.0);',
+  '    vec4 rOuter = max(radiiPx + vec4(off + ow), vec4(0.0));',
   '    vec2 bInner = max(vHalfSizePx + vec2(off), vec2(0.0));',
-  '    float covInnerO = clamp(0.5 - sdRoundedBox(vLocalPx, bInner, max(radiiPx + vec4(off), vec4(0.0))), 0.0, 1.0);',
+  '    vec4 rInner = max(radiiPx + vec4(off), vec4(0.0));',
+  '    float dOuter = sdRoundedBox(vLocalPx, bOuter, rOuter);',
+  '    float dInner = sdRoundedBox(vLocalPx, bInner, rInner);',
+  '    float covOuterO = clamp(0.5 - dOuter, 0.0, 1.0);',
+  '    float covInnerO = clamp(0.5 - dInner, 0.0, 1.0);',
   '    float bandCov = clamp(covOuterO - covInnerO, 0.0, 1.0);',
-  '    float oa = vColor.a * bandCov * clipCov;',
+  '    vec4 outlineCol = vColor;',
+  '    if (oStyle == OUTLINE_STYLE_DOUBLE) {',
+  '      // M1435 CSS double: outer line, transparent gap and inner line each',
+  '      // ow/3 wide, analytic strips between the outer/inner SDFs (no z-fight).',
+  '      float third = max(ow / 3.0, 0.0);',
+  '      float covOuterLine = clamp(0.5 - dOuter, 0.0, 1.0) - clamp(0.5 - (dOuter + third), 0.0, 1.0);',
+  '      float covInnerLine = clamp(0.5 - (dInner - third), 0.0, 1.0) - clamp(0.5 - dInner, 0.0, 1.0);',
+  '      bandCov = min(clamp(covOuterLine, 0.0, 1.0) + clamp(covInnerLine, 0.0, 1.0), 1.0);',
+  '    } else if (oStyle == OUTLINE_STYLE_DASHED || oStyle == OUTLINE_STYLE_DOTTED) {',
+  '      // M1435 dashed/dotted: M1391 arc-length pattern on the outer outline box',
+  '      // (same 2w/2w dashes and w/w dots as borders; corners stay continuous).',
+  '      float arc = borderPerimeterS(vLocalPx, bOuter, rOuter);',
+  '      bandCov = clamp(bandCov * borderDashCoverage(arc, ow, oStyle), 0.0, 1.0);',
+  '    } else if (oStyle == OUTLINE_STYLE_GROOVE || oStyle == OUTLINE_STYLE_RIDGE ||',
+  '               oStyle == OUTLINE_STYLE_INSET || oStyle == OUTLINE_STYLE_OUTSET) {',
+  '      // M1435 two-tone bevel: top/left vs bottom/right split along the corner',
+  '      // diagonals (od.x vs od.y, invariant under the concentric offset).',
+  '      vec2 od = abs(vLocalPx) - vHalfSizePx;',
+  '      bool topLeftSide = vLocalPx.x < 0.0 ? (vLocalPx.y < 0.0 || od.x > od.y) : (vLocalPx.y < 0.0 && od.y > od.x);',
+  '      bool darkTopLeft = oStyle == OUTLINE_STYLE_GROOVE || oStyle == OUTLINE_STYLE_INSET;',
+  '      bool useDark = darkTopLeft ? topLeftSide : !topLeftSide;',
+  '      vec3 lightCol = mix(vColor.rgb, vec3(1.0), 0.35);',
+  '      vec3 darkCol = vColor.rgb * 0.5;',
+  '      outlineCol = vec4(useDark ? darkCol : lightCol, vColor.a);',
+  '    }',
+  '    float oa = outlineCol.a * bandCov * clipCov;',
   '    if (oa <= 0.0) {',
   '      discard;',
   '    }',
-  '    outColor = vec4(vColor.rgb * oa, oa);',
+  '    outColor = vec4(outlineCol.rgb * oa, oa);',
   '    return;',
   '  }',
   // M873 native form controls (mode in vExtra.x; CSS px unless noted).

@@ -3210,13 +3210,20 @@ export function createElementFilterPass(options = {}) {
         if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
         callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
         callIf(gl, 'bindFramebuffer', enumOf(gl, 'READ_FRAMEBUFFER'), saved.drawFb || null);
+        // M1434: the blit fallback copies the capture 1:1 into the bottom-left
+        // content rect (same placement as copyTexSubImage2D at (0, 0)) instead
+        // of stretching it over the pooled bucket (1000x900 -> 1024x928), and
+        // records the same snapshot source meta so downstream UV/region
+        // mapping is identical on both capture paths.
         if (typeof gl.blitFramebuffer === 'function' && typeof gl.copyTexSubImage2D !== 'function') {
           callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
           gl.blitFramebuffer(
-            vpInfo.viewport[0], vpInfo.viewport[1], vpInfo.viewport[0] + vpInfo.width, vpInfo.viewport[1] + vpInfo.height,
-            0, 0, handle.width, handle.height,
+            vpInfo.viewport[0], vpInfo.viewport[1],
+            vpInfo.viewport[0] + contentWidth, vpInfo.viewport[1] + contentHeight,
+            0, 0, contentWidth, contentHeight,
             enumOf(gl, 'COLOR_BUFFER_BIT'), enumOf(gl, 'NEAREST'),
           );
+          contentCaptured = true;
         } else if (typeof gl.copyTexSubImage2D === 'function') {
           callIf(gl, 'activeTexture', enumOf(gl, 'TEXTURE0'));
           callIf(gl, 'bindTexture', enumOf(gl, 'TEXTURE_2D'), handle.texture);

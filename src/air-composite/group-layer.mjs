@@ -1273,6 +1273,36 @@ function applyCompositeScissor(gl, entry) {
   callIf(gl, 'enable', enumOf(gl, 'SCISSOR_TEST'));
 }
 
+// The FBO pool does not clear on acquire (`clearOnAcquire` defaults to false),
+// so a recycled snapshot attachment still holds pixels from its previous
+// lease. Clear the whole bucket attachment to transparent black before the
+// copy/blit so bucket padding rows outside the captured content can never be
+// sampled as stale backdrop pixels. `clear` ignores the viewport but honors
+// the scissor test, so bind the target, disable scissor, and restore the
+// caller's draw binding / clear color / scissor enable bit afterwards.
+function clearSnapshotTarget(gl, framebuffer) {
+  const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+  const prevRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
+  const merged = prevRaw !== undefined ? prevRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
+  const prevDraw = merged === undefined ? null : merged;
+  const prevClearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
+  const prevClear = prevClearRaw && prevClearRaw.length >= 4
+    ? [Number(prevClearRaw[0]), Number(prevClearRaw[1]), Number(prevClearRaw[2]), Number(prevClearRaw[3])]
+    : null;
+  const scissorWasEnabled = typeof gl.isEnabled === 'function'
+    ? Boolean(callIf(gl, 'isEnabled', enumOf(gl, 'SCISSOR_TEST')))
+    : false;
+  callIf(gl, 'bindFramebuffer', drawTarget, framebuffer);
+  callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
+  if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
+  callIf(gl, 'clear', enumOf(gl, 'COLOR_BUFFER_BIT'));
+  if (prevClear && typeof gl.clearColor === 'function') {
+    gl.clearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+  }
+  if (scissorWasEnabled) callIf(gl, 'enable', enumOf(gl, 'SCISSOR_TEST'));
+  callIf(gl, 'bindFramebuffer', drawTarget, prevDraw);
+}
+
 function interiorBlendFactors(gl, premultiplied) {
   if (premultiplied) {
     return [enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA'), enumOf(gl, 'ONE'), enumOf(gl, 'ONE_MINUS_SRC_ALPHA')];
@@ -1682,6 +1712,7 @@ export function createLayerCompositor(options = {}) {
       backdropTexture: entry.backdropTexture || null,
       backdropFrameWidth: entry.backdropRect ? entry.backdropRect[2] : 0,
       backdropFrameHeight: entry.backdropRect ? entry.backdropRect[3] : 0,
+      backdropSampleRect: null,
       mixBlendMode: entry.cssBlendMode,
       targetFramebuffer: entry.parentFramebuffer,
       targetViewport: drawViewport.slice(),
@@ -1807,6 +1838,7 @@ export function createLayerCompositor(options = {}) {
           backdropTexture = backdropHandle.texture;
           backdropFrameWidth = backdropHandle.width;
           backdropFrameHeight = backdropHandle.height;
+          clearSnapshotTarget(gl, backdropHandle.framebuffer);
           const x0 = backdropRect[0];
           const y0 = backdropRect[1];
           const x1 = x0 + backdropRect[2];
@@ -1853,6 +1885,7 @@ export function createLayerCompositor(options = {}) {
           backdropTexture = backdropHandle.texture;
           backdropFrameWidth = backdropHandle.width;
           backdropFrameHeight = backdropHandle.height;
+          clearSnapshotTarget(gl, backdropHandle.framebuffer);
           const x0 = backdropRect[0];
           const y0 = backdropRect[1];
           const x1 = x0 + backdropRect[2];
@@ -1945,9 +1978,22 @@ export function createLayerCompositor(options = {}) {
           const radii = entry.radii || [0, 0, 0, 0];
           gl.uniform4f(radiusLoc, radii[0] || 0, radii[1] || 0, radii[2] || 0, radii[3] || 0);
         }
+        // Both snapshot paths (copyTexSubImage2D and blitFramebuffer) write the
+        // captured rect bottom-left anchored at texel (0, 0) with the same
+        // orientation, so content spans u in [0, W/frameW] and v in [0, H/frameH]
+        // (page bottom row y1 lands at v = 0, page top row y0 at v = H/frameH).
+        // The fragment shader computes u = (page.x - u_backdropRect.x) / frame.x,
+        // v = 1 - (page.y - u_backdropRect.y) / frame.y with frame =
+        // u_backdropFrameSize (the bucket dims). Uploading the literal placement
+        // y0 samples v in [1 - H/frameH, 1], shifted up by bucket padding into
+        // stale rows; uploading y = y1 - frameH (the rect origin in bucket
+        // top-down space) yields v = (y1 - page.y) / frameH, i.e. the exact
+        // copied content texel 1:1 with the captured page pixel. Only the
+        // uniform changes: params.backdropRect stays the true placement rect.
+        const backdropUniformRectY = backdropRect[1] + backdropRect[3] - backdropFrameHeight;
         const bdRectLoc = uniformLocation(program, 'u_backdropRect');
         if (bdRectLoc !== null && bdRectLoc !== undefined && typeof gl.uniform4f === 'function') {
-          gl.uniform4f(bdRectLoc, backdropRect[0], backdropRect[1], backdropRect[2], backdropRect[3]);
+          gl.uniform4f(bdRectLoc, backdropRect[0], backdropUniformRectY, backdropRect[2], backdropRect[3]);
         }
         const bdFrameLoc = uniformLocation(program, 'u_backdropFrameSize');
         if (bdFrameLoc !== null && bdFrameLoc !== undefined && typeof gl.uniform2f === 'function') {
@@ -1961,6 +2007,7 @@ export function createLayerCompositor(options = {}) {
         params.backdropTexture = backdropTexture;
         params.backdropFrameWidth = backdropFrameWidth;
         params.backdropFrameHeight = backdropFrameHeight;
+        params.backdropSampleRect = [backdropRect[0], backdropUniformRectY, backdropRect[2], backdropRect[3]];
         compositeDraws += 1;
         return params;
       } finally {

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import { createLiveSvgStyleBridge, resolveDocumentImageUrl } from '../../src/air-web-boot/images.mjs';
+import { createSvgResolverBridge, resolveDocumentImageUrl } from '../../src/air-web-boot/images.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { buildRenderPlan } from '../../src/air-runtime/render-plan.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
@@ -393,9 +393,8 @@ test('m566 r2 P2-2: live svg style bridge exposes only reset-relevant resolver r
     { selector: '.ic', declarations: { color: 'rgb(1, 2, 3)' } },
     { selector: '.p', declarations: { fill: '#00ff00', 'stroke-width': '2px' } },
   ]);
-  const bridge = createLiveSvgStyleBridge({
+  const bridge = createSvgResolverBridge({
     getResolver: () => resolver,
-    mapNode: (node) => node,
     getResolveOptions: () => ({ viewport: { width: 10, height: 10, dpr: 1 } }),
   });
   assert.deepEqual(bridge._rules, [], 'normal stylesheet rules are not scanned per svg node');
@@ -426,9 +425,8 @@ test('m566 r2 P2-2: live svg style bridge cache does not retain detached live no
   const doc = buildDocumentFromHtml('<html><body><div id="host"></div></body></html>');
   const resolver = new StyleResolver();
   resolver.setRules([{ selector: 'path', declarations: { fill: 'red' } }]);
-  const bridge = createLiveSvgStyleBridge({
+  const bridge = createSvgResolverBridge({
     getResolver: () => resolver,
-    mapNode: (node) => node,
     getResolveOptions: () => ({ viewport: { width: 100, height: 100, dpr: 1 } }),
   });
   assert.equal(bridge._cache instanceof Map, true, 'air-svg resolver-entry reader requires Map');

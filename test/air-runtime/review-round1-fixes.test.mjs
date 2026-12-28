@@ -180,8 +180,10 @@ test('runtime sends renderer a draw view without BACKDROP_BLUR while composite r
   const blurItem = composites[0].plan.items.find((item) => item.kind === RENDER_KIND.BACKDROP_BLUR);
   assert.ok(blurItem, 'composite receives the BACKDROP_BLUR item');
   assert.equal(blurItem.blur, 4);
+  assert.deepEqual(composites[0].plan.items.map((item) => item.kind), [RENDER_KIND.BACKDROP_BLUR, RENDER_KIND.BOX], 'backdrop item precedes the element own background');
   assert.equal(composites[0].plan.backdropBlurs.length, 1);
-  assert.equal(composites[0].plan.backdropBlurs[0].itemIndex, 1);
+  assert.equal(composites[0].plan.backdropBlurs[0].itemIndex, 0);
+  assert.equal(composites[0].plan.items[composites[0].plan.backdropBlurs[0].itemIndex].kind, RENDER_KIND.BACKDROP_BLUR, 'mirror itemIndex points at the BACKDROP_BLUR item');
   assert.equal(composites[0].packed.instanceCount, 2, 'composite packed buffer still mirrors the full plan');
 });
 

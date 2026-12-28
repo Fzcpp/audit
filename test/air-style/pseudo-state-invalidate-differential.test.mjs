@@ -124,7 +124,7 @@ function runSourceScenario(label, makeSource) {
   near(channel(on3.styles.get(nodes.t), STYLE_U32.OPACITY), 0.5, `${label}: re-enter reapplies descendant rule`);
 }
 
-test('M1046 differential: fn pseudoStates over per-node _pseudo (_pseudo doc-sync pattern)', () => {
+test('M1046 differential: fn pseudoStates over per-node _pseudo (single-tree default source shape)', () => {
   runSourceScenario('fn/_pseudo', (nodes) => ({
     opts: {
       viewport: VP,

@@ -15,6 +15,36 @@ function docWith(html) {
   return buildDocumentFromHtml(html);
 }
 
+function makeResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(Array.isArray(cssTexts) ? cssTexts : [cssTexts]);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  return resolver;
+}
+
+function collectSheetTexts(node, out) {
+  if (!node || typeof node !== 'object') return;
+  if (node.nodeType === 1) {
+    const tag = String(node.tagName || node._tagLower || '').toLowerCase();
+    if (tag === 'style') {
+      const text = node.textContent || '';
+      if (text.trim()) out.push(text);
+    } else if (tag === 'link' && node.sheet && typeof node.sheet.cssText === 'string' && node.sheet.cssText.trim()) {
+      const media = typeof node.getAttribute === 'function' ? node.getAttribute('media') : null;
+      out.push(media ? `@media ${media} { ${node.sheet.cssText} }` : node.sheet.cssText);
+    }
+  }
+  const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+  for (const child of kids) collectSheetTexts(child, out);
+}
+
+function resolverForDoc(doc) {
+  const texts = [];
+  collectSheetTexts(doc.documentElement, texts);
+  return makeResolver(texts);
+}
+
 const CASCADE_CSS = ''
   + '.foo { color: rgb(10, 20, 30); font-size: 22px; display: flex; width: 120px; --brand: rgb(1, 2, 3); }'
   + '.foo::before { content: "pre"; display: inline-block; color: rgb(200, 30, 40); font-size: 13px; }'
@@ -23,7 +53,7 @@ const CASCADE_CSS = ''
 
 test('M1078: ::before / ::after resolve pseudo cascade distinct from element getComputedStyle', () => {
   const doc = docWith(`<html><head><style>${CASCADE_CSS}</style></head><body><div class="foo" id="x">text</div></body></html>`);
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverForDoc(doc) });
   const win = host.window;
   const el = doc.getElementById('x');
 
@@ -60,7 +90,7 @@ test('M1078: ::before / ::after resolve pseudo cascade distinct from element get
 
 test('M1078: pseudo argument normalization accepts legacy/case/whitespace forms and element-mode empty forms', () => {
   const doc = docWith(`<html><head><style>${CASCADE_CSS}</style></head><body><div class="foo" id="x"></div></body></html>`);
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverForDoc(doc) });
   const win = host.window;
   const el = doc.getElementById('x');
 
@@ -101,7 +131,7 @@ test('M1078: pseudo rules from external <link> stylesheets (M991) resolve in cas
       + '.foo::after { content: "link-post"; display: inline-block; }'
       + '@media (max-width: 500px) { .foo::before { content: "narrow"; display: none; color: rgb(99, 88, 77); } }',
   };
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverForDoc(doc) });
   const win = host.window;
   const el = doc.getElementById('x');
 
@@ -124,22 +154,26 @@ test('M1078: pseudo rules from external <link> stylesheets (M991) resolve in cas
   host.dispose();
 });
 
-test('M1078: injected link records without link.sheet also drive pseudo cascade and lazily land', () => {
+test('M1078: lazily supplied resolver drives the pseudo cascade and is adopted when it lands', () => {
   const doc = docWith(
     '<html><head><link rel="stylesheet" href="./late.css"></head><body><div class="foo" id="x"></div></body></html>',
   );
-  let fetched = [];
+  const firstResolver = makeResolver(['.foo::before { content: "inj"; color: rgb(7, 8, 9); }']);
+  let supplied = firstResolver;
   const host = createAirWebHost({
     doc,
     viewport: VIEWPORT,
-    cssTexts: [{ href: './injected.css', text: '.foo::before { content: "inj"; color: rgb(7, 8, 9); }' }],
-    getComputedCssTexts: () => fetched,
+    getComputedStyleResolver: () => supplied,
   });
   const el = doc.getElementById('x');
   assert.equal(host.window.getComputedStyle(el, '::before').getPropertyValue('content'), '"inj"');
   assert.equal(host.window.getComputedStyle(el, '::before').color, 'rgb(7, 8, 9)');
+  assert.equal(host.window.getComputedStyle(el, '::after').getPropertyValue('content'), 'none');
 
-  fetched = [{ href: './late.css', text: '.foo::after { content: "late"; display: flex; }' }];
+  supplied = makeResolver([
+    '.foo::before { content: "inj"; color: rgb(7, 8, 9); }',
+    '.foo::after { content: "late"; display: flex; }',
+  ]);
   const after = host.window.getComputedStyle(el, '::after');
   assert.equal(after.getPropertyValue('content'), '"late"');
   assert.equal(after.display, 'flex');
@@ -153,7 +187,7 @@ test('M1078: pseudo with no matching rule inherits from origin without copying n
     + '.foo::before { content: "has-before"; }'
     + '</style></head><body><div class="foo" id="x" style="transform: translateX(12px); color: rgb(44, 55, 66)"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverForDoc(doc) });
   const win = host.window;
   const el = doc.getElementById('x');
 
@@ -196,7 +230,7 @@ test('M1078: content variants (multi-string, none/normal, inherit, counter) and 
     + '<div id="a"></div><div id="b"></div><div id="c"></div><div id="d"></div>'
     + '</body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverForDoc(doc) });
   const win = host.window;
 
   const aBefore = win.getComputedStyle(doc.getElementById('a'), '::before');
@@ -211,27 +245,23 @@ test('M1078: content variants (multi-string, none/normal, inherit, counter) and 
   host.dispose();
 });
 
-test('M1078: borrowed resolver with node mapper resolves pseudo against mapped assembly node', () => {
-  const liveDoc = docWith('<html><body><div class="live" id="live"></div></body></html>');
-  const asmDoc = docWith('<html><body><div class="card" id="asm"></div></body></html>');
-  const compiled = compileCssTextsToRules([
-    '.card { color: rgb(10, 20, 30); display: flex; } .card::before { content: "asm-pre"; color: rgb(90, 80, 70); display: inline-block; }',
+test('M1078: late-bound borrowed resolver resolves pseudo against the same live node (no node mapper)', () => {
+  const liveDoc = docWith('<html><body><div class="card" id="live"></div></body></html>');
+  const resolver = makeResolver([
+    '.card { color: rgb(10, 20, 30); display: flex; } .card::before { content: "live-pre"; color: rgb(90, 80, 70); display: inline-block; }',
   ]);
-  const resolver = new StyleResolver();
-  resolver.setRules(compiled.rules);
-  resolver.setKeyframes(compiled.keyframes || []);
   const liveEl = liveDoc.getElementById('live');
-  const asmEl = asmDoc.getElementById('asm');
 
-  const host = createAirWebHost({ doc: liveDoc, viewport: VIEWPORT, styleResolver: resolver });
+  const host = createAirWebHost({ doc: liveDoc, viewport: VIEWPORT });
   assert.equal(host.window.getComputedStyle(liveEl, '::before').getPropertyValue('content'), 'none');
 
-  host.attachStyleResolver(resolver, (node) => (node === liveEl ? asmEl : node));
+  assert.equal(host.attachStyleResolver(resolver), true);
   const before = host.window.getComputedStyle(liveEl, '::before');
-  assert.equal(before.getPropertyValue('content'), '"asm-pre"');
+  assert.equal(before.getPropertyValue('content'), '"live-pre"');
   assert.equal(before.color, 'rgb(90, 80, 70)');
   assert.equal(before.display, 'inline-block');
   assert.equal(host.window.getComputedStyle(liveEl).color, 'rgb(10, 20, 30)');
+  assert.equal(host.computedStyleService.getResolver(), resolver);
   host.detachStyleResolver();
   assert.equal(host.window.getComputedStyle(liveEl, '::before').getPropertyValue('content'), 'none');
   host.dispose();
@@ -239,13 +269,13 @@ test('M1078: borrowed resolver with node mapper resolves pseudo against mapped a
 
 test('M1078: invalid, unknown or malformed pseudo strings throw TypeError and element mode stays intact', () => {
   const doc = docWith(`<html><head><style>${CASCADE_CSS}</style></head><body><div class="foo" id="x"></div></body></html>`);
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolverForDoc(doc) });
   const win = host.window;
   const el = doc.getElementById('x');
   const service = createComputedStyleService({
     doc,
     getViewport: () => VIEWPORT,
-    cssTexts: [CASCADE_CSS],
+    resolver: makeResolver([CASCADE_CSS]),
   });
 
   const invalid = [

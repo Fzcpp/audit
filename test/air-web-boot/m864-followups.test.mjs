@@ -154,7 +154,7 @@ test('m864 boot split drain resets the renderer clip bookmark between prefix and
   // bookmark. drawPlan carries [root, ui, tail]; the webgl2-3d split insert
   // (game drain) lands after the root prefix.
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = createWebGL2Renderer({ gl, width: 640, height: 360, dpr: 1 });
     bootRenderer = renderer;
     const rootIds = [...collectRootNodeIds(doc)];

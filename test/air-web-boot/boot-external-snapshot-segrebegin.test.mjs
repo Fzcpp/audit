@@ -257,7 +257,7 @@ async function createBootScenario({ planMode = 'segRebegin' } = {}) {
   }).evaluate;
 
   const createAssembly = async (assemblyOptions) => {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = createWebGL2Renderer({ gl, width: WIDTH, height: HEIGHT, dpr: 1 });
     const airAtlas = gl.createTexture();
     state.renderer = renderer;

@@ -17,8 +17,12 @@ function docWith(html) {
 
 function hostWith(css, body, extra = {}) {
   const doc = docWith(`<html><head><style>${css}</style></head><body>${body}</body></html>`);
-  const host = createAirWebHost({ doc, viewport: VIEWPORT, ...extra });
-  return { doc, host, win: host.window };
+  const compiled = compileCssTextsToRules([css]);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  const host = createAirWebHost({ doc, viewport: VIEWPORT, styleResolver: resolver, ...extra });
+  return { doc, host, win: host.window, resolver };
 }
 
 // Borrowed-resolver helper mirroring the M903 assembly pattern: a real

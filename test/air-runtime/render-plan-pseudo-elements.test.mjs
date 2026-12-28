@@ -899,20 +899,22 @@ test('boxExtras metadata and backdrop blur flow through the shared normalizeStyl
     }],
   });
   assert.deepEqual(plan.items.map((i) => [i.kind, i.role]), [
-    [RENDER_KIND.BOX, 'background'],
+    // M1420 CSS backdrop-filter order: the blur snapshot is emitted before
+    // this element's own background/border/shadow paint.
     [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur'],
+    [RENDER_KIND.BOX, 'background'],
     // M851: the brightness(0.5) filter now paints (LAYER_QUAD composite after
     // the element's own paint + backdrop-blur, before descendants).
     [RENDER_KIND.LAYER_QUAD, 'filter'],
   ]);
-  const bg = plan.items[0];
+  const bg = plan.items[1];
   assert.equal(bg.pseudo, '::after');
   assert.deepEqual(bg.clipPath, { type: 'circle' });
   assert.deepEqual(bg.filter, [{ type: 'brightness', value: 0.5 }]);
   assert.deepEqual(bg.backdropFilter, [{ type: 'blur', value: 3 }, { type: 'blur', value: 4 }]);
   assert.deepEqual(bg.fontVariantNumeric, ['tabular-nums']);
   assert.equal('animation' in bg, false);
-  const blur = plan.items[1];
+  const blur = plan.items[0];
   assert.equal(blur.pseudo, '::after');
   assert.equal(blur.blur, 5);
   assert.equal(blur.backdropBlur, 5);
@@ -923,7 +925,7 @@ test('boxExtras metadata and backdrop blur flow through the shared normalizeStyl
   assert.deepEqual(blur.backdrop, { blur: 5, radius: [1, 1, 1, 1] });
   assert.deepEqual(plan.backdropBlurs, [{
     nodeId: 1,
-    itemIndex: 1,
+    itemIndex: 0,
     bounds: [0, 0, 30, 20],
     rect: [0, 0, 30, 20],
     radius: [1, 1, 1, 1],
@@ -931,6 +933,7 @@ test('boxExtras metadata and backdrop blur flow through the shared normalizeStyl
     opacity: 1,
     pseudo: '::after',
   }]);
+  assert.equal(plan.items[plan.backdropBlurs[0].itemIndex].kind, RENDER_KIND.BACKDROP_BLUR, 'mirror itemIndex indexes the BACKDROP_BLUR item');
   // M851: brightness(0.5) paints as the pseudo filter composite item.
   const filterItem = plan.items[2];
   assert.equal(filterItem.pseudo, '::after');
@@ -939,6 +942,7 @@ test('boxExtras metadata and backdrop blur flow through the shared normalizeStyl
   assert.equal(plan.filters[0].itemIndex, 2);
   assert.equal(plan.filters[0].pseudo, '::after');
   assert.equal(plan.boxes[0].pseudo, '::after');
+  assert.equal(plan.boxes[0].itemIndex, 1, 'background box mirror follows the shifted emission slot');
 });
 
 test('pseudoBoxExtrasOf feeds pseudo extras without applying the element boxExtrasOf record', () => {
@@ -1434,8 +1438,8 @@ test('createDrawRenderPlan and packRenderPlan handle pseudo boxes and pseudo bac
   assert.deepEqual(plan.items.map((i) => [i.kind, i.pseudo || null]), [
     [RENDER_KIND.BOX, null],
     [RENDER_KIND.BOX, null],
-    [RENDER_KIND.BOX, '::after'],
     [RENDER_KIND.BACKDROP_BLUR, '::after'],
+    [RENDER_KIND.BOX, '::after'],
   ]);
   const drawPlan = createDrawRenderPlan(plan);
   assert.notEqual(drawPlan, plan);
@@ -1448,7 +1452,12 @@ test('createDrawRenderPlan and packRenderPlan handle pseudo boxes and pseudo bac
   assert.deepEqual(drawPlan.boxes.map((b) => [b.itemIndex, b.pseudo || null]), [[0, null], [1, null], [2, '::after']]);
   assert.equal(drawPlan.backdropBlurs.length, 1);
   assert.equal(drawPlan.backdropBlurs[0].pseudo, '::after');
-  assert.equal(drawPlan.backdropBlurs[0].itemIndex, 3);
+  // createDrawRenderPlan keeps the full-plan backdropBlurs mirror (like
+  // filters) so its itemIndex addresses the owning full-plan items array.
+  assert.equal(drawPlan.backdropBlurs, plan.backdropBlurs, 'draw view keeps the full-plan mirror reference');
+  assert.equal(drawPlan.backdropBlurs[0].itemIndex, 2);
+  assert.equal(plan.items[drawPlan.backdropBlurs[0].itemIndex].kind, RENDER_KIND.BACKDROP_BLUR, 'mirror itemIndex indexes the BACKDROP_BLUR item in its owning items array');
+  assert.equal(plan.items[drawPlan.backdropBlurs[0].itemIndex].pseudo, '::after');
   const fullPacked = packRenderPlan(plan);
   assert.equal(fullPacked.instanceCount, 4);
   assert.equal(fullPacked.buffer.length, 4 * INSTANCE_STRIDE_FLOATS);

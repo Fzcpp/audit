@@ -14,11 +14,11 @@ import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 // M1402: pseudo-class state matching on real air-vnode nodes (document
 // factory, VElement _pseudo Set written by setPseudoState/focus/blur).
 // air-style/selector.mjs takes caller state through the `pseudoStates`
-// argument; the production doc-sync wrapper (air-web-boot/doc-sync.mjs
-// pseudoStatesOf) supplies exactly `(node) => node._pseudo`, so the tests
-// below drive the matcher through that same function. A matcher call with
-// no pseudoStates argument carries no state and must never match a state
-// pseudo-class.
+// argument; the StyleResolver default source (resolver.mjs
+// nodePseudoStatesOf) supplies exactly `(node) => node._pseudo` on the single
+// shared document, so the tests below drive the matcher through that same
+// function. A matcher call with no pseudoStates argument carries no state and
+// must never match a state pseudo-class.
 
 const statesOf = (node) => (node && node._pseudo instanceof Set ? node._pseudo : null);
 
@@ -44,12 +44,12 @@ test('M1402 :hover follows the real _pseudo lifecycle (set then cleared)', () =>
 
   btn.setPseudoState('hover', true);
   assert.ok(btn._pseudo.has('hover'));
-  // State reaches the matcher through the doc-sync pseudoStates function.
+  // State reaches the matcher through the resolver's default pseudoStates source.
   assert.equal(matches(btn, ':hover', statesOf), true);
   assert.equal(matches(btn, 'button.btn:hover', statesOf), true);
   assert.equal(matches(btn, 'button.btn:active', statesOf), false);
   // No pseudoStates argument means no caller state: never matches, even
-  // though the vnode carries the flag for doc-sync to supply.
+  // though the vnode carries the flag for the resolver default to read.
   assert.equal(matches(btn, ':hover'), false);
   assert.deepEqual(resolvePseudoStates(statesOf, btn), ['hover']);
 

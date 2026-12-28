@@ -3,6 +3,16 @@ import assert from 'node:assert/strict';
 
 import { createAirWebHost, createResizeObserverService } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+
+function makeResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(cssTexts);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  return resolver;
+}
 
 // M1011 spec-hardening for the virtual ResizeObserver (resize-observer.mjs):
 //   - initial observation always fires (even at 0x0) and resolves against the
@@ -152,11 +162,12 @@ test('m1011: multiple size changes before delivery coalesce into one entry with 
 
 test('m1011: contentRect subtracts padding/border when computed style is reachable (real virtual element)', async () => {
   const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
+  const resolver = makeResolver(['#app { padding-left: 10px; padding-right: 10px; padding-top: 4px; padding-bottom: 6px;'
+    + ' border-left-width: 2px; border-right-width: 2px; border-top-width: 1px; border-bottom-width: 3px; }']);
   const host = createAirWebHost({
     doc,
     viewport: { width: 800, height: 600, dpr: 2 },
-    cssTexts: ['#app { padding-left: 10px; padding-right: 10px; padding-top: 4px; padding-bottom: 6px;'
-      + ' border-left-width: 2px; border-right-width: 2px; border-top-width: 1px; border-bottom-width: 3px; }'],
+    styleResolver: resolver,
   });
   const app = doc.getElementById('app');
   app.getBoundingClientRect = () => ({

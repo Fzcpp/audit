@@ -358,7 +358,7 @@ test('packRenderPlan carries cropped object-fit UVs into aUVRect', () => {
   assert.deepEqual(slotOf(packed.buffer, 0, 'aParams'), [RENDER_KIND.TEXTURE_QUAD, 2, -1, 0]);
 });
 
-test('backdropBlur emits a BACKDROP_BLUR item after the element background and before descendants', () => {
+test('backdropBlur emits a BACKDROP_BLUR item BEFORE the element background/border and before descendants', () => {
   const child = { nodeId: 2, tagName: 'DIV', childNodes: [] };
   const root = { nodeId: 1, tagName: 'DIV', childNodes: [child] };
   const styles = new Map([
@@ -376,11 +376,11 @@ test('backdropBlur emits a BACKDROP_BLUR item after the element background and b
     viewport: { width: 200, height: 200 },
   });
   assert.deepEqual(plan.items.map((i) => [i.kind, i.role, i.nodeId]), [
-    [RENDER_KIND.BOX, 'background', 1],
     [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur', 1],
+    [RENDER_KIND.BOX, 'background', 1],
     [RENDER_KIND.BOX, 'background', 2],
   ]);
-  const item = plan.items[1];
+  const item = plan.items[0];
   assert.deepEqual(item.rect, [0, 0, 100, 100]);
   assert.deepEqual(item.radius, [6, 6, 6, 6]);
   assert.deepEqual(item.color, [1, 1, 1, 0.5]);
@@ -392,10 +392,11 @@ test('backdropBlur emits a BACKDROP_BLUR item after the element background and b
   assert.deepEqual(item.bounds, [0, 0, 100, 100]);
   assert.deepEqual(item.backdrop, { blur: 8, radius: [6, 6, 6, 6] });
   assert.equal(item.textureRef, null);
+  assert.deepEqual(plan.boxes.map((b) => [b.role, b.itemIndex]), [['background', 1], ['background', 2]]);
   assert.equal(plan.backdropBlurs.length, 1);
   assert.deepEqual(plan.backdropBlurs[0], {
     nodeId: 1,
-    itemIndex: 1,
+    itemIndex: 0,
     bounds: [0, 0, 100, 100],
     rect: [0, 0, 100, 100],
     radius: [6, 6, 6, 6],
@@ -413,10 +414,11 @@ test('backdropBlur follows the border box when the background is a border-only b
     viewport: { width: 100, height: 100 },
   });
   assert.deepEqual(plan.items.map((i) => [i.kind, i.role]), [
-    [RENDER_KIND.BOX, 'border'],
     [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur'],
+    [RENDER_KIND.BOX, 'border'],
   ]);
-  assert.deepEqual(plan.items[1].extra, [4, 0, 0, 0]);
+  assert.deepEqual(plan.items[0].extra, [4, 0, 0, 0]);
+  assert.equal(plan.backdropBlurs[0].itemIndex, 0);
 });
 
 test('backdropBlur zero or absent emits nothing and leaves the mirror empty', () => {
@@ -439,17 +441,18 @@ test('backdropBlur zero or absent emits nothing and leaves the mirror empty', ()
   assert.deepEqual(absent.backdropBlurs, []);
 });
 
-test('backdropBlur composes with IMG object-fit: image first, backdrop after', () => {
+test('backdropBlur composes with IMG object-fit: backdrop first, image after', () => {
   const { plan, item } = makeImgPlan({ style: { objectFit: 'contain', backdropBlur: 12, radius: 3 } });
   assert.deepEqual(plan.items.map((i) => [i.kind, i.role]), [
-    [RENDER_KIND.TEXTURE_QUAD, 'image'],
     [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur'],
+    [RENDER_KIND.TEXTURE_QUAD, 'image'],
   ]);
   assert.deepEqual(item.rect, [10, 47.5, 100, 25]);
-  const backdrop = plan.items[1];
+  const backdrop = plan.items[0];
   assert.deepEqual(backdrop.rect, [10, 10, 100, 100], 'backdrop covers the full element rect, not the fitted image rect');
   assert.deepEqual(backdrop.extra, [12, 0, 0, 0]);
-  assert.equal(plan.backdropBlurs[0].itemIndex, 1);
+  assert.equal(plan.backdropBlurs[0].itemIndex, 0);
+  assert.equal(plan.images[0].itemIndex, 1, 'image mirror itemIndex follows the shifted emission slot');
 });
 
 test('backdropBlur paint order follows zIndex stacking across siblings', () => {
@@ -467,12 +470,12 @@ test('backdropBlur paint order follows zIndex stacking across siblings', () => {
     viewport: { width: 100, height: 100 },
   });
   assert.deepEqual(plan.items.map((i) => [i.kind, i.nodeId]), [
-    [RENDER_KIND.BOX, 11],
     [RENDER_KIND.BACKDROP_BLUR, 11],
-    [RENDER_KIND.BOX, 10],
+    [RENDER_KIND.BOX, 11],
     [RENDER_KIND.BACKDROP_BLUR, 10],
+    [RENDER_KIND.BOX, 10],
   ]);
-  assert.deepEqual(plan.backdropBlurs.map((b) => [b.nodeId, b.blur, b.itemIndex]), [[11, 3, 1], [10, 2, 3]]);
+  assert.deepEqual(plan.backdropBlurs.map((b) => [b.nodeId, b.blur, b.itemIndex]), [[11, 3, 0], [10, 2, 2]]);
 });
 
 test('backdropBlur reads from style contract records and scales with accumulated opacity', () => {
@@ -506,11 +509,12 @@ test('packRenderPlan encodes BACKDROP_BLUR params and aExtra blur slot', () => {
   });
   const packed = packRenderPlan(plan);
   assert.equal(packed.instanceCount, 2);
-  assert.deepEqual(slotOf(packed.buffer, 1, 'aParams'), [RENDER_KIND.BACKDROP_BLUR, 0, -1, 0]);
-  assert.deepEqual(slotOf(packed.buffer, 1, 'aExtra'), [9, 0, 0, 0]);
-  assert.deepEqual(slotOf(packed.buffer, 1, 'aPosSize'), [1, 2, 30, 20]);
-  assert.deepEqual(slotOf(packed.buffer, 1, 'aRadius'), [2, 2, 2, 2]);
-  assert.deepEqual(slotOf(packed.buffer, 1, 'aUVRect'), [0, 0, 1, 1]);
+  assert.deepEqual(slotOf(packed.buffer, 0, 'aParams'), [RENDER_KIND.BACKDROP_BLUR, 0, -1, 0]);
+  assert.deepEqual(slotOf(packed.buffer, 0, 'aExtra'), [9, 0, 0, 0]);
+  assert.deepEqual(slotOf(packed.buffer, 0, 'aPosSize'), [1, 2, 30, 20]);
+  assert.deepEqual(slotOf(packed.buffer, 0, 'aRadius'), [2, 2, 2, 2]);
+  assert.deepEqual(slotOf(packed.buffer, 0, 'aUVRect'), [0, 0, 1, 1]);
+  assert.deepEqual(slotOf(packed.buffer, 1, 'aParams'), [RENDER_KIND.BOX, 0, -1, 0], 'element background packs after the backdrop item');
 });
 
 test('backdropBlur is culled outside ancestor clips and suppressed under visibility hidden', () => {

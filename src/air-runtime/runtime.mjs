@@ -87,6 +87,13 @@
  *     `preparePseudoElements`; see the render-plan pseudo-element contract). Absent leaves frame plans
  *     unchanged. `deps.pseudoBoxExtrasOf(node, pseudo)` (optional) is forwarded as `pseudoBoxExtrasOf`, for
  *     example `(node, pseudo) => styleResolver.getBoxExtras(node, pseudo)`.
+ *   - `deps.getRenderPlanProviderVersion()` (optional, M1417): comparable version token (finite number or
+ *     non-empty string) covering every caller-owned side-table / box-extras / background-layer /
+ *     pseudo-background / pseudo-descriptor provider output. When supplied and unchanged since the cached
+ *     plan build (and provider identities match), a clean render-only frame may reuse the cached plan even
+ *     with those providers active, and idle transition/animation sampling metadata (no running records or
+ *     tracks) stays reusable. Callers that omit it or return a non-comparable value keep the M1400
+ *     conservative rebuild path; an SVG resource resolver on `resourceMap` still disables reuse.
  *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables` (object or function
  *     returning side tables; merged with optional `deps.getSideTables()` and the latest `resolveTree` /
  *     `resolveDirty` result side tables, cached per frame), `deps.viewport`,
@@ -2806,6 +2813,48 @@ export function createAirRuntime(deps) {
     return parts.join(',');
   }
 
+  // M1417: opt-in version token for the render-plan provider bundle (box extras,
+  // background layers, pseudo extras/layers and pseudo descriptors). Air-assembly
+  // derives it from the style-resolver epoch so a clean render-only frame may reuse
+  // a cached plan while the token is unchanged. Callers without
+  // `deps.getRenderPlanProviderVersion` (or returning a non-comparable value) keep
+  // the M1400 conservative rebuild path for provider-backed plans.
+  function renderPlanProviderVersionOf() {
+    if (typeof deps.getRenderPlanProviderVersion !== 'function') return null;
+    let value;
+    try {
+      value = deps.getRenderPlanProviderVersion();
+    } catch (_renderPlanProviderVersionError) {
+      return null;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) return `n:${value}`;
+    if (typeof value === 'string' && value.length > 0 && value.length <= 256) return `s:${value}`;
+    return null;
+  }
+
+  function snapshotPlanProviderIdentities() {
+    return {
+      boxExtras: boxExtrasProvider,
+      backgroundLayers: backgroundLayersProvider,
+      pseudoBackgroundLayers: pseudoBackgroundLayersProvider,
+      pseudoBoxExtras: typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : null,
+      pseudoElements: deps.pseudoElements === undefined ? null : deps.pseudoElements,
+      providerVersionSource: typeof deps.getRenderPlanProviderVersion === 'function'
+        ? deps.getRenderPlanProviderVersion
+        : null,
+    };
+  }
+
+  function planProviderIdentitiesMatch(cached, current) {
+    return Boolean(cached && current)
+      && cached.boxExtras === current.boxExtras
+      && cached.backgroundLayers === current.backgroundLayers
+      && cached.pseudoBackgroundLayers === current.pseudoBackgroundLayers
+      && cached.pseudoBoxExtras === current.pseudoBoxExtras
+      && cached.pseudoElements === current.pseudoElements
+      && cached.providerVersionSource === current.providerVersionSource;
+  }
+
   function snapshotProviderInputs() {
     return {
       layoutEngine: deps.layoutEngine,
@@ -2893,6 +2942,8 @@ export function createAirRuntime(deps) {
   let cachedSideTablesSignature = null;
   let cachedResourceSignature = null;
   let cachedProviderSnapshot = null;
+  let cachedPlanProviderVersion = null;
+  let cachedPlanProviderIdentities = null;
   let planBuilds = 0;
   let planReuses = 0;
   // M745: this frame's viewport + adopted pseudo boxes for clip resolution
@@ -3181,9 +3232,17 @@ export function createAirRuntime(deps) {
       scrollY: viewport.scrollY,
     };
     cachedStickyDisplacements = stickyDisplacements ? new Map(stickyDisplacements) : null;
-    cachedSideTablesSignature = sideTablesSignatureOf(sideTables) ?? 'opaque';
+    cachedSideTablesSignature = null;
     cachedResourceSignature = resourceSignatureOf(deps.resourceMap) ?? 'opaque';
     cachedProviderSnapshot = providerInputSnapshot;
+    cachedPlanProviderVersion = renderPlanProviderVersionOf();
+    cachedPlanProviderIdentities = snapshotPlanProviderIdentities();
+    // M1417: a versioned provider bundle's token already covers all side-table
+    // outputs, so the M1400 side-table fingerprint (and its depth/size fail-closed
+    // null for deep gradient layer tables) is only computed for unversioned plans.
+    if (cachedPlanProviderVersion === null) {
+      cachedSideTablesSignature = sideTablesSignatureOf(sideTables) ?? 'opaque';
+    }
   }
 
   function clearCachedPlan() {
@@ -3196,6 +3255,8 @@ export function createAirRuntime(deps) {
     cachedSideTablesSignature = null;
     cachedResourceSignature = null;
     cachedProviderSnapshot = null;
+    cachedPlanProviderVersion = null;
+    cachedPlanProviderIdentities = null;
   }
 
   // M1400: a render-only frame reuses the cached plan only when every plan input is
@@ -3205,23 +3266,66 @@ export function createAirRuntime(deps) {
   // here. Time-dependent sampling, per-frame paint providers, pseudo descriptors and
   // caller-owned pack targets keep the rebuild path because their output can change
   // without a dirty record.
+  //
+  // M1417: a caller that supplies `deps.getRenderPlanProviderVersion()` opts into a
+  // versioned provider bundle: side tables, box extras, background layers, pseudo
+  // extras/layers and pseudo descriptors may reuse the cached plan while the token and
+  // every provider identity are unchanged (air-assembly folds the style-resolver epoch
+  // into the token, so any interned side-table change moves it too). Transition/animation
+  // sampling may reuse only when the cached plan's sampling metadata reports no running
+  // tracks/records, so a transition start or active animation still rebuilds on a
+  // dirty/versioned frame. Without a valid token, an unversioned SVG resource resolver,
+  // or any changed M1400 input (resource signature, viewport, sticky, provider input
+  // identities, side-table fingerprint), the conservative rebuild gate stays.
   function canReuseCachedPlan(renderOnlyFrame, keyframeRebuildPending, viewport, stickyDisplacements, sideTables) {
     if (!renderOnlyFrame || keyframeRebuildPending) return false;
     if (!cachedPlan || !cachedDrawPlan || !cachedFullPacked || !cachedDrawPacked) return false;
     if (layoutOfExternal) return false;
-    if (transitionRegistry !== null || animState.active) return false;
-    if (cachedPlan[AIR_PLAN_ANIMATION_META] || cachedPlan[AIR_PLAN_TRANSITION_META]) return false;
-    if (boxExtrasProvider || backgroundLayersProvider || pseudoBackgroundLayersProvider) return false;
-    if (typeof deps.pseudoBoxExtrasOf === 'function') return false;
-    if (deps.pseudoElements !== undefined && deps.pseudoElements !== null) return false;
+    if (animState.active) return false;
+    const providerVersion = renderPlanProviderVersionOf();
+    const versionedPlan = providerVersion !== null
+      && cachedPlanProviderVersion !== null
+      && providerVersion === cachedPlanProviderVersion
+      && planProviderIdentitiesMatch(cachedPlanProviderIdentities, snapshotPlanProviderIdentities());
+    const providerChannelsActive = Boolean(
+      boxExtrasProvider
+      || backgroundLayersProvider
+      || pseudoBackgroundLayersProvider
+      || typeof deps.pseudoBoxExtrasOf === 'function'
+      || (deps.pseudoElements !== undefined && deps.pseudoElements !== null),
+    );
+    if (providerChannelsActive) {
+      if (!versionedPlan) return false;
+    } else if (providerVersion !== null || cachedPlanProviderVersion !== null) {
+      if (!versionedPlan) return false;
+    }
+    const animationMeta = cachedPlan[AIR_PLAN_ANIMATION_META];
+    const transitionMeta = cachedPlan[AIR_PLAN_TRANSITION_META];
+    if (versionedPlan) {
+      if (animationMeta && animationMeta.runningCount !== 0) return false;
+      // A registry-backed plan must have sampled at least once (transition meta
+      // present) with no running tracks, so idle reuse can never skip a baseline
+      // adoption when a clock first becomes available.
+      if (transitionRegistry !== null && (!transitionMeta || transitionMeta.runningCount !== 0 || transitionMeta.trackCount !== 0)) {
+        return false;
+      }
+    } else {
+      if (transitionRegistry !== null) return false;
+      if (animationMeta || transitionMeta) return false;
+    }
     const packOptions = deps.packOptions;
     if (packOptions && (packOptions.target instanceof Float32Array || typeof packOptions.writeInstance === 'function')) return false;
     if (!providerInputsMatch(cachedProviderSnapshot, providerInputSnapshot)) return false;
     if (hasSvgResourceResolver(deps.resourceMap)) return false;
     if (!viewportMatchesCached(viewport)) return false;
     if (!stickyDisplacementsMatch(stickyDisplacements, cachedStickyDisplacements)) return false;
-    const sideSignature = sideTablesSignatureOf(sideTables);
-    if (sideSignature === null || sideSignature !== cachedSideTablesSignature) return false;
+    if (!versionedPlan) {
+      // M1417: versioned plans rely on the provider version token (which covers
+      // all side-table outputs); unversioned plans keep the M1400 side-table
+      // fingerprint gate unchanged.
+      const sideSignature = sideTablesSignatureOf(sideTables);
+      if (sideSignature === null || sideSignature !== cachedSideTablesSignature) return false;
+    }
     const resourceSignature = resourceSignatureOf(deps.resourceMap);
     if (resourceSignature === null || resourceSignature !== cachedResourceSignature) return false;
     return true;
@@ -3279,6 +3383,32 @@ export function createAirRuntime(deps) {
       for (const [node, mask] of frameState.dirtyRecords) {
         frameDirtyNodes.push(node);
         frameDirtyRecords.push(mask !== null && mask !== undefined ? { node, mask } : node);
+      }
+      // Sibling (`+` / `~`), structural pseudo-class and `:has()` fan-out lives
+      // in the resolver: expand the frame's dirty records once, right before
+      // style resolution, so both tree-driven (`doc.onDirtyBatch` →
+      // `handleDirty`) and direct `runtime.handleDirty([...])` callers update
+      // sibling-dependent rules without manually dirtying the sibling.
+      if (frameDirtyRecords.length > 0 && typeof styleResolver.expandDirty === 'function') {
+        let expanded = null;
+        try {
+          expanded = styleResolver.expandDirty(frameDirtyRecords, { viewport, timestamp });
+        } catch (_expandDirtyError) {
+          expanded = null;
+        }
+        if (Array.isArray(expanded) && expanded.length > 0) {
+          frameDirtyRecords.length = 0;
+          const frameDirtyNodeSet = new Set(frameDirtyNodes);
+          for (let i = 0; i < expanded.length; i += 1) {
+            const record = expanded[i];
+            if (!record || typeof record !== 'object' || !record.node) continue;
+            frameDirtyRecords.push(record);
+            if (!frameDirtyNodeSet.has(record.node)) {
+              frameDirtyNodeSet.add(record.node);
+              frameDirtyNodes.push(record.node);
+            }
+          }
+        }
       }
       frameResolveOptions = { viewport, timestamp };
       const layoutT0 = readNow();

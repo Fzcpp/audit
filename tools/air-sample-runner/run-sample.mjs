@@ -1589,6 +1589,13 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  * `heldMsTotal` and the opt-in held-clock fields (`holdClock` / `clockHeld` /
  * `heldElapsedMs` / `heldMs`), and the frames split copies `compositeCalls` /
  * `compositeBackdropRuns` / `loopTicks` — all recorded-only, junk stays `null`.
+ * Segmented-snapshot evidence (M1426): the frames split also copies
+ * `compositeSnapshotCalls` / `compositeSnapshotBackdropRuns` from
+ * `diagnostics.frames`, and a bounded `backdropGates` summary (six primitive
+ * fields: `hasCompositeSnapshotFn` / `compositeHookSnapshotCallCount` /
+ * `compositeHookSnapshotResultType` / `compositeHookCallCount` /
+ * `lastSplitReason` / `fullPlanBackdropBlursLen`) rides beside them — absent
+ * on pre-M1206 boots stays `null`, junk stays `null`, never fabricated.
  * Assembly evidence
  * (M728, M696 root-cause #1): `assembly` carries the runtime snapshot's `lastFrame` counters
  * (`instanceCount` / `drawCalls` / `textureUploads`, normally under
@@ -1906,6 +1913,23 @@ function shapeClockHoldSummary(imageResources, clock) {
   return everActive ? sum : null;
 }
 
+// M1426: bounded backdrop-gate evidence for the shaped report. The boot
+// publishes a fixed set of primitive fields on `diagnostics.backdropGates`
+// (M1206 exact-key pin); only these six survive shaping — booleans / finite
+// numbers / short strings only, everything else (arrays, functions, nested
+// objects, errors) is dropped. Absent/junk source stays `null`.
+function shapeBackdropGatesSummary(gates) {
+  if (!isObjectLike(gates) || Array.isArray(gates)) return null;
+  return {
+    hasCompositeSnapshotFn: typeof gates.hasCompositeSnapshotFn === 'boolean' ? gates.hasCompositeSnapshotFn : null,
+    compositeHookSnapshotCallCount: finiteOrNull(gates.compositeHookSnapshotCallCount),
+    compositeHookSnapshotResultType: boundedStringOrNull(gates.compositeHookSnapshotResultType, 32),
+    compositeHookCallCount: finiteOrNull(gates.compositeHookCallCount),
+    lastSplitReason: boundedStringOrNull(gates.lastSplitReason, 32),
+    fullPlanBackdropBlursLen: finiteOrNull(gates.fullPlanBackdropBlursLen),
+  };
+}
+
 export function shapeDiagnosticsSummary(sample) {
   const s = isObjectLike(sample) ? sample : {};
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
@@ -1947,6 +1971,11 @@ export function shapeDiagnosticsSummary(sample) {
     // pre-M737 boots stays null, never fabricated.
     compositeCalls: frames && typeof frames.compositeCalls === 'number' && Number.isFinite(frames.compositeCalls) ? frames.compositeCalls : null,
     compositeBackdropRuns: frames && typeof frames.compositeBackdropRuns === 'number' && Number.isFinite(frames.compositeBackdropRuns) ? frames.compositeBackdropRuns : null,
+    // M1426: segmented-snapshot split (pre-draw snapshot() path) — recorded-
+    // only like the classic counters above; absent on pre-M1426 boots stays
+    // null, never fabricated.
+    compositeSnapshotCalls: frames && typeof frames.compositeSnapshotCalls === 'number' && Number.isFinite(frames.compositeSnapshotCalls) ? frames.compositeSnapshotCalls : null,
+    compositeSnapshotBackdropRuns: frames && typeof frames.compositeSnapshotBackdropRuns === 'number' && Number.isFinite(frames.compositeSnapshotBackdropRuns) ? frames.compositeSnapshotBackdropRuns : null,
     loopTicks: frames && typeof frames.loopTicks === 'number' && Number.isFinite(frames.loopTicks) ? frames.loopTicks : null,
     mediaGatedFrames: frames && typeof frames.mediaGatedFrames === 'number' && Number.isFinite(frames.mediaGatedFrames) ? frames.mediaGatedFrames : null,
     pendingGameCallbacks: lastFrame && typeof lastFrame.pendingGameCallbacks === 'number' && Number.isFinite(lastFrame.pendingGameCallbacks)
@@ -1987,6 +2016,9 @@ export function shapeDiagnosticsSummary(sample) {
       && Number.isInteger(s.gameAgePumpedFrames) && s.gameAgePumpedFrames >= 0
       ? s.gameAgePumpedFrames
       : null,
+    // M1426: bounded backdrop-gate summary from the raw diagnostics
+    // (recorded-only; absent on pre-M1206 boots stays null).
+    backdropGates: diag ? shapeBackdropGatesSummary(diag.backdropGates) : null,
   };
 }
 

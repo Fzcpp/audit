@@ -50,6 +50,11 @@
  *     parsed `clipPath` / `filter` / non-default `fontVariantNumeric` metadata into normalized
  *     styles and emitted items. Nodes without meaningful box-extras declarations keep the pre-bridge
  *     behavior (`getBoxExtras` returns null, or a default-only record adds no item fields).
+ *   - the assembly supplies `deps.getRenderPlanProviderVersion` (M1417): a monotonic resolver epoch
+ *     folding `styleResolver.generation`, the pseudo-state epoch, the recomputed-entry count, resolver
+ *     cache sizes, the pseudo-descriptor publish epoch and pending doc-dirty count, so air-runtime's
+ *     clean render-only plan cache reuses assembly-built plans while all provider/side-table outputs
+ *     are unchanged and rebuilds on any style/rule/pseudo/DOM mutation.
  *   - runtime frames are held while registration (or image decoding) is pending, so glyphs are
  *     never rasterized from an unloaded family; `handle.ready` (alias `handle.fontReady`,
  *     `handle.loadFonts()`) resolves once registration settles:
@@ -1219,6 +1224,11 @@ function withResolverTransformTable(callerTables, resolver) {
 /**
  * Create the AIR1 runtime assembly.
  * @param {object} options
+ * @param {object} [options.doc] existing VirtualDocument to own as the single
+ *   live tree (scripts, style, layout and runtime share this one document; no
+ *   HTML serialization or re-parse happens when supplied). `cssTexts` is then
+ *   the sole stylesheet source (inline `<style>` texts are already collected
+ *   there in document order); `options.html` is ignored when `options.doc` is set.
  * @param {string} [options.html]
  * @param {string[]} [options.cssTexts]
  * @param {string} [options.baseUrl]
@@ -1292,7 +1302,15 @@ export function createAir1RuntimeAssembly(options = {}) {
     );
   }
 
-  const html = normalizeHtml(options.html);
+  const providedDoc = options.doc !== undefined && options.doc !== null ? options.doc : null;
+  if (providedDoc !== null
+    && (typeof providedDoc !== 'object' || !providedDoc.documentElement || typeof providedDoc.documentElement !== 'object')) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.doc must be a VirtualDocument with a documentElement',
+    );
+  }
+  const html = providedDoc ? '' : normalizeHtml(options.html);
   const cssTexts = normalizeCssTexts(options.cssTexts);
   const composite = normalizeComposite(options.composite);
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
@@ -1333,6 +1351,9 @@ export function createAir1RuntimeAssembly(options = {}) {
   // at most once per assembly frame generation (stamped in a WeakMap; the
   // generation bumps per handle.renderFrame). See the adapter header.
   const backdropExtrasCaches = { parseCache: new Map(), refreshStamp: new WeakMap(), frameGeneration: 0 };
+  // M1417: bumped whenever pseudo-element paint descriptors are published or
+  // cleared; folded into the render-plan provider version below.
+  let pseudoDescriptorEpoch = 0;
   let styleResolver = null;
   let layoutEngine = null;
   let layoutHooks = null;
@@ -1428,11 +1449,13 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (descriptors) {
       runtimeDeps.pseudoElements = descriptors;
       pseudoElementsPublished = true;
+      pseudoDescriptorEpoch += 1;
       return;
     }
     if (pseudoElementsPublished || Object.prototype.hasOwnProperty.call(runtimeDeps, 'pseudoElements')) {
       delete runtimeDeps.pseudoElements;
       pseudoElementsPublished = false;
+      pseudoDescriptorEpoch += 1;
     }
   }
 
@@ -1445,14 +1468,80 @@ export function createAir1RuntimeAssembly(options = {}) {
       }
     }
     pseudoElementsPublished = false;
+    pseudoDescriptorEpoch += 1;
     runtimeDeps = null;
   }
 
+  // M1417: render-plan provider version token consumed by air-runtime's clean
+  // render-only plan cache (`deps.getRenderPlanProviderVersion`). The token is a
+  // comparable primitive that changes whenever any input of the assembly-owned
+  // providers (`boxExtrasOf`, `backgroundLayersOf`, `pseudoBackgroundLayersOf`,
+  // `pseudoBoxExtrasOf`, `pseudoElements`) or the resolver side tables can change:
+  //   - `styleResolver.generation`: `setRules`, `invalidate`, `invalidateAll` and
+  //     resolve-context changes (viewport/media/pseudo fingerprint, object-form
+  //     media mutation);
+  //   - `styleResolver._pseudoEpoch`: `invalidatePseudoState` (hover/active epoch);
+  //   - `styleResolver.stats.recomputedCount`: every element/pseudo cache-miss
+  //     recompute — class/style/attr changes via `resolveDirty`, pseudo-state changes
+  //     via `resolveNode`/`resolvePseudo` (including air-input / getComputedStyle
+  //     on-demand node resolution), and on-demand recovery refreshes;
+  //   - `_cache` / `_pseudoCache` sizes: dropped or cleared entries (private
+  //     invalidation paths and recovery refreshes);
+  //   - `pseudoDescriptorEpoch`: `syncPseudoElements` publish/clear of descriptors;
+  //   - `doc.dirtyPendingCount`: unflushed DOM mutations when a runtime frame is
+  //     invoked without the assembly handle's `flushDirtyBatch`.
+  // It is never constant: any of those sources moving changes the token, and an
+  // unreadable resolver returns `null` so the runtime keeps the conservative
+  // rebuild path.
+  function renderPlanProviderVersion() {
+    const resolver = styleResolver;
+    let generation = 0;
+    let pseudoEpoch = 0;
+    let recomputed = 0;
+    let cacheSize = 0;
+    let pseudoCacheSize = 0;
+    try {
+      if (resolver && typeof resolver === 'object') {
+        if (typeof resolver.generation === 'number' && Number.isFinite(resolver.generation)) {
+          generation = resolver.generation;
+        }
+        if (typeof resolver._pseudoEpoch === 'number' && Number.isFinite(resolver._pseudoEpoch)) {
+          pseudoEpoch = resolver._pseudoEpoch;
+        }
+        const stats = resolver.stats;
+        if (stats && typeof stats.recomputedCount === 'number' && Number.isFinite(stats.recomputedCount)) {
+          recomputed = stats.recomputedCount;
+        }
+        if (resolver._cache && typeof resolver._cache.size === 'number') {
+          cacheSize = resolver._cache.size;
+        }
+        if (resolver._pseudoCache && typeof resolver._pseudoCache.size === 'number') {
+          pseudoCacheSize = resolver._pseudoCache.size;
+        }
+      }
+    } catch (_providerVersionReadError) {
+      return null;
+    }
+    let docPending = 0;
+    try {
+      if (doc && typeof doc.dirtyPendingCount === 'number' && Number.isFinite(doc.dirtyPendingCount)) {
+        docPending = doc.dirtyPendingCount;
+      }
+    } catch (_docPendingReadError) {
+      return null;
+    }
+    return `rpv1:${generation}:${pseudoEpoch}:${recomputed}:${cacheSize}:${pseudoCacheSize}:${pseudoDescriptorEpoch}:${docPending}`;
+  }
+
   try {
-    doc = buildDocumentFromHtml(html);
+    doc = providedDoc || buildDocumentFromHtml(html);
     const root = doc.documentElement || doc.body || doc;
 
-    const cssSources = collectStyleTexts(doc, cssTexts);
+    // With a caller-owned document (`options.doc`), `<style>` elements remain
+    // in the live DOM and their texts are already part of the ordered
+    // `cssTexts` list; scanning the document again would parse every inline
+    // stylesheet twice.
+    const cssSources = providedDoc ? cssTexts.slice() : collectStyleTexts(doc, cssTexts);
     const compiled = compileCssTextsToRules(cssSources);
     // M915: keep the winning clip-path declaration of every compiled rule for
     // extras recovery (forms the resolver cascade rejects never reach the
@@ -2087,6 +2176,9 @@ export function createAir1RuntimeAssembly(options = {}) {
         return adaptBackgroundLayersForPaint(layers);
       };
     }
+    // M1417: let air-runtime's clean render-only plan cache reuse this
+    // assembly-owned provider bundle while the resolver epoch token is unchanged.
+    deps.getRenderPlanProviderVersion = renderPlanProviderVersion;
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
     try {
       if (doc && doc._transformSideTables === undefined) {

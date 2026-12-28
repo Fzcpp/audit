@@ -303,17 +303,19 @@ test('real resolver backdropFilter blur chain drives backdropBlur and BACKDROP_B
     viewport: VP,
   });
   assert.deepEqual(plan.items.map((entry) => [entry.kind, entry.role]), [
-    [RENDER_KIND.BOX, 'background'],
     [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur'],
+    [RENDER_KIND.BOX, 'background'],
   ]);
-  const backdropItem = plan.items[1];
+  const backdropItem = plan.items[0];
   assert.equal(backdropItem.blur, 5);
   assert.equal(backdropItem.backdropBlur, 5);
   assert.deepEqual(backdropItem.extra, [5, 0, 0, 0]);
   assert.equal(backdropItem.backdropFilter.length, 2);
   assert.equal(plan.backdropBlurs.length, 1);
   assert.equal(plan.backdropBlurs[0].blur, 5);
-  assert.equal(plan.backdropBlurs[0].itemIndex, 1);
+  assert.equal(plan.backdropBlurs[0].itemIndex, 0);
+  assert.equal(plan.items[plan.backdropBlurs[0].itemIndex].kind, RENDER_KIND.BACKDROP_BLUR, 'mirror itemIndex points at the BACKDROP_BLUR item');
+  assert.deepEqual(plan.items[1].backdropFilter, [{ type: 'blur', value: 3 }, { type: 'blur', value: 4 }], 'element background still carries the parsed chain metadata');
 });
 
 test('real resolver backdropFilter without blur derives zero blur and keeps item metadata only', () => {

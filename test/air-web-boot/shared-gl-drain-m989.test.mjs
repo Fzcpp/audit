@@ -158,7 +158,7 @@ function makeGameEvaluator(gl, hooks) {
 // drain between the prefix and suffix drawPlans.
 function makeRealRendererAssembly(gl, hooks) {
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = createWebGL2Renderer({ gl, width: VIEWPORT.width, height: VIEWPORT.height, dpr: 1 });
     hooks.renderer = renderer;
     const handle = {
@@ -317,7 +317,7 @@ test('m989 foreign renderer with restore hook: boot brackets the drain with it (
     onGameFrame() { order.push('game'); },
   };
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = {
       _vaoBoundThisFrame: false,
       _stateReadyThisFrame: false,
@@ -401,7 +401,7 @@ test('m989 foreign renderer without any GL hook: boot unbinds the bound VAO arou
     },
   };
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const renderer = {
       beginFrame() { return renderer; },
       drawPlan(plan) {

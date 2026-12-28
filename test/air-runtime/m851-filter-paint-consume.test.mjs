@@ -327,7 +327,15 @@ test('m851: createDrawRenderPlan excludes filter items like backdrop-blur and re
     [child, { bgColor: [0, 1, 0, 1] }],
   ]);
   const plan = planFor(styles, root);
-  assert.deepEqual(plan.items.map((i) => i.role), ['background', 'backdrop-blur', 'filter', 'background']);
+  assert.deepEqual(plan.items.map((i) => i.role), ['backdrop-blur', 'background', 'filter', 'background']);
+  assert.deepEqual(plan.items.map((i) => i.kind), [
+    RENDER_KIND.BACKDROP_BLUR,
+    RENDER_KIND.BOX,
+    RENDER_KIND.LAYER_QUAD,
+    RENDER_KIND.BOX,
+  ]);
+  assert.equal(plan.backdropBlurs[0].itemIndex, 0, 'backdrop mirror points at the leading BACKDROP_BLUR item');
+  assert.equal(plan.filters[0].itemIndex, 2, 'filter mirror stays at the LAYER_QUAD slot after own paint');
   const draw = createDrawRenderPlan(plan);
   assert.notEqual(draw, plan, 'composite items present -> derived draw view');
   assert.deepEqual(draw.items.map((i) => i.role), ['background', 'background']);

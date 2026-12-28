@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
-import { createDocumentSync } from '../../src/air-web-boot/doc-sync.mjs';
-import { buildAssemblyHtml } from '../../src/air-web-boot/resources.mjs';
 import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -107,12 +108,13 @@ test('P1-1 post-init DOM, text, class, inline style and child mutations mirror i
     assert.equal(boot.runtimeHandle.doc.getElementById('b').firstChild.data, 'TEXT-DATA');
     assert.ok(runsText().some((text) => text.includes('TEXT-DATA')));
 
-    const syncStats = boot.getDiagnostics().documentSync;
-    assert.ok(syncStats.syncedRecords >= 2);
-    assert.ok(syncStats.createdNodes >= 1);
-    assert.ok(syncStats.pairedNodes >= 4);
-    assert.equal(syncStats.resolverWrapped, true);
-    assert.ok(syncStats.styleRecords > 0);
+    assert.equal(boot.runtimeHandle.doc, boot.doc, 'single tree: runtime document is the live game document');
+    assert.equal(boot.getDiagnostics().documentSync, null, 'no document mirror exists on the single tree');
+    assert.ok(boot.layout.getStats().runtimeHits >= 1, 'layout feedback answered reads from the single-tree runtime');
+    const liveRec = boot.runtimeHandle.styleResolver.resolveNode(b, { viewport: boot.viewport });
+    assert.ok(liveRec);
+    assert.equal(b.styleRecord, liveRec, 'resolver stamps styleRecord directly on the live node');
+    assert.ok(boot.runtimeHandle.runtime.getLayoutBox(b), 'runtime layout box is keyed by the live node itself');
   } finally {
     boot.dispose();
   }
@@ -762,64 +764,48 @@ test('auto mode re-detects a canvas/context created after init and switches the 
   }
 });
 
-test('doc-sync unit edges: style elements stay unmirrored, moved nodes re-parent, removed nodes detach and resolver hooks restore', () => {
+test('single-tree edges: style elements stay in the document, moved/removed nodes update in place and resolver stamps live nodes', () => {
   const live = buildDocumentFromHtml('<html><head><style>.a{color:red}</style></head><body><div id="a"><span id="s">s</span></div><div id="b"></div></body></html>');
-  const info = buildAssemblyHtml(live, '');
-  const asm = buildDocumentFromHtml(info.html);
-  const sync = createDocumentSync({ liveDoc: live, assemblyDoc: asm });
-  sync.pairAll();
-  sync.syncWholeTree();
-  assert.equal(asm.querySelectorAll('style').length, 0);
+  const VP = { width: 800, height: 600 };
+  const resolver = new StyleResolver();
+  resolver.setRules(compileCssTextsToRules(['.a{color:red}', '.btn{color:rgb(10, 20, 30)}', '.btn:hover{color:rgb(200, 10, 10)}']).rules);
 
+  assert.equal(live.querySelectorAll('style').length, 1, 'style elements remain in the single document');
   const extraStyle = live.createElement('style');
   extraStyle.textContent = '.x{color:blue}';
   live.head.appendChild(extraStyle);
+  assert.equal(live.querySelectorAll('style').length, 2, 'script-added style elements stay in the live document');
+
   const btn = live.createElement('button');
   btn.setAttribute('id', 'btn');
   btn.className = 'btn';
   btn.textContent = 'Go';
   live.body.appendChild(btn);
   const span = live.getElementById('s');
-  live.getElementById('b').appendChild(span);
   const a = live.getElementById('a');
+  const b = live.getElementById('b');
+  b.appendChild(span);
   a.setAttribute('data-state', 'open');
   const gone = live.createElement('em');
   gone.setAttribute('id', 'gone');
   a.appendChild(gone);
   a.removeChild(gone);
-  const flushed = sync.flushLiveDirty();
-  assert.ok(flushed.count >= 1);
-  assert.ok(flushed.records.some((record) => record.node === btn || record.node.nodeType === 1));
-  assert.equal(asm.querySelectorAll('style').length, 0, 'post-init style elements are not mirrored');
-  assert.equal(asm.getElementById('btn').textContent, 'Go');
-  assert.equal(asm.getElementById('btn').className, 'btn');
-  assert.equal(asm.getElementById('a').contains(asm.getElementById('btn')), false);
-  assert.equal(asm.getElementById('a').contains(asm.getElementById('s')), false);
-  assert.equal(asm.getElementById('a').contains(asm.getElementById('gone')), false);
-  assert.equal(asm.getElementById('b').contains(asm.getElementById('s')), true);
-  assert.equal(asm.getElementById('b').firstChild.textContent, 's');
-  assert.equal(asm.getElementById('a').getAttribute('data-state'), 'open');
-  assert.equal(sync.resolveLiveNode(asm.getElementById('btn')), btn);
-  assert.equal(sync.resolveAssemblyNode(btn), asm.getElementById('btn'));
 
-  const liveBtn = live.getElementById('btn');
-  liveBtn.setPseudoState('hover', true);
-  const asmBtn = asm.getElementById('btn');
-  const record = { marker: true };
-  let seenPseudo = null;
-  const fakeResolver = {
-    resolveTree(root, opts) {
-      void root;
-      seenPseudo = typeof opts.pseudoStates === 'function' ? opts.pseudoStates(asmBtn) : null;
-      return { styles: new Map([[asmBtn, record]]) };
-    },
-  };
-  const before = fakeResolver.resolveTree;
-  assert.equal(sync.attachResolver(fakeResolver), true);
-  const result = fakeResolver.resolveTree(asm, {});
-  assert.ok(seenPseudo instanceof Set && seenPseudo.has('hover'));
-  assert.equal(liveBtn.styleRecord, record);
-  assert.equal(result.styles.get(asmBtn), record);
-  sync.dispose();
-  assert.equal(fakeResolver.resolveTree, before, 'dispose restores the original resolver method');
+  assert.equal(live.getElementById('btn'), btn);
+  assert.equal(b.contains(span), true, 'moved node lives under its new parent on the same document');
+  assert.equal(a.contains(span), false);
+  assert.equal(a.contains(gone), false);
+  assert.equal(a.getAttribute('data-state'), 'open');
+  assert.equal(live.getElementById('gone'), null);
+
+  resolver.resolveTree(live.documentElement, { viewport: VP });
+  assert.equal(a.styleRecord, resolver._cache.get(a).record, 'resolveTree stamps the live nodes');
+  const base = resolver.resolveNode(btn, { viewport: VP });
+  assert.equal(btn.styleRecord, base, 'resolveNode stamps the element on the same document');
+  assert.ok(Math.abs(readStyleF32(base, STYLE_U32.COLOR_R) - 10 / 255) < 1e-4);
+  btn.setPseudoState('hover', true);
+  const hovered = resolver.resolveNode(btn, { viewport: VP });
+  assert.notEqual(hovered, base);
+  assert.ok(Math.abs(readStyleF32(hovered, STYLE_U32.COLOR_R) - 200 / 255) < 1e-4, 'hover rule applies from node._pseudo');
+  assert.equal(btn.styleRecord, hovered);
 });

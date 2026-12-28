@@ -10,6 +10,14 @@ import { STYLE_U32, writeStyleU32, createStyleRecord } from '../../src/air-contr
 
 const VP = { width: 1000, height: 900 };
 
+function makeResolver(cssTexts) {
+  const compiled = compileCssTextsToRules(cssTexts);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  return resolver;
+}
+
 test('m947 getComputedStyle serializes percent-translate record as matrix(1, 0, 0, 1, -100, 0)', () => {
   const doc = buildDocumentFromHtml(
     '<html><head><style>#box { position: absolute; left: 50%; top: 10px; width: 200px; height: 80px; transform: translateX(-50%); }</style></head><body><div id="box"></div></body></html>',
@@ -50,7 +58,10 @@ test('m947 getComputedStyle bare host (no layout) returns matrix string without 
   const doc = buildDocumentFromHtml(
     '<html><head><style>#a { transform: translateX(-50%) scale(2); } #b { transform: translateX(20px); } #c { transform: none; }</style></head><body><div id="a"></div><div id="b"></div><div id="c"></div></body></html>',
   );
-  const host = createAirWebHost({ doc, viewport: VP });
+  const resolver = makeResolver([
+    '#a { transform: translateX(-50%) scale(2); } #b { transform: translateX(20px); } #c { transform: none; }',
+  ]);
+  const host = createAirWebHost({ doc, viewport: VP, styleResolver: resolver });
   try {
     const a = host.window.getComputedStyle(doc.getElementById('a')).transform;
     assert.ok(typeof a === 'string' && a.startsWith('matrix(') && a.endsWith(')'), `expected matrix() string, got ${a}`);

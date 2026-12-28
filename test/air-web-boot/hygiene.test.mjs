@@ -11,7 +11,6 @@ const srcDir = resolve(here, '../../src/air-web-boot');
 
 const expectedSrcFiles = [
   'boot.mjs',
-  'doc-sync.mjs',
   'errors.mjs',
   'gl-sources.mjs',
   'images.mjs',

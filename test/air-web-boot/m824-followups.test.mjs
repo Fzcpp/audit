@@ -63,7 +63,7 @@ function glGameEvaluator(events) {
 function createControllableAssembly(events, { resourceMap, onCreate } = {}) {
   const instances = [];
   async function createAssembly(assemblyOptions) {
-    const doc = buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : '');
+    const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
     const record = { options: assemblyOptions, renderFrameCalls: [] };
     const renderer = {
       beginFrame() { events.push('beginFrame'); return renderer; },

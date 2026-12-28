@@ -509,7 +509,7 @@ test('m897 real: env(safe-area-inset-bottom) inside ::before resolves through th
     const handle = boot.runtimeHandle;
     const asmNode = [...handle.doc.querySelectorAll('.card')][0];
     assert.ok(asmNode, 'card node present in the assembly document');
-    // Direct resolver call through the boot wrapper (doc-sync outermost):
+    // Direct resolver call through the boot env-injection wrapper:
     // a clobbered pseudo argument would return null here.
     const record = handle.styleResolver.resolvePseudo(asmNode, '::before', {});
     assert.ok(record, 'resolvePseudo returns a record (pseudo name not clobbered)');

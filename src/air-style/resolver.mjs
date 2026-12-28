@@ -295,7 +295,7 @@ import {
   writeStyleI32,
   writeStyleU32,
 } from '../air-contracts/style-contract.mjs';
-import { DIRTY } from '../air-contracts/vnode-contract.mjs';
+import { DIRTY, DIRTY_MASK, mergeDirtyMask } from '../air-contracts/vnode-contract.mjs';
 import { resolveSafeAreaLengthPx } from '../viewport-env/env-state.mjs';
 import { beginSafeAreaPass, endSafeAreaPass, getSafeAreaInsets } from '../viewport-env/safe-area.mjs';
 import {
@@ -1239,6 +1239,19 @@ function encodeStateList(list) {
 
 function pseudoStateListKeyJoin(list) {
   return encodeStateList(list);
+}
+
+// Single-tree pseudo-state source: when a resolve call does not supply an
+// explicit `pseudoStates` source, state pseudo-classes read the live node's
+// `_pseudo` Set directly (the only state store on air-vnode nodes). This is
+// the one canonical source for runtime, layout, air-input and computed-style
+// lookups on the shared VirtualDocument.
+export function nodePseudoStatesOf(node) {
+  if (node && typeof node === 'object') {
+    const ps = node._pseudo;
+    if (ps instanceof Set) return ps;
+  }
+  return null;
 }
 
 // M1046: sources whose full per-node contents cannot be enumerated into the
@@ -4046,6 +4059,251 @@ function nodeNeedsSiblingMemoCheck(summary, node) {
   return false;
 }
 
+const EXPANSION_STATE_LIKE_PSEUDOS = new Set([
+  'hover', 'active', 'focus', 'focus-visible', 'focus-within',
+  'checked', 'disabled', 'enabled',
+]);
+const EXPANSION_FANOUT_MASK = DIRTY.CLASS | DIRTY.SUBTREE;
+const MAX_EXPANSION_SELECTOR_DEPTH = 64;
+const MAX_EXPANSION_VISITED = 1000000;
+
+function buildSubjectFilter(simples) {
+  let tag = null;
+  const classes = [];
+  const ids = [];
+  if (!Array.isArray(simples)) return null;
+  for (const s of simples) {
+    if (!s || typeof s !== 'object') continue;
+    if (s.kind === 'type' && typeof s.name === 'string') {
+      if (tag === null) tag = s.name.toUpperCase();
+    } else if (s.kind === 'class' && typeof s.name === 'string') {
+      classes.push(s.name);
+    } else if (s.kind === 'id' && typeof s.name === 'string') {
+      ids.push(s.name);
+    }
+  }
+  if (tag === null && classes.length === 0 && ids.length === 0) return null;
+  return { tag, classes, ids };
+}
+
+function newExpansionPartDesc() {
+  return {
+    tag: null,
+    classes: new Set(),
+    ids: new Set(),
+    attrs: new Set(),
+    topClasses: new Set(),
+    topIds: new Set(),
+    topAttrs: new Set(),
+    pseudos: new Set(),
+    statePseudos: new Set(),
+    hasHas: false,
+    hasSiblingAnchor: false,
+    pseudoSensitive: false,
+    structuralSensitive: false,
+    unknown: false,
+    filter: null,
+  };
+}
+
+function analyzeExpansionSelector(selector, expansion, depth, visited) {
+  if (!selector || typeof selector !== 'object' || depth > MAX_EXPANSION_SELECTOR_DEPTH) return;
+  if (visited.has(selector)) return;
+  visited.add(selector);
+  if (selector.kind === 'list' && Array.isArray(selector.selectors)) {
+    for (const sel of selector.selectors) analyzeExpansionSelector(sel, expansion, depth + 1, visited);
+    return;
+  }
+  let parts;
+  let combs;
+  if (Array.isArray(selector.parts)) {
+    parts = selector.parts;
+    combs = Array.isArray(selector.combinators) ? selector.combinators : [];
+  } else if (Array.isArray(selector.simples)) {
+    parts = [{ simples: selector.simples }];
+    combs = [];
+  } else {
+    expansion.unknownComplex = true;
+    return;
+  }
+  if (parts.length === 0 || combs.length !== parts.length - 1) {
+    expansion.unknownComplex = true;
+    return;
+  }
+  const partDescs = new Array(parts.length);
+  let hasSibling = false;
+  for (let i = 0; i < parts.length; i++) {
+    const desc = newExpansionPartDesc();
+    const part = parts[i];
+    if (part && Array.isArray(part.simples)) {
+      collectExpansionTokensFromSimples(part.simples, desc, expansion, depth, true, visited);
+    } else {
+      desc.unknown = true;
+    }
+    desc.filter = buildSubjectFilter(part && part.simples);
+    partDescs[i] = desc;
+  }
+  for (let i = 0; i < combs.length; i++) {
+    if (combs[i] === '+' || combs[i] === '~') hasSibling = true;
+  }
+  if (hasSibling) {
+    expansion.hasSiblingCombinator = true;
+    expansion.complexes.push({ parts: partDescs, combinators: combs });
+  }
+  for (let i = 0; i < parts.length - 1; i++) {
+    const comb = combs[i];
+    if ((comb === ' ' || comb === '>') && partDescs[i].statePseudos.size > 0) {
+      expansion.stateAncestorParts.push(partDescs[i]);
+    }
+  }
+}
+
+function collectExpansionTokensFromSelector(selector, desc, expansion, depth, isTop, visited) {
+  if (!selector || typeof selector !== 'object' || depth > MAX_EXPANSION_SELECTOR_DEPTH) {
+    desc.unknown = true;
+    return;
+  }
+  if (Array.isArray(selector.selectors) && !Array.isArray(selector.parts) && !Array.isArray(selector.simples)) {
+    for (const sel of selector.selectors) {
+      collectExpansionTokensFromSelector(sel, desc, expansion, depth + 1, isTop, visited);
+    }
+    return;
+  }
+  if (Array.isArray(selector.simples)) {
+    collectExpansionTokensFromSimples(selector.simples, desc, expansion, depth, isTop, visited);
+    return;
+  }
+  if (Array.isArray(selector.parts)) {
+    for (const part of selector.parts) {
+      if (part && Array.isArray(part.simples)) {
+        collectExpansionTokensFromSimples(part.simples, desc, expansion, depth, false, visited);
+      } else {
+        desc.unknown = true;
+      }
+    }
+    return;
+  }
+  desc.unknown = true;
+}
+
+function collectExpansionTokensFromSimples(simples, desc, expansion, depth, isTop, visited) {
+  if (!Array.isArray(simples) || depth > MAX_EXPANSION_SELECTOR_DEPTH) {
+    desc.unknown = true;
+    return;
+  }
+  for (const s of simples) {
+    if (!s || typeof s !== 'object') {
+      desc.unknown = true;
+      continue;
+    }
+    if (s.kind === 'type') {
+      if (isTop && desc.tag === null && typeof s.name === 'string') desc.tag = s.name.toUpperCase();
+    } else if (s.kind === 'universal') {
+      // universal imposes no token constraint
+    } else if (s.kind === 'class') {
+      if (typeof s.name === 'string') {
+        desc.classes.add(s.name);
+        if (isTop) desc.topClasses.add(s.name);
+      } else {
+        desc.unknown = true;
+      }
+    } else if (s.kind === 'id') {
+      if (typeof s.name === 'string') {
+        desc.ids.add(s.name);
+        if (isTop) desc.topIds.add(s.name);
+      } else {
+        desc.unknown = true;
+      }
+    } else if (s.kind === 'attr') {
+      if (typeof s.name === 'string') {
+        const attr = s.name.toLowerCase();
+        desc.attrs.add(attr);
+        if (isTop) desc.topAttrs.add(attr);
+      } else {
+        desc.unknown = true;
+      }
+    } else if (s.kind === 'pseudo') {
+      const name = s.name;
+      if (typeof name !== 'string') {
+        desc.unknown = true;
+        continue;
+      }
+      desc.pseudos.add(name);
+      if (EXPANSION_STATE_LIKE_PSEUDOS.has(name)) {
+        desc.statePseudos.add(name);
+        desc.pseudoSensitive = true;
+        expansion.stateRules = true;
+      }
+      if (name === 'empty') {
+        desc.structuralSensitive = true;
+        desc.pseudoSensitive = true;
+        expansion.structuralEmpty = true;
+      }
+      if (SIBLING_STRUCTURAL_PSEUDOS.has(name)) {
+        desc.structuralSensitive = true;
+        desc.pseudoSensitive = true;
+        expansion.structuralPosition = true;
+        if (Array.isArray(s.of) && s.of.length > 0) expansion.structuralOfSet = true;
+      }
+      if (name === 'has') {
+        desc.hasHas = true;
+        desc.pseudoSensitive = true;
+        expansion.hasRules = true;
+        const rels = [];
+        if (Array.isArray(s.relatives) && s.relatives.length > 0) {
+          for (const rel of s.relatives) {
+            if (rel && typeof rel === 'object') {
+              rels.push({ anchor: typeof rel.anchor === 'string' ? rel.anchor : ' ', selector: rel.selector });
+            }
+          }
+        } else if (Array.isArray(s.selectors)) {
+          for (const sel of s.selectors) rels.push({ anchor: ' ', selector: sel });
+        }
+        for (const rel of rels) {
+          if (rel.anchor === '+' || rel.anchor === '~') {
+            expansion.hasSiblingAnchor = true;
+            desc.hasSiblingAnchor = true;
+          }
+          if (rel.selector) {
+            collectExpansionTokensFromSelector(rel.selector, desc, expansion, depth + 1, false, visited);
+            analyzeExpansionSelector(rel.selector, expansion, depth + 1, visited);
+          }
+        }
+      } else {
+        if (Array.isArray(s.selectors)) {
+          for (const inner of s.selectors) {
+            collectExpansionTokensFromSelector(inner, desc, expansion, depth + 1, false, visited);
+            analyzeExpansionSelector(inner, expansion, depth + 1, visited);
+          }
+        }
+        if (Array.isArray(s.of)) {
+          for (const inner of s.of) {
+            collectExpansionTokensFromSelector(inner, desc, expansion, depth + 1, false, visited);
+            analyzeExpansionSelector(inner, expansion, depth + 1, visited);
+          }
+        }
+      }
+    } else {
+      desc.unknown = true;
+    }
+  }
+}
+
+function emptyExpansionPlan() {
+  return {
+    hasSiblingCombinator: false,
+    complexes: [],
+    stateAncestorParts: [],
+    structuralPosition: false,
+    structuralEmpty: false,
+    structuralOfSet: false,
+    hasRules: false,
+    hasSiblingAnchor: false,
+    stateRules: false,
+    unknownComplex: false,
+  };
+}
+
 function buildInvalidationSummary(rules, pseudoRules) {
   const summary = {
     narrowable: true,
@@ -4057,7 +4315,10 @@ function buildInvalidationSummary(rules, pseudoRules) {
     siblingFilters: [],
     siblingAlways: false,
     groupCount: 0,
+    expansion: emptyExpansionPlan(),
   };
+  const expansion = summary.expansion;
+  const expansionVisited = new WeakSet();
   const addToMap = (map, key, group) => {
     let set = map.get(key);
     if (!set) {
@@ -4092,30 +4353,13 @@ function buildInvalidationSummary(rules, pseudoRules) {
       }
     }
   };
-  const buildSubjectFilter = (simples) => {
-    let tag = null;
-    const classes = [];
-    const ids = [];
-    if (!Array.isArray(simples)) return null;
-    for (const s of simples) {
-      if (!s || typeof s !== 'object') continue;
-      if (s.kind === 'type' && typeof s.name === 'string') {
-        if (tag === null) tag = s.name.toUpperCase();
-      } else if (s.kind === 'class' && typeof s.name === 'string') {
-        classes.push(s.name);
-      } else if (s.kind === 'id' && typeof s.name === 'string') {
-        ids.push(s.name);
-      }
-    }
-    if (tag === null && classes.length === 0 && ids.length === 0) return null;
-    return { tag, classes, ids };
-  };
   const scanList = (list) => {
     if (!Array.isArray(list)) return;
     for (const rule of list) {
       const sels = rule && rule.ast && Array.isArray(rule.ast.selectors) ? rule.ast.selectors : null;
       if (!sels) { summary.narrowable = false; continue; }
       for (const cx of sels) {
+        if (cx && typeof cx === 'object') analyzeExpansionSelector(cx, expansion, 0, expansionVisited);
         if (!cx || !Array.isArray(cx.parts) || !Array.isArray(cx.combinators)) {
           summary.narrowable = false;
           continue;
@@ -4193,6 +4437,291 @@ function subjectFilterMatchesNode(filter, node) {
     }
   }
   return true;
+}
+
+function normalizeExpansionDirtyMask(rawMask) {
+  if (typeof rawMask !== 'number' || !Number.isFinite(rawMask)) return DIRTY_MASK;
+  if (rawMask === 0) return 0;
+  const n = Math.trunc(rawMask);
+  if (!Number.isFinite(n) || n <= 0) return DIRTY_MASK;
+  const clamped = n & DIRTY_MASK;
+  return clamped === 0 ? DIRTY_MASK : clamped;
+}
+
+function isExpansionVNodeLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (typeof value.tagName === 'string') return true;
+  if (typeof value.nodeType === 'number') return true;
+  if (Array.isArray(value.childNodes)) return true;
+  if (value.attributes && typeof value.attributes === 'object') return true;
+  return Object.prototype.hasOwnProperty.call(value, 'parentNode');
+}
+
+function parentElementOfNode(node) {
+  let cur = node ? node.parentNode : null;
+  let guard = 0;
+  while (cur && typeof cur === 'object' && guard < 100000) {
+    if (isElementNode(cur)) return cur;
+    cur = cur.parentNode;
+    guard += 1;
+  }
+  return null;
+}
+
+function nextElementSiblingOf(node) {
+  if (!node || typeof node !== 'object') return null;
+  const parent = node.parentNode;
+  const kids = parent && typeof parent === 'object' ? kidListOf(parent) : null;
+  if (!kids) return null;
+  const len = Math.min(kids.length, 1000000);
+  let idx = -1;
+  for (let i = 0; i < len; i++) {
+    if (kids[i] === node) { idx = i; break; }
+  }
+  if (idx < 0) return null;
+  for (let i = idx + 1; i < len; i++) {
+    if (isElementNode(kids[i])) return kids[i];
+  }
+  return null;
+}
+
+function collectElementDescendantsInto(node, out) {
+  const kids = kidListOf(node);
+  if (!kids) return;
+  const len = Math.min(kids.length, 1000000);
+  for (let i = len - 1; i >= 0; i--) {
+    if (isElementNode(kids[i])) out.push(kids[i]);
+  }
+  let idx = 0;
+  while (idx < out.length) {
+    const cur = out[idx];
+    idx += 1;
+    const ck = kidListOf(cur);
+    if (!ck) continue;
+    const clen = Math.min(ck.length, 1000000);
+    for (let i = clen - 1; i >= 0; i--) {
+      if (isElementNode(ck[i])) out.push(ck[i]);
+    }
+  }
+}
+
+function expansionBaseMatches(part, node) {
+  if (!part || typeof part !== 'object' || part.unknown) return true;
+  const tag = node && typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
+  if (part.tag !== null && part.tag !== tag) return false;
+  if (part.topClasses.size > 0) {
+    const tokens = splitClassTokens(getClassName(node) || '');
+    for (const c of part.topClasses) if (!tokens.includes(c)) return false;
+  }
+  if (part.topIds.size > 0) {
+    let idVal = '';
+    if (node && typeof node.id === 'string' && node.id) idVal = node.id;
+    else {
+      const attrId = node ? getAttribute(node, 'id') : null;
+      idVal = attrId === null || attrId === undefined ? '' : String(attrId);
+    }
+    for (const id of part.topIds) if (idVal !== id) return false;
+  }
+  if (part.topAttrs.size > 0) {
+    for (const a of part.topAttrs) {
+      if (a === 'class') {
+        const cls = getClassName(node);
+        const attrCls = node ? getAttribute(node, 'class') : null;
+        if (!(typeof cls === 'string' && cls.length > 0) && (attrCls === null || attrCls === undefined)) return false;
+      } else if (node ? getAttribute(node, a) === null : true) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function describeExpansionNodeChange(node, snap) {
+  const info = {
+    hasSnap: !!snap,
+    unknown: false,
+    classChanged: false,
+    changedClassTokens: [],
+    idChanged: false,
+    oldId: '',
+    newId: '',
+    changedAttrs: new Set(),
+    flagsChanged: false,
+    styleChanged: false,
+    childListChanged: false,
+  };
+  if (!node || typeof node !== 'object') { info.unknown = true; return info; }
+  if (!snap) { info.unknown = true; return info; }
+  try {
+    if (typeof node.tagName === 'string' && node.tagName !== snap.tag) info.unknown = true;
+    const oldAttrs = snapshotAttrPairs(snap);
+    const newAttrs = liveAttrPairs(node);
+    for (const [k, v] of oldAttrs) {
+      if (!newAttrs.has(k) || newAttrs.get(k) !== v) info.changedAttrs.add(k);
+    }
+    for (const k of newAttrs.keys()) {
+      if (!oldAttrs.has(k)) info.changedAttrs.add(k);
+    }
+    let oldClassRaw;
+    if (oldAttrs.has('class')) oldClassRaw = String(oldAttrs.get('class'));
+    else oldClassRaw = typeof snap.cls === 'string' ? snap.cls : '';
+    let newClassRaw;
+    if (newAttrs.has('class')) newClassRaw = String(newAttrs.get('class'));
+    else if (typeof node.className === 'string') newClassRaw = node.className;
+    else {
+      const viaList = getClassName(node);
+      if (viaList) info.unknown = true;
+      newClassRaw = viaList || '';
+    }
+    info.classChanged = oldClassRaw !== newClassRaw;
+    if (info.classChanged) {
+      const oldTokens = splitClassTokens(oldClassRaw);
+      const newTokens = splitClassTokens(newClassRaw);
+      const oldSet = new Set(oldTokens);
+      const newSet = new Set(newTokens);
+      for (const t of oldSet) if (!newSet.has(t)) info.changedClassTokens.push(t);
+      for (const t of newSet) if (!oldSet.has(t)) info.changedClassTokens.push(t);
+    }
+    if (snap.idObj || (node.id !== null && node.id !== undefined && typeof node.id === 'object')) {
+      info.unknown = true;
+    } else {
+      let oldId;
+      if (typeof snap.id === 'string' && snap.id) oldId = snap.id;
+      else if (oldAttrs.has('id')) oldId = String(oldAttrs.get('id'));
+      else oldId = '';
+      let newId;
+      if (typeof node.id === 'string' && node.id) newId = node.id;
+      else if (newAttrs.has('id')) newId = String(newAttrs.get('id'));
+      else newId = '';
+      if (oldId !== newId) {
+        info.idChanged = true;
+        info.oldId = oldId;
+        info.newId = newId;
+      }
+    }
+    const flagsNow = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
+    info.flagsChanged = flagsNow !== snap.flags;
+    info.styleChanged = !styleMatchesSnapInput(node, snap);
+    info.childListChanged = !nodeKidsSourceMatches(node, snap);
+  } catch {
+    info.unknown = true;
+  }
+  return info;
+}
+
+function expansionPartCouldChange(part, node, info, mask) {
+  if (!part || typeof part !== 'object') return true;
+  if (part.unknown) return true;
+  const tag = node && typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
+  if (part.tag !== null && part.tag !== tag) return false;
+  const stateBits = (mask & DIRTY.PSEUDO_CLASS) !== 0;
+  const childListish = (mask & (DIRTY.CHILD_LIST | DIRTY.REMOVE)) !== 0;
+  const subtreeish = (mask & DIRTY.SUBTREE) !== 0;
+  const hasTokenConstraint = part.classes.size > 0 || part.ids.size > 0 || part.attrs.size > 0;
+  if (!info || !info.hasSnap || info.unknown) {
+    if (stateBits && part.pseudoSensitive) return expansionBaseMatches(part, node);
+    if ((childListish || subtreeish) && (part.structuralSensitive || part.hasHas)) {
+      return expansionBaseMatches(part, node);
+    }
+    if ((mask & (DIRTY.CLASS | DIRTY.ATTR | DIRTY.TEXT | DIRTY.CHILD_LIST | DIRTY.REMOVE | DIRTY.SUBTREE | DIRTY.PSEUDO_CLASS)) !== 0) {
+      if (!hasTokenConstraint && part.statePseudos.size === 0 && !part.structuralSensitive && !part.hasHas) return false;
+      return expansionBaseMatches(part, node);
+    }
+    return false;
+  }
+  let changed = false;
+  if (info.classChanged) {
+    for (const t of info.changedClassTokens) {
+      if (part.classes.has(t)) { changed = true; break; }
+    }
+    if (!changed && part.attrs.has('class')) changed = true;
+  }
+  if (!changed && info.changedAttrs.size > 0) {
+    for (const a of info.changedAttrs) {
+      if (part.attrs.has(a)) { changed = true; break; }
+      if ((a === 'checked' || a === 'disabled')
+        && (part.pseudos.has('checked') || part.pseudos.has('disabled') || part.pseudos.has('enabled'))) {
+        changed = true;
+        break;
+      }
+      if (a === 'hidden' && part.attrs.has('hidden')) { changed = true; break; }
+    }
+  }
+  if (!changed && info.idChanged) {
+    if (part.ids.has(info.oldId) || part.ids.has(info.newId) || part.attrs.has('id')) changed = true;
+  }
+  if (!changed && info.flagsChanged) {
+    if (part.pseudos.has('checked') || part.pseudos.has('disabled') || part.pseudos.has('enabled')) changed = true;
+    if (part.attrs.has('checked') || part.attrs.has('disabled') || part.attrs.has('hidden')) changed = true;
+  }
+  if (!changed && info.styleChanged && part.attrs.has('style')) changed = true;
+  if (stateBits && part.pseudoSensitive && expansionBaseMatches(part, node)) changed = true;
+  if ((childListish || subtreeish) && part.structuralSensitive && expansionBaseMatches(part, node)) changed = true;
+  if (childListish && part.hasHas && expansionBaseMatches(part, node)) changed = true;
+  return changed;
+}
+
+function propagateSiblingExpansion(startNode, partIndex, complex, addRecord) {
+  let current = [startNode];
+  const seen = new Set();
+  let guard = 0;
+  const parts = complex.parts;
+  const combs = complex.combinators;
+  for (let q = partIndex + 1; q < parts.length; q++) {
+    const comb = combs[q - 1];
+    const part = parts[q];
+    const filter = part && part.filter ? part.filter : null;
+    const next = [];
+    for (let ci = 0; ci < current.length; ci++) {
+      const el = current[ci];
+      if (!el || !isElementNode(el)) continue;
+      guard += 1;
+      if (guard > MAX_EXPANSION_VISITED) return;
+      if (comb === '+' || comb === '~') {
+        let sib = nextElementSiblingOf(el);
+        while (sib) {
+          guard += 1;
+          if (guard > MAX_EXPANSION_VISITED) return;
+          if (subjectFilterMatchesNode(filter, sib)) {
+            if (!seen.has(sib)) {
+              seen.add(sib);
+              addRecord(sib, EXPANSION_FANOUT_MASK);
+            }
+            next.push(sib);
+          }
+          if (comb === '+') break;
+          sib = nextElementSiblingOf(sib);
+        }
+      } else if (comb === ' ' || comb === '>') {
+        const stack = [];
+        if (comb === '>') {
+          const kids = kidListOf(el);
+          if (kids) {
+            const len = Math.min(kids.length, 1000000);
+            for (let i = len - 1; i >= 0; i--) if (isElementNode(kids[i])) stack.push(kids[i]);
+          }
+        } else {
+          collectElementDescendantsInto(el, stack);
+        }
+        while (stack.length > 0) {
+          guard += 1;
+          if (guard > MAX_EXPANSION_VISITED) return;
+          const d = stack.pop();
+          if (subjectFilterMatchesNode(filter, d)) {
+            if (!seen.has(d)) {
+              seen.add(d);
+              addRecord(d, EXPANSION_FANOUT_MASK);
+            }
+            next.push(d);
+          }
+        }
+      } else {
+        return;
+      }
+    }
+    if (next.length === 0) break;
+    current = next;
+  }
 }
 
 function snapshotAttrPairs(snap) {
@@ -4953,7 +5482,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     percentBase: viewport.width,
   });
   // `fb` covers explicit `flex-basis: inherit` on descendants, `ts` covers inherited
-  // text-stroke, `ma`/`ct` cover explicit `margin: inherit` / `content: inherit` on
+  // text-stroke, `tsh` inherited text-shadow, `bf`/`flt` explicit
+  // `backdrop-filter: inherit` / `filter: inherit` on descendants,
+  // `ma`/`ct` cover explicit `margin: inherit` / `content: inherit` on
   // descendants and pseudo-elements, `cp` covers explicit `clip-path: inherit`
   // (M789): when the parent's resolved value changes (DIRTY.STYLE-only update),
   // its fingerprint changes and children re-resolve.
@@ -4966,6 +5497,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     fb: flexBasis,
     an: animationStyle,
     ts: textStroke,
+    tsh: textShadow,
+    bf: effective.has('backdrop-filter') ? effective.get('backdrop-filter') : null,
+    flt: effective.has('filter') ? effective.get('filter') : null,
     tp: textPaint,
     ma: marginAuto,
     ct: contentRaw,
@@ -4975,7 +5509,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     cl: calcLengths,
     cp: boxExtras ? boxExtras.clipPath : null,
     bs: shadowGroup ? shadowGroup.boxShadow : EMPTY_SHADOWS,
-    ts: textShadow,
     ws: whiteSpace,
     wb: wordBreak,
     ow: overflowWrap,
@@ -6307,7 +6840,10 @@ export class StyleResolver {
     const envRef = opts.env;
     const mediaRef = opts.media;
     const vpObj = opts.viewport;
-    const pseudoStates = opts.pseudoStates !== undefined ? opts.pseudoStates : null;
+    const rawPseudoStates = opts.pseudoStates;
+    const pseudoStates = rawPseudoStates === undefined || rawPseudoStates === null
+      ? nodePseudoStatesOf
+      : rawPseudoStates;
     const canMemoVp = vpObj !== null && typeof vpObj === 'object';
     if (pseudoUsesOpaqueIdentity(pseudoStates)) this._lastOpaquePseudoSource = pseudoStates;
 
@@ -6401,6 +6937,7 @@ export class StyleResolver {
           ctx.counters.cacheHits += 1;
           this.stats.cacheHitCount += 1;
           ctx.styles.set(node, cached.record);
+          if (node.styleRecord !== cached.record) node.styleRecord = cached.record;
           if (ctx.visited) ctx.visited.add(node);
           return cached;
         }
@@ -6412,6 +6949,7 @@ export class StyleResolver {
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
+    if (node.styleRecord !== entry.record) node.styleRecord = entry.record;
     if (ctx.visited) ctx.visited.add(node);
     ctx.counters.recomputed += 1;
     this.stats.recomputedCount += 1;
@@ -6552,6 +7090,7 @@ export class StyleResolver {
         for (let i = 0; i < count; i++) {
           const e = entries[i];
           if (ctx.styles) ctx.styles.set(memo.chainNodes[i], e.record);
+          if (memo.chainNodes[i].styleRecord !== e.record) memo.chainNodes[i].styleRecord = e.record;
         }
         ctx.counters.cacheHits += count;
         this.stats.cacheHitCount += count;
@@ -6785,6 +7324,7 @@ export class StyleResolver {
         ctx.counters.cacheHits += 1;
         this.stats.cacheHitCount += 1;
         ctx.styles.set(node, cached.record);
+        if (node.styleRecord !== cached.record) node.styleRecord = cached.record;
         if (ctx.passThrough && ctx.passThrough.has(node)) {
           const passKids = Array.isArray(node.childNodes) ? node.childNodes : [];
           for (let k = 0; k < passKids.length; k++) {
@@ -6800,12 +7340,222 @@ export class StyleResolver {
     const entry = this._computeEntryMemoized(node, parentEntry, ctx, pseudoKey, null, snap, depPseudoKey);
     this._cache.set(node, entry);
     ctx.styles.set(node, entry.record);
+    if (node.styleRecord !== entry.record) node.styleRecord = entry.record;
     ctx.counters.recomputed += 1;
     this.stats.recomputedCount += 1;
     ctx.counters.recomputedNodes.push(node);
     const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
     for (const c of kids) if (isElementNode(c)) this._traverseDirty(c, entry, ctx);
     return entry;
+  }
+
+  /**
+   * Expand mutation dirty records over the single tree.
+   *
+   * Input records use the resolver dirty convention (`{ node, mask }` with
+   * DIRTY bits, bare VNodes accepted as full-tree records). Records for the
+   * same node are deduped by OR-merging their masks (insertion order kept).
+   * Additional records are returned only when the stylesheet dependency
+   * summary built in `setRules` proves selector matching can fan out to
+   * other nodes:
+   *   - `+` / `~` sibling combinator right-hand scopes (subsequent sibling
+   *     elements and their subtrees),
+   *   - structural pseudo-classes (`:first-child`, `:last-child`,
+   *     `:nth-child`, `:nth-last-child`, `:nth-of-type`,
+   *     `:nth-last-of-type`, `:only-child`, `:only-of-type`, `:empty`) on
+   *     childList / membership / `of S` changes,
+   *   - `:has(...)` ancestor anchors (and preceding siblings for
+   *     `:has(+ ...)` / `:has(~ ...)`),
+   *   - dynamic pseudo-state changes (`PSEUDO_CLASS` / checked / disabled)
+   *     feeding sibling or ancestor state selectors.
+   * A stylesheet without any of those selector features returns the merged
+   * input records unchanged (zero fanout).
+   *
+   * The returned expanded batch is single-use per mutation batch: call it
+   * once on the records produced for the current change, feed the result to
+   * resolveDirty, and start the next frame from that frame's fresh raw
+   * records. Re-expanding an already resolved batch is not the intended use;
+   * a consumed CHILD_LIST batch whose parent inputSnap has refreshed can take
+   * one bounded extra step before settling (safe superset, with extra records).
+   *
+   * @param {Array<object>|object} records
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*} } [options]
+   * @returns {Array<{node, mask:number}>}
+   */
+  expandDirty(records, options = {}) {
+    void options;
+    const inputList = Array.isArray(records) ? records : (records ? [records] : []);
+    const merged = new Map();
+    const processed = new Map();
+    const queue = [];
+    let queueIndex = 0;
+    const addRecord = (node, rawMask) => {
+      if (!node || typeof node !== 'object') return false;
+      const mask = normalizeExpansionDirtyMask(rawMask);
+      const prev = merged.get(node);
+      if (prev === undefined) {
+        merged.set(node, mask);
+        queue.push(node);
+        return true;
+      }
+      const next = mergeDirtyMask(prev, mask);
+      if (next !== prev) {
+        merged.set(node, next);
+        queue.push(node);
+        return true;
+      }
+      return false;
+    };
+    for (let i = 0; i < inputList.length; i++) {
+      const item = inputList[i];
+      if (!item || typeof item !== 'object') continue;
+      if (item.node && typeof item.node === 'object') {
+        addRecord(item.node, item.mask);
+      } else if (isExpansionVNodeLike(item)) {
+        addRecord(item, undefined);
+      }
+    }
+    if (merged.size === 0) return [];
+    const summary = this._invalSummary;
+    const plan = summary && summary.expansion ? summary.expansion : emptyExpansionPlan();
+    let guard = 0;
+    while (queueIndex < queue.length) {
+      guard += 1;
+      if (guard > MAX_EXPANSION_VISITED * 4) break;
+      const node = queue[queueIndex];
+      queueIndex += 1;
+      const mask = merged.get(node);
+      if (processed.get(node) === mask) continue;
+      processed.set(node, mask);
+      this._expandDirtyNode(node, mask, plan, addRecord);
+    }
+    const out = new Array(merged.size);
+    let idx = 0;
+    for (const [node, mask] of merged) {
+      out[idx] = { node, mask };
+      idx += 1;
+    }
+    return out;
+  }
+
+  _expandDirtyNode(node, mask, plan, addRecord) {
+    if (!node || typeof node !== 'object') return;
+    const effectiveMask = mask === 0 ? DIRTY_MASK : mask;
+    if (effectiveMask === 0 || (effectiveMask & ~DIRTY.STYLE) === 0) return;
+    const isEl = isElementNode(node);
+    const cached = this._cache.get(node);
+    const snap = cached ? cached.inputSnap : null;
+    const change = describeExpansionNodeChange(node, snap);
+    if (isEl && plan.hasSiblingCombinator && plan.complexes.length > 0) {
+      for (let ci = 0; ci < plan.complexes.length; ci++) {
+        const complex = plan.complexes[ci];
+        const parts = complex.parts;
+        for (let p = 0; p < parts.length - 1; p++) {
+          const part = parts[p];
+          if (!expansionPartCouldChange(part, node, change, effectiveMask)) continue;
+          propagateSiblingExpansion(node, p, complex, addRecord);
+        }
+      }
+    }
+    const childListish = (effectiveMask & (DIRTY.CHILD_LIST | DIRTY.REMOVE)) !== 0;
+    const subtreeish = (effectiveMask & DIRTY.SUBTREE) !== 0;
+    if (plan.structuralPosition && isEl && childListish) {
+      const kidsChanged = !snap || !nodeKidsSourceMatches(node, snap);
+      if (kidsChanged) {
+        const kids = kidListOf(node);
+        if (kids) {
+          const len = Math.min(kids.length, 1000000);
+          for (let i = 0; i < len; i++) {
+            if (isElementNode(kids[i])) addRecord(kids[i], EXPANSION_FANOUT_MASK);
+          }
+        }
+      } else {
+        const parent = node.parentNode;
+        if (parent && typeof parent === 'object') {
+          if (isElementNode(parent)) addRecord(parent, EXPANSION_FANOUT_MASK);
+          const siblings = kidListOf(parent);
+          if (siblings) {
+            const len = Math.min(siblings.length, 1000000);
+            for (let i = 0; i < len; i++) {
+              if (isElementNode(siblings[i])) addRecord(siblings[i], EXPANSION_FANOUT_MASK);
+            }
+          }
+        }
+      }
+    }
+    if (plan.structuralEmpty && !isEl && (effectiveMask & (DIRTY.TEXT | DIRTY.SUBTREE | DIRTY.CHILD_LIST | DIRTY.REMOVE)) !== 0) {
+      const parentEl = parentElementOfNode(node);
+      if (parentEl) addRecord(parentEl, EXPANSION_FANOUT_MASK);
+    }
+    if (plan.structuralOfSet && isEl && (effectiveMask & (DIRTY.CLASS | DIRTY.ATTR | DIRTY.PSEUDO_CLASS)) !== 0) {
+      const parent = node.parentNode;
+      const siblings = parent && typeof parent === 'object' ? kidListOf(parent) : null;
+      if (siblings) {
+        const len = Math.min(siblings.length, 1000000);
+        for (let i = 0; i < len; i++) {
+          if (isElementNode(siblings[i]) && siblings[i] !== node) addRecord(siblings[i], EXPANSION_FANOUT_MASK);
+        }
+      }
+    }
+    if (isEl && (effectiveMask & DIRTY.PSEUDO_CLASS) !== 0 && plan.stateAncestorParts.length > 0) {
+      let anc = parentElementOfNode(node);
+      let guard = 0;
+      while (anc && guard < 100000) {
+        let sensitive = false;
+        for (let i = 0; i < plan.stateAncestorParts.length; i++) {
+          if (expansionBaseMatches(plan.stateAncestorParts[i], anc)) { sensitive = true; break; }
+        }
+        if (sensitive) addRecord(anc, EXPANSION_FANOUT_MASK);
+        anc = parentElementOfNode(anc);
+        guard += 1;
+      }
+    }
+    if (plan.hasRules) {
+      const chain = [];
+      let anc = isEl ? parentElementOfNode(node) : parentElementOfNode(node);
+      let guard = 0;
+      while (anc && guard < 100000) {
+        addRecord(anc, EXPANSION_FANOUT_MASK);
+        anc = parentElementOfNode(anc);
+        guard += 1;
+      }
+      let chainEl = isEl ? node : parentElementOfNode(node);
+      guard = 0;
+      while (chainEl && guard < 100000) {
+        chain.push(chainEl);
+        chainEl = parentElementOfNode(chainEl);
+        guard += 1;
+      }
+      if (plan.hasSiblingAnchor) {
+        for (let ci = 0; ci < chain.length; ci++) {
+          const el = chain[ci];
+          const parent = el.parentNode;
+          const siblings = parent && typeof parent === 'object' ? kidListOf(parent) : null;
+          if (!siblings) continue;
+          const len = Math.min(siblings.length, 1000000);
+          for (let i = 0; i < len; i++) {
+            const sib = siblings[i];
+            if (sib === el) break;
+            if (isElementNode(sib)) addRecord(sib, EXPANSION_FANOUT_MASK);
+          }
+        }
+      }
+      if (plan.hasSiblingCombinator && plan.complexes.length > 0) {
+        for (let ci = 0; ci < chain.length; ci++) {
+          const el = chain[ci];
+          for (let xi = 0; xi < plan.complexes.length; xi++) {
+            const complex = plan.complexes[xi];
+            const parts = complex.parts;
+            for (let p = 0; p < parts.length - 1; p++) {
+              const part = parts[p];
+              if (!part || !part.hasHas) continue;
+              if (!expansionBaseMatches(part, el)) continue;
+              propagateSiblingExpansion(el, p, complex, addRecord);
+            }
+          }
+        }
+      }
+    }
   }
 
   /**

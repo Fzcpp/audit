@@ -275,6 +275,112 @@ test('m808 diagnostics: absent/junk held-clock and composite fields stay null (n
   assert.equal(junk.imageResources.gate.heldMs, null);
 });
 
+test('m1426 diagnostics: compositeSnapshotCalls/compositeSnapshotBackdropRuns and a bounded backdropGates summary survive projection', () => {
+  const summary = shapeDiagnosticsSummary(sampleWithDiagnostics({
+    frames: {
+      renderCalls: 5, renderedFrames: 5, uploadedFrames: 5, presentedFrames: 5,
+      compositeCalls: 0, compositeBackdropRuns: 14,
+      compositeSnapshotCalls: 14, compositeSnapshotBackdropRuns: 14,
+      loopTicks: 5,
+    },
+    backdropGates: {
+      hasCompositeSnapshotFn: true,
+      compositeHookSnapshotCallCount: 14,
+      compositeHookSnapshotResultType: 'non-null',
+      compositeHookCallCount: 0,
+      lastSplitReason: 'root-id',
+      fullPlanBackdropBlursLen: 1,
+      // Everything below must be dropped by the bounded projection.
+      compositeHookLastPresentError: new Error('should not survive'),
+      backdropItems: [{ itemIndex: 0 }],
+      nested: { present() {} },
+      fn: () => {},
+    },
+  }));
+  assert.equal(summary.compositeSnapshotCalls, 14);
+  assert.equal(summary.compositeSnapshotBackdropRuns, 14);
+  assert.equal(summary.compositeBackdropRuns, 14);
+  assert.deepEqual(summary.backdropGates, {
+    hasCompositeSnapshotFn: true,
+    compositeHookSnapshotCallCount: 14,
+    compositeHookSnapshotResultType: 'non-null',
+    compositeHookCallCount: 0,
+    lastSplitReason: 'root-id',
+    fullPlanBackdropBlursLen: 1,
+  });
+  // Shaped output stays JSON-safe (no functions / Errors leak through).
+  assert.deepEqual(JSON.parse(JSON.stringify(summary.backdropGates)), summary.backdropGates);
+});
+
+test('m1426 diagnostics: absent/junk snapshot counters and backdropGates stay null (never fabricated)', () => {
+  const absent = shapeDiagnosticsSummary(makePassingSample());
+  assert.equal(absent.compositeSnapshotCalls, null);
+  assert.equal(absent.compositeSnapshotBackdropRuns, null);
+  assert.equal(absent.backdropGates, null);
+
+  const junk = shapeDiagnosticsSummary(sampleWithDiagnostics({
+    frames: {
+      renderedFrames: 5,
+      compositeSnapshotCalls: '14', compositeSnapshotBackdropRuns: Number.NaN,
+    },
+    backdropGates: {
+      hasCompositeSnapshotFn: 'yes',
+      compositeHookSnapshotCallCount: '14',
+      compositeHookSnapshotResultType: 42,
+      compositeHookCallCount: Number.POSITIVE_INFINITY,
+      lastSplitReason: { reason: 'root-id' },
+      fullPlanBackdropBlursLen: '1',
+      extraArray: [1, 2, 3],
+    },
+  }));
+  assert.equal(junk.compositeSnapshotCalls, null);
+  assert.equal(junk.compositeSnapshotBackdropRuns, null);
+  assert.deepEqual(junk.backdropGates, {
+    hasCompositeSnapshotFn: null,
+    compositeHookSnapshotCallCount: null,
+    compositeHookSnapshotResultType: null,
+    compositeHookCallCount: null,
+    lastSplitReason: null,
+    fullPlanBackdropBlursLen: null,
+  });
+
+  // A non-object gates source (array/string) shapes to null, never copied.
+  const arrayGates = shapeDiagnosticsSummary(sampleWithDiagnostics({ backdropGates: [1, 2] }));
+  assert.equal(arrayGates.backdropGates, null);
+});
+
+test('m1426 report: snapshot counters + backdropGates summary are recorded-only (never fail a passing report)', () => {
+  const report = buildSampleReport({
+    gameId: 'clash-royale',
+    baseUrl: 'http://127.0.0.1:0',
+    sample: sampleWithDiagnostics({
+      frames: {
+        renderCalls: 5, renderedFrames: 5, uploadedFrames: 5, presentedFrames: 5,
+        compositeCalls: 0, compositeBackdropRuns: 14,
+        compositeSnapshotCalls: 14, compositeSnapshotBackdropRuns: 14,
+        loopTicks: 5,
+      },
+      backdropGates: {
+        hasCompositeSnapshotFn: true,
+        compositeHookSnapshotCallCount: 14,
+        compositeHookSnapshotResultType: 'non-null',
+        compositeHookCallCount: 0,
+        lastSplitReason: 'root-id',
+        fullPlanBackdropBlursLen: 1,
+      },
+    }),
+    probe: makePassingProbe(),
+    screenshotBytes: makePassingScreenshotBytes(),
+    consoleMessages: [],
+    pageErrors: [],
+  }, { minFrames: 3 });
+  assert.equal(report.diagnostics.compositeSnapshotCalls, 14);
+  assert.equal(report.diagnostics.compositeSnapshotBackdropRuns, 14);
+  assert.equal(report.diagnostics.backdropGates.hasCompositeSnapshotFn, true);
+  assert.equal(report.diagnostics.backdropGates.compositeHookSnapshotCallCount, 14);
+  assert.equal(report.pass, true);
+});
+
 test('m808 report: held-clock/composite evidence is recorded but never fails a passing report', () => {
   const report = buildSampleReport({
     gameId: 'boxhead',
