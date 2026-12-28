@@ -88,6 +88,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
 
     /// 可穿透到父级外面的顶边距（自身没有上边框/内边距/文本、且不建 BFC 时）。
+    #[allow(dead_code)]
     pub(super) fn escaping_top(&self, index: usize, containing_width: f32, font: f32) -> f32 {
         let style_value = self.style_of(index);
         let font_size = if crate::layout::WASM_BODY2_FAST { self.font_size_for(style_value, font) } else { self.font_size_of(index, font) };
@@ -132,7 +133,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 同一块级格式化上下文中、当前仍可能影响行盒的浮动排除区（绝对坐标）。
         floats: &[FloatBox],
     ) -> Laid {
-        self.layout_box_inner(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats, false)
+        self.layout_box_inner(index, border_x, border_y, containing_width, containing_height, font, base, forced, floats, false, false)
     }
 
     /// 测量/探测入口：深度计数传播到整棵子树，期间跳过 out-of-flow 子盒布局。
@@ -169,7 +170,30 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if self.measure_abs_skip { self.measure_depth += 1; }
         let laid = self.layout_box_inner(
             index, 0.0, 0.0, containing_width, containing_height, font, None,
-            forced_width.map(|width| (width, None)), &[], true,
+            forced_width.map(|width| (width, None)), &[], true, false,
+        );
+        if self.measure_abs_skip { self.measure_depth -= 1; }
+        laid
+    }
+
+    /// M1503 (CSS Flexbox §4.5): column flex automatic-minimum content size
+    /// suggestion. Same speculative pass as `layout_box_auto_height`, but the
+    /// item's own `height`, `min-height`, `max-height` (and their math-function
+    /// channels, which resolve through the same fields) are cleared so a
+    /// definite height/flex-basis cannot leak into the content suggestion;
+    /// descendant heights stay active. The caller applies the max-height clamp.
+    pub(super) fn layout_box_flex_content_min_height(
+        &mut self,
+        index: usize,
+        containing_width: f32,
+        containing_height: f32,
+        font: f32,
+        forced_width: Option<f32>,
+    ) -> Laid {
+        if self.measure_abs_skip { self.measure_depth += 1; }
+        let laid = self.layout_box_inner(
+            index, 0.0, 0.0, containing_width, containing_height, font, None,
+            forced_width.map(|width| (width, None)), &[], true, true,
         );
         if self.measure_abs_skip { self.measure_depth -= 1; }
         laid
@@ -188,6 +212,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         forced: Forced,
         floats: &[FloatBox],
         ignore_height: bool,
+        ignore_block_constraints: bool,
     ) -> Laid {
         let early_style = if crate::layout::WASM_BODY4_FAST { Some(self.style_of(index)) } else { None };
         let display_none = match early_style {
@@ -315,8 +340,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             (min_h_css, max_h_css)
         };
         // min/max-height 约束与宽同规（见上）：非有限视作无约束。
-        let min_h_css = min_h_css.and_then(sanitize_constraint);
-        let max_h_css = max_h_css.and_then(sanitize_constraint);
+        let min_h_css = if ignore_block_constraints { None } else { min_h_css.and_then(sanitize_constraint) };
+        let max_h_css = if ignore_block_constraints { None } else { max_h_css.and_then(sanitize_constraint) };
 
         // `margin-left/right: auto`：定宽/受限宽块级盒的水平居中（CSS 2.1 §10.3.3）。
         // 少了它，`max-width:540px; margin:0 auto` 的文字整体贴左。
@@ -561,9 +586,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
 
-        let escapes_self = border.bottom == 0.0 && padding.bottom == 0.0
-            && !if crate::layout::WASM_BODY4_FAST { self.is_bfc_root_with_style(index, style_value) } else { self.is_bfc_root(index) };
-        let bottom_margin = if escapes_self { collapse(margin.bottom, escaped_bottom) } else { margin.bottom };
+        // M1505: block flow keeps the trailing child margin inside the parent's
+        // auto height (`block_fill` adds it to used_h); parent-child/root margin
+        // collapse is not performed, so the laid bottom margin is always the
+        // box's own margin-bottom.
+        let _ = escaped_bottom;
+        let bottom_margin = margin.bottom;
         let laid = Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin };
         if let Some(ticket) = cache_ticket { self.cache_store(ticket, laid); }
         laid

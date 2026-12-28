@@ -194,6 +194,24 @@ export function buildScenarios() {
   ];
 }
 
+// M1505 (CSS 2.1 §10.8.1) intentionally upgrades the inline strut formula:
+// strut ascent = (lineHeight - fontSize) / 2 + 0.8 * fontSize,
+// strut descent = lineHeight - strut ascent.
+// The locked typora baseline wasm predates M1505 and uses the old 0.8/0.2 split.
+// `inline-block-siblings` has no font metrics: the parent 14px font with normal
+// line-height 1.2em = 16.8px yields strut ascent 12.6 / descent 4.2. The two
+// empty inline-block baselines are their bottom margin edges (20px and 24px),
+// so the shared line baseline has ascent max(12.6, 20, 24) = 24 and descent
+// max(4.2, 0, 0) = 4.2 -> root auto height = 24 + 4.2 = 28.2px. The old baseline
+// wasm used descent 0.2 * 16.8 = 3.36 -> height 27.36px (0.84px lower).
+// These frozen rects are the authoritative M1505 expectations for that scenario;
+// every other box and all other scenarios keep the <= 0.05px baseline comparison.
+const M1505_EXPECTED_RECTS = Object.freeze({
+  'inline-block-siblings': Object.freeze({
+    1: Object.freeze([0, 0, 300, 28.2]),
+  }),
+});
+
 function toLk2FullPayload(treeKey, scenario) {
   const styles = new Map();
   const texts = new Map();
@@ -249,7 +267,7 @@ function maxRectDiff(mapA, mapB) {
   return { maxErr, missingId: null };
 }
 
-test('12 layout scenarios match locked baseline wasm within <= 0.05px per box, plus negative control', async (t) => {
+test('12 layout scenarios match locked baseline wasm (with documented M1505 expected rects) within <= 0.05px per box, plus negative control', async (t) => {
   const baselineRoot = findBaselineRoot();
   if (!baselineRoot) {
     t.skip('external read-only baseline wasm not found (set AUDIT_TYPORA_ROOT)');
@@ -295,8 +313,34 @@ test('12 layout scenarios match locked baseline wasm within <= 0.05px per box, p
       ]);
     }
 
-    const { maxErr, missingId } = maxRectDiff(baselineMap, auditMap);
+    const expectedOverrides = M1505_EXPECTED_RECTS[scenario.name] || null;
+    let maxErr = 0;
+    let missingId = null;
+    let overridesChecked = 0;
+    for (const [id, baseRect] of baselineMap) {
+      const auditRect = auditMap.get(id);
+      if (!auditRect) { missingId = id; break; }
+      const expectedRect = expectedOverrides && expectedOverrides[id] ? expectedOverrides[id] : baseRect;
+      if (expectedOverrides && expectedOverrides[id]) overridesChecked += 1;
+      for (let j = 0; j < 4; j += 1) {
+        maxErr = Math.max(maxErr, Math.abs(auditRect[j] - expectedRect[j]));
+      }
+    }
     assert.equal(missingId, null, `${scenario.name}: missing node ${missingId}`);
+    if (expectedOverrides) {
+      const expectedIds = Object.keys(expectedOverrides).map(Number);
+      assert.equal(overridesChecked, expectedIds.length, `${scenario.name}: M1505 expected rects must all be evaluated`);
+      for (const id of expectedIds) {
+        assert.ok(auditMap.has(id), `${scenario.name}: missing override node ${id}`);
+        const baseRect = baselineMap.get(id);
+        const frozen = expectedOverrides[id];
+        const baselineDiff = Math.max(...frozen.map((value, j) => Math.abs(value - baseRect[j])));
+        assert.ok(
+          baselineDiff > 0.05,
+          `${scenario.name}: node ${id} M1505 expectation must intentionally differ from pre-M1505 baseline (diff ${baselineDiff}px)`,
+        );
+      }
+    }
     scenarioMaxErrors.push({ name: scenario.name, boxCount: res.boxCount, maxErrorPx: maxErr });
     overallMax = Math.max(overallMax, maxErr);
     assert.ok(maxErr <= 0.05, `${scenario.name}: max error ${maxErr}px exceeds 0.05px`);

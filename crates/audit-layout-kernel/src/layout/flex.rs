@@ -465,15 +465,22 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             node: Option<usize>,
             grow: f32,
             shrink: f32,
+            /// Working main size (hypothetical main size before §9.7 resolution; final after).
             main: f32,
-            /// CSS Flexbox §4.5 自动最小主轴尺寸（内容盒；overflow 非 visible 时为 0）。
+            /// M1503: unclamped flex base size (content box).
+            flex_base: f32,
+            /// M1503: effective min/max main size (content box; explicit or automatic min).
+            min_main: f32,
+            max_main: f32,
+            /// M1503: preferred main size (width/height) as content box for automatic minimum cap.
+            preferred_content: Option<f32>,
+            /// CSS Flexbox §4.5 自动最小主轴尺寸（内容盒；主/交叉 overflow 滚动容器时为 0）。
             auto_min: f32,
             /// 主轴来自 auto（进分配前未定，由量内容得到）。
             auto_main: bool,
             /// WasmBody4：构造时按主轴解析的 min/max/size，避免 clamps 循环重复查样式。
             min_css: Option<f32>,
             max_css: Option<f32>,
-            max_grow: Option<f32>,
             size_css: Option<f32>,
             main_lead: f32,
             main_trail: f32,
@@ -672,11 +679,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         grow: 0.0,
                         shrink: 1.0,
                         main,
+                        flex_base: finite_nonneg(main),
+                        min_main: 0.0,
+                        max_main: f32::INFINITY,
+                        preferred_content: None,
                         auto_min,
                         auto_main: false,
                         min_css: None,
                         max_css: None,
-                        max_grow: None,
                         size_css: None,
                         main_lead: 0.0,
                         main_trail: 0.0,
@@ -794,76 +804,41 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let cross_css = cross_css.and_then(|value| if value.is_finite() { Some(finite_nonneg(value)) } else { None });
             let main_basis = if row_axis { cw } else { ch };
             let (min_axis_key, max_axis_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
-            let (min_css_early, max_css_early, max_grow_early) = if crate::layout::WASM_BODY4_FAST {
-                let shrink_main = |value: Option<f32>| value.map(|px| if border_box { finite_nonneg(px - chrome_main) } else { finite_nonneg(px) });
-                let min_val = shrink_main(if crate::layout::WASM_BODY6_FAST {
-                    if row_axis { kid_style.min_width_len(main_basis, kid_font) } else { kid_style.min_height_len(main_basis, kid_font) }
-                } else {
-                    kid_style.length_key(min_axis_key, main_basis, kid_font)
-                });
-                let max_val = shrink_main(if crate::layout::WASM_BODY6_FAST {
-                    if row_axis { kid_style.max_width_len(main_basis, kid_font) } else { kid_style.max_height_len(main_basis, kid_font) }
-                } else {
-                    kid_style.length_key(max_axis_key, main_basis, kid_font)
-                });
-                let max_grow = max_val.map(|px| finite_nonneg(px));
-                (min_val, max_val, max_grow)
+            let shrink_main = |value: Option<f32>| value.map(|px| if border_box { finite_nonneg(px - chrome_main) } else { finite_nonneg(px) });
+            let min_css_early = shrink_main(if crate::layout::WASM_BODY6_FAST {
+                if row_axis { kid_style.min_width_len(main_basis, kid_font) } else { kid_style.min_height_len(main_basis, kid_font) }
             } else {
-                (None, None, None)
-            };
+                kid_style.length_key(min_axis_key, main_basis, kid_font)
+            });
+            let max_css_early = shrink_main(if crate::layout::WASM_BODY6_FAST {
+                if row_axis { kid_style.max_width_len(main_basis, kid_font) } else { kid_style.max_height_len(main_basis, kid_font) }
+            } else {
+                kid_style.length_key(max_axis_key, main_basis, kid_font)
+            });
+            let preferred_content = size_css.map(|px| if border_box { finite_nonneg(px - chrome_main) } else { finite_nonneg(px) });
             let mut main = basis.or(size_css).unwrap_or(-1.0);
             let auto_main = main < 0.0 || !main.is_finite();
             if main.is_finite() && main >= 0.0 {
                 if border_box {
                     main = finite_nonneg(main - chrome_main);
                 }
+                main = finite_nonneg(main);
             } else {
                 main = -1.0;
-            }
-            // CSS Flexbox §4.5 自动最小主轴尺寸：
-            // - 主轴 overflow 非 visible（hidden/clip/auto/scroll）→ 0，可被压到 min-content 以下（PAT-156 ①②③）；
-            // - overflow visible 且有确定主轴尺寸 → min(specified size, content min-content)，
-            //   360 溢出的子块把 min-content 顶到 360、再被 width:320 夹回 320，于是拒收缩。
-            let mut auto_min = 0.0f32;
-            if row_axis {
-                let overflow_visible = kid_style.overflow_visible_axis(true);
-                let explicit_min = if crate::layout::WASM_BODY4_FAST {
-                    min_css_early.is_some()
-                } else {
-                    crate::layout::WASM_BODY3_FAST && kid_style.length_key("minWidth", cw, kid_font).is_some()
-                };
-                if overflow_visible && !explicit_min {
-                    let mut content_min = self.min_content_width(kid, cw, kid_font);
-                    if crate::layout::WASM_BODY4_FAST {
-                        if let Some(max_content) = max_grow_early {
-                            content_min = content_min.min(max_content);
-                        }
-                    } else {
-                        let max_width = if crate::layout::WASM_BODY2_FAST { kid_style.length_key("maxWidth", cw, kid_font) } else { self.length_key(kid, "maxWidth", cw, kid_font) };
-                        if let Some(max_css) = max_width {
-                            let max_content = if border_box { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
-                            content_min = content_min.min(max_content);
-                        }
-                    }
-                    auto_min = match size_css {
-                        Some(spec_css) => {
-                            let spec_content = if border_box { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
-                            spec_content.min(content_min).max(0.0)
-                        }
-                        None => content_min.max(0.0),
-                    };
-                }
             }
             items.push(Item {
                 node: Some(kid),
                 grow,
                 shrink,
                 main,
-                auto_min,
+                flex_base: 0.0,
+                min_main: 0.0,
+                max_main: f32::INFINITY,
+                preferred_content,
+                auto_min: 0.0,
                 auto_main,
                 min_css: min_css_early,
                 max_css: max_css_early,
-                max_grow: max_grow_early,
                 size_css,
                 main_lead: finite_or_zero(if row_axis { kid_margin.left } else { kid_margin.top }),
                 main_trail: finite_or_zero(if row_axis { kid_margin.right } else { kid_margin.bottom }),
@@ -896,127 +871,82 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let max_content = finite_nonneg(self.intrinsic_width(kid, main_extent.max(0.0), font_size));
                 items[slot].main = if main_extent > 0.0 { max_content.min(main_extent) } else { max_content };
             } else {
-                // 主轴是高度：按内容量一遍（含子盒堆叠与换行）。
-                let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, None, &[]);
-                items[slot].main = finite_nonneg(laid.content[3]);
-            }
-        }
-
-        // 列向 flex 自动最小主轴尺寸（CSS Flexbox §4.5 content size suggestion）：
-        // 主轴是高度，内容建议 = 给定交叉宽下按 auto 高量出的内容高；主轴 overflow 非 visible → 0。
-        // 显式 height 按 min(specified size suggestion, content size suggestion)，再按 max-height 夹取。
-        if !row_axis {
-            for slot in 0..items.len() {
-                let kid = match items[slot].node { Some(value) => value, None => continue };
-                if crate::layout::WASM_BODY4_FAST && items[slot].min_css.is_some() {
-                    items[slot].auto_min = 0.0;
-                    continue;
-                }
+                // M1503: column flex base size measures at the cross width target
+                // (stretch width, explicit width, or fit-content), not the full
+                // container width, so wrapped content yields the right auto height.
                 let kid_style = self.style_of(kid);
                 let kid_font = if crate::layout::WASM_BODY2_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
-                if !crate::layout::WASM_BODY4_FAST && crate::layout::WASM_BODY3_FAST && kid_style.length_key("minHeight", ch, kid_font).is_some() {
-                    items[slot].auto_min = 0.0;
-                    continue;
-                }
-                let overflow_visible = kid_style.overflow_visible_axis(false);
-                if !overflow_visible {
-                    items[slot].auto_min = 0.0;
-                    continue;
-                }
-                let chrome_main = if crate::layout::WASM_BODY3_FAST {
-                    items[slot].chrome_main
-                } else {
-                    let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
-                    let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
-                    kid_padding.vertical() + kid_border.vertical()
-                };
-                let border_box = kid_style.is_border_box();
-                let height_basis = if ch > 0.0 { ch } else { 0.0 };
-                let height_css = if crate::layout::WASM_BODY4_FAST {
-                    items[slot].size_css
-                } else if crate::layout::WASM_BODY2_FAST {
-                    kid_style.length_key("height", height_basis, kid_font)
-                } else {
-                    self.length_key(kid, "height", height_basis, kid_font)
-                };
                 let cross_css = items[slot].cross_css;
                 let cross_auto = items[slot].margin_auto_cross_lead || items[slot].margin_auto_cross_trail;
                 let stretch_width = flex_align_is_stretch(&items[slot].align, items[slot].align_kind) && cross_css.is_none() && !cross_auto;
                 let mut forced_width = cross_css;
                 if !stretch_width && forced_width.is_none() {
-                    let fit = self.intrinsic_width(kid, cw, kid_font);
+                    let fit = finite_nonneg(self.intrinsic_width(kid, cw, kid_font));
                     let avail = (cw - items[slot].cross_lead - items[slot].cross_trail - items[slot].chrome_cross).max(0.0);
                     forced_width = Some(fit.min(avail).max(0.0));
                 }
-                let mut content_min = if items[slot].auto_main && stretch_width && forced_width.is_none() {
-                    // auto 高已在 fill 宽下量过，直接复用，避免重复探测。
-                    items[slot].main.max(0.0)
-                } else {
-                    self.min_content_height(kid, cw, ch, kid_font, forced_width)
-                };
-                let max_height = if crate::layout::WASM_BODY2_FAST { kid_style.length_key("maxHeight", height_basis, kid_font) } else { self.length_key(kid, "maxHeight", height_basis, kid_font) };
-                if let Some(max_css) = max_height {
-                    let max_content = if border_box { (max_css - chrome_main).max(0.0) } else { max_css.max(0.0) };
-                    content_min = content_min.min(max_content);
-                }
-                items[slot].auto_min = match height_css {
-                    Some(spec_css) => {
-                        let spec_content = if border_box { (spec_css - chrome_main).max(0.0) } else { spec_css.max(0.0) };
-                        spec_content.min(content_min).max(0.0)
-                    }
-                    None => content_min.max(0.0),
-                };
+                let laid = self.layout_box_measure(kid, 0.0, 0.0, cw, ch, font_size, base, forced_width.map(|width| (width, None)), &[]);
+                items[slot].main = finite_nonneg(laid.content[3]);
             }
         }
+        for slot in 0..items.len() {
+            items[slot].flex_base = finite_nonneg(items[slot].main);
+        }
 
-        // min/max 主轴尺寸：分配剩余空间之前先夹一遍，否则 free space 与 justify-content
-        // 的起点都按「未夹」的尺寸算，落位时盒子被 min-width 撑开就会挤掉后面的兄弟
-        // （button-center 的第二个按钮因此左移 13px）。
-        // 例外：grow>0 的项按 CSS Flexbox §9.7 以 flex base size 计自由空间，min 违例在
-        // 分配后处理（post-clamp）；否则 flex-basis:0% 的按钮会先用 auto_min 当基宽，free
-        // space 被低估（boxhead 390 的 #start-btn 宽 221 vs 原版 190）。
+        // M1503 (CSS Flexbox §4.5): automatic minimum main size. Applies only when
+        // the main-axis min-size property is auto (initial/unset); authored lengths
+        // (including min-width: 0) keep their exact floor. Only a main-axis scroll
+        // container (overflow hidden/scroll/auto, or CSS Overflow 3 §3.1 cross-axis
+        // pairing) zeroes the automatic minimum; overflow: clip is non-scrollable.
+        // Content size suggestion = min-content main size clamped by a definite max
+        // main size and capped by the specified size suggestion (preferred main size,
+        // NOT flex-basis). Column block-axis suggestion measures at the cross width
+        // with the item's own height/min/max suppressed.
         for slot in 0..items.len() {
             let kid = match items[slot].node { Some(value) => value, None => continue };
-            if crate::layout::WASM_BODY4_FAST {
-                if items[slot].grow > 0.0 {
-                    items[slot].main = finite_nonneg(clamp_to(finite_or_zero(items[slot].main), None, items[slot].max_grow.and_then(|px| if px.is_finite() { Some(finite_nonneg(px)) } else { None })));
-                } else {
-                    let min = Some(finite_nonneg(items[slot].min_css.unwrap_or(items[slot].auto_min)));
-                    items[slot].main = finite_nonneg(clamp_to(finite_or_zero(items[slot].main), min, items[slot].max_css.and_then(|px| if px.is_finite() { Some(finite_nonneg(px)) } else { None })));
-                }
+            if items[slot].min_css.is_some() {
+                items[slot].auto_min = 0.0;
                 continue;
             }
             let kid_style = self.style_of(kid);
             let kid_font = if crate::layout::WASM_BODY2_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
-            let chrome_main = if crate::layout::WASM_BODY3_FAST {
-                items[slot].chrome_main
-            } else {
-                let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
-                let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
-                if row_axis {
-                    kid_padding.horizontal() + kid_border.horizontal()
-                } else {
-                    kid_padding.vertical() + kid_border.vertical()
-                }
-            };
-            let basis = if row_axis { cw } else { ch };
-            if items[slot].grow > 0.0 {
-                let border_box = kid_style.is_border_box();
-                let (_, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
-                let max_raw = if crate::layout::WASM_BODY2_FAST { kid_style.length_key(max_key, basis, kid_font) } else { self.length_key(kid, max_key, basis, kid_font) };
-                let max = max_raw
-                    .and_then(|px| if px.is_finite() { Some(if border_box { finite_nonneg(px - chrome_main) } else { finite_nonneg(px) }) } else { None });
-                items[slot].main = finite_nonneg(clamp_to(finite_or_zero(items[slot].main), None, max));
-            } else if crate::layout::WASM_BODY3_FAST {
-                let border_box = kid_style.is_border_box();
-                let (min_key, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
-                let shrink = |value: Option<f32>| value.map(|px| if border_box { finite_nonneg(px - chrome_main) } else { finite_nonneg(px) });
-                let min = Some(shrink(kid_style.length_key(min_key, basis, kid_font)).unwrap_or(finite_nonneg(items[slot].auto_min)));
-                let max = shrink(kid_style.length_key(max_key, basis, kid_font));
-                items[slot].main = finite_nonneg(clamp_to(finite_or_zero(items[slot].main), min, max));
-            } else {
-                items[slot].main = clamp_main_size(self, kid, row_axis, chrome_main, basis, kid_font, items[slot].main, items[slot].auto_min);
+            if kid_style.flex_main_axis_clips_overflow(row_axis) {
+                items[slot].auto_min = 0.0;
+                continue;
             }
+            let mut content_min = if row_axis {
+                finite_nonneg(self.min_content_width(kid, cw, kid_font))
+            } else if items[slot].auto_main {
+                finite_nonneg(items[slot].flex_base)
+            } else {
+                let mut forced_width = items[slot].cross_css;
+                let cross_auto = items[slot].margin_auto_cross_lead || items[slot].margin_auto_cross_trail;
+                let stretch_width = flex_align_is_stretch(&items[slot].align, items[slot].align_kind) && forced_width.is_none() && !cross_auto;
+                if !stretch_width && forced_width.is_none() {
+                    let fit = finite_nonneg(self.intrinsic_width(kid, cw, kid_font));
+                    let avail = (cw - items[slot].cross_lead - items[slot].cross_trail - items[slot].chrome_cross).max(0.0);
+                    forced_width = Some(fit.min(avail).max(0.0));
+                }
+                let laid_min = self.layout_box_flex_content_min_height(kid, cw, ch, kid_font, forced_width);
+                finite_nonneg(laid_min.content[3])
+            };
+            if let Some(max_css) = items[slot].max_css {
+                content_min = content_min.min(max_css.max(0.0));
+            }
+            if let Some(preferred) = items[slot].preferred_content {
+                content_min = content_min.min(preferred.max(0.0));
+            }
+            items[slot].auto_min = content_min.max(0.0);
+        }
+
+        // M1503 (CSS Flexbox §9.7): hypothetical main size = flex base clamped by
+        // min/max, used for line breaking and for choosing grow vs shrink.
+        for slot in 0..items.len() {
+            let min_main = items[slot].min_css.unwrap_or(items[slot].auto_min).max(0.0);
+            let max_main = items[slot].max_css.map(|value| finite_nonneg(value)).unwrap_or(f32::INFINITY);
+            items[slot].min_main = finite_nonneg(min_main);
+            items[slot].max_main = if max_main.is_finite() { max_main.max(0.0) } else { f32::INFINITY };
+            items[slot].main = finite_nonneg(clamp_to(finite_or_zero(items[slot].flex_base), Some(items[slot].min_main), Some(items[slot].max_main)));
         }
 
         // 分行。
@@ -1047,139 +977,136 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             lines.push(current);
         }
 
-        // 每行分配剩余主轴向空间。
-        let mut shrink_frozen: Vec<bool> = Vec::new();
-        let mut shrink_violations: Vec<(usize, f32)> = Vec::new();
-        for line in &lines {
-            let mut total = 0.0f32;
-            for slot in line {
-                total += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
+        // M1503 (CSS Flexbox §9.7 Resolving Flexible Lengths): choose grow vs shrink
+        // from the sum of hypothetical main sizes, then distribute free space
+        // starting from unclamped flex base sizes, freeze min/max violators and
+        // redistribute until every item is frozen. An unfrozen factor sum below
+        // one caps the distributed share by scaling the initial free space.
+        let flex_eps = 0.01f32;
+        let violate_eps = 1e-4f32;
+        let resolve_flex_main = |items: &mut [Item], line: &[usize], avail: f32, growing: bool| {
+            let n = line.len();
+            if n == 0 { return; }
+            let mut frozen: Vec<bool> = vec![false; n];
+            let mut main_sizes: Vec<f32> = vec![0.0; n];
+            let mut violations: Vec<i8> = vec![0; n];
+            let factor_of = |item: &Item| -> f32 {
+                let raw = if growing { item.grow } else { item.shrink };
+                if raw.is_finite() && raw > 0.0 { raw } else { 0.0 }
+            };
+            let base_of = |item: &Item| -> f32 { finite_nonneg(item.flex_base) };
+            let clamp_item = |item: &Item, target: f32| -> f32 {
+                let mut out = finite_or_zero(target);
+                if out > item.max_main { out = item.max_main; }
+                if out < item.min_main { out = item.min_main; }
+                finite_nonneg(out)
+            };
+            for i in 0..n {
+                let item = &items[line[i]];
+                let fb = base_of(item);
+                let hypot = clamp_item(item, fb);
+                main_sizes[i] = hypot;
+                if !(factor_of(item) > 0.0) || (if growing { fb > hypot } else { fb < hypot }) {
+                    frozen[i] = true;
+                }
             }
-            if line.len() > 1 { total += gap_main * (line.len() as f32 - 1.0); }
-            // 主轴尺寸未定（容器 auto 高/宽、main_extent=0）时没有剩余空间可分：
-            // 拿无穷大当 limit 会把 flex:1 子项撑成 Inf 并污染出 NaN（弹窗 sheet 塌陷实测）。
-            // M1223：total 含非有限项时 free 归零（grow/shrink 分母另行有限正值守卫）；
-            // grow 分摊结果钳有限非负，负 grow 已在构造处钳零。
-            let free = if main_definite && total.is_finite() { limit - total } else { 0.0 };
-            let grow_sum: f32 = line.iter().map(|slot| finite_nonneg(items[*slot].grow)).sum();
-            if free > 0.01 && grow_sum > 0.0 && grow_sum.is_finite() {
-                let free = finite_nonneg(free);
-                for slot in line {
-                    let share = finite_nonneg(items[*slot].grow) / grow_sum;
-                    items[*slot].main = finite_nonneg(finite_or_zero(items[*slot].main) + free * share);
-                }
-            } else if free < -0.01 {
-                // CSS Flexbox §9.7：先按 flex-shrink×主轴尺寸分摊负空间；撞到 min（含自动
-                // 最小尺寸）的项冻结在该 min，剩余负空间在其它可收缩项间重新分配（PAT-156）。
-                let mut frozen = if crate::layout::WASM_BODY2_FAST {
-                    shrink_frozen.clear();
-                    shrink_frozen.resize(items.len(), false);
-                    std::mem::take(&mut shrink_frozen)
+            let mut initial_free = avail;
+            for i in 0..n {
+                if frozen[i] {
+                    initial_free -= main_sizes[i];
                 } else {
-                    vec![false; items.len()]
-                };
-                for slot in line {
-                    if !items[*slot].shrink.is_finite() || items[*slot].shrink <= 0.0 { frozen[*slot] = true; }
+                    initial_free -= base_of(&items[line[i]]);
                 }
-                loop {
-                    let mut total_now = 0.0f32;
-                    for slot in line {
-                        total_now += items[*slot].main + items[*slot].main_lead + items[*slot].main_trail + items[*slot].chrome_main;
-                    }
-                    if line.len() > 1 { total_now += gap_main * (line.len() as f32 - 1.0); }
-                    let free_now = if main_definite && total_now.is_finite() { limit - total_now } else { 0.0 };
-                    if free_now >= -0.01 { break; }
-                    let mut shrink_sum = 0.0f32;
-                    for slot in line {
-                        if !frozen[*slot] { shrink_sum += finite_nonneg(items[*slot].shrink) * finite_nonneg(items[*slot].main); }
-                    }
-                    if shrink_sum <= 0.0 || !shrink_sum.is_finite() { break; }
-                    let mut violations: Vec<(usize, f32)> = if crate::layout::WASM_BODY2_FAST {
-                        shrink_violations.clear();
-                        std::mem::take(&mut shrink_violations)
+            }
+            let max_iter = n + 2;
+            for _ in 0..max_iter {
+                let mut unfrozen_count = 0usize;
+                let mut frozen_sum = 0.0f32;
+                let mut unfrozen_base = 0.0f32;
+                let mut factor_sum = 0.0f32;
+                let mut scaled_shrink_sum = 0.0f32;
+                for i in 0..n {
+                    let item = &items[line[i]];
+                    if frozen[i] {
+                        frozen_sum += main_sizes[i];
                     } else {
-                        Vec::new()
-                    };
-                    for slot in line {
-                        if frozen[*slot] { continue; }
-                        let weight = items[*slot].shrink * items[*slot].main;
-                        let tentative = items[*slot].main - (-free_now) * weight / shrink_sum;
-                        let min_main = match items[*slot].node {
-                            Some(kid) => {
-                                if crate::layout::WASM_BODY4_FAST {
-                                    items[*slot].min_css.unwrap_or(items[*slot].auto_min)
-                                } else {
-                                    let basis = if row_axis { cw } else { ch };
-                                    if crate::layout::WASM_BODY3_FAST {
-                                        let kid_style = self.style_of(kid);
-                                        let kid_font = self.font_size_for(kid_style, font_size);
-                                        flex_min_main_with_style(kid_style, row_axis, items[*slot].chrome_main, basis, kid_font, items[*slot].auto_min)
-                                    } else {
-                                        let kid_font = self.font_size_of(kid, font_size);
-                                        flex_min_main(self, kid, row_axis, items[*slot].chrome_main, basis, kid_font, items[*slot].auto_min)
-                                    }
-                                }
-                            }
-                            // 匿名文本 item 没有 CSS min-*：自动最小值就是文本 min-content 宽/内容高。
-                            None => items[*slot].auto_min,
-                        };
-                        let min_main = finite_nonneg(min_main);
-                        if tentative < min_main - 0.001 {
-                            violations.push((*slot, min_main));
-                        }
+                        unfrozen_count += 1;
+                        let fb = base_of(item);
+                        unfrozen_base += fb;
+                        let factor = factor_of(item);
+                        factor_sum += factor;
+                        if !growing { scaled_shrink_sum += factor * fb; }
                     }
-                    if !violations.is_empty() {
-                        for index in 0..violations.len() {
-                            let (slot, min_main) = violations[index];
-                            items[slot].main = finite_nonneg(min_main);
-                            frozen[slot] = true;
-                        }
-                        if crate::layout::WASM_BODY2_FAST { shrink_violations = violations; }
-                        continue;
+                }
+                if unfrozen_count == 0 { break; }
+                let mut rem_free = avail - frozen_sum - unfrozen_base;
+                if factor_sum < 1.0 && factor_sum.is_finite() {
+                    let capped_free = initial_free * factor_sum;
+                    if capped_free.abs() < rem_free.abs() { rem_free = capped_free; }
+                }
+                for i in 0..n {
+                    if frozen[i] { continue; }
+                    let item = &items[line[i]];
+                    let fb = base_of(item);
+                    if rem_free == 0.0 || !(factor_sum > 0.0) || !factor_sum.is_finite() {
+                        main_sizes[i] = fb;
+                    } else if growing {
+                        let factor = factor_of(item);
+                        main_sizes[i] = finite_or_zero(fb + (rem_free * factor) / factor_sum);
+                    } else if scaled_shrink_sum > 0.0 && scaled_shrink_sum.is_finite() {
+                        let factor = factor_of(item);
+                        main_sizes[i] = finite_or_zero(fb - (rem_free.abs() * factor * fb) / scaled_shrink_sum);
+                    } else {
+                        main_sizes[i] = fb;
                     }
-                    if crate::layout::WASM_BODY2_FAST { shrink_violations = violations; }
-                    for slot in line {
-                        if frozen[*slot] { continue; }
-                        let weight = finite_nonneg(items[*slot].shrink) * finite_nonneg(items[*slot].main);
-                        items[*slot].main = finite_nonneg(finite_or_zero(items[*slot].main) - (-free_now) * weight / shrink_sum);
+                }
+                let mut total_violation = 0.0f32;
+                for i in 0..n {
+                    let item = &items[line[i]];
+                    let target = main_sizes[i];
+                    let clamped = clamp_item(item, target);
+                    main_sizes[i] = clamped;
+                    let diff = clamped - target;
+                    if diff > 0.0 {
+                        violations[i] = 1;
+                        total_violation += diff;
+                    } else if diff < 0.0 {
+                        violations[i] = -1;
+                        total_violation += diff;
+                    } else {
+                        violations[i] = 0;
                     }
+                }
+                if total_violation.abs() <= violate_eps {
+                    for i in 0..n { frozen[i] = true; }
                     break;
                 }
-                if crate::layout::WASM_BODY2_FAST { shrink_frozen = frozen; }
-            }
-        }
-
-        // 分配完再夹一次：min/max 是硬约束，grow 出来的尺寸也不能越过 max-width。
-        for slot in 0..items.len() {
-            let kid = match items[slot].node { Some(value) => value, None => continue };
-            if crate::layout::WASM_BODY4_FAST {
-                let min = Some(finite_nonneg(items[slot].min_css.unwrap_or(items[slot].auto_min)));
-                items[slot].main = finite_nonneg(clamp_to(finite_or_zero(items[slot].main), min, items[slot].max_css.and_then(|px| if px.is_finite() { Some(finite_nonneg(px)) } else { None })));
-                continue;
-            }
-            let kid_style = self.style_of(kid);
-            let kid_font = if crate::layout::WASM_BODY2_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
-            let chrome_main = if crate::layout::WASM_BODY3_FAST {
-                items[slot].chrome_main
-            } else {
-                let kid_padding = self.padding_edges(kid, &kid_style, cw, kid_font);
-                let kid_border = self.border_edges(kid, &kid_style, cw, kid_font);
-                if row_axis {
-                    kid_padding.horizontal() + kid_border.horizontal()
+                if total_violation > 0.0 {
+                    for i in 0..n { if !frozen[i] && violations[i] > 0 { frozen[i] = true; } }
                 } else {
-                    kid_padding.vertical() + kid_border.vertical()
+                    for i in 0..n { if !frozen[i] && violations[i] < 0 { frozen[i] = true; } }
                 }
-            };
-            let basis = if row_axis { cw } else { ch };
-            if crate::layout::WASM_BODY3_FAST {
-                let border_box = kid_style.is_border_box();
-                let (min_key, max_key) = if row_axis { ("minWidth", "maxWidth") } else { ("minHeight", "maxHeight") };
-                let shrink = |value: Option<f32>| value.map(|px| if border_box { finite_nonneg(px - chrome_main) } else { finite_nonneg(px) });
-                let min = Some(shrink(kid_style.length_key(min_key, basis, kid_font)).unwrap_or(finite_nonneg(items[slot].auto_min)));
-                let max = shrink(kid_style.length_key(max_key, basis, kid_font));
-                items[slot].main = finite_nonneg(clamp_to(finite_or_zero(items[slot].main), min, max));
-            } else {
-                items[slot].main = clamp_main_size(self, kid, row_axis, chrome_main, basis, kid_font, items[slot].main, items[slot].auto_min);
+            }
+            for i in 0..n {
+                let value = clamp_item(&items[line[i]], main_sizes[i]);
+                items[line[i]].main = finite_nonneg(value);
+            }
+        };
+        for line in &lines {
+            let mut fixed = finite_nonneg(gap_main) * line.len().saturating_sub(1) as f32;
+            let mut sum_base = 0.0f32;
+            for slot in line {
+                let item = &items[*slot];
+                fixed += finite_or_zero(item.main_lead) + finite_or_zero(item.main_trail) + finite_nonneg(item.chrome_main);
+                sum_base += finite_nonneg(item.main);
+            }
+            if !main_definite || !fixed.is_finite() || !sum_base.is_finite() || !limit.is_finite() { continue; }
+            let avail = limit - fixed;
+            let free = avail - sum_base;
+            if free > flex_eps {
+                resolve_flex_main(&mut items, line, avail, true);
+            } else if free < -flex_eps {
+                resolve_flex_main(&mut items, line, avail, false);
             }
         }
 

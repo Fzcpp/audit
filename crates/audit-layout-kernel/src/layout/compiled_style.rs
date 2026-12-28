@@ -1542,6 +1542,33 @@ fn overflow_axis_visible_raw(primary: &str, fallback: &str) -> bool {
     first_token_is_visible(chosen)
 }
 
+#[inline]
+fn overflow_effective_token<'a>(primary: &'a str, shorthand: &'a str, y_axis: bool) -> &'a str {
+    let primary = style::trim_ws(primary);
+    if !primary.is_empty() {
+        return primary.split_whitespace().next().unwrap_or("visible");
+    }
+    let shorthand = style::trim_ws(shorthand);
+    if shorthand.is_empty() {
+        return "visible";
+    }
+    let mut tokens = shorthand.split_whitespace();
+    let first = tokens.next().unwrap_or("visible");
+    if y_axis { tokens.next().unwrap_or(first) } else { first }
+}
+
+#[inline]
+fn overflow_token_visible(token: &str) -> bool {
+    token.is_empty() || token.eq_ignore_ascii_case("visible")
+}
+
+#[inline]
+fn overflow_token_is_scroll(token: &str) -> bool {
+    token.eq_ignore_ascii_case("hidden")
+        || token.eq_ignore_ascii_case("scroll")
+        || token.eq_ignore_ascii_case("auto")
+}
+
 #[inline(never)]
 fn display_layout_flags(display: &str) -> u32 {
     let mut flags = 0u32;
@@ -2158,6 +2185,36 @@ impl CompiledStyle {
         } else {
             overflow_axis_visible_raw(self.extra_raw("overflowY"), self.get(Field::Overflow))
         }
+    }
+
+    /// M1503: resolved `overflow-x` / `overflow-y` token, honoring two-value
+    /// `overflow` shorthand (first = x, second = y) and the explicit axis keys.
+    pub(super) fn overflow_axis_token(&self, x_axis: bool) -> &str {
+        let primary = if x_axis { self.get(Field::OverflowX) } else { self.extra_raw("overflowY") };
+        overflow_effective_token(primary, self.get(Field::Overflow), !x_axis)
+    }
+
+    /// M1503 (CSS Overflow 3 §3.1 + Flexbox §4.5): true when the item's main
+    /// axis makes it a scroll container. Only hidden/scroll/auto are scroll
+    /// containers; `clip` is non-scrollable like visible. When the cross axis
+    /// is a scroll container and the main axis is visible/clip, the computed
+    /// main value pairs to auto/hidden, so a scroll-container cross axis also
+    /// counts.
+    pub(super) fn flex_main_axis_clips_overflow(&self, row_axis: bool) -> bool {
+        let (main, cross) = if row_axis {
+            (self.overflow_axis_token(true), self.overflow_axis_token(false))
+        } else {
+            (self.overflow_axis_token(false), self.overflow_axis_token(true))
+        };
+        overflow_token_is_scroll(main) || overflow_token_is_scroll(cross)
+    }
+
+    /// M1505: true when either axis clips (hidden/scroll/auto/clip): atomic
+    /// inline boxes then use the bottom margin edge as their baseline and an
+    /// empty block does not collapse through.
+    pub(super) fn clips_overflow(&self) -> bool {
+        !overflow_token_visible(self.overflow_axis_token(true))
+            || !overflow_token_visible(self.overflow_axis_token(false))
     }
     pub(super) fn is_display_inline_exact(&self) -> bool {
         if crate::layout::WASM_BODY2_FAST { (self.layout_flags & LF_DISPLAY_INLINE_EXACT) != 0 } else { self.display() == "inline" }
