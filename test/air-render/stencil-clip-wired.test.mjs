@@ -4,6 +4,11 @@
 // draw (STENCIL_TEST + EQUAL(activeMask) + stencilMask(0)), pop clears the bit
 // afterwards, and a clip-slot change splits the batch into separate runs.
 // The polygon table stays dynamic: 65+ points draw, >4096 throws fail-fast.
+// Nonzero polygons go through the ear-clipping path (self-intersecting nonzero
+// fails closed); evenodd polygons use exact fan parity. Empty clip regions
+// (zero-radius circle/ellipse, zero-area inset, degenerate polygon) skip mask
+// geometry and draw content with stencil func NEVER so nothing paints while
+// instance stats still account for the run.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -185,6 +190,130 @@ test('Phase D stencil clip: 65-point polygon clips through the stencil path and 
       (err) => err && err.code === 'CLIP_POLYGON_POINTS_EXCEEDED',
       'over 4096 polygon points fails fast',
     );
+  } finally {
+    renderer.dispose();
+  }
+});
+
+test('Phase D stencil clip: empty clip regions draw content with NEVER and keep stats', () => {
+  const gl = createMockGL2();
+  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  try {
+    const plan = buildSingleBatchPlan([
+      boxSpec({ resolvedClipPath: { type: 'circle', center: { x: 100, y: 100 }, radius: 0 } }),
+      boxSpec({ resolvedClipPath: { type: 'inset', rect: { x: 20, y: 20, width: 0, height: 60 }, round: null } }),
+      boxSpec({
+        resolvedClipPath: {
+          type: 'polygon',
+          fillRule: 'nonzero',
+          points: [{ x: 10, y: 10 }, { x: 60, y: 60 }, { x: 110, y: 110 }],
+        },
+      }),
+    ]);
+    const events = instrumentStencilDraws(gl);
+    renderer.beginFrame({ clear: false });
+    const stats = renderer.drawPlan(plan);
+    renderer.endFrame();
+
+    const content = events.filter((e) => e.kind === 'content');
+    const masks = events.filter((e) => e.kind === 'mask');
+    assert.equal(masks.length, 0, 'empty regions never draw stencil mask geometry');
+    assert.equal(content.length, 3, 'each empty clip slot splits into its own content run');
+    for (const [idx, ev] of content.entries()) {
+      assert.equal(ev.instanceCount, 1, `run ${idx} accounts for its packed instance`);
+      assert.equal(ev.stencilTest, true, 'empty clip content enables STENCIL_TEST for the NEVER test');
+      assert.equal(ev.stencilFunc.func, 0x0200, 'empty clip content uses stencil func NEVER');
+      assert.equal(ev.stencilMask, 0, 'empty clip content never mutates stencil');
+      assert.equal(ev.colorMask.every(Boolean), true, 'empty clip content keeps color writes');
+    }
+    assert.equal(stats.clippedInstances, 3, 'clipped instance counter includes empty-clip runs');
+    assert.equal(stats.instanceCount, 3, 'packed empty-clip instances are still accounted for');
+
+    assert.equal(gl.state.stencilMask, 0xff);
+    assert.equal(gl.state.stencilFunc.func, gl.ALWAYS);
+    assert.equal(gl.state.enabledCaps.has(gl.STENCIL_TEST), false);
+    assert.equal(gl.state.colorMask.every(Boolean), true);
+  } finally {
+    renderer.dispose();
+  }
+});
+
+test('Phase D stencil clip: concave nonzero polygon ear-clips through the stack', () => {
+  const gl = createMockGL2();
+  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  try {
+    const lShape = [
+      { x: 50, y: 50 }, { x: 150, y: 50 }, { x: 150, y: 100 },
+      { x: 100, y: 100 }, { x: 100, y: 150 }, { x: 50, y: 150 },
+    ];
+    const plan = buildSingleBatchPlan([
+      boxSpec({ resolvedClipPath: { type: 'polygon', fillRule: 'nonzero', points: lShape } }),
+    ]);
+    const events = instrumentStencilDraws(gl);
+    renderer.beginFrame({ clear: false });
+    let stats;
+    assert.doesNotThrow(() => { stats = renderer.drawPlan(plan); }, 'concave nonzero polygon is accepted');
+    renderer.endFrame();
+
+    assert.equal(stats.clippedInstances, 1);
+    const shapeMask = events.find((e) => e.kind === 'mask' && e.stencilOp.dppass === gl.INVERT);
+    assert.ok(shapeMask, 'coverage mask issued');
+    assert.equal(shapeMask.mode, gl.TRIANGLES, 'mask geometry drawn as TRIANGLES');
+    assert.equal(shapeMask.count, 12, 'ear clipping emits n-2 = 4 triangles (12 vertices) for the 6-point L');
+    const content = events.find((e) => e.kind === 'content');
+    assert.equal(content.stencilFunc.func, gl.EQUAL);
+    assert.equal(content.stencilFunc.ref, 1);
+    assert.equal(content.stencilFunc.mask, 1);
+  } finally {
+    renderer.dispose();
+  }
+});
+
+const BOWTIE_POINTS = [
+  { x: 100, y: 120 }, { x: 200, y: 180 }, { x: 200, y: 120 }, { x: 100, y: 180 },
+];
+
+test('Phase D stencil clip: evenodd self-intersecting polygon draws through parity fan', () => {
+  const gl = createMockGL2();
+  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  try {
+    const plan = buildSingleBatchPlan([
+      boxSpec({ resolvedClipPath: { type: 'polygon', fillRule: 'evenodd', points: BOWTIE_POINTS } }),
+    ]);
+    const events = instrumentStencilDraws(gl);
+    renderer.beginFrame({ clear: false });
+    let stats;
+    assert.doesNotThrow(() => { stats = renderer.drawPlan(plan); }, 'evenodd bowtie accepted');
+    renderer.endFrame();
+
+    assert.equal(stats.clippedInstances, 1);
+    const shapeMask = events.find((e) => e.kind === 'mask' && e.stencilOp.dppass === gl.INVERT);
+    assert.ok(shapeMask && shapeMask.count > 0, 'evenodd parity fan geometry issued');
+    const content = events.find((e) => e.kind === 'content');
+    assert.equal(content.stencilFunc.func, gl.EQUAL);
+    assert.equal(content.stencilFunc.ref, 1);
+    assert.equal(content.stencilFunc.mask, 1);
+  } finally {
+    renderer.dispose();
+  }
+});
+
+test('Phase D stencil clip: self-intersecting nonzero polygon fails closed before any draw', () => {
+  const gl = createMockGL2();
+  const renderer = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
+  try {
+    const plan = buildSingleBatchPlan([
+      boxSpec({ resolvedClipPath: { type: 'polygon', fillRule: 'nonzero', points: BOWTIE_POINTS } }),
+    ]);
+    const events = instrumentStencilDraws(gl);
+    renderer.beginFrame({ clear: false });
+    assert.throws(
+      () => renderer.drawPlan(plan),
+      (err) => err && err.code === 'ERR_STENCIL_CLIP_SELF_INTERSECTING_NONZERO',
+      'self-intersecting nonzero clip fails closed',
+    );
+    assert.equal(events.length, 0, 'no mask or content draw is issued for the rejected polygon');
+    try { renderer.endFrame(); } catch { /* frame aborted */ }
   } finally {
     renderer.dispose();
   }

@@ -79,7 +79,6 @@ import {
   MAIN_FRAGMENT_SHADER,
   STENCIL_CLIP_VERTEX_SHADER,
   STENCIL_CLIP_FRAGMENT_SHADER,
-  CLIP_SHAPE_KIND,
   INSTANCE_FLAGS,
   CONIC_GRAD_KIND,
   TEXTURE_UNIT_MAIN,
@@ -104,6 +103,8 @@ import {
   ensureClipTableGLTexture,
   normalizeClipTableInput,
   ClipShapeTableBuilder,
+  readClipShapeFromTable,
+  clipShapeCoveragePx,
   unwrapTextureHandle,
   isTextureHandleLike,
   isTexturedRenderKind,
@@ -114,6 +115,7 @@ import {
 // createGLStateCache is the shared ARRAY_BUFFER bind cache). Both modules are
 // pure JS / browser-safe.
 import { mergeByteRanges, createGLStateCache } from '../gpu-uploader/index.mjs';
+import { createStencilClipStack } from './stencil-clip.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 
 export const WEBGL2_REQUIRED_METHODS = Object.freeze([
@@ -1190,6 +1192,7 @@ export class WebGL2InstancedRenderer {
 
     this._lastClip = [0, 0, -1, 0];
     this._hasLastClip = false;
+    this._stencilClipStack = null;
     this._stencilClipOwned = null;
     this._gradTableCheckedThisFrame = new Set();
     this._clipTableCheckedThisFrame = new Set();
@@ -2556,12 +2559,7 @@ export class WebGL2InstancedRenderer {
     }
   }
 
-  // --- Phase D: bit-plane stencil clipping (compact runtime stack) --------------
-  // One stencil bit per active clip level. push: clear the level bit over the
-  // shape bounds (ZERO quad), then draw the shape coverage with INVERT so every
-  // pixel inside the shape ends with the bit set. Content draws with
-  // STENCIL_TEST + EQUAL(activeMask) and stencilMask(0). pop: clear the bit again.
-  // Ambient GL state is captured and restored around every mask/content step.
+  // --- M1484 / Phase D: bit-plane stencil clip stack integration -----------------
   _clipContractError(field, reason, valueSummary, cause) {
     const err = new RenderContractError([{
       index: null,
@@ -2574,278 +2572,180 @@ export class WebGL2InstancedRenderer {
     return err;
   }
 
+  _ensureStencilClipStack() {
+    if (this._stencilClipStack) return this._stencilClipStack;
+    const gl = this.gl;
+    for (const method of ['enable', 'disable', 'colorMask', 'stencilMask', 'stencilFunc', 'stencilOp',
+      'createProgram', 'createShader', 'shaderSource', 'compileShader', 'linkProgram',
+      'createVertexArray', 'bindVertexArray', 'createBuffer', 'bindBuffer', 'bufferData',
+      'enableVertexAttribArray', 'vertexAttribPointer', 'useProgram', 'drawArrays']) {
+      if (typeof gl[method] !== 'function') {
+        throw this._clipContractError('clip-path', `stencil clip stack requires gl.${method}`, null, null);
+      }
+    }
+    const program = compileShaderProgram(gl, STENCIL_CLIP_VERTEX_SHADER, STENCIL_CLIP_FRAGMENT_SHADER);
+    const vao = gl.createVertexArray();
+    const buffer = gl.createBuffer();
+    const uniforms = {
+      viewport: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uViewport') : null,
+      scroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uClipScroll') : null,
+    };
+    const drawGeometry = (vertices, mode) => {
+      let prevProgram = null;
+      let prevVao = null;
+      let prevBuffer = null;
+      try {
+        if (typeof gl.getParameter === 'function') {
+          prevProgram = gl.getParameter(gl.CURRENT_PROGRAM);
+          prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+          prevBuffer = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+        }
+      } catch {
+        prevProgram = null;
+        prevVao = null;
+        prevBuffer = null;
+      }
+      try {
+        gl.useProgram(program);
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        if (uniforms.viewport != null && typeof gl.uniform2f === 'function') {
+          gl.uniform2f(uniforms.viewport, Math.max(1, this.width), Math.max(1, this.height));
+        }
+        if (uniforms.scroll != null && typeof gl.uniform2f === 'function') {
+          gl.uniform2f(uniforms.scroll, this._clipScrollX, this._clipScrollY);
+        }
+        gl.drawArrays(mode, 0, vertices.length / 2);
+      } finally {
+        try {
+          if (typeof gl.useProgram === 'function' && prevProgram !== undefined) gl.useProgram(prevProgram);
+          if (typeof gl.bindVertexArray === 'function' && prevVao !== undefined) gl.bindVertexArray(prevVao);
+          if (typeof gl.bindBuffer === 'function' && prevBuffer !== undefined) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, prevBuffer);
+          }
+        } catch { /* state restore is best-effort; the renderer re-applies its own state */ }
+        this._frameProgram = UNKNOWN;
+        this._vaoBoundThisFrame = false;
+        this._invalidateBufferBindingCache();
+      }
+    };
+    const stack = createStencilClipStack(gl, { drawGeometry });
+    this._stencilClipStack = stack;
+    this._stencilClipOwned = { program, vao, buffer };
+    return stack;
+  }
+
+  _stencilShapeForSlot(clipTableRef, slot) {
+    let shape = null;
+    try {
+      shape = readClipShapeFromTable(clipTableRef, slot);
+    } catch (err) {
+      throw this._clipContractError('clip-path', 'invalid clip table geometry', `slot=${slot}`, err);
+    }
+    if (!shape) {
+      throw this._clipContractError('clip-path', 'missing or invalid clip shape for stencil clip slot', `slot=${slot}`, null);
+    }
+    if (shape.type === 'polygon') {
+      const points = shape.points;
+      if (!points || points.length < 3) {
+        throw this._clipContractError('clip-path', 'invalid polygon clip shape', `points=${points ? points.length : 0}`, null);
+      }
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      for (let i = 0; i < points.length; i += 1) {
+        const px = points[i][0];
+        const py = points[i][1];
+        if (!Number.isFinite(px) || !Number.isFinite(py)) {
+          throw this._clipContractError('clip-path', 'invalid polygon clip shape', `index=${i}`, null);
+        }
+        if (px < x0) x0 = px;
+        if (px > x1) x1 = px;
+        if (py < y0) y0 = py;
+        if (py > y1) y1 = py;
+      }
+      // Degenerate polygons (zero-extent bounds or collinear vertices) are valid
+      // empty clip regions: bypass the stack's normalize (which rejects them)
+      // and paint the run with stencil func NEVER instead.
+      if (!(x1 > x0) || !(y1 > y0)) return null;
+      const ax = points[0][0];
+      const ay = points[0][1];
+      let fanArea = 0;
+      for (let i = 1; i < points.length - 1; i += 1) {
+        const bx = points[i][0];
+        const by = points[i][1];
+        const cx = points[i + 1][0];
+        const cy = points[i + 1][1];
+        fanArea += Math.abs((bx - ax) * (cy - ay) - (by - ay) * (cx - ax));
+      }
+      if (!(fanArea > 0)) return null;
+      return { kind: 'polygon', points, fillRule: shape.fillRule };
+    }
+    if (shape.type === 'inset') {
+      // Zero-area inset (clamped rect()/xywh()) is a valid empty clip region.
+      if (shape.rect[2] === 0 || shape.rect[3] === 0) return null;
+      const h = shape.round.horizontal;
+      const v = shape.round.vertical;
+      return {
+        kind: 'inset',
+        rect: shape.rect,
+        radii: [[h[0], v[0]], [h[1], v[1]], [h[2], v[2]], [h[3], v[3]]],
+      };
+    }
+    if (shape.type === 'circle') {
+      // Zero-radius circle (emptyClipShape) is a valid empty clip region.
+      if (shape.radius === 0) return null;
+      return { kind: 'circle', cx: shape.center[0], cy: shape.center[1], rx: shape.radius };
+    }
+    if (shape.type === 'ellipse') {
+      if (shape.radiusX === 0 || shape.radiusY === 0) return null;
+      return {
+        kind: 'ellipse',
+        cx: shape.center[0],
+        cy: shape.center[1],
+        rx: shape.radiusX,
+        ry: shape.radiusY,
+      };
+    }
+    throw this._clipContractError('clip-path', 'unsupported clip shape type for stencil clip', shape.type, null);
+  }
+
+  // Ambient stencil snapshot used only by the empty-clip NEVER draw path; mask and
+  // content state for non-empty shapes are owned by stencil-clip.mjs.
   _stencilState() {
     const gl = this.gl;
-    const gp = (p) => {
-      try { return typeof gl.getParameter === 'function' ? gl.getParameter(p) : undefined; } catch { return undefined; }
+    const num = (pname, fallback) => {
+      try {
+        const v = typeof gl.getParameter === 'function' ? gl.getParameter(pname) : undefined;
+        return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+      } catch { return fallback; }
     };
-    const en = (p) => {
-      try { return typeof gl.isEnabled === 'function' ? !!gl.isEnabled(p) : false; } catch { return false; }
-    };
-    const num = (p, d) => {
-      const v = gp(p);
-      return typeof v === 'number' && Number.isFinite(v) ? v : d;
-    };
-    const byte = (p, d) => num(p, d) & 0xff;
-    const cm = gp(0x0c23);
+    let stencilTest = false;
+    try {
+      stencilTest = typeof gl.isEnabled === 'function' ? !!gl.isEnabled(0x0b90) : false;
+    } catch { stencilTest = false; }
     return {
-      color: Array.isArray(cm) || ArrayBuffer.isView(cm) ? [!!cm[0], !!cm[1], !!cm[2], !!cm[3]] : [true, true, true, true],
-      caps: [en(0x0b90), en(0x0b71), en(0x0be2), en(0x0b44), en(0x0c11)],
-      mask: byte(0x0b98, 0xff),
-      func: [num(0x0b92, 0x0207), byte(0x0b97, 0), byte(0x0b93, 0xff)],
+      stencilTest,
+      mask: num(0x0b98, 0xff) & 0xff,
+      func: [num(0x0b92, 0x0207), num(0x0b97, 0) & 0xff, num(0x0b93, 0xff) & 0xff],
       op: [num(0x0b94, 0x1e00), num(0x0b95, 0x1e00), num(0x0b96, 0x1e00)],
     };
   }
 
   _restoreStencilState(s) {
     const gl = this.gl;
-    gl.colorMask(s.color[0], s.color[1], s.color[2], s.color[3]);
-    const caps = [[0x0b90, s.caps[0]], [0x0b71, s.caps[1]], [0x0be2, s.caps[2]], [0x0b44, s.caps[3]], [0x0c11, s.caps[4]]];
-    for (const [p, on] of caps) {
-      if (on) gl.enable(p); else gl.disable(p);
-    }
+    if (s.stencilTest) gl.enable(0x0b90); else gl.disable(0x0b90);
     gl.stencilMask(s.mask);
     gl.stencilFunc(s.func[0], s.func[1], s.func[2]);
     gl.stencilOp(s.op[0], s.op[1], s.op[2]);
   }
 
-  // Draw mask geometry through the stencil mask program (2D clip-target coords).
-  _stencilDraw(vertices) {
-    const gl = this.gl;
-    if (!this._stencilClipOwned) {
-      for (const m of ['createProgram', 'createShader', 'shaderSource', 'compileShader', 'linkProgram',
-        'createVertexArray', 'bindVertexArray', 'createBuffer', 'bindBuffer', 'bufferData',
-        'enableVertexAttribArray', 'vertexAttribPointer', 'useProgram', 'drawArrays',
-        'enable', 'disable', 'colorMask', 'stencilMask', 'stencilFunc', 'stencilOp']) {
-        if (typeof gl[m] !== 'function') {
-          throw this._clipContractError('clip-path', `stencil clip stack requires gl.${m}`, null, null);
-        }
-      }
-      const program = compileShaderProgram(gl, STENCIL_CLIP_VERTEX_SHADER, STENCIL_CLIP_FRAGMENT_SHADER);
-      this._stencilClipOwned = {
-        program,
-        vao: gl.createVertexArray(),
-        buffer: gl.createBuffer(),
-        viewport: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uViewport') : null,
-        scroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uClipScroll') : null,
-      };
-    }
-    const owned = this._stencilClipOwned;
-    const gp = (p) => {
-      try { return typeof gl.getParameter === 'function' ? gl.getParameter(p) : undefined; } catch { return undefined; }
-    };
-    const prevProgram = gp(0x8b8d);
-    const prevVao = gp(0x85b5);
-    const prevBuffer = gp(0x8894);
-    try {
-      gl.useProgram(owned.program);
-      gl.bindVertexArray(owned.vao);
-      gl.bindBuffer(0x8892, owned.buffer);
-      gl.bufferData(0x8892, vertices, 0x88e8);
-      gl.enableVertexAttribArray(0);
-      gl.vertexAttribPointer(0, 2, 0x1406, false, 0, 0);
-      if (owned.viewport != null && typeof gl.uniform2f === 'function') {
-        gl.uniform2f(owned.viewport, Math.max(1, this.width), Math.max(1, this.height));
-      }
-      if (owned.scroll != null && typeof gl.uniform2f === 'function') {
-        gl.uniform2f(owned.scroll, this._clipScrollX, this._clipScrollY);
-      }
-      gl.drawArrays(0x0004, 0, vertices.length / 2);
-    } finally {
-      try {
-        if (typeof gl.useProgram === 'function' && prevProgram !== undefined) gl.useProgram(prevProgram);
-        if (typeof gl.bindVertexArray === 'function' && prevVao !== undefined) gl.bindVertexArray(prevVao);
-        if (typeof gl.bindBuffer === 'function' && prevBuffer !== undefined) gl.bindBuffer(0x8892, prevBuffer);
-      } catch { /* state restore is best-effort; the renderer re-applies its own state */ }
-      this._frameProgram = UNKNOWN;
-      this._vaoBoundThisFrame = false;
-      this._invalidateBufferBindingCache();
-    }
-  }
-
-  // Mask-build pass for one level bit: clear the bit over bounds (ZERO quad) and,
-  // when `verts` is given, draw the shape coverage with INVERT. Restores ambient state.
-  _stencilMaskPass(bit, bounds, verts) {
-    const gl = this.gl;
-    const state = this._stencilState();
-    try {
-      gl.enable(0x0b90);
-      gl.disable(0x0b71);
-      gl.disable(0x0be2);
-      gl.disable(0x0b44);
-      gl.disable(0x0c11);
-      gl.colorMask(false, false, false, false);
-      gl.stencilMask(bit);
-      gl.stencilFunc(0x0207, 0, 0xff);
-      gl.stencilOp(0x1e00, 0x1e00, 0);
-      const [x, y, w, h] = bounds;
-      this._stencilDraw(new Float32Array([x, y, x + w, y, x, y + h, x + w, y, x + w, y + h, x, y + h]));
-      if (verts) {
-        gl.stencilMask(bit);
-        gl.stencilFunc(0x0207, 0, 0);
-        gl.stencilOp(0x1e00, 0x1e00, 0x150a);
-        this._stencilDraw(verts);
-      }
-    } finally {
-      this._restoreStencilState(state);
-    }
-  }
-
-  _stencilContentState(bit) {
-    const gl = this.gl;
-    gl.enable(0x0b90);
-    gl.stencilMask(0);
-    gl.stencilFunc(0x0202, bit, bit);
-    gl.stencilOp(0x1e00, 0x1e00, 0x1e00);
-  }
-
-  _ellipseStencilMask(cx, cy, rx, ry) {
-    if (!(rx > 0) || !(ry > 0) || !Number.isFinite(cx + cy + rx + ry)) {
-      throw this._clipContractError('clip-path', 'invalid ellipse clip shape', `${rx}x${ry}`, null);
-    }
-    const segments = Math.max(8, Math.min(64, Math.ceil(Math.max(rx, ry))));
-    const n = segments * 4;
-    const verts = new Float32Array(n * 6);
-    for (let i = 0; i < n; i += 1) {
-      const a = (i / n) * Math.PI * 2;
-      const b = ((i + 1) / n) * Math.PI * 2;
-      const o = i * 6;
-      verts[o] = cx;
-      verts[o + 1] = cy;
-      verts[o + 2] = cx + rx * Math.cos(a);
-      verts[o + 3] = cy + ry * Math.sin(a);
-      verts[o + 4] = cx + rx * Math.cos(b);
-      verts[o + 5] = cy + ry * Math.sin(b);
-    }
-    return { bounds: [cx - rx, cy - ry, rx * 2, ry * 2], verts };
-  }
-
-  _fanStencilMask(pts, bounds) {
-    const n = pts.length / 2;
-    if (n < 3) throw this._clipContractError('clip-path', 'invalid clip shape geometry', `points=${n}`, null);
-    const verts = new Float32Array((n - 2) * 6);
-    for (let i = 1; i < n - 1; i += 1) {
-      const o = (i - 1) * 6;
-      verts[o] = pts[0];
-      verts[o + 1] = pts[1];
-      verts[o + 2] = pts[i * 2];
-      verts[o + 3] = pts[i * 2 + 1];
-      verts[o + 4] = pts[i * 2 + 2];
-      verts[o + 5] = pts[i * 2 + 3];
-    }
-    return { bounds, verts };
-  }
-
-  // Rounded-rect boundary (CCW: BL, BR, TR, TL arcs with CSS overlap reduction).
-  _insetStencilMask(rect, h, v) {
-    const [x, y, w, hh] = rect;
-    if (!(w > 0) || !(hh > 0) || !Number.isFinite(x + y + w + hh)) {
-      throw this._clipContractError('clip-path', 'invalid inset clip shape', `${w}x${hh}`, null);
-    }
-    const r = [[h[0], v[0]], [h[1], v[1]], [h[2], v[2]], [h[3], v[3]]];
-    let f = 1;
-    if (r[0][0] + r[1][0] > w) f = Math.min(f, w / (r[0][0] + r[1][0]));
-    if (r[3][0] + r[2][0] > w) f = Math.min(f, w / (r[3][0] + r[2][0]));
-    if (r[0][1] + r[3][1] > hh) f = Math.min(f, hh / (r[0][1] + r[3][1]));
-    if (r[1][1] + r[2][1] > hh) f = Math.min(f, hh / (r[1][1] + r[2][1]));
-    const corners = [
-      [x + r[3][0] * f, y + r[3][1] * f, r[3][0] * f, r[3][1] * f, Math.PI, Math.PI * 1.5, x, y],
-      [x + w - r[2][0] * f, y + r[2][1] * f, r[2][0] * f, r[2][1] * f, Math.PI * 1.5, Math.PI * 2, x + w, y],
-      [x + w - r[1][0] * f, y + hh - r[1][1] * f, r[1][0] * f, r[1][1] * f, 0, Math.PI * 0.5, x + w, y + hh],
-      [x + r[0][0] * f, y + hh - r[0][1] * f, r[0][0] * f, r[0][1] * f, Math.PI * 0.5, Math.PI, x, y + hh],
-    ];
-    const pts = [];
-    for (const c of corners) {
-      if (!(c[2] > 0 && c[3] > 0)) {
-        pts.push(c[6], c[7]);
-        continue;
-      }
-      const segments = Math.max(8, Math.min(64, Math.ceil(Math.max(c[2], c[3]))));
-      for (let i = 0; i <= segments; i += 1) {
-        const t = c[4] + ((c[5] - c[4]) * i) / segments;
-        pts.push(c[0] + c[2] * Math.cos(t), c[1] + c[3] * Math.sin(t));
-      }
-    }
-    return this._fanStencilMask(pts, [x, y, w, hh]);
-  }
-
-  // Decode the clip table row at `slot` into a triangle list + bounds for stencil masking.
-  _stencilMaskForSlot(clipTableRef, slot) {
-    let norm = null;
-    try {
-      norm = normalizeClipTableInput(clipTableRef);
-    } catch (err) {
-      throw this._clipContractError('clip-path', 'invalid clip table geometry', `slot=${slot}`, err);
-    }
-    if (!norm || !norm.isData || !norm.data || slot < 0 || slot >= norm.height) {
-      throw this._clipContractError('clip-path', 'missing or invalid clip shape for stencil clip slot', `slot=${slot}`, null);
-    }
-    const d = norm.data;
-    const w = norm.width;
-    const b = slot * w * 4;
-    const kind = Math.round(d[b]);
-    if (kind === CLIP_SHAPE_KIND.POLYGON) {
-      const count = Math.round(d[b + 2]);
-      if (count < 3) throw this._clipContractError('clip-path', 'invalid polygon clip shape', `points=${count}`, null);
-      const pts = new Float32Array(count * 2);
-      let x0 = Infinity;
-      let y0 = Infinity;
-      let x1 = -Infinity;
-      let y1 = -Infinity;
-      for (let i = 0; i < count; i += 1) {
-        const o = b + (1 + i * 2) * 4;
-        const px = d[o];
-        const py = d[o + 1];
-        if (!Number.isFinite(px) || !Number.isFinite(py)) {
-          throw this._clipContractError('clip-path', 'invalid polygon clip shape', `index=${i}`, null);
-        }
-        pts[i * 2] = px;
-        pts[i * 2 + 1] = py;
-        if (px < x0) x0 = px;
-        if (px > x1) x1 = px;
-        if (py < y0) y0 = py;
-        if (py > y1) y1 = py;
-      }
-      if (!(x1 > x0) || !(y1 > y0)) return null;
-      // Even-odd fan from an origin strictly outside the polygon: exact inside parity
-      // for any closed polygon (concave, clockwise or self-intersecting).
-      const ox = x0 - 1;
-      const oy = y0 - 1;
-      const verts = new Float32Array(count * 6);
-      for (let i = 0; i < count; i += 1) {
-        const j = (i + 1) % count;
-        const o = i * 6;
-        verts[o] = ox;
-        verts[o + 1] = oy;
-        verts[o + 2] = pts[i * 2];
-        verts[o + 3] = pts[i * 2 + 1];
-        verts[o + 4] = pts[j * 2];
-        verts[o + 5] = pts[j * 2 + 1];
-      }
-      return { bounds: [x0, y0, x1 - x0, y1 - y0], verts };
-    }
-    if (kind === CLIP_SHAPE_KIND.INSET) {
-      const rect = [d[b + 4], d[b + 5], d[b + 6], d[b + 7]];
-      // Zero-area inset (clamped rect()/xywh()) is a valid empty clip region.
-      if (rect[2] === 0 || rect[3] === 0) return null;
-      return this._insetStencilMask(
-        rect,
-        [d[b + 8], d[b + 9], d[b + 10], d[b + 11]],
-        [d[b + 12], d[b + 13], d[b + 14], d[b + 15]],
-      );
-    }
-    if (kind === CLIP_SHAPE_KIND.CIRCLE || kind === CLIP_SHAPE_KIND.ELLIPSE) {
-      const rx = d[b + 6];
-      const ry = kind === CLIP_SHAPE_KIND.CIRCLE ? rx : d[b + 7];
-      // Zero-radius circle/ellipse (emptyClipShape) is a valid empty clip region.
-      if (rx === 0 || ry === 0) return null;
-      return this._ellipseStencilMask(d[b + 4], d[b + 5], rx, ry);
-    }
-    throw this._clipContractError('clip-path', 'unsupported clip shape type for stencil clip', kind, null);
-  }
-
   // Draw a contiguous instance range; ranges carrying CLIP_PATH instances are split into
-  // clip-state runs and drawn through the bit-plane stencil stack (push -> draw -> pop).
+  // clip-state runs and drawn through the bit-plane stencil clip stack (push -> draw -> pop).
   _drawInstanceRange(first, n, uploadData, clipTableRef, program) {
     const gl = this.gl;
     const stride = INSTANCE_STRIDE_FLOATS;
@@ -2866,6 +2766,7 @@ export class WebGL2InstancedRenderer {
       this._stats.instanceCount += n;
       return;
     }
+    const stack = this._ensureStencilClipStack();
     let i = 0;
     while (i < n) {
       const base = (first + i) * stride;
@@ -2893,8 +2794,8 @@ export class WebGL2InstancedRenderer {
         if (slot < 0) {
           throw this._clipContractError('clip-path', 'CLIP_PATH instance has no clip table slot', `slot=${slot}`, null);
         }
-        const mask = this._stencilMaskForSlot(clipTableRef, slot);
-        if (!mask) {
+        const shape = this._stencilShapeForSlot(clipTableRef, slot);
+        if (!shape) {
           // Empty clip region: issue the content draw with stencil func NEVER
           // (no stencil writes, every fragment fails) so the run paints nothing
           // while the renderer still accounts for the packed instances.
@@ -2916,28 +2817,34 @@ export class WebGL2InstancedRenderer {
           i = j;
           continue;
         }
-        const bit = 1;
-        const ambient = this._stencilState();
-        try {
-          this._stencilMaskPass(bit, mask.bounds, mask.verts);
-          this._stencilContentState(bit);
-          this._useProgramTracked(program);
-          this._trackInstanceClips(uploadData, first + i, runLen);
-          this._bindInstanceAttribOffsets(first + i);
-          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
-          this._recordDrawCall();
-          this._stats.instanceCount += runLen;
-        } finally {
-          this._restoreStencilState(ambient);
-          try {
-            this._stencilMaskPass(bit, mask.bounds, null);
-          } finally {
-            this._restoreStencilState(ambient);
-            this._frameProgram = UNKNOWN;
-            this._vaoBoundThisFrame = false;
-            this._invalidateBufferBindingCache();
-          }
+        const pushed = stack.push(shape);
+        if (pushed.mode !== 'stencil') {
+          stack.pop();
+          throw this._clipContractError(
+            'clip-path',
+            'clip nesting depth exceeds the stencil bit budget (>7 levels; FBO mask overflow layer unavailable)',
+            `depth=${pushed.depth}`,
+            null,
+          );
         }
+        try {
+          const descriptor = stack.prepareForContentDraw();
+          try {
+            this._useProgramTracked(program);
+            this._trackInstanceClips(uploadData, first + i, runLen);
+            this._bindInstanceAttribOffsets(first + i);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
+            this._recordDrawCall();
+            this._stats.instanceCount += runLen;
+          } finally {
+            if (descriptor && typeof descriptor.restore === 'function') descriptor.restore();
+          }
+        } finally {
+          stack.pop();
+        }
+        this._frameProgram = UNKNOWN;
+        this._vaoBoundThisFrame = false;
+        this._invalidateBufferBindingCache();
       }
       i = j;
     }

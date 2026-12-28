@@ -482,10 +482,11 @@ test('M1491 real engine bundle: AIR1 export surface, 92-module pruned closure, s
   // Phase E closure with Phase B runtime v2 emission (resolver statically
   // reaches style-record-v2-emit + style-record-v2 + style-side-tables-core;
   // the validating/codec/schema side-table modules stay out of the graph):
-  // 95 loaded modules, 3 pure-barrel-only modules pruned, 92 bundled.
-  assert.equal(bundle.loadedModuleCount, 95);
+  // 95 loaded modules, 3 pure-barrel-only modules pruned, 92 bundled
+  // (+1 loaded/bundled: stencil-clip.mjs restored as the single stencil impl).
+  assert.equal(bundle.loadedModuleCount, 96);
   assert.equal(bundle.prunedModuleCount, 3);
-  assert.equal(bundle.moduleCount, 92, `real engine closure must be 92 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.moduleCount, 93, `real engine closure must be 93 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine subpackage root game.js, so it
