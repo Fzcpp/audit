@@ -10,9 +10,10 @@
 
 ### 0.2 仓库与协作拓扑（已落地，【代码实证】）
 
-- **唯一源码与开发主干**：GitHub `Fzcpp/audit`（public，`PolyForm Noncommercial 1.0.0`）`main`。PR #255（`chore/unify-audit-topology`）已通过云端三检查（`scope-guard` 成功、`directed-tests` Node 20 成功、`kernel-gate` 成功），squash 合入 `main` 的提交为 **`d1e0d715c2accc343ac1cd835073ede0f3b506d7`**（本机 `D:\Projects2027\audit` 的 `main` 已同步至此；`audit-inner` 路径已由该干净克隆原地改名退役）。
-- **本机开发目录**：`D:\Projects2027\audit`（独立仓根即 `package.json` 所在层级，内部路径不再加 `audit/` 前缀）。
-- **外层总站关系（ADR-027）**：`lowpoly-game` 本地与线上 `main` 中 `audit` 为**标准 submodule gitlink**（`.gitmodules` 有 `[submodule "audit"]`）；外层旧 `tower-base-20261224` 分支（普通文件跟踪 `audit/`）退役留档；旧外层 `audit/` 普通目录与残留 `audit-lab/` 目录未删除，留档于 `D:\Projects2027\audit-migration-park\`，git 历史防丢备份在 `D:\Projects2027\audit-migration-backups\migration-backup-20261229.bundle`（`git bundle verify` 通过，35 MB）。日常引擎 PR 不 bump 外层 gitlink、不触发 Pages；发布节点由 Chief bump gitlink 走外层 `Build check` PR 与 `Deploy game hub`。
+- **唯一源码与开发主干**：GitHub `Fzcpp/audit`（public，`PolyForm Noncommercial 1.0.0`）`main`。PR #255（`chore/unify-audit-topology`）已通过云端三检查（`scope-guard` 成功、`directed-tests` Node 20 成功、`kernel-gate` 成功），squash 合入 `main` 的提交为 **`d1e0d715c2accc343ac1cd835073ede0f3b506d7`**；其后 PR #256（文档）、PR #257（覆盖层抗饥饿修复）亦已合入。
+- **本机唯一开发目录（2026-12-29 用户拍板修订）**：`D:\Projects2027\lowpoly-game\audit`（外层 `lowpoly-game` 的标准 submodule 工作区，`origin` = `https://github.com/Fzcpp/audit.git`，仓根即 `package.json` 所在层级，内部路径不带 `audit/` 前缀）。日常直接在此切分支开发、`git push origin <分支>` 到 `Fzcpp/audit` 开 PR。**`D:\Projects2027` 顶层已无任何 `audit*` 目录**（`audit-inner`、`D:\Projects2027\audit` 独立克隆、旧 `audit-legacy-nested-git` 与全部 `audit-migration-*` 迁移目录均已清理）。
+- **外层总站关系（ADR-027）**：`lowpoly-game` 本地与线上 `main` 中 `audit` 为**标准 submodule gitlink**（`.gitmodules` 有 `[submodule "audit"]`）。日常引擎开发只往 `Fzcpp/audit` push 分支与开 PR，不在外层提交 `audit` gitlink；发布节点 checkout 到 `Fzcpp/audit` 远端已存在的提交后，由 Chief 在外层 bump gitlink 走外层 `Build check` PR 与 `Deploy game hub`。
+- **未合历史代码归档（【代码实证】）**：原保存在本地 bundle 与迁移目录的内容已全部推送到 GitHub `Fzcpp/audit` 远端 `archive/*` 分支并核对远端 sha 一致（本地备份文件随之删除）：`archive/tower-base-20261224-audit-subtree`（`0b7e4031`）、`archive/feat/flex-automatic-min-main-size-audit-and-f`（`6edfce51`）、`archive/feat/css-block-margin-collapse-and-inline-str`（`d26169a0`）、`archive/feat/backdrop-filter-pass-order-and-no-self-b`（`b234af7c`）、`archive/feat/air-only-18-cell-gameplay-comparison-vs`（`3027f9dd`，其首提交 `6e9d4cf2` 为子树快照、第二提交补入未入 git 的 driver 与探针脚本）、`archive/park-old-outer-audit-snapshot`（`5daa7b51`，含迁移前旧外层 `audit/` 工作树未提交内容快照）。其余历史本地分支 tip 经 GitHub API 核实均为远端已有 commit 对象。
 - **当前会话级暂停状态（非长期架构决策）**：2026-12-29 用户指示「不再开后台 Agent、暂停定时任务、手头事做完后交流」，随后指示先把仓库问题理顺并更新文档；40 分钟巡检 cron（`01MAXQ63BXC1S26CVDGC874353`）已删除，**当前 0 个后台 Agent 在跑**。恢复并行开发与巡检需用户点名。
 
 ### 0.3 终态目标 vs 过渡形态逐项对照（2026-12-29 `main` 实证）
@@ -28,14 +29,14 @@
 
 ### 0.4 在分支上完成但未合入 `main` 的工作（防丢失清单，【代码实证】）
 
-以下代码已写好并在各自分支通过纯 Node 套件，但按纪律需独立复审才合 `main`；因用户暂停 Agent 均**未合入 `main`**。旧外层 worktree 分支引用仍在外层 `.git`，且已打包进上述 `.bundle`：
+以下代码已写好并在各自分支通过纯 Node 套件，但按纪律需独立复审才合 `main`，均**未合入 `main`**。其 `audit/` 子树快照已推送到 GitHub `Fzcpp/audit` 远端 `archive/*` 分支（见下表「远端归档分支」列；本地 bundle、park 目录与顶层临时目录已清理，原外层分支引用仍留在外层 `.git` 作二级保险）：
 
-| 项 | 外层分支与 HEAD | 分支自测结果（纯 Node，未在合并新基线后独立复审） | 内容 |
-|---|---|---|---|
-| M1503 flex auto-min | `feat/flex-automatic-min-main-size-audit-and-f` @ `f4f51018` | `air-layout` 842/842、`air-assembly` 952/952、变异测试有牙 | Flex §4.5/§9.7 `flexBase` 分离与冻结重分配、`overflow: clip` 非滚动容器、内容建议期屏蔽自身 math `height`（R3 `f4f51018`） |
-| M1505 margin/strut | `feat/css-block-margin-collapse-and-inline-str` @ `f956b88a`（依赖 M1503 先合） | `air-layout` 844/844、`air-assembly` 963/963、`air-web-boot` 559/559、`air-input` 495/495 | 块级 margin 折叠、父 strut 与基线对齐、`vertical-align: <length>/<percentage>/sub/super/middle`；打砖块面板高 `380.7→366.2`（Chrome 367.0） |
-| M1511 backdrop pass 序 | `feat/backdrop-filter-pass-order-and-no-self-b` @ `cf32bc5b` | `air-runtime` 729/729、`air-composite` 626/626、`air-assembly` 963/963、`air-web-boot` 559/559 | `BACKDROP_BLUR` 前置到自身 bg 前、分段在 backdrop 前闭合、删 classic post-draw 自模糊回退并 fail-closed；含 44 步长测试修复（仅 2 个步长测试常量已另摘入 `main`，主体未合） |
-| M1496 18 格对局对拍 | `feat/air-only-18-cell-gameplay-comparison-vs`（`paused`） | 未产出 18 格结果；Phase 1 离线 sha/驱动已就绪，Phase 2 canary 撞 480s 看门狗 | 单格采集墙钟过慢与超时问题未解（driver 位于 `wt-1496/audit/out/air-game-compare/driver.mjs`，未入 git 提交） |
+| 项 | 原外层分支与 HEAD | 远端归档分支（`Fzcpp/audit`） | 分支自测结果（纯 Node，未在合并新基线后独立复审） | 内容 |
+|---|---|---|---|---|
+| M1503 flex auto-min | `feat/flex-automatic-min-main-size-audit-and-f` @ `f4f51018` | `archive/feat/flex-automatic-min-main-size-audit-and-f` | `air-layout` 842/842、`air-assembly` 952/952、变异测试有牙 | Flex §4.5/§9.7 `flexBase` 分离与冻结重分配、`overflow: clip` 非滚动容器、内容建议期屏蔽自身 math `height`（R3 `f4f51018`） |
+| M1505 margin/strut | `feat/css-block-margin-collapse-and-inline-str` @ `f956b88a`（依赖 M1503 先合） | `archive/feat/css-block-margin-collapse-and-inline-str` | `air-layout` 844/844、`air-assembly` 963/963、`air-web-boot` 559/559、`air-input` 495/495 | 块级 margin 折叠、父 strut 与基线对齐、`vertical-align: <length>/<percentage>/sub/super/middle`；打砖块面板高 `380.7→366.2`（Chrome 367.0） |
+| M1511 backdrop pass 序 | `feat/backdrop-filter-pass-order-and-no-self-b` @ `cf32bc5b` | `archive/feat/backdrop-filter-pass-order-and-no-self-b` | `air-runtime` 729/729、`air-composite` 626/626、`air-assembly` 963/963、`air-web-boot` 559/559 | `BACKDROP_BLUR` 前置到自身 bg 前、分段在 backdrop 前闭合、删 classic post-draw 自模糊回退并 fail-closed；含 44 步长测试修复（仅 2 个步长测试常量已另摘入 `main`，主体未合） |
+| M1496 18 格对局对拍 | `feat/air-only-18-cell-gameplay-comparison-vs`（`paused`） | `archive/feat/air-only-18-cell-gameplay-comparison-vs`（另附 driver 提交） | 未产出 18 格结果；Phase 1 离线 sha/驱动已就绪，Phase 2 canary 撞 480s 看门狗 | 单格采集墙钟过慢与超时问题未解（原未入 git 的 driver 已补提交到该远端归档分支的 `out/air-game-compare/`） |
 
 ### 0.5 性能现状（诚实口径，严禁报喜不报忧）
 
