@@ -1818,26 +1818,3 @@ export function findMainCanvas(doc, options = {}) {
   return list.length > 0 ? list[0] : null;
 }
 
-/**
- * Detect the rendering mode from the canvas backend stats and document canvas elements:
- * - any WebGL2 passthrough request succeeded -> 'webgl2-3d'
- * - any canvas element or 2D context exists -> 'canvas2d'
- * - otherwise -> 'dom-ui'
- */
-export function detectCanvasMode(doc, backend) {
-  let stats = null;
-  if (backend && typeof backend.getStats === 'function') {
-    try {
-      stats = backend.getStats();
-    } catch {
-      stats = null;
-    }
-  }
-  if (stats && typeof stats.webgl2Passthroughs === 'number' && stats.webgl2Passthroughs > 0) {
-    return 'webgl2-3d';
-  }
-  const canvases = listCanvasElements(doc);
-  if (canvases.length > 0) return 'canvas2d';
-  if (stats && typeof stats.contextsCreated === 'number' && stats.contextsCreated > 0) return 'canvas2d';
-  return 'dom-ui';
-}

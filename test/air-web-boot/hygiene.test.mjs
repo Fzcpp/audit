@@ -17,8 +17,8 @@ const expectedSrcFiles = [
   'index.mjs',
   'layout.mjs',
   'platform.mjs',
-  'present-split.mjs',
   'resources.mjs',
+  'scene-pass-graph.mjs',
 ];
 
 const expectedExports = [
@@ -29,7 +29,6 @@ const expectedExports = [
   'errorMessage',
   'isAirWebBootError',
   'createAirGameBoot',
-  'AIR_WEB_BOOT_MODES',
 ];
 
 function readSources() {
@@ -124,6 +123,7 @@ test('air-web-boot sources stay browser-safe: zero node: imports, host globals, 
 });
 
 test('air-web-boot exports the documented surface and test suite has >= 25 test cases', () => {
+  assert.equal('AIR_WEB_BOOT_MODES' in webBoot, false, 'the three-mode machine enum is deleted; one unified WebGL2 path remains');
   for (const name of expectedExports) {
     assert.ok(name in webBoot, `missing export ${name}`);
   }

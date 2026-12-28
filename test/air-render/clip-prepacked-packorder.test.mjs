@@ -804,8 +804,13 @@ test('M1420 Task B3: renderer direct/repacked draw and prepacked path both bind 
   envDirect.draws.length = 0;
   drawPlanView(rendererDirect, plan, packed);
   rendererDirect.endFrame();
-  assert.equal(envDirect.draws.length, 1);
-  const directDraw = envDirect.draws[0];
+  assert.equal(envDirect.draws.length, 3, 'stencil clip splits into left/right/unclipped clip-state runs');
+  for (const run of envDirect.draws) assert.equal(run.clipDeleted, false, 'every run samples a live clip texture');
+  const directDraw = {
+    ...envDirect.draws[envDirect.draws.length - 1],
+    instances: envDirect.draws.flatMap((run) => run.instances),
+  };
+  directDraw.instanceCount = directDraw.instances.length;
   assert.equal(directDraw.instanceCount, 5);
   assert.equal(directDraw.clipDeleted, false, 'draw samples a live clip texture');
   const directUpload = latestUploadFor(envDirect, directDraw.clipTex);
@@ -881,10 +886,14 @@ test('M1420 Task B3: renderer direct/repacked draw and prepacked path both bind 
   };
   drawPlanView(rendererPre, prepackedView, cumulativePacked);
   rendererPre.endFrame();
-  assert.equal(envPre.draws.length, 1);
-  const preDraw = envPre.draws[0];
+  assert.equal(envPre.draws.length, 3, 'stencil clip splits into plain + left/right clip-state runs');
+  for (const run of envPre.draws) assert.equal(run.clipDeleted, false);
+  const preDraw = {
+    ...envPre.draws[envPre.draws.length - 1],
+    instances: envPre.draws.flatMap((run) => run.instances),
+  };
+  preDraw.instanceCount = preDraw.instances.length;
   assert.equal(preDraw.instanceCount, 5);
-  assert.equal(preDraw.clipDeleted, false);
   const preUpload = latestUploadFor(envPre, preDraw.clipTex);
   assert.ok(preUpload, 'prepacked cumulative draw uploads + binds the shared clip table');
   assert.deepEqual(preDraw.instances.map((i) => i.params[3] & CLIP_FLAG), [0, CLIP_FLAG, CLIP_FLAG, CLIP_FLAG, CLIP_FLAG], 'prepacked cumulative instances keep CLIP_PATH flags');
@@ -1063,8 +1072,13 @@ test('M1420 Task B5 P2-1: spread target packOptions share clip slots across cumu
   };
   drawPlanView(renderer, prepackedView, finalView);
   renderer.endFrame();
-  assert.equal(env.draws.length, 1);
-  const draw = env.draws[0];
+  assert.equal(env.draws.length, 4, 'stencil clip splits into plain + A/B/C clip-state runs');
+  for (const run of env.draws) assert.equal(run.clipDeleted, false, 'every run samples a live clip table texture');
+  const draw = {
+    ...env.draws[env.draws.length - 1],
+    instances: env.draws.flatMap((run) => run.instances),
+  };
+  draw.instanceCount = draw.instances.length;
   assert.equal(draw.instanceCount, 8);
   assert.equal(draw.clipDeleted, false, 'draw samples a live clip table texture');
   const upload = latestUploadFor(env, draw.clipTex);

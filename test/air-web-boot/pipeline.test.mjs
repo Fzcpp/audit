@@ -75,14 +75,14 @@ test('canvas2d render drains game rAF first, uploads the canvas, presents under 
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     const result = boot.render(100);
     assert.equal(result.rendered, true);
     assert.equal(result.uploaded, true);
     assert.equal(result.drainedCallbacks, 1);
     assert.equal(result.frameIndex, 1);
     assert.equal(result.timestamp, 100);
-    assert.equal(result.mode, 'canvas2d');
+    assert.equal(result.mode, 'webgl2');
     assert.deepEqual(events, [
       'game-raf:100',
       'presenter:upload',
@@ -98,7 +98,7 @@ test('canvas2d render drains game rAF first, uploads the canvas, presents under 
     assert.equal(presentCtxs[0].handle, boot.runtimeHandle);
     assert.equal(presentCtxs[0].renderer, stubAssembly.instances[0].renderer);
     assert.equal(presentCtxs[0].timestamp, 100);
-    assert.equal(presentCtxs[0].mode, 'canvas2d');
+    assert.equal(presentCtxs[0].mode, 'webgl2');
     assert.equal(presentCtxs[0].doc, boot.doc);
 
     events.length = 0;
@@ -125,7 +125,7 @@ test('canvas2d render drains game rAF first, uploads the canvas, presents under 
       uploadedFrames: 2,
       presentCalls: 2,
       presentedFrames: 2,
-      sharedGlFrames: 0,
+      sharedGlFrames: 2,
       sharedGlPresentedFrames: 2,
       // M840: each presented tick drained exactly one game rAF callback.
       drainedCallbacks: 2,
@@ -218,24 +218,25 @@ test('drawGameTexture hook draws the uploaded texture inside beginFrame, and mis
   }
 });
 
-test('dom-ui mode renders the assembly without creating a presenter or uploading canvas', async () => {
+test('unified path renders a DOM page with an unused canvas through the shared WebGL2 pipeline', async () => {
   const events = [];
   const html = '<html><body><div id="menu">menu</div><canvas id="c"></canvas></body></html>';
   const { boot, stubAssembly } = makeGameBoot({
     html,
     baseUrl: undefined,
-    mode: 'dom-ui',
     assemblyOptions: { events },
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
-    assert.equal(boot.presenter, null);
-    assert.deepEqual(boot.uploadMainCanvas(), { uploaded: false, reason: 'mode' });
+    assert.equal(boot.mode, 'webgl2');
+    assert.equal(boot.detectedMode, 'webgl2');
+    // A page canvas that never bound a 2d context (and has no presenter intent) stays an
+    // unused canvas: no 2D presenter or Game2DTextureNode upload is created for it.
+    assert.equal(boot.presenter, null, 'no 2D presenter for an unbound canvas');
+    assert.deepEqual(boot.uploadMainCanvas(), { uploaded: false, reason: 'no-2d-context' });
     const result = boot.render(12);
     assert.equal(result.rendered, true);
-    assert.equal(result.uploaded, false);
-    assert.equal(result.upload, null);
+    assert.equal(result.mode, 'webgl2');
     assert.deepEqual(stubAssembly.instances[0].record.renderFrameCalls, [12]);
     assert.deepEqual(events, [
       'assembly:renderFrame',
@@ -243,12 +244,6 @@ test('dom-ui mode renders the assembly without creating a presenter or uploading
       'assembly:drawPlan',
       'assembly:endFrame',
     ]);
-    assert.equal(boot.getDiagnostics().frames.uploadCalls, 0);
-    assert.equal(boot.getDiagnostics().frames.presentCalls, 0);
-    const viaFrame = boot.frame(14);
-    assert.equal(viaFrame.frameIndex, 2);
-    assert.equal(viaFrame.rendered, true);
-    assert.deepEqual(stubAssembly.instances[0].record.renderFrameCalls, [12, 14]);
   } finally {
     boot.dispose();
   }
@@ -268,14 +263,14 @@ test('webgl2-3d mode injects clear:false into renderer.beginFrame unless clearOn
   const first = makeGameBoot({
     html,
     baseUrl: undefined,
-    mode: 'webgl2-3d',
+    mode: 'webgl2',
     evaluator: evaluator.evaluate,
     assemblyOptions: { events },
   });
   try {
     await first.boot.init();
-    assert.equal(first.boot.mode, 'webgl2-3d');
-    assert.equal(first.boot.detectedMode, 'webgl2-3d');
+    assert.equal(first.boot.mode, 'webgl2');
+    assert.equal(first.boot.detectedMode, 'webgl2');
     assert.equal(first.boot.presenter, null);
     assert.equal(first.boot.noClearMode, true);
     first.boot.render(9);
@@ -292,7 +287,7 @@ test('webgl2-3d mode injects clear:false into renderer.beginFrame unless clearOn
     baseUrl: undefined,
     options: {
       html,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       clearOnWebGL2: true,
       evaluator: evaluator.evaluate,
       deps: { createAssembly: secondStub },
@@ -660,7 +655,7 @@ test('options.clearColor is injected into renderer.beginFrame for boot-owned fra
     baseUrl: undefined,
     options: {
       html: '<html><body><div style="width:20px;height:20px;background:#fff"></div></body></html>',
-      mode: 'dom-ui',
+      mode: 'webgl2',
       clearColor: [0.1, 0.2, 0.3, 1],
       deps: { createAssembly: stubAssembly },
     },

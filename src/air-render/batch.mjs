@@ -513,6 +513,28 @@ export class GradientTableBuilder {
     return this._data;
   }
 
+  // Normalized shape stored at `slot` (for stencil clip geometry / diagnostics).
+  shapeAt(slot) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= this._shapes.length) return null;
+    const shape = this._shapes[slot];
+    if (!shape) return null;
+    if (shape.type === 'polygon') {
+      return { type: 'polygon', fillRule: shape.fillRule, points: shape.points.map((pt) => [pt[0], pt[1]]) };
+    }
+    if (shape.type === 'inset') {
+      return {
+        type: 'inset',
+        rect: shape.rect.slice(),
+        round: {
+          horizontal: shape.round.horizontal.slice(),
+          vertical: shape.round.vertical.slice(),
+        },
+      };
+    }
+    if (shape.type === 'circle') return { type: 'circle', center: shape.center.slice(), radius: shape.radius };
+    return { type: 'ellipse', center: shape.center.slice(), radiusX: shape.radiusX, radiusY: shape.radiusY };
+  }
+
   reset() {
     this._map.clear();
     this._stopCount = 0;
@@ -1799,13 +1821,20 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   } catch (_e) {
     clipSlotRaw = undefined;
   }
-  const hasValidClipShape = clipShapeRaw !== null && normalizeResolvedClipShape(clipShapeRaw) !== null;
+  let hasValidClipShape = false;
+  if (clipShapeRaw !== null) {
+    // Fail closed: a present-but-invalid clip shape never silently drops the
+    // clip and paints the element unclipped.
+    const normalizedClip = normalizeResolvedClipShape(clipShapeRaw);
+    if (normalizedClip === null) throw clipShapeInvalidError(clipShapeRaw);
+    hasValidClipShape = true;
+  }
   const hasClipSlot = typeof clipSlotRaw === 'number' && Number.isFinite(clipSlotRaw) && Math.round(clipSlotRaw) >= 0;
   if (hasValidClipShape || hasClipSlot) {
     flags |= INSTANCE_FLAGS.CLIP_PATH;
   } else if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
     const packedAux = Math.round(finiteOr(paramsRaw ? paramsRaw[2] : pick('auxHandle'), -1));
-    if (clipShapeRaw !== null || !(packedAux >= 0)) flags &= ~INSTANCE_FLAGS.CLIP_PATH;
+    if (!(packedAux >= 0)) flags &= ~INSTANCE_FLAGS.CLIP_PATH;
   }
 
   // M820 gradient-through-glyph fill (background-clip:text): GLYPH-only.
@@ -4053,16 +4082,13 @@ function applyClipSlotToInstance(target, instanceIndex, rawShape, preSlot, clipT
   let slot = -1;
   if (rawShape !== null && rawShape !== undefined) {
     slot = clipTableBuilder.addShape(rawShape);
+    if (slot < 0) throw clipShapeInvalidError(rawShape);
   } else if (typeof preSlot === 'number' && preSlot >= 0) {
     slot = preSlot;
   }
   if (slot >= 0) {
     target[base + OFF_AUX] = slot;
     target[base + OFF_FLAGS] = Math.round(target[base + OFF_FLAGS]) | INSTANCE_FLAGS.CLIP_PATH;
-  } else if (rawShape !== null && rawShape !== undefined) {
-    // Present-but-invalid shape: fail closed to rect-only (clip dropped).
-    target[base + OFF_FLAGS] = Math.round(target[base + OFF_FLAGS]) & ~INSTANCE_FLAGS.CLIP_PATH;
-    target[base + OFF_AUX] = -1;
   }
   // No clip input at all: leave auxHandle/flags byte-identical (gradTables
   // indexing and prepacked callers rely on auxHandle being untouched).
@@ -4549,6 +4575,15 @@ function emptyClipShape() {
 // interning and CPU coverage all fail fast with this code instead of
 // silently dropping to unclipped paint.
 export const CLIP_POLYGON_POINTS_EXCEEDED = 'CLIP_POLYGON_POINTS_EXCEEDED';
+export const CLIP_SHAPE_INVALID = 'CLIP_SHAPE_INVALID';
+
+function clipShapeInvalidError(shape) {
+  const error = new RangeError(
+    `clip shape is invalid or unsupported (type=${shape && typeof shape === 'object' ? String(shape.type) : typeof shape})`,
+  );
+  error.code = CLIP_SHAPE_INVALID;
+  return error;
+}
 
 function clipPolygonOverflowError(pointCount) {
   const error = new RangeError(
@@ -4690,7 +4725,7 @@ export function normalizeResolvedClipShape(shape) {
 // uDpr in the shader).
 export function clipShapeCoveragePx(shape, x, y) {
   const normalized = normalizeResolvedClipShape(shape);
-  if (normalized === null) return 1;
+  if (normalized === null) return 0;
   const px = Number(x);
   const py = Number(y);
   if (!Number.isFinite(px) || !Number.isFinite(py)) return 0;
@@ -4772,6 +4807,7 @@ export class ClipShapeTableBuilder {
     this._width = clipTableWidthTexelsForMaxPoints(this._capacityPoints);
     this._data = new Float32Array(this._capacityRows * this._width * 4);
     this._map = new Map();
+    this._shapes = [];
     this._shapeCount = 0;
     this.version = 1;
     this._descriptor = {
@@ -4803,11 +4839,34 @@ export class ClipShapeTableBuilder {
     return this._data;
   }
 
+  // Normalized shape stored at `slot` (for stencil clip geometry / diagnostics).
+  shapeAt(slot) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= this._shapes.length) return null;
+    const shape = this._shapes[slot];
+    if (!shape) return null;
+    if (shape.type === 'polygon') {
+      return { type: 'polygon', fillRule: shape.fillRule, points: shape.points.map((pt) => [pt[0], pt[1]]) };
+    }
+    if (shape.type === 'inset') {
+      return {
+        type: 'inset',
+        rect: shape.rect.slice(),
+        round: {
+          horizontal: shape.round.horizontal.slice(),
+          vertical: shape.round.vertical.slice(),
+        },
+      };
+    }
+    if (shape.type === 'circle') return { type: 'circle', center: shape.center.slice(), radius: shape.radius };
+    return { type: 'ellipse', center: shape.center.slice(), radiusX: shape.radiusX, radiusY: shape.radiusY };
+  }
+
   reset() {
     // Grow-only width/rows: keep `_width`, `_capacityPoints` and
     // `_capacityRows` so a frame with smaller polygons reuses the grown row
     // stride (and the same GL texture) instead of shrinking every frame.
     this._map.clear();
+    this._shapes = [];
     this._shapeCount = 0;
     this.version += 1;
     this._sync();
@@ -4929,6 +4988,7 @@ export class ClipShapeTableBuilder {
       data[rowBase + 6] = normalized.radiusX;
       data[rowBase + 7] = normalized.radiusY;
     }
+    this._shapes[slot] = normalized;
     this._shapeCount += 1;
     this._map.set(key, slot);
     this.version += 1;
@@ -5515,6 +5575,70 @@ function isPlainObjectItem(item) {
   return item !== null && typeof item === 'object' && !ArrayBuffer.isView(item) && !Array.isArray(item);
 }
 
+// Read a normalized clip shape back out of a clip table descriptor/owner at
+// `slot` (fail-closed: unknown/out-of-range slot returns null).
+export function readClipShapeFromTable(table, slot) {
+  if (!table || !Number.isInteger(slot) || slot < 0) return null;
+  const norm = normalizeClipTableInput(table);
+  if (!norm) return null;
+  if (norm.owner && typeof norm.owner.shapeAt === 'function') {
+    const shape = norm.owner.shapeAt(slot);
+    if (shape) return shape;
+  }
+  if (!norm.isData || !norm.data) return null;
+  if (slot >= norm.height) return null;
+  const width = norm.width;
+  const data = norm.data;
+  const rowBase = slot * width * 4;
+  if (rowBase + 4 > data.length) return null;
+  const kind = Math.round(data[rowBase]);
+  const fillRuleValue = Math.round(data[rowBase + 1]);
+  const pointCount = Math.round(data[rowBase + 2]);
+  if (kind === CLIP_SHAPE_KIND.POLYGON) {
+    if (pointCount < 3) return null;
+    const points = [];
+    for (let i = 0; i < pointCount; i += 1) {
+      const base = rowBase + (1 + i * 2) * 4;
+      if (base + 1 >= data.length) return null;
+      points.push([data[base], data[base + 1]]);
+    }
+    return {
+      type: 'polygon',
+      fillRule: fillRuleValue === CLIP_FILL_RULE.EVENODD ? 'evenodd' : 'nonzero',
+      points,
+    };
+  }
+  if (kind === CLIP_SHAPE_KIND.INSET) {
+    if (rowBase + 16 > data.length) return null;
+    return {
+      type: 'inset',
+      rect: [data[rowBase + 4], data[rowBase + 5], data[rowBase + 6], data[rowBase + 7]],
+      round: {
+        horizontal: [data[rowBase + 8], data[rowBase + 9], data[rowBase + 10], data[rowBase + 11]],
+        vertical: [data[rowBase + 12], data[rowBase + 13], data[rowBase + 14], data[rowBase + 15]],
+      },
+    };
+  }
+  if (kind === CLIP_SHAPE_KIND.CIRCLE) {
+    if (rowBase + 8 > data.length) return null;
+    return {
+      type: 'circle',
+      center: [data[rowBase + 4], data[rowBase + 5]],
+      radius: data[rowBase + 6],
+    };
+  }
+  if (kind === CLIP_SHAPE_KIND.ELLIPSE) {
+    if (rowBase + 8 > data.length) return null;
+    return {
+      type: 'ellipse',
+      center: [data[rowBase + 4], data[rowBase + 5]],
+      radiusX: data[rowBase + 6],
+      radiusY: data[rowBase + 7],
+    };
+  }
+  return null;
+}
+
 export class RenderBatcher {
   constructor(options = {}) {
     const initialCap = nextPowerOfTwo(Math.max(1, Math.floor(finiteOr(options.initialCapacity, 256))));
@@ -5538,6 +5662,28 @@ export class RenderBatcher {
 
   get data() {
     return this._data;
+  }
+
+  // Normalized shape stored at `slot` (for stencil clip geometry / diagnostics).
+  shapeAt(slot) {
+    if (!Number.isInteger(slot) || slot < 0 || slot >= this._shapes.length) return null;
+    const shape = this._shapes[slot];
+    if (!shape) return null;
+    if (shape.type === 'polygon') {
+      return { type: 'polygon', fillRule: shape.fillRule, points: shape.points.map((pt) => [pt[0], pt[1]]) };
+    }
+    if (shape.type === 'inset') {
+      return {
+        type: 'inset',
+        rect: shape.rect.slice(),
+        round: {
+          horizontal: shape.round.horizontal.slice(),
+          vertical: shape.round.vertical.slice(),
+        },
+      };
+    }
+    if (shape.type === 'circle') return { type: 'circle', center: shape.center.slice(), radius: shape.radius };
+    return { type: 'ellipse', center: shape.center.slice(), radiusX: shape.radiusX, radiusY: shape.radiusY };
   }
 
   get capacityInstances() {

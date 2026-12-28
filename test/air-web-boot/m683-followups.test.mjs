@@ -18,9 +18,9 @@ import assert from 'node:assert/strict';
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
-  planPresentSplit,
-  rootBackgroundPrefixCount,
-} from '../../src/air-web-boot/present-split.mjs';
+  buildScenePassGraph,
+  collectRootNodeIds,
+} from '../../src/air-web-boot/scene-pass-graph.mjs';
 import {
   createFakeEnv,
   createRecordingEvaluator,
@@ -100,7 +100,7 @@ test('m683 R1: gated ticks hold game rAF on the shared context; settled ticks dr
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     const gated = boot.render(16);
     assert.equal(gated.rendered, false);
     assert.equal(gated.reason, 'images-pending');
@@ -176,24 +176,20 @@ test('m683 R1/R5: dispose during a presented-tick rAF still aborts cleanly (D3 r
   }
 });
 
-test('m683 R2: rootBackgroundPrefixCount admits ::before, stops at ::after and other pseudos', () => {
-  const rootIds = new Set([10, 11]);
+test('m683 R2: scene pass graph admits ::before, stops at ::after and other pseudos', () => {
+  const htmlNode = { nodeId: 10, tagName: 'HTML', childNodes: [], parentNode: null };
+  const bodyNode = { nodeId: 11, tagName: 'BODY', childNodes: [], parentNode: htmlNode };
+  const canvasNode = { nodeId: 12, tagName: 'CANVAS', childNodes: [], parentNode: bodyNode };
+  htmlNode.childNodes.push(bodyNode);
+  bodyNode.childNodes.push(canvasNode);
+  const doc = { documentElement: htmlNode, body: bodyNode };
   const bg = (nodeId, pseudo) => (pseudo ? { nodeId, pseudo } : { nodeId });
-  // before-only joins the prefix (paints below <canvas>).
-  assert.equal(rootBackgroundPrefixCount([bg(10), bg(11, '::before'), bg(12)], rootIds), 2);
-  // after-only stops the prefix at the root backgrounds.
-  assert.equal(rootBackgroundPrefixCount([bg(10), bg(11, '::after'), bg(12)], rootIds), 1);
-  // before + after: prefix ends at ::after.
-  assert.equal(rootBackgroundPrefixCount([bg(10), bg(11, '::before'), bg(11, '::after'), bg(12)], rootIds), 2);
-  // other pseudos end the prefix too.
-  assert.equal(rootBackgroundPrefixCount([bg(11, '::placeholder'), bg(11)], rootIds), 0);
-  // pseudo-first ::before still counts (present after it, before the suffix).
-  assert.equal(rootBackgroundPrefixCount([bg(11, '::before'), bg(11)], rootIds), 2);
-  const items = [bg(10), bg(11, '::before'), bg(11, '::after'), bg(12)];
-  assert.deepEqual(
-    planPresentSplit({ items, instances: new Float32Array(items.length * INSTANCE_STRIDE_FLOATS) }, rootIds),
-    { prefix: 2, total: 4 },
-  );
+  const insertOf = (items) => buildScenePassGraph({ doc, plan: { items }, mainCanvas: canvasNode, gameKind: '2d' }).insertionIndex;
+  assert.equal(insertOf([bg(10), bg(11, '::before'), bg(12)]), 2, 'before-only joins the below-canvas prefix');
+  assert.equal(insertOf([bg(10), bg(11, '::after'), bg(12)]), 1, 'after-only stops the prefix at the root backgrounds');
+  assert.equal(insertOf([bg(10), bg(11, '::before'), bg(11, '::after'), bg(12)]), 2, 'before + after: prefix ends at ::after');
+  assert.equal(insertOf([bg(11, '::placeholder'), bg(11)]), 0, 'other pseudos end the prefix too');
+  assert.equal(insertOf([bg(11, '::before'), bg(11)]), 2, 'pseudo-first ::before still counts');
 });
 
 test('m683 R2: boot-level canvas2d present sits between body::before and body::after', async () => {
@@ -235,7 +231,7 @@ test('m683 R2: boot-level canvas2d present sits between body::before and body::a
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: createRecordingEvaluator().evaluate,
       present() { trace.push({ kind: 'present' }); },
       deps: { createAssembly: wrappedCreateAssembly, createPresenter: createStubPresenterFactory() },
@@ -262,7 +258,7 @@ test('m683 R3: presentGameCanvas falls back to the active render tick on drawFn 
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: createRecordingEvaluator().evaluate,
       drawGameTexture() { banner.push('drawFn-called'); },
       deps: {
@@ -311,7 +307,7 @@ test('m683 R3: presentGameCanvas falls back to the active render tick on drawFn 
     baseUrl: BASE,
     options: {
       html: CANVAS_HTML,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: wrappedB, createPresenter: presenterFactoryB },
     },

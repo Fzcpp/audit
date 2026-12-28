@@ -205,16 +205,21 @@ function planWith(spec) {
   return { items, instances, count: items.length, itemCount: items.length };
 }
 
-function makeOverlayPlan() {
+function makeOverlayPlan(doc) {
+  const rootIds = doc && typeof doc === 'object'
+    ? [doc.documentElement, doc.body].map((n) => (n ? (n.nodeId ?? n.id ?? -1) : -1))
+    : [11, 12];
+  const bodyId = Number.isInteger(rootIds[0]) && rootIds[0] >= 0 ? rootIds[0] : 11;
+  const htmlId = Number.isInteger(rootIds[1]) && rootIds[1] >= 0 ? rootIds[1] : 12;
   return planWith([
-    { nodeId: 11, kind: 1, role: 'background', label: 'body-bg', rect: VP, color: [0.04, 0.05, 0.15, 1], _a: 1 },
-    { nodeId: 12, kind: 1, role: 'background', label: 'html-bg', rect: VP, color: [0.04, 0.05, 0.15, 1], _a: 1 },
-    { nodeId: 13, kind: 2, role: 'gradient', label: 'panel-grad', rect: [10, 10, 300, 120], color: [0.2, 0.3, 0.4, 0.4], _a: 0.4 },
-    { nodeId: 14, kind: 1, role: 'box', label: 'hud-pill', rect: [20, 20, 120, 36], color: [0.1, 0.2, 0.3, 0.8], _a: 0.8 },
+    { nodeId: bodyId, kind: 1, role: 'background', label: 'body-bg', rect: VP, color: [0.04, 0.05, 0.15, 1], _a: 1 },
+    { nodeId: htmlId, kind: 1, role: 'background', label: 'html-bg', rect: VP, color: [0.04, 0.05, 0.15, 1], _a: 1 },
+    { nodeId: 900013, kind: 2, role: 'gradient', label: 'panel-grad', rect: [10, 10, 300, 120], color: [0.2, 0.3, 0.4, 0.4], _a: 0.4 },
+    { nodeId: 900014, kind: 1, role: 'box', label: 'hud-pill', rect: [20, 20, 120, 36], color: [0.1, 0.2, 0.3, 0.8], _a: 0.8 },
   ]);
 }
 
-async function createRoundTripBoot({ mode = 'webgl2-3d', onGameFrame, onBeforeThreeSetup, clearOnWebGL2 } = {}) {
+async function createRoundTripBoot({ mode = 'webgl2', onGameFrame, onBeforeThreeSetup, clearOnWebGL2 } = {}) {
   const gl = createStatefulGameGL();
   const envBundle = createFakeEnv({ gl, width: WIDTH, height: HEIGHT, dpr: 1 });
   const state = {
@@ -265,7 +270,7 @@ async function createRoundTripBoot({ mode = 'webgl2-3d', onGameFrame, onBeforeTh
         state.airDrawVaoSamples.length = 0;
         state.inAirSuffix = false;
         renderer.beginFrame({ timestamp: ts, clear: false });
-        const plan = makeOverlayPlan();
+        const plan = makeOverlayPlan(assemblyOptions.doc || doc);
         const out = renderer.drawPlan(plan, { buffer: plan.instances, instanceCount: plan.items.length }, { timestamp: ts, viewport: { width: WIDTH, height: HEIGHT, dpr: 1 } });
         renderer.endFrame({ timestamp: ts });
         return { rendered: true, instanceCount: out ? out.instanceCount : plan.count, drawCalls: out ? out.drawCalls : 1 };
@@ -327,7 +332,7 @@ test('ThreeLike multi-frame round-trip: viewport 1000x900, SRC_ALPHA/ONE additiv
   });
   const { boot, gl, three, renderer } = state;
   try {
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     const threeVao = state.threeHandles.vao;
     const threeProg = state.threeHandles.program;
 
@@ -487,7 +492,7 @@ test('initial defaulting: 1x1 default viewport defaults to drawingBuffer size on
 
 test('minimal mock GL (no getParameter / throwing optional params) and non-shared mode never throw or leak AIR VAO', async () => {
   const gl = createStatefulGameGL();
-  const state = await createRoundTripBoot({ mode: 'canvas2d' });
+  const state = await createRoundTripBoot({ mode: 'webgl2' });
   try {
     state.boot.render(16);
     assert.equal(state.three.jsCacheCalls.viewport >= 1, true);

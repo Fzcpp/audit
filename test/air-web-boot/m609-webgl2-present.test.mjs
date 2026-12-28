@@ -56,7 +56,7 @@ function ownedHostBoot(envBundle, extraOptions = {}) {
     options: {
       html: GL_HTML,
       evaluator: glEvaluator().evaluate,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       ...extraOptions,
       deps: {
         createAssembly: createStubAssemblyFactory({}),
@@ -111,13 +111,13 @@ test('rendered webgl2-3d frames flush the shared context once and count as share
     options: {
       html: GL_HTML,
       evaluator: glEvaluator().evaluate,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       deps: { createAssembly: createStubAssemblyFactory({}) },
     },
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.getSharedWebGLContext(), envBundle.gl);
     assert.equal(boot.render(10).rendered, true);
     assert.equal(boot.render(26).rendered, true);
@@ -145,7 +145,7 @@ test('a throwing shared-GL flush is recorded and does not fail the frame', async
     options: {
       html: GL_HTML,
       evaluator: glEvaluator().evaluate,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       deps: { createAssembly: createStubAssemblyFactory({}) },
     },
   });
@@ -163,7 +163,7 @@ test('a throwing shared-GL flush is recorded and does not fail the frame', async
   }
 });
 
-test('canvas2d frames do not flush the shared GL and keep presenter accounting unchanged', async () => {
+test('2D canvas frames also present on the shared GL and flush once per rendered frame', async () => {
   const envBundle = createFakeEnv();
   const flush = countingFlush(envBundle.gl);
   const evaluator = createRecordingEvaluator({
@@ -182,12 +182,13 @@ test('canvas2d frames do not flush the shared GL and keep presenter accounting u
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.render(10).rendered, true);
-    assert.equal(flush.calls, 0, 'the shared-GL flush is webgl2-3d only');
+    assert.equal(flush.calls, 1, 'the unified shared-GL path flushes once per rendered frame');
     const frames = boot.getDiagnostics().frames;
-    assert.equal(frames.sharedGlFrames, 0);
-    assert.equal(frames.sharedGlPresentedFrames, frames.presentedFrames);
+    assert.equal(frames.sharedGlFrames, 1);
+    assert.equal(frames.sharedGlPresentedFrames, 1);
+    assert.equal(frames.uploadedFrames, 1);
   } finally {
     boot.dispose();
   }

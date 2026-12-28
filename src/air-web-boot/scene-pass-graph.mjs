@@ -1,0 +1,299 @@
+/**
+ * Unified WebGL2 scene pass graph for air-web-boot (Phase D, blueprint §4).
+ *
+ * The single ordered pass list derives deterministically from the live document tree and the
+ * render plan paint order. It replaces the retired root-prefix/veil/role heuristic splitter:
+ *
+ *   [root / below-canvas DOM pass] -> [Game3DNode | Game2DTextureNode] -> [overlay DOM pass]
+ *
+ * The game node is inserted at the main canvas element's DOM paint position, computed from the
+ * document preorder rank (root element backgrounds and ancestors paint below the canvas; the
+ * canvas's own and later subtrees paint above it). No colour/alpha/role guessing is involved:
+ * an item is below the game node only when its node is an ancestor of the main canvas or
+ * precedes the canvas in document order. Root `::after` and later pseudo content always paint
+ * above the canvas.
+ *
+ * Also exports the pure plan-slicing helpers used by the boot wrapped drawPlan (sliced plan and
+ * packed views with mirror remapping) and the packed-instance bounds helper used by cumulative
+ * backdrop segment replays.
+ */
+
+import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
+
+export { INSTANCE_STRIDE_FLOATS };
+
+function nodeIdOf(node) {
+  if (!node || typeof node !== 'object') return -1;
+  if (Number.isInteger(node.nodeId) && node.nodeId >= 0) return node.nodeId;
+  if (Number.isInteger(node.id) && node.id >= 0) return node.id;
+  return -1;
+}
+
+/**
+ * Collect the document root element node ids (`documentElement` / `body`) for diagnostics and
+ * deterministic pass construction.
+ */
+export function collectRootNodeIds(doc) {
+  const ids = new Set();
+  if (!doc || typeof doc !== 'object') return ids;
+  for (const node of [doc.documentElement, doc.body]) {
+    const id = nodeIdOf(node);
+    if (id >= 0) ids.add(id);
+  }
+  return ids;
+}
+
+function walkRank(root, visit) {
+  if (!root || typeof root !== 'object') return;
+  const stack = [root];
+  let guard = 0;
+  while (stack.length > 0 && guard < 200000) {
+    guard += 1;
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    visit(node);
+    const kids = Array.isArray(node.childNodes) ? node.childNodes : null;
+    if (!kids) continue;
+    for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+}
+
+function collectAncestorIds(node) {
+  const ids = new Set();
+  let cur = node && typeof node === 'object' ? node.parentNode : null;
+  let guard = 0;
+  while (cur && typeof cur === 'object' && guard < 1024) {
+    const id = nodeIdOf(cur);
+    if (id >= 0) ids.add(id);
+    cur = cur.parentNode;
+    guard += 1;
+  }
+  return ids;
+}
+
+/**
+ * Build the deterministic ordered scene pass graph for one render tick.
+ *
+ * @param {object} input
+ * @param {object|null} input.doc      live VirtualDocument (single tree)
+ * @param {object|null} input.plan     renderer draw input carrying `items`
+ * @param {object|null} input.mainCanvas main game canvas element (or null)
+ * @param {'3d'|'2d'|'none'} input.gameKind game node kind inserted into the graph
+ * @returns {{ passKind: '3d'|'2d'|'none', insertionIndex: number, total: number,
+ *             rootIds: Set<number>, passes: object[] }}
+ */
+export function buildScenePassGraph(input = {}) {
+  const doc = input.doc && typeof input.doc === 'object' ? input.doc : null;
+  const plan = input.plan && typeof input.plan === 'object' ? input.plan : null;
+  const items = plan && Array.isArray(plan.items) ? plan.items : [];
+  const total = items.length;
+  const mainCanvas = input.mainCanvas && typeof input.mainCanvas === 'object' ? input.mainCanvas : null;
+  const gameKind = input.gameKind === '3d' || input.gameKind === '2d' ? input.gameKind : 'none';
+  const rootIds = collectRootNodeIds(doc);
+  let insertionIndex = 0;
+  if (mainCanvas && total > 0 && gameKind !== 'none') {
+    const ranks = new Map();
+    let rank = 0;
+    if (doc && doc.documentElement) {
+      walkRank(doc.documentElement, (node) => {
+        const id = nodeIdOf(node);
+        if (id >= 0 && !ranks.has(id)) {
+          ranks.set(id, rank);
+          rank += 1;
+        }
+      });
+    }
+    const canvasRank = nodeIdOf(mainCanvas) >= 0 ? ranks.get(nodeIdOf(mainCanvas)) : undefined;
+    const ancestorIds = collectAncestorIds(mainCanvas);
+    let count = 0;
+    while (count < total) {
+      const item = items[count];
+      if (!item || typeof item !== 'object') break;
+      const pseudo = item.pseudo;
+      if (pseudo !== undefined && pseudo !== null && pseudo !== '::before') break;
+      const nodeId = Number.isInteger(item.nodeId) ? item.nodeId : nodeIdOf(item);
+      if (!Number.isInteger(nodeId)) break;
+      if (rootIds.has(nodeId)) {
+        count += 1;
+        continue;
+      }
+      if (ancestorIds.has(nodeId)) {
+        count += 1;
+        continue;
+      }
+      const itemRank = ranks.get(nodeId);
+      if (itemRank === undefined || canvasRank === undefined || itemRank >= canvasRank) break;
+      count += 1;
+    }
+    insertionIndex = count;
+  }
+  const passes = [];
+  if (gameKind === 'none') {
+    passes.push({ kind: 'game', label: 'GameDrain', start: 0, end: 0 });
+  }
+  if (insertionIndex > 0) {
+    passes.push({ kind: 'dom', label: 'root-background', start: 0, end: insertionIndex });
+  }
+  if (gameKind !== 'none') {
+    passes.push({
+      kind: gameKind === '3d' ? 'game3d' : 'game2d',
+      label: gameKind === '3d' ? 'Game3DNode' : 'Game2DTextureNode',
+      start: insertionIndex,
+      end: insertionIndex,
+    });
+  }
+  if (insertionIndex < total) {
+    passes.push({ kind: 'dom', label: 'overlay', start: insertionIndex, end: total });
+  }
+  return { passKind: gameKind, insertionIndex, total, rootIds, passes };
+}
+
+/**
+ * Count the instances actually packed into a draw input's buffer, bounded by `items.length`
+ * and the buffer length. Cumulative backdrop segments carry the full `items` array while
+ * `count`/`instanceCount` and `instances` hold only the cumulative packed prefix.
+ */
+export function bufferedInstanceCount(planArg) {
+  if (!planArg || typeof planArg !== 'object') return 0;
+  const items = Array.isArray(planArg.items) ? planArg.items : null;
+  const instances = ArrayBuffer.isView(planArg.instances) ? planArg.instances : null;
+  if (!items || !instances) return 0;
+  const total = items.length;
+  if (total === 0) return 0;
+  const declared = planArg.count !== undefined ? planArg.count : planArg.instanceCount;
+  const raw = Number.isInteger(declared) && declared >= 0
+    ? declared
+    : Math.floor(instances.length / INSTANCE_STRIDE_FLOATS);
+  if (!Number.isInteger(raw) || raw <= 0) return 0;
+  return Math.min(total, raw, Math.floor(instances.length / INSTANCE_STRIDE_FLOATS));
+}
+
+function withoutPrecomputedBatches(source) {
+  const copy = { ...source };
+  delete copy.batches;
+  delete copy.batchesInfo;
+  return copy;
+}
+
+function remapIndex(index, start, count) {
+  return Number.isInteger(index) && index >= start && index < start + count ? index - start : -1;
+}
+
+function sliceMirrorEntries(entries, start, end) {
+  if (!Array.isArray(entries)) return entries;
+  const count = end - start;
+  const out = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.itemIndex)) continue;
+    const mapped = remapIndex(entry.itemIndex, start, count);
+    if (mapped < 0) continue;
+    out.push({ ...entry, itemIndex: mapped });
+  }
+  return out;
+}
+
+function sliceTextRunMirror(runs, start, end) {
+  if (!Array.isArray(runs)) return runs;
+  const count = end - start;
+  const out = [];
+  for (const run of runs) {
+    if (!run || typeof run !== 'object' || !Number.isInteger(run.instanceIndex)) continue;
+    const mapped = remapIndex(run.instanceIndex, start, count);
+    if (mapped < 0) continue;
+    out.push({ ...run, instanceIndex: mapped });
+  }
+  return out;
+}
+
+function sliceBackgroundLayersMirror(entries, start, end) {
+  if (!Array.isArray(entries)) return entries;
+  const count = end - start;
+  const out = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const layers = [];
+    if (Array.isArray(entry.layers)) {
+      for (const layer of entry.layers) {
+        if (!layer || typeof layer !== 'object' || !Number.isInteger(layer.itemIndex)) continue;
+        const mapped = remapIndex(layer.itemIndex, start, count);
+        if (mapped >= 0) layers.push({ ...layer, itemIndex: mapped });
+      }
+    }
+    if (layers.length === 0) continue;
+    const mappedEntry = { ...entry, layers };
+    if (Number.isInteger(entry.itemIndex)) {
+      const mapped = remapIndex(entry.itemIndex, start, count);
+      if (mapped >= 0) mappedEntry.itemIndex = mapped;
+      else delete mappedEntry.itemIndex;
+    }
+    out.push(mappedEntry);
+  }
+  return out;
+}
+
+/**
+ * Slice a renderer draw view to `items[start..end)` while keeping plan/packed mirrors aligned
+ * (0-based slice indices) and dropping full-plan precomputed batch descriptors.
+ */
+export function sliceDrawPlanView(planArg, packedArg, start, end) {
+  const items = planArg.items.slice(start, end);
+  const count = items.length;
+  const stride = INSTANCE_STRIDE_FLOATS;
+  const instances = planArg.instances.subarray(start * stride, end * stride);
+  const packedSource = packedArg && typeof packedArg === 'object' ? packedArg : null;
+  const packedBuffer = packedSource && ArrayBuffer.isView(packedSource.buffer)
+    && packedSource.buffer.length >= end * stride
+    ? (start === 0 && end * stride === packedSource.buffer.length
+      ? packedSource.buffer
+      : packedSource.buffer.subarray(start * stride, end * stride))
+    : instances;
+  const packed = packedSource
+    ? {
+      ...withoutPrecomputedBatches(packedSource),
+      buffer: packedBuffer,
+      instanceCount: count,
+      strideFloats: stride,
+      floatLength: count * stride,
+      byteLength: count * stride * 4,
+    }
+    : packedSource;
+  const plan = {
+    ...withoutPrecomputedBatches(planArg),
+    items,
+    itemCount: count,
+    instances,
+    count,
+    instanceCount: count,
+    packed: packedSource ? packed : planArg.packed,
+  };
+  const sourcePackedInstances = packedSource && ArrayBuffer.isView(packedSource.buffer)
+    ? Math.floor(packedSource.buffer.length / stride)
+    : -1;
+  const metaAligned = Array.isArray(planArg.meta) && (
+    planArg.meta.length === planArg.items.length
+    || (sourcePackedInstances >= 0 && planArg.meta.length === sourcePackedInstances)
+  );
+  if (metaAligned) {
+    plan.meta = planArg.meta.slice(start, end);
+  } else {
+    delete plan.meta;
+  }
+  if (packed && Array.isArray(packed.meta)) {
+    if (metaAligned) packed.meta = plan.meta;
+    else delete packed.meta;
+  }
+  if ('boxes' in planArg) plan.boxes = sliceMirrorEntries(planArg.boxes, start, end);
+  if ('images' in planArg) plan.images = sliceMirrorEntries(planArg.images, start, end);
+  if ('backdropBlurs' in planArg) plan.backdropBlurs = sliceMirrorEntries(planArg.backdropBlurs, start, end);
+  if ('textRuns' in planArg) plan.textRuns = sliceTextRunMirror(planArg.textRuns, start, end);
+  if ('backgroundLayers' in planArg) plan.backgroundLayers = sliceBackgroundLayersMirror(planArg.backgroundLayers, start, end);
+  if (Array.isArray(planArg.texturePages)) {
+    const pages = new Set();
+    for (let i = start; i < end; i += 1) {
+      const it = planArg.items[i];
+      if (it && Number.isFinite(it.texOrAtlasPage)) pages.add(Math.max(0, Math.trunc(it.texOrAtlasPage)));
+    }
+    plan.texturePages = [...pages].sort((a, b) => a - b);
+  }
+  return { plan, packed };
+}

@@ -104,6 +104,7 @@
  * Pure browser/WeChat-safe JS: zero `node:` imports, zero host globals,
  * zero eval, LF endings.
  */
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import {
   createCompositePrograms,
   buildSeparableKernel,
@@ -216,8 +217,10 @@ function safeGetParameter(gl, pname) {
   if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
   try {
     return gl.getParameter(pname);
-  } catch {
-    return undefined;
+  } catch (err) {
+    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
+    error.cause = err;
+    throw error;
   }
 }
 
@@ -297,16 +300,36 @@ function canCreatePoolFor(gl) {
 
 export function createElementFilterPassError(code, message, details = undefined, cause = undefined, Ctor = Error) {
   const ErrCtor = typeof Ctor === 'function' ? Ctor : Error;
-  const err = new ErrCtor(message);
+  const detailObj = details && typeof details === 'object' ? { ...details } : {};
+  const field = typeof detailObj.stage === 'string' && detailObj.stage.length > 0
+    ? detailObj.stage
+    : (typeof detailObj.phase === 'string' && detailObj.phase.length > 0 ? detailObj.phase : 'ElementFilterPassError');
+  const index = Number.isInteger(detailObj.failedItemIndex) ? detailObj.failedItemIndex : null;
+  const err = new RenderContractError([{
+    index,
+    nodeId: typeof detailObj.nodeId === 'number' || typeof detailObj.nodeId === 'string' ? detailObj.nodeId : null,
+    field,
+    reason: String(message),
+    valueSummary: code,
+  }], 1);
+  // Preserve the structured pass-error surface while staying an instance of RenderContractError.
   err.name = 'ElementFilterPassError';
+  err.message = String(message);
   err.code = code;
-  err.details = details && typeof details === 'object' ? { ...details } : {};
-  if (details && typeof details === 'object') {
-    for (const [key, value] of Object.entries(details)) {
-      if (err[key] === undefined) err[key] = value;
-    }
+  err.details = detailObj;
+  for (const [key, value] of Object.entries(detailObj)) {
+    if (err[key] === undefined) err[key] = value;
   }
   if (cause !== undefined) err.cause = cause;
+  if (Ctor && Ctor !== Error && err instanceof Ctor === false) {
+    // Keep constructor compatibility for callers passing TypeError/RangeError.
+    try { Object.setPrototypeOf(err, Ctor.prototype); } catch { /* keep RenderContractError */ }
+    // Restore RenderContractError identity fields after prototype swap.
+    err.name = 'ElementFilterPassError';
+    err.code = code;
+    err.details = detailObj;
+    if (cause !== undefined) err.cause = cause;
+  }
   return err;
 }
 
@@ -3407,7 +3430,13 @@ export function createElementFilterPass(options = {}) {
           );
         }
       } catch (err) {
-        try { pool.release(handle); } catch { /* best-effort */ }
+        let cleanupErr = null;
+        try { pool.release(handle); } catch (e) { cleanupErr = e; }
+        if (cleanupErr) {
+          const error = new RenderContractError([{ index: null, nodeId: null, field: 'fbo-release', reason: `filter snapshot failure cleanup threw: ${cleanupErr && cleanupErr.message ? cleanupErr.message : String(cleanupErr)}`, valueSummary: null }], 1);
+          error.cause = err;
+          throw error;
+        }
         throw err;
       }
       if (contentCaptured) {

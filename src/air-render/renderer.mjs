@@ -77,6 +77,8 @@ import {
 import {
   MAIN_VERTEX_SHADER,
   MAIN_FRAGMENT_SHADER,
+  STENCIL_CLIP_VERTEX_SHADER,
+  STENCIL_CLIP_FRAGMENT_SHADER,
   INSTANCE_FLAGS,
   CONIC_GRAD_KIND,
   TEXTURE_UNIT_MAIN,
@@ -101,6 +103,8 @@ import {
   ensureClipTableGLTexture,
   normalizeClipTableInput,
   ClipShapeTableBuilder,
+  readClipShapeFromTable,
+  clipShapeCoveragePx,
   unwrapTextureHandle,
   isTextureHandleLike,
   isTexturedRenderKind,
@@ -111,6 +115,8 @@ import {
 // createGLStateCache is the shared ARRAY_BUFFER bind cache). Both modules are
 // pure JS / browser-safe.
 import { mergeByteRanges, createGLStateCache } from '../gpu-uploader/index.mjs';
+import { createStencilClipStack } from './stencil-clip.mjs';
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 
 export const WEBGL2_REQUIRED_METHODS = Object.freeze([
   'createVertexArray',
@@ -1155,6 +1161,8 @@ export class WebGL2InstancedRenderer {
 
     this._lastClip = [0, 0, -1, 0];
     this._hasLastClip = false;
+    this._stencilClipStack = null;
+    this._stencilClipOwned = null;
     this._gradTableCheckedThisFrame = new Set();
     this._clipTableCheckedThisFrame = new Set();
     this._uploadViewSource = null;
@@ -1746,11 +1754,11 @@ export class WebGL2InstancedRenderer {
     // snapshot is missing/invalid (early-return branch below).
     this._invalidateBufferBindingCache();
     // M1077 P1-1: prefer the NEWER snapshot. The persistent external mirror
-    // is refreshed by boot only while webgl2-3d shared-GL handoff is active;
-    // once refreshing stops (canvas2d auto-flip, stand-alone renderer use)
-    // the per-frame _savedState captured at _startFrame is fresher and must
-    // win. In the webgl2-3d boot flow the post-drain capture always stamps
-    // after _startFrame, so boot behavior is unchanged.
+    // is refreshed by boot while shared-GL handoff is active; once refreshing
+    // stops (stand-alone renderer use) the per-frame _savedState captured at
+    // _startFrame is fresher and must win. In the shared-GL boot flow the
+    // post-drain capture always stamps after _startFrame, so boot behavior is
+    // unchanged.
     const externalState = (this._externalGlState && this._externalGlState.valid) ? this._externalGlState : null;
     let saved = this._savedState;
     if (externalState) {
@@ -2510,6 +2518,206 @@ export class WebGL2InstancedRenderer {
     }
   }
 
+  // --- M1484 / Phase D: bit-plane stencil clip stack integration -----------------
+  _clipContractError(field, reason, valueSummary, cause) {
+    const err = new RenderContractError([{
+      index: null,
+      nodeId: null,
+      field,
+      reason: cause && cause.message ? `${reason}: ${cause.message}` : reason,
+      valueSummary: valueSummary === undefined || valueSummary === null ? null : String(valueSummary),
+    }], 1);
+    if (cause !== undefined && cause !== null) err.cause = cause;
+    return err;
+  }
+
+  _ensureStencilClipStack() {
+    if (this._stencilClipStack) return this._stencilClipStack;
+    const gl = this.gl;
+    for (const method of ['enable', 'disable', 'colorMask', 'stencilMask', 'stencilFunc', 'stencilOp',
+      'createProgram', 'createShader', 'shaderSource', 'compileShader', 'linkProgram',
+      'createVertexArray', 'bindVertexArray', 'createBuffer', 'bindBuffer', 'bufferData',
+      'enableVertexAttribArray', 'vertexAttribPointer', 'useProgram', 'drawArrays']) {
+      if (typeof gl[method] !== 'function') {
+        throw this._clipContractError('clip-path', `stencil clip stack requires gl.${method}`, null, null);
+      }
+    }
+    const program = compileShaderProgram(gl, STENCIL_CLIP_VERTEX_SHADER, STENCIL_CLIP_FRAGMENT_SHADER);
+    const vao = gl.createVertexArray();
+    const buffer = gl.createBuffer();
+    const uniforms = {
+      viewport: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uViewport') : null,
+      scroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uClipScroll') : null,
+    };
+    const drawGeometry = (vertices, mode) => {
+      let prevProgram = null;
+      let prevVao = null;
+      let prevBuffer = null;
+      try {
+        if (typeof gl.getParameter === 'function') {
+          prevProgram = gl.getParameter(gl.CURRENT_PROGRAM);
+          prevVao = gl.getParameter(gl.VERTEX_ARRAY_BINDING);
+          prevBuffer = gl.getParameter(gl.ARRAY_BUFFER_BINDING);
+        }
+      } catch {
+        prevProgram = null;
+        prevVao = null;
+        prevBuffer = null;
+      }
+      try {
+        gl.useProgram(program);
+        gl.bindVertexArray(vao);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
+        gl.enableVertexAttribArray(0);
+        gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+        if (uniforms.viewport != null && typeof gl.uniform2f === 'function') {
+          gl.uniform2f(uniforms.viewport, Math.max(1, this.width), Math.max(1, this.height));
+        }
+        if (uniforms.scroll != null && typeof gl.uniform2f === 'function') {
+          gl.uniform2f(uniforms.scroll, this._clipScrollX, this._clipScrollY);
+        }
+        gl.drawArrays(mode, 0, vertices.length / 2);
+      } finally {
+        try {
+          if (typeof gl.useProgram === 'function' && prevProgram !== undefined) gl.useProgram(prevProgram);
+          if (typeof gl.bindVertexArray === 'function' && prevVao !== undefined) gl.bindVertexArray(prevVao);
+          if (typeof gl.bindBuffer === 'function' && prevBuffer !== undefined) {
+            gl.bindBuffer(gl.ARRAY_BUFFER, prevBuffer);
+          }
+        } catch { /* state restore is best-effort; the renderer re-applies its own state */ }
+        this._frameProgram = UNKNOWN;
+        this._vaoBoundThisFrame = false;
+        this._invalidateBufferBindingCache();
+      }
+    };
+    const stack = createStencilClipStack(gl, { drawGeometry });
+    this._stencilClipStack = stack;
+    this._stencilClipOwned = { program, vao, buffer };
+    return stack;
+  }
+
+  _stencilShapeForSlot(clipTableRef, slot) {
+    let shape = null;
+    try {
+      shape = readClipShapeFromTable(clipTableRef, slot);
+    } catch (err) {
+      throw this._clipContractError('clip-path', 'invalid clip table geometry', `slot=${slot}`, err);
+    }
+    if (!shape) {
+      throw this._clipContractError('clip-path', 'missing or invalid clip shape for stencil clip slot', `slot=${slot}`, null);
+    }
+    if (shape.type === 'polygon') {
+      return { kind: 'polygon', points: shape.points, fillRule: shape.fillRule };
+    }
+    if (shape.type === 'inset') {
+      const h = shape.round.horizontal;
+      const v = shape.round.vertical;
+      return {
+        kind: 'inset',
+        rect: shape.rect,
+        radii: [[h[0], v[0]], [h[1], v[1]], [h[2], v[2]], [h[3], v[3]]],
+      };
+    }
+    if (shape.type === 'circle') {
+      return { kind: 'circle', cx: shape.center[0], cy: shape.center[1], rx: shape.radius };
+    }
+    if (shape.type === 'ellipse') {
+      return {
+        kind: 'ellipse',
+        cx: shape.center[0],
+        cy: shape.center[1],
+        rx: shape.radiusX,
+        ry: shape.radiusY,
+      };
+    }
+    throw this._clipContractError('clip-path', 'unsupported clip shape type for stencil clip', shape.type, null);
+  }
+
+  // Draw a contiguous instance range; ranges carrying CLIP_PATH instances are split into
+  // clip-state runs and drawn through the bit-plane stencil clip stack (push -> draw -> pop).
+  _drawInstanceRange(first, n, uploadData, clipTableRef, program) {
+    const gl = this.gl;
+    const stride = INSTANCE_STRIDE_FLOATS;
+    if (n <= 0) return;
+    let hasClip = false;
+    for (let i = 0; i < n; i += 1) {
+      const flags = Math.round(uploadData[(first + i) * stride + PARAMS_OFFSET + 3]);
+      if ((flags & INSTANCE_FLAGS.CLIP_PATH) !== 0) {
+        hasClip = true;
+        break;
+      }
+    }
+    if (!hasClip) {
+      this._trackInstanceClips(uploadData, first, n);
+      this._bindInstanceAttribOffsets(first);
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+      this._recordDrawCall();
+      this._stats.instanceCount += n;
+      return;
+    }
+    const stack = this._ensureStencilClipStack();
+    let i = 0;
+    while (i < n) {
+      const base = (first + i) * stride;
+      const flags = Math.round(uploadData[base + PARAMS_OFFSET + 3]);
+      const clipped = (flags & INSTANCE_FLAGS.CLIP_PATH) !== 0;
+      const slot = Math.round(uploadData[base + PARAMS_OFFSET + 2]);
+      let j = i + 1;
+      while (j < n) {
+        const jBase = (first + j) * stride;
+        const jFlags = Math.round(uploadData[jBase + PARAMS_OFFSET + 3]);
+        const jClipped = (jFlags & INSTANCE_FLAGS.CLIP_PATH) !== 0;
+        const jSlot = Math.round(uploadData[jBase + PARAMS_OFFSET + 2]);
+        if (jClipped !== clipped) break;
+        if (clipped && jSlot !== slot) break;
+        j += 1;
+      }
+      const runLen = j - i;
+      if (!clipped) {
+        this._trackInstanceClips(uploadData, first + i, runLen);
+        this._bindInstanceAttribOffsets(first + i);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
+        this._recordDrawCall();
+        this._stats.instanceCount += runLen;
+      } else {
+        if (slot < 0) {
+          throw this._clipContractError('clip-path', 'CLIP_PATH instance has no clip table slot', `slot=${slot}`, null);
+        }
+        const shape = this._stencilShapeForSlot(clipTableRef, slot);
+        const pushed = stack.push(shape);
+        if (pushed.mode !== 'stencil') {
+          stack.pop();
+          throw this._clipContractError(
+            'clip-path',
+            'clip nesting depth exceeds the stencil bit budget (>7 levels; FBO mask overflow layer unavailable)',
+            `depth=${pushed.depth}`,
+            null,
+          );
+        }
+        try {
+          const descriptor = stack.prepareForContentDraw();
+          try {
+            this._useProgramTracked(program);
+            this._trackInstanceClips(uploadData, first + i, runLen);
+            this._bindInstanceAttribOffsets(first + i);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
+            this._recordDrawCall();
+            this._stats.instanceCount += runLen;
+          } finally {
+            if (descriptor && typeof descriptor.restore === 'function') descriptor.restore();
+          }
+        } finally {
+          stack.pop();
+        }
+        this._frameProgram = UNKNOWN;
+        this._vaoBoundThisFrame = false;
+        this._invalidateBufferBindingCache();
+      }
+      i = j;
+    }
+  }
+
   _scanBatchInstances(instances, first, n) {
     const out = this._scanResult;
     out.needGrad = false;
@@ -2752,7 +2960,7 @@ export class WebGL2InstancedRenderer {
   drawPlan(planArg, packedArg, ctxArg) {
     if (this._inFrame && !this._drawPlanOpenedFrame) {
       // Explicit beginFrame frame: state stays applied across drawPlans;
-      // endFrame (and boot's split-drain bracketing) own the restore.
+      // endFrame (and boot's scene-pass bracketing) own the restore.
       return this._drawPlanImpl(planArg, packedArg, ctxArg);
     }
     const enteredInFrame = this._inFrame;
@@ -3102,8 +3310,9 @@ export class WebGL2InstancedRenderer {
       }
 
       const needClip = b.hasClipPath === true || scan.hasClipPath;
+      const activeClipRef = b.clipTable !== undefined ? b.clipTable : effectivePlanClipTable;
       if (needClip) {
-        const clipRef = b.clipTable !== undefined ? b.clipTable : effectivePlanClipTable;
+        const clipRef = activeClipRef;
         const clipKey = clipRef === null || clipRef === undefined ? null : clipRef;
         let forceClipCheck = true;
         if (clipKey !== null) {
@@ -3116,12 +3325,8 @@ export class WebGL2InstancedRenderer {
       this._applyBatchScissor(b.scissor);
       let drewBatch = false;
       if (!skipBackdrop && !splitMixedPages) {
-        this._trackInstanceClips(uploadData, first, n);
-        this._bindInstanceAttribOffsets(first);
-        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
-        this._recordDrawCall();
+        this._drawInstanceRange(first, n, uploadData, activeClipRef, program);
         drewBatch = true;
-        this._stats.instanceCount += n;
       } else if (splitMixedPages) {
         // G4 split path: contiguous runs keyed by textured page; non-textured
         // instances (BOX/gradients) are page-agnostic and join the current run
@@ -3198,12 +3403,8 @@ export class WebGL2InstancedRenderer {
             }
             if (runInfo.handle) this._bindMainTexture(runInfo.handle);
           }
-          this._trackInstanceClips(uploadData, first + i, runLen);
-          this._bindInstanceAttribOffsets(first + i);
-          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
-          this._recordDrawCall();
+          this._drawInstanceRange(first + i, runLen, uploadData, activeClipRef, program);
           drewBatch = true;
-          this._stats.instanceCount += runLen;
           i = j;
         }
       } else {
@@ -3214,12 +3415,8 @@ export class WebGL2InstancedRenderer {
           if (!isBackdrop && runStart < 0 && i < n) runStart = i;
           if ((isBackdrop || i === n) && runStart >= 0) {
             const runCount = i - runStart;
-            this._trackInstanceClips(uploadData, first + runStart, runCount);
-            this._bindInstanceAttribOffsets(first + runStart);
-            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runCount);
-            this._recordDrawCall();
+            this._drawInstanceRange(first + runStart, runCount, uploadData, activeClipRef, program);
             drewBatch = true;
-            this._stats.instanceCount += runCount;
             runStart = -1;
           }
         }

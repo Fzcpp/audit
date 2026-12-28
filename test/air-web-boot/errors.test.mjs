@@ -43,7 +43,8 @@ test('factory validation rejects missing env, bad options, bad mode/viewport/css
   expectBootError(() => createAirGameBoot({ env: 'nope' }), CODES.ENV_REQUIRED);
   expectBootError(() => createAirGameBoot({ env: [], baseUrl: BASE }), CODES.ENV_REQUIRED);
   expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, options: 'x' }), CODES.INVALID_OPTIONS);
-  expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, options: { mode: 'flash' } }), CODES.MODE_INVALID);
+  // Phase D: the three-mode machine is deleted; a legacy mode option is ignored on the single WebGL2 path.
+  assert.ok(createAirGameBoot({ env, baseUrl: BASE, options: { mode: 'flash' } }).dispose());
   expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, options: { viewport: { width: 0, height: 10, dpr: 1 } } }), CODES.VIEWPORT_INVALID);
   expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, options: { viewport: { width: 10, height: 10, dpr: -1 } } }), CODES.VIEWPORT_INVALID);
   expectBootError(() => createAirGameBoot({ env, baseUrl: BASE, options: { cssTexts: '.a{}' } }), CODES.INVALID_OPTIONS);

@@ -27,6 +27,7 @@ import assert from 'node:assert/strict';
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
+import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 import {
   createFakeEnv,
   createRecordingEvaluator,
@@ -51,7 +52,8 @@ async function flushAsync(turns = 10) {
 // Stub assembly that drives the boot composite hook with a synthetic ctx,
 // exactly like air-runtime does post-drawPlan (M548 ctx shape).
 function compositeDriverAssembly({ events = [], ctxForTick } = {}) {
-  return async (assemblyOptions) => {
+  const instances = [];
+  async function createAssembly(assemblyOptions) {
     const record = { options: assemblyOptions, renderFrameCalls: [] };
     const { buildDocumentFromHtml } = await import('../../src/air-vnode/html-builder.mjs');
     const doc = (assemblyOptions.doc || buildDocumentFromHtml(typeof assemblyOptions.html === 'string' ? assemblyOptions.html : ''));
@@ -83,15 +85,18 @@ function compositeDriverAssembly({ events = [], ctxForTick } = {}) {
       ready: Promise.resolve({ ok: true }),
       dispose() {},
     };
+    instances.push(handle);
     return handle;
-  };
+  }
+  createAssembly.instances = instances;
+  return createAssembly;
 }
 
 // ---------------------------------------------------------------------------
 // G1: no user composite -> boot-owned default pipeline consumes the pass
 // ---------------------------------------------------------------------------
 
-test('m737 G1: without a user composite, boot forwards to a lazily built default pipeline (backdrop items reach it)', async () => {
+test('m737 G1: post-draw backdrop composite fails closed (classic fallback removed; snapshot path owns backdrop)', async () => {
   const envBundle = createFakeEnv();
   const factory = compositeDriverAssembly({
     ctxForTick: (timestamp) => ({
@@ -114,7 +119,7 @@ test('m737 G1: without a user composite, boot forwards to a lazily built default
     baseUrl: BASE,
     options: {
       html: DOM_HTML,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: factory },
@@ -122,22 +127,13 @@ test('m737 G1: without a user composite, boot forwards to a lazily built default
   });
   try {
     await boot.init();
-    // dom-ui without a game canvas: shared GL may not exist yet, so the
-    // pipeline is still unbuilt (lazy). The stub renderFrame still drives
-    // the hook; if GL exists, the forward runs and is counted.
     const result = boot.render(16);
-    assert.equal(result.rendered, true);
+    assert.equal(result.rendered, false, 'post-draw backdrop plan fails the frame closed');
+    assert.match(result.error || '', /classic post-draw composite fallback|RenderContractError/);
     const diag = boot.getDiagnostics();
     assert.equal(diag.frames.compositeCalls, 1);
-    if (boot.compositePipeline) {
-      assert.equal(diag.frames.compositeBackdropRuns, 1, 'hook forwarded to the boot-owned default pipeline');
-      assert.equal(boot.compositePipeline.getStats().runs, 1);
-      assert.equal(typeof boot.compositePipeline.composite, 'function');
-    } else {
-      // No GL reachable in this harness: the no-op fallback must stay honest
-      // (counted hook call, zero forwards) instead of claiming blur ran.
-      assert.equal(diag.frames.compositeBackdropRuns, 0);
-    }
+    assert.equal(diag.frames.compositeBackdropRuns, 0, 'no classic post-draw backdrop blur ran');
+    assert.equal(boot.compositePipeline, null, 'no pipeline built for the removed post-draw path');
     assert.ok(boot.lastComposite && boot.lastComposite.plan, 'lastComposite still recorded (diagnostics shape kept)');
   } finally {
     boot.dispose();
@@ -160,7 +156,7 @@ test('m737 G1: explicit user composite wins verbatim and no boot pipeline is bui
     baseUrl: BASE,
     options: {
       html: DOM_HTML,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       composite: userComposite,
@@ -190,7 +186,7 @@ test('m737 G1: present-only user composite is honored (present alias), still no 
     baseUrl: BASE,
     options: {
       html: DOM_HTML,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       composite: { present(ctx) { userCalls.push(ctx); } },
@@ -208,11 +204,10 @@ test('m737 G1: present-only user composite is honored (present alias), still no 
   }
 });
 
-test('m737 G1: pipeline construction failure falls back to counted no-op without failing init', async () => {
+test('m737 G1: hostile GL snapshot fails closed with RenderContractError (init still succeeds)', async () => {
   // A GL object that satisfies the read-only peek (truthy shared GL) but
-  // explodes inside createCompositePipeline's backdrop-pass construction:
-  // `createBackdropBlurPass` requires real GL surface; pass a bare object
-  // whose required methods throw on first use.
+  // explodes when the composite pipeline snapshots GL state: pass a bare
+  // object whose methods throw on first use.
   const envBundle = createFakeEnv();
   const hostileGl = new Proxy({}, {
     get(_target, prop) {
@@ -233,7 +228,7 @@ test('m737 G1: pipeline construction failure falls back to counted no-op without
     baseUrl: BASE,
     options: {
       html: '<html><body><canvas id="gl" width="64" height="64"></canvas><div>MENU</div><script>setup</script></body></html>',
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator({
         run(record) {
@@ -245,17 +240,21 @@ test('m737 G1: pipeline construction failure falls back to counted no-op without
   });
   try {
     await boot.init();
-    const result = boot.render(16);
-    assert.equal(result.rendered, true, 'init + frame survive a hostile default-pipeline construction');
+    const hook = factory.instances[0].record.options.composite;
+    assert.throws(
+      () => hook.snapshot({
+        phase: 'pre-draw-snapshot',
+        backdropItems: [{ itemIndex: 0, item: { kind: RENDER_KIND.BACKDROP_BLUR, nodeId: 1, blur: 3 } }],
+        backdropBlurs: [{ kind: RENDER_KIND.BACKDROP_BLUR, nodeId: 1, blur: 3 }],
+        plan: { items: [{ kind: RENDER_KIND.BACKDROP_BLUR, nodeId: 1, blur: 3 }] },
+        viewport: { width: 640, height: 480, dpr: 1 },
+      }),
+      (err) => err instanceof RenderContractError && typeof err.code === 'string',
+      'hostile GL snapshot fails closed as RenderContractError',
+    );
     const diag = boot.getDiagnostics();
-    assert.ok(diag.frames.compositeCalls >= 1);
-    // Either the pipeline was built (mock tolerated construction) and ran,
-    // or construction failed closed into the counted no-op. Both are honest;
-    // a phantom forward (runs counted without a pipeline) is not.
-    if (!boot.compositePipeline) {
-      assert.equal(diag.frames.compositeBackdropRuns, 0);
-      assert.ok(boot.errors.some((e) => e.phase === 'composite-default'), 'construction failure recorded, not swallowed silently');
-    }
+    assert.ok(diag.frames.compositeSnapshotCalls >= 1);
+    assert.equal(diag.frames.compositeBackdropRuns, 0);
   } finally {
     boot.dispose();
   }
@@ -313,7 +312,7 @@ test('m737 G2: svg.renderPlanSupported stays false and M711-decoded SVG reaches 
     baseUrl: BASE,
     options: {
       html,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: stub },

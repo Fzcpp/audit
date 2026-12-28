@@ -86,8 +86,8 @@ test('game canvas getContext("2d") is served by the attached air-canvas-host bac
   const { boot, envBundle } = buildBoot({ html, baseUrl: undefined, evaluator: evaluator.evaluate, presenterStub });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
-    assert.equal(boot.detectedMode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
+    assert.equal(boot.detectedMode, 'webgl2');
     const canvas = boot.doc.getElementById('game');
     const ctx = boot.window.__ctx;
     assert.ok(ctx, 'game script received a 2d context');
@@ -162,8 +162,8 @@ test('webgl2 canvas requests pass through to the shared host context and auto-de
   const { boot, envBundle } = buildBoot({ html, baseUrl: undefined, evaluator: evaluator.evaluate, presenterStub });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
-    assert.equal(boot.detectedMode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
+    assert.equal(boot.detectedMode, 'webgl2');
     assert.equal(boot.window.__gl, envBundle.gl, 'game canvas received the shared host WebGL2 context');
     assert.equal(boot.window.__glSame, true);
     assert.equal(boot.window.__ctx2d, null, 'a webgl2-bound canvas rejects a 2d context');
@@ -176,7 +176,7 @@ test('webgl2 canvas requests pass through to the shared host context and auto-de
     assert.equal(stats.webgl2Requests, 2);
     assert.equal(boot.noClearMode, true);
     assert.equal(boot.getDiagnostics().noClearMode, true);
-    assert.equal(boot.getDiagnostics().mode, 'webgl2-3d');
+    assert.equal(boot.getDiagnostics().mode, 'webgl2');
   } finally {
     boot.dispose();
   }
@@ -190,26 +190,29 @@ test('explicit mode overrides auto detection; invalid mode and canvas backend fa
     },
   });
   const presenterStub = createStubPresenterFactory();
-  const { boot } = buildBoot({ html, baseUrl: undefined, evaluator: evaluator.evaluate, presenterStub, mode: 'dom-ui' });
+  const { boot } = buildBoot({ html, baseUrl: undefined, evaluator: evaluator.evaluate, presenterStub, mode: 'webgl2' });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
-    assert.equal(boot.detectedMode, 'canvas2d');
-    assert.equal(boot.presenter, null);
-    assert.equal(presenterStub.instances.length, 0);
+    assert.equal(boot.mode, 'webgl2');
+    assert.equal(boot.detectedMode, 'webgl2');
+    // Unified path: a 2d-context canvas element is the Game2DTextureNode source; its texture
+    // presenter is created regardless of the ignored legacy mode option.
+    assert.equal(boot.presenter, presenterStub.instances[0]);
+    assert.equal(presenterStub.instances.length, 1);
     assert.equal(boot.window.__ctx.__isAirCanvasContextWrapper, true);
   } finally {
     boot.dispose();
   }
 
-  assert.throws(
-    () => createAirGameBoot({
-      env: createFakeEnv().env,
-      baseUrl: BASE,
-      options: { mode: 'bogus' },
-    }),
-    (err) => err.name === 'AirWebBootError' && err.code === CODES.MODE_INVALID,
-  );
+  // Phase D: the three-mode machine is deleted; legacy mode options are ignored on the single
+  // shared-WebGL2 path (no MODE_INVALID rejection).
+  const legacyMode = createAirGameBoot({
+    env: createFakeEnv().env,
+    baseUrl: BASE,
+    options: { mode: 'bogus' },
+  });
+  assert.equal(legacyMode.mode, 'webgl2');
+  legacyMode.dispose();
 
   const broken = buildBoot({
     html: '<html><body></body></html>',
@@ -326,7 +329,7 @@ test('input bridge connects to platform.onInput and forwards pointer, compat mou
   const { boot } = buildBoot({ envBundle, html, baseUrl: undefined, evaluator: evaluator.evaluate, stubAssembly });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
     assert.equal(boot.inputBridge.getState().connected, true);
     assert.equal(envBundle.screenCanvas.__listeners.get('pointerdown').length, 1, 'BrowserHost.onInput attached canvas listeners');
     assert.equal(envBundle.windowListeners.get('keydown').length, 1, 'BrowserHost.onInput attached window key listeners');

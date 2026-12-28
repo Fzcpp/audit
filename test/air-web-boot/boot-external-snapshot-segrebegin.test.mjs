@@ -25,7 +25,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
-import { collectRootNodeIds } from '../../src/air-web-boot/present-split.mjs';
+import { collectRootNodeIds } from '../../src/air-web-boot/scene-pass-graph.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { writeRenderInstance } from '../../src/air-render/batch.mjs';
@@ -350,7 +350,7 @@ async function createBootScenario({ planMode = 'segRebegin' } = {}) {
     baseUrl: undefined,
     options: {
       html: HTML,
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       viewport: { width: WIDTH, height: HEIGHT, dpr: 1 },
       notifyResizeOnInit: false,
       evaluator,
@@ -403,7 +403,7 @@ test('M1298 segRebegin mid-frame beginFrame never poisons the external snapshot;
   const state = await createBootScenario({ planMode: 'segRebegin' });
   const { boot, gl, renderer } = state;
   try {
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     state.startGameLoop();
 
     const result1 = boot.render(16);

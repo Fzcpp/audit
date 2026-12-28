@@ -128,7 +128,7 @@ function makeBoot() {
     viewport: { ...VP },
     options: {
       html: letterboxHtml(),
-      mode: 'webgl2-3d',
+      mode: 'webgl2',
       evaluator: evaluator.evaluate,
       deps: { createAssembly: stub },
     },
@@ -140,7 +140,7 @@ test('M1338: wrapped beginFrame viewport/scissor calls bypass the letterbox prox
   const { boot, gl } = makeBoot();
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     assert.ok(gl.viewport.__airViewportProxyState, 'letterbox viewport proxy installed');
     assert.ok(gl.scissor.__airScissorProxyState, 'letterbox scissor proxy installed');
 

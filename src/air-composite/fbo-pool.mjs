@@ -1,3 +1,4 @@
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 const GL_FALLBACK = Object.freeze({
   TEXTURE_2D: 0x0de1,
   TEXTURE_MIN_FILTER: 0x2801,
@@ -49,8 +50,10 @@ function safeParameter(gl, pname) {
   if (typeof gl.getParameter !== 'function' || pname === undefined) return undefined;
   try {
     return gl.getParameter(pname);
-  } catch {
-    return undefined;
+  } catch (err) {
+    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
+    error.cause = err;
+    throw error;
   }
 }
 

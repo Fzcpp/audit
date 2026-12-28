@@ -62,7 +62,7 @@ function stubBoot({ bootOptions = {}, hostViewportInsets = null, env = null, htm
     baseUrl: BASE,
     options: {
       html,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       ...bootOptions,
@@ -124,7 +124,7 @@ async function realBoot({ html, bootOptions = {}, viewportOption = undefined, gl
     ...(viewportOption !== undefined ? { viewport: viewportOption } : {}),
     options: {
       html,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       ...bootOptions,
@@ -150,7 +150,7 @@ test('m897 validation: animationStartMs must be a finite non-negative number', (
   const stub = createStubAssemblyFactory({});
   const base = {
     html: DOM_HTML,
-    mode: 'dom-ui',
+    mode: 'webgl2',
     virtualTime: 0,
     evaluator: createRecordingEvaluator().evaluate,
     deps: { createAssembly: stub },
@@ -181,7 +181,7 @@ test('m897 validation: keyframesOf/getKeyframes accept provider shapes, reject p
   const stub = createStubAssemblyFactory({});
   const base = {
     html: DOM_HTML,
-    mode: 'dom-ui',
+    mode: 'webgl2',
     virtualTime: 0,
     evaluator: createRecordingEvaluator().evaluate,
     deps: { createAssembly: stub },
@@ -241,7 +241,7 @@ test('m897 stub: getKeyframes alias forwards when no keyframesOf is given; deps 
     baseUrl: BASE,
     options: {
       html: DOM_HTML,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       deps: { createAssembly: stub, getKeyframes: provider },
@@ -467,7 +467,7 @@ test('m897 real: wx-style safeArea rect derives the bottom inset against the win
     viewport: { width: 390, height: 844, dpr: 1 },
     options: {
       html: SAFE_AREA_HTML,
-      mode: 'dom-ui',
+      mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
     },

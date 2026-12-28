@@ -53,7 +53,7 @@ test('P1-1 post-init DOM, text, class, inline style and child mutations mirror i
   const { boot } = createRealBoot({ html });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
     const first = boot.render(16);
     assert.equal(first.rendered, true);
     const runsText = () => (boot.runtimeHandle.diagnostics().renderedRuns || [])
@@ -198,7 +198,7 @@ test('P1-2 webgl2-3d redraws the AIR1 UI overlay on every presented game frame',
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'webgl2-3d');
+    assert.equal(boot.mode, 'webgl2');
     const draws0 = gl.callsOf('drawArraysInstanced').length;
     const first = boot.render(16);
     assert.equal(first.rendered, true);
@@ -255,7 +255,7 @@ test('P1-2 canvas2d re-presents the ready texture on game rAF ticks even when th
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     const first = boot.render(16);
     assert.equal(first.rendered, true);
     assert.equal(first.uploaded, true);
@@ -419,7 +419,7 @@ test('P1-4 present hook GL mutations do not corrupt the AIR1 UI draw state', asy
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
     const result = boot.render(16);
     assert.equal(result.rendered, true);
     assert.equal(hookCalls, 1);
@@ -675,7 +675,7 @@ test('P1-6 dispose during an in-flight external CSS fetch aborts init as DISPOSE
   assert.equal(boot.state, 'disposed');
 });
 
-test('auto mode re-detects a canvas/context created after init and switches the pipeline live', async () => {
+test('unified path picks up a canvas/context created after init on the same shared WebGL2 pipeline', async () => {
   const html = '<html><body><div id="app">x</div><script>late</script></body></html>';
   const evaluator2d = createRecordingEvaluator({
     run(record) {
@@ -709,18 +709,18 @@ test('auto mode re-detects a canvas/context created after init and switches the 
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'dom-ui');
-    assert.equal(boot.detectedMode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
+    assert.equal(boot.detectedMode, 'webgl2');
     assert.equal(presenterStub.instances.length, 0);
     const result = boot.render(16);
-    assert.equal(result.mode, 'canvas2d');
+    assert.equal(result.mode, 'webgl2');
     assert.equal(result.rendered, true);
     assert.equal(result.uploaded, true);
-    assert.equal(boot.mode, 'canvas2d');
-    assert.equal(boot.detectedMode, 'canvas2d');
+    assert.equal(boot.mode, 'webgl2');
+    assert.equal(boot.detectedMode, 'webgl2');
     assert.equal(presenterStub.instances.length, 1);
     assert.equal(boot.presenter, presenterStub.instances[0]);
-    assert.equal(boot.getDiagnostics().modeSwitches, 1);
+    assert.equal(boot.getDiagnostics().modeSwitches, 0, 'no mode machine: the unified scene pass picks up the canvas node');
   } finally {
     boot.dispose();
   }
@@ -749,16 +749,18 @@ test('auto mode re-detects a canvas/context created after init and switches the 
   });
   try {
     await boot2.init();
-    assert.equal(boot2.mode, 'dom-ui');
+    assert.equal(boot2.mode, 'webgl2');
     const result = boot2.render(16);
-    assert.equal(result.mode, 'webgl2-3d');
+    assert.equal(result.mode, 'webgl2');
     assert.equal(result.rendered, true);
-    assert.equal(boot2.mode, 'webgl2-3d');
-    assert.equal(boot2.noClearMode, true);
+    assert.equal(boot2.mode, 'webgl2');
+    assert.equal(boot2.noClearMode, true, 'late WebGL2 binding adopts the no-clear shared overlay path');
     assert.equal(boot2.presenter, null);
-    assert.equal(stub2.instances[0].record.beginFrameOptions[0].clear, false, 'mode switch installed the no-clear renderer hook before the frame');
-    assert.equal(boot2.getDiagnostics().modeSwitches, 1);
+    assert.equal(stub2.instances[0].record.beginFrameOptions[0].clear, false, 'late WebGL2 canvas is seen before beginFrame clears (deferred in-frame drain)');
+    assert.equal(boot2.getDiagnostics().modeSwitches, 0);
     assert.equal(boot2.window.__gl, envBundle2.gl);
+    boot2.render(32);
+    assert.equal(stub2.instances[0].record.beginFrameOptions[1].clear, false, 'subsequent frames keep the no-clear shared pass');
   } finally {
     boot2.dispose();
   }

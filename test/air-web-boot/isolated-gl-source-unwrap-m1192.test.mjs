@@ -42,7 +42,7 @@ function makeUploadGl(label) {
   return gl;
 }
 
-test('M1192 boot-created backend receives installer and unwraps isolated context uploads', async () => {
+test('M1192 boot-created backend receives installer and unwraps every shared-context upload', async () => {
   const sharedGl = makeUploadGl('shared');
   const envBundle = createFakeEnv({ gl: sharedGl });
   const isolatedGl = makeUploadGl('isolated');
@@ -74,7 +74,7 @@ test('M1192 boot-created backend receives installer and unwraps isolated context
     baseUrl: undefined,
     options: {
       html,
-      mode: 'canvas2d',
+      mode: 'webgl2',
       evaluator: evaluator.evaluate,
       deps: {
         createAssembly: stubAssembly,
@@ -91,7 +91,7 @@ test('M1192 boot-created backend receives installer and unwraps isolated context
   });
   try {
     await boot.init();
-    assert.equal(boot.mode, 'canvas2d', 'boxhead-shaped canvas2d resolution');
+    assert.equal(boot.mode, 'webgl2', 'boxhead-shaped canvas2d resolution');
     assert.ok(capturedBackendOptions, 'boot created the backend');
     assert.equal(
       capturedBackendOptions.installGlSourceUnwrap,
@@ -100,7 +100,8 @@ test('M1192 boot-created backend receives installer and unwraps isolated context
     );
 
     const probeGl = boot.window.__probeGl;
-    assert.equal(probeGl, isolatedGl, 'detached canvas received the isolated context');
+    assert.equal(probeGl, sharedGl, 'detached canvas binds the single shared context (no second context minted)');
+    assert.equal(isolatedGl.calls.length, 0, 'isolated provider never creates a second WebGL2 context');
     const src = boot.window.__src;
     const host = boot.canvasBackend.getHostCanvas(src);
     assert.ok(host, 'virtual source has host backing');
@@ -112,15 +113,16 @@ test('M1192 boot-created backend receives installer and unwraps isolated context
     const pixels = new Uint8Array(16);
     probeGl.texSubImage2D(0x0de1, 0, 0, 0, 2, 2, 0x1908, 0x1401, pixels);
 
-    const img = isolatedGl.calls.find((c) => c[0] === 'texImage2D');
-    assert.equal(img[1][5], host, '6-arg texImage2D unwrapped on isolated context');
-    const subs = isolatedGl.calls.filter((c) => c[0] === 'texSubImage2D');
+    const img = sharedGl.calls.find((c) => c[0] === 'texImage2D');
+    assert.equal(img[1][5], host, '6-arg texImage2D unwrapped on shared context');
+    const subs = sharedGl.calls.filter((c) => c[0] === 'texSubImage2D');
     assert.equal(subs[0][1][6], host, '7-arg texSubImage2D unwrapped on isolated context');
     assert.equal(subs[1][1][8], host, '9-arg texSubImage2D unwrapped on isolated context');
     assert.equal(subs[2][1][8], pixels, 'typed-array pixels never unwrapped');
 
     const stats = boot.canvasBackend.getStats();
-    assert.equal(stats.webgl2IsolatedContexts >= 1, true);
+    assert.equal('webgl2IsolatedContexts' in stats, false, 'isolated context counter retired');
+    assert.ok(stats.webgl2Passthroughs >= 1, 'shared context routed through the unified binding');
     assert.equal(stats.glSourceUnwrapInstalledContexts >= 1, true);
     assert.equal(stats.glSourceUnwrapInstallErrors, 0);
   } finally {

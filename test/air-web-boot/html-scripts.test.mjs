@@ -68,8 +68,8 @@ test('init fetches game HTML from baseUrl, builds VirtualDocument and exposes th
     assert.equal(win.innerWidth, 640);
     assert.equal(win.innerHeight, 480);
     assert.equal(win.devicePixelRatio, 1);
-    assert.equal(boot.mode, 'dom-ui');
-    assert.equal(boot.detectedMode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
+    assert.equal(boot.detectedMode, 'webgl2');
     assert.equal(boot.platform, env ? boot.platform : null);
     assert.ok(boot.platform && typeof boot.platform.getWebGL2Context === 'function');
     assert.equal(boot.ownsHost, true);
@@ -78,7 +78,7 @@ test('init fetches game HTML from baseUrl, builds VirtualDocument and exposes th
     assert.equal(diag.state, 'ready');
     assert.equal(diag.html.loaded, true);
     assert.ok(diag.html.length > 0);
-    assert.equal(diag.mode, 'dom-ui');
+    assert.equal(diag.mode, 'webgl2');
     assert.equal(diag.errors.length, 0);
   } finally {
     boot.dispose();
@@ -98,7 +98,7 @@ test('options.html bypasses HTML fetch and falls back to the default base url', 
     assert.equal(boot.baseUrl, defaultBaseHref());
     assert.equal(boot.doc.getElementById('only').textContent, 'inline');
     assert.equal(boot.cssTexts.length, 0);
-    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.mode, 'webgl2');
   } finally {
     boot.dispose();
   }
