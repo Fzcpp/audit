@@ -477,6 +477,7 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
       }
       if (logs.some((l) => l.text.includes('boot prewarm ok'))
         && logs.some((l) => l.text.includes('air boot failed game=audit-smoke'))
+        && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_layout_kernel.wasm'))
         && logs.some((l) => l.text.includes('probe wasm instantiate ok: audit-wasm/audit_font_shaper.wasm'))) break;
       await tick(5);
     }
