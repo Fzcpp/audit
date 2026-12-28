@@ -39,8 +39,11 @@
 //!   非 DFS 前序；`external_node_id` 保留用于跨行重排回映射），`lines` 按行号升序、
 //!   行内 `line_index` 升序。`display:none` / 无盒节点输出全零盒且 `box_flags == 0`。
 //! - **边界**：`audit_abi.rs` 旧导出保持不变；wasm 导出层在 `v2_abi.rs`。v2 节点列没有
-//!   `tag` / `first_line` 样式槽，`LayoutSource::tag`/`tag_flags`/`first_line_*` 恒为空，
-//!   伪元素合成与 sticky 求解属于后续 ABI v2 扩展，不在本桥范围。
+//!   `tag` / `first_line` 样式槽，`LayoutSource::tag`/`tag_flags`/`first_line_*` 恒为空。
+//!   伪元素合成由 `V2AbiSession` 经 `layout::pseudo_box::synthesize_pseudo_rows` 展开为
+//!   前序临时会话后再交给本桥（伪盒获得真实引擎盒/行）；sticky 视口求解
+//!   （`layout::positioning::solve_sticky_tree` + Header `scroll_x/y`）与 resolved clip /
+//!   伪盒元数据/rich 输出列在 `v2_abi` 输出组装阶段接线。
 //!
 //! 经 `v2_abi::V2AbiSession` 与 wasm `air_layout_*` 导出面使用；模块级 `allow(dead_code)`
 //! 保留给尚未接线的辅助（与 `v2_session` / `v2_tree` / `style::typed_style_v2` 同惯例）。

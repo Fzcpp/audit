@@ -194,6 +194,8 @@ pub struct TextRunFontSpec {
     pub text_transform: TextTransformMode,
     /// `Pre`/`PreWrap` 保留制表符的静态制表位宽度（空格 advance 的倍数）。
     pub tab_size: u32,
+    /// 是否应用同面 kern（ABI v2 文本运行描述符 `apply_kerning`；默认 `true`）。
+    pub apply_kerning: bool,
 }
 
 impl TextRunFontSpec {
@@ -208,6 +210,7 @@ impl TextRunFontSpec {
             white_space: WhiteSpaceMode::Normal,
             text_transform: TextTransformMode::None,
             tab_size: DEFAULT_TAB_SIZE,
+            apply_kerning: true,
         }
     }
 
@@ -238,6 +241,11 @@ impl TextRunFontSpec {
 
     pub fn with_tab_size(mut self, tab_size: u32) -> Self {
         self.tab_size = tab_size;
+        self
+    }
+
+    pub fn with_apply_kerning(mut self, apply_kerning: bool) -> Self {
+        self.apply_kerning = apply_kerning;
         self
     }
 }
@@ -718,7 +726,7 @@ pub fn build_text_input(
             .iter()
             .map(|&ch| ch as u32)
             .collect();
-        let measured = match chain.measure_run_advances(&code_points, spec.font_size_px, true) {
+        let measured = match chain.measure_run_advances(&code_points, spec.font_size_px, spec.apply_kerning) {
             Ok(values) => values,
             Err(FontAdvanceError::MissingGlyph { code_point }) => {
                 // 定位段内首个失败字符，让错误携带归一化 char 下标。

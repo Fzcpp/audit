@@ -23,10 +23,14 @@
 //!   `air_layout_lines_ptr`（`RichLineRow`，stride 40 B）返回会话内部只读行的原始指针，
 //!   仅在下一次修改该会话的导出调用之前有效；`air_layout_touched_ptr`（u32 行号，stride 4 B）
 //!   与 `air_layout_touched_ranges_ptr`（u32 `[start, end]` 对，stride 8 B）同口径。
-//!   空表/无效句柄返回空指针且 count 为 0。`air_layout_sticky_ptr/count` 与
-//!   `air_layout_clip_ptr/count` 对应 §3.3.2 的 sticky 表与 resolved clip 几何表，二者在
-//!   `V2AbiSession` 中仍为 pending Phase C（当前恒空，count=0、ptr=null）；每行 `clip_rect`
-//!   与 `sticky_index` 已包含在输出行列内。
+//!   空表/无效句柄返回空指针且 count 为 0。`air_layout_sticky_ptr/count` 返回
+//!   `layout::positioning::solve_sticky_tree` 求得的紧凑 sticky 表（每行 64 B，布局见
+//!   [`V2_ABI_STICKY_STRIDE_BYTES`]）；`air_layout_clip_ptr/count` 返回
+//!   `layout::clip_resolve::resolve_clip_shape_for_box` 求得的可变长 resolved clip word
+//!   流；`air_layout_pseudo_ptr/count` 返回每输出行 12 B 的 `(node_row, origin_row,
+//!   pseudo_kind)` 伪盒元数据表。每行 `clip_rect`/`sticky_index`/`clip_resolved` 仍在输出
+//!   行列内。新增导出：`air_layout_set_pseudo_specs`、`air_layout_set_clip_shapes`、
+//!   `air_layout_pseudo_ptr`、`air_layout_pseudo_count`（ABI v2 共 33 个 `air_layout_*`）。
 //!
 //! C 导出面的其余 Rust 侧能力（供内部接线与测试消费）：
 //!
@@ -47,7 +51,10 @@
 //!   偶数长度解码，孤立代理码元按规范（JS `TextDecoder` / M110）替换为 U+FFFD。逐字
 //!   advance 只来自显式覆盖列（oracle）或已注册 FontAsset 字链
 //!   （[`crate::layout::font_advance::FontChain`]），**绝不按 0.5em 猜宽**：`HAS_TEXT`
-//!   节点缺 advance 返回 [`V2AbiError::TextAdvanceMissing`]。
+//!   节点缺 advance 返回 [`V2AbiError::TextAdvanceMissing`]。FontAsset 路径经
+//!   [`crate::layout::font_run_bridge::build_text_input`] 整形：节点 typed style 的
+//!   `font-size`/`line-height`/`letter-spacing`/`white-space` 驱动 advance、行盒与空白
+//!   归一化（显式 advance/度量仍优先；`MissingGlyph` 映射回 `FontAdvance`）。
 //! - **裸指针适配器**：[`v2_abi_read_bytes`] 等 `pub unsafe fn` 用只读
 //!   `std::slice::from_raw_parts` + `ptr::copy_nonoverlapping` 拷入自有 `Vec`，**绝不**
 //!   `Vec::from_raw_parts` 接管调用方指针；零长度不看指针，非零长度先校验空指针 / 对齐 /
@@ -68,21 +75,23 @@
 //! | 行表 `x/w/baseline_y/start/end/line_index` | `V2LayoutDriver` 真实 `LineBox`（直通） | 始终可用 |
 //! | 行表 `y/h` | 由本会话暂存文本度量的 `line_ascent/line_box_height`（缺省 `ascent/normal_line_height`）确定性计算 | 始终可用（`y = baseline_y - line_ascent`） |
 //! | `external_node_id` | 来自 `columns.external_node_id`（driver 回带） | 始终可用 |
-//! | `flags_out` | 节点 flags（display_none/fixed/pseudo/transform_cb）+ 行基线位 + 本模块确定性 clip 求解（clipped/fixed_clip_escaped） | 部分位 pending（见下） |
+//! | `flags_out` | 节点 flags（display_none/fixed/pseudo/sticky/transform_cb）+ 行基线位 + 本模块确定性 clip 求解（clipped/fixed_clip_escaped）+ 伪盒 kind 位（[`V2_ABI_FLAG_PSEUDO_BEFORE/AFTER`]） | 逐行可用（ellipsis / transform pct 仍 pending） |
 //! | `paint_order_key` | 由 typed StyleTable 的 z-index word + 已校验前序位置确定性计算 | 始终可用 |
 //! | `rect_margin` | 由 driver border box + typed StyleTable 四边 margin word 确定性计算（仅当四边均为 px/未设置） | 逐行可用；auto / % / em 等返回 `None` |
 //! | `clip_rect` + `FLAG_CLIPPED` / `FLAG_FIXED_CLIP_ESCAPED` | 由节点 overflow word + 可解 padding box（border width 全为 px/未设置）+ 视口 + fixed 逃逸语义确定性求解 | 逐行可用；祖先链任一 clip 盒不可解返回 `None` |
 //! | `transform_resolved` | typed StyleTable `TRANSFORM_REF == 0` 时为单位矩阵；非 0（含 transform 表达式）pending Phase C 侧表解析 | 逐行可用；非 0 返回 `None` |
 //! | `scroll_w/h` | **pending Phase C**（driver 尚未输出可滚动尺寸） | [`V2AbiSession::scroll_size`] 恒 `None` |
-//! | `sticky_index` / sticky 表 | **pending Phase C**（`layout::positioning` 模块私有，本层暂不可调用 sticky 求解器；`STICKY` 节点 flags 仍被 driver 消费） | [`V2AbiSession::sticky_index`] 恒 `None`，sticky 表恒空 |
-//! | `clip_resolved` | **pending Phase C**（clipShape 侧表解析） | [`V2AbiSession::clip_resolved`] 恒 `None` |
+//! | `sticky_index` / sticky 表 | 真实 `layout::positioning::solve_sticky_tree`（节点 flags/style `position:sticky` + inset 槽 + Header `scroll_x/y` 视口 + 最近祖先 content box 钳制），前序求解后按输出行映射 | 逐行可用；sticky 行经 `apply_sticky_rows` 回填 `rect_margin` 为位移后 margin box |
+//! | `clip_resolved` / resolved clip 几何表 | 真实 `layout::clip_resolve::resolve_clip_shape_for_box`（typed style word 111 `clipShapeRef` → `clipShapes` 侧表，1-based；`air_layout_set_clip_shapes` 注册 word 流） | 逐行可用；成功求解且非 `None` 形状写入可变长 word 表 |
+//! | 伪盒合成行 / 伪盒元数据表 | `layout::pseudo_box::synthesize_pseudo_rows`（`air_layout_set_pseudo_specs` 注册 `OriginPseudoSpecs`；展开为前序行交给真实引擎布局，输出 `FLAG_PSEUDO` + before/after 位，`air_layout_pseudo_ptr/count` 暴露 `(node_row, origin_row, pseudo_kind)`） | 存在伪规格时输出行数 = 展开行数；无规格时保持原始行序 |
 //! | `FLAG_ELLIPSIS` / `FLAG_PCT_TRANSFORM` | **pending Phase C**（无节点 ellipsis 位 / transform 百分比侧表） | 恒 0 |
 //! | touched 行/区间、`row_output_gen`、`line_gen` | `V2Session::relayout_begin/mark_relayout_complete` 与按行行盒 diff | 始终可用（`relayout` 成功后） |
 //!
 //! 输出行中不可用列写中性哨兵（`rect_margin`/`clip_rect` = 全零、`transform_resolved` =
 //! 单位矩阵、`scroll_w/h` = 0、`sticky_index` = [`V2_ABI_STICKY_INDEX_NONE`]、`clip_resolved`
 //! = [`V2_ABI_CLIP_RESOLVED_NONE`]），**不能**把哨兵当几何使用；宿主必须经
-//! [`V2AbiSession::output_availability`] 与逐列 `Option` getter 判断可用性。
+//! [`V2AbiSession::output_availability`] 与逐列 `Option` getter 判断可用性
+//! （`scroll_w/h` 与 ellipsis 仍为 pending Phase C）。
 //!
 //! # 增量语义与已知限制
 //!
@@ -100,39 +109,63 @@
 //! `rich_output` 同惯例）。
 #![allow(dead_code)]
 
+use crate::audit_abi::FxHashSet;
 use crate::input::is_valid_viewport_dimension;
+use crate::layout::clip_resolve::{
+    resolve_clip_shape_for_box, BorderRadii, FillRule, PositionComponent, PositionKeyword,
+    Rect as ClipRect, ResolvedClipShape, ShapeLength, ShapePoint, ShapePosition, ShapeRadii4,
+    ShapeRadius, SymbolicClipShape,
+};
 use crate::layout::font_advance::{FontAdvanceError, FontChain, FontChainEntry};
+use crate::layout::font_run_bridge::{
+    build_text_input as build_font_run_text_input, FontRunBridgeError, TextRunFontSpec,
+    TextTransformMode, WhiteSpaceMode,
+};
+use crate::layout::pseudo_box::{
+    synthesize_pseudo_rows, OriginPseudoSpecs, PseudoBoxError, PseudoBoxSpec, PseudoInputRow,
+    PSEUDO_KIND_AFTER, PSEUDO_KIND_BEFORE, PSEUDO_KIND_NONE,
+};
 use crate::layout::rich_output::{
-    compute_clip_rect, intersect_rects, paint_order_key, RichLineRow, RichOutputRow,
-    RichOutputTables, FLAG_CLIPPED, FLAG_DISPLAY_NONE, FLAG_ELLIPSIS, FLAG_FIXED,
-    FLAG_FIXED_CLIP_ESCAPED, FLAG_HAS_BASELINE, FLAG_PCT_TRANSFORM, FLAG_PSEUDO, FLAG_STICKY,
-    FLAG_TRANSFORM_CB, LINE_FLAG_ELLIPSIS, LINE_FLAG_FIRST, LINE_FLAG_LAST,
-    RICH_CLIP_RESOLVED_NONE, RICH_HEADER_BYTES, RICH_LINE_COLUMN_COUNT, RICH_LINE_OFF_BASELINE_Y,
-    RICH_LINE_OFF_END_CHAR, RICH_LINE_OFF_FLAGS, RICH_LINE_OFF_H, RICH_LINE_OFF_LINE_INDEX,
-    RICH_LINE_OFF_NODE_ROW, RICH_LINE_OFF_START_CHAR, RICH_LINE_OFF_W, RICH_LINE_OFF_X,
-    RICH_LINE_OFF_Y, RICH_LINE_STRIDE_BYTES, RICH_LINES_MAGIC, RICH_OUT_OFF_BASELINE_Y,
-    RICH_OUT_OFF_CLIP_RECT, RICH_OUT_OFF_CLIP_RESOLVED, RICH_OUT_OFF_EXTERNAL_NODE_ID,
-    RICH_OUT_OFF_FLAGS_OUT, RICH_OUT_OFF_LINE_COUNT, RICH_OUT_OFF_LINE_START,
-    RICH_OUT_OFF_PAINT_ORDER_KEY, RICH_OUT_OFF_RECT_BORDER, RICH_OUT_OFF_RECT_CONTENT,
-    RICH_OUT_OFF_RECT_MARGIN, RICH_OUT_OFF_SCROLL_H, RICH_OUT_OFF_SCROLL_W,
-    RICH_OUT_OFF_STICKY_INDEX, RICH_OUT_OFF_TRANSFORM_PCT_FLAGS, RICH_OUT_OFF_TRANSFORM_RESOLVED,
-    RICH_OUTPUT_COLUMN_COUNT, RICH_OUTPUT_MAGIC, RICH_OUTPUT_STRIDE_BYTES,
-    RICH_OUTPUT_STRIDE_WORDS, RICH_STICKY_INDEX_NONE, TRANSFORM_PCT_MASK,
+    apply_sticky_rows, compute_clip_rect, intersect_rects, paint_order_key, solve_sticky_tree,
+    sticky_inset_to_f32, RichLineRow, RichOutputRow, RichOutputTables, StickyEdges, StickyError,
+    StickyInsets, StickyOffset, StickyOutputRow, StickyRect, StickyTreeInput, StickyTreeSolution,
+    FLAG_CLIPPED, FLAG_DISPLAY_NONE, FLAG_ELLIPSIS, FLAG_FIXED, FLAG_FIXED_CLIP_ESCAPED,
+    FLAG_HAS_BASELINE, FLAG_PCT_TRANSFORM, FLAG_PSEUDO, FLAG_STICKY, FLAG_TRANSFORM_CB,
+    LINE_FLAG_ELLIPSIS, LINE_FLAG_FIRST, LINE_FLAG_LAST, RICH_CLIP_RESOLVED_NONE,
+    RICH_HEADER_BYTES, RICH_LINE_COLUMN_COUNT, RICH_LINE_OFF_BASELINE_Y, RICH_LINE_OFF_END_CHAR,
+    RICH_LINE_OFF_FLAGS, RICH_LINE_OFF_H, RICH_LINE_OFF_LINE_INDEX, RICH_LINE_OFF_NODE_ROW,
+    RICH_LINE_OFF_START_CHAR, RICH_LINE_OFF_W, RICH_LINE_OFF_X, RICH_LINE_OFF_Y,
+    RICH_LINE_STRIDE_BYTES, RICH_LINES_MAGIC, RICH_OUT_OFF_BASELINE_Y, RICH_OUT_OFF_CLIP_RECT,
+    RICH_OUT_OFF_CLIP_RESOLVED, RICH_OUT_OFF_EXTERNAL_NODE_ID, RICH_OUT_OFF_FLAGS_OUT,
+    RICH_OUT_OFF_LINE_COUNT, RICH_OUT_OFF_LINE_START, RICH_OUT_OFF_PAINT_ORDER_KEY,
+    RICH_OUT_OFF_RECT_BORDER, RICH_OUT_OFF_RECT_CONTENT, RICH_OUT_OFF_RECT_MARGIN,
+    RICH_OUT_OFF_SCROLL_H, RICH_OUT_OFF_SCROLL_W, RICH_OUT_OFF_STICKY_INDEX,
+    RICH_OUT_OFF_TRANSFORM_PCT_FLAGS, RICH_OUT_OFF_TRANSFORM_RESOLVED, RICH_OUTPUT_COLUMN_COUNT,
+    RICH_OUTPUT_MAGIC, RICH_OUTPUT_STRIDE_BYTES, RICH_OUTPUT_STRIDE_WORDS, RICH_STICKY_INDEX_NONE,
+    TRANSFORM_PCT_MASK,
 };
 use crate::style::font_asset::{decode_font_asset, FontAsset, FontAssetError};
 use crate::style::{
-    TypedStyleError, TYPED_STYLE_POSITION_KEYWORDS, TYPED_STYLE_STRIDE_WORDS, TYPED_STYLE_UNIT_PX,
-    TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_UNIT, TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_VALUE,
-    TYPED_STYLE_WORD_BORDER_LEFT_WIDTH_UNIT, TYPED_STYLE_WORD_BORDER_LEFT_WIDTH_VALUE,
-    TYPED_STYLE_WORD_BORDER_RIGHT_WIDTH_UNIT, TYPED_STYLE_WORD_BORDER_RIGHT_WIDTH_VALUE,
-    TYPED_STYLE_WORD_BORDER_TOP_WIDTH_UNIT, TYPED_STYLE_WORD_BORDER_TOP_WIDTH_VALUE,
+    TypedStyleError, TYPED_STYLE_LINE_HEIGHT_KIND_PX, TYPED_STYLE_LINE_HEIGHT_KIND_UNITLESS,
+    TYPED_STYLE_POSITION_KEYWORDS, TYPED_STYLE_STRIDE_WORDS, TYPED_STYLE_UNIT_PX,
+    TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_UNIT,
+    TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_VALUE, TYPED_STYLE_WORD_BORDER_LEFT_WIDTH_UNIT,
+    TYPED_STYLE_WORD_BORDER_LEFT_WIDTH_VALUE, TYPED_STYLE_WORD_BORDER_RIGHT_WIDTH_UNIT,
+    TYPED_STYLE_WORD_BORDER_RIGHT_WIDTH_VALUE, TYPED_STYLE_WORD_BORDER_TOP_WIDTH_UNIT,
+    TYPED_STYLE_WORD_BORDER_TOP_WIDTH_VALUE, TYPED_STYLE_WORD_BOTTOM_UNIT,
+    TYPED_STYLE_WORD_BOTTOM_VALUE, TYPED_STYLE_WORD_CLIP_SHAPE_REF, TYPED_STYLE_WORD_FONT_SIZE_KIND,
+    TYPED_STYLE_WORD_FONT_SIZE_VALUE, TYPED_STYLE_WORD_LETTER_SPACING,
+    TYPED_STYLE_WORD_LINE_HEIGHT_KIND, TYPED_STYLE_WORD_LINE_HEIGHT_VALUE,
+    TYPED_STYLE_WORD_LEFT_UNIT, TYPED_STYLE_WORD_LEFT_VALUE,
     TYPED_STYLE_WORD_MARGIN_BOTTOM_UNIT, TYPED_STYLE_WORD_MARGIN_BOTTOM_VALUE,
     TYPED_STYLE_WORD_MARGIN_LEFT_UNIT, TYPED_STYLE_WORD_MARGIN_LEFT_VALUE,
     TYPED_STYLE_WORD_MARGIN_RIGHT_UNIT, TYPED_STYLE_WORD_MARGIN_RIGHT_VALUE,
-    TYPED_STYLE_WORD_MARGIN_TOP_UNIT, TYPED_STYLE_WORD_MARGIN_TOP_VALUE,
-    TYPED_STYLE_WORD_OVERFLOW, TYPED_STYLE_WORD_OVERFLOW_X, TYPED_STYLE_WORD_OVERFLOW_Y,
-    TYPED_STYLE_WORD_POSITION, TYPED_STYLE_WORD_TRANSFORM_REF, TYPED_STYLE_WORD_Z_INDEX_KIND,
-    TYPED_STYLE_Z_INDEX_KIND_INTEGER, TYPED_STYLE_WORD_Z_INDEX_VALUE,
+    TYPED_STYLE_WORD_MARGIN_TOP_UNIT, TYPED_STYLE_WORD_MARGIN_TOP_VALUE, TYPED_STYLE_WORD_OVERFLOW,
+    TYPED_STYLE_WORD_OVERFLOW_X, TYPED_STYLE_WORD_OVERFLOW_Y, TYPED_STYLE_WORD_POSITION,
+    TYPED_STYLE_WORD_RIGHT_UNIT, TYPED_STYLE_WORD_RIGHT_VALUE, TYPED_STYLE_WORD_TOP_UNIT,
+    TYPED_STYLE_WORD_TOP_VALUE, TYPED_STYLE_WORD_TRANSFORM_REF, TYPED_STYLE_WORD_WHITE_SPACE,
+    TYPED_STYLE_WORD_Z_INDEX_KIND, TYPED_STYLE_Z_INDEX_KIND_INTEGER,
+    TYPED_STYLE_WORD_Z_INDEX_VALUE,
 };
 use crate::v2_layout_driver::{
     V2DriverBoxRow, V2LayoutDriver, V2LayoutDriverError, V2LayoutOutput,
@@ -142,7 +175,7 @@ use crate::v2_session::{
     V2NewRow, V2NodePatch, V2RowSelector, V2Session, V2SessionDelta,
     V2SessionError, V2SessionInput,
 };
-use crate::v2_tree::{V2NodeFlags, V2OwnedTreeColumns, V2TreeError, NONE_TEXT_RUN};
+use crate::v2_tree::{V2NodeFlags, V2OwnedTreeColumns, V2TreeError, V2ValidatedTree, NONE_TEXT_RUN};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ptr;
@@ -260,7 +293,7 @@ pub const V2_ABI_LINE_OFF_FLAGS: usize = RICH_LINE_OFF_FLAGS;
 pub const V2_ABI_FLAG_CLIPPED: u32 = FLAG_CLIPPED;
 /// `flags_out` bit1：`position: fixed`。
 pub const V2_ABI_FLAG_FIXED: u32 = FLAG_FIXED;
-/// `flags_out` bit2：sticky 节点（pending Phase C，当前恒不置位）。
+/// `flags_out` bit2：sticky 节点（`sticky_index >= 0` 时由 `apply_sticky_rows` 置位）。
 pub const V2_ABI_FLAG_STICKY: u32 = FLAG_STICKY;
 /// `flags_out` bit3：合成伪盒。
 pub const V2_ABI_FLAG_PSEUDO: u32 = FLAG_PSEUDO;
@@ -282,9 +315,9 @@ pub const V2_ABI_LINE_FLAG_FIRST: u32 = LINE_FLAG_FIRST;
 pub const V2_ABI_LINE_FLAG_LAST: u32 = LINE_FLAG_LAST;
 /// 行表 `flags` bit2：省略号截断（pending Phase C，当前恒不置位）。
 pub const V2_ABI_LINE_FLAG_ELLIPSIS: u32 = LINE_FLAG_ELLIPSIS;
-/// `sticky_index` 哨兵：非 sticky 行（sticky 求解 pending Phase C）。
+/// `sticky_index` 哨兵：非 sticky 行。
 pub const V2_ABI_STICKY_INDEX_NONE: i32 = RICH_STICKY_INDEX_NONE;
-/// `clip_resolved` 哨兵：无 resolved clip 几何（pending Phase C）。
+/// `clip_resolved` 哨兵：无 resolved clip 几何（未引用/未注册/求解失败/None 形状）。
 pub const V2_ABI_CLIP_RESOLVED_NONE: u32 = RICH_CLIP_RESOLVED_NONE;
 /// `transform_pct_flags` 已知位掩码。
 pub const V2_ABI_TRANSFORM_PCT_MASK: u32 = TRANSFORM_PCT_MASK;
@@ -374,6 +407,65 @@ pub const V2_ABI_ERR_OUTPUT_SHAPE: u32 = 35;
 pub const V2_ABI_ERR_INVALID_RECORD: u32 = 36;
 /// FFI 边界捕获到 panic（纵深防御；正常校验路径不会触发）。
 pub const V2_ABI_ERR_PANIC: u32 = 37;
+/// 伪盒合成失败（`pseudo_box` 校验错误）。
+pub const V2_ABI_ERR_PSEUDO: u32 = 38;
+/// `font_run_bridge` 字体运行整形失败（white-space / spacing / line-height 等）。
+pub const V2_ABI_ERR_FONT_RUN: u32 = 39;
+/// sticky 求解失败（`positioning::solve_sticky_tree` 结构化错误）。
+pub const V2_ABI_ERR_STICKY: u32 = 40;
+
+/// `flags_out` 附加位：`::before` 合成伪盒（与 `FLAG_PSEUDO` 同时置位）。
+pub const V2_ABI_FLAG_PSEUDO_BEFORE: u32 = 1 << 10;
+/// `flags_out` 附加位：`::after` 合成伪盒（与 `FLAG_PSEUDO` 同时置位）。
+pub const V2_ABI_FLAG_PSEUDO_AFTER: u32 = 1 << 11;
+
+/// sticky 表单行字节跨度（16 word = 64 B；little-endian）。
+///
+/// 布局：`0 node_index` u32、`4..20 margin_box` 4×f32、`20..36 constraint_cb_rect` 4×f32、
+/// `36..52 inset_top/right/bottom/left` 4×f32（auto = [`crate::layout::rich_output::STICKY_AUTO_INSET_SENTINEL`]）、
+/// `52 flags` u32（`STICKY_FLAG_*`）、`56 subtree_end` u32、`60 _reserved` u32（0）。
+pub const V2_ABI_STICKY_STRIDE_BYTES: usize = 64;
+/// sticky 表单行 word 数（16）。
+pub const V2_ABI_STICKY_STRIDE_WORDS: usize = 16;
+/// sticky 表行字段字节偏移。
+pub const V2_ABI_STICKY_OFF_NODE_INDEX: usize = 0;
+pub const V2_ABI_STICKY_OFF_MARGIN_BOX: usize = 4;
+pub const V2_ABI_STICKY_OFF_CONSTRAINT_CB_RECT: usize = 20;
+pub const V2_ABI_STICKY_OFF_INSET_TOP: usize = 36;
+pub const V2_ABI_STICKY_OFF_INSET_RIGHT: usize = 40;
+pub const V2_ABI_STICKY_OFF_INSET_BOTTOM: usize = 44;
+pub const V2_ABI_STICKY_OFF_INSET_LEFT: usize = 48;
+pub const V2_ABI_STICKY_OFF_FLAGS: usize = 52;
+pub const V2_ABI_STICKY_OFF_SUBTREE_END: usize = 56;
+pub const V2_ABI_STICKY_OFF_RESERVED: usize = 60;
+
+/// 伪盒元数据表单行字节跨度（3 word = 12 B；每输出行一行，行号 = 输出行号）。
+///
+/// 布局：`0 node_row` u32、`4 origin_row` u32（原始输入行号；真实行 = 自身）、
+/// `8 pseudo_kind` u32（0 = 真实节点、1 = `::before`、2 = `::after`）。
+pub const V2_ABI_PSEUDO_STRIDE_BYTES: usize = 12;
+/// 伪盒元数据表单行 word 数（3）。
+pub const V2_ABI_PSEUDO_STRIDE_WORDS: usize = 3;
+pub const V2_ABI_PSEUDO_OFF_NODE_ROW: usize = 0;
+pub const V2_ABI_PSEUDO_OFF_ORIGIN_ROW: usize = 4;
+pub const V2_ABI_PSEUDO_OFF_PSEUDO_KIND: usize = 8;
+
+/// resolved clip 几何表记录 kind（每条记录头 4 word：`node_row`、`shape_kind`、
+/// `fill_rule`、`point_count`，随后载荷为 little-endian f32/u32 word）。
+pub const V2_ABI_CLIP_SHAPE_KIND_INSET: u32 = 1;
+pub const V2_ABI_CLIP_SHAPE_KIND_CIRCLE: u32 = 2;
+pub const V2_ABI_CLIP_SHAPE_KIND_ELLIPSE: u32 = 3;
+pub const V2_ABI_CLIP_SHAPE_KIND_POLYGON: u32 = 4;
+/// Inset 载荷 word 数（rect 4 + round_present 1 + horizontal 4 + vertical 4 = 13）。
+pub const V2_ABI_CLIP_INSET_PAYLOAD_WORDS: usize = 13;
+/// Circle 载荷 word 数（center_x, center_y, radius = 3）。
+pub const V2_ABI_CLIP_CIRCLE_PAYLOAD_WORDS: usize = 3;
+/// Ellipse 载荷 word 数（center_x, center_y, rx, ry = 4）。
+pub const V2_ABI_CLIP_ELLIPSE_PAYLOAD_WORDS: usize = 4;
+/// resolved clip 几何记录头 word 数（node_row, shape_kind, fill_rule, point_count = 4）。
+pub const V2_ABI_CLIP_HEADER_WORDS: usize = 4;
+/// resolved clip 几何表每条记录起始 word 的字节偏移单位（word = 4 B）。
+pub const V2_ABI_CLIP_HEADER_BYTES: usize = V2_ABI_CLIP_HEADER_WORDS * 4;
 
 /// ABI v2 输入 Header 字节数（12 个 4 字节 word，little-endian）。
 pub const V2_ABI_INPUT_HEADER_BYTES: usize = 48;
@@ -592,6 +684,9 @@ pub enum V2AbiError {
     OutputShapeMismatch { expected: usize, actual: usize },
     InvalidRecord { what: &'static str, value: u32 },
     PanicCaught,
+    Pseudo(PseudoBoxError),
+    FontRun { run_id: u32, source: FontRunBridgeError },
+    Sticky(StickyError),
 }
 
 impl V2AbiError {
@@ -635,6 +730,9 @@ impl V2AbiError {
             V2AbiError::OutputShapeMismatch { .. } => V2_ABI_ERR_OUTPUT_SHAPE,
             V2AbiError::InvalidRecord { .. } => V2_ABI_ERR_INVALID_RECORD,
             V2AbiError::PanicCaught => V2_ABI_ERR_PANIC,
+            V2AbiError::Pseudo(_) => V2_ABI_ERR_PSEUDO,
+            V2AbiError::FontRun { .. } => V2_ABI_ERR_FONT_RUN,
+            V2AbiError::Sticky(_) => V2_ABI_ERR_STICKY,
         }
     }
 }
@@ -755,6 +853,11 @@ impl fmt::Display for V2AbiError {
                 write!(f, "invalid ABI v2 record field `{what}` has value {value}")
             }
             V2AbiError::PanicCaught => write!(f, "internal panic caught at FFI boundary"),
+            V2AbiError::Pseudo(error) => write!(f, "pseudo box synthesis error: {error}"),
+            V2AbiError::FontRun { run_id, source } => {
+                write!(f, "text run {run_id} font run bridge failed: {source}")
+            }
+            V2AbiError::Sticky(error) => write!(f, "sticky solver error: {error}"),
         }
     }
 }
@@ -983,11 +1086,11 @@ pub struct V2AbiOutputAvailability {
     pub clip_rect_unavailable_rows: u32,
     pub transform_available_rows: u32,
     pub transform_unavailable_rows: u32,
-    /// sticky 表求解 pending Phase C（恒 `true`）。
+    /// sticky 表是否仍 pending（Phase C 收尾后为 `false`；sticky 已接线）。
     pub sticky_table_pending: bool,
-    /// `scroll_w/h` pending Phase C（恒 `true`）。
+    /// `scroll_w/h` pending Phase C（恒 `true`，driver 尚未输出可滚动尺寸）。
     pub scroll_w_h_pending: bool,
-    /// `clip_resolved` pending Phase C（恒 `true`）。
+    /// `clip_resolved` 是否仍 pending（Phase C 收尾后为 `false`；clip_resolve 已接线）。
     pub clip_resolved_pending: bool,
     /// 文本省略号标志 pending Phase C（恒 `true`）。
     pub ellipsis_flag_pending: bool,
@@ -1156,16 +1259,90 @@ fn stage_text_input(run_id: u32, input: &V2AbiTextRunInput) -> Result<StagedText
     })
 }
 
+/// 节点 style `white-space` 枚举 code → `font_run_bridge::WhiteSpaceMode`。
+/// code 6 (`break-spaces`) 保留空格/软折行，桥内没有独立模式，映射到保留空格的最接近
+/// 模式 `PreWrap`（与 `pre-wrap` 同归一化；差异仅软折行策略属样式层）。
+fn white_space_mode_from_code(code: u32) -> WhiteSpaceMode {
+    match code {
+        2 => WhiteSpaceMode::Nowrap,
+        3 => WhiteSpaceMode::Pre,
+        4 => WhiteSpaceMode::PreWrap,
+        5 => WhiteSpaceMode::PreLine,
+        6 => WhiteSpaceMode::PreWrap,
+        _ => WhiteSpaceMode::Normal,
+    }
+}
+
+/// 从 typed style word 派生文本运行的 `TextRunFontSpec`（字号、letter-spacing、
+/// line-height、white-space；`apply_kerning` 取暂存描述符）。word-spacing 与
+/// text-transform 在 typed StyleRecord v2 中无布局槽，保持默认 0 / None。
+fn text_run_font_spec_for_row(
+    staged: &StagedTextRun,
+    font_size: f32,
+    style_words: &[u32],
+) -> TextRunFontSpec {
+    let mut spec = TextRunFontSpec::new(font_size);
+    spec.letter_spacing_px = f32::from_bits(style_words[TYPED_STYLE_WORD_LETTER_SPACING]);
+    spec.white_space = white_space_mode_from_code(style_words[TYPED_STYLE_WORD_WHITE_SPACE]);
+    spec.apply_kerning = staged.apply_kerning;
+    spec.text_transform = TextTransformMode::None;
+    spec.line_height_px = match style_words[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] {
+        TYPED_STYLE_LINE_HEIGHT_KIND_PX => {
+            Some(f32::from_bits(style_words[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE]))
+        }
+        TYPED_STYLE_LINE_HEIGHT_KIND_UNITLESS => {
+            let factor = f32::from_bits(style_words[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE]);
+            Some(factor * font_size)
+        }
+        _ => None,
+    };
+    spec
+}
+
+fn map_font_run_error(run_id: u32, error: FontRunBridgeError) -> V2AbiError {
+    match error {
+        FontRunBridgeError::MissingGlyph { code_point, .. } => V2AbiError::FontAdvance {
+            run_id,
+            source: FontAdvanceError::MissingGlyph { code_point },
+        },
+        FontRunBridgeError::EmptyFontChain => V2AbiError::EmptyFontChain { font_asset_id: 0 },
+        other => V2AbiError::FontRun {
+            run_id,
+            source: other,
+        },
+    }
+}
+
 /// 将暂存文本运行解析为 driver 的 [`V2TextInput`]（缺失 advance/度量一律结构化失败）。
+///
+/// FontAsset 字链路径经 `layout::font_run_bridge::build_text_input`（真实字体度量 +
+/// 同面 kern + 空白归一化 + letter-spacing + line-height 行盒），并由节点 typed style
+/// 提供 `font-size` / `line-height` / `white-space` / `letter-spacing`；显式 advance/度量
+/// 覆盖仍优先于桥结果，不调用 0.5em 猜宽。
 fn materialize_text_run(
     row: u32,
     run_id: u32,
     staged: &StagedTextRun,
     header: &V2AbiHeader,
     font_assets: &BTreeMap<u32, FontChain>,
+    style_words: &[u32],
 ) -> Result<V2TextInput, V2AbiError> {
     let asset_id = staged.font_asset_id.unwrap_or(header.font_asset_id);
-    let font_size = staged.font_size_px.unwrap_or(header.root_font_size);
+    let font_size = match staged.font_size_px {
+        Some(value) => value,
+        None => {
+            if style_words[TYPED_STYLE_WORD_FONT_SIZE_KIND] == 1 {
+                let value = f32::from_bits(style_words[TYPED_STYLE_WORD_FONT_SIZE_VALUE]);
+                if value.is_finite() && value >= 0.0 {
+                    value
+                } else {
+                    header.root_font_size
+                }
+            } else {
+                header.root_font_size
+            }
+        }
+    };
     if !font_size.is_finite() || font_size < 0.0 {
         return Err(V2AbiError::TextInputInvalid {
             run_id,
@@ -1192,118 +1369,84 @@ fn materialize_text_run(
         None
     };
 
-    let advances: Vec<f32> = match &staged.advances {
-        Some(explicit) => explicit.clone(),
-        None => {
-            let chain = match chain {
-                Some(chain) => chain,
-                None => {
-                    return Err(V2AbiError::TextAdvanceMissing { row, run_id });
-                }
-            };
-            let code_points: Vec<u32> = staged.text.chars().map(u32::from).collect();
-            let measured = chain
-                .measure_run_advances(&code_points, font_size, staged.apply_kerning)
-                .map_err(|source| V2AbiError::FontAdvance { run_id, source })?;
-            for &advance in &measured {
-                if !advance.is_finite() || advance < 0.0 {
-                    return Err(V2AbiError::TextInputInvalid {
-                        run_id,
-                        field: "advances",
-                        value: advance,
-                    });
-                }
-            }
-            measured
-        }
+    let apply_explicit_metrics = |input: &mut V2TextInput, metrics: &V2AbiTextMetrics| -> Result<(), V2AbiError> {
+        validate_text_metrics(run_id, metrics)?;
+        input.ascent = metrics.ascent;
+        input.descent = metrics.descent;
+        input.normal_line_height = metrics.normal_line_height;
+        input.line_ascent = metrics.line_ascent;
+        input.line_box_height = metrics.line_box_height;
+        input.trim_width = metrics.trim_width;
+        input.x_height = metrics.x_height;
+        Ok(())
     };
 
-    let metrics = match &staged.metrics {
-        Some(metrics) => *metrics,
-        None => {
-            let chain = match chain {
-                Some(chain) => chain,
-                None => return Err(V2AbiError::TextMetricsMissing { run_id }),
-            };
-            let primary = chain
-                .primary()
-                .ok_or(V2AbiError::TextMetricsMissing { run_id })?;
-            let baked_size = primary.asset.metrics.font_size_px;
-            if !baked_size.is_finite() || baked_size <= 0.0 {
-                return Err(V2AbiError::FontAdvance {
-                    run_id,
-                    source: FontAdvanceError::FontSizeScaleOverflow,
-                });
-            }
-            let scale = font_size / baked_size;
-            if !scale.is_finite() {
-                return Err(V2AbiError::FontAdvance {
-                    run_id,
-                    source: FontAdvanceError::FontSizeScaleOverflow,
-                });
-            }
-            let ascent = primary.asset.metrics.ascent * scale;
-            let descent = primary.asset.metrics.descent * scale;
-            let line_gap = primary.asset.metrics.line_gap * scale;
-            let normal_line_height = ascent + descent + line_gap;
-            if !ascent.is_finite() || ascent < 0.0 {
-                return Err(V2AbiError::TextInputInvalid {
-                    run_id,
-                    field: "ascent",
-                    value: ascent,
-                });
-            }
-            if !descent.is_finite() || descent < 0.0 {
-                return Err(V2AbiError::TextInputInvalid {
-                    run_id,
-                    field: "descent",
-                    value: descent,
-                });
-            }
-            if !normal_line_height.is_finite() || normal_line_height <= 0.0 {
-                return Err(V2AbiError::TextInputInvalid {
-                    run_id,
-                    field: "normal_line_height",
-                    value: normal_line_height,
-                });
-            }
-            let x_height = match primary.asset.metrics.x_height {
-                Some(value) => {
-                    let scaled = value * scale;
-                    if !scaled.is_finite() || scaled < 0.0 {
-                        return Err(V2AbiError::TextInputInvalid {
-                            run_id,
-                            field: "x_height",
-                            value: scaled,
-                        });
-                    }
-                    Some(scaled)
-                }
-                None => None,
-            };
-            V2AbiTextMetrics {
-                ascent,
-                descent,
-                normal_line_height,
-                line_ascent: Some(ascent),
-                line_box_height: Some(normal_line_height),
-                trim_width: None,
-                x_height,
-            }
+    // 1) FontAsset 计算 advance（无显式 advance 列）：走 font_run_bridge 全路径。
+    if staged.advances.is_none() {
+        let chain = match chain {
+            Some(chain) => chain,
+            None => return Err(V2AbiError::TextAdvanceMissing { row, run_id }),
+        };
+        let spec = text_run_font_spec_for_row(staged, font_size, style_words);
+        let mut input = build_font_run_text_input(chain, &staged.text, &spec)
+            .map_err(|source| map_font_run_error(run_id, source))?;
+        if let Some(metrics) = &staged.metrics {
+            apply_explicit_metrics(&mut input, metrics)?;
         }
-    };
-    validate_text_metrics(run_id, &metrics)?;
+        return Ok(input);
+    }
+
+    let explicit_advances = staged.advances.as_ref().expect("checked above");
     let char_count = staged.text.chars().count();
-    if advances.len() != char_count {
+    if explicit_advances.len() != char_count {
         return Err(V2AbiError::TextAdvanceCount {
             run_id,
             text_chars: char_count,
-            advances: advances.len(),
+            advances: explicit_advances.len(),
         });
     }
+
+    // 2) 显式 advance + FontAsset 度量（显式度量缺省时）：桥只用于度量（空文本，无字形/kern 依赖），
+    //    保留调用方文本与逐字 advance（含 apply_kerning 语义）。
+    if staged.metrics.is_none() {
+        let chain = match chain {
+            Some(chain) => chain,
+            None => return Err(V2AbiError::TextMetricsMissing { run_id }),
+        };
+        let spec = text_run_font_spec_for_row(staged, font_size, style_words);
+        let metrics_input = build_font_run_text_input(chain, "", &spec)
+            .map_err(|source| map_font_run_error(run_id, source))?;
+        validate_text_metrics(
+            run_id,
+            &V2AbiTextMetrics {
+                ascent: metrics_input.ascent,
+                descent: metrics_input.descent,
+                normal_line_height: metrics_input.normal_line_height,
+                line_ascent: metrics_input.line_ascent,
+                line_box_height: metrics_input.line_box_height,
+                trim_width: metrics_input.trim_width,
+                x_height: metrics_input.x_height,
+            },
+        )?;
+        return Ok(V2TextInput {
+            text: staged.text.clone(),
+            advances: explicit_advances.clone(),
+            ascent: metrics_input.ascent,
+            descent: metrics_input.descent,
+            normal_line_height: metrics_input.normal_line_height,
+            line_ascent: metrics_input.line_ascent,
+            line_box_height: metrics_input.line_box_height,
+            trim_width: metrics_input.trim_width,
+            x_height: metrics_input.x_height,
+        });
+    }
+
+    // 3) 显式 advance + 显式度量：直通（原语义，不依赖 FontAsset）。
+    let metrics = *staged.metrics.as_ref().expect("checked above");
+    validate_text_metrics(run_id, &metrics)?;
     Ok(V2TextInput {
         text: staged.text.clone(),
-        advances,
+        advances: explicit_advances.clone(),
         ascent: metrics.ascent,
         descent: metrics.descent,
         normal_line_height: metrics.normal_line_height,
@@ -1389,6 +1532,31 @@ fn node_is_fixed(node_flags: u32, words: &[u32]) -> bool {
     }
 }
 
+/// 节点是否 `position: sticky`：节点 flags 覆盖优先（`FIXED > ABSOLUTE > STICKY`），
+/// 无覆盖时读 typed style position word（"sticky" 枚举 code）。
+fn node_is_sticky(node_flags: u32, words: &[u32]) -> bool {
+    if node_flags & V2NodeFlags::FIXED != 0 || node_flags & V2NodeFlags::ABSOLUTE != 0 {
+        return false;
+    }
+    if node_flags & V2NodeFlags::STICKY != 0 {
+        return true;
+    }
+    match enum_code_of(&TYPED_STYLE_POSITION_KEYWORDS, "sticky") {
+        Some(code) => words[TYPED_STYLE_WORD_POSITION] == code,
+        None => false,
+    }
+}
+
+/// sticky inset 槽：仅显式 px 值进入求解，未设置（unit 0）/ auto / 百分比等一律视为
+/// CSS `auto`（`None`），与 `positioning::StickyInsets` 契约一致。
+fn sticky_inset_px(words: &[u32], unit_word: usize, value_word: usize) -> Option<f32> {
+    if words[unit_word] != TYPED_STYLE_UNIT_PX {
+        return None;
+    }
+    let value = f32::from_bits(words[value_word]);
+    value.is_finite().then_some(value)
+}
+
 fn z_index_from_words(words: &[u32]) -> i32 {
     if words[TYPED_STYLE_WORD_Z_INDEX_KIND] == TYPED_STYLE_Z_INDEX_KIND_INTEGER {
         words[TYPED_STYLE_WORD_Z_INDEX_VALUE] as i32
@@ -1413,6 +1581,287 @@ struct BuiltOutputTables {
     transform_rows: Vec<Option<[f32; 6]>>,
     line_ranges: Vec<(u32, u32)>,
     line_gen: Vec<u64>,
+    sticky_bytes: Vec<u8>,
+    pseudo_bytes: Vec<u8>,
+    clip_words: Vec<u32>,
+    clip_entry_count: usize,
+}
+
+/// 每输出行的伪盒元数据（`air_layout_pseudo_ptr` 表的 Rust 源）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PseudoRowMeta {
+    node_row: u32,
+    origin_row: u32,
+    pseudo_kind: u32,
+}
+
+/// 伪盒展开后的一次布局视图（临时 `V2Session` 仅承载展开行，原会话仍为输入真源）。
+struct ExpandedPseudoView {
+    session: V2Session,
+    pseudo_meta: Vec<PseudoRowMeta>,
+    output_external: Vec<u32>,
+    expanded_to_base_row: Vec<Option<u32>>,
+    base_to_expanded_row: Vec<u32>,
+}
+
+/// 用 `pseudo_box::synthesize_pseudo_rows` 把原始节点列展开为前序行（真实行 + 合成伪行），
+/// 建临时 [`V2Session`] 供 `V2LayoutDriver` 走真实引擎（含伪盒的盒/行输出）。
+///
+/// 伪行 `external_node_id` 在展开会话内分配唯一合成值（满足 `v2_tree` 唯一性校验），
+/// 输出层再映射回 `NONE_EXTERNAL_NODE_ID`；`original_row_to_expanded` 供宿主状态/脏行
+/// 映射（保留原始行序）。
+fn build_pseudo_expanded_view(
+    base: &V2Session,
+    specs: &[OriginPseudoSpecs],
+) -> Result<ExpandedPseudoView, V2AbiError> {
+    let columns = base.columns();
+    let n = columns.parent_index.len();
+    let style_count = base.style_count();
+    let mut input_rows = Vec::with_capacity(n);
+    for row in 0..n {
+        input_rows.push(PseudoInputRow {
+            parent_index: columns.parent_index[row],
+            style_id: columns.style_id[row],
+            flags: columns.flags[row],
+            text_run_id: columns.text_run_id[row],
+            intrinsic_w: columns.intrinsic_w[row],
+            intrinsic_h: columns.intrinsic_h[row],
+            external_node_id: columns.external_node_id[row],
+        });
+    }
+    let spec_slice = if specs.len() > n { &specs[..n] } else { specs };
+    let expansion = synthesize_pseudo_rows(&input_rows, spec_slice, style_count as u32)
+        .map_err(V2AbiError::Pseudo)?;
+    let m = expansion.rows.len();
+    let mut used_external: FxHashSet<u32> = FxHashSet::default();
+    for row in 0..n {
+        used_external.insert(columns.external_node_id[row]);
+    }
+    let mut next_synth: u32 = u32::MAX - 1;
+    let mut expanded = V2OwnedTreeColumns::initialized(m);
+    let mut pseudo_meta = Vec::with_capacity(m);
+    let mut output_external = Vec::with_capacity(m);
+    let mut expanded_to_base_row = Vec::with_capacity(m);
+    for (expanded_row, exp_row) in expansion.rows.iter().enumerate() {
+        expanded.parent_index[expanded_row] = exp_row.parent_index;
+        expanded.style_id[expanded_row] = exp_row.style_id;
+        expanded.flags[expanded_row] = exp_row.flags;
+        expanded.text_run_id[expanded_row] = exp_row.text_run_id;
+        expanded.intrinsic_w[expanded_row] = exp_row.intrinsic_w;
+        expanded.intrinsic_h[expanded_row] = exp_row.intrinsic_h;
+        expanded.col_span[expanded_row] = 1;
+        expanded.row_span[expanded_row] = 1;
+        let is_pseudo = exp_row.pseudo_kind != PSEUDO_KIND_NONE;
+        if is_pseudo {
+            let synth = loop {
+                if next_synth == 0 {
+                    return Err(V2AbiError::CapacityExceeded {
+                        what: "pseudo_external_node_id",
+                        requested: m,
+                        limit: n,
+                    });
+                }
+                let candidate = next_synth;
+                next_synth -= 1;
+                if candidate != u32::MAX && !used_external.contains(&candidate) {
+                    used_external.insert(candidate);
+                    break candidate;
+                }
+            };
+            expanded.external_node_id[expanded_row] = synth;
+            output_external.push(u32::MAX);
+            expanded_to_base_row.push(None);
+        } else {
+            let original = exp_row.origin_index as usize;
+            expanded.col_span[expanded_row] = columns.col_span[original];
+            expanded.row_span[expanded_row] = columns.row_span[original];
+            expanded.external_node_id[expanded_row] = columns.external_node_id[original];
+            output_external.push(columns.external_node_id[original]);
+            expanded_to_base_row.push(Some(original as u32));
+        }
+        pseudo_meta.push(PseudoRowMeta {
+            node_row: expanded_row as u32,
+            origin_row: exp_row.origin_index,
+            pseudo_kind: exp_row.pseudo_kind,
+        });
+    }
+    let text_run_count = base.text_run_count();
+    for row in 0..m {
+        if expanded.flags[row] & V2NodeFlags::HAS_TEXT != 0 {
+            let run_id = expanded.text_run_id[row];
+            if run_id != NONE_TEXT_RUN && run_id >= text_run_count {
+                return Err(V2AbiError::TextRunOutOfRange {
+                    run_id,
+                    text_run_count,
+                });
+            }
+        }
+    }
+    let styles: Vec<Vec<u32>> = (0..style_count)
+        .map(|style_id| {
+            base.style_raw_words(style_id as u32)
+                .map(|words| words.to_vec())
+                .unwrap_or_default()
+        })
+        .collect();
+    let mut session = V2Session::new();
+    session.set_full_tree(V2SessionInput {
+        columns: expanded,
+        styles,
+        text_run_count,
+    })?;
+    Ok(ExpandedPseudoView {
+        session,
+        pseudo_meta,
+        output_external,
+        expanded_to_base_row,
+        base_to_expanded_row: expansion.original_row_to_expanded,
+    })
+}
+
+fn push_u32_le(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn push_f32_le(out: &mut Vec<u8>, value: f32) {
+    let sanitized = if value.is_finite() { value } else { 0.0 };
+    out.extend_from_slice(&sanitized.to_bits().to_le_bytes());
+}
+
+fn pack_sticky_rows(rows: &[StickyOutputRow]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len() * V2_ABI_STICKY_STRIDE_BYTES);
+    for row in rows {
+        push_u32_le(&mut out, row.node_index);
+        push_f32_le(&mut out, row.margin_box.x);
+        push_f32_le(&mut out, row.margin_box.y);
+        push_f32_le(&mut out, row.margin_box.w);
+        push_f32_le(&mut out, row.margin_box.h);
+        push_f32_le(&mut out, row.constraint_cb_rect.x);
+        push_f32_le(&mut out, row.constraint_cb_rect.y);
+        push_f32_le(&mut out, row.constraint_cb_rect.w);
+        push_f32_le(&mut out, row.constraint_cb_rect.h);
+        push_u32_le(
+            &mut out,
+            sticky_inset_to_f32(row.inset_top).to_bits(),
+        );
+        push_u32_le(
+            &mut out,
+            sticky_inset_to_f32(row.inset_right).to_bits(),
+        );
+        push_u32_le(
+            &mut out,
+            sticky_inset_to_f32(row.inset_bottom).to_bits(),
+        );
+        push_u32_le(
+            &mut out,
+            sticky_inset_to_f32(row.inset_left).to_bits(),
+        );
+        push_u32_le(&mut out, row.flags);
+        push_u32_le(&mut out, row.subtree_end);
+        push_u32_le(&mut out, 0);
+    }
+    out
+}
+
+fn pack_pseudo_rows(rows: &[PseudoRowMeta]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rows.len() * V2_ABI_PSEUDO_STRIDE_BYTES);
+    for row in rows {
+        push_u32_le(&mut out, row.node_row);
+        push_u32_le(&mut out, row.origin_row);
+        push_u32_le(&mut out, row.pseudo_kind);
+    }
+    out
+}
+
+fn f32_word(value: f32) -> u32 {
+    if value.is_finite() {
+        value.to_bits()
+    } else {
+        0.0f32.to_bits()
+    }
+}
+
+/// 把一条 `ResolvedClipShape` 以可变长 word 流追加进 resolved clip 几何表。
+/// 格式见 [`V2_ABI_CLIP_SHAPE_KIND_*`] 常量与 `V2_ABI_CLIP_HEADER_WORDS`。
+fn append_clip_record(words: &mut Vec<u32>, node_row: u32, shape: &ResolvedClipShape) {
+    match shape {
+        ResolvedClipShape::None => {}
+        ResolvedClipShape::Inset { rect, round } => {
+            words.extend_from_slice(&[
+                node_row,
+                V2_ABI_CLIP_SHAPE_KIND_INSET,
+                0,
+                0,
+                f32_word(rect.x),
+                f32_word(rect.y),
+                f32_word(rect.w),
+                f32_word(rect.h),
+            ]);
+            match round {
+                Some(radii) => {
+                    words.push(1);
+                    for value in radii.horizontal {
+                        words.push(f32_word(value));
+                    }
+                    for value in radii.vertical {
+                        words.push(f32_word(value));
+                    }
+                }
+                None => {
+                    words.push(0);
+                    words.extend_from_slice(&[0u32; 8]);
+                }
+            }
+        }
+        ResolvedClipShape::Circle {
+            center_x,
+            center_y,
+            radius,
+        } => {
+            words.extend_from_slice(&[
+                node_row,
+                V2_ABI_CLIP_SHAPE_KIND_CIRCLE,
+                0,
+                0,
+                f32_word(*center_x),
+                f32_word(*center_y),
+                f32_word(*radius),
+            ]);
+        }
+        ResolvedClipShape::Ellipse {
+            center_x,
+            center_y,
+            rx,
+            ry,
+        } => {
+            words.extend_from_slice(&[
+                node_row,
+                V2_ABI_CLIP_SHAPE_KIND_ELLIPSE,
+                0,
+                0,
+                f32_word(*center_x),
+                f32_word(*center_y),
+                f32_word(*rx),
+                f32_word(*ry),
+            ]);
+        }
+        ResolvedClipShape::Polygon { fill_rule, points } => {
+            let fill = match fill_rule {
+                FillRule::NonZero => 0u32,
+                FillRule::EvenOdd => 1u32,
+            };
+            words.extend_from_slice(&[
+                node_row,
+                V2_ABI_CLIP_SHAPE_KIND_POLYGON,
+                fill,
+                usize_to_u32_saturating(points.len()),
+            ]);
+            for point in points {
+                words.push(f32_word(point.x));
+                words.push(f32_word(point.y));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,10 +1876,16 @@ pub struct V2AbiSession {
     header: Option<V2AbiHeader>,
     text_runs: BTreeMap<u32, StagedTextRun>,
     font_assets: BTreeMap<u32, FontChain>,
+    pseudo_specs: Vec<OriginPseudoSpecs>,
+    clip_shapes: BTreeMap<u32, SymbolicClipShape>,
     tables: RichOutputTables,
     margin_rows: Vec<Option<[f32; 4]>>,
     clip_rows: Vec<Option<[f32; 4]>>,
     transform_rows: Vec<Option<[f32; 6]>>,
+    sticky_bytes: Vec<u8>,
+    pseudo_bytes: Vec<u8>,
+    clip_words: Vec<u32>,
+    clip_entry_count: usize,
     touched_ranges: Vec<(u32, u32)>,
     touched_rows: Vec<u32>,
     line_gen: Vec<u64>,
@@ -1461,6 +1916,8 @@ impl V2AbiSession {
             header: None,
             text_runs: BTreeMap::new(),
             font_assets: BTreeMap::new(),
+            pseudo_specs: Vec::new(),
+            clip_shapes: BTreeMap::new(),
             tables: RichOutputTables {
                 rows: Vec::new(),
                 lines: Vec::new(),
@@ -1469,6 +1926,10 @@ impl V2AbiSession {
             margin_rows: Vec::new(),
             clip_rows: Vec::new(),
             transform_rows: Vec::new(),
+            sticky_bytes: Vec::new(),
+            pseudo_bytes: Vec::new(),
+            clip_words: Vec::new(),
+            clip_entry_count: 0,
             touched_ranges: Vec::new(),
             touched_rows: Vec::new(),
             line_gen: Vec::new(),
@@ -1629,6 +2090,34 @@ impl V2AbiSession {
                 hash_u32(&mut hash, face.asset.metrics.line_gap.to_bits());
             }
         }
+        hash_u64(&mut hash, self.pseudo_specs.len() as u64);
+        for specs in &self.pseudo_specs {
+            for slot in [specs.before, specs.after] {
+                match slot {
+                    None => hash_u32(&mut hash, 0),
+                    Some(spec) => {
+                        hash_u32(&mut hash, 1);
+                        hash_u32(&mut hash, spec.style_id);
+                        match spec.text_run_id {
+                            None => hash_u32(&mut hash, 0),
+                            Some(id) => {
+                                hash_u32(&mut hash, 1);
+                                hash_u32(&mut hash, id);
+                            }
+                        }
+                        hash_u32(&mut hash, spec.display_none as u32);
+                        hash_u32(&mut hash, spec.flags_extra);
+                        hash_u32(&mut hash, spec.intrinsic_w.to_bits());
+                        hash_u32(&mut hash, spec.intrinsic_h.to_bits());
+                    }
+                }
+            }
+        }
+        hash_u64(&mut hash, self.clip_shapes.len() as u64);
+        for (&ref_id, shape) in &self.clip_shapes {
+            hash_u32(&mut hash, ref_id);
+            hash_clip_shape(&mut hash, shape);
+        }
         hash
     }
 
@@ -1653,6 +2142,15 @@ impl V2AbiSession {
             hash_u32(&mut hash, start);
             hash_u32(&mut hash, end);
         }
+        hash_u64(&mut hash, self.sticky_bytes.len() as u64);
+        fnv_update(&mut hash, &self.sticky_bytes);
+        hash_u64(&mut hash, self.pseudo_bytes.len() as u64);
+        fnv_update(&mut hash, &self.pseudo_bytes);
+        hash_u64(&mut hash, self.clip_entry_count as u64);
+        hash_u64(&mut hash, self.clip_words.len() as u64);
+        for &word in &self.clip_words {
+            hash_u32(&mut hash, word);
+        }
         hash_u64(&mut hash, self.line_gen.len() as u64);
         for &gen in &self.line_gen {
             hash_u64(&mut hash, gen);
@@ -1674,6 +2172,10 @@ impl V2AbiSession {
         self.margin_rows.clear();
         self.clip_rows.clear();
         self.transform_rows.clear();
+        self.sticky_bytes.clear();
+        self.pseudo_bytes.clear();
+        self.clip_words.clear();
+        self.clip_entry_count = 0;
         self.touched_ranges.clear();
         self.touched_rows.clear();
         self.line_gen.clear();
@@ -1737,6 +2239,106 @@ impl V2AbiSession {
 
     pub fn clear_font_assets(&mut self) {
         self.font_assets.clear();
+    }
+
+    // ---- Pseudo box specs (`::before` / `::after`, `pseudo_box` synthesis) ----
+
+    /// 设置按原始节点行号索引的伪元素规格（缺失尾部按默认 = 无伪盒补齐）。
+    /// 立即用当前树 + `synthesize_pseudo_rows` 做完整校验（非法样式引用/标志/固有尺寸/
+    /// 文本运行 id 返回结构化 [`V2AbiError::Pseudo`] 且不改状态）。`set_tree` 成功后清空；
+    /// `apply_delta` 后按新节点数截断。
+    pub fn set_pseudo_specs(&mut self, specs: &[OriginPseudoSpecs]) -> Result<(), V2AbiError> {
+        if self.header.is_none() {
+            return Err(V2AbiError::SessionNotReady);
+        }
+        let n = self.session.node_count();
+        if specs.len() > n {
+            return Err(V2AbiError::InvalidRecord {
+                what: "pseudo_spec_count",
+                value: usize_to_u32_saturating(specs.len()),
+            });
+        }
+        let mut candidate = specs.to_vec();
+        candidate.resize(n, OriginPseudoSpecs::default());
+        let columns = self.session.columns();
+        let mut rows = Vec::with_capacity(n);
+        for row in 0..n {
+            rows.push(PseudoInputRow {
+                parent_index: columns.parent_index[row],
+                style_id: columns.style_id[row],
+                flags: columns.flags[row],
+                text_run_id: columns.text_run_id[row],
+                intrinsic_w: columns.intrinsic_w[row],
+                intrinsic_h: columns.intrinsic_h[row],
+                external_node_id: columns.external_node_id[row],
+            });
+        }
+        synthesize_pseudo_rows(&rows, &candidate, self.session.style_count() as u32)
+            .map_err(V2AbiError::Pseudo)?;
+        if candidate
+            .iter()
+            .all(|spec| spec.before.is_none() && spec.after.is_none())
+        {
+            self.pseudo_specs.clear();
+        } else {
+            self.pseudo_specs = candidate;
+        }
+        Ok(())
+    }
+
+    /// 清除伪元素规格（下次 relayout 输出行数回到原始节点数）。
+    pub fn clear_pseudo_specs(&mut self) {
+        self.pseudo_specs.clear();
+    }
+
+    pub fn pseudo_specs(&self) -> &[OriginPseudoSpecs] {
+        &self.pseudo_specs
+    }
+
+    /// 是否存在会生成伪行的伪元素规格。
+    fn pseudo_active(&self) -> bool {
+        self.pseudo_specs
+            .iter()
+            .any(|specs| specs.before.is_some() || specs.after.is_some())
+    }
+
+    // ---- clipShapes side table (typed style word 111 refs, 1-based) ----
+
+    /// 设置 clipShapes 侧表（下标 0 → ref id 1，依此类推；ref id 0 表示无侧表行）。
+    pub fn set_clip_shapes(&mut self, shapes: &[SymbolicClipShape]) -> Result<(), V2AbiError> {
+        if shapes.len() >= V2_ABI_MAX_NODES {
+            return Err(V2AbiError::CapacityExceeded {
+                what: "clip_shapes",
+                requested: shapes.len(),
+                limit: V2_ABI_MAX_NODES,
+            });
+        }
+        let mut map = BTreeMap::new();
+        for (index, shape) in shapes.iter().enumerate() {
+            map.insert((index + 1) as u32, shape.clone());
+        }
+        self.clip_shapes = map;
+        Ok(())
+    }
+
+    /// 以 1-based ref id 设置/覆盖单条 clipShape 侧表行。
+    pub fn set_clip_shape(&mut self, ref_id: u32, shape: SymbolicClipShape) -> Result<(), V2AbiError> {
+        if ref_id == 0 || ref_id == u32::MAX {
+            return Err(V2AbiError::InvalidRecord {
+                what: "clip_shape_ref",
+                value: ref_id,
+            });
+        }
+        self.clip_shapes.insert(ref_id, shape);
+        Ok(())
+    }
+
+    pub fn clear_clip_shapes(&mut self) {
+        self.clip_shapes.clear();
+    }
+
+    pub fn clip_shape_count(&self) -> usize {
+        self.clip_shapes.len()
     }
 
     // ---- Text run staging ----
@@ -1824,6 +2426,7 @@ impl V2AbiSession {
         self.header = Some(*header);
         self.clear_output_state();
         self.line_baseline = None;
+        self.pseudo_specs.clear();
         Ok(V2AbiSetTreeReport {
             session_generation: generation,
             node_count: self.session.node_count(),
@@ -1910,6 +2513,9 @@ impl V2AbiSession {
             header.style_count = usize_to_u32_saturating(self.session.style_count());
             header.text_run_count = self.session.text_run_count();
         }
+        if self.pseudo_specs.len() > self.session.node_count() {
+            self.pseudo_specs.truncate(self.session.node_count());
+        }
         self.clear_output_state();
         Ok(V2AbiDeltaReport {
             session_generation: generation,
@@ -1959,30 +2565,47 @@ impl V2AbiSession {
         }
 
         let node_count = self.session.node_count();
-        let mut text_inputs: Vec<Option<V2TextInput>> = Vec::with_capacity(node_count);
-        let mut row_line_metrics: Vec<Option<(f32, f32)>> = Vec::with_capacity(node_count);
-        {
-            let columns = self.session.columns();
-            for row in 0..node_count {
-                if columns.flags[row] & V2NodeFlags::HAS_TEXT != 0 {
-                    let run_id = columns.text_run_id[row];
-                    if run_id == NONE_TEXT_RUN {
-                        return Err(V2AbiError::TextRunMissing { run_id });
-                    }
-                    let staged = match self.text_runs.get(&run_id) {
-                        Some(staged) => staged,
-                        None => return Err(V2AbiError::TextRunMissing { run_id }),
-                    };
-                    let input =
-                        materialize_text_run(row as u32, run_id, staged, header, &self.font_assets)?;
-                    let line_ascent = input.line_ascent.unwrap_or(input.ascent);
-                    let line_box_height = input.line_box_height.unwrap_or(input.normal_line_height);
-                    row_line_metrics.push(Some((line_ascent, line_box_height)));
-                    text_inputs.push(Some(input));
-                } else {
-                    row_line_metrics.push(None);
-                    text_inputs.push(None);
+        let expanded_view = if self.pseudo_active() {
+            Some(build_pseudo_expanded_view(&self.session, &self.pseudo_specs)?)
+        } else {
+            None
+        };
+        let layout_session: &V2Session = match &expanded_view {
+            Some(view) => &view.session,
+            None => &self.session,
+        };
+        let view_columns = layout_session.columns();
+        let output_row_count = view_columns.parent_index.len();
+        let zero_words = [0u32; TYPED_STYLE_STRIDE_WORDS];
+        let mut text_inputs: Vec<Option<V2TextInput>> = Vec::with_capacity(output_row_count);
+        let mut row_line_metrics: Vec<Option<(f32, f32)>> = Vec::with_capacity(output_row_count);
+        for row in 0..output_row_count {
+            if view_columns.flags[row] & V2NodeFlags::HAS_TEXT != 0 {
+                let run_id = view_columns.text_run_id[row];
+                if run_id == NONE_TEXT_RUN {
+                    return Err(V2AbiError::TextRunMissing { run_id });
                 }
+                let staged = match self.text_runs.get(&run_id) {
+                    Some(staged) => staged,
+                    None => return Err(V2AbiError::TextRunMissing { run_id }),
+                };
+                let style_id = view_columns.style_id[row];
+                let style_words = self.session.style_raw_words(style_id).unwrap_or(&zero_words);
+                let input = materialize_text_run(
+                    row as u32,
+                    run_id,
+                    staged,
+                    header,
+                    &self.font_assets,
+                    style_words,
+                )?;
+                let line_ascent = input.line_ascent.unwrap_or(input.ascent);
+                let line_box_height = input.line_box_height.unwrap_or(input.normal_line_height);
+                row_line_metrics.push(Some((line_ascent, line_box_height)));
+                text_inputs.push(Some(input));
+            } else {
+                row_line_metrics.push(None);
+                text_inputs.push(None);
             }
         }
 
@@ -1993,11 +2616,35 @@ impl V2AbiSession {
             header.scroll_x,
             header.scroll_y,
         )?;
+        let expanded_dirty: Vec<u32> = match &expanded_view {
+            Some(view) => dirty_rows
+                .iter()
+                .map(|&row| {
+                    view.base_to_expanded_row
+                        .get(row as usize)
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .collect(),
+            None => dirty_rows.to_vec(),
+        };
         let request = V2LayoutRequest::new(header.viewport_w, header.viewport_h)
-            .with_dirty_rows(dirty_rows)
+            .with_dirty_rows(&expanded_dirty)
             .with_text_inputs(&text_inputs);
-        let driver_out = self.driver.run(&self.session, &request)?;
-        let built = self.build_output_tables(&driver_out, &row_line_metrics, header)?;
+        let driver_out = self.driver.run(layout_session, &request)?;
+        let (pseudo_meta, output_external): (&[PseudoRowMeta], &[u32]) = match &expanded_view {
+            Some(view) => (&view.pseudo_meta, &view.output_external),
+            None => (&[], &[]),
+        };
+        let built = self.build_output_tables(
+            &driver_out,
+            &row_line_metrics,
+            header,
+            view_columns,
+            layout_session.validated_tree(),
+            pseudo_meta,
+            output_external,
+        )?;
         let bumped = self.session.mark_relayout_complete(&plan)?;
 
         let session_generation = self.session.session_generation();
@@ -2006,6 +2653,10 @@ impl V2AbiSession {
         self.margin_rows = built.margin_rows;
         self.clip_rows = built.clip_rows;
         self.transform_rows = built.transform_rows;
+        self.sticky_bytes = built.sticky_bytes;
+        self.pseudo_bytes = built.pseudo_bytes;
+        self.clip_words = built.clip_words;
+        self.clip_entry_count = built.clip_entry_count;
         self.line_gen = built.line_gen;
         self.line_baseline = Some(LineBaseline {
             ranges: built.line_ranges,
@@ -2069,10 +2720,19 @@ impl V2AbiSession {
         driver_out: &V2LayoutOutput,
         row_line_metrics: &[Option<(f32, f32)>],
         header: &V2AbiHeader,
+        columns: &V2OwnedTreeColumns,
+        tree: &V2ValidatedTree,
+        pseudo_meta: &[PseudoRowMeta],
+        output_external: &[u32],
     ) -> Result<BuiltOutputTables, V2AbiError> {
-        let columns = self.session.columns();
-        let tree = self.session.validated_tree();
         let n = columns.parent_index.len();
+        let pseudo_active = !pseudo_meta.is_empty();
+        if pseudo_active && (pseudo_meta.len() != n || output_external.len() != n) {
+            return Err(V2AbiError::OutputShapeMismatch {
+                expected: n,
+                actual: pseudo_meta.len().max(output_external.len()),
+            });
+        }
         if driver_out.boxes.len() != n {
             return Err(V2AbiError::OutputShapeMismatch {
                 expected: n,
@@ -2280,6 +2940,187 @@ impl V2AbiSession {
             }
         }
 
+        // resolved clip 几何表（clipShapes side table + 真实 border box；§3.3.2）：
+        // `clip_resolved` 列 = 紧凑表下标；未引用/未注册/求解失败/None 形状保持哨兵。
+        let mut clip_resolved_rows = vec![V2_ABI_CLIP_RESOLVED_NONE; n];
+        let mut clip_words: Vec<u32> = Vec::new();
+        let mut clip_entry_count = 0usize;
+        for row in 0..n {
+            if !has_box[row] {
+                continue;
+            }
+            let words = self
+                .session
+                .style_raw_words(columns.style_id[row])
+                .unwrap_or(&zero_words);
+            let clip_ref = words[TYPED_STYLE_WORD_CLIP_SHAPE_REF];
+            if clip_ref == 0 {
+                continue;
+            }
+            if let Some(shape) = self.clip_shapes.get(&clip_ref) {
+                let border = border_rects[row];
+                let rect = ClipRect::new(border[0], border[1], border[2], border[3]);
+                if let Some(resolved) = resolve_clip_shape_for_box(shape, rect) {
+                    if !matches!(resolved, ResolvedClipShape::None) {
+                        clip_resolved_rows[row] = clip_entry_count as u32;
+                        append_clip_record(&mut clip_words, row as u32, &resolved);
+                        clip_entry_count += 1;
+                    }
+                }
+            }
+        }
+
+        // sticky 求解（`layout::positioning::solve_sticky_tree`）：输入按 `v2_tree` 前序
+        // 构造（父先于子且子树连续），解按输出行号回映射；无 sticky 节点时跳过。
+        let preorder_rows: Vec<u32> = tree.preorder().to_vec();
+        let preorder_len = preorder_rows.len();
+        let mut preorder_index = vec![0u32; n];
+        for (pre_idx, &row) in preorder_rows.iter().enumerate() {
+            let row_index = row as usize;
+            if row_index < n {
+                preorder_index[row_index] = pre_idx as u32;
+            }
+        }
+        let sticky_viewport = StickyRect::new(
+            0.0,
+            0.0,
+            finite_non_negative(header.viewport_w),
+            finite_non_negative(header.viewport_h),
+        );
+        let scroll_offset = StickyOffset::new(header.scroll_x, header.scroll_y);
+        let mut sticky_inputs: Vec<StickyTreeInput> = Vec::with_capacity(preorder_len);
+        let mut any_sticky = false;
+        for &row_u32 in &preorder_rows {
+            let row = row_u32 as usize;
+            let node_flags = columns.flags[row];
+            let words = self
+                .session
+                .style_raw_words(columns.style_id[row])
+                .unwrap_or(&zero_words);
+            let is_sticky = node_is_sticky(node_flags, words);
+            if is_sticky {
+                any_sticky = true;
+            }
+            let parent_row = columns.parent_index[row];
+            let parent_pre = if parent_row >= 0 && (parent_row as usize) < n {
+                Some(preorder_index[parent_row as usize] as usize)
+            } else {
+                None
+            };
+            let border = if has_box[row] {
+                StickyRect::new(
+                    border_rects[row][0],
+                    border_rects[row][1],
+                    border_rects[row][2],
+                    border_rects[row][3],
+                )
+            } else {
+                StickyRect::new(0.0, 0.0, 0.0, 0.0)
+            };
+            let margins = StickyEdges {
+                top: definite_px(
+                    words,
+                    TYPED_STYLE_WORD_MARGIN_TOP_UNIT,
+                    TYPED_STYLE_WORD_MARGIN_TOP_VALUE,
+                )
+                .unwrap_or(0.0),
+                right: definite_px(
+                    words,
+                    TYPED_STYLE_WORD_MARGIN_RIGHT_UNIT,
+                    TYPED_STYLE_WORD_MARGIN_RIGHT_VALUE,
+                )
+                .unwrap_or(0.0),
+                bottom: definite_px(
+                    words,
+                    TYPED_STYLE_WORD_MARGIN_BOTTOM_UNIT,
+                    TYPED_STYLE_WORD_MARGIN_BOTTOM_VALUE,
+                )
+                .unwrap_or(0.0),
+                left: definite_px(
+                    words,
+                    TYPED_STYLE_WORD_MARGIN_LEFT_UNIT,
+                    TYPED_STYLE_WORD_MARGIN_LEFT_VALUE,
+                )
+                .unwrap_or(0.0),
+            };
+            let mut cb_rect = sticky_viewport;
+            let mut cursor = parent_row;
+            while cursor >= 0 {
+                let parent_index = cursor as usize;
+                if parent_index >= n {
+                    break;
+                }
+                if has_box[parent_index] {
+                    cb_rect = StickyRect::new(
+                        content_rects[parent_index][0],
+                        content_rects[parent_index][1],
+                        content_rects[parent_index][2],
+                        content_rects[parent_index][3],
+                    );
+                    break;
+                }
+                cursor = columns.parent_index[parent_index];
+            }
+            let insets = StickyInsets {
+                top: sticky_inset_px(words, TYPED_STYLE_WORD_TOP_UNIT, TYPED_STYLE_WORD_TOP_VALUE),
+                right: sticky_inset_px(
+                    words,
+                    TYPED_STYLE_WORD_RIGHT_UNIT,
+                    TYPED_STYLE_WORD_RIGHT_VALUE,
+                ),
+                bottom: sticky_inset_px(
+                    words,
+                    TYPED_STYLE_WORD_BOTTOM_UNIT,
+                    TYPED_STYLE_WORD_BOTTOM_VALUE,
+                ),
+                left: sticky_inset_px(
+                    words,
+                    TYPED_STYLE_WORD_LEFT_UNIT,
+                    TYPED_STYLE_WORD_LEFT_VALUE,
+                ),
+            };
+            sticky_inputs.push(StickyTreeInput {
+                parent_index: parent_pre,
+                border_box: border,
+                margins,
+                containing_block: cb_rect,
+                scrollport: sticky_viewport,
+                scroll_offset,
+                is_sticky,
+                insets,
+            });
+        }
+        let mut row_sticky_solution: Option<StickyTreeSolution> = None;
+        if any_sticky {
+            let pre_solution = solve_sticky_tree(&sticky_inputs).map_err(V2AbiError::Sticky)?;
+            let mut sticky_rows: Vec<StickyOutputRow> = Vec::with_capacity(pre_solution.sticky_rows.len());
+            let mut sticky_index_rows = vec![V2_ABI_STICKY_INDEX_NONE; n];
+            let mut node_margin_boxes = vec![StickyRect::new(0.0, 0.0, 0.0, 0.0); n];
+            for (pre_idx, &row_u32) in preorder_rows.iter().enumerate() {
+                let row = row_u32 as usize;
+                node_margin_boxes[row] = pre_solution.node_margin_boxes[pre_idx];
+                let slot_pre = pre_solution.sticky_index[pre_idx];
+                if slot_pre >= 0 {
+                    let mut sticky_row = pre_solution.sticky_rows[slot_pre as usize];
+                    sticky_row.node_index = row as u32;
+                    let end_pre = sticky_row.subtree_end as usize;
+                    sticky_row.subtree_end = if end_pre > pre_idx && end_pre <= preorder_rows.len() {
+                        preorder_rows[end_pre - 1].saturating_add(1)
+                    } else {
+                        (row as u32).saturating_add(1)
+                    };
+                    let slot_row = sticky_rows.len() as i32;
+                    sticky_rows.push(sticky_row);
+                    sticky_index_rows[row] = slot_row;
+                }
+            }
+            row_sticky_solution = Some(StickyTreeSolution {
+                sticky_rows,
+                sticky_index: sticky_index_rows,
+                node_margin_boxes,
+            });
+        }
+
         // 行表：先按行计数与前缀和，再按 driver 行序（行号升序、行内 line_index 升序）填充。
         let mut line_counts = vec![0u32; n];
         for line in &driver_out.lines {
@@ -2359,8 +3200,15 @@ impl V2AbiSession {
             if is_fixed[row] {
                 flags_out |= V2_ABI_FLAG_FIXED;
             }
-            if V2NodeFlags::pseudo_kind(node_flags) != 0 {
+            let kind_bits = V2NodeFlags::pseudo_kind(node_flags);
+            if kind_bits != 0 {
                 flags_out |= V2_ABI_FLAG_PSEUDO;
+                if kind_bits & V2NodeFlags::PSEUDO_BEFORE != 0 {
+                    flags_out |= V2_ABI_FLAG_PSEUDO_BEFORE;
+                }
+                if kind_bits & V2NodeFlags::PSEUDO_AFTER != 0 {
+                    flags_out |= V2_ABI_FLAG_PSEUDO_AFTER;
+                }
             }
             if node_flags & V2NodeFlags::TRANSFORM_CB != 0 {
                 flags_out |= V2_ABI_FLAG_TRANSFORM_CB;
@@ -2368,6 +3216,11 @@ impl V2AbiSession {
             if line_counts[row] > 0 {
                 flags_out |= V2_ABI_FLAG_HAS_BASELINE;
             }
+            let external_node_id = if pseudo_active {
+                output_external[row]
+            } else {
+                box_row.external_node_id
+            };
             rows.push(RichOutputRow {
                 paint_order_key: paint_order_key(z_indices[row], preorder_position[row]),
                 rect_border: border_rects[row],
@@ -2383,8 +3236,8 @@ impl V2AbiSession {
                 flags_out,
                 sticky_index: V2_ABI_STICKY_INDEX_NONE,
                 transform_pct_flags: 0,
-                clip_resolved: V2_ABI_CLIP_RESOLVED_NONE,
-                external_node_id: box_row.external_node_id,
+                clip_resolved: clip_resolved_rows[row],
+                external_node_id,
             });
         }
 
@@ -2433,17 +3286,55 @@ impl V2AbiSession {
             }
         }
 
+        let mut tables = RichOutputTables {
+            rows,
+            lines,
+            sticky_rows: Vec::new(),
+        };
+        if let Some(solution) = &row_sticky_solution {
+            apply_sticky_rows(&mut tables, solution)?;
+            for row in 0..n {
+                if solution.sticky_index[row] >= 0 {
+                    let margin_box = solution.node_margin_boxes[row];
+                    margin_rows[row] = Some(sanitize_rect([
+                        margin_box.x,
+                        margin_box.y,
+                        margin_box.w,
+                        margin_box.h,
+                    ]));
+                    tables.rows[row].rect_margin = margin_rows[row].unwrap_or([0.0; 4]);
+                } else {
+                    tables.rows[row].rect_margin = margin_rows[row].unwrap_or([0.0; 4]);
+                }
+            }
+        }
+        let sticky_bytes = pack_sticky_rows(&tables.sticky_rows);
+        let pseudo_rows_meta: Vec<PseudoRowMeta> = (0..n)
+            .map(|row| {
+                if pseudo_active {
+                    pseudo_meta[row]
+                } else {
+                    PseudoRowMeta {
+                        node_row: row as u32,
+                        origin_row: row as u32,
+                        pseudo_kind: PSEUDO_KIND_NONE,
+                    }
+                }
+            })
+            .collect();
+        let pseudo_bytes = pack_pseudo_rows(&pseudo_rows_meta);
+
         Ok(BuiltOutputTables {
-            tables: RichOutputTables {
-                rows,
-                lines,
-                sticky_rows: Vec::new(),
-            },
+            tables,
             margin_rows,
             clip_rows,
             transform_rows,
             line_ranges,
             line_gen,
+            sticky_bytes,
+            pseudo_bytes,
+            clip_words,
+            clip_entry_count,
         })
     }
 
@@ -2461,7 +3352,7 @@ impl V2AbiSession {
         &self.tables.lines
     }
 
-    /// sticky 表行数（sticky 求解 pending Phase C，当前恒 0）。
+    /// sticky 表行数（仅 sticky 节点；无 sticky 时为 0）。
     pub fn sticky_row_count(&self) -> u32 {
         usize_to_u32_saturating(self.tables.sticky_rows.len())
     }
@@ -2543,16 +3434,50 @@ impl V2AbiSession {
         None
     }
 
-    /// sticky 表行号：pending Phase C（sticky 求解器模块私有），恒 `None`。
+    /// sticky 表行号：该行是 sticky 节点时返回紧凑 sticky 表下标，否则 `None`。
     pub fn sticky_index(&self, row: u32) -> Option<i32> {
-        let _ = row;
-        None
+        let slot = self.output_row(row)?.sticky_index;
+        (slot >= 0).then_some(slot)
     }
 
-    /// resolved clip 几何表下标：pending Phase C，恒 `None`。
+    /// resolved clip 几何表下标：该行有已求解 `clip-path` 形状时返回表下标，否则 `None`。
     pub fn clip_resolved(&self, row: u32) -> Option<u32> {
-        let _ = row;
-        None
+        let slot = self.output_row(row)?.clip_resolved;
+        (slot != V2_ABI_CLIP_RESOLVED_NONE).then_some(slot)
+    }
+
+    /// sticky 表小端字节（每行 [`V2_ABI_STICKY_STRIDE_BYTES`] 字节，行数 = `sticky_row_count`）。
+    pub fn sticky_row_bytes(&self) -> &[u8] {
+        &self.sticky_bytes
+    }
+
+    /// resolved clip 几何表 word 流（little-endian 字节数 = `words.len() * 4`）。
+    pub fn clip_table_words(&self) -> &[u32] {
+        &self.clip_words
+    }
+
+    /// resolved clip 几何表行数（可变长记录个数）。
+    pub fn clip_entry_count(&self) -> usize {
+        self.clip_entry_count
+    }
+
+    /// 伪盒元数据表小端字节（每输出行一行，[`V2_ABI_PSEUDO_STRIDE_BYTES`] 字节）。
+    pub fn pseudo_row_bytes(&self) -> &[u8] {
+        &self.pseudo_bytes
+    }
+
+    /// 输出行伪盒种类（0 = 真实节点、1 = `::before`、2 = `::after`）。
+    pub fn pseudo_kind_of(&self, row: u32) -> Option<u32> {
+        let offset = row as usize * V2_ABI_PSEUDO_STRIDE_BYTES + V2_ABI_PSEUDO_OFF_PSEUDO_KIND;
+        let bytes = self.pseudo_bytes.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
+    /// 输出行来源原始节点行号（真实行为自身；伪行为来源节点原始行号）。
+    pub fn origin_row_of(&self, row: u32) -> Option<u32> {
+        let offset = row as usize * V2_ABI_PSEUDO_STRIDE_BYTES + V2_ABI_PSEUDO_OFF_ORIGIN_ROW;
+        let bytes = self.pseudo_bytes.get(offset..offset + 4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
     /// 输出列可用性摘要。
@@ -2581,9 +3506,9 @@ impl V2AbiSession {
             transform_unavailable_rows: usize_to_u32_saturating(
                 row_count.saturating_sub(transform_available),
             ),
-            sticky_table_pending: true,
+            sticky_table_pending: false,
             scroll_w_h_pending: true,
-            clip_resolved_pending: true,
+            clip_resolved_pending: false,
             ellipsis_flag_pending: true,
         }
     }
@@ -2617,6 +3542,170 @@ fn hash_opt_f32(hash: &mut u64, value: Option<f32>) {
         Some(value) => {
             hash_u32(hash, 1);
             hash_u32(hash, value.to_bits());
+        }
+    }
+}
+
+fn hash_shape_length(hash: &mut u64, length: ShapeLength) {
+    match length {
+        ShapeLength::Px(value) => {
+            hash_u32(hash, 0);
+            hash_u32(hash, value.to_bits());
+        }
+        ShapeLength::Percent(value) => {
+            hash_u32(hash, 1);
+            hash_u32(hash, value.to_bits());
+        }
+    }
+}
+
+fn hash_shape_radius(hash: &mut u64, radius: ShapeRadius) {
+    match radius {
+        ShapeRadius::Length(length) => {
+            hash_u32(hash, 0);
+            hash_shape_length(hash, length);
+        }
+        ShapeRadius::ClosestSide => hash_u32(hash, 1),
+        ShapeRadius::FarthestSide => hash_u32(hash, 2),
+        ShapeRadius::ClosestCorner => hash_u32(hash, 3),
+        ShapeRadius::FarthestCorner => hash_u32(hash, 4),
+    }
+}
+
+fn hash_position_keyword(hash: &mut u64, keyword: PositionKeyword) {
+    let code = match keyword {
+        PositionKeyword::Left => 0,
+        PositionKeyword::Center => 1,
+        PositionKeyword::Right => 2,
+        PositionKeyword::Top => 3,
+        PositionKeyword::Bottom => 4,
+    };
+    hash_u32(hash, code);
+}
+
+fn hash_position_component(hash: &mut u64, component: PositionComponent) {
+    match component {
+        PositionComponent::Keyword(keyword) => {
+            hash_u32(hash, 0);
+            hash_position_keyword(hash, keyword);
+        }
+        PositionComponent::LengthPct(length) => {
+            hash_u32(hash, 1);
+            hash_shape_length(hash, length);
+        }
+        PositionComponent::EdgeOffset { keyword, offset } => {
+            hash_u32(hash, 2);
+            hash_position_keyword(hash, keyword);
+            hash_shape_length(hash, offset);
+        }
+    }
+}
+
+fn hash_shape_radii4(hash: &mut u64, radii: &ShapeRadii4) {
+    hash_shape_length(hash, radii.top_left);
+    hash_shape_length(hash, radii.top_right);
+    hash_shape_length(hash, radii.bottom_right);
+    hash_shape_length(hash, radii.bottom_left);
+}
+
+fn hash_border_radii(hash: &mut u64, radii: &crate::layout::clip_resolve::BorderRadii) {
+    hash_shape_radii4(hash, &radii.horizontal);
+    match &radii.vertical {
+        None => hash_u32(hash, 0),
+        Some(vertical) => {
+            hash_u32(hash, 1);
+            hash_shape_radii4(hash, vertical);
+        }
+    }
+}
+
+fn hash_clip_shape(hash: &mut u64, shape: &SymbolicClipShape) {
+    match shape {
+        SymbolicClipShape::None => hash_u32(hash, 0),
+        SymbolicClipShape::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round,
+        } => {
+            hash_u32(hash, 1);
+            for length in [*top, *right, *bottom, *left] {
+                hash_shape_length(hash, length);
+            }
+            match round {
+                None => hash_u32(hash, 0),
+                Some(radii) => {
+                    hash_u32(hash, 1);
+                    hash_border_radii(hash, radii);
+                }
+            }
+        }
+        SymbolicClipShape::Circle { radius, position } => {
+            hash_u32(hash, 2);
+            hash_shape_radius(hash, *radius);
+            hash_position_component(hash, position.x);
+            hash_position_component(hash, position.y);
+        }
+        SymbolicClipShape::Ellipse { rx, ry, position } => {
+            hash_u32(hash, 3);
+            hash_shape_radius(hash, *rx);
+            hash_shape_radius(hash, *ry);
+            hash_position_component(hash, position.x);
+            hash_position_component(hash, position.y);
+        }
+        SymbolicClipShape::Polygon { fill_rule, points } => {
+            hash_u32(hash, 4);
+            hash_u32(
+                hash,
+                match fill_rule {
+                    FillRule::NonZero => 0,
+                    FillRule::EvenOdd => 1,
+                },
+            );
+            hash_u32(hash, usize_to_u32_saturating(points.len()));
+            for point in points {
+                hash_shape_length(hash, point.x);
+                hash_shape_length(hash, point.y);
+            }
+        }
+        SymbolicClipShape::Rect {
+            top,
+            right,
+            bottom,
+            left,
+            round,
+        } => {
+            hash_u32(hash, 5);
+            for length in [*top, *right, *bottom, *left] {
+                hash_shape_length(hash, length);
+            }
+            match round {
+                None => hash_u32(hash, 0),
+                Some(radii) => {
+                    hash_u32(hash, 1);
+                    hash_border_radii(hash, radii);
+                }
+            }
+        }
+        SymbolicClipShape::Xywh {
+            x,
+            y,
+            w,
+            h,
+            round,
+        } => {
+            hash_u32(hash, 6);
+            for length in [*x, *y, *w, *h] {
+                hash_shape_length(hash, length);
+            }
+            match round {
+                None => hash_u32(hash, 0),
+                Some(radii) => {
+                    hash_u32(hash, 1);
+                    hash_border_radii(hash, radii);
+                }
+            }
         }
     }
 }
@@ -3002,6 +4091,32 @@ pub struct V2AbiRowSelectorDesc {
     pub value: u32,
 }
 
+/// 单条 `::before` / `::after` 伪元素规格描述符（`air_layout_set_pseudo_specs`；
+/// `#[repr(C)]`，wasm32 32 字节）。
+///
+/// 字段（字节偏移）：`0 origin_row`（来源节点原始行号）、`4 kind`（1 = `::before`、
+/// 2 = `::after`）、`8 style_id`（伪元素 typed style 下标）、`12 text_run_id`
+///（`u32::MAX` = 无文本内容）、`16 display_none`（0/1）、`20 flags_extra`
+///（`FIXED`/`ABSOLUTE`/`STICKY`/`FIRST_LINE`/`TRANSFORM_CB`/`REPLACED_INTRINSIC`/
+/// `HAS_ORDER`）、`24 intrinsic_w`、`28 intrinsic_h`。
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct V2AbiPseudoSpecDesc {
+    pub origin_row: u32,
+    pub kind: u32,
+    pub style_id: u32,
+    pub text_run_id: u32,
+    pub display_none: u32,
+    pub flags_extra: u32,
+    pub intrinsic_w: f32,
+    pub intrinsic_h: f32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<V2AbiPseudoSpecDesc>() == 32);
+    assert!(core::mem::align_of::<V2AbiPseudoSpecDesc>() == 4);
+};
+
 /// `air_layout_apply_delta` 增量描述符（`#[repr(C)]`；wasm32 29 个 4 字节字段 = 116 字节）。
 ///
 /// 字段顺序（指针在前、标量在后 + `_reserved`，wasm32 无隐式填充）；wasm32 字节偏移：
@@ -3272,6 +4387,233 @@ fn row_selector_from_desc(
 
 fn span_u16_from_u32(value: u32, what: &'static str) -> Result<u16, V2AbiError> {
     u16::try_from(value).map_err(|_| V2AbiError::InvalidRecord { what, value })
+}
+
+/// clipShapes word 流解析器（格式见 [`air_layout_set_clip_shapes`] 文档）。
+struct ClipWordCursor<'a> {
+    words: &'a [u32],
+    pos: usize,
+}
+
+impl<'a> ClipWordCursor<'a> {
+    fn word(&mut self, what: &'static str) -> Result<u32, V2AbiError> {
+        let value = *self.words.get(self.pos).ok_or(V2AbiError::InvalidRecord {
+            what,
+            value: usize_to_u32_saturating(self.pos),
+        })?;
+        self.pos += 1;
+        Ok(value)
+    }
+
+    fn finite_f32(&mut self, what: &'static str) -> Result<f32, V2AbiError> {
+        let bits = self.word(what)?;
+        let value = f32::from_bits(bits);
+        if !value.is_finite() {
+            return Err(V2AbiError::InvalidRecord {
+                what,
+                value: bits,
+            });
+        }
+        Ok(value)
+    }
+
+    fn length(&mut self, what: &'static str) -> Result<ShapeLength, V2AbiError> {
+        let unit = self.word(what)?;
+        let value = self.finite_f32(what)?;
+        match unit {
+            0 => Ok(ShapeLength::Px(value)),
+            1 => Ok(ShapeLength::Percent(value)),
+            other => Err(V2AbiError::InvalidRecord {
+                what,
+                value: other,
+            }),
+        }
+    }
+
+    fn radii4(&mut self, what: &'static str) -> Result<ShapeRadii4, V2AbiError> {
+        Ok(ShapeRadii4::new(
+            self.length(what)?,
+            self.length(what)?,
+            self.length(what)?,
+            self.length(what)?,
+        ))
+    }
+
+    fn round(&mut self, what: &'static str) -> Result<Option<BorderRadii>, V2AbiError> {
+        match self.word(what)? {
+            0 => Ok(None),
+            1 => Ok(Some(BorderRadii {
+                horizontal: self.radii4(what)?,
+                vertical: None,
+            })),
+            2 => {
+                let horizontal = self.radii4(what)?;
+                let vertical = self.radii4(what)?;
+                Ok(Some(BorderRadii {
+                    horizontal,
+                    vertical: Some(vertical),
+                }))
+            }
+            other => Err(V2AbiError::InvalidRecord {
+                what,
+                value: other,
+            }),
+        }
+    }
+
+    fn radius(&mut self, what: &'static str) -> Result<ShapeRadius, V2AbiError> {
+        match self.word(what)? {
+            0 => Ok(ShapeRadius::Length(self.length(what)?)),
+            1 => Ok(ShapeRadius::ClosestSide),
+            2 => Ok(ShapeRadius::FarthestSide),
+            3 => Ok(ShapeRadius::ClosestCorner),
+            4 => Ok(ShapeRadius::FarthestCorner),
+            other => Err(V2AbiError::InvalidRecord {
+                what,
+                value: other,
+            }),
+        }
+    }
+
+    fn keyword(&mut self, what: &'static str) -> Result<PositionKeyword, V2AbiError> {
+        match self.word(what)? {
+            0 => Ok(PositionKeyword::Left),
+            1 => Ok(PositionKeyword::Center),
+            2 => Ok(PositionKeyword::Right),
+            3 => Ok(PositionKeyword::Top),
+            4 => Ok(PositionKeyword::Bottom),
+            other => Err(V2AbiError::InvalidRecord {
+                what,
+                value: other,
+            }),
+        }
+    }
+
+    fn position_component(&mut self, what: &'static str) -> Result<PositionComponent, V2AbiError> {
+        match self.word(what)? {
+            0 => Ok(PositionComponent::Keyword(self.keyword(what)?)),
+            1 => Ok(PositionComponent::LengthPct(self.length(what)?)),
+            2 => {
+                let keyword = self.keyword(what)?;
+                let offset = self.length(what)?;
+                Ok(PositionComponent::EdgeOffset { keyword, offset })
+            }
+            other => Err(V2AbiError::InvalidRecord {
+                what,
+                value: other,
+            }),
+        }
+    }
+
+    fn position(&mut self, what: &'static str) -> Result<ShapePosition, V2AbiError> {
+        let x = self.position_component(what)?;
+        let y = self.position_component(what)?;
+        Ok(ShapePosition { x, y })
+    }
+
+    fn shape(&mut self) -> Result<SymbolicClipShape, V2AbiError> {
+        let kind = self.word("clip_shape.kind")?;
+        match kind {
+            0 => Ok(SymbolicClipShape::None),
+            1 | 2 | 3 => {
+                let top = self.length("clip_shape.top")?;
+                let right = self.length("clip_shape.right")?;
+                let bottom = self.length("clip_shape.bottom")?;
+                let left = self.length("clip_shape.left")?;
+                let round = self.round("clip_shape.round")?;
+                Ok(match kind {
+                    1 => SymbolicClipShape::Inset {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                        round,
+                    },
+                    2 => SymbolicClipShape::Rect {
+                        top,
+                        right,
+                        bottom,
+                        left,
+                        round,
+                    },
+                    _ => SymbolicClipShape::Xywh {
+                        x: top,
+                        y: right,
+                        w: bottom,
+                        h: left,
+                        round,
+                    },
+                })
+            }
+            4 => Ok(SymbolicClipShape::Circle {
+                radius: self.radius("clip_shape.radius")?,
+                position: self.position("clip_shape.position")?,
+            }),
+            5 => Ok(SymbolicClipShape::Ellipse {
+                rx: self.radius("clip_shape.radius_x")?,
+                ry: self.radius("clip_shape.radius_y")?,
+                position: self.position("clip_shape.position")?,
+            }),
+            6 => {
+                let fill_rule = match self.word("clip_shape.fill_rule")? {
+                    0 => FillRule::NonZero,
+                    1 => FillRule::EvenOdd,
+                    other => {
+                        return Err(V2AbiError::InvalidRecord {
+                            what: "clip_shape.fill_rule",
+                            value: other,
+                        });
+                    }
+                };
+                let count = self.word("clip_shape.point_count")? as usize;
+                if count > 65536 {
+                    return Err(V2AbiError::CapacityExceeded {
+                        what: "clip_shape.points",
+                        requested: count,
+                        limit: 65536,
+                    });
+                }
+                let mut points = Vec::with_capacity(count);
+                for _ in 0..count {
+                    points.push(ShapePoint::new(
+                        self.length("clip_shape.point_x")?,
+                        self.length("clip_shape.point_y")?,
+                    ));
+                }
+                Ok(SymbolicClipShape::Polygon { fill_rule, points })
+            }
+            other => Err(V2AbiError::InvalidRecord {
+                what: "clip_shape.kind",
+                value: other,
+            }),
+        }
+    }
+}
+
+fn parse_clip_shape_words(words: &[u32]) -> Result<Vec<SymbolicClipShape>, V2AbiError> {
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let declared = words[0] as usize;
+    if declared > V2_ABI_MAX_NODES {
+        return Err(V2AbiError::CapacityExceeded {
+            what: "clip_shapes",
+            requested: declared,
+            limit: V2_ABI_MAX_NODES,
+        });
+    }
+    let mut cursor = ClipWordCursor { words, pos: 1 };
+    let mut shapes = Vec::with_capacity(declared);
+    for _ in 0..declared {
+        shapes.push(cursor.shape()?);
+    }
+    if cursor.pos != words.len() {
+        return Err(V2AbiError::InvalidRecord {
+            what: "clip_shape_trailing_words",
+            value: usize_to_u32_saturating(words.len() - cursor.pos),
+        });
+    }
+    Ok(shapes)
 }
 
 fn node_patch_from_desc(desc: &V2AbiNodePatchDesc) -> Result<V2NodePatch, V2AbiError> {
@@ -3918,31 +5260,182 @@ pub extern "C" fn air_layout_lines_count(handle: u32) -> u32 {
     .unwrap_or(0)
 }
 
-/// sticky 表只读指针：sticky 求解 pending Phase C，表恒空，返回 null。
+/// sticky 表只读指针（`count * 64` 字节；行布局见 [`V2_ABI_STICKY_STRIDE_BYTES`]；
+/// 无效句柄或空表返回 null）。
 #[no_mangle]
 pub extern "C" fn air_layout_sticky_ptr(handle: u32) -> *const u8 {
-    let _ = handle;
-    ptr::null()
+    with_wasm_session_ref(handle, |slot| {
+        let bytes = slot.session.sticky_row_bytes();
+        if bytes.is_empty() {
+            ptr::null()
+        } else {
+            bytes.as_ptr()
+        }
+    })
+    .unwrap_or(ptr::null())
 }
 
-/// sticky 表行数（pending Phase C，当前恒 0）。
+/// sticky 表行数（无效句柄返回 0）。
 #[no_mangle]
 pub extern "C" fn air_layout_sticky_count(handle: u32) -> u32 {
     with_wasm_session_ref(handle, |slot| slot.session.sticky_row_count()).unwrap_or(0)
 }
 
-/// resolved clip 几何表只读指针：clipShape 侧表解析 pending Phase C，表恒空，返回 null。
+/// resolved clip 几何表只读指针（可变长 little-endian word 记录流；记录头/载荷布局见
+/// [`V2_ABI_CLIP_HEADER_WORDS`] 与 [`V2_ABI_CLIP_SHAPE_KIND_*`]；无效句柄或空表返回 null）。
 #[no_mangle]
 pub extern "C" fn air_layout_clip_ptr(handle: u32) -> *const u8 {
-    let _ = handle;
-    ptr::null()
+    with_wasm_session_ref(handle, |slot| {
+        let words = slot.session.clip_table_words();
+        if words.is_empty() {
+            ptr::null()
+        } else {
+            words.as_ptr() as *const u8
+        }
+    })
+    .unwrap_or(ptr::null())
 }
 
-/// resolved clip 几何表行数（pending Phase C，当前恒 0）。
+/// resolved clip 几何表行数（可变长记录个数；无效句柄返回 0）。
 #[no_mangle]
 pub extern "C" fn air_layout_clip_count(handle: u32) -> u32 {
-    let _ = handle;
-    0
+    with_wasm_session_ref(handle, |slot| {
+        usize_to_u32_saturating(slot.session.clip_entry_count())
+    })
+    .unwrap_or(0)
+}
+
+/// 伪盒元数据表只读指针（每输出行 12 字节 [`V2_ABI_PSEUDO_STRIDE_BYTES`]；行数 =
+/// `air_layout_output_count`；无效句柄或空表返回 null）。
+#[no_mangle]
+pub extern "C" fn air_layout_pseudo_ptr(handle: u32) -> *const u8 {
+    with_wasm_session_ref(handle, |slot| {
+        let bytes = slot.session.pseudo_row_bytes();
+        if bytes.is_empty() {
+            ptr::null()
+        } else {
+            bytes.as_ptr()
+        }
+    })
+    .unwrap_or(ptr::null())
+}
+
+/// 伪盒元数据表行数（= 输出行数；无效句柄返回 0）。
+#[no_mangle]
+pub extern "C" fn air_layout_pseudo_count(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| {
+        usize_to_u32_saturating(
+            slot.session.pseudo_row_bytes().len() / V2_ABI_PSEUDO_STRIDE_BYTES,
+        )
+    })
+    .unwrap_or(0)
+}
+
+/// 设置按原始节点行号索引的 `::before` / `::after` 伪元素规格表
+/// （`count * 32` 字节 [`V2AbiPseudoSpecDesc`]；`count == 0` 清空，忽略指针）。
+/// 成功后下次 `relayout` 经 `layout::pseudo_box::synthesize_pseudo_rows` 展开伪盒行。
+#[no_mangle]
+pub extern "C" fn air_layout_set_pseudo_specs(
+    handle: u32,
+    descs_ptr: *const V2AbiPseudoSpecDesc,
+    count: u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            let limit = V2_ABI_MAX_NODES.saturating_mul(2);
+            if count as usize > limit {
+                return Err(V2AbiError::CapacityExceeded {
+                    what: "pseudo_specs",
+                    requested: count as usize,
+                    limit,
+                });
+            }
+            // SAFETY: 调用方保证 descs_ptr 在 count>0 时指向 count 个描述符；
+            // copy_typed_slice 校验空/对齐/字节上限。
+            let descs: Vec<V2AbiPseudoSpecDesc> = if count == 0 {
+                Vec::new()
+            } else {
+                unsafe { copy_typed_slice(descs_ptr, count, "pseudo_specs")? }
+            };
+            let node_count = slot.session.node_count();
+            let mut specs = vec![OriginPseudoSpecs::default(); node_count];
+            let mut seen: FxHashSet<(u32, u32)> = FxHashSet::default();
+            for desc in &descs {
+                let origin = desc.origin_row as usize;
+                if origin >= node_count {
+                    return Err(V2AbiError::InvalidRecord {
+                        what: "pseudo_origin_row",
+                        value: desc.origin_row,
+                    });
+                }
+                if desc.display_none > 1 {
+                    return Err(V2AbiError::InvalidRecord {
+                        what: "pseudo_display_none",
+                        value: desc.display_none,
+                    });
+                }
+                let slot_ref = match desc.kind {
+                    PSEUDO_KIND_BEFORE => &mut specs[origin].before,
+                    PSEUDO_KIND_AFTER => &mut specs[origin].after,
+                    other => {
+                        return Err(V2AbiError::InvalidRecord {
+                            what: "pseudo_kind",
+                            value: other,
+                        });
+                    }
+                };
+                if !seen.insert((desc.origin_row, desc.kind)) {
+                    return Err(V2AbiError::InvalidRecord {
+                        what: "pseudo_duplicate_kind",
+                        value: desc.origin_row,
+                    });
+                }
+                *slot_ref = Some(PseudoBoxSpec {
+                    style_id: desc.style_id,
+                    text_run_id: if desc.text_run_id == NONE_TEXT_RUN {
+                        None
+                    } else {
+                        Some(desc.text_run_id)
+                    },
+                    display_none: desc.display_none == 1,
+                    flags_extra: desc.flags_extra,
+                    intrinsic_w: desc.intrinsic_w,
+                    intrinsic_h: desc.intrinsic_h,
+                });
+            }
+            slot.session.set_pseudo_specs(&specs)
+        })
+    })
+}
+
+/// 设置 clipShapes 侧表（typed style word 111 ref 为 1-based 下标；word 0 = 无侧表行）。
+///
+/// `words` 为 little-endian u32 word 流：空流表示清空；否则 `word[0] = shape_count`，
+/// 随后逐 shape 编码：
+/// - `kind`：0 None / 1 Inset / 2 Rect / 3 Xywh / 4 Circle / 5 Ellipse / 6 Polygon；
+/// - Inset/Rect/Xywh：4×length，`round_mode`（0 无 / 1 仅 horizontal / 2 horizontal+vertical），
+///   非 0 时 4×length horizontal，mode==2 时再 4×length vertical；
+/// - Circle：radius + position；Ellipse：radius×2 + position；Polygon：fill_rule(0/1) +
+///   point_count + point_count×2×length；
+/// - length = `[unit(0=px,1=%), f32 bits]`；radius = `[0..=4, 若 0 再 length]`；
+///   position 轴分量 = `[0=keyword + code, 1=length, 2=keyword + code + length]`，
+///   keyword code：0 left / 1 center / 2 right / 3 top / 4 bottom。
+/// 格式错误返回 [`V2_ABI_ERR_INVALID_RECORD`]，不改变已注册形状。
+#[no_mangle]
+pub extern "C" fn air_layout_set_clip_shapes(
+    handle: u32,
+    words_ptr: *const u32,
+    word_count: u32,
+) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            // SAFETY: 调用方保证 words_ptr 在 word_count>0 时可读；copy_typed_slice
+            // 校验空/对齐/字节上限（word_count 个 u32）。
+            let words: Vec<u32> = unsafe { copy_typed_slice(words_ptr, word_count, "clip_shapes")? };
+            let shapes = parse_clip_shape_words(&words)?;
+            slot.session.set_clip_shapes(&shapes)
+        })
+    })
 }
 
 /// touched 行号表只读指针（u32 行号，stride 4；无效句柄或空表返回 null）。
@@ -4783,9 +6276,9 @@ mod tests {
         assert_eq!(availability.clip_rect_available_rows, 3);
         assert_eq!(availability.clip_rect_available_rows, 3);
         assert_eq!(availability.transform_available_rows, 3);
-        assert!(availability.sticky_table_pending);
+        assert!(!availability.sticky_table_pending);
         assert!(availability.scroll_w_h_pending);
-        assert!(availability.clip_resolved_pending);
+        assert!(!availability.clip_resolved_pending);
         assert!(availability.ellipsis_flag_pending);
 
         // Second relayout with no dirty rows: no touched rows, no gen bump, identical bytes.
@@ -5522,7 +7015,20 @@ mod tests {
 
     #[test]
     fn m1507_scroll_and_sticky_input_plumbing() {
-        let styles = vec![bfc_block(200.0, 100.0), block(100.0, 30.0)];
+        let mut sticky_style = block(100.0, 30.0);
+        set_px(
+            &mut sticky_style,
+            TYPED_STYLE_WORD_TOP_UNIT,
+            TYPED_STYLE_WORD_TOP_VALUE,
+            10.0,
+        );
+        set_px(
+            &mut sticky_style,
+            TYPED_STYLE_WORD_LEFT_UNIT,
+            TYPED_STYLE_WORD_LEFT_VALUE,
+            4.0,
+        );
+        let styles = vec![bfc_block(200.0, 100.0), sticky_style];
         let specs = [
             spec(-1, 0, 100),
             ColSpec {
@@ -5547,14 +7053,60 @@ mod tests {
         assert_eq!(session.header().unwrap().scroll_x, 12.5);
         assert_eq!(session.header().unwrap().dpr, 2.0);
 
-        // Sticky node is laid out (no box regression) but sticky table is pending Phase C.
+        // Sticky node: layout static border box unchanged; sticky table + displaced margin
+        // box solved from Header scroll (top:10 / left:4), containing block = root content box.
+        // viewport_start = (12.5, -7); sticky_start = (16.5, 3) > static (0, 0) ⇒ shift (16.5, 3).
         let rows = session.output_rows();
         assert_eq!(rows[1].rect_border, [0.0, 0.0, 100.0, 30.0]);
-        assert_eq!(rows[1].flags_out & V2_ABI_FLAG_STICKY, 0);
-        assert_eq!(rows[1].sticky_index, V2_ABI_STICKY_INDEX_NONE);
-        assert_eq!(session.sticky_row_count(), 0);
-        assert!(session.sticky_index(1).is_none());
-        assert!(session.output_availability().sticky_table_pending);
+        assert_eq!(rows[1].rect_margin, [16.5, 3.0, 100.0, 30.0]);
+        assert_eq!(session.margin_rect(1), Some([16.5, 3.0, 100.0, 30.0]));
+        assert_ne!(rows[1].flags_out & V2_ABI_FLAG_STICKY, 0);
+        assert_eq!(rows[1].sticky_index, 0);
+        assert_eq!(rows[0].sticky_index, V2_ABI_STICKY_INDEX_NONE);
+        assert_eq!(session.sticky_row_count(), 1);
+        assert_eq!(session.sticky_index(1), Some(0));
+        assert!(session.sticky_index(0).is_none());
+        assert!(!session.output_availability().sticky_table_pending);
+
+        let sticky_bytes = session.sticky_row_bytes();
+        assert_eq!(sticky_bytes.len(), V2_ABI_STICKY_STRIDE_BYTES);
+        assert_eq!(read_u32_le(sticky_bytes, V2_ABI_STICKY_OFF_NODE_INDEX), 1);
+        assert_close(
+            read_f32_le(sticky_bytes, V2_ABI_STICKY_OFF_MARGIN_BOX + 0),
+            16.5,
+            "sticky margin x",
+        );
+        assert_close(
+            read_f32_le(sticky_bytes, V2_ABI_STICKY_OFF_MARGIN_BOX + 4),
+            3.0,
+            "sticky margin y",
+        );
+        assert_close(
+            read_f32_le(sticky_bytes, V2_ABI_STICKY_OFF_CONSTRAINT_CB_RECT + 8),
+            200.0,
+            "sticky cb w",
+        );
+        assert_close(
+            read_f32_le(sticky_bytes, V2_ABI_STICKY_OFF_INSET_TOP),
+            10.0,
+            "sticky inset top",
+        );
+        assert_eq!(
+            read_u32_le(sticky_bytes, V2_ABI_STICKY_OFF_INSET_RIGHT),
+            crate::layout::rich_output::STICKY_AUTO_INSET_SENTINEL.to_bits()
+        );
+        assert_close(
+            read_f32_le(sticky_bytes, V2_ABI_STICKY_OFF_INSET_LEFT),
+            4.0,
+            "sticky inset left",
+        );
+        assert_eq!(
+            read_u32_le(sticky_bytes, V2_ABI_STICKY_OFF_FLAGS),
+            crate::layout::rich_output::STICKY_FLAG_IS_STICKY
+                | crate::layout::rich_output::STICKY_FLAG_SHIFTED_X
+                | crate::layout::rich_output::STICKY_FLAG_SHIFTED_Y
+        );
+        assert_eq!(read_u32_le(sticky_bytes, V2_ABI_STICKY_OFF_SUBTREE_END), 2);
 
         // Non-finite scroll rejected atomically (no state / output change).
         let state_before = session.state_hash();
@@ -5580,11 +7132,14 @@ mod tests {
         assert!(matches!(error, V2AbiError::Tree(V2TreeError::DirtyRowOutOfRange { row: 99, .. })));
         assert_eq!(session.output_digest(), digest_before);
 
-        // Scroll change alone relayouts cleanly and records new offsets.
+        // Scroll change alone relayouts cleanly, records new offsets and re-solves sticky:
+        // viewport_start = (-3, 22); sticky_start = (1, 32) > static (0, 0) ⇒ shift (1, 32).
         let report = session.relayout_viewport(&[], 400.0, 300.0, -3.0, 22.0, 1.5).unwrap();
         assert_eq!((report.scroll_x, report.scroll_y), (-3.0, 22.0));
         assert_eq!(session.last_scroll(), Some((-3.0, 22.0)));
         assert_eq!(session.last_dpr(), 1.5);
+        assert_eq!(session.margin_rect(1), Some([1.0, 32.0, 100.0, 30.0]));
+        assert_eq!(session.sticky_row_count(), 1);
     }
 
     // -----------------------------------------------------------------
@@ -6129,7 +7684,8 @@ mod tests {
         assert!(!availability.lines_from_driver);
         assert_eq!(availability.margin_rect_available_rows, 0);
         assert_eq!(availability.clip_rect_unavailable_rows, 0);
-        assert!(availability.sticky_table_pending);
+        assert!(!availability.sticky_table_pending);
+        assert!(!availability.clip_resolved_pending);
 
         let bytes = session.output_bytes();
         assert_eq!(bytes.len(), V2_ABI_HEADER_BYTES);
@@ -6784,4 +8340,659 @@ mod tests {
         air_layout_session_free(handle);
         assert_eq!(air_layout_apply_delta(handle, &delta), V2_ABI_ERR_INVALID_HANDLE);
     }
+
+    // -----------------------------------------------------------------
+    // 25. Pseudo box synthesis wired into layout rows (pseudo_box.rs)
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn v2_abi_pseudo_box_expands_before_after_rows_and_text() {
+        let styles = vec![
+            flex_column(200.0, 100.0),
+            flex_column(200.0, 60.0),
+            block(100.0, 20.0),
+            block(100.0, 10.0),
+        ];
+        let specs = [spec(-1, 0, 100), spec(0, 1, 101)];
+        let mut session = V2AbiSession::new();
+        let h = header(2, 4, 1);
+        session.set_tree(&h, columns_from(&specs), styles).unwrap();
+        session
+            .stage_text_run(0, run_advances("ab", &[5.0, 5.0]))
+            .unwrap();
+        let mut pseudo = vec![OriginPseudoSpecs::default(); 2];
+        pseudo[1] = OriginPseudoSpecs {
+            before: Some(PseudoBoxSpec {
+                style_id: 2,
+                text_run_id: Some(0),
+                display_none: false,
+                flags_extra: 0,
+                intrinsic_w: 0.0,
+                intrinsic_h: 0.0,
+            }),
+            after: Some(PseudoBoxSpec {
+                style_id: 3,
+                text_run_id: None,
+                display_none: false,
+                flags_extra: 0,
+                intrinsic_w: 0.0,
+                intrinsic_h: 0.0,
+            }),
+        };
+        session.set_pseudo_specs(&pseudo).unwrap();
+        assert_eq!(session.pseudo_specs().len(), 2);
+        let report = relayout_now(&mut session);
+        assert_eq!(report.node_count, 2, "report node count stays base count");
+        assert_eq!(session.output_rows().len(), 4);
+        let rows = session.output_rows();
+        assert_eq!(rows[0].external_node_id, 100);
+        assert_eq!(rows[1].external_node_id, 101);
+        assert_eq!(rows[2].external_node_id, u32::MAX);
+        assert_eq!(rows[3].external_node_id, u32::MAX);
+        assert_ne!(rows[2].flags_out & V2_ABI_FLAG_PSEUDO, 0);
+        assert_ne!(rows[2].flags_out & V2_ABI_FLAG_PSEUDO_BEFORE, 0);
+        assert_eq!(rows[2].flags_out & V2_ABI_FLAG_PSEUDO_AFTER, 0);
+        assert_ne!(rows[3].flags_out & V2_ABI_FLAG_PSEUDO_AFTER, 0);
+        assert_eq!(rows[1].flags_out & V2_ABI_FLAG_PSEUDO, 0);
+        assert_eq!(session.pseudo_kind_of(0), Some(0));
+        assert_eq!(session.pseudo_kind_of(2), Some(1));
+        assert_eq!(session.pseudo_kind_of(3), Some(2));
+        assert_eq!(session.origin_row_of(2), Some(1));
+        assert_eq!(session.origin_row_of(3), Some(1));
+        assert_eq!(session.origin_row_of(0), Some(0));
+        assert_eq!(session.pseudo_row_bytes().len(), 4 * V2_ABI_PSEUDO_STRIDE_BYTES);
+        assert_eq!(read_u32_le(session.pseudo_row_bytes(), 2 * 12), 2);
+        assert_eq!(read_u32_le(session.pseudo_row_bytes(), 2 * 12 + 4), 1);
+        assert_eq!(read_u32_le(session.pseudo_row_bytes(), 2 * 12 + 8), 1);
+        // Geometry: ::before 100x20 at origin content top, ::after 100x10 below it.
+        assert_close(rows[2].rect_border[2], 100.0, "pseudo before w");
+        assert_close(rows[2].rect_border[3], 20.0, "pseudo before h");
+        assert_close(rows[3].rect_border[1], 20.0, "pseudo after y");
+        assert_close(rows[3].rect_border[3], 10.0, "pseudo after h");
+        // ::before carries text run 0 ("ab", advances 5+5) → one line width 10.
+        assert_eq!(rows[2].line_count, 1);
+        assert_eq!(session.output_lines().len(), 1);
+        assert_eq!(session.output_lines()[0].node_row, 2);
+        assert_close(session.output_lines()[0].w, 10.0, "pseudo text line width");
+        assert_eq!(session.output_lines()[0].end_char, 2);
+        // invalid spec rejected atomically
+        let state_before = session.state_hash();
+        let mut bad = pseudo.clone();
+        bad[0].before = Some(PseudoBoxSpec {
+            style_id: 99,
+            text_run_id: None,
+            display_none: false,
+            flags_extra: 0,
+            intrinsic_w: 0.0,
+            intrinsic_h: 0.0,
+        });
+        let err = session.set_pseudo_specs(&bad).unwrap_err();
+        assert!(matches!(err, V2AbiError::Pseudo(_)));
+        assert_eq!(err.code(), V2_ABI_ERR_PSEUDO);
+        assert_eq!(session.state_hash(), state_before);
+        // display:none pseudo specs are suppressed
+        pseudo[1].before.as_mut().unwrap().display_none = true;
+        pseudo[1].after.as_mut().unwrap().display_none = true;
+        session.set_pseudo_specs(&pseudo).unwrap();
+        relayout_now(&mut session);
+        assert_eq!(session.output_rows().len(), 2);
+        // clearing specs returns to base count and identity pseudo table
+        session.clear_pseudo_specs();
+        relayout_now(&mut session);
+        assert_eq!(session.output_rows().len(), 2);
+        assert_eq!(session.pseudo_kind_of(1), Some(0));
+        assert_eq!(session.origin_row_of(1), Some(1));
+    }
+
+    #[test]
+    fn v2_abi_pseudo_specs_require_tree_and_reject_kind_conflicts() {
+        let mut session = V2AbiSession::new();
+        let err = session.set_pseudo_specs(&[]).unwrap_err();
+        assert_eq!(err, V2AbiError::SessionNotReady);
+        let styles = vec![block(100.0, 50.0)];
+        let mut pseudo_spec = OriginPseudoSpecs::default();
+        // base node already carries a host pseudo kind bit → pseudo_box rejects input flags
+        let mut cols = columns_from(&[spec(-1, 0, 100)]);
+        cols.flags[0] = V2NodeFlags::PSEUDO_BEFORE;
+        let h = header(1, 1, 0);
+        session.set_tree(&h, cols, styles.clone()).unwrap();
+        pseudo_spec.before = Some(PseudoBoxSpec {
+            style_id: 0,
+            text_run_id: None,
+            display_none: false,
+            flags_extra: 0,
+            intrinsic_w: 0.0,
+            intrinsic_h: 0.0,
+        });
+        let err = session.set_pseudo_specs(&[pseudo_spec]).unwrap_err();
+        assert!(matches!(err, V2AbiError::Pseudo(_)));
+        // set_tree clears previous pseudo specs
+        let cols2 = columns_from(&[spec(-1, 0, 100)]);
+        session.set_tree(&h, cols2, styles).unwrap();
+        assert!(session.pseudo_specs().is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // 26. clip_resolve output table + clip resolved column
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn v2_abi_clip_resolve_populates_table_and_rows() {
+        let mut child_circle = block(100.0, 50.0);
+        child_circle[TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 1;
+        let mut child_inset = block(20.0, 20.0);
+        child_inset[TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 2;
+        let mut child_poly = block(40.0, 40.0);
+        child_poly[TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 3;
+        let mut child_missing = block(10.0, 10.0);
+        child_missing[TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 4;
+        let styles = vec![
+            block(200.0, 100.0),
+            child_circle,
+            child_inset,
+            child_poly,
+            child_missing,
+        ];
+        let specs = [
+            spec(-1, 0, 100),
+            spec(0, 1, 101),
+            spec(0, 2, 102),
+            spec(0, 3, 103),
+            spec(0, 4, 104),
+        ];
+        let mut session = build_session(styles, &specs);
+        let shapes = vec![
+            SymbolicClipShape::Circle {
+                radius: ShapeRadius::Length(ShapeLength::Px(25.0)),
+                position: ShapePosition::center(),
+            },
+            SymbolicClipShape::Inset {
+                top: ShapeLength::Px(5.0),
+                right: ShapeLength::Px(5.0),
+                bottom: ShapeLength::Px(5.0),
+                left: ShapeLength::Px(5.0),
+                round: None,
+            },
+            SymbolicClipShape::Polygon {
+                fill_rule: FillRule::EvenOdd,
+                points: vec![
+                    ShapePoint::new(ShapeLength::Px(0.0), ShapeLength::Px(0.0)),
+                    ShapePoint::new(ShapeLength::Percent(100.0), ShapeLength::Px(0.0)),
+                    ShapePoint::new(ShapeLength::Percent(100.0), ShapeLength::Percent(100.0)),
+                ],
+            },
+        ];
+        session.set_clip_shapes(&shapes).unwrap();
+        assert_eq!(session.clip_shape_count(), 3);
+        relayout_now(&mut session);
+        let rows = session.output_rows();
+        // block flow child positions: circle y=0 h50, inset y=50 h20, poly y=70 h40, missing y=110
+        assert_eq!(rows[1].clip_resolved, 0);
+        assert_eq!(rows[2].clip_resolved, 1);
+        assert_eq!(rows[3].clip_resolved, 2);
+        assert_eq!(rows[4].clip_resolved, V2_ABI_CLIP_RESOLVED_NONE);
+        assert_eq!(session.clip_resolved(1), Some(0));
+        assert_eq!(session.clip_resolved(2), Some(1));
+        assert_eq!(session.clip_resolved(3), Some(2));
+        assert!(session.clip_resolved(4).is_none());
+        assert_eq!(session.clip_entry_count(), 3);
+        assert!(!session.output_availability().clip_resolved_pending);
+
+        let words = session.clip_table_words();
+        // circle record (0..7)
+        assert_eq!(&words[0..4], &[1, V2_ABI_CLIP_SHAPE_KIND_CIRCLE, 0, 0]);
+        assert_close(f32::from_bits(words[4]), 50.0, "circle cx");
+        assert_close(f32::from_bits(words[5]), 25.0, "circle cy");
+        assert_close(f32::from_bits(words[6]), 25.0, "circle r");
+        // inset record starts at 7, 4 header + 13 payload = 17 words
+        let inset = 7;
+        assert_eq!(&words[inset..inset + 4], &[2, V2_ABI_CLIP_SHAPE_KIND_INSET, 0, 0]);
+        assert_close(f32::from_bits(words[inset + 4]), 5.0, "inset x");
+        assert_close(f32::from_bits(words[inset + 5]), 55.0, "inset y");
+        assert_close(f32::from_bits(words[inset + 6]), 10.0, "inset w");
+        assert_close(f32::from_bits(words[inset + 7]), 10.0, "inset h");
+        assert_eq!(words[inset + 8], 0, "round_present");
+        assert_eq!(
+            words.len(),
+            inset + 4 + V2_ABI_CLIP_INSET_PAYLOAD_WORDS + 4 + 6
+        );
+        // polygon record: header at 24, fill rule evenodd=1, 3 points
+        let poly = inset + 4 + V2_ABI_CLIP_INSET_PAYLOAD_WORDS;
+        assert_eq!(
+            &words[poly..poly + 4],
+            &[3, V2_ABI_CLIP_SHAPE_KIND_POLYGON, 1, 3]
+        );
+        let pts: Vec<f32> = words[poly + 4..poly + 10]
+            .iter()
+            .map(|&w| f32::from_bits(w))
+            .collect();
+        assert_eq!(pts, vec![0.0, 70.0, 40.0, 70.0, 40.0, 110.0]);
+    }
+
+    fn encode_clip_shapes_for_test(shapes: &[SymbolicClipShape]) -> Vec<u32> {
+        fn push_len(out: &mut Vec<u32>, length: ShapeLength) {
+            match length {
+                ShapeLength::Px(v) => {
+                    out.push(0);
+                    out.push(v.to_bits());
+                }
+                ShapeLength::Percent(v) => {
+                    out.push(1);
+                    out.push(v.to_bits());
+                }
+            }
+        }
+        fn push_comp(out: &mut Vec<u32>, comp: PositionComponent) {
+            let keyword_code = |k: PositionKeyword| match k {
+                PositionKeyword::Left => 0,
+                PositionKeyword::Center => 1,
+                PositionKeyword::Right => 2,
+                PositionKeyword::Top => 3,
+                PositionKeyword::Bottom => 4,
+            };
+            match comp {
+                PositionComponent::Keyword(k) => {
+                    out.push(0);
+                    out.push(keyword_code(k));
+                }
+                PositionComponent::LengthPct(l) => {
+                    out.push(1);
+                    push_len(out, l);
+                }
+                PositionComponent::EdgeOffset { keyword, offset } => {
+                    out.push(2);
+                    out.push(keyword_code(keyword));
+                    push_len(out, offset);
+                }
+            }
+        }
+        let mut out = vec![shapes.len() as u32];
+        for shape in shapes {
+            match shape {
+                SymbolicClipShape::None => out.push(0),
+                SymbolicClipShape::Inset {
+                    top,
+                    right,
+                    bottom,
+                    left,
+                    round,
+                } => {
+                    out.push(1);
+                    push_len(&mut out, *top);
+                    push_len(&mut out, *right);
+                    push_len(&mut out, *bottom);
+                    push_len(&mut out, *left);
+                    match round {
+                        None => out.push(0),
+                        Some(r) => {
+                            out.push(if r.vertical.is_some() { 2 } else { 1 });
+                            for v in [
+                                r.horizontal.top_left,
+                                r.horizontal.top_right,
+                                r.horizontal.bottom_right,
+                                r.horizontal.bottom_left,
+                            ] {
+                                push_len(&mut out, v);
+                            }
+                            if let Some(vert) = r.vertical {
+                                for v in [
+                                    vert.top_left,
+                                    vert.top_right,
+                                    vert.bottom_right,
+                                    vert.bottom_left,
+                                ] {
+                                    push_len(&mut out, v);
+                                }
+                            }
+                        }
+                    }
+                }
+                SymbolicClipShape::Circle { radius, position } => {
+                    out.push(4);
+                    match radius {
+                        ShapeRadius::Length(l) => {
+                            out.push(0);
+                            push_len(&mut out, *l);
+                        }
+                        ShapeRadius::ClosestSide => out.push(1),
+                        ShapeRadius::FarthestSide => out.push(2),
+                        ShapeRadius::ClosestCorner => out.push(3),
+                        ShapeRadius::FarthestCorner => out.push(4),
+                    }
+                    push_comp(&mut out, position.x);
+                    push_comp(&mut out, position.y);
+                }
+                SymbolicClipShape::Polygon { fill_rule, points } => {
+                    out.push(6);
+                    out.push(match fill_rule {
+                        FillRule::NonZero => 0,
+                        FillRule::EvenOdd => 1,
+                    });
+                    out.push(points.len() as u32);
+                    for p in points {
+                        push_len(&mut out, p.x);
+                        push_len(&mut out, p.y);
+                    }
+                }
+                _ => unimplemented!("test encoder subset"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn v2_abi_clip_shapes_wasm_word_codec_and_errors() {
+        let handle = air_layout_session_new();
+        assert_ne!(handle, 0);
+        let shapes = vec![SymbolicClipShape::Circle {
+            radius: ShapeRadius::Length(ShapeLength::Px(25.0)),
+            position: ShapePosition::center(),
+        }];
+        let words = encode_clip_shapes_for_test(&shapes);
+        assert_eq!(
+            air_layout_set_clip_shapes(handle, words.as_ptr(), words.len() as u32),
+            V2_ABI_ERR_OK
+        );
+        // trailing words rejected atomically (previous shapes stay)
+        let mut trailing = words.clone();
+        trailing.push(7);
+        assert_eq!(
+            air_layout_set_clip_shapes(handle, trailing.as_ptr(), trailing.len() as u32),
+            V2_ABI_ERR_INVALID_RECORD
+        );
+        assert_eq!(
+            air_layout_set_clip_shapes(handle, ptr::null(), 4),
+            V2_ABI_ERR_NULL_POINTER
+        );
+        let unaligned = unsafe { (words.as_ptr() as *const u8).add(1) as *const u32 };
+        assert_eq!(
+            air_layout_set_clip_shapes(handle, unaligned, words.len() as u32),
+            V2_ABI_ERR_MISALIGNED_POINTER
+        );
+        // bad kind word
+        let mut bad = words.clone();
+        bad[1] = 9;
+        assert_eq!(
+            air_layout_set_clip_shapes(handle, bad.as_ptr(), bad.len() as u32),
+            V2_ABI_ERR_INVALID_RECORD
+        );
+        // empty stream clears
+        assert_eq!(air_layout_set_clip_shapes(handle, ptr::null(), 0), V2_ABI_ERR_OK);
+
+        // re-install circle and run one node with clip ref 1
+        assert_eq!(
+            air_layout_set_clip_shapes(handle, words.as_ptr(), words.len() as u32),
+            V2_ABI_ERR_OK
+        );
+        let mut style = block(100.0, 50.0);
+        style[TYPED_STYLE_WORD_CLIP_SHAPE_REF] = 1;
+        let flat: Vec<u32> = style.iter().copied().collect();
+        let cols = columns_from(&[spec(-1, 0, 9)]);
+        let mut hdr = header(1, 1, 0);
+        hdr.viewport_w = 200.0;
+        hdr.viewport_h = 100.0;
+        assert_eq!(
+            air_layout_set_tree(
+                handle,
+                &hdr,
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_OK
+        );
+        assert_eq!(air_layout_relayout(handle, &hdr, ptr::null(), 0), V2_ABI_ERR_OK);
+        assert_eq!(air_layout_clip_count(handle), 1);
+        let clip_ptr = air_layout_clip_ptr(handle);
+        assert!(!clip_ptr.is_null());
+        let clip_words = unsafe { std::slice::from_raw_parts(clip_ptr as *const u32, 7) };
+        assert_eq!(clip_words[0], 0);
+        assert_eq!(clip_words[1], V2_ABI_CLIP_SHAPE_KIND_CIRCLE);
+        assert_close(f32::from_bits(clip_words[4]), 50.0, "wasm circle cx");
+        assert_close(f32::from_bits(clip_words[5]), 25.0, "wasm circle cy");
+        assert_close(f32::from_bits(clip_words[6]), 25.0, "wasm circle r");
+        let out_row = unsafe { ptr::read(air_layout_output_ptr(handle) as *const RichOutputRow) };
+        assert_eq!(out_row.clip_resolved, 0);
+        air_layout_session_free(handle);
+    }
+
+    // -----------------------------------------------------------------
+    // 27. FontAsset + font_run_bridge style-driven text metrics
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn v2_abi_font_run_bridge_style_spacing_line_height_whitespace() {
+        let asset = synthetic_asset(
+            vec![u32::from(' '), u32::from('a'), u32::from('b')],
+            vec![5.0, 10.0, 10.0],
+            Vec::new(),
+            10.0,
+            4.0,
+            2.0,
+        );
+        let normal_style = {
+            let mut s = block(200.0, 120.0);
+            set_scalar(
+                &mut s,
+                TYPED_STYLE_WORD_FONT_SIZE_KIND,
+                TYPED_STYLE_WORD_FONT_SIZE_VALUE,
+                16.0,
+            );
+            s[TYPED_STYLE_WORD_LETTER_SPACING] = 2.0f32.to_bits();
+            s[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] = TYPED_STYLE_LINE_HEIGHT_KIND_PX;
+            s[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE] = 24.0f32.to_bits();
+            s
+        };
+        let styles = vec![block(200.0, 120.0), normal_style];
+        let specs = [spec(-1, 0, 100), text_spec(0, 1, 101)];
+        let mut session = V2AbiSession::new();
+        session.register_font_chain(1, vec![asset.clone()]).unwrap();
+        let mut h = header(2, 2, 1);
+        h.viewport_w = 200.0;
+        h.viewport_h = 120.0;
+        h.font_asset_id = 1;
+        h.root_font_size = 16.0;
+        session.set_tree(&h, columns_from(&specs), styles).unwrap();
+        session
+            .stage_text_run(0, V2AbiTextRunInput::utf8("a  b"))
+            .unwrap();
+        relayout_now(&mut session);
+        // white-space normal collapses "a  b" → "a b"; advances 10+2, 5+2, 10+2 = 31;
+        // line-height 24px → line box height 24, ascent (24-(10+4))/2+10 = 15.
+        let lines = session.output_lines().to_vec();
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].start_char, lines[0].end_char), (0, 3));
+        assert_close(lines[0].w, 31.0, "font_run_bridge letter-spaced width");
+        assert_close(lines[0].h, 24.0, "line-height box height");
+        assert_close(lines[0].baseline_y, 15.0, "baseline with half-leading");
+        assert_eq!(lines[0].flags, LINE_FLAG_FIRST | LINE_FLAG_LAST);
+        let row = &session.output_rows()[1];
+        assert_ne!(row.flags_out & V2_ABI_FLAG_HAS_BASELINE, 0);
+        assert_eq!(row.line_start, 0);
+        assert_eq!(row.line_count, 1);
+        // Rich output byte views cover rows/lines with locked strides.
+        let row_bytes = session.output_bytes();
+        let line_bytes = session.lines_bytes();
+        assert_eq!(
+            RichOutputTables::parse_le_header(&row_bytes),
+            Some((V2_ABI_OUTPUT_MAGIC, 1, 136, 2, 0, 16))
+        );
+        assert_eq!(
+            RichOutputTables::parse_le_header(&line_bytes),
+            Some((V2_ABI_LINES_MAGIC, 1, 40, 1, 1, 10))
+        );
+        for (idx, r) in session.output_rows().iter().enumerate() {
+            let base = V2_ABI_HEADER_BYTES + idx * V2_ABI_OUTPUT_STRIDE_BYTES;
+            assert_eq!(
+                &row_bytes[base..base + V2_ABI_OUTPUT_STRIDE_BYTES],
+                &r.to_le_bytes()[..]
+            );
+        }
+        assert_eq!(
+            &line_bytes[V2_ABI_HEADER_BYTES..V2_ABI_HEADER_BYTES + V2_ABI_LINE_STRIDE_BYTES],
+            &lines[0].to_le_bytes()[..]
+        );
+
+        // Style font-size 32 (scale 2) + line-height 48px + white-space pre keeps two spaces.
+        let pre_style = {
+            let mut s = block(300.0, 160.0);
+            set_scalar(
+                &mut s,
+                TYPED_STYLE_WORD_FONT_SIZE_KIND,
+                TYPED_STYLE_WORD_FONT_SIZE_VALUE,
+                32.0,
+            );
+            s[TYPED_STYLE_WORD_WHITE_SPACE] = crate::style::TYPED_STYLE_WHITE_SPACE_KEYWORDS.iter().position(|k| *k == "pre").unwrap() as u32;
+            s[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] = TYPED_STYLE_LINE_HEIGHT_KIND_PX;
+            s[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE] = 48.0f32.to_bits();
+            s
+        };
+        let styles2 = vec![block(300.0, 160.0), pre_style];
+        let mut session2 = V2AbiSession::new();
+        session2.register_font_chain(2, vec![asset]).unwrap();
+        let mut h2 = header(2, 2, 1);
+        h2.viewport_w = 300.0;
+        h2.viewport_h = 160.0;
+        h2.font_asset_id = 2;
+        h2.root_font_size = 16.0;
+        session2
+            .set_tree(&h2, columns_from(&specs), styles2)
+            .unwrap();
+        session2
+            .stage_text_run(0, V2AbiTextRunInput::utf8("a  b"))
+            .unwrap();
+        relayout_now(&mut session2);
+        let lines2 = session2.output_lines();
+        assert_eq!(lines2.len(), 1);
+        assert_eq!(lines2[0].end_char, 4, "pre preserves both spaces");
+        assert_close(lines2[0].w, 60.0, "scaled pre advances 20+10+10+20");
+        assert_close(lines2[0].h, 48.0, "scaled line-height box height");
+        assert_close(lines2[0].baseline_y, 30.0, "scaled half-leading baseline");
+    }
+
+    // -----------------------------------------------------------------
+    // 28. wasm exports: sticky + pseudo tables and setters
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn v2_abi_wasm_sticky_pseudo_tables_and_setters() {
+        let handle = air_layout_session_new();
+        assert_ne!(handle, 0);
+        let mut sticky_style = block(100.0, 30.0);
+        set_px(
+            &mut sticky_style,
+            TYPED_STYLE_WORD_TOP_UNIT,
+            TYPED_STYLE_WORD_TOP_VALUE,
+            10.0,
+        );
+        let pseudo_style = block(50.0, 10.0);
+        let styles = vec![block(200.0, 100.0), sticky_style, pseudo_style];
+        let flat: Vec<u32> = styles.iter().flat_map(|r| r.iter().copied()).collect();
+        let mut cols = columns_from(&[spec(-1, 0, 100), spec(0, 1, 101)]);
+        cols.flags[1] = V2NodeFlags::STICKY;
+        let hdr = header(2, 3, 0);
+        assert_eq!(
+            air_layout_set_tree(
+                handle,
+                &hdr,
+                cols.parent_index.as_ptr(),
+                cols.style_id.as_ptr(),
+                cols.flags.as_ptr(),
+                cols.text_run_id.as_ptr(),
+                cols.intrinsic_w.as_ptr(),
+                cols.intrinsic_h.as_ptr(),
+                cols.col_span.as_ptr(),
+                cols.row_span.as_ptr(),
+                cols.external_node_id.as_ptr(),
+                flat.as_ptr(),
+            ),
+            V2_ABI_ERR_OK
+        );
+        let desc = V2AbiPseudoSpecDesc {
+            origin_row: 0,
+            kind: PSEUDO_KIND_BEFORE,
+            style_id: 2,
+            text_run_id: NONE_TEXT_RUN,
+            display_none: 0,
+            flags_extra: 0,
+            intrinsic_w: 0.0,
+            intrinsic_h: 0.0,
+        };
+        assert_eq!(air_layout_set_pseudo_specs(handle, &desc, 1), V2_ABI_ERR_OK);
+        let bad_origin = V2AbiPseudoSpecDesc { origin_row: 9, ..desc };
+        assert_eq!(
+            air_layout_set_pseudo_specs(handle, &bad_origin, 1),
+            V2_ABI_ERR_INVALID_RECORD
+        );
+        let bad_kind = V2AbiPseudoSpecDesc { kind: 7, ..desc };
+        assert_eq!(
+            air_layout_set_pseudo_specs(handle, &bad_kind, 1),
+            V2_ABI_ERR_INVALID_RECORD
+        );
+        let dup = [desc, desc];
+        assert_eq!(
+            air_layout_set_pseudo_specs(handle, dup.as_ptr(), 2),
+            V2_ABI_ERR_INVALID_RECORD
+        );
+        assert_eq!(air_layout_pseudo_count(handle), 0);
+        assert_eq!(
+            air_layout_relayout_viewport(handle, ptr::null(), 0, 300.0, 200.0, 0.0, 20.0, 1.0),
+            V2_ABI_ERR_OK
+        );
+        // expanded rows: root(0), ::before(1), sticky child(2)
+        assert_eq!(air_layout_output_count(handle), 3);
+        assert_eq!(air_layout_pseudo_count(handle), 3);
+        assert_eq!(air_layout_sticky_count(handle), 1);
+        let pseudo_ptr = air_layout_pseudo_ptr(handle);
+        assert!(!pseudo_ptr.is_null());
+        let pseudo_bytes =
+            unsafe { std::slice::from_raw_parts(pseudo_ptr, 3 * V2_ABI_PSEUDO_STRIDE_BYTES) };
+        assert_eq!(read_u32_le(pseudo_bytes, 0), 0);
+        assert_eq!(read_u32_le(pseudo_bytes, 8), 0);
+        assert_eq!(read_u32_le(pseudo_bytes, 12), 1);
+        assert_eq!(read_u32_le(pseudo_bytes, 16), 0);
+        assert_eq!(read_u32_le(pseudo_bytes, 20), 1);
+        assert_eq!(read_u32_le(pseudo_bytes, 24), 2);
+        assert_eq!(read_u32_le(pseudo_bytes, 28), 1);
+        assert_eq!(read_u32_le(pseudo_bytes, 32), 0);
+        let sticky_ptr = air_layout_sticky_ptr(handle);
+        assert!(!sticky_ptr.is_null());
+        let sticky_bytes =
+            unsafe { std::slice::from_raw_parts(sticky_ptr, V2_ABI_STICKY_STRIDE_BYTES) };
+        assert_eq!(read_u32_le(sticky_bytes, V2_ABI_STICKY_OFF_NODE_INDEX), 2);
+        // root block children: ::before 10px then sticky child y=10; scroll_y=20 pushes
+        // sticky_start to 30 ⇒ margin box y = 30.
+        assert_close(
+            read_f32_le(sticky_bytes, V2_ABI_STICKY_OFF_MARGIN_BOX + 4),
+            30.0,
+            "wasm sticky margin y",
+        );
+        assert_eq!(
+            read_u32_le(sticky_bytes, V2_ABI_STICKY_OFF_FLAGS),
+            crate::layout::rich_output::STICKY_FLAG_IS_STICKY
+                | crate::layout::rich_output::STICKY_FLAG_SHIFTED_Y
+        );
+        // clear pseudo specs restores base rows
+        assert_eq!(
+            air_layout_set_pseudo_specs(handle, ptr::null(), 0),
+            V2_ABI_ERR_OK
+        );
+        assert_eq!(
+            air_layout_relayout_viewport(handle, ptr::null(), 0, 300.0, 200.0, 0.0, 20.0, 1.0),
+            V2_ABI_ERR_OK
+        );
+        assert_eq!(air_layout_output_count(handle), 2);
+        assert_eq!(air_layout_pseudo_count(handle), 2);
+        air_layout_session_free(handle);
+        assert_eq!(air_layout_pseudo_ptr(handle), ptr::null());
+        assert_eq!(air_layout_sticky_count(handle), 0);
+    }
+
 }
