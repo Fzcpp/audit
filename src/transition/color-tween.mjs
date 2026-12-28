@@ -1,4 +1,5 @@
 import { isEasingToken, parseEasing, splitTopLevelWhitespace } from './easing.mjs';
+import { parseColor as parseCanonicalColor } from '../air-style/values.mjs';
 
 // Color & discrete interpolation for f32 instance fields.
 // Pure JS, browser-safe, no Node built-ins, zero allocation on tick() hot path.
@@ -87,7 +88,7 @@ export function linearLightToSrgb(c) {
 //
 // Coordinate conventions (audited and fixed by existing module + WPT contracts):
 // - Numeric arrays `[r, g, b, a]` in this module and its consumers are STRAIGHT
-//   (unpremultiplied) gamma-encoded sRGB in [0, 1] (same as field-mapper/values.mjs,
+//   (unpremultiplied) gamma-encoded sRGB in [0, 1] (same layout as
 //   air-style/values.mjs parseColor, text-pack, and ColorTransitionTrack's view lanes).
 // - CSS transitions interpolate in premultiplied sRGB by default (CSS Color 4 §13.5,
 //   WPT color-transition-premultiplied.html and Web Animations `colorType`:
@@ -112,6 +113,15 @@ export function linearLightToSrgb(c) {
 //   The CSS-level helpers (`interpolateCssColor`, `mixCssColor`) clamp progress `t` to
 //   [0, 1] and output channels to [0, 1] and never return NaN for finite inputs.
 
+// Named-color table (M1464 cleanup): self-contained 148-entry CSS named
+// color table. This module must NOT import field-mapper (D1 legacy,
+// scheduled for deletion per ARCHITECTURE-NO-COMPROMISE S6.3/S6.6), and
+// air-style/values.mjs exports no named-colors map (its NAMED_COLORS subset
+// is private), so the table lives here. Values are the CSS Color 4 named
+// color hex values (verified identical to the former field-mapper alias).
+// `transparent` is a keyword handled separately in parseCssColorInternal
+// (it is not one of the 148 named colors and existing consumers pin the
+// table size at exactly 148).
 export const NAMED_COLORS = Object.freeze({
   aliceblue: '#f0f8ff', antiquewhite: '#faebd7', aqua: '#00ffff', aquamarine: '#7fffd4',
   azure: '#f0ffff', beige: '#f5f5dc', bisque: '#ffe4c4', black: '#000000',
@@ -152,8 +162,6 @@ export const NAMED_COLORS = Object.freeze({
   white: '#ffffff', whitesmoke: '#f5f5f5', yellow: '#ffff00', yellowgreen: '#9acd32',
 });
 
-const CSS_NUM_SRC = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?';
-const CSS_NUM_UNIT_RE = new RegExp(`^(${CSS_NUM_SRC})([a-zA-Z%]*)$`);
 const CSS_CURRENT_COLOR_MAX_DEPTH = 16;
 
 function clamp01(n) {
@@ -236,152 +244,176 @@ function resolveCurrentColor(currentColor, label, seen) {
   return colorComponentFromRgbaLike(currentColor, label);
 }
 
-function parseCssHex(text, label) {
-  const hex = text.slice(1);
-  if (!/^[0-9a-fA-F]+$/.test(hex)) throw new RangeError(`${label}: invalid hex digits in "${text}"`);
-  if (hex.length === 3 || hex.length === 4) {
-    const r = parseInt(hex[0] + hex[0], 16) / 255;
-    const g = parseInt(hex[1] + hex[1], 16) / 255;
-    const b = parseInt(hex[2] + hex[2], 16) / 255;
-    const a = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
-    return [r, g, b, a];
-  }
-  if (hex.length === 6 || hex.length === 8) {
-    const r = parseInt(hex.slice(0, 2), 16) / 255;
-    const g = parseInt(hex.slice(2, 4), 16) / 255;
-    const b = parseInt(hex.slice(4, 6), 16) / 255;
-    const a = hex.length === 8 ? parseInt(hex.slice(6, 8), 16) / 255 : 1;
-    return [r, g, b, a];
-  }
-  throw new RangeError(`${label}: hex color must have 3, 4, 6 or 8 digits, got "${text}"`);
-}
 
-function extractCssFunctionCall(text, label) {
+const LEGACY_CHANNEL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?%?$/i;
+
+/**
+ * Strict-grammar gate (M1464): the canonical air-style/values.mjs parseColor
+ * accepts a few strings leniently that this module's WPT-derived contract
+ * rejects with RangeError (legacy mixed number/% rgb channels, legacy unit
+ * suffix channels, comma+slash mixes, legacy none, legacy unitless HSL S/L).
+ * Runs only on inputs the canonical parser already accepted, so it can only
+ * narrow acceptance; everything else defers to the canonical grammar.
+ */
+function assertCanonicalStringStrict(text, label) {
+  const head = /^([a-z][a-z0-9-]*)\s*\(/.exec(text.toLowerCase());
+  if (!head) return;
+  const name = head[1];
   const open = text.indexOf('(');
-  if (open <= 0 || text.charCodeAt(text.length - 1) !== 41) {
-    throw new RangeError(`${label}: malformed color function "${text}"`);
-  }
-  let depth = 0;
-  for (let i = open; i < text.length; i += 1) {
-    const c = text.charCodeAt(i);
-    if (c === 40) depth += 1;
-    else if (c === 41) {
-      depth -= 1;
-      if (depth === 0 && i !== text.length - 1) {
-        throw new RangeError(`${label}: unexpected trailing content in "${text}"`);
+  const close = text.lastIndexOf(')');
+  if (open < 0 || close <= open) return;
+  const body = text.slice(open + 1, close);
+  const hasComma = body.includes(',');
+  const hasSlash = body.includes('/');
+  const fail = (why) => { throw new RangeError(`${label}: ${why} ("${text}")`); };
+  if (name === 'rgb' || name === 'rgba') {
+    if (hasComma && hasSlash) fail('cannot mix comma and slash syntax');
+    if (hasComma && /\bnone\b/i.test(body)) fail('none is not allowed in legacy comma syntax');
+    if (hasComma) {
+      const parts = body.split(',').map((x) => x.trim());
+      if (parts.length !== 3 && parts.length !== 4) fail('legacy comma syntax expects 3 or 4 arguments');
+      const kinds = parts.slice(0, 3).map((tok) => (tok.endsWith('%') ? '%' : 'n'));
+      if (!(kinds[0] === kinds[1] && kinds[1] === kinds[2])) {
+        fail('legacy rgb()/rgba() channels must be all numbers or all percentages');
       }
-      if (depth < 0) throw new RangeError(`${label}: unbalanced parentheses in "${text}"`);
+      for (const tok of parts) {
+        if (!LEGACY_CHANNEL_RE.test(tok)) fail(`invalid channel "${tok}"`);
+      }
+    } else {
+      const slashParts = body.split('/');
+      const chans = slashParts[0].trim().split(/\s+/).filter(Boolean);
+      if (chans.length === 3) {
+        for (const tok of chans) {
+          if (tok.toLowerCase() !== 'none' && !LEGACY_CHANNEL_RE.test(tok)) fail(`invalid rgb channel "${tok}"`);
+        }
+      }
+    }
+  } else if (name === 'hsl' || name === 'hsla') {
+    if (hasComma && /\bnone\b/i.test(body)) fail('none is not allowed in legacy comma syntax');
+    if (hasComma) {
+      const parts = body.split(',').map((x) => x.trim());
+      if (parts.length !== 3 && parts.length !== 4) fail('legacy comma syntax expects 3 or 4 arguments');
+      if (parts[1] && !parts[1].endsWith('%')) fail('legacy hsl() saturation/lightness must be percentages');
+      if (parts[2] && !parts[2].endsWith('%')) fail('legacy hsl() saturation/lightness must be percentages');
+    }
+  } else if (name === 'color') {
+    if (hasComma) fail('color() does not accept comma syntax');
+  }
+}
+
+function rewriteModernNoneComponents(text) {
+  const head = /^([a-z][a-z0-9-]*)\s*\(/.exec(text.toLowerCase());
+  if (!head) return text;
+  const name = head[1];
+  if (name !== 'rgb' && name !== 'rgba' && name !== 'hsl' && name !== 'hsla' && name !== 'color') return text;
+  const open = text.indexOf('(');
+  const close = text.lastIndexOf(')');
+  if (open < 0 || close <= open) return text;
+  let body = text.slice(open + 1, close);
+  if (body.includes(',')) return text;
+  const slashParts = body.split('/');
+  let chanPart = slashParts[0];
+  const toks = chanPart.trim().split(/\s+/).filter(Boolean);
+  // color(srgb ...) carries a leading space keyword; channels follow it.
+  const isColorFn = name === 'color';
+  const chanToks = isColorFn ? toks.slice(1) : toks;
+  if (name === 'rgb' || name === 'rgba') {
+    if (chanToks.length === 3) {
+      const mapped = chanToks.map((tok) => (tok.toLowerCase() === 'none' ? '0' : tok));
+      const joined = mapped.join(' ');
+      chanPart = isColorFn ? chanPart : (' ' + joined + ' ');
+      body = joined + (slashParts.length > 1 ? '/' + slashParts.slice(1).join('/') : '');
+      if (isColorFn) body = toks[0] + ' ' + mapped.join(' ') + (slashParts.length > 1 ? ' / ' + slashParts.slice(1).join('/') : '');
+      return text.slice(0, open + 1) + body + text.slice(close);
+    }
+  } else if (name === 'hsl' || name === 'hsla') {
+    if (chanToks.length === 3) {
+      const mapped = chanToks.map((tok, i) => {
+        if (i === 0) return tok;
+        if (tok.toLowerCase() === 'none') return '0%';
+        if (!tok.endsWith('%') && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(tok)) return tok + '%';
+        return tok;
+      });
+      body = mapped.join(' ') + (slashParts.length > 1 ? ' / ' + slashParts.slice(1).join('/') : '');
+      return text.slice(0, open + 1) + body + text.slice(close);
+    }
+  } else if (isColorFn) {
+    if (chanToks.length === 3) {
+      const mapped = chanToks.map((tok) => (tok.toLowerCase() === 'none' ? '0' : tok));
+      body = toks[0] + ' ' + mapped.join(' ') + (slashParts.length > 1 ? ' / ' + slashParts.slice(1).join('/') : '');
+      return text.slice(0, open + 1) + body + text.slice(close);
     }
   }
-  if (depth !== 0) throw new RangeError(`${label}: unclosed function in "${text}"`);
-  const name = text.slice(0, open).trim().toLowerCase();
-  return { name, body: text.slice(open + 1, text.length - 1) };
+  return text;
+}
+function rewriteNoneAlphaTokens(text) {
+  return text.replace(/\/\s*none(?=[\s),]|$)/gi, '/ 0');
 }
 
-function splitCssColorFunctionArgs(body, label) {
-  const text = body.trim();
-  if (!text) throw new RangeError(`${label}: empty color function body`);
-  if (text.includes(',')) {
-    if (text.includes('/')) throw new RangeError(`${label}: cannot mix comma and slash syntax`);
-    const parts = text.split(',').map((p) => p.trim());
-    if (parts.length !== 3 && parts.length !== 4) {
-      throw new RangeError(`${label}: legacy comma syntax expects 3 or 4 arguments, got ${parts.length}`);
+function parseCssColorInternal(input, currentColor, seen, label) {
+  if (input !== null && typeof input === 'object') {
+    return colorComponentFromRgbaLike(input, label);
+  }
+  if (typeof input !== 'string') {
+    throw new TypeError(`${label}: expected a CSS color string, got ${typeof input}`);
+  }
+  const text = stripCssComments(input.replace(/\r\n?/g, '\n')).trim();
+  if (!text) throw new RangeError(`${label}: empty CSS color string`);
+  const lower = text.toLowerCase();
+
+  if (lower === 'transparent') return [0, 0, 0, 0];
+  if (lower === 'currentcolor') {
+    return resolveCurrentColor(currentColor, label, seen);
+  }
+
+  // Canonical sRGB resolution (M1464): air-style/values.mjs parseColor is
+  // the single owner of CSS Color 4 string grammar (hex, rgb/rgba,
+  // hsl/hsla, hwb, lab/lch, oklab/oklch, color(srgb), color-mix in
+  // srgb/srgb-linear, transparent, the canonical named subset) and returns
+  // straight {r,g,b,a} floats in [0,1] or null. Interpolation spaces here
+  // (srgb / hsl) consume only these sRGB coordinates, so no non-sRGB
+  // coordinate extraction is needed. The none-alpha pre-pass preserves
+  // this module's CSS Color 4 S4.4 reading (missing alpha = 0), which the
+  // canonical parser maps to 1.
+  // Legacy-none / missing-component pre-pass (M1464): canonical parseColor
+  // maps modern rgb `none` channels and unitless hsl S/L to null, and maps
+  // `none` alpha to 1. This module's CSS Color 4 S4.4 contract treats
+  // missing components as 0 (channels and alpha; unitless S/L as %). Rewrite
+  // those tokens to explicit zeros/percentages before delegation so the
+  // canonical parser resolves them; legacy comma forms are untouched here
+  // (the strict gate below rejects them, and canonical null also falls
+  // through to RangeError).
+  const healed = rewriteModernNoneComponents(rewriteNoneAlphaTokens(text));
+  // currentColor embedded in a larger expression (e.g. color-mix sides):
+  // resolve it through this module's context resolver first, then let the
+  // canonical parser resolve the rewritten sRGB string. Only the bare
+  // `currentColor` whole-string form takes the resolveCurrentColor branch
+  // above; embedded forms substitute the resolved context color as an
+  // rgb() token whose canonical parseColor then owns the outer grammar.
+  let toParse = healed;
+  if (/currentcolor/i.test(toParse) && currentColor !== undefined && currentColor !== null) {
+    const resolved = resolveCurrentColor(currentColor, label, seen);
+    const rgbTok = `rgb(${Math.round(resolved[0] * 255)} ${Math.round(resolved[1] * 255)} ${Math.round(resolved[2] * 255)} / ${resolved[3]})`;
+    toParse = toParse.replace(/currentcolor/gi, rgbTok);
+  }
+  const canonical = parseCanonicalColor(toParse, null);
+  if (canonical) {
+    assertCanonicalStringStrict(text, label);
+    return [clamp01(canonical.r), clamp01(canonical.g), clamp01(canonical.b), clamp01(canonical.a)];
+  }
+  // The canonical named subset misses most of the 148 CSS named colors
+  // this module has always accepted; resolve those through the canonical
+  // local table below (hex strings the canonical parser accepts verbatim).
+  // transparent is handled above and never reaches this branch.
+  if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, lower)) {
+    const byName = parseCanonicalColor(NAMED_COLORS[lower], null);
+    if (byName) {
+      return [clamp01(byName.r), clamp01(byName.g), clamp01(byName.b), clamp01(byName.a)];
     }
-    for (const p of parts) {
-      if (!p || /\s/.test(p)) throw new RangeError(`${label}: malformed legacy channel "${p}"`);
-    }
-    return {
-      channels: parts.slice(0, 3),
-      alphaToken: parts.length === 4 ? parts[3] : null,
-      legacy: true,
-    };
   }
-  const slashParts = text.split('/');
-  if (slashParts.length > 2) throw new RangeError(`${label}: multiple '/' separators`);
-  const channels = slashParts[0].trim().split(/\s+/).filter(Boolean);
-  if (channels.length !== 3) {
-    throw new RangeError(`${label}: modern space syntax requires exactly 3 channels, got ${channels.length}`);
-  }
-  let alphaToken = null;
-  if (slashParts.length === 2) {
-    alphaToken = slashParts[1].trim();
-    if (!alphaToken || /\s/.test(alphaToken)) throw new RangeError(`${label}: invalid slash alpha token`);
-  }
-  return { channels, alphaToken, legacy: false };
+  throw new RangeError(`${label}: unsupported or invalid CSS color "${input}"`);
 }
 
-function parseCssRgbComponent(token, legacy, label) {
-  const t = token.trim().toLowerCase();
-  if (t === 'none') {
-    if (legacy) throw new RangeError(`${label}: none is not allowed in legacy comma syntax`);
-    return { value: 0, percent: false };
-  }
-  const m = CSS_NUM_UNIT_RE.exec(t);
-  if (!m) throw new RangeError(`${label}: invalid rgb channel "${token}"`);
-  const n = Number(m[1]);
-  if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite rgb channel "${token}"`);
-  const unit = m[2].toLowerCase();
-  if (unit === '') return { value: clamp01(n / 255), percent: false };
-  if (unit === '%') return { value: clamp01(n / 100), percent: true };
-  throw new RangeError(`${label}: unsupported rgb channel unit "${unit}"`);
-}
-
-function parseCssAlphaComponent(token, legacy, label) {
-  const t = token.trim().toLowerCase();
-  // CSS Color 4 §4.4: missing (`none`) components behave as 0 outside analogous
-  // component carry-forward (WPT none-components-treated-as-zero.html).
-  if (t === 'none') {
-    if (legacy) throw new RangeError(`${label}: none is not allowed in legacy comma syntax`);
-    return 0;
-  }
-  const m = CSS_NUM_UNIT_RE.exec(t);
-  if (!m) throw new RangeError(`${label}: invalid alpha "${token}"`);
-  const n = Number(m[1]);
-  if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite alpha "${token}"`);
-  const unit = m[2].toLowerCase();
-  if (unit === '') return clamp01(n);
-  if (unit === '%') return clamp01(n / 100);
-  throw new RangeError(`${label}: unsupported alpha unit "${unit}"`);
-}
-
-function parseCssHueDegrees(token, legacy, label) {
-  const t = token.trim().toLowerCase();
-  if (t === 'none') {
-    if (legacy) throw new RangeError(`${label}: none is not allowed in legacy comma syntax`);
-    return 0;
-  }
-  const m = CSS_NUM_UNIT_RE.exec(t);
-  if (!m) throw new RangeError(`${label}: invalid hue "${token}"`);
-  const n = Number(m[1]);
-  if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite hue "${token}"`);
-  const unit = m[2].toLowerCase();
-  let deg;
-  if (unit === '' || unit === 'deg') deg = n;
-  else if (unit === 'turn') deg = n * 360;
-  else if (unit === 'rad') deg = (n * 180) / Math.PI;
-  else if (unit === 'grad') deg = n * 0.9;
-  else throw new RangeError(`${label}: unsupported hue unit "${unit}"`);
-  return normalizeHueDeg(deg);
-}
-
-function parseCssHslSlComponent(token, legacy, label) {
-  const t = token.trim().toLowerCase();
-  if (t === 'none') {
-    if (legacy) throw new RangeError(`${label}: none is not allowed in legacy comma syntax`);
-    return 0;
-  }
-  const m = CSS_NUM_UNIT_RE.exec(t);
-  if (!m) throw new RangeError(`${label}: invalid HSL S/L channel "${token}"`);
-  const n = Number(m[1]);
-  if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite HSL S/L channel "${token}"`);
-  const unit = m[2].toLowerCase();
-  if (unit === '%') return clamp01(n / 100);
-  if (unit === '') {
-    if (legacy) throw new RangeError(`${label}: legacy hsl() saturation/lightness must be percentages`);
-    return clamp01(n / 100);
-  }
-  throw new RangeError(`${label}: unsupported HSL S/L unit "${unit}"`);
-}
 
 function hslToSrgbUnit(hDeg, s, l) {
   const hue = normalizeHueDeg(hDeg);
@@ -405,78 +437,6 @@ function srgbUnitToHsl(r, g, b) {
   else if (max === g) h = (b - r) / d + 2;
   else h = (r - g) / d + 4;
   return [normalizeHueDeg(h * 60), clamp01(s), clamp01(l)];
-}
-
-function parseCssColorInternal(input, currentColor, seen, label) {
-  if (input !== null && typeof input === 'object') {
-    return colorComponentFromRgbaLike(input, label);
-  }
-  if (typeof input !== 'string') {
-    throw new TypeError(`${label}: expected a CSS color string, got ${typeof input}`);
-  }
-  const text = stripCssComments(input.replace(/\r\n?/g, '\n')).trim();
-  if (!text) throw new RangeError(`${label}: empty CSS color string`);
-  const lower = text.toLowerCase();
-
-  if (lower === 'transparent') return [0, 0, 0, 0];
-  if (lower === 'currentcolor') {
-    return resolveCurrentColor(currentColor, label, seen);
-  }
-
-  if (text[0] === '#') return parseCssHex(text, label);
-
-  if (text.includes('(')) {
-    const fn = extractCssFunctionCall(text, label);
-    if (fn.name === 'rgb' || fn.name === 'rgba') {
-      const { channels, alphaToken, legacy } = splitCssColorFunctionArgs(fn.body, label);
-      const c0 = parseCssRgbComponent(channels[0], legacy, label);
-      const c1 = parseCssRgbComponent(channels[1], legacy, label);
-      const c2 = parseCssRgbComponent(channels[2], legacy, label);
-      if (legacy && (c0.percent !== c1.percent || c1.percent !== c2.percent)) {
-        throw new RangeError(`${label}: legacy rgb()/rgba() channels must be all numbers or all percentages`);
-      }
-      const a = alphaToken !== null ? parseCssAlphaComponent(alphaToken, legacy, label) : 1;
-      return [c0.value, c1.value, c2.value, a];
-    }
-    if (fn.name === 'hsl' || fn.name === 'hsla') {
-      const { channels, alphaToken, legacy } = splitCssColorFunctionArgs(fn.body, label);
-      const h = parseCssHueDegrees(channels[0], legacy, label);
-      const s = parseCssHslSlComponent(channels[1], legacy, label);
-      const l = parseCssHslSlComponent(channels[2], legacy, label);
-      const a = alphaToken !== null ? parseCssAlphaComponent(alphaToken, legacy, label) : 1;
-      const rgb = s === 0 ? [l, l, l] : hslToSrgbUnit(h, s, l);
-      return [rgb[0], rgb[1], rgb[2], a];
-    }
-    if (fn.name === 'color') {
-      if (fn.body.includes(',')) throw new RangeError(`${label}: color() does not accept comma syntax`);
-      const body = fn.body.trim();
-      const slashParts = body.split('/');
-      if (slashParts.length > 2) throw new RangeError(`${label}: multiple '/' in color()`);
-      const toks = slashParts[0].trim().split(/\s+/).filter(Boolean);
-      if (toks.length !== 4 || toks[0].toLowerCase() !== 'srgb') {
-        throw new RangeError(`${label}: only color(srgb ...) is supported, got "${text}"`);
-      }
-      const ch = toks.slice(1, 4).map((tok) => {
-        const t = tok.toLowerCase();
-        if (t === 'none') return 0;
-        const m = CSS_NUM_UNIT_RE.exec(t);
-        if (!m) throw new RangeError(`${label}: invalid color(srgb) channel "${tok}"`);
-        const n = Number(m[1]);
-        if (!Number.isFinite(n)) throw new RangeError(`${label}: non-finite color(srgb) channel`);
-        if (m[2] === '') return clamp01(n);
-        if (m[2] === '%') return clamp01(n / 100);
-        throw new RangeError(`${label}: invalid color(srgb) unit "${m[2]}"`);
-      });
-      const a = slashParts.length === 2 ? parseCssAlphaComponent(slashParts[1], false, label) : 1;
-      return [ch[0], ch[1], ch[2], a];
-    }
-    throw new RangeError(`${label}: unsupported CSS color function "${fn.name}()"`);
-  }
-
-  if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, lower)) {
-    return parseCssHex(NAMED_COLORS[lower], label);
-  }
-  throw new RangeError(`${label}: unsupported or invalid CSS color "${input}"`);
 }
 
 /**
@@ -770,7 +730,7 @@ export function isCssColorString(value) {
   const lower = t.toLowerCase();
   if (lower === 'transparent' || lower === 'currentcolor') return true;
   if (t[0] === '#') return true;
-  if (/^(?:rgba?|hsla?|color)\s*\(/i.test(t)) return true;
+  if (/^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color-mix|color)\s*\(/i.test(t)) return true;
   return Object.prototype.hasOwnProperty.call(NAMED_COLORS, lower);
 }
 

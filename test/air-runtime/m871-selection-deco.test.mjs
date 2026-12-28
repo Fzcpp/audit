@@ -13,7 +13,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
+import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import {
   RENDER_PLAN_EXPORTS,
   buildRenderPlan,
@@ -277,7 +277,7 @@ test('M871 selection highlight items pack as BOX instances and remap in the draw
   assert.equal(packed.instanceCount, plan.items.length);
   const highlightIndex = plan.items.findIndex((i) => i.role === 'selection');
   assert.ok(highlightIndex >= 0);
-  const fields = packed.buffer.slice(highlightIndex * 40, highlightIndex * 40 + 40);
+  const fields = packed.buffer.slice(highlightIndex * INSTANCE_STRIDE_FLOATS, (highlightIndex + 1) * INSTANCE_STRIDE_FLOATS);
   assert.deepEqual([fields[0], fields[1], fields[2], fields[3]], [10, 0, 20, 20]);
 
   const draw = createDrawRenderPlan(plan);

@@ -519,7 +519,11 @@ test('M336 immutability: evaluateM1GlArm/buildM1ScrollSection never mutate deepl
 
   const scroll = deepFreeze(JSON.parse(JSON.stringify(COMMITTED_RESULTS.scroll)));
   const scrollSec = buildM1ScrollSection(scroll);
-  assert.equal(scrollSec.measuredNoBackdrop.drawMsMean, 0.793333, 'frozen scroll input accepted without mutation');
+  assert.equal(COMMITTED_RESULTS.scroll['1'].drawMsStats.mean, 0.33, 'committed DPR1 drawMsStats.mean');
+  assert.equal(COMMITTED_RESULTS.scroll['2'].drawMsStats.mean, 0.3, 'committed DPR2 drawMsStats.mean');
+  const expectedDrawMsMean = Math.max(COMMITTED_RESULTS.scroll['1'].drawMsStats.mean, COMMITTED_RESULTS.scroll['2'].drawMsStats.mean);
+  assert.equal(expectedDrawMsMean, 0.33, 'independent conservative max over committed DPR1/DPR2 drawMsStats.mean');
+  assert.equal(scrollSec.measuredNoBackdrop.drawMsMean, expectedDrawMsMean, 'frozen scroll input accepted without mutation');
   scrollSec.liveBackdrop.drawMsMean = 0.1;
   const scrollSec2 = buildM1ScrollSection(scroll);
   assert.equal(scrollSec2.liveBackdrop.drawMsMean, null, 'not-measured backdrop tier cannot be mutated into a value');
@@ -581,13 +585,34 @@ test('M336 scroll section: measured no-backdrop drawMsMean/gpuMs/frameIntervalP9
   assert.equal(committed.backdropSplitMeasured, false);
   assert.equal(committed.measuredNoBackdrop.formalGate, false);
   assert.equal(committed.measuredNoBackdrop.backdropMode, 'none');
-  assert.equal(committed.measuredNoBackdrop.drawMsMean, 0.793333, 'conservative max over DPR1/DPR2 from committed results');
-  assert.equal(committed.measuredNoBackdrop.drawMsMean, COMMITTED_RESULTS.scroll['2'].drawMsStats.mean);
-  assert.equal(committed.measuredNoBackdrop.gpuMs, null, 'gpuMsStats n=0 and finalGlFinishGpuMs null -> honest null');
-  assert.equal(committed.gpuMs, null);
-  assert.equal(committed.frameIntervalP95, 716.6);
-  assert.equal(committed.frameIntervalP95, COMMITTED_RESULTS.scroll['2'].frameIntervalStatsMs.p95);
-  assert.equal(committed.measuredNoBackdrop.perDpr['1'].drawMsMean, COMMITTED_RESULTS.scroll['1'].drawMsStats.mean);
+  const scroll1 = COMMITTED_RESULTS.scroll['1'];
+  const scroll2 = COMMITTED_RESULTS.scroll['2'];
+  assert.equal(scroll1.drawMsStats.mean, 0.33, 'committed DPR1 drawMsStats.mean');
+  assert.equal(scroll2.drawMsStats.mean, 0.3, 'committed DPR2 drawMsStats.mean');
+  const expectedDrawMsMean = Math.max(scroll1.drawMsStats.mean, scroll2.drawMsStats.mean);
+  assert.equal(expectedDrawMsMean, 0.33, 'independent conservative max over committed DPR1/DPR2 drawMsStats.mean');
+  assert.equal(committed.measuredNoBackdrop.drawMsMean, expectedDrawMsMean, 'conservative max over DPR1/DPR2 from committed results');
+  assert.equal(committed.measuredNoBackdrop.drawMsMean, 0.33);
+  // Committed gpuMsStats have n=0 on both DPRs, so the reader falls back to the measured
+  // gl.finish settle-frame GPU timer value (0 ms on both DPRs; a measured zero stays 0).
+  assert.equal(scroll1.gpuMsStats.n, 0);
+  assert.equal(scroll2.gpuMsStats.n, 0);
+  assert.equal(scroll1.finalGlFinishGpuMs, 0, 'committed DPR1 finalGlFinishGpuMs measured zero');
+  assert.equal(scroll2.finalGlFinishGpuMs, 0, 'committed DPR2 finalGlFinishGpuMs measured zero');
+  const expectedGpuMs = Math.max(scroll1.finalGlFinishGpuMs, scroll2.finalGlFinishGpuMs);
+  assert.equal(expectedGpuMs, 0, 'independent conservative max of committed gl.finish settle-frame GPU timer values');
+  assert.equal(committed.measuredNoBackdrop.gpuMs, expectedGpuMs, 'measured zero gl.finish GPU timer passes through as 0');
+  assert.equal(committed.gpuMs, expectedGpuMs);
+  assert.equal(committed.measuredNoBackdrop.perDpr['1'].gpuMsBasis, 'scroll.finalGlFinishGpuMs (gl.finish settle frame GPU timer query)');
+  assert.equal(committed.measuredNoBackdrop.perDpr['2'].gpuMsBasis, 'scroll.finalGlFinishGpuMs (gl.finish settle frame GPU timer query)');
+  assert.equal(scroll1.frameIntervalStatsMs.p95, 20.1, 'committed DPR1 frameIntervalStatsMs.p95');
+  assert.equal(scroll2.frameIntervalStatsMs.p95, 20.1, 'committed DPR2 frameIntervalStatsMs.p95');
+  const expectedFrameIntervalP95 = Math.max(scroll1.frameIntervalStatsMs.p95, scroll2.frameIntervalStatsMs.p95);
+  assert.equal(expectedFrameIntervalP95, 20.1, 'independent conservative max over committed DPR1/DPR2 frameIntervalStatsMs.p95');
+  assert.equal(committed.frameIntervalP95, expectedFrameIntervalP95);
+  assert.equal(committed.measuredNoBackdrop.frameIntervalP95, expectedFrameIntervalP95);
+  assert.equal(committed.measuredNoBackdrop.perDpr['1'].drawMsMean, scroll1.drawMsStats.mean);
+  assert.equal(committed.measuredNoBackdrop.perDpr['2'].drawMsMean, scroll2.drawMsStats.mean);
   assert.ok(committed.liveBackdrop.drawMsMean !== committed.measuredNoBackdrop.drawMsMean, 'no-backdrop mean must never be relabelled as a backdrop tier');
   assert.equal(committed.notMeasured.liveBackdrop.code, M1_SCROLL_BACKDROP_NOT_MEASURED_CODE);
 
@@ -765,11 +790,25 @@ test('M336 bundle fail-closed: stored gl arm evidence is re-validated through th
 // Report rendering
 // ---------------------------------------------------------------------------
 
-test('M336 report: committed legacy results render byte-identical; arm results render the M336 section; malformed arm does not throw', () => {
-  const legacyMd = buildMarkdownReport(structuredClone(COMMITTED_RESULTS));
+test('M336 report: committed results render byte-identical with the M336 section; legacy results without the arm omit it; malformed arm does not throw', () => {
+  const committedMd = buildMarkdownReport(structuredClone(COMMITTED_RESULTS));
   const onDisk = fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'MOUNTIR-PROTOTYPE-REPORT.md'), 'utf8').replace(/\r\n?/g, '\n');
-  assert.equal(legacyMd, onDisk, 'committed results keep rendering byte-identical (no M336 section injected)');
-  assert.equal(legacyMd.includes('M336'), false);
+  assert.equal(committedMd, onDisk, 'committed results keep rendering byte-identical to the on-disk report');
+  assert.ok(committedMd.includes('## 7A. M336 正式门 glDraw / scroll 两臂接线'), 'committed results (with m1GlArm) render the M336 section');
+  const committedScrollDrawMean = Math.max(
+    COMMITTED_RESULTS.scroll['1'].drawMsStats.mean,
+    COMMITTED_RESULTS.scroll['2'].drawMsStats.mean,
+  );
+  assert.ok(committedMd.includes(`drawMsMean=${committedScrollDrawMean.toFixed(4)}ms`), 'M336 scroll row reflects committed scroll values');
+
+  // Legacy pre-M336 shape: results with no m1GlArm (and no m1GlArmError) render no M336 section.
+  const legacy = structuredClone(COMMITTED_RESULTS);
+  delete legacy.m1GlArm;
+  delete legacy.m1GlArmError;
+  const legacyMd = buildMarkdownReport(legacy);
+  assert.equal(legacyMd.includes('M336'), false, 'legacy results without the gl arm carry no M336 section');
+  assert.equal(legacyMd.includes('## 7A.'), false, 'legacy results carry no 7A section');
+  assert.notEqual(legacyMd, onDisk, 'the committed M336 section is conditional on the committed arm evidence');
 
   const augmented = structuredClone(COMMITTED_RESULTS);
   augmented.m1GlArm = JSON.parse(JSON.stringify(makeGlArmFixture()));
@@ -793,7 +832,10 @@ test('M336 report: committed legacy results render byte-identical; arm results r
   assert.ok(malShapeMd.includes('glDraw.battleNoBackdrop = n/a'), 'malformed arm evidence renders honest n/a instead of fabricating');
 
   // M336-R2 P2-2: runner collection failure renders the honest error, not "未能映射".
+  // The failure shape has m1GlArmError without a collected arm (the committed JSON now
+  // carries m1GlArm, so remove it to reproduce the runner's collection-failure results).
   const failed = structuredClone(COMMITTED_RESULTS);
+  delete failed.m1GlArm;
   failed.m1GlArmError = 'Error: page.goto timeout\n    at runM1GlArm (run-mountir.mjs:1:1)';
   let failedMd;
   assert.doesNotThrow(() => { failedMd = buildMarkdownReport(failed); });

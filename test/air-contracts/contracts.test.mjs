@@ -505,14 +505,14 @@ test('StyleRecord helpers share float bits across u32/f32 views and int32 handle
   assert.equal(readStyleF32(rec, STYLE_U32.FONT_WEIGHT), 400);
 });
 
-test('INSTANCE_STRIDE and INSTANCE_ATTRIBS match exact non-overlapping layout within 40 floats', () => {
-  assert.equal(INSTANCE_STRIDE_FLOATS, 40);
-  assert.equal(INSTANCE_STRIDE_BYTES, 160);
+test('INSTANCE_STRIDE and INSTANCE_ATTRIBS match exact non-overlapping layout within 44 floats', () => {
+  assert.equal(INSTANCE_STRIDE_FLOATS, 44);
+  assert.equal(INSTANCE_STRIDE_BYTES, 176);
   assert.equal(QUAD_ATTRIB.location, 0);
   assert.equal(QUAD_ATTRIB.size, 2);
   assert.equal(QUAD_ATTRIB.divisor, 0);
 
-  assert.equal(INSTANCE_ATTRIBS.length, 10);
+  assert.equal(INSTANCE_ATTRIBS.length, 11);
   let cursor = 0;
   for (let i = 0; i < INSTANCE_ATTRIBS.length; i++) {
     const a = INSTANCE_ATTRIBS[i];
@@ -538,10 +538,11 @@ test('writeInstance packs vec4 attributes into exact interleaved slots', () => {
     aClipRect: [0, 0, -1, 0],
   });
   assert.equal(buf[0], -999, 'instance 0 must not be touched');
-  assert.deepEqual([...buf.subarray(40, 44)], [10, 20, 300, 400]);
-  assert.deepEqual([...buf.subarray(40 + 16, 40 + 20)].map((x) => Number(x.toFixed(3))), [0.1, 0.2, 0.3, 1]);
-  assert.deepEqual([...buf.subarray(40 + 20, 40 + 24)], [RENDER_KIND.BOX, 0, -1, 0]);
-  assert.deepEqual([...buf.subarray(40 + 32, 40 + 36)], [0, 0, -1, 0]);
+  const base = INSTANCE_STRIDE_FLOATS;
+  assert.deepEqual([...buf.subarray(base, base + 4)], [10, 20, 300, 400]);
+  assert.deepEqual([...buf.subarray(base + 16, base + 20)].map((x) => Number(x.toFixed(3))), [0.1, 0.2, 0.3, 1]);
+  assert.deepEqual([...buf.subarray(base + 20, base + 24)], [RENDER_KIND.BOX, 0, -1, 0]);
+  assert.deepEqual([...buf.subarray(base + 32, base + 36)], [0, 0, -1, 0]);
 });
 
 test('validatePlatform accepts complete AirHostPlatform and reports exact missing methods', () => {

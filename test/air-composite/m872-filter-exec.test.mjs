@@ -779,8 +779,18 @@ test('m872-p2-2: supported:false without drop-shadow-only unsupported also fails
 
 test('m872-p2-2: drop-shadow-only unsupported still executes (documented exception)', () => {
   const { env, pool } = setup();
-  const state = buildFilterState('drop-shadow(2px 5px 6px rgba(0,0,0,0.35)) brightness(1.2)');
-  assert.equal(state.supported, false, 'filters.mjs reports drop-shadow unsupported');
+  // M1454: canonical string parsing now reports drop-shadow supported; the
+  // drop-shadow-only unsupported exception remains for legacy structured
+  // seats such as render-plan's buildElementFilterState output.
+  const state = buildFilterState({
+    functions: [
+      { name: 'drop-shadow', value: { type: 'drop-shadow', offsetX: 2, offsetY: 5, blur: 6, color: { r: 0, g: 0, b: 0, a: 0.35 } } },
+      { name: 'brightness', value: 1.2 },
+    ],
+    unsupported: ['drop-shadow'],
+    supported: false,
+  });
+  assert.equal(state.supported, false, 'structured seat reports drop-shadow unsupported');
   assert.deepEqual(state.unsupported, ['drop-shadow']);
   const item = makeFilterItem({ state, opacity: 1 });
   const geo = computeElementFilterRegion(item, { viewport: [0, 0, 320, 240] });
@@ -792,6 +802,7 @@ test('m872-p2-2: drop-shadow-only unsupported still executes (documented excepti
   assert.equal(res.appliedCount, 1);
   assert.equal(res.items[0].shadowsApplied, 1);
   assert.deepEqual(res.items[0].unsupported, ['drop-shadow']);
+  assert.equal(lastDraw(env).uniforms.u_filterStepCount, 1, 'brightness step runs above the shadow');
   assert.deepEqual(env.errors, []);
   assert.equal(pool.getStats().inUse, 0);
 });
@@ -939,14 +950,27 @@ test('m872-p2-A: normalizeGroupFilter / beginGroup fail closed on unsupported + 
   // Exactly-8 chains still normalize.
   const d8 = normalizeGroupFilter(Array.from({ length: 8 }, () => 'brightness(1.1)').join(' '));
   assert.equal(d8.stepCount, 8);
-  // Drop-shadow-only is the documented exception (no colour step executes at group layer).
+  // Canonical CSS parsing (M1454) reports drop-shadow supported; legacy
+  // structured drop-shadow-only unsupported descriptors remain the documented
+  // exception (no colour step executes for drop-shadow at group layer).
   const shadowState = buildFilterState('drop-shadow(2px 5px 6px rgba(0,0,0,0.35)) brightness(1.2)');
-  assert.equal(shadowState.supported, false);
-  assert.deepEqual(shadowState.unsupported, ['drop-shadow']);
+  assert.equal(shadowState.supported, true);
+  assert.deepEqual(shadowState.unsupported, []);
   const dShadow = normalizeGroupFilter(shadowState);
   assert.equal(dShadow.stepCount, 1);
-  assert.deepEqual(dShadow.unsupported, ['drop-shadow']);
+  assert.deepEqual(dShadow.unsupported, []);
   assert.equal(normalizeGroupFilter('drop-shadow(2px 5px 6px rgba(0,0,0,0.35))'), null);
+  const legacyShadow = buildFilterState({
+    functions: [
+      { name: 'drop-shadow', value: { type: 'drop-shadow', offsetX: 2, offsetY: 5, blur: 6, color: { r: 0, g: 0, b: 0, a: 0.35 } } },
+      { name: 'brightness', value: 1.2 },
+    ],
+    unsupported: ['drop-shadow'],
+    supported: false,
+  });
+  const legacyNormalized = normalizeGroupFilter(legacyShadow);
+  assert.equal(legacyNormalized.stepCount, 1);
+  assert.deepEqual(legacyNormalized.unsupported, ['drop-shadow']);
 
   // beginGroup path: throws BEFORE acquiring an FBO (pool stays empty, stack empty).
   const { pool } = setup();

@@ -601,6 +601,22 @@ test('M252 bundle disclosure: bootPrewarm allowed/forbidden manifest + includedI
   assert.equal(schema.ok, true, `disclosure.bootPrewarm must satisfy M237 schema: ${JSON.stringify(schema.errors)}`);
 });
 
+// Pre-M252 legacy results carry no boot prewarm record in any slot that
+// readBootPrewarmRecordFromResults inspects (dprEvidence/coldMount/ownRustBoot/pageBoot
+// and the top-level results.bootPrewarm summary). Strip exactly those fields from a clone.
+function stripLegacyBootPrewarmFields(results) {
+  const legacy = structuredClone(results);
+  delete legacy.bootPrewarm;
+  for (const dpr of ['1', '2']) {
+    const ev = legacy.dprEvidence[dpr];
+    delete ev.bootPrewarm;
+    if (ev.coldMount && typeof ev.coldMount === 'object') delete ev.coldMount.bootPrewarm;
+    if (ev.ownRustBoot && typeof ev.ownRustBoot === 'object') delete ev.ownRustBoot.bootPrewarm;
+    if (ev.pageBoot && typeof ev.pageBoot === 'object') delete ev.pageBoot.bootPrewarm;
+  }
+  return legacy;
+}
+
 test('M252 bundle legacy compatibility: results without bootPrewarm still build with policy-only disclosure (measured=false, no fabricated ms)', () => {
   const results = makeOwnRustResults({ withBootPrewarm: false });
   assert.equal(results.bootPrewarm, undefined);
@@ -621,10 +637,39 @@ test('M252 bundle legacy compatibility: results without bootPrewarm still build 
   assert.ok(md.includes('n/a（旧结果未记录）'));
 
   // Legacy committed M35 results (no boot prewarm) render byte-identical (no new boot lines injected).
+  // The committed JSON now carries refreshed M252 bootPrewarm records, so build an explicit
+  // pre-M252 legacy fixture by stripping those fields instead of assuming they are absent.
   const committed = JSON.parse(fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'mountir-results.json'), 'utf8'));
-  assert.equal(readBootPrewarmRecordFromResults(committed, '1'), null);
-  const legacyMd = buildMarkdownReport(structuredClone(committed));
+  const legacyResults = stripLegacyBootPrewarmFields(committed);
+  assert.equal(legacyResults.bootPrewarm, undefined, 'legacy fixture has no top-level bootPrewarm summary');
+  for (const dpr of ['1', '2']) {
+    assert.equal(legacyResults.dprEvidence[dpr].bootPrewarm, undefined, `legacy fixture has no DPR${dpr} bootPrewarm record`);
+    assert.equal(legacyResults.dprEvidence[dpr].coldMount.bootPrewarm, undefined, `legacy fixture has no DPR${dpr} coldMount.bootPrewarm record`);
+  }
+  assert.equal(readBootPrewarmRecordFromResults(legacyResults, '1'), null);
+  assert.equal(readBootPrewarmRecordFromResults(legacyResults, '2'), null);
+  const legacyMd = buildMarkdownReport(legacyResults);
   assert.equal(legacyMd.includes('引擎级 boot prewarm'), false, 'legacy report must not gain fabricated boot prewarm rows');
+
+  // Current committed results DO carry bootPrewarm records: the renderer must disclose them
+  // with the committed values and render byte-identical to the on-disk report.
+  const committedBoot1 = readBootPrewarmRecordFromResults(committed, '1');
+  const committedBoot2 = readBootPrewarmRecordFromResults(committed, '2');
+  assert.ok(committedBoot1 && committedBoot2, 'committed results carry per-DPR bootPrewarm records');
+  assert.equal(committedBoot1.bootPrewarmMs, 489.4, 'committed DPR1 bootPrewarmMs');
+  assert.equal(committedBoot2.bootPrewarmMs, 112, 'committed DPR2 bootPrewarmMs');
+  const currentMd = buildMarkdownReport(structuredClone(committed));
+  const onDiskMd = fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'MOUNTIR-PROTOTYPE-REPORT.md'), 'utf8').replace(/\r\n?/g, '\n');
+  assert.equal(currentMd, onDiskMd, 'committed results render byte-identical to the on-disk report');
+  assert.ok(
+    currentMd.includes(`| 引擎级 boot prewarm（单列披露，**不计入 20ms 冷挂载门**） | ${committedBoot1.bootPrewarmMs.toFixed(4)} ms | ${committedBoot2.bootPrewarmMs} ms |`),
+    'committed report renders the boot prewarm row with committed values',
+  );
+  assert.ok(currentMd.includes('引擎级 boot prewarm 单列披露（M252）'), 'committed report renders the M252 boot prewarm evidence line');
+  assert.ok(currentMd.includes(`DPR1 \`bootPrewarmMs=${committedBoot1.bootPrewarmMs.toFixed(4)}ms\`、DPR2 \`bootPrewarmMs=${committedBoot2.bootPrewarmMs}ms\``));
+  assert.ok(currentMd.includes('target templates compiled at boot=false'));
+  assert.ok(currentMd.includes('glyph atlas at boot=false'));
+  assert.notEqual(legacyMd, currentMd, 'boot prewarm rows are conditional on committed bootPrewarm records');
 
   // New results with boot prewarm records render the disclosure in the prototype report too.
   const augmented = structuredClone(committed);

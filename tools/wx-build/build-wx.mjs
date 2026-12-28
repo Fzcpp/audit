@@ -1,97 +1,52 @@
 #!/usr/bin/env node
-// audit 最小 wx 构建链路（纯 Node，无第三方依赖）：
-// - 主包：game.json + project.config.json + game.js（小游戏 IIFE 启动器，
-//   触发 wx.loadSubpackage 加载分包；分包根 game.js 在成功时自动执行）；
-//   M425：可选共享引擎 bundle 写到主包 shared/audit-engine.js（ES2018/CommonJS
-//   静态打包，由 tools/wx-build/engine-bundle.mjs 生成；分包 game.js 在工厂内
-//   惰性 require 它并共享同一 CommonJS 模块缓存），以及可重复的 --wasm 资产入包。
-// - 分包：games/<id>/ 下放 IR 模板数据 package.bin
-//   （AIR1 .bin 原样入包，不 gzip、不 JSON 化；docs/07 §3.4/§9.4）
-// - 模板数据来源（互斥）：`--ir <path.air1>` 显式单个模板包（构建期校验
-//   openContainer 通过后才写入），或 `--templates <dir>` 目录下 *.air1
-//   按文件名排序的确定性多模板模式（每个包生成 games/<id>/package.bin），
-//   或 `--synthetic` 最小合法夹具。
-// - 可选探针资产：`--wasm <host.wasm[.br]>`（可重复；保留 M288 单 --wasm
-//   语义）/ `--font <host.ttf>` 是宿主文件路径，构建时拷入包内（目标路径缺省取
-//   basename / fonts/<basename>，--wasm-out / --font-out 与 --wasm 按出现顺序
-//   位置配对覆盖，数量必须一致）；目标路径拒绝 .. 段、POSIX 绝对前缀、
-//   盘符/scheme 前缀、尾随空格/点段、Windows 保留设备名段，以及与生成条目
-//   （game.json/project.config.json/game.js/wx-build.marker.json/games/**
-//   /shared/**）冲突的保留目标（R3 P2-1 + M425）；校验在 plan 阶段
-//   （clean/写文件之前）。缺失宿主文件在写任何文件之前即拒绝。启动器探针仅在
-//   对应资产入包后才触达 WXWebAssembly.instantiate / wx.loadFont（R2 P2-2/P2-3）。
-//   M478：可选 `--probe-font minimal` 在构建期由纯 JS 确定性生成 400 B 最小合法
-//   探针 TTF（tools/wx-build/minimal-font.mjs），默认写入包内 fonts/minimal.ttf
-//   （--font-out 可覆盖），走与 --font 相同的目标路径守卫、launcher FONT_PATH /
-//   probe loadFont 行与 copiedAssets {kind:'font', source:'(generated:minimal)',
-//   dest, bytes} 记录；默认关闭，与 --font 互斥（冲突即报错），不依赖宿主字体、
-//   不提交二进制。wx.loadFont（L3/L4）是否接受该最小 TTF 属未证实待验。
-//   M482：`--subpackage-font <games/<id>/fonts/<name>.ttf>` 支持分包字体资产
-//   （docs/07 §7.1：子集 TTF 放各游戏分包根，`wx.loadFont("games/<id>/fonts/<name>.ttf")`
-//   必须在对应 loadSubpackage 成功之后调用）。目标只接受受控形态
-//   games/<id>/fonts/<name>.ttf（<id> 必须是本次构建已声明分包，<name> 为
-//   [A-Za-z0-9][A-Za-z0-9._-]*.ttf），字节来源恰好是 `--subpackage-font-source
-//   <host.ttf>`（拷入）或 `--subpackage-probe-font minimal`（构建期纯 JS 生成
-//   400 B 最小 TTF）之一；不提供 declared-only 预置模式（games/ 是已知生成目录，
-//   每次重建都会 clean，显式来源避免预置文件被静默删除）。launcher 仅在匹配
-//   分包的 loadSubpackage success 回调末调用 wx.loadFont(分包路径) 并输出
-//   `[audit-wx-build] probe subpackage loadFont family=<family> path=<p> name=<id>`
-//   （loadSubpackage fail / 未加载不调用；主包 --font/--probe-font 的 FONT_PATH /
-//   `probe loadFont family=` 行与 --font-out games/** 拒绝语义不变）。路径守卫在
-//   planWxBuild 写盘/clean 之前 fail-closed（WX_BUILD_INVALID_SUBPACKAGE_FONT_PATH /
-//   WX_BUILD_INVALID_SUBPACKAGE_FONT_SOURCE / WX_BUILD_INVALID_SUBPACKAGE_PROBE_FONT /
-//   WX_BUILD_INVALID_SUBPACKAGE_FONT_CONFLICT），copiedAssets 记录 {kind:'font',
-//   source, dest, bytes}，buildInfo.subpackageFont 记录 gameId/dest/source/bytes/
-//   sha256（生成式含 variant）。子包字体路径形态的 wx.loadFont 真实行为（L3/L4）
-//   不在本开关证明范围内（未证实待验）。
-// - 可选引擎 bundle：`--engine-entry <host.mjs>`（或 `--engine-bundle [<host.mjs>]`，
-//   默认入口 tools/wx-build/engine-entry.mjs）在 plan 阶段静态打包到主包
-//   shared/audit-engine.js；引擎入口/相对导入缺失、非相对导入、动态 import、
-//   残留非 ES2018 语法一律 fail-closed（不清理旧产物、不写半成品）。M437：
-//   带引擎 bundle 时主包 game.js 在 loadSubpackage 前 require 它并调用导出的
-//   boot 预热入口（双 wasm 包路径 instantiate → 零模板 mountTree 预热 →
-//   dispose/disposeAll），按 docs/06 §2.4.3 输出 [audit-wx-engine] boot prewarm
-//   ok/failed 结构化日志；预热失败 fail-closed（不伪造 ok、不加载分包）。无
-//   --engine-bundle 时仍走 M288 纯探针启动器（行为不变）。M444：带引擎 bundle 时
-//   分包 games/<id>/game.js 工厂额外导出带计时的 mount 入口（mount / createGame），
-//   经共享 bundle 的 M431 withMountTiming 输出 [audit-wx-engine] mount game=<id>
-//   ... 行，缺失/异常 timing API fail-closed；无 bundle 时分包入口保持不变。
-//   M450：子包 factory / createGame 的 timing 选项额外接受可选 renderer（M442
-//   wx-mount-renderer 或等价 { renderFrame } 对象）并透传 withMountTiming 测得
-//   frameMs（frameMsStatus=measured/renderer=wired）；renderer 缺省时 frameMs
-//   仍为 null/not-measured/not-wired；renderer 抛错/非法与伪造 frameMs 一律
-//   fail-closed；无 engine bundle 输出仍与 M288/M425 逐字节一致。
-//   M459：带 engine bundle 时子包 factory / createGame 额外导出 mountEntries(entries,
-//   options)，延迟 require 共享 bundle 的 M454 mountPipeline.createWxMountPipeline，
-//   以 M431 withMountTiming 包装 pipeline.renderer 门面（renderFrame 由同一注入
-//   clock 计时得到 frameMs），默认经 wx.createCanvas() 取 canvas、缺省从
-//   games/<id>/package.bin 读取 AIR1 字节作 bundle（可注入 canvas/host/bundle/
-//   kernelSession/kernelExports/clock/log）；成功 outcome.result 为所建 pipeline
-//   （dispose()/getStats()）；缺 canvas/WebGL2/引擎 pipeline API/
-//   bundle/kernel 时 fail-closed 结构化错误；M425/M437/M444 既有导出形状与惰性
-//   require 字面量保持不变；无 engine bundle 输出逐字节不变。
-//   M468：带 engine bundle 的主包 launcher 在 boot prewarm ok + loadSubpackage
-//   success + `[audit-wx-build] subpackage loaded` 之后、legacy 探针之前插入 L3
-//   mount 探针：读取 games/<id>/package.bin AIR1 字节（仅当包内 SEC_TEMPLATES
-//   templateCount > 0 时激活；旧 minimal AIR1 无模板或 engine stub 无 mount API
-//   时静默跳过，输出与既有行为一致），用 wx.createCanvas() + boot 结果暴露的
-//   layoutExports 经共享 bundle 的 M454 mountPipeline.createWxMountPipeline
-//   创建 pipeline（AIR1 字节作 bundle，entry 取首模板 air1T0），再由 M431
-//   withMountTiming 包裹 pipeline.mount 与 pipeline.renderer 门面：renderer 真正
-//   renderFrame 时用同一 clock 测得 frameMs，成功走 console.log 输出一行
-//   `[audit-wx-engine] mount game=<id> syncMs=<n> frameMs=<n> frameMsStatus=measured ...`
-//   并在结束后 dispose pipeline；缺 canvas/WebGL2/kernelExports/模板数据异常、
-//   withMountTiming 非实测 frameMs（frameMs=null/not-measured）或返回不一致结果
-//   一律 fail-closed 输出 `[audit-wx-engine] mount failed game=<id> code=<CODE>
-//   stage=null message="..."` 到 console.error，绝不伪造 ok 行，且继续执行
-//   legacy runProbe 日志；探针整体包 try/catch 绝不抛错中断启动器。
-// - 构建完成后以 fail 级语义调用既有 wx-package-gate
-//   （runPackageGate）核验产物目录：任一硬门失败即以非零退出码结束
-//   （docs/07 §2.1/§2.2/§9.4 第 2 条，绝不 warn 放行）。
+// audit wx 构建链路（纯 Node，无第三方依赖；Phase E M1491 AIR1 cutover）：
+//
+// 规范产物布局（单一生产布局，无新旧布局开关）：
+// - 主包（根）：game.json + project.config.json + game.js（极小启动器，仅触发
+//   wx.loadSubpackage，绝不携带多 MB 引擎 JS 或 wasm）+ wx-build.marker.json。
+//   带引擎 bundle 时启动器按序加载 `audit-engine` 子包（根 game.js = 共享 AIR1
+//   引擎 bundle，wx.loadSubpackage 成功时自动执行并把导出命名空间挂到全局槽
+//   `__AUDIT_WX_AIR_ENGINE__`）、`audit-wasm` 子包（audit_layout_kernel.wasm +
+//   audit_font_shaper.wasm + 极小 game.js 占位），执行 AIR1 引擎级零模板 boot
+//   预热（bootWxAuditEngine：经 wx-wasm-loader 按 export profile 实例化双 wasm；
+//   不触碰模板/IR/旧 kernel 会话），随后才加载各游戏分包。
+// - 每个游戏分包 games/<id>/：package.bin（AIR1 容器原样入包，不压缩/不 JSON 化）
+//   + game.js（AIR1 薄工厂：从全局槽惰性取引擎，不跨分包 require，顶层零副作用）
+//   + template.html（烘焙 HTML 文档，与 Web 同一文档树契约；synthetic 构建生成
+//   确定性夹具，或用 --template-html <host.html> 提供；非 synthetic 未提供时
+//   不入包，bootGame fail-closed WX_ENTRY_TEMPLATE_REQUIRED）
+//   + 可选字体资产（--subpackage-font / FontAsset）。
+// - 主包字体（--font / --probe-font minimal -> fonts/*）与探针资产（--wasm/--wasm-out、
+//   --font/--font-out）保留 M288 探针语义；--wasm 可重复：basename 为
+//   audit_layout_kernel.wasm / audit_font_shaper.wasm 且未显式 --wasm-out 时落到
+//   audit-wasm 子包规范路径（M1491），其它 basename 保持历史主包路径。
+// - 带引擎 bundle 时游戏分包加载成功回调里经 engine.createWxEntry(...).bootGame()
+//   走共享 AIR1 单文档树栈（读取 bakery template.html + 可选包内字体），渲染首帧并
+//   输出 `[audit-wx-engine] air boot ok game=<id> drawCalls=... stack=air1`，失败
+//   输出结构化 air boot failed 行（绝不伪造 ok，且不阻断后续 legacy [audit-wx-build]
+//   探针行）。无 --engine-bundle 时仍走 M288 纯探针启动器（行为不变）。
+// - 引擎 bundle（--engine-entry <host.mjs> / --engine-bundle [<host.mjs>]，默认入口
+//   tools/wx-build/engine-entry.mjs）：plan 阶段静态打包为 ES2018/CommonJS，
+//   写到 audit-engine/game.js 并挂全局槽；入口/相对导入缺失、非相对导入、动态
+//   import、残留非 ES2018 语法一律 fail-closed（不清理旧产物、不写半成品）。
+//   engine-entry 仅导出 AIR1 wx 引擎面（createWxAirBoot / wx-air-host / wx-air-font /
+//   wx-wasm-loader / wx-entry 包装 / AIR1 预热）；旧 mount/LK2 运行链导出已按蓝图
+//   §6.5 删除。
+// - 模板数据来源（互斥）：--ir <path.air1>、--templates <dir> 下 *.air1（按文件名
+//   排序）、或 --synthetic 最小合法夹具。
+// - 资产路径守卫（plan 阶段、clean/写文件之前 fail-closed）：目标路径拒绝 .. 段、
+//   绝对前缀、盘符/scheme、尾随空格/点段、Windows 保留设备名段以及与生成条目
+//   （game.json/project.config.json/game.js/wx-build.marker.json/games/** /
+//   audit-engine/** / shared/** 及 audit-wasm/** 非规范 wasm）冲突的保留目标。
+// - 构建完成后以 fail 级语义调用 wx-package-gate（runPackageGate）核验产物：
+//   主包 ≤4 MiB（3.8 MiB 警戒）、普通/独立分包 ≤4 MiB（audit 工程预算）、总包
+//   ≤30 MiB、audit wasm 位于 audit-wasm 子包规范路径且尺寸/清单 sha 匹配、legacy
+//   typora layout_kernel.wasm 禁止、FontAsset 仅分包；任一失败非零退出（绝不 warn
+//   放行）。包体门阈值（DEFAULT_LIMITS）永不在此放宽。
 //
 // 产物默认写 out/wx-build/（gitignored，见 audit/.gitignore）。
-// 证据层级：L1-static-file-bytes-only（package-gate 口径）——仅证明字节
-// 归属与尺寸门，不证明 L3 模拟器/L4 真机分包加载（docs/07 §8.2）。
+// 证据层级：L1-static-file-bytes-only（package-gate 口径）——仅证明字节归属与
+// 尺寸门/语法门，不证明 L3 模拟器/L4 真机分包加载（docs/07 §8.2）。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -100,10 +55,28 @@ import { fileURLToPath } from 'node:url';
 
 import { buildContainer, buildStringsSection, openContainer } from '../../src/ir/container.mjs';
 import { SEC_ENV_BIND, SEC_STRINGS } from '../../src/ir-loader/format.mjs';
-import { PROBE_LOG_PREFIX, WASM_URL_RE } from '../../src/platform/wx/wx-entry.mjs';
-import { runPackageGate } from '../wx-package-gate/package-gate.mjs';
 import {
+  PROBE_LOG_PREFIX,
+  WASM_URL_RE,
+  WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE,
+  WX_ENTRY_AUDIT_WASM_PATHS,
+  WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
+  WX_ENTRY_DEFAULT_FONT_FAMILY,
+  WX_ENTRY_DEFAULT_FONT_WASM_PATH,
+  WX_ENTRY_DEFAULT_TEMPLATE_PATH,
+  WX_ENTRY_ENGINE_GLOBAL_KEY,
+} from '../../src/platform/wx/wx-entry.mjs';
+import {
+  AUDIT_WASM_PACKAGE_PATHS,
+  LEGACY_TYPORA_WASM_BASENAME,
+  isLegacyTyporaWasmPath,
+  runPackageGate,
+} from '../wx-package-gate/package-gate.mjs';
+import {
+  ENGINE_BUNDLE_GLOBAL_KEY,
   ENGINE_BUNDLE_PACKAGE_PATH,
+  ENGINE_BUNDLE_SUBPACKAGE_NAME,
+  ENGINE_BUNDLE_SUBPACKAGE_ROOT,
   EngineBundleError,
   bundleEngine,
 } from './engine-bundle.mjs';
@@ -112,6 +85,18 @@ import { PROBE_FONT_VARIANTS, buildProbeFont } from './minimal-font.mjs';
 export const WX_BUILD_SCHEMA_VERSION = 'audit-wx-build/1';
 export const WX_BUILD_EVIDENCE_LAYER = 'L1-static-file-bytes-only';
 export const WX_BUILD_ENGINE_BUNDLE_PATH = ENGINE_BUNDLE_PACKAGE_PATH;
+export const WX_BUILD_ENGINE_SUBPACKAGE = Object.freeze({
+  name: ENGINE_BUNDLE_SUBPACKAGE_NAME,
+  root: ENGINE_BUNDLE_SUBPACKAGE_ROOT,
+});
+export const WX_BUILD_WASM_SUBPACKAGE = Object.freeze({
+  name: WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
+  root: WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
+});
+export const WX_BUILD_AIR_FONT_FAMILY = WX_ENTRY_DEFAULT_FONT_FAMILY;
+export const WX_BUILD_AIR_FONT_WASM_PATH = WX_ENTRY_DEFAULT_FONT_WASM_PATH;
+export const WX_BUILD_AIR_TEMPLATE_PATH = WX_ENTRY_DEFAULT_TEMPLATE_PATH;
+export const WX_BUILD_ENGINE_GLOBAL_KEY = ENGINE_BUNDLE_GLOBAL_KEY;
 export const WX_BUILD_DEFAULT_ENGINE_ENTRY = 'tools/wx-build/engine-entry.mjs';
 
 // L3 探针在模拟器中必须保持最小面：默认绝不伪造真实 appid（仅占位值
@@ -119,6 +104,53 @@ export const WX_BUILD_DEFAULT_ENGINE_ENTRY = 'tools/wx-build/engine-entry.mjs';
 // game.json 默认不写空 workers 键（模拟器 code 10009，M286 实测，B2）。
 export const WX_BUILD_DEFAULT_APPID = 'audit-wx-build';
 export const DEFAULT_OUT_DIR = 'out/wx-build';
+
+// M1460/M1491: canonical audit wasm staging. Runtime loader/boot look for
+// the audit-wasm subpackage paths below (wx-entry WX_ENTRY_AUDIT_WASM_PATHS /
+// engine-entry BOOT_PREWARM_WASM_PATHS); build-wx stages the committed crates
+// dist files there by default so a package built from this repo satisfies the
+// runtime paths while the main package stays tiny.
+// Re-exported from the gate's single source so build manifest, gate and
+// runtime paths cannot drift apart (tests pin runtime literals too).
+export const WX_BUILD_AUDIT_WASM_PATHS = AUDIT_WASM_PACKAGE_PATHS;
+export const WX_BUILD_LEGACY_WASM_BASENAME = LEGACY_TYPORA_WASM_BASENAME;
+
+const AUDIT_DIST_WASM = Object.freeze({
+  layout: Object.freeze({
+    logicalName: 'layout',
+    packagePath: AUDIT_WASM_PACKAGE_PATHS.layout,
+    distRel: ['crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'],
+  }),
+  font: Object.freeze({
+    logicalName: 'font',
+    packagePath: AUDIT_WASM_PACKAGE_PATHS.font,
+    distRel: ['crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'],
+  }),
+});
+
+export function auditDistWasmPath(logicalName) {
+  const spec = AUDIT_DIST_WASM[logicalName];
+  if (!spec) {
+    throw new WxBuildError(
+      `unknown audit wasm logical name "${String(logicalName)}" (expected layout/font)`,
+      'WX_BUILD_INVALID_AUDIT_WASM',
+    );
+  }
+  return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', ...spec.distRel);
+}
+
+function sha256Hex(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function assertNotLegacyWasmDest(dest, label) {
+  if (isLegacyTyporaWasmPath(dest)) {
+    throw new WxBuildError(
+      `${label}: "${dest}" is the legacy typora '${LEGACY_TYPORA_WASM_BASENAME}' (tools-only); it must never ship in a wx game package (M1460)`,
+      'WX_BUILD_INVALID_WASM_URL',
+    );
+  }
+}
 
 const GAME_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -129,12 +161,18 @@ const GAME_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 // （game.json/project.config.json/game.js/games/），绝不递归删除用户目录本体。
 export const WX_BUILD_MARKER_FILE = 'wx-build.marker.json';
 export const WX_BUILD_MARKER_SCHEMA = 'audit-wx-build-out/1';
+export const WX_BUILD_RESERVED_SUBPACKAGES = Object.freeze([
+  WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE,
+  WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
+]);
 export const WX_BUILD_KNOWN_GENERATED = Object.freeze([
   'game.json',
   'project.config.json',
   'game.js',
   'games',
-  ENGINE_BUNDLE_PACKAGE_PATH,
+  ENGINE_BUNDLE_SUBPACKAGE_ROOT,
+  WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
+  'shared',
 ]);
 
 export const EXIT_OK = 0;
@@ -156,6 +194,9 @@ function toPosix(p) {
 function assertGameId(id, label) {
   if (typeof id !== 'string' || !GAME_ID_RE.test(id)) {
     throw new WxBuildError(`${label}: invalid game id "${String(id)}" (expected ${GAME_ID_RE})`, 'WX_BUILD_INVALID_GAME_ID');
+  }
+  if (WX_BUILD_RESERVED_SUBPACKAGES.includes(id)) {
+    throw new WxBuildError(`${label}: game id "${id}" is reserved for the generated ${id} subpackage`, 'WX_BUILD_INVALID_GAME_ID');
   }
   return id;
 }
@@ -392,8 +433,10 @@ function assertSafePackageRelPath(value, label, code) {
     || lower.startsWith('games/')
     || lower === 'shared'
     || lower.startsWith('shared/')
+    || lower === ENGINE_BUNDLE_SUBPACKAGE_ROOT
+    || lower.startsWith(`${ENGINE_BUNDLE_SUBPACKAGE_ROOT}/`)
   ) {
-    throw new WxBuildError(`${label}: invalid package-relative path "${raw}" (destination collides with a generated package entry (game.json / project.config.json / game.js / wx-build.marker.json / games/** / shared/**))`, code);
+    throw new WxBuildError(`${label}: invalid package-relative path "${raw}" (destination collides with a generated package entry (game.json / project.config.json / game.js / wx-build.marker.json / games/** / ${ENGINE_BUNDLE_SUBPACKAGE_ROOT}/** / shared/**))`, code);
   }
   return posix;
 }
@@ -407,6 +450,12 @@ export function validateWasmUrl(wasmUrl) {
   if (!WASM_URL_RE.test(clean)) {
     throw new WxBuildError(`options.wasmUrl must be a package path ending in .wasm or .wasm.br, got "${wasmUrl}"`, 'WX_BUILD_INVALID_WASM_URL');
   }
+  const lower = clean.toLowerCase();
+  const canonicalAuditPaths = Object.values(AUDIT_WASM_PACKAGE_PATHS).map((p) => p.toLowerCase());
+  if ((lower === WX_ENTRY_AUDIT_WASM_SUBPACKAGE || lower.startsWith(`${WX_ENTRY_AUDIT_WASM_SUBPACKAGE}/`))
+    && !canonicalAuditPaths.includes(lower)) {
+    throw new WxBuildError(`options.wasmUrl "${wasmUrl}" collides with the ${WX_ENTRY_AUDIT_WASM_SUBPACKAGE} subpackage (only the canonical audit wasm paths ${canonicalAuditPaths.join(', ')} are allowed there)`, 'WX_BUILD_INVALID_WASM_URL');
+  }
   return clean;
 }
 
@@ -415,7 +464,12 @@ export function validateFontPath(fontPath) {
   if (typeof fontPath !== 'string') {
     throw new WxBuildError(`options.fontPath must be a string package path, got "${String(fontPath)}"`, 'WX_BUILD_INVALID_FONT_PATH');
   }
-  return assertSafePackageRelPath(fontPath, 'options.fontPath', 'WX_BUILD_INVALID_FONT_PATH');
+  const clean = assertSafePackageRelPath(fontPath, 'options.fontPath', 'WX_BUILD_INVALID_FONT_PATH');
+  const lower = clean.toLowerCase();
+  if (lower === WX_ENTRY_AUDIT_WASM_SUBPACKAGE || lower.startsWith(`${WX_ENTRY_AUDIT_WASM_SUBPACKAGE}/`)) {
+    throw new WxBuildError(`options.fontPath: invalid package-relative path "${fontPath}" (destination collides with the generated ${WX_ENTRY_AUDIT_WASM_SUBPACKAGE} wasm subpackage)`, 'WX_BUILD_INVALID_FONT_PATH');
+  }
+  return clean;
 }
 
 // M482：分包字体目标路径（docs/07 §7.1）只接受受控形态：
@@ -496,6 +550,61 @@ function resolvePackageDest(explicitDest, fallbackBase, label, code) {
   return assertSafePackageRelPath(explicitDest, label, code);
 }
 
+// Phase E: baked HTML template for the AIR1 single VirtualDocument tree.
+// The wx package ships plain UTF-8 HTML (`games/<id>/template.html`) next to
+// the AIR1 `package.bin` container; wx-entry bootGame reads that file and
+// hands it to createWxAirBoot({ html }) — the exact same document contract as
+// Web boot (no legacy mountir/LK2 template runtime). Sources are mutually
+// exclusive: inline `templateHtml` (API), host file `templateHtmlSource`
+// (`--template-html <host.html>`), or the deterministic synthetic fixture
+// template for `--synthetic` builds. Non-synthetic builds without an explicit
+// template ship no template.html (bootGame fails closed with
+// WX_ENTRY_TEMPLATE_REQUIRED).
+export function buildSyntheticAirTemplateHtml() {
+  return [
+    '<html><head><style>',
+    `html, body { margin: 0; padding: 0; width: 100%; height: 100%; }`,
+    `#audit-card { display: flex; flex-direction: column; gap: 8px; width: 100%; height: 140px; background: #223344; border-radius: 12px; font-family: ${WX_ENTRY_DEFAULT_FONT_FAMILY}; font-size: 16px; color: #ffffff; }`,
+    `#audit-title { width: 160px; height: 32px; background: #112233; color: #ffffff; }`,
+    '</style></head><body>',
+    '<div id="audit-card"><span id="audit-title">AUDIT AIR1</span></div>',
+    '</body></html>',
+    '',
+  ].join('\n');
+}
+
+function resolveTemplateHtmlAsset(options, templates, cwdAbs) {
+  const hasInline = options.templateHtml !== undefined && options.templateHtml !== null;
+  const hasSource = options.templateHtmlSource !== undefined && options.templateHtmlSource !== null;
+  if (hasInline && hasSource) {
+    throw new WxBuildError(
+      'options.templateHtml (inline) and options.templateHtmlSource (--template-html) cannot be combined; use exactly one template source',
+      'WX_BUILD_INVALID_TEMPLATE_HTML',
+    );
+  }
+  if (hasInline) {
+    if (typeof options.templateHtml !== 'string' || options.templateHtml.trim().length === 0) {
+      throw new WxBuildError('options.templateHtml must be a non-empty HTML string', 'WX_BUILD_INVALID_TEMPLATE_HTML');
+    }
+    return { bytes: Buffer.from(options.templateHtml, 'utf8'), source: '(inline)', sourcePath: null };
+  }
+  if (hasSource) {
+    if (typeof options.templateHtmlSource !== 'string' || !options.templateHtmlSource.trim()) {
+      throw new WxBuildError('options.templateHtmlSource (--template-html) must be a non-empty host path', 'WX_BUILD_INVALID_TEMPLATE_HTML');
+    }
+    const { abs, bytes } = loadHostAssetBytes(options.templateHtmlSource, cwdAbs, 'options.templateHtmlSource (--template-html)');
+    return { bytes, source: toPosix(path.relative(cwdAbs, abs)), sourcePath: abs };
+  }
+  if (options.synthetic === true) {
+    return {
+      bytes: Buffer.from(buildSyntheticAirTemplateHtml(), 'utf8'),
+      source: '(generated:synthetic)',
+      sourcePath: null,
+    };
+  }
+  return null;
+}
+
 // M482：--subpackage-font 解析（plan 阶段）。目标路径必须通过受控形态守卫
 // （games/<id>/fonts/<name>.ttf 且 <id> 已声明）；字节来源恰好是
 // --subpackage-font-source（宿主文件拷入）或 --subpackage-probe-font minimal
@@ -554,7 +663,7 @@ export function launcherGameJs(plan) {
   // 以与 src/ir/container.mjs openContainer 一致的布局（28B 头 + 20B 目录
   // 项）验 sections/bytes，再按冻结区段表（docs/07 §9.2，SEC_STRINGS=0x0002
   // elementStride=0）校验字符串池（池头 stringCount 与目录 elementCount
-  // 一致 ⇔ ir-wx/air1-pool-view 口径），并尽力触达 WXWebAssembly.instantiate
+  // 一致，与 wx-entry 自带只读 AIR1 解码口径一致），并尽力触达 WXWebAssembly.instantiate
   // （仅当构建时宿主 wasm 已拷入包内对应 plan.wasmUrls；M425 支持 2 份 wasm，
   // 逐份按包内路径探针，单 --wasm 语义与 M288 相同）/
   // wx.loadFont（仅当 options.fontSource 字体已拷入包内对应 plan.fontPath，
@@ -590,7 +699,7 @@ export function launcherGameJs(plan) {
   // subpackage in the controlled games/<id>/fonts/<name>.ttf shape; the
   // launcher only calls wx.loadFont(subpackage path) inside the matching
   // loadSubpackage success callback. Absent -> no extra launcher lines so the
-  // existing M288/M425/M437/M444/M459/M468/M478 launcher output is unchanged.
+  // existing M288/M425/M437/M478 probe launcher output is unchanged.
   const subpackageFonts = {};
   if (plan && plan.subpackageFont !== undefined && plan.subpackageFont !== null) {
     const sf = plan.subpackageFont;
@@ -615,15 +724,36 @@ export function launcherGameJs(plan) {
   const engineDest = plan && plan.engineBundle && typeof plan.engineBundle.dest === 'string'
     ? plan.engineBundle.dest
     : WX_BUILD_ENGINE_BUNDLE_PATH;
-  const engineRequirePath = engineDest.startsWith('./') ? engineDest : `./${engineDest}`;
-  const subpackageLoadLines = (pad, withMountProbe, withSubpackageFontProbe) => [
+  const engineSubpackageName = plan && plan.engineBundle && plan.engineBundle.subpackage
+    ? plan.engineBundle.subpackage.name
+    : WX_BUILD_ENGINE_SUBPACKAGE.name;
+  let wasmSubpackageName = null;
+  if (plan && Array.isArray(plan.subpackages)) {
+    wasmSubpackageName = plan.subpackages.some((s) => s.name === WX_BUILD_WASM_SUBPACKAGE.name)
+      ? WX_BUILD_WASM_SUBPACKAGE.name
+      : null;
+  } else if (plan && Array.isArray(plan.wasmUrls)) {
+    const hasAuditWasm = plan.wasmUrls.some((u) => u === AUDIT_WASM_PACKAGE_PATHS.layout || u === AUDIT_WASM_PACKAGE_PATHS.font);
+    wasmSubpackageName = hasAuditWasm ? WX_BUILD_WASM_SUBPACKAGE.name : null;
+  } else if (hasEngineBundle) {
+    wasmSubpackageName = WX_BUILD_WASM_SUBPACKAGE.name;
+  }
+  const templatePaths = {};
+  const fontPaths = {};
+  for (const t of (plan && plan.templates ? plan.templates : [])) {
+    // bootGame templatePath is relative to the subpackage root (games/<id>/).
+    if (plan && plan.templateHtmlAsset) templatePaths[t.gameId] = WX_BUILD_AIR_TEMPLATE_PATH;
+    if (plan && typeof plan.fontPath === 'string' && plan.fontPath) fontPaths[t.gameId] = plan.fontPath;
+    else if (plan && plan.subpackageFont && plan.subpackageFont.gameId === t.gameId) fontPaths[t.gameId] = plan.subpackageFont.dest;
+  }
+  const subpackageLoadLines = (pad, withAirBoot, withSubpackageFontProbe) => [
     `${pad}if (wxApi && typeof wxApi.loadSubpackage === 'function') {`,
     `${pad}  SUBPACKAGES.forEach(function (name) {`,
     `${pad}    wxApi.loadSubpackage({`,
     `${pad}      name: name,`,
     `${pad}      success: function () {`,
     `${pad}        console.log('[audit-wx-build] subpackage loaded: ' + name);`,
-    ...(withMountProbe ? [`${pad}        runMountProbe(name);`] : []),
+    ...(withAirBoot ? [`${pad}        runAirBoot(name);`] : []),
     `${pad}        runProbe(name);`,
     ...(withSubpackageFontProbe ? [`${pad}        probeSubpackageFont(name);`] : []),
     `${pad}      },`,
@@ -636,10 +766,18 @@ export function launcherGameJs(plan) {
     `${pad}  console.log('[audit-wx-build] launcher: wx.loadSubpackage unavailable in this host');`,
     `${pad}}`,
   ];
+  // Phase E engine-bundle launcher (AIR1 single-track, no legacy mountir):
+  // The main package ships only this tiny launcher. It loads the
+  // `audit-engine` subpackage first (WeChat auto-executes its root game.js,
+  // which attaches the engine export namespace onto ENGINE_GLOBAL_KEY), then
+  // the `audit-wasm` subpackage (canonical staged wasm paths), then runs the
+  // AIR1 engine-level zero-template boot prewarm, then triggers each game
+  // subpackage; on game subpackage load success it boots the shared AIR1 stack
+  // via engine.createWxEntry(...).bootGame(name, ...) (reads baked
+  // games/<id>/template.html + optional font bytes) and renders one frame.
+  // Fail-closed: every failure logs one structured `[audit-wx-engine] ...`
+  // error line and never forges an ok line or loads game subpackages early.
   const engineRuntimeLines = hasEngineBundle ? [
-    '  function startSubpackages() {',
-    ...subpackageLoadLines('    ', true, hasSubpackageFonts),
-    '  }',
     '  function engineNow() {',
     "    if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {",
     '      return performance.now();',
@@ -647,7 +785,11 @@ export function launcherGameJs(plan) {
     '    return Date.now();',
     '  }',
     '  function engineErrorMessage(err) {',
-    "    return err && err.message ? err.message : String(err);",
+    "    if (err && typeof err === 'object') {",
+    "      if (typeof err.message === 'string' && err.message.length > 0) return err.message;",
+    "      if (typeof err.errMsg === 'string' && err.errMsg.length > 0) return err.errMsg;",
+    '    }',
+    '    return String(err);',
     '  }',
     '  function engineLog(line) {',
     '    var text = String(line);',
@@ -673,218 +815,178 @@ export function launcherGameJs(plan) {
     '      console.log(line);',
     '    }',
     '  }',
-    '  // M468: L3 mount probe. Only runs when the engine bundle exposes the',
-    '  // M454 mountPipeline.createWxMountPipeline and M431 withMountTiming exports',
-    '  // and the subpackage AIR1 package carries SEC_TEMPLATES template data.',
-    '  // Legacy stub bundles / old minimal AIR1 packages keep the previous launcher',
-    '  // output unchanged (silent skip, never a forged ok line).',
-    '  function mountProbeFail(name, code, message) {',
+    '  function airFailLog(name, code, message) {',
     "    var text = String(message === undefined || message === null ? 'unknown error' : message).replace(/\\s+/g, ' ');",
-    "    var line = ENGINE_LOG_PREFIX + ' mount failed game=' + String(name) + ' code=' + String(code || 'WX_ENGINE_MOUNT_PROBE_FAILED') + ' stage=null message=' + JSON.stringify(text);",
-    "    if (typeof console !== 'undefined' && console) {",
-    "      if (typeof console.error === 'function') {",
-    '        console.error(line);',
+    "    var line = ENGINE_LOG_PREFIX + ' air boot failed game=' + String(name) + ' code=' + String(code || 'WX_ENGINE_AIR_BOOT_FAILED') + ' message=' + JSON.stringify(text);",
+    "    if (typeof console !== 'undefined' && console && typeof console.error === 'function') {",
+    '      console.error(line);',
+    '    } else {',
+    '      console.log(line);',
+    '    }',
+    '  }',
+    '  function readEngineGlobal() {',
+    '    try {',
+    '      if (typeof GameGlobal !== \'undefined\' && GameGlobal && GameGlobal[ENGINE_GLOBAL_KEY]) return GameGlobal[ENGINE_GLOBAL_KEY];',
+    '    } catch (e) {}',
+    '    try {',
+    '      if (typeof globalThis !== \'undefined\' && globalThis && globalThis[ENGINE_GLOBAL_KEY]) return globalThis[ENGINE_GLOBAL_KEY];',
+    '    } catch (e) {}',
+    '    return null;',
+    '  }',
+    '  function loadGameSubpackage(name, onLoaded, onFailed) {',
+    '    var entry = null;',
+    '    try { entry = resolveAirEntry(); } catch (entryErr) { entry = null; }',
+    "    if (entry && typeof entry.loadSubpackage === 'function') {",
+    '      var pending = null;',
+    '      try {',
+    '        pending = entry.loadSubpackage(name);',
+    '      } catch (loadError) {',
+    '        onFailed(loadError);',
     '        return;',
     '      }',
-    "      if (typeof console.log === 'function') {",
-    '        console.log(line);',
+    '      if (pending && typeof pending.then === \'function\') {',
+    '        pending.then(function () { onLoaded(); }, onFailed);',
+    '      } else {',
+    '        onLoaded();',
     '      }',
+    '      return;',
+    '    }',
+    "    if (wxApi && typeof wxApi.loadSubpackage === 'function') {",
+    '      wxApi.loadSubpackage({',
+    '        name: name,',
+    '        success: function () { onLoaded(); },',
+    '        fail: function (error) { onFailed(error); }',
+    '      });',
+    '      return;',
+    '    }',
+    '    onFailed({ errMsg: \'wx.loadSubpackage unavailable in this host\' });',
+    '  }',
+    '  function loadSubpackageByName(name, onLoaded, onFailed) {',
+    "    if (!wxApi || typeof wxApi.loadSubpackage !== 'function') {",
+    '      onFailed({ errMsg: \'wx.loadSubpackage unavailable in this host\' });',
+    '      return;',
+    '    }',
+    '    wxApi.loadSubpackage({',
+    '      name: name,',
+    '      success: function () { onLoaded(); },',
+    '      fail: function (error) { onFailed(error); }',
+    '    });',
+    '  }',
+    '  function onGameSubpackageLoaded(name) {',
+    "    console.log('[audit-wx-build] subpackage loaded: ' + name);",
+    '    runAirBoot(name);',
+    '    runProbe(name);',
+    ...(hasSubpackageFonts ? ['    probeSubpackageFont(name);'] : []),
+    '  }',
+    '  function loadGameSubpackages() {',
+    '    for (var i = 0; i < SUBPACKAGES.length; i += 1) {',
+    '      var name = SUBPACKAGES[i];',
+    '      loadGameSubpackage(name, (function (gameName) {',
+    '        return function () { onGameSubpackageLoaded(gameName); };',
+    '      })(name), (function (gameName) {',
+    '        return function (error) {',
+    "          console.error('[audit-wx-build] subpackage load failed: ' + gameName, error);",
+    '        };',
+    '      })(name));',
     '    }',
     '  }',
-    '  function resolveMountEngineApi() {',
-    '    var engine = ENGINE_MODULE;',
-    "    if (!engine || (typeof engine !== 'object' && typeof engine !== 'function')) return null;",
-    '    var createFn = null;',
-    '    var timingFn = null;',
-    '    try {',
-    '      var namespace = engine.mountPipeline;',
-    "      if (namespace && (typeof namespace === 'object' || typeof namespace === 'function') && typeof namespace.createWxMountPipeline === 'function') {",
-    '        createFn = namespace.createWxMountPipeline;',
-    "      } else if (typeof engine.createWxMountPipeline === 'function') {",
-    '        createFn = engine.createWxMountPipeline;',
-    '      }',
-    "      if (typeof engine.withMountTiming === 'function') timingFn = engine.withMountTiming;",
-    '    } catch (apiError) {',
-    '      return { error: engineErrorMessage(apiError) };',
+    '  function resolveAirEntry() {',
+    '    if (AIR_ENTRY) return AIR_ENTRY;',
+    "    if (!ENGINE_MODULE || typeof ENGINE_MODULE.createWxEntry !== 'function') return null;",
+    '    var subpackages = [];',
+    '    for (var i = 0; i < SUBPACKAGES.length; i += 1) {',
+    '      subpackages.push({ name: SUBPACKAGES[i], root: ROOTS[SUBPACKAGES[i]] });',
     '    }',
-    '    if (!createFn || !timingFn) return null;',
-    '    return { create: createFn, timing: timingFn, error: null };',
+    '    AIR_ENTRY = ENGINE_MODULE.createWxEntry({ wx: wxApi, subpackages: subpackages });',
+    "    if (AIR_ENTRY && typeof AIR_ENTRY.start === 'function') AIR_TOKEN = AIR_ENTRY.start();",
+    '    return AIR_ENTRY;',
     '  }',
-    '  function readMountPackage(name) {',
-    "    var path = ROOTS[name] + '/package.bin';",
-    "    if (!wxApi || typeof wxApi.getFileSystemManager !== 'function') {",
-    "      return { status: 'failed', code: 'WX_ENGINE_MOUNT_PROBE_BUNDLE_UNAVAILABLE', message: 'wx.getFileSystemManager is unavailable to read ' + path };",
-    '    }',
-    '    var fsm;',
+    '  function getScreenCanvasOnce() {',
+    '    if (SCREEN_CANVAS) return SCREEN_CANVAS;',
+    "    if (!wxApi || typeof wxApi.createCanvas !== 'function') return null;",
     '    try {',
-    '      fsm = wxApi.getFileSystemManager();',
-    '    } catch (fsmError) {',
-    "      return { status: 'failed', code: 'WX_ENGINE_MOUNT_PROBE_BUNDLE_UNAVAILABLE', message: 'wx.getFileSystemManager() threw: ' + engineErrorMessage(fsmError) };",
+    '      SCREEN_CANVAS = wxApi.createCanvas();',
+    '    } catch (canvasError) {',
+    '      SCREEN_CANVAS = null;',
     '    }',
-    "    if (!fsm || typeof fsm.readFileSync !== 'function') {",
-    "      return { status: 'failed', code: 'WX_ENGINE_MOUNT_PROBE_BUNDLE_UNAVAILABLE', message: 'file system manager does not expose readFileSync for ' + path };",
-    '    }',
-    '    var raw;',
-    '    try {',
-    '      raw = fsm.readFileSync(path);',
-    '    } catch (readError) {',
-    "      return { status: 'failed', code: 'WX_ENGINE_MOUNT_PROBE_BUNDLE_UNAVAILABLE', message: 'reading ' + path + ' failed: ' + engineErrorMessage(readError) };",
-    '    }',
-    '    var bytes;',
-    '    if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);',
-    "    else if (raw && typeof raw.byteLength === 'number') bytes = new Uint8Array(raw.buffer || raw, raw.byteOffset || 0, raw.byteLength);",
-    '    else bytes = raw;',
-    "    if (!bytes || !(bytes instanceof Uint8Array) || bytes.byteLength < 28) {",
-    "      return { status: 'failed', code: 'WX_ENGINE_MOUNT_PROBE_BUNDLE_INVALID', message: 'package.bin for ' + name + ' is not a valid AIR1 container (bytes=' + (bytes ? bytes.byteLength : 0) + ')' };",
-    '    }',
-    '    if (bytes[0] !== 0x41 || bytes[1] !== 0x49 || bytes[2] !== 0x52 || bytes[3] !== 0x31) {',
-    "      return { status: 'failed', code: 'WX_ENGINE_MOUNT_PROBE_BUNDLE_INVALID', message: 'package.bin for ' + name + ' has a non-AIR1 magic' };",
-    '    }',
-    '    var sectionCount = u16(bytes, 24);',
-    '    var templateCount = 0;',
-    '    for (var i = 0; i < sectionCount; i += 1) {',
-    '      var dir = 28 + i * 20;',
-    '      if (dir + 20 > bytes.byteLength) {',
-    "        return { status: 'failed', code: 'WX_ENGINE_MOUNT_PROBE_BUNDLE_INVALID', message: 'package.bin for ' + name + ' has a truncated section directory' };",
-    '      }',
-    '      if (u16(bytes, dir) === 3) templateCount = u32(bytes, dir + 8);',
-    '    }',
-    '    if (templateCount <= 0) {',
-    "      return { status: 'skipped', code: null, message: 'legacy package shape without SEC_TEMPLATES' };",
-    '    }',
-    "    return { status: 'ok', code: null, message: null, bytes: bytes, templateCount: templateCount };",
+    '    return SCREEN_CANVAS;',
     '  }',
-    '  function runMountProbe(name) {',
-    '    var pipeline = null;',
+    '  function runAirBoot(name) {',
     '    try {',
     '      if (!ENGINE_MODULE) return;',
-    '      var api = resolveMountEngineApi();',
-    '      if (api === null) return;',
-    '      if (api.error) {',
-    "        mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_API_UNAVAILABLE', 'reading engine mount API threw: ' + api.error);",
+    '      var entry = resolveAirEntry();',
+    "      if (!entry || typeof entry.bootGame !== 'function') {",
+    "        airFailLog(name, 'WX_ENGINE_AIR_ENTRY_MISSING', 'audit-engine subpackage does not expose createWxEntry (AIR1 entry)');",
     '        return;',
     '      }',
-    '      var pkg = readMountPackage(name);',
-    "      if (pkg.status === 'skipped') return;",
-    "      if (pkg.status !== 'ok') {",
-    '        mountProbeFail(name, pkg.code, pkg.message);',
-    '        return;',
-    '      }',
-    '      var kernelExports = ENGINE_BOOT_RESULT && ENGINE_BOOT_RESULT.layoutExports ? ENGINE_BOOT_RESULT.layoutExports : null;',
-    '      if (!kernelExports) {',
-    "        mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_KERNEL_UNAVAILABLE', 'boot prewarm did not expose layoutExports for the mount probe');",
-    '        return;',
-    '      }',
-    "      if (!wxApi || typeof wxApi.createCanvas !== 'function') {",
-    "        mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_CANVAS_UNAVAILABLE', 'wx.createCanvas is unavailable in this host');",
-    '        return;',
-    '      }',
-    '      var canvas;',
+    '      var bootOptions = {',
+    '        templatePath: TEMPLATE_PATHS[name] || null,',
+    '        fontPath: FONT_PATHS[name] || null,',
+    '        fontFamily: AIR_FONT_FAMILY,',
+    '        fontWasmPackagePath: AIR_FONT_WASM_PATH',
+    '      };',
+    '      var screenCanvas = getScreenCanvasOnce();',
+    '      if (screenCanvas) bootOptions.screenCanvas = screenCanvas;',
+    '      if (AIR_TOKEN) bootOptions.token = AIR_TOKEN;',
+    '      var pending = null;',
     '      try {',
-    '        canvas = wxApi.createCanvas();',
-    '      } catch (canvasError) {',
-    "        mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_CANVAS_UNAVAILABLE', 'wx.createCanvas() threw: ' + engineErrorMessage(canvasError));",
+    '        pending = entry.bootGame(name, bootOptions);',
+    '      } catch (bootError) {',
+    "        airFailLog(name, bootError && bootError.code ? bootError.code : 'WX_ENGINE_AIR_BOOT_FAILED', engineErrorMessage(bootError));",
     '        return;',
     '      }',
-    "      var entries = [{ template: 'air1T0', key: 'mount-probe-0', x: 0, y: 0 }];",
-    '      try {',
-    '        pipeline = api.create.call(ENGINE_MODULE, { gameId: name, canvas: canvas, bundle: pkg.bytes, kernelExports: kernelExports });',
-    '      } catch (createError) {',
-    "        mountProbeFail(name, createError && typeof createError.code === 'string' ? createError.code : 'WX_ENGINE_MOUNT_PROBE_PIPELINE_FAILED', 'mount pipeline create failed: ' + engineErrorMessage(createError));",
+    "      if (!pending || typeof pending.then !== 'function') {",
+    "        airFailLog(name, 'WX_ENGINE_AIR_BOOT_INVALID_RESULT', 'bootGame did not return a promise');",
     '        return;',
     '      }',
-    "      if (!pipeline || typeof pipeline !== 'object' || typeof pipeline.mount !== 'function' || !pipeline.renderer || typeof pipeline.renderer.renderFrame !== 'function') {",
-    "        if (pipeline && typeof pipeline.dispose === 'function') { try { pipeline.dispose(); } catch (disposeError) {} }",
-    "        mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_PIPELINE_INVALID', 'createWxMountPipeline returned an invalid pipeline (mount()/renderer.renderFrame missing)');",
-    '        return;',
-    '      }',
-    '      var capturedError = null;',
-    '      var outcome = null;',
-    '      var timingThrown = null;',
-    '      try {',
-    '        outcome = api.timing.call(ENGINE_MODULE, {',
-    '          gameId: name,',
-    '          renderer: pipeline.renderer,',
-    '          log: function () {},',
-    '          mount: function (timer) {',
-    '            try {',
-    '              var mounted = pipeline.mount(entries);',
-    "              if (mounted && mounted.stats && typeof mounted.stats.boxes === 'number' && isFinite(mounted.stats.boxes) && mounted.stats.boxes >= 0 && Math.floor(mounted.stats.boxes) === mounted.stats.boxes) {",
-    "                timer.setMetric('boxes', mounted.stats.boxes);",
-    '              }',
-    '              return pipeline;',
-    '            } catch (mountError) {',
-    '              capturedError = mountError;',
-    '              throw mountError;',
-    '            }',
-    '          }',
-    '        });',
-    '      } catch (timingError) {',
-    '        timingThrown = timingError;',
-    '      }',
-    '      if (timingThrown) {',
-    "        mountProbeFail(name, timingThrown && typeof timingThrown.code === 'string' ? timingThrown.code : 'WX_ENGINE_MOUNT_PROBE_TIMING_FAILED', 'withMountTiming threw: ' + engineErrorMessage(timingThrown));",
-    "      } else if (outcome && outcome.ok === true && outcome.status === 'ok' && outcome.record && typeof outcome.logLine === 'string') {",
-    '        var record = outcome.record;',
-    '        var logLine = outcome.logLine;',
-    "        var prefix = ENGINE_LOG_PREFIX + ' mount game=' + name + ' ';",
-    "        var frameOk = typeof record.frameMs === 'number' && isFinite(record.frameMs) && record.frameMs >= 0 && record.frameMsStatus === 'measured' && record.frameMsMeasured === true && record.renderer === 'wired';",
-    "        var syncOk = typeof record.syncMs === 'number' && isFinite(record.syncMs) && record.syncMs >= 0;",
-    "        if (record.ok === true && record.status === 'ok' && record.gameId === name && frameOk && syncOk && logLine.indexOf(prefix) === 0 && logLine.indexOf(' frameMs=') >= 0 && logLine.indexOf(' frameMs=null ') < 0 && logLine.indexOf(' frameMsStatus=measured ') >= 0) {",
-    "          if (typeof console !== 'undefined' && console && typeof console.log === 'function') {",
-    '            console.log(logLine);',
-    '          } else {',
-    "            mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_LOG_FAILED', 'console.log unavailable to emit the mount timing line');",
-    '          }',
-    '        } else {',
-    "          mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_INVALID_TIMING_RESULT', 'withMountTiming returned an inconsistent mount result (frameMs must be measured by renderer.renderFrame)');",
+    '      pending.then(function (controller) {',
+    '        AIR_BOOT_CONTROLLER = controller;',
+    '        var frame = null;',
+    '        try {',
+    "          frame = controller && typeof controller.renderFrame === 'function' ? controller.renderFrame(0) : null;",
+    '        } catch (frameError) {',
+    "          airFailLog(name, 'WX_ENGINE_AIR_FIRST_FRAME_FAILED', engineErrorMessage(frameError));",
+    '          return;',
     '        }',
-    "      } else if (outcome && outcome.ok === false && outcome.status === 'failed' && outcome.error && typeof outcome.error.code === 'string') {",
-    "        if (capturedError && typeof capturedError.code === 'string') {",
-    "          mountProbeFail(name, capturedError.code, 'mount pipeline failed: ' + engineErrorMessage(capturedError));",
-    '        } else {',
-    "          mountProbeFail(name, outcome.error.code, typeof outcome.error.message === 'string' ? outcome.error.message : 'withMountTiming failed');",
+    '        if (!frame || frame.rendered !== true) {',
+    "          airFailLog(name, 'WX_ENGINE_AIR_FIRST_FRAME_FAILED', 'AIR1 first frame did not render (' + engineErrorMessage(frame && frame.reason ? frame.reason : 'unknown') + ')');",
+    '          return;',
     '        }',
-    "      } else if (capturedError && typeof capturedError.code === 'string') {",
-    "        mountProbeFail(name, capturedError.code, 'mount pipeline failed: ' + engineErrorMessage(capturedError));",
-    '      } else {',
-    "        mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_INVALID_TIMING_RESULT', 'withMountTiming returned an unrecognized outcome');",
-    '      }',
+    "        var drawCalls = typeof frame.drawCalls === 'number' && isFinite(frame.drawCalls) ? frame.drawCalls : 0;",
+    "        var instances = typeof frame.instanceCount === 'number' && isFinite(frame.instanceCount) ? frame.instanceCount : 0;",
+    "        var glyphs = typeof frame.drawnGlyphs === 'number' && isFinite(frame.drawnGlyphs) ? frame.drawnGlyphs : 0;",
+    '        var disposed = false;',
+    '        try {',
+    "          if (controller && typeof controller.dispose === 'function') {",
+    '            var disposeResult = controller.dispose();',
+    '            disposed = !!(disposeResult && disposeResult.disposed);',
+    '          }',
+    '        } catch (disposeError) { disposed = false; }',
+    '        AIR_BOOT_CONTROLLER = null;',
+    "        console.log(ENGINE_LOG_PREFIX + ' air boot ok game=' + name + ' drawCalls=' + drawCalls + ' instanceCount=' + instances + ' drawnGlyphs=' + glyphs + ' disposed=' + (disposed ? 'true' : 'false') + ' stack=air1');",
+    '      }, function (bootError) {',
+    "        airFailLog(name, bootError && (bootError.code || bootError.errCode) ? (bootError.code || bootError.errCode) : 'WX_ENGINE_AIR_BOOT_FAILED', engineErrorMessage(bootError));",
+    '      });',
     '    } catch (probeError) {',
-    "      mountProbeFail(name, 'WX_ENGINE_MOUNT_PROBE_FAILED', engineErrorMessage(probeError));",
-    '    }',
-    "    if (pipeline && typeof pipeline.dispose === 'function') {",
-    "      try { pipeline.dispose(); } catch (disposeError) {}",
+    "      airFailLog(name, 'WX_ENGINE_AIR_BOOT_PROBE_FAILED', engineErrorMessage(probeError));",
     '    }',
     '  }',
-    '  function startEngineBoot() {',
-    '    var moduleLoadStartMs = engineNow();',
-    "    if (typeof require !== 'function') {",
-    "      console.log(ENGINE_LOG_PREFIX + ' boot prewarm skipped: require unavailable in this host');",
-    '      startSubpackages();',
-    '      return;',
-    '    }',
-    '    var engine;',
-    '    try {',
-    `      engine = require(${JSON.stringify(engineRequirePath)});`,
-    '    } catch (loadError) {',
-    "      engineFailLog('WX_ENGINE_BUNDLE_LOAD_FAILED', engineErrorMessage(loadError));",
-    '      return;',
-    '    }',
+    '  function runEnginePrewarm(moduleLoadStartMs) {',
+    '    var engine = readEngineGlobal();',
     "    if (!engine || (typeof engine !== 'object' && typeof engine !== 'function')) {",
-    "      engineFailLog('WX_ENGINE_BUNDLE_INVALID', ENGINE_BUNDLE_PATH + ' module exports is not an object');",
+    "      engineFailLog('WX_ENGINE_BUNDLE_INVALID', 'audit-engine subpackage did not attach the engine namespace at ' + ENGINE_GLOBAL_KEY);",
     '      return;',
     '    }',
-    "    var bootFn = typeof engine.bootWxAuditEngine === 'function' ? engine.bootWxAuditEngine : (typeof engine.bootAuditEngine === 'function' ? engine.bootAuditEngine : null);",
+    "    var bootFn = typeof engine.bootWxAuditEngine === 'function' ? engine.bootWxAuditEngine : null;",
     '    if (!bootFn) {',
-    "      engineFailLog('WX_ENGINE_BOOT_EXPORT_MISSING', ENGINE_BUNDLE_PATH + ' does not export bootWxAuditEngine or bootAuditEngine');",
+    "      engineFailLog('WX_ENGINE_BOOT_EXPORT_MISSING', 'audit-engine subpackage does not export bootWxAuditEngine');",
     '      return;',
     '    }',
     '    ENGINE_MODULE = engine;',
     '    var onBootOk = function (result) {',
     '      if (result && result.ok === true) {',
     '        ENGINE_BOOT_RESULT = result;',
-    '        startSubpackages();',
+    '        loadGameSubpackages();',
     '        return;',
     '      }',
     "      engineFailLog('WX_ENGINE_BOOT_INVALID_RESULT', 'boot prewarm resolved without ok=true');",
@@ -908,12 +1010,35 @@ export function launcherGameJs(plan) {
     '    }',
     '    onBootOk(result);',
     '  }',
+    '  function startEngineBoot() {',
+    '    var moduleLoadStartMs = engineNow();',
+    "    if (!wxApi || typeof wxApi.loadSubpackage !== 'function') {",
+    "      console.log(ENGINE_LOG_PREFIX + ' boot prewarm skipped: wx.loadSubpackage unavailable in this host');",
+    '      return;',
+    '    }',
+    '    loadSubpackageByName(ENGINE_SUBPACKAGE, function () {',
+    "      console.log('[audit-wx-build] subpackage loaded: ' + ENGINE_SUBPACKAGE);",
+    '      if (!WASM_SUBPACKAGE) {',
+    '        runEnginePrewarm(moduleLoadStartMs);',
+    '        return;',
+    '      }',
+    '      loadSubpackageByName(WASM_SUBPACKAGE, function () {',
+    "        console.log('[audit-wx-build] subpackage loaded: ' + WASM_SUBPACKAGE);",
+    '        runEnginePrewarm(moduleLoadStartMs);',
+    '      }, function (error) {',
+    "        engineFailLog('WX_ENGINE_WASM_SUBPACKAGE_LOAD_FAILED', engineErrorMessage(error));",
+    '      });',
+    '    }, function (error) {',
+    "      engineFailLog('WX_ENGINE_SUBPACKAGE_LOAD_FAILED', engineErrorMessage(error));",
+    '    });',
+    '  }',
     '  startEngineBoot();',
   ] : [];
-  // M482: subpackage font probe function is emitted only when a subpackage
-  // font asset is configured; it reads SUBPACKAGE_FONTS[name] and is invoked
-  // at the end of the matching loadSubpackage success callback (never on
-  // fail, never before the subpackage loaded). Log lines use the distinct
+
+  // Subpackage font probe: emitted only when a subpackage font asset is
+  // configured; it reads SUBPACKAGE_FONTS[name] and is invoked at the end of
+  // the matching loadSubpackage success callback (never on fail, never before
+  // the subpackage loaded). Log lines use the distinct
   // "probe subpackage loadFont ..." shape so the main-package
   // "probe loadFont family=<family>" line/regex stays untouched.
   const subpackageFontProbeLines = hasSubpackageFonts ? [
@@ -939,8 +1064,11 @@ export function launcherGameJs(plan) {
     '  // the in-launcher probe below prints [audit-wx-build] lines for L3',
     '  // simulator review only; none of its lines claim L3/L4 pass by themselves.',
     ...(hasEngineBundle ? [
-      '  // M437: engine bundle present -> require shared/audit-engine.js and run the',
-      '  // engine-level zero-template boot prewarm before loading any subpackage.',
+      '  // M1491 Phase E: engine bundle lives in the `audit-engine` subpackage (auto-',
+      '  // executed on wx.loadSubpackage, exports attached at ENGINE_GLOBAL_KEY) and',
+      '  // audit wasm lives in the `audit-wasm` subpackage; the launcher only loads',
+      '  // subpackages, runs the AIR1 zero-template boot prewarm, then boots each',
+      '  // game subpackage through engine.createWxEntry(...).bootGame(...).',
     ] : []),
     `  var SUBPACKAGES = ${JSON.stringify(names)};`,
     `  var ROOTS = ${JSON.stringify(roots)};`,
@@ -948,11 +1076,22 @@ export function launcherGameJs(plan) {
     `  var FONT_PATH = ${JSON.stringify(fontPath)};`,
     ...(hasSubpackageFonts ? [`  var SUBPACKAGE_FONTS = ${JSON.stringify(subpackageFonts)};`] : []),
     ...(hasEngineBundle ? [
-      `  var ENGINE_BUNDLE_PATH = ${JSON.stringify(engineRequirePath)};`,
+      `  var ENGINE_SUBPACKAGE = ${JSON.stringify(engineSubpackageName)};`,
+      `  var WASM_SUBPACKAGE = ${JSON.stringify(wasmSubpackageName)};`,
+      `  var ENGINE_DEST = ${JSON.stringify(engineDest)};`,
+      `  var ENGINE_GLOBAL_KEY = ${JSON.stringify(WX_BUILD_ENGINE_GLOBAL_KEY)};`,
       "  var ENGINE_LOG_PREFIX = '[audit-wx-engine]';",
       '  var ENGINE_FAILURE_LOGGED = false;',
       '  var ENGINE_MODULE = null;',
       '  var ENGINE_BOOT_RESULT = null;',
+      '  var AIR_ENTRY = null;',
+      '  var AIR_TOKEN = null;',
+      '  var AIR_BOOT_CONTROLLER = null;',
+      '  var SCREEN_CANVAS = null;',
+      `  var TEMPLATE_PATHS = ${JSON.stringify(templatePaths)};`,
+      `  var FONT_PATHS = ${JSON.stringify(fontPaths)};`,
+      `  var AIR_FONT_FAMILY = ${JSON.stringify(WX_BUILD_AIR_FONT_FAMILY)};`,
+      `  var AIR_FONT_WASM_PATH = ${JSON.stringify(WX_BUILD_AIR_FONT_WASM_PATH)};`,
     ] : []),
     "  var wxApi = (typeof wx !== 'undefined' && wx) ? wx : null;",
     '  function probeLog(msg) {',
@@ -1090,20 +1229,13 @@ export function launcherGameJs(plan) {
   ].join('\n');
 }
 
-// M444：带 engine bundle 的子包 game.js 工厂除保持 M425 的惰性 require 与
-// { gameId, engine } 形状外，还暴露带计时的 mount 入口：api.mount(mountFn, options)
-// 与 api.createGame(gameOptions).mount(mountFn, options) 通过共享引擎 bundle 导出的
-// M431 withMountTiming({ gameId, gen, clock, log, mount, compileTrace, renderer })
-// 包裹游戏同步 mount，把 "[audit-wx-engine] mount game=<id> ... syncMs=<n> frameMs=... ..."
-// 分段日志输出到 console（成功走 console.log、失败走 console.error）；M450 起
-// 可选 renderer 透传 withMountTiming：成功调用 renderFrame 时 frameMs 为注入 clock
-// 实测值、frameMsStatus=measured、renderer=wired；无 renderer 时 frameMs 仍为
-// null/not-measured/not-wired。gameId 固定为该分包 id；缺失/异常 timing API、
-// 非法 options、withMountTiming 抛错/返回非对象或 thenable、record 的 frameMs
-// 状态自相矛盾（伪造 measured/not-measured）一律 fail-closed 返回
-// { ok:false, status:'failed', ... } 并输出 "mount failed ..." 行，绝不伪造 ok 行、
-// 不调用 mount 回调。工厂顶层仍不 require、不创建 canvas/GL/rAF。无 engine bundle
-// 时 subpackageGameJs 输出与 M288/M425 完全一致。
+// Phase E（M1491）子包 game.js 工厂：无 engine bundle 时输出 M288/M425 桩
+// 工厂（逐字节不变）；带 engine bundle 时生成 AIR1 薄工厂：顶层零 require、
+// 零 canvas/GL/rAF/全局访问，工厂调用时从全局槽 __AUDIT_WX_AIR_ENGINE__（或
+// 注入的 options.engine）惰性解析共享引擎，经 engine.createWxEntry(...) 暴露
+// loadSubpackage / boot / createGame（三者 merge factory/game/call 选项并经
+// bootGame(gameId, options) 启动单一 VirtualDocument 上的 AIR1 运行时）；
+// 旧 mount/mountEntries/计时/渲染器门面已按蓝图 §6.5 删除，不做双轨保留。
 function subpackageGameJs(gameId, hasEngineBundle) {
   const header = [
     "'use strict';",
@@ -1120,590 +1252,345 @@ function subpackageGameJs(gameId, hasEngineBundle) {
       '',
     ].join('\n');
   }
-  return `${[...header, `// M425: the shared engine bundle lives in the main package; requiring it
-// lazily inside the factory shares one CommonJS engine module across subpackages.
-// M444: timed mount entry: when the engine bundle exports withMountTiming (M431),
-// the factory exposes mount(...)/createGame(...).mount(...) which wraps the game's
-// synchronous mount callback with the subpackage gameId and emits the
-// [audit-wx-engine] mount game=<id> ... syncMs/stage log line to console.
-// M450: optional renderer option is forwarded to withMountTiming; when it provides
-// renderFrame the record carries measured frameMs/frameMsStatus=measured/renderer=wired,
-// otherwise frameMs stays null/not-measured/not-wired. Missing/abnormal timing APIs,
-// forged or inconsistent frameMs records fail closed with ok:false and a "mount failed"
-// line, never a misleading ok line. Throwing accessors on the caller's options or on
-// the timing outcome also fail closed: the guard never throws a raw exception out of mount.
-// M459: mountEntries(entries, options) / createGame(...).mountEntries(entries, options)
-// creates the M454 pipeline through the shared bundle mountPipeline.createWxMountPipeline,
-// passes wx.createCanvas() (or injected canvas/host) and games/<id>/package.bin AIR1
-// bytes (or injected bundle), and wraps pipeline.renderer with M431 withMountTiming so
-// the timed renderFrame yields a measured frameMs from the injected clock. The success
-// outcome's result is the created pipeline (dispose()/getStats()). Missing
-// canvas/WebGL2/engine pipeline API/bundle/kernel/entries fail closed with a structured
-// error and a "mount failed" line; resources are disposed on mount failure.
+  return `${[...header, `// Phase E (M1491) AIR1 subpackage entry: the shared AIR1 engine lives in the
+// 'audit-engine' subpackage (auto-executed on wx.loadSubpackage; its namespace
+// is attached at the documented global slot ${WX_BUILD_ENGINE_GLOBAL_KEY}).
+// This thin factory never requires across subpackages and never touches wx/GL
+// at module top level: factory invocation / boot() resolves the engine lazily
+// and boots the shared AIR1 single-document stack through
+// engine.createWxEntry(...).bootGame(gameId, options) reading the baked
+// games/<id>/template.html + optional packaged font bytes.
 module.exports = function startAuditWxSubpackage(factoryOptions) {
-  var engine = require('../../shared/audit-engine.js');
   var GAME_ID = ${JSON.stringify(gameId)};
-  var PACKAGE_BIN_PATH = 'games/' + GAME_ID + '/package.bin';
-  var ENGINE_LOG_PREFIX = '[audit-wx-engine]';
-  var MOUNT_LOG_SUCCESS_PREFIX = ENGINE_LOG_PREFIX + ' mount game=';
-  var MOUNT_TIMING_SCHEMA_VERSION = 'audit-wx-engine-mount-timing/1';
-  var MOUNT_TIMING_EVIDENCE_LAYER = 'L1-static-host-shim';
-  var ALLOWED_OPTION_KEYS = ['gen', 'clock', 'log', 'compileTrace', 'renderer'];
-  var MOUNT_ENTRIES_ALLOWED_OPTION_KEYS = ['gen', 'clock', 'log', 'compileTrace', 'canvas', 'host', 'gl', 'bundle', 'kernelSession', 'kernelExports', 'viewport', 'capacity', 'clearColor', 'preserveDrawingBuffer', 'antialias', 'glyphCanvas', 'glyphAtlas', 'textProvider', 'layoutOptions', 'treeKey', 'ownsSession'];
-  var PIPELINE_FORWARD_KEYS = ['gl', 'viewport', 'capacity', 'clearColor', 'preserveDrawingBuffer', 'antialias', 'glyphCanvas', 'glyphAtlas', 'textProvider', 'layoutOptions', 'treeKey', 'ownsSession'];
-  var GAME_ID_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  var GAME_ROOT = 'games/' + GAME_ID;
+  var ENGINE_GLOBAL_KEY = ${JSON.stringify(WX_BUILD_ENGINE_GLOBAL_KEY)};
   function isPlainOptions(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
   }
-  function describeValue(value) {
-    if (value === null) return 'null';
-    if (value === undefined) return 'undefined';
-    if (typeof value === 'string') return 'string';
-    if (typeof value === 'number') return 'number';
-    if (typeof value === 'function') return 'function';
-    if (Array.isArray(value)) return 'array';
-    return typeof value;
-  }
   function errorMessage(error) {
-    return error && typeof error.message === 'string' ? error.message : String(error);
+    if (error && typeof error === 'object') {
+      if (typeof error.message === 'string' && error.message.length > 0) return error.message;
+      if (typeof error.errMsg === 'string' && error.errMsg.length > 0) return error.errMsg;
+    }
+    return String(error);
   }
-  function safeGameToken(value) {
-    return typeof value === 'string' && GAME_ID_TOKEN_RE.test(value) ? value : null;
+  function makeError(code, message) {
+    var err = new Error(message);
+    err.code = code;
+    return err;
   }
-  function defaultMountLog(line) {
-    var text = String(line);
-    if (typeof console === 'undefined' || !console) {
-      throw new Error('console unavailable');
-    }
-    if (text.indexOf(MOUNT_LOG_SUCCESS_PREFIX) === 0) {
-      if (typeof console.log !== 'function') throw new Error('console.log unavailable');
-      console.log(text);
-      return;
-    }
-    if (typeof console.error === 'function') {
-      console.error(text);
-      return;
-    }
-    if (typeof console.log === 'function') {
-      console.log(text);
-      return;
-    }
-    throw new Error('console.log/console.error unavailable');
-  }
-  function emitFailureLine(logOption, line) {
+  function readEngineGlobal() {
     try {
-      if (typeof logOption === 'function') {
-        logOption(line);
-        return true;
-      }
-      if (logOption === undefined) {
-        defaultMountLog(line);
-        return true;
-      }
-    } catch (error) {
-      return false;
-    }
-    return false;
-  }
-  function safeReadLog(value) {
+      if (typeof GameGlobal !== 'undefined' && GameGlobal && GameGlobal[ENGINE_GLOBAL_KEY]) return GameGlobal[ENGINE_GLOBAL_KEY];
+    } catch (e) {}
     try {
-      if (!isPlainOptions(value)) return undefined;
-      var logValue = value.log;
-      return typeof logValue === 'function' ? logValue : undefined;
-    } catch (error) {
-      return undefined;
-    }
+      if (typeof globalThis !== 'undefined' && globalThis && globalThis[ENGINE_GLOBAL_KEY]) return globalThis[ENGINE_GLOBAL_KEY];
+    } catch (e) {}
+    return null;
   }
-  function pickFailureLogger(baseOptions, overrides) {
-    var picked = safeReadLog(overrides);
-    if (picked !== undefined) return picked;
-    picked = safeReadLog(baseOptions);
-    if (picked !== undefined) return picked;
-    return undefined;
-  }
-  function failureOutcome(code, message, field, logOption) {
-    var token = safeGameToken(GAME_ID);
-    var text = String(message === undefined || message === null ? 'unknown error' : message);
-    var logLine = ENGINE_LOG_PREFIX + ' mount failed game=' + (token === null ? 'null' : token)
-      + ' code=' + code + ' stage=null message=' + JSON.stringify(text);
-    var logged = emitFailureLine(logOption, logLine);
-    return {
-      ok: false,
-      status: 'failed',
-      schemaVersion: MOUNT_TIMING_SCHEMA_VERSION,
-      evidenceLayer: MOUNT_TIMING_EVIDENCE_LAYER,
-      record: null,
-      result: undefined,
-      error: {
-        code: code,
-        message: text,
-        stage: null,
-        field: field === undefined ? null : field
-      },
-      logLine: logLine,
-      logged: logged
-    };
-  }
-  function mergeTimingOptions(baseOptions, overrides) {
-    var merged = {};
-    var sources = [baseOptions, overrides];
-    var labels = ['options', 'overrides'];
-    for (var i = 0; i < sources.length; i += 1) {
-      var source = sources[i];
-      if (source === undefined) continue;
-      if (!isPlainOptions(source)) {
-        return {
-          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
-          errorMessage: 'timing ' + labels[i] + ' must be a plain object, got ' + describeValue(source),
-          field: labels[i]
-        };
-      }
-      var keys;
-      try {
-        keys = Object.keys(source);
-      } catch (error) {
-        return {
-          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
-          errorMessage: 'failed to read timing ' + labels[i] + ' keys: ' + errorMessage(error),
-          field: labels[i]
-        };
-      }
-      for (var k = 0; k < keys.length; k += 1) {
-        var key = keys[k];
-        if (ALLOWED_OPTION_KEYS.indexOf(key) < 0) {
-          return {
-            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
-            errorMessage: 'unknown or non-overridable timing option "' + key + '" (allowed: ' + ALLOWED_OPTION_KEYS.join(', ') + '); gameId is fixed by the subpackage entry',
-            field: key
-          };
-        }
-        try {
-          merged[key] = source[key];
-        } catch (error) {
-          return {
-            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
-            errorMessage: 'failed to read timing option "' + key + '": ' + errorMessage(error),
-            field: key
-          };
-        }
-      }
-    }
-    return { errorCode: null, errorMessage: null, field: null, options: merged };
-  }
-  function frameRecordConsistent(record, logLine) {
-    var frameMs = record.frameMs;
-    if (frameMs === null) {
-      return record.frameMsStatus === 'not-measured'
-        && record.frameMsMeasured === false
-        && record.renderer === 'not-wired'
-        && logLine.indexOf(' frameMs=null frameMsStatus=not-measured ') >= 0;
-    }
-    if (typeof frameMs !== 'number' || !isFinite(frameMs) || frameMs < 0) return false;
-    return record.frameMsStatus === 'measured'
-      && record.frameMsMeasured === true
-      && record.renderer === 'wired'
-      && logLine.indexOf(' frameMs=') >= 0
-      && logLine.indexOf(' frameMs=null ') < 0
-      && logLine.indexOf(' frameMsStatus=measured ') >= 0;
-  }
-  function resolveTimingFunction(engineValue) {
-    if (engineValue === null || engineValue === undefined) return { fn: null, error: null };
-    if (typeof engineValue !== 'object' && typeof engineValue !== 'function') return { fn: null, error: null };
-    try {
-      var fn = engineValue.withMountTiming;
-      return { fn: typeof fn === 'function' ? fn : null, error: null };
-    } catch (error) {
-      return { fn: null, error: errorMessage(error) };
-    }
-  }
-  function runTimedMount(baseOptions, mountFn, overrides) {
-    var fallbackLog;
-    try {
-      fallbackLog = pickFailureLogger(baseOptions, overrides);
-    } catch (error) {
-      fallbackLog = undefined;
-    }
-    try {
-      var mergedResult = mergeTimingOptions(baseOptions, overrides);
-      if (mergedResult.errorCode !== null) {
-        return failureOutcome(mergedResult.errorCode, mergedResult.errorMessage, mergedResult.field, fallbackLog);
-      }
-      var merged = mergedResult.options;
-      var logOption = merged.log;
-      var resolution = resolveTimingFunction(engine);
-      if (resolution.error !== null) {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_UNAVAILABLE', 'reading engine.withMountTiming threw: ' + resolution.error, 'engine', logOption);
-      }
-      if (resolution.fn === null) {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_UNAVAILABLE', 'engine bundle does not export a callable withMountTiming (M431); timed mount entry fails closed', 'engine', logOption);
-      }
-      var timingOptions = { gameId: GAME_ID, mount: mountFn };
-      if (Object.prototype.hasOwnProperty.call(merged, 'gen')) timingOptions.gen = merged.gen;
-      if (Object.prototype.hasOwnProperty.call(merged, 'clock')) timingOptions.clock = merged.clock;
-      if (Object.prototype.hasOwnProperty.call(merged, 'compileTrace')) timingOptions.compileTrace = merged.compileTrace;
-      if (Object.prototype.hasOwnProperty.call(merged, 'renderer')) timingOptions.renderer = merged.renderer;
-      timingOptions.log = typeof logOption === 'function' ? logOption : (logOption === undefined ? defaultMountLog : logOption);
-      var outcome;
-      try {
-        outcome = resolution.fn.call(engine, timingOptions);
-      } catch (error) {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_FAILED', 'withMountTiming threw: ' + errorMessage(error), 'mount', logOption);
-      }
-      if (outcome !== null && (typeof outcome === 'object' || typeof outcome === 'function')) {
-        var thenValue = outcome.then;
-        if (typeof thenValue === 'function') {
-          try {
-            thenValue.call(outcome, function () {}, function () {});
-          } catch (error) { /* ignore */ }
-          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a thenable; wx mount timing is synchronous', 'mount', logOption);
-        }
-      }
-      if (outcome === null || typeof outcome !== 'object') {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a non-object outcome', 'mount', logOption);
-      }
-      var outcomeOk = outcome.ok;
-      var outcomeStatus = outcome.status;
-      var outcomeLogLine = outcome.logLine;
-      if (outcomeOk === true) {
-        var record = outcome.record;
-        if (record === null || typeof record !== 'object' || Array.isArray(record) || typeof outcomeLogLine !== 'string') {
-          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a success outcome without a record/logLine', 'mount', logOption);
-        }
-        if (outcomeStatus !== 'ok' || record.ok !== true || record.status !== 'ok' || record.gameId !== GAME_ID
-          || !frameRecordConsistent(record, outcomeLogLine)
-          || typeof record.syncMs !== 'number' || !isFinite(record.syncMs) || record.syncMs < 0
-          || outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX + GAME_ID + ' ') !== 0) {
-          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an inconsistent success outcome', 'mount', logOption);
-        }
-        return outcome;
-      }
-      if (outcomeOk === false && outcomeStatus === 'failed') {
-        var outcomeError = outcome.error;
-        if (outcomeError && typeof outcomeError === 'object' && !Array.isArray(outcomeError)
-          && typeof outcomeError.code === 'string'
-          && typeof outcomeLogLine === 'string' && outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX) !== 0) {
-          return outcome;
-        }
-      }
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an unrecognized outcome', 'mount', logOption);
-    } catch (error) {
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'reading timing options or outcome threw: ' + errorMessage(error), 'mount', fallbackLog);
-    }
-  }
-  function hasOwn(target, key) {
-    return Object.prototype.hasOwnProperty.call(target, key);
-  }
-  function safeDisposePipeline(pipeline) {
-    if (pipeline && typeof pipeline.dispose === 'function') {
-      try {
-        pipeline.dispose();
-      } catch (error) {
-        /* dispose failures must not mask the structured failure outcome */
-      }
-    }
-  }
-  function mergeMountEntriesOptions(baseOptions, overrides) {
-    var merged = {};
-    var sources = [baseOptions, overrides];
-    var labels = ['options', 'overrides'];
-    for (var i = 0; i < sources.length; i += 1) {
-      var source = sources[i];
-      if (source === undefined) continue;
-      if (!isPlainOptions(source)) {
-        return {
-          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
-          errorMessage: 'mountEntries ' + labels[i] + ' must be a plain object, got ' + describeValue(source),
-          field: labels[i]
-        };
-      }
-      var keys;
-      try {
-        keys = Object.keys(source);
-      } catch (error) {
-        return {
-          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
-          errorMessage: 'failed to read mountEntries ' + labels[i] + ' keys: ' + errorMessage(error),
-          field: labels[i]
-        };
-      }
-      for (var k = 0; k < keys.length; k += 1) {
-        var key = keys[k];
-        if (MOUNT_ENTRIES_ALLOWED_OPTION_KEYS.indexOf(key) < 0) {
-          return {
-            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
-            errorMessage: 'unknown or non-overridable mountEntries option "' + key + '" (allowed: ' + MOUNT_ENTRIES_ALLOWED_OPTION_KEYS.join(', ') + '); gameId is fixed by the subpackage entry',
-            field: key
-          };
-        }
-        try {
-          merged[key] = source[key];
-        } catch (error) {
-          return {
-            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
-            errorMessage: 'failed to read mountEntries option "' + key + '": ' + errorMessage(error),
-            field: key
-          };
-        }
-      }
-    }
-    return { errorCode: null, errorMessage: null, field: null, options: merged };
-  }
-  function resolvePipelineApi(engineValue) {
-    if (engineValue === null || engineValue === undefined) return { create: null, timing: null, error: null };
-    if (typeof engineValue !== 'object' && typeof engineValue !== 'function') return { create: null, timing: null, error: null };
-    try {
-      var timing = engineValue.withMountTiming;
-      var create = null;
-      var namespace = engineValue.mountPipeline;
-      if (namespace && (typeof namespace === 'object' || typeof namespace === 'function') && typeof namespace.createWxMountPipeline === 'function') {
-        create = namespace.createWxMountPipeline;
-      } else if (typeof engineValue.createWxMountPipeline === 'function') {
-        create = engineValue.createWxMountPipeline;
-      }
-      return {
-        create: typeof create === 'function' ? create : null,
-        timing: typeof timing === 'function' ? timing : null,
-        error: null
-      };
-    } catch (error) {
-      return { create: null, timing: null, error: errorMessage(error) };
-    }
-  }
-  function getWxHost() {
+  function readWxHost(source) {
+    if (isPlainOptions(source) && source.wx && typeof source.wx === 'object') return source.wx;
     if (typeof wx !== 'undefined' && wx) return wx;
     return null;
   }
-  function createCanvasFromWx() {
-    var host = getWxHost();
-    if (!host || typeof host.createCanvas !== 'function') {
-      return { ok: false, message: 'wx.createCanvas is unavailable in this host' };
-    }
-    try {
-      return { ok: true, canvas: host.createCanvas() };
-    } catch (error) {
-      return { ok: false, message: 'wx.createCanvas() threw: ' + errorMessage(error) };
-    }
+  var baseOptions = isPlainOptions(factoryOptions) ? factoryOptions : {};
+  function resolveEngine() {
+    if (baseOptions.engine) return baseOptions.engine;
+    return readEngineGlobal();
   }
-  function readPackageBinForMount() {
-    var host = getWxHost();
-    if (!host || typeof host.getFileSystemManager !== 'function') {
-      return { ok: false, message: 'wx.getFileSystemManager is unavailable to read ' + PACKAGE_BIN_PATH };
+  function createEntry(entryOptions) {
+    var engine = resolveEngine();
+    if (!engine || typeof engine.createWxEntry !== 'function') {
+      throw makeError('WX_WX_SUBPACKAGE_AIR_ENGINE_UNAVAILABLE', 'audit-engine subpackage is not loaded (global ' + ENGINE_GLOBAL_KEY + ' / createWxEntry unavailable)');
     }
-    var fsm;
-    try {
-      fsm = host.getFileSystemManager();
-    } catch (error) {
-      return { ok: false, message: 'wx.getFileSystemManager() threw: ' + errorMessage(error) };
+    var opts = isPlainOptions(entryOptions) ? entryOptions : {};
+    var wxHost = readWxHost(opts) || readWxHost(baseOptions);
+    var entryOpts = { wx: wxHost, subpackages: [{ name: GAME_ID, root: GAME_ROOT }] };
+    var keys = Object.keys(opts);
+    for (var i = 0; i < keys.length; i += 1) {
+      if (keys[i] !== 'wx') entryOpts[keys[i]] = opts[keys[i]];
     }
-    if (!fsm || typeof fsm.readFileSync !== 'function') {
-      return { ok: false, message: 'file system manager does not expose readFileSync for ' + PACKAGE_BIN_PATH };
-    }
-    try {
-      var raw = fsm.readFileSync(PACKAGE_BIN_PATH);
-      if (raw === null || raw === undefined) {
-        return { ok: false, message: 'readFileSync(' + PACKAGE_BIN_PATH + ') returned ' + String(raw) };
-      }
-      if (ArrayBuffer.isView(raw)) return { ok: true, value: raw };
-      if (Object.prototype.toString.call(raw) === '[object ArrayBuffer]') return { ok: true, value: new Uint8Array(raw) };
-      return { ok: false, message: 'readFileSync(' + PACKAGE_BIN_PATH + ') returned an unsupported byte source (' + describeValue(raw) + ')' };
-    } catch (error) {
-      return { ok: false, message: 'reading ' + PACKAGE_BIN_PATH + ' failed: ' + errorMessage(error) };
-    }
+    return { engine: engine, entry: engine.createWxEntry(entryOpts) };
   }
-  function runMountEntries(baseOptions, entries, overrides) {
-    var fallbackLog;
-    try {
-      fallbackLog = pickFailureLogger(baseOptions, overrides);
-    } catch (error) {
-      fallbackLog = undefined;
+  function mergeBootOptions(layers) {
+    var merged = {};
+    var sources = layers || [];
+    for (var i = 0; i < sources.length; i += 1) {
+      var source = sources[i];
+      if (source === undefined || source === null) continue;
+      if (!isPlainOptions(source)) {
+        return { error: makeError('WX_WX_SUBPACKAGE_BOOT_INVALID_OPTIONS', 'wx subpackage boot options must be a plain object') };
+      }
+      var keys = Object.keys(source);
+      for (var k = 0; k < keys.length; k += 1) merged[keys[k]] = source[keys[k]];
     }
-    var pipelineRef = null;
-    try {
-      var mergedResult = mergeMountEntriesOptions(baseOptions, overrides);
-      if (mergedResult.errorCode !== null) {
-        return failureOutcome(mergedResult.errorCode, mergedResult.errorMessage, mergedResult.field, fallbackLog);
-      }
-      var merged = mergedResult.options;
-      var logOption = merged.log;
-      if (hasOwn(merged, 'log') && typeof logOption !== 'function') {
-        return failureOutcome('WX_MOUNT_TIMING_INVALID_LOG', 'withMountTiming: options.log must be a function, got ' + describeValue(logOption), 'log', fallbackLog);
-      }
-      var customLog = typeof logOption === 'function' ? logOption : null;
-      var entryLogArg = customLog === null ? undefined : customLog;
-      if (!Array.isArray(entries)) {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_INVALID_ENTRIES', 'mountEntries: entries must be an array, got ' + describeValue(entries), 'entries', entryLogArg);
-      }
-      var api = resolvePipelineApi(engine);
-      if (api.error !== null) {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_PIPELINE_UNAVAILABLE', 'reading engine mount pipeline API threw: ' + api.error, 'engine', entryLogArg);
-      }
-      if (api.create === null || api.timing === null) {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_PIPELINE_UNAVAILABLE', 'engine bundle must export mountPipeline.createWxMountPipeline and withMountTiming (M454/M431); mountEntries fails closed', 'engine', entryLogArg);
-      }
-      var pipelineOptions = { gameId: GAME_ID };
-      if (hasOwn(merged, 'canvas')) {
-        pipelineOptions.canvas = merged.canvas;
-      } else if (hasOwn(merged, 'host')) {
-        pipelineOptions.host = merged.host;
-      } else {
-        var canvasResult = createCanvasFromWx();
-        if (!canvasResult.ok) {
-          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_CANVAS_UNAVAILABLE', 'mountEntries: ' + canvasResult.message + ' (inject options.canvas or options.host for tests)', 'canvas', entryLogArg);
-        }
-        pipelineOptions.canvas = canvasResult.canvas;
-      }
-      if (hasOwn(merged, 'bundle')) {
-        pipelineOptions.bundle = merged.bundle;
-      } else {
-        var bundleRead = readPackageBinForMount();
-        if (!bundleRead.ok) {
-          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_BUNDLE_UNAVAILABLE', 'mountEntries: ' + bundleRead.message + '; pass options.bundle to supply template data', 'bundle', entryLogArg);
-        }
-        pipelineOptions.bundle = bundleRead.value;
-      }
-      if (hasOwn(merged, 'kernelSession')) pipelineOptions.kernelSession = merged.kernelSession;
-      if (hasOwn(merged, 'kernelExports')) pipelineOptions.kernelExports = merged.kernelExports;
-      if (!hasOwn(pipelineOptions, 'kernelSession') && !hasOwn(pipelineOptions, 'kernelExports')) {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_KERNEL_UNAVAILABLE', 'mountEntries: options.kernelSession or options.kernelExports is required; the subpackage factory never fabricates a kernel session', 'kernelSession', entryLogArg);
-      }
-      for (var fi = 0; fi < PIPELINE_FORWARD_KEYS.length; fi += 1) {
-        var fk = PIPELINE_FORWARD_KEYS[fi];
-        if (hasOwn(merged, fk)) pipelineOptions[fk] = merged[fk];
-      }
-      if (hasOwn(merged, 'clock')) pipelineOptions.clock = merged.clock;
-      if (customLog !== null) pipelineOptions.log = customLog;
-      var pipeline;
-      try {
-        pipeline = api.create.call(engine, pipelineOptions);
-      } catch (error) {
-        return failureOutcome(
-          error && typeof error.code === 'string' ? error.code : 'WX_WX_SUBPACKAGE_MOUNT_PIPELINE_CREATE_FAILED',
-          errorMessage(error),
-          error && error.field !== undefined ? error.field : 'pipeline',
-          entryLogArg
-        );
-      }
-      if (pipeline === null || typeof pipeline !== 'object' || typeof pipeline.mount !== 'function' || !pipeline.renderer || typeof pipeline.renderer.renderFrame !== 'function') {
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_PIPELINE_INVALID', 'createWxMountPipeline returned an invalid pipeline (mount()/renderer.renderFrame missing)', 'pipeline', entryLogArg);
-      }
-      pipelineRef = pipeline;
-      var capturedError = null;
-      var timingOptions = {
-        gameId: GAME_ID,
-        renderer: pipeline.renderer,
-        log: function () {},
-        mount: function (timer) {
-          try {
-            var mounted = pipeline.mount(entries);
-            if (mounted && mounted.stats && typeof mounted.stats.boxes === 'number' && isFinite(mounted.stats.boxes) && mounted.stats.boxes >= 0 && Math.floor(mounted.stats.boxes) === mounted.stats.boxes) {
-              timer.setMetric('boxes', mounted.stats.boxes);
-            }
-            return pipeline;
-          } catch (error) {
-            capturedError = error;
-            throw error;
-          }
-        }
-      };
-      if (hasOwn(merged, 'gen')) timingOptions.gen = merged.gen;
-      if (hasOwn(merged, 'clock')) timingOptions.clock = merged.clock;
-      if (hasOwn(merged, 'compileTrace')) timingOptions.compileTrace = merged.compileTrace;
-      var outcome;
-      try {
-        outcome = api.timing.call(engine, timingOptions);
-      } catch (error) {
-        safeDisposePipeline(pipelineRef);
-        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_FAILED', 'withMountTiming threw: ' + errorMessage(error), 'mount', entryLogArg);
-      }
-      if (outcome !== null && (typeof outcome === 'object' || typeof outcome === 'function')) {
-        var thenValue = outcome.then;
-        if (typeof thenValue === 'function') {
-          try {
-            thenValue.call(outcome, function () {}, function () {});
-          } catch (error) {
-            /* ignore */
-          }
-          safeDisposePipeline(pipelineRef);
-          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a thenable; mountEntries is synchronous', 'mount', entryLogArg);
-        }
-      }
-      if (outcome !== null && typeof outcome === 'object' && outcome.ok === true) {
-        var record = outcome.record;
-        var outcomeLogLine = outcome.logLine;
-        if (record === null || typeof record !== 'object' || Array.isArray(record) || typeof outcomeLogLine !== 'string'
-          || outcome.status !== 'ok' || record.ok !== true || record.status !== 'ok' || record.gameId !== GAME_ID
-          || !frameRecordConsistent(record, outcomeLogLine)
-          || typeof record.syncMs !== 'number' || !isFinite(record.syncMs) || record.syncMs < 0
-          || record.frameMsStatus !== 'measured' || record.frameMsMeasured !== true || record.renderer !== 'wired'
-          || typeof record.frameMs !== 'number' || !isFinite(record.frameMs) || record.frameMs < 0
-          || outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX + GAME_ID + ' ') !== 0) {
-          safeDisposePipeline(pipelineRef);
-          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an inconsistent mountEntries success outcome', 'mount', entryLogArg);
-        }
-        var emitOk = true;
-        var emitError = null;
-        try {
-          if (customLog !== null) customLog(outcomeLogLine);
-          else defaultMountLog(outcomeLogLine);
-        } catch (error) {
-          emitOk = false;
-          emitError = error;
-        }
-        if (!emitOk) {
-          safeDisposePipeline(pipelineRef);
-          return failureOutcome('WX_MOUNT_TIMING_LOG_FAILED', 'logger threw while emitting mount log line: ' + errorMessage(emitError), 'log', entryLogArg);
-        }
-        return outcome;
-      }
-      if (outcome && outcome.ok === false && outcome.status === 'failed' && outcome.error && typeof outcome.error === 'object' && typeof outcome.error.code === 'string' && typeof outcome.logLine === 'string' && outcome.logLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX) !== 0) {
-        safeDisposePipeline(pipelineRef);
-        if (capturedError !== null && typeof capturedError === 'object' && typeof capturedError.code === 'string') {
-          return failureOutcome(capturedError.code, 'mountEntries pipeline mount failed: ' + errorMessage(capturedError), capturedError.field === undefined ? null : capturedError.field, entryLogArg);
-        }
-        return failureOutcome(outcome.error.code, typeof outcome.error.message === 'string' ? outcome.error.message : 'withMountTiming failed', outcome.error.field === undefined ? null : outcome.error.field, entryLogArg);
-      }
-      safeDisposePipeline(pipelineRef);
-      if (capturedError !== null && typeof capturedError === 'object' && typeof capturedError.code === 'string') {
-        return failureOutcome(capturedError.code, 'mountEntries pipeline mount failed: ' + errorMessage(capturedError), capturedError.field === undefined ? null : capturedError.field, entryLogArg);
-      }
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an unrecognized mountEntries outcome', 'mount', entryLogArg);
-    } catch (error) {
-      safeDisposePipeline(pipelineRef);
-      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_FAILED', 'reading mountEntries options or outcome threw: ' + errorMessage(error), 'mountEntries', fallbackLog);
+    return { options: merged };
+  }
+  function bootWithLayers(layers) {
+    var mergedResult = mergeBootOptions(layers);
+    if (mergedResult.error) return Promise.reject(mergedResult.error);
+    var merged = mergedResult.options;
+    var wxHost = readWxHost(merged);
+    if (!wxHost) {
+      return Promise.reject(makeError('WX_WX_SUBPACKAGE_WX_UNAVAILABLE', 'wx host object is required to boot subpackage ' + GAME_ID));
     }
+    var resolved;
+    try {
+      resolved = createEntry({ wx: wxHost });
+    } catch (createError) {
+      return Promise.reject(createError);
+    }
+    var entry = resolved.entry;
+    merged.wx = wxHost;
+    return entry.loadSubpackage(GAME_ID).then(function () {
+      return entry.bootGame(GAME_ID, merged);
+    });
   }
   return {
     gameId: GAME_ID,
-    engine: engine,
-    mount: function (mountFn, overrides) {
-      return runTimedMount(factoryOptions, mountFn, overrides);
+    root: GAME_ROOT,
+    engine: resolveEngine(),
+    createEntry: createEntry,
+    loadSubpackage: function (overrides) {
+      var resolved;
+      try {
+        resolved = createEntry(isPlainOptions(overrides) ? overrides : {});
+      } catch (createError) {
+        return Promise.reject(createError);
+      }
+      return resolved.entry.loadSubpackage(GAME_ID);
+    },
+    boot: function (bootOptions) {
+      return bootWithLayers([baseOptions, bootOptions]);
     },
     createGame: function (gameOptions) {
       return {
         gameId: GAME_ID,
-        engine: engine,
-        mount: function (mountFn, overrides) {
-          return runTimedMount(gameOptions, mountFn, overrides);
+        root: GAME_ROOT,
+        engine: resolveEngine(),
+        createEntry: function (entryOptions) {
+          var merged = mergeBootOptions([baseOptions, gameOptions, entryOptions]);
+          if (merged.error) throw merged.error;
+          return createEntry(merged.options);
         },
-        mountEntries: function (entries, overrides) {
-          return runMountEntries(gameOptions, entries, overrides);
+        boot: function (bootOptions) {
+          return bootWithLayers([baseOptions, gameOptions, bootOptions]);
         }
       };
-    },
-    mountEntries: function (entries, overrides) {
-      return runMountEntries(factoryOptions, entries, overrides);
     }
   };
 };
 `].join('\n')}\n`;
 }
-
 const AUDIT_ROOT_ABS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const DEFAULT_ENGINE_ENTRY_ABS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'engine-entry.mjs');
 
 // M425：--wasm 可重复（G1）。rawSources 为空时 rawDests 走 M288 的 declared-only
 // 预置语义（包内文件必须已存在，构建后在 clean 前校验）；有源时 --wasm-out
 // 与 --wasm 按出现顺序位置配对，数量不一致直接 usage/plan 拒绝。
+function resolveAuditWasmOverride(options, logicalName) {
+  if (Object.prototype.hasOwnProperty.call(options, 'auditWasmOverrides')
+    && options.auditWasmOverrides !== undefined && options.auditWasmOverrides !== null) {
+    const overrides = options.auditWasmOverrides;
+    if (typeof overrides !== 'object' || Array.isArray(overrides)) {
+      throw new WxBuildError('options.auditWasmOverrides must be an object { layout?, font? }', 'WX_BUILD_INVALID_AUDIT_WASM');
+    }
+    const value = overrides[logicalName];
+    if (value !== undefined) {
+      if (typeof value !== 'string' || !value.trim()) {
+        throw new WxBuildError(`options.auditWasmOverrides.${logicalName} must be a non-empty host path`, 'WX_BUILD_INVALID_AUDIT_WASM');
+      }
+      return value;
+    }
+  }
+  if (logicalName === 'layout' && Object.prototype.hasOwnProperty.call(options, 'layoutWasmPath')
+    && options.layoutWasmPath !== undefined && options.layoutWasmPath !== null) {
+    if (typeof options.layoutWasmPath !== 'string' || !options.layoutWasmPath.trim()) {
+      throw new WxBuildError('options.layoutWasmPath must be a non-empty host path', 'WX_BUILD_INVALID_AUDIT_WASM');
+    }
+    return options.layoutWasmPath;
+  }
+  if (logicalName === 'font' && Object.prototype.hasOwnProperty.call(options, 'fontWasmPath')
+    && options.fontWasmPath !== undefined && options.fontWasmPath !== null) {
+    if (typeof options.fontWasmPath !== 'string' || !options.fontWasmPath.trim()) {
+      throw new WxBuildError('options.fontWasmPath must be a non-empty host path', 'WX_BUILD_INVALID_AUDIT_WASM');
+    }
+    return options.fontWasmPath;
+  }
+  return null;
+}
+
+function hasEngineBundleIntent(options) {
+  return (options.engineEntry !== undefined && options.engineEntry !== null)
+    || (options.engineBundle !== undefined && options.engineBundle !== null && options.engineBundle !== false);
+}
+
+function hasAuditWasmOverride(options) {
+  if (options.auditWasmOverrides && typeof options.auditWasmOverrides === 'object' && !Array.isArray(options.auditWasmOverrides)) {
+    if (options.auditWasmOverrides.layout !== undefined || options.auditWasmOverrides.font !== undefined) return true;
+  }
+  return (options.layoutWasmPath !== undefined && options.layoutWasmPath !== null)
+    || (options.fontWasmPath !== undefined && options.fontWasmPath !== null);
+}
+
+// M1460/M1491 staging policy: auto-stage both dist wasm at the canonical
+// audit-wasm subpackage paths for engine-bundle builds (engine-entry AIR1
+// prewarm + wx-entry bootGame load them after audit-wasm subpackage load), for
+// explicit stageAuditWasm:true callers, and whenever audit wasm overrides
+// are supplied. Probe-only builds (no engine bundle, no explicit wasm
+// request) keep the historical wasm-free default so existing probe/font
+// fixtures and launcher "probe wasm skipped" behavior stay byte-stable.
+// Explicit opt-outs: stageAuditWasm === false (or legacy 'never').
+export function auditWasmStagingForBuild(options = {}) {
+  if (options.stageAuditWasm === false || options.stageAuditWasm === 'never') return false;
+  if (options.stageAuditWasm === true) return true;
+  if (hasEngineBundleIntent(options)) return true;
+  if (hasAuditWasmOverride(options)) return true;
+  return false;
+}
+
+function resolveAuditWasmAssets(options, cwdAbs, existingAssets) {
+  if (!auditWasmStagingForBuild(options)) return [];
+  const haveLayout = existingAssets.some((a) => a.dest === AUDIT_WASM_PACKAGE_PATHS.layout);
+  const haveFont = existingAssets.some((a) => a.dest === AUDIT_WASM_PACKAGE_PATHS.font);
+  const staged = [];
+  for (const logicalName of ['layout', 'font']) {
+    if (logicalName === 'layout' && haveLayout) continue;
+    if (logicalName === 'font' && haveFont) continue;
+    const spec = AUDIT_DIST_WASM[logicalName];
+    const override = resolveAuditWasmOverride(options, logicalName);
+    const hostPath = override !== null ? path.resolve(cwdAbs, override) : auditDistWasmPath(logicalName);
+    let bytes;
+    try {
+      const stat = fs.statSync(hostPath);
+      if (!stat.isFile()) throw new WxBuildError(`audit wasm '${logicalName}' source is not a file: ${hostPath}`, 'WX_BUILD_ASSET_NOT_FOUND');
+      bytes = fs.readFileSync(hostPath);
+    } catch (e) {
+      if (e instanceof WxBuildError) throw e;
+      throw new WxBuildError(`audit wasm '${logicalName}' source not found: ${hostPath} (${e && e.message ? e.message : String(e)}); pass options.auditWasmOverrides.${logicalName} / options.stageAuditWasm=false to override`, 'WX_BUILD_ASSET_NOT_FOUND');
+    }
+    staged.push({
+      sourcePath: hostPath,
+      dest: spec.packagePath,
+      bytes,
+      logicalName,
+      auditWasm: true,
+    });
+  }
+  return staged;
+}
+
+const FONT_ASSET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*\.(faf1|fontasset)$/i;
+const FONT_ASSET_DIR_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function validateFontAssetFileName(fileName) {
+  const label = 'options.fontAssets[].fileName';
+  if (typeof fileName !== 'string' || !fileName.trim()) {
+    throw new WxBuildError(`${label} must be a non-empty string`, 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  if (fileName.includes('/') || fileName.includes('\\') || fileName.includes('\0')) {
+    throw new WxBuildError(`${label} "${fileName}" must be a bare file name (no directories)`, 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  const clean = assertSafePackageSegments(fileName, label, 'WX_BUILD_INVALID_FONT_ASSET');
+  if (!FONT_ASSET_NAME_RE.test(clean)) {
+    throw new WxBuildError(`${label} "${fileName}" must match [A-Za-z0-9][A-Za-z0-9._-]*.(faf1|fontasset) (FontAsset blob)`, 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  return clean;
+}
+
+function validateFontAssetRelDir(relDir) {
+  if (relDir === undefined || relDir === null || relDir === '') return '';
+  const label = 'options.fontAssets[].relDir';
+  if (typeof relDir !== 'string') {
+    throw new WxBuildError(`${label} must be a string`, 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  const clean = assertSafePackageSegments(relDir, label, 'WX_BUILD_INVALID_FONT_ASSET');
+  for (const seg of clean.split('/')) {
+    if (!FONT_ASSET_DIR_SEG_RE.test(seg)) {
+      throw new WxBuildError(`${label} segment "${seg}" must match [A-Za-z0-9][A-Za-z0-9._-]*`, 'WX_BUILD_INVALID_FONT_ASSET');
+    }
+  }
+  return clean;
+}
+
+function resolveFontAssetSubpackageId(options, templates, entry) {
+  const declared = templates.map((t) => t.gameId);
+  const explicit = entry.subpackage !== undefined && entry.subpackage !== null
+    ? entry.subpackage
+    : (options.fontAssetSubpackage !== undefined && options.fontAssetSubpackage !== null
+      ? options.fontAssetSubpackage
+      : null);
+  if (explicit !== null) {
+    if (typeof explicit !== 'string' || !explicit.trim()) {
+      throw new WxBuildError('font asset subpackage must be a non-empty string', 'WX_BUILD_INVALID_FONT_ASSET');
+    }
+    if (!declared.includes(explicit)) {
+      throw new WxBuildError(
+        `font asset subpackage "${explicit}" is not a declared subpackage (declared: ${declared.join(', ') || 'none'})`,
+        'WX_BUILD_INVALID_FONT_ASSET',
+      );
+    }
+    return explicit;
+  }
+  if (declared.length === 0) {
+    throw new WxBuildError('fontAssets require at least one declared subpackage (template input)', 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  return declared[0];
+}
+
+function resolveFontAssetBytes(entry, index, cwdAbs) {
+  const label = `options.fontAssets[${index}]`;
+  const hasBytes = entry.bytes !== undefined && entry.bytes !== null;
+  const hasFile = entry.filePath !== undefined && entry.filePath !== null;
+  if (hasBytes && hasFile) {
+    throw new WxBuildError(`${label} must supply exactly one of bytes / filePath`, 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  if (!hasBytes && !hasFile) {
+    throw new WxBuildError(`${label} must supply bytes (Uint8Array/Buffer/ArrayBuffer) or filePath (host path)`, 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  if (hasBytes) {
+    const value = entry.bytes;
+    if (value instanceof Uint8Array) return { bytes: Buffer.from(value), sourcePath: null };
+    if (value instanceof ArrayBuffer) return { bytes: Buffer.from(new Uint8Array(value)), sourcePath: null };
+    if (ArrayBuffer.isView(value)) return { bytes: Buffer.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength)), sourcePath: null };
+    throw new WxBuildError(`${label}.bytes must be a Uint8Array/Buffer/ArrayBuffer/ArrayBufferView`, 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  if (typeof entry.filePath !== 'string' || !entry.filePath.trim()) {
+    throw new WxBuildError(`${label}.filePath must be a non-empty host path`, 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  const { abs, bytes } = loadHostAssetBytes(entry.filePath, cwdAbs, `${label}.filePath`);
+  return { bytes, sourcePath: abs };
+}
+
+function collectFontAssets(options, templates, cwdAbs) {
+  const raw = options.fontAssets;
+  if (raw === undefined || raw === null) {
+    if (options.fontAssetSubpackage !== undefined && options.fontAssetSubpackage !== null
+      && typeof options.fontAssetSubpackage === 'string' && options.fontAssetSubpackage.trim()) {
+      throw new WxBuildError(
+        'options.fontAssetSubpackage requires options.fontAssets (FontAsset subpackage placement)',
+        'WX_BUILD_INVALID_FONT_ASSET',
+      );
+    }
+    return [];
+  }
+  if (!Array.isArray(raw)) {
+    throw new WxBuildError('options.fontAssets must be an array of { bytes|filePath, fileName, subpackage?, relDir? }', 'WX_BUILD_INVALID_FONT_ASSET');
+  }
+  return raw.map((entry, index) => {
+    const label = `options.fontAssets[${index}]`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new WxBuildError(`${label} must be an object { bytes|filePath, fileName, subpackage?, relDir? }`, 'WX_BUILD_INVALID_FONT_ASSET');
+    }
+    const fileName = validateFontAssetFileName(entry.fileName);
+    const relDir = validateFontAssetRelDir(entry.relDir);
+    const gameId = resolveFontAssetSubpackageId(options, templates, entry);
+    const dest = relDir ? `games/${gameId}/${relDir}/${fileName}` : `games/${gameId}/${fileName}`;
+    const { bytes, sourcePath } = resolveFontAssetBytes(entry, index, cwdAbs);
+    return { gameId, dest, fileName, bytes, sourcePath };
+  });
+}
+
 function collectWasmAssets(options, cwdAbs) {
   const rawSources = Array.isArray(options.wasmSources)
     ? options.wasmSources.slice()
@@ -1725,25 +1612,51 @@ function collectWasmAssets(options, cwdAbs) {
       throw new WxBuildError('each --wasm-out destination must be a non-empty package path', 'WX_BUILD_INVALID_WASM_URL');
     }
   }
+  let explicitAssets;
   if (rawSources.length === 0) {
     // 无宿主资产时只能声明包内预置路径；构建后校验该文件存在，缺失即拒绝
     // （R2 P2-2 不再默默生成缺资产的包）。
-    return rawDests.map((dest) => ({ sourcePath: null, dest: validateWasmUrl(dest), bytes: null }));
+    explicitAssets = rawDests.map((dest) => {
+      const clean = validateWasmUrl(dest);
+      assertNotLegacyWasmDest(clean, 'options.wasmUrl (--wasm-out)');
+      return { sourcePath: null, dest: clean, bytes: null };
+    });
+  } else {
+    if (rawDests.length > 0 && rawDests.length !== rawSources.length) {
+      throw new WxBuildError(
+        `--wasm-out/--wasm count mismatch (${rawDests.length} destination(s) for ${rawSources.length} source(s)); pair --wasm-out positionally with --wasm`,
+        'WX_BUILD_INVALID_WASM_URL',
+      );
+    }
+    explicitAssets = rawSources.map((src, index) => {
+      const { abs, bytes } = loadHostAssetBytes(src, cwdAbs, 'options.wasmSource (--wasm)');
+      const fallback = path.basename(abs);
+      // Phase E canonical layout: explicit audit dist wasm passed by its
+      // canonical basename (audit_layout_kernel.wasm / audit_font_shaper.wasm)
+      // without an explicit --wasm-out lands directly in the audit-wasm
+      // subpackage; explicit custom dests keep historical main-package paths.
+      let defaultDest = fallback;
+      let mappedAudit = false;
+      for (const logicalName of ['layout', 'font']) {
+        const canonical = AUDIT_WASM_PACKAGE_PATHS[logicalName];
+        if (path.posix.basename(canonical) === fallback) {
+          defaultDest = canonical;
+          mappedAudit = true;
+        }
+      }
+      const dest = rawDests.length > 0
+        ? resolvePackageDest(rawDests[index], fallback, 'options.wasmUrl (--wasm-out)', 'WX_BUILD_INVALID_WASM_URL')
+        : defaultDest;
+      const clean = validateWasmUrl(dest);
+      assertNotLegacyWasmDest(clean, 'options.wasmUrl (--wasm-out)');
+      return { sourcePath: abs, dest: clean, bytes, auditWasm: mappedAudit && rawDests.length === 0 ? true : undefined };
+    });
   }
-  if (rawDests.length > 0 && rawDests.length !== rawSources.length) {
-    throw new WxBuildError(
-      `--wasm-out/--wasm count mismatch (${rawDests.length} destination(s) for ${rawSources.length} source(s)); pair --wasm-out positionally with --wasm`,
-      'WX_BUILD_INVALID_WASM_URL',
-    );
-  }
-  return rawSources.map((src, index) => {
-    const { abs, bytes } = loadHostAssetBytes(src, cwdAbs, 'options.wasmSource (--wasm)');
-    const fallback = path.basename(abs);
-    const dest = rawDests.length > 0
-      ? resolvePackageDest(rawDests[index], fallback, 'options.wasmUrl (--wasm-out)', 'WX_BUILD_INVALID_WASM_URL')
-      : fallback;
-    return { sourcePath: abs, dest: validateWasmUrl(dest), bytes };
-  });
+  // M1460/M1491: stage any canonical audit wasm not already supplied explicitly
+  // at the EXACT runtime paths (audit-wasm/audit_layout_kernel.wasm, audit-wasm/audit_font_shaper.wasm).
+  // Explicit --wasm assets keep their positions/dests (backward compatible);
+  // audit staging only fills missing logical slots.
+  return [...explicitAssets, ...resolveAuditWasmAssets(options, cwdAbs, explicitAssets)];
 }
 
 // M425：引擎 bundle plan 阶段完成（读源 + 模块图 + 降级 + ES2018 复解析 + ES2018
@@ -1776,7 +1689,12 @@ function resolveEngineBundlePlan(options, cwdAbs) {
   }
   let bundle;
   try {
-    bundle = bundleEngine({ cwd: cwdAbs, entry: entryAbs, rootDir });
+    bundle = bundleEngine({
+      cwd: cwdAbs,
+      entry: entryAbs,
+      rootDir,
+      attachGlobalKey: ENGINE_BUNDLE_GLOBAL_KEY,
+    });
   } catch (e) {
     if (e instanceof EngineBundleError) throw new WxBuildError(e.message, e.code);
     throw e;
@@ -1785,6 +1703,8 @@ function resolveEngineBundlePlan(options, cwdAbs) {
     ...bundle,
     dest: ENGINE_BUNDLE_PACKAGE_PATH,
     entryAbs,
+    subpackage: { name: ENGINE_BUNDLE_SUBPACKAGE_NAME, root: ENGINE_BUNDLE_SUBPACKAGE_ROOT },
+    globalKey: ENGINE_BUNDLE_GLOBAL_KEY,
   };
 }
 
@@ -1845,17 +1765,32 @@ export function planWxBuild(options = {}) {
   const fontPath = fontAsset ? fontAsset.dest : (options.fontPath ? validateFontPath(options.fontPath) : null);
   const subpackageFont = resolveSubpackageFontAsset(options, templates, cwdAbs);
   const subpackageFontPath = subpackageFont ? subpackageFont.dest : null;
+  const fontAssets = collectFontAssets(options, templates, cwdAbs);
+  const templateHtmlAsset = resolveTemplateHtmlAsset(options, templates, cwdAbs);
   const engineBundle = resolveEngineBundlePlan(options, cwdAbs);
+  const subpackages = templates.map((t) => ({ name: t.gameId, root: `games/${t.gameId}` }));
+  if (engineBundle) {
+    subpackages.push({ name: WX_BUILD_ENGINE_SUBPACKAGE.name, root: WX_BUILD_ENGINE_SUBPACKAGE.root });
+  }
+  const hasAuditWasmAsset = wasmAssets.some((a) => a.auditWasm === true
+    || a.dest === AUDIT_WASM_PACKAGE_PATHS.layout
+    || a.dest === AUDIT_WASM_PACKAGE_PATHS.font);
+  if (hasAuditWasmAsset) {
+    subpackages.push({ name: WX_BUILD_WASM_SUBPACKAGE.name, root: WX_BUILD_WASM_SUBPACKAGE.root });
+  }
   assertUniqueAssetDestinations([
     ...wasmAssets.map((asset, index) => ({ dest: asset.dest, label: `options.wasmUrl[${index}] (--wasm-out)` })),
     ...(fontPath ? [{ dest: fontPath, label: 'options.fontPath (--font-out)' }] : []),
     ...(subpackageFontPath ? [{ dest: subpackageFontPath, label: 'options.subpackageFontPath (--subpackage-font)' }] : []),
+    ...fontAssets.map((asset, index) => ({ dest: asset.dest, label: `options.fontAssets[${index}]` })),
     ...(engineBundle ? [{ dest: engineBundle.dest, label: 'shared engine bundle' }] : []),
   ]);
   const assetSources = [
     ...wasmAssets.filter((a) => a.sourcePath).map((a) => a.sourcePath),
     fontAsset ? fontAsset.sourcePath : null,
     subpackageFont && subpackageFont.sourcePath ? subpackageFont.sourcePath : null,
+    ...fontAssets.map((a) => a.sourcePath),
+    templateHtmlAsset && templateHtmlAsset.sourcePath ? templateHtmlAsset.sourcePath : null,
     engineBundle ? engineBundle.entryAbs : null,
   ].filter(Boolean);
   assertSafeOutDir({
@@ -1877,6 +1812,11 @@ export function planWxBuild(options = {}) {
     probeFont,
     subpackageFontPath,
     subpackageFont,
+    fontAssets,
+    fontAssetSubpackage: options.fontAssetSubpackage || null,
+    templateHtmlAsset,
+    subpackages,
+    stageAuditWasm: auditWasmStagingForBuild(options),
     engineBundle,
     templates,
     runGate: options.runGate !== false,
@@ -1921,10 +1861,7 @@ export function buildWxPackage(options = {}) {
   // deviceOrientation + subpackages，仅显式非空 workers 时写入键。
   const manifest = {
     deviceOrientation: 'portrait',
-    subpackages: plan.templates.map((t) => ({
-      name: t.gameId,
-      root: `games/${t.gameId}`,
-    })),
+    subpackages: plan.subpackages.map((s) => ({ name: s.name, root: s.root })),
   };
   if (plan.workers !== undefined) manifest.workers = plan.workers;
   const projectConfig = {
@@ -1984,9 +1921,37 @@ export function buildWxPackage(options = {}) {
       bytes: plan.subpackageFont.bytes.byteLength,
     });
   }
+  // M1460: FontAsset blobs (.faf1 / *.fontasset) land ONLY under their target
+  // subpackage root games/<id>/… — never the main package (§3.4-3/§3.3.3).
+  const fontAssetManifest = [];
+  for (const asset of plan.fontAssets || []) {
+    writeBytesFile(path.join(outDir, asset.dest), asset.bytes);
+    written.push(asset.dest);
+    const source = asset.sourcePath
+      ? toPosix(path.relative(path.resolve(options.cwd || process.cwd()), asset.sourcePath))
+      : '(bytes)';
+    copiedAssets.push({ kind: 'font-asset', source, dest: asset.dest, bytes: asset.bytes.byteLength });
+    fontAssetManifest.push({
+      fileName: asset.fileName,
+      gameId: asset.gameId,
+      subpackage: asset.gameId,
+      packagePath: asset.dest,
+      bytes: asset.bytes.byteLength,
+      sha256: sha256Hex(asset.bytes),
+      source,
+    });
+  }
   if (plan.engineBundle) {
     writeTextFile(path.join(outDir, plan.engineBundle.dest), plan.engineBundle.code);
     written.push(plan.engineBundle.dest);
+  }
+  // Phase E: the dedicated audit-wasm subpackage carries both canonical audit
+  // wasm files; its root game.js holds a tiny marker so WeChat subpackage load
+  // semantics are uniform (auto-executed, side-effect free).
+  if (plan.subpackages.some((s) => s.name === WX_BUILD_WASM_SUBPACKAGE.name)) {
+    const wasmEntry = `${WX_BUILD_WASM_SUBPACKAGE.root}/game.js`;
+    writeTextFile(path.join(outDir, wasmEntry), "'use strict';\n// audit wasm subpackage entry (generated): wasm assets only; auto-executed by wx.loadSubpackage.\nmodule.exports = {};\n");
+    written.push(wasmEntry);
   }
 
   const air1Manifest = [];
@@ -1997,11 +1962,23 @@ export function buildWxPackage(options = {}) {
     const entryRel = `games/${item.gameId}/game.js`;
     writeTextFile(path.join(outDir, entryRel), subpackageGameJs(item.gameId, Boolean(plan.engineBundle)));
     written.push(entryRel);
+    let templateHtmlManifest = null;
+    if (plan.templateHtmlAsset) {
+      const templateRel = `games/${item.gameId}/${WX_BUILD_AIR_TEMPLATE_PATH}`;
+      writeBytesFile(path.join(outDir, templateRel), plan.templateHtmlAsset.bytes);
+      written.push(templateRel);
+      templateHtmlManifest = {
+        relPath: templateRel,
+        bytes: plan.templateHtmlAsset.bytes.byteLength,
+        source: plan.templateHtmlAsset.source,
+      };
+    }
     air1Manifest.push({
       gameId: item.gameId,
       source: item.synthetic ? '(synthetic)' : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), item.sourcePath)),
       relPath: binRel,
       bytes: bytes.byteLength,
+      templateHtml: templateHtmlManifest,
     });
   }
 
@@ -2013,6 +1990,40 @@ export function buildWxPackage(options = {}) {
   writeTextFile(path.join(outDir, WX_BUILD_MARKER_FILE), `${JSON.stringify(marker, null, 2)}\n`);
   written.push(WX_BUILD_MARKER_FILE);
 
+  // M1460: machine-readable wasm manifest (additive). Lists every staged
+  // wasm file with its package path / bytes / sha256; audit entries are
+  // pinned to the canonical runtime paths. Declared-only wasm (no source)
+  // is read back from the output directory after writing.
+  const wasmFiles = [];
+  for (const wasmAsset of plan.wasmAssets) {
+    let bytes;
+    if (wasmAsset.bytes) {
+      bytes = wasmAsset.bytes;
+    } else {
+      bytes = fs.readFileSync(path.join(outDir, wasmAsset.dest));
+    }
+    const logicalName = wasmAsset.logicalName
+      || (wasmAsset.dest === AUDIT_WASM_PACKAGE_PATHS.layout ? 'layout'
+        : wasmAsset.dest === AUDIT_WASM_PACKAGE_PATHS.font ? 'font' : null);
+    const entry = {
+      logicalName,
+      packagePath: wasmAsset.dest,
+      dest: wasmAsset.dest,
+      path: wasmAsset.dest,
+      bytes: bytes.byteLength,
+      sha256: sha256Hex(bytes),
+      source: wasmAsset.sourcePath
+        ? toPosix(path.relative(path.resolve(options.cwd || process.cwd()), wasmAsset.sourcePath))
+        : '(declared-only)',
+      // Only assets build-wx staged itself (auditWasm:true set in plan)
+      // carry the strict-placement flag; caller-supplied probe wasm keeps
+      // historical sizing-only gating in build-wx's own package gate.
+      auditWasm: wasmAsset.auditWasm === true,
+    };
+    wasmFiles.push(entry);
+  }
+  const legacyWasmPresent = written.some((p) => isLegacyTyporaWasmPath(p));
+
   const buildInfo = {
     schemaVersion: WX_BUILD_SCHEMA_VERSION,
     evidenceLayer: WX_BUILD_EVIDENCE_LAYER,
@@ -2023,6 +2034,14 @@ export function buildWxPackage(options = {}) {
     assets: copiedAssets,
     files: written,
     markerFile: WX_BUILD_MARKER_FILE,
+    wasmFiles,
+    fontAssets: fontAssetManifest,
+    auditWasm: {
+      stageAuditWasm: plan.stageAuditWasm === true,
+      canonicalPaths: { ...AUDIT_WASM_PACKAGE_PATHS },
+      legacyWasmBasename: LEGACY_TYPORA_WASM_BASENAME,
+      legacyWasmPresent,
+    },
   };
   if (plan.engineBundle) {
     buildInfo.engineBundle = {
@@ -2031,13 +2050,24 @@ export function buildWxPackage(options = {}) {
       targetEcmaVersion: plan.engineBundle.targetEcmaVersion,
       dest: plan.engineBundle.dest,
       entry: plan.engineBundle.entryRel,
+      subpackage: plan.engineBundle.subpackage,
+      globalKey: plan.engineBundle.globalKey,
       bytes: plan.engineBundle.bytes,
       sha256: plan.engineBundle.sha256,
       moduleCount: plan.engineBundle.moduleCount,
+      loadedModuleCount: plan.engineBundle.loadedModuleCount,
+      prunedModuleCount: plan.engineBundle.prunedModuleCount,
       downgrades: plan.engineBundle.downgrades,
       modules: plan.engineBundle.modules,
     };
   }
+  buildInfo.templateHtml = plan.templateHtmlAsset
+    ? {
+      source: plan.templateHtmlAsset.source,
+      bytes: plan.templateHtmlAsset.bytes.byteLength,
+      paths: plan.templates.map((t) => `games/${t.gameId}/${WX_BUILD_AIR_TEMPLATE_PATH}`),
+    }
+    : null;
   if (plan.probeFont) {
     buildInfo.probeFont = {
       variant: plan.probeFont,
@@ -2060,12 +2090,49 @@ export function buildWxPackage(options = {}) {
     if (plan.subpackageFont.generated) buildInfo.subpackageFont.variant = plan.subpackageFont.generated;
   }
 
+  // Fail-closed output assertion (M1460): legacy typora wasm must never be
+  // staged by build-wx itself, regardless of gate options.
+  if (legacyWasmPresent) {
+    throw new WxBuildError(
+      `legacy typora '${LEGACY_TYPORA_WASM_BASENAME}' was staged into the wx package; refusing to report success (tools-only artifact)`,
+      'WX_BUILD_INVALID_WASM_URL',
+    );
+  }
+
   let gate = null;
   if (plan.runGate) {
-    gate = runPackageGate({ dir: outDir });
+    // M1460: build-wx's own gate verifies placement for entries it staged
+    // itself (auditWasm:true on wasmFiles). Caller-supplied probe wasm at
+    // canonical paths without the audit flag keeps historical sizing-only
+    // gating; packages that declare audit wasm in game.json (or pass
+    // --require-audit-wasm to the gate CLI) get the strict check.
+    const requireAuditWasm = false;
+    gate = runPackageGate({
+      dir: outDir,
+      requireAuditWasm,
+      wasmManifestEntries: wasmFiles,
+      auditWasmMinBytes: options.auditWasmMinBytes,
+    });
     buildInfo.gatePass = gate.pass;
     buildInfo.gateExitCode = gate.exitCode;
     buildInfo.gateActual = gate.actual;
+    // Surface main-vs-subpackage budgets incl. staged wasm/FontAsset bytes.
+    buildInfo.packageBudgets = {
+      mainBytes: gate.actual.mainBytes,
+      mainLimitBytes: gate.limits.mainBytes,
+      mainWarningBytes: gate.warningThresholds.mainHeadroomWarningBytes,
+      totalBytes: gate.actual.totalBytes,
+      totalLimitBytes: gate.limits.totalBytes,
+      subpackages: (gate.actual.allSubpackages || []).map((s) => ({
+        root: s.root,
+        name: s.name,
+        bytes: s.bytes,
+        limitBytes: s.limitBytes,
+        pass: s.pass,
+      })),
+      wasmBytes: wasmFiles.reduce((sum, f) => sum + f.bytes, 0),
+      fontAssetBytes: fontAssetManifest.reduce((sum, f) => sum + f.bytes, 0),
+    };
   }
   return { buildInfo, gate, outDir };
 }
@@ -2092,6 +2159,7 @@ export function parseBuildWxArgs(argv) {
     subpackageFontPath: null,
     subpackageFontSource: null,
     subpackageProbeFont: null,
+    templateHtmlSource: null,
     engineEntry: null,
     engineBundle: false,
   };
@@ -2130,7 +2198,7 @@ export function parseBuildWxArgs(argv) {
       options.engineEntry = value;
       continue;
     }
-    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font' || flag === '--subpackage-font' || flag === '--subpackage-font-source' || flag === '--subpackage-probe-font') {
+    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font' || flag === '--subpackage-font' || flag === '--subpackage-font-source' || flag === '--subpackage-probe-font' || flag === '--template-html') {
       let value;
       if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
       else { value = needValue(flag, i); i += 1; }
@@ -2174,6 +2242,9 @@ export function parseBuildWxArgs(argv) {
       } else if (flag === '--subpackage-probe-font') {
         if (options.subpackageProbeFont) throw new Error('option --subpackage-probe-font may be specified only once');
         options.subpackageProbeFont = value;
+      } else if (flag === '--template-html') {
+        if (options.templateHtmlSource) throw new Error('option --template-html may be specified only once');
+        options.templateHtmlSource = value;
       }
       continue;
     }
@@ -2212,7 +2283,7 @@ export function parseBuildWxArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
     '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
     '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
     '',
@@ -2230,10 +2301,14 @@ export function usageText() {
     'file into the package (package path defaults to its basename; override',
     'with --wasm-out <package-path.wasm[.br]>). --wasm may be REPEATED: two',
     'assets (e.g. audit_layout_kernel.wasm + audit_font_shaper.wasm) are',
-    'both placed at the main-package root and probed by the launcher; a',
-    'single --wasm keeps the M288 semantics unchanged. --wasm-out pairs',
-    'positionally with --wasm and must be given the same number of times',
-    '(omitting --wasm-out uses each host basename).',
+    'placed at the canonical audit-wasm subpackage paths',
+    'audit-wasm/audit_layout_kernel.wasm + audit-wasm/audit_font_shaper.wasm',
+    '(Phase E M1491: audit wasm never ships in the main package) and probed',
+    'by the launcher; a single --wasm keeps the M288 semantics unchanged.',
+    '--wasm-out pairs positionally with --wasm and must be given the same',
+    'number of times (omitting --wasm-out uses each host basename;',
+    'audit_layout_kernel.wasm / audit_font_shaper.wasm map to the audit-wasm',
+    'subpackage, other basenames keep historical main-package paths).',
     '--font <host-file> likewise copies a host font file (default package',
     'path fonts/<basename>; override with --font-out <package-path>).',
     '--probe-font minimal (M478) is an opt-in build-time generated probe font:',
@@ -2290,75 +2365,52 @@ export function usageText() {
     'fontSource are host paths; wasmUrl/wasmUrls, fontPath are package',
     'destinations.)',
     '',
-    'Engine bundle (M425): --engine-entry <host.mjs> statically bundles the',
-    'ESM module graph into the main package at shared/audit-engine.js as a',
-    'CommonJS-compatible ES2018 script (zero third-party deps; ??, optional',
-    'chaining, optional catch binding and BigInt literals are lowered, and',
-    'the output is re-parsed as ES2018). --engine-bundle [<host.mjs>] is an',
-    'alias; without a path it uses the default entry',
-    'tools/wx-build/engine-entry.mjs. Missing engine entry/imports, non-',
+    'Engine bundle (M425/M1491 Phase E AIR1 cutover): --engine-entry',
+    '<host.mjs> (or --engine-bundle [<host.mjs>], default entry',
+    'tools/wx-build/engine-entry.mjs) statically bundles the ESM module',
+    'graph into the audit-engine subpackage root at audit-engine/game.js as',
+    'a CommonJS-compatible ES2018 script (zero third-party deps; ??,',
+    'optional chaining, optional catch binding and BigInt literals are',
+    'lowered, the output is re-parsed as ES2018, pure re-export barrels are',
+    'pruned to the used names and cyclic ESM bindings are applied lazily).',
+    'The bundle attaches its export namespace at global slot',
+    '__AUDIT_WX_AIR_ENGINE__ (GameGlobal/globalThis) so the tiny',
+    'main-package launcher can reach createWxEntry/createWxAirBoot without',
+    'any require across subpackages. Missing engine entry/imports, non-',
     'relative imports, dynamic import()/import.meta and unsupported',
     'post-ES2018 syntax fail closed in planWxBuild before any output is',
-    'cleaned or written. Subpackage games/<id>/game.js lazily requires the',
-    'shared bundle inside its factory when the bundle is present. M437: with',
-    'an engine bundle the main-package launcher requires',
-    'shared/audit-engine.js before loadSubpackage and calls the exported boot',
-    'entry (bootWxAuditEngine: dual wasm package-path instantiate ->',
-    'zero-template mountTree prewarm -> dispose/disposeAll), emitting the',
-    'structured "[audit-wx-engine] boot prewarm ok bootPrewarmMs=...',
-    'wasmLayoutMs=... wasmFontMs=... kernelEmptyStepMs=..." log line',
-    '(docs/06 section 2.4.3; prewarm is disclosed separately and not counted',
-    'in per-game mount sync timing). Boot/require-load/export failures fail',
-    'closed with an error log and never print an "ok" line or load subpackages;',
-    'a non-CommonJS host without require degrades to the legacy probe path with',
-    'a skipped line (never an ok line). Without an engine bundle the launcher',
-    'keeps the M288 probe-only path. M444: with an engine bundle the subpackage',
-    'entry games/<id>/game.js exports a timed mount entry (mount / createGame)',
-    'that calls the shared bundle withMountTiming (M431) for gameId, logging the',
-    'syncMs/stage [audit-wx-engine] mount game=<id> ... line to console. M450: the',
-    'timing options (factory, createGame and per-call overrides) also accept an',
-    'optional renderer ({ renderFrame }) forwarded to withMountTiming; a successful',
-    'renderFrame yields measured frameMs/frameMsStatus=measured/renderer=wired and',
-    'the same log line prints frameMs=<n> frameMsStatus=measured, while an absent',
-    'renderer keeps frameMs=null frameMsStatus=not-measured; invalid renderers,',
-    'throwing renderFrame, forged frameMs keys and inconsistent frameMs records fail',
-    'closed with ok:false and a mount failed line (never a misleading ok line). M459:',
-    'with an engine bundle the subpackage factory also exposes mountEntries(entries,',
-    'options) (factory and createGame) which creates the M454 mount pipeline',
-    '(mountPipeline.createWxMountPipeline) and wraps its renderer facade with',
-    'withMountTiming so renderFrame yields a measured frameMs from the same injected',
-    'clock. It defaults to wx.createCanvas() and reads games/<id>/package.bin as the',
-    'bundle when options.bundle is omitted; canvas/host/bundle/kernelSession/',
-    'kernelExports/clock/log are injectable for tests. Missing canvas, WebGL2, engine',
-    'pipeline API, bundle or kernel fails closed with a structured error and never a',
-    'misleading ok line; existing M425/M437/M444 factory exports stay unchanged.',
-    'M468: with an engine bundle the main-package launcher runs an L3 mount probe',
-    'after boot prewarm ok + loadSubpackage success + "subpackage loaded" and before',
-    'the legacy runProbe lines. It reads games/<id>/package.bin AIR1 bytes (only when',
-    'SEC_TEMPLATES templateCount > 0; old minimal AIR1 packages or engine stubs without',
-    'mountPipeline.createWxMountPipeline/withMountTiming are skipped silently so legacy',
-    'launcher output stays unchanged), creates canvas via wx.createCanvas(), builds a',
-    'pipeline with mountPipeline.createWxMountPipeline using the boot layoutExports as',
-    'kernelExports, mounts one minimal entry for the first AIR1 template (air1T0), and',
-    'wraps pipeline.renderer with withMountTiming so the measured frameMs comes from a',
-    'real renderer.renderFrame call. Success prints one "[audit-wx-engine] mount',
-    'game=<id> syncMs=<n> frameMs=<n> frameMsStatus=measured ..." line via console.log',
-    'and disposes the pipeline; missing canvas/WebGL2/kernelExports, invalid template',
-    'data, or a withMountTiming success outcome whose frameMs is not measured prints a',
-    'structured "[audit-wx-engine] mount failed game=<id> code=<CODE> stage=null',
-    'message=..." line via console.error (never a forged ok line) and never blocks the',
-    'legacy probe lines that follow.',
-    '',
-    'Output layout (default out/wx-build/, gitignored):',
-    '  game.json / project.config.json / game.js (main package launcher)',
-    '  <wasm assets at main-package paths> (e.g. audit_layout_kernel.wasm,',
-    '  audit_font_shaper.wasm)',
-    '  shared/audit-engine.js (only with --engine-entry/--engine-bundle)',
-    '  games/<id>/package.bin (AIR1 bytes, uncompressed) + games/<id>/game.js',
-    '  games/<id>/fonts/<name>.ttf (only with --subpackage-font)',
+    'cleaned or written. With an engine bundle the main launcher loads the',
+    'audit-engine subpackage (auto-executed bundle) and the audit-wasm',
+    'subpackage (canonical staged audit_layout_kernel.wasm +',
+    'audit_font_shaper.wasm), runs the shared AIR1 engine-level zero-',
+    'template boot prewarm (bootWxAuditEngine: wx-wasm-loader profile',
+    'instantiate of both audit wasm; no kernel session, no templates) and',
+    'logs "[audit-wx-engine] boot prewarm ok bootPrewarmMs=...',
+    'wasmLayoutMs=... wasmFontMs=... moduleLoadMs=... clock=..."; only then',
+    'does it load game subpackages. On each game subpackage load success it',
+    'boots the shared AIR1 stack via engine.createWxEntry(...).bootGame()',
+    '(reads baked games/<id>/template.html + optional packaged font bytes,',
+    'same VirtualDocument contract as Web), renders one frame and logs',
+    '"[audit-wx-engine] air boot ok game=<id> drawCalls=<n> ... stack=air1"',
+    'or a structured air boot failed line; failures never forge an ok line.',
+    'Subpackage games/<id>/game.js exports a thin AIR1 factory',
+    '(gameId/root/engine/createEntry/loadSubpackage/boot/createGame) that',
+    'resolves the engine from the global slot lazily and never requires',
+    'across subpackages. Without an engine bundle the launcher keeps the',
+    'M288 probe-only path.',
+    'Output layout (default out/wx-build/, gitignored; Phase E M1491):',
+    '  game.json / project.config.json / game.js (tiny main package launcher) +',
     '  wx-build.marker.json (marks a directory as a wx-build output)',
-    '',
-    '--out safety: the target must not equal the working directory, be the',
+    '  audit-engine/game.js (only with --engine-entry/--engine-bundle; shared',
+    '  AIR1 engine bundle, auto-executed on wx.loadSubpackage)',
+    '  audit-wasm/audit_layout_kernel.wasm + audit-wasm/audit_font_shaper.wasm',
+    '  (+ audit-wasm/game.js marker; canonical audit wasm paths, never main)',
+    '  games/<id>/package.bin (AIR1 bytes, uncompressed) + games/<id>/game.js +',
+    '  games/<id>/template.html (baked AIR1 HTML document; synthetic default or',
+    '  --template-html <host.html>)',
+    '  games/<id>/fonts/<name>.ttf (only with --subpackage-font) + optional',
+    '  main-package --font/--probe-font asset',
+    '',    '--out safety: the target must not equal the working directory, be the',
     'filesystem root, or contain templates/inputs. A pre-existing non-empty',
     'directory without wx-build.marker.json is refused unless --force is',
     'passed; rebuilds only refresh known generated entries and never delete',
@@ -2403,6 +2455,7 @@ export function runCli(argv, io = {}) {
       subpackageFontPath: opts.subpackageFontPath || undefined,
       subpackageFontSource: opts.subpackageFontSource || undefined,
       subpackageProbeFont: opts.subpackageProbeFont || undefined,
+      templateHtmlSource: opts.templateHtmlSource || undefined,
       engineEntry: opts.engineEntry || undefined,
       engineBundle: opts.engineBundle === false ? undefined : opts.engineBundle,
       outDir: opts.outDir || DEFAULT_OUT_DIR,
@@ -2417,7 +2470,7 @@ export function runCli(argv, io = {}) {
       const e = buildInfo.engineBundle;
       const dg = e.downgrades;
       stdout.write(`  engine bundle: ${e.dest} ${e.bytes} B sha256=${e.sha256} modules=${e.moduleCount} downgraded=??:${dg.nullishCoalescing}/?.:${dg.optionalChaining}/catch:${dg.optionalCatchBinding}/bigint:${dg.bigintLiteral}\n`);
-      stdout.write(`  engine boot: launcher requires ./${e.dest} and runs zero-template boot prewarm before loadSubpackage (M437; bootPrewarmMs disclosed separately)\n`);
+      stdout.write(`  engine boot: launcher loads subpackages ${WX_BUILD_ENGINE_SUBPACKAGE.name} (${e.dest} -> global ${e.globalKey || WX_BUILD_ENGINE_GLOBAL_KEY}) + ${WX_BUILD_WASM_SUBPACKAGE.name} and runs AIR1 zero-template boot prewarm before game subpackages (M1491; bootPrewarmMs disclosed separately)\n`);
     }
     if (gate) {
       stdout.write(`[wx-build] package gate: ${gate.pass ? 'PASS' : 'FAIL'} (exitCode=${gate.exitCode}); main=${gate.actual.mainBytes} B total=${gate.actual.totalBytes} B\n`);

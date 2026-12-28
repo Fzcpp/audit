@@ -2,8 +2,14 @@
  * WebGL2 实例化批顶点属性契约（interleaved Float32Array）。
  *
  * - 静态单位 quad 顶点属性：location 0（`aQuadPos` vec2，divisor 0，位置单位 0..1）。
- * - 实例属性 location 1..10（divisor 1），每项 vec4（4 floats），INSTANCE_STRIDE_FLOATS = 40（160B/实例）。
+ * - 实例属性 location 1..11（divisor 1），每项 vec4（4 floats），INSTANCE_STRIDE_FLOATS = 44（176B/实例）。
  * - 3D 与 UI 共用同一个 WebGL2 context、一张屏幕 canvas 先后绘制；严禁 WebGL1 / Canvas2D / DOM 渲染回退。
+ *
+ * M1492 椭圆圆角契约：
+ * - `aRadius`（loc=4）携带四角水平椭圆半径 [rxTL, rxTR, rxBR, rxBL]（CSS px）；
+ * - `aRadiusY`（loc=11）携带对应四角垂直椭圆半径 [ryTL, ryTR, ryBR, ryBL]（CSS px）；
+ * - 圆角（rx == ry）实例只写 aRadius 时由 writeInstance / batch 镜像补出等价 aRadiusY，
+ *   既有仅给 aRadius 的调用方语义不变（仍是圆）；椭圆角必须同时给两个 vec4（或 8 长度交错数组）。
  *
  * `aParams`（loc=6）四分量约定：[kind, texOrAtlasPage, auxHandle, flags]
  *   - kind：RENDER_KIND 枚举值（精确小整数 float）；
@@ -21,8 +27,8 @@
  *   未采样的耗时项写 `null`，不得伪造 `0`）。
  */
 
-export const INSTANCE_STRIDE_FLOATS = 40;
-export const INSTANCE_STRIDE_BYTES = 160;
+export const INSTANCE_STRIDE_FLOATS = 44;
+export const INSTANCE_STRIDE_BYTES = 176;
 
 export const QUAD_ATTRIB = Object.freeze({
   name: 'aQuadPos',
@@ -43,6 +49,9 @@ export const INSTANCE_ATTRIBS = Object.freeze([
   Object.freeze({ name: 'aBorderColor', location: 8, offsetFloats: 28, size: 4, divisor: 1 }),
   Object.freeze({ name: 'aClipRect', location: 9, offsetFloats: 32, size: 4, divisor: 1 }),
   Object.freeze({ name: 'aUVRect', location: 10, offsetFloats: 36, size: 4, divisor: 1 }),
+  // M1492: per-corner vertical ellipse radii [ryTL, ryTR, ryBR, ryBL] paired
+  // with aRadius's horizontal radii; circular instances mirror aRadius.
+  Object.freeze({ name: 'aRadiusY', location: 11, offsetFloats: 40, size: 4, divisor: 1 }),
 ]);
 
 export const RENDER_KIND = Object.freeze({
@@ -64,10 +73,14 @@ export const RENDER_KIND = Object.freeze({
 export function writeInstance(target, instanceIndex, fields) {
   const base = instanceIndex * INSTANCE_STRIDE_FLOATS;
   for (const attrib of INSTANCE_ATTRIBS) {
-    const values = fields[attrib.name];
+    // M1492: aRadius-only callers keep exact circular semantics by mirroring
+    // the horizontal radii into the vertical slot instead of leaving stale
+    // bytes from a reused instance buffer.
+    const values = fields[attrib.name]
+      || (attrib.name === 'aRadiusY' && fields.aRadius ? fields.aRadius : undefined);
     if (!values) continue;
     for (let i = 0; i < attrib.size; i++) {
-      target[base + attrib.offsetFloats + i] = values[i];
+      target[base + attrib.offsetFloats + i] = Number(values[i]) || 0;
     }
   }
   return target;

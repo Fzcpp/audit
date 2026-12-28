@@ -300,7 +300,10 @@ test('M475 default minify: real engine bundle is minified deterministically with
   assert.equal(mini.schemaVersion, raw.schemaVersion);
   assert.equal(mini.targetEcmaVersion, 2018);
   assert.equal(mini.moduleCount, raw.moduleCount);
-  assert.equal(mini.moduleCount, 45);
+  // M1491 Phase E AIR1 closure: 94 loaded modules, 3 pure-barrel-only modules pruned.
+  assert.equal(mini.loadedModuleCount, 94);
+  assert.equal(mini.prunedModuleCount, 3);
+  assert.equal(mini.moduleCount, 91);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 
@@ -486,8 +489,8 @@ test('M475 review regressions: closing template backquote gaps and trailing-dot 
     }
   }
   assert.ok(
-    closingBackquoteNewlines >= 16,
-    `expected >=16 closing-backquote line-break gaps in raw bundle, got ${closingBackquoteNewlines}`,
+    closingBackquoteNewlines >= 8,
+    `expected >=8 closing-backquote line-break gaps in raw bundle, got ${closingBackquoteNewlines}`,
   );
 });
 
@@ -545,32 +548,58 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
     [],
     `minified bundle export mismatch: ${JSON.stringify(result.mismatches.slice(0, 10))}`,
   );
-  assert.ok(result.names.length >= 100, `expected >=100 top-level exports, got ${result.names.length}`);
-  assert.ok(result.comparedNodes >= 500, `expected >=500 compared nodes, got ${result.comparedNodes}`);
-  assert.ok(result.comparedFunctions >= 50, `expected >=50 compared functions, got ${result.comparedFunctions}`);
+  assert.ok(result.names.length >= 50, `expected >=50 top-level exports, got ${result.names.length}`);
+  assert.ok(result.comparedNodes >= 150, `expected >=150 compared nodes, got ${result.comparedNodes}`);
+  assert.ok(result.comparedFunctions >= 20, `expected >=20 compared functions, got ${result.comparedFunctions}`);
   for (const name of [
+    'createWxEntry',
+    'createWxAirBoot',
+    'createWxAirHost',
+    'createWxFontShaper',
+    'createWxFontMetricsProvider',
     'bootWxAuditEngine',
+    'createWxAuditEngineBoot',
+    'instantiateWxWasm',
+    'validateWasmExports',
+    'WASM_EXPORT_PROFILES',
+    'WX_AIR_BOOT_SCHEMA_VERSION',
+    'WX_ENTRY_AUDIT_WASM_PATHS',
+    'PROBE_LOG_PREFIX',
+    'WASM_URL_RE',
+    'wxAirBoot',
+    'wxAirHost',
+    'wxAirFont',
+    'wxWasmLoader',
+  ]) {
+    assert.ok(result.names.includes(name), 'minified bundle missing export: ' + name);
+  }
+  for (const name of [
     'withMountTiming',
     'createWxMountPipeline',
     'mountPipeline',
     'mountRenderer',
+    'mountTiming',
     'kernel',
     'fontShaper',
+    'loader',
+    'textL1',
     'penRun',
     'openContainer',
+    'loadFontShaper',
+    'createAuditKernelSessionSync',
   ]) {
-    assert.ok(result.names.includes(name), `minified bundle missing export: ${name}`);
+    assert.equal(result.names.includes(name), false, 'legacy export must be gone: ' + name);
   }
-  assert.equal(miniExports.WX_MOUNT_PIPELINE_SCHEMA_VERSION, baseExports.WX_MOUNT_PIPELINE_SCHEMA_VERSION);
-  assert.equal(miniExports.WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION, baseExports.WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION);
-  assert.equal(miniExports.mountPipeline.createWxMountPipeline, miniExports.createWxMountPipeline);
-  assert.equal(typeof miniExports.withMountTiming, 'function');
-  assert.equal(miniExports.fontShaper.default, miniExports.loadFontShaper);
-  // 真实调用（非只读导入）：minified bundle 里的 openContainer 仍能解析最小 AIR1。
-  const container = miniExports.openContainer(buildMinimalAir1BytesForTest());
-  assert.equal(container.magic, 'AIR1');
-  const baseContainer = baseExports.openContainer(buildMinimalAir1BytesForTest());
-  assert.equal(container.magic, baseContainer.magic);
+  assert.equal(miniExports.WX_AIR_BOOT_SCHEMA_VERSION, baseExports.WX_AIR_BOOT_SCHEMA_VERSION);
+  assert.equal(miniExports.WX_AIR_BOOT_SCHEMA_VERSION, 'audit-wx-air-boot/1');
+  assert.equal(miniExports.PROBE_LOG_PREFIX, '[audit-wx-build]');
+  assert.equal(miniExports.wxAirBoot.createWxAirBoot, miniExports.createWxAirBoot);
+  assert.equal(miniExports.wxWasmLoader.instantiateWxWasm, miniExports.instantiateWxWasm);
+  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'].expectedExportCount, 18);
+  // Real calls on the minified bundle (not read-only imports): path guard + profile table work.
+  assert.equal(miniExports.cleanPackageWasmPath('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
+  assert.equal(miniExports.cleanPackageWasmPath('./audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
+  assert.throws(() => miniExports.cleanPackageWasmPath('../escape.wasm'), (e) => e && e.code === 'WX_WASM_INVALID_PATH');
 });
 
 test('M475 fail-closed: guards reject hashbang/bad input/retention comments; bundleEngine and buildWxPackage fail with WX_BUILD_ENGINE_MINIFY_FAILED and leave no output', () => {

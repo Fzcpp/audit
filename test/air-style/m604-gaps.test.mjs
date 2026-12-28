@@ -98,10 +98,18 @@ test('m604 parseGradient accepts color-mix stops (parseColor now broad, M739)', 
 
   // M739: parseColor resolves color-mix broadly (was gradient-stop-only).
   assert.ok(Math.abs(parseColor('color-mix(in srgb, red 30%, blue)').r - 0.3) < 1e-9);
+  // M1502: hsl/hwb/lab/lch/oklab/oklch mix spaces now parse; display-p3 mix
+  // stays unsupported and still rejects the gradient.
   assert.equal(
-    parseGradient('linear-gradient(color-mix(in hsl, red, blue), blue)'),
+    parseGradient('linear-gradient(color-mix(in display-p3, red, blue), blue)'),
     null,
   );
+  const hslMix = parseGradient('linear-gradient(color-mix(in hsl, red, blue), blue)');
+  assert.ok(hslMix);
+  assert.ok(Math.abs(hslMix.stops[0].color.r - 1) < 1e-9);
+  assert.ok(Math.abs(hslMix.stops[0].color.g) < 1e-9);
+  assert.ok(Math.abs(hslMix.stops[0].color.b - 1) < 1e-9);
+  assert.equal(hslMix.stops[0].color.a, 1);
   // M739: nested color-mix now resolves recursively through parseColor.
   const nested = parseGradient('linear-gradient(color-mix(in srgb, red, color-mix(in srgb, red, blue)), blue)');
   assert.ok(nested);

@@ -79,6 +79,12 @@
 
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { parseUrl, resolveUrl } from '../air-webhost/url.mjs';
+import {
+  parseBackgroundPosition,
+  parseLength,
+  resolveLength,
+  splitValueTokens,
+} from '../air-style/values.mjs';
 
 /** Reserved page-id base for decoded image textures (glyph atlas pages start at 0). */
 export const IMAGE_PAGE_BASE = 0x10000;
@@ -436,27 +442,33 @@ export function normalizeImageRendering(value) {
   });
 }
 
-function parsePositionLengthToken(token) {
-  if (typeof token !== 'string') return null;
-  const match = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/.exec(token.trim().toLowerCase());
-  if (!match) return null;
-  const value = Number(match[1]);
-  if (!Number.isFinite(value)) return null;
-  return match[2] === 'px' ? { px: value } : { percent: value / 100 };
+// --- M1500: object-position grammar converges on air-style/values.mjs ---
+// The position/length grammar (keywords, edge offsets, calc()/min()/max()/
+// clamp(), px/%/em/rem/vw/vh/ch lengths) lives only in `air-style/values.mjs`
+// (`parseBackgroundPosition` + `parseLength` + `resolveLength`); this module
+// keeps just a tiny adapter from the canonical text back into the local
+// `{ percent, px }` spec shape `specToOffset` consumes. Percentages resolve
+// against `(content - concrete)` so 50% centers, exactly like the canonical
+// background-position formula — the adapter therefore resolves every length
+// against the per-axis free space. Invalid text degrades to null specs and
+// the caller falls back to centered (the CSS initial 50% 50%); the exported
+// offsets stay finite and non-throwing on hostile input.
+
+function canonicalLengthToSpec(len, freeSpace, percentBase) {
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === '%') {
+    return { percent: len.value / 100 };
+  }
+  if (len.unit === 'calc') {
+    const resolved = resolveLength(len, { percentBase, viewport: { width: 0, height: 0 } });
+    return resolved === null || !Number.isFinite(resolved) ? null : { px: resolved };
+  }
+  const resolved = resolveLength(len, { percentBase, viewport: { width: 0, height: 0 } });
+  return resolved === null || !Number.isFinite(resolved) ? null : { px: resolved };
 }
 
-function positionTokenAxis(token) {
-  if (typeof token !== 'string') return 'unknown';
-  const t = token.trim().toLowerCase();
-  if (t === 'left' || t === 'right') return 'x';
-  if (t === 'top' || t === 'bottom') return 'y';
-  if (t === 'center' || t === 'start' || t === 'end') return 'flex';
-  if (parsePositionLengthToken(t)) return 'len';
-  return 'unknown';
-}
-
-function positionKeywordPercent(token, axis) {
-  const t = String(token).trim().toLowerCase();
+function keywordPercentForAxis(keyword, axis) {
+  const t = String(keyword).trim().toLowerCase();
   if (t === 'center') return 0.5;
   if (axis === 'x') {
     if (t === 'left' || t === 'start') return 0;
@@ -468,101 +480,117 @@ function positionKeywordPercent(token, axis) {
   return null;
 }
 
-function positionTokenSpec(token, axis) {
-  const t = String(token).trim().toLowerCase();
-  if (!t) return null;
-  const len = parsePositionLengthToken(t);
-  if (len) return len;
-  const pct = positionKeywordPercent(t, axis);
-  return pct === null ? null : { percent: pct };
+function axisSpecFromCanonicalToken(token, axis, freeSpace) {
+  const text = String(token).trim();
+  const lower = text.toLowerCase();
+  if (['left', 'right', 'top', 'bottom', 'center', 'start', 'end'].includes(lower)) {
+    const pct = keywordPercentForAxis(lower, axis);
+    return pct === null ? null : { percent: pct };
+  }
+  const len = parseLength(text);
+  return len ? canonicalLengthToSpec(len, freeSpace, freeSpace) : null;
 }
 
-function keywordOffsetSpec(keyword, axis, offsetToken) {
-  const basePct = positionKeywordPercent(keyword, axis);
+function edgeOffsetSpec(keyword, axis, offsetLen, freeSpace) {
+  const basePct = keywordPercentForAxis(keyword, axis);
   if (basePct === null) return null;
-  const offset = parsePositionLengthToken(offsetToken);
+  const offset = canonicalLengthToSpec(offsetLen, freeSpace, freeSpace);
   if (!offset) return null;
   const fromEnd = basePct === 1;
   if (offset.percent !== undefined) return { percent: fromEnd ? 1 - offset.percent : offset.percent };
   return fromEnd ? { percent: 1, px: -offset.px } : { px: offset.px };
 }
 
-function positionTwoValueSpecs(tokens) {
-  const classes = tokens.map((token) => positionTokenAxis(token));
-  if (classes[0] !== 'len' && classes[1] !== 'len') {
-    let xSpec = null;
-    let ySpec = null;
-    for (let i = 0; i < tokens.length; i += 1) {
-      if (classes[i] === 'x') {
-        if (xSpec !== null) return null;
-        xSpec = positionTokenSpec(tokens[i], 'x');
-      } else if (classes[i] === 'y') {
-        if (ySpec !== null) return null;
-        ySpec = positionTokenSpec(tokens[i], 'y');
-      }
-    }
-    for (let i = 0; i < tokens.length; i += 1) {
-      if (classes[i] !== 'flex') continue;
-      if (xSpec === null) xSpec = positionTokenSpec(tokens[i], 'x');
-      else if (ySpec === null) ySpec = positionTokenSpec(tokens[i], 'y');
-      else return null;
-    }
-    if (xSpec === null && ySpec === null) return null;
-    return { xSpec, ySpec };
+function specsFromCanonicalText(canonical, contentW, contentH, concreteW, concreteH) {
+  if (typeof canonical !== 'string' || !canonical.trim()) return null;
+  // Canonical text is a single layer here (`specsFromCanonicalString`
+  // rejects multi-layer comma lists before delegating), but math functions
+  // legitimately carry top-level commas inside parentheses — only a comma
+  // between tokens marks a second layer.
+  const rawTokens = splitValueTokens(canonical.trim());
+  if (rawTokens.some((token) => token.endsWith(','))) return null;
+  const tokens = splitValueTokens(canonical.trim());
+  if (tokens.length === 2) {
+    const xSpec = axisSpecFromCanonicalToken(tokens[0], 'x', contentW - concreteW);
+    const ySpec = axisSpecFromCanonicalToken(tokens[1], 'y', contentH - concreteH);
+    return xSpec && ySpec ? { xSpec, ySpec } : null;
   }
-  if (classes[0] === 'y' || classes[1] === 'x') return null;
-  return { xSpec: positionTokenSpec(tokens[0], 'x'), ySpec: positionTokenSpec(tokens[1], 'y') };
-}
-
-function positionFourValueSpecs(tokens) {
-  const groups = [];
-  for (let i = 0; i < tokens.length; i += 2) {
-    const keyword = String(tokens[i]).trim().toLowerCase();
-    const cls = positionTokenAxis(keyword);
-    if ((cls !== 'x' && cls !== 'y' && cls !== 'flex') || keyword === 'center') return null;
-    if (positionTokenAxis(tokens[i + 1]) !== 'len') return null;
-    groups.push({ keyword, cls, offsetToken: tokens[i + 1] });
-  }
+  if (tokens.length !== 3 && tokens.length !== 4) return null;
   let xSpec = null;
   let ySpec = null;
-  const flexGroups = [];
-  for (const group of groups) {
-    if (group.cls === 'flex') {
-      flexGroups.push(group);
-      continue;
+  let i = 0;
+  while (i < tokens.length) {
+    const keyword = tokens[i].trim().toLowerCase();
+    if (keyword === 'center') return null;
+    const isX = keyword === 'left' || keyword === 'right';
+    const isY = keyword === 'top' || keyword === 'bottom';
+    if (!isX && !isY) return null;
+    const axis = isX ? 'x' : 'y';
+    const freeSpace = axis === 'x' ? contentW - concreteW : contentH - concreteH;
+    let spec = axisSpecFromCanonicalToken(keyword, axis, freeSpace);
+    let consumed = 1;
+    if (spec && i + 1 < tokens.length) {
+      const offsetLen = parseLength(tokens[i + 1]);
+      if (offsetLen && offsetLen.unit !== 'auto' && offsetLen.unit !== 'none') {
+        spec = edgeOffsetSpec(keyword, axis, offsetLen, freeSpace);
+        consumed = 2;
+      }
     }
-    const spec = keywordOffsetSpec(group.keyword, group.cls, group.offsetToken);
-    if (spec === null) return null;
-    if (group.cls === 'x') {
-      if (xSpec !== null) return null;
+    if (!spec) return null;
+    if (axis === 'x') {
+      if (xSpec) return null;
       xSpec = spec;
     } else {
-      if (ySpec !== null) return null;
+      if (ySpec) return null;
       ySpec = spec;
     }
+    i += consumed;
   }
-  for (const group of flexGroups) {
-    const axis = xSpec === null ? 'x' : 'y';
-    const spec = keywordOffsetSpec(group.keyword, axis, group.offsetToken);
-    if (spec === null) return null;
-    if (axis === 'x') xSpec = spec;
-    else ySpec = spec;
-  }
-  if (xSpec === null || ySpec === null) return null;
-  return { xSpec, ySpec };
+  return xSpec && ySpec ? { xSpec, ySpec } : null;
 }
 
-function positionTokenSequenceSpecs(tokens) {
-  if (!tokens || tokens.length === 0) return null;
-  if (tokens.some((token) => positionTokenAxis(token) === 'unknown')) return null;
-  if (tokens.length === 1) {
-    const token = tokens[0];
-    if (positionTokenAxis(token) === 'y') return { xSpec: null, ySpec: positionTokenSpec(token, 'y') };
-    return { xSpec: positionTokenSpec(token, 'x'), ySpec: null };
+function specsFromCanonicalString(text, contentW, contentH, concreteW, concreteH) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const canonical = parseBackgroundPosition(trimmed);
+  return canonical === null ? null : specsFromCanonicalText(canonical, contentW, contentH, concreteW, concreteH);
+}
+
+function specsFromTokenList(tokens, contentW, contentH, concreteW, concreteH) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return null;
+  return specsFromCanonicalString(tokens.join(' '), contentW, contentH, concreteW, concreteH);
+}
+
+function specForSingleComponent(raw, axis, freeSpace) {
+  if (raw === undefined || raw === null) return null;
+  let text;
+  try {
+    text = String(raw).trim();
+  } catch (_toStringError) {
+    return 'invalid';
   }
-  if (tokens.length === 2) return positionTwoValueSpecs(tokens);
-  if (tokens.length === 4) return positionFourValueSpecs(tokens);
-  return null;
+  if (text === '') return null;
+  const lower = text.replace(/\s+/g, ' ').toLowerCase();
+  if (['left', 'right', 'top', 'bottom', 'center', 'start', 'end'].includes(lower)) {
+    const pct = keywordPercentForAxis(lower, axis);
+    return pct === null ? 'invalid' : { percent: pct };
+  }
+  const parts = splitValueTokens(text);
+  if (parts.length !== 1) {
+    const edge = parts[0] ? parts[0].trim().toLowerCase() : '';
+    const basePct = keywordPercentForAxis(edge, axis);
+    if (parts.length === 2 && basePct !== null) {
+      const offsetLen = parseLength(parts[1]);
+      if (!offsetLen || offsetLen.unit === 'auto' || offsetLen.unit === 'none') return 'invalid';
+      const spec = edgeOffsetSpec(edge, axis, offsetLen, freeSpace);
+      return spec || 'invalid';
+    }
+    return 'invalid';
+  }
+  const len = parseLength(parts[0]);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return 'invalid';
+  return canonicalLengthToSpec(len, freeSpace, freeSpace) || 'invalid';
 }
 
 function specToOffset(spec, freeSpace) {
@@ -606,36 +634,21 @@ export function resolveObjectPositionOffsets(position, contentWidth, contentHeig
       for (let i = 0; i < position.length; i += 1) {
         let entry;
         try { entry = position[i]; } catch (_entryError) { entry = undefined; }
-        tokens.push(entry === undefined || entry === null ? '' : String(entry).trim().toLowerCase());
+        tokens.push(entry === undefined || entry === null ? '' : String(entry));
       }
-      if (tokens.length === 2 && !tokens.some((token) => token.includes(' '))) {
-        const xSpec = positionTokenSpec(tokens[0], 'x');
-        const ySpec = positionTokenSpec(tokens[1], 'y');
-        if (xSpec && ySpec) return offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH);
-        return fallback;
-      }
-      const specs = positionTokenSequenceSpecs(tokens.filter(Boolean));
+      const specs = specsFromTokenList(tokens.filter((token) => token.trim() !== ''), contentW, contentH, concreteW, concreteH);
       return specs ? offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
     }
     if (typeof position === 'object') {
       const xRaw = safeGetValue(position, 'x') !== undefined ? safeGetValue(position, 'x') : safeGetValue(position, '0');
       const yRaw = safeGetValue(position, 'y') !== undefined ? safeGetValue(position, 'y') : safeGetValue(position, '1');
-      let xSpec = null;
-      let ySpec = null;
-      if (xRaw !== undefined && xRaw !== null && String(xRaw).trim() !== '') {
-        xSpec = positionTokenSpec(String(xRaw), 'x');
-        if (xSpec === null) return fallback;
-      }
-      if (yRaw !== undefined && yRaw !== null && String(yRaw).trim() !== '') {
-        ySpec = positionTokenSpec(String(yRaw), 'y');
-        if (ySpec === null) return fallback;
-      }
+      const xSpec = specForSingleComponent(xRaw, 'x', contentW - concreteW);
+      const ySpec = specForSingleComponent(yRaw, 'y', contentH - concreteH);
+      if (xSpec === 'invalid' || ySpec === 'invalid') return fallback;
       return offsetsFromSpecs(xSpec, ySpec, contentW, contentH, concreteW, concreteH);
     }
     if (typeof position !== 'string') return fallback;
-    const tokens = position.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    if (tokens.length === 0) return fallback;
-    const specs = positionTokenSequenceSpecs(tokens);
+    const specs = specsFromCanonicalString(position, contentW, contentH, concreteW, concreteH);
     return specs ? offsetsFromSpecs(specs.xSpec, specs.ySpec, contentW, contentH, concreteW, concreteH) : fallback;
   } catch (_positionError) {
     return fallback;

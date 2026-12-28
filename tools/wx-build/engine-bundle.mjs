@@ -33,7 +33,15 @@ import {
 } from '../wx-ir-audit/vendor/acorn/acorn.mjs';
 
 export const ENGINE_BUNDLE_SCHEMA_VERSION = 'audit-wx-engine-bundle/1';
-export const ENGINE_BUNDLE_PACKAGE_PATH = 'shared/audit-engine.js';
+// Phase E canonical layout (M1491): the bundle is the `audit-engine` subpackage
+// root `game.js` — WeChat auto-executes subpackage root JS on loadSubpackage and
+// the bundle attaches its export namespace onto the documented global slot below
+// so the tiny main launcher can reach createWxEntry / createWxAirBoot without any
+// multi-MB engine JS in the main package.
+export const ENGINE_BUNDLE_PACKAGE_PATH = 'audit-engine/game.js';
+export const ENGINE_BUNDLE_SUBPACKAGE_NAME = 'audit-engine';
+export const ENGINE_BUNDLE_SUBPACKAGE_ROOT = 'audit-engine';
+export const ENGINE_BUNDLE_GLOBAL_KEY = '__AUDIT_WX_AIR_ENGINE__';
 export const ENGINE_BUNDLE_TARGET_ECMA_VERSION = 2018;
 export const ENGINE_BUNDLE_EVIDENCE_LAYER = 'L1-static-file-bytes-only';
 
@@ -449,8 +457,9 @@ function validateEs2018Script(code, label, codeKind) {
 }
 
 // 单模块转换：输入 record { source, ast, relPath, depMap }；返回模块体、工厂代码与降级统计。
-function transformModule(record) {
+function transformModule(record, cyclicDepIds) {
   const { source, ast, relPath, depMap } = record;
+  const cyclicDeps = cyclicDepIds || null;
   const editor = new SourceEdits(source);
   const counts = {
     nullishCoalescing: 0,
@@ -688,7 +697,10 @@ function transformModule(record) {
     }
   };
 
-  for (const stmt of ast.body) walk(stmt, moduleScope);
+  for (const stmt of ast.body) {
+    if (record.skipStarts && record.skipStarts.has(stmt.start)) continue;
+    walk(stmt, moduleScope);
+  }
 
   // ---- ESM -> CommonJS 模块工厂改写（顶层语句）----
   const depsUsed = [];
@@ -740,6 +752,10 @@ function transformModule(record) {
   const exportedNames = [];
 
   for (const stmt of ast.body) {
+    if (record.skipStarts && record.skipStarts.has(stmt.start)) {
+      editor.addReplace(stmt.start, stmt.end, '');
+      continue;
+    }
     switch (stmt.type) {
       case 'ImportDeclaration': {
         const depId = depIdOf(stmt);
@@ -883,10 +899,24 @@ function transformModule(record) {
     factoryLines.push(`  __exportAll(exports, ${depVar(depId)});`);
   }
   if (importBindings.length > 0) {
-    const decls = importBindings.map((item) => (item.imported === '*'
-      ? `${item.local} = ${depVar(item.depId)}`
-      : `${item.local} = ${depVar(item.depId)}[${JSON.stringify(item.imported)}]`));
-    factoryLines.push(`  var ${decls.join(', ')};`);
+    const eagerDecls = [];
+    const lateBindings = [];
+    for (const item of importBindings) {
+      if (item.imported !== '*' && cyclicDeps && cyclicDeps.has(item.depId)) {
+        lateBindings.push(item);
+        eagerDecls.push(item.local);
+      } else if (item.imported === '*') {
+        eagerDecls.push(`${item.local} = ${depVar(item.depId)}`);
+      } else {
+        eagerDecls.push(`${item.local} = ${depVar(item.depId)}[${JSON.stringify(item.imported)}]`);
+      }
+    }
+    factoryLines.push(`  var ${eagerDecls.join(', ')};`);
+    for (const item of lateBindings) {
+      factoryLines.push(
+        `  __registerLateBinding(${item.depId}, function () { ${item.local} = ${depVar(item.depId)}[${JSON.stringify(item.imported)}]; });`,
+      );
+    }
   }
   for (const line of body.split('\n')) {
     factoryLines.push(line.length > 0 ? `  ${line}` : '');
@@ -957,6 +987,326 @@ function collectModuleSpecifiers(ast) {
   return specs;
 }
 
+// ---- Phase E 安全桶模块裁剪（仅纯 re-export barrel 的未用导出边）----
+// 纯 barrel（模块体全部是 `export ... from` 且无本地声明/副作用）在被消费时，
+// 只保留提供「被导入名字」的 re-export 语句；因此只经由未用桶导出可达的纯声明
+// 模块（如 air-contracts 的 validate/side-records、gpu-uploader 的 renderer-stats）
+// 会从 bundle 图里整体裁掉。非 barrel 模块的 import / re-export 边从不裁剪，
+// 语义与副作用保持逐字一致。
+function buildExportInfo(record) {
+  const own = new Map();
+  const reexports = [];
+  const stars = [];
+  const namespaces = [];
+  for (const stmt of record.ast.body) {
+    if (stmt.type === 'ExportNamedDeclaration') {
+      if (stmt.declaration) {
+        const decl = stmt.declaration;
+        const names = [];
+        if (decl.type === 'VariableDeclaration') {
+          for (const declarator of decl.declarations) collectPatternNames(declarator.id, names);
+        } else if ((decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') && decl.id) {
+          names.push(decl.id.name);
+        }
+        for (const name of names) own.set(name, true);
+      } else if (stmt.source) {
+        const depId = record.depMap.get(stmt.source.value);
+        for (const spec of stmt.specifiers || []) {
+          const imported = unwrapExportName(spec.local);
+          const exported = unwrapExportName(spec.exported);
+          if (imported !== null && exported !== null && depId !== undefined) {
+            reexports.push({ exported, imported, depId });
+          }
+        }
+      } else {
+        for (const spec of stmt.specifiers || []) {
+          const exported = unwrapExportName(spec.exported);
+          if (exported !== null) own.set(exported, true);
+        }
+      }
+    } else if (stmt.type === 'ExportDefaultDeclaration') {
+      own.set('default', true);
+    } else if (stmt.type === 'ExportAllDeclaration') {
+      const depId = record.depMap.get(stmt.source.value);
+      if (depId === undefined) continue;
+      const exported = unwrapExportName(stmt.exported);
+      if (exported !== null) namespaces.push({ exported, depId });
+      else stars.push(depId);
+    }
+  }
+  return { own, reexports, stars, namespaces };
+}
+
+function isPureBarrelRecord(record) {
+  const body = record.ast.body;
+  if (!body || body.length === 0) return false;
+  let sawExportFrom = false;
+  for (const stmt of body) {
+    if (stmt.type === 'ExportAllDeclaration') { sawExportFrom = true; continue; }
+    if (stmt.type === 'ExportNamedDeclaration' && stmt.source) { sawExportFrom = true; continue; }
+    return false;
+  }
+  return sawExportFrom;
+}
+
+function pruneUnusedBarrelReExports(loadedModules, entryId) {
+  const exportInfo = new Map();
+  const pureBarrel = new Set();
+  for (const rec of loadedModules) {
+    exportInfo.set(rec.id, buildExportInfo(rec));
+    if (isPureBarrelRecord(rec)) pureBarrel.add(rec.id);
+  }
+  const allNamesCache = new Map();
+  const allExportNames = (id, visiting) => {
+    if (allNamesCache.has(id)) return allNamesCache.get(id);
+    const seen = visiting || new Set();
+    if (seen.has(id)) return new Set();
+    seen.add(id);
+    const info = exportInfo.get(id);
+    const names = new Set();
+    for (const name of info.own.keys()) names.add(name);
+    for (const r of info.reexports) names.add(r.exported);
+    for (const ns of info.namespaces) names.add(ns.exported);
+    for (const depId of info.stars) {
+      for (const name of allExportNames(depId, seen)) names.add(name);
+    }
+    seen.delete(id);
+    allNamesCache.set(id, names);
+    return names;
+  };
+
+  const reachable = new Set([entryId]);
+  const requiredAll = new Set([entryId]);
+  const requiredNames = new Map();
+  const addReq = (id, name) => {
+    if (requiredAll.has(id)) return false;
+    let set = requiredNames.get(id);
+    if (!set) { set = new Set(); requiredNames.set(id, set); }
+    if (set.has(name)) return false;
+    set.add(name);
+    return true;
+  };
+  const addAll = (id) => {
+    if (requiredAll.has(id)) return false;
+    requiredAll.add(id);
+    requiredNames.delete(id);
+    return true;
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const rec of loadedModules) {
+      if (!reachable.has(rec.id)) continue;
+      const isAll = requiredAll.has(rec.id);
+      const needed = requiredNames.get(rec.id) || null;
+      const barrel = pureBarrel.has(rec.id);
+      for (const stmt of rec.ast.body) {
+        if (stmt.type === 'ImportDeclaration') {
+          const depId = rec.depMap.get(stmt.source.value);
+          if (depId === undefined) continue;
+          if (!reachable.has(depId)) { reachable.add(depId); changed = true; }
+          const specs = stmt.specifiers || [];
+          if (specs.length === 0) {
+            if (addAll(depId)) changed = true;
+            continue;
+          }
+          for (const spec of specs) {
+            if (spec.type === 'ImportDefaultSpecifier') {
+              if (addReq(depId, 'default')) changed = true;
+            } else if (spec.type === 'ImportNamespaceSpecifier') {
+              if (addAll(depId)) changed = true;
+            } else {
+              const imported = unwrapExportName(spec.imported);
+              if (imported !== null && addReq(depId, imported)) changed = true;
+            }
+          }
+        } else if (stmt.type === 'ExportNamedDeclaration' && stmt.source) {
+          const depId = rec.depMap.get(stmt.source.value);
+          if (depId === undefined) continue;
+          let keep = isAll || !barrel;
+          for (const spec of stmt.specifiers || []) {
+            const imported = unwrapExportName(spec.local);
+            const exported = unwrapExportName(spec.exported);
+            if (imported === null || exported === null) {
+              if (barrel) keep = true;
+              continue;
+            }
+            if (isAll || (needed && needed.has(exported))) {
+              keep = true;
+              if (addReq(depId, imported)) changed = true;
+            }
+          }
+          if (keep && !reachable.has(depId)) { reachable.add(depId); changed = true; }
+        } else if (stmt.type === 'ExportAllDeclaration') {
+          const depId = rec.depMap.get(stmt.source.value);
+          if (depId === undefined) continue;
+          const exportedNs = unwrapExportName(stmt.exported);
+          if (exportedNs !== null) {
+            if (isAll || !barrel || (needed && needed.has(exportedNs))) {
+              if (!reachable.has(depId)) { reachable.add(depId); changed = true; }
+              if (addAll(depId)) changed = true;
+            }
+          } else if (isAll) {
+            if (!reachable.has(depId)) { reachable.add(depId); changed = true; }
+            if (addAll(depId)) changed = true;
+          } else if (!barrel) {
+            if (!reachable.has(depId)) { reachable.add(depId); changed = true; }
+            if (needed && needed.size > 0) {
+              const depNames = allExportNames(depId);
+              for (const name of needed) {
+                if (depNames.has(name) && addReq(depId, name)) changed = true;
+              }
+            }
+          } else if (needed && needed.size > 0) {
+            const depNames = allExportNames(depId);
+            let any = false;
+            for (const name of needed) {
+              if (depNames.has(name)) {
+                any = true;
+                if (addReq(depId, name)) changed = true;
+              }
+            }
+            if (any && !reachable.has(depId)) { reachable.add(depId); changed = true; }
+          }
+        }
+      }
+    }
+  }
+
+  const skipByRecord = new Map();
+  for (const id of pureBarrel) {
+    if (!reachable.has(id)) continue;
+    const rec = loadedModules[id];
+    const isAll = requiredAll.has(id);
+    const needed = requiredNames.get(id) || new Set();
+    const skip = new Set();
+    for (const stmt of rec.ast.body) {
+      if (stmt.type === 'ExportNamedDeclaration' && stmt.source) {
+        let keep = isAll;
+        if (!keep) {
+          for (const spec of stmt.specifiers || []) {
+            const exported = unwrapExportName(spec.exported);
+            if (exported === null || needed.has(exported)) { keep = true; break; }
+          }
+        }
+        if (!keep) skip.add(stmt.start);
+      } else if (stmt.type === 'ExportAllDeclaration') {
+        const depId = rec.depMap.get(stmt.source.value);
+        const exportedNs = unwrapExportName(stmt.exported);
+        let keep = isAll;
+        if (!keep && exportedNs !== null) keep = needed.has(exportedNs);
+        if (!keep && exportedNs === null && depId !== undefined) {
+          const depNames = allExportNames(depId);
+          for (const name of needed) {
+            if (depNames.has(name)) { keep = true; break; }
+          }
+        }
+        if (!keep) skip.add(stmt.start);
+      }
+    }
+    skipByRecord.set(id, skip);
+  }
+
+  const finalReachable = new Set();
+  const stack = [entryId];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (finalReachable.has(id)) continue;
+    finalReachable.add(id);
+    const rec = loadedModules[id];
+    const skip = skipByRecord.get(id);
+    for (const stmt of rec.ast.body) {
+      if (skip && skip.has(stmt.start)) continue;
+      if (stmt.source && (stmt.type === 'ImportDeclaration' || stmt.type === 'ExportAllDeclaration' || stmt.type === 'ExportNamedDeclaration')) {
+        const depId = rec.depMap.get(stmt.source.value);
+        if (depId !== undefined && !finalReachable.has(depId)) stack.push(depId);
+      }
+    }
+  }
+
+  const keptIds = [];
+  for (const rec of loadedModules) {
+    if (finalReachable.has(rec.id)) keptIds.push(rec.id);
+  }
+  const idMap = new Map();
+  keptIds.forEach((oldId, index) => idMap.set(oldId, index));
+  return keptIds.map((oldId) => {
+    const rec = loadedModules[oldId];
+    const newDepMap = new Map();
+    for (const [spec, oldDepId] of rec.depMap) {
+      const mapped = idMap.get(oldDepId);
+      if (mapped !== undefined) newDepMap.set(spec, mapped);
+    }
+    return {
+      id: idMap.get(oldId),
+      absPath: rec.absPath,
+      relPath: rec.relPath,
+      source: rec.source,
+      ast: rec.ast,
+      depMap: newDepMap,
+      skipStarts: skipByRecord.get(oldId) || null,
+    };
+  });
+}
+
+// Tarjan SCC over the pruned module graph: map module id -> Set of direct
+// dependency ids that are in the same SCC (i.e. cyclic import edges).
+function computeSameComponentDeps(modules) {
+  const byId = new Map(modules.map((m) => [m.id, m]));
+  const index = new Map();
+  const low = new Map();
+  const onStack = new Set();
+  const stack = [];
+  const componentOf = new Map();
+  let counter = 0;
+  let componentCounter = 0;
+  const strong = (v) => {
+    index.set(v, counter);
+    low.set(v, counter);
+    counter += 1;
+    stack.push(v);
+    onStack.add(v);
+    const deps = [];
+    for (const depId of byId.get(v).depMap.values()) {
+      if (byId.has(depId)) deps.push(depId);
+    }
+    for (const w of deps) {
+      if (!index.has(w)) {
+        strong(w);
+        low.set(v, Math.min(low.get(v), low.get(w)));
+      } else if (onStack.has(w)) {
+        low.set(v, Math.min(low.get(v), index.get(w)));
+      }
+    }
+    if (low.get(v) === index.get(v)) {
+      const cid = componentCounter;
+      componentCounter += 1;
+      for (;;) {
+        const w = stack.pop();
+        onStack.delete(w);
+        componentOf.set(w, cid);
+        if (w === v) break;
+      }
+    }
+  };
+  for (const m of modules) {
+    if (!index.has(m.id)) strong(m.id);
+  }
+  const sizes = new Map();
+  for (const cid of componentOf.values()) sizes.set(cid, (sizes.get(cid) || 0) + 1);
+  const out = new Map();
+  for (const m of modules) {
+    const cid = componentOf.get(m.id);
+    if (sizes.get(cid) <= 1) continue;
+    const cyclic = new Set();
+    for (const depId of m.depMap.values()) {
+      if (byId.has(depId) && componentOf.get(depId) === cid) cyclic.add(depId);
+    }
+    if (cyclic.size > 0) out.set(m.id, cyclic);
+  }
+  return out;
+}
+
 // 主入口：bundleEngine({ cwd, entry, rootDir, minifyWhitespace?, minifyProfile? })
 // -> 确定性的 ES2018/CommonJS bundle 元数据与源码。M475 起默认对生成源码做
 // 空白/注释压缩（minifyWhitespace: false 显式关闭；minifyProfile 默认
@@ -972,6 +1322,16 @@ export function bundleEngine(options = {}) {
   const minifyProfile = options.minifyProfile === undefined ? 'conservative' : options.minifyProfile;
   if (minifyProfile !== 'conservative' && minifyProfile !== 'all') {
     throw new TypeError('bundleEngine: minifyProfile must be "conservative" or "all"');
+  }
+  if (options.pruneBarrelExports !== undefined && typeof options.pruneBarrelExports !== 'boolean') {
+    throw new TypeError('bundleEngine: pruneBarrelExports must be a boolean');
+  }
+  const pruneBarrels = options.pruneBarrelExports !== false;
+  const attachGlobalKey = options.attachGlobalKey === undefined || options.attachGlobalKey === null
+    ? null
+    : options.attachGlobalKey;
+  if (attachGlobalKey !== null && (typeof attachGlobalKey !== 'string' || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(attachGlobalKey))) {
+    throw new TypeError('bundleEngine: attachGlobalKey must be a valid global property name');
   }
   const cwdAbs = path.resolve(options.cwd || process.cwd());
   const rootAbs = path.resolve(options.rootDir || cwdAbs);
@@ -1003,7 +1363,7 @@ export function bundleEngine(options = {}) {
   };
 
   const moduleByKey = new Map();
-  const modules = [];
+  const loadedModules = [];
 
   const normalizeKey = (absPath) => {
     const resolved = path.resolve(absPath);
@@ -1015,7 +1375,7 @@ export function bundleEngine(options = {}) {
     const existing = moduleByKey.get(key);
     if (existing) return existing.id;
     const record = {
-      id: modules.length,
+      id: loadedModules.length,
       absPath,
       relPath: relOf(absPath),
       source: null,
@@ -1023,7 +1383,7 @@ export function bundleEngine(options = {}) {
       depMap: new Map(),
     };
     moduleByKey.set(key, record);
-    modules.push(record);
+    loadedModules.push(record);
     let source;
     try {
       source = fs.readFileSync(absPath, 'utf8');
@@ -1060,8 +1420,20 @@ export function bundleEngine(options = {}) {
     throw new EngineBundleError('internal: entry module must be module 0', 'WX_BUILD_ENGINE_BUNDLE_FAILED');
   }
 
+  const modules = pruneBarrels
+    ? pruneUnusedBarrelReExports(loadedModules, entryId)
+    : loadedModules;
+
+  // Cyclic ESM dependency handling: for an import binding whose target module
+  // sits in the same strongly-connected component, native ESM uses live
+  // bindings (importers only read them after the target body ran). The
+  // CommonJS-style eager snapshot would hit the target's TDZ export getter
+  // while the target is still evaluating, so those bindings are applied by a
+  // late-binding callback once the target module factory completes.
+  const sameComponentDeps = computeSameComponentDeps(modules);
+
   const transformedModules = modules.map((record) => {
-    const transformed = transformModule(record);
+    const transformed = transformModule(record, sameComponentDeps.get(record.id));
     return { record, ...transformed };
   });
 
@@ -1096,14 +1468,31 @@ export function bundleEngine(options = {}) {
     `// modules: ${transformedModules.length}`,
   ].join('\n');
 
-  const code = [
-    header,
-    '(function () {',
-    "  'use strict';",
-    '  var __modules = [',
-    moduleBlocks.join('\n'),
-    '  ];',
-    '  var __cache = [];',
+  const hasLateBindings = sameComponentDeps.size > 0;
+  const runtimePreludeLines = hasLateBindings ? [
+    '  var __completed = [];',
+    '  var __lateWaiters = [];',
+    '  function __registerLateBinding(targetId, apply) {',
+    '    if (__completed[targetId]) { apply(); return; }',
+    '    if (!__lateWaiters[targetId]) __lateWaiters[targetId] = [];',
+    '    __lateWaiters[targetId].push(apply);',
+    '  }',
+    '  function __require(id) {',
+    '    if (__cache[id]) return __cache[id].exports;',
+    '    var factory = __modules[id];',
+    "    if (typeof factory !== 'function') throw new Error('audit-engine bundle: unknown module id ' + id);",
+    '    var module = { id: id, exports: {} };',
+    '    __cache[id] = module;',
+    '    factory(module, module.exports, __require);',
+    '    __completed[id] = true;',
+    '    var waiters = __lateWaiters[id];',
+    '    if (waiters) {',
+    '      __lateWaiters[id] = null;',
+    '      for (var w = 0; w < waiters.length; w += 1) waiters[w]();',
+    '    }',
+    '    return module.exports;',
+    '  }',
+  ] : [
     '  function __require(id) {',
     '    if (__cache[id]) return __cache[id].exports;',
     '    var factory = __modules[id];',
@@ -1113,6 +1502,17 @@ export function bundleEngine(options = {}) {
     '    factory(module, module.exports, __require);',
     '    return module.exports;',
     '  }',
+  ];
+
+  const code = [
+    header,
+    '(function () {',
+    "  'use strict';",
+    '  var __modules = [',
+    moduleBlocks.join('\n'),
+    '  ];',
+    '  var __cache = [];',
+    ...runtimePreludeLines,
     '  function __exportBinding(target, name, getter) {',
     '    Object.defineProperty(target, name, { enumerable: true, configurable: true, get: getter });',
     '  }',
@@ -1129,6 +1529,13 @@ export function bundleEngine(options = {}) {
     "  if (typeof module !== 'undefined' && module && typeof module === 'object') {",
     '    module.exports = __entry;',
     '  }',
+    ...(attachGlobalKey === null ? [] : [
+      `  var __auditGlobal = (typeof GameGlobal !== 'undefined' && GameGlobal) ? GameGlobal : (typeof globalThis !== 'undefined' ? globalThis : null);`,
+      `  if (__auditGlobal) { __auditGlobal[${JSON.stringify(attachGlobalKey)}] = __entry; }`,
+      `  if (typeof GameGlobal !== 'undefined' && GameGlobal && typeof globalThis !== 'undefined' && globalThis && globalThis !== GameGlobal) {`,
+      `    globalThis[${JSON.stringify(attachGlobalKey)}] = __entry;`,
+      '  }',
+    ]),
     '})();',
     '',
   ].join('\n');
@@ -1190,6 +1597,9 @@ export function bundleEngine(options = {}) {
     bytes: Buffer.byteLength(finalCode, 'utf8'),
     sha256: sha256Hex(finalCode),
     moduleCount: transformedModules.length,
+    loadedModuleCount: loadedModules.length,
+    prunedModuleCount: loadedModules.length - transformedModules.length,
+    attachGlobalKey: attachGlobalKey || null,
     modules: moduleMeta,
     downgrades,
     minified: minifyEnabled,

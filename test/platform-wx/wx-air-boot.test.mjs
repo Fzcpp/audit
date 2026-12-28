@@ -1,0 +1,1440 @@
+// M1480: WeChat wx-air-boot on the shared AIR1 single-tree stack (L1-static-host-shim).
+// Pure Node only: mock WebGL2 context + mock wx host + committed audit_font_shaper.wasm
+// bridged through mock WXWebAssembly; no Chrome, no browser, no WeChat DevTools.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  WX_AIR_BOOT_ERROR_CODES,
+  WX_AIR_BOOT_EVIDENCE_LAYER,
+  WX_AIR_BOOT_SCHEMA_VERSION,
+  WxAirBootError,
+  createWxAirBoot,
+} from '../../src/platform/wx/wx-air-boot.mjs';
+import { WX_AIR_FONT_PACKAGE_PATH } from '../../src/platform/wx/wx-air-font.mjs';
+import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
+const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs');
+const WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+
+function readWasmBytes() {
+  const buf = fs.readFileSync(WASM_PATH);
+  return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+}
+
+// ---------------------------------------------------------------------------
+// Full mock WebGL2 (adapted from test/air-assembly/mock-gl.mjs; pure JS)
+// ---------------------------------------------------------------------------
+function createMockGL2(overrides = {}) {
+  const constants = {
+    DEPTH_TEST: 0x0b71,
+    CULL_FACE: 0x0b44,
+    SCISSOR_TEST: 0x0c11,
+    STENCIL_TEST: 0x0b90,
+    BLEND: 0x0be2,
+    ONE: 1,
+    ZERO: 0,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    FUNC_ADD: 0x8006,
+    MAX: 0x8008,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    STREAM_DRAW: 0x88e0,
+    FLOAT: 0x1406,
+    UNSIGNED_BYTE: 0x1401,
+    TRIANGLES: 0x0004,
+    TRIANGLE_STRIP: 0x0005,
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    NEAREST: 0x2600,
+    LINEAR: 0x2601,
+    CLAMP_TO_EDGE: 0x812f,
+    RGBA: 0x1908,
+    RGBA8: 0x8058,
+    RGBA32F: 0x8814,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    VERTEX_ARRAY_BINDING: 0x85b5,
+    ARRAY_BUFFER_BINDING: 0x8894,
+    ACTIVE_TEXTURE: 0x84e0,
+    TEXTURE_BINDING_2D: 0x8069,
+    CURRENT_PROGRAM: 0x8b8d,
+    VIEWPORT: 0x0ba2,
+    COLOR_WRITEMASK: 0x0c23,
+    BLEND_SRC_RGB: 0x80c9,
+    BLEND_DST_RGB: 0x80c8,
+    BLEND_SRC_ALPHA: 0x80cb,
+    BLEND_DST_ALPHA: 0x80ca,
+    BLEND_EQUATION_RGB: 0x8009,
+    BLEND_EQUATION_ALPHA: 0x883d,
+    SCISSOR_BOX: 0x0c10,
+  };
+
+  const calls = [];
+  const byMethod = Object.create(null);
+  const state = {
+    currentProgram: null,
+    boundVao: null,
+    arrayBuffer: null,
+    activeTextureUnit: constants.TEXTURE0,
+    textureUnits: new Map(),
+    enabledCaps: new Set(),
+    blendFunc: null,
+    blendEquation: constants.FUNC_ADD,
+    blendEquationAlpha: constants.FUNC_ADD,
+    colorMask: [true, true, true, true],
+    clearColor: null,
+    viewport: [0, 0, 300, 150],
+    scissor: null,
+    clearCalls: [],
+    programsUsed: [],
+    draws: [],
+    uploads: [],
+    texUploads: [],
+    vaos: new Map(),
+  };
+
+  let idSeq = 1;
+  function makeHandle(kind, extra) {
+    return { __mockGlObject: true, kind, id: idSeq++, ...(extra || {}) };
+  }
+  function getVaoRecord(vao) {
+    if (!vao) return null;
+    let rec = state.vaos.get(vao);
+    if (!rec) {
+      rec = { attribs: new Map(), elementBuffer: null };
+      state.vaos.set(vao, rec);
+    }
+    return rec;
+  }
+  function record(method, args, result) {
+    calls.push({ method, args, result });
+    if (!byMethod[method]) byMethod[method] = [];
+    byMethod[method].push(args);
+  }
+  function toBytes(data) {
+    if (data instanceof ArrayBuffer) return new Uint8Array(data);
+    if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    if (Array.isArray(data)) return new Uint8Array(data);
+    return new Uint8Array(0);
+  }
+
+  const gl = {
+    ...constants,
+    calls,
+    byMethod,
+    state,
+    failCompile: false,
+    failLink: false,
+    shaderInfoLogText: overrides.shaderInfoLogText || 'MOCK_SHADER_COMPILE_ERROR_LOG',
+    programInfoLogText: overrides.programInfoLogText || 'MOCK_PROGRAM_LINK_ERROR_LOG',
+    compileOk: true,
+    linkOk: true,
+    callsOf(name) {
+      return byMethod[name] || [];
+    },
+    clearCallLog() {
+      calls.length = 0;
+      for (const key of Object.keys(byMethod)) delete byMethod[key];
+    },
+  };
+
+  const methods = {
+    createVertexArray: () => {
+      const vao = makeHandle('VertexArray');
+      getVaoRecord(vao);
+      return vao;
+    },
+    bindVertexArray: (vao) => {
+      state.boundVao = vao || null;
+      getVaoRecord(state.boundVao);
+    },
+    deleteVertexArray: (vao) => {
+      state.vaos.delete(vao);
+    },
+    createBuffer: () => makeHandle('Buffer', { data: null, bytes: new Uint8Array(0), byteLength: 0 }),
+    deleteBuffer: (buf) => {
+      if (buf) buf.deleted = true;
+    },
+    bindBuffer: (target, buf) => {
+      if (target === constants.ARRAY_BUFFER) state.arrayBuffer = buf || null;
+      if (target === constants.ELEMENT_ARRAY_BUFFER && state.boundVao) {
+        getVaoRecord(state.boundVao).elementBuffer = buf || null;
+      }
+    },
+    bufferData: (target, sizeOrData, usage) => {
+      const buf = target === constants.ARRAY_BUFFER ? state.arrayBuffer : (state.boundVao ? getVaoRecord(state.boundVao).elementBuffer : null);
+      if (buf) {
+        if (typeof sizeOrData === 'number') {
+          buf.byteLength = sizeOrData;
+          buf.bytes = new Uint8Array(sizeOrData);
+          buf.data = null;
+        } else if (sizeOrData && sizeOrData.byteLength !== undefined) {
+          const src = toBytes(sizeOrData);
+          buf.byteLength = src.byteLength;
+          buf.bytes = new Uint8Array(src);
+          buf.data = sizeOrData;
+        }
+        buf.usage = usage;
+      }
+    },
+    bufferSubData: (target, dstByteOffset, data) => {
+      const buf = target === constants.ARRAY_BUFFER ? state.arrayBuffer : null;
+      const src = toBytes(data);
+      if (buf) {
+        if (!buf.subUploads) buf.subUploads = [];
+        buf.subUploads.push({ dstByteOffset, byteLength: src.byteLength, data });
+        if (!buf.bytes || buf.bytes.length < dstByteOffset + src.byteLength) {
+          const grown = new Uint8Array(Math.max(dstByteOffset + src.byteLength, buf.bytes ? buf.bytes.length : 0));
+          if (buf.bytes) grown.set(buf.bytes);
+          buf.bytes = grown;
+          buf.byteLength = grown.length;
+        }
+        buf.bytes.set(src, dstByteOffset);
+      }
+      state.uploads.push({ target, dstByteOffset, byteLength: src.byteLength, data });
+    },
+    enableVertexAttribArray: (loc) => {
+      const rec = getVaoRecord(state.boundVao);
+      if (!rec) return;
+      const a = rec.attribs.get(loc) || { location: loc };
+      a.enabled = true;
+      rec.attribs.set(loc, a);
+    },
+    disableVertexAttribArray: (loc) => {
+      const rec = getVaoRecord(state.boundVao);
+      if (!rec) return;
+      const a = rec.attribs.get(loc) || { location: loc };
+      a.enabled = false;
+      rec.attribs.set(loc, a);
+    },
+    vertexAttribPointer: (loc, size, type, normalized, stride, offset) => {
+      const rec = getVaoRecord(state.boundVao);
+      if (!rec) return;
+      const a = rec.attribs.get(loc) || { location: loc };
+      Object.assign(a, {
+        size,
+        type,
+        normalized,
+        stride,
+        offset,
+        buffer: state.arrayBuffer,
+      });
+      rec.attribs.set(loc, a);
+    },
+    vertexAttribDivisor: (loc, divisor) => {
+      const rec = getVaoRecord(state.boundVao);
+      if (!rec) return;
+      const a = rec.attribs.get(loc) || { location: loc };
+      a.divisor = divisor;
+      rec.attribs.set(loc, a);
+    },
+    drawArrays: (mode, first, count) => {
+      state.draws.push({ type: 'drawArrays', mode, first, count, instances: 1 });
+    },
+    drawArraysInstanced: (mode, first, count, instanceCount) => {
+      const vaoAttribs = [];
+      const rec = state.vaos.get(state.boundVao);
+      if (rec) {
+        for (const [loc, a] of rec.attribs) {
+          if (!a.enabled) continue;
+          vaoAttribs.push({
+            location: loc,
+            size: a.size,
+            type: a.type,
+            normalized: a.normalized,
+            stride: a.stride,
+            offset: a.offset,
+            divisor: a.divisor || 0,
+            buffer: a.buffer || null,
+          });
+        }
+      }
+      state.draws.push({
+        type: 'drawArraysInstanced',
+        mode,
+        first,
+        count,
+        instances: instanceCount,
+        vao: state.boundVao,
+        program: state.currentProgram,
+        vaoAttribs,
+      });
+    },
+    createShader: (type) => makeHandle('Shader', { type, source: '', compiled: true }),
+    shaderSource: (shader, source) => {
+      shader.source = source;
+    },
+    compileShader: (shader) => {
+      shader.compiled = gl.compileOk && !gl.failCompile;
+    },
+    getShaderParameter: (shader, pname) => {
+      if (pname === constants.COMPILE_STATUS) return shader.compiled !== false;
+      return true;
+    },
+    getShaderInfoLog: (shader) => (shader.compiled === false ? gl.shaderInfoLogText : ''),
+    deleteShader: (shader) => {
+      shader.deleted = true;
+    },
+    createProgram: () => makeHandle('Program', { shaders: [], linked: true, uniforms: new Map() }),
+    attachShader: (program, shader) => {
+      program.shaders.push(shader);
+    },
+    detachShader: () => {},
+    linkProgram: (program) => {
+      program.linked = gl.linkOk && !gl.failLink;
+    },
+    getProgramParameter: (program, pname) => {
+      if (pname === constants.LINK_STATUS) return program.linked !== false;
+      return true;
+    },
+    getProgramInfoLog: (program) => (program.linked === false ? gl.programInfoLogText : ''),
+    deleteProgram: (program) => {
+      program.deleted = true;
+    },
+    useProgram: (program) => {
+      state.currentProgram = program || null;
+      state.programsUsed.push(program || null);
+    },
+    getUniformLocation: (program, name) => {
+      if (!program.uniforms.has(name)) {
+        program.uniforms.set(name, { __mockUniform: true, program: program.id, name });
+      }
+      return program.uniforms.get(name);
+    },
+    uniform1i: (loc, v0) => {
+      if (loc) state[`uniform_${loc.name}`] = v0;
+    },
+    uniform1f: (loc, v0) => {
+      if (loc) state[`uniform_${loc.name}`] = v0;
+    },
+    uniform2f: (loc, v0, v1) => {
+      if (loc) state[`uniform_${loc.name}`] = [v0, v1];
+    },
+    viewport: (x, y, w, h) => {
+      state.viewport = [x, y, w, h];
+    },
+    clearColor: (r, g, b, a) => {
+      state.clearColor = [r, g, b, a];
+    },
+    clear: (mask) => {
+      state.clearCalls.push(mask);
+    },
+    enable: (cap) => {
+      state.enabledCaps.add(cap);
+    },
+    disable: (cap) => {
+      state.enabledCaps.delete(cap);
+    },
+    isEnabled: (cap) => state.enabledCaps.has(cap),
+    blendFunc: (sf, df) => {
+      state.blendFunc = [sf, df, sf, df];
+    },
+    blendFuncSeparate: (sr, dr, sa, da) => {
+      state.blendFunc = [sr, dr, sa, da];
+    },
+    blendEquation: (mode) => {
+      state.blendEquation = mode;
+      state.blendEquationAlpha = mode;
+    },
+    blendEquationSeparate: (modeRGB, modeAlpha) => {
+      state.blendEquation = modeRGB;
+      state.blendEquationAlpha = modeAlpha;
+    },
+    colorMask: (r, g, b, a) => {
+      state.colorMask = [Boolean(r), Boolean(g), Boolean(b), Boolean(a)];
+    },
+    scissor: (x, y, w, h) => {
+      state.scissor = [x, y, w, h];
+    },
+    activeTexture: (unit) => {
+      state.activeTextureUnit = unit;
+    },
+    bindTexture: (target, tex) => {
+      if (tex !== null && tex !== undefined && typeof tex !== 'object') {
+        if (!state.invalidTextureBinds) state.invalidTextureBinds = [];
+        state.invalidTextureBinds.push(tex);
+      }
+      if (!state.textureUnits.has(state.activeTextureUnit)) state.textureUnits.set(state.activeTextureUnit, {});
+      state.textureUnits.get(state.activeTextureUnit)[target] = tex || null;
+    },
+    createTexture: () => makeHandle('Texture', { width: 0, height: 0, immutable: false, storageLevels: 0, uploads: [] }),
+    deleteTexture: (tex) => {
+      if (tex) tex.deleted = true;
+    },
+    texStorage2D: (target, levels, internalFormat, width, height) => {
+      const unitMap = state.textureUnits.get(state.activeTextureUnit);
+      const tex = unitMap && unitMap[constants.TEXTURE_2D];
+      if (tex) {
+        tex.immutable = true;
+        tex.storageLevels = levels;
+        tex.internalFormat = internalFormat;
+        tex.allocatedWidth = width;
+        tex.allocatedHeight = height;
+        tex.width = width;
+        tex.height = height;
+      }
+    },
+    texSubImage2D: (...args) => {
+      const unitMap = state.textureUnits.get(state.activeTextureUnit);
+      const tex = unitMap && unitMap[constants.TEXTURE_2D];
+      const pixels = args[args.length - 1];
+      const byteLength = pixels && pixels.byteLength !== undefined ? pixels.byteLength : 0;
+      if (tex) tex.uploads.push(args);
+      state.texUploads.push({ args, byteLength });
+    },
+    texParameteri: (target, pname, param) => {
+      const unitMap = state.textureUnits.get(state.activeTextureUnit);
+      const tex = unitMap && unitMap[constants.TEXTURE_2D];
+      if (tex) {
+        if (!tex.params) tex.params = {};
+        tex.params[pname] = param;
+      }
+    },
+    pixelStorei: () => {},
+    getError: () => 0,
+    getParameter: (pname) => {
+      switch (pname) {
+        case constants.VERTEX_ARRAY_BINDING: return state.boundVao;
+        case constants.ARRAY_BUFFER_BINDING: return state.arrayBuffer;
+        case constants.ACTIVE_TEXTURE: return state.activeTextureUnit;
+        case constants.TEXTURE_BINDING_2D: {
+          const u = state.textureUnits.get(state.activeTextureUnit);
+          return u ? (u[constants.TEXTURE_2D] || null) : null;
+        }
+        case constants.CURRENT_PROGRAM: return state.currentProgram;
+        case constants.VIEWPORT: return state.viewport ? state.viewport.slice() : [0, 0, 300, 150];
+        case constants.COLOR_WRITEMASK: return state.colorMask.slice();
+        case constants.BLEND_SRC_RGB: return state.blendFunc ? state.blendFunc[0] : constants.ONE;
+        case constants.BLEND_DST_RGB: return state.blendFunc ? state.blendFunc[1] : constants.ZERO;
+        case constants.BLEND_SRC_ALPHA: return state.blendFunc ? state.blendFunc[2] : constants.ONE;
+        case constants.BLEND_DST_ALPHA: return state.blendFunc ? state.blendFunc[3] : constants.ZERO;
+        case constants.BLEND_EQUATION_RGB: return state.blendEquation;
+        case constants.BLEND_EQUATION_ALPHA: return state.blendEquationAlpha;
+        case constants.SCISSOR_BOX: return state.scissor ? state.scissor.slice() : [0, 0, 300, 150];
+        default: return undefined;
+      }
+    },
+  };
+
+  for (const [name, fn] of Object.entries(methods)) {
+    gl[name] = (...args) => {
+      const result = fn(...args);
+      record(name, args, result);
+      return result;
+    };
+  }
+
+  return gl;
+}
+
+// Minimal valid TrueType fixture (same synthetic shape as air-font tests):
+// A(65)->adv 600, V(86)->adv 620, U+4E00->adv 1000; upem 1000; ascent 800/descent -200.
+function buildTestTtf() {
+  const unitsPerEm = 1000;
+  const pushU16 = (arr, v) => { arr.push((v >>> 8) & 0xff, v & 0xff); };
+  const pushI16 = (arr, v) => pushU16(arr, v < 0 ? v + 0x10000 : v);
+  const pushU32 = (arr, v) => {
+    arr.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+  };
+  const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
+  const glyphs = [
+    { cp: 65, adv: 600 },
+    { cp: 86, adv: 620 },
+    { cp: 0x4e00, adv: 1000 },
+  ];
+  const glyphCount = glyphs.length;
+  const segCount = glyphCount + 1;
+  const cmapLength = 16 + 8 * segCount;
+  const cmap = bytesOf((b) => {
+    pushU16(b, 0); pushU16(b, 2);
+    pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
+    pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
+    pushU16(b, 4); pushU16(b, cmapLength); pushU16(b, 0);
+    pushU16(b, segCount * 2); pushU16(b, 2); pushU16(b, 2); pushU16(b, 0);
+    for (const g of glyphs) pushU16(b, g.cp);
+    pushU16(b, 0xffff);
+    pushU16(b, 0);
+    for (const g of glyphs) pushU16(b, g.cp);
+    pushU16(b, 0xffff);
+    for (let i = 0; i < glyphCount; i += 1) pushI16(b, (i + 1) - glyphs[i].cp);
+    pushI16(b, 1);
+    for (let i = 0; i < segCount; i += 1) pushU16(b, 0);
+  });
+  const head = bytesOf((b) => {
+    pushU32(b, 0x00010000); pushU32(b, 0x00010000); pushU32(b, 0); pushU32(b, 0x5f0f3cf5);
+    pushU16(b, 0x0003); pushU16(b, unitsPerEm);
+    pushU32(b, 0); pushU32(b, 0); pushU32(b, 0); pushU32(b, 0);
+    pushI16(b, 0); pushI16(b, -200); pushI16(b, 1000); pushI16(b, 800);
+    pushU16(b, 0); pushU16(b, 8); pushI16(b, 2); pushI16(b, 0); pushI16(b, 0);
+  });
+  const hhea = bytesOf((b) => {
+    pushU32(b, 0x00010000);
+    pushI16(b, 800); pushI16(b, -200); pushI16(b, 0);
+    pushU16(b, 1000); pushI16(b, 0); pushI16(b, 0); pushI16(b, 1000);
+    pushI16(b, 1); pushI16(b, 0); pushI16(b, 0);
+    for (let i = 0; i < 4; i += 1) pushI16(b, 0);
+    pushI16(b, 0); pushU16(b, glyphCount + 1);
+  });
+  const maxp = bytesOf((b) => {
+    pushU32(b, 0x00010000); pushU16(b, glyphCount + 1);
+    for (let i = 0; i < 13; i += 1) pushU16(b, 0);
+  });
+  const hmtx = bytesOf((b) => {
+    pushU16(b, 500); pushI16(b, 0);
+    for (const g of glyphs) { pushU16(b, g.adv); pushI16(b, 0); }
+  });
+  const loca = bytesOf((b) => {
+    for (let i = 0; i <= glyphCount + 1; i += 1) pushU16(b, 0);
+  });
+  const kern = bytesOf((b) => {
+    pushU16(b, 0); pushU16(b, 1);
+    pushU16(b, 0); pushU16(b, 26); pushU16(b, 1);
+    pushU16(b, 2); pushU16(b, 12); pushU16(b, 1); pushU16(b, 0);
+    pushU16(b, 1); pushU16(b, 2); pushI16(b, -50);
+    pushU16(b, 2); pushU16(b, 1); pushI16(b, -30);
+  });
+  const tables = [
+    ['cmap', cmap],
+    ['glyf', new Uint8Array(0)],
+    ['head', head],
+    ['hhea', hhea],
+    ['hmtx', hmtx],
+    ['loca', loca],
+    ['maxp', maxp],
+    ['kern', kern],
+  ].sort((a, b) => (a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0)));
+  const numTables = tables.length;
+  let total = 12 + numTables * 16;
+  const offsets = [];
+  for (const [, data] of tables) {
+    offsets.push(total);
+    total += (data.byteLength + 3) & ~3;
+  }
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x00010000, false);
+  dv.setUint16(4, numTables, false);
+  dv.setUint16(6, 64, false);
+  dv.setUint16(8, 0, false);
+  dv.setUint16(10, 0, false);
+  tables.forEach(([tag, data], i) => {
+    const rec = 12 + i * 16;
+    for (let k = 0; k < 4; k += 1) out[rec + k] = tag.charCodeAt(k);
+    dv.setUint32(rec + 8, offsets[i], false);
+    dv.setUint32(12 + i * 16 + 12, data.byteLength, false);
+    out.set(data, offsets[i]);
+  });
+  return out;
+}
+
+const WASM = readWasmBytes();
+const TTF = buildTestTtf();
+
+// ---------------------------------------------------------------------------
+// Mock wx host (canvas/webgl2, FS, fonts, touch, resize, rAF, WXWebAssembly)
+// ---------------------------------------------------------------------------
+function createMockGlyphCanvas() {
+  let font = '';
+  let fillStyle = '';
+  const ctx = {
+    get font() { return font; },
+    set font(v) { font = v; },
+    textBaseline: '',
+    textAlign: '',
+    get fillStyle() { return fillStyle; },
+    set fillStyle(v) { fillStyle = v; },
+    measureText() {
+      const m = /([0-9.]+)px/.exec(font);
+      const size = m ? Number(m[1]) : 16;
+      const width = size * 0.6;
+      return {
+        width,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: width,
+        actualBoundingBoxAscent: 0.8 * size,
+        actualBoundingBoxDescent: 0.2 * size,
+      };
+    },
+    clearRect() {},
+    fillText() {},
+    getImageData(x, y, w, h) {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i += 1) data[i * 4 + 3] = (i * 17 + 1) & 0xff;
+      return { width: w, height: h, data };
+    },
+  };
+  return {
+    width: 0,
+    height: 0,
+    getContext(type) { return type === '2d' ? ctx : null; },
+  };
+}
+
+function createMockWx(options = {}) {
+  const state = {
+    info: {
+      windowWidth: options.width !== undefined ? options.width : 390,
+      windowHeight: options.height !== undefined ? options.height : 844,
+      pixelRatio: options.dpr !== undefined ? options.dpr : 2,
+    },
+    gl: options.gl !== undefined ? options.gl : createMockGL2({}),
+    wasmCalls: [],
+    rafQueue: new Map(),
+    rafLog: [],
+    cancelLog: [],
+    touchHandlers: { touchstart: [], touchmove: [], touchend: [], touchcancel: [] },
+    offTouchCalls: { touchstart: 0, touchmove: 0, touchend: 0, touchcancel: 0 },
+    resizeHandlers: [],
+    offResizeCalls: 0,
+    files: new Map(),
+    loadFontCalls: [],
+    canvasCalls: [],
+    glyphCanvasCount: 0,
+    screenCanvasReturned: false,
+  };
+  let rafId = 0;
+  const screenCanvas = options.screenCanvas !== undefined
+    ? options.screenCanvas
+    : {
+      width: state.info.windowWidth,
+      height: state.info.windowHeight,
+      getContext(type) {
+        state.canvasCalls.push(`screen:${type}`);
+        return type === 'webgl2' ? state.gl : null;
+      },
+    };
+  state.screenCanvas = screenCanvas;
+
+  const wx = {};
+  if (!options.noWasmHost) {
+    wx.WXWebAssembly = {
+      instantiate(packagePath, imports) {
+        state.wasmCalls.push(packagePath);
+        if (options.failWasm) {
+          return Promise.reject(new Error('mock WXWebAssembly instantiate failure'));
+        }
+        if (packagePath !== WX_AIR_FONT_PACKAGE_PATH) {
+          return Promise.reject(new Error(`unexpected wasm package path: ${packagePath}`));
+        }
+        return WebAssembly.instantiate(state.wasm || WASM, imports || {});
+      },
+    };
+  }
+  wx.getWindowInfo = () => ({ ...state.info });
+  if (!options.noFileSystem) {
+    wx.getFileSystemManager = () => ({
+      mkdirSync() {},
+      writeFileSync(filePath, bytes) { state.files.set(filePath, bytes); },
+      readFileSync(filePath) {
+        if (!state.files.has(filePath)) throw new Error(`missing file ${filePath}`);
+        return state.files.get(filePath);
+      },
+    });
+  }
+  if (!options.noLoadFont) {
+    wx.loadFont = (filePath) => {
+      state.loadFontCalls.push(filePath);
+      return null;
+    };
+  }
+  wx.createCanvas = () => {
+    state.canvasCalls.push('createCanvas');
+    if (options.screenCanvasFirst && !state.screenCanvasReturned) {
+      state.screenCanvasReturned = true;
+      return screenCanvas;
+    }
+    state.glyphCanvasCount += 1;
+    return createMockGlyphCanvas();
+  };
+  wx.requestAnimationFrame = (cb) => {
+    rafId += 1;
+    state.rafLog.push(rafId);
+    state.rafQueue.set(rafId, cb);
+    return rafId;
+  };
+  wx.cancelAnimationFrame = (id) => {
+    state.cancelLog.push(id);
+    state.rafQueue.delete(id);
+  };
+  const touchNames = [
+    ['onTouchStart', 'offTouchStart', 'touchstart'],
+    ['onTouchMove', 'offTouchMove', 'touchmove'],
+    ['onTouchEnd', 'offTouchEnd', 'touchend'],
+    ['onTouchCancel', 'offTouchCancel', 'touchcancel'],
+  ];
+  for (const [onName, offName, key] of touchNames) {
+    wx[onName] = (fn) => { state.touchHandlers[key].push(fn); };
+    wx[offName] = (fn) => {
+      state.offTouchCalls[key] += 1;
+      const list = state.touchHandlers[key];
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    };
+  }
+  wx.onWindowResize = (fn) => { state.resizeHandlers.push(fn); };
+  wx.offWindowResize = (fn) => {
+    state.offResizeCalls += 1;
+    const idx = state.resizeHandlers.indexOf(fn);
+    if (idx >= 0) state.resizeHandlers.splice(idx, 1);
+  };
+
+  return {
+    wx,
+    state,
+    dispatchTouch(type, payload) {
+      for (const fn of [...state.touchHandlers[type]]) fn(payload);
+    },
+    dispatchResize(payload) {
+      if (payload && typeof payload === 'object') {
+        if (payload.windowWidth !== undefined) state.info.windowWidth = payload.windowWidth;
+        if (payload.windowHeight !== undefined) state.info.windowHeight = payload.windowHeight;
+        if (payload.pixelRatio !== undefined) state.info.pixelRatio = payload.pixelRatio;
+      }
+      for (const fn of [...state.resizeHandlers]) fn(payload);
+    },
+  };
+}
+
+function liveTouchListeners(state) {
+  return state.touchHandlers.touchstart.length
+    + state.touchHandlers.touchmove.length
+    + state.touchHandlers.touchend.length
+    + state.touchHandlers.touchcancel.length;
+}
+
+const UI_HTML = [
+  '<html><head><style>',
+  'html, body { margin: 0; padding: 0; width: 100%; height: 100%; }',
+  '#card { display: flex; flex-direction: column; gap: 8px; width: 100%; height: 140px; background: linear-gradient(90deg, rgb(20, 30, 60), rgb(10, 60, 90)); border-radius: 12px; font-family: TestSans; font-size: 16px; }',
+  '#grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; width: 180px; height: 40px; }',
+  '#btn { width: 120px; height: 36px; color: #ffffff; background: #223344; border-radius: 8px; }',
+  '</style></head><body>',
+  '<div id="card">',
+  '<div id="grid"><span id="cell-a">A</span><span id="cell-b">V</span></div>',
+  '<button id="btn">AV</button>',
+  '</div>',
+  '</body></html>',
+].join('\n');
+
+// ---------------------------------------------------------------------------
+// (0) static hygiene
+// ---------------------------------------------------------------------------
+test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens or codegen', () => {
+  const source = fs.readFileSync(SRC_PATH, 'utf8');
+  assert.ok(source.length > 0);
+  assert.equal(source.includes('\r'), false, 'wx-air-boot.mjs must use LF line endings');
+  assert.equal(WX_AIR_BOOT_SCHEMA_VERSION, 'audit-wx-air-boot/1');
+  assert.equal(WX_AIR_BOOT_EVIDENCE_LAYER, 'L1-static-host-shim');
+
+  const forbidden = [
+    [/from\s+['"]node:/, 'node: import'],
+    [/import\s*\(\s*['"]node:/, 'dynamic node: import'],
+    [/\beval\s*\(/, 'eval call'],
+    [/new\s+Function\s*\(/, 'Function constructor'],
+    [/mount-pipeline/, 'legacy mount-pipeline'],
+    [/mountPipeline/, 'legacy mountPipeline'],
+    [/mountir/, 'legacy mountir'],
+    [/font-shaper-rs/, 'legacy font-shaper-rs'],
+    [/\btext-l1\b/, 'legacy text-l1'],
+    [/kernel\/session/, 'legacy kernel/session'],
+    [/src\/runtime/, 'legacy src/runtime'],
+    [/\blk2\b/i, 'legacy lk2'],
+    [/(?<![\w$.])window\s*[.[]/, 'bare window global'],
+    [/(?<![\w$.])document\s*[.[]/, 'bare document global'],
+    [/(?<![\w$.])setTimeout\s*\(/, 'bare setTimeout'],
+    [/(?<![\w$.])requestAnimationFrame\s*\(/, 'bare requestAnimationFrame'],
+    [/(?<![\w$.])Date\s*[.[(]/, 'bare Date global'],
+    [/console\s*\./, 'console call'],
+  ];
+  for (const [pattern, label] of forbidden) {
+    assert.equal(pattern.test(source), false, `wx-air-boot.mjs must not contain ${label}`);
+  }
+
+  const imports = [...source.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.deepEqual(imports, [
+    './wx-air-host.mjs',
+    './wx-air-font.mjs',
+    '../../air-vnode/html-builder.mjs',
+    '../../air-assembly/css-text.mjs',
+    '../../air-assembly/assembly.mjs',
+    '../../air-input/bridge.mjs',
+    '../../air-web-boot/layout.mjs',
+  ]);
+  assert.equal(/\bimport\s*\(/.test(source), false, 'no dynamic import');
+});
+
+// ---------------------------------------------------------------------------
+// (a) html entry: single VirtualDocument + real assembly/render stack
+// ---------------------------------------------------------------------------
+test('options.html boots on one VirtualDocument with real AirFontShaper/provider and renders WebGL2 frames', async () => {
+  const mock = createMockWx();
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(boot.schema, WX_AIR_BOOT_SCHEMA_VERSION);
+    assert.equal(validatePlatform(boot.platform).ok, true);
+    assert.equal(boot.host, boot.platform);
+    assert.equal(boot.platform.getScreenCanvas(), mock.state.screenCanvas);
+
+    // Single VirtualDocument identity (Phase A single tree, zero mirror).
+    assert.equal(typeof boot.doc.querySelectorAll, 'function');
+    assert.equal(boot.doc.querySelectorAll('style').length, 1);
+    assert.equal(boot.assembly.doc, boot.doc);
+    assert.equal(boot.assembly.root, boot.doc.documentElement);
+    assert.equal(boot.doc.getElementById('card').ownerDocument, boot.doc);
+    assert.equal(boot.runtime, boot.assembly.runtime);
+
+    // Canonical wx font pipeline on the committed audit_font_shaper.wasm.
+    assert.equal(boot.shaper instanceof AirFontShaper, true);
+    assert.equal(boot.assembly.shaper, boot.shaper);
+    assert.equal(boot.assembly.fontEngine.metricsProvider, boot.fontMetricsProvider);
+    assert.deepEqual(mock.state.wasmCalls, [WX_AIR_FONT_PACKAGE_PATH]);
+    assert.equal(boot.fontWasm.profile, 'audit-font-shaper');
+    assert.equal(boot.fontWasm.path, WX_AIR_FONT_PACKAGE_PATH);
+    assert.equal(boot.fontWasm.mode, 'wx-path');
+    assert.equal(boot.fontWasm.usedByteFallback, false);
+    assert.equal(boot.fontWasm.exportCount, 18);
+    assert.equal(boot.fontWasm.openedFaces.length, 1);
+    assert.equal(boot.fontWasm.openedFaces[0].family, 'TestSans');
+    assert.ok(Math.abs(boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 20 }, 65) - 12) < 1e-6);
+
+    // Font bytes flowed through the wx host loadFont path (file materialized under __audit_fonts).
+    assert.equal(mock.state.loadFontCalls.length, 1);
+    assert.match(mock.state.loadFontCalls[0], /__audit_fonts\/TestSans-[0-9a-f]+\.ttf$/);
+    assert.equal(mock.state.files.size, 1);
+
+    assert.equal(mock.state.rafLog.length >= 0, true);
+    const frame = boot.renderFrame(16);
+    assert.equal(frame.rendered, true);
+    assert.ok(frame.drawCalls >= 1, `drawCalls must be > 0, got ${frame.drawCalls}`);
+    assert.ok(frame.instanceCount > 0, 'render plan must carry instances');
+    assert.ok(frame.drawnGlyphs >= 2, `text glyphs must render, got ${frame.drawnGlyphs}`);
+    assert.ok(mock.state.gl.state.draws.length >= 1, 'mock WebGL2 recorded draw calls');
+    const totalDrawnInstances = mock.state.gl.state.draws.reduce((sum, d) => sum + (d.instances || 0), 0);
+    assert.ok(totalDrawnInstances > 0);
+    assert.ok(mock.state.gl.state.clearCalls.length >= 1, 'renderer cleared the frame');
+    assert.ok(boot.assembly.styleResolver.stats.recomputedCount > 0, 'style resolver ran');
+    assert.ok(boot.assembly.getStats().css.ruleCount >= 4, 'stylesheet rules compiled');
+
+    // Layout boxes non-empty for card / grid / button.
+    const card = boot.doc.getElementById('card');
+    const grid = boot.doc.getElementById('grid');
+    const btn = boot.doc.getElementById('btn');
+    const cardBox = boot.runtime.getLayoutBox(card);
+    const gridBox = boot.runtime.getLayoutBox(grid);
+    const btnBox = boot.runtime.getLayoutBox(btn);
+    assert.ok(cardBox && cardBox.w === 390 && cardBox.h === 140, `card box ${JSON.stringify(cardBox)}`);
+    assert.ok(gridBox && gridBox.w === 180 && gridBox.h === 40, `grid box ${JSON.stringify(gridBox)}`);
+    assert.ok(btnBox && btnBox.w === 120 && btnBox.h === 36, `button box ${JSON.stringify(btnBox)}`);
+    assert.ok(card.styleRecord, 'resolver stamped styleRecord onto the single-tree node');
+
+    // Gradient fixture parsed into background layers.
+    const layers = boot.assembly.styleResolver.getBackgroundLayers(card);
+    assert.ok(Array.isArray(layers) && layers.length === 1);
+    assert.equal(layers[0].type, 'gradient');
+    assert.equal(layers[0].gradient.type, 'linear');
+    assert.equal(layers[0].gradient.angle, 90);
+
+    const stats = boot.stats;
+    assert.equal(stats.schema, WX_AIR_BOOT_SCHEMA_VERSION);
+    assert.equal(stats.disposed, false);
+    assert.equal(stats.frames, 1);
+    assert.equal(stats.lastFrame, frame);
+    assert.deepEqual(stats.viewport, { width: 390, height: 844, dpr: 2 });
+    assert.ok(stats.assembly && stats.assembly.css && stats.assembly.css.ruleCount >= 4);
+    assert.ok(stats.input && stats.input.connects === 1);
+    assert.equal(stats.font.metricsProviderOverridden, false);
+    assert.deepEqual(boot.getStats().font.openedFaces, boot.stats.font.openedFaces);
+  } finally {
+    boot.dispose();
+  }
+  assert.equal(liveTouchListeners(mock.state), 0);
+  assert.equal(mock.state.resizeHandlers.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// (a2) doc entry: caller VirtualDocument adopted as live single tree
+// ---------------------------------------------------------------------------
+test('options.doc adopts the caller VirtualDocument, collects its <style> texts, and tracks live mutations', async () => {
+  const mock = createMockWx();
+  const doc = buildDocumentFromHtml(UI_HTML);
+  const card = doc.getElementById('card');
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    doc,
+    cssTexts: ['#card.wide { width: 240px; }'],
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(boot.doc, doc);
+    assert.equal(boot.assembly.doc, doc);
+    assert.equal(boot.assembly.root, doc.documentElement);
+    assert.equal(boot.doc.getElementById('card'), card);
+
+    const first = boot.renderFrame(16);
+    assert.equal(first.rendered, true);
+    assert.equal(boot.runtime.getLayoutBox(card).w, 390);
+    assert.ok(boot.stats.assembly.css.sourceCount >= 2, 'inline <style> + options.cssTexts collected');
+    assert.ok(mock.state.gl.state.draws.length >= 1);
+
+    // Live single-tree mutation: same node, no mirror, layout follows after renderFrame.
+    card.classList.add('wide');
+    const second = boot.renderFrame(32);
+    assert.equal(second.rendered, true);
+    assert.equal(boot.runtime.getLayoutBox(card).w, 240);
+    assert.equal(boot.doc.documentElement.ownerDocument, doc);
+    assert.equal(boot.stats.frames, 2);
+    assert.equal(boot.stats.lastFrame, second);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (a3) default wx.createCanvas path (no injected screenCanvas)
+// ---------------------------------------------------------------------------
+test('without injected screenCanvas the host creates the screen canvas once and glyph offscreen canvases later', async () => {
+  const mock = createMockWx({ screenCanvasFirst: true });
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(boot.platform.getScreenCanvas(), mock.state.screenCanvas);
+    const frame = boot.renderFrame(16);
+    assert.equal(frame.rendered, true);
+    assert.ok(mock.state.glyphCanvasCount >= 1, 'glyph rasterization requested an offscreen wx canvas');
+    assert.ok(mock.state.canvasCalls.includes('createCanvas'));
+    assert.ok(frame.drawnGlyphs >= 2);
+    assert.ok(mock.state.gl.state.draws.length >= 1);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (b) script ban + runGameScripts native callback
+// ---------------------------------------------------------------------------
+const SCRIPT_HTML = [
+  '<html><head><style>#script-host { width: 100px; height: 30px; }</style></head><body>',
+  '<div id="script-host">A</div>',
+  '<script>globalThis.__wx_air_boot_pwned = 1; window.__wx_air_boot_pwned = 1;</script>',
+  '</body></html>',
+].join('');
+
+test('html <script> text is never executed; only the injected native runGameScripts callback runs', async () => {
+  const mock = createMockWx();
+  const suppliedWindow = { id: 'supplied-window' };
+  let scriptCalls = 0;
+  let scriptArgs = null;
+  let trapCalls = 0;
+
+  delete globalThis.__wx_air_boot_pwned;
+  const originalEval = globalThis.eval;
+  const originalFunction = globalThis.Function;
+  globalThis.eval = function forbiddenEval() {
+    trapCalls += 1;
+    throw new Error('FORBIDDEN_EVAL_CALL');
+  };
+  globalThis.Function = function forbiddenFunction() {
+    trapCalls += 1;
+    throw new Error('FORBIDDEN_FUNCTION_CONSTRUCTOR');
+  };
+
+  let boot = null;
+  try {
+    try {
+      boot = await createWxAirBoot({
+        wx: mock.wx,
+        screenCanvas: mock.state.screenCanvas,
+        html: SCRIPT_HTML,
+        window: suppliedWindow,
+        fontFaces: { TestSans: TTF },
+        fontFamily: 'TestSans',
+        runGameScripts(args) {
+          scriptCalls += 1;
+          scriptArgs = args;
+          args.window.__nativeCallbackSawWindow = true;
+          const extra = args.document.createElement('div');
+          extra.id = 'from-script';
+          extra.setAttribute('style', 'width: 66px; height: 22px; background: #123456;');
+          args.document.body.appendChild(extra);
+        },
+      });
+      assert.equal(trapCalls, 0, 'no eval / Function constructor during createWxAirBoot');
+      assert.equal(scriptCalls, 1);
+      assert.equal(scriptArgs.window, suppliedWindow);
+      assert.equal(scriptArgs.document, boot.doc);
+      assert.equal(scriptArgs.platform, boot.platform);
+      assert.equal(suppliedWindow.__nativeCallbackSawWindow, true);
+      assert.equal(suppliedWindow.__wx_air_boot_pwned, undefined);
+      assert.equal(globalThis.__wx_air_boot_pwned, undefined);
+
+      const frame = boot.renderFrame(16);
+      assert.equal(trapCalls, 0);
+      assert.equal(frame.rendered, true);
+      const created = boot.doc.getElementById('from-script');
+      assert.ok(created && created.ownerDocument === boot.doc);
+      const box = boot.runtime.getLayoutBox(created);
+      assert.ok(box && box.w === 66 && box.h === 22, `script-created node box ${JSON.stringify(box)}`);
+    } finally {
+      if (boot) boot.dispose();
+    }
+    boot = null;
+
+    // Without runGameScripts the <script> body is inert too.
+    const inertMock = createMockWx();
+    const inert = await createWxAirBoot({
+      wx: inertMock.wx,
+      screenCanvas: inertMock.state.screenCanvas,
+      html: SCRIPT_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    });
+    try {
+      const frame = inert.renderFrame(16);
+      assert.equal(frame.rendered, true);
+      assert.equal(trapCalls, 0);
+      assert.equal(globalThis.__wx_air_boot_pwned, undefined);
+    } finally {
+      inert.dispose();
+    }
+  } finally {
+    globalThis.eval = originalEval;
+    globalThis.Function = originalFunction;
+    delete globalThis.__wx_air_boot_pwned;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (c) font config strictness + metrics override + byte-mode shaper load
+// ---------------------------------------------------------------------------
+test('missing font faces and missing metrics override fail closed (no guessed 0.5em metrics)', async () => {
+  const mock = createMockWx();
+  await assert.rejects(
+    createWxAirBoot({ wx: mock.wx, screenCanvas: mock.state.screenCanvas, html: UI_HTML }),
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED
+      && err.errCode === WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED,
+  );
+  assert.equal(liveTouchListeners(mock.state), 0);
+  assert.equal(mock.state.resizeHandlers.length, 0);
+  assert.equal(mock.state.rafLog.length, 0);
+
+  const malformedMock = createMockWx();
+  await assert.rejects(
+    createWxAirBoot({
+      wx: malformedMock.wx,
+      screenCanvas: malformedMock.state.screenCanvas,
+      html: UI_HTML,
+      fontMetricsProvider: { getAdvance() { return 8; } },
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
+  );
+  assert.equal(liveTouchListeners(malformedMock.state), 0);
+});
+
+test('documented fontMetricsProvider override drives deterministic metrics while shaper wasm still loads', async () => {
+  const mock = createMockWx();
+  let providerCalls = 0;
+  const override = {
+    hasKerning: false,
+    getAdvance(face, codePoint) {
+      providerCalls += 1;
+      assert.ok(codePoint === 65 || codePoint === 86);
+      return 10;
+    },
+    getKern() { return 0; },
+    getMetrics() {
+      providerCalls += 1;
+      return { unitsPerEm: 1000, ascent: 12, descent: 3, lineGap: 0, ascentPx: 12, descentPx: 3, lineGapPx: 0, lineHeightPx: 16, sizePx: 16 };
+    },
+  };
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: '<html><body style="margin:0"><div id="t" style="width:200px;height:40px;font-family:Mystery;font-size:16px">AAAA</div></body></html>',
+    fontMetricsProvider: override,
+  });
+  try {
+    assert.equal(boot.fontMetricsProvider, override);
+    assert.equal(boot.assembly.fontEngine.metricsProvider, override);
+    assert.equal(boot.fontWasm.mode, 'wx-path');
+    assert.equal(boot.fontWasm.exportCount, 18);
+    assert.deepEqual(boot.fontWasm.openedFaces, []);
+    assert.equal(boot.stats.font.metricsProviderOverridden, true);
+    const frame = boot.renderFrame(16);
+    assert.equal(frame.rendered, true);
+    assert.equal(frame.drawnGlyphs, 4);
+    assert.ok(providerCalls > 0, 'assembly layout/measure consulted the injected metrics provider');
+    assert.ok(mock.state.gl.state.draws.length >= 1);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('options.fontFaces also accepts assembly-style descriptor arrays and derives the default family', async () => {
+  const mock = createMockWx();
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: '<html><body style="margin:0"><div id="d" style="font-family:TestSans;font-size:20px;width:200px;height:40px">AV</div></body></html>',
+    fontFaces: [{ family: 'TestSans', bytes: TTF, weight: 400, style: 'normal' }],
+  });
+  try {
+    assert.equal(boot.fontWasm.openedFaces.length, 1);
+    assert.equal(boot.fontWasm.openedFaces[0].family, 'TestSans');
+    assert.ok(Math.abs(boot.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 20 }, 86) - 12.4) < 1e-3);
+    const frame = boot.renderFrame(16);
+    assert.equal(frame.rendered, true);
+    assert.equal(frame.drawnGlyphs, 2);
+    assert.ok(mock.state.gl.state.draws.length >= 1);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('preloaded fontWasmBytes uses the byte instantiate path without wx.WXWebAssembly', async () => {
+  const mock = createMockWx({ noWasmHost: true });
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+    fontWasmBytes: WASM,
+  });
+  try {
+    assert.equal(boot.shaper instanceof AirFontShaper, true);
+    assert.equal(boot.fontWasm.mode, 'bytes');
+    assert.equal(boot.fontWasm.path, WX_AIR_FONT_PACKAGE_PATH);
+    assert.equal(boot.fontWasm.usedByteFallback, false);
+    assert.equal(boot.fontWasm.exportCount, 18);
+    assert.equal(boot.renderFrame(16).rendered, true);
+    assert.ok(mock.state.gl.state.draws.length >= 1);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (c) input + resize wiring
+// ---------------------------------------------------------------------------
+test('wx touch callbacks drive the air-input bridge to a virtual click and wx resize updates layout viewport', async () => {
+  const mock = createMockWx();
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  try {
+    assert.equal(boot.renderFrame(16).rendered, true);
+    const card = boot.doc.getElementById('card');
+    const btn = boot.doc.getElementById('btn');
+    const btnBox = boot.runtime.getLayoutBox(btn);
+    assert.ok(btnBox && btnBox.w === 120 && btnBox.h === 36);
+
+    const clickLog = [];
+    btn.addEventListener('click', (ev) => clickLog.push({
+      type: ev.type,
+      target: ev.target,
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+    }));
+    const platformEvents = [];
+    const offSpy = boot.platform.onInput((ev) => platformEvents.push({ ...ev }));
+
+    mock.dispatchTouch('touchstart', {
+      changedTouches: [{ identifier: 7, clientX: btnBox.x + 10, clientY: btnBox.y + 8 }],
+    });
+    mock.dispatchTouch('touchend', {
+      changedTouches: [{ identifier: 7, clientX: btnBox.x + 11, clientY: btnBox.y + 9 }],
+    });
+
+    assert.equal(platformEvents.length, 2);
+    assert.equal(platformEvents[0].type, 'pointerdown');
+    assert.equal(platformEvents[0].pointerType, 'touch');
+    assert.equal(platformEvents[0].pointerId, 7);
+    assert.equal(platformEvents[0].x, btnBox.x + 10);
+    assert.equal(platformEvents[0].y, btnBox.y + 8);
+    assert.equal(platformEvents[0].buttons, 1);
+    assert.equal(platformEvents[1].type, 'pointerup');
+    assert.equal(platformEvents[1].buttons, 0);
+    assert.equal(clickLog.length, 1, 'tap synthesizes one click on the virtual button');
+    assert.equal(clickLog[0].type, 'click');
+    assert.equal(clickLog[0].target, btn);
+    const inputState = boot.inputBridge.getState();
+    assert.equal(inputState.stats.received, 2);
+    assert.equal(inputState.stats.clicks, 1);
+    assert.equal(inputState.stats.hits, 2);
+    assert.equal(boot.stats.input.clicks, 1);
+    offSpy();
+    for (const key of Object.keys(mock.state.offTouchCalls)) mock.state.offTouchCalls[key] = 0;
+
+    // Resize through the real wx.onWindowResize subscription.
+    assert.equal(mock.state.resizeHandlers.length, 1);
+    assert.equal(boot.runtime.getLayoutBox(card).w, 390);
+    mock.dispatchResize({ windowWidth: 600, windowHeight: 800, pixelRatio: 2 });
+    const resizedFrame = boot.renderFrame(32);
+    assert.equal(resizedFrame.rendered, true);
+    assert.equal(boot.runtime.getLayoutBox(card).w, 600, 'card width tracks resized viewport');
+    assert.equal(boot.runtime.getLayoutBox(card).h, 140);
+    assert.equal(boot.runtime.getLayoutBox(btn).w, 120);
+    assert.deepEqual(boot.stats.viewport, { width: 600, height: 800, dpr: 2 });
+    assert.equal(mock.state.offResizeCalls, 0, 'still subscribed until dispose');
+
+    const savedResizeHandler = mock.state.resizeHandlers[0];
+    const savedTouchHandler = mock.state.touchHandlers.touchstart[0];
+    const framesBeforeDispose = boot.stats.frames;
+    const disposeResult = boot.dispose();
+    assert.deepEqual(disposeResult, { disposed: true, alreadyDisposed: false });
+    assert.deepEqual(boot.dispose(), { disposed: true, alreadyDisposed: true }); // idempotent
+    assert.equal(liveTouchListeners(mock.state), 0);
+    assert.equal(mock.state.resizeHandlers.length, 0);
+    assert.equal(mock.state.offResizeCalls, 1);
+    for (const count of Object.values(mock.state.offTouchCalls)) assert.equal(count, 1);
+    for (const id of mock.state.rafLog) {
+      assert.ok(mock.state.cancelLog.includes(id), `rAF ${id} must be cancelled on dispose`);
+    }
+    const drawsAfterDispose = mock.state.gl.state.draws.length;
+    const receivedBefore = boot.inputBridge.getState().stats.received;
+    // Stale host callbacks fired after dispose must be inert.
+    savedResizeHandler({ windowWidth: 700, windowHeight: 900, pixelRatio: 2 });
+    savedTouchHandler({ changedTouches: [{ identifier: 8, clientX: 5, clientY: 5 }] });
+    const afterDisposeFrame = boot.renderFrame(48);
+    assert.deepEqual(afterDisposeFrame, { rendered: false, reason: 'disposed' });
+    assert.equal(boot.stats.frames, framesBeforeDispose);
+    assert.equal(boot.inputBridge.getState().stats.received, receivedBefore);
+    assert.equal(mock.state.gl.state.draws.length, drawsAfterDispose);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (d) frame loop start/step/stop lifecycle
+// ---------------------------------------------------------------------------
+test('start/step/stop drive the real assembly frame and stop cancels the loop frame', async () => {
+  const mock = createMockWx();
+  const boot = await createWxAirBoot({
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    html: UI_HTML,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  });
+  try {
+    const first = boot.step(10);
+    assert.equal(first.rendered, true);
+    assert.equal(boot.stats.frames, 1);
+    assert.equal(boot.stats.running, false);
+
+    const rafLogBeforeStart = mock.state.rafLog.length;
+    assert.equal(boot.start(), true);
+    assert.equal(boot.stats.running, true);
+    assert.equal(mock.state.rafLog.length, rafLogBeforeStart + 1, 'start schedules exactly one frame');
+    const loopFrameId = mock.state.rafLog[mock.state.rafLog.length - 1];
+    assert.ok(mock.state.rafQueue.has(loopFrameId));
+    assert.equal(boot.start(), false, 'start is idempotent while running');
+    assert.equal(mock.state.rafLog.length, rafLogBeforeStart + 1);
+
+    const loopCallback = mock.state.rafQueue.get(loopFrameId);
+    mock.state.rafQueue.delete(loopFrameId);
+    loopCallback(20);
+    assert.equal(boot.stats.frames, 2, 'loop frame invoked assembly.renderFrame');
+    assert.equal(boot.stats.running, true);
+    const rescheduledId = mock.state.rafLog[mock.state.rafLog.length - 1];
+    assert.notEqual(rescheduledId, loopFrameId);
+    assert.ok(mock.state.rafQueue.has(rescheduledId), 'each loop frame schedules the next one');
+
+    assert.equal(boot.stop(), true);
+    assert.equal(boot.stats.running, false);
+    assert.ok(mock.state.cancelLog.includes(rescheduledId), 'stop cancels the pending loop frame');
+    assert.equal(mock.state.rafQueue.has(rescheduledId), false);
+    assert.equal(boot.stop(), false, 'stop is idempotent');
+
+    const framesAfterStop = boot.stats.frames;
+    for (const [id, cb] of [...mock.state.rafQueue.entries()]) {
+      mock.state.rafQueue.delete(id);
+      cb(30);
+    }
+    assert.equal(boot.stats.frames, framesAfterStop, 'no controller frames after stop');
+    assert.equal(boot.stats.running, false);
+
+    const disposed = boot.dispose();
+    assert.deepEqual(disposed, { disposed: true, alreadyDisposed: false });
+    assert.equal(boot.start(), false);
+    assert.deepEqual(boot.step(99), { rendered: false, reason: 'disposed' });
+    assert.deepEqual(boot.renderFrame(99), { rendered: false, reason: 'disposed' });
+    assert.equal(boot.stats.disposed, true);
+    assert.equal(boot.stats.running, false);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (e) validation and failure cleanup
+// ---------------------------------------------------------------------------
+test('options validation and failure paths fail closed with structured errors and clean teardown', async () => {
+  await assert.rejects(createWxAirBoot(null), TypeError);
+  await assert.rejects(createWxAirBoot([]), TypeError);
+  await assert.rejects(
+    createWxAirBoot({}),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.WX_REQUIRED,
+  );
+
+  const mock = createMockWx();
+  const base = {
+    wx: mock.wx,
+    screenCanvas: mock.state.screenCanvas,
+    fontFaces: { TestSans: TTF },
+    fontFamily: 'TestSans',
+  };
+  await assert.rejects(
+    createWxAirBoot({ ...base }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.DOCUMENT_REQUIRED,
+  );
+  await assert.rejects(
+    createWxAirBoot({ ...base, doc: {} }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
+  );
+  await assert.rejects(
+    createWxAirBoot({ ...base, html: 42 }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
+  );
+  await assert.rejects(
+    createWxAirBoot({ ...base, html: UI_HTML, cssTexts: '.a{color:red}' }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
+  );
+  await assert.rejects(
+    createWxAirBoot({ ...base, html: UI_HTML, cssTexts: ['.a{}', 7] }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
+  );
+  await assert.rejects(
+    createWxAirBoot({ ...base, html: UI_HTML, viewport: { width: 0, height: 10, dpr: 1 } }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
+  );
+  await assert.rejects(
+    createWxAirBoot({ ...base, html: UI_HTML, runGameScripts: 'nope' }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
+  );
+
+  // runGameScripts throwing fails the boot and releases host subscriptions.
+  await assert.rejects(
+    createWxAirBoot({
+      ...base,
+      html: UI_HTML,
+      runGameScripts() { throw new Error('script boom'); },
+    }),
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.RUN_SCRIPT_FAILED
+      && err.cause instanceof Error
+      && err.cause.message === 'script boom',
+  );
+  assert.equal(liveTouchListeners(mock.state), 0);
+  assert.equal(mock.state.resizeHandlers.length, 0);
+
+  // Invalid font face bytes fail at shaper initialization (fail closed).
+  const badFaceMock = createMockWx();
+  await assert.rejects(
+    createWxAirBoot({
+      wx: badFaceMock.wx,
+      screenCanvas: badFaceMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: new Uint8Array([1, 2, 3, 4]) },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.FONT_SHAPER_FAILED,
+  );
+  assert.equal(liveTouchListeners(badFaceMock.state), 0);
+  assert.equal(badFaceMock.state.resizeHandlers.length, 0);
+
+  // WXWebAssembly path failure fails the boot with the loader error as cause.
+  const failWasmMock = createMockWx({ failWasm: true });
+  await assert.rejects(
+    createWxAirBoot({
+      wx: failWasmMock.wx,
+      screenCanvas: failWasmMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.FONT_SHAPER_FAILED
+      && err.cause instanceof Error,
+  );
+  assert.equal(liveTouchListeners(failWasmMock.state), 0);
+  assert.equal(failWasmMock.state.resizeHandlers.length, 0);
+
+  // WebGL2 missing fails closed at assembly creation (no fallback context).
+  const noGlMock = createMockWx({
+    screenCanvas: {
+      width: 390,
+      height: 844,
+      getContext() { return null; },
+    },
+  });
+  await assert.rejects(
+    createWxAirBoot({
+      wx: noGlMock.wx,
+      screenCanvas: noGlMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.ASSEMBLY_FAILED,
+  );
+  assert.equal(liveTouchListeners(noGlMock.state), 0);
+  assert.equal(noGlMock.state.resizeHandlers.length, 0);
+
+  // Host loadFont failure surfaces as READY_FAILED and tears the host down.
+  const noFsMock = createMockWx({ noFileSystem: true, noLoadFont: true });
+  await assert.rejects(
+    createWxAirBoot({
+      wx: noFsMock.wx,
+      screenCanvas: noFsMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError
+      && err.code === WX_AIR_BOOT_ERROR_CODES.READY_FAILED
+      && err.cause && err.cause.code === 'AIR_ASSEMBLY_FONT_LOAD_FAILED',
+  );
+  assert.equal(liveTouchListeners(noFsMock.state), 0);
+  assert.equal(noFsMock.state.resizeHandlers.length, 0);
+});

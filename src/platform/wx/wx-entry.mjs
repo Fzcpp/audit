@@ -1,27 +1,50 @@
-// audit 最小 wx-entry 逻辑（纯逻辑层：宿主在主包 game.js 启动器
-// 成功回调后调用本契约的载荷读取面；构建期不复制本模块源码，
-// 本文件自身不启动任何宿主副作用）。
+// audit wx-entry（Phase E：与 Web 共用同一 AIR1 单文档树栈的 wx 运行时入口）。
+//
+// 本模块是纯 JS 运行时源码（零 node: 导入、零动态代码求值、不依赖 TextEncoder/
+// TextDecoder、无 import.meta），可被主包启动器 / 共享引擎 bundle / 分包工厂共享。
 //
 // 职责：
-// 1) bootToken 代次守卫（docs/07 §3.3）：每次 start 新建 token，stop 后
-//    后续异步回调一律丢弃；定时器/rAF 双保险检查 token。
-// 2) 分包加载：wx.loadSubpackage 成功回调后才读分包内 AIR1 .bin
-//    （docs/07 §1：loadSubpackage 下载完自动执行代码；preDownload 只下载）。
-// 3) AIR1 读取：wx.getFileSystemManager().readFileSync(path) 读 .bin
-//    字节 → src/ir/openContainer 解析，字符串池走 src/ir-wx 零依赖读法。
-//    不经 JSON、不经 inflate、不依赖宿主文本编解码器（docs/07 §3.4/§9.4）。
-// 4) 最小 L3 探针 runL3Probe：AIR1 池校验 + 尽力触达 wasm/loadFont/canvas2d；
+// 1) bootToken 代次守卫（docs/07 §3.3）：每次 start 新建 token，stop 后后续异步
+//    回调一律丢弃、并 dispose 当前 AIR1 controller；bootGame 在 token 已停止时
+//    fail-closed（dispose 刚建好的 controller 并拒绝）。
+// 2) 分包加载：wx.loadSubpackage 成功回调后才读分包内资产（docs/07 §1：
+//    loadSubpackage 下载完自动执行代码；preDownload 只下载）。
+// 3) AIR1 数据解码（只读、纯数据）：openAir1Container 解析 28B 头 + 20B 目录项，
+//    字符串池按 SEC_STRINGS(0x0002) 头部（stringCount/unitCount/offsets/u16 码元）
+//    直接解码；不依赖任何旧模板加载/池包装运行时。
+// 4) AIR1 启动路径 bootGame(subpackageName, options)：读取分包烘焙的 UTF-8
+//    HTML 模板（默认 template.html；与 Web 同一构建产物文档格式）与可选包内字体
+//    字节，经注入的 createWxAirBoot（M1480：VirtualDocument + AirHostPlatform +
+//    canonical FontShaper wasm）在**同一 VirtualDocument** 上启动真实运行时；
+//    与 Web 共用同一 AIR1 文档树契约与布局栈。
+// 5) 最小 L3 探针 runL3Probe：AIR1 容器/池校验 + 尽力触达 wasm/loadFont/canvas2d；
 //    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped，不凭空调用。
 //
-// 证据层级：L1-static-host-shim（纯 Node 可测）。未在 L3 模拟器/L4 真机
-// 实跑（docs/07 §8.2），结论不得外推为微信验收通过。
-
-import { openContainer } from '../../ir/container.mjs';
-import { SEC_STRINGS } from '../../ir-loader/format.mjs';
-import { openAir1StringPoolReader } from '../../ir-wx/air1-pool-view.mjs';
+// 证据层级：L1-static-host-shim（纯 Node 可测）。未在 L3 模拟器/L4 真机实跑
+// （docs/07 §8.2），结论不得外推为微信验收通过。
 
 export const WX_ENTRY_SCHEMA_VERSION = 'audit-wx-entry/1';
 export const WX_ENTRY_EVIDENCE_LAYER = 'L1-static-host-shim';
+
+// Phase E canonical AIR1 wx package layout constants (shared with build-wx /
+// engine-entry / package-gate tests; runtime never guesses paths):
+// - `audit-engine/game.js` is the shared engine subpackage entry (auto-executed
+//   by wx.loadSubpackage, attaches its export namespace to the documented
+//   global slot `__AUDIT_WX_AIR_ENGINE__`);
+// - `audit-wasm/` is the dedicated wasm subpackage (loaded by the launcher
+//   before the engine boot prewarm; wasm never ships in the main package);
+// - each game subpackage `games/<id>/template.html` holds the baked HTML
+//   document for the single VirtualDocument tree.
+export const WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE = 'audit-engine';
+export const WX_ENTRY_AUDIT_WASM_SUBPACKAGE = 'audit-wasm';
+export const WX_ENTRY_ENGINE_GLOBAL_KEY = '__AUDIT_WX_AIR_ENGINE__';
+export const WX_ENTRY_AUDIT_WASM_PATHS = Object.freeze({
+  layout: 'audit-wasm/audit_layout_kernel.wasm',
+  font: 'audit-wasm/audit_font_shaper.wasm',
+});
+export const WX_ENTRY_DEFAULT_FONT_WASM_PATH = WX_ENTRY_AUDIT_WASM_PATHS.font;
+export const WX_ENTRY_DEFAULT_TEMPLATE_PATH = 'template.html';
+export const WX_ENTRY_DEFAULT_FONT_FAMILY = 'audit-wx-font';
 
 // L3 探针日志前缀与生成启动器（tools/wx-build 的 launcherGameJs）共用同一
 // 格式契约：每行形如 `[audit-wx-build] ...`，其中 AIR1 行固定
@@ -31,6 +54,11 @@ export const WX_ENTRY_EVIDENCE_LAYER = 'L1-static-host-shim';
 // console 过滤只认该前缀（与 M286 取证口径一致）。
 export const PROBE_LOG_PREFIX = '[audit-wx-build]';
 export const WASM_URL_RE = /\.wasm(?:\.br)?$/i;
+
+const AIR1_FIXED_HEADER_SIZE = 28;
+const AIR1_DIRECTORY_ENTRY_SIZE = 20;
+const AIR1_SECTION_STRINGS = 0x0002;
+const AIR1_STRING_POOL_HEADER_SIZE = 12;
 
 export class WxEntryError extends Error {
   constructor(message, code) {
@@ -55,6 +83,12 @@ function joinPosix(a, b) {
   return left ? `${left}/${right}` : right;
 }
 
+function normalizePackageRelativePath(relPath) {
+  const rel = String(relPath).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  if (!rel || rel.split('/').includes('..')) return null;
+  return rel;
+}
+
 function readSyncBytes(fsManager, filePath, label) {
   if (!fsManager || typeof fsManager.readFileSync !== 'function') {
     throw new WxEntryError(`${label}: wx.getFileSystemManager().readFileSync is unavailable`, 'WX_ENTRY_FS_UNAVAILABLE');
@@ -72,6 +106,167 @@ function readSyncBytes(fsManager, filePath, label) {
   if (out instanceof Uint8Array) return out;
   if (ArrayBuffer.isView(out)) return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
   throw new WxEntryError(`${label}: readFileSync returned non-byte value for ${filePath}`, 'WX_ENTRY_INVALID_BYTES');
+}
+
+// Pure-JS UTF-8 decoder (no TextDecoder dependency): malformed sequences become
+// U+FFFD, 4-byte sequences produce surrogate pairs.
+function decodeUtf8Bytes(bytes) {
+  const out = [];
+  let i = 0;
+  const len = bytes.length;
+  while (i < len) {
+    const b0 = bytes[i];
+    if (b0 < 0x80) {
+      out.push(String.fromCharCode(b0));
+      i += 1;
+    } else if ((b0 & 0xe0) === 0xc0 && i + 1 < len && (bytes[i + 1] & 0xc0) === 0x80) {
+      const cp = ((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f);
+      if (cp < 0x80) out.push('\ufffd');
+      else out.push(String.fromCharCode(cp));
+      i += 2;
+    } else if ((b0 & 0xf0) === 0xe0 && i + 2 < len
+      && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80) {
+      const cp = ((b0 & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f);
+      if (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff)) out.push('\ufffd');
+      else out.push(String.fromCharCode(cp));
+      i += 3;
+    } else if ((b0 & 0xf8) === 0xf0 && i + 3 < len
+      && (bytes[i + 1] & 0xc0) === 0x80 && (bytes[i + 2] & 0xc0) === 0x80 && (bytes[i + 3] & 0xc0) === 0x80) {
+      let cp = ((b0 & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+      if (cp < 0x10000 || cp > 0x10ffff) {
+        out.push('\ufffd');
+      } else {
+        cp -= 0x10000;
+        out.push(String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)));
+      }
+      i += 4;
+    } else {
+      out.push('\ufffd');
+      i += 1;
+    }
+  }
+  return out.join('');
+}
+
+function readU16LE(bytes, offset) {
+  return bytes[offset] | (bytes[offset + 1] << 8);
+}
+
+function readU32LE(bytes, offset) {
+  return (bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)) >>> 0;
+}
+
+// Minimal read-only AIR1 container reader (28B fixed header + 20B directory
+// entries; little endian). Pure data decoding with no legacy runtime imports.
+export function openAir1Container(source) {
+  const bytes = source instanceof Uint8Array
+    ? source
+    : (source instanceof ArrayBuffer
+      ? new Uint8Array(source)
+      : (ArrayBuffer.isView(source)
+        ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
+        : null));
+  if (!bytes || bytes.byteLength < AIR1_FIXED_HEADER_SIZE) {
+    throw new Error(`openAir1Container: truncated AIR1 container (${bytes ? bytes.byteLength : 0} B < ${AIR1_FIXED_HEADER_SIZE} B header)`);
+  }
+  if (bytes[0] !== 0x41 || bytes[1] !== 0x49 || bytes[2] !== 0x52 || bytes[3] !== 0x31) {
+    throw new Error('openAir1Container: bad magic (expected AIR1)');
+  }
+  const formatVersion = readU16LE(bytes, 4);
+  const headerSize = readU16LE(bytes, 6);
+  if (headerSize % 4 !== 0 || headerSize < AIR1_FIXED_HEADER_SIZE || headerSize > bytes.byteLength) {
+    throw new Error(`openAir1Container: invalid headerSize ${headerSize} (file ${bytes.byteLength} B)`);
+  }
+  const sectionCount = readU16LE(bytes, 24);
+  const directoryEnd = AIR1_FIXED_HEADER_SIZE + sectionCount * AIR1_DIRECTORY_ENTRY_SIZE;
+  if (directoryEnd > headerSize) {
+    throw new Error(`openAir1Container: section directory (${directoryEnd} B) exceeds headerSize ${headerSize}`);
+  }
+  const sections = [];
+  for (let i = 0; i < sectionCount; i += 1) {
+    const dir = AIR1_FIXED_HEADER_SIZE + i * AIR1_DIRECTORY_ENTRY_SIZE;
+    const section = {
+      index: i,
+      sectionType: readU16LE(bytes, dir),
+      flags: readU16LE(bytes, dir + 2),
+      elementStride: readU32LE(bytes, dir + 4),
+      elementCount: readU32LE(bytes, dir + 8),
+      byteOffset: readU32LE(bytes, dir + 12),
+      byteLength: readU32LE(bytes, dir + 16),
+    };
+    if (section.byteOffset < headerSize || section.byteOffset + section.byteLength > bytes.byteLength) {
+      throw new Error(`openAir1Container: section ${i} range [${section.byteOffset}, ${section.byteOffset + section.byteLength}) out of bounds`);
+    }
+    sections.push(section);
+  }
+  return {
+    magic: 'AIR1',
+    formatVersion,
+    headerSize,
+    flags: readU32LE(bytes, 8),
+    schemaHash: readU32LE(bytes, 12),
+    engineHash: readU32LE(bytes, 16),
+    fontProfileHash: readU32LE(bytes, 20),
+    sectionCount,
+    sections,
+    bytes,
+  };
+}
+
+function openStringPoolReader(container, section) {
+  const bytes = container.bytes;
+  const base = section.byteOffset;
+  const end = base + section.byteLength;
+  if (section.elementStride !== 0) {
+    throw new Error(`SEC_STRINGS elementStride ${section.elementStride} != 0`);
+  }
+  if (section.byteLength < AIR1_STRING_POOL_HEADER_SIZE) {
+    throw new Error('SEC_STRINGS section shorter than string pool header');
+  }
+  const stringCount = readU32LE(bytes, base);
+  const unitCount = readU32LE(bytes, base + 4);
+  const reserved = readU32LE(bytes, base + 8);
+  if (reserved !== 0) throw new Error(`string pool reserved header field must be 0, got ${reserved}`);
+  if (stringCount !== section.elementCount) {
+    throw new Error(`SEC_STRINGS elementCount ${section.elementCount} != pool stringCount ${stringCount}`);
+  }
+  const offsetCount = stringCount + 1;
+  const offsetsStart = base + AIR1_STRING_POOL_HEADER_SIZE;
+  const unitsStart = offsetsStart + offsetCount * 4;
+  const totalBytes = AIR1_STRING_POOL_HEADER_SIZE + offsetCount * 4 + unitCount * 2;
+  if (totalBytes > section.byteLength) {
+    throw new Error(`string pool byte length ${totalBytes} exceeds SEC_STRINGS section ${section.byteLength}`);
+  }
+  if (unitsStart + unitCount * 2 > end) {
+    throw new Error('string pool units exceed SEC_STRINGS section bounds');
+  }
+  const offsets = new Uint32Array(offsetCount);
+  let prev = 0;
+  for (let i = 0; i < offsetCount; i += 1) {
+    const value = readU32LE(bytes, offsetsStart + i * 4);
+    if (value < prev || value > unitCount) {
+      throw new Error(`corrupt string pool offsets[${i}] = ${value} (prev=${prev}, unitCount=${unitCount})`);
+    }
+    offsets[i] = value;
+    prev = value;
+  }
+  return {
+    size: stringCount,
+    unitCount,
+    sectionInfo: { elementCount: section.elementCount, elementStride: section.elementStride },
+    materializeString(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= stringCount) {
+        throw new RangeError(`materializeString: index ${index} out of range [0, ${stringCount})`);
+      }
+      const start = offsets[index];
+      const stop = offsets[index + 1];
+      let text = '';
+      for (let off = start; off < stop; off += 1) {
+        text += String.fromCharCode(readU16LE(bytes, unitsStart + off * 2));
+      }
+      return text;
+    },
+  };
 }
 
 export function createBootToken() {
@@ -101,6 +296,10 @@ export function createWxEntry(options = {}) {
   if (!Array.isArray(subpackages) || subpackages.length === 0) {
     throw new TypeError('createWxEntry: options.subpackages must be a non-empty array of { name, root }');
   }
+  if (options.createAirBoot !== undefined && options.createAirBoot !== null && typeof options.createAirBoot !== 'function') {
+    throw new TypeError('createWxEntry: options.createAirBoot must be a function when provided');
+  }
+  const defaultCreateAirBoot = typeof options.createAirBoot === 'function' ? options.createAirBoot : null;
   const byName = new Map();
   for (const s of subpackages) {
     if (!isPlainObject(s) || typeof s.name !== 'string' || !s.name || typeof s.root !== 'string' || !s.root) {
@@ -126,7 +325,20 @@ export function createWxEntry(options = {}) {
   const loaded = new Set();
   let generation = 0;
   let currentToken = null;
+  let currentController = null;
   const pendingTimers = new Set();
+
+  function getFileSystemManager() {
+    return typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
+  }
+
+  function readPackagePath(relPath, label) {
+    const rel = normalizePackageRelativePath(relPath);
+    if (!rel) {
+      throw new WxEntryError(`${label || 'readPackagePath'}: invalid relative path "${String(relPath)}"`, 'WX_ENTRY_INVALID_PATH');
+    }
+    return readSyncBytes(getFileSystemManager(), rel, label || `readPackagePath(${rel})`);
+  }
 
   function loadSubpackageAsync(name) {
     return new Promise((resolve, reject) => {
@@ -190,33 +402,29 @@ export function createWxEntry(options = {}) {
     if (!loaded.has(subName)) {
       throw new WxEntryError(`readPackageFile: subpackage "${subName}" is not loaded yet (call loadSubpackage first)`, 'WX_ENTRY_SUBPACKAGE_NOT_LOADED');
     }
-    const rel = String(relPath).replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
-    if (!rel || rel.split('/').includes('..')) {
+    const rel = normalizePackageRelativePath(relPath);
+    if (!rel) {
       throw new WxEntryError(`readPackageFile: invalid relative path "${String(relPath)}"`, 'WX_ENTRY_INVALID_PATH');
     }
     const full = joinPosix(decl.root, rel);
-    const fsManager = typeof wx.getFileSystemManager === 'function' ? wx.getFileSystemManager() : null;
-    return readSyncBytes(fsManager, full, `readPackageFile(${subName})`);
+    return readSyncBytes(getFileSystemManager(), full, `readPackageFile(${subName})`);
   }
 
   function readAir1Package(subName, relPath = 'package.bin') {
     const bytes = readPackageFile(subName, relPath);
     let container;
     try {
-      // openContainer 接受 ArrayBuffer/Uint8Array；统一传字节副本的 buffer 视图。
-      container = openContainer(bytes);
+      container = openAir1Container(bytes);
     } catch (e) {
       const err = new WxEntryError(`readAir1Package(${subName}/${relPath}): openContainer failed: ${e && e.message ? e.message : String(e)}`, 'WX_ENTRY_AIR1_OPEN_FAILED');
       err.cause = e;
       throw err;
     }
     let strings = null;
-    const secIdx = container.sections.findIndex((s) => s.sectionType === SEC_STRINGS);
+    const secIdx = container.sections.findIndex((s) => s.sectionType === AIR1_SECTION_STRINGS);
     if (secIdx >= 0) {
       try {
-        // 复用 ir-wx/air1-pool-view：校验 elementStride=0 与目录 elementCount
-        // 和池头 stringCount 一致（原直接 createUtf16StringPoolReader 漏此两项）。
-        strings = openAir1StringPoolReader(container);
+        strings = openStringPoolReader(container, container.sections[secIdx]);
       } catch (e) {
         const err = new WxEntryError(`readAir1Package(${subName}/${relPath}): string pool reader failed: ${e && e.message ? e.message : String(e)}`, 'WX_ENTRY_STRING_POOL_FAILED');
         err.cause = e;
@@ -226,8 +434,101 @@ export function createWxEntry(options = {}) {
     return { container, strings, bytes };
   }
 
+  // Phase E AIR1 boot: read the baked HTML document (default template.html) and
+  // optional packaged font bytes, then boot the shared AIR1 runtime through the
+  // injected createWxAirBoot (engine-entry wires the canonical wx-air-boot).
+  async function bootGame(subName, bootOptions = {}) {
+    if (!isPlainObject(bootOptions)) throw new TypeError('bootGame: options must be a plain object');
+    const decl = byName.get(subName);
+    if (!decl) throw new WxEntryError(`bootGame: unknown subpackage "${subName}"`, 'WX_ENTRY_SUBPACKAGE_NOT_FOUND');
+    if (!loaded.has(subName)) {
+      throw new WxEntryError(`bootGame: subpackage "${subName}" is not loaded yet (call loadSubpackage first)`, 'WX_ENTRY_SUBPACKAGE_NOT_LOADED');
+    }
+    const createAirBoot = bootOptions.createAirBoot !== undefined && bootOptions.createAirBoot !== null
+      ? bootOptions.createAirBoot
+      : defaultCreateAirBoot;
+    if (typeof createAirBoot !== 'function') {
+      throw new WxEntryError('bootGame: no AIR1 boot factory available (pass options.createAirBoot or use the engine-entry createWxEntry wrapper)', 'WX_ENTRY_AIR_BOOT_UNAVAILABLE');
+    }
+    const token = bootOptions.token !== undefined ? bootOptions.token : currentToken;
+    if (token && token.stopped === true) {
+      throw new WxEntryError('bootGame: boot token is stopped (stale generation callback dropped)', 'WX_ENTRY_BOOT_STOPPED');
+    }
+    let html;
+    if (typeof bootOptions.html === 'string') {
+      html = bootOptions.html;
+    } else {
+      const templatePath = bootOptions.templatePath === undefined || bootOptions.templatePath === null
+        ? WX_ENTRY_DEFAULT_TEMPLATE_PATH
+        : bootOptions.templatePath;
+      let templateBytes;
+      try {
+        templateBytes = readPackageFile(subName, templatePath);
+      } catch (e) {
+        const err = new WxEntryError(
+          `bootGame(${subName}): HTML template "${String(templatePath)}" is missing from the subpackage package (${e && e.message ? e.message : String(e)}); ship a baked template.html next to package.bin`,
+          'WX_ENTRY_TEMPLATE_REQUIRED',
+        );
+        err.cause = e;
+        throw err;
+      }
+      html = decodeUtf8Bytes(templateBytes);
+    }
+    const fontFamily = typeof bootOptions.fontFamily === 'string' && bootOptions.fontFamily.trim().length > 0
+      ? bootOptions.fontFamily.trim()
+      : WX_ENTRY_DEFAULT_FONT_FAMILY;
+    let fontFaces = bootOptions.fontFaces !== undefined ? bootOptions.fontFaces : bootOptions.faces;
+    const hasExplicitFaces = fontFaces !== undefined && fontFaces !== null
+      && !(Array.isArray(fontFaces) && fontFaces.length === 0);
+    if (!hasExplicitFaces && bootOptions.fontBytes === undefined && bootOptions.fontPath !== undefined && bootOptions.fontPath !== null) {
+      const fontPath = normalizePackageRelativePath(bootOptions.fontPath);
+      if (!fontPath) {
+        throw new WxEntryError(`bootGame(${subName}): invalid fontPath "${String(bootOptions.fontPath)}"`, 'WX_ENTRY_INVALID_PATH');
+      }
+      const fontBytes = readPackagePath(fontPath, `bootGame(${subName}): fontPath`);
+      fontFaces = [{ family: fontFamily, bytes: fontBytes }];
+    } else if (!hasExplicitFaces && bootOptions.fontBytes === undefined && bootOptions.fontMetricsProvider === undefined && bootOptions.metricsProvider === undefined) {
+      // Optional package font convention: games/<id>/fonts/<name>.ttf is not
+      // guessed silently; callers pass fontPath or fontFaces explicitly.
+      fontFaces = undefined;
+    }
+    const internalKeys = new Set([
+      'token', 'createAirBoot', 'templatePath', 'fontPath', 'html', 'fontFaces', 'faces',
+      'fontFamily', 'fontWasmPackagePath', 'subpackage', 'subpackageName',
+    ]);
+    const airOptions = {};
+    for (const key of Object.keys(bootOptions)) {
+      if (!internalKeys.has(key)) airOptions[key] = bootOptions[key];
+    }
+    airOptions.wx = wx;
+    airOptions.html = html;
+    airOptions.fontFamily = fontFamily;
+    if (fontFaces !== undefined) airOptions.fontFaces = fontFaces;
+    airOptions.fontWasmPackagePath = bootOptions.fontWasmPackagePath !== undefined && bootOptions.fontWasmPackagePath !== null
+      ? bootOptions.fontWasmPackagePath
+      : WX_ENTRY_DEFAULT_FONT_WASM_PATH;
+    let controller;
+    try {
+      controller = await createAirBoot(airOptions);
+    } catch (e) {
+      if (e && typeof e === 'object' && typeof e.code !== 'string') {
+        e.code = 'WX_ENTRY_AIR_BOOT_FAILED';
+      }
+      throw e;
+    }
+    if (token && token.stopped === true) {
+      try { if (controller && typeof controller.dispose === 'function') controller.dispose(); } catch { /* best-effort teardown */ }
+      throw new WxEntryError('bootGame: boot token was stopped before the AIR1 boot resolved', 'WX_ENTRY_BOOT_STOPPED');
+    }
+    if (currentController && currentController !== controller) {
+      try { if (typeof currentController.dispose === 'function') currentController.dispose(); } catch { /* best-effort teardown */ }
+    }
+    currentController = controller;
+    return controller;
+  }
+
   // 最小 L3 探针（同步、绝不抛错）：loadSubpackage 成功后经本 entry 的
-  // readAir1Package 读分包 AIR1（openContainer + ir-wx 池校验），再尽力
+  // readAir1Package 读分包 AIR1（容器头 + SEC_STRINGS 池校验），再尽力
   // 触达 WXWebAssembly.instantiate（仅当 options.wasmUrl 指向包内
   // .wasm/.wasm.br 路径字符串时；字节 instantiate 在 wx 上不可靠，见
   // docs/07 §4）、wx.loadFont（仅当 options.fontPath 显式给出包内字体路径
@@ -252,7 +553,7 @@ export function createWxEntry(options = {}) {
     };
     const report = { name: String(name), air1: null, wasm: null, loadFont: null, canvas2d: null, lines };
 
-    // 1) AIR1：分包须已 load 成功；读字节 → openContainer + 字符串池校验。
+    // 1) AIR1：分包须已 load 成功；读字节 → 容器头 + 字符串池校验。
     try {
       const { container, strings, bytes } = readAir1Package(name, probeOptions.relPath || 'package.bin');
       const poolCount = strings ? strings.size : -1;
@@ -366,6 +667,11 @@ export function createWxEntry(options = {}) {
   }
 
   function stop() {
+    if (currentController) {
+      const controller = currentController;
+      currentController = null;
+      try { if (typeof controller.dispose === 'function') controller.dispose(); } catch { /* ignore */ }
+    }
     if (!currentToken) return;
     currentToken.stopped = true;
     for (const id of pendingTimers) {
@@ -422,7 +728,9 @@ export function createWxEntry(options = {}) {
     isLoaded(name) { return loaded.has(name); },
     loadedSubpackages() { return [...loaded].sort(); },
     readPackageFile,
+    readPackagePath,
     readAir1Package,
+    bootGame,
     runL3Probe,
     start,
     stop,
@@ -432,6 +740,7 @@ export function createWxEntry(options = {}) {
     cancelFrame,
     get generation() { return generation; },
     get currentToken() { return currentToken; },
+    get currentController() { return currentController; },
     subpackages() { return [...byName.values()].map((v) => ({ ...v })); },
   });
 }

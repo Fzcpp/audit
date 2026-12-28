@@ -126,11 +126,15 @@ test('m925 drop-shadow resolves color-mix in trailing and leading color position
   const nested = parseFilterList('drop-shadow(1px 2px color-mix(in srgb, color-mix(in srgb, red, blue), blue))');
   assert.ok(nested);
   closeColor(nested[0].color, { r: 0.25, g: 0, b: 0.75, a: 1 });
+  // M1502: supported polar mix space resolves in the drop-shadow color slot.
+  const hslMix = parseFilterList('drop-shadow(1px 2px color-mix(in hsl, red, blue))');
+  assert.ok(hslMix);
+  closeColor(hslMix[0].color, { r: 1, g: 0, b: 1, a: 1 });
 });
 
 test('m925 malformed color-mix in drop-shadow fails closed without throwing', () => {
   for (const bad of [
-    'drop-shadow(1px 2px color-mix(in hsl, red, blue))',
+    'drop-shadow(1px 2px color-mix(in display-p3, red, blue))',
     'drop-shadow(1px 2px color-mix(in srgb, red))',
     'drop-shadow(1px 2px color-mix(in srgb, red -10%, blue))',
     'drop-shadow(1px 2px color-mix(red, blue))',

@@ -1059,6 +1059,33 @@ function readLen(rec, unitKey) {
 // untouched for every other reader.
 const MATH_LENGTH_KEY = '__airMathLengths';
 
+// M1441: resolver-attached math decompositions for the min/max constraint
+// slots (`minWidth`/`maxWidth`/`minHeight`/`maxHeight`, camelCase or kebab
+// spellings) live on the StyleRecord itself under MATH_LENGTH_KEY; they fold
+// against the containing block in resolveClampedConstraint instead of the
+// viewport-folded PX slot written for other readers.
+function readAttachedMathLengths(rec) {
+  if (!rec || typeof rec !== 'object') return null;
+  try {
+    const attached = rec[MATH_LENGTH_KEY];
+    return attached && typeof attached === 'object' ? attached : null;
+  } catch (_attachedError) {
+    return null;
+  }
+}
+
+function pickAttachedMathDecomp(table, camelKey, kebabKey) {
+  if (!table || typeof table !== 'object') return null;
+  try {
+    const direct = table[camelKey];
+    if (direct && typeof direct === 'object') return direct;
+    const dashed = table[kebabKey];
+    return dashed && typeof dashed === 'object' ? dashed : null;
+  } catch (_pickError) {
+    return null;
+  }
+}
+
 function mathLengthDecompOfRecord(env, node) {
   try {
     const cache = env && env.mathDecompCache;
@@ -1265,6 +1292,7 @@ function readStyleSnapshot(rec) {
   const u = (key) => readStyleU32(rec, STYLE_U32[key]);
   const rawDisplayWord = u('DISPLAY');
   const display = normalizeDisplayValue(rawDisplayWord);
+  const attachedMath = readAttachedMathLengths(rec);
   return {
     display,
     rawDisplay: rawTableDisplayValue(rawDisplayWord),
@@ -1280,6 +1308,10 @@ function readStyleSnapshot(rec) {
     maxW: readLen(rec, 'MAX_W_U'),
     minH: readLen(rec, 'MIN_H_U'),
     maxH: readLen(rec, 'MAX_H_U'),
+    minWMath: pickAttachedMathDecomp(attachedMath, 'minWidth', 'min-width'),
+    maxWMath: pickAttachedMathDecomp(attachedMath, 'maxWidth', 'max-width'),
+    minHMath: pickAttachedMathDecomp(attachedMath, 'minHeight', 'min-height'),
+    maxHMath: pickAttachedMathDecomp(attachedMath, 'maxHeight', 'max-height'),
     mt: f('MT'), ml: f('ML'), mr: f('MR'), mb: f('MB'),
     pt: f('PT'), pl: f('PL'), pr: f('PR'), pb: f('PB'),
     bt: f('BT'), bl: f('BL'), br: f('BR'), bb: f('BB'),
@@ -1510,14 +1542,31 @@ function isPercentageMathLength(len) {
   return !!d && mathDecompHasPercentage(d);
 }
 
+// M1441: min/max constraint resolution shared by width/height clamping and
+// the flex main-size paths. A resolver-attached math decomposition
+// (`max-width: calc(100% - 40px)` / `min(540px, 100%)` / `clamp(...)`) folds
+// against the containing block base; percentage math behaves cyclically in
+// intrinsic sizing exactly like a PCT slot (min -> 0, max -> none).
+function resolveClampedConstraint(S, lenKey, mathKey, base, vp, rootFontSize, intrinsicPct = false) {
+  const decomp = S && S[mathKey] ? S[mathKey] : null;
+  if (decomp) {
+    if (intrinsicPct && mathDecompHasPercentage(decomp)) return null;
+    return resolveMathDecomp(decomp, base, S, vp, rootFontSize);
+  }
+  const len = S ? S[lenKey] : null;
+  if (!len) return null;
+  if (intrinsicPct && (len.u === UNIT.PCT || isPercentageMathLength(len))) return null;
+  return resolveLength(len, base, S, vp, rootFontSize);
+}
+
 function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, rootFontSize, intrinsicPct = false) {
   const pad = E.padH + E.borH;
   // M605: during intrinsic sizing a percentage min-width acts as 0 and a
   // percentage max-width as none (CSS Sizing §5.2 cyclic percentages),
   // instead of resolving against the outer containing block. Definite-CB
   // placement keeps resolving percentages normally.
-  const minV = intrinsicPct && S.minW && (S.minW.u === UNIT.PCT || isPercentageMathLength(S.minW)) ? null : resolveLength(S.minW, cbW, S, vp, rootFontSize);
-  const maxV = intrinsicPct && S.maxW && (S.maxW.u === UNIT.PCT || isPercentageMathLength(S.maxW)) ? null : resolveLength(S.maxW, cbW, S, vp, rootFontSize);
+  const minV = resolveClampedConstraint(S, 'minW', 'minWMath', cbW, vp, rootFontSize, intrinsicPct);
+  const maxV = resolveClampedConstraint(S, 'maxW', 'maxWMath', cbW, vp, rootFontSize, intrinsicPct);
   let out = borderW;
   if (maxV != null) {
     const hi = isBorderBox ? maxV : maxV + pad;
@@ -1532,8 +1581,8 @@ function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, rootFontSize,
 
 function clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp, rootFontSize) {
   const pad = E.padV + E.borV;
-  const minV = resolveLength(S.minH, cbH, S, vp, rootFontSize);
-  const maxV = resolveLength(S.maxH, cbH, S, vp, rootFontSize);
+  const minV = resolveClampedConstraint(S, 'minH', 'minHMath', cbH, vp, rootFontSize, false);
+  const maxV = resolveClampedConstraint(S, 'maxH', 'maxHMath', cbH, vp, rootFontSize, false);
   let out = borderH;
   if (maxV != null) {
     const hi = isBorderBox ? maxV : maxV + pad;
@@ -1949,6 +1998,20 @@ function letterSpacingOf(style) {
   return ls !== 0 ? ls : 0;
 }
 
+// M1441: per-line text slices ride on line frames as a non-enumerable string
+// so paint-time consumers (air-runtime settled multi-line paint) can shape
+// each settled line independently without re-wrapping the whole run. Kept
+// non-enumerable so existing line-shape equality assertions stay intact.
+function defineLineText(line, text) {
+  if (!line || typeof line !== 'object' || typeof text !== 'string') return line;
+  try {
+    Object.defineProperty(line, 'text', {
+      value: text, enumerable: false, writable: true, configurable: true,
+    });
+  } catch (_lineTextError) { /* ignore */ }
+  return line;
+}
+
 function normalizeMeasured(out) {
   let width = 0;
   let height = 0;
@@ -1963,12 +2026,14 @@ function normalizeMeasured(out) {
     for (let i = 0; i < rawLines.length; i++) {
       const l = rawLines[i];
       if (!l || typeof l !== 'object') continue;
-      lines.push({
+      const line = {
         x: finiteOr(l.x, 0),
         y: finiteOr(l.y, 0),
         w: Math.max(0, finiteOr(l.w, 0)),
         h: Math.max(0, finiteOr(l.h, 0)),
-      });
+      };
+      if (typeof l.text === 'string') defineLineText(line, l.text);
+      lines.push(line);
     }
   }
   if (!lines.length) lines.push({ x: 0, y: 0, w: width, h: height });
@@ -2413,7 +2478,9 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
     const lt = lineTexts[i];
     const w = lt ? measurePiece(lt).w : 0;
     if (w > maxW) maxW = w;
-    outLines.push({ x: 0, y: i * lineH, w, h: lineH });
+    const line = { x: 0, y: i * lineH, w, h: lineH };
+    defineLineText(line, lt);
+    outLines.push(line);
   }
   return { width: maxW, height: outLines.length * lineH, lines: outLines, trailingTrim: 0 };
 }
@@ -2708,7 +2775,9 @@ function combineSplitTextLines(style, fragMeasured, restMeasured) {
     const l = source[i];
     const h = l && l.h > 0 ? l.h : (lines.length ? lines[lines.length - 1].h : fallbackH);
     const w = Math.max(0, finiteOr(l ? l.w : 0, 0));
-    lines.push({ x: 0, y, w, h });
+    const line = { x: 0, y, w, h };
+    if (l && typeof l.text === 'string') defineLineText(line, l.text);
+    lines.push(line);
     if (w > maxW) maxW = w;
     y += h;
   }
@@ -2727,6 +2796,19 @@ function splitTextRunAtPartialLine(env, item, style, record, remainingWidth, con
   const restMeasured = measureTextString(env, split.remainderText, style, record, containerWidth);
   const combined = combineSplitTextLines(style, split.fragMeasured, restMeasured);
   if (!combined || combined.lines.length < 2) return null;
+  const fragLineCount = split.fragMeasured && Array.isArray(split.fragMeasured.lines)
+    ? split.fragMeasured.lines.length : 0;
+  const restLineCount = restMeasured && Array.isArray(restMeasured.lines)
+    ? restMeasured.lines.length : 0;
+  for (let i = 0; i < combined.lines.length; i++) {
+    const line = combined.lines[i];
+    if (typeof line.text === 'string') continue;
+    if (i < fragLineCount) {
+      if (fragLineCount === 1 && typeof split.prefixText === 'string') defineLineText(line, split.prefixText);
+    } else if (restLineCount === 1 && typeof split.remainderText === 'string') {
+      defineLineText(line, split.remainderText);
+    }
+  }
   return combined;
 }
 
@@ -3071,12 +3153,16 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     }
   }
   measured = effectiveMeasured;
-  const lines = measured.lines.map((l, i) => ({
-    x: (i === 0 || lineAnchorX == null) ? x + l.x : lineAnchorX + l.x,
-    y: y + l.y + (i > 0 ? wrappedLineShiftY : 0),
-    w: l.w,
-    h: l.h,
-  }));
+  const lines = measured.lines.map((l, i) => {
+    const line = {
+      x: (i === 0 || lineAnchorX == null) ? x + l.x : lineAnchorX + l.x,
+      y: y + l.y + (i > 0 ? wrappedLineShiftY : 0),
+      w: l.w,
+      h: l.h,
+    };
+    if (typeof l.text === 'string') defineLineText(line, l.text);
+    return line;
+  });
   if (ellipsisApplied && lines.length > 0) {
     try {
       Object.defineProperty(lines[0], 'text', {
@@ -3979,7 +4065,11 @@ function layoutInlineRun(env, items, ctx) {
         measured = {
           width: Math.max(0, firstLine.w),
           height: measured.height,
-          lines: measured.lines.map((l) => ({ x: 0, y: l.y, w: l.w, h: l.h })),
+          lines: measured.lines.map((l) => {
+            const line = { x: 0, y: l.y, w: l.w, h: l.h };
+            if (typeof l.text === 'string') defineLineText(line, l.text);
+            return line;
+          }),
           ...(measured.trailingTrim !== undefined ? { trailingTrim: measured.trailingTrim } : {}),
         };
         outerW = measured.width;
@@ -5782,8 +5872,8 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     const grow = Number.isFinite(kS.flexGrow) && kS.flexGrow > 0 ? kS.flexGrow : 0;
     const shrink = Number.isFinite(kS.flexShrink) && kS.flexShrink >= 0 ? kS.flexShrink : 0;
     const mainCb = isRow ? contentW : definiteContentH;
-    const minVal = resolveLength(isRow ? kS.minW : kS.minH, mainCb, kS, vp, remBase);
-    const maxVal = resolveLength(isRow ? kS.maxW : kS.maxH, mainCb, kS, vp, remBase);
+    const minVal = resolveClampedConstraint(kS, isRow ? 'minW' : 'minH', isRow ? 'minWMath' : 'minHMath', mainCb, vp, remBase, false);
+    const maxVal = resolveClampedConstraint(kS, isRow ? 'maxW' : 'maxH', isRow ? 'maxWMath' : 'maxHMath', mainCb, vp, remBase, false);
     let minMain = Math.max(0, minVal == null ? 0 : (isBorderBox ? minVal : minVal + padMain));
     // M1234 (CSS Flexbox §4.5): row items with an automatic (initial/unset)
     // min-width get their automatic minimum main size below, once the flex
@@ -8084,7 +8174,7 @@ function layoutElement(env, node, S, input) {
     // were placed at the content origin.
     let flexMinContentH = null;
     if (borderH == null) {
-      const minHpx = resolveLength(S.minH, cbH, S, vp, remBase);
+      const minHpx = resolveClampedConstraint(S, 'minH', 'minHMath', cbH, vp, remBase, false);
       if (minHpx != null && Number.isFinite(minHpx) && minHpx > 0) {
         const minBorderH = isBorderBox ? minHpx : minHpx + padV;
         flexMinContentH = Math.max(0, minBorderH - padV);
@@ -8303,7 +8393,11 @@ function finalizeRecords(env) {
       contentY: rec.contentY,
       contentW: rec.contentW,
       contentH: rec.contentH,
-      lines: rec.lines.map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h })),
+      lines: rec.lines.map((l) => {
+        const line = { x: l.x, y: l.y, w: l.w, h: l.h };
+        if (typeof l.text === 'string') defineLineText(line, l.text);
+        return line;
+      }),
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) out.scrollWidth = rec.scrollWidth;
@@ -8342,7 +8436,11 @@ function finalizeRecords(env) {
       contentY: rec.contentY,
       contentW: rec.contentW,
       contentH: rec.contentH,
-      lines: lineSource.map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h })),
+      lines: lineSource.map((l) => {
+        const line = { x: l.x, y: l.y, w: l.w, h: l.h };
+        if (typeof l.text === 'string') defineLineText(line, l.text);
+        return line;
+      }),
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) box.scrollWidth = rec.scrollWidth;

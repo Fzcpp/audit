@@ -56,8 +56,10 @@
  *
  * Scroll / mask (M769 P2-1/P2-4/P2-5): the pipeline feeds `{ plan }` to the backdrop pass, so
  * `plan.viewport.scrollX/scrollY` shifts layout-space resolvedClipPath geometry into the
- * screen frame (or per-call `scrollX/scrollY`). A `>64`-point polygon mask degrades per-item
- * (skipped with `mask-polygon-too-large`) instead of failing the composite. `plan.backdropBlurs`
+ * screen frame (or per-call `scrollX/scrollY`). Polygon masks up to the 4096-point domain
+ * ceiling composite through the texture-backed mask table in `blur.mjs` (M1476); a polygon
+ * above the ceiling fails the composite fast via the backdrop pass's structured
+ * `MASK_POINTS_EXCEEDED` error (never a silent per-item skip or unmasked blur). `plan.backdropBlurs`
  * mirrors built by render-plan carry no mask fields — supply `resolvedClipPath`/`mask` on the
  * mirror entries, or pass the plan's `items`, for masked compositing.
  *

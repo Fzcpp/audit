@@ -27,7 +27,7 @@ function childObject(parent, key) {
   return value !== null && typeof value === 'object' ? value : undefined;
 }
 
-function assertReportSubpaths(results, remoteLinux) {
+function assertReportSubpaths(results) {
   const missing = [];
   const need = (label, value) => {
     if (value === undefined) missing.push(label);
@@ -103,9 +103,10 @@ function assertReportSubpaths(results, remoteLinux) {
     if (repeats) needArray(`coldMountRepeats.${dpr}.syncMsSamples`, repeats.syncMsSamples);
   }
 
-  if (remoteLinux) {
-    need('cleanup.slotRelease', childObject(results.cleanup, 'slotRelease'));
-  }
+  // cleanup.slotRelease is required for every run (local or remote): the runner always
+  // records it, and both isolation lines report the slot release. Missing it is a named
+  // missing-subpath error, never a silent "n/a" fallback.
+  need('cleanup.slotRelease', childObject(results.cleanup, 'slotRelease'));
 
   if (missing.length > 0) {
     throw new Error('buildMarkdownReport: missing required subpath(s): ' + missing.join(', '));
@@ -142,7 +143,7 @@ function teethNoteForReport(kt, ownRust) {
 export function buildMarkdownReport(results) {
   assertReportSections(results);
   const remoteLinux = isRemoteLinuxRun(results);
-  assertReportSubpaths(results, remoteLinux);
+  assertReportSubpaths(results);
   const d1 = results.dprEvidence['1'];
   const d2 = results.dprEvidence['2'];
   const cold1 = d1.coldMount;
@@ -194,7 +195,7 @@ export function buildMarkdownReport(results) {
   if (remoteLinux) {
     L.push(`- 远端隔离：使用远端临时进程互斥锁（释放方式：${results.cleanup.slotRelease.renamedTo}，释放成功=${results.cleanup.slotRelease.released}），全程远端并发 Chromium 实例 = 1；Chromium/Chrome 进程数启动前 ${results.cleanup.chromeCountBefore}、关闭后 ${results.cleanup.chromeCountAfterClose}。`);
   } else {
-    L.push(`- 本地隔离：使用本机槽位锁（释放方式：${results.cleanup.slotRelease ? results.cleanup.slotRelease.renamedTo : 'n/a'}，释放成功=${results.cleanup.slotRelease ? results.cleanup.slotRelease.released : 'n/a'}），全程本机并发 Chromium 实例 = 1；Chromium/Chrome 进程数启动前 ${results.cleanup.chromeCountBefore}、关闭后 ${results.cleanup.chromeCountAfterClose}。`);
+    L.push(`- 本地隔离：使用本机槽位锁（释放方式：${results.cleanup.slotRelease.renamedTo}，释放成功=${results.cleanup.slotRelease.released}），全程本机并发 Chromium 实例 = 1；Chromium/Chrome 进程数启动前 ${results.cleanup.chromeCountBefore}、关闭后 ${results.cleanup.chromeCountAfterClose}。`);
   }
   L.push(`- 网络与错误：HTTP 服务仅绑定 \`127.0.0.1\`；非本地请求全部 abort；DPR=1 非本地请求数 = ${d1.nonLocalRequestCount}，pageErrors = ${d1.pageErrors.length}，consoleErrors = ${d1.consoleErrors.length}。`);
   L.push(remoteLinux

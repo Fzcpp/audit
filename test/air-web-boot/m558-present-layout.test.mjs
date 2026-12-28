@@ -199,7 +199,7 @@ test('present-split: planPresentSplit guards non-split inputs and sliceDrawPlanV
   const rootIds = new Set([1, 2]);
   const makeItems = () => [{ nodeId: 1 }, { nodeId: 2 }, { nodeId: 3 }, { nodeId: 4 }];
   const stride = INSTANCE_STRIDE_FLOATS;
-  assert.equal(stride, 40);
+  assert.equal(stride, 44, 'instance stride is 44 floats (aRadiusY appended by M1492)');
   const instances = new Float32Array(4 * stride);
   for (let i = 0; i < instances.length; i += 1) instances[i] = i;
   const plan = { items: makeItems(), instances, count: 4, instanceCount: 4, textures: { t: 1 }, gradTable: { g: 1 } };

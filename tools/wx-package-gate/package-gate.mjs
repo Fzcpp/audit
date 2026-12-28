@@ -30,6 +30,136 @@ export const DEFAULT_WARNING_THRESHOLDS = Object.freeze({
 
 export const DEFAULT_TOP_FILES_LIMIT = 20;
 
+// M1460/M1491: canonical audit wasm package paths. Phase E (wx air cutover)
+// places both wasm files in the dedicated `audit-wasm` subpackage so the main
+// package stays tiny (no multi-MB engine JS / wasm in main); the paths must
+// stay byte-identical to the runtime constants (wx-entry
+// WX_ENTRY_AUDIT_WASM_PATHS / engine-entry BOOT_PREWARM_WASM_PATHS). The gate
+// never imports src/ (tools-only); tests pin both sides to these literals.
+export const AUDIT_WASM_SUBPACKAGE_ROOT = 'audit-wasm';
+export const AUDIT_WASM_PACKAGE_PATHS = Object.freeze({
+  layout: 'audit-wasm/audit_layout_kernel.wasm',
+  font: 'audit-wasm/audit_font_shaper.wasm',
+});
+
+export const LEGACY_TYPORA_WASM_BASENAME = 'layout_kernel.wasm';
+
+// FontAsset blobs ship in subpackages only (§3.4-3 / §3.3.3): .faf1 binaries
+// plus *.fontasset files. Placement in the main package is a hard fail when
+// the audit-wasm check is enabled.
+export function isFontAssetPackagePath(relPath) {
+  const base = toPosixPath(relPath).toLowerCase();
+  return base.endsWith('.faf1') || base.endsWith('.fontasset');
+}
+
+export function isLegacyTyporaWasmPath(relPath) {
+  const posix = toPosixPath(relPath).replace(/^\/+/, '');
+  const base = posix.split('/').pop().toLowerCase();
+  return base === LEGACY_TYPORA_WASM_BASENAME;
+}
+
+// M1460: size floor for "real" audit wasm. Both committed dist files are far
+// above it (layout ~548 KB, shaper ~177 KB); tiny stubs named like the real
+// files must not satisfy the placement check. The threshold is per-file and
+// can be tightened per logical name via options.auditWasmMinBytes (still
+// fail-closed: overrides may only raise the floor, never lower it).
+export const AUDIT_WASM_MIN_BYTES = 50000;
+
+export function resolveAuditWasmMinBytes(overrides) {
+  const resolved = {
+    layout: AUDIT_WASM_MIN_BYTES,
+    font: AUDIT_WASM_MIN_BYTES,
+  };
+  if (overrides === undefined || overrides === null) return resolved;
+  if (typeof overrides !== 'object' || Array.isArray(overrides)) {
+    throw new PackageGateError('auditWasmMinBytes 必须是 { layout?, font? } 对象', 'INVALID_AUDIT_WASM_MIN_BYTES');
+  }
+  for (const key of Object.keys(overrides)) {
+    if (!Object.prototype.hasOwnProperty.call(resolved, key)) {
+      throw new PackageGateError(`auditWasmMinBytes.${key} 是未知逻辑名（仅允许 layout/font）`, 'INVALID_AUDIT_WASM_MIN_BYTES');
+    }
+    const val = overrides[key];
+    if (val === undefined) continue;
+    if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
+      throw new PackageGateError(`auditWasmMinBytes.${key} 必须是非负安全整数，收到 ${val}`, 'INVALID_AUDIT_WASM_MIN_BYTES');
+    }
+    if (val < AUDIT_WASM_MIN_BYTES) {
+      throw new PackageGateError(
+        `auditWasmMinBytes.${key}=${val} 试图放宽 audit wasm 尺寸下限 ${AUDIT_WASM_MIN_BYTES} B；只允许收紧、不允许放宽（M1460 fail-closed）`,
+        'AUDIT_WASM_MIN_BYTES_RELAXATION_FORBIDDEN',
+      );
+    }
+    resolved[key] = val;
+  }
+  return resolved;
+}
+
+// Collect the audit wasm / FontAsset placement facts from an already
+// attributed file list. Pure: takes {path, bytes, ownerType} rows.
+export function collectAuditWasmPlacement(files, subpackages) {
+  const list = Array.isArray(files) ? files : [];
+  const subs = Array.isArray(subpackages) ? subpackages : [];
+  const byPath = new Map();
+  for (const f of list) {
+    if (f && typeof f.path === 'string') byPath.set(toPosixPath(f.path), f);
+  }
+  const auditFiles = [];
+  for (const [logicalName, packagePath] of Object.entries(AUDIT_WASM_PACKAGE_PATHS)) {
+    const found = byPath.get(packagePath);
+    if (found) {
+      auditFiles.push({
+        logicalName,
+        packagePath,
+        bytes: typeof found.bytes === 'number' ? found.bytes : 0,
+        ownerType: found.ownerType || 'main',
+        subpackageRoot: found.subpackageRoot ?? null,
+      });
+    }
+  }
+  const legacyWasmFiles = list
+    .filter((f) => f && typeof f.path === 'string' && isLegacyTyporaWasmPath(f.path))
+    .map((f) => ({ path: toPosixPath(f.path), bytes: typeof f.bytes === 'number' ? f.bytes : 0, ownerType: f.ownerType || 'main' }));
+  const fontAssetFiles = list
+    .filter((f) => f && typeof f.path === 'string' && isFontAssetPackagePath(f.path))
+    .map((f) => ({
+      path: toPosixPath(f.path),
+      bytes: typeof f.bytes === 'number' ? f.bytes : 0,
+      ownerType: f.ownerType || 'main',
+      subpackageRoot: f.subpackageRoot ?? null,
+    }));
+  const fontAssetsInMain = fontAssetFiles.filter((f) => f.ownerType === 'main');
+  return {
+    auditFiles,
+    legacyWasmFiles,
+    fontAssetFiles,
+    fontAssetsInMain,
+    subpackageRoots: subs.map((s) => s.root),
+  };
+}
+
+// Decide whether the strict audit placement check applies. Enabled when the
+// caller forces it (requireAuditWasm) or when the manifest explicitly
+// declares audit wasm (an entry flagged auditWasm:true, or game.json
+// wasmFiles entries), so legacy fixtures that merely carry probe wasm at
+// canonical names keep today's verdict. Direct API callers that pass bare
+// {packagePath, bytes} entries WITHOUT the audit flag keep the historical
+// behavior too; the flag is what build-wx sets on its staged entries.
+export function shouldCheckAuditWasmPlacement({ manifestEntries, requireAuditWasm } = {}) {
+  if (requireAuditWasm === true) return true;
+  const canonical = new Set(Object.values(AUDIT_WASM_PACKAGE_PATHS));
+  const entries = Array.isArray(manifestEntries) ? manifestEntries : [];
+  for (const e of entries) {
+    if (!e || typeof e !== 'object') continue;
+    const p = typeof e.packagePath === 'string' ? e.packagePath
+      : typeof e.path === 'string' ? e.path
+      : typeof e.dest === 'string' ? e.dest : null;
+    if (!p || !canonical.has(toPosixPath(p).replace(/^\.\//, ''))) continue;
+    if (e.auditWasm === true) return true;
+    if (e.fromGameJsonManifest === true) return true;
+  }
+  return false;
+}
+
 const FONT_EXTENSIONS = new Set(['.ttf', '.otf', '.ttc', '.woff', '.woff2', '.eot']);
 const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.ico', '.avif', '.astc', '.pkm', '.ktx', '.ktx2']);
 const AUDIO_EXTENSIONS = new Set(['.mp3', '.ogg', '.wav', '.m4a', '.aac', '.flac']);
@@ -449,6 +579,7 @@ export function inspectWxPackageFiles(files, options = {}) {
   return {
     schemaVersion: PACKAGE_GATE_SCHEMA_VERSION,
     source: options.source || { type: 'files', path: null },
+    manifestObject: manifest || null,
     manifest: manifest ? {
       path: manifestPath,
       subpackagesField: Object.prototype.hasOwnProperty.call(manifest, 'subpackages') ? 'subpackages'
@@ -1367,6 +1498,150 @@ export function evaluateWxPackageSizes(input, options = {}) {
     });
   }
 
+  // M1460: audit wasm placement + FontAsset placement checks. Fail-closed
+  // when enabled (requireAuditWasm or package/manifest carries audit wasm);
+  // packages without audit wasm keep the historical verdict untouched.
+  const manifestWasmEntries = [];
+  {
+    const rawManifest = inspection && inspection.manifestObject && typeof inspection.manifestObject === 'object'
+      ? inspection.manifestObject
+      : null;
+    const tagGameJson = (list) => list.map((e) => (e && typeof e === 'object' ? { ...e, fromGameJsonManifest: true } : e));
+    if (rawManifest && Array.isArray(rawManifest.wasmFiles)) manifestWasmEntries.push(...tagGameJson(rawManifest.wasmFiles));
+    if (rawManifest && Array.isArray(rawManifest.auditWasmFiles)) manifestWasmEntries.push(...tagGameJson(rawManifest.auditWasmFiles));
+  }
+  if (options && Array.isArray(options.wasmManifestEntries)) manifestWasmEntries.push(...options.wasmManifestEntries);
+  if (options && Array.isArray(options.auditWasmManifest)) manifestWasmEntries.push(...options.auditWasmManifest);
+  // Explicit API entries enable the check only when flagged auditWasm:true
+  // (build-wx sets it on staged entries). Bare {packagePath, bytes} entries
+  // passed by legacy callers keep sizing-only verdicts.
+  const auditWasmEnabled = shouldCheckAuditWasmPlacement({
+    manifestEntries: manifestWasmEntries,
+    requireAuditWasm: options ? options.requireAuditWasm : undefined,
+  });
+  const auditWasmMinBytes = resolveAuditWasmMinBytes(options ? options.auditWasmMinBytes : undefined);
+  const auditPlacement = collectAuditWasmPlacement(stats.packageFiles || [], stats.subpackageConfigs || []);
+  const auditWasmChecks = [];
+  if (auditWasmEnabled) {
+    const byLogical = new Map(auditPlacement.auditFiles.map((f) => [f.logicalName, f]));
+    const expectedByManifest = new Map();
+    for (const e of manifestWasmEntries) {
+      if (!e || typeof e !== 'object') continue;
+      const p = typeof e.packagePath === 'string' ? e.packagePath : (typeof e.path === 'string' ? e.path : (typeof e.dest === 'string' ? e.dest : null));
+      if (!p) continue;
+      const clean = toPosixPath(p).replace(/^\.\//, '');
+      for (const [logicalName, packagePath] of Object.entries(AUDIT_WASM_PACKAGE_PATHS)) {
+        if (packagePath === clean) expectedByManifest.set(logicalName, e);
+      }
+    }
+    for (const [logicalName, packagePath] of Object.entries(AUDIT_WASM_PACKAGE_PATHS)) {
+      const found = byLogical.get(logicalName) || null;
+      const manifestEntry = expectedByManifest.get(logicalName) || null;
+      const expectedBytes = manifestEntry && typeof manifestEntry.bytes === 'number' && Number.isSafeInteger(manifestEntry.bytes)
+        ? manifestEntry.bytes
+        : null;
+      let pass = true;
+      let code = null;
+      let message = null;
+      if (!found) {
+        pass = false;
+        code = 'AUDIT_WASM_MISSING';
+        message = `audit wasm '${logicalName}' missing at canonical package path '${packagePath}' (runtime loader/boot look there; see wx-entry WX_ENTRY_AUDIT_WASM_PATHS / engine-entry BOOT_PREWARM_WASM_PATHS)`;
+      } else if (found.ownerType === 'main') {
+        pass = false;
+        code = 'AUDIT_WASM_WRONG_PACKAGE';
+        message = `audit wasm '${logicalName}' must live in the '${AUDIT_WASM_SUBPACKAGE_ROOT}' subpackage at '${packagePath}', not in the main package (Phase E keeps the main package tiny)`;
+      } else if (found.ownerType === 'subpackage' && found.subpackageRoot !== AUDIT_WASM_SUBPACKAGE_ROOT) {
+        pass = false;
+        code = 'AUDIT_WASM_WRONG_PACKAGE';
+        message = `audit wasm '${logicalName}' at '${packagePath}' is attributed to subpackage '${found.subpackageRoot}' instead of '${AUDIT_WASM_SUBPACKAGE_ROOT}'`;
+      } else if (!(found.bytes > auditWasmMinBytes[logicalName])) {
+        pass = false;
+        code = 'AUDIT_WASM_TOO_SMALL';
+        message = `audit wasm '${logicalName}' at '${packagePath}' is only ${found.bytes} B (must exceed ${auditWasmMinBytes[logicalName]} B; tiny stubs do not satisfy placement)`;
+      } else if (expectedBytes !== null && found.bytes !== expectedBytes) {
+        pass = false;
+        code = 'AUDIT_WASM_SIZE_MISMATCH';
+        message = `audit wasm '${logicalName}' at '${packagePath}' is ${found.bytes} B but the manifest declares ${expectedBytes} B`;
+      }
+      auditWasmChecks.push({
+        logicalName,
+        packagePath,
+        present: Boolean(found),
+        bytes: found ? found.bytes : 0,
+        expectedBytes,
+        ownerType: found ? found.ownerType : null,
+        pass,
+        code,
+        message,
+      });
+      if (!pass) {
+        failures.push({
+          kind: 'audit-wasm-placement',
+          code,
+          root: null,
+          name: logicalName,
+          message,
+          file: packagePath,
+          bytes: found ? found.bytes : 0,
+          expectedBytes,
+          severity: 'fail',
+          ruleSource: 'M1460/M1491 audit wasm subpackage placement (wx-entry WX_ENTRY_AUDIT_WASM_PATHS; docs/07 section 7.6)',
+        });
+      }
+    }
+    for (const legacy of auditPlacement.legacyWasmFiles) {
+      const message = `legacy typora '${LEGACY_TYPORA_WASM_BASENAME}' must never ship in a wx game package (found at '${legacy.path}', ${legacy.bytes} B, owner=${legacy.ownerType}); tools-only artifact`;
+      auditWasmChecks.push({
+        logicalName: 'legacy-typora',
+        packagePath: legacy.path,
+        present: true,
+        bytes: legacy.bytes,
+        expectedBytes: null,
+        ownerType: legacy.ownerType,
+        pass: false,
+        code: 'LEGACY_WASM_PRESENT',
+        message,
+      });
+      failures.push({
+        kind: 'audit-wasm-placement',
+        code: 'LEGACY_WASM_PRESENT',
+        root: legacy.ownerType === 'main' ? null : (stats.packageFiles.find((f) => f.path === legacy.path) || {}).subpackageRoot || null,
+        name: 'main',
+        message,
+        file: legacy.path,
+        bytes: legacy.bytes,
+        severity: 'fail',
+        ruleSource: 'M1460 legacy typora wasm exclusion (tools-only; never in wx package)',
+      });
+    }
+    for (const fa of auditPlacement.fontAssetsInMain) {
+      const message = `FontAsset '${fa.path}' (${fa.bytes} B) is placed in the main package; FontAsset blobs (.faf1 / *.fontasset) must ship inside a subpackage only (docs 3.4-3, 3.3.3, 7.6)`;
+      auditWasmChecks.push({
+        logicalName: 'fontasset-in-main',
+        packagePath: fa.path,
+        present: true,
+        bytes: fa.bytes,
+        expectedBytes: null,
+        ownerType: fa.ownerType,
+        pass: false,
+        code: 'FONTASSET_IN_MAIN_PACKAGE',
+        message,
+      });
+      failures.push({
+        kind: 'audit-wasm-placement',
+        code: 'FONTASSET_IN_MAIN_PACKAGE',
+        root: null,
+        name: 'main',
+        message,
+        file: fa.path,
+        bytes: fa.bytes,
+        severity: 'fail',
+        ruleSource: 'M1460 FontAsset subpackage-only placement (ARCHITECTURE-NO-COMPROMISE 3.4-3/3.3.3/7.6)',
+      });
+    }
+  }
+
   const symlinkEntries = Array.isArray(inspection.symlinkEntries) ? inspection.symlinkEntries : [];
   if (symlinkEntries.length > 0) {
     failures.push({
@@ -1451,6 +1726,20 @@ export function evaluateWxPackageSizes(input, options = {}) {
     },
     failures,
     warnings,
+    // M1460: audit wasm placement verdict (additive; absent packages keep
+    // enabled=false / empty checks when no audit wasm is carried).
+    auditWasmPlacement: {
+      enabled: auditWasmEnabled,
+      requireAuditWasm: Boolean(options && options.requireAuditWasm === true),
+      checks: auditWasmChecks,
+      auditFiles: auditPlacement.auditFiles,
+      legacyWasmFiles: auditPlacement.legacyWasmFiles,
+      fontAssetFiles: auditPlacement.fontAssetFiles,
+      fontAssetsInMain: auditPlacement.fontAssetsInMain,
+      minBytes: AUDIT_WASM_MIN_BYTES,
+      minBytesByLogical: { ...auditWasmMinBytes },
+      canonicalPaths: { ...AUDIT_WASM_PACKAGE_PATHS },
+    },
     independentReferences: independentRefs,
     symlinkEntries,
     zipMeta: inspection.zipMeta || null,
@@ -1506,7 +1795,10 @@ function sourceTypeIsWebDir(source) {
   return Boolean(source && source.type === 'dir');
 }
 
-export function runPackageGate({ dir, zip, manifest, limits, topFilesLimit } = {}) {
+export function runPackageGate({
+  dir, zip, manifest, limits, topFilesLimit,
+  requireAuditWasm, wasmManifestEntries, auditWasmManifest, auditWasmMinBytes,
+} = {}) {
   if (dir && zip) {
     throw new PackageGateError('--dir 与 --zip 互斥，请只指定一种输入来源', 'INVALID_ARGUMENTS');
   }
@@ -1517,7 +1809,13 @@ export function runPackageGate({ dir, zip, manifest, limits, topFilesLimit } = {
   const inspection = dir
     ? inspectWxPackageDir(dir, { manifest })
     : inspectWxPackageZip(zip, { manifest });
-  return evaluateWxPackageSizes(inspection, { limits: normalizedLimits, topFilesLimit });
+  return evaluateWxPackageSizes(inspection, {
+    limits: normalizedLimits,
+    topFilesLimit,
+    requireAuditWasm,
+    wasmManifestEntries,
+    auditWasmManifest,
+  });
 }
 
 function formatBytes(bytes) {
@@ -1554,6 +1852,16 @@ export function formatPackageGateReport(result) {
   if (result.independentReferences) {
     const ir = result.independentReferences;
     lines.push(`  independent self-containment scan: performed=${ir.performed} subs=${ir.checkedSubpackages} jsFiles=${ir.checkedJsFiles} violations=${ir.violations.length}`);
+  }
+  if (result.auditWasmPlacement) {
+    const ap = result.auditWasmPlacement;
+    lines.push(`  audit wasm placement: enabled=${ap.enabled} requireAuditWasm=${ap.requireAuditWasm === true} minBytes=${ap.minBytes}`);
+    for (const c of ap.checks || []) {
+      lines.push(`    [${c.pass ? 'PASS' : 'FAIL'}] ${c.logicalName} ${c.packagePath} bytes=${c.bytes}${c.expectedBytes !== null && c.expectedBytes !== undefined ? ` expected=${c.expectedBytes}` : ''}${c.code ? ` code=${c.code}` : ''}`);
+    }
+    if (ap.enabled) {
+      lines.push(`    fontAssets: total=${(ap.fontAssetFiles || []).length} inMain=${(ap.fontAssetsInMain || []).length} legacyWasm=${(ap.legacyWasmFiles || []).length}`);
+    }
   }
   if (result.failures.length > 0) {
     lines.push('  FAILURES (hard fail, exit code 1):');

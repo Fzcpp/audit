@@ -131,6 +131,12 @@
  *   同样按释放点命中对账 hover（与 `pointerup` 同口径，M773）；触摸按压临时劫持
  *   可见 hover 后松开时，鼠标链边界按差分补发（relatedTarget 指向触摸目标，
  *   M773）。
+ *   M1486：静止指针下的 DOM/布局变化对账。`pointerup`（click 合成之后）与 `mouseup`
+ *   末尾按最近一次鼠标/笔指针位置重跑命中，若指针下的目标链已变（例如点击菜单按钮
+ *   后新页面/卡片在指针原位渲染出来，浏览器会在指针未移动时触发卡片 mouseenter）
+ *   则走同一 out/leave/enter/over 差分；指针捕获生效或触摸劫持期间不改链。
+ *   宿主也可在异步布局（帧驱动）后显式调用 `bridge.reconcileHover()`。
+ *   `options.synthesizeHover === false` 关闭 hover 边界事件合成（`:hover` 伪类照常）。
  *   兼容 mouse 边界族与主兼容鼠标事件同口径合成（M743-R1）：指针通道仅当
  *   `pointerType` 为 mouse/pen、`compatMouse!==false` 且本次按压未被
  *   `compatSuppressed`（主 `pointerdown` 已 `preventDefault`）时派发；显式
@@ -629,6 +635,7 @@ function isMouseCompatiblePointer(pointerType, compatEnabled) {
  *   clickThresholdPx?: number,
  *   clickIntervalMs?: number,
  *   compatMouse?: boolean,
+ *   synthesizeHover?: boolean,
  *   defaultScroll?: boolean | ((event: object, target: object, deltas: { deltaX: number, deltaY: number, deltaMode: number }) => any),
  *   onDefaultScroll?: (event: object, target: object, deltas: { deltaX: number, deltaY: number, deltaMode: number }) => any,
  *   defaultScrollHook?: (event: object, target: object, deltas: { deltaX: number, deltaY: number, deltaMode: number }) => any,
@@ -646,6 +653,8 @@ export function createAirInputBridge(options = {}) {
   const clickThresholdPx = nonNegativeNumber(opts.clickThresholdPx, DEFAULT_CLICK_THRESHOLD_PX);
   const clickIntervalMs = nonNegativeNumber(opts.clickIntervalMs, DEFAULT_CLICK_INTERVAL_MS);
   const compatEnabled = opts.compatMouse !== false;
+  // M1486：hover 边界事件合成开关（缺省开启；关闭时 :hover 伪类跟踪不变）。
+  const synthesizeHoverEnabled = opts.synthesizeHover !== false;
   const customLayoutOf = typeof opts.getLayoutOf === 'function' ? opts.getLayoutOf : null;
   const customStyleOf = typeof opts.getStyleOf === 'function' ? opts.getStyleOf : null;
   const viewportToDocument = typeof opts.viewportToDocument === 'function' ? opts.viewportToDocument : null;
@@ -717,6 +726,9 @@ export function createAirInputBridge(options = {}) {
   // M773：最近一次触摸劫持期间的可见 hover 链（触摸自身无边界事件）；松开恢复
   // 鼠标链时作恢复边界的旧目标（relatedTarget 来源），恢复后清空。
   let touchHoverChain = [];
+  // M1486：最近一次鼠标/笔指针的文档坐标与通道信息（静止指针下 DOM/布局变化后的
+  // hover 对账用，见 reconcileHover）。
+  let lastHoverPointer = null;
   let boundaryDepth = 0;
   const touchHoverOrder = [];
   const bridgeFocusNodes = new Set();
@@ -1030,7 +1042,7 @@ export function createAirInputBridge(options = {}) {
   // mouse 的收口补发除外，见 syncHoverBoundary）。兼容 mouse 事件不携带
   // pointerId/pointerType（与 dispatchCompatMouse 一致）。
   function dispatchHoverBoundary(prevChain, nextChain, info) {
-    if (boundaryDepth >= 8) return;
+    if (!synthesizeHoverEnabled || boundaryDepth >= 8) return;
     const prevTarget = prevChain.length ? prevChain[0] : null;
     const nextTarget = nextChain.length ? nextChain[0] : null;
     if (prevTarget === nextTarget) return;
@@ -1049,8 +1061,8 @@ export function createAirInputBridge(options = {}) {
     boundaryDepth += 1;
     try {
       if (prevTarget) {
-        if (emitPointer) dispatchEventSafe(prevTarget, buildEvent('pointerout', { bubbles: true, cancelable: false, ...pointerInfo, relatedTarget: nextTarget }));
-        if (emitMouse) dispatchEventSafe(prevTarget, buildEvent('mouseout', { bubbles: true, cancelable: false, ...mouseInfo, relatedTarget: nextTarget }));
+        if (emitPointer) dispatchEventSafe(prevTarget, buildEvent('pointerout', { bubbles: true, cancelable: true, ...pointerInfo, relatedTarget: nextTarget }));
+        if (emitMouse) dispatchEventSafe(prevTarget, buildEvent('mouseout', { bubbles: true, cancelable: true, ...mouseInfo, relatedTarget: nextTarget }));
         for (const n of leaves) {
           if (!connectedToDoc(n)) continue;
           if (emitPointer) dispatchEventSafe(n, buildEvent('pointerleave', { bubbles: false, cancelable: false, ...pointerInfo, relatedTarget: nextTarget }));
@@ -1063,8 +1075,8 @@ export function createAirInputBridge(options = {}) {
           if (emitPointer) dispatchEventSafe(n, buildEvent('pointerenter', { bubbles: false, cancelable: false, ...pointerInfo, relatedTarget: prevTarget }));
           if (emitMouse) dispatchEventSafe(n, buildEvent('mouseenter', { bubbles: false, cancelable: false, ...mouseInfo, relatedTarget: prevTarget }));
         }
-        if (emitPointer) dispatchEventSafe(nextTarget, buildEvent('pointerover', { bubbles: true, cancelable: false, ...pointerInfo, relatedTarget: prevTarget }));
-        if (emitMouse) dispatchEventSafe(nextTarget, buildEvent('mouseover', { bubbles: true, cancelable: false, ...mouseInfo, relatedTarget: prevTarget }));
+        if (emitPointer) dispatchEventSafe(nextTarget, buildEvent('pointerover', { bubbles: true, cancelable: true, ...pointerInfo, relatedTarget: prevTarget }));
+        if (emitMouse) dispatchEventSafe(nextTarget, buildEvent('mouseover', { bubbles: true, cancelable: true, ...mouseInfo, relatedTarget: prevTarget }));
       }
     } finally {
       boundaryDepth -= 1;
@@ -1119,6 +1131,65 @@ export function createAirInputBridge(options = {}) {
     touchHoverChain = [];
     dispatchHoverBoundary(prev, next, boundaryInfo);
     boundaryChain = next;
+  }
+
+  function sameElementChain(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function rememberHoverPointer(x, y, info) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    lastHoverPointer = {
+      x,
+      y,
+      outside: info.outside === true,
+      channel: info.channel === 'mouse' ? 'mouse' : 'pointer',
+      pointerId: info.pointerId !== undefined ? info.pointerId : 1,
+      pointerType: info.pointerType || 'mouse',
+      compatSuppressed: info.compatSuppressed === true,
+      ctrlKey: info.ctrlKey === true,
+      shiftKey: info.shiftKey === true,
+      altKey: info.altKey === true,
+      metaKey: info.metaKey === true,
+    };
+  }
+
+  // M1486：静止指针下的 DOM/布局变化对账。Chrome 在 DOM 重建/布局变化后即使没有
+  // 指针移动也会按光标位置重新命中并派发 hover 边界（clash-royale 点菜单按钮后
+  // 牌组页在指针原位渲染，原版触发收藏卡 mouseenter 更新右侧详情面板；旧桥 hover
+  // 仍停在旧按钮上）。按最近一次鼠标/笔位置重跑命中，鼠标 hover 链改变时走既有
+  // 边界差分。触摸劫持期间与指针捕获生效期间不改链（由触摸抬起/捕获释放路径对账）。
+  // pointerup/mouseup 在 click 派发后自动调用；宿主也可在异步布局后显式调用。
+  function reconcileHover() {
+    if (!synthesizeHoverEnabled || state.disposed) return false;
+    const lp = lastHoverPointer;
+    if (!lp || lp.outside) return false;
+    if (latestTouchHoverTarget()) return false;
+    const captureId = lp.channel === 'mouse' ? 1 : lp.pointerId;
+    if (state.captures.has(captureId)) return false;
+    const hit = performHitTest(lp.x, lp.y);
+    const nextChain = hit ? elementChainOf(hit.target) : [];
+    if (sameElementChain(mouseHoverChain, nextChain)) return false;
+    mouseHoverChain = nextChain;
+    applyEffectiveHover();
+    syncHoverBoundary({
+      channel: lp.channel,
+      x: lp.x,
+      y: lp.y,
+      pointerId: lp.pointerId,
+      pointerType: lp.pointerType,
+      compatSuppressed: lp.compatSuppressed,
+      timeStamp: now(),
+      ctrlKey: lp.ctrlKey,
+      shiftKey: lp.shiftKey,
+      altKey: lp.altKey,
+      metaKey: lp.metaKey,
+    });
+    return true;
   }
 
   // 当前 pointer 族按压的兼容 mouse 抑制闩锁（无按压则 false）。仅指针通道
@@ -1624,6 +1695,12 @@ export function createAirInputBridge(options = {}) {
     if (init.deltaY !== undefined) eventOptions.deltaY = init.deltaY;
     if (init.pointerId !== undefined) eventOptions.pointerId = init.pointerId;
     const ev = new VEvent(type, eventOptions);
+    if (init.x !== undefined && init.y !== undefined) {
+      // M1486：VEvent 构造只透传 clientX/clientY；hover 边界等坐标事件同时携带
+      // pageX/pageY（AIR 无页面滚动语义，与 client 坐标同值）。
+      ev.pageX = init.x;
+      ev.pageY = init.y;
+    }
     ev.metaKey = !!init.metaKey;
     ev.repeat = !!init.repeat;
     // M909：键盘遗留字段。VEvent 构造不透传 keyCode/which/charCode/location，
@@ -3077,6 +3154,18 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
+    if (pointerType !== 'touch') {
+      rememberHoverPointer(x, y, {
+        outside: resolved.outside,
+        channel: 'pointer',
+        pointerId,
+        pointerType,
+        ctrlKey: norm.ctrlKey,
+        shiftKey: norm.shiftKey,
+        altKey: norm.altKey,
+        metaKey: norm.metaKey,
+      });
+    }
     if (state.presses.has(key)) state.presses.delete(key);
     state.implicitSuppressed.delete(pointerId);
     // M887：新按压抢占同 pointerId 时清除手势取消残留标记（序列已结束，新序列独立）。
@@ -3208,6 +3297,19 @@ export function createAirInputBridge(options = {}) {
     }
     const target = captureTarget || (hit ? hit.target : rootElement());
     const hoverTarget = hoverTargetFor(captureTarget, hit);
+    if (pointerType !== 'touch') {
+      rememberHoverPointer(x, y, {
+        outside: resolved.outside,
+        channel: 'pointer',
+        pointerId,
+        pointerType,
+        compatSuppressed: compatSuppressedFor(pointerId),
+        ctrlKey: norm.ctrlKey,
+        shiftKey: norm.shiftKey,
+        altKey: norm.altKey,
+        metaKey: norm.metaKey,
+      });
+    }
     if (pointerType === 'touch') {
       if (press) {
         press.hoverTarget = hoverTarget;
@@ -3354,10 +3456,26 @@ export function createAirInputBridge(options = {}) {
     // 注：压表项已在上文删除，抑制闩锁经下方预读的 press 传入。
     syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed: !!(press && press.compatSuppressed), timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     recomputeActiveChain();
+    if (pointerType !== 'touch') {
+      rememberHoverPointer(x, y, {
+        outside: resolved.outside,
+        channel: 'pointer',
+        pointerId,
+        pointerType,
+        compatSuppressed: !!(press && press.compatSuppressed),
+        ctrlKey: norm.ctrlKey,
+        shiftKey: norm.shiftKey,
+        altKey: norm.altKey,
+        metaKey: norm.metaKey,
+      });
+    }
     if (isMouseCompatiblePointer(pointerType, compatEnabled) && press && !press.compatSuppressed) {
       dispatchCompatMouse('mouseup', target, { x, y, button, buttons, norm, pointerType });
     }
     if (clickPlan) synthesizeClick(clickPlan);
+    // M1486：click 处理器可能重建指针下的 DOM/布局（切屏/重渲染）——在 click 派发
+    // 之后按静止指针位置对账 hover，新目标上的 mouseenter/mouseover 由此补齐。
+    if (pointerType !== 'touch') reconcileHover();
     stats.pointerup += 1;
     recordLastEvent('pointerup', { x, y, timeStamp: norm.timeStamp, pointerId, pointerType });
     return !ev.defaultPrevented;
@@ -3426,6 +3544,19 @@ export function createAirInputBridge(options = {}) {
     }
     syncHoverBoundary({ channel: 'pointer', x, y, pointerId, pointerType, compatSuppressed: !!(press && press.compatSuppressed), timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     recomputeActiveChain();
+    if (pointerType !== 'touch') {
+      rememberHoverPointer(x, y, {
+        outside: resolved.outside,
+        channel: 'pointer',
+        pointerId,
+        pointerType,
+        compatSuppressed: !!(press && press.compatSuppressed),
+        ctrlKey: norm.ctrlKey,
+        shiftKey: norm.shiftKey,
+        altKey: norm.altKey,
+        metaKey: norm.metaKey,
+      });
+    }
     stats.pointercancel += 1;
     recordLastEvent('pointercancel', { x, y, timeStamp: norm.timeStamp, pointerId, pointerType });
     return !ev.defaultPrevented;
@@ -3446,6 +3577,16 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
+    rememberHoverPointer(x, y, {
+      outside: resolved.outside,
+      channel: 'mouse',
+      pointerId: 1,
+      pointerType: 'mouse',
+      ctrlKey: norm.ctrlKey,
+      shiftKey: norm.shiftKey,
+      altKey: norm.altKey,
+      metaKey: norm.metaKey,
+    });
     const buttons = norm.buttons !== null ? norm.buttons : defaultButtonsFor('mousedown', button);
     const press = {
       key,
@@ -3509,6 +3650,16 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
+    rememberHoverPointer(x, y, {
+      outside: resolved.outside,
+      channel: 'mouse',
+      pointerId: 1,
+      pointerType: 'mouse',
+      ctrlKey: norm.ctrlKey,
+      shiftKey: norm.shiftKey,
+      altKey: norm.altKey,
+      metaKey: norm.metaKey,
+    });
     mouseHoverChain = hit ? elementChainOf(hit.target) : [];
     applyEffectiveHover();
     syncHoverBoundary({ channel: 'mouse', x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
@@ -3557,6 +3708,16 @@ export function createAirInputBridge(options = {}) {
     const x = resolved.x;
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
+    rememberHoverPointer(x, y, {
+      outside: resolved.outside,
+      channel: 'mouse',
+      pointerId: 1,
+      pointerType: 'mouse',
+      ctrlKey: norm.ctrlKey,
+      shiftKey: norm.shiftKey,
+      altKey: norm.altKey,
+      metaKey: norm.metaKey,
+    });
     const buttons = norm.buttons !== null ? norm.buttons : 0;
     const ev = buildEvent('mouseup', {
       bubbles: true,
@@ -3601,6 +3762,8 @@ export function createAirInputBridge(options = {}) {
     syncHoverBoundary({ channel: 'mouse', x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     recomputeActiveChain();
     if (clickPlan) synthesizeClick(clickPlan);
+    // M1486：显式鼠标通道同样在 click 后按静止指针位置对账 hover。
+    reconcileHover();
     stats.mouseup += 1;
     recordLastEvent('mouseup', { x, y, timeStamp: norm.timeStamp, pointerId: 1, pointerType: 'mouse' });
     return !ev.defaultPrevented;
@@ -4340,6 +4503,7 @@ export function createAirInputBridge(options = {}) {
     mouseHoverChain = [];
     touchHoverChain = [];
     touchHoverOrder.length = 0;
+    lastHoverPointer = null;
     state.presses.clear();
     state.implicitSuppressed.clear();
     // M887：断开/销毁清理手势取消残留标记（序列随瞬态一并结束）。
@@ -4516,5 +4680,6 @@ export function createAirInputBridge(options = {}) {
     setPointerCapture,
     releasePointerCapture,
     hasPointerCapture,
+    reconcileHover,
   };
 }

@@ -415,12 +415,35 @@ test('end-to-end render plan integration: buildRenderPlan BACKDROP_BLUR items ap
     layoutOf: (n) => rects.get(n) || null,
     viewport: { width: 300, height: 200, dpr: 1 },
   });
-  assert.equal(plan.items[0].kind, RENDER_KIND.BACKDROP_BLUR, 'backdrop item precedes the element own background');
-  assert.equal(plan.items[1].kind, RENDER_KIND.BOX, 'element background paints after the backdrop item');
-  assert.equal(plan.items[1].role, 'background');
-  assert.equal(plan.items[1].nodeId, 1, 'plan.items[1] is the element own background');
-  assert.equal(plan.items[2].kind, RENDER_KIND.BOX, 'child background follows the element own background');
-  assert.equal(plan.items[2].nodeId, 2, 'plan.items[2] is the child background');
+  // M1474 (§4.2): backdrop-filter + opacity<1 is an isolation trigger, so the
+  // element now composites through a group boundary:
+  // [group-open, backdrop-blur, background(root), background(child), group-close]
+  // with the group opacity 0.5 carried on the boundary markers and applied once
+  // at group composite — inner items stay at full alpha/opacity.
+  assert.equal(plan.items[0].kind, RENDER_KIND.LAYER_QUAD, 'group-open marker precedes the element backdrop item');
+  assert.equal(plan.items[0].role, 'group-open');
+  assert.equal(plan.items[0].nodeId, 1);
+  assert.equal(plan.items[0].opacity, 0.5, 'group-open carries the group opacity 0.5');
+  assert.equal(plan.items[0].mixBlendMode, 'normal');
+  assert.equal(plan.items[0].isolated, true);
+  assert.equal(plan.items[1].kind, RENDER_KIND.BACKDROP_BLUR, 'backdrop item precedes the element own background');
+  assert.equal(plan.items[1].opacity, 1, 'inner backdrop item is not pre-multiplied by group opacity');
+  assert.deepEqual(plan.items[1].color, [1, 1, 1, 1]);
+  assert.equal(plan.items[2].kind, RENDER_KIND.BOX, 'element background paints after the backdrop item');
+  assert.equal(plan.items[2].role, 'background');
+  assert.equal(plan.items[2].nodeId, 1, 'plan.items[2] is the element own background');
+  assert.equal(plan.items[3].kind, RENDER_KIND.BOX, 'child background follows the element own background');
+  assert.equal(plan.items[3].nodeId, 2, 'plan.items[3] is the child background');
+  assert.equal(plan.items[4].kind, RENDER_KIND.LAYER_QUAD);
+  assert.equal(plan.items[4].role, 'group-close');
+  assert.equal(plan.items[4].opacity, 0.5, 'group-close carries the group opacity 0.5');
+  assert.equal(plan.groups.length, 1);
+  assert.equal(plan.groups[0].nodeId, 1);
+  assert.equal(plan.groups[0].opacity, 0.5);
+  assert.equal(plan.groups[0].mixBlendMode, 'normal');
+  assert.equal(plan.groups[0].isolated, true);
+  assert.equal(plan.groups[0].itemStart, 1);
+  assert.equal(plan.groups[0].itemEnd, 4);
 
   const env = createMockGL({ defaultViewportWidth: 300, defaultViewportHeight: 200 });
   env.gl.viewport(0, 0, 300, 200);
@@ -435,9 +458,29 @@ test('end-to-end render plan integration: buildRenderPlan BACKDROP_BLUR items ap
   assert.equal(res.items[0].nodeId, 1);
   approxArray(res.items[0].region, [5, 6, 100, 80]);
   assert.equal(res.items[0].blurPx, 8);
-  approxEqual(res.items[0].opacity, 0.5, 1e-9);
+  assert.equal(res.items[0].opacity, 1, 'backdrop pass receives the inner item opacity 1 (not 0.5)');
+  const halfUploadsDuringBackdrop = env.callsTo('uniform1f').filter((c) => c.args[0] && c.args[0].name === 'u_opacity' && c.args[1] === 0.5);
+  assert.equal(halfUploadsDuringBackdrop.length, 0, 'backdrop composite does not pre-apply group opacity per inner item');
   assert.ok(env.state.copyHistory.length > 0, 'current framebuffer copied');
   assert.equal(env.state.framebuffers.draw, null, 'restores prior framebuffer');
+
+  // Group composite level: the group descriptor executes via the real
+  // group-layer compositor, applying the group opacity 0.5 exactly once.
+  const layerCompositor = indexModule.createLayerCompositor({ gl: env.gl, fboPool: pool });
+  env.calls.length = 0;
+  const group = plan.groups[0];
+  const groupHandle = layerCompositor.beginGroup({
+    bounds: group.bounds,
+    opacity: group.opacity,
+    mixBlendMode: group.mixBlendMode,
+    isolated: group.isolated,
+  });
+  const groupParams = layerCompositor.endGroup(groupHandle);
+  assert.equal(groupParams.opacity, 0.5);
+  assert.equal(groupParams.mixBlendMode, 'normal');
+  const groupOpacityUploads = env.callsTo('uniform1f').filter((c) => c.args[0] && c.args[0].name === 'u_opacity' && c.args[1] === 0.5);
+  assert.equal(groupOpacityUploads.length, 1, 'group opacity 0.5 applied once at group composite level');
+  assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
   assert.ok(uiTarget);
 });
@@ -790,6 +833,10 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
   const pass = createBackdropBlurPass({ gl: env.gl, fboPool: pool });
 
   const sequence = [];
+  const compositeResults = [];
+  const groupEvents = [];
+  const passOpacityUploads = [];
+  const layerCompositor = indexModule.createLayerCompositor({ gl: env.gl, fboPool: pool });
   const runtime = createAirRuntime({
     root,
     viewport: { width: 200, height: 150, dpr: 1 },
@@ -806,7 +853,31 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
     composite: {
       composite(ctx) {
         sequence.push('composite');
-        return pass.composite(ctx);
+        const result = pass.composite(ctx);
+        compositeResults.push(result);
+        for (const call of env.callsTo('uniform1f')) {
+          if (call.args[0] && call.args[0].name === 'u_opacity') passOpacityUploads.push(call.args[1]);
+        }
+        return result;
+      },
+      // M1474: group-aware composite adapter mirroring the runtime handoff.
+      // The M548 backdrop pass runs the inner backdrop item at full alpha
+      // (opacity 1); the group-level composite applies the group opacity 0.6
+      // once through the real group-layer compositor.
+      applyGroups(ctx) {
+        sequence.push('applyGroups');
+        for (const group of ctx.groups || []) {
+          const handle = layerCompositor.beginGroup({
+            bounds: group.bounds,
+            opacity: group.opacity,
+            mixBlendMode: group.mixBlendMode,
+            isolated: group.isolated,
+          });
+          groupEvents.push({ phase: 'begin', nodeId: group.nodeId, opacity: handle.opacity, blendMode: handle.blendMode });
+          const params = layerCompositor.endGroup(handle);
+          groupEvents.push({ phase: 'end', nodeId: group.nodeId, opacity: params.opacity, mixBlendMode: params.mixBlendMode, blendId: params.blendId });
+        }
+        return { ok: true };
       },
     },
     now: (() => { let t = 0; return () => { t += 1; return t; }; })(),
@@ -814,7 +885,26 @@ test('integration with air-runtime createAirRuntime: pass used directly as deps.
   runtime.init({ root });
   const frame = runtime.renderFrame();
   assert.equal(frame.rendered, true, `renderFrame succeeded: ${frame.error || ''}`);
-  assert.deepEqual(sequence.slice(0, 4), ['begin', 'drawUI', 'endUI', 'composite'], 'backdrop pass runs after UI draw during composite phase');
+  assert.deepEqual(sequence.slice(0, 5), ['begin', 'drawUI', 'endUI', 'composite', 'applyGroups'],
+    'backdrop pass runs after UI draw, then the group composite executes in the composite phase');
+  assert.equal(compositeResults.length, 1);
+  assert.equal(compositeResults[0].ok, true);
+  assert.equal(compositeResults[0].appliedCount, 1, 'backdrop blur still executes for the element inside the group');
+  assert.equal(compositeResults[0].items[0].nodeId, 2);
+  assert.equal(compositeResults[0].items[0].blurPx, 10);
+  assert.equal(compositeResults[0].items[0].opacity, 1, 'inner backdrop item drawn with opacity 1, not group opacity 0.6');
+  assert.equal(passOpacityUploads.includes(0.6), false, 'backdrop pass never receives the pre-multiplied 0.6 group opacity');
+  assert.equal(passOpacityUploads.includes(1), true, 'backdrop pass draws the inner item at opacity 1');
+  assert.equal(groupEvents.length, 2);
+  assert.equal(groupEvents[0].phase, 'begin');
+  assert.equal(groupEvents[0].nodeId, 2);
+  assert.equal(groupEvents[0].opacity, 0.6);
+  assert.equal(groupEvents[1].phase, 'end');
+  assert.equal(groupEvents[1].opacity, 0.6, 'group opacity 0.6 applied once at the group composite');
+  assert.equal(groupEvents[1].mixBlendMode, 'normal');
+  assert.equal(groupEvents[1].blendId, 0);
+  const groupHalfUploads = env.callsTo('uniform1f').filter((c) => c.args[0] && c.args[0].name === 'u_opacity' && c.args[1] === 0.6);
+  assert.equal(groupHalfUploads.length, 1, 'group opacity uploaded once at group composite level');
   assert.ok(env.state.copyHistory.length >= 1, 'backdrop snapshot copied from current target');
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);

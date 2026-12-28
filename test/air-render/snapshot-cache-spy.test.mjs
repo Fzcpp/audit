@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { createMockGL2 } from './mock-gl.mjs';
+import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { TEXTURE_UNIT_MAIN, TEXTURE_UNIT_GRAD, TEXTURE_UNIT_CLIP } from '../../src/air-render/shaders.mjs';
 
 const STATIC_CAP_NAMES = [
@@ -447,7 +448,7 @@ test('mutable GL state stays fresh per snapshot after simulated Three.js mutatio
 
   const externalBeforeFrame1 = makeExternalGLState(gl);
   r.beginFrame({ clear: false });
-  r.drawPlan({ instances: new Float32Array(40), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
+  r.drawPlan({ instances: new Float32Array(INSTANCE_STRIDE_FLOATS), count: 1, batchesInfo: [{ firstInstance: 0, count: 1 }] });
 
   // Simulate Three.js drawing inside the shared-context frame (between beginFrame and endFrame).
   three.useProgram({ kind: 'prog', id: 999 });

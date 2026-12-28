@@ -30,6 +30,7 @@
 - **可推翻条件**：只有在用户明确点名改变发布拓扑（例如公开仓或并入某仓）时才可推翻 ADR-001/003 中的托管位置；PolyForm Noncommercial 许可证本身变更需用户明确批准并重新做代码来源版权清查（尤其本仓若链接/改编 typora 代码，须同时满足 typora 的 PolyForm Noncommercial 许可条款）。「`tower-base-20261224` 普通文件跟踪 + Chief 镜像 + `Fzcpp/audit` 独立历史」这一流程机制本身，若在多次 Tower 合并后出现可复现的同步漂移事故（如镜像提交与 `tower-base-20261224` `audit/` 子树 SHA 不一致 ≥2 次），可推翻「Chief 人工脚本导出」改为由 Chief 固定使用的**自动化确定性导出校验脚本**（比对两侧逐文件 sha256 完全一致后才允许推 `Fzcpp/audit`），但不改变双历史拓扑本身。
 - **关联**：[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) H7/H8；[`../AGENTS.md`](../AGENTS.md) 提交与协作纪律。
 > 后续修订：ADR-022 已由用户拍板将 Fzcpp/audit（及 Fzcpp/audit-lab）转为 GitHub 公开开源仓并接入总站 audit-lab 看板；本 ADR 的独立仓边界、PolyForm Noncommercial 1.0.0 许可与 Tower 合并镜像发布纪律继续有效。
+> 后续修订：ADR-027（2026-12-29，用户拍板）正式取代本条第 2、4 项及「镜像发布流」中「`tower-base-20261224` 普通目录跟踪 + `lowpoly-game/audit` 内嵌 `.git` + Chief 子树导出脚本镜像」拓扑：日常开发与 PR 合入直接发生在 `Fzcpp/audit` 独立仓，`lowpoly-game/audit` 恢复标准 submodule gitlink（外层 `main` 早已登记），仅发布节点由 Chief bump gitlink。
 
 ---
 
@@ -80,6 +81,7 @@
   - **修改 `scripts/build-site.mjs` 加 `audit` 构建分支**：越出 `audit/` scope 触碰根仓构建脚本，并让根仓 CI 因本地基线路径不存在而失败。
 - **可推翻条件**：**不可由 agent 推翻**。只有用户在明确的发布节点口头/书面指示「把 audit 接入根仓 main / 线上 Pages / 根仓构建」才可推翻本 ADR 的相应条款，且届时必须由 Chief 走根仓独立分支 + PR + CI 验收流程；在此之前永久有效。
 - **关联**：[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) H8；ADR-001；[`../AGENTS.md`](../AGENTS.md) 根仓纪律。
+> 后续修订：ADR-027（2026-12-29，用户拍板）取代本条第 1、2 项中「`tower-base` 普通目录跟踪 `audit/`、严禁 `audit` gitlink、`lowpoly-game/audit` 内嵌独立 `.git`」的约定：`Fzcpp/audit` 独立仓直作开发主干，`lowpoly-game` `main` 中的 `audit` 作为标准 submodule gitlink 保留并由 Chief 在明确发布节点 bump（日常开发仍不触发 Pages CI）。
 
 ---
 
@@ -454,6 +456,7 @@
 - **可推翻条件**：与 ADR-001/003 一致——托管位置与是否挂根仓 gitlink 只能由用户在明确发布节点拍板推翻。双仓镜像若出现 ≥2 次「`tower-base-20261224` 子树与私有仓 `main` 文件 sha256 不一致」的同步漂移，允许 Chief 引入强制的逐文件 sha256 导出校验脚本作为唯一同步入口（不改双仓独立历史拓扑）。
 - **关联**：[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；[`../README.md`](../README.md) §6；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) H7/H8；ADR-001、ADR-003、ADR-017、ADR-018。
 > 后续修订：ADR-022 已由用户拍板将 `Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓（public），并明确点名把 `audit-lab` 以 `games/audit-lab` 子模块接入 lowpoly-game 总站 `main`；本条中「保持 private」「不开 Pages 公开展示（指看板，改由总站 Pages 承载）」「`audit-lab` 不挂根仓 gitlink」的约定以 ADR-022 为准，`audit` 引擎本体不挂根仓 gitlink、独立 git 历史与 Chief 镜像发布纪律继续有效。
+> 后续修订：ADR-027（2026-12-29，用户拍板）正式取代本条中「`audit` 不挂根仓 gitlink、在主检出维护嵌套 `.git`、外层 `tower-base` 普通文件跟踪并由 Chief 镜像导出」的约定：`audit` 在 `lowpoly-game/main` 保持标准 submodule gitlink（外层 PR #41 已登记），日常开发直接走 `Fzcpp/audit` 仓内分支 PR 合 `main`，主开发检出改为独立的 `D:\Projects2027\audit`（原 `audit-inner` 改名）。
 
 ---
 
@@ -811,3 +814,24 @@
   - **硬门与可推翻条件**：本 ADR 不放宽任何既有数值硬门（分包首次挂载 ≤20ms 北极星、`drawMs` / `kernel_step` / 像素容差等均维持）。架构方向（砍 overlay、零 DOM 核心、只准 WebGL2 无回退、AIR1 v2 单一格式、非微信日常校准、本机性能窗）仅用户本人可改判；AIR1 v2 字段偏移与 stride 如需演进，须经显式契约变更提交、双侧同步（编译器与 loader）并补偏移/重叠负例测试。
 
 - **关联**：`src/air-contracts/`（`abi.mjs`、`vnode-contract.mjs`、`style-contract.mjs`、`instance-layout.mjs`、`platform-contract.mjs`、`diagnostics-contract.mjs`、`validate.mjs`、`index.mjs`）【代码实证】；`test/air-contracts/contracts.test.mjs`【代码实证】；ADR-006、ADR-007、ADR-009、ADR-011、ADR-012、ADR-014、ADR-019、ADR-020、ADR-021、ADR-023、ADR-024、ADR-025；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)、[`03-RENDERING-AND-BATCHING.md`](03-RENDERING-AND-BATCHING.md)、[`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md)、[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)、[`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md)（其中与本 ADR 冲突的旧运行时 overlay/回退与日常微信平台口径以本 ADR 为准，历史原文与历史报告不回改）。
+
+
+---
+
+## ADR-027：取消「外层 `tower-base` 普通文件子树 + 内嵌 `.git` + 脚本镜像导出」双历史拓扑，`Fzcpp/audit` 独立仓直作开发主干、外层恢复标准 submodule gitlink（2026-12-29）
+
+- **状态**：已批准（用户 2026-12-29 明确拍板：「好，按你的思路来，先把仓库的问题搞定」——确认 `D:\Projects2027\lowpoly-game\audit` 应是标准子仓库 gitlink 到 `lowpoly-game`、`audit-inner` 镜像中转目录取消、`Fzcpp/audit` 独立仓承载开发与 Tower）。
+- **背景与实证**【代码实证】：
+  - 外层 `lowpoly-game` `origin/main` 自 PR #41（`91bce461`）起已在 `.gitmodules` 登记 `[submodule "audit"]`（`path = audit`，`url = https://github.com/Fzcpp/audit.git`）并以 `160000` gitlink 跟踪 `audit`（2026-12-28 核查指向 `42c82efc`）；而本地并行集成分支 `tower-base-20261224` 自创建以来未合入 PR #41/#42，仍把 `audit` 记为普通目录 tree（`040000`），同一物理目录 `D:\Projects2027\lowpoly-game\audit` 上还曾额外放一份嵌套 `.git`。
+  - 双历史拓扑下，日常代码提交在外层 `tower-base`，到独立仓 `Fzcpp/audit` `main` 必须靠 `make-inner-sync-pr.mjs` 导出子树、临时 worktree 重提交并开 PR；一旦 CI 红（PR #253、#254 均因 `directed-tests` 失败关闭删分支）或优先级插队，`Fzcpp/audit` `main` 与外层 gitlink 双双滞后（2026-12-28 实测 `Fzcpp/audit` `main` 停在 `6f117143`（PR #252），`tower-base` 相对其记录基点积压 138 个提交 / 61 个 merge，外层 `main` gitlink 更停在更早的 `42c82efc`）。同时去掉嵌套 `.git` 后，用户在 `D:\Projects2027\lowpoly-game\audit` 执行 `git pull` 会向上找到外层 `lowpoly-game` 仓，产生串仓风险。
+- **决策**：
+  1. **`Fzcpp/audit` 独立仓是唯一源码真源与日常开发/PR 主干**：日常分支直接从 `Fzcpp/audit` `main` 切出、PR 直接目标为 `Fzcpp/audit` `main`，CI 必需检查 `scope-guard` + `directed-tests` + `kernel-gate` 全绿后合入。本机主开发检出统一为 `D:\Projects2027\audit`（由干净的 `audit-inner` 克隆原地改名而来，不再是只读镜像中转站，旧路径 `D:\Projects2027\audit-inner` 退役不存在）。
+  2. **退役外层 `tower-base` 子树开发缓冲与导出镜像脚本**：外层 `tower-base-20261224` 分支引用（含已推送的外层备份）与 `git bundle` 备份保留作历史留档，不再承接日常开发；`make-inner-sync-pr.mjs` 子树导出重开 PR 流程停用。未合入但已完成编码的外层任务分支成果完整保留在备份 bundle 与本地分支引用中，后续按新仓分支 rebase/cherry-pick（剥离 `audit/` 前缀）接续。
+  3. **后续并行编排（如 Tower）直接开在 `Fzcpp/audit` 仓上**：worktree、scope 文件路径、提交、合并都在 `Fzcpp/audit` 自己的分支历史上进行，合并结果直接就是独立仓提交（PR 合入 `main`），不存在跨仓 `audit/` 前缀剥离与双历史 sha 对账。
+  4. **外层 `lowpoly-game` 恢复标准 submodule 语义**：外层工作区检出 `main`（含 `audit` gitlink 与 `.gitmodules` 条目），`D:\Projects2027\lowpoly-game\audit` 通过 `git submodule update --init audit` 成为标准 submodule 工作区（含指向外层 `.git/modules/audit` 的 `.git` 文件）。日常引擎改动不 bump 外层 gitlink、不触发全站 Pages 部署；只在用户点名或明确发布节点，由 Chief 确认子仓提交已推送到 `Fzcpp/audit` 远端后 bump gitlink 并走外层发布验证（含 `Deploy game hub` CI）。
+  5. **文档同步**：`AGENTS.md` §1A/§2/§3 与 `docs/12-WORKFLOW-PR-FLOW.md` 按本拓扑更新；ADR-001/003/016 原文保留不改写，仅以「后续修订」注记标明本 ADR 对其局部条款的正式取代。
+- **被否替代方案**：
+  - **继续外层 `tower-base` 普通文件开发 + 定时脚本镜像到 `Fzcpp/audit`**：保留双历史 sha 对账、子树导出和三层版本滞后问题，已实证产生 PR #253/#254 反复失败与百级提交积压，否决。
+  - **在 `lowpoly-game` 外层仓直接把 `audit/` 从普通目录切回 gitlink 并继续用外层 Tower 管 `audit/src` 文件**：外层 worktree 对 `160000` gitlink 只记录一个 commit sha，无法对子模块内源码做文件级 scope-gate、分支合并和评审；「外层 Tower 直接改子文件」与「同分支 gitlink」在 git 模型上互斥，否决。要让外层 Tower 不迁移而保留 `audit` 源码直接合并，只能继续普通文件跟踪（即保留病灶），因此选择把 Tower 直接移到 `Fzcpp/audit` 仓上运行。
+- **可推翻条件**：是否挂外层 gitlink、在哪一仓做日常开发属托管拓扑决策，只有用户本人拍板可改；改回子树镜像双轨需明确证明直接仓 PR 流存在不可解的硬阻塞（如新仓分支保护机制故障且无法修复）并经用户确认。
+- **关联**：ADR-001、ADR-003、ADR-012、ADR-016、ADR-022、ADR-026；[`../AGENTS.md`](../AGENTS.md) §1A/§2/§3；[`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md)；`tools/pr-gate/{scope-check,directed-tests}.mjs`、`.github/workflows/pr-gate.yml`。

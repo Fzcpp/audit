@@ -133,6 +133,22 @@
  *     `AirAssemblyError(IMAGE_DECODE_FAILED)`. `options.resourceMap` entries win over decoded
  *     image entries for the same src.
  *
+ * Precompiled CSS rules (M1469):
+ *   - `options.precompiledRules` accepts APR1 bytes (`Uint8Array`/`ArrayBuffer`)
+ *     or a decoded `{ version: 1, rules }` table (materialized selector ASTs,
+ *     no selector string). The assembly decodes bytes with its own pure-JS APR1
+ *     reader and feeds `StyleResolver.setRules` through the AST branch, skipping
+ *     `compileCssTextsToRules(cssSources)` for the static stylesheets entirely
+ *     (`cssStats.precompiled === true`, `sourceCount: 0`, `ruleCount` = table
+ *     rule count). `BASE_HIDE_RULES` stays prepended, the clip-path /
+ *     backdrop-filter recovery side tables read the decoded rules, and
+ *     `setKeyframes` is still invoked with the (empty) static keyframe list,
+ *     preserving the text-compiled path's assembly steps. Malformed or truncated
+ *     bytes/tables fail closed with `AirAssemblyError(CSS_TEXT_INVALID)`. Live
+ *     DOM mutations (class / attribute / inline style / pseudo-state changes)
+ *     continue resolving incrementally on the same resolver; dynamic CSS text
+ *     paths (e.g. host-owned resolvers recompiling CSS text) are untouched.
+ *
  * Viewport / frame loop:
  *   - `platform.onResize` is subscribed (unsubscribed on `dispose()`) and the live viewport is also
  *     compared on frame entry; a change invalidates styles and marks the runtime dirty so layout and
@@ -434,8 +450,12 @@ function backdropWinningRuleValue(recoveredRules, node, pseudo, viewport) {
     const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
     let winner = null;
     for (const entry of recoveredRules) {
-      if (!entry || typeof entry !== 'object' || typeof entry.selector !== 'string') continue;
-      const selector = entry.selector.trim();
+      if (!entry || typeof entry !== 'object') continue;
+      // Recovered rules carry either the compiled selector string (text path)
+      // or the decoded selector AST whose list `text` keeps the source
+      // selector text (precompiled path); resolve both through one accessor.
+      const selector = ruleSelectorTextOf(entry);
+      if (!selector) continue;
       // Pseudo-element and element selectors live in separate worlds: a rule
       // only wins for the pseudo it names (or for elements when it names none).
       const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
@@ -791,8 +811,12 @@ function clipDeclarationFromRecoveredRules(recoveredRules, resolver, node, pseud
     const wanted = pseudo ? pseudo.trim().toLowerCase() : null;
     let winner = null;
     for (const entry of recoveredRules) {
-      if (!entry || typeof entry !== 'object' || typeof entry.selector !== 'string') continue;
-      const selector = entry.selector.trim();
+      if (!entry || typeof entry !== 'object') continue;
+      // Recovered rules carry either the compiled selector string (text path)
+      // or the decoded selector AST whose list `text` keeps the source
+      // selector text (precompiled path); resolve both through one accessor.
+      const selector = ruleSelectorTextOf(entry);
+      if (!selector) continue;
       // Pseudo-element and element selectors live in separate worlds: a rule
       // only wins for the pseudo it names (or for elements when it names none).
       const isPseudoRule = /::?(?:before|after)\s*$/i.test(selector);
@@ -1049,6 +1073,603 @@ function normalizeCssTexts(value) {
   return out;
 }
 
+// ---- APR1 precompiled CSS rule table decoder ----
+// Self-contained pure-JS reader for the deterministic APR1 rule-table format
+// (materialized selector AST + declarations + media + specificity + order +
+// optional diagnostics / selector buckets). The assembly keeps its own reader
+// so browser/wx builds carry no build-tool dependency; decoded rules feed
+// `StyleResolver.setRules` through its AST branch with zero selector string
+// tokenization. Malformed input throws RangeError (truncation, bad magic /
+// version / flags, oversized lengths, depth / node limits, trailing bytes) or
+// TypeError (corrupt AST node kinds / fields); init wraps both as
+// AirAssemblyError(CSS_TEXT_INVALID).
+const APR1_MAGIC = Object.freeze([0x41, 0x50, 0x52, 0x31]);
+const APR1_VERSION = 1;
+const APR1_FLAG_DIAGNOSTICS = 1;
+const APR1_FLAG_BUCKETS = 2;
+const APR1_KNOWN_FLAGS = APR1_FLAG_DIAGNOSTICS | APR1_FLAG_BUCKETS;
+const APR1_TAG = Object.freeze({
+  LIST: 1,
+  COMPLEX: 2,
+  COMPOUND: 3,
+  TYPE: 4,
+  UNIVERSAL: 5,
+  ID: 6,
+  CLASS: 7,
+  ATTR: 8,
+  PSEUDO: 9,
+});
+const APR1_PSEUDO_SIMPLE = 0;
+const APR1_PSEUDO_SELECTORS = 1;
+const APR1_PSEUDO_HAS = 2;
+const APR1_PSEUDO_NTH = 3;
+const APR1_SIMPLE_PSEUDO_NAMES = new Set([
+  'hover', 'active', 'focus', 'focus-visible', 'focus-within', 'disabled', 'checked', 'enabled',
+  'first-child', 'last-child', 'only-child', 'first-of-type', 'last-of-type', 'only-of-type',
+  'empty', 'root',
+]);
+const APR1_SELECTOR_LIST_PSEUDO_NAMES = new Set(['not', 'is', 'where']);
+const APR1_HAS_PSEUDO_NAME = 'has';
+const APR1_NTH_PSEUDO_NAMES = new Set([
+  'nth-child', 'nth-last-child', 'nth-of-type', 'nth-last-of-type',
+]);
+const APR1_COMBINATOR_VALUES = [' ', '>', '+', '~'];
+const APR1_ANCHOR_VALUES = [' ', '>', '+', '~'];
+const APR1_ATTR_OP_VALUES = [null, '=', '~=', '|=', '^=', '$=', '*='];
+const APR1_MEDIA_BOUND_FIELDS = ['minWidth', 'maxWidth', 'minHeight', 'maxHeight'];
+const APR1_MAX_AST_DEPTH = 128;
+const APR1_MAX_AST_NODES = 1000000;
+const APR1_MAX_ARRAY_ITEMS = 1000000;
+const APR1_MAX_STRING_UNITS = 0x3fffffff;
+const APR1_MIN_RULE_BYTES = 64;
+const APR1_MIN_DIAGNOSTIC_BYTES = 6;
+const APR1_MIN_BUCKET_BYTES = 8;
+
+function apr1CreateReader(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const length = bytes.byteLength;
+  let offset = 0;
+  function remaining() {
+    return length - offset;
+  }
+  function ensure(count, label) {
+    if (!Number.isInteger(count) || count < 0 || count > length - offset) {
+      throw new RangeError(
+        `precompiled rules: unexpected end of data while reading ${label} at offset ${offset} (need ${count}, remaining ${length - offset})`,
+      );
+    }
+  }
+  function u8(label = 'u8') {
+    ensure(1, label);
+    const value = bytes[offset];
+    offset += 1;
+    return value;
+  }
+  function u32(label = 'u32') {
+    ensure(4, label);
+    const value = view.getUint32(offset, true);
+    offset += 4;
+    return value;
+  }
+  function f64(label = 'f64') {
+    ensure(8, label);
+    const value = view.getFloat64(offset, true);
+    offset += 8;
+    return value;
+  }
+  function count(minBytesPerItem, label) {
+    const value = u32(`${label} count`);
+    if (value > APR1_MAX_ARRAY_ITEMS) {
+      throw new RangeError(`precompiled rules: ${label} count ${value} exceeds limit`);
+    }
+    const left = length - offset;
+    if (minBytesPerItem > 0 && value > Math.floor(left / minBytesPerItem)) {
+      throw new RangeError(
+        `precompiled rules: ${label} count ${value} exceeds remaining data (${left} bytes at min ${minBytesPerItem} bytes each)`,
+      );
+    }
+    return value;
+  }
+  function string(label = 'string') {
+    const units = u32(`${label} length`);
+    if (units > APR1_MAX_STRING_UNITS) {
+      throw new RangeError(`precompiled rules: ${label} length ${units} exceeds limit`);
+    }
+    const left = length - offset;
+    if (units > Math.floor(left / 2)) {
+      throw new RangeError(`precompiled rules: ${label} length ${units} exceeds remaining data (${left} bytes)`);
+    }
+    const CHUNK = 4096;
+    let out = '';
+    let done = 0;
+    while (done < units) {
+      const chunkLength = Math.min(CHUNK, units - done);
+      const codes = new Array(chunkLength);
+      for (let i = 0; i < chunkLength; i += 1) {
+        const low = bytes[offset];
+        const high = bytes[offset + 1];
+        offset += 2;
+        codes[i] = String.fromCharCode(low | (high << 8));
+      }
+      out += codes.join('');
+      done += chunkLength;
+    }
+    return out;
+  }
+  return { remaining, u8, u32, f64, count, string };
+}
+
+function apr1EnterNode(state) {
+  state.depth += 1;
+  if (state.depth > APR1_MAX_AST_DEPTH) {
+    throw new RangeError(`precompiled rules: selector AST nesting exceeds ${APR1_MAX_AST_DEPTH}`);
+  }
+  state.nodes += 1;
+  if (state.nodes > APR1_MAX_AST_NODES) {
+    throw new RangeError(`precompiled rules: selector AST node count exceeds ${APR1_MAX_AST_NODES}`);
+  }
+}
+
+function apr1LeaveNode(state) {
+  state.depth -= 1;
+}
+
+function apr1ReadNullableString(reader, label) {
+  const present = reader.u8(`${label} presence`);
+  if (present === 0) return null;
+  if (present !== 1) throw new TypeError(`precompiled rules: corrupt ${label} presence flag ${present}`);
+  return reader.string(label);
+}
+
+function apr1ReadSpecificity(reader, label) {
+  return [reader.u32(`${label}[0]`), reader.u32(`${label}[1]`), reader.u32(`${label}[2]`)];
+}
+
+function apr1DecodeCombinator(code) {
+  if (code >= APR1_COMBINATOR_VALUES.length) {
+    throw new TypeError(`precompiled rules: corrupt combinator code ${code}`);
+  }
+  return APR1_COMBINATOR_VALUES[code];
+}
+
+function apr1DecodeAnchor(code) {
+  if (code >= APR1_ANCHOR_VALUES.length) {
+    throw new TypeError(`precompiled rules: corrupt :has() anchor code ${code}`);
+  }
+  return APR1_ANCHOR_VALUES[code];
+}
+
+function apr1ReadComplexArray(reader, label, state, requireNonEmpty) {
+  const count = reader.count(1, label);
+  if (requireNonEmpty && count === 0) {
+    throw new TypeError(`precompiled rules: corrupt AST: ${label} must contain at least one selector`);
+  }
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) out[i] = apr1ReadComplexNode(reader, state);
+  return out;
+}
+
+function apr1ReadCompoundNode(reader, state) {
+  apr1EnterNode(state);
+  const tag = reader.u8('compound tag');
+  if (tag !== APR1_TAG.COMPOUND) {
+    throw new TypeError(`precompiled rules: corrupt AST: expected compound node tag ${APR1_TAG.COMPOUND}, got ${tag}`);
+  }
+  const specificity = apr1ReadSpecificity(reader, 'compound.specificity');
+  const pseudoElement = apr1ReadNullableString(reader, 'compound.pseudoElement');
+  const simpleCount = reader.count(1, 'compound.simples');
+  if (simpleCount === 0 && pseudoElement === null) {
+    throw new TypeError('precompiled rules: corrupt AST: compound selector without simples requires a pseudo-element');
+  }
+  const simples = new Array(simpleCount);
+  for (let i = 0; i < simpleCount; i += 1) simples[i] = apr1ReadSimpleNode(reader, state);
+  apr1LeaveNode(state);
+  return { kind: 'compound', simples, pseudoElement, specificity };
+}
+
+function apr1ReadComplexNode(reader, state) {
+  apr1EnterNode(state);
+  const tag = reader.u8('complex tag');
+  if (tag !== APR1_TAG.COMPLEX) {
+    throw new TypeError(`precompiled rules: corrupt AST: expected complex node tag ${APR1_TAG.COMPLEX}, got ${tag}`);
+  }
+  const specificity = apr1ReadSpecificity(reader, 'complex.specificity');
+  const pseudoElement = apr1ReadNullableString(reader, 'complex.pseudoElement');
+  const partCount = reader.count(1, 'complex.parts');
+  if (partCount === 0) {
+    throw new TypeError('precompiled rules: corrupt AST: complex selector requires at least one compound');
+  }
+  const parts = new Array(partCount);
+  for (let i = 0; i < partCount; i += 1) parts[i] = apr1ReadCompoundNode(reader, state);
+  const combinatorCount = reader.count(1, 'complex.combinators');
+  if (combinatorCount !== partCount - 1) {
+    throw new TypeError('precompiled rules: corrupt AST: complex combinator count does not match parts');
+  }
+  const combinators = new Array(combinatorCount);
+  for (let i = 0; i < combinatorCount; i += 1) {
+    combinators[i] = apr1DecodeCombinator(reader.u8('combinator'));
+  }
+  apr1LeaveNode(state);
+  return { kind: 'complex', parts, combinators, specificity, pseudoElement };
+}
+
+function apr1ReadAttrNode(reader, specificity) {
+  const name = reader.string('attr.name');
+  if (!name) throw new TypeError('precompiled rules: corrupt AST: empty attr name');
+  const opCode = reader.u8('attr.op');
+  if (opCode >= APR1_ATTR_OP_VALUES.length) {
+    throw new TypeError(`precompiled rules: corrupt AST: unknown attr operator code ${opCode}`);
+  }
+  const op = APR1_ATTR_OP_VALUES[opCode];
+  const hasValue = reader.u8('attr.value presence');
+  let value;
+  if (op === null) {
+    if (hasValue !== 0) throw new TypeError('precompiled rules: corrupt AST: attr without operator carries a value');
+    value = null;
+  } else {
+    if (hasValue !== 1) throw new TypeError('precompiled rules: corrupt AST: attr with operator is missing value');
+    value = reader.string('attr.value');
+  }
+  const caseInsensitiveFlag = reader.u8('attr.caseInsensitive');
+  if (caseInsensitiveFlag !== 0 && caseInsensitiveFlag !== 1) {
+    throw new TypeError(`precompiled rules: corrupt AST: attr caseInsensitive flag ${caseInsensitiveFlag}`);
+  }
+  return { kind: 'attr', name, op, value, caseInsensitive: caseInsensitiveFlag === 1, specificity };
+}
+
+function apr1ReadPseudoNode(reader, state, specificity) {
+  const name = reader.string('pseudo.name');
+  if (!name) throw new TypeError('precompiled rules: corrupt AST: empty pseudo name');
+  const variant = reader.u8('pseudo.variant');
+  if (variant === APR1_PSEUDO_SIMPLE) {
+    if (!APR1_SIMPLE_PSEUDO_NAMES.has(name)) {
+      throw new TypeError(`precompiled rules: corrupt AST: pseudo-class :${name} is not a runtime simple pseudo`);
+    }
+    return { kind: 'pseudo', name, specificity };
+  }
+  if (variant === APR1_PSEUDO_SELECTORS) {
+    if (!APR1_SELECTOR_LIST_PSEUDO_NAMES.has(name)) {
+      throw new TypeError(`precompiled rules: corrupt AST: pseudo-class :${name} does not take a selector list`);
+    }
+    const selectors = apr1ReadComplexArray(reader, `${name}.selectors`, state, true);
+    return { kind: 'pseudo', name, selectors, specificity };
+  }
+  if (variant === APR1_PSEUDO_HAS) {
+    if (name !== APR1_HAS_PSEUDO_NAME) {
+      throw new TypeError(`precompiled rules: corrupt AST: pseudo-class :${name} is not :has()`);
+    }
+    const relativeCount = reader.count(2, 'has.relatives');
+    if (relativeCount === 0) {
+      throw new TypeError('precompiled rules: corrupt AST: :has() requires at least one relative selector');
+    }
+    const relatives = new Array(relativeCount);
+    for (let i = 0; i < relativeCount; i += 1) {
+      const anchor = apr1DecodeAnchor(reader.u8('has.anchor'));
+      const selector = apr1ReadComplexNode(reader, state);
+      relatives[i] = { anchor, selector };
+    }
+    return {
+      kind: 'pseudo',
+      name: APR1_HAS_PSEUDO_NAME,
+      relatives,
+      selectors: relatives.map((relative) => relative.selector),
+      specificity,
+    };
+  }
+  if (variant === APR1_PSEUDO_NTH) {
+    if (!APR1_NTH_PSEUDO_NAMES.has(name)) {
+      throw new TypeError(`precompiled rules: corrupt AST: pseudo-class :${name} is not :nth-*()`);
+    }
+    const a = reader.f64(`${name}.a`);
+    const b = reader.f64(`${name}.b`);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) {
+      throw new RangeError(`precompiled rules: corrupt AST: non-finite :${name}() An+B coefficients`);
+    }
+    const arg = reader.string(`${name}.arg`);
+    const hasOf = reader.u8(`${name}.of presence`);
+    const node = { kind: 'pseudo', name, a, b, arg, specificity };
+    if (hasOf === 1) {
+      node.of = apr1ReadComplexArray(reader, `${name}.of`, state, true);
+    } else if (hasOf !== 0) {
+      throw new TypeError(`precompiled rules: corrupt AST: :${name}() of-presence flag ${hasOf}`);
+    }
+    return node;
+  }
+  throw new TypeError(`precompiled rules: corrupt AST: unknown pseudo variant ${variant}`);
+}
+
+function apr1ReadSimpleNode(reader, state) {
+  apr1EnterNode(state);
+  const tag = reader.u8('simple tag');
+  let node;
+  switch (tag) {
+    case APR1_TAG.TYPE: {
+      const specificity = apr1ReadSpecificity(reader, 'type.specificity');
+      const name = reader.string('type.name');
+      if (!name) throw new TypeError('precompiled rules: corrupt AST: empty type name');
+      node = { kind: 'type', name, specificity };
+      break;
+    }
+    case APR1_TAG.UNIVERSAL: {
+      const specificity = apr1ReadSpecificity(reader, 'universal.specificity');
+      node = { kind: 'universal', specificity };
+      break;
+    }
+    case APR1_TAG.ID: {
+      const specificity = apr1ReadSpecificity(reader, 'id.specificity');
+      const name = reader.string('id.name');
+      if (!name) throw new TypeError('precompiled rules: corrupt AST: empty id name');
+      node = { kind: 'id', name, specificity };
+      break;
+    }
+    case APR1_TAG.CLASS: {
+      const specificity = apr1ReadSpecificity(reader, 'class.specificity');
+      const name = reader.string('class.name');
+      if (!name) throw new TypeError('precompiled rules: corrupt AST: empty class name');
+      node = { kind: 'class', name, specificity };
+      break;
+    }
+    case APR1_TAG.ATTR: {
+      const specificity = apr1ReadSpecificity(reader, 'attr.specificity');
+      node = apr1ReadAttrNode(reader, specificity);
+      break;
+    }
+    case APR1_TAG.PSEUDO: {
+      const specificity = apr1ReadSpecificity(reader, 'pseudo.specificity');
+      node = apr1ReadPseudoNode(reader, state, specificity);
+      break;
+    }
+    default:
+      throw new TypeError(`precompiled rules: corrupt AST: unknown simple node tag ${tag}`);
+  }
+  apr1LeaveNode(state);
+  return node;
+}
+
+function apr1ReadListAst(reader) {
+  const state = { depth: 0, nodes: 0 };
+  apr1EnterNode(state);
+  const tag = reader.u8('list tag');
+  if (tag !== APR1_TAG.LIST) {
+    throw new TypeError(`precompiled rules: corrupt AST: expected list node tag ${APR1_TAG.LIST}, got ${tag}`);
+  }
+  const specificity = apr1ReadSpecificity(reader, 'list.specificity');
+  const text = reader.string('list.text');
+  const selectors = apr1ReadComplexArray(reader, 'list.selectors', state, true);
+  apr1LeaveNode(state);
+  return { kind: 'list', selectors, specificity, text };
+}
+
+function apr1ReadMedia(reader) {
+  const kind = reader.u8('media kind');
+  if (kind === 0) return null;
+  if (kind === 1) return reader.string('media string');
+  if (kind !== 2) throw new TypeError(`precompiled rules: corrupt media kind ${kind}`);
+  const mask = reader.u8('media mask');
+  if ((mask & ~0x0f) !== 0) throw new TypeError(`precompiled rules: corrupt media mask ${mask}`);
+  const media = {};
+  for (let i = 0; i < APR1_MEDIA_BOUND_FIELDS.length; i += 1) {
+    if ((mask & (1 << i)) === 0) continue;
+    const value = reader.f64(`media.${APR1_MEDIA_BOUND_FIELDS[i]}`);
+    if (!Number.isFinite(value)) {
+      throw new RangeError(`precompiled rules: corrupt media.${APR1_MEDIA_BOUND_FIELDS[i]} value`);
+    }
+    media[APR1_MEDIA_BOUND_FIELDS[i]] = value;
+  }
+  return media;
+}
+
+function apr1ReadRule(reader, index) {
+  const selector = apr1ReadListAst(reader);
+  const declarationCount = reader.count(9, `rule ${index} declarations`);
+  const declarations = new Array(declarationCount);
+  for (let i = 0; i < declarationCount; i += 1) {
+    const prop = reader.string('declaration.prop');
+    const value = reader.string('declaration.value');
+    const importantFlag = reader.u8('declaration.important');
+    if (importantFlag !== 0 && importantFlag !== 1) {
+      throw new TypeError(`precompiled rules: corrupt important flag ${importantFlag}`);
+    }
+    if (!prop) throw new TypeError('precompiled rules: corrupt declaration: empty prop');
+    declarations[i] = { prop, value, important: importantFlag === 1 };
+  }
+  const media = apr1ReadMedia(reader);
+  const specificity = apr1ReadSpecificity(reader, `rule ${index} specificity`);
+  const order = reader.f64(`rule ${index} order`);
+  if (!Number.isFinite(order)) {
+    throw new RangeError(`precompiled rules: corrupt rule ${index} order`);
+  }
+  const rule = { selector, declarations, media, specificity, order };
+  for (const field of ['selectorKey', 'supports', 'container']) {
+    const mode = reader.u8(`rule ${index} ${field} mode`);
+    if (mode === 0) continue;
+    if (mode === 1) rule[field] = null;
+    else if (mode === 2) rule[field] = reader.string(`rule ${index} ${field}`);
+    else throw new TypeError(`precompiled rules: corrupt rule ${index} ${field} mode ${mode}`);
+  }
+  return rule;
+}
+
+function apr1ReadDiagnostic(reader) {
+  const keyMode = reader.u8('diagnostic selectorKey mode');
+  let selectorKey;
+  if (keyMode === 0) selectorKey = undefined;
+  else if (keyMode === 1) selectorKey = null;
+  else if (keyMode === 2) selectorKey = reader.string('diagnostic selectorKey');
+  else throw new TypeError(`precompiled rules: corrupt diagnostic selectorKey mode ${keyMode}`);
+  const reason = reader.string('diagnostic reason');
+  const orderMode = reader.u8('diagnostic order mode');
+  let order;
+  if (orderMode === 0) order = undefined;
+  else if (orderMode === 1) order = null;
+  else if (orderMode === 2) {
+    order = reader.f64('diagnostic order');
+    if (!Number.isFinite(order)) {
+      throw new RangeError('precompiled rules: corrupt diagnostic order');
+    }
+  } else {
+    throw new TypeError(`precompiled rules: corrupt diagnostic order mode ${orderMode}`);
+  }
+  const branchMode = reader.u8('diagnostic branchIndex mode');
+  let branchIndex;
+  if (branchMode === 0) branchIndex = undefined;
+  else if (branchMode === 1) branchIndex = reader.u32('diagnostic branchIndex');
+  else throw new TypeError(`precompiled rules: corrupt diagnostic branchIndex mode ${branchMode}`);
+  const diagnostic = {};
+  if (selectorKey !== undefined) diagnostic.selectorKey = selectorKey;
+  diagnostic.reason = reason;
+  if (order !== undefined) diagnostic.order = order;
+  if (branchIndex !== undefined) diagnostic.branchIndex = branchIndex;
+  return diagnostic;
+}
+
+function apr1ReadBucket(reader, ruleCount) {
+  const key = reader.string('selectorBucket.key');
+  const indexCount = reader.count(4, 'selectorBucket.ruleIndices');
+  const ruleIndices = new Array(indexCount);
+  for (let i = 0; i < indexCount; i += 1) {
+    const ruleIndex = reader.u32('selectorBucket.ruleIndex');
+    if (ruleIndex >= ruleCount) {
+      throw new RangeError(`precompiled rules: corrupt selectorBucket rule index ${ruleIndex} (ruleCount ${ruleCount})`);
+    }
+    ruleIndices[i] = ruleIndex;
+  }
+  return { key, ruleIndices };
+}
+
+function apr1DecodeRules(bytes) {
+  let view;
+  if (bytes instanceof Uint8Array) {
+    view = bytes;
+  } else if (typeof ArrayBuffer !== 'undefined' && bytes instanceof ArrayBuffer) {
+    view = new Uint8Array(bytes);
+  } else {
+    throw new TypeError('decodePrecompiledRules requires a Uint8Array or ArrayBuffer');
+  }
+  if (view.byteLength < 16) {
+    throw new RangeError(`precompiled rules: truncated header (${view.byteLength} bytes)`);
+  }
+  const reader = apr1CreateReader(view);
+  for (let i = 0; i < APR1_MAGIC.length; i += 1) {
+    const byte = reader.u8('magic');
+    if (byte !== APR1_MAGIC[i]) {
+      throw new RangeError(`precompiled rules: bad magic byte ${byte} at offset ${i}`);
+    }
+  }
+  const version = reader.u32('version');
+  if (version !== APR1_VERSION) {
+    throw new RangeError(`precompiled rules: unsupported version ${version}`);
+  }
+  const flags = reader.u32('flags');
+  if ((flags & ~APR1_KNOWN_FLAGS) !== 0) {
+    throw new RangeError(`precompiled rules: unknown header flags 0x${flags.toString(16)}`);
+  }
+  const hasDiagnostics = (flags & APR1_FLAG_DIAGNOSTICS) !== 0;
+  const hasBuckets = (flags & APR1_FLAG_BUCKETS) !== 0;
+  const ruleCount = reader.u32('ruleCount');
+  if (ruleCount > APR1_MAX_ARRAY_ITEMS) {
+    throw new RangeError(`precompiled rules: rule count ${ruleCount} exceeds limit`);
+  }
+  if (ruleCount > Math.floor(reader.remaining() / APR1_MIN_RULE_BYTES)) {
+    throw new RangeError(`precompiled rules: rule count ${ruleCount} exceeds remaining data (${reader.remaining()} bytes)`);
+  }
+  let diagnosticCount = 0;
+  if (hasDiagnostics) {
+    diagnosticCount = reader.u32('diagnosticCount');
+    if (diagnosticCount > APR1_MAX_ARRAY_ITEMS) {
+      throw new RangeError(`precompiled rules: diagnostic count ${diagnosticCount} exceeds limit`);
+    }
+    if (diagnosticCount > Math.floor(reader.remaining() / APR1_MIN_DIAGNOSTIC_BYTES)) {
+      throw new RangeError(`precompiled rules: diagnostic count ${diagnosticCount} exceeds remaining data`);
+    }
+  }
+  let bucketCount = 0;
+  if (hasBuckets) {
+    bucketCount = reader.u32('bucketCount');
+    if (bucketCount > APR1_MAX_ARRAY_ITEMS) {
+      throw new RangeError(`precompiled rules: selectorBuckets count ${bucketCount} exceeds limit`);
+    }
+    if (bucketCount > Math.floor(reader.remaining() / APR1_MIN_BUCKET_BYTES)) {
+      throw new RangeError(`precompiled rules: selectorBuckets count ${bucketCount} exceeds remaining data`);
+    }
+  }
+  const rules = new Array(ruleCount);
+  for (let i = 0; i < ruleCount; i += 1) rules[i] = apr1ReadRule(reader, i);
+  const table = { version, rules };
+  if (hasDiagnostics) {
+    const diagnostics = new Array(diagnosticCount);
+    for (let i = 0; i < diagnosticCount; i += 1) diagnostics[i] = apr1ReadDiagnostic(reader);
+    table.diagnostics = diagnostics;
+  }
+  if (hasBuckets) {
+    const selectorBuckets = new Array(bucketCount);
+    for (let i = 0; i < bucketCount; i += 1) selectorBuckets[i] = apr1ReadBucket(reader, ruleCount);
+    table.selectorBuckets = selectorBuckets;
+  }
+  if (reader.remaining() !== 0) {
+    throw new RangeError(`precompiled rules: ${reader.remaining()} trailing byte(s) after table`);
+  }
+  return table;
+}
+
+function normalizePrecompiledRulesOption(value) {
+  if (value === undefined || value === null) return null;
+  if (value instanceof Uint8Array || (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer)) {
+    return apr1DecodeRules(value);
+  }
+  if (!isPlainObject(value)) {
+    throw new TypeError('precompiled rules: expected APR1 Uint8Array/ArrayBuffer bytes or a decoded rule table object');
+  }
+  if (value.version !== undefined && value.version !== APR1_VERSION) {
+    throw new RangeError(`precompiled rules: unsupported table version ${String(value.version)}`);
+  }
+  if (!Array.isArray(value.rules)) {
+    throw new TypeError('precompiled rules: table.rules must be an array');
+  }
+  if (value.rules.length > APR1_MAX_ARRAY_ITEMS) {
+    throw new RangeError('precompiled rules: rule count exceeds limit');
+  }
+  for (let i = 0; i < value.rules.length; i += 1) {
+    const rule = value.rules[i];
+    if (!isPlainObject(rule) || !isPlainObject(rule.selector) || !Array.isArray(rule.declarations)) {
+      throw new TypeError(`precompiled rules: rule ${i} requires a selector AST object and a declarations array`);
+    }
+    if (rule.media !== null && rule.media !== undefined && typeof rule.media !== 'string' && !isPlainObject(rule.media)) {
+      throw new TypeError(`precompiled rules: rule ${i} media must be null, a string, or a bounds object`);
+    }
+    if (typeof rule.order !== 'number' || !Number.isFinite(rule.order)) {
+      throw new TypeError(`precompiled rules: rule ${i} requires a finite numeric order`);
+    }
+    for (const decl of rule.declarations) {
+      if (!isPlainObject(decl) || typeof decl.prop !== 'string' || typeof decl.value !== 'string' || typeof decl.important !== 'boolean') {
+        throw new TypeError(`precompiled rules: rule ${i} declarations must be { prop, value, important } objects`);
+      }
+    }
+  }
+  const table = { version: APR1_VERSION, rules: value.rules };
+  if (Array.isArray(value.diagnostics)) table.diagnostics = value.diagnostics;
+  if (Array.isArray(value.selectorBuckets)) table.selectorBuckets = value.selectorBuckets;
+  return table;
+}
+
+function ruleSelectorTextOf(rule) {
+  const selector = rule ? rule.selector : null;
+  if (typeof selector === 'string') return selector.trim();
+  if (selector && typeof selector === 'object' && typeof selector.text === 'string') return selector.text.trim();
+  return '';
+}
+
+function isPseudoElementRecoveryRule(rule, selectorText) {
+  if (typeof selectorText === 'string' && selectorText.length > 0) {
+    return /::?(?:before|after)\s*$/i.test(selectorText);
+  }
+  const selector = rule ? rule.selector : null;
+  if (selector && typeof selector === 'object' && Array.isArray(selector.selectors)) {
+    return selector.selectors.some((complex) => complex && typeof complex.pseudoElement === 'string' && complex.pseudoElement.length > 0);
+  }
+  return false;
+}
+
 function normalizeComposite(value) {
   if (value === undefined || value === null) return null;
   if (!isPlainObject(value) || (typeof value.composite !== 'function' && typeof value.present !== 'function')) {
@@ -1231,6 +1852,19 @@ function withResolverTransformTable(callerTables, resolver) {
  *   there in document order); `options.html` is ignored when `options.doc` is set.
  * @param {string} [options.html]
  * @param {string[]} [options.cssTexts]
+ * @param {Uint8Array|ArrayBuffer|object} [options.precompiledRules] precompiled APR1
+ *   CSS rule table bytes or an already-decoded `{ version: 1, rules }` table. When
+ *   present the static CSS texts (`cssSources`) are NOT passed through
+ *   `compileCssTextsToRules`; the decoded rules (materialized selector ASTs, no
+ *   selector string tokenization) feed `StyleResolver.setRules` directly after
+ *   `BASE_HIDE_RULES`, and the clip/backdrop recovery lists and `setKeyframes`
+ *   wiring keep the same assembly steps as the text-compiled path. Malformed /
+ *   truncated bytes or a malformed table fail closed with
+ *   `AirAssemblyError(CSS_TEXT_INVALID)`. Live DOM mutations (class / attribute /
+ *   inline-style changes and pseudo states) still resolve incrementally on the
+ *   same resolver. Static `@keyframes` and `@import` are not representable in
+ *   APR1 (see the offline baker's diagnostics); `cssStats.precompiled` marks the
+ *   path and `precompiledDiagnosticsCount` mirrors the table's diagnostics.
  * @param {string} [options.baseUrl]
  * @param {{width:number,height:number,dpr?:number}|Function} [options.viewport]
  * @param {object} options.platform AirHostPlatform implementation
@@ -1312,6 +1946,16 @@ export function createAir1RuntimeAssembly(options = {}) {
   }
   const html = providedDoc ? '' : normalizeHtml(options.html);
   const cssTexts = normalizeCssTexts(options.cssTexts);
+  let precompiledTable = null;
+  try {
+    precompiledTable = normalizePrecompiledRulesOption(options.precompiledRules);
+  } catch (err) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
+      `createAir1RuntimeAssembly: invalid precompiled rules: ${errorMessage(err)}`,
+      { cause: err },
+    );
+  }
   const composite = normalizeComposite(options.composite);
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
   const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : null;
@@ -1541,8 +2185,30 @@ export function createAir1RuntimeAssembly(options = {}) {
     // in the live DOM and their texts are already part of the ordered
     // `cssTexts` list; scanning the document again would parse every inline
     // stylesheet twice.
-    const cssSources = providedDoc ? cssTexts.slice() : collectStyleTexts(doc, cssTexts);
-    const compiled = compileCssTextsToRules(cssSources);
+    // Precompiled rules (`options.precompiledRules`, APR1 bytes or a decoded
+    // table) replace the static `compileCssTextsToRules(cssSources)` pass:
+    // the texts stay uncompiled on this path and the decoded AST rules feed
+    // `setRules` directly. Live DOM / class / inline-style mutations keep
+    // resolving incrementally on the same resolver; only the static initial
+    // rule build is replaced.
+    const cssSources = precompiledTable !== null
+      ? []
+      : (providedDoc ? cssTexts.slice() : collectStyleTexts(doc, cssTexts));
+    const compiled = precompiledTable !== null
+      ? {
+        rules: precompiledTable.rules,
+        keyframes: [],
+        imports: [],
+        stats: {
+          sourceCount: 0,
+          ruleCount: precompiledTable.rules.length,
+          keyframesCount: 0,
+          skippedRules: 0,
+          skippedSelectors: [],
+          parseErrors: [],
+        },
+      }
+      : compileCssTextsToRules(cssSources);
     // M915: keep the winning clip-path declaration of every compiled rule for
     // extras recovery (forms the resolver cascade rejects never reach the
     // computed entry); recovery re-parses with clip-path.mjs at extras time.
@@ -1562,15 +2228,16 @@ export function createAir1RuntimeAssembly(options = {}) {
             winningBackdrop = decl.value.trim();
           }
         }
-        const selectorText = String(rule.selector || '').trim();
+        const selectorText = ruleSelectorTextOf(rule);
+        const pseudoRecovery = isPseudoElementRecoveryRule(rule, selectorText);
         if (winning !== null) {
           const item = { selector: rule.selector, value: winning, media: rule.media };
-          if (/::?(?:before|after)\s*$/i.test(selectorText)) recoveredPseudoClipRules.push(item);
+          if (pseudoRecovery) recoveredPseudoClipRules.push(item);
           else recoveredClipRules.push(item);
         }
         if (winningBackdrop !== null) {
           const item = { selector: rule.selector, value: winningBackdrop, media: rule.media };
-          if (/::?(?:before|after)\s*$/i.test(selectorText)) recoveredPseudoBackdropRules.push(item);
+          if (pseudoRecovery) recoveredPseudoBackdropRules.push(item);
           else recoveredBackdropRules.push(item);
         }
       } catch { /* skip hostile rule records */ }
@@ -1582,6 +2249,10 @@ export function createAir1RuntimeAssembly(options = {}) {
       skippedRules: compiled.stats.skippedRules,
       skippedSelectors: compiled.stats.skippedSelectors,
       parseErrors: compiled.stats.parseErrors,
+      precompiled: precompiledTable !== null,
+      precompiledDiagnosticsCount: precompiledTable !== null && Array.isArray(precompiledTable.diagnostics)
+        ? precompiledTable.diagnostics.length
+        : 0,
     };
 
     styleResolver = new StyleResolver({

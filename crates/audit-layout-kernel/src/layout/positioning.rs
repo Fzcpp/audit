@@ -49,12 +49,26 @@ fn sticky_clamp(value: f32, fallback: f32) -> f32 {
     fin_or(value, fallback).clamp(-STICKY_COORD_LIMIT, STICKY_COORD_LIMIT)
 }
 
-/// M1431: 单轴粘性求解，返回该轴最终起点坐标（文档坐标系）。
+/// M1431/M1450: 单轴粘性求解明细：最终起点 + 生效位移 + 包含块钳制方向。
+struct StickyAxisOutcome {
+    /// 该轴最终起点坐标（文档坐标系）。
+    start: f32,
+    /// 实际生效位移（最终起点 - 静态起点）。
+    shift: f32,
+    /// 负向位移被包含块起点边钳制（纵轴 = top，横轴 = left）。
+    clamped_start: bool,
+    /// 正向位移被包含块终点边钳制（纵轴 = bottom，横轴 = right）。
+    clamped_end: bool,
+}
+
+/// M1431/M1450: 单轴粘性求解（明细版：最终起点 + 生效位移 + 包含块钳制方向）。
 ///
 /// `start_inset` / `end_inset` 是书写模式起点/终点侧 inset：纵轴为
 /// `top` / `bottom`；横轴按物理 LTR 映射为 `left` / `right`。
-/// 规则见 [`resolve_sticky_position`] 的文档注释。
-fn resolve_sticky_axis(
+/// 规则见 [`resolve_sticky_position`] 的文档注释；sticky 树输出表的 flags
+/// 复用这里报告的包含块钳制方向，几何结果与 M1431 单返回值版本逐位一致。
+#[allow(clippy::too_many_arguments)]
+fn resolve_sticky_axis_details(
     static_start: f32,
     size: f32,
     scroll_offset: f32,
@@ -64,11 +78,11 @@ fn resolve_sticky_axis(
     view_size: f32,
     start_inset: Option<f32>,
     end_inset: Option<f32>,
-) -> f32 {
+) -> StickyAxisOutcome {
     // CSS Position 3 §3.4：同一轴两条 inset 都是 auto 时不产生任何偏移，
     // 元素停留在静态布局位置（不受 sticky view rect 与包含块夹取影响）。
     if start_inset.is_none() && end_inset.is_none() {
-        return static_start;
+        return StickyAxisOutcome { start: static_start, shift: 0.0, clamped_start: false, clamped_end: false };
     }
     // 只要有一条非 auto，auto 侧就按 0 inset 参与 sticky view rectangle 计算。
     let start = start_inset.unwrap_or(0.0);
@@ -104,17 +118,28 @@ fn resolve_sticky_axis(
     // within its containing block”）：向终点方向的位移不超过盒子终点到包含块
     // 终点的剩余空间，向起点方向的位移不超过盒子起点到包含块起点的剩余空间。
     // 盒子大于包含块或静态位置已溢出时该方向可用空间为负，夹到 0：绝不反向
-    // 位移，也不把已经溢出的盒子朝同方向推得更远。
+    // 位移，也不把已经溢出的盒子朝同方向推得更远。仅当包含块边界**减小**了
+    // 请求位移时置钳制标志（恰好贴边不算钳制）。
+    let mut clamped_start = false;
+    let mut clamped_end = false;
     if shift > 0.0 {
-        let max_forward = (cb_start + cb_size) - (static_start + size);
-        shift = shift.min(max_forward.max(0.0));
+        let max_forward = ((cb_start + cb_size) - (static_start + size)).max(0.0);
+        if max_forward < shift {
+            shift = max_forward;
+            clamped_end = true;
+        }
     } else if shift < 0.0 {
-        let max_backward = cb_start - static_start;
-        shift = shift.max(max_backward.min(0.0));
+        let max_backward = (cb_start - static_start).min(0.0);
+        if shift < max_backward {
+            shift = max_backward;
+            clamped_start = true;
+        }
     }
 
     // 输入已夹在 ±STICKY_COORD_LIMIT，结果必然有限；仍用 fin_or 兜底。
-    fin_or(static_start + shift, static_start)
+    let start = fin_or(static_start + shift, static_start);
+    let eff_shift = if start.is_finite() { start - static_start } else { 0.0 };
+    StickyAxisOutcome { start, shift: eff_shift, clamped_start, clamped_end }
 }
 
 /// M1431: CSS `position: sticky` 纯几何求解器（纯函数、零外部依赖）。
@@ -158,8 +183,26 @@ fn resolve_sticky_axis(
 /// 负 `scroll_y`/`scroll_x`（橡皮筋 overscroll）按真实 scrollport 文档位置
 /// 参与计算，不做 `max(0, scroll)` 截断：top/left 侧不会被错误向下/向右推，
 /// bottom/right 侧随 scrollport 边缘同向移动。
-#[allow(dead_code, clippy::too_many_arguments)]
-pub fn resolve_sticky_position(
+/// M1450: [`resolve_sticky_position`] 的明细结果：最终位置 + 逐轴生效位移 +
+/// 包含块四侧钳制方向 + 净化后的 inset 解析值。
+struct StickyBoxOutcome {
+    x: f32,
+    y: f32,
+    shift_x: f32,
+    shift_y: f32,
+    clamped_top: bool,
+    clamped_bottom: bool,
+    clamped_left: bool,
+    clamped_right: bool,
+    inset_top: Option<f32>,
+    inset_right: Option<f32>,
+    inset_bottom: Option<f32>,
+    inset_left: Option<f32>,
+}
+
+/// M1450: [`resolve_sticky_position`] 的明细实现（输入净化顺序与 M1431 完全一致）。
+#[allow(clippy::too_many_arguments)]
+fn resolve_sticky_box_details(
     static_x: f32,
     static_y: f32,
     width: f32,
@@ -175,7 +218,7 @@ pub fn resolve_sticky_position(
     view_w: f32,
     view_h: f32,
     insets: &StickyInsets,
-) -> (f32, f32) {
+) -> StickyBoxOutcome {
     let static_x = sticky_clamp(static_x, 0.0);
     let static_y = sticky_clamp(static_y, 0.0);
     let width = sticky_clamp(width, 0.0).max(0.0);
@@ -197,9 +240,516 @@ pub fn resolve_sticky_position(
     let bottom = fin_opt(insets.bottom).map(|v| sticky_clamp(v, 0.0));
     let left = fin_opt(insets.left).map(|v| sticky_clamp(v, 0.0));
 
-    let x = resolve_sticky_axis(static_x, width, scroll_x, cb_x, cb_w, view_x, view_w, left, right);
-    let y = resolve_sticky_axis(static_y, height, scroll_y, cb_y, cb_h, view_y, view_h, top, bottom);
-    (fin_or(x, static_x), fin_or(y, static_y))
+    let x = resolve_sticky_axis_details(static_x, width, scroll_x, cb_x, cb_w, view_x, view_w, left, right);
+    let y = resolve_sticky_axis_details(static_y, height, scroll_y, cb_y, cb_h, view_y, view_h, top, bottom);
+    StickyBoxOutcome {
+        x: fin_or(x.start, static_x),
+        y: fin_or(y.start, static_y),
+        shift_x: x.shift,
+        shift_y: y.shift,
+        clamped_top: y.clamped_start,
+        clamped_bottom: y.clamped_end,
+        clamped_left: x.clamped_start,
+        clamped_right: x.clamped_end,
+        inset_top: top,
+        inset_right: right,
+        inset_bottom: bottom,
+        inset_left: left,
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn resolve_sticky_position(
+    static_x: f32,
+    static_y: f32,
+    width: f32,
+    height: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    cb_x: f32,
+    cb_y: f32,
+    cb_w: f32,
+    cb_h: f32,
+    view_x: f32,
+    view_y: f32,
+    view_w: f32,
+    view_h: f32,
+    insets: &StickyInsets,
+) -> (f32, f32) {
+    let out = resolve_sticky_box_details(
+        static_x, static_y, width, height, scroll_x, scroll_y,
+        cb_x, cb_y, cb_w, cb_h, view_x, view_y, view_w, view_h, insets,
+    );
+    (out.x, out.y)
+}
+
+// ---- M1450: sticky 后布局树求解与输出表（蓝图 §3.3.1 / §3.3.2） ----
+
+/// M1450: 矩形（左上角 `(x, y)` + 宽高 `(w, h)`，文档坐标系）。
+/// 坐标约定同 [`resolve_sticky_position`]：最近滚动容器的已滚动内容坐标系。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StickyRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[allow(dead_code)]
+impl StickyRect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite()
+    }
+}
+
+/// M1450: 二维滚动偏移（正值 = 内容向左/向上滚出；负值为 overscroll）。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StickyOffset {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[allow(dead_code)]
+impl StickyOffset {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// M1450: 四边物理 margin（px，负边距合法）。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StickyEdges {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+#[allow(dead_code)]
+impl StickyEdges {
+    pub const fn uniform(value: f32) -> Self {
+        Self { top: value, right: value, bottom: value, left: value }
+    }
+}
+
+/// M1450: 由 border box 与四边 margin 求 margin box（CSS position box）的原始公式。
+/// [`solve_sticky_tree`] 内部先净化非有限/超界值再计算（见 [`StickyTreeInput::margin_box`]）。
+#[allow(dead_code)]
+pub fn sticky_margin_box(border_box: StickyRect, margins: StickyEdges) -> StickyRect {
+    StickyRect {
+        x: border_box.x - margins.left,
+        y: border_box.y - margins.top,
+        w: border_box.w + margins.left + margins.right,
+        h: border_box.h + margins.top + margins.bottom,
+    }
+}
+
+/// M1450: sticky 树求解的单行输入（扁平 preorder 节点表的一行，行号即 node_index）。
+///
+/// # 树结构契约
+/// - 行按**前序（preorder）**排列：父节点必须在子节点之前，且同一父节点的整棵子树
+///   在数组中连续（不能出现 `[root0, root1, child_of_root0]` 这种交叉顺序）。
+/// - `parent_index = None` 表示根；允许森林（多个根按出现顺序各占一段连续区间）。
+///   ABI 层的 `-1` 映射为 `None`。
+/// - 违反契约（越界父索引、`parent >= index` 的环/自指、非前序父）由
+///   [`solve_sticky_tree`] 返回 [`StickyError`]，绝不 panic。
+///
+/// # 几何契约
+/// - `border_box`：布局输出的**静态（未 sticky 位移）border box**；`margins` 为已解析
+///   px 四边 margin。CSS sticky 约束作用在 margin box（position box）上，
+///   [`StickyTreeInput::margin_box`] 给出 pre-sticky margin box。
+/// - `containing_block`：sticky 约束包含块（最近的块容器祖先的 **content box**），
+///   由调用方显式传入，本模块保持纯函数、零引擎依赖。
+/// - `scrollport`：最近滚动容器 scrollport 在 `scroll_offset = 0` 时的文档坐标矩形；
+///   可见 scrollport = `scrollport` 平移 `(scroll_offset.x, scroll_offset.y)`。
+///   嵌套滚动容器只使用**最近（最内层）** scrollport：外层滚动通过平移整个内层
+///   容器（`border_box` / `containing_block` / `scrollport` 同步平移）体现，不叠加到
+///   `scroll_offset`。
+/// - `is_sticky`：对应 `position: sticky`；非 sticky 行忽略几何与 inset，
+///   输出中 `sticky_index = -1` 且 margin box 原样透传。
+/// - `insets`：四边 inset，`None` = CSS `auto`（同一轴两端都 auto 时该轴零位移）。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickyTreeInput {
+    pub parent_index: Option<usize>,
+    pub border_box: StickyRect,
+    pub margins: StickyEdges,
+    pub containing_block: StickyRect,
+    pub scrollport: StickyRect,
+    pub scroll_offset: StickyOffset,
+    pub is_sticky: bool,
+    pub insets: StickyInsets,
+}
+
+#[allow(dead_code)]
+impl StickyTreeInput {
+    /// 非 sticky 节点的最小输入（几何为 pre-sticky 静态盒，其余字段为默认零值）。
+    pub fn non_sticky(parent_index: Option<usize>, border_box: StickyRect) -> Self {
+        Self {
+            parent_index,
+            border_box,
+            margins: StickyEdges::default(),
+            containing_block: StickyRect::default(),
+            scrollport: StickyRect::default(),
+            scroll_offset: StickyOffset::default(),
+            is_sticky: false,
+            insets: StickyInsets::default(),
+        }
+    }
+
+    /// sticky 节点的零 margin 构造器。
+    pub fn sticky(
+        parent_index: Option<usize>,
+        border_box: StickyRect,
+        containing_block: StickyRect,
+        scrollport: StickyRect,
+        scroll_offset: StickyOffset,
+        insets: StickyInsets,
+    ) -> Self {
+        Self {
+            parent_index,
+            border_box,
+            margins: StickyEdges::default(),
+            containing_block,
+            scrollport,
+            scroll_offset,
+            is_sticky: true,
+            insets,
+        }
+    }
+
+    /// pre-sticky margin box（原始公式，不做净化；求解内部用净化版本）。
+    pub fn margin_box(&self) -> StickyRect {
+        sticky_margin_box(self.border_box, self.margins)
+    }
+}
+
+/// M1450: ABI v2 sticky 表 `inset_*` 列中 `auto` 的显式哨兵（`f32::MIN` ≈ -3.4028235e38）。
+///
+/// 选有限负哨兵而不是 NaN/±Inf：整张 SoA 表保持「每个 f32 都有限」的硬保证
+/// （NaN 会破坏下游比较/序列化/等值检查）；所有合法解析值都夹在
+/// `±STICKY_COORD_LIMIT`（±1e30）以内，永远不会与哨兵混淆。Rust 结构体字段用
+/// `Option<f32>`（`None` = auto），只在写入/读取 ABI 列时经 [`sticky_inset_to_f32`] /
+/// [`sticky_inset_from_f32`] 转换。
+#[allow(dead_code)]
+pub const STICKY_AUTO_INSET_SENTINEL: f32 = f32::MIN;
+
+/// M1450: Rust `Option<f32>` inset → ABI 列 f32（`None`/非有限 → 哨兵，有限值原样）。
+#[allow(dead_code)]
+pub fn sticky_inset_to_f32(value: Option<f32>) -> f32 {
+    match value {
+        Some(v) if v.is_finite() => v,
+        _ => STICKY_AUTO_INSET_SENTINEL,
+    }
+}
+
+/// M1450: ABI 列 f32 → Rust `Option<f32>` inset（哨兵/非有限 → `None` = auto）。
+#[allow(dead_code)]
+pub fn sticky_inset_from_f32(raw: f32) -> Option<f32> {
+    if raw.is_finite() && raw != STICKY_AUTO_INSET_SENTINEL {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// M1450: sticky 输出行 flags 位掩码（u32，见 [`StickyOutputRow::flags`]）。
+/// 紧凑 sticky 表只含 sticky 节点，因此每个 sticky 行都带 `IS_STICKY`。
+#[allow(dead_code)]
+pub const STICKY_FLAG_IS_STICKY: u32 = 1 << 0;
+/// 该节点实际发生了横向 sticky 位移（`shift_x != 0`）。
+#[allow(dead_code)]
+pub const STICKY_FLAG_SHIFTED_X: u32 = 1 << 1;
+/// 该节点实际发生了纵向 sticky 位移（`shift_y != 0`）。
+#[allow(dead_code)]
+pub const STICKY_FLAG_SHIFTED_Y: u32 = 1 << 2;
+/// 负向（向上）位移被包含块**顶边**限制（盒子顶边停在 `cb.y`）。
+#[allow(dead_code)]
+pub const STICKY_FLAG_CLAMPED_TOP: u32 = 1 << 3;
+/// 正向（向下）位移被包含块**底边**限制（盒子底边停在 `cb.bottom()`）。
+#[allow(dead_code)]
+pub const STICKY_FLAG_CLAMPED_BOTTOM: u32 = 1 << 4;
+/// 负向（向左）位移被包含块**左边**限制（盒子左边停在 `cb.x`）。
+#[allow(dead_code)]
+pub const STICKY_FLAG_CLAMPED_LEFT: u32 = 1 << 5;
+/// 正向（向右）位移被包含块**右边**限制（盒子右边停在 `cb.right()`）。
+#[allow(dead_code)]
+pub const STICKY_FLAG_CLAMPED_RIGHT: u32 = 1 << 6;
+
+/// M1450: 紧凑 sticky 表的一行（蓝图 §3.3.2 sticky 表 / 每节点 `sticky_index` 列）。
+/// 所有坐标/尺寸均为有限有界值（净化规则同 [`resolve_sticky_position`]）。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StickyOutputRow {
+    /// 输入节点行号（前序表下标，u32 以对应 ABI 输出表 node 列）。
+    pub node_index: u32,
+    /// sticky 位移后的 margin box（`x/y` 已钳制，`w/h` 与 pre-sticky 相同）。
+    pub margin_box: StickyRect,
+    /// 参与包含块钳制的 containing block 矩形（净化后）。
+    pub constraint_cb_rect: StickyRect,
+    /// 解析后四边 inset（px，夹到 ±1e30；`None` = auto/非有限按 auto）。
+    /// 写入 ABI 列时 `None` → [`STICKY_AUTO_INSET_SENTINEL`]。
+    pub inset_top: Option<f32>,
+    pub inset_right: Option<f32>,
+    pub inset_bottom: Option<f32>,
+    pub inset_left: Option<f32>,
+    /// [`STICKY_FLAG_IS_STICKY`] 等位掩码。
+    pub flags: u32,
+    /// 该节点子树前序半开区间终点：子树为 `[node_index, subtree_end)`（不含）。
+    pub subtree_end: u32,
+}
+
+/// M1450: sticky 树求解错误（结构化、不 panic、不做部分输出）。
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StickyError {
+    /// `parent_index >= rows.len()`。
+    ParentOutOfRange { node_index: usize, parent_index: usize },
+    /// `parent_index >= node_index`（自指或环；前序父必须严格在子之前）。
+    ParentNotBeforeChild { node_index: usize, parent_index: usize },
+    /// 父索引在之前出现过但不在当前祖先栈上（行序破坏 preorder 的子树连续性）。
+    NotPreorder { node_index: usize, parent_index: usize },
+    /// `scroll_offset.x` 或 `.y` 非有限（NaN/±Inf）。
+    NonFiniteScrollOffset { node_index: usize },
+}
+
+#[allow(dead_code)]
+impl core::fmt::Display for StickyError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            StickyError::ParentOutOfRange { node_index, parent_index } => {
+                write!(f, "sticky row {node_index} references parent {parent_index} out of range")
+            }
+            StickyError::ParentNotBeforeChild { node_index, parent_index } => {
+                write!(f, "sticky row {node_index} references parent {parent_index} not before child")
+            }
+            StickyError::NotPreorder { node_index, parent_index } => {
+                write!(f, "sticky row {node_index} references parent {parent_index} outside preorder ancestor stack")
+            }
+            StickyError::NonFiniteScrollOffset { node_index } => {
+                write!(f, "sticky row {node_index} has non-finite scroll offset")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StickyError {}
+
+/// M1450: [`solve_sticky_tree`] 的完整输出。
+///
+/// - 紧凑 sticky 表 `sticky_rows`：只含 `is_sticky` 节点，按输入前序排列；
+/// - `sticky_index`：每个输入节点的表行号（`i32`，非 sticky = -1），对应蓝图
+///   §3.3.2 每节点输出行的 `sticky_index` 列；
+/// - `node_margin_boxes`：每个输入节点的 margin box——sticky 节点为位移后的
+///   margin box（等于对应 sticky 行的 `margin_box`），非 sticky 节点原样透传
+///   （净化后）pre-sticky margin box。
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StickyTreeSolution {
+    pub sticky_rows: Vec<StickyOutputRow>,
+    pub sticky_index: Vec<i32>,
+    pub node_margin_boxes: Vec<StickyRect>,
+}
+
+#[allow(dead_code)]
+impl StickyTreeSolution {
+    /// 按节点行号取紧凑 sticky 表行；非 sticky 或越界返回 `None`。
+    pub fn sticky_row(&self, node_index: usize) -> Option<&StickyOutputRow> {
+        let slot = *self.sticky_index.get(node_index)?;
+        if slot < 0 {
+            return None;
+        }
+        self.sticky_rows.get(slot as usize)
+    }
+}
+
+/// M1450: 矩形净化：非有限标量按 0，宽高再夹到 >= 0；有限值夹到 ±STICKY_COORD_LIMIT。
+fn sanitize_sticky_rect(rect: StickyRect) -> StickyRect {
+    StickyRect {
+        x: sticky_clamp(rect.x, 0.0),
+        y: sticky_clamp(rect.y, 0.0),
+        w: sticky_clamp(rect.w, 0.0).max(0.0),
+        h: sticky_clamp(rect.h, 0.0).max(0.0),
+    }
+}
+
+/// M1450: 净化后的 margin box：先净化 border box 与四边 margin 再套公式；
+/// 与 M1431 输入净化口径一致（负 margin 合法保留）。
+fn finite_sticky_margin_box(border_box: StickyRect, margins: StickyEdges) -> StickyRect {
+    let b = sanitize_sticky_rect(border_box);
+    let top = sticky_clamp(margins.top, 0.0);
+    let right = sticky_clamp(margins.right, 0.0);
+    let bottom = sticky_clamp(margins.bottom, 0.0);
+    let left = sticky_clamp(margins.left, 0.0);
+    StickyRect {
+        x: sticky_clamp(b.x - left, 0.0),
+        y: sticky_clamp(b.y - top, 0.0),
+        w: sticky_clamp(b.w + left + right, 0.0).max(0.0),
+        h: sticky_clamp(b.h + top + bottom, 0.0).max(0.0),
+    }
+}
+
+/// M1450: 校验 preorder 森林并计算每节点半开子树区间终点。
+/// 栈保存当前未闭合祖先路径；新行父必须恰在栈上，否则即非 preorder。
+fn compute_sticky_subtree_ends(rows: &[StickyTreeInput]) -> Result<Vec<u32>, StickyError> {
+    let n = rows.len();
+    let mut ends = vec![0u32; n];
+    let mut stack: Vec<usize> = Vec::new();
+    for i in 0..n {
+        match rows[i].parent_index {
+            None => {
+                while let Some(open) = stack.pop() {
+                    ends[open] = i as u32;
+                }
+                stack.push(i);
+            }
+            Some(parent) => {
+                if parent >= n {
+                    return Err(StickyError::ParentOutOfRange { node_index: i, parent_index: parent });
+                }
+                if parent >= i {
+                    return Err(StickyError::ParentNotBeforeChild { node_index: i, parent_index: parent });
+                }
+                match stack.iter().rposition(|&open| open == parent) {
+                    Some(pos) => {
+                        while stack.len() > pos + 1 {
+                            if let Some(open) = stack.pop() {
+                                ends[open] = i as u32;
+                            }
+                        }
+                        stack.push(i);
+                    }
+                    None => {
+                        return Err(StickyError::NotPreorder { node_index: i, parent_index: parent });
+                    }
+                }
+            }
+        }
+    }
+    while let Some(open) = stack.pop() {
+        ends[open] = n as u32;
+    }
+    Ok(ends)
+}
+
+/// M1450: sticky 后布局树求解（纯函数，蓝图 §3.3.1 sticky 输入 + §3.3.2 sticky 输出表）。
+///
+/// `rows` 必须是前序森林（见 [`StickyTreeInput`] 契约），行号即 `node_index`。
+/// 计算口径与 [`resolve_sticky_position`] 完全一致：逐 sticky 行以其 pre-sticky
+/// margin box、调用方传入的 containing block（最近的块容器祖先 content box）、
+/// 最近滚动容器 scrollport + `scroll_offset`、`StickyInsets` 求解，并记录包含块
+/// 钳制方向 flags 与子树区间。
+///
+/// 契约：
+/// - 非 sticky 行不进入 `sticky_rows`；`sticky_index[i] = -1`；
+///   `node_margin_boxes[i]` 为净化后的 pre-sticky margin box 原样透传。
+///   sticky 行的 `node_margin_boxes[i]` 等于其 sticky 行的 `margin_box`。
+/// - sticky 行 `margin_box` 是位移后的 margin box；祖先 sticky 位移不在此处向后代
+///   传播——宿主按每个 sticky 行的 `[node_index, subtree_end)` 区间平移整个子树
+///   （与 M845 js-layout sticky meta 的 `recordRange` 语义一致）。
+/// - 每个 sticky 行带 `STICKY_FLAG_IS_STICKY`；`SHIFTED_X/Y` 仅在实际位移非 0 时
+///   置位；`CLAMPED_*` 仅在包含块边界**减小**了请求位移时置位（恰好贴边不算钳制）。
+/// - 非有限矩形/边距/inset：与 M1431 相同——矩形标量按 0 净化、宽高 >= 0、有限值
+///   夹到 ±1e30，非有限 inset 视同 auto；输出恒有限有界。
+/// - `scroll_offset` 非有限视为宿主帧契约破坏，返回
+///   [`StickyError::NonFiniteScrollOffset`]（不静默当 0）。
+#[allow(dead_code)]
+pub fn solve_sticky_tree(rows: &[StickyTreeInput]) -> Result<StickyTreeSolution, StickyError> {
+    let subtree_ends = compute_sticky_subtree_ends(rows)?;
+    for (index, row) in rows.iter().enumerate() {
+        if !row.scroll_offset.x.is_finite() || !row.scroll_offset.y.is_finite() {
+            return Err(StickyError::NonFiniteScrollOffset { node_index: index });
+        }
+    }
+
+    let mut solution = StickyTreeSolution {
+        sticky_rows: Vec::new(),
+        sticky_index: Vec::with_capacity(rows.len()),
+        node_margin_boxes: Vec::with_capacity(rows.len()),
+    };
+
+    for (index, row) in rows.iter().enumerate() {
+        let pre_margin_box = finite_sticky_margin_box(row.border_box, row.margins);
+        if !row.is_sticky {
+            solution.node_margin_boxes.push(pre_margin_box);
+            solution.sticky_index.push(-1);
+            continue;
+        }
+        let cb = sanitize_sticky_rect(row.containing_block);
+        let viewport = sanitize_sticky_rect(row.scrollport);
+        let outcome = resolve_sticky_box_details(
+            pre_margin_box.x,
+            pre_margin_box.y,
+            pre_margin_box.w,
+            pre_margin_box.h,
+            row.scroll_offset.x,
+            row.scroll_offset.y,
+            cb.x,
+            cb.y,
+            cb.w,
+            cb.h,
+            viewport.x,
+            viewport.y,
+            viewport.w,
+            viewport.h,
+            &row.insets,
+        );
+        let shifted = StickyRect {
+            x: outcome.x,
+            y: outcome.y,
+            w: pre_margin_box.w,
+            h: pre_margin_box.h,
+        };
+        let mut flags = STICKY_FLAG_IS_STICKY;
+        if outcome.shift_x != 0.0 {
+            flags |= STICKY_FLAG_SHIFTED_X;
+        }
+        if outcome.shift_y != 0.0 {
+            flags |= STICKY_FLAG_SHIFTED_Y;
+        }
+        if outcome.clamped_top {
+            flags |= STICKY_FLAG_CLAMPED_TOP;
+        }
+        if outcome.clamped_bottom {
+            flags |= STICKY_FLAG_CLAMPED_BOTTOM;
+        }
+        if outcome.clamped_left {
+            flags |= STICKY_FLAG_CLAMPED_LEFT;
+        }
+        if outcome.clamped_right {
+            flags |= STICKY_FLAG_CLAMPED_RIGHT;
+        }
+        let slot = solution.sticky_rows.len() as i32;
+        solution.sticky_rows.push(StickyOutputRow {
+            node_index: index as u32,
+            margin_box: shifted,
+            constraint_cb_rect: cb,
+            inset_top: outcome.inset_top,
+            inset_right: outcome.inset_right,
+            inset_bottom: outcome.inset_bottom,
+            inset_left: outcome.inset_left,
+            flags,
+            subtree_end: subtree_ends[index],
+        });
+        solution.node_margin_boxes.push(shifted);
+        solution.sticky_index.push(slot);
+    }
+    Ok(solution)
 }
 
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
@@ -1137,5 +1687,1006 @@ mod audit_inv_tests {
         assert_eq!(y, 120.0);
         assert_eq!(y + 150.0, 270.0);
         assert_eq!(320.0 - (y + 150.0), 50.0, "有效 bottom inset 从 100 松弛到 50");
+    }
+}
+
+#[cfg(test)]
+mod m1450_sticky_tree_tests {
+    use super::*;
+
+    fn r(x: f32, y: f32, w: f32, h: f32) -> StickyRect {
+        StickyRect::new(x, y, w, h)
+    }
+
+    fn top(v: f32) -> StickyInsets {
+        StickyInsets { top: Some(v), ..Default::default() }
+    }
+
+    fn sticky(
+        parent: Option<usize>,
+        border_box: StickyRect,
+        cb: StickyRect,
+        view: StickyRect,
+        scroll: (f32, f32),
+        insets: StickyInsets,
+    ) -> StickyTreeInput {
+        StickyTreeInput::sticky(parent, border_box, cb, view, StickyOffset::new(scroll.0, scroll.1), insets)
+    }
+
+    fn solve_one(row: StickyTreeInput) -> StickyTreeSolution {
+        solve_sticky_tree(&[row]).expect("valid single-row sticky tree")
+    }
+
+    #[test]
+    fn sticky_tree_top_sticks_after_scroll_passes_threshold() {
+        let row = sticky(
+            None,
+            r(100.0, 100.0, 200.0, 50.0),
+            r(0.0, 0.0, 800.0, 2000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (0.0, 150.0),
+            top(20.0),
+        );
+        let sol = solve_one(row);
+        assert_eq!(sol.sticky_rows.len(), 1);
+        assert_eq!(sol.sticky_index, vec![0]);
+        let out = sol.sticky_rows[0];
+        assert_eq!(out.node_index, 0);
+        assert_eq!(out.margin_box, r(100.0, 170.0, 200.0, 50.0));
+        assert_eq!(out.constraint_cb_rect, r(0.0, 0.0, 800.0, 2000.0));
+        assert_eq!(out.inset_top, Some(20.0));
+        assert_eq!((out.inset_right, out.inset_bottom, out.inset_left), (None, None, None));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+        assert_eq!(out.subtree_end, 1);
+        assert_eq!(sol.node_margin_boxes, vec![r(100.0, 170.0, 200.0, 50.0)]);
+        assert_eq!(out.margin_box.y - 150.0, 20.0, "视口相对位置 = 可见 scrollport 顶 + top inset");
+    }
+
+    #[test]
+    fn sticky_tree_stays_at_static_before_threshold() {
+        for scroll_y in [0.0f32, 50.0, 79.5, 80.0] {
+            let row = sticky(
+                None,
+                r(100.0, 100.0, 200.0, 50.0),
+                r(0.0, 0.0, 800.0, 2000.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (0.0, scroll_y),
+                top(20.0),
+            );
+            let out = solve_one(row).sticky_rows[0];
+            assert_eq!(out.margin_box, r(100.0, 100.0, 200.0, 50.0), "scroll_y={scroll_y}");
+            assert_eq!(out.flags, STICKY_FLAG_IS_STICKY, "scroll_y={scroll_y} 未过阈值不得提前跳动或置位移位");
+        }
+        let row = sticky(
+            None,
+            r(100.0, 100.0, 200.0, 50.0),
+            r(0.0, 0.0, 800.0, 2000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (0.0, 80.5),
+            top(20.0),
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 100.5);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+    }
+
+    #[test]
+    fn sticky_tree_bottom_inset_sticks() {
+        let row_at = |scroll_y: f32| {
+            sticky(
+                None,
+                r(50.0, 300.0, 200.0, 50.0),
+                r(0.0, 0.0, 800.0, 2000.0),
+                r(0.0, 0.0, 800.0, 400.0),
+                (0.0, scroll_y),
+                StickyInsets { bottom: Some(20.0), ..Default::default() },
+            )
+        };
+        let at0 = solve_one(row_at(0.0)).sticky_rows[0];
+        assert_eq!(at0.margin_box, r(50.0, 300.0, 200.0, 50.0));
+        assert_eq!(at0.flags, STICKY_FLAG_IS_STICKY);
+        assert_eq!(solve_one(row_at(40.0)).sticky_rows[0].margin_box.y, 300.0);
+        // scroll_y=-60：sticky 底边 = -60+400-20 = 320，盒底 350 > 320 ⇒ 上拉 30。
+        let pulled = solve_one(row_at(-60.0)).sticky_rows[0];
+        assert_eq!(pulled.margin_box, r(50.0, 270.0, 200.0, 50.0));
+        assert_eq!(pulled.margin_box.bottom(), -60.0 + 400.0 - 20.0);
+        assert_eq!(pulled.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+        assert_eq!(pulled.inset_bottom, Some(20.0));
+        assert_eq!(pulled.inset_top, None);
+    }
+
+    #[test]
+    fn sticky_tree_left_horizontal_sticks() {
+        let row_at = |scroll_x: f32| {
+            sticky(
+                None,
+                r(100.0, 50.0, 80.0, 40.0),
+                r(0.0, 0.0, 2000.0, 600.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (scroll_x, 0.0),
+                StickyInsets { left: Some(20.0), ..Default::default() },
+            )
+        };
+        let at0 = solve_one(row_at(0.0)).sticky_rows[0];
+        assert_eq!(at0.margin_box, r(100.0, 50.0, 80.0, 40.0));
+        assert_eq!(at0.flags, STICKY_FLAG_IS_STICKY);
+        let shifted = solve_one(row_at(130.0)).sticky_rows[0];
+        assert_eq!(shifted.margin_box, r(150.0, 50.0, 80.0, 40.0));
+        assert_eq!(shifted.margin_box.x - 130.0, 20.0, "视口相对 x = view_x + left");
+        assert_eq!(shifted.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_X);
+        assert_eq!((shifted.inset_left, shifted.inset_right), (Some(20.0), None));
+    }
+
+    #[test]
+    fn sticky_tree_right_horizontal_sticks() {
+        let row_at = |scroll_x: f32| {
+            sticky(
+                None,
+                r(650.0, 50.0, 80.0, 40.0),
+                r(0.0, 0.0, 2000.0, 600.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (scroll_x, 0.0),
+                StickyInsets { right: Some(20.0), ..Default::default() },
+            )
+        };
+        assert_eq!(solve_one(row_at(0.0)).sticky_rows[0].margin_box, r(650.0, 50.0, 80.0, 40.0));
+        let pulled = solve_one(row_at(-60.0)).sticky_rows[0];
+        assert_eq!(pulled.margin_box, r(640.0, 50.0, 80.0, 40.0));
+        assert_eq!(pulled.margin_box.right(), -60.0 + 800.0 - 20.0);
+        assert_eq!(pulled.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_X);
+        assert_eq!(pulled.inset_right, Some(20.0));
+        assert_eq!(solve_one(row_at(50.0)).sticky_rows[0].margin_box.x, 650.0);
+    }
+
+    #[test]
+    fn sticky_tree_two_axis_sticky_shifts_both_axes() {
+        let row = sticky(
+            None,
+            r(100.0, 100.0, 200.0, 50.0),
+            r(0.0, 0.0, 2000.0, 3000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (130.0, 150.0),
+            StickyInsets { top: Some(20.0), left: Some(20.0), ..Default::default() },
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box, r(150.0, 170.0, 200.0, 50.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_X | STICKY_FLAG_SHIFTED_Y);
+        assert_eq!((out.inset_top, out.inset_left), (Some(20.0), Some(20.0)));
+        assert_eq!((out.inset_right, out.inset_bottom), (None, None));
+    }
+
+    #[test]
+    fn sticky_tree_auto_insets_never_shift_that_axis() {
+        // 仅 top:20：scroll_x 再大也不得横向偏移（横轴 left/right 都 auto）。
+        let row = sticky(
+            None,
+            r(100.0, 100.0, 200.0, 50.0),
+            r(0.0, 0.0, 2000.0, 3000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (500.0, 150.0),
+            top(20.0),
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box, r(100.0, 170.0, 200.0, 50.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+        // 四边全 auto：sticky 标记保留但两轴都停在静态位置。
+        let no_insets = sticky(
+            None,
+            r(100.0, 100.0, 200.0, 50.0),
+            r(0.0, 0.0, 2000.0, 3000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (500.0, 150.0),
+            StickyInsets::default(),
+        );
+        let out = solve_one(no_insets).sticky_rows[0];
+        assert_eq!(out.margin_box, r(100.0, 100.0, 200.0, 50.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY);
+    }
+
+    #[test]
+    fn sticky_tree_cb_bottom_clamping_header_in_section() {
+        // section at y=500..800 (content box h=300)，header 高 40，top:0。
+        let row_at = |scroll_y: f32| {
+            sticky(
+                None,
+                r(0.0, 500.0, 800.0, 40.0),
+                r(0.0, 500.0, 800.0, 300.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (0.0, scroll_y),
+                top(0.0),
+            )
+        };
+        // scroll 0 / 480：未超过 section 顶（500），停在静态位。
+        assert_eq!(solve_one(row_at(0.0)).sticky_rows[0].margin_box.y, 500.0);
+        assert_eq!(solve_one(row_at(480.0)).sticky_rows[0].margin_box.y, 500.0);
+        // scroll 520：吸在 scrollport 顶（y=520），section 允许下移余量 260 足够。
+        let at520 = solve_one(row_at(520.0)).sticky_rows[0];
+        assert_eq!(at520.margin_box.y, 520.0);
+        assert_eq!(at520.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+        // scroll 760：恰好贴住 section 底（800），未钳制。
+        let at760 = solve_one(row_at(760.0)).sticky_rows[0];
+        assert_eq!(at760.margin_box.y, 760.0);
+        assert_eq!(at760.margin_box.bottom(), 800.0);
+        assert_eq!(at760.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+        // scroll 800：请求下移 300 > 余量 260 ⇒ 钳在 y=760，盒底 = section 底 800。
+        let at800 = solve_one(row_at(800.0)).sticky_rows[0];
+        assert_eq!(at800.margin_box.y, 760.0);
+        assert_eq!(at800.margin_box.bottom(), 800.0);
+        assert_eq!(at800.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y | STICKY_FLAG_CLAMPED_BOTTOM);
+        // scroll 900：section 顶已滚出 400px，header 随 section 底走（不再吸顶）。
+        let at900 = solve_one(row_at(900.0)).sticky_rows[0];
+        assert_eq!(at900.margin_box.y, 760.0);
+        assert_eq!(at900.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y | STICKY_FLAG_CLAMPED_BOTTOM);
+        assert!(at900.margin_box.y < 900.0, "父级到底后不再跟随 scrollport 顶");
+    }
+
+    #[test]
+    fn sticky_tree_cb_top_clamps_bottom_sticky_box() {
+        let insets = StickyInsets { bottom: Some(20.0), ..Default::default() };
+        // cb 顶在 y=100：请求上拉 50，但盒子顶只能到 cb 顶（位移 -20）。
+        let clamped = sticky(
+            None,
+            r(50.0, 120.0, 200.0, 60.0),
+            r(0.0, 100.0, 800.0, 500.0),
+            r(0.0, 0.0, 800.0, 400.0),
+            (0.0, -250.0),
+            insets,
+        );
+        let out = solve_one(clamped).sticky_rows[0];
+        assert_eq!(out.margin_box, r(50.0, 100.0, 200.0, 60.0));
+        assert_eq!(out.margin_box.y, 100.0, "盒子顶边贴住包含块顶边 cb.y");
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y | STICKY_FLAG_CLAMPED_TOP);
+        // 同盒但 cb 顶在 y=0：-50 位移完整生效（y=70），无钳制。
+        let free = sticky(
+            None,
+            r(50.0, 120.0, 200.0, 60.0),
+            r(0.0, 0.0, 800.0, 500.0),
+            r(0.0, 0.0, 800.0, 400.0),
+            (0.0, -250.0),
+            insets,
+        );
+        let out = solve_one(free).sticky_rows[0];
+        assert_eq!(out.margin_box, r(50.0, 70.0, 200.0, 60.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+    }
+
+    #[test]
+    fn sticky_tree_cb_left_and_right_clamp_horizontal_sticky() {
+        // right:20，scroll_x=-250 ⇒ 请求左拉 50；cb.x=100 只允许 -20 ⇒ x=100。
+        let right_insets = StickyInsets { right: Some(20.0), ..Default::default() };
+        let clamped = sticky(
+            None,
+            r(120.0, 10.0, 60.0, 40.0),
+            r(100.0, 0.0, 800.0, 600.0),
+            r(0.0, 0.0, 400.0, 600.0),
+            (-250.0, 0.0),
+            right_insets,
+        );
+        let out = solve_one(clamped).sticky_rows[0];
+        assert_eq!(out.margin_box, r(100.0, 10.0, 60.0, 40.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_X | STICKY_FLAG_CLAMPED_LEFT);
+        // cb.x=0 时同几何完整左拉 50 ⇒ x=70，证明是 cb 左边界钳住。
+        let free = sticky(
+            None,
+            r(120.0, 10.0, 60.0, 40.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            r(0.0, 0.0, 400.0, 600.0),
+            (-250.0, 0.0),
+            right_insets,
+        );
+        let out = solve_one(free).sticky_rows[0];
+        assert_eq!(out.margin_box.x, 70.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_X);
+
+        // left:20，scroll_x=550 ⇒ 请求右推 70；cb 右边 600 只允许 20 ⇒ x=520。
+        let left_insets = StickyInsets { left: Some(20.0), ..Default::default() };
+        let clamped = sticky(
+            None,
+            r(500.0, 10.0, 80.0, 40.0),
+            r(0.0, 0.0, 600.0, 600.0),
+            r(0.0, 0.0, 400.0, 600.0),
+            (550.0, 0.0),
+            left_insets,
+        );
+        let out = solve_one(clamped).sticky_rows[0];
+        assert_eq!(out.margin_box, r(520.0, 10.0, 80.0, 40.0));
+        assert_eq!(out.margin_box.right(), 600.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_X | STICKY_FLAG_CLAMPED_RIGHT);
+    }
+
+    #[test]
+    fn sticky_tree_box_taller_than_cb_and_zero_height_cb_stay_finite() {
+        // 盒高 60 > cb 高 30：向下请求 20 但余量 max_forward=0 ⇒ 不反向、不推更远，
+        // y 保持 120，CLAMPED_BOTTOM 置位，位移 0 故 SHIFTED_Y 不置位。
+        let tall = sticky(
+            None,
+            r(0.0, 120.0, 80.0, 60.0),
+            r(0.0, 100.0, 800.0, 30.0),
+            r(0.0, 0.0, 800.0, 300.0),
+            (0.0, 120.0),
+            top(20.0),
+        );
+        let out = solve_one(tall).sticky_rows[0];
+        assert_eq!(out.margin_box, r(0.0, 120.0, 80.0, 60.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_CLAMPED_BOTTOM);
+        assert_eq!(out.margin_box.y + out.margin_box.h, 180.0, "盒子停留静态溢出位");
+
+        // 零高 cb：top 方向可用空间 = 100-150 = -50 → 夹 0，y 停在 100。
+        let zero_h = sticky(
+            None,
+            r(10.0, 100.0, 80.0, 50.0),
+            r(0.0, 100.0, 500.0, 0.0),
+            r(0.0, 0.0, 500.0, 300.0),
+            (0.0, 120.0),
+            top(20.0),
+        );
+        let out = solve_one(zero_h).sticky_rows[0];
+        assert_eq!(out.margin_box, r(10.0, 100.0, 80.0, 50.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_CLAMPED_BOTTOM);
+
+        // 零高 cb + bottom:10：请求上拉 60 但 max_backward=0 ⇒ 夹 0，y 停在 100。
+        let bottom_insets = StickyInsets { bottom: Some(10.0), ..Default::default() };
+        let zero_h_bottom = sticky(
+            None,
+            r(10.0, 100.0, 80.0, 50.0),
+            r(0.0, 100.0, 500.0, 0.0),
+            r(0.0, 0.0, 500.0, 100.0),
+            (0.0, 0.0),
+            bottom_insets,
+        );
+        let out = solve_one(zero_h_bottom).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 100.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_CLAMPED_TOP);
+    }
+
+    #[test]
+    fn sticky_tree_box_taller_than_scrollport_relaxes_end_inset() {
+        // viewport 高 100、盒高 200、top:20 bottom:20、scroll_y=40：
+        // sticky_start=60，sticky_end 初始 120 短 80 ⇒ 有效 bottom=20-140=-120，
+        // sticky_end=260；static_y=0<60 ⇒ 下推 60 → y=60（盒底 260）。
+        let insets = StickyInsets { top: Some(20.0), bottom: Some(20.0), ..Default::default() };
+        let above = sticky(
+            None,
+            r(0.0, 0.0, 100.0, 200.0),
+            r(0.0, 0.0, 800.0, 3000.0),
+            r(0.0, 0.0, 800.0, 100.0),
+            (0.0, 40.0),
+            insets,
+        );
+        let out = solve_one(above).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 60.0);
+        assert_eq!(out.margin_box.bottom(), 260.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+        // static_y=100：顶边满足（100>=60），底边 300>260 ⇒ 上拉 40，同样钉在 y=60。
+        let below = sticky(
+            None,
+            r(0.0, 100.0, 100.0, 200.0),
+            r(0.0, 0.0, 800.0, 3000.0),
+            r(0.0, 0.0, 800.0, 100.0),
+            (0.0, 40.0),
+            insets,
+        );
+        let out = solve_one(below).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 60.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+    }
+
+    #[test]
+    fn sticky_tree_nested_scroll_containers_use_innermost_scrollport() {
+        // 内层滚动容器位于文档 y=300、高 200；内部内容高 1000；内层只滚了 50。
+        let insets = top(10.0);
+        let inner = sticky(
+            None,
+            r(0.0, 300.0, 400.0, 40.0),
+            r(0.0, 300.0, 400.0, 1000.0),
+            r(0.0, 300.0, 400.0, 200.0),
+            (0.0, 50.0),
+            insets,
+        );
+        let out = solve_one(inner).sticky_rows[0];
+        // 可见内层 scrollport 顶 = 300+50=350，sticky 顶 = 360。
+        assert_eq!(out.margin_box.y, 360.0);
+        assert_eq!(out.margin_box.y - 300.0, 60.0, "相对 scrollport(0) 偏移 = 内层 scroll 50 + top 10");
+        assert_eq!(out.margin_box.y - 350.0, 10.0, "相对可见 scrollport 顶部 = top inset");
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+
+        // 外层再滚 100：内层容器整体在文档坐标上移 100（static/cb/scrollport 同步平移），
+        // 内层 scroll_offset 仍 50。sticky 随内层容器一起上移，相对内层 scrollport 不变；
+        // 若误把外层 100 叠加进 scroll_offset，此处会得到 360 而非 260。
+        let outer = sticky(
+            None,
+            r(0.0, 200.0, 400.0, 40.0),
+            r(0.0, 200.0, 400.0, 1000.0),
+            r(0.0, 200.0, 400.0, 200.0),
+            (0.0, 50.0),
+            insets,
+        );
+        let out = solve_one(outer).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 260.0);
+        assert_eq!(out.margin_box.y - 200.0, 60.0, "外层滚动不改变内层 sticky 相对位置");
+        assert_eq!(out.margin_box.y - 250.0, 10.0);
+    }
+
+    #[test]
+    fn sticky_tree_non_sticky_rows_pass_through_with_minus_one_index() {
+        let rows = vec![
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 800.0, 1000.0)),
+            sticky(
+                Some(0),
+                r(0.0, 100.0, 800.0, 50.0),
+                r(0.0, 0.0, 800.0, 1000.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (0.0, 150.0),
+                top(20.0),
+            ),
+            StickyTreeInput::non_sticky(Some(0), r(10.0, 200.0, 300.0, 40.0)),
+        ];
+        let sol = solve_sticky_tree(&rows).unwrap();
+        assert_eq!(sol.sticky_index, vec![-1, 0, -1]);
+        assert_eq!(sol.sticky_rows.len(), 1);
+        assert_eq!(sol.sticky_rows[0].node_index, 1);
+        assert_eq!(sol.sticky_rows[0].margin_box, r(0.0, 170.0, 800.0, 50.0));
+        assert_eq!(sol.sticky_rows[0].subtree_end, 2);
+        assert_eq!(
+            sol.node_margin_boxes,
+            vec![r(0.0, 0.0, 800.0, 1000.0), r(0.0, 170.0, 800.0, 50.0), r(10.0, 200.0, 300.0, 40.0)]
+        );
+        assert!(sol.sticky_row(0).is_none());
+        assert_eq!(sol.sticky_row(1), Some(&sol.sticky_rows[0]));
+        assert!(sol.sticky_row(2).is_none());
+        assert!(sol.sticky_row(99).is_none());
+    }
+
+    #[test]
+    fn sticky_tree_multiple_roots_forest_subtree_ranges() {
+        let rows = vec![
+            sticky(
+                None,
+                r(0.0, 0.0, 800.0, 40.0),
+                r(0.0, 0.0, 800.0, 2000.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (0.0, 150.0),
+                top(0.0),
+            ),
+            StickyTreeInput::non_sticky(Some(0), r(0.0, 40.0, 800.0, 100.0)),
+            sticky(
+                None,
+                r(0.0, 0.0, 800.0, 40.0),
+                r(0.0, 0.0, 800.0, 2000.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (0.0, 150.0),
+                top(10.0),
+            ),
+            StickyTreeInput::non_sticky(Some(2), r(0.0, 40.0, 800.0, 100.0)),
+        ];
+        let sol = solve_sticky_tree(&rows).unwrap();
+        assert_eq!(sol.sticky_index, vec![0, -1, 1, -1]);
+        assert_eq!(sol.sticky_rows.iter().map(|row| row.node_index).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(sol.sticky_rows.iter().map(|row| row.subtree_end).collect::<Vec<_>>(), vec![2, 4]);
+        assert_eq!(sol.sticky_rows[0].margin_box.y, 150.0);
+        assert_eq!(sol.sticky_rows[1].margin_box.y, 160.0);
+    }
+
+    #[test]
+    fn sticky_tree_parent_out_of_range_returns_err() {
+        let rows = vec![
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(Some(5), r(0.0, 0.0, 10.0, 10.0)),
+        ];
+        assert_eq!(solve_sticky_tree(&rows), Err(StickyError::ParentOutOfRange { node_index: 1, parent_index: 5 }));
+        // rows.len() 边界：parent == len 同样越界。
+        let rows = vec![StickyTreeInput::non_sticky(Some(1), r(0.0, 0.0, 10.0, 10.0))];
+        assert_eq!(solve_sticky_tree(&rows), Err(StickyError::ParentOutOfRange { node_index: 0, parent_index: 1 }));
+    }
+
+    #[test]
+    fn sticky_tree_parent_not_before_child_and_cycles_return_err() {
+        let self_parent = vec![StickyTreeInput::non_sticky(Some(0), r(0.0, 0.0, 10.0, 10.0))];
+        assert_eq!(
+            solve_sticky_tree(&self_parent),
+            Err(StickyError::ParentNotBeforeChild { node_index: 0, parent_index: 0 })
+        );
+        // 2-环：1 的父是 2，2 的父是 1；1 处即触发 parent >= index。
+        let two_cycle = vec![
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(Some(2), r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(Some(1), r(0.0, 0.0, 10.0, 10.0)),
+        ];
+        assert_eq!(
+            solve_sticky_tree(&two_cycle),
+            Err(StickyError::ParentNotBeforeChild { node_index: 1, parent_index: 2 })
+        );
+        let forward = vec![
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(Some(2), r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 10.0, 10.0)),
+        ];
+        assert_eq!(
+            solve_sticky_tree(&forward),
+            Err(StickyError::ParentNotBeforeChild { node_index: 1, parent_index: 2 })
+        );
+    }
+
+    #[test]
+    fn sticky_tree_non_preorder_parent_returns_err() {
+        let sibling_root_first = vec![
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(Some(0), r(0.0, 0.0, 10.0, 10.0)),
+        ];
+        assert_eq!(
+            solve_sticky_tree(&sibling_root_first),
+            Err(StickyError::NotPreorder { node_index: 2, parent_index: 0 })
+        );
+        let reopened_parent = vec![
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(Some(0), r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 10.0, 10.0)),
+            StickyTreeInput::non_sticky(Some(0), r(0.0, 0.0, 10.0, 10.0)),
+        ];
+        assert_eq!(
+            solve_sticky_tree(&reopened_parent),
+            Err(StickyError::NotPreorder { node_index: 3, parent_index: 0 })
+        );
+    }
+
+    #[test]
+    fn sticky_tree_nonfinite_scroll_offset_rejected() {
+        for (sx, sy) in [(f32::NAN, 0.0), (0.0, f32::INFINITY), (f32::NEG_INFINITY, 1.0), (0.0, f32::NAN)] {
+            let row = sticky(
+                None,
+                r(0.0, 0.0, 100.0, 40.0),
+                r(0.0, 0.0, 800.0, 2000.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (sx, sy),
+                top(0.0),
+            );
+            assert_eq!(
+                solve_sticky_tree(&[row]),
+                Err(StickyError::NonFiniteScrollOffset { node_index: 0 }),
+                "scroll=({sx},{sy})"
+            );
+        }
+        // 非 sticky 行的 scroll_offset 同样属于输入契约。
+        let mut non_sticky_row = StickyTreeInput::non_sticky(None, r(0.0, 0.0, 100.0, 40.0));
+        non_sticky_row.scroll_offset = StickyOffset::new(0.0, f32::NAN);
+        assert_eq!(
+            solve_sticky_tree(&[non_sticky_row]),
+            Err(StickyError::NonFiniteScrollOffset { node_index: 0 })
+        );
+        // 第二行非法时报告其行号。
+        let ok_row = StickyTreeInput::non_sticky(None, r(0.0, 0.0, 100.0, 40.0));
+        let bad_child = sticky(
+            Some(0),
+            r(0.0, 40.0, 100.0, 40.0),
+            r(0.0, 0.0, 800.0, 2000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (f32::INFINITY, 0.0),
+            top(0.0),
+        );
+        assert_eq!(
+            solve_sticky_tree(&[ok_row, bad_child]),
+            Err(StickyError::NonFiniteScrollOffset { node_index: 1 })
+        );
+        // 极大但有限的 offset 允许（净化到 ±1e30），结果仍有限。
+        let finite_extreme = sticky(
+            None,
+            r(0.0, 0.0, 100.0, 40.0),
+            r(0.0, 0.0, 800.0, 2000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (1.0e35, -1.0e35),
+            top(0.0),
+        );
+        let sol = solve_sticky_tree(&[finite_extreme]).unwrap();
+        assert!(sol.sticky_rows[0].margin_box.is_finite());
+    }
+
+    #[test]
+    fn sticky_tree_subtree_end_preorder_intervals() {
+        // 树：0 -> [1 -> [2, 3], 4]，5 -> [6]；前序行号 0..6。
+        let parents: [Option<usize>; 7] = [None, Some(0), Some(1), Some(1), Some(0), None, Some(5)];
+        let rows: Vec<StickyTreeInput> = parents
+            .iter()
+            .map(|&parent| {
+                sticky(
+                    parent,
+                    r(0.0, 0.0, 100.0, 40.0),
+                    r(0.0, 0.0, 800.0, 2000.0),
+                    r(0.0, 0.0, 800.0, 600.0),
+                    (0.0, 0.0),
+                    StickyInsets::default(),
+                )
+            })
+            .collect();
+        let sol = solve_sticky_tree(&rows).unwrap();
+        assert_eq!(sol.sticky_index, vec![0, 1, 2, 3, 4, 5, 6]);
+        let ends: Vec<u32> = sol.sticky_rows.iter().map(|row| row.subtree_end).collect();
+        // 0 子树 [0,5)、1 子树 [1,4)、2 [2,3)、3 [3,4)、4 [4,5)、5 [5,7)、6 [6,7)。
+        assert_eq!(ends, vec![5, 4, 3, 4, 5, 7, 7]);
+        assert_eq!(
+            sol.sticky_rows.iter().map(|row| row.node_index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn sticky_tree_margin_box_uses_border_box_plus_margins() {
+        let mut row = sticky(
+            None,
+            r(100.0, 50.0, 200.0, 30.0),
+            r(0.0, 0.0, 800.0, 2000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (0.0, 150.0),
+            top(20.0),
+        );
+        row.margins = StickyEdges { top: 5.0, right: 10.0, bottom: 15.0, left: 20.0 };
+        assert_eq!(row.margin_box(), r(80.0, 45.0, 230.0, 50.0));
+        let out = solve_one(row).sticky_rows[0];
+        // sticky 约束作用在 margin box（y=45、高 50）上：sticky 顶 170 ⇒ 下推 125 到 y=170。
+        assert_eq!(out.margin_box, r(80.0, 170.0, 230.0, 50.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+        // 负 margin 合法：margin box 相对 border box 外扩/收缩。
+        let mut neg = sticky(
+            None,
+            r(100.0, 50.0, 200.0, 30.0),
+            r(0.0, 0.0, 800.0, 2000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (0.0, 0.0),
+            StickyInsets::default(),
+        );
+        neg.margins = StickyEdges { top: -5.0, right: 0.0, bottom: 0.0, left: -10.0 };
+        assert_eq!(neg.margin_box(), r(110.0, 55.0, 190.0, 25.0));
+        let out = solve_one(neg).sticky_rows[0];
+        assert_eq!(out.margin_box, r(110.0, 55.0, 190.0, 25.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY);
+    }
+
+    #[test]
+    fn sticky_tree_auto_side_counts_zero_in_view_rect_and_nonfinite_inset_is_auto() {
+        // top auto, bottom:20，scroll_y=100：sticky rect 顶按 0 内缩成 100，
+        // 但 top 是 auto 不触发下推；盒底 50 <= sticky_end 480 ⇒ 停在 y=0。
+        let bottom_only = StickyInsets { top: None, bottom: Some(20.0), ..Default::default() };
+        let row = sticky(
+            None,
+            r(0.0, 0.0, 100.0, 50.0),
+            r(0.0, 0.0, 800.0, 3000.0),
+            r(0.0, 0.0, 800.0, 400.0),
+            (0.0, 100.0),
+            bottom_only,
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 0.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY);
+        assert_eq!(out.inset_top, None);
+        assert_eq!(out.inset_bottom, Some(20.0));
+
+        // 同 inset，scroll_y=-40 且盒底 350 > sticky_end 340：bottom 触发上拉 10 ⇒ y=290。
+        let row = sticky(
+            None,
+            r(0.0, 300.0, 100.0, 50.0),
+            r(0.0, 0.0, 800.0, 3000.0),
+            r(0.0, 0.0, 800.0, 400.0),
+            (0.0, -40.0),
+            bottom_only,
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 290.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+
+        // 非有限 inset 视同 auto：结果与显式 None 一致，输出 inset 为 None。
+        let nonfinite = StickyInsets {
+            top: Some(f32::NAN),
+            right: Some(f32::INFINITY),
+            bottom: Some(20.0),
+            left: Some(f32::NEG_INFINITY),
+        };
+        let row = sticky(
+            None,
+            r(0.0, 300.0, 100.0, 50.0),
+            r(0.0, 0.0, 800.0, 3000.0),
+            r(0.0, 0.0, 800.0, 400.0),
+            (0.0, -40.0),
+            nonfinite,
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 290.0);
+        assert_eq!((out.inset_top, out.inset_right, out.inset_left), (None, None, None));
+        assert_eq!(out.inset_bottom, Some(20.0));
+    }
+
+    #[test]
+    fn sticky_tree_extreme_inputs_stay_finite_and_bounded() {
+        let row = StickyTreeInput {
+            parent_index: None,
+            border_box: r(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN),
+            margins: StickyEdges { top: f32::NAN, right: f32::INFINITY, bottom: f32::NEG_INFINITY, left: 1.0e35 },
+            containing_block: r(f32::NAN, f32::INFINITY, -10.0, f32::NAN),
+            scrollport: r(f32::INFINITY, f32::NAN, f32::NEG_INFINITY, 1.0e35),
+            scroll_offset: StickyOffset::new(1.0e35, -1.0e35),
+            is_sticky: true,
+            insets: StickyInsets {
+                top: Some(f32::NAN),
+                right: Some(f32::INFINITY),
+                bottom: Some(f32::NEG_INFINITY),
+                left: Some(1.0e35),
+            },
+        };
+        let sol = solve_one(row);
+        let out = sol.sticky_rows[0];
+        assert!(out.margin_box.is_finite());
+        assert!(out.constraint_cb_rect.is_finite());
+        assert_eq!(out.constraint_cb_rect, r(0.0, 0.0, 0.0, 0.0));
+        assert!(out.margin_box.x.abs() <= 8.0e30 && out.margin_box.y.abs() <= 8.0e30);
+        assert!(out.margin_box.w >= 0.0 && out.margin_box.w <= 8.0e30);
+        assert!(out.margin_box.h >= 0.0 && out.margin_box.h <= 8.0e30);
+        assert_eq!((out.inset_top, out.inset_right, out.inset_bottom), (None, None, None));
+        assert_eq!(out.inset_left, Some(1.0e30));
+        assert_eq!(out.margin_box, r(-1.0e30, 0.0, 1.0e30, 0.0));
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_CLAMPED_RIGHT);
+        assert!(sol.node_margin_boxes[0].is_finite());
+    }
+
+    #[test]
+    fn sticky_tree_empty_input_returns_empty_solution() {
+        let sol = solve_sticky_tree(&[]).unwrap();
+        assert!(sol.sticky_rows.is_empty());
+        assert!(sol.sticky_index.is_empty());
+        assert!(sol.node_margin_boxes.is_empty());
+        assert_eq!(sol, StickyTreeSolution::default());
+    }
+
+    #[test]
+    fn sticky_tree_sticky_index_maps_sticky_nodes_to_table_rows() {
+        let parents: [Option<usize>; 5] = [None, Some(0), Some(1), Some(2), Some(3)];
+        let rows: Vec<StickyTreeInput> = parents
+            .iter()
+            .enumerate()
+            .map(|(i, &parent)| {
+                if i % 2 == 0 {
+                    sticky(
+                        parent,
+                        r(0.0, 0.0, 100.0, 40.0),
+                        r(0.0, 0.0, 800.0, 2000.0),
+                        r(0.0, 0.0, 800.0, 600.0),
+                        (0.0, 0.0),
+                        StickyInsets::default(),
+                    )
+                } else {
+                    StickyTreeInput::non_sticky(parent, r(0.0, 0.0, 100.0, 40.0))
+                }
+            })
+            .collect();
+        let sol = solve_sticky_tree(&rows).unwrap();
+        assert_eq!(sol.sticky_index, vec![0, -1, 1, -1, 2]);
+        assert_eq!(sol.sticky_rows.iter().map(|row| row.node_index).collect::<Vec<_>>(), vec![0, 2, 4]);
+        assert_eq!(sol.sticky_rows.iter().map(|row| row.subtree_end).collect::<Vec<_>>(), vec![5, 5, 5]);
+        for node in [0usize, 2, 4] {
+            assert_eq!(sol.sticky_row(node).unwrap().node_index, node as u32);
+        }
+        assert!(sol.sticky_row(1).is_none());
+        assert!(sol.sticky_row(3).is_none());
+    }
+
+    #[test]
+    fn sticky_tree_node_margin_boxes_match_rows_and_pass_through() {
+        let mut non_sticky = StickyTreeInput::non_sticky(Some(0), r(50.0, 60.0, 100.0, 20.0));
+        non_sticky.margins = StickyEdges { top: 2.0, right: 4.0, bottom: 6.0, left: 8.0 };
+        let rows = vec![
+            StickyTreeInput::non_sticky(None, r(0.0, 0.0, 800.0, 1000.0)),
+            sticky(
+                Some(0),
+                r(0.0, 100.0, 800.0, 50.0),
+                r(0.0, 0.0, 800.0, 1000.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (0.0, 150.0),
+                top(20.0),
+            ),
+            non_sticky,
+        ];
+        let sol = solve_sticky_tree(&rows).unwrap();
+        assert_eq!(sol.node_margin_boxes[0], r(0.0, 0.0, 800.0, 1000.0));
+        assert_eq!(sol.node_margin_boxes[1], sol.sticky_rows[0].margin_box);
+        // 非 sticky：净化后的 pre-sticky margin box 原样透传（x=42,y=58,w=112,h=28）。
+        assert_eq!(sol.node_margin_boxes[2], r(42.0, 58.0, 112.0, 28.0));
+        assert_eq!(sol.node_margin_boxes[2], rows[2].margin_box());
+        assert_eq!(sol.sticky_index[2], -1);
+        assert_eq!(sol.sticky_rows.len(), 1);
+    }
+
+    #[test]
+    fn sticky_tree_matches_resolve_sticky_position_for_nonfinite_insets() {
+        let insets = StickyInsets {
+            top: Some(f32::NAN),
+            right: Some(0.0),
+            bottom: Some(20.0),
+            left: Some(f32::INFINITY),
+        };
+        let row = sticky(
+            None,
+            r(10.0, 50.0, 100.0, 40.0),
+            r(0.0, 0.0, 800.0, 1000.0),
+            r(0.0, 0.0, 800.0, 300.0),
+            (20.0, -40.0),
+            insets,
+        );
+        let out = solve_one(row).sticky_rows[0];
+        let (x, y) = resolve_sticky_position(
+            10.0, 50.0, 100.0, 40.0,
+            20.0, -40.0,
+            0.0, 0.0, 800.0, 1000.0,
+            0.0, 0.0, 800.0, 300.0,
+            &insets,
+        );
+        assert_eq!((out.margin_box.x, out.margin_box.y), (x, y));
+        assert_eq!(out.inset_top, None);
+        assert_eq!(out.inset_left, None);
+        assert_eq!(out.inset_right, Some(0.0));
+        assert_eq!(out.inset_bottom, Some(20.0));
+    }
+
+    #[test]
+    fn sticky_tree_matches_resolve_sticky_position_matrix() {
+        let insets_cases = [
+            StickyInsets::default(),
+            top(20.0),
+            StickyInsets { bottom: Some(20.0), ..Default::default() },
+            StickyInsets { left: Some(15.0), ..Default::default() },
+            StickyInsets { right: Some(15.0), ..Default::default() },
+            StickyInsets { top: Some(10.0), bottom: Some(20.0), ..Default::default() },
+            StickyInsets { left: Some(10.0), right: Some(20.0), ..Default::default() },
+            StickyInsets { top: Some(10.0), right: Some(5.0), bottom: Some(15.0), left: Some(20.0) },
+        ];
+        let scroll_cases = [-250.0f32, -40.0, 0.0, 50.0, 150.0, 800.0];
+        let boxes = [(10.0f32, 50.0f32, 100.0f32, 40.0f32), (100.0, 100.0, 200.0, 50.0), (0.0, 0.0, 300.0, 120.0)];
+        let cbs = [(0.0f32, 0.0f32, 800.0f32, 2000.0f32), (0.0, 100.0, 800.0, 500.0), (0.0, 0.0, 120.0, 60.0)];
+        let mut checked = 0usize;
+        for insets in &insets_cases {
+            for &scroll_y in &scroll_cases {
+                for &scroll_x in &[-120.0f32, 0.0, 60.0, 300.0] {
+                    for &(bx, by, bw, bh) in &boxes {
+                        for &(cx, cy, cw, ch) in &cbs {
+                            let row = sticky(
+                                None,
+                                r(bx, by, bw, bh),
+                                r(cx, cy, cw, ch),
+                                r(0.0, 0.0, 800.0, 600.0),
+                                (scroll_x, scroll_y),
+                                *insets,
+                            );
+                            let out = solve_one(row).sticky_rows[0];
+                            let (x, y) = resolve_sticky_position(
+                                bx, by, bw, bh,
+                                scroll_x, scroll_y,
+                                cx, cy, cw, ch,
+                                0.0, 0.0, 800.0, 600.0,
+                                insets,
+                            );
+                            assert_eq!(
+                                (out.margin_box.x, out.margin_box.y),
+                                (x, y),
+                                "insets={insets:?} scroll=({scroll_x},{scroll_y}) box=({bx},{by},{bw},{bh}) cb=({cx},{cy},{cw},{ch})"
+                            );
+                            assert_eq!(out.margin_box.w, bw);
+                            assert_eq!(out.margin_box.h, bh);
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 8 * 6 * 4 * 3 * 3);
+    }
+
+    #[test]
+    fn sticky_inset_sentinel_conversion_is_finite_and_bijective() {
+        assert!(STICKY_AUTO_INSET_SENTINEL.is_finite());
+        assert_eq!(STICKY_AUTO_INSET_SENTINEL, f32::MIN);
+        assert!(STICKY_AUTO_INSET_SENTINEL < -1.0e30, "哨兵在所有合法解析值（±1e30）之外");
+        assert_eq!(sticky_inset_to_f32(None), STICKY_AUTO_INSET_SENTINEL);
+        assert_eq!(sticky_inset_to_f32(Some(f32::NAN)), STICKY_AUTO_INSET_SENTINEL);
+        assert_eq!(sticky_inset_to_f32(Some(f32::INFINITY)), STICKY_AUTO_INSET_SENTINEL);
+        assert_eq!(sticky_inset_to_f32(Some(12.5)), 12.5);
+        assert_eq!(sticky_inset_to_f32(Some(-7.25)), -7.25);
+        assert_eq!(sticky_inset_from_f32(STICKY_AUTO_INSET_SENTINEL), None);
+        assert_eq!(sticky_inset_from_f32(f32::NAN), None);
+        assert_eq!(sticky_inset_from_f32(f32::INFINITY), None);
+        assert_eq!(sticky_inset_from_f32(20.0), Some(20.0));
+        assert_eq!(sticky_inset_from_f32(-12.5), Some(-12.5));
+        for v in [0.0f32, 12.5, -7.25, 1.0e30, -1.0e30] {
+            assert_eq!(sticky_inset_from_f32(sticky_inset_to_f32(Some(v))), Some(v));
+        }
+        assert_eq!(sticky_inset_from_f32(sticky_inset_to_f32(None)), None);
+        // 输出行：auto inset 经 ABI 转换得到哨兵，px inset 原样保留。
+        let row = sticky(
+            None,
+            r(0.0, 0.0, 100.0, 40.0),
+            r(0.0, 0.0, 800.0, 2000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (0.0, 0.0),
+            top(20.0),
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(sticky_inset_to_f32(out.inset_top), 20.0);
+        assert_eq!(sticky_inset_to_f32(out.inset_right), STICKY_AUTO_INSET_SENTINEL);
+        assert_eq!(sticky_inset_to_f32(out.inset_bottom), STICKY_AUTO_INSET_SENTINEL);
+        assert_eq!(sticky_inset_to_f32(out.inset_left), STICKY_AUTO_INSET_SENTINEL);
+    }
+
+    #[test]
+    fn sticky_flag_bit_constants_are_distinct_and_pinned() {
+        let flags = [
+            STICKY_FLAG_IS_STICKY,
+            STICKY_FLAG_SHIFTED_X,
+            STICKY_FLAG_SHIFTED_Y,
+            STICKY_FLAG_CLAMPED_TOP,
+            STICKY_FLAG_CLAMPED_BOTTOM,
+            STICKY_FLAG_CLAMPED_LEFT,
+            STICKY_FLAG_CLAMPED_RIGHT,
+        ];
+        assert_eq!(flags, [1, 2, 4, 8, 16, 32, 64]);
+        let mut combined = 0u32;
+        for flag in flags {
+            assert_eq!(combined & flag, 0, "flag {flag} must be a single bit");
+            combined |= flag;
+        }
+        assert_eq!(combined, 0x7f);
+    }
+
+    #[test]
+    fn sticky_tree_scrolled_viewport_origin_is_respected() {
+        // view=(0,40,800,600)，scroll_y=150 ⇒ 可见 scrollport 顶 190，
+        // sticky 顶 210 > static 100 ⇒ y=210（相对可见顶 20）。
+        let row = sticky(
+            None,
+            r(100.0, 100.0, 200.0, 50.0),
+            r(0.0, 0.0, 800.0, 2000.0),
+            r(0.0, 40.0, 800.0, 600.0),
+            (0.0, 150.0),
+            top(20.0),
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 210.0);
+        assert_eq!(out.margin_box.y - 190.0, 20.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
+        // 横向同样：view_x=30、scroll_x=130 ⇒ sticky 左 180 > static 100 ⇒ x=180。
+        let row = sticky(
+            None,
+            r(100.0, 50.0, 80.0, 40.0),
+            r(0.0, 0.0, 2000.0, 600.0),
+            r(30.0, 0.0, 800.0, 600.0),
+            (130.0, 0.0),
+            StickyInsets { left: Some(20.0), ..Default::default() },
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box.x, 180.0);
+        assert_eq!(out.margin_box.x - (30.0 + 130.0), 20.0);
+    }
+
+    #[test]
+    fn sticky_tree_negative_scroll_overscroll_does_not_jump_top_sticky() {
+        for scroll_y in [-400.0f32, -200.0, -50.0, -0.5, 0.0, 50.0, 80.0] {
+            let row = sticky(
+                None,
+                r(100.0, 100.0, 200.0, 50.0),
+                r(0.0, 0.0, 800.0, 5000.0),
+                r(0.0, 0.0, 800.0, 600.0),
+                (0.0, scroll_y),
+                top(20.0),
+            );
+            let out = solve_one(row).sticky_rows[0];
+            assert_eq!(out.margin_box.y, 100.0, "scroll_y={scroll_y}");
+            assert_eq!(out.flags, STICKY_FLAG_IS_STICKY);
+        }
+        let row = sticky(
+            None,
+            r(100.0, 100.0, 200.0, 50.0),
+            r(0.0, 0.0, 800.0, 5000.0),
+            r(0.0, 0.0, 800.0, 600.0),
+            (0.0, 100.0),
+            top(20.0),
+        );
+        let out = solve_one(row).sticky_rows[0];
+        assert_eq!(out.margin_box.y, 120.0);
+        assert_eq!(out.flags, STICKY_FLAG_IS_STICKY | STICKY_FLAG_SHIFTED_Y);
     }
 }

@@ -23,6 +23,7 @@ import {
 } from '../../src/air-font/glyph-atlas.mjs';
 import {
   INSTANCE_ATTRIBS,
+  INSTANCE_STRIDE_FLOATS,
   RENDER_KIND,
 } from '../../src/air-contracts/instance-layout.mjs';
 
@@ -206,7 +207,7 @@ test('M668 shader contract: contour-band GLSL fragments present, legacy additive
     'M613 P1-1 regression guard: SDF-remapped fill term stays absent',
   );
   assert.ok(MAIN_FRAGMENT_SHADER.includes('float fillCov = clamp(texel.a, 0.0, 1.0);'));
-  // Flag bit 6 and instance layout untouched (40-float stride, known-mask covers bit 6).
+  // Flag bit 6 and instance layout contract intact (44-float stride, known-mask covers bit 6).
   assert.equal(INSTANCE_FLAGS.GLYPH_STROKE, 64);
   assert.equal(INSTANCE_FLAGS_KNOWN_MASK & INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.GLYPH_STROKE);
 });
@@ -469,7 +470,7 @@ test('M668 end-to-end: .title-outline style -> emitGlyphQuads -> packRenderPlan 
   const offExtra = INSTANCE_ATTRIBS.find((a) => a.name === 'aExtra').offsetFloats;
   const offBorder = INSTANCE_ATTRIBS.find((a) => a.name === 'aBorderColor').offsetFloats;
   const offColor = INSTANCE_ATTRIBS.find((a) => a.name === 'aColor').offsetFloats;
-  const stride = 40;
+  const stride = INSTANCE_STRIDE_FLOATS;
   for (let i = 0; i < 2; i += 1) {
     const base = i * stride;
     const fBatch = createInstanceFields(items[i]);

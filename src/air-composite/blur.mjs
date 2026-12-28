@@ -39,6 +39,16 @@ const GL_FALLBACK = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  ACTIVE_TEXTURE: 0x84e0,
+  MAX_TEXTURE_SIZE: 0x0d33,
+  RGBA32F: 0x8814,
+  RGBA: 0x1908,
+  FLOAT: 0x1406,
+  TEXTURE_MIN_FILTER: 0x2801,
+  TEXTURE_MAG_FILTER: 0x2800,
+  TEXTURE_WRAP_S: 0x2802,
+  TEXTURE_WRAP_T: 0x2803,
+  CLAMP_TO_EDGE: 0x812f,
 });
 
 function enumOf(gl, key) {
@@ -62,10 +72,18 @@ function safeGetParameter(gl, pname) {
 
 export const MAX_GAUSSIAN_KERNEL_RADIUS = 64;
 export const MAX_GAUSSIAN_KERNEL_TAPS = MAX_GAUSSIAN_KERNEL_RADIUS * 2 + 1;
-// Polygon clip masks (M769): the BACKDROP_COMPOSITE_FRAGMENT point-in-polygon
-// loop is compiled with this fixed bound, so larger polygons fail closed at
+// Polygon clip masks (M769/M1476): BACKDROP_COMPOSITE_FRAGMENT reads polygon
+// vertices with texelFetch from an RGBA32F data texture (one texel per point:
+// [x, y, 0, 0]) instead of a language-level uniform vec2 array, so the domain
+// ceiling is 4096 points without exceeding mobile/WeChat
+// MAX_FRAGMENT_UNIFORM_VECTORS. Polygons above the ceiling fail closed at
 // normalization instead of silently truncating on the GPU.
-export const MAX_MASK_POINTS = 64;
+export const MAX_MASK_POINTS = 4096;
+// Texture unit used only by BACKDROP_COMPOSITE_FRAGMENT's u_maskPointsTex
+// sampler (unit 0 is the composite background texture; the blur/filter passes
+// bind unit 0 only). Mask-point uploads and the composite draw borrow this
+// unit and restore the prior binding and active unit exactly.
+export const MASK_POINT_TEXTURE_UNIT = 1;
 
 // M826-r2: strict numeric coercion mirroring filters.mjs — Number() alone
 // accepts ''/[]/[x]/true (finite after coercion) and numeric strings, which
@@ -384,7 +402,7 @@ export function normalizeBackdropMask(mask, scale = 1, options = {}) {
       throw new RangeError(`normalizeBackdropMask: polygon needs at least 3 points, got ${rawPoints.length}`);
     }
     if (rawPoints.length > MAX_MASK_POINTS) {
-      throw new RangeError(`normalizeBackdropMask: polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point shader bound`);
+      throw new RangeError(`normalizeBackdropMask: polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point domain ceiling`);
     }
     if (mask.fillRule !== undefined && mask.fillRule !== null
       && mask.fillRule !== 'evenodd' && mask.fillRule !== 'nonzero') {
@@ -524,12 +542,59 @@ export function normalizeBackdropMask(mask, scale = 1, options = {}) {
   throw new TypeError(`normalizeBackdropMask: unsupported mask shape type '${String(mask.type)}'`);
 }
 
+// Exact per-corner rounded-box signed distance in box-local coordinates
+// (x right, y down), mirrored by `roundedBoxEllipticalSdf` in
+// BACKDROP_COMPOSITE_FRAGMENT. Each corner is an ellipse rx x ry (TL, TR, BR,
+// BL): a point in a corner's quadrant takes that corner ellipse's implicit
+// distance, otherwise the distance is to the straight sides (inside) or the
+// box rectangle (outside). Radii are normalized to <= half the box dimension
+// per axis so adjacent corner quadrants never overlap (CSS corner-overlap
+// guarantee), which keeps the decomposition exact for unequal per-corner and
+// elliptical radii alike (the old single-radius cornerRadiusFor heuristic
+// dropped any corner whose radius exceeded radii.x, e.g. [0, 0, r, r]).
+function cornerEllipseSignedDistance(lx, ly, cx, cy, rx, ry) {
+  const qx = (lx - cx) / rx;
+  const qy = (ly - cy) / ry;
+  const q = Math.hypot(qx, qy);
+  const minR = Math.min(rx, ry);
+  if (q > 1) return (q - 1) * minR;
+  return -Math.min(rx - Math.abs(lx - cx), ry - Math.abs(ly - cy), (1 - q) * minR);
+}
+
+function roundedBoxEllipticalSignedDistance(lx, ly, w, h, rx, ry) {
+  const tlX = rx[0] || 0;
+  const trX = rx[1] || 0;
+  const brX = rx[2] || 0;
+  const blX = rx[3] || 0;
+  const tlY = ry[0] || 0;
+  const trY = ry[1] || 0;
+  const brY = ry[2] || 0;
+  const blY = ry[3] || 0;
+  if (tlX > 0 && tlY > 0 && lx < tlX && ly < tlY) {
+    return cornerEllipseSignedDistance(lx, ly, tlX, tlY, tlX, tlY);
+  }
+  if (trX > 0 && trY > 0 && lx > w - trX && ly < trY) {
+    return cornerEllipseSignedDistance(lx, ly, w - trX, trY, trX, trY);
+  }
+  if (brX > 0 && brY > 0 && lx > w - brX && ly > h - brY) {
+    return cornerEllipseSignedDistance(lx, ly, w - brX, h - brY, brX, brY);
+  }
+  if (blX > 0 && blY > 0 && lx < blX && ly > h - blY) {
+    return cornerEllipseSignedDistance(lx, ly, blX, h - blY, blX, blY);
+  }
+  const dx = Math.max(-lx, 0, lx - w);
+  const dy = Math.max(-ly, 0, ly - h);
+  if (dx > 0 || dy > 0) return Math.hypot(dx, dy);
+  return -Math.min(lx, ly, w - lx, h - ly);
+}
+
 // JS reference coverage for a normalized backdrop mask at a page point
 // (absolute layout px, y down). Mirrors BACKDROP_COMPOSITE_FRAGMENT: inside
 // -> 1, outside -> 0, with a smooth 1px anti-aliased band at the boundary.
 // Polygons use the even-odd / nonzero winding rule selected by `fillRule`
 // (ray casting to +x); circles/ellipses use the normalized implicit form;
-// insets use the rounded-box SDF (sharp rect when no round radii).
+// insets use the per-corner elliptical rounded-box SDF (sharp rect when no
+// round radii).
 function maskSignedDistance(mask, x, y) {
   if (mask.type === 'polygon') {
     const points = mask.points;
@@ -579,52 +644,13 @@ function maskSignedDistance(mask, x, y) {
     // Normalized implicit distance scaled to px; exact on the axes.
     return (Math.hypot((x - cx) / rx, (y - cy) / ry) - 1) * Math.min(rx, ry);
   }
-  // inset: rounded-box SDF in page coordinates. Elliptical corners
-  // (`verticalRadii` non-uniform) use the corner-quadrant implicit form
-  // mirrored to GLSL; uniform corners keep the circular rounded-box SDF.
+  // inset: per-corner elliptical rounded-box SDF in page coordinates.
+  // `round.verticalRadii` carries the vertical quad when elliptical; null
+  // means the corners are circular (vertical mirrors horizontal).
   const [rx, ry, w, h] = mask.rect;
   const radii = mask.round ? mask.round.radii : [0, 0, 0, 0];
-  const verticalRadii = mask.round ? mask.round.verticalRadii : null;
-  const localX = x - rx;
-  const localY = y - ry;
-  if (verticalRadii) {
-    // Outside the rect fast path (exact rect SDF, no corner rounding).
-    if (localX < 0 || localY < 0 || localX > w || localY > h) {
-      const dx = Math.max(-localX, 0, localX - w);
-      const dy = Math.max(-localY, 0, localY - h);
-      return Math.hypot(dx, dy);
-    }
-    let crx = radii[0] || 0;
-    let cry = verticalRadii[0] || 0;
-    if (localX > w - crx && localY < cry) { crx = radii[1] || 0; cry = verticalRadii[1] || 0; }
-    else if (localX > w - crx && localY >= h - cry) { crx = radii[2] || 0; cry = verticalRadii[2] || 0; }
-    else if (localX <= crx && localY >= h - cry) { crx = radii[3] || 0; cry = verticalRadii[3] || 0; }
-    if (crx > 0 && cry > 0) {
-      const inCornerX = localX <= crx || localX >= w - crx;
-      const inCornerY = localY <= cry || localY >= h - cry;
-      if (inCornerX && inCornerY) {
-        const cxp = localX <= crx ? crx : w - crx;
-        const cyp = localY <= cry ? cry : h - cry;
-        const q = Math.hypot((localX - cxp) / crx, (localY - cyp) / cry);
-        if (q > 1) return (q - 1) * Math.min(crx, cry);
-        // Inside the cut: negative distance to the corner arc.
-        return -Math.min(crx - Math.abs(localX - cxp), cry - Math.abs(localY - cyp), (1 - q) * Math.min(crx, cry));
-      }
-    }
-    const dx = Math.max(-localX, 0, localX - w);
-    const dy = Math.max(-localY, 0, localY - h);
-    const insideDist = Math.min(localX, localY, w - localX, h - localY);
-    return dx > 0 || dy > 0 ? Math.hypot(dx, dy) : -insideDist;
-  }
-  let r = radii[0] || 0;
-  if (localX > w - r && localY < r) r = radii[1] || 0;
-  else if (localX > w - r && localY >= h - r) r = radii[2] || 0;
-  else if (localX <= r && localY >= h - r) r = radii[3] || 0;
-  const halfX = w / 2;
-  const halfY = h / 2;
-  const qx = Math.abs(localX - halfX) - (halfX - r);
-  const qy = Math.abs(localY - halfY) - (halfY - r);
-  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+  const verticalRadii = mask.round && mask.round.verticalRadii ? mask.round.verticalRadii : radii;
+  return roundedBoxEllipticalSignedDistance(x - rx, y - ry, w, h, radii, verticalRadii);
 }
 
 // `mask` must be CSS-px geometry (layout coords); it is re-normalized at
@@ -639,6 +665,43 @@ export function computeBackdropMaskCoverage(mask, x, y, options = {}) {
   }
   const normalized = normalizeBackdropMask(mask, 1, options);
   const d = maskSignedDistance(normalized, px, py);
+  return clamp01(0.5 - d);
+}
+
+// JS reference coverage for the rounded-rect backdrop mask (maskType 0:
+// `roundedBoxEllipticalSdf` over `u_shapeRect` in BACKDROP_COMPOSITE_FRAGMENT).
+// `rect` is the element's UNCLIPPED rounded-box frame [x, y, w, h] in page px
+// (the pass's scaled bounds); clipping to clipRect/viewport is a separate
+// step (the composite quad + `u_rect` discard), so corner shape never changes
+// when an element is clipped. `radii` is the horizontal corner quad (TL, TR,
+// BR, BL; scalar/array/object forms accepted). `options.verticalRadii` (alias
+// `options.radiiY`) is the vertical quad for elliptical border-radius
+// (`border-radius: rx / ry`, horizontal % resolved against width and vertical
+// % against height upstream). Circular radii keep normalizeRadii's
+// min(w, h)/2 clamp; elliptical quads clamp each axis to half its own box
+// dimension (rx <= w/2, ry <= h/2), matching normalizeBackdropMask's inset
+// round rules. Returns clamp01(0.5 - d), identical to the shader.
+export function computeBackdropRoundedRectCoverage(rect, radii, x, y, options = {}) {
+  const shape = normalizeRect(rect, 'computeBackdropRoundedRectCoverage rect');
+  const [sx, sy, sw, sh] = shape;
+  if (![sx, sy, sw, sh].every(Number.isFinite) || sw < 0 || sh < 0) {
+    throw new RangeError(`computeBackdropRoundedRectCoverage: invalid rect [${shape.join(', ')}]`);
+  }
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) {
+    throw new RangeError('computeBackdropRoundedRectCoverage: x/y must be finite numbers');
+  }
+  const opts = options && typeof options === 'object' ? options : {};
+  const rawVertical = opts.verticalRadii !== undefined ? opts.verticalRadii : opts.radiiY;
+  const elliptical = rawVertical !== undefined && rawVertical !== null;
+  const horizontal = elliptical
+    ? normalizeRadii(radii, sw, sw)
+    : normalizeRadii(radii, sw, sh);
+  const vertical = elliptical
+    ? normalizeRadii(rawVertical, sh, sh)
+    : horizontal;
+  const d = roundedBoxEllipticalSignedDistance(px - sx, py - sy, sw, sh, horizontal, vertical);
   return clamp01(0.5 - d);
 }
 
@@ -806,6 +869,13 @@ export function blurPremultipliedSample(taps, options = {}) {
 
 /**
  * Backdrop pass plan. All rects are page pixels with top-left origin.
+ * `shapeRect` (M1489) is the element's UNCLIPPED rounded-box frame (defaults
+ * to `clampedRect` for region-only callers); `radii` / `verticalRadii` are
+ * the horizontal and vertical corner quads normalized against `shapeRect`
+ * (vertical mirrors horizontal for circular radii). The composite shader
+ * evaluates its rounded-rect SDF over `u_shapeRect` while `clampedRect` stays
+ * the clipRect/viewport-clipped composite region, so clipping never re-rounds
+ * or shrinks corner radii.
  * `uvClamp` / `kClamp` are page-normalized top-left UV of the element border box.
  * `sourceUvRect` is the blur window mapped into page-texture UV with GL orientation (v = 0 at bottom).
  * `windowUvClamp` is the kClamp border box in canonical window UV (0,0 = window bottom-left,
@@ -816,6 +886,8 @@ export function blurPremultipliedSample(taps, options = {}) {
 export function backdropFilterPassPlan({
   rect,
   radius = 0,
+  verticalRadii,
+  shapeRect,
   mask,
   blurPx = 0,
   viewportWidth,
@@ -866,7 +938,30 @@ export function backdropFilterPassPlan({
   const windowRect = [winX0, winY0, winW, winH];
   const empty = clampedRect[2] <= 0 || clampedRect[3] <= 0 || winW <= 0 || winH <= 0;
 
-  const radii = normalizeRadii(radius, clampedRect[2], clampedRect[3]);
+  // M1489 rounded-box SDF frame: `shapeRect` is the element's UNCLIPPED
+  // rounded-box rect in page px (the pass's scaled bounds). Clipping to
+  // clipRect/viewport stays in clampedRect (composite quad + u_rect discard),
+  // so the SDF frame must not shrink to the clipped region: normalizing radii
+  // against a clipped height/width was shrinking pill radii and painting the
+  // blurred backdrop outside the element's real rounded outline. Defaults to
+  // clampedRect for direct callers that only supply a region. Elliptical
+  // radii (`verticalRadii` given) clamp horizontal radii to w/2 and vertical
+  // radii to h/2; circular radii keep normalizeRadii's min(w, h)/2 clamp.
+  let shape = clampedRect;
+  if (shapeRect !== undefined && shapeRect !== null) {
+    const parsedShape = normalizeRect(shapeRect, 'shapeRect');
+    if (!parsedShape.every(Number.isFinite) || parsedShape[2] < 0 || parsedShape[3] < 0) {
+      throw new RangeError(`backdropFilterPassPlan: invalid shapeRect [${parsedShape.join(', ')}]`);
+    }
+    shape = parsedShape;
+  }
+  const hasVerticalRadii = verticalRadii !== undefined && verticalRadii !== null;
+  const radii = hasVerticalRadii
+    ? normalizeRadii(radius, shape[2], shape[2])
+    : normalizeRadii(radius, shape[2], shape[3]);
+  const radiiY = hasVerticalRadii
+    ? normalizeRadii(verticalRadii, shape[3], shape[3])
+    : radii.slice();
   const uvClamp = [
     clampedRect[0] / vw,
     clampedRect[1] / vh,
@@ -957,6 +1052,7 @@ export function backdropFilterPassPlan({
   return {
     rect: [rx, ry, rw, rh],
     clampedRect,
+    shapeRect: shape.slice(),
     windowRect,
     region: windowRect,
     width: winW,
@@ -965,6 +1061,7 @@ export function backdropFilterPassPlan({
     halfHeight: halfH,
     radius: radii[0],
     radii,
+    verticalRadii: radiiY.slice(),
     blurPx: b,
     reach,
     levels: b > 0 && algo === 'kawase' ? levels : 0,
@@ -1148,8 +1245,17 @@ uniform sampler2D u_texture;
 uniform vec4 u_uvRect;
 uniform vec4 u_quadRect;
 uniform vec4 u_rect;
+// M1489: u_rect stays the clipped composite region (element bounds ∩ clipRect
+// ∩ viewport) used by the discard guard below; u_shapeRect is the element's
+// UNCLIPPED rounded-box frame (page px) that the rounded-rect SDF evaluates,
+// so clipRect/viewport clipping cuts straight instead of re-rounding corners
+// at the clip edge or shrinking the corner radii.
+uniform vec4 u_shapeRect;
 uniform vec4 u_window;
 uniform vec4 u_radius;
+// Vertical corner radii (TL, TR, BR, BL) for elliptical border-radius
+// (rx != ry); mirrors u_radius for circular radii.
+uniform vec4 u_radiusY;
 uniform vec4 u_tintColor;
 uniform float u_opacity;
 // M1263 premultiplied-alpha contract: bg is premultiplied RGBA. The blur
@@ -1174,8 +1280,18 @@ uniform vec4 u_maskRadii;     // inset horizontal (x) corner radii; unused other
 uniform vec4 u_maskVerticalRadii; // inset vertical (y) corner radii; zero = mirror u_maskRadii
 uniform int u_maskFillRule;   // polygon: 0 = nonzero, 1 = evenodd
 uniform int u_maskPointCount;
-uniform vec2 u_maskPoints[64];
+// M1476: polygon vertices live in an RGBA32F data texture (1 texel per point:
+// [x, y, 0, 0]) sampled with texelFetch, not a uniform array — the 64-point
+// vec2 array could not grow past mobile/WeChat MAX_FRAGMENT_UNIFORM_VECTORS.
+// u_maskTexWidth is the row width mapping vertex index i to
+// ivec2(i % width, i / width); the domain ceiling is MAX_MASK_POINTS (4096).
+uniform sampler2D u_maskPointsTex;
+uniform int u_maskTexWidth;
 out vec4 outColor;
+
+vec2 maskPointAt(int i) {
+  return texelFetch(u_maskPointsTex, ivec2(i % u_maskTexWidth, i / u_maskTexWidth), 0).xy;
+}
 
 vec4 fetchPremultipliedBg(ivec2 p, ivec2 hi) {
   ivec2 q = ivec2(min(max(p.x, 0), hi.x), min(max(p.y, 0), hi.y));
@@ -1183,17 +1299,43 @@ vec4 fetchPremultipliedBg(ivec2 p, ivec2 hi) {
   return vec4(c.rgb * c.a, c.a);
 }
 
-float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
-  vec2 q = abs(p) - (halfSize - vec2(r));
-  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+// M1489: exact per-corner rounded-box signed distance in box-local
+// coordinates (y down) with elliptical corner radii: rx = horizontal quad,
+// ry = vertical quad (TL, TR, BR, BL). A fragment in a corner's quadrant
+// takes that corner ellipse's implicit distance (center (rx, ry) from the
+// corner); every other fragment takes the straight-side distance (inside) or
+// the box-rectangle distance (outside). Radii are normalized to <= half the
+// box dimension per axis upstream, so adjacent corner quadrants never overlap
+// and this decomposition is exact for unequal per-corner and elliptical
+// ('border-radius: rx / ry') radii alike. The old single-radius
+// cornerRadiusFor heuristic dropped any corner whose radius exceeded
+// radii.x (e.g. a bottom-rounded [0, 0, r, r] bar painted square corners,
+// bleeding the blurred backdrop outside the rounded outline).
+float ellipseCornerSignedDistance(vec2 localPos, vec2 center, vec2 radii) {
+  vec2 q = (localPos - center) / radii;
+  float ql = length(q);
+  float minR = min(radii.x, radii.y);
+  if (ql > 1.0) return (ql - 1.0) * minR;
+  return -min(min(radii.x - abs(localPos.x - center.x), radii.y - abs(localPos.y - center.y)),
+              (1.0 - ql) * minR);
 }
 
-float cornerRadiusFor(vec2 localPos, vec2 size, vec4 radii) {
-  float r = radii.x;
-  if (localPos.x > size.x - r && localPos.y < r) r = radii.y;
-  else if (localPos.x > size.x - r && localPos.y >= size.y - r) r = radii.z;
-  else if (localPos.x <= r && localPos.y >= size.y - r) r = radii.w;
-  return r;
+float roundedBoxEllipticalSdf(vec2 localPos, vec2 size, vec4 rx, vec4 ry) {
+  if (rx.x > 0.0 && ry.x > 0.0 && localPos.x < rx.x && localPos.y < ry.x) {
+    return ellipseCornerSignedDistance(localPos, vec2(rx.x, ry.x), vec2(rx.x, ry.x));
+  }
+  if (rx.y > 0.0 && ry.y > 0.0 && localPos.x > size.x - rx.y && localPos.y < ry.y) {
+    return ellipseCornerSignedDistance(localPos, vec2(size.x - rx.y, ry.y), vec2(rx.y, ry.y));
+  }
+  if (rx.z > 0.0 && ry.z > 0.0 && localPos.x > size.x - rx.z && localPos.y > size.y - ry.z) {
+    return ellipseCornerSignedDistance(localPos, vec2(size.x - rx.z, size.y - ry.z), vec2(rx.z, ry.z));
+  }
+  if (rx.w > 0.0 && ry.w > 0.0 && localPos.x < rx.w && localPos.y > size.y - ry.w) {
+    return ellipseCornerSignedDistance(localPos, vec2(rx.w, size.y - ry.w), vec2(rx.w, ry.w));
+  }
+  vec2 dOut = max(max(-localPos, localPos - size), vec2(0.0));
+  if (dOut.x > 0.0 || dOut.y > 0.0) return length(dOut);
+  return -min(min(localPos.x, localPos.y), min(size.x - localPos.x, size.y - localPos.y));
 }
 
 float segmentDistance(vec2 p, vec2 a, vec2 b) {
@@ -1212,10 +1354,10 @@ float maskSignedDistance(vec2 p) {
     bool inside = false;
     int winding = 0;
     float minDist = 1e9;
-    vec2 prev = u_maskPoints[u_maskPointCount - 1];
-    for (int i = 0; i < 64; i++) {
+    vec2 prev = maskPointAt(u_maskPointCount - 1);
+    for (int i = 0; i < ${MAX_MASK_POINTS}; i++) {
       if (i >= u_maskPointCount) break;
-      vec2 cur = u_maskPoints[i];
+      vec2 cur = maskPointAt(i);
       minDist = min(minDist, segmentDistance(p, prev, cur));
       if (u_maskFillRule == 1) {
         if ((prev.y > p.y) != (cur.y > p.y)
@@ -1236,39 +1378,9 @@ float maskSignedDistance(vec2 p) {
     return contains ? -minDist : minDist;
   }
   if (u_maskType == 2) {
-    vec2 localPos = p - u_maskData.xy;
-    vec2 size = u_maskData.zw;
-    bool elliptical = u_maskVerticalRadii.x != u_maskRadii.x
-      || u_maskVerticalRadii.y != u_maskRadii.y
-      || u_maskVerticalRadii.z != u_maskRadii.z
-      || u_maskVerticalRadii.w != u_maskRadii.w;
-    if (!elliptical) {
-      float r = cornerRadiusFor(localPos, size, u_maskRadii);
-      return roundedBoxSdf(localPos - size * 0.5, size * 0.5, r);
-    }
-    if (localPos.x < 0.0 || localPos.y < 0.0 || localPos.x > size.x || localPos.y > size.y) {
-      vec2 dOut = max(max(-localPos, localPos - size), vec2(0.0));
-      return length(dOut);
-    }
-    vec2 cr = vec2(u_maskRadii.x, u_maskVerticalRadii.x);
-    if (localPos.x > size.x - cr.x && localPos.y < cr.y) cr = vec2(u_maskRadii.y, u_maskVerticalRadii.y);
-    else if (localPos.x > size.x - cr.x && localPos.y >= size.y - cr.y) cr = vec2(u_maskRadii.z, u_maskVerticalRadii.z);
-    else if (localPos.x <= cr.x && localPos.y >= size.y - cr.y) cr = vec2(u_maskRadii.w, u_maskVerticalRadii.w);
-    if (cr.x > 0.0 && cr.y > 0.0) {
-      bool inCornerX = localPos.x <= cr.x || localPos.x >= size.x - cr.x;
-      bool inCornerY = localPos.y <= cr.y || localPos.y >= size.y - cr.y;
-      if (inCornerX && inCornerY) {
-        vec2 cp = vec2(localPos.x <= cr.x ? cr.x : size.x - cr.x,
-                       localPos.y <= cr.y ? cr.y : size.y - cr.y);
-        float q = length((localPos - cp) / cr);
-        if (q > 1.0) return (q - 1.0) * min(cr.x, cr.y);
-        return -min(min(cr.x - abs(localPos.x - cp.x), cr.y - abs(localPos.y - cp.y)),
-                    (1.0 - q) * min(cr.x, cr.y));
-      }
-    }
-    vec2 dOut = max(max(-localPos, localPos - size), vec2(0.0));
-    float insideDist = min(min(localPos.x, localPos.y), min(size.x - localPos.x, size.y - localPos.y));
-    return (dOut.x > 0.0 || dOut.y > 0.0) ? length(dOut) : -insideDist;
+    // Inset clip shape: per-corner elliptical rounded box; the vertical quad
+    // mirrors the horizontal quad for circular corners (see runBackdropPass).
+    return roundedBoxEllipticalSdf(p - u_maskData.xy, u_maskData.zw, u_maskRadii, u_maskVerticalRadii);
   }
   if (u_maskType == 3) {
     if (u_maskData.z <= 0.0) return 1e9;
@@ -1280,9 +1392,11 @@ float maskSignedDistance(vec2 p) {
     vec2 q = (p - u_maskData.xy) / radii;
     return (length(q) - 1.0) * min(radii.x, radii.y);
   }
-  vec2 localPos = p - u_rect.xy;
-  float r = cornerRadiusFor(localPos, u_rect.zw, u_radius);
-  return roundedBoxSdf(localPos - u_rect.zw * 0.5, u_rect.zw * 0.5, r);
+  // maskType 0 (rounded-rect): evaluated over the element's unclipped
+  // rounded-box frame (u_shapeRect = scaled bounds); clipRect/viewport
+  // clipping is the u_rect discard + composite quad, so clipped elements keep
+  // their true corner radii and never round at the clip boundary.
+  return roundedBoxEllipticalSdf(p - u_shapeRect.xy, u_shapeRect.zw, u_radius, u_radiusY);
 }
 
 void main() {
@@ -1589,6 +1703,214 @@ function getInternalPool(gl, needWidth, needHeight) {
   return pool;
 }
 
+// M1476: per-GL RGBA32F mask-point data texture (1 texel per vertex: [x, y,
+// 0, 0]). The backing allocation grows with power-of-two hysteresis up to
+// MAX_MASK_POINTS (clamped per dimension to MAX_TEXTURE_SIZE, with height > 1
+// so 4096 points still fit on a 2048-max texture), reuses the same texture
+// while pointCount fits, and only runs texSubImage2D (or the 9-arg texImage2D
+// fallback on partial wrappers) when the point data actually changes — static
+// polygons cost no per-frame texture upload. Lifecycle matches PROGRAM_CACHE /
+// INTERNAL_POOLS (WeakMap per GL context; the texture is never attached to an
+// FBO and is replaced with deleteTexture on capacity growth).
+const MASK_POINT_TEXTURES = new WeakMap();
+const MASK_UNPACK_PIN = Object.freeze([
+  ['UNPACK_FLIP_Y_WEBGL', 0x9240, false],
+  ['UNPACK_PREMULTIPLY_ALPHA_WEBGL', 0x9241, false],
+  ['UNPACK_ROW_LENGTH', 0x0cf2, 0],
+  ['UNPACK_SKIP_ROWS', 0x0cf6, 0],
+  ['UNPACK_SKIP_PIXELS', 0x0cf4, 0],
+  ['UNPACK_ALIGNMENT', 0x0cf5, 4],
+]);
+
+// Pin the tight unpack tuple for the mask-point upload and restore the
+// caller's values afterwards (M1415/M1312 discipline): a shared WebGL2 context
+// (Three.js leaves UNPACK_FLIP_Y_WEBGL=true) must never flip or skew the
+// vertex table. Best-effort: missing pixelStorei/getParameter or rejected
+// params are skipped, never thrown.
+function pinMaskUnpackState(gl) {
+  const saved = [];
+  if (!gl || typeof gl.pixelStorei !== 'function') return saved;
+  const canQuery = typeof gl.getParameter === 'function';
+  for (let i = 0; i < MASK_UNPACK_PIN.length; i += 1) {
+    const [name, fallbackEnum, pinned] = MASK_UNPACK_PIN[i];
+    let pname = fallbackEnum;
+    try {
+      const raw = gl[name];
+      if (typeof raw === 'number' && Number.isFinite(raw)) pname = raw;
+    } catch { /* hostile getter: keep numeric fallback */ }
+    if (canQuery) {
+      try {
+        const prev = gl.getParameter(pname);
+        if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
+          saved.push([pname, prev]);
+        }
+      } catch { /* unreadable flag: skip restore, still pin */ }
+    }
+    try {
+      gl.pixelStorei(pname, pinned);
+    } catch { /* minimal mock: best-effort pin */ }
+  }
+  return saved;
+}
+
+function restoreMaskUnpackState(gl, saved) {
+  if (!gl || typeof gl.pixelStorei !== 'function' || !Array.isArray(saved)) return;
+  for (let i = 0; i < saved.length; i += 1) {
+    try {
+      gl.pixelStorei(saved[i][0], saved[i][1]);
+    } catch { /* best-effort restore */ }
+  }
+}
+
+function borrowMaskTextureUnit(gl) {
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  const targetUnit = texture0 + MASK_POINT_TEXTURE_UNIT;
+  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
+  const prevActive = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
+  let switched = false;
+  if (prevActive !== targetUnit) {
+    callIf(gl, 'activeTexture', targetUnit);
+    switched = true;
+  }
+  const bindingRaw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  const prevBinding = bindingRaw === undefined ? null : bindingRaw;
+  return { targetUnit, prevActive, switched, prevBinding };
+}
+
+function releaseMaskTextureUnit(gl, borrowed, deletedTexture) {
+  const textureTarget = enumOf(gl, 'TEXTURE_2D');
+  const restore = borrowed.prevBinding === deletedTexture ? null : borrowed.prevBinding;
+  callIf(gl, 'bindTexture', textureTarget, restore === undefined ? null : restore);
+  if (borrowed.switched) callIf(gl, 'activeTexture', borrowed.prevActive);
+}
+
+function nextMaskPointCapacity(pointCount) {
+  let capacity = 64;
+  while (capacity < pointCount && capacity < MAX_MASK_POINTS) capacity *= 2;
+  return Math.min(capacity, MAX_MASK_POINTS);
+}
+
+function ensureMaskPointsTexture(gl, points) {
+  const pointCount = points.length;
+  if (pointCount < 3) return null;
+  if (pointCount > MAX_MASK_POINTS) {
+    throw new RangeError(`ensureMaskPointsTexture: polygon has ${pointCount} points, exceeding the ${MAX_MASK_POINTS} point domain ceiling`);
+  }
+  const canStore = typeof gl.createTexture === 'function' && typeof gl.bindTexture === 'function'
+    && (typeof gl.texStorage2D === 'function' || typeof gl.texImage2D === 'function');
+  if (!canStore) {
+    throw new Error('runBackdropPass: polygon mask requires WebGL2 data-texture support (createTexture/bindTexture/texStorage2D or texImage2D)');
+  }
+  let state = MASK_POINT_TEXTURES.get(gl);
+  if (!state) {
+    state = {
+      texture: null,
+      capacity: 0,
+      width: 0,
+      height: 0,
+      maxSize: 0,
+      uploadedTexture: null,
+      uploadedPoints: null,
+      staging: null,
+    };
+    MASK_POINT_TEXTURES.set(gl, state);
+  }
+  if (!state.maxSize) {
+    const rawMax = safeGetParameter(gl, enumOf(gl, 'MAX_TEXTURE_SIZE'));
+    const maxNum = typeof rawMax === 'number' ? rawMax : Number(rawMax);
+    state.maxSize = Number.isFinite(maxNum) && maxNum >= 2 ? Math.floor(maxNum) : 4096;
+  }
+  const capacity = nextMaskPointCapacity(pointCount);
+  const allocW = Math.min(capacity, state.maxSize);
+  const allocH = Math.ceil(capacity / allocW);
+  const needNewTexture = !state.texture || state.capacity !== capacity
+    || state.width !== allocW || state.height !== allocH;
+  let needUpload = needNewTexture || state.uploadedTexture !== state.texture
+    || !state.uploadedPoints || state.uploadedPoints.length !== pointCount * 2;
+  if (!needUpload) {
+    for (let i = 0; i < pointCount; i += 1) {
+      if (state.uploadedPoints[i * 2] !== Math.fround(points[i][0])
+        || state.uploadedPoints[i * 2 + 1] !== Math.fround(points[i][1])) {
+        needUpload = true;
+        break;
+      }
+    }
+  }
+  if (!needNewTexture && !needUpload) {
+    return { texture: state.texture, width: state.width, height: state.height, pointCount, uploaded: false };
+  }
+  const textureTarget = enumOf(gl, 'TEXTURE_2D');
+  const borrowed = borrowMaskTextureUnit(gl);
+  let deletedTexture = null;
+  let unpackSaved = [];
+  try {
+    unpackSaved = pinMaskUnpackState(gl);
+    if (needNewTexture) {
+      const previous = state.texture;
+      if (previous && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(previous);
+        deletedTexture = previous;
+      }
+      // Drop the old handle/upload signature before allocating the
+      // replacement so a throwing createTexture/texStorage2D leaves a
+      // retryable state (never a stale handle or signature).
+      state.texture = null;
+      state.capacity = 0;
+      state.width = 0;
+      state.height = 0;
+      state.uploadedTexture = null;
+      state.uploadedPoints = null;
+      state.staging = null;
+      const created = gl.createTexture();
+      state.texture = created;
+      gl.bindTexture(textureTarget, created);
+      if (typeof gl.texStorage2D === 'function') {
+        gl.texStorage2D(textureTarget, 1, enumOf(gl, 'RGBA32F'), allocW, allocH);
+      }
+      callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_MIN_FILTER'), enumOf(gl, 'NEAREST'));
+      callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_MAG_FILTER'), enumOf(gl, 'NEAREST'));
+      callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_S'), enumOf(gl, 'CLAMP_TO_EDGE'));
+      callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_T'), enumOf(gl, 'CLAMP_TO_EDGE'));
+      state.capacity = capacity;
+      state.width = allocW;
+      state.height = allocH;
+    } else if (borrowed.prevBinding !== state.texture) {
+      gl.bindTexture(textureTarget, state.texture);
+    }
+    if (needUpload) {
+      const floatCount = state.width * state.height * 4;
+      if (!state.staging || state.staging.length !== floatCount) {
+        state.staging = new Float32Array(floatCount);
+      } else {
+        state.staging.fill(0);
+      }
+      const staging = state.staging;
+      for (let i = 0; i < pointCount; i += 1) {
+        staging[i * 4] = points[i][0];
+        staging[i * 4 + 1] = points[i][1];
+      }
+      // Tightly packed rows; texel i = [x, y, 0, 0] at linear index i (row
+      // ivec2(i % width, i / width)), matching maskPointAt() in the shader.
+      if (typeof gl.texSubImage2D === 'function') {
+        gl.texSubImage2D(textureTarget, 0, 0, 0, state.width, state.height, enumOf(gl, 'RGBA'), enumOf(gl, 'FLOAT'), staging);
+      } else if (typeof gl.texImage2D === 'function') {
+        gl.texImage2D(textureTarget, 0, enumOf(gl, 'RGBA32F'), state.width, state.height, 0, enumOf(gl, 'RGBA'), enumOf(gl, 'FLOAT'), staging);
+      }
+      const uploaded = new Float32Array(pointCount * 2);
+      for (let i = 0; i < pointCount; i += 1) {
+        uploaded[i * 2] = points[i][0];
+        uploaded[i * 2 + 1] = points[i][1];
+      }
+      state.uploadedPoints = uploaded;
+      state.uploadedTexture = state.texture;
+    }
+    return { texture: state.texture, width: state.width, height: state.height, pointCount, uploaded: true };
+  } finally {
+    releaseMaskTextureUnit(gl, borrowed, deletedTexture);
+    restoreMaskUnpackState(gl, unpackSaved);
+  }
+}
+
 function compileShader(gl, type, source) {
   const shader = gl.createShader(type);
   gl.shaderSource(shader, source);
@@ -1641,7 +1963,10 @@ function createProgram(gl, fragmentSource, vertexSource = FULLSCREEN_VERTEX) {
 // callers that draw the copy program without uploading u_premultiply (the
 // filter-exec element-filter path, whose working texture is already
 // premultiplied) draw the verbatim straight branch they expect, and the
-// composite program starts in its consume-as-is state. These are
+// composite program starts in its consume-as-is state (M1476: the composite
+// polygon sampler `u_maskPointsTex` is also seeded to its dedicated
+// MASK_POINT_TEXTURE_UNIT so it can never alias the unit-0 background
+// texture). These are
 // best-effort here (uniformLoc + uniform1i only); runBackdropPass re-uploads
 // fail-closed whatever branch it needs before drawing, so a wrapper that
 // drops these creation-time uploads is caught there whenever a proof
@@ -1663,6 +1988,9 @@ function seedPremultiplyDefaults(gl, programs) {
   };
   seed('copy', 'u_premultiply', 1);
   seed('composite', 'u_premultiplyBg', 1);
+  // M1476: the polygon mask sampler always targets the dedicated mask-point
+  // texture unit (never unit 0, which holds the composite background texture).
+  seed('composite', 'u_maskPointsTex', MASK_POINT_TEXTURE_UNIT);
 }
 
 export function createCompositePrograms(gl) {
@@ -1801,12 +2129,6 @@ function setUniform1iRequired(gl, programs, key, name, v) {
   }
 }
 
-function setUniform2fv(gl, programs, key, name, v) {
-  if (!programs || typeof gl.uniform2fv !== 'function') return;
-  const loc = uniformLoc(gl, programs, key, name);
-  if (loc !== null && loc !== undefined) gl.uniform2fv(loc, v);
-}
-
 function setUniform1fv(gl, programs, key, name, v) {
   if (!programs || typeof gl.uniform1fv !== 'function') return;
   const loc = uniformLoc(gl, programs, key, name);
@@ -1938,6 +2260,9 @@ function drawQuad(gl, state, count = 4) {
  * Runs the backdrop snapshot -> blur chain -> rounded composite for a page-space region.
  *
  * Coordinate contract:
+ * - `shapeRect` (optional, M1489) is the element's UNCLIPPED rounded-box frame in page px and
+ *   `verticalRadii` the vertical corner quad for elliptical radii; both default to the clamped
+ *   rect / horizontal radii so region-only callers keep the legacy rounded-rect path.
  * - `region`, `rect`, `windowRect`, `radii` are page pixels (top-left origin) in the viewport
  *   frame, which may be a negative-offset layer viewport (docs/03 6.2): page (x, y) maps to
  *   framebuffer window coordinates x = viewport.x + x, y = viewport.y + viewport.height - y.
@@ -2023,6 +2348,8 @@ export function runBackdropPass(options = {}) {
   const plan = backdropFilterPassPlan({
     rect: region,
     radius,
+    verticalRadii: options.verticalRadii !== undefined ? options.verticalRadii : options.radiiY,
+    shapeRect: options.shapeRect,
     mask: options.mask,
     blurPx,
     viewportWidth,
@@ -2404,8 +2731,10 @@ export function runBackdropPass(options = {}) {
     setUniform4f(gl, programs, 'composite', 'u_uvRect', working.uvRect);
     setUniform4f(gl, programs, 'composite', 'u_quadRect', compQuadRect);
     setUniform4f(gl, programs, 'composite', 'u_rect', plan.clampedRect);
+    setUniform4f(gl, programs, 'composite', 'u_shapeRect', plan.shapeRect);
     setUniform4f(gl, programs, 'composite', 'u_window', plan.windowRect);
     setUniform4f(gl, programs, 'composite', 'u_radius', plan.radii);
+    setUniform4f(gl, programs, 'composite', 'u_radiusY', plan.verticalRadii);
     setUniform4f(gl, programs, 'composite', 'u_tintColor', result.tintColor);
     setUniform1f(gl, programs, 'composite', 'u_opacity', opacity);
     // M1263: blurred chain output is premultiplied (consume-as-is upload);
@@ -2420,9 +2749,13 @@ export function runBackdropPass(options = {}) {
     }
     result.bgPremultipliedByComposite = !chainPremultiplied;
     result.premultipliedAlpha = true;
-    // M769 clip-mask uniforms (rounded-rect default: type 0 + zeroed data keeps
-    // the pre-existing composite behavior byte-identical). Polygon points are
-    // uploaded as a flat Float32Array of [x0, y0, x1, y1, ...] page coords.
+    // M769/M1476 clip-mask uniforms (rounded-rect default: type 0 + zeroed data
+    // keeps the pre-existing composite behavior byte-identical). Polygon
+    // points live in the RGBA32F mask-point data texture (1 texel per vertex,
+    // [x, y, 0, 0]) sampled with texelFetch; the old 64-vec2 uniform array
+    // (and its 64-point cap) is gone. Non-polygon masks keep maskPointCount 0
+    // so the polygon branch never runs.
+    let maskUpload = null;
     {
       const mask = plan.mask || null;
       const maskType = plan.maskType === 'polygon' ? 1
@@ -2434,15 +2767,12 @@ export function runBackdropPass(options = {}) {
       let maskVerticalRadii = [0, 0, 0, 0];
       let maskFillRule = 0;
       let maskPointCount = 0;
+      let maskTexWidth = 1;
       if (maskType === 1 && mask) {
         maskFillRule = mask.fillRule === 'evenodd' ? 1 : 0;
         maskPointCount = mask.points.length;
-        const flat = new Float32Array(maskPointCount * 2);
-        for (let i = 0; i < maskPointCount; i += 1) {
-          flat[i * 2] = mask.points[i][0];
-          flat[i * 2 + 1] = mask.points[i][1];
-        }
-        setUniform2fv(gl, programs, 'composite', 'u_maskPoints', flat);
+        maskUpload = ensureMaskPointsTexture(gl, mask.points);
+        if (maskUpload) maskTexWidth = maskUpload.width;
       } else if (maskType === 2 && mask) {
         maskData = mask.rect.slice();
         maskRadii = mask.round ? mask.round.radii.slice() : [0, 0, 0, 0];
@@ -2464,10 +2794,29 @@ export function runBackdropPass(options = {}) {
       setUniform4f(gl, programs, 'composite', 'u_maskVerticalRadii', maskVerticalRadii);
       setUniform1i(gl, programs, 'composite', 'u_maskFillRule', maskFillRule);
       setUniform1i(gl, programs, 'composite', 'u_maskPointCount', maskPointCount);
+      setUniform1i(gl, programs, 'composite', 'u_maskPointsTex', MASK_POINT_TEXTURE_UNIT);
+      setUniform1i(gl, programs, 'composite', 'u_maskTexWidth', maskTexWidth);
       result.mask = mask;
       result.maskType = plan.maskType;
     }
-    drawQuad(gl, state);
+    // Bind the mask-point texture (or null for non-polygon masks, so the
+    // always-active u_maskPointsTex sampler can never alias a host texture /
+    // draw-target attachment) on the dedicated unit for the draw, then restore
+    // the prior binding and active unit exactly.
+    {
+      const maskUnit = texture0 + MASK_POINT_TEXTURE_UNIT;
+      callIf(gl, 'activeTexture', maskUnit);
+      const prevMaskRaw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+      const prevMaskBinding = prevMaskRaw === undefined ? null : prevMaskRaw;
+      callIf(gl, 'bindTexture', textureTarget, maskUpload ? maskUpload.texture : null);
+      try {
+        drawQuad(gl, state);
+      } finally {
+        callIf(gl, 'activeTexture', maskUnit);
+        callIf(gl, 'bindTexture', textureTarget, prevMaskBinding);
+        callIf(gl, 'activeTexture', texture0);
+      }
+    }
     result.passCount += 1;
     result.passes.push({
       kind: 'composite',

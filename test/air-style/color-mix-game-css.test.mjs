@@ -131,12 +131,28 @@ test('M1254 degenerate sums and negative percentages fail safe to null; >100% si
   assert.equal(parseColor('color-mix(in srgb, red 0%, blue 0%)'), null);
 });
 
-test('M1254 interpolation space gate: srgb/srgb-linear supported, others null (fail-safe fallback)', () => {
+test('M1254/M1502 interpolation space gate: srgb/srgb-linear + lab/oklab/lch/oklch/hsl/hwb supported, xyz/display-p3 null', () => {
   closeColor(parseColor('color-mix(in srgb, red, blue)'), { r: 0.5, g: 0, b: 0.5, a: 1 });
   assert.ok(parseColor('color-mix(in srgb-linear, red, blue)'), 'srgb-linear supported');
-  for (const space of ['hsl', 'oklab', 'oklch', 'lab', 'lch', 'hwb', 'xyz', 'display-p3']) {
+  for (const space of ['xyz', 'display-p3']) {
     assert.equal(parseColor(`color-mix(in ${space}, red, blue)`), null, `${space} unsupported -> null`);
   }
+  // M1502: rectangular (lab/oklab) and polar (lch/oklch/hsl/hwb) spaces now
+  // parse; every channel is finite in [0,1] and opaque operands keep alpha 1.
+  for (const space of ['hsl', 'oklab', 'oklch', 'lab', 'lch', 'hwb']) {
+    const mixed = parseColor(`color-mix(in ${space}, red, blue)`);
+    assert.ok(mixed, `${space} supported -> parses`);
+    for (const k of ['r', 'g', 'b', 'a']) {
+      assert.ok(Number.isFinite(mixed[k]) && mixed[k] >= 0 && mixed[k] <= 1, `${space}.${k} finite in [0,1]: ${mixed[k]}`);
+    }
+    assert.equal(mixed.a, 1, `${space} opaque operands keep alpha 1`);
+  }
+  // Channel mixing spot checks: hsl red+blue is magenta; oklab midpoint is
+  // the CSS Color 4 Oklab red/blue midpoint, not the srgb purple 0.5.
+  closeColor(parseColor('color-mix(in hsl, red, blue)'), { r: 1, g: 0, b: 1, a: 1 }, 1e-9);
+  const oklabMid = parseColor('color-mix(in oklab, red, blue)');
+  closeColor(oklabMid, { r: 0.5504410676, g: 0.3256206764, b: 0.6365006972, a: 1 }, 1e-5);
+  assert.ok(Math.abs(oklabMid.r - 0.5) > 0.04, `oklab midpoint r=${oklabMid.r} differs from srgb purple 0.5`);
   // missing `in` keyword entirely
   assert.equal(parseColor('color-mix(red, blue)'), null);
   // legacy spellings kept (M739 contract)

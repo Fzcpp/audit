@@ -37,7 +37,7 @@
  *     SwiftShader wall render speed; records `framesRun`/`simNowMs`/
  *     `untilMet` plus the r2 degradation evidence `scrubbed` (live boots
  *     cannot scrub the clock — `simNowMs` is then a wall reading),
- *     `drainedFrames`, `loopPaused`/`loopRestarted`/`driverResynced`;
+ *     `drainedFrames`, `loopPaused`/`loopRestarted`/`loopWasStarted`/`driverResynced`;
  *     pauses the boot host loop during the pump with batched macrotask
  *     yields so host ticks cannot interleave extra frames; the M938
  *     frozen-driver lattice resync needs a browser-boot hook and is a
@@ -45,19 +45,60 @@
  *     before navigation + before game scripts). Step failures never throw the run: they
  *     are recorded per-step and surfaced as `report.steps` / `report.checkpoints` /
  *     `report.stepsPass` fields (`stepsPass` is `null` when no steps ran).
- *     M1412 strict hard gate: `report.pass` is true IFF every hard gate holds — the
+ *     M1485 frozen-clock steps parity: when the runner page reported a frozen
+ *     clock and steps ran, executeRunnerSteps pauses the boot host loop, pumps
+ *     each `wait` / click `settleMs > 0` / screenshot effective settle by its
+ *     exact virtual ms through the page hook `window.__airSamplePumpFrozen`
+ *     (16ms chunks + shortened final remainder, microtask flush per step,
+ *     `GAME_AGE_PUMP_BATCH`-frame batched macrotask yields) instead of
+ *     wall-sleeping, then pumps the exact remaining delta to
+ *     `postStepsVirtualTarget` (`seed + stepPumps + advanceMs`) and runs one
+ *     presenting `boot.render` at the reached instant before the screenshot;
+ *     captureSampleInChrome resumes the host loop in finally after the late
+ *     poll. `--advance-ms <ms>` (with `--frozen-clock` + steps) computes the
+ *     original-parity timeline via `planFrozenStepsTimeline`: boot readiness
+ *     pumps only to the pre-steps target (seed for step-bearing cells,
+ *     seed+advanceMs for zero-step cells), and `report.frozenTimeline`
+ *     records `{ loopPaused, startVirtualMs, afterStepsVirtualMs,
+ *     postStepsPumpedMs, finalVirtualMs, overshootMs, withinOneFrame }`.
+ *     `advance` steps inside the sequence keep their own explicit pump and
+ *     are accounted for by reading the page's current virtual instant before
+ *     the post-steps pump (no double-add); `STEP_ADVANCE_EXPRESSION` only
+ *     restarts a host loop it actually stopped (`loopWasStarted`) and
+ *     `executeRunnerSteps` defensively re-pauses after an advance step while
+ *     frozen steps are active, so the boot loop stays stopped (`boot.started
+ *     === false`, driver pending host rAF registrations === 0) through the
+ *     final screenshot. Frozen step-bearing timeline runs default
+ *     `minFrames` to 1 when the caller leaves it unset
+ *     (`resolveEffectiveMinFrames`; runner URL `min-frames=1`), so only the
+ *     seed frame renders before the steps and the first scripted click runs
+ *     at the exact seed virtual instant (explicit caller `minFrames` is
+ *     honored; zero-step cells keep the legacy default). BuildRunnerUrl also
+ *     emits `pause-frozen-on-ready=1` for frozen step-bearing timeline runs
+ *     only; browser-boot reads it (options or `?pause-frozen-on-ready=`
+ *     fallback), stops the frozen boot loop at readiness BEFORE
+ *     `sample.ready = true`, and captureSampleInChrome's finally resumes the
+ *     loop after the screenshot, so host rAF ticks during the ready poll +
+ *     DOM probe window cannot drift the click/startVirtualMs past the seed.
+ *     Legacy `--min-game-age-ms` keeps its documented boot-readiness meaning
+ *     (pre-steps gate only).
+ *     M1412/M1512 strict hard gate: `report.pass` is true IFF every hard gate holds — the
  *     existing readiness/script/diagnostics/runtime/zeroDom/console gates are
  *     reason/failure-free, `report.screenshot.present === true` with non-empty bytes
- *     and `screenshot.errors` empty/absent (a canvas-toDataURL rescue after CDP
- *     errors never passes), `screenshot.settleStable !== false` (a failed stage settle
- *     records an error; `null` is tolerated only when no error was recorded, e.g. a
- *     non-stage canvas page whose settle never ran), any requested scripted steps
- *     pass (`stepsPass === true`, `steps.timedOut !== true`, no failed/asserting
+ *     and `screenshot.errors` empty/absent, the capture did not come from the
+ *     canvas-toDataURL fallback rescue (`screenshot.fallback !== true`, the same path
+ *     also recorded as `via === 'canvas-toDataURL'`; `present: true` stays byte-length
+ *     honest while the fallback is flagged as a failing gate),
+ *     `screenshot.settleStable !== false` (a failed stage settle records an error;
+ *     `null` is tolerated only when no error was recorded, e.g. a non-stage canvas
+ *     page whose settle never ran), any requested scripted steps pass
+ *     (`report.stepsPass === true`,
+ *     `report.stepsTimedOut !== true`, `steps.timedOut !== true`, no failed/asserting
  *     step, checkpoint metrics present), and — when golden pixel flags are
  *     supplied — the pixel gate passes (`report.pixel.pass === true`). Eval steps
  *     whose result is an object with `ok: false` are recorded as failed assertion
- *     steps; screenshot checkpoint steps require `metrics.present === true` and no
- *     capture errors.
+ *     steps; screenshot checkpoint steps require `metrics.present === true`, no
+ *     capture errors and no canvas-toDataURL fallback.
  * Optional golden pixel gate (M1412): repeatable `--checkpoint-golden
  * <checkpointName>=<pngPath>` and optional `--golden <png>` compare each named
  * checkpoint PNG (from `report.checkpoints[].path` or
@@ -104,7 +145,9 @@
  *     [--timeout-ms <ms>] [--cdp-timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
  *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off] [--hold-clock|--no-hold-clock]
  *     [--audio|--no-audio] [--standalone|--embedded] [--frozen-clock <ms>|--freeze-clock|--no-frozen-clock]
- *     [--min-game-age-ms <ms>] [--settle-ms <ms>]
+ *     [--min-game-age-ms <ms>] [--pre-steps-min-game-age-ms <ms>]
+ *     [--advance-ms <ms>] [--virtual-step-ms <ms>] [--post-steps-virtual-target <ms>]
+ *     [--settle-ms <ms>]
  *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
  *     [--steps-file <steps.json>|--steps-json <json>] [--steps-timeout-ms <ms>]
  *     [--step-screenshot-settle-ms <ms>]
@@ -132,6 +175,13 @@ import {
   STEP_ADVANCE_EXPRESSION,
   STEP_ADVANCE_MAX_FRAMES_CAP,
   STEP_ADVANCE_YIELD_BATCH,
+  planFrozenStepsTimeline,
+  frozenStepPumpMs,
+  frozenVirtualPumpDeltas,
+  STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS,
+  STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS,
+  STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS,
+  STEP_TIMELINE_MAX_VIRTUAL_MS,
 } from './step-clock.mjs';
 import {
   resolveChromePath,
@@ -366,6 +416,18 @@ export {
   STEP_ADVANCE_MAX_FRAMES_CAP,
   STEP_ADVANCE_MAX_MS_CAP,
   STEP_ADVANCE_YIELD_BATCH,
+} from './step-clock.mjs';
+// M1485: frozen-clock steps timeline planner + exact pump helpers (pure
+// step-clock.mjs; re-exported here so callers/tests can import the planner
+// from run-sample.mjs or browser-boot.mjs).
+export {
+  planFrozenStepsTimeline,
+  frozenStepPumpMs,
+  frozenVirtualPumpDeltas,
+  STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS,
+  STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS,
+  STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS,
+  STEP_TIMELINE_MAX_VIRTUAL_MS,
 } from './step-clock.mjs';
 
 function safeStepField(obj, key) {
@@ -1047,8 +1109,9 @@ export function shapeStepResult(entry = {}) {
   // M998 r2 additive: degradation/process evidence from the pump. `scrubbed`
   // distinguishes a virtual-clock scrub from a live (non-virtual) boot where
   // `simNowMs` is a wall-clock reading and can disagree with the last drain
-  // timestamp; `loopPaused`/`loopRestarted`/`driverResynced` show whether
-  // the host loop was paused around the pump and whether the frozen-driver
+  // timestamp; `loopPaused`/`loopRestarted`/`loopWasStarted`/`driverResynced`
+  // show whether the host loop was paused around the pump (and only restarted
+  // when it was actually running beforehand), whether the frozen-driver
   // resync hook (browser-boot follow-up, see step-clock.mjs) was present.
   if (typeof e.scrubbed === 'boolean') out.scrubbed = e.scrubbed;
   if (typeof e.drainedFrames === 'number' && Number.isFinite(e.drainedFrames) && e.drainedFrames >= 0) {
@@ -1056,6 +1119,7 @@ export function shapeStepResult(entry = {}) {
   }
   if (typeof e.loopPaused === 'boolean') out.loopPaused = e.loopPaused;
   if (typeof e.loopRestarted === 'boolean') out.loopRestarted = e.loopRestarted;
+  if (typeof e.loopWasStarted === 'boolean') out.loopWasStarted = e.loopWasStarted;
   if (typeof e.driverResynced === 'boolean') out.driverResynced = e.driverResynced;
   // M1412 additive: explicit assertion verdict fields (when a caller records
   // them) so buildSampleReport's hard gate can fail an ok:true step whose
@@ -1226,6 +1290,175 @@ export function sanitizeSettleMs(value) {
   return value;
 }
 
+// M1485: frozen-clock steps timeline parity options.
+// `--advance-ms` / `--virtual-step-ms` mirror capture.mjs's original frozen
+// flags; `--pre-steps-min-game-age-ms` is an explicit boot-readiness gate
+// (pre-steps only); `--post-steps-virtual-target <ms>` is an explicit
+// absolute virtual instant pumped after scripted steps. When advanceMs is
+// supplied with a frozen clock + steps, `resolveFrozenTimelineOptions`
+// computes the original-parity timeline through `planFrozenStepsTimeline`.
+export const POST_STEPS_VIRTUAL_TARGET_MAX_MS = STEP_TIMELINE_MAX_VIRTUAL_MS;
+export const ADVANCE_MS_MAX = MIN_GAME_AGE_MAX_MS;
+export const VIRTUAL_STEP_MS_MAX = MIN_GAME_AGE_MAX_MS;
+
+function parseFiniteTimelineArg(raw, label, minExclusive, max) {
+  const bound = minExclusive ? '> 0' : '>= 0';
+  const msg = `${label} must be a finite number ${bound} (<= ${max}), got ${JSON.stringify(raw)}`;
+  if (typeof raw !== 'string' && typeof raw !== 'number') throw new Error(msg);
+  if (typeof raw === 'string' && raw.trim() === '') throw new Error(msg);
+  const n = Number(raw);
+  if (!Number.isFinite(n) || (minExclusive ? n <= 0 : n < 0) || n > max) throw new Error(msg);
+  return n;
+}
+
+export function parseAdvanceMsArg(raw, label = '--advance-ms') {
+  return parseFiniteTimelineArg(raw, label, false, ADVANCE_MS_MAX);
+}
+
+export function parsePreStepsMinGameAgeArg(raw, label = '--pre-steps-min-game-age-ms') {
+  return parseFiniteTimelineArg(raw, label, false, MIN_GAME_AGE_MAX_MS);
+}
+
+export function parseVirtualStepMsArg(raw, label = '--virtual-step-ms') {
+  return parseFiniteTimelineArg(raw, label, true, VIRTUAL_STEP_MS_MAX);
+}
+
+export function parsePostStepsVirtualTargetArg(raw, label = '--post-steps-virtual-target') {
+  return parseFiniteTimelineArg(raw, label, false, POST_STEPS_VIRTUAL_TARGET_MAX_MS);
+}
+
+export function sanitizePostStepsVirtualTarget(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > POST_STEPS_VIRTUAL_TARGET_MAX_MS) return null;
+  return value;
+}
+
+export function sanitizeVirtualStepMsOption(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > VIRTUAL_STEP_MS_MAX) return null;
+  return value;
+}
+
+function timelineNumber(value) {
+  if (value === null || value === undefined || value === '') return null;
+  let n;
+  try {
+    n = typeof value === 'number' ? value : Number(value);
+  } catch {
+    return null;
+  }
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * M1485: resolve the frozen-clock steps timeline options for one runner
+ * request. Returns `null` when the frozen clock is live (no seed) or when no
+ * explicit timeline input (`advanceMs` / `virtualAdvanceMs`,
+ * `postStepsVirtualTarget`, or `virtualTimeline`) is present — a legacy
+ * `--min-game-age-ms`-only invocation keeps its documented meaning (boot
+ * readiness gate only; frozen `wait`/click-settle steps still pump the
+ * frozen clock virtually instead of wall-sleeping).
+ *
+ * Precedence:
+ *   - post-steps target: explicit `postStepsVirtualTarget` >
+ *     `virtualTimeline.postStepsTargetVirtualMs` > derived from `advanceMs`;
+ *   - boot-readiness pre-steps gate: explicit `preStepsMinGameAgeMs` >
+ *     explicit legacy `minGameAgeMs` > planner `preStepsTarget - seed`
+ *     (0 for step-bearing cells, advanceMs for zero-step cells);
+ *   - when an explicit post target is supplied without advanceMs, advanceMs
+ *     is derived as max(0, target - seed - sum(perStepPumpsMs)).
+ *
+ * Returns `{ seedMs, virtualStepMs, preStepsMinGameAgeMs,
+ * preStepsTargetVirtualMs, postStepsTargetVirtualMs, postStepsVirtualTarget,
+ * expectedTotalVirtualMs, perStepPumpsMs }`.
+ */
+export function resolveFrozenTimelineOptions(options = {}, stepsInput = null) {
+  const opts = isObjectLike(options) ? options : {};
+  const seed = sanitizeFrozenClockMs(typeof opts.frozenClockMs === 'number' ? opts.frozenClockMs : null);
+  if (seed === null) return null;
+  let virtualStepMs = STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS;
+  const cleanStep = sanitizeVirtualStepMsOption(opts.virtualStepMs !== undefined ? opts.virtualStepMs : opts.frozenStepMs);
+  if (cleanStep !== null) virtualStepMs = cleanStep;
+  let steps = [];
+  if (Array.isArray(stepsInput)) steps = stepsInput;
+  else if (Array.isArray(opts.__sanitizedSteps)) steps = opts.__sanitizedSteps;
+  else if (Array.isArray(opts.steps)) steps = sanitizeSteps(opts.steps);
+  const shotSettleRaw = timelineNumber(opts.stepScreenshotSettleMs);
+  const screenshotSettleMs = shotSettleRaw !== null && shotSettleRaw >= 0
+    ? Math.min(Math.trunc(shotSettleRaw), STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS)
+    : STEP_TIMELINE_SCREENSHOT_DEFAULT_SETTLE_MS;
+  const rawAdvance = opts.advanceMs !== undefined ? opts.advanceMs : opts.virtualAdvanceMs;
+  const advanceNum = timelineNumber(rawAdvance);
+  const advanceClean = advanceNum !== null && advanceNum >= 0 && advanceNum <= ADVANCE_MS_MAX ? advanceNum : null;
+  const explicitPost = sanitizePostStepsVirtualTarget(opts.postStepsVirtualTarget);
+  const timelineIn = isObjectLike(opts.virtualTimeline) ? opts.virtualTimeline : null;
+  let timelineTarget = null;
+  let timelinePre = null;
+  if (timelineIn) {
+    if (sanitizePostStepsVirtualTarget(timelineIn.postStepsTargetVirtualMs) !== null) {
+      timelineTarget = sanitizePostStepsVirtualTarget(timelineIn.postStepsTargetVirtualMs);
+      if (timelineIn.preStepsTargetVirtualMs !== undefined) {
+        timelinePre = sanitizePostStepsVirtualTarget(timelineIn.preStepsTargetVirtualMs);
+      }
+    } else if (timelineNumber(timelineIn.advanceMs) !== null) {
+      const planIn = planFrozenStepsTimeline({
+        seedMs: timelineNumber(timelineIn.seedMs) !== null ? timelineIn.seedMs : seed,
+        advanceMs: timelineIn.advanceMs,
+        steps: Array.isArray(timelineIn.steps) ? timelineIn.steps : steps,
+        virtualStepMs: timelineNumber(timelineIn.virtualStepMs) ?? virtualStepMs,
+        screenshotSettleMs,
+      });
+      timelineTarget = planIn.postStepsTargetVirtualMs;
+      timelinePre = planIn.preStepsTargetVirtualMs;
+    }
+  }
+  const requestedPost = explicitPost !== null ? explicitPost : timelineTarget;
+  if (requestedPost === null && advanceClean === null) return null;
+  let plan;
+  if (requestedPost !== null) {
+    const base = planFrozenStepsTimeline({ seedMs: seed, advanceMs: 0, steps, virtualStepMs, screenshotSettleMs });
+    const pumpsTotal = base.expectedTotalVirtualMs - seed;
+    const derivedAdvance = Math.max(0, requestedPost - seed - pumpsTotal);
+    plan = planFrozenStepsTimeline({ seedMs: seed, advanceMs: derivedAdvance, steps, virtualStepMs, screenshotSettleMs });
+  } else {
+    plan = planFrozenStepsTimeline({ seedMs: seed, advanceMs: advanceClean, steps, virtualStepMs, screenshotSettleMs });
+  }
+  const computedPreAge = plan.preStepsTargetVirtualMs - seed;
+  const timelinePreAge = timelinePre !== null ? Math.max(0, timelinePre - seed) : computedPreAge;
+  const explicitPre = sanitizeMinGameAgeMs(opts.preStepsMinGameAgeMs);
+  const legacyPre = sanitizeMinGameAgeMs(opts.minGameAgeMs);
+  const preStepsMinGameAgeMs = explicitPre !== null
+    ? explicitPre
+    : (legacyPre !== null ? legacyPre : timelinePreAge);
+  return {
+    seedMs: seed,
+    virtualStepMs,
+    preStepsMinGameAgeMs,
+    preStepsTargetVirtualMs: seed + preStepsMinGameAgeMs,
+    postStepsTargetVirtualMs: plan.postStepsTargetVirtualMs,
+    postStepsVirtualTarget: plan.postStepsTargetVirtualMs,
+    expectedTotalVirtualMs: plan.expectedTotalVirtualMs,
+    perStepPumpsMs: plan.perStepPumpsMs,
+  };
+}
+
+/**
+ * M1485 P1-1: effective `minFrames` for one runner request. An explicit
+ * valid positive-integer `minFrames` always wins. When the caller did not set
+ * it (undefined/null), frozen step-bearing timeline runs default to 1 (only
+ * the seed frame is rendered so the first scripted click runs at the seed
+ * virtual instant, matching the original frozen capture); zero-step cells
+ * and legacy runs keep the default of 3.
+ */
+export function resolveEffectiveMinFrames(options = {}, timeline = null) {
+  const opts = isObjectLike(options) ? options : {};
+  if (Number.isInteger(opts.minFrames) && opts.minFrames >= 1) return opts.minFrames;
+  const unset = opts.minFrames === undefined || opts.minFrames === null;
+  const timelineHasSteps = isObjectLike(timeline)
+    && Array.isArray(timeline.perStepPumpsMs)
+    && timeline.perStepPumpsMs.length > 0;
+  if (unset && timelineHasSteps) return 1;
+  return DEFAULT_MIN_FRAMES;
+}
+
 export function parseSampleArgs(argv = process.argv.slice(2)) {
   const options = {};
   const positional = [];
@@ -1297,6 +1530,13 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       // junk as usage errors (exit 2), never silently snap to defaults.
       case '--min-game-age-ms': options.minGameAgeMs = parseMinGameAgeArg(next()); break;
       case '--settle-ms': options.settleMs = parseSettleMsArg(next()); break;
+      // M1485: frozen-clock steps timeline parity options (mirror the
+      // original capture's --advance-ms / --virtual-step-ms plus explicit
+      // pre-steps readiness gate and post-steps virtual target).
+      case '--pre-steps-min-game-age-ms': options.preStepsMinGameAgeMs = parsePreStepsMinGameAgeArg(next()); break;
+      case '--advance-ms': options.advanceMs = parseAdvanceMsArg(next()); break;
+      case '--virtual-step-ms': options.virtualStepMs = parseVirtualStepMsArg(next()); break;
+      case '--post-steps-virtual-target': options.postStepsVirtualTarget = parsePostStepsVirtualTargetArg(next()); break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--system-fonts': options.systemFonts = true; break;
@@ -1368,7 +1608,11 @@ export function formatSampleHelp() {
     '  --frozen-clock <ms>      Pin the boot virtual clock at <ms> for deterministic canvas-phase captures (M816 gap #5; default: live clock)',
     '  --freeze-clock           Shorthand for --frozen-clock 0 (M816)',
     '  --no-frozen-clock        Explicitly leave the live clock (M816)',
-    '  --min-game-age-ms <ms>   Hold ready until the game clock advanced >= <ms> past stage-ready (M938; frozen pumps +16ms ticks, live waits real frames; default: 0 = legacy frame-count readiness)',
+    '  --min-game-age-ms <ms>   Hold ready until the game clock advanced >= <ms> past stage-ready (M938; frozen pumps exact +16ms/remainder chunks to the target with 0ms overshoot, live waits real frames; default: 0 = legacy frame-count readiness)',
+    '  --pre-steps-min-game-age-ms <ms> Explicit pre-steps boot-readiness gate (M1485; wins over the timeline-computed pre-steps target; alias of --min-game-age-ms)',
+    '  --advance-ms <ms>        M1485 original-parity post-steps virtual advance (frozen only): with --frozen-clock and steps computes planFrozenStepsTimeline — boot pumps only to preStepsTarget (seed for step-bearing cells, seed+advanceMs for zero-step cells), wait/click-settle/screenshot steps pump the frozen clock virtually in 16ms+remainder chunks, then post-steps pumps the exact remaining delta to seed + stepPumps + advanceMs',
+    '  --virtual-step-ms <ms>   Virtual step size for the timeline planner (default: 16; AIR frozen driver frames stay on the 16ms lattice)',
+    '  --post-steps-virtual-target <ms> Explicit absolute virtual instant pumped after scripted steps (M1485; overrides the advanceMs-derived post target)',
     '  --settle-ms <ms>         Sleep <ms> wall-clock before the screenshot capture (M938; default: 0 = no sleep)',
     '  --script-errors <mode>   throw (default, fail-closed) or record (still fails closed on script/boot diagnostics errors)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
@@ -1382,7 +1626,7 @@ export function formatSampleHelp() {
     '  --checkpoint-golden <name>=<png> Repeatable golden PNG for a named screenshot checkpoint (M1412; report.pixel checkpoints; every requested golden + checkpoint must exist)',
     '  --golden <png>           Golden PNG for the final screenshot (M1412; report.pixel.final)',
     '  --pixel-tol <number>     Max allowed diff percentage (diffRatio*100) for golden comparisons (M1412; default: 24)',
-    '                           Strict hard gate: report.pass requires capture health, empty screenshot.errors, settleStable !== false, stepsPass === true when steps ran (steps.timedOut false, no failed/asserting step, checkpoint metrics present) and report.pixel.pass === true when golden flags are supplied; report.pixel is omitted otherwise',
+    '                           Strict hard gate: report.pass requires capture health, empty screenshot.errors, no canvas-toDataURL fallback (screenshot.fallback !== true), settleStable !== false, stepsPass === true and stepsTimedOut !== true when steps ran (steps.timedOut false, no failed/asserting step, checkpoint metrics present) and report.pixel.pass === true when golden flags are supplied; report.pixel is omitted otherwise',
     '                           eval steps: document = game virtual document, bare getComputedStyle = game virtual getComputedStyle, window = host (use bare getComputedStyle(el) or gameWindow.getComputedStyle(el) for virtual elements)',
     'Exit codes: 0 = sample ready, 1 = FAIL (fail-closed), 2 = usage/config refusal.',
   ].join('\n');
@@ -1479,6 +1723,8 @@ export function parseSamplePollValue(rawVal) {
     // page never published them — pre-M816 boots; junk never fabricates).
     embedded: typeof parsed.embedded === 'boolean' ? parsed.embedded : null,
     frozenClockMs: sanitizeFrozenClockMs(parsed.frozenClockMs),
+    // M1485 R3: frozen boot loop paused at readiness (step-bearing timeline).
+    pauseFrozenOnReady: typeof parsed.pauseFrozenOnReady === 'boolean' ? parsed.pauseFrozenOnReady : null,
     // M938: game-age gate + measured age (null on pre-M938 boots; junk
     // never fabricates an age).
     minGameAgeMs: sanitizeMinGameAgeMs(parsed.minGameAgeMs),
@@ -2034,13 +2280,50 @@ export function shapeDiagnosticsSummary(sample) {
  * `runtimeErrorCount` / `webhostErrorCount`), CDP console/page errors, or
  * missing diagnostics all fail the report even if frames rendered. Additional
  * hard gates: non-empty `screenshot.errors` (capture/settle/frame-wait/CDP
- * timeouts and errors, including a canvas fallback rescue), missing/empty
- * screenshot bytes, `screenshot.settleStable === false` (`null` tolerated only
- * with no recorded errors), any requested scripted-steps failure/timeout/
- * assertion failure/checkpoint metrics gap, and — when golden pixel flags are
+ * timeouts and errors, including a canvas fallback rescue), a canvas-toDataURL
+ * fallback rescue (`screenshot.fallback === true` / `via === 'canvas-toDataURL'`,
+ * flagged by the `screenshot-fallback` failure even when no errors were
+ * recorded), missing/empty screenshot bytes, `screenshot.settleStable === false`
+ * (`null` tolerated only with no recorded errors), any requested scripted-steps
+ * failure/timeout/assertion failure/checkpoint metrics gap (`report.stepsPass`
+ * and `report.stepsTimedOut` mirror the strict verdict; `stepsPass === false` or
+ * `stepsTimedOut === true` always fails), and — when golden pixel flags are
  * supplied — `pixel.pass !== true`. `report.pixel` is omitted when no golden
  * flags were supplied.
  */
+function shapeFrozenTimelineEvidence(raw) {
+  if (!isObjectLike(raw)) return null;
+  const r = raw;
+  const numOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  return {
+    enabled: r.enabled === true,
+    seedMs: numOrNull(r.seedMs),
+    preStepsMinGameAgeMs: numOrNull(r.preStepsMinGameAgeMs),
+    preStepsTargetVirtualMs: numOrNull(r.preStepsTargetVirtualMs),
+    postStepsVirtualTarget: numOrNull(r.postStepsVirtualTarget),
+    expectedTotalVirtualMs: numOrNull(r.expectedTotalVirtualMs),
+    appliedStepPumpsMs: Array.isArray(r.appliedStepPumpsMs)
+      ? r.appliedStepPumpsMs.slice(0, 500).map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0))
+      : null,
+    loopPaused: r.loopPaused === true,
+    startVirtualMs: numOrNull(r.startVirtualMs),
+    afterStepsVirtualMs: numOrNull(r.afterStepsVirtualMs),
+    postStepsPumpedMs: numOrNull(r.postStepsPumpedMs),
+    finalVirtualMs: numOrNull(r.finalVirtualMs),
+    overshootMs: numOrNull(r.overshootMs),
+    withinOneFrame: typeof r.withinOneFrame === 'boolean' ? r.withinOneFrame : null,
+    present: isObjectLike(r.present)
+      ? {
+        ok: r.present.ok === true,
+        virtualNowMs: numOrNull(r.present.virtualNowMs),
+        rendered: typeof r.present.rendered === 'boolean' ? r.present.rendered : null,
+        ...(typeof r.present.error === 'string' ? { error: r.present.error.slice(0, 200) } : {}),
+      }
+      : null,
+    error: typeof r.error === 'string' ? r.error.slice(0, 300) : null,
+  };
+}
+
 export function buildSampleReport(captured = {}, options = {}) {
   const cap = isObjectLike(captured) ? captured : {};
   const opts = isObjectLike(options) ? options : {};
@@ -2143,6 +2426,12 @@ export function buildSampleReport(captured = {}, options = {}) {
   const screenshotVia = typeof cap.screenshotVia === 'string'
     ? cap.screenshotVia
     : (typeof shotMeta.via === 'string' ? shotMeta.via : null);
+  // M1512: the canvas-toDataURL rescue path is a hard-gate failure even when a
+  // caller supplies a fallback capture with no recorded error strings; the
+  // `fallback` flag is derived from any explicit flag or the capture `via`.
+  const screenshotFallback = cap.screenshotFallback === true
+    || shotMeta.fallback === true
+    || screenshotVia === 'canvas-toDataURL';
   const attemptsRaw = Number(cap.screenshotAttempts !== undefined ? cap.screenshotAttempts : shotMeta.attempts);
   const screenshotAttempts = Number.isFinite(attemptsRaw) && attemptsRaw > 0 ? Math.trunc(attemptsRaw) : 0;
   const errorsSource = Array.isArray(cap.screenshotErrors)
@@ -2160,6 +2449,7 @@ export function buildSampleReport(captured = {}, options = {}) {
       present: true,
       byteLength: screenshotBytes.byteLength,
       via: screenshotVia,
+      fallback: screenshotFallback,
       attempts: screenshotAttempts,
       errors: screenshotErrors,
       stageBacking: screenshotStageBacking
@@ -2183,6 +2473,7 @@ export function buildSampleReport(captured = {}, options = {}) {
       present: false,
       byteLength: 0,
       via: screenshotVia,
+      fallback: screenshotFallback,
       attempts: screenshotAttempts,
       errors: screenshotErrors,
       stageBacking: screenshotStageBacking
@@ -2221,6 +2512,10 @@ export function buildSampleReport(captured = {}, options = {}) {
     reasons.push('screenshot stage settle failed (settleStable=false)');
     failures.push('screenshot-settle');
   }
+  if (screenshotFallback) {
+    reasons.push(`screenshot captured via canvas-toDataURL fallback rescue (via=${JSON.stringify(screenshotVia)}); fallback captures never pass`);
+    failures.push('screenshot-fallback');
+  }
 
   const checkpoints = Array.isArray(cap.checkpoints) ? cap.checkpoints.map((c) => shapeCheckpoint(c)) : null;
   if (Array.isArray(checkpoints)) {
@@ -2231,25 +2526,32 @@ export function buildSampleReport(captured = {}, options = {}) {
     }
   }
 
-  // M1412 strict steps gate: whenever steps were requested (count > 0 or a
-  // non-empty list), stepsPass must be true, steps.timedOut false, and no
-  // step may have failed (including an eval step whose JSON result is an
-  // object with ok:false — the assertion result convention — or a step
-  // carrying a failing assertion verdict).
+  // M1412/M1512 strict steps gate: whenever steps were requested (count > 0,
+  // a non-empty list, stepsTimedOut or an explicit stepsPass=false), stepsPass
+  // must be true, steps.timedOut false, no step may have failed (including an
+  // eval step whose JSON result is an object with ok:false — the assertion
+  // result convention — or a step carrying a failing assertion verdict), and a
+  // caller-reported stepsPass=false can never be overridden by a clean list.
   const stepsList = (() => {
     const src = Array.isArray(cap.steps) ? cap.steps : null;
     const count = typeof opts.stepsCount === 'number' && Number.isFinite(opts.stepsCount)
       ? Math.trunc(opts.stepsCount)
-      : (src ? src.length : 0);
-    if (src === null && count === 0) return null;
-    const list = (src || []).map((entry) => shapeStepResult(entry));
+      : (typeof cap.stepsCount === 'number' && Number.isFinite(cap.stepsCount)
+        ? Math.trunc(cap.stepsCount)
+        : (src ? src.length : 0));
     const timedOut = cap.stepsTimedOut === true;
+    if (src === null && count === 0 && !timedOut && cap.stepsPass !== false) return null;
+    const list = (src || []).map((entry) => shapeStepResult(entry));
     const failedCount = list.filter((s) => stepHardGateFailure(s) !== null).length;
-    const pass = count > 0 && list.length === count && !timedOut && failedCount === 0;
+    const pass = count > 0 && list.length === count && !timedOut && failedCount === 0 && cap.stepsPass !== false;
     return { list, count, pass, timedOut };
   })();
-  const stepsPass = stepsList === null || stepsList.count === 0 ? null : stepsList.pass;
-  if (stepsList !== null && (stepsList.count > 0 || stepsList.list.length > 0)) {
+  const stepsPass = stepsList === null
+    ? null
+    : ((stepsList.count === 0 && stepsList.list.length === 0)
+      ? (stepsList.timedOut === true || cap.stepsPass === false ? false : null)
+      : stepsList.pass);
+  if (stepsList !== null && (stepsList.count > 0 || stepsList.list.length > 0 || stepsList.timedOut === true || cap.stepsPass === false)) {
     if (stepsList.timedOut === true) {
       reasons.push('scripted steps timed out (steps.timedOut=true)');
       failures.push('steps-timeout');
@@ -2261,7 +2563,9 @@ export function buildSampleReport(captured = {}, options = {}) {
       const failDesc = first
         ? `step ${first.index} (${first.type}) ${stepHardGateFailure(first)}${first.error ? `: ${first.error}` : ''}`
         : (countMismatch
-          ? `recorded ${stepsList.list.length} of ${stepsList.count} requested step(s)`
+          ? (stepsList.count <= 0 && stepsList.list.length === 0
+            ? (stepsList.timedOut === true ? 'steps timed out with no step records' : 'stepsPass=false reported with no step records')
+            : `recorded ${stepsList.list.length} of ${stepsList.count} requested step(s)`)
           : 'stepsPass !== true');
       reasons.push(`scripted steps failed: ${failedSteps.length || 1} failing (${String(failDesc).slice(0, 240)})`);
       failures.push('steps-failed');
@@ -2350,9 +2654,11 @@ export function buildSampleReport(captured = {}, options = {}) {
   const sampleMinGameAgeMs = sample && typeof sample.minGameAgeMs === 'number'
     ? sanitizeMinGameAgeMs(sample.minGameAgeMs)
     : null;
+  const requestedPreStepsMinGameAgeMs = sanitizeMinGameAgeMs(opts.preStepsMinGameAgeMs);
   const effectiveMinGameAgeMs = sampleMinGameAgeMs !== null
     ? sampleMinGameAgeMs
-    : (sanitizeMinGameAgeMs(opts.minGameAgeMs) ?? DEFAULT_MIN_GAME_AGE_MS);
+    : (requestedPreStepsMinGameAgeMs ?? sanitizeMinGameAgeMs(opts.minGameAgeMs) ?? DEFAULT_MIN_GAME_AGE_MS);
+  const requestedPostStepsVirtualTarget = sanitizePostStepsVirtualTarget(opts.postStepsVirtualTarget);
   const sampleSettleMs = sample && typeof sample.settleMs === 'number'
     ? sanitizeSettleMs(sample.settleMs)
     : null;
@@ -2393,6 +2699,10 @@ export function buildSampleReport(captured = {}, options = {}) {
       embedded: effectiveEmbedded,
       frozenClockMs: effectiveFrozenClockMs,
       minGameAgeMs: effectiveMinGameAgeMs,
+      // M1485: recorded additively only when a frozen steps timeline was
+      // requested (pre-steps readiness gate + absolute post-steps target).
+      ...(requestedPreStepsMinGameAgeMs !== null ? { preStepsMinGameAgeMs: requestedPreStepsMinGameAgeMs } : {}),
+      ...(requestedPostStepsVirtualTarget !== null ? { postStepsVirtualTarget: requestedPostStepsVirtualTarget } : {}),
       settleMs: effectiveSettleMs,
       // M904: effective per-CDP-call timeout that was (or would be) used for
       // this run — explicit --cdp-timeout-ms wins, otherwise scaled from the
@@ -2401,14 +2711,21 @@ export function buildSampleReport(captured = {}, options = {}) {
       // load no longer fails closed mid-poll on that value alone.
       cdpTimeoutMs: resolveCdpTimeoutMs(opts),
     },
-    // M1412: strict steps evidence. `steps` records every executed step
+    // M1412/M1512: strict steps evidence. `steps` records every executed step
     // (preset steps pre-navigation are pre-marked `ok:true` detail
     // 'seeded-before-navigation'); `stepsPass` is `true` only when steps were
     // requested and every step succeeded with no timeout — `null` when no
-    // steps ran. `pass` above now hard-gates on stepsPass when steps ran.
+    // steps ran; `stepsTimedOut` mirrors `steps.timedOut` at the top level so
+    // downstream gates can cross-check the self-report. `pass` above hard-gates
+    // on stepsPass/stepsTimedOut whenever steps were requested.
     steps: stepsList,
     stepsPass,
+    stepsTimedOut: stepsList === null ? false : stepsList.timedOut === true,
     checkpoints,
+    // M1485: frozen-clock scripted-steps timeline evidence (additive; absent
+    // when no frozen step pump ran). `finalVirtualMs` / `overshootMs` prove
+    // the post-steps horizon landed on the original-equivalent target.
+    ...(isObjectLike(cap.frozenTimeline) ? { frozenTimeline: shapeFrozenTimelineEvidence(cap.frozenTimeline) } : {}),
     // M1412: golden pixel gate evidence (omitted when no golden flags were
     // supplied; `report.pixel.pass === true` is required inside `pass` when
     // present).
@@ -2817,6 +3134,142 @@ export const STEP_METRICS_EXPRESSION = [
   '})())',
 ].join('\n');
 
+// M1485: frozen-clock step pump expressions. The page-side hooks are
+// installed by browser-boot.mjs when a frozen clock is pinned; when they are
+// absent (live boot, caller-driven frozen loop, or minimal fakes) the
+// helpers return `null` / `{ ok:false, error:'frozen-*-unavailable' }` and
+// executeRunnerSteps falls back to the legacy wall-clock behavior.
+export const STEP_FROZEN_PAUSE_EXPRESSION = [
+  '(() => {',
+  '  const fn = window.__airSamplePauseFrozen;',
+  '  if (typeof fn !== "function") return { ok: false, error: "frozen-pause-unavailable" };',
+  '  try {',
+  '    const r = fn();',
+  '    return r && typeof r === "object" ? r : { ok: false, error: "frozen-pause-no-result" };',
+  '  } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; }',
+  '})()',
+].join('\n');
+
+export const STEP_FROZEN_RESUME_EXPRESSION = [
+  '(() => {',
+  '  const fn = window.__airSampleResumeFrozen;',
+  '  if (typeof fn !== "function") return { ok: false, error: "frozen-resume-unavailable" };',
+  '  try {',
+  '    const r = fn();',
+  '    return r && typeof r === "object" ? r : { ok: false, error: "frozen-resume-no-result" };',
+  '  } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; }',
+  '})()',
+].join('\n');
+
+export const STEP_FROZEN_STATE_EXPRESSION = [
+  '(() => {',
+  '  const fn = window.__airSampleFrozenState;',
+  '  if (typeof fn !== "function") return { ok: false, error: "frozen-state-unavailable" };',
+  '  try {',
+  '    const r = fn();',
+  '    return r && typeof r === "object" ? r : { ok: false, error: "frozen-state-no-result" };',
+  '  } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; }',
+  '})()',
+].join('\n');
+
+export const STEP_FROZEN_PRESENT_EXPRESSION = [
+  '(() => {',
+  '  const fn = window.__airSamplePresentFrozen;',
+  '  if (typeof fn !== "function") return { ok: false, error: "frozen-present-unavailable" };',
+  '  try {',
+  '    const r = fn();',
+  '    return r && typeof r === "object" ? r : { ok: false, error: "frozen-present-no-result" };',
+  '  } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; }',
+  '})()',
+].join('\n');
+
+export const STEP_FROZEN_PUMP_EXPRESSION = [
+  '(async () => {',
+  '  const fn = window.__airSamplePumpFrozen;',
+  '  if (typeof fn !== "function") return { ok: false, error: "frozen-pump-unavailable" };',
+  '  try {',
+  '    const r = await fn(window.__airSampleStepPumpMs, window.__airSampleStepPumpOptions || {});',
+  '    return r && typeof r === "object" ? r : { ok: false, error: "frozen-pump-no-result" };',
+  '  } catch (e) { return { ok: false, error: String(e && e.message ? e.message : e) }; }',
+  '})()',
+].join('\n');
+
+async function evaluateStepResultObject(cdp, sessionId, expression, awaitPromise = false) {
+  if (!cdp || typeof cdp.send !== 'function') return null;
+  let res;
+  try {
+    res = await cdp.send('Runtime.evaluate', {
+      expression,
+      awaitPromise,
+      returnByValue: true,
+    }, sessionId);
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+  if (res && isObjectLike(res.exceptionDetails)) {
+    const ex = isObjectLike(res.exceptionDetails.exception) ? res.exceptionDetails.exception : null;
+    const msg = (ex && typeof ex.description === 'string' && ex.description) || res.exceptionDetails.text || 'page exception';
+    return { ok: false, error: String(msg).slice(0, 400) };
+  }
+  const raw = res && res.result ? res.result.value : null;
+  if (isObjectLike(raw)) return raw;
+  if (typeof raw === 'string' && raw.length > 0) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (isObjectLike(parsed)) return parsed;
+    } catch { /* non-JSON string result: treat as unavailable */ }
+  }
+  return null;
+}
+
+/** M1485: pause the frozen boot host loop (cancels the pending host rAF tick). */
+export async function pauseFrozenLoopInPage(cdp, sessionId) {
+  return evaluateStepResultObject(cdp, sessionId, STEP_FROZEN_PAUSE_EXPRESSION, false);
+}
+
+/** M1485: resume the frozen boot host loop after the final screenshot. */
+export async function resumeFrozenLoopInPage(cdp, sessionId) {
+  return evaluateStepResultObject(cdp, sessionId, STEP_FROZEN_RESUME_EXPRESSION, false);
+}
+
+/** M1485: read `{ ok, frozen, paused, nowMs, seedMs, driver }` from the page. */
+export async function readFrozenStateInPage(cdp, sessionId) {
+  return evaluateStepResultObject(cdp, sessionId, STEP_FROZEN_STATE_EXPRESSION, false);
+}
+
+/** M1485: run one presenting boot.render at the reached frozen instant. */
+export async function presentFrozenInPage(cdp, sessionId) {
+  return evaluateStepResultObject(cdp, sessionId, STEP_FROZEN_PRESENT_EXPRESSION, false);
+}
+
+/**
+ * M1485: pump the page's frozen game clock by exactly `ms` virtual ms. Stages
+ * the numeric ms + options on window globals (quote-safe) then awaits
+ * `window.__airSamplePumpFrozen(ms, options)`. Resolves the hook result
+ * object (`{ ok:true, pumpedMs, pumpedFrames, yields, virtualNowMs, paused }`
+ * or `{ ok:false, error }`), or `null` when the hook is absent (minimal
+ * boots / fake CDP) so callers can fall back to wall-clock behavior.
+ */
+export async function pumpFrozenVirtualInPage(cdp, sessionId, ms, options = {}) {
+  if (!cdp || typeof cdp.send !== 'function') return null;
+  const value = typeof ms === 'number' ? ms : Number(ms);
+  if (!Number.isFinite(value) || value < 0) return { ok: false, error: 'invalid-ms' };
+  const opts = isObjectLike(options) && !Array.isArray(options) ? options : {};
+  let stageRes;
+  try {
+    stageRes = await cdp.send('Runtime.evaluate', {
+      expression: `(() => { window.__airSampleStepPumpMs = ${JSON.stringify(value)}; window.__airSampleStepPumpOptions = ${JSON.stringify(opts)}; return true; })()`,
+      returnByValue: true,
+    }, sessionId);
+  } catch (err) {
+    return { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+  if (stageRes && isObjectLike(stageRes.exceptionDetails)) {
+    return { ok: false, error: String(stageRes.exceptionDetails.text || 'frozen pump staging failed') };
+  }
+  return evaluateStepResultObject(cdp, sessionId, STEP_FROZEN_PUMP_EXPRESSION, true);
+}
+
 function parseStepJsonValue(rawVal) {
   if (typeof rawVal !== 'string' || rawVal.length === 0) return null;
   try {
@@ -2894,6 +3347,31 @@ function stepButtonsFor(actionType, button, explicitButtons) {
  * Frozen-driver lattice resync after an advance needs a browser-boot
  * hook (`boot.resyncFrozenDriver`, absent today) — documented limitation
  * in step-clock.mjs, tracked as a follow-up finding.
+ *
+ * M1485 frozen steps context (`ctx.frozenPump`, supplied by
+ * captureSampleInChrome when the page reported a frozen clock seed): for
+ * non-empty step lists the host loop is paused via
+ * `window.__airSamplePauseFrozen()`, `wait` / click `settleMs > 0` /
+ * screenshot effective settle pump the frozen virtual clock by their exact
+ * ms through `window.__airSamplePumpFrozen(ms)` (16ms chunks + shortened
+ * remainder, microtask flush per step, `GAME_AGE_PUMP_BATCH`-frame batched
+ * yields) instead of wall-sleeping, each pumped step presents a frame at the
+ * reached instant, `advance` steps keep their own explicit pump (recorded in
+ * `appliedStepPumpsMs`; the advance expression only restarts a loop it
+ * actually stopped (`loopWasStarted`) so an already-paused frozen loop stays
+ * stopped, and a defensive re-pause follows every advance step while frozen
+ * steps are active), and after the loop the exact remaining delta to
+ * `postStepsVirtualTarget` is pumped from the page's current virtual instant
+ * (advance steps are therefore accounted for, never double-added), followed
+ * by one presenting `boot.render` at the target. The loop stays paused for
+ * the caller's final screenshot (`captureSampleInChrome` resumes it in
+ * finally after the late sample poll). The returned result carries additive
+ * `virtualTimeline` evidence `{ enabled, seedMs, preStepsMinGameAgeMs,
+ * postStepsVirtualTarget, expectedTotalVirtualMs, perStepPumpsMs,
+ * appliedStepPumpsMs, loopPaused, startVirtualMs, afterStepsVirtualMs,
+ * postStepsPumpedMs, finalVirtualMs, overshootMs, withinOneFrame, present,
+ * error }`. With no `frozenPump`, an empty list, or missing page hooks the
+ * function behaves exactly as before (wall sleeps).
  */
 export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedAt) {
   const c = isObjectLike(ctx) ? ctx : {};
@@ -2922,6 +3400,91 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
   const checkpoints = [];
   let timedOut = false;
   const list = Array.isArray(sanitizedSteps) ? sanitizedSteps : [];
+  // M1485 frozen-clock steps pump context (supplied by captureSampleInChrome
+  // when the page reported a frozen clock). When active, the host loop is
+  // paused for the whole scripted-step run: wait/click-settle/screenshot
+  // settles pump the frozen virtual clock by their exact ms (16ms chunks +
+  // final remainder) instead of wall-sleeping, and after the loop the exact
+  // remaining delta to `postStepsVirtualTarget` is pumped before presenting
+  // the final pose for the screenshot. Callers that omit `frozenPump` (or
+  // empty step lists) keep the legacy wall-clock behavior byte-for-byte.
+  const frozenPump = isObjectLike(c.frozenPump) && c.frozenPump.enabled === true ? c.frozenPump : null;
+  let frozenTimeline = null;
+  let frozenStepsActive = false;
+
+  async function frozenPumpStep(ms) {
+    const value = typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : 0;
+    if (value <= 0) return { used: false };
+    const res = await pumpFrozenVirtualInPage(cdp, sessionId, value);
+    if (res && res.ok === true) return { used: true, ok: true, result: res };
+    if (res && res.ok === false && typeof res.error === 'string'
+      && res.error !== 'frozen-pump-unavailable') {
+      return { used: true, ok: false, error: res.error };
+    }
+    return { used: false };
+  }
+
+  async function frozenPresentNow() {
+    if (!frozenStepsActive) return null;
+    const pres = await presentFrozenInPage(cdp, sessionId);
+    if (frozenTimeline) {
+      if (pres && pres.ok === true) {
+        frozenTimeline.present = {
+          ok: true,
+          virtualNowMs: typeof pres.virtualNowMs === 'number' && Number.isFinite(pres.virtualNowMs) ? pres.virtualNowMs : null,
+          rendered: pres.rendered === true,
+        };
+      } else if (pres && pres.ok === false) {
+        frozenTimeline.present = { ok: false, error: pres.error || null };
+      }
+    }
+    return pres;
+  }
+
+  if (frozenPump && list.length > 0) {
+    const pauseRes = await pauseFrozenLoopInPage(cdp, sessionId);
+    if (pauseRes && pauseRes.ok === true) {
+      frozenStepsActive = true;
+      const postTarget = sanitizePostStepsVirtualTarget(frozenPump.postStepsVirtualTarget);
+      const expectedTarget = sanitizePostStepsVirtualTarget(frozenPump.expectedTotalVirtualMs);
+      const seedMs = typeof frozenPump.seedMs === 'number' && Number.isFinite(frozenPump.seedMs) ? frozenPump.seedMs : null;
+      const preStepsMinGameAgeMs = typeof frozenPump.preStepsMinGameAgeMs === 'number' && Number.isFinite(frozenPump.preStepsMinGameAgeMs)
+        ? frozenPump.preStepsMinGameAgeMs
+        : null;
+      frozenTimeline = {
+        enabled: true,
+        seedMs,
+        preStepsMinGameAgeMs,
+        preStepsTargetVirtualMs: seedMs !== null && preStepsMinGameAgeMs !== null
+          ? seedMs + preStepsMinGameAgeMs
+          : null,
+        postStepsVirtualTarget: postTarget,
+        expectedTotalVirtualMs: expectedTarget,
+        perStepPumpsMs: Array.isArray(frozenPump.perStepPumpsMs) ? frozenPump.perStepPumpsMs.slice() : null,
+        appliedStepPumpsMs: new Array(list.length).fill(0),
+        loopPaused: true,
+        startVirtualMs: null,
+        afterStepsVirtualMs: null,
+        postStepsPumpedMs: 0,
+        finalVirtualMs: null,
+        overshootMs: null,
+        present: null,
+        error: null,
+      };
+      const startState = await readFrozenStateInPage(cdp, sessionId);
+      if (startState && startState.ok === true && typeof startState.nowMs === 'number' && Number.isFinite(startState.nowMs)) {
+        frozenTimeline.startVirtualMs = startState.nowMs;
+      }
+    } else {
+      const err = pauseRes && typeof pauseRes.error === 'string' ? pauseRes.error : 'frozen-pause-unavailable';
+      const unavailable = !pauseRes || err === 'frozen-pause-unavailable' || err === 'frozen-driver-unavailable';
+      frozenTimeline = {
+        enabled: false,
+        loopPaused: false,
+        error: unavailable ? 'frozen-hooks-unavailable' : err,
+      };
+    }
+  }
 
   async function dispatchInputEvent(event) {
     // CDP Runtime.evaluate places the event on the page global first
@@ -2961,7 +3524,25 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
       if (step.type === 'preset') {
         finishStep(index, 'preset', true, { detail: 'seeded-before-navigation', elapsedMs: elapsed() });
       } else if (step.type === 'wait') {
-        if (step.ms > 0) await sleep(step.ms);
+        if (step.ms > 0) {
+          if (frozenStepsActive) {
+            // M1485: pump the frozen virtual clock by the wait's exact ms
+            // (16ms chunks + shortened remainder) instead of wall-sleeping;
+            // per-frame horizon checks make the landed instant exact.
+            const vp = await frozenPumpStep(step.ms);
+            if (vp.used && vp.ok) {
+              if (frozenTimeline) frozenTimeline.appliedStepPumpsMs[index] += step.ms;
+              await frozenPresentNow();
+            } else if (vp.used && !vp.ok) {
+              finishStep(index, 'wait', false, { error: `frozen virtual pump failed: ${vp.error}`, elapsedMs: elapsed() });
+              continue;
+            } else {
+              await sleep(step.ms);
+            }
+          } else {
+            await sleep(step.ms);
+          }
+        }
         finishStep(index, 'wait', true, { detail: `waited ${step.ms}ms`, elapsedMs: elapsed() });
       } else if (step.type === 'click') {
         if (!step.selector) {
@@ -3000,7 +3581,24 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           finishStep(index, 'click', false, { error: (up && up.error) || 'pointerup dispatch failed', elapsedMs: elapsed() });
           continue;
         }
-        if (step.settleMs > 0) await sleep(step.settleMs);
+        if (step.settleMs > 0) {
+          if (frozenStepsActive) {
+            // Original capture pumps click settleMs through __advanceVirtual
+            // when settleMs > 0; mirror with the exact frozen virtual pump.
+            const vp = await frozenPumpStep(step.settleMs);
+            if (vp.used && vp.ok) {
+              if (frozenTimeline) frozenTimeline.appliedStepPumpsMs[index] += step.settleMs;
+              await frozenPresentNow();
+            } else if (vp.used && !vp.ok) {
+              finishStep(index, 'click', false, { error: `frozen virtual pump failed: ${vp.error}`, elapsedMs: elapsed() });
+              continue;
+            } else {
+              await sleep(step.settleMs);
+            }
+          } else {
+            await sleep(step.settleMs);
+          }
+        }
         finishStep(index, 'click', true, { detail: `clicked ${step.selector} at (${Math.round(cx)}, ${Math.round(cy)})`, handled: up.handled === true, elapsedMs: elapsed() });
       } else if (step.type === 'pointer') {
         const { x, y } = resolveStepXY(step, viewport);
@@ -3061,6 +3659,30 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           finishStep(index, 'screenshot', false, { error: 'checkpoint path escapes the out dir checkpoints/', elapsedMs: elapsed() });
           continue;
         }
+        // M978: effective fast-settle ms for this checkpoint (per-step
+        // settleMs wins over the runner-wide flag/default).
+        const effectiveStepSettleMs = step.settleMs !== null && step.settleMs !== undefined
+          && typeof step.settleMs === 'number' && Number.isFinite(step.settleMs)
+          ? step.settleMs
+          : ctxStepSettleMs;
+        // M1485: under the frozen-clock step pump the original capture
+        // pumps the effective screenshot settle through __advanceVirtual
+        // before capturing (clamped <= 200ms); mirror that with the exact
+        // frozen virtual pump + a presenting render, and pass 0 wall settle
+        // to captureSampleScreenshot so no wall sleep is duplicated.
+        if (frozenStepsActive) {
+          const pumpMs = Math.min(Math.max(Math.trunc(effectiveStepSettleMs), 0), STEP_TIMELINE_SCREENSHOT_SETTLE_MAX_MS);
+          if (pumpMs > 0) {
+            const vp = await frozenPumpStep(pumpMs);
+            if (vp.used && vp.ok) {
+              if (frozenTimeline) frozenTimeline.appliedStepPumpsMs[index] += pumpMs;
+              await frozenPresentNow();
+            } else if (vp.used && !vp.ok) {
+              finishStep(index, 'screenshot', false, { error: `frozen virtual pump failed: ${vp.error}`, checkpointName: step.name, elapsedMs: elapsed() });
+              continue;
+            }
+          }
+        }
         let shot = null;
         let shotError = null;
         try {
@@ -3069,9 +3691,11 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
             // (never ~60s on an animated canvas); per-step settleMs overrides
             // the runner-wide --step-screenshot-settle-ms (default 50).
             stepFastSettle: true,
-            stepSettleMs: typeof step.settleMs === 'number' && Number.isFinite(step.settleMs)
-              ? step.settleMs
-              : ctxStepSettleMs,
+            stepSettleMs: frozenStepsActive
+              ? 0
+              : (typeof step.settleMs === 'number' && Number.isFinite(step.settleMs)
+                ? step.settleMs
+                : ctxStepSettleMs),
             settleMs: c.settleMs,
             sleep: c.sleep,
           });
@@ -3096,6 +3720,16 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           });
           continue;
         }
+        // M1512: a checkpoint capture that fell back to canvas toDataURL is a
+        // failed step even when no error strings were recorded.
+        if (shot.fallback === true || shot.via === 'canvas-toDataURL') {
+          finishStep(index, 'screenshot', false, {
+            error: 'checkpoint capture fell back to canvas toDataURL (fallback rescue is not a passing checkpoint)',
+            checkpointName: step.name,
+            elapsedMs: elapsed(),
+          });
+          continue;
+        }
         let metrics = null;
         try {
           const mRes = await cdp.send('Runtime.evaluate', { expression: STEP_METRICS_EXPRESSION, returnByValue: true }, sessionId);
@@ -3114,12 +3748,6 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           });
           continue;
         }
-        // M978: effective fast-settle wall ms for this checkpoint (per-step
-        // settleMs wins over the runner-wide flag/default).
-        const effectiveStepSettleMs = step.settleMs !== null && step.settleMs !== undefined
-          && typeof step.settleMs === 'number' && Number.isFinite(step.settleMs)
-          ? step.settleMs
-          : ctxStepSettleMs;
         let writeError = null;
         try {
           mkdir(path.dirname(targetPath), { recursive: true });
@@ -3223,7 +3851,7 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
         let advError = null;
         try {
           await cdp.send('Runtime.evaluate', {
-            expression: `window.__airSampleStepAdvance = ${JSON.stringify({ frames: plan.frames, frameMs: plan.frameMs, ms: plan.ms, maxFrames: plan.maxFrames, budget: cappedBudget, yieldBatch: STEP_ADVANCE_YIELD_BATCH })};`,
+            expression: `window.__airSampleStepAdvance = ${JSON.stringify({ frames: plan.frames, frameMs: plan.frameMs, ms: plan.ms, exactMs: plan.exactMsTarget, maxFrames: plan.maxFrames, budget: cappedBudget, yieldBatch: STEP_ADVANCE_YIELD_BATCH })};`,
             returnByValue: true,
           }, sessionId);
           await cdp.send('Runtime.evaluate', {
@@ -3266,11 +3894,21 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
           ? Math.trunc(advValue.drainedFrames) : 0;
         const loopPaused = advValue.loopPaused === true;
         const loopRestarted = advValue.loopRestarted === true;
+        const loopWasStarted = advValue.loopWasStarted === true;
         const driverResynced = advValue.driverResynced === true;
-        const evidence = { scrubbed, drainedFrames, loopPaused, loopRestarted, driverResynced };
+        const evidence = { scrubbed, drainedFrames, loopPaused, loopRestarted, loopWasStarted, driverResynced };
         const detail = `advanced ${framesRun} frame(s) x ${plan.frameMs}ms`
           + (untilMet ? ' (until met)' : '')
           + (scrubbed ? '' : ' (clock not scrubbed)');
+        if (frozenStepsActive && frozenTimeline) {
+          // M1485: account the advance step's actual virtual pump so the
+          // post-steps delta (computed from the page's current instant) does
+          // not double-add it. Nominal planned ms sits in perStepPumpsMs.
+          const advStart = typeof advValue.startNowMs === 'number' && Number.isFinite(advValue.startNowMs) ? advValue.startNowMs : null;
+          const advNow = typeof advValue.simNowMs === 'number' && Number.isFinite(advValue.simNowMs) ? advValue.simNowMs : null;
+          const actualAdvanceMs = advStart !== null && advNow !== null ? Math.max(0, advNow - advStart) : 0;
+          frozenTimeline.appliedStepPumpsMs[index] += actualAdvanceMs;
+        }
         if (advValue.ok === true) {
           finishStep(index, 'advance', true, {
             detail, framesRun, simNowMs, untilMet, ...evidence, elapsedMs: elapsed(),
@@ -3281,6 +3919,19 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
             detail, framesRun, simNowMs, untilMet, ...evidence, elapsedMs: elapsed(),
           });
         }
+        // M1485 P1-2 defensive re-pause: an advance step must never leave
+        // the host loop running while frozen steps are active (the expression
+        // itself only restarts a loop it stopped; this covers any boot that
+        // somehow reports a running loop after the pump).
+        if (frozenStepsActive && frozenTimeline) {
+          const rePause = await pauseFrozenLoopInPage(cdp, sessionId);
+          if (rePause && rePause.ok === true && rePause.stopped === true) {
+            frozenTimeline.rePausedAfterAdvance = (frozenTimeline.rePausedAfterAdvance || 0) + 1;
+          } else if (rePause && rePause.ok === false && typeof rePause.error === 'string'
+            && rePause.error !== 'frozen-pause-unavailable' && rePause.error !== 'frozen-driver-unavailable') {
+            frozenTimeline.error = frozenTimeline.error || `frozen re-pause failed: ${rePause.error}`;
+          }
+        }
       } else {
         finishStep(index, step.type, false, { error: `unsupported step type ${step.type}`, elapsedMs: elapsed() });
       }
@@ -3289,7 +3940,51 @@ export async function executeRunnerSteps(ctx = {}, sanitizedSteps = [], startedA
     }
   }
 
-  return { steps, checkpoints, stepsPass: steps.every((s) => s.ok === true) && !timedOut, timedOut };
+  // M1485: post-steps exact horizon pump + presenting render. Runs after the
+  // step loop (even when a step failed, mirroring the original capture which
+  // still pumps advanceMs before its final screenshot). Uses the page's
+  // current virtual instant so explicit `advance` steps inside the sequence
+  // are accounted for without double-pumping: delta = target - currentNow.
+  if (frozenStepsActive && frozenTimeline) {
+    try {
+      const afterState = await readFrozenStateInPage(cdp, sessionId);
+      if (afterState && afterState.ok === true && typeof afterState.nowMs === 'number' && Number.isFinite(afterState.nowMs)) {
+        frozenTimeline.afterStepsVirtualMs = afterState.nowMs;
+      }
+      const postTarget = frozenTimeline.postStepsVirtualTarget;
+      if (postTarget !== null && typeof frozenTimeline.afterStepsVirtualMs === 'number') {
+        const delta = postTarget - frozenTimeline.afterStepsVirtualMs;
+        if (delta > 1e-9) {
+          const vp = await frozenPumpStep(delta);
+          if (vp.used && vp.ok) {
+            frozenTimeline.postStepsPumpedMs = delta;
+          } else if (vp.used && !vp.ok) {
+            frozenTimeline.error = `post-steps frozen pump failed: ${vp.error}`;
+          } else {
+            frozenTimeline.error = frozenTimeline.error || 'post-steps frozen pump unavailable';
+          }
+        } else if (delta < -1e-9) {
+          frozenTimeline.overshootMs = -delta;
+        }
+      }
+      // Present the pumped pose at the final instant before the screenshot.
+      await frozenPresentNow();
+      const finalState = await readFrozenStateInPage(cdp, sessionId);
+      if (finalState && finalState.ok === true && typeof finalState.nowMs === 'number' && Number.isFinite(finalState.nowMs)) {
+        frozenTimeline.finalVirtualMs = finalState.nowMs;
+        if (postTarget !== null) {
+          frozenTimeline.overshootMs = Math.max(0, finalState.nowMs - postTarget);
+          frozenTimeline.withinOneFrame = frozenTimeline.overshootMs <= STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS;
+        }
+      }
+    } catch (err) {
+      frozenTimeline.error = String(err && err.message ? err.message : err).slice(0, 300);
+    }
+  }
+
+  const result = { steps, checkpoints, stepsPass: steps.every((s) => s.ok === true) && !timedOut, timedOut };
+  if (frozenTimeline) result.virtualTimeline = frozenTimeline;
+  return result;
 }
 
 
@@ -3364,6 +4059,10 @@ export async function captureSampleInChrome(options, deps = {}) {
     profileCleanupCallerOwned: !ownsUserDataDir,
     profileCleanupPath: userDataDir,
   };
+  // M1485: tracks whether the in-page frozen boot loop was paused for the
+  // scripted steps so the finally block always resumes it after the late poll.
+  let frozenLoopPausedInPage = false;
+  let cdpSessionId = null;
 
   try {
     child = spawnFn(options.chromePath, chromeArgs, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -3438,7 +4137,9 @@ export async function captureSampleInChrome(options, deps = {}) {
     const targets = await cdp.send('Target.getTargets');
     const pageTarget = (targets.targetInfos || []).find((t) => t.type === 'page');
     if (!pageTarget) throw new Error('No page target found in Chrome');
-    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: pageTarget.targetId, flatten: true });
+    const attachedTarget = await cdp.send('Target.attachToTarget', { targetId: pageTarget.targetId, flatten: true });
+    const sessionId = attachedTarget && attachedTarget.sessionId ? attachedTarget.sessionId : null;
+    cdpSessionId = sessionId;
 
     const consoleMessages = partial.consoleMessages;
     const pageErrors = partial.pageErrors;
@@ -3489,6 +4190,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       '    audioRequested: typeof s.audioRequested === "boolean" ? s.audioRequested : null,',
       '    embedded: typeof s.embedded === "boolean" ? s.embedded : null,',
       '    frozenClockMs: typeof s.frozenClockMs === "number" ? s.frozenClockMs : null,',
+      '    pauseFrozenOnReady: typeof s.pauseFrozenOnReady === "boolean" ? s.pauseFrozenOnReady : null,',
       '    minGameAgeMs: typeof s.minGameAgeMs === "number" ? s.minGameAgeMs : null,',
       '    gameAgeMs: typeof s.gameAgeMs === "number" ? s.gameAgeMs : null,',
       '    gameAgePumpedFrames: typeof s.gameAgePumpedFrames === "number" ? s.gameAgePumpedFrames : null,',
@@ -3507,6 +4209,13 @@ export async function captureSampleInChrome(options, deps = {}) {
         if (sample.error) break;
       }
       await sleep(100);
+    }
+    if (sample && sample.pauseFrozenOnReady === true) {
+      // M1485 R3: the page paused its frozen boot loop at readiness for
+      // frozen step-bearing timeline runs; ensure captureSampleInChrome's
+      // finally resumes it after the screenshot even if step execution is
+      // skipped or fails before returning a virtualTimeline record.
+      frozenLoopPausedInPage = true;
     }
     if (!sample || sample.ready !== true) {
       timedOut = !(sample && sample.error);
@@ -3538,6 +4247,28 @@ export async function captureSampleInChrome(options, deps = {}) {
       ? options.__sanitizedSteps
       : (options.steps === undefined ? null : sanitizeSteps(options.steps));
     if (Array.isArray(stepsInput)) {
+      // M1485: frozen-clock steps pump context. When the page reported a
+      // frozen clock seed, executeRunnerSteps pauses the boot host loop,
+      // pumps wait/click-settle/screenshot settles by exact virtual ms, and
+      // pumps the post-steps target (resolved from options.__frozenTimeline /
+      // options.advanceMs / options.postStepsVirtualTarget) before the final
+      // screenshot. The host loop is resumed in finally after the late poll.
+      const resolvedTimeline = isObjectLike(options.__frozenTimeline)
+        ? options.__frozenTimeline
+        : resolveFrozenTimelineOptions(options, stepsInput);
+      const frozenPumpCtx = sample && typeof sample.frozenClockMs === 'number' && Number.isFinite(sample.frozenClockMs)
+        ? {
+          enabled: true,
+          seedMs: sample.frozenClockMs,
+          postStepsVirtualTarget: resolvedTimeline
+            ? resolvedTimeline.postStepsVirtualTarget
+            : sanitizePostStepsVirtualTarget(options.postStepsVirtualTarget),
+          expectedTotalVirtualMs: resolvedTimeline ? resolvedTimeline.expectedTotalVirtualMs : null,
+          preStepsMinGameAgeMs: resolvedTimeline ? resolvedTimeline.preStepsMinGameAgeMs : null,
+          virtualStepMs: resolvedTimeline ? resolvedTimeline.virtualStepMs : STEP_TIMELINE_DEFAULT_VIRTUAL_STEP_MS,
+          perStepPumpsMs: resolvedTimeline ? resolvedTimeline.perStepPumpsMs.slice() : null,
+        }
+        : null;
       try {
         stepsResult = await executeRunnerSteps({
           cdp,
@@ -3551,6 +4282,7 @@ export async function captureSampleInChrome(options, deps = {}) {
           settleMaxPolls: options.settleMaxPolls,
           settleMs: options.settleMs,
           stepScreenshotSettleMs: options.stepScreenshotSettleMs,
+          frozenPump: frozenPumpCtx,
         }, stepsInput, Date.now());
       } catch (err) {
         stepsResult = {
@@ -3570,13 +4302,17 @@ export async function captureSampleInChrome(options, deps = {}) {
       partial.checkpoints = stepsResult.checkpoints;
       partial.stepsTimedOut = stepsResult.timedOut === true;
       partial.stepsCount = stepsInput.length;
+      if (isObjectLike(stepsResult.virtualTimeline)) {
+        partial.frozenTimeline = stepsResult.virtualTimeline;
+        if (stepsResult.virtualTimeline.loopPaused === true) frozenLoopPausedInPage = true;
+      }
     }
 
     // Screenshot after a compositor-presented frame (retry + canvas toDataURL fallback).
     // Capture provenance (`via`, `attempts`, `errors`) travels into the report so a fallback
     // rescue or a fail-closed empty capture is auditable instead of silently swallowed.
     let screenshotBytes = null;
-    let screenshotMeta = { via: null, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null }, settleMs: sanitizeSettleMs(options.settleMs) ?? 0 };
+    let screenshotMeta = { via: null, fallback: false, attempts: 0, errors: [], stageBacking: { width: null, height: null, canvasId: null }, settle: { stable: null, polls: null }, settleMs: sanitizeSettleMs(options.settleMs) ?? 0 };
     try {
       const shot = await captureSampleScreenshot(cdp, sessionId, {
         settleStableReads: options.settleStableReads,
@@ -3588,6 +4324,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       if (shot && typeof shot === 'object') {
         screenshotMeta = {
           via: typeof shot.via === 'string' ? shot.via : null,
+          fallback: shot.fallback === true || shot.via === 'canvas-toDataURL',
           attempts: typeof shot.attempts === 'number' && Number.isFinite(shot.attempts) ? shot.attempts : 0,
           errors: Array.isArray(shot.errors) ? shot.errors.slice(0, 8) : [],
           stageBacking: isObjectLike(shot.stageBacking) ? shot.stageBacking : { width: null, height: null, canvasId: null },
@@ -3599,6 +4336,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       screenshotBytes = null;
       screenshotMeta = {
         via: null,
+        fallback: false,
         attempts: 0,
         errors: [err && err.message ? String(err.message) : String(err)],
         stageBacking: { width: null, height: null, canvasId: null },
@@ -3659,6 +4397,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       stepsPass: stepsResult ? stepsResult.stepsPass : null,
       stepsTimedOut: stepsResult ? stepsResult.timedOut === true : false,
       stepsCount: stepsResult ? stepsResult.steps.length : 0,
+      ...(isObjectLike(partial.frozenTimeline) ? { frozenTimeline: partial.frozenTimeline } : {}),
       profileCleanup: null,
       profileCleanupKept: options.keepProfile === true,
       profileCleanupCallerOwned: !ownsUserDataDir,
@@ -3688,6 +4427,9 @@ export async function captureSampleInChrome(options, deps = {}) {
           checkpoints: partial.checkpoints ?? err.partial.checkpoints ?? null,
           stepsTimedOut: partial.stepsTimedOut === true || err.partial.stepsTimedOut === true,
           stepsCount: partial.stepsCount ?? err.partial.stepsCount ?? 0,
+          ...(isObjectLike(partial.frozenTimeline) || isObjectLike(err.partial.frozenTimeline)
+            ? { frozenTimeline: partial.frozenTimeline ?? err.partial.frozenTimeline ?? null }
+            : {}),
           profileCleanup: partial.profileCleanup ?? err.partial.profileCleanup ?? null,
           profileCleanupKept: partial.profileCleanupKept === true || err.partial.profileCleanupKept === true,
           profileCleanupCallerOwned: partial.profileCleanupCallerOwned === true || err.partial.profileCleanupCallerOwned === true,
@@ -3698,6 +4440,15 @@ export async function captureSampleInChrome(options, deps = {}) {
     }
     throw err;
   } finally {
+    // M1485: resume the frozen boot host loop paused for scripted steps
+    // (after the final screenshot and late sample poll so no host rAF tick
+    // could drift the captured virtual instant).
+    if (frozenLoopPausedInPage && cdp) {
+      try {
+        await cdp.send('Runtime.evaluate', { expression: STEP_FROZEN_RESUME_EXPRESSION, returnByValue: true }, cdpSessionId);
+      } catch { /* best-effort resume before teardown */ }
+      frozenLoopPausedInPage = false;
+    }
     try { if (cdp) cdp.close(); } catch { /* ignore */ }
     try {
       await terminateChromeChild(child, exitPromise, options.killTimeoutMs ?? 3000, { spawnError, exited });
@@ -3733,7 +4484,22 @@ export function buildRunnerUrl(serverUrl, options) {
   params.set('width', String(positiveInt(options.width, DEFAULT_RUNNER_VIEWPORT.width)));
   params.set('height', String(positiveInt(options.height, DEFAULT_RUNNER_VIEWPORT.height)));
   params.set('dpr', String(positiveNumber(options.dpr, DEFAULT_RUNNER_VIEWPORT.dpr)));
-  params.set('min-frames', String(positiveInt(options.minFrames, DEFAULT_MIN_FRAMES)));
+  // M1485 P1-1: frozen step-bearing timeline runs default min-frames to 1
+  // when the caller left minFrames unset (explicit minFrames always wins).
+  const urlTimeline = isObjectLike(options.__frozenTimeline)
+    ? options.__frozenTimeline
+    : resolveFrozenTimelineOptions(options, Array.isArray(options.__sanitizedSteps) ? options.__sanitizedSteps : null);
+  params.set('min-frames', String(resolveEffectiveMinFrames(options, urlTimeline)));
+  // M1485 R3: pause-frozen-on-ready for frozen step-bearing timeline runs
+  // only (perStepPumpsMs.length > 0): the page stops its frozen boot frame
+  // loop at readiness BEFORE sample.ready is published, so host rAF ticks
+  // during the runner's ready poll + DOM probe window cannot advance the
+  // frozen clock past the seed. Zero-step legacy frozen runs never receive
+  // this query parameter.
+  const pauseFrozenOnReady = isObjectLike(urlTimeline)
+    && Array.isArray(urlTimeline.perStepPumpsMs)
+    && urlTimeline.perStepPumpsMs.length > 0;
+  if (pauseFrozenOnReady) params.set('pause-frozen-on-ready', '1');
   params.set('timeout-ms', String(positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS)));
   params.set('script-errors', options.scriptErrors === 'record' ? 'record' : 'throw');
   params.set('preserve-drawing-buffer', options.preserveDrawingBuffer === false ? '0' : '1');
@@ -3765,8 +4531,11 @@ export function buildRunnerUrl(serverUrl, options) {
     params.set('frozen-clock', String(frozenClockMs));
   }
   // M938: game-age gate on request only (sanitised; 0/default stays
-  // implicit so the runner page's resolved default applies).
-  const minGameAgeMs = sanitizeMinGameAgeMs(options.minGameAgeMs);
+  // implicit so the runner page's resolved default applies). M1485: an
+  // explicit pre-steps readiness gate (`preStepsMinGameAgeMs`) wins over the
+  // legacy `minGameAgeMs` value for the runner URL.
+  const explicitPreStepsAge = sanitizeMinGameAgeMs(options.preStepsMinGameAgeMs);
+  const minGameAgeMs = explicitPreStepsAge !== null ? explicitPreStepsAge : sanitizeMinGameAgeMs(options.minGameAgeMs);
   if (minGameAgeMs !== null && minGameAgeMs > 0) {
     params.set('min-game-age-ms', String(minGameAgeMs));
   }
@@ -3813,6 +4582,24 @@ export async function runSample(options = {}, deps = {}) {
     outDir: outPaths.outDir,
     screenshotPath: outPaths.screenshotPath,
   };
+  // M1485: resolve the frozen-clock steps timeline once (before the runner
+  // URL is built) so the boot readiness gate receives ONLY the pre-steps
+  // target (min-game-age-ms) while the post-steps target rides into
+  // captureSampleInChrome -> executeRunnerSteps. Unset/legacy invocations
+  // (no advanceMs/postStepsVirtualTarget/virtualTimeline) resolve to null
+  // and keep their documented `--min-game-age-ms` behavior.
+  const resolvedFrozenTimeline = resolveFrozenTimelineOptions(effectiveOptions, sanitizedSteps);
+  if (resolvedFrozenTimeline) {
+    effectiveOptions.__frozenTimeline = resolvedFrozenTimeline;
+    effectiveOptions.preStepsMinGameAgeMs = resolvedFrozenTimeline.preStepsMinGameAgeMs;
+    effectiveOptions.minGameAgeMs = resolvedFrozenTimeline.preStepsMinGameAgeMs;
+    effectiveOptions.postStepsVirtualTarget = resolvedFrozenTimeline.postStepsVirtualTarget;
+    // M1485 P1-1: frozen step-bearing cells default minFrames to 1 when the
+    // caller did not set it (seed frame only -> first click at seed).
+    if (effectiveOptions.minFrames === undefined || effectiveOptions.minFrames === null) {
+      effectiveOptions.minFrames = resolveEffectiveMinFrames(effectiveOptions, resolvedFrozenTimeline);
+    }
+  }
 
   const writeOutputs = (report, screenshotBytes) => {
     fs.mkdirSync(path.dirname(outPaths.reportPath), { recursive: true });
@@ -3916,6 +4703,7 @@ export async function runSample(options = {}, deps = {}) {
       steps: (captured && Array.isArray(captured.steps)) ? captured.steps : null,
       checkpoints: (captured && Array.isArray(captured.checkpoints)) ? captured.checkpoints : null,
       stepsTimedOut: captured && captured.stepsTimedOut === true,
+      ...(captured && isObjectLike(captured.frozenTimeline) ? { frozenTimeline: captured.frozenTimeline } : {}),
     }, effectiveOptions);
   } catch (err) {
     const partial = err && typeof err === 'object' && err.partial && typeof err.partial === 'object' ? err.partial : {};
@@ -3942,6 +4730,7 @@ export async function runSample(options = {}, deps = {}) {
       steps: Array.isArray(partial.steps) ? partial.steps : null,
       checkpoints: Array.isArray(partial.checkpoints) ? partial.checkpoints : null,
       stepsTimedOut: partial.stepsTimedOut === true,
+      ...(isObjectLike(partial.frozenTimeline) ? { frozenTimeline: partial.frozenTimeline } : {}),
       runnerError: err && err.message ? err.message : String(err),
     }, effectiveOptions);
     if (err && err.code) report.captureErrorCode = String(err.code);

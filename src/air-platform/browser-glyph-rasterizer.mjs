@@ -16,18 +16,30 @@
  * 结果按既有顺序原样采用（浏览器注入工厂不受影响）。
  *
  * 位图约定：
- * - 每个字形位图是正方形 cell + 四周 padding：width = height = ceil(sizePx) + 2 * padding；
- * - 文本绘制原点（字形基线左端）位于位图内 (bearingX, baselineY) = (padding, height - padding)；
+ * - 每个字形位图水平方向为 ceil(sizePx) + 两侧 padding：width = ceil(sizePx) + 2 * padding；
+ *   垂直方向按真实字形度量留白：基线上方 ascentRoom，下方 descentRoom（至少
+ *   ceil(sizePx * 0.25)，且始终比 measureText 量到的降部多留 >= 1px 安全边），
+ *   height = ascentRoom + descentRoom；因而降部字形（拉丁 g/y、CJK 降笔）不会被画布底边硬裁切；
+ * - 文本绘制原点（字形基线左端）位于位图内 (bearingX, baselineY) = (padding, ascentRoom)；
+ *   fillText 严格画在该锚点，返回的 bearingX/baselineY 即 glyph-atlas addGlyphFromPlatform
+ *   的 pen 锚点（quad.x = penX - bearingX，quad.y = baselineScreenY - baselineY），
+ *   所以改变垂直留白不移动字形在屏幕上的落点；
  * - 返回 data 为 width*height 的 alpha 通道（Uint8Array，每像素 1 字节，0..255）；
  * - 返回 source 为该离屏 canvas（可上传 WebGL 纹理的位图源，满足 platform-contract）。
  */
 
 export const DEFAULT_GLYPH_PADDING = 2;
+// Baseline 下方最小降部留白（相对 sizePx 的比例）：即使字体度量报 0 降部
+// （数字、CJK 方框字），也预留安全区避免贴底裁切。
+export const MIN_GLYPH_DESCENT_RATIO = 0.25;
+// measureText 实测 ascent/descent 的钳制上限（相对 sizePx）：敌意/异常度量
+// 不得把画布尺寸放大到多 GB 分配。
+export const MAX_GLYPH_METRIC_RATIO = 1.4;
 
-// Canvas backing-store ceiling used as a fail-closed bound on the square
-// glyph cell (width/height are both ceil(sizePx) + 2*padding). Real fonts
-// never approach this; the bound only stops absurd sizePx values from
-// turning into multi-gigabyte allocations.
+// Canvas backing-store ceiling used as a fail-closed bound on the glyph cell
+// (width is ceil(sizePx) + 2*padding; height is the metrics-driven vertical
+// cell below). Real fonts never approach this; the bound only stops absurd
+// sizePx values from turning into multi-gigabyte allocations.
 const MAX_GLYPH_CELL = 4096;
 
 function normalizeFontDescriptor(font) {
@@ -101,6 +113,58 @@ export function buildGlyphFontString(font) {
   }
   const { family, weight, style, sizePx } = descriptor;
   return `${style} ${weight} ${sizePx}px ${quoteFamily(family)}`;
+}
+
+function readBoundedMetric(metrics, keys, limit) {
+  for (const key of keys) {
+    let raw;
+    try {
+      raw = metrics[key];
+    } catch {
+      continue;
+    }
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+      return raw > limit ? limit : raw;
+    }
+  }
+  return 0;
+}
+
+// Metrics-driven vertical cell: reserve at least sizePx above the baseline
+// (plus 1px safety beyond measured ink ascent) and at least
+// ceil(sizePx * MIN_GLYPH_DESCENT_RATIO) below it (plus 1px safety beyond
+// measured ink descent). Missing/throwing/hostile measureText degrades to the
+// deterministic floor instead of failing the rasterization.
+function measureVerticalCell(ctx, text, sizePx) {
+  const limit = sizePx * MAX_GLYPH_METRIC_RATIO;
+  let metrics = null;
+  if (ctx && typeof ctx.measureText === 'function') {
+    try {
+      const measured = ctx.measureText(text);
+      if (measured && typeof measured === 'object') metrics = measured;
+    } catch {
+      metrics = null;
+    }
+  }
+  const measuredAscent = metrics === null
+    ? 0
+    : readBoundedMetric(metrics, ['actualBoundingBoxAscent', 'fontBoundingBoxAscent'], limit);
+  const measuredDescent = metrics === null
+    ? 0
+    : readBoundedMetric(metrics, ['actualBoundingBoxDescent', 'fontBoundingBoxDescent'], limit);
+  const ascentRoom = Math.ceil(Math.max(sizePx, measuredAscent > 0 ? measuredAscent + 1 : 0));
+  const descentRoom = Math.max(
+    Math.ceil(sizePx * MIN_GLYPH_DESCENT_RATIO),
+    Math.ceil(measuredDescent) + 1,
+  );
+  return { ascentRoom, descentRoom };
+}
+
+function applyContextState(ctx, fontString) {
+  ctx.font = fontString;
+  ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'left';
+  ctx.fillStyle = '#000000';
 }
 
 function isDetachedBuffer(buffer) {
@@ -268,28 +332,48 @@ export function createGlyphRasterizer(options = {}) {
   function rasterizeUncached(codePoint, descriptor, key, fontString) {
     const cell = Math.ceil(descriptor.sizePx);
     const width = cell + padding * 2;
-    const height = cell + padding * 2;
-    if (!Number.isSafeInteger(width) || width > MAX_GLYPH_CELL || !Number.isSafeInteger(height) || height > MAX_GLYPH_CELL) {
+    // Pre-measure baseline cell: horizontal width plus the minimum descent
+    // headroom floor. Measured metrics can only grow the vertical cell; the
+    // canvas is resized below when they do.
+    const baseHeight = cell + Math.max(Math.ceil(descriptor.sizePx * MIN_GLYPH_DESCENT_RATIO), 1);
+    if (!Number.isSafeInteger(width) || width > MAX_GLYPH_CELL || !Number.isSafeInteger(baseHeight) || baseHeight > MAX_GLYPH_CELL) {
       throw new RangeError('GlyphRasterizer.rasterizeGlyph: font.sizePx exceeds the maximum glyph canvas size');
     }
-    const bearingX = padding;
-    const baselineY = height - padding;
 
-    const canvas = createOffscreenCanvas(width, height);
+    const canvas = createOffscreenCanvas(width, baseHeight);
     if (typeof canvas.getContext !== 'function') {
       throw new Error('GlyphRasterizer: offscreen canvas has no getContext()');
     }
-    const ctx = canvas.getContext('2d');
+    let ctx = canvas.getContext('2d');
     if (!ctx) {
       throw new Error('GlyphRasterizer: 2D context unavailable on offscreen canvas');
     }
 
-    ctx.font = fontString;
-    ctx.textBaseline = 'alphabetic';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#000000';
-    if (typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, width, height);
+    applyContextState(ctx, fontString);
     const text = String.fromCodePoint(codePoint);
+    const { ascentRoom, descentRoom } = measureVerticalCell(ctx, text, descriptor.sizePx);
+    const height = ascentRoom + descentRoom;
+    if (!Number.isSafeInteger(height) || height > MAX_GLYPH_CELL) {
+      throw new RangeError('GlyphRasterizer.rasterizeGlyph: font.sizePx exceeds the maximum glyph canvas size');
+    }
+    const bearingX = padding;
+    const baselineY = ascentRoom;
+
+    if (height !== baseHeight) {
+      // Resizing a real canvas (and the wx ShimCanvas) resets the 2D context
+      // state, so re-acquire the context and re-apply the draw settings.
+      canvas.height = height;
+      if (typeof canvas.getContext === 'function') {
+        const fresh = canvas.getContext('2d');
+        if (fresh) ctx = fresh;
+      }
+      if (!ctx) {
+        throw new Error('GlyphRasterizer: 2D context unavailable on offscreen canvas');
+      }
+      applyContextState(ctx, fontString);
+    }
+
+    if (typeof ctx.clearRect === 'function') ctx.clearRect(0, 0, width, height);
     if (typeof ctx.fillText === 'function') ctx.fillText(text, bearingX, baselineY);
 
     if (typeof ctx.getImageData !== 'function') {

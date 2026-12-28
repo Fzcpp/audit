@@ -33,16 +33,156 @@
  *   - limits: no complex shaping (GSUB), no lazy byte loading, and host `platform.loadFont` has
  *     no weight/style parameters (see font-faces.mjs header).
  *
+ * FontAsset metrics mode (M1498, additive; runtime read-only truth from air-font/font-asset.mjs):
+ *   - `options.fontAsset` (decoded FontAsset object, encode-shape object, descriptor
+ *     `{ family?, asset | fontAsset | bytes }`, or raw FAF1 Uint8Array/ArrayBuffer) and
+ *     `options.fontAssets` (family -> asset map, Map, ordered array, or a single asset) supply
+ *     baked metrics/advances/kerns. Raw FAF1 bytes are decoded once via `decodeFontAsset`;
+ *     plain objects are canonicalized through `encodeFontAsset` -> `decodeFontAsset` so sparse
+ *     tables are sorted and validated identically to binary input.
+ *   - Units: FAF1 stores advances, kern deltas and face metrics in px at the baked
+ *     `asset.fontSizePx` (see font-asset.mjs header + tools/font-asset-bake). A requested
+ *     `sizePx` therefore scales by `sizePx / asset.fontSizePx` (which equals design-unit
+ *     ratios when the asset was baked at `fontSizePx === unitsPerEm`); header `unitsPerEm` is
+ *     reported verbatim. Descent is a positive magnitude like the shaper contract, so
+ *     `lineHeightPx = ascentPx + descentPx + lineGapPx` (FAF1 lineGap may be negative, matching
+ *     shaper's `lineHeight - (ascent + descent)` convention).
+ *   - Provider precedence: explicit `options.metricsProvider` override > FontAsset provider >
+ *     shaper-backed provider (`fontFaces`/`fontBytes`) > legacy deterministic fallback.
+ *     FontAsset mode does not require a wasm shaper when no raw face bytes are opened.
+ *   - Coverage is never guessed: an asset covers a code point only when
+ *     `advanceForCodePoint(asset, cp)` is a finite number AND (when the asset carries a
+ *     non-empty `coverageIntervals` table) `codePointInIntervals(asset.coverageIntervals, cp)`
+ *     is true. Uncovered code points walk the supplied FontAsset fallback chain; when every
+ *     supplied asset lacks the glyph, strict mode (default `strictFontAsset: true`) throws a
+ *     `FontAssetMissingAdvanceError` (RangeError carrying codePoint/family) instead of the
+ *     legacy `sizePx * 0.5` guess. `strictFontAsset: false` opts into shaper-backed real
+ *     metrics for uncovered glyphs when a shaper face is open; it still never returns the
+ *     deterministic `0.5em` fallback.
+ *   - In FontAsset mode `measureText` uses the baked real line height instead of the legacy
+ *     `1.2em` guess; shaper/fake-provider/no-face modes keep their legacy defaults (pinned by
+ *     existing assembly tests).
+ *
  * All host access (font bytes, rasterizer, wasm) is injected; no ambient globals are read.
  */
 
 import { createFontShaper } from '../air-font/font-shaper.mjs';
 import { createGlyphAtlas, emitGlyphQuads as emitGlyphQuadsImpl } from '../air-font/glyph-atlas.mjs';
 import { layoutText as layoutTextImpl } from '../air-font/text-layout.mjs';
+import {
+  advanceForCodePoint,
+  codePointInIntervals,
+  decodeFontAsset,
+  encodeFontAsset,
+  kernForPair,
+} from '../air-font/font-asset.mjs';
 import { parseFontFamilyList, fontHasCodePoint } from '../air-font-stack/index.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { trackAtlasMutations } from './atlas-tracker.mjs';
 import { createMultiFaceResolver, normalizeFontFaceOptions, fontStyleFallbackOrder } from './font-faces.mjs';
+
+export const FONT_ASSET_MISSING_ADVANCE_CODE = 'AIR_FONT_ASSET_MISSING_ADVANCE';
+
+/**
+ * Fail-closed FontAsset coverage error (M1498): thrown when no supplied FontAsset
+ * covers a requested code point. Extends RangeError and carries the missing code
+ * point and requested family so callers branch on structure instead of parsing text.
+ */
+export class FontAssetMissingAdvanceError extends RangeError {
+  constructor(details = {}) {
+    const cp = Number.isInteger(details.codePoint) ? details.codePoint : null;
+    const cpHex = cp === null ? null : `U+${cp.toString(16).toUpperCase()}`;
+    const raw = details.rawCodePoint !== undefined ? details.rawCodePoint : details.codePoint;
+    const family = typeof details.family === 'string' && details.family ? details.family : 'font';
+    const checked = Array.isArray(details.checkedAssetFamilies) ? details.checkedAssetFamilies : [];
+    const label = cp === null ? `invalid code point ${String(raw)}` : `code point ${cpHex} (${cp})`;
+    const checkedText = checked.length > 0 ? ` (checked FontAssets: ${checked.join(', ')})` : '';
+    super(`no FontAsset advance for ${label} in family "${family}"${checkedText}`);
+    this.name = 'FontAssetMissingAdvanceError';
+    this.code = FONT_ASSET_MISSING_ADVANCE_CODE;
+    this.errorCode = FONT_ASSET_MISSING_ADVANCE_CODE;
+    this.codePoint = cp;
+    this.codePointHex = cpHex;
+    this.rawCodePoint = raw;
+    this.family = family;
+    this.requestedFamilies = Array.isArray(details.requestedFamilies) ? details.requestedFamilies.slice() : [];
+    this.checkedAssetFamilies = checked.slice();
+    this.details = {
+      codePoint: cp,
+      codePointHex: cpHex,
+      rawCodePoint: raw,
+      family,
+      requestedFamilies: this.requestedFamilies.slice(),
+      checkedAssetFamilies: checked.slice(),
+    };
+  }
+}
+
+function isBinaryFontAssetInput(value) {
+  if (value instanceof Uint8Array || value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
+  return typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer;
+}
+
+function normalizeFontAssetFamilyKey(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+}
+
+// Descriptor form `{ family?, asset | fontAsset | bytes }`. A FontAsset object itself always
+// carries `codePoints`/`advances`, so it is never mistaken for a descriptor.
+function unwrapFontAssetDescriptor(rawInput) {
+  if (rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput) && !isBinaryFontAssetInput(rawInput)
+    && rawInput.codePoints === undefined && rawInput.advances === undefined
+    && (rawInput.asset !== undefined || rawInput.fontAsset !== undefined || rawInput.bytes !== undefined)) {
+    const input = rawInput.asset !== undefined
+      ? rawInput.asset
+      : (rawInput.fontAsset !== undefined ? rawInput.fontAsset : rawInput.bytes);
+    const family = typeof rawInput.family === 'string'
+      ? rawInput.family
+      : (typeof rawInput.fontFamily === 'string' ? rawInput.fontFamily : undefined);
+    return { input, family };
+  }
+  return { input: rawInput, family: undefined };
+}
+
+function explicitFontAssetFamily(rawInput) {
+  if (rawInput && typeof rawInput === 'object' && !isBinaryFontAssetInput(rawInput) && !Array.isArray(rawInput)) {
+    const family = rawInput.family !== undefined ? rawInput.family : rawInput.fontFamily;
+    if (typeof family === 'string' && family.trim() !== '') return family.trim();
+  }
+  return null;
+}
+
+function normalizeFontAssetValue(input, label) {
+  if (isBinaryFontAssetInput(input)) {
+    try {
+      return decodeFontAsset(input);
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAssemblyFontEngine: ${label} is not valid FAF1 FontAsset bytes: ${errorMessage(err)}`,
+        { cause: err },
+      );
+    }
+  }
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    try {
+      // Canonical round-trip: sorts sparse tables, normalizes kern/interval shapes and
+      // validates every field through the same codec that produced the bytes.
+      return decodeFontAsset(encodeFontAsset(input));
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAssemblyFontEngine: ${label} is not a valid FontAsset object: ${errorMessage(err)}`,
+        { cause: err },
+      );
+    }
+  }
+  throw airAssemblyError(
+    AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+    `createAssemblyFontEngine: ${label} must be a FontAsset object or FAF1 bytes (Uint8Array/ArrayBuffer)`,
+  );
+}
 
 export function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -644,6 +784,18 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
  * @param {string} [options.fontFamily]
  * @param {number} [options.defaultFontSizePx]
  * @param {object} [options.metricsProvider] explicit override { getAdvance, getMetrics, getKern? }
+ *   (wins over FontAsset and shaper metrics; FontAsset options are still validated)
+ * @param {object|Uint8Array|ArrayBuffer} [options.fontAsset] FontAsset (decoded object, encode-shape
+ *   object, `{ family?, asset|fontAsset|bytes }` descriptor, or raw FAF1 bytes) backing the
+ *   metrics provider in FontAsset mode (M1498)
+ * @param {object|Array|Map} [options.fontAssets] additional FontAssets for family lookup and the
+ *   missing-glyph fallback chain: `{ family: assetOrBytes }` map, Map, ordered array, or a single
+ *   asset; when every supplied asset lacks a code point strict mode throws
+ *   `FontAssetMissingAdvanceError` instead of guessing `0.5em`
+ * @param {string} [options.fontAssetFamily] explicit family binding for `options.fontAsset`
+ * @param {boolean} [options.strictFontAsset=true] when true (default whenever a FontAsset is
+ *   supplied) uncovered code points throw instead of delegating; false opts into shaper-backed
+ *   real metrics for uncovered glyphs when a shaper face is open (never the 0.5em fallback)
  * @param {function} [options.resolveFontFamilyList] StyleResolver font-family intern lookup
  *   `(ref) => raw CSS font-family string | null`; lets style records carrying `fontFamilyStrId`
  *   resolve their complete family list
@@ -688,6 +840,75 @@ export function createAssemblyFontEngine(options = {}) {
   const loadTargets = [];
   let multiResolver = null;
 
+  // FontAsset options (M1498): normalized once into an ordered entry list:
+  //   { family: string | null, familyKey: string | null, asset: decodedFontAsset, label }
+  // `fontAsset` is the primary asset; `fontAssets` adds family-bound or fallback assets.
+  const fontAssetEntries = [];
+  let fontAssetPrimaryEntry = null;
+  const fontAssetOptionActive = (options.fontAsset !== undefined && options.fontAsset !== null)
+    || (options.fontAssets !== undefined && options.fontAssets !== null);
+  if (fontAssetOptionActive) {
+    const pushFontAssetEntry = (rawInput, familyHint, label) => {
+      const unwrapped = unwrapFontAssetDescriptor(rawInput);
+      const asset = normalizeFontAssetValue(unwrapped.input, label);
+      const hinted = typeof familyHint === 'string' && familyHint.trim() !== '' ? familyHint.trim() : null;
+      const explicit = hinted || (typeof unwrapped.family === 'string' && unwrapped.family.trim() !== ''
+        ? unwrapped.family.trim()
+        : null) || explicitFontAssetFamily(unwrapped.input);
+      const entry = {
+        family: explicit,
+        familyKey: explicit ? normalizeFontAssetFamilyKey(explicit) : null,
+        asset,
+        label,
+      };
+      fontAssetEntries.push(entry);
+      return entry;
+    };
+    if (options.fontAsset !== undefined && options.fontAsset !== null) {
+      const familyHint = typeof options.fontAssetFamily === 'string' && options.fontAssetFamily.trim() !== ''
+        ? options.fontAssetFamily
+        : null;
+      fontAssetPrimaryEntry = pushFontAssetEntry(options.fontAsset, familyHint, 'options.fontAsset');
+    }
+    if (options.fontAssets !== undefined && options.fontAssets !== null) {
+      const rawAssets = options.fontAssets;
+      if (Array.isArray(rawAssets)) {
+        for (let i = 0; i < rawAssets.length; i += 1) {
+          pushFontAssetEntry(rawAssets[i], null, `options.fontAssets[${i}]`);
+        }
+      } else if (typeof Map !== 'undefined' && rawAssets instanceof Map) {
+        let index = 0;
+        for (const [family, value] of rawAssets) {
+          pushFontAssetEntry(value, typeof family === 'string' ? family : null, `options.fontAssets entry ${index}`);
+          index += 1;
+        }
+      } else if (isBinaryFontAssetInput(rawAssets)
+        || (rawAssets && typeof rawAssets === 'object'
+          && (rawAssets.codePoints !== undefined || rawAssets.advances !== undefined))) {
+        pushFontAssetEntry(rawAssets, null, 'options.fontAssets');
+      } else if (rawAssets && typeof rawAssets === 'object') {
+        const keys = Object.keys(rawAssets);
+        for (let i = 0; i < keys.length; i += 1) {
+          pushFontAssetEntry(rawAssets[keys[i]], keys[i], `options.fontAssets[${JSON.stringify(keys[i])}]`);
+        }
+      } else {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+          'createAssemblyFontEngine: options.fontAssets must be an object map, Map, array of FontAssets/FAF1 bytes, or a single FontAsset',
+        );
+      }
+    }
+    if (fontAssetEntries.length === 0) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        'createAssemblyFontEngine: options.fontAsset/options.fontAssets resolved to no FontAsset entries',
+      );
+    }
+  }
+  const fontAssetMode = fontAssetEntries.length > 0;
+  // Default TRUE whenever a FontAsset is supplied: no guessed 0.5em fallback branch.
+  const strictFontAsset = options.strictFontAsset === undefined ? true : Boolean(options.strictFontAsset);
+
   let shaper = options.shaper && typeof options.shaper === 'object'
     && typeof options.shaper.getAdvance === 'function'
     && typeof options.shaper.getMetrics === 'function'
@@ -697,20 +918,27 @@ export function createAssemblyFontEngine(options = {}) {
   if (!shaper) {
     const wasmBytes = toBytes(options.shaperWasmBytes);
     if (!wasmBytes || wasmBytes.byteLength === 0) {
-      throw airAssemblyError(
-        AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
-        'createAssemblyFontEngine: options.shaperWasmBytes (non-empty Uint8Array) or a prebuilt options.shaper is required',
-      );
-    }
-    try {
-      shaper = createFontShaper({ wasmBytes });
-      ownsShaper = true;
-    } catch (err) {
-      throw airAssemblyError(
-        AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
-        `createAssemblyFontEngine: failed to instantiate font shaper wasm: ${errorMessage(err)}`,
-        { cause: err },
-      );
+      const opensRawFaces = multiFace !== null
+        || (options.fontBytes !== undefined && options.fontBytes !== null);
+      if (fontAssetMode && !opensRawFaces) {
+        // FontAsset mode: baked FAF1 assets are the runtime metrics truth; no wasm shaper needed.
+      } else {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
+          'createAssemblyFontEngine: options.shaperWasmBytes (non-empty Uint8Array) or a prebuilt options.shaper is required',
+        );
+      }
+    } else {
+      try {
+        shaper = createFontShaper({ wasmBytes });
+        ownsShaper = true;
+      } catch (err) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
+          `createAssemblyFontEngine: failed to instantiate font shaper wasm: ${errorMessage(err)}`,
+          { cause: err },
+        );
+      }
     }
   }
 
@@ -815,7 +1043,7 @@ export function createAssemblyFontEngine(options = {}) {
 
   function hasRegisteredFamily(family) {
     if (!family) return false;
-    if (typeof shaper.hasFamily === 'function') {
+    if (shaper && typeof shaper.hasFamily === 'function') {
       try {
         if (shaper.hasFamily(family) === true) return true;
       } catch (_familyError) {
@@ -1187,13 +1415,18 @@ export function createAssemblyFontEngine(options = {}) {
     return rasterCopy({ family, sizePx: resolvedSizePx });
   }
 
-  let metricsProvider;
-  if (options.metricsProvider && typeof options.metricsProvider === 'object'
+  // Metrics provider precedence (M1498): explicit options.metricsProvider > FontAsset
+  // (options.fontAsset / options.fontAssets) > shaper-backed (multi-face or opened face)
+  // > legacy deterministic fallback. FontAsset mode never returns the 0.5em guess.
+  const explicitMetricsProvider = options.metricsProvider && typeof options.metricsProvider === 'object'
     && typeof options.metricsProvider.getAdvance === 'function'
-    && typeof options.metricsProvider.getMetrics === 'function') {
-    metricsProvider = options.metricsProvider;
-  } else if (multiResolver) {
-    metricsProvider = {
+    && typeof options.metricsProvider.getMetrics === 'function'
+    ? options.metricsProvider
+    : null;
+
+  let shaperBackedMetricsProvider = null;
+  if (multiResolver) {
+    shaperBackedMetricsProvider = {
       hasKerning: true,
       getAdvance(face, codePoint) {
         const { spec, chain } = multiChainFor(face);
@@ -1284,7 +1517,7 @@ export function createAssemblyFontEngine(options = {}) {
       },
     };
   } else if (faceOpened) {
-    metricsProvider = {
+    shaperBackedMetricsProvider = {
       hasKerning: true,
       getAdvance(face, codePoint) {
         return shaper.getAdvance(resolveFaceSpec(face), codePoint);
@@ -1299,35 +1532,336 @@ export function createAssemblyFontEngine(options = {}) {
         return m && typeof m === 'object' ? { ...m } : { unitsPerEm: 1000, ascent: defaultSizePx * 0.8, descent: defaultSizePx * 0.2, lineGap: 0 };
       },
     };
-  } else {
-    // Deterministic size-based fallback metrics when no face bytes were provided. Declared with
-    // two parameters so air-font's metric reader detects the (face, codePoint) calling convention.
-    metricsProvider = {
-      hasKerning: false,
-      getAdvance(face, _codePoint) {
+  }
+
+  // Deterministic size-based fallback metrics when no face bytes were provided. Declared with
+  // two parameters so air-font's metric reader detects the (face, codePoint) calling convention.
+  const legacyFallbackMetricsProvider = {
+    hasKerning: false,
+    getAdvance(face, _codePoint) {
+      const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+      return spec.sizePx * 0.5;
+    },
+    getKern(_face, _leftCodePoint, _rightCodePoint) {
+      return 0;
+    },
+    getMetrics(face) {
+      const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+      const ascent = spec.sizePx * 0.8;
+      const descent = spec.sizePx * 0.2;
+      return {
+        unitsPerEm: 1000,
+        ascent,
+        descent,
+        lineGap: 0,
+        ascentPx: ascent,
+        descentPx: descent,
+        lineGapPx: 0,
+        lineHeightPx: spec.sizePx,
+        sizePx: spec.sizePx,
+      };
+    },
+  };
+
+  function createFontAssetMetricsProvider(realFallbackProvider) {
+    const entries = fontAssetEntries;
+    const primaryEntry = fontAssetPrimaryEntry;
+    const strict = strictFontAsset;
+
+    function requestedFamilyNames(face) {
+      const names = [];
+      const seen = new Set();
+      const addName = (name) => {
+        if (typeof name !== 'string') return;
+        const trimmed = name.trim();
+        if (!trimmed) return;
+        const key = normalizeFontAssetFamilyKey(trimmed);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        names.push(trimmed);
+      };
+      const parsed = parseFamilyListInput(familyListInputOf(face));
+      if (parsed && parsed.names.length > 0) {
+        for (const name of parsed.names) addName(name);
+      } else {
         const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
-        return spec.sizePx * 0.5;
+        addName(spec.family);
+      }
+      if (multiResolver) {
+        try {
+          const { chain } = multiChainFor(face);
+          for (const chainFace of chain) {
+            if (chainFace && typeof chainFace === 'object') addName(chainFace.family);
+          }
+        } catch (_chainError) {
+          // Chain resolution failure keeps the requested family list as-is.
+        }
+      }
+      if (names.length === 0) addName(defaultFamily);
+      return names;
+    }
+
+    function orderedCandidates(face) {
+      const names = requestedFamilyNames(face);
+      const ordered = [];
+      const seenEntries = new Set();
+      for (const name of names) {
+        const key = normalizeFontAssetFamilyKey(name);
+        for (const entry of entries) {
+          if (!entry.familyKey || entry.familyKey !== key) continue;
+          if (seenEntries.has(entry)) continue;
+          seenEntries.add(entry);
+          ordered.push(entry);
+        }
+      }
+      if (primaryEntry && !seenEntries.has(primaryEntry)) {
+        seenEntries.add(primaryEntry);
+        ordered.push(primaryEntry);
+      }
+      for (const entry of entries) {
+        if (seenEntries.has(entry)) continue;
+        seenEntries.add(entry);
+        ordered.push(entry);
+      }
+      return { names, entries: ordered };
+    }
+
+    function entryDisplayName(entry, names) {
+      if (entry.family) return entry.family;
+      if (entry === primaryEntry) return names && names.length > 0 ? names[0] : defaultFamily;
+      return entry.label;
+    }
+
+    function entryFamilyName(entry, names) {
+      if (entry.family) return entry.family;
+      return names && names.length > 0 ? names[0] : defaultFamily;
+    }
+
+    function entryFontId(entry, spec, names) {
+      return fontIdOfFace({
+        family: entryFamilyName(entry, names),
+        weight: spec.weight,
+        style: spec.style,
+        faceIndex: entry.asset.faceIndex,
+      });
+    }
+
+    function missingAdvanceError(face, codePoint, names, candidates) {
+      const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+      return new FontAssetMissingAdvanceError({
+        codePoint: normalizeFaceCodePoint(codePoint),
+        rawCodePoint: codePoint,
+        family: (names && names.length > 0 ? names[0] : spec.family) || defaultFamily,
+        requestedFamilies: names || [],
+        checkedAssetFamilies: (candidates || []).map((entry) => entryDisplayName(entry, names)),
+      });
+    }
+
+    // A code point is covered by an asset only with a real sparse advance entry AND,
+    // when coverage intervals were baked, membership in them. A baked .notdef advance
+    // excluded from coverage is therefore missing, never returned as a guessed width.
+    function coveredAdvance(asset, cp) {
+      const advance = advanceForCodePoint(asset, cp);
+      if (typeof advance !== 'number' || !Number.isFinite(advance)) return null;
+      const coverage = asset.coverageIntervals;
+      if (Array.isArray(coverage) && coverage.length > 0 && !codePointInIntervals(coverage, cp)) {
+        return null;
+      }
+      return advance;
+    }
+
+    function findCoveringEntry(candidates, cp) {
+      for (const entry of candidates) {
+        const advance = coveredAdvance(entry.asset, cp);
+        if (advance !== null) return { entry, advance };
+      }
+      return null;
+    }
+
+    return {
+      hasKerning: entries.some((entry) => Array.isArray(entry.asset.kernPairs) && entry.asset.kernPairs.length > 0),
+      fontAssetBacked: true,
+      getAdvance(face, codePoint) {
+        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const cp = normalizeFaceCodePoint(codePoint);
+        const { names, entries: candidates } = orderedCandidates(face);
+        if (cp !== null) {
+          const found = findCoveringEntry(candidates, cp);
+          if (found) return found.advance * (spec.sizePx / found.entry.asset.fontSizePx);
+        }
+        if (!strict && realFallbackProvider) {
+          return realFallbackProvider.getAdvance(face, codePoint);
+        }
+        throw missingAdvanceError(face, codePoint, names, candidates);
       },
-      getKern(_face, _leftCodePoint, _rightCodePoint) {
-        return 0;
+      getAdvanceForCodePoint(face, codePoint) {
+        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const cp = normalizeFaceCodePoint(codePoint);
+        const { names, entries: candidates } = orderedCandidates(face);
+        if (cp !== null) {
+          const found = findCoveringEntry(candidates, cp);
+          if (found) {
+            return {
+              codePoint: cp,
+              advance: found.advance * (spec.sizePx / found.entry.asset.fontSizePx),
+              face: entryFamilyName(found.entry, names),
+              fontId: entryFontId(found.entry, spec, names),
+              covered: true,
+              fontAsset: true,
+            };
+          }
+        }
+        if (!strict && realFallbackProvider) {
+          if (typeof realFallbackProvider.getAdvanceForCodePoint === 'function') {
+            return realFallbackProvider.getAdvanceForCodePoint(face, codePoint);
+          }
+          const advance = realFallbackProvider.getAdvance(face, codePoint);
+          let fallbackFace = names.length > 0 ? names[0] : defaultFamily;
+          let fallbackFontId = fontIdOfFace({ family: fallbackFace, weight: spec.weight, style: spec.style, faceIndex: 0 });
+          let fallbackCovered = false;
+          if (typeof realFallbackProvider.resolveForCodePoint === 'function') {
+            const resolution = realFallbackProvider.resolveForCodePoint(face, cp !== null ? cp : codePoint);
+            if (resolution && typeof resolution === 'object') {
+              if (typeof resolution.face === 'string' && resolution.face) fallbackFace = resolution.face;
+              if (resolution.fontId !== undefined) fallbackFontId = resolution.fontId;
+              fallbackCovered = resolution.covered === true;
+            }
+          }
+          return {
+            codePoint: cp !== null ? cp : codePoint,
+            advance,
+            face: fallbackFace,
+            fontId: fallbackFontId,
+            covered: fallbackCovered,
+            fontAsset: false,
+          };
+        }
+        throw missingAdvanceError(face, codePoint, names, candidates);
+      },
+      resolveForCodePoint(face, codePoint) {
+        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const cp = normalizeFaceCodePoint(codePoint);
+        const { names, entries: candidates } = orderedCandidates(face);
+        if (cp !== null) {
+          const found = findCoveringEntry(candidates, cp);
+          if (found) {
+            return {
+              codePoint: cp,
+              face: entryFamilyName(found.entry, names),
+              fontId: entryFontId(found.entry, spec, names),
+              covered: true,
+              fontAsset: true,
+            };
+          }
+        }
+        if (!strict && realFallbackProvider) {
+          if (typeof realFallbackProvider.resolveForCodePoint === 'function') {
+            return realFallbackProvider.resolveForCodePoint(face, cp !== null ? cp : codePoint);
+          }
+          const fallbackFace = names.length > 0 ? names[0] : defaultFamily;
+          return {
+            codePoint: cp !== null ? cp : codePoint,
+            face: fallbackFace,
+            fontId: fontIdOfFace({ family: fallbackFace, weight: spec.weight, style: spec.style, faceIndex: 0 }),
+            covered: false,
+            fontAsset: false,
+          };
+        }
+        throw missingAdvanceError(face, codePoint, names, candidates);
+      },
+      getFontId(face, codePoint) {
+        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const cp = normalizeFaceCodePoint(codePoint);
+        const { names, entries: candidates } = orderedCandidates(face);
+        if (cp !== null) {
+          const found = findCoveringEntry(candidates, cp);
+          if (found) return entryFontId(found.entry, spec, names);
+        }
+        if (!strict && realFallbackProvider) {
+          if (typeof realFallbackProvider.getFontId === 'function') return realFallbackProvider.getFontId(face, codePoint);
+          return null;
+        }
+        throw missingAdvanceError(face, codePoint, names, candidates);
+      },
+      getKern(face, leftCodePoint, rightCodePoint) {
+        const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
+        const leftCp = normalizeFaceCodePoint(leftCodePoint);
+        const rightCp = normalizeFaceCodePoint(rightCodePoint);
+        const { names, entries: candidates } = orderedCandidates(face);
+        const leftFound = leftCp === null ? null : findCoveringEntry(candidates, leftCp);
+        if (leftFound && rightCp !== null) {
+          if (coveredAdvance(leftFound.entry.asset, rightCp) !== null) {
+            const pairValue = kernForPair(leftFound.entry.asset, leftCp, rightCp);
+            return Number.isFinite(pairValue)
+              ? pairValue * (spec.sizePx / leftFound.entry.asset.fontSizePx)
+              : 0;
+          }
+          // Left glyph belongs to this asset; a right glyph covered by another supplied asset
+          // is a cross-asset pair and kerning never crosses fonts (shaper multi-face parity).
+          if (findCoveringEntry(candidates, rightCp)) return 0;
+        }
+        if (!strict && realFallbackProvider && typeof realFallbackProvider.getKern === 'function') {
+          const k = realFallbackProvider.getKern(face, leftCodePoint, rightCodePoint);
+          return Number.isFinite(k) ? k : 0;
+        }
+        if (leftCp === null || !leftFound) {
+          throw missingAdvanceError(face, leftCodePoint, names, candidates);
+        }
+        throw missingAdvanceError(face, rightCodePoint, names, candidates);
       },
       getMetrics(face) {
         const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
-        const ascent = spec.sizePx * 0.8;
-        const descent = spec.sizePx * 0.2;
+        const { names, entries: candidates } = orderedCandidates(face);
+        const entry = candidates[0];
+        const asset = entry.asset;
+        const scale = spec.sizePx / asset.fontSizePx;
+        const ascentPx = asset.ascent * scale;
+        const descentPx = asset.descent * scale;
+        const lineGapPx = asset.lineGap * scale;
+        const summedLineHeightPx = ascentPx + descentPx + lineGapPx;
+        const lineHeightPx = summedLineHeightPx > 0 ? summedLineHeightPx : ascentPx + descentPx;
+        const unitsPerEm = asset.unitsPerEm;
+        const family = entryFamilyName(entry, names);
         return {
-          unitsPerEm: 1000,
-          ascent,
-          descent,
-          lineGap: 0,
-          ascentPx: ascent,
-          descentPx: descent,
-          lineGapPx: 0,
-          lineHeightPx: spec.sizePx,
+          unitsPerEm,
+          fontHash: asset.fontHash,
+          faceIndex: asset.faceIndex,
+          fontSizePx: spec.sizePx,
           sizePx: spec.sizePx,
+          ascent: ascentPx,
+          descent: descentPx,
+          lineGap: lineGapPx,
+          ascentPx,
+          descentPx,
+          lineGapPx,
+          ascenderPx: ascentPx,
+          descenderPx: descentPx,
+          lineHeightPx,
+          lineHeight: lineHeightPx,
+          descenderPxSigned: -descentPx,
+          xHeight: asset.xHeight === null || asset.xHeight === undefined ? null : asset.xHeight * scale,
+          ascenderUnits: Math.round(asset.ascent * unitsPerEm / asset.fontSizePx),
+          descenderUnits: Math.round(-asset.descent * unitsPerEm / asset.fontSizePx),
+          lineGapUnits: Math.round(asset.lineGap * unitsPerEm / asset.fontSizePx),
+          family,
+          fontFamily: family,
+          source: 'font-asset',
         };
       },
     };
+  }
+
+  let metricsProvider = null;
+  let fontAssetProvider = null;
+  if (explicitMetricsProvider) {
+    metricsProvider = explicitMetricsProvider;
+  } else if (fontAssetMode) {
+    fontAssetProvider = createFontAssetMetricsProvider(shaperBackedMetricsProvider);
+    metricsProvider = fontAssetProvider;
+  } else if (shaperBackedMetricsProvider) {
+    metricsProvider = shaperBackedMetricsProvider;
+  } else {
+    metricsProvider = legacyFallbackMetricsProvider;
   }
 
   const baseFont = Object.freeze({ family: defaultFamily, weight: defaultWeight, style: defaultStyle, sizePx: defaultSizePx });
@@ -1373,6 +1907,21 @@ export function createAssemblyFontEngine(options = {}) {
     };
   }
 
+  // FontAsset layout truth (M1498): baked real line height replaces the legacy 1.2em guess
+  // in measureText when the FontAsset provider is active. Shaper/explicit-provider/no-face
+  // modes keep their legacy 1.2em default (pinned by existing unmodified tests).
+  function fontAssetMetricsLineHeightPx(fontSpec) {
+    if (!fontAssetProvider) return null;
+    try {
+      const metrics = fontAssetProvider.getMetrics(fontSpec);
+      if (!metrics || typeof metrics !== 'object') return null;
+      const lineHeight = Number(metrics.lineHeightPx);
+      return Number.isFinite(lineHeight) && lineHeight > 0 ? lineHeight : null;
+    } catch (_metricsError) {
+      return null;
+    }
+  }
+
   const fontEngine = {
     family: defaultFamily,
     fontFamily: defaultFamily,
@@ -1388,6 +1937,9 @@ export function createAssemblyFontEngine(options = {}) {
     },
     get multiFace() {
       return Boolean(multiResolver);
+    },
+    get fontAssetBacked() {
+      return fontAssetProvider !== null && metricsProvider === fontAssetProvider;
     },
     hasRegisteredFamily,
     resolveFaceSpec,
@@ -1455,9 +2007,14 @@ export function createAssemblyFontEngine(options = {}) {
         && Number.isFinite(Number(font.lineHeightPx)) && Number(font.lineHeightPx) > 0
         ? Number(font.lineHeightPx)
         : null;
+      const fontAssetLineHeightPx = fontAssetProvider !== null
+        ? fontAssetMetricsLineHeightPx(font)
+        : null;
       const lineHeightPx = Number.isFinite(rawLineHeight) && rawLineHeight > 0
         ? rawLineHeight
-        : (fontLineHeightPx !== null ? fontLineHeightPx : fontSizePx * 1.2);
+        : (fontLineHeightPx !== null
+          ? fontLineHeightPx
+          : (fontAssetLineHeightPx !== null ? fontAssetLineHeightPx : fontSizePx * 1.2));
       const letterSpacing = safeNumber(s.letterSpacing, 0);
       const wordSpacing = wordSpacingPx(s.wordSpacing, fontSizePx);
       const rawWhiteSpace = s.whiteSpace;
@@ -1517,6 +2074,13 @@ export function createAssemblyFontEngine(options = {}) {
         fontStack: multiResolver
           ? { faceCount: multiResolver.size, defaultChain: multiResolver.defaultChainNames.slice(), perCodePointFallback: true }
           : null,
+        fontAssetCount: fontAssetEntries.length,
+        fontAssetFamilies: fontAssetEntries.map((entry) => entry.family || null),
+        metricsSource: explicitMetricsProvider
+          ? 'explicit'
+          : (fontAssetProvider !== null && metricsProvider === fontAssetProvider
+            ? 'font-asset'
+            : (shaperBackedMetricsProvider !== null && metricsProvider === shaperBackedMetricsProvider ? 'shaper' : 'fallback')),
       };
     },
     dispose() {

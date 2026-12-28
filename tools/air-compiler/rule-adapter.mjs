@@ -1,39 +1,36 @@
 /**
  * Adapter from the air-compiler rule table (`extractRulesFromPage` output,
  * see css-extract.mjs) to the runtime `StyleResolver.setRules` input shape
- * (see src/air-style/resolver.mjs). The producer and consumer shapes differ
- * in four places, all bridged here:
+ * (see src/air-style/resolver.mjs).
+ *
+ * Shapes bridged here:
  *
  *   - selector: producer emits `selectorKey` (canonical serialized selector
- *     text) plus a compiler AST (`selectorAst`, `type`-discriminated);
- *     the resolver accepts a selector string or its own `kind`-discriminated
- *     AST. We emit the `selectorKey` string and let the runtime parse it.
- *   - declarations: producer emits `{ prop, raw, important, kind,
- *     normalized }`; the resolver reads `{ prop, value, important }`.
- *     We map `raw` -> `value` for every kind (the faithful carrier) and
- *     re-append ` !important` when `important` is set (the compiler strips
- *     it from the normalized value but keeps the boolean).
- *   - colors: producer `normalized` channels are 0-255 integers while the
- *     runtime stores 0-1 floats, so `normalized` is never passed through
- *     verbatim. Worse, the runtime `parseColor` (src/air-style/values.mjs)
- *     does not understand `hsl()/hsla()/lab()/lch()/oklch()/oklab()/
- *     color()/hwb()` functions that the compiler normalizes to sRGB bytes; those
- *     declarations are rewritten to `rgb()/rgba()` text built from the
- *     0-255 channels divided by 255 (gamut was already clamped by the
- *     compiler; the rewrite is exact at 8-bit precision). All other color
- *     forms (hex, named, rgb()) pass through as `raw` and are re-parsed by
- *     the runtime losslessly.
+ *     text) plus a compiler AST (`selectorAst`, `type`-discriminated). The
+ *     resolver accepts a selector string or its own `kind`-discriminated AST
+ *     (`setRules`: `typeof rule.selector === 'string' ? parseSelectorList
+ *     (rule.selector) : rule.selector`). We map the compiler AST directly to
+ *     the resolver AST and pass that as `rule.selector`, so the resolver
+ *     never re-tokenizes selector text for adapted rules. `selectorKey` is
+ *     kept on the adapted rule and in the list AST `text` field as metadata.
+ *     Selector-list branches the runtime matcher cannot represent (e.g.
+ *     `:lang()`, `:dir()`, `:link`, namespaced attributes) are dropped per
+ *     branch with a structured diagnostic `{ selectorKey, reason, order,
+ *     branchIndex? }`; a rule whose branches all fail is skipped instead of
+ *     throwing the batch. Type/universal namespace prefixes are dropped like
+ *     the runtime parser does.
+ *   - declarations: producer emits `{ prop, raw, important, kind, normalized }`;
+ *     the resolver reads `{ prop, value, important }`. `raw` -> `value` for
+ *     every kind (the faithful carrier), re-appending ` !important` when the
+ *     boolean is set and the raw text does not already carry it. Color values
+ *     are passed through verbatim: runtime `values.mjs parseColor` natively
+ *     parses hex, named colors, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `hwb()`,
+ *     `lab()`, `lch()`, `oklab()`, `oklch()`, `color(srgb ...)` and
+ *     `color-mix(in srgb|srgb-linear, ...)`, so the compiler's 8-bit
+ *     `normalized` channels (0-255 integers, lossy) are never forwarded.
  *   - media: producer emits `{ minWidth?, maxWidth?, minHeight?,
  *     maxHeight? }` objects or null, which `matchesMedia` already accepts;
  *     passed through unchanged.
- *
- * Selector expressiveness gap: the compiler accepts constructs the runtime
- * matcher cannot express (`:lang()/:dir()`, namespaces, and the remaining
- * simple pseudo-classes); `:is()/:where()/:has()` and `:nth-*:of` now parse
- * (M849). Feeding such a `selectorKey` string to `setRules` makes it throw
- * for the whole batch,
- * so each selector is validated here with the runtime parser and
- * unsupported rules are skipped and recorded instead of aborting the batch.
  *
  * `supports` / `container` condition strings have no slot in `setRules`
  * (the resolver ignores unknown rule fields); they are preserved on the
@@ -44,36 +41,388 @@
  */
 
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { serializeSelectorAst } from './selector-compile.mjs';
 
-// Color functions the compiler normalizes but the runtime `parseColor`
-// does not: `hsl()/hsla()/lab()/lch()/oklch()/oklab()/color()/color-mix()/hwb()`.
-const RUNTIME_UNSUPPORTED_COLOR_FN_RE = /^(?:color-mix|hsl|hsla|lab|lch|oklch|oklab|color|hwb)\s*\(/i;
+// Legacy predicate identifying CSS Color 4 color function syntax. Runtime
+// `values.mjs parseColor` now parses all of these natively (hsl/hsla/hwb/lab/
+// lch/oklab/oklch/color/color-mix), so the adapter no longer rewrites them to
+// rgb() text; the export is retained for existing callers.
+const COLOR_FUNCTION_RE = /^(?:color-mix|hsl|hsla|lab|lch|oklch|oklab|color|hwb)\s*\(/i;
 
 /**
- * Whether a declaration value uses a color function the runtime
- * `parseColor` cannot parse (and therefore needs the rgb() rewrite).
+ * Whether a declaration value uses CSS Color 4 color function syntax.
  * @param {*} value
  * @returns {boolean}
  */
 export function isRuntimeUnsupportedColorValue(value) {
   if (typeof value !== 'string') return false;
-  return RUNTIME_UNSUPPORTED_COLOR_FN_RE.test(value.trim());
+  return COLOR_FUNCTION_RE.test(value.trim());
 }
 
-function isValidNormalizedColor(normalized) {
-  if (!normalized || typeof normalized !== 'object') return false;
-  const { r, g, b, a } = normalized;
-  return [r, g, b].every((v) => Number.isFinite(v) && v >= 0 && v <= 255)
-    && (a === undefined || (Number.isFinite(a) && a >= 0 && a <= 1));
+// Runtime matcher pseudo-class support (mirrors SIMPLE_PSEUDOS / NTH_PSEUDOS
+// in src/air-style/selector.mjs). Pseudo-classes the compiler accepts but the
+// runtime matcher cannot represent are recorded as skip diagnostics.
+const RUNTIME_SIMPLE_PSEUDOS = new Set([
+  'hover',
+  'active',
+  'focus',
+  'focus-visible',
+  'focus-within',
+  'disabled',
+  'checked',
+  'enabled',
+  'first-child',
+  'last-child',
+  'only-child',
+  'first-of-type',
+  'last-of-type',
+  'only-of-type',
+  'empty',
+  'root',
+]);
+
+const RUNTIME_NTH_PSEUDOS = new Set([
+  'nth-child',
+  'nth-last-child',
+  'nth-of-type',
+  'nth-last-of-type',
+]);
+
+const RUNTIME_SELECTOR_LIST_PSEUDOS = new Set(['not', 'is', 'where']);
+const RUNTIME_ATTR_OPS = new Set(['=', '~=', '|=', '^=', '$=', '*=']);
+const MAX_MAPPING_DEPTH = 64;
+
+/**
+ * Closed set of selector skip-diagnostic prefixes. Every entry in
+ * `skipped` / `diagnostics` starts with one of these; parity gates assert
+ * that no rule is dropped silently.
+ */
+export const SELECTOR_SKIP_REASON_PREFIXES = Object.freeze([
+  'rule is not an object',
+  'missing selectorKey',
+  'unsupported-pseudo-class :',
+  'unsupported-attribute-namespace ',
+  'unsupported-selector-ast ',
+  'invalid-selector ',
+]);
+
+/**
+ * Whether a skip reason belongs to the closed known-limitation set.
+ * @param {*} reason
+ * @returns {boolean}
+ */
+export function isKnownSelectorSkipReason(reason) {
+  if (typeof reason !== 'string' || reason.length === 0) return false;
+  return SELECTOR_SKIP_REASON_PREFIXES.some((prefix) => reason.startsWith(prefix));
 }
 
-function colorToRgbText(normalized) {
-  const r = Math.round(normalized.r);
-  const g = Math.round(normalized.g);
-  const b = Math.round(normalized.b);
-  const a = normalized.a === undefined ? 1 : normalized.a;
-  if (a >= 1) return `rgb(${r}, ${g}, ${b})`;
-  return `rgba(${r}, ${g}, ${b}, ${a})`;
+/**
+ * Structured diagnostic raised while mapping a compiler selector AST branch to
+ * the runtime resolver AST shape. Carries the user-facing `reason` string from
+ * the closed limitation set.
+ */
+export class SelectorMappingError extends Error {
+  constructor(reason) {
+    super(reason);
+    this.name = 'SelectorMappingError';
+    this.reason = reason;
+  }
+}
+
+function mappingFail(reason) {
+  throw new SelectorMappingError(reason);
+}
+
+function addSpec(a, b) {
+  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+}
+
+function compareSpec(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+function maxSpec(a, b) {
+  return compareSpec(a, b) >= 0 ? a : b;
+}
+
+function mapAttributePart(part) {
+  if (part.namespace !== undefined && part.namespace !== null) {
+    mappingFail(`unsupported-attribute-namespace [${part.namespace}|${String(part.name)}]`);
+  }
+  const name = typeof part.name === 'string' ? part.name.toLowerCase() : '';
+  if (!name) mappingFail('unsupported-selector-ast attribute selector missing name');
+  const op = part.op === undefined ? null : part.op;
+  if (op !== null && !RUNTIME_ATTR_OPS.has(op)) {
+    mappingFail(`unsupported-selector-ast unknown attribute operator "${String(op)}"`);
+  }
+  if (op === null) {
+    return { kind: 'attr', name, op: null, value: null, caseInsensitive: false, specificity: [0, 1, 0] };
+  }
+  if (typeof part.value !== 'string') mappingFail('unsupported-selector-ast attribute selector missing value');
+  return {
+    kind: 'attr',
+    name,
+    op,
+    value: part.value,
+    caseInsensitive: part.insensitive === true || part.caseInsensitive === true,
+    specificity: [0, 1, 0],
+  };
+}
+
+function mapPseudoPart(part, depth) {
+  const name = typeof part.name === 'string' ? part.name.toLowerCase() : '';
+  if (!name) mappingFail('unsupported-selector-ast pseudo-class missing name');
+  const arg = part.arg === undefined ? null : part.arg;
+  if (RUNTIME_NTH_PSEUDOS.has(name)) {
+    if (!arg || arg.type !== 'an-plus-b' || !Number.isFinite(arg.a) || !Number.isFinite(arg.b)) {
+      mappingFail(`unsupported-selector-ast :${name}() missing an-plus-b argument`);
+    }
+    const simple = {
+      kind: 'pseudo',
+      name,
+      a: arg.a,
+      b: arg.b,
+      arg: typeof arg.raw === 'string' ? arg.raw : `${arg.a}n+${arg.b}`,
+      specificity: [0, 1, 0],
+    };
+    if (Array.isArray(arg.of) && arg.of.length > 0) {
+      const of = arg.of.map((inner) => mapComplexSelector(inner, depth + 1));
+      let best = [0, 0, 0];
+      for (const selector of of) best = maxSpec(best, selector.specificity);
+      simple.of = of;
+      simple.specificity = addSpec([0, 1, 0], best);
+    }
+    return simple;
+  }
+  if (RUNTIME_SELECTOR_LIST_PSEUDOS.has(name)) {
+    const selectors = arg && Array.isArray(arg.selectors) ? arg.selectors : null;
+    if (!selectors || selectors.length === 0) {
+      mappingFail(`unsupported-selector-ast :${name}() requires a selector list`);
+    }
+    const mapped = selectors.map((inner) => {
+      if (inner && inner.type === 'compoundSelector') {
+        const compound = mapCompoundSelector(inner, depth + 1);
+        return {
+          kind: 'complex',
+          parts: [compound],
+          combinators: [],
+          specificity: compound.specificity.slice(),
+          pseudoElement: null,
+        };
+      }
+      return mapComplexSelector(inner, depth + 1);
+    });
+    let best = [0, 0, 0];
+    for (const selector of mapped) best = maxSpec(best, selector.specificity);
+    return {
+      kind: 'pseudo',
+      name,
+      selectors: mapped,
+      specificity: name === 'where' ? [0, 0, 0] : best.slice(),
+    };
+  }
+  if (name === 'has') {
+    const entries = arg && Array.isArray(arg.selectors) ? arg.selectors : null;
+    if (!entries || entries.length === 0) {
+      mappingFail('unsupported-selector-ast :has() requires a relative selector list');
+    }
+    const relatives = entries.map((entry) => {
+      const anchor = entry && typeof entry.anchor === 'string' ? entry.anchor : ' ';
+      if (anchor !== ' ' && anchor !== '>' && anchor !== '+' && anchor !== '~') {
+        mappingFail(`unsupported-selector-ast :has() invalid anchor "${anchor}"`);
+      }
+      const inner = entry && entry.selector ? entry.selector : entry;
+      return { anchor, selector: mapComplexSelector(inner, depth + 1) };
+    });
+    let best = [0, 0, 0];
+    for (const relative of relatives) best = maxSpec(best, relative.selector.specificity);
+    return {
+      kind: 'pseudo',
+      name: 'has',
+      relatives,
+      selectors: relatives.map((relative) => relative.selector),
+      specificity: best.slice(),
+    };
+  }
+  if (name === 'lang' || name === 'dir') {
+    mappingFail(`unsupported-pseudo-class :${name}()`);
+  }
+  if (!RUNTIME_SIMPLE_PSEUDOS.has(name)) {
+    mappingFail(`unsupported-pseudo-class :${name}${arg !== null ? '()' : ''}`);
+  }
+  if (arg !== null) mappingFail(`unsupported-selector-ast :${name}() takes no argument`);
+  return { kind: 'pseudo', name, specificity: [0, 1, 0] };
+}
+
+function mapCompoundSelector(compound, depth) {
+  if (depth > MAX_MAPPING_DEPTH) mappingFail('unsupported-selector-ast selector nesting too deep');
+  if (!compound || compound.type !== 'compoundSelector'
+    || !Array.isArray(compound.parts) || compound.parts.length === 0) {
+    mappingFail('unsupported-selector-ast expected compoundSelector with parts');
+  }
+  const simples = [];
+  let specificity = [0, 0, 0];
+  for (const part of compound.parts) {
+    if (!part || typeof part !== 'object') {
+      mappingFail('unsupported-selector-ast selector part is not an object');
+    }
+    let mapped;
+    switch (part.type) {
+      case 'type': {
+        if (typeof part.name !== 'string' || !part.name) {
+          mappingFail('unsupported-selector-ast type selector missing name');
+        }
+        // Namespace prefixes are dropped like the runtime parser does.
+        mapped = { kind: 'type', name: part.name.toUpperCase(), specificity: [0, 0, 1] };
+        break;
+      }
+      case 'universal':
+        mapped = { kind: 'universal', specificity: [0, 0, 0] };
+        break;
+      case 'id': {
+        if (typeof part.name !== 'string' || !part.name) {
+          mappingFail('unsupported-selector-ast id selector missing name');
+        }
+        mapped = { kind: 'id', name: part.name, specificity: [1, 0, 0] };
+        break;
+      }
+      case 'class': {
+        if (typeof part.name !== 'string' || !part.name) {
+          mappingFail('unsupported-selector-ast class selector missing name');
+        }
+        mapped = { kind: 'class', name: part.name, specificity: [0, 1, 0] };
+        break;
+      }
+      case 'attr':
+        mapped = mapAttributePart(part);
+        break;
+      case 'pseudo':
+        mapped = mapPseudoPart(part, depth);
+        break;
+      default:
+        mappingFail(`unsupported-selector-ast unknown part type "${String(part.type)}"`);
+    }
+    simples.push(mapped);
+    specificity = addSpec(specificity, mapped.specificity);
+  }
+  return { kind: 'compound', simples, pseudoElement: null, specificity };
+}
+
+function mapComplexSelector(complex, depth) {
+  if (depth > MAX_MAPPING_DEPTH) mappingFail('unsupported-selector-ast selector nesting too deep');
+  if (!complex || complex.type !== 'complexSelector'
+    || !Array.isArray(complex.compounds) || complex.compounds.length === 0) {
+    mappingFail('unsupported-selector-ast expected complexSelector with compounds');
+  }
+  const parts = complex.compounds.map((compound) => mapCompoundSelector(compound, depth + 1));
+  const rawCombinators = Array.isArray(complex.combinators) ? complex.combinators : [];
+  const combinators = [];
+  for (const combinator of rawCombinators) {
+    const value = typeof combinator === 'string'
+      ? combinator
+      : (combinator && typeof combinator.value === 'string' ? combinator.value : '');
+    if (value !== ' ' && value !== '>' && value !== '+' && value !== '~') {
+      mappingFail(`unsupported-selector-ast unknown combinator "${String(value)}"`);
+    }
+    combinators.push(value);
+  }
+  if (combinators.length !== parts.length - 1) {
+    mappingFail('unsupported-selector-ast malformed complex selector combinator count');
+  }
+  let specificity = [0, 0, 0];
+  for (const part of parts) specificity = addSpec(specificity, part.specificity);
+  return { kind: 'complex', parts, combinators, specificity, pseudoElement: null };
+}
+
+/**
+ * Map a compiler selector AST (`selectorList`, `type`-discriminated, see
+ * selector-compile.mjs) to the runtime resolver AST (`list`, `kind`-
+ * discriminated, see src/air-style/selector.mjs). Throws
+ * `SelectorMappingError` with a reason from the closed limitation set when
+ * any branch is not representable in the runtime matcher.
+ * @param {object} ast
+ * @param {string} [selectorKey]
+ * @returns {object} resolver `list` AST
+ */
+export function mapCompilerSelectorAstToResolverAst(ast, selectorKey = '') {
+  if (!ast || typeof ast !== 'object' || ast.type !== 'selectorList'
+    || !Array.isArray(ast.selectors) || ast.selectors.length === 0) {
+    throw new SelectorMappingError('unsupported-selector-ast missing or empty compiler selectorList');
+  }
+  const selectors = ast.selectors.map((complex) => mapComplexSelector(complex, 0));
+  let specificity = [0, 0, 0];
+  for (const selector of selectors) specificity = maxSpec(specificity, selector.specificity);
+  return {
+    kind: 'list',
+    selectors,
+    specificity,
+    text: typeof selectorKey === 'string' ? selectorKey.trim() : '',
+  };
+}
+
+function buildResolverSelector(rule, selectorKey, order) {
+  const ast = rule.selectorAst;
+  const compilerListUsable = ast && typeof ast === 'object' && ast.type === 'selectorList'
+    && Array.isArray(ast.selectors) && ast.selectors.length > 0;
+  if (compilerListUsable) {
+    const kept = [];
+    const keptTexts = [];
+    const failures = [];
+    for (let branchIndex = 0; branchIndex < ast.selectors.length; branchIndex += 1) {
+      const branch = ast.selectors[branchIndex];
+      try {
+        kept.push(mapComplexSelector(branch, 0));
+        try {
+          keptTexts.push(serializeSelectorAst(branch));
+        } catch {
+          keptTexts.push('');
+        }
+      } catch (err) {
+        failures.push({
+          selectorKey,
+          reason: err instanceof SelectorMappingError
+            ? err.reason
+            : `invalid-selector ${err && typeof err.message === 'string' ? err.message : String(err)}`,
+          order,
+          branchIndex,
+        });
+      }
+    }
+    if (kept.length === 0) {
+      return { ast: null, failures, mode: 'compiler-ast' };
+    }
+    let specificity = [0, 0, 0];
+    for (const selector of kept) specificity = maxSpec(specificity, selector.specificity);
+    const text = failures.length === 0
+      ? selectorKey.trim()
+      : keptTexts.filter((part) => part.length > 0).join(', ');
+    return {
+      ast: {
+        kind: 'list',
+        selectors: kept,
+        specificity,
+        text,
+      },
+      failures,
+      mode: 'compiler-ast',
+    };
+  }
+  try {
+    return { ast: parseSelectorList(selectorKey), failures: [], mode: 'fallback-parse' };
+  } catch (err) {
+    return {
+      ast: null,
+      failures: [{
+        selectorKey,
+        reason: `invalid-selector ${err && typeof err.message === 'string' ? err.message : String(err)}`,
+        order,
+      }],
+      mode: 'fallback-parse',
+    };
+  }
 }
 
 function adaptDeclaration(decl, counters) {
@@ -81,13 +430,8 @@ function adaptDeclaration(decl, counters) {
   const prop = typeof decl.prop === 'string' ? decl.prop : '';
   if (!prop) return null;
   let value = decl.raw === null || decl.raw === undefined ? '' : String(decl.raw);
-  if (
-    decl.kind === 'color'
-    && isRuntimeUnsupportedColorValue(value)
-    && isValidNormalizedColor(decl.normalized)
-  ) {
-    value = colorToRgbText(decl.normalized);
-    counters.rewrittenColorCount += 1;
+  if (isRuntimeUnsupportedColorValue(value)) {
+    counters.colorFunctionPassthroughCount += 1;
   }
   const important = decl.important === true;
   if (important && !/\s*!\s*important\s*$/i.test(value)) {
@@ -98,12 +442,16 @@ function adaptDeclaration(decl, counters) {
 
 /**
  * Adapt air-compiler rule-table entries to `StyleResolver.setRules` input.
- * @param {Array<object>} rules producer rules (`{ selectorKey, media,
- *   supports, container, order, declarations }`)
+ * @param {Array<object>} rules producer rules (`{ selectorAst, selectorKey,
+ *   media, supports, container, order, declarations }`)
  * @returns {{ rules: Array<object>, skipped: Array<{selectorKey: string|null,
- *   reason: string, order: number|null}>, stats: { inputRuleCount: number,
- *   outputRuleCount: number, skippedRuleCount: number,
- *   declarationCount: number, rewrittenColorCount: number } }}
+ *   reason: string, order: number|null}>, diagnostics: Array<{selectorKey:
+ *   string|null, reason: string, order: number|null, branchIndex?: number}>,
+ *   stats: { inputRuleCount: number, outputRuleCount: number,
+ *   skippedRuleCount: number, diagnosticCount: number, declarationCount:
+ *   number, rewrittenColorCount: number, colorFunctionPassthroughCount:
+ *   number, mappedSelectorAstCount: number, fallbackSelectorParseCount:
+ *   number, droppedBranchCount: number } }}
  */
 export function adaptCompilerRulesToResolver(rules) {
   if (!Array.isArray(rules)) {
@@ -111,32 +459,40 @@ export function adaptCompilerRulesToResolver(rules) {
   }
   const adapted = [];
   const skipped = [];
-  const counters = { rewrittenColorCount: 0 };
+  const diagnostics = [];
+  const counters = { colorFunctionPassthroughCount: 0 };
   let declarationCount = 0;
+  let mappedSelectorAstCount = 0;
+  let fallbackSelectorParseCount = 0;
+  let droppedBranchCount = 0;
   for (let i = 0; i < rules.length; i += 1) {
     const rule = rules[i];
     const order = rule && typeof rule.order === 'number' && Number.isFinite(rule.order)
       ? rule.order
       : i;
     if (!rule || typeof rule !== 'object') {
-      skipped.push({ selectorKey: null, reason: 'rule is not an object', order });
+      const diagnostic = { selectorKey: null, reason: 'rule is not an object', order };
+      skipped.push({ selectorKey: diagnostic.selectorKey, reason: diagnostic.reason, order });
+      diagnostics.push(diagnostic);
       continue;
     }
     const selectorKey = typeof rule.selectorKey === 'string' ? rule.selectorKey : '';
     if (!selectorKey.trim()) {
-      skipped.push({ selectorKey: selectorKey || null, reason: 'missing selectorKey', order });
+      const diagnostic = { selectorKey: selectorKey || null, reason: 'missing selectorKey', order };
+      skipped.push({ selectorKey: diagnostic.selectorKey, reason: diagnostic.reason, order });
+      diagnostics.push(diagnostic);
       continue;
     }
-    try {
-      parseSelectorList(selectorKey);
-    } catch (err) {
-      skipped.push({
-        selectorKey,
-        reason: err && typeof err.message === 'string' ? err.message : String(err),
-        order,
-      });
+    const resolvedSelector = buildResolverSelector(rule, selectorKey, order);
+    if (resolvedSelector.mode === 'compiler-ast') mappedSelectorAstCount += 1;
+    else fallbackSelectorParseCount += 1;
+    for (const diagnostic of resolvedSelector.failures) diagnostics.push(diagnostic);
+    if (!resolvedSelector.ast) {
+      const first = resolvedSelector.failures[0];
+      skipped.push({ selectorKey, reason: first.reason, order });
       continue;
     }
+    if (resolvedSelector.failures.length > 0) droppedBranchCount += resolvedSelector.failures.length;
     const declarations = [];
     const rawDeclarations = Array.isArray(rule.declarations) ? rule.declarations : [];
     for (const decl of rawDeclarations) {
@@ -145,10 +501,12 @@ export function adaptCompilerRulesToResolver(rules) {
     }
     declarationCount += declarations.length;
     adapted.push({
-      selector: selectorKey,
+      selector: resolvedSelector.ast,
+      selectorKey,
       declarations,
       media: rule.media === undefined ? null : rule.media,
       order,
+      specificity: resolvedSelector.ast.specificity.slice(),
       supports: typeof rule.supports === 'string' && rule.supports ? rule.supports : null,
       container: typeof rule.container === 'string' && rule.container ? rule.container : null,
     });
@@ -156,12 +514,18 @@ export function adaptCompilerRulesToResolver(rules) {
   return {
     rules: adapted,
     skipped,
+    diagnostics,
     stats: {
       inputRuleCount: rules.length,
       outputRuleCount: adapted.length,
       skippedRuleCount: skipped.length,
+      diagnosticCount: diagnostics.length,
       declarationCount,
-      rewrittenColorCount: counters.rewrittenColorCount,
+      rewrittenColorCount: 0,
+      colorFunctionPassthroughCount: counters.colorFunctionPassthroughCount,
+      mappedSelectorAstCount,
+      fallbackSelectorParseCount,
+      droppedBranchCount,
     },
   };
 }
