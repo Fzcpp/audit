@@ -22,12 +22,12 @@
 //   pageErrors    EITHER the M349 `{ ok, section, errors, warnings }` builder result OR a
 //                 canonical M339 pageErrors section (9-game sweep, all five channels,
 //                 measured=true required; missing = unknown is rejected, never green).
-//   circuitDrill  EITHER an M340/M352 `circuit-drill/1` section (mapped through the M339
-//                 schema adapter; red/skipped/degraded/contradictory drills are rejected)
-//                 OR a canonical M339 flat circuitDrill node.
+//   circuitDrill  a canonical M339 flat circuitDrill node only (the nested
+//                 circuit-drill/1 section adapter was removed in Phase F F-6b;
+//                 schemaVersion-bearing sections are rejected fail-closed).
 //   environment   formal env manifest (win32 + Chrome 159 + AMD D3D11 + bundle/wasm sha256
 //                 + git SHA); arm environment declarations (M343 report environment,
-//                 circuit-drill browser environment) must not conflict with it
+//                 browser environment) must not conflict with it
 //   evidenceLayers  measured / estimatedOrInference / unverified string arrays
 //   disclosure    ignoreRects=false, the ruled #floaters child-subtree region, the two ruled
 //                 live fields (and optional tierCounts)
@@ -61,14 +61,12 @@ import {
   M2_THRESHOLDS,
   M2_INTERVAL_ZONES,
   M2_FORMAL_CIRCUIT_RULES,
-  M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION,
   M2_FORMAL_ENV_RULES,
   M2_FORMAL_GAMES,
   M2_FORMAL_PREFERRED_GAMES,
   M2_FORMAL_REQUIRED_REGION,
   M2_FORMAL_REQUIRED_LIVE_FIELDS,
   validateM2ReportSchema,
-  toM2FormalCircuitSection,
 } from './formal-gate-schema.mjs';
 import {
   M2_MEASUREMENT_BUNDLE_SCHEMA_VERSION,
@@ -83,7 +81,6 @@ export const M2_BUNDLE_ASSEMBLY_SCHEMA_VERSION = 'audit-m2-bundle-assembly/1';
 export const M2_BUNDLE_ASSEMBLY_KIND = 'audit-m2-bundle-assembly';
 export const M2_COLD_DECK_ARM_SCHEMA_VERSION = 'audit-m2-cold-deck-timing/1';
 export const M2_OPTIN_P0_SCHEMA_VERSION = 'm2-dom-p0-optin/1';
-export const M2_CIRCUIT_DRILL_SOURCE_SCHEMA_VERSION = M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION;
 export const M2_COLD_DECK_MIN_SAMPLES_PER_ARM = 8;
 export const M2_COLD_DECK_NATIVE_MIN_SAMPLES = 8;
 
@@ -2300,14 +2297,9 @@ function validateColdDeckArmReport(raw, outerMetaStatus, outerMeta, errors) {
 }
 
 // ---------------------------------------------------------------------------
-// circuitDrill (M340/M352 `circuit-drill/1` section or flat M339 node)
+// circuitDrill (flat M339 node only; nested circuit-drill/1 removed in F-6b)
 // ---------------------------------------------------------------------------
 
-function isCircuitSection(raw) {
-  if (!isPlainObject(raw)) return false;
-  return hasOwn(raw, 'schemaVersion') || hasOwn(raw, 'summary') || hasOwn(raw, 'windowDrill')
-    || hasOwn(raw, 'checks') || hasOwn(raw, 'browser') || hasOwn(raw, 'fieldNotes');
-}
 
 function validateFlatCircuitDrill(raw, errors) {
   const before = errors.length;
@@ -2418,114 +2410,7 @@ function validateCircuitDrillInput(raw, envInfo, errors) {
     addError(errors, 'invalid-type', 'circuitDrill', `circuitDrill 必须为对象（收到 ${describe(raw)}）`);
     return null;
   }
-  if (!isCircuitSection(raw)) return validateFlatCircuitDrill(raw, errors);
-  checkKeys(raw, 'circuitDrill', ['schemaVersion', 'summary', 'config', 'drill', 'metrics', 'probe', 'windowDrill', 'browser', 'checks', 'fieldNotes'], errors);
-  const svField = ownField(raw, 'schemaVersion');
-  if (!svField.present || svField.value !== M2_CIRCUIT_DRILL_SOURCE_SCHEMA_VERSION) {
-    addError(errors, 'circuit-drill-schema-unsupported', 'circuitDrill.schemaVersion', `circuitDrill.schemaVersion 必须为 ${JSON.stringify(M2_CIRCUIT_DRILL_SOURCE_SCHEMA_VERSION)}（收到 ${describe(svField.value)}）`);
-    return null;
-  }
-  // Arm browser environment (M352) must not conflict with the formal environment.
-  const browserField = ownField(raw, 'browser');
-  if (browserField.present && isPlainObject(browserField.value)) {
-    const browser = browserField.value;
-    if (ownField(browser, 'environment').present) {
-      checkArmEnvironment(browser.environment, 'circuitDrill.browser.environment', envInfo, errors);
-    }
-    const rawField = ownField(browser, 'raw');
-    if (rawField.present && isPlainObject(rawField.value) && ownField(rawField.value, 'environment').present) {
-      checkArmEnvironment(rawField.value.environment, 'circuitDrill.browser.raw.environment', envInfo, errors);
-    }
-  }
-  let adapted = null;
-  try {
-    adapted = toM2FormalCircuitSection(raw);
-  } catch (error) {
-    addError(errors, 'circuit-drill-not-green', 'circuitDrill', `toM2FormalCircuitSection 异常：${describe(error && error.message ? error.message : String(error))}`);
-    return null;
-  }
-  if (adapted === null) {
-    addError(errors, 'circuit-drill-not-green', 'circuitDrill', 'circuit-drill/1 段未全绿、探针被跳过、浏览器臂状态非法或内部自相矛盾，拒绝映射为 M2 正式门 circuitDrill（缺失/未通过绝不造 0 或判绿）');
-    return null;
-  }
-  const rules = M2_FORMAL_CIRCUIT_RULES;
-  if (adapted.pinnedToL3 !== true) addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.pinnedToL3', 'circuit-drill/1 summary 自报全绿但 pinnedToL3 非 true');
-  if (adapted.pinnedAtFallback !== rules.pinAtFallbackOrdinal) addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.pinnedAtFallback', `circuit-drill/1 钉住序号 ${describe(adapted.pinnedAtFallback)} 必须等于 ${rules.pinAtFallbackOrdinal}`);
-  if (adapted.l3FallbackCount < rules.minL3Fallbacks) addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.l3FallbackCount', `circuit-drill/1 l3FallbackCount=${adapted.l3FallbackCount} 小于 ${rules.minL3Fallbacks}`);
-  if (adapted.irAttemptsWhilePinned !== 0) addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.irAttemptsWhilePinned', `circuit-drill/1 自报 checks 全绿但 irAttemptsWhilePinned=${adapted.irAttemptsWhilePinned} 非 0`);
-  if (adapted.offscreenUnpinVerified !== true) addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.offscreenUnpinVerified', 'circuit-drill/1 自报 checks 全绿但 offscreenUnpinVerified 非 true');
-  if (adapted.pinnedAfterOffscreen !== false) addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.pinnedAfterOffscreen', 'circuit-drill/1 自报 checks 全绿但 pinnedAfterOffscreen 非 false');
-  if (adapted.windowMs !== rules.windowMs || adapted.pinThreshold !== rules.pinThreshold) {
-    addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.windowMs', `circuit-drill/1 config windowMs/pinThreshold=${adapted.windowMs}/${adapted.pinThreshold} 必须为 ${rules.windowMs}/${rules.pinThreshold}`);
-  }
-  const probe = adapted.probeComplexity;
-  if (!probe || probe.complexity !== rules.complexityLabel || probe.wholeTreeSignaturePerFrame !== false) {
-    addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.probeComplexity', 'circuit-drill/1 探测复杂度标签/全树签名标记与正式门要求不一致');
-  } else {
-    if (probe.changedSlotsCounts.length < rules.minProbePoints) {
-      addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.probeComplexity.changedSlotsCounts', `探测测点数 ${probe.changedSlotsCounts.length} 少于 ${rules.minProbePoints}`);
-    }
-    if (probe.changedSlotsCounts[0] !== 0) addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.probeComplexity.changedSlotsCounts', 'changedSlotsCounts 首测点必须为 0');
-    for (let i = 0; i < probe.changedSlotsCounts.length; i += 1) {
-      if (probe.probeIterations[i] !== probe.changedSlotsCounts[i]) {
-        addError(errors, 'circuit-drill-inconsistent', `circuitDrill.probeComplexity.probeIterations[${i}]`, `自报 checks 全绿但测点 ${probe.changedSlotsCounts[i]} 的 stride 访问次数为 ${probe.probeIterations[i]}（不一致）`);
-        break;
-      }
-      if (i > 0 && probe.changedSlotsCounts[i] <= probe.changedSlotsCounts[i - 1]) {
-        addError(errors, 'circuit-drill-inconsistent', `circuitDrill.probeComplexity.changedSlotsCounts[${i}]`, 'changedSlotsCounts 必须严格递增');
-        break;
-      }
-    }
-  }
-  // Raw drill events must support the reported pin ordinal (tampered checks cannot hide a red drill).
-  const drillField = ownField(raw, 'drill');
-  if (drillField.present && isPlainObject(drillField.value)) {
-    const events = ownField(drillField.value, 'forcedL3Events');
-    if (!events.present || !Array.isArray(events.value) || events.value.length < rules.minL3Fallbacks) {
-      addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.drill.forcedL3Events', `forcedL3Events 至少需要 ${rules.minL3Fallbacks} 条负例事件`);
-    } else {
-      let openedCount = 0;
-      for (let i = 0; i < events.value.length; i += 1) {
-        const ev = events.value[i];
-        const p = `circuitDrill.drill.forcedL3Events[${i}]`;
-        if (!isPlainObject(ev)) { addError(errors, 'circuit-drill-inconsistent', p, 'forcedL3Events 项必须为对象'); break; }
-        const pinned = ownField(ev, 'pinnedL3');
-        const opened = ownField(ev, 'circuitOpened');
-        const shouldPin = i >= rules.pinAtFallbackOrdinal - 1;
-        if (pinned.present && typeof pinned.value === 'boolean' && pinned.value !== shouldPin) {
-          addError(errors, 'circuit-drill-inconsistent', `${p}.pinnedL3`, `第 ${i + 1} 条事件 pinnedL3=${pinned.value} 与第 ${rules.pinAtFallbackOrdinal} 条起钉住矛盾`);
-          break;
-        }
-        if (opened.present && opened.value === true) {
-          openedCount += 1;
-          if (i !== rules.pinAtFallbackOrdinal - 1) {
-            addError(errors, 'circuit-drill-inconsistent', `${p}.circuitOpened`, `circuitOpened 只允许出现在第 ${rules.pinAtFallbackOrdinal} 条事件`);
-            break;
-          }
-        }
-      }
-      if (errors.length === before && openedCount !== 1) {
-        addError(errors, 'circuit-drill-inconsistent', 'circuitDrill.drill.forcedL3Events', `circuitOpened 应恰好发生 1 次，实际 ${openedCount} 次`);
-      }
-    }
-  }
-  if (errors.length > before) return null;
-  return {
-    windowMs: adapted.windowMs,
-    pinThreshold: adapted.pinThreshold,
-    l3FallbackCount: adapted.l3FallbackCount,
-    pinnedToL3: adapted.pinnedToL3,
-    pinnedAtFallback: adapted.pinnedAtFallback,
-    irAttemptsWhilePinned: adapted.irAttemptsWhilePinned,
-    offscreenUnpinVerified: adapted.offscreenUnpinVerified,
-    pinnedAfterOffscreen: adapted.pinnedAfterOffscreen,
-    probeComplexity: {
-      complexity: adapted.probeComplexity.complexity,
-      wholeTreeSignaturePerFrame: adapted.probeComplexity.wholeTreeSignaturePerFrame,
-      changedSlotsCounts: adapted.probeComplexity.changedSlotsCounts.slice(),
-      probeIterations: adapted.probeComplexity.probeIterations.slice(),
-    },
-  };
+  return validateFlatCircuitDrill(raw, errors);
 }
 
 // ---------------------------------------------------------------------------
@@ -2811,7 +2696,7 @@ export const M2_BUNDLE_ASSEMBLY = Object.freeze({
   requiredRootKeys: M2_ASSEMBLY_REQUIRED_ROOT_KEYS,
   coldDeckArmSchemaVersion: M2_COLD_DECK_ARM_SCHEMA_VERSION,
   p0ArmSchemaVersion: M2_OPTIN_P0_SCHEMA_VERSION,
-  circuitDrillSourceSchemaVersion: M2_CIRCUIT_DRILL_SOURCE_SCHEMA_VERSION,
+  circuitDrillSourceSchemaVersion: null,
   coldDeckMinSamplesPerArm: M2_COLD_DECK_MIN_SAMPLES_PER_ARM,
   coldDeckNativeMinSamples: M2_COLD_DECK_NATIVE_MIN_SAMPLES,
 });

@@ -253,7 +253,22 @@ export function makeInputConfig(overrides = {}) {
     coldDeck: cold.coldDeck,
     dualRun: { runner: dualRunner, games: ['clash-royale', 'boxhead'] },
     pageErrorSweep: pe.pageErrorSweep,
-    circuitDrill: {},
+    circuitDrill: { runner: async () => ({
+      windowMs: 1000,
+      pinThreshold: 5,
+      l3FallbackCount: 8,
+      pinnedToL3: true,
+      pinnedAtFallback: 6,
+      irAttemptsWhilePinned: 0,
+      offscreenUnpinVerified: true,
+      pinnedAfterOffscreen: false,
+      probeComplexity: {
+        complexity: 'O(changed-slots)',
+        wholeTreeSignaturePerFrame: false,
+        changedSlotsCounts: [0, 100, 200, 400],
+        probeIterations: [0, 100, 200, 400],
+      },
+    }) },
   };
   return { ...base, ...overrides };
 }
@@ -268,7 +283,22 @@ export function makeDriverDeps(overrides = {}) {
     coldDeck: cold.coldDeck,
     dualRun: { runner: dualRunner, games: ['clash-royale', 'boxhead'] },
     pageErrorSweep: pe.pageErrorSweep,
-    circuitDrill: {},
+    circuitDrill: { runner: async () => ({
+      windowMs: 1000,
+      pinThreshold: 5,
+      l3FallbackCount: 8,
+      pinnedToL3: true,
+      pinnedAtFallback: 6,
+      irAttemptsWhilePinned: 0,
+      offscreenUnpinVerified: true,
+      pinnedAfterOffscreen: false,
+      probeComplexity: {
+        complexity: 'O(changed-slots)',
+        wholeTreeSignaturePerFrame: false,
+        changedSlotsCounts: [0, 100, 200, 400],
+        probeIterations: [0, 100, 200, 400],
+      },
+    }) },
   };
   return { ...base, ...overrides };
 }

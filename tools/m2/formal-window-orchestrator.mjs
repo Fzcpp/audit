@@ -28,9 +28,9 @@
 //         runPageErrorSweep,  // in-window 9-game sweep: return raw traces
 //                             // (array or { schemaVersion?, traces }) for
 //                             // M349 buildM2PageErrorSection
-//         runCircuitDrill,    // in-window circuit drill: return the M340/
-//                             // M352 circuit-drill/1 section (or an M339 flat
-//                             // circuitDrill node)
+//         runCircuitDrill,    // in-window circuit drill: return the M339
+//                             // flat circuitDrill node (nested
+//                             // circuit-drill/1 removed in Phase F F-6b)
 //         readOuterMeta,      // after the window: return the raw outerMeta
 //                             // written by the outer wrapper
 //       }
@@ -56,7 +56,7 @@
 //   1 timing-abba        runColdDeckArm    [window] cold-deck ABBA samples
 //   2 p0-dual-run        runOptinDual      [window] M343 report -> p0 arm report
 //   3 pageerror-sweep    runPageErrorSweep [window] 9-game traces -> M349 section
-//   4 circuit-drill      runCircuitDrill   [window] circuit-drill/1 or flat node
+//   4 circuit-drill      runCircuitDrill   [window] flat circuitDrill node
 //   5 outer-meta         readOuterMeta     evaluateCleanWindow + self-report
 //                                          conflict + 27-field outerMeta shape
 //   6 cold-deck-binding  (internal)        M344 report built with THIS outerMeta
@@ -84,7 +84,6 @@ import {
   M2_FORMAL_GAMES,
   M2_FORMAL_PREFERRED_GAMES,
   M2_THRESHOLDS,
-  toM2FormalCircuitSection,
 } from './formal-gate-schema.mjs';
 import {
   buildColdDeckTimingReport,
@@ -152,8 +151,8 @@ const RAW_PHASES = [
     inWindow: true,
     driver: 'runCircuitDrill',
     dependsOn: ['pageerror-sweep'],
-    output: 'circuit-drill/1 section or M339 flat circuitDrill node',
-    description: '窗内熔断/窗口复位/复杂度负例 drill（M340/M352 circuit-drill/1 段或 M339 扁平节；red/skip/degraded 拒绝）',
+    output: 'M339 flat circuitDrill node',
+    description: '窗内熔断/窗口复位/复杂度负例 drill（M339 扁平节 only；nested circuit-drill/1 已于 F-6b 移除，red/skip/degraded 经扁平字段拒绝）',
   },
   {
     id: 'outer-meta',
@@ -1193,29 +1192,14 @@ function validateCircuitOutput(raw) {
   const errors = [];
   const err = (code, path, message) => errors.push({ code, path, message });
   if (!isPlainObject(raw)) {
-    err('circuit-drill-invalid-output', '$', 'runCircuitDrill 必须返回 circuit-drill/1 段或 M339 扁平 circuitDrill 节对象');
+    err('circuit-drill-invalid-output', '$', 'runCircuitDrill 必须返回 M339 扁平 circuitDrill 节对象');
     return validationFailure(errors);
   }
   if (hasOwn(raw, 'schemaVersion')) {
-    if (raw.schemaVersion !== 'circuit-drill/1') {
-      err('circuit-drill-schema-unsupported', 'schemaVersion', `circuitDrill schemaVersion 必须为 "circuit-drill/1"（收到 ${describe(raw.schemaVersion)}）`);
-    } else {
-      let flat = null;
-      try {
-        flat = toM2FormalCircuitSection(raw);
-      } catch (error) {
-        err('circuit-drill-invalid', 'schemaVersion', `toM2FormalCircuitSection 抛错：${safeErrorMessage(error)}`);
-      }
-      if (flat === null) {
-        err('circuit-drill-not-green', '$', 'circuit-drill/1 段未通过 M339 适配校验（node/window/探针/浏览器臂必须全绿；red/skipped/degraded/篡改一律拒绝）');
-      } else if (!isPlainObject(raw.summary) || raw.summary.overallOk !== true) {
-        err('circuit-drill-not-green', 'summary.overallOk', 'circuit-drill/1 summary.overallOk 必须为 true（请求的浏览器臂未 driven 全绿或 summary 缺失均拒绝）');
-      }
-    }
-  } else {
-    for (const key of FLAT_CIRCUIT_REQUIRED_KEYS) {
-      if (!hasOwn(raw, key)) err('circuit-drill-invalid', key, `扁平 circuitDrill 节缺少必需字段 ${key}`);
-    }
+    err('circuit-drill-schema-unsupported', 'schemaVersion', '扁平 circuitDrill 节不得携带 schemaVersion（嵌套 circuit-drill/1 段已于 Phase F F-6b 移除）');
+  }
+  for (const key of FLAT_CIRCUIT_REQUIRED_KEYS) {
+    if (!hasOwn(raw, key)) err('circuit-drill-invalid', key, `扁平 circuitDrill 节缺少必需字段 ${key}`);
   }
   if (errors.length > 0) return validationFailure(errors);
   return { ok: true, section: raw };

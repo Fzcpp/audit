@@ -22,11 +22,10 @@
 //                           for any declared adaptive-quality tier width;
 //                           crossy-road ends on the paused #pause overlay without
 //                           standalone #pause-exit navigation)
-//     runCircuitDrill    -> M340 circuit-drill.mjs (runNodeCircuitDrill /
-//                           runWindowResetDrill / buildCircuitDrillSection /
-//                           runBrowserCircuitDrill) + M352 circuit-drill-browser.mjs
-//                           (runCircuitDrillBrowserDriver) + M339 schema adapter
-//                           toM2FormalCircuitSection pre-validation
+//     runCircuitDrill    -> injected deps.circuitDrill.runner producing the
+//                           flat M339 circuitDrill node (the built-in
+//                           circuit-drill/1 drill arms were removed in
+//                           Phase F F-6b; no runner injected = fail-closed)
 //     readOuterMeta      -> raw outerMeta object / JSON file path, read ONCE into
 //                           a strict single-read JSON snapshot (no self-report
 //                           fabrication; window semantics stay with M360)
@@ -88,12 +87,8 @@
 //       readySelectorTimeoutMs?, maxEvents?, whiteScreen?, evaluate?, log?
 //     },
 //     circuitDrill: {
-//       browserDriver?: fn(options, ctx) -> circuit-drill/1 browser arm result,
-//       drivePage?: fn(args) -> { checks } (M340 injectable browser page driver),
-//       drillOptions?: <M340/M352 drill options (camelCase only)>,
-//       browser?, chromium?, launchBrowser?, loadChromium?, realBrowser?, slot?,
-//       teamDir?, slotOwner?, slotTask?, slotPid?, typoraRoot?, env?, cwd?,
-//       auditRoot?, viewport?, timeoutMs?, log?, now?, chromePath?, headless?
+//       runner: fn({}, ctx) -> M339 flat circuitDrill node (required;
+//               built-in circuit-drill/1 arms removed in Phase F F-6b)
 //     },
 //     outerMeta: <raw outerMeta object | JSON file path> | outerMetaPath: <path>
 //   }
@@ -118,7 +113,6 @@ import {
   M2_FORMAL_PREFERRED_GAMES,
   M2_FORMAL_REQUIRED_REGION,
   M2_FORMAL_REQUIRED_LIVE_FIELDS,
-  toM2FormalCircuitSection,
 } from './formal-gate-schema.mjs';
 import {
   COLD_DECK_MIN_PER_ARM,
@@ -139,13 +133,6 @@ import {
 } from './pageerror-formal.mjs';
 import { attachPageErrorCollector } from './pageerror-collect.mjs';
 import { executeStepAction } from './optin-arm.mjs';
-import {
-  runNodeCircuitDrill,
-  runWindowResetDrill,
-  buildCircuitDrillSection,
-  runBrowserCircuitDrill,
-} from './circuit-drill.mjs';
-import { runCircuitDrillBrowserDriver } from './circuit-drill-browser.mjs';
 
 export const M2_FORMAL_WINDOW_DRIVERS_SCHEMA_VERSION = 'audit-m2-formal-window-drivers/1';
 export const M2_FORMAL_WINDOW_DRIVERS_KIND = 'audit-m2-formal-window-drivers';
@@ -156,7 +143,6 @@ const FACTORY_NAME = 'createM2FormalWindowDrivers';
 const D_NATIVE = 'native';
 const DUAL_RUN_SCHEMA_VERSION = 'm2-optin-local-dual-run/1';
 const OPTIN_P0_SCHEMA_VERSION = 'm2-dom-p0-optin/1';
-const CIRCUIT_DRILL_SCHEMA_VERSION = 'circuit-drill/1';
 const MAX_SNAPSHOT_DEPTH = 64;
 const MAX_ARRAY_LENGTH = 1_000_000;
 const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -210,16 +196,14 @@ const PAGE_ERROR_SWEEP_KEYS = Object.freeze([
 const PAGE_ERROR_DRIVE_RESULT_KEYS = Object.freeze(['steps', 'flowError', 'completedArm', 'expectedSteps']);
 
 const CIRCUIT_DRILL_KEYS = Object.freeze([
-  'browserDriver', 'drivePage', 'drillOptions', 'browser', 'chromium', 'launchBrowser',
-  'loadChromium', 'realBrowser', 'slot', 'teamDir', 'slotOwner', 'slotTask', 'slotPid',
-  'typoraRoot', 'env', 'cwd', 'auditRoot', 'viewport', 'timeoutMs', 'log', 'now', 'chromePath',
-  'headless',
+  'runner',
+]);
+const FLAT_CIRCUIT_REQUIRED_KEYS = Object.freeze([
+  'windowMs', 'pinThreshold', 'l3FallbackCount', 'pinnedToL3', 'pinnedAtFallback',
+  'irAttemptsWhilePinned', 'offscreenUnpinVerified', 'pinnedAfterOffscreen', 'probeComplexity',
 ]);
 const CIRCUIT_FORBIDDEN_KEYS = Object.freeze([...FORBIDDEN_THRESHOLD_KEYS, 'windowMs', 'pinThreshold']);
-const CIRCUIT_DRILL_OPTION_KEYS = Object.freeze([
-  'forcedReasonCode', 'forcedL3Count', 'stepMs', 'pinnedProbeUpdates', 'slotIdLabel', 'slotId',
-  'totalProbeSlots', 'probeChangedCounts', 'probeRepeats', 'skipProbe',
-]);
+
 
 // ---------------------------------------------------------------------------
 // Structured driver error
@@ -469,37 +453,6 @@ function summarizeSnapshotErrors(errors) {
   return errors.slice(0, 12).map((e) => `${e.code}@${e.path}: ${e.message}`).join('; ').slice(0, 1200);
 }
 
-// M340's runBrowserCircuitDrill({ drivePage }) wrapper deliberately emits
-// `raw: { ...raw, checks: undefined }`; JSON serialization omits undefined
-// object properties, so remove exactly that key (plain object spread preserves
-// every other field untouched; any remaining non-JSON / undefined value is
-// still rejected fail-closed by strictSnapshotJson() on the final section).
-function stripDrivePageChecksPlaceholder(result) {
-  if (!isPlainObject(result) || !isPlainObject(result.raw)) return result;
-  const raw = result.raw;
-  if (!hasOwn(raw, 'checks') || raw.checks !== undefined) return result;
-  const cleanedRaw = {};
-  for (const key of Object.keys(raw)) {
-    if (key === 'checks') continue;
-    Object.defineProperty(cleanedRaw, key, {
-      value: raw[key],
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  const out = {};
-  for (const key of Object.keys(result)) {
-    const value = key === 'raw' ? cleanedRaw : result[key];
-    Object.defineProperty(out, key, {
-      value,
-      enumerable: true,
-      writable: true,
-      configurable: true,
-    });
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------------------
 // Option readers (single read; unknown / snake_case / forbidden keys reject)
@@ -1309,189 +1262,32 @@ async function pageErrorSweepDriver(state, ctx) {
 async function circuitDrillDriver(state, ctx) {
   const driver = 'runCircuitDrill';
   const cfg = readConfigObject(getSection(state, 'circuitDrill', driver), driver, 'deps.circuitDrill', CIRCUIT_DRILL_KEYS, CIRCUIT_FORBIDDEN_KEYS);
-
-  let drillOptions;
-  if (hasOwn(cfg, 'drillOptions')) {
-    drillOptions = readConfigObject(
-      cfg.drillOptions,
-      driver,
-      'deps.circuitDrill.drillOptions',
-      CIRCUIT_DRILL_OPTION_KEYS,
-      CIRCUIT_FORBIDDEN_KEYS,
-    );
+  if (!hasOwn(cfg, 'runner') || typeof cfg.runner !== 'function') {
+    driverFail(driver, 'missing-runner', 'deps.circuitDrill.runner 必须为函数（内置 circuit-drill/1 钻取臂已于 Phase F F-6b 移除；缺失即 unmeasured，绝不凭空造绿）');
   }
-
-  let nodeResult;
+  let raw;
   try {
-    nodeResult = runNodeCircuitDrill(drillOptions === undefined ? {} : drillOptions);
+    raw = await cfg.runner({}, ctx);
   } catch (error) {
-    driverFail(driver, 'circuit-drill-node-threw', `M340 runNodeCircuitDrill 抛错：${safeErrorMessage(error)}`);
+    driverFail(driver, 'circuit-drill-runner-threw', `注入的 circuitDrill runner 抛错：${safeErrorMessage(error)}`);
   }
-  const windowOptions = drillOptions !== undefined && hasOwn(drillOptions, 'forcedReasonCode')
-    ? { forcedReasonCode: drillOptions.forcedReasonCode }
-    : {};
-  let windowResult;
-  try {
-    windowResult = runWindowResetDrill(windowOptions);
-  } catch (error) {
-    driverFail(driver, 'circuit-drill-window-threw', `M340 runWindowResetDrill 抛错：${safeErrorMessage(error)}`);
-  }
-
-  if (hasOwn(cfg, 'browser')) {
-    const browserOpt = cfg.browser;
-    let newContextFn;
-    try {
-      newContextFn = browserOpt !== null && (typeof browserOpt === 'object' || typeof browserOpt === 'function')
-        ? browserOpt.newContext
-        : undefined;
-    } catch (error) {
-      driverFail(driver, 'invalid-option', `deps.circuitDrill.browser.newContext 无法读取：${safeErrorMessage(error)}`);
-    }
-    if (browserOpt === null || typeof newContextFn !== 'function') {
-      driverFail(driver, 'invalid-option', 'deps.circuitDrill.browser 若提供必须为带 newContext() 的 Playwright-shaped 注入对象');
-    }
-  }
-  if (hasOwn(cfg, 'chromium')) {
-    const chromiumOpt = cfg.chromium;
-    let launchFn;
-    try {
-      launchFn = chromiumOpt !== null && (typeof chromiumOpt === 'object' || typeof chromiumOpt === 'function')
-        ? chromiumOpt.launch
-        : undefined;
-    } catch (error) {
-      driverFail(driver, 'invalid-option', `deps.circuitDrill.chromium.launch 无法读取：${safeErrorMessage(error)}`);
-    }
-    if (chromiumOpt === null || typeof launchFn !== 'function') {
-      driverFail(driver, 'invalid-option', 'deps.circuitDrill.chromium 若提供必须为带 launch() 的注入对象');
-    }
-  }
-  if (hasOwn(cfg, 'realBrowser') && typeof cfg.realBrowser !== 'boolean') {
-    driverFail(driver, 'invalid-option', 'deps.circuitDrill.realBrowser 若提供必须为布尔值');
-  }
-  for (const key of ['launchBrowser', 'loadChromium', 'log', 'now']) {
-    if (hasOwn(cfg, key) && typeof cfg[key] !== 'function') {
-      driverFail(driver, 'invalid-option', `deps.circuitDrill.${key} 若提供必须为函数`);
-    }
-  }
-  for (const key of ['teamDir', 'typoraRoot', 'cwd', 'auditRoot', 'chromePath']) {
-    if (hasOwn(cfg, key) && (typeof cfg[key] !== 'string' || cfg[key].length === 0)) {
-      driverFail(driver, 'invalid-option', `deps.circuitDrill.${key} 若提供必须为非空字符串`);
-    }
-  }
-  if (hasOwn(cfg, 'slot') && !isPlainObject(cfg.slot)) {
-    driverFail(driver, 'invalid-option', 'deps.circuitDrill.slot 若提供必须为普通对象');
-  }
-
-  // Mirror M352 isBrowserArmRequested(): only a genuine browser request goes
-  // to the real M352 driver. With no request the default stays the M340
-  // runBrowserCircuitDrill({}) not-run arm (never launches Chrome, and carries
-  // no null environment field that M354 would reject).
-  const browserRequested = (() => {
-    if (cfg.realBrowser === true) return true;
-    if (hasOwn(cfg, 'browser') && cfg.browser !== undefined && cfg.browser !== null) return true;
-    if (hasOwn(cfg, 'chromium') && cfg.chromium !== undefined && cfg.chromium !== null) return true;
-    if (typeof cfg.launchBrowser === 'function' || typeof cfg.loadChromium === 'function') return true;
-    if (isPlainObject(cfg.slot) && typeof cfg.slot.teamDir === 'string' && cfg.slot.teamDir.length > 0) return true;
-    if (typeof cfg.teamDir === 'string' && cfg.teamDir.length > 0) return true;
-    if (typeof cfg.typoraRoot === 'string' && cfg.typoraRoot.length > 0) return true;
-    return false;
-  })();
-
-  const hasBrowserDriver = hasOwn(cfg, 'browserDriver');
-  const hasDrivePage = hasOwn(cfg, 'drivePage');
-  if (hasBrowserDriver && typeof cfg.browserDriver !== 'function') {
-    driverFail(driver, 'invalid-option', 'deps.circuitDrill.browserDriver 若提供必须为函数');
-  }
-  if (hasDrivePage && typeof cfg.drivePage !== 'function') {
-    driverFail(driver, 'invalid-option', 'deps.circuitDrill.drivePage 若提供必须为函数');
-  }
-  if (hasBrowserDriver && hasDrivePage) {
-    driverFail(driver, 'invalid-option', 'deps.circuitDrill 只可提供 browserDriver 或 drivePage 之一');
-  }
-
-  const forwardOptions = {};
-  for (const key of Object.keys(cfg)) {
-    if (key === 'browserDriver' || key === 'drivePage') continue;
-    const value = key === 'drillOptions' ? drillOptions : cfg[key];
-    Object.defineProperty(forwardOptions, key, { value, enumerable: true, writable: true, configurable: true });
-  }
-
-  let browserResult;
-  if (hasBrowserDriver) {
-    let raw;
-    try {
-      raw = await cfg.browserDriver(forwardOptions, ctx);
-    } catch (error) {
-      driverFail(driver, 'circuit-drill-browser-threw', `注入的 browserDriver 抛错：${safeErrorMessage(error)}`);
-    }
-    const snap = strictSnapshotJson(raw);
-    if (!snap.ok || !isPlainObject(snap.value)) {
-      driverFail(
-        driver,
-        'invalid-output',
-        `browserDriver 必须返回严格 JSON 普通对象（circuit-drill/1 浏览器臂结果）${snap.ok ? '' : `：${summarizeSnapshotErrors(snap.errors)}`}`,
-        { errors: snap.errors.slice(0, 12) },
-      );
-    }
-    if (snap.value.requested !== true) {
-      driverFail(driver, 'circuit-drill-browser-not-requested', 'browserDriver 已配置但结果 requested !== true（未驱动的浏览器臂不得冒充通过）');
-    }
-    browserResult = snap.value;
-  } else if (hasDrivePage) {
-    try {
-      browserResult = await runBrowserCircuitDrill({ drivePage: cfg.drivePage });
-    } catch (error) {
-      driverFail(driver, 'circuit-drill-browser-threw', `M340 runBrowserCircuitDrill(drivePage) 抛错：${safeErrorMessage(error)}`);
-    }
-    browserResult = stripDrivePageChecksPlaceholder(browserResult);
-  } else if (!browserRequested) {
-    // Default: no browser arm requested -> M340 fail-closed not-run (never
-    // resolves Playwright, never launches Chrome, never touches slots).
-    try {
-      browserResult = await runBrowserCircuitDrill({});
-    } catch (error) {
-      driverFail(driver, 'circuit-drill-browser-threw', `M340 runBrowserCircuitDrill({}) 抛错：${safeErrorMessage(error)}`);
-    }
-  } else {
-    try {
-      browserResult = await runCircuitDrillBrowserDriver(forwardOptions);
-    } catch (error) {
-      driverFail(driver, 'circuit-drill-browser-threw', `M352 runCircuitDrillBrowserDriver 抛错：${safeErrorMessage(error)}`);
-    }
-  }
-
-  let section;
-  try {
-    section = buildCircuitDrillSection(nodeResult, windowResult, browserResult);
-  } catch (error) {
-    driverFail(driver, 'circuit-drill-section-threw', `M340 buildCircuitDrillSection 抛错：${safeErrorMessage(error)}`);
-  }
-  if (!isPlainObject(section) || !isPlainObject(section.summary) || section.summary.overallOk !== true) {
-    const summary = isPlainObject(section) && isPlainObject(section.summary) ? section.summary : null;
+  const snap = strictSnapshotJson(raw);
+  if (!snap.ok || !isPlainObject(snap.value)) {
     driverFail(
       driver,
-      'circuit-drill-not-green',
-      `circuit-drill/1 未全绿（overallOk !== true）：failedChecks=${summary && Array.isArray(summary.failedChecks) ? summary.failedChecks.join(', ') : 'unknown'} browserStatus=${summary ? describeValue(summary.browserStatus) : 'unknown'}`,
-      {
-        summary: summary ? strictSnapshotJson(summary).value : null,
-        browserStatus: summary ? summary.browserStatus : null,
-      },
+      'invalid-output',
+      `circuitDrill runner 必须返回严格 JSON 普通对象（M339 扁平 circuitDrill 节）${snap.ok ? '' : `：${summarizeSnapshotErrors(snap.errors)}`}`,
+      { errors: snap.errors.slice(0, 12) },
     );
   }
-  let flat;
-  try {
-    flat = toM2FormalCircuitSection(section);
-  } catch (error) {
-    driverFail(driver, 'circuit-drill-invalid', `M339 toM2FormalCircuitSection 抛错：${safeErrorMessage(error)}`);
+  const flat = snap.value;
+  if (hasOwn(flat, 'schemaVersion')) {
+    driverFail(driver, 'circuit-drill-schema-unsupported', '扁平 circuitDrill 节不得携带 schemaVersion（嵌套 circuit-drill/1 段已于 Phase F F-6b 移除）');
   }
-  if (flat === null) {
-    driverFail(driver, 'circuit-drill-not-green', 'M339 toM2FormalCircuitSection 拒绝该 circuit-drill/1 段（探针跳过/浏览器臂非法/内部矛盾）');
-  }
-  const snap = strictSnapshotJson(section);
-  if (!snap.ok) {
-    driverFail(driver, 'invalid-output', `circuit-drill/1 段不是严格 JSON：${summarizeSnapshotErrors(snap.errors)}`, {
-      errors: snap.errors.slice(0, 12),
-    });
+  for (const key of FLAT_CIRCUIT_REQUIRED_KEYS) {
+    if (!hasOwn(flat, key)) {
+      driverFail(driver, 'circuit-drill-invalid', `扁平 circuitDrill 节缺少必需字段 ${key}`);
+    }
   }
   return deepFreeze(snap.value);
 }

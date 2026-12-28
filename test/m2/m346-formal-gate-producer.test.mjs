@@ -35,11 +35,6 @@ import {
   evaluateM2FormalGateReport,
   M2_FORMAL_REQUIRED_GATE_COUNT,
 } from '../../tools/m2/formal-gate-evaluator.mjs';
-import {
-  runNodeCircuitDrill,
-  runWindowResetDrill,
-  buildCircuitDrillSection,
-} from '../../tools/m2/circuit-drill.mjs';
 
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 const PRODUCE_CLI = path.join(AUDIT_DIR, 'tools', 'm2', 'produce-formal-gate-report.mjs');
@@ -590,83 +585,25 @@ test('normalizer: normalizeM2MeasurementBundle 克隆并归一化 4 测量段 + 
 });
 
 // ---------------------------------------------------------------------------
-// Producer: circuit-drill/1 adapter (M340 -> M339 flat node).
+// Producer: nested circuit-drill/1 sections rejected (F-6b removed the adapter).
 // ---------------------------------------------------------------------------
 
-test('producer: circuitDrill 接受真实 M340 circuit-drill/1 段并经适配器映射，通过 M339 四道熔断门', () => {
-  const section = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), undefined);
-  assert.equal(section.schemaVersion, 'circuit-drill/1');
-  assert.equal(section.summary.ok, true);
-
-  const res = produce({ bundle: makeGoodBundle((b) => { b.circuitDrill = section; }) });
-  assert.equal(res.ok, true, JSON.stringify(res.errors));
-  assert.deepEqual(res.report.circuitDrill, {
-    windowMs: 1000,
-    pinThreshold: 5,
-    l3FallbackCount: section.drill.forcedL3Events.length,
-    pinnedToL3: true,
-    pinnedAtFallback: 6,
-    irAttemptsWhilePinned: 0,
-    offscreenUnpinVerified: true,
-    pinnedAfterOffscreen: false,
-    probeComplexity: {
-      complexity: 'O(changed-slots)',
-      wholeTreeSignaturePerFrame: false,
-      changedSlotsCounts: section.probe.rows.map((r) => r.changedSlots),
-      probeIterations: section.probe.rows.map((r) => r.strideVisitsPerCall),
-    },
+test('producer: circuitDrill 携带 schemaVersion 的嵌套钻取段一律拒绝（F-6b 移除适配链，不造绿）', () => {
+  const nested = { schemaVersion: 'circuit-drill/1', summary: { ok: true } };
+  assertProducerRejected(
+    produce({ bundle: makeGoodBundle((b) => { b.circuitDrill = nested; }) }),
+    'circuit-drill-schema-unsupported',
+    'circuitDrill.schemaVersion',
+  );
+  const flatClaimingVersion = produce({
+    bundle: makeGoodBundle((b) => { b.circuitDrill = { ...makeCircuitDrill(), schemaVersion: 'circuit-drill/1' }; }),
   });
-  assert.equal(validateM2ReportSchema(res.report).ok, true, JSON.stringify(validateM2ReportSchema(res.report).errors));
-  assert.equal(res.verdict.formalPass, true, JSON.stringify(res.verdict.rejectedReasons));
-  for (const id of ['circuit-l3-pin', 'circuit-ir-retry-zero', 'circuit-offscreen-unpin', 'circuit-probe-complexity']) {
-    assert.equal(gateById(res.verdict, id).status, 'pass', id);
-  }
-  assertDeepFrozen(res.report.circuitDrill);
-});
-
-test('producer: circuit-drill/1 未全绿/探针跳过/浏览器臂矛盾/版本不符全部拒绝（不造绿）', () => {
-  const skipped = buildCircuitDrillSection(runNodeCircuitDrill({ skipProbe: true }), runWindowResetDrill(), undefined);
-  assert.equal(skipped.summary.ok, false);
-  assertProducerRejected(
-    produce({ bundle: makeGoodBundle((b) => { b.circuitDrill = skipped; }) }),
-    'circuit-drill-not-green',
-    'circuitDrill',
-  );
-
-  const red = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), undefined);
-  red.checks[0] = { ...red.checks[0], ok: false };
-  red.summary.ok = false;
-  red.summary.nodeOk = false;
-  red.summary.failedChecks = [red.checks[0].id];
-  assertProducerRejected(
-    produce({ bundle: makeGoodBundle((b) => { b.circuitDrill = red; }) }),
-    'circuit-drill-not-green',
-    'circuitDrill',
-  );
-
-  const browserLie = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), undefined);
-  browserLie.browser = { status: 'not-run', ok: true, reason: 'tampered', checks: [] };
-  assertProducerRejected(
-    produce({ bundle: makeGoodBundle((b) => { b.circuitDrill = browserLie; }) }),
-    'circuit-drill-not-green',
-    'circuitDrill',
-  );
-
+  assertProducerRejected(flatClaimingVersion, 'circuit-drill-schema-unsupported', 'circuitDrill.schemaVersion');
   const badVersion = produce({
     bundle: makeGoodBundle((b) => { b.circuitDrill = { ...makeCircuitDrill(), schemaVersion: 'circuit-drill/2' }; }),
   });
   assertProducerRejected(badVersion, 'circuit-drill-schema-unsupported', 'circuitDrill.schemaVersion');
-
-  // A flat M339 node claiming circuit-drill/1 identity is not a real drill section.
-  const flatClaimingVersion = produce({
-    bundle: makeGoodBundle((b) => { b.circuitDrill = { ...makeCircuitDrill(), schemaVersion: 'circuit-drill/1' }; }),
-  });
-  assertProducerRejected(flatClaimingVersion, 'circuit-drill-not-green', 'circuitDrill');
 });
-
-// ---------------------------------------------------------------------------
-// Producer: tierCounts disclosure.
-// ---------------------------------------------------------------------------
 
 test('producer: tierCounts 披露校验与合并（disclosure/bundle 冲突、NaN/负数/缺键拒绝）', () => {
   const tiers = { slotPatch: 120, componentLocal: 8, domFallback: 0, pinnedL3: 0 };
@@ -1985,11 +1922,11 @@ test('CLI: 生产器/schema 拒绝输入 exit 2、结构化报错且不落盘（
         expect: ['"source": "schema"', '"path": "p0.games"'],
       },
       {
-        label: 'circuit-drill not green',
+        label: 'circuit-drill schemaVersion nested section',
         bundle: makeGoodBundle((b) => {
-          b.circuitDrill = buildCircuitDrillSection(runNodeCircuitDrill({ skipProbe: true }), runWindowResetDrill(), undefined);
+          b.circuitDrill = { schemaVersion: 'circuit-drill/1', summary: { ok: true } };
         }),
-        expect: ['circuit-drill-not-green'],
+        expect: ['circuit-drill-schema-unsupported'],
       },
     ];
     for (const { label, bundle, expect } of cases) {

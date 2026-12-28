@@ -44,8 +44,6 @@ import {
   validateM2ReportSnapshot,
   isM2SnapshotUnreadable,
   validateM2ReportSchema,
-  toM2FormalCircuitSection,
-  M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION,
 } from './formal-gate-schema.mjs';
 
 export {
@@ -60,8 +58,6 @@ export {
   M2_FORMAL_REQUIRED_REGION,
   M2_FORMAL_REQUIRED_LIVE_FIELDS,
   validateM2ReportSchema,
-  toM2FormalCircuitSection,
-  M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION,
 };
 
 export const M2_FORMAL_VERDICT_SCHEMA_VERSION = 'audit-m2-formal-gate-verdict/1';

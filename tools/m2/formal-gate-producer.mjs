@@ -7,9 +7,9 @@
 //   - bundle: audit-m2-measurement-bundle/1 JSON carrying the 4 measurement
 //     sections (coldDeck / p0 / pageErrors / circuitDrill) plus the 3 companions
 //     (env / evidenceLayers / disclosure), either at bundle top level or under
-//     bundle.measurements. circuitDrill may be the flat M339 node or a real M340
-//     `circuit-drill/1` section (adapted via toM2FormalCircuitSection; a red /
-//     skipped / degraded drill is rejected, never promoted to a pass).
+//     bundle.measurements. circuitDrill is the flat measured node only (the
+//     nested circuit-drill/1 drill section was removed in Phase F F-6b; any
+//     schemaVersion-bearing section is rejected, never promoted to a pass).
 //   - optional companions: env / evidenceLayers / disclosure (separate inputs or
 //     bundle fields; both may be given only when canonical-equal)
 //   - optional bundle.tierCounts (structure disclosure; merged into
@@ -36,11 +36,9 @@ import {
   M2_FORMAL_SCHEMA_VERSION,
   M2_FORMAL_REPORT_KIND,
   M2_FORMAL_MILESTONE,
-  M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION,
   M2_THRESHOLDS,
   M2_INTERVAL_ZONES,
   validateM2ReportSchema,
-  toM2FormalCircuitSection,
 } from './formal-gate-schema.mjs';
 import { evaluateM2FormalGateReport } from './formal-gate-evaluator.mjs';
 
@@ -367,9 +365,9 @@ function validateTierCounts(value, path, errors) {
 /**
  * 归一化并校验 audit-m2-measurement-bundle/1 测量 bundle（纯只读、克隆输入、失败关闭）。
  * 只接受声明了规范 schemaVersion 的 bundle；其它 schema 或旧行内报告以
- * bundle-schema-unsupported 被拒绝。circuitDrill 支持 M339 扁平节点或 M340
- * `circuit-drill/1` 段（经 toM2FormalCircuitSection 映射；未全绿/探针跳过/内部
- * 矛盾一律拒绝）。
+ * bundle-schema-unsupported 被拒绝。circuitDrill 只接受 M339 扁平节点
+ * （F-6b 已移除嵌套 circuit-drill/1 适配链；携带 schemaVersion 的嵌套段
+ * 一律拒绝）。
  * @param {object} bundleInput
  * @returns {{ ok: boolean, schemaVersion: string, bundleSchemaVersion: unknown, identityOk: boolean,
  *   measurements: Record<string, unknown> | null, env: unknown, evidenceLayers: unknown,
@@ -536,35 +534,19 @@ export function normalizeM2MeasurementBundle(bundleInput) {
     selected[name] = hasNested ? nested[name] : bundle[name];
   }
 
-  // circuitDrill: accept the M339 flat node or a real M340 `circuit-drill/1`
-  // section. A section that is not fully green (or contradictory) must never be
-  // promoted to a passing flat node.
+  // circuitDrill: flat measured node only. A schemaVersion-bearing nested
+  // drill section is rejected fail-closed (the circuit-drill/1 adapter was
+  // removed in Phase F F-6b); the schema gate below still owns field checks.
   if (hasOwn(selected, 'circuitDrill')) {
     const cd = selected.circuitDrill;
     if (isPlainObject(cd) && hasOwn(cd, 'schemaVersion')) {
-      const cdVersion = cd.schemaVersion;
-      if (cdVersion === M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION) {
-        const adapted = toM2FormalCircuitSection(cd);
-        if (adapted === null) {
-          errors.push({
-            source: 'producer',
-            code: 'circuit-drill-not-green',
-            path: 'circuitDrill',
-            message: 'circuit-drill/1 段未全绿、探针被跳过、浏览器臂状态非法或内部自相矛盾，拒绝映射为 M2 正式门 circuitDrill（缺失/未通过绝不造 0 或判绿）',
-          });
-          delete selected.circuitDrill;
-        } else {
-          selected.circuitDrill = adapted;
-        }
-      } else {
-        errors.push({
-          source: 'producer',
-          code: 'circuit-drill-schema-unsupported',
-          path: 'circuitDrill.schemaVersion',
-          message: `circuitDrill.schemaVersion 若提供必须为 ${JSON.stringify(M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION)}（收到 ${describe(cdVersion)}）；M339 扁平节点不得携带 schemaVersion`,
-        });
-        delete selected.circuitDrill;
-      }
+      errors.push({
+        source: 'producer',
+        code: 'circuit-drill-schema-unsupported',
+        path: 'circuitDrill.schemaVersion',
+        message: 'circuitDrill 必须为 M339 扁平测量节，不得携带 schemaVersion（嵌套 circuit-drill/1 段已于 Phase F F-6b 移除；缺失/未通过绝不造 0 或判绿）',
+      });
+      delete selected.circuitDrill;
     }
   }
 
@@ -1076,6 +1058,6 @@ export const M2_FORMAL_PRODUCER = Object.freeze({
   bundleKind: M2_MEASUREMENT_BUNDLE_KIND,
   sectionNames: M2_MEASUREMENT_SECTION_NAMES,
   companionInputNames: M2_COMPANION_INPUT_NAMES,
-  circuitDrillSourceSchemaVersion: M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION,
+  circuitDrillSourceSchemaVersion: null,
   tierCountKeys: M2_TIER_COUNT_KEYS,
 });

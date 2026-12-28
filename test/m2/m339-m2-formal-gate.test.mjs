@@ -26,7 +26,6 @@ import {
   M2_FORMAL_REQUIRED_LIVE_FIELDS,
   M2_FORMAL_ENV_RULES,
   M2_FORMAL_CIRCUIT_RULES,
-  M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION,
   snapshotM2Report,
   validateM2ReportSchema,
   validateM2ReportSnapshot,
@@ -34,17 +33,9 @@ import {
 import {
   evaluateM2FormalGateReport,
   renderM2FormalVerdictMarkdown,
-  toM2FormalCircuitSection,
   M2_FORMAL_VERDICT_SCHEMA_VERSION,
   M2_FORMAL_REQUIRED_GATE_COUNT,
 } from '../../tools/m2/formal-gate-evaluator.mjs';
-import {
-  runNodeCircuitDrill,
-  runWindowResetDrill,
-  runBrowserCircuitDrill,
-  buildCircuitDrillSection,
-  CIRCUIT_DRILL_SCHEMA_VERSION,
-} from '../../tools/m2/circuit-drill.mjs';
 
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -1768,8 +1759,10 @@ test('evaluator: renderM2FormalVerdictMarkdown 输出 PASS/REJECT、门表与拒
 });
 
 // ---------------------------------------------------------------------------
-// R2 additions: P2-1 upperEdgePass-flag-only tooth test, P2-2 M340 circuit-drill
-// adapter, and minor hardening (case-insensitive GPU markers, whitespace refs).
+// R2 additions: P2-1 upperEdgePass-flag-only tooth test and minor hardening
+// (case-insensitive GPU markers, whitespace refs). The M340 circuit-drill/1
+// adapter tests were removed in Phase F F-6b together with the drill arms;
+// the flat circuitDrill schema/evaluator matrix above remains the gate.
 // ---------------------------------------------------------------------------
 
 test('evaluator: 上沿唯一缺失 upperEdgePass=true 旗标（zone=upper-edge + approvedBy + decisionRef 齐全但 flag=false）必须拒绝（frameMs 与 wallToSettled 镜像）', () => {
@@ -1821,249 +1814,6 @@ test('evaluator: 上沿唯一缺失 upperEdgePass=true 旗标（zone=upper-edge 
     assert.equal(flipped.formalPass, true, `${metric}: upperEdgePass=true 应通过: ${JSON.stringify(flipped.rejectedReasons)}`);
     assert.equal(flipped.interval[metric].approvalValid, true, metric);
   }
-});
-
-test('adapter: 真实 M340 circuit-drill/1 节经 toM2FormalCircuitSection 映射后 schema 通过且 4 项 circuit gates 通过；browser not-run 不算通过', async () => {
-  assert.equal(M2_FORMAL_CIRCUIT_SOURCE_SCHEMA_VERSION, 'circuit-drill/1');
-  const node = runNodeCircuitDrill();
-  const win = runWindowResetDrill();
-  assert.equal(node.ok, true, 'M340 node drill must be green');
-  assert.equal(win.ok, true, 'M340 window drill must be green');
-  const section = buildCircuitDrillSection(node, win, null);
-  assert.equal(section.schemaVersion, CIRCUIT_DRILL_SCHEMA_VERSION);
-  assert.equal(section.summary.ok, true);
-  assert.equal(section.browser.status, 'not-run', 'M340 default browser arm is interface-only not-run');
-  assert.equal(section.browser.ok, false);
-
-  const flat = toM2FormalCircuitSection(section);
-  assert.ok(flat && typeof flat === 'object', 'adapter must map a green M340 section');
-  assert.deepEqual(Object.keys(flat).sort(), [
-    'irAttemptsWhilePinned',
-    'l3FallbackCount',
-    'offscreenUnpinVerified',
-    'pinThreshold',
-    'pinnedAfterOffscreen',
-    'pinnedAtFallback',
-    'pinnedToL3',
-    'probeComplexity',
-    'windowMs',
-  ]);
-  assert.equal(flat.windowMs, 1000);
-  assert.equal(flat.pinThreshold, 5);
-  assert.equal(flat.l3FallbackCount, 8);
-  assert.equal(flat.pinnedToL3, true);
-  assert.equal(flat.pinnedAtFallback, 6);
-  assert.equal(flat.irAttemptsWhilePinned, 0);
-  assert.equal(flat.offscreenUnpinVerified, true);
-  assert.equal(flat.pinnedAfterOffscreen, false);
-  assert.equal(flat.probeComplexity.complexity, 'O(changed-slots)');
-  assert.equal(flat.probeComplexity.wholeTreeSignaturePerFrame, false);
-  assert.deepEqual(flat.probeComplexity.changedSlotsCounts, [0, 100, 1000]);
-  assert.deepEqual(flat.probeComplexity.probeIterations, [0, 100, 1000]);
-  assert.equal('browser' in flat, false, 'not-run browser arm must not be mapped to a browser pass field');
-  assert.equal(JSON.stringify(flat).toLowerCase().includes('browser'), false, 'flat node makes no browser claim');
-
-  // Unadapted M340 section embedded as circuitDrill is rejected (adapter is required).
-  const unadapted = evaluateM2FormalGateReport(cloneReport((r) => { r.circuitDrill = structuredClone(section); }));
-  assertFormalRejected(unadapted, '未适配的 M340 节');
-  assert.equal(unadapted.schema.ok, false);
-  assert.ok(unadapted.schema.errors.some((e) => e.path === 'circuitDrill.windowMs' && e.code === 'missing-field'));
-  for (const id of [M2_GATE_IDS.circuitL3Pin, M2_GATE_IDS.circuitIrRetryZero, M2_GATE_IDS.circuitOffscreenUnpin, M2_GATE_IDS.circuitProbeComplexity]) {
-    assert.equal(gateById(unadapted, id).status, 'fail', `unadapted ${id}`);
-  }
-
-  // Adapted node: schema + all 4 circuit gates pass. The browser arm stays
-  // not-run, so this proves only the node/fake-clock drill; no gate claims a browser pass.
-  const verdict = evaluateM2FormalGateReport(cloneReport((r) => { r.circuitDrill = structuredClone(flat); }));
-  assert.equal(verdict.schema.ok, true, JSON.stringify(verdict.schema.errors));
-  assert.equal(verdict.formalPass, true, JSON.stringify(verdict.rejectedReasons));
-  for (const id of [M2_GATE_IDS.circuitL3Pin, M2_GATE_IDS.circuitIrRetryZero, M2_GATE_IDS.circuitOffscreenUnpin, M2_GATE_IDS.circuitProbeComplexity]) {
-    assert.equal(gateById(verdict, id).status, 'pass', id);
-  }
-  assert.equal(verdict.disclosure.circuitDrill.pinnedAtFallback, 6);
-  assert.equal(verdict.disclosure.circuitDrill.probeComplexity.probeIterations.length, 3);
-  assert.equal(JSON.stringify(verdict.disclosure.circuitDrill).toLowerCase().includes('browser'), false);
-
-  // Browser arm is never read as a pass: not-run + ok=true is rejected by the adapter.
-  const notRunAsPass = structuredClone(section);
-  notRunAsPass.browser.ok = true;
-  assert.equal(toM2FormalCircuitSection(notRunAsPass), null, 'not-run browser arm claiming ok must never be promoted to a pass');
-
-  // Browser arm never feeds the flat node: driven+green maps identically; driven+failing fails closed.
-  const drivenPass = await runBrowserCircuitDrill({
-    drivePage: async () => ({ checks: [{ id: 'browser-driven', ok: true, detail: 'synthetic driver pass' }] }),
-  });
-  assert.equal(drivenPass.status, 'driven');
-  assert.equal(drivenPass.ok, true);
-  const drivenGreenSection = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), drivenPass);
-  assert.equal(drivenGreenSection.browser.status, 'driven');
-  assert.deepEqual(toM2FormalCircuitSection(drivenGreenSection), flat, 'browser arm is not a flat-node input');
-
-  const drivenFail = await runBrowserCircuitDrill({
-    drivePage: async () => ({ checks: [{ id: 'browser-driven', ok: false, detail: 'synthetic driver fail' }] }),
-  });
-  assert.equal(drivenFail.status, 'driven');
-  assert.equal(drivenFail.ok, false);
-  const drivenFailSection = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), drivenFail);
-  assert.equal(drivenFailSection.summary.ok, true, 'M340 summary.ok covers node+window only');
-  assert.equal(toM2FormalCircuitSection(drivenFailSection), null, 'driven failing browser arm must fail closed');
-});
-
-test('adapter: 畸形/fail-closed/篡改的 M340 节返回 null，映射错位或伪造成绩注入后 schema/gate 拒绝', () => {
-  const base = buildCircuitDrillSection(runNodeCircuitDrill(), runWindowResetDrill(), null);
-  const cloneSection = (mutate) => {
-    const copy = structuredClone(base);
-    mutate(copy);
-    return copy;
-  };
-  const rejected = [
-    ['null', null],
-    ['undefined', undefined],
-    ['array', []],
-    ['string', 'circuit-drill/1'],
-    ['number', 7],
-    ['empty object', {}],
-    ['wrong schemaVersion', cloneSection((s) => { s.schemaVersion = 'circuit-drill/2'; })],
-    ['missing summary', cloneSection((s) => { delete s.summary; })],
-    ['summary.ok false', cloneSection((s) => { s.summary.ok = false; })],
-    ['summary.nodeOk false', cloneSection((s) => { s.summary.nodeOk = false; })],
-    ['summary.windowOk false', cloneSection((s) => { s.summary.windowOk = false; })],
-    ['summary.failedChecks non-empty', cloneSection((s) => { s.summary.failedChecks = ['x']; })],
-    ['summary.probeSkipped true', cloneSection((s) => { s.summary.probeSkipped = true; })],
-    ['summary.failedChecks missing', cloneSection((s) => { delete s.summary.failedChecks; })],
-    ['windowDrill.ok false', cloneSection((s) => { s.windowDrill.ok = false; })],
-    ['config.skipProbe true', cloneSection((s) => { s.config.skipProbe = true; })],
-    ['probe.skipped true', cloneSection((s) => { s.probe.skipped = true; })],
-    ['probe.status skipped', cloneSection((s) => { s.probe.status = 'skipped'; })],
-    ['browser missing', cloneSection((s) => { delete s.browser; })],
-    ['browser not-run ok=true', cloneSection((s) => { s.browser.ok = true; })],
-    ['browser unknown status', cloneSection((s) => { s.browser = { status: 'invalid-result', ok: false, reason: 'x', checks: [] }; })],
-    ['browser driven ok=false', cloneSection((s) => { s.browser = { status: 'driven', ok: false, reason: 'x', checks: [{ id: 'browser-driven', ok: false, detail: 'fail' }] }; })],
-    ['browser driven empty checks', cloneSection((s) => { s.browser = { status: 'driven', ok: true, reason: null, checks: [] }; })],
-    ['browser driven failing check', cloneSection((s) => { s.browser = { status: 'driven', ok: true, reason: null, checks: [{ id: 'browser-driven', ok: false, detail: 'fail' }] }; })],
-    ['checks not array', cloneSection((s) => { s.checks = {}; })],
-    ['checks entry not ok', cloneSection((s) => { s.checks.push({ id: 'extra-check', ok: false, detail: '', source: 'node' }); })],
-    ['checks entry non-boolean ok', cloneSection((s) => { s.checks.push({ id: 'extra-check', ok: 'true', detail: '', source: 'node' }); })],
-    ['checks duplicate id', cloneSection((s) => { s.checks.push({ ...s.checks[0] }); })],
-    ['checks missing required probe check', cloneSection((s) => { s.checks = s.checks.filter((c) => c.id !== 'probe-linear-visits'); })],
-    ['window checks missing required id', cloneSection((s) => { s.windowDrill.checks = s.windowDrill.checks.filter((c) => c.id !== 'window-spaced-never-pins'); })],
-    ['window checks entry not ok', cloneSection((s) => { s.windowDrill.checks.push({ id: 'extra-window-check', ok: false, detail: '' }); })],
-    ['config.windowMs string', cloneSection((s) => { s.config.windowMs = '1000'; })],
-    ['config.pinThreshold missing', cloneSection((s) => { delete s.config.pinThreshold; })],
-    ['forcedL3Events not array', cloneSection((s) => { s.drill.forcedL3Events = {}; })],
-    ['firstPinnedIndex string', cloneSection((s) => { s.drill.firstPinnedIndex = '6'; })],
-    ['pinnedPhase missing', cloneSection((s) => { delete s.drill.pinnedPhase; })],
-    ['irAttemptsDelta negative', cloneSection((s) => { s.drill.pinnedPhase.irAttemptsDelta = -1; })],
-    ['irAttemptsDelta float', cloneSection((s) => { s.drill.pinnedPhase.irAttemptsDelta = 0.5; })],
-    ['detachResult false with green checks', cloneSection((s) => { s.drill.offscreen.detachResult = false; })],
-    ['stateAfterDetachNull false with green checks', cloneSection((s) => { s.drill.offscreen.stateAfterDetachNull = false; })],
-    ['remount tier 2 with green checks', cloneSection((s) => { s.drill.remount.tier = 2; })],
-    ['remount changed false with green checks', cloneSection((s) => { s.drill.remount.changed = false; })],
-    ['probe rows empty', cloneSection((s) => { s.probe.rows = []; })],
-    ['probe rows not array', cloneSection((s) => { s.probe.rows = {}; })],
-    ['probe row missing strideVisitsPerCall', cloneSection((s) => { delete s.probe.rows[1].strideVisitsPerCall; })],
-    ['probe row non-integer changedSlots', cloneSection((s) => { s.probe.rows[1].changedSlots = '100'; })],
-    ['probe.staticChangedSlotsZeroVisits false', cloneSection((s) => { s.probe.staticChangedSlotsZeroVisits = false; })],
-    ['prototype-inherited section', Object.create(base)],
-  ];
-  for (const [label, input] of rejected) {
-    assert.doesNotThrow(() => { assert.equal(toM2FormalCircuitSection(input), null, `adapter 必须拒绝 ${label}`); }, label);
-  }
-
-  // Real fail-closed M340 outputs: degraded window drill and --skip-probe.
-  const degradedWindow = buildCircuitDrillSection(runNodeCircuitDrill(), null, null);
-  assert.equal(degradedWindow.summary.ok, false);
-  assert.equal(toM2FormalCircuitSection(degradedWindow), null, 'degraded window drill must fail closed');
-  const skippedProbe = buildCircuitDrillSection(runNodeCircuitDrill({ skipProbe: true }), runWindowResetDrill(), null);
-  assert.equal(skippedProbe.summary.probeSkipped, true);
-  assert.equal(toM2FormalCircuitSection(skippedProbe), null, '--skip-probe section must fail closed');
-
-  // Deep-frozen valid section maps and the input stays unchanged.
-  const frozen = deepFreeze(structuredClone(base));
-  const frozenBefore = JSON.stringify(frozen);
-  const frozenFlat = toM2FormalCircuitSection(frozen);
-  assert.equal(frozenFlat.windowMs, 1000);
-  assert.equal(JSON.stringify(frozen), frozenBefore, 'adapter 不得修改输入节');
-
-  // Object.create(null) section accepted; throwing getter returns null safely;
-  // stateful getter is read exactly once (snapshot).
-  const nullProto = Object.assign(Object.create(null), structuredClone(base));
-  assert.deepEqual(toM2FormalCircuitSection(nullProto), toM2FormalCircuitSection(base));
-  const throwing = cloneSection(() => {});
-  Object.defineProperty(throwing.probe, 'rows', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.doesNotThrow(() => { assert.equal(toM2FormalCircuitSection(throwing), null, 'throwing getter must fail closed'); });
-  const stateful = cloneSection(() => {});
-  let reads = 0;
-  Object.defineProperty(stateful.summary, 'ok', {
-    enumerable: true,
-    get() { reads += 1; return reads === 1; },
-  });
-  assert.equal(toM2FormalCircuitSection(stateful).windowMs, 1000);
-  assert.equal(reads, 1, 'adapter snapshot reads each field exactly once');
-
-  // Mapping-misalignment catchers: adapter must map each M339 field from the
-  // designated M340 source (tampered sources are surfaced, never normalised to green).
-  const strideTamper = cloneSection((s) => { s.probe.rows[1].strideVisitsPerCall = 150; });
-  const strideFlat = toM2FormalCircuitSection(strideTamper);
-  assert.deepEqual(strideFlat.probeComplexity.changedSlotsCounts, [0, 100, 1000], 'changedSlotsCounts ← probe.rows[].changedSlots');
-  assert.deepEqual(strideFlat.probeComplexity.probeIterations, [0, 150, 1000], 'probeIterations ← probe.rows[].strideVisitsPerCall');
-  const strideVerdict = evaluateM2FormalGateReport(cloneReport((r) => { r.circuitDrill = strideFlat; }));
-  assertFormalRejected(strideVerdict, 'strideVisitsPerCall 错位');
-  assert.equal(strideVerdict.schema.ok, true);
-  assert.equal(gateById(strideVerdict, M2_GATE_IDS.circuitProbeComplexity).reason, 'not-linear');
-
-  const countsTamper = cloneSection((s) => {
-    s.probe.rows[1].changedSlots = 150;
-    s.probe.rows[1].strideVisitsPerCall = 150;
-  });
-  const countsFlat = toM2FormalCircuitSection(countsTamper);
-  assert.deepEqual(countsFlat.probeComplexity.changedSlotsCounts, [0, 150, 1000]);
-  assert.deepEqual(countsFlat.probeComplexity.probeIterations, [0, 150, 1000]);
-
-  const shortEvents = cloneSection((s) => { s.drill.forcedL3Events = s.drill.forcedL3Events.slice(0, 5); });
-  const shortFlat = toM2FormalCircuitSection(shortEvents);
-  assert.equal(shortFlat.l3FallbackCount, 5, 'l3FallbackCount ← drill.forcedL3Events.length');
-  const shortVerdict = evaluateM2FormalGateReport(cloneReport((r) => { r.circuitDrill = shortFlat; }));
-  assertFormalRejected(shortVerdict, 'forcedL3Events 截断');
-  assert.equal(shortVerdict.schema.ok, true);
-  assert.equal(gateById(shortVerdict, M2_GATE_IDS.circuitL3Pin).reason, 'pin-not-triggered');
-
-  const pinTamper = cloneSection((s) => { s.drill.firstPinnedIndex = 5; });
-  const pinFlat = toM2FormalCircuitSection(pinTamper);
-  assert.equal(pinFlat.pinnedToL3, true);
-  assert.equal(pinFlat.pinnedAtFallback, 5);
-  const pinVerdict = evaluateM2FormalGateReport(cloneReport((r) => { r.circuitDrill = pinFlat; }));
-  assertFormalRejected(pinVerdict, 'firstPinnedIndex 篡改');
-  assert.equal(pinVerdict.schema.ok, true);
-  assert.equal(gateById(pinVerdict, M2_GATE_IDS.circuitL3Pin).reason, 'pin-ordinal');
-
-  const noPinTamper = cloneSection((s) => { s.drill.firstPinnedIndex = null; });
-  const noPinFlat = toM2FormalCircuitSection(noPinTamper);
-  assert.equal(noPinFlat.pinnedToL3, false);
-  assert.equal(noPinFlat.pinnedAtFallback, null, 'null firstPinnedIndex is mapped faithfully (schema rejects null, never fabricated as 6)');
-  const noPinVerdict = evaluateM2FormalGateReport(cloneReport((r) => { r.circuitDrill = noPinFlat; }));
-  assertFormalRejected(noPinVerdict, 'firstPinnedIndex=null');
-  assert.equal(noPinVerdict.schema.ok, false);
-
-  const irTamper = cloneSection((s) => { s.drill.pinnedPhase.irAttemptsDelta = 2; });
-  const irFlat = toM2FormalCircuitSection(irTamper);
-  assert.equal(irFlat.irAttemptsWhilePinned, 2);
-  const irVerdict = evaluateM2FormalGateReport(cloneReport((r) => { r.circuitDrill = irFlat; }));
-  assertFormalRejected(irVerdict, 'irAttemptsDelta 篡改');
-  assert.equal(irVerdict.schema.ok, true);
-  assert.equal(gateById(irVerdict, M2_GATE_IDS.circuitIrRetryZero).reason, 'nonzero');
-
-  const paramTamper = cloneSection((s) => { s.config.windowMs = 999; });
-  const paramFlat = toM2FormalCircuitSection(paramTamper);
-  assert.equal(paramFlat.windowMs, 999, 'windowMs ← config.windowMs');
-  const paramVerdict = evaluateM2FormalGateReport(cloneReport((r) => { r.circuitDrill = paramFlat; }));
-  assertFormalRejected(paramVerdict, 'windowMs 篡改');
-  assert.equal(paramVerdict.schema.ok, false);
-  assert.ok(paramVerdict.schema.errors.some((e) => e.path === 'circuitDrill.windowMs' && e.code === 'invalid-value'));
-  assert.equal(gateById(paramVerdict, M2_GATE_IDS.circuitL3Pin).reason, 'invalid-params');
-
-  const thresholdTamper = cloneSection((s) => { s.config.pinThreshold = 4; });
-  assert.equal(toM2FormalCircuitSection(thresholdTamper).pinThreshold, 4, 'pinThreshold ← config.pinThreshold');
 });
 
 test('evaluator: env GPU 禁止标记大小写不敏感匹配（Linux/小写 vulkan 等），合法 AMD D3D11 指纹不误伤', () => {

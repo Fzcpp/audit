@@ -57,11 +57,6 @@ import { createM2FormalWindowDrivers } from '../../tools/m2/formal-window-driver
 import { buildOptInP0Section } from '../../tools/m2/optin-arm.mjs';
 import { expectedColdDeckOrder } from '../../tools/m2/cold-deck-timing.mjs';
 import {
-  buildCircuitDrillSection,
-  runNodeCircuitDrill,
-  runWindowResetDrill,
-} from '../../tools/m2/circuit-drill.mjs';
-import {
   M2_FORMAL_GAMES,
   M2_FORMAL_REQUIRED_LIVE_FIELDS,
   M2_FORMAL_REQUIRED_REGION,
@@ -448,15 +443,11 @@ function makePageErrorDeps(options = {}) {
 }
 
 function makeRedBrowserDriver() {
-  return async () => ({
-    schemaVersion: 'circuit-drill/1',
-    mode: 'browser',
-    requested: true,
-    status: 'not-run',
-    ok: false,
-    reason: 'synthetic red browser arm (mutation)',
-    checks: [{ id: 'browser-x', ok: false, detail: 'synthetic red' }],
-  });
+  // F-6b: runner returns a nested circuit-drill/1 section, which the driver
+  // rejects fail-closed (circuit-drill-schema-unsupported) at the
+  // circuit-drill phase. A shape-valid but value-red flat node is honest red
+  // evidence instead (assembled, then rejected by the evaluator).
+  return async () => ({ schemaVersion: 'circuit-drill/1', summary: { ok: true } });
 }
 
 function makeHostEnvironment(overrides = {}) {
@@ -493,7 +484,22 @@ function makeE2EDeps(overrides = {}) {
     coldDeck: cold.coldDeck,
     dualRun: { runner: dualRunner, games: ['clash-royale', 'boxhead'] },
     pageErrorSweep: pe.pageErrorSweep,
-    circuitDrill: overrides.circuitDrill || {},
+    circuitDrill: overrides.circuitDrill || { runner: async () => ({
+      windowMs: 1000,
+      pinThreshold: 5,
+      l3FallbackCount: 8,
+      pinnedToL3: true,
+      pinnedAtFallback: 6,
+      irAttemptsWhilePinned: 0,
+      offscreenUnpinVerified: true,
+      pinnedAfterOffscreen: false,
+      probeComplexity: {
+        complexity: 'O(changed-slots)',
+        wholeTreeSignaturePerFrame: false,
+        changedSlotsCounts: [0, 100, 200, 400],
+        probeIterations: [0, 100, 200, 400],
+      },
+    }) },
   };
   return { deps, coldState: cold.state, peState: pe.state, dualSeen };
 }
@@ -1403,11 +1409,11 @@ test('m387: in-window phase failures fail closed but still release the lock by r
       expectSampleCounts: true,
     },
     {
-      label: 'circuit drill browser arm red',
-      build: () => makeGreenDrivers({ circuitDrill: { browserDriver: makeRedBrowserDriver() } }),
+      label: 'circuit drill runner red flat node',
+      build: () => makeGreenDrivers({ circuitDrill: { runner: makeRedBrowserDriver() } }),
       failedPhase: 'circuit-drill',
       expectedCode: 'driver-threw',
-      messageIncludes: '[m2-driver:circuit-drill-not-green]',
+      messageIncludes: '[m2-driver:circuit-drill-schema-unsupported]',
       expectPageErrorsNull: false,
       expectSampleCounts: true,
     },

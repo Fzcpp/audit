@@ -347,16 +347,30 @@ function makePageErrorDeps(options = {}) {
   return { pageErrorSweep: { browser, drivePage }, state };
 }
 
+function makeFlatCircuit(overrides = {}) {
+  return {
+    windowMs: 1000,
+    pinThreshold: 5,
+    l3FallbackCount: 8,
+    pinnedToL3: true,
+    pinnedAtFallback: 6,
+    irAttemptsWhilePinned: 0,
+    offscreenUnpinVerified: true,
+    pinnedAfterOffscreen: false,
+    probeComplexity: {
+      complexity: 'O(changed-slots)',
+      wholeTreeSignaturePerFrame: false,
+      changedSlotsCounts: [0, 100, 200, 400],
+      probeIterations: [0, 100, 200, 400],
+    },
+    ...overrides,
+  };
+}
+
 function makeRedBrowserDriver() {
-  return async () => ({
-    schemaVersion: 'circuit-drill/1',
-    mode: 'browser',
-    requested: true,
-    status: 'not-run',
-    ok: false,
-    reason: 'synthetic red browser arm (mutation)',
-    checks: [{ id: 'browser-x', ok: false, detail: 'synthetic red' }],
-  });
+  // F-6b: runner returns a red flat node (schemaVersion-bearing nested
+  // sections are rejected earlier as circuit-drill-schema-unsupported).
+  return async () => makeFlatCircuit({ pinnedToL3: false });
 }
 
 function makeE2EDeps(overrides = {}) {
@@ -376,7 +390,7 @@ function makeE2EDeps(overrides = {}) {
     coldDeck: cold.coldDeck,
     dualRun: { runner: dualRunner, games: ['clash-royale', 'boxhead'] },
     pageErrorSweep: pe.pageErrorSweep,
-    circuitDrill: overrides.circuitDrill || {},
+    circuitDrill: overrides.circuitDrill || { runner: async () => makeFlatCircuit() },
   };
   if (overrides.outerMetaPath !== undefined) deps.outerMetaPath = overrides.outerMetaPath;
   else deps.outerMeta = overrides.outerMeta === undefined ? makeValidOuterMeta() : overrides.outerMeta;
@@ -457,7 +471,7 @@ test('m364 e2e: default drivers + M360 real chain (M354/M346/M339) passes all 10
   }]);
   assert.deepEqual(result.report.disclosure.liveFields, M2_FORMAL_REQUIRED_LIVE_FIELDS.map((f) => ({ probe: f.probe, field: f.field })));
 
-  // Arm artifacts built by real M344 / M343 / M356+M349 / M340+M352(+M339).
+  // Arm artifacts built by real M344 / M343 / M356+M349 / injected flat circuit runner.
   assert.equal(result.artifacts.coldDeckReport.schemaVersion, 'audit-m2-cold-deck-timing/1');
   assert.equal(result.artifacts.coldDeckReport.ok, true);
   assert.equal(result.artifacts.coldDeckReport.accepted, true);
@@ -468,10 +482,9 @@ test('m364 e2e: default drivers + M360 real chain (M354/M346/M339) passes all 10
   assert.equal(result.artifacts.pageErrors.section.allZero, true);
   assert.equal(result.artifacts.pageErrors.section.missingGames.length, 0);
   assert.equal(result.artifacts.pageErrors.section.perGame.length, NINE.length);
-  assert.equal(result.artifacts.circuitDrill.schemaVersion, 'circuit-drill/1');
-  assert.equal(result.artifacts.circuitDrill.summary.overallOk, true);
-  assert.equal(result.artifacts.circuitDrill.browser.status, 'not-run');
-  assert.equal(result.artifacts.circuitDrill.browser.requested, false);
+  assert.equal('schemaVersion' in result.artifacts.circuitDrill, false, 'F-6b: flat node only');
+  assert.equal(result.artifacts.circuitDrill.pinnedToL3, true);
+  assert.equal(result.artifacts.circuitDrill.pinThreshold, 5);
 
   // outerMeta came from the JSON path, verified + same-window sampleCounts bound.
   assert.equal(result.outerMetaVerification.ok, true);
@@ -558,11 +571,11 @@ test('m364 e2e: 变异表——任一真实依赖畸形都在 M360 中失败关�
       messageIncludes: '[m2-driver:pageerror-sweep-not-green] runPageErrorSweep:',
     },
     {
-      label: 'circuit: browserDriver 返回 requested 但 not-run 红臂',
-      build: () => makeE2EDeps({ circuitDrill: { browserDriver: makeRedBrowserDriver() } }),
+      label: 'circuit: runner returns nested circuit-drill/1 section (F-6b removed adapter)',
+      build: () => makeE2EDeps({ circuitDrill: { runner: async () => ({ schemaVersion: 'circuit-drill/1', summary: { ok: true } }) } }),
       failedPhase: 'circuit-drill',
       expectedCode: 'driver-threw',
-      messageIncludes: '[m2-driver:circuit-drill-not-green] runCircuitDrill:',
+      messageIncludes: '[m2-driver:circuit-drill-schema-unsupported] runCircuitDrill:',
     },
     {
       label: 'outerMeta: preChromeCount=2（自报 windowValid=true 与复核矛盾）',

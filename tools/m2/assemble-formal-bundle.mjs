@@ -89,7 +89,7 @@ export const USAGE = `usage: node tools/m2/assemble-formal-bundle.mjs --outer-me
   --cold-deck <path|->           M344 coldDeck 报告或 canonical coldDeck 节 JSON
   --p0 <path|->                  M343 p0 报告或 canonical p0 节 JSON
   --page-errors <path|->         M349 构建结果或 canonical pageErrors 节 JSON
-  --circuit-drill <path|->       M340/M352 circuit-drill/1 段或扁平 circuitDrill 节 JSON
+  --circuit-drill <path|->       扁平 circuitDrill 节 JSON（F-6b 起只接受扁平节）
   --environment <path|->         正式环境 manifest JSON（别名 --env）
   --evidence-layers <path|->     证据分层 JSON
   --disclosure <path|->          披露 JSON
