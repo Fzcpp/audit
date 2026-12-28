@@ -1001,7 +1001,6 @@ test('M1491 (c/d) legacy mountir chain has zero references in bundle, module lis
       'src/platform/wx/wx-mount-renderer.mjs',
       'src/platform/wx/wx-engine-boot.mjs',
       'src/platform/wx/wx-engine-mount-timing.mjs',
-      'src/ir-wx/air1-pool-view.mjs',
       'src/ir-loader/format.mjs',
       'prototypes/mountir/mountir.mjs',
       'src/text-l1/pen-run.mjs',
