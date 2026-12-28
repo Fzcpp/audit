@@ -110,7 +110,7 @@
 //! `rich_output` 同惯例）。
 #![allow(dead_code)]
 
-use crate::audit_abi::FxHashSet;
+use crate::fx_hash::FxHashSet;
 use crate::input::is_valid_viewport_dimension;
 use crate::layout::clip_resolve::{
     resolve_clip_shape_for_box, BorderRadii, FillRule, PositionComponent, PositionKeyword,
@@ -204,7 +204,7 @@ pub const V2_ABI_FONT_ASSET_NONE: u32 = u32::MAX;
 
 /// 单个裸指针切片读取的字节上限（64 MiB）。伪造的 `u32::MAX` 长度在分配前被拒绝。
 pub const V2_ABI_MAX_BYTES: usize = 64 * 1024 * 1024;
-/// 节点列行数上限（1M，与 `audit_abi` 的节点数口径一致）。
+/// 节点列行数上限（1M）。
 pub const V2_ABI_MAX_NODES: usize = 1 << 20;
 /// StyleTable 行数上限（= [`V2_ABI_MAX_BYTES`] / 512 B 记录 = 131,072）。
 pub const V2_ABI_MAX_STYLES: usize = V2_ABI_MAX_BYTES / (TYPED_STYLE_STRIDE_WORDS * 4);

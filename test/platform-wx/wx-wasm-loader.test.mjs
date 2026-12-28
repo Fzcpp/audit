@@ -1,5 +1,5 @@
 // M424: wx wasm loader 单测（L1-static-host-shim 口径）。
-// 覆盖：60/18 导出名列表与 committed dist 对拍、包路径守卫负例矩阵、
+// 覆盖：37/18 导出名列表（v2-only 34 air_layout_* + memory + 2 globals）与 committed dist 对拍、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
 // arrayBuffer + instantiate 字节兜底（非标准 wx fetch 只认 arrayBuffer()）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
@@ -61,24 +61,24 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles are non-empty (60 layout / 18 font) and match committed dist wasm export names', () => {
+test('export profiles are non-empty (37 layout / 18 font) and match committed dist wasm export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
   assert.ok(Array.isArray(AUDIT_LAYOUT_KERNEL_EXPORTS));
   assert.ok(Array.isArray(AUDIT_FONT_SHAPER_EXPORTS));
-  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 60, 'layout kernel dist exports 60 names');
+  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 37, 'layout kernel dist exports 37 names (34 air_layout_* + memory + 2 globals)');
   assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 18, 'font shaper dist exports 18 names');
   assert.ok(AUDIT_LAYOUT_KERNEL_EXPORTS.length > 0);
   assert.ok(AUDIT_FONT_SHAPER_EXPORTS.length > 0);
-  assert.equal(new Set(AUDIT_LAYOUT_KERNEL_EXPORTS).size, 60);
+  assert.equal(new Set(AUDIT_LAYOUT_KERNEL_EXPORTS).size, 37);
   assert.equal(new Set(AUDIT_FONT_SHAPER_EXPORTS).size, 18);
 
   assert.ok(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length > 0);
   assert.ok(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.length > 0);
-  assert.equal(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length, 17, '16 required functions + memory');
+  assert.equal(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length, 35, '34 air_layout_* functions + memory');
   assert.equal(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.length, 15, '14 required functions + memory');
-  assert.equal(new Set(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS).size, 17);
+  assert.equal(new Set(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS).size, 35);
   assert.equal(new Set(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS).size, 15);
   for (const name of AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS) {
     assert.ok(AUDIT_LAYOUT_KERNEL_EXPORTS.includes(name), `layout required export ${name} must be in full list`);
@@ -94,7 +94,7 @@ test('export profiles are non-empty (60 layout / 18 font) and match committed di
   assert.ok(Object.isFrozen(WASM_EXPORT_PROFILES));
   assert.equal(layoutProfile.exportNames, AUDIT_LAYOUT_KERNEL_EXPORTS);
   assert.equal(layoutProfile.requiredExports, AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
-  assert.equal(layoutProfile.expectedExportCount, 60);
+  assert.equal(layoutProfile.expectedExportCount, 37);
   assert.equal(fontProfile.exportNames, AUDIT_FONT_SHAPER_EXPORTS);
   assert.equal(fontProfile.requiredExports, AUDIT_FONT_SHAPER_REQUIRED_EXPORTS);
   assert.equal(fontProfile.expectedExportCount, 18);
@@ -201,8 +201,8 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res1.module, fakeModule);
   assert.equal(res1.validatedExports, true);
   assert.equal(res1.profile, 'audit-layout-kernel');
-  assert.equal(res1.expectedExports.length, 17);
-  assert.equal(res1.exportCount, 17);
+  assert.equal(res1.expectedExports.length, 35);
+  assert.equal(res1.exportCount, 35);
   assert.deepEqual([...res1.exportNames].sort(), [...AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS].sort());
   assert.equal(res1.hostKind, 'injected');
   assert.equal(res1.hostSource, 'options.host');
@@ -229,7 +229,7 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res4.instance, inner);
   assert.equal(asyncWrap.calls[0][1], imports);
 
-  // 60 导出完整列表（含 2 个内部 global、3 个 M522 行盒导出与 34 个 ABI v2 air_layout_* 导出）也要能作为 expectedExports 通过
+  // 37 导出完整列表（34 个 ABI v2 air_layout_* 导出 + memory + 2 个内部 global）也要能作为 expectedExports 通过
   const fullExports = makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
   const fullHost = makeHost(() => ({ instance: { exports: fullExports } }));
   const res5 = await instantiateWxWasm('audit_layout_kernel.wasm', {
@@ -237,10 +237,10 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
     profile: 'audit-layout-kernel',
     expectedExports: AUDIT_LAYOUT_KERNEL_EXPORTS,
   });
-  assert.equal(res5.exportCount, 60);
+  assert.equal(res5.exportCount, 37);
   assert.ok(res5.exportNames.includes('__data_end'));
   assert.ok(res5.exportNames.includes('__heap_base'));
-  assert.equal(res5.expectedExports.length, 60);
+  assert.equal(res5.expectedExports.length, 37);
 });
 
 test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mode when only standard host exists', async () => {
@@ -282,8 +282,8 @@ test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mo
   assert.equal(res.mode, 'bytes');
   assert.equal(res.usedByteFallback, false);
   assert.equal(res.validatedExports, true);
-  assert.equal(res.exportCount, 60);
-  assert.equal(typeof res.exports.audit_step, 'function');
+  assert.equal(res.exportCount, 37);
+  assert.equal(typeof res.exports.air_layout_relayout, 'function');
   assert.ok(res.exports.memory.buffer.byteLength > 0);
 
   await assert.rejects(
@@ -526,7 +526,7 @@ test('byte fallback failure modes are explicit and never fake success', async ()
 
 test('export validation fails closed on missing or wrong-type exports and never falls back', async () => {
   const missingStep = makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
-  delete missingStep.audit_step;
+  delete missingStep.air_layout_relayout;
   const ctx = makeHost(() => ({ instance: { exports: missingStep } }));
   let readCalls = 0;
   await assert.rejects(
@@ -536,7 +536,7 @@ test('export validation fails closed on missing or wrong-type exports and never 
       readBytes: () => { readCalls += 1; return new Uint8Array([0]); },
     }),
     (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_MISSING_EXPORTS'
-      && Array.isArray(e.missing) && e.missing.includes('audit_step') && e.path === 'audit_layout_kernel.wasm',
+      && Array.isArray(e.missing) && e.missing.includes('air_layout_relayout') && e.path === 'audit_layout_kernel.wasm',
   );
   assert.equal(ctx.calls.length, 1);
   assert.equal(readCalls, 0, 'ABI failure must not be masked by byte fallback');
@@ -551,10 +551,10 @@ test('export validation fails closed on missing or wrong-type exports and never 
     (e) => e.code === 'WX_WASM_MISSING_EXPORTS' && e.missing.includes('fs_parse_face'),
   );
 
-  const wrongType = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS), audit_step: 123 };
+  const wrongType = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS), air_layout_relayout: 123 };
   await assert.rejects(
     instantiateWxWasm('k.wasm', { host: { instantiate: () => ({ exports: wrongType }) }, profile: 'audit-layout-kernel' }),
-    (e) => e.code === 'WX_WASM_EXPORTS_INVALID' && e.invalid.some((x) => x.name === 'audit_step'),
+    (e) => e.code === 'WX_WASM_EXPORTS_INVALID' && e.invalid.some((x) => x.name === 'air_layout_relayout'),
   );
 
   const badMemory = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS), memory: {} };
@@ -607,8 +607,8 @@ test('validateWasmExports direct API: exports/instance shapes, explicit codes, n
   assert.throws(() => validateWasmExports([], { profile: 'audit-layout-kernel' }), isLoaderError('WX_WASM_EXPORTS_INVALID'));
   assert.throws(() => validateWasmExports(null), isLoaderError('WX_WASM_EXPORTS_INVALID'));
   assert.throws(() => validateWasmExports(exportsObj, { expectedExports: [] }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
-  assert.throws(() => validateWasmExports(exportsObj, { expectedExports: 'audit_step' }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
-  assert.throws(() => validateWasmExports(exportsObj, { expectedExports: ['audit_step', ''] }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
+  assert.throws(() => validateWasmExports(exportsObj, { expectedExports: 'air_layout_relayout' }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
+  assert.throws(() => validateWasmExports(exportsObj, { expectedExports: ['air_layout_relayout', ''] }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
   assert.throws(() => validateWasmExports(exportsObj, { profile: 'nope' }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
   assert.throws(
     () => validateWasmExports(exportsObj, { profile: 'audit-layout-kernel', expectedExports: ['not_there'] }),

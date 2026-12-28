@@ -20,7 +20,7 @@
 //! `allow(dead_code)` 保留给尚未接线的辅助（与 `style::typed_style_v2` 同惯例）。
 #![allow(dead_code)]
 
-use crate::audit_abi::FxHashMap;
+use crate::fx_hash::FxHashMap;
 use std::fmt;
 
 /// ABI v2 节点列 `flags`（u32）位分配（`docs/ARCHITECTURE-NO-COMPROMISE.md` §3.3.1）。

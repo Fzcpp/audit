@@ -32,13 +32,13 @@
 //!   （`LayoutCache` entries + `CacheScratch`）与上次运行的节点代次/行身份/文本输入/
 //!   viewport。首帧、viewport 变化或行身份（external_id 序列）变化 → 全量失效（清空
 //!   引擎缓存按全脏行重排）；否则脏行 = `node_gen` 变化行 ∪ 文本输入变化行 ∪ 调用方
-//!   `dirty_rows`，再向上闭包到根（等价 `audit_abi` 的 `mark_dirty_with_ancestors`），
+//!   `dirty_rows`，再向上闭包到根，
 //!   交给真实 `LayoutCache` 复用干净子树变体；每次仍从引擎 `out` 槽位返回**全量最新**
 //!   输出行。增量结果与新建 driver 的全量重排逐行对拍由测试保证。
 //! - **确定性输出**：`boxes` 按会话节点列行号 `0..node_count` 升序（= 输入节点列行序，
 //!   非 DFS 前序；`external_node_id` 保留用于跨行重排回映射），`lines` 按行号升序、
 //!   行内 `line_index` 升序。`display:none` / 无盒节点输出全零盒且 `box_flags == 0`。
-//! - **边界**：`audit_abi.rs` 旧导出保持不变；wasm 导出层在 `v2_abi.rs`。v2 节点列没有
+//! - **边界**：wasm 导出层只在 `v2_abi.rs`（旧 v1 `audit_*` 导出已在 Phase E 删除）。v2 节点列没有
 //!   `tag` / `first_line` 样式槽，`LayoutSource::tag`/`tag_flags`/`first_line_*` 恒为空。
 //!   伪元素合成由 `V2AbiSession` 经 `layout::pseudo_box::synthesize_pseudo_rows` 展开为
 //!   前序临时会话后再交给本桥（伪盒获得真实引擎盒/行）；sticky 视口求解
@@ -49,7 +49,7 @@
 //! 保留给尚未接线的辅助（与 `v2_session` / `v2_tree` / `style::typed_style_v2` 同惯例）。
 #![allow(dead_code)]
 
-use crate::audit_abi::{FxHashMap, FxHashSet};
+use crate::fx_hash::{FxHashMap, FxHashSet};
 use crate::input::{
     bounded_table_span, is_valid_viewport_dimension, sanitized_intrinsic_pair, FontMetrics,
     InlineEntry, LineBox, TextMetrics, Viewport,
@@ -84,7 +84,7 @@ const _: () = assert!(TYPED_STYLE_STRIDE_WORDS == 128);
 /// - `normal_line_height` 有限且 `> 0`（`line-height: normal` 的自然行高）；
 /// - 可选 `line_ascent` / `line_box_height` / `trim_width` / `x_height` 有限且 `>= 0`。
 ///
-/// 派生出的引擎输入与 `audit_abi` 的 TextBundle 同形：`InlineEntry::Text`（带
+/// 派生出的引擎输入：`InlineEntry::Text`（带
 /// `width`/`advances`/`text`/`text_offset: 0`）、`TextMetrics`、`FontMetrics`。
 #[derive(Clone, Debug, PartialEq)]
 pub struct V2TextInput {
@@ -139,7 +139,7 @@ impl<'a> V2LayoutRequest<'a> {
     }
 }
 
-/// 输出盒行标志位（与 `audit_abi` 的 `AUDIT_OUT_FLAG_*` 同义）。
+/// 输出盒行标志位。
 pub const V2_DRIVER_BOX_FLAG_RECT: u32 = 1 << 0;
 pub const V2_DRIVER_BOX_FLAG_CONTENT: u32 = 1 << 1;
 
@@ -446,7 +446,7 @@ fn hash_style_words(words: &[u32]) -> u64 {
 // Text input derivation
 // ---------------------------------------------------------------------------
 
-/// 引擎消费的逐行文本包（与 `audit_abi::TextBundle` 同形，按行号直存避免哈希查找）。
+/// 引擎消费的逐行文本包（按行号直存避免哈希查找）。
 struct V2RowText {
     text: String,
     inline: Vec<InlineEntry>,
@@ -1299,7 +1299,7 @@ impl V2LayoutDriver {
             }
         }
 
-        // 与 audit_abi::recycle_frame_buffers 同口径回收行盒/输出槽缓冲。
+        // 回收行盒/输出槽缓冲。
         if WASM_BODY10_FAST {
             for slot in out_boxes.iter_mut() {
                 if let Some(record) = slot.as_mut() {

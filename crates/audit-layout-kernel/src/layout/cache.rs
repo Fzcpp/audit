@@ -1,5 +1,5 @@
 // Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
-use crate::audit_abi::{FxHashMap, FxHashSet};
+use crate::fx_hash::{FxHashMap, FxHashSet};
 use super::*;
 
 /// WasmBody10：LayoutCache 分配复用与 cache_store/lookup 瘦身（独立编译期回退开关）。
