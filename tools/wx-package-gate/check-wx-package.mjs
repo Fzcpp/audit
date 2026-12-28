@@ -13,6 +13,7 @@ export const EXIT_SIZE_LIMIT_FAIL = 1;
 export const EXIT_STRUCTURAL_ERROR = 2;
 
 const VALUE_FLAGS = new Set(['--dir', '--zip', '--manifest', '--json']);
+const BOOLEAN_FLAGS = new Set(['--require-audit-wasm']);
 
 export function parseCheckWxPackageArgs(argv) {
   if (!Array.isArray(argv)) {
@@ -23,6 +24,7 @@ export function parseCheckWxPackageArgs(argv) {
     zip: null,
     manifest: null,
     json: null,
+    requireAuditWasm: false,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -36,6 +38,16 @@ export function parseCheckWxPackageArgs(argv) {
     }
     const eqIndex = arg.indexOf('=');
     const flag = eqIndex > 0 && arg.startsWith('--') ? arg.slice(0, eqIndex) : arg;
+    if (BOOLEAN_FLAGS.has(flag)) {
+      if (eqIndex > 0 && arg.startsWith('--')) {
+        throw new Error(`参数 ${flag} 不接受取值（布尔开关，硬门阈值与退出码不可通过 CLI 绕过）`);
+      }
+      if (options.requireAuditWasm === true) {
+        throw new Error(`参数 ${flag} 重复指定，拒绝用最后一个值覆盖前面的值以免误判检查对象`);
+      }
+      options.requireAuditWasm = true;
+      continue;
+    }
     if (!VALUE_FLAGS.has(flag)) {
       throw new Error(`未知或不支持的参数：${arg}（硬门阈值与退出码不可通过 CLI 绕过）`);
     }
@@ -64,8 +76,8 @@ export function parseCheckWxPackageArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>]',
-    '  node tools/wx-package-gate/check-wx-package.mjs --zip <zip路径> [--manifest <zip内路径或外部game.json路径>] [--json <输出json路径>]',
+    '  node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>] [--require-audit-wasm]',
+    '  node tools/wx-package-gate/check-wx-package.mjs --zip <zip路径> [--manifest <zip内路径或外部game.json路径>] [--json <输出json路径>] [--require-audit-wasm]',
     '',
     'Limits (hard fail, never warn-pass):',
     '  main            <= 4,194,304 B (4 MiB, official; advisory warn line 3.8 MiB)',
@@ -73,9 +85,17 @@ export function usageText() {
     '  independent sub <= 4,194,304 B (4 MiB, official)',
     '  normal sub      <= 4,194,304 B (audit engineering budget per docs/07:50,542; default fail, no CLI bypass)',
     '',
+    'Audit wasm placement (M1460, fail-closed when enabled):',
+    '  Auto-enabled when the package or manifest carries audit_layout_kernel.wasm /',
+    '  audit_font_shaper.wasm; --require-audit-wasm forces it for any package.',
+    '  Both wasm files must sit at the canonical main-package paths, exceed',
+    '  50,000 B each and match manifest byte sizes when declared; legacy typora',
+    '  layout_kernel.wasm must be absent; .faf1 / *.fontasset FontAsset files',
+    '  must live in subpackages only (never the main package).',
+    '',
     'Exit codes:',
-    '  0  all size gates pass',
-    '  1  size gate failure (report printed completely before exit via process.exitCode)',
+    '  0  all size + placement gates pass',
+    '  1  size or placement gate failure (report printed completely before exit via process.exitCode)',
     '  2  invalid CLI args / invalid manifest / unsafe root or zip path / IO error',
   ].join('\n');
 }
@@ -118,12 +138,14 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
       dir: opts.dir,
       zip: opts.zip,
       manifest: opts.manifest,
+      requireAuditWasm: opts.requireAuditWasm === true,
     });
     result.cli = {
       dir: opts.dir,
       zip: opts.zip,
       manifest: opts.manifest,
       json: opts.json ? path.resolve(opts.json) : null,
+      requireAuditWasm: opts.requireAuditWasm === true,
     };
 
     stdout.write(`${formatPackageGateReport(result)}\n`);

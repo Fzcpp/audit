@@ -262,27 +262,52 @@ test('M1420 Task A1: backdrop blur emits BEFORE own gradient/border/shadow and c
   const plan = buildDomPlan(root, extras, provider, sideTables);
 
   const cardBgIdx = plan.items.findIndex((it) => it.nodeId === 2 && it.role === 'background');
+  const groupOpenIdx = plan.items.findIndex((it) => it.nodeId === 3 && it.role === 'group-open');
   const backdropIdx = plan.items.findIndex((it) => it.kind === RENDER_KIND.BACKDROP_BLUR);
   const shadowIdx = plan.items.findIndex((it) => it.nodeId === 3 && it.role === 'shadow');
   const gradientIdx = plan.items.findIndex((it) => it.nodeId === 3 && it.role === 'gradient');
   const borderIdx = plan.items.findIndex((it) => it.nodeId === 3 && it.role === 'border');
   const glyphIdx = plan.items.findIndex((it) => it.nodeId === 4 && it.role === 'glyph');
+  const groupCloseIdx = plan.items.findIndex((it) => it.nodeId === 3 && it.role === 'group-close');
   assert.ok(cardBgIdx >= 0, 'preceding card background emitted');
+  assert.ok(groupOpenIdx >= 0, 'bar group-open marker emitted (opacity 0.8 + backdrop-filter isolation)');
   assert.ok(backdropIdx >= 0, 'bar backdrop item emitted');
   assert.ok(shadowIdx >= 0, 'bar outer box-shadow emitted');
   assert.ok(gradientIdx >= 0, 'bar linear-gradient background emitted');
   assert.ok(borderIdx >= 0, 'bar border emitted');
   assert.ok(glyphIdx >= 0, 'bar text glyph emitted');
+  assert.ok(groupCloseIdx >= 0, 'bar group-close marker emitted');
 
+  // M1474 (§4.2): bar opacity 0.8 + backdrop-filter forms a group boundary
+  // [group-open, backdrop-blur, own shadow/gradient/border, glyphs, group-close].
   // Backdrop snapshot precedes the bar's own paint and children, but follows
   // the content painted beneath it (preceding sibling card).
+  assert.ok(cardBgIdx < groupOpenIdx, 'group-open follows the preceding sibling background');
+  assert.ok(groupOpenIdx < backdropIdx, 'group-open precedes the bar backdrop item');
   assert.ok(cardBgIdx < backdropIdx, 'preceding sibling background is before backdrop');
   assert.ok(backdropIdx < shadowIdx, 'backdrop before own outer box-shadow');
   assert.ok(backdropIdx < gradientIdx, 'backdrop before own gradient background');
   assert.ok(backdropIdx < borderIdx, 'backdrop before own border');
   assert.ok(gradientIdx < borderIdx, 'gradient layer paints before the border box');
   assert.ok(borderIdx < glyphIdx, 'own border before child text glyphs');
-  assert.equal(backdropIdx, cardBgIdx + 1, 'no own bar paint leaks before the backdrop item');
+  assert.ok(glyphIdx < groupCloseIdx, 'group-close follows the bar subtree');
+  assert.equal(backdropIdx, cardBgIdx + 2, 'only the group-open marker sits between the preceding card and the bar backdrop; no own bar paint leaks before it');
+
+  assert.equal(plan.items[groupOpenIdx].kind, RENDER_KIND.LAYER_QUAD);
+  assert.equal(plan.items[groupOpenIdx].opacity, 0.8, 'group-open carries the group opacity 0.8');
+  assert.equal(plan.items[groupOpenIdx].mixBlendMode, 'normal');
+  assert.equal(plan.items[groupOpenIdx].isolated, true);
+  assert.equal(plan.items[groupOpenIdx].itemStart, backdropIdx);
+  assert.equal(plan.items[groupOpenIdx].itemEnd, groupCloseIdx);
+  assert.equal(plan.items[groupCloseIdx].kind, RENDER_KIND.LAYER_QUAD);
+  assert.equal(plan.items[groupCloseIdx].opacity, 0.8, 'group-close carries the group opacity 0.8');
+  assert.equal(plan.groups.length, 1);
+  assert.equal(plan.groups[0].nodeId, 3);
+  assert.equal(plan.groups[0].opacity, 0.8);
+  assert.equal(plan.groups[0].mixBlendMode, 'normal');
+  assert.equal(plan.groups[0].isolated, true);
+  assert.equal(plan.groups[0].itemStart, backdropIdx);
+  assert.equal(plan.groups[0].itemEnd, groupCloseIdx);
 
   const backdrop = plan.items[backdropIdx];
   const resolvedClip = clipExtrasFor(BAR_CSS, BAR_BOX).resolvedClipPath;
@@ -297,8 +322,8 @@ test('M1420 Task A1: backdrop blur emits BEFORE own gradient/border/shadow and c
   assert.deepEqual(backdrop.uvRect, [0, 0, 1, 1]);
   assert.equal(backdrop.textureRef, null);
   assert.deepEqual(backdrop.radius, [6, 6, 6, 6]);
-  assert.equal(backdrop.opacity, 0.8);
-  closeArray(backdrop.color, [1, 1, 1, 0.8], 1e-9, 'backdrop color');
+  assert.equal(backdrop.opacity, 1, 'inner backdrop item is not pre-multiplied by group opacity');
+  closeArray(backdrop.color, [1, 1, 1, 1], 1e-9, 'backdrop color');
   assert.deepEqual(backdrop.backdrop, { blur: 12, radius: [6, 6, 6, 6] });
   assert.deepEqual(backdrop.backdropFilter, [{ type: 'blur', value: 12 }]);
   assert.ok(backdrop.resolvedClipPath, 'backdrop item carries styleExtras resolvedClipPath');
@@ -315,7 +340,7 @@ test('M1420 Task A1: backdrop blur emits BEFORE own gradient/border/shadow and c
   assert.deepEqual(mirror.rect, [0, 820, 1000, 80]);
   assert.deepEqual(mirror.radius, [6, 6, 6, 6]);
   assert.equal(mirror.blur, 12);
-  assert.equal(mirror.opacity, 0.8);
+  assert.equal(mirror.opacity, 1, 'mirror opacity is not pre-multiplied by group opacity');
   assert.ok(mirror.resolvedClipPath, 'mirror carries resolvedClipPath');
   assertPolygonClose(mirror.resolvedClipPath.points, resolvedClip.points, 'mirror resolvedClipPath');
 
@@ -325,11 +350,13 @@ test('M1420 Task A1: backdrop blur emits BEFORE own gradient/border/shadow and c
   assert.deepEqual(plan.items[shadowIdx].extra, [8, 0, 0, 4]);
   assert.deepEqual(plan.items[shadowIdx].radius, [6, 6, 6, 6]);
 
-  // Draw view drops the backdrop item and remaps the masks/mirrors.
+  // Draw view drops the backdrop item and group markers, remaps the masks/mirrors.
   const drawPlan = createDrawRenderPlan(plan);
   assert.notEqual(drawPlan, plan);
   assert.equal(drawPlan.items.some((it) => it.kind === RENDER_KIND.BACKDROP_BLUR), false);
-  assert.equal(drawPlan.items.length, plan.items.length - 1);
+  assert.equal(drawPlan.items.some((it) => it.role === 'group-open' || it.role === 'group-close'), false,
+    'group boundary markers never reach renderer draws');
+  assert.equal(drawPlan.items.length, plan.items.length - 3);
   assert.equal(drawPlan.backdropBlurs, plan.backdropBlurs, 'full-plan backdrop mirror kept');
   const drawCardBox = drawPlan.boxes.find((b) => b.nodeId === 2);
   assert.equal(drawCardBox.itemIndex, 0);

@@ -38,7 +38,11 @@
  *     `snapshot(ctx)` + present run with `{ phase: 'pre-draw-snapshot', backdropHover: 'pre-draw',
  *     backdropItems, backdropBlurs }` before later segments (the backdrop subtree) paint — so the blur
  *     reads only content painted beneath the backdrop element. Hooks without `snapshot` (including
- *     `createCompositePipeline` today) keep the legacy single draw + post composite;
+ *     `createCompositePipeline` today) keep the legacy single draw + post composite; M1474: plans with
+ *     CSS group boundaries (`plan.groups`: `blendMode`/`mixBlendMode` keyword, group `opacity`, `isolated`,
+ *     bounds, item range) expose `groups` on every composite/snapshot ctx and are executed through the
+ *     hook's optional `applyGroups(ctx)` (alias `compositeGroups(ctx)`); executable groups (non-normal
+ *     blend or opacity < 1) fail closed with `RenderContractError` when the hook has no group executor;
  *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
  *   - `deps.boxExtrasOf(node)` / `deps.getBoxExtras(node)` or `deps.styleResolver.getBoxExtras(node)`
  *     (optional): box-extras side record (`objectFit`, `objectPosition`, structured `clipPath`, `filter` /
@@ -185,6 +189,7 @@
  */
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../air-contracts/instance-layout.mjs';
 import { DISPLAY, FLEX_DIRECTION, OVERFLOW, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import { parseAnimationShorthand } from '../air-style/values.mjs';
 import { attachResolvedClipPath } from '../air-assembly/clip-path.mjs';
 import { createDiagnosticsCollector } from './diagnostics.mjs';
@@ -195,6 +200,7 @@ import {
   createDrawRenderPlan,
   isBackdropBlurRenderItem,
   isFilterRenderItem,
+  isGroupRenderItem,
   createGradientTableBuilder,
   createGlyphsUnavailableError,
   formatFontFamilyList,
@@ -211,6 +217,16 @@ import { createFrameScheduler } from './scheduler.mjs';
 // wires them into the render pass without mutating base layout boxes.
 function stickyFinite(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+// M1474: compact value summary for RenderContractError entries raised when a
+// plan group needs group-FBO execution but the composite hook cannot run it.
+function describeGroupValueSummary(group) {
+  const mode = typeof group.mixBlendMode === 'string'
+    ? group.mixBlendMode
+    : (typeof group.blendMode === 'string' ? group.blendMode : 'normal');
+  const opacity = typeof group.opacity === 'number' && Number.isFinite(group.opacity) ? group.opacity : 1;
+  return `blend=${mode}, opacity=${opacity}`;
 }
 
 function stickyNormZero(value) {
@@ -545,6 +561,7 @@ function cloneCachedPlanForFrame(base) {
   if (Array.isArray(base.images)) clone.images = base.images.slice();
   if (Array.isArray(base.backdropBlurs)) clone.backdropBlurs = base.backdropBlurs.slice();
   if (Array.isArray(base.filters)) clone.filters = base.filters.slice();
+  if (Array.isArray(base.groups)) clone.groups = base.groups.slice();
   if (Array.isArray(base.backgroundLayers)) clone.backgroundLayers = base.backgroundLayers.slice();
   if (Array.isArray(base.textDecorations)) clone.textDecorations = base.textDecorations.slice();
   if (Array.isArray(base.selectionHighlights)) clone.selectionHighlights = base.selectionHighlights.slice();
@@ -601,6 +618,13 @@ export function planBackdropDrawSegments(plan) {
       current.filterItems.push({ item, itemIndex: i });
       continue;
     }
+    if (isGroupRenderItem(item)) {
+      // M1474: group boundary markers are composite-pass inputs like filter
+      // items — never draw items and never a segment boundary. The group
+      // descriptor mirror (`plan.groups`, full-plan indices) rides every
+      // segment's composite ctx through `compositeCtx.groups`.
+      continue;
+    }
     if (inBackdropRun) {
       segments.push(current);
       current = { drawItems: [], backdropItems: [], filterItems: [] };
@@ -633,11 +657,14 @@ export function planBackdropDrawSegments(plan) {
 // the renderer pack either.
 export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   if (!plan || typeof plan !== 'object' || !segment || !Array.isArray(segment.drawItems)) return null;
-  // Defensive (M851 r2): filter items in drawItems degrade to filterItems.
+  // Defensive (M851 r2): filter items in drawItems degrade to filterItems;
+  // group boundary markers (M1474) are never draw items either.
   const smuggledFilters = [];
   const effectiveDrawItems = [];
   for (const entry of segment.drawItems) {
-    if (entry && isFilterRenderItem(entry.item)) smuggledFilters.push(entry);
+    if (!entry) continue;
+    if (isFilterRenderItem(entry.item)) smuggledFilters.push(entry);
+    else if (isGroupRenderItem(entry.item)) continue;
     else effectiveDrawItems.push(entry);
   }
   const drawItems = effectiveDrawItems.map((d) => d.item);
@@ -956,6 +983,37 @@ export function createAirRuntime(deps) {
   let boxExtrasProvider = directBoxExtrasOf;
   if (!boxExtrasProvider && styleResolver && typeof styleResolver === 'object' && typeof styleResolver.getBoxExtras === 'function') {
     boxExtrasProvider = (node) => styleResolver.getBoxExtras(node);
+  }
+  // M1474: CSS `mix-blend-mode` / `isolation` live only in the style resolver's
+  // side-table `effective` map (air-style values.mjs MIX_BLEND_MODE_PROPS /
+  // ISOLATION_PROPS) — the packed StyleRecord has no slot and getBoxExtras()
+  // does not surface them. Read them through the resolver's side entry (the
+  // same read-only peek air-assembly uses) and fold them into a COPY of the
+  // extras record handed to buildRenderPlan, so the plan's normalized style
+  // carries both keywords without mutating the resolver-owned cached record.
+  function readResolverSideEffective(node, pseudo, prop) {
+    if (!styleResolver || typeof styleResolver !== 'object' || typeof styleResolver._lookupSideEntry !== 'function') return undefined;
+    try {
+      const entry = pseudo ? styleResolver._lookupSideEntry(node, pseudo) : styleResolver._lookupSideEntry(node);
+      const effective = entry && entry.effective;
+      if (!effective || typeof effective.get !== 'function') return undefined;
+      const value = effective.get(prop);
+      return value === undefined || value === null || value === '' ? undefined : value;
+    } catch (_sideEffectiveError) {
+      return undefined;
+    }
+  }
+
+  function withBlendIsolationExtras(node, pseudo, extras) {
+    const mixBlendMode = readResolverSideEffective(node, pseudo, 'mix-blend-mode');
+    const isolation = readResolverSideEffective(node, pseudo, 'isolation');
+    if (mixBlendMode === undefined && isolation === undefined) return extras;
+    const base = extras && typeof extras === 'object' && !Array.isArray(extras) ? { ...extras } : {};
+    if (mixBlendMode !== undefined && base.mixBlendMode === undefined && base['mix-blend-mode'] === undefined) {
+      base.mixBlendMode = mixBlendMode;
+    }
+    if (isolation !== undefined && base.isolation === undefined) base.isolation = isolation;
+    return base;
   }
   const directBackgroundLayersOf = typeof deps.backgroundLayersOf === 'function'
     ? deps.backgroundLayersOf
@@ -1474,6 +1532,7 @@ export function createAirRuntime(deps) {
     } catch (_boxExtrasError) {
       value = null;
     }
+    value = withBlendIsolationExtras(node, null, value);
     if (value && value.clipPath) {
       const box = readLayoutBoxOf(node);
       if (box) value = attachClipResolution(value, { node, rect: box });
@@ -1501,6 +1560,7 @@ export function createAirRuntime(deps) {
     } catch (_pseudoBoxExtrasError) {
       value = null;
     }
+    value = withBlendIsolationExtras(node, pseudo, value);
     if (value && value.clipPath) {
       const pseudoBox = readPseudoLayoutBoxOf(node, pseudo);
       if (pseudoBox) value = attachClipResolution(value, { node, rect: pseudoBox });
@@ -2276,6 +2336,9 @@ export function createAirRuntime(deps) {
   // `normalizeLayoutBox` keeps only {x,y,w,h,contentW}, so the frame spans are
   // recovered here for paint-time width choices. Returns null when the raw
   // box carries no usable line frames (legacy/array boxes, no layout access).
+  // M1441: frames also expose the settled line y (absolute layout coords) and
+  // the per-line text slice js-layout attaches non-enumerably (`line.text`),
+  // enabling multi-line settled-frame paint.
   function readLayoutLineFramesOf(node) {
     if (!node || typeof node !== 'object' || typeof layoutOfFn !== 'function') return null;
     let raw;
@@ -2298,9 +2361,135 @@ export function createAirRuntime(deps) {
       const x = Number(line.x);
       const w = Number(line.w !== undefined ? line.w : line.width);
       if (!Number.isFinite(x) || !Number.isFinite(w)) return null;
-      frames.push({ x, w });
+      const frame = { x, w };
+      const y = Number(line.y);
+      if (Number.isFinite(y)) frame.y = y;
+      const h = Number(line.h !== undefined ? line.h : line.height);
+      if (Number.isFinite(h) && h > 0) frame.h = h;
+      if (typeof line.text === 'string') frame.text = line.text;
+      frames.push(frame);
     }
     return frames;
+  }
+
+  // M1441: a multi-line text node whose layout already settled >= 2 line
+  // frames with per-line text slices must be painted line by line at those
+  // settled frames. Re-running layoutText on the whole fragment against the
+  // container width (the M1243 single-line fallback) collapses an inline-split
+  // run (e.g. sheep .tagline tail after <b>) back into one over-wide line.
+  function stripWhitespaceForLineMatch(value) {
+    return String(value == null ? '' : value).replace(/\s+/g, '');
+  }
+
+  function readSettledMultiLinePlan(node, ctx) {
+    if (!node || typeof node !== 'object') return null;
+    let raw = null;
+    if (typeof layoutOfFn === 'function') {
+      try {
+        raw = layoutOfFn(node);
+      } catch (_rawError) {
+        raw = null;
+      }
+    }
+    try {
+      if (raw && typeof raw === 'object' && raw.ellipsis === true) return null;
+    } catch (_ellipsisError) {
+      return null;
+    }
+    const frames = readLayoutLineFramesOf(node);
+    if (!frames || frames.length < 2) return null;
+    let combined = '';
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i];
+      if (!Number.isFinite(frame.y) || typeof frame.text !== 'string') return null;
+      combined += frame.text;
+    }
+    const fullText = nodeTextContent(node);
+    const visibleCombined = stripWhitespaceForLineMatch(combined);
+    if (!visibleCombined || visibleCombined !== stripWhitespaceForLineMatch(fullText)) return null;
+    const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    const boxX = rect ? finiteOr(rect.x, finiteOr(raw && raw.x, 0)) : finiteOr(raw && raw.x, 0);
+    const boxY = rect ? finiteOr(rect.y, finiteOr(raw && raw.y, 0)) : finiteOr(raw && raw.y, 0);
+    return { frames, fullText, boxX, boxY };
+  }
+
+  function shiftGlyphForLine(glyph, dx, lineIndex) {
+    if (!glyph || typeof glyph !== 'object') return glyph;
+    const out = { ...glyph, x: finiteOr(glyph.x, 0) + dx, lineIndex };
+    if (glyph.hidden === true) {
+      try {
+        Object.defineProperty(out, 'hidden', { value: true, enumerable: false, writable: true, configurable: true });
+      } catch (_hiddenError) { /* ignore */ }
+    }
+    if (glyph.collapsed === true) {
+      try {
+        Object.defineProperty(out, 'collapsed', { value: true, enumerable: false, writable: true, configurable: true });
+      } catch (_collapsedError) { /* ignore */ }
+    }
+    return out;
+  }
+
+  function paintSettledMultiLine(method, thisArg, node, ctx, plan) {
+    let baseOptions;
+    try {
+      baseOptions = layoutOptionsFor(node, ctx);
+    } catch (_optionsError) {
+      return null;
+    }
+    const mergedLines = [];
+    let maxRight = 0;
+    let maxHeight = 0;
+    let totalGlyphs = 0;
+    let lineIndex = 0;
+    for (let i = 0; i < plan.frames.length; i += 1) {
+      const frame = plan.frames[i];
+      const options = { ...baseOptions, text: frame.text, textAlign: 'left' };
+      delete options.maxWidth;
+      delete options.width;
+      let result;
+      try {
+        result = method.call(thisArg, options);
+      } catch (_lineLayoutError) {
+        return null;
+      }
+      if (!result || typeof result !== 'object' || !Array.isArray(result.lines)) return null;
+      if (result.lines.length !== 1) return null;
+      const local = result.lines[0];
+      if (!local || typeof local !== 'object') return null;
+      const rawGlyphs = Array.isArray(local.glyphs) ? local.glyphs : [];
+      const shiftX = frame.x - plan.boxX;
+      const frameY = frame.y - plan.boxY;
+      const localBaseline = finiteOr(local.baselineY, 0);
+      const glyphs = rawGlyphs.map((glyph) => shiftGlyphForLine(glyph, shiftX, lineIndex));
+      const shifted = {
+        ...local,
+        x: shiftX,
+        y: frameY,
+        baselineY: frameY + localBaseline,
+        lineIndex,
+        glyphs,
+      };
+      mergedLines.push(shifted);
+      totalGlyphs += glyphs.length;
+      const localW = finiteOr(local.width !== undefined ? local.width : local.w, finiteOr(frame.w, 0));
+      const right = shiftX + localW;
+      if (right > maxRight) maxRight = right;
+      const localH = finiteOr(local.height, finiteOr(frame.h, 0));
+      if (frameY + localH > maxHeight) maxHeight = frameY + localH;
+      lineIndex += 1;
+    }
+    if (mergedLines.length === 0) return null;
+    const width = Math.max(0, maxRight);
+    const height = Math.max(0, maxHeight);
+    return {
+      text: plan.fullText,
+      visualText: plan.fullText,
+      lines: mergedLines,
+      rect: { width, height },
+      width,
+      height,
+      glyphCount: totalGlyphs,
+    };
   }
 
   const gradientTableBuilder = createGradientTableBuilder();
@@ -2726,6 +2915,16 @@ export function createAirRuntime(deps) {
     return function provideTextRuns(node, ctx) {
       if (!node || typeof node !== 'object') return null;
       if (!looksLikeTextNode(node)) return null;
+      if (optionsFirst) {
+        // M1441: layout already split and settled >= 2 lines with per-line
+        // text slices — paint each settled frame independently instead of
+        // re-wrapping the whole fragment at the container width.
+        const settledPlan = readSettledMultiLinePlan(node, ctx);
+        if (settledPlan) {
+          const settledResult = paintSettledMultiLine(method, thisArg, node, ctx, settledPlan);
+          if (settledResult) return adaptLayoutResult(node, ctx, settledResult);
+        }
+      }
       const callOptionsForm = () => method.call(thisArg, layoutOptionsFor(node, ctx));
       const callLegacyForm = () => method.call(thisArg, node, ctx);
       const attempts = optionsFirst
@@ -3630,7 +3829,12 @@ export function createAirRuntime(deps) {
       // there is no composite hook able to blur (or no renderer/cooperative
       // composite): with no blur the snapshot ordering is unobservable, and
       // with no hook there is nothing to present between segments.
+      // M1474: expose plan group descriptors (`plan.groups`: blendMode /
+      // mixBlendMode keyword, group opacity, isolated flag, full-plan item
+      // range) on every composite/snapshot ctx when the plan has groups.
+      const planGroups = Array.isArray(plan.groups) ? plan.groups : [];
       const compositeCtx = { viewport, plan, packed, timestamp };
+      if (planGroups.length > 0) compositeCtx.groups = planGroups;
       let drawSegments = null;
       if (compositePresentFn && compositeSnapshotFn && hasCompositeSnapshot()) {
         drawSegments = planBackdropDrawSegments(plan);
@@ -3865,7 +4069,7 @@ export function createAirRuntime(deps) {
 
       phase = 'composite';
       if (composite) {
-        if (!drawSegments) {
+        if (!drawSegments && compositePresentFn) {
           // M866 G1: legacy/post-draw present must fail closed on a composite
           // failure result, matching the segmented path above. Classic void
           // hooks (undefined result) and `{ ok: true }` stay successful.
@@ -3873,6 +4077,39 @@ export function createAirRuntime(deps) {
           if (compositeResult && typeof compositeResult === 'object' && compositeResult.ok === false) {
             throw compositeResult.error
               || new Error(`air-runtime: composite failed${typeof compositeResult.code === 'string' ? ` (${compositeResult.code})` : ''}`);
+          }
+        }
+      }
+      // M1474: group-FBO execution handoff. A composite hook that executes
+      // group boundaries exposes `applyGroups(ctx)` (alias
+      // `compositeGroups(ctx)`); ctx carries `groups` with the blend/opacity/
+      // bounds options group-layer `beginGroup({ opacity, mixBlendMode,
+      // isolated, bounds })` consumes. Groups requiring execution (non-normal
+      // mix-blend-mode or group opacity < 1) fail closed with a typed
+      // RenderContractError when the hook has no group executor — the property
+      // is never silently dropped.
+      if (planGroups.length > 0) {
+        const groupExecutor = composite && typeof composite.applyGroups === 'function'
+          ? (ctx) => composite.applyGroups(ctx)
+          : (composite && typeof composite.compositeGroups === 'function' ? (ctx) => composite.compositeGroups(ctx) : null);
+        const executableGroups = planGroups.filter((g) => g && typeof g === 'object'
+          && ((typeof g.mixBlendMode === 'string' && g.mixBlendMode !== 'normal')
+            || (typeof g.blendMode === 'string' && g.blendMode !== 'normal')
+            || (typeof g.opacity === 'number' && Number.isFinite(g.opacity) && g.opacity < 1)));
+        if (executableGroups.length > 0 && !groupExecutor) {
+          throw new RenderContractError(executableGroups.map((g) => ({
+            index: null,
+            nodeId: g.nodeId === undefined || g.nodeId === null || g.nodeId < 0 ? null : g.nodeId,
+            field: 'mix-blend-mode',
+            reason: `plan group requires group-FBO execution (mix-blend-mode '${typeof g.mixBlendMode === 'string' ? g.mixBlendMode : 'normal'}', group opacity ${String(g.opacity)}) but composite hook exposes neither applyGroups(ctx) nor compositeGroups(ctx)`,
+            valueSummary: describeGroupValueSummary(g),
+          })), planGroups.length);
+        }
+        if (groupExecutor) {
+          const groupResult = groupExecutor(compositeCtx);
+          if (groupResult && typeof groupResult === 'object' && groupResult.ok === false) {
+            throw groupResult.error
+              || new Error(`air-runtime: group composite failed${typeof groupResult.code === 'string' ? ` (${groupResult.code})` : ''}`);
           }
         }
       }

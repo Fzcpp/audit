@@ -64,6 +64,43 @@
 //   in a finally; nested sections restore once at the outermost exit.
 //   restoreUnpackState() remains an explicit escape hatch for hosts that
 //   batch several manager calls under one pin.
+//
+// M1463: upload GL-state convergence.
+// - Extended UNPACK tuple: when the context exposes UNPACK_ROW_LENGTH /
+//   UNPACK_IMAGE_HEIGHT / UNPACK_COLORSPACE_CONVERSION_WEBGL (real WebGL2
+//   does), the pin section ALSO snapshots their exact live values before
+//   pinning ROW_LENGTH=0, IMAGE_HEIGHT=0, COLORSPACE_CONVERSION=Browser
+//   default, and restores the exact saved values in the same finally. A
+//   host left at ROW_LENGTH=<page width> can no longer skew tightly packed
+//   sub-rect uploads. Minimal mocks that omit those constants keep the
+//   historical five-parameter pin sequence.
+// - PIXEL_UNPACK_BUFFER: every CPU texSubImage2D/texStorage2D bracket reads
+//   the live PIXEL_UNPACK_BUFFER_BINDING; if a PBO is bound (shared WebGL2
+//   context left one bound by other code) the manager unbinds it to null
+//   before texStorage2D/texSubImage2D and restores the exact previous binding
+//   in the finally (success, false-return or throw). CPU ArrayBufferView
+//   uploads never run while a PBO is bound (they would be misread as PBO
+//   offsets or throw INVALID_OPERATION).
+// - preserveGLState:true opt-in: upload paths also snapshot the caller's
+//   live primary TEXTURE_BINDING_2D before binding the upload target and
+//   restore it in the finally (success or throw), so an upload is invisible
+//   to ambient Three.js bindings. Default false keeps the pinned legacy
+//   M908 contract (the uploaded texture stays bound on unit 0) that the
+//   existing manager/atlas suites assert.
+// - applyTextureParams(texId, overrides): optional filter/wrap overrides
+//   issue only the params whose cached value changed (per-texture cache);
+//   redundant re-applies still issue zero texParameteri. Cache stays keyed
+//   per manager-owned texture record and dies with release/recreate or is
+//   cleared by invalidateBindCache()/onContextLost().
+// - Dirty merge / allocation guard: records carry allocated/storage size;
+//   sub-rect texSubImage2D is refused (ERR_AIR_TEXTURE_NOT_ALLOCATED) unless
+//   the full-size immutable texStorage2D storage was actually allocated.
+//   Deferred flush escalates to a single full-page transfer when the summed
+//   coalesced dirty area exceeds dirtyAreaFullThreshold (default 0.6) of the
+//   page area.
+// - Budget eviction: pin(texId)/unpin(texId) add an explicit eviction pin;
+//   eviction never picks a pinned texture (or a live refCount>=1 / pending
+//   upload texture), and destroyRecord clears the pin + handle + param cache.
 
 import { coalesceDirtyRects, createAtlasUploadBatcher, extractTightlyPackedSubRect, normalizeDirtyRect } from './atlas-dirty.mjs';
 
@@ -88,8 +125,14 @@ const FALLBACK_GL = Object.freeze({
   UNPACK_ALIGNMENT: 0x0cf5,
   UNPACK_SKIP_PIXELS: 0x0cf4,
   UNPACK_SKIP_ROWS: 0x0cf6,
+  UNPACK_ROW_LENGTH: 0x0cf2,
+  UNPACK_IMAGE_HEIGHT: 0x806e,
+  UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243,
+  BROWSER_DEFAULT_WEBGL: 0x9244,
   UNPACK_FLIP_Y_WEBGL: 0x9240,
   UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+  PIXEL_UNPACK_BUFFER: 0x88ec,
+  PIXEL_UNPACK_BUFFER_BINDING: 0x88ef,
   TEXTURE_BINDING_2D: 0x8069,
   TEXTURE0: 0x84c0,
   RGBA: 0x1908,
@@ -490,6 +533,34 @@ export function createTextureManager(options = {}) {
   const UNPACK_PREMULTIPLY_ALPHA_WEBGL = constOf('UNPACK_PREMULTIPLY_ALPHA_WEBGL');
   const TEXTURE_BINDING_2D = constOf('TEXTURE_BINDING_2D');
 
+  // M1463: extended pixel-store / PBO constants are OPTIONAL on minimal
+  // mocks: only a context that actually exposes them (real WebGL2 does) gets
+  // the extended UNPACK tuple / PBO handling, so existing minimal-mock
+  // suites keep their pinned five-parameter pin sequence and zero extra
+  // calls.
+  function optionalEnum(name) {
+    let value;
+    try {
+      value = gl[name];
+    } catch (_constReadError) {
+      value = undefined;
+    }
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  }
+  const UNPACK_ROW_LENGTH = optionalEnum('UNPACK_ROW_LENGTH');
+  const UNPACK_IMAGE_HEIGHT = optionalEnum('UNPACK_IMAGE_HEIGHT');
+  const UNPACK_COLORSPACE_CONVERSION_WEBGL = optionalEnum('UNPACK_COLORSPACE_CONVERSION_WEBGL');
+  const BROWSER_DEFAULT_WEBGL = optionalEnum('BROWSER_DEFAULT_WEBGL') ?? 0x9244;
+  const PIXEL_UNPACK_BUFFER = optionalEnum('PIXEL_UNPACK_BUFFER');
+  const PIXEL_UNPACK_BUFFER_BINDING = optionalEnum('PIXEL_UNPACK_BUFFER_BINDING');
+  const preserveGLStateOption = readOption(options, 'preserveGLState') === true;
+  const dirtyAreaFullThresholdOption = readOption(options, 'dirtyAreaFullThreshold');
+  const dirtyAreaFullThreshold = Number.isFinite(dirtyAreaFullThresholdOption)
+    && dirtyAreaFullThresholdOption > 0 && dirtyAreaFullThresholdOption <= 1
+    ? dirtyAreaFullThresholdOption
+    : 0.6;
+  const pinnedTexIds = new Set();
+
   const byId = new Map();
   const byKey = new Map();
   const byHandle = new Map();
@@ -789,7 +860,13 @@ export function createTextureManager(options = {}) {
   // pins must never overwrite the held snapshot. restoreUnpackState() remains
   // a public escape hatch for hosts that manage UNPACK state across a batch
   // of manager calls themselves.
-  const UNPACK_PNAMES_EARLY = [UNPACK_SKIP_PIXELS, UNPACK_SKIP_ROWS, UNPACK_FLIP_Y_WEBGL, UNPACK_PREMULTIPLY_ALPHA_WEBGL, UNPACK_ALIGNMENT];
+  const UNPACK_PNAMES_EARLY = [];
+  if (UNPACK_ROW_LENGTH !== undefined) UNPACK_PNAMES_EARLY.push(UNPACK_ROW_LENGTH);
+  if (UNPACK_IMAGE_HEIGHT !== undefined) UNPACK_PNAMES_EARLY.push(UNPACK_IMAGE_HEIGHT);
+  if (UNPACK_COLORSPACE_CONVERSION_WEBGL !== undefined) UNPACK_PNAMES_EARLY.push(UNPACK_COLORSPACE_CONVERSION_WEBGL);
+  for (const pname of [UNPACK_SKIP_PIXELS, UNPACK_SKIP_ROWS, UNPACK_FLIP_Y_WEBGL, UNPACK_PREMULTIPLY_ALPHA_WEBGL, UNPACK_ALIGNMENT]) {
+    if (pname !== undefined && pname !== null) UNPACK_PNAMES_EARLY.push(pname);
+  }
   let callerUnpackSnapshot = null;
   let unpackPinsOutstanding = 0;
 
@@ -863,13 +940,21 @@ export function createTextureManager(options = {}) {
 
   // Pins the unpack state so uploads never inherit external skip/flip/premultiply
   // state (docs/07 §6.1): skip origin 0, no vertical flip, no premultiply, 1-byte alignment.
-  const PINNED_UNPACK_VALUES = new Map([
-    [UNPACK_SKIP_PIXELS, 0],
-    [UNPACK_SKIP_ROWS, 0],
-    [UNPACK_FLIP_Y_WEBGL, false],
-    [UNPACK_PREMULTIPLY_ALPHA_WEBGL, false],
-    [UNPACK_ALIGNMENT, 1],
-  ]);
+  // M1463: when the context exposes them, ROW_LENGTH=0 / IMAGE_HEIGHT=0 /
+  // COLORSPACE_CONVERSION=Browser default are pinned too (ALIGNMENT stays last).
+  const PINNED_UNPACK_VALUES = new Map();
+  if (UNPACK_ROW_LENGTH !== undefined) PINNED_UNPACK_VALUES.set(UNPACK_ROW_LENGTH, 0);
+  if (UNPACK_IMAGE_HEIGHT !== undefined) PINNED_UNPACK_VALUES.set(UNPACK_IMAGE_HEIGHT, 0);
+  if (UNPACK_COLORSPACE_CONVERSION_WEBGL !== undefined) {
+    PINNED_UNPACK_VALUES.set(UNPACK_COLORSPACE_CONVERSION_WEBGL, BROWSER_DEFAULT_WEBGL);
+  }
+  if (UNPACK_SKIP_PIXELS !== undefined && UNPACK_SKIP_PIXELS !== null) PINNED_UNPACK_VALUES.set(UNPACK_SKIP_PIXELS, 0);
+  if (UNPACK_SKIP_ROWS !== undefined && UNPACK_SKIP_ROWS !== null) PINNED_UNPACK_VALUES.set(UNPACK_SKIP_ROWS, 0);
+  if (UNPACK_FLIP_Y_WEBGL !== undefined && UNPACK_FLIP_Y_WEBGL !== null) PINNED_UNPACK_VALUES.set(UNPACK_FLIP_Y_WEBGL, false);
+  if (UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined && UNPACK_PREMULTIPLY_ALPHA_WEBGL !== null) {
+    PINNED_UNPACK_VALUES.set(UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  }
+  if (UNPACK_ALIGNMENT !== undefined && UNPACK_ALIGNMENT !== null) PINNED_UNPACK_VALUES.set(UNPACK_ALIGNMENT, 1);
 
   // M1277: the pin section for one createTexture upload. Byte `data`
   // uploads are transformed in-process (transformUploadPixels) so the
@@ -896,13 +981,13 @@ export function createTextureManager(options = {}) {
     // getParameter reports no numbers leaves any prior snapshot intact.
     const snap = readUnpackSnapshot();
     if (snap && snap.length > 0) {
-      const expected = new Map([
-        [UNPACK_SKIP_PIXELS, 0],
-        [UNPACK_SKIP_ROWS, 0],
-        [UNPACK_FLIP_Y_WEBGL, flipY === true],
-        [UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiplyAlpha === true],
-        [UNPACK_ALIGNMENT, 1],
-      ]);
+      const expected = new Map(PINNED_UNPACK_VALUES);
+      if (UNPACK_FLIP_Y_WEBGL !== undefined && UNPACK_FLIP_Y_WEBGL !== null) {
+        expected.set(UNPACK_FLIP_Y_WEBGL, flipY === true);
+      }
+      if (UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined && UNPACK_PREMULTIPLY_ALPHA_WEBGL !== null) {
+        expected.set(UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiplyAlpha === true);
+      }
       const differsFromExpected = snap.some(
         ([pname, value]) => expected.has(pname) && value !== expected.get(pname),
       );
@@ -930,20 +1015,72 @@ export function createTextureManager(options = {}) {
     // raw; cache the fn and .call(gl, ...) like activeTexture.
     const pixelStoreiFn = glMethod('pixelStorei');
     if (typeof pixelStoreiFn !== 'function') return;
-    if (UNPACK_SKIP_PIXELS !== undefined && UNPACK_SKIP_PIXELS !== null) {
-      pixelStoreiFn.call(gl, UNPACK_SKIP_PIXELS, 0);
+    for (const pname of UNPACK_PNAMES_EARLY) {
+      if (PINNED_UNPACK_VALUES.has(pname)) {
+        pixelStoreiFn.call(gl, pname, PINNED_UNPACK_VALUES.get(pname));
+      }
     }
-    if (UNPACK_SKIP_ROWS !== undefined && UNPACK_SKIP_ROWS !== null) {
-      pixelStoreiFn.call(gl, UNPACK_SKIP_ROWS, 0);
+  }
+
+  // M1463: PIXEL_UNPACK_BUFFER guard. On a shared WebGL2 context external
+  // code (streaming/PBO uploaders) may leave a PBO bound; any CPU
+  // texStorage2D/texSubImage2D with an ArrayBufferView in that state would
+  // be interpreted as a PBO byte offset (or throw INVALID_OPERATION). Every
+  // upload bracket reads the live binding, unbinds the PBO for the duration
+  // of the upload, and restores the exact previous binding in its finally.
+  function uploadPboSnapshot() {
+    if (PIXEL_UNPACK_BUFFER === undefined || PIXEL_UNPACK_BUFFER_BINDING === undefined) return null;
+    const bindBufferFn = glMethod('bindBuffer');
+    if (typeof bindBufferFn !== 'function') return null;
+    const getParameterFn = glMethod('getParameter');
+    let saved = null;
+    let readable = true;
+    if (typeof getParameterFn === 'function') {
+      try {
+        saved = getParameterFn.call(gl, PIXEL_UNPACK_BUFFER_BINDING);
+      } catch (_pboQueryError) {
+        readable = false;
+      }
+    } else {
+      readable = false;
     }
-    if (UNPACK_FLIP_Y_WEBGL !== undefined && UNPACK_FLIP_Y_WEBGL !== null) {
-      pixelStoreiFn.call(gl, UNPACK_FLIP_Y_WEBGL, false);
+    if (readable && (saved === null || saved === 0)) {
+      return { bindBufferFn, unbound: false, handle: null };
     }
-    if (UNPACK_PREMULTIPLY_ALPHA_WEBGL !== undefined && UNPACK_PREMULTIPLY_ALPHA_WEBGL !== null) {
-      pixelStoreiFn.call(gl, UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    const handle = readable && (typeof saved === 'object' || typeof saved === 'function' || typeof saved === 'number')
+      ? saved
+      : null;
+    try {
+      bindBufferFn.call(gl, PIXEL_UNPACK_BUFFER, null);
+    } catch (_pboUnbindError) {
+      return null;
     }
-    if (UNPACK_ALIGNMENT !== undefined && UNPACK_ALIGNMENT !== null) {
-      pixelStoreiFn.call(gl, UNPACK_ALIGNMENT, 1);
+    return { bindBufferFn, unbound: true, handle };
+  }
+
+  function restoreUploadPbo(snap) {
+    if (!snap || !snap.unbound) return;
+    try {
+      snap.bindBufferFn.call(gl, PIXEL_UNPACK_BUFFER, snap.handle);
+    } catch (_pboRestoreError) {
+      // Best-effort restore: a failing PBO restore must never mask the upload result.
+    }
+  }
+
+  // M1463: opt-in ambient primary-binding restore (preserveGLState:true).
+  function capturePrimaryForUpload() {
+    if (!preserveGLStateOption) return null;
+    return savePrimaryBinding();
+  }
+
+  function restorePrimaryForUpload(saved) {
+    if (!saved) return;
+    try {
+      restorePrimaryBindingValue(saved);
+    } catch (_restorePrimaryError) {
+      boundHandleByUnit.delete(0);
+      boundTexIdByUnit.delete(0);
+      primaryBoundTexId = null;
     }
   }
 
@@ -1065,12 +1202,34 @@ export function createTextureManager(options = {}) {
   // (UNPACK_ALIGNMENT=1 via normalizeUnpackState). Updates the GPU shadow on
   // success only so the shadow always mirrors real GL texture contents.
   function uploadSubRectNow(rec, x, y, width, height, pixels) {
+    // M1463: a partial sub-rect upload is only legal into full-size immutable
+    // storage that was actually allocated via texStorage2D — never into an
+    // unallocated or mismatched texture.
+    if (rec.allocated !== true || rec.storageWidth !== rec.width || rec.storageHeight !== rec.height) {
+      throw structuredError(
+        Error,
+        'ERR_AIR_TEXTURE_NOT_ALLOCATED',
+        'createTextureManager: sub-rect upload requires full-size storage allocated via texStorage2D',
+        { texId: rec.texId },
+      );
+    }
+    if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(width) || !Number.isInteger(height)
+      || x < 0 || y < 0 || width <= 0 || height <= 0
+      || x + width > rec.width || y + height > rec.height) {
+      throw new RangeError(
+        `uploadSubRectNow: region (${x}, ${y}, ${width}, ${height}) exceeds texture size ${rec.width}x${rec.height}`,
+      );
+    }
     const byteLength = width * height * rec.bytesPerPixel;
     let failed = false;
     // M1037: the pin interval is exactly this upload; the finally restores
     // the caller's UNPACK_* tuple (on success, false-return and throw).
     const restoreUnpack = unpackPinSection();
+    let pboSnap = null;
+    let savedPrimary = null;
     try {
+    savedPrimary = capturePrimaryForUpload();
+    pboSnap = uploadPboSnapshot();
     withActiveUnit(0, () => {
       forceBindOnActiveUnit(rec.texId, rec.handle, 0);
       // M1037: a `false` return is failure exactly like a throw — do not
@@ -1085,6 +1244,8 @@ export function createTextureManager(options = {}) {
       uploadsTotal += 1;
     });
     } finally {
+      restorePrimaryForUpload(savedPrimary);
+      restoreUploadPbo(pboSnap);
       restoreUnpack();
     }
     if (failed) return false;
@@ -1155,17 +1316,19 @@ export function createTextureManager(options = {}) {
     // the snapshot taken just before pinning is the exact value the pre-draw
     // caller configured (M1037), so keep it instead of the pinned tuple.
     const live = readUnpackSnapshot();
-    const pinned = live !== null && live.length === UNPACK_PNAMES_EARLY.length && live.every(
+    const pinned = live !== null && live.length > 0 && live.every(
       ([pname, value]) => PINNED_UNPACK_VALUES.has(pname) && value === PINNED_UNPACK_VALUES.get(pname),
     );
     const unpack = pinned ? (callerUnpackSnapshot ? callerUnpackSnapshot.slice() : []) : (live || []);
-    return { primary: savePrimaryBinding(), unpack };
+    const pbo = uploadPboSnapshot();
+    return { primary: savePrimaryBinding(), unpack, pbo };
   }
 
   function restoreUploadContextForDraw(ctx) {
     if (!ctx) return;
     restorePrimaryBindingValue(ctx.primary);
     applyUnpackEntries(ctx.unpack);
+    if (ctx.pbo) restoreUploadPbo(ctx.pbo);
   }
 
   function queueAtlasDirty(texIdOrKey, update = {}) {
@@ -1330,9 +1493,24 @@ export function createTextureManager(options = {}) {
         // fabricating pixels, and leave dirty state intact.
         continue;
       }
-      const transfers = snapshot.full
-        ? [{ x: 0, y: 0, width: rec.width, height: rec.height }]
-        : snapshot.rects.map((r) => ({ x: r.x, y: r.y, width: r.w, height: r.h }));
+      let escalatedFull = false;
+      let transfers;
+      if (snapshot.full) {
+        transfers = [{ x: 0, y: 0, width: rec.width, height: rec.height }];
+      } else {
+        const rectTransfers = snapshot.rects.map((r) => ({ x: r.x, y: r.y, width: r.w, height: r.h }));
+        const pageArea = rec.width * rec.height;
+        let dirtyArea = 0;
+        for (const t of rectTransfers) dirtyArea += t.width * t.height;
+        if (rectTransfers.length > 0 && pageArea > 0 && dirtyArea > dirtyAreaFullThreshold * pageArea) {
+          // M1463: coalesced dirty area above the full-page threshold uploads
+          // the whole page in one transfer instead of several large sub-rects.
+          escalatedFull = true;
+          transfers = [{ x: 0, y: 0, width: rec.width, height: rec.height }];
+        } else {
+          transfers = rectTransfers;
+        }
+      }
 
       // Extract all buffers BEFORE clearing so a failed GL call never drops
       // unsent pixels silently; on failure re-mark full so a later flush repairs.
@@ -1392,7 +1570,7 @@ export function createTextureManager(options = {}) {
         // Re-mark only the FAILED + unsent rects (already-uploaded prefix is
         // on the GPU and tracked in gpuShadow); never drop to full silently.
         const remaining = transfers.slice(failureIndex).map((t) => ({ x: t.x, y: t.y, w: t.width, h: t.height }));
-        const restoreSnap = snapshot.full
+        const restoreSnap = snapshot.full || escalatedFull
           ? { full: true, rects: [] }
           : { full: false, rects: remaining };
         atlasBatcher.restore(key, restoreSnap);
@@ -1568,6 +1746,7 @@ export function createTextureManager(options = {}) {
     atlasBatcher.clear(rec.texId);
     atlasMirrors.delete(rec.texId);
     atlasGpuShadows.delete(rec.texId);
+    pinnedTexIds.delete(rec.texId);
     // Unaccount before the host delete so a throwing gl.deleteTexture can
     // neither wedge the record half-live nor lose the accounting (M774;
     // mirrors the create-failure rollback below).
@@ -1807,7 +1986,7 @@ export function createTextureManager(options = {}) {
         while (totalTextureBytes + byteLength > maxTextureBytes) {
           let victim = null;
           for (const rec of byId.values()) {
-            if (rec.refCount <= 0 && !atlasBatcher.hasPending(rec.texId)) {
+            if (rec.refCount <= 0 && !pinnedTexIds.has(rec.texId) && !atlasBatcher.hasPending(rec.texId)) {
               if (!victim || rec.texId < victim.texId) victim = rec;
             }
           }
@@ -1869,8 +2048,13 @@ export function createTextureManager(options = {}) {
       // M1037: restore caller UNPACK_* on every exit (success, false
       // return, throw) so initial page uploads leak no pinned state either.
       let uploadFailed = false;
+      let storageAllocated = false;
+      let savedPrimary = null;
+      let pboSnap = null;
       const restoreUnpack = unpackPinSection();
       try {
+        savedPrimary = capturePrimaryForUpload();
+        pboSnap = uploadPboSnapshot();
         withActiveUnit(0, () => {
           // M908: a fresh handle is never the live binding, but verify the
           // same way as updateSubTexture so a hostile/echoing getParameter
@@ -1881,6 +2065,7 @@ export function createTextureManager(options = {}) {
           if (hasSource) applyCreateUnpackPins(flipY, premultiplyAlpha);
           forceBindOnActiveUnit(null, handle, 0);
           gl.texStorage2D(TEXTURE_2D, storageLevels, enums.internalFormat, width, height);
+          storageAllocated = true;
           // M934: this texture is bound on unit 0 right now (post-bind), so
           // the cached param apply can never leak onto another unit/texture.
           applyTextureParams(pendingRec, desiredParams);
@@ -1937,6 +2122,8 @@ export function createTextureManager(options = {}) {
         }
         throw err;
       } finally {
+        restorePrimaryForUpload(savedPrimary);
+        restoreUploadPbo(pboSnap);
         restoreUnpack();
       }
 
@@ -1975,6 +2162,11 @@ export function createTextureManager(options = {}) {
         type: enums.type,
         bytesPerPixel: enums.bytesPerPixel,
         byteLength,
+        // M1463: full-size immutable storage was allocated via texStorage2D
+        // (partial sub-rect uploads are only legal against this storage).
+        allocated: storageAllocated === true,
+        storageWidth: width,
+        storageHeight: height,
         refCount: 1,
         nativeSourceOnly: Boolean(hasSource),
       };
@@ -2078,9 +2270,98 @@ export function createTextureManager(options = {}) {
     // then issues only the params whose cached value differs — a redundant
     // re-bind with unchanged params issues zero texParameteri calls. After
     // a context loss the cache is empty, so the first re-apply re-issues
-    // the full set. Returns { issued, suppressed } for this call.
-    applyTextureParams(texIdOrKey) {
+    // the full set. M1463: an optional `overrides` object ({ minFilter,
+    // magFilter, filter, wrapS, wrapT, wrap }) updates the record's params
+    // first; only the params whose effective value changed are issued, and
+    // the record's variant key / cache identity stays in lockstep. Returns
+    // { issued, suppressed } for this call.
+    applyTextureParams(texIdOrKey, overrides) {
       const rec = requireRecord(texIdOrKey, 'applyTextureParams');
+      if (isObjectLike(overrides)) {
+        let minName = rec.minFilter || rec.filter;
+        let magName = rec.magFilter || rec.filter;
+        let wrapSName = rec.wrapS || rec.wrap;
+        let wrapTName = rec.wrapT || rec.wrap;
+        const rawMin = readHintField(overrides, 'minFilter');
+        const rawMag = readHintField(overrides, 'magFilter');
+        const rawLegacyFilter = readHintField(overrides, 'filter');
+        const nextMin = readFilterEnumName(overrides, 'minFilter');
+        const nextMag = readFilterEnumName(overrides, 'magFilter');
+        const nextLegacy = readFilterEnumName(overrides, 'filter');
+        if (rawMin !== undefined && rawMin !== null && nextMin === null) {
+          throw new RangeError(`applyTextureParams: unsupported minFilter "${describeValue(rawMin)}" (expected nearest or linear)`);
+        }
+        if (rawMag !== undefined && rawMag !== null && nextMag === null) {
+          throw new RangeError(`applyTextureParams: unsupported magFilter "${describeValue(rawMag)}" (expected nearest or linear)`);
+        }
+        if (rawLegacyFilter !== undefined && rawLegacyFilter !== null && nextLegacy === null) {
+          throw new RangeError(`applyTextureParams: unsupported filter "${describeValue(rawLegacyFilter)}" (expected linear or nearest)`);
+        }
+        if (nextLegacy !== null) {
+          if (nextMin === null) minName = nextLegacy;
+          if (nextMag === null) magName = nextLegacy;
+        }
+        if (nextMin !== null) minName = nextMin;
+        if (nextMag !== null) magName = nextMag;
+        const rawWrapS = readHintField(overrides, 'wrapS');
+        const rawWrapT = readHintField(overrides, 'wrapT');
+        const rawWrap = readHintField(overrides, 'wrap');
+        const nextWrapS = normalizeWrapName(rawWrapS);
+        const nextWrapT = normalizeWrapName(rawWrapT);
+        const nextWrap = normalizeWrapName(rawWrap);
+        if (rawWrapS !== undefined && rawWrapS !== null && nextWrapS === null) {
+          throw new RangeError(`applyTextureParams: unsupported wrapS "${describeValue(rawWrapS)}" (expected clamp, repeat or mirrored-repeat)`);
+        }
+        if (rawWrapT !== undefined && rawWrapT !== null && nextWrapT === null) {
+          throw new RangeError(`applyTextureParams: unsupported wrapT "${describeValue(rawWrapT)}" (expected clamp, repeat or mirrored-repeat)`);
+        }
+        if ((rawWrapS === undefined || rawWrapS === null) && (rawWrapT === undefined || rawWrapT === null)
+          && rawWrap !== undefined && rawWrap !== null && nextWrap === null) {
+          throw new RangeError(`applyTextureParams: unsupported wrap "${describeValue(rawWrap)}" (expected clamp or repeat)`);
+        }
+        if (nextWrap !== null) {
+          if (rawWrapS === undefined || rawWrapS === null) wrapSName = nextWrap;
+          if (rawWrapT === undefined || rawWrapT === null) wrapTName = nextWrap;
+        }
+        if (nextWrapS !== null) wrapSName = nextWrapS;
+        if (nextWrapT !== null) wrapTName = nextWrapT;
+        if (MIPMAP_MIN_FILTERS.has(minName) && rec.mipmaps !== true) {
+          throw new RangeError('applyTextureParams: mipmap minFilter requires a texture created with mipmaps:true');
+        }
+        const nextVariant = {
+          colorSpace: rec.colorSpace,
+          flipY: rec.flipY,
+          premultiplyAlpha: rec.premultiplyAlpha,
+          wrapS: wrapSName,
+          wrapT: wrapTName,
+          minFilter: minName,
+          magFilter: magName,
+          mipmaps: rec.mipmaps === true,
+        };
+        const nextVariantKey = textureVariantKey(rec.key, nextVariant);
+        if (rec.key !== undefined && nextVariantKey !== null && nextVariantKey !== rec.variantKey) {
+          const owner = byKey.get(nextVariantKey);
+          if (owner !== undefined && owner !== rec.texId) {
+            throw structuredError(
+              Error,
+              'ERR_AIR_TEXTURE_KEY_MISMATCH',
+              `applyTextureParams: params for key "${describeValue(rec.key)}" would collide with texture ${owner}`,
+              { key: rec.key, field: 'params', requested: nextVariantKey, existing: owner },
+            );
+          }
+          const oldKey = rec.variantKey;
+          if (oldKey !== undefined && oldKey !== null && byKey.get(oldKey) === rec.texId) byKey.delete(oldKey);
+          rec.variantKey = nextVariantKey;
+          byKey.set(nextVariantKey, rec.texId);
+        }
+        rec.minFilter = minName;
+        rec.magFilter = magName;
+        rec.filter = magName;
+        rec.sampling = magName;
+        rec.wrapS = wrapSName;
+        rec.wrapT = wrapTName;
+        rec.wrap = wrapSName === wrapTName ? wrapSName : `${wrapSName}/${wrapTName}`;
+      }
       // M1277: replay this texture's own per-axis filters/wraps (falling
       // back to the legacy single-axis fields for any record shape).
       const minFilter = filterNameToEnum(rec.minFilter || rec.filter);
@@ -2213,7 +2494,7 @@ export function createTextureManager(options = {}) {
     evictUnusedTexture() {
       let victim = null;
       for (const rec of byId.values()) {
-        if (rec.refCount <= 0 && atlasBatcher.hasPending(rec.texId) === false) {
+        if (rec.refCount <= 0 && !pinnedTexIds.has(rec.texId) && atlasBatcher.hasPending(rec.texId) === false) {
           if (!victim || rec.texId < victim.texId) victim = rec;
         }
       }
@@ -2222,6 +2503,23 @@ export function createTextureManager(options = {}) {
       const destroyed = destroyRecord(victim);
       if (destroyed) evictedTexturesTotal += 1;
       return destroyed ? victim.texId : null;
+    },
+
+    // M1463: explicit eviction pin. A pinned texture is never chosen by
+    // budget eviction (createTexture over budget / evictUnusedTexture), even
+    // after releaseToZero() parked it; unpin() makes it evictable again.
+    // Explicit release() still destroys a sole-reference record (legacy
+    // ledger contract); pins only gate eviction.
+    pin(texIdOrKey) {
+      const rec = requireRecord(texIdOrKey, 'pin');
+      pinnedTexIds.add(rec.texId);
+      return true;
+    },
+
+    unpin(texIdOrKey) {
+      const rec = resolveRecord(texIdOrKey);
+      if (!rec) return false;
+      return pinnedTexIds.delete(rec.texId);
     },
 
     // M1037: mark a texture evictable (refCount -> 0) without destroying it,
@@ -2378,9 +2676,21 @@ export function createTextureManager(options = {}) {
 
       // M1037: auto-restore around the immediate upload — the pinned tuple
       // is visible to the game only inside this call (success or throw).
+      if (rec.allocated !== true || rec.storageWidth !== rec.width || rec.storageHeight !== rec.height) {
+        throw structuredError(
+          Error,
+          'ERR_AIR_TEXTURE_NOT_ALLOCATED',
+          'createTextureManager.updateSubTexture: upload requires full-size storage allocated via texStorage2D',
+          { texId: rec.texId },
+        );
+      }
       let immediateFailed = false;
+      let savedPrimary = null;
+      let pboSnap = null;
       const restoreUnpack = unpackPinSection();
       try {
+      savedPrimary = capturePrimaryForUpload();
+      pboSnap = uploadPboSnapshot();
       withActiveUnit(0, () => {
         // M908: never trust the dedup cache alone here. The renderer rebinds
         // unit 0 directly every frame (TEXTURE_UNIT_MAIN), so after external
@@ -2411,6 +2721,8 @@ export function createTextureManager(options = {}) {
         uploadsTotal += 1;
       });
       } finally {
+        restorePrimaryForUpload(savedPrimary);
+        restoreUploadPbo(pboSnap);
         restoreUnpack();
       }
       if (immediateFailed) {
@@ -2594,6 +2906,7 @@ export function createTextureManager(options = {}) {
       boundTexIdByUnit.clear();
       primaryBoundTexId = null;
       lastKnownActiveEnum = null;
+      pinnedTexIds.clear();
       atlasBatcher.clear();
       atlasMirrors.clear();
       atlasGpuShadows.clear();

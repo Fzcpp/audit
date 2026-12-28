@@ -226,12 +226,23 @@ export const OUTLINE_STYLE = Object.freeze({
   OUTSET: 8,
 });
 
-// M788 clip-path shader bound: the polygon branch rasterizes at most this
-// many vertices by texelFetch from the clip data texture (see batch.mjs
-// ClipShapeTableBuilder). Matches air-composite blur.mjs MAX_MASK_POINTS.
-// Polygons beyond the bound are dropped at pack time (documented follow-up,
-// not silently clipped to a prefix).
-export const MAX_CLIP_POLYGON_POINTS = 64;
+// M1473: clip-path polygon domain ceiling. The upstream contracts accept
+// polygon clip-path shapes up to 4,096 points (air-contracts/side-records.mjs
+// MAX_CLIP_POLYGON_POINTS = 4096, air-assembly/clip-path.mjs
+// MAX_RESOLVED_CLIP_POINTS = 4096), and the GPU clip table no longer caps
+// polygons at 64 points. This constant is the hard domain ceiling and the
+// shader's MAX_CLIP_POINTS loop clamp: polygons with 3..MAX_CLIP_POLYGON_POINTS
+// vertices are packed in full into a dynamically sized table row, while
+// polygons above the ceiling fail fast at clip normalization (RangeError with
+// code CLIP_POLYGON_POINTS_EXCEEDED) instead of being dropped to unclipped
+// paint.
+export const MAX_CLIP_POLYGON_POINTS = 4096;
+
+// M1473: minimum polygon row-width capacity bucket, in points. Table rows
+// grow in power-of-two point buckets (64, 128, 256, 512, 1024, 2048, 4096)
+// and never shrink; the 64-point base bucket keeps the legacy 129-texel row
+// width (CLIP_TABLE_WIDTH) for every table whose polygons have <= 64 points.
+export const DEFAULT_CLIP_POLYGON_CAPACITY = 64;
 
 // Data-texture layout for the concrete clip shapes (RGBA32F, NEAREST):
 // - one row per shape slot; row `slot` holds the shape's parameters.
@@ -240,6 +251,15 @@ export const MAX_CLIP_POLYGON_POINTS = 64;
 //   texel (2 + 2i, slot) is reserved (zeroed). Signed distance and the
 //   winding / even-odd verdict are computed per fragment in the shader
 //   (mirroring air-composite blur.mjs), CSS px in the layout frame.
+//   M1473: the row width in texels is dynamic. clipTableWidthTexelsForMaxPoints
+//   returns TEXELS_PER_HEADER + POLYGON_TEXELS_PER_POINT * capacityPoints where
+//   capacityPoints is the smallest power-of-two bucket >= max(maxPoints, 64)
+//   (64 -> 129, 128 -> 257, 256 -> 513, 512 -> 1025, 1024 -> 2049,
+//   2048 -> 4097, 4096 -> 8193 texels). The shader address for vertex i stays
+//   texel (1 + 2i, slot): the 2D texture's y axis is the slot row, so widening
+//   a row never shifts other slots. batch.mjs ClipShapeTableBuilder re-lays
+//   out every populated row when the bucket grows and bumps the table version
+//   so the uploader refreshes/recreates the RGBA32F texture with the new width.
 // - inset:   texel (1, slot) = [x, y, w, h], texel (2, slot) =
 //   [rhTL, rhTR, rhBR, rhBL] (horizontal radii, CSS px), texel (3, slot) =
 //   [rvTL, rvTR, rvBR, rvBL] (vertical radii).
@@ -261,14 +281,39 @@ export const CLIP_FILL_RULE = Object.freeze({
 export const CLIP_TABLE_LAYOUT = Object.freeze({
   TEXELS_PER_HEADER: 1,
   FLOATS_PER_TEXEL: 4,
-  // 1 header + 2 texels/point * 64 points = 129 texels per polygon row.
+  // 2 texels per polygon vertex: the vertex texel plus a reserved zero texel.
   POLYGON_TEXELS_PER_POINT: 2,
+  // M1473: minimum/default polygon row-width capacity, in points; a table
+  // starts at this bucket and grows in power-of-two steps up to
+  // MAX_CLIP_POLYGON_POINTS.
+  DEFAULT_POLYGON_CAPACITY: DEFAULT_CLIP_POLYGON_CAPACITY,
+  MAX_POLYGON_POINTS: MAX_CLIP_POLYGON_POINTS,
   INSET_TEXELS: 4,
   UNIFORM_TEXELS_PER_SHAPE: 2,
   INTERNAL_FORMAT: 'RGBA32F',
 });
 
-export const CLIP_TABLE_WIDTH = 1 + CLIP_TABLE_LAYOUT.POLYGON_TEXELS_PER_POINT * MAX_CLIP_POLYGON_POINTS;
+// M1473: row width in RGBA32F texels for a polygon table whose capacity is
+// the power-of-two bucket >= maxPoints (minimum DEFAULT_CLIP_POLYGON_CAPACITY,
+// maximum MAX_CLIP_POLYGON_POINTS). Non-finite, negative or above-domain
+// values throw RangeError: the domain ceiling is explicit, never clamped.
+export function clipTableWidthTexelsForMaxPoints(maxPoints) {
+  const n = Math.ceil(Number(maxPoints));
+  if (!Number.isFinite(n) || n < 0 || n > MAX_CLIP_POLYGON_POINTS) {
+    throw new RangeError(
+      `clipTableWidthTexelsForMaxPoints: maxPoints ${String(maxPoints)} must be finite and within 0..${MAX_CLIP_POLYGON_POINTS}`,
+    );
+  }
+  let capacity = DEFAULT_CLIP_POLYGON_CAPACITY;
+  while (capacity < n) capacity *= 2;
+  return CLIP_TABLE_LAYOUT.TEXELS_PER_HEADER + CLIP_TABLE_LAYOUT.POLYGON_TEXELS_PER_POINT * capacity;
+}
+
+// Base/minimum clip table row width: 1 header texel + 2 texels/point * 64
+// default capacity = 129. Kept as an exported constant for the default
+// (<= 64 point) renderer seed texture and raw-descriptor fallbacks; dynamic
+// tables report their actual row width on the descriptor (`width`).
+export const CLIP_TABLE_WIDTH = clipTableWidthTexelsForMaxPoints(DEFAULT_CLIP_POLYGON_CAPACITY);
 
 export const GRADIENT_TABLE_LAYOUT = Object.freeze({
   TEXELS_PER_STOP: 2,
@@ -679,9 +724,10 @@ export const MAIN_FRAGMENT_SHADER = [
   '  float t = mod(arcPx, period);',
   '  return clamp(min(t, dashLen - t) + 0.5, 0.0, 1.0);',
   '}',
-  '// M788: concrete clip-path coverage at a layout-frame point. The shape',
+  '// M788/M1473: concrete clip-path coverage at a layout-frame point. The shape',
   '// lives in the clip data texture row int(vClipSlot + 0.5) (batch.mjs',
-  '// ClipShapeTableBuilder layout); returns 1 inside, 0 outside with a',
+  '// ClipShapeTableBuilder layout; polygon rows are dynamically sized and hold',
+  '// up to MAX_CLIP_POINTS vertices); returns 1 inside, 0 outside with a',
   '// 1px-density AA band at the boundary. Mirrors the CPU reference in',
   '// batch.mjs (clipShapeCoveragePx).',
   'float clipShapeCoverage(vec2 p, int slot) {',
@@ -696,7 +742,12 @@ export const MAIN_FRAGMENT_SHADER = [
   '    bool inside = false;',
   '    int winding = 0;',
   '    vec2 prev = texelFetch(uClipTable, ivec2(1 + (n - 1) * 2, slot), 0).xy;',
-  '    for (int i = 0; i < n; i++) {',
+  // M1473: constant loop ceiling MAX_CLIP_POINTS (= 4096 domain limit) with an
+  // early break at the header point count n, so every vertex up to 4096 is
+  // read in full (no 64-point truncation) while the loop bound stays constant
+  // for WebGL2 compilers.
+  '    for (int i = 0; i < MAX_CLIP_POINTS; i++) {',
+  '      if (i >= n) break;',
   '      vec2 cur = texelFetch(uClipTable, ivec2(1 + i * 2, slot), 0).xy;',
   '      vec2 ab = cur - prev;',
   '      float len2 = dot(ab, ab);',

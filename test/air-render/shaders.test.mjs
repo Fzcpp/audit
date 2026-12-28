@@ -149,7 +149,7 @@ test('uniforms and constants for gradTable 1D layout and texture units are expor
 
 test('runtime source files have zero node: imports, DOM globals, eval, drive letters or bare package imports, and LF endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['batch.mjs', 'index.mjs', 'renderer.mjs', 'shaders.mjs']);
+  assert.deepEqual(files, ['batch.mjs', 'index.mjs', 'renderer.mjs', 'shaders.mjs', 'stencil-clip.mjs']);
   const domGlobals = ['document', 'window', 'HTMLElement', 'getComputedStyle', 'elementFromPoint', 'MutationObserver', 'customElements'];
   for (const file of files) {
     const text = readFileSync(path.join(SRC_DIR, file), 'utf8');

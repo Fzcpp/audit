@@ -593,12 +593,22 @@ test('M1389 backdrop-blur-pass: padded snapshot shifts mask geometry into the vi
     {
       label: 'polygon',
       mask: { type: 'polygon', fillRule: 'evenodd', points: [[60, 30], [500, 30], [280, 120]] },
-      check: (uniforms) => approxArray(
-        Array.from(uniforms.u_maskPoints.slice(0, 6)),
-        [60, 30 + PAD_TOP, 500, 30 + PAD_TOP, 280, 120 + PAD_TOP],
-        1e-9,
-        'polygon points shifted by bottom padding',
-      ),
+      check: (uniforms, env) => {
+        assert.equal(uniforms.u_maskPointsTex, 1, 'polygon points sampled from the dedicated mask-point texture unit');
+        assert.equal(uniforms.u_maskPointCount, 3);
+        // M1476: polygon vertices upload as RGBA32F texels ([x, y, 0, 0] per
+        // point); helpers.createMockGL has no texSubImage2D, so blur.mjs uses
+        // the 9-arg texImage2D fallback whose data arg is recorded here.
+        const uploads = env.callsTo('texImage2D');
+        assert.ok(uploads.length >= 1, 'mask point data texture uploaded');
+        const data = uploads[uploads.length - 1].args[8];
+        approxArray(
+          [data[0], data[1], data[4], data[5], data[8], data[9]],
+          [60, 30 + PAD_TOP, 500, 30 + PAD_TOP, 280, 120 + PAD_TOP],
+          1e-9,
+          'polygon points shifted by bottom padding',
+        );
+      },
     },
   ];
   for (const { label, mask, check } of masks) {
@@ -615,7 +625,7 @@ test('M1389 backdrop-blur-pass: padded snapshot shifts mask geometry into the vi
     const draw = env.state.drawHistory[env.state.drawHistory.length - 1];
     assert.deepEqual(draw.uniforms.u_rect, [region[0], region[1] + PAD_TOP, region[2], region[3]],
       `${label}: region shifted into the virtual frame`);
-    check(draw.uniforms);
+    check(draw.uniforms, env);
     snap.release();
     assert.equal(pool.getStats().inUse, 0, `${label}: zero leaked FBOs`);
     pass.dispose();

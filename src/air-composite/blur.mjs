@@ -39,6 +39,16 @@ const GL_FALLBACK = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  ACTIVE_TEXTURE: 0x84e0,
+  MAX_TEXTURE_SIZE: 0x0d33,
+  RGBA32F: 0x8814,
+  RGBA: 0x1908,
+  FLOAT: 0x1406,
+  TEXTURE_MIN_FILTER: 0x2801,
+  TEXTURE_MAG_FILTER: 0x2800,
+  TEXTURE_WRAP_S: 0x2802,
+  TEXTURE_WRAP_T: 0x2803,
+  CLAMP_TO_EDGE: 0x812f,
 });
 
 function enumOf(gl, key) {
@@ -62,10 +72,18 @@ function safeGetParameter(gl, pname) {
 
 export const MAX_GAUSSIAN_KERNEL_RADIUS = 64;
 export const MAX_GAUSSIAN_KERNEL_TAPS = MAX_GAUSSIAN_KERNEL_RADIUS * 2 + 1;
-// Polygon clip masks (M769): the BACKDROP_COMPOSITE_FRAGMENT point-in-polygon
-// loop is compiled with this fixed bound, so larger polygons fail closed at
+// Polygon clip masks (M769/M1476): BACKDROP_COMPOSITE_FRAGMENT reads polygon
+// vertices with texelFetch from an RGBA32F data texture (one texel per point:
+// [x, y, 0, 0]) instead of a language-level uniform vec2 array, so the domain
+// ceiling is 4096 points without exceeding mobile/WeChat
+// MAX_FRAGMENT_UNIFORM_VECTORS. Polygons above the ceiling fail closed at
 // normalization instead of silently truncating on the GPU.
-export const MAX_MASK_POINTS = 64;
+export const MAX_MASK_POINTS = 4096;
+// Texture unit used only by BACKDROP_COMPOSITE_FRAGMENT's u_maskPointsTex
+// sampler (unit 0 is the composite background texture; the blur/filter passes
+// bind unit 0 only). Mask-point uploads and the composite draw borrow this
+// unit and restore the prior binding and active unit exactly.
+export const MASK_POINT_TEXTURE_UNIT = 1;
 
 // M826-r2: strict numeric coercion mirroring filters.mjs — Number() alone
 // accepts ''/[]/[x]/true (finite after coercion) and numeric strings, which
@@ -384,7 +402,7 @@ export function normalizeBackdropMask(mask, scale = 1, options = {}) {
       throw new RangeError(`normalizeBackdropMask: polygon needs at least 3 points, got ${rawPoints.length}`);
     }
     if (rawPoints.length > MAX_MASK_POINTS) {
-      throw new RangeError(`normalizeBackdropMask: polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point shader bound`);
+      throw new RangeError(`normalizeBackdropMask: polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point domain ceiling`);
     }
     if (mask.fillRule !== undefined && mask.fillRule !== null
       && mask.fillRule !== 'evenodd' && mask.fillRule !== 'nonzero') {
@@ -1174,8 +1192,18 @@ uniform vec4 u_maskRadii;     // inset horizontal (x) corner radii; unused other
 uniform vec4 u_maskVerticalRadii; // inset vertical (y) corner radii; zero = mirror u_maskRadii
 uniform int u_maskFillRule;   // polygon: 0 = nonzero, 1 = evenodd
 uniform int u_maskPointCount;
-uniform vec2 u_maskPoints[64];
+// M1476: polygon vertices live in an RGBA32F data texture (1 texel per point:
+// [x, y, 0, 0]) sampled with texelFetch, not a uniform array — the 64-point
+// vec2 array could not grow past mobile/WeChat MAX_FRAGMENT_UNIFORM_VECTORS.
+// u_maskTexWidth is the row width mapping vertex index i to
+// ivec2(i % width, i / width); the domain ceiling is MAX_MASK_POINTS (4096).
+uniform sampler2D u_maskPointsTex;
+uniform int u_maskTexWidth;
 out vec4 outColor;
+
+vec2 maskPointAt(int i) {
+  return texelFetch(u_maskPointsTex, ivec2(i % u_maskTexWidth, i / u_maskTexWidth), 0).xy;
+}
 
 vec4 fetchPremultipliedBg(ivec2 p, ivec2 hi) {
   ivec2 q = ivec2(min(max(p.x, 0), hi.x), min(max(p.y, 0), hi.y));
@@ -1212,10 +1240,10 @@ float maskSignedDistance(vec2 p) {
     bool inside = false;
     int winding = 0;
     float minDist = 1e9;
-    vec2 prev = u_maskPoints[u_maskPointCount - 1];
-    for (int i = 0; i < 64; i++) {
+    vec2 prev = maskPointAt(u_maskPointCount - 1);
+    for (int i = 0; i < ${MAX_MASK_POINTS}; i++) {
       if (i >= u_maskPointCount) break;
-      vec2 cur = u_maskPoints[i];
+      vec2 cur = maskPointAt(i);
       minDist = min(minDist, segmentDistance(p, prev, cur));
       if (u_maskFillRule == 1) {
         if ((prev.y > p.y) != (cur.y > p.y)
@@ -1589,6 +1617,214 @@ function getInternalPool(gl, needWidth, needHeight) {
   return pool;
 }
 
+// M1476: per-GL RGBA32F mask-point data texture (1 texel per vertex: [x, y,
+// 0, 0]). The backing allocation grows with power-of-two hysteresis up to
+// MAX_MASK_POINTS (clamped per dimension to MAX_TEXTURE_SIZE, with height > 1
+// so 4096 points still fit on a 2048-max texture), reuses the same texture
+// while pointCount fits, and only runs texSubImage2D (or the 9-arg texImage2D
+// fallback on partial wrappers) when the point data actually changes — static
+// polygons cost no per-frame texture upload. Lifecycle matches PROGRAM_CACHE /
+// INTERNAL_POOLS (WeakMap per GL context; the texture is never attached to an
+// FBO and is replaced with deleteTexture on capacity growth).
+const MASK_POINT_TEXTURES = new WeakMap();
+const MASK_UNPACK_PIN = Object.freeze([
+  ['UNPACK_FLIP_Y_WEBGL', 0x9240, false],
+  ['UNPACK_PREMULTIPLY_ALPHA_WEBGL', 0x9241, false],
+  ['UNPACK_ROW_LENGTH', 0x0cf2, 0],
+  ['UNPACK_SKIP_ROWS', 0x0cf6, 0],
+  ['UNPACK_SKIP_PIXELS', 0x0cf4, 0],
+  ['UNPACK_ALIGNMENT', 0x0cf5, 4],
+]);
+
+// Pin the tight unpack tuple for the mask-point upload and restore the
+// caller's values afterwards (M1415/M1312 discipline): a shared WebGL2 context
+// (Three.js leaves UNPACK_FLIP_Y_WEBGL=true) must never flip or skew the
+// vertex table. Best-effort: missing pixelStorei/getParameter or rejected
+// params are skipped, never thrown.
+function pinMaskUnpackState(gl) {
+  const saved = [];
+  if (!gl || typeof gl.pixelStorei !== 'function') return saved;
+  const canQuery = typeof gl.getParameter === 'function';
+  for (let i = 0; i < MASK_UNPACK_PIN.length; i += 1) {
+    const [name, fallbackEnum, pinned] = MASK_UNPACK_PIN[i];
+    let pname = fallbackEnum;
+    try {
+      const raw = gl[name];
+      if (typeof raw === 'number' && Number.isFinite(raw)) pname = raw;
+    } catch { /* hostile getter: keep numeric fallback */ }
+    if (canQuery) {
+      try {
+        const prev = gl.getParameter(pname);
+        if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
+          saved.push([pname, prev]);
+        }
+      } catch { /* unreadable flag: skip restore, still pin */ }
+    }
+    try {
+      gl.pixelStorei(pname, pinned);
+    } catch { /* minimal mock: best-effort pin */ }
+  }
+  return saved;
+}
+
+function restoreMaskUnpackState(gl, saved) {
+  if (!gl || typeof gl.pixelStorei !== 'function' || !Array.isArray(saved)) return;
+  for (let i = 0; i < saved.length; i += 1) {
+    try {
+      gl.pixelStorei(saved[i][0], saved[i][1]);
+    } catch { /* best-effort restore */ }
+  }
+}
+
+function borrowMaskTextureUnit(gl) {
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  const targetUnit = texture0 + MASK_POINT_TEXTURE_UNIT;
+  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
+  const prevActive = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
+  let switched = false;
+  if (prevActive !== targetUnit) {
+    callIf(gl, 'activeTexture', targetUnit);
+    switched = true;
+  }
+  const bindingRaw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  const prevBinding = bindingRaw === undefined ? null : bindingRaw;
+  return { targetUnit, prevActive, switched, prevBinding };
+}
+
+function releaseMaskTextureUnit(gl, borrowed, deletedTexture) {
+  const textureTarget = enumOf(gl, 'TEXTURE_2D');
+  const restore = borrowed.prevBinding === deletedTexture ? null : borrowed.prevBinding;
+  callIf(gl, 'bindTexture', textureTarget, restore === undefined ? null : restore);
+  if (borrowed.switched) callIf(gl, 'activeTexture', borrowed.prevActive);
+}
+
+function nextMaskPointCapacity(pointCount) {
+  let capacity = 64;
+  while (capacity < pointCount && capacity < MAX_MASK_POINTS) capacity *= 2;
+  return Math.min(capacity, MAX_MASK_POINTS);
+}
+
+function ensureMaskPointsTexture(gl, points) {
+  const pointCount = points.length;
+  if (pointCount < 3) return null;
+  if (pointCount > MAX_MASK_POINTS) {
+    throw new RangeError(`ensureMaskPointsTexture: polygon has ${pointCount} points, exceeding the ${MAX_MASK_POINTS} point domain ceiling`);
+  }
+  const canStore = typeof gl.createTexture === 'function' && typeof gl.bindTexture === 'function'
+    && (typeof gl.texStorage2D === 'function' || typeof gl.texImage2D === 'function');
+  if (!canStore) {
+    throw new Error('runBackdropPass: polygon mask requires WebGL2 data-texture support (createTexture/bindTexture/texStorage2D or texImage2D)');
+  }
+  let state = MASK_POINT_TEXTURES.get(gl);
+  if (!state) {
+    state = {
+      texture: null,
+      capacity: 0,
+      width: 0,
+      height: 0,
+      maxSize: 0,
+      uploadedTexture: null,
+      uploadedPoints: null,
+      staging: null,
+    };
+    MASK_POINT_TEXTURES.set(gl, state);
+  }
+  if (!state.maxSize) {
+    const rawMax = safeGetParameter(gl, enumOf(gl, 'MAX_TEXTURE_SIZE'));
+    const maxNum = typeof rawMax === 'number' ? rawMax : Number(rawMax);
+    state.maxSize = Number.isFinite(maxNum) && maxNum >= 2 ? Math.floor(maxNum) : 4096;
+  }
+  const capacity = nextMaskPointCapacity(pointCount);
+  const allocW = Math.min(capacity, state.maxSize);
+  const allocH = Math.ceil(capacity / allocW);
+  const needNewTexture = !state.texture || state.capacity !== capacity
+    || state.width !== allocW || state.height !== allocH;
+  let needUpload = needNewTexture || state.uploadedTexture !== state.texture
+    || !state.uploadedPoints || state.uploadedPoints.length !== pointCount * 2;
+  if (!needUpload) {
+    for (let i = 0; i < pointCount; i += 1) {
+      if (state.uploadedPoints[i * 2] !== Math.fround(points[i][0])
+        || state.uploadedPoints[i * 2 + 1] !== Math.fround(points[i][1])) {
+        needUpload = true;
+        break;
+      }
+    }
+  }
+  if (!needNewTexture && !needUpload) {
+    return { texture: state.texture, width: state.width, height: state.height, pointCount, uploaded: false };
+  }
+  const textureTarget = enumOf(gl, 'TEXTURE_2D');
+  const borrowed = borrowMaskTextureUnit(gl);
+  let deletedTexture = null;
+  let unpackSaved = [];
+  try {
+    unpackSaved = pinMaskUnpackState(gl);
+    if (needNewTexture) {
+      const previous = state.texture;
+      if (previous && typeof gl.deleteTexture === 'function') {
+        gl.deleteTexture(previous);
+        deletedTexture = previous;
+      }
+      // Drop the old handle/upload signature before allocating the
+      // replacement so a throwing createTexture/texStorage2D leaves a
+      // retryable state (never a stale handle or signature).
+      state.texture = null;
+      state.capacity = 0;
+      state.width = 0;
+      state.height = 0;
+      state.uploadedTexture = null;
+      state.uploadedPoints = null;
+      state.staging = null;
+      const created = gl.createTexture();
+      state.texture = created;
+      gl.bindTexture(textureTarget, created);
+      if (typeof gl.texStorage2D === 'function') {
+        gl.texStorage2D(textureTarget, 1, enumOf(gl, 'RGBA32F'), allocW, allocH);
+      }
+      callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_MIN_FILTER'), enumOf(gl, 'NEAREST'));
+      callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_MAG_FILTER'), enumOf(gl, 'NEAREST'));
+      callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_S'), enumOf(gl, 'CLAMP_TO_EDGE'));
+      callIf(gl, 'texParameteri', textureTarget, enumOf(gl, 'TEXTURE_WRAP_T'), enumOf(gl, 'CLAMP_TO_EDGE'));
+      state.capacity = capacity;
+      state.width = allocW;
+      state.height = allocH;
+    } else if (borrowed.prevBinding !== state.texture) {
+      gl.bindTexture(textureTarget, state.texture);
+    }
+    if (needUpload) {
+      const floatCount = state.width * state.height * 4;
+      if (!state.staging || state.staging.length !== floatCount) {
+        state.staging = new Float32Array(floatCount);
+      } else {
+        state.staging.fill(0);
+      }
+      const staging = state.staging;
+      for (let i = 0; i < pointCount; i += 1) {
+        staging[i * 4] = points[i][0];
+        staging[i * 4 + 1] = points[i][1];
+      }
+      // Tightly packed rows; texel i = [x, y, 0, 0] at linear index i (row
+      // ivec2(i % width, i / width)), matching maskPointAt() in the shader.
+      if (typeof gl.texSubImage2D === 'function') {
+        gl.texSubImage2D(textureTarget, 0, 0, 0, state.width, state.height, enumOf(gl, 'RGBA'), enumOf(gl, 'FLOAT'), staging);
+      } else if (typeof gl.texImage2D === 'function') {
+        gl.texImage2D(textureTarget, 0, enumOf(gl, 'RGBA32F'), state.width, state.height, 0, enumOf(gl, 'RGBA'), enumOf(gl, 'FLOAT'), staging);
+      }
+      const uploaded = new Float32Array(pointCount * 2);
+      for (let i = 0; i < pointCount; i += 1) {
+        uploaded[i * 2] = points[i][0];
+        uploaded[i * 2 + 1] = points[i][1];
+      }
+      state.uploadedPoints = uploaded;
+      state.uploadedTexture = state.texture;
+    }
+    return { texture: state.texture, width: state.width, height: state.height, pointCount, uploaded: true };
+  } finally {
+    releaseMaskTextureUnit(gl, borrowed, deletedTexture);
+    restoreMaskUnpackState(gl, unpackSaved);
+  }
+}
+
 function compileShader(gl, type, source) {
   const shader = gl.createShader(type);
   gl.shaderSource(shader, source);
@@ -1641,7 +1877,10 @@ function createProgram(gl, fragmentSource, vertexSource = FULLSCREEN_VERTEX) {
 // callers that draw the copy program without uploading u_premultiply (the
 // filter-exec element-filter path, whose working texture is already
 // premultiplied) draw the verbatim straight branch they expect, and the
-// composite program starts in its consume-as-is state. These are
+// composite program starts in its consume-as-is state (M1476: the composite
+// polygon sampler `u_maskPointsTex` is also seeded to its dedicated
+// MASK_POINT_TEXTURE_UNIT so it can never alias the unit-0 background
+// texture). These are
 // best-effort here (uniformLoc + uniform1i only); runBackdropPass re-uploads
 // fail-closed whatever branch it needs before drawing, so a wrapper that
 // drops these creation-time uploads is caught there whenever a proof
@@ -1663,6 +1902,9 @@ function seedPremultiplyDefaults(gl, programs) {
   };
   seed('copy', 'u_premultiply', 1);
   seed('composite', 'u_premultiplyBg', 1);
+  // M1476: the polygon mask sampler always targets the dedicated mask-point
+  // texture unit (never unit 0, which holds the composite background texture).
+  seed('composite', 'u_maskPointsTex', MASK_POINT_TEXTURE_UNIT);
 }
 
 export function createCompositePrograms(gl) {
@@ -1799,12 +2041,6 @@ function setUniform1iRequired(gl, programs, key, name, v) {
       throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back ${String(flatValue)})`);
     }
   }
-}
-
-function setUniform2fv(gl, programs, key, name, v) {
-  if (!programs || typeof gl.uniform2fv !== 'function') return;
-  const loc = uniformLoc(gl, programs, key, name);
-  if (loc !== null && loc !== undefined) gl.uniform2fv(loc, v);
 }
 
 function setUniform1fv(gl, programs, key, name, v) {
@@ -2420,9 +2656,13 @@ export function runBackdropPass(options = {}) {
     }
     result.bgPremultipliedByComposite = !chainPremultiplied;
     result.premultipliedAlpha = true;
-    // M769 clip-mask uniforms (rounded-rect default: type 0 + zeroed data keeps
-    // the pre-existing composite behavior byte-identical). Polygon points are
-    // uploaded as a flat Float32Array of [x0, y0, x1, y1, ...] page coords.
+    // M769/M1476 clip-mask uniforms (rounded-rect default: type 0 + zeroed data
+    // keeps the pre-existing composite behavior byte-identical). Polygon
+    // points live in the RGBA32F mask-point data texture (1 texel per vertex,
+    // [x, y, 0, 0]) sampled with texelFetch; the old 64-vec2 uniform array
+    // (and its 64-point cap) is gone. Non-polygon masks keep maskPointCount 0
+    // so the polygon branch never runs.
+    let maskUpload = null;
     {
       const mask = plan.mask || null;
       const maskType = plan.maskType === 'polygon' ? 1
@@ -2434,15 +2674,12 @@ export function runBackdropPass(options = {}) {
       let maskVerticalRadii = [0, 0, 0, 0];
       let maskFillRule = 0;
       let maskPointCount = 0;
+      let maskTexWidth = 1;
       if (maskType === 1 && mask) {
         maskFillRule = mask.fillRule === 'evenodd' ? 1 : 0;
         maskPointCount = mask.points.length;
-        const flat = new Float32Array(maskPointCount * 2);
-        for (let i = 0; i < maskPointCount; i += 1) {
-          flat[i * 2] = mask.points[i][0];
-          flat[i * 2 + 1] = mask.points[i][1];
-        }
-        setUniform2fv(gl, programs, 'composite', 'u_maskPoints', flat);
+        maskUpload = ensureMaskPointsTexture(gl, mask.points);
+        if (maskUpload) maskTexWidth = maskUpload.width;
       } else if (maskType === 2 && mask) {
         maskData = mask.rect.slice();
         maskRadii = mask.round ? mask.round.radii.slice() : [0, 0, 0, 0];
@@ -2464,10 +2701,29 @@ export function runBackdropPass(options = {}) {
       setUniform4f(gl, programs, 'composite', 'u_maskVerticalRadii', maskVerticalRadii);
       setUniform1i(gl, programs, 'composite', 'u_maskFillRule', maskFillRule);
       setUniform1i(gl, programs, 'composite', 'u_maskPointCount', maskPointCount);
+      setUniform1i(gl, programs, 'composite', 'u_maskPointsTex', MASK_POINT_TEXTURE_UNIT);
+      setUniform1i(gl, programs, 'composite', 'u_maskTexWidth', maskTexWidth);
       result.mask = mask;
       result.maskType = plan.maskType;
     }
-    drawQuad(gl, state);
+    // Bind the mask-point texture (or null for non-polygon masks, so the
+    // always-active u_maskPointsTex sampler can never alias a host texture /
+    // draw-target attachment) on the dedicated unit for the draw, then restore
+    // the prior binding and active unit exactly.
+    {
+      const maskUnit = texture0 + MASK_POINT_TEXTURE_UNIT;
+      callIf(gl, 'activeTexture', maskUnit);
+      const prevMaskRaw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+      const prevMaskBinding = prevMaskRaw === undefined ? null : prevMaskRaw;
+      callIf(gl, 'bindTexture', textureTarget, maskUpload ? maskUpload.texture : null);
+      try {
+        drawQuad(gl, state);
+      } finally {
+        callIf(gl, 'activeTexture', maskUnit);
+        callIf(gl, 'bindTexture', textureTarget, prevMaskBinding);
+        callIf(gl, 'activeTexture', texture0);
+      }
+    }
     result.passCount += 1;
     result.passes.push({
       kind: 'composite',

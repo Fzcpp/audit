@@ -46,6 +46,20 @@
  * `backgroundGeometry`, so repeat flags survive onto plan mirror records
  * for paintable, conic, and synthesized conic-only layers alike.
  *
+ * M1456 (geometry convergence wave): the `<bg-position>` / `<bg-size>`
+ * grammar and conic `at <position>` center parsing delegate to the
+ * canonical parsers in `air-style/values.mjs` (`parseBackgroundPosition`,
+ * `parseBackgroundSize`, `parseBackgroundImageLayers`, `parseGradient`,
+ * `parseLength`, `resolveVars`). The entry parsers (`parseBackgroundSizeEntry`,
+ * `parseBackgroundPositionEntry`, `parsePositionToken`) and the conic center
+ * converter only translate the canonical return shapes into the symbolic
+ * `{ size, position }` record shapes this module has always exported; no
+ * independent keyword/offset/calc grammar lives here. `parseBackgroundRepeatEntry`
+ * and `parseBackgroundBoxList` remain thin helpers because values.mjs has no
+ * exported repeat/visual-box list parser. The CSS Backgrounds 3 §2.9
+ * non-negative bound for `<bg-size>` lengths is enforced in the bridge
+ * because canonical `parseBackgroundSize` currently accepts negative lengths.
+ *
  * All helpers are fail-safe and never throw: unresolvable declarations
  * degrade to the documented defaults (auto size, 0% 0% position, repeat)
  * or to legacy full-box tiling, mirroring the hostile-input discipline of
@@ -53,14 +67,21 @@
  * no host globals.
  */
 
-import { parseBackgroundImageLayers, parseLength, resolveLength, splitTopLevel, splitValueTokens } from '../air-style/values.mjs';
+import {
+  parseBackgroundImageLayers,
+  parseBackgroundPosition,
+  parseBackgroundSize,
+  parseLength,
+  resolveLength,
+  resolveVars,
+  splitTopLevel,
+  splitValueTokens,
+} from '../air-style/values.mjs';
 
 export const MAX_BACKGROUND_TILES = 1024;
 
-const BG_SIZE_KEYWORDS = new Set(['cover', 'contain']);
 const BG_REPEAT_KEYWORDS = new Set(['repeat', 'no-repeat', 'space', 'round']);
 const BG_BOX_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box']);
-const POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center']);
 
 function safeGet(obj, key) {
   try {
@@ -107,163 +128,139 @@ function splitList(raw) {
 // Longhand list parsing (symbolic; percentages stay symbolic)
 // ---------------------------------------------------------------------------
 
-// One background-size entry -> { kind:'auto' } | { kind:'cover'|'contain' }
-// | { kind:'length', width: lengthObj|null, height: lengthObj|null } where
-// null axis means `auto`. A single length sets width, height auto; a single
-// `auto` is auto/auto. Negative literal lengths invalidate the entry
-// (CSS makes the declaration invalid); the entry degrades to auto.
-export function parseBackgroundSizeEntry(text) {
-  const tokens = splitValueTokens(text);
-  if (tokens.length === 1) {
-    const low = tokens[0].toLowerCase();
-    if (low === 'auto') return { kind: 'length', width: null, height: null };
-    if (BG_SIZE_KEYWORDS.has(low)) return { kind: low };
-    const len = lengthFromToken(tokens[0]);
-    if (len && len.value >= 0) return { kind: 'length', width: len, height: null };
-    return { kind: 'length', width: null, height: null };
-  }
-  if (tokens.length === 2) {
-    const axis = (token) => {
-      if (token.toLowerCase() === 'auto') return null;
-      const len = lengthFromToken(token);
-      return len && len.value >= 0 ? len : undefined;
-    };
-    const width = axis(tokens[0]);
-    const height = axis(tokens[1]);
-    if (width === undefined || height === undefined) return { kind: 'length', width: null, height: null };
-    return { kind: 'length', width, height };
-  }
+function fallbackSizeEntry() {
   return { kind: 'length', width: null, height: null };
 }
 
-// One position token -> { type:'keyword', keyword } | { type:'length', length }
-export function parsePositionToken(token) {
-  const low = token.toLowerCase();
-  if (POSITION_KEYWORDS.has(low)) return { type: 'keyword', keyword: low, offset: null };
-  const len = lengthFromToken(token);
-  if (len) return { type: 'length', length: len };
-  return null;
+function fallbackPositionEntry() {
+  return { x: { type: 'length', length: { value: 0, unit: '%' } }, y: { type: 'length', length: { value: 0, unit: '%' } } };
 }
 
 function keywordToken(keyword) {
   return { type: 'keyword', keyword, offset: null };
 }
 
-// One background-position entry -> { x: axisToken, y: axisToken } where an
-// axisToken is a keyword token (optionally carrying a 3/4-value length
-// offset) or a bare length token. Invalid entries degrade to 0% 0%.
-export function parseBackgroundPositionEntry(text) {
-  const fallback = { x: { type: 'length', length: { value: 0, unit: '%' } }, y: { type: 'length', length: { value: 0, unit: '%' } } };
-  const tokens = splitValueTokens(text);
-  if (tokens.length === 1) {
-    const token = parsePositionToken(tokens[0]);
-    if (!token) return fallback;
-    if (token.type === 'length') return { x: token, y: keywordToken('center') };
-    if (token.keyword === 'left' || token.keyword === 'right') return { x: token, y: keywordToken('center') };
-    if (token.keyword === 'top' || token.keyword === 'bottom') {
-      return { x: keywordToken('center'), y: token };
-    }
-    return { x: keywordToken('center'), y: keywordToken('center') };
-  }
-  if (tokens.length === 2) {
-    // A keyword followed by a bare length is the 3-value edge+offset form
-    // (`left 10px` == `left 10px center`, `top 10px` == `center top 10px`):
-    // the offset belongs to the keyword's axis and the other axis centers.
-    // Two bare lengths are plain (x, y); two keywords may appear in either
-    // axis order ('bottom right' == 'right bottom'). `center`+length has no
-    // valid reading (a center offset would need the 3/4-value form), and a
-    // length-first pair whose second token is a keyword (`10px top`,
-    // `10% center`) is an invalid keyword/length mix per CSS Backgrounds 3
-    // §2.6 (50% left / 10px top is invalid) — both degrade to 0% 0%.
-    const first = parsePositionToken(tokens[0]);
-    const second = parsePositionToken(tokens[1]);
-    if (!first || !second) return fallback;
-    if (first.type === 'length' && second.type === 'keyword') return fallback;
-    if (first.type === 'keyword' && second.type === 'length') {
-      if (first.keyword === 'center') return fallback;
-      const axisToken = { type: 'keyword', keyword: first.keyword, offset: second.length };
-      return first.keyword === 'left' || first.keyword === 'right'
-        ? { x: axisToken, y: keywordToken('center') }
-        : { x: keywordToken('center'), y: axisToken };
-    }
-    if (first.type === 'keyword' && second.type === 'keyword') {
-      // Two edge keywords on one axis (`left right`, `top bottom`) and any
-      // `center` beside an edge of the same axis are invalid (CSS
-      // Backgrounds 3 §2.6); `center center` is the one valid pair.
-      const firstIsVertical = first.keyword === 'top' || first.keyword === 'bottom';
-      const secondIsHorizontal = second.keyword === 'left' || second.keyword === 'right';
-      if (firstIsVertical && secondIsHorizontal) return { x: second, y: first };
-      const firstIsHorizontal = first.keyword === 'left' || first.keyword === 'right';
-      const secondIsVertical = second.keyword === 'top' || second.keyword === 'bottom';
-      if (firstIsHorizontal && secondIsVertical) return { x: first, y: second };
-      if (first.keyword === 'center' && second.keyword === 'center') return { x: first, y: second };
-      if (first.keyword === 'center' && secondIsVertical) return { x: first, y: second };
-      if (firstIsHorizontal && second.keyword === 'center') return { x: first, y: second };
-      if (firstIsVertical && second.keyword === 'center') return { x: second, y: first };
-      if (secondIsHorizontal && first.keyword === 'center') return { x: second, y: first };
-      return fallback;
-    }
-    return { x: first, y: second };
-  }
-  if (tokens.length === 3 || tokens.length === 4) {
-    // Edge+offset forms: 'right 10px bottom 20px' (4) or one axis carrying
-    // the offset ('right 10px bottom', 'left top 10px' is invalid CSS and
-    // degrades). Walk keyword/length pairs. M935: a `center` component
-    // ('center right 10px') fills the axis the edge keyword does not occupy
-    // and never takes an offset (CSS Backgrounds 3 <bg-position>).
-    const axes = { x: null, y: null };
-    let centers = 0;
-    let i = 0;
-    while (i < tokens.length) {
-      const token = parsePositionToken(tokens[i]);
-      if (!token || token.type !== 'keyword') return fallback;
-      // A bare length here (e.g. a trailing token after the edge+offset
-      // pairs, or the `10px` in `left top 10px`) has no valid reading:
-      // every length in a 3/4-value form must follow its edge keyword.
-      // parsePositionToken classifies it as `length`, so the check above
-      // rejects it; the offset lookahead below is the only length read.
-      if (token.keyword === 'center') {
-        // `center` never takes an offset here and may appear once; two
-        // centers (`center center right`, 3 tokens) or a center beside an
-        // already-claimed axis are invalid per CSS Backgrounds 3 §2.6
-        // (`[center | [left|right] offset?] && [center | [top|bottom] offset?]`).
-        centers += 1;
-        if (centers > 1) return fallback;
-        if (axes.x !== null && axes.y !== null) return fallback;
-        i += 1;
-        continue;
-      }
-      let offset = null;
-      if (i + 1 < tokens.length) {
-        const next = parsePositionToken(tokens[i + 1]);
-        // A `center` immediately after an edge keyword is that keyword's
-        // paired axis token, not an offset (`right center 10px`): leave it
-        // so the next iteration counts it as the other axis's center.
-        if (next && next.type === 'length') {
-          offset = next.length;
-          i += 1;
-        }
-      }
-      const axis = token.keyword === 'left' || token.keyword === 'right' ? 'x' : 'y';
-      if (axes[axis] !== null) return fallback;
-      axes[axis] = { type: 'keyword', keyword: token.keyword, offset };
-      i += 1;
-    }
-    if (centers > 0) {
-      if (centers !== 1) return fallback;
-      if (axes.x !== null && axes.y !== null) return fallback;
-      if (axes.x === null && axes.y === null) return fallback;
-    }
-    if (axes.x === null && axes.y === null) return fallback;
-    return {
-      x: axes.x || keywordToken('center'),
-      y: axes.y || keywordToken('center'),
-    };
-  }
-  return fallback;
+// True for a single declaration entry (no top-level comma list); the
+// canonical list parsers accept comma lists, but these entry-level exports
+// contractually parse one layer only.
+function isSingleEntryText(text) {
+  return typeof text === 'string' && splitTopLevel(text.trim(), ',').length === 1;
 }
 
-// One background-repeat entry -> { x, y } axis keywords.
+// One canonical position token -> axisToken shape. Canonical text only
+// carries keywords or valid `<length-percentage>` tokens.
+function axisTokenFromCanonical(token) {
+  const len = parseLength(token);
+  if (len && len.unit !== 'auto' && len.unit !== 'none') return { type: 'length', length: len };
+  return { type: 'keyword', keyword: token.trim().toLowerCase(), offset: null };
+}
+
+// Bridge canonical `parseBackgroundPosition` text (one layer, x before y)
+// into this module's `{ x, y }` axis-token record. Two-token canonical text
+// keeps CSS Backgrounds 3 §2.6 two-value semantics (`left 10px` is
+// x=left, y=10px; keyword/length pairs cannot be reordered); 3/4-value
+// text is an ordered list of edge-keyword [+ offset] axis pairs followed by
+// the remaining axis (`center` never takes an offset).
+function entryFromCanonicalPosition(canonical) {
+  const tokens = splitValueTokens(canonical);
+  if (tokens.length === 2) {
+    return { x: axisTokenFromCanonical(tokens[0]), y: axisTokenFromCanonical(tokens[1]) };
+  }
+  if (tokens.length !== 3 && tokens.length !== 4) return null;
+  const items = [];
+  let i = 0;
+  while (i < tokens.length && items.length < 2) {
+    const token = axisTokenFromCanonical(tokens[i]);
+    if (token.type === 'keyword' && token.keyword !== 'center' && i + 1 < tokens.length) {
+      const next = parseLength(tokens[i + 1]);
+      if (next && next.unit !== 'auto' && next.unit !== 'none') {
+        items.push({ type: 'keyword', keyword: token.keyword, offset: next });
+        i += 2;
+        continue;
+      }
+    }
+    items.push(token);
+    i += 1;
+  }
+  if (i !== tokens.length || items.length !== 2) return null;
+  return { x: items[0], y: items[1] };
+}
+
+// One background-size entry -> { kind:'cover'|'contain' }
+// | { kind:'length', width: lengthObj|null, height: lengthObj|null } where
+// null axis means `auto`. Delegates the grammar to canonical
+// `parseBackgroundSize` (single-entry slice); invalid entries degrade to
+// auto/auto. A single length sets width, height auto. Negative literal
+// lengths invalidate the entry per CSS Backgrounds 3 §2.9 — the bridge
+// enforces the non-negative bound itself because canonical
+// `parseBackgroundSize` currently accepts them.
+export function parseBackgroundSizeEntry(text) {
+  if (!isSingleEntryText(text)) return fallbackSizeEntry();
+  const canonical = parseBackgroundSize(text);
+  if (canonical === null) return fallbackSizeEntry();
+  const tokens = splitValueTokens(canonical);
+  const axis = (token, allowKeyword) => {
+    const low = token.toLowerCase();
+    if (low === 'auto') return null;
+    if (allowKeyword && (low === 'cover' || low === 'contain')) return low;
+    const len = parseLength(token);
+    if (!len || len.unit === 'auto' || len.unit === 'none' || len.value < 0) return undefined;
+    return len;
+  };
+  if (tokens.length === 1) {
+    const single = axis(tokens[0], true);
+    if (single === 'cover' || single === 'contain') return { kind: single };
+    if (single === null || single === undefined) return fallbackSizeEntry();
+    return { kind: 'length', width: single, height: null };
+  }
+  if (tokens.length === 2) {
+    const width = axis(tokens[0], false);
+    const height = axis(tokens[1], false);
+    if (width === undefined || height === undefined) return fallbackSizeEntry();
+    return { kind: 'length', width, height };
+  }
+  return fallbackSizeEntry();
+}
+
+// One position token -> { type:'keyword', keyword, offset:null }
+// | { type:'length', length } | null. Classification is driven by canonical
+// `parseBackgroundPosition` (a single token canonicalizes to two tokens:
+// `left` -> `left center`, `50%` -> `50% center`), so auto/none and
+// malformed math tokens are rejected exactly like the canonical grammar.
+export function parsePositionToken(token) {
+  if (typeof token !== 'string') return null;
+  const trimmed = token.trim();
+  if (!trimmed) return null;
+  const canonical = parseBackgroundPosition(trimmed);
+  if (canonical === null) return null;
+  const tokens = splitValueTokens(canonical);
+  if (tokens.length !== 2) return null;
+  const len = parseLength(trimmed);
+  if (len && len.unit !== 'auto' && len.unit !== 'none') {
+    return { type: 'length', length: len };
+  }
+  const low = trimmed.toLowerCase();
+  if (tokens[0].toLowerCase() === low || tokens[1].toLowerCase() === low) {
+    return { type: 'keyword', keyword: low, offset: null };
+  }
+  return null;
+}
+
+// One background-position entry -> { x: axisToken, y: axisToken } where an
+// axisToken is a keyword token (optionally carrying a 3/4-value length
+// offset) or a bare length token. Delegates to canonical
+// `parseBackgroundPosition` (single-entry slice); invalid entries degrade
+// to 0% 0%.
+export function parseBackgroundPositionEntry(text) {
+  if (!isSingleEntryText(text)) return fallbackPositionEntry();
+  const canonical = parseBackgroundPosition(text);
+  if (canonical === null) return fallbackPositionEntry();
+  return entryFromCanonicalPosition(canonical) || fallbackPositionEntry();
+}
+
+// One background-repeat entry -> { x, y } axis keywords. Retained as a thin
+// helper because `air-style/values.mjs` exports no standalone repeat parser
+// (its repeat handling is private to the `background` shorthand expander).
 export function parseBackgroundRepeatEntry(text) {
   const tokens = splitValueTokens(text).map((token) => token.toLowerCase());
   if (tokens.length === 1) {
@@ -279,6 +276,9 @@ export function parseBackgroundRepeatEntry(text) {
   return { x: 'repeat', y: 'repeat' };
 }
 
+// Retained as a thin helper: `air-style/values.mjs` has no exported
+// `<visual-box>` list parser (box keywords are validated inside the private
+// `background` shorthand expander).
 function parseBackgroundBoxList(raw, allowed) {
   const parts = splitList(raw);
   if (!parts) return null;
@@ -907,15 +907,11 @@ export function resolveLayerTileRects(box, geom, geometry, natural, ctx = {}) {
 // Conic procedural params
 // ---------------------------------------------------------------------------
 
-function parseConicCenterToken(token) {
-  const parsed = parsePositionToken(token);
-  if (!parsed) return null;
-  if (parsed.type === 'length') return { type: 'length', length: parsed.length };
-  if (parsed.keyword === 'center') return { type: 'keyword', keyword: 'center' };
-  return { type: 'keyword', keyword: parsed.keyword };
-}
-
-// Center tokens from a conic `at ...` descriptor. Defaults to center.
+// Center tokens from a conic `at ...` descriptor. The `<position>` text is
+// parsed by canonical `parseBackgroundPosition` (which also accepts the
+// 3/4-value edge-offset forms) and bridged to the M854 center token shape:
+// `{ type:'length', length }` or `{ type:'keyword', keyword[, offset] }`.
+// Missing/invalid descriptors default to center.
 function parseConicCenter(descriptor) {
   const fallback = {
     x: { type: 'keyword', keyword: 'center' },
@@ -924,36 +920,37 @@ function parseConicCenter(descriptor) {
   if (typeof descriptor !== 'string') return fallback;
   const match = /^at\s+([\s\S]+)$/i.exec(descriptor.trim());
   if (!match) return fallback;
-  const tokens = splitValueTokens(match[1].trim());
-  if (tokens.length === 0 || tokens.length > 2) return fallback;
-  const parsed = tokens.map(parseConicCenterToken);
-  if (parsed.some((token) => token === null)) return fallback;
-  if (parsed.length === 1) {
-    const token = parsed[0];
-    if (token.type === 'keyword' && (token.keyword === 'top' || token.keyword === 'bottom')) {
-      return { x: fallback.x, y: token };
-    }
-    return { x: token, y: fallback.y };
-  }
-  const [first, second] = parsed;
-  const firstIsVertical = first.type === 'keyword' && (first.keyword === 'top' || first.keyword === 'bottom');
-  const secondIsHorizontal = second.type === 'keyword' && (second.keyword === 'left' || second.keyword === 'right');
-  if (firstIsVertical && secondIsHorizontal) return { x: second, y: first };
-  return { x: first, y: second };
+  const canonical = parseBackgroundPosition(match[1].trim());
+  if (canonical === null) return fallback;
+  const entry = entryFromCanonicalPosition(canonical);
+  if (!entry) return fallback;
+  const toCenterToken = (axis) => {
+    if (!axis || typeof axis !== 'object') return null;
+    if (axis.type === 'length') return { type: 'length', length: axis.length };
+    if (axis.type !== 'keyword' || typeof axis.keyword !== 'string') return null;
+    return axis.offset
+      ? { type: 'keyword', keyword: axis.keyword, offset: axis.offset }
+      : { type: 'keyword', keyword: axis.keyword };
+  };
+  const x = toCenterToken(entry.x);
+  const y = toCenterToken(entry.y);
+  if (!x || !y) return fallback;
+  return { x, y };
 }
 
-// M899: resolve a raw `var(--name[, fallback])` stop-position token (string
-// form, as produced when a gradient record reaches this module without the
-// resolver's var() substitution) against `vars` (a Map or plain object).
-// Returns the substituted token text, or null when it is not a bare var(),
-// the variable is unset without a fallback, or substitution would recurse.
-// Nested var() fallbacks resolve recursively (depth-capped). Plain values
-// pass through unchanged. Never throws.
-function substituteVarToken(token, vars) {
-  if (typeof token !== 'string') return null;
-  const text = token.trim();
-  if (!/^var\(/i.test(text)) return text;
-  const lookup = (name) => {
+// Normalize a vars carrier (Map, plain object, or lookup function) into the
+// `lookup(name)` callback canonical `resolveVars` expects. Never throws.
+function varsLookup(vars) {
+  if (typeof vars === 'function') {
+    return (name) => {
+      try {
+        return vars(name);
+      } catch {
+        return undefined;
+      }
+    };
+  }
+  return (name) => {
     try {
       if (vars instanceof Map) return vars.has(name) ? vars.get(name) : undefined;
       if (vars && typeof vars === 'object') return vars[name];
@@ -962,21 +959,20 @@ function substituteVarToken(token, vars) {
     }
     return undefined;
   };
-  const parseVar = (value, depth) => {
-    if (depth > 8 || typeof value !== 'string') return null;
-    const trimmed = value.trim();
-    const match = /^var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([\s\S]*?))?\s*\)$/i.exec(trimmed);
-    if (!match) return null;
-    const raw = lookup(match[1]);
-    if (raw === undefined || raw === null) {
-      if (match[2] === undefined) return null;
-      const fallback = match[2].trim();
-      return /^var\(/i.test(fallback) ? parseVar(fallback, depth + 1) : fallback;
-    }
-    const substituted = String(raw).trim();
-    return /^var\(/i.test(substituted) ? parseVar(substituted, depth + 1) : substituted;
-  };
-  return parseVar(text, 0);
+}
+
+// M899: resolve a raw `var(--name[, fallback])` stop-position token (string
+// form, as produced when a gradient record reaches this module without the
+// resolver's var() substitution) through canonical `resolveVars`. Returns
+// the substituted token text, or null when it is not a bare var(), the
+// variable is unset without a fallback, or substitution would recurse.
+// Plain values pass through unchanged. Never throws.
+function substituteVarToken(token, lookup) {
+  if (typeof token !== 'string') return null;
+  const text = token.trim();
+  if (!/^var\(/i.test(text)) return text;
+  const resolved = resolveVars(text, lookup);
+  return typeof resolved === 'string' ? resolved.trim() : null;
 }
 
 // M899: concrete numeric stop offset (fraction of the conic sweep) from one
@@ -986,7 +982,7 @@ function substituteVarToken(token, vars) {
 // turn -> degrees/360); or a length stop whose unit is '%'/'deg' etc.
 // Returns null when nothing concrete can be derived (the CSS fixup then
 // treats the stop as omitted, exactly like an unpositioned stop).
-function conicStopOffset(stop, vars) {
+function conicStopOffset(stop, lookup) {
   const numeric = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : null);
   const fromLengthObject = (len) => {
     if (!len || typeof len !== 'object') return null;
@@ -1002,7 +998,7 @@ function conicStopOffset(stop, vars) {
   };
   const fromToken = (token) => {
     if (typeof token !== 'string') return null;
-    const substituted = substituteVarToken(token, vars);
+    const substituted = substituteVarToken(token, lookup);
     if (substituted === null || substituted === '') return null;
     const text = substituted.trim().toLowerCase();
     if (text.endsWith('%')) {
@@ -1126,12 +1122,13 @@ function fixupConicStops(stops) {
 export function conicProceduralParams(gradient, vars) {
   try {
     if (!gradient || typeof gradient !== 'object') return null;
+    const lookup = varsLookup(vars);
     let angleRaw = finiteNumber(safeGet(gradient, 'angle').value);
     if (angleRaw === null) angleRaw = finiteNumber(safeGet(gradient, 'fromAngleDeg').value);
     if (angleRaw === null) {
       const fromRaw = safeGet(gradient, 'from').value;
       if (typeof fromRaw === 'string') {
-        const substituted = substituteVarToken(fromRaw, vars);
+        const substituted = substituteVarToken(fromRaw, lookup);
         const match = substituted === null ? null : /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(substituted.trim());
         if (match) {
           const value = Number(match[1]);
@@ -1156,7 +1153,7 @@ export function conicProceduralParams(gradient, vars) {
     const stops = [];
     for (const stop of rawStops) {
       if (!stop || typeof stop !== 'object') continue;
-      const offset = conicStopOffset(stop, vars);
+      const offset = conicStopOffset(stop, lookup);
       const lengthRes = safeGet(stop, 'length');
       let length = null;
       if (lengthRes.ok && lengthRes.value && typeof lengthRes.value === 'object') {
@@ -1238,51 +1235,21 @@ export function conicParamsFromBackgroundImage(backgroundImageText, vars, opts =
   const out = new Map();
   try {
     if (typeof backgroundImageText !== 'string' || !backgroundImageText.trim()) return out;
-    const lookup = typeof vars === 'function'
-      ? vars
-      : (name) => {
-        try {
-          if (vars instanceof Map) return vars.has(name) ? vars.get(name) : undefined;
-          if (vars && typeof vars === 'object') return vars[name];
-        } catch {
-          return undefined;
-        }
-        return undefined;
-      };
-    // parseGradient rejects raw var() tokens, so substitute var() first —
-    // including inside stop lists (`color var(--charge, 0%)`). Unresolvable
-    // tokens (no value, no fallback) are left in place, which makes the
-    // re-parse fail closed to an empty map (CSS likewise invalidates the
-    // declaration at computed-value time); conicProceduralParams then
-    // re-resolves any survivor token against the same lookup.
+    const lookup = varsLookup(vars);
+    // parseGradient rejects raw var() tokens, so resolve var() first via
+    // canonical `resolveVars` — including inside stop lists
+    // (`color var(--charge, 0%)`). Unresolvable tokens (no value, no
+    // fallback) fail closed to null and the re-parse yields an empty map
+    // (CSS likewise invalidates the declaration at computed-value time).
     let text = backgroundImageText;
     // Strip a leading `background-image:` declaration wrapper if present.
     const declMatch = /background-image\s*:\s*([\s\S]+)$/i.exec(text.trim());
     if (declMatch) text = declMatch[1].trim().replace(/;\s*$/, '');
-    const substituteVars = (input) => {
-      let current = input;
-      for (let pass = 0; pass < 8; pass += 1) {
-        let changed = false;
-        const next = current.replace(/var\(\s*(--[A-Za-z0-9_-]+)\s*(?:,\s*([^()]*(?:\([^()]*\))?[^()]*))?\)/gi, (whole, name, fallback) => {
-          const raw = lookup(name);
-          if (raw !== undefined && raw !== null) {
-            changed = true;
-            return String(raw);
-          }
-          if (fallback !== undefined && fallback !== null && fallback.trim() !== '') {
-            changed = true;
-            return fallback.trim();
-          }
-          return whole;
-        });
-        current = next;
-        if (!changed) break;
-      }
-      return current;
-    };
+    const resolvedText = resolveVars(text, lookup);
+    if (typeof resolvedText !== 'string') return out;
     let layers = null;
     try {
-      layers = parseBackgroundImageLayers(substituteVars(text), opts);
+      layers = parseBackgroundImageLayers(resolvedText, opts);
     } catch {
       layers = null;
     }
@@ -1308,12 +1275,34 @@ function mirrorKey(nodeId, pseudo) {
   return `${nodeId}|${pseudo || ''}`;
 }
 
+// M1456: px length of a conic center axis component against one
+// gradient-box axis. Delegates to canonical `resolveLength` with the axis
+// as percentage base (the gradient box has no image-size span; the conic
+// plan item carries no font context, so em/rem use 16px defaults).
+function conicCenterLengthPx(length, axisSize) {
+  if (!length || typeof length !== 'object') return null;
+  const unit = safeGet(length, 'unit').value;
+  if (unit === '') {
+    return finiteNumber(safeGet(length, 'value').value);
+  }
+  const px = resolveLength(length, {
+    parentFontSize: 16,
+    rootFontSize: 16,
+    viewport: { width: 0, height: 0 },
+    percentBase: axisSize,
+  });
+  return typeof px === 'number' && Number.isFinite(px) ? px : null;
+}
+
 // M974: numeric CSS-px value of one M854 conic center axis token (the
-// `parseConicCenter` output shape) against one box axis. Percent lengths
-// resolve against that axis; px lengths are raw; keywords map to the
-// start/center/end fractions. Returns null when the token cannot resolve
-// (unknown keyword, unsupported unit, hostile shape) so the caller keeps
-// the M900 box-center default for that axis only. Never throws.
+// `parseConicCenter` output shape) against one box axis. Length tokens
+// resolve through canonical `resolveLength` (percentages against the axis);
+// keywords map to the start/center/end fractions and an edge keyword's
+// offset moves inward (`left 10px` = 10, `right 10px` = axisSize - 10;
+// percentages are relative to the gradient-box axis). Returns null when
+// the token cannot resolve (unknown keyword, unsupported unit, hostile
+// shape) so the caller keeps the M900 box-center default for that axis
+// only. Never throws.
 function conicCenterAxisPx(token, axisSize) {
   try {
     if (!token || typeof token !== 'object') return null;
@@ -1323,30 +1312,19 @@ function conicCenterAxisPx(token, axisSize) {
       const kwRes = safeGet(token, 'keyword');
       if (!kwRes.ok || typeof kwRes.value !== 'string') return null;
       const keyword = kwRes.value.trim().toLowerCase();
-      if (keyword === 'left' || keyword === 'top') return 0;
+      const offRes = safeGet(token, 'offset');
+      const offsetPx = offRes.ok ? conicCenterLengthPx(offRes.value, axisSize) : null;
+      if (keyword === 'left' || keyword === 'top') return offsetPx === null ? 0 : offsetPx;
       if (keyword === 'center') return axisSize * 0.5;
       if (keyword === 'right' || keyword === 'bottom') {
-        const offRes = safeGet(token, 'offset');
-        const off = offRes.ok ? offRes.value : null;
-        if (off && typeof off === 'object') {
-          const v = finiteNumber(safeGet(off, 'value').value);
-          const u = safeGet(off, 'unit').value;
-          if (v !== null && typeof u === 'string' && u.trim().toLowerCase() === 'px') return axisSize - v;
-        }
-        return axisSize;
+        return offsetPx === null ? axisSize : axisSize - offsetPx;
       }
       return null;
     }
     if (type === 'length') {
       const lenRes = safeGet(token, 'length');
       if (!lenRes.ok || !lenRes.value || typeof lenRes.value !== 'object') return null;
-      const v = finiteNumber(safeGet(lenRes.value, 'value').value);
-      const u = safeGet(lenRes.value, 'unit').value;
-      if (v === null || typeof u !== 'string') return null;
-      const unit = u.trim().toLowerCase();
-      if (unit === '%') return (v / 100) * axisSize;
-      if (unit === 'px' || unit === '') return v;
-      return null;
+      return conicCenterLengthPx(lenRes.value, axisSize);
     }
     return null;
   } catch {

@@ -59,9 +59,10 @@
  * descriptor reports `supported: false` (including any `url()` function or
  * any other unsupported function name) is skipped with reason
  * `'unsupported-filter'` BEFORE any FBO work and never composited with its
- * surviving steps. One deliberate exception: `drop-shadow` is reported
- * unsupported by `filters.mjs` (`parseCssFilter` cannot execute it) but IS
- * executed here from its structured/CSS geometry, so a state whose only
+ * surviving steps. Canonical CSS parsing (M1454) now reports `drop-shadow` as
+ * supported and maps it to a structured shadow record; legacy structured seats
+ * (e.g. render-plan `buildElementFilterState`) may still carry
+ * `unsupported: ['drop-shadow']` beside shadow geometry, so a state whose only
  * unsupported entries are `drop-shadow` still runs (and still records
  * `unsupportedFilter` / `unsupported` on the item result). A colour chain
  * longer than `FILTER_MAX_OPS` (8 steps) is likewise skipped with reason
@@ -1302,8 +1303,13 @@ function resolveItemFilter(item, label) {
   if (source !== null) {
     const sourceFunctions = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'functions') : { ok: true, value: undefined };
     const sourceSteps = typeof source === 'object' && source !== null && !Array.isArray(source) ? safeGetValue(source, 'steps') : { ok: true, value: undefined };
-    const state = (source && typeof source === 'object' && !Array.isArray(source)
-      && !Array.isArray(sourceFunctions.value) && !Array.isArray(sourceSteps.value))
+    // M1454: a string `filter` seat is parsed through canonical buildFilterState
+    // so its functions (blur/drop-shadow records), alpha, blurPx and
+    // unsupported classification are all available to the pass, not just the
+    // colour steps resolved later by normalizeGroupFilter.
+    const state = (typeof source === 'string'
+      || (source && typeof source === 'object' && !Array.isArray(source)
+        && !Array.isArray(sourceFunctions.value) && !Array.isArray(sourceSteps.value)))
       ? buildFilterState(source)
       : source;
     const stateFunctions = safeGetValue(state, 'functions');

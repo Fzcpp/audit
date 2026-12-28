@@ -107,13 +107,21 @@ test('M700 parseColor malformed modern forms throw (per-module contracts preserv
     'lab(50% 20)',
     'hwb(120,20%,30%)',
     'lab(50%,20,-30)',
-    'color(display-p3 1 0 0)',
     'color(srgb 1 0)',
   ];
   for (const css of bad) {
     assert.throws(() => parseColor(css), RangeError, `air-render rejects ${css}`);
     assert.throws(() => parseFieldMapperColor(css, { label: css }), RangeError, `field-mapper rejects ${css}`);
   }
+  // M1467: color(display-p3 ...) is valid CSS Color 4 — canonical
+  // air-style parses it (linear P3 -> XYZ -> sRGB, clamped), the
+  // air-render batch wrapper forwards it at parity, and the legacy
+  // field-mapper parser still throws (it has not been extended).
+  const canonicalP3 = parseAirStyleColor('color(display-p3 1 0 0)');
+  assert.ok(canonicalP3, 'air-style parses color(display-p3 1 0 0)');
+  closeArray([canonicalP3.r, canonicalP3.g, canonicalP3.b, canonicalP3.a], [1, 0, 0, 1], 1e-6, 'canonical color(display-p3 1 0 0)');
+  closeArray(parseColor('color(display-p3 1 0 0)'), [1, 0, 0, 1], 1e-6, 'batch color(display-p3 1 0 0)');
+  assert.throws(() => parseFieldMapperColor('color(display-p3 1 0 0)', { label: 'color(display-p3 1 0 0)' }), RangeError, 'field-mapper rejects color(display-p3 1 0 0)');
   // Non-color strings keep the historical TypeError in air-render.
   assert.throws(() => parseColor('not-a-color'), TypeError);
   assert.throws(() => parseColor(42), TypeError);

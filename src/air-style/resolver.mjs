@@ -353,6 +353,7 @@ import {
   buildTableStyle,
   isValidTableStyleValue,
 } from './table-style.mjs';
+import { emitStyleRecordV2ForNode } from './style-record-v2-emit.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
 
@@ -3168,6 +3169,94 @@ function collectPseudoDeclarations(resolver, node, pseudoElement, ctx, out) {
 
 const CALC_INSET_PROPS = new Set(['left', 'right', 'top', 'bottom']);
 
+// M1441: min/max-width and min/max-height math expressions keep their
+// percentage terms for layout instead of folding them against the viewport.
+// The decomposition is attached to the StyleRecord under `__airMathLengths`
+// (the channel air-layout reads via MATH_LENGTH_KEY) and folded against the
+// containing block in clampWidthConstraint / clampHeightConstraint and the
+// flex main-size paths. The plain PX slot still carries the viewport-folded
+// value for every other reader.
+const MATH_CONSTRAINT_KEYS = Object.freeze({
+  'min-width': 'minWidth',
+  'max-width': 'maxWidth',
+  'min-height': 'minHeight',
+  'max-height': 'maxHeight',
+});
+const MATH_LENGTHS_KEY = '__airMathLengths';
+
+function splitMathFunctionArgs(inner) {
+  const args = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      args.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  args.push(inner.slice(start).trim());
+  return args.filter((a) => a !== '');
+}
+
+function decomposeConstraintMath(expression, baseCtx) {
+  if (typeof expression !== 'string') return null;
+  const text = expression.trim();
+  const head = /^(min|max|clamp|calc)\s*\(/i.exec(text);
+  if (!head) return null;
+  const type = head[1].toLowerCase();
+  const evalAt = (expr, percentBase) => {
+    try {
+      const res = evaluateCalc(expr, { ...baseCtx, percentBase });
+      return res && res.unit === 'px' && Number.isFinite(res.value) ? res.value : null;
+    } catch (_mathEvalError) {
+      return null;
+    }
+  };
+  const affineBranch = (expr) => {
+    const b0 = evalAt(expr, 0);
+    const b100 = evalAt(expr, 100);
+    if (b0 === null || b100 === null) return null;
+    const b200 = evalAt(expr, 200);
+    const pct = b100 - b0;
+    if (b200 === null || Math.abs(b200 - (b0 + 2 * pct)) > 1e-6 * (1 + Math.abs(b0) + Math.abs(b100))) return null;
+    return { pct, px: b0 };
+  };
+  if (type === 'calc') {
+    const branch = affineBranch(text);
+    if (!branch) return null;
+    const out = { type: 'calc', expression: text, px: branch.px };
+    if (branch.pct !== 0) out.pct = branch.pct;
+    return out;
+  }
+  const open = text.indexOf('(');
+  let depth = 0;
+  let close = -1;
+  for (let i = open; i < text.length; i += 1) {
+    if (text[i] === '(') depth += 1;
+    else if (text[i] === ')') {
+      depth -= 1;
+      if (depth === 0) { close = i; break; }
+    }
+  }
+  if (close <= open) return null;
+  const args = splitMathFunctionArgs(text.slice(open + 1, close));
+  const expected = type === 'clamp' ? 3 : 2;
+  if (args.length !== expected) return null;
+  const branches = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const branch = affineBranch(args[i]);
+    if (!branch) return null;
+    branches.push(branch);
+  }
+  const out = { type, expression: text, branches };
+  const v0 = evalAt(text, 0);
+  if (v0 !== null && Number.isFinite(v0)) out.px = v0;
+  return out;
+}
+
 function decomposeLinearCalc(expression, baseCtx) {
   if (typeof expression !== 'string') return null;
   if (/(?:^|[^A-Za-z0-9_-])env\s*\(/i.test(expression)) return null;
@@ -5247,6 +5336,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   }
 
   const calcLengths = {};
+  let constraintMath = null;
   for (const prop of Object.keys(UNIT_SLOTS)) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
@@ -5292,6 +5382,14 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       if (px === null || !Number.isFinite(px)) continue;
       writeStyleU32(rec, slot, UNIT.PX);
       writeStyleF32(rec, slot + 1, px);
+      const constraintKey = MATH_CONSTRAINT_KEYS[prop];
+      if (constraintKey) {
+        const decomp = decomposeConstraintMath(len.expression, { parentFontSize, rootFontSize: remBase, viewport });
+        if (decomp) {
+          if (!constraintMath) constraintMath = {};
+          constraintMath[constraintKey] = decomp;
+        }
+      }
       continue;
     }
     if (len.unit === 'auto') {
@@ -5314,6 +5412,13 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (unitEnum === null) continue;
     writeStyleU32(rec, slot, unitEnum);
     writeStyleF32(rec, slot + 1, v);
+  }
+  if (constraintMath) {
+    try {
+      Object.defineProperty(rec, MATH_LENGTHS_KEY, {
+        value: constraintMath, enumerable: false, writable: true, configurable: true,
+      });
+    } catch (_mathLengthsError) { /* record stays usable without the decomposition channel */ }
   }
 
   for (const prop of Object.keys(FLOAT_PX_SLOTS)) {
@@ -6494,6 +6599,24 @@ export class StyleResolver {
       textShadow: cloneShadowLayers(entry.textShadow || EMPTY_SHADOWS),
       shadowRef: entry.shadowRef === null || entry.shadowRef === undefined ? 0xffffffff : entry.shadowRef,
     };
+  }
+
+  /**
+   * Emit a StyleRecord v2 (128 u32 words = 512 B) for a resolved node by
+   * delegating to `style-record-v2-emit.mjs`. The emitted record carries the
+   * layout words 0..85, the Rust-declared paint/font f32 words 89..106 and
+   * 1-based side-table ids at words 108..119 (reserved words 120..127 stay 0).
+   * Side-table rows are appended to the shared `options.context.tables`
+   * container (deduplicated by `addSideRow`), or to a fresh per-call context
+   * when omitted. This method is additive: it never mutates the legacy
+   * 80-word record, BoxExtras or side-getter outputs.
+   *
+   * @param {object} node
+   * @param {{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*, pseudoElement?:string, context?:object, tables?:object}} [options]
+   * @returns {Uint32Array|null} 128-word record or null when the node is not resolved
+   */
+  emitNodeStyleRecordV2(node, options = {}) {
+    return emitStyleRecordV2ForNode(this, node, options);
   }
 
   /**

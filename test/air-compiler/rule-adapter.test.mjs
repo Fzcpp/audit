@@ -1,9 +1,10 @@
 /**
- * M621: air-compiler rule table -> StyleResolver.setRules adapter tests.
- * Covers selectorKey->selector, raw->value (+!important rebuild),
- * 0-255 -> 0-1 color rewrite for runtime-unsupported color functions,
- * per-rule skip of runtime-inexpressible selectors, and end-to-end
- * resolution through the real StyleResolver.
+ * M621/M1452: air-compiler rule table -> StyleResolver.setRules adapter tests.
+ * Covers direct compiler selectorAst -> resolver AST mapping (no runtime
+ * selector string re-tokenization), raw -> value (+!important rebuild),
+ * verbatim CSS Color 4 passthrough (native parseColor, no 8-bit rewrite),
+ * per-branch skip diagnostics for runtime-inexpressible selectors, and
+ * end-to-end resolution through the real StyleResolver.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,10 +12,14 @@ import assert from 'node:assert/strict';
 import {
   adaptCompilerRulesToResolver,
   adaptExtractorResult,
+  isKnownSelectorSkipReason,
   isRuntimeUnsupportedColorValue,
+  mapCompilerSelectorAstToResolverAst,
 } from '../../tools/air-compiler/rule-adapter.mjs';
+import { compileSelector } from '../../tools/air-compiler/selector-compile.mjs';
 import { extractRulesFromPage } from '../../tools/air-compiler/css-extract.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { parseColor } from '../../src/air-style/values.mjs';
 import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
 
 function makeNode(className) {
@@ -36,10 +41,23 @@ function resolveColor(rules, className) {
 }
 
 function compilerRule(overrides = {}) {
+  const selectorKey = overrides.selectorKey === undefined ? '.card' : overrides.selectorKey;
+  let selectorAst = overrides.selectorAst;
+  let specificity = overrides.specificity;
+  if (selectorAst === undefined) {
+    if (selectorKey.trim()) {
+      const compiled = compileSelector(selectorKey);
+      selectorAst = compiled.ast;
+      if (specificity === undefined) specificity = compiled.specificity;
+    } else {
+      selectorAst = { type: 'selectorList', selectors: [] };
+    }
+  }
+  if (specificity === undefined) specificity = [0, 0, 0];
   return {
-    selectorAst: { type: 'selectorList', selectors: [] },
-    selectorKey: '.card',
-    specificity: [0, 1, 0],
+    selectorAst,
+    selectorKey,
+    specificity,
     media: null,
     supports: null,
     container: null,
@@ -48,14 +66,33 @@ function compilerRule(overrides = {}) {
       { prop: 'color', raw: '#112233', important: false, kind: 'color', normalized: { r: 17, g: 34, b: 51, a: 1 } },
     ],
     ...overrides,
+    selectorAst,
   };
 }
 
-test('m621 maps selectorKey to selector and raw to value', () => {
+test('m621 maps selectorKey to a resolver list AST and raw to value', () => {
   const { rules, skipped, stats } = adaptCompilerRulesToResolver([compilerRule()]);
   assert.equal(skipped.length, 0);
   assert.equal(rules.length, 1);
-  assert.equal(rules[0].selector, '.card');
+  assert.equal(rules[0].selectorKey, '.card');
+  assert.deepEqual(rules[0].selector, {
+    kind: 'list',
+    selectors: [{
+      kind: 'complex',
+      parts: [{
+        kind: 'compound',
+        simples: [{ kind: 'class', name: 'card', specificity: [0, 1, 0] }],
+        pseudoElement: null,
+        specificity: [0, 1, 0],
+      }],
+      combinators: [],
+      specificity: [0, 1, 0],
+      pseudoElement: null,
+    }],
+    specificity: [0, 1, 0],
+    text: '.card',
+  });
+  assert.deepEqual(rules[0].specificity, [0, 1, 0]);
   assert.deepEqual(rules[0].declarations, [{ prop: 'color', value: '#112233', important: false }]);
   assert.equal(rules[0].media, null);
   assert.equal(rules[0].order, 0);
@@ -64,6 +101,8 @@ test('m621 maps selectorKey to selector and raw to value', () => {
   assert.equal(stats.outputRuleCount, 1);
   assert.equal(stats.declarationCount, 1);
   assert.equal(stats.rewrittenColorCount, 0);
+  assert.equal(stats.mappedSelectorAstCount, 1);
+  assert.equal(stats.fallbackSelectorParseCount, 0);
 });
 
 test('m621 passes media objects through and preserves supports/container metadata', () => {
@@ -89,22 +128,25 @@ test('m621 rebuilds !important suffix from the boolean flag', () => {
   assert.deepEqual(rules[0].declarations[1], { prop: 'display', value: 'flex !important', important: true });
 });
 
-test('m621 rewrites runtime-unsupported hsl colors to rgb text from 0-255 channels', () => {
+test('m1452 passes CSS Color 4 color functions through verbatim (no lossy rgb rewrite)', () => {
   const { rules, stats } = adaptCompilerRulesToResolver([
     compilerRule({
       selectorKey: '.hsl',
       declarations: [
         { prop: 'color', raw: 'hsl(120, 100%, 25%)', important: false, kind: 'color', normalized: { r: 0, g: 128, b: 0, a: 1 } },
         { prop: 'background-color', raw: 'hsla(240, 100%, 50%, 0.5)', important: false, kind: 'color', normalized: { r: 0, g: 0, b: 255, a: 0.5 } },
+        { prop: 'border-color', raw: 'oklch(0.5 0.2 180)', important: false, kind: 'color', normalized: { r: 0, g: 131, b: 104, a: 1 } },
       ],
     }),
   ]);
-  assert.equal(rules[0].declarations[0].value, 'rgb(0, 128, 0)');
-  assert.equal(rules[0].declarations[1].value, 'rgba(0, 0, 255, 0.5)');
-  assert.equal(stats.rewrittenColorCount, 2);
+  assert.equal(rules[0].declarations[0].value, 'hsl(120, 100%, 25%)');
+  assert.equal(rules[0].declarations[1].value, 'hsla(240, 100%, 50%, 0.5)');
+  assert.equal(rules[0].declarations[2].value, 'oklch(0.5 0.2 180)');
+  assert.equal(stats.rewrittenColorCount, 0);
+  assert.equal(stats.colorFunctionPassthroughCount, 3);
 });
 
-test('m621 detects runtime-unsupported color functions by name', () => {
+test('m621 detects color function syntax by name (legacy export retained)', () => {
   assert.equal(isRuntimeUnsupportedColorValue('hsl(1, 2%, 3%)'), true);
   assert.equal(isRuntimeUnsupportedColorValue(' oklch(0.5 0.1 20) '), true);
   assert.equal(isRuntimeUnsupportedColorValue('color(srgb 1 0 0)'), true);
@@ -128,27 +170,113 @@ test('m621 keeps raw text when normalized color channels are invalid', () => {
   assert.equal(stats.rewrittenColorCount, 0);
 });
 
-test('m621 skips selectors the runtime parser cannot express instead of throwing', () => {
-  const { rules, skipped, stats } = adaptCompilerRulesToResolver([
+test('m621/m1452 skips runtime-inexpressible selectors with structured diagnostics instead of throwing', () => {
+  const { rules, skipped, diagnostics, stats } = adaptCompilerRulesToResolver([
     compilerRule({ selectorKey: ':lang(en)', order: 0 }),
     compilerRule({ selectorKey: '.ok', order: 1 }),
     compilerRule({ selectorKey: 'svg|a', order: 2 }),
-    compilerRule({ selectorKey: ':dir(ltr)', order: 3 }),
+    compilerRule({ selectorKey: '[svg|href]', order: 3 }),
+    compilerRule({ selectorKey: '.a:link', order: 4 }),
+    compilerRule({ selectorKey: ':dir(ltr)', order: 5 }),
   ]);
-  assert.equal(rules.length, 1);
-  assert.equal(rules[0].selector, '.ok');
-  assert.equal(skipped.length, 3);
-  assert.deepEqual(skipped.map((s) => s.selectorKey), [':lang(en)', 'svg|a', ':dir(ltr)']);
-  assert.deepEqual(skipped.map((s) => s.order), [0, 2, 3]);
-  assert.ok(skipped.every((s) => typeof s.reason === 'string' && s.reason.length > 0));
-  assert.equal(stats.skippedRuleCount, 3);
+  // Type namespace prefixes are representable: the runtime parser drops the
+  // prefix, so `svg|a` maps to the type selector `A`.
+  assert.deepEqual(rules.map((rule) => rule.selectorKey), ['.ok', 'svg|a']);
+  assert.deepEqual(rules[1].selector.selectors[0].parts[0].simples[0], {
+    kind: 'type', name: 'A', specificity: [0, 0, 1],
+  });
+  assert.equal(skipped.length, 4);
+  assert.deepEqual(skipped.map((s) => s.selectorKey), [':lang(en)', '[svg|href]', '.a:link', ':dir(ltr)']);
+  assert.deepEqual(skipped.map((s) => s.order), [0, 3, 4, 5]);
+  assert.ok(skipped.every((s) => isKnownSelectorSkipReason(s.reason)));
+  assert.equal(skipped[0].reason, 'unsupported-pseudo-class :lang()');
+  assert.equal(skipped[1].reason, 'unsupported-attribute-namespace [svg|href]');
+  assert.equal(skipped[2].reason, 'unsupported-pseudo-class :link');
+  assert.equal(skipped[3].reason, 'unsupported-pseudo-class :dir()');
+  assert.equal(diagnostics.length, 4);
+  assert.equal(stats.skippedRuleCount, 4);
+  assert.equal(stats.diagnosticCount, 4);
+  assert.equal(stats.mappedSelectorAstCount, 6);
+  assert.equal(stats.fallbackSelectorParseCount, 0);
   // The surviving rule feeds setRules without throwing.
   const resolver = new StyleResolver();
   resolver.setRules(rules);
 });
 
+test('m1452 drops only unsupported selector-list branches, keeping valid siblings', () => {
+  const { rules, skipped, diagnostics, stats } = adaptCompilerRulesToResolver([
+    compilerRule({ selectorKey: 'h2, :lang(en)', order: 3 }),
+  ]);
+  assert.equal(rules.length, 1);
+  assert.equal(rules[0].selector.selectors.length, 1);
+  assert.equal(rules[0].selector.text, 'h2');
+  assert.deepEqual(rules[0].selector.selectors[0].parts[0].simples, [
+    { kind: 'type', name: 'H2', specificity: [0, 0, 1] },
+  ]);
+  assert.equal(skipped.length, 0);
+  assert.equal(diagnostics.length, 1);
+  assert.deepEqual(diagnostics[0], {
+    selectorKey: 'h2, :lang(en)',
+    reason: 'unsupported-pseudo-class :lang()',
+    order: 3,
+    branchIndex: 1,
+  });
+  assert.equal(stats.outputRuleCount, 1);
+  assert.equal(stats.skippedRuleCount, 0);
+  assert.equal(stats.droppedBranchCount, 1);
+  const resolver = new StyleResolver();
+  resolver.setRules(rules);
+  const node = { tagName: 'H2', className: '', childNodes: [], parentNode: null, attributes: {} };
+  const rec = resolver.resolveTree(node, { viewport: { width: 800, height: 600 } }).styles.get(node);
+  assert.equal(rec !== undefined, true);
+});
+
+test('m1452 maps compiler selectorAst directly without re-parsing selectorKey text', () => {
+  // Deliberately inconsistent selectorKey (runtime parser rejects :lang) with
+  // a valid compiler AST: the adapter must map the AST, not call the runtime
+  // string parser. Only `.ok` is matched, and setRules consumes the AST object.
+  const { rules, skipped, stats } = adaptCompilerRulesToResolver([
+    compilerRule({ selectorAst: compileSelector('.ok').ast, selectorKey: ':lang(en)' }),
+  ]);
+  assert.equal(skipped.length, 0);
+  assert.equal(stats.mappedSelectorAstCount, 1);
+  assert.equal(stats.fallbackSelectorParseCount, 0);
+  assert.equal(rules[0].selector.selectors[0].parts[0].simples[0].name, 'ok');
+  const resolver = new StyleResolver();
+  resolver.setRules(rules);
+  const ok = { tagName: 'DIV', className: 'ok', childNodes: [], parentNode: null, attributes: {} };
+  const ast = resolver.resolveTree(ok, { viewport: { width: 800, height: 600 } }).styles.get(ok);
+  assert.notEqual(ast, undefined);
+  const miss = { tagName: 'DIV', className: 'nope', childNodes: [], parentNode: null, attributes: {} };
+  const resolver2 = new StyleResolver();
+  resolver2.setRules(rules);
+  const missRec = resolver2.resolveTree(miss, { viewport: { width: 800, height: 600 } }).styles.get(miss);
+  // UA default color (black) rather than .ok's #112233.
+  assert.ok(Math.abs(readStyleF32(missRec, STYLE_U32.COLOR_R)) < 1e-6);
+});
+
+test('m1452 mapCompilerSelectorAstToResolverAst mirrors runtime AST shapes', () => {
+  for (const selectorText of [
+    'div.card[data-x="1"]:hover > .child',
+    ':is(.a, #b)',
+    'div:where(.a, .b)',
+    'div:has(> .x, + .y)',
+    'li:nth-child(2n of .item)',
+    'p:nth-of-type(odd)',
+    ':not(.a, #b)',
+  ]) {
+    const compiled = compileSelector(selectorText);
+    const mapped = mapCompilerSelectorAstToResolverAst(compiled.ast, compiled.key);
+    assert.equal(mapped.kind, 'list');
+    assert.equal(mapped.text, compiled.key);
+    assert.deepEqual(mapped.specificity, compiled.specificity, selectorText);
+  }
+  assert.throws(() => mapCompilerSelectorAstToResolverAst(null), /unsupported-selector-ast/);
+  assert.throws(() => mapCompilerSelectorAstToResolverAst({ type: 'selectorList', selectors: [] }), /unsupported-selector-ast/);
+});
+
 test('m621 skips malformed rules and declarations with recorded reasons', () => {
-  const { rules, skipped } = adaptCompilerRulesToResolver([
+  const { rules, skipped, diagnostics } = adaptCompilerRulesToResolver([
     null,
     compilerRule({ selectorKey: '', order: 5 }),
     compilerRule({
@@ -161,6 +289,8 @@ test('m621 skips malformed rules and declarations with recorded reasons', () => 
   assert.equal(skipped.length, 2);
   assert.equal(skipped[0].reason, 'rule is not an object');
   assert.equal(skipped[1].reason, 'missing selectorKey');
+  assert.equal(diagnostics.length, 2);
+  assert.ok(skipped.every((s) => isKnownSelectorSkipReason(s.reason)));
 });
 
 test('m621 rejects non-array input and malformed extractor results', () => {
@@ -169,10 +299,11 @@ test('m621 rejects non-array input and malformed extractor results', () => {
   assert.throws(() => adaptExtractorResult(null), TypeError);
   assert.throws(() => adaptExtractorResult({ rules: 'bad' }), TypeError);
   const { rules } = adaptExtractorResult({ rules: [compilerRule()] });
-  assert.equal(rules[0].selector, '.card');
+  assert.equal(rules[0].selectorKey, '.card');
+  assert.equal(rules[0].selector.kind, 'list');
 });
 
-test('m621 adapted rules resolve colors through StyleResolver (0-1 floats)', () => {
+test('m621/m1452 adapted rules resolve colors through StyleResolver at native precision', () => {
   const { rules } = adaptCompilerRulesToResolver([
     compilerRule(),
     compilerRule({
@@ -189,8 +320,11 @@ test('m621 adapted rules resolve colors through StyleResolver (0-1 floats)', () 
   assert.ok(Math.abs(hex[2] - 51 / 255) < 1e-6, `b=${hex[2]}`);
   assert.equal(hex[3], 1);
   const hsl = resolveColor(rules, 'hsl');
+  const expectedHsl = parseColor('hsl(120, 100%, 25%)');
   assert.equal(hsl[0], 0);
-  assert.ok(Math.abs(hsl[1] - 128 / 255) < 1e-6, `g=${hsl[1]}`);
+  assert.ok(Math.abs(hsl[1] - expectedHsl.g) < 1e-6, `g=${hsl[1]} expected=${expectedHsl.g}`);
+  // The old 8-bit rewrite produced 128/255 = 0.50196; native precision is 0.5.
+  assert.ok(Math.abs(hsl[1] - 128 / 255) > 1e-4, 'must not be 8-bit quantized');
   assert.equal(hsl[2], 0);
   assert.equal(hsl[3], 1);
 });
@@ -221,11 +355,16 @@ test('m621 end-to-end: extractRulesFromPage output adapts and resolves', async (
   assert.equal(stats.inputRuleCount, 3);
   assert.equal(rules.length, 3);
   assert.equal(skipped.length, 0);
-  assert.equal(rules[2].selector, ':is(.a, .b)');
+  assert.equal(stats.mappedSelectorAstCount, 3);
+  assert.equal(stats.fallbackSelectorParseCount, 0);
+  assert.equal(rules[2].selectorKey, ':is(.a, .b)');
+  assert.equal(rules[2].selector.selectors[0].parts[0].simples[0].kind, 'pseudo');
+  assert.equal(rules[2].selector.selectors[0].parts[0].simples[0].name, 'is');
   const card = resolveColor(rules, 'card');
   assert.ok(Math.abs(card[0] - 17 / 255) < 1e-6);
   const hsl = resolveColor(rules, 'hsl');
-  assert.ok(Math.abs(hsl[1] - 128 / 255) < 1e-6);
+  const expectedHsl = parseColor('hsl(120, 100%, 25%)');
+  assert.ok(Math.abs(hsl[1] - expectedHsl.g) < 1e-6);
 });
 
 test('m621 handles large rule tables linearly (1500 rules)', () => {
@@ -233,6 +372,17 @@ test('m621 handles large rule tables linearly (1500 rules)', () => {
   for (let i = 0; i < 1500; i += 1) {
     many.push(compilerRule({
       selectorKey: `.c${i}`,
+      selectorAst: {
+        type: 'selectorList',
+        selectors: [{
+          type: 'complexSelector',
+          compounds: [{
+            type: 'compoundSelector',
+            parts: [{ type: 'class', name: `c${i}` }],
+          }],
+          combinators: [],
+        }],
+      },
       order: i,
       declarations: [
         { prop: 'color', raw: `hsl(${i % 360}, 50%, 50%)`, important: false, kind: 'color', normalized: { r: i % 256, g: 0, b: 0, a: 1 } },
@@ -246,6 +396,9 @@ test('m621 handles large rule tables linearly (1500 rules)', () => {
   assert.equal(skipped.length, 0);
   assert.equal(rules.length, 1500);
   assert.equal(stats.declarationCount, 3000);
-  assert.equal(stats.rewrittenColorCount, 1500);
+  assert.equal(stats.rewrittenColorCount, 0);
+  assert.equal(stats.colorFunctionPassthroughCount, 1500);
+  assert.equal(stats.mappedSelectorAstCount, 1500);
+  assert.equal(stats.fallbackSelectorParseCount, 0);
   assert.ok(elapsed < 5000, `adapter took ${elapsed}ms for 1500 rules`);
 });

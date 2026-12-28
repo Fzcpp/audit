@@ -160,6 +160,18 @@
  * `runtime.getLayoutBox(node)` query, falling back to the per-pass layout result snapshot
  * captured through the same layout engine.
  *
+ * Precompiled CSS rules (M1469, opt-in): `options.precompiledRules` (APR1
+ * Uint8Array/ArrayBuffer bytes or a decoded `{ version, rules }` table) is
+ * forwarded verbatim to `createAir1RuntimeAssembly` as
+ * `assemblyOptions.precompiledRules`. `options.precompiledRulesUrl` fetches
+ * the APR1 asset through the boot resource loader before assembly creation and
+ * forwards the resulting bytes (Response-like results from global `env.fetch`
+ * are unwrapped via `arrayBuffer()`); the two options are mutually exclusive. An
+ * explicitly requested asset that fails to fetch or yields no bytes fails
+ * closed with `AIR_WEB_BOOT_CSS_LOAD_FAILED` (never a silent fallback to
+ * compiled CSS text). With neither option the boot path is unchanged (static
+ * CSS texts keep going through the assembly's `compileCssTextsToRules` path).
+ *
  * Document images and inline SVG resources (M566):
  *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
  *     document image loader through `doc.setImageLoader(loader)`. The loader resolves relative
@@ -719,6 +731,38 @@ function classifyBufferedSplitReject(planArg, rootIds, packedArg) {
   }
 }
 
+function normalizePrecompiledRulesOption(value) {
+  if (value instanceof Uint8Array) return value;
+  if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (Array.isArray(value)) return Uint8Array.from(value, (byte) => Number(byte) & 0xff);
+  return null;
+}
+
+function isPrecompiledResponseLike(value) {
+  return isObjectLike(value)
+    && (typeof value.arrayBuffer === 'function' || typeof value.text === 'function');
+}
+
+// `loader.fetchBytes` passes Response-like results through unchanged (global
+// `env.fetch` / native fetch return a Response with `.arrayBuffer()`), while
+// injected `fetchBytes` callers normally return bytes directly. Unwrap
+// Response-like payloads here so both loader shapes resolve to APR1 bytes;
+// failures reject (caller wraps as CSS_LOAD_FAILED) instead of falling back.
+async function resolveFetchedPrecompiledRules(value, url) {
+  let payload = value;
+  if (isPrecompiledResponseLike(payload)) {
+    const status = payload.status;
+    if (payload.ok === false || (typeof status === 'number' && Number.isFinite(status) && status >= 400)) {
+      const detail = status !== undefined && status !== null && status !== '' ? ` (${status})` : '';
+      throw new Error(`request failed${detail} for ${url}`);
+    }
+    if (typeof payload.arrayBuffer !== 'function') return null;
+    payload = await payload.arrayBuffer();
+  }
+  return normalizePrecompiledRulesOption(payload);
+}
+
 function validateFactoryInput(input) {
   if (!isObjectLike(input) || Array.isArray(input)) {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options object is required');
@@ -927,6 +971,40 @@ function validateFactoryInput(input) {
     }
   }
 
+  // Precompiled CSS rules (M1469, opt-in): APR1 bytes / ArrayBuffer or a
+  // decoded `{ version, rules }` table forwarded to the assembly, or an
+  // explicit URL/path fetched through the boot loader (fail-closed: a failed
+  // fetch or non-byte response throws, never silently falling back to compiled
+  // CSS text). Absent both options, the boot path is unchanged.
+  let precompiledRules = null;
+  if (options.precompiledRules !== undefined && options.precompiledRules !== null) {
+    const value = options.precompiledRules;
+    const isBytes = value instanceof Uint8Array
+      || (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer);
+    const isTable = isObjectLike(value) && typeof value === 'object' && !Array.isArray(value)
+      && Array.isArray(value.rules);
+    if (!isBytes && !isTable) {
+      throw airWebBootError(
+        CODES.INVALID_OPTIONS,
+        'createAirGameBoot: options.precompiledRules must be APR1 Uint8Array/ArrayBuffer bytes or a decoded rule table object',
+      );
+    }
+    precompiledRules = value;
+  }
+  let precompiledRulesUrl = null;
+  if (options.precompiledRulesUrl !== undefined && options.precompiledRulesUrl !== null) {
+    if (typeof options.precompiledRulesUrl !== 'string' || options.precompiledRulesUrl.trim() === '') {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.precompiledRulesUrl must be a non-empty URL/path string');
+    }
+    precompiledRulesUrl = options.precompiledRulesUrl.trim();
+  }
+  if (precompiledRules !== null && precompiledRulesUrl !== null) {
+    throw airWebBootError(
+      CODES.INVALID_OPTIONS,
+      'createAirGameBoot: options.precompiledRules and options.precompiledRulesUrl are mutually exclusive',
+    );
+  }
+
   const composite = options.composite;
   if (composite !== undefined && composite !== null) {
     if (!isObjectLike(composite) || (typeof composite.composite !== 'function' && typeof composite.present !== 'function')) {
@@ -1030,6 +1108,8 @@ function validateFactoryInput(input) {
     shaperWasmBytes: shaperWasmBytes !== undefined ? shaperWasmBytes : null,
     composite: composite || null,
     cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
+    precompiledRules,
+    precompiledRulesUrl,
     scriptErrorsMode: scriptErrors === 'record' || options.allowScriptErrors === true ? 'record' : 'throw',
     audioSpec,
     virtualTime: virtualTime === undefined ? null : virtualTime,
@@ -6922,6 +7002,46 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
+    // 11b. Precompiled CSS rules (M1469, opt-in): explicit bytes/table pass
+    //      through verbatim; `options.precompiledRulesUrl` is fetched through
+    //      the boot loader before the assembly exists. Fail closed: an
+    //      explicitly requested asset that fails to fetch or yields no bytes
+    //      throws instead of silently falling back to compiled CSS text.
+    let resolvedPrecompiledRules = cfg.precompiledRules;
+    if (resolvedPrecompiledRules === null && cfg.precompiledRulesUrl !== null) {
+      const rulesUrl = cfg.precompiledRulesUrl;
+      let fetched;
+      try {
+        fetched = await loader.fetchBytes(rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: failed to fetch precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
+      try {
+        resolvedPrecompiledRules = await resolveFetchedPrecompiledRules(fetched, rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: failed to load precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
+      if (resolvedPrecompiledRules === null) {
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: precompiled rules fetch from ${rulesUrl} did not return bytes`,
+          { url: rulesUrl },
+        );
+      }
+    }
+
     // 12. AIR1 runtime assembly
     const createAssemblyFn = typeof deps.createAssembly === 'function' ? deps.createAssembly : createAir1RuntimeAssembly;
     const usingRealAssembly = createAssemblyFn === createAir1RuntimeAssembly;
@@ -7195,6 +7315,7 @@ export function createAirGameBoot(input = {}) {
       requestFrame: QUIET_REQUEST_FRAME,
       cancelFrame: QUIET_CANCEL_FRAME,
     };
+    if (resolvedPrecompiledRules !== null) assemblyOptions.precompiledRules = resolvedPrecompiledRules;
     if (cfg.viewportExplicit) {
       // Plain object viewports stay live across host resizes: air-assembly's
       // resolveViewportOption re-invokes function viewports on every read, so the runtime,

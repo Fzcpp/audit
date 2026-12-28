@@ -219,12 +219,68 @@ test('M300 bundle malformed texSub values fail closed to null instead of throwin
   assert.equal(bundle.coldMount.perDpr['1'].realAir1.glyphAtlasLazyBakedGlyphCount, null, 'fractional AIR1 baked count fails closed to null');
 });
 
-test('M300 report legacy committed results stay byte-identical (no M300 rows injected)', () => {
+test('M300 report committed results stay byte-identical and render M300 rows from committed counters; legacy results inject no M300 rows', () => {
   const committed = JSON.parse(fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'mountir-results.json'), 'utf8'));
   const md = buildMarkdownReport(structuredClone(committed));
   const onDisk = fs.readFileSync(path.join(AUDIT_DIR, 'reports', 'mountir', 'MOUNTIR-PROTOTYPE-REPORT.md'), 'utf8').replace(/\r\n?/g, '\n');
-  assert.equal(md, onDisk, 'committed legacy results render byte-identical to the on-disk report');
-  assert.equal(md.includes('texSubImage2D'), false, 'legacy report carries no texSubImage2D token');
+  assert.equal(md, onDisk, 'committed results render byte-identical to the on-disk report');
+
+  // The committed results carry refreshed M300 counters; the rendered row must reproduce the
+  // committed per-DPR values read independently from the JSON (no renderer helper reuse).
+  const cold = (dpr) => committed.dprEvidence[dpr].texSubImage2DCalls;
+  const hud = (dpr) => committed.hudBurst[dpr].texSubImage2DCalls;
+  const scroll = (dpr) => committed.scroll[dpr].texSubImage2DCalls;
+  const air = (dpr) => committed.realAir1[dpr].clashRoyaleAir1.texSubImage2DCalls;
+  const committedCounters = {
+    '1': { cold: 1, hud: 6, scroll: 1, air: 3 },
+    '2': { cold: 1, hud: 21, scroll: 1, air: 6 },
+  };
+  for (const dpr of ['1', '2']) {
+    assert.equal(cold(dpr), committedCounters[dpr].cold, `committed dprEvidence.${dpr}.texSubImage2DCalls`);
+    assert.equal(hud(dpr), committedCounters[dpr].hud, `committed hudBurst.${dpr}.texSubImage2DCalls`);
+    assert.equal(scroll(dpr), committedCounters[dpr].scroll, `committed scroll.${dpr}.texSubImage2DCalls`);
+    assert.equal(air(dpr), committedCounters[dpr].air, `committed realAir1.${dpr}.clashRoyaleAir1.texSubImage2DCalls`);
+  }
+  assert.ok(
+    md.includes(`| GL \`texSubImage2D\` 子上传次数（M300 窗口增量，WebGL2 原型探针） | cold=${cold('1')}, hudBurst=${hud('1')}, scroll=${scroll('1')}, realAir1=${air('1')} | cold=${cold('2')}, hudBurst=${hud('2')}, scroll=${scroll('2')}, realAir1=${air('2')} |`),
+    'committed M300 row matches the committed counter values',
+  );
+
+  // Legacy pre-M300 shape: strip every M300 counter / probe field -> no M300 row and no
+  // texSubImage2D / lazy-bake token may be injected by the renderer.
+  const legacy = structuredClone(committed);
+  delete legacy.kernelStepTeeth.texSubImage2DProbeTeethDelta;
+  legacy.prototypeFunctionalChecks = (legacy.prototypeFunctionalChecks || [])
+    .filter((c) => c.name !== 'texSubImage2DProbeTeethDelta1')
+    .map((c) => {
+      if (c.name !== 'kernelStepWrapperTeethSyntheticWasmDelta1' || !c.value || typeof c.value !== 'object') return c;
+      const value = { ...c.value };
+      delete value.texSubImage2DProbeTeethDelta;
+      return { ...c, value };
+    });
+  for (const dpr of ['1', '2']) {
+    delete legacy.dprEvidence[dpr].texSubImage2DCalls;
+    delete legacy.dprEvidence[dpr].glyphAtlasLazyBakedGlyphCount;
+    delete legacy.dprEvidence[dpr].coldMount.kernelPathEvidence.glyphAtlasLazyBakeMeasureTextCallsTotal;
+    delete legacy.dprEvidence[dpr].coldMount.kernelPathEvidence.glyphAtlasLazyBakedGlyphCountTotal;
+    delete legacy.hudBurst[dpr].texSubImage2DCalls;
+    delete legacy.hudBurst[dpr].kernelPathEvidence.glyphAtlasLazyBakeMeasureTextCallsDuringScenario;
+    delete legacy.scroll[dpr].texSubImage2DCalls;
+    const airRec = legacy.realAir1[dpr].clashRoyaleAir1;
+    for (const key of [
+      'texSubImage2DCalls',
+      'glyphAtlasLazyBakeMeasureTextCallsDelta',
+      'glyphAtlasLazyBakeMeasureTextCallsTotal',
+      'glyphAtlasLazyBakedGlyphCount',
+      'glyphAtlasLazyBakedGlyphCountTotal',
+      'glyphAtlasAccountingConsistent',
+    ]) delete airRec[key];
+  }
+  const legacyMd = buildMarkdownReport(legacy);
+  assert.equal(legacyMd.includes('texSubImage2D'), false, 'legacy report carries no texSubImage2D token');
+  assert.equal(legacyMd.includes('glyph atlas 懒烘'), false, 'legacy report carries no M300 lazy-bake row');
+  assert.equal(legacyMd.includes('| GL `texSubImage2D` 子上传次数'), false, 'legacy report has no M300 row');
+  assert.notEqual(legacyMd, md, 'committed M300 rows are conditional on the committed counters');
 });
 
 test('M300 report new keys render texSub/lazy rows with values', () => {

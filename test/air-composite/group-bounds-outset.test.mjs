@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMockGL, srcModuleUrl } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
+import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
 
 const {
   createLayerCompositor,
@@ -301,42 +302,63 @@ test('m1045: nested overflow:hidden contrast — inner expanded layer clipped by
   assert.equal(pool.getStats().inUse, 0);
 });
 
-test('m1045 P2-1: huge finite outsets in beginGroup never exceed pool max and succeed cleanly', () => {
+test('m1477 (replaces m1045 P2-1 silent clamp): huge finite outsets in beginGroup fail fast with RenderContractError and zero acquires; within-limit outsets still expand exactly', () => {
   const { env, pool, comp, acquireSizes } = setup();
-  const h1 = comp.beginGroup({
-    opacity: 0.5,
-    bounds: [100, 50, 80, 40],
-    children: [{ bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' }],
-  });
-  assert.ok(h1.layerRect.width <= 2048 && h1.layerRect.height <= 2048);
-  assert.ok(h1.contentOffsetPx[0] >= 0 && h1.contentOffsetPx[0] + h1.rect.width <= h1.layerRect.width + 0.5);
-  assert.ok(h1.contentOffsetPx[1] >= 0 && h1.contentOffsetPx[1] + h1.rect.height <= h1.layerRect.height + 0.5);
-  comp.endGroup(h1);
 
-  const h2 = comp.beginGroup({
-    opacity: 0.5,
-    bounds: [100, 50, 80, 40],
-    children: [{ bounds: [100, 50, 80, 40], boxShadow: '0 0 0 10000px black' }],
-  });
-  assert.ok(h2.layerRect.width <= 2048 && h2.layerRect.height <= 2048);
-  assert.ok(h2.layerRect.width > 80, 'still expands within the pool limit');
-  comp.endGroup(h2);
-
-  // Even when pool max exceeds GROUP_LAYER_MAX_DIMENSION, layer dims stay <= GROUP_LAYER_MAX_DIMENSION.
-  const big = setup({ poolMaxWidth: 65536, poolMaxHeight: 65536 });
-  const hb = big.comp.beginGroup({
-    opacity: 1,
-    bounds: [100, 50, 80, 40],
-    filter: 'blur(1e9px)',
-  });
-  assert.ok(hb.layerRect.width <= GROUP_LAYER_MAX_DIMENSION);
-  assert.ok(hb.layerRect.height <= GROUP_LAYER_MAX_DIMENSION);
-  big.comp.endGroup(hb);
-
-  assert.equal(acquireSizes.length, 2);
-  assert.ok(acquireSizes.every(([w, h]) => w <= 2048 && h <= 2048));
+  // Over-limit blur/shadow extents throw RenderContractError BEFORE any pool
+  // acquire (blueprint §4.3: no silent window truncation to a clipped halo).
+  for (const groupOptions of [
+    { opacity: 0.5, bounds: [100, 50, 80, 40], children: [{ bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' }] },
+    { opacity: 0.5, bounds: [100, 50, 80, 40], children: [{ bounds: [100, 50, 80, 40], boxShadow: '0 0 0 10000px black' }] },
+  ]) {
+    assert.throws(
+      () => comp.beginGroup(groupOptions),
+      (err) => {
+        assert.ok(err instanceof RenderContractError, 'typed RenderContractError');
+        assert.equal(err.code, 'FBO_EXTENT_EXCEEDS_LIMIT');
+        assert.equal(err.context.maxWidth, 2048);
+        assert.equal(err.context.maxHeight, 2048);
+        assert.ok(err.context.requiredWidth > err.context.maxWidth, 'required width exceeds limit');
+        assert.ok(err.context.requiredHeight > err.context.maxHeight, 'required height exceeds limit');
+        assert.ok(err.context.contentRect && Number.isFinite(err.context.contentRect.width));
+        return true;
+      },
+      'over-limit halo fails closed instead of clamping',
+    );
+  }
+  assert.equal(acquireSizes.length, 0, 'no FBO acquired for over-limit extents');
   assert.equal(comp.getStackDepth(), 0);
   assert.equal(pool.getStats().inUse, 0);
+  assert.equal(pool.getStats().allocated, 0);
+  assert.deepEqual(env.errors, []);
+
+  // A legal within-limit halo still expands exactly (no clipping) and acquires once.
+  const ok = comp.beginGroup({
+    opacity: 0.5,
+    bounds: [100, 50, 80, 40],
+    children: [{ bounds: [100, 50, 80, 40], filter: 'blur(10px)' }],
+  });
+  assert.deepEqual(ok.layerRect, { x: 85, y: 35, width: 110, height: 70 });
+  assert.deepEqual(ok.contentOffsetPx, [15, 15]);
+  comp.endGroup(ok);
+  assert.equal(acquireSizes.length, 1);
+
+  // Even when pool max exceeds GROUP_LAYER_MAX_DIMENSION, the domain ceiling
+  // caps the effective limit: over-limit fails fast at 16384 instead of clamping.
+  const big = setup({ poolMaxWidth: 65536, poolMaxHeight: 65536 });
+  let bigErr = null;
+  try {
+    big.comp.beginGroup({ opacity: 1, bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' });
+  } catch (err) {
+    bigErr = err;
+  }
+  assert.ok(bigErr instanceof RenderContractError, 'domain-ceiling overflow throws RenderContractError');
+  assert.equal(bigErr.code, 'FBO_EXTENT_EXCEEDS_LIMIT');
+  assert.equal(bigErr.context.maxWidth, GROUP_LAYER_MAX_DIMENSION);
+  assert.equal(bigErr.context.maxHeight, GROUP_LAYER_MAX_DIMENSION);
+  assert.ok(bigErr.context.requiredWidth > GROUP_LAYER_MAX_DIMENSION);
+  assert.equal(big.acquireSizes.length, 0, 'no FBO acquired at domain ceiling overflow');
+  assert.equal(big.comp.getStackDepth(), 0);
   assert.equal(big.pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
   assert.deepEqual(big.env.errors, []);
@@ -786,7 +808,8 @@ test('m1045 P2-2: CSS-blend halo snapshots the quad footprint and u_matrix maps 
   assert.deepEqual(env.errors, []);
 });
 
-test('m1045 P2-3: capped huge outsets anchor on the content midpoint (non-zero margin on every side)', () => {
+test('m1477 (replaces m1045 P2-3 silent midpoint cap): huge beginGroup outsets fail fast; within-limit halo keeps both-side margins exact', () => {
+  // The pure-geometry helper keeps its documented M1045 cap for standalone callers.
   const huge = computeGroupPaintBounds(PARENT,
     [{ bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' }]);
   assert.equal(huge.width, GROUP_LAYER_MAX_DIMENSION);
@@ -797,29 +820,49 @@ test('m1045 P2-3: capped huge outsets anchor on the content midpoint (non-zero m
   assert.ok(huge.y < PARENT.y && PARENT.y + PARENT.height < huge.y + huge.height,
     'both top and bottom margins > 0');
 
-  const { env, pool, comp } = setup();
-  const h = comp.beginGroup({
-    opacity: 0.5,
-    bounds: [100, 50, 80, 40],
-    children: [{ bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' }],
-  });
-  assert.deepEqual(h.layerRect, { x: -884, y: -954, width: 2048, height: 2048 });
-  assert.deepEqual(h.contentOffsetPx, [984, 1004]);
-  const rightMargin = h.layerRect.x + h.layerRect.width - (100 + 80);
-  const bottomMargin = h.layerRect.y + h.layerRect.height - (50 + 40);
-  assert.ok(rightMargin === 984 && bottomMargin === 1004,
-    `right/bottom margins non-zero (was 0): right ${rightMargin}, bottom ${bottomMargin}`);
-  comp.endGroup(h);
+  const { env, pool, comp, acquireSizes } = setup();
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 0.5,
+      bounds: [100, 50, 80, 40],
+      children: [{ bounds: [100, 50, 80, 40], filter: 'blur(1e9px)' }],
+    }),
+    (err) => err instanceof RenderContractError && err.code === 'FBO_EXTENT_EXCEEDS_LIMIT'
+      && err.context.maxWidth === 2048 && err.context.maxHeight === 2048,
+    'huge blur halo fails fast instead of clamping to a 2048x2048 window',
+  );
+  assert.throws(
+    () => comp.beginGroup({
+      opacity: 0.5,
+      bounds: [100, 50, 80, 40],
+      children: [{ bounds: [100, 50, 80, 40], boxShadow: '1e9px 0 0 black' }],
+    }),
+    (err) => err instanceof RenderContractError && err.code === 'FBO_EXTENT_EXCEEDS_LIMIT'
+      && err.context.requiredWidth > 2048,
+    'huge rightward shadow fails fast instead of clipping at x=180',
+  );
+  assert.equal(acquireSizes.length, 0, 'no FBO acquired for the rejected huge halos');
+  assert.equal(comp.getStackDepth(), 0);
+  assert.equal(pool.getStats().inUse, 0);
 
-  const right = comp.beginGroup({
+  // Within limit the exact halo is kept with symmetric margins on every side —
+  // contentOffsetPx/quadSizePx track the unclamped desired window.
+  const within = comp.beginGroup({
     opacity: 0.5,
     bounds: [100, 50, 80, 40],
-    children: [{ bounds: [100, 50, 80, 40], boxShadow: '1e9px 0 0 black' }],
+    children: [{ bounds: [100, 50, 80, 40], filter: 'blur(600px)' }],
   });
-  assert.ok(right.layerRect.x + right.layerRect.width > 180,
-    'huge rightward shadow keeps a non-zero right margin instead of 100% clip at x=180');
-  assert.ok(right.contentOffsetPx[0] > 0, 'leftover budget also lands on the left');
-  comp.endGroup(right);
+  assert.deepEqual(within.layerRect, { x: -800, y: -850, width: 1880, height: 1840 },
+    'exact desired halo: reach 3*sigma=900 kept on every side');
+  assert.deepEqual(within.contentOffsetPx, [900, 900]);
+  assert.deepEqual(within.quadSizePx, [1880, 1840]);
+  assert.equal(within.layerRect.x + within.layerRect.width - (100 + 80), 900,
+    'right margin non-zero');
+  assert.equal(within.layerRect.y + within.layerRect.height - (50 + 40), 900,
+    'bottom margin non-zero');
+  comp.endGroup(within);
+  assert.equal(acquireSizes.length, 1);
+  assert.deepEqual(acquireSizes[0], [1880, 1840]);
   assert.equal(pool.getStats().inUse, 0);
   assert.deepEqual(env.errors, []);
 });

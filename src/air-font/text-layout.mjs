@@ -152,6 +152,51 @@ export function isProhibitLineEnd(cp) {
   return PROHIBIT_END_SET.has(cp);
 }
 
+// Single source for the FontAsset (FAF1) line-break classes (M1451): the two
+// string constants above are canonical. The runtime predicates above keep
+// their Set membership semantics; the interval form below is derived from the
+// same strings (parsed by code point via for...of, parse by code point), so a
+// baked FontAsset's kinsoku intervals and the JS runtime can never drift.
+// Intervals are inclusive { start, end } code-point ranges, sorted, merged
+// (adjacent code points coalesce) and non-overlapping.
+function intervalsFromProhibitString(str) {
+  const cps = new Set();
+  for (const ch of str) cps.add(ch.codePointAt(0));
+  const sorted = Array.from(cps).sort((a, b) => a - b);
+  const intervals = [];
+  for (const cp of sorted) {
+    const last = intervals[intervals.length - 1];
+    if (last && cp === last.end + 1) last.end = cp;
+    else intervals.push({ start: cp, end: cp });
+  }
+  return intervals;
+}
+
+function freezeIntervals(intervals) {
+  return Object.freeze(intervals.map((iv) => Object.freeze({ start: iv.start, end: iv.end })));
+}
+
+/**
+ * Line-break prohibition intervals derived directly from
+ * LINE_BREAK_PROHIBIT_START / LINE_BREAK_PROHIBIT_END. Returns fresh
+ * { start: [{start,end}...], end: [{start,end}...] } arrays (safe for the
+ * caller to mutate) with inclusive code-point ranges. Membership in
+ * `start`/`end` is exactly isProhibitLineStart/isProhibitLineEnd.
+ */
+export function buildLineBreakProhibitIntervals() {
+  return {
+    start: intervalsFromProhibitString(LINE_BREAK_PROHIBIT_START),
+    end: intervalsFromProhibitString(LINE_BREAK_PROHIBIT_END),
+  };
+}
+
+export const LINE_BREAK_PROHIBIT_START_INTERVALS = freezeIntervals(
+  intervalsFromProhibitString(LINE_BREAK_PROHIBIT_START),
+);
+export const LINE_BREAK_PROHIBIT_END_INTERVALS = freezeIntervals(
+  intervalsFromProhibitString(LINE_BREAK_PROHIBIT_END),
+);
+
 // CSS Text 3 §7.1 词分隔符字符（U+0020 另由 kind==='space' 覆盖）：
 // 注意 U+3000 / U+2000–U+200A 定宽空格与标点明确不属于词分隔符；NBSP U+00A0 属于词分隔符。
 const WORD_SEPARATOR_EXTRA = new Set([0x00a0, 0x1361, 0x10100, 0x10101, 0x1039f, 0x1091f]);

@@ -1,3 +1,5 @@
+import { parseFilterList } from '../air-style/values.mjs';
+
 const LUMA_R = 0.2126;
 const LUMA_G = 0.7152;
 const LUMA_B = 0.0722;
@@ -34,8 +36,6 @@ const COLOR_MATRIX_FUNCTIONS = new Set([
   'hue-rotate',
   'invert',
 ]);
-
-const PASS_FUNCTIONS = new Set(['blur', 'drop-shadow']);
 
 // Exact identity matrices — tolerance is strictly 0 (never treat 0.999 as identity).
 const EXACT_IDENTITY_3X3 = Object.freeze([1, 0, 0, 0, 1, 0, 0, 0, 1]);
@@ -1236,8 +1236,8 @@ export function applyFilterMatrix(matrixOrState, rgb, offset, alpha) {
   return out;
 }
 
-export function parseCssFilter(input, options = {}) {
-  const result = {
+function createEmptyFilterParse() {
+  return {
     brightness: 1,
     grayscale: 0,
     contrast: 1,
@@ -1252,125 +1252,83 @@ export function parseCssFilter(input, options = {}) {
     functions: [],
     warnings: [],
   };
-
-  const source = input === undefined || input === null ? 'none' : String(input).trim();
-  if (source === '' || source.toLowerCase() === 'none') {
-    return result;
-  }
-
-  const tokens = tokenizeFunctions(source);
-  for (const token of tokens) {
-    if (token.type === 'error') {
-      pushUnsupported(result, token.detail, token.name || 'malformed');
-      continue;
-    }
-    const name = token.name;
-    const rawArgs = token.args.trim();
-
-    if (!COLOR_FUNCTIONS.has(name) && !PASS_FUNCTIONS.has(name) && name !== 'url') {
-      pushUnsupported(result, name, token.raw);
-      continue;
-    }
-
-    if (name === 'url') {
-      pushUnsupported(result, name, token.raw);
-      continue;
-    }
-
-    let value;
-    try {
-      value = parseFunctionArgument(name, rawArgs);
-    } catch (err) {
-      pushUnsupported(result, name, `${name}(${rawArgs})`);
-      result.warnings.push(err instanceof Error ? err.message : String(err));
-      continue;
-    }
-
-    result.functions.push({ name, value, raw: token.raw });
-
-    if (name === 'blur') {
-      result.blurPx += value;
-      if (!options.supportBlur && options.strictUnsupported) {
-        pushUnsupported(result, name, token.raw);
-      }
-      continue;
-    }
-    if (name === 'drop-shadow') {
-      pushUnsupported(result, name, token.raw);
-      continue;
-    }
-
-    switch (name) {
-      case 'brightness':
-        result.brightness *= value;
-        break;
-      case 'grayscale':
-        result.grayscale = clamp01(1 - (1 - result.grayscale) * (1 - value));
-        break;
-      case 'contrast':
-        result.contrast *= value;
-        break;
-      case 'saturate':
-        result.saturate *= value;
-        break;
-      case 'sepia':
-        result.sepia = clamp01(1 - (1 - result.sepia) * (1 - value));
-        break;
-      case 'invert':
-        // invert(a).invert(b) composes to invert(a + b - 2ab) — not the
-        // 1-(1-a)(1-b) fold used for grayscale/sepia (M1028).
-        result.invert = clamp01(result.invert + value - 2 * result.invert * value);
-        break;
-      case 'hue-rotate':
-        result.hueRotateDeg += value;
-        break;
-      case 'opacity':
-        result.opacity *= value;
-        break;
-      default:
-        break;
-    }
-  }
-
-  // M1028: the scalar summaries above are a diagnostic convenience only.
-  // Repeated same-function calls compose stepwise with a [0,1] clamp after
-  // every step (docs/03 9.2), which is NOT always the folded scalar above:
-  // contrast(2) then contrast(0.5) folds to contrast(1) = identity, but the
-  // stepwise chain maps v -> clamp(2v-0.5) -> 0.5*clamp(...) + 0.25. The
-  // authoritative per-step semantics live in `functions[]`/`steps`.
-  result.hueRotate = result.hueRotateDeg;
-  const matrixOpCount = result.functions.filter((fn) => COLOR_MATRIX_FUNCTIONS.has(fn.name)).length;
-  if (matrixOpCount > FILTER_MAX_OPS) {
-    const label = `chain>${FILTER_MAX_OPS}`;
-    result.warnings.push(label);
-    if (options.enforceMaxOps !== false) {
-      pushUnsupported(result, label, label);
-    }
-  }
-  return result;
 }
 
-export function parseCssFilterChain(input, options = {}) {
-  return parseCssFilter(input, options);
-}
-
-function normalizeParsedFilter(value) {
-  if (!value || typeof value !== 'object') return parseCssFilter('none');
-  if (Array.isArray(value.functions)) {
-    const base = parseCssFilter('none');
-    return { ...base, ...value };
+// M1454: single pure adapter from canonical `parseFilterList` steps
+// (air-style/values.mjs) to the executable function entries consumed by
+// `buildFilterState` / `filter-exec.mjs`. `drop-shadow` carries the canonical
+// structured record ({ type, offsetX, offsetY, blur, color:{r,g,b,a} });
+// `url()` is syntactically valid canonical syntax but has no renderer here, so
+// it stays recorded in functions[] and fails closed via `unsupported: ['url']`.
+function mapCanonicalFilterStep(result, step, raw, options) {
+  const type = step.type;
+  if (type === 'url') {
+    result.functions.push({ name: 'url', value: step.url, raw });
+    pushUnsupported(result, 'url', raw);
+    return;
   }
-  return parseCssFilter('none');
+  if (type === 'drop-shadow') {
+    result.functions.push({
+      name: 'drop-shadow',
+      value: {
+        type: 'drop-shadow',
+        offsetX: step.offsetX,
+        offsetY: step.offsetY,
+        blur: step.blur,
+        color: { r: step.color.r, g: step.color.g, b: step.color.b, a: step.color.a },
+      },
+      raw,
+    });
+    return;
+  }
+  if (type === 'blur') {
+    result.functions.push({ name: 'blur', value: step.value, raw });
+    result.blurPx += step.value;
+    if (!options.supportBlur && options.strictUnsupported) {
+      pushUnsupported(result, 'blur', raw);
+    }
+    return;
+  }
+  if (type === 'hue-rotate') {
+    result.functions.push({ name: 'hue-rotate', value: step.value, raw });
+    result.hueRotateDeg += step.value;
+    return;
+  }
+  if (!COLOR_FUNCTIONS.has(type)) return;
+  result.functions.push({ name: type, value: step.value, raw });
+  switch (type) {
+    case 'brightness':
+      result.brightness *= step.value;
+      break;
+    case 'grayscale':
+      result.grayscale = clamp01(1 - (1 - result.grayscale) * (1 - step.value));
+      break;
+    case 'contrast':
+      result.contrast *= step.value;
+      break;
+    case 'saturate':
+      result.saturate *= step.value;
+      break;
+    case 'sepia':
+      result.sepia = clamp01(1 - (1 - result.sepia) * (1 - step.value));
+      break;
+    case 'invert':
+      // invert(a).invert(b) composes to invert(a + b - 2ab) — not the
+      // 1-(1-a)(1-b) fold used for grayscale/sepia (M1028).
+      result.invert = clamp01(result.invert + step.value - 2 * result.invert * step.value);
+      break;
+    case 'opacity':
+      result.opacity *= step.value;
+      break;
+    default:
+      break;
+  }
 }
 
-function pushUnsupported(result, name, raw) {
-  const entry = String(name);
-  if (!result.unsupported.includes(entry)) result.unsupported.push(entry);
-  result.supported = false;
-  void raw;
-}
-
-function tokenizeFunctions(source) {
+// Lexical top-level split used only to recover raw token slices and per-function
+// error attribution when canonical `parseFilterList` rejects the whole chain.
+// Every function token is still parsed by canonical `parseFilterList`.
+function splitCssFilterTokens(source) {
   const tokens = [];
   let i = 0;
   const n = source.length;
@@ -1416,48 +1374,116 @@ function tokenizeFunctions(source) {
     }
     const args = source.slice(argsStart, i);
     i += 1;
-    const raw = source.slice(nameStart, i);
-    if (args.includes('(') && name !== 'drop-shadow' && name !== 'url') {
-      tokens.push({ type: 'error', detail: `${name}: nested function not allowed`, name });
-      continue;
-    }
-    tokens.push({ type: 'fn', name, args, raw });
+    tokens.push({ type: 'fn', name, args, raw: source.slice(nameStart, i) });
   }
   return tokens;
 }
 
-function parseFunctionArgument(name, rawArgs) {
-  const trimmed = rawArgs.trim();
-  if (name === 'drop-shadow') {
-    if (trimmed.length === 0) throw new RangeError('drop-shadow requires shadow arguments');
-    return trimmed;
+function recordInvalidFilterToken(result, token) {
+  const rawArgs = token.args.trim();
+  if (token.name === 'drop-shadow') {
+    pushUnsupported(result, 'drop-shadow', token.raw);
+    if (rawArgs.length === 0) {
+      result.warnings.push('drop-shadow requires shadow arguments');
+      return;
+    }
+    // Malformed drop-shadow arguments keep their raw form so filter-exec's
+    // strict shadow reader fails closed with INVALID_ITEM instead of silently
+    // dropping the shadow.
+    result.functions.push({ name: 'drop-shadow', value: rawArgs, raw: token.raw });
+    result.warnings.push(`drop-shadow: invalid shadow arguments '${rawArgs}'`);
+    return;
   }
-  const tokens = trimmed === '' ? [] : trimmed.split(/\s+/);
-  if (tokens.length > 1) {
-    throw new RangeError(`${name}() expects at most one argument, got '${rawArgs}'`);
+  pushUnsupported(result, token.name || 'malformed', token.raw);
+  result.warnings.push(`${token.name || 'filter'}: invalid filter function '${token.raw}'`);
+}
+
+/**
+ * Parse a CSS filter chain string through canonical `parseFilterList`
+ * (air-style/values.mjs) and return the legacy summary/functions shape.
+ * `functions[]` entries are `{ name, value, raw }` with numeric values for
+ * colour/blur/hue-rotate/opacity functions, the canonical structured record
+ * (`{ type:'drop-shadow', offsetX, offsetY, blur, color }`) for drop-shadow and
+ * the URL string for `url()`. Invalid tokens are reported per function in
+ * `unsupported[]`/`warnings[]` (fail-closed, keeping valid siblings for
+ * diagnostics), `url()` is recorded as unsupported because no SVG filter graph
+ * is executable, and an over-budget colour chain (> FILTER_MAX_OPS matrix
+ * steps) reports `chain>8`.
+ */
+export function parseCssFilter(input, options = {}) {
+  const result = createEmptyFilterParse();
+  const opts = options && typeof options === 'object' ? options : {};
+  const source = input === undefined || input === null ? 'none' : String(input).trim();
+  if (source === '' || source.toLowerCase() === 'none') {
+    return result;
   }
-  if (tokens.length === 0) {
-    // W3C Filter Effects 6.1: blur() default when omitted is 0px; hue-rotate() defaults to 0deg.
-    if (name === 'hue-rotate') return 0;
-    if (name === 'blur') return 0;
-    return 1;
+
+  const canonicalOpts = {};
+  if (opts.currentColor !== undefined) canonicalOpts.currentColor = opts.currentColor;
+  if (opts.lengthCtx !== undefined) canonicalOpts.lengthCtx = opts.lengthCtx;
+
+  const tokens = splitCssFilterTokens(source);
+  const canonicalChain = parseFilterList(source, canonicalOpts);
+  if (Array.isArray(canonicalChain)) {
+    const fnTokens = tokens.filter((token) => token.type === 'fn');
+    if (fnTokens.length === canonicalChain.length) {
+      for (let i = 0; i < canonicalChain.length; i += 1) {
+        mapCanonicalFilterStep(result, canonicalChain[i], fnTokens[i].raw, opts);
+      }
+    } else {
+      for (const step of canonicalChain) mapCanonicalFilterStep(result, step, '', opts);
+    }
+  } else {
+    for (const token of tokens) {
+      if (token.type === 'error') {
+        pushUnsupported(result, token.detail, token.name || 'malformed');
+        continue;
+      }
+      const parsedToken = parseFilterList(token.raw, canonicalOpts);
+      if (Array.isArray(parsedToken)) {
+        for (const step of parsedToken) mapCanonicalFilterStep(result, step, token.raw, opts);
+      } else {
+        recordInvalidFilterToken(result, token);
+      }
+    }
   }
-  const token = tokens[0];
-  if (name === 'blur') {
-    if (token.toLowerCase() === '0') return 0;
-    const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px)?$/i.exec(token);
-    if (!m) throw new RangeError(`blur() expects a non-negative px length, got '${token}'`);
-    const px = Number(m[1]);
-    if (!Number.isFinite(px) || px < 0) throw new RangeError(`blur() radius must be >= 0, got '${token}'`);
-    return px;
+
+  // M1028: the scalar summaries above are a diagnostic convenience only.
+  // Repeated same-function calls compose stepwise with a [0,1] clamp after
+  // every step (docs/03 9.2), which is NOT always the folded scalar above:
+  // contrast(2) then contrast(0.5) folds to contrast(1) = identity, but the
+  // stepwise chain maps v -> clamp(2v-0.5) -> 0.5*clamp(...) + 0.25. The
+  // authoritative per-step semantics live in `functions[]`/`steps`.
+  result.hueRotate = result.hueRotateDeg;
+  const matrixOpCount = result.functions.filter((fn) => COLOR_MATRIX_FUNCTIONS.has(fn.name)).length;
+  if (matrixOpCount > FILTER_MAX_OPS) {
+    const label = `chain>${FILTER_MAX_OPS}`;
+    result.warnings.push(label);
+    if (opts.enforceMaxOps !== false) {
+      pushUnsupported(result, label, label);
+    }
   }
-  if (name === 'hue-rotate') return parseAngleDegrees(token, 'hue-rotate');
-  if (name === 'grayscale' || name === 'sepia' || name === 'invert' || name === 'opacity') {
-    return clamp01(parseAmountToken(token, name));
+  return result;
+}
+
+export function parseCssFilterChain(input, options = {}) {
+  return parseCssFilter(input, options);
+}
+
+function normalizeParsedFilter(value) {
+  if (!value || typeof value !== 'object') return parseCssFilter('none');
+  if (Array.isArray(value.functions)) {
+    const base = parseCssFilter('none');
+    return { ...base, ...value };
   }
-  const num = parseAmountToken(token, name);
-  if (num < 0) throw new RangeError(`${name}() argument must be >= 0, got '${token}'`);
-  return num;
+  return parseCssFilter('none');
+}
+
+function pushUnsupported(result, name, raw) {
+  const entry = String(name);
+  if (!result.unsupported.includes(entry)) result.unsupported.push(entry);
+  result.supported = false;
+  void raw;
 }
 
 function parseAmountToken(token, label) {
