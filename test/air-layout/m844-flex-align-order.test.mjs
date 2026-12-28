@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { el, layout } from './helpers.mjs';
-import { LAYOUT_SPEC } from '../../src/air-layout/js-layout.mjs';
 
 function xyz(res, node) {
   const b = res.nodes.get(node);
@@ -67,25 +66,6 @@ test('M844: align-self stretch in column flex widens an auto-width item only', (
   });
   assert.deepEqual(xyz(res, a), [0, 0, 200, 20]);
   assert.deepEqual(xyz(res, b), [0, 20, 60, 20]);
-});
-
-test('M844: align-self via node.style string field (no hooks)', () => {
-  const a = el({ width: 50, height: 20 });
-  const b = el({ width: 50, height: 20 });
-  a.style = 'align-self: end';
-  const root = el({ display: 'flex', width: 200, height: 80, alignItems: 'flex-start' }, [a, b]);
-  const res = layout(root);
-  assert.deepEqual(xyz(res, a), [0, 60, 50, 20]);
-  assert.deepEqual(xyz(res, b), [50, 0, 50, 20]);
-});
-
-test('M844: align-self via getFlexStyle object with kebab keys', () => {
-  const a = el({ width: 50, height: 20 });
-  const root = el({ display: 'flex', width: 200, height: 80, alignItems: 'flex-start' }, [a]);
-  const res = layout(root, {
-    getFlexStyle: (n) => (n === a ? { 'align-self': 'center' } : null),
-  });
-  assert.deepEqual(xyz(res, a), [0, 30, 50, 20]);
 });
 
 test('M844: align-content center packs wrapped lines in the middle of the definite-height container', () => {
@@ -188,16 +168,6 @@ test('M844: order drives line breaking in a wrapping row container', () => {
   assert.deepEqual(xyz(res, c), [0, 0, 60, 20]);
   assert.deepEqual(xyz(res, a), [60, 0, 60, 20]);
   assert.deepEqual(xyz(res, b), [0, 20, 60, 20]);
-});
-
-test('M844: order via node.style string field reorders column items', () => {
-  const a = el({ height: 20 });
-  const b = el({ height: 20 });
-  b.style = 'order: -1';
-  const root = el({ display: 'flex', flexDirection: 'column', width: 100 }, [a, b]);
-  const res = layout(root);
-  assert.deepEqual(xyz(res, b), [0, 0, 100, 20]);
-  assert.deepEqual(xyz(res, a), [0, 20, 100, 20]);
 });
 
 test('M844: invalid order values fall back to document order', () => {
@@ -438,10 +408,4 @@ test('M844 P2-1: Proxy order with throwing get trap falls back to order 0', () =
   });
   assert.equal(res.nodes.get(a).x, 0);
   assert.equal(res.nodes.get(b).x, 50);
-});
-
-test('M844: LAYOUT_SPEC documents the flex channels and auto-repeat rule', () => {
-  assert.match(LAYOUT_SPEC.flexStyleVia, /M844/);
-  assert.match(LAYOUT_SPEC.flexStyleVia, /getFlexStyle/);
-  assert.match(LAYOUT_SPEC.gridAutoRepeat, /M844/);
 });

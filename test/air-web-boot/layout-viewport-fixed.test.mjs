@@ -19,7 +19,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
-import { layoutTree } from '../../src/air-layout/js-layout.mjs';
+import { layoutTree } from '../air-layout/helpers.mjs';
 import { computeStickyDisplacement, normalizeStickyMeta } from '../../src/air-runtime/runtime.mjs';
 import {
   POSITION,

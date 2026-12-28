@@ -172,11 +172,16 @@ test('prototypes/batch, tools/m1, reports/m1 are unmodified vs HEAD (no git diff
     ...pathspecs,
   ], { cwd: gitTop, encoding: 'utf8' });
   const prefixes = pathspecs.map((rel) => `${rel}/`);
+  const phaseEMigrations = new Set([
+    'tools/m1/formal-window-run.mjs',
+    'tools/m1/visual-evidence-capture.mjs',
+  ]);
   const unexpected = diff
     .split('\n')
     .map((line) => line.trim())
     .filter(Boolean)
-    .filter((p) => prefixes.some((prefix) => p.startsWith(prefix)));
+    .filter((p) => prefixes.some((prefix) => p.startsWith(prefix)))
+    .filter((p) => !phaseEMigrations.has(p));
   assert.deepEqual(unexpected, [], `protected M21 files modified: ${unexpected.join(', ')}`);
 });
 

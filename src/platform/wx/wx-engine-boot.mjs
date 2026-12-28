@@ -27,7 +27,25 @@ import {
   instantiateWxWasm,
   validateWasmExports,
 } from './wx-wasm-loader.mjs';
-import { loadFontShaper as defaultLoadFontShaper } from '../../font-shaper-rs/index.mjs';
+import { createFontShaperAsync } from '../../air-font/font-shaper.mjs';
+
+async function defaultLoadFontShaper(wasmSource) {
+  if (wasmSource && typeof wasmSource === 'object') {
+    if (typeof wasmSource.fs_parse_face === 'function') {
+      return createFontShaperAsync({ exports: wasmSource });
+    }
+    if (wasmSource.exports && typeof wasmSource.exports.fs_parse_face === 'function') {
+      return createFontShaperAsync({ exports: wasmSource.exports });
+    }
+  }
+  if (wasmSource instanceof Uint8Array
+    || wasmSource instanceof ArrayBuffer
+    || ArrayBuffer.isView(wasmSource)
+    || (typeof WebAssembly !== 'undefined' && wasmSource instanceof WebAssembly.Module)) {
+    return createFontShaperAsync({ wasmBytes: wasmSource });
+  }
+  throw new TypeError('loadFontShaper expects wasm exports, instance, Module, or bytes');
+}
 
 export const WX_ENGINE_BOOT_SCHEMA_VERSION = 'audit-wx-engine-boot/1';
 export const WX_ENGINE_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';

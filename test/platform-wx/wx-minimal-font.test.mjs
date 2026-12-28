@@ -1,7 +1,7 @@
 // M478: build-wx 构建期生成式探针字体（--probe-font minimal）。
 // 纯 Node（L1-static-file-bytes-only / L1-static-host-shim）：
 // - tools/wx-build/minimal-font.mjs 生成确定性 400 B 最小合法 TTF（与
-//   test/font-shaper-rs/fixture.mjs 逐字节相同），自有 FontShaper wasm
+//   test/air-font/fixture.mjs 逐字节相同），自有 FontShaper wasm
 //   openFont/getAdvance 实测可解析；
 // - build-wx --probe-font minimal 写入 fonts/minimal.ttf，走既有 fontAsset
 //   目标路径守卫与 copiedAssets {kind:'font'} 记录，launcher FONT_PATH /
@@ -20,8 +20,8 @@ import vm from 'node:vm';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
-import { buildMinimalTtf as buildFixtureMinimalTtf } from '../font-shaper-rs/fixture.mjs';
+import { createFontShaperAsync } from '../../src/air-font/font-shaper.mjs';
+import { buildMinimalTtf as buildFixtureMinimalTtf } from '../air-font/fixture.mjs';
 import { PROBE_FONT_VARIANTS, buildMinimalTtf, buildProbeFont } from '../../tools/wx-build/minimal-font.mjs';
 import {
   WX_BUILD_MARKER_FILE,
@@ -107,7 +107,7 @@ test('M478 minimal probe font: pure-JS deterministic 400 B sfnt byte-identical t
   assert.deepEqual(
     Buffer.from(a),
     Buffer.from(buildFixtureMinimalTtf()),
-    'tools/wx-build/minimal-font.mjs must stay byte-identical to test/font-shaper-rs/fixture.mjs',
+    'tools/wx-build/minimal-font.mjs must stay byte-identical to test/air-font/fixture.mjs',
   );
 
   // sfnt 目录：0x00010000 + 8 表（cmap/glyf/head/hhea/hmtx/kern/loca/maxp，按 tag 排序）。
@@ -138,7 +138,7 @@ test('M478 minimal probe font: pure-JS deterministic 400 B sfnt byte-identical t
 test('M478 minimal probe font is accepted by FontShaper openFont/getAdvance (audit_font_shaper.wasm)', async () => {
   const wasmBytes = fs.readFileSync(FONT_SHAPER_WASM_PATH);
   assert.ok(wasmBytes.byteLength > 1000, 'committed audit_font_shaper.wasm must exist');
-  const shaper = await loadFontShaper(new Uint8Array(wasmBytes));
+  const shaper = await createFontShaperAsync({ wasmBytes: new Uint8Array(wasmBytes) });
   const meta = shaper.openFont(buildProbeFont('minimal'), { fontSizePx: 16 });
   assert.equal(meta.unitsPerEm, 1000);
   assert.equal(meta.fontSizePx, 16);

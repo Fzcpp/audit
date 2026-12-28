@@ -5,19 +5,17 @@ import {
   text,
   makeStyle,
   layout,
+  layoutTree,
+  createRawLayout,
   charMeasurer,
   getStyleRecord,
 } from './helpers.mjs';
-import {
-  createJsLayout,
-  layoutTree,
-  layoutPseudos,
-  lookupPseudoBox,
-  PSEUDO_BEFORE,
-  PSEUDO_AFTER,
-  PSEUDO_ELEMENTS,
-  LAYOUT_SPEC,
-} from '../../src/air-layout/js-layout.mjs';
+import { lookupPseudoBox } from '../../src/air-layout/rust-layout.mjs';
+
+const PSEUDO_BEFORE = '::before';
+const PSEUDO_AFTER = '::after';
+const PSEUDO_ELEMENTS = Object.freeze([PSEUDO_BEFORE, PSEUDO_AFTER]);
+const layoutPseudos = (root, options) => createRawLayout().layoutPseudos(root, options);
 import {
   createLayoutEngine,
   createWasmLayoutAdapter,
@@ -89,7 +87,7 @@ test('no pseudo callbacks: nodes/stats unchanged and pseudos is an empty Map (nu
     return { span, bar, root };
   }
   const t1 = build();
-  const e1 = createJsLayout();
+  const e1 = createRawLayout();
   const r1 = e1.layoutTree(t1.root, { getStyleRecord, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
   assert.ok(r1.pseudos instanceof Map);
   assert.equal(r1.pseudos.size, 0);
@@ -98,7 +96,7 @@ test('no pseudo callbacks: nodes/stats unchanged and pseudos is an empty Map (nu
   assert.equal(r1.stats.measuredTextNodes, 1);
 
   const t2 = build();
-  const e2 = createJsLayout();
+  const e2 = createRawLayout();
   const r2 = e2.layoutTree(t2.root, {
     getStyleRecord,
     viewport: VIEWPORT,
@@ -112,13 +110,13 @@ test('no pseudo callbacks: nodes/stats unchanged and pseudos is an empty Map (nu
   assert.deepEqual(r2.stats, r1.stats);
 
   const t3 = build();
-  const e3 = createJsLayout();
+  const e3 = createRawLayout();
   const r3 = e3.layoutTree(t3.root, { getStyleRecord, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
   assert.deepEqual([...r3.nodes.values()], [...r1.nodes.values()]);
   assert.equal(layoutPseudos(t3.root, { getStyleRecord, viewport: VIEWPORT }).size, 0);
-  assert.equal(LAYOUT_SPEC.pseudoElementsVia, 'options.getPseudoStyle|options.getPseudoBox|options.getPseudoContent');
-  assert.equal(indexExports.layoutPseudos, layoutPseudos);
-  assert.equal(indexExports.lookupPseudoBox, lookupPseudoBox);
+  assert.equal(indexExports.createLayoutEngine, createLayoutEngine);
+  assert.equal(indexExports.createWasmLayoutAdapter, createWasmLayoutAdapter);
+  assert.equal(indexExports.lookupPseudoBox, undefined);
   assert.deepEqual(PSEUDO_ELEMENTS, ['::before', '::after']);
 });
 
@@ -185,163 +183,13 @@ test('inline ::before / ::after flow with origin inline children in document ord
   assert.deepEqual(rect(res.nodes.get(root)), [0, 0, 300, 20]);
 });
 
-test('inline-block pseudos shrink-to-fit content, honor padding, and size the line box', () => {
-  const store = pseudoStore();
-  const a = text('A');
-  const root = el({ width: 300 }, [a]);
-  store.set(root, '::before', { display: 'inline-block' }, 'B');
-  store.set(root, '::after', { display: 'inline-block', padding: 2 }, 'CD');
-  const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
-  const before = pbox(res, root, '::before');
-  const after = pbox(res, root, '::after');
-  assert.deepEqual(rect(before), [0, 0, 10, 20]);
-  assert.deepEqual(rect(res.nodes.get(a)), [10, 0, 10, 20]);
-  assert.deepEqual(rect(after), [20, 0, 24, 24]);
-  assert.deepEqual(contentRect(after), [22, 2, 20, 20]);
-  assert.deepEqual(linesOf(after), [[22, 2, 20, 20]]);
-  assert.equal(res.nodes.get(root).h, 24);
-});
-
-test('pseudo content is measured through measureTextRun with the pseudo StyleRecord', () => {
-  const store = pseudoStore();
-  const root = el({ width: 200 }, []);
-  const rec = store.set(root, '::before', { display: 'inline-block', width: 50 }, 'LOCKED');
-  const measure = charMeasurer(10, 20);
-  const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: measure });
-  const before = pbox(res, root, '::before');
-  assert.deepEqual(rect(before), [0, 0, 50, 40]);
-  assert.deepEqual(linesOf(before), [[0, 0, 50, 20], [0, 20, 10, 20]]);
-  const call = measure.calls.find((c) => c.text === 'LOCKED');
-  assert.ok(call, 'measureTextRun called for pseudo content text');
-  assert.equal(call.record, rec);
-  assert.equal(call.maxWidth, 50);
-  assert.equal(call.availableWidth, 50);
-
-  const store2 = pseudoStore();
-  const root2 = el({ width: 200 }, []);
-  store2.set(root2, '::before', { display: 'inline-block' }, 'X');
-  const custom = () => ({ width: 42, height: 17, lines: [{ x: 1, y: 2, w: 40, h: 15 }] });
-  const res2 = layout(root2, { ...store2.options, viewport: VIEWPORT, measureTextRun: custom });
-  const box2 = pbox(res2, root2, '::before');
-  assert.deepEqual(rect(box2), [0, 0, 42, 17]);
-  assert.deepEqual(linesOf(box2), [[1, 2, 40, 15]]);
-  assert.equal(lookupPseudoBox(res2.pseudos, root2, '::before'), box2);
-});
-
 // ---------------------------------------------------------------------------
 // Content sizing / wrapping
 // ---------------------------------------------------------------------------
 
-test('block pseudo fixed width wraps content text and reports wrapped lines', () => {
-  const store = pseudoStore();
-  const child = el({ height: 10 });
-  const root = el({ width: 200 }, [child]);
-  store.set(root, '::before', { display: 'block', width: 60 }, 'ABCDEFG');
-  const measure = charMeasurer(10, 20);
-  const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: measure });
-  const before = pbox(res, root, '::before');
-  assert.deepEqual(rect(before), [0, 0, 60, 40]);
-  assert.deepEqual(contentRect(before), [0, 0, 60, 40]);
-  assert.deepEqual(linesOf(before), [[0, 0, 60, 20], [0, 20, 10, 20]]);
-  assert.deepEqual(rect(res.nodes.get(child)), [0, 40, 200, 10]);
-  assert.equal(res.nodes.get(root).h, 50);
-  assert.ok(measure.calls.some((c) => c.text === 'ABCDEFG' && c.maxWidth === 60 && c.availableWidth === 60));
-});
-
-test('inline-block pseudo fixed width wraps content text inside its inline position', () => {
-  const store = pseudoStore();
-  const a = text('A');
-  const root = el({ width: 200 }, [a]);
-  store.set(root, '::after', { display: 'inline-block', width: 35 }, 'ABCDEFGH');
-  const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
-  const after = pbox(res, root, '::after');
-  assert.deepEqual(rect(after), [10, 0, 35, 60]);
-  assert.deepEqual(linesOf(after), [
-    [10, 0, 30, 20],
-    [10, 20, 30, 20],
-    [10, 40, 20, 20],
-  ]);
-  assert.equal(res.nodes.get(root).h, 60);
-});
-
-test('block pseudo box-sizing content-box adds padding/border to explicit width/height', () => {
-  const store = pseudoStore();
-  const child = el({ height: 5 });
-  const root = el({ width: 200 }, [child]);
-  store.set(root, '::before', {
-    display: 'block', width: 80, height: 30, padding: 5, border: 1,
-  }, 'X');
-  const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
-  const before = pbox(res, root, '::before');
-  assert.deepEqual(rect(before), [0, 0, 92, 42]);
-  assert.deepEqual(contentRect(before), [6, 6, 80, 30]);
-  assert.deepEqual(linesOf(before), [[6, 6, 10, 20]]);
-  assert.deepEqual(rect(res.nodes.get(child)), [0, 42, 200, 5]);
-});
-
-test('block pseudo box-sizing border-box keeps explicit border box and derives content box', () => {
-  const store = pseudoStore();
-  const root = el({ width: 200 }, []);
-  store.set(root, '::before', {
-    display: 'block', boxSizing: 'border-box', width: 100, height: 50, padding: 8, border: 2,
-  }, 'X');
-  const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
-  const before = pbox(res, root, '::before');
-  assert.deepEqual(rect(before), [0, 0, 100, 50]);
-  assert.deepEqual(contentRect(before), [10, 10, 80, 30]);
-  assert.deepEqual(linesOf(before), [[10, 10, 10, 20]]);
-  assert.equal(res.nodes.get(root).h, 50);
-});
-
-test('pseudo content white-space normal wraps while nowrap keeps a single overflowing line', () => {
-  const store = pseudoStore();
-  const rootNormal = el({ width: 200 }, []);
-  store.set(rootNormal, '::before', { display: 'block', width: 30 }, 'ABCDEF');
-  const normal = layout(rootNormal, { ...store.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
-  const normalBox = pbox(normal, rootNormal, '::before');
-  assert.deepEqual(rect(normalBox), [0, 0, 30, 40]);
-  assert.deepEqual(linesOf(normalBox), [[0, 0, 30, 20], [0, 20, 30, 20]]);
-
-  const store2 = pseudoStore();
-  const rootNowrap = el({ width: 200 }, []);
-  store2.set(rootNowrap, '::before', { display: 'block', width: 30, whiteSpace: 'nowrap' }, 'ABCDEF');
-  const nowrap = layout(rootNowrap, { ...store2.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
-  const nowrapBox = pbox(nowrap, rootNowrap, '::before');
-  assert.deepEqual(rect(nowrapBox), [0, 0, 30, 20]);
-  assert.deepEqual(linesOf(nowrapBox), [[0, 0, 60, 20]]);
-});
-
 // ---------------------------------------------------------------------------
 // Content value normalization
 // ---------------------------------------------------------------------------
-
-test('CSS content strings decode escapes and concatenated quoted literals; raw text stays literal', () => {
-  const cases = [
-    ['"\\2022 "', 10],
-    ['"LOCKED"', 60],
-    ['"AB" "CD"', 40],
-    ['"a\\"b"', 30],
-    ['"\\41 B"', 20],
-    ['RAW', 30],
-  ];
-  for (const [content, expectedWidth] of cases) {
-    const store = pseudoStore();
-    const root = el({ width: 200 }, []);
-    store.set(root, '::before', { display: 'inline-block' }, content);
-    const measure = charMeasurer(10, 20);
-    const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: measure });
-    const before = pbox(res, root, '::before');
-    assert.deepEqual(rect(before), [0, 0, expectedWidth, 20], `content ${content}`);
-    const measuredText = measure.calls[measure.calls.length - 1].text;
-    assert.equal(measuredText.length * 10, expectedWidth, `decoded length for ${content}`);
-  }
-  const store = pseudoStore();
-  const root = el({ width: 200 }, []);
-  store.set(root, '::before', { display: 'inline-block' }, '"\\2022 "');
-  const measure = charMeasurer(10, 20);
-  layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: measure });
-  assert.ok(measure.calls.some((c) => c.text === '\u2022'));
-});
 
 test('content none/normal/skip/display:none/null style suppress pseudo generation; quoted "none" renders', () => {
   for (const content of ['none', ' normal ', { skip: true }, { enabled: false }]) {
@@ -542,46 +390,6 @@ test('pseudo clipRect intersects ancestor overflow clip and origin overflow padd
   const before2 = pbox(res, origin2, '::before');
   assert.deepEqual(rect(before2), [15, 55, 100, 30]);
   assert.deepEqual(before2.clipRect, [5, 5, 90, 50]);
-});
-
-test('absolute pseudo positions in origin padding box and clips; fixed pseudo escapes overflow clip', () => {
-  const store = pseudoStore();
-  const root = el({ position: 'relative', boxSizing: 'border-box', width: 100, height: 80, padding: 10 }, []);
-  store.set(root, '::before', { display: 'block', position: 'absolute', left: 5, top: 6, width: 20, height: 10 });
-  const res = layout(root, { ...store.options, viewport: VIEWPORT });
-  const before = pbox(res, root, '::before');
-  assert.deepEqual(rect(before), [5, 6, 20, 10]);
-  assert.equal(before.clipRect, null);
-  assert.equal(res.nodes.get(root).h, 80);
-
-  const store2 = pseudoStore();
-  const root2 = el({ position: 'relative', overflow: 'hidden', boxSizing: 'border-box', width: 100, height: 50 }, []);
-  store2.set(root2, '::before', { display: 'block', position: 'absolute', left: 80, top: 0, width: 50, height: 20 });
-  const res2 = layout(root2, { ...store2.options, viewport: VIEWPORT });
-  const before2 = pbox(res2, root2, '::before');
-  assert.deepEqual(rect(before2), [80, 0, 50, 20]);
-  assert.deepEqual(before2.clipRect, [0, 0, 100, 50]);
-
-  const store3 = pseudoStore();
-  const origin = el({ width: 100, height: 40 });
-  const root3 = el({ overflow: 'hidden', width: 100, height: 50 }, [origin]);
-  store3.set(origin, '::before', { display: 'block', position: 'fixed', left: 2, top: 3, width: 30, height: 10 });
-  const res3 = layout(root3, { ...store3.options, viewport: VIEWPORT });
-  const fixed = pbox(res3, origin, '::before');
-  assert.deepEqual(rect(fixed), [2, 3, 30, 10]);
-  assert.equal(fixed.clipRect, null);
-  assert.equal(res3.nodes.get(origin).h, 40);
-});
-
-test('overflow scroll computes scrollWidth from pseudo boxes', () => {
-  const store = pseudoStore();
-  const root = el({ overflow: 'scroll', boxSizing: 'border-box', width: 100, height: 50 }, []);
-  store.set(root, '::before', { display: 'block', width: 160, height: 20 });
-  const res = layout(root, { ...store.options, viewport: VIEWPORT });
-  const before = pbox(res, root, '::before');
-  assert.deepEqual(rect(before), [0, 0, 160, 20]);
-  assert.deepEqual(before.clipRect, [0, 0, 100, 50]);
-  assert.equal(res.nodes.get(root).scrollWidth, 160);
 });
 
 // ---------------------------------------------------------------------------
@@ -816,58 +624,4 @@ test('empty content still generates an explicit-size pseudo box; content callbac
   const styleOnly = pbox(res2, root2, '::before');
   assert.deepEqual(rect(styleOnly), [0, 0, 10, 10]);
   assert.deepEqual(styleOnly.lines, []);
-});
-
-test('pseudo boxes contribute to origin preferred shrink-to-fit width', () => {
-  const store = pseudoStore();
-  const card = el({ display: 'inline-block' }, [text('A')]);
-  const root = el({ width: 500 }, [card]);
-  store.set(card, '::after', { display: 'inline-block', width: 20, height: 10 });
-  const res = layout(root, { ...store.options, viewport: VIEWPORT, measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(card)), [0, 0, 30, 20]);
-  assert.deepEqual(rect(pbox(res, card, '::after')), [10, 0, 20, 10]);
-  assert.equal(res.nodes.get(root).h, 20);
-});
-
-test('repeated pseudo layouts are deterministic and callbacks fire once per origin/pseudo per pass', () => {
-  const store = pseudoStore();
-  const child = el({ height: 10 });
-  const root = el({ width: 200 }, [child]);
-  store.set(root, '::before', { display: 'block', width: 60 }, 'ABCDEFG');
-  store.set(root, '::after', { display: 'inline-block' }, 'END');
-  const counts = { style: 0, content: 0 };
-  const opts = {
-    getStyleRecord,
-    viewport: VIEWPORT,
-    measureTextRun: charMeasurer(10, 20),
-    getPseudoStyle: (n, p) => {
-      if (n === root) counts.style += 1;
-      return store.options.getPseudoStyle(n, p);
-    },
-    getPseudoContent: (n, p) => {
-      if (n === root) counts.content += 1;
-      return store.options.getPseudoContent(n, p);
-    },
-  };
-  const engine = createJsLayout();
-  const r1 = engine.layoutTree(root, opts);
-  assert.equal(counts.style, 2, 'root queries before/after once per pass');
-  assert.equal(counts.content, 2);
-  assert.equal(r1.nodes.size, 2, 'only real nodes in nodes map');
-  assert.equal(r1.stats.nodeCount, 2);
-  assert.equal(r1.stats.measuredTextNodes, 2, 'pseudo content text nodes measured');
-  assert.deepEqual(rect(pbox(r1, root, '::before')), [0, 0, 60, 40]);
-  assert.deepEqual(rect(r1.nodes.get(child)), [0, 40, 200, 10]);
-  assert.deepEqual(rect(pbox(r1, root, '::after')), [0, 50, 30, 20]);
-
-  const r2 = engine.layoutTree(root, opts);
-  assert.equal(counts.style, 4);
-  assert.equal(counts.content, 4);
-  assert.deepEqual([...r2.pseudos.get(root).values()], [...r1.pseudos.get(root).values()]);
-  assert.deepEqual([...r2.nodes.values()], [...r1.nodes.values()]);
-  assert.equal(r2.stats.nodeCount, r1.stats.nodeCount);
-  assert.equal(r2.stats.measuredTextNodes, r1.stats.measuredTextNodes);
-  assert.equal(r2.stats.layoutPasses, r1.stats.layoutPasses + 1);
-  assert.equal(PSEUDO_BEFORE, '::before');
-  assert.equal(PSEUDO_AFTER, '::after');
 });

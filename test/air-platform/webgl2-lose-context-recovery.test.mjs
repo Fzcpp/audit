@@ -5,9 +5,7 @@ import { createBrowserHost } from '../../src/air-platform/browser-host.mjs';
 import { createFakeEnv, createMockGl } from './helpers.mjs';
 
 // M988 host-side hardening: browser-host caches ONE screen gl. If that
-// context reports lost, getWebGL2Context must not keep handing it out;
-// and getIsolatedWebGL2Context must give every non-screen element its
-// own native context so a probe's loseContext stays on the probe.
+// context reports lost, getWebGL2Context must not keep handing it out.
 
 function makeLoseableGl(canvas, label) {
   const gl = createMockGl();
@@ -87,57 +85,4 @@ test('M988 injected lost gl fails closed instead of being handed out', () => {
   gl.getExtension = () => ({ loseContext() {}, restoreContext() {} });
   const host = createBrowserHost(createFakeEnv(), { gl });
   assert.throws(() => host.getWebGL2Context(), /WebGL2 required: no fallback/);
-});
-
-test('M988 getIsolatedWebGL2Context isolates per element and probe loss spares the screen', () => {
-  const env = createFakeEnv();
-  // Give every minted canvas its own loseable gl so identity/loss are real.
-  const minted = [];
-  const originalCreate = env.document.createElement.bind(env.document);
-  env.document.createElement = (tag) => {
-    const canvas = originalCreate(tag);
-    if (tag === 'canvas') {
-      const gl = makeLoseableGl(canvas, `minted-${minted.length}`);
-      gl.canvas = canvas;
-      canvas.getContext = (kind) => (kind === 'webgl2' ? gl : null);
-      minted.push(canvas);
-    }
-    return canvas;
-  };
-  const host = createBrowserHost(env);
-  const screen = host.getScreenCanvas();
-  const screenGl = host.getWebGL2Context();
-
-  const probeA = { id: 'probe-a' };
-  const probeB = { id: 'probe-b' };
-  const glA = host.getIsolatedWebGL2Context(probeA);
-  const glB = host.getIsolatedWebGL2Context(probeB);
-  assert.ok(glA && glB);
-  assert.notEqual(glA, screenGl, 'isolated context is never the screen gl');
-  assert.notEqual(glA, glB, 'different elements get different contexts');
-  assert.equal(host.getIsolatedWebGL2Context(probeA), glA, 'same element keeps the same gl');
-  assert.equal(host.getIsolatedWebGL2Context(probeB), glB);
-
-  // Every isolated mint used a detached canvas, never the screen canvas.
-  for (const call of env.__record.getContextCalls) {
-    if (call.canvas !== screen) assert.notEqual(call.canvas, screen);
-  }
-
-  glA.getExtension('WEBGL_lose_context').loseContext();
-  assert.equal(glA.isContextLost(), true);
-  assert.equal(screenGl.isContextLost(), false, 'screen survives isolated probe loss');
-  assert.equal(host.getWebGL2Context(), screenGl, 'screen cache untouched');
-
-  // Lost isolated entry is dropped and re-minted on next request.
-  const glA2 = host.getIsolatedWebGL2Context(probeA);
-  assert.ok(glA2);
-  assert.notEqual(glA2, glA, 'lost isolated context is replaced');
-  assert.equal(glA2.isContextLost(), false);
-  assert.equal(glB.isContextLost(), false, 'sibling probe context unaffected');
-});
-
-test('M988 getIsolatedWebGL2Context validates its element argument', () => {
-  const host = createBrowserHost(createFakeEnv());
-  assert.throws(() => host.getIsolatedWebGL2Context(null), TypeError);
-  assert.throws(() => host.getIsolatedWebGL2Context('canvas'), TypeError);
 });

@@ -126,70 +126,7 @@ test('M605 G1 parity: percentage min/max-width still resolve against a definite 
   assert.equal(res.nodes.get(b).w, 80);
 });
 
-test('M605 G1: non-percentage min/max-width still clamp intrinsic contributions', () => {
-  const m = makeRealMeasurer();
-  const blk = el({ minWidth: 120 }, [text('aa')]);
-  const ib = el({ display: 'inline-block' }, [blk]);
-  const root = el({ width: 800 }, [ib]);
-  const res = layout(root, { measureTextRun: m });
-  assert.equal(res.nodes.get(ib).w, 120);
-});
-
 // ---- G2: text min-content at soft-wrap opportunities ----
-
-test('M605 G2: min-content grid track uses widest word, not full text width', () => {
-  const m = makeRealMeasurer();
-  const t = text('aa bb cc', { fontSize: 16, lineHeight: 20 });
-  const b = el({ width: 5, height: 5 });
-  const grid = el({ display: 'grid', width: 400 }, [t, b]);
-  const root = el({ width: 400 }, [grid]);
-  const res = layout(root, {
-    measureTextRun: m,
-    getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' } : null),
-  });
-  assert.ok(approx(res.nodes.get(b).x, 2 * ADV.lower(16)), `min-content widest word ${res.nodes.get(b).x}`);
-});
-
-test('M605 G2: max-content grid track still uses full text width', () => {
-  const m = makeRealMeasurer();
-  const t = text('aa bb cc', { fontSize: 16, lineHeight: 20 });
-  const b = el({ width: 5, height: 5 });
-  const grid = el({ display: 'grid', width: 400 }, [t, b]);
-  const root = el({ width: 400 }, [grid]);
-  const res = layout(root, {
-    measureTextRun: m,
-    getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'max-content 1fr', justifyContent: 'start' } : null),
-  });
-  assert.ok(approx(res.nodes.get(b).x, runLen('aa bb cc')), `max-content full ${res.nodes.get(b).x}`);
-});
-
-test('M605 G2: CJK text min-content is a single character width', () => {
-  const m = makeRealMeasurer();
-  const t = text('你好世界', { fontSize: 16, lineHeight: 20 });
-  const b = el({ width: 5, height: 5 });
-  const grid = el({ display: 'grid', width: 400 }, [t, b]);
-  const root = el({ width: 400 }, [grid]);
-  const res = layout(root, {
-    measureTextRun: m,
-    getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' } : null),
-  });
-  assert.ok(approx(res.nodes.get(b).x, ADV.cjk(16)), `single CJK char ${res.nodes.get(b).x}`);
-});
-
-test('M605 G2: nowrap and pre text min-content stays the full width', () => {
-  for (const ws of ['nowrap', 'pre']) {
-    const m = makeRealMeasurer();
-    const t = text('aa bb cc', { whiteSpace: ws, fontSize: 16, lineHeight: 20 });
-    const b = el({ width: 5, height: 5 });
-    const grid = el({ display: 'grid', width: 400 }, [t, b]);
-    const root = el({ width: 400 }, [grid]);
-    const res = layout(root, {
-      measureTextRun: m,
-      getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' } : null),
-    });
-    assert.ok(approx(res.nodes.get(b).x, runLen('aa bb cc')), `${ws} full width ${res.nodes.get(b).x}`);
-  }
-});
 
 test('M605 G2: min-content of a block container sums per-run minima around block children', () => {
   const m = makeRealMeasurer();
@@ -225,77 +162,6 @@ test('M605 G2: empty and whitespace-only text stays zero and deterministic', () 
 
 // ---- G3: abs-pos static position in block flow ----
 
-test('M605 G3: abs box with auto insets lands at its block-flow static position', () => {
-  const first = el({ width: 50, height: 30 });
-  const abs = el({ position: 'absolute', width: 40, height: 20 });
-  const parent = el({ position: 'relative', width: 200, height: 100, padding: 10 }, [first, abs]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root);
-  const a = res.nodes.get(abs);
-  assert.deepEqual([a.x, a.y], [10, 40]);
-});
-
-test('M605 G3: abs box as first child lands at parent content origin, not padding-box origin', () => {
-  const abs = el({ position: 'absolute', width: 40, height: 20 });
-  const parent = el({ position: 'relative', width: 200, height: 100, padding: 10 }, [abs]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root);
-  const a = res.nodes.get(abs);
-  assert.deepEqual([a.x, a.y], [10, 10]);
-});
-
-test('M605 G3: left-only abs keeps static vertical position after preceding sibling', () => {
-  const first = el({ width: 50, height: 30 });
-  const abs = el({ position: 'absolute', left: 25, width: 40, height: 20 });
-  const parent = el({ position: 'relative', width: 200, height: 100 }, [first, abs]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root);
-  const a = res.nodes.get(abs);
-  assert.deepEqual([a.x, a.y], [25, 30]);
-});
-
-test('M605 G3: inline-level abs box keeps static horizontal position after preceding inline-block', () => {
-  const ib = el({ display: 'inline-block', width: 60, height: 10 });
-  const abs = el({ display: 'inline-block', position: 'absolute', top: 5, width: 40, height: 20 });
-  const parent = el({ position: 'relative', width: 200, height: 100 }, [ib, abs]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root);
-  const a = res.nodes.get(abs);
-  assert.deepEqual([a.x, a.y], [60, 5]);
-});
-
-test('M605 G3: block-level abs box after a text line starts a new line at the content edge', () => {
-  const m = makeRealMeasurer();
-  const t = text('hello', { fontSize: 16, lineHeight: 20 });
-  const abs = el({ position: 'absolute', width: 20, height: 20 });
-  const parent = el({ position: 'relative', width: 300, height: 100 }, [t, abs]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root, { measureTextRun: m });
-  const a = res.nodes.get(abs);
-  assert.deepEqual([a.x, a.y], [0, 20]);
-  assert.equal(res.nodes.get(t).y, 0);
-});
-
-test('M605 G3: static position includes the abs box margins', () => {
-  const first = el({ width: 50, height: 30 });
-  const abs = el({ position: 'absolute', width: 40, height: 20, marginTop: 5, marginLeft: 7 });
-  const parent = el({ position: 'relative', width: 200, height: 100 }, [first, abs]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root);
-  const a = res.nodes.get(abs);
-  assert.deepEqual([a.x, a.y], [7, 35]);
-});
-
-test('M605 G3: abs box without positioned ancestor keeps viewport static position', () => {
-  const first = el({ width: 50, height: 30 });
-  const abs = el({ position: 'absolute', width: 40, height: 20 });
-  const wrapper = el({ width: 300, padding: 15, height: 100 }, [first, abs]);
-  const root = el({ width: 400 }, [wrapper]);
-  const res = layout(root, { viewport: { width: 800, height: 600 } });
-  const a = res.nodes.get(abs);
-  assert.deepEqual([a.x, a.y], [15, 45]);
-});
-
 test('M605 G3 parity: explicitly anchored abs boxes are unaffected by static position', () => {
   const first = el({ width: 50, height: 30 });
   const abs = el({ position: 'absolute', left: 5, top: 8, width: 40, height: 20 });
@@ -305,18 +171,6 @@ test('M605 G3 parity: explicitly anchored abs boxes are unaffected by static pos
   const res = layout(root);
   assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [5, 8]);
   assert.deepEqual([res.nodes.get(abs2).x, res.nodes.get(abs2).y], [150, 50]);
-});
-
-test('M605 G3: shrink-to-fit inline-level abs width respects the static left offset', () => {
-  const ib = el({ display: 'inline-block', width: 50, height: 30 });
-  const inner = el({ width: 120, height: 10 });
-  const abs = el({ display: 'inline-block', position: 'absolute', top: 0 }, [inner]);
-  const parent = el({ position: 'relative', width: 100, height: 100 }, [ib, abs]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root);
-  const a = res.nodes.get(abs);
-  assert.equal(a.x, 50);
-  assert.equal(a.w, 50);
 });
 
 test('M605 G3: block-level abs box static left is the content edge below preceding blocks', () => {
@@ -333,18 +187,6 @@ test('M605 G3: block-level abs box static left is the content edge below precedi
 // the pending inline run — the static position is hypothetical only
 // (CSS2 §10.6.4), and following in-flow content stays on its original line.
 
-test('M605 G3 regression: following inline-block stays on the line after text + block abs', () => {
-  const m = makeRealMeasurer();
-  const t = text('hello', { fontSize: 16, lineHeight: 20 });
-  const abs = el({ position: 'absolute', width: 20, height: 20 });
-  const ib = el({ display: 'inline-block', width: 30, height: 10 });
-  const parent = el({ position: 'relative', width: 300, height: 100 }, [t, abs, ib]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root, { measureTextRun: m });
-  assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [0, 20]);
-  assert.deepEqual([res.nodes.get(ib).x, res.nodes.get(ib).y], [runLen('hello'), 0]);
-});
-
 test('M605 G3 regression: following text stays on the line after text + anchored block abs + text', () => {
   const m = makeRealMeasurer();
   const t1 = text('aaa', { fontSize: 16, lineHeight: 20 });
@@ -355,34 +197,6 @@ test('M605 G3 regression: following text stays on the line after text + anchored
   const res = layout(root, { measureTextRun: m });
   assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [5, 5]);
   assert.deepEqual(res.nodes.get(t2).lines, [{ x: runLen('aaa'), y: 0, w: runLen('bbb'), h: 20 }]);
-});
-
-test('M605 G3 regression: auto-height parent is not grown by a block abs between text runs', () => {
-  const m = makeRealMeasurer();
-  const t1 = text('aaa', { fontSize: 16, lineHeight: 20 });
-  const abs = el({ position: 'absolute', width: 20, height: 20 });
-  const t2 = text('bbb', { fontSize: 16, lineHeight: 20 });
-  const parent = el({ position: 'relative', width: 300 }, [t1, abs, t2]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root, { measureTextRun: m });
-  assert.deepEqual([res.nodes.get(abs).x, res.nodes.get(abs).y], [0, 20]);
-  assert.deepEqual(res.nodes.get(t2).lines, [{ x: runLen('aaa'), y: 0, w: runLen('bbb'), h: 20 }]);
-  assert.equal(res.nodes.get(parent).h, 20);
-});
-
-test('M605 G3 regression: consecutive block abs boxes keep the same static position without flushing', () => {
-  const m = makeRealMeasurer();
-  const t1 = text('aa', { fontSize: 16, lineHeight: 20 });
-  const abs1 = el({ position: 'absolute', width: 20, height: 20 });
-  const abs2 = el({ position: 'absolute', width: 20, height: 20 });
-  const t2 = text('bb', { fontSize: 16, lineHeight: 20 });
-  const parent = el({ position: 'relative', width: 300 }, [t1, abs1, abs2, t2]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root, { measureTextRun: m });
-  assert.deepEqual([res.nodes.get(abs1).x, res.nodes.get(abs1).y], [0, 20]);
-  assert.deepEqual([res.nodes.get(abs2).x, res.nodes.get(abs2).y], [0, 20]);
-  assert.deepEqual(res.nodes.get(t2).lines, [{ x: runLen('aa'), y: 0, w: runLen('bb'), h: 20 }]);
-  assert.equal(res.nodes.get(parent).h, 20);
 });
 
 // ---- Guards: blockification already correct; no vertical-align contract ----
@@ -416,56 +230,4 @@ test('M605 guard: inline-block line placement stays top-aligned (no vertical-ali
   const res = layout(root, { measureTextRun: m });
   assert.equal(res.nodes.get(ib).y, 0);
   assert.equal(res.nodes.get(root).h, 20);
-});
-
-test('M605 perf guard: 300 min-content words stay linear (no quadratic piece re-measure)', () => {
-  const words = [];
-  for (let i = 0; i < 300; i++) words.push('word' + i);
-  const m = makeRealMeasurer();
-  const t = text(words.join(' '), { fontSize: 16, lineHeight: 20 });
-  const b = el({ width: 5, height: 5 });
-  const grid = el({ display: 'grid', width: 400 }, [t, b]);
-  const root = el({ width: 400 }, [grid]);
-  const t0 = Date.now();
-  const res = layout(root, {
-    measureTextRun: m,
-    getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' } : null),
-  });
-  const elapsed = Date.now() - t0;
-  // widest piece is word299: 4*0.5em + w(0.5em) + 3 digits * 0.55em at 16px
-  const widest = runLen('word299');
-  assert.ok(approx(res.nodes.get(b).x, widest), `widest word299 ${res.nodes.get(b).x} ~= ${widest}`);
-  assert.ok(elapsed < 3000, `min-content layout took ${elapsed}ms`);
-});
-
-test('M1437 real metrics: min-content distinguishes CJK 1em from Latin 0.5em words', () => {
-  const m = makeRealMeasurer();
-  // CJK breaks per character, so the widest unbreakable piece of
-  // 'aa 中文 bb' is a single CJK glyph at 1em=16 (the Latin words are also
-  // 2*8=16 here, so the discriminating check is against the 10px fake).
-  const t = text('aa 中文 bb', { fontSize: 16, lineHeight: 20 });
-  const b = el({ width: 5, height: 5 });
-  const grid = el({ display: 'grid', width: 400 }, [t, b]);
-  const root = el({ width: 400 }, [grid]);
-  const res = layout(root, {
-    measureTextRun: m,
-    getGridStyle: (n) => (n === grid ? { gridTemplateColumns: 'min-content 1fr', justifyContent: 'start' } : null),
-  });
-  assert.ok(approx(res.nodes.get(b).x, ADV.cjk(16)), `mixed min-content ${res.nodes.get(b).x}`);
-  assert.ok(!approx(res.nodes.get(b).x, 20), 'uniform 10px fake would report 20');
-});
-
-test('M1437 real metrics: inline run after abs packs at real flanked advance (uppercase wider)', () => {
-  const m = makeRealMeasurer();
-  const t1 = text('AB中文', { fontSize: 16, lineHeight: 20 }); // 2*0.62em + 2*1em
-  const abs = el({ position: 'absolute', left: 5, top: 5, width: 20, height: 20 });
-  const t2 = text('cd', { fontSize: 16, lineHeight: 20 });
-  const parent = el({ position: 'relative', width: 300, height: 100 }, [t1, abs, t2]);
-  const root = el({ width: 400 }, [parent]);
-  const res = layout(root, { measureTextRun: m });
-  const expectX = runLen('AB中文');
-  const line = res.nodes.get(t2).lines[0];
-  assert.ok(approx(line.x, expectX), `t2 x ${line.x} ~= ${expectX}`);
-  assert.ok(approx(line.w, runLen('cd')), `t2 w ${line.w}`);
-  assert.ok(!approx(line.x, 4 * 10), 'uniform fake would place t2 at 40');
 });

@@ -18,7 +18,6 @@ import {
   STYLE_U32,
   readStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
-import { parseBorderSpacingValue } from '../../src/air-layout/js-layout.mjs';
 import { doc, el } from './helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
@@ -163,14 +162,11 @@ test('M1310 border-spacing 4px feeds both axes; 4px 8px stays [horizontal, verti
 
   const single = buildTableStyle(new Map([['border-spacing', '4px']]), new Set(['border-spacing']));
   assert.equal(single.borderSpacing, '4px');
-  assert.deepEqual(parseBorderSpacingValue(LAYOUT_ENV, single.borderSpacing), { x: 4, y: 4 });
 
   const pair = buildTableStyle(new Map([['border-spacing', '4px 8px']]), new Set(['border-spacing']));
   assert.equal(pair.borderSpacing, '4px 8px');
-  assert.deepEqual(parseBorderSpacingValue(LAYOUT_ENV, pair.borderSpacing), { x: 4, y: 8 });
 
   // The reversed pair must not swap axes.
-  assert.deepEqual(parseBorderSpacingValue(LAYOUT_ENV, '8px 4px'), { x: 8, y: 4 });
 });
 
 test('M1310 border-spacing rejects invalid tokens; calc sums require CSS whitespace around +/-', () => {

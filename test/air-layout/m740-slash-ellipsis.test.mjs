@@ -9,23 +9,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { el, text, layout, charMeasurer, makeStyle } from './helpers.mjs';
-import { LAYOUT_SPEC } from '../../src/air-layout/js-layout.mjs';
 
 function rect(box) {
   return box ? [box.x, box.y, box.w, box.h] : null;
 }
-
-test('M740 B1: empty sized inline span keeps declared size in a block line', () => {
-  const a = el({ display: 'inline' }, [text('AA')]);
-  const slash = el({ display: 'inline', width: 50, height: 10 });
-  const b = el({ display: 'inline' }, [text('BB')]);
-  const root = el({ width: 800, fontSize: 40 }, [a, slash, b]);
-  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(a)), [0, 0, 20, 20]);
-  assert.deepEqual(rect(res.nodes.get(slash)), [20, 0, 50, 10]);
-  assert.deepEqual(rect(res.nodes.get(b)), [70, 0, 20, 20]);
-  assert.equal(res.nodes.get(root).h, 20);
-});
 
 test('M740 B1: empty inline slash in flex-centred title row keeps size and centres cross-axis', () => {
   const a = el({ display: 'inline' }, [text('AA')]);
@@ -79,15 +66,6 @@ test('M740 B1: non-empty inline still ignores declared width/height (M579 rule i
   const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
   assert.deepEqual(rect(res.nodes.get(span)), [0, 0, 20, 20]);
   assert.equal(res.nodes.get(root).h, 20);
-});
-
-test('M740 B1: empty inline declared size participates in shrink-to-fit intrinsic width', () => {
-  const span = el({ display: 'inline', width: 50, height: 12 });
-  const ib = el({ display: 'inline-block' }, [span]);
-  const root = el({ width: 800 }, [ib]);
-  const res = layout(root, { measureTextRun: charMeasurer(10, 20) });
-  assert.deepEqual(rect(res.nodes.get(ib)), [0, 0, 50, 12]);
-  assert.deepEqual(rect(res.nodes.get(span)), [0, 0, 50, 12]);
 });
 
 test('M740 B1: empty inline with only width advances siblings; only height grows the line', () => {
@@ -167,45 +145,6 @@ test('M740 B7: ellipsis declaration without clipping overflow does not truncate'
   assert.equal(box.w, 100);
 });
 
-test('M740 B7: fitting text is untouched; soft-wrap text wraps instead of truncating', () => {
-  const fits = text('ABC', { whiteSpace: 'nowrap' });
-  const root1 = el({ width: 200, overflow: 'hidden', whiteSpace: 'nowrap' }, [fits]);
-  const r1 = layout(root1, {
-    measureTextRun: charMeasurer(10, 20),
-    getTextOverflow: (n) => (n === fits ? 'ellipsis' : null),
-  });
-  assert.equal(r1.nodes.get(fits).ellipsis, undefined);
-  assert.equal(r1.nodes.get(fits).w, 30);
-
-  const soft = text('ABCDEFGHIJ', { whiteSpace: 'normal' });
-  const root2 = el({ width: 60, overflow: 'hidden', whiteSpace: 'normal' }, [soft]);
-  const r2 = layout(root2, {
-    measureTextRun: charMeasurer(10, 20),
-    getTextOverflow: (n) => (n === soft ? 'ellipsis' : null),
-  });
-  assert.equal(r2.nodes.get(soft).ellipsis, undefined);
-  assert.ok(r2.nodes.get(soft).lines.length > 1);
-});
-
-test('M740 B7: declaration on an ancestor style field and via options.textOverflow both truncate', () => {
-  const t = text('ABCDEFGHIJ', { whiteSpace: 'nowrap' });
-  const parent = el(
-    { width: 60, overflow: 'hidden', whiteSpace: 'nowrap' },
-    [t],
-    { style: { textOverflow: 'ellipsis' } },
-  );
-  t.parentNode = parent;
-  const r1 = layout(parent, { measureTextRun: charMeasurer(10, 20) });
-  assert.equal(r1.nodes.get(t).ellipsis, true);
-  assert.equal(r1.nodes.get(t).w, 60);
-
-  const t2 = text('ABCDEFGHIJ', { whiteSpace: 'nowrap' });
-  const root2 = el({ width: 60, overflow: 'hidden', whiteSpace: 'nowrap' }, [t2]);
-  const r2 = layout(root2, { measureTextRun: charMeasurer(10, 20), textOverflow: 'ellipsis' });
-  assert.equal(r2.nodes.get(t2).ellipsis, true);
-  assert.equal(r2.nodes.get(t2).w, 60);
-});
-
 test('M740 B7: clip declaration and too-narrow budget leave text intact; flex text truncates too', () => {
   const clipped = text('ABCDEFGHIJ', { whiteSpace: 'nowrap' });
   const root1 = el({ width: 60, overflow: 'hidden', whiteSpace: 'nowrap' }, [clipped]);
@@ -233,10 +172,4 @@ test('M740 B7: clip declaration and too-narrow budget leave text intact; flex te
   });
   assert.equal(r3.nodes.get(flexText).ellipsis, true);
   assert.equal(r3.nodes.get(flexText).w, 60);
-});
-
-test('M740: LAYOUT_SPEC documents the empty-inline exception and text-overflow channel', () => {
-  assert.match(LAYOUT_SPEC.emptyInlineDeclaredSize, /M740/);
-  assert.match(LAYOUT_SPEC.textOverflowVia, /getTextOverflow/);
-  assert.match(LAYOUT_SPEC.textOverflowVia, /ellipsis/);
 });

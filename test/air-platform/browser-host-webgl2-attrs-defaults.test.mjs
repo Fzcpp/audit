@@ -88,20 +88,6 @@ test('M1181 explicit depth:false / antialias:false overrides still win over the 
   assert.equal(env.__record.getContextCalls[0].attrs.antialias, false);
 });
 
-test('M1181 isolated context creation also requests depth:true and antialias:true', () => {
-  const env = createFakeEnv();
-  const host = createBrowserHost(env);
-  host.getWebGL2Context();
-  const callsBefore = env.__record.getContextCalls.length;
-  const probeElement = { id: 'probe-canvas' };
-  host.getIsolatedWebGL2Context(probeElement);
-  assert.equal(env.__record.getContextCalls.length, callsBefore + 1);
-  const isolatedCall = env.__record.getContextCalls[callsBefore];
-  assert.equal(isolatedCall.type, 'webgl2');
-  assert.equal(isolatedCall.attrs.depth, true);
-  assert.equal(isolatedCall.attrs.antialias, true);
-});
-
 test('M1181 repeated getWebGL2Context creates once with depth/antialias true', () => {
   const env = createFakeEnv();
   const host = createBrowserHost(env);

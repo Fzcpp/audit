@@ -38,20 +38,16 @@ test('ported Rust files carry typora c8b2f04 PolyForm attribution header and cra
   assert.ok(existsSync(path.join(CRATE_DIR, 'Cargo.lock')));
 });
 
-test('audit/kernel/session.mjs is browser-safe (LF, no node: imports, no eval/new Function)', () => {
+test('kernel v2 ABI tests are LF-normalized', () => {
   const files = [
-    path.join(AUDIT_DIR, 'kernel', 'session.mjs'),
-    path.join(TEST_DIR, 'm522-line-output.test.mjs'),
-    path.join(TEST_DIR, 'crate-hygiene.test.mjs'),
-    path.join(TEST_DIR, 'v2-abi-exports.test.mjs'),
+    'm522-line-output.test.mjs',
+    'crate-hygiene.test.mjs',
+    'v2-abi-exports.test.mjs',
+    'v2-abi-driver.test.mjs',
+    'v2-abi-side-tables.test.mjs',
   ];
-  for (const file of files) {
-    const raw = readFileSync(file, 'utf8');
-    assert.ok(!raw.includes('\r'), `${file} must use LF line endings`);
+  for (const name of files) {
+    const raw = readFileSync(path.join(TEST_DIR, name), 'utf8');
+    assert.ok(!raw.includes('\r'), `${name} must use LF line endings`);
   }
-  const binding = readFileSync(files[0], 'utf8');
-  assert.ok(!binding.includes('eval('), 'session.mjs must not contain eval(');
-  assert.ok(!binding.includes('new Function'), 'session.mjs must not contain new Function');
-  assert.ok(!/from\s+['"]node:/.test(binding), 'session.mjs must not import node: modules');
-  assert.ok(!/import\s*\(\s*['"]node:/.test(binding), 'session.mjs must not dynamic-import node: modules');
 });

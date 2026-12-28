@@ -14,10 +14,7 @@
  *   屏幕上下文，且返回前以 isContextLost() 复查——已丢失的缓存（含注入 gl）
  *   先尝试一次 WEBGL_lose_context.restoreContext()，仍丢失则丢弃缓存并在
  *   屏幕画布上重新 getContext（宿主对同一画布返回同一上下文对象或新对象，
- *   由调用方按引用同一性判定），绝不死循环。getIsolatedWebGL2Context(el)
- *   （非契约附加方法）为非屏幕画布铸造独立的原生画布上下文并按元素身份
- *   WeakMap 缓存（同元素同 gl、异元素异 gl），丢失条目丢弃后重铸一次；
- *   铸造画布若与屏幕画布同一引用则 fail-fast，杜绝探针 loseContext 误伤屏幕。
+ *   由调用方按引用同一性判定），绝不死循环。
  * - `options.contextAttributes` 与默认属性合并：只接受已知键且类型/枚举合法，非法一律抛 TypeError。
  *   默认属性即归一化后的 WebGL2 规范默认（M1181）：`depth: true`、`antialias: true`、
  *   `stencil: true`、`alpha: true`、`premultipliedAlpha: true`，其余为
@@ -682,41 +679,6 @@ export function createBrowserHost(env, options) {
     }
     glContext = ctx;
     return glContext;
-  }
-
-  // M988: isolated per-element WebGL2 acquisition for non-screen canvases.
-  // Mints a throwaway native canvas (never the screen canvas) and returns
-  // its own webgl2 context, cached per element identity so repeated calls
-  // for the same element return the same gl while different elements get
-  // different contexts. A lost cached entry is dropped and re-minted once.
-  const isolatedGlCache = new WeakMap();
-  function getIsolatedWebGL2Context(element) {
-    if (!element || (typeof element !== 'object' && typeof element !== 'function')) {
-      throw new TypeError('BrowserHost.getIsolatedWebGL2Context requires a canvas element object');
-    }
-    const cached = isolatedGlCache.get(element);
-    if (cached && !isLostGl(cached)) return cached;
-    if (cached) isolatedGlCache.delete(element);
-    let canvas = null;
-    const doc = resolveHostDocument(env);
-    if (doc) {
-      canvas = doc.createElement('canvas');
-    } else {
-      const wxCreateCanvas = resolveHostCreateCanvas(env);
-      if (wxCreateCanvas) canvas = wxCreateCanvas();
-    }
-    if (!canvas || typeof canvas !== 'object' || typeof canvas.getContext !== 'function') {
-      throw new Error('BrowserHost.getIsolatedWebGL2Context: no detached canvas factory available');
-    }
-    if (screenCanvas && canvas === screenCanvas) {
-      throw new Error('BrowserHost.getIsolatedWebGL2Context: factory returned the screen canvas');
-    }
-    const ctx = canvas.getContext('webgl2', { ...contextAttributes });
-    if (!ctx || isLostGl(ctx)) {
-      throw new Error(WEBGL2_REQUIRED_MESSAGE);
-    }
-    isolatedGlCache.set(element, ctx);
-    return ctx;
   }
 
   function getContextAttributes() {
@@ -1437,7 +1399,6 @@ export function createBrowserHost(env, options) {
   const host = {
     getScreenCanvas,
     getWebGL2Context,
-    getIsolatedWebGL2Context,
     getContextAttributes,
     getViewport,
     now,

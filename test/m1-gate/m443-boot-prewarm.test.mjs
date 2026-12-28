@@ -151,7 +151,7 @@ function makeFakeKernelSession(overrides = {}) {
   const defaultMount = (treeKey, descriptor) => {
     state.mountCalls.push({ treeKey, descriptor });
     state.mounted.add(treeKey);
-    return { status: 0, boxCount: 0, needsFull: false };
+    return { status: 0, boxCount: 1, needsFull: false };
   };
   const defaultInfo = (treeKey) => (state.mounted.has(treeKey)
     ? { treeKey, live: true, nodeCount: 0, internedStyleCount: 1 }
@@ -207,7 +207,13 @@ test('m443 constants and source hygiene: M430-aligned timing keys, zero-template
   }
   assert.equal(/\bwriteFileSync\b|\bmkdirSync\b/.test(launchSrc), false, 'launcher 不得直接写盘/建目录');
   assert.equal(runSrc.includes('writeOutputFile('), true, 'runner 仅 CLI 输出函数写盘（reports/ 守卫保留）');
-  assert.ok(runSrc.includes("from '../../kernel/session.mjs'"), '必须复用真实 kernel session 绑定');
+  assert.equal(runSrc.includes("from '../../kernel/session.mjs'"), false, 'must not import removed v1 kernel session');
+  const warmupSessionPath = path.join(AUDIT_DIR, 'tools', 'm1', 'v2-kernel-warmup-session.mjs');
+  const warmupSrc = fs.readFileSync(warmupSessionPath, 'utf8');
+  assert.ok(runSrc.includes("from './v2-kernel-warmup-session.mjs'"), '必须经 v2 预热会话模块驱动真实内核');
+  assert.ok(warmupSrc.includes('air_layout_abi_version'), '必须使用 ABI v2 内核预热');
+  assert.ok(warmupSrc.includes('air_layout_set_tree'), '必须使用 ABI v2 set_tree');
+  assert.equal(warmupSrc.includes("kernel/session"), false, 'v2 预热会话不得引用旧 kernel/session');
   assert.ok(runSrc.includes('runM1KernelCompileWarmup'), '必须提供引擎级零模板内核编译预热 hook');
   assert.ok(runSrc.includes("'__boot_prewarm__'"), '必须使用与 M430 一致的 __boot_prewarm__ tree key');
   assert.ok(launchSrc.includes('buildM1BootPrewarmDisclosure'), 'launcher 必须接入 bootPrewarm 分项校验/披露');
@@ -442,7 +448,7 @@ test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty
   assert.deepEqual(cloneJson(res.descriptor), { viewport: { width: 390, height: 844, dpr: 2 } });
   assert.equal(res.descriptorNodeCount, 0);
   assert.equal(res.mountStatus, 0);
-  assert.equal(res.boxCount, 0);
+  assert.equal(res.boxCount, 1);
   assert.equal(res.needsFull, false);
   assert.equal(res.internedStyleCount, 1);
   assert.equal(res.disposeResult, true);
@@ -458,7 +464,7 @@ test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty
   assert.equal(res.negativeVerification.templateDataTouched, false);
   assert.equal(res.negativeVerification.templatesCompiled, 0);
   assert.equal(res.negativeVerification.kernelFullSteps, 1);
-  assert.equal(res.negativeVerification.kernelBoxCount, 0);
+  assert.equal(res.negativeVerification.kernelBoxCount, 1);
   assert.equal(res.negativeVerification.verified, true);
   assert.equal(res.boundary.scope, 'engine-level-zero-template-kernel-compile-warmup');
   assert.equal(res.boundary.templateDataTouched, false);
@@ -475,7 +481,7 @@ test('m443 kernel warmup hook: real kernel session (committed layout wasm) empty
   assert.equal(withExports.ok, true, JSON.stringify(withExports.error || withExports.errors));
   assert.equal(withExports.fullCount, 1);
   assert.equal(withExports.sessionFreeCount, 1);
-  assert.equal(withExports.boxCount, 0);
+  assert.equal(withExports.boxCount, 1);
   assert.ok(['performance', 'date'].includes(withExports.clock));
   assert.ok(typeof withExports.kernelEmptyStepMs === 'number' && Number.isFinite(withExports.kernelEmptyStepMs) && withExports.kernelEmptyStepMs >= 0);
 });
@@ -516,7 +522,7 @@ test('m443 P2-1 kernelEmptyStepMs excludes layout wasm instantiate time on the l
     // reads 1 and 2 and must land only in wasmInstantiateMs.
     assert.deepEqual(clockReads, [1000, 1100, 1100]);
     assert.equal(res.fullCount, 1);
-    assert.equal(res.boxCount, 0);
+    assert.equal(res.boxCount, 1);
     assert.equal(res.treeKey, '__boot_prewarm__');
   } finally {
     WebAssembly.instantiate = origInstantiate;
@@ -567,7 +573,7 @@ test('m443 kernel warmup hook negatives: template options/descriptors rejected, 
     mountTree: (k, d, state) => {
       state.mountCalls.push({ treeKey: k, descriptor: d });
       state.mounted.add(k);
-      return { status: 0, boxCount: 1, needsFull: false };
+      return { status: 0, boxCount: 2, needsFull: false };
     },
   });
   const boxRes = await runM1KernelCompileWarmup({ createKernelSession: () => boxTouch.session, clock: () => 0 });
@@ -584,7 +590,7 @@ test('m443 kernel warmup hook negatives: template options/descriptors rejected, 
       this._calls = (this._calls || 0) + 1;
       this._desc = descriptor;
       this.templateTouches += 1;
-      return { status: 0, boxCount: 0, needsFull: false };
+      return { status: 0, boxCount: 1, needsFull: false };
     },
     sessionInfo(treeKey) {
       return this._mounted && this._mounted.has(treeKey) ? { treeKey, internedStyleCount: 1, nodeCount: 0 } : null;
@@ -946,7 +952,7 @@ test('m443 launcher executed: bootPrewarm provider runs once before lock with re
   assert.equal(events.filter((e) => e === 'lock-wx').length, 1, '只允许一次 wx 建锁');
   assert.ok(warmupSeen && warmupSeen.ok === true);
   assert.equal(warmupSeen.treeKey, '__boot_prewarm__');
-  assert.equal(warmupSeen.boxCount, 0);
+  assert.equal(warmupSeen.boxCount, 1);
 
   assert.equal(res.bootPrewarmMs, 12.5);
   assert.equal(res.templateLevelWarmupPoints, 0);

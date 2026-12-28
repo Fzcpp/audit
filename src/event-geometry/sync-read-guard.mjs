@@ -1,4 +1,4 @@
-import { DIRTY_GEOM } from '../layout-scheduler/scheduler.mjs';
+const DIRTY_GEOM = 2;
 
 export const SYNC_FLUSH_REASON = 'geometry-read';
 export const DIRTY_GEOM_LEVEL = DIRTY_GEOM;

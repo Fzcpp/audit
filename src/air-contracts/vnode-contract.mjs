@@ -137,7 +137,7 @@ export function mergeDirtyMask(a, b) {
  * 本节的 `DIRTY_CLASS_MASK` 是补丁元数据 `dirtyClassMask` 位掩码
  * （bit0=LAYOUT、bit1=GEOM、bit2=FIELD），用于 `src/runtime/dirty.mjs`
  * DirtyTracker 通道、`tools/compiler/compile-templates.mjs` 与
- * `src/ir-loader/format.mjs`；`DIRTY_LEVEL` 是 `LayoutScheduler` 的序数等级枚举。
+ * `src/ir-loader/format.mjs`；`DIRTY_LEVEL` 是旧调度器的序数等级枚举。
  *
  * THREE DIFFERENT REPRESENTATIONS EXIST IN THIS CODEBASE — NEVER MIX THEM:
  * 1. DIRTY_CLASS_MASK (bitmask): { NONE:0, LAYOUT:1, GEOM:2, FIELD:4, ALL:7 }.
@@ -145,20 +145,17 @@ export function mergeDirtyMask(a, b) {
  *    and by `src/runtime/dirty.mjs` DirtyTracker flags / channels, as well as
  *    `tools/compiler/compile-templates.mjs` and `src/ir-loader/format.mjs`.
  * 2. DIRTY_LEVEL (ordinal level enum): { CLEAN:0, FIELD:1, GEOM:2, LAYOUT:3 }.
- *    Used by `LayoutScheduler` for `record.dirtyLevel`, comparisons like
- *    `dirtyLevel >= DIRTY_LAYOUT`, and the `level` argument of
- *    `scheduler.markDirty(instanceId, level, ops)`.
- * 3. Scheduler-internal `record.dirtyMask` bit positions (NOT exported, private to
- *    `src/layout-scheduler/scheduler.mjs`): MASK_FIELD=1, MASK_GEOM=2, MASK_LAYOUT=4.
+ *    Used by legacy ordinal dirty levels (`dirtyLevel >= DIRTY_LAYOUT`).
+ * 3. Legacy scheduler-internal `record.dirtyMask` bit positions (removed with
+ *    the old layout scheduler): MASK_FIELD=1, MASK_GEOM=2, MASK_LAYOUT=4.
  *    Notice FIELD and LAYOUT are swapped relative to DIRTY_CLASS_MASK! Never write a
- *    DIRTY_CLASS_MASK value into `record.dirtyMask` from outside the scheduler.
+ *    DIRTY_CLASS_MASK value into a scheduler dirtyMask field.
  *
  * CRITICAL AMBIGUITY WARNING:
  * The integer `1` is BOTH `DIRTY_CLASS_MASK.LAYOUT` (bitmask: needs layout) AND
- * `DIRTY_LEVEL.FIELD` (level: field-only dirty, skip kernel layout)!
+ * `DIRTY_LEVEL.FIELD` (level: field-only dirty)!
  * The integer `4` is `DIRTY_CLASS_MASK.FIELD` (bitmask: field-only) but is NOT a valid
- * DIRTY_LEVEL — passing raw `4` to `scheduler.markDirty(id, 4)` falls into its
- * `else` branch and triggers a LAYOUT flush (and `sendFull` when ops are empty).
+ * DIRTY_LEVEL.
  * Therefore never guess input semantics from numeric magnitude; always declare
  * `inputKind: 'mask' | 'level'` via `normalizeDirtyToMask`.
  *

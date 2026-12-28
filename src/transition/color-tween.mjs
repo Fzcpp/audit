@@ -89,7 +89,7 @@ export function linearLightToSrgb(c) {
 // Coordinate conventions (audited and fixed by existing module + WPT contracts):
 // - Numeric arrays `[r, g, b, a]` in this module and its consumers are STRAIGHT
 //   (unpremultiplied) gamma-encoded sRGB in [0, 1] (same layout as
-//   air-style/values.mjs parseColor, text-pack, and ColorTransitionTrack's view lanes).
+//   air-style/values.mjs parseColor, and ColorTransitionTrack's view lanes).
 // - CSS transitions interpolate in premultiplied sRGB by default (CSS Color 4 §13.5,
 //   WPT color-transition-premultiplied.html and Web Animations `colorType`:
 //   `transparent` -> `green` midpoint is `rgba(0, 128, 0, 0.5)`, and

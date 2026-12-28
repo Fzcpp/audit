@@ -17,8 +17,8 @@ import {
   selectPhase,
   stringifyAtlasPlan,
 } from '../../tools/air-font-bake/atlas-plan.mjs';
-import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
-import { buildCustomTtf } from '../font-shaper-rs/ttf-builder.mjs';
+import { createFontShaperAsync } from '../../src/air-font/font-shaper.mjs';
+import { buildCustomTtf } from '../air-font/ttf-builder.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = path.resolve(TEST_DIR, '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm');
@@ -74,7 +74,7 @@ function approx(actual, expected, eps = 1e-4) {
 
 test('planGlyphAtlas computes exact ink cells, bearings, advances and UVs from fs_glyph_bbox', async () => {
   const manifest = await plan();
-  const shaper = await loadFontShaper(WASM_BYTES);
+  const shaper = await createFontShaperAsync({ wasmBytes: WASM_BYTES });
   const face = shaper.openFont(FIXTURE_FONT, { fontSizePx: 20 });
 
   assert.equal(manifest.schema, ATLAS_PLAN_SCHEMA);
@@ -95,7 +95,7 @@ test('planGlyphAtlas computes exact ink cells, bearings, advances and UVs from f
   assert.equal(manifest.dpr, 1);
   assert.equal(manifest.rasterSizePx, 20);
   assert.equal(manifest.ascentPx, face.ascenderPx);
-  assert.equal(manifest.descentPx, -face.descenderPx);
+  assert.equal(manifest.descentPx, face.descenderPx);
   assert.equal(manifest.ascentPx, 16);
   assert.equal(manifest.descentPx, 4);
   assert.equal(manifest.lineHeightPx, 22);
