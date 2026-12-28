@@ -54,13 +54,15 @@ use crate::input::{
     bounded_table_span, is_valid_viewport_dimension, sanitized_intrinsic_pair, FontMetrics,
     InlineEntry, LineBox, TextMetrics, Viewport,
 };
+use crate::layout::side_tables::V2SideTables;
 use crate::layout::{
     run_layout_source, CacheScratch, CachedSubtree, CompiledStyle, LayoutCache, LayoutSource,
     TemplateMode, WASM_BODY10_FAST, WASM_BODY11_FAST,
 };
 use crate::style::{
-    style_from_typed_words, TypedStyleError, TYPED_STYLE_DISPLAY_KEYWORDS, TYPED_STYLE_POSITION_KEYWORDS,
-    TYPED_STYLE_STRIDE_WORDS, TYPED_STYLE_WORD_DISPLAY, TYPED_STYLE_WORD_POSITION,
+    style_from_typed_words_with_side, TypedStyleError, TYPED_STYLE_DISPLAY_KEYWORDS,
+    TYPED_STYLE_POSITION_KEYWORDS, TYPED_STYLE_STRIDE_WORDS, TYPED_STYLE_WORD_DISPLAY,
+    TYPED_STYLE_WORD_POSITION,
 };
 use crate::v2_session::V2Session;
 use crate::v2_tree::{V2NodeFlags, V2OwnedTreeColumns, V2ValidatedTree};
@@ -347,6 +349,12 @@ impl V2StyleTableCache {
         &self.hashes
     }
 
+    /// 丢弃解码缓存（侧表内容变化时强制下一次 `sync` 按新覆盖重解码全部 style）。
+    pub(crate) fn clear(&mut self) {
+        self.gens.clear();
+        self.hashes.clear();
+    }
+
     /// 同步基础样式到 `styles[0..style_gens.len()]`。
     ///
     /// - 每个 style_id 每笔至多调用一次 `style_from_typed_words`；缓存命中直接复用
@@ -361,6 +369,7 @@ impl V2StyleTableCache {
         styles: &mut Vec<CompiledStyle>,
         flat_words: &[u32],
         style_gens: &[u64],
+        side_tables: &V2SideTables,
     ) -> Result<StyleSyncStats, V2LayoutDriverError> {
         let style_count = style_gens.len();
         let required = style_count
@@ -393,11 +402,14 @@ impl V2StyleTableCache {
             if cached {
                 reused += 1;
             } else {
-                let compiled = style_from_typed_words(words).map_err(|source| {
-                    V2LayoutDriverError::StyleDecode {
-                        style_id: id as u32,
-                        source,
-                    }
+                let compiled = style_from_typed_words_with_side(
+                    words,
+                    side_tables.style(id as u32),
+                    true,
+                )
+                .map_err(|source| V2LayoutDriverError::StyleDecode {
+                    style_id: id as u32,
+                    source,
                 })?;
                 pending.push((id, compiled));
                 decoded += 1;
@@ -793,6 +805,10 @@ impl<'a> LayoutSource<'a> for V2Source<'a> {
     fn fixed_slots(&self) -> Option<&'a [usize]> {
         Some(&self.buffers.fixed_slots)
     }
+
+    fn inline_tree_flow(&self) -> bool {
+        true
+    }
 }
 
 /// 同一行 9 列（parent/style_id/flags/text_run_id/intrinsic_w/h/col_span/row_span/
@@ -848,6 +864,8 @@ fn style_signature_match(
 /// 每次引擎求值后的全量最新行（`out_boxes` 逐槽位提取），不手写局部盒缓存。
 pub struct V2LayoutDriver {
     style_cache: V2StyleTableCache,
+    /// 当前生效的 ABI v2 侧表（grid/table/display 覆盖）；驱动解码样式时按 style_id 合并。
+    side_tables: V2SideTables,
     /// 连续样式切片：`0..style_count` 为基础解码样式，尾部为 flags 覆盖样式。
     styles: Vec<CompiledStyle>,
     /// `(style_id, override_variant)` → `styles` 下标。
@@ -879,6 +897,7 @@ impl V2LayoutDriver {
     pub fn new() -> Self {
         Self {
             style_cache: V2StyleTableCache::new(),
+            side_tables: V2SideTables::default(),
             styles: Vec::new(),
             override_map: FxHashMap::default(),
             override_decode_count: 0,
@@ -911,6 +930,21 @@ impl V2LayoutDriver {
         self.last_style_gens.clear();
         self.last_style_hashes.clear();
         self.last_text_inputs.clear();
+    }
+
+    /// 更新 ABI v2 侧表；内容变化时丢弃已解码样式与引擎缓存，强制下一次 `run` 全量重排。
+    pub fn set_side_tables(&mut self, side_tables: &V2SideTables) {
+        if *side_tables == self.side_tables {
+            return;
+        }
+        self.side_tables = side_tables.clone();
+        self.style_cache.clear();
+        self.reset();
+    }
+
+    /// 当前生效的 ABI v2 侧表。
+    pub fn side_tables(&self) -> &V2SideTables {
+        &self.side_tables
     }
 
     /// 累计基础 StyleTable `style_from_typed_words` 解码次数。
@@ -1018,7 +1052,9 @@ impl V2LayoutDriver {
             self.styles.truncate(prev_base.min(self.styles.len()));
             self.override_map.clear();
         }
-        let sync_stats = self.style_cache.sync(&mut self.styles, flat_words, style_gens)?;
+        let sync_stats = self
+            .style_cache
+            .sync(&mut self.styles, flat_words, style_gens, &self.side_tables)?;
         if sync_stats.decoded > 0 || style_count != prev_base {
             self.styles.truncate(style_count);
             self.override_map.clear();
@@ -1049,11 +1085,16 @@ impl V2LayoutDriver {
             let start = base_index * TYPED_STYLE_STRIDE_WORDS;
             let base_words = &flat_words[start..start + TYPED_STYLE_STRIDE_WORDS];
             let words = override_style_words(base_words, variant);
-            let compiled = style_from_typed_words(&words).map_err(|source| {
-                V2LayoutDriverError::StyleDecode {
-                    style_id,
-                    source,
-                }
+            // flags 覆盖样式：DISPLAY_NONE 变体必须压过侧表 raw display 覆盖，其余侧表
+            // 字段（grid/table/position 等）照常生效。
+            let compiled = style_from_typed_words_with_side(
+                &words,
+                self.side_tables.style(style_id),
+                variant & OVERRIDE_DISPLAY_NONE == 0,
+            )
+            .map_err(|source| V2LayoutDriverError::StyleDecode {
+                style_id,
+                source,
             })?;
             let index = self.styles.len() + pending_overrides.len();
             pending_overrides.push((key, compiled));
@@ -1311,6 +1352,7 @@ impl V2LayoutDriver {
 mod tests {
     use super::*;
     use crate::input::{Node, Response};
+    use crate::layout::side_tables::*;
     use crate::layout::Field;
     use crate::style::*;
     use crate::v2_session::{V2NodePatch, V2RowSelector, V2SessionDelta, V2SessionInput};
@@ -2586,7 +2628,7 @@ mod tests {
         let gens = [1u64, 1];
         let mut styles: Vec<CompiledStyle> = Vec::new();
         let mut cache = V2StyleTableCache::new();
-        let first = cache.sync(&mut styles, &flat, &gens).expect("valid sync");
+        let first = cache.sync(&mut styles, &flat, &gens, &V2SideTables::default()).expect("valid sync");
         assert_eq!(first, StyleSyncStats { decoded: 2, reused: 0 });
         assert_eq!(cache.decode_count(), 2);
         assert_eq!(styles.len(), 2);
@@ -2595,7 +2637,7 @@ mod tests {
 
         // 只有尾部 word 数不对：长度校验失败，缓存与样式槽不变。
         let err = cache
-            .sync(&mut styles, &flat[..200], &gens)
+            .sync(&mut styles, &flat[..200], &gens, &V2SideTables::default())
             .expect_err("flat length mismatch");
         assert_eq!(
             err,
@@ -2613,7 +2655,7 @@ mod tests {
         bad_b[TYPED_STYLE_WORD_DISPLAY] = 15;
         bad_flat.extend_from_slice(&bad_b);
         let err = cache
-            .sync(&mut styles, &bad_flat, &[2, 2])
+            .sync(&mut styles, &bad_flat, &[2, 2], &V2SideTables::default())
             .expect_err("invalid typed style word must fail closed");
         assert!(matches!(
             err,
@@ -2632,7 +2674,7 @@ mod tests {
         next_valid.extend_from_slice(&block(99.0, 40.0));
         next_valid.extend_from_slice(&style_b);
         let next = cache
-            .sync(&mut styles, &next_valid, &[2, 1])
+            .sync(&mut styles, &next_valid, &[2, 1], &V2SideTables::default())
             .expect("valid sync after failure");
         assert_eq!(next, StyleSyncStats { decoded: 1, reused: 1 });
         assert_eq!(cache.decode_count(), 3);
@@ -2992,5 +3034,571 @@ mod tests {
         assert_eq!(driver.cached_style_slot_count(), 4);
         assert_eq!(box_row(&second, 101).box_flags, 0);
         assert_box_close(box_row(&second, 102), [0.0, 0.0, 100.0, 20.0], "row 2 after reset");
+    }
+
+    // -----------------------------------------------------------------
+    // ABI v2 side tables + inline tree flow + flex align-content
+    // -----------------------------------------------------------------
+
+    fn side_blob(out: &mut Vec<u32>, text: &str) {
+        let bytes = text.as_bytes();
+        out.push(bytes.len() as u32);
+        out.extend(bytes.iter().map(|&byte| u32::from(byte)));
+    }
+
+    fn side_stream(records: &[(u32, Vec<(u32, Vec<u32>)>)]) -> Vec<u32> {
+        let mut out = vec![SIDE_TABLE_MAGIC, SIDE_TABLE_VERSION, records.len() as u32];
+        for (style_id, fields) in records {
+            out.push(*style_id);
+            out.push(fields.len() as u32);
+            for (field_id, payload) in fields {
+                out.push(*field_id);
+                out.push(payload.len() as u32);
+                out.extend_from_slice(payload);
+            }
+        }
+        out
+    }
+
+    fn track_length(unit: u32, value: f32) -> Vec<u32> {
+        vec![SIDE_TRACK_KIND_LENGTH, unit, value.to_bits()]
+    }
+
+    fn track_fr(value: f32) -> Vec<u32> {
+        vec![SIDE_TRACK_KIND_FR, value.to_bits()]
+    }
+
+    fn set_line_height_px(target: &mut [u32], value: f32) {
+        target[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] = TYPED_STYLE_LINE_HEIGHT_KIND_PX;
+        target[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE] = value.to_bits();
+    }
+
+    #[test]
+    fn side_tables_feed_grid_tracks_gap_and_placement() {
+        let mut grid = words();
+        set_display(&mut grid, "grid");
+        set_width(&mut grid, 300.0);
+        set_px(&mut grid, TYPED_STYLE_WORD_COLUMN_GAP_UNIT, TYPED_STYLE_WORD_COLUMN_GAP_VALUE, 10.0);
+        set_px(&mut grid, TYPED_STYLE_WORD_ROW_GAP_UNIT, TYPED_STYLE_WORD_ROW_GAP_VALUE, 4.0);
+        let mut item = words();
+        set_display(&mut item, "block");
+        set_height(&mut item, 20.0);
+        let session = session_from(
+            vec![grid.clone(), item.clone()],
+            &[plain(-1, 0, 100), plain(0, 1, 101), plain(0, 1, 102), plain(0, 1, 103)],
+        );
+        let mut columns = vec![2u32];
+        columns.extend(track_length(SIDE_UNIT_PX, 100.0));
+        columns.extend(track_fr(1.0));
+        let stream = side_stream(&[(
+            0,
+            vec![
+                (SIDE_FIELD_GRID_TEMPLATE_COLUMNS, columns),
+                (SIDE_FIELD_GRID_AUTO_FLOW, vec![0]),
+            ],
+        )]);
+        let tables = parse_side_tables_words(&stream).expect("side tables parse");
+        let mut driver = V2LayoutDriver::new();
+        driver.set_side_tables(&tables);
+        let out = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert_box_close(box_row(&out, 101), [0.0, 0.0, 100.0, 20.0], "grid a");
+        assert_box_close(box_row(&out, 102), [110.0, 0.0, 190.0, 20.0], "grid b");
+        assert_box_close(box_row(&out, 103), [0.0, 24.0, 100.0, 20.0], "grid c");
+
+        // Column auto-flow + line placement + auto-columns.
+        let mut root = words();
+        set_display(&mut root, "grid");
+        set_width(&mut root, 300.0);
+        let mut pin = words();
+        set_display(&mut pin, "block");
+        set_height(&mut pin, 10.0);
+        let mut flow = words();
+        set_display(&mut flow, "block");
+        set_height(&mut flow, 10.0);
+        let session2 = session_from(
+            vec![root, pin, flow],
+            &[plain(-1, 0, 200), plain(0, 1, 201), plain(0, 2, 202), plain(0, 2, 203)],
+        );
+        let mut tcols = vec![3u32];
+        tcols.extend(track_length(SIDE_UNIT_PX, 50.0));
+        tcols.extend(track_length(SIDE_UNIT_PX, 100.0));
+        tcols.extend(track_length(SIDE_UNIT_PX, 150.0));
+        let mut trows = vec![2u32];
+        trows.extend(track_length(SIDE_UNIT_PX, 20.0));
+        trows.extend(track_length(SIDE_UNIT_PX, 30.0));
+        let mut auto_cols = vec![1u32];
+        auto_cols.extend(track_length(SIDE_UNIT_PX, 40.0));
+        let stream2 = side_stream(&[
+            (
+                0,
+                vec![
+                    (SIDE_FIELD_GRID_TEMPLATE_COLUMNS, tcols),
+                    (SIDE_FIELD_GRID_TEMPLATE_ROWS, trows),
+                    (SIDE_FIELD_GRID_AUTO_FLOW, vec![1]),
+                    (SIDE_FIELD_GRID_AUTO_COLUMNS, auto_cols),
+                ],
+            ),
+            (
+                1,
+                vec![
+                    (SIDE_FIELD_GRID_COLUMN_START, vec![SIDE_LINE_INTEGER, 2]),
+                    (SIDE_FIELD_GRID_COLUMN_END, vec![SIDE_LINE_SPAN, 2]),
+                    (SIDE_FIELD_GRID_ROW_START, vec![SIDE_LINE_INTEGER, 1]),
+                ],
+            ),
+        ]);
+        let tables2 = parse_side_tables_words(&stream2).expect("side tables 2 parse");
+        let mut driver2 = V2LayoutDriver::new();
+        driver2.set_side_tables(&tables2);
+        let out2 = run_layout(&mut driver2, &session2, 300.0, 600.0, &[]);
+        let pin_box = box_row(&out2, 201);
+        assert_box_close(pin_box, [50.0, 0.0, 250.0, 10.0], "grid pin");
+        let flow1 = box_row(&out2, 202);
+        let flow2 = box_row(&out2, 203);
+        assert_close(flow1.x, 0.0, "flow1 x");
+        assert_close(flow1.y, 0.0, "flow1 y");
+        assert_close(flow2.x, 0.0, "flow2 x");
+        assert_close(flow2.y, 20.0, "flow2 y");
+    }
+
+    #[test]
+    fn side_tables_feed_table_display_override_style_spacing_and_caption() {
+        let mut root_style = words();
+        set_display(&mut root_style, "block");
+        set_width(&mut root_style, 300.0);
+        let mut table = words();
+        set_display(&mut table, "table");
+        set_width(&mut table, 200.0);
+        let mut row = words();
+        set_display(&mut row, "block");
+        let mut td1 = words();
+        set_display(&mut td1, "table-cell");
+        set_width(&mut td1, 100.0);
+        set_height(&mut td1, 10.0);
+        let mut td2 = words();
+        set_display(&mut td2, "table-cell");
+        set_width(&mut td2, 80.0);
+        set_height(&mut td2, 15.0);
+        let session = session_from(
+            vec![root_style, table.clone(), row.clone(), td1, td2],
+            &[
+                plain(-1, 0, 100),
+                plain(0, 1, 101),
+                plain(1, 2, 102),
+                plain(2, 3, 103),
+                plain(2, 4, 104),
+            ],
+        );
+        let mut driver = V2LayoutDriver::new();
+        let stream = side_stream(&[(2, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_ROW])])]);
+        driver.set_side_tables(&parse_side_tables_words(&stream).unwrap());
+        let out = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert_box_close(box_row(&out, 103), [0.0, 0.0, 100.0 * 200.0 / 180.0, 15.0], "table td1 auto");
+        assert_box_close(
+            box_row(&out, 104),
+            [100.0 * 200.0 / 180.0, 0.0, 80.0 * 200.0 / 180.0, 15.0],
+            "table td2 auto",
+        );
+
+        // Fixed layout + border-spacing through side fields.
+        let mut spacing = vec![2u32, SIDE_UNIT_PX, 5.0f32.to_bits(), SIDE_UNIT_PX, 3.0f32.to_bits()];
+        let stream2 = side_stream(&[
+            (2, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_ROW])]),
+            (
+                1,
+                vec![
+                    (SIDE_FIELD_TABLE_LAYOUT, vec![2]),
+                    (SIDE_FIELD_BORDER_SPACING, std::mem::take(&mut spacing)),
+                ],
+            ),
+        ]);
+        driver.set_side_tables(&parse_side_tables_words(&stream2).unwrap());
+        let out2 = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert_box_close(box_row(&out2, 103), [5.0, 3.0, 100.0, 15.0], "table td1 fixed+spacing");
+        assert_box_close(box_row(&out2, 104), [110.0, 3.0, 80.0, 15.0], "table td2 fixed+spacing");
+
+        // Caption display override + caption-side bottom.
+        let mut caption = words();
+        set_display(&mut caption, "block");
+        set_height(&mut caption, 12.0);
+        let mut tr_td1 = words();
+        set_display(&mut tr_td1, "table-cell");
+        set_width(&mut tr_td1, 100.0);
+        set_height(&mut tr_td1, 10.0);
+        let session3 = session_from(
+            vec![root_style_clone(), table, row, tr_td1, caption],
+            &[
+                plain(-1, 0, 100),
+                plain(0, 1, 101),
+                plain(1, 2, 102),
+                plain(2, 3, 103),
+                plain(1, 4, 105),
+            ],
+        );
+        let stream3 = side_stream(&[
+            (2, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_ROW])]),
+            (
+                4,
+                vec![
+                    (SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_CAPTION]),
+                    (SIDE_FIELD_CAPTION_SIDE, vec![2]),
+                ],
+            ),
+        ]);
+        let tables3 = parse_side_tables_words(&stream3).unwrap();
+        let mut driver3 = V2LayoutDriver::new();
+        driver3.set_side_tables(&tables3);
+        let out3 = run_layout(&mut driver3, &session3, 300.0, 600.0, &[]);
+        assert_box_close(box_row(&out3, 103), [0.0, 0.0, 200.0, 10.0], "caption bottom td");
+        let cap_box = box_row(&out3, 105);
+        assert_close(cap_box.x, 0.0, "caption x");
+        assert_close(cap_box.y, 10.0, "caption y");
+        assert_close(cap_box.w, 200.0, "caption w");
+        assert_close(cap_box.h, 12.0, "caption h");
+    }
+
+    fn root_style_clone() -> Vec<u32> {
+        let mut root_style = words();
+        set_display(&mut root_style, "block");
+        set_width(&mut root_style, 300.0);
+        root_style
+    }
+
+    #[test]
+    fn inline_tree_flow_flattens_multiple_text_runs_and_inline_wrapper() {
+        let mut p_style = words();
+        set_display(&mut p_style, "block");
+        set_width(&mut p_style, 100.0);
+        set_line_height_px(&mut p_style, 20.0);
+        set_scalar(&mut p_style, TYPED_STYLE_WORD_FONT_SIZE_KIND, TYPED_STYLE_WORD_FONT_SIZE_VALUE, 20.0);
+        let mut b_style = words();
+        set_display(&mut b_style, "inline");
+        set_line_height_px(&mut b_style, 20.0);
+        set_scalar(&mut b_style, TYPED_STYLE_WORD_FONT_SIZE_KIND, TYPED_STYLE_WORD_FONT_SIZE_VALUE, 20.0);
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_line_height_px(&mut text_style, 20.0);
+        set_scalar(&mut text_style, TYPED_STYLE_WORD_FONT_SIZE_KIND, TYPED_STYLE_WORD_FONT_SIZE_VALUE, 20.0);
+        let specs = vec![
+            plain(-1, 0, 100),
+            Spec { parent: 0, style_id: 2, external: 101, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+            plain(0, 1, 102),
+            Spec { parent: 2, style_id: 2, external: 103, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+            Spec { parent: 0, style_id: 2, external: 104, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+        ];
+        let session = session_from(vec![p_style, b_style, text_style], &specs);
+        let mk_input = |text: &str| {
+            V2TextInput {
+                text: text.to_string(),
+                advances: text.chars().map(|_| 10.0).collect(),
+                ascent: 16.0,
+                descent: 4.0,
+                normal_line_height: 20.0,
+                line_ascent: Some(16.0),
+                line_box_height: Some(20.0),
+                trim_width: None,
+                x_height: Some(10.0),
+            }
+        };
+        let inputs = vec![
+            None,
+            Some(mk_input("一二三")),
+            None,
+            Some(mk_input("四五六")),
+            Some(mk_input("七八九十甲乙丙丁戊己庚辛")),
+        ];
+        let mut driver = V2LayoutDriver::new();
+        let out = run_layout(&mut driver, &session, 800.0, 600.0, &inputs);
+        assert_box_close(box_row(&out, 100), [0.0, 0.0, 100.0, 40.0], "inline p");
+        assert_box_close(box_row(&out, 101), [0.0, 0.0, 30.0, 20.0], "t1 box");
+        assert_box_close(box_row(&out, 102), [30.0, 0.0, 30.0, 20.0], "b wrapper box");
+        assert_box_close(box_row(&out, 103), [30.0, 0.0, 30.0, 20.0], "bt box");
+        assert_box_close(box_row(&out, 104), [0.0, 0.0, 100.0, 40.0], "t2 union box");
+        let t2_lines: Vec<V2DriverLineRow> = out.lines.iter().copied().filter(|line| line.row == 4).collect();
+        assert_eq!(t2_lines.len(), 2, "tail run splits across two lines");
+        assert_close(t2_lines[0].x, 60.0, "t2 line0 x");
+        assert_close(t2_lines[0].width, 40.0, "t2 line0 width");
+        assert_eq!(t2_lines[0].start, 0);
+        assert_eq!(t2_lines[0].end, 4);
+        assert_close(t2_lines[1].x, 0.0, "t2 line1 x");
+        assert_close(t2_lines[1].width, 80.0, "t2 line1 width");
+        assert_eq!(t2_lines[1].start, 4);
+        assert_eq!(t2_lines[1].end, 12);
+        let t1_lines: Vec<V2DriverLineRow> = out.lines.iter().copied().filter(|line| line.row == 1).collect();
+        assert_eq!(t1_lines.len(), 1);
+        assert_close(t1_lines[0].x, 0.0, "t1 line x");
+        assert_close(t1_lines[0].width, 30.0, "t1 line width");
+        let b_lines = out.lines.iter().filter(|line| line.row == 3).count();
+        assert_eq!(b_lines, 1, "wrapper child text has one line");
+    }
+
+    fn flex_root_style(direction: &str, wrap: &str, align_items: &str, align_content: &str) -> Vec<u32> {
+        let mut target = words();
+        set_display(&mut target, "flex");
+        set_enum_word(&mut target, TYPED_STYLE_WORD_FLEX_DIRECTION, &TYPED_STYLE_FLEX_DIRECTION_KEYWORDS, direction);
+        set_enum_word(&mut target, TYPED_STYLE_WORD_FLEX_WRAP, &TYPED_STYLE_FLEX_WRAP_KEYWORDS, wrap);
+        set_enum_word(&mut target, TYPED_STYLE_WORD_ALIGN_ITEMS, &TYPED_STYLE_ALIGNMENT_KEYWORDS, align_items);
+        if !align_content.is_empty() {
+            set_enum_word(&mut target, TYPED_STYLE_WORD_ALIGN_CONTENT, &TYPED_STYLE_ALIGNMENT_KEYWORDS, align_content);
+        }
+        set_width(&mut target, 100.0);
+        set_height(&mut target, 100.0);
+        target
+    }
+
+    fn assert_flex_pair(driver: &mut V2LayoutDriver, session: &V2Session, a: [f32; 4], b: [f32; 4], label: &str) {
+        let out = run_layout(driver, session, 200.0, 200.0, &[]);
+        assert_box_close(box_row(&out, 101), a, &format!("{label} a"));
+        assert_box_close(box_row(&out, 102), b, &format!("{label} b"));
+    }
+
+    #[test]
+    fn flex_align_content_distributes_wrapped_lines_and_mirrors_wrap_reverse() {
+        let mut item = words();
+        set_display(&mut item, "block");
+        set_width(&mut item, 60.0);
+        set_height(&mut item, 20.0);
+        let row_specs = [plain(-1, 0, 100), plain(0, 1, 101), plain(0, 1, 102)];
+        let mut driver = V2LayoutDriver::new();
+        {
+            let session = session_from(vec![flex_root_style("row", "wrap", "flex-start", "space-between"), item.clone()], &row_specs);
+            assert_flex_pair(&mut driver, &session, [0.0, 0.0, 60.0, 20.0], [0.0, 80.0, 60.0, 20.0], "space-between");
+        }
+        {
+            let session = session_from(vec![flex_root_style("row", "wrap", "flex-start", "flex-end"), item.clone()], &row_specs);
+            assert_flex_pair(&mut driver, &session, [0.0, 60.0, 60.0, 20.0], [0.0, 80.0, 60.0, 20.0], "flex-end");
+        }
+        {
+            let session = session_from(vec![flex_root_style("row", "wrap", "flex-start", "center"), item.clone()], &row_specs);
+            assert_flex_pair(&mut driver, &session, [0.0, 30.0, 60.0, 20.0], [0.0, 50.0, 60.0, 20.0], "center");
+        }
+        {
+            let session = session_from(vec![flex_root_style("row", "wrap", "flex-start", "stretch"), item.clone()], &row_specs);
+            assert_flex_pair(&mut driver, &session, [0.0, 0.0, 60.0, 20.0], [0.0, 50.0, 60.0, 20.0], "stretch");
+        }
+        {
+            let session = session_from(vec![flex_root_style("row", "wrap-reverse", "flex-start", "center"), item.clone()], &row_specs);
+            assert_flex_pair(&mut driver, &session, [0.0, 50.0, 60.0, 20.0], [0.0, 30.0, 60.0, 20.0], "wrap-reverse center");
+        }
+        {
+            let session = session_from(vec![flex_root_style("row", "wrap-reverse", "flex-start", ""), item.clone()], &row_specs);
+            assert_flex_pair(&mut driver, &session, [0.0, 20.0, 60.0, 20.0], [0.0, 0.0, 60.0, 20.0], "wrap-reverse legacy");
+        }
+        {
+            let mut col_item = words();
+            set_display(&mut col_item, "block");
+            set_height(&mut col_item, 60.0);
+            set_width(&mut col_item, 20.0);
+            let session = session_from(
+                vec![flex_root_style("column", "wrap-reverse", "flex-start", "center"), col_item],
+                &row_specs,
+            );
+            assert_flex_pair(&mut driver, &session, [180.0, 0.0, 20.0, 60.0], [80.0, 0.0, 20.0, 60.0], "column wrap-reverse");
+        }
+    }
+
+    #[test]
+    fn m1441_tagline_real_metrics_centered_split_geometry() {
+        fn set_max_width_px(target: &mut [u32], value: f32) {
+            target[TYPED_STYLE_WORD_MAX_WIDTH_UNIT] = TYPED_STYLE_UNIT_PX;
+            target[TYPED_STYLE_WORD_MAX_WIDTH_VALUE] = value.to_bits();
+        }
+        fn set_font_px(target: &mut [u32], value: f32) {
+            target[TYPED_STYLE_WORD_FONT_SIZE_KIND] = TYPED_STYLE_SCALAR_KIND_VALUE;
+            target[TYPED_STYLE_WORD_FONT_SIZE_VALUE] = value.to_bits();
+        }
+        fn set_margin_auto(target: &mut [u32], top: Option<()>, right: bool, bottom: Option<()>, left: bool) {
+            if top.is_some() {
+                target[TYPED_STYLE_WORD_MARGIN_TOP_UNIT] = TYPED_STYLE_UNIT_AUTO_KEYWORD;
+            }
+            if right {
+                target[TYPED_STYLE_WORD_MARGIN_RIGHT_UNIT] = TYPED_STYLE_UNIT_AUTO_KEYWORD;
+            }
+            if bottom.is_some() {
+                target[TYPED_STYLE_WORD_MARGIN_BOTTOM_UNIT] = TYPED_STYLE_UNIT_AUTO_KEYWORD;
+            }
+            if left {
+                target[TYPED_STYLE_WORD_MARGIN_LEFT_UNIT] = TYPED_STYLE_UNIT_AUTO_KEYWORD;
+            }
+        }
+        let mut root_style = words();
+        set_display(&mut root_style, "block");
+        set_width(&mut root_style, 710.0);
+        let mut p_style = words();
+        set_display(&mut p_style, "block");
+        set_max_width_px(&mut p_style, 540.0);
+        set_margin_auto(&mut p_style, Some(()), true, Some(()), true);
+        set_font_px(&mut p_style, 15.0);
+        set_line_height_px(&mut p_style, 24.75);
+        p_style[TYPED_STYLE_WORD_TEXT_ALIGN] = 3; // center
+        let mut b_style = words();
+        set_display(&mut b_style, "inline");
+        set_font_px(&mut b_style, 15.0);
+        set_line_height_px(&mut b_style, 24.75);
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_font_px(&mut text_style, 15.0);
+        set_line_height_px(&mut text_style, 24.75);
+        let specs = vec![
+            plain(-1, 0, 100),
+            plain(0, 1, 101),
+            Spec { parent: 1, style_id: 2, external: 102, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+            plain(1, 3, 103),
+            Spec { parent: 3, style_id: 2, external: 104, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+            Spec { parent: 1, style_id: 2, external: 105, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+        ];
+        let session = session_from(vec![root_style, p_style, text_style, b_style], &specs);
+        let mk_input = |text: &str| V2TextInput {
+            text: text.to_string(),
+            advances: text.chars().map(|_| 15.0).collect(),
+            ascent: 16.875,
+            descent: 7.875,
+            normal_line_height: 24.75,
+            line_ascent: Some(16.875),
+            line_box_height: Some(24.75),
+            trim_width: None,
+            x_height: Some(7.5),
+        };
+        let inputs = vec![
+            None,
+            None,
+            Some(mk_input("把叠成小山的图案搬进卡槽，")),
+            None,
+            Some(mk_input("三张一样")),
+            Some(mk_input("就消掉。地形会越来越陡，你能爬到第几层？")),
+        ];
+        let mut driver = V2LayoutDriver::new();
+        let out = run_layout(&mut driver, &session, 1000.0, 900.0, &inputs);
+        assert_box_close(box_row(&out, 101), [85.0, 0.0, 540.0, 49.5], "tagline p");
+        assert_box_close(box_row(&out, 102), [92.5, 0.0, 195.0, 24.75], "t1");
+        assert_box_close(box_row(&out, 103), [287.5, 0.0, 60.0, 24.75], "b wrapper");
+        assert_box_close(box_row(&out, 104), [287.5, 0.0, 60.0, 24.75], "bt");
+        assert_box_close(box_row(&out, 105), [340.0, 0.0, 277.5, 49.5], "tail union");
+        let tail_lines: Vec<V2DriverLineRow> = out.lines.iter().copied().filter(|line| line.row == 5).collect();
+        assert_eq!(tail_lines.len(), 2, "tail lines");
+        assert_close(tail_lines[0].x, 347.5, "tail line0 x");
+        assert_close(tail_lines[0].width, 270.0, "tail line0 width");
+        assert_eq!((tail_lines[0].start, tail_lines[0].end), (0, 18));
+        assert_close(tail_lines[0].baseline_y, 16.875, "tail line0 baseline");
+        assert_close(tail_lines[1].x, 340.0, "tail line1 x");
+        assert_close(tail_lines[1].width, 30.0, "tail line1 width");
+        assert_eq!((tail_lines[1].start, tail_lines[1].end), (18, 20));
+        assert_close(tail_lines[1].baseline_y, 41.625, "tail line1 baseline");
+    }
+
+    #[test]
+    fn m1441_grid_item_max_width_center_wraps_cjk_text() {
+        fn set_max_width_px(target: &mut [u32], value: f32) {
+            target[TYPED_STYLE_WORD_MAX_WIDTH_UNIT] = TYPED_STYLE_UNIT_PX;
+            target[TYPED_STYLE_WORD_MAX_WIDTH_VALUE] = value.to_bits();
+        }
+        fn set_font_px(target: &mut [u32], value: f32) {
+            target[TYPED_STYLE_WORD_FONT_SIZE_KIND] = TYPED_STYLE_SCALAR_KIND_VALUE;
+            target[TYPED_STYLE_WORD_FONT_SIZE_VALUE] = value.to_bits();
+        }
+        let mut grid_style = words();
+        set_display(&mut grid_style, "grid");
+        set_width(&mut grid_style, 600.0);
+        grid_style[TYPED_STYLE_WORD_JUSTIFY_ITEMS] = 4; // center
+        let mut item_style = words();
+        set_display(&mut item_style, "block");
+        set_max_width_px(&mut item_style, 200.0);
+        set_font_px(&mut item_style, 15.0);
+        set_line_height_px(&mut item_style, 24.75);
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_font_px(&mut text_style, 15.0);
+        set_line_height_px(&mut text_style, 24.75);
+        let specs = vec![
+            plain(-1, 0, 200),
+            plain(0, 1, 201),
+            Spec { parent: 1, style_id: 2, external: 202, flags: V2NodeFlags::HAS_TEXT, intrinsic: None },
+        ];
+        let session = session_from(vec![grid_style, item_style, text_style], &specs);
+        let columns = vec![1u32, SIDE_TRACK_KIND_FR, 1.0f32.to_bits()];
+        let stream = side_stream(&[(0, vec![(SIDE_FIELD_GRID_TEMPLATE_COLUMNS, columns)])]);
+        let tables = parse_side_tables_words(&stream).unwrap();
+        let mut driver = V2LayoutDriver::new();
+        driver.set_side_tables(&tables);
+        let text = "一二三四五六七八九十".repeat(3);
+        let input = V2TextInput {
+            text: text.clone(),
+            advances: text.chars().map(|_| 15.0).collect(),
+            ascent: 16.875,
+            descent: 7.875,
+            normal_line_height: 24.75,
+            line_ascent: Some(16.875),
+            line_box_height: Some(24.75),
+            trim_width: None,
+            x_height: Some(7.5),
+        };
+        let inputs = vec![None, None, Some(input)];
+        let out = run_layout(&mut driver, &session, 1000.0, 900.0, &inputs);
+        let item = box_row(&out, 201);
+        assert_close(item.x, 200.0, "grid item x");
+        assert_close(item.w, 200.0, "grid item w");
+        let text_box = box_row(&out, 202);
+        assert!(text_box.line_count >= 3, "CJK wraps into >=3 lines, got {}", text_box.line_count);
+        assert_close(item.h, text_box.line_count as f32 * 24.75, "item height matches wrapped lines");
+        let lines: Vec<V2DriverLineRow> = out.lines.iter().copied().filter(|line| line.row == 2).collect();
+        for line in &lines {
+            assert!(line.width <= 200.0 + 0.01, "wrapped line width {} <= 200", line.width);
+        }
+        let first = lines.first().unwrap();
+        let last = lines.last().unwrap();
+        assert_close(last.baseline_y - first.baseline_y, (lines.len() - 1) as f32 * 24.75, "line spacing");
+    }
+
+    #[test]
+    fn table_caption_uses_own_width_height_and_advances_table_flow() {
+        let mut root = words();
+        set_display(&mut root, "block");
+        set_width(&mut root, 300.0);
+        let mut table = words();
+        set_display(&mut table, "table");
+        set_width(&mut table, 200.0);
+        let mut caption = words();
+        set_display(&mut caption, "block");
+        set_width(&mut caption, 150.0);
+        set_height(&mut caption, 6.0);
+        let mut row = words();
+        set_display(&mut row, "block");
+        let mut cell_a = words();
+        set_display(&mut cell_a, "table-cell");
+        set_width(&mut cell_a, 100.0);
+        set_height(&mut cell_a, 7.0);
+        let mut cell_b = words();
+        set_display(&mut cell_b, "table-cell");
+        set_width(&mut cell_b, 80.0);
+        set_height(&mut cell_b, 8.0);
+        let session = session_from(
+            vec![root, table, caption, row, cell_a, cell_b],
+            &[
+                plain(-1, 0, 300),
+                plain(0, 1, 301),
+                plain(1, 2, 302),
+                plain(1, 3, 303),
+                plain(3, 4, 304),
+                plain(1, 3, 305),
+                plain(5, 5, 306),
+            ],
+        );
+        let stream = side_stream(&[
+            (2, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_CAPTION])]),
+            (3, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_ROW])]),
+        ]);
+        let tables = parse_side_tables_words(&stream).unwrap();
+        let mut driver = V2LayoutDriver::new();
+        driver.set_side_tables(&tables);
+        let out = run_layout(&mut driver, &session, 600.0, 900.0, &[]);
+        assert_box_close(box_row(&out, 302), [0.0, 0.0, 150.0, 6.0], "caption own width/height");
+        let header = box_row(&out, 304);
+        assert_close(header.y, 6.0, "header cell y below caption");
+        assert_close(header.h, 7.0, "header cell h");
+        let body = box_row(&out, 306);
+        assert_close(body.y, 13.0, "body cell y below header");
+        assert_close(body.h, 8.0, "body cell h");
+        let table_box = box_row(&out, 301);
+        assert_close(table_box.h, 21.0, "table height includes caption + rows");
     }
 }

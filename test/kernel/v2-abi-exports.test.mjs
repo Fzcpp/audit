@@ -90,6 +90,7 @@ const AIR_LAYOUT_EXPORTS = Object.freeze([
   'air_layout_session_new',
   'air_layout_set_clip_shapes',
   'air_layout_set_pseudo_specs',
+  'air_layout_set_side_tables',
   'air_layout_set_tree',
   'air_layout_set_tree_flat_styles',
   'air_layout_stage_text_run',
@@ -318,7 +319,7 @@ test('wasm exports the air_layout_* ABI v2 surface with zero imports and locked 
   for (const legacy of ['audit_session_new', 'audit_step', 'audit_output_ptr', 'memory']) {
     assert.ok(exportNames.includes(legacy), `legacy export ${legacy} must remain`);
   }
-  assert.equal(exportNames.length, 59, '26 legacy names + 33 air_layout_* names');
+  assert.equal(exportNames.length, 60, '26 legacy names + 34 air_layout_* names');
   assert.equal(new Set(exportNames).size, exportNames.length);
 
   const api = await WebAssembly.instantiate(bytes, {});

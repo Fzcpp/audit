@@ -2280,6 +2280,14 @@ export function createAir1RuntimeAssembly(options = {}) {
     layoutHooks = createResolverLayoutHooks(styleResolver, { viewport: initialViewport });
     const userLayoutOptions = isPlainObject(options.layoutOptions) ? options.layoutOptions : {};
     const layoutEngineOptions = { ...userLayoutOptions };
+    for (const wasmKey of [
+      'layoutWasmBytes', 'layoutWasmExports', 'layoutExports', 'layoutInstance',
+      'layoutWasmInstance', 'layoutWasmModule', 'wasmBytes', 'wasmModule', 'WebAssemblyModule',
+    ]) {
+      if (options[wasmKey] !== undefined && layoutEngineOptions[wasmKey] === undefined) {
+        layoutEngineOptions[wasmKey] = options[wasmKey];
+      }
+    }
     // Margin-auto may stay an engine-level default (it has no per-call suppression semantics);
     // pseudo hooks must not (see the note at createLayoutEngine below).
     if (typeof layoutEngineOptions.getMarginAuto !== 'function' && typeof layoutHooks.getMarginAuto === 'function') {

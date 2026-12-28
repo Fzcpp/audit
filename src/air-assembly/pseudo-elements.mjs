@@ -54,7 +54,7 @@
  */
 
 import { normalizePseudoElementName, preparePseudoElements } from '../air-runtime/render-plan.mjs';
-import { lookupPseudoBox } from '../air-layout/js-layout.mjs';
+import { lookupPseudoBox } from '../air-layout/rust-layout.mjs';
 import {
   DISPLAY,
   STYLE_U32,

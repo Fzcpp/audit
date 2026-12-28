@@ -39,6 +39,7 @@
 //      probing it on the title screen also yields 0x0 (hidden ancestor). The
 //      verified main-menu entry selector is `#main-menu .battle-cta`
 //      (data-action="play"), or `.deck-preview` (data-action="deck").
+import './wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';

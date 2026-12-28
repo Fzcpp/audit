@@ -1,5 +1,5 @@
 // M424: wx wasm loader 单测（L1-static-host-shim 口径）。
-// 覆盖：59/18 导出名列表与 committed dist 对拍、包路径守卫负例矩阵、
+// 覆盖：60/18 导出名列表与 committed dist 对拍、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
 // arrayBuffer + instantiate 字节兜底（非标准 wx fetch 只认 arrayBuffer()）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
@@ -61,17 +61,17 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles are non-empty (59 layout / 18 font) and match committed dist wasm export names', () => {
+test('export profiles are non-empty (60 layout / 18 font) and match committed dist wasm export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
   assert.ok(Array.isArray(AUDIT_LAYOUT_KERNEL_EXPORTS));
   assert.ok(Array.isArray(AUDIT_FONT_SHAPER_EXPORTS));
-  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 59, 'layout kernel dist exports 59 names');
+  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 60, 'layout kernel dist exports 60 names');
   assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 18, 'font shaper dist exports 18 names');
   assert.ok(AUDIT_LAYOUT_KERNEL_EXPORTS.length > 0);
   assert.ok(AUDIT_FONT_SHAPER_EXPORTS.length > 0);
-  assert.equal(new Set(AUDIT_LAYOUT_KERNEL_EXPORTS).size, 59);
+  assert.equal(new Set(AUDIT_LAYOUT_KERNEL_EXPORTS).size, 60);
   assert.equal(new Set(AUDIT_FONT_SHAPER_EXPORTS).size, 18);
 
   assert.ok(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length > 0);
@@ -94,7 +94,7 @@ test('export profiles are non-empty (59 layout / 18 font) and match committed di
   assert.ok(Object.isFrozen(WASM_EXPORT_PROFILES));
   assert.equal(layoutProfile.exportNames, AUDIT_LAYOUT_KERNEL_EXPORTS);
   assert.equal(layoutProfile.requiredExports, AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
-  assert.equal(layoutProfile.expectedExportCount, 59);
+  assert.equal(layoutProfile.expectedExportCount, 60);
   assert.equal(fontProfile.exportNames, AUDIT_FONT_SHAPER_EXPORTS);
   assert.equal(fontProfile.requiredExports, AUDIT_FONT_SHAPER_REQUIRED_EXPORTS);
   assert.equal(fontProfile.expectedExportCount, 18);
@@ -229,7 +229,7 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res4.instance, inner);
   assert.equal(asyncWrap.calls[0][1], imports);
 
-  // 59 导出完整列表（含 2 个内部 global、3 个 M522 行盒导出与 33 个 ABI v2 air_layout_* 导出）也要能作为 expectedExports 通过
+  // 60 导出完整列表（含 2 个内部 global、3 个 M522 行盒导出与 34 个 ABI v2 air_layout_* 导出）也要能作为 expectedExports 通过
   const fullExports = makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
   const fullHost = makeHost(() => ({ instance: { exports: fullExports } }));
   const res5 = await instantiateWxWasm('audit_layout_kernel.wasm', {
@@ -237,10 +237,10 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
     profile: 'audit-layout-kernel',
     expectedExports: AUDIT_LAYOUT_KERNEL_EXPORTS,
   });
-  assert.equal(res5.exportCount, 59);
+  assert.equal(res5.exportCount, 60);
   assert.ok(res5.exportNames.includes('__data_end'));
   assert.ok(res5.exportNames.includes('__heap_base'));
-  assert.equal(res5.expectedExports.length, 59);
+  assert.equal(res5.expectedExports.length, 60);
 });
 
 test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mode when only standard host exists', async () => {
@@ -282,7 +282,7 @@ test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mo
   assert.equal(res.mode, 'bytes');
   assert.equal(res.usedByteFallback, false);
   assert.equal(res.validatedExports, true);
-  assert.equal(res.exportCount, 59);
+  assert.equal(res.exportCount, 60);
   assert.equal(typeof res.exports.audit_step, 'function');
   assert.ok(res.exports.memory.buffer.byteLength > 0);
 

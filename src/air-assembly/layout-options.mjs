@@ -2385,6 +2385,15 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   if (hasResolver && typeof resolver.resolvePseudo === 'function') {
     hooks.getPseudoStyle = pseudoStyleFor;
   }
+  if (hasResolver && typeof resolver.getStyleRecordV2 === 'function') {
+    hooks.getStyleRecordV2 = (node, pseudoElement) => {
+      try {
+        return resolver.getStyleRecordV2(node, pseudoElement === undefined ? null : pseudoElement);
+      } catch (_styleRecordV2Error) {
+        return null;
+      }
+    };
+  }
   if (hasResolver && typeof resolver.getPseudoContent === 'function') {
     hooks.getPseudoContent = pseudoContentFor;
   }
@@ -2479,6 +2488,13 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
   const viewport = call.viewport !== undefined ? call.viewport : fallbackViewport;
   // M790: explicit caller hooks/defaults always win over the resolver-backed
   // text-overflow adapter (engine backfills `layoutOptions.textOverflow`).
+  if (
+    typeof hooks.getStyleRecordV2 === 'function'
+    && typeof call.getStyleRecordV2 !== 'function'
+    && typeof user.getStyleRecordV2 !== 'function'
+  ) {
+    call.getStyleRecordV2 = (node, pseudoElement) => hooks.getStyleRecordV2(node, pseudoElement);
+  }
   if (
     typeof hooks.getTextOverflow === 'function'
     && typeof call.getTextOverflow !== 'function'

@@ -1454,6 +1454,140 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
     }
 
+    /// ABI v2 行内树流：文本节点是独立行，没有挂在父行上的 inline 条目。检查 `parent`
+    /// 是否只有行内级子节点（文本行或 inline 子盒），用于决定 inline 包装盒是否可扁平化。
+    fn v2_flow_children_all_inline(&self, parent: usize) -> bool {
+        let mut any = false;
+        for kid in self.nodes.children(parent).iter().copied() {
+            let kid_style = self.style_of(kid);
+            if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                continue;
+            }
+            any = true;
+            let is_text_row = !self.inline_of(kid).is_empty() && self.nodes.children(kid).is_empty();
+            if is_text_row {
+                continue;
+            }
+            if !kid_style.is_inline_display() {
+                return false;
+            }
+        }
+        any
+    }
+
+    /// ABI v2 行内树流收集：DFS 扁平化 inline 包装盒与文本行，把同一行内流中的
+    /// 多个文本 run 依次推入 `items`（各自 `run` 下标记录在 `flow_owners`）。文本行
+    /// 的盒子与行盒由外层 `inline_fill_entries` 的发射回路按 run 归属回填。
+    #[allow(clippy::too_many_arguments)]
+    fn collect_v2_inline_flow(
+        &mut self,
+        parent: usize,
+        cw: f32,
+        ch: f32,
+        font_size: f32,
+        base: Option<[f32; 4]>,
+        first_strut_line: f32,
+        strut: f32,
+        items: &mut Vec<InlineItem>,
+        flow_owners: &mut Vec<Option<usize>>,
+        wrappers: &mut Vec<usize>,
+        depth: usize,
+    ) -> bool {
+        if depth > 128 {
+            return false;
+        }
+        let kids: Vec<usize> = self.nodes.children(parent).to_vec();
+        let mut pushed_any = false;
+        for kid in kids {
+            let kid_style = self.style_of(kid);
+            if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                continue;
+            }
+            let entries: Vec<InlineEntry> = self.inline_of(kid).to_vec();
+            let is_text_row = !entries.is_empty() && self.nodes.children(kid).is_empty();
+            if is_text_row {
+                let (run_preserve, _) = kid_style.white_space_flags();
+                for entry in entries.iter() {
+                    let InlineEntry::Text {
+                        width,
+                        ascent,
+                        descent,
+                        normal_line_height,
+                        trim_width,
+                        strut_ascent: entry_strut_ascent,
+                        text,
+                        text_offset,
+                        advances,
+                        line_ascent,
+                        line_box_height,
+                        advance_only,
+                        natural_line_height,
+                        ..
+                    } = entry
+                    else {
+                        continue;
+                    };
+                    if *advance_only {
+                        continue;
+                    }
+                    let offset = (*text_offset).unwrap_or(0);
+                    let natural = natural_line_height.or(*normal_line_height);
+                    let run_index = flow_owners.len();
+                    let units = advances.as_ref().filter(|list| !list.is_empty());
+                    match (text.as_deref(), units) {
+                        (Some(value), Some(list)) if !value.is_empty() => {
+                            flow_owners.push(Some(kid));
+                            self.push_text_units(
+                                items, run_index, value, list, None, first_strut_line, offset,
+                                *ascent, *descent, natural, strut, *entry_strut_ascent,
+                                run_preserve, *line_ascent, *line_box_height,
+                            );
+                        }
+                        _ => {
+                            flow_owners.push(Some(kid));
+                            self.push_atomic_text_entry(
+                                kid, font_size, items, run_index, *width, *ascent, *descent,
+                                *trim_width, strut, *entry_strut_ascent, natural, text.as_deref(),
+                                *line_ascent, *line_box_height, None, first_strut_line,
+                                0.0, 0.0, offset,
+                            );
+                        }
+                    }
+                    pushed_any = true;
+                }
+                continue;
+            }
+            if kid_style.is_display_inline_exact() && self.nodes.intrinsic(kid).is_none() {
+                let before_items = items.len();
+                let before_runs = flow_owners.len();
+                let before_wrappers = wrappers.len();
+                if self.v2_flow_children_all_inline(kid) {
+                    wrappers.push(kid);
+                    let got = self.collect_v2_inline_flow(
+                        kid, cw, ch, font_size, base, first_strut_line, strut,
+                        items, flow_owners, wrappers, depth + 1,
+                    );
+                    if got && items.len() > before_items {
+                        pushed_any = true;
+                        continue;
+                    }
+                    wrappers.truncate(before_wrappers);
+                    flow_owners.truncate(before_runs);
+                    items.truncate(before_items);
+                }
+            }
+            if kid_style.is_inline_display() {
+                let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
+                if self.nodes.tag_flags(kid) & crate::layout::TAG_BR != 0 {
+                    item.force_break = true;
+                }
+                items.push(item);
+                pushed_any = true;
+            }
+        }
+        pushed_any
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn inline_fill_entries(
         &mut self,
@@ -1572,6 +1706,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             Vec::new()
         };
+        let tree_flow = use_entries && entries.is_empty() && !text_only && self.nodes.inline_tree_flow();
+        let mut flow_owners: Vec<Option<usize>> = Vec::new();
+        let mut flow_wrappers: Vec<usize> = Vec::new();
         let mut run = 0usize;
         if use_entries && !entries.is_empty() {
             let (range_start, range_end) = entry_range.unwrap_or((0, entries.len()));
@@ -1613,6 +1750,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     }
                 }
             }
+        } else if tree_flow {
+            self.collect_v2_inline_flow(
+                index, cw, ch, font_size, base, first_strut_line, strut,
+                &mut items, &mut flow_owners, &mut flow_wrappers, 0,
+            );
         } else {
             // 退路：没有 inline 序列时用「自身文本 + inline 子盒」。
             self.inline_fill_fallback_items(index, text_only, strut, font_size, cw, ch, base, &mut items);
@@ -1731,6 +1873,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // final line bottom so middle/length/sub items can extend the line.
         let mut line_top = cy;
         let mut emitted: Vec<LineBox> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(4) } else { Vec::new() };
+        let mut emitted_meta: Vec<(Option<usize>, f32, f32)> = Vec::new();
         let mut is_first_line = true;
         for line in &lines {
             let mut shared_ascent = finite_or_zero(if is_first_line { first_ascent } else { strut_ascent });
@@ -1834,11 +1977,19 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // 同一文本段在同一行里的连续单元合并成一个行盒（Chrome 也是按文本节点报）。
             let mut open: Option<(usize, usize, usize, f32, f32)> = None;
             let mut spanned: Option<(usize, f32)> = None;
-            let flush = |open: &mut Option<(usize, usize, usize, f32, f32)>, emitted: &mut Vec<LineBox>, baseline: f32| {
-                if let Some((_, start, end, x, width)) = open.take() {
+            let flush = |open: &mut Option<(usize, usize, usize, f32, f32)>,
+                         emitted: &mut Vec<LineBox>,
+                         emitted_meta: &mut Vec<(Option<usize>, f32, f32)>,
+                         owners: &[Option<usize>],
+                         baseline: f32,
+                         line_top: f32,
+                         line_height: f32| {
+                if let Some((run_index, start, end, x, width)) = open.take() {
                     let width = finite_nonneg(width);
                     if end > start && width > 0.0 {
+                        let owner = owners.get(run_index).copied().flatten();
                         emitted.push(LineBox { start, end, x: finite_or_zero(x), width, baseline: finite_or_zero(baseline) });
+                        emitted_meta.push((owner, finite_or_zero(line_top), finite_nonneg(line_height)));
                     }
                 }
             };
@@ -1869,21 +2020,109 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         open = Some((run_now, start, end.saturating_add(item.end.saturating_sub(item.start)), x, finite_nonneg(width) + selected_width));
                     }
                     _ => {
-                        flush(&mut open, &mut emitted, line_top + ascent);
+                        flush(&mut open, &mut emitted, &mut emitted_meta, &flow_owners, line_top + ascent, line_top, line_height);
                         spanned = None;
                         open = Some((run_index, item.start, item.end.max(item.start), cursor, selected_width));
                     }
                 }
                 cursor = finite_or_zero(cursor) + selected_width + finite_or_zero(item.margin_right);
             }
-            flush(&mut open, &mut emitted, line_top + ascent);
+            flush(&mut open, &mut emitted, &mut emitted_meta, &flow_owners, line_top + ascent, line_top, line_height);
             line_top = finite_or_zero(line_top) + finite_or_zero(line_height);
             is_first_line = false;
         }
-        if append_lines {
-            self.lines_of.append(index, emitted);
+        let mut container_lines: Vec<LineBox> = Vec::with_capacity(emitted.len());
+        let mut owner_lines: FxHashMap<usize, Vec<LineBox>> = FxHashMap::default();
+        let mut owner_bounds: FxHashMap<usize, [f32; 4]> = FxHashMap::default();
+        if !flow_owners.is_empty() {
+            for (line, (owner, top, height)) in emitted.into_iter().zip(emitted_meta.into_iter()) {
+                match owner {
+                    None => container_lines.push(line),
+                    Some(owner) => {
+                        let right = line.x + line.width;
+                        let bottom = top + height;
+                        let bounds = owner_bounds.entry(owner).or_insert([line.x, top, right, bottom]);
+                        bounds[0] = bounds[0].min(line.x);
+                        bounds[1] = bounds[1].min(top);
+                        bounds[2] = bounds[2].max(right);
+                        bounds[3] = bounds[3].max(bottom);
+                        owner_lines.entry(owner).or_default().push(line);
+                    }
+                }
+            }
         } else {
-            self.lines_of.insert(index, emitted);
+            container_lines = emitted;
+        }
+        // 文本行盒与盒几何：按行内流里的 run 归属回填到各自文本节点行。
+        for (owner, lines) in owner_lines {
+            let bounds = owner_bounds.get(&owner).copied().unwrap_or([0.0; 4]);
+            let rect = [
+                bounds[0],
+                bounds[1],
+                finite_nonneg(bounds[2] - bounds[0]),
+                finite_nonneg(bounds[3] - bounds[1]),
+            ];
+            self.set_out(owner, Some(BoxRecord { rect, content: rect, lines }));
+            self.mark_touched(owner);
+        }
+        // inline 包装盒（<b>/<span> 等扁平化后无独立布局入口）：几何取行内子树并集。
+        if !flow_wrappers.is_empty() {
+            for &wrapper in flow_wrappers.iter().rev() {
+                let kids: Vec<usize> = self.nodes.children(wrapper).to_vec();
+                let mut min_x = f32::INFINITY;
+                let mut min_y = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_y = f32::NEG_INFINITY;
+                let mut any = false;
+                if let Some(existing) = self.out.get(wrapper).and_then(|slot| slot.as_ref()) {
+                    if existing.rect[2] > 0.0 || existing.rect[3] > 0.0 || !existing.lines.is_empty() {
+                        min_x = existing.rect[0];
+                        min_y = existing.rect[1];
+                        max_x = existing.rect[0] + existing.rect[2];
+                        max_y = existing.rect[1] + existing.rect[3];
+                        any = true;
+                    }
+                }
+                for kid in kids {
+                    let kid_style = self.style_of(kid);
+                    if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                        continue;
+                    }
+                    if let Some(entry) = self.out.get(kid).and_then(|slot| slot.as_ref()) {
+                        if entry.rect[2] <= 0.0 && entry.rect[3] <= 0.0 && entry.lines.is_empty() {
+                            continue;
+                        }
+                        let x = entry.rect[0];
+                        let y = entry.rect[1];
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x + entry.rect[2]);
+                        max_y = max_y.max(y + entry.rect[3]);
+                        any = true;
+                    }
+                }
+                if any {
+                    let lines = self
+                        .out
+                        .get(wrapper)
+                        .and_then(|slot| slot.as_ref())
+                        .map(|entry| entry.lines.clone())
+                        .unwrap_or_default();
+                    let rect = [
+                        min_x,
+                        min_y,
+                        finite_nonneg(max_x - min_x),
+                        finite_nonneg(max_y - min_y),
+                    ];
+                    self.set_out(wrapper, Some(BoxRecord { rect, content: rect, lines }));
+                    self.mark_touched(wrapper);
+                }
+            }
+        }
+        if append_lines {
+            self.lines_of.append(index, container_lines);
+        } else {
+            self.lines_of.insert(index, container_lines);
         }
         finite_nonneg(finite_or_zero(line_top) - finite_or_zero(cy))
     }

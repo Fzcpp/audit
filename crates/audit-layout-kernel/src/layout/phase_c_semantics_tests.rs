@@ -1452,3 +1452,25 @@ fn m1505_parent_border_padding_keep_child_margin_inside() {
     assert_rect(&resp, "child", [0.0, 27.0, 200.0, 10.0], 0.01);
     assert_rect(&resp, "root", [0.0, 0.0, 200.0, 37.0], 0.01);
 }
+
+#[test]
+fn absolute_auto_margins_center_both_axes_and_single_axis() {
+    // CSS 2.1 §10.3.7 / §10.6.4: definite insets + definite width/height + auto margins.
+    let nodes = vec![
+        base_node("root", None, json!({"position":"relative","width":"200px","height":"100px"})),
+        base_node("a", Some("root"), json!({
+            "position":"absolute","left":"0","right":"0","top":"0","bottom":"0",
+            "width":"80px","height":"40px","marginTop":"auto","marginRight":"auto",
+            "marginBottom":"auto","marginLeft":"auto"
+        })),
+        base_node("b", Some("root"), json!({
+            "position":"absolute","left":"0","right":"0","top":"0","bottom":"0",
+            "width":"80px","height":"40px","marginTop":"auto","marginBottom":"0px",
+            "marginLeft":"0px","marginRight":"0px"
+        })),
+    ];
+    let resp = run(&Viewport { width: 800.0, height: 600.0 }, &nodes);
+    assert_rect(&resp, "a", [60.0, 30.0, 80.0, 40.0], 0.01);
+    // Single auto side absorbs the whole free space; the opposite side stays 0.
+    assert_rect(&resp, "b", [0.0, 60.0, 80.0, 40.0], 0.01);
+}

@@ -12,6 +12,7 @@
 // Pure Node, real `layoutText` measurer with deterministic metrics:
 // CJK = fontSize, space = 0.28em, uppercase = 0.62em, digits = 0.55em,
 // lowercase/other = 0.5em.
+import './wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

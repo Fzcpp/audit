@@ -12,9 +12,11 @@ import {
   createStubAssemblyFactory,
   readFontShaperWasm,
   utf8Bytes,
+  readLayoutWasm,
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const LAYOUT_WASM = readLayoutWasm();
 const BASE = 'https://games.test/game/index.html';
 
 async function flushAsync(turns = 16) {
@@ -211,6 +213,7 @@ test('m566 r3 Finding 1b: base-divergent img with descriptor-owned raw src binds
     },
     decodeImage: () => Promise.resolve({ image: { id: 'doc-cdn' }, width: 8, height: 8 }),
     bootOptions: {
+      layoutWasmBytes: LAYOUT_WASM,
       images: [{
         src: 'hero.png',
         decodeImage: () => ({ data: new Uint8Array(4 * 2 * 2), width: 2, height: 2 }),

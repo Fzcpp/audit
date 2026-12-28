@@ -23,6 +23,7 @@
 //
 // Pure Node (no browser): real VirtualDocument + StyleResolver + layout-options
 // hooks, plus a pure-Node layout engine smoke run.
+import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

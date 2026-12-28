@@ -7,6 +7,7 @@
 // any style/rule/pseudo/DOM mutation moves the token and rebuilds. Callers that
 // pass unversioned providers, invalid tokens, or an SVG resource resolver keep the
 // M1400 conservative rebuild path. Pure Node; no Chrome, no browser tooling.
+import '../air-layout/wasm-default.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

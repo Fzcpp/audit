@@ -796,7 +796,7 @@ test('grid: createLayoutEngine forwards getGridStyle default and per-call overri
     getGridStyle: (n) => (n === root ? { gridTemplateColumns: '0.25fr 0.75fr' } : null),
   });
   const res = engine.layoutTree(root, { getStyleRecord: (n) => n.record, viewport: { width: 200, height: 200 } });
-  assert.equal(res.source, 'js');
+  assert.equal(res.source, 'wasm');
   assert.deepEqual(box(res, a), [0, 0, 50, 10]);
   assert.deepEqual(box(res, b), [50, 0, 150, 10]);
 

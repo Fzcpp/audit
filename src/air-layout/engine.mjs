@@ -12,8 +12,10 @@
  * 未覆盖特性一律由 JS 精算并标注 `source: 'js'`。
  */
 
-import { createJsLayout, LAYOUT_ENGINE_SOURCE } from './js-layout.mjs';
+import { createRustLayout, RUST_LAYOUT_SOURCE } from './rust-layout.mjs';
 import { AUX_NONE, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+
+export const LAYOUT_ENGINE_SOURCE = RUST_LAYOUT_SOURCE;
 
 export const LAYOUT_ENGINE_NAME = 'air-layout';
 
@@ -185,9 +187,10 @@ export function createWasmLayoutAdapter(options = {}) {
  */
 export function createLayoutEngine(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  const js = createJsLayout({
+  const rust = createRustLayout({
     getStyleRecord: opts.getStyleRecord,
     styleOf: opts.styleOf,
+    getStyleRecordV2: opts.getStyleRecordV2,
     measureTextRun: opts.measureTextRun,
     getFlexBasis: opts.getFlexBasis,
     getGridStyle: opts.getGridStyle,
@@ -208,6 +211,19 @@ export function createLayoutEngine(options = {}) {
     getTableSpan: opts.getTableSpan,
     getMathLengthDecomps: opts.getMathLengthDecomps,
     mathLengthDecomps: opts.mathLengthDecomps,
+    layoutWasmBytes: opts.layoutWasmBytes,
+    layoutWasmExports: opts.layoutWasmExports,
+    layoutExports: opts.layoutExports,
+    wasmExports: opts.wasmExports,
+    layoutInstance: opts.layoutInstance,
+    layoutWasmInstance: opts.layoutWasmInstance,
+    layoutWasmModule: opts.layoutWasmModule,
+    wasmBytes: opts.wasmBytes,
+    wasmModule: opts.wasmModule,
+    WebAssemblyModule: opts.WebAssemblyModule,
+    viewport: opts.viewport,
+    sideTables: opts.sideTables,
+    getSideTables: opts.getSideTables,
   });
   const wasmProbe = probeWasmLayoutSupport(opts.wasmBytes, {
     WebAssemblyModule: opts.WebAssemblyModule,
@@ -894,7 +910,7 @@ export function createLayoutEngine(options = {}) {
   function runLayout(rootNode, callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
     if (!rootNode || typeof rootNode !== 'object') {
-      const res = js.layoutTree(rootNode, co);
+      const res = rust.layoutTree(rootNode, co);
       lastResult = null;
       lastById = null;
       cache = null;
@@ -918,7 +934,7 @@ export function createLayoutEngine(options = {}) {
       const engineVp = safeGet(opts, 'viewport');
       if (engineVp && typeof engineVp === 'object') passOpts.viewport = engineVp;
     }
-    const res = js.layoutTree(rootNode, passOpts);
+    const res = rust.layoutTree(rootNode, passOpts);
     const wrapped = {
       nodes: res.nodes,
       pseudos: res.pseudos,
@@ -955,7 +971,7 @@ export function createLayoutEngine(options = {}) {
     layoutOf: getLayoutBox,
     invalidateCache,
     getStats() {
-      const s = js.getStats();
+      const s = rust.getStats();
       return {
         nodeCount: s.nodeCount,
         measuredTextNodes: s.measuredTextNodes,
@@ -966,7 +982,7 @@ export function createLayoutEngine(options = {}) {
       };
     },
     resetStats() {
-      js.resetStats();
+      rust.resetStats();
       cacheHits = 0;
       cacheMisses = 0;
       dirtyForced = 0;
@@ -978,6 +994,12 @@ export function createLayoutEngine(options = {}) {
         wasm: Object.assign({}, capabilities.wasm),
         gaps: capabilities.gaps,
       };
+    },
+    dispose() {
+      if (typeof rust.dispose === 'function') rust.dispose();
+      cache = null;
+      lastResult = null;
+      lastById = null;
     },
   };
 }

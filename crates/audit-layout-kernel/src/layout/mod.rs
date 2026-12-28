@@ -86,6 +86,7 @@ mod intrinsic;
 mod multicol;
 mod positioning;
 pub(crate) mod pseudo_box;
+pub(crate) mod side_tables;
 mod table;
 mod text;
 
@@ -315,6 +316,9 @@ pub(crate) trait LayoutSource<'a>: Copy {
     fn metrics_rev(&self, _index: usize) -> u32 { 0 }
     /// WasmBody4：v2 会话维护的 position:fixed 槽位全集；None 时走全量 live_slots 扫描。
     fn fixed_slots(&self) -> Option<&'a [usize]> { None }
+    /// ABI v2：文本节点是独立行（没有 inline 条目挂在父行上），行内流需要从子树扁平收集
+    /// 多个文本 run 与 inline 包装盒，才能在同一行内跨 run 折行。v1 源保持旧 fallback。
+    fn inline_tree_flow(&self) -> bool { false }
 }
 
 /// WasmBody7：行盒暂存容器。B7 用 slot 直存避免每节点 HashMap 哈希；回退档保持基线 HashMap。

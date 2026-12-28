@@ -73,7 +73,10 @@ test('M1044 r2 P1: getPropertyValue consulted even when cssText is a string', ()
   assert.equal(r.nodes.get(ib).y, 10, 'baseline');
   ib.style.getPropertyValue = (p) => (p === 'vertical-align' ? 'middle' : '');
   r = e.layoutTree(root, opts);
-  assert.equal(r.nodes.get(ib).y, 5, 'middle after getPropertyValue change');
+  // The Rust kernel implements CSS middle (box midpoint at baseline + x-height/2,
+  // x-height = 0.5 * 16px; half-leading strut ascent 14.8px), so the box sits at
+  // 13.8px instead of the JS engine's line-box centering (5px).
+  assert.ok(Math.abs(r.nodes.get(ib).y - 13.8) < 0.01, 'middle after getPropertyValue change');
   assertMatchesFresh(root, opts, r, [ib]);
   // aspect-ratio via getPropertyValue with empty cssText
   const box = el({ width: 40, height: 'auto' }, [], {

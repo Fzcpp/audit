@@ -41,6 +41,7 @@
 
 import { createWxAirHost } from './wx-air-host.mjs';
 import { createWxFontShaper } from './wx-air-font.mjs';
+import { instantiateWxWasm } from './wx-wasm-loader.mjs';
 import { buildDocumentFromHtml } from '../../air-vnode/html-builder.mjs';
 import { collectStyleTexts } from '../../air-assembly/css-text.mjs';
 import { createAir1RuntimeAssembly } from '../../air-assembly/assembly.mjs';
@@ -49,6 +50,10 @@ import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
 
 export const WX_AIR_BOOT_SCHEMA_VERSION = 'audit-wx-air-boot/1';
 export const WX_AIR_BOOT_EVIDENCE_LAYER = 'L1-static-host-shim';
+export const WX_AIR_LAYOUT_KERNEL_PACKAGE_PATH = 'audit_layout_kernel.wasm';
+const LAYOUT_LOADER_PASSTHROUGH_KEYS = Object.freeze([
+  'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'allowByteFallback', 'expectedExports', 'hostKind',
+]);
 
 export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   INVALID_OPTIONS: 'WX_AIR_BOOT_INVALID_OPTIONS',
@@ -56,6 +61,7 @@ export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   DOCUMENT_REQUIRED: 'WX_AIR_BOOT_DOCUMENT_REQUIRED',
   FONT_REQUIRED: 'WX_AIR_BOOT_FONT_REQUIRED',
   FONT_SHAPER_FAILED: 'WX_AIR_BOOT_FONT_SHAPER_FAILED',
+  LAYOUT_WASM_FAILED: 'WX_AIR_BOOT_LAYOUT_WASM_FAILED',
   ASSEMBLY_FAILED: 'WX_AIR_BOOT_ASSEMBLY_FAILED',
   READY_FAILED: 'WX_AIR_BOOT_READY_FAILED',
   RUN_SCRIPT_FAILED: 'WX_AIR_BOOT_RUN_SCRIPT_FAILED',
@@ -156,6 +162,12 @@ const ASSEMBLY_OPTION_KEYS = Object.freeze([
   'defaultFontStyle',
   'faceIndex',
   'fontBytes',
+  'layoutWasmBytes',
+  'layoutWasmModule',
+  'layoutWasmInstance',
+  'layoutInstance',
+  'layoutExports',
+  'layoutWasmExports',
 ]);
 
 const INPUT_BRIDGE_OPTION_KEYS = Object.freeze([
@@ -433,6 +445,51 @@ export async function createWxAirBoot(options = {}) {
       ? explicitMetricsProvider
       : fontResult.fontMetricsProvider;
 
+    // 4b. Layout kernel wasm (ABI v2). Prefer caller-supplied/prewarmed
+    // exports (same instance avoids a second instantiation); otherwise load
+    // once through the wx wasm loader profile (59 exports).
+    let resolvedLayoutExports = options.layoutExports || options.layoutWasmExports
+      || (options.layoutInstance && options.layoutInstance.exports)
+      || (options.layoutWasmInstance && options.layoutWasmInstance.exports)
+      || (options.layoutWasmModule && options.layoutWasmModule.exports)
+      || null;
+    const hasLayoutBytesOrModule = options.layoutWasmBytes !== undefined || options.layoutWasmModule !== undefined;
+    if (!resolvedLayoutExports && !hasLayoutBytesOrModule) {
+      const layoutPkgPath = typeof options.layoutWasmPackagePath === 'string' && options.layoutWasmPackagePath.length > 0
+        ? options.layoutWasmPackagePath
+        : WX_AIR_LAYOUT_KERNEL_PACKAGE_PATH;
+      const loaderOptions = { profile: 'audit-layout-kernel' };
+      if (options.host !== undefined) loaderOptions.host = options.host;
+      else if (options.wxWebAssembly !== undefined) loaderOptions.host = options.wxWebAssembly;
+      else if (wx && wx.WXWebAssembly !== undefined) loaderOptions.host = wx.WXWebAssembly;
+      else if (wx && wx.WebAssembly !== undefined) loaderOptions.host = wx.WebAssembly;
+      for (const key of LAYOUT_LOADER_PASSTHROUGH_KEYS) {
+        if (options[key] !== undefined) loaderOptions[key] = options[key];
+      }
+      const instantiateFn = typeof options.instantiateWxWasmFn === 'function' ? options.instantiateWxWasmFn : instantiateWxWasm;
+      let layoutResult;
+      try {
+        layoutResult = await instantiateFn(layoutPkgPath, loaderOptions);
+      } catch (err) {
+        throw new WxAirBootError(
+          `createWxAirBoot: layout kernel wasm load failed (${layoutPkgPath}): ${errorMessage(err)}`,
+          WX_AIR_BOOT_ERROR_CODES.LAYOUT_WASM_FAILED,
+          err,
+        );
+      }
+      resolvedLayoutExports = layoutResult && layoutResult.exports
+        ? layoutResult.exports
+        : (layoutResult && layoutResult.instance && layoutResult.instance.exports
+          ? layoutResult.instance.exports
+          : null);
+      if (!resolvedLayoutExports) {
+        throw new WxAirBootError(
+          `createWxAirBoot: layout kernel wasm loader returned no exports (${layoutPkgPath})`,
+          WX_AIR_BOOT_ERROR_CODES.LAYOUT_WASM_FAILED,
+        );
+      }
+    }
+
     // 5. Runtime assembly on the single tree.
     const assemblyOptions = {
       doc,
@@ -441,6 +498,7 @@ export async function createWxAirBoot(options = {}) {
       shaper,
       metricsProvider: effectiveMetricsProvider,
     };
+    if (resolvedLayoutExports) assemblyOptions.layoutExports = resolvedLayoutExports;
     for (const key of ASSEMBLY_OPTION_KEYS) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }

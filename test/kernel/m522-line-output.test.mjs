@@ -98,7 +98,7 @@ test('M522 line output exports, stride 8 and empty-at-start invariants', async (
   assert.ok(api.audit_line_output_ptr() > 0);
   assert.equal(api.audit_output_stride(), 12, 'box output stride stays 12');
   const exportNames = WebAssembly.Module.exports(new WebAssembly.Module(wasmBytes())).map((e) => e.name);
-  assert.equal(exportNames.length, 59, '26 legacy exports + 33 ABI v2 air_layout_* exports');
+  assert.equal(exportNames.length, 60, '26 legacy exports + 34 ABI v2 air_layout_* exports');
   for (const name of ['audit_line_output_count', 'audit_line_output_ptr', 'audit_line_output_stride']) {
     assert.ok(exportNames.includes(name), `${name} must be exported`);
   }
