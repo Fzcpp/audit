@@ -467,7 +467,7 @@ test('M1491 bundle: attachGlobalKey exposes the export namespace on globalThis/G
   });
 });
 
-test('M1491 real engine bundle: AIR1 export surface, 89-module pruned closure, size bounds, ES2018 + scan clean, locked-vm load', () => {
+test('M1491 real engine bundle: AIR1 export surface, 92-module pruned closure, size bounds, ES2018 + scan clean, locked-vm load', () => {
   const bundle = getRealEngineBundle();
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
@@ -479,12 +479,13 @@ test('M1491 real engine bundle: AIR1 export surface, 89-module pruned closure, s
   assert.equal(bundle.sha256, sha256(bundle.code));
   assert.equal(bundle.bytes, Buffer.byteLength(bundle.code, 'utf8'));
   assert.ok(bundle.bytes < bundle.unminifiedBytes);
-  // Phase E closure after Phase B parity-only decoupling + FontAsset runtime:
-  // 92 loaded modules, 3 pure-barrel-only modules pruned, 89 bundled
-  // (+font-asset.mjs; -style-record-v2-emit / style-record-v2 / style-side-tables).
-  assert.equal(bundle.loadedModuleCount, 92);
+  // Phase E closure with Phase B runtime v2 emission (resolver statically
+  // reaches style-record-v2-emit + style-record-v2 + style-side-tables-core;
+  // the validating/codec/schema side-table modules stay out of the graph):
+  // 95 loaded modules, 3 pure-barrel-only modules pruned, 92 bundled.
+  assert.equal(bundle.loadedModuleCount, 95);
   assert.equal(bundle.prunedModuleCount, 3);
-  assert.equal(bundle.moduleCount, 89, `real engine closure must be 89 modules, got ${bundle.moduleCount}`);
+  assert.equal(bundle.moduleCount, 92, `real engine closure must be 92 modules, got ${bundle.moduleCount}`);
   assert.equal(bundle.attachGlobalKey, ENGINE_BUNDLE_GLOBAL_KEY);
 
   // Budget: engine bundle is the audit-engine subpackage root game.js, so it
@@ -520,6 +521,10 @@ test('M1491 real engine bundle: AIR1 export surface, 89-module pruned closure, s
     'src/air-vnode/html-builder.mjs',
     'src/air-input/bridge.mjs',
     'src/air-font/font-shaper.mjs',
+    // Phase B runtime emission: resolver -> emitter -> core (validate/codec/schema excluded below).
+    'src/air-style/style-record-v2-emit.mjs',
+    'src/air-contracts/style-record-v2.mjs',
+    'src/air-contracts/style-side-tables-core.mjs',
   ]) {
     assert.ok(byPath.has(rel), `real engine closure must include ${rel}`);
   }
@@ -544,6 +549,12 @@ test('M1491 real engine bundle: AIR1 export surface, 89-module pruned closure, s
     'src/air-contracts/validate.mjs',
     'src/air-contracts/side-records.mjs',
     'src/gpu-uploader/renderer-stats.mjs',
+    // Phase B split: validation/codec/schema stay out of the runtime graph
+    // (emitter reaches only style-side-tables-core; facade/codec/validate/schema are tools/tests only).
+    'src/air-contracts/style-side-tables.mjs',
+    'src/air-contracts/style-side-tables-validate.mjs',
+    'src/air-contracts/style-side-tables-codec.mjs',
+    'src/air-contracts/style-side-tables-schema.mjs',
   ]) {
     assert.equal(byPath.has(rel), false, `M1491 engine closure must not include ${rel}`);
   }

@@ -47,7 +47,11 @@
  *     typed side tables (`style-side-tables.mjs`), 0 = none.
  *   - Words 120..127: reserved-zero, never written.
  *
- * Side tables built via `addSideRow` (deduplicated, canonical 1-based ids):
+ * Side tables built via `addSideRowRuntime` from
+ * `style-side-tables-core.mjs` (deduplicated, canonical 1-based ids; rows
+ * are built from already-validated resolver values, so the runtime path
+ * skips the strict schema validator — `addSideRow` in the facade keeps
+ * that strict contract for tests/tools):
  *   gradients, shadows, transforms, clipShapes, filters, backdropFilters,
  *   backgroundLayers, gridTracks, animations, textExtras, tableStyles, images.
  * Name-like data (image URLs, font families, keyframe names, transition
@@ -119,10 +123,10 @@ import {
   SIDE_V2_TABLE_LAYOUT,
   SIDE_V2_UNIT,
   SIDE_V2_WORD_BREAK,
-  addSideRow,
+  addSideRowRuntime,
   buildStyleRecordV2WithSideRefs,
   createSideTables,
-} from '../air-contracts/style-side-tables.mjs';
+} from '../air-contracts/style-side-tables-core.mjs';
 import {
   AUX_NONE,
   STYLE_U32,
@@ -1095,7 +1099,7 @@ function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds
     if (layer.type === 'gradient') {
       kind = SIDE_V2_BG_LAYER_KIND.gradient;
       const gradientRow = gradientRowFromParsed(layer.gradient, resolved, ctx);
-      gradientRef = addSideRow(tables, 'gradients', gradientRow);
+      gradientRef = addSideRowRuntime(tables, 'gradients', gradientRow);
       gradientIds.push(gradientRef);
     } else if (layer.type === 'url') {
       kind = SIDE_V2_BG_LAYER_KIND.image;
@@ -1109,7 +1113,7 @@ function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds
           objectPositionX: unsetAxis(),
           objectPositionY: unsetAxis(),
         };
-        id = addSideRow(tables, 'images', row);
+        id = addSideRowRuntime(tables, 'images', row);
         layerImageIds[index] = id;
       }
       imageRef = id;
@@ -1149,7 +1153,7 @@ function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds
       attachment: BG_ATTACHMENT_CODE[attachmentLow],
     };
   });
-  const rowId = addSideRow(tables, 'backgroundLayers', { layers: rowLayers });
+  const rowId = addSideRowRuntime(tables, 'backgroundLayers', { layers: rowLayers });
   return { rowId, gradientIds, imageIds };
 }
 
@@ -1795,7 +1799,7 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   // gradients: record-level GRAD_REF handle (word 108) — also interned by bgLayers.
   if (resolved.gradient !== null && resolved.gradient !== undefined) {
     const row = gradientRowFromParsed(resolved.gradient, resolved, ctx);
-    refs.gradients = addSideRow(tables, 'gradients', row);
+    refs.gradients = addSideRowRuntime(tables, 'gradients', row);
   }
 
   // shadows: one single-target row (box or text); both on one node is not representable.
@@ -1806,29 +1810,29 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
     throw new RangeError('style-record-v2-emit: shadows ref word 109 addresses one target row; a node with both box-shadow and text-shadow has no rev-0 encoding');
   }
   if (boxShadow.length > 0) {
-    refs.shadows = addSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.box, boxShadow, 'boxShadow'));
+    refs.shadows = addSideRowRuntime(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.box, boxShadow, 'boxShadow'));
   } else if (textShadow.length > 0) {
-    refs.shadows = addSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.text, textShadow, 'textShadow'));
+    refs.shadows = addSideRowRuntime(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.text, textShadow, 'textShadow'));
   }
 
   // transforms (word 110)
   const transformRow = transformRowFromResolved(resolved, boxExtras, ctx);
-  if (transformRow !== null) refs.transforms = addSideRow(tables, 'transforms', transformRow);
+  if (transformRow !== null) refs.transforms = addSideRowRuntime(tables, 'transforms', transformRow);
 
   // clipShapes (word 111)
   if (boxExtras && boxExtras.clipPath !== null && boxExtras.clipPath !== undefined) {
     const clipRow = clipShapeRowFromPath(boxExtras.clipPath, resolved, ctx);
-    refs.clipShapes = addSideRow(tables, 'clipShapes', clipRow);
+    refs.clipShapes = addSideRowRuntime(tables, 'clipShapes', clipRow);
   }
 
   // filters / backdropFilters (words 112, 113)
   if (boxExtras && Array.isArray(boxExtras.filter) && boxExtras.filter.length > 0) {
     const row = filterRowFromChain(boxExtras.filter, state, 'filter');
-    refs.filters = addSideRow(tables, 'filters', row);
+    refs.filters = addSideRowRuntime(tables, 'filters', row);
   }
   if (boxExtras && Array.isArray(boxExtras.backdropFilter) && boxExtras.backdropFilter.length > 0) {
     const row = filterRowFromChain(boxExtras.backdropFilter, state, 'backdropFilter');
-    refs.backdropFilters = addSideRow(tables, 'backdropFilters', row);
+    refs.backdropFilters = addSideRowRuntime(tables, 'backdropFilters', row);
   }
 
   // images: single-url resource row + objectFit/objectPosition (word 119) and
@@ -1850,7 +1854,7 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
       objectPositionX: pos.x,
       objectPositionY: pos.y,
     };
-    imagesWordId = addSideRow(tables, 'images', row);
+    imagesWordId = addSideRowRuntime(tables, 'images', row);
     if (singleUrl !== null && layers) {
       for (let i = 0; i < layers.length; i += 1) {
         if (layers[i] && layers[i].type === 'url' && layers[i].url === singleUrl) layerImageIds[i] = imagesWordId;
@@ -1867,19 +1871,19 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
 
   // gridTracks (word 115)
   const gridRow = gridTracksRowFromStyle(resolved.gridStyle, resolved, ctx, state);
-  if (gridRow !== null) refs.gridTracks = addSideRow(tables, 'gridTracks', gridRow);
+  if (gridRow !== null) refs.gridTracks = addSideRowRuntime(tables, 'gridTracks', gridRow);
 
   // animations (word 116)
   const animRow = animationsRowFromStyle(resolved.animationStyle, state);
-  if (animRow !== null) refs.animations = addSideRow(tables, 'animations', animRow);
+  if (animRow !== null) refs.animations = addSideRowRuntime(tables, 'animations', animRow);
 
   // textExtras (word 117)
   const textRow = textExtrasRowFromResolved(resolved, state, computedWhiteSpace);
-  if (textRow !== null) refs.textExtras = addSideRow(tables, 'textExtras', textRow);
+  if (textRow !== null) refs.textExtras = addSideRowRuntime(tables, 'textExtras', textRow);
 
   // tableStyles (word 118)
   const tableRow = tableStylesRowFromStyle(resolved.tableStyle, resolved, ctx);
-  if (tableRow !== null) refs.tableStyles = addSideRow(tables, 'tableStyles', tableRow);
+  if (tableRow !== null) refs.tableStyles = addSideRowRuntime(tables, 'tableStyles', tableRow);
 
   const words = buildStyleRecordV2WithSideRefs(fields, refs);
 

@@ -1,0 +1,620 @@
+/**
+ * StyleRecord v2 typed side tables — runtime core.
+ *
+ * Blueprint: docs/ARCHITECTURE-NO-COMPROMISE.md section 3.2.1. This module
+ * is the only side-table code statically reachable from the runtime
+ * resolver/emitter (wx engine bundle), so it carries just what emission
+ * needs: the constant/enum tables, SIDE_TABLES_V2_SCHEMA relocated to
+ * style-side-tables-schema, container creation, canonical cloning,
+ * runtime row interning (addSideRowRuntime), and ref-word packing
+ * (buildStyleRecordV2WithSideRefs). Strict validation lives in
+ * style-side-tables-validate.mjs; the ASV2 binary codec lives in
+ * style-side-tables-codec.mjs; style-side-tables.mjs re-exports the full
+ * historical surface (validating addSideRow) for tests/tools.
+ * Rows carry numbers, booleans and enum codes only: colors are
+ * [r, g, b, a] f32 channels in 0..1, lengths are { value, unit } pairs
+ * with a unit enum code, and every name-like datum is a u32 interned id
+ * where 0 means none. There are no CSS source strings anywhere in a row.
+ *
+ * Pure JS leaf for browser and WeChat mini-game bundles: zero host
+ * imports, zero DOM dependency, zero host encoding globals.
+ */
+
+import {
+  STYLE_V2_ENUM,
+  STYLE_V2_SIDE_REF,
+  encodeStyleRecordV2,
+} from './style-record-v2.mjs';
+
+const OWN = Object.prototype.hasOwnProperty;
+const OBJECT_PROTO = Object.prototype;
+const U32_MAX = 4294967295;
+
+function isPlainRecord(value) {
+  if (value === null || typeof value !== 'object') return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === OBJECT_PROTO || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function isKnownTableKind(tableKind) {
+  return typeof tableKind === 'string' && OWN.call(SIDE_TABLE_INDEX, tableKind);
+}
+export const SIDE_TABLES_V2_MAGIC_WORD = 0x32565341;
+export const SIDE_TABLES_V2_VERSION = 1;
+export const SIDE_TABLE_NONE_ID = 0;
+export const SIDE_TABLES_V2_MAX_ROWS_PER_TABLE = 1048576;
+export const SIDE_TABLES_V2_MAX_CHILDREN = 4096;
+export const SIDE_TABLES_V2_MAX_TRACK_DEPTH = 8;
+
+/** The 12 blueprint side tables, in binary (and Rust ref word) order. */
+export const SIDE_TABLE_KIND = Object.freeze([
+  'gradients',
+  'shadows',
+  'transforms',
+  'clipShapes',
+  'filters',
+  'backdropFilters',
+  'backgroundLayers',
+  'gridTracks',
+  'animations',
+  'textExtras',
+  'tableStyles',
+  'images',
+]);
+
+/**
+ * Fields that stay in StyleRecord v2 record slots instead of a side table
+ * (blueprint section 3.2.1: flexExtras is record-slot preferred). This list
+ * is documentation only; the words themselves are owned by
+ * `style-record-v2.mjs` (`STYLE_V2_WORD`) and the Rust layout decoder.
+ */
+export const FLEX_EXTRAS_RECORD_FIELDS = Object.freeze([
+  'flexBasis',
+  'flexGrow',
+  'flexShrink',
+  'flexDirection',
+  'flexWrap',
+  'order',
+  'justifyContent',
+  'alignItems',
+  'alignSelf',
+  'alignContent',
+  'justifyItems',
+  'justifySelf',
+  'aspectRatio',
+  'verticalAlign',
+  'float',
+  'clear',
+  'textOverflow',
+  'textDecoration',
+  'objectFit',
+  'objectPosition',
+]);
+
+/** Kind -> table index in the binary stream (0..11). */
+export const SIDE_TABLE_INDEX = Object.freeze(
+  Object.fromEntries(SIDE_TABLE_KIND.map((kind, index) => [kind, index])),
+);
+
+/** Kind -> Rust `typed_style_v2` ref word (108..119), 0 = none semantics. */
+export const SIDE_TABLE_REF_WORD = Object.freeze(
+  Object.fromEntries(SIDE_TABLE_KIND.map((kind, index) => [kind, 108 + index])),
+);
+
+/**
+ * Kind -> JS `STYLE_V2_SIDE_REF` field name, or null when rev 0 has not
+ * allocated a JS name for the Rust word yet (words 115..119).
+ */
+const REF_FIELD_BY_KIND = Object.freeze({
+  gradients: 'gradientTableId',
+  shadows: 'shadowTableId',
+  transforms: 'transformTableId',
+  clipShapes: 'clipShapeId',
+  filters: 'filterChainId',
+  backdropFilters: 'backdropFilterChainId',
+  backgroundLayers: 'backgroundLayersId',
+  gridTracks: null,
+  animations: null,
+  textExtras: null,
+  tableStyles: null,
+  images: null,
+});
+export const SIDE_TABLE_REF_FIELD = REF_FIELD_BY_KIND;
+
+// ---- Enum code tables (row fields carry these codes, never keywords) ----
+
+/** Length unit codes, aligned with `STYLE_V2_UNIT` in style-record-v2.mjs. */
+export const SIDE_V2_UNIT = Object.freeze({
+  unset: 0,
+  px: 1,
+  percent: 2,
+  em: 3,
+  rem: 4,
+  vw: 5,
+  vh: 6,
+  autoKeyword: 7,
+});
+
+/** Angle unit codes for gradient angles and hue-rotate values. */
+export const SIDE_V2_ANGLE_UNIT = Object.freeze({
+  unset: 0,
+  deg: 1,
+  rad: 2,
+  grad: 3,
+  turn: 4,
+});
+
+export const SIDE_V2_GRADIENT_KIND = Object.freeze({
+  linear: 1,
+  radial: 2,
+  conic: 3,
+  repeatingLinear: 4,
+  repeatingRadial: 5,
+  repeatingConic: 6,
+});
+
+export const SIDE_V2_GRADIENT_SHAPE = Object.freeze({
+  unset: 0,
+  circle: 1,
+  ellipse: 2,
+});
+
+export const SIDE_V2_GRADIENT_SIZE = Object.freeze({
+  unset: 0,
+  closestSide: 1,
+  farthestSide: 2,
+  closestCorner: 3,
+  farthestCorner: 4,
+  explicit: 5,
+});
+
+export const SIDE_V2_SHADOW_TARGET = Object.freeze({
+  box: 1,
+  text: 2,
+});
+
+export const SIDE_V2_CLIP_KIND = Object.freeze({
+  polygon: 1,
+  inset: 2,
+  circle: 3,
+  ellipse: 4,
+  rect: 5,
+  xywh: 6,
+});
+
+export const SIDE_V2_FILL_RULE = Object.freeze({
+  unset: 0,
+  nonzero: 1,
+  evenodd: 2,
+});
+
+export const SIDE_V2_CLIP_RADIUS_KEYWORD = Object.freeze({
+  closestSide: 1,
+  farthestSide: 2,
+  closestCorner: 3,
+  farthestCorner: 4,
+});
+
+/** Position-axis keywords (shared by clip position, bg position, object position). */
+export const SIDE_V2_POSITION_KEYWORD = Object.freeze({
+  left: 1,
+  right: 2,
+  top: 3,
+  bottom: 4,
+  center: 5,
+});
+
+export const SIDE_V2_FILTER_KIND = Object.freeze({
+  blur: 1,
+  brightness: 2,
+  contrast: 3,
+  grayscale: 4,
+  invert: 5,
+  opacity: 6,
+  saturate: 7,
+  sepia: 8,
+  hueRotate: 9,
+  url: 10,
+  dropShadow: 11,
+});
+
+export const SIDE_V2_BG_LAYER_KIND = Object.freeze({
+  color: 1,
+  gradient: 2,
+  image: 3,
+  text: 4,
+});
+
+export const SIDE_V2_BG_SIZE_KIND = Object.freeze({
+  unset: 0,
+  auto: 1,
+  cover: 2,
+  contain: 3,
+  explicit: 4,
+});
+
+export const SIDE_V2_BG_REPEAT = Object.freeze({
+  unset: 0,
+  repeat: 1,
+  noRepeat: 2,
+  space: 3,
+  round: 4,
+});
+
+export const SIDE_V2_BG_CLIP = Object.freeze({
+  unset: 0,
+  borderBox: 1,
+  paddingBox: 2,
+  contentBox: 3,
+  text: 4,
+});
+
+export const SIDE_V2_BG_ORIGIN = Object.freeze({
+  unset: 0,
+  borderBox: 1,
+  paddingBox: 2,
+  contentBox: 3,
+});
+
+export const SIDE_V2_BG_ATTACHMENT = Object.freeze({
+  unset: 0,
+  scroll: 1,
+  fixed: 2,
+  local: 3,
+});
+
+export const SIDE_V2_GRID_AXIS = Object.freeze({
+  columns: 1,
+  rows: 2,
+});
+
+export const SIDE_V2_GRID_TRACK_KIND = Object.freeze({
+  auto: 1,
+  length: 2,
+  fr: 3,
+  minContent: 4,
+  maxContent: 5,
+  minmax: 6,
+  fitContent: 7,
+  repeat: 8,
+  lineNames: 9,
+});
+
+export const SIDE_V2_GRID_REPEAT_KIND = Object.freeze({
+  unset: 0,
+  integer: 1,
+  autoFill: 2,
+  autoFit: 3,
+});
+
+export const SIDE_V2_ANIMATION_ENTRY_KIND = Object.freeze({
+  animation: 1,
+  transition: 2,
+});
+
+export const SIDE_V2_EASING_KIND = Object.freeze({
+  unset: 0,
+  keyword: 1,
+  cubicBezier: 2,
+  steps: 3,
+  linearStops: 4,
+});
+
+/** Easing keyword codes (linear/ease family from side-records timing keywords). 0 = unset. */
+export const SIDE_V2_EASING_KEYWORD = Object.freeze({
+  unset: 0,
+  linear: 1,
+  ease: 2,
+  easeIn: 3,
+  easeOut: 4,
+  easeInOut: 5,
+  stepStart: 6,
+  stepEnd: 7,
+});
+
+export const SIDE_V2_STEPS_POSITION = Object.freeze({
+  unset: 0,
+  jumpStart: 1,
+  jumpEnd: 2,
+  jumpNone: 3,
+  jumpBoth: 4,
+  start: 5,
+  end: 6,
+});
+
+export const SIDE_V2_ITERATION_KIND = Object.freeze({
+  unset: 0,
+  finite: 1,
+  infinite: 2,
+});
+
+export const SIDE_V2_ANIMATION_DIRECTION = Object.freeze({
+  unset: 0,
+  normal: 1,
+  reverse: 2,
+  alternate: 3,
+  alternateReverse: 4,
+});
+
+export const SIDE_V2_FILL_MODE = Object.freeze({
+  unset: 0,
+  none: 1,
+  forwards: 2,
+  backwards: 3,
+  both: 4,
+});
+
+export const SIDE_V2_PLAY_STATE = Object.freeze({
+  unset: 0,
+  running: 1,
+  paused: 2,
+});
+
+/** Bit codes for the font-variant-numeric keyword mask in textExtras. */
+export const SIDE_V2_FONT_VARIANT_NUMERIC_BITS = Object.freeze({
+  normal: 1,
+  liningNums: 2,
+  oldstyleNums: 4,
+  proportionalNums: 8,
+  tabularNums: 16,
+  diagonalFractions: 32,
+  stackedFractions: 64,
+  ordinal: 128,
+  slashedZero: 256,
+});
+
+export const SIDE_V2_FONT_STYLE = Object.freeze({
+  unset: 0,
+  normal: 1,
+  italic: 2,
+  oblique: 3,
+});
+
+/** Codes aligned with `STYLE_V2_ENUM.whiteSpace` in style-record-v2.mjs. */
+export const SIDE_V2_WHITE_SPACE = STYLE_V2_ENUM.whiteSpace;
+
+export const SIDE_V2_WORD_BREAK = Object.freeze({
+  unset: 0,
+  normal: 1,
+  breakAll: 2,
+  keepAll: 3,
+  breakWord: 4,
+});
+
+export const SIDE_V2_OVERFLOW_WRAP = Object.freeze({
+  unset: 0,
+  normal: 1,
+  breakWord: 2,
+  anywhere: 3,
+});
+
+export const SIDE_V2_TABLE_LAYOUT = Object.freeze({
+  unset: 0,
+  auto: 1,
+  fixed: 2,
+});
+
+export const SIDE_V2_BORDER_COLLAPSE = Object.freeze({
+  unset: 0,
+  separate: 1,
+  collapse: 2,
+});
+
+export const SIDE_V2_CAPTION_SIDE = Object.freeze({
+  unset: 0,
+  top: 1,
+  bottom: 2,
+});
+
+export const SIDE_V2_EMPTY_CELLS = Object.freeze({
+  unset: 0,
+  show: 1,
+  hide: 2,
+});
+
+export const SIDE_V2_OBJECT_FIT = Object.freeze({
+  unset: 0,
+  fill: 1,
+  contain: 2,
+  cover: 3,
+  none: 4,
+  scaleDown: 5,
+});
+
+function cloneRowValue(value, depth) {
+  if (depth > 32) {
+    throw new TypeError('cloneSideRow: row exceeds maximum nesting depth');
+  }
+  if (value === null || typeof value !== 'object') {
+    return value === 0 ? 0 : value;
+  }
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = cloneRowValue(value[i], depth + 1);
+    }
+    return out;
+  }
+  const out = {};
+  for (const key of Object.keys(value)) {
+    out[key] = cloneRowValue(value[key], depth + 1);
+  }
+  return out;
+}
+
+/**
+ * Deep-clone a validated side-table row into plain canonical JS objects and
+ * arrays (numbers copied as-is, `-0` normalized to `+0`). The clone shares
+ * no references with the input.
+ */
+export function cloneSideRow(row) {
+  return cloneRowValue(row, 0);
+}
+
+/**
+ * Create an empty side-tables container: one fresh array per table kind.
+ * Rows appended with `addSideRowRuntime` are stored as canonical deep
+ * copies, so later mutation of the caller's row object cannot corrupt
+ * the table.
+ *
+ * @returns {object} tables object keyed by SIDE_TABLE_KIND
+ */
+export function createSideTables() {
+  const tables = {};
+  for (const kind of SIDE_TABLE_KIND) tables[kind] = [];
+  return tables;
+}
+
+/**
+ * Canonical interning key for one typed row (runtime path). Rows are
+ * built by the emitter from already-validated resolver values, so the
+ * key is a canonical JSON form: object keys sorted recursively, array
+ * order preserved, -0 normalized to +0. Equal rows always produce the
+ * same key within one tables container. Deterministic for every row
+ * shape in the schema (plain objects, arrays, numbers, booleans).
+ */
+function sideRowRuntimeKey(value, depth) {
+  if (depth > 32) {
+    throw new TypeError('addSideRowRuntime: row exceeds maximum nesting depth');
+  }
+  if (value === null) return 'n';
+  const t = typeof value;
+  if (t === 'number') return '#' + (value === 0 ? 0 : value);
+  if (t === 'boolean') return value ? 't' : 'f';
+  if (t === 'string') return 's' + JSON.stringify(value);
+  if (Array.isArray(value)) {
+    let out = '[';
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) out += ',';
+      out += sideRowRuntimeKey(value[i], depth + 1);
+    }
+    return out + ']';
+  }
+  if (t === 'object') {
+    const keys = Object.keys(value).sort();
+    let out = '{';
+    for (let i = 0; i < keys.length; i += 1) {
+      if (i > 0) out += ',';
+      out += JSON.stringify(keys[i]) + ':' + sideRowRuntimeKey(value[keys[i]], depth + 1);
+    }
+    return out + '}';
+  }
+  throw new TypeError('addSideRowRuntime: row holds a non-typed value');
+}
+
+function isSideTableKindRuntime(tableKind) {
+  return typeof tableKind === 'string' && Object.prototype.hasOwnProperty.call(SIDE_TABLE_INDEX, tableKind);
+}
+
+/**
+ * Runtime row interning: deduplicate 'row' against the existing rows of
+ * 'tables' by canonical content, append a canonical deep copy when new,
+ * and return the stable 1-based u32 id (0 = none). The emitter only feeds
+ * rows built from validated resolver values, so this path performs no
+ * schema validation; strict callers use addSideRow in
+ * style-side-tables.mjs, which validates first and delegates here.
+ *
+ * @param {object} tables container from createSideTables()
+ * @param {*} tableKind one of SIDE_TABLE_KIND
+ * @param {*} row typed row object
+ * @returns {number} 1-based u32 id
+ */
+export function addSideRowRuntime(tables, tableKind, row) {
+  if (!isSideTableKindRuntime(tableKind)) {
+    throw new TypeError('addSideRowRuntime: unknown side table kind ' + String(tableKind));
+  }
+  if (tables === null || typeof tables !== 'object') {
+    throw new TypeError('addSideRowRuntime: tables must be a side-tables container object');
+  }
+  const table = tables[tableKind];
+  if (!Array.isArray(table)) {
+    throw new TypeError('addSideRowRuntime: tables.' + tableKind + ' must be an array created by createSideTables()');
+  }
+  const key = sideRowRuntimeKey(row, 0);
+  for (let i = 0; i < table.length; i += 1) {
+    if (sideRowRuntimeKey(table[i], 0) === key) return i + 1;
+  }
+  if (table.length >= SIDE_TABLES_V2_MAX_ROWS_PER_TABLE) {
+    throw new RangeError('addSideRowRuntime: tables.' + tableKind + ' already holds the maximum ' + SIDE_TABLES_V2_MAX_ROWS_PER_TABLE + ' rows');
+  }
+  table.push(cloneSideRow(row));
+  return table.length;
+}
+
+// StyleRecord v2 ref-word packing
+// ---------------------------------------------------------------------------
+
+const KIND_BY_REF_FIELD = Object.freeze(
+  Object.fromEntries(
+    Object.entries(REF_FIELD_BY_KIND)
+      .filter(([, field]) => field !== null)
+      .map(([kind, field]) => [field, kind]),
+  ),
+);
+
+/**
+ * Encode one StyleRecord v2 with side-table ids packed into the ref words.
+ *
+ * `fields` is the ordinary typed field object for `encodeStyleRecordV2`.
+ * `sideRefs` maps either a table kind (`gradients`, `shadows`, ...) or its
+ * allocated `STYLE_V2_SIDE_REF` field name (`gradientTableId`, ...) to the
+ * 1-based u32 id returned by `addSideRow` (0 = none). Kinds whose Rust ref
+ * word (115..119) has no rev-0 JS field name may still be addressed by kind;
+ * `fontFamilyTableId` has no rev-0 word at all, so a nonzero value is a
+ * RangeError. Unknown keys are TypeErrors; duplicate alias+kind entries
+ * must agree.
+ *
+ * @param {object} [fields] style fields for encodeStyleRecordV2
+ * @param {object} [sideRefs] kind/field-name -> u32 side-table id
+ * @returns {Uint32Array} 128-word StyleRecord v2
+ */
+export function buildStyleRecordV2WithSideRefs(fields, sideRefs) {
+  const recordFields = fields === undefined ? {} : fields;
+  const refs = sideRefs === undefined ? {} : sideRefs;
+  if (!isPlainRecord(refs)) {
+    throw new TypeError('buildStyleRecordV2WithSideRefs: sideRefs must be a plain object');
+  }
+  const resolved = new Map();
+  for (const key of Object.keys(refs)) {
+    let kind = null;
+    if (isKnownTableKind(key)) {
+      kind = key;
+    } else if (OWN.call(KIND_BY_REF_FIELD, key)) {
+      kind = KIND_BY_REF_FIELD[key];
+    } else if (key === 'fontFamilyTableId') {
+      const value = refs[key];
+      if (typeof value !== 'number') {
+        throw new TypeError('buildStyleRecordV2WithSideRefs: fontFamilyTableId must be a u32 id');
+      }
+      if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
+        throw new RangeError('buildStyleRecordV2WithSideRefs: fontFamilyTableId must be a u32 id');
+      }
+      if (value !== 0) {
+        throw new RangeError('buildStyleRecordV2WithSideRefs: fontFamilyTableId has no rev-0 ref word (STYLE_V2_SIDE_REF.fontFamilyTableId is null)');
+      }
+      continue;
+    } else {
+      throw new TypeError(`buildStyleRecordV2WithSideRefs: unknown side ref "${key}"`);
+    }
+    const value = refs[key];
+    if (typeof value !== 'number') {
+      throw new TypeError(`buildStyleRecordV2WithSideRefs: ${key} must be a u32 id`);
+    }
+    if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
+      throw new RangeError(`buildStyleRecordV2WithSideRefs: ${key} must be a u32 id`);
+    }
+    if (resolved.has(kind) && resolved.get(kind) !== value) {
+      throw new TypeError(`buildStyleRecordV2WithSideRefs: conflicting ids for table "${kind}"`);
+    }
+    resolved.set(kind, value);
+  }
+  const record = encodeStyleRecordV2(recordFields);
+  for (const [kind, value] of resolved) {
+    record[SIDE_TABLE_REF_WORD[kind]] = value >>> 0;
+  }
+  return record;
+}
