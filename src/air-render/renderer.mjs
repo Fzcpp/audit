@@ -110,11 +110,17 @@ import {
   isTexturedRenderKind,
   nextPowerOfTwo,
 } from './batch.mjs';
-// M1447: instance VBO dirty-range upload + GL bind dedup come from gpu-uploader
-// (mergeByteRanges enforces the 64-byte gap merge / 4-byte alignment contract;
-// createGLStateCache is the shared ARRAY_BUFFER bind cache). Both modules are
-// pure JS / browser-safe.
-import { mergeByteRanges, createGLStateCache } from '../gpu-uploader/index.mjs';
+// M10: the live instance VBO is owned by gpu-uploader's dirty-range instance
+// uploader (createInstanceBufferUploader: retained buffer handle, CPU staging
+// mirror, 64-byte gap merge, exact-capacity growth) and createGLStateCache is
+// the shared ARRAY_BUFFER bind cache. mergeByteRanges keeps the explicit
+// dirty-range contract for callers of drawPlan({dirtyRanges}). Pure JS /
+// browser-safe.
+import {
+  mergeByteRanges,
+  createGLStateCache,
+  createInstanceBufferUploader,
+} from '../gpu-uploader/index.mjs';
 import { createStencilClipStack, STENCIL_CLIP_ERROR_CODES } from './stencil-clip.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 
@@ -1129,8 +1135,11 @@ export class WebGL2InstancedRenderer {
     this._clipScrollX = 0;
     this._clipScrollY = 0;
 
-    this._gpuCapacityInstances = nextPowerOfTwo(Math.max(1, Math.floor(Number(options.initialCapacity) || 256)));
-    this.instanceBufferBytes = nextPowerOfTwo(this._gpuCapacityInstances * INSTANCE_STRIDE_BYTES);
+    // M10: exact capacity sizing — no power-of-two rounding here; the
+    // gpu-uploader instance uploader owns the VBO store and grows it to the
+    // exact instance count needed (plus its ramp) while retaining the handle.
+    this._gpuCapacityInstances = Math.max(1, Math.floor(Number(options.initialCapacity) || 256));
+    this.instanceBufferBytes = this._gpuCapacityInstances * INSTANCE_STRIDE_BYTES;
 
     this.batcher = options.batcher instanceof RenderBatcher
       ? options.batcher
@@ -1163,6 +1172,18 @@ export class WebGL2InstancedRenderer {
     this.vao = gl.createVertexArray();
     this.quadBuffer = gl.createBuffer();
     this.instanceBuffer = gl.createBuffer();
+    // M10: the instance VBO store (initial allocation, retained-handle growth,
+    // dirty-range merge + bufferSubData) lives in gpu-uploader's instance
+    // uploader; the renderer only reads its staging mirror for dirty detection.
+    this._instanceUploader = createInstanceBufferUploader(gl, {
+      buffer: this.instanceBuffer,
+      stateCache: this._glStateCache,
+      capacityInstances: this._gpuCapacityInstances,
+      strideBytes: INSTANCE_STRIDE_BYTES,
+      mergeGapBytes: INSTANCE_UPLOAD_MERGE_GAP_BYTES,
+      alignBytes: INSTANCE_UPLOAD_ALIGN_BYTES,
+    });
+    this.instanceBufferBytes = this._instanceUploader.byteLength;
     this._setupVao();
     this._vaoBound = false;
 
@@ -1199,30 +1220,30 @@ export class WebGL2InstancedRenderer {
     this._uploadViewSource = null;
     this._uploadViewCount = -1;
     this._uploadView = null;
-    // M1447: cached byte/word views of the current upload source (rebuilt only
-    // when the source buffer/offset/length changes) and the CPU mirror of the
-    // bytes currently resident in this.instanceBuffer. _instanceMirrorBytes is
-    // the contiguous-from-0 prefix proven to match the GPU; any bufferData
-    // reallocation resets it to 0 so the next upload covers the whole used span.
+    // M10: cached byte/word views of the current upload source (rebuilt only
+    // when the source buffer/offset/length changes), a reused flat scratch for
+    // dirty range pairs, and a cached word view of the uploader staging mirror
+    // (rebuilt when the uploader swaps staging on growth).
     this._uploadViewsBuffer = null;
     this._uploadViewsBytesOffset = -1;
     this._uploadViewsBytesLength = -1;
     this._uploadByteView = null;
     this._uploadWordView = null;
+    this._dirtyRangeScratch = new Int32Array(64);
+    this._stagingWordsSource = null;
+    this._stagingWords = null;
+    this._uploadFlushCalls = 0;
+    this._uploadFlushBytes = 0;
     // M1447 R1 P1: >0 only while _drawPlanImpl runs its batch loop. Internal
     // _bindInstanceAttribOffsets calls in that unbroken operation dedup through
     // the bind cache; direct/external calls (depth 0) re-invalidate first.
     this._drawBindScopeDepth = 0;
-    this._instanceMirror = new Uint8Array(0);
-    this._instanceMirrorU32 = new Uint32Array(0);
-    this._instanceMirrorBytes = 0;
     this._instanceUploadStats = {
       uploads: 0,
       bufferSubDataCalls: 0,
       bytesUploaded: 0,
       fullUploads: 0,
       skippedUnchanged: 0,
-      growthReallocations: 0,
       lastRangeCount: 0,
       lastBytesUploaded: 0,
     };
@@ -1333,8 +1354,9 @@ export class WebGL2InstancedRenderer {
     );
     gl.vertexAttribDivisor(QUAD_ATTRIB.location, QUAD_ATTRIB.divisor);
 
+    // M10: the uploader allocated the instance buffer data store at
+    // construction; the VAO only captures the buffer binding + attrib layout.
     this._bindArrayBuffer(this.instanceBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, this.instanceBufferBytes, gl.DYNAMIC_DRAW);
     for (const attrib of INSTANCE_ATTRIBS) {
       gl.enableVertexAttribArray(attrib.location);
       gl.vertexAttribPointer(
@@ -2235,12 +2257,11 @@ export class WebGL2InstancedRenderer {
     return this;
   }
 
-  // M1447: single-owner buffer allocation. This renderer creates
-  // this.instanceBuffer and is the ONLY allocator for it (_setupVao initial
-  // bufferData, power-of-two growth in _ensureInstanceBufferCapacity).
-  // gpu-uploader supplies the dirty-range merge contract (mergeByteRanges,
-  // 64-byte gap) and the shared per-context state cache that dedups
-  // ARRAY_BUFFER binds; there is no second allocator for this WebGLBuffer.
+  // M10: single-owner buffer allocation. This renderer creates
+  // this.instanceBuffer and hands it to gpu-uploader's instance uploader,
+  // which is the ONLY allocator for its data store (initial bufferData,
+  // retained-handle growth via grow()). The shared per-context state cache
+  // dedups ARRAY_BUFFER binds; there is no second allocator for this buffer.
   _bindArrayBuffer(buffer) {
     const gl = this.gl;
     if (typeof gl.bindBuffer !== 'function') return;
@@ -2267,20 +2288,6 @@ export class WebGL2InstancedRenderer {
     this._invalidateBufferBindingCache();
   }
 
-  _invalidateInstanceUploadMirror() {
-    this._instanceMirrorBytes = 0;
-  }
-
-  _ensureInstanceMirror(byteLength) {
-    if (this._instanceMirror.length >= byteLength) return;
-    const nextLength = nextPowerOfTwo(Math.max(byteLength, 256));
-    const next = new Uint8Array(nextLength);
-    const keep = Math.min(this._instanceMirrorBytes, this._instanceMirror.length);
-    if (keep > 0) next.set(this._instanceMirror.subarray(0, keep), 0);
-    this._instanceMirror = next;
-    this._instanceMirrorU32 = new Uint32Array(next.buffer);
-  }
-
   _uploadSourceViews(view, byteLimit) {
     const buffer = view.buffer;
     const byteOffset = view.byteOffset;
@@ -2301,72 +2308,111 @@ export class WebGL2InstancedRenderer {
     return bytes;
   }
 
-  // Automatic dirty tracking: compare the incoming used span against the CPU
-  // mirror of the GPU-resident bytes, emitting instance-aligned dirty byte
-  // ranges (instance granularity keeps every written instance self-contained)
-  // that then pass through gpu-uploader's mergeByteRanges (gap <= 64 merges,
-  // 4-byte alignment).
-  _collectDirtyInstanceRanges(byteView, byteLimit) {
+  _syncUploaderCapacity() {
+    const uploader = this._instanceUploader;
+    const cap = uploader.capacityInstances;
+    if (cap !== this._gpuCapacityInstances) this._gpuCapacityInstances = cap;
+    const bytes = uploader.byteLength;
+    if (bytes !== this.instanceBufferBytes) {
+      this.instanceBufferBytes = bytes;
+      this._stats.instanceBufferBytes = bytes;
+    }
+  }
+
+  _stagingWordsFor(bytes) {
+    if (this._stagingWordsSource === bytes) return this._stagingWords;
+    this._stagingWordsSource = bytes;
+    this._stagingWords = ((bytes.byteOffset & 3) === 0 && (bytes.byteLength & 3) === 0)
+      ? new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2)
+      : null;
+    return this._stagingWords;
+  }
+
+  // Automatic dirty tracking: compare the incoming used span against the
+  // uploader's CPU staging mirror of the GPU-resident bytes. Emits flattened
+  // instance-aligned dirty runs into the reused _dirtyRangeScratch buffer (no
+  // per-instance range objects on the steady-state path). Contiguous dirty
+  // instances coalesce; a clean 176-byte instance is wider than the 64-byte
+  // gap merge, so the scan is already merge-equivalent.
+  _collectDirtyFlatRanges(byteView, byteLimit) {
     const strideBytes = INSTANCE_STRIDE_BYTES;
-    const valid = this._instanceMirrorBytes;
-    const ranges = [];
-    if (valid <= 0) {
-      ranges.push([0, byteLimit]);
-    } else {
-      const words = this._uploadWordView;
-      const mirror = this._instanceMirror;
-      const mirrorWords = this._instanceMirrorU32;
-      const validWords = Math.min(valid, byteLimit) >>> 2;
-      const instanceCount = Math.ceil(byteLimit / strideBytes);
-      for (let inst = 0; inst < instanceCount; inst += 1) {
-        const byteStart = inst * strideBytes;
-        const byteEnd = Math.min(byteStart + strideBytes, byteLimit);
-        let dirty = false;
-        if (words) {
-          const wordStart = byteStart >>> 2;
-          const wordEnd = byteEnd >>> 2;
-          for (let w = wordStart; w < wordEnd; w += 1) {
-            if (w >= validWords || words[w] !== mirrorWords[w]) {
-              dirty = true;
-              break;
-            }
-          }
-        } else {
-          for (let b = byteStart; b < byteEnd; b += 1) {
-            if (b >= valid || byteView[b] !== mirror[b]) {
-              dirty = true;
-              break;
-            }
+    const uploader = this._instanceUploader;
+    const staging = uploader.bytes;
+    const stagingLen = staging ? staging.byteLength : 0;
+    let scratch = this._dirtyRangeScratch;
+    if (!staging) {
+      scratch[0] = 0;
+      scratch[1] = byteLimit;
+      return 1;
+    }
+    const stagingWords = this._stagingWordsFor(staging);
+    const words = this._uploadWordView;
+    const instanceCount = Math.ceil(byteLimit / strideBytes);
+    let rangeCount = 0;
+    let runStart = -1;
+    let runEnd = -1;
+    for (let inst = 0; inst < instanceCount; inst += 1) {
+      const byteStart = inst * strideBytes;
+      const byteEnd = Math.min(byteStart + strideBytes, byteLimit);
+      let dirty = false;
+      if (words && stagingWords) {
+        const wordStart = byteStart >>> 2;
+        const wordEnd = byteEnd >>> 2;
+        const stagingWordLen = stagingWords.length;
+        for (let w = wordStart; w < wordEnd; w += 1) {
+          if (w >= stagingWordLen || words[w] !== stagingWords[w]) {
+            dirty = true;
+            break;
           }
         }
-        if (dirty) ranges.push([byteStart, byteEnd]);
+      } else {
+        for (let b = byteStart; b < byteEnd; b += 1) {
+          if (b >= stagingLen || byteView[b] !== staging[b]) {
+            dirty = true;
+            break;
+          }
+        }
+      }
+      if (dirty) {
+        if (runStart < 0) runStart = byteStart;
+        runEnd = byteEnd;
+      } else if (runStart >= 0) {
+        if ((rangeCount + 1) * 2 > scratch.length) {
+          const grown = new Int32Array(Math.max((rangeCount + 1) * 2, scratch.length * 2));
+          grown.set(scratch);
+          scratch = grown;
+          this._dirtyRangeScratch = grown;
+        }
+        scratch[rangeCount * 2] = runStart;
+        scratch[rangeCount * 2 + 1] = runEnd;
+        rangeCount += 1;
+        runStart = -1;
+        runEnd = -1;
       }
     }
-    return mergeByteRanges(ranges, {
-      gapBytes: INSTANCE_UPLOAD_MERGE_GAP_BYTES,
-      alignBytes: INSTANCE_UPLOAD_ALIGN_BYTES,
-      maxByteLength: byteLimit,
-    });
+    if (runStart >= 0) {
+      if ((rangeCount + 1) * 2 > scratch.length) {
+        const grown = new Int32Array(Math.max((rangeCount + 1) * 2, scratch.length * 2));
+        grown.set(scratch);
+        scratch = grown;
+        this._dirtyRangeScratch = grown;
+      }
+      scratch[rangeCount * 2] = runStart;
+      scratch[rangeCount * 2 + 1] = runEnd;
+      rangeCount += 1;
+    }
+    return rangeCount;
   }
 
   _ensureInstanceBufferCapacity(count) {
     if (count <= this._gpuCapacityInstances) return;
-    let nextCap = this._gpuCapacityInstances;
-    while (nextCap < count) nextCap *= 2;
-    const gl = this.gl;
-    // M1447 R1 P1: growth may follow foreign GL work (direct/re-entrant call);
-    // always re-assert instanceBuffer before bufferData reallocates the store.
+    // M10: growth may follow foreign GL work (direct/re-entrant call);
+    // invalidate the bind cache first so the uploader's bufferData reallocates
+    // this.instanceBuffer (same WebGLBuffer handle) and never a foreign bound
+    // buffer.
     this._invalidateBufferBindingCache();
-    this._bindArrayBuffer(this.instanceBuffer);
-    this._gpuCapacityInstances = nextCap;
-    this.instanceBufferBytes = nextPowerOfTwo(nextCap * INSTANCE_STRIDE_BYTES);
-    // Reallocating the data store discards the previous contents: the CPU
-    // mirror no longer matches the GPU, so the next upload covers the full
-    // used span (never the uninitialized capacity).
-    this._invalidateInstanceUploadMirror();
-    gl.bufferData(gl.ARRAY_BUFFER, this.instanceBufferBytes, gl.DYNAMIC_DRAW);
-    this._instanceUploadStats.growthReallocations += 1;
-    this._stats.instanceBufferBytes = this.instanceBufferBytes;
+    this._instanceUploader.grow(count);
+    this._syncUploaderCapacity();
   }
 
   _uploadInstances(instances, count, options) {
@@ -2377,7 +2423,7 @@ export class WebGL2InstancedRenderer {
     // the cache for the subsequent post-upload/attrib binds.
     this._invalidateBufferBindingCache();
     if (count <= 0) return 0;
-    const gl = this.gl;
+    const uploader = this._instanceUploader;
     const totalFloats = count * INSTANCE_STRIDE_FLOATS;
     let view = instances;
     if (instances.length !== totalFloats) {
@@ -2400,76 +2446,129 @@ export class WebGL2InstancedRenderer {
     const rawByteLimit = Math.min(view.byteLength, totalFloats * FLOAT_BYTES);
     const byteLimit = rawByteLimit - (rawByteLimit % FLOAT_BYTES);
     if (byteLimit <= 0) return 0;
-    const sourceIsFloat32 = view instanceof Float32Array;
     const byteView = this._uploadSourceViews(view, byteLimit);
-    if (this._instanceMirrorBytes > this._instanceMirror.length) this._instanceMirrorBytes = 0;
 
     const explicitRanges = options && typeof options === 'object'
       ? firstDefined(options.dirtyRanges, options.dirtyByteRanges, options.dirtyRange)
       : undefined;
-    let mergedRanges;
+    let explicitMerged = null;
+    let rangeCount = 0;
     let autoTracked = false;
     if (explicitRanges !== undefined && explicitRanges !== null) {
       // Explicit dirty byte ranges (tuples [start,end], {byteStart,byteEnd},
       // {byteOffset,byteLength} or {start,end}) use the same gpu-uploader
       // merge contract and are clamped to the used source span.
-      mergedRanges = mergeByteRanges(explicitRanges, {
+      explicitMerged = mergeByteRanges(explicitRanges, {
         gapBytes: INSTANCE_UPLOAD_MERGE_GAP_BYTES,
         alignBytes: INSTANCE_UPLOAD_ALIGN_BYTES,
         maxByteLength: byteLimit,
       });
+      rangeCount = explicitMerged.length;
     } else {
       autoTracked = true;
-      mergedRanges = this._collectDirtyInstanceRanges(byteView, byteLimit);
+      rangeCount = this._collectDirtyFlatRanges(byteView, byteLimit);
     }
-    if (mergedRanges.length === 0) {
-      this._instanceUploadStats.skippedUnchanged += 1;
-      this._instanceUploadStats.lastRangeCount = 0;
-      this._instanceUploadStats.lastBytesUploaded = 0;
-      return 0;
-    }
-    const mirrorWasInvalid = this._instanceMirrorBytes <= 0;
-    this._ensureInstanceMirror(byteLimit);
-    const target = gl.ARRAY_BUFFER !== undefined ? gl.ARRAY_BUFFER : 0x8892;
-    // Bind once through the shared state cache (redundant consecutive binds
-    // are skipped; the cache is invalidated at every external-state boundary).
-    this._bindArrayBuffer(this.instanceBuffer);
-    const mirror = this._instanceMirror;
     const uploadStats = this._instanceUploadStats;
-    let uploadedBytes = 0;
-    let calls = 0;
-    try {
-      for (let i = 0; i < mergedRanges.length; i += 1) {
-        const start = mergedRanges[i][0];
-        const end = mergedRanges[i][1];
-        if (end <= start || start < 0 || end > byteLimit) continue;
-        // Exact subarray view of the source: Float32Array for float sources
-        // (4-aligned by mergeByteRanges), byte view otherwise.
-        const slice = sourceIsFloat32
-          ? view.subarray(start >>> 2, end >>> 2)
-          : byteView.subarray(start, end);
-        gl.bufferSubData(target, start, slice);
-        mirror.set(byteView.subarray(start, end), start);
-        if (start <= this._instanceMirrorBytes && end > this._instanceMirrorBytes) {
-          this._instanceMirrorBytes = end;
+    // Retry ranges left queued by a previously failed flush: the staging
+    // mirror is already ahead of the GPU for those bytes, so a diff-only
+    // upload would otherwise skip them.
+    let retryCalls = 0;
+    let retryBytes = 0;
+    if (uploader.pendingDirtyCount > 0) {
+      try {
+        const retried = uploader.flushUploads();
+        retryCalls = retried.calls;
+        retryBytes = retried.bytesUploaded;
+        this._uploadFlushCalls += retryCalls;
+        this._uploadFlushBytes += retryBytes;
+      } catch (err) {
+        const snap = uploader.snapshot();
+        const partialCalls = snap.bufferSubDataCalls - this._uploadFlushCalls;
+        const partialBytes = snap.bufferSubDataBytes - this._uploadFlushBytes;
+        this._uploadFlushCalls = snap.bufferSubDataCalls;
+        this._uploadFlushBytes = snap.bufferSubDataBytes;
+        uploadStats.lastRangeCount = partialCalls;
+        uploadStats.lastBytesUploaded = partialBytes;
+        if (partialCalls > 0) {
+          uploadStats.uploads += 1;
+          uploadStats.bufferSubDataCalls += partialCalls;
+          uploadStats.bytesUploaded += partialBytes;
+          this._stats.instanceUploadBytes += partialBytes;
+          this._stats.uploadBytes += partialBytes;
+          this._stats.instanceUploadCalls += partialCalls;
         }
-        const length = end - start;
-        uploadedBytes += length;
-        calls += 1;
-        this._stats.instanceUploadBytes += length;
-        this._stats.uploadBytes += length;
-        this._stats.instanceUploadCalls += 1;
+        throw err;
       }
-    } finally {
+    }
+    if (rangeCount === 0) {
+      if (retryCalls === 0) {
+        uploadStats.skippedUnchanged += 1;
+        uploadStats.lastRangeCount = 0;
+        uploadStats.lastBytesUploaded = 0;
+        return 0;
+      }
+      uploadStats.uploads += 1;
+      uploadStats.bufferSubDataCalls += retryCalls;
+      uploadStats.bytesUploaded += retryBytes;
+      this._stats.instanceUploadBytes += retryBytes;
+      this._stats.uploadBytes += retryBytes;
+      this._stats.instanceUploadCalls += retryCalls;
+      uploadStats.lastRangeCount = retryCalls;
+      uploadStats.lastBytesUploaded = retryBytes;
+      return retryBytes;
+    }
+
+    const flat = this._dirtyRangeScratch;
+    let calls = retryCalls;
+    let uploadedBytes = retryBytes;
+    try {
+      // Stage each dirty range into the uploader's CPU mirror (copy) and queue
+      // it; flushUploads merges (64-byte gap / 4-byte alignment), binds the
+      // retained instanceBuffer through the shared state cache and issues the
+      // minimal bufferSubData calls (growth reallocates the same handle once).
+      for (let i = 0; i < rangeCount; i += 1) {
+        const start = explicitMerged ? explicitMerged[i][0] : flat[i * 2];
+        const end = explicitMerged ? explicitMerged[i][1] : flat[i * 2 + 1];
+        if (end <= start || start < 0 || end > byteLimit) continue;
+        uploader.writeBytes(start, byteView.subarray(start, end));
+      }
+      const result = uploader.flushUploads();
+      calls += result.calls;
+      uploadedBytes += result.bytesUploaded;
+      this._uploadFlushCalls += result.calls;
+      this._uploadFlushBytes += result.bytesUploaded;
+    } catch (err) {
+      const snap = uploader.snapshot();
+      const partialCalls = snap.bufferSubDataCalls - this._uploadFlushCalls;
+      const partialBytes = snap.bufferSubDataBytes - this._uploadFlushBytes;
+      this._uploadFlushCalls = snap.bufferSubDataCalls;
+      this._uploadFlushBytes = snap.bufferSubDataBytes;
+      calls += partialCalls;
+      uploadedBytes += partialBytes;
+      uploadStats.lastRangeCount = calls;
+      uploadStats.lastBytesUploaded = uploadedBytes;
       if (calls > 0) {
         uploadStats.uploads += 1;
         uploadStats.bufferSubDataCalls += calls;
         uploadStats.bytesUploaded += uploadedBytes;
-        if (autoTracked && mirrorWasInvalid && uploadedBytes >= byteLimit) uploadStats.fullUploads += 1;
+        this._stats.instanceUploadBytes += uploadedBytes;
+        this._stats.uploadBytes += uploadedBytes;
+        this._stats.instanceUploadCalls += calls;
       }
-      uploadStats.lastRangeCount = calls;
-      uploadStats.lastBytesUploaded = uploadedBytes;
+      throw err;
     }
+    this._syncUploaderCapacity();
+    if (calls > 0) {
+      uploadStats.uploads += 1;
+      uploadStats.bufferSubDataCalls += calls;
+      uploadStats.bytesUploaded += uploadedBytes;
+      if (autoTracked && uploadedBytes >= byteLimit) uploadStats.fullUploads += 1;
+      this._stats.instanceUploadBytes += uploadedBytes;
+      this._stats.uploadBytes += uploadedBytes;
+      this._stats.instanceUploadCalls += calls;
+    }
+    uploadStats.lastRangeCount = calls;
+    uploadStats.lastBytesUploaded = uploadedBytes;
     return uploadedBytes;
   }
 
@@ -2481,7 +2580,7 @@ export class WebGL2InstancedRenderer {
       bytesUploaded: s.bytesUploaded,
       fullUploads: s.fullUploads,
       skippedUnchanged: s.skippedUnchanged,
-      growthReallocations: s.growthReallocations,
+      growthReallocations: this._instanceUploader ? this._instanceUploader.growthEvents : 0,
       lastRangeCount: s.lastRangeCount,
       lastBytesUploaded: s.lastBytesUploaded,
     };
@@ -2590,6 +2689,10 @@ export class WebGL2InstancedRenderer {
     const program = compileShaderProgram(gl, STENCIL_CLIP_VERTEX_SHADER, STENCIL_CLIP_FRAGMENT_SHADER);
     const vao = gl.createVertexArray();
     const buffer = gl.createBuffer();
+    // M10: retain the mask-geometry VBO store across frames — grow via
+    // bufferData only when a larger shape arrives, otherwise bufferSubData
+    // into the existing store (no per-clip-draw bufferData reallocation).
+    let maskBufferBytes = 0;
     const uniforms = {
       viewport: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uViewport') : null,
       scroll: typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, 'uClipScroll') : null,
@@ -2613,7 +2716,13 @@ export class WebGL2InstancedRenderer {
         gl.useProgram(program);
         gl.bindVertexArray(vao);
         gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-        gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
+        const verticesBytes = vertices.byteLength;
+        if (verticesBytes > maskBufferBytes || typeof gl.bufferSubData !== 'function') {
+          gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.DYNAMIC_DRAW);
+          maskBufferBytes = verticesBytes;
+        } else {
+          gl.bufferSubData(gl.ARRAY_BUFFER, 0, vertices);
+        }
         gl.enableVertexAttribArray(0);
         gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
         if (uniforms.viewport != null && typeof gl.uniform2f === 'function') {
@@ -2769,34 +2878,52 @@ export class WebGL2InstancedRenderer {
           throw this._clipContractError('clip-path', 'CLIP_PATH instance has no clip table slot', `slot=${slot}`, null);
         }
         const shape = this._stencilShapeForSlot(clipTableRef, slot);
+        const drawClippedContent = () => {
+          this._useProgramTracked(program);
+          this._trackInstanceClips(uploadData, first + i, runLen);
+          this._bindInstanceAttribOffsets(first + i);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
+          this._recordDrawCall();
+          this._stats.instanceCount += runLen;
+        };
         // Empty clip regions and non-empty shapes both go through stencil-clip.mjs:
         // pushEmpty() keeps the run's NEVER semantics and instance accounting inside
-        // the single stencil implementation.
-        const pushed = shape === null ? stack.pushEmpty() : stack.push(shape);
-        if (pushed.mode !== 'stencil' && pushed.mode !== 'empty') {
-          stack.pop();
-          throw this._clipContractError(
-            'clip-path',
-            'clip nesting depth exceeds the stencil bit budget (>7 levels); an FBO mask overflow layer is required for deeper nesting',
-            `depth=${pushed.depth}`,
-            null,
-            STENCIL_CLIP_ERROR_CODES.DEPTH_EXCEEDED,
-          );
-        }
-        try {
-          const descriptor = stack.prepareForContentDraw();
-          try {
-            this._useProgramTracked(program);
-            this._trackInstanceClips(uploadData, first + i, runLen);
-            this._bindInstanceAttribOffsets(first + i);
-            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
-            this._recordDrawCall();
-            this._stats.instanceCount += runLen;
-          } finally {
-            if (descriptor && typeof descriptor.restore === 'function') descriptor.restore();
+        // the single stencil implementation; non-empty shapes use drawClipped(),
+        // which captures the ambient GL state once for push + content + pop instead
+        // of replaying a full snapshot per phase.
+        if (shape === null) {
+          const pushed = stack.pushEmpty();
+          if (pushed.mode !== 'stencil' && pushed.mode !== 'empty') {
+            stack.pop();
+            throw this._clipContractError(
+              'clip-path',
+              'clip nesting depth exceeds the stencil bit budget (>7 levels); an FBO mask overflow layer is required for deeper nesting',
+              `depth=${pushed.depth}`,
+              null,
+              STENCIL_CLIP_ERROR_CODES.DEPTH_EXCEEDED,
+            );
           }
-        } finally {
-          stack.pop();
+          try {
+            const descriptor = stack.prepareForContentDraw();
+            try {
+              drawClippedContent();
+            } finally {
+              if (descriptor && typeof descriptor.restore === 'function') descriptor.restore();
+            }
+          } finally {
+            stack.pop();
+          }
+        } else {
+          const pushed = stack.drawClipped(shape, drawClippedContent);
+          if (pushed.mode !== 'stencil') {
+            throw this._clipContractError(
+              'clip-path',
+              'clip nesting depth exceeds the stencil bit budget (>7 levels); an FBO mask overflow layer is required for deeper nesting',
+              `depth=${pushed.depth}`,
+              null,
+              STENCIL_CLIP_ERROR_CODES.DEPTH_EXCEEDED,
+            );
+          }
         }
         this._frameProgram = UNKNOWN;
         this._vaoBoundThisFrame = false;

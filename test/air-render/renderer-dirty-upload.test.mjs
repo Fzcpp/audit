@@ -699,12 +699,12 @@ function simulateBootResetRendererFrameCaches(renderer) {
   }
 }
 
-test('M1447 first frame uploads exact used span (never capacity) with a Float32Array subarray view and byte-identical GPU contents', () => {
+test('M1447/M10 first frame uploads exact used span (never capacity) from the gpu-uploader staging mirror and byte-identical GPU contents', () => {
   const gl = createStrictRecordGL();
   const r = createWebGL2Renderer({ gl, width: 320, height: 240, dpr: 1, initialCapacity: 256 });
   try {
     const capacityBytes = r.instanceBufferBytes;
-    assert.equal(capacityBytes, 65536, 'constructor allocates nextPowerOfTwo(256 * 160) = 65536 bytes');
+    assert.equal(capacityBytes, 256 * STRIDE_BYTES, 'constructor allocates exact capacity bytes (256 * 176), no power-of-two rounding');
     assert.equal(r.instanceBuffer.byteLength, capacityBytes);
     const model = createCpuReference();
     model.allocate(capacityBytes);
@@ -718,8 +718,8 @@ test('M1447 first frame uploads exact used span (never capacity) with a Float32A
     assert.equal(call.byteLength, 5 * STRIDE_BYTES);
     assert.notEqual(call.byteLength, capacityBytes, 'capacity bytes are never uploaded');
     assert.equal(call.boundBuffer, r.instanceBuffer, 'upload targets the owned instanceBuffer');
-    assert.ok(call.data instanceof Float32Array, 'float source uploads a Float32Array subarray view');
-    assert.equal(call.data.length, 5 * STRIDE_FLOATS);
+    assert.ok(call.data instanceof Uint8Array, 'gpu-uploader uploads a subarray view of its byte staging mirror');
+    assert.equal(call.data.length, 5 * STRIDE_BYTES);
     assert.equal(call.data.byteLength, 5 * STRIDE_BYTES);
     assert.equal(call.data.byteOffset % 4, 0);
     assert.equal(call.overload, '3-arg');
@@ -765,8 +765,8 @@ test('M1447 automatic dirty tracking uploads only changed instance ranges with e
     const c2 = gl.calls.bufferSubData[0];
     assert.equal(c2.dstByteOffset, 2 * STRIDE_BYTES);
     assert.equal(c2.byteLength, STRIDE_BYTES);
-    assert.ok(c2.data instanceof Float32Array);
-    assert.equal(c2.data.length, STRIDE_FLOATS);
+    assert.ok(c2.data instanceof Uint8Array);
+    assert.equal(c2.data.length, STRIDE_BYTES);
     applyExpectedUpload(model, c2, source);
     assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
     for (let i = 0; i < 6; i += 1) {
@@ -848,7 +848,8 @@ test('M1447 explicit dirty ranges use gpu-uploader 64-byte gap merge, stay insid
     assert.equal(gl.calls.bufferSubData.length, 1, '<=64-byte gap merges into one bufferSubData');
     assert.equal(gl.calls.bufferSubData[0].dstByteOffset, 4);
     assert.equal(gl.calls.bufferSubData[0].byteLength, 96);
-    assert.equal(gl.calls.bufferSubData[0].data.length, 96 / 4, 'Float32Array payload view covers 24 floats');
+    assert.ok(gl.calls.bufferSubData[0].data instanceof Uint8Array);
+    assert.equal(gl.calls.bufferSubData[0].data.length, 96, 'staging byte payload covers 96 bytes');
     applyExpectedUpload(model, gl.calls.bufferSubData[0], view);
     assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
     for (let i = 0; i < N; i += 1) {
@@ -906,8 +907,8 @@ test('M1447 explicit dirty ranges use gpu-uploader 64-byte gap merge, stay insid
     assert.equal(gl.calls.bufferSubData.length, 1);
     assert.equal(gl.calls.bufferSubData[0].dstByteOffset, 1 * STRIDE_BYTES + 76);
     assert.equal(gl.calls.bufferSubData[0].byteLength, 4);
-    assert.ok(gl.calls.bufferSubData[0].data instanceof Float32Array);
-    assert.equal(gl.calls.bufferSubData[0].data.length, 1);
+    assert.ok(gl.calls.bufferSubData[0].data instanceof Uint8Array);
+    assert.equal(gl.calls.bufferSubData[0].data.byteLength, 4);
     applyExpectedUpload(model, gl.calls.bufferSubData[0], view);
     assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
     assertFrameUploadStats(fieldUpdate, gl.calls.bufferSubData, 4, 1);
@@ -970,12 +971,12 @@ test('M1447 64-byte gap merge boundary in _uploadInstances (<=64 merges, >64 sep
   }
 });
 
-test('M1447 buffer growth reallocates, re-uploads the full used span, and nothing stale survives', () => {
+test('M1447/M10 buffer growth retains the WebGLBuffer, grows exact capacity without power-of-two realloc, and re-uploads only dirty ranges', () => {
   const gl = createStrictRecordGL();
   const r = createWebGL2Renderer({ gl, width: 320, height: 240, dpr: 1, initialCapacity: 4 });
   try {
     const initialBytes = r.instanceBufferBytes;
-    assert.equal(initialBytes, 1024, 'nextPowerOfTwo(4 * 160)');
+    assert.equal(initialBytes, 4 * STRIDE_BYTES, 'exact initial capacity (4 * 176), no power-of-two rounding');
     const model = createCpuReference();
     model.allocate(initialBytes);
     const patternA = boxInstances(3, 1);
@@ -986,43 +987,42 @@ test('M1447 buffer growth reallocates, re-uploads the full used span, and nothin
     assert.equal(frame0.instanceBufferBytes, initialBytes);
     assert.equal(frame0.instanceUploadBytes, 3 * STRIDE_BYTES);
 
-    // Frame 1: 20 instances force growth 4 → 32 instances (8192 bytes). The
-    // first 3 instances carry byte-identical data to frame 0: a mirror that
-    // wrongly survived reallocation would skip re-uploading them and leave
-    // the freshly zeroed store stale/empty — the full used span must upload.
+    // Frame 1: 20 instances force growth 4 -> 20 instances (3520 exact bytes).
+    // The uploader's CPU staging mirror is preserved across the growth
+    // bufferData; the first 3 instances match it, so only the changed 3..19
+    // range is uploaded while the retained GPU store keeps earlier bytes.
     const grown = boxInstances(20, 1);
     for (let i = 0; i < 3; i += 1) {
       assert.deepEqual(instanceBytes(grown, i), instanceBytes(patternA, i), `precondition: instance ${i} identical across frames`);
     }
-    model.allocate(8192);
+    const oldBytes = model.bytes().slice();
+    model.allocate(20 * STRIDE_BYTES);
+    model.write(0, oldBytes.subarray(0, Math.min(oldBytes.length, 20 * STRIDE_BYTES)));
     gl.trackSourceView(grown);
     gl.clearLogs();
     r.beginFrame({ clear: false });
     const stats = r.drawPlan({ instances: grown, count: 20, batchesInfo: [{ firstInstance: 0, count: 20 }] });
     r.endFrame();
-    assert.equal(r.instanceBufferBytes, 8192);
-    assert.equal(r.instanceBuffer.byteLength, 8192);
+    assert.equal(r.instanceBufferBytes, 20 * STRIDE_BYTES);
+    assert.equal(r.instanceBuffer.byteLength, 20 * STRIDE_BYTES);
     assert.equal(gl.calls.bufferData.length, 1, 'one bufferData reallocation');
-    assert.equal(gl.calls.bufferData[0].buffer, r.instanceBuffer, 'same WebGLBuffer handle is reallocated');
-    assert.equal(gl.calls.bufferData[0].byteLength, 8192);
-    assert.equal(gl.calls.bufferData[0].isSizeAllocation, true);
-    assert.equal(gl.calls.bufferSubData.length, 1, 'post-growth upload is one coalesced used-span upload');
+    assert.equal(gl.calls.bufferData[0].buffer, r.instanceBuffer, 'same WebGLBuffer handle is retained across growth');
+    assert.equal(gl.calls.bufferData[0].byteLength, 20 * STRIDE_BYTES);
+    assert.equal(gl.calls.bufferData[0].isSizeAllocation, false, 'uploader grows by uploading the preserved staging mirror');
+    assert.equal(gl.calls.bufferSubData.length, 1, 'post-growth upload is one coalesced dirty range');
     const growthUpload = gl.calls.bufferSubData[0];
-    assert.equal(growthUpload.dstByteOffset, 0);
-    assert.equal(growthUpload.byteLength, 20 * STRIDE_BYTES, 'uploads exact used span, not the 8192-byte capacity');
+    assert.equal(growthUpload.dstByteOffset, 3 * STRIDE_BYTES, 'unchanged prefix is not re-uploaded after growth');
+    assert.equal(growthUpload.byteLength, 17 * STRIDE_BYTES);
     applyExpectedUpload(model, growthUpload, grown);
     assert.deepEqual(r.instanceBuffer.bytes, model.bytes(), 'post-growth GPU bytes equal reference CPU simulation (no stale bytes)');
     for (let i = 0; i < 20; i += 1) {
       assert.deepEqual(instanceBytes(r.instanceBuffer.bytes, i), instanceBytes(grown, i), `instance ${i} byte-identical after growth`);
     }
-    for (let i = 0; i < 3; i += 1) {
-      assert.deepEqual(instanceBytes(r.instanceBuffer.bytes, i), instanceBytes(patternA, i), `instance ${i} re-uploaded after realloc`);
-    }
-    assert.ok(r.instanceBuffer.bytes.subarray(20 * STRIDE_BYTES).every((b) => b === 0), 'capacity tail remains zero after growth');
-    assertFrameUploadStats(stats, gl.calls.bufferSubData, 20 * STRIDE_BYTES, 1);
-    assert.equal(stats.instanceBufferBytes, 8192);
+    assert.ok(r.instanceBuffer.bytes.every((b, idx) => idx < 20 * STRIDE_BYTES ? true : b === 0), 'no stale tail beyond exact grown store');
+    assertFrameUploadStats(stats, gl.calls.bufferSubData, 17 * STRIDE_BYTES, 1);
+    assert.equal(stats.instanceBufferBytes, 20 * STRIDE_BYTES);
     assert.equal(r.instanceUploadStats.growthReallocations, 1);
-    assert.equal(r.instanceUploadStats.fullUploads, 2);
+    assert.equal(r.instanceUploadStats.fullUploads, 1, 'only the first frame uploaded the full used span');
 
     // Frame 2: smaller count never shrinks/reallocates; a single edited
     // instance uploads one narrow instance range while the rest of the grown
@@ -1038,7 +1038,7 @@ test('M1447 buffer growth reallocates, re-uploads the full used span, and nothin
       [1 * STRIDE_BYTES, STRIDE_BYTES],
     );
     applyExpectedUpload(model, gl.calls.bufferSubData[0], prefix);
-    assert.equal(r.instanceBufferBytes, 8192, 'capacity unchanged for smaller frame');
+    assert.equal(r.instanceBufferBytes, 20 * STRIDE_BYTES, 'capacity unchanged for smaller frame');
     assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
     for (let i = 0; i < 5; i += 1) {
       assert.deepEqual(instanceBytes(r.instanceBuffer.bytes, i), instanceBytes(prefix, i), `instance ${i} matches edited prefix`);
@@ -1224,20 +1224,22 @@ test('M1447 R1 P1 foreign raw ARRAY_BUFFER bind between in-frame drawPlans never
     assert.ok(other.bytes.every((b) => b === 0));
 
     // 3) Growth after foreign raw bind: bufferData must reallocate
-    // instanceBuffer (4→8 instances → 2048 bytes), never the foreign VBO.
+    // instanceBuffer (4→8 instances → 1408 exact bytes), never the foreign VBO.
     const grownSource = boxInstances(8, 1);
     gl.trackSourceView(grownSource);
-    model.allocate(2048);
+    const preGrowBytes = model.bytes().slice();
+    model.allocate(8 * STRIDE_BYTES);
+    model.write(0, preGrowBytes.subarray(0, Math.min(preGrowBytes.length, 8 * STRIDE_BYTES)));
     gl.bindBuffer(gl.ARRAY_BUFFER, other);
     gl.clearLogs();
     const beforeGrowth = statsCounters(r);
     const growthStats = r.drawPlan({ instances: grownSource, count: 8, batchesInfo: [{ firstInstance: 0, count: 8 }] });
-    assert.equal(r.instanceBufferBytes, 2048);
-    assert.equal(r.instanceBuffer.byteLength, 2048, 'instanceBuffer reallocated');
+    assert.equal(r.instanceBufferBytes, 8 * STRIDE_BYTES);
+    assert.equal(r.instanceBuffer.byteLength, 8 * STRIDE_BYTES, 'instanceBuffer grown (same handle) to exact 8-instance bytes');
     assert.equal(other.byteLength, 8192, 'foreign VBO byteLength untouched by growth');
     assert.equal(gl.calls.bufferData.length, 1);
     assert.equal(gl.calls.bufferData[0].buffer, r.instanceBuffer, 'growth bufferData targets instanceBuffer');
-    assert.equal(gl.calls.bufferData[0].byteLength, 2048);
+    assert.equal(gl.calls.bufferData[0].byteLength, 8 * STRIDE_BYTES);
     assert.ok(gl.calls.bufferSubData.length >= 1);
     for (const c of gl.calls.bufferSubData) assert.equal(c.boundBuffer, r.instanceBuffer, 'post-growth uploads target instanceBuffer');
     assert.ok(gl.calls.bindBuffer.every((c) => c.buffer === r.instanceBuffer), 'all binds in growth draw target instanceBuffer');
@@ -1245,7 +1247,9 @@ test('M1447 R1 P1 foreign raw ARRAY_BUFFER bind between in-frame drawPlans never
     for (const d of gl.calls.drawArraysInstanced) assert.equal(d.arrayBufferAtDraw, r.instanceBuffer);
     for (const c of gl.calls.bufferSubData) applyExpectedUpload(model, c, grownSource);
     assert.deepEqual(r.instanceBuffer.bytes, model.bytes());
-    assertUploadDelta(beforeGrowth, growthStats, gl.calls.bufferSubData, 8 * STRIDE_BYTES, 1);
+    // Dirty runs: instance 1 (edited earlier) and instances 4..7 (new beyond
+    // the preserved staging prefix) → two ranges, 5 instances / 2 calls.
+    assertUploadDelta(beforeGrowth, growthStats, gl.calls.bufferSubData, 5 * STRIDE_BYTES, 2);
     assert.ok(other.bytes.every((b) => b === 0), 'foreign VBO bytes untouched by growth');
     r.endFrame();
   } finally {
@@ -1361,15 +1365,15 @@ test('M1447 R1 P1 direct _uploadInstances / _bindInstanceAttribOffsets / growth 
     }
 
     // Direct growth call after foreign raw bind: bufferData reallocates
-    // instanceBuffer (4→16 capacity instances → 4096 bytes), never other.
-    assert.equal(r.instanceBuffer.byteLength, 1024);
+    // instanceBuffer (4→10 capacity instances → 1760 exact bytes), never other.
+    assert.equal(r.instanceBuffer.byteLength, 4 * STRIDE_BYTES);
     gl.bindBuffer(gl.ARRAY_BUFFER, other);
     gl.clearLogs();
     r._ensureInstanceBufferCapacity(10);
     assert.equal(gl.calls.bufferData.length, 1);
     assert.equal(gl.calls.bufferData[0].buffer, r.instanceBuffer, 'direct growth bufferData targets instanceBuffer');
-    assert.equal(gl.calls.bufferData[0].byteLength, 4096);
-    assert.equal(r.instanceBuffer.byteLength, 4096);
+    assert.equal(gl.calls.bufferData[0].byteLength, 10 * STRIDE_BYTES);
+    assert.equal(r.instanceBuffer.byteLength, 10 * STRIDE_BYTES);
     assert.equal(other.byteLength, 8192, 'foreign VBO byteLength untouched by direct growth');
     assert.ok(other.bytes.every((b) => b === 0));
     assert.ok(gl.calls.bindBuffer.length >= 1);
@@ -1396,7 +1400,7 @@ test('M1447 _uploadInstances clamps to view bounds for short views, skips count 
   const r = createWebGL2Renderer({ gl, width: 200, height: 100, dpr: 1, initialCapacity: 4 });
   try {
     // A one-instance view asked to upload three instances must never read past
-    // the view: only the 160 available bytes are uploaded.
+    // the view: only the 176 available bytes are uploaded.
     const short = boxInstances(1, 3);
     gl.trackSourceView(short);
     gl.clearLogs();
@@ -1405,8 +1409,8 @@ test('M1447 _uploadInstances clamps to view bounds for short views, skips count 
     assert.equal(gl.calls.bufferSubData.length, 1);
     assert.equal(gl.calls.bufferSubData[0].dstByteOffset, 0);
     assert.equal(gl.calls.bufferSubData[0].byteLength, STRIDE_BYTES);
-    assert.ok(gl.calls.bufferSubData[0].data instanceof Float32Array);
-    assert.equal(gl.calls.bufferSubData[0].data.length, STRIDE_FLOATS);
+    assert.ok(gl.calls.bufferSubData[0].data instanceof Uint8Array);
+    assert.equal(gl.calls.bufferSubData[0].data.length, STRIDE_BYTES);
 
     gl.clearLogs();
     assert.equal(r._uploadInstances(short, 0), 0, 'count 0 is a no-op');

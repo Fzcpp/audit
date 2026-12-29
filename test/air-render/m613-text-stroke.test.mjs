@@ -169,8 +169,11 @@ test('M613 renderer: stroked glyph instances upload with flag/extra/border intac
   // plain + stroke copy + fill = 3 instances in paint order.
   assert.equal(stats.instanceCount, 3);
   assert.equal(stats.drawCalls, 1); // same page/program: one instanced draw, order preserved
-  const uploaded = gl.callsOf('bufferSubData').map((c) => c[2]).find((v) => v && v.length >= 3 * INSTANCE_STRIDE_FLOATS);
-  assert.ok(uploaded, 'instance buffer uploaded');
+  const uploadedView = gl.callsOf('bufferSubData').map((c) => c[2]).find((v) => v && v.byteLength >= 3 * INSTANCE_STRIDE_FLOATS * 4);
+  assert.ok(uploadedView, 'instance buffer uploaded');
+  const uploaded = uploadedView instanceof Float32Array
+    ? uploadedView
+    : new Float32Array(uploadedView.buffer, uploadedView.byteOffset, uploadedView.byteLength >>> 2);
   const flags0 = Math.round(uploaded[OFF_COLOR + 4 + 3]);
   const base1 = INSTANCE_STRIDE_FLOATS;
   const flags1 = Math.round(uploaded[base1 + 23]); // aParams.w at offset 20+3
