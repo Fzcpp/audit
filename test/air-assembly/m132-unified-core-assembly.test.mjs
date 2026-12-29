@@ -178,7 +178,7 @@ test('M132 font capability bit gates core shaper creation; missing fs_* exports 
       (err) => err.name === 'AirAssemblyError' && err.code === AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
     );
     // FONT bit present but required fs_* exports missing: typed fail-closed.
-    const missingFontExports = buildUnifiedCoreHandle({ capabilities: 0x10, includeFontStubs: false });
+    const missingFontExports = buildUnifiedCoreHandle({ capabilities: 0x12, includeFontStubs: false });
     assert.throws(
       () => createAir1RuntimeAssembly({
         platform: createFakePlatform({}),
@@ -302,6 +302,102 @@ test('M132 without the RENDER namespace capability the core is not handed to run
       for (const source of resolverCalls) {
         assert.equal(source, undefined, 'layout-only core is not forwarded as a render-plan source');
       }
+    } finally {
+      closeHandle(assembly);
+    }
+  });
+});
+
+test('M132 pre-resolved render-plan kernel/bridge/core wins over RENDER-capable unifiedCore forwarding (P2-1)', () => {
+  withClearedDefaultLayout(() => {
+    const kernelHandle = {
+      disposed: false,
+      invoke(input) {
+        return { via: 'kernel', input };
+      },
+      dispose() {
+        return true;
+      },
+    };
+    const bridge = {
+      build(input) {
+        return { via: 'bridge', input };
+      },
+    };
+    const renderCoreHandle = {
+      disposed: false,
+      invoke(input) {
+        return { via: 'core', input };
+      },
+      dispose() {
+        return true;
+      },
+    };
+    const variants = [
+      ['renderPlanKernel', kernelHandle, 'kernel'],
+      ['renderPlanBridge', bridge, 'bridge'],
+      ['renderPlanCore', renderCoreHandle, 'core'],
+    ];
+    for (const [label, preResolved, via] of variants) {
+      const { handle: coreHandle } = buildUnifiedCoreHandle();
+      const resolverCalls = [];
+      const assembly = createAir1RuntimeAssembly({
+        platform: createFakePlatform({}),
+        shaperWasmBytes: FONT_WASM,
+        html: BOX_HTML,
+        unifiedCore: coreHandle,
+        renderPlanKernelResolver(source, deps) {
+          resolverCalls.push(source);
+          assert.notEqual(deps.unifiedCore, coreHandle, `${label}: raw unifiedCore must not be combined with a pre-resolved source`);
+          return null;
+        },
+        [label]: preResolved,
+      });
+      try {
+        assert.equal(resolverCalls.length, 0, `${label}: resolver unused when a pre-resolved source is supplied`);
+        assert.equal(assembly.renderFrame(16).rendered, true, `${label}: frame renders`);
+        assert.deepEqual(assembly.runtime.invokeRenderPlanKernel({ probe: label }), {
+          via,
+          input: { probe: label },
+        });
+      } finally {
+        closeHandle(assembly);
+      }
+    }
+  });
+});
+
+test('M132 null pre-resolved render-plan options count as absent so unifiedCore forwarding still applies (P2-1)', () => {
+  withClearedDefaultLayout(() => {
+    const { handle: coreHandle } = buildUnifiedCoreHandle();
+    const resolverCalls = [];
+    const fakeKernel = {
+      disposed: false,
+      invoke(input) {
+        return { via: 'resolver', input };
+      },
+      dispose() {
+        return true;
+      },
+    };
+    const assembly = createAir1RuntimeAssembly({
+      platform: createFakePlatform({}),
+      shaperWasmBytes: FONT_WASM,
+      html: BOX_HTML,
+      unifiedCore: coreHandle,
+      renderPlanKernel: null,
+      renderPlanBridge: null,
+      renderPlanCore: null,
+      renderPlanKernelResolver(source) {
+        resolverCalls.push(source);
+        return fakeKernel;
+      },
+    });
+    try {
+      assert.equal(resolverCalls.length, 1);
+      assert.equal(resolverCalls[0] && resolverCalls[0].unifiedCore, coreHandle, 'null pre-resolved options are treated as absent');
+      assert.equal(assembly.runtime.renderPlanKernel, fakeKernel);
+      assert.equal(assembly.renderFrame(16).rendered, true);
     } finally {
       closeHandle(assembly);
     }

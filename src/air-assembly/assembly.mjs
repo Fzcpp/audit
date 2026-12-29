@@ -115,7 +115,8 @@
  *     host supplies `options.renderPlanKernelResolver` (runtime.mjs requires a resolver for
  *     raw sources because the adapter stays out of the wx engine bundle); pre-resolved
  *     `options.renderPlanKernel` / `renderPlanBridge` / `renderPlanCore` pass through
- *     directly, and raw bindings without a resolver keep the default pure-JS render plan.
+ *     directly and take precedence over the raw binding forwarding (`null` counts as absent),
+ *     and raw bindings without a resolver keep the default pure-JS render plan.
  *
  * Pseudo-elements (M573):
  *   - when the resolver supports `resolvePseudo` + `getPseudoContent` and captured pseudo rules
@@ -2858,11 +2859,19 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (options.renderPlanBridge !== undefined) deps.renderPlanBridge = options.renderPlanBridge;
     if (options.renderPlanCore !== undefined) deps.renderPlanCore = options.renderPlanCore;
     if (options.renderPlanKernelResolver !== undefined) deps.renderPlanKernelResolver = options.renderPlanKernelResolver;
+    // A host-supplied pre-resolved kernel / bridge / core is itself a runtime
+    // kernel source (null is treated as absent, matching runtime's dep read);
+    // it wins over forwarding the raw unifiedCore binding, which would
+    // otherwise combine two sources and fail runtime deps validation.
+    const hasPreResolvedRenderPlanKernel = (options.renderPlanKernel !== undefined && options.renderPlanKernel !== null)
+      || (options.renderPlanBridge !== undefined && options.renderPlanBridge !== null)
+      || (options.renderPlanCore !== undefined && options.renderPlanCore !== null);
     if (layoutCoreBinding !== null
       && layoutCoreCapabilities !== null
       && (layoutCoreCapabilities & LAYOUT_CORE_CAP_RENDER) !== 0
       && options.renderPlanKernelResolver !== undefined
-      && options.renderPlanKernelResolver !== null) {
+      && options.renderPlanKernelResolver !== null
+      && !hasPreResolvedRenderPlanKernel) {
       deps.unifiedCore = layoutCoreBinding.sourceValue;
     }
     if (typeof styleResolver.getBoxExtras === 'function') {

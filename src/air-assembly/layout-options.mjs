@@ -183,7 +183,10 @@
  *     layoutOptions)` merges the air-layout M113 injection aliases (`unifiedCore` / `layoutCore` /
  *     `core`, `layoutExports` / instance keys, shared-memory keys) from top-level options and
  *     `options.layoutOptions` into the engine option object, fails closed on conflicting/invalid
- *     bindings, and reports injected capability bits (`LAYOUT_CORE_CAP_*`) plus whether an
+ *     bindings, validates injected capability masks with the M113 rules (reserved bit 0 clear,
+ *     bits inside `0x7e`, LAYOUT bit required) and cross-checks wrapper masks against
+ *     `exports.air_core_capabilities()` when callable, and reports injected capability bits
+ *     (`LAYOUT_CORE_CAP_*`) plus whether an
  *     explicit layout source was supplied (the assembly skips its standalone wasm auto-loader).
  *
  * Pure JS, browser-safe: no Node builtins, no host globals.
@@ -3229,6 +3232,9 @@ export const LAYOUT_FORWARD_KEYS = Object.freeze([
 export const LAYOUT_CORE_CAP_LAYOUT = 1 << 1;
 export const LAYOUT_CORE_CAP_RENDER = 1 << 3;
 export const LAYOUT_CORE_CAP_FONT = 1 << 4;
+// Every capability bit this revision understands (bit 0 reserved), mirroring
+// air-kernel-core CORE_KNOWN_MASK and air-layout M113 validateCapabilityMask.
+export const LAYOUT_CORE_KNOWN_CAP_MASK = 0x7e;
 
 const INJECTION_GROUPS = Object.freeze([
   Object.freeze({ group: 'core', keys: LAYOUT_CORE_BINDING_KEYS }),
@@ -3309,16 +3315,26 @@ function extractInjectedBinding(value) {
 }
 
 function readCapabilityMask(raw) {
-  if (typeof raw === 'number') {
-    return Number.isInteger(raw) && raw >= 0 && raw <= 0xffffffff ? { valid: true, mask: raw } : { valid: false, mask: null };
+  let value = raw;
+  if (isObjectLike(value)) {
+    const mask = safeGet(value, 'mask');
+    if (typeof mask !== 'number') return { valid: false, mask: null, reason: 'not-a-number' };
+    value = mask;
   }
-  if (isObjectLike(raw)) {
-    const mask = safeGet(raw, 'mask');
-    if (typeof mask === 'number') {
-      return Number.isInteger(mask) && mask >= 0 && mask <= 0xffffffff ? { valid: true, mask } : { valid: false, mask: null };
-    }
+  if (typeof value !== 'number') return { valid: false, mask: null, reason: 'not-a-number' };
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    return { valid: false, mask: null, reason: 'not-a-uint32' };
   }
-  return { valid: false, mask: null };
+  const mask = value >>> 0;
+  if ((mask & 1) !== 0) return { valid: false, mask: null, reason: 'reserved-bit-set' };
+  const unknown = (mask & ~LAYOUT_CORE_KNOWN_CAP_MASK) >>> 0;
+  if (unknown !== 0) {
+    return { valid: false, mask: null, reason: 'unknown-bits', unknownBits: unknown };
+  }
+  if ((mask & LAYOUT_CORE_CAP_LAYOUT) === 0) {
+    return { valid: false, mask: null, reason: 'missing-layout-bit' };
+  }
+  return { valid: true, mask, reason: null };
 }
 
 function chooseBindingValue(entries) {
@@ -3331,17 +3347,26 @@ function chooseBindingValue(entries) {
   return entries[0].value;
 }
 
-function readExportsCapabilityMask(exportsObj) {
+function probeExportsCapabilityMask(exportsObj) {
   const fn = safeGet(exportsObj, 'air_core_capabilities');
-  if (typeof fn !== 'function') return null;
+  if (typeof fn !== 'function') {
+    return { present: false, valid: true, mask: null, raw: undefined, reason: null };
+  }
   let raw;
   try {
     raw = fn();
-  } catch (_probeError) {
-    return null;
+  } catch (err) {
+    return { present: true, valid: false, mask: null, raw: undefined, reason: 'threw', cause: err };
   }
   const parsed = readCapabilityMask(raw);
-  return parsed.valid ? parsed.mask : null;
+  return {
+    present: true,
+    valid: parsed.valid,
+    mask: parsed.mask,
+    raw,
+    reason: parsed.reason,
+    unknownBits: parsed.unknownBits,
+  };
 }
 
 function chooseRuntimeCoreSource(bindingEntries) {
@@ -3448,8 +3473,15 @@ export function resolveAssemblyLayoutCoreOptions(options, userLayoutOptions) {
       const parsed = readCapabilityMask(entry.candidate.capabilities);
       if (!parsed.valid) {
         throw bindingInvalid(
-          `createAir1RuntimeAssembly: ${entry.source} capabilities mask is invalid`,
-          { source: entry.source, key: entry.key, scope: entry.label, capabilities: entry.candidate.capabilities },
+          `createAir1RuntimeAssembly: ${entry.source} capabilities mask is invalid (${parsed.reason})`,
+          {
+            source: entry.source,
+            key: entry.key,
+            scope: entry.label,
+            capabilities: entry.candidate.capabilities,
+            reason: parsed.reason,
+            ...(parsed.unknownBits !== undefined ? { unknownBits: parsed.unknownBits } : {}),
+          },
         );
       }
       capabilityEntries.push({ entry, mask: parsed.mask });
@@ -3467,15 +3499,43 @@ export function resolveAssemblyLayoutCoreOptions(options, userLayoutOptions) {
         );
       }
     }
+    const exportsProbe = probeExportsCapabilityMask(primary.candidate.exports);
+    if (exportsProbe.present && !exportsProbe.valid) {
+      throw bindingInvalid(
+        `createAir1RuntimeAssembly: ${primary.source}.exports.air_core_capabilities() did not return a valid capability mask (${exportsProbe.reason})`,
+        {
+          source: `${primary.source}.exports.air_core_capabilities`,
+          key: primary.key,
+          scope: primary.label,
+          group: 'capabilities',
+          capabilities: exportsProbe.raw,
+          reason: exportsProbe.reason,
+          ...(exportsProbe.unknownBits !== undefined ? { unknownBits: exportsProbe.unknownBits } : {}),
+          ...(exportsProbe.cause !== undefined ? { cause: exportsProbe.cause } : {}),
+        },
+      );
+    }
     if (capabilityEntries.length > 0) {
       resolvedCapabilityMask = capabilityEntries[0].mask;
-      for (const item of capabilityEntries) capabilitySources.push(item.entry.source);
-    } else {
-      const exportsCapabilities = readExportsCapabilityMask(primary.candidate.exports);
-      if (exportsCapabilities !== null) {
-        resolvedCapabilityMask = exportsCapabilities;
-        capabilitySources.push(`${primary.source}.exports.air_core_capabilities`);
+      if (exportsProbe.present && exportsProbe.mask !== resolvedCapabilityMask) {
+        throw bindingConflict(
+          `createAir1RuntimeAssembly: injected capabilities mask ${resolvedCapabilityMask} disagrees with ${primary.source}.exports.air_core_capabilities() mask ${exportsProbe.mask}`,
+          {
+            group: 'capabilities',
+            conflict: [
+              ...capabilityEntries.map((item) => item.entry.source),
+              `${primary.source}.exports.air_core_capabilities`,
+            ],
+            expected: exportsProbe.mask,
+            actual: resolvedCapabilityMask,
+          },
+        );
       }
+      for (const item of capabilityEntries) capabilitySources.push(item.entry.source);
+      if (exportsProbe.present) capabilitySources.push(`${primary.source}.exports.air_core_capabilities`);
+    } else if (exportsProbe.present) {
+      resolvedCapabilityMask = exportsProbe.mask;
+      capabilitySources.push(`${primary.source}.exports.air_core_capabilities`);
     }
 
     const memoryCandidates = [];

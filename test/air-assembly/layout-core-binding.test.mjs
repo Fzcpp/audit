@@ -515,6 +515,124 @@ test('M132 conflicting bindings across aliases or options/layoutOptions fail clo
   }
 });
 
+test('M132 resolver enforces M113 capability mask rules and cross-checks exports.air_core_capabilities() (P2-2)', () => {
+  const { real, funcs } = freshLayout();
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>' };
+
+  // Invalid wrapper masks: reserved bit 0, unknown bits outside 0x7e, missing LAYOUT bit.
+  const invalidMasks = [
+    [0x03, 'reserved-bit-set'],
+    [0x82, 'unknown-bits'],
+    [0x10, 'missing-layout-bit'],
+    [{ mask: 0x04 }, 'missing-layout-bit'],
+  ];
+  for (const [capabilities, reason] of invalidMasks) {
+    assert.throws(
+      () => resolveAssemblyLayoutCoreOptions({
+        unifiedCore: { exports: funcs, memory: real.memory, capabilities },
+      }, {}),
+      (err) => err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
+        && err.details.source === 'options.unifiedCore'
+        && err.details.reason === reason
+        && err.details.capabilities === capabilities,
+      `resolver rejects wrapper mask ${JSON.stringify(capabilities)} (${reason})`,
+    );
+    expectAssemblyError(
+      () => createAir1RuntimeAssembly({
+        ...base,
+        unifiedCore: { exports: funcs, memory: real.memory, capabilities },
+      }),
+      AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID,
+      (err) => assert.equal(err.details.reason, reason),
+    );
+  }
+
+  // Invalid masks returned by exports.air_core_capabilities() fail closed as well.
+  const invalidExportCaps = [
+    [() => 0x03, 'reserved-bit-set'],
+    [() => 0x82, 'unknown-bits'],
+    [() => 0x10, 'missing-layout-bit'],
+  ];
+  for (const [airCoreCapabilities, reason] of invalidExportCaps) {
+    const exportsObj = { ...funcs, air_core_abi_version: () => 1, air_core_capabilities: airCoreCapabilities };
+    assert.throws(
+      () => resolveAssemblyLayoutCoreOptions({ layoutExports: exportsObj, memory: real.memory }, {}),
+      (err) => err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
+        && err.details.source === 'options.layoutExports.exports.air_core_capabilities'
+        && err.details.reason === reason,
+    );
+    expectAssemblyError(
+      () => createAir1RuntimeAssembly({
+        ...base,
+        layoutExports: exportsObj,
+        memory: real.memory,
+      }),
+      AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID,
+      (err) => assert.equal(err.details.reason, reason),
+    );
+  }
+  const throwingExports = {
+    ...funcs,
+    air_core_abi_version: () => 1,
+    air_core_capabilities: () => {
+      throw new Error('caps exploded');
+    },
+  };
+  assert.throws(
+    () => resolveAssemblyLayoutCoreOptions({ layoutExports: throwingExports, memory: real.memory }, {}),
+    (err) => err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID
+      && err.details.reason === 'threw'
+      && err.details.cause instanceof Error
+      && /caps exploded/.test(err.details.cause.message),
+  );
+
+  // Wrapper capabilities disagreeing with exports.air_core_capabilities() fail at
+  // construction (typed conflict), not on the first layout frame.
+  const exportCaps = { ...funcs, air_core_abi_version: () => 1, air_core_capabilities: () => 0x02 };
+  assert.throws(
+    () => resolveAssemblyLayoutCoreOptions({
+      unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x12 },
+    }, {}),
+    (err) => err.code === AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_CONFLICT
+      && err.details.group === 'capabilities'
+      && err.details.expected === 0x02
+      && err.details.actual === 0x12
+      && err.details.conflict.includes('options.unifiedCore')
+      && err.details.conflict.includes('options.unifiedCore.exports.air_core_capabilities'),
+  );
+  expectAssemblyError(
+    () => createAir1RuntimeAssembly({
+      ...base,
+      unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x12 },
+    }),
+    AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_CONFLICT,
+    (err) => {
+      assert.equal(err.details.group, 'capabilities');
+      assert.equal(err.details.expected, 0x02);
+      assert.equal(err.details.actual, 0x12);
+      assert.match(err.message, /disagrees with options\.unifiedCore\.exports\.air_core_capabilities\(\) mask 2/);
+    },
+  );
+
+  // Matching wrapper and export masks are accepted and both sources are recorded.
+  const matched = resolveAssemblyLayoutCoreOptions({
+    unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x02 },
+  }, {});
+  assert.equal(matched.binding.capabilities, 0x02);
+  assert.deepEqual(matched.binding.capabilitySources, [
+    'options.unifiedCore',
+    'options.unifiedCore.exports.air_core_capabilities',
+  ]);
+  const { handle } = createAssembly({
+    unifiedCore: { exports: exportCaps, memory: real.memory, capabilities: 0x02 },
+  });
+  try {
+    assertBoxRendered(handle);
+  } finally {
+    closeHandle(handle);
+  }
+});
+
 test('M132 malformed layout bindings, memories and capability masks fail closed with typed errors', () => {
   const a = freshLayout();
   const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>' };
