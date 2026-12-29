@@ -4,6 +4,8 @@
 //! input returns `None` and the caller applies the JS cascade fallback.
 //! Unsupported families are listed in `crates/audit-style-kernel/README.md`.
 
+use std::collections::BTreeMap;
+
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Color {
@@ -772,6 +774,560 @@ pub fn evaluate_calc(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Exact affine-in-percent decomposition of calc()/min()/max()/clamp()
+// (mirrors JS `decomposeAffinePercentCalc` in src/air-style/values.mjs).
+//
+// A length as a function of the percentage base B (B >= 0) is a sorted
+// piecewise-affine list: on [start_i, start_{i+1}) the value is
+// `p_i * B / 100 + c_i`. Only a single segment is representable as one rev-0
+// length row; min()/max()/clamp() with mixed percentage/px branches produce
+// multiple segments and must fail closed (JS `calcLengthOrLinear` throws
+// RangeError).
+// ---------------------------------------------------------------------------
+
+const AFFINE_MAX_SEGMENTS: usize = 32;
+const AFFINE_EPS: f64 = 1e-12;
+
+#[derive(Debug, Clone, Copy)]
+struct AffineSeg {
+    start: f64,
+    p: f64,
+    c: f64,
+}
+
+#[derive(Debug, Clone)]
+enum AffineTerm {
+    Num(f64),
+    Len(Vec<AffineSeg>),
+}
+
+fn affine_finite(value: f64) -> Option<f64> {
+    if value.is_finite() {
+        Some(if value == 0.0 { 0.0 } else { value })
+    } else {
+        None
+    }
+}
+
+fn affine_close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= AFFINE_EPS * 1.0f64.max(a.abs()).max(b.abs())
+}
+
+fn affine_len_term(segments: Vec<AffineSeg>) -> Option<Vec<AffineSeg>> {
+    if segments.is_empty() || segments.len() > AFFINE_MAX_SEGMENTS {
+        return None;
+    }
+    let mut out: Vec<AffineSeg> = Vec::with_capacity(segments.len());
+    for (i, seg) in segments.iter().enumerate() {
+        let start = affine_finite(seg.start)?;
+        let p = affine_finite(seg.p)?;
+        let c = affine_finite(seg.c)?;
+        if i == 0 && start != 0.0 {
+            return None;
+        }
+        if i > 0 && !(start > out[i - 1].start) {
+            return None;
+        }
+        out.push(AffineSeg { start, p, c });
+    }
+    Some(out)
+}
+
+fn affine_const_len(px: f64) -> Option<Vec<AffineSeg>> {
+    let c = affine_finite(px)?;
+    affine_len_term(vec![AffineSeg { start: 0.0, p: 0.0, c }])
+}
+
+fn affine_percent_len(pct: f64) -> Option<Vec<AffineSeg>> {
+    let p = affine_finite(pct)?;
+    affine_len_term(vec![AffineSeg { start: 0.0, p, c: 0.0 }])
+}
+
+fn affine_push_segment(out: &mut Vec<AffineSeg>, start: f64, p: f64, c: f64) -> bool {
+    if let Some(prev) = out.last() {
+        if prev.start == start {
+            let last = out.len() - 1;
+            out[last] = AffineSeg { start, p, c };
+            return true;
+        }
+        if affine_close(prev.p, p) && affine_close(prev.c, c) {
+            return true;
+        }
+    }
+    if out.len() >= AFFINE_MAX_SEGMENTS {
+        return false;
+    }
+    out.push(AffineSeg { start, p, c });
+    true
+}
+
+fn affine_breakpoints(a: &[AffineSeg], b: &[AffineSeg]) -> Vec<f64> {
+    let mut points: Vec<f64> = Vec::with_capacity(a.len() + b.len() + 1);
+    points.push(0.0);
+    for seg in a {
+        points.push(seg.start);
+    }
+    for seg in b {
+        points.push(seg.start);
+    }
+    points.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    points.dedup();
+    points
+}
+
+fn affine_segment_at(segs: &[AffineSeg], x: f64) -> AffineSeg {
+    let mut lo = 0usize;
+    let mut hi = segs.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) >> 1;
+        if segs[mid].start <= x {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    segs[lo]
+}
+
+fn affine_linear_combine(a: &[AffineSeg], b: &[AffineSeg], sign: f64) -> Option<Vec<AffineSeg>> {
+    let points = affine_breakpoints(a, b);
+    let mut out: Vec<AffineSeg> = Vec::new();
+    for i in 0..points.len() {
+        let start = points[i];
+        let end = if i + 1 < points.len() { points[i + 1] } else { f64::INFINITY };
+        if end <= start {
+            continue;
+        }
+        let sa = affine_segment_at(a, start);
+        let sb = affine_segment_at(b, start);
+        let p = affine_finite(sa.p + sign * sb.p)?;
+        let c = affine_finite(sa.c + sign * sb.c)?;
+        if !affine_push_segment(&mut out, start, p, c) {
+            return None;
+        }
+    }
+    affine_len_term(out)
+}
+
+fn affine_scale(a: &[AffineSeg], factor: f64, divide: bool) -> Option<Vec<AffineSeg>> {
+    let k = affine_finite(factor)?;
+    if divide && k == 0.0 {
+        return None;
+    }
+    let mut out: Vec<AffineSeg> = Vec::new();
+    for seg in a {
+        let p = affine_finite(if divide { seg.p / k } else { seg.p * k })?;
+        let c = affine_finite(if divide { seg.c / k } else { seg.c * k })?;
+        if !affine_push_segment(&mut out, seg.start, p, c) {
+            return None;
+        }
+    }
+    affine_len_term(out)
+}
+
+fn affine_min_max(a: &[AffineSeg], b: &[AffineSeg], is_min: bool) -> Option<Vec<AffineSeg>> {
+    let points = affine_breakpoints(a, b);
+    let mut out: Vec<AffineSeg> = Vec::new();
+    for i in 0..points.len() {
+        let lo = points[i];
+        let hi = if i + 1 < points.len() { points[i + 1] } else { f64::INFINITY };
+        if hi <= lo {
+            continue;
+        }
+        let sa = affine_segment_at(a, lo);
+        let sb = affine_segment_at(b, lo);
+        let dp = sa.p - sb.p;
+        let dc = sa.c - sb.c;
+        let mut cuts: Vec<f64> = vec![lo];
+        if !affine_close(dp, 0.0) {
+            // Crossing of the two affine branches: (dp * B) / 100 + dc = 0.
+            let root = (-dc * 100.0) / dp;
+            let hi_abs = if hi.is_finite() { hi.abs() } else { 0.0 };
+            let eps = AFFINE_EPS * 1.0f64.max(lo.abs()).max(hi_abs);
+            if root.is_finite() && root > lo + eps && (!hi.is_finite() || root < hi - eps) {
+                cuts.push(root);
+            }
+        }
+        for k in 0..cuts.len() {
+            let start = cuts[k];
+            let end = if k + 1 < cuts.len() { cuts[k + 1] } else { hi };
+            if end <= start {
+                continue;
+            }
+            let pick_a;
+            if affine_close(dp, 0.0) && affine_close(dc, 0.0) {
+                pick_a = true;
+            } else if affine_close(dp, 0.0) {
+                pick_a = if is_min { dc <= 0.0 } else { dc >= 0.0 };
+            } else {
+                let finite_end = end.is_finite();
+                let mut probe = if finite_end {
+                    start + (end - start) / 2.0
+                } else if start > 0.0 {
+                    start * 2.0
+                } else {
+                    1.0
+                };
+                let mut diff = (dp * probe) / 100.0 + dc;
+                if !diff.is_finite() || affine_close(diff, 0.0) {
+                    probe = if finite_end {
+                        start + (end - start) * 0.75
+                    } else if start > 0.0 {
+                        start * 1.5
+                    } else {
+                        1.5
+                    };
+                    diff = (dp * probe) / 100.0 + dc;
+                    if !diff.is_finite() || affine_close(diff, 0.0) {
+                        diff = dp;
+                    }
+                }
+                pick_a = if is_min { diff <= 0.0 } else { diff >= 0.0 };
+            }
+            let chosen = if pick_a { sa } else { sb };
+            if !affine_push_segment(&mut out, start, chosen.p, chosen.c) {
+                return None;
+            }
+        }
+    }
+    affine_len_term(out)
+}
+
+struct AffineCalcParser {
+    chars: Vec<char>,
+    pos: usize,
+    vw_base: f64,
+    vh_base: f64,
+    parent_font_size: f64,
+    root_font_size: f64,
+    ch_base: f64,
+}
+
+impl AffineCalcParser {
+    fn skip_ws(&mut self) {
+        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        let mut saw_digit = false;
+        while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+            self.pos += 1;
+            saw_digit = true;
+        }
+        if self.pos < self.chars.len() && self.chars[self.pos] == '.' {
+            self.pos += 1;
+            while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                self.pos += 1;
+                saw_digit = true;
+            }
+        }
+        if !saw_digit {
+            self.pos = start;
+            return None;
+        }
+        if self.pos < self.chars.len() && (self.chars[self.pos] == 'e' || self.chars[self.pos] == 'E') {
+            let exp_start = self.pos;
+            self.pos += 1;
+            if self.pos < self.chars.len() && (self.chars[self.pos] == '+' || self.chars[self.pos] == '-') {
+                self.pos += 1;
+            }
+            if self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            } else {
+                self.pos = exp_start;
+            }
+        }
+        let text: String = self.chars[start..self.pos].iter().collect();
+        let value: f64 = text.parse().ok()?;
+        if value.is_finite() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    fn make_num(value: f64) -> Option<AffineTerm> {
+        affine_finite(value).map(AffineTerm::Num)
+    }
+
+    fn parse_number_with_unit(&mut self, sign: f64) -> Option<AffineTerm> {
+        if self.pos >= self.chars.len() {
+            return None;
+        }
+        let num = self.parse_number()?;
+        let signed = sign * num;
+        let mut unit = String::new();
+        if self.pos < self.chars.len() && self.chars[self.pos] == '%' {
+            unit.push('%');
+            self.pos += 1;
+        } else {
+            let u_start = self.pos;
+            while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphabetic() {
+                self.pos += 1;
+            }
+            unit = self.chars[u_start..self.pos].iter().collect::<String>().to_lowercase();
+        }
+        match unit.as_str() {
+            "" => Self::make_num(signed),
+            "px" => affine_const_len(signed).map(AffineTerm::Len),
+            "em" => affine_const_len(signed * self.parent_font_size).map(AffineTerm::Len),
+            "rem" => affine_const_len(signed * self.root_font_size).map(AffineTerm::Len),
+            "ch" => affine_const_len(signed * self.ch_base).map(AffineTerm::Len),
+            "vw" => affine_const_len(percent_base_to_px(signed, self.vw_base)?).map(AffineTerm::Len),
+            "vh" => affine_const_len(percent_base_to_px(signed, self.vh_base)?).map(AffineTerm::Len),
+            "%" => affine_percent_len(signed).map(AffineTerm::Len),
+            _ => None,
+        }
+    }
+
+    fn parse_value(&mut self) -> Option<AffineTerm> {
+        self.skip_ws();
+        if self.pos >= self.chars.len() {
+            return None;
+        }
+        let ch = self.chars[self.pos];
+        if ch == '(' {
+            self.pos += 1;
+            let inner = self.parse_sum()?;
+            self.skip_ws();
+            if self.pos >= self.chars.len() || self.chars[self.pos] != ')' {
+                return None;
+            }
+            self.pos += 1;
+            return Some(inner);
+        }
+        if ch == '+' || ch == '-' {
+            self.pos += 1;
+            let sign = if ch == '-' { -1.0 } else { 1.0 };
+            return self.parse_number_with_unit(sign);
+        }
+        if ch.is_ascii_digit() || ch == '.' {
+            return self.parse_number_with_unit(1.0);
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' || ch == '-' {
+            return self.parse_function();
+        }
+        None
+    }
+
+    fn parse_function(&mut self) -> Option<AffineTerm> {
+        let name_start = self.pos;
+        while self.pos < self.chars.len() {
+            let c = self.chars[self.pos];
+            if c.is_ascii_alphabetic() || c.is_ascii_digit() || c == '_' || c == '-' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let name: String = self.chars[name_start..self.pos].iter().collect::<String>().to_lowercase();
+        if name.is_empty() || self.pos >= self.chars.len() || self.chars[self.pos] != '(' {
+            return None;
+        }
+        if name != "calc" && name != "clamp" && name != "min" && name != "max" {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.pos >= self.chars.len() || self.chars[self.pos] == ')' {
+            return None;
+        }
+        let mut args: Vec<AffineTerm> = Vec::new();
+        loop {
+            let arg = self.parse_sum()?;
+            args.push(arg);
+            self.skip_ws();
+            if self.pos < self.chars.len() && self.chars[self.pos] == ',' {
+                self.pos += 1;
+                self.skip_ws();
+                continue;
+            }
+            if self.pos < self.chars.len() && self.chars[self.pos] == ')' {
+                self.pos += 1;
+                break;
+            }
+            return None;
+        }
+        if name == "calc" {
+            return if args.len() == 1 { args.pop() } else { None };
+        }
+        let first_is_num = matches!(args[0], AffineTerm::Num(_));
+        for arg in args.iter().skip(1) {
+            if matches!(arg, AffineTerm::Num(_)) != first_is_num {
+                return None;
+            }
+        }
+        if first_is_num {
+            let values: Vec<f64> = args
+                .iter()
+                .map(|arg| if let AffineTerm::Num(v) = arg { *v } else { 0.0 })
+                .collect();
+            if name == "clamp" {
+                if values.len() != 3 {
+                    return None;
+                }
+                return Self::make_num(values[0].max(values[1].min(values[2])));
+            }
+            let mut value = values[0];
+            for v in values.iter().skip(1) {
+                value = if name == "min" { value.min(*v) } else { value.max(*v) };
+            }
+            return Self::make_num(value);
+        }
+        let mut segs: Vec<Vec<AffineSeg>> = Vec::with_capacity(args.len());
+        for arg in args {
+            if let AffineTerm::Len(s) = arg {
+                segs.push(s);
+            } else {
+                return None;
+            }
+        }
+        if name == "clamp" {
+            if segs.len() != 3 {
+                return None;
+            }
+            let inner = affine_min_max(&segs[1], &segs[2], true)?;
+            return affine_min_max(&segs[0], &inner, false).map(AffineTerm::Len);
+        }
+        let mut value = segs[0].clone();
+        for s in segs.iter().skip(1) {
+            value = affine_min_max(&value, s, name == "min")?;
+        }
+        Some(AffineTerm::Len(value))
+    }
+
+    fn parse_product(&mut self) -> Option<AffineTerm> {
+        let mut left = self.parse_value()?;
+        loop {
+            self.skip_ws();
+            if self.pos >= self.chars.len() {
+                break;
+            }
+            let ch = self.chars[self.pos];
+            if ch != '*' && ch != '/' {
+                break;
+            }
+            self.pos += 1;
+            let right = self.parse_value()?;
+            if ch == '*' {
+                left = match (&left, &right) {
+                    (AffineTerm::Len(_), AffineTerm::Len(_)) => return None,
+                    (AffineTerm::Num(a), AffineTerm::Num(b)) => Self::make_num(*a * *b)?,
+                    (AffineTerm::Len(segs), AffineTerm::Num(n)) => {
+                        AffineTerm::Len(affine_scale(segs, *n, false)?)
+                    }
+                    (AffineTerm::Num(n), AffineTerm::Len(segs)) => {
+                        AffineTerm::Len(affine_scale(segs, *n, false)?)
+                    }
+                };
+            } else {
+                let k = match right {
+                    AffineTerm::Num(k) => k,
+                    AffineTerm::Len(_) => return None,
+                };
+                if k == 0.0 {
+                    return None;
+                }
+                left = match left {
+                    AffineTerm::Num(a) => Self::make_num(a / k)?,
+                    AffineTerm::Len(segs) => AffineTerm::Len(affine_scale(&segs, k, true)?),
+                };
+            }
+        }
+        Some(left)
+    }
+
+    fn parse_sum(&mut self) -> Option<AffineTerm> {
+        let mut left = self.parse_product()?;
+        loop {
+            self.skip_ws();
+            if self.pos >= self.chars.len() {
+                break;
+            }
+            let ch = self.chars[self.pos];
+            if ch != '+' && ch != '-' {
+                break;
+            }
+            // CSS Values 4 §10.8: binary + and - require whitespace on both sides.
+            if self.pos == 0
+                || !self.chars[self.pos - 1].is_whitespace()
+                || self.pos + 1 >= self.chars.len()
+                || !self.chars[self.pos + 1].is_whitespace()
+            {
+                return None;
+            }
+            self.pos += 1;
+            let right = self.parse_product()?;
+            let left_is_num = matches!(left, AffineTerm::Num(_));
+            let right_is_num = matches!(right, AffineTerm::Num(_));
+            if left_is_num != right_is_num {
+                return None;
+            }
+            left = if left_is_num {
+                let (AffineTerm::Num(a), AffineTerm::Num(b)) = (left, right) else {
+                    return None;
+                };
+                Self::make_num(if ch == '+' { a + b } else { a - b })?
+            } else {
+                let (AffineTerm::Len(a), AffineTerm::Len(b)) = (left, right) else {
+                    return None;
+                };
+                let sign = if ch == '+' { 1.0 } else { -1.0 };
+                AffineTerm::Len(affine_linear_combine(&a, &b, sign)?)
+            };
+        }
+        Some(left)
+    }
+}
+
+/// Exact affine decomposition `pct% of base + px` for a percentage math
+/// expression (JS `decomposeAffinePercentCalc`). Returns `None` for env(),
+/// malformed expressions, non-length results and piecewise min/max/clamp.
+pub fn decompose_affine_percent_calc(text: &str, ctx: &LengthCtx) -> Option<(f64, f64)> {
+    if has_env_call(text) {
+        return None;
+    }
+    let source = text.trim();
+    if source.is_empty() {
+        return None;
+    }
+    let vw_base = if ctx.viewport_w.is_finite() && ctx.viewport_w >= 0.0 { ctx.viewport_w } else { 0.0 };
+    let vh_base = if ctx.viewport_h.is_finite() && ctx.viewport_h >= 0.0 { ctx.viewport_h } else { 0.0 };
+    let parent_font_size = font_size_base_or_default(ctx.parent_font_size);
+    let root_font_size = font_size_base_or_default(ctx.root_font_size);
+    let ch_base = parent_font_size * 0.5;
+    let mut parser = AffineCalcParser {
+        chars: source.chars().collect(),
+        pos: 0,
+        vw_base,
+        vh_base,
+        parent_font_size,
+        root_font_size,
+        ch_base,
+    };
+    let result = parser.parse_sum()?;
+    parser.skip_ws();
+    if parser.pos != parser.chars.len() {
+        return None;
+    }
+    let AffineTerm::Len(segs) = result else {
+        return None;
+    };
+    if segs.len() != 1 {
+        return None;
+    }
+    let seg = segs[0];
+    let pct = affine_finite(seg.p)?;
+    let px = affine_finite(seg.c)?;
+    Some((pct, px))
+}
+
 pub fn resolve_length(len: &Length, ctx: &LengthCtx) -> Option<f64> {
     if len.unit == LenUnit::Calc && has_env_call(&len.expression) {
         return None;
@@ -1030,11 +1586,967 @@ fn parse_functional_rgb(text: &str) -> Option<Color> {
     Some(rgba(r, g, b, a))
 }
 
-/// Supported color subset: `#rgb/#rgba/#rrggbb/#rrggbbaa`, `rgb()/rgba()`
-/// (comma and space syntax, slash alpha, percent channels), named table from
-/// `values.mjs` (list copied verbatim), and `currentcolor`. Other color
-/// spaces/functions (hsl/hwb/lab/oklab/color()/color-mix()) return None.
-pub fn parse_color(text: &str, current: Option<Color>) -> Option<Color> {
+// ---------------------------------------------------------------------------
+// CSS Color 4 functional colors (mirror src/air-style/values.mjs parseColor)
+// ---------------------------------------------------------------------------
+
+fn strict_numeric_prefix_len(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    if i < n && (b[i] == b'+' || b[i] == b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < n && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let mut had_digit = i > int_start;
+    if i < n && b[i] == b'.' {
+        let frac_start = i + 1;
+        let mut j = frac_start;
+        while j < n && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > frac_start {
+            had_digit = true;
+            i = j;
+        } else if !had_digit {
+            return None;
+        }
+    }
+    if !had_digit {
+        return None;
+    }
+    if i < n && (b[i] == b'e' || b[i] == b'E') {
+        let save = i;
+        let mut j = i + 1;
+        if j < n && (b[j] == b'+' || b[j] == b'-') {
+            j += 1;
+        }
+        let exp_start = j;
+        while j < n && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > exp_start {
+            i = j;
+        } else {
+            let _ = save;
+        }
+    }
+    Some(i)
+}
+
+fn split_functional_args(inner: &str) -> Option<(Vec<String>, Option<String>)> {
+    let text = trim_ws(inner);
+    if text.is_empty() {
+        return None;
+    }
+    let mut rgb_part: &str = text;
+    let mut alpha_part: Option<String> = None;
+    if let Some(slash) = text.find('/') {
+        rgb_part = trim_ws(&text[..slash]);
+        let alpha = trim_ws(&text[slash + 1..]);
+        if alpha.is_empty() || alpha.contains('/') {
+            return None;
+        }
+        alpha_part = Some(alpha.to_string());
+    }
+    let mut channels: Vec<String>;
+    if rgb_part.contains(',') {
+        let mut parts: Vec<String> = rgb_part
+            .split(',')
+            .map(|p| trim_ws(p).to_string())
+            .collect();
+        if parts.len() == 4 && alpha_part.is_none() {
+            alpha_part = parts.pop();
+        }
+        channels = parts;
+    } else {
+        channels = rgb_part
+            .split(|c: char| c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+    }
+    Some((std::mem::take(&mut channels), alpha_part))
+}
+
+fn parse_alpha_token(token: &str) -> Option<f64> {
+    let t = token.trim().to_lowercase();
+    if t == "none" {
+        return Some(1.0);
+    }
+    parse_alpha(&t)
+}
+
+fn parse_scaled_token(token: &str, percent_scale: f64, none_value: f64) -> Option<f64> {
+    let t = token.trim().to_lowercase();
+    if t == "none" {
+        return Some(none_value);
+    }
+    if let Some(num_part) = t.strip_suffix('%') {
+        if !is_number_token(num_part) {
+            return None;
+        }
+        let n: f64 = num_part.parse().ok()?;
+        return if n.is_finite() {
+            Some((n / 100.0) * percent_scale)
+        } else {
+            None
+        };
+    }
+    if !is_number_token(&t) {
+        return None;
+    }
+    let n: f64 = t.parse().ok()?;
+    if n.is_finite() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn parse_percent_token(token: &str) -> Option<f64> {
+    let t = token.trim().to_lowercase();
+    if t == "none" {
+        return Some(0.0);
+    }
+    let num_part = t.strip_suffix('%')?;
+    if !is_number_token(num_part) {
+        return None;
+    }
+    let n: f64 = num_part.parse().ok()?;
+    if n.is_finite() {
+        Some(n / 100.0)
+    } else {
+        None
+    }
+}
+
+fn parse_hue_token(token: &str) -> Option<f64> {
+    let t = token.trim().to_lowercase();
+    if t == "none" {
+        return Some(0.0);
+    }
+    let end = strict_numeric_prefix_len(&t)?;
+    let num_part = &t[..end];
+    let unit = &t[end..];
+    if !is_number_token(num_part) {
+        return None;
+    }
+    let v: f64 = num_part.parse().ok()?;
+    if !v.is_finite() {
+        return None;
+    }
+    match unit {
+        "" | "deg" => Some(v),
+        "turn" => Some(v * 360.0),
+        "grad" => Some(v * 0.9),
+        "rad" => Some((v * 180.0) / std::f64::consts::PI),
+        _ => None,
+    }
+}
+
+fn hue_to_rgb_channel(p: f64, q: f64, t: f64) -> f64 {
+    let mut x = t;
+    if x < 0.0 {
+        x += 1.0;
+    }
+    if x > 1.0 {
+        x -= 1.0;
+    }
+    if x < 1.0 / 6.0 {
+        return p + (q - p) * 6.0 * x;
+    }
+    if x < 1.0 / 2.0 {
+        return q;
+    }
+    if x < 2.0 / 3.0 {
+        return p + (q - p) * (2.0 / 3.0 - x) * 6.0;
+    }
+    p
+}
+
+fn hsl_to_rgb(h_deg: f64, s: f64, l: f64, a: f64) -> Color {
+    let h = ((((h_deg % 360.0) + 360.0) % 360.0)) / 360.0;
+    if s == 0.0 {
+        return rgba(l, l, l, a);
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    rgba(
+        hue_to_rgb_channel(p, q, h + 1.0 / 3.0),
+        hue_to_rgb_channel(p, q, h),
+        hue_to_rgb_channel(p, q, h - 1.0 / 3.0),
+        a,
+    )
+}
+
+fn color_alpha(alpha_part: &Option<String>) -> Option<f64> {
+    match alpha_part {
+        None => Some(1.0),
+        Some(token) => parse_alpha_token(token),
+    }
+}
+
+fn functional_inner<'a>(text: &'a str, lower: &str, prefixes: &[&str]) -> Option<&'a str> {
+    if !text.ends_with(')') {
+        return None;
+    }
+    let mut matched = 0usize;
+    for p in prefixes {
+        if lower.starts_with(p) {
+            matched = p.len();
+            break;
+        }
+    }
+    if matched == 0 || text.len() <= matched {
+        return None;
+    }
+    Some(&text[matched..text.len() - 1])
+}
+
+fn parse_hsl_color(text: &str) -> Option<Color> {
+    let lower = text.to_lowercase();
+    let inner = functional_inner(text, &lower, &["hsla(", "hsl("])?;
+    let (channels, alpha_part) = split_functional_args(inner)?;
+    if channels.len() != 3 {
+        return None;
+    }
+    let h = parse_hue_token(&channels[0])?;
+    let s = parse_percent_token(&channels[1])?;
+    let l = parse_percent_token(&channels[2])?;
+    let a = color_alpha(&alpha_part)?;
+    Some(hsl_to_rgb(h, clamp01(s), clamp01(l), a))
+}
+
+fn rgb_from_hwb(h: f64, w: f64, b: f64, a: f64) -> Color {
+    if w + b >= 1.0 {
+        let gray = w / (w + b);
+        return rgba(gray, gray, gray, a);
+    }
+    let pure = hsl_to_rgb(h, 1.0, 0.5, 1.0);
+    let f = 1.0 - w - b;
+    rgba(pure.r * f + w, pure.g * f + w, pure.b * f + w, a)
+}
+
+fn parse_hwb_color(text: &str) -> Option<Color> {
+    let lower = text.to_lowercase();
+    let inner = functional_inner(text, &lower, &["hwb("])?;
+    if inner.contains(',') {
+        return None;
+    }
+    let (channels, alpha_part) = split_functional_args(inner)?;
+    if channels.len() != 3 {
+        return None;
+    }
+    let h = parse_hue_token(&channels[0])?;
+    let w_raw = parse_percent_token(&channels[1])?;
+    let b_raw = parse_percent_token(&channels[2])?;
+    let a = color_alpha(&alpha_part)?;
+    Some(rgb_from_hwb(h, clamp01(w_raw), clamp01(b_raw), a))
+}
+
+fn srgb_from_linear(r: f64, g: f64, b: f64, a: f64) -> Color {
+    let enc = |c: f64| -> f64 {
+        if c <= 0.0031308 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    rgba(enc(r), enc(g), enc(b), a)
+}
+
+fn srgb_from_oklab(l: f64, a_ch: f64, b_ch: f64, alpha: f64) -> Color {
+    let l3 = (l + 0.3963377774 * a_ch + 0.2158037573 * b_ch).powf(3.0);
+    let m3 = (l - 0.1055613458 * a_ch - 0.0638541728 * b_ch).powf(3.0);
+    let s3 = (l - 0.0894841775 * a_ch - 1.291485548 * b_ch).powf(3.0);
+    let r = 4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3;
+    let g = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3;
+    let b = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.707614701 * s3;
+    srgb_from_linear(r, g, b, alpha)
+}
+
+fn srgb_from_lab(l100: f64, a_ch: f64, b_ch: f64, alpha: f64) -> Color {
+    let fy = (l100 + 16.0) / 116.0;
+    let fx = fy + a_ch / 500.0;
+    let fz = fy - b_ch / 200.0;
+    let eps = 216.0 / 24389.0;
+    let kappa = 24389.0 / 27.0;
+    let fx3 = fx.powf(3.0);
+    let xr = if fx3 > eps { fx3 } else { (116.0 * fx - 16.0) / kappa };
+    let yr = if l100 > kappa * eps { fy.powf(3.0) } else { l100 / kappa };
+    let fz3 = fz.powf(3.0);
+    let zr = if fz3 > eps { fz3 } else { (116.0 * fz - 16.0) / kappa };
+    let x = xr * 0.95047;
+    let y = yr;
+    let z = zr * 1.08883;
+    let r = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z;
+    let g = -0.969266 * x + 1.8760108 * y + 0.041556 * z;
+    let b = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z;
+    srgb_from_linear(r, g, b, alpha)
+}
+
+const LINEAR_SRGB_TO_XYZ_D65: [[f64; 3]; 3] = [
+    [0.41245643226823603, 0.3575760762800275, 0.18043748029445011],
+    [0.21267284631836203, 0.715152167154881, 0.07217499957321263],
+    [0.019333904103299025, 0.11919202824322098, 0.9503040736774041],
+];
+
+fn srgb_channel_to_linear(c: f64) -> f64 {
+    let abs = c.abs();
+    let mag = if abs <= 0.04045 {
+        abs / 12.92
+    } else {
+        ((abs + 0.055) / 1.055).powf(2.4)
+    };
+    if c < 0.0 { -mag } else { mag }
+}
+
+fn srgb_linear_channel_to_gamma(c: f64) -> f64 {
+    let abs = c.abs();
+    let mag = if abs <= 0.0031308 {
+        12.92 * abs
+    } else {
+        1.055 * abs.powf(1.0 / 2.4) - 0.055
+    };
+    if c < 0.0 { -mag } else { mag }
+}
+
+fn oklab_from_srgb(r: f64, g: f64, b: f64) -> [f64; 3] {
+    let lr = srgb_channel_to_linear(r);
+    let lg = srgb_channel_to_linear(g);
+    let lb = srgb_channel_to_linear(b);
+    let l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb;
+    let m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb;
+    let s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb;
+    let l_ = l.cbrt();
+    let m_ = m.cbrt();
+    let s_ = s.cbrt();
+    [
+        0.2104542553 * l_ + 0.793617785 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.428592205 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.808675766 * s_,
+    ]
+}
+
+fn lab_from_srgb(r: f64, g: f64, b: f64) -> [f64; 3] {
+    let lr = srgb_channel_to_linear(r);
+    let lg = srgb_channel_to_linear(g);
+    let lb = srgb_channel_to_linear(b);
+    let xr = (LINEAR_SRGB_TO_XYZ_D65[0][0] * lr + LINEAR_SRGB_TO_XYZ_D65[0][1] * lg + LINEAR_SRGB_TO_XYZ_D65[0][2] * lb) / 0.95047;
+    let yr = LINEAR_SRGB_TO_XYZ_D65[1][0] * lr + LINEAR_SRGB_TO_XYZ_D65[1][1] * lg + LINEAR_SRGB_TO_XYZ_D65[1][2] * lb;
+    let zr = (LINEAR_SRGB_TO_XYZ_D65[2][0] * lr + LINEAR_SRGB_TO_XYZ_D65[2][1] * lg + LINEAR_SRGB_TO_XYZ_D65[2][2] * lb) / 1.08883;
+    let eps = 216.0 / 24389.0;
+    let kappa = 24389.0 / 27.0;
+    let f = |t: f64| -> f64 {
+        if t > eps {
+            t.cbrt()
+        } else {
+            (kappa * t + 16.0) / 116.0
+        }
+    };
+    let fx = f(xr);
+    let fy = f(yr);
+    let fz = f(zr);
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+fn normalize_hue_degrees(h: f64) -> f64 {
+    ((h % 360.0) + 360.0) % 360.0
+}
+
+fn polar_coords_from_cartesian(l: f64, a: f64, b: f64, hue_epsilon: f64) -> [f64; 3] {
+    let c = a.hypot(b);
+    if c <= hue_epsilon {
+        return [l, 0.0, f64::NAN];
+    }
+    [l, c, normalize_hue_degrees((b.atan2(a) * 180.0) / std::f64::consts::PI)]
+}
+
+fn oklch_from_srgb(r: f64, g: f64, b: f64) -> [f64; 3] {
+    let [l, a, b_ch] = oklab_from_srgb(r, g, b);
+    polar_coords_from_cartesian(l, a, b_ch, 0.000004)
+}
+
+fn lch_from_srgb(r: f64, g: f64, b: f64) -> [f64; 3] {
+    let [l, a, b_ch] = lab_from_srgb(r, g, b);
+    polar_coords_from_cartesian(l, a, b_ch, 0.0015)
+}
+
+fn hsl_from_srgb(r: f64, g: f64, b: f64) -> [f64; 3] {
+    let eps = 1e-5;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d == 0.0 || l.min(1.0 - l) <= eps {
+        return [f64::NAN, 0.0, l];
+    }
+    let s = (max - l) / l.min(1.0 - l);
+    if s <= eps {
+        return [f64::NAN, 0.0, l];
+    }
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    [normalize_hue_degrees(h * 60.0), s, l]
+}
+
+fn hwb_from_srgb(r: f64, g: f64, b: f64) -> [f64; 3] {
+    let w = r.min(g).min(b);
+    let bl = 1.0 - r.max(g).max(b);
+    if w + bl >= 1.0 - 1e-5 {
+        return [f64::NAN, w, bl];
+    }
+    let h = hsl_from_srgb(r, g, b)[0];
+    [h, w, bl]
+}
+
+fn parse_oklab_color(text: &str) -> Option<Color> {
+    let lower = text.to_lowercase();
+    let inner = functional_inner(text, &lower, &["oklab("])?;
+    if inner.contains(',') {
+        return None;
+    }
+    let (channels, alpha_part) = split_functional_args(inner)?;
+    if channels.len() != 3 {
+        return None;
+    }
+    let l = parse_scaled_token(&channels[0], 1.0, 0.0)?;
+    let ca = parse_scaled_token(&channels[1], 0.4, 0.0)?;
+    let cb = parse_scaled_token(&channels[2], 0.4, 0.0)?;
+    let a = color_alpha(&alpha_part)?;
+    Some(srgb_from_oklab(l, ca, cb, a))
+}
+
+fn parse_oklch_color(text: &str) -> Option<Color> {
+    let lower = text.to_lowercase();
+    let inner = functional_inner(text, &lower, &["oklch("])?;
+    if inner.contains(',') {
+        return None;
+    }
+    let (channels, alpha_part) = split_functional_args(inner)?;
+    if channels.len() != 3 {
+        return None;
+    }
+    let l = parse_scaled_token(&channels[0], 1.0, 0.0)?;
+    let c_raw = parse_scaled_token(&channels[1], 0.4, 0.0)?;
+    let h = parse_hue_token(&channels[2])?;
+    let a = color_alpha(&alpha_part)?;
+    let c = c_raw.max(0.0);
+    let rad = (h * std::f64::consts::PI) / 180.0;
+    Some(srgb_from_oklab(l, c * rad.cos(), c * rad.sin(), a))
+}
+
+fn parse_lab_color(text: &str) -> Option<Color> {
+    let lower = text.to_lowercase();
+    let inner = functional_inner(text, &lower, &["lab("])?;
+    if inner.contains(',') {
+        return None;
+    }
+    let (channels, alpha_part) = split_functional_args(inner)?;
+    if channels.len() != 3 {
+        return None;
+    }
+    let l = parse_scaled_token(&channels[0], 100.0, 0.0)?;
+    let ca = parse_scaled_token(&channels[1], 125.0, 0.0)?;
+    let cb = parse_scaled_token(&channels[2], 125.0, 0.0)?;
+    let a = color_alpha(&alpha_part)?;
+    Some(srgb_from_lab(l, ca, cb, a))
+}
+
+fn parse_lch_color(text: &str) -> Option<Color> {
+    let lower = text.to_lowercase();
+    let inner = functional_inner(text, &lower, &["lch("])?;
+    if inner.contains(',') {
+        return None;
+    }
+    let (channels, alpha_part) = split_functional_args(inner)?;
+    if channels.len() != 3 {
+        return None;
+    }
+    let l = parse_scaled_token(&channels[0], 100.0, 0.0)?;
+    let c_raw = parse_scaled_token(&channels[1], 150.0, 0.0)?;
+    let h = parse_hue_token(&channels[2])?;
+    let a = color_alpha(&alpha_part)?;
+    let c = c_raw.max(0.0);
+    let rad = (h * std::f64::consts::PI) / 180.0;
+    Some(srgb_from_lab(l, c * rad.cos(), c * rad.sin(), a))
+}
+
+const QUAL_POLAR_SPACES: [&str; 4] = ["hsl", "hwb", "lch", "oklch"];
+const COLOR_MIX_HUE_METHODS: [&str; 4] = ["shorter", "longer", "increasing", "decreasing"];
+const COLOR_MIX_MAX_DEPTH: usize = VAR_MAX_DEPTH;
+
+fn has_only_percentage_math_terms(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    let mut saw_percent = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        let is_digit_start = ch.is_ascii_digit()
+            || (ch == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit());
+        if !is_digit_start {
+            i += 1;
+            continue;
+        }
+        // consume the numeric portion (`\d+\.?\d*|\.\d+`, optional exponent)
+        while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+            i += 1;
+        }
+        if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+            let mut j = i + 1;
+            if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
+                j += 1;
+            }
+            let start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > start {
+                i = j;
+            }
+        }
+        let mut unit = String::new();
+        while i < chars.len() && (chars[i].is_ascii_alphabetic() || chars[i] == '%') {
+            unit.push(chars[i].to_ascii_lowercase());
+            i += 1;
+        }
+        if unit == "%" {
+            saw_percent = true;
+        } else if !unit.is_empty() {
+            return false;
+        }
+    }
+    saw_percent
+}
+
+fn parse_color_mix_percent_token(token: &str) -> Option<f64> {
+    let tok = trim_ws(token);
+    if let Some(num_part) = tok.strip_suffix('%') {
+        let num_part = trim_ws(num_part);
+        if is_number_token(num_part) {
+            let n: f64 = num_part.parse().ok()?;
+            return if n.is_finite() { Some(n) } else { None };
+        }
+    }
+    let lower = tok.to_lowercase();
+    let is_math = lower.starts_with("calc(")
+        || lower.starts_with("clamp(")
+        || lower.starts_with("min(")
+        || lower.starts_with("max(");
+    if is_math && has_only_percentage_math_terms(tok) {
+        let ctx = LengthCtx {
+            parent_font_size: 16.0,
+            root_font_size: 16.0,
+            viewport_w: 0.0,
+            viewport_h: 0.0,
+            percent_base: Some(100.0),
+        };
+        let res = evaluate_calc(tok, &ctx)?;
+        if !res.is_length || !res.value.is_finite() {
+            return None;
+        }
+        return Some(res.value);
+    }
+    None
+}
+
+fn interpolate_hue_angle(hue_a: f64, hue_b: f64, weight_a: f64, weight_b: f64, method: &str) -> f64 {
+    let a_missing = !hue_a.is_finite();
+    let b_missing = !hue_b.is_finite();
+    if a_missing && b_missing {
+        return 0.0;
+    }
+    let mut h1 = normalize_hue_degrees(if a_missing { hue_b } else { hue_a });
+    let mut h2 = normalize_hue_degrees(if b_missing { hue_a } else { hue_b });
+    if method == "shorter" {
+        if h2 - h1 > 180.0 {
+            h1 += 360.0;
+        } else if h2 - h1 < -180.0 {
+            h2 += 360.0;
+        }
+    } else if method == "longer" {
+        if h2 - h1 > 0.0 && h2 - h1 < 180.0 {
+            h1 += 360.0;
+        } else if h2 - h1 > -180.0 && h2 - h1 <= 0.0 {
+            h2 += 360.0;
+        }
+    } else if method == "increasing" {
+        if h2 < h1 {
+            h2 += 360.0;
+        }
+    } else if method == "decreasing" {
+        if h1 < h2 {
+            h1 += 360.0;
+        }
+    }
+    normalize_hue_degrees(h1 * weight_a + h2 * weight_b)
+}
+
+fn mix_color_in_space(space: &str, hue_method: &str, color_a: Color, color_b: Color, wa: f64, wb: f64, sum: f64) -> Option<Color> {
+    let premul_a = color_a.a * wa + color_b.a * wb;
+    let alpha_mult = (sum / 100.0).min(1.0);
+    let mixed_a = premul_a * alpha_mult;
+    if !(premul_a > 0.0) {
+        return Some(rgba(0.0, 0.0, 0.0, 0.0));
+    }
+    let ca: [f64; 3];
+    let cb: [f64; 3];
+    let polar: bool;
+    let hue_index: usize;
+    match space {
+        "lab" => {
+            ca = lab_from_srgb(color_a.r, color_a.g, color_a.b);
+            cb = lab_from_srgb(color_b.r, color_b.g, color_b.b);
+            polar = false;
+            hue_index = 0;
+        }
+        "oklab" => {
+            ca = oklab_from_srgb(color_a.r, color_a.g, color_a.b);
+            cb = oklab_from_srgb(color_b.r, color_b.g, color_b.b);
+            polar = false;
+            hue_index = 0;
+        }
+        "lch" => {
+            ca = lch_from_srgb(color_a.r, color_a.g, color_a.b);
+            cb = lch_from_srgb(color_b.r, color_b.g, color_b.b);
+            polar = true;
+            hue_index = 2;
+        }
+        "oklch" => {
+            ca = oklch_from_srgb(color_a.r, color_a.g, color_a.b);
+            cb = oklch_from_srgb(color_b.r, color_b.g, color_b.b);
+            polar = true;
+            hue_index = 2;
+        }
+        "hsl" => {
+            ca = hsl_from_srgb(color_a.r, color_a.g, color_a.b);
+            cb = hsl_from_srgb(color_b.r, color_b.g, color_b.b);
+            polar = true;
+            hue_index = 0;
+        }
+        "hwb" => {
+            ca = hwb_from_srgb(color_a.r, color_a.g, color_a.b);
+            cb = hwb_from_srgb(color_b.r, color_b.g, color_b.b);
+            polar = true;
+            hue_index = 0;
+        }
+        _ => return None,
+    }
+    let mut mixed = [0.0f64; 3];
+    for i in 0..3 {
+        if polar && i == hue_index {
+            continue;
+        }
+        mixed[i] = (ca[i] * color_a.a * wa + cb[i] * color_b.a * wb) / premul_a;
+    }
+    if polar {
+        mixed[hue_index] = interpolate_hue_angle(ca[hue_index], cb[hue_index], wa, wb, hue_method);
+    }
+    let out = match space {
+        "lab" => srgb_from_lab(mixed[0], mixed[1], mixed[2], mixed_a),
+        "oklab" => srgb_from_oklab(mixed[0], mixed[1], mixed[2], mixed_a),
+        "lch" => {
+            let chroma = mixed[1].max(0.0);
+            let rad = (mixed[2] * std::f64::consts::PI) / 180.0;
+            srgb_from_lab(mixed[0], chroma * rad.cos(), chroma * rad.sin(), mixed_a)
+        }
+        "oklch" => {
+            let chroma = mixed[1].max(0.0);
+            let rad = (mixed[2] * std::f64::consts::PI) / 180.0;
+            srgb_from_oklab(mixed[0], chroma * rad.cos(), chroma * rad.sin(), mixed_a)
+        }
+        "hsl" => hsl_to_rgb(mixed[0], clamp01(mixed[1]), clamp01(mixed[2]), mixed_a),
+        "hwb" => rgb_from_hwb(mixed[0], clamp01(mixed[1]), clamp01(mixed[2]), mixed_a),
+        _ => return None,
+    };
+    Some(out)
+}
+
+fn parse_color_mix_method(method_text: &str) -> Option<(String, Option<String>)> {
+    let tokens: Vec<String> = method_text
+        .trim()
+        .to_lowercase()
+        .split(|c: char| c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    for tok in &tokens {
+        let mut chars = tok.chars();
+        let first = chars.next()?;
+        if !first.is_ascii_lowercase() {
+            return None;
+        }
+        if !tok.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
+            return None;
+        }
+    }
+    if tokens[0] != "in" {
+        return None;
+    }
+    let space_tokens = &tokens[1..];
+    if space_tokens.len() == 1 {
+        let space = space_tokens[0].as_str();
+        if space == "srgb" {
+            return Some(("gamma".to_string(), None));
+        }
+        if space == "srgb-linear" {
+            return Some(("linear".to_string(), None));
+        }
+        if space == "oklab" || space == "lab" {
+            return Some((space.to_string(), None));
+        }
+        if QUAL_POLAR_SPACES.contains(&space) {
+            return Some((space.to_string(), Some("shorter".to_string())));
+        }
+        return None;
+    }
+    if space_tokens.len() == 2 {
+        if space_tokens[0] != "srgb" {
+            return None;
+        }
+        if space_tokens[1] == "linear" {
+            return Some(("linear".to_string(), None));
+        }
+        if space_tokens[1] == "gamma" {
+            return Some(("gamma".to_string(), None));
+        }
+        return None;
+    }
+    if space_tokens.len() == 3 {
+        let space = space_tokens[0].as_str();
+        let method = space_tokens[1].as_str();
+        let hue = space_tokens[2].as_str();
+        if hue != "hue" || !COLOR_MIX_HUE_METHODS.contains(&method) {
+            return None;
+        }
+        if !QUAL_POLAR_SPACES.contains(&space) {
+            return None;
+        }
+        return Some((space.to_string(), Some(method.to_string())));
+    }
+    None
+}
+
+fn parse_color_mix_side(side: &str, current: Option<Color>, depth: usize) -> Option<(Color, Option<f64>)> {
+    let tokens = split_value_tokens(side);
+    if tokens.is_empty() || tokens.len() > 2 {
+        return None;
+    }
+    let mut color_token: Option<String> = None;
+    let mut percent: Option<f64> = None;
+    for tok in &tokens {
+        if let Some(pct) = parse_color_mix_percent_token(tok) {
+            if percent.is_some() {
+                return None;
+            }
+            percent = Some(pct);
+            continue;
+        }
+        if color_token.is_some() {
+            return None;
+        }
+        color_token = Some(tok.clone());
+    }
+    let color_token = color_token?;
+    let color = parse_color_depth(&color_token, current, depth + 1)?;
+    if let Some(p) = percent {
+        if !(p >= 0.0) {
+            return None;
+        }
+    }
+    Some((color, percent))
+}
+
+fn parse_color_mix(text: &str, current: Option<Color>, depth: usize) -> Option<Color> {
+    if depth > COLOR_MIX_MAX_DEPTH {
+        return None;
+    }
+    let trimmed = trim_ws(text);
+    let lower = trimmed.to_lowercase();
+    if !lower.starts_with("color-mix(") || !trimmed.ends_with(')') {
+        return None;
+    }
+    let inner = trim_ws(&trimmed["color-mix(".len()..trimmed.len() - 1]);
+    if inner.is_empty() {
+        return None;
+    }
+    let comma = inner.find(',')?;
+    let method_prefix = &inner[..comma];
+    // JS: /^in\b([^,]*),/i — method starts with the word "in" (word boundary)
+    if method_prefix.len() < 2 {
+        return None;
+    }
+    let head_lower = method_prefix.to_lowercase();
+    if !head_lower.starts_with("in") {
+        return None;
+    }
+    if method_prefix.len() > 2 {
+        let after = method_prefix.as_bytes()[2] as char;
+        if after.is_ascii_alphanumeric() || after == '_' {
+            return None;
+        }
+    }
+    let method = parse_color_mix_method(method_prefix)?;
+    let rest = &inner[comma + 1..];
+    let parts: Vec<String> = split_top_level(rest, ',')
+        .into_iter()
+        .map(|p| trim_ws(&p).to_string())
+        .collect();
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+        return None;
+    }
+    let a = parse_color_mix_side(&parts[0], current, depth)?;
+    let b = parse_color_mix_side(&parts[1], current, depth)?;
+    let mut pa = a.1;
+    let mut pb = b.1;
+    if pa.is_none() && pb.is_none() {
+        pa = Some(50.0);
+        pb = Some(50.0);
+    } else if pa.is_none() {
+        pa = Some((100.0 - pb.unwrap()).max(0.0));
+    } else if pb.is_none() {
+        pb = Some((100.0 - pa.unwrap()).max(0.0));
+    }
+    let pa = pa?;
+    let pb = pb?;
+    let sum = pa + pb;
+    if !(sum > 0.0) || !sum.is_finite() {
+        return None;
+    }
+    let wa = pa / sum;
+    let wb = pb / sum;
+    let (interpolation, hue_method) = method;
+    if interpolation != "gamma" && interpolation != "linear" {
+        return mix_color_in_space(
+            &interpolation,
+            hue_method.as_deref().unwrap_or("shorter"),
+            a.0,
+            b.0,
+            wa,
+            wb,
+            sum,
+        );
+    }
+    let premul_a = a.0.a * wa + b.0.a * wb;
+    let alpha_mult = (sum / 100.0).min(1.0);
+    let mixed_a = premul_a * alpha_mult;
+    let unpremultiply = |ca: f64, cb: f64| -> f64 {
+        if !(premul_a > 0.0) {
+            return 0.0;
+        }
+        (ca * a.0.a * wa + cb * b.0.a * wb) / premul_a
+    };
+    if interpolation == "linear" {
+        let lin = |c: f64| -> f64 {
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let mix_channel = |ca: f64, cb: f64| -> f64 {
+            let la = lin(ca.max(0.0).min(1.0));
+            let lb = lin(cb.max(0.0).min(1.0));
+            let pre_a = la * a.0.a * wa;
+            let pre_b = lb * b.0.a * wb;
+            if !(premul_a > 0.0) {
+                return 0.0;
+            }
+            let linear_mixed = (pre_a + pre_b) / premul_a;
+            let clamped = linear_mixed.max(0.0).min(1.0);
+            srgb_linear_channel_to_gamma(clamped)
+        };
+        return Some(rgba(
+            mix_channel(a.0.r, b.0.r),
+            mix_channel(a.0.g, b.0.g),
+            mix_channel(a.0.b, b.0.b),
+            mixed_a,
+        ));
+    }
+    Some(rgba(
+        unpremultiply(a.0.r, b.0.r),
+        unpremultiply(a.0.g, b.0.g),
+        unpremultiply(a.0.b, b.0.b),
+        mixed_a,
+    ))
+}
+
+const LINEAR_P3_TO_XYZ_D65: [[f64; 3]; 3] = [
+    [0.4865709486482162, 0.26566769316909306, 0.1982172852343625],
+    [0.2289745640697488, 0.6917385218365064, 0.079286914093745],
+    [0.0, 0.04511338185890264, 1.043944368900976],
+];
+const XYZ_D65_TO_LINEAR_SRGB: [[f64; 3]; 3] = [
+    [3.240969941904521, -1.537383177570093, -0.498610760293],
+    [-0.96924363628087, 1.87596750150772, 0.041555057407175],
+    [0.055630079696993, -0.20397695888897, 1.056971514242878],
+];
+
+fn apply_matrix3(m: &[[f64; 3]; 3], x: f64, y: f64, z: f64) -> [f64; 3] {
+    [
+        m[0][0] * x + m[0][1] * y + m[0][2] * z,
+        m[1][0] * x + m[1][1] * y + m[1][2] * z,
+        m[2][0] * x + m[2][1] * y + m[2][2] * z,
+    ]
+}
+
+fn parse_color_function(text: &str) -> Option<Color> {
+    let lower = text.to_lowercase();
+    let inner = functional_inner(text, &lower, &["color("])?;
+    if inner.contains(',') {
+        return None;
+    }
+    let (channels, alpha_part) = split_functional_args(inner)?;
+    if channels.len() != 4 {
+        return None;
+    }
+    let space = channels[0].trim().to_lowercase();
+    let r = parse_scaled_token(&channels[1], 1.0, 0.0)?;
+    let g = parse_scaled_token(&channels[2], 1.0, 0.0)?;
+    let b = parse_scaled_token(&channels[3], 1.0, 0.0)?;
+    let a = color_alpha(&alpha_part)?;
+    if space == "srgb" {
+        return Some(rgba(r, g, b, a));
+    }
+    if space == "srgb-linear" {
+        return Some(rgba(
+            srgb_linear_channel_to_gamma(r),
+            srgb_linear_channel_to_gamma(g),
+            srgb_linear_channel_to_gamma(b),
+            a,
+        ));
+    }
+    if space == "display-p3" {
+        let xyz = apply_matrix3(
+            &LINEAR_P3_TO_XYZ_D65,
+            srgb_channel_to_linear(r),
+            srgb_channel_to_linear(g),
+            srgb_channel_to_linear(b),
+        );
+        let lin = apply_matrix3(&XYZ_D65_TO_LINEAR_SRGB, xyz[0], xyz[1], xyz[2]);
+        return Some(rgba(
+            srgb_linear_channel_to_gamma(lin[0]),
+            srgb_linear_channel_to_gamma(lin[1]),
+            srgb_linear_channel_to_gamma(lin[2]),
+            a,
+        ));
+    }
+    None
+}
+
+fn parse_color_depth(text: &str, current: Option<Color>, depth: usize) -> Option<Color> {
     let trimmed = trim_ws(text);
     if trimmed.is_empty() {
         return None;
@@ -1050,6 +2562,30 @@ pub fn parse_color(text: &str, current: Option<Color>) -> Option<Color> {
     if lower.starts_with("rgb(") || lower.starts_with("rgba(") {
         return parse_functional_rgb(trimmed);
     }
+    if lower.starts_with("hsl(") || lower.starts_with("hsla(") {
+        return parse_hsl_color(trimmed);
+    }
+    if lower.starts_with("hwb(") {
+        return parse_hwb_color(trimmed);
+    }
+    if lower.starts_with("oklab(") {
+        return parse_oklab_color(trimmed);
+    }
+    if lower.starts_with("oklch(") {
+        return parse_oklch_color(trimmed);
+    }
+    if lower.starts_with("lab(") {
+        return parse_lab_color(trimmed);
+    }
+    if lower.starts_with("lch(") {
+        return parse_lch_color(trimmed);
+    }
+    if lower.starts_with("color-mix(") {
+        return parse_color_mix(trimmed, current, depth);
+    }
+    if lower.starts_with("color(") {
+        return parse_color_function(trimmed);
+    }
     if let Some(rgba_bytes) = named_color(&lower) {
         return Some(rgba(
             rgba_bytes[0] as f64 / 255.0,
@@ -1059,6 +2595,17 @@ pub fn parse_color(text: &str, current: Option<Color>) -> Option<Color> {
         ));
     }
     None
+}
+
+/// CSS Color 4 subset mirroring JS `parseColor`: `#rgb/#rgba/#rrggbb/#rrggbbaa`,
+/// `rgb()/rgba()` (comma and space/slash syntax, percent channels),
+/// `hsl()/hsla()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`,
+/// `color(srgb|srgb-linear|display-p3 ...)`, `color-mix()` in every color
+/// context (nested mixes included), the named table from `values.mjs`, and
+/// `currentcolor`. Unrecognized or invalid input returns None so callers apply
+/// the JS drop/default fallback.
+pub fn parse_color(text: &str, current: Option<Color>) -> Option<Color> {
+    parse_color_depth(text, current, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1228,11 +2775,16 @@ pub fn is_known_shorthand(prop: &str) -> bool {
             | "border-bottom"
             | "border-left"
             | "text-stroke"
+            | "background"
+            | "animation"
+            | "transition"
     )
 }
 
 pub fn shorthand_longhands(prop: &str) -> Vec<&'static str> {
     match prop {
+        "animation" => ANIMATION_LONGHAND_PROPS.to_vec(),
+        "transition" => TRANSITION_LONGHAND_PROPS.to_vec(),
         "margin" => vec!["margin-top", "margin-right", "margin-bottom", "margin-left"],
         "padding" => vec!["padding-top", "padding-right", "padding-bottom", "padding-left"],
         "inset" => vec!["top", "right", "bottom", "left"],
@@ -1262,6 +2814,16 @@ pub fn shorthand_longhands(prop: &str) -> Vec<&'static str> {
         "gap" | "grid-gap" => vec!["row-gap", "column-gap"],
         "overflow" => vec!["overflow-x", "overflow-y"],
         "text-stroke" => vec!["text-stroke-width", "text-stroke-color"],
+        "background" => vec![
+            "background-image",
+            "background-position",
+            "background-size",
+            "background-repeat",
+            "background-attachment",
+            "background-origin",
+            "background-clip",
+            "background-color",
+        ],
         _ => Vec::new(),
     }
 }
@@ -1592,8 +3154,301 @@ pub fn expand_shorthand(prop: &str, value: &str, current: Option<Color>) -> Opti
             expand_border(&p, v, current)
         }
         "text-stroke" => expand_text_stroke(v),
+        "background" => expand_background(v),
+        "animation" => expand_animation_shorthand(v),
+        "transition" => expand_transition_shorthand(v),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// `background` shorthand (port of `expandBackground` in values.mjs)
+// ---------------------------------------------------------------------------
+
+fn is_bg_position_keyword(low: &str) -> bool {
+    matches!(low, "left" | "right" | "top" | "bottom" | "center")
+}
+
+fn is_bg_repeat_keyword(low: &str) -> bool {
+    matches!(low, "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space")
+}
+
+fn is_bg_attachment_keyword(low: &str) -> bool {
+    matches!(low, "scroll" | "fixed" | "local")
+}
+
+fn is_bg_box_keyword(low: &str) -> bool {
+    matches!(low, "padding-box" | "border-box" | "content-box" | "text")
+}
+
+fn is_plain_keyword_token(tok: &str) -> bool {
+    !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+}
+
+/// Split one shorthand layer at the single top-level `/` (size separator).
+/// Returns `Ok((head, None))` without a slash, `Ok((head, Some(size)))` with
+/// one slash, `Err(())` with more than one slash.
+fn split_background_layer_slash(layer_text: &str) -> Result<(String, Option<String>), ()> {
+    let chars: Vec<char> = layer_text.chars().collect();
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth = (depth - 1).max(0);
+        } else if c == '/' && depth == 0 {
+            cuts.push(i);
+        }
+        i += 1;
+    }
+    if cuts.is_empty() {
+        return Ok((layer_text.to_string(), None));
+    }
+    if cuts.len() > 1 {
+        return Err(());
+    }
+    let cut = cuts[0];
+    let head: String = chars[..cut].iter().collect();
+    let size: String = chars[cut + 1..].iter().collect();
+    Ok((head, Some(size)))
+}
+
+struct BgLayerScan {
+    saw_none: bool,
+    image: Option<String>,
+    color: Option<String>,
+    repeat: Option<String>,
+    attachment: Option<String>,
+    boxes: Vec<String>,
+    is_final_layer: bool,
+}
+
+impl BgLayerScan {
+    fn consume_other(&mut self, tok: &str) -> bool {
+        let low = tok.to_lowercase();
+        if low == "none" {
+            self.saw_none = true;
+            return true;
+        }
+        if low.starts_with("url(") || is_gradient_function_start(tok) {
+            if self.image.is_some() {
+                return false;
+            }
+            self.image = Some(tok.to_string());
+            return true;
+        }
+        if low == "currentcolor" || parse_color(tok, None).is_some() {
+            if self.color.is_some() {
+                return false;
+            }
+            if !self.is_final_layer {
+                return false;
+            }
+            self.color = Some(tok.to_string());
+            return true;
+        }
+        if is_bg_repeat_keyword(&low) {
+            if self.repeat.is_some() {
+                return false;
+            }
+            self.repeat = Some(low);
+            return true;
+        }
+        if is_bg_attachment_keyword(&low) {
+            if self.attachment.is_some() {
+                return false;
+            }
+            self.attachment = Some(low);
+            return true;
+        }
+        if is_bg_box_keyword(&low) {
+            self.boxes.push(low);
+            return true;
+        }
+        false
+    }
+}
+
+pub fn expand_background(value: &str) -> Option<Vec<(String, String)>> {
+    let layer_texts = split_top_level(value, ',');
+    if layer_texts.is_empty() {
+        return None;
+    }
+    let mut color: Option<String> = None;
+    let mut images: Vec<String> = Vec::new();
+    let mut positions: Vec<String> = Vec::new();
+    let mut sizes: Vec<String> = Vec::new();
+    let mut repeats: Vec<String> = Vec::new();
+    let mut attachments: Vec<String> = Vec::new();
+    let mut origins: Vec<String> = Vec::new();
+    let mut clips: Vec<String> = Vec::new();
+    let mut saw_none = false;
+    let layer_count = layer_texts.len();
+    for (layer_index, raw_layer) in layer_texts.iter().enumerate() {
+        let layer_text = trim_ws(raw_layer).to_string();
+        if layer_text.is_empty() {
+            return None;
+        }
+        let (head, size_text_raw) = split_background_layer_slash(&layer_text).ok()?;
+        let is_final_layer = layer_index == layer_count - 1;
+        let tokens = split_value_tokens(&head);
+        let mut size_text: Option<String> = None;
+        let mut position_tokens: Vec<String> = Vec::new();
+        let mut after_leading: Vec<String> = Vec::new();
+        if let Some(size_text_raw) = &size_text_raw {
+            let size_tokens_raw = split_value_tokens(size_text_raw);
+            let mut size_count = 0usize;
+            if !size_tokens_raw.is_empty() {
+                let first_low = size_tokens_raw[0].to_lowercase();
+                if first_low == "cover" || first_low == "contain" {
+                    size_count = 1;
+                } else if size_tokens_raw.len() >= 2 {
+                    let second = &size_tokens_raw[1];
+                    let second_low = second.to_lowercase();
+                    if second_low == "auto" || is_bg_position_length_token(second) {
+                        size_count = 2;
+                    } else {
+                        size_count = 1;
+                    }
+                } else {
+                    size_count = 1;
+                }
+            }
+            if size_count == 0 {
+                return None;
+            }
+            size_text = Some(parse_bg_size_layer(&size_tokens_raw[..size_count])?);
+            after_leading = size_tokens_raw[size_count..].to_vec();
+        }
+        let mut scan = BgLayerScan {
+            saw_none: false,
+            image: None,
+            color: None,
+            repeat: None,
+            attachment: None,
+            boxes: Vec::new(),
+            is_final_layer,
+        };
+        for tok in &tokens {
+            let low = tok.to_lowercase();
+            if is_bg_position_keyword(&low) || is_bg_position_length_token(tok) {
+                if scan.consume_other(tok) {
+                    continue;
+                }
+                position_tokens.push(tok.clone());
+                continue;
+            }
+            if !scan.consume_other(tok) {
+                if is_bg_repeat_keyword(&low)
+                    || is_bg_attachment_keyword(&low)
+                    || is_bg_box_keyword(&low)
+                    || low == "currentcolor"
+                    || parse_color(tok, None).is_some()
+                {
+                    return None;
+                }
+                if is_plain_keyword_token(tok) {
+                    continue;
+                }
+                return None;
+            }
+        }
+        for tok in &after_leading {
+            if !scan.consume_other(tok) {
+                let low = tok.to_lowercase();
+                if is_plain_keyword_token(tok) && !is_bg_position_keyword(&low) {
+                    continue;
+                }
+                return None;
+            }
+        }
+        if scan.saw_none {
+            saw_none = true;
+        }
+        if scan.boxes.len() > 2 {
+            return None;
+        }
+        if scan.image.is_none() && scan.color.is_some() && !saw_none {
+            if color.is_none() {
+                color = scan.color.clone();
+            }
+            continue;
+        }
+        let mut layer_position = "0% 0%".to_string();
+        if !position_tokens.is_empty() {
+            layer_position = parse_bg_position_layer(&position_tokens)?;
+        }
+        if size_text_raw.is_some() && position_tokens.is_empty() {
+            return None;
+        }
+        images.push(scan.image.clone().unwrap_or_else(|| "none".to_string()));
+        positions.push(layer_position);
+        sizes.push(size_text.unwrap_or_else(|| "auto".to_string()));
+        repeats.push(scan.repeat.unwrap_or_else(|| "repeat".to_string()));
+        attachments.push(scan.attachment.unwrap_or_else(|| "scroll".to_string()));
+        origins.push(
+            scan.boxes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "padding-box".to_string()),
+        );
+        clips.push(if scan.boxes.len() >= 2 {
+            scan.boxes[1].clone()
+        } else if let Some(first) = scan.boxes.first() {
+            first.clone()
+        } else {
+            "border-box".to_string()
+        });
+        if let Some(layer_color) = scan.color {
+            color = Some(layer_color);
+        }
+    }
+    if images.is_empty() {
+        images.push("none".to_string());
+        positions.push("0% 0%".to_string());
+        sizes.push("auto".to_string());
+        repeats.push("repeat".to_string());
+        attachments.push("scroll".to_string());
+        origins.push("padding-box".to_string());
+        clips.push("border-box".to_string());
+    }
+    let has_image = images.iter().any(|img| img != "none");
+    if color.is_none() && !has_image && !saw_none {
+        return None;
+    }
+    Some(vec![
+        ("background-image".to_string(), images.join(", ")),
+        ("background-position".to_string(), positions.join(", ")),
+        ("background-size".to_string(), sizes.join(", ")),
+        ("background-repeat".to_string(), repeats.join(", ")),
+        ("background-attachment".to_string(), attachments.join(", ")),
+        ("background-origin".to_string(), origins.join(", ")),
+        ("background-clip".to_string(), clips.join(", ")),
+        (
+            "background-color".to_string(),
+            color.unwrap_or_else(|| "transparent".to_string()),
+        ),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -1631,20 +3486,52 @@ pub fn check_math_provably_negative(expression: &str) -> bool {
 // Angles / transforms
 // ---------------------------------------------------------------------------
 
+/// JS `parseAngleDegrees` number syntax: plain decimal (no exponent), matching
+/// `/^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i`.
+fn is_angle_number_token(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if b[i] == b'+' || b[i] == b'-' {
+        i += 1;
+    }
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let had_int = i > start;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start && !had_int {
+            return false;
+        }
+    } else if !had_int {
+        return false;
+    }
+    i == b.len()
+}
+
 pub fn parse_angle_degrees(text: &str) -> Option<f64> {
     let s = trim_ws(text).to_lowercase();
+    // `grad` must be tested before `rad`: "100grad" ends with both suffixes.
     let (num_str, unit) = if let Some(p) = s.strip_suffix("deg") {
         (p, "deg")
-    } else if let Some(p) = s.strip_suffix("rad") {
-        (p, "rad")
     } else if let Some(p) = s.strip_suffix("grad") {
         (p, "grad")
+    } else if let Some(p) = s.strip_suffix("rad") {
+        (p, "rad")
     } else if let Some(p) = s.strip_suffix("turn") {
         (p, "turn")
     } else {
         return None;
     };
-    if !is_number_token(num_str) {
+    if !is_angle_number_token(num_str) {
         return None;
     }
     let value: f64 = num_str.parse().ok()?;
@@ -1698,8 +3585,6 @@ impl TransformResult {
 pub enum TransformOutcome {
     Ok(TransformResult),
     Invalid,
-    /// `rotate`/`skew` family is supported by JS but out of the PoC slice.
-    Unsupported,
 }
 
 fn multiply_matrices(m1: &[f64; 6], m2: &[f64; 6]) -> [f64; 6] {
@@ -1723,7 +3608,7 @@ fn clean_val(v: f64) -> f64 {
     }
 }
 
-fn parse_transform_length(raw: &str, parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64, percent_base: f64) -> Option<f64> {
+fn parse_transform_length(raw: &str, ctx: &LengthCtx, percent_base: f64) -> Option<f64> {
     let s = trim_ws(raw);
     if s == "0" {
         return Some(0.0);
@@ -1734,8 +3619,34 @@ fn parse_transform_length(raw: &str, parent_font_size: f64, root_font_size: f64,
     }
     resolve_length(
         &len,
-        &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h).with_percent_base(percent_base),
+        &LengthCtx {
+            parent_font_size: ctx.parent_font_size,
+            root_font_size: ctx.root_font_size,
+            viewport_w: ctx.viewport_w,
+            viewport_h: ctx.viewport_h,
+            percent_base: Some(percent_base),
+        },
     )
+}
+
+fn parse_transform_angle(raw: &str, ctx: &LengthCtx) -> Option<f64> {
+    if let Some(deg) = parse_angle_degrees(raw) {
+        return Some(deg);
+    }
+    let s = trim_ws(raw);
+    let lower = s.to_lowercase();
+    if lower.starts_with("calc(")
+        || lower.starts_with("clamp(")
+        || lower.starts_with("min(")
+        || lower.starts_with("max(")
+    {
+        let res = evaluate_calc(s, ctx)?;
+        if res.is_length || !res.value.is_finite() {
+            return None;
+        }
+        return Some(res.value);
+    }
+    None
 }
 
 fn parse_scale_factor(raw: &str, ctx: &LengthCtx) -> Option<f64> {
@@ -1790,7 +3701,7 @@ fn math_has_percent_under_branch_decision(expr: &str) -> bool {
     false
 }
 
-fn parse_transform_translate_parts(raw: &str, parent_font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64) -> Option<(f64, f64)> {
+fn parse_transform_translate_parts(raw: &str, ctx: &LengthCtx) -> Option<(f64, f64)> {
     let s = trim_ws(raw);
     if s == "0" {
         return Some((0.0, 0.0));
@@ -1805,7 +3716,13 @@ fn parse_transform_translate_parts(raw: &str, parent_font_size: f64, root_font_s
     let at = |percent_base: f64| -> Option<f64> {
         resolve_length(
             &len,
-            &LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h).with_percent_base(percent_base),
+            &LengthCtx {
+                parent_font_size: ctx.parent_font_size,
+                root_font_size: ctx.root_font_size,
+                viewport_w: ctx.viewport_w,
+                viewport_h: ctx.viewport_h,
+                percent_base: Some(percent_base),
+            },
         )
     };
     let v0 = at(0.0)?;
@@ -1832,9 +3749,10 @@ fn split_transform_args(args_raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Transform parser for the PoC slice: translate/translateX/Y/3d, scale/
-/// scaleX/Y/3d, matrix, matrix3d. rotate/skew family returns Unsupported.
-pub fn parse_transform(text: &str) -> TransformOutcome {
+/// Transform parser (mirror `parseTransform` in resolver.mjs): translate/
+/// translateX/Y/Z/3d, scale/scaleX/Y/Z/3d, rotate/rotateZ/X/Y/3d, skew/
+/// skewX/Y, matrix, matrix3d with their exact 2D projections.
+pub fn parse_transform(text: &str, ctx: &LengthCtx) -> TransformOutcome {
     let s = trim_ws(text);
     if s.is_empty() {
         return TransformOutcome::Invalid;
@@ -1842,11 +3760,13 @@ pub fn parse_transform(text: &str) -> TransformOutcome {
     if s.to_lowercase() == "none" {
         return TransformOutcome::Invalid;
     }
-    let vp_w = 0.0;
-    let vp_h = 0.0;
-    let parent_font_size = 16.0;
-    let root_font_size = 16.0;
-    let math_ctx = LengthCtx::new(parent_font_size, root_font_size, vp_w, vp_h);
+    let math_ctx = LengthCtx {
+        parent_font_size: ctx.parent_font_size,
+        root_font_size: ctx.root_font_size,
+        viewport_w: ctx.viewport_w,
+        viewport_h: ctx.viewport_h,
+        percent_base: None,
+    };
     let mut combined = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut pct_w = [0.0f64, 0.0];
     let mut pct_h = [0.0f64, 0.0];
@@ -1907,19 +3827,19 @@ pub fn parse_transform(text: &str) -> TransformOutcome {
                     return TransformOutcome::Invalid;
                 }
                 if fn_name == "translatez" {
-                    if parse_transform_length(&args[0], parent_font_size, root_font_size, vp_w, vp_h, vp_w).is_none() {
+                    if parse_transform_length(&args[0], &math_ctx, ctx.viewport_w).is_none() {
                         return TransformOutcome::Invalid;
                     }
                     m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                 } else if fn_name == "translate3d" {
-                    if parse_transform_length(&args[2], parent_font_size, root_font_size, vp_w, vp_h, vp_w).is_none() {
+                    if parse_transform_length(&args[2], &math_ctx, ctx.viewport_w).is_none() {
                         return TransformOutcome::Invalid;
                     }
-                    let tx = match parse_transform_translate_parts(&args[0], parent_font_size, root_font_size, vp_w, vp_h) {
+                    let tx = match parse_transform_translate_parts(&args[0], &math_ctx) {
                         Some(v) => v,
                         None => return TransformOutcome::Invalid,
                     };
-                    let ty = match parse_transform_translate_parts(&args[1], parent_font_size, root_font_size, vp_w, vp_h) {
+                    let ty = match parse_transform_translate_parts(&args[1], &math_ctx) {
                         Some(v) => v,
                         None => return TransformOutcome::Invalid,
                     };
@@ -1942,11 +3862,11 @@ pub fn parse_transform(text: &str) -> TransformOutcome {
                     } else {
                         "0".to_string()
                     };
-                    let tx = match parse_transform_translate_parts(&tx_raw, parent_font_size, root_font_size, vp_w, vp_h) {
+                    let tx = match parse_transform_translate_parts(&tx_raw, &math_ctx) {
                         Some(v) => v,
                         None => return TransformOutcome::Invalid,
                     };
-                    let ty = match parse_transform_translate_parts(&ty_raw, parent_font_size, root_font_size, vp_w, vp_h) {
+                    let ty = match parse_transform_translate_parts(&ty_raw, &math_ctx) {
                         Some(v) => v,
                         None => return TransformOutcome::Invalid,
                     };
@@ -2010,8 +3930,85 @@ pub fn parse_transform(text: &str) -> TransformOutcome {
                     m = [sx, 0.0, 0.0, sy, 0.0, 0.0];
                 }
             }
-            "rotate" | "rotatez" | "rotatex" | "rotatey" | "rotate3d" | "skew" | "skewx" | "skewy" => {
-                return TransformOutcome::Unsupported;
+            "rotate" | "rotatez" | "rotatex" | "rotatey" | "rotate3d" => {
+                if fn_name == "rotate3d" {
+                    if args.len() != 4 {
+                        return TransformOutcome::Invalid;
+                    }
+                    let mut axis = [0.0f64; 3];
+                    for (idx, a) in args[..3].iter().enumerate() {
+                        axis[idx] = match parse_transform_number(a, &math_ctx) {
+                            Some(v) if v.is_finite() => v,
+                            _ => return TransformOutcome::Invalid,
+                        };
+                    }
+                    let deg = match parse_transform_angle(&args[3], &math_ctx) {
+                        Some(v) => v,
+                        None => return TransformOutcome::Invalid,
+                    };
+                    let is_full_turn = (deg % 360.0).abs() < 1e-9;
+                    if axis[0] == 0.0 && axis[1] == 0.0 && axis[2] != 0.0 {
+                        let sign = if axis[2] > 0.0 { 1.0 } else { -1.0 };
+                        let rad = ((deg * sign) * std::f64::consts::PI) / 180.0;
+                        let cos = rad.cos();
+                        let sin = rad.sin();
+                        m = [cos, sin, -sin, cos, 0.0, 0.0];
+                    } else if is_full_turn {
+                        m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    } else {
+                        return TransformOutcome::Invalid;
+                    }
+                } else {
+                    if args.len() != 1 {
+                        return TransformOutcome::Invalid;
+                    }
+                    let deg = match parse_transform_angle(&args[0], &math_ctx) {
+                        Some(v) => v,
+                        None => return TransformOutcome::Invalid,
+                    };
+                    if fn_name == "rotatex" || fn_name == "rotatey" {
+                        if (deg % 360.0).abs() >= 1e-9 {
+                            return TransformOutcome::Invalid;
+                        }
+                        m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    } else {
+                        let rad = (deg * std::f64::consts::PI) / 180.0;
+                        let cos = rad.cos();
+                        let sin = rad.sin();
+                        m = [cos, sin, -sin, cos, 0.0, 0.0];
+                    }
+                }
+            }
+            "skew" | "skewx" | "skewy" => {
+                if fn_name == "skew" {
+                    if args.is_empty() || args.len() > 2 {
+                        return TransformOutcome::Invalid;
+                    }
+                } else if args.len() != 1 {
+                    return TransformOutcome::Invalid;
+                }
+                let ax = if fn_name == "skewy" {
+                    Some(0.0)
+                } else {
+                    parse_transform_angle(&args[0], &math_ctx)
+                };
+                let ay = if fn_name == "skewx" {
+                    Some(0.0)
+                } else {
+                    parse_transform_angle(if args.len() > 1 { &args[1] } else { "0deg" }, &math_ctx)
+                };
+                let (ax, ay) = match (ax, ay) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => return TransformOutcome::Invalid,
+                };
+                m = [
+                    1.0,
+                    ((ay * std::f64::consts::PI) / 180.0).tan(),
+                    ((ax * std::f64::consts::PI) / 180.0).tan(),
+                    1.0,
+                    0.0,
+                    0.0,
+                ];
             }
             "matrix3d" => {
                 if args.len() != 16 {
@@ -2219,6 +4216,658 @@ pub fn parse_transform_origin(text: &str) -> Option<TransformOrigin> {
 }
 
 // ---------------------------------------------------------------------------
+// Animations / transitions (mirror values.mjs parse*Animation/Transition)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnimationIteration {
+    Finite(f64),
+    Infinite,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationRecord {
+    pub name: Option<String>,
+    pub duration: f64,
+    pub delay: f64,
+    pub timing_function: String,
+    pub iteration_count: AnimationIteration,
+    pub direction: String,
+    pub fill_mode: String,
+    pub play_state: String,
+}
+
+impl AnimationRecord {
+    pub fn defaults() -> Self {
+        Self {
+            name: None,
+            duration: 0.0,
+            delay: 0.0,
+            timing_function: "ease".to_string(),
+            iteration_count: AnimationIteration::Finite(1.0),
+            direction: "normal".to_string(),
+            fill_mode: "none".to_string(),
+            play_state: "running".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransitionRecord {
+    pub property: String,
+    pub duration: f64,
+    pub delay: f64,
+    pub timing_function: String,
+}
+
+impl TransitionRecord {
+    pub fn defaults() -> Self {
+        Self {
+            property: "all".to_string(),
+            duration: 0.0,
+            delay: 0.0,
+            timing_function: "ease".to_string(),
+        }
+    }
+}
+
+pub const ANIMATION_LONGHAND_PROPS: &[&str] = &[
+    "animation-name",
+    "animation-duration",
+    "animation-delay",
+    "animation-timing-function",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+];
+pub const TRANSITION_LONGHAND_PROPS: &[&str] = &[
+    "transition-property",
+    "transition-duration",
+    "transition-delay",
+    "transition-timing-function",
+];
+
+fn parse_css_time_seconds(token: &str) -> Option<f64> {
+    let t = trim_ws(token);
+    let lower = t.to_lowercase();
+    let (num_part, unit) = if lower.ends_with("ms") {
+        (&t[..t.len() - 2], "ms")
+    } else if lower.ends_with('s') {
+        (&t[..t.len() - 1], "s")
+    } else {
+        return None;
+    };
+    if !is_number_token(num_part) {
+        return None;
+    }
+    let n: f64 = num_part.parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    Some(if unit == "ms" { n / 1000.0 } else { n })
+}
+
+fn is_css_ident(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if chars[0] == '-' {
+        i = 1;
+        if i >= chars.len() {
+            return false;
+        }
+    }
+    if i >= chars.len() {
+        return false;
+    }
+    let first = chars[i];
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    for c in chars[i + 1..].iter() {
+        if !(c.is_ascii_alphanumeric() || *c == '_' || *c == '-') {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_iteration_number_token(tok: &str) -> bool {
+    // /^\d+\.?\d*$/ or /^\.\d+$/
+    let b = tok.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if b[0] == b'.' {
+        return b.len() >= 2 && b[1..].iter().all(|c| c.is_ascii_digit());
+    }
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    i == b.len()
+}
+
+fn is_animation_timing_token(token: &str) -> bool {
+    let t = trim_ws(token);
+    let low = t.to_lowercase();
+    if matches!(
+        low.as_str(),
+        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end"
+    ) {
+        return true;
+    }
+    if low.starts_with("cubic-bezier(") && low.ends_with(')') {
+        let open = t.find('(').unwrap_or(0);
+        let inner = &t[open + 1..t.len() - 1];
+        let parts: Vec<String> = inner.split(',').map(|p| trim_ws(p).to_string()).collect();
+        if parts.len() != 4 {
+            return false;
+        }
+        let mut nums = [0.0f64; 4];
+        for (i, p) in parts.iter().enumerate() {
+            if !is_number_token(p) {
+                return false;
+            }
+            nums[i] = match p.parse::<f64>() {
+                Ok(v) if v.is_finite() => v,
+                _ => return false,
+            };
+        }
+        return nums[0] >= 0.0 && nums[0] <= 1.0 && nums[2] >= 0.0 && nums[2] <= 1.0;
+    }
+    if low.starts_with("steps(") && low.ends_with(')') {
+        let open = t.find('(').unwrap_or(0);
+        let inner = &t[open + 1..t.len() - 1];
+        let parts: Vec<String> = inner.split(',').map(|p| trim_ws(p).to_string()).collect();
+        if parts.is_empty() || parts.len() > 2 {
+            return false;
+        }
+        // /^[+]?\d+$/
+        let count_tok = &parts[0];
+        let digits = count_tok.strip_prefix('+').unwrap_or(count_tok);
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return false;
+        }
+        let count: i64 = match digits.parse() {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        if count < 1 {
+            return false;
+        }
+        if parts.len() == 2 {
+            let pos = parts[1].to_lowercase();
+            if !matches!(
+                pos.as_str(),
+                "jump-start" | "jump-end" | "jump-none" | "jump-both" | "start" | "end"
+            ) {
+                return false;
+            }
+            if pos == "jump-none" && count < 2 {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn split_comma_list(text: &str) -> Option<Vec<String>> {
+    let trimmed = trim_ws(text);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = split_top_level(trimmed, ',')
+        .into_iter()
+        .map(|p| trim_ws(&p).to_string())
+        .collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(parts)
+}
+
+pub fn parse_animation_shorthand(text: &str) -> Option<Vec<AnimationRecord>> {
+    let items = split_comma_list(text)?;
+    let mut records = Vec::with_capacity(items.len());
+    for item in &items {
+        let tokens = split_value_tokens(item);
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut rec = AnimationRecord::defaults();
+        let mut time_count = 0usize;
+        let mut seen_timing = false;
+        let mut seen_direction = false;
+        let mut seen_fill = false;
+        let mut seen_play = false;
+        let mut seen_iteration = false;
+        let mut seen_name = false;
+        for tok in &tokens {
+            let low = tok.to_lowercase();
+            if let Some(secs) = parse_css_time_seconds(tok) {
+                if time_count == 0 {
+                    if secs < 0.0 {
+                        return None;
+                    }
+                    rec.duration = secs;
+                } else if time_count == 1 {
+                    rec.delay = secs;
+                } else {
+                    return None;
+                }
+                time_count += 1;
+                continue;
+            }
+            if is_animation_timing_token(tok) {
+                if seen_timing {
+                    return None;
+                }
+                seen_timing = true;
+                rec.timing_function = tok.clone();
+                continue;
+            }
+            if low == "infinite" {
+                if seen_iteration {
+                    return None;
+                }
+                seen_iteration = true;
+                rec.iteration_count = AnimationIteration::Infinite;
+                continue;
+            }
+            if is_iteration_number_token(tok) {
+                if seen_iteration {
+                    return None;
+                }
+                let n: f64 = match tok.parse() {
+                    Ok(v) => v,
+                    Err(_) => return None,
+                };
+                if !n.is_finite() || !(n > 0.0) {
+                    return None;
+                }
+                seen_iteration = true;
+                rec.iteration_count = AnimationIteration::Finite(n);
+                continue;
+            }
+            if matches!(low.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse") {
+                if seen_direction {
+                    return None;
+                }
+                seen_direction = true;
+                rec.direction = low;
+                continue;
+            }
+            if matches!(low.as_str(), "none" | "forwards" | "backwards" | "both") {
+                if seen_fill {
+                    if seen_name {
+                        return None;
+                    }
+                    seen_name = true;
+                    rec.name = Some(tok.clone());
+                    continue;
+                }
+                seen_fill = true;
+                rec.fill_mode = low;
+                continue;
+            }
+            if matches!(low.as_str(), "running" | "paused") {
+                if seen_play {
+                    return None;
+                }
+                seen_play = true;
+                rec.play_state = low;
+                continue;
+            }
+            if low == "none" {
+                if seen_name {
+                    return None;
+                }
+                seen_name = true;
+                rec.name = None;
+                continue;
+            }
+            if !is_css_ident(tok) {
+                return None;
+            }
+            if seen_name {
+                return None;
+            }
+            seen_name = true;
+            rec.name = Some(tok.clone());
+        }
+        records.push(rec);
+    }
+    Some(records)
+}
+
+pub fn parse_transition_shorthand(text: &str) -> Option<Vec<TransitionRecord>> {
+    let items = split_comma_list(text)?;
+    let mut records = Vec::with_capacity(items.len());
+    for item in &items {
+        let tokens = split_value_tokens(item);
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut rec = TransitionRecord::defaults();
+        let mut time_count = 0usize;
+        let mut seen_timing = false;
+        let mut seen_property = false;
+        for tok in &tokens {
+            let low = tok.to_lowercase();
+            if let Some(secs) = parse_css_time_seconds(tok) {
+                if time_count == 0 {
+                    if secs < 0.0 {
+                        return None;
+                    }
+                    rec.duration = secs;
+                } else if time_count == 1 {
+                    rec.delay = secs;
+                } else {
+                    return None;
+                }
+                time_count += 1;
+                continue;
+            }
+            if is_animation_timing_token(tok) {
+                if seen_timing {
+                    return None;
+                }
+                seen_timing = true;
+                rec.timing_function = tok.clone();
+                continue;
+            }
+            if low == "all" || low == "none" || is_css_ident(tok) || tok.starts_with("--") {
+                if seen_property {
+                    return None;
+                }
+                seen_property = true;
+                rec.property = tok.clone();
+                continue;
+            }
+            return None;
+        }
+        records.push(rec);
+    }
+    Some(records)
+}
+
+fn apply_animation_longhand(prop: &str, value: &str, rec: &mut AnimationRecord) -> Option<()> {
+    let v = trim_ws(value);
+    let low = v.to_lowercase();
+    match prop {
+        "animation-name" => {
+            if low == "none" {
+                rec.name = None;
+            } else if is_css_ident(v) {
+                rec.name = Some(v.to_string());
+            } else {
+                return None;
+            }
+        }
+        "animation-duration" => {
+            let s = parse_css_time_seconds(v)?;
+            if s < 0.0 {
+                return None;
+            }
+            rec.duration = s;
+        }
+        "animation-delay" => {
+            rec.delay = parse_css_time_seconds(v)?;
+        }
+        "animation-timing-function" => {
+            if !is_animation_timing_token(v) {
+                return None;
+            }
+            rec.timing_function = v.to_string();
+        }
+        "animation-iteration-count" => {
+            if low == "infinite" {
+                rec.iteration_count = AnimationIteration::Infinite;
+            } else {
+                if !is_iteration_number_token(v) {
+                    return None;
+                }
+                let n: f64 = v.parse().ok()?;
+                if !n.is_finite() || !(n > 0.0) {
+                    return None;
+                }
+                rec.iteration_count = AnimationIteration::Finite(n);
+            }
+        }
+        "animation-direction" => {
+            if !matches!(low.as_str(), "normal" | "reverse" | "alternate" | "alternate-reverse") {
+                return None;
+            }
+            rec.direction = low;
+        }
+        "animation-fill-mode" => {
+            if !matches!(low.as_str(), "none" | "forwards" | "backwards" | "both") {
+                return None;
+            }
+            rec.fill_mode = low;
+        }
+        "animation-play-state" => {
+            if !matches!(low.as_str(), "running" | "paused") {
+                return None;
+            }
+            rec.play_state = low;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn apply_transition_longhand(prop: &str, value: &str, rec: &mut TransitionRecord) -> Option<()> {
+    let v = trim_ws(value);
+    let low = v.to_lowercase();
+    match prop {
+        "transition-property" => {
+            if low == "all" || low == "none" {
+                rec.property = low;
+            } else if is_css_ident(v) || v.starts_with("--") {
+                rec.property = v.to_string();
+            } else {
+                return None;
+            }
+        }
+        "transition-duration" => {
+            let s = parse_css_time_seconds(v)?;
+            if s < 0.0 {
+                return None;
+            }
+            rec.duration = s;
+        }
+        "transition-delay" => {
+            rec.delay = parse_css_time_seconds(v)?;
+        }
+        "transition-timing-function" => {
+            if !is_animation_timing_token(v) {
+                return None;
+            }
+            rec.timing_function = v.to_string();
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+pub fn parse_animation_longhands(decls: &BTreeMap<String, String>) -> Option<Vec<AnimationRecord>> {
+    let mut lists: Vec<(String, Vec<String>)> = Vec::new();
+    let mut max_len = 1usize;
+    for p in ANIMATION_LONGHAND_PROPS {
+        if let Some(raw) = decls.get(*p) {
+            let parts = split_comma_list(raw)?;
+            if parts.len() > max_len {
+                max_len = parts.len();
+            }
+            lists.push(((*p).to_string(), parts));
+        }
+    }
+    let mut records = Vec::with_capacity(max_len);
+    for i in 0..max_len {
+        let mut rec = AnimationRecord::defaults();
+        for (prop, parts) in &lists {
+            let raw = &parts[i % parts.len()];
+            apply_animation_longhand(prop, raw, &mut rec)?;
+        }
+        records.push(rec);
+    }
+    Some(records)
+}
+
+pub fn parse_transition_longhands(decls: &BTreeMap<String, String>) -> Option<Vec<TransitionRecord>> {
+    let mut lists: Vec<(String, Vec<String>)> = Vec::new();
+    let mut max_len = 1usize;
+    for p in TRANSITION_LONGHAND_PROPS {
+        if let Some(raw) = decls.get(*p) {
+            let parts = split_comma_list(raw)?;
+            if parts.len() > max_len {
+                max_len = parts.len();
+            }
+            lists.push(((*p).to_string(), parts));
+        }
+    }
+    let mut records = Vec::with_capacity(max_len);
+    for i in 0..max_len {
+        let mut rec = TransitionRecord::defaults();
+        for (prop, parts) in &lists {
+            let raw = &parts[i % parts.len()];
+            apply_transition_longhand(prop, raw, &mut rec)?;
+        }
+        records.push(rec);
+    }
+    Some(records)
+}
+
+pub fn is_valid_animation_longhand(prop: &str, value: &str) -> bool {
+    if !ANIMATION_LONGHAND_PROPS.contains(&prop) {
+        return false;
+    }
+    let parts = match split_comma_list(value) {
+        Some(p) => p,
+        None => return false,
+    };
+    for raw in &parts {
+        let mut rec = AnimationRecord::defaults();
+        if apply_animation_longhand(prop, raw, &mut rec).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn is_valid_transition_longhand(prop: &str, value: &str) -> bool {
+    if !TRANSITION_LONGHAND_PROPS.contains(&prop) {
+        return false;
+    }
+    let parts = match split_comma_list(value) {
+        Some(p) => p,
+        None => return false,
+    };
+    for raw in &parts {
+        let mut rec = TransitionRecord::defaults();
+        if apply_transition_longhand(prop, raw, &mut rec).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn format_js_number(n: f64) -> String {
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    format!("{}", n)
+}
+
+fn format_css_seconds(seconds: f64) -> String {
+    format!("{}s", format_js_number(seconds))
+}
+
+pub fn expand_animation_shorthand(value: &str) -> Option<Vec<(String, String)>> {
+    let records = parse_animation_shorthand(value)?;
+    let join = |f: &dyn Fn(&AnimationRecord) -> String| -> String {
+        records.iter().map(f).collect::<Vec<_>>().join(", ")
+    };
+    Some(vec![
+        (
+            "animation-name".to_string(),
+            join(&|r| r.name.clone().unwrap_or_else(|| "none".to_string())),
+        ),
+        (
+            "animation-duration".to_string(),
+            join(&|r| format_css_seconds(r.duration)),
+        ),
+        (
+            "animation-delay".to_string(),
+            join(&|r| format_css_seconds(r.delay)),
+        ),
+        (
+            "animation-timing-function".to_string(),
+            join(&|r| r.timing_function.clone()),
+        ),
+        (
+            "animation-iteration-count".to_string(),
+            join(&|r| match &r.iteration_count {
+                AnimationIteration::Infinite => "infinite".to_string(),
+                AnimationIteration::Finite(n) => format_js_number(*n),
+            }),
+        ),
+        (
+            "animation-direction".to_string(),
+            join(&|r| r.direction.clone()),
+        ),
+        (
+            "animation-fill-mode".to_string(),
+            join(&|r| r.fill_mode.clone()),
+        ),
+        (
+            "animation-play-state".to_string(),
+            join(&|r| r.play_state.clone()),
+        ),
+    ])
+}
+
+pub fn expand_transition_shorthand(value: &str) -> Option<Vec<(String, String)>> {
+    let records = parse_transition_shorthand(value)?;
+    let join = |f: &dyn Fn(&TransitionRecord) -> String| -> String {
+        records.iter().map(f).collect::<Vec<_>>().join(", ")
+    };
+    Some(vec![
+        (
+            "transition-property".to_string(),
+            join(&|r| r.property.clone()),
+        ),
+        (
+            "transition-duration".to_string(),
+            join(&|r| format_css_seconds(r.duration)),
+        ),
+        (
+            "transition-delay".to_string(),
+            join(&|r| format_css_seconds(r.delay)),
+        ),
+        (
+            "transition-timing-function".to_string(),
+            join(&|r| r.timing_function.clone()),
+        ),
+    ])
+}
+
+// ---------------------------------------------------------------------------
 // Shadows
 // ---------------------------------------------------------------------------
 
@@ -2317,29 +4966,35 @@ pub struct GradientStop {
     pub length: Option<Length>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GradientType {
+    Linear,
+    Radial,
+    Conic,
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub struct LinearGradient {
+pub struct Gradient {
+    pub kind: GradientType,
     pub repeating: bool,
     pub angle: Option<f64>,
+    pub descriptor: Option<String>,
     pub stops: Vec<GradientStop>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BgImageLayer {
-    Gradient(LinearGradient),
+    Gradient(Gradient),
     Url(String),
 }
 
 fn is_gradient_function_start(part: &str) -> bool {
     let lower = part.to_lowercase();
-    let prefix_trimmed = if lower.starts_with("-webkit-") || lower.starts_with("-moz-") || lower.starts_with("-ms-") {
-        match lower.find('-') {
-            Some(i) => &lower[i + 1..],
-            None => &lower[..],
-        }
-    } else {
-        &lower[..]
-    };
+    let prefix_trimmed = lower
+        .strip_prefix("-webkit-")
+        .or_else(|| lower.strip_prefix("-moz-"))
+        .or_else(|| lower.strip_prefix("-ms-"))
+        .unwrap_or(&lower);
     let prefix_trimmed = prefix_trimmed.strip_prefix("repeating-").unwrap_or(prefix_trimmed);
     prefix_trimmed.starts_with("linear-gradient(")
         || prefix_trimmed.starts_with("radial-gradient(")
@@ -2382,7 +5037,31 @@ enum GradientStopPosition {
     Length(Length),
 }
 
-fn parse_gradient_function(text: &str, current: Option<Color>) -> Option<GradientValue> {
+fn parse_gradient_color_stop_token(tok: &str, fallback: Color) -> Option<Color> {
+    if tok.to_lowercase() == "currentcolor" {
+        return Some(fallback);
+    }
+    parse_color(tok, Some(fallback))
+}
+
+fn starts_with_word_boundary(low: &str, word: &str) -> bool {
+    if !low.starts_with(word) {
+        return false;
+    }
+    match low[word.len()..].chars().next() {
+        None => true,
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '_'),
+    }
+}
+
+fn normalize_ws_lower(text: &str) -> String {
+    text.split_whitespace()
+        .map(|t| t.to_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn parse_gradient_function(text: &str, current: Option<Color>) -> Option<Gradient> {
     let s = trim_ws(text);
     let lower = s.to_lowercase();
     let open = s.find('(')?;
@@ -2390,23 +5069,24 @@ fn parse_gradient_function(text: &str, current: Option<Color>) -> Option<Gradien
         return None;
     }
     let mut name = lower[..open].to_string();
-    if name.starts_with("-webkit-") || name.starts_with("-moz-") || name.starts_with("-ms-") {
-        name = name[name.find('-').unwrap() + 1..].to_string();
+    let stripped = name
+        .strip_prefix("-webkit-")
+        .or_else(|| name.strip_prefix("-moz-"))
+        .or_else(|| name.strip_prefix("-ms-"))
+        .map(|s| s.to_string());
+    if let Some(rest) = stripped {
+        name = rest;
     }
     let repeating = name.starts_with("repeating-");
     if repeating {
         name = name["repeating-".len()..].to_string();
     }
-    let is_linear = name == "linear-gradient";
-    let is_radial = name == "radial-gradient";
-    let is_conic = name == "conic-gradient";
-    if !is_linear && !is_radial && !is_conic {
-        return None;
-    }
-    if !is_linear {
-        // radial/conic gradients are outside the PoC slice (typed error).
-        return None;
-    }
+    let kind = match name.as_str() {
+        "linear-gradient" => GradientType::Linear,
+        "radial-gradient" => GradientType::Radial,
+        "conic-gradient" => GradientType::Conic,
+        _ => return None,
+    };
     let inner = trim_ws(&s[open + 1..s.len() - 1]);
     if inner.is_empty() {
         return None;
@@ -2414,15 +5094,108 @@ fn parse_gradient_function(text: &str, current: Option<Color>) -> Option<Gradien
     let fallback = current.unwrap_or(Color::BLACK);
     let parts = split_top_level(inner, ',');
     let mut angle: Option<f64> = None;
+    let mut descriptor: Option<String> = None;
     let mut stop_start = 0usize;
-    let first = trim_ws(&parts[0]);
-    if let Some(deg) = parse_angle_degrees(first) {
-        angle = Some(deg);
-        stop_start = 1;
-    } else if let Some(dir) = parse_direction_degrees(first) {
-        angle = Some(dir);
-        stop_start = 1;
+    let first_raw = trim_ws(&parts[0]);
+    match kind {
+        GradientType::Linear => {
+            if let Some(deg) = parse_angle_degrees(first_raw) {
+                angle = Some(deg);
+                stop_start = 1;
+            } else if let Some(dir) = parse_direction_degrees(first_raw) {
+                angle = Some(dir);
+                stop_start = 1;
+            }
+        }
+        GradientType::Radial => {
+            let first_tokens = split_value_tokens(first_raw);
+            let first_low = first_raw.to_lowercase();
+            let first_color = if first_tokens.is_empty() {
+                None
+            } else {
+                parse_gradient_color_stop_token(&first_tokens[0], fallback)
+            };
+            let first_is_color = first_low == "currentcolor"
+                || (first_tokens.len() <= 2
+                    && first_color.is_some()
+                    && !first_low.contains("gradient")
+                    && !first_low.contains("at")
+                    && !first_low.contains("circle")
+                    && !first_low.contains("ellipse")
+                    && !first_low.contains("closest")
+                    && !first_low.contains("farthest"));
+            if !first_is_color {
+                descriptor = Some(first_low);
+                stop_start = 1;
+            }
+        }
+        GradientType::Conic => {
+            let first_tokens = split_value_tokens(first_raw);
+            let first_low = first_raw.to_lowercase();
+            let first_color = if first_tokens.is_empty() {
+                None
+            } else {
+                parse_gradient_color_stop_token(&first_tokens[0], fallback)
+            };
+            let first_is_color = first_low == "currentcolor"
+                || (first_color.is_some()
+                    && !starts_with_word_boundary(&first_low, "from")
+                    && !starts_with_word_boundary(&first_low, "at"));
+            if !first_is_color {
+                let mut consumed_preamble = false;
+                // `/^at\s+([\s\S]+)$/i`
+                let at_prefix = starts_with_word_boundary(&first_low, "at")
+                    && first_low.len() > 2
+                    && first_low.as_bytes()[2].is_ascii_whitespace();
+                if at_prefix {
+                    let rest = trim_ws(&first_raw[2..]);
+                    if rest.is_empty() {
+                        return None;
+                    }
+                    descriptor = Some(format!("at {}", normalize_ws_lower(rest)));
+                    consumed_preamble = true;
+                } else {
+                    // `/^from\s+(\S+)\s*(?:\s+([\s\S]+))?$/i`
+                    let from_prefix = starts_with_word_boundary(&first_low, "from")
+                        && first_low.len() > 4
+                        && first_low.as_bytes()[4].is_ascii_whitespace();
+                    if from_prefix {
+                        let rest = trim_ws(&first_raw[4..]);
+                        if rest.is_empty() {
+                            return None;
+                        }
+                        let tok_end = rest
+                            .find(|c: char| c.is_whitespace())
+                            .unwrap_or(rest.len());
+                        let deg_token = &rest[..tok_end];
+                        let deg = parse_angle_degrees(deg_token)?;
+                        angle = Some(deg);
+                        consumed_preamble = true;
+                        let remainder = trim_ws(&rest[tok_end..]);
+                        if !remainder.is_empty() {
+                            let rem_lower = remainder.to_lowercase();
+                            let rest_at_prefix = starts_with_word_boundary(&rem_lower, "at")
+                                && rem_lower.len() > 2
+                                && rem_lower.as_bytes()[2].is_ascii_whitespace();
+                            if !rest_at_prefix {
+                                return None;
+                            }
+                            let at_rest = trim_ws(&remainder[2..]);
+                            if at_rest.is_empty() {
+                                return None;
+                            }
+                            descriptor = Some(format!("at {}", normalize_ws_lower(at_rest)));
+                        }
+                    }
+                }
+                if !consumed_preamble {
+                    return None;
+                }
+                stop_start = 1;
+            }
+        }
     }
+    let is_conic = kind == GradientType::Conic;
     let mut stops: Vec<GradientStop> = Vec::new();
     for part in parts.iter().skip(stop_start) {
         let tokens = split_value_tokens(trim_ws(part));
@@ -2432,20 +5205,14 @@ fn parse_gradient_function(text: &str, current: Option<Color>) -> Option<Gradien
         let mut color: Option<Color> = None;
         let mut positions: Vec<GradientStopPosition> = Vec::new();
         for tok in &tokens {
-            let low = tok.to_lowercase();
-            let c = if low == "currentcolor" {
-                Some(fallback)
-            } else {
-                parse_color(tok, Some(fallback))
-            };
-            if let Some(col) = c {
+            if let Some(col) = parse_gradient_color_stop_token(tok, fallback) {
                 if color.is_some() {
                     return None;
                 }
                 color = Some(col);
                 continue;
             }
-            let pos = gradient_position_token(tok, false)?;
+            let pos = gradient_position_token(tok, is_conic)?;
             if positions.len() >= 2 {
                 return None;
             }
@@ -2478,19 +5245,16 @@ fn parse_gradient_function(text: &str, current: Option<Color>) -> Option<Gradien
     if stops.len() < 2 {
         return None;
     }
-    Some(GradientValue::Linear(LinearGradient {
+    Some(Gradient {
+        kind,
         repeating,
         angle,
+        descriptor,
         stops,
-    }))
+    })
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum GradientValue {
-    Linear(LinearGradient),
-}
-
-pub fn parse_gradient(text: &str, current: Option<Color>) -> Option<GradientValue> {
+pub fn parse_gradient(text: &str, current: Option<Color>) -> Option<Gradient> {
     parse_gradient_function(text, current)
 }
 
@@ -2535,9 +5299,7 @@ pub fn parse_background_image_layers(text: &str, current: Option<Color>) -> Opti
             continue;
         }
         if is_gradient_function_start(part) {
-            match parse_gradient(part, current)? {
-                GradientValue::Linear(g) => layers.push(BgImageLayer::Gradient(g)),
-            }
+            layers.push(BgImageLayer::Gradient(parse_gradient(part, current)?));
             continue;
         }
         return None;
@@ -2614,29 +5376,6 @@ fn contains_function_ident(text: &str, names: &[&str]) -> bool {
     false
 }
 
-/// True when `text` uses a CSS color function outside the supported subset
-/// (`hsl()/hsla()/hwb()/lab()/lch()/oklab()/oklch()/color()/color-mix()`).
-/// The JS resolver supports these families, so the kernel reports a typed
-/// `NODE_ERR_UNSUPPORTED` row error instead of silently dropping the value.
-pub fn has_unsupported_color_function(text: &str) -> bool {
-    const NAMES: &[&str] = &[
-        "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color", "color-mix",
-    ];
-    contains_function_ident(text, NAMES)
-}
-
-/// True when `text` uses a `radial-gradient()` / `conic-gradient()` family
-/// function (including vendor-prefixed and `repeating-` forms).
-pub fn has_unsupported_gradient_function(text: &str) -> bool {
-    const NAMES: &[&str] = &[
-        "radial-gradient",
-        "repeating-radial-gradient",
-        "conic-gradient",
-        "repeating-conic-gradient",
-    ];
-    contains_function_ident(text, NAMES)
-}
-
 /// True when `text` contains an `env()` function token (case-insensitive,
 /// identifier boundary aware, quoted strings skipped). `env()`/safe-area
 /// resolution is out of the PoC slice while the JS resolver implements it, so
@@ -2645,20 +5384,6 @@ pub fn has_unsupported_gradient_function(text: &str) -> bool {
 pub fn has_env_function(text: &str) -> bool {
     const NAMES: &[&str] = &["env"];
     contains_function_ident(text, NAMES)
-}
-
-/// True when `text` is a 3/4-value CSS `<position>` (`object-position`), e.g.
-/// `left 10px top` or `left 10px top 20px`. The JS resolver rejects >2-token
-/// object-position (falling back to 50% 50%) but still emits a box-extras row
-/// for the declaration; the kernel fails closed with `NODE_ERR_UNSUPPORTED`.
-pub fn is_unsupported_object_position(text: &str) -> bool {
-    let tokens = split_value_tokens(trim_ws(text));
-    if tokens.len() < 3 || tokens.len() > 4 {
-        return false;
-    }
-    tokens
-        .iter()
-        .all(|t| classify_bg_position_token(t, true).is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -4057,7 +6782,26 @@ mod tests {
         let n = parse_color("red", None).unwrap();
         assert_eq!((n.r, n.g, n.b, n.a), (1.0, 0.0, 0.0, 1.0));
         assert_eq!(parse_color("rgb(10 20 30 / 50%)", None).unwrap().a, 0.5);
-        assert!(parse_color("hsl(0, 100%, 50%)", None).is_none());
+        let hsl = parse_color("hsl(120 100% 50%)", None).unwrap();
+        assert_eq!((hsl.r, hsl.g, hsl.b, hsl.a), (0.0, 1.0, 0.0, 1.0));
+        let hsla = parse_color("hsla(0, 100%, 50%, .5)", None).unwrap();
+        assert_eq!((hsla.r, hsla.g, hsla.b, hsla.a), (1.0, 0.0, 0.0, 0.5));
+        let hwb = parse_color("hwb(0 20% 30%)", None).unwrap();
+        assert!((hwb.r - 0.7).abs() < 1e-12 && (hwb.g - 0.2).abs() < 1e-12);
+        let lab = parse_color("lab(50% 40 59.5)", None).unwrap();
+        assert!((lab.r - 0.76601661413742939).abs() < 1e-12);
+        assert!((lab.g - 0.34002947466780614).abs() < 1e-12);
+        let oklab = parse_color("oklab(0.5 0.1 -0.1)", None).unwrap();
+        assert!((oklab.r - 0.50500783016257966).abs() < 1e-12);
+        let oklch = parse_color("oklch(0.6 0.15 120)", None).unwrap();
+        assert!((oklch.r - 0.46083669814375255).abs() < 1e-12);
+        let p3 = parse_color("color(display-p3 1 0 0)", None).unwrap();
+        assert_eq!((p3.r, p3.g, p3.b), (1.0, 0.0, 0.0));
+        let mix = parse_color("color-mix(in srgb, red 50%, blue)", None).unwrap();
+        assert_eq!((mix.r, mix.g, mix.b, mix.a), (0.5, 0.0, 0.5, 1.0));
+        let mix2 = parse_color("color-mix(in oklch, red, blue)", None).unwrap();
+        assert!((mix2.r - 0.72990655210401734).abs() < 1e-12);
+        assert!(parse_color("hsl(bogus)", None).is_none());
     }
 
     #[test]
@@ -4092,15 +6836,19 @@ mod tests {
         assert_eq!((layers[0].offset_x, layers[0].offset_y, layers[0].blur), (2.0, 3.0, 4.0));
         assert!(layers[1].inset);
         let g = parse_gradient("linear-gradient(90deg, #ff0000 0%, #00ff00 100%)", None).unwrap();
-        match g {
-            GradientValue::Linear(lin) => {
-                assert_eq!(lin.angle, Some(90.0));
-                assert_eq!(lin.stops.len(), 2);
-                assert_eq!(lin.stops[0].position, Some(0.0));
-            }
-        }
-        assert!(parse_gradient("radial-gradient(circle, red, blue)", None).is_none());
-        match parse_transform("translate(10px, 20px) scale(1.5)") {
+        assert_eq!(g.kind, GradientType::Linear);
+        assert_eq!(g.angle, Some(90.0));
+        assert_eq!(g.stops.len(), 2);
+        assert_eq!(g.stops[0].position, Some(0.0));
+        let rg = parse_gradient("radial-gradient(circle at 25% 75%, red, blue)", None).unwrap();
+        assert_eq!(rg.kind, GradientType::Radial);
+        assert_eq!(rg.descriptor.as_deref(), Some("circle at 25% 75%"));
+        let cg = parse_gradient("conic-gradient(from 45deg at 25% 75%, red, blue)", None).unwrap();
+        assert_eq!(cg.kind, GradientType::Conic);
+        assert_eq!(cg.angle, Some(45.0));
+        assert_eq!(cg.descriptor.as_deref(), Some("at 25% 75%"));
+        let c = ctx();
+        match parse_transform("translate(10px, 20px) scale(1.5)", &c) {
             TransformOutcome::Ok(t) => {
                 assert_eq!(t.matrix[4], 10.0);
                 assert_eq!(t.matrix[5], 20.0);
@@ -4109,7 +6857,20 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert_eq!(parse_transform("rotate(30deg)"), TransformOutcome::Unsupported);
+        match parse_transform("rotate(30deg)", &c) {
+            TransformOutcome::Ok(t) => {
+                assert!((t.matrix[0] - 0.8660254037844387).abs() < 1e-12);
+                assert!((t.matrix[1] - 0.49999999999999994).abs() < 1e-12);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_transform("skew(10deg, 20deg)", &c) {
+            TransformOutcome::Ok(t) => {
+                assert!((t.matrix[1] - 0.36397023426620234).abs() < 1e-12);
+                assert!((t.matrix[2] - 0.17632698070846498).abs() < 1e-12);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         let origin = parse_transform_origin("25% 75%").unwrap();
         assert_eq!((origin.x.as_str(), origin.y.as_str()), ("25%", "75%"));
         let origin2 = parse_transform_origin("top").unwrap();
@@ -4145,25 +6906,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_function_detectors() {
-        assert!(has_unsupported_color_function("hsl(120 100% 50%)"));
-        assert!(has_unsupported_color_function("HSLA(0, 100%, 50%, .5)"));
-        assert!(has_unsupported_color_function("color-mix(in srgb, red 50%, blue)"));
-        assert!(has_unsupported_color_function("linear-gradient(90deg, hsl(0 100% 50%), blue)"));
-        assert!(has_unsupported_color_function("color(display-p3 1 0 0)"));
-        assert!(!has_unsupported_color_function("#112233"));
-        assert!(!has_unsupported_color_function("rgb(1 2 3 / 50%)"));
-        assert!(!has_unsupported_color_function("rgba(1, 2, 3, 0.5)"));
-        assert!(!has_unsupported_color_function("currentcolor"));
-        assert!(!has_unsupported_color_function("url(\"color(1).png\")"));
-        assert!(has_unsupported_gradient_function("radial-gradient(circle, #ff0000, #0000ff)"));
-        assert!(has_unsupported_gradient_function("-webkit-repeating-conic-gradient(red, blue)"));
-        assert!(!has_unsupported_gradient_function("linear-gradient(90deg, red, blue)"));
-        assert!(is_unsupported_object_position("left 10px top"));
-        assert!(is_unsupported_object_position("left 10px top 20px"));
-        assert!(!is_unsupported_object_position("25% 75%"));
-        assert!(!is_unsupported_object_position("left 10px"));
-        assert!(!is_unsupported_object_position("bogus bogus bogus"));
+    fn function_detectors_and_animation_parsers() {
         assert!(has_env_function("env(safe-area-inset-left)"));
         assert!(has_env_function("calc(10px + ENV(safe-area-inset-left))"));
         assert!(has_env_function("blur(env(unknown-var, 12px))"));
@@ -4172,6 +6915,121 @@ mod tests {
         assert!(!has_env_function("environment"));
         assert!(!has_env_function("myenv(x)"));
         assert!(!has_env_function("10px"));
+        let anim = parse_animation_shorthand("spin 1s linear").unwrap();
+        assert_eq!(anim.len(), 1);
+        assert_eq!(anim[0].name.as_deref(), Some("spin"));
+        assert_eq!(anim[0].duration, 1.0);
+        assert_eq!(anim[0].timing_function, "linear");
+        let trans = parse_transition_shorthand("opacity 0.3s ease, transform 200ms linear").unwrap();
+        assert_eq!(trans.len(), 2);
+        assert_eq!(trans[0].property, "opacity");
+        assert_eq!(trans[0].duration, 0.3);
+        assert_eq!(trans[1].property, "transform");
+        assert_eq!(trans[1].duration, 0.2);
+        assert!(parse_animation_shorthand("spin -1s linear").is_none());
+        assert!(parse_transition_shorthand("opacity 1s 2s 3s").is_none());
+    }
+
+    #[test]
+    fn grad_angles_and_background_shorthand() {
+        // P1-1: `grad` must not be swallowed by the `rad` suffix check.
+        assert_eq!(parse_angle_degrees("100grad"), Some(90.0));
+        assert_eq!(parse_angle_degrees("50grad"), Some(45.0));
+        assert_eq!(parse_angle_degrees("200grad"), Some(180.0));
+        assert!((parse_angle_degrees("1rad").unwrap() - 57.29577951308232).abs() < 1e-12);
+        assert!(parse_angle_degrees("100gra").is_none());
+        let c = ctx();
+        match parse_transform("rotate(100grad)", &c) {
+            TransformOutcome::Ok(t) => {
+                assert!(t.matrix[0].abs() < 1e-12);
+                assert!((t.matrix[1] - 1.0).abs() < 1e-12);
+                assert!((t.matrix[2] + 1.0).abs() < 1e-12);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let g = parse_gradient("linear-gradient(100grad, red, blue)", None).unwrap();
+        assert_eq!(g.angle, Some(90.0));
+        let cg = parse_gradient("conic-gradient(from 100grad, red, blue)", None).unwrap();
+        assert_eq!(cg.angle, Some(90.0));
+        let prefixed = parse_gradient("-webkit-linear-gradient(100grad, red, blue)", None).unwrap();
+        assert_eq!(prefixed.angle, Some(90.0));
+        assert!(is_gradient_function_start("-webkit-linear-gradient(red, blue)"));
+        assert!(is_gradient_function_start("-moz-repeating-radial-gradient(red, blue)"));
+        assert!(!is_gradient_function_start("-webkit-foo-gradient(red, blue)"));
+
+        // P1-2: background shorthand expands like JS `expandBackground`.
+        let plain = expand_shorthand("background", "#ff0000", None).unwrap();
+        assert_eq!(
+            plain,
+            vec![
+                ("background-image".to_string(), "none".to_string()),
+                ("background-position".to_string(), "0% 0%".to_string()),
+                ("background-size".to_string(), "auto".to_string()),
+                ("background-repeat".to_string(), "repeat".to_string()),
+                ("background-attachment".to_string(), "scroll".to_string()),
+                ("background-origin".to_string(), "padding-box".to_string()),
+                ("background-clip".to_string(), "border-box".to_string()),
+                ("background-color".to_string(), "#ff0000".to_string()),
+            ]
+        );
+        let hsl = expand_shorthand("background", "hsl(120 100% 50%)", None).unwrap();
+        assert_eq!(hsl[0].1, "none");
+        assert_eq!(hsl[7].1, "hsl(120 100% 50%)");
+        let grad = expand_shorthand(
+            "background",
+            "radial-gradient(circle, red, blue) no-repeat center / cover padding-box content-box fixed",
+            None,
+        )
+        .unwrap();
+        assert_eq!(grad[0].1, "radial-gradient(circle, red, blue)");
+        assert_eq!(grad[1].1, "center center");
+        assert_eq!(grad[2].1, "cover");
+        assert_eq!(grad[3].1, "no-repeat");
+        assert_eq!(grad[4].1, "fixed");
+        assert_eq!(grad[5].1, "padding-box");
+        assert_eq!(grad[6].1, "content-box");
+        assert_eq!(grad[7].1, "transparent");
+        let multi = expand_shorthand("background", "linear-gradient(red, blue), url(a.png) center / 50% 50% no-repeat, #00ff00", None).unwrap();
+        assert_eq!(multi[0].1, "linear-gradient(red, blue), url(a.png)");
+        assert_eq!(multi[1].1, "0% 0%, center center");
+        assert_eq!(multi[2].1, "auto, 50% 50%");
+        assert_eq!(multi[3].1, "repeat, no-repeat");
+        assert_eq!(multi[4].1, "scroll, scroll");
+        assert_eq!(multi[5].1, "padding-box, padding-box");
+        assert_eq!(multi[6].1, "border-box, border-box");
+        assert_eq!(multi[7].1, "#00ff00");
+        assert!(expand_shorthand("background", "bogus", None).is_none());
+        assert!(expand_shorthand("background", "red, blue", None).is_none());
+        assert!(expand_shorthand("background", "10px / cover", None).is_none());
+        assert!(expand_shorthand("background", "url(a.png) / cover / auto", None).is_none());
+        assert!(expand_shorthand("background", "", None).is_none());
+        assert!(expand_shorthand("background", "none", None).is_some());
+    }
+
+    #[test]
+    fn affine_percent_calc_decomposition() {
+        let c = ctx().with_percent_base(1000.0);
+        // Single-segment affine expressions.
+        assert_eq!(decompose_affine_percent_calc("calc(10% + 2px)", &c), Some((10.0, 2.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(50%)", &c), Some((50.0, 0.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(2em + 10%)", &c), Some((10.0, 32.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(10% * 2)", &c), Some((20.0, 0.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(10% / 2)", &c), Some((5.0, 0.0)));
+        assert_eq!(decompose_affine_percent_calc("min(10% + 5px, 10% + 20px)", &c), Some((10.0, 5.0)));
+        // Same-kind percentage min/max/clamp stay affine (JS same-kind rule).
+        assert_eq!(decompose_affine_percent_calc("calc(min(10%, 100%) + 2px)", &c), Some((10.0, 2.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(max(10%, 50%) + 2px)", &c), Some((50.0, 2.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(clamp(10%, 20%, 30%) + 1px)", &c), Some((20.0, 1.0)));
+        // Piecewise mixed-unit min/max/clamp are not a single affine row.
+        assert_eq!(decompose_affine_percent_calc("clamp(100px, 50%, 300px)", &c), None);
+        assert_eq!(decompose_affine_percent_calc("calc(1px + clamp(10%, 5px, 20%))", &c), None);
+        assert_eq!(decompose_affine_percent_calc("calc(clamp(10%, 5px, 20%) - 1px)", &c), None);
+        assert_eq!(decompose_affine_percent_calc("min(10%, 20px)", &c), None);
+        assert_eq!(decompose_affine_percent_calc("max(20px, 10%)", &c), None);
+        // env() and malformed math fail closed.
+        assert_eq!(decompose_affine_percent_calc("calc(10% + env(x))", &c), None);
+        assert_eq!(decompose_affine_percent_calc("calc(10%+)", &c), None);
+        assert_eq!(decompose_affine_percent_calc("", &c), None);
     }
 
 }

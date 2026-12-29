@@ -3,14 +3,12 @@
 //! `src/air-style/resolver.mjs` `computeElementEntry` + helper functions.
 //!
 //! Out of the PoC slice (typed `NODE_ERR_UNSUPPORTED` row error when a node
-//! needs them): grid tracks/lines, animation/transition, pseudo-elements,
-//! rotate/skew transforms, radial/conic gradients, env() in any non-custom
-//! declaration value (including calc(), unknown-name fallbacks, shorthands,
-//! side-table properties and var()-resolved custom properties),
-//! hsl/hwb/lab/color()/color-mix colors (color-bearing declarations), 3/4-value
-//! object-position and background-position edge offsets. Other invalid values
-//! (unknown units, caption-side keywords outside top/bottom/left/right) follow
-//! JS drop/default handling and stay error 0.
+//! needs them): grid track templates/lines, pseudo-elements, and env() in any
+//! non-custom declaration value (including calc(), unknown-name fallbacks,
+//! shorthands, side-table properties and var()-resolved custom properties).
+//! Other invalid values (unknown units, caption-side keywords outside
+//! top/bottom/left/right, invalid 3/4-value object-position) follow JS
+//! drop/default handling and stay error 0.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -22,15 +20,16 @@ use crate::side_tables::SideTables;
 use crate::tree::Tree;
 use crate::values::{
     self, clamp01, evaluate_calc, expand_shorthand, is_known_shorthand, is_number_token,
-    parse_alignment_keyword, parse_background_image_layers, parse_border_collapse,
-    parse_border_spacing, parse_caption_side,
-    parse_clip_path, parse_color, parse_empty_cells, parse_filter_list, parse_flex_basis,
-    parse_font_style, parse_font_variant_numeric, parse_length, parse_number_or_percent,
-    parse_shadow_list, parse_table_layout, parse_transform, parse_transform_origin,
-    resolve_font_size, resolve_font_weight, resolve_length, resolve_line_height,
-    resolve_px_value, resolve_vars, split_top_level, split_value_tokens, shorthand_longhands,
-    trim_ws, BgImageLayer, ClipShape, Color, FlexBasis, FilterStep, LenUnit, LengthCtx,
-    LinearGradient, ShadowLayer, TransformOrigin, TransformOutcome, TransformResult,
+    parse_alignment_keyword, parse_animation_longhands, parse_background_image_layers,
+    parse_border_collapse, parse_border_spacing, parse_caption_side, parse_clip_path, parse_color,
+    parse_empty_cells, parse_filter_list, parse_flex_basis, parse_font_style,
+    parse_font_variant_numeric, parse_length, parse_number_or_percent, parse_shadow_list,
+    parse_table_layout, parse_transform, parse_transform_origin, parse_transition_longhands,
+    resolve_font_size, resolve_font_weight, resolve_length, resolve_line_height, resolve_px_value,
+    resolve_vars, split_top_level, split_value_tokens, shorthand_longhands, trim_ws,
+    AnimationRecord, BgImageLayer, ClipShape, Color,
+    FilterStep, FlexBasis, Gradient, GradientType, LenUnit, LengthCtx, ShadowLayer,
+    TransformOrigin, TransformOutcome, TransformResult, TransitionRecord,
 };
 
 pub const NODE_ERR_NONE: u32 = 0;
@@ -209,23 +208,6 @@ fn is_grid_related_prop(prop: &str) -> bool {
     prop.starts_with("grid-") || GRID_EXTRA_LONGHANDS.contains(&prop)
 }
 
-/// Properties whose values may carry a color token; used by the fail-closed
-/// scan for color functions outside the kernel's supported subset.
-fn value_can_carry_color(prop: &str) -> bool {
-    prop == "color"
-        || prop.ends_with("-color")
-        || prop.starts_with("border")
-        || prop.starts_with("background")
-        || prop.starts_with("outline")
-        || prop == "box-shadow"
-        || prop == "text-shadow"
-        || prop == "filter"
-        || prop == "backdrop-filter"
-        || prop == "text-stroke"
-        || prop == "column-rule"
-        || prop == "text-decoration"
-}
-
 pub(crate) fn normalize_property_name(prop: &str) -> String {
     let mut p = trim_ws(prop).to_string();
     if p.is_empty() {
@@ -318,12 +300,13 @@ pub(crate) struct ComputedEntry {
     pub flex_class: FlexClass,
     pub transform: Option<TransformResult>,
     pub background_layers: Option<Vec<BgImageLayer>>,
-    pub single_gradient: Option<LinearGradient>,
+    pub single_gradient: Option<Gradient>,
     pub single_url: Option<String>,
     pub font_family: Option<String>,
     pub margin_auto: [bool; 4],
     pub table_style: Option<TableStyle>,
     pub grid_style: Option<GridStyle>,
+    pub animation_style: Option<AnimationStyle>,
     pub record: LegacyRecord,
     pub error: Option<NodeError>,
 }
@@ -359,10 +342,17 @@ impl Default for ComputedEntry {
             margin_auto: [false; 4],
             table_style: None,
             grid_style: None,
+            animation_style: None,
             record: LegacyRecord::new(),
             error: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AnimationStyle {
+    pub animations: Vec<AnimationRecord>,
+    pub transitions: Vec<TransitionRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -843,6 +833,12 @@ fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
         "text-stroke-color" => {
             low == "currentcolor" || parse_color(t, Some(opts.current_color)).is_some()
         }
+        prop if values::ANIMATION_LONGHAND_PROPS.contains(&prop) => {
+            values::is_valid_animation_longhand(prop, t)
+        }
+        prop if values::TRANSITION_LONGHAND_PROPS.contains(&prop) => {
+            values::is_valid_transition_longhand(prop, t)
+        }
         "flex-basis" => {
             let parsed = match parse_flex_basis(t) {
                 Some(p) => p,
@@ -916,6 +912,8 @@ fn is_valid_side_shorthand(prop: &str, value: &str, opts: &FilterOpts) -> bool {
                 false
             }
         }
+        "animation" => values::parse_animation_shorthand(value).is_some(),
+        "transition" => values::parse_transition_shorthand(value).is_some(),
         "gap" | "grid-gap" => {
             if let Some(expanded) = expand_shorthand(prop, value, None) {
                 let r = expanded
@@ -1537,21 +1535,12 @@ fn resolve_node(
         if value.is_empty() {
             continue;
         }
-        let prop = d.prop.as_str();
         if values::has_env_function(&value) {
             // env()/safe-area resolution is out of the PoC slice while the JS
             // resolver implements it (known safe-area names, unknown-name
             // fallbacks, calc(), filter/shadow/transform/clip-path values).
             // Fail closed for every non-custom property instead of silently
             // dropping the declaration.
-            unsupported_value = true;
-        } else if value_can_carry_color(prop) && values::has_unsupported_color_function(&value) {
-            unsupported_value = true;
-        } else if prop.starts_with("background")
-            && values::has_unsupported_gradient_function(&value)
-        {
-            unsupported_value = true;
-        } else if prop == "object-position" && values::is_unsupported_object_position(&value) {
             unsupported_value = true;
         }
     }
@@ -1900,12 +1889,10 @@ fn resolve_node(
     // transform
     if let Some(raw) = effective.get("transform") {
         if trim_ws(raw).to_lowercase() != "none" {
-            match parse_transform(raw) {
+            let tctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+            match parse_transform(raw, &tctx) {
                 TransformOutcome::Ok(t) => entry.transform = Some(t),
                 TransformOutcome::Invalid => {}
-                TransformOutcome::Unsupported => {
-                    entry.error = Some(NodeError::unsupported());
-                }
             }
         }
     }
@@ -1917,7 +1904,7 @@ fn resolve_node(
                 match &layers[0] {
                     BgImageLayer::Gradient(g) => {
                         let has_length_stop = g.stops.iter().any(|s| s.length.is_some());
-                        if !has_length_stop {
+                        if !has_length_stop && g.kind != GradientType::Conic {
                             entry.single_gradient = Some(g.clone());
                         }
                     }
@@ -2311,10 +2298,51 @@ fn resolve_node(
         }
     }
 
-    // animation / transition declarations are out of slice
-    for p in &all_decl_props {
-        if p == "animation" || p == "transition" || ANIMATION_LONGHANDS.contains(&p.as_str()) || TRANSITION_LONGHANDS.contains(&p.as_str()) {
-            entry.error = Some(NodeError::unsupported());
+    // animation / transition records (mirror buildAnimationStyle)
+    {
+        let has_longhand_decl = |p: &str| -> bool {
+            longhands.contains_key(p)
+                || reset_longhands.contains(p)
+                || declared_side_props.contains(p)
+                || all_decl_props.contains(p)
+        };
+        let mut animation_records: Option<Vec<AnimationRecord>> = None;
+        {
+            let mut relevant = false;
+            let mut decls_map: BTreeMap<String, String> = BTreeMap::new();
+            for p in values::ANIMATION_LONGHAND_PROPS {
+                if has_longhand_decl(p) || effective.contains_key(*p) {
+                    relevant = true;
+                }
+                if let Some(v) = effective.get(*p) {
+                    decls_map.insert((*p).to_string(), v.clone());
+                }
+            }
+            if relevant && !decls_map.is_empty() {
+                animation_records = parse_animation_longhands(&decls_map);
+            }
+        }
+        let mut transition_records: Option<Vec<TransitionRecord>> = None;
+        {
+            let mut relevant = false;
+            let mut decls_map: BTreeMap<String, String> = BTreeMap::new();
+            for p in values::TRANSITION_LONGHAND_PROPS {
+                if has_longhand_decl(p) || effective.contains_key(*p) {
+                    relevant = true;
+                }
+                if let Some(v) = effective.get(*p) {
+                    decls_map.insert((*p).to_string(), v.clone());
+                }
+            }
+            if relevant && !decls_map.is_empty() {
+                transition_records = parse_transition_longhands(&decls_map);
+            }
+        }
+        if animation_records.is_some() || transition_records.is_some() {
+            entry.animation_style = Some(AnimationStyle {
+                animations: animation_records.unwrap_or_default(),
+                transitions: transition_records.unwrap_or_default(),
+            });
         }
     }
 
@@ -2611,6 +2639,8 @@ mod tests {
             class_rule("a", &[("color", "#00ff00")], 0.0),
             class_rule("rot", &[("transform", "rotate(10deg)")], 1.0),
             class_rule("anim", &[("animation", "x 1s linear")], 2.0),
+            class_rule("gridt", &[("display", "grid"), ("grid-template-columns", "1fr 1fr")], 3.0),
+            class_rule("calcenv", &[("width", "env(safe-area-inset-top)")], 4.0),
         ]);
         let tree_bytes = encode_tree_for_test(
             1000.0,
@@ -2621,16 +2651,20 @@ mod tests {
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "a", vec![], vec![]),
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "rot", vec![], vec![]),
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "anim", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "gridt", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "calcenv", vec![], vec![]),
             ],
         );
         let tree = decode_tree(&tree_bytes).unwrap();
         let out = resolve_all(&rules, &tree);
         assert_eq!(out.errors[1], NODE_ERR_NONE);
-        assert_eq!(out.errors[2], NODE_ERR_UNSUPPORTED);
-        assert_eq!(out.errors[3], NODE_ERR_UNSUPPORTED);
-        assert!(out.records[2].iter().all(|&w| w == 0));
-        assert!(out.records[3].iter().all(|&w| w == 0));
-        assert_eq!(out.resolved_nodes, 1);
+        assert_eq!(out.errors[2], NODE_ERR_NONE, "rotate transform resolves");
+        assert_eq!(out.errors[3], NODE_ERR_NONE, "animation resolves");
+        assert_eq!(out.errors[4], NODE_ERR_UNSUPPORTED, "grid template stays fail-closed");
+        assert_eq!(out.errors[5], NODE_ERR_UNSUPPORTED, "env stays fail-closed");
+        assert!(out.records[4].iter().all(|&w| w == 0));
+        assert!(out.records[5].iter().all(|&w| w == 0));
+        assert_eq!(out.resolved_nodes, 3);
     }
 
     #[test]
@@ -2644,7 +2678,7 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_value_families_report_typed_row_error() {
+    fn supported_value_families_resolve_without_row_error() {
         let rules = table(&[
             class_rule("hsl", &[("color", "hsl(120 100% 50%)")], 0.0),
             class_rule("mix", &[("color", "color-mix(in srgb, red 50%, blue)")], 1.0),
@@ -2678,12 +2712,18 @@ mod tests {
         let tree = decode_tree(&tree_bytes).unwrap();
         let out = resolve_all(&rules, &tree);
         assert_eq!(out.errors[0], NODE_ERR_NONE);
-        for idx in 1..=9 {
-            assert_eq!(out.errors[idx], NODE_ERR_UNSUPPORTED, "node {idx} must fail closed");
-            assert!(out.records[idx].iter().all(|&w| w == 0), "node {idx} record must be zeroed");
+        for idx in 1..=10 {
+            assert_eq!(out.errors[idx], NODE_ERR_NONE, "node {idx} resolves");
         }
-        assert_eq!(out.errors[10], NODE_ERR_NONE);
-        assert_eq!(out.resolved_nodes, 1);
+        assert_eq!(out.resolved_nodes, 10);
+        // hsl(120 100% 50%) = pure green.
+        assert_eq!(out.records[1][W_COLOR_R], 0);
+        assert_eq!(out.records[1][W_COLOR_G], 0x3f800000);
+        assert_eq!(out.records[1][W_COLOR_B], 0);
+        // color-mix(in srgb, red 50%, blue) = rgb(0.5, 0, 0.5).
+        let half = (0.5f32).to_bits();
+        assert_eq!(out.records[2][W_COLOR_R], half);
+        assert_eq!(out.records[2][W_COLOR_B], half);
     }
 
     #[test]

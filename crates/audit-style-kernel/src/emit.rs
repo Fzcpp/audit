@@ -8,14 +8,15 @@
 //! `tableStylesRowFromStyle`) for the documented PoC subset.
 
 use crate::cascade::{
-    ComputedEntry, FlexRecord, NodeError, NODE_ERR_NON_REPRESENTABLE, NODE_ERR_UNSUPPORTED,
+    AnimationStyle, ComputedEntry, FlexRecord, NodeError, NODE_ERR_NON_REPRESENTABLE,
 };
 use crate::contract::*;
 use crate::side_tables::*;
 use crate::values::{
-    self, clamp01, evaluate_calc, parse_background_position, parse_background_size, parse_length,
-    parse_object_position, split_top_level, split_value_tokens, trim_ws, BgImageLayer, ClipShape,
-    ClipValue, FilterStep, LenUnit, LinearGradient, TransformOrigin,
+    self, clamp01, evaluate_calc, is_number_token, parse_background_position,
+    parse_background_size, parse_length, parse_object_position, split_top_level,
+    split_value_tokens, trim_ws, AnimationIteration, BgImageLayer, ClipShape, ClipValue,
+    FilterStep, Gradient, GradientType, LenUnit, TransformOrigin,
 };
 
 fn err_non_rep() -> NodeError {
@@ -67,46 +68,27 @@ fn length_from_unit_enum(value: f64, unit: &LenUnit) -> Result<SideLength, NodeE
     Ok(SideLength::new(value, length_unit_code(unit)?))
 }
 
-fn calc_length_or_linear(expression: &str, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<SideLength, NodeError> {
+fn calc_length_or_linear(
+    expression: &str,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<SideLength, NodeError> {
     let ctx = len_ctx(entry, viewport_w, viewport_h);
     if expression.contains('%') {
-        // decomposeAffinePercentCalc subset: affine in the percent base
-        // (plain calc; min/max/clamp same-slope branches unsupported here).
-        let lower = expression.to_lowercase();
-        if lower.contains("env(") {
-            return Err(err_non_rep());
-        }
-        let eval_at = |base: f64| -> Option<f64> {
-            let c = values::LengthCtx {
-                parent_font_size: ctx.parent_font_size,
-                root_font_size: ctx.root_font_size,
-                viewport_w: ctx.viewport_w,
-                viewport_h: ctx.viewport_h,
-                percent_base: Some(base),
-            };
-            let res = evaluate_calc(expression, &c)?;
-            if res.is_length && res.value.is_finite() {
-                Some(res.value)
-            } else {
-                None
-            }
-        };
-        let v0 = eval_at(0.0).ok_or_else(err_non_rep)?;
-        let v100 = eval_at(100.0).ok_or_else(err_non_rep)?;
-        let v200 = eval_at(200.0).ok_or_else(err_non_rep)?;
-        let pct = v100 - v0;
-        if (v200 - (v0 + 2.0 * pct)).abs() > 1e-6 {
-            return Err(err_non_rep());
-        }
-        if pct != 0.0 && v0 != 0.0 {
-            // linear ({value: pct, unit: 8, pxTerm}) carries an extra pxTerm key
-            // that this slice's fixed SideLength row does not encode.
-            return Err(err_non_rep());
+        // Mirrors JS `calcLengthOrLinear`: percentage expressions must
+        // decompose into one affine length (`pct% of base + px`). Piecewise
+        // min()/max()/clamp() with mixed %/px branches and env() fail closed
+        // with the typed error 1 (JS emitter throws RangeError).
+        let (pct, px) = values::decompose_affine_percent_calc(expression, &ctx)
+            .ok_or_else(err_non_rep)?;
+        if pct != 0.0 && px != 0.0 {
+            return Ok(SideLength::with_px_term(pct, SIDE_U2_LINEAR, Some(px)));
         }
         if pct != 0.0 {
             return Ok(SideLength::new(pct, SIDE_U2_PERCENT));
         }
-        return Ok(SideLength::new(v0, SIDE_U2_PX));
+        return Ok(SideLength::new(px, SIDE_U2_PX));
     }
     let res = evaluate_calc(expression, &ctx).ok_or_else(err_non_rep)?;
     if !res.is_length || !res.value.is_finite() {
@@ -347,11 +329,189 @@ fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<
 // Side row builders
 // ---------------------------------------------------------------------------
 
-fn gradient_row(entry: &ComputedEntry, g: &LinearGradient, viewport_w: f64, viewport_h: f64) -> Result<GradientRow, NodeError> {
-    let kind = if g.repeating {
-        GRADIENT_KIND_REPEATING_LINEAR
+struct GradientDescriptorRow {
+    center_x: SideLength,
+    center_y: SideLength,
+    shape: u32,
+    size_kind: u32,
+    size_x: SideLength,
+    size_y: SideLength,
+}
+
+fn percent_length(value: f64) -> SideLength {
+    SideLength::new(value, SIDE_U2_PERCENT)
+}
+
+fn gradient_center_axis_length(
+    token: &str,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<SideLength, NodeError> {
+    let low = trim_ws(token).to_lowercase();
+    if low == "left" || low == "top" {
+        return Ok(percent_length(0.0));
+    }
+    if low == "right" || low == "bottom" {
+        return Ok(percent_length(100.0));
+    }
+    if low == "center" {
+        return Ok(percent_length(50.0));
+    }
+    let parsed = parse_length(token).ok_or_else(err_non_rep)?;
+    if parsed.unit == LenUnit::Calc {
+        return calc_length_or_linear(&parsed.expression, entry, viewport_w, viewport_h);
+    }
+    length_from_unit_enum(parsed.value, &parsed.unit)
+}
+
+fn gradient_center_from_tokens(
+    tokens: &[String],
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<(SideLength, SideLength), NodeError> {
+    if tokens.is_empty() {
+        return Ok((percent_length(50.0), percent_length(50.0)));
+    }
+    if tokens.len() > 2 {
+        return Err(err_non_rep());
+    }
+    let canonical = parse_object_position(&tokens.join(" ")).ok_or_else(err_non_rep)?;
+    let parts = split_value_tokens(&canonical);
+    if parts.len() != 2 {
+        return Err(err_non_rep());
+    }
+    Ok((
+        gradient_center_axis_length(&parts[0], entry, viewport_w, viewport_h)?,
+        gradient_center_axis_length(&parts[1], entry, viewport_w, viewport_h)?,
+    ))
+}
+
+fn parse_gradient_descriptor(
+    descriptor: Option<&str>,
+    kind: GradientType,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<GradientDescriptorRow, NodeError> {
+    let mut result = GradientDescriptorRow {
+        center_x: percent_length(50.0),
+        center_y: percent_length(50.0),
+        shape: GRADIENT_SHAPE_UNSET,
+        size_kind: GRADIENT_SIZE_UNSET,
+        size_x: SideLength::unset(),
+        size_y: SideLength::unset(),
+    };
+    let descriptor = match descriptor {
+        None => {
+            if kind == GradientType::Radial {
+                result.shape = GRADIENT_SHAPE_ELLIPSE;
+                result.size_kind = GRADIENT_SIZE_FARTHEST_CORNER;
+            }
+            return Ok(result);
+        }
+        Some(d) => trim_ws(d),
+    };
+    if descriptor.is_empty() {
+        return Err(err_non_rep());
+    }
+    let tokens = split_value_tokens(&descriptor.to_lowercase());
+    let mut before: Vec<String> = tokens.clone();
+    let mut after: Vec<String> = Vec::new();
+    if let Some(at_idx) = tokens.iter().position(|t| t == "at") {
+        before = tokens[..at_idx].to_vec();
+        after = tokens[at_idx + 1..].to_vec();
+    } else if kind == GradientType::Conic {
+        return Err(err_non_rep());
+    }
+    let (center_x, center_y) = gradient_center_from_tokens(&after, entry, viewport_w, viewport_h)?;
+    result.center_x = center_x;
+    result.center_y = center_y;
+    if kind == GradientType::Conic {
+        if !before.is_empty() {
+            return Err(err_non_rep());
+        }
+        return Ok(result);
+    }
+    let mut shape: Option<u32> = None;
+    let mut size_kind = GRADIENT_SIZE_UNSET;
+    let mut explicit: Vec<SideLength> = Vec::new();
+    let mut explicit_is_percent: Vec<bool> = Vec::new();
+    for token in &before {
+        let low = token.to_lowercase();
+        match low.as_str() {
+            "circle" => {
+                shape = Some(GRADIENT_SHAPE_CIRCLE);
+                continue;
+            }
+            "ellipse" => {
+                shape = Some(GRADIENT_SHAPE_ELLIPSE);
+                continue;
+            }
+            "closest-side" => {
+                size_kind = GRADIENT_SIZE_CLOSEST_SIDE;
+                continue;
+            }
+            "farthest-side" => {
+                size_kind = GRADIENT_SIZE_FARTHEST_SIDE;
+                continue;
+            }
+            "closest-corner" => {
+                size_kind = GRADIENT_SIZE_CLOSEST_CORNER;
+                continue;
+            }
+            "farthest-corner" => {
+                size_kind = GRADIENT_SIZE_FARTHEST_CORNER;
+                continue;
+            }
+            _ => {}
+        }
+        let parsed = parse_length(token).ok_or_else(err_non_rep)?;
+        if parsed.unit == LenUnit::Calc {
+            explicit.push(calc_length_or_linear(&parsed.expression, entry, viewport_w, viewport_h)?);
+            explicit_is_percent.push(false);
+        } else {
+            let is_percent = parsed.unit == LenUnit::Percent;
+            explicit.push(length_from_unit_enum(parsed.value, &parsed.unit)?);
+            explicit_is_percent.push(is_percent);
+        }
+    }
+    if explicit.len() > 2 {
+        return Err(err_non_rep());
+    }
+    result.shape = match shape {
+        Some(s) => s,
+        None => {
+            if explicit.len() == 1 && !explicit_is_percent[0] {
+                GRADIENT_SHAPE_CIRCLE
+            } else {
+                GRADIENT_SHAPE_ELLIPSE
+            }
+        }
+    };
+    if !explicit.is_empty() {
+        result.size_kind = GRADIENT_SIZE_EXPLICIT;
+        result.size_x = explicit[0].clone();
+        if explicit.len() == 2 {
+            result.size_y = explicit[1].clone();
+        }
+    } else if size_kind == GRADIENT_SIZE_UNSET {
+        result.size_kind = GRADIENT_SIZE_FARTHEST_CORNER;
     } else {
-        GRADIENT_KIND_LINEAR
+        result.size_kind = size_kind;
+    }
+    Ok(result)
+}
+
+fn gradient_row(entry: &ComputedEntry, g: &Gradient, viewport_w: f64, viewport_h: f64) -> Result<GradientRow, NodeError> {
+    let kind = match (g.kind, g.repeating) {
+        (GradientType::Linear, false) => GRADIENT_KIND_LINEAR,
+        (GradientType::Linear, true) => GRADIENT_KIND_REPEATING_LINEAR,
+        (GradientType::Radial, false) => GRADIENT_KIND_RADIAL,
+        (GradientType::Radial, true) => GRADIENT_KIND_REPEATING_RADIAL,
+        (GradientType::Conic, false) => GRADIENT_KIND_CONIC,
+        (GradientType::Conic, true) => GRADIENT_KIND_REPEATING_CONIC,
     };
     let (angle_value, angle_unit) = match g.angle {
         Some(a) => {
@@ -362,6 +522,25 @@ fn gradient_row(entry: &ComputedEntry, g: &LinearGradient, viewport_w: f64, view
         }
         None => (0.0, 0u32),
     };
+    let mut center_x = SideLength::unset();
+    let mut center_y = SideLength::unset();
+    let mut shape = GRADIENT_SHAPE_UNSET;
+    let mut size_kind = GRADIENT_SIZE_UNSET;
+    let mut size_x = SideLength::unset();
+    let mut size_y = SideLength::unset();
+    if g.kind == GradientType::Linear {
+        if g.descriptor.is_some() {
+            return Err(err_non_rep());
+        }
+    } else {
+        let parsed = parse_gradient_descriptor(g.descriptor.as_deref(), g.kind, entry, viewport_w, viewport_h)?;
+        center_x = parsed.center_x;
+        center_y = parsed.center_y;
+        shape = parsed.shape;
+        size_kind = parsed.size_kind;
+        size_x = parsed.size_x;
+        size_y = parsed.size_y;
+    }
     let mut stops = Vec::with_capacity(g.stops.len());
     for stop in &g.stops {
         let offset = if let Some(pos) = stop.position {
@@ -387,14 +566,14 @@ fn gradient_row(entry: &ComputedEntry, g: &LinearGradient, viewport_w: f64, view
         kind,
         angle_value,
         angle_unit,
-        center_x: SideLength::unset(),
-        center_y: SideLength::unset(),
+        center_x,
+        center_y,
         end_x: SideLength::unset(),
         end_y: SideLength::unset(),
-        shape: 0,
-        size_kind: 0,
-        size_x: SideLength::unset(),
-        size_y: SideLength::unset(),
+        shape,
+        size_kind,
+        size_x,
+        size_y,
         stops,
     })
 }
@@ -549,7 +728,7 @@ fn radius_from_item(item: &ClipValue, entry: &ComputedEntry, viewport_w: f64, vi
                 keyword: 0,
                 unit: len.unit,
                 value: len.value,
-                px_term: None,
+                px_term: len.px_term,
             })
         }
         ClipValue::Offset { .. } => Err(err_non_rep()),
@@ -586,7 +765,7 @@ fn axis_from_clip_position(item: &ClipValue, entry: &ComputedEntry, viewport_w: 
                 keyword: 0,
                 unit: len.unit,
                 value: len.value,
-                px_term: None,
+                px_term: len.px_term,
             })
         }
         ClipValue::Offset { keyword, offset } => {
@@ -597,7 +776,7 @@ fn axis_from_clip_position(item: &ClipValue, entry: &ComputedEntry, viewport_w: 
                 keyword: code,
                 unit: len.unit,
                 value: len.value,
-                px_term: None,
+                px_term: len.px_term,
             })
         }
     }
@@ -807,13 +986,115 @@ fn bg_position_keyword_code(k: &str) -> Option<u32> {
     position_keyword_code(k)
 }
 
+fn axis_from_length(len: SideLength) -> AxisPos {
+    AxisPos {
+        kind: AXIS_KIND_LENGTH,
+        keyword: 0,
+        unit: len.unit,
+        value: len.value,
+        px_term: len.px_term,
+    }
+}
+
 fn background_position_axis(token: &str, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<AxisPos, NodeError> {
     let low = trim_ws(token).to_lowercase();
     if let Some(code) = bg_position_keyword_code(&low) {
         return Ok(AxisPos::keyword(code));
     }
     let len = length_from_css_token(token, entry, viewport_w, viewport_h)?;
-    Ok(AxisPos::from_length(len))
+    Ok(axis_from_length(len))
+}
+
+fn position_offset_axis(
+    edge_token: &str,
+    offset_token: &str,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<AxisPos, NodeError> {
+    let code = position_keyword_code(&trim_ws(edge_token).to_lowercase()).ok_or_else(err_non_rep)?;
+    let len = length_from_css_token(offset_token, entry, viewport_w, viewport_h)?;
+    Ok(AxisPos {
+        kind: AXIS_KIND_EDGE_OFFSET,
+        keyword: code,
+        unit: len.unit,
+        value: len.value,
+        px_term: len.px_term,
+    })
+}
+
+fn position_layer_from_tokens(
+    tokens: &[String],
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<(AxisPos, AxisPos), NodeError> {
+    let mut toks: Vec<String> = tokens.iter().map(|t| trim_ws(t).to_string()).collect();
+    if toks.len() == 1 {
+        if let Some(canonical) = parse_object_position(&toks[0]) {
+            toks = split_value_tokens(&canonical);
+        }
+    }
+    let low: Vec<String> = toks.iter().map(|t| t.to_lowercase()).collect();
+    if toks.len() <= 2 {
+        let x_token = toks[0].clone();
+        let y_token = if toks.len() == 2 {
+            toks[1].clone()
+        } else {
+            "center".to_string()
+        };
+        let x = background_position_axis(&x_token, entry, viewport_w, viewport_h)?;
+        let y = background_position_axis(&y_token, entry, viewport_w, viewport_h)?;
+        return Ok((x, y));
+    }
+    if toks.len() == 3 || toks.len() == 4 {
+        let is_h = |t: &str| t == "left" || t == "right";
+        let is_v = |t: &str| t == "top" || t == "bottom";
+        let is_kw = |t: &str| matches!(t, "left" | "right" | "top" | "bottom" | "center");
+        let has_offset_next = |i: usize| -> bool {
+            i + 1 < low.len() && !is_h(&low[i + 1]) && !is_v(&low[i + 1])
+        };
+        let mut i = 0usize;
+        let mut x: Option<AxisPos> = None;
+        let mut y: Option<AxisPos> = None;
+        while i < toks.len() {
+            let t = low[i].as_str();
+            let h = is_h(t);
+            let v = is_v(t);
+            if h || v {
+                let has_offset = i + 1 < toks.len() && !is_kw(&low[i + 1]);
+                let axis = if has_offset {
+                    position_offset_axis(&toks[i], &toks[i + 1], entry, viewport_w, viewport_h)?
+                } else {
+                    background_position_axis(&toks[i], entry, viewport_w, viewport_h)?
+                };
+                if h {
+                    if x.is_some() {
+                        return Err(err_non_rep());
+                    }
+                    x = Some(axis);
+                } else {
+                    if y.is_some() {
+                        return Err(err_non_rep());
+                    }
+                    y = Some(axis);
+                }
+                i += if has_offset { 2 } else { 1 };
+                continue;
+            }
+            if x.is_none() && !has_offset_next(i) {
+                x = Some(background_position_axis(&toks[i], entry, viewport_w, viewport_h)?);
+                i += 1;
+                continue;
+            }
+            return Err(err_non_rep());
+        }
+        let center = background_position_axis("center", entry, viewport_w, viewport_h)?;
+        let position_x = x.unwrap_or_else(|| center.clone());
+        let position_y = y.unwrap_or(center);
+        return Ok((position_x, position_y));
+    }
+    Err(err_non_rep())
 }
 
 fn background_size_layer(
@@ -857,28 +1138,11 @@ fn background_position_layer(
     viewport_w: f64,
     viewport_h: f64,
 ) -> Result<(AxisPos, AxisPos), NodeError> {
-    let mut tokens = split_value_tokens(text);
+    let tokens = split_value_tokens(text);
     if tokens.is_empty() {
         return Err(err_non_rep());
     }
-    if tokens.len() == 1 {
-        if let Some(canonical) = parse_object_position(&tokens[0]) {
-            tokens = split_value_tokens(&canonical);
-        }
-    }
-    if tokens.len() <= 2 {
-        let x_token = tokens[0].clone();
-        let y_token = if tokens.len() == 2 {
-            tokens[1].clone()
-        } else {
-            "center".to_string()
-        };
-        let x = background_position_axis(&x_token, entry, viewport_w, viewport_h)?;
-        let y = background_position_axis(&y_token, entry, viewport_w, viewport_h)?;
-        return Ok((x, y));
-    }
-    // 3/4-value edge+offset positions are outside the PoC slice.
-    Err(NodeError(NODE_ERR_UNSUPPORTED))
+    position_layer_from_tokens(&tokens, entry, viewport_w, viewport_h)
 }
 
 fn background_repeat_layer(text: &str) -> Result<(u32, u32), NodeError> {
@@ -1023,7 +1287,7 @@ fn object_position_axes(
         let y = background_position_axis(&parts[1], entry, viewport_w, viewport_h)?;
         return Ok((x, y));
     }
-    Err(NodeError(NODE_ERR_UNSUPPORTED))
+    position_layer_from_tokens(&tokens, entry, viewport_w, viewport_h)
 }
 
 fn font_variant_mask(keywords: &[String]) -> Result<u32, NodeError> {
@@ -1212,6 +1476,235 @@ fn table_styles_row(
     }))
 }
 
+struct EasingFields {
+    kind: u32,
+    keyword: u32,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    steps_count: u32,
+    steps_position: u32,
+}
+
+fn parse_js_number_strict(token: &str) -> Option<f64> {
+    let t = token.trim();
+    if t.is_empty() {
+        return Some(0.0);
+    }
+    // JS Number(): accept decimal/scientific forms (optional sign, digits, dot)
+    let lower = t.to_lowercase();
+    if !is_number_token(&lower) {
+        return None;
+    }
+    let n: f64 = lower.parse().ok()?;
+    if n.is_finite() {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn easing_row(timing_function: &str) -> Result<EasingFields, NodeError> {
+    let token = trim_ws(timing_function);
+    if token.is_empty() {
+        return Err(err_non_rep());
+    }
+    let low = token.to_lowercase();
+    let mut out = EasingFields {
+        kind: EASING_KIND_UNSET,
+        keyword: 0,
+        x1: 0.0,
+        y1: 0.0,
+        x2: 0.0,
+        y2: 0.0,
+        steps_count: 0,
+        steps_position: 0,
+    };
+    let kw = match low.as_str() {
+        "linear" => Some(EASING_KEYWORD_LINEAR),
+        "ease" => Some(EASING_KEYWORD_EASE),
+        "ease-in" => Some(EASING_KEYWORD_EASE_IN),
+        "ease-out" => Some(EASING_KEYWORD_EASE_OUT),
+        "ease-in-out" => Some(EASING_KEYWORD_EASE_IN_OUT),
+        "step-start" => Some(EASING_KEYWORD_STEP_START),
+        "step-end" => Some(EASING_KEYWORD_STEP_END),
+        _ => None,
+    };
+    if let Some(code) = kw {
+        out.kind = EASING_KIND_KEYWORD;
+        out.keyword = code;
+        return Ok(out);
+    }
+    if low.starts_with("cubic-bezier(") && low.ends_with(')') {
+        let open = token.find('(').unwrap_or(0);
+        let inner = &token[open + 1..token.len() - 1];
+        let parts: Vec<String> = inner.split(',').map(|p| trim_ws(p).to_string()).collect();
+        if parts.len() != 4 {
+            return Err(err_non_rep());
+        }
+        let mut nums = [0.0f64; 4];
+        for (i, p) in parts.iter().enumerate() {
+            let n = parse_js_number_strict(p).ok_or_else(err_non_rep)?;
+            if !n.is_finite() {
+                return Err(err_non_rep());
+            }
+            nums[i] = n;
+        }
+        if nums[0] < 0.0 || nums[0] > 1.0 || nums[2] < 0.0 || nums[2] > 1.0 {
+            return Err(err_non_rep());
+        }
+        out.kind = EASING_KIND_CUBIC_BEZIER;
+        out.x1 = nums[0];
+        out.y1 = nums[1];
+        out.x2 = nums[2];
+        out.y2 = nums[3];
+        return Ok(out);
+    }
+    if low.starts_with("steps(") && low.ends_with(')') {
+        let open = token.find('(').unwrap_or(0);
+        let inner = &token[open + 1..token.len() - 1];
+        let parts: Vec<String> = inner.split(',').map(|p| trim_ws(p).to_string()).collect();
+        if parts.is_empty() || parts.len() > 2 {
+            return Err(err_non_rep());
+        }
+        let count_f = parse_js_number_strict(&parts[0]).ok_or_else(err_non_rep)?;
+        if !count_f.is_finite() || count_f.fract() != 0.0 || count_f < 1.0 {
+            return Err(err_non_rep());
+        }
+        let count = count_f as u32;
+        let pos_token = if parts.len() == 2 {
+            parts[1].to_lowercase()
+        } else {
+            "end".to_string()
+        };
+        let pos = match pos_token.as_str() {
+            "jump-start" => STEPS_JUMP_START,
+            "jump-end" => STEPS_JUMP_END,
+            "jump-none" => STEPS_JUMP_NONE,
+            "jump-both" => STEPS_JUMP_BOTH,
+            "start" => STEPS_START,
+            "end" => STEPS_END,
+            _ => return Err(err_non_rep()),
+        };
+        if pos == STEPS_JUMP_NONE && count < 2 {
+            return Err(err_non_rep());
+        }
+        out.kind = EASING_KIND_STEPS;
+        out.steps_count = count;
+        out.steps_position = pos;
+        return Ok(out);
+    }
+    Err(err_non_rep())
+}
+
+fn animations_row(entry: &ComputedEntry, side_tables: &mut SideTables) -> Result<Option<AnimationsRow>, NodeError> {
+    let style: &AnimationStyle = match &entry.animation_style {
+        Some(s) => s,
+        None => return Ok(None),
+    };
+    let mut entries: Vec<AnimationEntryRow> = Vec::new();
+    for rec in &style.animations {
+        let easing = easing_row(&rec.timing_function)?;
+        let unnamed = match &rec.name {
+            None => true,
+            Some(name) => {
+                let trimmed = trim_ws(name);
+                trimmed.is_empty() || trimmed.to_lowercase() == "none"
+            }
+        };
+        let direction = match rec.direction.as_str() {
+            "normal" => ANIM_DIRECTION_NORMAL,
+            "reverse" => ANIM_DIRECTION_REVERSE,
+            "alternate" => ANIM_DIRECTION_ALTERNATE,
+            "alternate-reverse" => ANIM_DIRECTION_ALTERNATE_REVERSE,
+            _ => return Err(err_non_rep()),
+        };
+        let fill_mode = match rec.fill_mode.as_str() {
+            "none" => FILL_MODE_NONE,
+            "forwards" => FILL_MODE_FORWARDS,
+            "backwards" => FILL_MODE_BACKWARDS,
+            "both" => FILL_MODE_BOTH,
+            _ => return Err(err_non_rep()),
+        };
+        let play_state = match rec.play_state.as_str() {
+            "running" => PLAY_STATE_RUNNING,
+            "paused" => PLAY_STATE_PAUSED,
+            _ => return Err(err_non_rep()),
+        };
+        if !rec.duration.is_finite() || !rec.delay.is_finite() {
+            return Err(err_non_rep());
+        }
+        let (iteration_kind, iteration_count) = match &rec.iteration_count {
+            AnimationIteration::Infinite => (ITERATION_KIND_INFINITE, 0.0),
+            AnimationIteration::Finite(n) => {
+                if !n.is_finite() || !(*n > 0.0) {
+                    return Err(err_non_rep());
+                }
+                (ITERATION_KIND_FINITE, *n)
+            }
+        };
+        let keyframes_ref = if unnamed {
+            0
+        } else {
+            side_tables.intern_keyframes(rec.name.as_deref().unwrap_or(""))
+        };
+        entries.push(AnimationEntryRow {
+            entry_kind: ANIM_ENTRY_ANIMATION,
+            keyframes_ref,
+            property_id: 0,
+            duration: rec.duration,
+            delay: rec.delay,
+            easing_kind: easing.kind,
+            easing_keyword: easing.keyword,
+            bezier_x1: easing.x1,
+            bezier_y1: easing.y1,
+            bezier_x2: easing.x2,
+            bezier_y2: easing.y2,
+            steps_count: easing.steps_count,
+            steps_position: easing.steps_position,
+            iteration_kind,
+            iteration_count,
+            direction,
+            fill_mode,
+            play_state,
+            easing_stops: Vec::new(),
+        });
+    }
+    for rec in &style.transitions {
+        let easing = easing_row(&rec.timing_function)?;
+        if !rec.duration.is_finite() || !rec.delay.is_finite() {
+            return Err(err_non_rep());
+        }
+        let property_id = side_tables.intern_property(&rec.property);
+        entries.push(AnimationEntryRow {
+            entry_kind: ANIM_ENTRY_TRANSITION,
+            keyframes_ref: 0,
+            property_id,
+            duration: rec.duration,
+            delay: rec.delay,
+            easing_kind: easing.kind,
+            easing_keyword: easing.keyword,
+            bezier_x1: easing.x1,
+            bezier_y1: easing.y1,
+            bezier_x2: easing.x2,
+            bezier_y2: easing.y2,
+            steps_count: easing.steps_count,
+            steps_position: easing.steps_position,
+            iteration_kind: ITERATION_KIND_UNSET,
+            iteration_count: 0.0,
+            direction: ANIM_DIRECTION_UNSET,
+            fill_mode: FILL_MODE_UNSET,
+            play_state: PLAY_STATE_UNSET,
+            easing_stops: Vec::new(),
+        });
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(AnimationsRow { entries }))
+}
+
 pub(crate) fn emit_node(
     entry: &ComputedEntry,
     side_tables: &mut SideTables,
@@ -1383,12 +1876,17 @@ pub(crate) fn emit_node(
         }
     }
 
-    // 9. textExtras
+    // 9. animations
+    let mut animation_ref = 0u32;
+    if let Some(row) = animations_row(entry, side_tables)? {
+        animation_ref = side_tables.intern_animations(row);
+    }
+    // 10. textExtras
     let mut text_extras_ref = 0u32;
     if let Some(row) = text_extras_row(entry, side_tables)? {
         text_extras_ref = side_tables.intern_text_extras(row);
     }
-    // 10. tableStyles
+    // 11. tableStyles
     let mut table_styles_ref = 0u32;
     if let Some(row) = table_styles_row(entry, viewport_w, viewport_h)? {
         table_styles_ref = side_tables.intern_table_styles(row);
@@ -1402,7 +1900,7 @@ pub(crate) fn emit_node(
     words[W_BACKDROP_FILTER_REF] = backdrop_ref;
     words[W_BG_LAYERS_REF] = bg_layers_ref;
     words[W_GRID_TRACKS_REF] = 0;
-    words[W_ANIMATION_REF] = 0;
+    words[W_ANIMATION_REF] = animation_ref;
     words[W_TEXT_EXTRAS_REF] = text_extras_ref;
     words[W_TABLE_STYLE_REF] = table_styles_ref;
     words[W_IMAGE_REF] = images_word_id;

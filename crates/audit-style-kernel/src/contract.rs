@@ -372,7 +372,70 @@ pub const BG_LAYER_GRADIENT: u32 = 2;
 pub const BG_LAYER_IMAGE: u32 = 3;
 
 pub const GRADIENT_KIND_LINEAR: u32 = 1;
+pub const GRADIENT_KIND_RADIAL: u32 = 2;
+pub const GRADIENT_KIND_CONIC: u32 = 3;
 pub const GRADIENT_KIND_REPEATING_LINEAR: u32 = 4;
+pub const GRADIENT_KIND_REPEATING_RADIAL: u32 = 5;
+pub const GRADIENT_KIND_REPEATING_CONIC: u32 = 6;
+
+pub const GRADIENT_SHAPE_UNSET: u32 = 0;
+pub const GRADIENT_SHAPE_CIRCLE: u32 = 1;
+pub const GRADIENT_SHAPE_ELLIPSE: u32 = 2;
+
+pub const GRADIENT_SIZE_UNSET: u32 = 0;
+pub const GRADIENT_SIZE_CLOSEST_SIDE: u32 = 1;
+pub const GRADIENT_SIZE_FARTHEST_SIDE: u32 = 2;
+pub const GRADIENT_SIZE_CLOSEST_CORNER: u32 = 3;
+pub const GRADIENT_SIZE_FARTHEST_CORNER: u32 = 4;
+pub const GRADIENT_SIZE_EXPLICIT: u32 = 5;
+
+pub const AXIS_KIND_UNSET: u32 = 0;
+pub const AXIS_KIND_KEYWORD: u32 = 1;
+pub const AXIS_KIND_LENGTH: u32 = 2;
+pub const AXIS_KIND_EDGE_OFFSET: u32 = 3;
+
+pub const ANIM_ENTRY_ANIMATION: u32 = 1;
+pub const ANIM_ENTRY_TRANSITION: u32 = 2;
+
+pub const EASING_KIND_UNSET: u32 = 0;
+pub const EASING_KIND_KEYWORD: u32 = 1;
+pub const EASING_KIND_CUBIC_BEZIER: u32 = 2;
+pub const EASING_KIND_STEPS: u32 = 3;
+
+pub const EASING_KEYWORD_LINEAR: u32 = 1;
+pub const EASING_KEYWORD_EASE: u32 = 2;
+pub const EASING_KEYWORD_EASE_IN: u32 = 3;
+pub const EASING_KEYWORD_EASE_OUT: u32 = 4;
+pub const EASING_KEYWORD_EASE_IN_OUT: u32 = 5;
+pub const EASING_KEYWORD_STEP_START: u32 = 6;
+pub const EASING_KEYWORD_STEP_END: u32 = 7;
+
+pub const STEPS_JUMP_START: u32 = 1;
+pub const STEPS_JUMP_END: u32 = 2;
+pub const STEPS_JUMP_NONE: u32 = 3;
+pub const STEPS_JUMP_BOTH: u32 = 4;
+pub const STEPS_START: u32 = 5;
+pub const STEPS_END: u32 = 6;
+
+pub const ITERATION_KIND_UNSET: u32 = 0;
+pub const ITERATION_KIND_FINITE: u32 = 1;
+pub const ITERATION_KIND_INFINITE: u32 = 2;
+
+pub const ANIM_DIRECTION_UNSET: u32 = 0;
+pub const ANIM_DIRECTION_NORMAL: u32 = 1;
+pub const ANIM_DIRECTION_REVERSE: u32 = 2;
+pub const ANIM_DIRECTION_ALTERNATE: u32 = 3;
+pub const ANIM_DIRECTION_ALTERNATE_REVERSE: u32 = 4;
+
+pub const FILL_MODE_UNSET: u32 = 0;
+pub const FILL_MODE_NONE: u32 = 1;
+pub const FILL_MODE_FORWARDS: u32 = 2;
+pub const FILL_MODE_BACKWARDS: u32 = 3;
+pub const FILL_MODE_BOTH: u32 = 4;
+
+pub const PLAY_STATE_UNSET: u32 = 0;
+pub const PLAY_STATE_RUNNING: u32 = 1;
+pub const PLAY_STATE_PAUSED: u32 = 2;
 
 pub const SHADOW_TARGET_BOX: u32 = 1;
 pub const SHADOW_TARGET_TEXT: u32 = 2;

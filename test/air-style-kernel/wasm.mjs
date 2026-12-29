@@ -126,7 +126,12 @@ class LeReader {
     return [this.f64(), this.f64(), this.f64(), this.f64()];
   }
   length() {
-    return { value: this.f64(), unit: this.u32() };
+    const value = this.f64();
+    const unit = this.u32();
+    const hasPxTerm = this.u8();
+    const out = { value, unit };
+    if (hasPxTerm === 1) out.pxTerm = this.f64();
+    return out;
   }
   axis() {
     const kind = this.u32();
@@ -284,13 +289,42 @@ export function decodeSst1(bytes) {
     backgroundLayers.push({ layers });
   }
   tables.backgroundLayers = backgroundLayers;
-  // gridTracks, animations: empty in this slice
+  // gridTracks, animations: animations table carries entries in this slice
   const gridCount = r.u32();
   if (gridCount !== 0) throw new Error(`unexpected gridTracks rows ${gridCount}`);
   tables.gridTracks = [];
-  const animCount = r.u32();
-  if (animCount !== 0) throw new Error(`unexpected animations rows ${animCount}`);
-  tables.animations = [];
+  const animations = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    const entries = [];
+    for (let j = 0, en = r.u32(); j < en; j += 1) {
+      const entry = {
+        entryKind: r.u32(),
+        keyframesRef: r.u32(),
+        propertyId: r.u32(),
+        duration: r.f64(),
+        delay: r.f64(),
+        easingKind: r.u32(),
+        easingKeyword: r.u32(),
+        bezierX1: r.f64(),
+        bezierY1: r.f64(),
+        bezierX2: r.f64(),
+        bezierY2: r.f64(),
+        stepsCount: r.u32(),
+        stepsPosition: r.u32(),
+        iterationKind: r.u32(),
+        iterationCount: r.f64(),
+        direction: r.u32(),
+        fillMode: r.u32(),
+        playState: r.u32(),
+      };
+      const easingStops = [];
+      for (let k = 0, sn = r.u32(); k < sn; k += 1) easingStops.push(r.f64());
+      entry.easingStops = easingStops;
+      entries.push(entry);
+    }
+    animations.push({ entries });
+  }
+  tables.animations = animations;
   // textExtras
   const textExtras = [];
   for (let i = 0, n = r.u32(); i < n; i += 1) {

@@ -1,4 +1,4 @@
-# audit-style-kernel (PoC, Slice 1 — prototype, not wired to the runtime)
+# audit-style-kernel (PoC, Slice 1 + Slice 2 value families — prototype, not wired to the runtime)
 
 Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
 
@@ -12,20 +12,66 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
 - **cascade**: UA default rules + `[hidden]`, author rules (specificity/order),
   `!important`, inline declarations, custom properties + `var()` fallback,
   longhand expansion for `margin/padding/inset/border-width/border-radius/
-  border/border-<side>/overflow/flex/gap/text-stroke`, CSS-wide keywords,
-  inherited property propagation. `display:grid` + grid-related declarations
-  are out of slice and report the typed row error `2` when they need grid side
-  rows.
+  border/border-<side>/overflow/flex/gap/text-stroke/background/animation/
+  transition`, CSS-wide keywords, inherited property propagation.
+  `grid-template-columns/rows` and
+  `grid-auto-columns/rows` with non-`none` values are out of slice and report
+  the typed row error `2`.
 - **StyleRecord v2 128-word emission** (identical word layout to
   `src/air-contracts/style-record-v2.mjs` + the paint/font words 86..107 and
   side refs 108..119 from `src/air-style/style-record-v2-emit.mjs`) and
   **typed side tables** (raw row shapes, canonical dedup, 1-based ids):
-  implemented in this slice: `gradients` (linear / repeating-linear),
-  `shadows` (box/text/combined), `transforms`, `clipShapes` (polygon/inset/
-  circle/ellipse), `filters`, `backdropFilters`, `backgroundLayers`
-  (gradient / url layers, size/position/repeat/clip/origin/attachment),
-  `textExtras`, `tableStyles`, `images`. `gridTracks` and `animations` stay
-  empty in this slice.
+  implemented: `gradients` (linear / repeating-linear / radial / repeating-
+  radial / conic / repeating-conic), `shadows` (box/text/combined),
+  `transforms` (translate/scale/rotate/rotate3d/rotateX/Y/Z/skew/skewX/skewY/
+  matrix/matrix3d with 2D projection), `clipShapes` (polygon/inset/circle/
+  ellipse), `filters`, `backdropFilters`, `backgroundLayers` (gradient / url
+  layers, size/position incl. 3/4-value edge+offset positions/repeat/clip/
+  origin/attachment), `animations` (animation + transition entries with
+  keyframes/property string ids), `textExtras`, `tableStyles`, `images`.
+  `gridTracks` stays empty in this slice.
+- **Slice 2 value families** (parity against `src/air-style/values.mjs` +
+  `style-record-v2-emit.mjs`):
+  - color functions: `hsl()/hsla()/hwb()/lab()/lch()/oklab()/oklch()/color()`
+    (`srgb`, `srgb-linear`, `display-p3`) and `color-mix()` (interpolation
+    spaces `srgb`, `srgb-linear`, `lab`, `lch`, `oklab`, `oklch`, `hsl`,
+    `hwb`; `shorter/longer/increasing/decreasing hue`; nested `color-mix()`;
+    `currentcolor`; `calc()`/`clamp()` percentage arguments; alpha), in every
+    color-bearing declaration (color, background/border/outline/shadow/filter/
+    text-fill/text-stroke/gradient stops) including the `background` shorthand;
+  - `radial-gradient()` / `conic-gradient()` families (shape/size/extent
+    keywords, explicit radii lengths, `at <position>` centers, `from <angle>`
+    conic start, repeating forms) in `background*` declarations, the
+    `background` shorthand and gradient side rows;
+  - angle units `deg`/`rad`/`grad`/`turn` (JS `parseAngleDegrees` number
+    syntax, no exponent) in transform angles, gradient angles/stops and
+    `filter: hue-rotate()`; vendor-prefixed gradient functions
+    (`-webkit-/-moz-/-ms-linear|radial|conic-gradient(`) parse like the JS
+    `GRADIENT_FUNCTION_START_RE`/`parseGradient`;
+  - `background` shorthand expansion mirroring JS `expandBackground`:
+    comma-separated layers of color / image (`url()`, gradient) / position /
+    `size` after `/` / repeat / attachment / origin+clip box keywords,
+    color-only final layer, `var()` substituted before expansion, malformed
+    values dropped identically on both sides (`background: bogus`,
+    `background: red, blue`, `10px / cover`, double `/`);
+  - `rotate`/`rotate3d`/`rotateX`/`rotateY`/`rotateZ`/`skew`/`skewX`/`skewY`
+    transform functions (exact 2D projection, incl. `matrix3d`);
+  - 3/4-value `background-position` edge+offset forms (`left 10px top`,
+    `right 10% bottom 20px`), including percentage `calc()` offsets represented
+    on axis kind 3 (`edgeOffset`) with `pxTerm` (linear unit);
+  - percentage-affine `calc()` lengths (`calc(10% + 2px)` etc.) carry unit
+    `linear` + `pxTerm` on the length row like JS `calcLengthOrLinear`, in
+    gradient centers / explicit radii / stop offsets, `background-size`
+    axes, `transform-origin`, clip-shape lengths and background-position
+    axis rows (axis kind 2/3). Whether a `%` expression is representable is
+    decided by a port of the JS symbolic `decomposeAffinePercentCalc`
+    (piecewise-affine segments in the percentage base), so same-kind
+    percentage `min()`/`max()`/`clamp()` stay affine
+    (`calc(min(10%, 100%) + 2px)` → linear 10 + pxTerm 2) while piecewise
+    mixed-unit forms fail closed with error `1` exactly like the JS emitter;
+  - `animation`/`transition` declarations and their longhands → `animations`
+    side table (effect/duration/delay/easing/cubic-bezier/steps/iteration/
+    direction/fill/play-state).
 
 No runtime wiring: `StyleResolver` / `resolver.mjs` / `selector.mjs` /
 `style-record-v2-emit.mjs` are untouched. Nothing here is wired into
@@ -37,21 +83,19 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
 
 - `0` OK
 - `1` non-representable in the rev-0 128-word schema (e.g. unresolved
-  percentage `calc()` flex-basis decomposition, `linear` length with a nonzero
-  percentage and px term in a side row whose fixed `SideLength` row has no
-  `pxTerm` slot, non-finite values)
+  percentage `calc()` flex-basis decomposition, mixed-unit or piecewise
+  `min()`/`max()`/`clamp()` percentage math that JS
+  `decomposeAffinePercentCalc` cannot reduce to one affine row (e.g.
+  `background-size: clamp(100px, 50%, 300px)`,
+  `calc(1px + clamp(10%, 5px, 20%))`, in all length-row contexts), non-finite
+  values, invalid
+  `background-repeat`/`background-origin`/`background-attachment` keywords
+  that the JS emitter rejects with a `RangeError` — including a `background`
+  shorthand box keyword `text` that lands on the origin list — and linear
+  percentage lengths in rows whose rev-0 unit table rejects `linear`, such as
+  table `border-spacing`)
 - `2` unsupported feature (the JS resolver supports these families, so the
   kernel reports the typed row error instead of silently diverging):
-  - `rotate`/`skew` transforms;
-  - `radial-gradient()` / `conic-gradient()` families (including vendor-prefixed
-    and `repeating-` forms) in `background*` declarations;
-  - color functions outside the supported subset — `hsl()/hsla()/hwb()/lab()/
-    lch()/oklab()/oklch()/color()/color-mix()` — in any matched color-bearing
-    declaration (`color`, `*-color`, `border*`/`background*`/`outline*`
-    shorthands, `box-shadow`, `text-shadow`, `filter`, `backdrop-filter`,
-    `text-stroke*`, gradient stop colors). Matched declarations that a
-    higher-priority declaration later overrides still count
-    (fail-closed over-approximation);
   - `env()` in any non-custom declaration value — inside `calc()`, unknown-name
     `env(name, fallback)` forms, shorthands, unit-slot properties
     (`left/top/right/bottom/width/height/min-*/max-*`), side-table properties
@@ -60,9 +104,6 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
     and values produced by `var()` substitution from custom properties. An
     unreferenced custom property holding `env()` stays error `0`, matching the
     JS resolver;
-  - 3/4-value `object-position` (`left 10px top`, `left 10px top 20px`);
-  - `background-position` 3/4-value edge+offset forms (detected during emit);
-  - `animation`/`transition` declarations (+ longhands);
   - grid track templates/auto tracks with non-`none` values
     (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
     `grid-auto-columns`); other `grid-*` longhands (`grid-column`, `grid-row`,
@@ -72,7 +113,7 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
 
 Rows with an error keep the previous zeroed record (no partial/silent data).
 If an emit-time error happens after a node already interned side-table rows
-(e.g. a gradient followed by a 3/4-value `background-position`), the rows are
+(e.g. a gradient followed by an invalid `background-repeat`), the rows are
 rolled back so the SST1 side-table dump contains no orphan rows.
 
 ### Parity-safe invalid values (no row error)
@@ -84,9 +125,31 @@ corpus):
 - `caption-side` keywords outside `top/bottom/left/right` (e.g. `top-outside`);
 - unknown CSS length units (e.g. `width: 2rch`); both sides support only
   `px/em/rem/ch/%/vw/vh`, unitless zero and `calc()`;
+- 3/4-value `object-position` (`left 10px top`, `left 10px top 20px`): JS
+  `parseObjectPosition` accepts at most 2 tokens, so the declaration is
+  dropped and the default `50% 50%` applies on both sides;
+- invalid `object-fit`, `clip-path` and malformed `animation`/`transition`
+  values dropped by the JS side-table filters (e.g. `animation: spin 1s 2s 3s`,
+  `animation: spin 1s steps(1, jump-none)`, `transition: opacity 1s 2s 3s`);
+- malformed `background` shorthand values dropped by JS `expandBackground`
+  too (`background: bogus`, `background: red, blue`, `background: 10px /
+  cover`, double `/`), so both sides keep the default background with error
+  `0`; `background` shorthand values whose longhand side rows the JS emitter
+  rejects with a `RangeError` (`background: url(a.png) text`, origin `text`)
+  report typed error `1` on both sides;
 - other invalid length/color values dropped by the JS side-table filters.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~400 KB)
+### Known numeric jitter (documented)
+
+- `oklch()`/`oklab()` → sRGB conversion can differ by 1 f64 ULP between Rust
+  `f64::powf` and JS `**` (e.g. `oklch(0.6 0.1 200)` blue channel
+  `0.5948090920886631` vs `0.5948090920886632`). The 128-word records (f32
+  payload) match; side rows are compared with exact `deepEqual`, so the parity
+  corpus keeps `oklch()`/`oklab()` colors in record-only slots (color,
+  background-color, border-color) and does not put them in gradient stop /
+  shadow color rows.
+
+## ABI (wasm32-unknown-unknown, 0 imports, ~537 KB)
 
 Exports (`air_style_*` namespace):
 
@@ -130,7 +193,10 @@ code-unit length + LE u16 units. Nodes are parent-before-child, node 0 root.
 
 `SST1`, version 1, 12 tables in `SIDE_TABLE_KIND` order; each row encodes the
 raw JS emitter row fields in binary order (f64 for numbers, u32 for integer
-ids/enums, nested lengths/axes/colors/arrays). The Node adapter
+ids/enums, nested lengths/axes/colors/arrays). Length rows encode `value` f64 +
+`unit` u32 + a presence flag byte + optional `pxTerm` f64 (mirroring the JS
+`calcLengthOrLinear` row shape); axis rows encode `kind`/`keyword`/`unit`/
+`value` + the same optional `pxTerm` flag. The Node adapter
 (`test/air-style-kernel/wasm.mjs`) decodes SST1 and compares it directly with
 `context.tables` produced by `style-record-v2-emit.mjs`.
 
@@ -142,9 +208,7 @@ CARGO_TARGET_DIR=target cargo test --offline --locked            # Rust unit tes
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist/audit_style_kernel.wasm
 cd ../..
-node --test test/air-style-kernel/parity.test.mjs \
-            test/air-style-kernel/hygiene.test.mjs \
-            test/air-style-kernel/negative.test.mjs
+node --test test/air-style-kernel/*.test.mjs
 ```
 
 (Note: Node 24's `node --test` takes file/glob arguments; pass
@@ -152,49 +216,128 @@ node --test test/air-style-kernel/parity.test.mjs \
 
 ## Verification status
 
-- `cargo test --offline --locked`: 26 passed / 0 failed (APR1 decode, values,
-  selector incl. per-node `:has`/complex state pseudos, cascade incl.
-  fail-closed unsupported value families and `env()` in non-custom
-  declarations, emit, side-table interning/serialization/snapshot rollback).
-- `node --test test/air-style-kernel/*.test.mjs`: 13 passed / 0 failed:
+- `cargo test --offline --locked`: 28 passed / 0 failed (APR1 decode, values
+  incl. `grad` angles / prefixed gradients / `background` shorthand expansion
+  and affine percentage-calc decomposition, selector incl. per-node
+  `:has`/complex state pseudos, cascade incl. fail-closed unsupported value
+  families and `env()` in non-custom declarations, emit, side-table
+  interning/serialization/snapshot rollback).
+- `node --test test/air-style-kernel/*.test.mjs`: 15 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
   - corpus parity: 128-word StyleRecord v2 rows for every element node +
-    decoded v2 views + raw side tables (10 implemented tables, all
-    non-empty) deep-equal to JS `StyleResolver` + `style-record-v2-emit.mjs`
-    on the supported corpus nodes (corpus includes
-    `.anchor:has(.child:hover)`, `.hover-host:hover .hover-guest`, and
-    parity-safe invalid values `.bad-unit` / `.table-bad` / `.objfit-bad` /
-    `.objpos-bad` / `.clip-bad`); the four fail-closed `env()` corpus nodes
-    (`.env-calc`, `.env-fallback`, `.env-filter`, `.env-var`) assert Rust row
-    error `2` + zeroed record while JS resolves the values (spot checks:
-    JS `padding-left: calc(10px + env(safe-area-inset-left))` = 10px, JS
-    `filter: blur(env(...))` emits a filter row);
+    decoded v2 views + raw side tables (11 implemented tables, all non-empty:
+    gradients with kinds 1..6, shadows, transforms incl. rotate/skew/grad
+    matrices, clipShapes incl. `pxTerm`, filters, backdropFilters,
+    backgroundLayers incl. edge-offset position axes, linear `pxTerm` offsets
+    and `background-size` pxTerm rows from same-kind percentage
+    `min()`/`max()`/`clamp()` calc, animations with animation + transition
+    entries, textExtras, tableStyles, images) deep-equal to JS
+    `StyleResolver` + `style-record-v2-emit.mjs` on the supported corpus
+    nodes; the corpus includes color functions (`hsl/hsla/hwb/lab/lch/oklab/
+    oklch/color(srgb|srgb-linear|display-p3)/color-mix` incl. nested,
+    `currentcolor`, `calc`/`clamp`, gradients/shadows/borders/fill), radial
+    and conic gradients (default/circle/at/ellipse/size keywords/explicit
+    radii/repeating/conic from/at/repeating), `grad` angles
+    (`rotate(100grad)`, `rotate3d(...,100grad)`, `skew(100grad, 200grad)`,
+    `linear-gradient(100grad,...)`, `conic-gradient(from 100grad,...)`,
+    `hue-rotate(100grad)`), the `background` shorthand (plain color, hsl color,
+    radial/conic gradients, multi-layer with edge+offset position / size /
+    repeat / box keywords, `var()`-expanded shorthand, invalid shapes), 3/4-
+    value `background-position` forms, percentage-calc `pxTerm` rows
+    (gradient center/stop, `background-size`, `transform-origin`, `clip-path`),
+    rotate/skew/matrix3d transforms, animation/transition shorthands +
+    longhands + invalid values, `.anchor:has(.child:hover)`,
+    `.hover-host:hover .hover-guest`, and parity-safe invalid values
+    `.bad-unit` / `.table-bad` / `.objfit-bad` / `.objpos-bad` / `.clip-bad`
+    / `.obj-pos3` / `.obj-pos4` / `.bg-sh-bad` / `.bg-sh-two-colors`; the four
+    fail-closed `env()` corpus nodes (`.env-calc`, `.env-fallback`,
+    `.env-filter`, `.env-var`) assert Rust row error `2` + zeroed record while
+    JS resolves the values (spot checks: JS `padding-left: calc(10px +
+    env(safe-area-inset-left))` = 10px, JS `filter: blur(env(...))` emits a
+    filter row);
   - mutation teeth: one flipped word in the expected record and one rule
     declaration change are detected;
   - determinism: repeated runs/fresh sessions produce identical bytes;
   - hygiene: wasm 0 imports, expected `air_style_*` export surface (incl.
     `air_style_input_ptr`), JS ↔ `contract.rs` word/unit/enum/ref
-    cross-check;
+    cross-check plus slice-2 enum cross-check (gradient kind/shape/size, axis
+    kind, animation easing/steps/iteration/direction/fill/play state);
   - fail-closed negatives: unsupported nodes report error 2 with zeroed rows
-    while supported siblings still resolve; out-of-slice value families
-    (hsl/hwb/lab/color-mix/color(), radial/conic gradients, 3/4-value
-    object-position, hsl in gradient stops/shadows/border shorthands) report
-    error 2; `env()` in non-custom declarations (pad/margin/gap/border/
-    radius/letter-spacing/flex/font/line-height/filter/backdrop-filter/
-    shadow/transform/clip-path/object-position/unit slots, including
-    `calc()` and `var()`-resolved values) reports error 2 + zeroed rows;
-    an unreferenced custom property holding `env()` and parity-safe invalid
-    values stay error 0; mid-emit error rolls back interned side rows (no
-    SST1 orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap)
-    and `air_style_input_ptr` matches `air_style_input_ensure`; invalid
-    APR1/tree rejected atomically.
-- wasm artifact: `dist/audit_style_kernel.wasm` (400,394 B, sha256
-  `a7fc611c6d0e1997e45b04993baa8249d102badf862610e4bf902189a00a4370`),
+    while supported siblings still resolve; remaining out-of-slice grid
+    template/auto track families report error 2; `env()` in non-custom
+    declarations (pad/margin/gap/border/radius/letter-spacing/flex/font/
+    line-height/filter/backdrop-filter/shadow/transform/clip-path/object-
+    position/unit slots, including `calc()` and `var()`-resolved values)
+    reports error 2 + zeroed rows; an unreferenced custom property holding
+    `env()` and parity-safe invalid values stay error 0; mixed-unit/piecewise
+    `min()`/`max()`/`clamp()` percentage calc (`background-size:
+    clamp(100px, 50%, 300px)`, `calc(1px + clamp(10%, 5px, 20%))`,
+    `calc(clamp(10%, 5px, 20%) - 1px)`) reports error 1 + zeroed rows in
+    every length-row context while same-kind percentage forms still resolve
+    with the affine `linear` + `pxTerm` row (JS `decomposeAffinePercentCalc`
+    parity); mid-emit error
+    (`background-repeat: bogus` after a gradient row was interned; error 1,
+    JS emitter throws RangeError) rolls back interned side rows (no SST1
+    orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap) and
+    `air_style_input_ptr` matches `air_style_input_ensure`; invalid APR1/tree
+    rejected atomically.
+- wasm artifact: `dist/audit_style_kernel.wasm` (536,591 B, sha256
+  `d1a89d2df3787801515d5ed8a6a4ac91f216501aef7ab517285e9a2733b9926c`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`); an offline rebuild in a clean temp `CARGO_TARGET_DIR` is
   byte-identical.
+
+## Review round-2 rework notes (M40 r3)
+
+- P2-1 fixed: percentage `calc()`/`min()`/`max()`/`clamp()` representability
+  is now decided by a Rust port of JS `decomposeAffinePercentCalc` (symbolic
+  piecewise-affine segments in the percentage base) instead of the previous
+  three-point numeric probe. The probe misclassified mixed-unit
+  `min()/max()/clamp()` (`clamp(100px, 50%, 300px)`,
+  `calc(1px + clamp(10%, 5px, 20%))`, `calc(clamp(10%, 5px, 20%) - 1px)`) as
+  affine and emitted a fabricated row with error `0`, while JS
+  `decomposeAffinePercentCalc` returns `null` and `calcLengthOrLinear` throws
+  `RangeError` (error `1`). These now fail closed as error `1` in all nine
+  probed length-row contexts (background-size x/y, background-position axis,
+  gradient center/stop/radius, transform-origin, clip inset, background
+  shorthand size), and same-kind percentage `min()/max()/clamp()` remains
+  supported: `calc(min(10%, 100%) + 2px)` → linear 10 + pxTerm 2,
+  `calc(max(10%, 50%) + 2px)` → linear 50 + pxTerm 2,
+  `calc(clamp(10%, 20%, 30%) + 1px)` → linear 20 + pxTerm 1. Corpus adds the
+  same-kind forms (incl. a gradient center), `negative.test.mjs` adds the
+  mixed-unit error-1 cases across contexts, and a Rust unit test covers the
+  decomposition itself. A 153-combination differential probe (17 expressions
+  × 9 contexts) plus a 600-case random expression fuzz against the JS
+  emitter report zero error/row/side-table mismatches (one pre-existing
+  non-percentage `calc(0 * 0.5)` gradient-stop divergence exists on the base
+  slice and is unrelated to this change).
+
+## Review round-1 rework notes (M40 r2)
+
+- P1-1 fixed: `parse_angle_degrees` checks `grad` before `rad` (previously
+  `100grad` parsed as `100g` and returned `None`, silently dropping angles) and
+  matches the JS `parseAngleDegrees` number syntax (no exponent); corpus
+  covers `rotate(100grad)`, `rotate3d(...,100grad)`, `skew(100grad,200grad)`,
+  `linear-gradient(100grad,...)`, `conic-gradient(from 100grad,...)`,
+  `hue-rotate(100grad)` with explicit parity spot checks. Vendor-prefixed
+  gradient names (`-webkit-/-moz-/-ms-`) now strip the prefix like JS.
+- P1-2 fixed: the `background` shorthand is implemented (port of JS
+  `expandBackground`) instead of being silently ignored; the previously
+  fail-closed `background: hsl(...)` / `background: radial-gradient(...)` /
+  `background: conic-gradient(...)` declarations now expand into the same
+  longhands/rows as JS with error `0`, and `env()` inside `background` stays
+  fail-closed error `2` (negative test).
+- P2-1 documented: 1-ULP oklch→sRGB jitter on side-row colors (see Known
+  numeric jitter).
+- P2-2 resolved: `SideLength` rows now carry an optional `pxTerm` (SST1
+  serializes a presence flag), so percentage-affine `calc()` lengths in
+  gradient centers/radii/stops, `background-size`, `transform-origin` and
+  clip-shape rows match JS `calcLengthOrLinear` instead of failing closed
+  with error `1` or dropping the px term. Differential probes across ~140
+  grad-angle / background-shorthand / pxTerm inputs against the JS oracle
+  report zero record/side-table mismatches.
 
 Honest limits: this is a Node/wasm parity slice only — no browser Chrome
 profiling, no WX L3/L4 run, no incremental dirty/expansion semantics, no

@@ -1,5 +1,5 @@
-//! audit-style-kernel — first-slice prototype of the Rust style kernel
-//! (ADR-030 / M8 survey).
+//! audit-style-kernel — prototype Rust style kernel (ADR-030 / M8 survey;
+//! slice 1 + slice 2 value families)
 //!
 //! Standalone crate (can later fold into `audit-layout-kernel`). Implements:
 //!   - native APR1 v1 decode (`apr1`),

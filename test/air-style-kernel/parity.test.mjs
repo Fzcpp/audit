@@ -230,16 +230,103 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   // and the out-of-slice tables stay empty.
   for (const kind of [
     'gradients', 'shadows', 'transforms', 'clipShapes', 'filters', 'backdropFilters',
-    'backgroundLayers', 'textExtras', 'tableStyles', 'images',
+    'backgroundLayers', 'animations', 'textExtras', 'tableStyles', 'images',
   ]) {
     assert.ok(run.sideTables[kind].length > 0, `corpus must exercise side table ${kind}`);
   }
   assert.equal(run.sideTables.gridTracks.length, 0);
-  assert.equal(run.sideTables.animations.length, 0);
   assert.deepEqual(
     SIDE_TABLE_KIND.filter((k) => !Object.prototype.hasOwnProperty.call(run.sideTables, k)),
     [],
     'SST1 decode must expose all 12 side-table kinds',
+  );
+
+  // Slice 2 spot checks: radial/conic gradient kinds, edge-offset background
+  // position axes, and animation/transition rows are interned with the
+  // documented enum codes.
+  const gradientKinds = new Set(run.sideTables.gradients.map((g) => g.kind));
+  for (const kind of [1, 2, 3, 4, 5, 6]) {
+    assert.ok(gradientKinds.has(kind), `corpus must exercise gradient kind ${kind}`);
+  }
+  const bgLayers = run.sideTables.backgroundLayers.flatMap((row) => row.layers);
+  assert.ok(
+    bgLayers.some((layer) => layer.positionX.kind === 3 || layer.positionY.kind === 3),
+    'corpus must exercise 3/4-value edge+offset background positions',
+  );
+  assert.ok(
+    bgLayers.some((layer) => layer.positionX.pxTerm !== undefined || layer.positionY.pxTerm !== undefined),
+    'corpus must exercise percentage calc background-position offsets (linear + pxTerm)',
+  );
+  const animEntries = run.sideTables.animations.flatMap((row) => row.entries);
+  assert.ok(
+    animEntries.some((e) => e.entryKind === 1 && e.keyframesRef !== 0 && e.duration === 1 && e.easingKeyword === 1),
+    'animation entry for spin 1s linear is interned',
+  );
+  assert.ok(
+    animEntries.some((e) => e.entryKind === 1 && e.iterationKind === 2),
+    'infinite animation iteration kind is interned',
+  );
+  assert.ok(
+    animEntries.some((e) => e.entryKind === 2 && e.duration === 0.3 && e.easingKeyword === 2),
+    'transition entry opacity 0.3s ease is interned',
+  );
+  const transformRows = run.sideTables.transforms;
+  assert.ok(
+    transformRows.some((row) => row.matrix[1] !== 0 || row.matrix[2] !== 0),
+    'corpus must exercise rotate/skew transform matrices',
+  );
+  // Slice 2 r2 spot checks: grad angles normalize to degrees everywhere
+  // (review P1-1) and background shorthand declarations intern the same
+  // gradient/backgroundLayers rows as their longhand equivalents (review P1-2).
+  assert.ok(
+    transformRows.some((row) => row.matrix[0] === 0 && row.matrix[1] === 1 && row.matrix[2] === -1 && row.matrix[3] === 0),
+    'corpus must exercise rotate(100grad) as the exact 90deg matrix',
+  );
+  assert.ok(
+    run.sideTables.gradients.some((g) => g.angle.value === 90 && g.angle.unit === 1),
+    'corpus must exercise 100grad linear/conic gradient angle normalization (90deg)',
+  );
+  const filterSteps = run.sideTables.filters.flatMap((row) => row.steps);
+  assert.ok(
+    filterSteps.some((s) => s.kind === 9 && s.value === 90),
+    'corpus must exercise hue-rotate(100grad) as a 90deg hue-rotate filter step',
+  );
+  // Percentage-affine calc() lengths carry unit `linear` + a pxTerm on the
+  // length row (mirrors JS `calcLengthOrLinear`) across gradient, background,
+  // transform-origin and clip rows.
+  assert.ok(
+    run.sideTables.gradients.some((g) => g.center.x.pxTerm !== undefined || g.stops.some((s) => s.offset.pxTerm !== undefined)),
+    'corpus must exercise gradient center/stop pxTerm lengths',
+  );
+  assert.ok(
+    bgLayers.some((layer) => layer.sizeX.pxTerm !== undefined),
+    'corpus must exercise background-size pxTerm lengths',
+  );
+  assert.ok(
+    transformRows.some((row) => row.originX.pxTerm !== undefined),
+    'corpus must exercise transform-origin pxTerm lengths',
+  );
+  assert.ok(
+    run.sideTables.clipShapes.some((shape) => shape.insetTop.pxTerm !== undefined),
+    'corpus must exercise clip-path pxTerm lengths',
+  );
+  // Same-kind percentage min()/max()/clamp() calc() stays affine (JS
+  // decomposeAffinePercentCalc returns one segment) and keeps the pxTerm row.
+  assert.ok(
+    bgLayers.some((layer) => layer.sizeX.value === 10 && layer.sizeX.pxTerm === 2),
+    'corpus must exercise calc(min(10%, 100%) + 2px) as linear 10 + pxTerm 2',
+  );
+  assert.ok(
+    bgLayers.some((layer) => layer.sizeX.value === 50 && layer.sizeX.pxTerm === 2),
+    'corpus must exercise calc(max(10%, 50%) + 2px) as linear 50 + pxTerm 2',
+  );
+  assert.ok(
+    bgLayers.some((layer) => layer.sizeX.value === 20 && layer.sizeX.pxTerm === 1),
+    'corpus must exercise calc(clamp(10%, 20%, 30%) + 1px) as linear 20 + pxTerm 1',
+  );
+  assert.ok(
+    run.sideTables.gradients.some((g) => g.center.x.value === 10 && g.center.x.pxTerm === 2),
+    'corpus must exercise min() percentage calc in a gradient center row',
   );
 
   // Literal spot checks (independent of the parity comparison).
