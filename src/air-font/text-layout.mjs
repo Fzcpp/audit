@@ -105,6 +105,23 @@
  *   pre-wrap 行尾保留空格位于行尾时不作展开点（对齐空间只分摊到行内空格），
  *   且只剩行尾空格的行整体不拉伸（保持自然宽，避免行尾空白被判为对齐证据）。
  * - lineHeightPx 严格按像素解释（不会把 (0,4) 的小数当倍数）；无单位倍数只作用于 options.lineHeight。
+ *
+ * 度量来源与 fail-closed（M143）：
+ * - advance / kern / ascent / descent / lineHeight 全部只从 metricsProvider 读取。
+ *   metricsProvider 可以是标准 FontMetricsProvider（getAdvance / getMetrics[/getKern]），
+ *   也可以是 FontShaperAuthority（createFontShaperAuthority(...) 的返回值，等价于传入
+ *   authority.toMetricsProvider()；face 尺寸不匹配、未 parseFace、disposed、共享引擎被抢占等
+ *   由 authority 抛出的 FontShaperAuthorityError 原样向外传播）。
+ *   也可用顶层 options.fontAuthority / options.fontShaperAuthority 单独传 authority；
+ *   同时给出 metricsProvider 与不同 authority 时按 METRICS_SOURCE_CONFLICT fail-closed。
+ * - provider 缺失、getMetrics 未返回有限 ascent/descent、advance/kern 返回非有限值时，
+ *   抛 TextLayoutError（name='TextLayoutError'，code/errorCode 见 TEXT_LAYOUT_ERROR），
+ *   不再静默回退到 0.8em/0.2em 合成度量或 0 宽/0 kern 猜测；provider 自身抛出的异常
+ *   （含 authority 的 FontShaperAuthorityError）原样向外传播。
+ * - 仅当显式传入 options.metricsOracle（true 或 { ascentEm, descentEm } 有限非负数）时才允许在
+ *   provider 缺少 ascent/descent 时使用合成 em 比例（测试 oracle）；此时结果带
+ *   syntheticMetrics: true 与 syntheticMetricsOracle 记录所用比例。provider 自带真实
+ *   ascent/descent 时 oracle 不生效也不出现在结果中。
  */
 
 import { WHITE_SPACE, TEXT_ALIGN, TEXT_TRANSFORM } from '../air-contracts/style-contract.mjs';
@@ -115,6 +132,35 @@ import {
   isLetterSpacingIgnoredFormat,
   isZeroWidthFormatGlyph,
 } from './grapheme-break.mjs';
+
+export const TEXT_LAYOUT_ERROR = Object.freeze({
+  METRICS_PROVIDER_REQUIRED: 'METRICS_PROVIDER_REQUIRED',
+  METRICS_UNAVAILABLE: 'METRICS_UNAVAILABLE',
+  METRICS_SOURCE_CONFLICT: 'METRICS_SOURCE_CONFLICT',
+  METRICS_ORACLE_INVALID: 'METRICS_ORACLE_INVALID',
+  INVALID_FONT_AUTHORITY: 'INVALID_FONT_AUTHORITY',
+});
+
+export const LEGACY_SYNTHETIC_METRICS_ORACLE = Object.freeze({ ascentEm: 0.8, descentEm: 0.2 });
+
+export class TextLayoutError extends Error {
+  constructor(message, code, details = undefined) {
+    super(message);
+    this.name = 'TextLayoutError';
+    this.code = code;
+    this.errorCode = code;
+    if (details && typeof details === 'object') {
+      for (const key of Object.keys(details)) {
+        if (key !== 'name' && key !== 'message' && details[key] !== undefined) this[key] = details[key];
+      }
+      this.details = Object.freeze({ ...details });
+    }
+  }
+}
+
+function layoutError(message, code, details = undefined) {
+  return new TextLayoutError(message, code, details);
+}
 
 export const LINE_BREAK_PROHIBIT_START = '，。、；：！？）】』」》〉〕〗〙〛｝］｡｣’”…％,.;:!?)]}%ー々ゝゞヽヾぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮゕゖヵヶ・';
 export const LINE_BREAK_PROHIBIT_END = '（【「『《〈〔〖〘〚｛［｢‘“([{<';
@@ -1458,13 +1504,112 @@ const FACE_PASSTHROUGH_KEYS = Object.freeze([
   'fontStretch', 'stretch',
 ]);
 
-function makeMetricReader(metricsProvider, fontSpec) {
-  if (!metricsProvider || typeof metricsProvider.getAdvance !== 'function') {
-    throw new TypeError('layoutText requires metricsProvider.getAdvance(face, codePoint)');
+const AUTHORITY_OPTION_KEYS = Object.freeze(['fontAuthority', 'fontShaperAuthority']);
+
+// Structural check for src/air-font/font-shaper-authority.mjs instances
+// (createFontShaperAuthority / FontShaperAuthority). Kept import-free so the
+// wx engine bundle module closure does not grow when text-layout is bundled;
+// the capability probe still requires the authority's own getCapabilities()
+// shape (namespace 'font', injected: true) so a plain metrics provider or an
+// unrelated shaper object is never mistaken for an authority.
+function isFontShaperAuthorityLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  if (typeof value.toMetricsProvider !== 'function'
+    || typeof value.getAdvance !== 'function'
+    || typeof value.getMetrics !== 'function'
+    || typeof value.getCapabilities !== 'function') {
+    return false;
   }
-  if (typeof metricsProvider.getMetrics !== 'function') {
-    throw new TypeError('layoutText requires metricsProvider.getMetrics(face)');
+  try {
+    const caps = value.getCapabilities();
+    return !!caps && typeof caps === 'object' && caps.namespace === 'font' && caps.injected === true;
+  } catch (_e) {
+    return false;
   }
+}
+
+function resolveMetricsOracle(raw) {
+  if (raw === undefined || raw === null || raw === false) return null;
+  if (raw === true) {
+    return { ascentEm: LEGACY_SYNTHETIC_METRICS_ORACLE.ascentEm, descentEm: LEGACY_SYNTHETIC_METRICS_ORACLE.descentEm };
+  }
+  if (typeof raw === 'object') {
+    const ascentEm = safeFiniteNumber(safeGet(raw, 'ascentEm'));
+    const descentEm = safeFiniteNumber(safeGet(raw, 'descentEm'));
+    if (Number.isFinite(ascentEm) && ascentEm >= 0 && Number.isFinite(descentEm) && descentEm >= 0) {
+      return { ascentEm, descentEm };
+    }
+  }
+  throw layoutError(
+    'layoutText metricsOracle must be true or { ascentEm, descentEm } with finite non-negative numbers',
+    TEXT_LAYOUT_ERROR.METRICS_ORACLE_INVALID,
+    { oracleType: typeof raw },
+  );
+}
+
+function resolveLayoutMetricsProvider(opts) {
+  const provider = opts.metricsProvider;
+  const authorities = [];
+  for (const key of AUTHORITY_OPTION_KEYS) {
+    const value = opts[key];
+    if (value !== undefined && value !== null) authorities.push({ key, value });
+  }
+  if (authorities.length === 2 && authorities[0].value !== authorities[1].value) {
+    throw layoutError(
+      'layoutText received conflicting fontAuthority and fontShaperAuthority options',
+      TEXT_LAYOUT_ERROR.METRICS_SOURCE_CONFLICT,
+      { sources: authorities.map((entry) => entry.key) },
+    );
+  }
+  const authorityOption = authorities.length > 0 ? authorities[0] : null;
+  const hasProvider = provider !== undefined && provider !== null;
+  if (hasProvider && authorityOption && provider !== authorityOption.value) {
+    throw layoutError(
+      `layoutText received both metricsProvider and ${authorityOption.key}; pass exactly one metrics source`,
+      TEXT_LAYOUT_ERROR.METRICS_SOURCE_CONFLICT,
+      { sources: ['metricsProvider', authorityOption.key] },
+    );
+  }
+  if (hasProvider) {
+    return isFontShaperAuthorityLike(provider) ? provider.toMetricsProvider() : provider;
+  }
+  if (authorityOption) {
+    if (!isFontShaperAuthorityLike(authorityOption.value)) {
+      throw layoutError(
+        `layoutText ${authorityOption.key} must be a FontShaperAuthority created by createFontShaperAuthority(...)`,
+        TEXT_LAYOUT_ERROR.INVALID_FONT_AUTHORITY,
+        { source: authorityOption.key, valueType: typeof authorityOption.value },
+      );
+    }
+    return authorityOption.value.toMetricsProvider();
+  }
+  throw layoutError(
+    'layoutText requires metricsProvider.getAdvance(face, codePoint) and metricsProvider.getMetrics(face) (or a font-shaper authority)',
+    TEXT_LAYOUT_ERROR.METRICS_PROVIDER_REQUIRED,
+  );
+}
+
+function makeMetricReader(metricsProviderInput, fontSpec, options = {}) {
+  // A FontShaperAuthority is normalized through its own provider adapter so
+  // its face-size guard, NO_FACE / DISPOSED / ENGINE_STATE_CONFLICT errors and
+  // parsed-face metrics reach layoutText unchanged (fail-closed).
+  const metricsProvider = isFontShaperAuthorityLike(metricsProviderInput)
+    ? metricsProviderInput.toMetricsProvider()
+    : metricsProviderInput;
+  if (!metricsProvider || typeof metricsProvider.getAdvance !== 'function'
+    || typeof metricsProvider.getMetrics !== 'function') {
+    throw layoutError(
+      'layoutText requires metricsProvider.getAdvance(face, codePoint) and metricsProvider.getMetrics(face) (or a font-shaper authority)',
+      TEXT_LAYOUT_ERROR.METRICS_PROVIDER_REQUIRED,
+      {
+        hasGetAdvance: Boolean(metricsProvider && typeof metricsProvider.getAdvance === 'function'),
+        hasGetMetrics: Boolean(metricsProvider && typeof metricsProvider.getMetrics === 'function'),
+      },
+    );
+  }
+  const metricsOracle = options.metricsOracle && typeof options.metricsOracle === 'object'
+    ? options.metricsOracle
+    : null;
 
   const family = fontSpec.family !== undefined ? fontSpec.family : fontSpec.fontFamily;
   const rawWeight = fontSpec.weight !== undefined ? fontSpec.weight : fontSpec.fontWeight;
@@ -1559,13 +1704,19 @@ function makeMetricReader(metricsProvider, fontSpec) {
         : metricsProvider.getAdvance(cp);
     }
     const v = raw && typeof raw === 'object' && raw.advance !== undefined ? raw.advance : raw;
-    const n = Number(v);
-    const result = Number.isFinite(n) ? n : 0;
-    advanceCache.set(cp, result);
+    const n = safeFiniteNumber(v);
+    if (!Number.isFinite(n)) {
+      throw layoutError(
+        `layoutText metricsProvider.getAdvance returned a non-finite advance for U+${Number(cp).toString(16).toUpperCase()}: ${String(v)}`,
+        TEXT_LAYOUT_ERROR.METRICS_UNAVAILABLE,
+        { field: 'advance', codePoint: cp },
+      );
+    }
+    advanceCache.set(cp, n);
     if (haveResolvedFontId) {
       fontIdCache.set(cp, resolvedFontId === null || resolvedFontId === undefined ? null : String(resolvedFontId));
     }
-    return result;
+    return n;
   };
   const getFontId = (cp) => {
     const cachedId = fontIdCache.get(cp);
@@ -1592,10 +1743,16 @@ function makeMetricReader(metricsProvider, fontSpec) {
       const cached = kernCache.get(cacheKey);
       if (cached !== undefined) return cached;
       const raw = takesFace ? metricsProvider.getKern(face, a, b) : metricsProvider.getKern(a, b);
-      const n = Number(raw);
-      const result = Number.isFinite(n) ? n : 0;
-      kernCache.set(cacheKey, result);
-      return result;
+      const n = safeFiniteNumber(raw);
+      if (!Number.isFinite(n)) {
+        throw layoutError(
+          `layoutText metricsProvider.getKern returned a non-finite kern for U+${Number(a).toString(16).toUpperCase()}/U+${Number(b).toString(16).toUpperCase()}: ${String(raw)}`,
+          TEXT_LAYOUT_ERROR.METRICS_UNAVAILABLE,
+          { field: 'kern', left: a, right: b },
+        );
+      }
+      kernCache.set(cacheKey, n);
+      return n;
     };
   } else if (typeof metricsProvider.kern === 'function') {
     const kernCache = new Map();
@@ -1603,9 +1760,17 @@ function makeMetricReader(metricsProvider, fontSpec) {
       const cacheKey = a * 0x110000 + b;
       const cached = kernCache.get(cacheKey);
       if (cached !== undefined) return cached;
-      const result = Number(metricsProvider.kern(a, b)) || 0;
-      kernCache.set(cacheKey, result);
-      return result;
+      const raw = metricsProvider.kern(a, b);
+      const n = safeFiniteNumber(raw);
+      if (!Number.isFinite(n)) {
+        throw layoutError(
+          `layoutText metricsProvider.kern returned a non-finite kern for U+${Number(a).toString(16).toUpperCase()}/U+${Number(b).toString(16).toUpperCase()}: ${String(raw)}`,
+          TEXT_LAYOUT_ERROR.METRICS_UNAVAILABLE,
+          { field: 'kern', left: a, right: b },
+        );
+      }
+      kernCache.set(cacheKey, n);
+      return n;
     };
   }
 
@@ -1618,22 +1783,56 @@ function makeMetricReader(metricsProvider, fontSpec) {
 
   const fontSizePx = fontSpec.sizePx;
   // 若 provider 返回的是未缩放的字体单位（带 unitsPerEm 且数值明显超出 px 范围），按比例换算到 px
-  const upem = Number(metrics.unitsPerEm);
-  const rawMetricsSize = metrics.sizePx !== undefined ? Number(metrics.sizePx) : (metrics.fontSizePx !== undefined ? Number(metrics.fontSizePx) : NaN);
-  const looksLikeFontUnits = Number.isFinite(upem) && upem > 0
+  const upem = safeFiniteNumber(metrics.unitsPerEm);
+  const rawMetricsSize = metrics.sizePx !== undefined
+    ? safeFiniteNumber(metrics.sizePx)
+    : (metrics.fontSizePx !== undefined ? safeFiniteNumber(metrics.fontSizePx) : NaN);
+  const ascentValue = rawAsc === undefined || rawAsc === null ? NaN : safeFiniteNumber(rawAsc);
+  const descentValue = rawDesc === undefined || rawDesc === null ? NaN : safeFiniteNumber(rawDesc);
+  const haveAscent = Number.isFinite(ascentValue);
+  const haveDescent = Number.isFinite(descentValue);
+  const looksLikeFontUnits = haveAscent && Number.isFinite(upem) && upem > 0
     && metrics.ascentPx === undefined && metrics.ascenderPx === undefined
-    && Number.isFinite(Number(rawAsc)) && Math.abs(Number(rawAsc)) > fontSizePx * 2.5;
+    && Math.abs(ascentValue) > fontSizePx * 2.5;
   const unitScale = looksLikeFontUnits ? (Number.isFinite(rawMetricsSize) && rawMetricsSize > 0 ? rawMetricsSize : fontSizePx) / upem : 1;
 
-  const ascentPx = Number.isFinite(Number(rawAsc)) ? Math.abs(Number(rawAsc)) * unitScale : fontSizePx * 0.8;
-  let descentPx = (Number.isFinite(Number(rawDesc)) ? Number(rawDesc) : fontSizePx * 0.2) * unitScale;
-  if (descentPx < 0) descentPx = -descentPx; // 支持 provider 返回正的幅值或 hhea 负 descender
+  // Fail-closed missing-metric policy: ascent/descent come from the provider.
+  // The legacy 0.8em/0.2em synthetic guess is only ever used when the caller
+  // explicitly passes a metricsOracle (test oracle) and the provider has no
+  // usable values. Never mix provider values with oracle ratios.
+  let ascentPx;
+  let descentPx;
+  let syntheticMetrics = false;
+  let syntheticMetricsOracle = null;
+  if (haveAscent && haveDescent) {
+    ascentPx = Math.abs(ascentValue) * unitScale;
+    descentPx = Math.abs(descentValue) * unitScale; // 支持 provider 返回正的幅值或 hhea 负 descender
+  } else if (metricsOracle) {
+    ascentPx = fontSizePx * metricsOracle.ascentEm;
+    descentPx = fontSizePx * metricsOracle.descentEm;
+    syntheticMetrics = true;
+    syntheticMetricsOracle = { ascentEm: metricsOracle.ascentEm, descentEm: metricsOracle.descentEm };
+  } else {
+    const missing = [];
+    if (!haveAscent) missing.push('ascent');
+    if (!haveDescent) missing.push('descent');
+    throw layoutError(
+      `layoutText metricsProvider.getMetrics(face) did not provide finite ${missing.join('/')}: refusing the synthetic em fallback (supply provider metrics or an explicit metricsOracle test oracle)`,
+      TEXT_LAYOUT_ERROR.METRICS_UNAVAILABLE,
+      {
+        missing,
+        ascentPresent: rawAsc !== undefined && rawAsc !== null,
+        descentPresent: rawDesc !== undefined && rawDesc !== null,
+      },
+    );
+  }
 
-  const rawLineGap = metrics.lineGap !== undefined ? Number(metrics.lineGap) : (metrics.lineGapPx !== undefined ? Number(metrics.lineGapPx) : 0);
+  const rawLineGap = metrics.lineGap !== undefined ? safeFiniteNumber(metrics.lineGap)
+    : (metrics.lineGapPx !== undefined ? safeFiniteNumber(metrics.lineGapPx) : 0);
   const lineGapPx = Number.isFinite(rawLineGap) ? rawLineGap : 0;
-  const lhCandidate = metrics.lineHeightPx !== undefined ? Number(metrics.lineHeightPx)
-    : (metrics.normalLineHeight !== undefined ? Number(metrics.normalLineHeight)
-      : (metrics.lineHeight !== undefined && typeof metrics.lineHeight === 'number' ? Number(metrics.lineHeight) : NaN));
+  const lhCandidate = metrics.lineHeightPx !== undefined ? safeFiniteNumber(metrics.lineHeightPx)
+    : (metrics.normalLineHeight !== undefined ? safeFiniteNumber(metrics.normalLineHeight)
+      : (metrics.lineHeight !== undefined && typeof metrics.lineHeight === 'number' ? safeFiniteNumber(metrics.lineHeight) : NaN));
   const naturalLineHeightPx = Number.isFinite(lhCandidate) && lhCandidate > 0
     ? lhCandidate
     : (ascentPx + descentPx + (lineGapPx > 0 ? lineGapPx : 0));
@@ -1647,6 +1846,8 @@ function makeMetricReader(metricsProvider, fontSpec) {
     descentPx,
     lineGapPx,
     naturalLineHeightPx,
+    syntheticMetrics,
+    syntheticMetricsOracle,
   };
 }
 
@@ -1665,7 +1866,8 @@ export function layoutText(options = {}) {
     || (typeof fontKerningOpt === 'string' && fontKerningOpt.trim().toLowerCase() === 'none');
   const includeKerning = !fontKerningDisabled && opts.includeKerning !== false && opts.kerning !== false;
 
-  const reader = makeMetricReader(opts.metricsProvider, { ...font, sizePx: fontSizePx });
+  const metricsOracle = resolveMetricsOracle(opts.metricsOracle);
+  const reader = makeMetricReader(resolveLayoutMetricsProvider(opts), { ...font, sizePx: fontSizePx }, { metricsOracle });
   const ascentPx = reader.ascentPx;
   const descentPx = reader.descentPx;
   // lineHeightPx 严格按像素（不把 (0,4) 小数当倍数）；无单位倍数只用于 opts.lineHeight。
@@ -2059,6 +2261,9 @@ export function layoutText(options = {}) {
     letterSpacing,
     wordSpacing,
     ...(tabStops ? { tabSize: tabSizePx } : {}),
+    ...(reader.syntheticMetrics
+      ? { syntheticMetrics: true, syntheticMetricsOracle: reader.syntheticMetricsOracle }
+      : {}),
   };
 }
 
