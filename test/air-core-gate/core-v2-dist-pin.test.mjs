@@ -1,0 +1,373 @@
+// M211: pin test for the committed core ABI v2 artifact
+// crates/audit-core/dist-v2/audit_core.wasm (+ deterministic .wasm.br twin +
+// manifest), built with `build-wasm.mjs --abi 2 --deterministic` from the
+// `abi-v2` Cargo feature (M199 §7 dual-artifact compatibility window C1):
+//   157 exports = 154 functions + memory / __data_end / __heap_base,
+//   0 imports, ABI version 2, capabilities 0xffe (bits 1..11).
+// The committed v1 dist/ artifact stays the default profile (112 exports /
+// 109 functions / ABI 1 / caps 0x7e) and is not touched by M211.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { brotliDecompressSync } from 'node:zlib';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import {
+  EXPECTED_EXPORT_COUNT_V2,
+  GATE_SCHEMA,
+  evaluateCoreGate,
+  formatReport,
+} from '../../tools/air-core-gate/core-gate.mjs';
+import { validateCoreManifest } from '../../tools/wasm-pack/core-pack.mjs';
+import { verifyCoreWasm } from '../../crates/audit-core/scripts/verify-wasm.mjs';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
+const CORE_V2_DIST = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist-v2', 'audit_core.wasm');
+const CORE_V2_BR_DIST = `${CORE_V2_DIST}.br`;
+const CORE_V2_MANIFEST = path.join(path.dirname(CORE_V2_DIST), 'wasm-core-pack.manifest.json');
+const CORE_V1_DIST = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const VERIFY_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'verify-wasm.mjs');
+const BUILD_CLI = path.join(AUDIT_DIR, 'crates', 'audit-core', 'scripts', 'build-wasm.mjs');
+const CHECK_CORE_CLI = path.join(AUDIT_DIR, 'tools', 'air-core-gate', 'check-core.mjs');
+
+const PINNED_ABI_VERSION_V2 = 2;
+const PINNED_CAPABILITIES_V2 = 0xffe;
+const PINNED_EXPORT_COUNTS_V2 = {
+  anim: 12,
+  core: 2,
+  font: 15,
+  hit: 11,
+  host: 3,
+  layout: 40,
+  render: 50,
+  style: 15,
+  svg: 9,
+};
+
+function readBytes(target, label) {
+  assert.equal(fs.existsSync(target), true, `${label} must exist: ${target}`);
+  const bytes = fs.readFileSync(target);
+  assert.ok(bytes.length > 0, `${label} must be non-empty`);
+  return bytes;
+}
+
+function runNode(script, args, timeout = 60000) {
+  return spawnSync(process.execPath, [script, ...args], {
+    cwd: AUDIT_DIR,
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    timeout,
+  });
+}
+
+test('M211 core ABI v2 dist pin: gate passes on real dist-v2 artifact (157 exports, abi 2, caps 0xffe) with committed brotli twin', async () => {
+  const bytes = readBytes(CORE_V2_DIST, 'committed dist-v2 wasm');
+  const brBytes = readBytes(CORE_V2_BR_DIST, 'committed dist-v2 brotli twin');
+  const report = await evaluateCoreGate(bytes, {
+    inputLabel: 'audit_core.wasm',
+    abi: 2,
+    brMode: 'auto',
+    brBytes,
+    brLabel: 'audit_core.wasm.br',
+    probeAbi: true,
+  });
+
+  assert.equal(report.schema, GATE_SCHEMA);
+  assert.equal(report.pass, true, JSON.stringify(report.failures));
+  assert.deepEqual(report.failures, []);
+  assert.deepEqual(
+    report.checks.map((c) => `${c.name}=${c.ok}`),
+    [
+      'header=true',
+      'parse=true',
+      'imports=true',
+      'memory=true',
+      'exports=true',
+      'structure=true',
+      'brTwin=true',
+      'abiProbe=true',
+    ],
+  );
+  assert.equal(report.input.label, 'audit_core.wasm');
+  assert.equal(report.input.bytes, bytes.length);
+  assert.equal(report.header.magicOk, true);
+  assert.equal(report.header.version, 1);
+  assert.equal(report.header.versionOk, true);
+  assert.equal(report.imports.count, 0);
+  assert.deepEqual(report.imports.entries, []);
+
+  assert.equal(report.memory.count, 1);
+  assert.equal(report.memory.exportedCount, 1);
+  assert.equal(report.memory.entries.length, 1);
+  assert.equal(report.memory.entries[0].imported, false);
+  assert.equal(report.memory.entries[0].memory64, false);
+  assert.equal(report.memory.entries[0].shared, false);
+
+  assert.equal(EXPECTED_EXPORT_COUNT_V2, 157);
+  assert.equal(report.exports.expectedCount, 157);
+  assert.equal(report.exports.actualCount, 157);
+  assert.equal(report.exports.uniqueActualCount, 157);
+  assert.deepEqual(report.exports.missing, []);
+  assert.deepEqual(report.exports.extra, []);
+  assert.deepEqual(report.exports.kindMismatches, []);
+  assert.deepEqual(report.exports.duplicates, []);
+  for (const [ns, expected] of Object.entries(PINNED_EXPORT_COUNTS_V2)) {
+    assert.deepEqual(
+      report.exports.namespaces[ns],
+      { expected, present: expected },
+      `namespace ${ns} must be fully present`,
+    );
+  }
+  assert.deepEqual(
+    Object.keys(report.exports.namespaces).sort(),
+    Object.keys(PINNED_EXPORT_COUNTS_V2).sort(),
+  );
+
+  assert.deepEqual(report.abiProfile, {
+    abi: 2,
+    abiVersion: PINNED_ABI_VERSION_V2,
+    capabilities: PINNED_CAPABILITIES_V2,
+  });
+  assert.deepEqual(report.abiProbe, {
+    status: 'ok',
+    abiVersion: PINNED_ABI_VERSION_V2,
+    capabilities: PINNED_CAPABILITIES_V2,
+    error: null,
+  });
+
+  assert.equal(report.brTwin.mode, 'auto');
+  assert.equal(report.brTwin.label, 'audit_core.wasm.br');
+  assert.equal(report.brTwin.status, 'ok');
+  assert.equal(report.brTwin.roundTripOk, true);
+  assert.equal(report.brTwin.bytes, brBytes.length);
+  assert.equal(report.brTwin.compressedBytes, brBytes.length);
+  assert.equal(report.brTwin.decompressedBytes, bytes.length);
+  assert.equal(report.brTwin.originalBytes, bytes.length);
+  assert.ok(brBytes.length < bytes.length, 'brotli twin must be smaller than the raw wasm');
+  assert.deepEqual(brotliDecompressSync(brBytes), bytes);
+
+  assert.deepEqual(report.structure, {
+    sectionOrderErrors: [],
+    exportIndexErrors: [],
+    importTypeIndexErrors: [],
+    codeCountErrors: [],
+    startIndexErrors: [],
+    globalTypeErrors: [],
+    globalInitOperandErrors: [],
+    globalInitTypeMismatches: [],
+  });
+
+  const text = formatReport(report);
+  assert.match(text, /pass=true/);
+  assert.match(text, /imports=0 memories=1/);
+  assert.match(text, /exports expected=157 actual=157/);
+  assert.match(text, /brTwin mode=auto status=ok/);
+  assert.match(text, /abiProbe status=ok abiVersion=2 capabilities=4094/);
+});
+
+test('M211 core ABI v2 dist pin: required brotli mode passes with the committed twin and fails without it', async () => {
+  const bytes = readBytes(CORE_V2_DIST, 'committed dist-v2 wasm');
+  const brBytes = readBytes(CORE_V2_BR_DIST, 'committed dist-v2 brotli twin');
+  const withTwin = await evaluateCoreGate(bytes, {
+    inputLabel: 'audit_core.wasm',
+    abi: 2,
+    brMode: 'required',
+    brBytes,
+    brLabel: 'audit_core.wasm.br',
+    probeAbi: true,
+  });
+  assert.equal(withTwin.pass, true, JSON.stringify(withTwin.failures));
+  assert.equal(withTwin.brTwin.mode, 'required');
+  assert.equal(withTwin.brTwin.status, 'ok');
+  assert.equal(withTwin.brTwin.roundTripOk, true);
+
+  // Mutation tooth: removing the twin bytes flips pass to false.
+  const withoutTwin = await evaluateCoreGate(bytes, {
+    inputLabel: 'audit_core.wasm',
+    abi: 2,
+    brMode: 'required',
+    probeAbi: true,
+  });
+  assert.equal(withoutTwin.pass, false);
+  assert.equal(withoutTwin.brTwin.status, 'missing-required');
+});
+
+test('M211 core ABI v2 dist pin: committed .wasm.br twin round-trips and matches the core-pack manifest', () => {
+  const bytes = readBytes(CORE_V2_DIST, 'committed dist-v2 wasm');
+  const brBytes = readBytes(CORE_V2_BR_DIST, 'committed dist-v2 brotli twin');
+  assert.deepEqual(brotliDecompressSync(brBytes), bytes);
+
+  assert.equal(fs.existsSync(CORE_V2_MANIFEST), true, `committed dist-v2 manifest must exist: ${CORE_V2_MANIFEST}`);
+  const manifest = JSON.parse(fs.readFileSync(CORE_V2_MANIFEST, 'utf8').replace(/\r\n?/g, '\n'));
+  assert.equal(manifest.schemaVersion, 'audit-wasm-core-pack/1');
+  assert.equal(manifest.core, 'audit_core.wasm');
+  assert.equal(manifest.pass, true);
+  assert.equal(manifest.budgetsPass, true);
+  assert.equal(manifest.fileCount, 1);
+  assert.equal(manifest.files[0].input, 'audit_core.wasm');
+  assert.equal(manifest.files[0].output, 'audit_core.wasm.br');
+  assert.equal(manifest.files[0].roundTrip, 'ok');
+  assert.equal(manifest.files[0].originalBytes, bytes.length);
+  assert.equal(manifest.files[0].compressedBytes, brBytes.length);
+
+  const check = validateCoreManifest(manifest, {
+    readFile: (rel) => fs.readFileSync(path.join(path.dirname(CORE_V2_DIST), rel)),
+    expectedBytes: bytes,
+  });
+  assert.equal(check.ok, true, JSON.stringify(check.errors));
+  assert.equal(check.roundTripVerified, true);
+});
+
+test('M211 core ABI v2 dist pin: direct WebAssembly instantiation probes live namespace ABI versions and session lifecycles', async () => {
+  const bytes = readBytes(CORE_V2_DIST, 'committed dist-v2 wasm');
+  const module = new WebAssembly.Module(bytes);
+  assert.deepEqual(WebAssembly.Module.imports(module), []);
+
+  const exported = WebAssembly.Module.exports(module);
+  assert.equal(exported.length, 157);
+  const functionCount = exported.filter((entry) => entry.kind === 'function').length;
+  assert.equal(functionCount, 154);
+
+  const instance = await WebAssembly.instantiate(module, {});
+  const exports = instance.exports;
+  assert.equal(exports.air_core_abi_version(), 2);
+  assert.equal(exports.air_core_capabilities(), 0xffe);
+
+  // Namespace ABI versions are independent of the core ABI version.
+  assert.equal(exports.air_layout_abi_version(), 2);
+  assert.equal(exports.air_style_abi_version(), 1);
+  assert.equal(exports.air_render_abi_version(), 3);
+  assert.equal(exports.air_hit_abi_version(), 1);
+  assert.equal(exports.air_svg_abi_version(), 1);
+  assert.equal(exports.air_anim_abi_version(), 1);
+
+  // Live session lifecycle through the three new v2 namespaces (0 ok, 1 bad handle).
+  for (const prefix of ['hit', 'svg', 'anim']) {
+    const newFn = exports[`air_${prefix}_session_new`];
+    const freeFn = exports[`air_${prefix}_session_free`];
+    assert.equal(typeof newFn, 'function', `air_${prefix}_session_new`);
+    assert.equal(typeof freeFn, 'function', `air_${prefix}_session_free`);
+    const handle = newFn();
+    assert.ok(Number.isInteger(handle) && handle > 0, `air_${prefix}_session_new must return a nonzero handle`);
+    assert.equal(freeFn(handle), 0, `air_${prefix}_session_free(handle)`);
+    assert.equal(freeFn(handle), 1, `air_${prefix}_session_free double free`);
+  }
+
+  // The four v1 namespaces keep their v1 session behavior in the v2 core.
+  const layoutHandle = exports.air_layout_session_new();
+  assert.ok(Number.isInteger(layoutHandle) && layoutHandle > 0);
+  exports.air_layout_session_free(layoutHandle);
+  const styleHandle = exports.air_style_session_new();
+  assert.ok(Number.isInteger(styleHandle) && styleHandle > 0);
+  exports.air_style_session_free(styleHandle);
+  const renderHandle = exports.air_render_session_new();
+  assert.ok(Number.isInteger(renderHandle) && renderHandle > 0);
+  assert.equal(exports.air_render_session_free(renderHandle), 1);
+
+  // Additive layout / render abi-v2 exports are live and callable.
+  assert.equal(exports.air_layout_glyphs_stride(), 64);
+  assert.equal(exports.air_layout_glyphs_count(0), 0);
+  assert.equal(exports.air_layout_text_out_len(0), 0);
+  assert.equal(exports.air_render_clip_table_height(0), 0);
+  assert.equal(exports.air_render_clip_table_len(0), 0);
+  assert.equal(exports.air_render_draw_item_count(0), 0);
+});
+
+test('M211 core ABI v2 dist pin: verify-wasm / build-wasm --verify-only / check-core CLI agree on dist-v2', () => {
+  const bytes = readBytes(CORE_V2_DIST, 'committed dist-v2 wasm');
+
+  const summarize = verifyCoreWasm(bytes, { abi: 2 });
+  assert.equal(summarize.abi, 2);
+  assert.equal(summarize.exportCount, 157);
+  assert.equal(summarize.functions.length, 154);
+  assert.equal(summarize.abiVersion, 2);
+  assert.equal(summarize.capabilities, 0xffe);
+  assert.equal(summarize.imports, 0);
+  assert.equal(summarize.memories, 1);
+  assert.throws(() => verifyCoreWasm(bytes, { abi: 1 }), /function export mismatch: expected 109, got 154/);
+
+  const verifyCli = runNode(VERIFY_CLI, ['--abi', '2', CORE_V2_DIST]);
+  assert.equal(verifyCli.status, 0, `${verifyCli.stdout}\n${verifyCli.stderr}`);
+  const verifyJson = JSON.parse(verifyCli.stdout);
+  assert.equal(verifyJson.abi, 2);
+  assert.equal(verifyJson.exportCount, 157);
+  assert.equal(verifyJson.functions.length, 154);
+  assert.equal(verifyJson.abiVersion, 2);
+  assert.equal(verifyJson.capabilities, 0xffe);
+
+  const buildCli = runNode(BUILD_CLI, ['--verify-only', '--abi', '2']);
+  assert.equal(buildCli.status, 0, `${buildCli.stdout}\n${buildCli.stderr}`);
+  const buildJson = JSON.parse(buildCli.stdout);
+  assert.equal(buildJson.mode, 'verify-only');
+  assert.equal(buildJson.abi, 2);
+  assert.equal(buildJson.exportCount, 157);
+  assert.equal(buildJson.abiVersion, 2);
+  assert.equal(buildJson.capabilities, 0xffe);
+
+  const gateCli = runNode(CHECK_CORE_CLI, [CORE_V2_DIST, '--abi', '2', '--br-required', '--probe-abi']);
+  assert.equal(gateCli.status, 0, `${gateCli.stdout}\n${gateCli.stderr}`);
+  assert.match(gateCli.stdout, /abiProfile abi=2 abiVersion=2 capabilities=4094/);
+  assert.match(gateCli.stdout, /exports expected=157 actual=157/);
+  assert.match(gateCli.stdout, /brTwin mode=required status=ok/);
+  assert.match(gateCli.stdout, /abiProbe status=ok abiVersion=2 capabilities=4094/);
+});
+
+test('M211 v1 dist unchanged: committed v1 artifact still pins 112 exports / abi 1 / 0x7e and carries no v2 exports', async () => {
+  const v1Bytes = readBytes(CORE_V1_DIST, 'committed v1 dist wasm');
+  const v2Bytes = readBytes(CORE_V2_DIST, 'committed dist-v2 wasm');
+  assert.notDeepEqual(v1Bytes, v2Bytes, 'v1 and v2 artifacts must be distinct builds');
+
+  const v1 = verifyCoreWasm(v1Bytes, { abi: 1 });
+  assert.equal(v1.abi, 1);
+  assert.equal(v1.exportCount, 112);
+  assert.equal(v1.functions.length, 109);
+  assert.equal(v1.abiVersion, 1);
+  assert.equal(v1.capabilities, 0x7e);
+  assert.equal(v1.imports, 0);
+  assert.equal(v1.memories, 1);
+  assert.throws(() => verifyCoreWasm(v1Bytes, { abi: 2 }), /function export mismatch: expected 154, got 109/);
+
+  const report = await evaluateCoreGate(v1Bytes, { probeAbi: true });
+  assert.equal(report.pass, true, JSON.stringify(report.failures));
+  assert.equal(report.exports.expectedCount, 112);
+  assert.equal(report.exports.actualCount, 112);
+  assert.deepEqual(report.abiProbe, {
+    status: 'ok',
+    abiVersion: 1,
+    capabilities: 0x7e,
+    error: null,
+  });
+
+  const { instance } = await WebAssembly.instantiate(v1Bytes, {});
+  const exports = instance.exports;
+  assert.equal(exports.air_core_abi_version(), 1);
+  assert.equal(exports.air_core_capabilities(), 0x7e);
+  const names = Object.keys(exports);
+  assert.equal(names.length, 112);
+  for (const added of [
+    'air_layout_glyphs_count',
+    'air_layout_set_text_options',
+    'air_layout_text_out_ptr',
+    'air_render_set_side_tables',
+    'air_render_clip_table_ptr',
+    'air_render_draw_items_ptr',
+    'air_hit_abi_version',
+    'air_svg_abi_version',
+    'air_anim_abi_version',
+  ]) {
+    assert.equal(names.includes(added), false, `v1 dist must not export ${added}`);
+  }
+  // Since M211 only added the opt-in `abi-v2` feature, the default v1
+  // profile keeps its exact export surface: 112 = 109 functions + 3 linker.
+  const v2 = verifyCoreWasm(v2Bytes, { abi: 2 });
+  const v2FunctionNames = new Set(v2.functions);
+  const v1FunctionNames = new Set(v1.functions);
+  for (const name of v1FunctionNames) {
+    assert.ok(v2FunctionNames.has(name), `v2 artifact must preserve v1 export ${name}`);
+  }
+  assert.equal(v2FunctionNames.size - v1FunctionNames.size, 45);
+});

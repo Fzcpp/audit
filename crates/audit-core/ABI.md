@@ -1,11 +1,22 @@
-# audit-core — unified persistent core ABI contract (version 1, linked)
+# audit-core — unified persistent core ABI contract (versions 1 and 2, linked)
 
-Status: **linked**. `air_core_abi_version()` returns `1`. All four namespaces
-(layout, style, render-plan, font-shaper) are linked into this crate, so
+Status: **linked**. The default build is core ABI version 1:
+`air_core_abi_version()` returns `1`. All four v1 namespaces (layout, style,
+render-plan, font-shaper) are linked into this crate, so
 `air_core_capabilities()` returns `0x7e` and the module exports the complete
 109-function union plus the three linker exports (`memory`, `__data_end`,
 `__heap_base`) = 112 exports. This document defines that union contract,
 preserved verbatim from the four standalone crates.
+
+Core ABI version 2 (M199 §7 dual-artifact compatibility window C1, M211) is
+an opt-in Cargo feature `abi-v2` (default off): it links the additive
+layout / render-plan `abi-v2` exports and the hit-test, SVG and animation
+namespaces, producing **154 function exports + 3 linker exports = 157
+exports**, `air_core_abi_version() == 2` and `air_core_capabilities() ==
+0xffe`. The v1 sections §1–§7 and §9 stay authoritative for the default
+build; §10 specifies the additive v2 surface and its committed artifact
+`dist-v2/audit_core.wasm`. The default v1 artifact `dist/audit_core.wasm`
+stays at 112 exports / ABI 1 / capabilities `0x7e` unchanged by M211.
 
 ## 1. Module-level contract
 
@@ -343,6 +354,21 @@ node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm -
 node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_core.wasm --out crates/audit-core/dist
 ```
 
+Core ABI v2 artifact (Cargo feature `abi-v2`, committed under `dist-v2/`):
+
+```bash
+node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic
+node crates/audit-core/scripts/verify-wasm.mjs --abi 2 crates/audit-core/dist-v2/audit_core.wasm
+node crates/audit-core/scripts/build-wasm.mjs --verify-only --abi 2
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v2/audit_core.wasm --abi 2 --br-required --probe-abi
+node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audit_core.wasm --out crates/audit-core/dist-v2
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-core/Cargo.toml
+```
+
+`build-wasm.mjs --abi 2` appends `--features abi-v2` to the cargo build;
+`verify-wasm.mjs --abi 2` and `check-core.mjs --abi 2` select the 157-export
+/ ABI 2 / `0xffe` profile.
+
 ## 9. Provenance and limitations
 
 - Committed `dist/audit_core.wasm`: **1585210 B**, sha256
@@ -387,12 +413,242 @@ node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_c
   byte-level compressed copy of the wasm above.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
+- **Core ABI v2 artifact (M211), `crates/audit-core/dist-v2/`**:
+  - `dist-v2/audit_core.wasm`: **2147427 B**, sha256
+    `6d25d0783375996d75f2a5ccbcd4a56a8791fb3b4e0ad4e791cc1c92195953fc`,
+    0 imports, 1 memory, 157 exports = the 154 function exports of §10 +
+    `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 2`,
+    `air_core_capabilities() == 0xffe`. Built deterministically by M211 via
+    `node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic`
+    (two fresh-target offline `--locked` builds byte-identical, both sha256
+    `6d25d0783375996d75f2a5ccbcd4a56a8791fb3b4e0ad4e791cc1c92195953fc`),
+    after linking `audit-hit-kernel` (`wasm-abi`), `audit-svg-kernel`
+    (`wasm-abi` + `core-embed`), `audit-anim-kernel` (`wasm-abi`) and the
+    layout / render-plan `abi-v2` features.
+  - `dist-v2/audit_core.wasm.br`: **544724 B**, sha256
+    `499e16ab6dc4a16949cc98387c14a5a76e0477337f28a33f88e055b2c1df031b`
+    (brotli quality 11 / lgwin 22 / generic, ratio 0.2537 vs the 2147427 B
+    raw wasm), generated deterministically by
+    `node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audit_core.wasm --out crates/audit-core/dist-v2`
+    with committed manifest `dist-v2/wasm-core-pack.manifest.json` (schema
+    `audit-wasm-core-pack/1`). The twin decompresses byte-identically to
+    `dist-v2/audit_core.wasm`; `test/air-core-gate/core-v2-dist-pin.test.mjs`
+    pins presence, round-trip in `auto` and `required` modes, the manifest,
+    the live ABI probe and the CLI gates.
+  - The committed v1 artifact `dist/audit_core.wasm` (1585210 B, sha256
+    `4a937cbcddf02979a08ec1fcbd49369826b4461d765a7c9da5145448a94bc7a7`)
+    and its twin `dist/audit_core.wasm.br` (433649 B, sha256
+    `5cc15a7c4d3e3b59a21310f11120b51380beb587fd75260b3e86b3397ce38fe4`)
+    are unchanged by M211; the `abi-v2` Cargo feature is default off, so
+    the default build still produces 112 exports / ABI 1 / `0x7e`.
 - Byte determinism is verified for two fresh `CARGO_TARGET_DIR` offline
   `--locked` rebuilds of the same source tree at the same path. Builds from
   different source paths are not byte-identical (embedded source paths; see
   `.github/workflows/pr-gate.yml` M1406 note), so cross-path consumers verify
   the export surface and ABI behavior instead of a byte hash.
 - Not yet implemented in this build: the JS loader (separate scope) and any
-  browser/wx runtime wiring. All four namespaces are linked and export their
+  browser/wx runtime wiring. All four v1 namespaces (and under feature
+  `abi-v2` the three additional v2 namespaces) are linked and export their
   C ABI over the shared linear memory; loading behavior in browser or wx
   hosts is not proved by the Rust build or the static gate.
+
+## 10. Core ABI v2 (Cargo feature `abi-v2`, default off; M199 §7, M211)
+
+Core ABI version 2 is a strictly additive profile selected at compile time
+by Cargo feature `abi-v2` (default off; `default = []`). `ABI_VERSION` is
+`2`, `air_core_abi_version()` returns `2`, and `air_core_capabilities()`
+returns `0xffe`. The default build without the feature remains core ABI
+version 1 (`112` exports, `0x7e`) exactly as specified in §1–§7.
+
+### 10.1 Cargo feature wiring
+
+- `audit-layout-kernel/abi-v2`: enables the 6 additive CAP_TEXT exports.
+- `audit-render-plan-kernel/abi-v2`: enables the 7 additive CAP_RENDER_EXT
+  exports.
+- `audit-hit-kernel/wasm-abi`: enables the 11 `air_hit_*` exports (the
+  dependency is linked with `default-features = false` so the v1 build
+  leaks zero `air_hit_*` symbols).
+- `audit-svg-kernel/wasm-abi` + `audit-svg-kernel/core-embed`: enables the
+  9 `air_svg_*` exports and the embedding surface (dependency linked with
+  `default-features = false`).
+- `audit-anim-kernel/wasm-abi`: enables the 12 `air_anim_*` exports
+  (dependency linked with `default-features = false`).
+
+The namespace modules `src/hit.rs`, `src/svg.rs`, `src/anim.rs` re-export
+each kernel's `core_embed` surface, pin the export-name lists below and call
+the kernel `init` hook from `init_linked_namespaces` (reachable from both
+core exports) so every C ABI export survives LTO and wasm section GC.
+
+### 10.2 Union export count under `abi-v2` (154 functions)
+
+| Namespace | Prefix | Exports | Capability bit | Source contract |
+| --- | --- | --- | --- | --- |
+| Core | `air_core_` | 2 | — | `crates/audit-core` (this document) |
+| Layout | `air_layout_` | 40 (+6) | `0x02` + `0x80` (`CAP_TEXT`) | `crates/audit-layout-kernel/src/v2_abi.rs` (`abi-v2`) |
+| Style | `air_style_` | 15 | `0x04` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
+| Render-plan | `air_render_` | 50 (+7) | `0x08` + `0x800` (`CAP_RENDER_EXT`) | `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`abi-v2`) |
+| Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
+| Hit-test | `air_hit_` | 11 | `0x100` (`CAP_HIT_TEST`) | `crates/audit-hit-kernel/src/wasm_abi.rs` (namespace ABI 1) |
+| SVG | `air_svg_` | 9 | `0x200` (`CAP_SVG`) | `crates/audit-svg-kernel/src/wasm_abi.rs` (namespace ABI 1) |
+| Animation | `air_anim_` | 12 | `0x400` (`CAP_ANIM`) | `crates/audit-anim-kernel/src/wasm_abi.rs` (namespace ABI 1) |
+| **Total** | | **154** | | 2 + 40 + 15 + 50 + 15 + 11 + 9 + 12 |
+
+157 combined exports in the integrated v2 module = 154 functions +
+`memory` + `__data_end` + `__heap_base` (the same three linker exports as
+§1.1). Export names stay verbatim from the standalone crates; the v2 surface
+is a strict superset of the 109 v1 functions.
+
+### 10.3 Capability bitmask under `abi-v2` (`air_core_capabilities`)
+
+| Bit | Mask | Constant | Meaning |
+| --- | --- | --- | --- |
+| 0 | `0x01` | reserved | RESERVED under core ABI version 2; must always be `0` |
+| 1 | `0x02` | `CAP_LAYOUT` | Layout namespace (`air_layout_*`, 40 exports with `CAP_TEXT`) |
+| 2 | `0x04` | `CAP_STYLE` | Style namespace (15 `air_style_*` exports) |
+| 3 | `0x08` | `CAP_RENDER_PLAN` | Render-plan namespace (50 exports with `CAP_RENDER_EXT`) |
+| 4 | `0x10` | `CAP_FONT` | Font-shaper namespace (15 `fs_*` exports) |
+| 5 | `0x20` | `CAP_SHARED_MEMORY` | One shared linear memory (`memory`) |
+| 6 | `0x40` | `CAP_ZERO_COPY_ARENA` | Zero-copy arena layout in use |
+| 7 | `0x80` | `CAP_TEXT` | 6 additive layout text-output exports are linked |
+| 8 | `0x100` | `CAP_HIT_TEST` | 11 `air_hit_*` exports are linked |
+| 9 | `0x200` | `CAP_SVG` | 9 `air_svg_*` exports are linked |
+| 10 | `0x400` | `CAP_ANIM` | 12 `air_anim_*` exports are linked |
+| 11 | `0x800` | `CAP_RENDER_EXT` | 7 additive render-plan exports are linked |
+| 12..31 | — | reserved | Must be `0` under core ABI version 2 |
+
+- Known mask (`KNOWN_CAPABILITIES`): `0xffe` (bits 1..11). Bit 0 is
+  reserved; bits 12..31 are reserved and must be `0`.
+- This build: `LINKED_CAPABILITIES == KNOWN_CAPABILITIES == 0xffe`.
+- `NAMESPACE_CAPABILITIES` under v2 is `0x71e` (bits for layout, style,
+  render-plan, font, hit-test, SVG and animation); `CAP_TEXT` and
+  `CAP_RENDER_EXT` are additive feature bits on the layout / render-plan
+  namespaces.
+
+### 10.4 Namespace ABI versions under `abi-v2`
+
+| Namespace | Version export | Value |
+| --- | --- | --- |
+| Core | `air_core_abi_version()` | `2` |
+| Layout | `air_layout_abi_version()` | `2` |
+| Style | `air_style_abi_version()` | `1` |
+| Render-plan | `air_render_abi_version()` | `3` |
+| Font-shaper | none | no version export among the 15 `fs_*` functions |
+| Hit-test | `air_hit_abi_version()` | `1` |
+| SVG | `air_svg_abi_version()` | `1` |
+| Animation | `air_anim_abi_version()` | `1` |
+
+### 10.5 Additive layout exports under `abi-v2` (6, `CAP_TEXT`)
+
+Source: `crates/audit-layout-kernel/src/v2_abi.rs` (`--features abi-v2`).
+
+- `air_layout_set_text_options(handle: u32, flags: u32) -> u32` — set session text options; unknown flag bits fail closed (`41`).
+- `air_layout_glyphs_stride() -> u32` — `LayoutGlyphRow` byte stride (`64`).
+- `air_layout_glyphs_count(handle: u32) -> u32` — glyph row count (`0` invalid handle / option off / no text).
+- `air_layout_glyphs_ptr(handle: u32) -> *const u8` — glyph rows pointer (`count * 64` bytes); valid until the next mutating call or `memory.grow`.
+- `air_layout_text_out_ptr(handle: u32) -> *const u8` — normalized visual UTF-8 text buffer pointer (null for invalid handle / empty buffer).
+- `air_layout_text_out_len(handle: u32) -> u32` — normalized visual text buffer byte length (`0` none/invalid).
+
+### 10.6 Additive render-plan exports under `abi-v2` (7, `CAP_RENDER_EXT`)
+
+Source: `crates/audit-render-plan-kernel/src/wasm_abi.rs` (`--features abi-v2`).
+
+- `air_render_set_side_tables(handle: u32, ptr: *const u32, word_count: u32) -> u32` — stage a complete non-canonical UST1 v1 side-table stream; validates atomically and rejects canonical streams fail-closed.
+- `air_render_clip_table_len(handle: u32) -> u32` — clip table float count (`width * height * 4`; `0` absent).
+- `air_render_clip_table_ptr(handle: u32) -> *const f32` — clip table payload pointer (gate on `clip_table_len`).
+- `air_render_clip_table_width(handle: u32) -> u32` — clip table texel width (`0` absent).
+- `air_render_clip_table_height(handle: u32) -> u32` — clip table row count (`0` absent).
+- `air_render_draw_item_count(handle: u32) -> u32` — drawable item count after composite-marker exclusion.
+- `air_render_draw_items_ptr(handle: u32) -> *const u32` — draw index map (`draw_i -> source item row index`, length `draw_item_count`).
+
+### 10.7 Hit-test namespace (11 functions, `CAP_HIT_TEST`, namespace ABI 1)
+
+Source: `crates/audit-hit-kernel/src/wasm_abi.rs`,
+`crates/audit-hit-kernel/ABI.md` (HIT1 blob layout and semantics). Status
+codes: `0` OK, `1` invalid handle, `2` invalid argument, `3` no scene,
+`4` non-finite point, `10..16` typed HIT1 decode/validation errors.
+
+- `air_hit_abi_version() -> u32` — namespace ABI version, always `1`.
+- `air_hit_session_new() -> u32` — allocate/reuse an opaque nonzero session handle (`0` on exhaustion).
+- `air_hit_session_free(handle: u32) -> u32` — free a session (`0` ok, `1` invalid handle).
+- `air_hit_input_ensure(bytes: u32) -> *mut u8` — per-namespace thread-local staging buffer pointer (64 MiB fail-closed cap, `null` above cap).
+- `air_hit_set_scene(handle: u32, ptr: *const u32, word_count: u32) -> u32` — atomically copy/decode/validate a HIT1 blob; on failure previous scene/results stay.
+- `air_hit_test(handle: u32, x: f32, y: f32, flags: u32) -> u32` — run the hit test (`flags` bit 0 = `collectAll`); returns typed status.
+- `air_hit_hit_count(handle: u32) -> u32` — number of hit node rows from the last test.
+- `air_hit_hits_ptr(handle: u32) -> *const u32` — hit node-row indices pointer (length `hit_count`; null when 0/invalid).
+- `air_hit_path_count(handle: u32) -> u32` — node rows in the topmost hit's element ancestor path.
+- `air_hit_path_ptr(handle: u32) -> *const u32` — path node-row indices pointer (`root..target`; null when 0/invalid).
+- `air_hit_last_status(handle: u32) -> u32` — typed status of the last mutating call (`1` invalid handle).
+
+### 10.8 SVG namespace (9 functions, `CAP_SVG`, namespace ABI 1)
+
+Source: `crates/audit-svg-kernel/src/wasm_abi.rs`,
+`crates/audit-svg-kernel/README.md`. Status codes: `0` OK, `1` bad handle,
+`2` invalid argument, `3` bad pointer, `4` input not set, `100..123` typed
+SVG1 decode errors, `200..203` option errors.
+
+- `air_svg_abi_version() -> u32` — namespace ABI version, always `1`.
+- `air_svg_session_new() -> u32` — create a session (1-based handle, `0` on failure).
+- `air_svg_session_free(handle: u32) -> u32` — free a session (`0` ok, `1` bad handle).
+- `air_svg_input_ensure(bytes: u32) -> *mut u8` — per-namespace staging buffer pointer (64 MiB fail-closed cap).
+- `air_svg_set_input(handle: u32, ptr: *const u32, word_count: u32) -> u32` — atomically decode/validate an SVG1 snapshot word stream.
+- `air_svg_serialize(handle: u32) -> u32` — run the standalone serializer (`0` ok, `4` no input).
+- `air_svg_output_ptr(handle: u32) -> *const u8` — serialized UTF-8 markup pointer (null when empty/bad handle).
+- `air_svg_output_len(handle: u32) -> u32` — output byte length (gate on len).
+- `air_svg_last_status(handle: u32) -> u32` — typed status of the last call.
+
+### 10.9 Animation namespace (12 functions, `CAP_ANIM`, namespace ABI 1)
+
+Source: `crates/audit-anim-kernel/src/wasm_abi.rs`,
+`crates/audit-anim-kernel/ABI.md`. Status codes: `0` OK, `1` invalid handle,
+`2` invalid argument, `3` side tables not set, `4` invalid side tables,
+`5` invalid keyframes, `6` invalid style rows.
+
+- `air_anim_abi_version() -> u32` — namespace ABI version, always `1`.
+- `air_anim_session_new() -> u32` — create a session (1-based handle, `0` on failure).
+- `air_anim_session_free(handle: u32) -> u32` — free a session (`0` ok, `1` invalid handle).
+- `air_anim_input_ensure(bytes: u32) -> *mut u8` — per-namespace staging buffer pointer (`0` on cap/allocation failure).
+- `air_anim_set_side_tables(handle: u32, ptr: *const u32, word_count: u32) -> u32` — stage a non-canonical UST1 v1 side-table stream with `animations` rows.
+- `air_anim_set_keyframes(handle: u32, ptr: *const u32, word_count: u32) -> u32` — stage a KEY1 keyframes blob.
+- `air_anim_sample(handle: u32, time_ms: f64, styles_ptr: *const u32, style_word_count: u32, tree_ptr: *const u32, node_word_count: u32, flags: u32) -> u32` — sample animated/transition styles at `time_ms`.
+- `air_anim_styles_ptr(handle: u32) -> *const u32` — sampled 128-word StyleRecord v2 rows pointer (`0` when empty/invalid).
+- `air_anim_styles_count(handle: u32) -> u32` — sampled row count.
+- `air_anim_side_tables_ptr(handle: u32) -> *const u32` — output UST1 words pointer (`0` when empty/invalid).
+- `air_anim_side_tables_word_count(handle: u32) -> u32` — output UST1 word count (`0` when no override).
+- `air_anim_last_status(handle: u32) -> u32` — status of the last mutating call (`1` invalid handle).
+
+### 10.10 Shared-memory, lifetime and fail-closed rules
+
+All v2 namespaces share the same single `memory` export and follow §1.5 and
+§1.7: hosts must recreate typed-array views after any call that can grow
+memory; zero-length inputs never dereference pointers; callers gate every
+read on the matching count/length getter; handles are namespace-scoped
+nonzero `u32`s (`0` invalid); invalid handles, null/misaligned pointers,
+out-of-range lengths and protocol violations fail closed with typed status
+codes. The hit, SVG and animation namespaces keep their own per-namespace
+thread-local staging buffers and session tables (no `CoreArena` slot change).
+
+### 10.11 Build, verification and committed v2 artifact
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-core/Cargo.toml
+node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic
+node crates/audit-core/scripts/verify-wasm.mjs --abi 2 crates/audit-core/dist-v2/audit_core.wasm
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist-v2/audit_core.wasm --abi 2 --br-required --probe-abi
+node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audit_core.wasm --out crates/audit-core/dist-v2
+```
+
+Committed `dist-v2/audit_core.wasm` (M211): **2147427 B**, sha256
+`6d25d0783375996d75f2a5ccbcd4a56a8791fb3b4e0ad4e791cc1c92195953fc`,
+0 imports, 1 memory, 157 exports (154 functions + 3 linker exports),
+`air_core_abi_version() == 2`, `air_core_capabilities() == 0xffe`;
+deterministic two-build rebuild via `build-wasm.mjs --abi 2 --deterministic`
+(both builds byte-identical). `dist-v2/audit_core.wasm.br`: **544724 B**,
+sha256 `499e16ab6dc4a16949cc98387c14a5a76e0477337f28a33f88e055b2c1df031b`
+(brotli quality 11 / lgwin 22 / generic, ratio 0.2537), with manifest
+`dist-v2/wasm-core-pack.manifest.json` (schema `audit-wasm-core-pack/1`).
+The committed v1 `dist/audit_core.wasm` (1585210 B, sha256
+`4a937cbcddf02979a08ec1fcbd49369826b4461d765a7c9da5145448a94bc7a7`) and its
+twin remain unchanged: the default profile stays 112 exports / ABI 1 /
+`0x7e`. Size and sha256 are provenance only; byte-identical rebuilds hold
+for the same source path (cross-path builds embed source paths, see §9).

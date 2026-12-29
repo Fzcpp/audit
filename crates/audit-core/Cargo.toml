@@ -5,18 +5,36 @@ name = "audit-core"
 version = "0.1.0"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
-description = "Audit unified persistent core: layout, style, render-plan and font-shaper namespaces in one wasm module with shared linear memory"
+description = "Audit unified persistent core: layout, style, render-plan and font-shaper namespaces in one wasm module with shared linear memory, plus optional core ABI v2 hit-test, SVG and animation namespaces"
+
+[features]
+default = []
+# M211: core ABI v2 (M199 §7 dual-artifact compatibility window C1). Enables
+# the additive layout/render abi-v2 exports and links the hit/svg/anim
+# namespaces (their `wasm-abi` C ABI modules). Off by default so the v1
+# artifact keeps its 112 exports / ABI 1 / capabilities 0x7e unchanged.
+abi-v2 = [
+  "audit-layout-kernel/abi-v2",
+  "audit-render-plan-kernel/abi-v2",
+  "audit-hit-kernel/wasm-abi",
+  "audit-svg-kernel/wasm-abi",
+  "audit-svg-kernel/core-embed",
+  "audit-anim-kernel/wasm-abi",
+]
 
 [lib]
 name = "audit_core"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+audit-anim-kernel = { path = "../audit-anim-kernel", default-features = false }
 audit-arena = { path = "../audit-arena" }
 audit-font-shaper = { path = "../audit-font-shaper" }
+audit-hit-kernel = { path = "../audit-hit-kernel", default-features = false }
 audit-layout-kernel = { path = "../audit-layout-kernel" }
 audit-render-plan-kernel = { path = "../audit-render-plan-kernel" }
 audit-style-kernel = { path = "../audit-style-kernel" }
+audit-svg-kernel = { path = "../audit-svg-kernel", default-features = false }
 
 [profile.release]
 opt-level = "s"
