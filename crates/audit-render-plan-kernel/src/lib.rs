@@ -27,6 +27,7 @@
 //! `STATUS_UNSUPPORTED_FEATURE`. See `ABI.md` for the full input/output
 //! layout and the gap list.
 
+pub mod core_embed;
 pub mod gradient;
 pub mod pack;
 pub mod plan;
