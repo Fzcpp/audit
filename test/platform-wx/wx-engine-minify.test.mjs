@@ -276,13 +276,18 @@ test('M475 default minify: real engine bundle is minified deterministically with
     mini.bytes < raw.bytes,
     `minified bundle ${mini.bytes} B must be smaller than the unminified bundle ${raw.bytes} B`,
   );
-  // 防回归牙：当前实测约 −34%，要求至少 −30%（若压缩器退化为 no-op 直接转红）。
+  // 防回归牙：M475 实测约 −34%，M79（语句块闭合 `}` 后换行折叠）实测约 −46.6%，
+  // 要求至少 −30%（若压缩器退化为 no-op 直接转红）。M79 归属见
+  // wx-m79-bundle-minify-hotpath-opt.test.mjs 的 45% 精确牙。
   assert.ok(
     mini.bytes <= Math.floor(raw.bytes * 0.7),
     `expected >=30% byte reduction, got ${raw.bytes} -> ${mini.bytes}`,
   );
   assert.ok(mini.minify.lineBreaksDropped > 0, 'conservative profile must drop ASI-safe line breaks');
   assert.ok(mini.minify.lineBreaksKept > 0, 'ASI-sensitive line breaks must be kept');
+  // M79: statement-block closing braces no longer keep their breaks; the kept
+  // count must stay far below the M475 ~21k (measured ~5.7k on this tree).
+  assert.ok(mini.minify.lineBreaksKept < 10000, `M79 kept breaks ${mini.minify.lineBreaksKept} must stay < 10000`);
   assert.ok(mini.minify.tokenCount > 100000, `unexpectedly low token count ${mini.minify.tokenCount}`);
   assert.ok(mini.code.split('\n').length < raw.code.split('\n').length);
 
@@ -302,11 +307,13 @@ test('M475 default minify: real engine bundle is minified deterministically with
   assert.equal(mini.moduleCount, raw.moduleCount);
   // Phase E closure with Phase B runtime v2 emission (emitter + record-v2 +
   // side-tables-core in graph; validate/codec/schema excluded):
-  // 95 loaded modules, 3 pure-barrel-only modules pruned (92 bundled)
-  // (+1 loaded/bundled: stencil-clip.mjs restored as the single stencil impl).
-  assert.equal(mini.loadedModuleCount, 96);
+  // 97 loaded modules, 3 pure-barrel-only modules pruned (94 bundled)
+  // (+1 loaded/bundled over the M475 pin: air-texture texture-manager.mjs
+  // reached via the M4 fold; +1 bundled: stencil-clip.mjs restored as the
+  // single stencil impl. Re-pinned during M79 — see wx-m79 test).
+  assert.equal(mini.loadedModuleCount, 97);
   assert.equal(mini.prunedModuleCount, 3);
-  assert.equal(mini.moduleCount, 93);
+  assert.equal(mini.moduleCount, 94);
   assert.deepEqual(mini.downgrades, raw.downgrades);
   assert.deepEqual(mini.modules, raw.modules);
 

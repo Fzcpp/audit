@@ -64,8 +64,9 @@ function sha256Hex(text) {
 
 // ---- M475：确定性纯 JS 空白/注释压缩器（零第三方依赖，纯构建期，不进运行包）----
 // 逐 token 原文切片复制，只改写 token 间空白/注释；保守 profile 仅在前一 token
-// 不可能触发 ASI/受限产生式时折叠换行，其余保留一个 LF；'all' 保留所有 token
-// 间原换行（首尾 gap 与注释按设计丢弃）。
+// 不可能触发 ASI/受限产生式时折叠换行（M79 起含语句块闭合 `}` 后、下一 token
+// 为语句起始/`}` 时的折叠，表达式值闭合的 `}` 经 AST 标记保留），其余保留一个
+// LF；'all' 保留所有 token 间原换行（首尾 gap 与注释按设计丢弃）。
 export const WHITESPACE_MINIFY_SCHEMA_VERSION = 'audit-wx-engine-whitespace-minify/1';
 
 export class WhitespaceMinifyError extends Error {
@@ -83,6 +84,23 @@ const LINE_BREAK_RE = /[\n\r\u2028\u2029]/;
 const MERGED2 = new Set([
   '++', '--', '+=', '-=', '*=', '/=', '%=', '**', '&&', '||', '==', '!=', '<=', '>=', '<<', '>>', '=>',
   '?.', '??', '/*', '//', '*/', '..', '&=', '|=', '^=', '!-',
+]);
+
+// M79: closing-brace statement boundary. A line break after a BlockStatement-
+// closing `}` (function/class/if/for/while/try/catch bodies, bare blocks) is
+// never an ASI boundary when the next token cannot continue the finished
+// statement as an expression: statement-starting keywords, the else/catch/
+// finally/while continuations of the just-closed construct, and another `}`.
+// The remaining `}` cases are expression values (object literals, function /
+// class / arrow expressions, destructuring patterns) — removing the break
+// there would glue `const f = function () {} function g () {}` into a syntax
+// error (probed: 'Unexpected token function'), so those positions are kept
+// and are identified via the token-stack pass below. `else`/`catch`/`finally`/`while`
+// need no break after `}` (`}else{`, `}while (x);` lex and parse identically).
+const STATEMENT_START_KEYWORDS = new Set([
+  'function', 'if', 'const', 'var', 'let', 'for', 'while', 'do', 'try',
+  'throw', 'return', 'class', 'switch', 'else', 'catch', 'finally',
+  'break', 'continue', 'debugger',
 ]);
 
 // 这些标点 token 之后的换行不可能是 ASI 边界，可安全折叠。
@@ -184,6 +202,128 @@ function canDropLineBreakAfter(prev) {
   return SAFE_BREAK_AFTER_PUNCT.has(prev.text);
 }
 
+// M79: token-end positions of `}` tokens that close an expression value
+// (object literals, function/class/arrow expressions, destructuring
+// patterns). A `}` at one of these positions must keep its line break (see
+// STATEMENT_START_KEYWORDS note); every other `}` closes a statement block,
+// after which a break before the next token is droppable whenever the next
+// token starts a new statement or closes an outer block.
+//
+// Classification is a single token-stack pass over the already-tokenized
+// stream (no extra parse — the minifier's own token-stream + ES2018
+// re-parse verification below stays fail-closed: a misclassified dangerous
+// drop would make the output unparseable and throw instead of emitting it).
+// Ambiguity always resolves to "expression" (keep the break), which can
+// only cost bytes, never correctness.
+const EXPRESSION_BRACE_PREV_PUNCT = new Set([
+  '(', '[', ',', ':', '?', '!', '~', '+', '-', '*', '/', '%', '**',
+  '&&', '||', '&', '|', '^', '<', '>', '<=', '>=', '==', '!=', '===', '!==',
+  '<<', '>>', '>>>', '=', '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=',
+  '>>>=', '&=', '|=', '^=', '...',
+]);
+const EXPRESSION_BRACE_PREV_KEYWORD = new Set([
+  'return', 'throw', 'case', 'typeof', 'void', 'delete', 'new', 'in',
+  'instanceof', 'yield', 'await', 'default',
+]);
+
+function isStatementStartPrev(tok) {
+  return !tok
+    || tok.text === ';' || tok.text === '{' || tok.text === '}'
+    || tok.text === 'export' || tok.text === 'default';
+}
+
+function collectExpressionBraceEnds(tokens) {
+  const ends = new Set();
+  // Matching '(' for every ')' token index (for function-body detection).
+  const parenMatch = new Map();
+  {
+    const st = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (tokens[i].text === '(' && tokens[i].type === tokTypes.parenL) st.push(i);
+      else if (tokens[i].text === ')' && tokens[i].type === tokTypes.parenR) {
+        const open = st.pop();
+        if (open !== undefined) parenMatch.set(i, open);
+      }
+    }
+  }
+  // Class-body braces (including `extends` heritage): the first '{' at
+  // paren/bracket depth zero after each `class` keyword. Expression iff the
+  // token before `class` is not statement-start position.
+  const classBodyExpr = new Map();
+  for (let i = 0; i < tokens.length; i += 1) {
+    if (tokens[i].keyword !== 'class') continue;
+    let pd = 0;
+    let bd = 0;
+    for (let j = i + 1; j < tokens.length; j += 1) {
+      const x = tokens[j].text;
+      if (x === '(' && tokens[j].type === tokTypes.parenL) pd += 1;
+      else if (x === ')' && tokens[j].type === tokTypes.parenR) pd -= 1;
+      else if (x === '[') bd += 1;
+      else if (x === ']') bd -= 1;
+      else if (x === '{' && tokens[j].type === tokTypes.braceL && pd === 0 && bd === 0) {
+        classBodyExpr.set(j, !isStatementStartPrev(tokens[i - 1] || null));
+        break;
+      } else if (x === ';' && pd === 0 && bd === 0) break;
+    }
+  }
+  // Effective token before a `function` keyword, skipping an `async` prefix.
+  const beforeFunction = (fnIndex) => {
+    const before = tokens[fnIndex - 1] || null;
+    if (before && before.text === 'async' && before.keyword === null) {
+      return tokens[fnIndex - 2] || null;
+    }
+    return before;
+  };
+  const braceStack = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token.type === tokTypes.braceL) {
+      const prev = tokens[i - 1] || null;
+      let expr;
+      if (classBodyExpr.has(i)) {
+        expr = classBodyExpr.get(i);
+      } else if (prev && prev.text === '=>') {
+        expr = true; // arrow block body: arrows are always expressions
+      } else if (prev && prev.text === ')' && prev.type === tokTypes.parenR) {
+        const openIdx = parenMatch.get(i - 1);
+        const q = openIdx !== undefined && openIdx > 0 ? tokens[openIdx - 1] : null;
+        const qq = openIdx !== undefined && openIdx > 1 ? tokens[openIdx - 2] : null;
+        if (q && q.keyword === 'function') {
+          expr = !isStatementStartPrev(beforeFunction(openIdx - 1));
+        } else if (q && qq && qq.keyword === 'function' && (q.text === '*' || q.type === tokTypes.name)) {
+          // `function name() {}` / `function* () {}`
+          expr = !isStatementStartPrev(beforeFunction(openIdx - 2));
+        } else {
+          // if/for/while/switch/with/catch heads and method bodies: the
+          // closing brace is followed by ',', '}', a member name or a
+          // statement boundary the break-drop rule already covers safely.
+          expr = false;
+        }
+      } else if (prev && prev.type === tokTypes.template && prev.text.endsWith('${')) {
+        expr = true; // object literal opening a template substitution
+      } else if (prev && (EXPRESSION_BRACE_PREV_PUNCT.has(prev.text)
+        || (prev.keyword !== null && EXPRESSION_BRACE_PREV_KEYWORD.has(prev.keyword)))) {
+        expr = true;
+      } else {
+        expr = false;
+      }
+      braceStack.push(expr);
+    } else if (token.type === tokTypes.braceR) {
+      const expr = braceStack.pop();
+      if (expr === true) ends.add(token.end);
+    }
+  }
+  return ends;
+}
+
+function canDropLineBreakBefore(prev, next, expressionBraceEnds) {
+  if (canDropLineBreakAfter(prev)) return true;
+  if (prev.text !== '}') return false;
+  if (expressionBraceEnds !== null && expressionBraceEnds.has(prev.end)) return false;
+  if (next.text === '}') return true;
+  return next.keyword !== null && STATEMENT_START_KEYWORDS.has(next.keyword);
+}
+
 export function minifyWhitespace(source, options = {}) {
   if (typeof source !== 'string') {
     throw new TypeError('minifyWhitespace: source must be a string');
@@ -208,6 +348,10 @@ export function minifyWhitespace(source, options = {}) {
     );
   }
   const originalTokens = tokenizeEs2018Script(source);
+  // M79: token-stack pass (conservative profile only) marking
+  // expression-closing braces over the tokens already in hand — no extra
+  // source parse; 'all' keeps every break regardless, so it is skipped there.
+  const expressionBraceEnds = profile === 'all' ? null : collectExpressionBraceEnds(originalTokens);
   const parts = [];
   let prev = null;
   let lineBreaksKept = 0;
@@ -228,7 +372,7 @@ export function minifyWhitespace(source, options = {}) {
         // ordinary backQuote tokens and must follow the normal gap rules below.
         sep = '';
       } else if (LINE_BREAK_RE.test(gap)) {
-        if (profile !== 'all' && canDropLineBreakAfter(prev)) {
+        if (profile !== 'all' && canDropLineBreakBefore(prev, token, expressionBraceEnds)) {
           lineBreaksDropped += 1;
           if (needsSeparator(prev, token)) {
             sep = ' ';
@@ -1310,7 +1454,12 @@ function computeSameComponentDeps(modules) {
 // 主入口：bundleEngine({ cwd, entry, rootDir, minifyWhitespace?, minifyProfile? })
 // -> 确定性的 ES2018/CommonJS bundle 元数据与源码。M475 起默认对生成源码做
 // 空白/注释压缩（minifyWhitespace: false 显式关闭；minifyProfile 默认
-// 'conservative'，可选 'all'）。
+// 'conservative'，可选 'all'）。M79：压缩前的 bundle 已由 transformModule 逐模块
+// ES2018 复解析、组装后整包亦复解析（见下方 validateEs2018Script(code, ...)
+// 'bundle'），minifyWhitespace 内部再做 token 流等值 + ES2018 复解析双校验，
+// 因此这里的第二次整包解析（minified）是冗余的（约 8 MB 全包重复解析）；
+// 保留的失败闭合由 minifyWhitespace 自身保证，删去重复解析不改变任何
+// accept/reject 结果（minified 输出的可解析性已在压缩器内证明）。
 export function bundleEngine(options = {}) {
   if (!options || typeof options !== 'object') {
     throw new TypeError('bundleEngine: options must be an object');
@@ -1561,7 +1710,10 @@ export function bundleEngine(options = {}) {
       );
     }
     finalCode = minifyResult.code;
-    validateEs2018Script(finalCode, `${relOf(entryAbs)} bundle (minified)`, 'bundle');
+    // M79: no second whole-bundle ES2018 parse here — minifyWhitespace already
+    // proved token-stream identity and ES2018 parseability of exactly this
+    // output (and the assembled `code` was validated just above). A failure
+    // inside the minifier still surfaces as WX_BUILD_ENGINE_MINIFY_FAILED.
     const bytesAfter = Buffer.byteLength(finalCode, 'utf8');
     finalBytes = bytesAfter;
     minifyMeta = {

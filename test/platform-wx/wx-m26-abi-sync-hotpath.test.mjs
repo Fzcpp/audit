@@ -42,7 +42,11 @@ function fakeExports(names) {
 }
 
 test('M26: wx export profiles exactly match current committed dist after M2 (37 layout / 18 font)', () => {
-  assert.equal(fs.statSync(LAYOUT_DIST).size, 813246, 'M2 r1 layout dist is the current provenance');
+  // Re-pinned during M79: the M49 stage-2 apply_delta rebuild moved the
+  // committed layout dist to 854643 B (37 exports / 0 imports unchanged —
+  // the export-profile assertions below are the real gate; the size is
+  // provenance only and follows M429 budget-only policy).
+  assert.equal(fs.statSync(LAYOUT_DIST).size, 854643, 'layout dist size provenance (M49 rebuild; export profiles below are the gate)');
   assert.deepEqual(distExports(LAYOUT_DIST).sort(), [...AUDIT_LAYOUT_KERNEL_EXPORTS].sort());
   assert.deepEqual(distExports(FONT_DIST).sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
   assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'].expectedExportCount, 37);
