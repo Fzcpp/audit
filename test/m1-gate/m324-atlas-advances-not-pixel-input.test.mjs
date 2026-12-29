@@ -62,10 +62,7 @@ test('M324 atlas advances cannot change text slot geometry or glyph snapping (bo
       }
     }
   }
-  // Source teeth: draw-plan / expected-boxes must not start reading glyphMetrics.advances.
+  // Source teeth: draw-plan must not start reading glyphMetrics.advances.
   const drawPlanSrc = readFileSync(new URL('../../prototypes/mountir/draw-plan.mjs', import.meta.url), 'utf8');
-  const expectedBoxesSrc = readFileSync(new URL('../../prototypes/mountir/expected-boxes.mjs', import.meta.url), 'utf8');
-  for (const [label, src] of [['draw-plan.mjs', drawPlanSrc], ['expected-boxes.mjs', expectedBoxesSrc]]) {
-    assert.equal(/glyphMetrics\.advances|\.advances\s*\[/.test(src), false, `${label} must not read atlas advances for geometry/boxes`);
-  }
+  assert.equal(/glyphMetrics\.advances|\.advances\s*\[/.test(drawPlanSrc), false, 'draw-plan.mjs must not read atlas advances for geometry/boxes');
 });

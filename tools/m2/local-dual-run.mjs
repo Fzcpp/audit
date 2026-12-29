@@ -186,9 +186,7 @@ export const PENDING_BUNDLE_INJECTION = Object.freeze({
   contract: 'bundleScript must be a self-contained JS string that installs the audit opt-in experiment arm on the unmodified original game page (no game source edits) and exposes globalThis.__auditOptinReadback() -> { installed: true, tierCounts: {...}, fallbackEventsByReason: {...}, stats?: {...} } (fallback: globalThis.__auditOptInManager.getStats() + globalThis.__auditCircuitCoordinator.snapshot()/getStats() or its fallbackEventsByReason map); install failures must set globalThis.__auditOptinInstallError',
   requiredReadback: Object.freeze(['installed', 'tierCounts', 'fallbackEventsByReason']),
   expectedGlobals: Object.freeze(['__auditOptinReadback', '__auditOptInManager', '__auditCircuitCoordinator', '__auditUnifiedCircuitCoordinator', '__auditOptinInstallError']),
-  sourceModules: Object.freeze([
-    'src/runtime/*',
-  ]),
+  sourceModules: Object.freeze([]),
   bundleBuilderHint: 'tools/m2/bundle-modules.mjs bundleModules(auditRoot, entries, globalName) + a tail that installs the opt-in manager and exposes __auditOptinReadback; game-side adapter wiring does not exist in-tree yet (M338 D15)',
   gameSourceModified: false,
   note: 'No browser-usable audit opt-in bundle exists in-tree yet; until it does this runner records the injection point and fails closed (no opt-in arm is run or claimed).',
