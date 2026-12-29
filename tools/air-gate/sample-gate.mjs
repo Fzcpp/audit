@@ -678,6 +678,13 @@ function evaluateVisualDiffObject(diff, ctx) {
       maxChannelDiff,
       inkMass,
       meanAbsDiff,
+      // M27: carry the diff's own tolerance so evaluatePixelGate can
+      // distinguish legitimate sub-tolerance residue (diffPixels 0 with
+      // magnitudes bounded by tolerance) from forged magnitudes. A
+      // diff/threshold tolerance disagreement already failed closed
+      // above; absent diff tolerance falls back to the threshold one.
+      tolerance: numOrNull(diff.tolerance)
+        ?? (typeof thresholds.tolerance === 'number' && Number.isFinite(thresholds.tolerance) ? thresholds.tolerance : 0),
     };
     const pixelThresholds = {};
     for (const key of PIXEL_THRESHOLD_KEYS) pixelThresholds[key] = thresholds[key];

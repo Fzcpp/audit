@@ -292,6 +292,12 @@ export function evaluateVisualDiffThresholds(diff, thresholds, hotspotTilesOverr
     maxChannelDiff: numOrNull(source.maxChannelDiff),
     inkMass: numOrNull(source.inkMass),
     meanAbsDiff: numOrNull(source.meanAbsDiff),
+    // M27: carry the diff's tolerance so the pixel gate can bound
+    // legitimate sub-tolerance residue instead of rejecting it (or,
+    // with tolerance 0, forged magnitudes beside diffPixels 0). A
+    // diff/threshold disagreement already failed closed above.
+    tolerance: diffTolerance
+      ?? (typeof thresholds.tolerance === 'number' && Number.isFinite(thresholds.tolerance) ? thresholds.tolerance : 0),
   };
   const statsUsable = Object.values(gateStats).every((v) => v !== null);
   if (!statsUsable) {

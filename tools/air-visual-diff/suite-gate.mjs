@@ -254,6 +254,9 @@ function readStepsPass(run) {
   const steps = Array.isArray(run.steps) ? run.steps : (report && Array.isArray(report.steps) ? report.steps : null);
   if (steps && steps.length > 0) return steps.every((s) => s && s.ok === true);
   if (report && isObjectLike(report.steps) && Array.isArray(report.steps.list)) {
+    // M27: an empty steps list is missing evidence, not a vacuous pass
+    // (`every` on [] is true). Only a non-empty all-ok list is evidence.
+    if (report.steps.list.length === 0) return null;
     return report.steps.list.every((s) => s && s.ok === true);
   }
   return null;
@@ -458,6 +461,17 @@ export function evaluateEntryResult(entry, run, screenVerdicts = []) {
     }
     const stepsPass = readStepsPass(run);
     if (stepsPass === false) reasons.push('stepsPass=false (scripted steps failed)');
+    // M27 fail-closed: an entry that declares scripted steps (stepsPath /
+    // stepsJson / steps) or an expectEvalExpr must carry measured
+    // stepsPass === true evidence. `null` (absent / non-boolean / empty
+    // steps list) previously passed silently — no evidence is not a pass.
+    const expectsSteps = Boolean(e.stepsPath)
+      || (e.stepsJson !== undefined && e.stepsJson !== null && e.stepsJson !== '')
+      || Array.isArray(e.steps)
+      || Boolean(resolveExpectEvalExpr(e));
+    if (expectsSteps && stepsPass !== true) {
+      reasons.push('steps evidence missing for entry with steps configured (fail-closed)');
+    }
     const { consoleErrorCount, pageErrorCount } = readErrorCounts(run);
     if (consoleErrorCount > 0) reasons.push(`console errors reported: ${consoleErrorCount}`);
     if (pageErrorCount > 0) reasons.push(`page errors reported: ${pageErrorCount}`);
@@ -744,28 +758,46 @@ async function evaluateScreen(entry, run, screen, compareImages) {
  * `entries` are evaluated entry verdicts (see `evaluateEntryResult`).
  */
 export function buildSuiteReport(entryVerdicts = []) {
-  const entries = (Array.isArray(entryVerdicts) ? entryVerdicts : []).map((e) => ({
-    id: e.id ?? null,
-    gameId: e.gameId ?? null,
-    modeExpect: e.modeExpect ?? null,
-    pass: e.pass === true,
-    ok: e.pass === true,
-    reasons: Array.isArray(e.reasons) ? e.reasons.slice() : [],
-    screens: (Array.isArray(e.screens) ? e.screens : []).map((s) => ({
-      name: s.name ?? null,
-      pass: s.pass === true,
-      ok: s.pass === true,
-      tol24: s.tol24 ?? null,
-      tol24Max: s.tol24Max ?? null,
-      meanAbs: s.meanAbs ?? null,
-      meanAbsMax: s.meanAbsMax ?? null,
-      diffPixels: s.diffPixels ?? null,
-      maxChannelDiff: s.maxChannelDiff ?? null,
-      inkMass: s.inkMass ?? null,
-      reasons: Array.isArray(s.reasons) ? s.reasons.slice() : [],
-    })),
-  }));
-  const pass = entries.every((e) => e.pass === true);
+  // M27 fail-closed aggregation: an entry is green only when it claims
+  // pass AND carries no reasons AND every screen is green with no
+  // reasons. An empty verdict list is a failure (no evidence is not a
+  // pass — mirrors runSuiteGate's non-empty-entries usage refusal and
+  // buildMatrixSummary's empty-matrix false). Forged greens that flip
+  // `pass` while leaving reasons/screens behind are refused here so a
+  // hand-assembled verdict can never launder a failed entry or screen.
+  const entries = (Array.isArray(entryVerdicts) ? entryVerdicts : []).map((e) => {
+    const src = isObjectLike(e) ? e : {};
+    const reasons = Array.isArray(src.reasons) ? src.reasons.slice() : [];
+    const screens = (Array.isArray(src.screens) ? src.screens : []).map((s) => {
+      const sSrc = isObjectLike(s) ? s : {};
+      const sReasons = Array.isArray(sSrc.reasons) ? sSrc.reasons.slice() : [];
+      const sPass = sSrc.pass === true && sReasons.length === 0;
+      return {
+        name: sSrc.name ?? null,
+        pass: sPass,
+        ok: sPass,
+        tol24: sSrc.tol24 ?? null,
+        tol24Max: sSrc.tol24Max ?? null,
+        meanAbs: sSrc.meanAbs ?? null,
+        meanAbsMax: sSrc.meanAbsMax ?? null,
+        diffPixels: sSrc.diffPixels ?? null,
+        maxChannelDiff: sSrc.maxChannelDiff ?? null,
+        inkMass: sSrc.inkMass ?? null,
+        reasons: sReasons,
+      };
+    });
+    const pass = src.pass === true && reasons.length === 0 && screens.every((s) => s.pass === true);
+    return {
+      id: src.id ?? null,
+      gameId: src.gameId ?? null,
+      modeExpect: src.modeExpect ?? null,
+      pass,
+      ok: pass,
+      reasons,
+      screens,
+    };
+  });
+  const pass = entries.length > 0 && entries.every((e) => e.pass === true);
   const failed = entries.filter((e) => e.pass !== true);
   return {
     schema: SUITE_GATE_SCHEMA,
@@ -815,7 +847,7 @@ export function buildSuiteMarkdownReport(report) {
       lines.push('');
     }
   }
-  const passedScreens = r.entries.every((e) => e.pass);
+  const passedScreens = r.entries.length > 0 && r.entries.every((e) => e.pass);
   if (passedScreens) {
     lines.push('## 全部通过');
     lines.push('');

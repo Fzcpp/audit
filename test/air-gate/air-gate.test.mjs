@@ -697,6 +697,42 @@ test('regression P1-1 recall: strictRecallPass rejects NaN/incomplete/inconsiste
   assert.equal(strictRecallPass({ recall: 1, missingCount: 1.5 }, {}).pass, false);
 });
 
+test('regression M27-r2 recall: fabricated recall contradicting expectedTotal/matched fails closed', () => {
+  // The disclosed fake-green: recall 1 beside 99 missing, with an
+  // expectedTotal/matched pair proving the true recall is 1/100.
+  const fabricated = strictRecallPass({ recall: 1, missingCount: 99, expectedTotal: 100, matched: 1 }, {});
+  assert.equal(fabricated.pass, false);
+  assert.ok(fabricated.reasons.some((r) => r.includes('inconsistent with matched/expectedTotal')), fabricated.reasons.join('; '));
+  // A missingCount that also contradicts expectedTotal - matched fails too.
+  const wrongMissing = strictRecallPass({ recall: 0.5, missingCount: 99, expectedTotal: 100, matched: 50 }, { threshold: 0.5 });
+  assert.equal(wrongMissing.pass, false);
+  assert.ok(wrongMissing.reasons.some((r) => r.includes('inconsistent with expectedTotal - matched')), wrongMissing.reasons.join('; '));
+  // expectedTotal present but matched omitted: the implied recall from
+  // (expectedTotal - missingCount)/expectedTotal must still agree.
+  const implied = strictRecallPass({ recall: 1, missingCount: 99, expectedTotal: 100 }, {});
+  assert.equal(implied.pass, false);
+  assert.ok(implied.reasons.some((r) => r.includes('inconsistent with (expectedTotal - missingCount)/expectedTotal')), implied.reasons.join('; '));
+  // matched exceeding expectedTotal is inconsistent on its own.
+  assert.equal(strictRecallPass({ recall: 1, missingCount: 0, expectedTotal: 10, matched: 11 }, {}).pass, false);
+  // A consistent accounting passes under the strict default.
+  const consistent = strictRecallPass(
+    { recall: 1, missing: [], missingCount: 0, expectedTotal: 3, matched: 3 },
+    {},
+  );
+  assert.equal(consistent.pass, true, consistent.reasons.join('; '));
+  // Genuine partial recall below the strict default still fails on the
+  // threshold itself (not on a cross-check false positive).
+  const partial = strictRecallPass(
+    { recall: 0.5, missingCount: 1, expectedTotal: 2, matched: 1 },
+    {},
+  );
+  assert.equal(partial.pass, false);
+  assert.ok(partial.reasons.some((r) => r.includes('below strict threshold')), partial.reasons.join('; '));
+  // Malformed accounting counts fail closed instead of being ignored.
+  assert.equal(strictRecallPass({ recall: 1, missingCount: 0, expectedTotal: -1 }, {}).pass, false);
+  assert.equal(strictRecallPass({ recall: 1, missingCount: 0, expectedTotal: 2, matched: 1.5 }, {}).pass, false);
+});
+
 test('regression P1-1 recall: requireNoMissing respects missing array when missingCount omitted', () => {
   const result = strictRecallPass({ recall: 0.5, missing: ['A'] }, { requireNoMissing: true });
   assert.equal(result.pass, false);
@@ -824,7 +860,12 @@ test('regression P1-2 png: evaluatePixelGate rejects forged/inconsistent stats',
   assert.equal(evaluatePixelGate({ ...base, inkMass: 1.5 }, loose).pass, false);
   assert.equal(evaluatePixelGate({ ...base, maxChannelDiff: 300 }, loose).pass, false);
   assert.equal(evaluatePixelGate({ ...base, diffPixels: 1001, diffRatio: 1 }, loose).pass, false);
-  assert.equal(evaluatePixelGate({ ...base, diffPixels: 1, diffRatio: 0.001 }, loose).pass, true);
+  // M27: a counted diff pixel with zero magnitudes is forged/inconsistent
+  // and fails closed; the consistent one-pixel shape passes. (The prior
+  // `{ diffPixels: 1, diffRatio: 0.001 }` with all-zero magnitudes was the
+  // fake-green this hardening removes.)
+  assert.equal(evaluatePixelGate({ ...base, diffPixels: 1, diffRatio: 0.001 }, loose).pass, false);
+  assert.equal(evaluatePixelGate({ ...base, diffPixels: 1, diffRatio: 0.001, maxChannelDiff: 1, inkMass: 1 / (255 * 1000), meanAbsDiff: 1 / (4 * 1000), tolerance: 0 }, loose).pass, true);
   assert.equal(evaluatePixelGate({ ...base, diffPixels: 2, diffRatio: 0.002, meanAbsDiff: -1 }, loose).pass, false);
   assert.equal(evaluatePixelGate({ ...base, totalPixels: 0 }, loose).pass, false);
 });
