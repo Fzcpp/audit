@@ -71,17 +71,35 @@ export const RENDER_KIND = Object.freeze({
  * 便捷辅助，不做隐式裁剪；调用方保证索引合法。
  */
 export function writeInstance(target, instanceIndex, fields) {
+  // Unrolled per-attrib writes (M45): INSTANCE_ATTRIBS offsets are the
+  // frozen stride-44 layout above (0,4,...,40); spelling them out avoids
+  // the attrib-loop + dynamic `fields[name]` lookup on the per-instance
+  // render hot path. Semantics are unchanged: falsy fields are skipped,
+  // each component is `Number(v) || 0`, and M1492 aRadius-only callers
+  // mirror the horizontal radii into the aRadiusY slot.
   const base = instanceIndex * INSTANCE_STRIDE_FLOATS;
-  for (const attrib of INSTANCE_ATTRIBS) {
-    // M1492: aRadius-only callers keep exact circular semantics by mirroring
-    // the horizontal radii into the vertical slot instead of leaving stale
-    // bytes from a reused instance buffer.
-    const values = fields[attrib.name]
-      || (attrib.name === 'aRadiusY' && fields.aRadius ? fields.aRadius : undefined);
-    if (!values) continue;
-    for (let i = 0; i < attrib.size; i++) {
-      target[base + attrib.offsetFloats + i] = Number(values[i]) || 0;
-    }
-  }
+  let v;
+  v = fields.aPosSize;
+  if (v) { target[base] = Number(v[0]) || 0; target[base + 1] = Number(v[1]) || 0; target[base + 2] = Number(v[2]) || 0; target[base + 3] = Number(v[3]) || 0; }
+  v = fields.aMatLoc1;
+  if (v) { target[base + 4] = Number(v[0]) || 0; target[base + 5] = Number(v[1]) || 0; target[base + 6] = Number(v[2]) || 0; target[base + 7] = Number(v[3]) || 0; }
+  v = fields.aMatLoc2;
+  if (v) { target[base + 8] = Number(v[0]) || 0; target[base + 9] = Number(v[1]) || 0; target[base + 10] = Number(v[2]) || 0; target[base + 11] = Number(v[3]) || 0; }
+  v = fields.aRadius;
+  if (v) { target[base + 12] = Number(v[0]) || 0; target[base + 13] = Number(v[1]) || 0; target[base + 14] = Number(v[2]) || 0; target[base + 15] = Number(v[3]) || 0; }
+  v = fields.aColor;
+  if (v) { target[base + 16] = Number(v[0]) || 0; target[base + 17] = Number(v[1]) || 0; target[base + 18] = Number(v[2]) || 0; target[base + 19] = Number(v[3]) || 0; }
+  v = fields.aParams;
+  if (v) { target[base + 20] = Number(v[0]) || 0; target[base + 21] = Number(v[1]) || 0; target[base + 22] = Number(v[2]) || 0; target[base + 23] = Number(v[3]) || 0; }
+  v = fields.aExtra;
+  if (v) { target[base + 24] = Number(v[0]) || 0; target[base + 25] = Number(v[1]) || 0; target[base + 26] = Number(v[2]) || 0; target[base + 27] = Number(v[3]) || 0; }
+  v = fields.aBorderColor;
+  if (v) { target[base + 28] = Number(v[0]) || 0; target[base + 29] = Number(v[1]) || 0; target[base + 30] = Number(v[2]) || 0; target[base + 31] = Number(v[3]) || 0; }
+  v = fields.aClipRect;
+  if (v) { target[base + 32] = Number(v[0]) || 0; target[base + 33] = Number(v[1]) || 0; target[base + 34] = Number(v[2]) || 0; target[base + 35] = Number(v[3]) || 0; }
+  v = fields.aUVRect;
+  if (v) { target[base + 36] = Number(v[0]) || 0; target[base + 37] = Number(v[1]) || 0; target[base + 38] = Number(v[2]) || 0; target[base + 39] = Number(v[3]) || 0; }
+  v = fields.aRadiusY || fields.aRadius;
+  if (v) { target[base + 40] = Number(v[0]) || 0; target[base + 41] = Number(v[1]) || 0; target[base + 42] = Number(v[2]) || 0; target[base + 43] = Number(v[3]) || 0; }
   return target;
 }

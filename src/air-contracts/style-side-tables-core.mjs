@@ -578,6 +578,33 @@ function isSideTableKindRuntime(tableKind) {
  * @param {*} row typed row object
  * @returns {number} 1-based u32 id
  */
+// Per-container interning indexes (M45): canonical row key -> 1-based id,
+// one Map per table kind, kept in a WeakMap keyed by the container so the
+// index lifetime follows the container and no enumerable state leaks onto
+// the caller's tables object. The scan below is the correctness oracle: an
+// index hit is re-verified against the stored row's canonical key before
+// it is trusted, and any detectable drift (rows appended/replaced/spliced
+// outside addSideRowRuntime, a foreign container shape) falls back to the
+// linear scan, which also rebuilds the index. Row *contents* are never
+// trusted after insertion — rows are deep-copied canonical clones, and a
+// caller mutating a stored row in place changes its recomputed key, which
+// the re-verification catches and the scan then resolves truthfully.
+const SIDE_TABLE_INDEXES = new WeakMap();
+
+function sideTableIndexFor(tables, tableKind) {
+  let perTable = SIDE_TABLE_INDEXES.get(tables);
+  if (perTable === undefined) {
+    perTable = new Map();
+    SIDE_TABLE_INDEXES.set(tables, perTable);
+  }
+  let index = perTable.get(tableKind);
+  if (index === undefined) {
+    index = new Map();
+    perTable.set(tableKind, index);
+  }
+  return index;
+}
+
 export function addSideRowRuntime(tables, tableKind, row) {
   if (!isSideTableKindRuntime(tableKind)) {
     throw new TypeError('addSideRowRuntime: unknown side table kind ' + String(tableKind));
@@ -590,13 +617,41 @@ export function addSideRowRuntime(tables, tableKind, row) {
     throw new TypeError('addSideRowRuntime: tables.' + tableKind + ' must be an array created by createSideTables()');
   }
   const key = sideRowRuntimeKey(row, 0);
+  const index = sideTableIndexFor(tables, tableKind);
+  const hit = index.get(key);
+  if (hit !== undefined && hit >= 1 && hit <= table.length) {
+    // Re-verify: the stored row must still canonicalize to the same key.
+    // A caller who replaced/spliced/mutated rows behind our back misses
+    // here and takes the scan path, exactly as before this index existed.
+    let storedKey;
+    try {
+      storedKey = sideRowRuntimeKey(table[hit - 1], 0);
+    } catch {
+      storedKey = undefined;
+    }
+    if (storedKey === key) return hit;
+  }
   for (let i = 0; i < table.length; i += 1) {
-    if (sideRowRuntimeKey(table[i], 0) === key) return i + 1;
+    let existingKey;
+    try {
+      existingKey = sideRowRuntimeKey(table[i], 0);
+    } catch {
+      continue;
+    }
+    if (existingKey === key) {
+      index.set(key, i + 1);
+      return i + 1;
+    }
+    // Rebuild drifted entries while scanning (e.g. externally appended
+    // rows): first occurrence wins, matching the linear scan's order.
+    if (!index.has(existingKey)) index.set(existingKey, i + 1);
   }
   if (table.length >= SIDE_TABLES_V2_MAX_ROWS_PER_TABLE) {
     throw new RangeError('addSideRowRuntime: tables.' + tableKind + ' already holds the maximum ' + SIDE_TABLES_V2_MAX_ROWS_PER_TABLE + ' rows');
   }
-  table.push(cloneSideRow(row));
+  const clone = cloneSideRow(row);
+  table.push(clone);
+  index.set(key, table.length);
   return table.length;
 }
 
