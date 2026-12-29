@@ -935,11 +935,11 @@
 - **决策（落地纪律）**：
   1. **注入先行、默认后切**：统一核心当前只经注入/opt-in 路径消费（`unifiedCore`/`coreWasm*` 显式来源，冲突/能力/版本不符 fail-closed 回退）；运行时默认仍走独立产物与纯 JS 渲染计划。切默认须先过 parity/像素非回退 + 硬件 GPU `windowValid=true` 正式窗，再单独立项评审，在此之前不得把统一核心写成默认运行链。
   2. **边表单流在途、双流保留**：SST1 v2（M116）与 AIRS（含 M117 fields 18–20）仍为双流双 oracle；UST1 为目标单流，当前仅 M144 Stage-0 golden 已合入，M134（Rust codec）/M135（JS codec + ASV2 translator）合入并与 golden 逐字节对拍前，双流不得删除或静默合并。
-  3. **Arena 能力位不等于已接线**：`0x7e` 中 bit6（zero-copy arena）为 ABI 声明；JS slot 协议（M146）已合入（`659e887d`），Rust `CoreArena`（M138，completed 未合入）合入统一核心接线并以多会话交错负例验收前，不得宣称跨命名空间零拷贝已在运行链生效，四 staging buffer 视图纪律（`ABI.md` §1.5）继续适用。
+  3. **Arena 能力位不等于已接线**：`0x7e` 中 bit6（zero-copy arena）为 ABI 声明；JS slot 协议（M146）已合入（`659e887d`），Rust `CoreArena`（M138，active 返工中未合入）合入统一核心接线并以多会话交错负例验收前，不得宣称跨命名空间零拷贝已在运行链生效，四 staging buffer 视图纪律（`ABI.md` §1.5）继续适用。
   4. **字体单一权威分步切**：M120 适配器已落盘、FAF1 v2 JS codec（M140）已合入（`51076f55`），FAF1 v2 Rust crate（M139，completed 未合入）与 text-layout 接线（M143，completed 未合入）合入前，度量双源继续以 `fontHash`/`faceIndex`/`metricAlgoVersion` 绑定与 parity 对拍防漂移，不得以适配器存在冒称权威已切默认。
   5. **体积仅 provenance**：五份 dist 字节/sha 只登记溯源，不设自设字节预算门（沿 ADR-029）；冷收益只认实测 touched/时延，`windowValid=true` 正式窗与 L3/L4 未跑前不宣称性能/像素结论。
 - **被否替代方案**：
-  - 真链接落地即切默认并删四独立产物：M115 已证明可链接，但默认切换/退役需 parity 与正式窗证据，且 M112 设计 survey 尚未合入；否决即时切换，保留双轨至切默认评审。
+  - 真链接落地即切默认并删四独立产物：M115 已证明可链接，但默认切换/退役需 parity 与正式窗证据，且 M112 已 survey-merge 结案（台账 `merged`、零 diff）、其设计文档仍未落盘（M137 active）；否决即时切换，保留双轨至切默认评审。
   - 因统一核心更大（1,498,628 B > 任一独立产物）而回退骨架：112 契约已由 M111/M147/M133 门钉住且四命名空间 parity 在册；体积不换算时延（ADR-030），否决回退。
 - **可推翻条件**：第 1 条仅在切默认评审通过（parity + 像素非回退 + `windowValid=true` 正式窗）后由新 ADR 取代；第 2–4 条在对应 mission 合入后以增补注记更新，不改本条历史登记。硬门数值（`00` §3/§4）不在本条权限内变更。
 - **关联**：ADR-021（Rust 自有化）、ADR-028（双端同核心）、ADR-029（包体硬限）、ADR-030（重 Rust 轻 JS）、`docs/13-P6-PERSISTENT-CORE.md`、`crates/audit-core/ABI.md` §1.3/§1.5、`docs/09` §0.1d、`docs/11` §0.1f。
