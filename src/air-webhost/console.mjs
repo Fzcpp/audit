@@ -152,7 +152,10 @@ export function formatConsoleArgs(args) {
     if (list.length === 0) return '';
     const first = list[0];
     if (typeof first !== 'string') {
-      return list.map((arg) => inspectTop(arg)).join(' ');
+      // M14：单趟拼串替代 map+join 双趟（结果逐字等同：空格分隔的 inspectTop）。
+      const parts = new Array(list.length);
+      for (let i = 0; i < list.length; i++) parts[i] = inspectTop(list[i]);
+      return parts.join(' ');
     }
     let argIndex = 1;
     let result = '';

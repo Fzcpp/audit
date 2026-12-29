@@ -2756,6 +2756,18 @@ export class VNode {
     // 同值早退：单文本子节点且内容相同 / 空节点写空串时不重建子树、不产脏位。
     if (this.childNodes.length === 1 && this.childNodes[0].nodeType === 3 && (this.childNodes[0].data ?? '') === v) return;
     if (this.childNodes.length === 0 && v === '') return;
+    // M14 热路径（逐帧 textContent 写）：单文本子节点仅改 _data（保节点身份，避免
+    // detach+新建+attach 三趟树操作）。直写 _data 而非走 data setter，是为与旧
+    // 路径脏记录形状逐位一致：旧 detach/insert 只记父节点记录（TEXT|CHILD_LIST|
+    // REMOVE 合并后），setter 会额外记一条子文本 TEXT 记录（跨文档剪枝计数可观测）。
+    // select 选中性算法与旧 _detachChild/_afterChildInsert 同步复刻。
+    if (this.childNodes.length === 1 && this.childNodes[0].nodeType === 3 && v !== '') {
+      this.childNodes[0]._data = v;
+      const sel = (this.nodeType === 1 && this._tagLower === 'select') ? this : ancestorSelectOf(this);
+      if (sel) runSelectSelectednessSetting(sel);
+      this._enqueueDirty(DIRTY.TEXT | DIRTY.CHILD_LIST | DIRTY.REMOVE);
+      return;
+    }
     // 元素/文档/片段：替换全部子节点为单个文本节点（空串则清空）。
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
@@ -3646,11 +3658,13 @@ export class VElement extends VNode {
         if (changed) self._syncClassAttr(DIRTY.CLASS);
       },
       toggle(token, force) {
+        // M14：单次 indexOf 同时定 presence 与删除位（旧实现 includes + indexOf 两趟）。
         const tok = validateClassToken(token);
-        const has = self._cls.includes(tok);
+        const idx = self._cls.indexOf(tok);
+        const has = idx >= 0;
         const want = force === undefined ? !has : Boolean(force);
         if (want && !has) { self._cls.push(tok); self._syncClassAttr(DIRTY.CLASS); }
-        else if (!want && has) { self._cls.splice(self._cls.indexOf(tok), 1); self._syncClassAttr(DIRTY.CLASS); }
+        else if (!want && has) { self._cls.splice(idx, 1); self._syncClassAttr(DIRTY.CLASS); }
         return want;
       },
       replace(oldToken, newToken) {
@@ -3822,8 +3836,15 @@ export class VElement extends VNode {
     this._attrs.set('class', this._cls.join(' '));
     this._enqueueDirty(mask | DIRTY.ATTR);
   }
+  /**
+   * M14：`_setAttrRaw(name,value)` 入口统一走 _attrKey 规范化；调用方已规范化
+   * 时应直调 `_setAttrRawKey(key,val)` 省去二次 toLowerCase/String。保留旧名作
+   * 兼容垫片（零调用点依赖热路径行为变更，垫片与旧实现逐行等同）。
+   */
   _setAttrRaw(name, value) {
-    const key = this._attrKey(name);
+    return this._setAttrRawKey(this._attrKey(name), value == null ? '' : String(value));
+  }
+  _setAttrRawKey(key, value) {
     const val = value == null ? '' : String(value);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     this._attrs.set(key, val);
@@ -3885,7 +3906,9 @@ export class VElement extends VNode {
     this._enqueueDirty(DIRTY.ATTR);
   }
   _removeAttrRaw(name) {
-    const key = this._attrKey(name);
+    return this._removeAttrRawKey(this._attrKey(name));
+  }
+  _removeAttrRawKey(key) {
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     const had = this._attrs.delete(key);
     if (key === 'src' && this._tagLower === 'img') {
@@ -3942,22 +3965,25 @@ export class VElement extends VNode {
   get className() { return this._cls.join(' '); }
   set className(v) {
     const s = v == null ? '' : String(v);
-    this._cls.splice(0, this._cls.length, ...parseClassList(s));
+    const next = parseClassList(s);
+    this._cls.splice(0, this._cls.length, ...next);
     this._attrs.set('class', this._cls.join(' '));
     this._enqueueDirty(DIRTY.CLASS | DIRTY.ATTR);
   }
   setAttribute(name, value) {
     const key = this._attrKey(name);
-    this._setAttrRaw(key, value == null ? '' : String(value));
+    // M14：key 已规范化，直接走 Key 版省去二次规范化与 String 往返。
+    this._setAttrRawKey(key, value == null ? '' : String(value));
     if (key === 'class') this._enqueueDirty(DIRTY.CLASS);
     if (key === 'style') this._enqueueDirty(DIRTY.STYLE);
   }
   getAttribute(name) {
     const key = this._attrKey(name);
-    return this._attrs.has(key) ? this._attrs.get(key) : null;
+    const v = this._attrs.get(key);
+    return v === undefined ? null : v;
   }
   hasAttribute(name) { return this._attrs.has(this._attrKey(name)); }
-  removeAttribute(name) { this._removeAttrRaw(name); }
+  removeAttribute(name) { this._removeAttrRawKey(this._attrKey(name)); }
   get namespaceURI() { return this._svgNamespace ? _SVG_NS : _HTML_NS; }
   set namespaceURI(_v) {}
   get localName() {
@@ -4099,8 +4125,13 @@ export class VElement extends VNode {
     const key = this._attrKey(name);
     const has = this._attrs.has(key);
     const want = force === undefined ? !has : Boolean(force);
-    if (want && !has) this.setAttribute(key, '');
-    else if (!want && has) this.removeAttribute(key);
+    // M14：key 已规范化，直调 Key 版省去二次规范化（与 set/removeAttribute 同口径）。
+    // M14 r2：class/style 额外位与 setAttribute 同口径补回（脏记录形状可观测契约）。
+    if (want && !has) {
+      this._setAttrRawKey(key, '');
+      if (key === 'class') this._enqueueDirty(DIRTY.CLASS);
+      if (key === 'style') this._enqueueDirty(DIRTY.STYLE);
+    } else if (!want && has) this._removeAttrRawKey(key);
     return want;
   }
   getAttributeNames() { return [...this._attrs.keys()]; }

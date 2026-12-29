@@ -107,27 +107,36 @@ function singleToken(value) {
   return tokens.length === 1 ? tokens[0] : null;
 }
 
-/** 去掉引号字符串内容，避免字符串字面量里的 "var(" 触发动态 pass-through。 */
-function stripQuotedStrings(text) {
-  let out = '';
-  let quote = null;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (quote) {
-      if (c === '\\') { i++; continue; }
-      if (c === quote) quote = null;
-      continue;
-    }
-    if (c === '"' || c === "'") { quote = c; out += ' '; continue; }
-    out += c;
-  }
-  return out;
-}
-
-const DYNAMIC_FUNCTION_RE = /^-?(?:var|env|calc|clamp|min|max|attr|fit-content)\(/i;
-
+/**
+ * 判定值是否为动态函数声明（var/env/calc/...）。
+ * 与旧路径恒等：DYNAMIC_FUNCTION_RE = /^-?(?:var|env|calc|clamp|min|max|
+ * attr|fit-content)\(/i 作用于 stripQuotedStrings 的结果——锚定串首，
+ * 引号内内容被剥离（开引号变单个空格）。热路径一次前缀扫描即可复刻：
+ * 串首若为引号则剥离后以空格开头、锚定必败；动态名只含字母与连字符，
+ * 名内出现引号即不匹配。故只需检查可选前导 `-` 之后的动态名前缀 + `(`，
+ * 与旧实现逐位等同（如 `-webkit-calc(` 不命中、引号内 `"var("` 不命中，
+ * style-cssom-case 套件已钉）。省去中间字符串分配，单趟 O(1) 前缀判定。
+ */
+const DYNAMIC_NAMES = ['var', 'env', 'calc', 'clamp', 'min', 'max', 'attr', 'fit-content'];
 function isDynamicValue(value) {
-  return DYNAMIC_FUNCTION_RE.test(stripQuotedStrings(value));
+  const text = String(value);
+  let start = 0;
+  if (text[0] === '-') start = 1;
+  const sc = text[start];
+  if (!sc || !((sc >= 'a' && sc <= 'z') || (sc >= 'A' && sc <= 'Z'))) return false;
+  for (let n = 0; n < DYNAMIC_NAMES.length; n++) {
+    const name = DYNAMIC_NAMES[n];
+    if (text.length - start <= name.length) continue;
+    if (text[start + name.length] !== '(') continue;
+    let ok = true;
+    for (let k = 0; k < name.length; k++) {
+      const ch = text[start + k];
+      const low = ch >= 'A' && ch <= 'Z' ? String.fromCharCode(ch.charCodeAt(0) + 32) : ch;
+      if (low !== name[k]) { ok = false; break; }
+    }
+    if (ok) return true;
+  }
+  return false;
 }
 
 function tokenLengthPercentage(tok, { percent = true, negative = false } = {}) {

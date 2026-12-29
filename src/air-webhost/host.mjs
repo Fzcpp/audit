@@ -149,6 +149,32 @@ const MEDIA_VIEWPORT_KEYS = Object.freeze([
   'safe-area-inset-bottom', 'safe-area-inset-left',
 ]);
 
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+// M14 r2: shallow equality is only sound for plain objects with the same
+// own-key set (length + hasOwnProperty per key, so an undefined-valued
+// key never aliases a missing key on the other side). Non-plain objects
+// (Date/Map/...) return false here and fall back to the JSON compare in
+// viewportFieldsDiffer, which sees their serialized difference. Key
+// order does not matter: reordered-but-equal plain fields compare equal.
+function shallowFieldEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const k = ak[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!Object.is(a[k], b[k])) return false;
+  }
+  return true;
+}
+
 function viewportFieldsDiffer(prev, next) {
   if (!prev || !next) return true;
   if (prev.width !== next.width || prev.height !== next.height || prev.dpr !== next.dpr) return true;
@@ -156,6 +182,8 @@ function viewportFieldsDiffer(prev, next) {
     const a = prev[key];
     const b = next[key];
     if (Object.is(a, b)) continue;
+    // M14：对象形态（safe-area insets 等）先浅字段等值，命中免 JSON 往返。
+    if (shallowFieldEqual(a, b)) continue;
     // Objects (safe-area insets) compare by JSON shape; primitives by value
     // above. Both nullish sides count as equal (absent vs explicit null).
     if (a == null && b == null) continue;
@@ -165,7 +193,11 @@ function viewportFieldsDiffer(prev, next) {
     return true;
   }
   try {
-    if (JSON.stringify(prev.viewport) !== JSON.stringify(next.viewport)) return true;
+    const av = prev.viewport;
+    const bv = next.viewport;
+    if (!Object.is(av, bv) && !shallowFieldEqual(av, bv)) {
+      if (JSON.stringify(av) !== JSON.stringify(bv)) return true;
+    }
   } catch { /* ignore non-serializable nested viewport */ }
   return false;
 }

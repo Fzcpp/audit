@@ -210,8 +210,16 @@ function serializeEntries(entries) {
   // 仅当全部 9 长手在场、同优先级、且可合成时显示 `background: …` 一条，
   // 否则按长手逐条序列化。条目本身仍是长手（length/item 按长手计）。
   // 快速门：无 backgroundImage 条目时跳过合成尝试（热路径零额外扫描语义）。
-  if (!entries.some((e) => e[0] === 'backgroundImage')) {
-    return entries.map(([k, v, p]) => `${styleNameToKebab(k)}: ${v}${p ? ' !important' : ''}`).join('; ');
+  // M14：单趟循环内记录 backgroundImage 索引并拼串，省去 some+map 两趟扫描。
+  let bgImageAt = -1;
+  for (let i = 0; i < entries.length; i++) { if (entries[i][0] === 'backgroundImage') { bgImageAt = i; break; } }
+  if (bgImageAt < 0) {
+    const parts = new Array(entries.length);
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      parts[i] = `${styleNameToKebab(e[0])}: ${e[1]}${e[2] ? ' !important' : ''}`;
+    }
+    return parts.join('; ');
   }
   const out = [];
   const synth = (() => {
@@ -257,7 +265,12 @@ function serializeEntries(entries) {
     }
     return out.join('; ');
   }
-  return entries.map(([k, v, p]) => `${styleNameToKebab(k)}: ${v}${p ? ' !important' : ''}`).join('; ');
+  const parts2 = new Array(entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    parts2[i] = `${styleNameToKebab(e[0])}: ${e[1]}${e[2] ? ' !important' : ''}`;
+  }
+  return parts2.join('; ');
 }
 
 /** 按顶层空白切分 shorthand 值（`()`、引号内空白不切，分隔符为 ASCII 空白）。 */
@@ -855,7 +868,15 @@ export class VStyleDeclaration {
         if (at >= 0) next[at] = [name, v, p]; else next.push([name, v, p]);
       }
     }
-    if (serializeEntries(next) === serializeEntries(this._entries)) return;
+    // M14：逐条等值比较替代两次全量序列化（entries 唯一性保证下标一一对应）。
+    const cur = this._entries;
+    if (next.length === cur.length) {
+      let same = true;
+      for (let i = 0; i < next.length; i++) {
+        if (next[i][0] !== cur[i][0] || next[i][1] !== cur[i][1] || (next[i][2] || '') !== (cur[i][2] || '')) { same = false; break; }
+      }
+      if (same) return;
+    }
     this._entries = next;
     if (this._onChange) this._onChange();
   }
@@ -885,8 +906,14 @@ export class VStyleDeclaration {
       const expanded = this._expandForWrite(camelName, value, prio);
       if (!expanded) return;
       // 落位：首个被替换长手的原索引；无一存在时追加到末尾。同值不触发变更。
-      let at = this._entries.findIndex((e) => longhands.includes(e[0]));
-      const rest = this._entries.filter((e) => !longhands.includes(e[0]));
+      // M14：单趟遍历同时算落位与 rest，省去 findIndex+filter 两趟扫描。
+      let at = -1;
+      const rest = [];
+      for (let i = 0; i < this._entries.length; i++) {
+        const e = this._entries[i];
+        if (longhands.includes(e[0])) { if (at < 0) at = rest.length; continue; }
+        rest.push(e);
+      }
       if (at < 0) at = rest.length;
       const next = [...rest.slice(0, at), ...expanded, ...rest.slice(at)];
       if (serializeEntries(next) === serializeEntries(this._entries)) return;
