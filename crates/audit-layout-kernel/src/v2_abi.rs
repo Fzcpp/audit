@@ -72,6 +72,35 @@
 //! （[`V2_ABI_ERR_HANDOFF_BASE`] = 44，codes `0..=10` → `44..=54`，
 //! [`V2AbiError::Handoff`]）。任何失败会话逐位不变（原子 keep-old）。
 //!
+//! # M247 `abi-v3` handoff producer（同属 feature `abi-v3`，S5-2b）
+//!
+//! S5-2b adds the 2 handoff producer exports (+2 → 44 个 `air_layout_*`，完整 core ABI v3
+//! layout 面；default 34 / abi-v2 40 不变)：
+//!
+//! - [`air_layout_publish_segments`]：把最近一次成功 `relayout` 的会话自有输出经
+//!   `audit_arena::handoff::publish_batch` **原子**发布为 9 个 layout segment
+//!   （`owner = (ArenaSlot::Layout, OWNER_NS_LAYOUT, handle, output_generation)`，
+//!   `output_generation` u32 每次成功 relayout 输出 `+1`，饱和于 `u32::MAX`）：
+//!   `LAYOUT_ROWS`(3, `RichOutputRow` 136 B/行, align 8)、`LAYOUT_LINES`(4, 40 B/行, align 4)、
+//!   `LAYOUT_GLYPHS`(5, `LayoutGlyphRow` 64 B/行, align 8, abi-v2)、`LAYOUT_TEXT_OUT`(6, UTF-8 字节,
+//!   align 1)、`LAYOUT_STICKY`(8, 64 B/行 LE words, align 4)、`LAYOUT_PSEUDO`(9, 12 B/行 LE words,
+//!   align 4)、`LAYOUT_CLIP_WORDS`(10, u32 流, align 4)、`LAYOUT_TREE_LINKS`(11, 48 B = 12 u32
+//!   render 节点行, align 4)、`LAYOUT_CHILDREN`(12, u32 children CSR, align 4)。空缓冲发布
+//!   `ptr = 0, len = 0`。状态：`0` 成功；`32` 无效句柄；`33` 尚无输出
+//!   （[`V2_ABI_ERR_SESSION_NOT_READY`]）；`44 + SegmentError::code()`（`45..=54`）为 handoff
+//!   失败（含 `publish_batch` 表满 / 原子回滚）。伪盒展开导致输出行数 != 节点列数时
+//!   `LAYOUT_TREE_LINKS` 构建 fail-closed（`44 + LenMismatch` = 47），整批不发布。
+//! - [`air_layout_segment_id`]：`kind`（3..=6, 8..=12）当前仍 live 且归属本 handle 的 segment id，
+//!   否则 `0`（未发布 / 已失效 / 已释放 / 无效句柄 / 未知 kind）。
+//! - **失效钩子**：所有变更会话状态的导出（`register_font_asset`、`stage_text_run`、`set_tree`、
+//!   `set_tree_flat_styles`、`set_tree_from_segments`、`apply_delta`、`relayout`、
+//!   `relayout_viewport`、`set_text_options`、`set_pseudo_specs`、`set_clip_shapes`、
+//!   `set_side_tables`、`set_side_tables_ust1_from_segment`、`session_free`）在入口先调用
+//!   `handoff::invalidate_owner(ArenaSlot::Layout, handle)` 并清空缓存的 segment ids
+//!   （失败的变更同样使旧 segment 失效，fail-closed）。
+//! - **对齐缓冲**：sticky / pseudo 表改为 `Vec<u32>` LE word 存储（4 字节对齐），
+//!   `air_layout_sticky_ptr` / `air_layout_pseudo_ptr` 暴露的字节序列与旧 `Vec<u8>` 完全一致。
+//!
 //! C 导出面的其余 Rust 侧能力（供内部接线与测试消费）：
 //!
 //! - [`V2AbiHeader`]：ABI v2 Header 校验（`abi_version == 2`、`flags` 已知位、`viewport_w/h`
@@ -538,6 +567,73 @@ pub const V2_ABI_PSEUDO_STRIDE_WORDS: usize = 3;
 pub const V2_ABI_PSEUDO_OFF_NODE_ROW: usize = 0;
 pub const V2_ABI_PSEUDO_OFF_ORIGIN_ROW: usize = 4;
 pub const V2_ABI_PSEUDO_OFF_PSEUDO_KIND: usize = 8;
+
+// ---------------------------------------------------------------------------
+// M247 `abi-v3` handoff producer constants
+// ---------------------------------------------------------------------------
+
+/// M247: `LAYOUT_TREE_LINKS` (kind 11) node row word count (12 u32 = render node row).
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_TREE_LINK_STRIDE_WORDS: usize = 12;
+/// M247: `LAYOUT_TREE_LINKS` node row byte stride (48 B; align 4).
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_TREE_LINK_STRIDE_BYTES: usize = V2_ABI_TREE_LINK_STRIDE_WORDS * 4;
+
+/// M247: per-kind segment element alignments declared in `SegmentDesc::align`.
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_ROWS: u32 = 8;
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_LINES: u32 = 4;
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_GLYPHS: u32 = 8;
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_TEXT_OUT: u32 = 1;
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_STICKY: u32 = 4;
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_PSEUDO: u32 = 4;
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_CLIP_WORDS: u32 = 4;
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_TREE_LINKS: u32 = 4;
+#[cfg(feature = "abi-v3")]
+pub const V2_ABI_SEGMENT_ALIGN_CHILDREN: u32 = 4;
+
+/// M247: layout segment kinds published by [`air_layout_publish_segments`], in
+/// publish (spec) order: `LAYOUT_ROWS`(3), `LAYOUT_LINES`(4), `LAYOUT_GLYPHS`(5),
+/// `LAYOUT_TEXT_OUT`(6), `LAYOUT_STICKY`(8), `LAYOUT_PSEUDO`(9),
+/// `LAYOUT_CLIP_WORDS`(10), `LAYOUT_TREE_LINKS`(11), `LAYOUT_CHILDREN`(12).
+#[cfg(feature = "abi-v3")]
+pub const LAYOUT_SEGMENT_KINDS: [u32; 9] = [
+    audit_arena::handoff::KIND_LAYOUT_ROWS,
+    audit_arena::handoff::KIND_LAYOUT_LINES,
+    audit_arena::handoff::KIND_LAYOUT_GLYPHS,
+    audit_arena::handoff::KIND_LAYOUT_TEXT_OUT,
+    audit_arena::handoff::KIND_LAYOUT_STICKY,
+    audit_arena::handoff::KIND_LAYOUT_PSEUDO,
+    audit_arena::handoff::KIND_LAYOUT_CLIP_WORDS,
+    audit_arena::handoff::KIND_LAYOUT_TREE_LINKS,
+    audit_arena::handoff::KIND_LAYOUT_CHILDREN,
+];
+
+/// M247: `segment_ids` slot for a layout segment kind (`3..=6`, `8..=12`), or
+/// `None` for kinds not owned by the layout producer (`FONT_ADVANCES` = 7 and
+/// out-of-range values).
+#[cfg(feature = "abi-v3")]
+const fn layout_segment_slot(kind: u32) -> Option<usize> {
+    match kind {
+        audit_arena::handoff::KIND_LAYOUT_ROWS => Some(0),
+        audit_arena::handoff::KIND_LAYOUT_LINES => Some(1),
+        audit_arena::handoff::KIND_LAYOUT_GLYPHS => Some(2),
+        audit_arena::handoff::KIND_LAYOUT_TEXT_OUT => Some(3),
+        audit_arena::handoff::KIND_LAYOUT_STICKY => Some(4),
+        audit_arena::handoff::KIND_LAYOUT_PSEUDO => Some(5),
+        audit_arena::handoff::KIND_LAYOUT_CLIP_WORDS => Some(6),
+        audit_arena::handoff::KIND_LAYOUT_TREE_LINKS => Some(7),
+        audit_arena::handoff::KIND_LAYOUT_CHILDREN => Some(8),
+        _ => None,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // M205 `abi-v2` (CAP_TEXT): text options, LayoutGlyphRow, FCH1 font chain
@@ -2401,8 +2497,8 @@ struct BuiltOutputTables {
     output_row_gen: Vec<u64>,
     changed_output_rows: Vec<u32>,
     pseudo_rows: Vec<PseudoRowMeta>,
-    sticky_bytes: Vec<u8>,
-    pseudo_bytes: Vec<u8>,
+    sticky_words: Vec<u32>,
+    pseudo_words: Vec<u32>,
     clip_words: Vec<u32>,
     clip_ranges: Vec<(u32, u32)>,
     clip_entry_count: usize,
@@ -3066,52 +3162,43 @@ fn push_u32_le(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_f32_le(out: &mut Vec<u8>, value: f32) {
-    let sanitized = if value.is_finite() { value } else { 0.0 };
-    out.extend_from_slice(&sanitized.to_bits().to_le_bytes());
-}
-
-fn pack_sticky_rows(rows: &[StickyOutputRow]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rows.len() * V2_ABI_STICKY_STRIDE_BYTES);
-    for row in rows {
-        push_u32_le(&mut out, row.node_index);
-        push_f32_le(&mut out, row.margin_box.x);
-        push_f32_le(&mut out, row.margin_box.y);
-        push_f32_le(&mut out, row.margin_box.w);
-        push_f32_le(&mut out, row.margin_box.h);
-        push_f32_le(&mut out, row.constraint_cb_rect.x);
-        push_f32_le(&mut out, row.constraint_cb_rect.y);
-        push_f32_le(&mut out, row.constraint_cb_rect.w);
-        push_f32_le(&mut out, row.constraint_cb_rect.h);
-        push_u32_le(
-            &mut out,
-            sticky_inset_to_f32(row.inset_top).to_bits(),
-        );
-        push_u32_le(
-            &mut out,
-            sticky_inset_to_f32(row.inset_right).to_bits(),
-        );
-        push_u32_le(
-            &mut out,
-            sticky_inset_to_f32(row.inset_bottom).to_bits(),
-        );
-        push_u32_le(
-            &mut out,
-            sticky_inset_to_f32(row.inset_left).to_bits(),
-        );
-        push_u32_le(&mut out, row.flags);
-        push_u32_le(&mut out, row.subtree_end);
-        push_u32_le(&mut out, 0);
+fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
     }
     out
 }
 
-fn pack_pseudo_rows(rows: &[PseudoRowMeta]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rows.len() * V2_ABI_PSEUDO_STRIDE_BYTES);
+fn pack_sticky_row_words(rows: &[StickyOutputRow]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(rows.len() * V2_ABI_STICKY_STRIDE_WORDS);
     for row in rows {
-        push_u32_le(&mut out, row.node_row);
-        push_u32_le(&mut out, row.origin_row);
-        push_u32_le(&mut out, row.pseudo_kind);
+        out.push(row.node_index);
+        out.push(f32_word(row.margin_box.x));
+        out.push(f32_word(row.margin_box.y));
+        out.push(f32_word(row.margin_box.w));
+        out.push(f32_word(row.margin_box.h));
+        out.push(f32_word(row.constraint_cb_rect.x));
+        out.push(f32_word(row.constraint_cb_rect.y));
+        out.push(f32_word(row.constraint_cb_rect.w));
+        out.push(f32_word(row.constraint_cb_rect.h));
+        out.push(sticky_inset_to_f32(row.inset_top).to_bits());
+        out.push(sticky_inset_to_f32(row.inset_right).to_bits());
+        out.push(sticky_inset_to_f32(row.inset_bottom).to_bits());
+        out.push(sticky_inset_to_f32(row.inset_left).to_bits());
+        out.push(row.flags);
+        out.push(row.subtree_end);
+        out.push(0);
+    }
+    out
+}
+
+fn pack_pseudo_row_words(rows: &[PseudoRowMeta]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(rows.len() * V2_ABI_PSEUDO_STRIDE_WORDS);
+    for row in rows {
+        out.push(row.node_row);
+        out.push(row.origin_row);
+        out.push(row.pseudo_kind);
     }
     out
 }
@@ -3227,8 +3314,12 @@ pub struct V2AbiSession {
     clip_rows: Vec<Option<[f32; 4]>>,
     transform_rows: Vec<Option<[f32; 6]>>,
     scroll_rows: Vec<Option<[f32; 2]>>,
-    sticky_bytes: Vec<u8>,
-    pseudo_bytes: Vec<u8>,
+    /// Sticky table rows packed as little-endian u32 words (16 words = 64 B per
+    /// row; 4-byte aligned backing for the `LAYOUT_STICKY` handoff segment).
+    sticky_words: Vec<u32>,
+    /// Pseudo metadata table rows packed as little-endian u32 words (3 words =
+    /// 12 B per output row; 4-byte aligned backing for `LAYOUT_PSEUDO`).
+    pseudo_words: Vec<u32>,
     clip_words: Vec<u32>,
     clip_entry_count: usize,
     touched_ranges: Vec<(u32, u32)>,
@@ -3278,6 +3369,24 @@ pub struct V2AbiSession {
     /// M205 `abi-v2` UTF-8 visual text buffer backing glyph byte offsets.
     #[cfg(feature = "abi-v2")]
     text_out: Vec<u8>,
+    /// M247 `abi-v3`: monotonic output generation, bumped (saturating) on every
+    /// successful relayout output; published handoff segments carry this value
+    /// as `SegmentDesc::owner_generation`.
+    #[cfg(feature = "abi-v3")]
+    output_generation: u32,
+    /// M247 `abi-v3`: published handoff segment ids indexed by
+    /// [`layout_segment_slot`] (`0` when none).
+    #[cfg(feature = "abi-v3")]
+    segment_ids: [u32; 9],
+    /// M247 `abi-v3`: `LAYOUT_TREE_LINKS` node rows (12 u32 = 48 B each)
+    /// rebuilt at relayout commit from the base session columns + CSR and the
+    /// output `rect_border` (cleared when output rows != node count).
+    #[cfg(feature = "abi-v3")]
+    tree_links_words: Vec<u32>,
+    /// M247 `abi-v3`: `LAYOUT_CHILDREN` children CSR words (base tree
+    /// `child_index`, cleared when output rows != node count).
+    #[cfg(feature = "abi-v3")]
+    children_csr_words: Vec<u32>,
 }
 
 impl Default for V2AbiSession {
@@ -3310,8 +3419,8 @@ impl V2AbiSession {
             clip_rows: Vec::new(),
             transform_rows: Vec::new(),
             scroll_rows: Vec::new(),
-            sticky_bytes: Vec::new(),
-            pseudo_bytes: Vec::new(),
+            sticky_words: Vec::new(),
+            pseudo_words: Vec::new(),
             clip_words: Vec::new(),
             clip_entry_count: 0,
             touched_ranges: Vec::new(),
@@ -3344,6 +3453,14 @@ impl V2AbiSession {
             glyph_rows: Vec::new(),
             #[cfg(feature = "abi-v2")]
             text_out: Vec::new(),
+            #[cfg(feature = "abi-v3")]
+            output_generation: 0,
+            #[cfg(feature = "abi-v3")]
+            segment_ids: [0; 9],
+            #[cfg(feature = "abi-v3")]
+            tree_links_words: Vec::new(),
+            #[cfg(feature = "abi-v3")]
+            children_csr_words: Vec::new(),
         }
     }
 
@@ -3437,6 +3554,27 @@ impl V2AbiSession {
 
     pub fn has_output(&self) -> bool {
         self.has_output
+    }
+
+    /// M247 `abi-v3`: monotonic output generation (bumped per successful
+    /// relayout output; published handoff segments carry it as
+    /// `SegmentDesc::owner_generation`).
+    #[cfg(feature = "abi-v3")]
+    pub fn output_generation(&self) -> u32 {
+        self.output_generation
+    }
+
+    /// M247 `abi-v3`: session-owned `LAYOUT_TREE_LINKS` node rows (12 u32 each;
+    /// empty when output rows != base node count).
+    #[cfg(feature = "abi-v3")]
+    pub fn tree_links_words(&self) -> &[u32] {
+        &self.tree_links_words
+    }
+
+    /// M247 `abi-v3`: session-owned `LAYOUT_CHILDREN` children CSR words.
+    #[cfg(feature = "abi-v3")]
+    pub fn children_csr_words(&self) -> &[u32] {
+        &self.children_csr_words
     }
 
     pub fn last_viewport(&self) -> Option<(f32, f32)> {
@@ -3677,10 +3815,14 @@ impl V2AbiSession {
             hash_u32(&mut hash, start);
             hash_u32(&mut hash, end);
         }
-        hash_u64(&mut hash, self.sticky_bytes.len() as u64);
-        fnv_update(&mut hash, &self.sticky_bytes);
-        hash_u64(&mut hash, self.pseudo_bytes.len() as u64);
-        fnv_update(&mut hash, &self.pseudo_bytes);
+        hash_u64(&mut hash, (self.sticky_words.len() * 4) as u64);
+        for word in &self.sticky_words {
+            fnv_update(&mut hash, &word.to_le_bytes());
+        }
+        hash_u64(&mut hash, (self.pseudo_words.len() * 4) as u64);
+        for word in &self.pseudo_words {
+            fnv_update(&mut hash, &word.to_le_bytes());
+        }
         hash_u64(&mut hash, self.clip_entry_count as u64);
         hash_u64(&mut hash, self.clip_words.len() as u64);
         for &word in &self.clip_words {
@@ -3719,8 +3861,8 @@ impl V2AbiSession {
         self.clip_rows.clear();
         self.transform_rows.clear();
         self.scroll_rows.clear();
-        self.sticky_bytes.clear();
-        self.pseudo_bytes.clear();
+        self.sticky_words.clear();
+        self.pseudo_words.clear();
         self.clip_words.clear();
         self.clip_entry_count = 0;
         self.touched_ranges.clear();
@@ -3739,6 +3881,11 @@ impl V2AbiSession {
         {
             self.glyph_rows.clear();
             self.text_out.clear();
+        }
+        #[cfg(feature = "abi-v3")]
+        {
+            self.tree_links_words.clear();
+            self.children_csr_words.clear();
         }
     }
 
@@ -4534,8 +4681,8 @@ impl V2AbiSession {
             self.clip_rows = built.clip_rows;
             self.transform_rows = built.transform_rows;
             self.scroll_rows = built.scroll_rows;
-            self.sticky_bytes = built.sticky_bytes;
-            self.pseudo_bytes = built.pseudo_bytes;
+            self.sticky_words = built.sticky_words;
+            self.pseudo_words = built.pseudo_words;
             self.clip_words = built.clip_words;
             self.clip_entry_count = built.clip_entry_count;
             self.line_gen = built.line_gen;
@@ -4587,6 +4734,11 @@ impl V2AbiSession {
         self.last_scroll = Some((header.scroll_x, header.scroll_y));
         self.last_dpr = header.dpr;
         self.header = Some(*header);
+        #[cfg(feature = "abi-v3")]
+        {
+            self.output_generation = self.output_generation.saturating_add(1);
+            self.rebuild_tree_link_outputs();
+        }
 
         if let Some(outcome) = pseudo_outcome {
             match outcome {
@@ -5744,7 +5896,7 @@ impl V2AbiSession {
                 }
             }
         }
-        let sticky_bytes = pack_sticky_rows(&tables.sticky_rows);
+        let sticky_words = pack_sticky_row_words(&tables.sticky_rows);
         let pseudo_rows_meta: Vec<PseudoRowMeta> = (0..n)
             .map(|row| {
                 if pseudo_active {
@@ -5758,7 +5910,7 @@ impl V2AbiSession {
                 }
             })
             .collect();
-        let pseudo_bytes = pack_pseudo_rows(&pseudo_rows_meta);
+        let pseudo_words = pack_pseudo_row_words(&pseudo_rows_meta);
 
         // 实际输出变化行（M69 Stage 3）：对比上一次成功输出的 `RichOutputRow` 字节、行盒切片
         // 字节、sticky 紧凑行、伪盒元数据与 clip 记录；首次输出全部行变化。untouched 行保持
@@ -5826,8 +5978,8 @@ impl V2AbiSession {
             output_row_gen,
             changed_output_rows,
             pseudo_rows: pseudo_rows_meta,
-            sticky_bytes,
-            pseudo_bytes,
+            sticky_words,
+            pseudo_words,
             clip_words,
             clip_ranges,
             clip_entry_count,
@@ -5952,15 +6104,66 @@ impl V2AbiSession {
         (slot >= 0).then_some(slot)
     }
 
+    /// M247 `abi-v3`: rebuild the session-owned `LAYOUT_TREE_LINKS` node rows
+    /// (12 u32 = 48 B each, render node row layout) and `LAYOUT_CHILDREN` CSR
+    /// from the base session columns + validated tree CSR and the output
+    /// `rect_border`. Cleared (unbuildable; publish fails closed) whenever the
+    /// output row count differs from the base node count (pseudo-expanded rows).
+    #[cfg(feature = "abi-v3")]
+    fn rebuild_tree_link_outputs(&mut self) {
+        let n = self.session.node_count();
+        if self.tables.rows.len() != n
+            || self.session.validated_tree().child_offset().len() != n + 1
+        {
+            self.tree_links_words.clear();
+            self.children_csr_words.clear();
+            return;
+        }
+        let columns = self.session.columns();
+        let tree = self.session.validated_tree();
+        let child_offset = tree.child_offset();
+        let mut links = Vec::with_capacity(n * V2_ABI_TREE_LINK_STRIDE_WORDS);
+        for row in 0..n {
+            let out = &self.tables.rows[row];
+            let child_start = child_offset[row];
+            let child_count = child_offset[row + 1].saturating_sub(child_start);
+            let has_rect = out.flags_out & V2_ABI_FLAG_DISPLAY_NONE == 0;
+            links.push(columns.parent_index[row] as u32);
+            links.push(child_start);
+            links.push(child_count);
+            links.push(columns.external_node_id[row]);
+            links.push(columns.style_id[row]);
+            links.push(columns.text_run_id[row]);
+            links.push(u32::from(columns.flags[row] & V2NodeFlags::HAS_TEXT != 0));
+            links.push(u32::from(has_rect));
+            if has_rect {
+                links.push(f32_word(out.rect_border[0]));
+                links.push(f32_word(out.rect_border[1]));
+                links.push(f32_word(out.rect_border[2]));
+                links.push(f32_word(out.rect_border[3]));
+            } else {
+                links.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+        self.tree_links_words = links;
+        self.children_csr_words = tree.child_index().to_vec();
+    }
+
     /// resolved clip 几何表下标：该行有已求解 `clip-path` 形状时返回表下标，否则 `None`。
     pub fn clip_resolved(&self, row: u32) -> Option<u32> {
         let slot = self.output_row(row)?.clip_resolved;
         (slot != V2_ABI_CLIP_RESOLVED_NONE).then_some(slot)
     }
 
-    /// sticky 表小端字节（每行 [`V2_ABI_STICKY_STRIDE_BYTES`] 字节，行数 = `sticky_row_count`）。
-    pub fn sticky_row_bytes(&self) -> &[u8] {
-        &self.sticky_bytes
+    /// sticky 表 LE word 流（16 word = 64 B/行；`len == sticky_row_count * 16`）。
+    pub fn sticky_row_words(&self) -> &[u32] {
+        &self.sticky_words
+    }
+
+    /// sticky 表小端字节副本（每行 [`V2_ABI_STICKY_STRIDE_BYTES`] 字节，行数 =
+    /// `sticky_row_count`；字节序列与 `air_layout_sticky_ptr` 暴露的线性内存一致）。
+    pub fn sticky_row_bytes(&self) -> Vec<u8> {
+        words_to_le_bytes(&self.sticky_words)
     }
 
     /// resolved clip 几何表 word 流（little-endian 字节数 = `words.len() * 4`）。
@@ -5973,23 +6176,29 @@ impl V2AbiSession {
         self.clip_entry_count
     }
 
-    /// 伪盒元数据表小端字节（每输出行一行，[`V2_ABI_PSEUDO_STRIDE_BYTES`] 字节）。
-    pub fn pseudo_row_bytes(&self) -> &[u8] {
-        &self.pseudo_bytes
+    /// 伪盒元数据表 LE word 流（3 word = 12 B/行；每输出行一行）。
+    pub fn pseudo_row_words(&self) -> &[u32] {
+        &self.pseudo_words
+    }
+
+    /// 伪盒元数据表小端字节副本（每输出行一行，[`V2_ABI_PSEUDO_STRIDE_BYTES`] 字节；
+    /// 字节序列与 `air_layout_pseudo_ptr` 暴露的线性内存一致）。
+    pub fn pseudo_row_bytes(&self) -> Vec<u8> {
+        words_to_le_bytes(&self.pseudo_words)
     }
 
     /// 输出行伪盒种类（0 = 真实节点、1 = `::before`、2 = `::after`）。
     pub fn pseudo_kind_of(&self, row: u32) -> Option<u32> {
-        let offset = row as usize * V2_ABI_PSEUDO_STRIDE_BYTES + V2_ABI_PSEUDO_OFF_PSEUDO_KIND;
-        let bytes = self.pseudo_bytes.get(offset..offset + 4)?;
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        let index =
+            row as usize * V2_ABI_PSEUDO_STRIDE_WORDS + V2_ABI_PSEUDO_OFF_PSEUDO_KIND / 4;
+        self.pseudo_words.get(index).copied()
     }
 
     /// 输出行来源原始节点行号（真实行为自身；伪行为来源节点原始行号）。
     pub fn origin_row_of(&self, row: u32) -> Option<u32> {
-        let offset = row as usize * V2_ABI_PSEUDO_STRIDE_BYTES + V2_ABI_PSEUDO_OFF_ORIGIN_ROW;
-        let bytes = self.pseudo_bytes.get(offset..offset + 4)?;
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        let index =
+            row as usize * V2_ABI_PSEUDO_STRIDE_WORDS + V2_ABI_PSEUDO_OFF_ORIGIN_ROW / 4;
+        self.pseudo_words.get(index).copied()
     }
 
     /// 输出列可用性摘要。
@@ -7687,6 +7896,10 @@ pub extern "C" fn air_layout_session_free(handle: u32) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = V2_WASM_REGISTRY.try_with(|cell| {
             if let Ok(mut registry) = cell.try_borrow_mut() {
+                #[cfg(feature = "abi-v3")]
+                if let Some(slot) = registry.slots.get_mut(&handle) {
+                    invalidate_session_segments(handle, &mut slot.session);
+                }
                 registry.slots.remove(&handle);
             }
         });
@@ -7728,6 +7941,8 @@ pub extern "C" fn air_layout_register_font_asset(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             if font_asset_id == V2_ABI_FONT_ASSET_NONE {
                 return Err(V2AbiError::InvalidFontAssetId { font_asset_id });
             }
@@ -7743,6 +7958,8 @@ pub extern "C" fn air_layout_register_font_asset(
 pub extern "C" fn air_layout_stage_text_run(handle: u32, desc_ptr: *const V2AbiTextRunDesc) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             let desc = borrow_arena_struct(desc_ptr, "text_run_desc")?;
             let input = text_run_input_from_desc_borrowed(desc)?;
             slot.session.stage_text_run_borrowed(desc.run_id, &input)
@@ -7907,6 +8124,8 @@ fn set_tree_export_impl(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             let header = borrow_arena_struct(header_ptr, "header")?;
             header.validate_full()?;
             // SAFETY: 调用方保证 arena 切片存活期间不扩容；borrow_node_columns 校验
@@ -8070,6 +8289,8 @@ pub extern "C" fn air_layout_apply_delta(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             let desc = borrow_arena_struct(delta_ptr, "delta_desc")?;
             let delta = delta_from_desc_borrowed(desc)?;
             slot.session.apply_delta_borrowed(delta)?;
@@ -8091,6 +8312,8 @@ pub extern "C" fn air_layout_relayout(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             let header = borrow_arena_struct(header_ptr, "header")?;
             // SAFETY: 调用方保证 arena 切片存活期间不扩容；内部校验空/对齐/上限/槽窗口。
             let dirty = unsafe { borrow_dirty_rows(dirty_ptr, dirty_count)? };
@@ -8116,6 +8339,8 @@ pub extern "C" fn air_layout_relayout_viewport(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             // SAFETY: 调用方保证 arena 切片存活期间不扩容；内部校验空/对齐/上限/槽窗口。
             let dirty = unsafe { borrow_dirty_rows(dirty_ptr, dirty_count)? };
             slot.session
@@ -8180,7 +8405,13 @@ pub extern "C" fn air_layout_lines_count(handle: u32) -> u32 {
 #[cfg(feature = "abi-v2")]
 #[no_mangle]
 pub extern "C" fn air_layout_set_text_options(handle: u32, flags: u32) -> u32 {
-    ffi_status(|| with_wasm_session(handle, |slot| slot.session.set_text_options(flags)))
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
+            slot.session.set_text_options(flags)
+        })
+    })
 }
 
 /// M205 `abi-v2`: `LayoutGlyphRow` byte stride (64).
@@ -8245,11 +8476,11 @@ pub extern "C" fn air_layout_text_out_len(handle: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn air_layout_sticky_ptr(handle: u32) -> *const u8 {
     with_wasm_session_ref(handle, |slot| {
-        let bytes = slot.session.sticky_row_bytes();
-        if bytes.is_empty() {
+        let words = slot.session.sticky_row_words();
+        if words.is_empty() {
             ptr::null()
         } else {
-            bytes.as_ptr()
+            words.as_ptr() as *const u8
         }
     })
     .unwrap_or(ptr::null())
@@ -8290,11 +8521,11 @@ pub extern "C" fn air_layout_clip_count(handle: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn air_layout_pseudo_ptr(handle: u32) -> *const u8 {
     with_wasm_session_ref(handle, |slot| {
-        let bytes = slot.session.pseudo_row_bytes();
-        if bytes.is_empty() {
+        let words = slot.session.pseudo_row_words();
+        if words.is_empty() {
             ptr::null()
         } else {
-            bytes.as_ptr()
+            words.as_ptr() as *const u8
         }
     })
     .unwrap_or(ptr::null())
@@ -8305,7 +8536,7 @@ pub extern "C" fn air_layout_pseudo_ptr(handle: u32) -> *const u8 {
 pub extern "C" fn air_layout_pseudo_count(handle: u32) -> u32 {
     with_wasm_session_ref(handle, |slot| {
         usize_to_u32_saturating(
-            slot.session.pseudo_row_bytes().len() / V2_ABI_PSEUDO_STRIDE_BYTES,
+            slot.session.pseudo_row_words().len() / V2_ABI_PSEUDO_STRIDE_WORDS,
         )
     })
     .unwrap_or(0)
@@ -8322,6 +8553,8 @@ pub extern "C" fn air_layout_set_pseudo_specs(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             let limit = V2_ABI_MAX_NODES.saturating_mul(2);
             // SAFETY: 调用方保证 arena 切片存活期间不扩容；borrow_counted 校验上限/空/对齐/槽窗口。
             let descs: &[V2AbiPseudoSpecDesc] =
@@ -8398,6 +8631,8 @@ pub extern "C" fn air_layout_set_clip_shapes(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             // SAFETY: 调用方保证 arena 切片存活期间不扩容；内部校验空/对齐/字节上限/槽窗口
             // （word_count 个 u32），解析直接借用切片。
             let words: &[u32] =
@@ -8431,6 +8666,8 @@ pub extern "C" fn air_layout_set_side_tables(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            #[cfg(feature = "abi-v3")]
+            invalidate_session_segments(handle, &mut slot.session);
             // SAFETY: 调用方保证 arena 切片存活期间不扩容；内部校验空/对齐/字节上限/槽窗口
             // （word_count 个 u32），侧表解析直接借用切片。
             let words: &[u32] =
@@ -8460,10 +8697,235 @@ pub extern "C" fn air_layout_set_side_tables_ust1_from_segment(
 ) -> u32 {
     ffi_status(|| {
         with_wasm_session(handle, |slot| {
+            invalidate_session_segments(handle, &mut slot.session);
             let words = borrow_ust1_side_tables_segment(segment_id)?;
             slot.session.set_side_tables_words(words)
         })
     })
+}
+
+// ---------------------------------------------------------------------------
+// M247 `abi-v3` handoff producer
+// ---------------------------------------------------------------------------
+
+/// M247 `abi-v3`: invalidate every live layout handoff segment of `handle` and
+/// drop the cached segment ids (fail-closed at entry of every mutating handle
+/// export, including when the mutation later fails).
+#[cfg(feature = "abi-v3")]
+fn invalidate_session_segments(handle: u32, session: &mut V2AbiSession) {
+    let _ = audit_arena::handoff::invalidate_owner(audit_arena::ArenaSlot::Layout, handle);
+    session.segment_ids = [0; 9];
+}
+
+/// M247 `abi-v3`: fail-closed byte length conversion (`count * stride` must fit
+/// `u32`; otherwise `InvalidArgument`).
+#[cfg(feature = "abi-v3")]
+fn segment_byte_len(
+    count: usize,
+    stride: usize,
+) -> Result<u32, audit_arena::handoff::SegmentError> {
+    count
+        .checked_mul(stride)
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or(audit_arena::handoff::SegmentError::InvalidArgument)
+}
+
+/// M247 `abi-v3`: segment pointer (`null` for empty slices; never dereferenced
+/// for zero length).
+#[cfg(feature = "abi-v3")]
+fn segment_ptr<T>(slice: &[T]) -> *const u8 {
+    if slice.is_empty() {
+        std::ptr::null()
+    } else {
+        slice.as_ptr() as *const u8
+    }
+}
+
+/// M247 `abi-v3`: build the 9 layout handoff [`audit_arena::handoff::SegmentSpec`]
+/// descriptors (publish order: rows, lines, glyphs, text_out, sticky, pseudo,
+/// clip_words, tree_links, children) from the session-owned output buffers.
+#[cfg(feature = "abi-v3")]
+fn layout_segment_specs(
+    handle: u32,
+    session: &V2AbiSession,
+) -> Result<[audit_arena::handoff::SegmentSpec; 9], audit_arena::handoff::SegmentError> {
+    use audit_arena::handoff::SegmentSpec;
+    let generation = session.output_generation;
+    let spec = |kind: u32, ptr: *const u8, len: u32, align: u32| {
+        SegmentSpec::new(
+            audit_arena::ArenaSlot::Layout,
+            audit_arena::handoff::OWNER_NS_LAYOUT,
+            handle,
+            generation,
+            kind,
+            ptr,
+            len,
+            align,
+        )
+    };
+
+    let rows = session.output_rows();
+    let rows_len = segment_byte_len(rows.len(), V2_ABI_OUTPUT_STRIDE_BYTES)?;
+    let lines = session.output_lines();
+    let lines_len = segment_byte_len(lines.len(), V2_ABI_LINE_STRIDE_BYTES)?;
+    let glyphs = session.glyph_rows();
+    let glyphs_len = segment_byte_len(glyphs.len(), V2_ABI_GLYPH_STRIDE_BYTES)?;
+    let text_out = session.text_out();
+    let text_out_len = segment_byte_len(text_out.len(), 1)?;
+    let sticky = session.sticky_row_words();
+    let sticky_len = segment_byte_len(sticky.len(), 4)?;
+    let pseudo = session.pseudo_row_words();
+    let pseudo_len = segment_byte_len(pseudo.len(), 4)?;
+    let clip = session.clip_table_words();
+    let clip_len = segment_byte_len(clip.len(), 4)?;
+    let tree_links = session.tree_links_words();
+    let tree_links_len = segment_byte_len(tree_links.len(), 4)?;
+    let children = session.children_csr_words();
+    let children_len = segment_byte_len(children.len(), 4)?;
+
+    Ok([
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_ROWS,
+            segment_ptr(rows),
+            rows_len,
+            V2_ABI_SEGMENT_ALIGN_ROWS,
+        ),
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_LINES,
+            segment_ptr(lines),
+            lines_len,
+            V2_ABI_SEGMENT_ALIGN_LINES,
+        ),
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_GLYPHS,
+            segment_ptr(glyphs),
+            glyphs_len,
+            V2_ABI_SEGMENT_ALIGN_GLYPHS,
+        ),
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_TEXT_OUT,
+            segment_ptr(text_out),
+            text_out_len,
+            V2_ABI_SEGMENT_ALIGN_TEXT_OUT,
+        ),
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_STICKY,
+            segment_ptr(sticky),
+            sticky_len,
+            V2_ABI_SEGMENT_ALIGN_STICKY,
+        ),
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_PSEUDO,
+            segment_ptr(pseudo),
+            pseudo_len,
+            V2_ABI_SEGMENT_ALIGN_PSEUDO,
+        ),
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_CLIP_WORDS,
+            segment_ptr(clip),
+            clip_len,
+            V2_ABI_SEGMENT_ALIGN_CLIP_WORDS,
+        ),
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_TREE_LINKS,
+            segment_ptr(tree_links),
+            tree_links_len,
+            V2_ABI_SEGMENT_ALIGN_TREE_LINKS,
+        ),
+        spec(
+            audit_arena::handoff::KIND_LAYOUT_CHILDREN,
+            segment_ptr(children),
+            children_len,
+            V2_ABI_SEGMENT_ALIGN_CHILDREN,
+        ),
+    ])
+}
+
+/// M247 `abi-v3`: publish all 9 layout segments atomically via
+/// `audit_arena::handoff::publish_batch`, storing the new ids on success.
+///
+/// Fail-closed: `SessionNotReady` (33) when no successful relayout output
+/// exists; `Handoff(LenMismatch)` (47) when the output row count differs from
+/// the base node count (pseudo-expanded rows), so `LAYOUT_TREE_LINKS` cannot be
+/// built; `Handoff(err)` (`44 + code`) when `publish_batch` rejects the batch
+/// (prior live segments of this owner stay untouched).
+#[cfg(feature = "abi-v3")]
+fn publish_session_segments(handle: u32, session: &mut V2AbiSession) -> Result<(), V2AbiError> {
+    if !session.has_output() {
+        return Err(V2AbiError::SessionNotReady);
+    }
+    if session.output_rows().len() != session.node_count() {
+        return Err(V2AbiError::Handoff(
+            audit_arena::handoff::SegmentError::LenMismatch,
+        ));
+    }
+    let specs = layout_segment_specs(handle, session).map_err(V2AbiError::Handoff)?;
+    let ids = audit_arena::handoff::publish_batch(&specs).map_err(V2AbiError::Handoff)?;
+    let mut next = [0u32; 9];
+    for (slot, id) in next.iter_mut().zip(ids.iter()) {
+        *slot = *id;
+    }
+    session.segment_ids = next;
+    Ok(())
+}
+
+/// M247 `abi-v3`: atomically publish the last successful relayout outputs as
+/// the 9 layout handoff segments: `LAYOUT_ROWS` (3, 136 B rows, align 8),
+/// `LAYOUT_LINES` (4, 40 B rows, align 4), `LAYOUT_GLYPHS` (5, 64 B rows,
+/// align 8), `LAYOUT_TEXT_OUT` (6, UTF-8 bytes, align 1), `LAYOUT_STICKY` (8,
+/// 64 B rows, align 4), `LAYOUT_PSEUDO` (9, 12 B rows, align 4),
+/// `LAYOUT_CLIP_WORDS` (10, u32 words, align 4), `LAYOUT_TREE_LINKS` (11,
+/// 48 B = 12 u32 render node rows, align 4) and `LAYOUT_CHILDREN` (12, u32
+/// children CSR, align 4).
+///
+/// Owner: `(ArenaSlot::Layout, OWNER_NS_LAYOUT, handle, output_generation)`.
+/// Empty buffers are published with `ptr = 0, len = 0`. Publishing again at the
+/// same generation atomically replaces the owner's whole segment set (prior ids
+/// become stale); a new `relayout` bumps `output_generation` and invalidates
+/// prior segments.
+///
+/// Status: `0` ok; `32` invalid handle; `33` no output yet
+/// ([`V2_ABI_ERR_SESSION_NOT_READY`]); `44 + SegmentError::code()` (`45..=54`)
+/// on handoff failure (`publish_batch` is atomic: prior segments/ids stay).
+/// Output rows != base node count (pseudo-expanded rows) fails closed with
+/// `44 + LenMismatch` (47).
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+pub extern "C" fn air_layout_publish_segments(handle: u32) -> u32 {
+    ffi_status(|| {
+        with_wasm_session(handle, |slot| {
+            publish_session_segments(handle, &mut slot.session)
+        })
+    })
+}
+
+/// M247 `abi-v3`: current live handoff segment id for `handle` and `kind`
+/// (`3..=6`, `8..=12`); `0` when none was published, the stored segment is
+/// stale/released/not owned by this handle, or the handle/kind is invalid.
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+pub extern "C" fn air_layout_segment_id(handle: u32, kind: u32) -> u32 {
+    let slot_index = match layout_segment_slot(kind) {
+        Some(index) => index,
+        None => return 0,
+    };
+    with_wasm_session_ref(handle, |slot| {
+        let id = slot.session.segment_ids[slot_index];
+        if id == 0 {
+            return 0;
+        }
+        match audit_arena::handoff::desc(id) {
+            Ok(desc)
+                if desc.kind == kind
+                    && desc.owner_handle == handle
+                    && desc.slot == audit_arena::ArenaSlot::Layout.index() as u32 =>
+            {
+                id
+            }
+            _ => 0,
+        }
+    })
+    .unwrap_or(0)
 }
 
 /// touched 行号表只读指针（u32 行号，stride 4；无效句柄或空表返回 null）。
@@ -10195,6 +10657,7 @@ mod tests {
         assert!(!session.output_availability().sticky_table_pending);
 
         let sticky_bytes = session.sticky_row_bytes();
+        let sticky_bytes = sticky_bytes.as_slice();
         assert_eq!(sticky_bytes.len(), V2_ABI_STICKY_STRIDE_BYTES);
         assert_eq!(read_u32_le(sticky_bytes, V2_ABI_STICKY_OFF_NODE_INDEX), 1);
         assert_close(
@@ -11770,10 +12233,12 @@ mod tests {
         assert_eq!(session.origin_row_of(2), Some(1));
         assert_eq!(session.origin_row_of(3), Some(1));
         assert_eq!(session.origin_row_of(0), Some(0));
-        assert_eq!(session.pseudo_row_bytes().len(), 4 * V2_ABI_PSEUDO_STRIDE_BYTES);
-        assert_eq!(read_u32_le(session.pseudo_row_bytes(), 2 * 12), 2);
-        assert_eq!(read_u32_le(session.pseudo_row_bytes(), 2 * 12 + 4), 1);
-        assert_eq!(read_u32_le(session.pseudo_row_bytes(), 2 * 12 + 8), 1);
+        let pseudo_bytes = session.pseudo_row_bytes();
+        assert_eq!(pseudo_bytes.len(), 4 * V2_ABI_PSEUDO_STRIDE_BYTES);
+        let pseudo_bytes = pseudo_bytes.as_slice();
+        assert_eq!(read_u32_le(pseudo_bytes, 2 * 12), 2);
+        assert_eq!(read_u32_le(pseudo_bytes, 2 * 12 + 4), 1);
+        assert_eq!(read_u32_le(pseudo_bytes, 2 * 12 + 8), 1);
         // Geometry: ::before 100x20 at origin content top, ::after 100x10 below it.
         assert_close(rows[2].rect_border[2], 100.0, "pseudo before w");
         assert_close(rows[2].rect_border[3], 20.0, "pseudo before h");
@@ -17720,6 +18185,174 @@ mod tests {
             );
 
             air_layout_session_free(handle);
+        }
+    }
+
+    #[cfg(feature = "abi-v3")]
+    mod abi_v3_handoff_producer_tests {
+        use super::*;
+
+        #[test]
+        fn m247_output_generation_bumps_per_successful_relayout_and_survives_failures() {
+            let mut session = V2AbiSession::new();
+            assert_eq!(session.output_generation(), 0);
+            let hdr = header(3, 2, 0);
+            let specs = [spec(-1, 0, 10), spec(0, 1, 11), spec(0, 1, 12)];
+            let styles = vec![block(300.0, 200.0), block(120.0, 30.0)];
+            session
+                .set_tree(&hdr, columns_from(&specs), styles)
+                .expect("set_tree");
+            assert_eq!(session.output_generation(), 0, "no output yet");
+            assert!(session.tree_links_words().is_empty());
+            assert!(session.children_csr_words().is_empty());
+            relayout_now(&mut session);
+            assert_eq!(session.output_generation(), 1);
+            assert_eq!(
+                session.tree_links_words().len(),
+                3 * V2_ABI_TREE_LINK_STRIDE_WORDS
+            );
+            assert_eq!(session.children_csr_words(), &[1, 2]);
+            // Failed relayout leaves output_generation and tree links untouched.
+            let mut bad = current_header(&session);
+            bad.viewport_w = f32::NAN;
+            assert!(session.relayout(&bad, &[]).is_err());
+            assert_eq!(session.output_generation(), 1);
+            assert_eq!(
+                session.tree_links_words().len(),
+                3 * V2_ABI_TREE_LINK_STRIDE_WORDS
+            );
+            relayout_now(&mut session);
+            assert_eq!(session.output_generation(), 2);
+            // set_tree clears output and tree links; next relayout bumps again.
+            let hdr2 = header(1, 1, 0);
+            session
+                .set_tree(&hdr2, columns_from(&[spec(-1, 0, 20)]), vec![block(50.0, 20.0)])
+                .expect("set_tree2");
+            assert_eq!(session.output_generation(), 2);
+            assert!(session.tree_links_words().is_empty());
+            assert!(session.children_csr_words().is_empty());
+            relayout_now(&mut session);
+            assert_eq!(session.output_generation(), 3);
+            assert_eq!(
+                session.tree_links_words().len(),
+                V2_ABI_TREE_LINK_STRIDE_WORDS
+            );
+        }
+
+        #[test]
+        fn m247_tree_link_words_match_columns_csr_and_output_rects() {
+            let mut session = V2AbiSession::new();
+            let hdr = header(4, 2, 1);
+            let specs = [
+                spec(-1, 0, 100),
+                spec(0, 1, 101),
+                text_spec(0, 1, 102),
+                spec(1, 1, 103),
+            ];
+            let styles = vec![block(300.0, 200.0), block(120.0, 30.0)];
+            session
+                .set_tree(&hdr, columns_from(&specs), styles)
+                .expect("set_tree");
+            session
+                .stage_text_run(
+                    0,
+                    V2AbiTextRunInput {
+                        encoding: V2AbiTextEncoding::Utf8,
+                        bytes: b"ab".to_vec(),
+                        font_asset_id: None,
+                        font_size_px: None,
+                        apply_kerning: true,
+                        advances: Some(vec![5.0, 5.0]),
+                        metrics: Some(V2AbiTextMetrics {
+                            ascent: 12.0,
+                            descent: 4.0,
+                            normal_line_height: 20.0,
+                            line_ascent: Some(12.0),
+                            line_box_height: Some(20.0),
+                            trim_width: None,
+                            x_height: Some(6.0),
+                        }),
+                    },
+                )
+                .expect("stage text run");
+            relayout_now(&mut session);
+            let links = session.tree_links_words().to_vec();
+            assert_eq!(links.len(), 4 * V2_ABI_TREE_LINK_STRIDE_WORDS);
+            assert_eq!(session.children_csr_words(), &[1, 2, 3]);
+            let rows = session.output_rows().to_vec();
+            let expected: [[u32; 7]; 4] = [
+                [u32::MAX, 0, 2, 100, 0, NONE_TEXT_RUN, 0],
+                [0, 2, 1, 101, 1, NONE_TEXT_RUN, 0],
+                [0, 3, 0, 102, 1, 0, 1],
+                [1, 3, 0, 103, 1, NONE_TEXT_RUN, 0],
+            ];
+            for (row, node) in expected.iter().enumerate() {
+                let base = row * V2_ABI_TREE_LINK_STRIDE_WORDS;
+                assert_eq!(&links[base..base + 7], node, "row {row} link words");
+                assert_eq!(links[base + 7], 1, "row {row} has_rect");
+                for k in 0..4 {
+                    assert_eq!(
+                        links[base + 8 + k],
+                        rows[row].rect_border[k].to_bits(),
+                        "row {row} rect border word {k}"
+                    );
+                }
+            }
+
+            // Pseudo expansion (rows != base node count) clears the tree link
+            // buffers so publish fails closed; clearing pseudo specs rebuilds them.
+            let mut pseudo = vec![OriginPseudoSpecs::default(); 4];
+            pseudo[0].before = Some(PseudoBoxSpec {
+                style_id: 1,
+                text_run_id: None,
+                display_none: false,
+                flags_extra: 0,
+                intrinsic_w: 0.0,
+                intrinsic_h: 0.0,
+            });
+            session.set_pseudo_specs(&pseudo).expect("pseudo specs");
+            relayout_now(&mut session);
+            assert_eq!(session.output_rows().len(), 5);
+            assert!(session.tree_links_words().is_empty());
+            assert!(session.children_csr_words().is_empty());
+            session.clear_pseudo_specs();
+            relayout_now(&mut session);
+            assert_eq!(session.output_rows().len(), 4);
+            assert_eq!(
+                session.tree_links_words().len(),
+                4 * V2_ABI_TREE_LINK_STRIDE_WORDS
+            );
+            assert_eq!(session.children_csr_words(), &[1, 2, 3]);
+        }
+
+        #[test]
+        fn m247_sticky_and_pseudo_words_are_4_byte_aligned_le_bytes() {
+            let mut session = V2AbiSession::new();
+            let hdr = header(2, 2, 0);
+            // Pseudo words are always emitted per output row; sticky words stay
+            // empty here. Both are Vec<u32>-backed (4-byte aligned).
+            let specs = [spec(-1, 0, 1), spec(0, 1, 2)];
+            let styles = vec![block(300.0, 200.0), block(120.0, 30.0)];
+            session
+                .set_tree(&hdr, columns_from(&specs), styles)
+                .expect("set_tree");
+            relayout_now(&mut session);
+            assert_eq!(
+                session.pseudo_row_words().len(),
+                2 * V2_ABI_PSEUDO_STRIDE_WORDS
+            );
+            assert_eq!(session.pseudo_row_words().as_ptr() as usize % 4, 0);
+            assert_eq!(
+                session.pseudo_row_bytes(),
+                words_to_le_bytes(session.pseudo_row_words())
+            );
+            assert_eq!(session.sticky_row_words().len(), 0);
+            assert_eq!(
+                session.sticky_row_bytes(),
+                words_to_le_bytes(session.sticky_row_words())
+            );
+            assert_eq!(session.pseudo_kind_of(1), Some(0));
+            assert_eq!(session.origin_row_of(1), Some(1));
         }
     }
 }

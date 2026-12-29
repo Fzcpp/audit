@@ -49,6 +49,7 @@ test('kernel v2 ABI tests are LF-normalized', () => {
     'v2-abi-rev1.test.mjs',
     'abi-v2-text-options.test.mjs',
     'abi-v3-handoff-consumer.test.mjs',
+    'abi-v3-handoff-producer.test.mjs',
     'text-layout-parity-corpus.mjs',
   ];
   for (const name of files) {

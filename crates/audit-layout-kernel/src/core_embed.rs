@@ -6,12 +6,11 @@
 //! `__data_end` and `__heap_base` exports (37 total, 0 imports). With
 //! `--features abi-v2` six additive CAP_TEXT exports are enabled (40 functions,
 //! 43 exports total): `air_layout_set_text_options`, `air_layout_glyphs_*` and
-//! `air_layout_text_out_*`. With `--features abi-v3` (implies `abi-v2`) two
-//! Stage 5 handoff consumer exports are added (M242 S5-2a: 42 functions, 45
-//! exports total): `air_layout_set_tree_from_segments` and
-//! `air_layout_set_side_tables_ust1_from_segment`. The full core ABI v3 layout
-//! surface reaches 44 functions after S5-2b adds `air_layout_publish_segments`
-//! and `air_layout_segment_id`.
+//! `air_layout_text_out_*`. With `--features abi-v3` (implies `abi-v2`) four
+//! Stage 5 handoff exports are added (44 functions, 47 exports total): M242
+//! consumers `air_layout_set_tree_from_segments` /
+//! `air_layout_set_side_tables_ust1_from_segment` and M247 producers
+//! `air_layout_publish_segments` / `air_layout_segment_id`.
 //!
 //! When linked into a host `cdylib`:
 //!
@@ -41,7 +40,9 @@ pub const EXPORT_PREFIX: &str = "air_layout_";
 ///
 /// 34 with the default feature set; 40 when the additive `abi-v2` text-output
 /// feature is enabled (CAP_TEXT: `set_text_options`, glyph rows, text_out);
-/// 42 under `abi-v3` (M242 S5-2a handoff consumers; S5-2b extends to 44).
+/// 44 under `abi-v3` (the 40 v2 functions + 4 handoff exports: M242 consumers
+/// `set_tree_from_segments` / `set_side_tables_ust1_from_segment` + M247
+/// producers `publish_segments` / `segment_id`).
 #[cfg(not(feature = "abi-v2"))]
 pub const EXPORT_COUNT: usize = 34;
 /// Number of `air_layout_*` C ABI functions exported with `--features abi-v2`
@@ -49,9 +50,10 @@ pub const EXPORT_COUNT: usize = 34;
 #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
 pub const EXPORT_COUNT: usize = 40;
 /// Number of `air_layout_*` C ABI functions exported with `--features abi-v3`
-/// (implies `abi-v2`): the 40 v2 functions + 2 handoff consumer exports.
+/// (implies `abi-v2`): the 40 v2 functions + 2 M242 handoff consumers + 2 M247
+/// handoff producers.
 #[cfg(feature = "abi-v3")]
-pub const EXPORT_COUNT: usize = 42;
+pub const EXPORT_COUNT: usize = 44;
 
 /// Total exports of the standalone `cdylib`: [`EXPORT_COUNT`] functions +
 /// `memory`, `__data_end` and `__heap_base` (linker-synthesized, not owned by
@@ -144,10 +146,10 @@ pub const EXPORTS: [&str; EXPORT_COUNT] = [
     "air_layout_touched_stride",
 ];
 
-/// Sorted names of the 42 `air_layout_*` C ABI exports under `--features
-/// abi-v3` (implies `abi-v2`): the 40 v2 exports plus the 2 M242 S5-2a
-/// handoff consumer exports. S5-2b adds `air_layout_publish_segments` and
-/// `air_layout_segment_id` to reach 44.
+/// Sorted names of the 44 `air_layout_*` C ABI exports under `--features
+/// abi-v3` (implies `abi-v2`): the 40 v2 exports plus the 4 handoff exports
+/// (`set_tree_from_segments`, `set_side_tables_ust1_from_segment`,
+/// `publish_segments`, `segment_id`).
 #[cfg(feature = "abi-v3")]
 pub const EXPORTS: [&str; EXPORT_COUNT] = [
     "air_layout_abi_version",
@@ -168,9 +170,11 @@ pub const EXPORTS: [&str; EXPORT_COUNT] = [
     "air_layout_output_stride",
     "air_layout_pseudo_count",
     "air_layout_pseudo_ptr",
+    "air_layout_publish_segments",
     "air_layout_register_font_asset",
     "air_layout_relayout",
     "air_layout_relayout_viewport",
+    "air_layout_segment_id",
     "air_layout_session_free",
     "air_layout_session_new",
     "air_layout_set_clip_shapes",
@@ -301,9 +305,11 @@ fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
         crate::v2_abi::air_layout_output_stride as *const (),
         crate::v2_abi::air_layout_pseudo_count as *const (),
         crate::v2_abi::air_layout_pseudo_ptr as *const (),
+        crate::v2_abi::air_layout_publish_segments as *const (),
         crate::v2_abi::air_layout_register_font_asset as *const (),
         crate::v2_abi::air_layout_relayout as *const (),
         crate::v2_abi::air_layout_relayout_viewport as *const (),
+        crate::v2_abi::air_layout_segment_id as *const (),
         crate::v2_abi::air_layout_session_free as *const (),
         crate::v2_abi::air_layout_session_new as *const (),
         crate::v2_abi::air_layout_set_clip_shapes as *const (),

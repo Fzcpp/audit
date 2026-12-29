@@ -3,20 +3,20 @@
 // Checks that can run against the default (feature-off) checkout:
 //   - `abi-v3 = ["abi-v2"]` is declared default-off in Cargo.toml and the
 //     committed default dist stays the v1 artifact (34 air_layout_* / 37 exports);
-//   - v2_abi.rs gates the 2 new exports + error base 44 mapping + Handoff error
-//     variant behind `#[cfg(feature = "abi-v3")]` and calls
+//   - v2_abi.rs gates the 2 consumer exports + error base 44 mapping + Handoff
+//     error variant behind `#[cfg(feature = "abi-v3")]` and calls
 //     audit_arena::handoff::resolve for STYLE_ROWS / STYLE_UST1 with borrowed
 //     &[u32] slices (no intermediate Vec), rejecting canonical UST1 and AIRS;
-//   - core_embed.rs cfg splits 34 / 40 / 42 (staged count: S5-2b later extends
-//     abi-v3 to 44 with publish_segments + segment_id) and the abi-v3 EXPORTS
-//     table lists both new names sorted;
+//   - core_embed.rs cfg splits 34 / 40 / 44 (M242 + M247 completed the full
+//     core ABI v3 layout surface of 44 exports: 40 v2 + 2 consumers + 2
+//     producers) and the abi-v3 EXPORTS table lists all four handoff names sorted;
 //   - the Rust integration test `tests/abi_v3_handoff.rs` is cfg(abi-v3) gated
 //     and covers corpus parity + the negative matrix.
 //
 // When an abi-v3 wasm artifact is available (env AUDIT_LAYOUT_ABI_V3_WASM or
 // out/abi-v3-layout/audit_layout_kernel.wasm, built with
 // `cargo build --release --target wasm32-unknown-unknown --features abi-v3`),
-// an additional wasm-level test pins the 42 function / 45 export surface and
+// an additional wasm-level test pins the 44 function / 47 export surface and
 // the invalid-handle / invalid-id status codes; it skips cleanly on a checkout
 // without Rust.
 import test from 'node:test';
@@ -34,10 +34,12 @@ const VS_WASM = path.join(AUDIT_DIR, 'out', 'abi-v3-layout', 'audit_layout_kerne
 const V3_EXPORTS = Object.freeze([
   'air_layout_set_side_tables_ust1_from_segment',
   'air_layout_set_tree_from_segments',
+  'air_layout_publish_segments',
+  'air_layout_segment_id',
 ]);
 
 const V2_EXPORTS_COUNT = 40;
-const V3_EXPORTS_COUNT = 42;
+const V3_EXPORTS_COUNT = 44;
 
 function readCrateFile(rel) {
   return readFileSync(path.join(CRATE_DIR, rel), 'utf8').replace(/\r\n?/g, '\n');
@@ -111,7 +113,7 @@ test('M242 v2_abi.rs gates the 2 exports, error base 44 and Handoff mapping unde
   assert.match(v2Abi, /slot\.session\.set_side_tables_words\(words\)/);
 });
 
-test('M242 core_embed cfg splits 34 / 40 / 42 and lists the 2 abi-v3 exports sorted', () => {
+test('M242/M247 core_embed cfg splits 34 / 40 / 44 and lists the 4 abi-v3 exports sorted', () => {
   const coreEmbed = readCrateFile('src/core_embed.rs');
 
   assert.match(coreEmbed, /#\[cfg\(not\(feature = "abi-v2"\)\)\]\npub const EXPORT_COUNT: usize = 34;/);
@@ -119,7 +121,7 @@ test('M242 core_embed cfg splits 34 / 40 / 42 and lists the 2 abi-v3 exports sor
     coreEmbed,
     /#\[cfg\(all\(feature = "abi-v2", not\(feature = "abi-v3"\)\)\)\]\npub const EXPORT_COUNT: usize = 40;/,
   );
-  assert.match(coreEmbed, /#\[cfg\(feature = "abi-v3"\)\]\npub const EXPORT_COUNT: usize = 42;/);
+  assert.match(coreEmbed, /#\[cfg\(feature = "abi-v3"\)\]\npub const EXPORT_COUNT: usize = 44;/);
   // No bare abi-v2 table survives the v3 split (it would also compile for abi-v3).
   assert.equal(coreEmbed.includes('#[cfg(feature = "abi-v2")]\npub const EXPORTS'), false);
   assert.equal(coreEmbed.includes('#[cfg(feature = "abi-v2")]\nfn export_symbol_table'), false);
@@ -129,7 +131,7 @@ test('M242 core_embed cfg splits 34 / 40 / 42 and lists the 2 abi-v3 exports sor
   const v3End = coreEmbed.indexOf('];', v3Start);
   const v3Table = coreEmbed.slice(v3Start, v3End);
   const v3Names = [...v3Table.matchAll(/"(air_layout_[a-z0-9_]+)"/g)].map((m) => m[1]);
-  assert.equal(v3Names.length, V3_EXPORTS_COUNT, 'abi-v3 table lists 42 exports');
+  assert.equal(v3Names.length, V3_EXPORTS_COUNT, 'abi-v3 table lists 44 exports');
   assert.equal(new Set(v3Names).size, V3_EXPORTS_COUNT, 'abi-v3 exports unique');
   assert.deepEqual(v3Names, [...v3Names].sort(), 'abi-v3 exports sorted');
   for (const name of V3_EXPORTS) {
@@ -183,7 +185,7 @@ test('M242 Rust integration test is abi-v3 gated and covers the negative matrix'
   assert.ok(v2Abi.includes('m242_handoff_failures_leave_session_state_and_output_digest_bit_identical'));
 });
 
-test('M242 abi-v3 wasm surface (optional artifact) exposes 42 functions / 45 exports', async (t) => {
+test('M242/M247 abi-v3 wasm surface (optional artifact) exposes 44 functions / 47 exports', async (t) => {
   const wasmPath = process.env.AUDIT_LAYOUT_ABI_V3_WASM || VS_WASM;
   if (!existsSync(wasmPath)) {
     t.skip('abi-v3 wasm artifact not built; run cargo build --release --target wasm32-unknown-unknown --features abi-v3');
@@ -193,8 +195,8 @@ test('M242 abi-v3 wasm surface (optional artifact) exposes 42 functions / 45 exp
   const api = instance.exports;
   const names = Object.keys(api);
   const airLayout = names.filter((name) => name.startsWith('air_layout_'));
-  assert.equal(airLayout.length, V3_EXPORTS_COUNT, '42 air_layout_* function exports');
-  assert.equal(names.length, 45, '42 functions + memory + __data_end + __heap_base');
+  assert.equal(airLayout.length, V3_EXPORTS_COUNT, '44 air_layout_* function exports');
+  assert.equal(names.length, 47, '44 functions + memory + __data_end + __heap_base');
   for (const name of V3_EXPORTS) {
     assert.equal(typeof api[name], 'function', `${name} exported`);
   }
