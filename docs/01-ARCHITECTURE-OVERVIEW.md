@@ -10,6 +10,8 @@
 > - **路径口径**：本文所述仓内目录相对本仓（`Fzcpp/audit`）仓库根；早期文字里出现的 `audit/` 前缀是旧外层仓子目录视角，现行仓根即 `package.json` 所在层级（如 `src/air-runtime/runtime.mjs`）。当前哪些已合入 `main`、哪些仍是过渡件或仅在未合分支，以 `docs/ARCHITECTURE-NO-COMPROMISE.md` 顶部状态栏和 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 顶部 §0 为准。
 > - **wave3 同步（2026-12-29，PR #272–#290）**：上方「旧 `src/runtime`/`src/lk2`/`src/layout-l2`/`src/dom-bridge` 等仍在磁盘」已过时——Phase E（#274）与 Phase F F-0–F-7（#280–#290）已物理删除 `src/runtime`/`src/lk2`/`src/layout-l2*`/`src/dom-bridge`/`src/ir`/`src/ir-loader`/`src/font-shaper-rs`/`src/text-l1` 等（`kernel/` 亦删），wx-build 改用 `tools/wx-build/air1-container.mjs` 内联副本；wx 预烘焙/FontAsset 已默认 fail-closed（#282/#288）。当前 bundle 4,017,320 B / 93 modules、全量 13,776 pass / 0 fail / 15 skipped，现时状态见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1b 与 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §0.1d【代码实证】。
 
+> - **重 Rust 轻 JS（ADR-030 终态愿景）**：计算与状态内核（样式/级联、布局、shaping、render-plan、几何/裁剪/批数据准备等）逐步全部收敛到 Rust→WebAssembly 持久核心，JS 仅保留 WebGL2/GLSL、canvas 文字栅格、`wx.*`/DOM/事件/网络/FS 桥与最小 VirtualDocument 对象层等宿主薄壳；新增计算逻辑默认 Rust crate + wasm，禁止在 JS 层重复实现。详见 ADR-030 与 `docs/00` §1.0。
+
 ## 1. 设计总纲：把三种纠缠拆开
 
 在 typora 现架构里，`UINode` DOM 树同时承担四个角色：游戏写入的接口对象、级联缓存宿主（`_computed`）、布局输入源（`rust-backend` 遍历建 `entries`）与每帧 `collect` 绘制收集源（`src/page/scene.js`）。这条耦合链从代码上解释了为什么单点优化难以奏效【代码实证】：

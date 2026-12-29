@@ -1,6 +1,6 @@
 # audit
 
-`audit` 是面向 `lowpoly-game` **9 款 Web 游戏**的新一代**纯 WebGL2、零 DOM 显示依赖**渲染/适配引擎。终态形态为**同一套引擎核心同时运行在微信小游戏分包合集与浏览器**（仅底层宿主接口适配层不同），以**原版 Chrome 运行同一游戏源码的真实结果**作为几何、像素与行为基准（Oracle）。
+`audit` 是面向 `lowpoly-game` **9 款 Web 游戏**的新一代**纯 WebGL2、零 DOM 显示依赖**渲染/适配引擎。终态形态为**同一套引擎核心同时运行在微信小游戏分包合集与浏览器**（仅底层宿主接口适配层不同），以**原版 Chrome 运行同一游戏源码的真实结果**作为几何、像素与行为基准（Oracle）。终态架构愿景坚持**重 Rust 轻 JS**（ADR-030）：样式/级联、布局、shaping、render-plan、几何/裁剪/批数据准备等计算与状态内核收敛到 Rust→WebAssembly 持久核心（`.wasm.br` 优先），JS 只保留 WebGL2/GLSL、canvas 文字栅格、`wx.*`/DOM/事件/FS 桥与最小 VirtualDocument 宿主薄壳；新增计算逻辑默认 Rust crate + wasm。
 
 > **当前阶段一句话（2026-12-29，wave3，PR #272–#290，基线 `91e94d153`）**：`audit` 已完成 Phase E JS 清扫（#274，删 372 文件、−178k 行）与 Phase F wx 预烘焙默认化（#282 APR1+keyframes、#288 FontAsset，均 fail-closed），§6.6 D1 十九目录已逐行回填（已删 17、保留 `gpu-uploader`/`perf-gate`）；布局 wasm **790,805 B / 37 exports**（#273 后）、wx bundle **4,017,320 B / 93 modules**、全量 `node --test` **13,776 pass / 0 fail / 15 skipped**（13,791 tests）。仍未做 F-2/R-5/R-6/T-1/T-2，L3/L4 未验，M1/M2 正式 `windowValid=true` 硬门仍未通过。详见 `docs/09` §0.1b 与 `docs/11` §0.1d【代码实证】。
 

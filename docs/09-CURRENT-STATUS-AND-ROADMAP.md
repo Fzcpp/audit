@@ -74,6 +74,7 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 4. **Phase D 残余收尾**：统一 pass 图（#264）与 bundle/空裁剪修复（#265/#267）已合入；待收敛 renderer 内联 stencil 与 `stencil-clip.mjs` 临时双份、删 `getIsolatedWebGL2Context` 死 API、把 `texture-presenter` 并入 texture manager、补 stencil 深度>7/FBO mask 溢出层。
 5. **Phase E JS 死代码清扫：已完成（#274，删 372 文件、−178k 行）**；Phase F 剩余为 F-2（mountir/M1 门去留）、R-5（Web 预烘焙默认）、R-6（assembly 层默认收紧）、T-1/T-2（见 §0.1b）。
 6. **预烘焙默认收尾：wx 侧已完成（#282 APR1、#288 FontAsset），Web 侧未做（R-5）**；模板默认/直载（T-1/T-2）未做；微信模拟器/真机 L3/L4 验收等用户点名主导（当前 wx 全链仅 L1）【代码实证】。
+7. **Phase G（终态愿景方向，ADR-030：重 Rust 轻 JS）**：终态计算与状态内核收敛 Rust→wasm 持久核心、JS 仅宿主薄壳。近端可启动：① 现有双 wasm 切 `.wasm.br`（实测 raw 790,805→Brotli 231,843 B；176,642→Brotli 62,587 B，共省约 673KB 盘占）并实测 WXWebAssembly 原生解压与浏览器路径；② 真实 Chrome `lastFrame` 分段 CPU profiling（冷挂载/稳定帧）定位 JS 热点；③ 按热点逐个做 Rust 迁移 PoC（候选：style resolver/cascade + StyleRecord v2、render-plan/实例批数据准备），每步跑 parity/像素/性能/冷启动实测，不搞一次性全量重写。详见 ADR-030。
 
 ---
 

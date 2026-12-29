@@ -50,6 +50,14 @@ audit 是面向低多边形游戏厅 **9 款 Web 游戏**的下一代适配引�
 
 等价基准只有一个是终极裁判：**原版 Chrome 运行同一份游戏源码、执行同一交互流程的真实结果**（几何、像素、DOM 行为、事件与回读）【硬边界】。typora 兼容层（shim）的现有行为只是参考实现与可复用底座，不是等价 Oracle（见 [`DECISIONS.md`](DECISIONS.md) ADR-011）。
 
+### 1.0 终态架构愿景：重 Rust 轻 JS（ADR-030，用户 2026-12-29 明确）
+
+终态审计引擎坚持**重 Rust 轻 JS**：凡是不依赖宿主 API 的**计算与状态内核**（样式解析/级联、选择器匹配、`StyleRecord v2` 发射、布局、文本 shaping/度量、render-plan/打包/diff、几何/裁剪/SVG 序列化、批处理实例数据准备、图集/资源规划等）最终都应收敛到 Rust→WebAssembly（持久线性内存 + 零拷贝 ABI，引擎可预热），形成「持久 Rust 引擎核心 + 极薄 JS 宿主壳」。
+
+- **JS 只保留不可回避的宿主薄壳**：WebGL2 `gl.*` 调用与 GLSL 编译、canvas 文字栅格化（`measureText`/`fillText`）、`wx.*`/DOM/事件/网络/FS 桥，以及游戏脚本直接可见的最小 `VirtualDocument` 兼容对象层；不得在 JS 层新增或保留与 Rust 核心重复的引擎计算逻辑。
+- **新增模块取向**：新计算能力默认用 Rust crate → wasm 实现（`.wasm.br` 原生解压优先），JS 侧只做薄适配；按真实浏览器分段 profiling 与 parity/像素/性能门分阶段迁移，不做一次性全量重写。
+- **不承诺 wasm 一定更小**：Rust wasm 与 minified JS 各有标准库归属与压缩特性差异，体积/性能/冷启动必须按「wasm.br + JS 胶水 vs minified JS + br」实测对比决定；本条是架构与性能的收敛方向，不是拍脑袋的字节承诺。
+
 ### 1.1 为什么现有 typora 打补丁路线触顶
 
 typora 现架构是「即时 DOM shim → 每轮级联与请求准备 → wasm 布局 → 每帧 `collect` 重建绘制项 → 按引用 `runCache` 离屏段缓存合成」。截至 `c8b2f04`，主线默认开启优化收敛为 **B5c + FSM-1 + SCROLL-PAINT-1**（均经 `windowValid=true` A/B 验证；RSCALE-1 固定默认 2x/220 万像素预算），而大量后续补丁路线被正式干净窗 A/B 证伪（详见 §6 与 [`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md)）。触顶不是某个函数写得不够快，而是四个结构性天花板：
