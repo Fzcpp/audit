@@ -53,6 +53,14 @@
 //! total arena cap fail-closed, and returns the slot base pointer. On any
 //! failure (`min_bytes > ARENA_MAX_BYTES`, total cap exceeded, allocation
 //! failure) layout, capacities and cursors are left unchanged.
+//!
+//! # Cross-kernel handoff segment registry
+//!
+//! [`handoff`] adds an independent thread-local registry of read-only typed
+//! descriptors for session-owned heap outputs (M218 Stage 5, S5-0). It does
+//! not change the four-slot arena protocol or its pinned constants.
+
+pub mod handoff;
 
 use std::cell::RefCell;
 use std::fmt;

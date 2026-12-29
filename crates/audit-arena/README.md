@@ -47,6 +47,44 @@ global state, so tests can construct independent arenas.
 - `slot_layout() -> ArenaLayout` — snapshot of offsets, capacities, used
   bytes, total size and relocation epoch.
 
+## Handoff segment registry (M230, Stage 5 S5-0)
+
+`audit_arena::handoff` (`src/handoff.rs`) adds a thread-local, fixed 64-entry
+registry of read-only typed segment descriptors for session-owned heap
+outputs. It is independent of the four arena slots: slots stay namespace
+input staging, and the pinned constants (4 slots, `SLOT_ALIGN = 64`, min
+capacity 0, `ARENA_MAX_BYTES = 64 MiB`) are unchanged. Heap-backed segment
+buffers are not moved by arena relocation.
+
+- `SegmentDesc` is 32 bytes: 8 LE `u32` — `id, kind, slot, owner_handle,
+  owner_generation, ptr, len, align`. `ptr` is the linear-memory byte offset
+  (`0` when `len == 0`); `align` is a power of two in `1..=64` (`> 64` fails
+  closed with `MISALIGNED`).
+- Kinds `1..=12`: `STYLE_ROWS`, `STYLE_UST1`, `LAYOUT_ROWS`, `LAYOUT_LINES`,
+  `LAYOUT_GLYPHS`, `LAYOUT_TEXT_OUT`, `FONT_ADVANCES`, `LAYOUT_STICKY`,
+  `LAYOUT_PSEUDO`, `LAYOUT_CLIP_WORDS`, `LAYOUT_TREE_LINKS`,
+  `LAYOUT_CHILDREN`.
+- Stable error codes `0..=10`: `OK`, `INVALID_ID`, `KIND_MISMATCH`,
+  `LEN_MISMATCH`, `MISALIGNED`, `STALE_GENERATION`, `STALE_EPOCH`,
+  `TABLE_FULL_OR_OOM`, `INVALID_OWNER`, `INVALID_ARGUMENT`, `UNSUPPORTED`.
+- Public API: `publish(slot, owner_ns, owner_handle, owner_generation, kind,
+  ptr, len, align) -> Result<u32, SegmentError>`, `desc(id)`, `resolve(id,
+  kind, expected_len, align) -> Result<&[u8], SegmentError>`, `validate(id,
+  kind, expected_len, align)`, `ptr(id)`, `release(id)` (single-use),
+  `invalidate_owner(slot, handle)`, `invalidate_all(slot)`, `count()`,
+  `epoch()`, `reset_thread_for_test()`.
+- Ownership: owner identity is `(slot, owner_ns, owner_handle)`;
+  `owner_handle == 0` is accepted only for the font global engine (`Font`
+  slot + `OWNER_NS_FONT`). A newer `owner_generation` invalidates the owner's
+  prior live segments (`STALE_GENERATION`); publishing an older generation
+  fails closed; `invalidate_owner` invalidates the owner's live segments
+  (`STALE_GENERATION`), `invalidate_all` invalidates a slot (`STALE_EPOCH`).
+- `resolve` returns a slice borrowed from the producer buffer for the call
+  only (zero-copy); producers must call `invalidate_owner` before mutating or
+  freeing, and consumers copy once into their own persistent state.
+  Zero-length segments are never dereferenced.
+- Kernel wiring and the `air_arena_*` exports are follow-up missions.
+
 ## Build and test
 
 ```bash
