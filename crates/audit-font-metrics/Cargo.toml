@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "audit-font-metrics"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Canonical audit font metrics authority and FAF1 v2 codec (no dependencies, wasm-compatible)"
+
+[lib]
+name = "audit_font_metrics"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
