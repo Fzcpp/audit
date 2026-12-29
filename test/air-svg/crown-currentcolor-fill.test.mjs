@@ -19,10 +19,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {
-  createSvgResourceRegistry,
-  serializeSvgNode,
-} from '../../src/air-svg/index.mjs';
+import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';

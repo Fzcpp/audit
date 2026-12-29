@@ -1,0 +1,154 @@
+/**
+ * M214 production wiring: index.mjs serializeSvgNode, createSvgRasterCache
+ * and createSvgResourceRegistry route SVG serialization through the unified
+ * core (`air_svg_serialize`) via svg-core-adapter, and fail closed when no
+ * CAP_SVG core is bound.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+import {
+  serializeSvgNode,
+  createSvgRasterCache,
+  createSvgResourceRegistry,
+  createSvgCoreAdapter,
+  configureSvgCore,
+  getConfiguredSvgCore,
+  clearConfiguredSvgCore,
+  SvgCoreAdapterError,
+  SVG_CORE_ERROR,
+  SvgRasterError,
+} from '../../src/air-svg/index.mjs';
+import { serializeSvgNode as oracleSerialize } from '../../src/air-svg/serialize.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { makeDoc, fakeDecoder, svgCore } from './helpers.mjs';
+
+const PREFIX = 'data:image/svg+xml;charset=utf-8,';
+
+function countingCore(core) {
+  const counts = { serialize: 0, setInput: 0, sessionNew: 0, sessionFree: 0 };
+  const wrapped = {};
+  for (const key of Object.keys(core.exports)) {
+    const value = core.exports[key];
+    if (typeof value !== 'function') {
+      wrapped[key] = value;
+      continue;
+    }
+    wrapped[key] = (...args) => {
+      if (key === 'air_svg_serialize') counts.serialize += 1;
+      else if (key === 'air_svg_set_input') counts.setInput += 1;
+      else if (key === 'air_svg_session_new') counts.sessionNew += 1;
+      else if (key === 'air_svg_session_free') counts.sessionFree += 1;
+      return value.apply(core.exports, args);
+    };
+  }
+  const binding = { exports: wrapped, memory: core.memory, capabilities: core.capabilities };
+  return { counts, binding, adapter: createSvgCoreAdapter(binding) };
+}
+
+test('serializeSvgNode, raster cache and registry route through the unified core air_svg_* exports', async () => {
+  const counted = countingCore(svgCore);
+  configureSvgCore(counted.adapter);
+  try {
+    const doc = makeDoc();
+    const host = doc.createElement('div');
+    host.innerHTML = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="currentColor"/></svg>';
+    doc.body.appendChild(host);
+    const svg = host.firstChild;
+    const expected = oracleSerialize(svg, { width: 24, color: '#123456' });
+    assert.equal(serializeSvgNode(svg, { width: 24, color: '#123456' }), expected);
+    assert.ok(counted.counts.serialize >= 1, 'serializeSvgNode must call air_svg_serialize');
+    assert.ok(counted.counts.sessionNew >= 1);
+    assert.equal(counted.counts.sessionNew, counted.counts.sessionFree, 'sessions must be freed');
+
+    const before = counted.counts.serialize;
+    const fake = fakeDecoder();
+    const cache = createSvgRasterCache({ decodeImage: fake.decodeImage });
+    const raster = await cache.rasterize(svg, { width: 24, height: 24 });
+    assert.equal(raster.width, 24);
+    assert.ok(counted.counts.serialize > before, 'rasterize must call air_svg_serialize');
+    const markup = decodeURIComponent(fake.calls[0].slice(PREFIX.length));
+    assert.equal(markup, oracleSerialize(svg, { width: 24, height: 24 }));
+
+    const beforeRegistry = counted.counts.serialize;
+    const registry = createSvgResourceRegistry({ doc, decodeImage: fake.decodeImage });
+    const resource = await registry.ensure(svg);
+    assert.ok(resource);
+    assert.ok(counted.counts.serialize > beforeRegistry, 'registry ensure must call air_svg_serialize');
+    const registryMarkup = decodeURIComponent(fake.calls[1].slice(PREFIX.length));
+    assert.equal(registryMarkup, oracleSerialize(svg, { width: 24, height: 24 }));
+    assert.equal(counted.counts.sessionNew, counted.counts.sessionFree);
+  } finally {
+    configureSvgCore(svgCore);
+  }
+});
+
+test('production entry points fail closed without a core and honor explicit per-call / per-factory bindings', async () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg viewBox="0 0 24 24"><path d="M0 0" fill="red"/></svg>';
+  doc.body.appendChild(host);
+  const svg = host.firstChild;
+  const expected = oracleSerialize(svg, { width: 24 });
+  clearConfiguredSvgCore();
+  try {
+    assert.equal(getConfiguredSvgCore(), null);
+    // Explicit per-call binding works without a configured default.
+    assert.equal(serializeSvgNode(svg, { width: 24, svgCore }), expected);
+
+    assert.throws(
+      () => serializeSvgNode(svg, { width: 24 }),
+      (err) => err instanceof SvgCoreAdapterError && err.code === SVG_CORE_ERROR.CORE_REQUIRED,
+    );
+    assert.equal(serializeSvgNode(svg, { width: 24, svgCore: svgCore }), expected);
+
+    const fake = fakeDecoder();
+    const boundCache = createSvgRasterCache({ decodeImage: fake.decodeImage, svgCore });
+    await boundCache.rasterize(svg, { width: 24, height: 24 });
+    const boundRegistry = createSvgResourceRegistry({ doc, decodeImage: fake.decodeImage, svgCore });
+    await boundRegistry.ensure(svg);
+
+    const unboundCache = createSvgRasterCache({ decodeImage: fake.decodeImage });
+    await assert.rejects(
+      () => unboundCache.rasterize(svg, { width: 24, height: 24 }),
+      (err) => err instanceof SvgRasterError
+        && err.code === 'SERIALIZE_FAILED'
+        && err.cause instanceof SvgCoreAdapterError
+        && err.cause.code === SVG_CORE_ERROR.CORE_REQUIRED,
+    );
+    const unboundRegistry = createSvgResourceRegistry({ doc, decodeImage: fake.decodeImage });
+    await assert.rejects(
+      () => unboundRegistry.ensure(svg),
+      (err) => err instanceof SvgRasterError
+        && err.code === 'SERIALIZE_FAILED'
+        && err.cause instanceof SvgCoreAdapterError
+        && err.cause.code === SVG_CORE_ERROR.CORE_REQUIRED,
+    );
+  } finally {
+    configureSvgCore(svgCore);
+  }
+});
+
+test('configureSvgCore rejects a non-CAP_SVG core and keeps the previous binding', () => {
+  const counted = countingCore(svgCore);
+  configureSvgCore(counted.adapter);
+  try {
+    const v1Bytes = readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+    const v1Core = loadCoreWasm({
+      wasmBytes: new Uint8Array(v1Bytes.buffer, v1Bytes.byteOffset, v1Bytes.byteLength).slice(),
+    });
+    assert.throws(
+      () => configureSvgCore(v1Core),
+      (err) => err instanceof SvgCoreAdapterError
+        && err.code === SVG_CORE_ERROR.CAPABILITY_MISSING
+        && err.requiredBit === 0x200,
+    );
+    assert.equal(getConfiguredSvgCore(), counted.adapter);
+    clearConfiguredSvgCore();
+    assert.equal(getConfiguredSvgCore(), null);
+  } finally {
+    configureSvgCore(svgCore);
+  }
+});

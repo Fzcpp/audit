@@ -6,7 +6,7 @@
 // authored color attributes/inline styles). Pure Node, self-contained.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { makeDoc, parseSvg } from './helpers.mjs';
 
 // Duck-typed element factory (helpers stay in this file per mission scope).

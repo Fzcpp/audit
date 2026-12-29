@@ -15,7 +15,7 @@
  *  - strings must be valid UTF-8 (no unpaired UTF-16 surrogates).
  */
 
-import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 
 export const SVG1_MAGIC = 0x31475653; // "SVG1" LE
 export const SVG1_VERSION = 1;

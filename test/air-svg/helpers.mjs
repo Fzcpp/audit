@@ -1,4 +1,18 @@
+import { readFileSync } from 'node:fs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
+import { configureSvgCore } from '../../src/air-svg/index.mjs';
+
+// Production `serializeSvgNode` / raster cache / registry route through the
+// unified core `air_svg_*` namespace. Tests load the committed ABI v2 core
+// through the existing `src/air-kernel-core` loader and install it once.
+const CORE_V2_WASM_URL = new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url);
+const coreBytes = readFileSync(CORE_V2_WASM_URL);
+export const svgCore = loadCoreWasm({
+  wasmBytes: new Uint8Array(coreBytes.buffer, coreBytes.byteOffset, coreBytes.byteLength).slice(),
+  abi: 2,
+});
+configureSvgCore(svgCore);
 
 export function makeDoc() {
   return createVirtualDocument();

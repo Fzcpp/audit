@@ -22,6 +22,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgResourceRegistry } from '../../src/air-svg/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import './helpers.mjs';
 
 function deferred() {
   let resolve;

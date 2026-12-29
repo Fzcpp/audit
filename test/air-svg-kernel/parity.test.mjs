@@ -10,8 +10,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { createSvgCoreAdapter } from '../../src/air-svg/index.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   el,
   text,
@@ -23,6 +26,12 @@ import {
 import { runRust, STATUS_OK, SVG1_ERROR } from './svg-kernel-wasm.mjs';
 
 const encoder = new TextEncoder();
+const coreBytes = readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url));
+const unifiedCore = loadCoreWasm({
+  wasmBytes: new Uint8Array(coreBytes.buffer, coreBytes.byteOffset, coreBytes.byteLength).slice(),
+  abi: 2,
+});
+const svgCoreAdapter = createSvgCoreAdapter({ core: unifiedCore });
 
 function assertParity(name, rootOrFactory, options = {}) {
   const root = typeof rootOrFactory === 'function' ? rootOrFactory() : rootOrFactory;
@@ -38,6 +47,10 @@ function assertParity(name, rootOrFactory, options = {}) {
     Array.from(expectedBytes),
     `${name}: byte parity\nRUST: ${rust.text}\nJS:   ${expected}`,
   );
+  // Production adapter (unified core ABI v2 air_svg_* + production packer)
+  // must produce the identical bytes as the JS oracle for the same tree.
+  const viaAdapter = svgCoreAdapter.serializeSvgNode(root, options);
+  assert.equal(viaAdapter, expected, `${name}: adapter byte parity`);
   return rust.text;
 }
 

@@ -8,13 +8,22 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
-import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
+import { createSvgCoreAdapter } from '../../src/air-svg/index.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { el, text, comment, chain, packSvg1 } from './svg1-pack.mjs';
 import { runRust, STATUS_OK } from './svg-kernel-wasm.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
+const coreBytes = readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url));
+const unifiedCore = loadCoreWasm({
+  wasmBytes: new Uint8Array(coreBytes.buffer, coreBytes.byteOffset, coreBytes.byteLength).slice(),
+  abi: 2,
+});
+const svgCoreAdapter = createSvgCoreAdapter({ core: unifiedCore });
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -345,6 +354,11 @@ test('sanitizer fuzz: 400 deterministic hostile trees stay byte-identical to ser
       }
     }
     assertSecurity(expected, iter);
+    assert.equal(
+      svgCoreAdapter.serializeSvgNode(root, options),
+      expected,
+      `iter ${iter}: adapter byte parity`,
+    );
     totalBytes += expectedBytes.length;
   }
   assert.ok(totalBytes > 40000, `fuzz corpus exercised ${totalBytes} output bytes`);
@@ -375,6 +389,7 @@ test('sanitizer fuzz: targeted paint/url adapter corpus stays in lockstep', () =
     assert.equal(rust.setStatus, STATUS_OK, `paint iter ${iter}`);
     assert.equal(rust.serializeStatus, STATUS_OK, `paint iter ${iter}`);
     assert.equal(rust.text, expected, `paint iter ${iter}: byte parity`);
+    assert.equal(svgCoreAdapter.serializeSvgNode(root, { color }), expected, `paint iter ${iter}: adapter parity`);
     assertSecurity(expected, `paint-${iter}`);
   }
 });
@@ -408,6 +423,7 @@ test('sanitizer fuzz: attribute-name × hostile-value sweep parity', () => {
     assert.equal(rust.setStatus, STATUS_OK, `sweep iter ${iter}`);
     assert.equal(rust.serializeStatus, STATUS_OK, `sweep iter ${iter}`);
     assert.equal(rust.text, expected, `sweep iter ${iter}: byte parity`);
+    assert.equal(svgCoreAdapter.serializeSvgNode(root, options), expected, `sweep iter ${iter}: adapter parity`);
     assertSecurity(expected, `sweep-${iter}`);
   }
 });

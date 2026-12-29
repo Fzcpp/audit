@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { serializeSvgNode, svgToDataUrl } from '../../src/air-svg/index.mjs';
+import { svgToDataUrl } from '../../src/air-svg/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/serialize.mjs';
 import { parseSvg, makeDoc } from './helpers.mjs';
 
 test('serializes a basic svg with xmlns, viewBox and viewBox-derived size', () => {
@@ -256,11 +257,15 @@ test('resolveStyle resolver object receives each element node', () => {
   assert.match(out, /<path d="M0 0" color="#abcdef" stroke-width="4"\/>/);
 });
 
-test('serializeSvgNode is exported from index and index re-exports stay identical', async () => {
+test('index exports the adapter-backed serializeSvgNode while serialize.mjs is the test-only oracle', async () => {
   const idx = await import('../../src/air-svg/index.mjs');
   const direct = await import('../../src/air-svg/serialize.mjs');
-  assert.equal(idx.serializeSvgNode, direct.serializeSvgNode);
+  assert.equal(typeof idx.serializeSvgNode, 'function');
+  assert.equal(typeof direct.serializeSvgNode, 'function');
+  assert.notEqual(idx.serializeSvgNode, direct.serializeSvgNode);
   assert.equal(idx.svgToDataUrl, direct.svgToDataUrl);
+  assert.equal(typeof idx.createSvgCoreAdapter, 'function');
+  assert.equal(typeof idx.configureSvgCore, 'function');
 });
 
 test('svgToDataUrl encodes markup and rejects non-strings', () => {
