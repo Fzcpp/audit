@@ -96,9 +96,6 @@ export function createMemoryStorage(initial) {
     }
   }
   const storage = {};
-  // M14：键数组直取挂为非枚举 Symbol 键，避免新增可枚举 own 键污染
-  // Object.keys(storage)（既有契约：仅存储键 + length/key/getItem/... 内置面）。
-  const KEYS_ARRAY = Symbol('storageKeysArray');
   Object.defineProperty(storage, 'length', {
     enumerable: true,
     configurable: true,
@@ -114,12 +111,6 @@ export function createMemoryStorage(initial) {
     }
     return null;
   };
-  Object.defineProperty(storage, KEYS_ARRAY, {
-    enumerable: false,
-    configurable: true,
-    writable: true,
-    value() { return [...map.keys()]; },
-  });
   storage.getItem = function getItem(key) {
     const k = safeDomString(key);
     return map.has(k) ? map.get(k) : null;
@@ -239,9 +230,9 @@ export function createMemoryStorage(initial) {
     ownKeys(target) {
       const own = Reflect.ownKeys(target);
       if (!Object.isExtensible(target)) return own;
-      // M14：一次取全量键数组，替代逐下标 key(i) 的 O(n²) 扫描（键序不变）。
+      // M14：直接迭代 map 键，一次取全量键，替代逐下标 key(i) 的 O(n²) 扫描（键序不变）。
       const keys = [];
-      for (const key of storage[KEYS_ARRAY]()) {
+      for (const key of map.keys()) {
         if (!isBuiltin(key) && !Object.prototype.hasOwnProperty.call(target, key)) {
           keys.push(key);
         }

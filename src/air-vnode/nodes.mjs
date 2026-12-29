@@ -2769,8 +2769,6 @@ export class VNode {
       return;
     }
     // 元素/文档/片段：替换全部子节点为单个文本节点（空串则清空）。
-    // M14：快照取本地数组后逐个 _detachChild（其内部 unlink 按身份定位），
-    // 语义与旧 `[...childNodes]` 沿用完全一致、避免逐帧同址 splice 的 O(n²)。
     const old = [...this.childNodes];
     for (const c of old) this._detachChild(c);
     if (v !== '') {
@@ -4128,8 +4126,12 @@ export class VElement extends VNode {
     const has = this._attrs.has(key);
     const want = force === undefined ? !has : Boolean(force);
     // M14：key 已规范化，直调 Key 版省去二次规范化（与 set/removeAttribute 同口径）。
-    if (want && !has) this._setAttrRawKey(key, '');
-    else if (!want && has) this._removeAttrRawKey(key);
+    // M14 r2：class/style 额外位与 setAttribute 同口径补回（脏记录形状可观测契约）。
+    if (want && !has) {
+      this._setAttrRawKey(key, '');
+      if (key === 'class') this._enqueueDirty(DIRTY.CLASS);
+      if (key === 'style') this._enqueueDirty(DIRTY.STYLE);
+    } else if (!want && has) this._removeAttrRawKey(key);
     return want;
   }
   getAttributeNames() { return [...this._attrs.keys()]; }

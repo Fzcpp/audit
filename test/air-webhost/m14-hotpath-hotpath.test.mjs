@@ -68,6 +68,57 @@ test('M14 host resize with equal safe-area insets (fresh objects) stays a no-op'
   assert.equal(resizes, 2);
 });
 
+test('M14 r2 storage exposes no own symbols (ownKeys fast path has no deletable surface)', () => {
+  const s = createMemoryStorage();
+  s.setItem('alpha', '1');
+  s.setItem('beta', '2');
+  assert.deepEqual(Object.getOwnPropertySymbols(s), []);
+  assert.equal(Reflect.ownKeys(s).some((k) => typeof k === 'symbol'), false);
+  // Even if a caller hunts for symbols to delete, enumeration stays intact.
+  for (const sym of Object.getOwnPropertySymbols(s)) delete s[sym];
+  assert.deepEqual(Object.keys(s).slice(0, 2), ['alpha', 'beta']);
+});
+
+test('M14 r2 host resize fires when nested viewport key set changes (undefined-valued key)', () => {
+  const doc = createVirtualDocument();
+  const host = createAirWebHost({
+    doc,
+    viewport: { width: 800, height: 600, dpr: 2, viewport: { a: undefined } },
+  });
+  let resizes = 0;
+  host.window.addEventListener('resize', () => { resizes += 1; });
+  host.resize({ width: 800, height: 600, dpr: 2, viewport: { b: 1 } });
+  assert.equal(resizes, 1);
+  host.resize({ width: 800, height: 600, dpr: 2, viewport: { b: 1 } });
+  assert.equal(resizes, 1);
+});
+
+test('M14 r2 host resize treats reordered-but-equal plain safeArea as no change', () => {
+  const doc = createVirtualDocument();
+  const host = createAirWebHost({
+    doc,
+    viewport: { width: 800, height: 600, dpr: 2, safeArea: { top: 0, left: 1 } },
+  });
+  let resizes = 0;
+  host.window.addEventListener('resize', () => { resizes += 1; });
+  host.resize({ width: 800, height: 600, dpr: 2, safeArea: { left: 1, top: 0 } });
+  assert.equal(resizes, 0);
+  host.resize({ width: 800, height: 600, dpr: 2, safeArea: { left: 1, top: 2 } });
+  assert.equal(resizes, 1);
+});
+
+test('M14 r2 host resize detects non-plain field values via JSON fallback (Date)', () => {
+  const doc = createVirtualDocument();
+  const host = createAirWebHost({
+    doc,
+    viewport: { width: 800, height: 600, dpr: 2, safeArea: new Date(1) },
+  });
+  let resizes = 0;
+  host.window.addEventListener('resize', () => { resizes += 1; });
+  host.resize({ width: 800, height: 600, dpr: 2, safeArea: new Date(2) });
+  assert.equal(resizes, 1);
+});
+
 test('M14 host getViewport copy is isolated from internal state', () => {
   const doc = createVirtualDocument();
   const host = createAirWebHost({ doc, viewport: { width: 320, height: 480, dpr: 1 } });

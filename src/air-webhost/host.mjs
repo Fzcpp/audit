@@ -149,14 +149,29 @@ const MEDIA_VIEWPORT_KEYS = Object.freeze([
   'safe-area-inset-bottom', 'safe-area-inset-left',
 ]);
 
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object') return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+// M14 r2: shallow equality is only sound for plain objects with the same
+// own-key set (length + hasOwnProperty per key, so an undefined-valued
+// key never aliases a missing key on the other side). Non-plain objects
+// (Date/Map/...) return false here and fall back to the JSON compare in
+// viewportFieldsDiffer, which sees their serialized difference. Key
+// order does not matter: reordered-but-equal plain fields compare equal.
 function shallowFieldEqual(a, b) {
   if (Object.is(a, b)) return true;
-  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
-  if (Array.isArray(a) || Array.isArray(b)) return false;
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
   const ak = Object.keys(a);
   const bk = Object.keys(b);
   if (ak.length !== bk.length) return false;
-  for (let i = 0; i < ak.length; i++) { if (!Object.is(a[ak[i]], b[ak[i]])) return false; }
+  for (let i = 0; i < ak.length; i++) {
+    const k = ak[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+    if (!Object.is(a[k], b[k])) return false;
+  }
   return true;
 }
 

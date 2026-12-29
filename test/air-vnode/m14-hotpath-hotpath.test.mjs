@@ -62,6 +62,30 @@ test('M14 textContent empty write clears a single text child, empty-on-empty sta
   assert.equal(el.childNodes[0].nodeType, 3);
 });
 
+test('M14 r2 toggleAttribute on absent class/style emits ATTR|CLASS / ATTR|STYLE dirty masks', () => {
+  const doc = createVirtualDocument();
+  const el = doc.createElement('div');
+  doc.body.appendChild(el);
+  doc.flushDirtyBatch({ notify: false });
+  assert.equal(el.toggleAttribute('class'), true);
+  let batch = doc.flushDirtyBatch({ notify: false });
+  let rec = batch.find((r) => r.node === el);
+  assert.ok(rec && (rec.mask & DIRTY.ATTR) !== 0 && (rec.mask & DIRTY.CLASS) !== 0,
+    'toggleAttribute(class) must keep ATTR|CLASS like setAttribute');
+  assert.equal(el.hasAttribute('class'), true);
+  assert.equal(el.getAttribute('class'), '');
+  assert.equal(el.toggleAttribute('style'), true);
+  batch = doc.flushDirtyBatch({ notify: false });
+  rec = batch.find((r) => r.node === el);
+  assert.ok(rec && (rec.mask & DIRTY.ATTR) !== 0 && (rec.mask & DIRTY.STYLE) !== 0,
+    'toggleAttribute(style) must keep ATTR|STYLE like setAttribute');
+  assert.equal(el.toggleAttribute('class'), false);
+  batch = doc.flushDirtyBatch({ notify: false });
+  rec = batch.find((r) => r.node === el);
+  assert.ok(rec && (rec.mask & DIRTY.ATTR) !== 0, 'removal still dirties ATTR');
+  assert.equal(el.hasAttribute('class'), false);
+});
+
 test('M14 per-frame HUD textContent writes stay a single text node across frames', () => {
   const doc = createVirtualDocument();
   const hud = doc.createElement('div');
