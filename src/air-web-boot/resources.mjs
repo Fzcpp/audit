@@ -1726,7 +1726,10 @@ export function resolveDocumentBaseUrl(doc, pageBaseUrl) {
   const scanned = scanBootCollectionNodes(doc);
   if (scanned) {
     const foundHref = firstBaseHrefOf(scanned.bases);
-    return foundHref === null ? base : (resolveUrl(foundHref, base) || base);
+    // Legacy propagation preserved: an unresolvable <base href> yields null
+    // here (resolveUrl returns null) rather than silently falling back to
+    // the page base (M44 r2 / P2-2).
+    return foundHref === null ? base : resolveUrl(foundHref, base);
   }
   let found = null;
   const visit = (node) => {
@@ -1770,20 +1773,27 @@ export function walkDocumentOrder(root, visit) {
 // two walks `collectCssSources` used to pay: `resolveDocumentBaseUrl` (whole
 // tree when no `<base>` exists) plus the CSS walk. Template-content styles
 // ARE included (template children ride `childNodes`, exactly like the legacy
-// walk), so no correctness fallback is needed. Returns null for duck-typed
-// docs without a `childNodes` tree so callers keep their legacy paths.
+// walk), so no correctness fallback is needed. Every collected element is
+// stamped with an incrementing walk sequence number (`seq`) so
+// `collectCssSources` can merge the per-tag lists by walk order in O(1) per
+// step: template fragments sort at their `<template>` position, matching the
+// legacy single walk exactly (an ancestor `parentNode` comparison cannot
+// order template children, whose `#fragment` parent chain is disconnected).
+// Returns null for duck-typed docs without a `childNodes` tree so callers
+// keep their legacy paths.
 function scanBootCollectionNodes(doc) {
   if (!doc || !doc.childNodes) return null;
   const bases = [];
   const styles = [];
   const links = [];
+  let seq = 0;
   const walk = (node) => {
     if (!node) return;
     if (node.nodeType === 1) {
       const tag = tagLowerOf(node);
-      if (tag === 'base') bases.push(node);
-      else if (tag === 'style') styles.push(node);
-      else if (tag === 'link') links.push(node);
+      if (tag === 'base') bases.push({ node, seq: seq++ });
+      else if (tag === 'style') styles.push({ node, seq: seq++ });
+      else if (tag === 'link') links.push({ node, seq: seq++ });
     }
     const kids = node.childNodes;
     if (kids && kids.length) {
@@ -1796,50 +1806,10 @@ function scanBootCollectionNodes(doc) {
 
 function firstBaseHrefOf(bases) {
   for (let i = 0; i < bases.length; i += 1) {
-    const href = attrOf(bases[i], 'href');
+    const href = attrOf(bases[i].node, 'href');
     if (href !== null && href.trim() !== '') return href.trim();
   }
   return null;
-}
-
-// Document-order comparison without allocating a full element list (M44):
-// ancestor-chain comparison, O(depth). Falls back to a stable order on
-// hostile shapes (different trees) so the merge stays deterministic.
-function compareInDocumentOrder(a, b) {
-  if (a === b) return 0;
-  const chainA = ancestorChain(a);
-  const chainB = ancestorChain(b);
-  let i = 0;
-  while (i < chainA.length && i < chainB.length && chainA[i] === chainB[i]) i += 1;
-  if (i >= chainA.length) return -1;
-  if (i >= chainB.length) return 1;
-  const parent = chainA[i - 1] || null;
-  const kids = parent && parent.childNodes;
-  if (!kids) return -1;
-  const ia = indexOfChild(kids, chainA[i]);
-  const ib = indexOfChild(kids, chainB[i]);
-  if (ia < 0 || ib < 0) return ia < ib ? -1 : 1;
-  return ia < ib ? -1 : 1;
-}
-
-function ancestorChain(node) {
-  const chain = [];
-  let cur = node;
-  let guard = 0;
-  while (cur && guard < 100000) {
-    chain.push(cur);
-    cur = cur.parentNode;
-    guard += 1;
-  }
-  chain.reverse();
-  return chain;
-}
-
-function indexOfChild(kids, child) {
-  for (let i = 0; i < kids.length; i += 1) {
-    if (kids[i] === child) return i;
-  }
-  return -1;
 }
 
 /**
@@ -1849,29 +1819,36 @@ function indexOfChild(kids, child) {
 export function collectCssSources(doc, pageBaseUrl) {
   // M44 cold-start: one collection scan resolves the document base and lists
   // style/link elements in document order; merging the two same-tag lists by
-  // document position reproduces the legacy single-walk order (and the legacy
-  // `index` numbering, which counts only kept sources) without a second walk.
-  // Duck-typed docs without a `childNodes` tree keep the legacy walk below.
+  // their walk sequence numbers reproduces the legacy single-walk order (and
+  // the legacy `index` numbering, which counts only kept sources) without a
+  // second walk. Duck-typed docs without a `childNodes` tree keep the legacy
+  // walk below.
   const scanned = scanBootCollectionNodes(doc);
   if (scanned) {
     const pageBase = typeof pageBaseUrl === 'string' && pageBaseUrl.length > 0 ? pageBaseUrl : defaultBaseHref();
     const foundHref = firstBaseHrefOf(scanned.bases);
-    const base = foundHref === null ? pageBase : (resolveUrl(foundHref, pageBase) || pageBase);
+    // Legacy propagation preserved (M44 r2 / P2-2): when the winning
+    // <base href> is unresolvable, `resolveDocumentBaseUrl` returns null and
+    // external hrefs resolve against that null (resolveUrl then falls back
+    // to its own default base internally), exactly like the legacy walk.
+    const base = foundHref === null ? pageBase : resolveUrl(foundHref, pageBase);
     const sources = [];
     let index = 0;
     let si = 0;
     let li = 0;
     const { styles, links } = scanned;
     while (si < styles.length || li < links.length) {
-      const style = si < styles.length ? styles[si] : null;
-      const link = li < links.length ? links[li] : null;
-      if (link === null || (style !== null && compareInDocumentOrder(style, link) <= 0)) {
+      const styleEntry = si < styles.length ? styles[si] : null;
+      const linkEntry = li < links.length ? links[li] : null;
+      if (linkEntry === null || (styleEntry !== null && styleEntry.seq < linkEntry.seq)) {
         si += 1;
+        const style = styleEntry.node;
         const text = typeof style.textContent === 'string' ? style.textContent : '';
         sources.push({ kind: 'inline', index, text, media: attrOf(style, 'media') });
         index += 1;
       } else {
         li += 1;
+        const link = linkEntry.node;
         const rel = (attrOf(link, 'rel') || '').toLowerCase().split(/\s+/).filter(Boolean);
         if (!rel.includes('stylesheet')) continue;
         if (attrOf(link, 'disabled') !== null) continue;

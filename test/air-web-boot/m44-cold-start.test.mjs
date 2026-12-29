@@ -104,6 +104,62 @@ test('M44 collectCssSources: template-content and SVG styles stay in legacy posi
   );
 });
 
+test('M44 collectCssSources: cross-kind template children merge at the template position (r2/P2-1)', () => {
+  // A <style>/<link> inside <template> sorts at the template's position in
+  // the legacy walk; merging by walk sequence number keeps cross-kind order
+  // even though template children sit under a disconnected #fragment
+  // parentNode chain (M44 r1 ancestor-chain ordering diverged here).
+  const linkFirst = buildDocumentFromHtml(
+    '<!doctype html><html><head>'
+    + '<link rel="stylesheet" href="first.css"><template><style>tpl</style></template>'
+    + '</head><body></body></html>',
+  );
+  assert.deepEqual(
+    collectCssSources(linkFirst, 'https://x.test/').map((s) => (s.kind === 'inline' ? s.text : s.href)),
+    ['first.css', 'tpl'],
+    'link before template sorts before the template style',
+  );
+
+  const tplLinkFirst = buildDocumentFromHtml(
+    '<!doctype html><html><head>'
+    + '<template><link rel="stylesheet" href="tpl.css"></template><style>real</style>'
+    + '</head><body></body></html>',
+  );
+  assert.deepEqual(
+    collectCssSources(tplLinkFirst, 'https://x.test/').map((s) => (s.kind === 'inline' ? s.text : s.href)),
+    ['tpl.css', 'real'],
+    'template link sorts before the following real style',
+  );
+
+  const tplBetween = buildDocumentFromHtml(
+    '<!doctype html><html><head><style>before</style>'
+    + '<template><link rel="stylesheet" href="mid.css"><style>tplmid</style></template>'
+    + '<link rel="stylesheet" href="after.css"></head><body></body></html>',
+  );
+  assert.deepEqual(
+    collectCssSources(tplBetween, 'https://x.test/').map((s) => (s.kind === 'inline' ? s.text : s.href)),
+    ['before', 'mid.css', 'tplmid', 'after.css'],
+    'template-internal cross-kind order is preserved in place',
+  );
+});
+
+test('M44 resolveDocumentBaseUrl/collectCssSources: unresolvable <base href> propagates resolveUrl null (r2/P2-2)', () => {
+  // 'https://' is unparseable against the page base, so resolveUrl returns
+  // null. Legacy behavior propagates that null (no silent fallback to the
+  // page base): externals then resolve through resolveUrl's own default
+  // base fallback, exactly like the legacy single walk did.
+  const doc = buildDocumentFromHtml(
+    '<!doctype html><html><head><base href="https://">'
+    + '<link rel="stylesheet" href="a.css"><style>.x{}</style></head><body></body></html>',
+  );
+  assert.equal(resolveDocumentBaseUrl(doc, 'https://x.test/page.html'), null);
+  assert.deepEqual(
+    collectCssSources(doc, 'https://x.test/page.html').map((s) => (s.kind === 'external' ? s.url : s.text)),
+    ['http://localhost/a.css', '.x{}'],
+    'external URL resolves via resolveUrl default-base fallback (http://localhost/), not the page base',
+  );
+});
+
 test('M44 resolveDocumentBaseUrl: first usable href wins, empty/no base falls back to page URL', () => {
   const multi = buildDocumentFromHtml(
     '<!doctype html><html><head><base><base href="  "><base href="https://ok.test/"></head><body></body></html>',
