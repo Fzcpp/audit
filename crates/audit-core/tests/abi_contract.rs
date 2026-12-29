@@ -306,3 +306,200 @@ fn readme_links_contract_and_build_entry_points() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Core ABI v2 expected tables (M199 §7-§8, dual-artifact compatibility
+// window C1). The v1 tests above stay authoritative for the committed v1
+// artifact; these tables pin the additive v2 surface the kernel-export
+// and cutover work compares against:
+//   154 function exports + memory / __data_end / __heap_base = 157 exports
+//   caps 0xffe (bits 1..11; bit 0 reserved, bits 12..31 reserved)
+//   new namespaces: air_hit_ (11), air_svg_ (9), air_anim_ (12)
+//   namespace ABIs: layout stays 2, style 1, render 3; hit/svg/anim are 1.
+// ---------------------------------------------------------------------------
+
+const ABI_V2_ADDED_LAYOUT_EXPORTS: [&str; 6] = [
+    "air_layout_glyphs_count",
+    "air_layout_glyphs_ptr",
+    "air_layout_glyphs_stride",
+    "air_layout_set_text_options",
+    "air_layout_text_out_len",
+    "air_layout_text_out_ptr",
+];
+
+const ABI_V2_ADDED_RENDER_EXPORTS: [&str; 7] = [
+    "air_render_clip_table_height",
+    "air_render_clip_table_len",
+    "air_render_clip_table_ptr",
+    "air_render_clip_table_width",
+    "air_render_draw_item_count",
+    "air_render_draw_items_ptr",
+    "air_render_set_side_tables",
+];
+
+const ABI_V2_HIT_EXPORTS: [&str; 11] = [
+    "air_hit_abi_version",
+    "air_hit_hit_count",
+    "air_hit_hits_ptr",
+    "air_hit_input_ensure",
+    "air_hit_last_status",
+    "air_hit_path_count",
+    "air_hit_path_ptr",
+    "air_hit_session_free",
+    "air_hit_session_new",
+    "air_hit_set_scene",
+    "air_hit_test",
+];
+
+const ABI_V2_SVG_EXPORTS: [&str; 9] = [
+    "air_svg_abi_version",
+    "air_svg_input_ensure",
+    "air_svg_last_status",
+    "air_svg_output_len",
+    "air_svg_output_ptr",
+    "air_svg_serialize",
+    "air_svg_session_free",
+    "air_svg_session_new",
+    "air_svg_set_input",
+];
+
+const ABI_V2_ANIM_EXPORTS: [&str; 12] = [
+    "air_anim_abi_version",
+    "air_anim_input_ensure",
+    "air_anim_last_status",
+    "air_anim_sample",
+    "air_anim_session_free",
+    "air_anim_session_new",
+    "air_anim_set_keyframes",
+    "air_anim_set_side_tables",
+    "air_anim_side_tables_ptr",
+    "air_anim_side_tables_word_count",
+    "air_anim_styles_count",
+    "air_anim_styles_ptr",
+];
+
+const ABI_V2_CAP_TEXT: u32 = 0x80;
+const ABI_V2_CAP_HIT_TEST: u32 = 0x100;
+const ABI_V2_CAP_SVG: u32 = 0x200;
+const ABI_V2_CAP_ANIM: u32 = 0x400;
+const ABI_V2_CAP_RENDER_EXT: u32 = 0x800;
+const ABI_V2_KNOWN_CAPABILITIES: u32 = 0xffe;
+const ABI_V2_EXPECTED_FUNCTION_EXPORTS: usize = 154;
+const ABI_V2_EXPECTED_EXPORTS: usize = 157;
+
+fn abi_v2_function_exports() -> Vec<&'static str> {
+    let mut names = all_contract_exports();
+    names.extend_from_slice(&ABI_V2_ADDED_LAYOUT_EXPORTS);
+    names.extend_from_slice(&ABI_V2_ADDED_RENDER_EXPORTS);
+    names.extend_from_slice(&ABI_V2_HIT_EXPORTS);
+    names.extend_from_slice(&ABI_V2_SVG_EXPORTS);
+    names.extend_from_slice(&ABI_V2_ANIM_EXPORTS);
+    names
+}
+
+#[test]
+fn abi_v2_expected_tables_are_additive_and_counts_match_survey() {
+    let v1 = all_contract_exports();
+    let v2 = abi_v2_function_exports();
+    assert_eq!(v1.len(), EXPECTED_TOTAL_EXPORTS);
+    assert_eq!(v2.len(), ABI_V2_EXPECTED_FUNCTION_EXPORTS);
+    assert_eq!(
+        ABI_V2_EXPECTED_EXPORTS,
+        ABI_V2_EXPECTED_FUNCTION_EXPORTS + 3,
+        "154 functions + memory/__data_end/__heap_base = 157 exports"
+    );
+    assert_eq!(v2.len() - v1.len(), 45, "v2 adds 6+7+11+9+12 = 45 functions");
+
+    let unique: BTreeSet<&str> = v2.iter().copied().collect();
+    assert_eq!(unique.len(), ABI_V2_EXPECTED_FUNCTION_EXPORTS, "duplicate v2 export name");
+    for name in &v1 {
+        assert!(unique.contains(name), "v2 must keep v1 export `{name}` verbatim");
+    }
+
+    let count = |prefix: &str| v2.iter().filter(|name| name.starts_with(prefix)).count();
+    assert_eq!(count("air_core_"), 2);
+    assert_eq!(count("air_layout_"), 40);
+    assert_eq!(count("air_style_"), 15);
+    assert_eq!(count("air_render_"), 50);
+    assert_eq!(count("fs_"), 15);
+    assert_eq!(count("air_hit_"), ABI_V2_HIT_EXPORTS.len());
+    assert_eq!(count("air_svg_"), ABI_V2_SVG_EXPORTS.len());
+    assert_eq!(count("air_anim_"), ABI_V2_ANIM_EXPORTS.len());
+
+    assert_eq!(ABI_V2_ADDED_LAYOUT_EXPORTS.len(), 6);
+    assert_eq!(ABI_V2_ADDED_RENDER_EXPORTS.len(), 7);
+    assert_eq!(ABI_V2_HIT_EXPORTS.len(), 11);
+    assert_eq!(ABI_V2_SVG_EXPORTS.len(), 9);
+    assert_eq!(ABI_V2_ANIM_EXPORTS.len(), 12);
+}
+
+#[test]
+fn abi_v2_new_namespace_prefixes_are_disjoint_and_carry_abi_version() {
+    let v1_prefixes = ["air_core_", "air_layout_", "air_style_", "air_render_", "fs_"];
+    let new_tables: [(&str, &[&str]); 3] = [
+        ("air_hit_", &ABI_V2_HIT_EXPORTS),
+        ("air_svg_", &ABI_V2_SVG_EXPORTS),
+        ("air_anim_", &ABI_V2_ANIM_EXPORTS),
+    ];
+    for (prefix, names) in new_tables {
+        assert_eq!(names[0], format!("{prefix}abi_version"));
+        for name in names {
+            assert!(name.starts_with(prefix), "export `{name}` must carry prefix `{prefix}`");
+            for old in v1_prefixes {
+                assert!(!name.starts_with(old), "export `{name}` must not collide with `{old}`");
+            }
+        }
+    }
+    for old in [
+        "air_layout_glyphs_count",
+        "air_layout_set_text_options",
+        "air_layout_text_out_ptr",
+        "air_render_set_side_tables",
+        "air_render_draw_items_ptr",
+        "air_render_clip_table_ptr",
+    ] {
+        assert!(
+            ABI_V2_ADDED_LAYOUT_EXPORTS.contains(&old) || ABI_V2_ADDED_RENDER_EXPORTS.contains(&old),
+            "added export `{old}` must be listed in the v2 table"
+        );
+    }
+}
+
+#[test]
+fn abi_v2_capability_mask_is_bits_one_through_eleven() {
+    let v1_mask =
+        CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT | CAP_SHARED_MEMORY | CAP_ZERO_COPY_ARENA;
+    assert_eq!(v1_mask, 0x7e);
+    assert_eq!(CAP_RESERVED_BIT0, 0x01);
+    assert_eq!(CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT, NAMESPACE_CAPABILITIES);
+
+    assert_eq!(ABI_V2_CAP_TEXT, 0x80);
+    assert_eq!(ABI_V2_CAP_HIT_TEST, 0x100);
+    assert_eq!(ABI_V2_CAP_SVG, 0x200);
+    assert_eq!(ABI_V2_CAP_ANIM, 0x400);
+    assert_eq!(ABI_V2_CAP_RENDER_EXT, 0x800);
+    assert_eq!(ABI_V2_KNOWN_CAPABILITIES, 0xffe);
+    assert_eq!(ABI_V2_KNOWN_CAPABILITIES.count_ones(), 11);
+    assert_eq!(ABI_V2_KNOWN_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 stays reserved");
+    assert_eq!(ABI_V2_KNOWN_CAPABILITIES & !0xffe, 0, "bits 12..31 stay reserved");
+    assert_eq!(v1_mask & !ABI_V2_KNOWN_CAPABILITIES, 0, "v1 mask is a subset of v2");
+
+    let new_bits = ABI_V2_CAP_TEXT
+        | ABI_V2_CAP_HIT_TEST
+        | ABI_V2_CAP_SVG
+        | ABI_V2_CAP_ANIM
+        | ABI_V2_CAP_RENDER_EXT;
+    assert_eq!(new_bits, 0xf80);
+    assert_eq!(v1_mask | new_bits, ABI_V2_KNOWN_CAPABILITIES);
+    for bit in [
+        ABI_V2_CAP_TEXT,
+        ABI_V2_CAP_HIT_TEST,
+        ABI_V2_CAP_SVG,
+        ABI_V2_CAP_ANIM,
+        ABI_V2_CAP_RENDER_EXT,
+    ] {
+        assert_eq!(bit.count_ones(), 1, "v2 feature bit must be a single bit");
+        assert_eq!(bit & v1_mask, 0, "v2 feature bit must not overlap v1 bits");
+        assert_eq!(bit & ABI_V2_KNOWN_CAPABILITIES, bit);
+    }
+}

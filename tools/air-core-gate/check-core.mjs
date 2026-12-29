@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Unified-core wasm export gate CLI (pure Node, no third-party deps):
 //   node tools/air-core-gate/check-core.mjs <core.wasm>
-//     [--br-required | --br-auto | --br-off]
+//     [--abi 1|2] [--br-required | --br-auto | --br-off]
 //     [--expect-file <json>] [--probe-abi]
 //     [--json-out <path>] [--allow-reports-write]
 //
@@ -10,12 +10,16 @@
 //   evaluateCoreGate (see core-gate.mjs) and prints a deterministic
 //   text summary to stdout; the full JSON report is available via
 //   --json-out. No report is written without --json-out.
+// - --abi selects the core ABI profile: 1 (default during the dual-artifact
+//   compatibility window: 112 exports / abi 1 / caps 0x7e) or 2
+//   (157 exports = 154 functions + 3 linker / abi 2 / caps 0xffe).
 // - Brotli twin: looked up as <input>.br next to the input. `auto` (default)
 //   passes when it is absent, `required` fails when absent; when present it
 //   must brotli-round-trip to the exact input bytes in every mode that
 //   enables it.
 // - --probe-abi instantiates the module with zero imports and calls
-//   air_core_abi_version() / air_core_capabilities().
+//   air_core_abi_version() / air_core_capabilities(), asserting the values
+//   expected by the selected ABI profile.
 // - Reports under reports/ are refused unless --allow-reports-write is
 //   given (same discipline as the other offline gates). The --json-out path
 //   must not overwrite the input wasm, the twin or the expect file.
@@ -45,15 +49,15 @@ export { EXIT_GATE_FAIL, EXIT_PASS, EXIT_STRUCTURAL_ERROR };
 
 const AUDIT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
-const VALUE_FLAGS = new Set(['--br-mode', '--expect-file', '--json-out']);
+const VALUE_FLAGS = new Set(['--abi', '--br-mode', '--expect-file', '--json-out']);
 const BOOLEAN_FLAGS = new Set(['--br-required', '--br-auto', '--br-off', '--probe-abi', '--allow-reports-write']);
 
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/air-core-gate/check-core.mjs <core.wasm> [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
+    '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 1|2] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
     '',
-    'Checks (fail-closed): magic/version, 0 imports, single memory, exact expected exports (default: pinned 112), brotli twin, optional ABI probe.',
+    'Checks (fail-closed): magic/version, 0 imports, single memory, exact expected exports (default --abi 1: pinned 112; --abi 2: pinned 157), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe).',
     '',
     'Twin lookup: <input>.wasm.br next to the input. Default --br-auto: absent twin passes, present twin must round-trip.',
     '',
@@ -68,6 +72,7 @@ export function parseArgs(argv) {
   if (!Array.isArray(argv)) throw new Error('argv 必须是字符串数组');
   const opts = {
     input: null,
+    abi: 1,
     brMode: 'auto',
     expectFile: null,
     jsonOut: null,
@@ -109,6 +114,12 @@ export function parseArgs(argv) {
       seenSingle.set(flag, true);
       if (flag === '--json-out') opts.jsonOut = value;
       else if (flag === '--expect-file') opts.expectFile = value;
+      else if (flag === '--abi') {
+        if (value !== '1' && value !== '2') {
+          throw new Error(`--abi 必须是 1 或 2：${value}`);
+        }
+        opts.abi = Number(value);
+      }
       else if (flag === '--br-mode') {
         if (brModeExplicit) throw new Error('--br-mode / --br-required / --br-auto / --br-off 互斥，只能指定一个');
         if (!['auto', 'required', 'off'].includes(value)) {
@@ -155,6 +166,7 @@ function readRequiredFile(absPath, what) {
 
 export async function runGateFile({
   inputPath,
+  abi = 1,
   brMode = 'auto',
   expectFilePath = null,
   jsonOutPath = null,
@@ -163,6 +175,9 @@ export async function runGateFile({
 } = {}) {
   if (typeof inputPath !== 'string' || inputPath.length === 0) {
     throw new Error('位置参数 <core.wasm> 必填');
+  }
+  if (abi !== 1 && abi !== 2) {
+    throw new Error(`abi 必须是 1 或 2：${String(abi)}`);
   }
   if (!['auto', 'required', 'off'].includes(brMode)) {
     throw new Error(`brMode 必须是 auto|required|off：${String(brMode)}`);
@@ -208,6 +223,7 @@ export async function runGateFile({
 
   const report = await evaluateCoreGate(wasmBytes, {
     ...(expected ? { expected } : {}),
+    abi,
     inputLabel: shortLabel(inputAbs),
     brMode,
     brBytes,
@@ -252,6 +268,7 @@ export async function runCli(argv = process.argv.slice(2), streams = {}) {
   try {
     const { report, jsonOutAbs } = await runGateFile({
       inputPath: opts.input,
+      abi: opts.abi,
       brMode: opts.brMode,
       expectFilePath: opts.expectFile,
       jsonOutPath: opts.jsonOut,

@@ -87,6 +87,74 @@ export const CORE_NAMESPACE_PREFIX = Object.freeze({
   font: 'fs_',
 });
 
+// ---------------------------------------------------------------------------
+// Core ABI v2 capability profile (M199 §1.1 / §7-§8, dual-artifact window).
+// v1 constants above stay the default until cutover; callers opt into v2
+// with `{ abi: 2 }` on any mask/router entry point.
+//   bit7 CAP_TEXT 0x80, bit8 CAP_HIT_TEST 0x100, bit9 CAP_SVG 0x200,
+//   bit10 CAP_ANIM 0x400, bit11 CAP_RENDER_EXT 0x800; KNOWN_MASK 0xffe.
+// ---------------------------------------------------------------------------
+export const CORE_CAP_V2 = Object.freeze({
+  ...CORE_CAP,
+  TEXT: 0x80,
+  HIT_TEST: 0x100,
+  SVG: 0x200,
+  ANIM: 0x400,
+  RENDER_EXT: 0x800,
+});
+
+/** Every bit the v2 router profile understands (bits 1..11 = 0xffe). */
+export const CORE_KNOWN_MASK_V2 = 0xffe;
+
+/** Namespace -> capability bit that gates it under core ABI v2. */
+export const CORE_NAMESPACE_CAP_V2 = Object.freeze({
+  ...CORE_NAMESPACE_CAP,
+  hit: CORE_CAP_V2.HIT_TEST,
+  svg: CORE_CAP_V2.SVG,
+  anim: CORE_CAP_V2.ANIM,
+});
+
+export const CORE_NAMESPACES_V2 = Object.freeze(Object.keys(CORE_NAMESPACE_CAP_V2));
+
+/** Namespace -> wasm export prefix under core ABI v2. */
+export const CORE_NAMESPACE_PREFIX_V2 = Object.freeze({
+  ...CORE_NAMESPACE_PREFIX,
+  hit: 'air_hit_',
+  svg: 'air_svg_',
+  anim: 'air_anim_',
+});
+
+export const CORE_CAPABILITY_PROFILES = Object.freeze({
+  1: Object.freeze({
+    abi: 1,
+    cap: CORE_CAP,
+    knownMask: CORE_KNOWN_MASK,
+    namespaceCap: CORE_NAMESPACE_CAP,
+    namespaces: CORE_NAMESPACES,
+    namespacePrefix: CORE_NAMESPACE_PREFIX,
+  }),
+  2: Object.freeze({
+    abi: 2,
+    cap: CORE_CAP_V2,
+    knownMask: CORE_KNOWN_MASK_V2,
+    namespaceCap: CORE_NAMESPACE_CAP_V2,
+    namespaces: CORE_NAMESPACES_V2,
+    namespacePrefix: CORE_NAMESPACE_PREFIX_V2,
+  }),
+});
+
+export function resolveCapabilityProfile(abi) {
+  const key = abi === undefined || abi === null ? 1 : abi;
+  if (key !== 1 && key !== 2) {
+    throw new CapabilityRouterError(
+      `unsupported capability profile abi ${describeValue(abi)} (expected 1 or 2)`,
+      CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+      { abi },
+    );
+  }
+  return CORE_CAPABILITY_PROFILES[key];
+}
+
 export const CORE_ROUTER_MODE = Object.freeze({
   AUTO: 'auto',
   CORE: 'core',
@@ -209,16 +277,31 @@ function readOwnProperty(obj, key, label, code) {
   return has ? readProperty(obj, key, label, code) : undefined;
 }
 
+function profileFromOptions(options, label = 'options') {
+  if (options === undefined || options === null) return resolveCapabilityProfile(1);
+  if (typeof options !== 'object' || safeIsArray(options)) {
+    throw new CapabilityRouterError(
+      `${label} must be an object`,
+      CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+      {},
+    );
+  }
+  const abi = readOwnProperty(options, 'abi', `${label} abi`, CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS);
+  return resolveCapabilityProfile(abi);
+}
+
 /**
  * Validate a raw `air_core_capabilities` value.
  *
  * @param {unknown} value candidate u32 bitmask
+ * @param {{abi?: 1|2}} [options] ABI profile (default 1: known mask 0x7e)
  * @returns {number} the mask as an unsigned 32-bit integer
  * @throws {CapabilityRouterError} `CAPABILITY_ROUTER_INVALID_CAPABILITIES`
  *   when the value is not a u32 integer, sets the reserved bit, or carries
- *   bits outside `CORE_KNOWN_MASK`.
+ *   bits outside the profile's known mask.
  */
-export function validateCapabilities(value) {
+export function validateCapabilities(value, options = {}) {
+  const profile = profileFromOptions(options);
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
     throw new CapabilityRouterError(
       `air_core_capabilities must be a uint32 integer, got ${describeValue(value)}`,
@@ -227,14 +310,14 @@ export function validateCapabilities(value) {
     );
   }
   const mask = value >>> 0;
-  if ((mask & CORE_CAP.RESERVED) !== 0) {
+  if ((mask & profile.cap.RESERVED) !== 0) {
     throw new CapabilityRouterError(
       `air_core_capabilities sets the reserved bit 0 (mask ${mask}); reserved bits must be 0`,
       CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
       { capabilities: mask, reservedBit: true },
     );
   }
-  const unknown = (mask & ~CORE_KNOWN_MASK) >>> 0;
+  const unknown = (mask & ~profile.knownMask) >>> 0;
   if (unknown !== 0) {
     throw new CapabilityRouterError(
       `air_core_capabilities carries unknown bits ${unknown.toString(16)} (mask ${mask}); refusing to route on an unrecognised mask`,
@@ -246,9 +329,9 @@ export function validateCapabilities(value) {
 }
 
 /** Non-throwing twin of {@link validateCapabilities}. */
-export function isValidCapabilities(value) {
+export function isValidCapabilities(value, options = {}) {
   try {
-    validateCapabilities(value);
+    validateCapabilities(value, options);
     return true;
   } catch {
     return false;
@@ -260,7 +343,8 @@ export function isValidCapabilities(value) {
  * `air_core_capabilities()`. Throws fail-closed when the export is missing,
  * is not a function, throws, or returns an invalid mask.
  */
-export function readCapabilitiesFromExports(exportsObj) {
+export function readCapabilitiesFromExports(exportsObj, options = {}) {
+  const profile = profileFromOptions(options);
   if (
     !exportsObj
     || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')
@@ -294,7 +378,7 @@ export function readCapabilitiesFromExports(exportsObj) {
       { cause: err },
     );
   }
-  return validateCapabilities(raw);
+  return validateCapabilities(raw, { abi: profile.abi });
 }
 
 /**
@@ -302,8 +386,10 @@ export function readCapabilitiesFromExports(exportsObj) {
  * number, an exports-like object with `air_core_capabilities()`, or a
  * `{ capabilities }` / `{ airCoreCapabilities }` wrapper holding either.
  */
-export function resolveCapabilities(input) {
-  if (typeof input === 'number') return validateCapabilities(input);
+export function resolveCapabilities(input, options = {}) {
+  const profile = profileFromOptions(options);
+  const profileOptions = { abi: profile.abi };
+  if (typeof input === 'number') return validateCapabilities(input, profileOptions);
   if (input && typeof input === 'object') {
     const probe = readProperty(
       input,
@@ -312,7 +398,7 @@ export function resolveCapabilities(input) {
       CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
     );
     if (typeof probe === 'function') {
-      return readCapabilitiesFromExports(input);
+      return readCapabilitiesFromExports(input, profileOptions);
     }
     const capabilities = readOwnProperty(
       input,
@@ -320,14 +406,14 @@ export function resolveCapabilities(input) {
       'cannot read capabilities wrapper',
       CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
     );
-    if (capabilities !== undefined) return resolveCapabilities(capabilities);
+    if (capabilities !== undefined) return resolveCapabilities(capabilities, profileOptions);
     const airCoreCapabilities = readOwnProperty(
       input,
       'airCoreCapabilities',
       'cannot read capabilities wrapper',
       CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
     );
-    if (airCoreCapabilities !== undefined) return resolveCapabilities(airCoreCapabilities);
+    if (airCoreCapabilities !== undefined) return resolveCapabilities(airCoreCapabilities, profileOptions);
   }
   throw new CapabilityRouterError(
     `capabilities must be a uint32 mask or an exports object with air_core_capabilities(), got ${describeValue(input)}`,
@@ -340,42 +426,57 @@ export function resolveCapabilities(input) {
 // Namespace helpers
 // ---------------------------------------------------------------------------
 
-/** True when `namespace` is one of the four known core namespaces. */
-export function isKnownNamespace(namespace) {
-  return typeof namespace === 'string' && OWN.call(CORE_NAMESPACE_CAP, namespace);
+/** True when `namespace` is one of the known core namespaces for the profile. */
+export function isKnownNamespace(namespace, options = {}) {
+  const profile = profileFromOptions(options);
+  return typeof namespace === 'string' && OWN.call(profile.namespaceCap, namespace);
 }
 
 /**
  * Capability bit gating `namespace`.
  * @throws {CapabilityRouterError} `CAPABILITY_ROUTER_UNKNOWN_NAMESPACE`
  */
-export function capabilityForNamespace(namespace) {
-  if (!isKnownNamespace(namespace)) {
+export function capabilityForNamespace(namespace, options = {}) {
+  const profile = profileFromOptions(options);
+  if (!isKnownNamespace(namespace, { abi: profile.abi })) {
     throw new CapabilityRouterError(
-      `unknown core namespace ${describeValue(namespace)} (expected one of: ${CORE_NAMESPACES.join(', ')})`,
+      `unknown core namespace ${describeValue(namespace)} (expected one of: ${profile.namespaces.join(', ')})`,
       CAPABILITY_ROUTER_ERROR.UNKNOWN_NAMESPACE,
       { namespace },
     );
   }
-  return CORE_NAMESPACE_CAP[namespace];
+  return profile.namespaceCap[namespace];
 }
 
 /**
  * Frozen snapshot of a validated mask: which namespaces / features the core
  * advertises. Pure and deterministic; does not apply forced modes.
  */
-export function describeCapabilities(capabilities) {
-  const mask = validateCapabilities(capabilities);
+export function describeCapabilities(capabilities, options = {}) {
+  const profile = profileFromOptions(options);
+  const mask = validateCapabilities(capabilities, { abi: profile.abi });
   const namespaces = {};
-  for (const namespace of CORE_NAMESPACES) {
-    namespaces[namespace] = (mask & CORE_NAMESPACE_CAP[namespace]) !== 0;
+  for (const namespace of profile.namespaces) {
+    namespaces[namespace] = (mask & profile.namespaceCap[namespace]) !== 0;
   }
+  const featureBit = (name) => {
+    const bit = profile.cap[name];
+    return typeof bit === 'number' && (mask & bit) !== 0;
+  };
   return Object.freeze({
     mask,
+    abi: profile.abi,
     namespaces: Object.freeze(namespaces),
-    sharedMemory: (mask & CORE_CAP.SHARED_MEMORY) !== 0,
-    zeroCopyArena: (mask & CORE_CAP.ZERO_COPY_ARENA) !== 0,
-    anyNamespace: CORE_NAMESPACES.some((ns) => namespaces[ns]),
+    features: Object.freeze({
+      text: featureBit('TEXT'),
+      hitTest: featureBit('HIT_TEST'),
+      svg: featureBit('SVG'),
+      anim: featureBit('ANIM'),
+      renderExt: featureBit('RENDER_EXT'),
+    }),
+    sharedMemory: (mask & profile.cap.SHARED_MEMORY) !== 0,
+    zeroCopyArena: (mask & profile.cap.ZERO_COPY_ARENA) !== 0,
+    anyNamespace: profile.namespaces.some((ns) => namespaces[ns]),
   });
 }
 
@@ -386,12 +487,15 @@ export function describeCapabilities(capabilities) {
  * invalid mask still throws fail-closed.
  *
  * @param {number|object} capabilities mask, exports object, or wrapper
- * @param {string} namespace `layout|style|render|font`
+ * @param {string} namespace e.g. `layout|style|render|font` (v2 adds
+ *   `hit|svg|anim`)
+ * @param {{abi?: 1|2}} [options] ABI profile (default 1)
  */
-export function canUseCore(capabilities, namespace) {
-  const mask = resolveCapabilities(capabilities);
-  if (!isKnownNamespace(namespace)) return false;
-  return (mask & CORE_NAMESPACE_CAP[namespace]) !== 0;
+export function canUseCore(capabilities, namespace, options = {}) {
+  const profile = profileFromOptions(options);
+  const mask = resolveCapabilities(capabilities, { abi: profile.abi });
+  if (!isKnownNamespace(namespace, { abi: profile.abi })) return false;
+  return (mask & profile.namespaceCap[namespace]) !== 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -410,7 +514,7 @@ function normalizeMode(value, label) {
   );
 }
 
-function normalizeTables(value, label) {
+function normalizeTables(value, label, profile = CORE_CAPABILITY_PROFILES[1]) {
   if (value === undefined || value === null) return Object.freeze({});
   if (typeof value !== 'object' || safeIsArray(value)) {
     throw new CapabilityRouterError(
@@ -431,9 +535,9 @@ function normalizeTables(value, label) {
   }
   const out = {};
   for (const key of keys) {
-    if (!isKnownNamespace(key)) {
+    if (!isKnownNamespace(key, { abi: profile.abi })) {
       throw new CapabilityRouterError(
-        `${label} contains unknown namespace ${JSON.stringify(key)} (expected one of: ${CORE_NAMESPACES.join(', ')})`,
+        `${label} contains unknown namespace ${JSON.stringify(key)} (expected one of: ${profile.namespaces.join(', ')})`,
         CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
         { namespace: key },
       );
@@ -463,9 +567,19 @@ function normalizeTables(value, label) {
  *   tests: `{ layout: 'core'|'legacy'|true|false, ... }`. `true`/`'core'`
  *   still requires the namespace bit (fail-closed); `false`/`'legacy'`
  *   always routes legacy. Unknown namespaces are rejected at construction.
+ * @param {1|2} [options.abi] core ABI capability profile (default 1: known
+ *   mask 0x7e, 4 namespaces; 2: known mask 0xffe, adds hit/svg/anim).
  */
 export function createCapabilityRouter(optionsInput) {
   const options = assertPlainOptions(optionsInput, 'createCapabilityRouter options');
+  const abiInput = readProperty(
+    options,
+    'abi',
+    'cannot read router abi',
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  const profile = resolveCapabilityProfile(abiInput);
+  const profileOptions = { abi: profile.abi };
   const capabilitiesInput = readProperty(
     options,
     'capabilities',
@@ -486,11 +600,11 @@ export function createCapabilityRouter(optionsInput) {
   );
   let mask;
   if (capabilitiesInput !== undefined) {
-    mask = resolveCapabilities(capabilitiesInput);
+    mask = resolveCapabilities(capabilitiesInput, profileOptions);
   } else if (exportsInput !== undefined) {
-    mask = readCapabilitiesFromExports(exportsInput);
+    mask = readCapabilitiesFromExports(exportsInput, profileOptions);
   } else if (maskAliasInput !== undefined) {
-    mask = resolveCapabilities(maskAliasInput);
+    mask = resolveCapabilities(maskAliasInput, profileOptions);
   } else {
     throw new CapabilityRouterError(
       'createCapabilityRouter requires options.capabilities (uint32 mask or exports object) or options.exports',
@@ -506,10 +620,12 @@ export function createCapabilityRouter(optionsInput) {
   const coreTables = normalizeTables(
     readProperty(options, 'coreTables', 'cannot read core tables', CAPABILITY_ROUTER_ERROR.INVALID_TABLES),
     'options.coreTables',
+    profile,
   );
   const legacyTables = normalizeTables(
     readProperty(options, 'legacyTables', 'cannot read legacy tables', CAPABILITY_ROUTER_ERROR.INVALID_TABLES),
     'options.legacyTables',
+    profile,
   );
 
   const forced = new Map();
@@ -538,9 +654,9 @@ export function createCapabilityRouter(optionsInput) {
       );
     }
     for (const key of forceKeys) {
-      if (!isKnownNamespace(key)) {
+      if (!isKnownNamespace(key, { abi: profile.abi })) {
         throw new CapabilityRouterError(
-          `options.force contains unknown namespace ${JSON.stringify(key)} (expected one of: ${CORE_NAMESPACES.join(', ')})`,
+          `options.force contains unknown namespace ${JSON.stringify(key)} (expected one of: ${profile.namespaces.join(', ')})`,
           CAPABILITY_ROUTER_ERROR.UNKNOWN_NAMESPACE,
           { namespace: key },
         );
@@ -567,8 +683,8 @@ export function createCapabilityRouter(optionsInput) {
   Object.freeze(legacyTables);
 
   function decide(namespace) {
-    const known = isKnownNamespace(namespace);
-    const bitSet = known && (mask & CORE_NAMESPACE_CAP[namespace]) !== 0;
+    const known = isKnownNamespace(namespace, { abi: profile.abi });
+    const bitSet = known && (mask & profile.namespaceCap[namespace]) !== 0;
     let route;
     let reason;
     if (!known) {
@@ -600,7 +716,7 @@ export function createCapabilityRouter(optionsInput) {
       known,
       route,
       useCore: route === CORE_ROUTE.CORE,
-      capabilityBit: known ? CORE_NAMESPACE_CAP[namespace] : 0,
+      capabilityBit: known ? profile.namespaceCap[namespace] : 0,
       capabilitySet: bitSet,
       reason,
     });
@@ -609,8 +725,10 @@ export function createCapabilityRouter(optionsInput) {
   const router = {
     /** Validated capability mask this router was built from. */
     capabilities: mask,
+    /** Capability profile this router was built from (1 default; 2 adds hit/svg/anim). */
+    abi: profile.abi,
     describe() {
-      return describeCapabilities(mask);
+      return describeCapabilities(mask, profileOptions);
     },
     mode() {
       return mode;
@@ -628,7 +746,7 @@ export function createCapabilityRouter(optionsInput) {
     route(namespace) {
       const decision = decide(namespace);
       const tables = decision.route === CORE_ROUTE.CORE ? coreTables : legacyTables;
-      if (!isKnownNamespace(namespace) || !OWN.call(tables, namespace)) return null;
+      if (!isKnownNamespace(namespace, { abi: profile.abi }) || !OWN.call(tables, namespace)) return null;
       const value = tables[namespace];
       return value === undefined ? null : value;
     },
@@ -637,10 +755,12 @@ export function createCapabilityRouter(optionsInput) {
       return decide(namespace).route;
     },
     hasCoreTable(namespace) {
-      return isKnownNamespace(namespace) && OWN.call(coreTables, namespace) && coreTables[namespace] !== undefined;
+      return isKnownNamespace(namespace, { abi: profile.abi })
+        && OWN.call(coreTables, namespace) && coreTables[namespace] !== undefined;
     },
     hasLegacyTable(namespace) {
-      return isKnownNamespace(namespace) && OWN.call(legacyTables, namespace) && legacyTables[namespace] !== undefined;
+      return isKnownNamespace(namespace, { abi: profile.abi })
+        && OWN.call(legacyTables, namespace) && legacyTables[namespace] !== undefined;
     },
     coreTables() {
       return coreTables;
@@ -654,12 +774,13 @@ export function createCapabilityRouter(optionsInput) {
 
 /**
  * One-shot routing helper: build a throwaway router from `capabilities`
- * (+ optional `mode`/`force`, no tables) and return its decision record.
+ * (+ optional `mode`/`force`/`abi`, no tables) and return its decision record.
  */
 export function decideRoute(capabilities, namespace, optionsInput) {
   const options = assertPlainOptions(optionsInput, 'decideRoute options');
   const router = createCapabilityRouter({
     capabilities,
+    abi: readProperty(options, 'abi', 'cannot read router abi', CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS),
     mode: readProperty(options, 'mode', 'cannot read router mode', CAPABILITY_ROUTER_ERROR.INVALID_MODE),
     force: readProperty(options, 'force', 'cannot read forced modes', CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS),
   });

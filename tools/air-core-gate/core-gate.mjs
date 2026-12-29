@@ -103,6 +103,9 @@ function namespaceOf(name) {
   if (name.startsWith('air_style_')) return 'style';
   if (name.startsWith('air_render_')) return 'render';
   if (name.startsWith('fs_')) return 'font';
+  if (name.startsWith('air_hit_')) return 'hit';
+  if (name.startsWith('air_svg_')) return 'svg';
+  if (name.startsWith('air_anim_')) return 'anim';
   return 'other';
 }
 
@@ -245,6 +248,112 @@ export const EXPECTED_EXPORTS = Object.freeze([
 ].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
 
 export const EXPECTED_EXPORT_COUNT = EXPECTED_EXPORTS.length; // 112
+
+// ---------------------------------------------------------------------------
+// Core ABI v2 profile (M199 §7-§8, dual-artifact compatibility window C1).
+// Additive over v1: every v1 export stays verbatim and 45 new function
+// exports are added (layout +6, render +7, hit 11, svg 9, anim 12) ->
+// 154 functions + memory / __data_end / __heap_base = 157 exports.
+// Capability mask 0xffe (bits 1..11): bit7 CAP_TEXT 0x80,
+// bit8 CAP_HIT_TEST 0x100, bit9 CAP_SVG 0x200, bit10 CAP_ANIM 0x400,
+// bit11 CAP_RENDER_EXT 0x800.
+// ---------------------------------------------------------------------------
+export const CAP_TEXT = 0x80;
+export const CAP_HIT_TEST = 0x100;
+export const CAP_SVG = 0x200;
+export const CAP_ANIM = 0x400;
+export const CAP_RENDER_EXT = 0x800;
+export const KNOWN_CAPABILITIES_V2 = 0xffe;
+
+const V2_ADDED_FUNCTION_EXPORTS = Object.freeze([
+  'air_layout_glyphs_count',
+  'air_layout_glyphs_ptr',
+  'air_layout_glyphs_stride',
+  'air_layout_set_text_options',
+  'air_layout_text_out_len',
+  'air_layout_text_out_ptr',
+  'air_render_clip_table_height',
+  'air_render_clip_table_len',
+  'air_render_clip_table_ptr',
+  'air_render_clip_table_width',
+  'air_render_draw_item_count',
+  'air_render_draw_items_ptr',
+  'air_render_set_side_tables',
+  'air_hit_abi_version',
+  'air_hit_hit_count',
+  'air_hit_hits_ptr',
+  'air_hit_input_ensure',
+  'air_hit_last_status',
+  'air_hit_path_count',
+  'air_hit_path_ptr',
+  'air_hit_session_free',
+  'air_hit_session_new',
+  'air_hit_set_scene',
+  'air_hit_test',
+  'air_svg_abi_version',
+  'air_svg_input_ensure',
+  'air_svg_last_status',
+  'air_svg_output_len',
+  'air_svg_output_ptr',
+  'air_svg_serialize',
+  'air_svg_session_free',
+  'air_svg_session_new',
+  'air_svg_set_input',
+  'air_anim_abi_version',
+  'air_anim_input_ensure',
+  'air_anim_last_status',
+  'air_anim_sample',
+  'air_anim_session_free',
+  'air_anim_session_new',
+  'air_anim_set_keyframes',
+  'air_anim_set_side_tables',
+  'air_anim_side_tables_ptr',
+  'air_anim_side_tables_word_count',
+  'air_anim_styles_count',
+  'air_anim_styles_ptr',
+]);
+
+export const EXPECTED_EXPORTS_V2 = Object.freeze([
+  ...EXPECTED_EXPORTS.filter((entry) => entry.kind === 'function').map((entry) => ({
+    name: entry.name,
+    kind: 'function',
+  })),
+  ...fnEntries(V2_ADDED_FUNCTION_EXPORTS),
+  Object.freeze({ name: 'memory', kind: 'memory' }),
+  Object.freeze({ name: '__data_end', kind: 'global' }),
+  Object.freeze({ name: '__heap_base', kind: 'global' }),
+].map((e) => Object.freeze({ name: e.name, kind: e.kind, namespace: namespaceOf(e.name) })));
+
+export const EXPECTED_EXPORT_COUNT_V2 = EXPECTED_EXPORTS_V2.length; // 157
+
+export const ABI_PROFILES = Object.freeze({
+  1: Object.freeze({
+    abi: 1,
+    abiVersion: 1,
+    capabilities: 0x7e,
+    knownCapabilities: 0x7e,
+    exports: EXPECTED_EXPORTS,
+    exportCount: EXPECTED_EXPORT_COUNT,
+    functionCount: EXPECTED_EXPORTS.filter((entry) => entry.kind === 'function').length,
+  }),
+  2: Object.freeze({
+    abi: 2,
+    abiVersion: 2,
+    capabilities: KNOWN_CAPABILITIES_V2,
+    knownCapabilities: KNOWN_CAPABILITIES_V2,
+    exports: EXPECTED_EXPORTS_V2,
+    exportCount: EXPECTED_EXPORT_COUNT_V2,
+    functionCount: EXPECTED_EXPORTS_V2.filter((entry) => entry.kind === 'function').length,
+  }),
+});
+
+export function resolveAbiProfile(abi) {
+  const key = abi === undefined || abi === null ? 1 : abi;
+  if (key !== 1 && key !== 2) {
+    throw new TypeError(`abi 必须是 1 或 2，收到：${String(abi)}`);
+  }
+  return ABI_PROFILES[key];
+}
 
 export function sha256Hex(bytes) {
   return crypto.createHash('sha256').update(bytes).digest('hex');
@@ -1187,7 +1296,7 @@ function compareExports(actual, expected) {
   };
 }
 
-async function runAbiProbe(bytes, parsedExports) {
+async function runAbiProbe(bytes, parsedExports, profile) {
   const probe = { status: 'skipped', abiVersion: null, capabilities: null, error: null };
   const byName = new Map(parsedExports.map((e) => [e.name, e]));
   for (const requiredName of ['air_core_abi_version', 'air_core_capabilities']) {
@@ -1208,9 +1317,24 @@ async function runAbiProbe(bytes, parsedExports) {
       probe.error = `air_core_* 返回值必须是 非负安全整数，收到 abiVersion=${String(abiVersion)} capabilities=${String(capabilities)}`;
       return probe;
     }
-    probe.status = 'ok';
     probe.abiVersion = abiVersion;
     probe.capabilities = capabilities;
+    if (abiVersion !== profile.abiVersion) {
+      probe.status = 'abi-mismatch';
+      probe.error = `air_core_abi_version()=${abiVersion}，期望 ABI v${profile.abi} 的 ${profile.abiVersion}`;
+      return probe;
+    }
+    if (capabilities !== profile.capabilities) {
+      probe.status = 'abi-mismatch';
+      probe.error = `air_core_capabilities()=${capabilities} (0x${capabilities.toString(16)})，期望 ABI v${profile.abi} 的 ${profile.capabilities} (0x${profile.capabilities.toString(16)})`;
+      return probe;
+    }
+    if ((capabilities & 0x01) !== 0 || (capabilities & ~profile.knownCapabilities) !== 0) {
+      probe.status = 'abi-mismatch';
+      probe.error = `air_core_capabilities()=${capabilities} 超出 ABI v${profile.abi} 已知掩码 0x${profile.knownCapabilities.toString(16)} 或设置了保留位 0`;
+      return probe;
+    }
+    probe.status = 'ok';
     return probe;
   } catch (err) {
     probe.status = 'instantiate-failed';
@@ -1220,7 +1344,10 @@ async function runAbiProbe(bytes, parsedExports) {
 }
 
 // Evaluate the full gate. Options:
-//   expected   normalized expected list (default EXPECTED_EXPORTS)
+//   abi        core ABI profile: 1 (default, 112 exports / abi 1 / caps 0x7e)
+//              or 2 (157 exports / abi 2 / caps 0xffe); selects the default
+//              expected export table and the ABI probe expectations
+//   expected   normalized expected list (default: profile's pinned table)
 //   inputLabel short label stored in the report (default 'input.wasm')
 //   brMode     'auto' | 'required' | 'off' (default 'auto')
 //   brBytes    twin bytes, or undefined when the twin is absent
@@ -1230,10 +1357,11 @@ async function runAbiProbe(bytes, parsedExports) {
 // API misuse (bad option types, un-normalised expected entries).
 export async function evaluateCoreGate(bytesInput, options = {}) {
   const bytes = asBytes(bytesInput);
+  const profile = resolveAbiProfile(options.abi);
   // Accept either raw entries (strings / {name, kind?} objects) or an
   // already-normalised list; always re-normalise so API misuse (duplicates,
   // bad kinds, non-object entries) fails loudly instead of passing vacuously.
-  const rawExpected = options.expected ?? EXPECTED_EXPORTS;
+  const rawExpected = options.expected ?? profile.exports;
   if (!Array.isArray(rawExpected)) {
     throw new TypeError('evaluateCoreGate expected 必须是数组（字符串或 {name, kind} 条目）');
   }
@@ -1421,7 +1549,7 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
   // 6. optional ABI probe
   let abiProbe = null;
   if (options.probeAbi === true) {
-    abiProbe = await runAbiProbe(bytes, parsed.exports);
+    abiProbe = await runAbiProbe(bytes, parsed.exports, profile);
     const probeOk = abiProbe.status === 'ok';
     addCheck('abiProbe', probeOk, `status=${abiProbe.status}${abiProbe.error ? `: ${abiProbe.error}` : ''}`);
     if (!probeOk) failures.push({ code: `abi-probe:${abiProbe.status}`, message: abiProbe.error ?? 'ABI 探针失败' });
@@ -1431,6 +1559,11 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
   return {
     schema: GATE_SCHEMA,
     evidenceLevel: EVIDENCE_LEVEL,
+    abiProfile: {
+      abi: profile.abi,
+      abiVersion: profile.abiVersion,
+      capabilities: profile.capabilities,
+    },
     pass,
     input: {
       label: inputLabel,
@@ -1497,6 +1630,7 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
 export function formatReport(report) {
   const lines = [
     `[air-core-gate] schema=${report.schema} evidence=${report.evidenceLevel} pass=${report.pass}`,
+    `[air-core-gate] abiProfile abi=${report.abiProfile.abi} abiVersion=${report.abiProfile.abiVersion} capabilities=${report.abiProfile.capabilities}`,
     `[air-core-gate] input=${report.input.label} bytes=${report.input.bytes} sha256=${report.input.sha256}`,
     `[air-core-gate] header magicOk=${report.header.magicOk} version=${report.header.version}`,
     `[air-core-gate] imports=${report.imports.count} memories=${report.memory.count}`,

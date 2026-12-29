@@ -146,6 +146,126 @@ export const CAP_ZERO_COPY_ARENA = 0x40;
 export const KNOWN_CAPABILITIES = 0x7e;
 export const EXPECTED_CAPABILITIES = KNOWN_CAPABILITIES;
 
+// ---------------------------------------------------------------------------
+// Core ABI v2 expected surface (M199 §7-§8, dual-artifact compatibility
+// window C1). v2 keeps every v1 export verbatim and is strictly additive:
+//   154 function exports = core 2 + layout 40 (+6) + style 15 + render 50
+//   (+7) + font 15 + hit 11 + svg 9 + anim 12; plus memory / __data_end /
+//   __heap_base = 157 exports. Capability mask 0xffe (bits 1..11):
+//   bit7 CAP_TEXT 0x80, bit8 CAP_HIT_TEST 0x100, bit9 CAP_SVG 0x200,
+//   bit10 CAP_ANIM 0x400, bit11 CAP_RENDER_EXT 0x800.
+// ---------------------------------------------------------------------------
+export const CAP_TEXT = 0x80;
+export const CAP_HIT_TEST = 0x100;
+export const CAP_SVG = 0x200;
+export const CAP_ANIM = 0x400;
+export const CAP_RENDER_EXT = 0x800;
+export const KNOWN_CAPABILITIES_V2 = 0xffe;
+export const EXPECTED_CAPABILITIES_V2 = KNOWN_CAPABILITIES_V2;
+export const EXPECTED_ABI_VERSION_V2 = 2;
+
+export const LAYOUT_FUNCTION_EXPORTS_V2 = Object.freeze([
+  ...LAYOUT_FUNCTION_EXPORTS,
+  'air_layout_glyphs_count',
+  'air_layout_glyphs_ptr',
+  'air_layout_glyphs_stride',
+  'air_layout_set_text_options',
+  'air_layout_text_out_len',
+  'air_layout_text_out_ptr',
+].sort());
+
+export const RENDER_FUNCTION_EXPORTS_V2 = Object.freeze([
+  ...RENDER_FUNCTION_EXPORTS,
+  'air_render_clip_table_height',
+  'air_render_clip_table_len',
+  'air_render_clip_table_ptr',
+  'air_render_clip_table_width',
+  'air_render_draw_item_count',
+  'air_render_draw_items_ptr',
+  'air_render_set_side_tables',
+].sort());
+
+export const HIT_FUNCTION_EXPORTS = Object.freeze([
+  'air_hit_abi_version',
+  'air_hit_hit_count',
+  'air_hit_hits_ptr',
+  'air_hit_input_ensure',
+  'air_hit_last_status',
+  'air_hit_path_count',
+  'air_hit_path_ptr',
+  'air_hit_session_free',
+  'air_hit_session_new',
+  'air_hit_set_scene',
+  'air_hit_test',
+]);
+
+export const SVG_FUNCTION_EXPORTS = Object.freeze([
+  'air_svg_abi_version',
+  'air_svg_input_ensure',
+  'air_svg_last_status',
+  'air_svg_output_len',
+  'air_svg_output_ptr',
+  'air_svg_serialize',
+  'air_svg_session_free',
+  'air_svg_session_new',
+  'air_svg_set_input',
+]);
+
+export const ANIM_FUNCTION_EXPORTS = Object.freeze([
+  'air_anim_abi_version',
+  'air_anim_input_ensure',
+  'air_anim_last_status',
+  'air_anim_sample',
+  'air_anim_session_free',
+  'air_anim_session_new',
+  'air_anim_set_keyframes',
+  'air_anim_set_side_tables',
+  'air_anim_side_tables_ptr',
+  'air_anim_side_tables_word_count',
+  'air_anim_styles_count',
+  'air_anim_styles_ptr',
+]);
+
+export const EXPECTED_FUNCTION_EXPORTS_V2 = Object.freeze([
+  ...CORE_FUNCTION_EXPORTS,
+  ...LAYOUT_FUNCTION_EXPORTS_V2,
+  ...STYLE_FUNCTION_EXPORTS,
+  ...RENDER_FUNCTION_EXPORTS_V2,
+  ...FONT_FUNCTION_EXPORTS,
+  ...HIT_FUNCTION_EXPORTS,
+  ...SVG_FUNCTION_EXPORTS,
+  ...ANIM_FUNCTION_EXPORTS,
+]);
+
+export const ABI_PROFILES = Object.freeze({
+  1: Object.freeze({
+    abi: 1,
+    abiVersion: EXPECTED_ABI_VERSION,
+    capabilities: EXPECTED_CAPABILITIES,
+    knownCapabilities: KNOWN_CAPABILITIES,
+    functionExports: EXPECTED_FUNCTION_EXPORTS,
+    functionCount: EXPECTED_FUNCTION_EXPORTS.length,
+    exportCount: EXPECTED_FUNCTION_EXPORTS.length + REQUIRED_LINKER_EXPORTS.length,
+  }),
+  2: Object.freeze({
+    abi: 2,
+    abiVersion: EXPECTED_ABI_VERSION_V2,
+    capabilities: EXPECTED_CAPABILITIES_V2,
+    knownCapabilities: KNOWN_CAPABILITIES_V2,
+    functionExports: EXPECTED_FUNCTION_EXPORTS_V2,
+    functionCount: EXPECTED_FUNCTION_EXPORTS_V2.length,
+    exportCount: EXPECTED_FUNCTION_EXPORTS_V2.length + REQUIRED_LINKER_EXPORTS.length,
+  }),
+});
+
+export function resolveAbiProfile(abi) {
+  const key = abi === undefined || abi === null ? 1 : abi;
+  if (key !== 1 && key !== 2) {
+    throw new Error(`unsupported core ABI profile ${String(abi)} (expected 1 or 2)`);
+  }
+  return ABI_PROFILES[key];
+}
+
 const EXPORT_KINDS = ['function', 'table', 'memory', 'global', 'tag'];
 
 function fail(message) {
@@ -259,6 +379,7 @@ export function sha256Hex(bytes) {
 
 export function verifyCoreWasm(input, options = {}) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const profile = resolveAbiProfile(options.abi);
   const parsed = parseWasmModule(bytes);
   if (parsed.imports.length !== 0) {
     fail(`expected 0 imports, got ${parsed.imports.length}`);
@@ -275,7 +396,7 @@ export function verifyCoreWasm(input, options = {}) {
   for (const required of ['__data_end', '__heap_base']) {
     if (!globals.includes(required)) fail(`missing linker global export ${required}`);
   }
-  const expectedFunctions = [...(options.expectedFunctions ?? EXPECTED_FUNCTION_EXPORTS)].sort();
+  const expectedFunctions = [...(options.expectedFunctions ?? profile.functionExports)].sort();
   const actualFunctions = parsed.exports
     .filter((entry) => entry.kind === 0)
     .map((entry) => entry.name)
@@ -316,26 +437,29 @@ export function verifyCoreWasm(input, options = {}) {
     fail(`instantiation failed: ${error.message}`);
   }
   const exports = instance.exports;
+  const expectedAbiVersion = options.expectedAbiVersion ?? profile.abiVersion;
   const abiVersion = exports.air_core_abi_version();
-  if (abiVersion !== EXPECTED_ABI_VERSION) {
-    fail(`air_core_abi_version()=${abiVersion}, expected ${EXPECTED_ABI_VERSION}`);
+  if (abiVersion !== expectedAbiVersion) {
+    fail(`air_core_abi_version()=${abiVersion}, expected ${expectedAbiVersion}`);
   }
   const capabilities = exports.air_core_capabilities();
-  const expectedCapabilities = options.expectedCapabilities ?? EXPECTED_CAPABILITIES;
+  const expectedCapabilities = options.expectedCapabilities ?? profile.capabilities;
   if (capabilities !== expectedCapabilities) {
     fail(
       `air_core_capabilities()=${capabilities}, expected ${expectedCapabilities}`,
     );
   }
+  const knownCapabilities = options.knownCapabilities ?? profile.knownCapabilities;
   if ((capabilities & CAP_RESERVED_BIT0) !== 0) {
     fail(`air_core_capabilities()=${capabilities} sets reserved bit 0`);
   }
-  if ((capabilities & ~KNOWN_CAPABILITIES) !== 0) {
+  if ((capabilities & ~knownCapabilities) !== 0) {
     fail(
-      `air_core_capabilities()=${capabilities} sets bits outside KNOWN_CAPABILITIES (0x${KNOWN_CAPABILITIES.toString(16)})`,
+      `air_core_capabilities()=${capabilities} sets bits outside KNOWN_CAPABILITIES (0x${knownCapabilities.toString(16)})`,
     );
   }
   return {
+    abi: profile.abi,
     size: bytes.length,
     sha256: sha256Hex(bytes),
     imports: parsed.imports.length,
@@ -350,13 +474,44 @@ export function verifyCoreWasm(input, options = {}) {
 }
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_DIST = path.resolve(HERE, '..', 'dist', 'audit_core.wasm');
+const DEFAULT_DIST_V1 = path.resolve(HERE, '..', 'dist', 'audit_core.wasm');
+const DEFAULT_DIST_V2 = path.resolve(HERE, '..', 'dist-v2', 'audit_core.wasm');
+export const DEFAULT_DIST = DEFAULT_DIST_V1;
+
+export function parseVerifyArgs(argv) {
+  const args = { abi: 1, input: null, help: false };
+  let abiExplicit = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') { args.help = true; continue; }
+    if (arg === '--abi' || arg.startsWith('--abi=')) {
+      if (abiExplicit) throw new Error('--abi 重复指定');
+      abiExplicit = true;
+      const value = arg === '--abi' ? argv[++i] : arg.slice('--abi='.length);
+      if (value !== '1' && value !== '2') {
+        throw new Error(`--abi 必须是 1 或 2，收到：${String(value)}`);
+      }
+      args.abi = Number(value);
+      continue;
+    }
+    if (arg.startsWith('-')) throw new Error(`未知或不支持的参数：${arg}`);
+    if (args.input !== null) throw new Error(`位置参数只能指定一个 wasm 输入：${arg}`);
+    args.input = arg;
+  }
+  if (args.input === null) args.input = args.abi === 2 ? DEFAULT_DIST_V2 : DEFAULT_DIST_V1;
+  return args;
+}
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
   try {
-    const target = process.argv[2] ? path.resolve(process.argv[2]) : DEFAULT_DIST;
-    const summary = verifyCoreWasm(readFileSync(target));
-    console.log(JSON.stringify({ path: target, ...summary }, null, 2));
+    const args = parseVerifyArgs(process.argv.slice(2));
+    if (args.help) {
+      console.log('Usage: node crates/audit-core/scripts/verify-wasm.mjs [--abi 1|2] [<core.wasm>]');
+    } else {
+      const target = path.resolve(args.input);
+      const summary = verifyCoreWasm(readFileSync(target), { abi: args.abi });
+      console.log(JSON.stringify({ path: target, ...summary }, null, 2));
+    }
   } catch (error) {
     console.error(`[audit-core verify] FAIL: ${error.message}`);
     process.exitCode = 1;
