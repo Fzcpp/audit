@@ -6586,17 +6586,39 @@ export function createAirGameBoot(input = {}) {
     //     fetches script-added/mutated styles in document order.
     const prefetchedCss = new Map();
     if (!prebakeSkipCssText) {
+      // M76 r2: issue every distinct external fetch up front so the round
+      // trips overlap instead of serializing one stylesheet at a time.
+      // Observable order is preserved exactly: the promise chain is awaited
+      // in document order, `checkDisposed` runs after each settle in that
+      // same order, a boot (disposed) error still aborts at the first URL
+      // that carries it, and the failure map records the same { ok, text |
+      // error } entries the sequential loop produced. Fetches for URLs
+      // behind a disposed abort may already be in flight (read-only);
+      // their rejections stay handled by the per-URL chain below.
+      const prefetchChain = [];
       for (const source of collectCssSources(doc, baseUrlResolved)) {
         if (source.kind !== 'external' || !source.url || prefetchedCss.has(source.url)) continue;
-        try {
-          const text = await loader.fetchText(source.url);
-          checkDisposed('css-prefetch');
-          prefetchedCss.set(source.url, { ok: true, text });
-        } catch (err) {
-          if (isAirWebBootError(err)) throw err;
-          prefetchedCss.set(source.url, { ok: false, error: err });
-        }
+        // Reserve the URL synchronously so a duplicate <link> in the same
+        // document issues exactly one fetch, exactly like the sequential
+        // loop (which recorded it in prefetchedCss before moving on).
+        prefetchedCss.set(source.url, null);
+        const url = source.url;
+        prefetchChain.push(
+          Promise.resolve()
+            .then(() => loader.fetchText(url))
+            .then(
+              (text) => {
+                checkDisposed('css-prefetch');
+                prefetchedCss.set(url, { ok: true, text });
+              },
+              (err) => {
+                if (isAirWebBootError(err)) throw err;
+                prefetchedCss.set(url, { ok: false, error: err });
+              },
+            ),
+        );
       }
+      for (const pending of prefetchChain) await pending;
       checkDisposed('css-prefetch');
     }
 
@@ -6859,6 +6881,16 @@ export function createAirGameBoot(input = {}) {
     //      back to compiled CSS text. `allowCssTextCompile: true` disables the
     //      `prebake` descriptor (legacy CSS text fallback); explicit
     //      `precompiledRules`/`precompiledRulesUrl` still win.
+    // M76 r2: the rules fetch and the keyframes-sidecar fetch below are
+    // independent (the sidecar does not depend on the rules bytes), so both
+    // are started before either is awaited: on a slow network the two round
+    // trips overlap instead of serializing. Error precedence, codes and
+    // fail-closed checks stay exactly as the sequential version — rules
+    // errors still surface first, and a rules-side failure rejects before
+    // the sidecar is parsed. The sidecar start is deferred by one microtask
+    // (Promise.resolve().then) so a synchronous fetcher throw cannot escape
+    // before the rules fetch is even issued; the tracked wrapper also keeps
+    // an abandoned sidecar rejection handled when rules fail first.
     const prebakeRequested = cfg.prebake !== null && cfg.allowCssTextCompile !== true;
     let rulesSource = null;
     let resolvedPrecompiledRules = cfg.precompiledRules;
@@ -6877,6 +6909,50 @@ export function createAirGameBoot(input = {}) {
       }
     }
     let resolvedRulesUrl = null;
+    // Keyframes sidecar classification is hoisted ahead of the rules fetch so
+    // its start can be issued concurrently; resolution/parse stays in 11b2.
+    const explicitKeyframesProvider = cfg.keyframesOf !== null || cfg.getKeyframes !== null;
+    let keyframesKind = null;
+    let keyframesRef = null;
+    if (!explicitKeyframesProvider) {
+      if (cfg.keyframesAlias !== null) {
+        keyframesKind = 'inline';
+      } else if (cfg.keyframesUrl !== null) {
+        keyframesKind = 'url';
+        keyframesRef = cfg.keyframesUrl;
+      } else if (prebakeRequested) {
+        if (cfg.prebake.keyframes !== null) {
+          keyframesKind = 'inline';
+        } else if (cfg.prebake.keyframesUrl !== null) {
+          keyframesKind = 'url';
+          keyframesRef = cfg.prebake.keyframesUrl;
+        } else if (resolvedPrecompiledRules !== null) {
+          keyframesKind = 'prebake-default';
+          keyframesRef = PREBAKE_DEFAULT_KEYFRAMES_FILE;
+        } else if (rulesSource === 'explicit-url' || rulesSource === 'prebake-url'
+          || rulesSource === 'prebake-default') {
+          // Fetched rules source still pending: classify as prebake-default so
+          // the sidecar fetch below can overlap the rules fetch. The M5 gate
+          // is preserved by program order: a rules failure throws in 11b
+          // before 11b2 ever awaits/parses the sidecar, so error precedence
+          // and the fail-closed contract are unchanged (only a doomed
+          // read-only sidecar request may have fired on the failure path).
+          keyframesKind = 'prebake-default';
+          keyframesRef = PREBAKE_DEFAULT_KEYFRAMES_FILE;
+        }
+      }
+    }
+    const keyframesFetchUrl = (keyframesKind === 'url' || keyframesKind === 'prebake-default')
+      ? resolveBootAssetUrl(baseUrlResolved, keyframesRef)
+      : null;
+    const keyframesFetch = keyframesFetchUrl !== null
+      ? Promise.resolve()
+        .then(() => loader.fetchText(keyframesFetchUrl))
+        .then(
+          (text) => ({ ok: true, text }),
+          (error) => ({ ok: false, error }),
+        )
+      : null;
     if (resolvedPrecompiledRules === null && rulesSource === 'explicit-url') {
       const rulesUrl = cfg.precompiledRulesUrl;
       let fetched;
@@ -6993,38 +7069,42 @@ export function createAirGameBoot(input = {}) {
     //       / `options.keyframesUrl`, or in prebake mode the prebake descriptor's
     //       keyframes or the default `keyframes.json` sidecar. Fail closed:
     //       switching to precompiled rules must never silently drop animations.
+    //       M76 r2: the URL sidecar kinds were already started alongside the
+    //       rules fetch in 11b; this step only awaits/gates that fetch and
+    //       parses, preserving the sequential error precedence (rules first).
     let resolvedKeyframesProvider = null;
     let keyframesSource = null;
     let resolvedKeyframesUrl = null;
-    const explicitKeyframesProvider = cfg.keyframesOf !== null || cfg.getKeyframes !== null;
     if (!explicitKeyframesProvider) {
-      let keyframesKind = null;
-      let keyframesRef = null;
-      if (cfg.keyframesAlias !== null) {
-        keyframesKind = 'inline';
-        resolvedKeyframesProvider = normalizeKeyframesBootValue(cfg.keyframesAlias);
-      } else if (cfg.keyframesUrl !== null) {
-        keyframesKind = 'url';
-        keyframesRef = cfg.keyframesUrl;
-      } else if (prebakeRequested) {
-        if (cfg.prebake.keyframes !== null) {
-          keyframesKind = 'inline';
-          resolvedKeyframesProvider = normalizeKeyframesBootValue(cfg.prebake.keyframes);
-        } else if (cfg.prebake.keyframesUrl !== null) {
-          keyframesKind = 'url';
-          keyframesRef = cfg.prebake.keyframesUrl;
-        } else if (resolvedPrecompiledRules !== null) {
-          keyframesKind = 'prebake-default';
-          keyframesRef = PREBAKE_DEFAULT_KEYFRAMES_FILE;
-        }
-      }
-      if (keyframesKind === 'url' || keyframesKind === 'prebake-default') {
+      if (keyframesKind === 'inline') {
+        resolvedKeyframesProvider = normalizeKeyframesBootValue(
+          cfg.keyframesAlias !== null ? cfg.keyframesAlias : cfg.prebake.keyframes,
+        );
+      } else if (keyframesKind === 'url' || keyframesKind === 'prebake-default') {
         const keyframesUrl = resolveBootAssetUrl(baseUrlResolved, keyframesRef);
         resolvedKeyframesUrl = keyframesUrl;
-        let text;
-        try {
-          text = await loader.fetchText(keyframesUrl);
-        } catch (err) {
+        let fetched;
+        if (keyframesFetch !== null && keyframesFetchUrl === keyframesUrl) {
+          fetched = await keyframesFetch;
+        } else {
+          // Fallback sequential fetch (classification raced classification):
+          // only reachable when the hoisted kind was gated off in 11b, e.g.
+          // a prebake-default sidecar whose rules source resolved late.
+          let text;
+          try {
+            text = await loader.fetchText(keyframesUrl);
+          } catch (err) {
+            if (isAirWebBootError(err)) throw err;
+            throw airWebBootError(
+              CODES.KEYFRAMES_REQUIRED,
+              `air-web-boot: @keyframes sidecar "${keyframesUrl}" is missing or unreadable; switching to precompiled rules must never silently drop animations (bake it with tools/browser-adapter or pass an explicit keyframes/keyframesOf provider)`,
+              { url: keyframesUrl, cause: err },
+            );
+          }
+          fetched = { ok: true, text };
+        }
+        if (!fetched.ok) {
+          const err = fetched.error;
           if (isAirWebBootError(err)) throw err;
           throw airWebBootError(
             CODES.KEYFRAMES_REQUIRED,
@@ -7032,6 +7112,7 @@ export function createAirGameBoot(input = {}) {
             { url: keyframesUrl, cause: err },
           );
         }
+        const text = fetched.text;
         checkDisposed('keyframes');
         if (typeof text !== 'string' || text.trim() === '') {
           throw airWebBootError(CODES.KEYFRAMES_INVALID, `air-web-boot: @keyframes sidecar "${keyframesUrl}" is empty`, { url: keyframesUrl });
