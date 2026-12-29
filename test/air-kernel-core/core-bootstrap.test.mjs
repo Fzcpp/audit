@@ -7,7 +7,8 @@
  * namespaces (layout/style/render/font), M113/M114 injection payload shapes
  * verified against the real dist wasm artifacts and their adapters, M103
  * session registries, non-allocating rust-owned arena metadata (M169: JS
- * never bump-allocates over core.memory), and fail-closed missing
+ * never bump-allocates over core.memory; M190: canonical Rust audit-arena
+ * constants mirrored from core-arena-layout.mjs), and fail-closed missing
  * export / ABI / memory / option errors.
  */
 
@@ -27,6 +28,18 @@ import {
   validateBootstrapCore,
 } from '../../src/air-kernel-core/core-bootstrap.mjs';
 import { SharedArena } from '../../src/air-kernel-core/shared-arena.mjs';
+import {
+  CORE_ARENA_CANONICAL_CONSTANTS,
+  CORE_ARENA_DEFAULT_RESERVE_ALIGN,
+  CORE_ARENA_JS_ALLOCATES,
+  CORE_ARENA_MAX_ALIGN,
+  CORE_ARENA_MAX_BYTES,
+  CORE_ARENA_MIN_SLOT_CAPACITY,
+  CORE_ARENA_OWNER,
+  CORE_ARENA_SLOTS,
+  CORE_ARENA_SLOT_ALIGN,
+  CORE_ARENA_SOURCE,
+} from '../../src/air-kernel-core/core-arena-layout.mjs';
 import {
   CORE_CAP,
   CORE_KNOWN_MASK,
@@ -244,6 +257,39 @@ test('M133 real unified audit-core (capabilities 0x7e, 112 exports) validates wi
   assert.ok(!(boot.arena instanceof SharedArena));
   assert.equal(typeof boot.arena.reserve, 'undefined');
   assert.equal(typeof boot.arena.allocU8, 'undefined');
+  // M190: metadata mirrors the canonical Rust audit-arena layout constants.
+  assert.equal(boot.arena.source, CORE_ARENA_SOURCE);
+  assert.equal(boot.arena.owner, CORE_ARENA_OWNER);
+  assert.equal(boot.arena.jsAllocates, CORE_ARENA_JS_ALLOCATES);
+  assert.equal(boot.arena.slotAlign, CORE_ARENA_SLOT_ALIGN);
+  assert.equal(boot.arena.slotAlign, 64);
+  assert.equal(boot.arena.maxAlign, CORE_ARENA_MAX_ALIGN);
+  assert.equal(boot.arena.maxAlign, 64);
+  assert.equal(boot.arena.defaultReserveAlign, CORE_ARENA_DEFAULT_RESERVE_ALIGN);
+  assert.equal(boot.arena.defaultReserveAlign, 8);
+  assert.equal(boot.arena.minSlotCapacity, CORE_ARENA_MIN_SLOT_CAPACITY);
+  assert.equal(boot.arena.minSlotCapacity, 0);
+  assert.equal(boot.arena.maxBytes, CORE_ARENA_MAX_BYTES);
+  assert.equal(boot.arena.maxBytes, 64 * 1024 * 1024);
+  assert.equal(boot.arena.slots, CORE_ARENA_SLOTS);
+  assert.deepEqual([...boot.arena.slots], ['font', 'style', 'layout', 'render']);
+  for (const key of [
+    'reserve',
+    'reserveAligned',
+    'alloc',
+    'allocU8',
+    'ensure',
+    'allocate',
+    'grow',
+    'offset',
+    'cursor',
+  ]) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(boot.arena, key),
+      false,
+      `JS bump-allocator surface must be absent on arena metadata: ${key}`,
+    );
+  }
 });
 
 test('M133 mock capabilities-0 skeleton core still validates with no bindings and fails closed on require', () => {
@@ -882,16 +928,29 @@ test('M118 source stays browser/wx-safe: LF, no node: imports, no default switch
   for (const spec of imports) {
     assert.ok(spec.startsWith('./'), `unexpected import ${spec}`);
     assert.ok(
-      ['./capability-router.mjs', './core-loader.mjs', './session-lifecycle.mjs'].includes(spec),
+      [
+        './capability-router.mjs',
+        './core-loader.mjs',
+        './session-lifecycle.mjs',
+        './core-arena-layout.mjs',
+      ].includes(spec),
       `unexpected import ${spec}`,
     );
   }
+  assert.ok(imports.includes('./core-arena-layout.mjs'), 'M190 canonical arena constants import missing');
   // M169: no raw JS bump allocator over core.memory anywhere in the source
   // (executable code or comments): createSharedArena / SharedArena / offset-0
   // cursor must stay out of core-bootstrap entirely.
   assert.doesNotMatch(raw, /\bcreateSharedArena\b/);
   assert.doesNotMatch(raw, /\bSharedArena\b/);
   assert.doesNotMatch(executable, /\bcreateSharedArena\s*\(/);
+  // M190: core-bootstrap must never allocate typed arrays / buffers / wasm
+  // memory; arena metadata only reads live memory.buffer.byteLength.
+  assert.doesNotMatch(
+    executable,
+    /\bnew\s+(?:Uint8Array|Uint16Array|Uint32Array|Int8Array|Int16Array|Int32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|ArrayBuffer|SharedArrayBuffer|DataView|WebAssembly)\b/,
+  );
+  assert.doesNotMatch(executable, /\.grow\s*\(/);
 });
 
 test('M169 bootstrapCore never allocates over core.memory: wasm bytes untouched after bootstrap', () => {
@@ -907,4 +966,79 @@ test('M169 bootstrapCore never allocates over core.memory: wasm bytes untouched 
   const summary = boot.describe();
   assert.equal(summary.capabilities, 0x7e);
   assert.equal(summary.schema, CORE_BOOTSTRAP_SCHEMA);
+});
+
+test('M190 bootstrap arena metadata mirrors canonical Rust audit-arena constants with no JS allocator', () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const core = mockCore({ mask: 0, memory });
+  const boot = bootstrapCore(core);
+  const arena = boot.arena;
+  assert.equal(arena, boot.rustOwnedArena);
+  assert.equal(arena.source, CORE_ARENA_SOURCE);
+  assert.equal(arena.source, 'rust-owned');
+  assert.equal(arena.owner, CORE_ARENA_OWNER);
+  assert.equal(arena.owner, 'rust');
+  assert.equal(arena.jsAllocates, CORE_ARENA_JS_ALLOCATES);
+  assert.equal(arena.jsAllocates, false);
+  assert.equal(arena.slotAlign, CORE_ARENA_SLOT_ALIGN);
+  assert.equal(arena.slotAlign, 64);
+  assert.equal(arena.maxAlign, CORE_ARENA_MAX_ALIGN);
+  assert.equal(arena.maxAlign, 64);
+  assert.equal(arena.defaultReserveAlign, CORE_ARENA_DEFAULT_RESERVE_ALIGN);
+  assert.equal(arena.defaultReserveAlign, 8);
+  assert.equal(arena.minSlotCapacity, CORE_ARENA_MIN_SLOT_CAPACITY);
+  assert.equal(arena.minSlotCapacity, 0);
+  assert.equal(arena.maxBytes, CORE_ARENA_MAX_BYTES);
+  assert.equal(arena.maxBytes, 64 * 1024 * 1024);
+  assert.equal(arena.slots, CORE_ARENA_SLOTS);
+  assert.equal(arena.slots, CORE_ARENA_CANONICAL_CONSTANTS.slots);
+  assert.equal(arena.maxBytes, CORE_ARENA_CANONICAL_CONSTANTS.maxBytes);
+  assert.equal(arena.memory, memory);
+  assert.ok(Object.isFrozen(arena));
+  assert.deepEqual(Object.keys(arena).sort(), [
+    'bufferByteLength',
+    'capacityBytes',
+    'defaultReserveAlign',
+    'jsAllocates',
+    'maxAlign',
+    'maxBytes',
+    'memory',
+    'minSlotCapacity',
+    'owner',
+    'slotAlign',
+    'slots',
+    'source',
+  ]);
+
+  // Live backing capacity tracks memory.grow (buffer detachment) and never
+  // hands out a JS bump cursor over core.memory.
+  assert.equal(arena.bufferByteLength, memory.buffer.byteLength);
+  assert.equal(arena.capacityBytes, memory.buffer.byteLength);
+  const before = arena.bufferByteLength;
+  memory.grow(1);
+  assert.equal(arena.bufferByteLength, before + 65536);
+  assert.equal(arena.capacityBytes, before + 65536);
+  for (const key of [
+    'reserve',
+    'reserveAligned',
+    'alloc',
+    'allocU8',
+    'allocU16',
+    'allocU32',
+    'allocF32',
+    'allocF64',
+    'ensure',
+    'allocate',
+    'grow',
+    'offset',
+    'cursor',
+    'usedBytes',
+    'bump',
+  ]) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(arena, key),
+      false,
+      `JS bump-allocator surface must be absent on arena metadata: ${key}`,
+    );
+  }
 });

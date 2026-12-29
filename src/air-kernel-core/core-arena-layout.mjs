@@ -1,107 +1,73 @@
 /**
- * CoreArena slot layout: pure-JS protocol layer over M104 `SharedArena`
- * (`shared-arena.mjs`) for the unified core's four namespace slots
- * (`font` / `style` / `layout` / `render`, cf. `capability-router.mjs`).
+ * Canonical `CoreArena` layout reference for the JS side (M190).
  *
- * This module is the JS half of the M112 CoreArena design
- * (`docs/13-P6-PERSISTENT-CORE.md` §7,
- * `docs/14-P6-SIDETABLE-METRICS-DESIGN.md` §5): one shared linear
- * memory, one deterministic slot table, every namespace staging its inputs
- * in its own slot. It performs no I/O and imports only `./shared-arena.mjs`
- * (no `node:` built-ins), so it is safe for browser, Node and wx bundles.
+ * This module replaces the retired M146 independent JS arena allocator and
+ * its fixed 4 KiB slot protocol. It holds no arena state, no backing buffer,
+ * no bump cursor and no free list, and it imports nothing: it is a
+ * non-allocating constants + pure layout model that mirrors the canonical
+ * Rust `CoreArena` layout equations for inspection and parity checks.
  *
- * Ownership boundary (M169): the canonical allocator is the Rust-owned
- * CoreArena inside `audit_core.wasm` (`crates/audit-core/src/arena.rs`).
- * This JS layout layer must never allocate over `core.memory` of the
- * loaded unified core — offset 0 holds wasm static data and
- * `__heap_base` (~1,140,752) starts the Rust heap, so a JS bump cursor
- * starting at 0 would overwrite both. A `CoreArenaLayout` may only wrap a
- * caller-owned `SharedArena` or a caller-owned raw buffer/memory that is
- * not the unified core's memory; `core-bootstrap.mjs` exposes only
- * non-allocating rust-owned metadata and never hands this layout a core
- * memory to allocate from.
+ * Ownership: the single canonical allocator is the Rust-owned `CoreArena` in
+ * the zero-dependency `audit-arena` leaf crate
+ * (`crates/audit-arena/src/lib.rs`, re-exported by
+ * `crates/audit-core/src/arena.rs` and linked as one thread-local singleton
+ * shared by the font/style/layout/render namespaces of `audit_core.wasm`).
+ * JS must never allocate over `core.memory`: offset 0 holds wasm static data
+ * and `__heap_base` starts the Rust heap, so a JS bump cursor over the
+ * unified core memory would overwrite both. `core-bootstrap.mjs` therefore
+ * exposes only non-allocating rust-owned metadata whose constants come from
+ * this module.
  *
- * Slot table (deterministic):
- * - Slots are allocated lazily, in first-`ensure` order, from the arena's
- *   single bump cursor. A slot reservation starts at a cursor aligned up
- *   to the effective alignment (default `slotAlign` = 4096, overridable per
- *   constructor and raised per call via `options.align`; always a power of
- *   two in [1, 65536]).
- * - A fresh slot capacity is
- *   `alignUp(max(bytes, minSlotCapacity if bytes > 0), effectiveAlign)`.
- * - Expanding a slot beyond its capacity relocates it: a new reservation is
- *   bump-allocated at the cursor (old space is abandoned — the underlying
- *   arena has no free list), the old contents are copied byte-for-byte, and
- *   the slot generation increments so every older descriptor/view for that
- *   slot goes stale. Growth at most doubles: the new capacity is at least
- *   `max(bytes, 2 * oldCapacity)`, aligned up. Repeated `ensure` calls with
- *   a sufficient capacity never move the slot or the cursor.
- * - Per-slot requests are capped at `maxBytes` (default 64 MiB, the layout
- *   ABI cap from `abi-codec.mjs`): both the requested `byteLength` and the
- *   aligned capacity actually allocated (fresh slots included —
- *   `alignUp(max(bytes, minSlotCapacity), effectiveAlign)` and the doubling
- *   relocation capacity) must fit under the cap, failing before the arena
- *   is touched. The one exemption is a zero-length fresh slot, which
- *   allocates no bytes.
+ * Canonical constants mirrored from `crates/audit-arena/src/lib.rs`:
+ * - `SLOT_ALIGN` = 64 B. `ARENA_MAX_ALIGN` = `SLOT_ALIGN`: alignment larger
+ *   than 64 is rejected fail-closed with `INVALID_ALIGNMENT` because backing
+ *   storage guarantees only 64-byte base alignment. `DEFAULT_RESERVE_ALIGN`
+ *   = 8 B, `SLOT_COUNT` = 4, `ARENA_MAX_BYTES` = 64 MiB total arena cap.
+ * - Fixed slot order `FONT` (0), `STYLE` (1), `LAYOUT` (2), `RENDER` (3),
+ *   canonical ids `font`, `style`, `layout`, `render`. Slots are packed in
+ *   that fixed order regardless of the order operations touch them:
+ *   `offset[0] = 0` and `offset[i] = sum(capacities[0..i])`.
+ * - Minimum slot capacity is 0: a zero-byte request keeps a zero-capacity
+ *   slot; a non-zero request rounds its capacity up to the 64-byte slot
+ *   alignment, so every capacity and offset is a multiple of 64.
+ * - Growth is exact align-up (`ensure`): the capacity becomes
+ *   `alignUp(minBytes, 64)` when that exceeds the current capacity and is
+ *   unchanged (relocated = false) otherwise. There is no doubling, no
+ *   lazy per-slot reservation and no minimum slot floor.
+ * - The total logical arena size is the sum of the four slot capacities and
+ *   must stay `<= 64 MiB`; every failing operation is fail-closed with
+ *   `OUT_OF_MEMORY` and leaves the input model unchanged.
+ * - Capacity changes repack all four slots in fixed order and bump the
+ *   relocation epoch once; `reset` keeps capacities/layout and bumps the
+ *   generation. Cursors, bump reservations and atomic staging frames live
+ *   only in the Rust core and are intentionally not modeled here.
  *
- * Relocation after memory growth (ABI.md §1.5):
- * - Growing the underlying memory (by this layer's `ensure` or by any other
- *   namespace's `ensure_capacity`) detaches every JS typed view. Offsets
- *   and contents are preserved by wasm growth, so slot pointers stay
- *   numerically valid, but every previously issued view and descriptor is
- *   stale: `assertViewCurrent` / `assertDescriptor` throw `STALE_EPOCH`.
- *   Re-fetch through `ensure` / `view` (always built on the current buffer)
- *   — or read the offset again through `ptr(slot)` — to get live values.
- * - `sync()` reports the relocation (`relocated: true`) exactly once per
- *   detected epoch change, and also detects an external arena
- *   `reset`/`rewind` generation change, which invalidates every slot.
- * - `reset()` probes the arena operationally (`mark()`) before claiming
- *   success: on a detached/shrunk buffer it throws `DETACHED_BUFFER`
- *   without clearing slots or bumping the generation. A detached arena
- *   can never be recovered by reset; the layout stays unusable and every
- *   operation keeps failing closed with `DETACHED_BUFFER`.
+ * Design references: `docs/13-P6-PERSISTENT-CORE.md` §7 and
+ * `docs/14-P6-SIDETABLE-METRICS-DESIGN.md` §5 (one canonical segment table
+ * owned by the core; JS keeps no parallel arena protocol).
  *
- * Fail-closed contract: unknown slots, invalid sizes/alignments, bounds
- * violations, foreign or stale descriptors/views, exhausted capacity and
- * detached/shrunk buffers all throw `CoreArenaLayoutError` with a stable
- * `code`. Failed operations never move the arena cursor, never partially
- * write, and never replace a slot record (allocation happens before any
- * layout state changes). The layout is the sole allocator over its arena
- * between resets; interleaved direct arena reservations by other owners
- * are the caller's responsibility by default (generation/epoch sync still
- * detects resets and growth). With the opt-in `strictCursor: true`
- * constructor option, `sync()` additionally fails closed with
- * `CURSOR_MOVED` when the arena cursor moved without a layout operation
- * (externally reserved bytes ahead of the layout's own high-water mark);
- * only the layout's own allocations, `reset()` and external resets/rewinds
- * may move the cursor under strict mode.
+ * Pure JS: no imports, no `node:` built-ins, no DOM/host globals, no dynamic
+ * code generation, no typed arrays, buffers or wasm memory, LF endings.
+ * Safe for browser, Node and wx bundles.
  */
 
-import {
-  ARENA_ERROR,
-  ARENA_MAX_ALIGN,
-  ARENA_VIEW_BYTES,
-  SharedArena,
-  SharedArenaError,
-  createSharedArena,
-  readF32LE,
-  readF64LE,
-  readU16LE,
-  readU32LE,
-  readU8,
-  writeF32LE,
-  writeF64LE,
-  writeU16LE,
-  writeU32LE,
-  writeU8,
-} from './shared-arena.mjs';
+/** Rust `SLOT_ALIGN`: deterministic slot alignment in bytes (64). */
+export const CORE_ARENA_SLOT_ALIGN = 64;
+/** Rust `ARENA_MAX_ALIGN` (`== SLOT_ALIGN`): largest accepted alignment (64). */
+export const CORE_ARENA_MAX_ALIGN = 64;
+/** Rust `DEFAULT_RESERVE_ALIGN`: default untyped reserve alignment (8). */
+export const CORE_ARENA_DEFAULT_RESERVE_ALIGN = 8;
+/** Rust `SLOT_COUNT`: number of fixed namespace slots (4). */
+export const CORE_ARENA_SLOT_COUNT = 4;
+/** Minimum fresh slot capacity: none (0), matching Rust `SlotState::default`. */
+export const CORE_ARENA_MIN_SLOT_CAPACITY = 0;
+/** Rust `ARENA_MAX_BYTES`: hard logical arena capacity cap (64 MiB total). */
+export const CORE_ARENA_MAX_BYTES = 64 * 1024 * 1024;
 
-const OWN = Object.prototype.hasOwnProperty;
-
-/** Canonical slot ids, in deterministic allocation/table order. */
+/** Canonical slot ids in deterministic fixed layout order (`ArenaSlot::ALL`). */
 export const CORE_ARENA_SLOTS = Object.freeze(['font', 'style', 'layout', 'render']);
 
-/** Uppercase slot names (mission/ABI parlance) mapped to canonical ids. */
+/** Uppercase slot names (`ArenaSlot::name()`) mapped to canonical ids. */
 export const CORE_ARENA_SLOT = Object.freeze({
   FONT: 'font',
   STYLE: 'style',
@@ -109,48 +75,55 @@ export const CORE_ARENA_SLOT = Object.freeze({
   RENDER: 'render',
 });
 
-const SLOT_ALIASES = new Map([
-  ['font', 'font'],
-  ['FONT', 'font'],
-  ['style', 'style'],
-  ['STYLE', 'style'],
-  ['layout', 'layout'],
-  ['LAYOUT', 'layout'],
-  ['render', 'render'],
-  ['RENDER', 'render'],
-]);
-
-export const CORE_ARENA_DEFAULT_SLOT_ALIGN = 4096;
-export const CORE_ARENA_DEFAULT_MIN_SLOT_CAPACITY = 4096;
-/** Per-slot request cap (layout ABI staging cap, `abi-codec.mjs` MAX_BYTES). */
-export const CORE_ARENA_MAX_BYTES = 64 * 1024 * 1024;
-
-export const CORE_ARENA_LAYOUT_ERROR = Object.freeze({
-  INVALID_ARGUMENT: 'INVALID_ARGUMENT',
-  INVALID_ARENA: 'INVALID_ARENA',
-  INVALID_OPTIONS: 'INVALID_OPTIONS',
-  INVALID_ALIGNMENT: 'INVALID_ALIGNMENT',
-  MISALIGNED: 'MISALIGNED',
-  BOUNDS: 'BOUNDS',
-  RANGE: 'RANGE',
-  OUT_OF_MEMORY: 'OUT_OF_MEMORY',
-  UNKNOWN_SLOT: 'UNKNOWN_SLOT',
-  NOT_ALLOCATED: 'NOT_ALLOCATED',
-  STALE_GENERATION: 'STALE_GENERATION',
-  STALE_SLOT: 'STALE_SLOT',
-  STALE_EPOCH: 'STALE_EPOCH',
-  FOREIGN_DESCRIPTOR: 'FOREIGN_DESCRIPTOR',
-  FOREIGN_VIEW: 'FOREIGN_VIEW',
-  DETACHED_BUFFER: 'DETACHED_BUFFER',
-  GROW_UNSUPPORTED: 'GROW_UNSUPPORTED',
-  GROW_FAILED: 'GROW_FAILED',
-  CURSOR_MOVED: 'CURSOR_MOVED',
+/** Canonical id -> `ArenaSlot::name()` stable uppercase name. */
+export const CORE_ARENA_SLOT_NAME = Object.freeze({
+  font: 'FONT',
+  style: 'STYLE',
+  layout: 'LAYOUT',
+  render: 'RENDER',
 });
 
-/** Short alias for `CORE_ARENA_LAYOUT_ERROR`. */
-export const CORE_ARENA_ERROR = CORE_ARENA_LAYOUT_ERROR;
+/** Canonical id -> dense `ArenaSlot::index()` in fixed layout order. */
+export const CORE_ARENA_SLOT_INDEX = Object.freeze({
+  font: 0,
+  style: 1,
+  layout: 2,
+  render: 3,
+});
 
-const E = CORE_ARENA_LAYOUT_ERROR;
+/** Ownership markers: the canonical arena belongs to Rust, never to JS. */
+export const CORE_ARENA_OWNER = 'rust';
+export const CORE_ARENA_SOURCE = 'rust-owned';
+export const CORE_ARENA_JS_ALLOCATES = false;
+
+/** Frozen aggregate of every canonical constant mirrored from Rust. */
+export const CORE_ARENA_CANONICAL_CONSTANTS = Object.freeze({
+  slotAlign: CORE_ARENA_SLOT_ALIGN,
+  maxAlign: CORE_ARENA_MAX_ALIGN,
+  defaultReserveAlign: CORE_ARENA_DEFAULT_RESERVE_ALIGN,
+  slotCount: CORE_ARENA_SLOT_COUNT,
+  minSlotCapacity: CORE_ARENA_MIN_SLOT_CAPACITY,
+  maxBytes: CORE_ARENA_MAX_BYTES,
+  slots: CORE_ARENA_SLOTS,
+  owner: CORE_ARENA_OWNER,
+  source: CORE_ARENA_SOURCE,
+  jsAllocates: CORE_ARENA_JS_ALLOCATES,
+});
+
+/** Stable error codes (Rust `ArenaError::as_str()` names where shared). */
+export const CORE_ARENA_ERROR = Object.freeze({
+  INVALID_ARGUMENT: 'INVALID_ARGUMENT',
+  UNKNOWN_SLOT: 'UNKNOWN_SLOT',
+  INVALID_ALIGNMENT: 'INVALID_ALIGNMENT',
+  MISALIGNED: 'MISALIGNED',
+  OUT_OF_MEMORY: 'OUT_OF_MEMORY',
+});
+
+/** Short alias for `CORE_ARENA_ERROR`. */
+export const CORE_ARENA_LAYOUT_ERROR = CORE_ARENA_ERROR;
+
+const E = CORE_ARENA_ERROR;
+const OWN = Object.prototype.hasOwnProperty;
 
 export class CoreArenaLayoutError extends Error {
   constructor(code, message, details = undefined) {
@@ -168,32 +141,8 @@ function fail(code, message, details) {
   throw new CoreArenaLayoutError(code, message, details);
 }
 
-function wrapArenaError(error, label) {
-  if (error instanceof CoreArenaLayoutError) return error;
-  if (error instanceof SharedArenaError) {
-    return new CoreArenaLayoutError(error.code, `${label}: ${error.message}`, { cause: error });
-  }
-  const code = error && typeof error.code === 'string' ? error.code : E.INVALID_ARGUMENT;
-  return new CoreArenaLayoutError(code, `${label}: unexpected arena failure`, { cause: error });
-}
-
-function isArrayBufferLike(value) {
-  return (
-    value instanceof ArrayBuffer ||
-    (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
-  );
-}
-
-function assertOptionsObject(options, label) {
-  if (options === undefined) return {};
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
-    fail(E.INVALID_OPTIONS, `${label} options must be an object`);
-  }
-  return options;
-}
-
 function assertSafeInteger(value, label) {
-  if (!Number.isSafeInteger(value)) {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
     fail(E.INVALID_ARGUMENT, `${label} must be a safe integer, got ${String(value)}`);
   }
 }
@@ -205,23 +154,18 @@ function assertNonNegativeSafeInteger(value, label) {
   }
 }
 
-function assertAlignment(value, label = 'align') {
-  assertSafeInteger(value, label);
-  if (value < 1 || value > ARENA_MAX_ALIGN || (value & (value - 1)) !== 0) {
-    fail(E.INVALID_ALIGNMENT, `${label} must be a power of two in [1, ${ARENA_MAX_ALIGN}], got ${value}`);
-  }
+const SLOT_ALIASES = new Map();
+for (const slot of CORE_ARENA_SLOTS) {
+  SLOT_ALIASES.set(slot, slot);
+  SLOT_ALIASES.set(CORE_ARENA_SLOT_NAME[slot], slot);
 }
 
-function alignUp(value, alignment) {
-  const remainder = value % alignment;
-  return remainder === 0 ? value : value + (alignment - remainder);
-}
-
-function normalizeSlot(slotId) {
+/** Normalize a slot id / uppercase name to its canonical id, fail-closed. */
+export function normalizeCoreArenaSlot(slotId) {
   if (typeof slotId === 'string') {
     if (SLOT_ALIASES.has(slotId)) return SLOT_ALIASES.get(slotId);
-    const lower = slotId.toLowerCase();
-    if (SLOT_ALIASES.has(lower)) return SLOT_ALIASES.get(lower);
+    const upper = slotId.toUpperCase();
+    if (SLOT_ALIASES.has(upper)) return SLOT_ALIASES.get(upper);
   }
   fail(
     E.UNKNOWN_SLOT,
@@ -230,755 +174,293 @@ function normalizeSlot(slotId) {
   );
 }
 
-export class CoreArenaLayout {
-  #arena = null;
-  #slots = new Map();
-  #descriptors = new WeakSet();
-  #descriptorMeta = new WeakMap();
-  #viewMeta = new WeakMap();
-  #generation = 0;
-  #baselineArenaGeneration = 0;
-  #lastEpoch = 0;
-  #slotAlign = CORE_ARENA_DEFAULT_SLOT_ALIGN;
-  #minSlotCapacity = CORE_ARENA_DEFAULT_MIN_SLOT_CAPACITY;
-  #maxBytes = CORE_ARENA_MAX_BYTES;
-  #growDefault = true;
-  #strictCursor = false;
-  #expectedCursor = null;
-
-  /**
-   * @param {SharedArena|object|ArrayBuffer} arenaOrSource - a `SharedArena`
-   *   (from `./shared-arena.mjs`), a `WebAssembly.Memory`-like object with a
-   *   live `.buffer`, or a fixed `ArrayBuffer`. Non-`SharedArena` sources get
-   *   a wrapped `SharedArena` (options: `arenaOptions`).
-   * @param {object} [options]
-   * @param {number} [options.slotAlign=4096] - power of two in [1, 65536].
-   * @param {number} [options.minSlotCapacity=4096] - minimum capacity of a
-   *   fresh non-empty slot (before alignment).
-   * @param {number} [options.maxBytes=67108864] - per-slot request cap
-   *   (applies to the requested length and the aligned capacity allocated).
-   * @param {boolean} [options.grow=true] - default for `ensure` growth.
-   * @param {boolean} [options.strictCursor=false] - when true, `sync()`
-   *   fails closed with `CURSOR_MOVED` if the arena cursor moved without a
-   *   layout operation (interleaved foreign reservation).
-   * @param {object} [options.arenaOptions] - forwarded to `SharedArena` when
-   *   wrapping a raw source; rejected when a `SharedArena` is passed in.
-   */
-  constructor(arenaOrSource, options) {
-    let arena;
-    try {
-      const opts = assertOptionsObject(options, 'CoreArenaLayout');
-      const slotAlign = opts.slotAlign === undefined ? CORE_ARENA_DEFAULT_SLOT_ALIGN : opts.slotAlign;
-      assertAlignment(slotAlign, 'slotAlign');
-      this.#slotAlign = slotAlign;
-
-      const minSlotCapacity =
-        opts.minSlotCapacity === undefined ? CORE_ARENA_DEFAULT_MIN_SLOT_CAPACITY : opts.minSlotCapacity;
-      assertNonNegativeSafeInteger(minSlotCapacity, 'minSlotCapacity');
-      this.#minSlotCapacity = minSlotCapacity;
-
-      const maxBytes = opts.maxBytes === undefined ? CORE_ARENA_MAX_BYTES : opts.maxBytes;
-      assertNonNegativeSafeInteger(maxBytes, 'maxBytes');
-      if (maxBytes < 1) {
-        fail(E.INVALID_ARGUMENT, `maxBytes must be >= 1, got ${maxBytes}`);
-      }
-      this.#maxBytes = maxBytes;
-
-      if (opts.grow !== undefined) {
-        if (typeof opts.grow !== 'boolean') {
-          fail(E.INVALID_OPTIONS, `grow option must be a boolean, got ${String(opts.grow)}`);
-        }
-        this.#growDefault = opts.grow;
-      }
-
-      if (opts.strictCursor !== undefined) {
-        if (typeof opts.strictCursor !== 'boolean') {
-          fail(E.INVALID_OPTIONS, `strictCursor option must be a boolean, got ${String(opts.strictCursor)}`);
-        }
-        this.#strictCursor = opts.strictCursor;
-      }
-
-      if (arenaOrSource instanceof SharedArena) {
-        if (opts.arenaOptions !== undefined) {
-          fail(E.INVALID_OPTIONS, 'arenaOptions is only valid when wrapping a raw memory source');
-        }
-        arena = arenaOrSource;
-      } else if (
-        isArrayBufferLike(arenaOrSource) ||
-        (arenaOrSource !== null &&
-          typeof arenaOrSource === 'object' &&
-          'buffer' in arenaOrSource &&
-          isArrayBufferLike(arenaOrSource.buffer))
-      ) {
-        arena = createSharedArena(arenaOrSource, opts.arenaOptions);
-      } else {
-        fail(
-          E.INVALID_ARENA,
-          'core-arena source must be a SharedArena, an ArrayBuffer, or a memory-like object with an ArrayBuffer .buffer',
-        );
-      }
-    } catch (error) {
-      if (error instanceof CoreArenaLayoutError) throw error;
-      throw wrapArenaError(error, 'core-arena-layout construction');
-    }
-    this.#arena = arena;
-    this.#baselineArenaGeneration = arena.generation;
-    if (this.#strictCursor) this.#expectedCursor = arena.offset;
-    this.#syncInternal();
+/**
+ * Rust `align_up(value, align)`: validate `align` is a power of two in
+ * `[1, ARENA_MAX_ALIGN]` (fail-closed at 64) and round `value` up.
+ */
+export function coreArenaAlignUp(value, align = CORE_ARENA_SLOT_ALIGN) {
+  assertNonNegativeSafeInteger(value, 'value');
+  assertSafeInteger(align, 'align');
+  if (align < 1 || align > CORE_ARENA_MAX_ALIGN || (align & (align - 1)) !== 0) {
+    fail(
+      E.INVALID_ALIGNMENT,
+      `align must be a power of two in [1, ${CORE_ARENA_MAX_ALIGN}], got ${align}`,
+    );
   }
-
-  /** The underlying `SharedArena` this layout allocates from. */
-  get arena() {
-    return this.#arena;
+  const remainder = value % align;
+  if (remainder === 0) return value;
+  const aligned = value + (align - remainder);
+  if (!Number.isSafeInteger(aligned)) {
+    fail(E.OUT_OF_MEMORY, `alignUp(${value}, ${align}) overflows the safe integer range`);
   }
-
-  /** Alias for `arena`. */
-  get sharedArena() {
-    return this.#arena;
-  }
-
-  /** Layout generation (syncs first, like `bufferEpoch`); increments on `reset()` and external arena resets. */
-  get generation() {
-    this.#syncInternal();
-    return this.#generation;
-  }
-
-  /** Current arena buffer epoch (syncs first; increments on growth). */
-  get bufferEpoch() {
-    this.#syncInternal();
-    return this.#lastEpoch;
-  }
-
-  get slotAlign() {
-    return this.#slotAlign;
-  }
-
-  get minSlotCapacity() {
-    return this.#minSlotCapacity;
-  }
-
-  get maxBytes() {
-    return this.#maxBytes;
-  }
-
-  /** Whether strict cursor checking is enabled. */
-  get strictCursor() {
-    return this.#strictCursor;
-  }
-
-  #syncInternal() {
-    let epoch;
-    let arenaGeneration;
-    try {
-      epoch = this.#arena.sync();
-      arenaGeneration = this.#arena.generation;
-      // Operational probe: throws DETACHED_BUFFER after a shrink/detach.
-      this.#arena.mark();
-    } catch (error) {
-      throw wrapArenaError(error, 'core-arena-layout sync');
-    }
-    const relocated = epoch !== this.#lastEpoch;
-    let resetDetected = false;
-    if (arenaGeneration !== this.#baselineArenaGeneration) {
-      this.#slots.clear();
-      this.#generation += 1;
-      this.#baselineArenaGeneration = arenaGeneration;
-      resetDetected = true;
-      if (this.#strictCursor) this.#expectedCursor = this.#arena.offset;
-    } else if (this.#strictCursor && this.#arena.offset !== this.#expectedCursor) {
-      fail(
-        E.CURSOR_MOVED,
-        `arena cursor moved to ${this.#arena.offset} without a layout operation (expected ${this.#expectedCursor}); interleaved foreign reservations are forbidden in strictCursor mode`,
-        { expectedCursor: this.#expectedCursor, actualCursor: this.#arena.offset },
-      );
-    }
-    this.#lastEpoch = epoch;
-    return { bufferEpoch: epoch, relocated, resetDetected };
-  }
-
-  /**
-   * Detect underlying buffer changes (growth relocation, external arena
-   * reset, detach damage). Returns a frozen
-   * `{ generation, bufferEpoch, relocated, resetDetected }` report;
-   * `relocated` is true exactly once per epoch change, after which every
-   * previously issued view/descriptor must be re-fetched. In strict-cursor
-   * mode a cursor moved by a foreign reservation throws `CURSOR_MOVED`
-   * instead of returning a report.
-   */
-  sync() {
-    const result = this.#syncInternal();
-    return Object.freeze({
-      generation: this.#generation,
-      bufferEpoch: result.bufferEpoch,
-      relocated: result.relocated,
-      resetDetected: result.resetDetected,
-    });
-  }
-
-  #descriptorFor(record, byteLength) {
-    const descriptor = Object.freeze({
-      slot: record.slot,
-      offset: record.offset,
-      ptr: record.offset,
-      capacity: record.capacity,
-      byteLength,
-      generation: this.#generation,
-      slotGeneration: record.slotGeneration,
-      bufferEpoch: this.#lastEpoch,
-    });
-    this.#descriptors.add(descriptor);
-    this.#descriptorMeta.set(descriptor, { slot: record.slot });
-    return descriptor;
-  }
-
-  /**
-   * Ensure slot `slotId` holds at least `byteLength` bytes and return a
-   * frozen pointer descriptor `{ slot, offset, ptr, capacity, byteLength,
-   * generation, slotGeneration, bufferEpoch }` (offsets are wasm linear
-   * memory byte offsets). Options: `align` (raises the slot alignment for
-   * this allocation, power of two), `grow` (grow the backing memory instead
-   * of failing with `OUT_OF_MEMORY`; default from constructor, true).
-   * On failure nothing changes: no cursor movement, no slot replacement.
-   */
-  ensure(slotId, byteLength, options) {
-    const slot = normalizeSlot(slotId);
-    const opts = assertOptionsObject(options, 'ensure');
-    if (opts.align !== undefined) assertAlignment(opts.align, 'align');
-    let grow = this.#growDefault;
-    if (opts.grow !== undefined) {
-      if (typeof opts.grow !== 'boolean') {
-        fail(E.INVALID_OPTIONS, `ensure grow option must be a boolean, got ${String(opts.grow)}`);
-      }
-      grow = opts.grow;
-    }
-    assertNonNegativeSafeInteger(byteLength, 'byteLength');
-    if (byteLength > this.#maxBytes) {
-      fail(E.BOUNDS, `ensure of ${byteLength} bytes exceeds maxBytes cap ${this.#maxBytes}`);
-    }
-    const effectiveAlign = Math.max(this.#slotAlign, opts.align === undefined ? 1 : opts.align);
-
-    this.#syncInternal();
-    const existing = this.#slots.get(slot);
-    if (
-      existing &&
-      existing.capacity >= byteLength &&
-      existing.offset % effectiveAlign === 0
-    ) {
-      existing.requested = byteLength;
-      if (effectiveAlign > existing.align) existing.align = effectiveAlign;
-      return this.#descriptorFor(existing, byteLength);
-    }
-
-    let desired = byteLength;
-    if (existing) desired = Math.max(desired, existing.capacity * 2);
-    if (byteLength > 0) desired = Math.max(desired, this.#minSlotCapacity);
-    if (!Number.isSafeInteger(desired)) {
-      fail(E.INVALID_ARGUMENT, 'ensure capacity overflows the safe integer range');
-    }
-    const newCapacity = alignUp(desired, effectiveAlign);
-    if (!Number.isSafeInteger(newCapacity)) {
-      fail(E.INVALID_ARGUMENT, 'ensure capacity overflows the safe integer range');
-    }
-    if (newCapacity > this.#maxBytes && byteLength > 0) {
-      // The cap bounds the capacity actually allocated: fresh slots whose
-      // minSlotCapacity/alignment rounding exceeds maxBytes, and doubling
-      // relocations past the cap, both fail closed. A zero-length fresh
-      // slot (newCapacity 0) is exempt: it allocates no bytes.
-      fail(
-        E.BOUNDS,
-        `allocating slot ${slot} with aligned capacity ${newCapacity} bytes exceeds maxBytes cap ${this.#maxBytes}`,
-      );
-    }
-
-    let reservation;
-    try {
-      reservation = this.#arena.reserve(newCapacity, { align: effectiveAlign, grow });
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena ensure(${slot})`);
-    }
-    // The reservation may have grown memory (new buffer/epoch); re-sync so
-    // the copy below and the descriptor use the current buffer. In
-    // strict-cursor mode the arena cursor now legitimately moved by our own
-    // reservation, so refresh the expected cursor before syncing.
-    if (this.#strictCursor) this.#expectedCursor = this.#arena.offset;
-    this.#syncInternal();
-
-    if (existing && Math.min(existing.capacity, newCapacity) > 0) {
-      try {
-        const source = this.#arena.u8View(existing.reservation);
-        const target = this.#arena.u8View(reservation);
-        target.set(source.subarray(0, Math.min(existing.capacity, newCapacity)));
-      } catch (error) {
-        throw wrapArenaError(error, `core-arena ensure(${slot}) relocation copy`);
-      }
-    }
-
-    const record = {
-      slot,
-      reservation,
-      offset: reservation.offset,
-      capacity: newCapacity,
-      requested: byteLength,
-      align: effectiveAlign,
-      slotGeneration: existing ? existing.slotGeneration + 1 : 1,
-    };
-    this.#slots.set(slot, record);
-    return this.#descriptorFor(record, byteLength);
-  }
-
-  /** Alias for `ensure` (ABI staging vocabulary). */
-  alloc(slotId, byteLength, options) {
-    return this.ensure(slotId, byteLength, options);
-  }
-
-  #record(slotId) {
-    const slot = normalizeSlot(slotId);
-    this.#syncInternal();
-    const record = this.#slots.get(slot);
-    if (!record) {
-      fail(E.NOT_ALLOCATED, `core-arena slot ${slot} has no allocation; call ensure(${slot}, bytes) first`, {
-        slot,
-      });
-    }
-    try {
-      this.#arena.assertCurrent(record.reservation);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena slot ${slot} validation`);
-    }
-    return record;
-  }
-
-  /** Current byte offset (`ptr`) of an allocated slot. Throws if unallocated. */
-  ptr(slotId) {
-    return this.#record(slotId).offset;
-  }
-
-  /** Alias for `ptr`. */
-  offsetOf(slotId) {
-    return this.ptr(slotId);
-  }
-
-  /** Reserved capacity in bytes of a slot (0 when unallocated). */
-  capacity(slotId) {
-    const slot = normalizeSlot(slotId);
-    this.#syncInternal();
-    const record = this.#slots.get(slot);
-    return record ? record.capacity : 0;
-  }
-
-  /** Frozen state snapshot of one slot (unallocated slots report honestly). */
-  slotState(slotId) {
-    const slot = normalizeSlot(slotId);
-    this.#syncInternal();
-    const record = this.#slots.get(slot);
-    if (!record) {
-      return Object.freeze({
-        slot,
-        allocated: false,
-        offset: null,
-        ptr: null,
-        capacity: 0,
-        requestedBytes: 0,
-        generation: this.#generation,
-        slotGeneration: 0,
-        bufferEpoch: this.#lastEpoch,
-      });
-    }
-    return Object.freeze({
-      slot,
-      allocated: true,
-      offset: record.offset,
-      ptr: record.offset,
-      capacity: record.capacity,
-      requestedBytes: record.requested,
-      generation: this.#generation,
-      slotGeneration: record.slotGeneration,
-      bufferEpoch: this.#lastEpoch,
-    });
-  }
-
-  /** Deterministic whole-layout snapshot, slots in canonical order. */
-  stats() {
-    const sync = this.sync();
-    let bufferByteLength;
-    let arenaUsedBytes;
-    let arenaRemainingBytes;
-    try {
-      bufferByteLength = this.#arena.bufferByteLength;
-      arenaUsedBytes = this.#arena.usedBytes;
-      arenaRemainingBytes = this.#arena.remainingBytes;
-    } catch (error) {
-      throw wrapArenaError(error, 'core-arena-layout stats');
-    }
-    return Object.freeze({
-      generation: this.#generation,
-      bufferEpoch: sync.bufferEpoch,
-      relocated: sync.relocated,
-      resetDetected: sync.resetDetected,
-      bufferByteLength,
-      arenaUsedBytes,
-      arenaRemainingBytes,
-      slotAlign: this.#slotAlign,
-      minSlotCapacity: this.#minSlotCapacity,
-      maxBytes: this.#maxBytes,
-      slots: Object.freeze(CORE_ARENA_SLOTS.map((slot) => this.slotState(slot))),
-    });
-  }
-
-  #assertRange(record, byteOffset, byteLength, label) {
-    assertNonNegativeSafeInteger(byteOffset, 'byteOffset');
-    assertNonNegativeSafeInteger(byteLength, 'byteLength');
-    const end = byteOffset + byteLength;
-    if (!Number.isSafeInteger(end) || end > record.capacity) {
-      fail(
-        E.BOUNDS,
-        `${label} range [${byteOffset}, +${byteLength}) exceeds slot ${record.slot} capacity ${record.capacity}`,
-      );
-    }
-  }
-
-  #registerView(view, record, kind, absoluteOffset, byteLength) {
-    this.#viewMeta.set(view, {
-      slot: record.slot,
-      kind,
-      offset: absoluteOffset,
-      byteLength,
-      generation: this.#generation,
-      slotGeneration: record.slotGeneration,
-      bufferEpoch: this.#lastEpoch,
-    });
-    return view;
-  }
-
-  /**
-   * Fresh typed view over a subrange of a slot, bound to the current buffer.
-   * `kind` is one of `u8|u32|f32|f64`; `byteOffset`/`byteLength` default to
-   * the remaining slot capacity. Misaligned offsets/lengths and out-of-slot
-   * ranges fail closed before any view is created.
-   */
-  view(slotId, kind, byteOffset = 0, byteLength = undefined) {
-    if (!OWN.call(ARENA_VIEW_BYTES, kind)) {
-      fail(E.INVALID_ARGUMENT, `unknown view kind ${String(kind)} (expected u8|u32|f32|f64)`);
-    }
-    const record = this.#record(slotId);
-    const length = byteLength === undefined ? record.capacity - byteOffset : byteLength;
-    this.#assertRange(record, byteOffset, length, `view(${record.slot}, ${String(kind)})`);
-    const elemBytes = ARENA_VIEW_BYTES[kind];
-    const absolute = record.offset + byteOffset;
-    if (absolute % elemBytes !== 0 || length % elemBytes !== 0) {
-      fail(
-        E.MISALIGNED,
-        `view(${record.slot}, ${String(kind)}) at absolute offset ${absolute} with length ${length} is not ${elemBytes}-byte aligned`,
-      );
-    }
-    let full;
-    try {
-      full = this.#arena.view(record.reservation, kind);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena view(${record.slot})`);
-    }
-    const startElem = byteOffset / elemBytes;
-    const view = full.subarray(startElem, startElem + length / elemBytes);
-    return this.#registerView(view, record, kind, absolute, length);
-  }
-
-  u8View(slotId, byteOffset, byteLength) {
-    return this.view(slotId, 'u8', byteOffset, byteLength);
-  }
-
-  u32View(slotId, byteOffset, byteLength) {
-    return this.view(slotId, 'u32', byteOffset, byteLength);
-  }
-
-  f32View(slotId, byteOffset, byteLength) {
-    return this.view(slotId, 'f32', byteOffset, byteLength);
-  }
-
-  f64View(slotId, byteOffset, byteLength) {
-    return this.view(slotId, 'f64', byteOffset, byteLength);
-  }
-
-  /** Fresh `DataView` over a subrange of a slot, bound to the current buffer. */
-  dataView(slotId, byteOffset = 0, byteLength = undefined) {
-    const record = this.#record(slotId);
-    const length = byteLength === undefined ? record.capacity - byteOffset : byteLength;
-    this.#assertRange(record, byteOffset, length, `dataView(${record.slot})`);
-    let full;
-    try {
-      full = this.#arena.u8View(record.reservation);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena dataView(${record.slot})`);
-    }
-    const view = new DataView(full.buffer, full.byteOffset + byteOffset, length);
-    return this.#registerView(view, record, 'dataView', record.offset + byteOffset, length);
-  }
-
-  #checkDescriptor(descriptor) {
-    if (
-      descriptor === null ||
-      typeof descriptor !== 'object' ||
-      !this.#descriptors.has(descriptor)
-    ) {
-      fail(E.FOREIGN_DESCRIPTOR, 'descriptor was not issued by this core-arena layout');
-    }
-    return this.#descriptorMeta.get(descriptor);
-  }
-
-  /**
-   * Validate an `ensure` descriptor: issued by this layout, current layout
-   * generation, not relocated (slot generation), not detached by growth
-   * (buffer epoch), and in bounds. Returns the descriptor.
-   */
-  assertDescriptor(descriptor) {
-    const meta = this.#checkDescriptor(descriptor);
-    this.#syncInternal();
-    if (descriptor.generation !== this.#generation) {
-      fail(
-        E.STALE_GENERATION,
-        `descriptor generation ${descriptor.generation} is stale (current ${this.#generation}); re-ensure the slot`,
-      );
-    }
-    const record = this.#slots.get(meta.slot);
-    if (!record || record.slotGeneration !== descriptor.slotGeneration) {
-      fail(E.STALE_SLOT, `descriptor for slot ${meta.slot} was relocated; re-fetch with ensure/ptr`);
-    }
-    if (descriptor.bufferEpoch !== this.#lastEpoch) {
-      fail(
-        E.STALE_EPOCH,
-        `descriptor buffer epoch ${descriptor.bufferEpoch} predates growth (current ${this.#lastEpoch}); re-fetch with ensure/ptr`,
-      );
-    }
-    try {
-      this.#arena.assertCurrent(record.reservation);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena descriptor(${meta.slot}) validation`);
-    }
-    return descriptor;
-  }
-
-  /** Boolean predicate form of `assertDescriptor`; never throws. */
-  isCurrent(descriptor) {
-    try {
-      this.assertDescriptor(descriptor);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** Alias for `isCurrent`. */
-  isPtrCurrent(descriptor) {
-    return this.isCurrent(descriptor);
-  }
-
-  /**
-   * Validate a view issued by this layout: same generation checks as
-   * `assertDescriptor`, so a view created before any memory growth is
-   * reported stale (`STALE_EPOCH`) instead of silently reading a detached
-   * buffer. Returns the view.
-   */
-  assertViewCurrent(view) {
-    if (view === null || (typeof view !== 'object' && typeof view !== 'function')) {
-      fail(E.FOREIGN_VIEW, 'view was not issued by this core-arena layout');
-    }
-    const meta = this.#viewMeta.get(view);
-    if (!meta) {
-      fail(E.FOREIGN_VIEW, 'view was not issued by this core-arena layout');
-    }
-    this.#syncInternal();
-    if (meta.generation !== this.#generation) {
-      fail(
-        E.STALE_GENERATION,
-        `view generation ${meta.generation} is stale (current ${this.#generation}); re-fetch the view`,
-      );
-    }
-    const record = this.#slots.get(meta.slot);
-    if (!record || record.slotGeneration !== meta.slotGeneration) {
-      fail(E.STALE_SLOT, `view of slot ${meta.slot} was relocated; re-fetch the view`);
-    }
-    if (meta.bufferEpoch !== this.#lastEpoch) {
-      fail(
-        E.STALE_EPOCH,
-        `view buffer epoch ${meta.bufferEpoch} predates growth (current ${this.#lastEpoch}); re-fetch the view`,
-      );
-    }
-    return view;
-  }
-
-  /** Boolean predicate form of `assertViewCurrent`; never throws. */
-  isViewCurrent(view) {
-    try {
-      this.assertViewCurrent(view);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  #slotDataView(slotId, byteOffset, size, label) {
-    const record = this.#record(slotId);
-    this.#assertRange(record, byteOffset, size, label);
-    let full;
-    try {
-      full = this.#arena.u8View(record.reservation);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena ${label}(${record.slot})`);
-    }
-    return new DataView(full.buffer, full.byteOffset + byteOffset, size);
-  }
-
-  #leWrite(fn, slotId, byteOffset, size, label, value) {
-    try {
-      fn(this.#slotDataView(slotId, byteOffset, size, label), 0, value);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena ${label}`);
-    }
-  }
-
-  #leRead(fn, slotId, byteOffset, size, label) {
-    try {
-      return fn(this.#slotDataView(slotId, byteOffset, size, label), 0);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena ${label}`);
-    }
-  }
-
-  readU8(slotId, byteOffset) {
-    return this.#leRead(readU8, slotId, byteOffset, 1, 'readU8');
-  }
-
-  writeU8(slotId, byteOffset, value) {
-    this.#leWrite(writeU8, slotId, byteOffset, 1, 'writeU8', value);
-  }
-
-  readU16LE(slotId, byteOffset) {
-    return this.#leRead(readU16LE, slotId, byteOffset, 2, 'readU16LE');
-  }
-
-  writeU16LE(slotId, byteOffset, value) {
-    this.#leWrite(writeU16LE, slotId, byteOffset, 2, 'writeU16LE', value);
-  }
-
-  readU32LE(slotId, byteOffset) {
-    return this.#leRead(readU32LE, slotId, byteOffset, 4, 'readU32LE');
-  }
-
-  writeU32LE(slotId, byteOffset, value) {
-    this.#leWrite(writeU32LE, slotId, byteOffset, 4, 'writeU32LE', value);
-  }
-
-  readF32LE(slotId, byteOffset) {
-    return this.#leRead(readF32LE, slotId, byteOffset, 4, 'readF32LE');
-  }
-
-  writeF32LE(slotId, byteOffset, value) {
-    this.#leWrite(writeF32LE, slotId, byteOffset, 4, 'writeF32LE', value);
-  }
-
-  readF64LE(slotId, byteOffset) {
-    return this.#leRead(readF64LE, slotId, byteOffset, 8, 'readF64LE');
-  }
-
-  writeF64LE(slotId, byteOffset, value) {
-    this.#leWrite(writeF64LE, slotId, byteOffset, 8, 'writeF64LE', value);
-  }
-
-  /**
-   * Copy `bytes` (a `Uint8Array`) into a slot at `byteOffset`. The full
-   * range is bounds-checked before anything is written, so a failing call
-   * never partially writes.
-   */
-  writeBytes(slotId, byteOffset, bytes) {
-    if (!(bytes instanceof Uint8Array)) {
-      fail(E.INVALID_ARGUMENT, 'writeBytes source must be a Uint8Array');
-    }
-    const record = this.#record(slotId);
-    this.#assertRange(record, byteOffset, bytes.byteLength, 'writeBytes');
-    let view;
-    try {
-      view = this.#arena.u8View(record.reservation);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena writeBytes(${record.slot})`);
-    }
-    view.set(bytes, byteOffset);
-  }
-
-  /** Copy out `byteLength` bytes from a slot as a fresh `Uint8Array`. */
-  readBytes(slotId, byteOffset, byteLength) {
-    const record = this.#record(slotId);
-    this.#assertRange(record, byteOffset, byteLength, 'readBytes');
-    let view;
-    try {
-      view = this.#arena.u8View(record.reservation);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena readBytes(${record.slot})`);
-    }
-    return view.slice(byteOffset, byteOffset + byteLength);
-  }
-
-  /** Copy slot bytes into a caller-supplied `Uint8Array` target. */
-  readInto(slotId, byteOffset, target) {
-    if (!(target instanceof Uint8Array)) {
-      fail(E.INVALID_ARGUMENT, 'readInto target must be a Uint8Array');
-    }
-    const record = this.#record(slotId);
-    this.#assertRange(record, byteOffset, target.byteLength, 'readInto');
-    let view;
-    try {
-      view = this.#arena.u8View(record.reservation);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena readInto(${record.slot})`);
-    }
-    target.set(view.subarray(byteOffset, byteOffset + target.byteLength));
-    return target;
-  }
-
-  /** Fill a slot range with a byte value (range is checked before writing). */
-  fill(slotId, byteOffset, byteLength, value) {
-    if (!Number.isInteger(value) || value < 0 || value > 0xff) {
-      fail(E.RANGE, `fill value must be an integer in [0, 255], got ${String(value)}`);
-    }
-    const record = this.#record(slotId);
-    this.#assertRange(record, byteOffset, byteLength, 'fill');
-    let view;
-    try {
-      view = this.#arena.u8View(record.reservation);
-    } catch (error) {
-      throw wrapArenaError(error, `core-arena fill(${record.slot})`);
-    }
-    view.fill(value, byteOffset, byteOffset + byteLength);
-  }
-
-  /**
-   * Reset every slot and start a new layout generation (delegates to the
-   * arena reset; contents are not zeroed). All prior descriptors and views
-   * go stale. Returns the new generation. The arena is probed operationally
-   * (`mark()`) BEFORE anything changes: on a detached/shrunk buffer this
-   * throws `DETACHED_BUFFER` without claiming success, clearing slots, or
-   * bumping the generation — a detached arena can never be recovered, so
-   * the layout stays consistently unusable instead of bricking behind a
-   * false success.
-   */
-  reset() {
-    try {
-      this.#arena.mark();
-    } catch (error) {
-      throw wrapArenaError(error, 'core-arena-layout reset');
-    }
-    try {
-      this.#arena.reset();
-      this.#lastEpoch = this.#arena.sync();
-    } catch (error) {
-      throw wrapArenaError(error, 'core-arena-layout reset');
-    }
-    this.#slots.clear();
-    this.#generation += 1;
-    this.#baselineArenaGeneration = this.#arena.generation;
-    if (this.#strictCursor) this.#expectedCursor = this.#arena.offset;
-    return this.#generation;
-  }
+  return aligned;
 }
 
-export function createCoreArenaLayout(arenaOrSource, options) {
-  return new CoreArenaLayout(arenaOrSource, options);
+/**
+ * Rust `CoreArena::ensure` capacity rounding: requests above the 64 MiB cap
+ * fail closed with `OUT_OF_MEMORY`; otherwise capacity is rounded up to
+ * `SLOT_ALIGN` (64).
+ */
+export function coreArenaAlignedCapacity(minBytes) {
+  assertNonNegativeSafeInteger(minBytes, 'minBytes');
+  if (minBytes > CORE_ARENA_MAX_BYTES) {
+    fail(
+      E.OUT_OF_MEMORY,
+      `request of ${minBytes} bytes exceeds ARENA_MAX_BYTES ${CORE_ARENA_MAX_BYTES}`,
+    );
+  }
+  return coreArenaAlignUp(minBytes, CORE_ARENA_SLOT_ALIGN);
+}
+
+/**
+ * Exact align-up growth (no doubling): the next capacity is
+ * `alignUp(minBytes, 64)` when that exceeds `currentCapacity`, otherwise
+ * `currentCapacity` is retained.
+ */
+export function coreArenaGrowthCapacity(currentCapacity, minBytes) {
+  assertNonNegativeSafeInteger(currentCapacity, 'currentCapacity');
+  if (currentCapacity % CORE_ARENA_SLOT_ALIGN !== 0) {
+    fail(
+      E.MISALIGNED,
+      `currentCapacity ${currentCapacity} is not a multiple of SLOT_ALIGN ${CORE_ARENA_SLOT_ALIGN}`,
+    );
+  }
+  const aligned = coreArenaAlignedCapacity(minBytes);
+  return aligned > currentCapacity ? aligned : currentCapacity;
+}
+
+/**
+ * Rust `compute_layout`: pack the four slot capacities in fixed
+ * `font`/`style`/`layout`/`render` order and enforce the 64 MiB total cap.
+ * Missing slots default to capacity 0; every non-zero capacity must be a
+ * multiple of `SLOT_ALIGN`.
+ */
+export function computeCoreArenaLayout(capacities) {
+  if (capacities === null || typeof capacities !== 'object' || Array.isArray(capacities)) {
+    fail(E.INVALID_ARGUMENT, 'capacities must be an object keyed by core-arena slot');
+  }
+  const bySlot = { font: 0, style: 0, layout: 0, render: 0 };
+  const seen = new Set();
+  for (const key of Object.keys(capacities)) {
+    const slot = normalizeCoreArenaSlot(key);
+    if (seen.has(slot)) {
+      fail(E.INVALID_ARGUMENT, `duplicate capacity for core-arena slot ${slot}`);
+    }
+    seen.add(slot);
+    const value = capacities[key];
+    assertNonNegativeSafeInteger(value, `capacities.${slot}`);
+    if (value % CORE_ARENA_SLOT_ALIGN !== 0) {
+      fail(
+        E.MISALIGNED,
+        `capacity ${value} for slot ${slot} is not a multiple of SLOT_ALIGN ${CORE_ARENA_SLOT_ALIGN}`,
+      );
+    }
+    bySlot[slot] = value;
+  }
+  const offsets = [];
+  const caps = [];
+  let total = 0;
+  for (const slot of CORE_ARENA_SLOTS) {
+    offsets.push(total);
+    caps.push(bySlot[slot]);
+    total += bySlot[slot];
+    if (!Number.isSafeInteger(total) || total > CORE_ARENA_MAX_BYTES) {
+      fail(
+        E.OUT_OF_MEMORY,
+        `core-arena layout total ${total} bytes exceeds ARENA_MAX_BYTES ${CORE_ARENA_MAX_BYTES}`,
+      );
+    }
+  }
+  return Object.freeze({
+    slots: CORE_ARENA_SLOTS,
+    offsets: Object.freeze(offsets),
+    capacities: Object.freeze(caps),
+    totalBytes: total,
+  });
+}
+
+function assertLayoutSnapshot(layout) {
+  if (layout === null || typeof layout !== 'object' || Array.isArray(layout)) {
+    fail(E.INVALID_ARGUMENT, 'layout must be a snapshot from computeCoreArenaLayout');
+  }
+  const { offsets, capacities } = layout;
+  if (!Array.isArray(offsets) || !Array.isArray(capacities)
+    || offsets.length !== CORE_ARENA_SLOT_COUNT || capacities.length !== CORE_ARENA_SLOT_COUNT) {
+    fail(E.INVALID_ARGUMENT, 'layout must carry four slot offsets and capacities');
+  }
+  for (let i = 0; i < CORE_ARENA_SLOT_COUNT; i += 1) {
+    assertNonNegativeSafeInteger(offsets[i], `layout.offsets[${i}]`);
+    assertNonNegativeSafeInteger(capacities[i], `layout.capacities[${i}]`);
+  }
+  assertNonNegativeSafeInteger(layout.totalBytes, 'layout.totalBytes');
+  return layout;
+}
+
+/** Read one slot's fixed-order offset/capacity view from a layout snapshot. */
+export function coreArenaSlotLayout(layout, slotId) {
+  assertLayoutSnapshot(layout);
+  const slot = normalizeCoreArenaSlot(slotId);
+  const index = CORE_ARENA_SLOT_INDEX[slot];
+  return Object.freeze({
+    slot,
+    name: CORE_ARENA_SLOT_NAME[slot],
+    index,
+    offset: layout.offsets[index],
+    capacity: layout.capacities[index],
+    totalBytes: layout.totalBytes,
+  });
+}
+
+/**
+ * Fresh canonical layout reference model: all four slots at capacity 0,
+ * generation 1 and relocation epoch 0 (Rust `CoreArena::new`). The model
+ * carries numbers only; it owns no memory and allocates nothing.
+ */
+export function createCoreArenaReferenceModel() {
+  return Object.freeze({
+    capacities: Object.freeze({ font: 0, style: 0, layout: 0, render: 0 }),
+    generation: 1,
+    relocationEpoch: 0,
+  });
+}
+
+function normalizeReferenceModel(model) {
+  if (model === null || typeof model !== 'object' || Array.isArray(model)) {
+    fail(E.INVALID_ARGUMENT, 'core-arena reference model must be an object from createCoreArenaReferenceModel');
+  }
+  for (const key of Object.keys(model)) {
+    if (key !== 'capacities' && key !== 'generation' && key !== 'relocationEpoch') {
+      fail(E.INVALID_ARGUMENT, `unknown core-arena reference model field ${JSON.stringify(key)}`);
+    }
+  }
+  const capacities = model.capacities;
+  if (capacities === null || typeof capacities !== 'object' || Array.isArray(capacities)) {
+    fail(E.INVALID_ARGUMENT, 'core-arena reference model capacities must be an object keyed by slot');
+  }
+  for (const key of Object.keys(capacities)) {
+    if (!OWN.call(CORE_ARENA_SLOT_INDEX, key)) {
+      fail(E.UNKNOWN_SLOT, `unknown core-arena slot ${String(key)} in reference model capacities`);
+    }
+  }
+  const nextCapacities = {};
+  for (const slot of CORE_ARENA_SLOTS) {
+    if (!OWN.call(capacities, slot)) {
+      fail(E.INVALID_ARGUMENT, `core-arena reference model capacities.${slot} is required`);
+    }
+    const value = capacities[slot];
+    assertNonNegativeSafeInteger(value, `model.capacities.${slot}`);
+    if (value % CORE_ARENA_SLOT_ALIGN !== 0) {
+      fail(
+        E.MISALIGNED,
+        `model capacity ${value} for slot ${slot} is not a multiple of SLOT_ALIGN ${CORE_ARENA_SLOT_ALIGN}`,
+      );
+    }
+    nextCapacities[slot] = value;
+  }
+  assertSafeInteger(model.generation, 'model.generation');
+  if (model.generation < 1) {
+    fail(E.INVALID_ARGUMENT, `model.generation must be >= 1, got ${model.generation}`);
+  }
+  assertNonNegativeSafeInteger(model.relocationEpoch, 'model.relocationEpoch');
+  computeCoreArenaLayout(nextCapacities);
+  return {
+    capacities: nextCapacities,
+    generation: model.generation,
+    relocationEpoch: model.relocationEpoch,
+  };
+}
+
+function freezeModel(current) {
+  return Object.freeze({
+    capacities: Object.freeze({ ...current.capacities }),
+    generation: current.generation,
+    relocationEpoch: current.relocationEpoch,
+  });
+}
+
+/**
+ * Pure Rust `CoreArena::ensure` transition for the layout reference model:
+ * raise one slot capacity to `alignUp(minBytes, 64)` when that exceeds the
+ * current capacity, repack the four fixed slots and bump the relocation
+ * epoch. A request that already fits returns `relocated: false` without
+ * changing capacities or the epoch. Exceeding the 64 MiB total cap fails
+ * closed with `OUT_OF_MEMORY` and leaves the input model untouched.
+ */
+export function coreArenaEnsure(model, slotId, minBytes) {
+  const current = normalizeReferenceModel(model);
+  const slot = normalizeCoreArenaSlot(slotId);
+  assertNonNegativeSafeInteger(minBytes, 'minBytes');
+  const aligned = coreArenaAlignedCapacity(minBytes);
+  const layout = computeCoreArenaLayout(current.capacities);
+  const index = CORE_ARENA_SLOT_INDEX[slot];
+  const currentCapacity = current.capacities[slot];
+  if (aligned <= currentCapacity) {
+    const nextModel = freezeModel(current);
+    return Object.freeze({
+      model: nextModel,
+      layout,
+      slot: Object.freeze({
+        slot,
+        name: CORE_ARENA_SLOT_NAME[slot],
+        index,
+        offset: layout.offsets[index],
+        capacity: currentCapacity,
+      }),
+      totalBytes: layout.totalBytes,
+      relocated: false,
+      relocationEpoch: current.relocationEpoch,
+    });
+  }
+  if (current.relocationEpoch >= Number.MAX_SAFE_INTEGER) {
+    fail(E.INVALID_ARGUMENT, 'relocationEpoch overflows the safe integer range');
+  }
+  const nextCapacities = { ...current.capacities, [slot]: aligned };
+  const nextLayout = computeCoreArenaLayout(nextCapacities);
+  const nextModel = Object.freeze({
+    capacities: Object.freeze(nextCapacities),
+    generation: current.generation,
+    relocationEpoch: current.relocationEpoch + 1,
+  });
+  return Object.freeze({
+    model: nextModel,
+    layout: nextLayout,
+    slot: Object.freeze({
+      slot,
+      name: CORE_ARENA_SLOT_NAME[slot],
+      index,
+      offset: nextLayout.offsets[index],
+      capacity: aligned,
+    }),
+    totalBytes: nextLayout.totalBytes,
+    relocated: true,
+    relocationEpoch: nextModel.relocationEpoch,
+  });
+}
+
+/** Fixed-order layout snapshot for a reference model. */
+export function coreArenaLayoutOf(model) {
+  const current = normalizeReferenceModel(model);
+  return computeCoreArenaLayout(current.capacities);
+}
+
+/** Slot layout view (offset/capacity) for a reference model. */
+export function coreArenaSlotInfo(model, slotId) {
+  return coreArenaSlotLayout(coreArenaLayoutOf(model), slotId);
+}
+
+/**
+ * Rust `CoreArena::reset` at layout level: capacities and offsets are
+ * retained and the generation increments. Cursors are Rust-only and are not
+ * part of this reference model.
+ */
+export function coreArenaReset(model) {
+  const current = normalizeReferenceModel(model);
+  if (current.generation >= Number.MAX_SAFE_INTEGER) {
+    fail(E.INVALID_ARGUMENT, 'generation overflows the safe integer range');
+  }
+  return Object.freeze({
+    capacities: Object.freeze({ ...current.capacities }),
+    generation: current.generation + 1,
+    relocationEpoch: current.relocationEpoch,
+  });
 }
