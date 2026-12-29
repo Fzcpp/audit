@@ -198,6 +198,34 @@ test('M50 duplicate text-node references promote the node once and keep frames c
   assert.deepEqual(rig.runtime.renderFrame(64), { rendered: false, reason: 'clean' });
 });
 
+// M50-r1 (review P2-1): the WeakMap snapshot collapses duplicate text-node refs,
+// so an equal entry count alone must never skip the commit — [A, B] -> [A, A]
+// (dirty frame) -> [A, B] (silent frame) must still promote the re-added B.
+test('M50-r1 duplicate text refs never leave a stale snapshot key behind an equal entry count', () => {
+  const rig = createRig();
+  rig.root.childNodes = [rig.textA, rig.textB];
+  assert.equal(rig.runtime.renderFrame(16).rendered, true);
+
+  rig.root.childNodes = [rig.textA, rig.textA];
+  rig.runtime.handleDirty([{ node: rig.root }]);
+  assert.equal(rig.runtime.renderFrame(32).rendered, true, 'dirty duplicate frame renders');
+
+  rig.root.childNodes = [rig.textA, rig.textB];
+  const restored = rig.runtime.renderFrame(48);
+  assert.equal(restored.rendered, true, restored.error || 're-added text node frame failed');
+  assert.equal(restored.renderOnly, false, 're-added text node promotes a full layout frame');
+  assert.deepEqual(
+    rig.layoutDirtyOrders.at(-1),
+    [rig.textB],
+    'the re-added node is promoted even though its text matches the pre-duplicate snapshot',
+  );
+  const texts = rig.runtime.getDiagnostics().renderedRuns
+    .filter((run) => run.kind === 'text')
+    .map((run) => run.text);
+  assert.ok(texts.includes('Time 5'), 'restored frame renders the re-added text run');
+  assert.deepEqual(rig.runtime.renderFrame(64), { rendered: false, reason: 'clean' });
+});
+
 test('M50 ensureLayoutCurrent detects a text edit, commits, and detects the next edit too', () => {
   const rig = createRig();
   assert.equal(rig.runtime.renderFrame(16).rendered, true);
@@ -330,4 +358,38 @@ test('M50 diagnostics counts view clones renderedRuns per read and keeps snapsho
     nonBlankSample: { alphaPixelRatio: 0.5 },
     renderedRuns: expectedRuns,
   });
+});
+
+// M50-r1 (review P2-2): the counts value must keep plain-object semantics —
+// renderedRuns is an own enumerable accessor, so keys/spread/assign/clone and
+// deep-strict equality all include it while reads still clone lazily.
+test('M50-r1 counts value keeps plain-object semantics for renderedRuns (keys/spread/assign/clone/deepEqual)', () => {
+  const collector = createDiagnosticsCollector();
+  collector.setCounts({
+    drawnBoxes: 2,
+    drawnTextRuns: 1,
+    drawnGlyphs: 3,
+    drawCalls: 4,
+    nonBlankAlphaRatio: 0.5,
+    renderedRuns: [{ kind: 'text', rect: [1, 2, 3, 4], text: 'hi', instanceIndex: 0 }],
+  });
+  const expectedRuns = [{ kind: 'text', rect: [1, 2, 3, 4], text: 'hi', instanceIndex: 0 }];
+  const expected = {
+    drawnBoxes: 2,
+    drawnTextRuns: 1,
+    drawnGlyphs: 3,
+    drawCalls: 4,
+    nonBlankSample: { alphaPixelRatio: 0.5 },
+    renderedRuns: expectedRuns,
+  };
+
+  for (const view of [collector.getCounts(), collector.setCounts({})]) {
+    assert.equal(Object.getPrototypeOf(view), Object.prototype, 'counts value is a plain object');
+    assert.ok(Object.keys(view).includes('renderedRuns'), 'Object.keys includes renderedRuns');
+    assert.deepEqual({ ...view }, expected, 'spread includes renderedRuns');
+    const assigned = Object.assign({}, view);
+    assert.deepEqual(assigned, expected, 'Object.assign includes renderedRuns');
+    assert.deepEqual(structuredClone(view), expected, 'structuredClone includes renderedRuns');
+    assert.deepEqual(view, expected, 'deep-strict equality against a plain object holds');
+  }
 });

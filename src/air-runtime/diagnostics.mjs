@@ -24,9 +24,10 @@
  *     is unmeasured (`null`) and does not count as a layout run. Aborted frames count neither.
  *   - `snapshot()` returns fresh copies; `frozenSnapshot()` returns a deep-frozen snapshot that
  *     callers cannot mutate (attempts throw in strict mode / silently no-op otherwise).
- *   - `getCounts()` / `setCounts()` return a counts view whose field reads match the stored
- *     counts; `renderedRuns` is cloned when read (each read is an isolated copy), and the
- *     view serialises to the same plain object via `toJSON` (`JSON.stringify` parity).
+ *   - `getCounts()` / `setCounts()` return a plain counts object whose field reads match the
+ *     stored counts; `renderedRuns` is an own enumerable accessor cloned when read (each read
+ *     is an isolated copy), so `Object.keys` / spread / `structuredClone` /
+ *     `assert.deepStrictEqual` all see it, exactly like the previous plain data object.
  */
 import {
   AUDIT_ENGINE_TAG,
@@ -154,39 +155,29 @@ function copyRenderedRuns(runs) {
   return out;
 }
 
-// M50: counts read view. `renderedRuns` is cloned when read (the isolation contract
-// is unchanged), so a caller that discards setCounts' return value (the runtime's
-// per-frame call) does not pay for cloning the committed run list. Field reads match
-// the previous plain counts object.
-const COUNT_VIEW_RUNS = Symbol('countsRenderedRuns');
-function CountsView(boxes, textRuns, glyphs, calls, alpha, runs) {
-  this.drawnBoxes = boxes;
-  this.drawnTextRuns = textRuns;
-  this.drawnGlyphs = glyphs;
-  this.drawCalls = calls;
-  this.nonBlankSample = { alphaPixelRatio: alpha };
-  this[COUNT_VIEW_RUNS] = runs;
+// M50: counts object. `renderedRuns` is an own enumerable accessor cloned when
+// read (the isolation contract is unchanged), so a caller that discards
+// setCounts' return value (the runtime's per-frame call) does not pay for cloning
+// the committed run list, while the value keeps plain-object enumeration
+// semantics (`Object.keys` / spread / `structuredClone` / deep-strict equality
+// all include `renderedRuns`, M50-r1).
+function createCountsView(boxes, textRuns, glyphs, calls, alpha, runs) {
+  const view = {
+    drawnBoxes: boxes,
+    drawnTextRuns: textRuns,
+    drawnGlyphs: glyphs,
+    drawCalls: calls,
+    nonBlankSample: { alphaPixelRatio: alpha },
+  };
+  Object.defineProperty(view, 'renderedRuns', {
+    enumerable: true,
+    configurable: true,
+    get: function renderedRuns() {
+      return copyRenderedRuns(runs);
+    },
+  });
+  return view;
 }
-Object.defineProperty(CountsView.prototype, 'renderedRuns', {
-  enumerable: true,
-  configurable: true,
-  get: function renderedRuns() {
-    return copyRenderedRuns(this[COUNT_VIEW_RUNS]);
-  },
-});
-Object.defineProperty(CountsView.prototype, 'toJSON', {
-  configurable: true,
-  value: function toJSON() {
-    return {
-      drawnBoxes: this.drawnBoxes,
-      drawnTextRuns: this.drawnTextRuns,
-      drawnGlyphs: this.drawnGlyphs,
-      drawCalls: this.drawCalls,
-      nonBlankSample: { alphaPixelRatio: this.nonBlankSample.alphaPixelRatio },
-      renderedRuns: copyRenderedRuns(this[COUNT_VIEW_RUNS]),
-    };
-  },
-});
 
 function emptyLastFrame() {
   return {
@@ -327,7 +318,7 @@ export function createDiagnosticsCollector(options = {}) {
   }
 
   function getCounts() {
-    return new CountsView(drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls, alphaPixelRatio, renderedRuns);
+    return createCountsView(drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls, alphaPixelRatio, renderedRuns);
   }
 
   function setReady(flag) {

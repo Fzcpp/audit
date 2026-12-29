@@ -3412,7 +3412,9 @@ export function createAirRuntime(deps) {
   let textContentSnapshot = new WeakMap();
   // M50: number of [node, text] pair slots in the committed snapshot; when a scan
   // matches the snapshot pairwise and has the same count, the snapshot is identical
-  // and the commit rebuild can be skipped.
+  // and the commit rebuild can be skipped. M50-r1: that shortcut is only sound for
+  // duplicate-free scans — a WeakMap collapses duplicate node refs, so a duplicate
+  // scan always reports `differs` and commits (see promoteChangedTextNodes).
   let textContentEntryCount = 0;
   let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
   let layoutMap = null;
@@ -3684,27 +3686,41 @@ export function createAirRuntime(deps) {
   // instance-scoped stack/seen scratch that is cleared before returning so a scan
   // on every clean frame does not allocate (or retain) a fresh Set/stack per frame;
   // a nested scan falls back to fresh locals. M50: text nodes are leaves in this
-  // walk, so they are recorded without a visited-set probe (the DFS order and the
-  // element cycle guard are unchanged).
+  // walk, so they are recorded per occurrence without an element visited-set probe
+  // (the DFS order and the element cycle guard are unchanged); recording per
+  // occurrence preserves the pre-M50 entry sequence for duplicate refs.
+  // M50-r1: `scanTextContents.hasDuplicateTextRefs` reports whether the latest scan
+  // saw the same text-node identity twice. Real DOM/air-vnode trees keep a single
+  // parentNode per node, so this is synthetic-only; it exists so the commit skip in
+  // promoteChangedTextNodes can never mask a node-set change behind an equal count.
   const textScanStack = [];
   const textScanSeen = new Set();
+  const textScanTextSeen = new Set();
   let textScanInFlight = false;
   function scanTextContents() {
     const entries = [];
-    if (!root || typeof root !== 'object') return entries;
+    let hasDuplicateTextRefs = false;
+    if (!root || typeof root !== 'object') {
+      scanTextContents.hasDuplicateTextRefs = false;
+      return entries;
+    }
     let stack;
     let seen;
+    let textSeen;
     let ownsScratch = false;
     if (textScanInFlight) {
       stack = [root];
       seen = new Set();
+      textSeen = new Set();
     } else {
       textScanInFlight = true;
       ownsScratch = true;
       stack = textScanStack;
       seen = textScanSeen;
+      textSeen = textScanTextSeen;
       stack.length = 0;
       seen.clear();
+      textSeen.clear();
       stack.push(root);
     }
     try {
@@ -3714,6 +3730,8 @@ export function createAirRuntime(deps) {
         const node = stack.pop();
         if (!node || typeof node !== 'object') continue;
         if (node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE') {
+          if (textSeen.has(node)) hasDuplicateTextRefs = true;
+          else textSeen.add(node);
           entries.push(node, nodeTextContent(node));
           continue;
         }
@@ -3728,11 +3746,17 @@ export function createAirRuntime(deps) {
       if (ownsScratch) {
         stack.length = 0;
         seen.clear();
+        textSeen.clear();
         textScanInFlight = false;
       }
     }
+    // One flag slot shared by every caller: promoteChangedTextNodes runs right
+    // after its own scan, so the nested-scan fallback cannot leak a stale value
+    // into a later frame (each scan overwrites it before returning).
+    scanTextContents.hasDuplicateTextRefs = hasDuplicateTextRefs;
     return entries;
   }
+  scanTextContents.hasDuplicateTextRefs = false;
 
   function commitTextContents(entries) {
     const next = new WeakMap();
@@ -3752,10 +3776,18 @@ export function createAirRuntime(deps) {
   // M50: returns true when the scanned pairs differ from the committed snapshot (a
   // commit is required), false when the snapshot already matches exactly (same node
   // set and texts), letting the frame skip rebuilding the WeakMap.
+  // M50-r1: a scan with duplicate text-node identities always differs. The WeakMap
+  // snapshot collapses duplicates to one key, so the equal-count + pairwise check
+  // alone could skip the commit after the node set changed behind an equal entry
+  // count (e.g. [A, B] -> [A, A] -> [A, B] with no dirty record on the silent
+  // frame), leaving a stale key for the re-added node. Forcing `differs` commits
+  // the duplicate scan's collapsed snapshot; duplicate entries stay idempotent in
+  // the WeakMap and in the dirtyNodes Map, so promoting them is a no-op.
   function promoteChangedTextNodes(frameTextEntries) {
     const eligible = hasRenderedOnce && !fullResolve;
     let changed = false;
-    let differs = frameTextEntries.length !== textContentEntryCount;
+    let differs = scanTextContents.hasDuplicateTextRefs
+      || frameTextEntries.length !== textContentEntryCount;
     for (let i = 0; i + 1 < frameTextEntries.length; i += 2) {
       const node = frameTextEntries[i];
       const text = frameTextEntries[i + 1];
