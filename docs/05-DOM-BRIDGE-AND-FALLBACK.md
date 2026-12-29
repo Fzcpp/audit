@@ -11,7 +11,7 @@
 
 ---
 
-> **2026-12-30 状态指针（as-of base `e6e223f7`，M216）**：本文为 DOM 兼容桥/回退契约规范正文；Phase E 删除旧桥后的当前合入状态与本波在途见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1j。
+> **2026-12-30 状态指针（as-of base `e415afee4`，M246）**：本文为 DOM 兼容桥/回退契约规范正文；Phase E 删除旧桥后的当前合入状态与本波在途见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1k（上一轮 as-of `e6e223f7` 快照见 §0.1j）。
 
 ## 1. 等价 Oracle 与对拍判据
 

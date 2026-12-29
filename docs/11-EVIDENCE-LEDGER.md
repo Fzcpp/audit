@@ -1,10 +1,10 @@
 # 11 · 证据账本：历史参照、M0a/M0b/M1/M2 局部实测、MS1 与持续自治批次证据对照
 
-## 0. 最新证据坐标与未达标总表（2026-12-30，as-of base `e6e223f7`；迁移期政策见 ADR-032 / `docs/12` §10）
+## 0. 最新证据坐标与未达标总表（2026-12-30，as-of base `e415afee4`；迁移期政策见 ADR-032 / `docs/12` §10）
 
-> **2026-12-30 最新坐标（M216 同步）**：最新证据为 **§0.1h**（as-of `e6e223f7`，M180–M211、M209/M210 与 M217 已合入、M212–M215、M220、M223–M229 在途，产物数字为 `e6e223f7` 树实测）；§0.1g（as-of `820de50b`）与 §0.1b–§0.1f 及 §1 以下为历史时点证据留档。本节以下旧段原文保留。
+> **2026-12-30 最新坐标（M246 同步）**：最新证据为 **§0.1i**（as-of `e415afee4049f9d4d10bab48379861694885ce62`，M212–M241 已合入、M240/M242/M243/M244/M245 在途，产物数字为 `e415afee4` 树实测）；§0.1h（as-of `e6e223f7`）、§0.1g（as-of `820de50b`）与 §0.1b–§0.1f 及 §1 以下为历史时点证据留档。本节以下旧段原文保留。
 
-> **2026-12-30 现行坐标**：本节 §0.1g 为最新合并状态（M134–M179 已合入、M180–M184 在途）与实测产物；§0.1b–§0.1f 及 §1 以下为历史时点证据留档。ADR-032 迁移期政策（架构优先、允许回归、逐任务测试与计时/性能测试延后到稳定化、评审只阻塞架构/数据完整性/内存安全/ABI 契约、波次 32 并行、每波 commit+push）只延后执行与阻塞，**不改变任何「未通过」结论与硬门数值**；延后测试/已知回归 backlog 见 `docs/09` §0.1i。
+> **2026-12-30 上一轮坐标（历史留档，as-of `820de50b`，M185）**：§0.1g 为上一轮合并状态（M134–M179 已合入、M180–M184 在途）与实测产物；§0.1b–§0.1f 及 §1 以下为历史时点证据留档。ADR-032 迁移期政策（架构优先、允许回归、逐任务测试与计时/性能测试延后到稳定化、评审只阻塞架构/数据完整性/内存安全/ABI 契约、波次 32 并行、每波 commit+push）只延后执行与阻塞，**不改变任何「未通过」结论与硬门数值**；延后测试/已知回归 backlog 见 `docs/09` §0.1i。
 
 > **终态架构愿景（2026-12-29，ADR-030，用户决策）**：重 Rust 轻 JS——计算与状态内核收敛 Rust→wasm 持久核心、JS 仅宿主薄壳。支持性实测【代码实证】：引擎 JS minified 4,017,320 B（gzip 910,568 B / Brotli 681,443 B）；layout wasm 790,805 B（Brotli 231,843 B）、font shaper wasm 176,642 B（Brotli 62,587 B），故近端可先做 `.wasm.br` + 真实 Chrome profiling 再逐热点 PoC 迁移（详见 ADR-030 / docs/09 §0.6）。
 
@@ -235,6 +235,46 @@
 | 在途（未合入 `e6e223f7`，不预写） | M212 style 零拷贝、M213 font 零拷贝、M214 svg 适配、M215 tools 单 core 退役、M223 wx legacy 二 wasm 退役、M224 UST1 gridTracks 消费方、M225 anim 生产适配、M226 hit 生产适配、M227 core 重编、M228 Web 预烘焙默认 fail-closed、M229 layout UST1 side tables consumer；M220 BoxExtras Wave C survey（completed） | 台账于 M216 同步时查询；除另注外分支尖仍为 `77dc932f`，非 `e6e223f7` 祖先；M217 已合入 `e6e223f7`，survey M218/M219/M221/M222 台账已 merged（零 diff）；不合入即不计完成。 |
 
 - **诚实红线（不变）**：M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验；体积/sha 仅 provenance 不换算时延；本任务未跑 cargo/全量 `node --test`/浏览器。
+
+### 0.1i 2026-12-30 终态收敛第二波次同步（M212–M241 已合入，M240/M242/M243/M244/M245 在途，as-of base `e415afee4049f9d4d10bab48379861694885ce62`，M246 文档同步）
+
+> 基点 `audit-tower-base` = **`e415afee4049f9d4d10bab48379861694885ce62`**（短 `e415afee4`，merge M241，2026-12-30 06:51 +0800 实查；其父链含 `c01f87525` M236、`df442b51c` M239）。同步起点为 `e6e223f7046bbb7ac16d58c109e559e8bb75ff78`（M216 merge）。本节 supersede §0.1h 的「在途 M212–M229」与 `e6e223f7` 产物数字（历史行保留）；完整合并表、在途清单与终态路线图表见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1k。**按 ADR-032 迁移期口径未重跑 cargo/全量 `node --test`**（只跑 smoke 6/6 + `git diff --check`）；dist 数字为 `e415afee4` 树 `WebAssembly.Module.exports/imports` + 实例化（core）+ 文件字节 + `sha256sum` 实测【代码实证】；测试数不补未跑数字；分支提交上的测试/构建数字为分支声明，不记为已合入证据。
+
+**产物实测（`e415afee4` 树，【代码实证】）**：
+
+| 产物 | 字节 | exports / imports | sha256 | 来源 / 边界 |
+|---|---|---|---|---|
+| `crates/audit-core/dist/audit_core.wasm`（ABI v1 默认） | **1,655,589 B** | **112 / 0**（单 `memory`，abi 1，caps `0x7e`；layout 34 / render 43 / style 15 / font `fs_*` 15 / core 2 + linker 3） | `580754ae50852bc9f305f93571f994ec2081c12c95dc62f6db978db54e7d3715` | **M239 重编**（`5b031a641`；M229 layout UST1 consumer / M224 ust1 / M231 render / M213 font 内核）；M234 为 1,596,009 B / `3b1b445d…`、M227 为 1,592,061 B / `a72a401e…` |
+| `crates/audit-core/dist/audit_core.wasm.br` | **449,732 B** | ratio 0.2716，roundTrip ok，manifest `audit-wasm-core-pack/1` | `32deb9e8a402a9b26009e3afc7bc51dd39d88ad0afc1371150a3e849e9d5a67d` | M239 同步刷新（M234 436,546 B / `8c45dc81…`） |
+| `crates/audit-core/dist-v2/audit_core.wasm`（ABI v2） | **2,197,205 B** | **159 / 0**（156 函数 + 3 linker；layout 40 / render 52 / style 15 / hit 11 / svg 9 / anim 12 / core 2 / font `fs_*` 15；abi 2，caps `0xffe`） | `2f8df939a339254f5fb309ff4253beab4ee750ad3246d18d0644b9160824fe20` | **M239 重编**；`abi-v2` feature 默认 off，v1 不变；运行时默认已在 Web/wx 切 `dist-v2`（M232/M233） |
+| `crates/audit-core/dist-v2/audit_core.wasm.br` | **558,910 B** | ratio 0.2544，roundTrip ok | `3ade25dd81cf7f4610e9deb4a9752bfc810af0c5035be776c46e267c6e6ab11b` | M239 同步刷新 |
+| `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` | **1,015,999 B** | 37 / 0 | `2f1dfc0d350717ef82d2aab5f7ff9ec2075939ee228bd60a66eb16b811ee3b88` | M229 消费 UST1 side tables（双读 + legacy AIRS 保留，`d7509343e`+r1 `b4e74ab19`） |
+| `crates/audit-style-kernel/dist/audit_style_kernel.wasm` | **674,783 B** | 18 / 0 | `3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec` | M236 gridTracks + `env()` safe-area（5-pool `gridLineNames`；r1 `31bc65f00` 重编） |
+| `crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm` | **124,727 B** | 46 / 0 | `039e165a78d31c068bac018e9f45a008d60b89e7b01544aa98c1102b2500cb53` | M231 abi-v2 filters/backdrop/text-shadow/repeating layers（feature-off 默认构建；在途 M243 未合入） |
+| `crates/audit-font-shaper/dist/audit_font_shaper.wasm` | **197,284 B** | 18 / 0 | `17abff9b6f13d5e1525a3eba08c3e5b20bcbe82d5cfffe50863165cd015b80e0` | M213 zero-copy arena-borrowed 输入（`45141cd0e`+r1 `1b8ddbbca`） |
+| `crates/audit-ust1/dist/audit_ust1.wasm` | **216,960 B** | 14 / 0 | `6b6d59ab7876c462625466ba78d96791b2e26d0b877bd74e0f9cbc4917642d7c` | M224 gridTracks canonical extension（r1 `e178ca129`；parity harness 专用） |
+| `crates/audit-hit-kernel/dist/audit_hit_kernel.wasm` | **62,473 B** | 14 / 0 | `be0c2118a29de06bae5c5f5d9f4619f2bf97c1cf79c1f8fc13c4eec41730f11d` | 未变（M201） |
+| `crates/audit-svg-kernel/dist/audit_svg_kernel.wasm` | **272,233 B** | 12 / 0 | `fceb64edc045916ef68dc40a5308c1f0402d07e44bfcdc736a2de1c37176a376` | 未变（M202） |
+| `crates/audit-anim-kernel/dist/audit_anim_kernel.wasm` | **439,021 B** | 15 / 0 | `06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64` | M224 r1 重编（`e178ca129`；M203 原 438,173 B） |
+
+- 资产计数（`e415afee4` 实测）：`src/` **25 目录 / 182 个 `.mjs`**（`e6e223f7` 175，+7）、`tools/` **34 目录 / 232 文件**（不变）、`test/` **69 个测试子目录 + `smoke.test.mjs`**（**1,270 个 `.test.mjs` / 1,316 个 `.mjs`**；+14 / +17）、`reports/` 23 目录、`prototypes/` 4 目录、`crates/` **11 个 crate**（不变）。
+
+**合并事实对照（`e6e223f7..e415afee4` 21 merge + 29 非 merge = 50 提交，`git log --first-parent` 实测）**：
+
+| 主题 | 任务（merge / 关键提交） | 证据与边界【代码实证】 |
+|---|---|---|
+| 零拷贝输入 | M212 `0ad961696`（`b7981f878`）、M213 `4bb954021`（`45141cd0e`+r1 `1b8ddbbca`） | style kernel 零拷贝 arena 借用输入（Style 槽窗口/对齐校验）；font-shaper 零拷贝 arena 借用输入（`FaceMetrics<'a>`、SourceStamp fail-closed、copy-on-restage；r1 修 size-reuse stamp 与生命周期逃逸；font dist 197,284 B）。 |
+| 生产适配接线 | M214 `5edeb845a`（`17d0b517e`）、M225 `f05c7dce1`（`61ad03b3f`+r1 `7379b2110`）、M226 `44e2c3fc1`（`5db5c3dda`） | svg 序列化走 `air_svg_*` adapter；anim 生产采样走 `anim-kernel-adapter.mjs`（CAP_ANIM fail-closed；r1 transition 输入签名补 transforms/shadows）；hit `hit1-pack.mjs` + `hit-core-adapter.mjs`（CAP_HIT_TEST fail-closed），`hit-test.mjs` 仅测试 oracle。 |
+| 单 core / 旧路径退役 | M215 `e06ec68c6`（`e4cb5434b`）、M223 `fd5ac3b73`（`6c0b807f9`）、M228 `1a102a44d`（`c1cf1203d`） | tools 退役 standalone kernel-wasm 加载器（legacy fail-closed）；wx 删 legacy 二 wasm（`wx-package-gate` 对独立 kernel wasm 无条件 fail-closed）；Web boot 默认 fail-closed 预烘焙并删 `allowCssTextCompile`/运行期 CSS 文本编译/legacy 选项。 |
+| UST1 / 布局 / 样式 | M224 `39b088cfd`（`adeeec8b7`+r1 `e178ca129`）、M229 `724d93d03`（`d7509343e`+r1 `b4e74ab19`）、M236 `c01f87525`（`75a9af007`+r1 `31bc65f00`） | M224 UST1 gridTracks canonical extension（bit0..4 重编号、删死字段、ASV2 全链）；M229 layout 双读 UST1 + legacy AIRS、`rust-layout.mjs` 默认 UST1 并移除 AIRS 生产字段（layout dist 1,015,999 B）；M236 style gridTracks + `env()` safe-area + 5-pool `gridLineNames`（style dist 674,783 B）。 |
+| ABI v2 切默认与渲染扩面 | M231 `c7698937c`（`ff0e8dcb1`）、M232 `db842f140`（`4ea226e3f`+r1 `3d617e687`）、M233 `6a22f66db`（`f63d0f92a`+r1 `7f9f3835b`）、M238 `030b0be1a`（`4314939af`） | M231 render abi-v2 filters/backdrop/text-shadow（render dist 124,727 B）；M232 wx 切 ABI v2 `dist-v2` + hit bridge；M233 Web 切 ABI v2 `dist-v2` + hit/svg/anim adapter、`air-vnode` hit-core adapter（r1 移出 oracle/dispose/路径）；M238 v2 pins 对齐 post-M234 159-export。 |
+| 核心重编 | M227 `ff7e6b7ef`（`7433a9b55`）、M234 `a1dc39384`（`6e2c073d3`）、M239 `df442b51c`（`5b031a641`） | M227（M209/M210 内核）、M234（M213/M224/M231 内核）、M239（M229 layout UST1 consumer 内核）三轮确定性重编；当前 v1 1,655,589 B / v2 2,197,205 B，export 面不变。 |
+| ABI v3 交接脚手架 | M230 `ba644a9b8`（`d0d02d0d5`）、M241 `e415afee4`（`774db4200`） | `audit_arena::handoff` 64 槽 thread-local registry（`SegmentDesc` 32 B，kinds 1..12，error 0..10）；`publish_batch` 多 kind 原子替换（同 owner 同 generation、不重复 kind、任何错误零副作用）。 |
+| 文档同步 | M216 `01fdc0401`（`288bedbd4`+`91365dbf9`）、M246（本任务） | M216 上一轮 as-of `e6e223f7` 同步；M246 本节与跨文档 as-of `e415afee4` 同步。 |
+| Survey 结案（零 diff，报告未入库） | M235（style-kernel default cutover）、M237（ABI v3 handoff execution plan） | M235 前提：gridTracks/env（M236）已合入，content/counters 与 media AST1 仍开；M237 目标方案（`--abi 3`/`dist-v3`/caps `0x1ffe`（`CAP_ARENA_HANDOFF=0x1000`）/7 `air_arena_*` 导出/172 函数 175 exports 目标/S5 切片）为任务简报与台账口径，本仓无 survey 原文可复核【未证实待验】。 |
+| 在途（未合入 `e415afee4`，不预写） | M240（completed pending review，`34386f008`）、M242（active，`3a54a1410`）、M243（completed pending review，`ddcac9ed9`）、M244（active，`5ffa1c4ca`+`5c98c7834`）、M245（completed pending review，`89a89476c`） | 均经 `git log` 复核非 base 祖先；分支提交声明数字未复跑、不合入不计完成。 |
+
+- **诚实红线（不变）**：M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3/L4 均仍未通过/未验；体积/sha 仅 provenance 不换算时延；本任务未跑 cargo/全量 `node --test`/浏览器；「已合入」为 `git log`/祖先关系事实，不冒称运行时全绿或测试全绿。
 
 ### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
 
