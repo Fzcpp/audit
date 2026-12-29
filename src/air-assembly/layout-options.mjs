@@ -246,9 +246,15 @@ function formatTrackNumber(value) {
 
 // Validate a track length unit through the canonical values.mjs `parseLength`
 // unit table (px/%/em/rem/vw/vh/ch) instead of keeping a duplicate list.
+// M43: the seven canonical units resolve through a frozen membership table
+// (a pure speed-up of the same `parseLength` probe); every other string
+// still falls through to the probe, so exotic units keep byte-identical
+// validation (including quirks such as surrounding whitespace failing).
+const CANONICAL_TRACK_UNITS = new Set(['px', '%', 'em', 'rem', 'vw', 'vh', 'ch']);
 function canonicalTrackUnit(unit) {
   if (typeof unit !== 'string') return null;
   const lower = unit.toLowerCase();
+  if (CANONICAL_TRACK_UNITS.has(lower)) return lower;
   const probe = parseLength(`1${lower}`);
   return probe && probe.unit === lower ? lower : null;
 }
