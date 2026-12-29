@@ -58,6 +58,8 @@ test('M30 buildAbbaPairedSchedule: defaults (orig/air, n=15, seeded) build an ex
   assert.deepEqual(schedule.arms, ['orig', 'air']);
   assert.equal(schedule.pairs, PAIRS);
   assert.equal(schedule.seed, ABBA_DEFAULT_SEED);
+  assert.equal(schedule.windowValid, false);
+  assert.equal(buildAbbaPairedSchedule({ pairs: 15, windowValid: true }).windowValid, true);
   assert.deepEqual(schedule.block, ['orig', 'air', 'air', 'orig']);
   assert.equal(schedule.runs.length, PAIRS * 4);
   assert.equal(schedule.order.length, PAIRS * 4);
@@ -142,10 +144,59 @@ test('M30 buildAbbaPairedSchedule: fail-closed bounds (n>=15, cap 1000, arms, se
   for (const badInput of [null, [], 'x', 42]) {
     const s = buildAbbaPairedSchedule(badInput);
     assert.equal(s.valid, false);
+    assert.equal(s.windowValid, false);
     assert.ok(s.reasons.length > 0);
   }
   assert.equal(buildAbbaPairedSchedule({ pairs: 15, windowValid: 'yes' }).valid, false);
   assert.equal(buildAbbaPairedSchedule({ pairs: 15, windowValid: true }).valid, true);
+});
+
+test('M30 buildAbbaPairedSchedule: non-plain objects, accessors, symbol keys and throwing proxies fail closed', () => {
+  class ArmConfig { constructor() { this.pairs = 15; } }
+  const withAccessor = { pairs: 15 };
+  Object.defineProperty(withAccessor, 'seed', { enumerable: true, get() { return 7; } });
+  const withSymbol = { pairs: 15, [Symbol('mystery')]: 1 };
+  const throwingProxy = new Proxy({}, { getPrototypeOf() { throw new Error('prototype trap'); } });
+  const ownKeysProxy = new Proxy({ pairs: 15 }, {
+    getPrototypeOf() { return Object.prototype; },
+    ownKeys() { throw new Error('ownKeys trap'); },
+  });
+
+  const cases = [
+    ['Date', new Date()],
+    ['Map', new Map([['pairs', 15]])],
+    ['Set', new Set([15])],
+    ['RegExp', /x/],
+    ['class instance', new ArmConfig()],
+    ['custom prototype (inherited props)', Object.create({ pairs: 15 })],
+    ['accessor key', withAccessor],
+    ['symbol key', withSymbol],
+    ['throwing getPrototypeOf proxy', throwingProxy],
+    ['throwing ownKeys proxy', ownKeysProxy],
+  ];
+  for (const [label, badInput] of cases) {
+    const s = buildAbbaPairedSchedule(badInput);
+    assert.equal(s.valid, false, `${label} input must fail closed`);
+    assert.deepEqual(s.runs, [], label);
+    assert.deepEqual(s.order, [], label);
+    assert.equal(s.windowValid, false, label);
+    assert.ok(s.reasons.length > 0, label);
+  }
+
+  // Inherited keys are never read as input: a plain object only has its own
+  // enumerable data keys, so defaults apply when none are present.
+  const empty = buildAbbaPairedSchedule({});
+  assert.equal(empty.valid, true);
+  assert.equal(empty.pairs, ABBA_MIN_PAIRS);
+  assert.equal(empty.windowValid, false);
+
+  // A null-prototype plain object is accepted (own data keys only).
+  const nullProto = Object.assign(Object.create(null), { pairs: 15, seed: 7, windowValid: true });
+  const ok = buildAbbaPairedSchedule(nullProto);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.pairs, 15);
+  assert.equal(ok.seed, 7);
+  assert.equal(ok.windowValid, true);
 });
 
 test('M30 runAbbaPairedRunner: executes the ABBA schedule in order and reduces via the M16 reducer', async () => {
@@ -399,18 +450,62 @@ test('M30 runAbbaPairedRunner: executor throw or malformed record mid-run aborts
   }
 });
 
-test('M30 runAbbaPairedRunner: missing/null timings object is an all-unmeasured run (honest null, not malformed)', async () => {
-  const res = await runAbbaPairedRunner(
+test('M30 runAbbaPairedRunner: explicit timings:null is accepted per run, but zero measured phase samples across both arms fails closed', async () => {
+  const allNull = await runAbbaPairedRunner(
     { pairs: 15, windowValid: true },
     { executeRun: async () => ({ timings: null }), sleep: async () => {} },
   );
-  assert.equal(res.valid, true);
-  assert.equal(res.windowValid, true);
-  for (const field of PHASE_TIMING_FIELDS) {
-    assert.equal(res.comparison.phases[field].orig.n, 0);
-    assert.equal(res.comparison.phases[field].orig.p50, null);
-    assert.equal(res.comparison.phases[field].air.n, 0);
-  }
+  // Every scheduled run executed and the record was not treated as malformed
+  // (explicit null is an all-unmeasured run), but an all-unmeasured comparison
+  // must not claim valid/windowValid:true.
+  assert.equal(allNull.valid, false);
+  assert.equal(allNull.windowValid, false);
+  assert.equal(allNull.comparison, null);
+  assert.equal(allNull.executedCount, 60);
+  assert.equal(allNull.plannedCount, 60);
+  assert.ok(allNull.reasons.some((r) => r.includes('zero measured phase samples')), JSON.stringify(allNull.reasons));
+  assert.ok(!allNull.reasons.some((r) => r.includes('must be') || r.includes('unknown key') || r.includes('malformed')));
+
+  // {} timings (own key present, no phase published) is likewise accepted per
+  // run and fails closed only at the zero-measured gate.
+  const emptyTimings = await runAbbaPairedRunner(
+    { pairs: 15, windowValid: true },
+    { executeRun: async () => ({ timings: {} }), sleep: async () => {} },
+  );
+  assert.equal(emptyTimings.valid, false);
+  assert.equal(emptyTimings.windowValid, false);
+  assert.equal(emptyTimings.comparison, null);
+  assert.equal(emptyTimings.executedCount, 60);
+  assert.ok(emptyTimings.reasons.some((r) => r.includes('zero measured phase samples')));
+
+  // layoutRan is a boolean flag, not a phase timing: alone it is still zero
+  // measured phase samples -> fail closed.
+  const layoutRanOnly = await runAbbaPairedRunner(
+    { pairs: 15, windowValid: true },
+    { executeRun: async () => ({ timings: { layoutRan: false } }), sleep: async () => {} },
+  );
+  assert.equal(layoutRanOnly.valid, false);
+  assert.equal(layoutRanOnly.windowValid, false);
+  assert.equal(layoutRanOnly.comparison, null);
+  assert.ok(layoutRanOnly.reasons.some((r) => r.includes('zero measured phase samples')));
+
+  // One measured phase sample anywhere across both arms (even a measured 0)
+  // is enough to run the comparison.
+  const oneSample = await runAbbaPairedRunner(
+    { pairs: 15, windowValid: true },
+    {
+      executeRun: async ({ runIndex }) => (runIndex === 59 ? { timings: { frameMs: 0, layoutRan: false } } : { timings: null }),
+      sleep: async () => {},
+    },
+  );
+  assert.equal(oneSample.valid, true);
+  assert.equal(oneSample.windowValid, true);
+  assert.equal(oneSample.measuredPhaseSamples, 1);
+  // runIndex 59 is position 3 of the ABBA block -> arm A ('orig').
+  assert.equal(oneSample.comparison.phases.frameMs.orig.n, 1);
+  assert.equal(oneSample.comparison.phases.frameMs.orig.p50, 0);
+  assert.equal(oneSample.comparison.phases.frameMs.air.n, 0);
+  assert.equal(oneSample.comparison.phases.layoutMs.orig.n, 0);
 });
 
 test('M30 runAbbaPairedRunner: custom arm labels are carried through plan, executor and reducer', async () => {
@@ -432,4 +527,146 @@ test('M30 runAbbaPairedRunner: custom arm labels are carried through plan, execu
   assert.deepEqual(seen.slice(0, 4), ['dom-baseline', 'air', 'air', 'dom-baseline']);
   assert.equal(seen.length, 60);
   assert.ok(res.comparison.phases.frameMs['dom-baseline'].p50 > res.comparison.phases.frameMs.air.p50);
+});
+test('M30 runAbbaPairedRunner: validated windowValid is snapshotted before async execution (caller mutation cannot flip the claim)', async () => {
+  // windowValid:false mutated to true by the executor on its first call.
+  const inputFalse = { pairs: 15, windowValid: false };
+  const mutatedFalse = await runAbbaPairedRunner(inputFalse, {
+    executeRun: async ({ runIndex }) => {
+      inputFalse.windowValid = true;
+      return { timings: { frameMs: 1 + (runIndex % 4) } };
+    },
+    sleep: async () => {},
+  });
+  assert.equal(mutatedFalse.valid, true);
+  assert.equal(mutatedFalse.cleanWindowClaimed, false);
+  assert.equal(mutatedFalse.windowValid, false);
+  assert.equal(mutatedFalse.comparison.windowValid, false);
+  assert.equal(mutatedFalse.schedule.windowValid, false);
+  assert.ok(mutatedFalse.reasons.some((r) => r.includes('reference-only')));
+
+  // windowValid absent, mutated to true mid-run.
+  const inputAbsent = { pairs: 15 };
+  const mutatedAbsent = await runAbbaPairedRunner(inputAbsent, {
+    executeRun: async ({ runIndex }) => {
+      inputAbsent.windowValid = true;
+      return { timings: { frameMs: 1 + (runIndex % 4) } };
+    },
+    sleep: async () => {},
+  });
+  assert.equal(mutatedAbsent.valid, true);
+  assert.equal(mutatedAbsent.cleanWindowClaimed, false);
+  assert.equal(mutatedAbsent.windowValid, false);
+  assert.equal(mutatedAbsent.comparison.windowValid, false);
+  assert.equal(mutatedAbsent.schedule.windowValid, false);
+
+  // windowValid:true mutated to false mid-run must not revoke the validated claim.
+  const inputTrue = { pairs: 15, windowValid: true };
+  const mutatedTrue = await runAbbaPairedRunner(inputTrue, {
+    executeRun: async ({ runIndex }) => {
+      inputTrue.windowValid = false;
+      return { timings: { frameMs: 1 + (runIndex % 4) } };
+    },
+    sleep: async () => {},
+  });
+  assert.equal(mutatedTrue.valid, true);
+  assert.equal(mutatedTrue.cleanWindowClaimed, true);
+  assert.equal(mutatedTrue.windowValid, true);
+  assert.equal(mutatedTrue.comparison.windowValid, true);
+  assert.equal(mutatedTrue.schedule.windowValid, true);
+
+  // The caller's input object is not frozen by the runner, but its post-run
+  // state is irrelevant: the result always reflects the validated snapshot.
+  assert.equal(inputFalse.windowValid, true);
+  assert.equal(inputTrue.windowValid, false);
+});
+
+test('M30 runAbbaPairedRunner: non-plain records/timings, missing timings, accessors and symbol keys fail closed (never reject)', async () => {
+  const runWith = (executeRun) => runAbbaPairedRunner(
+    { pairs: 15, windowValid: true },
+    { executeRun, sleep: async () => {} },
+  );
+
+  class RecordLike { constructor() { this.timings = { frameMs: 1 }; } }
+  const accessorRecord = { get timings() { throw new Error('getter exploded'); } };
+  const accessorTimings = { timings: { get frameMs() { throw new Error('inner getter'); } } };
+  const symbolRecord = { timings: { frameMs: 1 }, [Symbol('extra')]: true };
+  const symbolTimings = { timings: { frameMs: 1, [Symbol('extra')]: true } };
+  const throwingProxyRecord = new Proxy({}, { getPrototypeOf() { throw new Error('prototype trap'); } });
+  const throwingOwnKeysRecord = new Proxy({ timings: { frameMs: 1 } }, {
+    getPrototypeOf() { return Object.prototype; },
+    ownKeys() { throw new Error('ownKeys trap'); },
+  });
+
+  const cases = [
+    ['Date record', new Date()],
+    ['Map record', new Map([['timings', { frameMs: 1 }]])],
+    ['Set record', new Set()],
+    ['class instance record', new RecordLike()],
+    ['missing timings key', {}],
+    ['timings: undefined', { timings: undefined }],
+    ['Map timings', { timings: new Map([['frameMs', 5]]) }],
+    ['Date timings', { timings: new Date() }],
+    ['accessor record', accessorRecord],
+    ['accessor timings', accessorTimings],
+    ['symbol key on record', symbolRecord],
+    ['symbol key on timings', symbolTimings],
+    ['throwing getPrototypeOf proxy record', throwingProxyRecord],
+    ['throwing ownKeys proxy record', throwingOwnKeysRecord],
+  ];
+
+  for (const [label, badRecord] of cases) {
+    // Awaiting directly asserts the API promise resolves (getters/traps must
+    // not reject out of the runner).
+    const res = await runWith(async () => badRecord);
+    assert.equal(res.valid, false, `${label} must fail closed`);
+    assert.equal(res.windowValid, false, label);
+    assert.equal(res.comparison, null, label);
+    assert.equal(res.executedCount, 0, label);
+    assert.equal(res.abbaRuns.length, 0, label);
+    assert.ok(res.reasons.length > 0, label);
+  }
+
+  // Missing own timings key is reported distinctly from an explicit null.
+  const missing = await runWith(async () => ({}));
+  assert.ok(missing.reasons.some((r) => r.includes('own `timings` property')), JSON.stringify(missing.reasons));
+  const mapTimings = await runWith(async () => ({ timings: new Map([['frameMs', 5]]) }));
+  assert.ok(mapTimings.reasons.some((r) => r.includes('timings must be a plain object')), JSON.stringify(mapTimings.reasons));
+  const getter = await runWith(async () => accessorRecord);
+  assert.ok(getter.reasons.some((r) => r.includes('accessor') && r.includes('timings')), JSON.stringify(getter.reasons));
+
+  // A non-plain record arriving mid-run aborts at that run with no comparison.
+  const midRun = await runWith(async ({ runIndex }) => (runIndex === 3 ? new Date() : { timings: { frameMs: 1 } }));
+  assert.equal(midRun.valid, false);
+  assert.equal(midRun.windowValid, false);
+  assert.equal(midRun.comparison, null);
+  assert.equal(midRun.executedCount, 3);
+  assert.equal(midRun.plannedCount, 60);
+  assert.ok(midRun.reasons.some((r) => r.includes('run 3')));
+
+  // Non-plain modules / input for the runner fail closed before any run.
+  let called = 0;
+  const executeRun = async () => { called += 1; return { timings: { frameMs: 1 } }; };
+  for (const badInput of [new Date(), new Map([['pairs', 15]]), new Set()]) {
+    const res = await runAbbaPairedRunner(badInput, { executeRun, sleep: async () => {} });
+    assert.equal(res.valid, false);
+    assert.equal(res.windowValid, false);
+    assert.equal(res.comparison, null);
+    assert.equal(res.plannedCount, 0);
+  }
+  // deps with accessor / symbol keys / class instance fail closed.
+  const accessorDeps = { sleep: async () => {} };
+  Object.defineProperty(accessorDeps, 'executeRun', {
+    enumerable: true,
+    get() { return executeRun; },
+  });
+  const symbolDeps = { executeRun, [Symbol('extra')]: 1 };
+  class DepsClass { constructor() { this.executeRun = executeRun; this.sleep = async () => {}; } }
+  for (const badDeps of [accessorDeps, symbolDeps, new DepsClass(), new Map()]) {
+    const res = await runAbbaPairedRunner({ pairs: 15 }, badDeps);
+    assert.equal(res.valid, false);
+    assert.equal(res.windowValid, false);
+    assert.equal(res.comparison, null);
+  }
+  assert.equal(called, 0);
 });
