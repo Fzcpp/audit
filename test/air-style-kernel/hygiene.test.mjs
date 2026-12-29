@@ -39,7 +39,7 @@ import {
   SIDE_TABLE_KIND,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-style/style-record-v2-emit.mjs';
-import { TREE_FLAG_SAFE_AREA_INSETS } from './tree-encode.mjs';
+import { TREE_FLAG_MEDIA_CONTEXT, TREE_FLAG_SAFE_AREA_INSETS } from './tree-encode.mjs';
 import { loadWasmBytes, WASM_PATH } from './wasm.mjs';
 import {
   STYLE_KERNEL_SST1_STRING_POOL_COUNT,
@@ -397,6 +397,13 @@ test('M236 grid contract cross-check: gridTracks enums and AST1 safe-area flag m
     'utf8',
   ).replace(/\r\n?/g, '\n');
   assert.ok(treeRs.includes('pub const TREE_FLAG_SAFE_AREA_INSETS: u32 = 1 << 2;'));
+  // AST1 header flag bit3 (M248 media-context + global pseudo-state block)
+  // stays in sync with the Rust decoder and the test encoder.
+  assert.equal(TREE_FLAG_MEDIA_CONTEXT, 1 << 3);
+  eq('TREE_FLAG_MEDIA_CONTEXT', TREE_FLAG_MEDIA_CONTEXT, 'AST1 media-context flag');
+  assert.ok(treeRs.includes('pub const TREE_FLAG_MEDIA_CONTEXT: u32 = 1 << 3;'));
+  assert.ok(treeRs.includes('pub const TREE_FLAG_KNOWN_MASK: u32 ='));
+  assert.ok(treeRs.includes('pub const PSEUDO_STATE_BITS_KNOWN: u32 = 0xff;'));
   // M236 keeps the 15 unconditional air_style_* exports / 18 wasm exports
   // (no new export added for grid/env; results ride existing outputs).
   assert.equal(rustUsizeConst('W_GRID_TRACKS_REF'), 115);

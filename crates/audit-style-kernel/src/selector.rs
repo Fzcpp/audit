@@ -9,16 +9,18 @@
 //! complex) go into a separate bucket keyed by pseudo name and are matched
 //! against the originating element for `KIND_PSEUDO` tree nodes, mirroring
 //! `matchPseudoElementSelector`; they never match as element selectors. Media
-//! evaluation mirrors the supported subset of `resolver.mjs`
-//! `matchesMediaResolved` (bounds objects + dimension/pointer/hover/
-//! reduced-motion media strings).
+//! evaluation mirrors JS `matchesMediaResolved` (bounds objects +
+//! dimension/pointer/hover/any-pointer/any-hover/prefers-reduced-motion/
+//! aspect-ratio media strings with the JS value grammars; M248 reads the
+//! discrete media inputs and the global pseudo-state input bitmask from the
+//! AST1 header media-context block).
 
 use std::collections::HashMap;
 
 use crate::apr1::{ComplexId, Media, PseudoKind, RuleTable, Simple, Spec, StrId};
 use crate::tree::{
-    normalize_pseudo_element, Tree, KIND_TEXT, NODE_FLAG_CHECKED, NODE_FLAG_DISABLED,
-    NODE_FLAG_HAS_TEXT,
+    normalize_pseudo_element, MediaHover, MediaPointer, Tree, KIND_TEXT, NODE_FLAG_CHECKED,
+    NODE_FLAG_DISABLED, NODE_FLAG_HAS_TEXT,
 };
 
 pub const PSEUDO_BIT_HOVER: u32 = 1 << 0;
@@ -57,18 +59,46 @@ pub struct MediaEnv {
 }
 
 impl MediaEnv {
+    /// Build the media evaluation environment from the AST1 tree header.
+    /// Discrete media inputs come from the header bit3 media-context block
+    /// (M248); when the flag is clear — or an individual field is unset —
+    /// every value falls back to the JS `normalizeViewport` defaults:
+    /// `pointer: fine`, `hover: hover`, `any-pointer`/`any-hover` mirroring
+    /// the primary values, `prefers-reduced-motion: no-preference`, and an
+    /// aspect ratio derived from `viewport_width / viewport_height` when the
+    /// height is positive (otherwise `None`, so aspect features fail closed).
+    /// An explicit header aspect ratio (`> 0`) wins over the derived ratio.
     pub fn from_tree(tree: &Tree) -> Self {
         let width = tree.viewport_w;
         let height = tree.viewport_h;
+        let media = &tree.media;
+        let pointer = media.pointer.unwrap_or(MediaPointer::Fine);
+        let hover = media.hover.unwrap_or(MediaHover::Hover);
+        let any_pointer = media.any_pointer.unwrap_or(pointer);
+        let any_hover = media.any_hover.unwrap_or(hover);
+        let aspect_ratio = match media.aspect_ratio {
+            Some(v) if v > 0.0 => Some(v),
+            _ => {
+                if height > 0.0 {
+                    Some(width / height)
+                } else {
+                    None
+                }
+            }
+        };
         Self {
             width,
             height,
-            pointer: "fine",
-            hover: "hover",
-            any_pointer: "fine",
-            any_hover: "hover",
-            prefers_reduced_motion: "no-preference",
-            aspect_ratio: if height > 0.0 { Some(width / height) } else { None },
+            pointer: pointer.as_str(),
+            hover: hover.as_str(),
+            any_pointer: any_pointer.as_str(),
+            any_hover: any_hover.as_str(),
+            prefers_reduced_motion: if media.prefers_reduced_motion {
+                "reduce"
+            } else {
+                "no-preference"
+            },
+            aspect_ratio,
         }
     }
 }
@@ -122,15 +152,100 @@ fn media_group_matches(group: &str, env: &MediaEnv) -> bool {
     true
 }
 
-fn parse_feature_value_number(text: &str) -> Option<f64> {
-    let t = text.trim();
-    let t = t.strip_suffix("px").unwrap_or(t).trim();
-    let v: f64 = t.parse().ok()?;
-    if v.is_finite() {
-        Some(v)
+/// Parse an unsigned decimal matching the JS media-value grammar
+/// `[0-9]*\.?[0-9]+` (no sign, no exponent, at least one digit and at least
+/// one digit after the decimal point when a dot is present). Values outside
+/// the JS grammar fail closed (`None`).
+fn parse_js_unsigned_decimal(text: &str) -> Option<f64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut dot_index: Option<usize> = None;
+    let mut digits = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'.' {
+            if dot_index.is_some() {
+                return None;
+            }
+            dot_index = Some(i);
+        } else if b.is_ascii_digit() {
+            digits += 1;
+        } else {
+            return None;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if let Some(di) = dot_index {
+        if di + 1 >= bytes.len() {
+            return None;
+        }
+    }
+    let mut normalized = text.to_string();
+    if dot_index == Some(0) {
+        normalized.insert(0, '0');
+    }
+    let value: f64 = normalized.parse().ok()?;
+    if value.is_finite() {
+        Some(value)
     } else {
         None
     }
+}
+
+/// Parse a `width` / `height` media feature value with the JS
+/// `MEDIA_DIMENSION_RE` number syntax: `[0-9]*\.?[0-9]+` with an optional
+/// immediately-following `px` suffix (no sign, exponent, or space before
+/// `px`). Invalid values fail closed (`None`).
+fn parse_dimension_value(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(num) = t.strip_suffix("px") {
+        return parse_js_unsigned_decimal(num);
+    }
+    parse_js_unsigned_decimal(t)
+}
+
+/// Parse an aspect-ratio media value with the JS `parseAspectRatioValue`
+/// grammar: a non-negative decimal or an `a/b` ratio (`b > 0`) where both
+/// sides use the JS unsigned-decimal syntax. Invalid values fail closed.
+fn parse_aspect_ratio_value(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some((num_text, den_text)) = t.split_once('/') {
+        if den_text.contains('/') {
+            return None;
+        }
+        let num = parse_js_unsigned_decimal(num_text.trim())?;
+        let den = parse_js_unsigned_decimal(den_text.trim())?;
+        if den <= 0.0 {
+            return None;
+        }
+        let ratio = num / den;
+        if ratio.is_finite() {
+            Some(ratio)
+        } else {
+            None
+        }
+    } else {
+        parse_js_unsigned_decimal(t)
+    }
+}
+
+/// JS `aspectRatioEquals`: relative 1e-9 tolerance with a 1.0 floor.
+fn aspect_ratio_equals(actual: f64, target: f64) -> bool {
+    (actual - target).abs() <= 1e-9 * 1.0f64.max(target.abs())
+}
+
+fn is_pointer_keyword(value: &str) -> bool {
+    matches!(value, "coarse" | "fine" | "none")
+}
+
+fn is_hover_keyword(value: &str) -> bool {
+    matches!(value, "hover" | "none")
 }
 
 fn media_feature_matches(p: &str, env: &MediaEnv) -> bool {
@@ -138,56 +253,74 @@ fn media_feature_matches(p: &str, env: &MediaEnv) -> bool {
         Some(i) => i.trim(),
         None => return false,
     };
-    if inner == "prefers-reduced-motion" {
-        return env.prefers_reduced_motion == "reduce";
+    // Bare features: mirrors JS `MEDIA_BARE_RE` (`prefers-reduced-motion`,
+    // `pointer`, `hover`, `any-pointer`, `any-hover`; bare `aspect-ratio`
+    // is not a JS bare feature and fails closed).
+    match inner {
+        "prefers-reduced-motion" => return env.prefers_reduced_motion == "reduce",
+        "pointer" => return env.pointer != "none",
+        "any-pointer" => return env.any_pointer != "none",
+        "hover" => return env.hover != "none",
+        "any-hover" => return env.any_hover != "none",
+        _ => {}
     }
-    if inner == "pointer" {
-        return env.pointer != "none";
-    }
-    if inner == "any-pointer" {
-        return env.any_pointer != "none";
-    }
-    if inner == "hover" {
-        return env.hover != "none";
-    }
-    if inner == "any-hover" {
-        return env.any_hover != "none";
-    }
-    if let Some((name, value)) = inner.split_once(':') {
-        let name = name.trim();
-        let value = value.trim();
-        match name {
-            "min-width" | "max-width" | "min-height" | "max-height" | "width" | "height" => {
-                let v = match parse_feature_value_number(value) {
-                    Some(v) => v,
-                    None => return false,
-                };
-                return match name {
-                    "min-width" => env.width >= v,
-                    "max-width" => env.width <= v,
-                    "min-height" => env.height >= v,
-                    "max-height" => env.height <= v,
-                    "width" => env.width == v,
-                    "height" => env.height == v,
-                    _ => false,
-                };
+    let (name, value) = match inner.split_once(':') {
+        Some((n, v)) => (n.trim(), v.trim()),
+        None => return false,
+    };
+    match name {
+        "min-width" | "max-width" | "min-height" | "max-height" | "width" | "height" => {
+            let v = match parse_dimension_value(value) {
+                Some(v) => v,
+                None => return false,
+            };
+            match name {
+                "min-width" => env.width >= v,
+                "max-width" => env.width <= v,
+                "min-height" => env.height >= v,
+                "max-height" => env.height <= v,
+                "width" => env.width == v,
+                "height" => env.height == v,
+                _ => false,
             }
-            "prefers-reduced-motion" => {
-                let want = if value == "reduce" { "reduce" } else { "no-preference" };
-                return env.prefers_reduced_motion == want;
-            }
-            "pointer" | "any-pointer" => {
-                let actual = if name == "pointer" { env.pointer } else { env.any_pointer };
-                return actual == value;
-            }
-            "hover" | "any-hover" => {
-                let actual = if name == "hover" { env.hover } else { env.any_hover };
-                return actual == value;
-            }
-            _ => return false,
         }
+        "prefers-reduced-motion" => match value {
+            "reduce" => env.prefers_reduced_motion == "reduce",
+            "no-preference" => env.prefers_reduced_motion == "no-preference",
+            // JS `MEDIA_PREFERRED_RE` only accepts reduce|no-preference.
+            _ => false,
+        },
+        "pointer" | "any-pointer" => {
+            if !is_pointer_keyword(value) {
+                return false;
+            }
+            let actual = if name == "pointer" { env.pointer } else { env.any_pointer };
+            actual == value
+        }
+        "hover" | "any-hover" => {
+            if !is_hover_keyword(value) {
+                return false;
+            }
+            let actual = if name == "hover" { env.hover } else { env.any_hover };
+            actual == value
+        }
+        "aspect-ratio" | "min-aspect-ratio" | "max-aspect-ratio" => {
+            let target = match parse_aspect_ratio_value(value) {
+                Some(v) => v,
+                None => return false,
+            };
+            let actual = match env.aspect_ratio {
+                Some(v) => v,
+                None => return false,
+            };
+            match name {
+                "aspect-ratio" => aspect_ratio_equals(actual, target),
+                "min-aspect-ratio" => actual >= target,
+                _ => actual <= target,
+            }
+        }
+        _ => false,
     }
-    false
 }
 
 pub fn media_matches(table: &RuleTable, media: &Media, env: &MediaEnv) -> bool {
@@ -653,7 +786,13 @@ fn filtered_siblings(table: &RuleTable, tree: &Tree, node_index: u32, of: Option
 }
 
 fn bits_of(tree: &Tree, node_index: u32) -> u32 {
-    tree.nodes[node_index as usize].pseudo_bits
+    // M248: supplied pseudo-state inputs are the node's own
+    // `pseudo_state_bits` OR the header global pseudo-state bitmask, matching
+    // JS `resolveTree(root, { pseudoStates: globalSet | perNode })` union
+    // semantics. Every selector-matching path (direct compounds, combinators,
+    // `:has`, `:not`/`:is`/`:where`, `:nth-* of`) reads state bits through
+    // this helper.
+    tree.nodes[node_index as usize].pseudo_bits | tree.global_pseudo_state_bits
 }
 
 fn is_disableable_tag(tag: &str) -> bool {
@@ -1176,7 +1315,12 @@ pub type SelectorStrId = StrId;
 mod tests {
     use super::*;
     use crate::apr1::{decode_apr1, Spec};
-    use crate::tree::{encode_tree_for_test, KIND_DOCUMENT, KIND_ELEMENT};
+    use crate::tree::{
+        decode_tree, encode_tree_for_test, encode_tree_with_context_for_test, TestMediaContext,
+        KIND_DOCUMENT, KIND_ELEMENT, MEDIA_HOVER_HOVER, MEDIA_HOVER_NONE, MEDIA_HOVER_UNSET,
+        MEDIA_POINTER_COARSE, MEDIA_POINTER_FINE, MEDIA_POINTER_NONE, MEDIA_POINTER_UNSET,
+        MEDIA_REDUCED_MOTION_NO_PREFERENCE, MEDIA_REDUCED_MOTION_REDUCE, TREE_FLAG_UA_DEFAULTS,
+    };
 
     // Minimal hand-built APR1 encoder for tests (same wire format as apr1.rs).
     fn enc_str(w: &mut Vec<u8>, s: &str) {
@@ -1239,6 +1383,9 @@ mod tests {
         }
     }
     fn rule_bytes(complexes: &[Vec<u8>], spec: [u32; 3], order: f64) -> Vec<u8> {
+        rule_bytes_media(complexes, spec, order, None)
+    }
+    fn rule_bytes_media(complexes: &[Vec<u8>], spec: [u32; 3], order: f64, media: Option<&str>) -> Vec<u8> {
         let mut w = Vec::new();
         w.push(1); // LIST
         enc_spec(&mut w, spec);
@@ -1248,7 +1395,13 @@ mod tests {
             w.extend_from_slice(c);
         }
         w.extend_from_slice(&0u32.to_le_bytes()); // no declarations
-        w.push(0); // media null
+        match media {
+            Some(text) => {
+                w.push(1); // media string
+                enc_str(&mut w, text);
+            }
+            None => w.push(0), // media null
+        }
         enc_spec(&mut w, spec);
         w.extend_from_slice(&order.to_le_bytes());
         w.push(0);
@@ -1649,5 +1802,457 @@ mod tests {
         // Element-only rule 3 never matches a pseudo-element selector.
         assert!(!match_pseudo_rule_selector(&table, &tree, 3, 1, "::before").matched);
         assert!(!match_pseudo_rule_selector(&table, &tree, 0, 1, "::").matched);
+    }
+
+    fn media_env_for(
+        width: f64,
+        height: f64,
+        media: Option<TestMediaContext>,
+    ) -> MediaEnv {
+        let nodes = [(-1, KIND_ELEMENT, 0, 0, "DIV", "", "", vec![], vec![])];
+        let bytes = encode_tree_with_context_for_test(
+            width,
+            height,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            None,
+            media,
+            &nodes,
+            &[],
+        );
+        let tree = decode_tree(&bytes).unwrap();
+        MediaEnv::from_tree(&tree)
+    }
+
+    #[test]
+    fn media_env_from_tree_reads_media_context_and_applies_js_defaults() {
+        // Flag clear: JS normalizeViewport defaults.
+        let default_env = media_env_for(1000.0, 800.0, None);
+        assert_eq!(default_env.width, 1000.0);
+        assert_eq!(default_env.height, 800.0);
+        assert_eq!(default_env.pointer, "fine");
+        assert_eq!(default_env.hover, "hover");
+        assert_eq!(default_env.any_pointer, "fine");
+        assert_eq!(default_env.any_hover, "hover");
+        assert_eq!(default_env.prefers_reduced_motion, "no-preference");
+        assert_eq!(default_env.aspect_ratio, Some(1.25));
+
+        // Explicit media context drives every field; unset any-* mirrors the
+        // primary pointer/hover values.
+        let explicit = TestMediaContext {
+            pointer: MEDIA_POINTER_COARSE,
+            hover: MEDIA_HOVER_NONE,
+            any_pointer: MEDIA_POINTER_UNSET,
+            any_hover: MEDIA_HOVER_UNSET,
+            prefers_reduced_motion: MEDIA_REDUCED_MOTION_REDUCE,
+            global_pseudo_state_bits: 0,
+            aspect_ratio: 16.0 / 9.0,
+        };
+        let env = media_env_for(1000.0, 800.0, Some(explicit));
+        assert_eq!(env.pointer, "coarse");
+        assert_eq!(env.hover, "none");
+        assert_eq!(env.any_pointer, "coarse", "unset any-pointer mirrors pointer");
+        assert_eq!(env.any_hover, "none", "unset any-hover mirrors hover");
+        assert_eq!(env.prefers_reduced_motion, "reduce");
+        assert_eq!(env.aspect_ratio, Some(16.0 / 9.0));
+
+        // Explicit any-pointer / any-hover win over mirroring.
+        let any_override = TestMediaContext {
+            pointer: MEDIA_POINTER_COARSE,
+            hover: MEDIA_HOVER_NONE,
+            any_pointer: MEDIA_POINTER_FINE,
+            any_hover: MEDIA_HOVER_HOVER,
+            ..TestMediaContext::default()
+        };
+        let env2 = media_env_for(1000.0, 800.0, Some(any_override));
+        assert_eq!(env2.any_pointer, "fine");
+        assert_eq!(env2.any_hover, "hover");
+        assert_eq!(env2.prefers_reduced_motion, "no-preference");
+
+        // Explicit ratio 0 = absent: derive from viewport; zero height fails
+        // closed (None) unless an explicit ratio is supplied.
+        let zero_ratio = TestMediaContext {
+            aspect_ratio: 0.0,
+            ..TestMediaContext::default()
+        };
+        assert_eq!(media_env_for(1000.0, 800.0, Some(zero_ratio)).aspect_ratio, Some(1.25));
+        assert_eq!(media_env_for(1000.0, 0.0, None).aspect_ratio, None);
+        let explicit_ratio = TestMediaContext {
+            aspect_ratio: 2.5,
+            ..TestMediaContext::default()
+        };
+        assert_eq!(media_env_for(1000.0, 0.0, Some(explicit_ratio)).aspect_ratio, Some(2.5));
+
+        // pointer none: any-pointer mirrors none.
+        let none_pointer = TestMediaContext {
+            pointer: MEDIA_POINTER_NONE,
+            hover: MEDIA_HOVER_NONE,
+            prefers_reduced_motion: MEDIA_REDUCED_MOTION_NO_PREFERENCE,
+            ..TestMediaContext::default()
+        };
+        let env_none = media_env_for(1000.0, 800.0, Some(none_pointer));
+        assert_eq!(env_none.pointer, "none");
+        assert_eq!(env_none.any_pointer, "none");
+        assert_eq!(env_none.hover, "none");
+        assert_eq!(env_none.any_hover, "none");
+    }
+
+    fn media_string_matches(
+        media: &str,
+        width: f64,
+        height: f64,
+        context: Option<TestMediaContext>,
+    ) -> bool {
+        let bytes = encode_tree_with_context_for_test(
+            width,
+            height,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            None,
+            context,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "m", vec![], vec![]),
+            ],
+            &[],
+        );
+        let tree = decode_tree(&bytes).unwrap();
+        let env = MediaEnv::from_tree(&tree);
+        let table = table_from_rules(&[rule_bytes_media(
+            &[class_complex("m")],
+            [0, 1, 0],
+            0.0,
+            Some(media),
+        )]);
+        let index = SelectorIndex::build(&table);
+        !index.matching_rules(&table, &tree, 1, &env).is_empty()
+    }
+
+    #[test]
+    fn media_string_matching_mirrors_js_matches_media() {
+        // Default 1000x800 viewport (derived ratio 5/4), flag bit3 clear.
+        let default_cases: &[(&str, bool)] = &[
+            ("(min-width: 1000px)", true),
+            ("(min-width: 1000)", true),
+            ("(min-width: 1000 px)", false),
+            ("(min-width: 1e3px)", false),
+            ("(min-width: -1px)", false),
+            ("(min-width: .5px)", true),
+            ("(min-width: 1000.0px)", true),
+            ("(width: 1000px)", true),
+            ("(height: 800px)", true),
+            ("(max-width: 1200px)", true),
+            ("(min-width: 1200px)", false),
+            ("(aspect-ratio: 5/4)", true),
+            ("(aspect-ratio: 5 / 4)", true),
+            ("(aspect-ratio: 1.25)", true),
+            ("(aspect-ratio: 1.2500000001)", true),
+            ("(aspect-ratio: 1.2501)", false),
+            ("(min-aspect-ratio: 5/4)", true),
+            ("(max-aspect-ratio: 5/4)", true),
+            ("(min-aspect-ratio: 6/4)", false),
+            ("(max-aspect-ratio: 1)", false),
+            ("(aspect-ratio: 0/1)", false),
+            ("(aspect-ratio: 5/0)", false),
+            ("(aspect-ratio: 5/-4)", false),
+            ("(aspect-ratio: 1e1)", false),
+            ("(aspect-ratio)", false),
+            ("(min-aspect-ratio: 16/0)", false),
+            ("(pointer: fine)", true),
+            ("(pointer: coarse)", false),
+            ("(pointer)", true),
+            ("(any-pointer: fine)", true),
+            ("(any-pointer)", true),
+            ("(hover: hover)", true),
+            ("(hover: none)", false),
+            ("(hover)", true),
+            ("(any-hover: hover)", true),
+            ("(prefers-reduced-motion: no-preference)", true),
+            ("(prefers-reduced-motion: reduce)", false),
+            ("(prefers-reduced-motion: bogus)", false),
+            ("(prefers-reduced-motion)", false),
+            ("(prefer-reduced-motion: reduce)", false),
+            ("(min-width: 1000px) and (aspect-ratio: 5/4)", true),
+            ("(min-width: 1000px) and (aspect-ratio: 16/9)", false),
+            ("(aspect-ratio: 16/9), (max-width: 1200px)", true),
+            ("(orientation: landscape)", false),
+            ("(aspect-ratio: 5/4) extra", false),
+        ];
+        for (media, expect) in default_cases {
+            assert_eq!(
+                media_string_matches(media, 1000.0, 800.0, None),
+                *expect,
+                "default media {media}"
+            );
+        }
+
+        // Explicit header media context: coarse pointer, no hover, fine
+        // any-pointer, hover any-hover, reduced motion, explicit 16/9 ratio.
+        let context = TestMediaContext {
+            pointer: MEDIA_POINTER_COARSE,
+            hover: MEDIA_HOVER_NONE,
+            any_pointer: MEDIA_POINTER_FINE,
+            any_hover: MEDIA_HOVER_HOVER,
+            prefers_reduced_motion: MEDIA_REDUCED_MOTION_REDUCE,
+            global_pseudo_state_bits: 0,
+            aspect_ratio: 16.0 / 9.0,
+        };
+        let ctx_cases: &[(&str, bool)] = &[
+            ("(pointer: coarse)", true),
+            ("(pointer: fine)", false),
+            ("(pointer)", true),
+            ("(any-pointer: fine)", true),
+            ("(any-pointer: coarse)", false),
+            ("(hover)", false),
+            ("(hover: none)", true),
+            ("(hover: hover)", false),
+            ("(any-hover: hover)", true),
+            ("(any-hover: none)", false),
+            ("(prefers-reduced-motion)", true),
+            ("(prefers-reduced-motion: reduce)", true),
+            ("(prefers-reduced-motion: no-preference)", false),
+            ("(prefers-reduced-motion: bogus)", false),
+            ("(prefer-reduced-motion: reduce)", false),
+            ("(aspect-ratio: 16/9)", true),
+            ("(aspect-ratio: 16 / 9)", true),
+            ("(aspect-ratio: 1.7777777777777777)", true),
+            ("(min-aspect-ratio: 16/9)", true),
+            ("(max-aspect-ratio: 16/9)", true),
+            ("(min-aspect-ratio: 17/9)", false),
+            ("(aspect-ratio: 1.777777777)", true),
+            ("(aspect-ratio: 1.777777)", false),
+            ("(aspect-ratio: 5/4)", false),
+        ];
+        for (media, expect) in ctx_cases {
+            assert_eq!(
+                media_string_matches(media, 1000.0, 800.0, Some(context)),
+                *expect,
+                "media-context media {media}"
+            );
+        }
+
+        // pointer: none (any-* mirror none): bare features fail closed.
+        let none_ctx = TestMediaContext {
+            pointer: MEDIA_POINTER_NONE,
+            hover: MEDIA_HOVER_NONE,
+            ..TestMediaContext::default()
+        };
+        assert!(media_string_matches("(pointer: none)", 1000.0, 800.0, Some(none_ctx)));
+        assert!(!media_string_matches("(pointer)", 1000.0, 800.0, Some(none_ctx)));
+        assert!(!media_string_matches("(any-pointer)", 1000.0, 800.0, Some(none_ctx)));
+        assert!(media_string_matches("(any-pointer: none)", 1000.0, 800.0, Some(none_ctx)));
+        assert!(media_string_matches("(hover: none)", 1000.0, 800.0, Some(none_ctx)));
+
+        // Zero-height viewport: aspect features fail closed (null ratio).
+        for (media, expect) in [
+            ("(aspect-ratio: 5/4)", false),
+            ("(min-aspect-ratio: 0/1)", false),
+            ("(max-aspect-ratio: 5/4)", false),
+        ] {
+            assert_eq!(
+                media_string_matches(media, 1000.0, 0.0, None),
+                expect,
+                "zero-height media {media}"
+            );
+        }
+
+        // Explicit aspect ratio override wins over the derived viewport
+        // ratio; explicit zero = absent (derives from width/height).
+        let ratio_ctx = TestMediaContext {
+            aspect_ratio: 5.0 / 4.0,
+            ..TestMediaContext::default()
+        };
+        assert!(media_string_matches("(aspect-ratio: 5/4)", 1000.0, 800.0, Some(ratio_ctx)));
+        assert!(!media_string_matches("(aspect-ratio: 16/9)", 1000.0, 800.0, Some(ratio_ctx)));
+        let zero_ratio_ctx = TestMediaContext {
+            aspect_ratio: 0.0,
+            ..TestMediaContext::default()
+        };
+        assert!(media_string_matches("(aspect-ratio: 5/4)", 1000.0, 800.0, Some(zero_ratio_ctx)));
+    }
+
+    #[test]
+    fn global_pseudo_state_bits_union_with_node_bits_and_unknown_pseudos_fail_closed() {
+        let global_hover = TestMediaContext {
+            global_pseudo_state_bits: PSEUDO_BIT_HOVER,
+            ..TestMediaContext::default()
+        };
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "ghost", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, PSEUDO_BIT_ACTIVE, "DIV", "", "active", vec![], vec![]),
+        ];
+        let with_global = decode_tree(&encode_tree_with_context_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            None,
+            Some(global_hover),
+            &nodes,
+            &[],
+        ))
+        .unwrap();
+        let without_global = decode_tree(&encode_tree_for_test(1000.0, 800.0, 16.0, &nodes)).unwrap();
+        let env_g = MediaEnv::from_tree(&with_global);
+        let env_plain = MediaEnv::from_tree(&without_global);
+
+        // Global hover drives `.ghost:hover` for a node with no own bits.
+        let ghost_hover = single_compound_complex(
+            &[
+                class_simple("ghost", [0, 1, 0]),
+                pseudo_simple("hover", 0, [0, 1, 0]),
+            ],
+            [0, 2, 0],
+        );
+        let table = table_from_rules(&[rule_bytes(&[ghost_hover], [0, 2, 0], 0.0)]);
+        let index = SelectorIndex::build(&table);
+        assert_eq!(index.matching_rules(&table, &with_global, 1, &env_g).len(), 1);
+        assert_eq!(index.matching_rules(&table, &without_global, 1, &env_plain).len(), 0);
+
+        // Union: node active bit (per-node) + global hover bit both apply.
+        let active_hover = single_compound_complex(
+            &[
+                class_simple("active", [0, 1, 0]),
+                pseudo_simple("hover", 0, [0, 1, 0]),
+                pseudo_simple("active", 0, [0, 1, 0]),
+            ],
+            [0, 3, 0],
+        );
+        let table_union = table_from_rules(&[rule_bytes(&[active_hover], [0, 3, 0], 0.0)]);
+        let index_union = SelectorIndex::build(&table_union);
+        assert_eq!(index_union.matching_rules(&table_union, &with_global, 2, &env_g).len(), 1);
+        assert_eq!(
+            index_union.matching_rules(&table_union, &without_global, 2, &env_plain).len(),
+            0,
+            "node active bit alone must not satisfy :hover"
+        );
+
+        // :not(:hover) reads the same supplied state bits.
+        let mut not_hover = Vec::new();
+        not_hover.push(9);
+        enc_spec(&mut not_hover, [0, 1, 0]);
+        enc_str(&mut not_hover, "not");
+        not_hover.push(1);
+        not_hover.extend_from_slice(&1u32.to_le_bytes());
+        complex_from_compounds(
+            &mut not_hover,
+            &[{
+                let mut c = Vec::new();
+                compound_from_simples(
+                    &mut c,
+                    &[pseudo_simple("hover", 0, [0, 1, 0])],
+                    [0, 1, 0],
+                );
+                c
+            }],
+            &[],
+            [0, 1, 0],
+        );
+        let ghost_not_hover = single_compound_complex(
+            &[class_simple("ghost", [0, 1, 0]), not_hover],
+            [0, 2, 0],
+        );
+        let table_not = table_from_rules(&[rule_bytes(&[ghost_not_hover], [0, 2, 0], 0.0)]);
+        let index_not = SelectorIndex::build(&table_not);
+        assert_eq!(index_not.matching_rules(&table_not, &with_global, 1, &env_g).len(), 0);
+        assert_eq!(index_not.matching_rules(&table_not, &without_global, 1, &env_plain).len(), 1);
+
+        // disabled/checked/enabled supplied globally follow JS semantics.
+        let global_states = TestMediaContext {
+            global_pseudo_state_bits: PSEUDO_BIT_DISABLED | PSEUDO_BIT_CHECKED,
+            ..TestMediaContext::default()
+        };
+        let state_nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "BUTTON", "", "btn", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "box", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "INPUT", "", "chk", vec![], vec![]),
+        ];
+        let state_tree = decode_tree(&encode_tree_with_context_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            None,
+            Some(global_states),
+            &state_nodes,
+            &[],
+        ))
+        .unwrap();
+        let state_env = MediaEnv::from_tree(&state_tree);
+        let has_match = |compound: Vec<u8>, node: u32| {
+            let table = table_from_rules(&[rule_bytes(&[compound], [0, 1, 0], 0.0)]);
+            let index = SelectorIndex::build(&table);
+            !index.matching_rules(&table, &state_tree, node, &state_env).is_empty()
+        };
+        assert!(has_match(
+            single_compound_complex(
+                &[
+                    class_simple("btn", [0, 1, 0]),
+                    pseudo_simple("disabled", 0, [0, 1, 0]),
+                ],
+                [0, 2, 0],
+            ),
+            1
+        ));
+        assert!(!has_match(
+            single_compound_complex(
+                &[
+                    class_simple("btn", [0, 1, 0]),
+                    pseudo_simple("enabled", 0, [0, 1, 0]),
+                ],
+                [0, 2, 0],
+            ),
+            1
+        ));
+        // Non-disableable elements stay :disabled/:enabled false.
+        assert!(!has_match(
+            single_compound_complex(
+                &[
+                    class_simple("box", [0, 1, 0]),
+                    pseudo_simple("disabled", 0, [0, 1, 0]),
+                ],
+                [0, 2, 0],
+            ),
+            2
+        ));
+        assert!(!has_match(
+            single_compound_complex(
+                &[
+                    class_simple("box", [0, 1, 0]),
+                    pseudo_simple("enabled", 0, [0, 1, 0]),
+                ],
+                [0, 2, 0],
+            ),
+            2
+        ));
+        assert!(has_match(
+            single_compound_complex(
+                &[
+                    class_simple("chk", [0, 1, 0]),
+                    pseudo_simple("checked", 0, [0, 1, 0]),
+                ],
+                [0, 2, 0],
+            ),
+            3
+        ));
+
+        // Unknown state pseudo names (including :visited) fail closed at APR1
+        // decode: mainline JS parseSelectorList(':visited') also throws.
+        let mut visited_simple = Vec::new();
+        simple_pseudo(&mut visited_simple, "visited", 0, [0, 1, 0]);
+        let mut visited_comp = Vec::new();
+        compound_from_simples(&mut visited_comp, &[visited_simple], [0, 1, 0]);
+        let mut visited_cx = Vec::new();
+        complex_from_compounds(&mut visited_cx, &[visited_comp], &[], [0, 1, 0]);
+        let rule = rule_bytes(&[visited_cx], [0, 1, 0], 0.0);
+        let mut apr1 = Vec::new();
+        apr1.extend_from_slice(&crate::apr1::APR1_MAGIC);
+        apr1.extend_from_slice(&1u32.to_le_bytes());
+        apr1.extend_from_slice(&0u32.to_le_bytes());
+        apr1.extend_from_slice(&1u32.to_le_bytes());
+        apr1.extend_from_slice(&rule);
+        assert_eq!(decode_apr1(&apr1).unwrap_err().code(), crate::apr1::ERR_BAD_VALUE);
     }
 }

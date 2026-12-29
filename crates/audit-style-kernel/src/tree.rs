@@ -13,9 +13,27 @@
 //!       byte-identical to the pre-rev1 emitter; bit2 = four f64 safe-area
 //!       insets (top, right, bottom, left) follow the flags word before the
 //!       nodes; bit2 clear keeps the pre-M236 byte layout and defaults the
-//!       insets to 0)
+//!       insets to 0; bit3 = media-context + global pseudo-state block, see
+//!       below; unknown flag bits fail closed with TREE_ERR_BAD_FLAG)
 //!   [bit2 only] f64 safe_area_top, safe_area_right, safe_area_bottom,
 //!       safe_area_left (finite; negative values clamp to 0)
+//!   [bit3 only] 32-byte media-context block (6 LE u32 words + 1 LE f64):
+//!       u32 pointer                0 unset, 1 fine, 2 coarse, 3 none
+//!       u32 hover                  0 unset, 1 hover, 2 none
+//!       u32 any_pointer            0 unset (mirrors pointer), 1 fine,
+//!                                  2 coarse, 3 none
+//!       u32 any_hover              0 unset (mirrors hover), 1 hover, 2 none
+//!       u32 prefers_reduced_motion 0 no-preference, 1 reduce
+//!       u32 global_pseudo_state_bits  OR-ed into every node's
+//!                                  pseudo_state_bits while matching; known
+//!                                  mask 0xff (hover, active, focus,
+//!                                  focus-visible, focus-within, disabled,
+//!                                  checked, enabled), unknown bits fail closed
+//!       f64 aspect_ratio           0 = derive from viewport width/height;
+//!                                  finite > 0 = explicit ratio override;
+//!                                  negative/non-finite fail closed
+//!       Blocks follow the flags word in ascending flag-bit order (safe-area
+//!       block bit2 first, then the media-context block bit3).
 //!   node_count x node:
 //!     i32 parent (-1 for root)
 //!     u8  kind (0 element, 1 text, 2 document, 3 comment, 4 pseudo element)
@@ -47,6 +65,92 @@ pub const TREE_FLAG_SCHEMA_REV1: u32 = 1 << 1;
 /// `env(safe-area-inset-*)` resolution in the cascade (M236). Clear keeps the
 /// pre-M236 AST1 byte layout and every inset defaults to 0 (desktop default).
 pub const TREE_FLAG_SAFE_AREA_INSETS: u32 = 1 << 2;
+/// Header `flags` bit3: a 32-byte media-context block (6 LE u32 words + 1 LE
+/// f64, see the module docs) follows the flags word (after the bit2 safe-area
+/// block when both are set) before the node list. It carries the pointer /
+/// hover / any-pointer / any-hover / prefers-reduced-motion / aspect-ratio
+/// media state and the global pseudo-state input bitmask (M248). Clear keeps
+/// the pre-M248 byte layout and every media input falls back to the JS
+/// `normalizeViewport` defaults.
+pub const TREE_FLAG_MEDIA_CONTEXT: u32 = 1 << 3;
+/// All header flag bits known to this decoder; any other bit fails closed
+/// with `TREE_ERR_BAD_FLAG`.
+pub const TREE_FLAG_KNOWN_MASK: u32 =
+    TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SAFE_AREA_INSETS | TREE_FLAG_MEDIA_CONTEXT;
+
+/// Wire codes of the `pointer` / `any-pointer` media-context word.
+pub const MEDIA_POINTER_UNSET: u32 = 0;
+pub const MEDIA_POINTER_FINE: u32 = 1;
+pub const MEDIA_POINTER_COARSE: u32 = 2;
+pub const MEDIA_POINTER_NONE: u32 = 3;
+/// Wire codes of the `hover` / `any-hover` media-context word.
+pub const MEDIA_HOVER_UNSET: u32 = 0;
+pub const MEDIA_HOVER_HOVER: u32 = 1;
+pub const MEDIA_HOVER_NONE: u32 = 2;
+/// Wire codes of the `prefers-reduced-motion` media-context word.
+pub const MEDIA_REDUCED_MOTION_NO_PREFERENCE: u32 = 0;
+pub const MEDIA_REDUCED_MOTION_REDUCE: u32 = 1;
+/// Known bits of the `global_pseudo_state_bits` media-context word (bit0
+/// hover, bit1 active, bit2 focus, bit3 focus-visible, bit4 focus-within,
+/// bit5 disabled, bit6 checked, bit7 enabled).
+pub const PSEUDO_STATE_BITS_KNOWN: u32 = 0xff;
+/// Byte size of the header bit3 media-context block (`6 * u32 + f64`).
+pub const TREE_MEDIA_CONTEXT_BYTES: usize = 32;
+
+/// `pointer` / `any-pointer` media feature value carried in the AST1 header
+/// media-context block (M248).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPointer {
+    Fine,
+    Coarse,
+    NoPointer,
+}
+
+impl MediaPointer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaPointer::Fine => "fine",
+            MediaPointer::Coarse => "coarse",
+            MediaPointer::NoPointer => "none",
+        }
+    }
+}
+
+/// `hover` / `any-hover` media feature value carried in the AST1 header
+/// media-context block (M248).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaHover {
+    Hover,
+    NoHover,
+}
+
+impl MediaHover {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MediaHover::Hover => "hover",
+            MediaHover::NoHover => "none",
+        }
+    }
+}
+
+/// Decoded AST1 header media-context block (`TREE_FLAG_MEDIA_CONTEXT`, bit3,
+/// M248). Mirrors the discrete media inputs of the JS `normalizeViewport`
+/// state; `None` / `false` / `None` aspect ratio mean "not supplied" and fall
+/// back to the JS defaults in `MediaEnv::from_tree` (`pointer: fine`,
+/// `hover: hover`, `any-*` mirror the primary values, `no-preference`, aspect
+/// ratio derived from the viewport when height > 0).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TreeMedia {
+    pub pointer: Option<MediaPointer>,
+    pub hover: Option<MediaHover>,
+    pub any_pointer: Option<MediaPointer>,
+    pub any_hover: Option<MediaHover>,
+    /// `true` = `reduce`, `false` = `no-preference` (JS default).
+    pub prefers_reduced_motion: bool,
+    /// Explicit `> 0` aspect ratio override (JS `aspectRatio` viewport field);
+    /// `None` derives `viewport_width / viewport_height` when height > 0.
+    pub aspect_ratio: Option<f64>,
+}
 
 pub const KIND_ELEMENT: u8 = 0;
 pub const KIND_TEXT: u8 = 1;
@@ -125,6 +229,12 @@ pub struct Tree {
     /// (M236). Zero when the header flag bit is clear; non-negative finite
     /// pixels otherwise. Feeds `env(safe-area-inset-*)`.
     pub safe_area: [f64; 4],
+    /// Media-context inputs from the header bit3 block (M248); JS-equal
+    /// defaults when the flag bit is clear.
+    pub media: TreeMedia,
+    /// Global pseudo-state bitmask OR-ed into every node's `pseudo_bits`
+    /// during selector matching (M248; header bit3 block, `0` when absent).
+    pub global_pseudo_state_bits: u32,
     pub nodes: Vec<TreeNode>,
 }
 
@@ -217,6 +327,9 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
     if !viewport_w.is_finite() || !viewport_h.is_finite() || !default_font_size.is_finite() {
         return Err(TREE_ERR_LIMIT);
     }
+    if (flags & !TREE_FLAG_KNOWN_MASK) != 0 {
+        return Err(TREE_ERR_BAD_FLAG);
+    }
     let safe_area = if (flags & TREE_FLAG_SAFE_AREA_INSETS) != 0 {
         let top = r.f64()?;
         let right = r.f64()?;
@@ -235,6 +348,66 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         ]
     } else {
         [0.0; 4]
+    };
+    let (media, global_pseudo_state_bits) = if (flags & TREE_FLAG_MEDIA_CONTEXT) != 0 {
+        let pointer_code = r.u32()?;
+        let hover_code = r.u32()?;
+        let any_pointer_code = r.u32()?;
+        let any_hover_code = r.u32()?;
+        let reduced_code = r.u32()?;
+        let pseudo_bits = r.u32()?;
+        let aspect_raw = r.f64()?;
+        let pointer = match pointer_code {
+            MEDIA_POINTER_UNSET => None,
+            MEDIA_POINTER_FINE => Some(MediaPointer::Fine),
+            MEDIA_POINTER_COARSE => Some(MediaPointer::Coarse),
+            MEDIA_POINTER_NONE => Some(MediaPointer::NoPointer),
+            _ => return Err(TREE_ERR_BAD_FLAG),
+        };
+        let hover = match hover_code {
+            MEDIA_HOVER_UNSET => None,
+            MEDIA_HOVER_HOVER => Some(MediaHover::Hover),
+            MEDIA_HOVER_NONE => Some(MediaHover::NoHover),
+            _ => return Err(TREE_ERR_BAD_FLAG),
+        };
+        let any_pointer = match any_pointer_code {
+            MEDIA_POINTER_UNSET => None,
+            MEDIA_POINTER_FINE => Some(MediaPointer::Fine),
+            MEDIA_POINTER_COARSE => Some(MediaPointer::Coarse),
+            MEDIA_POINTER_NONE => Some(MediaPointer::NoPointer),
+            _ => return Err(TREE_ERR_BAD_FLAG),
+        };
+        let any_hover = match any_hover_code {
+            MEDIA_HOVER_UNSET => None,
+            MEDIA_HOVER_HOVER => Some(MediaHover::Hover),
+            MEDIA_HOVER_NONE => Some(MediaHover::NoHover),
+            _ => return Err(TREE_ERR_BAD_FLAG),
+        };
+        let prefers_reduced_motion = match reduced_code {
+            MEDIA_REDUCED_MOTION_NO_PREFERENCE => false,
+            MEDIA_REDUCED_MOTION_REDUCE => true,
+            _ => return Err(TREE_ERR_BAD_FLAG),
+        };
+        if (pseudo_bits & !PSEUDO_STATE_BITS_KNOWN) != 0 {
+            return Err(TREE_ERR_BAD_FLAG);
+        }
+        if !aspect_raw.is_finite() || aspect_raw < 0.0 {
+            return Err(TREE_ERR_LIMIT);
+        }
+        let aspect_ratio = if aspect_raw > 0.0 { Some(aspect_raw) } else { None };
+        (
+            TreeMedia {
+                pointer,
+                hover,
+                any_pointer,
+                any_hover,
+                prefers_reduced_motion,
+                aspect_ratio,
+            },
+            pseudo_bits,
+        )
+    } else {
+        (TreeMedia::default(), 0)
     };
     let mut nodes: Vec<TreeNode> = Vec::with_capacity(node_count);
     for index in 0..node_count {
@@ -342,6 +515,8 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         ua_defaults: (flags & TREE_FLAG_UA_DEFAULTS) != 0,
         schema_rev: if (flags & TREE_FLAG_SCHEMA_REV1) != 0 { 1 } else { 0 },
         safe_area,
+        media,
+        global_pseudo_state_bits,
         nodes,
     })
 }
@@ -456,6 +631,36 @@ pub fn encode_tree_with_pseudos_for_test(
     )
 }
 
+/// Test helper: wire-level media-context block values (M248). Raw `u32` codes
+/// so negative tests can inject invalid enum values / unknown bits / bad
+/// aspect ratios and assert the decoder fails closed.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TestMediaContext {
+    pub pointer: u32,
+    pub hover: u32,
+    pub any_pointer: u32,
+    pub any_hover: u32,
+    pub prefers_reduced_motion: u32,
+    pub global_pseudo_state_bits: u32,
+    pub aspect_ratio: f64,
+}
+
+#[cfg(test)]
+impl Default for TestMediaContext {
+    fn default() -> Self {
+        Self {
+            pointer: MEDIA_POINTER_UNSET,
+            hover: MEDIA_HOVER_UNSET,
+            any_pointer: MEDIA_POINTER_UNSET,
+            any_hover: MEDIA_HOVER_UNSET,
+            prefers_reduced_motion: MEDIA_REDUCED_MOTION_NO_PREFERENCE,
+            global_pseudo_state_bits: 0,
+            aspect_ratio: 0.0,
+        }
+    }
+}
+
 /// Test helper: same as [`encode_tree_with_pseudos_for_test`] plus an
 /// optional `[top, right, bottom, left]` safe-area inset block. Passing
 /// `Some` sets `TREE_FLAG_SAFE_AREA_INSETS` and appends the four f64 values
@@ -471,6 +676,34 @@ pub fn encode_tree_with_safe_area_for_test(
     nodes: &[(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)],
     pseudos: &[(i32, &str)],
 ) -> Vec<u8> {
+    encode_tree_with_context_for_test(
+        viewport_w,
+        viewport_h,
+        default_font_size,
+        flags,
+        safe_area,
+        None,
+        nodes,
+        pseudos,
+    )
+}
+
+/// Test helper: full AST1 header control (M236 safe-area block + M248
+/// media-context block). `Some` for `safe_area` / `media` sets the matching
+/// header flag bit and appends that block after the flags word in ascending
+/// flag-bit order (safe area first, then media context); `None` clears the
+/// bit and omits the block.
+#[cfg(test)]
+pub fn encode_tree_with_context_for_test(
+    viewport_w: f64,
+    viewport_h: f64,
+    default_font_size: f64,
+    flags: u32,
+    safe_area: Option<[f64; 4]>,
+    media: Option<TestMediaContext>,
+    nodes: &[(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)],
+    pseudos: &[(i32, &str)],
+) -> Vec<u8> {
     fn push_str(out: &mut Vec<u8>, s: &str) {
         let units: Vec<u16> = s.encode_utf16().collect();
         out.extend_from_slice(&(units.len() as u32).to_le_bytes());
@@ -478,9 +711,13 @@ pub fn encode_tree_with_safe_area_for_test(
             out.extend_from_slice(&u.to_le_bytes());
         }
     }
-    let flags = match safe_area {
+    let mut flags = match safe_area {
         Some(_) => flags | TREE_FLAG_SAFE_AREA_INSETS,
         None => flags & !TREE_FLAG_SAFE_AREA_INSETS,
+    };
+    flags = match media {
+        Some(_) => flags | TREE_FLAG_MEDIA_CONTEXT,
+        None => flags & !TREE_FLAG_MEDIA_CONTEXT,
     };
     let mut out = Vec::new();
     out.extend_from_slice(&TREE_MAGIC);
@@ -494,6 +731,15 @@ pub fn encode_tree_with_safe_area_for_test(
         for v in insets {
             out.extend_from_slice(&v.to_le_bytes());
         }
+    }
+    if let Some(m) = media {
+        out.extend_from_slice(&m.pointer.to_le_bytes());
+        out.extend_from_slice(&m.hover.to_le_bytes());
+        out.extend_from_slice(&m.any_pointer.to_le_bytes());
+        out.extend_from_slice(&m.any_hover.to_le_bytes());
+        out.extend_from_slice(&m.prefers_reduced_motion.to_le_bytes());
+        out.extend_from_slice(&m.global_pseudo_state_bits.to_le_bytes());
+        out.extend_from_slice(&m.aspect_ratio.to_le_bytes());
     }
     for (parent, kind, flags, pseudo, tag, id, class, attrs, inline) in nodes {
         out.extend_from_slice(&parent.to_le_bytes());
@@ -678,6 +924,157 @@ mod tests {
         ))
         .unwrap_err();
         assert_eq!(nan, TREE_ERR_LIMIT);
+    }
+
+    #[test]
+    fn media_context_header_flag_roundtrips_and_fails_closed() {
+        let nodes = [(-1, KIND_ELEMENT, 0, 0, "DIV", "", "", vec![], vec![])];
+        // Flag clear: legacy layout, default media context, byte-identical to
+        // the pre-M248 encoding.
+        let plain = encode_tree_for_test(1000.0, 800.0, 16.0, &nodes);
+        let decoded_plain = decode_tree(&plain).unwrap();
+        assert_eq!(decoded_plain.media, TreeMedia::default());
+        assert_eq!(decoded_plain.global_pseudo_state_bits, 0);
+        let legacy_with_flag_clear = encode_tree_with_context_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            None,
+            None,
+            &nodes,
+            &[],
+        );
+        assert_eq!(plain, legacy_with_flag_clear, "bit3 clear keeps legacy bytes");
+
+        let media = TestMediaContext {
+            pointer: MEDIA_POINTER_COARSE,
+            hover: MEDIA_HOVER_NONE,
+            any_pointer: MEDIA_POINTER_FINE,
+            any_hover: MEDIA_HOVER_HOVER,
+            prefers_reduced_motion: MEDIA_REDUCED_MOTION_REDUCE,
+            global_pseudo_state_bits: 0b1000_0101,
+            aspect_ratio: 16.0 / 9.0,
+        };
+        let with_media = encode_tree_with_context_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            None,
+            Some(media),
+            &nodes,
+            &[],
+        );
+        assert_eq!(TREE_MEDIA_CONTEXT_BYTES, 32);
+        assert_eq!(with_media.len(), plain.len() + TREE_MEDIA_CONTEXT_BYTES);
+        let decoded = decode_tree(&with_media).unwrap();
+        assert_eq!(decoded.media.pointer, Some(MediaPointer::Coarse));
+        assert_eq!(decoded.media.hover, Some(MediaHover::NoHover));
+        assert_eq!(decoded.media.any_pointer, Some(MediaPointer::Fine));
+        assert_eq!(decoded.media.any_hover, Some(MediaHover::Hover));
+        assert!(decoded.media.prefers_reduced_motion);
+        assert_eq!(decoded.media.aspect_ratio, Some(16.0 / 9.0));
+        assert_eq!(decoded.global_pseudo_state_bits, 0b1000_0101);
+
+        // Combined bit2 + bit3: safe-area block first, then media block.
+        let combined = encode_tree_with_context_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            Some([1.0, 2.0, 3.0, 4.0]),
+            Some(media),
+            &nodes,
+            &[],
+        );
+        assert_eq!(combined.len(), plain.len() + 32 + TREE_MEDIA_CONTEXT_BYTES);
+        let decoded_combined = decode_tree(&combined).unwrap();
+        assert_eq!(decoded_combined.safe_area, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(decoded_combined.media.pointer, Some(MediaPointer::Coarse));
+        assert_eq!(decoded_combined.media.aspect_ratio, Some(16.0 / 9.0));
+
+        // Zero / negative zero aspect ratio = absent (derive from viewport).
+        for zero in [0.0f64, -0.0f64] {
+            let zero_media = TestMediaContext {
+                aspect_ratio: zero,
+                ..TestMediaContext::default()
+            };
+            let zero_tree = decode_tree(&encode_tree_with_context_for_test(
+                1000.0,
+                800.0,
+                16.0,
+                TREE_FLAG_UA_DEFAULTS,
+                None,
+                Some(zero_media),
+                &nodes,
+                &[],
+            ))
+            .unwrap();
+            assert_eq!(zero_tree.media.aspect_ratio, None);
+        }
+
+        // Truncated media block fails closed with TREE_ERR_TRUNCATED.
+        for keep in [40usize, 44, 56, 71] {
+            let truncated = with_media[..keep].to_vec();
+            assert_eq!(
+                decode_tree(&truncated).unwrap_err(),
+                TREE_ERR_TRUNCATED,
+                "truncated media header at {keep} bytes"
+            );
+        }
+        // Invalid enum codes / unknown global pseudo bits fail closed.
+        let bad_flag_cases = [
+            TestMediaContext { pointer: 4, ..TestMediaContext::default() },
+            TestMediaContext { hover: 3, ..TestMediaContext::default() },
+            TestMediaContext { any_pointer: 4, ..TestMediaContext::default() },
+            TestMediaContext { any_hover: 3, ..TestMediaContext::default() },
+            TestMediaContext { prefers_reduced_motion: 2, ..TestMediaContext::default() },
+            TestMediaContext { global_pseudo_state_bits: 0x100, ..TestMediaContext::default() },
+            TestMediaContext { global_pseudo_state_bits: 1 << 31, ..TestMediaContext::default() },
+        ];
+        for bad in bad_flag_cases {
+            let bytes = encode_tree_with_context_for_test(
+                1000.0,
+                800.0,
+                16.0,
+                TREE_FLAG_UA_DEFAULTS,
+                None,
+                Some(bad),
+                &nodes,
+                &[],
+            );
+            assert_eq!(decode_tree(&bytes).unwrap_err(), TREE_ERR_BAD_FLAG, "bad media context {bad:?}");
+        }
+        // Non-finite / negative aspect ratios fail closed with TREE_ERR_LIMIT.
+        for bad_aspect in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let bad = TestMediaContext {
+                aspect_ratio: bad_aspect,
+                ..TestMediaContext::default()
+            };
+            let bytes = encode_tree_with_context_for_test(
+                1000.0,
+                800.0,
+                16.0,
+                TREE_FLAG_UA_DEFAULTS,
+                None,
+                Some(bad),
+                &nodes,
+                &[],
+            );
+            assert_eq!(decode_tree(&bytes).unwrap_err(), TREE_ERR_LIMIT, "bad aspect {bad_aspect}");
+        }
+        // Unknown header flag bits fail closed with TREE_ERR_BAD_FLAG.
+        let unknown_flag = encode_tree_with_flags_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | (1 << 4),
+            &nodes,
+        );
+        assert_eq!(decode_tree(&unknown_flag).unwrap_err(), TREE_ERR_BAD_FLAG);
+        assert_eq!(TREE_FLAG_MEDIA_CONTEXT, 1 << 3);
+        assert_eq!(TREE_FLAG_KNOWN_MASK & !(0x0f), 0);
     }
 
     #[test]

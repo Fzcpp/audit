@@ -8,7 +8,9 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   `:not/:is/:where`, `:has` relative chains, `:nth-child/-last-child/-of-type/
   -last-of-type` with `of`, structural pseudos, state pseudos via per-node
   state bits, descendant/child/adjacent/general-sibling combinators, media
-  bounds objects + dimension/pointer/hover/reduced-motion media strings),
+  bounds objects + dimension/pointer/hover/any-pointer/any-hover/
+  prefers-reduced-motion/aspect-ratio media strings with the JS
+  `matchesMedia` value grammars and defaults (M248)),
 - **cascade**: UA default rules + `[hidden]`, author rules (specificity/order),
   `!important`, inline declarations, custom properties + `var()` fallback,
   longhand expansion for `margin/padding/inset/border-width/border-radius/
@@ -37,6 +39,38 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   unresolved (zeroed row, error `0`, matching JS `resolvePseudo` returning
   null); a pseudo node whose origin element row failed closed fails closed
   with the same row error.
+- **Media/state context in the AST1 header (M248)**: header flag bit3
+  (`TREE_FLAG_MEDIA_CONTEXT = 1 << 3`) appends a 32-byte media-context block
+  (6 LE u32 words + 1 LE f64) after the flags word (after the bit2 safe-area
+  block when both are set): pointer / hover / any-pointer / any-hover /
+  prefers-reduced-motion / global pseudo-state bits / aspect ratio. Clear bit3
+  keeps the pre-M248 byte layout and `MediaEnv::from_tree` falls back to the
+  JS `normalizeViewport` defaults (`pointer: fine`, `hover: hover`, `any-*`
+  mirroring the primary values, `no-preference`, aspect ratio derived from
+  `viewport_width / viewport_height` when height > 0 else fail-closed null).
+  Media string matching mirrors JS `matchesMedia` (`MEDIA_*_RE` value
+  grammars: unsigned decimal with optional immediately-following `px` for
+  width/height, strict `reduce|no-preference`, `coarse|fine|none` /
+  `hover|none` keywords, `aspect-ratio` / `min-aspect-ratio` /
+  `max-aspect-ratio` with ratio `a/b` or decimal values and the
+  `1e-9 * max(1, |target|)` equality tolerance); unknown features and invalid
+  values fail closed (false), bare `(aspect-ratio)` is false like JS. The
+  CSS media string name is `prefers-reduced-motion`; JS `matchesMedia` has no
+  `prefer-reduced-motion` alias so `(prefer-reduced-motion: ...)` fails closed
+  too (the test encoder accepts the `preferReducedMotion` /
+  `prefer-reduced-motion` input spellings). Pseudo-state inputs: the effective
+  state bits of a node are its per-node `pseudo_state_bits` OR the header
+  `global_pseudo_state_bits` (known mask `0xff`: hover, active, focus,
+  focus-visible, focus-within, disabled, checked, enabled), consumed by every
+  matching path (`:has`, combinators, `:not/:is/:where`, `:nth-* of`,
+  disabled/enabled/checked); unknown state pseudo names (`:visited`,
+  `:bogus`) are rejected at APR1 decode (error 7) and never match, mirroring
+  JS `parseSelectorList` throwing. Invalid enum words / unknown global
+  pseudo-state bits / unknown header flag bits fail closed at AST1 decode with
+  `TREE_ERR_BAD_FLAG` (7); non-finite or negative aspect ratios fail with
+  `TREE_ERR_LIMIT` (4); truncated blocks fail with `TREE_ERR_TRUNCATED` (3).
+  No new ABI export: the surface stays 15 `air_style_*` / 18 exports (abi-v3
+  17 / 20), ABI version 1.
 - **StyleRecord v2 128-word emission** (identical word layout to
   `src/air-contracts/style-record-v2.mjs` + the paint/font words 86..107 and
   side refs 108..119 from `src/air-style/style-record-v2-emit.mjs`) and
@@ -220,7 +254,7 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~675 KB default / ~682 KB abi-v3)
+## ABI (wasm32-unknown-unknown, 0 imports, ~678 KB default / ~685 KB abi-v3)
 
 Exports (`air_style_*` namespace):
 
@@ -255,8 +289,11 @@ Exports (`air_style_*` namespace):
 - `air_style_set_tree(handle, ptr, len) -> status` (0 OK, `100 + tree_err`
   with tree errors 1..8 (`101` magic, `102` version, `103` truncated, `104`
   limit, `105` bad parent/leaf violation, `106` bad kind, `107` bad flag,
-  `108` bad pseudo name), 10 bad handle, 11/12 pointer validation as above,
-  same atomicity)
+  `108` bad pseudo name; M248 adds AST1 header flag bit3 media-context block
+  whose invalid enum words / unknown global pseudo-state bits / unknown
+  header flag bits report 107, non-finite or negative aspect ratio reports
+  104 and a truncated block reports 103), 10 bad handle, 11/12 pointer
+  validation as above, same atomicity)
 - `air_style_resolve(handle) -> status` (0 OK; 20 rules missing, 21 tree
   missing)
 - `air_style_node_count(handle)`, `air_style_styles_ptr(handle)` (node_count *
@@ -357,9 +394,14 @@ opt-in header flag bit2, so the unconditional export surface stays exactly
 core v2 pins / wx allowed-export lists are untouched. M245 keeps that default
 surface unchanged as well and gates its two handoff-producer exports behind
 the default-off `abi-v3` feature (17 functions / 20 exports only in the
-`dist-v3` artifact). The unified
-`audit-core` dist still embeds the pre-M236 style kernel and needs its next
-rebuild to pick up gridTracks rows and env() resolution (out of scope here). M182 switched the
+`dist-v3` artifact). M248 (media/state context) adds no export either: the
+media inputs and global pseudo-state bitmask ride the opt-in AST1 header flag
+bit3 block and aspect-ratio / strict media matching ride the existing
+`air_style_resolve` output, so the surface stays exactly 15 `air_style_*`
+functions / 18 wasm exports (abi-v3 17 / 20) and ABI version 1. The unified
+`audit-core` dist embeds the pre-M248 style kernel and needs its next
+rebuild to pick up M236 gridTracks/env(), M245 handoff and M248 media/state
+context support (out of scope here). M182 switched the
 `air_style_side_bytes_ptr/len` payload from the prototype SST1 v2 dump to the
 non-canonical UST1 v1 stream while keeping the 15-function ABI and 18-export
 surface identical. The JS bridge magic-dispatches both formats, so a stale
@@ -440,13 +482,37 @@ v2 schema rev 1 emission; bit1 clear keeps rev0; bit2
 `top, right, bottom, left` after the flags word, feeding
 `env(safe-area-inset-*)`; bit2 clear keeps the pre-M236 byte layout and
 defaults all insets to 0 — backward compatible with the existing version 1
-header), then per node: parent i32
+header; bit3 `TREE_FLAG_MEDIA_CONTEXT` (M248) appends the 32-byte
+media-context block described below after the flags word, after the bit2
+block when both are set; any unknown flag bit fails closed with
+`TREE_ERR_BAD_FLAG` (7)), then per node: parent i32
 (-1 root), kind u8
 (0 element / 1 text / 2 document / 3 comment / 4 pseudo element), flags u32 (bit0 disabled,
 bit1 checked, bit2 non-empty text), pseudo_state_bits u32 (hover=1, active=2,
 focus=4, focus-visible=8, focus-within=16, disabled=32, checked=64, enabled=128),
 tag/id/class strings, attributes, inline declarations. Strings are u32 UTF-16
 code-unit length + LE u16 units. Nodes are parent-before-child, node 0 root.
+
+Header bit3 media-context block (M248, 32 bytes = 6 LE u32 words + 1 LE f64,
+no alignment padding):
+
+| offset | type | field | encoding |
+|---|---|---|---|
+| +0 | u32 | pointer | 0 unset (-> `fine`), 1 `fine`, 2 `coarse`, 3 `none` |
+| +4 | u32 | hover | 0 unset (-> `hover`), 1 `hover`, 2 `none` |
+| +8 | u32 | any_pointer | 0 unset (mirrors pointer), 1 `fine`, 2 `coarse`, 3 `none` |
+| +12 | u32 | any_hover | 0 unset (mirrors hover), 1 `hover`, 2 `none` |
+| +16 | u32 | prefers_reduced_motion | 0 `no-preference`, 1 `reduce` |
+| +20 | u32 | global_pseudo_state_bits | known mask `0xff` (the eight state bits above); OR-ed into every node's `pseudo_state_bits` |
+| +24 | f64 | aspect_ratio | 0 = unset (derive `w/h` when h > 0); finite > 0 explicit override |
+
+Out-of-range enum codes, unknown `global_pseudo_state_bits`, and unknown
+header flag bits fail closed with `TREE_ERR_BAD_FLAG` (7 -> ABI status 107);
+non-finite or negative aspect ratios fail with `TREE_ERR_LIMIT` (4 -> 104);
+a truncated block fails with `TREE_ERR_TRUNCATED` (3 -> 103). Clear bit3
+keeps the pre-M248 layout with every field unset (JS-equal defaults). The
+test encoder (`test/air-style-kernel/tree-encode.mjs`) exposes `media` and
+`pseudoStates` / `globalPseudoStates` options for the block.
 
 `KIND_PSEUDO` (4, M200) nodes carry one trailing pseudo-name string after the
 standard node payload (e.g. `::before`, `::after`, `:BEFORE`, `::part(foo)`),
@@ -544,12 +610,15 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 62 unit + 7 `arena_input_zero_copy`
-  integration + 9 `core_embed` integration = 78 passed / 0 failed (APR1 decode, values
+- `cargo test --offline --locked`: 66 unit + 7 `arena_input_zero_copy`
+  integration + 9 `core_embed` integration = 82 passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
   `:has`/complex state pseudos and pseudo-element buckets/cascade (M200),
-  cascade incl. M236 env() safe-area/fallback resolution + fail-closed
+  M248 header media-context decoding / `MediaEnv::from_tree` defaults /
+  aspect-ratio + strict JS media value grammar parity / global pseudo-state
+  bits union and `:visited` APR1 rejection, cascade incl. M236 env()
+  safe-area/fallback resolution + fail-closed
   unresolvable env() and grid style, `KIND_PSEUDO` rows, emit, side-table
   interning/serialization/snapshot rollback; SST1 v2 roundtrip across all 12
   tables + string pools (four legacy pools, optional fifth `gridLineNames`
@@ -578,10 +647,10 @@ node --test test/air-style-kernel/*.test.mjs
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `cargo test --offline --locked --features abi-v3`: 63 unit (62 + the
+- `cargo test --offline --locked --features abi-v3`: 67 unit (66 + the
   `abi::abi_v3_tests::publish_with_fully_empty_output_uses_null_pointer_zero_length`
   unit) + 9 `abi_v3_handoff` integration + 7 `arena_input_zero_copy` + 9
-  `core_embed` = 88 passed / 0 failed. `tests/abi_v3_handoff.rs` (M245)
+  `core_embed` = 92 passed / 0 failed. `tests/abi_v3_handoff.rs` (M245)
   covers publish-after-resolve (STYLE_ROWS len `node_count*512`, STYLE_UST1
   len = side byte length, align 4, owner `(Style, OWNER_NS_STYLE, handle,
   generation)`, byte-identical `handoff::resolve` round-trip), id semantics
@@ -597,7 +666,7 @@ node --test test/air-style-kernel/*.test.mjs
   STYLE_ROWS publish, and `resolve` generation wrap fail-closed (status 23,
   output/side bytes/generation unchanged; `u32::MAX - 1` lands on
   `u32::MAX`).
-- `node --test test/air-style-kernel/*.test.mjs`: 60 passed / 0 failed:
+- `node --test test/air-style-kernel/*.test.mjs`: 67 passed / 0 failed:
   - M212 `arena-zero-copy-input.test.mjs`: arena-borrowed rules/tree resolve
     byte-identically to `runKernel` and stay independent of later slot writes;
     out-of-slot pointers (heap records/errors, null, below slot base, beyond
@@ -794,9 +863,40 @@ node --test test/air-style-kernel/*.test.mjs
     sessions x 2 kinds fill the 64-entry table, the 33rd publish returns
     38 without evicting live entries, and freeing one session lets the retry
     reclaim the two stale tombstones with fresh ids.
-- wasm artifact: `dist/audit_style_kernel.wasm` (M245 rebuild from the
-  aligned `Vec<u32>` `side_bytes` + `output_generation` source; valid-input
-  records/side bytes unchanged: 675,245 B, sha256
+  - M248 `media-context.test.mjs` (7 tests): AST1 bit3 block layout/aliases/
+    combined bit2+bit3 ordering (+32 bytes, legacy bytes unchanged, encoder
+    RangeError negatives for 27 invalid media/pseudo inputs); media string
+    parity vs JS `matchesMedia` over 62 media strings x 8 header contexts
+    (default, coarse/none/fine/hover/reduce + 16/9, explicit 1.25, none/bool
+    hover, pointerCoarse // any-* overrides, zero-height, zero-height +
+    explicit ratio, aspectRatio 0 derives) plus known negatives; aspect-ratio
+    derived/explicit/tolerance/fail-closed matrix; pseudo-state per-node +
+    global union parity vs JS `StyleResolver` + emitter across three state
+    scenarios (`:has`, `:is`, `:not`, `:focus-visible`, button/input
+    disabled/checked/enabled); unknown `:visited`/`:bogus` rejection matching
+    JS `parseSelectorList` throwing (APR1 `rulesStatus` 7 via pool patch);
+    AST1 decoder fail-closed statuses 103/104/107 for invalid enum words,
+    unknown pseudo-state bits, NaN/±Inf/negative aspect ratios, unknown
+    header flag bits and truncated media blocks. Rust `tree::tests::
+    media_context_header_flag_roundtrips_and_fails_closed`, `selector::tests::
+    media_env_from_tree_reads_media_context_and_applies_js_defaults`,
+    `selector::tests::media_string_matching_mirrors_js_matches_media`,
+    `selector::tests::global_pseudo_state_bits_union_with_node_bits_and_unknown_pseudos_fail_closed`
+    cover the same matrix natively.
+  - M248 JS follow-ups left out of scope (`src/` is read-only for M248): the
+    production JS AST1 encoder must emit the bit3 media-context block from the
+    viewport-env / EnvState media state (`pointer`, `hover`, `anyPointer`,
+    `anyHover`, `prefersReducedMotion`, `aspectRatio`) and pass global
+    pseudo-states when present; `src/air-kernel-bridge/style-kernel-bridge.mjs`
+    PoC `encodeTree` currently emits neither option (only
+    `test/air-style-kernel/tree-encode.mjs` supports `media` / `pseudoStates`);
+    `audit-core` dist rebuilds (v1/v2/v3) embed the pre-M248 style kernel and
+    need their next rebuild to pick up media/state context support.
+- wasm artifact: `dist/audit_style_kernel.wasm` (M248 rebuild from the
+  media/state-context source; valid-input records/side bytes unchanged:
+  677,972 B, sha256
+  `311a3014383d6e1c6eddee23ba6ec7e6adb4ae750b395002f916af9f4232daf3`;
+  M245 provenance: 675,245 B, sha256
   `d2666cc364a6dbd6d882a25b5d664a680be6fe2e5742f477f5f38d54c3620eb1`; M236 provenance: 674,783 B, sha256
   `3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec`;
   M224 provenance: 622,398 B, sha256
@@ -810,20 +910,25 @@ node --test test/air-style-kernel/*.test.mjs
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`, no `ust1_*` exports because `audit-ust1` is linked with
   `default-features = false`); an offline rebuild in two clean temp
-  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M245: two clean
-  temp target dirs produced the identical 675,245 B artifact / sha256
-  `d2666cc364a6dbd6d882a25b5d664a680be6fe2e5742f477f5f38d54c3620eb1`).
-- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M245 feature
-  build, `--features abi-v3`): 681,776 B, sha256
-  `a16a51ca427535221b780b791f62b068a35d22d8d8562ad6e537d1b948f81207`, 0
+  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M248: two clean
+  temp target dirs produced the identical 677,972 B artifact / sha256
+  `311a3014383d6e1c6eddee23ba6ec7e6adb4ae750b395002f916af9f4232daf3`).
+- `abi-v3` wasm artifact: `dist-v3/audit_style_kernel.wasm` (M248 feature
+  build, `--features abi-v3`): 684,583 B, sha256
+  `fa60dad24c1fbf109adb1185db78b59fc5434dccaa5eba31471963972ad1455c`, 0
   imports, 20 exports (`memory`, 17 `air_style_*`, `__data_end`,
   `__heap_base`); two clean temp `CARGO_TARGET_DIR` rebuilds are
-  byte-identical (681,776 B / sha256
+  byte-identical (684,583 B / sha256
+  `fa60dad24c1fbf109adb1185db78b59fc5434dccaa5eba31471963972ad1455c`;
+  M245 provenance: 681,776 B / sha256
   `a16a51ca427535221b780b791f62b068a35d22d8d8562ad6e537d1b948f81207`). The
   default dist and core `abi-v2` export counts are unchanged (15 / 18
   standalone; core v2 stays 156 functions / 159 exports because
   `audit-style-kernel/abi-v3` is not enabled by core `abi-v2`).
-  M212 adds the Style-slot window/alignment validation and typed
+  M248 adds the AST1 bit3 media-context + global pseudo-state block, JS
+  `matchesMedia`-grammar media matching (incl. aspect-ratio) and header
+  media inputs without adding or removing any export; M212 adds the
+  Style-slot window/alignment validation and typed
   `StyleInputError` borrow path (+1,259 B) with the export surface and
   valid-input bytes unchanged; M141 added the rev1 words/validator
   logic and the opt-in tree flag; M182 switches the side-table payload to
