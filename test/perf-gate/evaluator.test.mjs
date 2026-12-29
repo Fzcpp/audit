@@ -9,7 +9,6 @@ import {
   M1_GATE_IDS,
   evaluateM1Gates,
 } from '../../src/perf-gate/evaluator.mjs';
-import { createMetrics } from '../../src/runtime/metrics.mjs';
 import { buildReportMetrics } from '../../tools/harness/metrics-adapter.mjs';
 
 function makePassingReport(overrides = {}) {
@@ -285,21 +284,20 @@ test('textRendering 与 ink / inkMass N/A 纪律', () => {
   assert.equal(gateOf(evaluateM1Gates(rFalseNoDeclare), M1_GATE_IDS.vsChromeInkMass).status, 'fail');
 });
 
-test('与 harness buildReportMetrics / createMetrics 结构衔接', () => {
-  const m = createMetrics();
-  const snap0 = m.snapshot();
-  assert.equal(snap0.kernelStepCalls, 0);
+test('与 harness buildReportMetrics 结构衔接', () => {
+  const adapted0 = buildReportMetrics({ frames: [{ kernelStepCalls: 0, canvasMeasureTextCalls: 0 }] });
+  assert.equal(adapted0.frames[0].kernelStepCalls, 0);
+  assert.equal(adapted0.frames[0].canvasMeasureTextCalls, 0);
   const r = makePassingReport({
-    kernelStep: snap0.kernelStepCalls,
-    measureText: snap0.measureTextCalls,
+    kernelStep: adapted0.frames[0].kernelStepCalls,
+    measureText: adapted0.frames[0].canvasMeasureTextCalls,
   });
   r.frameMs = { mean: 12, p50: 11, p95: 18, max: 20, count: 10, validCount: 10, nonFiniteCount: 0 };
   r.hudL1 = { slotJsMs: { median: 0.04, mean: 0.042, max: 0.048, p95: 0.048, count: 100, validCount: 100, nonFiniteCount: 0 } };
   assert.equal(evaluateM1Gates(r).overallPass, true);
 
-  m.recordKernelStep(1);
-  const snap1 = m.snapshot();
-  const rDirty = makePassingReport({ kernelStep: snap1.kernelStepCalls });
+  const adapted1 = buildReportMetrics({ frames: [{ kernelStepCalls: 1, canvasMeasureTextCalls: 0 }] });
+  const rDirty = makePassingReport({ kernelStep: adapted1.frames[0].kernelStepCalls });
   assert.equal(gateOf(evaluateM1Gates(rDirty), M1_GATE_IDS.hudL1KernelStep).status, 'fail');
 
   const rBadStats = makePassingReport();

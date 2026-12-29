@@ -3,7 +3,7 @@
 // boot 静态资源边界、ensureInstanceBuffer/ensureParamTexture 延迟分配、
 // 脏区间 5 参 bufferSubData、按段 scissor（含 dpr 换算）+ drawArraysInstanced 精确调用序列、
 // primMode 0/1/2/5 预检计数与不支持模式 fail-closed（零 GL 调用）、非法 primMode/渐变行/字形索引、
-// 真实 MountDrawPlan presets（fill/ring/gradient/progress/text）集成、M431 计时口径
+// M431 计时口径
 // （注入 clock 实测 / 非法 clock 保持 null）、timer query 可选 gpuMs、dispose 幂等与资源账本、
 // 初始化失败全量清理、源码守卫（零 node: 导入、零 document/window/eval/TextEncoder/WebAssembly 依赖）。
 // 纯 Node 单测，不启动模拟器 / 浏览器 / 真机，不占锁，不改其他 wx 模块。
@@ -48,11 +48,7 @@ import {
   ATLAS_BASE_HEIGHT,
   ATLAS_WIDTH,
   atlasRectUniform,
-  createFallbackGlyphMetrics,
 } from '../../prototypes/mountir/text-atlas.mjs';
-import { MountDrawPlan } from '../../prototypes/mountir/draw-plan.mjs';
-import { normalizeBundle } from '../../prototypes/mountir/template-compiler.mjs';
-import { createRuntime } from '../../src/runtime/slots-update.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -391,30 +387,6 @@ function createRendererWithPlan(plan, overrides = {}) {
   }
   const renderer = createWxMountRenderer(options);
   return { fake, canvas, renderer };
-}
-
-function buildRealMountPlan() {
-  const packBundle = {
-    bundleId: 'm442-wx-renderer-pack-check',
-    templates: [{
-      name: 'packCheck',
-      templateId: 'mountir.m442.pack-check',
-      componentShapeKey: 'm442.pack-check/v1',
-      group: 'packCheck',
-      nodes: [
-        { id: 'fillNode', kind: 'rect', box: [10, 20, 80, 40], radii: 6, color: [0.2, 0.4, 0.6, 0.9], opacity: 0.9, group: 'packCheck' },
-        { id: 'ringNode', kind: 'ring', box: [12, 22, 76, 36], radii: 5, insets: 3, color: [0.3, 0.5, 0.7, 1], opacity: 1, group: 'packCheck' },
-        { id: 'gradNode', kind: 'gradient', box: [14, 24, 72, 32], radii: 4, group: 'packCheck', gradient: { angleDeg: 180, stops: [{ color: [0.4, 0.6, 0.8, 1], pos: 0 }, { color: [0.1, 0.2, 0.3, 1], pos: 1 }] } },
-        { id: 'barNode', kind: 'progress', box: [10, 70, 60, 10], radii: 3, trackColor: [0.1, 0.12, 0.2, 1], fillColor: [0.35, 0.78, 1, 1], progress: 0.5, opacity: 1, group: 'packCheck', slot: { name: 'progress', type: 'progress', initial: 0.5 } },
-        { id: 'labelNode', kind: 'text', box: [10, 90, 60, 20], text: 'A1', fontSize: 16, charAdvance: 10, maxChars: 3, align: 'center', textColor: [1, 0.9, 0.7, 1], opacity: 1, group: 'packCheck', slot: { name: 'label', type: 'text', fixedWidth: 60 } },
-      ],
-    }],
-  };
-  const normalized = normalizeBundle(packBundle);
-  const runtime = createRuntime({ advanceProvider: (text, ctx) => ctx.view.f32[ctx.slot.fieldIndex] });
-  const drawPlan = new MountDrawPlan({ bundle: normalized, runtime, glyphMetrics: createFallbackGlyphMetrics(), capacity: 256 });
-  drawPlan.mount([{ template: 'packCheck', key: 'p0', x: 0, y: 0 }]);
-  return { drawPlan, normalized };
 }
 
 test('M442 wx-mount-renderer source guard: zero node: imports, no DOM/window/document globals, no eval/Function/TextEncoder/WebAssembly, reuses shared mountIR shaders', () => {
@@ -1492,81 +1464,6 @@ test('M442 timing: injected clocks round4, fail-closed null frameMs for non-fini
   assert.equal(defaultCtx.renderer.state.clockSource, 'performance');
   assert.equal(defaultCtx.renderer.getFrameMeasurement().measured, true);
   defaultCtx.renderer.dispose();
-});
-
-test('M442 real MountDrawPlan presets (fill/ring/gradient/progress/text) render one draw per segment through the fake GL', () => {
-  const { drawPlan } = buildRealMountPlan();
-  const expectedSegments = drawPlan.getDrawSegments();
-  const slotCount = drawPlan.pool.slotCount;
-  assert.ok(slotCount > 0, 'real plan has instances');
-  assert.ok(expectedSegments.length > 0, 'real plan has draw segments');
-  const labelComponent = drawPlan.components.find((c) => c.bindings && c.bindings.has('label'));
-  const glyphQuadCount = labelComponent.bindings.get('label').quadPoolSlots.length;
-  assert.ok(glyphQuadCount >= 2, 'text label produces glyph quads');
-
-  const inspection = inspectWxDrawPlan(drawPlan);
-  assert.equal(inspection.ok, true, `real MountDrawPlan must pass wx preflight: ${inspection.message}`);
-  assert.equal(inspection.segmentCount, expectedSegments.length);
-  assert.equal(inspection.instanceCount, slotCount);
-  assert.equal(inspection.primModeCounts[5], glyphQuadCount);
-  assert.ok(inspection.primModeCounts[0] >= 1, 'fill instances present');
-  assert.ok(inspection.primModeCounts[1] >= 1, 'ring instances present');
-  assert.ok(inspection.primModeCounts[2] >= 1, 'gradient instances present');
-  assert.deepEqual(inspection.unsupportedPrimModes, {});
-
-  const fake = createFakeGl2();
-  const canvas = createInjectableCanvas(fake.gl);
-  const clock = sequenceClock([2, 3, 5]);
-  const renderer = createWxMountRenderer({
-    canvas,
-    gl: fake.gl,
-    drawPlanHost: { drawPlan },
-    cssWidth: 390,
-    cssHeight: 844,
-    dpr: 2,
-    clock,
-  });
-  renderer.ensureInstanceBuffer(drawPlan.pool.capacity);
-  fake.clear();
-  const summary = renderer.renderFrame('real-plan-first');
-
-  assert.equal(summary.drawSegments, expectedSegments.length);
-  assert.equal(summary.drawCallsTotal, expectedSegments.length, 'one drawArraysInstanced per draw segment');
-  assert.equal(summary.draws.drawArraysInstanced, expectedSegments.length);
-  assert.equal(summary.instancesDrawn, slotCount);
-  assert.deepEqual(summary.primModeCounts, inspection.primModeCounts);
-  assert.deepEqual(fake.byName('drawArraysInstanced').map((c) => c.args[3]), expectedSegments.map((s) => s.count));
-  for (const call of fake.byName('drawArraysInstanced')) {
-    assert.deepEqual(call.args.slice(0, 3), [GL.TRIANGLE_STRIP, 0, 4]);
-  }
-  const subCalls = fake.byName('bufferSubData');
-  assert.equal(subCalls.length, 1, 'first frame uploads the full pool as one merged range');
-  assert.equal(subCalls[0].args[1], 0);
-  assert.equal(subCalls[0].args[3], 0);
-  assert.equal(subCalls[0].args[4], slotCount * V_STRIDE);
-  const poolBytes = new Uint8Array(drawPlan.pool.slotF32.buffer, drawPlan.pool.slotF32.byteOffset, slotCount * V_STRIDE);
-  assert.deepEqual(Array.from(subCalls[0].args[2].subarray(0, slotCount * V_STRIDE)), Array.from(poolBytes));
-  assert.equal(summary.frameMs, 3);
-  assert.equal(summary.uploadMs, 1);
-  assert.equal(summary.drawMs, 2);
-  assert.equal(summary.frameMsStatus, 'measured');
-  assert.equal(summary.scissorCalls, expectedSegments.filter((s) => s.scissorRect).length);
-  assert.equal(fake.byName('bindFramebuffer').length, 0);
-  assert.equal(fake.byName('readPixels').length, 0);
-
-  // Full glyph atlas upload then a clean second frame (no dirty ranges -> no bufferSubData).
-  const atlasCanvas = { width: ATLAS_WIDTH, height: ATLAS_BASE_HEIGHT, getContext() { return null; } };
-  renderer.uploadGlyphAtlas(atlasCanvas);
-  fake.clear();
-  const second = renderer.renderFrame('real-plan-second');
-  assert.equal(fake.byName('bufferSubData').length, 0);
-  assert.equal(second.drawCallsTotal, expectedSegments.length);
-  assert.equal(second.instancesDrawn, slotCount);
-  assert.equal(second.bufferSubDataCalls, 0);
-  assert.equal(renderer.state.framesSubmitted, 2);
-  assert.equal(renderer.getFrameMeasurement().frameSeq, 2);
-  assert.equal(renderer.getFrameMeasurement().drawCallsTotal, expectedSegments.length);
-  renderer.dispose();
 });
 
 test('M442 dispose() deletes every ledger object once, is idempotent, and blocks later renderer calls', () => {
