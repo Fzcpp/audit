@@ -5,7 +5,9 @@
 //   157 exports = 154 functions + memory / __data_end / __heap_base,
 //   0 imports, ABI version 2, capabilities 0xffe (bits 1..11).
 // The committed v1 dist/ artifact stays the default profile (112 exports /
-// 109 functions / ABI 1 / caps 0x7e) and is not touched by M211.
+// 109 functions / ABI 1 / caps 0x7e) and was not touched by M211 (M227
+// later rebuilt both profiles together from the same base; export surfaces
+// unchanged).
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
