@@ -849,6 +849,47 @@ function readV1Words(record) {
   }
 }
 
+// StyleRecord v2 schema revs (M112/M136 contract, mirrored by the Rust
+// layout kernel `typed_style_rev1_fields` and `decodeStyleRecordV2Strict`):
+// word 0 is the schema rev. Rev 0 keeps words 120..127 zero. Rev 1 enables
+// words 120..125 — displayOverride (0 unset, 1..21 = SIDE_DISPLAY_*),
+// textOverflow (0 unset, 1 clip, 2 ellipsis), verticalAlign unit
+// (0 none, 1 px, 2 %, 3 em, 4 rem, 5 vw, 6 vh) + f32-bits value, fontChainId
+// (any u32; wording/registry bounds are not the bridge's to judge), and
+// transformPctFlags (subset of mask 0b1111) — while words 126..127 stay
+// reserved zero. Any other rev, or a rev1 word outside its grammar, is
+// rejected fail-closed (null) so the caller falls back to the v1 conversion
+// instead of feeding a record the kernel would refuse atomically.
+const V2_SCHEMA_REV_V1 = 1;
+const V2_REV1_DISPLAY_OVERRIDE_MAX = 21;
+const V2_REV1_TEXT_OVERFLOW_ELLIPSIS = 2;
+const V2_REV1_VERTICAL_ALIGN_UNIT_MAX = 6;
+const V2_REV1_TRANSFORM_PCT_MASK = 0xf;
+function v2WordsSchemaValid(words) {
+  const rev = words[0] >>> 0;
+  if (rev === 0) {
+    for (let w = 120; w < 128; w += 1) {
+      if ((words[w] >>> 0) !== 0) return false;
+    }
+    return true;
+  }
+  if (rev !== V2_SCHEMA_REV_V1) return false;
+  if ((words[126] >>> 0) !== 0 || (words[127] >>> 0) !== 0) return false;
+  const displayOverride = words[120] >>> 0;
+  if (displayOverride > V2_REV1_DISPLAY_OVERRIDE_MAX) return false;
+  if ((words[121] >>> 0) > V2_REV1_TEXT_OVERFLOW_ELLIPSIS) return false;
+  const verticalAlignUnit = words[122] >>> 0;
+  if (verticalAlignUnit > V2_REV1_VERTICAL_ALIGN_UNIT_MAX) return false;
+  const verticalAlignValueBits = words[123] >>> 0;
+  if (verticalAlignUnit === 0) {
+    if (verticalAlignValueBits !== 0) return false;
+  } else if (!Number.isFinite(bitsF32(verticalAlignValueBits))) {
+    return false;
+  }
+  if ((words[125] >>> 0) & ~V2_REV1_TRANSFORM_PCT_MASK) return false;
+  return true;
+}
+
 function readV2Words(record) {
   if (!record || typeof record !== 'object') return null;
   try {
@@ -860,14 +901,30 @@ function readV2Words(record) {
       words = new Uint32Array(record.buffer, record.byteOffset, STYLE_WORDS);
     }
     if (!words || words.length < STYLE_WORDS) return null;
-    if ((words[0] >>> 0) !== 0) return null;
-    for (let w = 120; w < 128; w += 1) {
-      if ((words[w] >>> 0) !== 0) return null;
-    }
+    if (!v2WordsSchemaValid(words)) return null;
     return words;
   } catch (_v2ReadError) {
     return null;
   }
+}
+
+// Rev1 word-121 / word-122-123 readers for the AIRS side producers below.
+// The kernel gives rev1 words precedence over the AIRS fallback fields
+// (M142), so the JS producers must consult them first: a rev1 clip must
+// suppress a hook-declared ellipsis field, and a rev1 numeric
+// vertical-align must win over the legacy keyword capture. Words are the
+// already-validated consumer copies (`meta[row].words`); rev0 rows read
+// all-zero here and keep today's channel behavior untouched.
+function rev1TextOverflowMode(words) {
+  if (!words) return null;
+  const code = (words[121] >>> 0);
+  if (code === 1) return 'clip';
+  if (code === 2) return 'ellipsis';
+  return null;
+}
+function rev1VerticalAlignUnit(words) {
+  if (!words) return 0;
+  return words[122] >>> 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -4807,6 +4864,11 @@ export function createRustLayout(options = {}) {
       const declaredTextOverflowAt = (row) => {
         if (textOverflowNodeCache.has(row)) return textOverflowNodeCache.get(row);
         let value = null;
+        // Rev1 word 121 wins over every legacy channel (M142 precedence):
+        // a rev1 clip must suppress an AIRS ellipsis declaration, and a
+        // rev1 ellipsis needs no hook/style-field declaration at all.
+        const rowInfo0 = meta[row];
+        if (rowInfo0) value = rev1TextOverflowMode(rowInfo0.words);
         const rowNode = nodes[row];
         if (typeof env.getTextOverflow === 'function') {
           let raw;
@@ -5022,8 +5084,10 @@ export function createRustLayout(options = {}) {
           if (!tableFields) tableFields = collectSideTableStyle(node, info.record, env, tableCtx);
           for (const f of tableFields) fields.push(f);
         }
-        let declaredOverflow = null;
-        if (textAncestorRow[row] !== 0) {
+        let declaredOverflow = rev1TextOverflowMode(info.words);
+        if (declaredOverflow !== null) {
+          // Rev1 word 121 is authoritative for this element row too.
+        } else if (textAncestorRow[row] !== 0) {
           declaredOverflow = declaredTextOverflowAt(row);
         } else {
           declaredOverflow = readSideTextOverflowFromStyleFields(info.record);
@@ -5038,7 +5102,10 @@ export function createRustLayout(options = {}) {
         }
         const transformPctFlags = transformPctFlagsForRow(info);
         if (transformPctFlags !== 0) fields.push([SIDE_FIELD.TRANSFORM_PCT_FLAGS, [transformPctFlags]]);
-        if (typeof info.verticalAlignRaw === 'string') {
+        // Rev1 word 122/123 wins over the AIRS field-20 fallback (M142):
+        // when the record carries a numeric vertical-align, the kernel
+        // applies it directly, so no legacy side payload is emitted.
+        if (typeof info.verticalAlignRaw === 'string' && rev1VerticalAlignUnit(info.words) === 0) {
           const vaPayload = sideVerticalAlignPayload(info.verticalAlignRaw);
           if (vaPayload) fields.push([SIDE_FIELD.VERTICAL_ALIGN, vaPayload]);
         }
