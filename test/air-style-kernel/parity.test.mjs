@@ -230,16 +230,50 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   // and the out-of-slice tables stay empty.
   for (const kind of [
     'gradients', 'shadows', 'transforms', 'clipShapes', 'filters', 'backdropFilters',
-    'backgroundLayers', 'textExtras', 'tableStyles', 'images',
+    'backgroundLayers', 'animations', 'textExtras', 'tableStyles', 'images',
   ]) {
     assert.ok(run.sideTables[kind].length > 0, `corpus must exercise side table ${kind}`);
   }
   assert.equal(run.sideTables.gridTracks.length, 0);
-  assert.equal(run.sideTables.animations.length, 0);
   assert.deepEqual(
     SIDE_TABLE_KIND.filter((k) => !Object.prototype.hasOwnProperty.call(run.sideTables, k)),
     [],
     'SST1 decode must expose all 12 side-table kinds',
+  );
+
+  // Slice 2 spot checks: radial/conic gradient kinds, edge-offset background
+  // position axes, and animation/transition rows are interned with the
+  // documented enum codes.
+  const gradientKinds = new Set(run.sideTables.gradients.map((g) => g.kind));
+  for (const kind of [1, 2, 3, 4, 5, 6]) {
+    assert.ok(gradientKinds.has(kind), `corpus must exercise gradient kind ${kind}`);
+  }
+  const bgLayers = run.sideTables.backgroundLayers.flatMap((row) => row.layers);
+  assert.ok(
+    bgLayers.some((layer) => layer.positionX.kind === 3 || layer.positionY.kind === 3),
+    'corpus must exercise 3/4-value edge+offset background positions',
+  );
+  assert.ok(
+    bgLayers.some((layer) => layer.positionX.pxTerm !== undefined || layer.positionY.pxTerm !== undefined),
+    'corpus must exercise percentage calc background-position offsets (linear + pxTerm)',
+  );
+  const animEntries = run.sideTables.animations.flatMap((row) => row.entries);
+  assert.ok(
+    animEntries.some((e) => e.entryKind === 1 && e.keyframesRef !== 0 && e.duration === 1 && e.easingKeyword === 1),
+    'animation entry for spin 1s linear is interned',
+  );
+  assert.ok(
+    animEntries.some((e) => e.entryKind === 1 && e.iterationKind === 2),
+    'infinite animation iteration kind is interned',
+  );
+  assert.ok(
+    animEntries.some((e) => e.entryKind === 2 && e.duration === 0.3 && e.easingKeyword === 2),
+    'transition entry opacity 0.3s ease is interned',
+  );
+  const transformRows = run.sideTables.transforms;
+  assert.ok(
+    transformRows.some((row) => row.matrix[1] !== 0 || row.matrix[2] !== 0),
+    'corpus must exercise rotate/skew transform matrices',
   );
 
   // Literal spot checks (independent of the parity comparison).

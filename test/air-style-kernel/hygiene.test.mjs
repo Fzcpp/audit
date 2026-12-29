@@ -17,6 +17,18 @@ import {
   STYLE_RECORD_V2_STRIDE_WORDS,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
+  SIDE_V2_ANIMATION_DIRECTION,
+  SIDE_V2_ANIMATION_ENTRY_KIND,
+  SIDE_V2_AXIS_KIND,
+  SIDE_V2_EASING_KEYWORD,
+  SIDE_V2_EASING_KIND,
+  SIDE_V2_FILL_MODE,
+  SIDE_V2_GRADIENT_KIND,
+  SIDE_V2_GRADIENT_SHAPE,
+  SIDE_V2_GRADIENT_SIZE,
+  SIDE_V2_ITERATION_KIND,
+  SIDE_V2_PLAY_STATE,
+  SIDE_V2_STEPS_POSITION,
   SIDE_TABLE_REF_WORD,
   SIDE_TABLE_KIND,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
@@ -145,4 +157,67 @@ test('M15 contract cross-check: STYLE_V2_WORD / units / enums / side refs / pain
   assert.equal(STYLE_V2_ENUM.alignment.normal, 8);
   assert.equal(STYLE_RECORD_V2_STRIDE_WORDS, 128);
   assert.ok(CONTRACT_RS.includes('pub const W_OPACITY_VALUE: usize = 84;'));
+});
+
+test('M15 slice2 contract cross-check: gradient / axis / animation enums match contract.rs', () => {
+  const eq = (rustName, value, label) => {
+    assert.equal(rustConst(rustName), value, `${label}: contract.rs ${rustName} must equal ${value}`);
+  };
+  // Gradient kinds / shape / size
+  eq('GRADIENT_KIND_LINEAR', SIDE_V2_GRADIENT_KIND.linear, 'gradient kind linear');
+  eq('GRADIENT_KIND_RADIAL', SIDE_V2_GRADIENT_KIND.radial, 'gradient kind radial');
+  eq('GRADIENT_KIND_CONIC', SIDE_V2_GRADIENT_KIND.conic, 'gradient kind conic');
+  eq('GRADIENT_KIND_REPEATING_LINEAR', SIDE_V2_GRADIENT_KIND.repeatingLinear, 'gradient kind repeatingLinear');
+  eq('GRADIENT_KIND_REPEATING_RADIAL', SIDE_V2_GRADIENT_KIND.repeatingRadial, 'gradient kind repeatingRadial');
+  eq('GRADIENT_KIND_REPEATING_CONIC', SIDE_V2_GRADIENT_KIND.repeatingConic, 'gradient kind repeatingConic');
+  eq('GRADIENT_SHAPE_UNSET', SIDE_V2_GRADIENT_SHAPE.unset, 'gradient shape unset');
+  eq('GRADIENT_SHAPE_CIRCLE', SIDE_V2_GRADIENT_SHAPE.circle, 'gradient shape circle');
+  eq('GRADIENT_SHAPE_ELLIPSE', SIDE_V2_GRADIENT_SHAPE.ellipse, 'gradient shape ellipse');
+  eq('GRADIENT_SIZE_UNSET', SIDE_V2_GRADIENT_SIZE.unset, 'gradient size unset');
+  eq('GRADIENT_SIZE_CLOSEST_SIDE', SIDE_V2_GRADIENT_SIZE.closestSide, 'gradient size closestSide');
+  eq('GRADIENT_SIZE_FARTHEST_SIDE', SIDE_V2_GRADIENT_SIZE.farthestSide, 'gradient size farthestSide');
+  eq('GRADIENT_SIZE_CLOSEST_CORNER', SIDE_V2_GRADIENT_SIZE.closestCorner, 'gradient size closestCorner');
+  eq('GRADIENT_SIZE_FARTHEST_CORNER', SIDE_V2_GRADIENT_SIZE.farthestCorner, 'gradient size farthestCorner');
+  eq('GRADIENT_SIZE_EXPLICIT', SIDE_V2_GRADIENT_SIZE.explicit, 'gradient size explicit');
+  // Axis kinds (3 = edgeOffset for 3/4-value positions)
+  eq('AXIS_KIND_UNSET', SIDE_V2_AXIS_KIND.unset, 'axis kind unset');
+  eq('AXIS_KIND_KEYWORD', SIDE_V2_AXIS_KIND.keyword, 'axis kind keyword');
+  eq('AXIS_KIND_LENGTH', SIDE_V2_AXIS_KIND.length, 'axis kind length');
+  eq('AXIS_KIND_EDGE_OFFSET', SIDE_V2_AXIS_KIND.edgeOffset, 'axis kind edgeOffset');
+  // Animation / transition entries
+  eq('ANIM_ENTRY_ANIMATION', SIDE_V2_ANIMATION_ENTRY_KIND.animation, 'animation entry kind');
+  eq('ANIM_ENTRY_TRANSITION', SIDE_V2_ANIMATION_ENTRY_KIND.transition, 'transition entry kind');
+  eq('EASING_KIND_UNSET', SIDE_V2_EASING_KIND.unset, 'easing kind unset');
+  eq('EASING_KIND_KEYWORD', SIDE_V2_EASING_KIND.keyword, 'easing kind keyword');
+  eq('EASING_KIND_CUBIC_BEZIER', SIDE_V2_EASING_KIND.cubicBezier, 'easing kind cubicBezier');
+  eq('EASING_KIND_STEPS', SIDE_V2_EASING_KIND.steps, 'easing kind steps');
+  eq('EASING_KEYWORD_LINEAR', SIDE_V2_EASING_KEYWORD.linear, 'easing keyword linear');
+  eq('EASING_KEYWORD_EASE', SIDE_V2_EASING_KEYWORD.ease, 'easing keyword ease');
+  eq('EASING_KEYWORD_EASE_IN', SIDE_V2_EASING_KEYWORD.easeIn, 'easing keyword easeIn');
+  eq('EASING_KEYWORD_EASE_OUT', SIDE_V2_EASING_KEYWORD.easeOut, 'easing keyword easeOut');
+  eq('EASING_KEYWORD_EASE_IN_OUT', SIDE_V2_EASING_KEYWORD.easeInOut, 'easing keyword easeInOut');
+  eq('EASING_KEYWORD_STEP_START', SIDE_V2_EASING_KEYWORD.stepStart, 'easing keyword stepStart');
+  eq('EASING_KEYWORD_STEP_END', SIDE_V2_EASING_KEYWORD.stepEnd, 'easing keyword stepEnd');
+  eq('STEPS_JUMP_START', SIDE_V2_STEPS_POSITION.jumpStart, 'steps position jumpStart');
+  eq('STEPS_JUMP_END', SIDE_V2_STEPS_POSITION.jumpEnd, 'steps position jumpEnd');
+  eq('STEPS_JUMP_NONE', SIDE_V2_STEPS_POSITION.jumpNone, 'steps position jumpNone');
+  eq('STEPS_JUMP_BOTH', SIDE_V2_STEPS_POSITION.jumpBoth, 'steps position jumpBoth');
+  eq('STEPS_START', SIDE_V2_STEPS_POSITION.start, 'steps position start');
+  eq('STEPS_END', SIDE_V2_STEPS_POSITION.end, 'steps position end');
+  eq('ITERATION_KIND_UNSET', SIDE_V2_ITERATION_KIND.unset, 'iteration kind unset');
+  eq('ITERATION_KIND_FINITE', SIDE_V2_ITERATION_KIND.finite, 'iteration kind finite');
+  eq('ITERATION_KIND_INFINITE', SIDE_V2_ITERATION_KIND.infinite, 'iteration kind infinite');
+  eq('ANIM_DIRECTION_UNSET', SIDE_V2_ANIMATION_DIRECTION.unset, 'animation direction unset');
+  eq('ANIM_DIRECTION_NORMAL', SIDE_V2_ANIMATION_DIRECTION.normal, 'animation direction normal');
+  eq('ANIM_DIRECTION_REVERSE', SIDE_V2_ANIMATION_DIRECTION.reverse, 'animation direction reverse');
+  eq('ANIM_DIRECTION_ALTERNATE', SIDE_V2_ANIMATION_DIRECTION.alternate, 'animation direction alternate');
+  eq('ANIM_DIRECTION_ALTERNATE_REVERSE', SIDE_V2_ANIMATION_DIRECTION.alternateReverse, 'animation direction alternateReverse');
+  eq('FILL_MODE_UNSET', SIDE_V2_FILL_MODE.unset, 'fill mode unset');
+  eq('FILL_MODE_NONE', SIDE_V2_FILL_MODE.none, 'fill mode none');
+  eq('FILL_MODE_FORWARDS', SIDE_V2_FILL_MODE.forwards, 'fill mode forwards');
+  eq('FILL_MODE_BACKWARDS', SIDE_V2_FILL_MODE.backwards, 'fill mode backwards');
+  eq('FILL_MODE_BOTH', SIDE_V2_FILL_MODE.both, 'fill mode both');
+  eq('PLAY_STATE_UNSET', SIDE_V2_PLAY_STATE.unset, 'play state unset');
+  eq('PLAY_STATE_RUNNING', SIDE_V2_PLAY_STATE.running, 'play state running');
+  eq('PLAY_STATE_PAUSED', SIDE_V2_PLAY_STATE.paused, 'play state paused');
 });

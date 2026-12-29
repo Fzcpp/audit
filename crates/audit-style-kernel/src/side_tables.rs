@@ -7,10 +7,12 @@
 //! canonical JSON key). `SST1` is the prototype binary dump used by the Node
 //! parity test to compare Rust rows against the JS emitter's raw tables.
 //!
-//! Implemented tables: gradients (linear), shadows, transforms, clipShapes,
-//! filters, backdropFilters, backgroundLayers, textExtras, tableStyles,
-//! images. `gridTracks` and `animations` stay empty in this slice (documented
-//! in the crate README; nodes needing them report a typed row error).
+//! Implemented tables: gradients (linear / radial / conic and their repeating
+//! forms), shadows, transforms (incl. rotate/skew), clipShapes, filters,
+//! backdropFilters, backgroundLayers (incl. 3/4-value edge-offset positions),
+//! animations (animation + transition entries), textExtras, tableStyles,
+//! images. `gridTracks` stays empty in this slice (documented in the crate
+//! README; nodes needing it report a typed row error).
 
 pub const SST1_MAGIC: [u8; 4] = *b"SST1";
 pub const SST1_VERSION: u32 = 1;
@@ -227,6 +229,34 @@ pub struct ImagesRow {
     pub object_position_y: AxisPos,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationEntryRow {
+    pub entry_kind: u32,
+    pub keyframes_ref: u32,
+    pub property_id: u32,
+    pub duration: f64,
+    pub delay: f64,
+    pub easing_kind: u32,
+    pub easing_keyword: u32,
+    pub bezier_x1: f64,
+    pub bezier_y1: f64,
+    pub bezier_x2: f64,
+    pub bezier_y2: f64,
+    pub steps_count: u32,
+    pub steps_position: u32,
+    pub iteration_kind: u32,
+    pub iteration_count: f64,
+    pub direction: u32,
+    pub fill_mode: u32,
+    pub play_state: u32,
+    pub easing_stops: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimationsRow {
+    pub entries: Vec<AnimationEntryRow>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SideTablesSnapshot {
     gradients: usize,
@@ -236,11 +266,14 @@ pub struct SideTablesSnapshot {
     filters: usize,
     backdrop_filters: usize,
     background_layers: usize,
+    animations: usize,
     text_extras: usize,
     table_styles: usize,
     images: usize,
     resources: usize,
     font_families: usize,
+    keyframes: usize,
+    properties: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -252,11 +285,14 @@ pub struct SideTables {
     pub filters: Vec<FiltersRow>,
     pub backdrop_filters: Vec<FiltersRow>,
     pub background_layers: Vec<BackgroundLayersRow>,
+    pub animations: Vec<AnimationsRow>,
     pub text_extras: Vec<TextExtrasRow>,
     pub table_styles: Vec<TableStylesRow>,
     pub images: Vec<ImagesRow>,
     pub resources: Vec<String>,
     pub font_families: Vec<String>,
+    pub keyframes: Vec<String>,
+    pub properties: Vec<String>,
 }
 
 impl SideTables {
@@ -281,6 +317,9 @@ impl SideTables {
     pub fn intern_background_layers(&mut self, row: BackgroundLayersRow) -> u32 {
         intern_row(&mut self.background_layers, row)
     }
+    pub fn intern_animations(&mut self, row: AnimationsRow) -> u32 {
+        intern_row(&mut self.animations, row)
+    }
     pub fn intern_text_extras(&mut self, row: TextExtrasRow) -> u32 {
         intern_row(&mut self.text_extras, row)
     }
@@ -296,6 +335,12 @@ impl SideTables {
     pub fn intern_font_family(&mut self, value: &str) -> u32 {
         intern_string(&mut self.font_families, value)
     }
+    pub fn intern_keyframes(&mut self, value: &str) -> u32 {
+        intern_string(&mut self.keyframes, value)
+    }
+    pub fn intern_property(&mut self, value: &str) -> u32 {
+        intern_string(&mut self.properties, value)
+    }
     pub fn row_counts(&self) -> [usize; SIDE_TABLE_COUNT] {
         [
             self.gradients.len(),
@@ -306,7 +351,7 @@ impl SideTables {
             self.backdrop_filters.len(),
             self.background_layers.len(),
             0,
-            0,
+            self.animations.len(),
             self.text_extras.len(),
             self.table_styles.len(),
             self.images.len(),
@@ -322,11 +367,14 @@ impl SideTables {
             filters: self.filters.len(),
             backdrop_filters: self.backdrop_filters.len(),
             background_layers: self.background_layers.len(),
+            animations: self.animations.len(),
             text_extras: self.text_extras.len(),
             table_styles: self.table_styles.len(),
             images: self.images.len(),
             resources: self.resources.len(),
             font_families: self.font_families.len(),
+            keyframes: self.keyframes.len(),
+            properties: self.properties.len(),
         }
     }
 
@@ -340,11 +388,14 @@ impl SideTables {
         self.filters.truncate(snapshot.filters);
         self.backdrop_filters.truncate(snapshot.backdrop_filters);
         self.background_layers.truncate(snapshot.background_layers);
+        self.animations.truncate(snapshot.animations);
         self.text_extras.truncate(snapshot.text_extras);
         self.table_styles.truncate(snapshot.table_styles);
         self.images.truncate(snapshot.images);
         self.resources.truncate(snapshot.resources);
         self.font_families.truncate(snapshot.font_families);
+        self.keyframes.truncate(snapshot.keyframes);
+        self.properties.truncate(snapshot.properties);
     }
 }
 
@@ -544,9 +595,37 @@ pub fn serialize_side_tables(tables: &SideTables) -> Vec<u8> {
             s.u32(layer.attachment);
         }
     }
-    // gridTracks (7), animations (8): empty in this slice
+    // gridTracks (7): empty in this slice
     s.u32(0);
-    s.u32(0);
+    // animations (8)
+    s.u32(tables.animations.len() as u32);
+    for row in &tables.animations {
+        s.u32(row.entries.len() as u32);
+        for e in &row.entries {
+            s.u32(e.entry_kind);
+            s.u32(e.keyframes_ref);
+            s.u32(e.property_id);
+            s.f64(e.duration);
+            s.f64(e.delay);
+            s.u32(e.easing_kind);
+            s.u32(e.easing_keyword);
+            s.f64(e.bezier_x1);
+            s.f64(e.bezier_y1);
+            s.f64(e.bezier_x2);
+            s.f64(e.bezier_y2);
+            s.u32(e.steps_count);
+            s.u32(e.steps_position);
+            s.u32(e.iteration_kind);
+            s.f64(e.iteration_count);
+            s.u32(e.direction);
+            s.u32(e.fill_mode);
+            s.u32(e.play_state);
+            s.u32(e.easing_stops.len() as u32);
+            for v in &e.easing_stops {
+                s.f64(*v);
+            }
+        }
+    }
     // textExtras (9)
     s.u32(tables.text_extras.len() as u32);
     for row in &tables.text_extras {

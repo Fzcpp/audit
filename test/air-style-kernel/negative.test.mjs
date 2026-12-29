@@ -41,6 +41,7 @@ test('M15 unsupported features yield NODE_ERR_UNSUPPORTED (2) per row without po
     { selector: '.rot', declarations: { transform: 'rotate(30deg)' } },
     { selector: '.anim', declarations: { animation: 'spin 1s linear' } },
     { selector: '.gridt', declarations: { display: 'grid', 'grid-template-columns': '1fr 1fr' } },
+    { selector: '.gridrows', declarations: { 'grid-auto-rows': '40px' } },
     { selector: '.calc-env', declarations: { width: 'env(safe-area-inset-top)' } },
   ];
   const root = doc([
@@ -48,6 +49,7 @@ test('M15 unsupported features yield NODE_ERR_UNSUPPORTED (2) per row without po
     el('div', { className: 'rot' }),
     el('div', { className: 'anim' }),
     el('div', { className: 'gridt' }),
+    el('div', { className: 'gridrows' }),
     el('div', { className: 'calc-env' }),
   ]);
   const run = await runKernel(
@@ -65,7 +67,10 @@ test('M15 unsupported features yield NODE_ERR_UNSUPPORTED (2) per row without po
   assert.equal(run.records[okIdx][93], 0x3f800000);
   assert.equal(run.records[okIdx][7], 1);
   assert.equal(run.records[okIdx][8], 0x41200000);
-  for (const cls of ['rot', 'anim', 'gridt', 'calc-env']) {
+  // rotate / animation are supported in slice 2 and resolve with error 0.
+  assert.equal(run.errors[byClass.get('rot')], 0, 'rotate transform resolves');
+  assert.equal(run.errors[byClass.get('anim')], 0, 'animation resolves');
+  for (const cls of ['gridt', 'gridrows', 'calc-env']) {
     const idx = byClass.get(cls);
     assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
     assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
@@ -97,22 +102,14 @@ test('M15 invalid APR1/tree inputs are rejected atomically (previous rules/tree 
   assert.equal(badRulesRun.nodeCount, 0);
 });
 
-test('M15 P2-2: out-of-slice value families fail closed (error 2, zeroed rows)', async () => {
+test('M15 slice2: remaining out-of-slice grid template families fail closed (error 2, zeroed rows)', async () => {
   const cases = [
-    ['hsl', { color: 'hsl(120 100% 50%)' }],
-    ['hwb', { 'background-color': 'hwb(120 0% 0%)' }],
-    ['lab', { color: 'lab(50% 40 59.5)' }],
-    ['mix', { color: 'color-mix(in srgb, red 50%, blue)' }],
-    ['colorfn', { color: 'color(display-p3 1 0 0)' }],
-    ['radial', { 'background-image': 'radial-gradient(circle, #ff0000, #0000ff)' }],
-    ['radial-rep', { 'background-image': 'repeating-radial-gradient(circle, red, blue 10px)' }],
-    ['conic', { 'background-image': 'conic-gradient(red, blue)' }],
-    ['objpos3', { 'object-position': 'left 10px top' }],
-    ['objpos4', { 'object-position': 'left 10px top 20px' }],
-    ['hsl-stop', { 'background-image': 'linear-gradient(90deg, hsl(0 100% 50%), blue)' }],
-    ['hsl-shadow', { 'box-shadow': '1px 1px hsl(0 100% 50%)' }],
-    ['hsl-border', { border: '1px solid hsl(0 100% 50%)' }],
-    ['hsl-fill', { 'text-fill-color': 'hsl(0 100% 50%)' }],
+    ['grid-cols', { display: 'grid', 'grid-template-columns': '1fr 1fr' }],
+    ['grid-rows', { display: 'grid', 'grid-template-rows': '1fr 2fr' }],
+    ['grid-auto-rows', { 'grid-auto-rows': 'minmax(10px, 1fr)' }],
+    ['grid-auto-cols', { 'grid-auto-columns': '50px' }],
+    ['grid-rows-fr', { 'grid-template-rows': '1fr' }],
+    ['ok', { color: '#00ff00', display: 'block' }],
   ];
   const rules = cases.map(([cls, declarations], i) => ({
     selector: '.' + cls,
@@ -129,11 +126,12 @@ test('M15 P2-2: out-of-slice value families fail closed (error 2, zeroed rows)',
   for (const { node, index } of elementNodeIndices(root)) {
     byClass.set(node.className, index);
   }
-  for (const [cls] of cases) {
+  for (const [cls] of cases.slice(0, -1)) {
     const idx = byClass.get(cls);
     assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
     assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
   }
+  assert.equal(run.errors[byClass.get('ok')], 0, 'supported sibling still resolves');
 });
 
 test('M15 r2 P2-1: env() in non-custom declarations fails closed (error 2, zeroed rows)', async () => {
@@ -211,14 +209,18 @@ test('M15 P2-2: mid-emit error rolls back interned side rows (no orphans in SST1
       selector: '.orphan',
       declarations: {
         'background-image': 'linear-gradient(90deg, #ff0000, #00ff00)',
-        'background-position': 'left 10px top',
+        'background-repeat': 'bogus',
       },
     },
   ];
   const root = doc([el('div', { className: 'orphan' })]);
   const run = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT }));
   assert.equal(run.status, 0);
-  assert.equal(run.errors[1], 2, '3/4-value background-position reports error 2');
+  // JS `style-record-v2-emit.mjs` throws RangeError for an unknown
+  // background-repeat keyword; the kernel reports the typed
+  // NODE_ERR_NON_REPRESENTABLE (1) row error after it already interned the
+  // gradient row.
+  assert.equal(run.errors[1], 1, 'invalid background-repeat reports error 1');
   assert.ok(run.records[1].every((w) => w === 0), 'record must stay zeroed');
   assert.deepEqual(run.sideTables.gradients, [], 'no orphan gradient row after rollback');
   assert.deepEqual(run.sideTables.backgroundLayers, [], 'no orphan backgroundLayers row');

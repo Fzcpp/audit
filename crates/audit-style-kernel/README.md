@@ -1,4 +1,4 @@
-# audit-style-kernel (PoC, Slice 1 — prototype, not wired to the runtime)
+# audit-style-kernel (PoC, Slice 1 + Slice 2 value families — prototype, not wired to the runtime)
 
 Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
 
@@ -13,19 +13,43 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   `!important`, inline declarations, custom properties + `var()` fallback,
   longhand expansion for `margin/padding/inset/border-width/border-radius/
   border/border-<side>/overflow/flex/gap/text-stroke`, CSS-wide keywords,
-  inherited property propagation. `display:grid` + grid-related declarations
-  are out of slice and report the typed row error `2` when they need grid side
-  rows.
+  inherited property propagation. `grid-template-columns/rows` and
+  `grid-auto-columns/rows` with non-`none` values are out of slice and report
+  the typed row error `2`.
 - **StyleRecord v2 128-word emission** (identical word layout to
   `src/air-contracts/style-record-v2.mjs` + the paint/font words 86..107 and
   side refs 108..119 from `src/air-style/style-record-v2-emit.mjs`) and
   **typed side tables** (raw row shapes, canonical dedup, 1-based ids):
-  implemented in this slice: `gradients` (linear / repeating-linear),
-  `shadows` (box/text/combined), `transforms`, `clipShapes` (polygon/inset/
-  circle/ellipse), `filters`, `backdropFilters`, `backgroundLayers`
-  (gradient / url layers, size/position/repeat/clip/origin/attachment),
-  `textExtras`, `tableStyles`, `images`. `gridTracks` and `animations` stay
-  empty in this slice.
+  implemented: `gradients` (linear / repeating-linear / radial / repeating-
+  radial / conic / repeating-conic), `shadows` (box/text/combined),
+  `transforms` (translate/scale/rotate/rotate3d/rotateX/Y/Z/skew/skewX/skewY/
+  matrix/matrix3d with 2D projection), `clipShapes` (polygon/inset/circle/
+  ellipse), `filters`, `backdropFilters`, `backgroundLayers` (gradient / url
+  layers, size/position incl. 3/4-value edge+offset positions/repeat/clip/
+  origin/attachment), `animations` (animation + transition entries with
+  keyframes/property string ids), `textExtras`, `tableStyles`, `images`.
+  `gridTracks` stays empty in this slice.
+- **Slice 2 value families** (parity against `src/air-style/values.mjs` +
+  `style-record-v2-emit.mjs`):
+  - color functions: `hsl()/hsla()/hwb()/lab()/lch()/oklab()/oklch()/color()`
+    (`srgb`, `srgb-linear`, `display-p3`) and `color-mix()` (interpolation
+    spaces `srgb`, `srgb-linear`, `lab`, `lch`, `oklab`, `oklch`, `hsl`,
+    `hwb`; `shorter/longer/increasing/decreasing hue`; nested `color-mix()`;
+    `currentcolor`; `calc()`/`clamp()` percentage arguments; alpha), in every
+    color-bearing declaration (color, background/border/outline/shadow/filter/
+    text-fill/text-stroke/gradient stops);
+  - `radial-gradient()` / `conic-gradient()` families (shape/size/extent
+    keywords, explicit radii lengths, `at <position>` centers, `from <angle>`
+    conic start, repeating forms) in `background*` declarations and gradient
+    side rows;
+  - `rotate`/`rotate3d`/`rotateX`/`rotateY`/`rotateZ`/`skew`/`skewX`/`skewY`
+    transform functions (exact 2D projection, incl. `matrix3d`);
+  - 3/4-value `background-position` edge+offset forms (`left 10px top`,
+    `right 10% bottom 20px`), including percentage `calc()` offsets represented
+    on axis kind 3 (`edgeOffset`) with `pxTerm` (linear unit);
+  - `animation`/`transition` declarations and their longhands → `animations`
+    side table (effect/duration/delay/easing/cubic-bezier/steps/iteration/
+    direction/fill/play-state).
 
 No runtime wiring: `StyleResolver` / `resolver.mjs` / `selector.mjs` /
 `style-record-v2-emit.mjs` are untouched. Nothing here is wired into
@@ -39,19 +63,11 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
 - `1` non-representable in the rev-0 128-word schema (e.g. unresolved
   percentage `calc()` flex-basis decomposition, `linear` length with a nonzero
   percentage and px term in a side row whose fixed `SideLength` row has no
-  `pxTerm` slot, non-finite values)
+  `pxTerm` slot, non-finite values, invalid `background-repeat`/`background-
+  origin`/`background-attachment` keywords that the JS emitter rejects with a
+  `RangeError`)
 - `2` unsupported feature (the JS resolver supports these families, so the
   kernel reports the typed row error instead of silently diverging):
-  - `rotate`/`skew` transforms;
-  - `radial-gradient()` / `conic-gradient()` families (including vendor-prefixed
-    and `repeating-` forms) in `background*` declarations;
-  - color functions outside the supported subset — `hsl()/hsla()/hwb()/lab()/
-    lch()/oklab()/oklch()/color()/color-mix()` — in any matched color-bearing
-    declaration (`color`, `*-color`, `border*`/`background*`/`outline*`
-    shorthands, `box-shadow`, `text-shadow`, `filter`, `backdrop-filter`,
-    `text-stroke*`, gradient stop colors). Matched declarations that a
-    higher-priority declaration later overrides still count
-    (fail-closed over-approximation);
   - `env()` in any non-custom declaration value — inside `calc()`, unknown-name
     `env(name, fallback)` forms, shorthands, unit-slot properties
     (`left/top/right/bottom/width/height/min-*/max-*`), side-table properties
@@ -60,9 +76,6 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
     and values produced by `var()` substitution from custom properties. An
     unreferenced custom property holding `env()` stays error `0`, matching the
     JS resolver;
-  - 3/4-value `object-position` (`left 10px top`, `left 10px top 20px`);
-  - `background-position` 3/4-value edge+offset forms (detected during emit);
-  - `animation`/`transition` declarations (+ longhands);
   - grid track templates/auto tracks with non-`none` values
     (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
     `grid-auto-columns`); other `grid-*` longhands (`grid-column`, `grid-row`,
@@ -72,7 +85,7 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
 
 Rows with an error keep the previous zeroed record (no partial/silent data).
 If an emit-time error happens after a node already interned side-table rows
-(e.g. a gradient followed by a 3/4-value `background-position`), the rows are
+(e.g. a gradient followed by an invalid `background-repeat`), the rows are
 rolled back so the SST1 side-table dump contains no orphan rows.
 
 ### Parity-safe invalid values (no row error)
@@ -84,9 +97,15 @@ corpus):
 - `caption-side` keywords outside `top/bottom/left/right` (e.g. `top-outside`);
 - unknown CSS length units (e.g. `width: 2rch`); both sides support only
   `px/em/rem/ch/%/vw/vh`, unitless zero and `calc()`;
+- 3/4-value `object-position` (`left 10px top`, `left 10px top 20px`): JS
+  `parseObjectPosition` accepts at most 2 tokens, so the declaration is
+  dropped and the default `50% 50%` applies on both sides;
+- invalid `object-fit`, `clip-path` and malformed `animation`/`transition`
+  values dropped by the JS side-table filters (e.g. `animation: spin 1s 2s 3s`,
+  `animation: spin 1s steps(1, jump-none)`, `transition: opacity 1s 2s 3s`);
 - other invalid length/color values dropped by the JS side-table filters.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~400 KB)
+## ABI (wasm32-unknown-unknown, 0 imports, ~506 KB)
 
 Exports (`air_style_*` namespace):
 
@@ -142,9 +161,7 @@ CARGO_TARGET_DIR=target cargo test --offline --locked            # Rust unit tes
 CARGO_TARGET_DIR=target cargo build --release --offline --locked --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/audit_style_kernel.wasm dist/audit_style_kernel.wasm
 cd ../..
-node --test test/air-style-kernel/parity.test.mjs \
-            test/air-style-kernel/hygiene.test.mjs \
-            test/air-style-kernel/negative.test.mjs
+node --test test/air-style-kernel/*.test.mjs
 ```
 
 (Note: Node 24's `node --test` takes file/glob arguments; pass
@@ -156,17 +173,27 @@ node --test test/air-style-kernel/parity.test.mjs \
   selector incl. per-node `:has`/complex state pseudos, cascade incl.
   fail-closed unsupported value families and `env()` in non-custom
   declarations, emit, side-table interning/serialization/snapshot rollback).
-- `node --test test/air-style-kernel/*.test.mjs`: 13 passed / 0 failed:
+- `node --test test/air-style-kernel/*.test.mjs`: 14 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
   - corpus parity: 128-word StyleRecord v2 rows for every element node +
-    decoded v2 views + raw side tables (10 implemented tables, all
-    non-empty) deep-equal to JS `StyleResolver` + `style-record-v2-emit.mjs`
-    on the supported corpus nodes (corpus includes
-    `.anchor:has(.child:hover)`, `.hover-host:hover .hover-guest`, and
-    parity-safe invalid values `.bad-unit` / `.table-bad` / `.objfit-bad` /
-    `.objpos-bad` / `.clip-bad`); the four fail-closed `env()` corpus nodes
+    decoded v2 views + raw side tables (11 implemented tables, all non-empty:
+    gradients with kinds 1..6, shadows, transforms incl. rotate/skew matrices,
+    clipShapes, filters, backdropFilters, backgroundLayers incl. edge-offset
+    position axes and linear `pxTerm` offsets, animations with animation +
+    transition entries, textExtras, tableStyles, images) deep-equal to JS
+    `StyleResolver` + `style-record-v2-emit.mjs` on the supported corpus
+    nodes; the corpus includes color functions (`hsl/hsla/hwb/lab/lch/oklab/
+    oklch/color(srgb|srgb-linear|display-p3)/color-mix` incl. nested,
+    `currentcolor`, `calc`/`clamp`, gradients/shadows/borders/fill), radial
+    and conic gradients (default/circle/at/ellipse/size keywords/explicit
+    radii/repeating/conic from/at/repeating), 3/4-value `background-position`
+    forms, rotate/skew/matrix3d transforms, animation/transition shorthands +
+    longhands + invalid values, `.anchor:has(.child:hover)`,
+    `.hover-host:hover .hover-guest`, and parity-safe invalid values
+    `.bad-unit` / `.table-bad` / `.objfit-bad` / `.objpos-bad` / `.clip-bad`
+    / `.obj-pos3` / `.obj-pos4`; the four fail-closed `env()` corpus nodes
     (`.env-calc`, `.env-fallback`, `.env-filter`, `.env-var`) assert Rust row
     error `2` + zeroed record while JS resolves the values (spot checks:
     JS `padding-left: calc(10px + env(safe-area-inset-left))` = 10px, JS
@@ -176,22 +203,23 @@ node --test test/air-style-kernel/parity.test.mjs \
   - determinism: repeated runs/fresh sessions produce identical bytes;
   - hygiene: wasm 0 imports, expected `air_style_*` export surface (incl.
     `air_style_input_ptr`), JS ↔ `contract.rs` word/unit/enum/ref
-    cross-check;
+    cross-check plus slice-2 enum cross-check (gradient kind/shape/size, axis
+    kind, animation easing/steps/iteration/direction/fill/play state);
   - fail-closed negatives: unsupported nodes report error 2 with zeroed rows
-    while supported siblings still resolve; out-of-slice value families
-    (hsl/hwb/lab/color-mix/color(), radial/conic gradients, 3/4-value
-    object-position, hsl in gradient stops/shadows/border shorthands) report
-    error 2; `env()` in non-custom declarations (pad/margin/gap/border/
-    radius/letter-spacing/flex/font/line-height/filter/backdrop-filter/
-    shadow/transform/clip-path/object-position/unit slots, including
-    `calc()` and `var()`-resolved values) reports error 2 + zeroed rows;
-    an unreferenced custom property holding `env()` and parity-safe invalid
-    values stay error 0; mid-emit error rolls back interned side rows (no
-    SST1 orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap)
-    and `air_style_input_ptr` matches `air_style_input_ensure`; invalid
-    APR1/tree rejected atomically.
-- wasm artifact: `dist/audit_style_kernel.wasm` (400,394 B, sha256
-  `a7fc611c6d0e1997e45b04993baa8249d102badf862610e4bf902189a00a4370`),
+    while supported siblings still resolve; remaining out-of-slice grid
+    template/auto track families report error 2; `env()` in non-custom
+    declarations (pad/margin/gap/border/radius/letter-spacing/flex/font/
+    line-height/filter/backdrop-filter/shadow/transform/clip-path/object-
+    position/unit slots, including `calc()` and `var()`-resolved values)
+    reports error 2 + zeroed rows; an unreferenced custom property holding
+    `env()` and parity-safe invalid values stay error 0; mid-emit error
+    (`background-repeat: bogus` after a gradient row was interned; error 1,
+    JS emitter throws RangeError) rolls back interned side rows (no SST1
+    orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap) and
+    `air_style_input_ptr` matches `air_style_input_ensure`; invalid APR1/tree
+    rejected atomically.
+- wasm artifact: `dist/audit_style_kernel.wasm` (506,575 B, sha256
+  `fd6d64ec6498768c2d5a5530527dcceac74cc435961b563c073937291e6422fa`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`); an offline rebuild in a clean temp `CARGO_TARGET_DIR` is
   byte-identical.
