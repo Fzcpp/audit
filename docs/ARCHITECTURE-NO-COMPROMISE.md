@@ -23,6 +23,8 @@
 > - **M1503/M1505 已移植进 Rust 主线并经 #268 硬切接入运行链**：语义经 PR #262 `d0f6bcd7` 移植进 Rust `layout/`，PR #268 `ea89f23d` 以 `rust-layout.mjs` 适配器切运行时布局（`js-layout.mjs` 退出运行时与 wx bundle，文件仍在磁盘待删），旧 JS archive 分支仅作历史参考，不再按原 JS 形态合入；移植内容与残余见上 Phase C 行。
 > - **M1511 已被 Phase D 吸收合入**：backdrop pass 顺序 / 分段防自模糊 / fail-closed 语义经 PR #264 `70a79dbd` 统一 pass 图吸收（原分支 `feat/backdrop-filter-pass-order-and-no-self-b` @ `cf32bc5b` 仅作历史参考，GitHub `archive/*` 归档分支同样仅历史）；`V2LayoutDriver` 收尾已由 PR #266 `745dad4f` 补完合入（导出 59），不再在途。
 > - **当前在途（不记为完成）**：Phase E JS 死代码清扫（删 `js-layout.mjs`/`lk2`/`layout-l2`/`layout-scheduler`/`text-l1`/`font-shaper-rs`/`font-authority`/`text-pack`/`wx-mount-pipeline` 与旧测试、`browser-host.getIsolatedWebGL2Context`；范围外遗留 `test/font-authority` 等随后续清理 PR 删除）；真实 Chrome Phase C 像素验证在途（另有 agent 在验证）；预烘焙默认收尾（APR1/模板/FontAsset 默认）未做。
+> **【wave3 增补（2026-12-29，PR #272–#290，基线 `91e94d153`；本节 supersede 上方状态栏中「Phase E JS 清扫在途 / 预烘焙默认未做 / wasm 790,070 B」等当期表述，历史行保留作快照）】** 已合入 PR：#272 Chrome canary 修复（`beedc3fde`）、#273 Rust flex 固有宽修复 `intrinsic_width_uncached`（`a4c42aca2`，wasm **790,805 B / 37 exports / 0 imports**，sha256 `0d57e72d1105497bac4ae4723f46b76d7e94c9273704e6268b8bc58bfc2bd52d`）、#274 Phase E JS 清扫（`5fe21f159`，删 372 文件、−178k 行，含 `js-layout`/`lk2`/`font-shaper-rs`/`text-l1`/`font-authority`/`text-pack`/`render-plan-soa`/`wx-mount-pipeline`/`kernel` 等，bundle 3,951,820 B / 92 modules）、#275 group-FBO composite hook（`8d05be565`）、#276 基线红测修复（`cde71a6a9`）、#277 F-1 assembly FontAsset 透传（`1295bc372`）、#278 F-2 Web boot FontAsset 归一化/取字节/转发（`f592750fd`，错误码 `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` 字面常量）、#279 stencil 单一实现（`8e6c171bc`，按 hunk 回退 #265 内联版并恢复 `stencil-clip.mjs` 栈实现、保留空区域 NEVER 语义，bundle 4,006,686 B / 96 loaded / 93 bundled）、#280 F-0（`764543a76`）、#281 F-1 死目录（`f309de3e3`）、#282 wx APR1 预烘焙链（`7d58363de`）、#283 F-5a（`52153102a`）、#284 F-6a（`43fae765a`）、#285 F-3a（`5e94a4e40`）、#286 F-6b（`92e79d552`）、#287 F-5b（`e4b133a76`）、#288 wx FontAsset 预烘焙链（`34be10271`）、#289 F-6c（`6fff5558a`）、PR #290 F-7（分支头 `91e94d153`，本批即将合入；工具侧内联 `tools/wx-build/air1-container.mjs` 568 行并删 `src/ir`/`src/ir-loader`/`tools/compiler`/`tools/state-baker` 及退役 wx-mount 三文件与 4 测试，字节等价 golden 测试通过）【代码实证】。
+> **Phase F 预烘焙默认化（wx 侧已落地）**：#282 `build-wx` 自动烘焙 `rules.apr1` + `keyframes.json`（`@keyframes` 旁路 sidecar，APR1 v1 格式未变；`--site`/`siteDir` 优先，inline/synthetic 烘焙 inline `<style>`、外链 `<link>` 硬失败；manifest 记 sha256/bytes/ruleCount/diagnostics/sourceCssSha256 与 keyframes；`wx-entry.bootGame` 默认 fail-closed 读 rules/keyframes，仅显式 `allowCssTextCompile:true` 走旧文本；`wx-air-boot` 转发并跳过 collectStyleTexts；主包 `.apr1` 判负 `PRECOMPILED_RULES_IN_MAIN_PACKAGE`）；#288 `build-wx` 在 host TTF + site 时自动烘焙 `font.faf1`（`kernScope:'ascii+common'`、`kernTopN:512`，漏字抛 `WX_BUILD_FONT_ASSET_MISSING_GLYPHS`），`wx-entry.bootGame` 默认注入 `fontAsset`/`fontAssetFamily`/`strictFontAsset` 并与 legacy ttf 互斥、损坏 fail-closed。当前 bundle 实测 **4,017,320 B / 93 modules**（3.85 MiB 目标 4,037,017 B 余 **19,697 B**；4 MiB 硬限余约 177 KB；L1 静态口径）【代码实证】。Chrome 复测（#273 生效）：fruit-ninja 主菜单双视口 tol24 像素差 **3.52%/3.24%**（新采原版）或 **3.73%/3.70%**（Phase 0 黄金），低于 Phase 0 基线 3.87%/5.83%，塌陷消失、零 console/page error【报告实测，SwiftShader 参考窗 `windowValid=false/perfClaim=false`，产物在仓外 `verify-output/audit-migration-work/verify-273-fruit-ninja/` 不入库】。全量基线：`node --test` **13,791 tests / 13,776 pass / 15 skipped / 0 fail / exit 0**（124.9s，bundle/minify 门全过）【报告实测】。未决：L3/L4 未验（wx 全链仅 L1）、Rsk-4 字形栅格化仍走平台 canvas 族、预烘焙运行时耗时收益【未证实待验】、F-2/R-5/R-6/T-1/T-2 未做（见 §7.7 wave3 注记与 §6.6 回填）。
 > - **M1496** 18 格对局 AIR vs 原版黄金图 Chrome 对拍：因采集墙钟过慢与超时已于 2026-12-29 由 Chief 标记 `paused`（worker `timed_out`），**18 格完整对拍未产出**。
 
 ## 目录
@@ -574,6 +576,7 @@ CI 现状（S4 §4：两 job、从不跑 Chrome/构建/像素、全量测试永�
 | `src/runtime` 老 M20 运行时（5,727 行：templates/instances/dirty/geometry/slots-update/fallback/metrics + `air1-runtime-bridge.mjs`） | 零消费者后删除（现消费者 fragment-pipeline/layout-l2/opt-in/platform-wx/tools m2/ms1/opt-in-planner 全部先行迁移或删除） |
 | `src/ir-loader`（2,639 行）中的 wx/legacy 模板链、`src/ir-wx`、`src/ir` 中仅供老链的部分 | AIR1 唯一实现（§3.4-2）定版后删除另一实现与老链消费者 |
 | `prototypes/mountir`（own-kernel-bridge/font-metrics-provider 等） | wx 收敛后；其 fixture 若有像素价值先迁黄金集（§5.2）再删 |
+| `src/ir`、`src/ir-loader`、`tools/compiler`、`tools/state-baker` 与退役 `wx-mount-renderer`/`wx-engine-boot`/`wx-engine-mount-timing`（F-7 PR #290） | **已删**：AIR1 容器/区段常量内联至 `tools/wx-build/air1-container.mjs`（568 行，字节等价 golden 测试通过）；未来 AIR1 规范变更须同步内联副本【代码实证】 |
 
 ### 6.6 D 类分批（D0 先行，D1 随 tools）
 
@@ -585,28 +588,33 @@ D0 四目录（零 importer，可直接删除，连同同名测试目录）【�
 | `src/contracts` | 删除 |
 | `src/layout-l2-own`（6,487 行） | 删除（其 30 个提及测试文件同步删除/改写） |
 | `src/lk2-pool`（1,398 行） | 删除 |
+> **wave3 注（【代码实证】）**：D0 四目录（`src/air-ir`、`src/contracts`、`src/layout-l2-own`、`src/lk2-pool`）wave3 实测均已不存在于 `src/`；上表为立项时点处置计划，删除批次以 `git log` 为准。
 
 D1 十九目录按「消费者 tools 同批处置」删除（每目录一行，消费者为删除前置条件）：
 
-| 目录 | 前置条件（消费者处置） |
-|---|---|
-| `dom-bridge` | `tools/dom-p0-verify` 迁移或删除 |
-| `event-geometry` | dom-p0-verify、ms1 处置；`sync-read-guard` 的 `DIRTY_GEOM` 引用（S2 §2.2）切断 |
-| `fallback-policy` | `tools/m2/circuit-drill` 处置 |
-| `field-mapper` | 见 §6.3（ms1 迁移后删） |
-| `font-authority` | `tools/font-authority-verify` 处置（独占消费者） |
-| `fragment-pipeline`（4,976 行） | `tools/fragment-replay` 处置；prototypes 注释链不在 wx bundle（S4(b)） |
-| `gpu-uploader`※ | **例外**：gpu-uploader 本体在 §3.5/§4.4 是保留并升格的唯一上传器；S4 将其列 D1 因现消费者仅 verify/ms1 与死路径 soa-bridge。处置 = 先接活渲染器（Phase D），接管后移出 D 类保留在 A 层，不得按 D1 删除 |
-| `layout-l2`、`layout-scheduler` | ms1 独占消费者迁移后删（与 §6.3 LK2 栈同批） |
-| `opt-in` | m2、opt-in-planner 处置 |
-| `package-validator` | ms1 处置 |
-| `perf-gate` | harness/m1/m2 引用处置（15 处） |
-| `reconcile`（3,488 行）、`reconcile-ir`（2,449 行） | aot-bundler、dom-p0、ms1 处置 |
-| `render-plan`（src/，8,267 行） | 见 §6.4（text-pixel-gate/prototypes 处置） |
-| `scene-assembler`（3,197 行） | ms1 处置（与 §6.4 同批） |
-| `scroll-controller` | ms1 处置 |
-| `template-matcher`（2,573 行） | aot-baseline 处置 |
-| `text-pack` | ms1、text-pixel-gate 处置 |
+| 目录 | wave3 处置 | 前置条件 / 理由与证据 |
+|---|---|---|
+| `dom-bridge` | **已删**（F-5b #287） | `tools/dom-p0-verify` 已同删；M2 双跑链改双臂 native + native-again（schema `m2-dual-run/1`，pageerror 臂 5→4）【代码实证】 |
+| `event-geometry` | **已删**（残件 F-6c #289） | `sync-read-guard` 残件已删、`DIRTY_GEOM` 引用切断；纯几何 draw-plan 函数保留于 `prototypes/mountir/draw-plan.mjs`（`tools/m1` 取证链在用）【代码实证】 |
+| `fallback-policy` | **已删**（F-6b #286） | 含 `circuit/` 子目录与 tools fallback-circuit；M2 circuitDrill 收口为扁平节、嵌套 adapter 已删，缺 runner 即 missing-runner fail-closed，四道熔断门/阈值/拒绝码不变【代码实证】 |
+| `field-mapper` | **已删**（F-1 #281） | `tools/ms1` 消费者已于 Phase E（#274）删除；与 template-matcher/aot-baseline/fragment-pipeline/fragment-replay 同批【代码实证】 |
+| `font-authority` | **已删**（Phase E #274） | 独占消费者 `tools/font-authority-verify` 已同删【代码实证】 |
+| `fragment-pipeline` | **已删**（F-1 #281） | `tools/fragment-replay` 已同删【代码实证】 |
+| `gpu-uploader`※ | **保留**（例外） | §3.5/§4.4 唯一上传器升格保留，在 wx bundle 内，不得按 D1 删除【代码实证：`src/gpu-uploader` 存在】 |
+| `layout-l2` | **已删**（Phase E #274） | `tools/ms1` 独占消费者已删；与 §6.3 LK2 JS 栈同批【代码实证】 |
+| `layout-scheduler` | **已删**（Phase E #274） | 同上【代码实证】 |
+| `opt-in` | **已删**（F-6a #284） | `tools/opt-in-planner` 已同删；M2 optin 旧臂链由 F-5b（#287）双臂化收口【代码实证】 |
+| `package-validator` | **已删**（F-6c #289） | `tools/ms1` 消费者已删【代码实证】 |
+| `perf-gate` | **保留**（暂留，F-4 条件批） | M1/M2 阈值单一事实源，`tools/harness`/`tools/m1`/`tools/m2` 仍引用（15 处）；M1 门保留决策下暂留，待 F-4 条件批另定【代码实证】 |
+| `reconcile` | **已删**（F-6c #289） | aot-bundler/dom-p0/ms1 消费者均已先行删除【代码实证】 |
+| `reconcile-ir` | **已删**（F-6c #289） | `tools/ms1` 消费者已删【代码实证】 |
+| `render-plan`（`src/`） | **已删**（F-3a #285） | 与 scroll-controller/pointer-routing/`test/m1-interactions` 同批；活路径 `air-runtime/render-plan.mjs` 非此目录，不在删除面【代码实证】 |
+| `scene-assembler` | **已删**（F-0 #280） | 与 `ir-wx` 同批删除；`tools/ms1` 消费者已删【代码实证】 |
+| `scroll-controller` | **已删**（F-3a #285） | 与 render-plan/pointer-routing 同批【代码实证】 |
+| `template-matcher` | **已删**（F-1 #281） | `tools/aot-baseline` 已同删【代码实证】 |
+| `text-pack` | **已删**（Phase E #274） | `tools/ms1`/`text-pixel-gate` 消费者已处置【代码实证】 |
+
+> **wave3 回填总注（【代码实证】，2026-12-29 `ls`/`grep` 实测）**：D1 十九目录已删 17、保留 2（`gpu-uploader` 例外、`perf-gate` 暂留）。另保留 `src/viewport-env`、`src/transition`（非 D1 目录，仍在运行/门链中）；`tools/m1`/`tools/m2`/`tools/harness` 为正式门工具链保留（M2 circuit-drill 无内置钻取臂后需外部注入 runner，缺失即 missing-runner fail-closed）；`tools/mountir` 与 `prototypes/mountir` 剩余部分（presets/draw-plan/text-atlas/renderer/shaders/batch）属 F-2 待定（`tools/m1` 取证链依赖，需先定 M1 门去留）。`tools/ms1` 已随 Phase E（#274）删除，D1 长杆消费者就此解除。F-7（PR #290）后 `src/ir`/`src/ir-loader` 已删，wx-build 构建期改用工具侧内联副本 `tools/wx-build/air1-container.mjs`（568 行，字节等价 golden 测试通过）；未来 AIR1 规范变更须同步该内联副本。
 
 `tools/ms1` 是 layout-l2/layout-scheduler/field-mapper/package-validator/reconcile-ir/scene-assembler/scroll-controller/text-pack 的共同独占/主要消费者（S2 §2.2、S4(b)）；ms1 的迁移或删除是 D1 批次的长杆，Phase F 启动前须先定 ms1 去留（删除优先：其证据口径见 audit `AGENTS.md` §2B «MS1 六道闸快照≠M1 硬门»，不得以「保 ms1」为由保留死链）。
 
@@ -671,6 +679,7 @@ D1 十九目录按「消费者 tools 同批处置」删除（每目录一行，�
 | 改动文件 | `src/platform/wx/wx-entry.mjs`、`tools/wx-build/{build-wx,engine-entry,engine-bundle}.mjs`、`src/platform/wx/wx-mount-pipeline.mjs`（改接）、删除 §6.5 老链文件面 |
 | 关键动作 | ①wx-entry 与 build-wx 同步改到同一文档树 IR 契约与同一 ABI v2（内核 wasm 同产物、FontAsset 同格式）；②删除老 LK2 链（§6.3 的 21,516 行栈在 Phase C 拆分删除后剩余 wx 消费面在此归零）、mountir 运行时链、老 `runtime` M20 链 |
 | 验收硬门 | wx 冒烟过（浏览器 mock wx 三款适配游戏——沿用 audit 既有 wx smoke 口径，证据层级如实标注）+ wasm 体积在主包预算内（FontAsset 进分包，§3.4-3）+ 老链零引用 grep + Web 像素门不倒退回归 |
+| wave3 状态（2026-12-29） | Phase E JS 清扫已完成（#274）；wx 预烘焙默认化已落地（#282 APR1 + keyframes 旁路、#288 FontAsset `font.faf1`，均 fail-closed）；Web 侧 FontAsset 选项（#277/#278）已合入但 Web 预烘焙默认（R-5）与 assembly 层默认收紧（R-6）未做；`src/ir`/`src/ir-loader` 已删、wx-build 用内联副本（PR #290）。验收仍为 L1-static/mock-wx，L3 模拟器与 L4 真机未验【未证实待验】 |
 
 ### 7.7 Phase F — 死代码与旧测试大清扫 + 无妥协 CI 终审
 
@@ -680,6 +689,7 @@ D1 十九目录按「消费者 tools 同批处置」删除（每目录一行，�
 | 改动范围 | §6.6 D1 批次逐批删除（ms1 去留先定）、各目录同名测试同步删改、`tools/ms1` 处置、文档回填（`01` 旧表述标注作废于本文 §首注关系） |
 | 关键动作 | ①grep 守卫（§5.4）全量开启并入必需检查；②`fallback-policy`/`opt-in` 与运行路径零链接终检；③测试删减/重写（§5.4 原则）落盘；④CI 终态：cargo+wasm 一致性+像素门（双视口）+全量 Node+真实字体度量全绿 |
 | 验收硬门 | 全仓 grep 三禁（运行路径零 CSS 字符串二次解析、布局零 hook 参数、零 fallback-policy/opt-in 残留）+ 51 目录终态 = A + B 共享 + C 收敛入口（§2.9 终态）逐项对账 + 里程碑硬门零放宽声明（阈值以 `00` §4/§5 为准，不以终审为名放宽） |
+| wave3 状态（2026-12-29） | D1 十九行已逐行回填（§6.6：已删 17、保留 `gpu-uploader`/`perf-gate`）：F-0 #280、F-1 #281、F-5a #283、F-6a #284、F-3a #285、F-6b #286、F-5b #287、F-6c #289、F-7 #290（PR #290 本批即将合入）；Phase E 另删 LK2 栈/`js-layout`/`font-authority`/`text-pack` 等（#274）。未做：F-2（mountir/M1 门去留，需先定 M1 门）、F-4 条件批（`perf-gate`）、R-5、R-6、T-1、T-2；预烘焙耗时收益【未证实待验】 |
 
 **回滚方式（全 Phase 通用）**：任一 Phase 验收不绿即不合并；已合并后发现回归，以 `git revert` 整 PR 回滚到上一 Phase 终态，禁止在代码中保留「新旧双开」开关作为回退手段。Phase 内中途提交可以保留新旧共存（内部 adapter），但合并点必须单实现。
 

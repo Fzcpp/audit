@@ -8,6 +8,7 @@
 > - **终态五唯一**：唯一 `VirtualDocument` 单树（非「IR 实例存储 + DOM 桥视图」两套表示；`doc-sync` 已删）；`air-style` 唯一解析器 + `StyleRecord v2`（128×u32）+ side 表（不是 `BoxExtras`/多 getter/多 parser）；唯一 Rust `audit-layout-kernel` ABI v2 持久布局内核（不是 `js-layout` 与 LK2 双引擎，运行期零 L1/L2/L3 引擎回退档）；唯一 WebGL2 场景 pass 图（不是三模式机/overlay/split）；唯一资源与字体管线（离线 FontAsset 而非多套 shaper 封装）。
 > - **双端同核心**：浏览器与微信小游戏跑同一核心与同一份 Rust wasm，浏览器端也不用 DOM 显示；微信 `wx-entry`/打包入口已切到 `createWxAirBoot` 单栈（M1491），旧 `src/runtime`、`src/lk2`、`src/layout-l2`、`src/dom-bridge` 等模块仍在磁盘上作为历史/待退役模块或离线参考存在，不能当成新主链默认路径。
 > - **路径口径**：本文所述仓内目录相对本仓（`Fzcpp/audit`）仓库根；早期文字里出现的 `audit/` 前缀是旧外层仓子目录视角，现行仓根即 `package.json` 所在层级（如 `src/air-runtime/runtime.mjs`）。当前哪些已合入 `main`、哪些仍是过渡件或仅在未合分支，以 `docs/ARCHITECTURE-NO-COMPROMISE.md` 顶部状态栏和 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 顶部 §0 为准。
+> - **wave3 同步（2026-12-29，PR #272–#290）**：上方「旧 `src/runtime`/`src/lk2`/`src/layout-l2`/`src/dom-bridge` 等仍在磁盘」已过时——Phase E（#274）与 Phase F F-0–F-7（#280–#290）已物理删除 `src/runtime`/`src/lk2`/`src/layout-l2*`/`src/dom-bridge`/`src/ir`/`src/ir-loader`/`src/font-shaper-rs`/`src/text-l1` 等（`kernel/` 亦删），wx-build 改用 `tools/wx-build/air1-container.mjs` 内联副本；wx 预烘焙/FontAsset 已默认 fail-closed（#282/#288）。当前 bundle 4,017,320 B / 93 modules、全量 13,776 pass / 0 fail / 15 skipped，现时状态见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1b 与 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §0.1d【代码实证】。
 
 ## 1. 设计总纲：把三种纠缠拆开
 

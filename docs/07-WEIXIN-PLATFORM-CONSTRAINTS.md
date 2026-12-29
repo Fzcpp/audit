@@ -8,6 +8,7 @@
 > - **官方硬限 vs 自设预算务必分清（§2.1 表已核实官方原文）**：官方小游戏硬限为 **主包 ≤4M、总包 ≤30M、独立分包 ≤4M、单个普通分包官方不限制大小**。本仓 `package-gate.mjs` 对普通分包默认卡 `≤4 MiB` 是 **audit 自加严工程预算**（理由为下载/解压/FS 速度与老客户端整包回退代价），**不是微信官方拒包线**，汇报时严禁把自设 4 MiB 普通分包预算写成「微信官方 4M 分包上限」。
 > - **M1491 单栈切后实测包形态（L1-static / `vm` 层，未做 L3/L4）**：主包 ~17.8 KB（仅启动 `game.js` + 配置 + 最小字体，远低于官方 4M）；共享引擎放 `audit-engine` **普通分包**（`game.js` bundle 实测 **3,906,776 B ≈ 3.73 MiB**，89 bundled 模块，满足自设 `3.85 MiB` 舒适目标与 4 MiB 自设预算）；双 wasm 放 `audit-wasm` 分包（约 725 KB，包内实例化一次共享）；各游戏分包放 `template.html`/`package.bin`/字体。`vm` `codeGeneration:{strings:false,wasm:true}` 下 `createWxEntry().bootGame()` 实测 `drawCalls>0`。**L3 模拟器与 L4 真机均未验证**。
 > - **gzip / Brotli 使用边界**：① **wasm 推荐用官方原生 `.wasm.br`**（`WXWebAssembly.instantiate` 原生支持 `.wasm`/`.wasm.br`，基础库 ≥2.14.0，微信原生解压不占 JS 主线程，见 §4；低于 2.14.0 需回退或声明最低基础库）。② **JS bundle 严禁「gzip 入包 + 运行期 JS `inflate` 再执行」**：JSVM 禁 `eval`/`new Function`，解压出的 JS 字符串无法合法执行；JS 瘦身必须走离线构建期压缩与死代码/模块裁剪。③ 微信上传工具自身的压缩行为不能作为我们放宽未压缩字节预算的依据，本仓继续按磁盘未压缩字节做保守 fail 门。
+> - **wave3 预烘焙默认（#282/#288，更新上方 M1491 时点包形态）**：`build-wx` 自动烘焙 `rules.apr1` + `keyframes.json`（`@keyframes` 旁路，APR1 v1 未变）与 `font.faf1` 入游戏分包，`wx-entry.bootGame` 默认 fail-closed 读取（仅显式 `allowCssTextCompile:true` 走旧文本），主包 `.apr1` 判负 `PRECOMPILED_RULES_IN_MAIN_PACKAGE`【代码实证】。当前引擎 bundle 4,017,320 B / 93 modules（3.85 MiB 余 19,697 B，L1 静态口径）；L3/L4 仍未验【未证实待验】，预烘焙耗时收益【未证实待验】。
 
 ## 0. 基线、证据标签与核实方式
 
