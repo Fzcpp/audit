@@ -1009,26 +1009,53 @@ export function compileSelector(selectorText) {
   return { ast, specificity, key };
 }
 
-// Bounded LRU-free memo (M44 cold-start): bake/extract compile the same
-// selector branch repeatedly (repeated classes, generated rules), and the
-// parse + specificity + serialize triple costs ~all of compileSelector.
-// Viewed results are shared; callers must not mutate `ast`/`specificity`
-// (bake-rules and css-extract only read them, rule-adapter maps into fresh
-// objects). Errors are never cached. Non-string input keeps the legacy
-// `parseSelectorText` TypeError path via compileSelector below.
+// Bounded memo (M44 cold-start, M78 recency eviction): bake/extract compile
+// the same selector branch repeatedly (repeated classes, generated rules),
+// and the parse + specificity + serialize triple costs ~all of
+// compileSelector. Results are deep-frozen shared views: every hit returns
+// the identical frozen object, so a caller mutation attempt can never poison
+// later lookups (M78 closes the legacy shared-mutable-view hazard while
+// preserving identity semantics: `compileSelectorCached(x) ===
+// compileSelectorCached(x)` for the same x while cached). Errors are never
+// cached. Non-string input keeps the legacy `parseSelectorText` TypeError
+// path via compileSelector below.
+//
+// Eviction is recency-based (Map insertion order): a hit re-inserts its
+// entry at the tail, and overflow deletes from the head (least recently
+// used). The previous clear-on-full policy discarded the whole memo on the
+// 4097th distinct selector, so a >4096-selector sheet re-parsed almost every
+// branch on every subsequent bake; recency eviction keeps the hot working
+// set and still bounds memory at COMPILE_SELECTOR_CACHE_MAX entries.
 const COMPILE_SELECTOR_CACHE_MAX = 4096;
 const compileSelectorCache = new Map();
 export function compileSelectorCacheSize() { return compileSelectorCache.size; }
 export function clearCompileSelectorCache() { compileSelectorCache.clear(); }
 
-/** Cached `compileSelector` (M44): same result shape, shared immutable-by-convention views. */
+function deepFreezeSelectorResult(value, seen) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  for (const key of Object.keys(value)) deepFreezeSelectorResult(value[key], seen);
+  return Object.freeze(value);
+}
+
+/** Cached `compileSelector` (M44/M78): same result shape, shared deep-frozen views. */
 export function compileSelectorCached(selectorText) {
   if (typeof selectorText !== 'string') return compileSelector(selectorText);
   const cached = compileSelectorCache.get(selectorText);
-  if (cached) return cached;
-  const compiled = compileSelector(selectorText);
-  if (compileSelectorCache.size >= COMPILE_SELECTOR_CACHE_MAX) compileSelectorCache.clear();
+  if (cached !== undefined) {
+    // Recency refresh: move the entry to the tail so overflow eviction
+    // drops cold branches instead of the hot set.
+    compileSelectorCache.delete(selectorText);
+    compileSelectorCache.set(selectorText, cached);
+    return cached;
+  }
+  const compiled = deepFreezeSelectorResult(compileSelector(selectorText), new Set());
   compileSelectorCache.set(selectorText, compiled);
+  while (compileSelectorCache.size > COMPILE_SELECTOR_CACHE_MAX) {
+    // Map iteration starts at the least recently used entry.
+    compileSelectorCache.delete(compileSelectorCache.keys().next().value);
+  }
   return compiled;
 }
 
@@ -1281,18 +1308,26 @@ function normalizeSingleMediaQuery(trimmed) {
  * 含 MQ4 范围语法 (width >= Npx) / (Npx <= width <= Mpx)（严格不等号折入为包含界）；
  * 其余特性/媒体类型记入 unsupported。运行时 air-style resolver 已消费 minHeight/maxHeight。
  */
-// Bounded memo for normalizeMediaQuery (M57): the same media text recurs
-// across extracted/baked rules (a handful of breakpoints repeated hundreds
-// of times), and the split + per-branch parse is pure. String inputs are
-// cached by exact text; results are shared views, so callers must not
-// mutate them (css-extract only reads `unsupported`). Non-string inputs
-// keep the legacy `{ unsupported: [String(x)] }` path and are never cached.
-// Failures cannot occur (the function never throws for string input), so
-// there is no error-caching concern. Clear-on-full mirrors the selector memo.
+// Bounded memo for normalizeMediaQuery (M57, M78 hardening): the same media
+// text recurs across extracted/baked rules (a handful of breakpoints repeated
+// hundreds of times), and the split + per-branch parse is pure. String inputs
+// are cached by exact text; results are shared frozen views (including the
+// `unsupported` array), so a caller mutation attempt can never poison later
+// lookups. Non-string inputs keep the legacy `{ unsupported: [String(x)] }`
+// path and are never cached. Failures cannot occur (the function never
+// throws for string input), so there is no error-caching concern. Eviction
+// is recency-based like the selector memo (M78): a hit moves its entry to
+// the tail, overflow deletes from the head.
 const NORMALIZE_MEDIA_CACHE_MAX = 1024;
 const normalizeMediaCache = new Map();
 export function normalizeMediaCacheSize() { return normalizeMediaCache.size; }
 export function clearNormalizeMediaCache() { normalizeMediaCache.clear(); }
+
+function freezeMediaResult(result) {
+  if (result === null || typeof result !== 'object') return result;
+  if (Array.isArray(result.unsupported)) Object.freeze(result.unsupported);
+  return Object.freeze(result);
+}
 
 function sameMediaResult(a, b) {
   if (a === b) return true;
@@ -1311,25 +1346,29 @@ function sameMediaResult(a, b) {
     && a.minHeight === b.minHeight && a.maxHeight === b.maxHeight;
 }
 
+function cacheMediaResult(mediaText, result) {
+  normalizeMediaCache.set(mediaText, result);
+  while (normalizeMediaCache.size > NORMALIZE_MEDIA_CACHE_MAX) {
+    normalizeMediaCache.delete(normalizeMediaCache.keys().next().value);
+  }
+  return result;
+}
+
 export function normalizeMediaQuery(mediaText) {
   if (mediaText === null || mediaText === undefined) return null;
   if (typeof mediaText !== 'string') return { unsupported: [String(mediaText)] };
   const cached = normalizeMediaCache.get(mediaText);
-  if (cached !== undefined) return cached;
-  const collapsed = collapseWhitespace(mediaText).trim();
-  if (!collapsed) {
-    if (normalizeMediaCache.size >= NORMALIZE_MEDIA_CACHE_MAX) normalizeMediaCache.clear();
-    normalizeMediaCache.set(mediaText, null);
-    return null;
+  if (cached !== undefined) {
+    normalizeMediaCache.delete(mediaText);
+    normalizeMediaCache.set(mediaText, cached);
+    return cached;
   }
+  const collapsed = collapseWhitespace(mediaText).trim();
+  if (!collapsed) return cacheMediaResult(mediaText, null);
   const branches = splitTopLevelWithOffsets(collapsed, ',')
     .map((segment) => collapsed.slice(segment.start, segment.end).trim())
     .filter((branch) => branch.length > 0);
-  if (branches.length === 0) {
-    if (normalizeMediaCache.size >= NORMALIZE_MEDIA_CACHE_MAX) normalizeMediaCache.clear();
-    normalizeMediaCache.set(mediaText, null);
-    return null;
-  }
+  if (branches.length === 0) return cacheMediaResult(mediaText, null);
   const results = branches.map((branch) => normalizeSingleMediaQuery(branch));
   let result;
   if (results.some((entry) => entry === null)) {
@@ -1339,9 +1378,7 @@ export function normalizeMediaQuery(mediaText) {
   } else {
     result = { unsupported: [collapsed] };
   }
-  if (normalizeMediaCache.size >= NORMALIZE_MEDIA_CACHE_MAX) normalizeMediaCache.clear();
-  normalizeMediaCache.set(mediaText, result);
-  return result;
+  return cacheMediaResult(mediaText, freezeMediaResult(result));
 }
 
 const NAMED_COLORS = Object.freeze({
@@ -1951,6 +1988,10 @@ function isLengthLikeProp(prop) {
 // no uppercase needs. When it hits, `cleaned === raw` and `lower` is skipped
 // unless the value is already lowercase. Any other shape falls through to the
 // legacy cleaning below, so semantics are unchanged for dirty inputs.
+function hasAsciiUpper(text) {
+  return /[A-Z]/.test(text);
+}
+
 function declarationFastPath(prop, rawValue) {
   if (typeof prop !== 'string' || typeof rawValue !== 'string') return null;
   if (prop !== prop.trim() || !prop) return null;
@@ -1980,7 +2021,7 @@ export function normalizeDeclaration(prop, rawValue) {
   const unsupported = { prop: normalizedProp, raw, kind: 'other', normalized: null };
   if (!normalizedProp || !cleaned) return unsupported;
   if (isCustom) return { prop: normalizedProp, raw, kind: 'other', normalized: cleaned };
-  const lower = fast && !/[A-Z]/.test(cleaned) ? cleaned : cleaned.toLowerCase();
+  const lower = fast && !hasAsciiUpper(cleaned) ? cleaned : cleaned.toLowerCase();
   if (CSS_WIDE_KEYWORDS.has(lower)) return unsupported;
 
   const quoted = /^("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')$/.exec(cleaned);
