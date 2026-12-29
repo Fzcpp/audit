@@ -22,22 +22,35 @@ export function attrKeyToDatasetKey(attrName) {
  * (JS \s also matches U+00A0 etc., which HTML keeps inside class tokens.)
  */
 export const ASCII_WHITESPACE_RE = /[\t\n\f\r ]/;
-const INVALID_CLASS_RE = ASCII_WHITESPACE_RE;
 export function validateClassToken(token) {
   const t = String(token);
   if (t.length === 0) {
     throw new TypeError('class token must not be empty');
   }
-  if (INVALID_CLASS_RE.test(t)) {
-    throw new TypeError(`class token "${t}" must not contain whitespace`);
+  // 手工扫 ASCII 空白（与 ASCII_WHITESPACE_RE 的字符集逐一对应）；省一次正则调用。
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f' || ch === '\r') {
+      throw new TypeError(`class token "${t}" must not contain whitespace`);
+    }
   }
   return t;
 }
 export function parseClassList(className) {
+  // 手工分词扫描：免 split 中间数组与 Set 分配（类名表通常很短，
+  // 去重走 out.indexOf 线性扫；语义与旧 split+Set 版逐字一致）。
+  const s = className == null ? '' : String(className);
   const out = [];
-  const seen = new Set();
-  for (const part of String(className == null ? '' : className).split(/[\t\n\f\r ]+/)) {
-    if (part && !seen.has(part)) { seen.add(part); out.push(part); }
+  const n = s.length;
+  let i = 0;
+  while (i < n) {
+    while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\f' || s[i] === '\r')) i++;
+    if (i >= n) break;
+    let j = i + 1;
+    while (j < n && s[j] !== ' ' && s[j] !== '\t' && s[j] !== '\n' && s[j] !== '\f' && s[j] !== '\r') j++;
+    const part = s.slice(i, j);
+    if (out.indexOf(part) < 0) out.push(part);
+    i = j;
   }
   return out;
 }
