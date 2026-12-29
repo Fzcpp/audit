@@ -92,24 +92,28 @@ fn engine_parse_face_borrows_arena_font_slot_zero_copy() {
 
         assert_eq!(engine.parse_face(0, 16.0), 0);
         {
-            let m = engine.metrics().expect("metrics after parse");
             assert_eq!(
-                m.source_ptr(),
+                engine.source_ptr(),
                 staged as *const u8,
                 "Engine must parse the Font slot in place (no owned font copy)"
             );
-            assert!(!m.has_owned_backing());
-            assert_eq!(m.source_len(), ttf.len());
-            assert_eq!(m.font_hash(), audit_font_shaper::fnv1a_32(&ttf));
-            assert!((m.advance_of(65) - 9.6).abs() < 1e-4);
+            assert!(!engine.has_owned_backing());
+            assert_eq!(engine.source_len(), ttf.len());
+            assert_eq!(engine.font_hash(), audit_font_shaper::fnv1a_32(&ttf));
+            assert!((engine.advance_of(65) - 9.6).abs() < 1e-4);
+            let snap = engine.metrics_snapshot().expect("metrics after parse");
+            assert_eq!(snap.units_per_em, 1000);
+            assert_eq!(snap.face_index, 0);
+            assert_eq!(snap.font_size_px, 16.0);
         }
 
         // Re-parsing the same staged bytes at a new size reuses the borrowed face.
         assert_eq!(engine.parse_face(0, 32.0), 0);
-        let m = engine.metrics().expect("metrics after size reuse");
-        assert_eq!(m.source_ptr(), staged as *const u8);
-        assert!(!m.has_owned_backing());
-        assert!((m.advance_of(65) - 19.2).abs() < 1e-4);
+        assert_eq!(engine.source_ptr(), staged as *const u8);
+        assert!(!engine.has_owned_backing());
+        assert!((engine.advance_of(65) - 19.2).abs() < 1e-4);
+        let snap = engine.metrics_snapshot().expect("metrics after size reuse");
+        assert_eq!(snap.font_size_px, 32.0);
         assert_eq!(engine.glyph_bbox(65), 0);
     });
 }
@@ -122,7 +126,7 @@ fn engine_restage_escapes_to_owned_and_preserves_fs_behavior() {
         let staged = stage_bytes(&mut engine, &gsub);
         assert_eq!(engine.parse_face(0, 16.0), 0);
         assert_eq!(
-            engine.metrics().expect("metrics").source_ptr(),
+            engine.source_ptr(),
             staged as *const u8
         );
 
@@ -137,12 +141,11 @@ fn engine_restage_escapes_to_owned_and_preserves_fs_behavior() {
             cp_bytes.len()
         );
         {
-            let m = engine.metrics().expect("escaped metrics");
-            assert!(m.has_owned_backing(), "restage must escape the borrow");
-            assert_ne!(m.source_ptr(), staged as *const u8);
-            assert_eq!(m.source_len(), gsub.len());
-            assert!((m.advance_of(65) - 9.6).abs() < 1e-4);
-            assert_eq!(m.units_per_em(), 1000);
+            assert!(engine.has_owned_backing(), "restage must escape the borrow");
+            assert_ne!(engine.source_ptr(), staged as *const u8);
+            assert_eq!(engine.source_len(), gsub.len());
+            assert!((engine.advance_of(65) - 9.6).abs() < 1e-4);
+            assert_eq!(engine.units_per_em(), 1000);
         }
 
         // fill_advances / check_shaping keep reading the restaged code points and
@@ -158,10 +161,9 @@ fn engine_restage_escapes_to_owned_and_preserves_fs_behavior() {
         // Restaging the font bytes reuses the owned metrics (bit-identical).
         stage_bytes(&mut engine, &gsub);
         assert_eq!(engine.parse_face(0, 16.0), 0);
-        let m = engine.metrics().expect("reused metrics");
-        assert!(m.has_owned_backing());
-        assert_eq!(m.font_hash(), audit_font_shaper::fnv1a_32(&gsub));
-        assert!((m.advance_of(86) - 9.92).abs() < 1e-4);
+        assert!(engine.has_owned_backing());
+        assert_eq!(engine.font_hash(), audit_font_shaper::fnv1a_32(&gsub));
+        assert!((engine.advance_of(86) - 9.92).abs() < 1e-4);
     });
 }
 
@@ -172,9 +174,9 @@ fn engine_cross_slot_relocation_rebuilds_borrowed_face_zero_copy() {
         let mut engine = Engine::new();
         let staged = stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
-        let hash = engine.metrics().expect("metrics").font_hash();
+        let hash = engine.font_hash();
         assert_eq!(
-            engine.metrics().expect("metrics").source_ptr(),
+            engine.source_ptr(),
             staged as *const u8
         );
 
@@ -189,21 +191,22 @@ fn engine_cross_slot_relocation_rebuilds_borrowed_face_zero_copy() {
         );
 
         // The borrowed face is hash-verified and rebuilt on the relocated slice.
-        let m = engine.metrics().expect("rebuilt metrics");
-        assert_eq!(m.source_ptr(), moved, "rebuilt on the relocated slot base");
-        assert!(!m.has_owned_backing(), "relocation keeps the borrow zero-copy");
-        assert_eq!(m.font_hash(), hash);
-        assert_eq!(m.units_per_em(), 1000);
-        assert!((m.advance_of(65) - 9.6).abs() < 1e-4);
-        assert_eq!(m.glyph_bbox(65), Ok([-20.0, -10.0, 580.0, 720.0]));
+        assert_eq!(engine.source_ptr(), moved, "rebuilt on the relocated slot base");
+        assert!(!engine.has_owned_backing(), "relocation keeps the borrow zero-copy");
+        assert_eq!(engine.font_hash(), hash);
+        assert_eq!(engine.units_per_em(), 1000);
+        assert!((engine.advance_of(65) - 9.6).abs() < 1e-4);
+        assert_eq!(engine.glyph_bbox(65), 0);
+        let out = engine.output_ptr();
+        let rect = unsafe { [*out, *out.add(1), *out.add(2), *out.add(3)] };
+        assert_eq!(rect, [-20.0, -10.0, 580.0, 720.0]);
 
         // A second relocation (further Style growth) keeps working the same way.
         audit_arena::stage_ensure(STYLE_SLOT, 4096).unwrap();
         let moved_again = audit_arena::ptr(FONT_SLOT) as *const u8;
-        let m = engine.metrics().expect("rebuilt metrics after second relocation");
-        assert_eq!(m.source_ptr(), moved_again);
-        assert!(!m.has_owned_backing());
-        assert_eq!(m.font_hash(), hash);
+        assert_eq!(engine.source_ptr(), moved_again);
+        assert!(!engine.has_owned_backing());
+        assert_eq!(engine.font_hash(), hash);
         assert_eq!(engine.glyph_bbox(65), 0);
     });
 }
@@ -267,11 +270,11 @@ fn engine_truncated_slot_fails_closed_and_recovers() {
         let mut engine = Engine::new();
         stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
-        assert!((engine.metrics().expect("metrics").advance_of(65) - 9.6).abs() < 1e-4);
+        assert!((engine.advance_of(65) - 9.6).abs() < 1e-4);
 
         // External restage truncates the Font slot cursor below the borrowed source.
         audit_arena::stage_ensure(FONT_SLOT, ttf.len() - 1).unwrap();
-        assert!(engine.metrics().is_none());
+        assert!(!engine.has_metrics());
         assert_eq!(engine.fill_advances(1), 0);
         assert_eq!(engine.glyph_bbox(65), 1);
         assert_eq!(engine.check_shaping(1), 43);
@@ -279,7 +282,7 @@ fn engine_truncated_slot_fails_closed_and_recovers() {
         // A clean restage + parse recovers without stale state.
         stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
-        assert!((engine.metrics().expect("metrics").advance_of(65) - 9.6).abs() < 1e-4);
+        assert!((engine.advance_of(65) - 9.6).abs() < 1e-4);
         assert_eq!(engine.glyph_bbox(65), 0);
     });
 }
@@ -291,7 +294,7 @@ fn engine_in_place_tamper_survives_until_parse_and_relocation_detects_it() {
         let mut engine = Engine::new();
         let staged = stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
-        let hash = engine.metrics().expect("metrics").font_hash();
+        let hash = engine.font_hash();
 
         // Corrupt the staged font bytes in place, then relocate the arena: the
         // hash check at the relocated base rejects the tampered source fail-closed.
@@ -299,7 +302,7 @@ fn engine_in_place_tamper_survives_until_parse_and_relocation_detects_it() {
             *staged = 0xFF;
         }
         audit_arena::stage_ensure(STYLE_SLOT, 64).unwrap();
-        assert!(engine.metrics().is_none());
+        assert!(!engine.has_metrics());
         assert_eq!(engine.fill_advances(1), 0);
         assert_eq!(engine.glyph_bbox(65), 1);
         assert_eq!(engine.check_shaping(1), 43);
@@ -307,7 +310,7 @@ fn engine_in_place_tamper_survives_until_parse_and_relocation_detects_it() {
         // Re-staging the clean font recovers with the original hash.
         stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
-        assert_eq!(engine.metrics().expect("metrics").font_hash(), hash);
+        assert_eq!(engine.font_hash(), hash);
     });
 }
 
@@ -327,7 +330,7 @@ fn engine_in_place_mutation_detected_by_parse_face_hash_guard() {
             *staged ^= 0xFF;
         }
         assert_eq!(engine.parse_face(0, 16.0), ShaperError::UnknownMagic.code());
-        assert!(engine.metrics().is_none());
+        assert!(!engine.has_metrics());
         assert_eq!(engine.fill_advances(1), 0);
         assert_eq!(engine.glyph_bbox(65), 1);
         assert_eq!(engine.check_shaping(1), 43);
@@ -353,14 +356,13 @@ fn engine_over_cap_ensure_keeps_borrowed_face_and_arena_untouched() {
                 "refused request must not change the arena layout"
             );
             assert_eq!(engine.input_len(), len);
-            let m = engine.metrics().expect("metrics must survive refused ensure");
             assert_eq!(
-                m.source_ptr(),
+                engine.source_ptr(),
                 staged as *const u8,
                 "refused ensure must not escape the zero-copy borrow"
             );
-            assert!(!m.has_owned_backing());
-            assert_eq!(m.units_per_em(), 1000);
+            assert!(!engine.has_owned_backing());
+            assert_eq!(engine.units_per_em(), 1000);
         }
     });
 }

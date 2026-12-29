@@ -1750,6 +1750,16 @@ impl<'a> FaceMetrics<'a> {
         self.owned.is_some()
     }
 
+    /// Face index this face was parsed at.
+    pub(crate) fn face_index(&self) -> u32 {
+        self.face_index
+    }
+
+    /// Font size in px this face is currently scaled to.
+    pub(crate) fn font_size_px(&self) -> f32 {
+        self.font_size_px
+    }
+
     /// Cheap source identity check used by `Engine::parse_face` to reuse the resident
     /// face. When the metrics borrows the arena slot, `parse_face` has already verified the
     /// staged bytes against the recorded FNV hash (an in-place mutation of the same buffer

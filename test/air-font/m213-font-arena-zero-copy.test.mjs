@@ -156,6 +156,34 @@ test('M213 JS bridge: openFace/getAdvance/getAdvances/checkShaping stay correct 
   assert.equal(shaper.getMetrics(face).unitsPerEm, 1000);
 });
 
+test('M213 raw ABI: size reuse survives restage escape (P1-1)', () => {
+  const ex = freshExports();
+  const font = buildMinimalTtf({ unitsPerEm: 1000, includeKern: true });
+  stageBytes(ex, font);
+  assert.equal(ex.fs_parse_face(0, 16), 0);
+  closeTo(ex.fs_advance_of(65), 9.6);
+  closeTo(ex.fs_ascender_px(), 12.8);
+
+  // Size-only reparse reuses the borrowed face at 32px.
+  assert.equal(ex.fs_parse_face(0, 32), 0);
+  closeTo(ex.fs_advance_of(65), 19.2);
+  closeTo(ex.fs_ascender_px(), 25.6);
+
+  // Restaging code points escapes the borrowed face; the escape must keep the
+  // active 32px size (not revert to the original 16px parse size).
+  const cpBytes = new Uint8Array(new Uint32Array([65, 86, 0x4e00]).buffer);
+  stageBytes(ex, cpBytes);
+  assert.equal(ex.fs_fill_advances(3) >>> 0, 3);
+  const out = new Float32Array(ex.memory.buffer, ex.fs_output_ptr() >>> 0, 3);
+  closeTo(out[0], 19.2);
+  closeTo(out[1], 19.84);
+  closeTo(out[2], 32.0);
+  assert.equal(ex.fs_units_per_em() >>> 0, 1000);
+  closeTo(ex.fs_advance_of(65), 19.2);
+  closeTo(ex.fs_ascender_px(), 25.6);
+  closeTo(ex.fs_line_height_px(), 32.0);
+});
+
 test('M213 wasm contract: committed audit_font_shaper.wasm stays 18 exports / 0 imports', () => {
   const mod = new WebAssembly.Module(WASM_BYTES);
   assert.equal(WebAssembly.Module.imports(mod).length, 0);

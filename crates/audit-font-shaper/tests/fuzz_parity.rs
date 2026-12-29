@@ -194,7 +194,7 @@ fn deterministic_byte_soup_never_panics_and_error_codes_are_typed() {
             Err(err) => assert_eq!(engine_code, err.code(), "soup case {case}"),
         }
         if parsed.is_err() {
-            assert!(engine.metrics().is_none(), "soup case {case}");
+            assert!(!engine.has_metrics(), "soup case {case}");
             assert_eq!(engine.fill_advances(1), 0, "soup case {case}");
             assert_eq!(
                 engine.glyph_bbox(65),
@@ -290,28 +290,40 @@ fn mutated_fixture_fonts_fuzz_never_panic_and_stay_fail_closed() {
                     Ok(_) => assert_eq!(engine_code, 0, "{name} case {case}"),
                     Err(err) => {
                         assert_eq!(engine_code, err.code(), "{name} case {case}");
-                        assert!(engine.metrics().is_none(), "{name} case {case}");
+                        assert!(!engine.has_metrics(), "{name} case {case}");
                     }
                 }
                 if let Ok(fresh_m) = fresh {
-                    let m = engine.metrics().expect("engine metrics after ok parse");
-                    assert_eq!(m.units_per_em(), fresh_m.units_per_em());
+                    assert_eq!(engine.units_per_em(), fresh_m.units_per_em());
                     for &cp in &SAMPLE_CPS {
                         assert_eq!(
-                            m.advance_of(cp).to_bits(),
+                            engine.advance_of(cp).to_bits(),
                             fresh_m.advance_of(cp).to_bits(),
                             "{name} case {case} advance U+{cp:X}"
                         );
                         assert_eq!(
-                            m.kern_of(cp, 86).to_bits(),
+                            engine.kern_of(cp, 86).to_bits(),
                             fresh_m.kern_of(cp, 86).to_bits(),
                             "{name} case {case} kern U+{cp:X}"
                         );
-                        assert_eq!(
-                            m.glyph_bbox(cp).map(|r| r.map(f32::to_bits)),
-                            fresh_m.glyph_bbox(cp).map(|r| r.map(f32::to_bits)),
-                            "{name} case {case} bbox U+{cp:X}"
-                        );
+                        let code = engine.glyph_bbox(cp);
+                        match fresh_m.glyph_bbox(cp) {
+                            Ok(rect) => {
+                                assert_eq!(code, 0, "{name} case {case} bbox U+{cp:X}");
+                                let base = engine.output_ptr();
+                                let out = unsafe {
+                                    [*base, *base.add(1), *base.add(2), *base.add(3)]
+                                };
+                                assert_eq!(
+                                    out.map(f32::to_bits),
+                                    rect.map(f32::to_bits),
+                                    "{name} case {case} bbox output U+{cp:X}"
+                                );
+                            }
+                            Err(e) => {
+                                assert_eq!(code, e.code(), "{name} case {case} bbox U+{cp:X}")
+                            }
+                        }
                     }
                 }
             }
@@ -488,7 +500,7 @@ fn malformed_font_error_codes_are_stable_and_fail_closed() {
             expected.code(),
             "{label}: Engine error code"
         );
-        assert!(engine.metrics().is_none(), "{label}: failure must clear metrics");
+        assert!(!engine.has_metrics(), "{label}: failure must clear metrics");
         assert_eq!(engine.fill_advances(1), 0, "{label}");
         assert_eq!(
             engine.glyph_bbox(65),
@@ -524,7 +536,7 @@ fn malformed_font_error_codes_are_stable_and_fail_closed() {
             ShaperError::InvalidFontSize.code(),
             "size {bad:?}"
         );
-        assert!(engine.metrics().is_none(), "size {bad:?}");
+        assert!(!engine.has_metrics(), "size {bad:?}");
     }
 
     // -0.0 is a valid zero size (IEEE) and yields zero scaled metrics.
@@ -644,14 +656,14 @@ fn engine_shell_state_machine_fuzz_matches_fresh_oracle() {
                     });
                 } else {
                     resident = None;
-                    assert!(engine.metrics().is_none(), "step {step}");
+                    assert!(!engine.has_metrics(), "step {step}");
                 }
             }
             4 => {
                 let cp = special_or_random_cp(&mut rng);
                 match &resident {
                     None => {
-                        assert!(engine.metrics().is_none(), "step {step}");
+                        assert!(!engine.has_metrics(), "step {step}");
                         assert_eq!(
                             engine.glyph_bbox(cp),
                             GlyphBBoxCode::NoFace.code(),
@@ -667,15 +679,14 @@ fn engine_shell_state_machine_fuzz_matches_fresh_oracle() {
                     Some(res) => {
                         let size = f32::from_bits(res.size_bits);
                         let fresh = FaceMetrics::parse(&res.bytes, res.face_index, size).unwrap();
-                        let m = engine.metrics().expect("resident metrics");
-                        assert_eq!(m.units_per_em(), fresh.units_per_em(), "step {step}");
+                        assert_eq!(engine.units_per_em(), fresh.units_per_em(), "step {step}");
                         assert_eq!(
-                            m.advance_of(cp).to_bits(),
+                            engine.advance_of(cp).to_bits(),
                             fresh.advance_of(cp).to_bits(),
                             "step {step} advance U+{cp:X}"
                         );
                         assert_eq!(
-                            m.kern_of(cp, 86).to_bits(),
+                            engine.kern_of(cp, 86).to_bits(),
                             fresh.kern_of(cp, 86).to_bits(),
                             "step {step} kern U+{cp:X}"
                         );
