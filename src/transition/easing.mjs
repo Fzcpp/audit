@@ -153,7 +153,7 @@ export function cubicBezier(x1, y1, x2, y2) {
         const candidate = t - (value - target) / slope;
         if (candidate > low && candidate < high) next = candidate;
       }
-      if (Number.isNaN(next)) next = (low + high) * 0.5;
+      if (!(next >= low && next <= high)) next = (low + high) * 0.5;
       t = next;
     }
     const mid = (low + high) * 0.5;
@@ -190,11 +190,11 @@ export function steps(n, position = 'end') {
     if (!Number.isFinite(inputProgress)) {
       return inputProgress > 0 ? 1 : 0;
     }
-    let currentStep = Math.floor(inputProgress * count);
+    const scaled = inputProgress * count;
+    let currentStep = Math.floor(scaled);
     if (incrementsOnStart) currentStep += 1;
     if (before === true) {
-      const scaled = inputProgress * count;
-      if (scaled - Math.floor(scaled) === 0) currentStep -= 1;
+      if (scaled - currentStep + (incrementsOnStart ? 1 : 0) === 0) currentStep -= 1;
     }
     if (inputProgress >= 0 && currentStep < 0) currentStep = 0;
     if (inputProgress <= 1 && currentStep > jumps) currentStep = jumps;
