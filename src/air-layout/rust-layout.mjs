@@ -34,7 +34,15 @@
  *   - Persistent session: repeated passes over an unchanged row topology reuse
  *     the session and submit only changed node columns / styles / text runs via
  *     `air_layout_apply_delta`; topology changes or delta ABI failures fall back
- *     to the full `air_layout_set_tree` path.
+ *     to the full `air_layout_set_tree` path. The delta relayout sends a minimal
+ *     dirty-row list (changed rows only) and then proves bit-parity against the
+ *     previous pass's raw consumer-visible output for every row outside the
+ *     dirty ancestor closure; if a clean cached subtree drifted (the kernel's
+ *     relative cache restore can differ by 1 ulp when a subtree moves), the
+ *     bridge expands the dirty set to the moved subtrees and retries, and a
+ *     remaining mismatch throws so the caller rebuilds through full `set_tree`.
+ *     Global header / side-table changes and pseudo-active passes keep the
+ *     all-rows dirty submission (full recompute on the delta path).
  *   - Text: each text node gets a staged text run built from the host
  *     `measureTextRun({ text, style, record })` hook: total width/height from
  *     the full run, per-code-point advances from single-char sentinel probes
@@ -2697,6 +2705,7 @@ export function createRustLayout(options = {}) {
   let wasm = resolveWasmExports(opts);
   let sessionHandle = 0;
   let lastSubmission = null;
+  let lastOutputSnapshot = null;
   let disposed = false;
   const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
 
@@ -2742,6 +2751,7 @@ export function createRustLayout(options = {}) {
     }
     sessionHandle = 0;
     lastSubmission = null;
+    lastOutputSnapshot = null;
   }
 
   // ---- persistent session delta support -----------------------------------
@@ -2751,6 +2761,149 @@ export function createRustLayout(options = {}) {
     const x = Math.fround(a);
     const y = Math.fround(b);
     return x === y || (Number.isNaN(x) && Number.isNaN(y));
+  }
+
+  function headerSame(a, b) {
+    if (!a || !b) return false;
+    return f32Same(a.width, b.width)
+      && f32Same(a.height, b.height)
+      && f32Same(a.scrollX, b.scrollX)
+      && f32Same(a.scrollY, b.scrollY)
+      && f32Same(a.dpr, b.dpr)
+      && f32Same(a.rootFontSize, b.rootFontSize);
+  }
+
+  // Raw consumer-visible output snapshot used by the delta bit-parity guard.
+  // The incremental kernel path restores clean cached subtrees from relative
+  // coordinates; a restored subtree at a moved offset can drift by 1 ulp from
+  // a fresh full layout. After every delta relayout, rows outside the dirty
+  // ancestor closure must reproduce the previous pass's raw output bits
+  // (border/content rects, flags, line payloads, sticky payload); otherwise
+  // the delta path expands the dirty set and retries, or falls back to full.
+  const SNAP_ROW_WORDS = 10;
+  function captureOutputSnapshot(api, handle, n) {
+    const memory = api.memory.buffer;
+    const view = new DataView(memory);
+    const words = new Uint32Array(memory);
+    const outCount = api.air_layout_output_count(handle) >>> 0;
+    const outPtr = api.air_layout_output_ptr(handle) >>> 0;
+    const lineCount = api.air_layout_lines_count(handle) >>> 0;
+    const linesPtr = api.air_layout_lines_ptr(handle) >>> 0;
+    const stickyCount = api.air_layout_sticky_count(handle) >>> 0;
+    const stickyPtr = api.air_layout_sticky_ptr(handle) >>> 0;
+    const pseudoCount = api.air_layout_pseudo_count(handle) >>> 0;
+    const pseudoPtr = api.air_layout_pseudo_ptr(handle) >>> 0;
+    const outStride = typeof api.air_layout_output_stride === 'function' ? (api.air_layout_output_stride() >>> 0) : OUTPUT_STRIDE;
+    const lineStride = typeof api.air_layout_lines_stride === 'function' ? (api.air_layout_lines_stride() >>> 0) : LINE_STRIDE;
+    const lineWords = lineStride >>> 2;
+    const hasPseudoTable = pseudoCount === outCount && pseudoPtr !== 0 && pseudoCount > 0;
+    const rowPresent = new Uint8Array(n);
+    const rowFields = new Uint32Array(n * SNAP_ROW_WORDS);
+    const lineOff = new Uint32Array(n);
+    const lineLen = new Uint32Array(n);
+    const rowLineChunks = new Array(n);
+    let totalLineWords = 0;
+    for (let i = 0; i < outCount; i += 1) {
+      const rowOffset = outPtr + i * outStride;
+      let baseRow = -1;
+      if (hasPseudoTable) {
+        const pb = pseudoPtr + i * PSEUDO_STRIDE;
+        if ((view.getUint32(pb + PSEUDO_OFF_KIND, true) >>> 0) !== 0) continue;
+        baseRow = view.getUint32(pb + PSEUDO_OFF_ORIGIN_ROW, true) >>> 0;
+      } else {
+        const ext = view.getUint32(rowOffset + OUT_OFF_EXTERNAL_NODE_ID, true) >>> 0;
+        if (ext === NONE_EXTERNAL || ext >= n) continue;
+        baseRow = ext;
+      }
+      if (baseRow < 0 || baseRow >= n) continue;
+      rowPresent[baseRow] = 1;
+      const f = baseRow * SNAP_ROW_WORDS;
+      const rowBase = rowOffset >>> 2;
+      // border rect (4 words) + content rect (4 words)
+      rowFields.set(words.subarray(rowBase + 2, rowBase + 10), f);
+      rowFields[f + 8] = words[rowBase + (OUT_OFF_LINE_COUNT >>> 2)];
+      rowFields[f + 9] = words[rowBase + (OUT_OFF_FLAGS_OUT >>> 2)];
+      const ls = view.getUint32(rowOffset + OUT_OFF_LINE_START, true) >>> 0;
+      const lc = view.getUint32(rowOffset + OUT_OFF_LINE_COUNT, true) >>> 0;
+      const avail = ls < lineCount ? Math.min(lc, lineCount - ls) : 0;
+      const count = avail * lineWords;
+      const chunk = new Uint32Array(count);
+      if (count > 0 && linesPtr !== 0) {
+        chunk.set(words.subarray((linesPtr >>> 2) + ls * lineWords, (linesPtr >>> 2) + ls * lineWords + count));
+      }
+      lineOff[baseRow] = totalLineWords;
+      lineLen[baseRow] = count;
+      rowLineChunks[baseRow] = chunk;
+      totalLineWords += count;
+    }
+    const linesConcat = new Uint32Array(totalLineWords);
+    let cursor = 0;
+    for (let row = 0; row < n; row += 1) {
+      const chunk = rowLineChunks[row];
+      if (chunk) { linesConcat.set(chunk, cursor); cursor += chunk.length; }
+    }
+    const stickyRows = new Array(n).fill(null);
+    if (stickyCount > 0 && stickyPtr !== 0) {
+      const stickyWords = STICKY_STRIDE >>> 2;
+      for (let i = 0; i < stickyCount; i += 1) {
+        const sb = stickyPtr + i * STICKY_STRIDE;
+        const row = view.getUint32(sb + STICKY_OFF_NODE_INDEX, true) >>> 0;
+        if (row < n) {
+          const chunk = new Uint32Array(stickyWords);
+          chunk.set(words.subarray(sb >>> 2, (sb >>> 2) + stickyWords));
+          stickyRows[row] = chunk;
+        }
+      }
+    }
+    return { rowPresent, rowFields, lineOff, lineLen, linesConcat, stickyRows };
+  }
+
+  function cleanRowMatches(prev, cur, row) {
+    if (prev.rowPresent[row] !== cur.rowPresent[row]) return false;
+    if (cur.rowPresent[row] === 0) return true;
+    const f = row * SNAP_ROW_WORDS;
+    for (let i = 0; i < SNAP_ROW_WORDS; i += 1) {
+      if (prev.rowFields[f + i] !== cur.rowFields[f + i]) return false;
+    }
+    const pl = prev.lineLen[row];
+    const cl = cur.lineLen[row];
+    if (pl !== cl) return false;
+    const po = prev.lineOff[row];
+    const co = cur.lineOff[row];
+    for (let i = 0; i < pl; i += 1) {
+      if (prev.linesConcat[po + i] !== cur.linesConcat[co + i]) return false;
+    }
+    const ps = prev.stickyRows[row];
+    const cs = cur.stickyRows[row];
+    if (ps === null || cs === null) return ps === cs;
+    for (let i = 0; i < ps.length; i += 1) {
+      if (ps[i] !== cs[i]) return false;
+    }
+    return true;
+  }
+
+  function dirtyAncestorMask(parents, n, dirtyRows) {
+    const mask = new Uint8Array(n);
+    for (let i = 0; i < dirtyRows.length; i += 1) {
+      const row = dirtyRows[i];
+      if (row >= 0 && row < n) mask[row] = 1;
+    }
+    for (let row = n - 1; row >= 0; row -= 1) {
+      if (mask[row] === 0) continue;
+      const p = parents[row];
+      if (p >= 0 && p < n) mask[p] = 1;
+    }
+    return mask;
+  }
+
+  function subtreeEndsOf(parents, n) {
+    const ends = new Int32Array(n);
+    for (let row = 0; row < n; row += 1) ends[row] = row + 1;
+    for (let row = n - 1; row >= 0; row -= 1) {
+      const p = parents[row];
+      if (p >= 0 && p < n && ends[row] > ends[p]) ends[p] = ends[row];
+    }
+    return ends;
   }
 
   function words128Same(a, b) {
@@ -2830,8 +2983,9 @@ export function createRustLayout(options = {}) {
   // Incremental submission through the persistent Rust session
   // (`air_layout_apply_delta`). Returns true when the delta described the
   // pass and was relayouted; false when the caller must fall back to the full
-  // `air_layout_set_tree` baseline path. Throws on ABI failures so the caller
-  // can discard the session and rebuild it from scratch.
+  // `air_layout_set_tree` baseline path. Throws on ABI failures or an
+  // unrepaired output parity mismatch so the caller can discard the session
+  // and rebuild it from scratch.
   function tryApplyIncrementalDelta(api, state, header) {
     const last = lastSubmission;
     const handle = sessionHandle;
@@ -2841,6 +2995,11 @@ export function createRustLayout(options = {}) {
       || state.textRunCount !== last.textRunCount) return false;
     if (state.pseudoSig !== last.pseudoSig) return false;
     const n = state.nodeCount;
+    if (!state.parents || !last.parents || state.parents.length !== n || last.parents.length !== n) return false;
+    if (!state.styles || !last.styles || state.styles.length !== state.styleCount || last.styles.length !== last.styleCount) return false;
+    if (!state.runs || !last.runs || state.runs.length !== state.textRunCount || last.runs.length !== last.textRunCount) return false;
+    if (!state.textRunIds || !last.textRunIds || state.textRunIds.length !== n || last.textRunIds.length !== n) return false;
+    if (!state.flags || !last.flags || state.flags.length !== n || last.flags.length !== n) return false;
     for (let row = 0; row < n; row += 1) {
       if (state.parents[row] !== last.parents[row]) return false;
     }
@@ -2866,6 +3025,39 @@ export function createRustLayout(options = {}) {
     }
     const sideChanged = !u32ArraySame(state.sideTableWords, last.sideTableWords);
 
+    // Minimal dirty-row set: only rows whose own inputs changed ride the
+    // incremental relayout (the kernel expands them to ancestor closure and
+    // subtree touched ranges). Global inputs that cannot be attributed to a
+    // row (side-table stream, viewport/scroll/dpr/root-font-size header) mark
+    // every row dirty so the relayout is a full recompute on the delta path.
+    // Pseudo rows live in a fresh synthetic expanded session that has no
+    // 1:1 row mapping back to the base columns, so pseudo-active passes keep
+    // the historical all-rows dirty submission.
+    const dirtyFlags = new Uint8Array(n);
+    let dirtyAll = false;
+    for (let i = 0; i < patches.length; i += 1) dirtyFlags[patches[i].row] = 1;
+    for (let i = 0; i < styleUpserts.length; i += 1) {
+      const id = styleUpserts[i];
+      // Style row ids are node rows 0..n-1 plus pseudo rows n.. onwards.
+      if (id < n) dirtyFlags[id] = 1;
+      else dirtyAll = true;
+    }
+    if (runUpdates.length > 0) {
+      const runChanged = new Uint8Array(state.textRunCount);
+      for (let i = 0; i < runUpdates.length; i += 1) runChanged[runUpdates[i]] = 1;
+      for (let row = 0; row < n; row += 1) {
+        const rid = state.textRunIds[row];
+        if (rid !== NONE_TEXT_RUN && rid < runChanged.length && runChanged[rid]) dirtyFlags[row] = 1;
+      }
+    }
+    if (sideChanged || state.pseudoCount > 0 || !headerSame(state.header, last.header)) dirtyAll = true;
+    const dirtyRows = [];
+    if (dirtyAll) {
+      for (let row = 0; row < n; row += 1) dirtyRows.push(row);
+    } else {
+      for (let row = 0; row < n; row += 1) if (dirtyFlags[row] !== 0) dirtyRows.push(row);
+    }
+
     let cursor = 0;
     const reserve = (bytes, align) => {
       const a = align || 4;
@@ -2889,9 +3081,8 @@ export function createRustLayout(options = {}) {
     const sideOff = sideChanged && state.sideTableWords.length > 0
       ? reserve(state.sideTableWords.length * 4, 4)
       : 0;
-    // Recompute every row after the delta: the incremental driver path can
-    // differ from a fresh full layout in the last f32 bit, and the bridge's
-    // contract keeps incremental and full results bit-identical.
+    // Dirty-row list buffer is sized for the full row count so parity-guard
+    // retries can rewrite an expanded dirty set without reallocating.
     const dirtyOff = reserve(Math.max(4, n * 4), 4);
     const deltaOff = reserve(DELTA_DESC_BYTES, 4);
     const totalBytes = cursor;
@@ -2900,9 +3091,14 @@ export function createRustLayout(options = {}) {
       throw new RustLayoutError('rust-layout: air_layout_input_ensure_capacity failed', 'AIR_LAYOUT_INPUT_CAPACITY', { stage: 'arena' });
     }
     const memory = api.memory.buffer;
-    const dv = new DataView(memory);
-    const rawBytes = new Uint8Array(memory);
+    let dv = new DataView(memory);
+    let rawBytes = new Uint8Array(memory);
     const abs = (off) => (basePtr + off) >>> 0;
+    const refreshViews = () => {
+      const live = api.memory.buffer;
+      dv = new DataView(live);
+      rawBytes = new Uint8Array(live);
+    };
 
     const headerPtr = abs(headerOff);
     dv.setUint32(headerPtr, V2_VERSION, true);
@@ -2974,9 +3170,9 @@ export function createRustLayout(options = {}) {
         dv.setUint32(sidePtr + i * 4, state.sideTableWords[i] >>> 0, true);
       }
     }
-    {
+    if (dirtyRows.length > 0) {
       const dirtyPtr = abs(dirtyOff);
-      for (let i = 0; i < n; i += 1) dv.setUint32(dirtyPtr + i * 4, i >>> 0, true);
+      for (let i = 0; i < dirtyRows.length; i += 1) dv.setUint32(dirtyPtr + i * 4, dirtyRows[i] >>> 0, true);
     }
     const deltaPtr = abs(deltaOff);
     for (let off = 0; off < DELTA_DESC_BYTES; off += 4) dv.setUint32(deltaPtr + off, 0, true);
@@ -3001,13 +3197,60 @@ export function createRustLayout(options = {}) {
       ) >>> 0;
       expectOk(sideStatus, 'side_tables', 'air_layout_set_side_tables');
     }
-    const relayoutStatus = api.air_layout_relayout(
-      handle,
-      headerPtr,
-      abs(dirtyOff),
-      n,
-    ) >>> 0;
-    expectOk(relayoutStatus, 'relayout', 'air_layout_relayout');
+
+    // Relayout with the minimal dirty set, then prove bit-parity against the
+    // previous pass's consumer-visible output for every row outside the dirty
+    // ancestor closure. The kernel's cross-frame relative cache restore can
+    // drift by 1 ulp when a clean subtree is restored at a moved offset; on
+    // any such divergence expand the dirty set to the moved subtrees and
+    // retry once, then throw so the caller rebuilds via full `set_tree`.
+    let currentDirty = dirtyRows;
+    let attempt = 0;
+    let acceptedSnapshot = null;
+    for (;;) {
+      refreshViews();
+      if (currentDirty.length > 0) {
+        const dirtyPtr = abs(dirtyOff);
+        for (let i = 0; i < currentDirty.length; i += 1) dv.setUint32(dirtyPtr + i * 4, currentDirty[i] >>> 0, true);
+      }
+      const relayoutStatus = api.air_layout_relayout(
+        handle,
+        headerPtr,
+        currentDirty.length > 0 ? abs(dirtyOff) : 0,
+        currentDirty.length,
+      ) >>> 0;
+      expectOk(relayoutStatus, 'relayout', 'air_layout_relayout');
+      const snap = captureOutputSnapshot(api, handle, n);
+      if (!lastOutputSnapshot) {
+        acceptedSnapshot = snap;
+        break;
+      }
+      const dirtyMask = dirtyAncestorMask(state.parents, n, currentDirty);
+      const mismatches = [];
+      for (let row = 0; row < n; row += 1) {
+        if (dirtyMask[row] !== 0) continue;
+        if (!cleanRowMatches(lastOutputSnapshot, snap, row)) mismatches.push(row);
+      }
+      if (mismatches.length === 0) {
+        acceptedSnapshot = snap;
+        break;
+      }
+      if (attempt >= 1) {
+        throw new RustLayoutError('rust-layout: incremental delta output parity mismatch', 'AIR_LAYOUT_DELTA_PARITY', { stage: 'delta' });
+      }
+      const nextMask = new Uint8Array(n);
+      for (let i = 0; i < currentDirty.length; i += 1) nextMask[currentDirty[i]] = 1;
+      const ends = subtreeEndsOf(state.parents, n);
+      for (let i = 0; i < mismatches.length; i += 1) {
+        const r = mismatches[i];
+        for (let d = r; d < ends[r]; d += 1) nextMask[d] = 1;
+      }
+      const nextDirty = [];
+      for (let row = 0; row < n; row += 1) if (nextMask[row] !== 0) nextDirty.push(row);
+      currentDirty = nextDirty;
+      attempt += 1;
+    }
+    lastOutputSnapshot = acceptedSnapshot;
     lastSubmission = state;
     return true;
   }
@@ -4249,6 +4492,14 @@ export function createRustLayout(options = {}) {
       runs,
       sideTableWords,
     });
+    submission.header = {
+      width: vp.width,
+      height: vp.height,
+      scrollX: vp.scrollX,
+      scrollY: vp.scrollY,
+      dpr: vp.dpr,
+      rootFontSize,
+    };
     let handle = 0;
     let deltaApplied = false;
     if (lastSubmission && n > 0) {
@@ -4452,6 +4703,7 @@ export function createRustLayout(options = {}) {
     }
 
     // 13. Read output tables.
+    if (!deltaApplied) lastOutputSnapshot = captureOutputSnapshot(api, handle, n);
     const outMem = api.memory.buffer;
     const outView = new DataView(outMem);
     const outCount = api.air_layout_output_count(handle) >>> 0;
