@@ -2,21 +2,34 @@
 // 为指定游戏生成可直接静态托管的 <out-root>/<id>/ 项目：
 //   - index.html：AIR1 浏览器宿主页（唯一可见节点由引擎创建 #air-canvas，不注入旧 DOM 覆盖层）
 //   - game/**：原游戏 site/ 整目录逐字节副本（排除 *.map 与旧 __audit）
-//   - scene.json：确定性元数据（schema=audit-air1-project/2，无时间戳/绝对路径）
+//   - rules.apr1：离线预烘焙 APR1 规则表（bakeGameSiteRulesSync，Phase F R-5 默认预烘焙）
+//   - keyframes.json：@keyframes 旁路 sidecar（与规则表同源，防止切换预烘焙后静默丢动画）
+//   - font.faf1：可选 FontAsset（仅在显式 --font/options.fontPath 提供宿主 TTF 时烘焙）
+//   - scene.json：确定性元数据（schema=audit-air1-project/2，无时间戳/绝对路径；含 prebake 清单）
 // 共享引擎资产写入 <out-root>/__engine/（每次构建幂等重生成/覆盖，不删其它游戏目录）。
 //
 // 用法（与总站 scripts/build-site.mjs 既有调用完全兼容）：
 //   node <auditDir>/tools/browser-adapter/build-game-adapter.mjs \
 //     --game <id> --games-root <abs gamesRoot> --engine-root <abs auditDir> \
-//     --out-root <abs site/audit> [--entry <entry>]
+//     --out-root <abs site/audit> [--entry <entry>] [--font <ttf>] [--font-family <family>]
 //   node ... --games <id1,id2> ...
 //
 // stdout 成功时每款打印一行单行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}
 // 失败非零退出，stderr 输出中文原因。产物不含构建时间，逐字节可复现。
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { bakeGameSiteRulesSync } from '../air-compiler/bake-rules.mjs';
+import { unionCharsets, extractCharsetFromSite } from '../air-font-bake/charset.mjs';
+import {
+  DEFAULT_FAF1_KERN_SCOPE,
+  DEFAULT_FAF1_KERN_TOP_N,
+  bakeFontAssetSync,
+} from '../font-asset-bake/bake-font-asset.mjs';
+import { codePointInIntervals, decodeFontAsset } from '../font-asset-bake/font-asset-format.mjs';
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_ENGINE_ROOT = path.resolve(TOOL_DIR, '..', '..');
@@ -29,6 +42,16 @@ export const GAME_BASE = './game/';
 export const ADAPTER_RUNTIME_REL = 'tools/browser-adapter/runtime/air-adapter.mjs';
 export const ADAPTER_SCHEMA_LITERAL = 'audit-air1-adapter/1';
 export const ADAPTER_KIND_LITERAL = 'air1-webgl2';
+
+export const PREBAKE_RULES_FILENAME = 'rules.apr1';
+export const PREBAKE_KEYFRAMES_FILENAME = 'keyframes.json';
+export const PREBAKE_FONT_ASSET_FILENAME = 'font.faf1';
+export const PREBAKE_RULES_FORMAT = 'APR1';
+export const PREBAKE_RULES_VERSION = 1;
+export const PREBAKE_KEYFRAMES_FORMAT = 'audit-web-keyframes/1';
+export const PREBAKE_KEYFRAMES_VERSION = 1;
+export const PREBAKE_FONT_ASSET_FORMAT = 'FAF1';
+export const PREBAKE_FONT_ASSET_VERSION = 1;
 
 export const ENGINE_ASSET_FILES = Object.freeze([
   { src: 'src', dest: 'src', kind: 'dir' },
@@ -134,8 +157,137 @@ function copyFileExact(srcAbs, dstAbs) {
   fs.copyFileSync(srcAbs, dstAbs);
 }
 
-export function buildSceneMetadata({ gameId, title, entry }) {
+export function sha256Hex(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+export function bakeGameFontAsset({
+  siteDir,
+  fontPath,
+  fontAssetFamily = null,
+  kernScope = undefined,
+  kernTopN = undefined,
+  extraChars = undefined,
+}) {
+  let extracted;
+  try {
+    extracted = extractCharsetFromSite(siteDir, { excludeControlChars: true });
+  } catch (err) {
+    fail(`预烘焙 FontAsset 字符集提取失败：${err && err.message ? err.message : String(err)}`);
+  }
+  let codePoints = extracted.codePoints.slice();
+  if (extraChars !== undefined && extraChars !== null) {
+    try {
+      codePoints = unionCharsets([codePoints, extraChars], { excludeControlChars: true }).codePoints;
+    } catch (err) {
+      fail(`options.fontAssetExtraChars 非法：${err && err.message ? err.message : String(err)}`);
+    }
+  }
+  if (codePoints.length === 0) fail('预烘焙 FontAsset 字符集为空（站点无文本且无 ASCII 可打印字符）');
+  let baked;
+  try {
+    baked = bakeFontAssetSync({
+      fontPath,
+      codePoints,
+      kernScope: kernScope !== undefined && kernScope !== null ? kernScope : DEFAULT_FAF1_KERN_SCOPE,
+      kernTopN: kernTopN !== undefined && kernTopN !== null ? kernTopN : DEFAULT_FAF1_KERN_TOP_N,
+    });
+  } catch (err) {
+    fail(`预烘焙 FontAsset 失败（${toPosix(fontPath)}）：${err && err.message ? err.message : String(err)}`);
+  }
+  let decoded;
+  try {
+    decoded = decodeFontAsset(baked.bytes);
+  } catch (err) {
+    fail(`预烘焙 FontAsset 产物不是有效 FAF1：${err && err.message ? err.message : String(err)}`);
+  }
+  const missing = codePoints.filter((cp) => !codePointInIntervals(decoded.coverageIntervals, cp));
+  if (missing.length > 0) {
+    const sample = missing.slice(0, 8).map((cp) => `U+${cp.toString(16).toUpperCase()}`).join(',');
+    fail(`字体 ${toPosix(path.basename(fontPath))} 缺少 ${missing.length} 个站点所需字形的覆盖：${sample}${missing.length > 8 ? ',...' : ''}（FontAsset 烘焙 fail-closed）`);
+  }
+  const bytes = Buffer.from(baked.bytes);
+  const family = typeof fontAssetFamily === 'string' && fontAssetFamily.trim() !== ''
+    ? fontAssetFamily.trim()
+    : null;
+  const scene = {
+    file: PREBAKE_FONT_ASSET_FILENAME,
+    format: PREBAKE_FONT_ASSET_FORMAT,
+    formatVersion: PREBAKE_FONT_ASSET_VERSION,
+    bytes: bytes.byteLength,
+    sha256: sha256Hex(bytes),
+    fontHash: decoded.fontHash,
+    glyphCount: decoded.glyphCount,
+    kernPairCount: Array.isArray(decoded.kernPairs) ? decoded.kernPairs.length : 0,
+    codePointCount: codePoints.length,
+    family,
+  };
+  return { bytes, scene, decoded };
+}
+
+export function bakeGamePrebake({
+  siteDir,
+  entry,
+  fontPath = null,
+  fontAssetFamily = null,
+  fontAssetKernScope = undefined,
+  fontAssetKernTopN = undefined,
+  fontAssetExtraChars = undefined,
+}) {
+  let baked;
+  try {
+    baked = bakeGameSiteRulesSync({ siteDir, entryHtml: entry });
+  } catch (err) {
+    fail(`预烘焙规则失败：${err && err.message ? err.message : String(err)}`);
+  }
+  const rulesBytes = Buffer.from(baked.bytes);
+  const keyframesDoc = {
+    format: PREBAKE_KEYFRAMES_FORMAT,
+    version: PREBAKE_KEYFRAMES_VERSION,
+    sourceCssSha256: baked.sourceCssSha256,
+    keyframes: baked.keyframes,
+  };
+  const keyframesBytes = Buffer.from(`${JSON.stringify(keyframesDoc, null, 2)}\n`, 'utf8');
+  const prebake = {
+    rules: PREBAKE_RULES_FILENAME,
+    rulesFormat: PREBAKE_RULES_FORMAT,
+    rulesVersion: PREBAKE_RULES_VERSION,
+    rulesBytes: rulesBytes.byteLength,
+    rulesSha256: sha256Hex(rulesBytes),
+    ruleCount: baked.ruleCount,
+    diagnosticsCount: baked.diagnostics.length,
+    sourceCssSha256: baked.sourceCssSha256,
+    keyframes: PREBAKE_KEYFRAMES_FILENAME,
+    keyframesFormat: PREBAKE_KEYFRAMES_FORMAT,
+    keyframesVersion: PREBAKE_KEYFRAMES_VERSION,
+    keyframesBytes: keyframesBytes.byteLength,
+    keyframesSha256: sha256Hex(keyframesBytes),
+    keyframesCount: baked.keyframes.length,
+  };
+  let fontAsset = null;
+  if (fontPath !== null && fontPath !== undefined && String(fontPath).trim() !== '') {
+    fontAsset = bakeGameFontAsset({
+      siteDir,
+      fontPath: path.resolve(String(fontPath).trim()),
+      fontAssetFamily,
+      kernScope: fontAssetKernScope,
+      kernTopN: fontAssetKernTopN,
+      extraChars: fontAssetExtraChars,
+    });
+    prebake.fontAsset = fontAsset.scene;
+  }
   return {
+    rulesBytes,
+    keyframesBytes,
+    keyframesDoc,
+    diagnostics: baked.diagnostics,
+    prebake,
+    fontAsset,
+  };
+}
+
+export function buildSceneMetadata({ gameId, title, entry, prebake = null }) {
+  const scene = {
     schema: SCENE_SCHEMA,
     gameId,
     title,
@@ -144,6 +296,8 @@ export function buildSceneMetadata({ gameId, title, entry }) {
     gameBase: GAME_BASE,
     mode: SCENE_MODE,
   };
+  if (prebake && typeof prebake === 'object') scene.prebake = { ...prebake };
+  return scene;
 }
 
 /**
@@ -230,7 +384,18 @@ export function renderSceneText(scene) {
   return `${JSON.stringify(scene, null, 2)}\n`;
 }
 
-export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entryArg }) {
+export function buildGameAdapter({
+  gameId,
+  gamesRoot,
+  engineRoot,
+  outRoot,
+  entryArg,
+  fontPath = null,
+  fontAssetFamily = null,
+  fontAssetKernScope = undefined,
+  fontAssetKernTopN = undefined,
+  fontAssetExtraChars = undefined,
+}) {
   assertValidGameId(gameId);
   const outRootAbs = path.resolve(outRoot);
   const engineRootAbs = engineRoot ? path.resolve(engineRoot) : DEFAULT_ENGINE_ROOT;
@@ -247,6 +412,17 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
   if (!entryAbs || !fs.existsSync(entryAbs) || !fs.statSync(entryAbs).isFile()) {
     fail(`游戏 ${gameId} 的入口文件不存在：${toPosix(path.relative(gameDir, entryAbs || path.join(siteDir, entry)))}（期望 ${toPosix(path.join(siteDir, entry))}）`);
   }
+  // Phase F R-5: bake precompiled rules/keyframes (and optional FontAsset) before
+  // touching the output tree; a bake failure fails the build closed (no partial game dir).
+  const bakedPrebake = bakeGamePrebake({
+    siteDir,
+    entry,
+    fontPath,
+    fontAssetFamily,
+    fontAssetKernScope,
+    fontAssetKernTopN,
+    fontAssetExtraChars,
+  });
   if (!fs.existsSync(outRootAbs)) fs.mkdirSync(outRootAbs, { recursive: true });
 
   // 1) 共享引擎资产（幂等覆盖；只重建 __engine，不删其它游戏目录）。
@@ -270,8 +446,15 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
   }
   copied.sort(codeUnitCompare);
 
-  // 4) 确定性 scene 元数据与 AIR1 宿主页。
-  const scene = buildSceneMetadata({ gameId, title, entry });
+  // 4) 预烘焙产物（与 game/ 副本同级：宿主页相对路径直接读取，不污染原站副本）。
+  fs.writeFileSync(path.join(gameOut, PREBAKE_RULES_FILENAME), bakedPrebake.rulesBytes);
+  fs.writeFileSync(path.join(gameOut, PREBAKE_KEYFRAMES_FILENAME), bakedPrebake.keyframesBytes);
+  if (bakedPrebake.fontAsset) {
+    fs.writeFileSync(path.join(gameOut, PREBAKE_FONT_ASSET_FILENAME), bakedPrebake.fontAsset.bytes);
+  }
+
+  // 5) 确定性 scene 元数据与 AIR1 宿主页。
+  const scene = buildSceneMetadata({ gameId, title, entry, prebake: bakedPrebake.prebake });
   fs.writeFileSync(path.join(gameOut, 'scene.json'), renderSceneText(scene), 'utf8');
   const indexHtml = renderGameIndexHtml({ title, scene });
   fs.writeFileSync(path.join(gameOut, 'index.html'), indexHtml, 'utf8');
@@ -284,6 +467,8 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
     entry,
     title,
     scene,
+    prebake: bakedPrebake.prebake,
+    prebakeDiagnostics: bakedPrebake.diagnostics,
     copiedFiles: copied,
     engineFiles,
   };
@@ -297,6 +482,8 @@ export function parseArgs(argv = []) {
     engineRoot: null,
     outRoot: null,
     entry: null,
+    font: null,
+    fontFamily: null,
     help: false,
   };
   const args = Array.from(argv);
@@ -338,6 +525,14 @@ export function parseArgs(argv = []) {
       const r = readValue(i, inlineVal, flag);
       opts.entry = String(r.value).trim();
       i = r.nextIdx;
+    } else if (flag === '--font') {
+      const r = readValue(i, inlineVal, flag);
+      opts.font = String(r.value).trim();
+      i = r.nextIdx;
+    } else if (flag === '--font-family') {
+      const r = readValue(i, inlineVal, flag);
+      opts.fontFamily = String(r.value).trim();
+      i = r.nextIdx;
     } else {
       fail(`不支持的命令行参数：${flag}`);
     }
@@ -350,7 +545,7 @@ export function main(argv = process.argv.slice(2)) {
   if (opts.help) {
     process.stdout.write([
       'Audit AIR1 浏览器适配版项目构建器',
-      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>]',
+      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-family <family>]',
       '批量：node tools/browser-adapter/build-game-adapter.mjs --games <id1,id2> --games-root <dir> --out-root <dir>',
       '单款成功输出一行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}；批量时每款一行。',
       '',
@@ -373,7 +568,15 @@ export function main(argv = process.argv.slice(2)) {
   }
   validateEngineAssets(engineRoot);
   for (const gameId of gameIds) {
-    const result = buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entryArg: opts.entry || undefined });
+    const result = buildGameAdapter({
+      gameId,
+      gamesRoot,
+      engineRoot,
+      outRoot,
+      entryArg: opts.entry || undefined,
+      fontPath: opts.font || undefined,
+      fontAssetFamily: opts.fontFamily || undefined,
+    });
     process.stdout.write(`${JSON.stringify({ game: result.game, ok: true, out: result.out })}\n`);
   }
   return 0;

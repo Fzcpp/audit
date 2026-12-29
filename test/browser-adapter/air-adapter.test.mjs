@@ -17,6 +17,7 @@ import {
   normalizeAdapterEntry,
   protectSharedWebGLContext,
   resolveAdapterBaseUrl,
+  resolveAdapterPrebakeBootOptions,
   wrapAdapterHost,
 } from '../../tools/browser-adapter/runtime/air-adapter.mjs';
 
@@ -88,6 +89,51 @@ test('resolveAdapterBaseUrl / normalizeAdapterEntry 相对子路径解析与安�
   assert.throws(() => normalizeAdapterEntry('../secret.html'), /非法入口路径/);
   assert.throws(() => normalizeAdapterEntry('/abs.html'), /非法入口路径/);
   assert.throws(() => normalizeAdapterEntry('https://evil/x'), /非法入口路径/);
+});
+
+test('resolveAdapterPrebakeBootOptions：scene.prebake → boot prebake URL / allowCssTextCompile / FontAsset', () => {
+  const page = 'https://example.github.io/lowpoly-game/audit/bravo/index.html';
+  const config = {
+    prebake: {
+      rules: 'rules.apr1',
+      keyframes: 'keyframes.json',
+      fontAsset: { file: 'font.faf1', family: 'Game Sans' },
+    },
+  };
+  const out = resolveAdapterPrebakeBootOptions(config, {}, page);
+  assert.equal(out.allowCssTextCompile, false);
+  assert.deepEqual(out.prebake, {
+    rulesUrl: 'https://example.github.io/lowpoly-game/audit/bravo/rules.apr1',
+    keyframesUrl: 'https://example.github.io/lowpoly-game/audit/bravo/keyframes.json',
+  });
+  assert.equal(out.fontAssetUrl, 'https://example.github.io/lowpoly-game/audit/bravo/font.faf1');
+  assert.equal(out.fontAssetFamily, 'Game Sans');
+
+  // 显式 allowCssTextCompile 回退：adapter 选项或 scene 字段任一为 true。
+  const fallback = resolveAdapterPrebakeBootOptions(config, { allowCssTextCompile: true }, page);
+  assert.equal(fallback.allowCssTextCompile, true);
+  assert.deepEqual(fallback.prebake, out.prebake);
+  const sceneFallback = resolveAdapterPrebakeBootOptions({ ...config, allowCssTextCompile: true }, {}, page);
+  assert.equal(sceneFallback.allowCssTextCompile, true);
+
+  // 无 prebake 的旧产物保持 legacy 文本路径。
+  const legacy = resolveAdapterPrebakeBootOptions({}, {}, page);
+  assert.equal(legacy.allowCssTextCompile, false);
+  assert.equal(legacy.prebake, null);
+  assert.equal(legacy.fontAssetUrl, null);
+  assert.equal(resolveAdapterPrebakeBootOptions(null, null, page).prebake, null);
+
+  // 只有 rules 的 prebake（不含 fontAsset）：相对子路径解析。
+  const rulesOnly = resolveAdapterPrebakeBootOptions({ prebake: { rules: './rules.apr1' } }, {}, page);
+  assert.deepEqual(rulesOnly.prebake, { rulesUrl: 'https://example.github.io/lowpoly-game/audit/bravo/rules.apr1' });
+  assert.equal(rulesOnly.fontAssetUrl, null);
+  assert.equal(rulesOnly.fontAssetFamily, null);
+
+  // 非法 URL 相对引用 fail-closed。
+  assert.throws(
+    () => resolveAdapterPrebakeBootOptions({ prebake: { rules: 'http://[::1' } }, {}, page),
+    (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_INVALID_PREBAKE',
+  );
 });
 
 test('wrapAdapterHost 委托平台契约、钳制视口并转发诊断发布', () => {

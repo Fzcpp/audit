@@ -1,0 +1,467 @@
+// Phase F R-5: Web prebake default (fail-closed rules/keyframes loading) and
+// explicit allowCssTextCompile legacy fallback. Pure Node / stub + one real
+// AIR1 assembly integration; no browser.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
+import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
+import {
+  createFakeEnv,
+  createMockGL2,
+  createRecordingEvaluator,
+  createFetchTable,
+  createStubAssemblyFactory,
+  readFontShaperWasm,
+} from './helpers.mjs';
+
+const WASM = readFontShaperWasm();
+const BASE = 'https://games.test/prebake/index.html';
+const RULES_URL = 'https://games.test/prebake/rules.apr1';
+const KEYFRAMES_URL = 'https://games.test/prebake/keyframes.json';
+const CSS_URL = 'https://games.test/prebake/ui/app.css';
+
+const INLINE_CSS = '.x { color: #ff0000; width: 99px; }';
+const HTML = [
+  '<html><head><style>', INLINE_CSS, '</style>',
+  '<link rel="stylesheet" href="./ui/app.css">',
+  '</head><body><div class="x">x</div></body></html>',
+].join('');
+
+const KEYFRAME_BLOCKS = [
+  { name: 'pulse', frames: [
+    { offset: 0, declarations: { opacity: '0' } },
+    { offset: 1, declarations: { opacity: '1' } },
+  ] },
+];
+
+function keyframesSidecarText(blocks = KEYFRAME_BLOCKS) {
+  return JSON.stringify({
+    format: 'audit-web-keyframes/1',
+    version: 1,
+    sourceCssSha256: '0'.repeat(64),
+    keyframes: blocks,
+  });
+}
+
+function makeBoot(options, extra = {}) {
+  const envBundle = createFakeEnv(extra.envOptions || {});
+  const stub = extra.stub || createStubAssemblyFactory({});
+  const fetchTable = extra.fetchTable;
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    shaperWasmBytes: extra.shaperWasmBytes,
+    options: {
+      evaluator: createRecordingEvaluator().evaluate,
+      deps: { createAssembly: stub },
+      ...options,
+    },
+  });
+  return { boot, stub, fetchTable, envBundle };
+}
+
+async function expectInitReject(boot, code, pattern) {
+  await assert.rejects(
+    boot.init(),
+    (err) => {
+      assert.equal(err.name, 'AirWebBootError');
+      assert.equal(err.code, code);
+      if (pattern) assert.match(err.message, pattern);
+      return true;
+    },
+  );
+}
+
+test('R-5 factory validation: prebake/allowCssTextCompile/keyframes option shapes and conflicts fail closed', () => {
+  const env = createFakeEnv().env;
+  const rulesBytes = new Uint8Array(20);
+  const makeBoot = (options) => createAirGameBoot({ env, baseUrl: BASE, options });
+  const expectInvalid = (options, label) => {
+    assert.throws(
+      () => makeBoot(options),
+      (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS,
+      label,
+    );
+  };
+  expectInvalid({ allowCssTextCompile: 'yes' }, 'non-boolean allowCssTextCompile');
+  expectInvalid({ prebake: 42 }, 'numeric prebake');
+  expectInvalid({ prebake: [] }, 'array prebake');
+  expectInvalid({ prebake: { rules: 42 } }, 'invalid prebake.rules');
+  expectInvalid({ prebake: { rulesUrl: '   ' } }, 'empty prebake.rulesUrl');
+  expectInvalid({ prebake: { rules: rulesBytes, rulesUrl: 'rules.apr1' } }, 'rules + rulesUrl conflict');
+  expectInvalid({ prebake: { keyframes: 42 } }, 'invalid prebake.keyframes');
+  expectInvalid({ prebake: { keyframesUrl: 42 } }, 'invalid prebake.keyframesUrl');
+  expectInvalid({ prebake: { keyframes: [], keyframesUrl: 'k.json' } }, 'keyframes + keyframesUrl conflict');
+  expectInvalid({ prebake: { rules: rulesBytes }, precompiledRules: rulesBytes }, 'prebake rules vs precompiledRules');
+  expectInvalid({ prebake: { rulesUrl: 'r.apr1' }, precompiledRulesUrl: RULES_URL }, 'prebake rulesUrl vs precompiledRulesUrl');
+  expectInvalid({ keyframes: 42 }, 'invalid keyframes alias');
+  expectInvalid({ keyframesUrl: '' }, 'empty keyframesUrl');
+  expectInvalid({ keyframes: [], keyframesUrl: KEYFRAMES_URL }, 'keyframes vs keyframesUrl');
+  expectInvalid({ prebake: { keyframes: [] }, keyframes: [] }, 'prebake keyframes vs keyframes');
+  expectInvalid({ prebake: { keyframesUrl: 'a.json' }, keyframesUrl: 'b.json' }, 'prebake keyframesUrl vs keyframesUrl');
+});
+
+test('R-5 prebake default: loads rules.apr1 + keyframes.json fail-closed, skips CSS text collection/fetch, forwards both', async () => {
+  const baked = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; width: 42px; }']);
+  const fetchTable = createFetchTable({
+    [BASE]: HTML,
+    [RULES_URL]: baked,
+    [KEYFRAMES_URL]: keyframesSidecarText(),
+    // CSS text must never be fetched in prebake mode; an Error entry would fail the boot if touched.
+    [CSS_URL]: new Error('external CSS must not be fetched in prebake mode'),
+  });
+  const { boot, stub } = makeBoot({ prebake: true }, { fetchTable });
+  try {
+    await boot.init();
+    assert.equal(stub.instances.length, 1);
+    const opts = stub.instances[0].record.options;
+    assert.ok(opts.precompiledRules instanceof Uint8Array, 'precompiled rules bytes reach the assembly');
+    assert.deepEqual(opts.precompiledRules, baked);
+    assert.deepEqual(opts.keyframesOf, KEYFRAME_BLOCKS, 'sidecar blocks forward as the keyframesOf provider');
+    assert.deepEqual(opts.cssTexts, [], 'no CSS text is collected/compiled in prebake mode');
+    assert.equal(boot.cssTexts.length, 0);
+    assert.deepEqual(boot.cssSources, []);
+    assert.equal(fetchTable.requests.some((r) => r.kind === 'bytes' && r.url === RULES_URL), true);
+    assert.equal(fetchTable.requests.some((r) => r.kind === 'text' && r.url === KEYFRAMES_URL), true);
+    assert.equal(fetchTable.requests.some((r) => r.url === CSS_URL), false, 'external stylesheet never fetched in prebake mode');
+    const diag = boot.getDiagnostics();
+    assert.equal(diag.css.prebaked, true);
+    assert.equal(diag.css.precompiled, true);
+    assert.equal(diag.css.textCount, 0);
+    assert.deepEqual(diag.prebake, {
+      enabled: true,
+      rulesSource: 'prebake-default',
+      keyframesSource: 'prebake-default',
+      rulesUrl: RULES_URL,
+      keyframesUrl: KEYFRAMES_URL,
+      keyframesCount: 1,
+      cssTextSkipped: true,
+    });
+    assert.equal(diag.animation.provider, 'keyframesOf');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('R-5 prebake default fails closed: missing/corrupt rules and missing/invalid keyframes never reach the assembly', async () => {
+  const baked = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; }']);
+  const cases = [
+    {
+      label: 'missing rules',
+      files: { [BASE]: HTML },
+      code: CODES.PRECOMPILED_RULES_REQUIRED,
+      pattern: /rules\.apr1.*allowCssTextCompile/s,
+      requestUrl: RULES_URL,
+    },
+    {
+      label: 'corrupt rules header',
+      files: { [BASE]: HTML, [RULES_URL]: new Uint8Array(24), [KEYFRAMES_URL]: keyframesSidecarText() },
+      code: CODES.PRECOMPILED_RULES_INVALID,
+      pattern: /APR1/,
+    },
+    {
+      label: 'short rules bytes',
+      files: { [BASE]: HTML, [RULES_URL]: Uint8Array.from([0x41, 0x50, 0x52, 0x31]), [KEYFRAMES_URL]: keyframesSidecarText() },
+      code: CODES.PRECOMPILED_RULES_INVALID,
+    },
+    {
+      label: 'missing keyframes sidecar',
+      files: { [BASE]: HTML, [RULES_URL]: baked },
+      code: CODES.KEYFRAMES_REQUIRED,
+      pattern: /keyframes\.json.*animations/s,
+      requestUrl: KEYFRAMES_URL,
+    },
+    {
+      label: 'invalid keyframes json',
+      files: { [BASE]: HTML, [RULES_URL]: baked, [KEYFRAMES_URL]: '{not json' },
+      code: CODES.KEYFRAMES_INVALID,
+      pattern: /not valid JSON/,
+    },
+    {
+      label: 'wrong keyframes version',
+      files: {
+        [BASE]: HTML,
+        [RULES_URL]: baked,
+        [KEYFRAMES_URL]: JSON.stringify({ version: 2, keyframes: [] }),
+      },
+      code: CODES.KEYFRAMES_INVALID,
+    },
+    {
+      label: 'malformed keyframes block',
+      files: {
+        [BASE]: HTML,
+        [RULES_URL]: baked,
+        [KEYFRAMES_URL]: JSON.stringify({ version: 1, keyframes: [{ name: 'x', frames: [{ offset: 2, declarations: { opacity: '1' } }] }] }),
+      },
+      code: CODES.KEYFRAMES_INVALID,
+      pattern: /malformed/,
+    },
+    {
+      label: 'empty keyframes sidecar',
+      files: { [BASE]: HTML, [RULES_URL]: baked, [KEYFRAMES_URL]: '   ' },
+      code: CODES.KEYFRAMES_INVALID,
+      pattern: /empty/,
+    },
+  ];
+  for (const item of cases) {
+    const fetchTable = createFetchTable(item.files);
+    const { boot, stub } = makeBoot({ prebake: true }, { fetchTable });
+    try {
+      await expectInitReject(boot, item.code, item.pattern);
+      assert.equal(stub.instances.length, 0, `${item.label}: assembly must never be created`);
+      if (item.requestUrl) {
+        assert.equal(fetchTable.requests.some((r) => r.url === item.requestUrl), true, item.label);
+      }
+    } finally {
+      boot.dispose();
+    }
+  }
+});
+
+test('R-5 allowCssTextCompile: explicit fallback restores legacy CSS text path and never reads prebake assets', async () => {
+  const fetchTable = createFetchTable({
+    [BASE]: HTML,
+    [CSS_URL]: '.card { color: blue; }',
+  });
+  const { boot, stub } = makeBoot({ prebake: true, allowCssTextCompile: true }, { fetchTable });
+  try {
+    await boot.init();
+    assert.equal(stub.instances.length, 1);
+    const opts = stub.instances[0].record.options;
+    assert.equal('precompiledRules' in opts, false, 'fallback does not forward precompiled rules');
+    assert.equal('keyframesOf' in opts, false, 'fallback does not forward keyframes provider');
+    assert.equal(opts.cssTexts.length, 2, 'inline + external CSS texts are compiled on the legacy path');
+    assert.equal(opts.cssTexts.includes(INLINE_CSS), true);
+    assert.equal(opts.cssTexts.includes('.card { color: blue; }'), true);
+    assert.equal(fetchTable.requests.some((r) => r.url === RULES_URL), false);
+    assert.equal(fetchTable.requests.some((r) => r.url === KEYFRAMES_URL), false);
+    assert.equal(fetchTable.requests.some((r) => r.url === CSS_URL), true);
+    const diag = boot.getDiagnostics();
+    assert.equal(diag.css.prebaked, false);
+    assert.equal(diag.css.precompiled, false);
+    assert.equal(diag.css.textCount, 2);
+    assert.equal(diag.prebake, null);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('R-5 allowCssTextCompile does not override explicit precompiledRules/precompiledRulesUrl', async () => {
+  const baked = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; width: 42px; }']);
+  // Explicit bytes still win with allowCssTextCompile:true; CSS collection is NOT skipped.
+  {
+    const fetchTable = createFetchTable({ [BASE]: HTML, [CSS_URL]: '.card { color: blue; }' });
+    const { boot, stub } = makeBoot({ precompiledRules: baked, allowCssTextCompile: true }, { fetchTable });
+    try {
+      await boot.init();
+      assert.equal(stub.instances.length, 1);
+      const opts = stub.instances[0].record.options;
+      assert.strictEqual(opts.precompiledRules, baked);
+      assert.equal('keyframesOf' in opts, false, 'explicit rules without keyframes stays legacy-compatible');
+      assert.equal(opts.cssTexts.length, 2);
+      assert.equal(boot.getDiagnostics().prebake.rulesSource, 'explicit');
+      assert.equal(boot.getDiagnostics().prebake.enabled, false);
+    } finally {
+      boot.dispose();
+    }
+  }
+  // Explicit URL fetch behavior unchanged (CSS_LOAD_FAILED on missing).
+  {
+    const fetchTable = createFetchTable({ [BASE]: HTML, [CSS_URL]: '.card { color: blue; }' });
+    const { boot, stub } = makeBoot({ precompiledRulesUrl: RULES_URL, allowCssTextCompile: true }, { fetchTable });
+    try {
+      await expectInitReject(boot, CODES.CSS_LOAD_FAILED, /precompiled rules/);
+      assert.equal(stub.instances.length, 0);
+    } finally {
+      boot.dispose();
+    }
+  }
+});
+
+test('R-5 prebake descriptor: explicit bytes/URLs, keyframes alias/sidecar doc and conflicts work', async () => {
+  const baked = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; width: 42px; }']);
+  const blocks = KEYFRAME_BLOCKS;
+
+  // prebake { rules bytes, keyframes blocks } — no network fetch of rules/keyframes, CSS skipped.
+  {
+    const fetchTable = createFetchTable({ [BASE]: HTML, [CSS_URL]: '.card { color: blue; }' });
+    const { boot, stub } = makeBoot({ prebake: { rules: baked, keyframes: blocks } }, { fetchTable });
+    try {
+      await boot.init();
+      const opts = stub.instances[0].record.options;
+      assert.strictEqual(opts.precompiledRules, baked);
+      assert.deepEqual(opts.keyframesOf, blocks);
+      assert.deepEqual(opts.cssTexts, []);
+      assert.equal(fetchTable.requests.some((r) => r.url === RULES_URL || r.url === KEYFRAMES_URL), false);
+      assert.equal(fetchTable.requests.some((r) => r.url === CSS_URL), false);
+      const diag = boot.getDiagnostics();
+      assert.equal(diag.prebake.rulesSource, 'prebake-bytes');
+      assert.equal(diag.prebake.keyframesSource, 'inline');
+      assert.equal(diag.prebake.cssTextSkipped, true);
+    } finally {
+      boot.dispose();
+    }
+  }
+
+  // prebake { rulesUrl, keyframesUrl } relative paths resolve against baseUrl.
+  {
+    const subRules = 'https://games.test/prebake/sub/rules.apr1';
+    const subKeyframes = 'https://games.test/prebake/sub/k.json';
+    const fetchTable = createFetchTable({
+      [BASE]: HTML,
+      [subRules]: baked,
+      [subKeyframes]: keyframesSidecarText(),
+    });
+    const { boot, stub } = makeBoot({ prebake: { rulesUrl: './sub/rules.apr1', keyframesUrl: './sub/k.json' } }, { fetchTable });
+    try {
+      await boot.init();
+      const opts = stub.instances[0].record.options;
+      assert.deepEqual(opts.precompiledRules, baked);
+      assert.deepEqual(opts.keyframesOf, blocks);
+      assert.equal(fetchTable.requests.some((r) => r.url === subRules), true);
+      assert.equal(fetchTable.requests.some((r) => r.url === subKeyframes), true);
+      const diag = boot.getDiagnostics();
+      assert.equal(diag.prebake.rulesUrl, subRules);
+      assert.equal(diag.prebake.keyframesUrl, subKeyframes);
+      assert.equal(diag.prebake.keyframesSource, 'url');
+    } finally {
+      boot.dispose();
+    }
+  }
+
+  // prebake { keyframes: sidecarDoc } unwraps { version:1, keyframes } to blocks.
+  {
+    const fetchTable = createFetchTable({ [BASE]: HTML });
+    const { boot, stub } = makeBoot({
+      prebake: {
+        rules: baked,
+        keyframes: { format: 'audit-web-keyframes/1', version: 1, keyframes: blocks },
+      },
+    }, { fetchTable });
+    try {
+      await boot.init();
+      assert.deepEqual(stub.instances[0].record.options.keyframesOf, blocks);
+    } finally {
+      boot.dispose();
+    }
+  }
+
+  // Explicit prebake.rules bytes that are not APR1 fail closed before the assembly.
+  {
+    const fetchTable = createFetchTable({ [BASE]: HTML });
+    const { boot, stub } = makeBoot({ prebake: { rules: new Uint8Array(20), keyframes: blocks } }, { fetchTable });
+    try {
+      await expectInitReject(boot, CODES.PRECOMPILED_RULES_INVALID, /APR1/);
+      assert.equal(stub.instances.length, 0);
+    } finally {
+      boot.dispose();
+    }
+  }
+});
+
+test('R-5 explicit keyframes / keyframesUrl forward without prebake and fail closed', async () => {
+  const baked = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; }']);
+  // Explicit keyframes alias with text-compiled CSS (no precompiledRules).
+  {
+    const fetchTable = createFetchTable({ [BASE]: HTML, [CSS_URL]: '.card { color: blue; }' });
+    const { boot, stub } = makeBoot({ keyframes: KEYFRAME_BLOCKS }, { fetchTable });
+    try {
+      await boot.init();
+      const opts = stub.instances[0].record.options;
+      assert.deepEqual(opts.keyframesOf, KEYFRAME_BLOCKS);
+      assert.equal('precompiledRules' in opts, false);
+      assert.equal(opts.cssTexts.length, 2);
+      assert.equal(boot.getDiagnostics().prebake.keyframesSource, 'inline');
+      assert.equal(boot.getDiagnostics().prebake.rulesSource, null);
+    } finally {
+      boot.dispose();
+    }
+  }
+  // Explicit keyframesUrl with precompiledRulesUrl fetches sidecar fail-closed.
+  {
+    const fetchTable = createFetchTable({
+      [BASE]: HTML,
+      [CSS_URL]: '.card { color: blue; }',
+      [RULES_URL]: baked,
+      [KEYFRAMES_URL]: keyframesSidecarText(),
+    });
+    const { boot, stub } = makeBoot({ precompiledRulesUrl: RULES_URL, keyframesUrl: KEYFRAMES_URL }, { fetchTable });
+    try {
+      await boot.init();
+      const opts = stub.instances[0].record.options;
+      assert.deepEqual(opts.precompiledRules, baked);
+      assert.deepEqual(opts.keyframesOf, KEYFRAME_BLOCKS);
+      assert.equal(fetchTable.requests.some((r) => r.url === KEYFRAMES_URL), true);
+      assert.equal(boot.getDiagnostics().prebake.keyframesSource, 'url');
+    } finally {
+      boot.dispose();
+    }
+  }
+  // Missing explicit keyframesUrl fails closed with KEYFRAMES_REQUIRED.
+  {
+    const fetchTable = createFetchTable({ [BASE]: HTML, [CSS_URL]: '.card { color: blue; }', [RULES_URL]: baked });
+    const { boot, stub } = makeBoot({ precompiledRulesUrl: RULES_URL, keyframesUrl: KEYFRAMES_URL }, { fetchTable });
+    try {
+      await expectInitReject(boot, CODES.KEYFRAMES_REQUIRED, /keyframes\.json/);
+      assert.equal(stub.instances.length, 0);
+    } finally {
+      boot.dispose();
+    }
+  }
+  // Explicit keyframes alias-only path keeps explicit precompiledRulesUrl working without a sidecar.
+  {
+    const fetchTable = createFetchTable({ [BASE]: HTML, [CSS_URL]: '.card { color: blue; }', [RULES_URL]: baked });
+    const { boot, stub } = makeBoot({ precompiledRulesUrl: RULES_URL }, { fetchTable });
+    try {
+      await boot.init();
+      const opts = stub.instances[0].record.options;
+      assert.deepEqual(opts.precompiledRules, baked);
+      assert.equal('keyframesOf' in opts, false);
+      assert.equal(opts.cssTexts.length, 2, 'explicit precompiledRulesUrl keeps legacy CSS collection');
+    } finally {
+      boot.dispose();
+    }
+  }
+});
+
+test('R-5 real AIR1 assembly consumes prebake default rules on boot (precompiled styles, no CSS text compile)', async () => {
+  const baked = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; width: 42px; }']);
+  const html = '<html><head><style>.x { color: #ff0000; width: 999px; }</style></head><body><div class="x">x</div></body></html>';
+  const gl = createMockGL2({});
+  const envBundle = createFakeEnv({ gl });
+  const fetchTable = createFetchTable({
+    [BASE]: html,
+    [RULES_URL]: baked,
+    [KEYFRAMES_URL]: keyframesSidecarText([]),
+  });
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    shaperWasmBytes: WASM,
+    options: { prebake: true },
+  });
+  try {
+    await boot.init();
+    const node = boot.doc.querySelector('.x');
+    const rec = boot.runtimeHandle.styleResolver.resolveNode(node, { viewport: { width: 640, height: 480 } });
+    const color = [0, 1, 2, 3].map((offset) => readStyleF32(rec, STYLE_U32.COLOR_R + offset));
+    for (let i = 0; i < 4; i += 1) {
+      assert.ok(Math.abs(color[i] - [0, 1, 0, 1][i]) <= 1e-4, `precompiled color channel ${i}: ${color[i]}`);
+    }
+    assert.ok(Math.abs(readStyleF32(rec, STYLE_U32.WIDTH_V) - 42) <= 1e-4, 'precompiled width applies');
+    const cssStats = boot.runtimeHandle.getStats().css;
+    assert.equal(cssStats.precompiled, true);
+    assert.equal(cssStats.sourceCount, 0, 'inline <style> text was not compiled on the prebake path');
+    assert.equal(cssStats.ruleCount, 1);
+    assert.equal(boot.getDiagnostics().css.prebaked, true);
+    assert.equal(boot.getDiagnostics().prebake.rulesSource, 'prebake-default');
+  } finally {
+    boot.dispose();
+  }
+});

@@ -8,6 +8,13 @@
  *     布局 + WebGL2 统一 pass 图），真实页面 DOM 只由引擎创建的唯一 `#air-canvas` 组成；
  *   - 字体度量走浏览器 Canvas 2D `measureText`（`createBrowserMetricsProvider`），
  *     字形栅格走 browser host 自带 canvas rasterizer，无需系统字体文件或 /fonts/manifest；
+ *     若 scene.prebake.fontAsset 存在（构建期显式提供了宿主 TTF），则抓取 `font.faf1`
+ *     并以 FontAsset 作为度量真源（此时不注入 Canvas metricsProvider）；
+ *   - 预烘焙默认（Phase F R-5）：scene.prebake 存在时向 boot 传 `prebake` 描述符
+ *     （rules.apr1 + keyframes.json 相对宿主页解析的绝对 URL），boot 默认 fail-closed
+ *     加载且跳过 CSS 文本收集/编译；显式 `options.allowCssTextCompile: true`（或
+ *     scene.allowCssTextCompile: true）走旧 CSS 文本编译回退；无 scene.prebake 的
+ *     旧产物保持原 CSS 文本路径；
  *   - 实时 rAF 循环驱动，响应窗口 resize，dpr 钳制在 [1, 2]；
  *   - 对外契约：`window.__auditAdapter = { schema: 'audit-air1-adapter/1', kind: 'air1-webgl2',
  *     ready: false, renderedText: [], error: null }`；首帧成功呈现后 `ready=true` 且
@@ -52,6 +59,43 @@ export function createAdapterState() {
     renderedText: [],
     error: null,
   };
+}
+
+/**
+ * 解析 scene.prebake（Phase F R-5）为 boot 选项：rules/keyframes 相对宿主页 URL
+ * 解析为绝对 URL；`allowCssTextCompile: true`（显式 options 或 scene 字段）保留
+ * 旧 CSS 文本编译回退。无 scene.prebake 时返回 prebake=null（旧产物兼容）。
+ */
+export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, pageHref = null) {
+  const cfg = config && typeof config === 'object' ? config : {};
+  const opts = options && typeof options === 'object' ? options : {};
+  const allowCssTextCompile = opts.allowCssTextCompile === true || cfg.allowCssTextCompile === true;
+  const pb = cfg.prebake && typeof cfg.prebake === 'object' && !Array.isArray(cfg.prebake) ? cfg.prebake : null;
+  const result = { allowCssTextCompile, prebake: null, fontAssetUrl: null, fontAssetFamily: null };
+  if (!pb) return result;
+  const base = typeof pageHref === 'string' && pageHref.length > 0 ? pageHref : 'http://localhost/index.html';
+  const resolveRel = (value, label) => {
+    if (typeof value !== 'string' || value.trim() === '') return null;
+    try {
+      return new URL(value.trim(), base).href;
+    } catch (err) {
+      throw adapterError('ADAPTER_INVALID_PREBAKE', `无效的预烘焙资源路径（${label}）：${String(value)}`, err);
+    }
+  };
+  const rulesUrl = resolveRel(pb.rules, 'prebake.rules');
+  const keyframesUrl = resolveRel(pb.keyframes, 'prebake.keyframes');
+  if (rulesUrl || keyframesUrl) {
+    result.prebake = {};
+    if (rulesUrl) result.prebake.rulesUrl = rulesUrl;
+    if (keyframesUrl) result.prebake.keyframesUrl = keyframesUrl;
+  }
+  if (pb.fontAsset && typeof pb.fontAsset === 'object' && !Array.isArray(pb.fontAsset)) {
+    result.fontAssetUrl = resolveRel(pb.fontAsset.file, 'prebake.fontAsset.file');
+    result.fontAssetFamily = typeof pb.fontAsset.family === 'string' && pb.fontAsset.family.trim() !== ''
+      ? pb.fontAsset.family.trim()
+      : null;
+  }
+  return result;
 }
 
 export function clampDpr(value) {
@@ -499,12 +543,16 @@ export async function bootAirAdapter(config = {}, options = {}) {
       env.ResizeObserver = undefined;
     }
 
-    const [shaperWasmBytes, html] = await Promise.all([
+    const prebakeBoot = resolveAdapterPrebakeBootOptions(config, options, win.location.href);
+    const [shaperWasmBytes, html, fontAssetBytes] = await Promise.all([
       fetchEngineBytes(env, shaperUrl, 'FONT_SHAPER_WASM_FETCH_FAILED'),
       fetchGameHtml(env, entryUrl),
+      prebakeBoot.fontAssetUrl
+        ? fetchEngineBytes(env, prebakeBoot.fontAssetUrl, 'ADAPTER_FONT_ASSET_FETCH_FAILED')
+        : Promise.resolve(null),
     ]);
 
-    metricsProvider = createBrowserMetricsProvider({ document: doc, globals: win });
+    if (!fontAssetBytes) metricsProvider = createBrowserMetricsProvider({ document: doc, globals: win });
     baseHost = createBrowserHost(env, { contextAttributes: { preserveDrawingBuffer: true } });
     const host = wrapAdapterHost(baseHost, hostHooks);
     const evaluator = (code, winRef, meta) => evaluateGameScript(code, winRef, meta, {
@@ -512,18 +560,27 @@ export async function bootAirAdapter(config = {}, options = {}) {
       baseUrl: gameBaseUrl,
     });
 
+    const bootOptions = {
+      html,
+      evaluator,
+      audio: true,
+    };
+    if (prebakeBoot.allowCssTextCompile) bootOptions.allowCssTextCompile = true;
+    if (prebakeBoot.prebake) bootOptions.prebake = prebakeBoot.prebake;
+    if (fontAssetBytes) {
+      bootOptions.fontAsset = fontAssetBytes;
+      if (prebakeBoot.fontAssetFamily) bootOptions.fontAssetFamily = prebakeBoot.fontAssetFamily;
+    } else {
+      bootOptions.metricsProvider = metricsProvider;
+    }
+
     boot = createAirGameBoot({
       env,
       host,
       baseUrl: gameBaseUrl,
       shaperWasmBytes,
       layoutWasmUrl,
-      options: {
-        html,
-        evaluator,
-        metricsProvider,
-        audio: true,
-      },
+      options: bootOptions,
     });
 
     hostHooks.onSnapshot = (snapshot) => {
