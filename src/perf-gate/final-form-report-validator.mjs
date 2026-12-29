@@ -36,11 +36,15 @@
  *   [15, 1000] per abba-runner.mjs, seed is an unsigned 32-bit integer,
  *   settle jitter in [0, 50] ms).
  *
- * Scope note: for hardware-measure reports this validator checks coherence
- * of the runner-evaluated clean-window claim (cleanWindow block, gpu block,
- * comparison claim); it does not re-run the air-perf windowMeta protocol,
- * which lives with the producing tools. The perf-gate outerMeta protocol
- * (window-validator.mjs) is a different protocol and is not substituted.
+ * Scope note: for hardware-measure reports this validator re-derives the
+ * clean-window verdict from the published metrics block (chromeLockHeld,
+ * measurementCompleted, CPU drift vs tolerance, 0 competing slots, 0
+ * boot/page errors, hardware renderer under requireHardwareGpu -- the
+ * air-perf protocol in pure-stats.mjs evaluateWindowValidity) and AND-s it
+ * with the claimed verdict, so dirty metrics cannot wash green. It does not
+ * re-run the raw windowMeta drift measurements, which live with the
+ * producing tools. The perf-gate outerMeta protocol (window-validator.mjs)
+ * is a different protocol and is not substituted.
  *
  * @module src/perf-gate/final-form-report-validator.mjs
  */
@@ -287,6 +291,9 @@ export const FINAL_FORM_PERF_PHASE_FIELDS = deepFreeze([
 export const FINAL_FORM_ABBA_MIN_PAIRS = 15;
 export const FINAL_FORM_ABBA_MAX_PAIRS = 1000;
 export const FINAL_FORM_ABBA_SETTLE_JITTER_CAP_MS = 50;
+// Mirror of pure-stats.mjs DEFAULT_CPU_DRIFT_TOLERANCE: the protocol default
+// tolerance for hardware-measure clean-window CPU drift.
+export const FINAL_FORM_CPU_DRIFT_TOLERANCE = 0.15;
 
 export const FINAL_FORM_GATE_CHECK_IDS = deepFreeze([
   'config',
@@ -553,6 +560,12 @@ function validateSchedule(root, errors) {
       if (!safeIsArray(runs) || runs.length !== expectedOrder.length) {
         errors.push({ code: 'abba-runs-invalid', path: 'schedule.runs', message: `schedule.runs must list ${expectedOrder.length} planned runs (got ${formatValue(safeIsArray(runs) ? `array of ${runs.length}` : runs)})` });
       } else {
+        // Settle jitter is derived by the producer from a seeded LCG stream
+        // (abba-runner.mjs: state = imul(state, 1664525) + 1013904223,
+        // jitter = state % 51, advanced once per planned run in order).
+        // Recompute the whole stream from schedule.seed and compare per run;
+        // a range check alone would accept an all-zero rewritten schedule.
+        let lcgState = info.seed !== null ? info.seed >>> 0 : null;
         for (let i = 0; i < runs.length; i += 1) {
           const run = runs[i];
           const runPath = `schedule.runs[${i}]`;
@@ -573,9 +586,18 @@ function validateSchedule(root, errors) {
             errors.push({ code: 'abba-runs-invalid', path: `${runPath}.positionInBlock`, message: `${runPath}.positionInBlock must be ${i % 4} (got ${formatValue(own(run, 'positionInBlock'))})` });
           }
           const jitter = own(run, 'settleJitterMs');
+          let expectedJitter = null;
+          if (lcgState !== null) {
+            lcgState = (Math.imul(lcgState, 1664525) + 1013904223) >>> 0;
+            expectedJitter = lcgState % (FINAL_FORM_ABBA_SETTLE_JITTER_CAP_MS + 1);
+          }
           if (jitter !== undefined
             && (!Number.isInteger(jitter) || jitter < 0 || jitter > FINAL_FORM_ABBA_SETTLE_JITTER_CAP_MS)) {
             errors.push({ code: 'abba-runs-invalid', path: `${runPath}.settleJitterMs`, message: `${runPath}.settleJitterMs must be an integer in [0, ${FINAL_FORM_ABBA_SETTLE_JITTER_CAP_MS}] (got ${formatValue(jitter)})` });
+          } else if (jitter !== undefined && expectedJitter !== null && jitter !== expectedJitter) {
+            errors.push({ code: 'abba-runs-invalid', path: `${runPath}.settleJitterMs`, message: `${runPath}.settleJitterMs ${jitter} disagrees with the seeded LCG derivation (expected ${expectedJitter} for seed ${formatValue(info.seed)} at run ${i}); settle jitter is recomputed, never believed` });
+          } else if (jitter === undefined && expectedJitter !== null) {
+            errors.push({ code: 'abba-runs-invalid', path: `${runPath}.settleJitterMs`, message: `${runPath}.settleJitterMs is missing; the producer schedule always derives it from the seed (expected ${expectedJitter})` });
           }
         }
       }
@@ -710,9 +732,16 @@ function validateComparison(root, scheduleInfo, executed, errors) {
       errors.push({ code: 'abba-comparison-mismatch', path: 'comparison.pairedRounds', message: `comparison.pairedRounds ${formatValue(own(comparison, 'pairedRounds'))} disagrees with min(aRounds, bRounds) = ${pairedRounds}` });
     }
     const minPairs = own(comparison, 'minPairs');
-    if (!Number.isInteger(minPairs) || minPairs < 1) {
-      errors.push({ code: 'abba-comparison-mismatch', path: 'comparison.minPairs', message: `comparison.minPairs must be a positive integer (got ${formatValue(minPairs)})` });
-    } else if (own(comparison, 'hasEnoughPairs') !== (pairedRounds >= minPairs)) {
+    if (!Number.isInteger(minPairs) || minPairs < FINAL_FORM_ABBA_MIN_PAIRS || minPairs > FINAL_FORM_ABBA_MAX_PAIRS) {
+      errors.push({ code: 'abba-comparison-mismatch', path: 'comparison.minPairs', message: `comparison.minPairs must be an integer in [${FINAL_FORM_ABBA_MIN_PAIRS}, ${FINAL_FORM_ABBA_MAX_PAIRS}] (got ${formatValue(minPairs)})` });
+    } else if (scheduleInfo.pairs !== null && minPairs !== scheduleInfo.pairs) {
+      // Producer invariant (abba-runner.mjs summarizeAbbaComparison):
+      // minPairs is the scheduled pair count. A lowered minPairs would let a
+      // report claim enough pairs on evidence the schedule never planned.
+      errors.push({ code: 'abba-comparison-mismatch', path: 'comparison.minPairs', message: `comparison.minPairs ${minPairs} disagrees with schedule.pairs ${scheduleInfo.pairs}; the reduction must require the full scheduled pair count` });
+    }
+    if (Number.isInteger(minPairs) && minPairs >= FINAL_FORM_ABBA_MIN_PAIRS
+      && own(comparison, 'hasEnoughPairs') !== (pairedRounds >= minPairs)) {
       errors.push({ code: 'abba-comparison-mismatch', path: 'comparison.hasEnoughPairs', message: `comparison.hasEnoughPairs must be ${pairedRounds >= minPairs} for pairedRounds=${pairedRounds} and minPairs=${minPairs} (got ${formatValue(own(comparison, 'hasEnoughPairs'))})` });
     }
     const phases = own(comparison, 'phases');
@@ -795,6 +824,122 @@ function validateComparison(root, scheduleInfo, executed, errors) {
     }
   }
   return info;
+}
+
+const SOFTWARE_RENDERER_PATTERN = /swiftshader|llvmpipe|software|basic render|lavapipe/i;
+
+function isHardwareRendererName(renderer) {
+  if (typeof renderer !== 'string') return false;
+  const trimmed = renderer.trim();
+  if (trimmed.length === 0) return false;
+  if (trimmed === 'unknown' || trimmed === 'unavailable-webgl2') return false;
+  return !SOFTWARE_RENDERER_PATTERN.test(trimmed);
+}
+
+function isFinitePositiveCpu(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+function deriveCpuDrift(preMs, postMs) {
+  if (!isFinitePositiveCpu(preMs)) return null;
+  if (typeof postMs !== 'number' || !Number.isFinite(postMs) || postMs < 0) return null;
+  if (postMs === 0) return 1;
+  const drift = Math.abs(postMs - preMs) / preMs;
+  return Number.isFinite(drift) ? drift : null;
+}
+
+function deriveCpuRatio(preMs, postMs) {
+  if (!isFinitePositiveCpu(preMs)) return null;
+  if (typeof postMs !== 'number' || !Number.isFinite(postMs) || postMs < 0) return null;
+  const ratio = postMs / preMs;
+  return Number.isFinite(ratio) ? ratio : null;
+}
+
+// Re-derive the air-perf clean-window verdict (pure-stats.mjs
+// evaluateWindowValidity) from the published metrics block alone. The
+// verdict is recomputed from the raw calibration numbers -- never believed
+// from the claimed flag -- so dirty metrics cannot wash green.
+function deriveCleanWindowFromMetrics(metrics) {
+  const reasons = [];
+  if (!isPlainObject(metrics)) {
+    return { valid: false, reasons: ['metrics block is missing or not a plain object'] };
+  }
+  if (own(metrics, 'chromeLockHeld') !== true) {
+    reasons.push('chromeLockHeld must be true');
+  }
+  if (own(metrics, 'measurementCompleted') !== true) {
+    reasons.push('measurementCompleted must be true');
+  }
+  const preCpuMs = own(metrics, 'preCpuMs');
+  const postCpuMs = own(metrics, 'postCpuMs');
+  const preOk = isFinitePositiveCpu(preCpuMs);
+  const postOk = isFinitePositiveCpu(postCpuMs);
+  if (!preOk) reasons.push('preCpuMs must be a finite positive number');
+  if (!postOk) reasons.push('postCpuMs must be a finite positive number');
+  let tolerance = FINAL_FORM_CPU_DRIFT_TOLERANCE;
+  const toleranceRaw = own(metrics, 'cpuDriftTolerance');
+  if (toleranceRaw !== undefined) {
+    if (typeof toleranceRaw === 'number' && Number.isFinite(toleranceRaw) && toleranceRaw >= 0) {
+      tolerance = toleranceRaw;
+    } else {
+      reasons.push('cpuDriftTolerance must be a finite non-negative number');
+      tolerance = null;
+    }
+  }
+  const cpuDrift = preOk && postOk && tolerance !== null ? deriveCpuDrift(preCpuMs, postCpuMs) : null;
+  if (preOk && postOk && tolerance !== null && !(cpuDrift <= tolerance)) {
+    reasons.push(`CPU calibration drift ${cpuDrift} exceeds cpuDriftTolerance ${tolerance}`);
+  }
+  if (hasOwn(metrics, 'cpuDrift') && !statMatches(own(metrics, 'cpuDrift'), cpuDrift)) {
+    reasons.push(`cpuDrift ${formatValue(own(metrics, 'cpuDrift'))} disagrees with the drift recomputed from preCpuMs/postCpuMs (${cpuDrift})`);
+  }
+  const cpuRatio = preOk && postOk ? deriveCpuRatio(preCpuMs, postCpuMs) : null;
+  if (hasOwn(metrics, 'cpuRatio') && !statMatches(own(metrics, 'cpuRatio'), cpuRatio)) {
+    reasons.push(`cpuRatio ${formatValue(own(metrics, 'cpuRatio'))} disagrees with the ratio recomputed from preCpuMs/postCpuMs (${cpuRatio})`);
+  }
+  if (own(metrics, 'competingSlotsBefore') !== 0) {
+    reasons.push(`competingSlotsBefore must be 0 (got ${formatValue(own(metrics, 'competingSlotsBefore'))})`);
+  }
+  if (own(metrics, 'competingSlotsAfter') !== 0) {
+    reasons.push(`competingSlotsAfter must be 0 (got ${formatValue(own(metrics, 'competingSlotsAfter'))})`);
+  }
+  const requireRaw = own(metrics, 'requireHardwareGpu');
+  if (requireRaw !== undefined && typeof requireRaw !== 'boolean') {
+    reasons.push('requireHardwareGpu must be a boolean when provided');
+  }
+  const requireHardwareGpu = requireRaw === undefined ? true : requireRaw === true;
+  const gpuRenderer = own(metrics, 'gpuRenderer');
+  const isHardware = isHardwareRendererName(gpuRenderer);
+  if (requireHardwareGpu && !isHardware) {
+    reasons.push(`gpuRenderer must be a non-empty hardware GPU renderer (no software/SwiftShader): actual=${formatValue(gpuRenderer)}`);
+  }
+  if (hasOwn(metrics, 'isHardwareGpu') && own(metrics, 'isHardwareGpu') !== isHardware) {
+    reasons.push('isHardwareGpu disagrees with the gpuRenderer classification');
+  }
+  if (own(metrics, 'bootErrorCount') !== 0) {
+    reasons.push(`bootErrorCount must be 0 (got ${formatValue(own(metrics, 'bootErrorCount'))})`);
+  }
+  if (own(metrics, 'pageErrorCount') !== 0) {
+    reasons.push(`pageErrorCount must be 0 (got ${formatValue(own(metrics, 'pageErrorCount'))})`);
+  }
+  const prePageCpuMs = own(metrics, 'prePageCpuMs');
+  const postPageCpuMs = own(metrics, 'postPageCpuMs');
+  if (prePageCpuMs !== undefined || postPageCpuMs !== undefined) {
+    const prePageOk = isFinitePositiveCpu(prePageCpuMs);
+    const postPageOk = isFinitePositiveCpu(postPageCpuMs);
+    const pageCpuDrift = prePageOk && postPageOk && tolerance !== null
+      ? deriveCpuDrift(prePageCpuMs, postPageCpuMs)
+      : null;
+    if (!prePageOk || !postPageOk) {
+      reasons.push('prePageCpuMs and postPageCpuMs must both be finite positive numbers when page calibration is provided');
+    } else if (tolerance !== null && !(pageCpuDrift <= tolerance)) {
+      reasons.push(`page CPU calibration drift ${pageCpuDrift} exceeds tolerance ${tolerance}`);
+    }
+    if (hasOwn(metrics, 'pageCpuDrift') && !statMatches(own(metrics, 'pageCpuDrift'), pageCpuDrift)) {
+      reasons.push(`pageCpuDrift ${formatValue(own(metrics, 'pageCpuDrift'))} disagrees with the drift recomputed from prePageCpuMs/postPageCpuMs (${pageCpuDrift})`);
+    }
+  }
+  return { valid: reasons.length === 0, reasons };
 }
 
 function validateAbbaReport(root, kind, errors, warnings) {
@@ -896,7 +1041,7 @@ function validateAbbaReport(root, kind, errors, warnings) {
       errors.push({ code: 'clean-window-missing', path: 'cleanWindow', message: 'an executed hardware-measure report must carry the evaluated cleanWindow block' });
       warnings.push({ code: 'clean-window-not-provided', path: 'cleanWindow', message: 'no clean-window evidence: numbers stay reference-only and no window claim can be made' });
     } else {
-      cleanWindowValid = own(cleanWindow, 'windowValid') === true;
+      const claimedCleanWindowValid = own(cleanWindow, 'windowValid') === true;
       if (own(cleanWindow, 'provided') === false) {
         warnings.push({ code: 'clean-window-not-provided', path: 'cleanWindow', message: 'clean-window metadata was not provided: numbers stay reference-only' });
       }
@@ -905,8 +1050,34 @@ function validateAbbaReport(root, kind, errors, warnings) {
       }
       const gpu = own(root, 'gpu');
       const metrics = own(cleanWindow, 'metrics');
-      if (isPlainObject(gpu) && own(gpu, 'requireHardwareGpu') === true && own(gpu, 'isHardwareGpu') === false && cleanWindowValid) {
+      const derived = deriveCleanWindowFromMetrics(metrics);
+      cleanWindowValid = claimedCleanWindowValid && derived.valid;
+      if (claimedCleanWindowValid && !derived.valid) {
+        errors.push({
+          code: 'clean-window-invalid',
+          path: 'cleanWindow.windowValid',
+          message: `cleanWindow claims a valid window but its published metrics are dirty (${derived.reasons.join('; ')})`,
+        });
+      } else if (!claimedCleanWindowValid && derived.valid) {
+        errors.push({
+          code: 'clean-window-invalid',
+          path: 'cleanWindow.windowValid',
+          message: 'cleanWindow.windowValid=false while every published metric satisfies the clean-window protocol; the evaluated block and its metrics disagree',
+        });
+      }
+      if (isPlainObject(gpu) && own(gpu, 'requireHardwareGpu') === true && own(gpu, 'isHardwareGpu') === false && claimedCleanWindowValid) {
         errors.push({ code: 'clean-window-invalid', path: 'cleanWindow.windowValid', message: 'cleanWindow claims a valid window while the gpu block reports a software renderer under requireHardwareGpu=true' });
+      }
+      if (isPlainObject(gpu) && isPlainObject(metrics)) {
+        const gpuRenderer = own(metrics, 'gpuRenderer');
+        if (typeof gpuRenderer === 'string' && own(gpu, 'isHardwareGpu') !== undefined
+          && own(gpu, 'isHardwareGpu') !== isHardwareRendererName(gpuRenderer)) {
+          errors.push({ code: 'clean-window-invalid', path: 'gpu.isHardwareGpu', message: 'gpu.isHardwareGpu disagrees with the cleanWindow.metrics.gpuRenderer classification' });
+        }
+        if (own(gpu, 'requireHardwareGpu') !== undefined && own(metrics, 'requireHardwareGpu') !== undefined
+          && own(gpu, 'requireHardwareGpu') !== own(metrics, 'requireHardwareGpu')) {
+          errors.push({ code: 'clean-window-invalid', path: 'gpu.requireHardwareGpu', message: 'gpu.requireHardwareGpu disagrees with cleanWindow.metrics.requireHardwareGpu' });
+        }
       }
       if (isPlainObject(gpu) && isPlainObject(metrics)
         && typeof own(gpu, 'renderer') === 'string' && typeof own(metrics, 'gpuRenderer') === 'string'

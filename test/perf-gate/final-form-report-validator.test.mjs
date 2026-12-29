@@ -10,6 +10,7 @@ import {
   FINAL_FORM_ABBA_MIN_PAIRS,
   FINAL_FORM_ABBA_MAX_PAIRS,
   FINAL_FORM_ABBA_SETTLE_JITTER_CAP_MS,
+  FINAL_FORM_CPU_DRIFT_TOLERANCE,
   FINAL_FORM_GATE_CHECK_IDS,
   validateFinalFormPerfReport,
 } from '../../src/perf-gate/final-form-report-validator.mjs';
@@ -920,6 +921,135 @@ test('M93 malformed evidence: getters, cycles, class instances and non-finite nu
   assert.equal(res.windowValid, false);
 });
 
+test('M93 P2-1: comparison.minPairs must equal schedule.pairs (lowering to 1 fails closed)', () => {
+  const base = buildAbbaReports({}).hardwareReport;
+
+  const lowered = cloneJson(base);
+  lowered.comparison.minPairs = 1;
+  let res = validateFinalFormPerfReport(lowered);
+  assert.equal(res.valid, false);
+  assert.equal(res.windowValid, false);
+  assert.ok(codesOf(res).includes('abba-comparison-mismatch'), JSON.stringify(res.errors));
+
+  const belowFloor = cloneJson(base);
+  belowFloor.comparison.minPairs = 14;
+  res = validateFinalFormPerfReport(belowFloor);
+  assert.equal(res.valid, false);
+  assert.ok(codesOf(res).includes('abba-comparison-mismatch'));
+
+  const wrongPairs = cloneJson(base);
+  wrongPairs.comparison.minPairs = FINAL_FORM_ABBA_MIN_PAIRS + 1;
+  res = validateFinalFormPerfReport(wrongPairs);
+  assert.equal(res.valid, false);
+  assert.ok(codesOf(res).includes('abba-comparison-mismatch'));
+
+  // The abba-dual producer path is pinned the same way.
+  const dual = cloneJson(buildAbbaReports({}).abbaReport);
+  dual.comparison.minPairs = 1;
+  res = validateFinalFormPerfReport(dual);
+  assert.equal(res.valid, false);
+  assert.equal(res.windowValid, false);
+  assert.ok(codesOf(res).includes('abba-comparison-mismatch'));
+});
+
+test('M93 P2-2: settleJitterMs recomputed from the seeded LCG (all-zero schedule fails closed)', () => {
+  const base = buildAbbaReports({}).hardwareReport;
+
+  const allZero = cloneJson(base);
+  for (const run of allZero.schedule.runs) run.settleJitterMs = 0;
+  let res = validateFinalFormPerfReport(allZero);
+  assert.equal(res.valid, false);
+  assert.equal(res.windowValid, false);
+  assert.ok(codesOf(res).includes('abba-runs-invalid'), JSON.stringify(res.errors));
+
+  const shifted = cloneJson(base);
+  shifted.schedule.runs[10].settleJitterMs = (shifted.schedule.runs[10].settleJitterMs + 1) % 51;
+  res = validateFinalFormPerfReport(shifted);
+  assert.equal(res.valid, false);
+  assert.ok(codesOf(res).includes('abba-runs-invalid'));
+
+  const missingJitter = cloneJson(base);
+  delete missingJitter.schedule.runs[3].settleJitterMs;
+  res = validateFinalFormPerfReport(missingJitter);
+  assert.equal(res.valid, false);
+  assert.ok(codesOf(res).includes('abba-runs-invalid'));
+
+  // Re-seeding without re-deriving the jitter stream also fails closed.
+  const reseeded = cloneJson(base);
+  reseeded.seed = 1234567;
+  reseeded.schedule.seed = 1234567;
+  res = validateFinalFormPerfReport(reseeded);
+  assert.equal(res.valid, false);
+  assert.ok(codesOf(res).includes('abba-runs-invalid'));
+});
+
+test('M93 P2-3: dirty cleanWindow.metrics cannot wash a hardware window claim green', () => {
+  const base = buildAbbaReports({}).hardwareReport;
+
+  const dirty = cloneJson(base);
+  dirty.cleanWindow.metrics.chromeLockHeld = false;
+  dirty.cleanWindow.metrics.measurementCompleted = false;
+  dirty.cleanWindow.metrics.cpuDrift = 9;
+  dirty.cleanWindow.metrics.competingSlotsBefore = 5;
+  dirty.cleanWindow.metrics.bootErrorCount = 1;
+  dirty.cleanWindow.metrics.pageErrorCount = 2;
+  dirty.cleanWindow.metrics.gpuRenderer = 'ANGLE (Google, SwiftShader WebGL, SwiftShader)';
+  dirty.cleanWindow.metrics.isHardwareGpu = false;
+  dirty.cleanWindow.metrics.requireHardwareGpu = false;
+  dirty.gpu.renderer = dirty.cleanWindow.metrics.gpuRenderer;
+  dirty.gpu.isHardwareGpu = false;
+  dirty.gpu.requireHardwareGpu = false;
+  let res = validateFinalFormPerfReport(dirty);
+  assert.equal(res.valid, false);
+  assert.equal(res.windowValid, false);
+  assert.equal(res.perfClaim, false);
+  assert.ok(codesOf(res).includes('clean-window-invalid'), JSON.stringify(res.errors));
+
+  // Each individual dirty metric also blocks the claim on its own.
+  for (const mutate of [
+    (m) => { m.chromeLockHeld = false; },
+    (m) => { m.measurementCompleted = false; },
+    (m) => { m.competingSlotsBefore = 1; },
+    (m) => { m.competingSlotsAfter = 1; },
+    (m) => { m.bootErrorCount = 1; },
+    (m) => { m.pageErrorCount = 1; },
+    (m) => { m.postCpuMs = 1000; m.cpuDrift = 9; m.cpuRatio = 10; },
+    (m) => { m.cpuDrift = 0.01; },
+    (m) => { m.gpuRenderer = 'ANGLE (Google, SwiftShader WebGL, SwiftShader)'; m.isHardwareGpu = false; },
+  ]) {
+    const one = cloneJson(base);
+    mutate(one.cleanWindow.metrics);
+    // Keep the gpu block coherent so only the metrics wash is exercised.
+    one.gpu.renderer = one.cleanWindow.metrics.gpuRenderer;
+    one.gpu.isHardwareGpu = one.cleanWindow.metrics.isHardwareGpu;
+    const oneRes = validateFinalFormPerfReport(one);
+    assert.equal(oneRes.valid, false, JSON.stringify(one.cleanWindow.metrics));
+    assert.equal(oneRes.windowValid, false);
+    assert.ok(codesOf(oneRes).includes('clean-window-invalid'), JSON.stringify(oneRes.errors));
+  }
+
+  // A dirty window honestly claimed (windowValid=false everywhere) stays a
+  // valid reference-only report: the numbers are kept, no claim is made.
+  const honest = cloneJson(buildAbbaReports({ cleanWindowValid: false }).hardwareReport);
+  honest.cleanWindow.metrics.chromeLockHeld = false;
+  honest.cleanWindow.metrics.measurementCompleted = false;
+  honest.cleanWindow.metrics.cpuDrift = 9;
+  honest.cleanWindow.metrics.competingSlotsBefore = 5;
+  honest.cleanWindow.metrics.bootErrorCount = 1;
+  honest.cleanWindow.metrics.pageErrorCount = 2;
+  honest.cleanWindow.metrics.gpuRenderer = 'ANGLE (Google, SwiftShader WebGL, SwiftShader)';
+  honest.cleanWindow.metrics.isHardwareGpu = false;
+  honest.cleanWindow.metrics.requireHardwareGpu = false;
+  honest.gpu.renderer = honest.cleanWindow.metrics.gpuRenderer;
+  honest.gpu.isHardwareGpu = false;
+  honest.gpu.requireHardwareGpu = false;
+  honest.cleanWindow.reasons = ['dirty window'];
+  const honestRes = validateFinalFormPerfReport(honest);
+  assert.equal(honestRes.valid, true, JSON.stringify(honestRes.errors));
+  assert.equal(honestRes.windowValid, false);
+  assert.equal(honestRes.perfClaim, false);
+});
+
 test('M93 constants mirror producer bounds (no relaxation surface)', () => {
   assert.equal(FINAL_FORM_PERF_SCHEMAS.sample, 'air-sample-runner/1');
   assert.equal(FINAL_FORM_PERF_SCHEMAS.hardwareMeasure, 'air-hardware-measure/1');
@@ -928,6 +1058,7 @@ test('M93 constants mirror producer bounds (no relaxation surface)', () => {
   assert.equal(FINAL_FORM_ABBA_MIN_PAIRS, 15);
   assert.equal(FINAL_FORM_ABBA_MAX_PAIRS, 1000);
   assert.equal(FINAL_FORM_ABBA_SETTLE_JITTER_CAP_MS, 50);
+  assert.equal(FINAL_FORM_CPU_DRIFT_TOLERANCE, 0.15);
   assert.deepEqual([...FINAL_FORM_PERF_PHASE_FIELDS], [
     'frameMs', 'layoutMs', 'planMs', 'buildMs', 'glUploadMs', 'drawMs', 'backdropMs', 'wallToSettled',
   ]);
