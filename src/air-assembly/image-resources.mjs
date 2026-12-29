@@ -402,11 +402,15 @@ function safeGetValue(obj, key) {
 }
 
 function finiteNumberOf(value) {
+  // M62: numeric fast path (see clip-path.mjs) — identical coercion for
+  // every non-number input, identity shortcut for numbers.
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
 
 function positiveFiniteValueOf(value) {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : null;
 }

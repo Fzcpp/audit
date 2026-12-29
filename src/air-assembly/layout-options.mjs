@@ -216,6 +216,53 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// M62: keyword membership tables that used to be allocated (and rebuilt)
+// inside every `createResolverLayoutHooks` closure — i.e. once per
+// assembly mount / hooks construction — now live at module scope, built
+// exactly once. Contents are byte-identical to the per-instance sets:
+// CSS-wide keywords, vertical-align, align-self/content, the enum-derived
+// text-align/white-space tables, and the typography own/inherited prop
+// sets. Only `.has()` membership is ever read from them (no mutation), so
+// sharing one frozen set across hook instances cannot change behavior;
+// `TEXT_ALIGN_BY_ENUM`/`WHITE_SPACE_BY_ENUM` are read-only too (`.get()`).
+const CSS_WIDE_KEYWORDS = new Set(['initial', 'inherit', 'unset', 'revert', 'revert-layer', 'auto']);
+const VERTICAL_ALIGN_KEYWORDS = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
+// Keyword sets mirror air-layout's normalizeFlexAlignValue /
+// normalizeFlexAlignContentValue so forwarded values survive the engine
+// parser unchanged (the adapter only drops values the engine would
+// ignore anyway, keeping the "undefined = no declaration" contract).
+const ALIGN_SELF_KEYWORDS = new Set(['stretch', 'normal', 'center', 'end', 'flex-end', 'self-end', 'right', 'start', 'flex-start', 'self-start', 'left', 'baseline']);
+const ALIGN_CONTENT_KEYWORDS = new Set(['stretch', 'normal', 'center', 'end', 'flex-end', 'start', 'flex-start', 'space-between', 'space-around', 'space-evenly']);
+// M1494: enum -> keyword tables derive once from the frozen air-contracts
+// enums (identical slot order to resolver.mjs's TEXT_ALIGN_MAP /
+// WHITE_SPACE_MAP) and the keyword sets reuse the canonical side-record
+// keyword arrays that resolver.mjs mirrors, so no local keyword copies drift.
+function enumKeywordTable(enumTable) {
+  return new Map(
+    Object.entries(enumTable).map(([name, value]) => [value, name.toLowerCase().replace(/_/g, '-')]),
+  );
+}
+const TEXT_ALIGN_BY_ENUM = enumKeywordTable(TEXT_ALIGN);
+const WHITE_SPACE_BY_ENUM = enumKeywordTable(WHITE_SPACE);
+const TEXT_ALIGN_KEYWORDS = new Set(TEXT_ALIGN_BY_ENUM.values());
+const WHITE_SPACE_KEYWORDS = new Set(CANONICAL_WHITE_SPACE_KEYWORDS);
+const WORD_BREAK_KEYWORDS = new Set(CANONICAL_WORD_BREAK_KEYWORDS);
+const OVERFLOW_WRAP_KEYWORDS = new Set(CANONICAL_OVERFLOW_WRAP_KEYWORDS);
+const TEXT_OWN_PROPS = new Set([
+  'letter-spacing', 'word-spacing', 'line-height', 'text-align',
+  'white-space', 'word-break', 'overflow-wrap', 'font-weight', 'font-style',
+]);
+const TEXT_INHERITED_PROPS = new Set([
+  'font-weight', 'font-style', 'line-height', 'letter-spacing', 'word-spacing',
+  'text-align', 'white-space', 'word-break', 'overflow-wrap',
+]);
+const TYPOGRAPHY_DECL_PROPS = new Set([
+  ...TEXT_OWN_PROPS, 'font', 'font-size',
+]);
+const TYPOGRAPHY_CASCADE_PROPS = new Set([
+  ...TYPOGRAPHY_DECL_PROPS, 'word-wrap',
+]);
+
 function finite(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
@@ -1129,14 +1176,30 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return args.filter((a) => a !== '');
   }
 
-  function decomposeMathLength(raw, node, viewport) {
+  // M62: the math-length decomposition reads the node's calc context
+  // (font-size / root font-size) once per CALL, but `mathLengthDecompsFor`
+  // decomposes up to six properties (width/height/left/right/top/bottom)
+  // for the same node in one hook invocation — each previously re-entered
+  // `calcContextForNode`, whose stock path re-resolves the node + root
+  // font size per property. The context is now resolved lazily once per
+  // node-hook and threaded through `decomposeMathLength`'s optional
+  // fourth parameter (`null` = resolve here, for the direct path). Within
+  // one synchronous hook call the node's font-size/root cannot change,
+  // and the stock fast paths inside `calcContextForNode` already return
+  // entry-cached values, so resolved decomps are value-identical; a
+  // mutating/throwing resolver still degrades per property exactly as
+  // before because the shared context is only *read* (spread) by
+  // `evalExpr`, never mutated.
+  function decomposeMathLength(raw, node, viewport, sharedCtx) {
     if (typeof raw !== 'string') return null;
     const text = raw.trim();
     if (!text) return null;
     const m = /^(min|max|clamp|calc)\s*\(/i.exec(text);
     if (!m) return null;
     const type = m[1].toLowerCase();
-    const ctx = calcContextForNode(node, viewport);
+    const ctx = sharedCtx !== undefined && sharedCtx !== null
+      ? sharedCtx
+      : calcContextForNode(node, viewport);
     const evalExpr = (expr, percentBase) => {
       try {
         const res = evaluateCalc(expr, { ...ctx, percentBase: percentBase == null ? 0 : percentBase });
@@ -1198,10 +1261,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       if (!effective || typeof effective.get !== 'function') return undefined;
       const out = {};
       let found = false;
+      // Lazily resolved once, only when some property actually carries a
+      // math length: nodes without min/max/clamp/calc pay no extra
+      // `calcContextForNode` call at all (previously one per math prop).
+      let sharedCtx;
       for (const prop of ['width', 'height', 'left', 'right', 'top', 'bottom']) {
         const raw = effective.get(prop);
         if (typeof raw !== 'string') continue;
-        const d = decomposeMathLength(raw, node, vp);
+        const text = raw.trim();
+        if (!text || !/^(min|max|clamp|calc)\s*\(/i.test(text)) continue;
+        if (sharedCtx === undefined) sharedCtx = calcContextForNode(node, vp);
+        const d = decomposeMathLength(raw, node, vp, sharedCtx);
         if (d) { out[prop] = d; found = true; }
       }
       return found ? out : undefined;
@@ -1502,8 +1572,6 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return value === '' ? undefined : value;
   }
 
-  const CSS_WIDE_KEYWORDS = new Set(['initial', 'inherit', 'unset', 'revert', 'revert-layer', 'auto']);
-
   function finitePositiveNumber(value) {
     if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : undefined;
     if (typeof value === 'string') {
@@ -1573,8 +1641,6 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
-  const VERTICAL_ALIGN_KEYWORDS = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
-
   function normalizeVerticalAlignBypass(raw) {
     if (raw === null || raw === undefined) return undefined;
     if (typeof raw === 'object') {
@@ -1615,13 +1681,6 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       return undefined;
     }
   }
-
-  // Keyword sets mirror air-layout's normalizeFlexAlignValue /
-  // normalizeFlexAlignContentValue so forwarded values survive the engine
-  // parser unchanged (the adapter only drops values the engine would
-  // ignore anyway, keeping the "undefined = no declaration" contract).
-  const ALIGN_SELF_KEYWORDS = new Set(['stretch', 'normal', 'center', 'end', 'flex-end', 'self-end', 'right', 'start', 'flex-start', 'self-start', 'left', 'baseline']);
-  const ALIGN_CONTENT_KEYWORDS = new Set(['stretch', 'normal', 'center', 'end', 'flex-end', 'start', 'flex-start', 'space-between', 'space-around', 'space-evenly']);
 
   function normalizeAlignSelfBypass(raw) {
     if (typeof raw === 'number') {
@@ -1776,20 +1835,6 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // explicit 0 and negative spacing are preserved; missing/invalid
   // fields are omitted per field (never NaN).
   //
-  // M1494: enum -> keyword tables derive once from the frozen air-contracts
-  // enums (identical slot order to resolver.mjs's TEXT_ALIGN_MAP /
-  // WHITE_SPACE_MAP) and the keyword sets reuse the canonical side-record
-  // keyword arrays that resolver.mjs mirrors, so no local keyword copies drift.
-  const enumKeywordTable = (enumTable) => new Map(
-    Object.entries(enumTable).map(([name, value]) => [value, name.toLowerCase().replace(/_/g, '-')]),
-  );
-  const TEXT_ALIGN_BY_ENUM = enumKeywordTable(TEXT_ALIGN);
-  const WHITE_SPACE_BY_ENUM = enumKeywordTable(WHITE_SPACE);
-  const TEXT_ALIGN_KEYWORDS = new Set(TEXT_ALIGN_BY_ENUM.values());
-  const WHITE_SPACE_KEYWORDS = new Set(CANONICAL_WHITE_SPACE_KEYWORDS);
-  const WORD_BREAK_KEYWORDS = new Set(CANONICAL_WORD_BREAK_KEYWORDS);
-  const OVERFLOW_WRAP_KEYWORDS = new Set(CANONICAL_OVERFLOW_WRAP_KEYWORDS);
-
   function finiteOrUndefined(value) {
     return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
   }
@@ -2057,20 +2102,6 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // 2px (slot value), not 4px, whereas a child declaring its own
   // `0.1em` at font-size 40px (or `50%` which the resolver folds against
   // viewport width) must resolve against its own font-size.
-  const TEXT_OWN_PROPS = new Set([
-    'letter-spacing', 'word-spacing', 'line-height', 'text-align',
-    'white-space', 'word-break', 'overflow-wrap', 'font-weight', 'font-style',
-  ]);
-  const TEXT_INHERITED_PROPS = new Set([
-    'font-weight', 'font-style', 'line-height', 'letter-spacing', 'word-spacing',
-    'text-align', 'white-space', 'word-break', 'overflow-wrap',
-  ]);
-  const TYPOGRAPHY_DECL_PROPS = new Set([
-    ...TEXT_OWN_PROPS, 'font', 'font-size',
-  ]);
-  const TYPOGRAPHY_CASCADE_PROPS = new Set([
-    ...TYPOGRAPHY_DECL_PROPS, 'word-wrap',
-  ]);
   const PROP_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
 
   function normalizeOwnPropName(prop) {
