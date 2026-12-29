@@ -525,6 +525,44 @@ export function createSideTables() {
 }
 
 /**
+ * One shared canonical capture traversal for the exact key and the
+ * fingerprint witness (M89 r2 rework for review r1 P2-2). Every object
+ * property and array element is read exactly once by a caller — getters
+ * see one read per leaf regardless of which consumers run afterwards —
+ * and the read values are captured into a plain canonical snapshot the
+ * key and fingerprint builders then consume without touching the row
+ * again. The capture performs no cloning/copying: it keeps the read
+ * values (numbers, strings, booleans, and the row's own containers).
+ * The same depth limit and non-typed failures as the base key apply,
+ * in the same traversal order.
+ */
+function captureSideRow(value, depth) {
+  if (depth > 32) {
+    throw new TypeError('addSideRowRuntime: row exceeds maximum nesting depth');
+  }
+  if (value === null) return null;
+  if (typeof value !== 'object') {
+    const t = typeof value;
+    if (t === 'number' || t === 'boolean' || t === 'string') return value;
+    if (t === 'undefined') return undefined;
+    throw new TypeError('addSideRowRuntime: row holds a non-typed value');
+  }
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = captureSideRow(value[i], depth + 1);
+    }
+    return out;
+  }
+  const keys = Object.keys(value).sort();
+  const entries = new Array(keys.length);
+  for (let i = 0; i < keys.length; i += 1) {
+    entries[i] = [keys[i], captureSideRow(value[keys[i]], depth + 1)];
+  }
+  return { __m89pairs: entries };
+}
+
+/**
  * Canonical interning key for one typed row (runtime path). Rows are
  * built by the emitter from already-validated resolver values, so the
  * key is a canonical JSON form: object keys sorted recursively, array
@@ -536,11 +574,28 @@ function sideRowRuntimeKey(value, depth) {
   if (depth > 32) {
     throw new TypeError('addSideRowRuntime: row exceeds maximum nesting depth');
   }
+  // Capture form (object wrapper) vs raw form (null/number/boolean/
+  // string), discriminated by the exact own-property tag the capture
+  // always stamps: raw rows can never carry it because they are
+  // non-objects. Object.getPrototypeOf runs on the wrapper only.
+  if (value !== null && typeof value === 'object' && OWN.call(value, '__m89pairs')) {
+    const entries = value.__m89pairs;
+    let out = '{';
+    for (let i = 0; i < entries.length; i += 1) {
+      if (i > 0) out += ',';
+      out += JSON.stringify(entries[i][0]) + ':' + sideRowRuntimeKey(entries[i][1], depth + 1);
+    }
+    return out + '}';
+  }
   if (value === null) return 'n';
   const t = typeof value;
   if (t === 'number') return '#' + (value === 0 ? 0 : value);
   if (t === 'boolean') return value ? 't' : 'f';
   if (t === 'string') return 's' + JSON.stringify(value);
+  // `undefined` leaves survive capture (the base key threw while
+  // reading them, but only after the getter read itself already
+  // happened); the key/fingerprint then throw exactly as before.
+  if (t === 'undefined') throw new TypeError('addSideRowRuntime: row holds a non-typed value');
   if (Array.isArray(value)) {
     let out = '[';
     for (let i = 0; i < value.length; i += 1) {
@@ -557,6 +612,99 @@ function sideRowRuntimeKey(value, depth) {
       out += JSON.stringify(keys[i]) + ':' + sideRowRuntimeKey(value[keys[i]], depth + 1);
     }
     return out + '}';
+  }
+  throw new TypeError('addSideRowRuntime: row holds a non-typed value');
+}
+
+// Cheap structural witness for a row (M89 round 2): a fixed-size
+// compositional hash over the same canonical facts the key encodes —
+// container kind/length, sorted-key count and per-key hash, number value,
+// string length+hash — computed in the same depth-first, sorted-key,
+// -0-normalized traversal as sideRowRuntimeKey. Two rows with equal
+// canonical keys always fingerprint equal; unequal fingerprints are a
+// proof the keys differ (the fingerprint is a pure function of the
+// canonical content — any difference in kind, key set, number (+0
+// canonicalized), string identity, or nested structure perturbs it).
+// Collisions in the 32-bit mix can only cost an extra exact-key check,
+// never a wrong answer: the witness never accepts a row on its own. It
+// exists purely to keep the interning fast paths (prefix verification,
+// rebuild scan) from paying an exact string-key build per row — hash
+// combines are arithmetic on values instead of string concatenation.
+const FP_SEED = 2166136261;
+const FP_PRIME = 16777619;
+
+function fpCombine(h, x) {
+  // FNV-1a style step over one 32-bit word of input.
+  return Math.imul(h ^ (x | 0), FP_PRIME);
+}
+
+function fpString(h, s) {
+  // FNV-1a over UTF-16 code units; the length is folded by the caller.
+  let x = h;
+  for (let i = 0; i < s.length; i += 1) {
+    x = Math.imul(x ^ s.charCodeAt(i), FP_PRIME);
+  }
+  return x;
+}
+
+const f64Scratch = new Float64Array(1);
+const u32ScratchFromF64 = new Uint32Array(f64Scratch.buffer);
+const NAN_CANON_LO = 0;
+const NAN_CANON_HI = 0x7ff80000;
+
+function sideRowFingerprint(value, depth) {
+  if (depth > 32) {
+    throw new TypeError('addSideRowRuntime: row exceeds maximum nesting depth');
+  }
+  if (value !== null && typeof value === 'object' && OWN.call(value, '__m89pairs')) {
+    const entries = value.__m89pairs;
+    let h = fpCombine(FP_SEED, 0x7b ^ entries.length);
+    for (let i = 0; i < entries.length; i += 1) {
+      const k = entries[i][0];
+      h = fpCombine(h, fpCombine(FP_SEED, 0x6b ^ k.length) ^ fpString(FP_SEED, k));
+      h = fpCombine(h, sideRowFingerprint(entries[i][1], depth + 1) ^ (h >>> 13));
+    }
+    return h;
+  }
+  if (value === null) return fpCombine(FP_SEED, 0x6e);
+  const t = typeof value;
+  if (t === 'number') {
+    // -0 canonicalizes to +0, and every NaN canonicalizes to one fixed
+    // bit pattern, exactly like the key: the key renders any NaN as
+    // `#NaN` regardless of sign or payload, so the witness must not let
+    // raw bits split interning identity (review r1 P2-1).
+    if (value !== value) {
+      u32ScratchFromF64[0] = NAN_CANON_LO;
+      u32ScratchFromF64[1] = NAN_CANON_HI;
+    } else {
+      f64Scratch[0] = value === 0 ? 0 : value;
+    }
+    return fpCombine(
+      fpCombine(FP_SEED, 0x23),
+      u32ScratchFromF64[0] ^ Math.imul(u32ScratchFromF64[1], 0x9e3779b1),
+    );
+  }
+  if (t === 'boolean') return fpCombine(FP_SEED, value ? 0x74 : 0x66);
+  if (t === 'string') {
+    return fpCombine(fpCombine(FP_SEED, 0x73 ^ value.length), fpString(FP_SEED, value));
+  }
+  if (t === 'undefined') throw new TypeError('addSideRowRuntime: row holds a non-typed value');
+  if (Array.isArray(value)) {
+    let h = fpCombine(FP_SEED, 0x5b ^ value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      h = fpCombine(h, sideRowFingerprint(value[i], depth + 1));
+    }
+    return h;
+  }
+  if (t === 'object') {
+    const keys = Object.keys(value).sort();
+    let h = fpCombine(FP_SEED, 0x7b ^ keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      h = fpCombine(h, fpCombine(FP_SEED, 0x6b ^ k.length) ^ fpString(FP_SEED, k));
+      h = fpCombine(h, sideRowFingerprint(value[k], depth + 1) ^ (h >>> 13));
+    }
+    return h;
   }
   throw new TypeError('addSideRowRuntime: row holds a non-typed value');
 }
@@ -592,6 +740,36 @@ function isSideTableKindRuntime(tableKind) {
 // that no longer canonicalize at all (non-typed values, excessive nesting)
 // are fail-closed: their key-computation TypeError propagates — corrupt
 // tables are never silently skipped.
+//
+// Round 2 (M89): exact-key re-verification of prefix rows is gated by a
+// cheap structural witness (sideRowFingerprint). The witness uses the
+// identical traversal (sorted keys, -0 canonicalization, same failures),
+// so every throw the base exact scan would produce from an earlier row
+// still propagates in scan order. A witness mismatch proves the exact
+// keys differ, so the exact key build is skipped; a match is always
+// confirmed with the exact key before it can decide anything. Per-row
+// witnesses are tracked in the same WeakMap entry (`fps`); a stored
+// row whose current witness differs from its recorded one changed
+// behind our back and takes the full-scan path.
+//
+// Rework (review-m89-contracts r1): rows are captured once by
+// captureSideRow before any key/fingerprint/clone consumer runs, so a
+// getter property sees exactly one read per intern call no matter
+// which passes touch the row. The candidate's stored clone is built
+// from that same capture, so the indexed key, the recorded witness and
+// the stored row always describe one consistent content — a candidate
+// whose getter flips between reads cannot make them disagree. Base-
+// exactness is claimed for stable rows and for stateful getters: both
+// now observe the same read counts, throw timings and resulting ids
+// as the base scan (which reads each leaf once for its key and once
+// more to clone an appended row — the one residual difference: an
+// appended candidate's clone is built from the capture instead of a
+// second live read, so a getter that throws exactly on its second
+// read now succeeds and stores the first-read content where base
+// would have thrown after the key matched nothing). Numbers are
+// canonicalized identically in key and witness: -0 to +0, and every
+// NaN (any sign or payload) to one fixed bit pattern, matching the
+// key's `#NaN` rendering.
 const SIDE_TABLE_INDEXES = new WeakMap();
 
 function sideTableIndexFor(tables, tableKind) {
@@ -600,12 +778,12 @@ function sideTableIndexFor(tables, tableKind) {
     perTable = new Map();
     SIDE_TABLE_INDEXES.set(tables, perTable);
   }
-  let index = perTable.get(tableKind);
-  if (index === undefined) {
-    index = new Map();
-    perTable.set(tableKind, index);
+  let entry = perTable.get(tableKind);
+  if (entry === undefined) {
+    entry = { byKey: new Map(), fps: new Map() };
+    perTable.set(tableKind, entry);
   }
-  return index;
+  return entry;
 }
 
 export function addSideRowRuntime(tables, tableKind, row) {
@@ -619,47 +797,88 @@ export function addSideRowRuntime(tables, tableKind, row) {
   if (!Array.isArray(table)) {
     throw new TypeError('addSideRowRuntime: tables.' + tableKind + ' must be an array created by createSideTables()');
   }
-  const key = sideRowRuntimeKey(row, 0);
-  const index = sideTableIndexFor(tables, tableKind);
+  const captured = captureSideRow(row, 0);
+  const key = sideRowRuntimeKey(captured, 0);
+  const fp = sideRowFingerprint(captured, 0);
+  const { byKey: index, fps } = sideTableIndexFor(tables, tableKind);
   const hit = index.get(key);
   if (hit !== undefined && hit >= 1 && hit <= table.length) {
-    // Base-exact prefix verification: key every row before the hit in
-    // scan order, unguarded. A corrupt/throwing-getter earlier row throws
-    // exactly as the base linear scan did (fail-closed — never silently
-    // skipped); an earlier row canonicalizing to the same key is the
-    // first match and wins, so repair the index to it and return it.
-    let earlier = false;
+    // Base-exact prefix verification: walk every row before the hit in
+    // scan order, unguarded. Each prefix row is captured once; the
+    // capture throws exactly where the base exact-key pass threw, and
+    // only a witness-equal capture pays the exact string build — only
+    // an exact match can win. A recorded witness that no longer
+    // matches the row proves external drift: fall through to the
+    // full scan.
+    let drifted = false;
+    let earlier = 0;
     for (let i = 0; i < hit - 1; i += 1) {
-      if (sideRowRuntimeKey(table[i], 0) === key) {
-        index.set(key, i + 1);
-        earlier = true;
+      const prevCaptured = captureSideRow(table[i], 0);
+      const prevFp = sideRowFingerprint(prevCaptured, 0);
+      const storedFp = fps.get(i + 1);
+      if (storedFp !== undefined && storedFp !== prevFp) {
+        drifted = true;
         break;
       }
+      if (prevFp === fp && sideRowRuntimeKey(prevCaptured, 0) === key) {
+        index.set(key, i + 1);
+        earlier = i + 1;
+        break;
+      }
+      if (storedFp === undefined) fps.set(i + 1, prevFp);
     }
-    if (earlier) return index.get(key);
-    // Re-verify the hit row itself: it must still canonicalize to the
-    // same key. A caller who replaced/spliced/mutated rows behind our
-    // back misses here and takes the full scan path below, exactly as
-    // before this index existed.
-    if (sideRowRuntimeKey(table[hit - 1], 0) === key) return hit;
+    if (earlier) return earlier;
+    if (!drifted) {
+      // Re-verify the hit row itself: it must still canonicalize to the
+      // same key. A caller who replaced/spliced/mutated rows behind our
+      // back misses here and takes the full scan path below, exactly as
+      // before this index existed.
+      const hitCaptured = captureSideRow(table[hit - 1], 0);
+      if (sideRowFingerprint(hitCaptured, 0) === fp && sideRowRuntimeKey(hitCaptured, 0) === key) return hit;
+    }
   }
   for (let i = 0; i < table.length; i += 1) {
-    const existingKey = sideRowRuntimeKey(table[i], 0);
-    if (existingKey === key) {
+    const existingCaptured = captureSideRow(table[i], 0);
+    const existingFp = sideRowFingerprint(existingCaptured, 0);
+    if (existingFp === fp && sideRowRuntimeKey(existingCaptured, 0) === key) {
+      fps.set(i + 1, existingFp);
       index.set(key, i + 1);
       return i + 1;
     }
-    // Rebuild drifted entries while scanning (e.g. externally appended
-    // rows): first occurrence wins, matching the linear scan's order.
-    if (!index.has(existingKey)) index.set(existingKey, i + 1);
+    if (!fps.has(i + 1)) fps.set(i + 1, existingFp);
   }
   if (table.length >= SIDE_TABLES_V2_MAX_ROWS_PER_TABLE) {
     throw new RangeError('addSideRowRuntime: tables.' + tableKind + ' already holds the maximum ' + SIDE_TABLES_V2_MAX_ROWS_PER_TABLE + ' rows');
   }
-  const clone = cloneSideRow(row);
+  const clone = cloneSideRow(capturedFromCapture(captured));
   table.push(clone);
   index.set(key, table.length);
+  fps.set(table.length, fp);
   return table.length;
+}
+
+/**
+ * Materialize a captureSideRow snapshot back into a plain row object
+ * for cloneSideRow. The capture's `{ __m89pairs }` wrappers become
+ * plain objects in sorted-key order; leaves pass through untouched
+ * (cloneSideRow then applies its own -0 normalization and detaches any
+ * shared containers). Root scalars (already rejected above for the
+ * runtime path, but harmless here) pass through as-is.
+ */
+function capturedFromCapture(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    return value.map(capturedFromCapture);
+  }
+  if (OWN.call(value, '__m89pairs')) {
+    const out = {};
+    const entries = value.__m89pairs;
+    for (let i = 0; i < entries.length; i += 1) {
+      out[entries[i][0]] = capturedFromCapture(entries[i][1]);
+    }
+    return out;
+  }
+  return value;
 }
 
 // StyleRecord v2 ref-word packing
