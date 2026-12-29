@@ -86,9 +86,45 @@
  * the canonical normalized form and throws RangeError/TypeError on any
  * corruption (bad magic/version, truncated or over-long buffers, broken
  * checksum, unsorted/overlapping tables, non-finite metrics).
+ *
+ * FAF1 v2 (M140, opt-in): same magic, 128B header size and section order, but
+ * metrics and tables are stored in font units with an explicit bake size and
+ * provenance metadata. Existing callers stay on v1 byte-for-byte by default:
+ *   encodeFontAsset(asset)                  -> v1 (asset.version === 2 opts in)
+ *   encodeFontAsset(asset, { version: 2 })  -> v2
+ *   decodeFontAsset(bytes)                  -> accepts both v1 and v2
+ * v2 header word map (little-endian; offsets 0..104 mirror v1):
+ *   0 magic "FAF1"; 4 version u32 (=2); 8 flags u32 (same HAS_XHEIGHT/KERN/
+ *     COVERAGE bits 1/2/4); 12 headerBytes u32 (=128); 16 totalBytes u32;
+ *   20 faceIndex u32; 24 unitsPerEm u32 (>0); 28 fontSizePx f32 (>0);
+ *   32 ascenderUnits f32 (>=0); 36 descenderUnits f32 (>=0 magnitude);
+ *   40 lineGapUnits f32 (signed);
+ *   44 xHeightUnits raw u32 bits: 0xFFFFFFFF explicit missing sentinel with
+ *      HAS_XHEIGHT clear, else canonical finite f32 >= 0 with HAS_XHEIGHT set;
+ *   48 fontHash u32; 52 glyphCount u32; 56 advanceMode u32 (=1);
+ *   60 advanceCount u32; 64 kernCount u32; 68 coverageIntervalCount u32;
+ *   72 prohibitStartIntervalCount u32; 76 prohibitEndIntervalCount u32;
+ *   80 codePointsOffset; 84 advancesOffset; 88 kernOffset; 92 coverageOffset;
+ *   96 prohibitStartOffset; 100 prohibitEndOffset (all u32);
+ *   104 checksum u32: FNV-1a32 over the WHOLE buffer [0,totalBytes) with the
+ *      four checksum bytes 104..107 fed as zero (covers header + payload);
+ *   108 metricAlgoVersion u32 (>=1); 112 shapingFlags u32 (known mask 0xF:
+ *      bit0 GPOS kern, bit1 legacy kern table, bit2 GSUB liga, bit3 GSUB
+ *      contextual); 116 coverageSource u32 enum (0 none, 1 cmap-probe,
+ *      2 explicit, 3 advance-table; 0 iff coverageCount == 0);
+ *   120 reserved u32[2] (=0).
+ * v2 sections store advancesUnits and kern valueUnits as f32 font units;
+ * every f32 field must be canonical finite (negative zero rejected on decode).
+ * Derived px use the fixed f32 op order
+ *   mul = f32(f32(units) * f32(fontSizePx)); px = f32(mul / f32(unitsPerEm))
+ * for ascender/descender/lineGap/xHeight/advances/kern values, and decoded v2
+ * objects carry both units fields (ascenderUnits, descenderUnits, lineGapUnits,
+ * xHeightUnits, advancesUnits, kernPairsUnits) and derived px compatibility
+ * fields (ascent, descent, lineGap, xHeight, advances, kernPairs) for callers.
  */
 
 export const FONT_ASSET_MAGIC = 'FAF1';
+// Default encode version (v1) kept for existing callers; v2 is opt-in.
 export const FONT_ASSET_VERSION = 1;
 export const FONT_ASSET_HEADER_BYTES = 128;
 export const FONT_ASSET_FLAG_HAS_XHEIGHT = 1 << 0;
@@ -103,6 +139,26 @@ const KNOWN_FLAGS = FONT_ASSET_FLAG_HAS_XHEIGHT | FONT_ASSET_FLAG_HAS_KERN | FON
 const MAX_CODE_POINT = 0x10ffff;
 const SURROGATE_START = 0xd800;
 const SURROGATE_END = 0xdfff;
+
+const FONT_ASSET_V1_VERSION = 1;
+const FONT_ASSET_V2_VERSION = 2;
+const FONT_ASSET_V2_XHEIGHT_SENTINEL = 0xffffffff;
+const FONT_ASSET_V2_METRIC_ALGO_VERSION = 1;
+const FONT_ASSET_V2_SHAPING_FLAG_GPOS_KERN = 1 << 0;
+const FONT_ASSET_V2_SHAPING_FLAG_KERN_TABLE = 1 << 1;
+const FONT_ASSET_V2_SHAPING_FLAG_GSUB_LIGA = 1 << 2;
+const FONT_ASSET_V2_SHAPING_FLAG_GSUB_CONTEXTUAL = 1 << 3;
+const FONT_ASSET_V2_KNOWN_SHAPING_FLAGS = 0xf;
+const FONT_ASSET_V2_COVERAGE_SOURCE_NONE = 0;
+const FONT_ASSET_V2_COVERAGE_SOURCE_CMAP_PROBE = 1;
+const FONT_ASSET_V2_COVERAGE_SOURCE_EXPLICIT = 2;
+const FONT_ASSET_V2_COVERAGE_SOURCE_ADVANCE_TABLE = 3;
+const FONT_ASSET_V2_MAX_COVERAGE_SOURCE = FONT_ASSET_V2_COVERAGE_SOURCE_ADVANCE_TABLE;
+const FONT_ASSET_V2_CHECKSUM_OFFSET = 104;
+const FONT_ASSET_V2_METRIC_ALGO_VERSION_OFFSET = 108;
+const FONT_ASSET_V2_SHAPING_FLAGS_OFFSET = 112;
+const FONT_ASSET_V2_COVERAGE_SOURCE_OFFSET = 116;
+const FONT_ASSET_V2_RESERVED_OFFSET = 120;
 
 export function fnv1a32Bytes(bytes, start = 0, end = bytes.length) {
   let hash = 0x811c9dc5;
@@ -152,21 +208,19 @@ function toByteView(input, label) {
   throw new TypeError(`${label} must be a Uint8Array or ArrayBuffer`);
 }
 
-function normalizeArcInput(data, label) {
-  const cpsSource = data.codePoints;
-  const advSource = data.advances;
+function normalizeArcPairs(cpsSource, advSource, advLabel, missingMessage, mismatchMessage) {
   if (cpsSource == null || advSource == null
     || typeof cpsSource.length !== 'number' || typeof advSource.length !== 'number') {
-    throw new TypeError('encodeFontAsset requires parallel codePoints and advances array-likes');
+    throw new TypeError(missingMessage);
   }
   if (cpsSource.length !== advSource.length) {
-    throw new RangeError(`codePoints length ${cpsSource.length} != advances length ${advSource.length}`);
+    throw new RangeError(mismatchMessage(cpsSource.length, advSource.length));
   }
   const pairs = [];
   for (let i = 0; i < cpsSource.length; i += 1) {
     const cp = assertCodePoint(Number(cpsSource[i]), `codePoints[${i}]`);
-    const adv = finiteF32(Number(advSource[i]), `advances[${i}]`);
-    if (adv < 0) throw new RangeError(`advances[${i}] must be >= 0, got ${adv}`);
+    const adv = finiteF32(Number(advSource[i]), `${advLabel}[${i}]`);
+    if (adv < 0) throw new RangeError(`${advLabel}[${i}] must be >= 0, got ${adv}`);
     pairs.push([cp, adv]);
   }
   pairs.sort((a, b) => a[0] - b[0]);
@@ -178,30 +232,50 @@ function normalizeArcInput(data, label) {
   return pairs;
 }
 
-function normalizeKernInput(source) {
+function normalizeArcInput(data) {
+  return normalizeArcPairs(
+    data.codePoints,
+    data.advances,
+    'advances',
+    'encodeFontAsset requires parallel codePoints and advances array-likes',
+    (cpsLen, advLen) => `codePoints length ${cpsLen} != advances length ${advLen}`,
+  );
+}
+
+function normalizeArcUnitsInput(data) {
+  return normalizeArcPairs(
+    data.codePoints,
+    data.advancesUnits,
+    'advancesUnits',
+    'FAF1 v2 encode requires parallel codePoints and advancesUnits array-likes',
+    (cpsLen, advLen) => `codePoints length ${cpsLen} != advancesUnits length ${advLen}`,
+  );
+}
+
+function normalizeKernInput(source, sourceLabel = 'kernPairs') {
   if (source == null) return [];
   if (typeof source === 'string' || typeof source[Symbol.iterator] !== 'function') {
-    throw new TypeError('kernPairs must be an iterable of [leftCp, rightCp, value] tuples or {left,right,value} objects');
+    throw new TypeError(`${sourceLabel} must be an iterable of [leftCp, rightCp, value] tuples or {left,right,value} objects`);
   }
   const byKey = new Map();
   for (const item of source) {
     let lRaw; let rRaw; let vRaw;
     if (Array.isArray(item) || ArrayBuffer.isView(item)) {
-      if (item.length < 3) throw new RangeError('kernPairs tuples must be [leftCp, rightCp, value]');
+      if (item.length < 3) throw new RangeError(`${sourceLabel} tuples must be [leftCp, rightCp, value]`);
       [lRaw, rRaw, vRaw] = item;
     } else if (item && typeof item === 'object') {
       lRaw = item.leftCp !== undefined ? item.leftCp : item.left;
       rRaw = item.rightCp !== undefined ? item.rightCp : item.right;
       vRaw = item.value !== undefined ? item.value : (item.kern !== undefined ? item.kern : item.adjust);
     } else {
-      throw new TypeError('unsupported kernPairs item');
+      throw new TypeError(`unsupported ${sourceLabel} item`);
     }
-    const l = assertCodePoint(Number(lRaw), 'kern leftCp');
-    const r = assertCodePoint(Number(rRaw), 'kern rightCp');
-    const v = finiteF32(Number(vRaw), `kern(${l},${r})`);
+    const l = assertCodePoint(Number(lRaw), `${sourceLabel} leftCp`);
+    const r = assertCodePoint(Number(rRaw), `${sourceLabel} rightCp`);
+    const v = finiteF32(Number(vRaw), `${sourceLabel}(${l},${r})`);
     if (v === 0) continue; // zero kern is the implicit default; never stored
     const key = l * 0x110000 + r;
-    if (byKey.has(key)) throw new RangeError(`duplicate kern pair (${l}, ${r})`);
+    if (byKey.has(key)) throw new RangeError(`duplicate ${sourceLabel} pair (${l}, ${r})`);
     byKey.set(key, [l, r, v]);
   }
   return Array.from(byKey.values()).sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
@@ -247,11 +321,42 @@ function normalizeIntervals(source, label) {
   return merged;
 }
 
-export function encodeFontAsset(asset) {
+function resolveEncodeVersion(asset, options) {
+  if (options !== undefined && options !== null) {
+    if (typeof options !== 'object' || Array.isArray(options)) {
+      throw new TypeError('encodeFontAsset options must be a plain object when provided');
+    }
+    for (const key of Object.keys(options)) {
+      if (key !== 'version') throw new TypeError(`encodeFontAsset: unsupported option "${key}"`);
+    }
+  }
+  const optionVersion = options && options.version !== undefined ? options.version : undefined;
+  if (optionVersion !== undefined && optionVersion !== FONT_ASSET_V1_VERSION && optionVersion !== FONT_ASSET_V2_VERSION) {
+    throw new RangeError(`unsupported FAF1 encode version ${String(optionVersion)} (expected 1 or 2)`);
+  }
+  const assetIsObject = asset !== null && typeof asset === 'object';
+  const assetVersion = assetIsObject && asset.version !== undefined ? asset.version : undefined;
+  if (assetVersion !== undefined && assetVersion !== FONT_ASSET_V1_VERSION && assetVersion !== FONT_ASSET_V2_VERSION) {
+    throw new RangeError(`unsupported FAF1 asset.version ${String(assetVersion)} (expected 1 or 2)`);
+  }
+  if (optionVersion !== undefined && assetVersion !== undefined && optionVersion !== assetVersion) {
+    throw new RangeError(`encodeFontAsset version conflict: options.version ${optionVersion} != asset.version ${assetVersion}`);
+  }
+  if (optionVersion !== undefined) return optionVersion;
+  return assetVersion !== undefined ? assetVersion : FONT_ASSET_V1_VERSION;
+}
+
+export function encodeFontAsset(asset, options) {
+  const version = resolveEncodeVersion(asset, options);
+  if (version === FONT_ASSET_V2_VERSION) return encodeFontAssetV2(asset);
+  return encodeFontAssetV1(asset);
+}
+
+function encodeFontAssetV1(asset) {
   if (asset == null || typeof asset !== 'object') {
     throw new TypeError('encodeFontAsset input must be an object');
   }
-  const pairs = normalizeArcInput(asset, 'asset');
+  const pairs = normalizeArcInput(asset);
   const kern = normalizeKernInput(asset.kernPairs);
   const coverage = normalizeIntervals(asset.coverageIntervals, 'coverageIntervals');
   const prohibitStart = normalizeIntervals(asset.prohibitStartIntervals, 'prohibitStartIntervals');
@@ -343,6 +448,190 @@ export function encodeFontAsset(asset) {
   return out;
 }
 
+function f32UnitsToPx(units, fontSizePx, unitsPerEm, label) {
+  const scaled = Math.fround(Math.fround(units) * Math.fround(fontSizePx));
+  const px = Math.fround(scaled / Math.fround(unitsPerEm));
+  if (!Number.isFinite(px)) {
+    throw new RangeError(
+      `${label} overflows f32 when scaled to px (units ${units}, fontSizePx ${fontSizePx}, unitsPerEm ${unitsPerEm})`,
+    );
+  }
+  return px === 0 ? 0 : px;
+}
+
+function fnv1a32V2Checksum(bytes) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    const byte = i >= FONT_ASSET_V2_CHECKSUM_OFFSET && i < FONT_ASSET_V2_CHECKSUM_OFFSET + 4 ? 0 : bytes[i];
+    hash ^= byte;
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+function readCanonicalF32(dv, offset, label) {
+  const bits = dv.getUint32(offset, true);
+  if (bits === 0x80000000) {
+    throw new RangeError(`${label} uses non-canonical negative zero`);
+  }
+  const value = dv.getFloat32(offset, true);
+  if (!Number.isFinite(value)) {
+    throw new RangeError(`${label} must be finite, got ${value}`);
+  }
+  return value === 0 ? 0 : value;
+}
+
+function encodeFontAssetV2(asset) {
+  if (asset == null || typeof asset !== 'object') {
+    throw new TypeError('encodeFontAsset input must be an object');
+  }
+  const pairs = normalizeArcUnitsInput(asset);
+  const kern = normalizeKernInput(asset.kernPairsUnits, 'kernPairsUnits');
+  const coverage = normalizeIntervals(asset.coverageIntervals, 'coverageIntervals');
+  const prohibitStart = normalizeIntervals(asset.prohibitStartIntervals, 'prohibitStartIntervals');
+  const prohibitEnd = normalizeIntervals(asset.prohibitEndIntervals, 'prohibitEndIntervals');
+
+  const unitsPerEm = assertU32(asset.unitsPerEm, 'unitsPerEm');
+  if (unitsPerEm === 0) throw new RangeError('FAF1 v2 unitsPerEm must be > 0');
+  if (asset.fontSizePx === undefined) {
+    throw new TypeError('FAF1 v2 encode requires an explicit fontSizePx bake size');
+  }
+  const fontSizePx = finiteF32(Number(asset.fontSizePx), 'fontSizePx');
+  if (fontSizePx <= 0) throw new RangeError(`FAF1 v2 fontSizePx must be > 0, got ${fontSizePx}`);
+  if (asset.ascenderUnits === undefined) {
+    throw new TypeError('FAF1 v2 encode requires ascenderUnits (font units)');
+  }
+  const ascenderUnits = finiteF32(Number(asset.ascenderUnits), 'ascenderUnits');
+  if (ascenderUnits < 0) throw new RangeError(`FAF1 v2 ascenderUnits must be >= 0, got ${ascenderUnits}`);
+  if (asset.descenderUnits === undefined) {
+    throw new TypeError('FAF1 v2 encode requires descenderUnits (font units magnitude)');
+  }
+  const descenderUnits = finiteF32(Number(asset.descenderUnits), 'descenderUnits');
+  if (descenderUnits < 0) throw new RangeError(`FAF1 v2 descenderUnits must be >= 0, got ${descenderUnits}`);
+  if (asset.lineGapUnits === undefined) {
+    throw new TypeError('FAF1 v2 encode requires lineGapUnits (font units)');
+  }
+  const lineGapUnits = finiteF32(Number(asset.lineGapUnits), 'lineGapUnits');
+  const hasXHeight = asset.xHeightUnits !== undefined && asset.xHeightUnits !== null;
+  let xHeightUnits = 0;
+  if (hasXHeight) {
+    xHeightUnits = finiteF32(Number(asset.xHeightUnits), 'xHeightUnits');
+    if (xHeightUnits < 0) throw new RangeError(`FAF1 v2 xHeightUnits must be >= 0, got ${xHeightUnits}`);
+  }
+  const faceIndex = assertU32(asset.faceIndex !== undefined ? asset.faceIndex : 0, 'faceIndex');
+  const fontHash = assertU32(asset.fontHash !== undefined ? asset.fontHash : 0, 'fontHash');
+  const metricAlgoVersion = assertU32(
+    asset.metricAlgoVersion !== undefined ? asset.metricAlgoVersion : FONT_ASSET_V2_METRIC_ALGO_VERSION,
+    'metricAlgoVersion',
+  );
+  if (metricAlgoVersion === 0) throw new RangeError('FAF1 v2 metricAlgoVersion must be >= 1');
+  const shapingFlags = assertU32(asset.shapingFlags !== undefined ? asset.shapingFlags : 0, 'shapingFlags');
+  if (((shapingFlags & ~FONT_ASSET_V2_KNOWN_SHAPING_FLAGS) >>> 0) !== 0) {
+    throw new RangeError(`FAF1 v2 unknown shapingFlags bits set: 0x${shapingFlags.toString(16)}`);
+  }
+  const hasCoverage = coverage.length > 0;
+  let coverageSource = hasCoverage
+    ? FONT_ASSET_V2_COVERAGE_SOURCE_EXPLICIT
+    : FONT_ASSET_V2_COVERAGE_SOURCE_NONE;
+  if (asset.coverageSource !== undefined) {
+    coverageSource = assertU32(asset.coverageSource, 'coverageSource');
+    if (coverageSource > FONT_ASSET_V2_MAX_COVERAGE_SOURCE) {
+      throw new RangeError(`unsupported FAF1 v2 coverageSource ${coverageSource}`);
+    }
+    if (hasCoverage !== (coverageSource !== FONT_ASSET_V2_COVERAGE_SOURCE_NONE)) {
+      throw new RangeError('FAF1 v2 coverageSource inconsistent with coverageIntervals presence');
+    }
+  }
+
+  // Reject any unit value whose deterministic f32 px derivation would overflow,
+  // matching the decoder so every encoded asset decodes cleanly.
+  f32UnitsToPx(ascenderUnits, fontSizePx, unitsPerEm, 'ascenderUnits');
+  f32UnitsToPx(descenderUnits, fontSizePx, unitsPerEm, 'descenderUnits');
+  f32UnitsToPx(lineGapUnits, fontSizePx, unitsPerEm, 'lineGapUnits');
+  if (hasXHeight) f32UnitsToPx(xHeightUnits, fontSizePx, unitsPerEm, 'xHeightUnits');
+  for (let i = 0; i < pairs.length; i += 1) {
+    f32UnitsToPx(pairs[i][1], fontSizePx, unitsPerEm, `advancesUnits[${i}]`);
+  }
+  for (let i = 0; i < kern.length; i += 1) {
+    f32UnitsToPx(kern[i][2], fontSizePx, unitsPerEm, `kernPairsUnits[${i}]`);
+  }
+
+  const n = pairs.length;
+  const k = kern.length;
+  const flags = (hasXHeight ? FONT_ASSET_FLAG_HAS_XHEIGHT : 0)
+    | (k > 0 ? FONT_ASSET_FLAG_HAS_KERN : 0)
+    | (hasCoverage ? FONT_ASSET_FLAG_HAS_COVERAGE : 0);
+
+  const codepointsOffset = FONT_ASSET_HEADER_BYTES;
+  const advancesOffset = codepointsOffset + 4 * n;
+  const kernOffset = advancesOffset + 4 * n;
+  const coverageOffset = kernOffset + FONT_ASSET_KERN_RECORD_BYTES * k;
+  const prohibitStartOffset = coverageOffset + FONT_ASSET_INTERVAL_BYTES * coverage.length;
+  const prohibitEndOffset = prohibitStartOffset + FONT_ASSET_INTERVAL_BYTES * prohibitStart.length;
+  const totalBytes = prohibitEndOffset + FONT_ASSET_INTERVAL_BYTES * prohibitEnd.length;
+
+  const out = new Uint8Array(totalBytes);
+  const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  out.set(MAGIC_BYTES, 0);
+  dv.setUint32(4, FONT_ASSET_V2_VERSION, true);
+  dv.setUint32(8, flags, true);
+  dv.setUint32(12, FONT_ASSET_HEADER_BYTES, true);
+  dv.setUint32(16, totalBytes, true);
+  dv.setUint32(20, faceIndex, true);
+  dv.setUint32(24, unitsPerEm, true);
+  dv.setFloat32(28, fontSizePx, true);
+  dv.setFloat32(32, ascenderUnits, true);
+  dv.setFloat32(36, descenderUnits, true);
+  dv.setFloat32(40, lineGapUnits, true);
+  if (hasXHeight) dv.setFloat32(44, xHeightUnits, true);
+  else dv.setUint32(44, FONT_ASSET_V2_XHEIGHT_SENTINEL, true);
+  dv.setUint32(48, fontHash, true);
+  dv.setUint32(52, n, true);
+  dv.setUint32(56, FONT_ASSET_ADVANCE_MODE_CODEPOINT, true);
+  dv.setUint32(60, n, true);
+  dv.setUint32(64, k, true);
+  dv.setUint32(68, coverage.length, true);
+  dv.setUint32(72, prohibitStart.length, true);
+  dv.setUint32(76, prohibitEnd.length, true);
+  dv.setUint32(80, codepointsOffset, true);
+  dv.setUint32(84, advancesOffset, true);
+  dv.setUint32(88, kernOffset, true);
+  dv.setUint32(92, coverageOffset, true);
+  dv.setUint32(96, prohibitStartOffset, true);
+  dv.setUint32(100, prohibitEndOffset, true);
+  dv.setUint32(FONT_ASSET_V2_CHECKSUM_OFFSET, 0, true);
+  dv.setUint32(FONT_ASSET_V2_METRIC_ALGO_VERSION_OFFSET, metricAlgoVersion, true);
+  dv.setUint32(FONT_ASSET_V2_SHAPING_FLAGS_OFFSET, shapingFlags, true);
+  dv.setUint32(FONT_ASSET_V2_COVERAGE_SOURCE_OFFSET, coverageSource, true);
+  dv.setUint32(FONT_ASSET_V2_RESERVED_OFFSET, 0, true);
+  dv.setUint32(FONT_ASSET_V2_RESERVED_OFFSET + 4, 0, true);
+
+  for (let i = 0; i < n; i += 1) {
+    dv.setUint32(codepointsOffset + i * 4, pairs[i][0], true);
+    dv.setFloat32(advancesOffset + i * 4, pairs[i][1], true);
+  }
+  for (let i = 0; i < k; i += 1) {
+    const off = kernOffset + i * FONT_ASSET_KERN_RECORD_BYTES;
+    dv.setUint32(off, kern[i][0], true);
+    dv.setUint32(off + 4, kern[i][1], true);
+    dv.setFloat32(off + 8, kern[i][2], true);
+    dv.setUint32(off + 12, 0, true);
+  }
+  const writeIntervals = (intervals, offset) => {
+    for (let i = 0; i < intervals.length; i += 1) {
+      dv.setUint32(offset + i * 8, intervals[i].start, true);
+      dv.setUint32(offset + i * 8 + 4, intervals[i].end, true);
+    }
+  };
+  writeIntervals(coverage, coverageOffset);
+  writeIntervals(prohibitStart, prohibitStartOffset);
+  writeIntervals(prohibitEnd, prohibitEndOffset);
+
+  const checksum = fnv1a32V2Checksum(out);
+  dv.setUint32(FONT_ASSET_V2_CHECKSUM_OFFSET, checksum, true);
+  return out;
+}
+
 function readF32Finite(dv, offset, label) {
   const v = dv.getFloat32(offset, true);
   if (!Number.isFinite(v)) throw new RangeError(`${label} must be finite, got ${v}`);
@@ -355,7 +644,7 @@ function assertSection(offset, need, limit, label) {
   }
 }
 
-function readIntervals(dv, offset, count, label) {
+function readIntervals(dv, offset, count, label, rejectAdjacent = false) {
   const intervals = [];
   let prevEnd = -1;
   for (let i = 0; i < count; i += 1) {
@@ -367,6 +656,9 @@ function readIntervals(dv, offset, count, label) {
     if (end < start) throw new RangeError(`${label}[${i}]: end ${end} < start ${start}`);
     if (start <= prevEnd) {
       throw new RangeError(`${label}[${i}]: intervals must be sorted and non-overlapping (start ${start} <= previous end ${prevEnd})`);
+    }
+    if (rejectAdjacent && start === prevEnd + 1) {
+      throw new RangeError(`${label}[${i}]: adjacent intervals must be merged into canonical form (start ${start} == previous end ${prevEnd} + 1)`);
     }
     if (start <= SURROGATE_END && end >= SURROGATE_START) {
       throw new RangeError(`${label}[${i}]: range intersects surrogates U+D800..U+DFFF`);
@@ -387,9 +679,12 @@ export function decodeFontAsset(input) {
     throw new TypeError('invalid FAF1 magic (expected "FAF1")');
   }
   const version = dv.getUint32(4, true);
-  if (version !== FONT_ASSET_VERSION) {
-    throw new RangeError(`unsupported FAF1 version ${version} (expected ${FONT_ASSET_VERSION})`);
-  }
+  if (version === FONT_ASSET_V1_VERSION) return decodeFontAssetV1(bytes, dv);
+  if (version === FONT_ASSET_V2_VERSION) return decodeFontAssetV2(bytes, dv);
+  throw new RangeError(`unsupported FAF1 version ${version} (expected 1 or 2)`);
+}
+
+function decodeFontAssetV1(bytes, dv) {
   const headerBytes = dv.getUint32(12, true);
   if (headerBytes !== FONT_ASSET_HEADER_BYTES) {
     throw new RangeError(`unsupported FAF1 header size ${headerBytes} (expected ${FONT_ASSET_HEADER_BYTES})`);
@@ -526,7 +821,7 @@ export function decodeFontAsset(input) {
   }
 
   return {
-    version,
+    version: FONT_ASSET_V1_VERSION,
     flags,
     faceIndex,
     unitsPerEm,
@@ -542,6 +837,216 @@ export function decodeFontAsset(input) {
     codePoints,
     advances,
     kernPairs,
+    coverageIntervals,
+    prohibitStartIntervals,
+    prohibitEndIntervals,
+  };
+}
+
+function decodeFontAssetV2(bytes, dv) {
+  const headerBytes = dv.getUint32(12, true);
+  if (headerBytes !== FONT_ASSET_HEADER_BYTES) {
+    throw new RangeError(`unsupported FAF1 v2 header size ${headerBytes} (expected ${FONT_ASSET_HEADER_BYTES})`);
+  }
+  const totalBytes = dv.getUint32(16, true);
+  if (totalBytes !== bytes.byteLength) {
+    throw new RangeError(`FAF1 v2 totalBytes ${totalBytes} != buffer byteLength ${bytes.byteLength} (truncated or over-long buffer)`);
+  }
+  const storedChecksum = dv.getUint32(FONT_ASSET_V2_CHECKSUM_OFFSET, true);
+  const computedChecksum = fnv1a32V2Checksum(bytes);
+  if (storedChecksum !== computedChecksum) {
+    throw new RangeError(
+      `FAF1 v2 checksum mismatch (stored 0x${storedChecksum.toString(16)}, computed 0x${computedChecksum.toString(16)})`,
+    );
+  }
+
+  const flags = dv.getUint32(8, true);
+  if ((flags & ~KNOWN_FLAGS) !== 0) {
+    throw new RangeError(`FAF1 v2 unknown flag bits set: 0x${flags.toString(16)}`);
+  }
+  const faceIndex = dv.getUint32(20, true);
+  const unitsPerEm = dv.getUint32(24, true);
+  if (unitsPerEm === 0) throw new RangeError('FAF1 v2 unitsPerEm must be > 0');
+  const fontSizePx = readCanonicalF32(dv, 28, 'FAF1 v2 fontSizePx');
+  if (fontSizePx <= 0) throw new RangeError(`FAF1 v2 fontSizePx must be > 0, got ${fontSizePx}`);
+  const ascenderUnits = readCanonicalF32(dv, 32, 'FAF1 v2 ascenderUnits');
+  if (ascenderUnits < 0) throw new RangeError(`FAF1 v2 ascenderUnits must be >= 0, got ${ascenderUnits}`);
+  const descenderUnits = readCanonicalF32(dv, 36, 'FAF1 v2 descenderUnits');
+  if (descenderUnits < 0) throw new RangeError(`FAF1 v2 descenderUnits must be >= 0, got ${descenderUnits}`);
+  const lineGapUnits = readCanonicalF32(dv, 40, 'FAF1 v2 lineGapUnits');
+  const hasXHeight = (flags & FONT_ASSET_FLAG_HAS_XHEIGHT) !== 0;
+  const xHeightRaw = dv.getUint32(44, true);
+  let xHeightUnits = null;
+  if (hasXHeight) {
+    if (xHeightRaw === FONT_ASSET_V2_XHEIGHT_SENTINEL) {
+      throw new RangeError('FAF1 v2 xHeightUnits sentinel 0xFFFFFFFF requires HAS_XHEIGHT to be clear');
+    }
+    xHeightUnits = readCanonicalF32(dv, 44, 'FAF1 v2 xHeightUnits');
+    if (xHeightUnits < 0) throw new RangeError(`FAF1 v2 xHeightUnits must be >= 0, got ${xHeightUnits}`);
+  } else if (xHeightRaw !== FONT_ASSET_V2_XHEIGHT_SENTINEL) {
+    throw new RangeError('FAF1 v2 xHeightUnits must be the explicit 0xFFFFFFFF sentinel when HAS_XHEIGHT is clear');
+  }
+  const fontHash = dv.getUint32(48, true);
+  const glyphCount = dv.getUint32(52, true);
+  const advanceMode = dv.getUint32(56, true);
+  if (advanceMode !== FONT_ASSET_ADVANCE_MODE_CODEPOINT) {
+    throw new RangeError(`unsupported FAF1 v2 advance mode ${advanceMode}`);
+  }
+  const advanceCount = dv.getUint32(60, true);
+  if (glyphCount !== advanceCount) {
+    throw new RangeError(`FAF1 v2 glyphCount ${glyphCount} != advanceCount ${advanceCount}`);
+  }
+  const kernCount = dv.getUint32(64, true);
+  const coverageCount = dv.getUint32(68, true);
+  const prohibitStartCount = dv.getUint32(72, true);
+  const prohibitEndCount = dv.getUint32(76, true);
+  if (((flags & FONT_ASSET_FLAG_HAS_KERN) !== 0) !== (kernCount > 0)) {
+    throw new RangeError('FAF1 v2 HAS_KERN flag inconsistent with kernCount');
+  }
+  if (((flags & FONT_ASSET_FLAG_HAS_COVERAGE) !== 0) !== (coverageCount > 0)) {
+    throw new RangeError('FAF1 v2 HAS_COVERAGE flag inconsistent with coverageIntervalCount');
+  }
+
+  const metricAlgoVersion = dv.getUint32(FONT_ASSET_V2_METRIC_ALGO_VERSION_OFFSET, true);
+  if (metricAlgoVersion === 0) {
+    throw new RangeError('FAF1 v2 metricAlgoVersion must be >= 1');
+  }
+  const shapingFlags = dv.getUint32(FONT_ASSET_V2_SHAPING_FLAGS_OFFSET, true);
+  if (((shapingFlags & ~FONT_ASSET_V2_KNOWN_SHAPING_FLAGS) >>> 0) !== 0) {
+    throw new RangeError(`FAF1 v2 unknown shapingFlags bits set: 0x${shapingFlags.toString(16)}`);
+  }
+  const coverageSource = dv.getUint32(FONT_ASSET_V2_COVERAGE_SOURCE_OFFSET, true);
+  if (coverageSource > FONT_ASSET_V2_MAX_COVERAGE_SOURCE) {
+    throw new RangeError(`unsupported FAF1 v2 coverageSource ${coverageSource}`);
+  }
+  if ((coverageCount > 0) !== (coverageSource !== FONT_ASSET_V2_COVERAGE_SOURCE_NONE)) {
+    throw new RangeError('FAF1 v2 coverageSource inconsistent with coverageIntervalCount');
+  }
+  for (let i = FONT_ASSET_V2_RESERVED_OFFSET; i < FONT_ASSET_HEADER_BYTES; i += 4) {
+    if (dv.getUint32(i, true) !== 0) throw new RangeError(`FAF1 v2 reserved header word at ${i} must be 0`);
+  }
+
+  // Canonical section layout, validated against the actual buffer length
+  // BEFORE any count-sized allocation happens.
+  const codepointsOffset = dv.getUint32(80, true);
+  const advancesOffset = dv.getUint32(84, true);
+  const kernOffset = dv.getUint32(88, true);
+  const coverageOffset = dv.getUint32(92, true);
+  const prohibitStartOffset = dv.getUint32(96, true);
+  const prohibitEndOffset = dv.getUint32(100, true);
+
+  const expectedCodepoints = FONT_ASSET_HEADER_BYTES;
+  const expectedAdvances = expectedCodepoints + 4 * advanceCount;
+  const expectedKern = expectedAdvances + 4 * advanceCount;
+  const expectedCoverage = expectedKern + FONT_ASSET_KERN_RECORD_BYTES * kernCount;
+  const expectedProhibitStart = expectedCoverage + FONT_ASSET_INTERVAL_BYTES * coverageCount;
+  const expectedProhibitEnd = expectedProhibitStart + FONT_ASSET_INTERVAL_BYTES * prohibitStartCount;
+  const expectedTotal = expectedProhibitEnd + FONT_ASSET_INTERVAL_BYTES * prohibitEndCount;
+  if (codepointsOffset !== expectedCodepoints || advancesOffset !== expectedAdvances
+    || kernOffset !== expectedKern || coverageOffset !== expectedCoverage
+    || prohibitStartOffset !== expectedProhibitStart || prohibitEndOffset !== expectedProhibitEnd
+    || totalBytes !== expectedTotal) {
+    throw new RangeError('FAF1 v2 section offsets/counts do not match the canonical layout for this buffer length');
+  }
+  assertSection(codepointsOffset, 4 * advanceCount, totalBytes, 'codePoints');
+  assertSection(advancesOffset, 4 * advanceCount, totalBytes, 'advancesUnits');
+  assertSection(kernOffset, FONT_ASSET_KERN_RECORD_BYTES * kernCount, totalBytes, 'kern');
+  assertSection(coverageOffset, FONT_ASSET_INTERVAL_BYTES * coverageCount, totalBytes, 'coverage');
+  assertSection(prohibitStartOffset, FONT_ASSET_INTERVAL_BYTES * prohibitStartCount, totalBytes, 'prohibitStart');
+  assertSection(prohibitEndOffset, FONT_ASSET_INTERVAL_BYTES * prohibitEndCount, totalBytes, 'prohibitEnd');
+
+  const codePoints = new Array(advanceCount);
+  let prevCp = -1;
+  for (let i = 0; i < advanceCount; i += 1) {
+    const cp = dv.getUint32(codepointsOffset + i * 4, true);
+    if (cp > MAX_CODE_POINT) throw new RangeError(`FAF1 v2 codePoints[${i}] out of range: ${cp}`);
+    if (cp >= SURROGATE_START && cp <= SURROGATE_END) {
+      throw new RangeError(`FAF1 v2 codePoints[${i}]: surrogate U+${cp.toString(16).toUpperCase()}`);
+    }
+    if (cp <= prevCp) {
+      throw new RangeError(`FAF1 v2 codePoints[${i}] must be strictly ascending (${cp} <= ${prevCp})`);
+    }
+    codePoints[i] = cp;
+    prevCp = cp;
+  }
+  const advancesUnits = new Array(advanceCount);
+  const advances = new Array(advanceCount);
+  for (let i = 0; i < advanceCount; i += 1) {
+    const units = readCanonicalF32(dv, advancesOffset + i * 4, `FAF1 v2 advancesUnits[${i}]`);
+    if (units < 0) throw new RangeError(`FAF1 v2 advancesUnits[${i}] must be >= 0, got ${units}`);
+    advancesUnits[i] = units;
+    advances[i] = f32UnitsToPx(units, fontSizePx, unitsPerEm, `FAF1 v2 advances[${i}]`);
+  }
+
+  const kernPairsUnits = [];
+  const kernPairs = [];
+  let prevLeft = -1;
+  let prevRight = -1;
+  for (let i = 0; i < kernCount; i += 1) {
+    const off = kernOffset + i * FONT_ASSET_KERN_RECORD_BYTES;
+    const left = dv.getUint32(off, true);
+    const right = dv.getUint32(off + 4, true);
+    const valueUnits = readCanonicalF32(dv, off + 8, `FAF1 v2 kernPairsUnits[${i}].value`);
+    const reserved = dv.getUint32(off + 12, true);
+    if (reserved !== 0) throw new RangeError(`FAF1 v2 kern[${i}].reserved must be 0, got ${reserved}`);
+    if (left > MAX_CODE_POINT || right > MAX_CODE_POINT) {
+      throw new RangeError(`FAF1 v2 kern[${i}] code point out of range (${left}, ${right})`);
+    }
+    if ((left >= SURROGATE_START && left <= SURROGATE_END) || (right >= SURROGATE_START && right <= SURROGATE_END)) {
+      throw new RangeError(`FAF1 v2 kern[${i}] surrogate code point (${left}, ${right})`);
+    }
+    if (valueUnits === 0) {
+      throw new RangeError(`FAF1 v2 kern[${i}] valueUnits must be != 0 (zero kern is implicit)`);
+    }
+    if (left < prevLeft || (left === prevLeft && right <= prevRight)) {
+      throw new RangeError(`FAF1 v2 kern[${i}] pairs must be sorted strictly by (left, right)`);
+    }
+    const value = f32UnitsToPx(valueUnits, fontSizePx, unitsPerEm, `FAF1 v2 kern[${i}].value`);
+    kernPairsUnits.push({ left, right, value: valueUnits });
+    kernPairs.push({ left, right, value });
+    prevLeft = left;
+    prevRight = right;
+  }
+
+  const coverageIntervals = readIntervals(dv, coverageOffset, coverageCount, 'coverageIntervals', true);
+  const prohibitStartIntervals = readIntervals(dv, prohibitStartOffset, prohibitStartCount, 'prohibitStartIntervals', true);
+  const prohibitEndIntervals = readIntervals(dv, prohibitEndOffset, prohibitEndCount, 'prohibitEndIntervals', true);
+
+  const ascenderPx = f32UnitsToPx(ascenderUnits, fontSizePx, unitsPerEm, 'FAF1 v2 ascender');
+  const descenderPx = f32UnitsToPx(descenderUnits, fontSizePx, unitsPerEm, 'FAF1 v2 descender');
+  const lineGapPx = f32UnitsToPx(lineGapUnits, fontSizePx, unitsPerEm, 'FAF1 v2 lineGap');
+  const xHeightPx = hasXHeight ? f32UnitsToPx(xHeightUnits, fontSizePx, unitsPerEm, 'FAF1 v2 xHeight') : null;
+
+  return {
+    version: FONT_ASSET_V2_VERSION,
+    flags,
+    faceIndex,
+    unitsPerEm,
+    fontSizePx,
+    ascenderUnits,
+    descenderUnits,
+    lineGapUnits,
+    xHeightUnits: hasXHeight ? xHeightUnits : null,
+    ascenderPx,
+    descenderPx,
+    lineGapPx,
+    xHeightPx,
+    ascent: ascenderPx,
+    descent: descenderPx,
+    lineGap: lineGapPx,
+    xHeight: xHeightPx,
+    hasXHeight,
+    fontHash,
+    glyphCount,
+    advanceMode,
+    metricAlgoVersion,
+    shapingFlags,
+    coverageSource,
+    advancesUnits,
+    advances,
+    kernPairsUnits,
+    kernPairs,
+    codePoints,
     coverageIntervals,
     prohibitStartIntervals,
     prohibitEndIntervals,
