@@ -37,6 +37,20 @@
 //!   (`STALE_GENERATION`); [`invalidate_all`] marks every live segment of a
 //!   slot stale (`STALE_EPOCH`). Invalidations and releases are done by the
 //!   producer before mutating or freeing its backing buffer.
+//! - [`publish_batch`] publishes several segments atomically (multi-kind
+//!   replace). All specs are validated first with the same static rules and
+//!   error order as [`publish`]; all specs of one owner must share one
+//!   `owner_generation` (mixed generations fail closed with
+//!   [`SegmentError::StaleGeneration`]) and duplicate kinds for one owner in
+//!   one batch fail closed with [`SegmentError::InvalidArgument`]. A batch
+//!   generation older than a live segment of the same owner fails closed with
+//!   [`SegmentError::StaleGeneration`]. Capacity is checked across the whole
+//!   batch with every prior live segment of the batch's owners counted as
+//!   reclaimed; on success all prior live segments of those owners are retired
+//!   (`STALE_GENERATION`, unless their slot is directly recycled) and every
+//!   new segment becomes live in spec order with consecutive ids. Any error
+//!   leaves entries, ids and epoch untouched; a successful non-empty batch
+//!   bumps the epoch once and an empty batch is a no-op.
 //! - [`release`] is single-use: it frees a live entry, after which `resolve` /
 //!   `desc` / a second `release` report [`SegmentError::InvalidId`].
 //!
@@ -255,6 +269,53 @@ impl SegmentDesc {
     }
 }
 
+/// Input specification for one segment published via [`publish_batch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentSpec {
+    /// Producer slot (`ArenaSlot::Font..=ArenaSlot::Render`).
+    pub slot: ArenaSlot,
+    /// Owner handle namespace (`OWNER_NS_FONT..=OWNER_NS_RENDER`).
+    pub owner_ns: u32,
+    /// Producer session handle (`0` only for the font global engine).
+    pub owner_handle: u32,
+    /// Producer output/session generation.
+    pub owner_generation: u32,
+    /// Segment kind (`KIND_STYLE_ROWS..=KIND_LAYOUT_CHILDREN`).
+    pub kind: u32,
+    /// Pointer to the session-owned buffer (`null` when `len == 0`).
+    pub ptr: *const u8,
+    /// Segment length in bytes (`0` allowed).
+    pub len: u32,
+    /// Declared element alignment in `1..=64` (power of two).
+    pub align: u32,
+}
+
+impl SegmentSpec {
+    /// Construct a spec with the same positional argument order as [`publish`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        slot: ArenaSlot,
+        owner_ns: u32,
+        owner_handle: u32,
+        owner_generation: u32,
+        kind: u32,
+        ptr: *const u8,
+        len: u32,
+        align: u32,
+    ) -> SegmentSpec {
+        SegmentSpec {
+            slot,
+            owner_ns,
+            owner_handle,
+            owner_generation,
+            kind,
+            ptr,
+            len,
+            align,
+        }
+    }
+}
+
 /// Stable uppercase name for a segment kind, or `"UNKNOWN"`.
 pub const fn kind_name(kind: u32) -> &'static str {
     match kind {
@@ -272,6 +333,13 @@ pub const fn kind_name(kind: u32) -> &'static str {
         KIND_LAYOUT_CHILDREN => "LAYOUT_CHILDREN",
         _ => "UNKNOWN",
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OwnerKey {
+    slot: u32,
+    owner_ns: u32,
+    owner_handle: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,43 +551,20 @@ fn linear_memory_len() -> usize {
     core::arch::wasm32::memory_size(0) * 65536
 }
 
-/// Register a read-only segment for a producer session output.
+/// Static argument validation shared by [`publish`] and [`publish_batch`].
 ///
-/// `slot` is the producer namespace slot, `owner_ns` the owner handle
-/// namespace (`OWNER_NS_FONT..=OWNER_NS_RENDER`), `owner_handle` the producer
-/// session handle (`0` only for the font global engine: `Font` slot +
-/// `OWNER_NS_FONT`), and `owner_generation` the producer output generation.
-/// `ptr` points at the session-owned buffer (`null` when `len == 0`), `len`
-/// is the byte length and `align` the declared element alignment in `1..=64`
-/// (power of two).
-///
-/// Returns the new 1-based monotonic id. Validation order: kind, owner,
-/// alignment, pointer/length, generation, id/table capacity. On any failure
-/// no entry, generation, id or epoch state changes.
-///
-/// Publishing for an owner:
-/// - with a generation older than a live segment of the same owner fails
-///   closed with [`SegmentError::StaleGeneration`];
-/// - with a newer generation marks all prior live segments of that owner
-///   stale (`STALE_GENERATION`);
-/// - with the same generation and the same kind replaces the prior segment
-///   of that kind (marked `STALE_GENERATION`), while other kinds of the same
-///   generation stay live.
-///
-/// Up to [`HANDOFF_MAX_SEGMENTS`] live segments are kept; when the table is
-/// full of live entries the call fails with [`SegmentError::TableFullOrOom`]
-/// and evicts nothing. Stale tombstones are reclaimed oldest-id-first only
-/// when needed to make room for a new live segment.
-pub fn publish(
+/// Check order: kind, owner namespace/handle, alignment, pointer/length
+/// consistency and alignment, length overflow / linear-memory bounds. Returns
+/// the host address of `ptr` on success.
+fn validate_publish_args(
     slot: ArenaSlot,
     owner_ns: u32,
     owner_handle: u32,
-    owner_generation: u32,
     kind: u32,
     ptr: *const u8,
     len: u32,
     align: u32,
-) -> Result<u32, SegmentError> {
+) -> Result<usize, SegmentError> {
     if !is_valid_kind(kind) {
         return Err(SegmentError::InvalidArgument);
     }
@@ -558,6 +603,47 @@ pub fn publish(
             let _ = end;
         }
     }
+    Ok(addr)
+}
+
+/// Register a read-only segment for a producer session output.
+///
+/// `slot` is the producer namespace slot, `owner_ns` the owner handle
+/// namespace (`OWNER_NS_FONT..=OWNER_NS_RENDER`), `owner_handle` the producer
+/// session handle (`0` only for the font global engine: `Font` slot +
+/// `OWNER_NS_FONT`), and `owner_generation` the producer output generation.
+/// `ptr` points at the session-owned buffer (`null` when `len == 0`), `len`
+/// is the byte length and `align` the declared element alignment in `1..=64`
+/// (power of two).
+///
+/// Returns the new 1-based monotonic id. Validation order: kind, owner,
+/// alignment, pointer/length, generation, id/table capacity. On any failure
+/// no entry, generation, id or epoch state changes.
+///
+/// Publishing for an owner:
+/// - with a generation older than a live segment of the same owner fails
+///   closed with [`SegmentError::StaleGeneration`];
+/// - with a newer generation marks all prior live segments of that owner
+///   stale (`STALE_GENERATION`);
+/// - with the same generation and the same kind replaces the prior segment
+///   of that kind (marked `STALE_GENERATION`), while other kinds of the same
+///   generation stay live.
+///
+/// Up to [`HANDOFF_MAX_SEGMENTS`] live segments are kept; when the table is
+/// full of live entries the call fails with [`SegmentError::TableFullOrOom`]
+/// and evicts nothing. Stale tombstones are reclaimed oldest-id-first only
+/// when needed to make room for a new live segment.
+pub fn publish(
+    slot: ArenaSlot,
+    owner_ns: u32,
+    owner_handle: u32,
+    owner_generation: u32,
+    kind: u32,
+    ptr: *const u8,
+    len: u32,
+    align: u32,
+) -> Result<u32, SegmentError> {
+    let addr = validate_publish_args(slot, owner_ns, owner_handle, kind, ptr, len, align)?;
     let ptr32 = if len == 0 { 0 } else { addr as u32 };
     let slot_index = slot.index() as u32;
     REGISTRY.with(|cell| {
@@ -573,6 +659,215 @@ pub fn publish(
             len,
             align,
         )
+    })
+}
+
+/// Publish several segments atomically, replacing each owner's prior segment set.
+///
+/// Every spec is first validated statically in input order with the same
+/// rules and error codes as [`publish`] (kind, owner namespace/handle,
+/// alignment, pointer/length). Batch-level checks follow: all specs for the
+/// same owner `(slot, owner_ns, owner_handle)` must share one
+/// `owner_generation` (mixed generations fail with
+/// [`SegmentError::StaleGeneration`]) and a duplicate kind for one owner in
+/// the same batch fails with [`SegmentError::InvalidArgument`]. A batch
+/// generation older than a live segment of the same owner fails with
+/// [`SegmentError::StaleGeneration`]. Capacity is then checked for the whole
+/// batch: every existing live segment of an owner present in the batch counts
+/// as reclaimed, and the resulting live count must stay within
+/// [`HANDOFF_MAX_SEGMENTS`] (otherwise [`SegmentError::TableFullOrOom`]).
+///
+/// Only after all checks pass are entries committed, atomically: all prior
+/// live segments of every owner present in the batch are retired
+/// (`STALE_GENERATION`, unless their storage slot is directly recycled for a
+/// new segment), every new segment becomes live with the next consecutive
+/// monotonic ids in spec order, and the registry epoch bumps once. New
+/// segments take the lowest empty slot first, then the oldest-id stale or
+/// retired tombstone, matching [`publish`]. On any error no entry, id,
+/// generation or epoch state changes and `Ok` ids are in spec input order.
+/// An empty batch returns `Ok(vec![])` without changing state or epoch.
+///
+/// Unlike [`publish`], a same-generation batch with a different kind does not
+/// keep prior kinds of the owner live: the batch replaces the owner's whole
+/// live segment set.
+pub fn publish_batch(specs: &[SegmentSpec]) -> Result<Vec<u32>, SegmentError> {
+    let count_new = specs.len();
+    if count_new == 0 {
+        return Ok(Vec::new());
+    }
+    let mut addrs = Vec::with_capacity(count_new);
+    for spec in specs {
+        let addr = validate_publish_args(
+            spec.slot,
+            spec.owner_ns,
+            spec.owner_handle,
+            spec.kind,
+            spec.ptr,
+            spec.len,
+            spec.align,
+        )?;
+        addrs.push(addr);
+    }
+
+    REGISTRY.with(|cell| {
+        let mut registry = cell.borrow_mut();
+
+        // Phase 1: batch consistency per owner (no registry mutation).
+        let mut groups: Vec<(OwnerKey, u32, Vec<u32>)> = Vec::new();
+        for spec in specs {
+            let key = OwnerKey {
+                slot: spec.slot.index() as u32,
+                owner_ns: spec.owner_ns,
+                owner_handle: spec.owner_handle,
+            };
+            match groups.iter_mut().find(|group| group.0 == key) {
+                Some(group) => {
+                    if spec.owner_generation != group.1 {
+                        return Err(SegmentError::StaleGeneration);
+                    }
+                    if group.2.contains(&spec.kind) {
+                        return Err(SegmentError::InvalidArgument);
+                    }
+                    group.2.push(spec.kind);
+                }
+                None => groups.push((key, spec.owner_generation, vec![spec.kind])),
+            }
+        }
+
+        // Phase 2: generation validation and retirement plan against live
+        // entries (no registry mutation).
+        let mut retire = [false; HANDOFF_MAX_SEGMENTS];
+        let mut group_max_generation: Vec<Option<u32>> = vec![None; groups.len()];
+        let mut live_count = 0usize;
+        for (i, item) in registry.entries.iter().enumerate() {
+            let entry = match item {
+                Some(entry) => entry,
+                None => continue,
+            };
+            if !matches!(entry.state, EntryState::Live) {
+                continue;
+            }
+            live_count += 1;
+            let key = OwnerKey {
+                slot: entry.desc.slot,
+                owner_ns: entry.owner_ns,
+                owner_handle: entry.desc.owner_handle,
+            };
+            if let Some(group_index) = groups.iter().position(|group| group.0 == key) {
+                retire[i] = true;
+                let current = group_max_generation[group_index];
+                group_max_generation[group_index] = Some(match current {
+                    Some(value) => value.max(entry.desc.owner_generation),
+                    None => entry.desc.owner_generation,
+                });
+            }
+        }
+        for (group, max_generation) in groups.iter().zip(group_max_generation.iter()) {
+            if let Some(max_generation) = *max_generation {
+                if group.1 < max_generation {
+                    return Err(SegmentError::StaleGeneration);
+                }
+            }
+        }
+
+        // Phase 3: capacity check across the whole batch (replaced owner
+        // segments are reclaimed atomically) plus id-sequence exhaustion.
+        let retire_count = retire.iter().filter(|&&flag| flag).count();
+        let live_after = live_count - retire_count + count_new;
+        if live_after > HANDOFF_MAX_SEGMENTS {
+            return Err(SegmentError::TableFullOrOom);
+        }
+        if registry.next_id == 0 {
+            return Err(SegmentError::TableFullOrOom);
+        }
+        let available_ids = (u32::MAX - registry.next_id) as u64 + 1;
+        if count_new as u64 > available_ids {
+            return Err(SegmentError::TableFullOrOom);
+        }
+
+        // Phase 4: plan target slots without mutating the registry (lowest
+        // empty slot first, then oldest-id stale/retired tombstone, mirroring
+        // publish()).
+        let mut used_empty = [false; HANDOFF_MAX_SEGMENTS];
+        let mut used_tombstone = [false; HANDOFF_MAX_SEGMENTS];
+        let mut targets = Vec::with_capacity(count_new);
+        for _ in 0..count_new {
+            if let Some(index) = (0..HANDOFF_MAX_SEGMENTS)
+                .find(|&i| registry.entries[i].is_none() && !used_empty[i])
+            {
+                used_empty[index] = true;
+                targets.push(index);
+                continue;
+            }
+            let mut oldest: Option<(usize, u32)> = None;
+            for (i, item) in registry.entries.iter().enumerate() {
+                let entry = match item {
+                    Some(entry) => entry,
+                    None => continue,
+                };
+                let reclaimable = if used_tombstone[i] {
+                    false
+                } else if retire[i] {
+                    true
+                } else {
+                    matches!(entry.state, EntryState::Stale(_))
+                };
+                if !reclaimable {
+                    continue;
+                }
+                let replace = match oldest {
+                    Some((_, oldest_id)) => entry.desc.id < oldest_id,
+                    None => true,
+                };
+                if replace {
+                    oldest = Some((i, entry.desc.id));
+                }
+            }
+            match oldest {
+                Some((index, _)) => {
+                    used_tombstone[index] = true;
+                    targets.push(index);
+                }
+                None => return Err(SegmentError::TableFullOrOom),
+            }
+        }
+
+        // Phase 5: commit (infallible). Retire prior live segments of every
+        // owner in the batch except slots directly reclaimed by a new segment.
+        let mut ids = Vec::with_capacity(count_new);
+        let mut next_id = registry.next_id;
+        for _ in 0..count_new {
+            ids.push(next_id);
+            next_id = next_id.checked_add(1).unwrap_or(0);
+        }
+        for (i, &retired) in retire.iter().enumerate() {
+            if retired && !used_tombstone[i] {
+                if let Some(entry) = registry.entries[i].as_mut() {
+                    entry.state = EntryState::Stale(SegmentError::StaleGeneration);
+                }
+            }
+        }
+        for (i, spec) in specs.iter().enumerate() {
+            let desc = SegmentDesc {
+                id: ids[i],
+                kind: spec.kind,
+                slot: spec.slot.index() as u32,
+                owner_handle: spec.owner_handle,
+                owner_generation: spec.owner_generation,
+                ptr: if spec.len == 0 { 0 } else { addrs[i] as u32 },
+                len: spec.len,
+                align: spec.align,
+            };
+            registry.entries[targets[i]] = Some(Entry {
+                desc,
+                owner_ns: spec.owner_ns,
+                host_ptr: addrs[i],
+                state: EntryState::Live,
+            });
+        }
+        registry.next_id = next_id;
+        registry.bump_epoch();
+        Ok(ids)
     })
 }
 
@@ -774,4 +1069,67 @@ pub fn reset_thread_for_test() {
     REGISTRY.with(|cell| {
         *cell.borrow_mut() = Registry::new();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_batch_id_exhaustion_is_atomic() {
+        REGISTRY.with(|cell| {
+            let mut registry = cell.borrow_mut();
+            *registry = Registry::new();
+            registry.next_id = u32::MAX;
+        });
+        let buf = [0u8; 8];
+        let spec = |kind: u32| {
+            SegmentSpec::new(
+                ArenaSlot::Style,
+                OWNER_NS_STYLE,
+                1,
+                1,
+                kind,
+                buf.as_ptr(),
+                8,
+                1,
+            )
+        };
+        assert_eq!(
+            publish_batch(&[spec(KIND_STYLE_ROWS), spec(KIND_STYLE_UST1)]).unwrap_err(),
+            SegmentError::TableFullOrOom
+        );
+        assert_eq!(count(), 0);
+        assert_eq!(epoch(), 0);
+        REGISTRY.with(|cell| assert_eq!(cell.borrow().next_id, u32::MAX));
+
+        assert_eq!(
+            publish_batch(&[spec(KIND_STYLE_ROWS)]).unwrap(),
+            vec![u32::MAX]
+        );
+        assert_eq!(count(), 1);
+        assert_eq!(epoch(), 1);
+        REGISTRY.with(|cell| assert_eq!(cell.borrow().next_id, 0));
+
+        assert_eq!(
+            publish_batch(&[spec(KIND_STYLE_UST1)]).unwrap_err(),
+            SegmentError::TableFullOrOom
+        );
+        assert_eq!(count(), 1);
+        assert_eq!(epoch(), 1);
+        assert_eq!(
+            publish(
+                ArenaSlot::Style,
+                OWNER_NS_STYLE,
+                1,
+                1,
+                KIND_STYLE_UST1,
+                buf.as_ptr(),
+                8,
+                1,
+            )
+            .unwrap_err(),
+            SegmentError::TableFullOrOom
+        );
+    }
 }
