@@ -1121,12 +1121,15 @@ function computeCustomValues(rawCustom, parentCustom, lookupMap, parentCustomCha
 // reliable source of per-level keyword winners.
 function parentCustomChainFor(parentNode, resolver, resolveOptions, safeResolveEntry) {
   const chain = [];
-  const seen = new Set();
+  // Cycle guard without a Set allocation per call: ancestor chains are
+  // acyclic in a well-formed vnode tree, so compare against the (short)
+  // chain of nodes already walked. The depth cap bounds the scan.
+  const walked = [];
   let childComputed = null;
   let cur = parentNode;
   let depth = 0;
-  while (cur && typeof cur === 'object' && !seen.has(cur) && depth < 64) {
-    seen.add(cur);
+  while (cur && typeof cur === 'object' && depth < 64 && !walked.includes(cur)) {
+    walked.push(cur);
     depth += 1;
     let entry = null;
     try {
@@ -1167,6 +1170,7 @@ function isNonNegativeIntegerText(text) {
 // Module-level camel -> kebab lookup for the known property list, built once
 // so per-snapshot proxy traps never re-derive the same mapping.
 const KEBAB_BY_CAMEL = new Map();
+const KEBAB_TO_CAMEL = Object.freeze(COMPUTED_STYLE_PROPERTIES.map((kebab) => toCamelStyleProp(kebab)));
 for (const kebab of COMPUTED_STYLE_PROPERTIES) {
   KEBAB_BY_CAMEL.set(toCamelStyleProp(kebab), kebab);
 }
@@ -1183,15 +1187,36 @@ class ComputedStyleSnapshot {
     }
     // Camel names resolve through the shared KEBAB_BY_CAMEL table first;
     // only custom properties (and any non-known key) need a per-snapshot
-    // entry, which keeps the per-instance map tiny.
+    // entry, which keeps the per-instance map tiny. The ownKeys list is
+    // the camel form of every values key plus every custom key; when
+    // there are no custom properties (the overwhelmingly common snapshot)
+    // it is fully determined by the shared property table and the
+    // presence of each known key in `values`, so the fast path below
+    // builds it by walking COMPUTED_STYLE_PROPERTIES instead of mapping
+    // every key through toCamelStyleProp again.
     const camelMap = new Map();
     for (const key of custom.keys()) camelMap.set(key, key);
     for (const key of values.keys()) {
       if (!KEBAB_BY_CAMEL.has(key)) camelMap.set(toCamelStyleProp(key), key);
     }
     const ownKeysCache = [];
-    for (const key of values.keys()) ownKeysCache.push(toCamelStyleProp(key));
-    for (const key of custom.keys()) ownKeysCache.push(key);
+    if (custom.size === 0) {
+      let sawUnknownValueKey = false;
+      for (const key of values.keys()) {
+        if (!KEBAB_BY_CAMEL.has(key)) { sawUnknownValueKey = true; break; }
+      }
+      if (!sawUnknownValueKey) {
+        for (let i = 0; i < COMPUTED_STYLE_PROPERTIES.length; i += 1) {
+          const kebab = COMPUTED_STYLE_PROPERTIES[i];
+          if (values.has(kebab)) ownKeysCache.push(KEBAB_TO_CAMEL[i]);
+        }
+      } else {
+        for (const key of values.keys()) ownKeysCache.push(toCamelStyleProp(key));
+      }
+    } else {
+      for (const key of values.keys()) ownKeysCache.push(toCamelStyleProp(key));
+      for (const key of custom.keys()) ownKeysCache.push(key);
+    }
 
     const self = this;
     // Internal stores live on a side object, not on the proxy target, so the
@@ -2430,8 +2455,22 @@ export function createComputedStyleService(options = {}) {
     // maintained by explicit resolveDirty plumbing). Invalidating the
     // target subtree is cheap relative to a full rebuild and mirrors the
     // forced-reflow semantics browsers apply on computed-style reads.
+    // Freshness gate (M60): when the document reports no pending dirty
+    // records, the target node itself is also unmutated (pending dirty
+    // records are exactly the mutation channel for inline style, class
+    // and attribute edits, and flushPendingDirty above already delivered
+    // any that existed through the single dirty channel), so the
+    // resolver's own input snapshots revalidate the cached entry in
+    // _resolveElementInternal without a forced invalidation. Any pending
+    // dirty record keeps the old unconditional invalidate. The resolver
+    // cache also re-checks nodeMatchesInputs on every hit, so a direct
+    // node field poke that bypasses the dirty channel still misses the
+    // cache and recomputes.
+    const docClean = !doc || typeof doc.hasPendingDirty !== 'function' || !doc.hasPendingDirty();
     try {
-      if (resolver && typeof resolver.invalidate === 'function') resolver.invalidate(targetNode);
+      if (resolver && typeof resolver.invalidate === 'function' && !docClean) {
+        resolver.invalidate(targetNode);
+      }
     } catch {
       // best effort: a read-only or foreign resolver keeps its own caching
     }
@@ -2560,31 +2599,20 @@ export function createComputedStyleService(options = {}) {
     return new ComputedStyleSnapshot(data);
   }
 
-  function safeResolveEntry(resolver, node, resolveOptions) {
-    if (!resolver) return null;
-    try {
-      const prepared = typeof resolver._prepareContext === 'function'
-        ? resolver._prepareContext(resolveOptions)
-        : {
-          viewport: resolveOptions.viewport || { width: 0, height: 0 },
-          pseudoStates: resolveOptions.pseudoStates !== undefined ? resolveOptions.pseudoStates : null,
-          contextKey: 'computed-style',
-        };
-      const styles = resolver._styles || (resolver._styles = new Map());
-      const ctx = {
-        ...prepared,
-        styles,
-        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-        visited: new Set(),
-      };
-      return resolver._resolveNodeEntry(node, ctx);
-    } catch {
-      return null;
-    }
-  }
-
-  function makeResolverCtx(resolver, resolveOptions) {
-    if (!resolver) return null;
+  // Per-service resolver context pool (M60): the resolver ctx object,
+  // counters and visited set are per-call scratch (the resolver reads
+  // counters/visited synchronously during _resolveNodeEntry and never
+  // retains the ctx), so one stack of ctx objects can be reused across
+  // calls on this service. The pool is keyed to the resolver instance:
+  // switching resolvers (attach/detach, lazy supplier swap) discards it.
+  // `styles` still comes from the resolver itself (resolver._styles), so
+  // pooled contexts never mix two resolvers' style maps. A nested
+  // getComputedStyle (a hostile getter firing mid-resolve) pops a second
+  // ctx from the pool; the stack depth is capped so pathological
+  // re-entrancy cannot grow it without bound.
+  let pooledResolver = null;
+  let pooledCtxs = [];
+  function acquireResolverCtx(resolver, resolveOptions) {
     const prepared = typeof resolver._prepareContext === 'function'
       ? resolver._prepareContext(resolveOptions)
       : {
@@ -2593,12 +2621,67 @@ export function createComputedStyleService(options = {}) {
         contextKey: 'computed-style',
       };
     const styles = resolver._styles || (resolver._styles = new Map());
-    return {
-      ...prepared,
-      styles,
-      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
-      visited: new Set(),
-    };
+    if (pooledResolver !== resolver) {
+      pooledResolver = resolver;
+      pooledCtxs = [];
+    }
+    let ctx = pooledCtxs.length > 0 ? pooledCtxs.pop() : null;
+    if (!ctx) {
+      ctx = {
+        ...prepared,
+        styles,
+        counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+        visited: new Set(),
+      };
+      return { ctx, pooled: true };
+    }
+    // Reuse: refresh every field the resolver treats as input. Any extra
+    // own fields a previous resolve left on the pooled object (stylesV2,
+    // media caches, passThrough...) are dropped so a stale field can
+    // never leak into a later resolve.
+    for (const key of Object.keys(ctx)) {
+      if (!Object.prototype.hasOwnProperty.call(prepared, key)
+        && key !== 'styles' && key !== 'counters' && key !== 'visited') {
+        delete ctx[key];
+      }
+    }
+    Object.assign(ctx, prepared);
+    ctx.styles = styles;
+    ctx.counters.recomputed = 0;
+    ctx.counters.cacheHits = 0;
+    ctx.counters.recomputedNodes.length = 0;
+    ctx.visited.clear();
+    return { ctx, pooled: true };
+  }
+  function releaseResolverCtx(resolver, acquired) {
+    if (!acquired || !acquired.pooled) return;
+    if (pooledResolver !== resolver) return;
+    if (pooledCtxs.length < 8) pooledCtxs.push(acquired.ctx);
+  }
+  function discardPooledCtxs() {
+    pooledResolver = null;
+    pooledCtxs = [];
+  }
+
+  function safeResolveEntry(resolver, node, resolveOptions) {
+    if (!resolver) return null;
+    let acquired = null;
+    try {
+      acquired = acquireResolverCtx(resolver, resolveOptions);
+      return resolver._resolveNodeEntry(node, acquired.ctx);
+    } catch {
+      return null;
+    } finally {
+      if (acquired) releaseResolverCtx(resolver, acquired);
+    }
+  }
+
+  function makeResolverCtx(resolver, resolveOptions) {
+    if (!resolver) return null;
+    // Pseudo resolution borrows the same pooled contexts; the caller
+    // passes `ctx` straight into the resolver and never returns it, so
+    // it must not be released back into the pool: used once and dropped.
+    return acquireResolverCtx(resolver, resolveOptions).ctx;
   }
 
   function resolvePseudoEntryFor(resolver, node, pseudoName, resolveOptions, originEntry) {
@@ -2727,11 +2810,13 @@ export function createComputedStyleService(options = {}) {
     hasDetached = true;
     manualResolver = resolver;
     borrowedResolver = resolver;
+    discardPooledCtxs();
     return true;
   }
 
   function detachResolver() {
     manualResolver = null;
+    discardPooledCtxs();
     if (!hasDetached) {
       borrowedResolver = null;
       return;

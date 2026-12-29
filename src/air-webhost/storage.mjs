@@ -87,6 +87,11 @@ function isBuiltinStorageName(prop) {
  */
 export function createMemoryStorage(initial) {
   const map = new Map();
+  // Insertion-ordered key list cache for key(i): rebuilt on first use
+  // after any structural mutation (new key set, delete, clear). Setting
+  // an existing key keeps its position, so it does not invalidate.
+  let keysCache = null;
+  const invalidateKeys = () => { keysCache = null; };
   const seed = (key, value) => {
     map.set(safeDomString(key), safeDomString(value));
   };
@@ -121,12 +126,8 @@ export function createMemoryStorage(initial) {
   storage.key = function key(index) {
     const i = toStorageIndex(index);
     if (i === null || i >= map.size) return null;
-    let n = 0;
-    for (const key of map.keys()) {
-      if (n === i) return key;
-      n += 1;
-    }
-    return null;
+    if (keysCache === null) keysCache = [...map.keys()];
+    return i < keysCache.length ? keysCache[i] : null;
   };
   storage.getItem = function getItem(key) {
     const k = safeDomString(key);
@@ -134,13 +135,16 @@ export function createMemoryStorage(initial) {
     return value === undefined ? null : value;
   };
   storage.setItem = function setItem(key, value) {
-    map.set(safeDomString(key), safeDomString(value));
+    const k = safeDomString(key);
+    if (!map.has(k)) invalidateKeys();
+    map.set(k, safeDomString(value));
   };
   storage.removeItem = function removeItem(key) {
-    map.delete(safeDomString(key));
+    if (map.delete(safeDomString(key))) invalidateKeys();
   };
   storage.clear = function clear() {
     map.clear();
+    invalidateKeys();
   };
   const isBuiltin = (prop) => typeof prop === 'string' && isBuiltinStorageName(prop);
   // Stored values are always strings, so a miss reads back undefined and

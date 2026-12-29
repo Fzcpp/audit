@@ -64,8 +64,11 @@ export function createHistory(options) {
     // cross-origin guard.
     const baseHref = entries.length > 0 ? entries[index].url : loc.href;
     const entryUrl = resolveUrl(String(url), baseHref);
-    const nextOrigin = originOf(entryUrl);
-    const currentOrigin = originOf(baseHref);
+    // One parse each for the two origins (originOf re-parsed both).
+    const nextParsed = parseUrl(entryUrl);
+    const nextOrigin = nextParsed ? nextParsed.origin : 'null';
+    const baseParsed = parseUrl(baseHref);
+    const currentOrigin = baseParsed ? baseParsed.origin : 'null';
     if (nextOrigin !== currentOrigin) {
       const err = new Error(`Cannot access a cross-origin state object from location '${currentOrigin}' for '${entryUrl}'`);
       err.name = 'SecurityError';

@@ -106,7 +106,19 @@ export function createLocation(baseUrl, options) {
   let current = parseUrl(raw) || parseUrl(resolveUrl(raw, defaultBaseHref())) || parseUrl(defaultBaseHref());
 
   function applyUrl(input) {
-    const resolved = resolveUrl(String(input == null ? '' : input), current.href);
+    const text = String(input == null ? '' : input);
+    // Absolute authority-form input parses identically with or without a
+    // base (resolveUrl returns parseUrl(input).href for those), so skip
+    // the resolve round-trip. Scheme-relative forms ('http:foo' against
+    // an http base) keep the full resolve path.
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(text)) {
+      const direct = parseUrl(text);
+      if (direct) {
+        current = direct;
+        return current.href;
+      }
+    }
+    const resolved = resolveUrl(text, current.href);
     const parsed = parseUrl(resolved);
     if (parsed) current = parsed;
     return current.href;
@@ -123,8 +135,10 @@ export function createLocation(baseUrl, options) {
     // an ignored opaque-path pathname write) is a no-op in native browsers:
     // no navigation hooks fire, so no spurious history entry or hashchange.
     const target = withComponent(current, prop, value);
-    const resolved = resolveUrl(target, current.href);
-    const parsed = parseUrl(resolved);
+    // `target` is assembled from the current parts, so it is absolute
+    // whenever it parses at all; only an unparseable target needs the
+    // full resolve fallback (which preserves the legacy behavior).
+    const parsed = parseUrl(target) || parseUrl(resolveUrl(target, current.href));
     const next = parsed ? parsed.href : target;
     if (next === current.href) return;
     const previous = current.href;

@@ -255,12 +255,34 @@ function preprocessUrlText(input) {
   return s.replace(/[\t\n\r]/g, '');
 }
 
+// Dot-segment tests without RegExp: a segment is a single dot iff it is
+// '.' or '%2e' (case-insensitive); a double dot iff it is '..' or any
+// two-char combination of '.' / '%2e'. Plain string compares keep these
+// allocation-free on the per-segment path of normalizePath.
 function isSingleDotSegment(seg) {
-  return seg === '.' || /^%2e$/i.test(seg);
+  if (seg === '.') return true;
+  if (seg.length !== 3 || seg.charCodeAt(0) !== 37) return false; // '%'
+  const c1 = seg.charCodeAt(1);
+  const c2 = seg.charCodeAt(2);
+  return (c1 === 50 || c1 === 69 || c1 === 101) && (c2 === 69 || c2 === 101); // '2'/'E'/'e'
 }
 
 function isDoubleDotSegment(seg) {
-  return seg === '..' || /^(?:\.|%2e)(?:\.|%2e)$/i.test(seg);
+  if (seg === '..') return true;
+  // Two halves, each '.' (1 char) or '%2e' (3 chars): total length 2, 4 or 6.
+  const len = seg.length;
+  if (len === 2) {
+    // '..' handled above; '.%' style two-char halves are impossible here.
+    return false;
+  }
+  if (len === 4) {
+    // '.%2e' or '%2e.'
+    if (seg.charCodeAt(0) === 46) return isSingleDotSegment(seg.slice(1)); // '.'
+    if (seg.charCodeAt(3) === 46) return isSingleDotSegment(seg.slice(0, 3)); // '.'
+    return false;
+  }
+  if (len !== 6) return false;
+  return isSingleDotSegment(seg.slice(0, 3)) && isSingleDotSegment(seg.slice(3));
 }
 
 // WHATWG path normalization. Rooted paths retain empty segments ('//'
@@ -595,6 +617,16 @@ function decodeUtf8ByteArray(bytes) {
   return out;
 }
 
+// Hex digit value without RegExp/slice: -1 when not a hex digit. The
+// i+2<n bound is kept by callers exactly as the old test had it (a %XX
+// triplet needs i+2 <= n-1, i.e. i+2 < n).
+function hexDigitValue(code) {
+  if (code >= 48 && code <= 57) return code - 48; // 0-9
+  if (code >= 65 && code <= 70) return code - 55; // A-F
+  if (code >= 97 && code <= 102) return code - 87; // a-f
+  return -1;
+}
+
 function percentDecode(input) {
   const s = String(input == null ? '' : input);
   let out = '';
@@ -607,14 +639,26 @@ function percentDecode(input) {
       i += 1;
       continue;
     }
-    if (ch === '%' && i + 2 < n && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
-      const bytes = [];
-      while (i + 2 < n && s[i] === '%' && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
-        bytes.push(parseInt(s.slice(i + 1, i + 3), 16));
-        i += 3;
+    if (ch === '%' && i + 2 < n) {
+      const hi = hexDigitValue(s.charCodeAt(i + 1));
+      const lo = hi >= 0 ? hexDigitValue(s.charCodeAt(i + 2)) : -1;
+      if (hi >= 0 && lo >= 0) {
+        const bytes = [];
+        let hi2 = hi;
+        let lo2 = lo;
+        while (true) {
+          bytes.push((hi2 << 4) | lo2);
+          i += 3;
+          if (!(i + 2 < n && s[i] === '%')) break;
+          const h = hexDigitValue(s.charCodeAt(i + 1));
+          const l = h >= 0 ? hexDigitValue(s.charCodeAt(i + 2)) : -1;
+          if (h < 0 || l < 0) break;
+          hi2 = h;
+          lo2 = l;
+        }
+        out += decodeUtf8ByteArray(bytes);
+        continue;
       }
-      out += decodeUtf8ByteArray(bytes);
-      continue;
     }
     out += ch;
     i += 1;
@@ -1198,10 +1242,12 @@ export class VURL {
     if (!parsed) throw new TypeError('Failed to construct URL: Invalid URL');
     this._parts = parsed;
     this._searchParams = rebuildSearchParams(parsed);
+    this._syncedSearch = parsed.search;
     this._searchParams._onChange = () => {
       const current = this._parts;
       const raw = this._searchParams.toString();
       this._parts = partsWithSearch(current, raw);
+      this._syncedSearch = this._parts.search;
     };
   }
 
@@ -1212,6 +1258,7 @@ export class VURL {
     this._searchParams._entries = [];
     const fresh = rebuildSearchParams(next);
     this._searchParams._entries = fresh._entries;
+    this._syncedSearch = next.search;
   }
 
   get href() { return this._parts.href; }
@@ -1299,8 +1346,15 @@ export class VURL {
   get searchParams() { return this._searchParams; }
 
   _syncSearchParams() {
+    // Component setters that leave `search` untouched (protocol/host/
+    // pathname/hash...) still route here; when the query string is
+    // unchanged the live params already match it, so the re-parse is
+    // pure waste. Params mutations keep _syncedSearch current via
+    // _onChange, and _replaceParts resets it after an href swap.
+    if (this._syncedSearch === this._parts.search) return;
     const fresh = rebuildSearchParams(this._parts);
     this._searchParams._entries = fresh._entries;
+    this._syncedSearch = this._parts.search;
   }
 
   toString() { return this._parts.href; }

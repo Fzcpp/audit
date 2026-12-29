@@ -557,17 +557,6 @@ export function bindWindowEventTarget(target, options = {}) {
     const map = getListenerMap(target, false);
     const list = map ? map.get(event.type) : null;
     if (!list || list.length === 0) return;
-    // One native slice() snapshot of the entry records (replaces the old
-    // filter-with-closure copy). Delivery semantics are the DOM ones
-    // pinned by the dedup/capture tests: a record removed before its
-    // turn does not fire (the `removed` re-check below), a listener added
-    // during dispatch is not in the snapshot and does not fire in this
-    // dispatch, and remove-then-re-add registers a new record that is
-    // likewise outside the entry set. Removed records are compacted in
-    // the finally block either way.
-    const snapshot = list.slice();
-    const snapshotBound = snapshot.length;
-    if (snapshotBound === 0) return;
     const trackLifecycle = hostFollowup && phase === EVENT_PHASE.AT_TARGET;
     // Public AT_TARGET dispatches of lifecycle types also leave a stand-in:
     // host code that wired `dispatchWindowEvent: win.dispatchEvent` (scripts.mjs
@@ -580,14 +569,30 @@ export function bindWindowEventTarget(target, options = {}) {
     const trackPublicLifecycle = !trackLifecycle
       && phase === EVENT_PHASE.AT_TARGET
       && HOST_TABLE_LIFECYCLE_TYPES.has(event.type);
-    // Replay state is allocated lazily: only a tracked lifecycle slot
-    // (host follow-up or public lifecycle dispatch) ever populates it, so
+    // One native slice() snapshot of the entry records (replaces the old
+    // filter-with-closure copy). Delivery semantics are the DOM ones
+    // pinned by the dedup/capture tests: a record removed before its
+    // turn does not fire (the `removed` re-check below), a listener added
+    // during dispatch is not in the snapshot and does not fire in this
+    // dispatch, and remove-then-re-add registers a new record that is
+    // likewise outside the entry set. Removed records are compacted in
+    // the finally block either way. The snapshot must stay a copy:
+    // removeListener compacts the live list in place, so iterating it
+    // directly would shift indices and skip the next listener when a
+    // handler removes itself mid-dispatch.
+    const snapshot = list.slice();
+    const snapshotBound = snapshot.length;
+    if (snapshotBound === 0) return;
+    // Replay state is allocated lazily and inline (no helper closure is
+    // created per dispatch): only a tracked lifecycle slot (host
+    // follow-up or public lifecycle dispatch) ever populates it, so
     // ordinary per-frame dispatches pay no Map allocation.
     let replay = null;
-    const ensureReplay = () => {
-      if (!replay) replay = new Map();
-      return replay;
-    };
+    // Set when this dispatch itself flags a record removed (once expiry);
+    // external removals already splice the live list in removeListener,
+    // so the finally compaction scan is only needed on this dispatch's
+    // own marks.
+    let compactionNeeded = false;
     const prevCurrent = event.currentTarget;
     const prevPhase = event.eventPhase;
     safeSet(event, 'currentTarget', target);
@@ -610,11 +615,13 @@ export function bindWindowEventTarget(target, options = {}) {
           // Host-managed 'error' dispatch: onerror is delivered by the host's
           // own 5-arg call, not the table. Version the slot's replay state so
           // that follow-up runs the original handler exactly once.
-          ensureReplay().set(event.type, { threw: false, error: undefined, notRun: true });
+          if (!replay) replay = new Map();
+          replay.set(event.type, { threw: false, error: undefined, notRun: true });
           continue;
         }
         if (rec.once) {
           rec.removed = true;
+          compactionNeeded = true;
           if (rec.abortHandler && rec.signal && typeof rec.signal.removeEventListener === 'function') {
             try { rec.signal.removeEventListener('abort', rec.abortHandler); } catch { /* ignore */ }
           }
@@ -623,15 +630,24 @@ export function bindWindowEventTarget(target, options = {}) {
         }
         const tracked = trackLifecycle && rec.eventHandler === true;
         const trackedPublic = trackPublicLifecycle && rec.eventHandler === true;
-        if (tracked) ensureReplay().set(event.type, { threw: false, error: undefined, event });
-        if (trackedPublic) ensureReplay().set(event.type, { threw: false, error: undefined, event, reported: false });
+        if (tracked) {
+          if (!replay) replay = new Map();
+          replay.set(event.type, { threw: false, error: undefined, event });
+        }
+        if (trackedPublic) {
+          if (!replay) replay = new Map();
+          replay.set(event.type, { threw: false, error: undefined, event, reported: false });
+        }
         safeSet(event, '_inPassive', rec.passive);
         try {
           callListener(rec, event, target);
         } catch (err) {
-          if (tracked) ensureReplay().set(event.type, { threw: true, error: err, event });
-          else if (trackedPublic) {
-            ensureReplay().set(event.type, { threw: true, error: err, event, reported: true });
+          if (tracked) {
+            if (!replay) replay = new Map();
+            replay.set(event.type, { threw: true, error: err, event });
+          } else if (trackedPublic) {
+            if (!replay) replay = new Map();
+            replay.set(event.type, { threw: true, error: err, event, reported: true });
             if (onListenerError) {
               try { onListenerError(err, event); } catch { /* ignore */ }
             }
@@ -651,14 +667,19 @@ export function bindWindowEventTarget(target, options = {}) {
       // dispatch of the same type may have replaced the map entry, and a
       // listener added by this (outer) dispatch after that nested dispatch
       // returns lives only in the current list — overwriting it with a
-      // filter of the stale captured list would silently drop it.
-      const currentList = map.get(event.type);
-      if (currentList) {
-        for (let i = currentList.length - 1; i >= 0; i--) {
-          if (currentList[i].removed) currentList.splice(i, 1);
+      // filter of the stale captured list would silently drop it. The
+      // backward splice scan only runs when this dispatch flagged a record
+      // removed (once expiry): removeListener splices the live list in
+      // place itself, so ordinary dispatches need no scan at all.
+      if (compactionNeeded) {
+        const currentList = map.get(event.type);
+        if (currentList) {
+          for (let i = currentList.length - 1; i >= 0; i--) {
+            if (currentList[i].removed) currentList.splice(i, 1);
+          }
+        } else {
+          map.set(event.type, list.filter((rec) => !rec.removed));
         }
-      } else {
-        map.set(event.type, list.filter((rec) => !rec.removed));
       }
       if ((trackLifecycle || trackPublicLifecycle) && HOST_TABLE_LIFECYCLE_TYPES.has(event.type)) {
         // Any table lifecycle slot (cleared, stopped by
@@ -732,8 +753,17 @@ export function bindWindowEventTarget(target, options = {}) {
   // Public EventTarget.dispatchEvent (attached to target.dispatchEvent).
   // boot.mjs notifyInitialResize calls win.dispatchEvent and then
   // win.onresize.call itself, so it uses the host follow-up protocol.
+  // The stack probe that detects that caller is skipped unless this window
+  // currently owns an onresize slot and the event is a resize: with no slot
+  // the follow-up direct call cannot duplicate anything, and host-path
+  // dispatches never take this branch at all.
   function dispatchEvent(event) {
-    return dispatchAtTarget(event, isInitialResizeDirectCall(event));
+    let hostFollowup = false;
+    if (event && event.type === 'resize') {
+      const ownHandler = getEventHandler(target, 'resize');
+      if (ownHandler != null) hostFollowup = isInitialResizeDirectCall(event);
+    }
+    return dispatchAtTarget(event, hostFollowup);
   }
 
   /**
