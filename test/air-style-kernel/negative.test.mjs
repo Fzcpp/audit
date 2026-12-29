@@ -236,6 +236,48 @@ test('M15 P2-2: mid-emit error rolls back interned side rows (no orphans in SST1
   assert.deepEqual(run.sideTables.textExtras, [], 'no orphan textExtras row');
 });
 
+test('M116 mid-emit error rolls back SST1 v2 string intern pools (no orphan ids)', async () => {
+  const rules = [
+    {
+      selector: '.pools-ok',
+      declarations: {
+        'background-image': 'url("ok.png")',
+        'font-family': '"Pool Font", monospace',
+        animation: 'spin 1s linear',
+        transition: 'opacity 0.3s ease',
+      },
+    },
+    {
+      selector: '.pools-orphan',
+      declarations: {
+        'background-image': 'url("orphan.png")',
+        'background-repeat': 'bogus',
+        animation: 'fade 1s linear',
+        'font-family': '"Orphan Font", monospace',
+        transition: 'transform 0.2s ease',
+      },
+    },
+  ];
+  const root = doc([el('div', { className: 'pools-ok' }), el('div', { className: 'pools-orphan' })]);
+  const run = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT }));
+  assert.equal(run.status, 0);
+  assert.equal(run.errors[1], 0, 'supported sibling resolves');
+  assert.equal(run.errors[2], 1, 'invalid background-repeat reports error 1');
+  // Strings interned by the failing node are rolled back; the supported
+  // sibling's pools and 1-based ids stay intact.
+  assert.deepEqual(run.sideTables.resources, ['ok.png']);
+  assert.deepEqual(run.sideTables.fontFamilies, ['"Pool Font", monospace']);
+  assert.deepEqual(run.sideTables.keyframes, ['spin']);
+  assert.deepEqual(run.sideTables.properties, ['opacity']);
+  assert.ok(!run.sideTables.resources.includes('orphan.png'));
+  assert.ok(!run.sideTables.keyframes.includes('fade'));
+  assert.ok(!run.sideTables.properties.includes('transform'));
+  // SST1 header keeps the v2 layout: magic, version 2, 12 tables.
+  const view = new DataView(run.sideBytes.buffer, run.sideBytes.byteOffset, run.sideBytes.byteLength);
+  assert.equal(view.getUint32(4, true), 2);
+  assert.equal(view.getUint32(8, true), 12);
+});
+
 test('M40 r3 P2-1: mixed-unit min/max/clamp percentage calc fails closed (error 1, zeroed rows); same-kind stays affine', async () => {
   const failCases = [
     ['bg-size-clamp', { 'background-image': 'linear-gradient(red, blue)', 'background-size': 'clamp(100px, 50%, 300px) 20%' }],

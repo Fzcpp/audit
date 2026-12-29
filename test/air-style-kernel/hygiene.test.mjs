@@ -34,9 +34,18 @@ import {
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-style/style-record-v2-emit.mjs';
 import { loadWasmBytes, WASM_PATH } from './wasm.mjs';
+import {
+  STYLE_KERNEL_SST1_STRING_POOL_COUNT,
+  STYLE_KERNEL_SST1_VERSION,
+} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 
 const CONTRACT_RS = readFileSync(
   new URL('../../crates/audit-style-kernel/src/contract.rs', import.meta.url),
+  'utf8',
+).replace(/\r\n?/g, '\n');
+
+const SIDE_TABLES_RS = readFileSync(
+  new URL('../../crates/audit-style-kernel/src/side_tables.rs', import.meta.url),
   'utf8',
 ).replace(/\r\n?/g, '\n');
 
@@ -87,6 +96,19 @@ test('M15 wasm artifact: exists, valid module, 0 imports, air_style_* exports on
       `unexpected wasm export ${name}`,
     );
   }
+  // ABI function count stays unchanged: 15 air_style_* functions, 18 total
+  // module exports (memory + __data_end + __heap_base).
+  assert.equal(exportNames.filter((name) => name.startsWith('air_style_')).length, 15);
+  assert.equal(exportNames.length, 18);
+  // M116 SST1 format constants stay in sync between Rust and the JS bridge.
+  const rustSst1Version = /pub const SST1_VERSION: u32 = (\d+);/.exec(SIDE_TABLES_RS);
+  assert.ok(rustSst1Version, 'side_tables.rs must declare SST1_VERSION');
+  assert.equal(Number(rustSst1Version[1]), STYLE_KERNEL_SST1_VERSION);
+  assert.equal(STYLE_KERNEL_SST1_VERSION, 2);
+  const rustPoolCount = /pub const SST1_STRING_POOL_COUNT: u32 = (\d+);/.exec(SIDE_TABLES_RS);
+  assert.ok(rustPoolCount, 'side_tables.rs must declare SST1_STRING_POOL_COUNT');
+  assert.equal(Number(rustPoolCount[1]), STYLE_KERNEL_SST1_STRING_POOL_COUNT);
+  assert.equal(STYLE_KERNEL_SST1_STRING_POOL_COUNT, 4);
   assert.ok(bytes.length < 2 * 1024 * 1024, `PoC wasm size budget (actual ${bytes.length} B)`);
 });
 
