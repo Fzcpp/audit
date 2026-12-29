@@ -145,7 +145,7 @@ jobs:
           # 让脚本自带的 determinism-a/b 子目录成为唯一定位（不受 runner 临时目录
           # 绝对路径差异影响两次构建的内嵌路径——同一次运行内两次构建共用同一源码根）。
           # cross-path 字节哈希不作门（ABI.md §9 / M1406）：两次构建同源码根逐字节比对，
-          # 再对安装后的 dist 跑 verify-wasm.mjs 校验导出面与 abi=1/caps=0。
+          # 再对安装后的 dist 跑 verify-wasm.mjs 校验导出面与 abi=1/caps=0x7e。
           stable_bin="$(rustup which --toolchain stable cargo)"
           stable_dir="$(dirname "${stable_bin}")"
           export PATH="${stable_dir}:${PATH}"

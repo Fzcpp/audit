@@ -49,7 +49,33 @@ test('已删除的顶层 kernel/ 目录不再列入触发路径（M150：仓库�
   assert.equal(triggerPaths.includes('kernel/**'), false, `paths 不应含 kernel/**，实际：${triggerPaths.join(', ')}`);
 });
 
+test('CODEOWNERS 不再单列已删除的顶层 kernel/ 目录（M150-r1：已删 /kernel/ 行，与 README 描述一致）【代码实证】', () => {
+  const codeownersText = readFileSync(join(auditRoot, '.github', 'CODEOWNERS'), 'utf8');
+  const activeLines = codeownersText
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#'));
+  assert.equal(
+    activeLines.some((line) => /^\/kernel\//.test(line)),
+    false,
+    `CODEOWNERS 不应再含 /kernel/ 行（目录已删除），实际生效行：${activeLines.join(' | ')}`,
+  );
+  // 现行路径分工行须保留，避免误删整表：src/tools/test/crates/.github 均在。
+  for (const expected of ['/src/', '/tools/', '/test/', '/crates/', '/.github/']) {
+    assert.ok(
+      activeLines.some((line) => line.startsWith(expected)),
+      `CODEOWNERS 应含 ${expected} 行，实际生效行：${activeLines.join(' | ')}`,
+    );
+  }
+});
+
 const workflowText = readFileSync(workflowPath, 'utf8');
+
+test('deterministic-build 步骤注释口径与全量门一致：verify-wasm 校验 caps=0x7e（不得回潮 caps=0）【代码实证】', () => {
+  assert.doesNotMatch(workflowText, /caps=0(?!x)/, 'workflow 注释不得再写 caps=0（现行 caps=0x7e=126）');
+  assert.match(workflowText, /caps=0x7e/, 'workflow 应注记 caps=0x7e');
+});
 
 function jobBlock(yamlText, jobName) {
   const lines = yamlText.replace(/\r\n?/g, '\n').split('\n');
