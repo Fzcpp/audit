@@ -65,6 +65,23 @@ function toStorageIndex(index) {
   return Math.trunc(n) >>> 0;
 }
 
+// The six Storage built-ins always win over stored keys of the same name.
+// A switch avoids a Set allocation plus hash lookup on every named access
+// through the proxy traps below (per-frame storage reads by games).
+function isBuiltinStorageName(prop) {
+  switch (prop) {
+    case 'length':
+    case 'key':
+    case 'getItem':
+    case 'setItem':
+    case 'removeItem':
+    case 'clear':
+      return true;
+    default:
+      return false;
+  }
+}
+
 /**
  * @param {object|Map|Array<[string,string]>} [initial]
  */
@@ -113,7 +130,8 @@ export function createMemoryStorage(initial) {
   };
   storage.getItem = function getItem(key) {
     const k = safeDomString(key);
-    return map.has(k) ? map.get(k) : null;
+    const value = map.get(k);
+    return value === undefined ? null : value;
   };
   storage.setItem = function setItem(key, value) {
     map.set(safeDomString(key), safeDomString(value));
@@ -124,9 +142,13 @@ export function createMemoryStorage(initial) {
   storage.clear = function clear() {
     map.clear();
   };
-  const BUILTIN_NAMES = new Set(['length', 'key', 'getItem', 'setItem', 'removeItem', 'clear']);
-  const isBuiltin = (prop) => typeof prop === 'string' && BUILTIN_NAMES.has(prop);
-  const stored = (key) => (map.has(key) ? map.get(key) : null);
+  const isBuiltin = (prop) => typeof prop === 'string' && isBuiltinStorageName(prop);
+  // Stored values are always strings, so a miss reads back undefined and
+  // the stored '' stays distinguishable from a missing key.
+  const stored = (key) => {
+    const value = map.get(key);
+    return value === undefined ? null : value;
+  };
   const hasStored = (key) => map.has(key);
   const materializeStoredKeys = (target) => {
     if (!Object.isExtensible(target)) {
@@ -146,8 +168,9 @@ export function createMemoryStorage(initial) {
   };
   return new Proxy(storage, {
     get(target, prop) {
-      if (typeof prop === 'string' && !isBuiltin(prop) && hasStored(prop)) {
-        return stored(prop);
+      if (typeof prop === 'string' && !isBuiltin(prop)) {
+        const value = map.get(prop);
+        if (value !== undefined) return value;
       }
       if (prop === '__proto__') {
         // Reflect.get would invoke the inherited __proto__ accessor and
@@ -260,7 +283,7 @@ export function createMemoryStorage(initial) {
       return Reflect.getOwnPropertyDescriptor(target, prop);
     },
     has(target, prop) {
-      if (typeof prop === 'string' && !isBuiltin(prop) && hasStored(prop)) {
+      if (typeof prop === 'string' && !isBuiltin(prop) && map.get(prop) !== undefined) {
         return true;
       }
       if (prop === '__proto__') return false;
