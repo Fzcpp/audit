@@ -1,5 +1,6 @@
-// Glyph atlas dirty-region coalescing and batched texture upload helpers.
-// Pure JS, host-agnostic: no node: imports, no DOM globals.
+// Glyph atlas dirty-region coalescing, canonical glyph page surface (shelf
+// allocation, pixel blitting, UV rects, dirty tracking) and batched texture
+// upload helpers. Pure JS, host-agnostic: no node: imports, no DOM globals.
 
 export const ATLAS_DIRTY_DEFAULTS = Object.freeze({
   maxRects: 4,
@@ -243,6 +244,338 @@ export function extractTightlyPackedSubRect(pixels, atlasWidth, rect, bytesPerPi
     out.set(pixels.subarray(srcStart, srcStart + rowBytes), row * rowBytes);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Canonical glyph page surface: the single owner for single-page shelf
+// allocation, pixel blitting, UV rects and dirty-rect tracking.
+//
+// Both glyph page consumers build on this one implementation:
+//   - src/air-font/glyph-atlas.mjs backs every atlas page with a surface
+//     (multi-page shelf packing, glyph records, presets and LRU eviction);
+//   - src/air-texture/glyph-page.mjs wraps a surface as the strict
+//     createGlyphPageAllocator facade (validated sizes, stats, failure split).
+// The implementation lives in this module because it is already part of the
+// pinned wx engine bundle closure; adding a separate page module pulled into
+// glyph-atlas would change that closure's module count.
+// ---------------------------------------------------------------------------
+
+export const GLYPH_PAGE_FORMAT_CHANNELS = Object.freeze({
+  r8: 1,
+  alpha: 1,
+  rgba: 4,
+  rgba8: 4,
+});
+
+// Lower-case format name with the historical aliases ('rgba' -> 'rgba8',
+// 'alpha' -> 'r8'); undefined/null -> 'r8'; unreadable or empty -> null.
+export function normalizeGlyphPageFormat(format) {
+  if (format === undefined || format === null) return 'r8';
+  if (typeof format === 'symbol') return null;
+  let text;
+  try {
+    text = typeof format === 'string' ? format : String(format);
+  } catch (_coerceError) {
+    return null;
+  }
+  const key = text.toLowerCase();
+  if (key === '') return null;
+  if (key === 'rgba') return 'rgba8';
+  if (key === 'alpha') return 'r8';
+  return key;
+}
+
+export function glyphPageBytesPerPixel(format) {
+  const key = normalizeGlyphPageFormat(format);
+  if (key !== null && Object.prototype.hasOwnProperty.call(GLYPH_PAGE_FORMAT_CHANNELS, key)) {
+    return GLYPH_PAGE_FORMAT_CHANNELS[key];
+  }
+  return 1;
+}
+
+function describePageValue(value) {
+  try {
+    return String(value);
+  } catch (_describeError) {
+    return '<unreadable>';
+  }
+}
+
+function createBlankPageShelf(padding) {
+  return { cursorX: padding, cursorY: padding, shelfHeight: 0 };
+}
+
+function toPagePixels(data, fallbackByteLength) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  if (Array.isArray(data)) return Uint8Array.from(data);
+  return new Uint8Array(fallbackByteLength);
+}
+
+/**
+ * Create a canonical single-page glyph surface.
+ *
+ * - `padding` is the page border; `gap` is the inter-slot spacing (defaults to
+ *   `padding`), both in pixels with no implicit clamping (callers choose).
+ * - `shelf` is the live shelf state object `{ cursorX, cursorY, shelfHeight }`
+ *   mutated in place by alloc(); callers that expose it (glyph-atlas pages)
+ *   keep object identity across placements and get a fresh object from
+ *   reset().
+ * - `data` is an optional existing pixel buffer (used as-is when it is a
+ *   Uint8Array, matching the preset-page identity contract).
+ * - Dirty rects are coalesced by coalesceDirtyRects() and handed out as
+ *   clones; reset() marks the whole page dirty.
+ */
+export function createGlyphPageSurface(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const width = opts.width;
+  const height = opts.height;
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    throw new RangeError(
+      `glyph-page-surface: width and height must be positive integers, got ${describePageValue(width)}x${describePageValue(height)}`,
+    );
+  }
+  const channels = glyphPageBytesPerPixel(opts.format);
+  const padding = Number.isInteger(opts.padding) && opts.padding >= 0 ? opts.padding : 0;
+  const rawGap = opts.gap;
+  const gap = rawGap === undefined || rawGap === null
+    ? padding
+    : (Number.isInteger(rawGap) && rawGap >= 0 ? rawGap : padding);
+  const pixels = toPagePixels(opts.data, width * height * channels);
+  let shelf = opts.shelf && typeof opts.shelf === 'object' ? opts.shelf : createBlankPageShelf(padding);
+
+  let dirtyRects = [];
+  let dirtyFull = false;
+  let dirtyVersion = 0;
+  let cachedDirty = null;
+  let cachedDirtyFor = null;
+  let cachedDirtyVersion = -1;
+
+  function markDirty(x, y, w, h) {
+    if (dirtyFull) return;
+    if (!(w > 0) || !(h > 0)) return;
+    dirtyRects.push({ x, y, w, h });
+    dirtyVersion += 1;
+    if (dirtyRects.length > 64) {
+      dirtyRects = coalesceDirtyRects(dirtyRects, { width, height });
+      dirtyVersion += 1;
+      // The coalesced replacement is already the canonical snapshot for these
+      // rects — prime the getDirtyRects() cache (M85 R3).
+      cachedDirty = dirtyRects;
+      cachedDirtyFor = dirtyRects;
+      cachedDirtyVersion = dirtyVersion;
+    }
+  }
+
+  function markFullDirty() {
+    dirtyRects = [];
+    dirtyFull = true;
+    dirtyVersion += 1;
+    cachedDirty = null;
+    cachedDirtyFor = null;
+    cachedDirtyVersion = -1;
+  }
+
+  // M53 R2: cached coalesced snapshot for the idle probe; callers still
+  // receive fresh clones so mutating a returned rect/array cannot corrupt the
+  // cache. dirtyFull short-circuits before the cache.
+  function getDirtyRects() {
+    if (dirtyFull) return [{ x: 0, y: 0, w: width, h: height, width, height }];
+    if (dirtyRects.length === 0) return [];
+    if (cachedDirty !== null && cachedDirtyFor === dirtyRects && cachedDirtyVersion === dirtyVersion) {
+      const out = new Array(cachedDirty.length);
+      for (let i = 0; i < cachedDirty.length; i += 1) {
+        const r = cachedDirty[i];
+        out[i] = { x: r.x, y: r.y, w: r.w, h: r.h, width: r.width, height: r.height };
+      }
+      return out;
+    }
+    const coalesced = coalesceDirtyRects(dirtyRects, { width, height });
+    cachedDirty = coalesced;
+    cachedDirtyFor = dirtyRects;
+    cachedDirtyVersion = dirtyVersion;
+    const out = new Array(coalesced.length);
+    for (let i = 0; i < coalesced.length; i += 1) {
+      const r = coalesced[i];
+      out[i] = { x: r.x, y: r.y, w: r.w, h: r.h, width: r.width, height: r.height };
+    }
+    return out;
+  }
+
+  function consumeDirtyRects() {
+    const out = getDirtyRects();
+    dirtyRects = [];
+    dirtyFull = false;
+    dirtyVersion += 1;
+    cachedDirty = null;
+    cachedDirtyFor = null;
+    cachedDirtyVersion = -1;
+    return out;
+  }
+
+  // Row-band shelf placement: left-to-right on the current shelf, wrapping to
+  // a new shelf (cursorY + shelfHeight + gap) when the width overflows a
+  // non-empty shelf. A rect that does not fit returns null and leaves the
+  // shelf cursor untouched. This is the single shelf-packing implementation
+  // shared by glyph-atlas pages and the glyph-page allocator facade.
+  function alloc(rectWidth, rectHeight) {
+    const maxX = width - padding;
+    const maxY = height - padding;
+    let nextX = shelf.cursorX;
+    let nextY = shelf.cursorY;
+    let nextRowHeight = Math.max(shelf.shelfHeight, rectHeight);
+    if (nextX + rectWidth > maxX && nextX > padding) {
+      nextX = padding;
+      nextY = shelf.cursorY + shelf.shelfHeight + gap;
+      nextRowHeight = rectHeight;
+    }
+    if (nextX + rectWidth > maxX || nextY + rectHeight > maxY) return null;
+    shelf.cursorX = nextX + rectWidth + gap;
+    shelf.cursorY = nextY;
+    shelf.shelfHeight = nextRowHeight;
+    return { x: nextX, y: nextY };
+  }
+
+  // Top-origin normalized UV rect (FLIP_Y=false edge convention): u by page
+  // width, v by page height, v0 < v1; covers the bitmap only.
+  function uvRect(x, y, rectWidth, rectHeight) {
+    return {
+      u0: x / width,
+      v0: y / height,
+      u1: (x + rectWidth) / width,
+      v1: (y + rectHeight) / height,
+      x,
+      y,
+      width: rectWidth,
+      height: rectHeight,
+      pageWidth: width,
+      pageHeight: height,
+    };
+  }
+
+  // Shared row-band pixel copier: word-at-a-time compare where both row
+  // starts are 4-aligned, bytewise tail/rows otherwise. Reports whether the
+  // region already equaled the source (`identical`), whether the destination
+  // already held non-zero ink (`regionHasInk`), and skips the copy when an
+  // identical inked region is re-blitted (M1332).
+  function copyRect(x, y, w, h, src, srcStrideBytes) {
+    const rowBytes = w * channels;
+    let identical = true;
+    let regionHasInk = false;
+    const wordsPerRow = Math.floor(rowBytes / 4);
+    for (let row = 0; row < h; row += 1) {
+      const srcStart = row * srcStrideBytes;
+      const dstStart = ((y + row) * width + x) * channels;
+      let compared = 0;
+      if (wordsPerRow > 0 && src instanceof Uint8Array
+        && (pixels.byteOffset + dstStart) % 4 === 0 && (src.byteOffset + srcStart) % 4 === 0) {
+        const dstWords = new Uint32Array(pixels.buffer, pixels.byteOffset + dstStart, wordsPerRow);
+        const srcWords = new Uint32Array(src.buffer, src.byteOffset + srcStart, wordsPerRow);
+        for (let wi = 0; wi < wordsPerRow; wi += 1) {
+          const dstWord = dstWords[wi];
+          if (dstWord !== 0) regionHasInk = true;
+          if (srcWords[wi] !== dstWord) identical = false;
+        }
+        compared = wordsPerRow * 4;
+      }
+      for (let i = compared; i < rowBytes; i += 1) {
+        const dstByte = pixels[dstStart + i];
+        if (dstByte !== 0) regionHasInk = true;
+        if (src[srcStart + i] !== dstByte) identical = false;
+      }
+      if (!identical && regionHasInk) break;
+    }
+    if (identical && regionHasInk) {
+      return { skipped: true, identical: true, regionHasInk: true };
+    }
+    for (let row = 0; row < h; row += 1) {
+      const srcStart = row * srcStrideBytes;
+      const dstStart = ((y + row) * width + x) * channels;
+      pixels.set(src.subarray(srcStart, srcStart + rowBytes), dstStart);
+    }
+    return { skipped: false, identical, regionHasInk };
+  }
+
+  // Strict blit primitive for the glyph-page allocator facade; the caller
+  // validates bounds/stride/data length and converts `src` to a Uint8Array
+  // first. A skipped identical-ink re-blit leaves counters and dirty set
+  // untouched; every other call dirties the rect (including a first-touch
+  // zero-over-zero write, M1332).
+  function blitRect(x, y, w, h, src, srcWidthPx) {
+    const srcWidth = srcWidthPx === undefined ? w : srcWidthPx;
+    const result = copyRect(x, y, w, h, src, srcWidth * channels);
+    if (result.skipped) {
+      return { x, y, width: w, height: h, skipped: true, changed: false, bytes: 0 };
+    }
+    markDirty(x, y, w, h);
+    return {
+      x,
+      y,
+      width: w,
+      height: h,
+      skipped: false,
+      changed: !result.identical,
+      bytes: w * h * channels,
+    };
+  }
+
+  // Tolerant compact-row pixel copy used by glyph-atlas recordGlyph: raw
+  // Uint8Array / ArrayBuffer / view / Array sources whose length covers
+  // w*h*channels are copied; short or hostile sources are ignored without
+  // throwing. Marks the dirty rect only when bytes actually changed.
+  function writeSubRect(x, y, w, h, src) {
+    if (w <= 0 || h <= 0) return false;
+    try {
+      let source = src;
+      if (!(source instanceof Uint8Array)) {
+        if (source instanceof ArrayBuffer) source = new Uint8Array(source);
+        else if (ArrayBuffer.isView(source)) source = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+        else if (Array.isArray(source)) source = Uint8Array.from(source);
+        else return false;
+      }
+      const rowBytes = w * channels;
+      if (source.byteLength < rowBytes * h) return false;
+      const result = copyRect(x, y, w, h, source, rowBytes);
+      if (!result.skipped && !result.identical) {
+        markDirty(x, y, w, h);
+        return true;
+      }
+      return false;
+    } catch (_sourceError) {
+      return false;
+    }
+  }
+
+  // Zero the page, replace the shelf with a fresh blank object (so callers
+  // tracking shelf identity — uploader eviction detection, atlas-tracker —
+  // still observe a reset) and mark the whole page dirty. Returns the new
+  // shelf object.
+  function reset() {
+    pixels.fill(0);
+    shelf = createBlankPageShelf(padding);
+    markFullDirty();
+    return shelf;
+  }
+
+  return {
+    width,
+    height,
+    channels,
+    padding,
+    gap,
+    get shelf() { return shelf; },
+    get data() { return pixels; },
+    getPixels() { return pixels; },
+    alloc,
+    uvRect,
+    blitRect,
+    writeSubRect,
+    getDirtyRects,
+    consumeDirtyRects,
+    markFullDirty,
+    reset,
+  };
 }
 
 export function createAtlasUploadBatcher(options = {}) {

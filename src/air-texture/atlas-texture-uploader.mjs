@@ -5,10 +5,14 @@
 // - sync(plan, ctx) -> { textureUploads, textures, texturesFor } mirrors the
 //   `air-runtime` textureManager hook (called before renderer.drawPlan) and
 //   flushes all coalesced dirty rects so every draw samples current pixels.
-// - Glyph additions are tracked per page via wrapped addGlyph / addGlyphFromPlatform /
-//   ensureGlyph (air-font createGlyphAtlas) or blit (air-texture glyph-page) and
-//   queued into textureManager's coalesced atlas dirty-rect queue with a live
-//   reference to the CPU page pixel buffer. They are NOT uploaded per glyph;
+// - Glyph additions are tracked per page through the canonical page surface
+//   contract (air-texture/atlas-dirty.mjs createGlyphPageSurface): glyph-atlas
+//   pages and glyph-page allocators both expose getPixels/consumeDirtyRects/
+//   getDirtyRects plus shelf/glyphCount, and glyph-atlas mutators (addGlyph /
+//   addGlyphFromPlatform / ensureGlyph / loadPresetPage / clear) are also
+//   wrapped so new placements are queued into textureManager's coalesced
+//   atlas dirty-rect queue with a live reference to the CPU page pixel buffer.
+//   They are NOT uploaded per glyph;
 //   they flush together (<= maxRects, default 4 texSubImage2D rects) at:
 //     * sync() / flush() / flushBeforeDraw() (frame upload hook before draw);
 //     * textureManager.bindTexture(texId) / uploader.bindTexture(pageOrIndex, unit)
@@ -62,17 +66,22 @@
 //   another page fails, and pages flush in ascending pageIndex order.
 
 import { createTextureManager } from './texture-manager.mjs';
-import { coalesceDirtyRects } from './atlas-dirty.mjs';
+import {
+  coalesceDirtyRects,
+  glyphPageBytesPerPixel,
+  normalizeGlyphPageFormat,
+} from './atlas-dirty.mjs';
 
+// Page format/channel normalization is owned by the canonical glyph page
+// surface (atlas-dirty.mjs), shared with glyph-atlas pages and glyph-page
+// allocators: rgba/rgba8 -> rgba8, r8/alpha/anything else -> r8.
 function mapPageFormat(format) {
-  const f = String(format === undefined || format === null ? 'r8' : format).toLowerCase();
-  if (f === 'r8' || f === 'alpha') return 'r8';
-  if (f === 'rgba' || f === 'rgba8') return 'rgba8';
-  return 'r8';
+  const key = normalizeGlyphPageFormat(format === undefined || format === null ? 'r8' : format);
+  return key === 'rgba8' ? 'rgba8' : 'r8';
 }
 
 function bytesPerPixelFor(format) {
-  return format === 'rgba8' ? 4 : 1;
+  return glyphPageBytesPerPixel(format);
 }
 
 function pageBytes(page) {
@@ -281,10 +290,11 @@ export function createGlyphAtlasUploader(options = {}) {
     explicitFullPages.add(pageIndex);
   }
 
-  // Consume allocator-tracked dirty rects (glyph-page createGlyphPageAllocator)
-  // so raw blits and dirtyFull (clear/reset) are honored even if a reference to
-  // blit/clear was captured before wrapping. Returns true when full-page dirty
-  // was reported.
+  // Consume canonical page-surface dirty rects (createGlyphPageSurface /
+  // glyph-page createGlyphPageAllocator, shared by glyph-atlas pages) so raw
+  // blits, glyph writes and dirtyFull (clear/reset) are honored even if a
+  // reference to a mutator was captured before wrapping. Returns true when
+  // full-page dirty was reported.
   function consumePageAllocatorDirty(entry, pageSrc) {
     if (!pageSrc || typeof pageSrc.consumeDirtyRects !== 'function') return false;
     let rects = [];
