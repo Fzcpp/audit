@@ -578,6 +578,36 @@ function isSideTableKindRuntime(tableKind) {
  * @param {*} row typed row object
  * @returns {number} 1-based u32 id
  */
+// Per-container interning indexes (M45): canonical row key -> 1-based id,
+// one Map per table kind, kept in a WeakMap keyed by the container so the
+// index lifetime follows the container and no enumerable state leaks onto
+// the caller's tables object. The base linear scan remains the correctness
+// oracle: an index hit is served only after the rows before it have been
+// re-keyed in scan order, unguarded — so under external drift (rows
+// appended/replaced/spliced or mutated in place outside
+// addSideRowRuntime) a corrupt or throwing-getter earlier row throws
+// exactly as base, an earlier duplicate wins, and the hit row itself is
+// re-verified before its id is returned. Any mismatch falls through to
+// the full scan below, which also rebuilds drifted index entries. Rows
+// that no longer canonicalize at all (non-typed values, excessive nesting)
+// are fail-closed: their key-computation TypeError propagates — corrupt
+// tables are never silently skipped.
+const SIDE_TABLE_INDEXES = new WeakMap();
+
+function sideTableIndexFor(tables, tableKind) {
+  let perTable = SIDE_TABLE_INDEXES.get(tables);
+  if (perTable === undefined) {
+    perTable = new Map();
+    SIDE_TABLE_INDEXES.set(tables, perTable);
+  }
+  let index = perTable.get(tableKind);
+  if (index === undefined) {
+    index = new Map();
+    perTable.set(tableKind, index);
+  }
+  return index;
+}
+
 export function addSideRowRuntime(tables, tableKind, row) {
   if (!isSideTableKindRuntime(tableKind)) {
     throw new TypeError('addSideRowRuntime: unknown side table kind ' + String(tableKind));
@@ -590,13 +620,45 @@ export function addSideRowRuntime(tables, tableKind, row) {
     throw new TypeError('addSideRowRuntime: tables.' + tableKind + ' must be an array created by createSideTables()');
   }
   const key = sideRowRuntimeKey(row, 0);
+  const index = sideTableIndexFor(tables, tableKind);
+  const hit = index.get(key);
+  if (hit !== undefined && hit >= 1 && hit <= table.length) {
+    // Base-exact prefix verification: key every row before the hit in
+    // scan order, unguarded. A corrupt/throwing-getter earlier row throws
+    // exactly as the base linear scan did (fail-closed — never silently
+    // skipped); an earlier row canonicalizing to the same key is the
+    // first match and wins, so repair the index to it and return it.
+    let earlier = false;
+    for (let i = 0; i < hit - 1; i += 1) {
+      if (sideRowRuntimeKey(table[i], 0) === key) {
+        index.set(key, i + 1);
+        earlier = true;
+        break;
+      }
+    }
+    if (earlier) return index.get(key);
+    // Re-verify the hit row itself: it must still canonicalize to the
+    // same key. A caller who replaced/spliced/mutated rows behind our
+    // back misses here and takes the full scan path below, exactly as
+    // before this index existed.
+    if (sideRowRuntimeKey(table[hit - 1], 0) === key) return hit;
+  }
   for (let i = 0; i < table.length; i += 1) {
-    if (sideRowRuntimeKey(table[i], 0) === key) return i + 1;
+    const existingKey = sideRowRuntimeKey(table[i], 0);
+    if (existingKey === key) {
+      index.set(key, i + 1);
+      return i + 1;
+    }
+    // Rebuild drifted entries while scanning (e.g. externally appended
+    // rows): first occurrence wins, matching the linear scan's order.
+    if (!index.has(existingKey)) index.set(existingKey, i + 1);
   }
   if (table.length >= SIDE_TABLES_V2_MAX_ROWS_PER_TABLE) {
     throw new RangeError('addSideRowRuntime: tables.' + tableKind + ' already holds the maximum ' + SIDE_TABLES_V2_MAX_ROWS_PER_TABLE + ' rows');
   }
-  table.push(cloneSideRow(row));
+  const clone = cloneSideRow(row);
+  table.push(clone);
+  index.set(key, table.length);
   return table.length;
 }
 

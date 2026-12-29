@@ -343,6 +343,35 @@ function isWholeRecordCapacity(capacity) {
   return Number.isInteger(capacity) && capacity >= STYLE_STRIDE_U32;
 }
 
+// Hot-path view resolution (M45): the pooled-record shape
+// `{ buffer, f32, u32, i32 }` whose three views alias one buffer at one
+// offset with equal lengths is re-resolved on every read/write accessor
+// (the layout engine alone does 80 resolves per record). A WeakMap memo
+// keyed by the record object itself caches the resolved views: the entry
+// is returned only while all five identity facts (record.f32/u32/i32/
+// buffer and buffer.byteLength) still hold, so swapping any view, the
+// buffer, or growing/shrinking the buffer revalidates through the full
+// path below. Identity is never inspected by value, so no caller can
+// poison the memo, and a mutated plain-array double simply misses and
+// takes the full path. Accessor properties are read exactly once by the
+// revalidation probes; a getter that flips between calls therefore
+// cannot smuggle a stale view past the identity checks.
+const RESOLVED_VIEWS = new WeakMap();
+
+function memoProbe(record, hit) {
+  // Returns true when the memoized entry still describes `record`
+  // exactly. Never throws: hostile accessors / revoked proxies miss.
+  try {
+    return record.f32 === hit.f32
+      && record.u32 === hit.u32
+      && record.i32 === hit.i32
+      && record.buffer === hit.buffer
+      && hit.buffer.byteLength === hit.bufferByteLength;
+  } catch {
+    return false;
+  }
+}
+
 function resolveViews(record) {
   if (record instanceof ArrayBuffer) {
     // SharedArrayBuffer is deliberately not this branch: `instanceof
@@ -366,6 +395,8 @@ function resolveViews(record) {
     };
   }
   if (record && typeof record === 'object') {
+    const memoHit = RESOLVED_VIEWS.get(record);
+    if (memoHit !== undefined && memoProbe(record, memoHit)) return memoHit;
     if (record.buffer instanceof ArrayBuffer && (!record.u32 || !record.f32)) {
       return resolveViews(record.buffer);
     }
@@ -408,7 +439,22 @@ function resolveViews(record) {
             derivedI32 = u32; // untyped doubles: index reads still work
           }
         }
-        return { f32, u32, i32: derivedI32, legacyDouble: !typedViews };
+        const resolved = { f32, u32, i32: derivedI32, legacyDouble: !typedViews };
+        // Memoize only the shape whose identity facts memoProbe rechecks:
+        // typed views over the declared buffer (or, with no declared
+        // buffer, over one shared buffer). Plain-array doubles keep the
+        // full path — their contents are values, not identities.
+        if (typedViews && expected !== null && expected === u32Buf
+          && u32Buf !== undefined
+          && (derivedI32 === i32 || (i32Buf !== undefined && i32Buf === u32Buf))) {
+          try {
+            RESOLVED_VIEWS.set(record, {
+              f32, u32, i32: derivedI32, legacyDouble: false,
+              buffer: expected, bufferByteLength: expected.byteLength,
+            });
+          } catch { /* revoked/hostile record: miss next time */ }
+        }
+        return resolved;
       }
       // A typed wrapper whose views contradict the declared record (split
       // buffers, mismatched offsets/lengths) is not a StyleRecord. Fall
@@ -490,14 +536,26 @@ export function createStyleRecord() {
     u32: new Uint32Array(buffer),
     i32: new Int32Array(buffer),
   };
-  writeStyleDefaults(rec);
+  writeStyleDefaultsToViews(rec.f32, rec.u32, rec.i32);
+  // Seed the view memo so the very first accessor call on a fresh record
+  // already takes the fast path (records are resolved 80x per layout).
+  RESOLVED_VIEWS.set(rec, {
+    f32: rec.f32, u32: rec.u32, i32: rec.i32, legacyDouble: false,
+    buffer, bufferByteLength: buffer.byteLength,
+  });
   return rec;
 }
 
-export function writeStyleDefaults(record) {
-  const views = resolveViews(record);
-  assertRecordCapacity(views, true);
-  const { f32, u32, i32 } = views;
+// Unit-slot word indices in layout order (LEFT_U..MAX_H_U). Hoisted out of
+// writeStyleDefaults so the factory path allocates no per-call array.
+const UNIT_SLOT_WORDS = Object.freeze([
+  STYLE_U32.LEFT_U, STYLE_U32.TOP_U, STYLE_U32.RIGHT_U, STYLE_U32.BOTTOM_U,
+  STYLE_U32.WIDTH_U, STYLE_U32.HEIGHT_U, STYLE_U32.MIN_W_U, STYLE_U32.MAX_W_U,
+  STYLE_U32.MIN_H_U, STYLE_U32.MAX_H_U,
+]);
+const UNIT_NONE_WORDS = new Set([STYLE_U32.MAX_W_U, STYLE_U32.MAX_H_U]);
+
+function writeStyleDefaultsToViews(f32, u32, i32) {
   u32.fill(0, 0, STYLE_STRIDE_U32);
 
   u32[STYLE_U32.DISPLAY] = DISPLAY.BLOCK;
@@ -505,13 +563,9 @@ export function writeStyleDefaults(record) {
   u32[STYLE_U32.BOX_SIZING] = BOX_SIZING.CONTENT_BOX;
   u32[STYLE_U32.BORDER_STYLE] = BORDER_STYLE.NONE;
 
-  const unitKeys = [
-    'LEFT_U', 'TOP_U', 'RIGHT_U', 'BOTTOM_U',
-    'WIDTH_U', 'HEIGHT_U', 'MIN_W_U', 'MAX_W_U', 'MIN_H_U', 'MAX_H_U',
-  ];
-  for (const key of unitKeys) {
-    u32[STYLE_U32[key]] = key === 'MAX_W_U' || key === 'MAX_H_U' ? UNIT.NONE : UNIT.AUTO;
-    f32[STYLE_U32[key] + 1] = 0;
+  for (const word of UNIT_SLOT_WORDS) {
+    u32[word] = UNIT_NONE_WORDS.has(word) ? UNIT.NONE : UNIT.AUTO;
+    f32[word + 1] = 0;
   }
 
   f32[STYLE_U32.BG_COLOR_A] = 0;
@@ -544,6 +598,12 @@ export function writeStyleDefaults(record) {
   u32[STYLE_U32.AUX_SHADOW_REF] = AUX_NONE;
   u32[STYLE_U32.TRANSFORM_REF] = AUX_NONE;
   u32[STYLE_U32.FONT_FAMILY_STR_ID] = AUX_NONE;
+}
 
+export function writeStyleDefaults(record) {
+  const views = resolveViews(record);
+  assertRecordCapacity(views, true);
+  const { f32, u32, i32 } = views;
+  writeStyleDefaultsToViews(f32, u32, i32);
   return record;
 }
