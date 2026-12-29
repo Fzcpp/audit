@@ -679,8 +679,13 @@ export function readTrackedRenderbuffer(gl) {
  * `capNames` selects which caps are materialised (backdrop/blur use the 4
  * composite caps, filter-exec adds CULL_FACE); `finiteQuads` applies the
  * backdrop module's finite-only quad validation (a non-finite viewport
- * component snapshots as null there); `clearColorFiniteGuard` mirrors the
- * backdrop module's length-guard-only clear-color read.
+ * component snapshots as null there); `clearColorFiniteGuard: true` nulls a
+ * clear color with any non-finite component. The default (omitted/false)
+ * passes any length>=4 clear color through verbatim, non-finite components
+ * included — that is the legacy per-module read (backdrop/filter/blur all
+ * kept `[Number(raw[0]), ...]` exactly as queried), so restore re-applies
+ * even a hostile wrapper's non-finite value exactly as before. Real WebGL
+ * clear colors are finite.
  */
 export function snapshotTrackedGLState(gl, options = {}) {
   const state = ensureState(gl);
@@ -713,7 +718,7 @@ export function snapshotTrackedGLState(gl, options = {}) {
     if (viewport && !viewport.every(Number.isFinite)) viewport = null;
     if (scissorBox && !scissorBox.every(Number.isFinite)) scissorBox = null;
   }
-  if (options.clearColorFiniteGuard === false && clearColor && !clearColor.every(Number.isFinite)) {
+  if (options.clearColorFiniteGuard && clearColor && !clearColor.every(Number.isFinite)) {
     clearColor = null;
   }
   return {

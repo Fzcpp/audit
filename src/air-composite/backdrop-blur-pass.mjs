@@ -337,10 +337,13 @@ function copyGlVec4(raw) {
 // once, kept current through wrapped setters) instead of polling ~20
 // getParameter/isEnabled values plus activeTexture round-trips per snapshot.
 // `finiteQuads` preserves this module's finite-only viewport/scissor
-// validation and `clearColorFiniteGuard: false` its length-guard-only
-// clear-color read; the restore/transition helpers below are unchanged.
+// validation; the clear color needs no guard option here — leaving
+// `clearColorFiniteGuard` unset (false) passes any length>=4 clear color
+// through verbatim (legacy length-guard-only read, non-finite components
+// included), exactly as the pre-tracker snapshot did. The
+// restore/transition helpers below are unchanged.
 function snapshotGLState(gl) {
-  return snapshotTrackedGLState(gl, { finiteQuads: true, clearColorFiniteGuard: false });
+  return snapshotTrackedGLState(gl, { finiteQuads: true });
 }
 
 function readFbValue(value, fallback) {

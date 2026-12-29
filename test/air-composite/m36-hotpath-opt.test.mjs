@@ -277,6 +277,53 @@ test('m36 composite pipeline: steady frame with a backdrop item issues zero stat
   queries.restore();
 });
 
+test('m36 clear color: non-finite COLOR_CLEAR_VALUE passes through verbatim and restore re-applies it (tracker + backdrop pass)', () => {
+  // Seed path: a hostile/broken wrapper whose getParameter(COLOR_CLEAR_VALUE)
+  // returns a non-finite tuple. The pre-tracker backdrop snapshot kept any
+  // length>=4 clear color verbatim (`[Number(raw[0]), ...]`) and restore
+  // re-applied it via gl.clearColor, so the tracked path must do the same —
+  // the default (omitted guard) and the finiteQuads backdrop delegation all
+  // pass it through; only the opt-in `clearColorFiniteGuard: true` nulls it.
+  const seedEnv = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  seedEnv.state.clearColor = [NaN, 1, 1, 1];
+  const seededDefault = snapshotTrackedGLState(seedEnv.gl, { finiteQuads: true });
+  const seededPlain = snapshotTrackedGLState(seedEnv.gl);
+  assert.ok(Array.isArray(seededDefault.clearColor), 'finiteQuads delegation keeps the clear color non-null');
+  assert.ok(Number.isNaN(seededDefault.clearColor[0]), 'NaN component preserved verbatim (seed path)');
+  assert.deepEqual(seededDefault.clearColor.slice(1), [1, 1, 1]);
+  assert.ok(Number.isNaN(seededPlain.clearColor[0]), 'default snapshot keeps NaN verbatim');
+  const guarded = snapshotTrackedGLState(seedEnv.gl, { clearColorFiniteGuard: true });
+  assert.equal(guarded.clearColor, null, 'opt-in guard nulls a non-finite clear color');
+  const shortEnv = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  shortEnv.state.clearColor = [NaN, 1];
+  assert.equal(snapshotTrackedGLState(shortEnv.gl).clearColor, null, 'length guard still applies');
+
+  // End-to-end: the backdrop pass must restore the caller's non-finite clear
+  // color after the (spy) blur runs — i.e. restore issues clearColor(NaN,1,1,1)
+  // exactly as the legacy snapshot/restore pair did, never skipping it.
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  const gl = env.gl;
+  gl.viewport(0, 0, 400, 300);
+  gl.clearColor(NaN, 1, 1, 1);
+  const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+  const spy = (opts) => {
+    gl.clearColor(0, 0, 0, 0);
+    return { passCount: 1, drawCalls: 1, blurPx: opts.blurPx, region: opts.region.slice() };
+  };
+  const pass = createBackdropBlurPass({ gl, fboPool: pool, blur: spy });
+  const res = pass.apply({ items: [makeBackdropItem()] });
+  assert.equal(res.ok, true, JSON.stringify(res.error || res.code || ''));
+  assert.equal(res.appliedCount, 1);
+  assert.ok(Number.isNaN(env.state.clearColor[0]), 'caller non-finite clear color restored verbatim');
+  assert.deepEqual(env.state.clearColor.slice(1), [1, 1, 1]);
+  const clearColorCalls = env.callsTo('clearColor').map((c) => c.args);
+  assert.ok(
+    clearColorCalls.some((args) => Number.isNaN(args[0]) && args[1] === 1 && args[2] === 1 && args[3] === 1),
+    'restore re-applied clearColor(NaN,1,1,1)',
+  );
+  assert.deepEqual(env.errors, []);
+});
+
 test('m36 separable kernel cache: identical inputs return equal copies, mutation cannot poison the cache, invalid input still throws', () => {
   const first = buildSeparableKernel(1.5, 3);
   const second = buildSeparableKernel(1.5, 3);
