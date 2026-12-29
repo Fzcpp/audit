@@ -23,6 +23,7 @@ import {
 } from '../../tools/air-compiler/bake-rules.mjs';
 import { decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { inspectWxPackageDir } from '../../tools/wx-package-gate/package-gate.mjs';
 import {
   WX_ENTRY_DEFAULT_KEYFRAMES_PATH,
@@ -357,6 +358,19 @@ test('Phase F R-2/R-3: bootGame on a built package injects packaged rules.apr1 b
       siteDir: 'site',
     });
     const files = collectPackageFiles(built.outDir);
+    const faf1 = encodeFontAsset({
+      unitsPerEm: 1000,
+      fontSizePx: 16,
+      faceIndex: 0,
+      fontHash: 0x5eedfa11,
+      codePoints: [0x41, 0x56],
+      ascenderUnits: 800,
+      descenderUnits: 200,
+      lineGapUnits: 0,
+      advancesUnits: [500, 1000],
+      kernPairsUnits: [[0x41, 0x56, -125]],
+    });
+    files['games/audit-smoke/font.faf1'] = faf1;
     const rulesBytes = files['games/audit-smoke/rules.apr1'];
     const keyframesDoc = JSON.parse(Buffer.from(files['games/audit-smoke/keyframes.json']).toString('utf8'));
     assert.equal(keyframesDoc.keyframes.length, 1);
@@ -384,6 +398,8 @@ test('Phase F R-2/R-3: bootGame on a built package injects packaged rules.apr1 b
     assert.equal(captured.length, 1);
     assert.deepEqual(new Uint8Array(captured[0].precompiledRules), new Uint8Array(rulesBytes));
     assert.deepEqual(captured[0].keyframes, keyframesDoc.keyframes);
+    assert.deepEqual(new Uint8Array(captured[0].fontAsset), faf1, 'packaged font.faf1 injected fail-closed');
+    assert.equal(captured[0].fontAssetFamily, 'audit-wx-font');
     assert.equal(captured[0].html.includes('data:') || captured[0].html.includes('audit-card'), true);
     for (const stripped of ['precompiledRulesPath', 'keyframesPath', 'rulesPath', 'allowCssTextCompile']) {
       assert.equal(Object.prototype.hasOwnProperty.call(captured[0], stripped), false, `${stripped} must not leak`);

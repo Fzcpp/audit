@@ -5,6 +5,7 @@ import {
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
   WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_DEFAULT_CORE_WASM_PATH,
+  WX_ENTRY_DEFAULT_FONT_ASSET_PATH,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
   WX_ENTRY_DEFAULT_FONT_WASM_PATH,
   WX_ENTRY_DEFAULT_KEYFRAMES_PATH,
@@ -18,6 +19,7 @@ import {
   isTokenLive,
 } from '../../src/platform/wx/wx-entry.mjs';
 import { createWxEnv } from '../../src/platform/wx/wx-env.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
@@ -162,8 +164,24 @@ function makeBakedRules(cssTexts) {
   };
 }
 
+function makeFaf1Bytes() {
+  return encodeFontAsset({
+    unitsPerEm: 1000,
+    fontSizePx: 16,
+    faceIndex: 0,
+    fontHash: 0x5eedfa11,
+    codePoints: [0x41, 0x56],
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    advancesUnits: [500, 1000],
+    kernPairsUnits: [[0x41, 0x56, -125]],
+  });
+}
+
 function makeBootEnv(extraFiles = {}) {
   const air1 = buildMinimalAir1BytesForTest();
+  const faf1 = makeFaf1Bytes();
   const { baked, keyframesBytes } = makeBakedRules(['#t { width: 80px; height: 20px; }']);
   const { wx } = createWxEnv({
     subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
@@ -172,13 +190,12 @@ function makeBootEnv(extraFiles = {}) {
       [`games/audit-smoke/${WX_ENTRY_DEFAULT_TEMPLATE_PATH}`]: new Uint8Array(Buffer.from(TEMPLATE_HTML, 'utf8')),
       [`games/audit-smoke/${WX_ENTRY_DEFAULT_RULES_PATH}`]: baked.bytes,
       [`games/audit-smoke/${WX_ENTRY_DEFAULT_KEYFRAMES_PATH}`]: keyframesBytes,
+      [`games/audit-smoke/${WX_ENTRY_DEFAULT_FONT_ASSET_PATH}`]: faf1,
       'games/audit-smoke/alt.html': new Uint8Array(Buffer.from('<html><body><p>alt</p></body></html>', 'utf8')),
-      'fonts/ui.ttf': new Uint8Array([0, 1, 0, 0, 42]),
-      'games/audit-smoke/fonts/sub.ttf': new Uint8Array([0, 1, 0, 0, 77]),
       ...extraFiles,
     },
   });
-  return { wx, air1, baked };
+  return { wx, air1, baked, faf1 };
 }
 
 function makeFakeController() {
@@ -193,8 +210,8 @@ function makeFakeController() {
   return { controller, state };
 }
 
-test('bootGame boots the injected createWxAirBoot with decoded template.html, package font bytes and canonical font wasm path', async () => {
-  const { wx } = makeBootEnv();
+test('bootGame boots the injected createWxAirBoot with decoded template.html, packaged font.faf1/rules.apr1 and canonical core wasm path', async () => {
+  const { wx, faf1 } = makeBootEnv();
   const { controller, state } = makeFakeController();
   const calls = [];
   const entry = createWxEntry({
@@ -206,6 +223,7 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
     },
   });
   assert.equal(WX_ENTRY_DEFAULT_FONT_FAMILY, 'audit-wx-font');
+  assert.equal(WX_ENTRY_DEFAULT_FONT_ASSET_PATH, 'font.faf1');
   // M186: unified persistent core is the default wasm boot source.
   assert.equal(WX_ENTRY_DEFAULT_CORE_WASM_PATH, 'audit-wasm/audit_core.wasm');
   assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, 'audit-wasm/audit_core.wasm');
@@ -214,11 +232,7 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
   assert.equal(WX_ENTRY_DEFAULT_FONT_WASM_PATH, 'audit-wasm/audit_font_shaper.wasm');
   assert.equal(WX_ENTRY_AUDIT_WASM_PATHS.layout, 'audit-wasm/audit_layout_kernel.wasm');
   await entry.loadSubpackage('audit-smoke');
-  await entry.bootGame('audit-smoke', {
-    fontPath: 'fonts/ui.ttf',
-    cssTexts: ['#t { color: red; }'],
-    connectInput: false,
-  });
+  await entry.bootGame('audit-smoke', { connectInput: false });
   assert.equal(calls.length, 1);
   const opts = calls[0];
   assert.equal(opts.wx, wx);
@@ -227,35 +241,56 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
   assert.equal(opts.coreWasmPackagePath, WX_ENTRY_DEFAULT_CORE_WASM_PATH);
   assert.equal(Object.prototype.hasOwnProperty.call(opts, 'fontWasmPackagePath'), false, 'legacy font path is not forced by default');
   assert.equal(Object.prototype.hasOwnProperty.call(opts, 'layoutWasmPackagePath'), false, 'legacy layout path is not forced by default');
-  assert.deepEqual(opts.cssTexts, ['#t { color: red; }']);
   assert.equal(opts.connectInput, false);
-  assert.equal(opts.fontFaces.length, 1);
-  assert.equal(opts.fontFaces[0].family, WX_ENTRY_DEFAULT_FONT_FAMILY);
-  assert.deepEqual(Array.from(opts.fontFaces[0].bytes), [0, 1, 0, 0, 42]);
+  assert.deepEqual(new Uint8Array(opts.fontAsset), faf1, 'packaged font.faf1 bytes injected as FontAsset');
+  assert.equal(opts.fontAssetFamily, WX_ENTRY_DEFAULT_FONT_FAMILY);
+  assert.equal(opts.strictFontAsset, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(opts, 'fontFaces'), false, 'legacy .ttf fontFaces must not be produced');
   // Phase F: packaged rules.apr1 bytes + keyframes.json sidecar are injected
   // and forwarded to createWxAirBoot under precompiledRules / keyframes.
   assert.ok(opts.precompiledRules instanceof Uint8Array, 'packaged rules.apr1 bytes injected as precompiledRules');
   assert.equal(String.fromCharCode(...opts.precompiledRules.subarray(0, 4)), 'APR1');
   assert.deepEqual(opts.keyframes, [], 'empty keyframes sidecar injected as an explicit keyframes provider');
-  for (const stripped of ['fontPath', 'templatePath', 'token', 'createAirBoot', 'precompiledRulesPath', 'keyframesPath', 'rulesPath', 'allowCssTextCompile', 'fontWasmPackagePath', 'layoutWasmPackagePath']) {
+  for (const stripped of ['fontPath', 'templatePath', 'token', 'createAirBoot', 'precompiledRulesPath', 'keyframesPath', 'rulesPath', 'allowCssTextCompile', 'fontWasmPackagePath', 'layoutWasmPackagePath', 'fontAssetPath', 'fontBytes']) {
     assert.equal(Object.prototype.hasOwnProperty.call(opts, stripped), false, `entry-only option ${stripped} must not leak into createWxAirBoot`);
   }
   assert.equal(entry.currentController, controller);
 
   // stop() disposes the active AIR1 controller and clears it.
   entry.start();
-  await entry.bootGame('audit-smoke', { fontFaces: [{ family: 'X', bytes: new Uint8Array([1, 2, 3]) }] });
-  assert.equal(calls[1].fontFaces[0].family, 'X');
+  await entry.bootGame('audit-smoke', {});
+  assert.equal(calls.length, 2);
   entry.stop();
   assert.ok(state.disposed >= 1);
   assert.equal(entry.currentController, null);
 
-  // Explicit legacy font path keeps the old two-wasm option wiring (font path +
-  // canonical legacy layout path) and must NOT forward a defaulted core path:
-  // wx-air-boot gives explicit core options precedence, so a defaulted core
-  // path here would silently ignore the legacy font path.
+  // Legacy .ttf font source options are removed fail-closed (no silent ignore).
+  for (const legacy of [
+    { fontPath: 'fonts/ui.ttf' },
+    { fontFaces: [{ family: 'X', bytes: new Uint8Array([1, 2, 3]) }] },
+    { fontBytes: new Uint8Array([1, 2, 3]) },
+  ]) {
+    await assert.rejects(
+      entry.bootGame('audit-smoke', legacy),
+      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_LEGACY_FONT_UNSUPPORTED',
+      JSON.stringify(Object.keys(legacy)),
+    );
+  }
+  // CSS text compile fallback switch is removed fail-closed.
+  for (const allow of [true, false]) {
+    await assert.rejects(
+      entry.bootGame('audit-smoke', { allowCssTextCompile: allow }),
+      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_CSS_TEXT_COMPILE_UNSUPPORTED',
+      String(allow),
+    );
+  }
+  assert.equal(calls.length, 2, 'legacy options must never call createWxAirBoot');
+
+  // Explicit legacy font wasm option keeps the old two-wasm option wiring
+  // (font path + canonical legacy layout path) and must NOT forward a defaulted
+  // core path: wx-air-boot gives explicit core options precedence, so a
+  // defaulted core path here would silently ignore the legacy font path.
   await entry.bootGame('audit-smoke', {
-    fontPath: 'fonts/ui.ttf',
     fontWasmPackagePath: WX_ENTRY_DEFAULT_FONT_WASM_PATH,
   });
   assert.equal(calls[2].fontWasmPackagePath, WX_ENTRY_DEFAULT_FONT_WASM_PATH);
@@ -268,21 +303,19 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
   // Explicit layout-only legacy option defaults the legacy font path as well
   // and still omits the core path.
   await entry.bootGame('audit-smoke', {
-    fontPath: 'fonts/ui.ttf',
     layoutWasmPackagePath: 'alt/audit_layout_kernel.wasm',
   });
   assert.equal(calls[3].layoutWasmPackagePath, 'alt/audit_layout_kernel.wasm');
   assert.equal(calls[3].fontWasmPackagePath, WX_ENTRY_DEFAULT_FONT_WASM_PATH);
   assert.equal(Object.prototype.hasOwnProperty.call(calls[3], 'coreWasmPackagePath'), false);
   // Explicit core path alone keeps the single-core default wiring.
-  await entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf', coreWasmPackagePath: 'alt/audit_core.wasm' });
+  await entry.bootGame('audit-smoke', { coreWasmPackagePath: 'alt/audit_core.wasm' });
   assert.equal(calls[4].coreWasmPackagePath, 'alt/audit_core.wasm');
   assert.equal(Object.prototype.hasOwnProperty.call(calls[4], 'fontWasmPackagePath'), false);
   assert.equal(Object.prototype.hasOwnProperty.call(calls[4], 'layoutWasmPackagePath'), false);
   // Explicit core path combined with legacy options fails closed before boot.
   await assert.rejects(
     entry.bootGame('audit-smoke', {
-      fontPath: 'fonts/ui.ttf',
       coreWasmPackagePath: 'alt/audit_core.wasm',
       fontWasmPackagePath: WX_ENTRY_DEFAULT_FONT_WASM_PATH,
     }),
@@ -304,22 +337,21 @@ test('bootGame templatePath is subpackage-root relative; missing template / no b
   });
   // Not loaded yet -> subpackage error before reading anything.
   await assert.rejects(
-    entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+    entry.bootGame('audit-smoke', {}),
     (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_SUBPACKAGE_NOT_LOADED',
   );
   await entry.loadSubpackage('audit-smoke');
-  await entry.bootGame('audit-smoke', { templatePath: 'alt.html', fontPath: 'games/audit-smoke/fonts/sub.ttf' });
+  await entry.bootGame('audit-smoke', { templatePath: 'alt.html' });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].html, '<html><body><p>alt</p></body></html>');
-  assert.deepEqual(Array.from(calls[0].fontFaces[0].bytes), [0, 1, 0, 0, 77]);
 
   // Explicit html bypasses the packaged template file.
-  await entry.bootGame('audit-smoke', { html: '<div>inline</div>', fontPath: 'fonts/ui.ttf' });
+  await entry.bootGame('audit-smoke', { html: '<div>inline</div>' });
   assert.equal(calls[1].html, '<div>inline</div>');
 
   // Missing template fails closed and never calls createWxAirBoot.
   await assert.rejects(
-    entry.bootGame('audit-smoke', { templatePath: 'nope.html', fontPath: 'fonts/ui.ttf' }),
+    entry.bootGame('audit-smoke', { templatePath: 'nope.html' }),
     (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_TEMPLATE_REQUIRED',
   );
   assert.equal(calls.length, 2);
@@ -328,7 +360,7 @@ test('bootGame templatePath is subpackage-root relative; missing template / no b
   await assert.rejects(entry.bootGame('other', {}), (e) => e.code === 'WX_ENTRY_SUBPACKAGE_NOT_FOUND');
   await assert.rejects(entry.bootGame('audit-smoke', null), TypeError);
   await assert.rejects(
-    entry.bootGame('audit-smoke', { fontPath: '../escape.ttf' }),
+    entry.bootGame('audit-smoke', { fontAssetPath: '../escape.faf1' }),
     (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_INVALID_PATH',
   );
 
@@ -336,11 +368,11 @@ test('bootGame templatePath is subpackage-root relative; missing template / no b
   const noBoot = createWxEntry({ wx, subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }] });
   await noBoot.loadSubpackage('audit-smoke');
   await assert.rejects(
-    noBoot.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+    noBoot.bootGame('audit-smoke', {}),
     (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_AIR_BOOT_UNAVAILABLE',
   );
   // Explicit per-call override still works.
-  await noBoot.bootGame('audit-smoke', { html: '<div>x</div>', fontMetricsProvider: { getAdvance() {}, getMetrics() {} }, createAirBoot: async () => makeFakeController().controller });
+  await noBoot.bootGame('audit-smoke', { html: '<div>x</div>', createAirBoot: async () => makeFakeController().controller });
 });
 
 test('bootGame token guard: stale token rejects before boot and disposes a controller that resolves after stop', async () => {
@@ -357,14 +389,14 @@ test('bootGame token guard: stale token rejects before boot and disposes a contr
   // Already-stopped token -> rejected before createAirBoot.
   const dead = { stopped: true, generation: 99 };
   await assert.rejects(
-    entry.bootGame('audit-smoke', { token: dead, fontPath: 'fonts/ui.ttf' }),
+    entry.bootGame('audit-smoke', { token: dead }),
     (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_BOOT_STOPPED',
   );
   assert.equal(resolveBoot, null);
 
   // Token stops while boot is pending -> resolved controller is disposed and rejected.
   const token = entry.start();
-  const pending = entry.bootGame('audit-smoke', { token, fontPath: 'fonts/ui.ttf' });
+  const pending = entry.bootGame('audit-smoke', { token });
   await new Promise((r) => setTimeout(r, 5));
   assert.equal(typeof resolveBoot, 'function');
   entry.stop();
@@ -380,10 +412,11 @@ test('bootGame token guard: stale token rejects before boot and disposes a contr
 // ---------------------------------------------------------------------------
 test('bootGame Phase F: missing/corrupt rules.apr1 fails closed (never silently text-compiles)', async () => {
   const air1 = buildMinimalAir1BytesForTest();
+  const faf1 = makeFaf1Bytes();
   const files = {
     'games/audit-smoke/package.bin': air1,
     'games/audit-smoke/template.html': new Uint8Array(Buffer.from(TEMPLATE_HTML, 'utf8')),
-    'fonts/ui.ttf': new Uint8Array([0, 1, 0, 0, 42]),
+    'games/audit-smoke/font.faf1': faf1,
   };
   const { wx } = createWxEnv({ subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }], files });
   const calls = [];
@@ -395,13 +428,20 @@ test('bootGame Phase F: missing/corrupt rules.apr1 fails closed (never silently 
   await entry.loadSubpackage('audit-smoke');
 
   await assert.rejects(
-    entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+    entry.bootGame('audit-smoke', {}),
     (e) => e instanceof WxEntryError
       && e.code === 'WX_ENTRY_PRECOMPILED_RULES_REQUIRED'
       && /rules\.apr1/.test(e.message)
-      && /allowCssTextCompile/.test(e.message),
+      && !/allowCssTextCompile/.test(e.message),
   );
   assert.equal(calls.length, 0, 'missing rules must never call createWxAirBoot');
+
+  // The removed CSS-text fallback switch is rejected fail-closed.
+  await assert.rejects(
+    entry.bootGame('audit-smoke', { allowCssTextCompile: true }),
+    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_CSS_TEXT_COMPILE_UNSUPPORTED',
+  );
+  assert.equal(calls.length, 0, 'removed allowCssTextCompile must never call createWxAirBoot');
 
   // Corrupt rules bytes fail closed before the boot factory is invoked.
   wx.getFileSystemManager = () => ({
@@ -414,16 +454,19 @@ test('bootGame Phase F: missing/corrupt rules.apr1 fails closed (never silently 
     },
   });
   await assert.rejects(
-    entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+    entry.bootGame('audit-smoke', {}),
     (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_PRECOMPILED_RULES_INVALID',
   );
   assert.equal(calls.length, 0, 'corrupt rules must never call createWxAirBoot');
 
-  // Explicit allowCssTextCompile keeps the legacy text path (dev escape only).
-  await entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf', allowCssTextCompile: true });
+  // Explicit caller precompiledRules + keyframes provider bypass package rules
+  // without re-enabling any CSS text path.
+  const { baked } = makeBakedRules(['#t { width: 80px; height: 20px; }']);
+  const blocks = [{ name: 'pulse', frames: [{ offset: 0, declarations: { opacity: '0' } }, { offset: 1, declarations: { opacity: '1' } }] }];
+  await entry.bootGame('audit-smoke', { precompiledRules: baked.bytes, keyframesOf: blocks });
   assert.equal(calls.length, 1);
-  assert.equal(Object.prototype.hasOwnProperty.call(calls[0], 'precompiledRules'), false);
-  assert.equal(Object.prototype.hasOwnProperty.call(calls[0], 'keyframes'), false);
+  assert.deepEqual(new Uint8Array(calls[0].precompiledRules), new Uint8Array(baked.bytes));
+  assert.deepEqual(new Uint8Array(calls[0].fontAsset), faf1, 'packaged font.faf1 is still required with explicit rules');
   assert.equal(Object.prototype.hasOwnProperty.call(calls[0], 'allowCssTextCompile'), false);
 });
 
@@ -433,7 +476,7 @@ test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rule
     'games/audit-smoke/package.bin': buildMinimalAir1BytesForTest(),
     'games/audit-smoke/template.html': new Uint8Array(Buffer.from(TEMPLATE_HTML, 'utf8')),
     'games/audit-smoke/rules.apr1': baked.bytes,
-    'fonts/ui.ttf': new Uint8Array([0, 1, 0, 0, 42]),
+    'games/audit-smoke/font.faf1': makeFaf1Bytes(),
   };
   const makeEntry = (extraFiles) => {
     const { wx } = createWxEnv({
@@ -451,7 +494,7 @@ test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rule
   const missing = makeEntry({});
   await missing.loadSubpackage('audit-smoke');
   await assert.rejects(
-    missing.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+    missing.bootGame('audit-smoke', {}),
     (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_KEYFRAMES_REQUIRED' && /keyframes\.json/.test(e.message),
   );
 
@@ -466,7 +509,7 @@ test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rule
     const entry = makeEntry({ 'games/audit-smoke/keyframes.json': copyOf(bytes) });
     await entry.loadSubpackage('audit-smoke');
     await assert.rejects(
-      entry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf' }),
+      entry.bootGame('audit-smoke', {}),
       (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_KEYFRAMES_INVALID',
       label,
     );
@@ -484,13 +527,12 @@ test('bootGame Phase F: missing/invalid keyframes sidecar fails closed when rule
     createAirBoot: async (options) => { received = options; return makeFakeController().controller; },
   });
   await probeEntry.loadSubpackage('audit-smoke');
-  await probeEntry.bootGame('audit-smoke', { fontPath: 'fonts/ui.ttf', keyframes: blocks });
+  await probeEntry.bootGame('audit-smoke', { keyframes: blocks });
   assert.deepEqual(received.keyframes, blocks, 'explicit keyframes provider bypasses the sidecar');
 
   const explicitBoth = makeEntry({});
   await explicitBoth.loadSubpackage('audit-smoke');
   await explicitBoth.bootGame('audit-smoke', {
-    fontPath: 'fonts/ui.ttf',
     precompiledRules: baked.bytes,
     keyframesOf: blocks,
   });

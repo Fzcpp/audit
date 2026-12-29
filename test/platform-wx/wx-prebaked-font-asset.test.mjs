@@ -441,7 +441,7 @@ test('Phase F F-4: missing glyph coverage, invalid font bytes, option conflicts 
   });
 });
 
-test('Phase F F-3: bootGame injects packaged font.faf1 by default (fontAsset/fontAssetFamily/strictFontAsset), supports explicit paths, fail-closed missing/corrupt errors, legacy precedence and .ttf mutual exclusion', async () => {
+test('Phase F F-3: bootGame requires packaged font.faf1 fail-closed (fontAsset/fontAssetFamily/strictFontAsset), supports explicit paths, rejects corrupt/missing and removed legacy .ttf options', async () => {
   const ttf = makeCoveringTtf();
   const faf1 = await bakeFixtureFont(ttf);
 
@@ -489,13 +489,15 @@ test('Phase F F-3: bootGame injects packaged font.faf1 by default (fontAsset/fon
     );
   }
 
-  // Missing default font.faf1 keeps legacy no-font boot logic (no injection, no throw).
+  // Missing default font.faf1 fails closed (legacy no-font boot path removed).
   {
     const { entry, captured } = makeEntryWithFiles(bootFiles());
     await entry.loadSubpackage('audit-smoke');
-    await entry.bootGame('audit-smoke', {});
-    assert.equal(Object.prototype.hasOwnProperty.call(captured[0], 'fontAsset'), false);
-    assert.equal(Object.prototype.hasOwnProperty.call(captured[0], 'fontAssetFamily'), false);
+    await assert.rejects(
+      entry.bootGame('audit-smoke', {}),
+      (e) => e.code === 'WX_ENTRY_FONT_ASSET_REQUIRED' && /font\.faf1/.test(e.message),
+    );
+    assert.equal(captured.length, 0, 'missing font.faf1 must never call createAirBoot');
   }
 
   // Corrupt/truncated FAF1 fails closed at the entry (default discovery and explicit path).
@@ -523,32 +525,28 @@ test('Phase F F-3: bootGame injects packaged font.faf1 by default (fontAsset/fon
     }
   }
 
-  // Explicit legacy .ttf source wins over default packaged font.faf1 (clear priority).
+  // Legacy .ttf font source options are removed fail-closed (never a metrics source).
   {
     const { entry, captured } = makeEntryWithFiles(bootFiles({ fontAssetBytes: faf1 }));
     await entry.loadSubpackage('audit-smoke');
-    await entry.bootGame('audit-smoke', { fontPath: 'games/audit-smoke/fonts/ui.ttf' });
-    assert.equal(captured[0].fontFaces.length, 1);
-    assert.deepEqual(Array.from(captured[0].fontFaces[0].bytes), [0, 1, 0, 0, 42]);
-    assert.equal(Object.prototype.hasOwnProperty.call(captured[0], 'fontAsset'), false);
-  }
-
-  // Explicit FontAsset options are mutually exclusive with explicit legacy .ttf source.
-  {
-    const { entry } = makeEntryWithFiles(bootFiles({ fontAssetBytes: faf1 }));
-    await entry.loadSubpackage('audit-smoke');
     for (const bootOptions of [
-      { fontAssetPath: 'font.faf1', fontPath: 'games/audit-smoke/fonts/ui.ttf' },
-      { fontAsset: faf1, fontFaces: [{ family: 'X', bytes: new Uint8Array([1, 2, 3]) }] },
-      { fontAssets: [faf1], fontBytes: new Uint8Array([1, 2, 3]) },
-      { fontAssetPath: 'font.faf1', fontAsset: faf1 },
+      { fontPath: 'games/audit-smoke/fonts/ui.ttf' },
+      { fontFaces: [{ family: 'X', bytes: new Uint8Array([1, 2, 3]) }] },
+      { fontBytes: new Uint8Array([1, 2, 3]) },
     ]) {
       await assert.rejects(
         entry.bootGame('audit-smoke', bootOptions),
-        (e) => e.code === 'WX_ENTRY_FONT_SOURCE_CONFLICT',
+        (e) => e.code === 'WX_ENTRY_LEGACY_FONT_UNSUPPORTED',
         JSON.stringify(Object.keys(bootOptions)),
       );
     }
+    assert.equal(captured.length, 0, 'legacy .ttf options must never call createAirBoot');
+    // Explicit FontAsset options remain mutually exclusive with each other.
+    await assert.rejects(
+      entry.bootGame('audit-smoke', { fontAssetPath: 'font.faf1', fontAsset: faf1 }),
+      (e) => e.code === 'WX_ENTRY_FONT_ASSET_CONFLICT',
+    );
+    assert.equal(captured.length, 0);
   }
 
   // Explicit caller fontAsset bypasses package discovery (even if packaged bytes are corrupt).

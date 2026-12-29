@@ -24,6 +24,7 @@ import { ENGINE_BUNDLE_GLOBAL_KEY, ENGINE_BUNDLE_PACKAGE_PATH } from '../../tool
 import { buildWxPackage, launcherGameJs } from '../../tools/wx-build/build-wx.mjs';
 import { WX_AIR_BOOT_ERROR_CODES, WxAirBootError } from '../../src/platform/wx/wx-air-boot.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -226,6 +227,23 @@ test('M1491 real default bundle launcher: prewarm ok, game subpackage loads, AIR
       gameId: 'audit-smoke',
       outDir: 'out/l3',
       probeFont: 'minimal',
+      fontAssetBake: false,
+      fontAssets: [{
+        bytes: encodeFontAsset({
+          unitsPerEm: 1000,
+          fontSizePx: 16,
+          faceIndex: 0,
+          fontHash: 0x5eedfa11,
+          codePoints: [0x41, 0x56],
+          ascenderUnits: 800,
+          descenderUnits: 200,
+          lineGapUnits: 0,
+          advancesUnits: [500, 1000],
+          kernPairsUnits: [[0x41, 0x56, -125]],
+        }),
+        fileName: 'font.faf1',
+        subpackage: 'audit-smoke',
+      }],
       engineBundle: true,
     });
     assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));

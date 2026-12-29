@@ -7,13 +7,11 @@
  *
  *   - VirtualDocument (air-vnode): `options.doc` is adopted as the single live
  *     tree (Phase A) or built once from `options.html` through the pure JS
- *     `buildDocumentFromHtml` parser. `<style>` texts are collected from that
- *     same document in order plus caller `options.cssTexts` and passed to the
- *     runtime assembly (the assembly intentionally does not re-scan a caller
- *     owned document for styles). Phase F: `options.precompiledRules` (APR1
- *     bytes or decoded table; normalized here, non-APR1 bytes fail closed)
- *     replaces CSS text collection/compilation entirely, and
- *     `options.keyframes` injects an explicit keyframes provider alias
+ *     `buildDocumentFromHtml` parser. Phase F final form: `options.precompiledRules`
+ *     (APR1 bytes or decoded table; normalized here, non-APR1 bytes fail closed)
+ *     is REQUIRED — CSS text collection/compilation is removed and
+ *     `options.cssTexts` is rejected fail-closed; the assembly receives no CSS
+ *     texts. `options.keyframes` injects an explicit keyframes provider alias
  *     (`keyframesOf`) for the packed `@keyframes` sidecar.
  *   - AirHostPlatform: `createWxAirHost` (13-method contract) is the platform
  *     passed to `createAir1RuntimeAssembly`; screen canvas / WebGL2 / touch /
@@ -29,10 +27,12 @@
  *     `audit_font_shaper.wasm` + `audit_layout_kernel.wasm` two-wasm loading;
  *     combining explicit core options with explicit legacy options fails closed
  *     with WX_AIR_BOOT_WASM_SOURCE_CONFLICT (no silent precedence).
- *     Without face bytes (`fontFaces` / `faces` / `fontBytes`) and without an
- *     explicit `options.fontMetricsProvider` override the boot fails closed
- *     with WX_AIR_BOOT_FONT_REQUIRED instead of falling back to guessed
- *     size-based metrics.
+ *     Metrics require a baked FontAsset (`options.fontAsset` / `options.fontAssets`,
+ *     e.g. games/<id>/font.faf1) or an explicit `options.fontMetricsProvider`
+ *     override; without one the boot fails closed with
+ *     WX_AIR_BOOT_FONT_REQUIRED. Raw .ttf face bytes (`fontFaces` / `faces` /
+ *     `fontBytes`) only open raster/loadFont faces and never act as a metrics
+ *     fallback (legacy ttf metrics path removed).
  *   - Runtime: `createAir1RuntimeAssembly({ doc, platform, shaper,
  *     metricsProvider, cssTexts, ... })` runs style resolve -> layout ->
  *     render plan -> WebGL2 draw on that single tree. Every frame is driven by
@@ -54,7 +54,6 @@ import { WX_AIR_FONT_CORE_PROFILE, createWxFontShaper } from './wx-air-font.mjs'
 import { WASM_EXPORT_PROFILES, instantiateWxWasm, loadWxCoreWasm, validateWasmExports } from './wx-wasm-loader.mjs';
 import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import { buildDocumentFromHtml } from '../../air-vnode/html-builder.mjs';
-import { collectStyleTexts } from '../../air-assembly/css-text.mjs';
 import { createAir1RuntimeAssembly } from '../../air-assembly/assembly.mjs';
 import { createAirInputBridge } from '../../air-input/bridge.mjs';
 import { createLayoutFeedback } from '../../air-web-boot/layout.mjs';
@@ -83,7 +82,9 @@ export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   CORE_WASM_FAILED: 'WX_AIR_BOOT_CORE_WASM_FAILED',
   LAYOUT_WASM_FAILED: 'WX_AIR_BOOT_LAYOUT_WASM_FAILED',
   WASM_SOURCE_CONFLICT: 'WX_AIR_BOOT_WASM_SOURCE_CONFLICT',
+  PRECOMPILED_RULES_REQUIRED: 'WX_AIR_BOOT_PRECOMPILED_RULES_REQUIRED',
   PRECOMPILED_RULES_INVALID: 'WX_AIR_BOOT_PRECOMPILED_RULES_INVALID',
+  CSS_TEXT_UNSUPPORTED: 'WX_AIR_BOOT_CSS_TEXT_UNSUPPORTED',
   KEYFRAMES_INVALID: 'WX_AIR_BOOT_KEYFRAMES_INVALID',
   ASSEMBLY_FAILED: 'WX_AIR_BOOT_ASSEMBLY_FAILED',
   READY_FAILED: 'WX_AIR_BOOT_READY_FAILED',
@@ -241,17 +242,20 @@ function optionError(message) {
   return new WxAirBootError(`createWxAirBoot: ${message}`, WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS);
 }
 
-function normalizeCssTexts(raw) {
-  if (raw === undefined || raw === null) return [];
+function rejectCssTexts(raw) {
+  if (raw === undefined || raw === null) return;
   if (!Array.isArray(raw)) throw optionError('options.cssTexts must be an array of CSS strings');
-  const out = [];
   for (let i = 0; i < raw.length; i += 1) {
     if (typeof raw[i] !== 'string') {
       throw optionError(`options.cssTexts[${i}] must be a string`);
     }
-    out.push(raw[i]);
   }
-  return out;
+  if (raw.length > 0) {
+    throw new WxAirBootError(
+      'createWxAirBoot: options.cssTexts is no longer supported (CSS text compilation fallback removed; pass options.precompiledRules baked as rules.apr1)',
+      WX_AIR_BOOT_ERROR_CODES.CSS_TEXT_UNSUPPORTED,
+    );
+  }
 }
 
 // Phase F precompiled rules normalization (mirrors air-web-boot's option
@@ -260,7 +264,12 @@ function normalizeCssTexts(raw) {
 // table object; anything else (and non-APR1 bytes) fails closed before the
 // assembly is created.
 function normalizePrecompiledRulesOption(raw) {
-  if (raw === undefined || raw === null) return null;
+  if (raw === undefined || raw === null) {
+    throw new WxAirBootError(
+      'createWxAirBoot: options.precompiledRules (APR1 bytes or decoded rule table) is required; CSS text compilation fallback is forbidden',
+      WX_AIR_BOOT_ERROR_CODES.PRECOMPILED_RULES_REQUIRED,
+    );
+  }
   if (raw instanceof ArrayBuffer) {
     if (raw.byteLength === 0) {
       throw new WxAirBootError('createWxAirBoot: options.precompiledRules bytes are empty', WX_AIR_BOOT_ERROR_CODES.PRECOMPILED_RULES_INVALID);
@@ -400,9 +409,9 @@ function buildFontShaperOptions(options, wx, normalizedFaces, familyHint, sizePx
  * @param {object} [options.screenCanvas] Main screen canvas (else wx.createCanvas() first call).
  * @param {string} [options.html] HTML string parsed into a single VirtualDocument.
  * @param {object} [options.doc] Prebuilt VirtualDocument adopted as the single live tree.
- * @param {string[]} [options.cssTexts] Extra CSS strings appended after in-document <style> texts.
  * @param {Function} [options.runGameScripts] Synchronous native callback ({ window, document, platform }).
- * @param {Array|Map|object} [options.fontFaces] Face descriptors (or family -> bytes map).
+ * @param {object|Array|Map} [options.fontAsset] Baked FontAsset (FAF1) metrics source.
+ * @param {Array|Map|object} [options.fontFaces] Optional raster face descriptors (never a metrics fallback).
  * @param {object} [options.fontMetricsProvider] Deterministic metrics provider override.
  * @param {string} [options.fontWasmPackagePath] wx package path of audit_font_shaper.wasm.
  * @param {Uint8Array} [options.fontWasmBytes] Preloaded audit_font_shaper.wasm bytes.
@@ -440,9 +449,9 @@ export async function createWxAirBoot(options = {}) {
       WX_AIR_BOOT_ERROR_CODES.DOCUMENT_REQUIRED,
     );
   }
-  const extraCssTexts = normalizeCssTexts(options.cssTexts);
+  rejectCssTexts(options.cssTexts);
   const precompiledRules = normalizePrecompiledRulesOption(options.precompiledRules);
-  if (precompiledRules !== null && !(isPlainObject(precompiledRules) && Array.isArray(precompiledRules.rules))) {
+  if (!(isPlainObject(precompiledRules) && Array.isArray(precompiledRules.rules))) {
     assertApr1ByteHeader(precompiledRules);
   }
   const keyframesAlias = normalizeKeyframesOption(options.keyframes);
@@ -450,12 +459,11 @@ export async function createWxAirBoot(options = {}) {
   const faceSource = options.fontFaces !== undefined ? options.fontFaces : options.faces;
   const faceLabel = options.fontFaces !== undefined ? 'options.fontFaces' : 'options.faces';
   const normalizedFaces = normalizeFontFaces(faceSource, faceLabel);
-  const hasFaceConfig = normalizedFaces.length > 0 || options.fontBytes !== undefined;
   const fontAssetOptionActive = (options.fontAsset !== undefined && options.fontAsset !== null)
     || (options.fontAssets !== undefined && options.fontAssets !== null);
-  if (explicitMetricsProvider === null && !hasFaceConfig && !fontAssetOptionActive) {
+  if (explicitMetricsProvider === null && !fontAssetOptionActive) {
     throw new WxAirBootError(
-      'createWxAirBoot: font faces (options.fontFaces / options.faces / options.fontBytes) or options.fontMetricsProvider are required; guessed size-based font metrics are forbidden',
+      'createWxAirBoot: a baked FontAsset (options.fontAsset / options.fontAssets, e.g. games/<id>/font.faf1) or options.fontMetricsProvider is required; raw .ttf font metrics fallback is forbidden',
       WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED,
     );
   }
@@ -497,12 +505,10 @@ export async function createWxAirBoot(options = {}) {
       }
     }
 
-    // 3. CSS: collect in-document <style> texts in order then caller cssTexts (same
-    //    ordering the assembly uses for html-built documents; options.doc skips its own scan).
-    //    With precompiled APR1 rules the texts stay uncollected: the assembly
-    //    decodes the rule table and never text-compiles CSS (Phase F fail-closed
-    //    default; text compilation only runs when no precompiled rules are given).
-    const cssTexts = precompiledRules !== null ? [] : collectStyleTexts(doc, extraCssTexts);
+    // 3. CSS: precompiled APR1 rules are required (fail-closed above); the
+    //    assembly decodes the rule table directly and never text-compiles CSS.
+    //    No <style>/cssTexts collection happens on the wx path.
+    const cssTexts = [];
 
     // 4. Wasm source (M186): single unified persistent core by default.
     //    core mode: one audit_core.wasm (.wasm.br twin fallback) instantiation via
@@ -737,7 +743,7 @@ export async function createWxAirBoot(options = {}) {
     for (const key of ASSEMBLY_OPTION_KEYS) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
-    if (precompiledRules !== null) assemblyOptions.precompiledRules = precompiledRules;
+    assemblyOptions.precompiledRules = precompiledRules;
     if (keyframesAlias !== null && options.keyframesOf === undefined && options.getKeyframes === undefined) {
       assemblyOptions.keyframesOf = keyframesAlias;
     }
