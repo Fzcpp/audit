@@ -121,6 +121,40 @@ const LENGTH_FACTORS = Object.freeze({
 const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|vw|vh|vmin|vmax|svw|svh|svmin|svmax|lvw|lvh|lvmin|lvmax|dvw|dvh|dvmin|dvmax|cm|mm|q|in|pt|pc)?$/i;
 const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
 
+const FEATURE_NAME_CACHE_LIMIT = 512;
+const featureNameCache = new Map();
+
+// Canonical feature-name lookup without string surgery. Covers every
+// spelling `camelToKebab` + the compact switch in `normalizeFeatureName`
+// accepts (camelCase, kebab-case, snake_case, UPPER_CASE, spaced): keys are
+// stored fully lowered with `-`/`_`/` ` removed, i.e. the same `compact`
+// form the slow path computes. Unknown names still fall through to the
+// safe-area edge check on the slow path.
+const FEATURE_NAME_LOOKUP = Object.freeze({
+  width: 'width',
+  viewportwidth: 'width',
+  height: 'height',
+  viewportheight: 'height',
+  dpr: 'dpr',
+  devicepixelratio: 'dpr',
+  pixelratio: 'dpr',
+  rootpx: 'rootPx',
+  rootfontpx: 'rootPx',
+  rootfontsize: 'rootPx',
+  hover: 'hover',
+  anyhover: 'any-hover',
+  pointer: 'pointer',
+  anypointer: 'any-pointer',
+  prefersreducedmotion: 'prefers-reduced-motion',
+  reducedmotion: 'prefers-reduced-motion',
+  colorgamut: 'color-gamut',
+  aspectratio: 'aspect-ratio',
+  pointercoarse: 'pointer-coarse',
+  orientation: 'orientation',
+  preferscolorscheme: 'prefers-color-scheme',
+  colorscheme: 'prefers-color-scheme',
+});
+
 const QUERY_COMPILE_CACHE_LIMIT = 512;
 const queryCompileCache = new Map();
 
@@ -178,6 +212,11 @@ function throwDeclaredTrap(err, entryLabel, typeNoun) {
   throw new TypeError(`${entryLabel}: unreadable ${typeNoun} (${msg})`);
 }
 
+// Base fail-closed semantics: every allowed key is probed through
+// `hasOwnProperty` (which routes through the `getOwnPropertyDescriptor` trap
+// on a Proxy) before reading it. Enumerating with `Reflect.ownKeys` instead
+// would skip that probe for proxies whose ownKeys listing is non-empty, so
+// descriptor/has traps must stay on the per-key probe path.
 function snapshotProps(source, keys, { throwOnTrap = false } = {}) {
   const out = Object.create(null);
   if (!source) return out;
@@ -390,50 +429,21 @@ function normalizeFeatureName(name) {
   const coerced = safeString(name);
   if (coerced === null) return null;
   const raw = coerced.trim();
+  if (featureNameCache.has(raw)) return featureNameCache.get(raw);
   const kebab = camelToKebab(raw).replace(/_/g, '-');
   const compact = kebab.replace(/-/g, '');
-  switch (compact) {
-    case 'width':
-    case 'viewportwidth':
-      return 'width';
-    case 'height':
-    case 'viewportheight':
-      return 'height';
-    case 'dpr':
-    case 'devicepixelratio':
-    case 'pixelratio':
-      return 'dpr';
-    case 'rootpx':
-    case 'rootfontpx':
-    case 'rootfontsize':
-      return 'rootPx';
-    case 'hover':
-      return 'hover';
-    case 'anyhover':
-      return 'any-hover';
-    case 'pointer':
-      return 'pointer';
-    case 'anypointer':
-      return 'any-pointer';
-    case 'prefersreducedmotion':
-    case 'reducedmotion':
-      return 'prefers-reduced-motion';
-    case 'colorgamut':
-      return 'color-gamut';
-    case 'aspectratio':
-      return 'aspect-ratio';
-    case 'pointercoarse':
-      return 'pointer-coarse';
-    case 'orientation':
-      return 'orientation';
-    case 'preferscolorscheme':
-    case 'colorscheme':
-      return 'prefers-color-scheme';
-    default: {
-      const edge = safeAreaEdgeForEnvName(raw);
-      return edge ? `safe-area-inset-${edge}` : null;
-    }
+  let canonical;
+  if (hasOwnInternal(FEATURE_NAME_LOOKUP, compact)) {
+    canonical = FEATURE_NAME_LOOKUP[compact];
+  } else {
+    const edge = safeAreaEdgeForEnvName(raw);
+    canonical = edge ? `safe-area-inset-${edge}` : null;
   }
+  if (featureNameCache.size >= FEATURE_NAME_CACHE_LIMIT) {
+    featureNameCache.delete(featureNameCache.keys().next().value);
+  }
+  featureNameCache.set(raw, canonical);
+  return canonical;
 }
 
 export function isKnownEnvFeature(name) {
@@ -457,8 +467,40 @@ function safeLowerString(raw) {
   return coerced === null ? '' : coerced.toLowerCase();
 }
 
+// True brand for genuine EnvState instances. Plain `__isEnvState`-shaped
+// objects and `Object.create(envState)` children are not registered, so they
+// keep the generic public-field resolver semantics (own-property probing,
+// coercion, defaults) instead of reading backing fields.
+const envStateInstances = new WeakSet();
+
 function readEnvFeature(env, feature) {
   const target = env && typeof env === 'object' ? env : {};
+  if (envStateInstances.has(target)) {
+    switch (feature) {
+      case 'width': return target._width;
+      case 'height': return target._height;
+      case 'dpr': return target._dpr;
+      case 'rootPx': return target._rootPx;
+      case 'hover': return target._hover;
+      case 'any-hover': return target._anyHoverOverride || target._hover;
+      case 'pointer': return target._pointer;
+      case 'pointer-coarse': return target._pointer === 'coarse';
+      case 'any-pointer': return target._anyPointerOverride || target._pointer;
+      case 'aspect-ratio': return aspectValue(target._width, target._height);
+      case 'prefers-reduced-motion': return target._prefersReducedMotion;
+      case 'color-gamut': return target._colorGamut;
+      case 'orientation': return target._orientation;
+      case 'prefers-color-scheme': return target._colorScheme;
+      default: break;
+    }
+    if (typeof feature === 'string' && feature.startsWith('safe-area-inset-')) {
+      const edge = feature.slice('safe-area-inset-'.length);
+      if (SAFE_AREA_EDGES.includes(edge)) {
+        try { return readSafeAreaInset(target, edge); } catch { return 0; }
+      }
+    }
+    return undefined;
+  }
   if (feature === 'width') {
     return pickFirst(target, ['width']) ?? pickFirst(readKey(target, 'viewport'), ['width']) ?? 0;
   }
@@ -650,6 +692,7 @@ class EnvState {
       : null);
     setBacking('_listeners', new Set());
     setBacking('_notifying', false);
+    setBacking('_snapshotCache', null);
 
     const isEnvState = this;
     Object.defineProperties(this, {
@@ -768,6 +811,7 @@ class EnvState {
     });
 
     Object.defineProperty(this, '__isEnvState', { value: true, enumerable: false });
+    envStateInstances.add(this);
   }
 
   get aspectRatio() {
@@ -800,6 +844,10 @@ class EnvState {
 
   _syncDerived() {
     this._orientation = this._orientationOverride || derivedOrientation(this._width, this._height);
+  }
+
+  _invalidateSnapshot() {
+    this._snapshotCache = null;
   }
 
   _notify(mask) {
@@ -849,14 +897,14 @@ class EnvState {
       mask |= ENV_ROOT_PX;
     } else if (field === 'hover') {
       const next = normalizeHover(value);
-      if (next === this._hover && next === this.anyHover) return;
+      if (next === this._hover) return;
       const prevAny = this.anyHover;
       this._hover = next;
       mask |= ENV_HOVER;
       if (this.anyHover === prevAny) mask &= ~ENV_HOVER;
     } else if (field === 'pointer') {
       const next = normalizePointer(value, 'pointer');
-      if (next === this._pointer && next === this.anyPointer) return;
+      if (next === this._pointer) return;
       const prevAny = this.anyPointer;
       this._pointer = next;
       mask |= ENV_POINTER;
@@ -914,6 +962,7 @@ class EnvState {
     } else {
       return;
     }
+    this._invalidateSnapshot();
     this._notify(mask);
   }
 
@@ -959,6 +1008,7 @@ class EnvState {
     }
     if (mask === 0) return 0;
     this._safeAreaInsets = next;
+    this._invalidateSnapshot();
     this._notify(mask);
     return mask;
   }
@@ -968,6 +1018,7 @@ class EnvState {
     const next = nonNegative(value, `safeAreaInsets.${edge}`);
     if (next === this.safeAreaInsets[edge]) return 0;
     this._safeAreaInsets = { ...this.safeAreaInsets, [edge]: next };
+    this._invalidateSnapshot();
     this._notify(SAFE_AREA_EDGE_BITS[edge]);
     return SAFE_AREA_EDGE_BITS[edge];
   }
@@ -978,6 +1029,14 @@ class EnvState {
   }
 
   getSafeAreaInsets() {
+    const cached = this._snapshotCache;
+    if (cached
+      && cached.safeAreaInsets.top === this._safeAreaInsets.top
+      && cached.safeAreaInsets.right === this._safeAreaInsets.right
+      && cached.safeAreaInsets.bottom === this._safeAreaInsets.bottom
+      && cached.safeAreaInsets.left === this._safeAreaInsets.left) {
+      return cached.safeAreaInsets;
+    }
     return Object.freeze({ ...this.safeAreaInsets });
   }
 
@@ -985,10 +1044,10 @@ class EnvState {
     if (!patch || typeof patch !== 'object') {
       throw new TypeError('setViewport: expected an object { width, height, dpr }');
     }
-    const prevWidth = this.width;
-    const prevHeight = this.height;
-    const prevDpr = this.dpr;
-    const prevOrientation = this.orientation;
+    const prevWidth = this._width;
+    const prevHeight = this._height;
+    const prevDpr = this._dpr;
+    const prevOrientation = this._orientation;
     const prevAspect = aspectValue(prevWidth, prevHeight);
 
     let effective;
@@ -1007,7 +1066,7 @@ class EnvState {
     const nextDprRaw = effective.dpr !== undefined ? effective.dpr : effective.devicePixelRatio;
     const nextDpr = nextDprRaw !== undefined ? nextDprRaw : prevDpr;
 
-    const prevRootPx = this.rootPx;
+    const prevRootPx = this._rootPx;
     const nextRootPxRaw = effective.rootPx !== undefined ? effective.rootPx : effective.rootFontPx;
     const nextRootPx = nextRootPxRaw !== undefined ? positive(nextRootPxRaw, 'rootPx') : prevRootPx;
     const nextOrientationOverride = effective.orientation !== undefined
@@ -1021,10 +1080,10 @@ class EnvState {
     // patch (validated before any mutation, like insets below), so
     // `setViewport({ width, pointer: 'coarse' })` cannot half-apply.
     // `pointerCoarse` is the boolean alias for `pointer: coarse|fine`.
-    const prevHover = this.hover;
-    const prevPointer = this.pointer;
-    const prevAnyHover = this.anyHover;
-    const prevAnyPointer = this.anyPointer;
+    const prevHover = this._hover;
+    const prevPointer = this._pointer;
+    const prevAnyHover = this._anyHoverOverride || this._hover;
+    const prevAnyPointer = this._anyPointerOverride || this._pointer;
     const hasHover = effective.hover !== undefined;
     const nextHover = hasHover ? normalizeHover(effective.hover) : prevHover;
     const pointerCoarseRaw = effective.pointerCoarse !== undefined
@@ -1158,7 +1217,10 @@ class EnvState {
     if (this._orientation !== prevOrientation) mask |= ENV_ORIENTATION;
     if (Math.abs(aspectValue(this._width, this._height) - prevAspect) > 1e-12) mask |= ENV_ASPECT;
     const result = mask | insetMask;
-    if (result !== 0) this._notify(result);
+    if (result !== 0) {
+      this._invalidateSnapshot();
+      this._notify(result);
+    }
     return result;
   }
 
@@ -1166,6 +1228,7 @@ class EnvState {
     const next = positive(px, 'rootPx');
     if (next === this.rootPx) return 0;
     this._rootPx = next;
+    this._invalidateSnapshot();
     this._notify(ENV_ROOT_PX);
     return ENV_ROOT_PX;
   }
@@ -1193,6 +1256,7 @@ class EnvState {
       const prevEffective = this.anyHover;
       this._anyHoverOverride = value === null ? null : normalizeHover(value);
       if (this.anyHover === prevEffective) return 0;
+      this._invalidateSnapshot();
       this._notify(ENV_HOVER);
       return ENV_HOVER;
     }
@@ -1206,6 +1270,7 @@ class EnvState {
       const prevEffective = this.anyPointer;
       this._anyPointerOverride = value === null ? null : normalizePointer(value, 'any-pointer');
       if (this.anyPointer === prevEffective) return 0;
+      this._invalidateSnapshot();
       this._notify(ENV_POINTER);
       return ENV_POINTER;
     }
@@ -1214,30 +1279,34 @@ class EnvState {
     }
     if (canonical === 'prefers-reduced-motion') {
       const next = normalizeReducedMotion(value);
-      if (next === this.prefersReducedMotion) return 0;
+      if (next === this._prefersReducedMotion) return 0;
       this._prefersReducedMotion = next;
+      this._invalidateSnapshot();
       this._notify(ENV_REDUCED_MOTION);
       return ENV_REDUCED_MOTION;
     }
     if (canonical === 'color-gamut') {
       const next = normalizeChoice(value, ['srgb', 'p3', 'rec2020'], 'color-gamut');
-      if (next === this.colorGamut) return 0;
+      if (next === this._colorGamut) return 0;
       this._colorGamut = next;
+      this._invalidateSnapshot();
       this._notify(ENV_COLOR_GAMUT);
       return ENV_COLOR_GAMUT;
     }
     if (canonical === 'prefers-color-scheme') {
       const next = normalizeChoice(value, ['light', 'dark'], 'prefers-color-scheme');
-      if (next === this.colorScheme) return 0;
+      if (next === this._colorScheme) return 0;
       this._colorScheme = next;
+      this._invalidateSnapshot();
       this._notify(ENV_COLOR_SCHEME);
       return ENV_COLOR_SCHEME;
     }
     if (canonical === 'orientation') {
-      const prev = this.orientation;
+      const prev = this._orientation;
       this._orientationOverride = normalizeOrientation(value);
       this._syncDerived();
       if (this._orientation === prev) return 0;
+      this._invalidateSnapshot();
       this._notify(ENV_ORIENTATION);
       return ENV_ORIENTATION;
     }
@@ -1323,10 +1392,36 @@ class EnvState {
     this._anyHoverOverride = anyHoverOverride;
     this._anyPointerOverride = anyPointerOverride;
     this._safeAreaInsets = insets;
+    this._invalidateSnapshot();
   }
 
   snapshot() {
-    return Object.freeze({
+    // The memoized snapshot is reused only while every backing field it was
+    // derived from still matches. All public mutators clear the cache, and
+    // this cheap freshness check also catches direct backing-field pokes
+    // (e.g. `env._width = 1234`), which the base implementation reflected
+    // immediately without any invalidation call.
+    const cached = this._snapshotCache;
+    if (cached !== null && cached !== undefined
+      && cached.width === this._width
+      && cached.height === this._height
+      && cached.dpr === this._dpr
+      && cached.rootPx === this._rootPx
+      && cached.hover === this._hover
+      && cached.pointer === this._pointer
+      && cached.prefersReducedMotion === this._prefersReducedMotion
+      && cached.colorGamut === this._colorGamut
+      && cached.colorScheme === this._colorScheme
+      && cached.orientation === this._orientation
+      && cached.anyHover === (this._anyHoverOverride || this._hover)
+      && cached.anyPointer === (this._anyPointerOverride || this._pointer)
+      && cached.safeAreaInsets.top === this._safeAreaInsets.top
+      && cached.safeAreaInsets.right === this._safeAreaInsets.right
+      && cached.safeAreaInsets.bottom === this._safeAreaInsets.bottom
+      && cached.safeAreaInsets.left === this._safeAreaInsets.left) {
+      return cached;
+    }
+    const snap = Object.freeze({
       width: this.width,
       height: this.height,
       dpr: this.dpr,
@@ -1358,6 +1453,8 @@ class EnvState {
       'safe-area-inset-bottom': this.safeAreaInsets.bottom,
       'safe-area-inset-left': this.safeAreaInsets.left,
     });
+    this._snapshotCache = snap;
+    return snap;
   }
 
   toJSON() {

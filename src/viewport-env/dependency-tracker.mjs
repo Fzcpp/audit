@@ -53,6 +53,21 @@ const FLAT_INSET_KEYS = Object.freeze([
   'safe-area-inset-top', 'safe-area-inset-right', 'safe-area-inset-bottom', 'safe-area-inset-left',
 ]);
 
+const VP_PATCH_KEYS = Object.freeze([
+  'width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation',
+  'safeArea', 'safeAreaInsets', 'safe-area', 'hover', 'pointer', 'pointerCoarse', 'pointer-coarse',
+  'anyHover', 'anyPointer', 'any-hover', 'any-pointer', 'aspectRatio', 'aspect-ratio',
+  ...FLAT_INSET_KEYS,
+]);
+
+const HANDLED_PATCH_KEYS = new Set([
+  'viewport', 'width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation',
+  'feature', 'name', 'value', 'features', 'safeArea', 'safeAreaInsets', 'safe-area',
+  'hover', 'pointer', 'pointerCoarse', 'pointer-coarse', 'anyHover', 'anyPointer', 'any-hover', 'any-pointer',
+  'aspectRatio', 'aspect-ratio',
+  ...FLAT_INSET_KEYS,
+]);
+
 function maskBits(mask) {
   const bits = [];
   for (const bit of ENV_BIT_LIST) {
@@ -811,7 +826,7 @@ export class EnvDependencyRegistry {
         if (value !== undefined) vpPatch[key] = value;
       }
     }
-    for (const key of ['width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation', 'safeArea', 'safeAreaInsets', 'safe-area', 'hover', 'pointer', 'pointerCoarse', 'pointer-coarse', 'anyHover', 'anyPointer', 'any-hover', 'any-pointer', 'aspectRatio', 'aspect-ratio', ...FLAT_INSET_KEYS]) {
+    for (const key of VP_PATCH_KEYS) {
       const value = strictGet(partial, key, 'applyEnvChange');
       if (value !== undefined) vpPatch[key] = value;
     }
@@ -860,13 +875,7 @@ export class EnvDependencyRegistry {
       }
     }
 
-    const handled = new Set([
-      'viewport', 'width', 'height', 'dpr', 'devicePixelRatio', 'rootPx', 'orientation',
-      'feature', 'name', 'value', 'features', 'safeArea', 'safeAreaInsets', 'safe-area',
-      'hover', 'pointer', 'pointerCoarse', 'pointer-coarse', 'anyHover', 'anyPointer', 'any-hover', 'any-pointer',
-      'aspectRatio', 'aspect-ratio',
-      ...FLAT_INSET_KEYS,
-    ]);
+    const handled = HANDLED_PATCH_KEYS;
     let entries;
     try {
       entries = Object.entries(partial);
