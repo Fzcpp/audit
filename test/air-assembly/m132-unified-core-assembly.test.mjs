@@ -81,6 +81,9 @@ function buildUnifiedCoreHandle(options = {}) {
   if (!stripExportsMemory) coreExports.memory = memory;
   if (includeFontStubs) {
     for (const name of FONT_SHAPER_REQUIRED_FUNCTIONS) coreExports[name] = () => 0;
+    // Canonical font-core adapter validates the complete 15-function font namespace
+    // (ABI.md §7); the bridge constant above lists the 14 functions it calls itself.
+    coreExports.fs_glyph_bbox = () => 0;
   }
   coreExports.air_core_abi_version = () => 1;
   coreExports.air_core_capabilities = () => capabilities;

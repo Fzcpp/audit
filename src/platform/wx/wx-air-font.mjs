@@ -6,10 +6,10 @@
 //
 // 设计红线：
 // - 字体管线唯一（ARCHITECTURE-NO-COMPROMISE §3.5 / Phase E）：微信侧与 Web 共用
-//   同一份 canonical JS 封装 air-font/font-shaper.mjs 与同一份
-//   audit_font_shaper.wasm（18 exports profile「audit-font-shaper」），经
-//   wx-wasm-loader.instantiateWxWasm 加载并校验导出 ABI；缺导出一律以
-//   WxWasmLoaderError fail-closed，绝不回退到第二套字体封装、绝不伪造度量。
+//   同一份 canonical fs_* 适配器 air-font/font-core-adapter.mjs、canonical JS 封装
+//   air-font/font-shaper.mjs 与同一份 audit_font_shaper.wasm（18 exports profile
+//   「audit-font-shaper」），经 wx-wasm-loader.instantiateWxWasm 加载并校验导出 ABI；
+//   缺导出一律以 WxWasmLoaderError fail-closed，绝不回退到第二套字体封装、绝不伪造度量。
 // - 默认包路径与 wx-engine-boot 的 BOOT_PREWARM_WASM_PATHS.font 一致
 //   （'audit_font_shaper.wasm'，包根相对路径，经 cleanPackageWasmPath 守卫）。
 // - 度量只来自已打开 face 的真实整形结果：provider 由 canonical
@@ -26,6 +26,7 @@ import {
   createFontMetricsProvider,
   createFontShaper,
 } from '../../air-font/font-shaper.mjs';
+import { createFontCoreAdapter } from '../../air-font/font-core-adapter.mjs';
 import {
   WASM_EXPORT_PROFILES,
   cleanPackageWasmPath,
@@ -71,6 +72,7 @@ const LOADER_PASSTHROUGH_KEYS = Object.freeze([
   'expectedExports',
 ]);
 const FONT_SHAPER_OPTION_CONFLICT_KEYS = Object.freeze([
+  'adapter',
   'exports',
   'instance',
   'shaperSource',
@@ -419,7 +421,8 @@ export async function createWxFontShaper(options = {}) {
 
   let shaper;
   try {
-    shaper = createFontShaper({ exports: wasmExports, ...fontShaperOptions });
+    const adapter = createFontCoreAdapter({ fontExports: wasmExports });
+    shaper = createFontShaper({ ...fontShaperOptions, adapter });
   } catch (e) {
     throw new WxAirFontError(
       `createWxFontShaper: failed to wrap wasm exports with the canonical font shaper: ${errorMessage(e)}`,

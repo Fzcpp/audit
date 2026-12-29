@@ -21,9 +21,12 @@
  * 同一份 wasm exports/Instance 被多个 AirFontShaper 包装共享时，wasm 内部的「当前已解析 face」状态通过
  * WeakMap 挂在共享 exports 上，任何包装切换字体/字号后，其它包装下一次查询会自动重写字节并重解析，绝不串读度量。
  * wasm 实例化不读文件系统：wasm 字节、WebAssembly 命名空间 / Module / Instance 构造器或 instantiate 函数均由调用方注入。
+ * M171：fs_* 输入暂存/校验委托给 canonical air-font/font-core-adapter.mjs（createFontCoreAdapter
+ * 产生的 adapter 可通过 createFontShaper({ adapter }) / new AirFontShaper(adapter) 直接注入）。
  */
 
 import { createGraphemeTracker } from './grapheme-break.mjs';
+import { FONT_ADAPTER_INTERNALS as adapterCore, isFontCoreAdapter } from './font-core-adapter.mjs';
 
 export const FONT_SHAPER_REQUIRED_FUNCTIONS = Object.freeze([
   'fs_input_capacity',
@@ -81,7 +84,6 @@ export const FONT_SHAPER_ERROR = Object.freeze({
 });
 
 const FACE_REC = Symbol('airFontFaceRecord');
-const MAX_CODE_POINT = 0x10ffff;
 const MAX_U32 = 0xffffffff;
 
 // 同一份 wasm exports（同一 engine 实例 / 线性内存）可能被多个 AirFontShaper 包装共享：
@@ -149,38 +151,16 @@ export class FontShaperError extends Error {
 }
 
 export function shapingReasonForCode(code) {
-  if (code === SHAPING_UNSUPPORTED_LIGATURE) return 'unsupported-ligature';
-  if (code === SHAPING_UNSUPPORTED_CONTEXTUAL) return 'unsupported-contextual';
-  if (code === SHAPING_OK) return 'ok';
-  return 'unknown';
+  return adapterCore.shapingReasonForCode(code);
 }
 
 export function validateFontShaperExports(exportsObj) {
-  const missing = [];
-  if (!exportsObj || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')) {
-    return { ok: false, missing: [...FONT_SHAPER_REQUIRED_EXPORTS] };
-  }
-  if (!exportsObj.memory || !exportsObj.memory.buffer) {
-    missing.push('memory');
-  }
-  for (const name of FONT_SHAPER_REQUIRED_FUNCTIONS) {
-    if (typeof exportsObj[name] !== 'function') missing.push(name);
-  }
-  return { ok: missing.length === 0, missing };
+  return adapterCore.validateExportsPresenceLenient(exportsObj, FONT_SHAPER_REQUIRED_FUNCTIONS);
 }
 
 function normalizeCodePoint(value) {
-  if (typeof value === 'string' && value.length > 0) {
-    const cps = Array.from(value);
-    // 只接受恰好单个 code point 的字符串（'A'、'😀'）；多字符字符串如 'AV' 必须被拒绝而不是静默取首字符
-    if (cps.length !== 1) return -1;
-    const cp = cps[0].codePointAt(0);
-    return cp !== undefined && cp <= MAX_CODE_POINT ? cp : -1;
-  }
-  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_CODE_POINT) {
-    return value;
-  }
-  return -1;
+  // 只接受恰好单个 code point 的字符串（'A'、'😀'）；多字符字符串如 'AV' 必须被拒绝而不是静默取首字符
+  return adapterCore.normalizeCodePointValue(value);
 }
 
 function isByteSource(value) {
@@ -245,6 +225,9 @@ export function createFontShaper(options = {}) {
   if (!options || typeof options !== 'object') {
     throw new FontShaperError('createFontShaper expects an options object', FONT_SHAPER_ERROR.INVALID_WASM_SOURCE);
   }
+  const providedAdapter = [options.adapter, options.exports, options.instance, options.shaperSource]
+    .find((value) => isFontCoreAdapter(value)) || null;
+  if (providedAdapter) return new AirFontShaper(providedAdapter, options);
   const WA = resolveGlobalWebAssembly(options);
   const preExports = extractExports(options.exports || options.instance || (extractExports(options.shaperSource) ? options.shaperSource : null))
     || (options.shaper && options.shaper.exports ? options.shaper.exports : null);
@@ -353,6 +336,9 @@ export async function createFontShaperAsync(options = {}) {
   if (!options || typeof options !== 'object') {
     throw new FontShaperError('createFontShaperAsync expects an options object', FONT_SHAPER_ERROR.INVALID_WASM_SOURCE);
   }
+  const providedAdapter = [options.adapter, options.exports, options.instance, options.shaperSource]
+    .find((value) => isFontCoreAdapter(value)) || null;
+  if (providedAdapter) return new AirFontShaper(providedAdapter, options);
   const preExports = extractExports(options.exports || options.instance);
   if (preExports) return new AirFontShaper(preExports, options);
 
@@ -737,24 +723,33 @@ function boundedCachePut(map, key, value, limit) {
 
 export class AirFontShaper {
   constructor(exportsObj, options = {}) {
-    const check = validateFontShaperExports(exportsObj);
+    const adapter = isFontCoreAdapter(exportsObj) ? exportsObj : null;
+    if (adapter && adapter.disposed) {
+      throw new FontShaperError('font core adapter has been disposed', FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED);
+    }
+    const rawExports = adapter ? adapter.exports : exportsObj;
+    const check = adapter ? { ok: true, missing: [] } : validateFontShaperExports(rawExports);
     if (!check.ok) {
       throw new FontShaperError(`font shaper wasm missing required exports: ${check.missing.join(', ')}`, FONT_SHAPER_ERROR.MISSING_EXPORT, { missing: check.missing });
     }
     const opts = options && typeof options === 'object' ? options : {};
     const limitRaw = opts.metricsCacheLimit === undefined ? DEFAULT_METRICS_CACHE_LIMIT : Number(opts.metricsCacheLimit);
     this.metricsCacheLimit = Number.isInteger(limitRaw) && limitRaw >= 0 ? limitRaw : DEFAULT_METRICS_CACHE_LIMIT;
-    this.exports = exportsObj;
-    this.memory = exportsObj.memory;
+    this.adapter = adapter;
+    this.exports = rawExports;
+    this.memory = adapter ? adapter.memory : rawExports.memory;
     this.face = null;
     this.lastErrorCode = 0;
     this._faces = [];
     this._defaultFace = null;
     this._disposed = false;
-    this._shared = getSharedWasmState(exportsObj);
+    this._shared = getSharedWasmState(rawExports);
     // Face-list epoch + value-keyed resolution memo: invalidated on openFace/dispose.
     this._facesEpoch = 0;
     this._resolveCache = new Map();
+    this._shaperFs = adapter ? null : adapterCore.createShaperFsAccess(() => this.exports, this.memory, (capacity, requested) => {
+      throw new FontShaperError(`wasm input buffer capacity ${capacity} < ${requested}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED);
+    });
   }
 
   _assertAlive() {
@@ -765,16 +760,17 @@ export class AirFontShaper {
 
   _writeBytesToInput(bytes) {
     const n = bytes.byteLength;
-    this.exports.fs_input_ensure_capacity(n >>> 0);
-    const ptr = this.exports.fs_input_ptr() >>> 0;
-    const capacity = this.exports.fs_input_capacity() >>> 0;
-    if (capacity < n) {
-      throw new FontShaperError(`wasm input buffer capacity ${capacity} < ${n}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED);
-    }
-    if (n > 0) {
-      new Uint8Array(this.memory.buffer, ptr, n).set(bytes);
+    if (this.adapter) {
+      this.adapter.stageInput(bytes);
+    } else {
+      this._shaperFs.stageInputBytes(bytes);
     }
     this._shared.inputByteLength = n;
+  }
+
+  _stageInputCodePoints(cps) {
+    if (this.adapter) this.adapter.stageCodePoints(cps);
+    else this._shaperFs.stageInputCodePoints(cps);
   }
 
   // Apply the canonical variation list to the just-parsed wasm face through
@@ -1338,10 +1334,7 @@ export class AirFontShaper {
     // 只需在覆写了字节时把 inputOwner 标为 'cps'（下次真正 fs_parse_face 前会重写 face 字节），
     // 绝不清 loaded/faceId/sizePx——下一次同 face+size 的单字 getAdvance/getKern 直接命中驻留 face。
     if (byteCount > 0) {
-      this.exports.fs_input_ensure_capacity(byteCount >>> 0);
-      const ptr = this.exports.fs_input_ptr() >>> 0;
-      const dv = new DataView(this.memory.buffer, ptr, byteCount);
-      for (let i = 0; i < count; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
+      this._stageInputCodePoints(cps);
       this._shared.inputOwner = 'cps';
       this._shared.inputByteLength = 0;
     }
@@ -1354,7 +1347,7 @@ export class AirFontShaper {
       throw new FontShaperError(`output Float32Array length ${result.length} < ${written}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
     }
     if (written > 0) {
-      result.set(new Float32Array(this.memory.buffer, outPtr, written), 0);
+      result.set(adapterCore.readRawFloat32(this.memory, outPtr, written), 0);
     }
     if (written > 0) {
       for (let i = 0; i < written; i += 1) {
@@ -1433,10 +1426,7 @@ export class AirFontShaper {
 
     const byteCount = cps.length * 4;
     if (byteCount > 0) {
-      this.exports.fs_input_ensure_capacity(byteCount >>> 0);
-      const ptr = this.exports.fs_input_ptr() >>> 0;
-      const dv = new DataView(this.memory.buffer, ptr, byteCount);
-      for (let i = 0; i < cps.length; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
+      this._stageInputCodePoints(cps);
       this._shared.inputOwner = 'cps';
       this._shared.inputByteLength = 0;
     }

@@ -509,6 +509,7 @@ test('module hygiene: zero node imports, no eval/Function, no second font pipeli
   assert.equal(/\b0\.5\s*\*\s*(?:sizePx|fontSizePx|defaultSizePx|spec\.sizePx)\b/.test(raw), false, 'no hardcoded size-based guessed advance');
   assert.equal(/\bsizePx\s*\*\s*0\.5\b|\bspec\.sizePx\s*\*\s*0\.5\b/.test(raw), false, 'no hardcoded size-based guessed advance (variant)');
   assert.ok(raw.includes("from '../../air-font/font-shaper.mjs'"), 'must use the canonical AirFontShaper wrapper');
+  assert.ok(raw.includes("from '../../air-font/font-core-adapter.mjs'"), 'must wire the canonical fs_* adapter');
   assert.ok(raw.includes("from './wx-wasm-loader.mjs'"), 'must load wasm through the wx-wasm-loader');
   assert.ok(raw.includes("'audit-font-shaper'"), 'must pin the canonical audit-font-shaper profile');
   assert.ok(includesInstantiateWxWasmImport(raw), 'must import instantiateWxWasm');
