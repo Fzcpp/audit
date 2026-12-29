@@ -11,6 +11,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  WX_AIR_FONT_CORE_PACKAGE_PATH,
+  WX_AIR_FONT_CORE_PROFILE,
   WX_AIR_FONT_ERROR_CODES,
   WX_AIR_FONT_PACKAGE_PATH,
   WX_AIR_FONT_PROFILE,
@@ -21,6 +23,7 @@ import {
   createWxFontShaper,
 } from '../../src/platform/wx/wx-air-font.mjs';
 import {
+  AUDIT_CORE_EXPORTS,
   AUDIT_FONT_SHAPER_EXPORTS,
   WASM_EXPORT_PROFILES,
   WxWasmLoaderError,
@@ -31,10 +34,16 @@ import { AirFontShaper } from '../../src/air-font/font-shaper.mjs';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const SRC_PATH = path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-font.mjs');
 
 function readWasmBytes() {
   const buf = fs.readFileSync(FONT_WASM_PATH);
+  return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
+}
+
+function readCoreWasmBytes() {
+  const buf = fs.readFileSync(CORE_WASM_PATH);
   return new Uint8Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
 }
 
@@ -162,29 +171,36 @@ function buildTestTtf({ unitsPerEm = 1000 } = {}) {
 const isAirFontError = (code) => (e) => e instanceof WxAirFontError && e.code === code && e.errCode === code;
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('happy path: real instantiateWxWasm + mock WXWebAssembly bridge yields genuine AirFontShaper and provider', async () => {
+test('happy path: real loadWxCoreWasm + mock WXWebAssembly bridge yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
+  // M186: default profile is the unified core (112 exports); the legacy
+  // standalone audit-font-shaper profile stays available explicitly.
+  assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
+  assert.equal(WX_AIR_FONT_CORE_PACKAGE_PATH, 'audit-wasm/audit_core.wasm');
   assert.equal(WX_AIR_FONT_PROFILE, 'audit-font-shaper');
   assert.equal(WX_AIR_FONT_PACKAGE_PATH, 'audit_font_shaper.wasm');
+  assert.equal(WASM_EXPORT_PROFILES[WX_AIR_FONT_CORE_PROFILE].expectedExportCount, 112);
   assert.equal(WASM_EXPORT_PROFILES[WX_AIR_FONT_PROFILE].expectedExportCount, 18);
 
-  const wx = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const wx = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   const result = await createWxFontShaper({ wx });
 
   assert.equal(wx.calls.length, 1, 'mock WXWebAssembly.instantiate must be called exactly once');
-  assert.equal(wx.calls[0][0], 'audit_font_shaper.wasm', 'loader must normalize to the canonical package-relative path');
+  assert.equal(wx.calls[0][0], 'audit-wasm/audit_core.wasm', 'default loader path must be the canonical unified core path');
   assert.ok(wx.calls[0][1] && typeof wx.calls[0][1] === 'object', 'imports object must be forwarded');
 
-  assert.equal(result.profile, 'audit-font-shaper');
-  assert.equal(result.path, 'audit_font_shaper.wasm');
+  assert.equal(result.profile, 'audit-core');
+  assert.equal(result.path, 'audit-wasm/audit_core.wasm');
   assert.equal(result.mode, 'wx-path');
   assert.equal(result.usedByteFallback, false);
+  assert.equal(result.usedBrFallback, false);
   assert.equal(result.hostSource, 'options.host');
   assert.equal(result.hostKind, 'injected');
-  assert.equal(result.exportCount, 18, 'committed font shaper wasm exports 18 names');
-  assert.deepEqual(Object.keys(result.wasmExports).sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
+  assert.equal(result.exportCount, 112, 'committed unified core exports 112 names');
+  assert.deepEqual(Object.keys(result.wasmExports).sort(), [...AUDIT_CORE_EXPORTS].sort());
   assert.equal(typeof result.wasmExports.fs_parse_face, 'function');
   assert.equal(typeof result.wasmExports.fs_advance_of, 'function');
+  assert.equal(typeof result.wasmExports.air_core_abi_version, 'function');
   assert.ok(result.wasmExports.memory.buffer.byteLength > 0);
 
   assert.ok(result.shaper instanceof AirFontShaper, 'shaper must be a genuine canonical AirFontShaper');
@@ -203,10 +219,21 @@ test('happy path: real instantiateWxWasm + mock WXWebAssembly bridge yields genu
   assert.deepEqual(result.openedFaces, []);
 
   result.shaper.dispose();
+
+  // Explicit legacy standalone font profile keeps the 18-export contract.
+  const legacyWx = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const legacy = await createWxFontShaper({ wx: legacyWx, profile: WX_AIR_FONT_PROFILE });
+  assert.equal(legacyWx.calls.length, 1);
+  assert.equal(legacyWx.calls[0][0], 'audit_font_shaper.wasm');
+  assert.equal(legacy.profile, 'audit-font-shaper');
+  assert.equal(legacy.path, 'audit_font_shaper.wasm');
+  assert.equal(legacy.exportCount, 18, 'legacy font shaper wasm exports 18 names');
+  assert.deepEqual(Object.keys(legacy.wasmExports).sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
+  legacy.shaper.dispose();
 });
 
 test('synthetic face: provider advances match direct shaper calls exactly (no guessed fallback)', async () => {
-  const wx = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const wx = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   const faceBytes = buildTestTtf();
   const { shaper, fontMetricsProvider: provider, openedFaces } = await createWxFontShaper({
     wx,
@@ -236,7 +263,7 @@ test('synthetic face: provider advances match direct shaper calls exactly (no gu
   assert.ok(Math.abs(metrics.descent - 4) < 1e-3);
 
   // 便捷面：provider 直接返回且挂 .shaper 引用，未注册 family 仍按 canonical 语义抛错
-  const wx2 = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const wx2 = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   const directProvider = await createWxFontMetricsProvider({
     wx: wx2,
     faces: { TestSans: buildTestTtf() },
@@ -256,7 +283,7 @@ test('synthetic face: provider advances match direct shaper calls exactly (no gu
 });
 
 test('faces map forms: Map and descriptor array also register faces', async () => {
-  const wx = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const wx = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   const { shaper, fontMetricsProvider: provider } = await createWxFontShaper({
     wx,
     faces: new Map([['MapSans', buildTestTtf()]]),
@@ -265,7 +292,7 @@ test('faces map forms: Map and descriptor array also register faces', async () =
   assert.ok(Math.abs(provider.getAdvance({ family: 'MapSans', sizePx: 16 }, 65) - 9.6) < 1e-3);
   shaper.dispose();
 
-  const wx2 = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const wx2 = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   const second = await createWxFontShaper({
     wx: wx2,
     faces: [{ family: 'ArraySans', bytes: buildTestTtf(), fontSizePx: 10 }],
@@ -274,7 +301,7 @@ test('faces map forms: Map and descriptor array also register faces', async () =
   second.shaper.dispose();
 
   // 单 face 便捷面 options.fontBytes 顶层指定 family（与 Web font-engine openFace 同形态）
-  const wx3 = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const wx3 = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   const third = await createWxFontShaper({
     wx: wx3,
     fontBytes: buildTestTtf(),
@@ -301,7 +328,7 @@ test('real system font face (when available): provider matches shaper on ASCII a
 
   const raw = fs.readFileSync(fontPath);
   const faceBytes = new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
-  const wx = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const wx = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   const { shaper, fontMetricsProvider: provider, openedFaces } = await createWxFontShaper({
     wx,
     faces: { SystemSans: faceBytes },
@@ -349,7 +376,13 @@ test('failure paths: host instantiate throws, missing fs_* export, and bad packa
   };
   await assert.rejects(
     () => createWxFontShaper({ wx: throwingWx }),
-    (e) => isLoaderError('WX_WASM_INSTANTIATE_FAILED')(e) && e.cause instanceof Error && /mock WXWebAssembly boom/.test(e.cause.message),
+    (e) => isLoaderError('WX_WASM_CORE_UNAVAILABLE')(e)
+      && Array.isArray(e.attempts) && e.attempts.length === 2
+      && e.attempts[0].path === 'audit-wasm/audit_core.wasm' && e.attempts[0].ok === false
+      && e.attempts[1].path === 'audit-wasm/audit_core.wasm.br' && e.attempts[1].ok === false
+      && e.primaryError instanceof WxWasmLoaderError && e.primaryError.code === 'WX_WASM_INSTANTIATE_FAILED'
+      && e.cause instanceof WxWasmLoaderError && e.cause.code === 'WX_WASM_INSTANTIATE_FAILED'
+      && /mock WXWebAssembly boom/.test(e.primaryError.cause.message),
   );
 
   // (b) mock 返回缺 fs_parse_face 的模块 -> profile 校验 MISSING_EXPORTS，绝不回退
@@ -373,7 +406,7 @@ test('failure paths: host instantiate throws, missing fs_* export, and bad packa
   assert.equal(fallbackRead, 0, 'ABI failure must not be masked by byte fallback');
 
   // (c) 坏包路径一律在触碰宿主之前被 cleanPackageWasmPath 拒绝
-  const countingWx = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const countingWx = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   for (const badPath of ['../escape.wasm', 'https://example.com/audit_font_shaper.wasm', '/audit_font_shaper.wasm', 'audit_font_shaper.wasm?v=1', 'C:/audit_font_shaper.wasm', 42, null]) {
     await assert.rejects(
       () => createWxFontShaper({ wx: countingWx, packagePath: badPath }),
@@ -384,15 +417,16 @@ test('failure paths: host instantiate throws, missing fs_* export, and bad packa
   assert.equal(countingWx.calls.length, 0, 'invalid package paths must never reach the host');
 
   // (d) 合法自定义包路径原样透传给 loader（./ 前缀归一由 loader 完成）
-  const customWx = makeMockWx({ 'nested/audit_font_shaper.wasm': readWasmBytes() });
-  const custom = await createWxFontShaper({ wx: customWx, packagePath: './nested/audit_font_shaper.wasm' });
-  assert.equal(customWx.calls[0][0], 'nested/audit_font_shaper.wasm');
-  assert.equal(custom.path, 'nested/audit_font_shaper.wasm');
+  const customWx = makeMockWx({ 'nested/audit_core.wasm': readCoreWasmBytes() });
+  const custom = await createWxFontShaper({ wx: customWx, packagePath: './nested/audit_core.wasm' });
+  assert.equal(customWx.calls[0][0], 'nested/audit_core.wasm');
+  assert.equal(custom.path, 'nested/audit_core.wasm');
+  assert.equal(custom.profile, 'audit-core');
   custom.shaper.dispose();
 
   // (e) options 对象不被修改（冻结面之外只读）
   const frozenOpts = Object.freeze({
-    wx: makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() }),
+    wx: makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() }),
     faces: Object.freeze({ TestSans: buildTestTtf() }),
     defaults: Object.freeze({ sizePx: 20 }),
   });
@@ -402,7 +436,7 @@ test('failure paths: host instantiate throws, missing fs_* export, and bad packa
 });
 
 test('option validation: profile lock, host shape, faces shape, defaults shape, injection point', async () => {
-  const wx = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
+  const wx = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
 
   await assert.rejects(
     () => createWxFontShaper({ wx, profile: 'audit-layout-kernel' }),
@@ -455,12 +489,12 @@ test('option validation: profile lock, host shape, faces shape, defaults shape, 
 
   // 非法 face 字节（可达 wasm 但 openFace 解析失败）-> FACE_OPEN_FAILED 且保留 cause
   await assert.rejects(
-    () => createWxFontShaper({ wx: makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() }), faces: { Junk: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]) } }),
+    () => createWxFontShaper({ wx: makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() }), faces: { Junk: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]) } }),
     (e) => isAirFontError(WX_AIR_FONT_ERROR_CODES.FACE_OPEN_FAILED)(e) && e.family === 'Junk' && e.cause instanceof Error,
   );
 
-  // instantiateWxWasmFn 注入点：fake loader 返回真实 exports 时同样走 canonical 校验与包裹
-  const realExports = new WebAssembly.Instance(new WebAssembly.Module(readWasmBytes()), {}).exports;
+  // instantiateWxWasmFn 注入点：fake loader 返回真实 core exports 时同样走 canonical 校验与包裹
+  const realExports = new WebAssembly.Instance(new WebAssembly.Module(readCoreWasmBytes()), {}).exports;
   let injectedPath = null;
   let injectedProfile = null;
   const injected = await createWxFontShaper({
@@ -472,17 +506,25 @@ test('option validation: profile lock, host shape, faces shape, defaults shape, 
     faces: { TestSans: buildTestTtf() },
     defaults: { sizePx: 20 },
   });
-  assert.equal(injectedPath, 'audit_font_shaper.wasm');
-  assert.equal(injectedProfile, 'audit-font-shaper');
+  assert.equal(injectedPath, 'audit-wasm/audit_core.wasm');
+  assert.equal(injectedProfile, 'audit-core');
   assert.ok(injected.shaper instanceof AirFontShaper);
   assert.ok(Math.abs(injected.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 20 }, 65) - 12) < 1e-3);
   injected.shaper.dispose();
 
-  // loader 透传：bytes 直供走 bytes 主模式（标准 WebAssembly 宿主）
-  const viaBytes = await createWxFontShaper({ bytes: readWasmBytes() });
+  // loader 透传：bytes 直供走 bytes 主模式（标准 WebAssembly 宿主）；legacy 与 core 各自校验各自 profile
+  const viaBytes = await createWxFontShaper({ bytes: readWasmBytes(), profile: WX_AIR_FONT_PROFILE });
   assert.equal(viaBytes.mode, 'bytes');
+  assert.equal(viaBytes.profile, 'audit-font-shaper');
+  assert.equal(viaBytes.exportCount, 18);
   assert.ok(viaBytes.shaper instanceof AirFontShaper);
   viaBytes.shaper.dispose();
+  const viaCoreBytes = await createWxFontShaper({ bytes: readCoreWasmBytes() });
+  assert.equal(viaCoreBytes.mode, 'bytes');
+  assert.equal(viaCoreBytes.profile, 'audit-core');
+  assert.equal(viaCoreBytes.exportCount, 112);
+  assert.ok(viaCoreBytes.shaper instanceof AirFontShaper);
+  viaCoreBytes.shaper.dispose();
 
   // buildWxFontMetricsDefaults 纯函数口径
   assert.deepEqual(buildWxFontMetricsDefaults(), {});
@@ -511,7 +553,9 @@ test('module hygiene: zero node imports, no eval/Function, no second font pipeli
   assert.ok(raw.includes("from '../../air-font/font-shaper.mjs'"), 'must use the canonical AirFontShaper wrapper');
   assert.ok(raw.includes("from '../../air-font/font-core-adapter.mjs'"), 'must wire the canonical fs_* adapter');
   assert.ok(raw.includes("from './wx-wasm-loader.mjs'"), 'must load wasm through the wx-wasm-loader');
-  assert.ok(raw.includes("'audit-font-shaper'"), 'must pin the canonical audit-font-shaper profile');
+  assert.ok(raw.includes("'audit-font-shaper'"), 'must pin the canonical audit-font-shaper legacy profile');
+  assert.ok(raw.includes("'audit-core'"), 'must pin the unified audit-core profile');
+  assert.ok(raw.includes('loadWxCoreWasm'), 'must load the unified core through loadWxCoreWasm');
   assert.ok(includesInstantiateWxWasmImport(raw), 'must import instantiateWxWasm');
 });
 

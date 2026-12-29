@@ -41,6 +41,17 @@ export const WX_ENTRY_EVIDENCE_LAYER = 'L1-static-host-shim';
 export const WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE = 'audit-engine';
 export const WX_ENTRY_AUDIT_WASM_SUBPACKAGE = 'audit-wasm';
 export const WX_ENTRY_ENGINE_GLOBAL_KEY = '__AUDIT_WX_AIR_ENGINE__';
+// M186 final form: the single unified persistent core (112 exports) is the
+// only default wasm the wx package stages and loads. `audit-wasm/` carries
+// the plain module plus its brotli twin; the loader prefers the plain path
+// and falls back to `.wasm.br` fail-closed when the plain file is missing.
+export const WX_ENTRY_AUDIT_CORE_WASM_PATHS = Object.freeze({
+  core: 'audit-wasm/audit_core.wasm',
+  coreBr: 'audit-wasm/audit_core.wasm.br',
+});
+export const WX_ENTRY_DEFAULT_CORE_WASM_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
+// Legacy standalone two-wasm layout/font paths (explicit legacy option only;
+// never the default staging/loading path since M186).
 export const WX_ENTRY_AUDIT_WASM_PATHS = Object.freeze({
   layout: 'audit-wasm/audit_layout_kernel.wasm',
   font: 'audit-wasm/audit_font_shaper.wasm',
@@ -666,7 +677,8 @@ export function createWxEntry(options = {}) {
     }
     const internalKeys = new Set([
       'token', 'createAirBoot', 'templatePath', 'fontPath', 'html', 'fontFaces', 'faces',
-      'fontFamily', 'fontWasmPackagePath', 'subpackage', 'subpackageName',
+      'fontFamily', 'fontWasmPackagePath', 'layoutWasmPackagePath', 'coreWasmPackagePath',
+      'subpackage', 'subpackageName',
       'precompiledRulesPath', 'rulesPath', 'keyframesPath', 'allowCssTextCompile', 'fontAssetPath',
     ]);
     const airOptions = {};
@@ -686,12 +698,21 @@ export function createWxEntry(options = {}) {
     airOptions.html = html;
     airOptions.fontFamily = fontFamily;
     if (fontFaces !== undefined) airOptions.fontFaces = fontFaces;
-    airOptions.fontWasmPackagePath = bootOptions.fontWasmPackagePath !== undefined && bootOptions.fontWasmPackagePath !== null
-      ? bootOptions.fontWasmPackagePath
-      : WX_ENTRY_DEFAULT_FONT_WASM_PATH;
-    airOptions.layoutWasmPackagePath = bootOptions.layoutWasmPackagePath !== undefined && bootOptions.layoutWasmPackagePath !== null
-      ? bootOptions.layoutWasmPackagePath
-      : WX_ENTRY_AUDIT_WASM_PATHS.layout;
+    // M186: single unified core is the default wasm boot source. An explicit
+    // legacy `fontWasmPackagePath` (optionally paired with
+    // `layoutWasmPackagePath`) keeps the old two-wasm loading path for callers
+    // that still inject standalone artifacts; otherwise the core path is used.
+    airOptions.coreWasmPackagePath = bootOptions.coreWasmPackagePath !== undefined && bootOptions.coreWasmPackagePath !== null
+      ? bootOptions.coreWasmPackagePath
+      : WX_ENTRY_DEFAULT_CORE_WASM_PATH;
+    if (bootOptions.fontWasmPackagePath !== undefined && bootOptions.fontWasmPackagePath !== null) {
+      airOptions.fontWasmPackagePath = bootOptions.fontWasmPackagePath;
+      airOptions.layoutWasmPackagePath = bootOptions.layoutWasmPackagePath !== undefined && bootOptions.layoutWasmPackagePath !== null
+        ? bootOptions.layoutWasmPackagePath
+        : WX_ENTRY_AUDIT_WASM_PATHS.layout;
+    } else if (bootOptions.layoutWasmPackagePath !== undefined && bootOptions.layoutWasmPackagePath !== null) {
+      airOptions.layoutWasmPackagePath = bootOptions.layoutWasmPackagePath;
+    }
     let controller;
     try {
       controller = await createAirBoot(airOptions);

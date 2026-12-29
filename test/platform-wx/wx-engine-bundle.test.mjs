@@ -970,9 +970,13 @@ test('M1491 --force/marker: engine subpackages respect unmarked-dir guard, prese
     assert.equal(forced.gate.pass, true);
     assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)));
     assert.ok(fs.existsSync(path.join(outAbs, 'audit-engine', 'game.js')));
-    // Engine bundle intent auto-stages the canonical audit wasm into audit-wasm (M1460 policy).
-    const layoutDist = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
-    assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_layout_kernel.wasm')), fs.readFileSync(layoutDist));
+    // Engine bundle intent auto-stages the unified audit core (+ .wasm.br twin) into audit-wasm (M186 policy).
+    const coreDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+    const coreBrDist = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
+    assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_core.wasm')), fs.readFileSync(coreDist));
+    assert.deepEqual(fs.readFileSync(path.join(outAbs, 'audit-wasm', 'audit_core.wasm.br')), fs.readFileSync(coreBrDist));
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'legacy layout kernel must not be staged by default');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm', 'audit_font_shaper.wasm')), false, 'legacy font shaper must not be staged by default');
     assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete');
     const firstEngine = fs.readFileSync(path.join(outAbs, 'audit-engine', 'game.js'), 'utf8');
     const marker = fs.readFileSync(path.join(outAbs, WX_BUILD_MARKER_FILE), 'utf8');

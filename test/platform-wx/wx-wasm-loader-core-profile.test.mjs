@@ -9,6 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { brotliDecompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -20,10 +21,17 @@ import {
   AUDIT_LAYOUT_KERNEL_EXPORTS,
   AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
+  WX_WASM_CORE_ABI_VERSION,
+  WX_WASM_CORE_CAPABILITY_MASK,
+  WX_WASM_CORE_PACKAGE_PATHS,
+  WX_WASM_CORE_PROFILE,
   WX_WASM_ERROR_CODES,
   WxWasmLoaderError,
+  coreWasmBrPath,
   instantiateWxWasm,
+  loadWxCoreWasm,
   validateWasmExports,
+  verifyCoreWasmAbi,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import * as indexExports from '../../src/platform/wx/index.mjs';
 
@@ -383,4 +391,189 @@ test('legacy layout/font profiles keep unchanged export lists and permissive ext
     () => validateWasmExports(makeMockExports(AUDIT_CORE_REQUIRED_EXPORTS), { profile: 'no-such-profile' }),
     isLoaderError('WX_WASM_INVALID_OPTIONS'),
   );
+});
+
+function makeCoreMockExports(names = AUDIT_CORE_REQUIRED_EXPORTS, { abi = 1, caps = 0x7e } = {}) {
+  const out = makeMockExports(names);
+  out.air_core_abi_version = () => abi;
+  out.air_core_capabilities = () => caps;
+  return out;
+}
+
+test('M186 coreWasmBrPath derives the canonical .wasm.br twin and rejects non-strings', () => {
+  assert.equal(coreWasmBrPath('audit-wasm/audit_core.wasm'), 'audit-wasm/audit_core.wasm.br');
+  assert.equal(coreWasmBrPath('audit-wasm/audit_core.wasm.br'), 'audit-wasm/audit_core.wasm.br');
+  for (const bad of ['', null, undefined, 42]) {
+    assert.throws(
+      () => coreWasmBrPath(bad),
+      (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.INVALID_PATH,
+    );
+  }
+});
+
+test('M186 verifyCoreWasmAbi pins version 1 and the known 0x7e capability mask fail-closed', () => {
+  assert.equal(WX_WASM_CORE_ABI_VERSION, 1);
+  assert.equal(WX_WASM_CORE_CAPABILITY_MASK, 0x7e);
+  assert.equal(WX_WASM_CORE_PROFILE, 'audit-core');
+  assert.equal(WX_WASM_CORE_PACKAGE_PATHS.core, 'audit-wasm/audit_core.wasm');
+  assert.equal(WX_WASM_CORE_PACKAGE_PATHS.coreBr, 'audit-wasm/audit_core.wasm.br');
+
+  assert.deepEqual(verifyCoreWasmAbi(makeCoreMockExports()), { abiVersion: 1, capabilities: 0x7e });
+  assert.deepEqual(verifyCoreWasmAbi(makeCoreMockExports(AUDIT_CORE_EXPORTS, { caps: 0x12 })), { abiVersion: 1, capabilities: 0x12 });
+
+  const rejected = [
+    ['wrong version', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { abi: 2 })],
+    ['zero version', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { abi: 0 })],
+    ['reserved bit 0', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x7f })],
+    ['unknown high bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x17e })],
+    ['non-integer mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 1.5 })],
+    ['string mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: '0x7e' })],
+  ];
+  for (const [label, exportsObj] of rejected) {
+    assert.throws(
+      () => verifyCoreWasmAbi(exportsObj),
+      (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.CORE_ABI_INVALID && e.phase === 'core-abi',
+      `expected CORE_ABI_INVALID for ${label}`,
+    );
+  }
+  const throwing = makeCoreMockExports();
+  throwing.air_core_abi_version = () => { throw new Error('abi boom'); };
+  assert.throws(
+    () => verifyCoreWasmAbi(throwing),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.CORE_ABI_INVALID && e.cause instanceof Error,
+  );
+  assert.throws(
+    () => verifyCoreWasmAbi({}),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.CORE_ABI_INVALID,
+  );
+});
+
+test('M186 loadWxCoreWasm loads plain, falls back to .wasm.br once, and fails closed when both are missing', async () => {
+  const calls = [];
+  const host = {
+    instantiate(p) {
+      calls.push(p);
+      if (p === 'audit-wasm/audit_core.wasm') return Promise.resolve({ instance: { exports: makeCoreMockExports(AUDIT_CORE_EXPORTS) } });
+      return Promise.reject(new Error(`unexpected ${p}`));
+    },
+  };
+  const res = await loadWxCoreWasm({ host });
+  assert.deepEqual(calls, ['audit-wasm/audit_core.wasm']);
+  assert.equal(res.profile, 'audit-core');
+  assert.equal(res.corePath, 'audit-wasm/audit_core.wasm');
+  assert.equal(res.coreBrFallback, false);
+  assert.deepEqual(res.attemptedPaths, ['audit-wasm/audit_core.wasm']);
+  assert.equal(res.coreAbiVersion, 1);
+  assert.equal(res.capabilities, 0x7e);
+  assert.equal(res.exportCount, 112);
+
+  const brCalls = [];
+  const brHost = {
+    instantiate(p) {
+      brCalls.push(p);
+      if (p === 'audit-wasm/audit_core.wasm.br') return Promise.resolve({ instance: { exports: makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS) } });
+      return Promise.reject(new Error('plain missing'));
+    },
+  };
+  const brRes = await loadWxCoreWasm({ host: brHost });
+  assert.deepEqual(brCalls, ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br']);
+  assert.equal(brRes.corePath, 'audit-wasm/audit_core.wasm.br');
+  assert.equal(brRes.coreBrFallback, true);
+  assert.equal(brRes.profile, 'audit-core');
+
+  // Explicit .wasm.br packagePath: no plain attempt.
+  const brOnlyCalls = [];
+  const brOnlyRes = await loadWxCoreWasm({
+    packagePath: 'audit-wasm/audit_core.wasm.br',
+    host: { instantiate(p) { brOnlyCalls.push(p); return Promise.resolve({ instance: { exports: makeCoreMockExports() } }); } },
+  });
+  assert.deepEqual(brOnlyCalls, ['audit-wasm/audit_core.wasm.br']);
+  assert.equal(brOnlyRes.coreBrFallback, false);
+
+  // Both missing: typed CORE_UNAVAILABLE listing both attempts.
+  const failCalls = [];
+  await assert.rejects(
+    () => loadWxCoreWasm({ host: { instantiate(p) { failCalls.push(p); return Promise.reject(new Error('missing')); } } }),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.CORE_UNAVAILABLE
+      && e.path === 'audit-wasm/audit_core.wasm' && e.brPath === 'audit-wasm/audit_core.wasm.br'
+      && Array.isArray(e.attempts) && e.attempts.length === 2 && e.attempts.every((a) => a.ok === false),
+  );
+  assert.deepEqual(failCalls, ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br']);
+
+  // ABI/export validation failures on the plain path are NEVER masked by the .br retry.
+  const noRetryCalls = [];
+  await assert.rejects(
+    () => loadWxCoreWasm({
+      host: {
+        instantiate(p) {
+          noRetryCalls.push(p);
+          return Promise.resolve({ instance: { exports: makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { abi: 2 }) } });
+        },
+      },
+    }),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.CORE_ABI_INVALID,
+  );
+  assert.deepEqual(noRetryCalls, ['audit-wasm/audit_core.wasm']);
+
+  // Missing exports on plain path: MISSING_EXPORTS with no br attempt.
+  const missingCalls = [];
+  await assert.rejects(
+    () => loadWxCoreWasm({
+      host: {
+        instantiate(p) {
+          missingCalls.push(p);
+          const exportsObj = makeCoreMockExports();
+          delete exportsObj.fs_parse_face;
+          return Promise.resolve({ instance: { exports: exportsObj } });
+        },
+      },
+    }),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS,
+  );
+  assert.deepEqual(missingCalls, ['audit-wasm/audit_core.wasm']);
+
+  // brFallback:false disables the .br retry.
+  const disabledCalls = [];
+  await assert.rejects(
+    () => loadWxCoreWasm({
+      brFallback: false,
+      host: { instantiate(p) { disabledCalls.push(p); return Promise.reject(new Error('plain missing')); } },
+    }),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.INSTANTIATE_FAILED,
+  );
+  assert.deepEqual(disabledCalls, ['audit-wasm/audit_core.wasm']);
+});
+
+test('M186 loadWxCoreWasm validates the committed audit_core.wasm and its .br twin bytes end-to-end', async () => {
+  const corePath = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+  const coreBrPath = `${corePath}.br`;
+  const plain = new Uint8Array(fs.readFileSync(corePath));
+  const br = new Uint8Array(fs.readFileSync(coreBrPath));
+  const decompressed = new Uint8Array(brotliDecompressSync(br));
+
+  const fromPlain = await loadWxCoreWasm({ bytes: plain });
+  assert.equal(fromPlain.profile, 'audit-core');
+  assert.equal(fromPlain.exportCount, 112);
+  assert.equal(fromPlain.coreAbiVersion, 1);
+  assert.equal(fromPlain.capabilities, 0x7e);
+  assert.equal(fromPlain.mode, 'bytes');
+
+  const fromBrBytes = await loadWxCoreWasm({ bytes: decompressed });
+  assert.equal(fromBrBytes.exportCount, 112);
+
+  // Mock WXWebAssembly path host serving only the committed .br twin.
+  const served = [];
+  const host = {
+    instantiate(p, imports) {
+      served.push(p);
+      if (p === 'audit-wasm/audit_core.wasm.br') return WebAssembly.instantiate(decompressed, imports || {});
+      return Promise.reject(new Error(`missing ${p}`));
+    },
+  };
+  const viaHost = await loadWxCoreWasm({ host });
+  assert.deepEqual(served, ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br']);
+  assert.equal(viaHost.coreBrFallback, true);
+  assert.equal(viaHost.corePath, 'audit-wasm/audit_core.wasm.br');
+  assert.equal(viaHost.exportCount, 112);
+  assert.ok(viaHost.exports.memory.buffer.byteLength > 0);
 });

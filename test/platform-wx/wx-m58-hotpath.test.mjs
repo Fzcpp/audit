@@ -170,10 +170,13 @@ test('M58: build collision guards use prebuilt lowercase sets; canonical-path er
   // canonical audit wasm paths still accepted; other audit-wasm/* still rejected with same message shape
   assert.equal(validateWasmUrl('audit-wasm/audit_layout_kernel.wasm'), 'audit-wasm/audit_layout_kernel.wasm');
   assert.equal(validateWasmUrl('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
+  // M186: unified core plain + brotli twin are canonical audit-wasm destinations.
+  assert.equal(validateWasmUrl('audit-wasm/audit_core.wasm'), 'audit-wasm/audit_core.wasm');
+  assert.equal(validateWasmUrl('audit-wasm/audit_core.wasm.br'), 'audit-wasm/audit_core.wasm.br');
   assert.throws(
     () => validateWasmUrl('audit-wasm/other.wasm'),
     (e) => e && e.code === 'WX_BUILD_INVALID_WASM_URL'
-      && /only the canonical audit wasm paths audit-wasm\/audit_layout_kernel\.wasm, audit-wasm\/audit_font_shaper\.wasm are allowed/.test(e.message),
+      && /only the canonical audit wasm paths audit-wasm\/audit_layout_kernel\.wasm, audit-wasm\/audit_font_shaper\.wasm, audit-wasm\/audit_core\.wasm, audit-wasm\/audit_core\.wasm\.br are allowed/.test(e.message),
   );
   assert.ok(WX_BUILD_KNOWN_GENERATED.includes('game.json'));
 });
