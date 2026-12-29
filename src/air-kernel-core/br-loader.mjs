@@ -167,8 +167,11 @@ function validateDecompressorShape(value, label) {
 // DecompressionStream）不在此处判错，留到真正需要解压时抛
 // DECOMPRESSOR_UNAVAILABLE——纯 wasm 直通路径不要求解压器存在。校验期任意
 // 非编码错误（getter 抛错等）在外层 normalizeOptions 统一收口为带 cause 的
-// INVALID_OPTIONS，保证调用方只靠 .code 即可完成错误分类。
-function normalizeOptionsInner(options) {
+// INVALID_OPTIONS，保证调用方只靠 .code 即可完成错误分类。expectWasm 的
+// 入口级缺省（resolve/instantiate 为 true、decompressBrotli 为 false）由
+// expectWasmDefault 参数表达：显式性只在本函数内判定一次，入口不再回读
+// 原 options 判断，以免晚到抛错的 getter 绕过外层收口。
+function normalizeOptionsInner(options, expectWasmDefault) {
   if (!isPlainObject(options)) {
     throw optionError(`options must be a plain object, got ${describeValue(options)}`);
   }
@@ -186,7 +189,7 @@ function normalizeOptionsInner(options) {
     }
     out.expectedSize = options.expectedSize;
   }
-  out.expectWasm = options.expectWasm === undefined ? true : options.expectWasm;
+  out.expectWasm = options.expectWasm === undefined ? expectWasmDefault : options.expectWasm;
   if (typeof out.expectWasm !== 'boolean') {
     throw optionError(`options.expectWasm must be a boolean, got ${describeValue(options.expectWasm)}`);
   }
@@ -220,22 +223,34 @@ function normalizeOptionsInner(options) {
   return out;
 }
 
-function normalizeOptions(options) {
+function normalizeOptions(options, expectWasmDefault = true) {
   try {
-    return normalizeOptionsInner(options);
+    return normalizeOptionsInner(options, expectWasmDefault);
   } catch (e) {
     if (e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS) throw e;
     throw optionError(`options validation failed: ${errorMessage(e)}`, e);
   }
 }
 
+// loader 单次覆盖合并：非 plain object 覆盖与读取期 getter 抛错一律收口为
+// 带 cause 的 INVALID_OPTIONS（与 normalizeOptions 同口径），绝不裸抛
+// TypeError/原始 getter 异常穿透到 loader 方法面。每个键值只读一次。
 function mergeOptions(base, overrides) {
-  const merged = { ...base };
-  if (overrides === undefined) return merged;
-  for (const key of Object.keys(overrides)) {
-    if (overrides[key] !== undefined) merged[key] = overrides[key];
+  if (overrides === undefined) return { ...base };
+  if (!isPlainObject(overrides)) {
+    throw optionError(`loader overrides must be a plain object, got ${describeValue(overrides)}`);
   }
-  return merged;
+  try {
+    const merged = { ...base };
+    for (const key of Object.keys(overrides)) {
+      const value = overrides[key];
+      if (value !== undefined) merged[key] = value;
+    }
+    return merged;
+  } catch (e) {
+    if (e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS) throw e;
+    throw optionError(`loader overrides could not be read: ${errorMessage(e)}`, e);
+  }
 }
 
 const MAX_UNWRAP_STEPS = 100;
@@ -324,16 +339,40 @@ async function materializeInput(input, opts) {
     return { bytes: copyBytes(out), pathHint: value };
   }
   if (isByteSource(value)) return { bytes: copyBytes(value), pathHint: null };
-  if (isPlainObject(value) && Object.prototype.hasOwnProperty.call(value, 'bytes')) {
-    const inner = await unwrapInput(value.bytes);
-    if (!isByteSource(inner)) {
-      throw inputError(`input.bytes must be an ArrayBuffer or ArrayBufferView, got ${describeValue(inner)}`);
+  // {bytes}/{path} 包装器在 hasOwnProperty 与值读取期收口：getter 抛错一律
+  // 编为带 cause 的 INVALID_INPUT（如同 then getter 口径），仅原样读取包装
+  // 属性、不假装任何字节存在。path getter 抛错同样 fail-closed。
+  if (isPlainObject(value)) {
+    let hasBytes;
+    try {
+      hasBytes = Object.prototype.hasOwnProperty.call(value, 'bytes');
+    } catch (e) {
+      throw inputError(`input.bytes access threw: ${errorMessage(e)}`, { cause: e });
     }
-    const pathHint = typeof value.path === 'string' ? value.path : null;
-    return { bytes: copyBytes(inner), pathHint };
-  }
-  if (isPlainObject(value) && typeof value.path === 'string') {
-    return materializeInput(value.path, opts);
+    if (hasBytes) {
+      let rawBytes;
+      let pathHint;
+      try {
+        rawBytes = value.bytes;
+        pathHint = typeof value.path === 'string' ? value.path : null;
+      } catch (e) {
+        throw inputError(`input wrapper access threw: ${errorMessage(e)}`, { cause: e });
+      }
+      const inner = await unwrapInput(rawBytes);
+      if (!isByteSource(inner)) {
+        throw inputError(`input.bytes must be an ArrayBuffer or ArrayBufferView, got ${describeValue(inner)}`);
+      }
+      return { bytes: copyBytes(inner), pathHint };
+    }
+    let pathValue;
+    try {
+      pathValue = value.path;
+    } catch (e) {
+      throw inputError(`input.path access threw: ${errorMessage(e)}`, { cause: e });
+    }
+    if (typeof pathValue === 'string') {
+      return materializeInput(pathValue, opts);
+    }
   }
   throw inputError(
     `input must be an ArrayBuffer, ArrayBufferView, a promise thereof, { bytes }, or a path string with an injected reader, got ${describeValue(value)}`,
@@ -673,13 +712,10 @@ export async function resolveWasmBytes(input, options = {}) {
  * 尺寸上限与回退语义与 resolveWasmBytes 一致。
  */
 export async function decompressBrotli(input, options = {}) {
-  const base = normalizeOptions(options);
-  // normalizeOptions 的 expectWasm 缺省是 true；本 API 的缺省 false 只在
-  // 调用方未显式传该键时生效（base 无法区分「显式 true」与「缺省」，
-  // 故读原 options 判断显式性——原 options 已通过 normalize 的形状校验）。
-  const opts = options.expectWasm === undefined
-    ? normalizeOptions({ ...base, expectWasm: false })
-    : base;
+  // expectWasm 缺省 false 只在调用方未显式传该键时生效：显式性由
+  // normalizeOptions 的 expectWasmDefault 在校验期内判定一次，入口不再
+  // 回读原 options（晚到抛错的 getter 会绕过收口，见 normalizeOptionsInner）。
+  const opts = normalizeOptions(options, false);
   const { bytes } = await materializeInput(input, opts);
   if (bytes.byteLength === 0) {
     throw inputError('input bytes must be non-empty', { inputBytes: 0 });
@@ -750,12 +786,9 @@ function normalizeInstantiateResult(raw) {
  * 在 `cause` 中保留宿主错误。
  */
 export async function instantiateWasmBytes(input, options = {}) {
-  const base = normalizeOptions(options);
-  // 同 decompressBrotli：缺省强制 true，显式 false 原样保留以便走下方
-  // fail-closed 门；显式 true 本就与缺省同值，无需区分。
-  const opts = options.expectWasm === undefined
-    ? normalizeOptions({ ...base, expectWasm: true })
-    : base;
+  // 缺省强制 true（入口缺省在 normalizeOptions 内判定一次），显式 false
+  // 原样保留以便走下方 fail-closed 门。
+  const opts = normalizeOptions(options);
   if (!opts.expectWasm) {
     throw optionError('instantiateWasmBytes requires expectWasm (wasm magic verification) to be enabled');
   }
@@ -797,9 +830,32 @@ export async function instantiateWasmBytes(input, options = {}) {
  */
 export function createBrLoader(defaultOptions = {}) {
   const base = normalizeOptions(defaultOptions);
-  const resolve = (input, overrides) => resolveNormalized(input, normalizeOptions(mergeOptions(base, overrides)));
-  const decompress = (input, overrides) => decompressBrotli(input, mergeOptions(base, overrides));
-  const instantiate = (input, overrides) => instantiateWasmBytes(input, mergeOptions(base, overrides));
+  // 方法面守卫（round-2 P2-1 残差）：合并读取期错误统一收口为编码
+  // INVALID_OPTIONS 并以 rejected promise 交付（三个方法均为 async），
+  // 绝不同步裸抛——调用方只靠 .code 即可分类。
+  const mergeForLoader = (overrides) => {
+    try {
+      return { merged: mergeOptions(base, overrides) };
+    } catch (e) {
+      if (e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS) return { error: e };
+      return { error: optionError(`loader overrides could not be read: ${errorMessage(e)}`, e) };
+    }
+  };
+  const resolve = async (input, overrides) => {
+    const { merged, error } = mergeForLoader(overrides);
+    if (error) throw error;
+    return resolveNormalized(input, normalizeOptions(merged));
+  };
+  const decompress = async (input, overrides) => {
+    const { merged, error } = mergeForLoader(overrides);
+    if (error) throw error;
+    return decompressBrotli(input, merged);
+  };
+  const instantiate = async (input, overrides) => {
+    const { merged, error } = mergeForLoader(overrides);
+    if (error) throw error;
+    return instantiateWasmBytes(input, merged);
+  };
   return Object.freeze({
     resolve,
     decompress,

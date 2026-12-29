@@ -592,6 +592,102 @@ test('createBrLoader binds a creation-time snapshot: later caller mutation canno
   );
 });
 
+test('loader per-call overrides reject (not sync-throw) as coded INVALID_OPTIONS (round-3 P2-1 residual)', async () => {
+  const loader = createBrLoader({ decompressor: fakeDecompressor(WASM_STUB) });
+  // synchronous-throw leak check: the call itself must return a promise
+  let p;
+  try {
+    p = loader.resolve(WASM_STUB, null);
+  } catch (e) {
+    assert.fail(`loader.resolve threw synchronously: ${e && e.message}`);
+  }
+  assert.ok(p instanceof Promise);
+  await assert.rejects(
+    p,
+    (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS,
+  );
+  for (const method of ['resolve', 'decompress', 'instantiate']) {
+    await assert.rejects(
+      loader[method](WASM_STUB, null),
+      (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS,
+      `${method} with null overrides should reject coded`,
+    );
+    await assert.rejects(
+      loader[method](WASM_STUB, 42),
+      (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS,
+    );
+  }
+  // throwing enumerable getter on overrides: coded INVALID_OPTIONS with cause
+  const evilOverrides = {};
+  Object.defineProperty(evilOverrides, 'encoding', {
+    enumerable: true,
+    get() { throw new Error('ov enc boom'); },
+  });
+  for (const method of ['resolve', 'decompress', 'instantiate']) {
+    let call;
+    try {
+      call = loader[method](WASM_STUB, evilOverrides);
+    } catch (e) {
+      assert.fail(`${method} threw synchronously: ${e && e.message}`);
+    }
+    await assert.rejects(
+      call,
+      (e) => e instanceof BrLoaderError
+        && e.code === BR_ERROR_CODES.INVALID_OPTIONS
+        && e.cause && e.cause.message === 'ov enc boom',
+      `${method} with throwing-getter overrides should reject coded with cause`,
+    );
+  }
+  // undefined overrides remain legal (no override); explicit-undefined still ignored
+  const ok = await loader.resolve(WASM_STUB, undefined);
+  assert.equal(ok.source, 'plain');
+  const ok2 = await loader.resolve(COMP_STUB, { maxOutputBytes: undefined });
+  assert.equal(ok2.source, 'injected');
+});
+
+test('expectWasm getter cannot bypass normalizeOptions coding (minor)', async () => {
+  // fresh options object per entry: a getter that throws after its first
+  // reads must surface coded INVALID_OPTIONS (with cause), never raw
+  for (const entry of [decompressBrotli, instantiateWasmBytes, resolveWasmBytes]) {
+    const opts = { decompressor: fakeDecompressor(WASM_STUB) };
+    Object.defineProperty(opts, 'expectWasm', {
+      enumerable: true,
+      get() { throw new Error('expectWasm boom'); },
+    });
+    await assert.rejects(
+      entry(WASM_STUB, opts),
+      (e) => e instanceof BrLoaderError
+        && e.code === BR_ERROR_CODES.INVALID_OPTIONS
+        && e.cause && e.cause.message === 'expectWasm boom',
+    );
+  }
+});
+
+test('{bytes}/{path} wrapper getters reject as coded INVALID_INPUT with cause (minor)', async () => {
+  const badBytes = {};
+  Object.defineProperty(badBytes, 'bytes', {
+    enumerable: true,
+    get() { throw new Error('bytes get boom'); },
+  });
+  await assert.rejects(
+    resolveWasmBytes(badBytes),
+    (e) => e instanceof BrLoaderError
+      && e.code === BR_ERROR_CODES.INVALID_INPUT
+      && e.cause && e.cause.message === 'bytes get boom',
+  );
+  const badPath = {};
+  Object.defineProperty(badPath, 'path', {
+    enumerable: true,
+    get() { throw new Error('path get boom'); },
+  });
+  await assert.rejects(
+    resolveWasmBytes(badPath, { readBytes: async () => WASM_STUB.slice() }),
+    (e) => e instanceof BrLoaderError
+      && e.code === BR_ERROR_CODES.INVALID_INPUT
+      && e.cause && e.cause.message === 'path get boom',
+  );
+});
+
 test('detached ArrayBuffer input fails closed with coded INVALID_INPUT, isWasmBytes stays pure', async () => {
   const buf = new ArrayBuffer(8);
   new Uint8Array(buf).set(WASM_STUB);
