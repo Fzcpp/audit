@@ -11,4 +11,9 @@ name = "audit-style-kernel"
 version = "0.1.0"
 dependencies = [
  "audit-arena",
+ "audit-ust1",
 ]
+
+[[package]]
+name = "audit-ust1"
+version = "0.1.0"

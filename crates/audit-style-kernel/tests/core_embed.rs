@@ -194,11 +194,15 @@ fn handle_api_runs_full_pipeline_and_preserves_fail_closed_semantics() {
     assert!(side_len > 0);
     let side = core_embed::side_bytes(h).expect("side bytes");
     assert_eq!(side.len() as u32, side_len);
-    assert!(side.starts_with(b"SST1"));
-    assert_eq!(&side[4..8], &2u32.to_le_bytes(), "SST1 version 2");
-    assert_eq!(&side[8..12], &12u32.to_le_bytes(), "12 side tables");
-    let decoded = audit_style_kernel::side_tables::decode_side_tables(&side).expect("decode SST1");
-    assert_eq!(decoded, audit_style_kernel::side_tables::SideTables::default());
+    assert!(side.starts_with(b"UST1"));
+    assert_eq!(&side[4..8], &1u32.to_le_bytes(), "UST1 version 1");
+    assert_eq!(&side[8..12], &1u32.to_le_bytes(), "UST1 schemaRev 1");
+    assert_eq!(&side[12..16], &1u32.to_le_bytes(), "UST1 styleSchemaRev 1");
+    assert_eq!(&side[16..20], &0u32.to_le_bytes(), "non-canonical flags without a pool");
+    assert_eq!(&side[28..32], &12u32.to_le_bytes(), "12 side tables");
+    let decoded = audit_style_kernel::ust1::decode_side_tables_ust1(&side).expect("decode UST1");
+    assert_eq!(decoded.strings, Vec::<String>::new());
+    assert!(audit_style_kernel::ust1::is_empty_ust1_document(&decoded));
     for kind in 0..=12 {
         assert_eq!(core_embed::side_row_count(h, kind), 0, "kind {kind}");
     }

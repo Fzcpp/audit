@@ -3,12 +3,15 @@
  *
  * Loads `crates/audit-style-kernel/dist/audit_style_kernel.wasm`, stages the
  * APR1 rules blob + AST1 tree blob through the `air_style_*` exports and
- * returns the per-node 128-word records, row error codes and the SST1 side
- * table dump. Test-only helper (reads the wasm file through node:fs).
+ * returns the per-node 128-word records, row error codes and the side-table
+ * dump decoded through the magic-dispatching reference decoder (non-canonical
+ * UST1 v1 live payload; legacy SST1 v2 decoder kept for migration tests).
+ * Test-only helper (reads the wasm file through node:fs).
  */
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { UST1_FLAG_CANONICAL_SORTED_ROWS, decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 
 export const WASM_PATH = fileURLToPath(
   new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
@@ -79,7 +82,7 @@ export async function runKernel(rulesBytes, treeBytes) {
     if (sidePtr !== 0 && sideLen > 0) {
       sideBytes = new Uint8Array(exports.memory.buffer, sidePtr, sideLen).slice();
     }
-    const sideTables = sideLen > 0 ? decodeSst1(sideBytes) : null;
+    const sideTables = sideLen > 0 ? decodeSideTables(sideBytes) : null;
     const recomputedCount = exports.air_style_recomputed_count(session);
     return { status, rulesStatus, treeStatus, nodeCount, records, errors, sideBytes, sideTables, recomputedCount };
   } finally {
@@ -161,6 +164,235 @@ class LeReader {
 
 export const SST1_VERSION = 2;
 export const SST1_STRING_POOLS = Object.freeze(['resources', 'fontFamilies', 'keyframes', 'properties']);
+
+function referenceUstLength(len) {
+  const out = { value: len.value, unit: len.unit };
+  if (len.pxTerm !== undefined) out.pxTerm = len.pxTerm;
+  return out;
+}
+
+function referenceUstAxis(axis) {
+  const out = { kind: axis.kind, keyword: axis.keyword, unit: axis.unit, value: axis.value };
+  if (axis.pxTerm !== undefined) out.pxTerm = axis.pxTerm;
+  return out;
+}
+
+/**
+ * Reference UST1 side-table decoder (test-side mirror of
+ * `decodeUst1SideTables` in the bridge, built on the JS UST1 codec).
+ */
+export function decodeUst1SideTables(bytes) {
+  const decoded = decodeUst1(bytes);
+  if ((decoded.header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS) !== 0) {
+    throw new Error('canonical UST1 stream cannot be mapped to insertion-order row ids');
+  }
+  const tables = decoded.tables;
+  const strings = decoded.strings;
+  if (tables.gridTracks.length !== 0) throw new Error(`unexpected gridTracks rows ${tables.gridTracks.length}`);
+  const ids = { resources: new Set(), fontFamilies: new Set(), keyframes: new Set(), properties: new Set() };
+  // One deduplicated UST1 pool: a StringId may be claimed by several categories.
+  const referenced = new Set();
+  const claim = (category, id) => {
+    if (id === 0) return;
+    if (id > strings.length) throw new Error(`string reference ${id} out of range (limit ${strings.length})`);
+    ids[category].add(id);
+    referenced.add(id);
+  };
+  for (const row of tables.images) claim('resources', row.resourceId);
+  for (const kind of ['filters', 'backdropFilters']) {
+    for (const row of tables[kind]) for (const step of row.steps) claim('resources', step.resourceId);
+  }
+  for (const row of tables.textExtras) claim('fontFamilies', row.fontFamilyId);
+  for (const row of tables.animations) {
+    for (const entry of row.entries) {
+      claim('keyframes', entry.keyframesRef);
+      claim('properties', entry.propertyId);
+    }
+  }
+  for (let id = 1; id <= strings.length; id += 1) {
+    if (!referenced.has(id)) throw new Error(`string id ${id} is not referenced by any category`);
+  }
+  const build = (category) => {
+    const list = Array.from(ids[category]).sort((a, b) => a - b);
+    return {
+      pool: list.map((id) => strings[id - 1]),
+      map: new Map(list.map((id, index) => [id, index + 1])),
+    };
+  };
+  const pools = {
+    resources: build('resources'),
+    fontFamilies: build('fontFamilies'),
+    keyframes: build('keyframes'),
+    properties: build('properties'),
+  };
+  const remap = (category, id) => (id === 0 ? 0 : pools[category].map.get(id));
+
+  const out = {};
+  out.gradients = tables.gradients.map((row) => ({
+    kind: row.kind,
+    angle: referenceUstLength(row.angle),
+    center: { x: referenceUstLength(row.center.x), y: referenceUstLength(row.center.y) },
+    end: { x: referenceUstLength(row.end.x), y: referenceUstLength(row.end.y) },
+    shape: row.shape,
+    sizeKind: row.sizeKind,
+    sizeX: referenceUstLength(row.sizeX),
+    sizeY: referenceUstLength(row.sizeY),
+    stops: row.stops.map((stop) => ({ offset: referenceUstLength(stop.offset), color: stop.color.slice() })),
+  }));
+  out.shadows = tables.shadows.map((row) => ({
+    target: row.target,
+    boxLayers: row.boxLayers === undefined ? 0 : row.boxLayers,
+    textLayers: row.textLayers === undefined ? 0 : row.textLayers,
+    layers: row.layers.map((layer) => ({
+      offsetX: layer.offsetX,
+      offsetY: layer.offsetY,
+      blur: layer.blur,
+      spread: layer.spread,
+      color: layer.color.slice(),
+      inset: layer.inset,
+    })),
+  }));
+  out.transforms = tables.transforms.map((row) => ({
+    matrix: row.matrix.slice(),
+    originX: referenceUstLength(row.originX),
+    originY: referenceUstLength(row.originY),
+    originZ: referenceUstLength(row.originZ),
+    translatePercentX: row.translatePercentX,
+    translatePercentY: row.translatePercentY,
+    translatePercentCrossX: row.translatePercentCrossX === undefined ? 0 : row.translatePercentCrossX,
+    translatePercentCrossY: row.translatePercentCrossY === undefined ? 0 : row.translatePercentCrossY,
+    perspective: referenceUstLength(row.perspective),
+  }));
+  out.clipShapes = tables.clipShapes.map((row) => ({
+    kind: row.kind,
+    fillRule: row.fillRule,
+    points: row.points.map((point) => ({ x: referenceUstLength(point.x), y: referenceUstLength(point.y) })),
+    insetTop: referenceUstLength(row.insetTop),
+    insetRight: referenceUstLength(row.insetRight),
+    insetBottom: referenceUstLength(row.insetBottom),
+    insetLeft: referenceUstLength(row.insetLeft),
+    roundHorizontal: row.roundHorizontal.map(referenceUstLength),
+    roundVertical: row.roundVertical.map(referenceUstLength),
+    radius: referenceUstAxis(row.radius),
+    radiusX: referenceUstAxis(row.radiusX),
+    radiusY: referenceUstAxis(row.radiusY),
+    positionX: referenceUstAxis(row.positionX),
+    positionY: referenceUstAxis(row.positionY),
+    refBoxX: row.refBoxX,
+    refBoxY: row.refBoxY,
+    refBoxW: row.refBoxW,
+    refBoxH: row.refBoxH,
+  }));
+  for (const kind of ['filters', 'backdropFilters']) {
+    out[kind] = tables[kind].map((row) => ({
+      steps: row.steps.map((step) => ({
+        kind: step.kind,
+        value: step.value,
+        resourceId: remap('resources', step.resourceId),
+        shadowRef: step.shadowRef,
+        offsetX: step.offsetX,
+        offsetY: step.offsetY,
+        blur: step.blur,
+        color: step.color.slice(),
+      })),
+    }));
+  }
+  out.backgroundLayers = tables.backgroundLayers.map((row) => ({
+    layers: row.layers.map((layer) => ({
+      kind: layer.kind,
+      color: layer.color.slice(),
+      gradientRef: layer.gradientRef,
+      imageRef: layer.imageRef,
+      sizeKind: layer.sizeKind,
+      sizeX: referenceUstLength(layer.sizeX),
+      sizeY: referenceUstLength(layer.sizeY),
+      positionX: referenceUstAxis(layer.positionX),
+      positionY: referenceUstAxis(layer.positionY),
+      repeatX: layer.repeatX,
+      repeatY: layer.repeatY,
+      clip: layer.clip,
+      origin: layer.origin,
+      attachment: layer.attachment,
+    })),
+  }));
+  out.gridTracks = [];
+  out.animations = tables.animations.map((row) => ({
+    entries: row.entries.map((entry) => ({
+      entryKind: entry.entryKind,
+      keyframesRef: remap('keyframes', entry.keyframesRef),
+      propertyId: remap('properties', entry.propertyId),
+      duration: entry.duration,
+      delay: entry.delay,
+      easingKind: entry.easingKind,
+      easingKeyword: entry.easingKeyword,
+      bezierX1: entry.bezierX1,
+      bezierY1: entry.bezierY1,
+      bezierX2: entry.bezierX2,
+      bezierY2: entry.bezierY2,
+      stepsCount: entry.stepsCount,
+      stepsPosition: entry.stepsPosition,
+      iterationKind: entry.iterationKind,
+      iterationCount: entry.iterationCount,
+      direction: entry.direction,
+      fillMode: entry.fillMode,
+      playState: entry.playState,
+      easingStops: entry.easingStops.slice(),
+    })),
+  }));
+  out.textExtras = tables.textExtras.map((row) => {
+    if (row.fontChainId !== undefined && row.fontChainId !== 0) throw new Error('textExtras fontChainId unsupported');
+    const mapped = {
+      hasTextStroke: row.hasTextStroke,
+      textStrokeWidth: row.textStrokeWidth,
+      textStrokeColor: row.textStrokeColor.slice(),
+      hasTextFillColor: row.hasTextFillColor,
+      textFillColor: row.textFillColor.slice(),
+      fontVariantNumericMask: row.fontVariantNumericMask,
+      fontFamilyId: remap('fontFamilies', row.fontFamilyId),
+      fontStyle: row.fontStyle,
+      whiteSpace: row.whiteSpace,
+      wordBreak: row.wordBreak,
+      overflowWrap: row.overflowWrap,
+    };
+    if ((row.flexBasisKind === undefined ? 0 : row.flexBasisKind) !== 0) {
+      mapped.flexBasisKind = row.flexBasisKind;
+      mapped.flexBasisValue = row.flexBasisValue;
+      mapped.flexBasisPxTerm = row.flexBasisPxTerm;
+    }
+    return mapped;
+  });
+  out.tableStyles = tables.tableStyles.map((row) => ({
+    tableLayout: row.tableLayout,
+    borderCollapse: row.borderCollapse,
+    borderSpacingX: referenceUstLength(row.borderSpacingX),
+    borderSpacingY: referenceUstLength(row.borderSpacingY),
+    borderSpacingCount: row.borderSpacingCount,
+    captionSide: row.captionSide,
+    emptyCells: row.emptyCells,
+  }));
+  out.images = tables.images.map((row) => ({
+    resourceId: remap('resources', row.resourceId),
+    intrinsicWidth: row.intrinsicWidth,
+    intrinsicHeight: row.intrinsicHeight,
+    objectFit: row.objectFit,
+    objectPositionX: referenceUstAxis(row.objectPositionX),
+    objectPositionY: referenceUstAxis(row.objectPositionY),
+  }));
+  out.resources = pools.resources.pool;
+  out.fontFamilies = pools.fontFamilies.pool;
+  out.keyframes = pools.keyframes.pool;
+  out.properties = pools.properties.pool;
+  return out;
+}
+
+export function decodeSideTables(bytes) {
+  if (bytes.length >= 4) {
+    const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+    if (magic === 'UST1') return decodeUst1SideTables(bytes);
+    if (magic === 'SST1') return decodeSst1(bytes);
+  }
+  throw new Error('bad side-table magic');
+}
 
 export function decodeSst1(bytes) {
   const r = new LeReader(bytes);

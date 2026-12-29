@@ -128,7 +128,7 @@ pub fn recomputed_count(handle: u32) -> u32 {
     abi::air_style_recomputed_count(handle)
 }
 
-/// Length in bytes of the SST1 side-table dump (zero for bad handles).
+/// Length in bytes of the UST1 side-table stream (zero for bad handles).
 pub fn side_bytes_len(handle: u32) -> u32 {
     abi::air_style_side_bytes_len(handle)
 }
@@ -149,7 +149,7 @@ pub fn errors(handle: u32) -> Option<Vec<u32>> {
     abi::with_session_ref(handle, |session| session.errors().to_vec())
 }
 
-/// Copy of the SST1 side-table dump, or `None` for a bad handle.
+/// Copy of the UST1 side-table stream, or `None` for a bad handle.
 pub fn side_bytes(handle: u32) -> Option<Vec<u8>> {
     abi::with_session_ref(handle, |session| session.side_bytes.clone())
 }

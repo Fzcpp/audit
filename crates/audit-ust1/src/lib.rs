@@ -21,6 +21,7 @@ pub mod encode;
 pub mod error;
 pub mod types;
 pub mod validate;
+#[cfg(feature = "wasm-abi")]
 #[allow(unsafe_code)]
 pub mod wasm_abi;
 

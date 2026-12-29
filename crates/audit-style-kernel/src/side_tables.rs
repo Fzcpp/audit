@@ -422,7 +422,8 @@ impl SideTables {
     }
 
     /// Roll back rows interned since `snapshot` (used when a node's emit fails
-    /// after partially interning side rows, so no orphan rows leak into SST1).
+    /// after partially interning side rows, so no orphan rows leak into the
+    /// side-table stream).
     pub fn restore(&mut self, snapshot: SideTablesSnapshot) {
         self.gradients.truncate(snapshot.gradients);
         self.shadows.truncate(snapshot.shadows);

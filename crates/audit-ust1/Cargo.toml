@@ -13,6 +13,10 @@ name = "audit_ust1"
 # rlib: linked into audit-core when the core adopts UST1.
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["wasm-abi"]
+wasm-abi = []
+
 [dependencies]
 
 [profile.release]

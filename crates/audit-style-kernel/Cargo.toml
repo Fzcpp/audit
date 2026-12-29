@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }
+audit-ust1 = { path = "../audit-ust1", default-features = false }
 
 [profile.release]
 opt-level = "s"

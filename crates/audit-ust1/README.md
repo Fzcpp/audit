@@ -13,8 +13,10 @@ linked into `audit-core`) and as a standalone `cdylib`
 (`dist/audit_ust1.wasm`) whose minimal `ust1_*` byte-stream ABI exists solely
 for the M168 cross-language parity harness, which drives the Rust codec from
 Node against the M135 JS UST1 codec (`src/air-contracts/ust1-codec.mjs`) —
-see "Cross-language parity" below. The `ust1_*` exports are test-harness-only
-and are not linked into `audit-core` or any runtime bundle.
+see "Cross-language parity" below. The `ust1_*` exports are test-harness-only,
+gated behind the default `wasm-abi` feature, and are not linked into
+`audit-core` or any runtime bundle (M182 links this crate as an rlib with
+`default-features = false`).
 
 ## Binary layout (all words are little-endian u32, 4-byte aligned)
 
@@ -223,14 +225,29 @@ canonical-order checks. `RowCountLimit` renders the `1048576` limit, and
 
 ## Cross-language parity & wasm ABI (M168)
 
+The minimal `ust1_*` wasm ABI is gated behind the default Cargo feature
+`wasm-abi` (`[features] default = ["wasm-abi"]; wasm-abi = []`;
+`#[cfg(feature = "wasm-abi")] pub mod wasm_abi`). Embedders that link this
+crate as an rlib (e.g. `crates/audit-style-kernel` since M182) use
+`default-features = false` so rustc does not re-export the 11 `ust1_*`
+`#[no_mangle]` functions from their own wasm artifacts; building this crate
+itself (default features) still produces the standalone parity harness wasm.
+
 `crates/audit-ust1/dist/audit_ust1.wasm` is the committed `cdylib` artifact
 (0 imports, 11 functions + `memory`/`__data_end`/`__heap_base`, built from
 this crate's source with `cargo build --release --offline --locked --target
 wasm32-unknown-unknown`). Provenance of the committed bytes: 215,871 B,
-sha256 `ea0192ecc8133846220506ab73dc5a22725ac0778d9f3d1cef3cbe73f4f9ed9a`,
+sha256 `d61b4308d20e700081cd23bdb86e6ecb39fceec70f55b4a7ac5ad1ece67d4abb`,
 rustc 1.96.1 (two fresh `CARGO_TARGET_DIR` builds of the same source tree
-were byte-identical). No test pins the exact size/sha; the parity test checks
-structural invariants (0 imports, exact export list, 1024 B < size < 512 KiB).
+were byte-identical). The committed bytes were regenerated in M182 after the
+wasm ABI was feature-gated (`[features] default = ["wasm-abi"]`; a crate
+linked with `default-features = false`, such as `audit-style-kernel`, gets
+the codec without the `ust1_*` `#[no_mangle]` exports); the default-feature
+build keeps the exact same size, 0 imports and export list as the M168 build
+(the previous sha256 was
+`ea0192ecc8133846220506ab73dc5a22725ac0778d9f3d1cef3cbe73f4f9ed9a`). No test
+pins the exact size/sha; the parity test checks structural invariants (0
+imports, exact export list, 1024 B < size < 512 KiB).
 
 Minimal byte-stream ABI (`src/wasm_abi.rs`, `#![deny(unsafe_code)]` with the
 `no_mangle` lint allowed only on that module; no raw-pointer reads, the
