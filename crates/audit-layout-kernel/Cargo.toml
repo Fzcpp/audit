@@ -7,6 +7,13 @@ description = "Audit own Rust layout kernel with persistent shared-memory zero-c
 
 [workspace]
 
+[features]
+default = []
+# M205: additive core ABI v2 layout text outputs (CAP_TEXT, +6 exports,
+# LayoutGlyphRow, FCH1 font chain container). Off by default so the v1
+# artifact and its 34 `air_layout_*` exports stay unchanged.
+abi-v2 = []
+
 [lib]
 name = "audit_layout_kernel"
 crate-type = ["cdylib", "rlib"]

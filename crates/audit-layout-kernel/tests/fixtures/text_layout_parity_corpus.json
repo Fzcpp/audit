@@ -1,0 +1,966 @@
+{
+  "format": "m205-text-layout-parity/1",
+  "fontFixture": "font_asset_text_pipeline.faf1",
+  "fontSizePx": 16,
+  "lineHeightPx": 17,
+  "cases": [
+    {
+      "name": "plain_av_kern",
+      "input": {
+        "text": "AV",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "textTransform": "none",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "AV",
+        "textOut": "AV",
+        "glyphCount": 2,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "AV",
+            "width": 22,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "A",
+                "codePoint": 65,
+                "advancePx": 11,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": "V",
+                "codePoint": 86,
+                "advancePx": 11,
+                "x": 11,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "letter_and_word_spacing",
+      "input": {
+        "text": "a b",
+        "whiteSpace": "normal",
+        "letterSpacing": 2,
+        "wordSpacing": 4,
+        "textTransform": "none",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "a b",
+        "textOut": "a b",
+        "glyphCount": 3,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "a b",
+            "width": 29,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "a",
+                "codePoint": 97,
+                "advancePx": 9,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 10,
+                "x": 9,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": "b",
+                "codePoint": 98,
+                "advancePx": 10,
+                "x": 19,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "normal_space_collapse",
+      "input": {
+        "text": "a   b\tc",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "textTransform": "none",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "a   b\tc",
+        "textOut": "a b c",
+        "glyphCount": 5,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "a b c",
+            "width": 29,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "a",
+                "codePoint": 97,
+                "advancePx": 7,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 4,
+                "x": 7,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": "b",
+                "codePoint": 98,
+                "advancePx": 8,
+                "x": 11,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 3,
+                "charEnd": 4,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 4,
+                "x": 19,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 4,
+                "charEnd": 5,
+                "text": "c",
+                "codePoint": 99,
+                "advancePx": 6,
+                "x": 23,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "pre_preserve_spaces",
+      "input": {
+        "text": "a  b",
+        "whiteSpace": "pre",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "textTransform": "none",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "a  b",
+        "textOut": "a  b",
+        "glyphCount": 4,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "a  b",
+            "width": 23,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "a",
+                "codePoint": 97,
+                "advancePx": 7,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 4,
+                "x": 7,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 4,
+                "x": 11,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 3,
+                "charEnd": 4,
+                "text": "b",
+                "codePoint": 98,
+                "advancePx": 8,
+                "x": 15,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "uppercase_transform",
+      "input": {
+        "text": "ab cd",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 3,
+        "textTransform": "uppercase",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "AB CD",
+        "textOut": "AB CD",
+        "glyphCount": 5,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "AB CD",
+            "width": 46,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "A",
+                "codePoint": 65,
+                "advancePx": 11,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": "B",
+                "codePoint": 66,
+                "advancePx": 10,
+                "x": 11,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 7,
+                "x": 21,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 3,
+                "charEnd": 4,
+                "text": "C",
+                "codePoint": 67,
+                "advancePx": 9,
+                "x": 28,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 4,
+                "charEnd": 5,
+                "text": "D",
+                "codePoint": 68,
+                "advancePx": 9,
+                "x": 37,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "lowercase_transform_kern",
+      "input": {
+        "text": "AB CV",
+        "whiteSpace": "normal",
+        "letterSpacing": 1,
+        "wordSpacing": 0,
+        "textTransform": "lowercase",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "ab cv",
+        "textOut": "ab cv",
+        "glyphCount": 5,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "ab cv",
+            "width": 38.5,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "a",
+                "codePoint": 97,
+                "advancePx": 8,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": "b",
+                "codePoint": 98,
+                "advancePx": 8.5,
+                "x": 8,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 5,
+                "x": 16.5,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 3,
+                "charEnd": 4,
+                "text": "c",
+                "codePoint": 99,
+                "advancePx": 7,
+                "x": 21.5,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 4,
+                "charEnd": 5,
+                "text": "v",
+                "codePoint": 118,
+                "advancePx": 10,
+                "x": 28.5,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "capitalize_transform",
+      "input": {
+        "text": "ab cd-ef",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "textTransform": "capitalize",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "Ab Cd-Ef",
+        "textOut": "Ab Cd-Ef",
+        "glyphCount": 8,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "Ab Cd-Ef",
+            "width": 59,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "A",
+                "codePoint": 65,
+                "advancePx": 11,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": "b",
+                "codePoint": 98,
+                "advancePx": 8,
+                "x": 11,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 4,
+                "x": 19,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 3,
+                "charEnd": 4,
+                "text": "C",
+                "codePoint": 67,
+                "advancePx": 9,
+                "x": 23,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 4,
+                "charEnd": 5,
+                "text": "d",
+                "codePoint": 100,
+                "advancePx": 7,
+                "x": 32,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 5,
+                "charEnd": 6,
+                "text": "-",
+                "codePoint": 45,
+                "advancePx": 5,
+                "x": 39,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 6,
+                "charEnd": 7,
+                "text": "E",
+                "codePoint": 69,
+                "advancePx": 8,
+                "x": 44,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 7,
+                "charEnd": 8,
+                "text": "f",
+                "codePoint": 102,
+                "advancePx": 7,
+                "x": 52,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "tabular_nums_digits",
+      "input": {
+        "text": "1234 0 31",
+        "whiteSpace": "normal",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "textTransform": "none",
+        "tabularNumeric": true
+      },
+      "expected": {
+        "visualText": "1234 0 31",
+        "textOut": "1234 0 31",
+        "glyphCount": 9,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "1234 0 31",
+            "width": 78,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "1",
+                "codePoint": 49,
+                "advancePx": 10,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": true
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": "2",
+                "codePoint": 50,
+                "advancePx": 10,
+                "x": 10,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": true
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": "3",
+                "codePoint": 51,
+                "advancePx": 10,
+                "x": 20,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": true
+              },
+              {
+                "charStart": 3,
+                "charEnd": 4,
+                "text": "4",
+                "codePoint": 52,
+                "advancePx": 10,
+                "x": 30,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": true
+              },
+              {
+                "charStart": 4,
+                "charEnd": 5,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 4,
+                "x": 40,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 5,
+                "charEnd": 6,
+                "text": "0",
+                "codePoint": 48,
+                "advancePx": 10,
+                "x": 44,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": true
+              },
+              {
+                "charStart": 6,
+                "charEnd": 7,
+                "text": " ",
+                "codePoint": 32,
+                "advancePx": 4,
+                "x": 54,
+                "hidden": false,
+                "justifySpace": true,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 7,
+                "charEnd": 8,
+                "text": "3",
+                "codePoint": 51,
+                "advancePx": 10,
+                "x": 58,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": true
+              },
+              {
+                "charStart": 8,
+                "charEnd": 9,
+                "text": "1",
+                "codePoint": 49,
+                "advancePx": 10,
+                "x": 68,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": true
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "combining_cluster_letter_spacing",
+      "input": {
+        "text": "ÁB",
+        "whiteSpace": "normal",
+        "letterSpacing": 2,
+        "wordSpacing": 0,
+        "textTransform": "none",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "ÁB",
+        "textOut": "ÁB",
+        "glyphCount": 3,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "ÁB",
+            "width": 25,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 2,
+                "text": "Á",
+                "codePoint": 65,
+                "advancePx": 13,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": "B",
+                "codePoint": 66,
+                "advancePx": 12,
+                "x": 13,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "zero_width_format_hidden",
+      "input": {
+        "text": "a​b",
+        "whiteSpace": "normal",
+        "letterSpacing": 1,
+        "wordSpacing": 0,
+        "textTransform": "none",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "a​b",
+        "textOut": "a​b",
+        "glyphCount": 3,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "a​b",
+            "width": 16.5,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "a",
+                "codePoint": 97,
+                "advancePx": 8,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": "​",
+                "codePoint": 8203,
+                "advancePx": 0,
+                "x": 8,
+                "hidden": true,
+                "justifySpace": false,
+                "spacingAfter": false,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": "b",
+                "codePoint": 98,
+                "advancePx": 8.5,
+                "x": 8,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "soft_hyphen_hidden",
+      "input": {
+        "text": "a­b",
+        "whiteSpace": "pre",
+        "letterSpacing": 1,
+        "wordSpacing": 0,
+        "textTransform": "none",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "a­b",
+        "textOut": "a­b",
+        "glyphCount": 3,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "a­b",
+            "width": 16.5,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "a",
+                "codePoint": 97,
+                "advancePx": 8,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              },
+              {
+                "charStart": 1,
+                "charEnd": 2,
+                "text": "­",
+                "codePoint": 173,
+                "advancePx": 0,
+                "x": 8,
+                "hidden": true,
+                "justifySpace": false,
+                "spacingAfter": false,
+                "tabular": false
+              },
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": "b",
+                "codePoint": 98,
+                "advancePx": 8.5,
+                "x": 8,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "pre_hard_break_two_lines",
+      "input": {
+        "text": "a\nb",
+        "whiteSpace": "pre",
+        "letterSpacing": 0,
+        "wordSpacing": 0,
+        "textTransform": "none",
+        "tabularNumeric": false
+      },
+      "expected": {
+        "visualText": "a\nb",
+        "textOut": "a\nb",
+        "glyphCount": 2,
+        "lines": [
+          {
+            "lineIndex": 0,
+            "text": "a",
+            "width": 7,
+            "baselineY": 12.5,
+            "x": 0,
+            "y": 0,
+            "clusters": [
+              {
+                "charStart": 0,
+                "charEnd": 1,
+                "text": "a",
+                "codePoint": 97,
+                "advancePx": 7,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          },
+          {
+            "lineIndex": 1,
+            "text": "b",
+            "width": 8,
+            "baselineY": 29.5,
+            "x": 0,
+            "y": 17,
+            "clusters": [
+              {
+                "charStart": 2,
+                "charEnd": 3,
+                "text": "b",
+                "codePoint": 98,
+                "advancePx": 8,
+                "x": 0,
+                "hidden": false,
+                "justifySpace": false,
+                "spacingAfter": true,
+                "tabular": false
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

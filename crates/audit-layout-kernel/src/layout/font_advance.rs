@@ -254,6 +254,48 @@ impl FontChain {
         })
     }
 
+    /// Resolve the face slot index that would serve `code_point` (0 = primary);
+    /// used by the M205 glyph-row emitter (`face_slot` / fallback-face flag).
+    #[cfg(feature = "abi-v2")]
+    pub fn resolve_face_index(
+        &self,
+        code_point: u32,
+        font_size_px: f32,
+    ) -> Result<usize, FontAdvanceError> {
+        Self::validate_font_size(font_size_px)?;
+        self.select_face(code_point)
+            .map(|(index, _)| index)
+            .ok_or(FontAdvanceError::MissingGlyph { code_point })
+    }
+
+    /// Same-face kern adjustment (px) for an adjacent pair; `0.0` when kerning is
+    /// off, the pair is missing, or the two code points resolve to different faces.
+    #[cfg(feature = "abi-v2")]
+    pub fn pair_kern_px(
+        &self,
+        left: u32,
+        right: u32,
+        font_size_px: f32,
+        apply_kerning: bool,
+    ) -> Result<f32, FontAdvanceError> {
+        Self::validate_font_size(font_size_px)?;
+        let (left_face, _) = self
+            .select_face(left)
+            .ok_or(FontAdvanceError::MissingGlyph { code_point: left })?;
+        let (right_face, entry) = self
+            .select_face(right)
+            .ok_or(FontAdvanceError::MissingGlyph { code_point: right })?;
+        if !apply_kerning || left_face != right_face {
+            return Ok(0.0);
+        }
+        let scale = font_size_px / entry.asset.metrics.font_size_px;
+        if !scale.is_finite() {
+            return Err(FontAdvanceError::FontSizeScaleOverflow);
+        }
+        let kern = Self::entry_kern_px(entry, left, right, font_size_px, scale)?;
+        Ok(if kern == 0.0 { 0.0 } else { kern })
+    }
+
     /// 逐码点计量一个 run：返回每个码点的步进（px），含来自前一个码点的 kern 增量
     /// （仅当 `apply_kerning` 且相邻两码点解析到同一 face；首码点 kern 恒 0）。
     /// 任一码点在所有面都缺字即 [`FontAdvanceError::MissingGlyph`]（绝不猜宽）。

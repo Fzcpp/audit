@@ -137,6 +137,8 @@
 use std::fmt;
 
 use super::font_advance::{FontAdvanceError, FontChain};
+#[cfg(feature = "abi-v2")]
+use super::grapheme::cluster_boundaries;
 use crate::style::font_asset::units_to_px;
 use crate::v2_layout_driver::V2TextInput;
 
@@ -204,6 +206,15 @@ pub struct TextRunFontSpec {
     pub tab_size: u32,
     /// 是否应用同面 kern（ABI v2 文本运行描述符 `apply_kerning`；默认 `true`）。
     pub apply_kerning: bool,
+    /// M205 RUST_PIPELINE: apply letter-spacing once per UAX #29 extended grapheme
+    /// cluster tail (CSS Text 3 §7.2) instead of once per scalar, skip hidden
+    /// zero-width format glyphs and use kern across hidden format chars.
+    #[cfg(feature = "abi-v2")]
+    pub cluster_letter_spacing: bool,
+    /// M205 RUST_PIPELINE: `font-variant-numeric: tabular-nums` digit advance
+    /// equalization (ASCII 0..9 share the per-face maximum advance).
+    #[cfg(feature = "abi-v2")]
+    pub tabular_numeric: bool,
 }
 
 impl TextRunFontSpec {
@@ -219,6 +230,10 @@ impl TextRunFontSpec {
             text_transform: TextTransformMode::None,
             tab_size: DEFAULT_TAB_SIZE,
             apply_kerning: true,
+            #[cfg(feature = "abi-v2")]
+            cluster_letter_spacing: false,
+            #[cfg(feature = "abi-v2")]
+            tabular_numeric: false,
         }
     }
 
@@ -254,6 +269,20 @@ impl TextRunFontSpec {
 
     pub fn with_apply_kerning(mut self, apply_kerning: bool) -> Self {
         self.apply_kerning = apply_kerning;
+        self
+    }
+
+    /// M205 RUST_PIPELINE: cluster-tail letter-spacing + hidden-format handling.
+    #[cfg(feature = "abi-v2")]
+    pub fn with_cluster_letter_spacing(mut self, enabled: bool) -> Self {
+        self.cluster_letter_spacing = enabled;
+        self
+    }
+
+    /// M205 RUST_PIPELINE: tabular-nums digit advance equalization.
+    #[cfg(feature = "abi-v2")]
+    pub fn with_tabular_numeric(mut self, enabled: bool) -> Self {
+        self.tabular_numeric = enabled;
         self
     }
 }
@@ -688,30 +717,61 @@ fn finish_advance(step: f32, char_index: usize) -> Result<f32, FontRunBridgeErro
     Ok(clean_zero(step))
 }
 
-/// 把 `FontChain` + 原始文本 + run 样式整形成 [`V2TextInput`]。
-///
-/// 返回保证：
-/// - `text.chars().count() == advances.len()`（硬不变量，返回前断言）；
-/// - 每个 `advances[i]` 有限且 `>= 0`，f32 左到右累加有限；
-/// - `ascent`/`descent`/`normal_line_height` 有限且 `ascent`/`descent >= 0`、
-///   `normal_line_height > 0`（满足 `V2LayoutDriver` 的文本输入校验）；
-/// - `x_height` 来自主 face（`None` 当 FAF1 未置 `HAS_XHEIGHT`）；
-/// - 任何缺字返回 [`FontRunBridgeError::MissingGlyph`]（携带码点与归一化 `char` 下标），
-///   绝不替代 `.notdef` 或猜测宽度。
-///
-/// 错误顺序：字号（非有限/负/零）→ 间距有限性 → 行高有限性/正性 → `text-transform`
-/// 支持 → 主 face 存在与度量缩放 → 空白归一化后的逐字符字形解析。
-pub fn build_text_input(
+/// CSS Text 3 §4.1.1 zero-width format glyphs that render as hidden (no glyph
+/// painted, zero advance): the letter-spacing-ignored Cf set plus ZWNJ.
+#[cfg(feature = "abi-v2")]
+pub(crate) fn is_zero_width_format_glyph(cp: u32) -> bool {
+    is_letter_spacing_ignored_format(cp) || cp == 0x200c
+}
+
+/// Per-scalar "cluster tail" mask mirroring `text-layout.mjs` `spacingAfter`:
+/// the last non-ignored visible scalar of every UAX #29 extended grapheme
+/// cluster receives letter-spacing exactly once (CSS Text 3 §7.2). Hard breaks
+/// terminate the current run of visible scalars without consuming spacing.
+#[cfg(feature = "abi-v2")]
+pub(crate) fn spacing_tail_mask(chars: &[char], preserve_spaces: bool) -> Vec<bool> {
+    let n = chars.len();
+    let mut out = vec![false; n];
+    let mut vis_indices: Vec<usize> = Vec::new();
+    let mut vis_chars: Vec<char> = Vec::new();
+    let flush = |vis_indices: &mut Vec<usize>, vis_chars: &mut Vec<char>, out: &mut Vec<bool>| {
+        if vis_chars.is_empty() {
+            return;
+        }
+        let boundaries = cluster_boundaries(vis_chars);
+        for pair in boundaries.windows(2) {
+            let last = pair[1] - 1;
+            out[vis_indices[last]] = true;
+        }
+        vis_indices.clear();
+        vis_chars.clear();
+    };
+    for (index, &ch) in chars.iter().enumerate() {
+        let cp = ch as u32;
+        if is_hard_break_code_point(cp, preserve_spaces) {
+            flush(&mut vis_indices, &mut vis_chars, &mut out);
+            continue;
+        }
+        if is_zero_width_format_glyph(cp) {
+            continue;
+        }
+        vis_indices.push(index);
+        vis_chars.push(ch);
+    }
+    flush(&mut vis_indices, &mut vis_chars, &mut out);
+    out
+}
+
+/// Legacy (default ABI v2) advance loop: per-scalar letter-spacing, no hidden
+/// format special-casing, no tabular digit equalization. Output stays
+/// byte-identical to the pre-M205 bridge.
+fn compute_legacy_advances(
     chain: &FontChain,
-    raw_text: &str,
+    chars: &[char],
     spec: &TextRunFontSpec,
-) -> Result<V2TextInput, FontRunBridgeError> {
-    validate_spec(spec)?;
-    let metrics = resolve_metrics(chain, spec)?;
-    let text = normalize_white_space(raw_text, spec.white_space);
-    let chars: Vec<char> = text.chars().collect();
+    preserve_spaces: bool,
+) -> Result<Vec<f32>, FontRunBridgeError> {
     let char_count = chars.len();
-    let preserve_spaces = spec.white_space.preserves_spaces();
     let mut advances: Vec<f32> = vec![0.0; char_count];
     let mut space_advance: Option<f32> = None;
 
@@ -807,6 +867,198 @@ pub fn build_text_input(
         }
         index = segment_end;
     }
+    Ok(advances)
+}
+
+/// M205 RUST_PIPELINE advance loop: hidden zero-width format glyphs get zero
+/// advance and are skipped for kern/letter-spacing (kern chain continues across
+/// them), letter-spacing lands once on each extended grapheme cluster tail, and
+/// `tabular_numeric` equalizes ASCII digit base advances to the per-face maximum.
+#[cfg(feature = "abi-v2")]
+fn compute_pipeline_advances(
+    chain: &FontChain,
+    chars: &[char],
+    spec: &TextRunFontSpec,
+    preserve_spaces: bool,
+) -> Result<Vec<f32>, FontRunBridgeError> {
+    let n = chars.len();
+    let size = spec.font_size_px;
+    let mut hidden = vec![false; n];
+    for (i, &ch) in chars.iter().enumerate() {
+        hidden[i] = is_zero_width_format_glyph(ch as u32);
+    }
+    let cluster_tails = if spec.cluster_letter_spacing {
+        spacing_tail_mask(chars, preserve_spaces)
+    } else {
+        vec![false; n]
+    };
+
+    // Per-face tabular advance map (max over ASCII digits 0..9 resolving to that face).
+    let mut tabular_by_face: Vec<(usize, f32)> = Vec::new();
+    if spec.tabular_numeric {
+        let mut digit_faces: Vec<usize> = Vec::new();
+        for (i, &ch) in chars.iter().enumerate() {
+            let cp = ch as u32;
+            if hidden[i] || is_hard_break_code_point(cp, preserve_spaces) {
+                continue;
+            }
+            if (0x30..=0x39).contains(&cp) {
+                let face = chain
+                    .resolve_face_index(cp, size)
+                    .map_err(|err| map_advance_error(err, i))?;
+                if !digit_faces.contains(&face) {
+                    digit_faces.push(face);
+                }
+            }
+        }
+        for face in digit_faces {
+            let mut max_advance = 0.0f32;
+            let mut found = false;
+            for digit in 0x30..=0x39u32 {
+                if let Ok(resolved) = chain.resolve_advance(digit, size) {
+                    if resolved.face_index == face {
+                        found = true;
+                        if resolved.advance_px > max_advance {
+                            max_advance = resolved.advance_px;
+                        }
+                    }
+                }
+            }
+            if found {
+                tabular_by_face.push((face, max_advance));
+            }
+        }
+    }
+
+    let mut base = vec![0.0f32; n];
+    let mut face_slot = vec![usize::MAX; n];
+    let mut space_advance: Option<f32> = None;
+    for i in 0..n {
+        let cp = chars[i] as u32;
+        if hidden[i] {
+            continue;
+        }
+        if cp == 0x09 && preserve_spaces {
+            let base_space = match space_advance {
+                Some(value) => value,
+                None => match chain.resolve_advance(0x20, size) {
+                    Ok(resolved) => {
+                        space_advance = Some(resolved.advance_px);
+                        resolved.advance_px
+                    }
+                    Err(err) => return Err(map_advance_error(err, i)),
+                },
+            };
+            base[i] = base_space * (spec.tab_size as f32);
+            if let Ok(resolved) = chain.resolve_advance(0x20, size) {
+                face_slot[i] = resolved.face_index;
+            }
+            continue;
+        }
+        if is_hard_break_code_point(cp, preserve_spaces) {
+            continue;
+        }
+        let resolved = chain
+            .resolve_advance(cp, size)
+            .map_err(|err| map_advance_error(err, i))?;
+        face_slot[i] = resolved.face_index;
+        let mut advance = resolved.advance_px;
+        if spec.tabular_numeric && (0x30..=0x39).contains(&cp) {
+            if let Some(&(_, common)) = tabular_by_face
+                .iter()
+                .find(|(face, _)| *face == resolved.face_index)
+            {
+                advance = common;
+            }
+        }
+        base[i] = advance;
+    }
+
+    let mut advances = vec![0.0f32; n];
+    let mut previous_visible: Option<(u32, usize)> = None;
+    for i in 0..n {
+        let cp = chars[i] as u32;
+        if is_hard_break_code_point(cp, preserve_spaces) {
+            advances[i] = 0.0;
+            previous_visible = None;
+            continue;
+        }
+        if hidden[i] {
+            advances[i] = 0.0;
+            continue;
+        }
+        let face = face_slot[i];
+        let mut step = base[i];
+        if cp == 0x09 && preserve_spaces {
+            if cluster_tails[i] {
+                step += spec.letter_spacing_px;
+            }
+        } else {
+            if spec.apply_kerning {
+                if let Some((previous_cp, previous_face)) = previous_visible {
+                    if previous_face == face {
+                        let kern = chain
+                            .pair_kern_px(previous_cp, cp, size, true)
+                            .map_err(|err| map_advance_error(err, i))?;
+                        if kern != 0.0 {
+                            step += kern;
+                            if !step.is_finite() {
+                                return Err(FontRunBridgeError::NonFiniteAdvance { char_index: i });
+                            }
+                        }
+                    }
+                }
+            }
+            if spec.cluster_letter_spacing {
+                if cluster_tails[i] {
+                    step += spec.letter_spacing_px;
+                }
+            } else if !is_letter_spacing_ignored_format(cp) {
+                step += spec.letter_spacing_px;
+            }
+            if is_word_separator_code_point(cp) {
+                step += spec.word_spacing_px;
+            }
+        }
+        advances[i] = finish_advance(step, i)?;
+        previous_visible = Some((cp, face));
+    }
+    Ok(advances)
+}
+
+/// 把 `FontChain` + 原始文本 + run 样式整形成 [`V2TextInput`]。
+///
+/// 返回保证：
+/// - `text.chars().count() == advances.len()`（硬不变量，返回前断言）；
+/// - 每个 `advances[i]` 有限且 `>= 0`，f32 左到右累加有限；
+/// - `ascent`/`descent`/`normal_line_height` 有限且 `ascent`/`descent >= 0`、
+///   `normal_line_height > 0`（满足 `V2LayoutDriver` 的文本输入校验）；
+/// - `x_height` 来自主 face（`None` 当 FAF1 未置 `HAS_XHEIGHT`）；
+/// - 任何缺字返回 [`FontRunBridgeError::MissingGlyph`]（携带码点与归一化 `char` 下标），
+///   绝不替代 `.notdef` 或猜测宽度。
+///
+/// 错误顺序：字号（非有限/负/零）→ 间距有限性 → 行高有限性/正性 → `text-transform`
+/// 支持 → 主 face 存在与度量缩放 → 空白归一化后的逐字符字形解析。
+pub fn build_text_input(
+    chain: &FontChain,
+    raw_text: &str,
+    spec: &TextRunFontSpec,
+) -> Result<V2TextInput, FontRunBridgeError> {
+    validate_spec(spec)?;
+    let metrics = resolve_metrics(chain, spec)?;
+    let text = normalize_white_space(raw_text, spec.white_space);
+    let chars: Vec<char> = text.chars().collect();
+    let char_count = chars.len();
+    let preserve_spaces = spec.white_space.preserves_spaces();
+    #[cfg(feature = "abi-v2")]
+    let advances: Vec<f32> = if spec.cluster_letter_spacing || spec.tabular_numeric {
+        compute_pipeline_advances(chain, &chars, spec, preserve_spaces)?
+    } else {
+        compute_legacy_advances(chain, &chars, spec, preserve_spaces)?
+    };
+    #[cfg(not(feature = "abi-v2"))]
+    let advances: Vec<f32> = compute_legacy_advances(chain, &chars, spec, preserve_spaces)?;
+    let _ = char_count;
 
     // driver 会按同一顺序累加 advances；此处提前 fail-closed，绝不把非有限总宽交给 driver。
     let mut total = 0.0f32;

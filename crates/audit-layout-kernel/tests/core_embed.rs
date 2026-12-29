@@ -81,11 +81,16 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
     let wasm = include_bytes!("../dist/audit_layout_kernel.wasm");
     let parsed = parse_wasm(wasm);
     assert_eq!(parsed.imports, 0, "standalone wasm must have 0 imports");
+    #[cfg(not(feature = "abi-v2"))]
     assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 37);
+    #[cfg(feature = "abi-v2")]
+    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 43);
+    // The committed dist artifact is the v1 profile and stays byte-stable
+    // across both feature settings (M205 keeps v1 artifact unchanged).
     assert_eq!(
         parsed.exports.len(),
-        core_embed::STANDALONE_WASM_EXPORT_COUNT,
-        "standalone wasm must have exactly 37 exports"
+        37,
+        "committed v1 dist artifact must keep exactly 37 exports"
     );
 
     let mut all_names: Vec<&str> = parsed.exports.iter().map(|(name, _)| name.as_str()).collect();
@@ -104,8 +109,20 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
         .map(|(name, _)| name.as_str())
         .collect();
     functions.sort_unstable();
+    assert_eq!(functions.len(), 34, "v1 dist artifact keeps 34 functions");
+    #[cfg(not(feature = "abi-v2"))]
     assert_eq!(functions, core_embed::EXPORTS.to_vec());
-    assert_eq!(functions.len(), 34);
+    #[cfg(feature = "abi-v2")]
+    {
+        assert_eq!(core_embed::EXPORTS.len(), 40);
+        assert_eq!(core_embed::EXPORT_COUNT, 40);
+        for name in &functions {
+            assert!(
+                core_embed::EXPORTS.contains(name),
+                "v1 export {name} must stay in the abi-v2 export table"
+            );
+        }
+    }
 
     let memories: Vec<&str> = parsed
         .exports
@@ -131,7 +148,10 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
 #[test]
 fn core_embed_init_and_force_link_retain_all_exports() {
     assert_eq!(core_embed::EXPORT_PREFIX, "air_layout_");
+    #[cfg(not(feature = "abi-v2"))]
     assert_eq!(core_embed::EXPORT_COUNT, 34);
+    #[cfg(feature = "abi-v2")]
+    assert_eq!(core_embed::EXPORT_COUNT, 40);
     assert_eq!(core_embed::EXPORTS.len(), core_embed::EXPORT_COUNT);
     assert_eq!(core_embed::export_names(), &core_embed::EXPORTS[..]);
 
@@ -298,6 +318,28 @@ fn crate_source_owns_no_memory_or_global_symbols() {
                 "{label}:{} unexpected exported symbol `{name}`",
                 line_no + 1
             );
+            // `abi-v2` additive exports are cfg-gated in source; when the
+            // feature is off they are not part of the compiled export surface.
+            let mut feature_gated_abi_v2 = false;
+            let mut back = line_no;
+            while back > 0 {
+                let prev = lines[back - 1].trim();
+                if prev.is_empty() || prev.starts_with("//") {
+                    back -= 1;
+                    continue;
+                }
+                if prev.starts_with("#[") {
+                    if prev == "#[cfg(feature = \"abi-v2\")]" {
+                        feature_gated_abi_v2 = true;
+                    }
+                    back -= 1;
+                    continue;
+                }
+                break;
+            }
+            if feature_gated_abi_v2 && !cfg!(feature = "abi-v2") {
+                continue;
+            }
             exported_fns.push(name);
         }
     }
@@ -309,6 +351,6 @@ fn crate_source_owns_no_memory_or_global_symbols() {
         .collect();
     assert_eq!(
         exported_fns, expected,
-        "the 34 #[no_mangle] functions must match core_embed::EXPORTS exactly"
+        "the compiled #[no_mangle] air_layout_* functions must match core_embed::EXPORTS exactly"
     );
 }
