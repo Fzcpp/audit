@@ -84,7 +84,8 @@
  * pct against their reference axis). Genuinely piecewise percentage math
  * (`min(10%, 20px)`, `clamp(10%, 20px, 80%)`) needs the reference box at
  * layout time and stays fail-closed with a RangeError instead of emitting a
- * string or a hidden `__airMathLengths` key; `env()` stays on its
+ * string; constraint math decompositions travel outside the record on the
+ * resolver's typed `mathLengthDecomps` side channel, and `env()` stays on its
  * viewport-fixed path and `ch` lengths ride unit 9 (resolved against font
  * metrics at consumption). Percentage border-spacing is not a CSS length
  * (CSS Tables 3 §3.5.2.1: `<length [0,∞]>{1,2}`, percentages n/a): v1's

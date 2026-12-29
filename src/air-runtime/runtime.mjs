@@ -917,17 +917,25 @@ function styleRecordLayoutSignature(record) {
       if (PAINT_ONLY_STYLE_WORDS[index]) continue;
       out += (readStyleU32(record, index) >>> 0).toString(36) + '.';
     }
-    // M1441 min/max-width/height math decompositions attach to the record and drive
-    // layout clamping; M790 text-overflow and M926 side bypass fields may live as
-    // direct style fields on host records.
+    // M1441 min/max-width/height math decompositions travel on the declared
+    // typed side channel (resolver side entry + record.mathLengthDecomps) and
+    // drive layout clamping; M790 text-overflow and M926 side bypass fields may
+    // live as direct style fields on host records.
     try {
-      const attached = record.__airMathLengths;
+      const attached = record.mathLengthDecomps;
       if (attached !== undefined && attached !== null) {
         const attachedText = canonicalSideValue(attached);
         if (attachedText === null) return null;
         out += '|m:' + attachedText;
       }
     } catch (_attachedError) {
+      return null;
+    }
+    // Fail closed on any record still carrying the banned hidden channel: an
+    // untrusted record keeps the conservative full-layout path.
+    try {
+      if ('__airMathLengths' in record) return null;
+    } catch (_bannedChannelError) {
       return null;
     }
     for (const key of RECORD_LAYOUT_FIELD_KEYS) {
@@ -973,6 +981,7 @@ function sideLayoutSignature(node, resolver) {
     const sideFields = [
       ['fb', entry.flexBasis], ['gs', entry.gridStyle], ['ts', entry.tableStyle],
       ['ma', entry.marginAuto], ['ci', entry.contentInfo], ['cl', entry.calcLengths],
+      ['ml', entry.mathLengthDecomps],
       ['cr', entry.counterReset], ['cs', entry.counterSet], ['cni', entry.counterIncrement],
       ['ws', entry.whiteSpace], ['wb', entry.wordBreak], ['ow', entry.overflowWrap],
     ];
