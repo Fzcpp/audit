@@ -126,7 +126,7 @@
  */
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
-  validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
+  validateClassToken, parseClassList, parseClassTokenList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
   ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled, compareTreeOrder,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
@@ -136,7 +136,7 @@ import {
 } from './events.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
-import { queryAll, queryOne, matchesElement, collectElements, makeNodeList } from './query.mjs';
+import { queryAll, queryOne, matchesElement, collectElements, collectMatchingElements, makeNodeList } from './query.mjs';
 import { VAnimation } from './waapi.mjs';
 
 export const VOID_TAGS = new Set([
@@ -3139,15 +3139,15 @@ export class VFragment extends VNode {
   querySelectorAll(selector) { return queryAll(this, selector, false); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+    return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
   }
   getElementsByTagNameNS(ns, localName) {
     return getElementsByTagNameNSImpl(this, false, ns, localName);
   }
   getElementsByClassName(cls) {
-    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+    const tokens = parseClassTokenList(cls); // M63
     if (!tokens.length) return makeNodeList([]);
-    return makeNodeList(collectElements(this, false).filter((e) => tokens.every((t) => e.classList.contains(t))));
+    return makeNodeList(collectMatchingElements(this, false, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
   }
 }
 
@@ -3506,12 +3506,16 @@ export function getElementsByTagNameNSImpl(root, includeRoot, ns, localName) {
   const n = ns == null ? '' : String(ns);
   const ln = localName == null ? '' : String(localName);
   const wantLocal = ln === '*' ? '*' : ln.toLowerCase();
-  return makeNodeList(collectElements(root, includeRoot).filter((e) => {
-    const elNs = e.namespaceURI ?? '';
-    if (n !== '' && elNs !== n) return false;
+  // M63: streaming collect; VElement ns/local reads mirror the getters.
+  return makeNodeList(collectMatchingElements(root, includeRoot, (e) => {
+    if (n !== '') {
+      const elNs = typeof e._svgNamespace === 'boolean' ? (e._svgNamespace ? _SVG_NS : _HTML_NS) : (e.namespaceURI ?? '');
+      if (elNs !== n) return false;
+    }
     if (wantLocal === '*') return true;
-    const local = String(e.localName ?? e._tagLower ?? '').toLowerCase();
-    return local === wantLocal;
+    const canon = e._tagCanonical;
+    if (typeof canon === 'string' && canon.indexOf(':') >= 0) return String(e.localName ?? e._tagLower ?? '').toLowerCase() === wantLocal;
+    return (typeof e._tagLower === 'string' ? e._tagLower : String(e.localName ?? e._tagLower ?? '').toLowerCase()) === wantLocal;
   }));
 }
 
@@ -4055,15 +4059,15 @@ export class VElement extends VNode {
       frag.querySelectorAll = function (sel) { return queryAll(this, sel, false); };
       frag.getElementsByTagName = function (tag) {
         const t = String(tag).toUpperCase();
-        return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+        return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
       };
       frag.getElementsByTagNameNS = function (ns, localName) {
         return getElementsByTagNameNSImpl(this, false, ns, localName);
       };
       frag.getElementsByClassName = function (cls) {
-        const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+        const tokens = parseClassTokenList(cls); // M63
         if (!tokens.length) return makeNodeList([]);
-        return makeNodeList(collectElements(this, false).filter((e) => tokens.every((x) => e.classList.contains(x))));
+        return makeNodeList(collectMatchingElements(this, false, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
       };
       this._templateContent = frag;
     }
@@ -4401,14 +4405,14 @@ export class VElement extends VNode {
     return new VAnimation(this, keyframes, options);
   }
   getAnimations() {
-    let list = Array.isArray(this._animations) ? this._animations : [];
+    const own = Array.isArray(this._animations) ? this._animations : [];
     // 自愈路径：文档级注册表里属于本元素的动画（元素数组被外部清空时）。
     const doc = this.ownerDocument;
     if (doc && Array.isArray(doc._animations)) {
-      const missing = doc._animations.filter((a) => a && a._target === this && !list.includes(a));
-      if (missing.length) list = [...list, ...missing];
+      const missing = doc._animations.filter((a) => a && a._target === this && !own.includes(a));
+      if (missing.length) { const merged = own.slice(); for (const m of missing) merged.push(m); return merged.filter((a) => a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished')); }
     }
-    return list.filter((a) => a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished'));
+    return own.filter((a) => a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished'));
   }
   // 几何（经由 document._layoutProvider；无 provider 时 getClientRects 回退单个零矩形，
   // provider 已挂但该节点无盒/返回空时 getClientRects 为空列表，getBoundingClientRect 仍为零矩形；
@@ -4574,15 +4578,15 @@ export class VElement extends VNode {
   querySelectorAll(selector) { return queryAll(this, selector, false); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+    return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
   }
   getElementsByTagNameNS(ns, localName) {
     return getElementsByTagNameNSImpl(this, false, ns, localName);
   }
   getElementsByClassName(cls) {
-    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+    const tokens = parseClassTokenList(cls); // M63
     if (!tokens.length) return makeNodeList([]);
-    return makeNodeList(collectElements(this, false).filter((e) => tokens.every((t) => e.classList.contains(t))));
+    return makeNodeList(collectMatchingElements(this, false, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
   }
   matches(selector) { return matchesElement(this, selector); }
   closest(selector) {
@@ -4607,15 +4611,15 @@ export class VElement extends VNode {
       tfrag.querySelectorAll = function (sel) { return queryAll(this, sel, false); };
       tfrag.getElementsByTagName = function (tag) {
         const t = String(tag).toUpperCase();
-        return makeNodeList(collectElements(this, false).filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+        return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
       };
       tfrag.getElementsByTagNameNS = function (ns, localName) {
         return getElementsByTagNameNSImpl(this, false, ns, localName);
       };
       tfrag.getElementsByClassName = function (cls) {
-        const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+        const tokens = parseClassTokenList(cls); // M63
         if (!tokens.length) return makeNodeList([]);
-        return makeNodeList(collectElements(this, false).filter((e) => tokens.every((x) => e.classList.contains(x))));
+        return makeNodeList(collectMatchingElements(this, false, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
       };
       copy._templateContent = tfrag;
     }

@@ -36,6 +36,17 @@ export function validateClassToken(token) {
   }
   return t;
 }
+/**
+ * getElementsByClassName tokenisation (M63): same ASCII-whitespace split
+ * as the old split/filter call sites, but de-duplicated (a repeated token
+ * is an identical predicate, so dedup cannot change results) and without
+ * split/filter intermediates. NBSP stays inside tokens, like parseClassList.
+ */
+export function parseClassTokenList(className) {
+  const s = className == null ? '' : String(className);
+  const tokens = parseClassList(s);
+  return tokens;
+}
 export function parseClassList(className) {
   // 手工分词扫描：免 split 中间数组与 Set 分配（类名表通常很短，
   // 去重走 out.indexOf 线性扫；语义与旧 split+Set 版逐字一致）。
