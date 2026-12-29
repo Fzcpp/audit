@@ -204,19 +204,29 @@ test('M1460 FontAsset in main fails; in subpackage passes; disabled keeps legacy
   assert.equal(legacy.pass, true, JSON.stringify(legacy.failures));
 });
 
-test('M1491 size budgets still bind when audit wasm present (subpackage 4 MiB + main warn line advisory)', () => {
+test('official size budgets still bind when audit wasm present (main 4 MiB + total 30 MiB + main warn line; normal sub uncapped)', () => {
   const over = gateFor([...goodFiles(), { path: 'pad.bin', bytes: 4 * MiB }], { requireAuditWasm: true });
   assert.equal(over.pass, false);
   assert.ok(over.failures.some((f) => f.code === 'MAIN_PACKAGE_OVER_LIMIT'));
 
-  // Audit-engine style oversized subpackage fails the subpackage budget while
-  // canonical wasm placement stays green.
-  const overSub = gateFor(
+  // Normal subpackages are officially uncapped (ADR-029): a 4 MiB+ normal
+  // subpackage passes while the total stays under 30 MiB.
+  const bigNormal = gateFor(
     [...goodFiles(), { path: 'games/audit-smoke/pad.bin', bytes: 4 * MiB }],
     { requireAuditWasm: true },
   );
-  assert.equal(overSub.pass, false);
-  assert.ok(overSub.failures.some((f) => f.code === 'SUBPACKAGE_BUDGET_OVER_LIMIT'));
+  assert.equal(bigNormal.pass, true, JSON.stringify(bigNormal.failures));
+  const bigSub = bigNormal.actual.allSubpackages.find((s) => s.root === 'games/audit-smoke');
+  assert.equal(bigSub.limitBytes, null);
+  assert.equal(bigSub.pass, true);
+
+  // Total >30 MiB still fails via the official total cap.
+  const overTotal = gateFor(
+    [...goodFiles(), { path: 'games/audit-smoke/pad.bin', bytes: 30 * MiB }],
+    { requireAuditWasm: true },
+  );
+  assert.equal(overTotal.pass, false);
+  assert.ok(overTotal.failures.some((f) => f.code === 'TOTAL_PACKAGE_OVER_LIMIT'));
 
   // Pad so the MAIN total sits just above the 3.8 MiB warn line but below 4 MiB.
   const mainBase = 100 + 50;

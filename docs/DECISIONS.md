@@ -855,3 +855,21 @@
   - **终态在浏览器回退用原生 DOM 显示、只微信用 WebGL2**：两套排版与合成语义导致浏览器工作流无法预测微信表现，否决。
 - **可推翻条件**：终态宿主定位、双端是否同核心由用户本人拍板决定；硬门数值不因本条放宽。
 - **关联**：ADR-025（最终目标微信小游戏合集与 boot 预热口径）、ADR-026（AIR1 直驱零 DOM 与日常本机性能窗口径，注意其步长已被 44 浮点后续修订）、ADR-027（单仓开发与外层标准 submodule 拓扑）；[`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md)；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0。
+
+
+---
+
+## ADR-029：移除普通分包 4 MiB 自加严工程预算，仅保留官方包体硬限（2026-12-29 用户决策）
+
+- **状态**：已批准（用户 2026-12-29 明确决策：压缩后余量宽裕，「不应该以 4MB 为界限」；自设普通分包 4 MiB 工程预算与 3.85 MiB 舒适目标一并移除）。
+- **背景与实证**【代码实证】：官方小游戏包体硬限为主包 ≤4MB、总包 ≤30MB、独立分包 ≤4MB，**单个普通分包官方不限制大小**（docs/07 §2.1 官方原文抓取）。旧 `package-gate` 的 `DEFAULT_LIMITS.subpackageBytes = 4 MiB` 与 M1491 测试 `ENGINE_SUBPACKAGE_TARGET_BYTES = 3.85 MiB` 均为 audit 自加严、非官方拒包线；`audit-engine` 是普通分包，官方 4MB 主包限制不适用于它。实测当前引擎 bundle minified **4,017,320 B**，gzip **910,568 B**、Brotli **681,443 B**（<800 KB，压缩后余量宽裕）。PR #291 已移除 3.85 MiB 舒适目标；本 ADR 进一步移除普通分包 4 MiB 工程预算。
+- **决策**：
+  1. 删除 `DEFAULT_LIMITS.subpackageBytes` 与 `SUBPACKAGE_BUDGET_OVER_LIMIT` 判定；普通分包不再设置自设单包上限（只受官方总包 ≤30 MiB 约束，结果对象中普通分包 `limitBytes: null`、`ruleKind: 'normal-subpackage-uncapped'`）。
+  2. 保留全部官方硬限：主包 ≤4 MiB（fail）、主包+分包总 ≤30 MiB（fail）、独立分包 ≤4 MiB（fail）；3.8 MiB 主包余量 warning 仅提示不 fail。
+  3. `normalizeLimits` 不再接受 `subpackageBytes` 覆盖键（按未知阈值键 `INVALID_LIMITS` 拒绝）；其余阈值仍只允许收紧、不允许放宽。
+  4. 测试/工具/文档口径同步：`wx-engine-bundle` 不再断言 <4 MiB 或 3.85 MiB，只保证真实 bundle >2,000,000 B 且 official package-gate pass；新增「>4 MiB 普通分包通过、总包 >30 MiB fail」回归。
+- **被否替代方案**：
+  - 保留 4 MiB 自设普通分包预算并以豁免 ADR 放行 `audit-engine`：用户明确压缩后余量宽裕、不应以 4MB 为界，且该 4 MiB 非官方限制；否决。
+  - 同时取消 30 MiB 总包上限：30 MiB 是官方硬限（平台拒绝线），保留。
+- **可推翻条件**：仅当微信官方规则变更（如总量上限变化）或用户明确要求恢复自设单包预算时修订；官方硬限不得放宽。
+- **关联**：ADR-025（微信最终目标与 L4 验收）、docs/07 §2.1/§2.2、`tools/wx-package-gate/package-gate.mjs`、`test/wx-package-gate/`、`test/platform-wx/wx-engine-bundle.test.mjs`、PR #291（移除 3.85 MiB 目标）、PR #293（本 ADR 实现）。

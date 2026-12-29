@@ -34,7 +34,7 @@ export function buildEvidenceGapChecklist() {
       topic: '包体 fail 门（主包/总包/分包上限）',
       layer: 'L1-mock-verifiable',
       status: 'covered-by-existing-tool',
-      detail: 'L1 静态字节层已由 audit/tools/wx-package-gate（M85/M116/M117，M215 加固）提供 fail 级硬门：主包 ≤4 MiB、总 ≤30 MiB、独立分包 ≤4 MiB（官方硬限），普通分包工程预算 ≤4 MiB 默认 fail；解析 game.json subpackages、按真实路径归属未压缩字节、硬 fail 退出码 1（禁止放宽阈值）。Web site 试算结果通过本报告 packageGateTrial 字段如实引用（非微信开发者工具分包产物）；真合集 minigame-1 的静态包门结果通过本报告 realCollectionStaticGate 字段记录（标注来源与层级 L1-static-bytes，不冒充 L3/L4）：L3 模拟器分包加载与 L4 真机/上传后台编译后包体仍待验。',
+      detail: 'L1 静态字节层已由 audit/tools/wx-package-gate（M85/M116/M117，M215 加固）提供 fail 级硬门：主包 ≤4 MiB、总 ≤30 MiB、独立分包 ≤4 MiB（官方硬限）；普通分包官方不限单包大小（audit 自设 3.85 MiB 舒适目标已由 PR #291 移除、4 MiB 普通分包工程预算已由 ADR-029/PR #293 移除，仅受官方 30 MiB 总包硬限约束）；解析 game.json subpackages、按真实路径归属未压缩字节、硬 fail 退出码 1（禁止放宽官方阈值）。Web site 试算结果通过本报告 packageGateTrial 字段如实引用（非微信开发者工具分包产物）；真合集 minigame-1 的静态包门结果通过本报告 realCollectionStaticGate 字段记录（标注来源与层级 L1-static-bytes，不冒充 L3/L4）：L3 模拟器分包加载与 L4 真机/上传后台编译后包体仍待验。',
       refs: ['audit/tools/wx-package-gate/package-gate.mjs', 'audit/tools/wx-package-gate/run-matrix.mjs', 'docs/07:42-73', 'docs/07:460'],
     },
     {
@@ -468,7 +468,7 @@ export function formatEvidenceChecklistMarkdown(report) {
     lines.push('## 包体 fail 级包体门试算（引用 wx-package-gate 静态字节判定，非 L3/L4 通过结论）');
     lines.push('');
     lines.push(`- 证据层级: \`${t.evidenceLayer}\`（realDeviceVerified=false，simulatorVerified=false）；状态: \`${t.status}\``);
-    lines.push('- 硬门阈值（不可放宽）：主包 ≤ 4 MiB（4,194,304 B）、总包 ≤ 30 MiB（31,457,280 B）、独立分包 ≤ 4 MiB；普通分包 audit 工程预算 ≤ 4 MiB 默认 fail（docs/07:48-51,542）。');
+    lines.push('- 硬门阈值（不可放宽）：主包 ≤ 4 MiB（4,194,304 B）、总包 ≤ 30 MiB（31,457,280 B）、独立分包 ≤ 4 MiB；普通分包官方不限单包大小（ADR-029 已移除 audit 4 MiB 工程预算；仅受总包 30 MiB 硬限约束）。');
     lines.push(`- 口径说明：${t.artifactKind || 'Web site 试算'}。Web 产物无 game.json 时全部文件计入主包——试算 PASS 不代表微信分包真包通过。`);
     if (t.summary) {
       lines.push(`- 9 款游戏试算：measured=${t.summary.measured}，PASS=${t.summary.pass}，FAIL=${t.summary.fail}${t.summary.failingGameIds && t.summary.failingGameIds.length ? `（${t.summary.failingGameIds.join(', ')}）` : ''}；缺产物 pending=${(t.summary.pendingGameIds || []).length}。`);

@@ -875,10 +875,9 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
     const wasmSub = budgets.subpackages.find((s) => s.root === 'audit-wasm');
     const gameSub = budgets.subpackages.find((s) => s.root === 'games/audit-smoke');
     assert.ok(engineSub && wasmSub && gameSub);
-    assert.equal(engineSub.limitBytes, 4 * 1024 * 1024);
+    assert.equal(engineSub.limitBytes, null, 'normal subpackage has no per-package cap after ADR-029');
     assert.equal(engineSub.pass, true);
     assert.ok(engineSub.bytes > 1_000_000, 'audit-engine subpackage must hold the real engine bundle');
-    assert.ok(engineSub.bytes < 4 * 1024 * 1024, `audit-engine subpackage ${engineSub.bytes} B must fit under the 4 MiB budget`);
     assert.equal(fs.statSync(path.join(outDir, 'audit-engine', 'game.js')).size, engineSub.bytes);
     assert.equal(built.buildInfo.engineBundle.dest, 'audit-engine/game.js');
     assert.equal(built.buildInfo.engineBundle.globalKey, ENGINE_BUNDLE_GLOBAL_KEY);

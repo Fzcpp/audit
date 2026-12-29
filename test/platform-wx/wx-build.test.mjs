@@ -363,19 +363,22 @@ test('M437: launcher without --engine-bundle keeps M288 probe-only behavior (no 
   });
 });
 
-test('package budget: oversized subpackage payload fails the gate (fail-level proof)', () => {
+test('package budget: normal subpackage is uncapped (5 MiB passes) and total >30 MiB fails the gate (ADR-029)', () => {
   withTempDir('audit-wx-build-big-', (tmp) => {
-    // 合成一个 >4MiB 的合法 AIR1 不现实（节头校验）；改为直接在产物目录
-    // 追加大文件后重跑既有门，证明 fail 门对本链路产物同样有牙。
     const { outDir } = (() => {
       const r = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/big' });
       return { outDir: r.outDir };
     })();
     const pad = path.join(outDir, 'games', 'audit-smoke', 'pad.bin');
     fs.writeFileSync(pad, Buffer.alloc(5 * 1024 * 1024, 0x61));
+    const okGate = runPackageGate({ dir: outDir });
+    assert.equal(okGate.pass, true, '5 MiB normal subpackage must pass (no per-package cap)');
+    assert.equal(okGate.failures.some((f) => f.code === 'SUBPACKAGE_BUDGET_OVER_LIMIT'), false);
+
+    fs.writeFileSync(pad, Buffer.alloc(31 * 1024 * 1024, 0x61));
     const gate = runPackageGate({ dir: outDir });
-    assert.equal(gate.pass, false, 'oversized subpackage must FAIL the existing gate');
+    assert.equal(gate.pass, false, 'total >30 MiB must FAIL the official total cap');
     assert.equal(gate.exitCode, 1);
-    assert.ok(gate.failures.some((f) => f.code === 'SUBPACKAGE_BUDGET_OVER_LIMIT'));
+    assert.ok(gate.failures.some((f) => f.code === 'TOTAL_PACKAGE_OVER_LIMIT'));
   });
 });
