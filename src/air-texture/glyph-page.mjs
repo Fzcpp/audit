@@ -232,10 +232,29 @@ export function createGlyphPageAllocator(options = {}) {
     // still accounted and dirtied exactly as before.
     let identical = true;
     let regionHasInk = false;
+    // M85 R3: word-at-a-time rows where both row starts are 4-aligned
+    // (rgba rows always are; r8 rows depend on x/stride), bytewise tail
+    // for the remainder and bytewise rows otherwise. The outcomes
+    // (identical / regionHasInk) are exactly the byte loop's: a word
+    // differs iff some byte in it differs, and a word is non-zero iff
+    // some byte in it is non-zero. The early break is preserved.
+    const wordsPerRow = Math.floor(rowBytes / 4);
     for (let row = 0; row < h; row += 1) {
       const srcStart = row * srcStrideBytes;
       const dstStart = ((y + row) * width + x) * channels;
-      for (let i = 0; i < rowBytes; i += 1) {
+      let compared = 0;
+      if (wordsPerRow > 0 && src instanceof Uint8Array
+        && (pixels.byteOffset + dstStart) % 4 === 0 && (src.byteOffset + srcStart) % 4 === 0) {
+        const dstWords = new Uint32Array(pixels.buffer, pixels.byteOffset + dstStart, wordsPerRow);
+        const srcWords = new Uint32Array(src.buffer, src.byteOffset + srcStart, wordsPerRow);
+        for (let wi = 0; wi < wordsPerRow; wi += 1) {
+          const dstWord = dstWords[wi];
+          if (dstWord !== 0) regionHasInk = true;
+          if (srcWords[wi] !== dstWord) identical = false;
+        }
+        compared = wordsPerRow * 4;
+      }
+      for (let i = compared; i < rowBytes; i += 1) {
         const dstByte = pixels[dstStart + i];
         if (dstByte !== 0) regionHasInk = true;
         if (src[srcStart + i] !== dstByte) identical = false;
@@ -259,6 +278,13 @@ export function createGlyphPageAllocator(options = {}) {
       if (dirtyRects.length > 64) {
         dirtyRects = coalesceDirtyRects(dirtyRects, { width, height });
         dirtyVersion += 1;
+        // M85 R3: the coalesced replacement is already the canonical
+        // snapshot for these rects — prime the getDirtyRects() cache so an
+        // immediately following probe does not re-coalesce byte-identical
+        // input (same identity+version keying as the M53 cache).
+        cachedDirty = dirtyRects;
+        cachedDirtyFor = dirtyRects;
+        cachedDirtyVersion = dirtyVersion;
       }
     }
     return { x, y, width: w, height: h };

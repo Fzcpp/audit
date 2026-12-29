@@ -92,10 +92,17 @@ function unionRect(a, b) {
   return { x, y, w, h, width: w, height: h };
 }
 
+function unionArea(a, b) {
+  const w = Math.max(a.x + a.w, b.x + b.w) - Math.min(a.x, b.x);
+  const h = Math.max(a.y + a.h, b.y + b.h) - Math.min(a.y, b.y);
+  return w * h;
+}
+
 function unionAreaRatioOf(a, b) {
-  const u = unionRect(a, b);
+  // M85 R3: inline union area — no bounding-box object allocation per pair
+  // in the coalesce fold (the result is identical).
   const sumArea = rectArea(a) + rectArea(b);
-  return sumArea > 0 ? rectArea(u) / sumArea : Infinity;
+  return sumArea > 0 ? unionArea(a, b) / sumArea : Infinity;
 }
 
 function rectsTouchOrOverlap(a, b, gap = 0) {
@@ -178,17 +185,28 @@ export function coalesceDirtyRects(rects, options = {}) {
 
   // Bound memory under pathological many-tiny-scattered-glyphs input by
   // folding extra rects into their nearest neighbor until <= maxRects.
+  // M85 R3: cache per-rect areas and compute union areas inline (no
+  // bounding-box allocation per candidate pair); pair scan order and
+  // strict-< tie-breaking are unchanged, so the chosen merges (and the
+  // resulting rects) are identical.
+  const mergedAreas = merged.map(rectArea);
   while (merged.length > maxRects) {
     let bestI = 0;
     let bestJ = 1;
     let bestCost = Infinity;
     for (let i = 0; i < merged.length; i += 1) {
+      const a = merged[i];
+      const aRight = a.x + a.w;
+      const aBottom = a.y + a.h;
       for (let j = i + 1; j < merged.length; j += 1) {
-        const u = unionRect(merged[i], merged[j]);
-        const extraArea = rectArea(u) - rectArea(merged[i]) - rectArea(merged[j]);
+        const b = merged[j];
+        const unionW = Math.max(aRight, b.x + b.w) - Math.min(a.x, b.x);
+        const unionH = Math.max(aBottom, b.y + b.h) - Math.min(a.y, b.y);
+        const uArea = unionW * unionH;
+        const extraArea = uArea - mergedAreas[i] - mergedAreas[j];
         const cost = extraArea >= 0
           ? extraArea
-          : edgeDistance(merged[i], merged[j]) + rectArea(u) * 1e-3;
+          : edgeDistance(a, b) + uArea * 1e-3;
         if (cost < bestCost) {
           bestCost = cost;
           bestI = i;
@@ -198,7 +216,9 @@ export function coalesceDirtyRects(rects, options = {}) {
     }
     const combined = unionRect(merged[bestI], merged[bestJ]);
     merged.splice(bestJ, 1);
+    mergedAreas.splice(bestJ, 1);
     merged[bestI] = combined;
+    mergedAreas[bestI] = combined.w * combined.h;
   }
 
   return merged.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h, width: r.w, height: r.h }));
