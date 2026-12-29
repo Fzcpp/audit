@@ -290,6 +290,45 @@ test('M157 bridge: rev1 textOverflow ellipsis truncates nowrap text like the AIR
   assert.equal(resClip.nodes.get(clip.t).w, 100);
 });
 
+// rev1 word 121 precedence against a resolver-backed getTextOverflow hook
+// (M142): the hook answers for the clipping element like the resolver side
+// entry does (text nodes are not elements and answer undefined). The rev1
+// clip/ellipsis must win over a conflicting hook and must not require the
+// hook to declare ellipsis.
+function layoutRev1OverflowWithHook(rev1Code, hookValue) {
+  const t = text('ABCDEFGHIJ', { whiteSpace: 'nowrap' });
+  const fields = {
+    display: 'block', width: 60, height: 20, overflow: 'hidden', whiteSpace: 'nowrap',
+  };
+  const root = v2Node(rev1Words(fields, (w) => { w[W.textOverflow] = rev1Code; }), [t]);
+  const res = layoutRust(root, {
+    measureTextRun: charMeasurer(10, 20),
+    getTextOverflow: (n) => (n === root ? hookValue : undefined),
+  });
+  return { root, t, box: res.nodes.get(t) };
+}
+
+for (const [name, hookValue] of [
+  ['hook returns conflicting ellipsis', 'ellipsis'],
+  ['hook returns conflicting clip', 'clip'],
+  ['hook returns null', null],
+  ['hook returns undefined', undefined],
+]) {
+  test(`M157 bridge: rev1 clip wins over ${name} (no truncation)`, () => {
+    const { box } = layoutRev1OverflowWithHook(1, hookValue);
+    assert.equal(box.ellipsis, undefined, `rev1 clip must not truncate (${name})`);
+    assert.equal(box.ellipsisText, undefined, `no ellipsis text (${name})`);
+    assert.equal(box.w, 100, `full measured width kept (${name})`);
+  });
+
+  test(`M157 bridge: rev1 ellipsis wins over ${name} (truncates)`, () => {
+    const { box } = layoutRev1OverflowWithHook(2, hookValue);
+    assert.equal(box.ellipsis, true, `rev1 ellipsis must truncate (${name})`);
+    assert.equal(box.ellipsisText, 'ABCDE\u2026', `ellipsis text (${name})`);
+    assert.equal(box.w, 60, `width clipped to budget (${name})`);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Engine cache fingerprint mirror (fillV2Words)
 // ---------------------------------------------------------------------------

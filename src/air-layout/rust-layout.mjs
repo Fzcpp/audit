@@ -4870,7 +4870,7 @@ export function createRustLayout(options = {}) {
         const rowInfo0 = meta[row];
         if (rowInfo0) value = rev1TextOverflowMode(rowInfo0.words);
         const rowNode = nodes[row];
-        if (typeof env.getTextOverflow === 'function') {
+        if (value === null && typeof env.getTextOverflow === 'function') {
           let raw;
           try { raw = env.getTextOverflow(rowNode, null); } catch (_tfErr) { raw = undefined; }
           value = normalizeSideTextOverflow(raw);
@@ -5841,14 +5841,22 @@ export function createRustLayout(options = {}) {
         if (!(budget >= 0)) budget = Math.max(0, pBox.w - pInfo.borderLeft - pInfo.borderRight);
         if (!(box.w > budget + 1e-3)) continue;
         let overflowMode = null;
-        if (typeof env.getTextOverflow === 'function') {
+        {
           let cursor = row;
           let hops = 0;
           while (cursor >= 0 && hops < 10000) {
-            let raw;
-            try { raw = env.getTextOverflow(nodes[cursor], null); } catch (_tfErr) { raw = undefined; }
-            const norm = normalizeOverflowValue(raw);
-            if (norm !== null) { overflowMode = norm; break; }
+            // Rev1 word 121 is authoritative per row (M142 precedence):
+            // rev1 clip terminates the walk as clip (no ellipsis) and rev1
+            // ellipsis as ellipsis, before any legacy hook value.
+            const rowInfo = meta[cursor];
+            const rev1Mode = rowInfo ? rev1TextOverflowMode(rowInfo.words) : null;
+            if (rev1Mode !== null) { overflowMode = rev1Mode; break; }
+            if (typeof env.getTextOverflow === 'function') {
+              let raw;
+              try { raw = env.getTextOverflow(nodes[cursor], null); } catch (_tfErr) { raw = undefined; }
+              const norm = normalizeOverflowValue(raw);
+              if (norm !== null) { overflowMode = norm; break; }
+            }
             cursor = parentRows[cursor];
             hops += 1;
           }
