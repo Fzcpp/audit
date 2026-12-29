@@ -253,6 +253,20 @@ function siftDownFlatPairs(arr, root, size) {
 
 function sortFlatPairs(arr, pairCount) {
   if (pairCount < 2) return;
+  // Append-arrival fast path: dirty ranges usually arrive already sorted
+  // (per-instance field writes, sequential instances). A single O(n)
+  // orderedness probe (with a tie-break on end, matching the sort order
+  // below) skips the O(n log n) heap sort entirely. The probe only reads;
+  // a pair out of order falls through to the existing sort unchanged.
+  let alreadySorted = true;
+  for (let i = 1; i < pairCount; i += 1) {
+    const ps = arr[(i - 1) * 2];
+    const pe = arr[(i - 1) * 2 + 1];
+    const s = arr[i * 2];
+    const e = arr[i * 2 + 1];
+    if (ps > s || (ps === s && pe > e)) { alreadySorted = false; break; }
+  }
+  if (alreadySorted) return;
   if (pairCount <= 32) {
     for (let i = 1; i < pairCount; i += 1) {
       const s = arr[i * 2];
