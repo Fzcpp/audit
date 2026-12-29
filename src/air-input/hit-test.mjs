@@ -73,6 +73,19 @@
  * - 上下文节点内部的后代键在其键之后继续追加；键按字典序比较，越大越在上；
  *   同 z 同层按前序树序决胜（DOM 中靠后的在上）。
  * - 未设置 zIndex 的普通重叠场景退化为「后者在上、子在上、可穿透」的常规命中顺序。
+ *
+ * 规范实现与 air-vnode 委托（M194）：
+ * - 本文件是唯一命中测试实现（遍历、几何、样式三态、变换、层叠、裁剪）。
+ *   `src/air-vnode/hit-test.mjs` 只做再导出，不再维护第二份拷贝。
+ * - 遍历同时服务 `hitTestDocument`（最上层目标 + 元素路径）与
+ *   `collectHitElementsAtPoint`（按层叠从最上层到最下层列出全部命中元素，
+ *   按元素去重；文本命中归并到父元素），两者共用同一遍历/排序/裁剪路径。
+ * - air-vnode 文档面语义一并保留：`display: contents` 元素自身不参与命中、
+ *   子节点照常判定；`[hidden]` 属性（无显式 display 时）与
+ *   `input[type=hidden]` 剪枝；`template` 与 script/style/head/meta/link/title/base
+ *   等不渲染标签跳过；`childNodes` 迭代前做全长快照（绕开遍历期 mutation）、
+ *   祖先链 onPath 断环、深度上限 256 与 MAX_VISITED 访问预算、命中元素去重。
+ *   共享节点在不同父上下文下逐上下文重新判定（继承语义要求如此）。
  */
 
 import {
@@ -105,6 +118,12 @@ const EMPTY_STYLE_INFO = Object.freeze({
   stackingContext: false,
 });
 
+const MAX_VISITED = 1000000;
+const MAX_CHAIN_DEPTH = 256;
+const MAX_BOXES = 64;
+const NEVER_RENDERED_TAGS = new Set(['script', 'style', 'head', 'meta', 'link', 'title', 'base']);
+const PROVIDER_TABLE_NAMES = ['boxes', 'rects', 'layoutBoxes'];
+
 // 三态字段在旧形状上以非枚举访问器挂载：对外 `readStyleInfo` 的可枚举键
 // 与既有几何断言逐字一致（`Object.keys`/`deepEqual` 不见新键），但遍历
 // 内部可读出显式声明。`visibilityState`: 'hidden'|'visible'|null；
@@ -115,7 +134,7 @@ const EMPTY_STYLE_INFO = Object.freeze({
 // Per-field try/catch preserves the legacy failure mode exactly: a field
 // whose definition throws (frozen/sealed target) stays absent (reads as
 // undefined -> resolve* fallbacks apply), and later fields still install.
-function defineStateAccessors(obj, visibilityState, pointerState, overflowClipX, overflowClipY, positionStr) {
+function defineStateAccessors(obj, visibilityState, pointerState, overflowClipX, overflowClipY, positionStr, displaySpecified, displayContents) {
   try {
     Object.defineProperty(obj, 'visibilityState', {
       enumerable: false, configurable: true, writable: false, value: visibilityState,
@@ -139,6 +158,16 @@ function defineStateAccessors(obj, visibilityState, pointerState, overflowClipX,
   try {
     Object.defineProperty(obj, 'positionStr', {
       enumerable: false, configurable: true, writable: false, value: positionStr,
+    });
+  } catch { /* 同上 */ }
+  try {
+    Object.defineProperty(obj, 'displaySpecified', {
+      enumerable: false, configurable: true, writable: false, value: displaySpecified === true,
+    });
+  } catch { /* 同上 */ }
+  try {
+    Object.defineProperty(obj, 'displayContents', {
+      enumerable: false, configurable: true, writable: false, value: displayContents === true,
     });
   } catch { /* 同上 */ }
   return obj;
@@ -358,45 +387,48 @@ function isFlexGridDisplayValue(display) {
 
 function isFlexGridContainerStyle(style) {
   if (!style || typeof style !== 'object') return false;
-  if (isStyleRecordLike(style)) {
-    try {
+  try {
+    if (isStyleRecordLike(style)) {
       const display = readStyleU32(style, STYLE_U32.DISPLAY);
       return display === DISPLAY.FLEX || display === DISPLAY.INLINE_FLEX
         || display === DISPLAY.GRID || display === DISPLAY.INLINE_GRID;
-    } catch {
-      return false;
     }
+    // M56 round2: on settled VStyleDeclarations the display value comes from
+    // `_entries` directly (the proxy freezes `display` to the stored string
+    // or '' — see readEntriesStyleInfo parity). isFlexGridDisplayValue('' )
+    // is false, identical to the legacy read of an undeclared display.
+    const settled = settledEntriesMap(style);
+    if (settled) return isFlexGridDisplayValue(settled.get('display'));
+    let display = style.display;
+    if (display === undefined) display = style['display'];
+    return isFlexGridDisplayValue(display);
+  } catch {
+    return false;
   }
-  // M56 round2: on settled VStyleDeclarations the display value comes from
-  // `_entries` directly (the proxy freezes `display` to the stored string
-  // or '' — see readEntriesStyleInfo parity). isFlexGridDisplayValue('' )
-  // is false, identical to the legacy read of an undeclared display.
-  const settled = settledEntriesMap(style);
-  if (settled) return isFlexGridDisplayValue(settled.get('display'));
-  let display = style.display;
-  if (display === undefined) display = style['display'];
-  return isFlexGridDisplayValue(display);
 }
 
 // visit 专用：static 项的 zIndex 是否因父级 flex/grid 容器而生效（父 display 解析）。
 // 仅在 info 已判为零（显式 static 被忽略）时调用；不改 readStyleInfo 的单样本语义。
 function resolveEffectiveZ(rawStyle, info, parentIsFlexGrid) {
   if (typeof info.effectiveZ === 'number' && info.effectiveZ !== 0) return info.effectiveZ;
-  if (!parentIsFlexGrid) return info.effectiveZ || 0;
-  if (!rawStyle || typeof rawStyle !== 'object') return info.effectiveZ || 0;
-  if (isStyleRecordLike(rawStyle)) {
-    // StyleRecord 旧语义：zIndex 对默认 STATIC 记录直接生效，info 已含其有效值，不重复解析。
-    return info.effectiveZ || 0;
-  }
-  let rawZ = rawStyle.zIndex;
-  if (rawZ === undefined) rawZ = rawStyle['z-index'];
-  if (typeof rawZ === 'number' && Number.isFinite(rawZ)) return Math.trunc(rawZ);
-  if (typeof rawZ === 'string') {
-    const text = rawZ.trim();
-    if (text !== '' && text.toLowerCase() !== 'auto') {
-      const parsed = Number(text);
-      if (Number.isFinite(parsed)) return Math.trunc(parsed);
+  if (!parentIsFlexGrid || !rawStyle || typeof rawStyle !== 'object') return info.effectiveZ || 0;
+  try {
+    if (isStyleRecordLike(rawStyle)) {
+      // StyleRecord 旧语义：zIndex 对默认 STATIC 记录直接生效，info 已含其有效值，不重复解析。
+      return info.effectiveZ || 0;
     }
+    let rawZ = rawStyle.zIndex;
+    if (rawZ === undefined) rawZ = rawStyle['z-index'];
+    if (typeof rawZ === 'number' && Number.isFinite(rawZ)) return Math.trunc(rawZ);
+    if (typeof rawZ === 'string') {
+      const text = rawZ.trim();
+      if (text !== '' && text.toLowerCase() !== 'auto') {
+        const parsed = Number(text);
+        if (Number.isFinite(parsed)) return Math.trunc(parsed);
+      }
+    }
+  } catch {
+    return info.effectiveZ || 0;
   }
   return info.effectiveZ || 0;
 }
@@ -442,7 +474,8 @@ function readRecordStyleInfo(style) {
     zIndex,
     effectiveZ,
     stackingContext,
-  }, visibilityState, pointerState, overflowClipX, overflowClipY, positionStringFromCode(position));
+  }, visibilityState, pointerState, overflowClipX, overflowClipY, positionStringFromCode(position),
+  true, display === DISPLAY.CONTENTS);
 }
 
 function lowerString(value) {
@@ -559,6 +592,10 @@ function isNoneTokenString(value) {
   if (t.length !== 4) return false;
   return (t.charCodeAt(0) | 32) === 110 && (t.charCodeAt(1) | 32) === 111
     && (t.charCodeAt(2) | 32) === 110 && (t.charCodeAt(3) | 32) === 101;
+}
+
+function isContentsTokenString(value) {
+  return typeof value === 'string' && lowerString(value) === 'contents';
 }
 
 // M56 round2: content snapshot helpers for admitted VStyleDeclarations.
@@ -944,6 +981,8 @@ function settledEntriesMap(style) {
 function readEntriesStyleInfo(style, map) {
   const display = map.get('display');
   const displayNone = display !== undefined && isNoneTokenString(display);
+  const displayContents = display !== undefined && isContentsTokenString(display);
+  const displaySpecified = display !== undefined && display !== '';
 
   const visibility = map.get('visibility');
   const visibilityState = visibility === undefined ? null : visibilityStateOf(visibility);
@@ -1005,13 +1044,17 @@ function readEntriesStyleInfo(style, map) {
     zIndex,
     effectiveZ,
     stackingContext,
-  }, visibilityState, pointerState, overflowClipX, overflowClipY, resolvedPositionStr);
+  }, visibilityState, pointerState, overflowClipX, overflowClipY, resolvedPositionStr,
+  displaySpecified, displayContents);
 }
 
 function readObjectStyleInfo(style) {
   const display = style.display;
   const displayNone = display === DISPLAY.NONE
     || (typeof display === 'string' && isNoneTokenString(display));
+  const displayContents = display === DISPLAY.CONTENTS
+    || isContentsTokenString(display);
+  const displaySpecified = display !== undefined && display !== null && display !== '';
 
   const visibility = style.visibility;
   const visibilityState = visibilityStateOf(visibility);
@@ -1090,7 +1133,8 @@ function readObjectStyleInfo(style) {
     zIndex,
     effectiveZ,
     stackingContext,
-  }, visibilityState, pointerState, overflowClipX, overflowClipY, resolvedPositionStr);
+  }, visibilityState, pointerState, overflowClipX, overflowClipY, resolvedPositionStr,
+  displaySpecified, displayContents);
 }
 
 function normalizeTransformMatrixSafe(value) {
@@ -1113,8 +1157,10 @@ function isIdentityNormalized(m) {
  * 与 CSS 风格对象（camelCase / kebab-case 键；数值枚举与字符串值均可）。空样式返回可见默认值。
  * `visibilityState`/`pointerState` 为三态：`'hidden'`/`'visible'` 与 `'none'`/`'auto'`
  * 为显式声明值，`null` 表示未声明（须按祖先继承值判定，见 `hitTestDocument`）。
+ * 扩展字段（`visibilityState`/`pointerState`/`overflowClipX`/`overflowClipY`/`positionStr`/
+ * `displaySpecified`/`displayContents`）以非枚举访问器挂载，保持可枚举旧形状不变。
  * @param {any} style
- * @returns {{ displayNone: boolean, visibilityHidden: boolean, pointerEventsNone: boolean, visibilityState: string|null, pointerState: string|null, overflowClipX: boolean, overflowClipY: boolean, positionStr: string|null, zIndex: number, effectiveZ: number, stackingContext: boolean }}
+ * @returns {{ displayNone: boolean, visibilityHidden: boolean, pointerEventsNone: boolean, visibilityState: string|null, pointerState: string|null, overflowClipX: boolean, overflowClipY: boolean, positionStr: string|null, displaySpecified: boolean, displayContents: boolean, zIndex: number, effectiveZ: number, stackingContext: boolean }}
  */
 export function readStyleInfo(style) {
   if (!style || typeof style !== 'object') return EMPTY_STYLE_INFO;
@@ -1159,20 +1205,38 @@ export function defaultStyleOfNode(node) {
  * @param {object} node
  */
 export function queryLayoutProvider(provider, node) {
-  if (!provider) return null;
+  if (!provider || (typeof provider !== 'object' && typeof provider !== 'function')) return null;
   try {
     if (typeof provider === 'function') {
       const hit = provider(node);
       return hit && typeof hit === 'object' ? hit : null;
     }
-    if (typeof provider === 'object') {
-      const fn = typeof provider.getRect === 'function' ? provider.getRect
-        : typeof provider.query === 'function' ? provider.query
-          : typeof provider.getBoundingClientRect === 'function' ? provider.getBoundingClientRect
-            : null;
-      if (fn) {
-        const hit = fn.call(provider, node);
-        return hit && typeof hit === 'object' ? hit : null;
+    const getRect = safeGetProp(provider, 'getRect');
+    const query = safeGetProp(provider, 'query');
+    const getBoundingClientRect = safeGetProp(provider, 'getBoundingClientRect');
+    const fn = typeof getRect === 'function' ? getRect
+      : typeof query === 'function' ? query
+        : typeof getBoundingClientRect === 'function' ? getBoundingClientRect
+          : null;
+    if (fn) {
+      const hit = fn.call(provider, node);
+      return hit && typeof hit === 'object' ? hit : null;
+    }
+    // 宿主 provider 直接暴露盒表（Map 或普通对象，按元素键 / nodeId 查表；
+    // 与 air-vnode nodes.mjs 的 _layoutRect 表回退同口径）。
+    const nid = safeGetProp(node, 'nodeId');
+    for (const name of PROVIDER_TABLE_NAMES) {
+      const table = safeGetProp(provider, name);
+      if (!table || typeof table !== 'object') continue;
+      const tableGet = safeGetProp(table, 'get');
+      if (typeof tableGet === 'function') {
+        let hit = tableGet.call(table, node);
+        if ((hit === undefined || hit === null) && nid !== undefined) hit = tableGet.call(table, nid);
+        if (hit && typeof hit === 'object') return hit;
+      } else if (nid !== undefined) {
+        let hit = safeGetProp(table, nid);
+        if (hit === undefined || hit === null) hit = safeGetProp(table, String(nid));
+        if (hit && typeof hit === 'object') return hit;
       }
     }
   } catch {
@@ -1189,35 +1253,158 @@ export function queryLayoutProvider(provider, node) {
  */
 export function defaultGetLayoutOf(doc, node) {
   if (!node || typeof node !== 'object') return null;
-  if (typeof node._layoutRects === 'function') {
+  const layoutRectsFn = safeGetProp(node, '_layoutRects');
+  if (typeof layoutRectsFn === 'function') {
     try {
-      const list = node._layoutRects();
+      const list = layoutRectsFn.call(node);
       if (Array.isArray(list) && list.length > 1) return list;
     } catch { /* 多矩形读取异常回退单矩形路径 */ }
   }
-  if (typeof node._layoutRect === 'function') {
+  const layoutRectFn = safeGetProp(node, '_layoutRect');
+  if (typeof layoutRectFn === 'function') {
     try {
-      const raw = node._layoutRect();
+      const raw = layoutRectFn.call(node);
       if (raw && typeof raw === 'object') return raw;
     } catch { /* 布局提供者异常按无矩形处理 */ }
   }
-  if (typeof node.getBoundingClientRect === 'function') {
+  const provider = doc && typeof doc === 'object' ? safeGetProp(doc, '_layoutProvider') : undefined;
+  const boundingFn = safeGetProp(node, 'getBoundingClientRect');
+  if (typeof boundingFn === 'function') {
     try {
-      const raw = node.getBoundingClientRect();
+      const raw = boundingFn.call(node);
       // 零面积盒（桩/零矩形）不当作节点真实几何：穿透到 doc._layoutProvider 继续查找；
       // 已归一化为空盒且无 provider 时仍返回该空格盒，保持既有「无几何→永不命中」结果。
       if (raw && typeof raw === 'object') {
         const probe = normalizeLayoutBox(raw);
-        if (probe && probe.width === 0 && probe.height === 0 && doc && doc._layoutProvider) {
-          const provided = queryLayoutProvider(doc._layoutProvider, node);
+        if (probe && probe.width === 0 && probe.height === 0 && provider) {
+          const provided = queryLayoutProvider(provider, node);
           if (provided) return provided;
         }
         return raw;
       }
     } catch { /* 忽略 */ }
   }
-  if (doc && doc._layoutProvider) return queryLayoutProvider(doc._layoutProvider, node);
+  if (provider) return queryLayoutProvider(provider, node);
   return null;
+}
+
+function lowerTagString(t) {
+  for (let i = 0; i < t.length; i += 1) {
+    const c = t.charCodeAt(i);
+    if (c >= 65 && c <= 90) return t.toLowerCase();
+  }
+  return t;
+}
+
+function tagLowerOf(node) {
+  let t;
+  try { t = node._tagLower; } catch { t = undefined; }
+  if (typeof t === 'string' && t !== '') return lowerTagString(t);
+  let tn;
+  try { tn = node.tagName; } catch { tn = undefined; }
+  if (typeof tn !== 'string' || tn === '') {
+    try { tn = node.nodeName; } catch { tn = undefined; }
+  }
+  return typeof tn === 'string' ? tn.toLowerCase() : '';
+}
+
+// `[hidden]` 属性（无显式 display 时）与 `input[type=hidden]` 剪枝。
+// 各来源独立 try/catch 隔离敌对 getter；`_attrs` 表与 hasAttribute 双路都查。
+function isHiddenNode(node, tag) {
+  try {
+    if (node._hidden === true) return true;
+  } catch { /* 敌对 getter 降级 */ }
+  let attrs;
+  try { attrs = node._attrs; } catch { attrs = undefined; }
+  let attrsHas = false;
+  if (attrs && typeof attrs === 'object') {
+    try {
+      const has = attrs.has;
+      if (typeof has === 'function') {
+        attrsHas = true;
+        if (attrs.has('hidden')) return true;
+      }
+    } catch { /* 同上 */ }
+  }
+  if (!attrsHas) {
+    try {
+      if (typeof node.hasAttribute === 'function' && node.hasAttribute('hidden')) return true;
+    } catch { /* 同上 */ }
+  }
+  if (tag === 'input') {
+    try {
+      const getter = attrs && typeof attrs === 'object' ? attrs.get : undefined;
+      const type = typeof getter === 'function' ? attrs.get('type') : undefined;
+      if (typeof type === 'string' && type.trim().toLowerCase() === 'hidden') return true;
+    } catch { /* 同上 */ }
+  }
+  return false;
+}
+
+function rootNodesOf(doc) {
+  if (isElementNode(doc)) return [doc];
+  const children = safeGetProp(doc, 'childNodes');
+  if (Array.isArray(children) && children.length > 0) return children;
+  const de = safeGetProp(doc, 'documentElement');
+  if (de && typeof de === 'object') return [de];
+  const body = safeGetProp(doc, 'body');
+  if (body && typeof body === 'object') return [body];
+  return null;
+}
+
+function finiteViewportNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (t === '') return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+/**
+ * 读取文档视口尺寸（CSS px）：候选依次为 `_viewport` / `viewport` /
+ * `defaultView`（含 `{width,height}` 与 `{innerWidth,innerHeight}` 形态）。
+ * 任一候选同时给出有限的宽与高时采用；都没有时返回 null（不做视口界限裁剪）。
+ * 敌对 getter 逐候选降级，绝不抛错穿透。
+ * @param {any} doc
+ * @returns {{ width: number, height: number }|null}
+ */
+export function readViewportSize(doc) {
+  if (!doc || typeof doc !== 'object') return null;
+  const candidates = [];
+  candidates.push(safeGetProp(doc, '_viewport'));
+  candidates.push(safeGetProp(doc, 'viewport'));
+  candidates.push(safeGetProp(doc, 'defaultView'));
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== 'object') continue;
+    let w = finiteViewportNumber(safeGetProp(cand, 'width'));
+    if (w === null) w = finiteViewportNumber(safeGetProp(cand, 'innerWidth'));
+    let h = finiteViewportNumber(safeGetProp(cand, 'height'));
+    if (h === null) h = finiteViewportNumber(safeGetProp(cand, 'innerHeight'));
+    if (w !== null && h !== null && w >= 0 && h >= 0) return { width: w, height: h };
+  }
+  return null;
+}
+
+function boxTransformOptions(box) {
+  if (!box || typeof box !== 'object') return {};
+  return {
+    percentBaseWidth: safeGetProp(box, 'width'),
+    percentBaseHeight: safeGetProp(box, 'height'),
+  };
+}
+
+/**
+ * 解析命中测试用 CSS transform 值（字符串、矩阵数组/对象或 `{matrix,pctW,pctH}` 记录）
+ * 为局部 6 元矩阵；与 `air-input` 的 `normalizeTransformMatrix` 共用同一规范解析器。
+ * @param {any} raw
+ * @param {{ width?: number, height?: number }} [box]
+ * @returns {number[]|null}
+ */
+export function parseHitTestTransformMatrix(raw, box) {
+  return normalizeTransformMatrix(raw, boxTransformOptions(box));
 }
 
 function boxExtrasOriginOf(extras) {
@@ -1228,53 +1415,16 @@ function boxExtrasOriginOf(extras) {
   return undefined;
 }
 
-function isTextNode(node) {
-  return !!node && typeof node === 'object' && node.nodeType === 3;
-}
-
 function isElementNode(node) {
-  return !!node && typeof node === 'object' && node.nodeType === 1;
+  return !!node && typeof node === 'object' && safeGetProp(node, 'nodeType') === 1;
 }
 
-/**
- * 对虚拟文档执行命中测试。
- * @param {{
- *   doc: object,
- *   x: number,
- *   y: number,
- *   getLayoutOf?: (node: object) => any,
- *   styleOf?: (node: object) => any,
- *   boxExtrasOf?: (node: object) => any,
- *   getBoxExtras?: (node: object) => any,
- *   sideTables?: object | (() => object),
- *   getSideTables?: () => object,
- * }} input `sideTables`/`getSideTables` 提供 transform 句柄侧表（`transform` / `transforms`）；
- * `boxExtrasOf`/`getBoxExtras` 提供含 `transformOrigin` 的旁路记录（次于样式内联原点）。
- * @returns {{ target: object, path: object[] }|null} `path` 为 `[documentElement..., target]` 元素链
- */
-export function hitTestDocument(input) {
-  if (!input || typeof input !== 'object') return null;
-  const doc = input.doc || input.rootDocument || input.root || null;
-  if (!doc || typeof doc !== 'object') return null;
-  const x = input.x;
-  const y = input.y;
-  if (typeof x !== 'number' || !Number.isFinite(x)) return null;
-  if (typeof y !== 'number' || !Number.isFinite(y)) return null;
-
-  const useDefaultLayout = typeof input.getLayoutOf !== 'function';
-  const layoutFn = useDefaultLayout
-    ? (node) => defaultGetLayoutOf(doc, node)
-    : input.getLayoutOf;
-  const styleFn = typeof input.styleOf === 'function' ? input.styleOf : defaultStyleOfNode;
-  const boxExtrasFn = typeof input.boxExtrasOf === 'function'
-    ? input.boxExtrasOf
-    : (typeof input.getBoxExtras === 'function' ? input.getBoxExtras : null);
-
+function resolveSideTablesFrom(input, doc) {
   let sideTables = null;
   try {
-    if (typeof input.getSideTables === 'function') sideTables = input.getSideTables();
-    else if (typeof input.sideTables === 'function') sideTables = input.sideTables();
-    else if (input.sideTables !== undefined) sideTables = input.sideTables;
+    if (input && typeof input.getSideTables === 'function') sideTables = input.getSideTables();
+    else if (input && typeof input.sideTables === 'function') sideTables = input.sideTables();
+    else if (input && input.sideTables !== undefined) sideTables = input.sideTables;
   } catch {
     sideTables = null;
   }
@@ -1286,7 +1436,7 @@ export function hitTestDocument(input) {
     // 不表示禁用侧表；需要完全禁用时请提交显式恒等侧表。函数形态与桥一致，
     // 调用异常时按无侧表隔离处理。
     try {
-      const attached = doc._transformSideTables;
+      const attached = safeGetProp(doc, '_transformSideTables');
       if (typeof attached === 'function') {
         const tables = attached();
         if (tables && typeof tables === 'object') sideTables = tables;
@@ -1297,6 +1447,31 @@ export function hitTestDocument(input) {
       sideTables = null;
     }
   }
+  return sideTables;
+}
+
+/**
+ * 唯一规范命中遍历：收集（或择优）点 (x, y) 处可命中的元素。
+ * `collectAll` 为真时把每个命中候选（含文本命中的父元素）压入 `state.candidates`；
+ * 始终维护层叠键最大的 `state.best`（同键按前序树序后者胜）。
+ * @param {object} doc
+ * @param {number} x
+ * @param {number} y
+ * @param {{ getLayoutOf?: Function, styleOf?: Function, boxExtrasOf?: Function, getBoxExtras?: Function, sideTables?: object|null, collectAll?: boolean }} options
+ */
+function runHitTest(doc, x, y, options) {
+  const useDefaultLayout = typeof options.getLayoutOf !== 'function';
+  const layoutFn = useDefaultLayout
+    ? (node) => defaultGetLayoutOf(doc, node)
+    : options.getLayoutOf;
+  const styleFn = typeof options.styleOf === 'function' ? options.styleOf : defaultStyleOfNode;
+  const boxExtrasFn = typeof options.boxExtrasOf === 'function'
+    ? options.boxExtrasOf
+    : (typeof options.getBoxExtras === 'function' ? options.getBoxExtras : null);
+  const sideTables = options.sideTables && typeof options.sideTables === 'object'
+    ? options.sideTables
+    : null;
+  const collectAll = options.collectAll === true;
 
   function safeStyle(node) {
     try {
@@ -1315,7 +1490,12 @@ export function hitTestDocument(input) {
       lastRawFirst = null;
       return null;
     }
-    return boxesFromRaw(raw);
+    try {
+      return boxesFromRaw(raw);
+    } catch {
+      lastRawFirst = null;
+      return null;
+    }
   }
 
   function safeBoxExtras(node) {
@@ -1342,7 +1522,7 @@ export function hitTestDocument(input) {
     const boxes = [];
     let rawFirst = null;
     const seen = new Set();
-    const limit = Math.min(raw.length, 64);
+    const limit = Math.min(raw.length, MAX_BOXES);
     for (let i = 0; i < limit; i += 1) {
       let item;
       try {
@@ -1581,9 +1761,10 @@ export function hitTestDocument(input) {
     return transformRectAabb(rect, transform.matrix);
   }
 
-  const state = { best: null };
+  const state = { best: null, candidates: collectAll ? [] : null, visited: 0, order: 0, onPath: new Set() };
   function consider(target, key, order) {
     if (!target || typeof target !== 'object') return;
+    if (state.candidates) state.candidates.push({ target, key, order });
     if (!state.best) {
       state.best = { target, key, order };
       return;
@@ -1594,26 +1775,89 @@ export function hitTestDocument(input) {
     }
   }
 
-  const orderRef = { value: 0 };
-
-  function visit(node, ctx, inheritedClip, overflowClip, cbOverflowClip) {
-    if (!node || typeof node !== 'object') return;
-    const nt = node.nodeType;
-    if (nt === 9 || nt === 11) {
-      const children = Array.isArray(node.childNodes) ? node.childNodes : [];
-      for (let i = 0; i < children.length; i += 1) {
-        visit(children[i], ctx, inheritedClip, overflowClip, cbOverflowClip);
+  function snapshotChildNodes(node) {
+    let children;
+    try {
+      children = node.childNodes;
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(children)) return null;
+    // 快照：遍历期间的 mutation（自适应布局回写/敌对 getter）不得改变本轮已开始的
+    // 子节点迭代；兄弟广度不设上限（总量由 MAX_VISITED 预算兜底）。
+    try {
+      const len = children.length;
+      if (typeof len !== 'number' || !Number.isFinite(len) || len < 0) return null;
+      const n = Math.floor(len);
+      if (n === 0) return null;
+      const snapshot = new Array(n);
+      let count = 0;
+      for (let i = 0; i < n; i += 1) {
+        try {
+          const child = children[i];
+          if (child !== null && child !== undefined && typeof child === 'object') {
+            snapshot[count] = child;
+            count += 1;
+          }
+        } catch { /* 稀疏/敌对索引跳过该槽 */ }
       }
+      snapshot.length = count;
+      return count > 0 ? snapshot : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function visitChildren(node, ctx, depth, inheritedClip, overflowClip, cbOverflowClip) {
+    const snapshot = snapshotChildNodes(node);
+    if (!snapshot) return;
+    if (state.onPath.has(node)) return;
+    state.onPath.add(node);
+    try {
+      for (let i = 0; i < snapshot.length; i += 1) {
+        visit(snapshot[i], ctx, depth + 1, inheritedClip, overflowClip, cbOverflowClip);
+      }
+    } finally {
+      state.onPath.delete(node);
+    }
+  }
+
+  function visit(node, ctx, depth, inheritedClip, overflowClip, cbOverflowClip) {
+    if (!node || typeof node !== 'object') return;
+    if (depth > MAX_CHAIN_DEPTH) return;
+    state.visited += 1;
+    if (state.visited > MAX_VISITED) return;
+    // 环防护仅用 onPath（祖先链）：自引用/互引在回到祖先时断环，不靠 MAX_VISITED 空转。
+    // 只有递归下行的节点进入 onPath（见 child 循环 / visitChildren），叶子零集合开销；
+    // 共享节点（同一节点挂在多个父下）按每个父上下文重新判定，最终按元素去重。
+    if (state.onPath.has(node)) return;
+    visitNode(node, ctx, depth, inheritedClip, overflowClip, cbOverflowClip);
+  }
+
+  function visitNode(node, ctx, depth, inheritedClip, overflowClip, cbOverflowClip) {
+    let nt;
+    try { nt = node.nodeType; } catch { nt = undefined; }
+    if (nt === 9 || nt === 11) {
+      visitChildren(node, ctx, depth, inheritedClip, overflowClip, cbOverflowClip);
       return;
     }
     if (nt === 8) return;
     const localChain = ctx.ctxLocal || null;
-    if (isElementNode(node)) {
+    if (nt === 1) {
+      const tag = tagLowerOf(node);
+      if (tag === 'template') return;
       const rawStyle = safeStyle(node);
       const info = readStyleInfo(rawStyle);
       if (info.displayNone) return;
-      orderRef.value += 1;
-      const myOrder = orderRef.value;
+      const displaySpecified = info.displaySpecified === true;
+      if (!displaySpecified && isHiddenNode(node, tag)) return;
+      if (info.displayContents === true) {
+        visitChildren(node, ctx, depth, inheritedClip, overflowClip, cbOverflowClip);
+        return;
+      }
+      if (NEVER_RENDERED_TAGS.has(tag)) return;
+      state.order += 1;
+      const myOrder = state.order;
       // 父级 flex/grid 解析：ctx.parentIsFlexGrid 为真时 static 项 zIndex 生效（CSS），
       // 仅补回被单样本 readStyleInfo 判零的项，不改其余语义。
       const effectiveZ = info.effectiveZ || resolveEffectiveZ(rawStyle, info, ctx.parentIsFlexGrid === true);
@@ -1662,8 +1906,8 @@ export function hitTestDocument(input) {
         consider(node, key, myOrder);
       }
 
-      const children = node.childNodes;
-      if (!Array.isArray(children) || children.length === 0) return;
+      const children = snapshotChildNodes(node);
+      if (!children) return;
       const clipX = ownOverflowClips.overflowClipX;
       const clipY = ownOverflowClips.overflowClipY;
       let childOverflow = inheritedOverflow;
@@ -1698,12 +1942,18 @@ export function hitTestDocument(input) {
         ctxLocal: childLocalChain,
         parentIsFlexGrid: isFlexGridContainerStyle(rawStyle),
       };
-      for (let i = 0; i < children.length; i += 1) {
-        visit(children[i], childCtx, clip, childOverflow, childCbOverflow);
+      if (state.onPath.has(node)) return;
+      state.onPath.add(node);
+      try {
+        for (let i = 0; i < children.length; i += 1) {
+          visit(children[i], childCtx, depth + 1, clip, childOverflow, childCbOverflow);
+        }
+      } finally {
+        state.onPath.delete(node);
       }
       return;
     }
-    if (isTextNode(node)) {
+    if (nt === 3) {
       const ownStyle = safeStyle(node);
       const info = ownStyle ? readStyleInfo(ownStyle) : null;
       if (info && info.displayNone) return;
@@ -1750,25 +2000,101 @@ export function hitTestDocument(input) {
     ctxLocal: null,
     parentIsFlexGrid: false,
   };
-  if (isElementNode(doc)) {
-    visit(doc, rootCtx, null, null, null);
-  } else {
-    const children = Array.isArray(doc.childNodes) && doc.childNodes.length
-      ? doc.childNodes
-      : (doc.documentElement ? [doc.documentElement] : []);
-    for (let i = 0; i < children.length; i += 1) visit(children[i], rootCtx, null, null, null);
+  const roots = rootNodesOf(doc);
+  if (roots) {
+    const list = roots.slice();
+    for (let i = 0; i < list.length; i += 1) visit(list[i], rootCtx, 0, null, null, null);
   }
+  return state;
+}
 
+/**
+ * 对虚拟文档执行命中测试。
+ * @param {{
+ *   doc: object,
+ *   x: number,
+ *   y: number,
+ *   getLayoutOf?: (node: object) => any,
+ *   styleOf?: (node: object) => any,
+ *   boxExtrasOf?: (node: object) => any,
+ *   getBoxExtras?: (node: object) => any,
+ *   sideTables?: object | (() => object),
+ *   getSideTables?: () => object,
+ * }} input `sideTables`/`getSideTables` 提供 transform 句柄侧表（`transform` / `transforms`）；
+ * `boxExtrasOf`/`getBoxExtras` 提供含 `transformOrigin` 的旁路记录（次于样式内联原点）。
+ * @returns {{ target: object, path: object[] }|null} `path` 为 `[documentElement..., target]` 元素链
+ */
+export function hitTestDocument(input) {
+  if (!input || typeof input !== 'object') return null;
+  const doc = input.doc || input.rootDocument || input.root || null;
+  if (!doc || typeof doc !== 'object') return null;
+  const x = input.x;
+  const y = input.y;
+  if (typeof x !== 'number' || !Number.isFinite(x)) return null;
+  if (typeof y !== 'number' || !Number.isFinite(y)) return null;
+
+  let state;
+  try {
+    state = runHitTest(doc, x, y, {
+      getLayoutOf: input.getLayoutOf,
+      styleOf: input.styleOf,
+      boxExtrasOf: input.boxExtrasOf,
+      getBoxExtras: input.getBoxExtras,
+      sideTables: resolveSideTablesFrom(input, doc),
+      collectAll: false,
+    });
+  } catch {
+    return null;
+  }
   if (!state.best) return null;
   const target = state.best.target;
   const path = [];
   let cur = target;
   let guard = 0;
-  while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+  while (cur && typeof cur === 'object' && safeGetProp(cur, 'nodeType') === 1 && guard < 100000) {
     path.push(cur);
-    cur = cur.parentNode;
+    cur = safeGetProp(cur, 'parentNode');
     guard += 1;
   }
   path.reverse();
   return { target, path };
+}
+
+/**
+ * 收集点 (x, y)（视口 CSS px，有限数）处可接收命中的元素，按层叠顺序
+ * 从最上层到最下层排序（元素唯一，文本命中归并到父元素）。
+ * 文档无布局盒/无根元素/敌对输入时返回 []，绝不抛错。
+ * @param {any} doc
+ * @param {number} x
+ * @param {number} y
+ * @returns {object[]}
+ */
+export function collectHitElementsAtPoint(doc, x, y) {
+  try {
+    if (!doc || typeof doc !== 'object') return [];
+    if (typeof x !== 'number' || !Number.isFinite(x)) return [];
+    if (typeof y !== 'number' || !Number.isFinite(y)) return [];
+    const state = runHitTest(doc, x, y, {
+      sideTables: resolveSideTablesFrom(null, doc),
+      collectAll: true,
+    });
+    if (!state.candidates || state.candidates.length === 0) return [];
+    const sorted = state.candidates.slice().sort((a, b) => {
+      const cmp = compareStackKeys(b.key, a.key);
+      if (cmp !== 0) return cmp;
+      return b.order - a.order;
+    });
+    const out = [];
+    const seen = new Set();
+    for (const c of sorted) {
+      const el = c.target;
+      if (el && typeof el === 'object' && !seen.has(el)) {
+        seen.add(el);
+        out.push(el);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
