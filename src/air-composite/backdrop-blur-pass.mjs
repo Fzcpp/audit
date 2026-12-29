@@ -2782,6 +2782,22 @@ export function createBackdropBlurPass(options = {}) {
     get disposed() {
       return disposed;
     },
+    // M153: lazily materialize the pass-owned pool for consumers that need it
+    // without passing an explicit fboPool (composite group execution). The
+    // pool stays owned/disposed by this pass; a GL that cannot create pool
+    // FBOs fails closed like any other default-executor call.
+    ensureFboPool() {
+      if (disposed) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.DISPOSED,
+          'createBackdropBlurPass: pass has been disposed',
+          {},
+          undefined,
+          Error,
+        );
+      }
+      return resolvePoolForCall(true);
+    },
     get fboPool() {
       return hasExplicitPool ? options.fboPool : ownedPool;
     },

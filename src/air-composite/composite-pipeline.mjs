@@ -643,9 +643,9 @@ export function createCompositePipeline(options = {}) {
 
   let handle = null;
   // M1474 group-FBO executor state: one layer compositor (group-layer
-  // beginGroup/endGroup over the shared FBO pool). Group execution requires
-  // an explicit caller pool or the backdrop pass pool; no pipeline-owned
-  // fallback pool is allocated.
+  // beginGroup/endGroup over the shared FBO pool). Group execution uses the
+  // caller pool or the backdrop pass's lazily materialized owned pool; no
+  // pipeline-owned fallback pool is allocated.
   let groupCompositor = null;
   let groupCompositorPool = null;
 
@@ -1927,9 +1927,27 @@ export function createCompositePipeline(options = {}) {
     if (options.fboPool !== undefined && options.fboPool !== null) return options.fboPool;
     const backdropPool = backdropPass ? backdropPass.fboPool : null;
     if (isValidFboPool(backdropPool)) return backdropPool;
-    // No caller/backdrop pool available: fail closed instead of silently
-    // allocating a pipeline-owned fallback pool. Group execution requires
-    // an explicit fboPool (or a backdrop pass that already owns one).
+    // M153: the backdrop pass allocates its owned pool lazily. Resolve it at
+    // group execution instead of allocating a pipeline-owned fallback pool;
+    // a GL that cannot create pool FBOs still fails closed as a contract
+    // error (no pipeline-owned fallback pool is created).
+    if (backdropPass && typeof backdropPass.ensureFboPool === 'function') {
+      let resolvedPool = null;
+      try {
+        resolvedPool = backdropPass.ensureFboPool();
+      } catch (err) {
+        const error = new RenderContractError([{
+          index: null,
+          nodeId: null,
+          field: 'fboPool',
+          reason: `applyGroups: failed to create group FBO pool: ${err && err.message ? err.message : String(err)}`,
+          valueSummary: null,
+        }], 1);
+        error.cause = err;
+        throw error;
+      }
+      if (isValidFboPool(resolvedPool)) return resolvedPool;
+    }
     throw new RenderContractError([{
       index: null, nodeId: null, field: 'fboPool',
       reason: 'applyGroups: an fboPool is required (pass options.fboPool or a backdrop pass with an owned pool); pipeline-owned fallback pools are not created',
