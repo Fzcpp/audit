@@ -272,13 +272,37 @@ test('M83: endpoint cache keeps interpolation values bit-identical across repeat
   const cc1b = interpolateCssColor('currentColor', '#0000ff', 0.5, { currentColor: '#ff0000' });
   assert.deepEqual(cc1, cc1b);
   assert.notDeepEqual(cc1, cc2);
-  // Embedded currentColor(...) without a context rejects (no cache freeze of
-  // any canonical-parser fallback); with a context it resolves via the
-  // context color.
-  assert.throws(() => interpolateCssColor('color-mix(in srgb, currentColor 50%, #0000ff)', '#000000', 0.5), RangeError);
+  // Embedded currentColor without a context rejects with the pre-round-3
+  // unsupported-or-invalid message (pinned exact text, P2-1) — no cache
+  // freeze; with a context it resolves via the context color.
+  assert.throws(
+    () => interpolateCssColor('color-mix(in srgb, currentColor 50%, #0000ff)', '#000000', 0.5),
+    (e) => e instanceof RangeError && e.message === 'interpolateCssColor(from): unsupported or invalid CSS color "color-mix(in srgb, currentColor 50%, #0000ff)"',
+    'embedded currentColor no-context keeps the base unsupported-or-invalid message',
+  );
   const embedded = interpolateCssColor('color-mix(in srgb, currentColor 50%, #0000ff)', '#000000', 0.5, { currentColor: '#ff0000' });
   assert.ok([...embedded].every(Number.isFinite));
-  assert.throws(() => interpolateCssColor('currentColor(#ff0000)', '#000000', 0.5), RangeError);
+  assert.throws(
+    () => interpolateCssColor('currentColor(#ff0000)', '#000000', 0.5),
+    (e) => e instanceof RangeError && e.message === 'interpolateCssColor(from): unsupported or invalid CSS color "currentColor(#ff0000)"',
+    'currentColor(...) no-context keeps the base unsupported-or-invalid message',
+  );
+  assert.throws(
+    () => parseCssColor('currentColor(red)'),
+    (e) => e instanceof RangeError && e.message === 'parseCssColor: unsupported or invalid CSS color "currentColor(red)"',
+    'parseCssColor embedded currentColor(...) keeps the base message',
+  );
+  assert.throws(
+    () => formatCssColor('currentColor(red)'),
+    (e) => e instanceof RangeError && e.message === 'formatCssColor: unsupported or invalid CSS color "currentColor(red)"',
+    'formatCssColor embedded currentColor(...) keeps the base message',
+  );
+  // Bare `currentColor` keeps its distinct requires-context message.
+  assert.throws(
+    () => parseCssColor('currentColor'),
+    (e) => e instanceof RangeError && e.message.includes('currentColor requires a currentColor context value'),
+    'bare currentColor keeps the requires-context message',
+  );
   // Invalid endpoints are never cached: repeat throws the same error,
   // and a later valid parse of a distinct string is unaffected.
   for (let i = 0; i < 3; i += 1) {
@@ -465,16 +489,24 @@ test('M83: TransitionManager tick clears only stale dirtyViews across shrinking 
   assert.equal(mgr.dirtyCount, 0);
   // Slots below the previous count are nulled (bounded clearing); slots at or
   // beyond `dirtyCount` are never read by consumers, so their stale refs are
-  // inert. The invariant pinned here: no live slot still points at a view.
+  // inert. The invariant pinned here: no live slot still points at a view,
+  // and after shrink-then-grow every slot at or beyond the live count up to
+  // the historical high-water mark is null (the null-fill/growth invariant
+  // the bounded clear relies on, P2-2).
   for (let k = 0; k < Math.max(wideCount, endCount); k += 1) {
     assert.equal(mgr.dirtyViews[k], null, `dirtyViews[${k}] cleared after idle tick`);
   }
   assert.ok(mgr.dirtyViews.length > 0);
-  // And a fresh transition after idle still routes dirty views correctly.
+  // Shrink-then-grow: a fresh transition after idle still routes dirty views
+  // correctly, and slots >= dirtyCount remain null within the live breadth.
   mgr.startProperty(v2, 4, 0, 5, '100ms linear', 300);
   mgr.tick(350);
   assert.equal(mgr.dirtyCount, 1);
   assert.equal(mgr.dirtyViews[0], v2);
+  const highWater = Math.max(wideCount, endCount, mgr.dirtyCount);
+  for (let k = mgr.dirtyCount; k < highWater; k += 1) {
+    assert.equal(mgr.dirtyViews[k], null, `dirtyViews[${k}] null beyond dirtyCount after shrink-then-grow`);
+  }
 });
 
 // ---------------------------------------------------------------------------

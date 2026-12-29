@@ -452,10 +452,6 @@ function parseCssColorInternal(input, currentColor, seen, label) {
   // rgb() token whose canonical parseColor then owns the outer grammar.
   let toParse = healed;
   const _hasCurrentColorToken = /currentcolor/i.test(toParse);
-  if (_hasCurrentColorToken && _CURRENT_COLOR_EMBEDDED_RE.test(toParse)
-    && (currentColor === undefined || currentColor === null)) {
-    throw new RangeError(`${label}: currentColor requires a currentColor context value`);
-  }
   if (_hasCurrentColorToken && currentColor !== undefined && currentColor !== null) {
     const resolved = resolveCurrentColor(currentColor, label, seen);
     const rgbTok = `rgb(${Math.round(resolved[0] * 255)} ${Math.round(resolved[1] * 255)} ${Math.round(resolved[2] * 255)} / ${resolved[3]})`;
@@ -465,11 +461,6 @@ function parseCssColorInternal(input, currentColor, seen, label) {
   if (canonical) {
     assertCanonicalStringStrict(text, label);
     return [clamp01(canonical.r), clamp01(canonical.g), clamp01(canonical.b), clamp01(canonical.a)];
-  }
-  if (_CURRENT_COLOR_EMBEDDED_RE.test(toParse)) {
-    // Embedded `currentColor(ctx)` without a context: the canonical parser
-    // resolves the function form on its own. Such strings are never cached
-    // (the endpoint-cache predicate skips them), so behavior is unchanged.
   }
   // The canonical named subset misses most of the 148 CSS named colors
   // this module has always accepted; resolve those through the canonical
