@@ -824,7 +824,12 @@ test('regression P1-2 png: evaluatePixelGate rejects forged/inconsistent stats',
   assert.equal(evaluatePixelGate({ ...base, inkMass: 1.5 }, loose).pass, false);
   assert.equal(evaluatePixelGate({ ...base, maxChannelDiff: 300 }, loose).pass, false);
   assert.equal(evaluatePixelGate({ ...base, diffPixels: 1001, diffRatio: 1 }, loose).pass, false);
-  assert.equal(evaluatePixelGate({ ...base, diffPixels: 1, diffRatio: 0.001 }, loose).pass, true);
+  // M27: a counted diff pixel with zero magnitudes is forged/inconsistent
+  // and fails closed; the consistent one-pixel shape passes. (The prior
+  // `{ diffPixels: 1, diffRatio: 0.001 }` with all-zero magnitudes was the
+  // fake-green this hardening removes.)
+  assert.equal(evaluatePixelGate({ ...base, diffPixels: 1, diffRatio: 0.001 }, loose).pass, false);
+  assert.equal(evaluatePixelGate({ ...base, diffPixels: 1, diffRatio: 0.001, maxChannelDiff: 1, inkMass: 1 / (255 * 1000), meanAbsDiff: 1 / (4 * 1000), tolerance: 0 }, loose).pass, true);
   assert.equal(evaluatePixelGate({ ...base, diffPixels: 2, diffRatio: 0.002, meanAbsDiff: -1 }, loose).pass, false);
   assert.equal(evaluatePixelGate({ ...base, totalPixels: 0 }, loose).pass, false);
 });

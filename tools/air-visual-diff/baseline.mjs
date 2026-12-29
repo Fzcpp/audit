@@ -252,8 +252,11 @@ export function compareToBaseline(current, baseline) {
     for (const field of ['diffPixels', 'diffRatio', 'inkMass', 'maxChannelDiff', 'hotspotTiles']) {
       const want = numOrNull(expected[field]);
       const got = numOrNull(entry[field]);
+      // M27: both-null is missing evidence, not a match. A baseline cell
+      // recorded without a measured number (or a current report that
+      // produced none) must drift, never agree vacuously.
       if (want === null || got === null) {
-        if (want !== got) cellReasons.push(`${key} ${field} baseline ${want ?? 'n/a'} != current ${got ?? 'n/a'}`);
+        cellReasons.push(`${key} ${field} baseline ${want ?? 'n/a'} != current ${got ?? 'n/a'} (missing evidence, fail-closed)`);
       } else if (want !== got) {
         cellReasons.push(`${key} ${field} baseline ${want} != current ${got}`);
       }

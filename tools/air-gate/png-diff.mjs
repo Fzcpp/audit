@@ -363,11 +363,51 @@ export function evaluatePixelGate(stats, thresholds = {}) {
   if (!stats || typeof stats !== 'object' || Array.isArray(stats)) {
     return { pass: false, reasons: ['missing diff stats'] };
   }
+  if (!thresholds || typeof thresholds !== 'object' || Array.isArray(thresholds)) {
+    return { pass: false, reasons: [`thresholds must be a plain object, got ${thresholds === null ? 'null' : typeof thresholds}`] };
+  }
+  // Threshold shape is validated up front (M27): unknown keys or limits
+  // outside their physical ranges fail closed instead of being silently
+  // ignored by check(). `maxDiffPixels` must be an integer >= 0,
+  // `maxDiffRatio`/`maxInkMass` in [0, 1], `maxChannelDiff` in [0, 255].
+  const PIXEL_THRESHOLD_LIMITS = Object.freeze({
+    maxDiffPixels: { integerOnly: true, min: 0, max: Number.POSITIVE_INFINITY },
+    maxDiffRatio: { integerOnly: false, min: 0, max: 1 },
+    maxChannelDiff: { integerOnly: false, min: 0, max: 255 },
+    maxInkMass: { integerOnly: false, min: 0, max: 1 },
+  });
+  for (const key of Object.keys(thresholds)) {
+    if (!(key in PIXEL_THRESHOLD_LIMITS)) {
+      reasons.push(`unknown threshold key: ${key}`);
+    }
+  }
+  for (const [key, limitSpec] of Object.entries(PIXEL_THRESHOLD_LIMITS)) {
+    const limit = thresholds[key];
+    if (limit === undefined) continue;
+    if (typeof limit !== 'number' || !Number.isFinite(limit) || limit < limitSpec.min || limit > limitSpec.max
+      || (limitSpec.integerOnly && !Number.isInteger(limit))) {
+      reasons.push(`threshold ${key} must be ${limitSpec.integerOnly ? 'an integer ' : 'a number '}in [${limitSpec.min}, ${limitSpec.max === Number.POSITIVE_INFINITY ? 'Infinity' : limitSpec.max}], got ${String(limit)}`);
+    }
+  }
+  if (reasons.length > 0) return { pass: false, reasons };
   const numericKeys = ['diffPixels', 'diffRatio', 'maxChannelDiff', 'inkMass', 'meanAbsDiff', 'totalPixels'];
   for (const key of numericKeys) {
     if (typeof stats[key] !== 'number' || !Number.isFinite(stats[key]) || stats[key] < 0) {
       reasons.push(`stats.${key} must be a finite number >= 0`);
     }
+  }
+  if (reasons.length > 0) return { pass: false, reasons };
+
+  // Optional `stats.tolerance` (present on computeDiffStats output): when
+  // supplied it must be a finite number in [0, 255]; when absent the gate
+  // assumes tolerance 0 for the cross-field consistency checks below.
+  // Sub-tolerance residue (diffPixels === 0 with positive magnitudes
+  // bounded by tolerance) is legitimate ONLY when tolerance > 0.
+  const statsTolerance = stats.tolerance === undefined || stats.tolerance === null
+    ? 0
+    : stats.tolerance;
+  if (typeof statsTolerance !== 'number' || !Number.isFinite(statsTolerance) || statsTolerance < 0 || statsTolerance > 255) {
+    reasons.push(`stats.tolerance must be a finite number in [0, 255], got ${String(stats.tolerance)}`);
   }
   if (reasons.length > 0) return { pass: false, reasons };
 
@@ -396,6 +436,60 @@ export function evaluatePixelGate(stats, thresholds = {}) {
     const expectedRatio = stats.diffPixels / stats.totalPixels;
     if (Math.abs(stats.diffRatio - expectedRatio) > 1e-9) {
       reasons.push(`stats.diffRatio ${stats.diffRatio} is inconsistent with diffPixels/totalPixels (${expectedRatio})`);
+    }
+  }
+  // Cross-field consistency (M27): the magnitude stats come from the same
+  // pixel loop as diffPixels, so a forged shape (damage magnitudes with
+  // no differing pixels, or differing pixels with no magnitude) must fail
+  // closed. These checks only add rejections.
+  // Sub-tolerance residue is legitimate: with tolerance T > 0 a pixel with
+  // max-delta <= T is not counted in diffPixels but still contributes to
+  // maxChannelDiff/inkMass/meanAbsDiff. The residue is bounded by T per
+  // pixel: maxChannelDiff <= T, inkMass <= T/255 (when diffPixels === 0,
+  // every pixel contributes <= T to sumMaxDiff), meanAbsDiff <= T. When
+  // T === 0 (the default when `stats.tolerance` is absent) any positive
+  // magnitude with diffPixels === 0 is inconsistent.
+  // With diffPixels > 0: every counted pixel has max-delta > T (>= 1 when
+  // T is an integer count; >= floor(T)+1 in general, bounded below by
+  // T + epsilon — use the safe universal floor of 1 scaled: min per-pixel
+  // max-delta > T, so sumMaxDiff > diffPixels * T and also >= diffPixels
+  // when T >= 0 with integer pixel deltas: a counted pixel's max-delta is
+  // an integer > T, hence >= floor(T)+1 >= 1). Hence:
+  //   inkMass    in [diffPixels*floor(T+1)... ] — use [diffPixels/(255*N), diffPixels/N]
+  //              widened only by the sub-tolerance residue of uncounted
+  //              pixels: upper bound becomes diffPixels/N + T/255.
+  //   meanAbsDiff upper bound: (255*diffPixels + T*(N-diffPixels))/N.
+  // The lower bounds use only counted pixels (>= 1 each), so sub-tolerance
+  // residue can only increase the observed magnitudes above them.
+  if (Number.isInteger(stats.diffPixels) && Number.isInteger(stats.totalPixels) && stats.totalPixels > 0) {
+    const T = statsTolerance;
+    const N = stats.totalPixels;
+    if (stats.diffPixels === 0) {
+      if (T === 0) {
+        if (stats.maxChannelDiff > 0) reasons.push(`stats.maxChannelDiff ${stats.maxChannelDiff} is inconsistent with diffPixels 0 at tolerance 0`);
+        if (stats.inkMass > 0) reasons.push(`stats.inkMass ${stats.inkMass} is inconsistent with diffPixels 0 at tolerance 0`);
+        if (stats.meanAbsDiff > 0) reasons.push(`stats.meanAbsDiff ${stats.meanAbsDiff} is inconsistent with diffPixels 0 at tolerance 0`);
+      } else {
+        if (stats.maxChannelDiff > T) reasons.push(`stats.maxChannelDiff ${stats.maxChannelDiff} exceeds tolerance ${T} with diffPixels 0 (sub-tolerance residue bound)`);
+        if (stats.inkMass > T / 255 + 1e-12) reasons.push(`stats.inkMass ${stats.inkMass} exceeds tolerance/255 ceiling ${T / 255} with diffPixels 0`);
+        if (stats.meanAbsDiff > T + 1e-9) reasons.push(`stats.meanAbsDiff ${stats.meanAbsDiff} exceeds tolerance ${T} with diffPixels 0`);
+      }
+    } else {
+      if (stats.maxChannelDiff <= T) reasons.push(`stats.maxChannelDiff ${stats.maxChannelDiff} is inconsistent with diffPixels ${stats.diffPixels} at tolerance ${T} (a counted pixel exceeds tolerance)`);
+      if (stats.inkMass <= 0) reasons.push(`stats.inkMass ${stats.inkMass} is inconsistent with diffPixels ${stats.diffPixels}`);
+      if (stats.meanAbsDiff <= 0) reasons.push(`stats.meanAbsDiff ${stats.meanAbsDiff} is inconsistent with diffPixels ${stats.diffPixels}`);
+      const maxInkForDiff = stats.diffPixels / N + (T > 0 ? ((N - stats.diffPixels) * T) / (255 * N) : 0);
+      if (stats.inkMass > maxInkForDiff + 1e-12) reasons.push(`stats.inkMass ${stats.inkMass} exceeds diffPixels/totalPixels ceiling ${maxInkForDiff} (inconsistent)`);
+      const minInkForDiff = stats.diffPixels / (255 * N);
+      if (stats.inkMass < minInkForDiff - 1e-12) reasons.push(`stats.inkMass ${stats.inkMass} is below diffPixels/(255*totalPixels) floor ${minInkForDiff} (inconsistent)`);
+      const maxMeanForDiff = (255 * stats.diffPixels + (N - stats.diffPixels) * (T > 0 ? T : 0)) / N;
+      if (stats.meanAbsDiff > maxMeanForDiff + 1e-9) reasons.push(`stats.meanAbsDiff ${stats.meanAbsDiff} exceeds 255*diffPixels/totalPixels ceiling ${maxMeanForDiff} (inconsistent)`);
+      const minMeanForDiff = stats.diffPixels / (4 * N);
+      if (stats.meanAbsDiff < minMeanForDiff - 1e-12) reasons.push(`stats.meanAbsDiff ${stats.meanAbsDiff} is below diffPixels/(4*totalPixels) floor ${minMeanForDiff} (inconsistent)`);
+      if (stats.maxChannelDiff > 0) {
+        const minInkFromMax = stats.maxChannelDiff / (255 * N);
+        if (stats.inkMass < minInkFromMax - 1e-12) reasons.push(`stats.inkMass ${stats.inkMass} is below maxChannelDiff/(255*totalPixels) floor ${minInkFromMax} (inconsistent)`);
+      }
     }
   }
   if (reasons.length > 0) return { pass: false, reasons };
