@@ -118,9 +118,28 @@ export function createMediaTracker(options = {}) {
   }
 
   function update() {
+    // One viewport fetch per update: evaluate() reads getViewport() itself,
+    // so the common no-flip resize (host.resize with unchanged media state)
+    // evaluated every tracked list against a fresh copy. Fetch once here
+    // and evaluate every list against that snapshot; a throwing getter
+    // fails closed to `false` exactly as evaluate() did per list.
+    let viewport = null;
+    let viewportFailed = false;
+    try {
+      viewport = getViewport();
+    } catch {
+      viewportFailed = true;
+    }
     const changed = [];
     for (const mql of lists) {
-      const next = evaluate(mql.media);
+      let next = false;
+      if (!viewportFailed) {
+        try {
+          next = Boolean(evaluateMediaQuery(mql.media, viewport));
+        } catch {
+          next = false;
+        }
+      }
       if (next !== mql.matches) {
         mql.matches = next;
         changed.push(mql);

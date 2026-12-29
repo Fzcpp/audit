@@ -99,6 +99,10 @@ function inspectValue(value, depth, ancestors) {
 
 function inspectTop(value) {
   try {
+    // Primitives (and functions, whose inspect branch returns before the
+    // cycle set is consulted) never touch the ancestor set, so they skip
+    // the per-argument Set allocation on the formatting hot path.
+    if (value === null || typeof value !== 'object') return inspectValue(value, 0, null);
     return inspectValue(value, 0, new Set());
   } catch {
     return '[unprintable]';
@@ -160,32 +164,37 @@ export function formatConsoleArgs(args) {
     }
     let argIndex = 1;
     let result = '';
-    let i = 0;
-    while (i < first.length) {
-      const ch = first[i];
-      if (ch !== '%' || i + 1 >= first.length) {
+    // Plain messages (no '%' anywhere) skip the per-character scan.
+    if (first.includes('%')) {
+      let i = 0;
+      while (i < first.length) {
+        const ch = first[i];
+        if (ch !== '%' || i + 1 >= first.length) {
+          result += ch;
+          i += 1;
+          continue;
+        }
+        const specifier = first[i + 1];
+        if (specifier === '%') {
+          result += '%';
+          i += 2;
+          continue;
+        }
+        if (isConsoleSpecifier(specifier)) {
+          if (argIndex < list.length) {
+            result += formatForPlaceholder(specifier, list[argIndex]);
+            argIndex += 1;
+          } else {
+            result += `%${specifier}`;
+          }
+          i += 2;
+          continue;
+        }
         result += ch;
         i += 1;
-        continue;
       }
-      const specifier = first[i + 1];
-      if (specifier === '%') {
-        result += '%';
-        i += 2;
-        continue;
-      }
-      if (isConsoleSpecifier(specifier)) {
-        if (argIndex < list.length) {
-          result += formatForPlaceholder(specifier, list[argIndex]);
-          argIndex += 1;
-        } else {
-          result += `%${specifier}`;
-        }
-        i += 2;
-        continue;
-      }
-      result += ch;
-      i += 1;
+    } else {
+      result = first;
     }
     const rest = [];
     while (argIndex < list.length) {
