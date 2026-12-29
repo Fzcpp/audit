@@ -194,7 +194,11 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
 
 // M58: prebuilt required-export lookup sets, keyed by profile name.
 // The profile objects themselves are frozen (not extensible), so the sets
-// live in this private map and are never exposed.
+// live in this private map and are never exposed. The sets are shared
+// read-only across calls: resolveExpectedExports copies-on-write (a fresh
+// Set) before merging caller-supplied extra exports, so a profile-only
+// call never allocates and one caller's extras can never widen the
+// process-wide required set for later callers.
 const WASM_PROFILE_REQUIRED_SETS = Object.freeze(
   Object.fromEntries(
     Object.entries(WASM_EXPORT_PROFILES).map(([name, profile]) => [name, new Set(profile.requiredExports)]),
@@ -342,22 +346,29 @@ function resolveExpectedExports(options) {
       throw optionError(`options.profile must be one of ${WASM_PROFILE_NAMES.join(', ')}, got ${describeValue(options.profile)}`);
     }
     profileName = options.profile;
-    // Copy-on-write: the frozen profile list itself is never copied when no
-    // extra exports are merged (the common boot/prewarm hot path).
+    // Copy-on-write: the frozen profile list and the shared prebuilt set
+    // are only read (never copied) when no extra exports are merged
+    // (the common boot/prewarm hot path).
     expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports;
     expectedSet = WASM_PROFILE_REQUIRED_SETS[profileName];
   }
   if (options.expectedExports !== undefined) {
     const extra = normalizeExpectedExportsList(options.expectedExports, 'options.expectedExports');
     if (expectedNames) {
+      // Copy-on-write: the shared prebuilt set must never be mutated by
+      // merging caller extras, otherwise one caller's required names
+      // permanently widen the profile set for every later call in this
+      // process and the missing-export check fails open (M58 review P1).
+      const mergedSet = new Set(expectedSet);
       const merged = [...expectedNames];
       for (const name of extra.names) {
-        if (!expectedSet.has(name)) {
-          expectedSet.add(name);
+        if (!mergedSet.has(name)) {
+          mergedSet.add(name);
           merged.push(name);
         }
       }
       expectedNames = merged;
+      expectedSet = mergedSet;
     } else {
       expectedNames = extra.names;
       expectedSet = extra.seen;

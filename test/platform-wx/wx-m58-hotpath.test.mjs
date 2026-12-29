@@ -112,6 +112,8 @@ test('M58: cleanPackageWasmPath rejects illegal chars / whitespace tails / contr
 test('M58: profile required-set is prebuilt and shared; extra expectedExports still merge+dedup, profile stays frozen', () => {
   assert.ok(LOADER_SRC.includes('WASM_PROFILE_REQUIRED_SETS'), 'prebuilt sets map exists');
   assert.ok(LOADER_SRC.includes('expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports'), 'copy-on-write share kept');
+  assert.ok(LOADER_SRC.includes('const mergedSet = new Set(expectedSet);'), 'merge branch copies the shared set before adding extras');
+  assert.equal(LOADER_SRC.includes('expectedSet.add(name)'), false, 'shared prebuilt set is never mutated');
   assert.equal(Object.isFrozen(WASM_EXPORT_PROFILES['audit-layout-kernel']), true);
   assert.equal(Object.isFrozen(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS), true);
   const layout = fakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
@@ -128,6 +130,33 @@ test('M58: profile required-set is prebuilt and shared; extra expectedExports st
   const snapshot = [...AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS];
   validateWasmExports(layout, { profile: 'audit-layout-kernel', expectedExports: ['air_layout_abi_version'] });
   assert.deepEqual([...AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS], snapshot);
+});
+
+// M58 review P1-1 regression: merging an extra expectedExports name must not
+// mutate the shared prebuilt profile set. The same failing call must throw
+// WX_WASM_MISSING_EXPORTS on every consecutive repeat (fail-closed), and the
+// profile-only path must keep passing — including for the font profile, and
+// after a passing merge with a different extra name in between.
+test('M58 review P1-1: profile+expectedExports merge never poisons the shared required set (twice-throws regression)', () => {
+  const isMissing = (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_MISSING_EXPORTS';
+  const opts = { profile: 'audit-layout-kernel', expectedExports: ['no_such_export_xyz'] };
+  const layout = fakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
+  // the exact reproducing sequence from the review: call 1 and call 2 must
+  // both throw (pre-fix, call 2 silently returned).
+  assert.throws(() => validateWasmExports(layout, opts), isMissing, 'first failing call');
+  assert.throws(() => validateWasmExports(layout, opts), isMissing, 'second identical failing call must still throw');
+  assert.throws(() => validateWasmExports(layout, opts), isMissing, 'third identical failing call must still throw');
+  // profile-only still passes afterwards
+  assert.equal(validateWasmExports(layout, { profile: 'audit-layout-kernel' }), layout);
+  // passing merge with a different extra name must not poison either
+  assert.equal(validateWasmExports(layout, { profile: 'audit-layout-kernel', expectedExports: ['memory'] }), layout);
+  assert.throws(() => validateWasmExports(layout, opts), isMissing, 'still fail-closed after a passing merge');
+  // the other profile is independent and likewise fail-closed twice in a row
+  const fontOpts = { profile: 'audit-font-shaper', expectedExports: ['no_such_export_xyz'] };
+  const font = fakeExports(AUDIT_FONT_SHAPER_EXPORTS);
+  assert.throws(() => validateWasmExports(font, fontOpts), isMissing);
+  assert.throws(() => validateWasmExports(font, fontOpts), isMissing);
+  assert.equal(validateWasmExports(font, { profile: 'audit-font-shaper' }), font);
 });
 
 test('M58: build collision guards use prebuilt lowercase sets; canonical-path error text unchanged', () => {
