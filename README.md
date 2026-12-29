@@ -27,7 +27,7 @@
 
 - **最终交付与正式验收目标平台**：**微信小游戏合集**（普通分包，非小程序 `miniprogram`；ADR-025）。终态正式性能验收以微信 L4 真机为准（L3 模拟器仅作功能佐证），由用户主导模拟器/真机测试。
 - **同为终态一等宿主 + 日常主工作流**：**浏览器**。浏览器端终态也不靠 DOM 排版显示，而是同一引擎把像素画进 `<canvas>` 的 WebGL2 context。日常迭代与性能主口径按 **ADR-026** 回本机硬件 GPU `windowValid=true` 干净窗（不日常做微信校准）。
-- **当前会话级状态（2026-12-29）**：用户要求暂停新后台 Agent 并删除 40 分钟巡检 cron 以完成仓库理顺与路线对齐；恢复高并行需用户点名。性能硬门数值全部未放宽，**M1/M2 正式 `windowValid=true` 性能硬门尚未通过，当前 AIR1 vs 原版 DOM 正式 A/B 计时未产出**。
+- **当前会话级状态（2026-12-29）**：用户已授权恢复 Tower 高并行开发（40 分钟巡检 cron 已于此前删除，不恢复自动巡检）。当前波次为 M1–M18（M2/M3/M4/M6/M7 已合入 `audit-tower-base`，M8/M9 survey 结案，M1 返工中、M5/M13/M14 completed 待合入、M10–M12/M15–M17 在途），终态路线、M8/M9 结论与 flippy-knife 证据口径见 [`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md) §0.7。性能硬门数值全部未放宽，**M1/M2 正式 `windowValid=true` 性能硬门尚未通过，当前 AIR1 vs 原版 DOM 正式 A/B 计时未产出**。
 
 ## 2. 仓库与分支工作流（ADR-027）
 

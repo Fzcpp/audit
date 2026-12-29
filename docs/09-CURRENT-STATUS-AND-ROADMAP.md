@@ -25,7 +25,7 @@
 - **本机唯一开发目录（2026-12-29 用户拍板修订）**：`D:\Projects2027\lowpoly-game\audit`（外层 `lowpoly-game` 的标准 submodule 工作区，`origin` = `https://github.com/Fzcpp/audit.git`，仓根即 `package.json` 所在层级，内部路径不带 `audit/` 前缀）。日常直接在此切分支开发、`git push origin <分支>` 到 `Fzcpp/audit` 开 PR。**`D:\Projects2027` 顶层已无任何 `audit*` 目录**（`audit-inner`、`D:\Projects2027\audit` 独立克隆、旧 `audit-legacy-nested-git` 与全部 `audit-migration-*` 迁移目录均已清理）。
 - **外层总站关系（ADR-027）**：`lowpoly-game` 本地与线上 `main` 中 `audit` 为**标准 submodule gitlink**（`.gitmodules` 有 `[submodule "audit"]`）。日常引擎开发只往 `Fzcpp/audit` push 分支与开 PR，不在外层提交 `audit` gitlink；发布节点 checkout 到 `Fzcpp/audit` 远端已存在的提交后，由 Chief 在外层 bump gitlink 走外层 `Build check` PR 与 `Deploy game hub`。
 - **未合历史代码归档（【代码实证】）**：原保存在本地 bundle 与迁移目录的内容已全部推送到 GitHub `Fzcpp/audit` 远端 `archive/*` 分支并核对远端 sha 一致（本地备份文件随之删除）：`archive/tower-base-20261224-audit-subtree`（`0b7e4031`）、`archive/feat/flex-automatic-min-main-size-audit-and-f`（`6edfce51`）、`archive/feat/css-block-margin-collapse-and-inline-str`（`d26169a0`）、`archive/feat/backdrop-filter-pass-order-and-no-self-b`（`b234af7c`）、`archive/feat/air-only-18-cell-gameplay-comparison-vs`（`3027f9dd`，其首提交 `6e9d4cf2` 为子树快照、第二提交补入未入 git 的 driver 与探针脚本）、`archive/park-old-outer-audit-snapshot`（`5daa7b51`，含迁移前旧外层 `audit/` 工作树未提交内容快照）。其余历史本地分支 tip 经 GitHub API 核实均为远端已有 commit 对象。
-- **当前会话级暂停状态（非长期架构决策）**：2026-12-29 用户指示「不再开后台 Agent、暂停定时任务、手头事做完后交流」，随后指示先把仓库问题理顺并更新文档；40 分钟巡检 cron（`01MAXQ63BXC1S26CVDGC874353`）已删除，**当前 0 个后台 Agent 在跑**。恢复并行开发与巡检需用户点名。
+- **当前会话级暂停状态（非长期架构决策，2026-12-29 历史快照）**：2026-12-29 用户指示「不再开后台 Agent、暂停定时任务、手头事做完后交流」，随后指示先把仓库问题理顺并更新文档；40 分钟巡检 cron（`01MAXQ63BXC1S26CVDGC874353`）已删除。此后用户授权恢复 Tower 高并行开发（终态模型全速推进，见 §0.7.4 波次表），当前波次状态以 §0.7.4 为准，本行保留作时点留档。
 
 ### 0.3 终态目标 vs 过渡形态逐项对照（2026-12-29 `main` 实证）
 
@@ -74,9 +74,92 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 4. **Phase D 残余收尾**：统一 pass 图（#264）与 bundle/空裁剪修复（#265/#267）已合入；待收敛 renderer 内联 stencil 与 `stencil-clip.mjs` 临时双份、把 `texture-presenter` 并入 texture manager、补 stencil 深度>7/FBO mask 溢出层。
 5. **Phase E JS 死代码清扫：已完成（#274，删 372 文件、−178k 行）**；Phase F 剩余为 F-2（mountir/M1 门去留）、R-5（Web 预烘焙默认）、R-6（assembly 层默认收紧）、T-1/T-2（见 §0.1b）。
 6. **预烘焙默认收尾：wx 侧已完成（#282 APR1、#288 FontAsset），Web 侧未做（R-5）**；模板默认/直载（T-1/T-2）未做；微信模拟器/真机 L3/L4 验收等用户点名主导（当前 wx 全链仅 L1）【代码实证】。
-7. **Phase G（终态愿景方向，ADR-030：重 Rust 轻 JS）**：终态计算与状态内核收敛 Rust→wasm 持久核心、JS 仅宿主薄壳。近端可启动：① 现有双 wasm 切 `.wasm.br`（实测 raw 790,805→Brotli 231,843 B；176,642→Brotli 62,587 B，共省约 673KB 盘占）并实测 WXWebAssembly 原生解压与浏览器路径；② 真实 Chrome `lastFrame` 分段 CPU profiling（冷挂载/稳定帧）定位 JS 热点；③ 按热点逐个做 Rust 迁移 PoC（候选：style resolver/cascade + StyleRecord v2、render-plan/实例批数据准备），每步跑 parity/像素/性能/冷启动实测，不搞一次性全量重写。详见 ADR-030。
+7. **Phase G（终态愿景方向，ADR-030：重 Rust 轻 JS）**：终态计算与状态内核收敛 Rust→wasm 持久核心、JS 仅宿主薄壳。近端可启动：① 现有双 wasm 切 `.wasm.br`（实测 raw 790,805→Brotli 231,843 B；176,642→Brotli 62,587 B，共省约 673KB 盘占）并实测 WXWebAssembly 原生解压与浏览器路径；② 真实 Chrome `lastFrame` 分段 CPU profiling（冷挂载/稳定帧）定位 JS 热点；③ 按热点逐个做 Rust 迁移 PoC（候选：style resolver/cascade + StyleRecord v2、render-plan/实例批数据准备），每步跑 parity/像素/性能/冷启动实测，不搞一次性全量重写。详见 ADR-030 与本节 §0.7。
+
+### 0.7 终态路线图 / 愿景 / 预期与当前 Tower 波次（2026-12-29，基线 `9173dc54`，`audit-tower-base`）
+
+> 本节是用户口径里的「经常更新的路线/未来工作/愿景/预期」滚动记录入口（2026-12-29 用户要求：频繁更新 docs 记录 route / future work / vision / expectations）。数值硬门不新增、不放宽：以 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §3（H1–H8）与 §4 为准；终态蓝图以 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 为准；拍板理由以 [`DECISIONS.md`](DECISIONS.md) 为准。本节只登记方向、顺序与证据状态，不冒称未验证结果。基线 commit：本 Tower 波次基线 `audit-tower-base = 9173dc54`（`Merge branch 'feat/layout-kernel-residuals-finish-rust-abi'`，含 M2 `b926ee76`/`813f8133`）；`Fzcpp/audit main` wave3 坐标仍为 §0.1b 的 `91e94d153`（本节不回改历史快照）。
+
+#### 0.7.1 终态愿景（一句话与边界）
+
+- **愿景（ADR-030）**：持久 Rust 核心（`vnode/style/layout/render-plan` 常驻 wasm 线性内存）+ 零拷贝 typed-array ABI；JS 只留不可回避的宿主薄壳（WebGL2 `gl.*` 与 GLSL 编译、canvas 文字栅格、`wx.*`/DOM/事件/网络/FS 桥、游戏可见的最小 `VirtualDocument` 对象层）。新增引擎计算默认 Rust crate + wasm，禁止在 JS 重复实现同一计算。
+- **双端同核心（ADR-028）**：微信小游戏合集（普通分包）为最终交付与正式验收平台，以 L4 真机为准；浏览器为同核心一等宿主与日常主工作流（含像素/性能先行门），两端均不用浏览器 DOM 排版显示，像素都画进 `<canvas>` WebGL2。
+- **迁移纪律**：按真实 Chrome profiling 量热点、每步跑 parity/像素/性能/冷启门再切；不承诺 wasm 一定更小（`.wasm.br` + 胶水 vs minified JS + br 须双口径实测）；不做一次性全量重写；每个硬切 PR 同删被替代 JS 实现（蓝图 §1.2「不留双轨开关」），回滚靠 `git revert`。
+- **当前诚实基线**【代码实证】：布局 wasm 790,805 B / 37 exports / 0 imports；FontShaper wasm 176,642 B / 18 exports / 0 imports；引擎 bundle 4,017,320 B / 93 modules（仅官方硬限：主包 4 MiB / 总包 30 MiB / 独立分包 4 MiB，ADR-029）；全量 `node --test` 13,791 tests / 13,776 pass / 15 skipped / 0 fail（§0.1b 口径）。**没有任何 `windowValid=true` 正式窗证据表明当前引擎比原版 DOM 快；M1/M2 正式硬门未通过。**
+
+#### 0.7.2 性能路线（顺序即优先级，按热点迁移，不按文件大小）
+
+| 序 | 工作块 | 内容与验收要点 | 状态（2026-12-29） |
+|---|---|---|---|
+| P0 | 测量地基（先量后改） | 硬件 GPU 干净窗分段计时（`frameMs/layoutMs/planMs/buildMs/glUploadMs/drawMs/backdropMs/wallToSettled`，不可测诚实 `null`）+ flippy-knife 式 10Hz HUD 压力夹具 + ABBA 配对（原版 DOM 臂 × AIR 臂，n≥15）；SwiftShader 参考窗只作参考、不得升格为正式门 | M16 在途（`perf-harness-hardware`，第一/三项任务已标 done、待评审合入；见 §0.7.4） |
+| P1 | 样式内核（Rust style kernel） | 选择器匹配 + 级联 + `StyleRecord v2` 128 字行 + 12 类 typed side 表进 Rust 持久核心；APR1 原生解码为规则输入；bucket 索引消灭 O(节点×规则) 线性扫 | 设计已结（M8 survey merged）；PoC 在途（M15 `rust-style-kernel-poc`，见 §0.7.3） |
+| P2 | render-plan 内核（Rust instance-prep → plan-core） | 先 instance-prep 切片（plan 快照 → 44f 实例缓冲 + clip/grad 表 + batch 表 + 脏字节区间，纯数值可逐字节 parity），再 plan-core 子集（树遍历/几何/裁剪/paint-order/字形项发射）；布局既有 `paint_order`/`clip_resolve` 复用不重写 | 设计已结（M9 survey merged）；PoC 在途（M17 `rust-render-plan-poc`） |
+| P3 | 增量布局与持久会话 | JS 桥消费 `StyleRecord v2` 字 + typed side 表，走持久 Rust 布局会话 + `air_layout_apply_delta` 增量路径，全量 `set_tree` 只作正确性基线回退 | M1 在途返工（`layout-v2-consumer` r2，见 §0.7.4）；M13 已完成（engine 缓存不再对 v2 盲） |
+| P4 | GL 状态与脏区间上传（JS 宿主薄壳内） | 活渲染器接 `gpu-uploader` 脏区间上传（消灭每帧全量 `bufferSubData(0,view)` 与 2 的幂 `bufferData` 重分配）；composite/group 去掉每帧全量 `getParameter` 状态快照，改引擎自持状态跟踪 | M10/M11 在途（见 §0.7.4） |
+| P5 | 预烘焙默认化收尾 | Web boot 默认直载预编译 `rules.apr1` + `keyframes.json`（+ FontAsset），默认 fail-closed 跳过运行期 CSS 收集/编译；模板去 `<style>` 注入（T-1）与模板 AIR1 直载（T-2）契约未明前不硬做 | M5 已完成待合入（`web-prebake-default`：browser-adapter 烘焙 + air-web-boot 默认 fail-closed，T-1/T-2 未尝试，原因如实登记）；wx 侧 #282/#288 已默认 |
+| P6 | 持久核心合流 | style / layout / render-plan 收敛同一持久 wasm 核心（单次实例化、共享线性内存、零拷贝行直读），删被替代 JS 计算同 PR；`.wasm.br` 打包（WXWebAssembly ≥2.14.0 原生解压，浏览器侧需解压路径实测） | 方向已定（ADR-030），排在 P1–P3 parity 门过之后；单 crate vs 多 crate 先例见 M8/M9（建议见 §0.7.3） |
+
+#### 0.7.3 M8 / M9 survey 结案要点（只读勘测，零代码，【代码实证】+ 纯 Node 探针）
+
+**M8 — Rust style/cascade 内核设计（merged survey，报告 `20261229-survey-style-rust-tower-survey-summary.md`）**：
+
+- 现行 JS 样式链：`resolver.mjs`（8,072 行，`computeElementEntry` :5058、`resolveTree` :7233、`resolveDirty` :7847、`expandDirty` :7643）+ `selector.mjs`（`matchSelector` :1631）+ `style-record-v2-emit.mjs`（`buildStyleRecordV2FromResolved` :1980 双发 v1+v2）+ `values.mjs`（6,053 行正典解析器）。
+- 纯 Node 合成探针（526 节点 / 12 规则，非浏览器、非正式窗）：冷全量 `resolveTree` 约 237–256 ms，暖缓存命中约 32–56 ms，单叶 `resolveDirty` 约 0.93–1.0 ms，`matchSelector` 约 1.23µs/规则次（12 规则时约占冷计算 3%，规则数增大时按 O(节点×规则) 线性增长——现行无 bucket 索引，APR1 的 `selectorBuckets` 解出但未用）。
+- 设计结论：新增 `air_style_*` ABI（同 crate `audit-layout-kernel` 单 wasm、0 imports、共享内存，layout 行在 wasm 内直读 style 行零拷贝）；规则原生吃 APR1 v1 字节；DOM 快照 SoA + 串池 intern；bucket 索引选择器匹配；Rust 级联 + v2 128 字行 + 12 类 side 表；增量 mutation ops + dirty 扇出与 JS `expandDirty` 同语义。首个 PoC 切片 = 全树 resolve parity（对 JS resolver 逐节点深等 + 两次运行逐字节确定性 + 变异负例有牙），不接运行链、不删 JS；第二切片增量 dirty；第三切片 facade 硬切并删 JS 级联/发射。收益数字只给 Node ABBA 预期区间并标注【估算/推断】，明确禁止换算成浏览器时延。
+- 附带发现三条：v2 paint 枚举字 86–88/107 有声明有解码无发射（M6 合入后是否已补齐须以 M6 合入树为准，本节不重断言）；`docs/00` §0.1 过渡期行曾滞后（本节 §0.7 与 §0.1b 已是现行口径）；APR1 `selectorBuckets` 未被 resolver 使用。
+
+**M9 — Rust render-plan/instance-prep 设计（merged survey，报告 `20261229-survey-render-plan-rust-tower-survey-summary.md`）**：
+
+- 现行 JS 链热点（机制【代码实证】，耗时占比【未证实待验】）：`render-plan.mjs`（11,163 行）`emitItem` 每项建对象 + 7–15 次数组克隆（19 处调用点）；`normalizeStyle` 每计划每节点重跑；默认 transition 注册表使每节点每计划都跑 `captureTransitionComputed` + `advance`（无 transition 的节点也不跳过）；每帧 `packRenderPlan` 新分配 `Float32Array`；渲染器每 `drawPlan` 重算 `groupInstances` batch（即使计划被缓存复用）；共享 WebGL2 flippy 路径每 tick 最多 3 次全量 GL 状态快照（约 20 次 `getParameter`）+ 4 次恢复。
+- flippy-knife 压力面【代码实证】：Three.js rAF 循环；`updateHud()` 以 10Hz（`hudClock >= 0.1s`）写大量 `textContent`/`classList`/`innerHTML`（含每 tick 的 `hud-badges.innerHTML`）；CSS 含渐变、`backdrop-filter: blur(5px)`、box-shadow×16、transitions 多处、`@keyframes`、3 条 `::after`、transform/opacity。每次 HUD 写 → DOM 脏 → resolver 重算 → provider token 变 → 缓存计划失效 → 10Hz 全量重建；有在跑 animation/transition 时每帧强制重建。
+- **flippy-knife CPU profile 证据口径（本节如实登记，不放大）**：mission 上下文记录 2026-12-29 profiling 脚本（`profile-flippy*.mjs` 等，产物在仓外 `verify-output/`，不入库）测得 JS 侧 `buildMs` 量级 ~17 ms（HUD 更新帧）、解析/布局侧（任务单原文「JS resolver 90 ms layout」）为 JS 层成本主池；M9 survey 本身未跑浏览器，上述 ms 为【报告实测（仓外脚本，转引）】非正式窗，窗口有效性为 `windowValid=false` 参考窗，**不得**写成正式 A/B 或硬门通过。精确分项（`emitItem` 自耗时、transition 采样占比、GL 快照计数）须在 P0 硬件窗基线冻结后才可定量归因【未证实待验，验证入口：M16 harness + 本机硬件 GPU 干净窗】。
+- 设计结论：首切片 instance-prep（计划快照 → 44f 实例缓冲 + clip/grad 表 + batch 表 + 脏区间，纯数值逐字节 parity，独立于 style 内核）；第二切片 plan-core 子集（flippy 菜单/对局：盒面/渐变/纹理 quad/字形项/伪元素，输入 v2 行 + side 表 + layout 富输出行）；不支持特性 fail-closed 计数回退、切完无永久双开关。增量契约：mask 区分 STRUCT/STYLE_PAINT/STYLE_LAYOUT/LAYOUT_BOX/TEXT/TIME_SAMPLE 等，只重建受影响区间，增量输出须与全量逐字节一致（随机脏序 fuzz ≥10k 为门）。GL 状态快照与 batch 每帧重算是独立宿主成本，须与计划迁移分开修（对应本波 M10/M11）。
+
+#### 0.7.4 当前 Tower 波次状态（2026-12-29 快照，基线 `9173dc54`）
+
+状态以 Tower mission 台账为准（`merged` = 已合入 `audit-tower-base`；`completed` = worker 已交卷待评审/待合入；`active` = 在途）。本表只登记状态，不预写待合入项的收益。
+
+| Mission | 标题 | 状态 | 一句话口径 |
+|---|---|---|---|
+| M1 | layout-v2-consumer | 🟡 active（r2 返工） | `rust-layout.mjs` 热路径切 v2 字 + typed side 表、持久会话 + `air_layout_apply_delta`；四项任务已标 done 待评审结论 |
+| M2 | layout-kernel-residuals | ✅ merged | Rust ABI v2 残余收尾（empty-cells/wrapper chrome/scroll/ellipsis+pct flags/数值 vertical-align），`813f8133` + 评审修复 `b926ee76`，已在基线 `9173dc54` |
+| M3 | render-stencil-overflow | ✅ merged | stencil 深度溢出/FBO mask + 单一 stencil 路径（`7d9c000d`） |
+| M4 | texture-manager-merge | ✅ merged | texture-presenter 独立上传/quad 并入 texture manager（`debed066`） |
+| M5 | web-prebake-default | ✅ completed（待合入） | Web boot 默认预编译 rules/keyframes fail-closed（commit `2e6b3d60`，定向 531/531 + 990/990；全量 13,817 tests 有 6 红：5 项无关 flaky + M310 竞态，隔离复跑通过——以评审合入时重跑为准）；T-1/T-2 契约未明未做 |
+| M6 | style-v2-representability | ✅ merged | 关闭 v2 发射可表示性缺口（非线性 % min/max/clamp、背景 % offset、% border-spacing），`5600a81e` |
+| M7 | platform-dead-code | ✅ merged | 删 `getIsolatedWebGL2Context` 死 API 与平台残留（`c6cd01f1`） |
+| M8 | survey-rust-style-kernel | ✅ merged（survey 结案） | 只读设计，见 §0.7.3 |
+| M9 | survey-rust-render-plan | ✅ merged（survey 结案） | 只读设计，见 §0.7.3 |
+| M10 | renderer-dirty-vbo | 🟡 active | 脏区间 VBO 上传 + 渲染器状态/分配热路径（接 `gpu-uploader`、留存缓冲、删全帧快照） |
+| M11 | gl-state-composite | 🟡 active | composite/group 去每帧全量 GL 快照，改引擎自持状态跟踪 |
+| M12 | render-plan-v2 | 🟡 active | `render-plan.mjs` 样式读切 v2 行 + typed side 表（v2-null 节点保留回退） |
+| M13 | engine-v2-cache | ✅ completed（待合入） | 修 `engine.mjs` 缓存对 v2/side 表盲区（M1 评审 P2-4 后续） |
+| M14 | host-shim-hotpath | ✅ completed（待合入） | `VirtualDocument`/DOM shim 热路径削分配（`textContent`/`classList.toggle`/`style` 写/`innerHTML`） |
+| M15 | rust-style-kernel-poc | 🟡 active | 新 crate `crates/audit-style-kernel`（原型，可后并入 layout crate）：APR1 解码 + bucket 选择器 + 级联 + v2 行切片，Node parity vs JS resolver（M8 §3.2 切片 1） |
+| M16 | perf-harness-hardware | 🟡 active | 分段计时落盘（不可测 `null`）+ flippy 式 10Hz HUD 压力夹具 + ABBA runner 文档/测试（本波任务 1–3 已标 done，待评审） |
+| M17 | rust-render-plan-poc | 🟡 active | 新 crate `crates/audit-render-plan-kernel`：几何/裁剪/paint-order/实例打包切片，parity vs JS `emitItem`（M9 PoC-1 精神，独立 crate 先行） |
+| M18 | docs-roadmap-vision | 🟡 active（本节） | 本节：滚动记录愿景/路线/预期/波次 |
+
+下一批候选（待 P0 基线与 M15/M17 parity 门结果决定顺序，不在本节预排工期）：style 内核第二切片（增量 dirty）、render-plan plan-core 子集扩面、M1/M12 消费者切换收尾后删 v1 80 字消费者与 `BoxExtras`/side getter、T-1/T-2 模板契约、`.wasm.br` 双端加载实测。
+
+#### 0.7.5 测量与门禁工作流（渠道口径，2026-12-29）
+
+- **GitHub Actions 只跑构建/部署类轻门**：`pr-gate.yml` 三检查（`scope-guard` + `directed-tests` + `kernel-gate` cargo/wasm 导出冒烟）、`notify-hub.yml`、总站 `Deploy game hub`——即 PR 合入准入与发布部署渠道，**不跑浏览器干净窗计时与像素正式门**。
+- **正式性能/像素门在本机与腾讯云主动周期跑**：本机硬件 GPU `windowValid=true` 干净窗（ADR-026，ABBA 配对、持锁纪律见 [`00`](00-VISION-AND-BOUNDARIES.md) §3.1 与 AGENTS §5）；腾讯云 `audit-tencent` 只跑纯 Node 全量与单实例 Chromium 参考门（不占本机锁/槽，AGENTS §5A）。正式门必须本机出、云端只作交叉验证，禁止把云端 SwiftShader 参考窗数字升格为正式结论。
+- **节奏**：合入批次后、里程碑门前主动跑一轮（不是等 CI 红了才跑）；每次正式窗报告原始元数据（`windowValid` 全项、`frameMs` 与总墙钟双口径、GL 计数归属剔除 Three、`tierCounts`）随证据入仓，参考窗如实标 `windowValid=false, perfClaim=false`。
+
+#### 0.7.6 「超越原生 DOM」的预期与判定准则（目标态，不冒称已达）
+
+超越原版 DOM 指的是在**等价正确性**前提下综合成本更低，而不是单点数字好看：
+
+1. **正确性不让步**：对原版 Chrome 盒 ≤0.5px、`inkMassMax=0.15`/`paintMax=0.005`/`blobMax=16`/`inkMax=0.5` 不放宽（`00` H4）；DOM 桥 P0 行为对拍、9 款 `pageerror=0`（M2 门）；golden 只来自原版 Chrome（H3）；DPR 2x/220 万像素不压（H2）。
+2. **双口径都赢才算赢**：`windowValid=true` 同环境 ABBA 下峰值 `frameMs` 与点击→完整上屏总墙钟同时优于原版 DOM 臂（M1 ≤20 ms 挂载、M2 冷卡组 ≤20–25 ms 且总墙钟 ≤40–50 ms），且 `tierCounts` 证明目标场景真跑在 L1/L2 而非偷偷回退 L3；分片把单帧做低不算赢（H6）。
+3. **结构性赢面来自消灭税目**：运行期零逐节点级联与零 `metaOf` 拼键（离线 IR 直给字段）、零逐帧 `collect` 新建 item（保留态实例 + 增量脏区间上传）、零 JS 测宽回退与猜宽（Rust 度量/FontAsset 同源）、冷启动成本单列 `bootPrewarmMs` 不藏进 ≤20 ms 门（ADR-025）。任一税目未消灭干净，就不得宣称结构性超越，只能说局部优化。
+4. **终态验收分层**：浏览器硬件 GPU 正式窗先达标（日常主口径）→ 微信 L3 模拟器佐证功能行为 → L4 真机终验（用户主导）。当前三层正式证据均未齐【未证实待验】，本节不预写达标时间。
 
 ---
+
+> 本文回答三个问题：**当前主干真实做完了什么（真实落盘可核对）**、**当前所处的阶段（用户授权的持续自治高并行推进阶段，ADR-023）与 MS1 六道验收闸的历史/工具定位**、**下一阶段持续推进的方向与未通过的整体硬门**。
 
 > 本文回答三个问题：**当前主干真实做完了什么（真实落盘可核对）**、**当前所处的阶段（用户授权的持续自治高并行推进阶段，ADR-023）与 MS1 六道验收闸的历史/工具定位**、**下一阶段持续推进的方向与未通过的整体硬门**。
 >

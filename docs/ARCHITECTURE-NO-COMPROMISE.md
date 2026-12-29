@@ -30,6 +30,8 @@
 > - **M1496** 18 格对局 AIR vs 原版黄金图 Chrome 对拍：因采集墙钟过慢与超时已于 2026-12-29 由 Chief 标记 `paused`（worker `timed_out`），**18 格完整对拍未产出**。
 
 > **【ADR-030 终态愿景：重 Rust 轻 JS（2026-12-29 用户决策）】** 引擎终态的计算与状态内核（样式解析/级联、选择器匹配、`StyleRecord v2` 发射、布局、字形 shaping/度量、render-plan/打包/diff、几何/裁剪/SVG 序列化、实例批数据准备、图集/资源规划等）归入 Rust→WebAssembly，向「持久 Rust 核心（vnode/style/layout/render-plan 常驻 wasm 线性内存）+ 零拷贝 typed-array ABI」收敛；JS 只保留不可回避的宿主薄壳（WebGL2 `gl.*` 与 GLSL 编译、canvas 文字栅格、`wx.*`/DOM/事件/网络/FS 桥、游戏可见的最小 `VirtualDocument` 对象层）。新增计算逻辑默认 Rust crate + wasm，不在 JS 层重复实现；按真实 Chrome profiling 驱动分阶段迁移（先 `.wasm.br` + profiling 再逐热点 PoC），不承诺 wasm 一定更小、不做一次性全量重写。详见 ADR-030。
+>
+> **【2026-12-29 Tower 波次增补（M18，基线 `audit-tower-base = 9173dc54`；本条 supersede 上方状态栏中「Phase E JS 清扫在途 / 预烘焙默认未做」等当期表述，历史行保留作快照）】** 已合入 `audit-tower-base`：M2 布局内核残余（`813f8133`+`b926ee76`）、M3 stencil 深度溢出/单一路径（`7d9c000d`）、M4 texture-presenter 并入 texture manager（`debed066`）、M6 `StyleRecord v2` 发射可表示性缺口关闭（`5600a81e`）、M7 平台死代码 `getIsolatedWebGL2Context` 删除（`c6cd01f1`），以及只读 survey 结案 **M8**（Rust style/cascade 内核设计：`air_style_*` ABI + APR1 原生解码 + bucket 选择器 + 级联/v2/12 类 side 表，纯 Node 探针冷全量 resolve 约 237–256 ms/526 节点、选择器线性扫约占 3%）与 **M9**（Rust render-plan/instance-prep 设计：先 instance-prep 逐字节 parity 切片、再 plan-core 子集；机制证据含 `emitItem` 克隆、默认 transition 每节点采样、每帧 batch 重算、共享 GL 每 tick 最多 3 快照+4 恢复）。在途（不记为完成）：M1 布局 v2 消费者（r2 返工，持久会话 + `air_layout_apply_delta`）、M5 Web 预烘焙默认（completed 待合入，T-1/T-2 未做）、M10 脏区间 VBO、M11 GL 状态快照去除、M12 render-plan v2 消费者、M13 engine v2 缓存（completed 待合入）、M14 host shim 热路径（completed 待合入）、M15 `audit-style-kernel` PoC、M16 硬件 GPU 分段计时 + 10Hz HUD 压力 harness、M17 `audit-render-plan-kernel` PoC。flippy-knife 侧证据口径：仓外 profiling 脚本测得 JS `buildMs` ~17 ms（HUD 更新帧）与 JS resolver/layout 主池为【报告实测（仓外脚本转引）】、`windowValid=false` 参考窗；精确分项待 M16 硬件窗冻结后归因【未证实待验】。门禁渠道不变：GitHub Actions（`pr-gate.yml` 三检查 + `notify-hub.yml` + 总站 `Deploy game hub`）只跑构建/部署轻门，正式性能/像素门在本机硬件 GPU 与腾讯云主动周期跑（见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.7）。数值硬门零放宽，M1/M2 正式 `windowValid=true` 仍未通过。
 
 ## 目录
 
@@ -521,6 +523,8 @@ CI 现状（S4 §4：两 job、从不跑 Chrome/构建/像素、全量测试永�
 | grep 守卫 | CI 增加静态守卫脚本：①运行路径零 CSS 字符串二次解析（`cssText`/`getPropertyValue` 在 layout/render 路径零命中，函数级白名单除外且注明）；②布局零 hook 参数（`createJsLayout` 21 hook 名零命中）；③每属性 parser 唯一性（§3.2 归属表逐行建 grep）；④无 `fallback-policy`/`opt-in` 残留引用进运行路径（§6） |
 
 **测试删减/重写原则**（与 §6 退役联动）：(1) 只测已删代码的测试随代码删除（layout-l2 系 14、layout-l2-own 30、lk2 61、lk2-pool 8、layout-scheduler 38、field-mapper 26 个提及文件先归档差异再删，见 S2 §4）；(2) mock call-count 断言为主的用例（全域 call-count 220 文件/964 处）不逐一修补：能以像素/结构断言替换的替换，纯属内部接线证据的降为 smoke 并标注「非门禁」；(3) 新增用例必须能「删实现即转红」（变异负例纪律沿用 audit 既有 M344/M346 规则：自报 false 直接判冲突、缺通道绝不伪造 0）。
+
+> **【渠道口径订正（2026-12-29，用户决策；supersede 上表「浏览器像素门 job 进 CI 必需检查」「全量纯 Node 测试进 CI」的当期表述）】** GitHub Actions 只跑构建/部署类轻门：`pr-gate.yml` 三检查（`scope-guard` + `directed-tests` + `kernel-gate` cargo/wasm 导出冒烟）、`notify-hub.yml` 与总站 `Deploy game hub`；**正式性能窗（`windowValid=true` ABBA）与像素正式门不在 GitHub Actions 跑**，改在本机硬件 GPU 与腾讯云 `audit-tencent` 主动周期执行（本机出正式结论，云端只作纯 Node 全量与单实例 Chromium 参考交叉验证，不占本机锁/槽）——细则见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.7.5。理由：正式窗须本机零负载持锁排空 + 硬件 GPU，云端 runner 无法满足该协议；CI 保持轻量快速只守合入准入。门禁阈值本身不因渠道变更而放宽。
 
 ---
 
