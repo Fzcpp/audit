@@ -729,6 +729,7 @@ D1 十九目录按「消费者 tools 同批处置」删除（每目录一行，�
 | R-8 | `tools/ms1` 去留未定（D1 长杆消费者） | §6.6 | Phase F 前由 mission 定案；默认倾向删除（证据口径见 audit `AGENTS.md` §2B） |
 | R-9 | 微信真机证据分层（L3 模拟器≠L4 真机） | audit `AGENTS.md` §1A/ADR-025 | Phase E 验收只认模拟器冒烟+体积门，真机另行登记，不冒称 |
 | R-10 | 在 §6.1–6.6 删除批次中，测试与工具的连带删除面大（提及文件合计逾 150），漏删引用会以红测形式在 Phase 门暴露 | S2 §4 | 每 Phase 验收含全量 `node --test`（现 CI 从不跑，Phase F 前在 PR 本地跑全量） |
+| R-11 | MoonBit 替代 Rust 作为内核语言（未决评估，2026-12-29 记录） | `docs/DECISIONS.md` OI-001 | 不改变 ADR-030；先验证 WX wasm-gc 真机可用性与真实 kernel 性能，再决定是否启动迁移 |
 
 ---
 
