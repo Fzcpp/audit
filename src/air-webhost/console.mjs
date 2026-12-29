@@ -152,7 +152,8 @@ export function formatConsoleArgs(args) {
     if (list.length === 0) return '';
     const first = list[0];
     if (typeof first !== 'string') {
-      // M14：单趟拼串替代 map+join 双趟（结果逐字等同：空格分隔的 inspectTop）。
+      // Single building pass: inspect each argument once and join with a
+      // space, into one pre-sized array.
       const parts = new Array(list.length);
       for (let i = 0; i < list.length; i++) parts[i] = inspectTop(list[i]);
       return parts.join(' ');
@@ -173,7 +174,7 @@ export function formatConsoleArgs(args) {
         i += 2;
         continue;
       }
-      if ('sdifoOjc'.includes(specifier)) {
+      if (isConsoleSpecifier(specifier)) {
         if (argIndex < list.length) {
           result += formatForPlaceholder(specifier, list[argIndex]);
           argIndex += 1;
@@ -198,6 +199,12 @@ export function formatConsoleArgs(args) {
   } catch {
     return '[unprintable]';
   }
+}
+
+const CONSOLE_SPECIFIERS = new Set(['s', 'd', 'i', 'f', 'o', 'O', 'j', 'c']);
+
+function isConsoleSpecifier(specifier) {
+  return CONSOLE_SPECIFIERS.has(specifier);
 }
 
 function getForwardFn(forward, level) {

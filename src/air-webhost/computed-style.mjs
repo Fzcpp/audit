@@ -187,6 +187,9 @@ const FLOAT_PX_SLOTS = Object.freeze({
   'border-bottom-left-radius': STYLE_U32.RADIUS_BL,
 });
 
+const LENGTH_UNIT_SLOT_KEYS = Object.freeze(Object.keys(LENGTH_UNIT_SLOTS));
+const FLOAT_PX_SLOT_KEYS = Object.freeze(Object.keys(FLOAT_PX_SLOTS));
+
 const COLOR_PROPS = new Set([
   'color',
   'background-color',
@@ -1152,6 +1155,22 @@ function rootFontSizeOf(entry, fallback) {
   return Number.isFinite(fallback) ? fallback : 16;
 }
 
+function isNonNegativeIntegerText(text) {
+  if (text === '') return false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c < 48 || c > 57) return false;
+  }
+  return true;
+}
+
+// Module-level camel -> kebab lookup for the known property list, built once
+// so per-snapshot proxy traps never re-derive the same mapping.
+const KEBAB_BY_CAMEL = new Map();
+for (const kebab of COMPUTED_STYLE_PROPERTIES) {
+  KEBAB_BY_CAMEL.set(toCamelStyleProp(kebab), kebab);
+}
+
 class ComputedStyleSnapshot {
   constructor(data) {
     const values = new Map();
@@ -1162,15 +1181,23 @@ class ComputedStyleSnapshot {
     for (const [key, value] of Object.entries(data.custom)) {
       custom.set(key, value === null || value === undefined ? '' : String(value));
     }
+    // Camel names resolve through the shared KEBAB_BY_CAMEL table first;
+    // only custom properties (and any non-known key) need a per-snapshot
+    // entry, which keeps the per-instance map tiny.
     const camelMap = new Map();
-    for (const key of values.keys()) camelMap.set(toCamelStyleProp(key), key);
     for (const key of custom.keys()) camelMap.set(key, key);
+    for (const key of values.keys()) {
+      if (!KEBAB_BY_CAMEL.has(key)) camelMap.set(toCamelStyleProp(key), key);
+    }
+    const ownKeysCache = [];
+    for (const key of values.keys()) ownKeysCache.push(toCamelStyleProp(key));
+    for (const key of custom.keys()) ownKeysCache.push(key);
 
     const self = this;
     // Internal stores live on a side object, not on the proxy target, so the
     // ownKeys trap can enumerate only CSS property names (proxy invariants
     // require ownKeys to include every own non-configurable key).
-    const store = { values, custom, camelMap };
+    const store = { values, custom, camelMap, ownKeysCache };
     Object.defineProperty(this, '_store', {
       value: store, writable: false, enumerable: false, configurable: true,
     });
@@ -1180,18 +1207,18 @@ class ComputedStyleSnapshot {
         if (typeof prop !== 'string') return Reflect.get(obj, prop, obj);
         if (prop === 'cssText') return self._serializeCssText();
         if (prop === 'length') return KNOWN_PROP_SET.size;
-        if (/^\d+$/.test(prop)) {
+        if (isNonNegativeIntegerText(prop)) {
           const kebab = COMPUTED_STYLE_PROPERTIES[Number(prop)];
           return kebab === undefined ? undefined : kebab;
         }
         if (prop === 'getPropertyValue' || prop === 'getPropertyPriority' || prop === 'item') {
           return Reflect.get(obj, prop, obj);
         }
-        if (prop.startsWith('--')) {
-          return obj._store.custom.has(prop) ? obj._store.custom.get(prop) : undefined;
-        }
-        if (obj._store.camelMap.has(prop)) {
-          const kebab = obj._store.camelMap.get(prop);
+        if (prop.startsWith('--')) return obj._store.custom.get(prop);
+        const knownKebab = KEBAB_BY_CAMEL.get(prop);
+        if (knownKebab !== undefined) return obj._store.values.get(knownKebab);
+        const kebab = obj._store.camelMap.get(prop);
+        if (kebab !== undefined) {
           if (kebab.startsWith('--')) return obj._store.custom.get(kebab);
           return obj._store.values.get(kebab);
         }
@@ -1209,15 +1236,14 @@ class ComputedStyleSnapshot {
       has(obj, prop) {
         if (typeof prop !== 'string') return Reflect.has(obj, prop);
         if (prop === 'cssText' || prop === 'length') return true;
-        if (/^\d+$/.test(prop)) return Number(prop) < KNOWN_PROP_SET.size;
+        if (isNonNegativeIntegerText(prop)) return Number(prop) < KNOWN_PROP_SET.size;
         if (prop.startsWith('--')) return obj._store.custom.has(prop);
+        const knownKebab = KEBAB_BY_CAMEL.get(prop);
+        if (knownKebab !== undefined) return obj._store.values.has(knownKebab);
         return obj._store.values.has(prop) || obj._store.camelMap.has(prop) || Reflect.has(obj, prop);
       },
       ownKeys(obj) {
-        const keys = [];
-        for (const key of obj._store.values.keys()) keys.push(toCamelStyleProp(key));
-        for (const key of obj._store.custom.keys()) keys.push(key);
-        return keys;
+        return obj._store.ownKeysCache.slice();
       },
       getOwnPropertyDescriptor(obj, prop) {
         if (typeof prop === 'string') {
@@ -1229,6 +1255,10 @@ class ComputedStyleSnapshot {
               return { value: obj._store.custom.get(prop), writable: false, enumerable: true, configurable: true };
             }
             return undefined;
+          }
+          const knownKebab = KEBAB_BY_CAMEL.get(prop);
+          if (knownKebab !== undefined) {
+            return { value: obj._store.values.get(knownKebab), writable: false, enumerable: true, configurable: true };
           }
           if (obj._store.camelMap.has(prop)) {
             const kebab = obj._store.camelMap.get(prop);
@@ -1259,12 +1289,9 @@ class ComputedStyleSnapshot {
   getPropertyValue(name) {
     const text = safeNameText(name);
     if (!text) return '';
-    if (text.startsWith('--')) {
-      return this._store.custom.has(text) ? this._store.custom.get(text) : '';
-    }
+    if (text.startsWith('--')) return this._store.custom.get(text) ?? '';
     const kebab = normalizePropName(text);
-    if (this._store.values.has(kebab)) return this._store.values.get(kebab);
-    return '';
+    return this._store.values.get(kebab) ?? '';
   }
 
   getPropertyPriority() {
@@ -1368,10 +1395,12 @@ function buildSnapshotValues(input) {
   if (record) {
     values.display = DISPLAY_NAMES[readStyleU32(record, STYLE_U32.DISPLAY)] || 'block';
     values.position = POSITION_NAMES[readStyleU32(record, STYLE_U32.POSITION)] || 'static';
-    for (const prop of Object.keys(LENGTH_UNIT_SLOTS)) {
+    for (let i = 0; i < LENGTH_UNIT_SLOT_KEYS.length; i += 1) {
+      const prop = LENGTH_UNIT_SLOT_KEYS[i];
       values[prop] = unitSlotToCss(record, LENGTH_UNIT_SLOTS[prop], viewport);
     }
-    for (const prop of Object.keys(FLOAT_PX_SLOTS)) {
+    for (let i = 0; i < FLOAT_PX_SLOT_KEYS.length; i += 1) {
+      const prop = FLOAT_PX_SLOT_KEYS[i];
       values[prop] = fmtPx(readStyleF32(record, FLOAT_PX_SLOTS[prop]));
     }
     values['border-style'] = collapse4([
