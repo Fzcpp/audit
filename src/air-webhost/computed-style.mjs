@@ -2633,7 +2633,7 @@ export function createComputedStyleService(options = {}) {
         counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
         visited: new Set(),
       };
-      return { ctx, pooled: false };
+      return { ctx, pooled: true };
     }
     // Reuse: refresh every field the resolver treats as input. Any extra
     // own fields a previous resolve left on the pooled object (stylesV2,
@@ -2680,7 +2680,7 @@ export function createComputedStyleService(options = {}) {
     if (!resolver) return null;
     // Pseudo resolution borrows the same pooled contexts; the caller
     // passes `ctx` straight into the resolver and never returns it, so
-    // mark it unpooled here: it is used once and dropped.
+    // it must not be released back into the pool: used once and dropped.
     return acquireResolverCtx(resolver, resolveOptions).ctx;
   }
 

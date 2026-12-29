@@ -11,7 +11,9 @@
  * - computed-style.mjs: a clean document (no pending dirty records) skips
  *   the forced resolver invalidation while the resolver cache hits; any
  *   pending dirty record (inline style / class edits) still invalidates
- *   and the next snapshot reflects the mutation. Snapshots without custom
+ *   and the next snapshot reflects the mutation, and the per-call resolver
+ *   ctx objects recycle through the pool across clean polls. Snapshots
+ *   without custom
  *   properties build ownKeys through the shared camel table; snapshots
  *   with custom properties keep every key.
  * - url.mjs: dot-segment and percent-triplet tests are RegExp-free string
@@ -122,6 +124,43 @@ test('M60 computed style: clean polls hit the resolver cache, mutations still in
   const span = doc.createElement('span');
   doc.documentElement.appendChild(span);
   assert.equal(service.getComputedStyle(span).display, 'inline');
+});
+
+test('M60 computed style: resolver ctx objects recycle across clean polls', () => {
+  const doc = createVirtualDocument();
+  const compiled = compileCssTextsToRules(['div { color: red; --brand: blue; } p { display: block; }']);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  const service = createComputedStyleService({ doc, resolver });
+  const el = doc.createElement('div');
+  doc.documentElement.appendChild(el);
+  const kid = doc.createElement('p');
+  el.appendChild(kid);
+  // Capture every ctx handed to _resolveNodeEntry across two clean polls;
+  // the second poll must reuse ctx objects from the first (identity
+  // overlap), proving the pool recycles instead of allocating fresh.
+  const seen = [];
+  const origResolve = resolver._resolveNodeEntry.bind(resolver);
+  resolver._resolveNodeEntry = (node, ctx) => {
+    seen.push(ctx);
+    return origResolve(node, ctx);
+  };
+  const first = service.getComputedStyle(kid);
+  const poll1 = new Set(seen);
+  seen.length = 0;
+  const second = service.getComputedStyle(kid);
+  const poll2 = new Set(seen);
+  const reused = [...poll2].filter((ctx) => poll1.has(ctx));
+  assert.ok(reused.length >= 1, `expected ctx reuse across polls, got ${poll2.size} fresh of ${poll1.size}`);
+  assert.equal(second.color, 'rgb(255, 0, 0)');
+  assert.equal(second.display, 'block');
+  assert.equal(second['--brand'], 'blue');
+  assert.equal(first.color, 'rgb(255, 0, 0)');
+  // Values stay correct after many more recycled polls.
+  for (let i = 0; i < 200; i += 1) {
+    assert.equal(service.getComputedStyle(kid)['--brand'], 'blue');
+  }
 });
 
 test('M60 computed style: ownKeys stays complete with and without custom properties', () => {
