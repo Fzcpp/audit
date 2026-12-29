@@ -1,0 +1,1687 @@
+/**
+ * Standalone JS adapter for the audit-style-kernel wasm artifact
+ * (`crates/audit-style-kernel/dist/audit_style_kernel.wasm`, 0 imports).
+ *
+ * Pure ESM leaf for browser and WeChat mini-game bundles: zero host built-ins,
+ * zero DOM access, zero host encoding globals, no dynamic code generation, LF
+ * endings. The adapter never touches a filesystem: callers supply the committed
+ * wasm bytes (bundled/embedded bytes via `wasmBytes` / `embeddedBytes`), a
+ * `loadBytes` function (sync or async) returning those bytes, a
+ * `WebAssembly.Module`, or already-instantiated exports.
+ *
+ * ABI surface consumed (mirrors `crates/audit-style-kernel/src/abi.rs`):
+ *   air_style_abi_version / session_new / session_free / input_ensure /
+ *   input_ptr / register_rules / set_tree / resolve / node_count /
+ *   styles_ptr / errors_ptr / recomputed_count / side_bytes_ptr /
+ *   side_bytes_len / side_row_count.
+ *
+ * Inputs: APR1 v1 precompiled rules bytes (native decode) + AST1 tree snapshot
+ * bytes (encoded here by `encodeTree`, byte-identical to the M15 test harness).
+ * Outputs: one 128-word StyleRecord v2 row per AST1 node (copied out as
+ * `Uint32Array`s), per-row typed error codes, the SST1 side-table dump decoded
+ * into the raw JS emitter row shapes, and `sideRowCounts` cross-checked
+ * against the decoded tables.
+ *
+ * Fail-closed semantics: invalid wasm sources, missing exports, bad ABI
+ * version, rejected APR1/AST1 inputs, ABI status errors and out-of-slice node
+ * errors all surface as `StyleKernelError` with a stable `code` (and the wasm
+ * numeric `status` where applicable); no error is collapsed into a silent
+ * default. Row errors 1/2 keep the kernel's zeroed record and are reported in
+ * `result.nodeErrors`; `resolve()` throws unless `allowNodeErrors: true`.
+ */
+
+import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
+import { STYLE_RECORD_V2_STRIDE_WORDS } from '../air-contracts/style-record-v2.mjs';
+
+export const STYLE_KERNEL_WASM_RELATIVE_PATH = 'crates/audit-style-kernel/dist/audit_style_kernel.wasm';
+export const STYLE_KERNEL_ABI_VERSION = 1;
+export const STYLE_KERNEL_RECORD_WORDS = STYLE_RECORD_V2_STRIDE_WORDS;
+export const STYLE_KERNEL_SIDE_TABLE_COUNT = SIDE_TABLE_KIND.length;
+
+export const STYLE_KERNEL_REQUIRED_EXPORTS = Object.freeze([
+  'memory',
+  'air_style_abi_version',
+  'air_style_session_new',
+  'air_style_session_free',
+  'air_style_input_ensure',
+  'air_style_input_ptr',
+  'air_style_register_rules',
+  'air_style_set_tree',
+  'air_style_resolve',
+  'air_style_node_count',
+  'air_style_styles_ptr',
+  'air_style_errors_ptr',
+  'air_style_recomputed_count',
+  'air_style_side_bytes_ptr',
+  'air_style_side_bytes_len',
+  'air_style_side_row_count',
+]);
+
+export const STYLE_KERNEL_STATUS = Object.freeze({
+  OK: 0,
+  BAD_HANDLE: 10,
+  OUT_OF_BOUNDS: 11,
+  RULES_NOT_SET: 20,
+  TREE_NOT_SET: 21,
+  TREE_ERROR_BASE: 100,
+});
+
+export const STYLE_KERNEL_APR1_ERROR = Object.freeze({
+  TRUNCATED: 1,
+  BAD_MAGIC: 2,
+  BAD_VERSION: 3,
+  BAD_FLAGS: 4,
+  LIMIT: 5,
+  BAD_TAG: 6,
+  BAD_VALUE: 7,
+  NON_FINITE: 8,
+  TRAILING: 9,
+});
+
+export const STYLE_KERNEL_TREE_ERROR = Object.freeze({
+  MAGIC: 1,
+  VERSION: 2,
+  TRUNCATED: 3,
+  LIMIT: 4,
+  BAD_PARENT: 5,
+  BAD_KIND: 6,
+  BAD_FLAG: 7,
+});
+
+export const STYLE_KERNEL_NODE_ERROR = Object.freeze({
+  NONE: 0,
+  NON_REPRESENTABLE: 1,
+  UNSUPPORTED: 2,
+});
+
+export const STYLE_KERNEL_ERROR = Object.freeze({
+  INVALID_OPTIONS: 'STYLE_KERNEL_INVALID_OPTIONS',
+  INVALID_WASM_SOURCE: 'STYLE_KERNEL_INVALID_WASM_SOURCE',
+  WASM_UNAVAILABLE: 'STYLE_KERNEL_WASM_UNAVAILABLE',
+  WASM_COMPILE_FAILED: 'STYLE_KERNEL_WASM_COMPILE_FAILED',
+  WASM_INSTANTIATE_FAILED: 'STYLE_KERNEL_WASM_INSTANTIATE_FAILED',
+  ASYNC_LOAD_REQUIRED: 'STYLE_KERNEL_ASYNC_LOAD_REQUIRED',
+  MISSING_EXPORT: 'STYLE_KERNEL_MISSING_EXPORT',
+  ABI_VERSION_MISMATCH: 'STYLE_KERNEL_ABI_VERSION_MISMATCH',
+  INVALID_BYTES: 'STYLE_KERNEL_INVALID_BYTES',
+  INVALID_TREE: 'STYLE_KERNEL_INVALID_TREE',
+  APR1_REJECTED: 'STYLE_KERNEL_APR1_REJECTED',
+  TREE_REJECTED: 'STYLE_KERNEL_TREE_REJECTED',
+  BAD_HANDLE: 'STYLE_KERNEL_BAD_HANDLE',
+  OUT_OF_BOUNDS: 'STYLE_KERNEL_OUT_OF_BOUNDS',
+  RULES_NOT_SET: 'STYLE_KERNEL_RULES_NOT_SET',
+  TREE_NOT_SET: 'STYLE_KERNEL_TREE_NOT_SET',
+  RESOLVE_FAILED: 'STYLE_KERNEL_RESOLVE_FAILED',
+  NODE_NON_REPRESENTABLE: 'STYLE_KERNEL_NODE_NON_REPRESENTABLE',
+  NODE_UNSUPPORTED: 'STYLE_KERNEL_NODE_UNSUPPORTED',
+  NODE_ERROR: 'STYLE_KERNEL_NODE_ERROR',
+  NOT_RESOLVED: 'STYLE_KERNEL_NOT_RESOLVED',
+  DISPOSED: 'STYLE_KERNEL_DISPOSED',
+  SST1_INVALID: 'STYLE_KERNEL_SST1_INVALID',
+  ABI_VIOLATION: 'STYLE_KERNEL_ABI_VIOLATION',
+});
+
+function invertCodeMap(map) {
+  const out = {};
+  for (const [name, code] of Object.entries(map)) out[code] = name;
+  return Object.freeze(out);
+}
+
+const APR1_ERROR_NAMES = invertCodeMap(STYLE_KERNEL_APR1_ERROR);
+const TREE_ERROR_NAMES = invertCodeMap(STYLE_KERNEL_TREE_ERROR);
+const NODE_ERROR_NAMES = invertCodeMap(STYLE_KERNEL_NODE_ERROR);
+
+const NODE_ERROR_MESSAGES = Object.freeze({
+  1: 'non-representable in the rev-0 128-word StyleRecord v2 schema',
+  2: 'unsupported feature in the style kernel slice',
+});
+
+const PSEUDO_BITS = Object.freeze({
+  hover: 1 << 0,
+  active: 1 << 1,
+  focus: 1 << 2,
+  'focus-visible': 1 << 3,
+  'focus-within': 1 << 4,
+  disabled: 1 << 5,
+  checked: 1 << 6,
+  enabled: 1 << 7,
+});
+
+const INTERNAL_EXPORTS = Symbol('styleKernelBridgeExports');
+
+export class StyleKernelError extends Error {
+  constructor(message, code, details = {}) {
+    super(message);
+    this.name = 'StyleKernelError';
+    this.code = code;
+    const detailObject = details && typeof details === 'object' ? { ...details } : {};
+    const status = detailObject.status === undefined ? null : detailObject.status;
+    this.status = status;
+    this.details = Object.freeze(detailObject);
+    if (detailObject.cause !== undefined) this.cause = detailObject.cause;
+  }
+}
+
+/**
+ * Typed description of a per-row kernel error code (0 OK, 1 non-representable,
+ * 2 unsupported).
+ */
+export function describeStyleKernelNodeError(code) {
+  const numeric = typeof code === 'number' && Number.isInteger(code) && code >= 0 ? code : -1;
+  if (numeric === 0) {
+    return Object.freeze({ code: 0, name: 'NONE', errorCode: null, message: null });
+  }
+  const name = NODE_ERROR_NAMES[numeric] || 'UNKNOWN';
+  let errorCode = STYLE_KERNEL_ERROR.NODE_ERROR;
+  if (numeric === STYLE_KERNEL_NODE_ERROR.NON_REPRESENTABLE) errorCode = STYLE_KERNEL_ERROR.NODE_NON_REPRESENTABLE;
+  else if (numeric === STYLE_KERNEL_NODE_ERROR.UNSUPPORTED) errorCode = STYLE_KERNEL_ERROR.NODE_UNSUPPORTED;
+  const message = NODE_ERROR_MESSAGES[numeric] || `unknown style kernel row error ${numeric}`;
+  return Object.freeze({ code: numeric, name, errorCode, message });
+}
+
+/**
+ * JS error constructor name matching `decodePrecompiledRules` for an APR1
+ * status code (6/7 -> TypeError, the other 1..9 -> RangeError, 0/other -> null),
+ * mirroring `Apr1Error::js_kind` in `crates/audit-style-kernel/src/apr1.rs`.
+ */
+export function apr1StatusToJsErrorName(status) {
+  const code = Number(status);
+  if (!Number.isInteger(code)) return null;
+  if (code === STYLE_KERNEL_APR1_ERROR.BAD_TAG || code === STYLE_KERNEL_APR1_ERROR.BAD_VALUE) return 'TypeError';
+  if (code >= 1 && code <= 9) return 'RangeError';
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Byte / source helpers
+// ---------------------------------------------------------------------------
+
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function isThenable(value) {
+  return isObjectLike(value) && typeof value.then === 'function';
+}
+
+function isArrayBuffer(value) {
+  return typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer;
+}
+
+function isBytesLike(value) {
+  return value instanceof Uint8Array
+    || isArrayBuffer(value)
+    || (typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value));
+}
+
+function errorMessage(err) {
+  return err && err.message ? String(err.message) : String(err);
+}
+
+function normalizeInputBytes(value, label) {
+  let bytes;
+  if (value instanceof Uint8Array) {
+    bytes = value;
+  } else if (isArrayBuffer(value)) {
+    bytes = new Uint8Array(value);
+  } else if (typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value)) {
+    bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  } else {
+    throw new StyleKernelError(
+      `${label} must be a Uint8Array, ArrayBuffer, or ArrayBufferView`,
+      STYLE_KERNEL_ERROR.INVALID_BYTES,
+      { label },
+    );
+  }
+  if (bytes.byteLength > 0xffffffff) {
+    throw new StyleKernelError(
+      `${label} exceeds the 32-bit wasm ABI length limit`,
+      STYLE_KERNEL_ERROR.INVALID_BYTES,
+      { label, byteLength: bytes.byteLength },
+    );
+  }
+  return bytes;
+}
+
+function normalizeWasmBytes(value, label = 'wasmBytes') {
+  if (value instanceof Uint8Array) return value;
+  if (isArrayBuffer(value)) return new Uint8Array(value);
+  if (typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const b = value[i];
+      if (!Number.isInteger(b) || b < 0 || b > 255) {
+        throw new StyleKernelError(
+          `${label} array element ${i} is not a byte`,
+          STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+          { label, index: i },
+        );
+      }
+    }
+    return Uint8Array.from(value);
+  }
+  throw new StyleKernelError(
+    `${label} must be a Uint8Array, ArrayBuffer, ArrayBufferView, WebAssembly.Module, or byte array`,
+    STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+    { label },
+  );
+}
+
+function resolveWebAssembly(options) {
+  for (const key of ['WebAssembly', 'webAssembly', 'WebAssemblyModule', 'webAssemblyModule']) {
+    const candidate = options[key];
+    if (candidate !== undefined && candidate !== null) return candidate;
+  }
+  return typeof WebAssembly !== 'undefined' ? WebAssembly : null;
+}
+
+function isWasmModuleLike(value, WA) {
+  if (!value || typeof value !== 'object') return false;
+  if (WA && typeof WA.Module === 'function' && value instanceof WA.Module) return true;
+  if (typeof WebAssembly !== 'undefined' && typeof WebAssembly.Module === 'function' && value instanceof WebAssembly.Module) {
+    return true;
+  }
+  try {
+    return Object.prototype.toString.call(value) === '[object WebAssembly.Module]';
+  } catch {
+    return false;
+  }
+}
+
+function withFallbackMemory(exportsObj, memory) {
+  if (!exportsObj || exportsObj.memory !== undefined || !memory) return exportsObj;
+  const wrapped = {};
+  for (const key of Object.keys(exportsObj)) wrapped[key] = exportsObj[key];
+  wrapped.memory = memory;
+  return wrapped;
+}
+
+function extractExports(value) {
+  if (!isObjectLike(value)) return null;
+  if (value.instance && value.instance.exports && typeof value.instance.exports === 'object') {
+    return withFallbackMemory(value.instance.exports, value.memory);
+  }
+  if (value.exports && typeof value.exports === 'object') {
+    return withFallbackMemory(value.exports, value.memory);
+  }
+  if (typeof value.air_style_abi_version === 'function') {
+    return withFallbackMemory(value, value.memory);
+  }
+  return null;
+}
+
+function asyncLoadRequired() {
+  return new StyleKernelError(
+    'style kernel wasm loading is asynchronous; use createStyleKernelBridgeAsync or pass resolved bytes/exports',
+    STYLE_KERNEL_ERROR.ASYNC_LOAD_REQUIRED,
+    { operation: 'load' },
+  );
+}
+
+function pickDirectExports(options) {
+  const candidates = [
+    options.wasmExports,
+    options.styleKernelExports,
+    options.exports,
+    options.wasmInstance,
+    options.styleKernelInstance,
+    options.instance,
+  ];
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === null) continue;
+    const exportsObj = extractExports(candidate);
+    if (!exportsObj) {
+      throw new StyleKernelError(
+        'provided wasm instance/exports does not expose style kernel exports',
+        STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+        { operation: 'load' },
+      );
+    }
+    return withFallbackMemory(exportsObj, options.memory);
+  }
+  return null;
+}
+
+function pickSource(options) {
+  const candidates = [
+    options.wasmModule,
+    options.styleKernelWasmModule,
+    options.module,
+    options.wasmBytes,
+    options.embeddedBytes,
+    options.styleKernelWasmBytes,
+    options.bytes,
+    options.wasm,
+  ];
+  for (const candidate of candidates) {
+    if (candidate !== undefined && candidate !== null) return candidate;
+  }
+  return undefined;
+}
+
+function pickLoader(options) {
+  if (options.loadBytes !== undefined && options.loadBytes !== null) return options.loadBytes;
+  if (options.loadWasmBytes !== undefined && options.loadWasmBytes !== null) return options.loadWasmBytes;
+  return undefined;
+}
+
+function missingSourceError() {
+  return new StyleKernelError(
+    `style kernel wasm source is required: pass wasmBytes/embeddedBytes, a loadBytes function, a module, or exports (${STYLE_KERNEL_WASM_RELATIVE_PATH})`,
+    STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+    { operation: 'load', expectedPath: STYLE_KERNEL_WASM_RELATIVE_PATH },
+  );
+}
+
+function compileErrorFrom(err) {
+  const isCompile = err && err.name === 'CompileError';
+  return new StyleKernelError(
+    `style kernel wasm ${isCompile ? 'compilation' : 'instantiation'} failed: ${errorMessage(err)}`,
+    isCompile ? STYLE_KERNEL_ERROR.WASM_COMPILE_FAILED : STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+    { operation: 'load', cause: err },
+  );
+}
+
+function loadStyleKernelExportsSync(options) {
+  const direct = pickDirectExports(options);
+  if (direct) return direct;
+  let source = pickSource(options);
+  const loader = pickLoader(options);
+  if (loader !== undefined) {
+    if (isThenable(loader)) throw asyncLoadRequired();
+    if (typeof loader !== 'function') {
+      throw new StyleKernelError(
+        'loadBytes must be a function returning wasm bytes (or a Uint8Array/ArrayBuffer)',
+        STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+        { operation: 'load' },
+      );
+    }
+    const loaded = loader();
+    if (isThenable(loaded)) throw asyncLoadRequired();
+    source = loaded;
+  }
+  if (source === undefined || source === null) throw missingSourceError();
+  if (isThenable(source)) throw asyncLoadRequired();
+  return instantiateStyleKernelSync(source, options);
+}
+
+async function loadStyleKernelExportsAsync(options) {
+  const direct = pickDirectExports(options);
+  if (direct) return direct;
+  let source = pickSource(options);
+  const loader = pickLoader(options);
+  if (loader !== undefined) {
+    let loaded;
+    if (isThenable(loader)) loaded = await loader;
+    else if (typeof loader === 'function') loaded = await loader();
+    else {
+      throw new StyleKernelError(
+        'loadBytes must be a function returning wasm bytes (or a Uint8Array/ArrayBuffer)',
+        STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+        { operation: 'load' },
+      );
+    }
+    source = loaded;
+  }
+  if (source === undefined || source === null) throw missingSourceError();
+  source = await source;
+  if (source === undefined || source === null) throw missingSourceError();
+  return instantiateStyleKernelAsync(source, options);
+}
+
+function instantiateStyleKernelSync(source, options) {
+  const WA = resolveWebAssembly(options);
+  if (typeof options.instantiate === 'function') {
+    let out;
+    try {
+      out = options.instantiate(source);
+    } catch (err) {
+      throw compileErrorFrom(err);
+    }
+    if (isThenable(out)) throw asyncLoadRequired();
+    const exportsObj = extractExports(out);
+    if (!exportsObj) {
+      throw new StyleKernelError(
+        'style kernel instantiate function returned no wasm exports',
+        STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+        { operation: 'load' },
+      );
+    }
+    return exportsObj;
+  }
+  if (isWasmModuleLike(source, WA)) {
+    if (!WA || typeof WA.Instance !== 'function') {
+      throw new StyleKernelError(
+        'WebAssembly.Instance is unavailable to instantiate a wasm module',
+        STYLE_KERNEL_ERROR.WASM_UNAVAILABLE,
+        { operation: 'load' },
+      );
+    }
+    try {
+      const instance = new WA.Instance(source, {});
+      const exportsObj = extractExports(instance);
+      if (!exportsObj) {
+        throw new StyleKernelError(
+          'style kernel wasm instance exposes no exports',
+          STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+          { operation: 'load' },
+        );
+      }
+      return exportsObj;
+    } catch (err) {
+      if (err instanceof StyleKernelError) throw err;
+      throw compileErrorFrom(err);
+    }
+  }
+  const bytes = normalizeWasmBytes(source, 'wasmBytes');
+  if (!WA) {
+    throw new StyleKernelError(
+      'WebAssembly is unavailable; pass WebAssembly or wasm exports',
+      STYLE_KERNEL_ERROR.WASM_UNAVAILABLE,
+      { operation: 'load' },
+    );
+  }
+  if (typeof WA.Module !== 'function') {
+    throw new StyleKernelError(
+      'WebAssembly.Module is unavailable; use createStyleKernelBridgeAsync or inject exports',
+      STYLE_KERNEL_ERROR.WASM_UNAVAILABLE,
+      { operation: 'load' },
+    );
+  }
+  let module;
+  try {
+    module = new WA.Module(bytes);
+  } catch (err) {
+    throw compileErrorFrom(err);
+  }
+  if (typeof WA.Instance === 'function') {
+    try {
+      const instance = new WA.Instance(module, {});
+      const exportsObj = extractExports(instance);
+      if (!exportsObj) {
+        throw new StyleKernelError(
+          'style kernel wasm instance exposes no exports',
+          STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+          { operation: 'load' },
+        );
+      }
+      return exportsObj;
+    } catch (err) {
+      if (err instanceof StyleKernelError) throw err;
+      throw compileErrorFrom(err);
+    }
+  }
+  if (typeof WA.instantiate === 'function') {
+    let out;
+    try {
+      out = WA.instantiate(module, {});
+    } catch (err) {
+      throw compileErrorFrom(err);
+    }
+    if (isThenable(out)) throw asyncLoadRequired();
+    const exportsObj = extractExports(out);
+    if (!exportsObj) {
+      throw new StyleKernelError(
+        'style kernel wasm instantiate returned no exports',
+        STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+        { operation: 'load' },
+      );
+    }
+    return exportsObj;
+  }
+  throw new StyleKernelError(
+    'WebAssembly.Instance is unavailable; use createStyleKernelBridgeAsync',
+    STYLE_KERNEL_ERROR.WASM_UNAVAILABLE,
+    { operation: 'load' },
+  );
+}
+
+async function instantiateStyleKernelAsync(source, options) {
+  const WA = resolveWebAssembly(options);
+  if (typeof options.instantiate === 'function') {
+    let out;
+    try {
+      out = await options.instantiate(source);
+    } catch (err) {
+      throw compileErrorFrom(err);
+    }
+    const exportsObj = extractExports(out);
+    if (!exportsObj) {
+      throw new StyleKernelError(
+        'style kernel instantiate function returned no wasm exports',
+        STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+        { operation: 'load' },
+      );
+    }
+    return exportsObj;
+  }
+  if (isWasmModuleLike(source, WA)) {
+    if (WA && typeof WA.instantiate === 'function') {
+      try {
+        const out = await WA.instantiate(source, {});
+        const exportsObj = extractExports(out);
+        if (!exportsObj) {
+          throw new StyleKernelError(
+            'style kernel wasm instantiate returned no exports',
+            STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+            { operation: 'load' },
+          );
+        }
+        return exportsObj;
+      } catch (err) {
+        if (err instanceof StyleKernelError) throw err;
+        throw compileErrorFrom(err);
+      }
+    }
+    if (WA && typeof WA.Instance === 'function') {
+      try {
+        const instance = new WA.Instance(source, {});
+        const exportsObj = extractExports(instance);
+        if (!exportsObj) {
+          throw new StyleKernelError(
+            'style kernel wasm instance exposes no exports',
+            STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+            { operation: 'load' },
+          );
+        }
+        return exportsObj;
+      } catch (err) {
+        if (err instanceof StyleKernelError) throw err;
+        throw compileErrorFrom(err);
+      }
+    }
+    throw new StyleKernelError(
+      'WebAssembly instantiation is unavailable for the provided module',
+      STYLE_KERNEL_ERROR.WASM_UNAVAILABLE,
+      { operation: 'load' },
+    );
+  }
+  const bytes = normalizeWasmBytes(source, 'wasmBytes');
+  if (!WA) {
+    throw new StyleKernelError(
+      'WebAssembly is unavailable; pass WebAssembly or wasm exports',
+      STYLE_KERNEL_ERROR.WASM_UNAVAILABLE,
+      { operation: 'load' },
+    );
+  }
+  if (typeof WA.instantiate === 'function') {
+    try {
+      const out = await WA.instantiate(bytes, {});
+      const exportsObj = extractExports(out);
+      if (!exportsObj) {
+        throw new StyleKernelError(
+          'style kernel wasm instantiate returned no exports',
+          STYLE_KERNEL_ERROR.WASM_INSTANTIATE_FAILED,
+          { operation: 'load' },
+        );
+      }
+      return exportsObj;
+    } catch (err) {
+      if (err instanceof StyleKernelError) throw err;
+      throw compileErrorFrom(err);
+    }
+  }
+  return instantiateStyleKernelSync(bytes, options);
+}
+
+function normalizeBridgeOptions(options, factoryName) {
+  if (options === undefined || options === null) return {};
+  if (typeof options === 'function') return { loadBytes: options };
+  if (isBytesLike(options) || Array.isArray(options)) return { wasmBytes: options };
+  if (isThenable(options)) return { wasmBytes: options };
+  if (typeof options === 'object') {
+    if (typeof options.air_style_abi_version === 'function') return { wasmExports: options };
+    if (isWasmModuleLike(options, typeof WebAssembly !== 'undefined' ? WebAssembly : null)) {
+      return { wasmModule: options };
+    }
+    return options;
+  }
+  throw new StyleKernelError(
+    `${factoryName} options must be an object, wasm bytes, a wasm module, wasm exports, or a loadBytes function`,
+    STYLE_KERNEL_ERROR.INVALID_OPTIONS,
+    { operation: 'load' },
+  );
+}
+
+function validateStyleKernelExports(exportsObj) {
+  if (!isObjectLike(exportsObj)) {
+    throw new StyleKernelError(
+      'style kernel wasm exports object is missing',
+      STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE,
+      { operation: 'validate' },
+    );
+  }
+  const missing = [];
+  for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
+    if (name === 'memory') {
+      const memory = exportsObj.memory;
+      if (!isObjectLike(memory) || !('buffer' in memory)) missing.push('memory');
+    } else if (typeof exportsObj[name] !== 'function') {
+      missing.push(name);
+    }
+  }
+  if (missing.length > 0) {
+    throw new StyleKernelError(
+      `style kernel wasm is missing required exports: ${missing.join(', ')}`,
+      STYLE_KERNEL_ERROR.MISSING_EXPORT,
+      { operation: 'validate', missing },
+    );
+  }
+  let version;
+  try {
+    version = exportsObj.air_style_abi_version() >>> 0;
+  } catch (err) {
+    throw new StyleKernelError(
+      `style kernel air_style_abi_version() failed: ${errorMessage(err)}`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation: 'validate', cause: err },
+    );
+  }
+  if (version !== STYLE_KERNEL_ABI_VERSION) {
+    throw new StyleKernelError(
+      `style kernel ABI version ${version} is not supported (expected ${STYLE_KERNEL_ABI_VERSION})`,
+      STYLE_KERNEL_ERROR.ABI_VERSION_MISMATCH,
+      { operation: 'validate', expected: STYLE_KERNEL_ABI_VERSION, actual: version },
+    );
+  }
+  return exportsObj;
+}
+
+function statusError(operation, status) {
+  const code = status >>> 0;
+  if (code === 0) return null;
+  if (operation === 'register_rules') {
+    if (code >= 1 && code <= 9) {
+      const name = APR1_ERROR_NAMES[code] || 'UNKNOWN';
+      return new StyleKernelError(
+        `style kernel register_rules rejected APR1 input: ${name} (status ${code})`,
+        STYLE_KERNEL_ERROR.APR1_REJECTED,
+        { operation, status: code, apr1Code: code, apr1Name: name, jsKind: apr1StatusToJsErrorName(code) },
+      );
+    }
+    if (code === STYLE_KERNEL_STATUS.BAD_HANDLE) {
+      return new StyleKernelError(
+        `style kernel register_rules reported a bad session handle (status ${code})`,
+        STYLE_KERNEL_ERROR.BAD_HANDLE,
+        { operation, status: code },
+      );
+    }
+    if (code === STYLE_KERNEL_STATUS.OUT_OF_BOUNDS) {
+      return new StyleKernelError(
+        `style kernel register_rules rejected out-of-bounds input (status ${code})`,
+        STYLE_KERNEL_ERROR.OUT_OF_BOUNDS,
+        { operation, status: code },
+      );
+    }
+    return new StyleKernelError(
+      `style kernel register_rules failed with unexpected status ${code}`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation, status: code },
+    );
+  }
+  if (operation === 'set_tree') {
+    if (code === STYLE_KERNEL_STATUS.BAD_HANDLE) {
+      return new StyleKernelError(
+        `style kernel set_tree reported a bad session handle (status ${code})`,
+        STYLE_KERNEL_ERROR.BAD_HANDLE,
+        { operation, status: code },
+      );
+    }
+    if (code === STYLE_KERNEL_STATUS.OUT_OF_BOUNDS) {
+      return new StyleKernelError(
+        `style kernel set_tree rejected out-of-bounds input (status ${code})`,
+        STYLE_KERNEL_ERROR.OUT_OF_BOUNDS,
+        { operation, status: code },
+      );
+    }
+    if (code >= STYLE_KERNEL_STATUS.TREE_ERROR_BASE) {
+      const treeCode = code - STYLE_KERNEL_STATUS.TREE_ERROR_BASE;
+      const name = TREE_ERROR_NAMES[treeCode] || 'UNKNOWN';
+      return new StyleKernelError(
+        `style kernel set_tree rejected AST1 input: ${name} (status ${code})`,
+        STYLE_KERNEL_ERROR.TREE_REJECTED,
+        { operation, status: code, treeCode, treeName: name },
+      );
+    }
+    return new StyleKernelError(
+      `style kernel set_tree failed with unexpected status ${code}`,
+      STYLE_KERNEL_ERROR.ABI_VIOLATION,
+      { operation, status: code },
+    );
+  }
+  if (operation === 'resolve') {
+    if (code === STYLE_KERNEL_STATUS.BAD_HANDLE) {
+      return new StyleKernelError(
+        `style kernel resolve reported a bad session handle (status ${code})`,
+        STYLE_KERNEL_ERROR.BAD_HANDLE,
+        { operation, status: code },
+      );
+    }
+    if (code === STYLE_KERNEL_STATUS.RULES_NOT_SET) {
+      return new StyleKernelError(
+        `style kernel resolve requires registered APR1 rules (status ${code})`,
+        STYLE_KERNEL_ERROR.RULES_NOT_SET,
+        { operation, status: code },
+      );
+    }
+    if (code === STYLE_KERNEL_STATUS.TREE_NOT_SET) {
+      return new StyleKernelError(
+        `style kernel resolve requires a set AST1 tree (status ${code})`,
+        STYLE_KERNEL_ERROR.TREE_NOT_SET,
+        { operation, status: code },
+      );
+    }
+    return new StyleKernelError(
+      `style kernel resolve failed with unexpected status ${code}`,
+      STYLE_KERNEL_ERROR.RESOLVE_FAILED,
+      { operation, status: code },
+    );
+  }
+  return new StyleKernelError(
+    `style kernel ${operation} failed with status ${code}`,
+    STYLE_KERNEL_ERROR.RESOLVE_FAILED,
+    { operation, status: code },
+  );
+}
+
+function abiViolation(message, details = {}) {
+  return new StyleKernelError(`style kernel ABI violation: ${message}`, STYLE_KERNEL_ERROR.ABI_VIOLATION, details);
+}
+
+function writeInput(exportsObj, bytes) {
+  const ptr = exportsObj.air_style_input_ensure(bytes.length) >>> 0;
+  if (bytes.length > 0) {
+    const buffer = exportsObj.memory.buffer;
+    if (ptr + bytes.length > buffer.byteLength) {
+      throw abiViolation(
+        `input scratch (ptr=${ptr}, len=${bytes.length}) exceeds wasm memory (${buffer.byteLength} bytes)`,
+        { ptr, length: bytes.length, memoryBytes: buffer.byteLength },
+      );
+    }
+    new Uint8Array(buffer, ptr, bytes.length).set(bytes);
+  }
+  return ptr;
+}
+
+// ---------------------------------------------------------------------------
+// AST1 tree snapshot encoder (mirrors crates/audit-style-kernel/src/tree.rs)
+// ---------------------------------------------------------------------------
+
+class ByteWriter {
+  constructor(initialCapacity = 256) {
+    this.buffer = new Uint8Array(initialCapacity > 0 ? initialCapacity : 256);
+    this.length = 0;
+  }
+
+  ensure(extra) {
+    const needed = this.length + extra;
+    if (needed <= this.buffer.length) return;
+    let capacity = this.buffer.length;
+    while (capacity < needed) capacity *= 2;
+    const next = new Uint8Array(capacity);
+    next.set(this.buffer.subarray(0, this.length));
+    this.buffer = next;
+  }
+
+  u8(value) {
+    this.ensure(1);
+    this.buffer[this.length] = value & 0xff;
+    this.length += 1;
+  }
+
+  u32(value) {
+    this.ensure(4);
+    const b = this.buffer;
+    const o = this.length;
+    const v = value >>> 0;
+    b[o] = v & 0xff;
+    b[o + 1] = (v >>> 8) & 0xff;
+    b[o + 2] = (v >>> 16) & 0xff;
+    b[o + 3] = (v >>> 24) & 0xff;
+    this.length = o + 4;
+  }
+
+  i32(value) {
+    this.u32(value >>> 0);
+  }
+
+  f64(value) {
+    this.ensure(8);
+    new DataView(this.buffer.buffer, this.buffer.byteOffset + this.length, 8).setFloat64(0, Number(value), true);
+    this.length += 8;
+  }
+
+  ascii(text) {
+    this.ensure(text.length);
+    for (let i = 0; i < text.length; i += 1) {
+      this.buffer[this.length + i] = text.charCodeAt(i) & 0xff;
+    }
+    this.length += text.length;
+  }
+
+  string(value) {
+    const text = String(value);
+    this.u32(text.length);
+    this.ensure(text.length * 2);
+    let o = this.length;
+    for (let i = 0; i < text.length; i += 1) {
+      const unit = text.charCodeAt(i);
+      this.buffer[o] = unit & 0xff;
+      this.buffer[o + 1] = (unit >>> 8) & 0xff;
+      o += 2;
+    }
+    this.length = o;
+  }
+
+  toUint8Array() {
+    return this.buffer.slice(0, this.length);
+  }
+}
+
+function isElementNode(node) {
+  return typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+}
+
+function treeEncodeError(message, details = {}) {
+  return new StyleKernelError(`encodeTree: ${message}`, STYLE_KERNEL_ERROR.INVALID_TREE, details);
+}
+
+function collectTreeEntries(root) {
+  const entries = [];
+  const visit = (node, parentIndex) => {
+    if (!node || typeof node !== 'object') {
+      throw treeEncodeError('tree nodes must be objects', { parentIndex });
+    }
+    const index = entries.length;
+    entries.push({ node, parentIndex });
+    const children = node.childNodes || [];
+    for (const child of children) visit(child, index);
+  };
+  visit(root, -1);
+  return entries;
+}
+
+function pseudoBitsOf(node) {
+  const states = node.__pseudoStates;
+  if (!states) return 0;
+  let bits = 0;
+  for (const state of states) {
+    const bit = PSEUDO_BITS[String(state).toLowerCase()];
+    if (bit) bits |= bit;
+  }
+  return bits;
+}
+
+/**
+ * Encode a resolver virtual tree (`doc()` / `el()` / `textNode()` from
+ * `test/air-style/helpers.mjs`) into AST1 bytes. Byte-identical to the M15
+ * test harness (`test/air-style-kernel/tree-encode.mjs`).
+ *
+ * @param {object} root
+ * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean}} [options]
+ * @returns {Uint8Array}
+ */
+export function encodeTree(root, options = {}) {
+  if (!root || typeof root !== 'object') {
+    throw treeEncodeError('root must be an object node');
+  }
+  const opts = options && typeof options === 'object' ? options : {};
+  const viewport = opts.viewport || { width: 0, height: 0 };
+  const defaultFontSize = opts.defaultFontSize === undefined ? 16 : opts.defaultFontSize;
+  const flags = opts.uaDefaults === false ? 0 : 1;
+  const entries = collectTreeEntries(root);
+  const writer = new ByteWriter(64 + entries.length * 64);
+  writer.ascii('AST1');
+  writer.u32(1);
+  writer.u32(entries.length);
+  writer.f64(viewport.width || 0);
+  writer.f64(viewport.height || 0);
+  writer.f64(defaultFontSize);
+  writer.u32(flags);
+  for (const { node, parentIndex } of entries) {
+    writer.i32(parentIndex);
+    let kind = 0;
+    if (node.tagName === '#DOCUMENT') kind = 2;
+    else if (node.tagName === '#TEXT' || node.tagName === '#CDATA_SECTION_NODE') kind = 1;
+    else if (node.tagName === '#COMMENT') kind = 3;
+    writer.u8(kind);
+    let nodeFlags = 0;
+    if (isElementNode(node)) {
+      if (node.disabled === true) nodeFlags |= 1;
+      if (node.checked === true) nodeFlags |= 2;
+    }
+    const text = typeof node.textContent === 'string' ? node.textContent : '';
+    const hasChildren = Array.isArray(node.childNodes) && node.childNodes.length > 0;
+    if (kind === 1) {
+      if (text.length > 0) nodeFlags |= 4;
+    } else if (!hasChildren && text.length > 0) {
+      nodeFlags |= 4;
+    }
+    writer.u32(nodeFlags);
+    writer.u32(pseudoBitsOf(node));
+    writer.string(typeof node.tagName === 'string' ? node.tagName : '');
+    writer.string(typeof node.id === 'string' ? node.id : '');
+    writer.string(typeof node.className === 'string' ? node.className : '');
+    const attrs = node.attributes && typeof node.attributes === 'object' ? node.attributes : {};
+    const attrEntries = Object.entries(attrs);
+    writer.u32(attrEntries.length);
+    for (const [key, value] of attrEntries) {
+      writer.string(String(key));
+      writer.string(value === true ? '' : String(value));
+    }
+    const inline = [];
+    const style = node.style;
+    if (typeof style === 'string') {
+      throw treeEncodeError('string style not supported in this PoC adapter');
+    }
+    if (style && typeof style === 'object') {
+      for (const key of Object.keys(style)) {
+        if (key === 'cssText' || key === 'length') continue;
+        const val = style[key];
+        if (val === null || val === undefined || typeof val === 'function') continue;
+        if (typeof val === 'object') {
+          if (val.value !== undefined && val.value !== null) {
+            inline.push([key, String(val.value), val.important === true]);
+          }
+          continue;
+        }
+        inline.push([key, String(val), false]);
+      }
+    }
+    writer.u32(inline.length);
+    for (const [prop, value, important] of inline) {
+      writer.string(prop);
+      writer.string(value);
+      writer.u8(important ? 1 : 0);
+    }
+  }
+  return writer.toUint8Array();
+}
+
+/** Map each element node to its AST1 pre-order node index. */
+export function collectElementNodeIndices(root) {
+  if (!root || typeof root !== 'object') {
+    throw treeEncodeError('root must be an object node');
+  }
+  const out = [];
+  let index = 0;
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    const current = index;
+    index += 1;
+    if (isElementNode(node)) out.push({ node, index: current });
+    for (const child of node.childNodes || []) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// SST1 side-table decoder (mirrors crates/audit-style-kernel/src/side_tables.rs)
+// ---------------------------------------------------------------------------
+
+function sstError(message, details = {}) {
+  return new StyleKernelError(`style kernel SST1 side tables invalid: ${message}`, STYLE_KERNEL_ERROR.SST1_INVALID, details);
+}
+
+class SstReader {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.offset = 0;
+  }
+
+  get remaining() {
+    return this.bytes.length - this.offset;
+  }
+
+  ensure(n) {
+    if (n < 0 || this.offset + n > this.bytes.length) {
+      throw sstError(`truncated at offset ${this.offset} (need ${n}, have ${this.remaining})`, {
+        offset: this.offset,
+        need: n,
+        remaining: this.remaining,
+      });
+    }
+  }
+
+  ascii(n) {
+    this.ensure(n);
+    let text = '';
+    for (let i = 0; i < n; i += 1) text += String.fromCharCode(this.bytes[this.offset + i]);
+    this.offset += n;
+    return text;
+  }
+
+  u8() {
+    this.ensure(1);
+    const value = this.bytes[this.offset];
+    this.offset += 1;
+    return value;
+  }
+
+  bool() {
+    const value = this.u8();
+    if (value !== 0 && value !== 1) {
+      throw sstError(`invalid boolean byte ${value} at offset ${this.offset - 1}`, { offset: this.offset - 1, value });
+    }
+    return value === 1;
+  }
+
+  u32() {
+    this.ensure(4);
+    const value = this.view.getUint32(this.offset, true);
+    this.offset += 4;
+    return value;
+  }
+
+  f64() {
+    this.ensure(8);
+    const value = this.view.getFloat64(this.offset, true);
+    this.offset += 8;
+    return value;
+  }
+
+  color() {
+    return [this.f64(), this.f64(), this.f64(), this.f64()];
+  }
+
+  length() {
+    const value = this.f64();
+    const unit = this.u32();
+    const hasPxTerm = this.bool();
+    const out = { value, unit };
+    if (hasPxTerm) out.pxTerm = this.f64();
+    return out;
+  }
+
+  axis() {
+    const kind = this.u32();
+    const keyword = this.u32();
+    const unit = this.u32();
+    const value = this.f64();
+    const hasPxTerm = this.bool();
+    const out = { kind, keyword, unit, value };
+    if (hasPxTerm) out.pxTerm = this.f64();
+    return out;
+  }
+
+  count(minBytes = 4) {
+    const start = this.offset;
+    const n = this.u32();
+    const minimum = minBytes > 0 ? minBytes : 1;
+    if (n > Math.floor(this.remaining / minimum)) {
+      throw sstError(`count ${n} exceeds remaining ${this.remaining} bytes at offset ${start}`, {
+        offset: start,
+        count: n,
+        remaining: this.remaining,
+      });
+    }
+    return n;
+  }
+}
+
+/**
+ * Decode an SST1 side-table dump (`air_style_side_bytes_ptr/len`) into the raw
+ * JS emitter row shapes (`style-record-v2-emit.mjs` `context.tables`).
+ */
+export function decodeSideTables(bytes) {
+  const input = normalizeInputBytes(bytes, 'sideBytes');
+  const r = new SstReader(input);
+  const magic = r.ascii(4);
+  if (magic !== 'SST1') throw sstError(`bad magic ${JSON.stringify(magic)}`, { offset: 0 });
+  const version = r.u32();
+  if (version !== 1) throw sstError(`unsupported version ${version}`, { offset: 4 });
+  const tableCount = r.u32();
+  if (tableCount !== STYLE_KERNEL_SIDE_TABLE_COUNT) {
+    throw sstError(`unexpected table count ${tableCount} (expected ${STYLE_KERNEL_SIDE_TABLE_COUNT})`, { offset: 8 });
+  }
+  const tables = {};
+  for (const kind of SIDE_TABLE_KIND) tables[kind] = [];
+
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    const kind = r.u32();
+    const angle = { value: r.f64(), unit: r.u32() };
+    const center = { x: r.length(), y: r.length() };
+    const end = { x: r.length(), y: r.length() };
+    const shape = r.u32();
+    const sizeKind = r.u32();
+    const sizeX = r.length();
+    const sizeY = r.length();
+    const stops = [];
+    for (let j = 0, sn = r.count(4); j < sn; j += 1) {
+      stops.push({ offset: r.length(), color: r.color() });
+    }
+    tables.gradients.push({ kind, angle, center, end, shape, sizeKind, sizeX, sizeY, stops });
+  }
+
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    const target = r.u32();
+    const boxLayers = r.u32();
+    const textLayers = r.u32();
+    const layers = [];
+    for (let j = 0, ln = r.count(4); j < ln; j += 1) {
+      layers.push({
+        offsetX: r.f64(),
+        offsetY: r.f64(),
+        blur: r.f64(),
+        spread: r.f64(),
+        color: r.color(),
+        inset: r.bool(),
+      });
+    }
+    tables.shadows.push({ target, boxLayers, textLayers, layers });
+  }
+
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    const matrix = [r.f64(), r.f64(), r.f64(), r.f64(), r.f64(), r.f64()];
+    const originX = r.length();
+    const originY = r.length();
+    const originZ = r.length();
+    const translatePercentX = r.f64();
+    const translatePercentY = r.f64();
+    const translatePercentCrossX = r.f64();
+    const translatePercentCrossY = r.f64();
+    const perspective = r.length();
+    tables.transforms.push({
+      matrix,
+      originX,
+      originY,
+      originZ,
+      translatePercentX,
+      translatePercentY,
+      translatePercentCrossX,
+      translatePercentCrossY,
+      perspective,
+    });
+  }
+
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    const kind = r.u32();
+    const fillRule = r.u32();
+    const points = [];
+    for (let j = 0, pn = r.count(4); j < pn; j += 1) {
+      points.push({ x: r.length(), y: r.length() });
+    }
+    const insetTop = r.length();
+    const insetRight = r.length();
+    const insetBottom = r.length();
+    const insetLeft = r.length();
+    const roundHorizontal = [];
+    for (let j = 0, hn = r.count(4); j < hn; j += 1) roundHorizontal.push(r.length());
+    const roundVertical = [];
+    for (let j = 0, vn = r.count(4); j < vn; j += 1) roundVertical.push(r.length());
+    const radius = r.axis();
+    const radiusX = r.axis();
+    const radiusY = r.axis();
+    const positionX = r.axis();
+    const positionY = r.axis();
+    const refBoxX = r.f64();
+    const refBoxY = r.f64();
+    const refBoxW = r.f64();
+    const refBoxH = r.f64();
+    tables.clipShapes.push({
+      kind,
+      fillRule,
+      points,
+      insetTop,
+      insetRight,
+      insetBottom,
+      insetLeft,
+      roundHorizontal,
+      roundVertical,
+      radius,
+      radiusX,
+      radiusY,
+      positionX,
+      positionY,
+      refBoxX,
+      refBoxY,
+      refBoxW,
+      refBoxH,
+    });
+  }
+
+  for (const kindName of ['filters', 'backdropFilters']) {
+    const rows = [];
+    for (let i = 0, n = r.count(4); i < n; i += 1) {
+      const steps = [];
+      for (let j = 0, sn = r.count(4); j < sn; j += 1) {
+        steps.push({
+          kind: r.u32(),
+          value: r.f64(),
+          resourceId: r.u32(),
+          shadowRef: r.u32(),
+          offsetX: r.f64(),
+          offsetY: r.f64(),
+          blur: r.f64(),
+          color: r.color(),
+        });
+      }
+      rows.push({ steps });
+    }
+    tables[kindName] = rows;
+  }
+
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    const layers = [];
+    for (let j = 0, ln = r.count(4); j < ln; j += 1) {
+      layers.push({
+        kind: r.u32(),
+        color: r.color(),
+        gradientRef: r.u32(),
+        imageRef: r.u32(),
+        sizeKind: r.u32(),
+        sizeX: r.length(),
+        sizeY: r.length(),
+        positionX: r.axis(),
+        positionY: r.axis(),
+        repeatX: r.u32(),
+        repeatY: r.u32(),
+        clip: r.u32(),
+        origin: r.u32(),
+        attachment: r.u32(),
+      });
+    }
+    tables.backgroundLayers.push({ layers });
+  }
+
+  const gridCountOffset = r.offset;
+  const gridCount = r.u32();
+  if (gridCount !== 0) throw sstError(`unexpected gridTracks rows ${gridCount}`, { offset: gridCountOffset });
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    const entries = [];
+    for (let j = 0, en = r.count(4); j < en; j += 1) {
+      const entry = {
+        entryKind: r.u32(),
+        keyframesRef: r.u32(),
+        propertyId: r.u32(),
+        duration: r.f64(),
+        delay: r.f64(),
+        easingKind: r.u32(),
+        easingKeyword: r.u32(),
+        bezierX1: r.f64(),
+        bezierY1: r.f64(),
+        bezierX2: r.f64(),
+        bezierY2: r.f64(),
+        stepsCount: r.u32(),
+        stepsPosition: r.u32(),
+        iterationKind: r.u32(),
+        iterationCount: r.f64(),
+        direction: r.u32(),
+        fillMode: r.u32(),
+        playState: r.u32(),
+        easingStops: [],
+      };
+      for (let k = 0, sn = r.count(8); k < sn; k += 1) entry.easingStops.push(r.f64());
+      entries.push(entry);
+    }
+    tables.animations.push({ entries });
+  }
+
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    const row = {
+      hasTextStroke: r.bool(),
+      textStrokeWidth: r.f64(),
+      textStrokeColor: r.color(),
+      hasTextFillColor: r.bool(),
+      textFillColor: r.color(),
+      fontVariantNumericMask: r.u32(),
+      fontFamilyId: r.u32(),
+      fontStyle: r.u32(),
+      whiteSpace: r.u32(),
+      wordBreak: r.u32(),
+      overflowWrap: r.u32(),
+    };
+    const flexBasisKind = r.u32();
+    if (flexBasisKind !== 0) {
+      row.flexBasisKind = flexBasisKind;
+      row.flexBasisValue = r.f64();
+      row.flexBasisPxTerm = r.f64();
+    }
+    tables.textExtras.push(row);
+  }
+
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    tables.tableStyles.push({
+      tableLayout: r.u32(),
+      borderCollapse: r.u32(),
+      borderSpacingX: r.length(),
+      borderSpacingY: r.length(),
+      borderSpacingCount: r.u32(),
+      captionSide: r.u32(),
+      emptyCells: r.u32(),
+    });
+  }
+
+  for (let i = 0, n = r.count(4); i < n; i += 1) {
+    tables.images.push({
+      resourceId: r.u32(),
+      intrinsicWidth: r.f64(),
+      intrinsicHeight: r.f64(),
+      objectFit: r.u32(),
+      objectPositionX: r.axis(),
+      objectPositionY: r.axis(),
+    });
+  }
+
+  if (r.offset !== input.length) {
+    throw sstError(`trailing bytes: ${input.length - r.offset}`, { offset: r.offset, trailing: input.length - r.offset });
+  }
+  return tables;
+}
+
+// ---------------------------------------------------------------------------
+// Session / bridge
+// ---------------------------------------------------------------------------
+
+function readSessionOutputs(exportsObj, handle) {
+  const nodeCount = exportsObj.air_style_node_count(handle) >>> 0;
+  const recomputedCount = exportsObj.air_style_recomputed_count(handle) >>> 0;
+  const stylesPtr = exportsObj.air_style_styles_ptr(handle) >>> 0;
+  const errorsPtr = exportsObj.air_style_errors_ptr(handle) >>> 0;
+  const sidePtr = exportsObj.air_style_side_bytes_ptr(handle) >>> 0;
+  const sideLen = exportsObj.air_style_side_bytes_len(handle) >>> 0;
+
+  const buffer = exportsObj.memory.buffer;
+  const records = [];
+  const errors = [];
+  if (nodeCount > 0) {
+    const recordWords = nodeCount * STYLE_KERNEL_RECORD_WORDS;
+    const recordBytes = recordWords * 4;
+    const errorBytes = nodeCount * 4;
+    if (stylesPtr === 0) {
+      throw abiViolation('air_style_styles_ptr returned 0 with a non-empty node count', { nodeCount });
+    }
+    if (stylesPtr % 4 !== 0) {
+      throw abiViolation(`air_style_styles_ptr ${stylesPtr} is not 4-byte aligned`, { stylesPtr, nodeCount });
+    }
+    if (!Number.isSafeInteger(recordBytes) || stylesPtr + recordBytes > buffer.byteLength) {
+      throw abiViolation('style records exceed wasm memory', {
+        stylesPtr,
+        nodeCount,
+        recordBytes,
+        memoryBytes: buffer.byteLength,
+      });
+    }
+    if (errorsPtr === 0) {
+      throw abiViolation('air_style_errors_ptr returned 0 with a non-empty node count', { nodeCount });
+    }
+    if (errorsPtr % 4 !== 0) {
+      throw abiViolation(`air_style_errors_ptr ${errorsPtr} is not 4-byte aligned`, { errorsPtr, nodeCount });
+    }
+    if (errorsPtr + errorBytes > buffer.byteLength) {
+      throw abiViolation('node error rows exceed wasm memory', {
+        errorsPtr,
+        nodeCount,
+        errorBytes,
+        memoryBytes: buffer.byteLength,
+      });
+    }
+    const flat = new Uint32Array(buffer, stylesPtr, recordWords);
+    for (let i = 0; i < nodeCount; i += 1) {
+      records.push(flat.slice(i * STYLE_KERNEL_RECORD_WORDS, (i + 1) * STYLE_KERNEL_RECORD_WORDS));
+    }
+    const errorView = new Uint32Array(buffer, errorsPtr, nodeCount);
+    for (let i = 0; i < nodeCount; i += 1) errors.push(errorView[i] >>> 0);
+  }
+
+  let sideBytes = new Uint8Array(0);
+  if (sideLen > 0) {
+    if (sidePtr === 0) {
+      throw abiViolation('air_style_side_bytes_ptr returned 0 with non-empty side bytes', { sideLen });
+    }
+    if (sidePtr + sideLen > buffer.byteLength) {
+      throw abiViolation('side-table dump exceeds wasm memory', {
+        sidePtr,
+        sideLen,
+        memoryBytes: buffer.byteLength,
+      });
+    }
+    sideBytes = new Uint8Array(buffer, sidePtr, sideLen).slice();
+  }
+
+  const sideTables = sideLen > 0 ? decodeSideTables(sideBytes) : null;
+  const sideRowCounts = new Array(STYLE_KERNEL_SIDE_TABLE_COUNT);
+  for (let kind = 0; kind < STYLE_KERNEL_SIDE_TABLE_COUNT; kind += 1) {
+    const count = exportsObj.air_style_side_row_count(handle, kind) >>> 0;
+    sideRowCounts[kind] = count;
+    if (sideTables) {
+      const tableKind = SIDE_TABLE_KIND[kind];
+      const rows = sideTables[tableKind];
+      const decodedCount = Array.isArray(rows) ? rows.length : -1;
+      if (decodedCount !== count) {
+        throw abiViolation(
+          `SST1 row count mismatch for ${tableKind}: wasm=${count} decoded=${decodedCount}`,
+          { kind, table: tableKind, wasmCount: count, decodedCount },
+        );
+      }
+    }
+  }
+
+  const nodeErrors = [];
+  for (let i = 0; i < errors.length; i += 1) {
+    const rowCode = errors[i];
+    if (rowCode === 0) continue;
+    const info = describeStyleKernelNodeError(rowCode);
+    nodeErrors.push(Object.freeze({
+      nodeIndex: i,
+      code: rowCode,
+      name: info.name,
+      errorCode: info.errorCode,
+      message: info.message,
+    }));
+  }
+
+  return {
+    status: 0,
+    rulesStatus: 0,
+    treeStatus: 0,
+    abiVersion: STYLE_KERNEL_ABI_VERSION,
+    nodeCount,
+    recomputedCount,
+    records,
+    errors,
+    nodeErrors,
+    errorCount: nodeErrors.length,
+    ok: nodeErrors.length === 0,
+    sideBytes,
+    sideTables,
+    sideRowCounts,
+  };
+}
+
+function nodeErrorsError(result) {
+  const first = result.nodeErrors[0];
+  let code = STYLE_KERNEL_ERROR.NODE_ERROR;
+  if (first.code === STYLE_KERNEL_NODE_ERROR.NON_REPRESENTABLE) code = STYLE_KERNEL_ERROR.NODE_NON_REPRESENTABLE;
+  else if (first.code === STYLE_KERNEL_NODE_ERROR.UNSUPPORTED) code = STYLE_KERNEL_ERROR.NODE_UNSUPPORTED;
+  return new StyleKernelError(
+    `style kernel resolve produced ${result.nodeErrors.length} typed node error(s) (first: node ${first.nodeIndex} ${first.name})`,
+    code,
+    {
+      operation: 'resolve',
+      rowErrorCode: first.code,
+      nodeIndex: first.nodeIndex,
+      nodeErrors: result.nodeErrors,
+      nodeIndexes: result.nodeErrors.map((entry) => entry.nodeIndex),
+      nodeCount: result.nodeCount,
+    },
+  );
+}
+
+export class StyleKernelSession {
+  constructor(exportsObj, handle) {
+    this._exports = exportsObj;
+    this._handle = handle >>> 0;
+    this._disposed = false;
+    this._resolved = false;
+  }
+
+  get handle() {
+    return this._disposed ? 0 : this._handle;
+  }
+
+  get disposed() {
+    return this._disposed;
+  }
+
+  get resolved() {
+    return this._resolved && !this._disposed;
+  }
+
+  _assertActive(operation) {
+    if (this._disposed) {
+      throw new StyleKernelError(
+        `style kernel session is disposed (${operation})`,
+        STYLE_KERNEL_ERROR.DISPOSED,
+        { operation },
+      );
+    }
+  }
+
+  registerRules(bytes) {
+    this._assertActive('registerRules');
+    const input = normalizeInputBytes(bytes, 'rules');
+    const ptr = writeInput(this._exports, input);
+    const status = this._exports.air_style_register_rules(this._handle, ptr, input.length) >>> 0;
+    if (status !== 0) throw statusError('register_rules', status);
+    this._resolved = false;
+    return this;
+  }
+
+  setTree(bytes) {
+    this._assertActive('setTree');
+    const input = normalizeInputBytes(bytes, 'tree');
+    const ptr = writeInput(this._exports, input);
+    const status = this._exports.air_style_set_tree(this._handle, ptr, input.length) >>> 0;
+    if (status !== 0) throw statusError('set_tree', status);
+    this._resolved = false;
+    return this;
+  }
+
+  resolve() {
+    this._assertActive('resolve');
+    const status = this._exports.air_style_resolve(this._handle) >>> 0;
+    if (status !== 0) throw statusError('resolve', status);
+    this._resolved = true;
+    return this;
+  }
+
+  readOutputs() {
+    this._assertActive('readOutputs');
+    if (!this._resolved) {
+      throw new StyleKernelError(
+        'style kernel session has no resolved output; call resolve() first',
+        STYLE_KERNEL_ERROR.NOT_RESOLVED,
+        { operation: 'readOutputs' },
+      );
+    }
+    return readSessionOutputs(this._exports, this._handle);
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    const handle = this._handle;
+    try {
+      this._exports.air_style_session_free(handle);
+    } finally {
+      this._disposed = true;
+      this._resolved = false;
+      this._handle = 0;
+    }
+  }
+}
+
+function parseResolveArgs(input, maybeTree, maybeOptions) {
+  if (isBytesLike(input)) {
+    return {
+      rules: input,
+      tree: maybeTree,
+      options: maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : {},
+    };
+  }
+  if (input && typeof input === 'object') {
+    const rules = input.rules !== undefined ? input.rules : input.rulesBytes;
+    const tree = input.tree !== undefined ? input.tree : input.treeBytes;
+    return { rules, tree, options: input };
+  }
+  throw new StyleKernelError(
+    'resolve expects ({ rules, tree }) bytes or (rulesBytes, treeBytes)',
+    STYLE_KERNEL_ERROR.INVALID_OPTIONS,
+    { operation: 'resolve' },
+  );
+}
+
+export class StyleKernelBridge {
+  constructor(options = {}) {
+    const opts = normalizeBridgeOptions(options, 'createStyleKernelBridge');
+    const exportsObj = opts[INTERNAL_EXPORTS] !== undefined
+      ? opts[INTERNAL_EXPORTS]
+      : loadStyleKernelExportsSync(opts);
+    this._exports = validateStyleKernelExports(exportsObj);
+  }
+
+  static async load(options = {}) {
+    return createStyleKernelBridgeAsync(options);
+  }
+
+  get abiVersion() {
+    return STYLE_KERNEL_ABI_VERSION;
+  }
+
+  get wasmRelativePath() {
+    return STYLE_KERNEL_WASM_RELATIVE_PATH;
+  }
+
+  createSession() {
+    const handle = this._exports.air_style_session_new() >>> 0;
+    if (handle === 0) {
+      throw abiViolation('air_style_session_new returned handle 0');
+    }
+    return new StyleKernelSession(this._exports, handle);
+  }
+
+  resolve(input, maybeTree, maybeOptions) {
+    const { rules, tree, options } = parseResolveArgs(input, maybeTree, maybeOptions);
+    const missing = [];
+    if (rules === undefined || rules === null) missing.push('rules');
+    if (tree === undefined || tree === null) missing.push('tree');
+    if (missing.length > 0) {
+      throw new StyleKernelError(
+        `style kernel resolve requires ${missing.join(' and ')} bytes`,
+        STYLE_KERNEL_ERROR.INVALID_OPTIONS,
+        { operation: 'resolve', missing },
+      );
+    }
+    const allowNodeErrors = options.allowNodeErrors === true;
+    const session = this.createSession();
+    let result;
+    try {
+      session.registerRules(rules);
+      session.setTree(tree);
+      session.resolve();
+      result = session.readOutputs();
+    } finally {
+      session.dispose();
+    }
+    if (result.nodeErrors.length > 0 && !allowNodeErrors) {
+      throw nodeErrorsError(result);
+    }
+    return result;
+  }
+}
+
+export function createStyleKernelBridge(options = {}) {
+  return new StyleKernelBridge(options);
+}
+
+export async function createStyleKernelBridgeAsync(options = {}) {
+  const opts = normalizeBridgeOptions(options, 'createStyleKernelBridgeAsync');
+  const exportsObj = await loadStyleKernelExportsAsync(opts);
+  return new StyleKernelBridge({ [INTERNAL_EXPORTS]: exportsObj });
+}
+
+export default createStyleKernelBridge;
