@@ -182,6 +182,41 @@ test('M13 P2-4: per-call getStyleRecordV2SideTables row mutation invalidates cac
   assert.equal(e.getStats().layoutPasses, 2);
 });
 
+test('M13 P2-1: record-carries-v2 words win — stamped v2 mutation hits, 128-word record mutation misses with new box', () => {
+  const childRecord = v2Words(autoChild(100));
+  const child = node({
+    styleRecordV2: v2Words(autoChild(40)),
+  });
+  const root = node({ styleRecordV2: v2Words({ display: 'block', width: 400, height: 100 }) }, [child]);
+  const getStyleRecord = (n) => (n === child ? childRecord : null);
+  const e = createLayoutEngine();
+  const opts = { viewport: { ...VP }, getStyleRecord };
+  const r1 = e.layoutTree(root, opts);
+  assert.equal(r1.nodes.get(child).w, 100, '128-word hooked record wins over the 40px stamp');
+  assert.equal(r1.nodes.get(child).x, 150, '100px record child auto-centered in 400px root');
+  const hit = e.layoutTree(root, opts);
+  assert.equal(hit, r1, 'unchanged record-carried inputs hit');
+  assert.equal(e.getStats().cacheHits, 1);
+  assert.equal(e.getStats().layoutPasses, 1);
+
+  // P2-1 regression: rust-layout never reads the stamp when the record
+  // carries valid v2 words, so mutating only the stamp must still hit.
+  child.styleRecordV2 = v2Words(autoChild(200));
+  const r2 = e.layoutTree(root, opts);
+  assert.equal(r2, r1, 'stamp-only mutation must hit (record-carried words win)');
+  assert.equal(e.getStats().cacheHits, 2);
+  assert.equal(e.getStats().layoutPasses, 1);
+
+  childRecord[STYLE_V2_WORD.WIDTH_VALUE] = f32Bits(200);
+  const r3 = e.layoutTree(root, opts);
+  assert.notEqual(r3, r1, '128-word record mutation must miss');
+  assert.equal(r3.nodes.get(child).w, 200);
+  assert.equal(r3.nodes.get(child).x, 100, '200px record child auto-centered in 400px root');
+  assert.equal(e.getStats().cacheHits, 2, 'no extra hit after record mutation');
+  assert.equal(e.getStats().layoutPasses, 2);
+  assert.equal(e.getLayoutBox(child).x, 100);
+});
+
 test('M13 regression guard: v1-only record mutation still invalidates', () => {
   const rec = createStyleRecord();
   writeStyleU32(rec, STYLE_U32.WIDTH_U, UNIT.PX); writeStyleF32(rec, STYLE_U32.WIDTH_V, 50);

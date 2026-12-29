@@ -638,15 +638,24 @@ export function createLayoutEngine(options = {}) {
     const v = effectiveHook(co, 'getStyleRecordV2');
     return v;
   }
-  function v2RecordFor(node, getter, v1WordsRow, v1Ok) {
+  function v2RecordFor(node, getter, v1WordsRow, v1Ok, v1Record) {
     // Mirror rust-layout resolveStyleFor precedence exactly:
-    // hooked v2 wins; else stamped v2 wins only when the stamped source
-    // (node.styleRecord) is absent/equal to the hooked v1 record or its
-    // v1 words equal the v1 record's; else the v1 words convert. View
-    // {buffer}/ArrayBuffer records compare by identity here (same object
-    // => same words); a fresh-but-equal view object on the next pass would
-    // fall through to v1 conversion — still a miss-safe fingerprint
-    // because the v1 row is fingerprinted separately.
+    // 1) the v1-channel record itself wins when it carries >=128 valid
+    //    v2 words (readV2Words acceptance: word0 === 0, words 120..127
+    //    === 0) — hooked/stamped v2 are never consulted in that case;
+    // 2) else hooked v2 wins; 3) else stamped v2 wins only when the
+    //    stamped source (node.styleRecord) is absent/equal to the hooked
+    //    v1 record or its v1 words equal the v1 record's; 4) else the
+    //    v1 words convert. View {buffer}/ArrayBuffer records compare by
+    //    identity here (same object => same words); a fresh-but-equal
+    //    view object on the next pass would fall through to v1
+    //    conversion — still a miss-safe fingerprint because the v1 row
+    //    is fingerprinted separately.
+    const carriesRecord = v1Record == null ? defaultRecordOf(node) : v1Record;
+    if (carriesRecord != null && typeof carriesRecord === 'object') {
+      const probe = new Uint32Array(V2_WORDS);
+      if (fillV2Words(probe, 0, carriesRecord)) return [carriesRecord, null];
+    }
     let hooked = null;
     if (getter) {
       try { hooked = getter(node, null); } catch (_e) { hooked = null; }
@@ -808,7 +817,7 @@ export function createLayoutEngine(options = {}) {
         seenRef.add(ref);
         transformRefs.push(ref);
       }
-      const pair = v2RecordFor(node, v2Getter, words.subarray(i * 80, i * 80 + 80), recOk[i]);
+      const pair = v2RecordFor(node, v2Getter, words.subarray(i * 80, i * 80 + 80), recOk[i], rec);
       for (let s = 0; s < 2; s++) {
         const slot = i * 2 + s;
         v2Ok[slot] = fillV2Words(v2Words, slot * V2_WORDS, pair[s]);
