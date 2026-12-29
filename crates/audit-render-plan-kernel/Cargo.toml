@@ -14,6 +14,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = []
 abi-v2 = ["dep:audit-ust1"]
+abi-v3 = ["abi-v2"]
 
 [dependencies]
 audit-arena = { path = "../audit-arena" }

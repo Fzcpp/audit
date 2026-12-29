@@ -20,6 +20,12 @@ filters/backdropFilters composite items (words 112/113), text-shadow targets
 2/3, textExtras glyph stroke/fill (word 117), repeating backgroundLayers
 single-item branches and the text-shadow output table — see "ABI v2" below.
 
+M243 (2026-12-30) adds the default-off Cargo feature `abi-v3 = ["abi-v2"]`
+with 3 `audit-arena` handoff segment consumer exports (55 functions / 58
+exports with `abi-v3` on; the 52/55 `abi-v2` surface stays unchanged) and
+StyleRecord v2 schema rev 1 acceptance under `abi-v3` — see "ABI v3" at the
+end of this document.
+
 ## Reference JS parity targets
 
 All parity checks compare against the live JS implementation:
@@ -643,17 +649,21 @@ this crate as a path/rlib dependency and calls
   one shared arena per thread and disjoint export namespaces (`air_render_*` /
   `air_layout_*` / `air_style_*` / `fs_*`).
 - `core_embed` API: `NAMESPACE_PREFIX = "air_render_"`, `ABI_VERSION = 3`,
-  `EXPORT_FUNCTION_COUNT = 43`, `WASM_EXPORT_COUNT = 46`,
-  `WASM_IMPORT_COUNT = 0`, `NON_FUNCTION_EXPORT_NAMES`, sorted
-  `EXPORT_FUNCTION_NAMES`, `export_symbols() -> [ExportSymbol; 43]`, and
-  `init() -> u32` (idempotent, allocation-free, returns `STATUS_OK`, does not
-  clear live sessions on the calling thread). `core_embed` is not itself a
+  `EXPORT_FUNCTION_COUNT` / `WASM_EXPORT_COUNT` = 43/46 (feature off), 52/55
+  (`abi-v2` only), 55/58 (`abi-v3`, M243 adds the 3 handoff segment consumer
+  exports), `WASM_IMPORT_COUNT = 0`, `NON_FUNCTION_EXPORT_NAMES`, sorted
+  `EXPORT_FUNCTION_NAMES`, `export_symbols() -> [ExportSymbol; EXPORT_FUNCTION_COUNT]`,
+  and `init() -> u32` (idempotent, allocation-free, returns `STATUS_OK`, does
+  not clear live sessions on the calling thread). `core_embed` is not itself a
   wasm export.
 - `tests/core_embed.rs` covers the embed API, validates `init()` against live
   ABI sessions/staging, checks no extra `#[no_mangle]` / `#[export_name]`
   exists in `src/`, and parses the committed wasm to assert 0 imports /
-  46 exports (43 functions matching `EXPORT_FUNCTION_NAMES` + `memory` +
-  `__data_end` / `__heap_base`).
+  46 exports (43 functions matching `V1_EXPORT_FUNCTION_NAMES` + `memory` +
+  `__data_end` / `__heap_base`); the committed standalone artifact stays the
+  feature-off v1 build under all feature profiles, while the active
+  `EXPORT_FUNCTION_NAMES` / `export_symbols()` table follows the enabled
+  feature (52/55 under `abi-v2`, 55/58 under `abi-v3`).
 
 ## Build / test
 
@@ -1104,4 +1114,153 @@ code 24); `abi-v2.test.mjs` and `tests/core_embed.rs` export counts move from
 (abi_v2) + 7 + 12 + 21 passed; `node --test test/air-render-plan-kernel/*.test.mjs`
 68 passed / 0 failed (8 new + 60 existing). Core rebuild
 (`crates/audit-core` feature-on `dist-v2`) follows after merge, out of this
+mission's scope.
+
+## ABI v3 — handoff segment consumers (Cargo feature `abi-v3`, M243)
+
+M243 (2026-12-30) adds Cargo feature `abi-v3 = ["abi-v2"]` (default off). The
+feature-off v1 surface (43 functions / 46 exports) and the `abi-v2`-only
+surface (52 functions / 55 exports) are unchanged; `air_render_abi_version()`
+stays 3 (handoff availability is a capability bit in the core ABI v3 profile,
+`CAP_ARENA_HANDOFF` 0x1000). With `abi-v3` on the namespace adds 3 handoff
+segment consumers (55 functions / 58 exports) that resolve live
+`audit-arena` handoff segments and copy the borrowed words once into the
+session without a JS round-trip or staging `Vec`:
+
+- `air_render_set_styles_from_segment(handle, segment_id) -> u32` — resolves a
+  live segment of kind `STYLE_ROWS` (1): length % 512 == 0, rows = length / 512
+  <= 131072 (64 MiB / 512 B, M218 I1), required align 4. The borrowed `&[u32]`
+  words are copied once into the session styles through the new
+  `RenderSession::set_styles_from_slice` (no intermediate staging `Vec`); a
+  zero-length segment clears the style rows.
+- `air_render_set_side_tables_from_segment(handle, segment_id) -> u32` —
+  resolves kind `STYLE_UST1` (2): length % 4 == 0, words <=
+  `MAX_SIDE_TABLE_WORDS` (16 MiB words / 64 MiB), align 4, and feeds the
+  borrowed words to the existing `abi-v2` `RenderSession::set_side_tables`
+  consumer (non-canonical UST1 v1 stream; canonical, empty and malformed
+  streams keep the existing `ust1-*` protocol diagnostics and atomically leave
+  the previous side tables intact).
+- `air_render_set_tree_from_segments(handle, nodes_segment_id, children_segment_id) -> u32`
+  — resolves kind `LAYOUT_TREE_LINKS` (11) node rows (48 B = 12 u32 per node,
+  length % 48 == 0, rows <= `MAX_NODES` = 1_000_000, align 4) and kind
+  `LAYOUT_CHILDREN` (12) CSR words (length % 4 == 0, words <= `MAX_CHILDREN`
+  = 4_000_000, align 4), and copies both once into the session tree
+  (`RenderSession::set_tree`). Either segment failing leaves the previous
+  nodes/children untouched.
+
+Segment validation order: session handle first (null/invalid handle returns
+`STATUS_INVALID_HANDLE` 1 without resolving the segment), then
+`handoff::desc(id)` (live id / staleness), descriptor kind, byte length
+aligned to the row/word stride, unit count <= kind cap, and
+`handoff::resolve(id, kind, len, 4)` (descriptor align >= 4 and pointer
+alignment). Every handoff failure returns `STATUS_PROTOCOL_ERROR` (2) and sets
+the session `protocol_error` to a stable `handoff-*` string:
+
+| `SegmentError` / check | code | `protocol_error` |
+| --- | --- | --- |
+| `InvalidId` (id 0, unknown, released) | 1 | `handoff-invalid-id` |
+| `KindMismatch` | 2 | `handoff-kind` |
+| `LenMismatch` / length not a multiple of the row stride | 3 | `handoff-len` |
+| `Misaligned` (descriptor align < 4 or pointer unaligned) | 4 | `handoff-misaligned` |
+| `StaleGeneration` / `StaleEpoch` | 5 / 6 | `handoff-stale` |
+| `TableFullOrOom` / unit count above the kind cap | 7 | `handoff-capacity` |
+| `InvalidOwner` | 8 | `handoff-owner` |
+| `InvalidArgument` | 9 | `handoff-argument` |
+| `Unsupported` | 10 | `handoff-unsupported` |
+
+Failure semantics: a handoff failure sets only `protocol_error`; staged
+inputs (tree / styles / side tables), `last_status` and every output table
+stay untouched (no output clearing — the next successful `build` sees the
+unchanged inputs). A successful segment setter clears `protocol_error`. The
+borrowed segment slice is valid only for the duration of the call (producer
+invalidation contract in `crates/audit-arena/src/handoff.rs`); zero-length
+segments never dereference the pointer. The handoff registry and render
+session table are both thread-local, so producer and consumer must run on the
+same thread.
+
+The standalone render kernel exports no producer/publish API (the 7
+`air_arena_segment_*` exports live in the core ABI v3 profile): positive
+segment paths are covered by Rust tests that publish synthetic segments
+through `audit_arena::handoff::publish` on the test thread; the JS suite
+covers the export surface, invalid-id/handle negatives and rev1.
+
+### StyleRecord v2 schema rev 1 under `abi-v3`
+
+`abi-v3` builds accept StyleRecord v2 rows with schema rev 1 (word 0 = 1, the
+M112 extension payload in words 120..125) in both `decode_style` and
+`decode_z_index`. Rev 0 rows keep the legacy rule (words 120..127 all zero);
+rev 1 rows require reserved words 126/127 to be zero; schema rev >= 2 fails
+closed as `STATUS_PROTOCOL_ERROR` `style-record-invalid`. The rev1 payload
+words are not consumed by this slice (no silent reinterpretation; layout
+fields such as `displayOverride` do not change render output), and
+`abi-v2`-only / feature-off builds keep rejecting any non-zero schema rev
+byte-identically.
+
+### Export surface / embedding under `abi-v3`
+
+`core_embed::EXPORT_FUNCTION_COUNT` = 55, `WASM_EXPORT_COUNT` = 58,
+`EXPORT_FUNCTION_NAMES` and `export_symbols()` include the 3 new names sorted
+(`air_render_set_side_tables_from_segment`,
+`air_render_set_styles_from_segment`,
+`air_render_set_tree_from_segments`); cfg splits are 43/46 (default), 52/55
+(`abi-v2` only), 55/58 (`abi-v3`). The committed standalone
+`dist/audit_render_plan_kernel.wasm` remains the feature-off artifact (43
+functions / 46 exports, 0 imports).
+
+### Build / test (M243)
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v3 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v3 \
+  --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+mkdir -p out/abi-v3 && cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v3/
+node --test test/air-render-plan-kernel/*.test.mjs
+```
+
+M243 coverage: `tests/handoff.rs` (cfg `abi-v3`) adds 7 tests — styles segment
+parity vs staged `set_styles` + empty segment; styles negative matrix (id 0 /
+unknown / wrong kind / short length / misaligned / row cap / stale generation
+/ invalidated owner / invalidated slot / released) asserting outputs and
+`last_status` stay untouched; side-table segment parity vs staged
+`set_side_tables` plus canonical `ust1-canonical-stream`, empty
+`ust1-empty-stream`, bad magic, length, kind, cap, misaligned and stale
+negatives; tree segment parity vs staged `set_tree`, empty tree, invalid
+ids/kinds/lengths/caps/misaligned/stale and valid-nodes + invalid-children
+atomicity; rev1 `decode_style` / `decode_z_index` rules plus session build
+parity and rev2 / reserved-word negatives; `core_embed` 55/58 surface.
+`test/air-render-plan-kernel/abi-v3-handoff.test.mjs` adds 2 JS tests
+(feature-off dist surface; `abi-v3` wasm surface + handoff invalid-id/handle
+negatives + rev1 acceptance/negatives; the second skips when
+`out/abi-v3/audit_render_plan_kernel.wasm` is not built). Run results at
+commit time: feature-off 7 (core_embed) + 12 (fuzz) + 21 (plan_slice) passed;
+`abi-v2` 28/29 (the single failure is the pre-existing
+`js_encoded_ust1_fixture_decodes_and_resolves` stale UST1 fixture pin at base
+`df442b51c`, unrelated to M243 — the JS UST1 fixture pin test fails
+identically at base); `abi-v3` 7 (handoff) + 7 (core_embed) + 12 (fuzz) + 21
+(plan_slice) passed, `abi_v2` 28/29 with the same pre-existing failure;
+`node --test test/air-render-plan-kernel/*.test.mjs` with the abi-v2 and
+abi-v3 feature artifacts built: 68 passed / 2 failed (both failures are the
+pre-existing stale UST1 fixture pin in `abi-v2.test.mjs`, which also fails
+with no Rust artifact built; 22 tests skip when the feature artifacts are
+absent).
+
+Provenance (M243, 2026-12-30): the default-feature source changed (cfg splits
+in `style.rs` / `core_embed.rs`), so the committed feature-off
+`dist/audit_render_plan_kernel.wasm` was rebuilt from this tree: 124,727 B,
+sha256 `70f0d0544f54b6206a14d49ca44c64f27f508957f9595c17d35e82c7dc6ac35f`,
+0 imports, 46 exports (43 functions + `memory` / `__data_end` /
+`__heap_base`), byte-identical across two fresh `CARGO_TARGET_DIR` offline
+`--locked` release rebuilds. (The pre-M243 M231 artifact was 124,727 B, sha256
+`039e165a78d31c068bac018e9f45a008d60b89e7b01544aa98c1102b2500cb53`; it was
+not byte-reproducible in this environment even from base source `df442b51c`,
+whose same-path rebuild is 124,727 B / sha256
+`b38c5d6d8b2db13712b46b2b577e92f86ab8d1bc8b41ea92890b218ec6a7c070` — wasm
+bytes depend on source path/toolchain, size/sha are provenance only.) The
+`abi-v3` feature-on parity artifact (not committed; built for
+`test/air-render-plan-kernel/abi-v3-handoff.test.mjs`) is 283,119 B, sha256
+`d213aa5079ccf4814aa6715f8f694d95595d76308c2ae9170dda62cea81324ee`,
+0 imports, 58 exports (55 functions). Core rebuild (`crates/audit-core`
+`abi-v3` / `dist-v3`) follows after the S5-1/S5-2/S5-5 missions, out of this
 mission's scope.

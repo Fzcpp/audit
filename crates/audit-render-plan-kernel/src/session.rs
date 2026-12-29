@@ -189,6 +189,20 @@ impl RenderSession {
         STATUS_OK
     }
 
+    /// Replace the style rows from a borrowed slice with a single copy into
+    /// `self.styles` (no intermediate staging `Vec`). Used by the `abi-v3`
+    /// handoff segment consumer `air_render_set_styles_from_segment`; the
+    /// previous rows stay untouched on validation failure.
+    #[cfg(feature = "abi-v3")]
+    pub fn set_styles_from_slice(&mut self, rows: &[u32]) -> u32 {
+        if rows.len() % STYLE_STRIDE_U32 != 0 || rows.len() / STYLE_STRIDE_U32 > MAX_STYLES {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        self.styles.clear();
+        self.styles.extend_from_slice(rows);
+        STATUS_OK
+    }
+
     pub fn set_text(&mut self, runs: &[u32], glyphs: &[u32]) -> u32 {
         if runs.len() % RUN_STRIDE_U32 != 0
             || glyphs.len() % GLYPH_STRIDE_U32 != 0

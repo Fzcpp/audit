@@ -45,6 +45,16 @@
 //! filter isolation stay typed fail-closed (features 16..24). Words 115/116/
 //! 118/119 and the remaining sub-families listed in `ABI.md` stay
 //! fail-closed. `air_render_abi_version` stays 3.
+//!
+//! Cargo feature `abi-v3 = ["abi-v2"]` (default off, M243) adds 3 handoff
+//! segment consumer exports (55 functions / 58 exports with `abi-v3` on;
+//! the 52/55 `abi-v2` surface stays unchanged): the render kernel resolves
+//! `audit-arena` handoff segments (`STYLE_ROWS`, `STYLE_UST1`,
+//! `LAYOUT_TREE_LINKS` + `LAYOUT_CHILDREN`) and copies them once into the
+//! session without a JS round-trip or staging `Vec`. Under `abi-v3` the
+//! StyleRecord v2 decoder also accepts schema rev 1 (words 120..125; rev >= 2
+//! and reserved words 126/127 fail closed). `air_render_abi_version` stays 3
+//! (handoff availability is a capability bit in the core ABI v3 profile).
 
 pub mod core_embed;
 pub mod gradient;
