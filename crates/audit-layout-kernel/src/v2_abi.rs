@@ -188,7 +188,8 @@ use crate::style::font_asset::{decode_font_asset, FontAsset, FontAssetError};
 #[cfg(feature = "abi-v2")]
 use crate::style::TYPED_STYLE_WORD_TEXT_TRANSFORM;
 use crate::style::{
-    effective_text_overflow, effective_transform_pct_flags, TypedStyleError,
+    effective_text_overflow_with_fallback, effective_transform_pct_flags_with_fallback,
+    TypedStyleError,
     TYPED_STYLE_LINE_HEIGHT_KIND_PX, TYPED_STYLE_LINE_HEIGHT_KIND_UNITLESS,
     TYPED_STYLE_POSITION_KEYWORDS, TYPED_STYLE_STRIDE_WORDS, TYPED_STYLE_UNIT_PX,
     TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_UNIT,
@@ -2959,10 +2960,12 @@ impl RowTextCache {
                 #[cfg(feature = "abi-v2")]
                 {
                     if text_options & V2_TEXT_OPT_RUST_PIPELINE != 0 {
-                        let side = side_tables.style(style_id);
                         Some(TextPipelineConfig {
-                            word_spacing_px: side.and_then(|style| style.word_spacing_px).unwrap_or(0.0),
-                            tabular_numeric: side.is_some_and(|style| style.tabular_numeric()),
+                            word_spacing_px: side_tables
+                                .word_spacing_px_for_words(style_id, style_words)
+                                .unwrap_or(0.0),
+                            tabular_numeric: side_tables
+                                .tabular_numeric_for_words(style_id, style_words),
                         })
                     } else {
                         None
@@ -2970,7 +2973,7 @@ impl RowTextCache {
                 }
                 #[cfg(not(feature = "abi-v2"))]
                 {
-                    let _ = (text_options, style_id, side_tables);
+                    let _ = (text_options, style_id, side_tables, style_words);
                     None
                 }
             };
@@ -2985,9 +2988,7 @@ impl RowTextCache {
             )?;
             let line_ascent = input.line_ascent.unwrap_or(input.ascent);
             let line_box_height = input.line_box_height.unwrap_or(input.normal_line_height);
-            let hint = side_tables
-                .style(style_id)
-                .and_then(|side| side.ellipsis_advance);
+            let hint = side_tables.ellipsis_advance_for_words(style_id, style_words);
             let ellipsis = hint
                 .or_else(|| ellipsis_advance_for_run(staged, header, font_assets, style_words));
             self.memo.insert(
@@ -3891,13 +3892,20 @@ impl V2AbiSession {
 
     // ---- Layout side tables (grid/table/display overrides) ----
 
-    /// 设置布局侧表（解析并校验 `air_layout_set_side_tables` word 流；空 slice 清空）。
-    /// 失败时保留原侧表不变（原子提交）。
+    /// 设置布局侧表（解析并校验 `air_layout_set_side_tables` word 流；空 slice 清空）。    /// 接受 UST1（magic `"UST1"`，按 StyleRecord v2 ref words 解析行）与 legacy AIRS
+    /// （magic `"AIRS"`，按 style_id 键控）。UST1 流同时校验当前 StyleTable 的 128-word
+    /// 步长与全部侧表 ref words 范围（越界即拒绝）。失败时保留原侧表不变（原子提交）。
     pub fn set_side_tables_words(&mut self, words: &[u32]) -> Result<(), V2AbiError> {
         let tables = parse_side_tables_words(words).map_err(|error| V2AbiError::InvalidRecord {
             what: "side_tables",
             value: error.code(),
         })?;
+        tables
+            .validate_ust1_refs(self.session.style_raw_words_flat())
+            .map_err(|error| V2AbiError::InvalidRecord {
+                what: "side_tables",
+                value: error.code(),
+            })?;
         if tables != self.side_tables {
             self.side_tables = tables;
             self.side_tables_gen = self.side_tables_gen.saturating_add(1);
@@ -3914,12 +3922,13 @@ impl V2AbiSession {
     }
 
     pub fn clear_side_tables(&mut self) {
-        if self.side_tables.len() > 0 {
+        if !self.side_tables.is_empty() {
             self.side_tables = V2SideTables::default();
             self.side_tables_gen = self.side_tables_gen.saturating_add(1);
         }
     }
 
+    /// 当前侧表条目计数（legacy AIRS：style 记录数；UST1：12 张规范表行数之和）。
     pub fn side_table_count(&self) -> usize {
         self.side_tables.len()
     }
@@ -4306,6 +4315,15 @@ impl V2AbiSession {
                 actual: self.session.text_run_count() as usize,
             });
         }
+        // UST1 side tables address rows through StyleRecord ref words: a later
+        // set_tree/apply_delta may have installed style records whose refs point past
+        // the decoded UST1 tables. Fail closed before any output/cache mutation.
+        self.side_tables
+            .validate_ust1_refs(self.session.style_raw_words_flat())
+            .map_err(|error| V2AbiError::InvalidRecord {
+                what: "side_tables",
+                value: error.code(),
+            })?;
 
         let node_count = self.session.node_count();
         let pseudo_outcome = if self.pseudo_active() {
@@ -4767,9 +4785,10 @@ impl V2AbiSession {
                             Some(staged) => resolve_run_font_size(staged, header, words),
                             None => header.root_font_size,
                         };
-                        let side = self.side_tables.style(style_id);
                         let tabular = pipeline_on
-                            && side.is_some_and(|style| style.tabular_numeric());
+                            && self
+                                .side_tables
+                                .tabular_numeric_for_words(style_id, words);
                         info = Some(RowGlyphInfo {
                             chars,
                             advances: input.advances.clone(),
@@ -4963,8 +4982,11 @@ impl V2AbiSession {
             } else {
                 None
             };
+            let side_transform_flags = self
+                .side_tables
+                .transform_pct_flags_for_words(style_id, words);
             transform_pct_flags_by_row[row] =
-                effective_transform_pct_flags(words, self.side_tables.style(style_id))
+                effective_transform_pct_flags_with_fallback(words, side_transform_flags)
                     & V2_ABI_TRANSFORM_PCT_MASK;
             if rect_ok {
                 let margin_top = definite_px(
@@ -5483,8 +5505,11 @@ impl V2AbiSession {
                     .session
                     .style_raw_words(style_id)
                     .unwrap_or(&zero_words);
+                let side_overflow = self
+                    .side_tables
+                    .text_overflow_for_words(style_id, words);
                 if let Some(mode) =
-                    effective_text_overflow(words, self.side_tables.style(style_id))
+                    effective_text_overflow_with_fallback(words, side_overflow)
                 {
                     overflow_ellipsis = mode == "ellipsis";
                     found_overflow = true;
@@ -8155,12 +8180,16 @@ pub extern "C" fn air_layout_set_clip_shapes(
 /// 注册 ABI v2 布局侧表（grid 模板/放置、table 属性与 raw display 覆盖）。
 ///
 /// `words_ptr` 指向 `word_count` 个 u32 word（格式见 `layout::side_tables` 模块文档与
-/// `docs/ARCHITECTURE-NO-COMPROMISE.md` 侧表契约）：
-/// - word 0 = magic `0x4149_5253`（"AIRS"），word 1 = version 1，word 2 = record_count；
-/// - 每条记录：`style_id, field_count, (field_id, payload_len, payload...)...`；
-/// - 全部使用 u32 数值载荷（f32 为 IEEE-754 位，f64/名称/区域以逐字节 word 内嵌）。
+/// `docs/ARCHITECTURE-NO-COMPROMISE.md` 侧表契约），按 word 0 分发两种线格式：
+/// - **UST1（规范格式）**：word 0 = magic `0x3154_5355`（"UST1"），12 表 + 单字符串池 + FNV-1a
+///   校验和；行由 StyleRecord v2 侧表 ref words（transforms 110 / gridTracks 115 /
+///   textExtras 117 / tableStyles 118 等 108..119）寻址。严格 fail-closed：未知/更新版本、
+///   截断、校验和/目录/行/字符串/规范规则错误、越界 ref words 与 StyleTable 非 128-word
+///   步长一律返回 `V2_ABI_ERR_INVALID_RECORD` 且保留旧侧表；relayout 前同样校验 ref 范围。
+/// - **AIRS（legacy 测试专用）**：word 0 = magic `0x4149_5253`（"AIRS"），word 1 = version 1，
+///   word 2 = record_count；按 `style_id` 键控的字段流。
 ///
-/// `word_count == 0`（或 header `record_count == 0`）清空侧表。格式非法、未知字段、
+/// `word_count == 0`（或 UST1/AIRS header `record_count == 0`）清空侧表。格式非法、未知字段、
 /// 重复 style/field、非有限 f32、尾部多余 word 一律返回 `V2_ABI_ERR_INVALID_RECORD`
 /// 且不修改已注册侧表；成功返回 `V2_ABI_ERR_OK`。
 #[no_mangle]

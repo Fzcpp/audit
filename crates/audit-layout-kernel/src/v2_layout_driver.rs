@@ -423,9 +423,10 @@ impl V2StyleTableCache {
             if cached {
                 reused += 1;
             } else {
+                let side = side_tables.side_style_for_words(id as u32, words);
                 let compiled = style_from_typed_words_with_side(
                     words,
-                    side_tables.style(id as u32),
+                    side.as_ref(),
                     true,
                 )
                 .map_err(|source| V2LayoutDriverError::StyleDecode {
@@ -984,7 +985,14 @@ impl V2LayoutDriver {
         if *side_tables == self.side_tables {
             return;
         }
-        let changed = self.side_tables.changed_style_ids(side_tables);
+        let changed = if self.side_tables.invalidates_all_styles(side_tables) {
+            let mut keys: Vec<u32> = self.override_map.keys().map(|key| key.0).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        } else {
+            self.side_tables.changed_style_ids(side_tables)
+        };
         self.side_tables = side_tables.clone();
         self.drop_override_slots_for_styles(&changed);
     }
@@ -1176,9 +1184,10 @@ impl V2LayoutDriver {
             let words = override_style_words(base_words, variant);
             // flags 覆盖样式：DISPLAY_NONE 变体必须压过侧表 raw display 覆盖，其余侧表
             // 字段（grid/table/position 等）照常生效。
+            let side = self.side_tables.side_style_for_words(style_id, &words);
             let compiled = style_from_typed_words_with_side(
                 &words,
-                self.side_tables.style(style_id),
+                side.as_ref(),
                 variant & OVERRIDE_DISPLAY_NONE == 0,
             )
             .map_err(|source| V2LayoutDriverError::StyleDecode {

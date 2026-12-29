@@ -383,7 +383,7 @@ fn track_min_px(text: &str, available: f32, font: f32) -> f32 {
     grid_sane_length(style::resolved(t, grid_sane_available(available), font, 0.0).unwrap_or(0.0))
 }
 
-fn parse_bare_track_token(token: &str, available_in: f32) -> TrackSpec {
+fn parse_bare_track_token(token: &str, available_in: f32, font: f32) -> TrackSpec {
     let available = grid_sane_available(available_in);
     match token {
         "auto" | "none" => TrackSpec::Auto,
@@ -394,6 +394,10 @@ fn parse_bare_track_token(token: &str, available_in: f32) -> TrackSpec {
                 TrackSpec::Fixed(grid_sane_length(available * crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0) / 100.0))
             } else if let Some(value) = token.strip_suffix("px") {
                 TrackSpec::Fixed(grid_sane_length(crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0)))
+            } else if let Some(value) = style::resolved(token, available, font, 0.0) {
+                // em/rem/linear-calc tracks (e.g. `calc(50% + 10px)`) resolve through
+                // the shared style length resolver against the grid available width.
+                TrackSpec::Fixed(grid_sane_length(value))
             } else {
                 TrackSpec::Fixed(grid_sane_length(style::length(token).unwrap_or(0.0)))
             }
@@ -411,9 +415,9 @@ pub(super) fn parse_track_token_with_font(token: &str, available: f32, font: f32
                 return TrackSpec::MinMaxFr(grid_sane_length(track_min_px(min_part, available, font)), fr);
             }
         }
-        return parse_bare_track_token(max_part, available);
+        return parse_bare_track_token(max_part, available, font);
     }
-    parse_bare_track_token(token, available)
+    parse_bare_track_token(token, available, font)
 }
 
 pub(super) fn copy_track(spec: &TrackSpec) -> TrackSpec {
@@ -1666,6 +1670,25 @@ mod n12_grid_tests {
         assert!(matches!(parse_track_token_with_font("1fr", 400.0, 16.0), TrackSpec::Fr(v) if (v - 1.0).abs() < 1e-6));
         assert!(matches!(parse_track_token_with_font("auto", 400.0, 16.0), TrackSpec::Auto));
         assert!(matches!(parse_track_token_with_font("24px", 400.0, 16.0), TrackSpec::Fixed(v) if (v - 24.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn m229_linear_calc_and_em_grid_track_tokens_resolve() {
+        use super::{parse_track_token_with_font, TrackSpec};
+        assert!(matches!(parse_track_token_with_font("calc(50% + 10px)", 400.0, 16.0), TrackSpec::Fixed(v) if (v - 210.0).abs() < 1e-4));
+        assert!(matches!(parse_track_token_with_font("calc(50% - 5px)", 400.0, 16.0), TrackSpec::Fixed(v) if (v - 195.0).abs() < 1e-4));
+        assert!(matches!(parse_track_token_with_font("2em", 400.0, 16.0), TrackSpec::Fixed(v) if (v - 32.0).abs() < 1e-4));
+        match parse_track_token_with_font("minmax(100px, calc(50% + 10px))", 400.0, 16.0) {
+            TrackSpec::Fixed(value) => assert!((value - 210.0).abs() < 1e-4, "got {value}"),
+            _ => panic!("expected Fixed for minmax(100px, calc(50% + 10px))"),
+        }
+        match parse_track_token_with_font("minmax(calc(10% + 5px), 1fr)", 400.0, 16.0) {
+            TrackSpec::MinMaxFr(min, fr) => {
+                assert!((min - 45.0).abs() < 1e-4, "got min {min}");
+                assert!((fr - 1.0).abs() < 1e-6, "got fr {fr}");
+            }
+            _ => panic!("expected MinMaxFr for minmax(calc(10% + 5px), 1fr)"),
+        }
     }
 }
 

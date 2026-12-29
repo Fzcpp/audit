@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 import {
   buildLayoutCallContext,

@@ -136,7 +136,17 @@ test('M13 P2-4: fresh getStyleRecordV2 wrapper with identical outputs still hits
 
 test('M13 P2-4: typed side-table row mutation invalidates cache; engine-level provider forwarded', () => {
   const tables = createSideTables();
-  const rowId = addSideRowRuntime(tables, 'transforms', { matrix: [1, 0, 0, 1, 40, 0], translatePercentX: 0 });
+  const rowId = addSideRowRuntime(tables, 'transforms', {
+    matrix: [1, 0, 0, 1, 40, 0],
+    originX: { unit: 0, value: 0 },
+    originY: { unit: 0, value: 0 },
+    originZ: { unit: 0, value: 0 },
+    translatePercentX: 0,
+    translatePercentY: 0,
+    translatePercentCrossX: 0,
+    translatePercentCrossY: 0,
+    perspective: { unit: 0, value: 0 },
+  });
   const childWords = v2Words(autoChild(100));
   childWords[STYLE_V2_SIDE_REF.transformTableId] = rowId;
   const child = node({ styleRecordV2: childWords });
@@ -165,7 +175,17 @@ test('M13 P2-4: typed side-table row mutation invalidates cache; engine-level pr
 
 test('M13 P2-4: per-call getStyleRecordV2SideTables row mutation invalidates cache', () => {
   const tables = createSideTables();
-  const rowId = addSideRowRuntime(tables, 'transforms', { matrix: [1, 0, 0, 1, 10, 0] });
+  const rowId = addSideRowRuntime(tables, 'transforms', {
+    matrix: [1, 0, 0, 1, 10, 0],
+    originX: { unit: 0, value: 0 },
+    originY: { unit: 0, value: 0 },
+    originZ: { unit: 0, value: 0 },
+    translatePercentX: 0,
+    translatePercentY: 0,
+    translatePercentCrossX: 0,
+    translatePercentCrossY: 0,
+    perspective: { unit: 0, value: 0 },
+  });
   const childWords = v2Words({ display: 'block', width: 100, height: 40 });
   childWords[STYLE_V2_SIDE_REF.transformTableId] = rowId;
   const child = node({ styleRecordV2: childWords });

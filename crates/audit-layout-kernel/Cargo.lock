@@ -11,9 +11,14 @@ name = "audit-layout-kernel"
 version = "0.1.0"
 dependencies = [
  "audit-arena",
+ "audit-ust1",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "audit-ust1"
+version = "0.1.0"
 
 [[package]]
 name = "itoa"
