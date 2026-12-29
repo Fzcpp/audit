@@ -1,0 +1,3695 @@
+/**
+ * UST1 unified side-table binary codec (M112 design, Stage 0) and
+ * ASV2 <-> UST1 translator. JS mirror of crates/audit-ust1.
+ *
+ * Pure browser/WeChat leaf: zero host imports, zero DOM dependency, zero
+ * host encoding globals (UTF-8 encode/decode is implemented in pure JS).
+ *
+ * Binary layout (all words little-endian u32, 4-byte aligned):
+ *   Header (16 words):
+ *     [0] magic 0x31545355 ("UST1" LE bytes)     [1] version = 1
+ *     [2] schemaRev = 1                          [3] styleSchemaRev = 1
+ *     [4] flags bit0 canonicalSortedRows, bit1 hasStringPool
+ *     [5] totalWords                             [6] styleCount (caller metadata)
+ *     [7] tableCount = 12                        [8] stringCount
+ *     [9] stringPoolOffsetWords                  [10] stringPoolWordCount
+ *     [11] tableDirOffsetWords = 16              [12] tableDirWordCount = 72
+ *     [13] reserved0 = 0                         [14] checksum32
+ *     [15] reserved1 = 0
+ *   Table directory (12 entries x 6 words at word 16, kind order 0..11):
+ *     [kind, tableVersion=1, fieldMaskLo, fieldMaskHi, rowCount, rowsOffsetWords]
+ *   Table rows start at word 88, contiguous in kind order; the optional
+ *   string pool follows the last table's rows:
+ *     (stringCount + 1) u32 byte offsets relative to the byte area start,
+ *     then packed UTF-8 bytes zero-padded to a u32 boundary.
+ *   checksum32 = FNV-1a-32 over the whole stream with header word 14
+ *   (bytes 56..60) treated as zero.
+ *
+ * Rows follow the ASV2 canonical field order. UST1 extensions:
+ *   - gridTracks tableVersion 1 fieldMask bits (known 0x1f, canonical 0x1f):
+ *     bit0 autoFlow u32 (bit0 row, bit1 column, bit2 dense; known 0x7)
+ *     bit1 columnStart, columnEnd, rowStart, rowEnd (GridLine =
+ *          [kind u32, value u32, name StringId]; kinds 0 auto, 1 integer,
+ *          2 span, 3 named, 4 span named)
+ *     bit2 templateAreas StringId
+ *     bit3 area StringId
+ *     bit4 flags u32 (bit0 explicit, bit1 templateAreasPresent; known 0x3)
+ *   - textExtras tableVersion 1 fieldMask bit0 (known 0x01, canonical 0x01):
+ *     fontChainId u32 appended after flexBasisPxTerm.
+ *   The encoder always writes the canonical full masks (0x1f / 0x01 / 0).
+ *   Non-canonical decoders accept any subset of the known bits (absent
+ *   extension fields default to zero). Canonical decoders require the exact
+ *   canonical masks plus strictly ascending, deduplicated strings/rows.
+ *
+ * StringId fields (0 = none, otherwise 1..stringCount): images.resourceId,
+ * filters/backdropFilters steps[].resourceId, animations entries[].keyframesRef
+ * and propertyId, textExtras.fontFamilyId, gridTracks trackNode.nameIds[],
+ * gridTracks extension GridLine.name / templateAreas / area.
+ * TableRef fields (0 = none, otherwise 1..target rowCount):
+ * backgroundLayers layers[].gradientRef (gradients), layers[].imageRef (images),
+ * filters/backdropFilters steps[].shadowRef (shadows).
+ */
+
+import {
+  SIDE_TABLE_INDEX,
+  SIDE_TABLE_KIND,
+  SIDE_TABLES_V2_MAX_CHILDREN,
+  SIDE_TABLES_V2_MAX_ROWS_PER_TABLE,
+  SIDE_TABLES_V2_MAX_TRACK_DEPTH,
+  cloneSideRow,
+  createSideTables,
+} from './style-side-tables-core.mjs';
+import {
+  collectSideTablesErrors,
+} from './style-side-tables-validate.mjs';
+import {
+  decodeSideTablesV2,
+  encodeSideTablesV2,
+} from './style-side-tables-codec.mjs';
+
+// ---------------------------------------------------------------------------
+// Constants (pinned against crates/audit-ust1/src/constants.rs)
+// ---------------------------------------------------------------------------
+
+export const UST1_MAGIC_WORD = 0x31545355;
+export const UST1_MAGIC_BYTES = Object.freeze([0x55, 0x53, 0x54, 0x31]);
+export const UST1_VERSION = 1;
+export const UST1_SCHEMA_REV = 1;
+export const UST1_STYLE_SCHEMA_REV = 1;
+
+export const UST1_TABLE_COUNT = 12;
+export const UST1_HEADER_WORDS = 16;
+export const UST1_TABLE_DIR_OFFSET_WORDS = 16;
+export const UST1_TABLE_DIR_ENTRY_WORDS = 6;
+export const UST1_TABLE_DIR_WORDS = 72;
+export const UST1_ROWS_BASE_OFFSET_WORDS = 88;
+export const UST1_TABLE_VERSION = 1;
+export const UST1_MAX_ROWS_PER_TABLE = SIDE_TABLES_V2_MAX_ROWS_PER_TABLE;
+export const UST1_MAX_CHILDREN = SIDE_TABLES_V2_MAX_CHILDREN;
+export const UST1_MAX_TRACK_DEPTH = SIDE_TABLES_V2_MAX_TRACK_DEPTH;
+export const UST1_MAX_WORDS = 16 * 1024 * 1024;
+
+export const UST1_TABLE_KIND = SIDE_TABLE_KIND;
+
+export const UST1_FLAG_CANONICAL_SORTED_ROWS = 1 << 0;
+export const UST1_FLAG_HAS_STRING_POOL = 1 << 1;
+export const UST1_KNOWN_FLAGS = UST1_FLAG_CANONICAL_SORTED_ROWS | UST1_FLAG_HAS_STRING_POOL;
+
+export const UST1_GRID_EXT_AUTO_FLOW = 1 << 0;
+export const UST1_GRID_EXT_PLACEMENT = 1 << 1;
+export const UST1_GRID_EXT_TEMPLATE_AREAS = 1 << 2;
+export const UST1_GRID_EXT_AREA = 1 << 3;
+export const UST1_GRID_EXT_FLAGS = 1 << 4;
+export const UST1_GRID_KNOWN_FIELD_MASK = UST1_GRID_EXT_AUTO_FLOW
+  | UST1_GRID_EXT_PLACEMENT
+  | UST1_GRID_EXT_TEMPLATE_AREAS
+  | UST1_GRID_EXT_AREA
+  | UST1_GRID_EXT_FLAGS;
+export const UST1_GRID_CANONICAL_FIELD_MASK = UST1_GRID_KNOWN_FIELD_MASK;
+
+export const UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID = 1 << 0;
+export const UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK = UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID;
+export const UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK = UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK;
+
+export const UST1_GRID_AUTO_FLOW_ROW = 1 << 0;
+export const UST1_GRID_AUTO_FLOW_COLUMN = 1 << 1;
+export const UST1_GRID_AUTO_FLOW_DENSE = 1 << 2;
+export const UST1_GRID_AUTO_FLOW_KNOWN = UST1_GRID_AUTO_FLOW_ROW
+  | UST1_GRID_AUTO_FLOW_COLUMN
+  | UST1_GRID_AUTO_FLOW_DENSE;
+
+export const UST1_GRID_FLAG_EXPLICIT = 1 << 0;
+export const UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT = 1 << 1;
+export const UST1_GRID_FLAGS_KNOWN = UST1_GRID_FLAG_EXPLICIT | UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT;
+
+export const UST1_GRID_LINE_AUTO = 0;
+export const UST1_GRID_LINE_INTEGER = 1;
+export const UST1_GRID_LINE_SPAN = 2;
+export const UST1_GRID_LINE_NAMED = 3;
+export const UST1_GRID_LINE_SPAN_NAMED = 4;
+
+export const UST1_FNV1A32_OFFSET_BASIS = 0x811c9dc5;
+export const UST1_FNV1A32_PRIME = 0x01000193;
+
+const GRID_EXT_AUTO_FLOW_BIT = UST1_GRID_EXT_AUTO_FLOW;
+const GRID_EXT_PLACEMENT_BIT = UST1_GRID_EXT_PLACEMENT;
+const GRID_EXT_TEMPLATE_AREAS_BIT = UST1_GRID_EXT_TEMPLATE_AREAS;
+const GRID_EXT_AREA_BIT = UST1_GRID_EXT_AREA;
+const GRID_EXT_FLAGS_BIT = UST1_GRID_EXT_FLAGS;
+const TEXT_EXTRAS_FONT_CHAIN_BIT = UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID;
+
+const KIND_GRID_TRACKS = SIDE_TABLE_INDEX.gridTracks;
+const KIND_TEXT_EXTRAS = SIDE_TABLE_INDEX.textExtras;
+const KIND_GRADIENTS = SIDE_TABLE_INDEX.gradients;
+const KIND_SHADOWS = SIDE_TABLE_INDEX.shadows;
+const KIND_IMAGES = SIDE_TABLE_INDEX.images;
+
+const U32_MAX = 0xffffffff;
+const OWN = Object.prototype.hasOwnProperty;
+
+function knownFieldMask(kind) {
+  if (kind === KIND_GRID_TRACKS) return UST1_GRID_KNOWN_FIELD_MASK;
+  if (kind === KIND_TEXT_EXTRAS) return UST1_TEXT_EXTRAS_KNOWN_FIELD_MASK;
+  return 0;
+}
+
+function canonicalFieldMask(kind) {
+  if (kind === KIND_GRID_TRACKS) return UST1_GRID_CANONICAL_FIELD_MASK;
+  if (kind === KIND_TEXT_EXTRAS) return UST1_TEXT_EXTRAS_CANONICAL_FIELD_MASK;
+  return 0;
+}
+
+function minRowWords(kind, fieldMaskLo) {
+  switch (kind) {
+    case 0: return 25;
+    case 1: return 4;
+    case 2: return 22;
+    case 3: return 46;
+    case 4:
+    case 5: return 1;
+    case 6: return 1;
+    case 7: {
+      let n = 4;
+      if (fieldMaskLo & GRID_EXT_AUTO_FLOW_BIT) n += 1;
+      if (fieldMaskLo & GRID_EXT_PLACEMENT_BIT) n += 12;
+      if (fieldMaskLo & GRID_EXT_TEMPLATE_AREAS_BIT) n += 1;
+      if (fieldMaskLo & GRID_EXT_AREA_BIT) n += 1;
+      if (fieldMaskLo & GRID_EXT_FLAGS_BIT) n += 1;
+      return n;
+    }
+    case 8: return 1;
+    case 9: return (fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT) ? 21 : 20;
+    case 10: return 11;
+    case 11: return 14;
+    default: throw new RangeError(`unknown side table kind index ${kind}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+function describeValue(value) {
+  if (value === null) return 'null';
+  const type = typeof value;
+  if (type === 'undefined' || type === 'boolean' || type === 'number' || type === 'bigint') return String(value);
+  if (type === 'string') {
+    const clipped = value.length > 48 ? `${value.slice(0, 48)}...` : value;
+    return JSON.stringify(clipped);
+  }
+  if (type === 'symbol') return 'symbol';
+  if (type === 'function') return 'function';
+  if (Array.isArray(value)) return 'array';
+  return 'object';
+}
+
+function isPlainRecord(value) {
+  if (value === null || typeof value !== 'object') return false;
+  try {
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch {
+    return false;
+  }
+}
+
+function readOwn(obj, key, label) {
+  let present;
+  try {
+    present = OWN.call(obj, key);
+  } catch {
+    throw new TypeError(`${label} could not be inspected`);
+  }
+  if (!present) return { present: false, value: undefined };
+  let value;
+  try {
+    value = obj[key];
+  } catch {
+    throw new TypeError(`${label}.${key} could not be read`);
+  }
+  return { present: true, value };
+}
+
+function readRequiredProp(obj, key, label) {
+  const res = readOwn(obj, key, label);
+  if (!res.present || res.value === undefined) {
+    throw new TypeError(`${label}.${key} is required`);
+  }
+  return res.value;
+}
+
+function readOptionalProp(obj, key, label) {
+  const res = readOwn(obj, key, label);
+  if (!res.present || res.value === undefined) return { present: false, value: undefined };
+  return { present: true, value: res.value };
+}
+
+function checkAllowedKeys(obj, allowed, label) {
+  let keys;
+  try {
+    keys = Object.keys(obj);
+  } catch {
+    throw new TypeError(`${label} keys could not be read`);
+  }
+  for (const key of keys) {
+    if (!allowed.has(key)) {
+      throw new TypeError(`${label} has unknown field ${describeValue(key)}`);
+    }
+  }
+}
+
+function normalizeU32Value(value, label) {
+  if (typeof value !== 'number') throw new TypeError(`${label} must be a u32 integer, got ${describeValue(value)}`);
+  if (!Number.isInteger(value) || value < 0 || value > U32_MAX) {
+    throw new RangeError(`${label} must be a u32 integer, got ${describeValue(value)}`);
+  }
+  return value >>> 0;
+}
+
+function normalizeF32Value(value, label) {
+  if (typeof value !== 'number') throw new TypeError(`${label} must be a finite number, got ${describeValue(value)}`);
+  if (!Number.isFinite(value)) throw new RangeError(`${label} must be a finite number, got ${describeValue(value)}`);
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) throw new RangeError(`${label} value ${value} overflows f32`);
+  return rounded === 0 ? 0 : rounded;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-JS UTF-8 codec (strict, rejects lone surrogates and malformed UTF-8)
+// ---------------------------------------------------------------------------
+
+function isValidUtf8Text(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= text.length) return false;
+      const lo = text.charCodeAt(i + 1);
+      if (lo < 0xdc00 || lo > 0xdfff) return false;
+      i += 1;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function utf8EncodeText(text, label) {
+  if (typeof text !== 'string') throw new TypeError(`${label} must be a string, got ${describeValue(text)}`);
+  const out = [];
+  for (let i = 0; i < text.length; i += 1) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff) {
+      if (i + 1 >= text.length) throw new RangeError(`${label} contains a lone high surrogate`);
+      const lo = text.charCodeAt(i + 1);
+      if (lo < 0xdc00 || lo > 0xdfff) throw new RangeError(`${label} contains a lone high surrogate`);
+      cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+      i += 1;
+    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+      throw new RangeError(`${label} contains a lone low surrogate`);
+    }
+    if (cp < 0x80) {
+      out.push(cp);
+    } else if (cp < 0x800) {
+      out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    } else if (cp < 0x10000) {
+      out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    } else {
+      out.push(
+        0xf0 | (cp >> 18),
+        0x80 | ((cp >> 12) & 0x3f),
+        0x80 | ((cp >> 6) & 0x3f),
+        0x80 | (cp & 0x3f),
+      );
+    }
+  }
+  return out;
+}
+
+function utf8DecodeSlice(bytes, start, end, label) {
+  const units = [];
+  let i = start;
+  while (i < end) {
+    const b0 = bytes[i];
+    let cp;
+    if (b0 < 0x80) {
+      cp = b0;
+      i += 1;
+    } else if (b0 >= 0xc2 && b0 <= 0xdf) {
+      if (i + 1 >= end) throw new RangeError(`${label} is not valid UTF-8`);
+      const b1 = bytes[i + 1];
+      if ((b1 & 0xc0) !== 0x80) throw new RangeError(`${label} is not valid UTF-8`);
+      cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+      if (cp < 0x80) throw new RangeError(`${label} is not valid UTF-8`);
+      i += 2;
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      if (i + 2 >= end) throw new RangeError(`${label} is not valid UTF-8`);
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80) throw new RangeError(`${label} is not valid UTF-8`);
+      if (b0 === 0xe0 && b1 < 0xa0) throw new RangeError(`${label} is not valid UTF-8`);
+      if (b0 === 0xed && b1 >= 0xa0) throw new RangeError(`${label} is not valid UTF-8`);
+      cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+      if (cp < 0x800) throw new RangeError(`${label} is not valid UTF-8`);
+      i += 3;
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      if (i + 3 >= end) throw new RangeError(`${label} is not valid UTF-8`);
+      const b1 = bytes[i + 1];
+      const b2 = bytes[i + 2];
+      const b3 = bytes[i + 3];
+      if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80) {
+        throw new RangeError(`${label} is not valid UTF-8`);
+      }
+      if (b0 === 0xf0 && b1 < 0x90) throw new RangeError(`${label} is not valid UTF-8`);
+      if (b0 === 0xf4 && b1 > 0x8f) throw new RangeError(`${label} is not valid UTF-8`);
+      cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+      if (cp < 0x10000 || cp > 0x10ffff) throw new RangeError(`${label} is not valid UTF-8`);
+      i += 4;
+    } else {
+      throw new RangeError(`${label} is not valid UTF-8`);
+    }
+    if (cp <= 0xffff) {
+      units.push(cp);
+    } else {
+      const v = cp - 0x10000;
+      units.push(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff));
+    }
+  }
+  let out = '';
+  for (let k = 0; k < units.length; k += 4096) {
+    out += String.fromCharCode.apply(null, units.slice(k, k + 4096));
+  }
+  return out;
+}
+
+function compareByteRanges(a, aStart, aEnd, b, bStart, bEnd) {
+  const aLen = aEnd - aStart;
+  const bLen = bEnd - bStart;
+  const common = Math.min(aLen, bLen);
+  for (let i = 0; i < common; i += 1) {
+    const x = a[aStart + i];
+    const y = b[bStart + i];
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  if (aLen === bLen) return 0;
+  return aLen < bLen ? -1 : 1;
+}
+
+function compareByteArrays(a, b) {
+  return compareByteRanges(a, 0, a.length, b, 0, b.length);
+}
+
+function compareRowWords(a, b) {
+  const common = Math.min(a.length, b.length);
+  for (let i = 0; i < common; i += 1) {
+    const x = a[i] >>> 0;
+    const y = b[i] >>> 0;
+    if (x !== y) {
+      for (let shift = 0; shift < 32; shift += 8) {
+        const xb = (x >>> shift) & 0xff;
+        const yb = (y >>> shift) & 0xff;
+        if (xb !== yb) return xb < yb ? -1 : 1;
+      }
+    }
+  }
+  if (a.length === b.length) return 0;
+  return a.length < b.length ? -1 : 1;
+}
+
+const f32Scratch = new Float32Array(1);
+const u32Scratch = new Uint32Array(f32Scratch.buffer);
+
+function f32Bits(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`${label} must be a finite number`);
+  }
+  const normalized = value === 0 ? 0 : value;
+  f32Scratch[0] = normalized;
+  const bits = u32Scratch[0] >>> 0;
+  if (!Number.isFinite(f32Scratch[0])) throw new RangeError(`${label} overflows f32`);
+  return bits;
+}
+
+function bitsToF32(bits, label) {
+  u32Scratch[0] = bits >>> 0;
+  const value = f32Scratch[0];
+  if (!Number.isFinite(value)) throw new RangeError(`non-finite f32 payload at ${label}`);
+  return value === 0 ? 0 : value;
+}
+
+function computeUst1Checksum(bytes) {
+  let hash = UST1_FNV1A32_OFFSET_BASIS;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = (i >= 56 && i < 60) ? 0 : bytes[i];
+    hash = Math.imul(hash ^ b, UST1_FNV1A32_PRIME) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function wordsToBytes(words) {
+  const out = new Uint8Array(words.length * 4);
+  const view = new DataView(out.buffer);
+  for (let i = 0; i < words.length; i += 1) {
+    view.setUint32(i * 4, words[i] >>> 0, true);
+  }
+  return out;
+}
+
+function toByteView(input) {
+  if (input instanceof Uint8Array) return input;
+  if (input instanceof ArrayBuffer) return new Uint8Array(input);
+  throw new TypeError('expected a Uint8Array or ArrayBuffer');
+}
+
+// ---------------------------------------------------------------------------
+// Row normalization: JS side-table rows -> canonical internal UST1 row model
+// ---------------------------------------------------------------------------
+
+const LENGTH_KEYS = new Set(['unit', 'value', 'pxTerm']);
+const AXIS_KEYS = new Set(['kind', 'keyword', 'unit', 'value', 'pxTerm']);
+const GRID_LINE_KEYS = new Set(['kind', 'value', 'name']);
+const TRACK_KEYS = new Set([
+  'kind', 'unit', 'value', 'pxTerm', 'countKind', 'count',
+  'min', 'max', 'fitValue', 'tracks', 'nameIds',
+]);
+const ROW_KEYS_BY_KIND = Object.freeze({
+  gradients: new Set(['kind', 'angle', 'center', 'end', 'shape', 'sizeKind', 'sizeX', 'sizeY', 'stops']),
+  shadows: new Set(['target', 'boxLayers', 'textLayers', 'layers']),
+  transforms: new Set(['matrix', 'originX', 'originY', 'originZ', 'translatePercentX', 'translatePercentY', 'translatePercentCrossX', 'translatePercentCrossY', 'perspective']),
+  clipShapes: new Set(['kind', 'fillRule', 'points', 'insetTop', 'insetRight', 'insetBottom', 'insetLeft', 'roundHorizontal', 'roundVertical', 'radius', 'radiusX', 'radiusY', 'positionX', 'positionY', 'refBoxX', 'refBoxY', 'refBoxW', 'refBoxH']),
+  filters: new Set(['steps']),
+  backdropFilters: new Set(['steps']),
+  backgroundLayers: new Set(['layers']),
+  gridTracks: new Set([
+    'axis', 'tracks', 'columnTracks', 'rowTracks',
+    'autoFlow', 'columnStart', 'columnEnd', 'rowStart', 'rowEnd',
+    'templateAreas', 'area', 'flags',
+  ]),
+  animations: new Set(['entries']),
+  textExtras: new Set([
+    'hasTextStroke', 'textStrokeWidth', 'textStrokeColor', 'hasTextFillColor', 'textFillColor',
+    'fontVariantNumericMask', 'fontFamilyId', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap',
+    'flexBasisKind', 'flexBasisValue', 'flexBasisPxTerm', 'fontChainId',
+  ]),
+  tableStyles: new Set(['tableLayout', 'borderCollapse', 'borderSpacingX', 'borderSpacingY', 'borderSpacingCount', 'captionSide', 'emptyCells']),
+  images: new Set(['resourceId', 'intrinsicWidth', 'intrinsicHeight', 'objectFit', 'objectPositionX', 'objectPositionY']),
+});
+
+function requirePlainRecord(value, label) {
+  if (!isPlainRecord(value)) {
+    throw new TypeError(`${label} must be a plain object, got ${describeValue(value)}`);
+  }
+  return value;
+}
+
+function readU32Field(obj, key, label, options) {
+  const opts = options || {};
+  const res = readOwn(obj, key, label);
+  if (!res.present || res.value === undefined) {
+    if (opts.optional) return opts.fallback;
+    throw new TypeError(`${label}.${key} is required`);
+  }
+  return normalizeU32Value(res.value, `${label}.${key}`);
+}
+
+function readF32Field(obj, key, label, options) {
+  const opts = options || {};
+  const res = readOwn(obj, key, label);
+  if (!res.present || res.value === undefined) {
+    if (opts.optional) return opts.fallback;
+    throw new TypeError(`${label}.${key} is required`);
+  }
+  return normalizeF32Value(res.value, `${label}.${key}`);
+}
+
+function readBoolField(obj, key, label) {
+  const res = readOwn(obj, key, label);
+  if (!res.present || res.value === undefined) throw new TypeError(`${label}.${key} is required`);
+  if (typeof res.value !== 'boolean') {
+    throw new TypeError(`${label}.${key} must be a boolean, got ${describeValue(res.value)}`);
+  }
+  return res.value;
+}
+
+function readArrayField(obj, key, label, options) {
+  const opts = options || {};
+  const res = readOwn(obj, key, label);
+  if (!res.present || res.value === undefined) {
+    if (opts.optional) return [];
+    throw new TypeError(`${label}.${key} is required`);
+  }
+  if (!Array.isArray(res.value)) {
+    throw new TypeError(`${label}.${key} must be an array, got ${describeValue(res.value)}`);
+  }
+  return res.value;
+}
+
+function normalizeLength(value, label) {
+  requirePlainRecord(value, label);
+  checkAllowedKeys(value, LENGTH_KEYS, label);
+  return {
+    unit: readU32Field(value, 'unit', label),
+    value: readF32Field(value, 'value', label),
+    pxTerm: readF32Field(value, 'pxTerm', label, { optional: true, fallback: 0 }),
+  };
+}
+
+function normalizeAxis(value, label) {
+  requirePlainRecord(value, label);
+  checkAllowedKeys(value, AXIS_KEYS, label);
+  return {
+    kind: readU32Field(value, 'kind', label),
+    keyword: readU32Field(value, 'keyword', label),
+    unit: readU32Field(value, 'unit', label),
+    value: readF32Field(value, 'value', label),
+    pxTerm: readF32Field(value, 'pxTerm', label, { optional: true, fallback: 0 }),
+  };
+}
+
+function normalizeColor(value, label) {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an [r, g, b, a] color array, got ${describeValue(value)}`);
+  }
+  let length;
+  try {
+    length = value.length;
+  } catch {
+    throw new TypeError(`${label} length could not be read`);
+  }
+  if (length !== 4) throw new TypeError(`${label} must have exactly 4 color channels`);
+  return [
+    normalizeF32Value(value[0], `${label}[0]`),
+    normalizeF32Value(value[1], `${label}[1]`),
+    normalizeF32Value(value[2], `${label}[2]`),
+    normalizeF32Value(value[3], `${label}[3]`),
+  ];
+}
+
+function normalizeU32Array(value, label) {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an array of u32 values, got ${describeValue(value)}`);
+  }
+  let length;
+  try {
+    length = value.length;
+  } catch {
+    throw new TypeError(`${label} length could not be read`);
+  }
+  const out = new Array(length);
+  for (let i = 0; i < length; i += 1) {
+    out[i] = normalizeU32Value(value[i], `${label}[${i}]`);
+  }
+  return out;
+}
+
+function normalizeF32Array(value, label) {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an array of finite numbers, got ${describeValue(value)}`);
+  }
+  let length;
+  try {
+    length = value.length;
+  } catch {
+    throw new TypeError(`${label} length could not be read`);
+  }
+  const out = new Array(length);
+  for (let i = 0; i < length; i += 1) {
+    out[i] = normalizeF32Value(value[i], `${label}[${i}]`);
+  }
+  return out;
+}
+
+function normalizeGridLine(value, label) {
+  if (value === undefined || value === null) return { kind: 0, value: 0, name: 0 };
+  requirePlainRecord(value, label);
+  checkAllowedKeys(value, GRID_LINE_KEYS, label);
+  return {
+    kind: readU32Field(value, 'kind', label, { optional: true, fallback: 0 }),
+    value: readU32Field(value, 'value', label, { optional: true, fallback: 0 }),
+    name: readU32Field(value, 'name', label, { optional: true, fallback: 0 }),
+  };
+}
+
+function normalizeTrackNode(value, label, depth) {
+  if (depth > 32) throw new RangeError(`${label} exceeds maximum track nesting depth`);
+  requirePlainRecord(value, label);
+  checkAllowedKeys(value, TRACK_KEYS, label);
+  const minRaw = readOwn(value, 'min', label);
+  const maxRaw = readOwn(value, 'max', label);
+  const fitRaw = readOwn(value, 'fitValue', label);
+  const readChild = (raw, childLabel) => {
+    if (!raw.present || raw.value === undefined || raw.value === null) return null;
+    return normalizeTrackNode(raw.value, childLabel, depth + 1);
+  };
+  const tracksRaw = readArrayField(value, 'tracks', label);
+  const tracks = new Array(tracksRaw.length);
+  for (let i = 0; i < tracksRaw.length; i += 1) {
+    tracks[i] = normalizeTrackNode(tracksRaw[i], `${label}.tracks[${i}]`, depth + 1);
+  }
+  const nameIdsRaw = readArrayField(value, 'nameIds', label);
+  return {
+    kind: readU32Field(value, 'kind', label),
+    unit: readU32Field(value, 'unit', label),
+    value: readF32Field(value, 'value', label),
+    pxTerm: readF32Field(value, 'pxTerm', label, { optional: true, fallback: 0 }),
+    countKind: readU32Field(value, 'countKind', label),
+    count: readU32Field(value, 'count', label),
+    min: readChild(minRaw, `${label}.min`),
+    max: readChild(maxRaw, `${label}.max`),
+    fitValue: readChild(fitRaw, `${label}.fitValue`),
+    tracks,
+    nameIds: normalizeU32Array(nameIdsRaw, `${label}.nameIds`),
+  };
+}
+
+function normalizeTrackList(value, label) {
+  if (!Array.isArray(value)) {
+    throw new TypeError(`${label} must be an array of track nodes, got ${describeValue(value)}`);
+  }
+  const out = new Array(value.length);
+  for (let i = 0; i < value.length; i += 1) {
+    out[i] = normalizeTrackNode(value[i], `${label}[${i}]`, 1);
+  }
+  return out;
+}
+
+function normalizeRow(kind, row, label) {
+  requirePlainRecord(row, label);
+  checkAllowedKeys(row, ROW_KEYS_BY_KIND[kind], label);
+  switch (kind) {
+    case 'gradients': {
+      const centerRaw = readRequiredProp(row, 'center', label);
+      requirePlainRecord(centerRaw, `${label}.center`);
+      checkAllowedKeys(centerRaw, new Set(['x', 'y']), `${label}.center`);
+      const endRaw = readRequiredProp(row, 'end', label);
+      requirePlainRecord(endRaw, `${label}.end`);
+      checkAllowedKeys(endRaw, new Set(['x', 'y']), `${label}.end`);
+      const stopsRaw = readArrayField(row, 'stops', label);
+      const stops = new Array(stopsRaw.length);
+      for (let i = 0; i < stopsRaw.length; i += 1) {
+        const stopLabel = `${label}.stops[${i}]`;
+        const stop = requirePlainRecord(stopsRaw[i], stopLabel);
+        checkAllowedKeys(stop, new Set(['offset', 'color']), stopLabel);
+        stops[i] = {
+          offset: normalizeLength(readRequiredProp(stop, 'offset', stopLabel), `${stopLabel}.offset`),
+          color: normalizeColor(readRequiredProp(stop, 'color', stopLabel), `${stopLabel}.color`),
+        };
+      }
+      return {
+        kind: readU32Field(row, 'kind', label),
+        angle: normalizeLength(readRequiredProp(row, 'angle', label), `${label}.angle`),
+        center: {
+          x: normalizeLength(readRequiredProp(centerRaw, 'x', `${label}.center`), `${label}.center.x`),
+          y: normalizeLength(readRequiredProp(centerRaw, 'y', `${label}.center`), `${label}.center.y`),
+        },
+        end: {
+          x: normalizeLength(readRequiredProp(endRaw, 'x', `${label}.end`), `${label}.end.x`),
+          y: normalizeLength(readRequiredProp(endRaw, 'y', `${label}.end`), `${label}.end.y`),
+        },
+        shape: readU32Field(row, 'shape', label),
+        sizeKind: readU32Field(row, 'sizeKind', label),
+        sizeX: normalizeLength(readRequiredProp(row, 'sizeX', label), `${label}.sizeX`),
+        sizeY: normalizeLength(readRequiredProp(row, 'sizeY', label), `${label}.sizeY`),
+        stops,
+      };
+    }
+    case 'shadows': {
+      const layersRaw = readArrayField(row, 'layers', label);
+      const layers = new Array(layersRaw.length);
+      for (let i = 0; i < layersRaw.length; i += 1) {
+        const layerLabel = `${label}.layers[${i}]`;
+        const layer = requirePlainRecord(layersRaw[i], layerLabel);
+        checkAllowedKeys(layer, new Set(['offsetX', 'offsetY', 'blur', 'spread', 'color', 'inset']), layerLabel);
+        layers[i] = {
+          offsetX: readF32Field(layer, 'offsetX', layerLabel),
+          offsetY: readF32Field(layer, 'offsetY', layerLabel),
+          blur: readF32Field(layer, 'blur', layerLabel),
+          spread: readF32Field(layer, 'spread', layerLabel),
+          color: normalizeColor(readRequiredProp(layer, 'color', layerLabel), `${layerLabel}.color`),
+          inset: readBoolField(layer, 'inset', layerLabel),
+        };
+      }
+      return {
+        target: readU32Field(row, 'target', label),
+        boxLayers: readU32Field(row, 'boxLayers', label, { optional: true, fallback: 0 }),
+        textLayers: readU32Field(row, 'textLayers', label, { optional: true, fallback: 0 }),
+        layers,
+      };
+    }
+    case 'transforms': {
+      const matrixRaw = readArrayField(row, 'matrix', label);
+      if (matrixRaw.length !== 6) throw new RangeError(`${label}.matrix must have 6 finite numbers`);
+      const matrix = normalizeF32Array(matrixRaw, `${label}.matrix`);
+      return {
+        matrix,
+        originX: normalizeLength(readRequiredProp(row, 'originX', label), `${label}.originX`),
+        originY: normalizeLength(readRequiredProp(row, 'originY', label), `${label}.originY`),
+        originZ: normalizeLength(readRequiredProp(row, 'originZ', label), `${label}.originZ`),
+        translatePercentX: readF32Field(row, 'translatePercentX', label),
+        translatePercentY: readF32Field(row, 'translatePercentY', label),
+        translatePercentCrossX: readF32Field(row, 'translatePercentCrossX', label, { optional: true, fallback: 0 }),
+        translatePercentCrossY: readF32Field(row, 'translatePercentCrossY', label, { optional: true, fallback: 0 }),
+        perspective: normalizeLength(readRequiredProp(row, 'perspective', label), `${label}.perspective`),
+      };
+    }
+    case 'clipShapes': {
+      const pointsRaw = readArrayField(row, 'points', label);
+      const points = new Array(pointsRaw.length);
+      for (let i = 0; i < pointsRaw.length; i += 1) {
+        const pointLabel = `${label}.points[${i}]`;
+        const point = requirePlainRecord(pointsRaw[i], pointLabel);
+        checkAllowedKeys(point, new Set(['x', 'y']), pointLabel);
+        points[i] = {
+          x: normalizeLength(readRequiredProp(point, 'x', pointLabel), `${pointLabel}.x`),
+          y: normalizeLength(readRequiredProp(point, 'y', pointLabel), `${pointLabel}.y`),
+        };
+      }
+      const readLengthList = (field) => {
+        const raw = readArrayField(row, field, label);
+        const out = new Array(raw.length);
+        for (let i = 0; i < raw.length; i += 1) {
+          out[i] = normalizeLength(raw[i], `${label}.${field}[${i}]`);
+        }
+        return out;
+      };
+      return {
+        kind: readU32Field(row, 'kind', label),
+        fillRule: readU32Field(row, 'fillRule', label),
+        points,
+        insetTop: normalizeLength(readRequiredProp(row, 'insetTop', label), `${label}.insetTop`),
+        insetRight: normalizeLength(readRequiredProp(row, 'insetRight', label), `${label}.insetRight`),
+        insetBottom: normalizeLength(readRequiredProp(row, 'insetBottom', label), `${label}.insetBottom`),
+        insetLeft: normalizeLength(readRequiredProp(row, 'insetLeft', label), `${label}.insetLeft`),
+        roundHorizontal: readLengthList('roundHorizontal'),
+        roundVertical: readLengthList('roundVertical'),
+        radius: normalizeAxis(readRequiredProp(row, 'radius', label), `${label}.radius`),
+        radiusX: normalizeAxis(readRequiredProp(row, 'radiusX', label), `${label}.radiusX`),
+        radiusY: normalizeAxis(readRequiredProp(row, 'radiusY', label), `${label}.radiusY`),
+        positionX: normalizeAxis(readRequiredProp(row, 'positionX', label), `${label}.positionX`),
+        positionY: normalizeAxis(readRequiredProp(row, 'positionY', label), `${label}.positionY`),
+        refBoxX: readF32Field(row, 'refBoxX', label),
+        refBoxY: readF32Field(row, 'refBoxY', label),
+        refBoxW: readF32Field(row, 'refBoxW', label),
+        refBoxH: readF32Field(row, 'refBoxH', label),
+      };
+    }
+    case 'filters':
+    case 'backdropFilters': {
+      const stepsRaw = readArrayField(row, 'steps', label);
+      const steps = new Array(stepsRaw.length);
+      for (let i = 0; i < stepsRaw.length; i += 1) {
+        const stepLabel = `${label}.steps[${i}]`;
+        const step = requirePlainRecord(stepsRaw[i], stepLabel);
+        checkAllowedKeys(
+          step,
+          new Set(['kind', 'value', 'resourceId', 'shadowRef', 'offsetX', 'offsetY', 'blur', 'color']),
+          stepLabel,
+        );
+        steps[i] = {
+          kind: readU32Field(step, 'kind', stepLabel),
+          value: readF32Field(step, 'value', stepLabel),
+          resourceId: readU32Field(step, 'resourceId', stepLabel),
+          shadowRef: readU32Field(step, 'shadowRef', stepLabel),
+          offsetX: readF32Field(step, 'offsetX', stepLabel),
+          offsetY: readF32Field(step, 'offsetY', stepLabel),
+          blur: readF32Field(step, 'blur', stepLabel),
+          color: normalizeColor(readRequiredProp(step, 'color', stepLabel), `${stepLabel}.color`),
+        };
+      }
+      return { steps };
+    }
+    case 'backgroundLayers': {
+      const layersRaw = readArrayField(row, 'layers', label);
+      const layers = new Array(layersRaw.length);
+      for (let i = 0; i < layersRaw.length; i += 1) {
+        const layerLabel = `${label}.layers[${i}]`;
+        const layer = requirePlainRecord(layersRaw[i], layerLabel);
+        checkAllowedKeys(layer, new Set([
+          'kind', 'color', 'gradientRef', 'imageRef', 'sizeKind', 'sizeX', 'sizeY',
+          'positionX', 'positionY', 'repeatX', 'repeatY', 'clip', 'origin', 'attachment',
+        ]), layerLabel);
+        layers[i] = {
+          kind: readU32Field(layer, 'kind', layerLabel),
+          color: normalizeColor(readRequiredProp(layer, 'color', layerLabel), `${layerLabel}.color`),
+          gradientRef: readU32Field(layer, 'gradientRef', layerLabel),
+          imageRef: readU32Field(layer, 'imageRef', layerLabel),
+          sizeKind: readU32Field(layer, 'sizeKind', layerLabel),
+          sizeX: normalizeLength(readRequiredProp(layer, 'sizeX', layerLabel), `${layerLabel}.sizeX`),
+          sizeY: normalizeLength(readRequiredProp(layer, 'sizeY', layerLabel), `${layerLabel}.sizeY`),
+          positionX: normalizeAxis(readRequiredProp(layer, 'positionX', layerLabel), `${layerLabel}.positionX`),
+          positionY: normalizeAxis(readRequiredProp(layer, 'positionY', layerLabel), `${layerLabel}.positionY`),
+          repeatX: readU32Field(layer, 'repeatX', layerLabel),
+          repeatY: readU32Field(layer, 'repeatY', layerLabel),
+          clip: readU32Field(layer, 'clip', layerLabel),
+          origin: readU32Field(layer, 'origin', layerLabel),
+          attachment: readU32Field(layer, 'attachment', layerLabel),
+        };
+      }
+      return { layers };
+    }
+    case 'gridTracks': {
+      const tracks = normalizeTrackList(readRequiredProp(row, 'tracks', label), `${label}.tracks`);
+      const columnTracksRes = readOptionalProp(row, 'columnTracks', label);
+      const rowTracksRes = readOptionalProp(row, 'rowTracks', label);
+      const columnTracks = columnTracksRes.present
+        ? normalizeTrackList(columnTracksRes.value, `${label}.columnTracks`)
+        : [];
+      const rowTracks = rowTracksRes.present
+        ? normalizeTrackList(rowTracksRes.value, `${label}.rowTracks`)
+        : [];
+      const autoFlowRes = readOptionalProp(row, 'autoFlow', label);
+      const columnStartRes = readOptionalProp(row, 'columnStart', label);
+      const columnEndRes = readOptionalProp(row, 'columnEnd', label);
+      const rowStartRes = readOptionalProp(row, 'rowStart', label);
+      const rowEndRes = readOptionalProp(row, 'rowEnd', label);
+      const templateAreasRes = readOptionalProp(row, 'templateAreas', label);
+      const areaRes = readOptionalProp(row, 'area', label);
+      const flagsRes = readOptionalProp(row, 'flags', label);
+      const autoFlow = autoFlowRes.present
+        ? normalizeU32Value(autoFlowRes.value, `${label}.autoFlow`)
+        : 0;
+      const columnStart = normalizeGridLine(columnStartRes.value, `${label}.columnStart`);
+      const columnEnd = normalizeGridLine(columnEndRes.value, `${label}.columnEnd`);
+      const rowStart = normalizeGridLine(rowStartRes.value, `${label}.rowStart`);
+      const rowEnd = normalizeGridLine(rowEndRes.value, `${label}.rowEnd`);
+      const templateAreas = templateAreasRes.present
+        ? normalizeU32Value(templateAreasRes.value, `${label}.templateAreas`)
+        : 0;
+      const area = areaRes.present
+        ? normalizeU32Value(areaRes.value, `${label}.area`)
+        : 0;
+      let flags;
+      if (flagsRes.present) {
+        flags = normalizeU32Value(flagsRes.value, `${label}.flags`);
+      } else {
+        const lineSet = (line) => line.kind !== 0 || line.value !== 0 || line.name !== 0;
+        const payload = autoFlow !== 0
+          || lineSet(columnStart) || lineSet(columnEnd) || lineSet(rowStart) || lineSet(rowEnd)
+          || templateAreas !== 0 || area !== 0;
+        const templateAreasPresent = templateAreas !== 0 || templateAreasRes.present;
+        const anyExtPresent = autoFlowRes.present || columnStartRes.present || columnEndRes.present
+          || rowStartRes.present || rowEndRes.present || templateAreasRes.present || areaRes.present;
+        const explicit = payload || templateAreasPresent || anyExtPresent;
+        flags = (explicit ? UST1_GRID_FLAG_EXPLICIT : 0)
+          | (templateAreasPresent ? UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT : 0);
+      }
+      return {
+        axis: readU32Field(row, 'axis', label),
+        tracks,
+        columnTracks,
+        rowTracks,
+        autoFlow,
+        columnStart,
+        columnEnd,
+        rowStart,
+        rowEnd,
+        templateAreas,
+        area,
+        flags,
+      };
+    }
+    case 'animations': {
+      const entriesRaw = readArrayField(row, 'entries', label);
+      const entries = new Array(entriesRaw.length);
+      for (let i = 0; i < entriesRaw.length; i += 1) {
+        const entryLabel = `${label}.entries[${i}]`;
+        const entry = requirePlainRecord(entriesRaw[i], entryLabel);
+        checkAllowedKeys(entry, new Set([
+          'entryKind', 'keyframesRef', 'propertyId', 'duration', 'delay',
+          'easingKind', 'easingKeyword', 'bezierX1', 'bezierY1', 'bezierX2', 'bezierY2',
+          'stepsCount', 'stepsPosition', 'iterationKind', 'iterationCount',
+          'direction', 'fillMode', 'playState', 'easingStops',
+        ]), entryLabel);
+        entries[i] = {
+          entryKind: readU32Field(entry, 'entryKind', entryLabel),
+          keyframesRef: readU32Field(entry, 'keyframesRef', entryLabel),
+          propertyId: readU32Field(entry, 'propertyId', entryLabel),
+          duration: readF32Field(entry, 'duration', entryLabel),
+          delay: readF32Field(entry, 'delay', entryLabel),
+          easingKind: readU32Field(entry, 'easingKind', entryLabel),
+          easingKeyword: readU32Field(entry, 'easingKeyword', entryLabel),
+          bezierX1: readF32Field(entry, 'bezierX1', entryLabel),
+          bezierY1: readF32Field(entry, 'bezierY1', entryLabel),
+          bezierX2: readF32Field(entry, 'bezierX2', entryLabel),
+          bezierY2: readF32Field(entry, 'bezierY2', entryLabel),
+          stepsCount: readU32Field(entry, 'stepsCount', entryLabel),
+          stepsPosition: readU32Field(entry, 'stepsPosition', entryLabel),
+          iterationKind: readU32Field(entry, 'iterationKind', entryLabel),
+          iterationCount: readF32Field(entry, 'iterationCount', entryLabel),
+          direction: readU32Field(entry, 'direction', entryLabel),
+          fillMode: readU32Field(entry, 'fillMode', entryLabel),
+          playState: readU32Field(entry, 'playState', entryLabel),
+          easingStops: normalizeF32Array(readArrayField(entry, 'easingStops', entryLabel), `${entryLabel}.easingStops`),
+        };
+      }
+      return { entries };
+    }
+    case 'textExtras': {
+      return {
+        hasTextStroke: readBoolField(row, 'hasTextStroke', label),
+        textStrokeWidth: readF32Field(row, 'textStrokeWidth', label),
+        textStrokeColor: normalizeColor(readRequiredProp(row, 'textStrokeColor', label), `${label}.textStrokeColor`),
+        hasTextFillColor: readBoolField(row, 'hasTextFillColor', label),
+        textFillColor: normalizeColor(readRequiredProp(row, 'textFillColor', label), `${label}.textFillColor`),
+        fontVariantNumericMask: readU32Field(row, 'fontVariantNumericMask', label),
+        fontFamilyId: readU32Field(row, 'fontFamilyId', label),
+        fontStyle: readU32Field(row, 'fontStyle', label),
+        whiteSpace: readU32Field(row, 'whiteSpace', label),
+        wordBreak: readU32Field(row, 'wordBreak', label),
+        overflowWrap: readU32Field(row, 'overflowWrap', label),
+        flexBasisKind: readU32Field(row, 'flexBasisKind', label, { optional: true, fallback: 0 }),
+        flexBasisValue: readF32Field(row, 'flexBasisValue', label, { optional: true, fallback: 0 }),
+        flexBasisPxTerm: readF32Field(row, 'flexBasisPxTerm', label, { optional: true, fallback: 0 }),
+        fontChainId: readU32Field(row, 'fontChainId', label, { optional: true, fallback: 0 }),
+      };
+    }
+    case 'tableStyles': {
+      return {
+        tableLayout: readU32Field(row, 'tableLayout', label),
+        borderCollapse: readU32Field(row, 'borderCollapse', label),
+        borderSpacingX: normalizeLength(readRequiredProp(row, 'borderSpacingX', label), `${label}.borderSpacingX`),
+        borderSpacingY: normalizeLength(readRequiredProp(row, 'borderSpacingY', label), `${label}.borderSpacingY`),
+        borderSpacingCount: readU32Field(row, 'borderSpacingCount', label),
+        captionSide: readU32Field(row, 'captionSide', label),
+        emptyCells: readU32Field(row, 'emptyCells', label),
+      };
+    }
+    case 'images': {
+      return {
+        resourceId: readU32Field(row, 'resourceId', label),
+        intrinsicWidth: readF32Field(row, 'intrinsicWidth', label),
+        intrinsicHeight: readF32Field(row, 'intrinsicHeight', label),
+        objectFit: readU32Field(row, 'objectFit', label),
+        objectPositionX: normalizeAxis(readRequiredProp(row, 'objectPositionX', label), `${label}.objectPositionX`),
+        objectPositionY: normalizeAxis(readRequiredProp(row, 'objectPositionY', label), `${label}.objectPositionY`),
+      };
+    }
+    default:
+      throw new TypeError(`unknown side table kind ${describeValue(kind)}`);
+  }
+}
+
+function normalizeTables(tables) {
+  if (!isPlainRecord(tables)) {
+    throw new TypeError(`tables must be a plain side-tables container object, got ${describeValue(tables)}`);
+  }
+  checkAllowedKeys(tables, new Set(SIDE_TABLE_KIND), 'tables');
+  const out = createSideTables();
+  for (const kind of SIDE_TABLE_KIND) {
+    const raw = readOwn(tables, kind, 'tables');
+    if (!raw.present || raw.value === undefined) {
+      throw new TypeError(`tables.${kind} is required`);
+    }
+    if (!Array.isArray(raw.value)) {
+      throw new TypeError(`tables.${kind} must be an array of rows, got ${describeValue(raw.value)}`);
+    }
+    const rowsRaw = raw.value;
+    let length;
+    try {
+      length = rowsRaw.length;
+    } catch {
+      throw new TypeError(`tables.${kind} length could not be read`);
+    }
+    if (length > UST1_MAX_ROWS_PER_TABLE) {
+      throw new RangeError(`tables.${kind} has ${length} rows, exceeding the supported limit ${UST1_MAX_ROWS_PER_TABLE}`);
+    }
+    const rows = new Array(length);
+    for (let i = 0; i < length; i += 1) {
+      rows[i] = normalizeRow(kind, rowsRaw[i], `${kind}[${i}]`);
+    }
+    out[kind] = rows;
+  }
+  return out;
+}
+
+function normalizeStrings(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new TypeError(`strings must be an array of strings, got ${describeValue(value)}`);
+  }
+  let length;
+  try {
+    length = value.length;
+  } catch {
+    throw new TypeError('strings length could not be read');
+  }
+  const out = new Array(length);
+  for (let i = 0; i < length; i += 1) {
+    const s = value[i];
+    if (typeof s !== 'string') {
+      throw new TypeError(`strings[${i}] must be a string, got ${describeValue(s)}`);
+    }
+    if (!isValidUtf8Text(s)) {
+      throw new RangeError(`strings[${i}] contains a lone UTF-16 surrogate and cannot be encoded as UTF-8`);
+    }
+    out[i] = s;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Strict UST1 row validation (mirrors crates/audit-ust1/src/validate.rs)
+// ---------------------------------------------------------------------------
+
+const isGradientKind = (v) => v >= 1 && v <= 6;
+const isGradientShape = (v) => v <= 2;
+const isGradientSize = (v) => v <= 5;
+const isShadowTarget = (v) => v >= 1 && v <= 3;
+const isClipKind = (v) => v >= 1 && v <= 6;
+const isFillRule = (v) => v <= 2;
+const isClipRadiusKeyword = (v) => v <= 4;
+const isPositionKeyword = (v) => v <= 5;
+const isFilterKind = (v) => v >= 1 && v <= 11;
+const isBgLayerKind = (v) => v >= 1 && v <= 4;
+const isBgSizeKind = (v) => v <= 4;
+const isBgRepeat = (v) => v <= 4;
+const isBgClip = (v) => v <= 4;
+const isBgOrigin = (v) => v <= 3;
+const isBgAttachment = (v) => v <= 3;
+const isGridAxis = (v) => v >= 1 && v <= 3;
+const isGridTrackKind = (v) => v >= 1 && v <= 9;
+const isGridRepeatKind = (v) => v <= 3;
+const isAnimationEntryKind = (v) => v >= 1 && v <= 2;
+const isEasingKind = (v) => v <= 4;
+const isEasingKeyword = (v) => v <= 7;
+const isStepsPosition = (v) => v <= 6;
+const isIterationKind = (v) => v <= 2;
+const isAnimationDirection = (v) => v <= 4;
+const isFillMode = (v) => v <= 4;
+const isPlayState = (v) => v <= 2;
+const isFontStyle = (v) => v <= 3;
+const isWhiteSpace = (v) => v <= 6;
+const isWordBreak = (v) => v <= 4;
+const isOverflowWrap = (v) => v <= 3;
+const isFlexBasisKind = (v) => v <= 3;
+const isTableLayout = (v) => v <= 2;
+const isBorderCollapse = (v) => v <= 2;
+const isCaptionSide = (v) => v <= 4;
+const isEmptyCells = (v) => v <= 2;
+const isObjectFit = (v) => v <= 5;
+const isGridLineKind = (v) => v <= 4;
+
+const FONT_VARIANT_NUMERIC_KNOWN = 0x1ff;
+const FONT_VARIANT_NORMAL = 1 << 0;
+const FONT_VARIANT_LINING = 1 << 1;
+const FONT_VARIANT_OLDSTYLE = 1 << 2;
+const FONT_VARIANT_PROPORTIONAL = 1 << 3;
+const FONT_VARIANT_TABULAR = 1 << 4;
+const FONT_VARIANT_DIAGONAL_FRACTIONS = 1 << 5;
+const FONT_VARIANT_STACKED_FRACTIONS = 1 << 6;
+
+function checkFinite(value, context) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`non-finite f32 at ${context}`);
+  }
+}
+
+function checkEnumValue(value, predicate, context) {
+  if (!predicate(value)) {
+    throw new RangeError(`invalid enum code ${value} at ${context}`);
+  }
+}
+
+function checkInvalidValue(value, context) {
+  throw new RangeError(`invalid value ${value} at ${context}`);
+}
+
+function checkLength(len, angle, context) {
+  const maxUnit = angle ? 4 : 9;
+  if (len.unit > maxUnit) throw new RangeError(`invalid enum code ${len.unit} at ${context}`);
+  checkFinite(len.value, context);
+  checkFinite(len.pxTerm, context);
+  if (len.unit === 0 && len.value !== 0) checkInvalidValue(len.value, context);
+  if (angle) {
+    if (len.pxTerm !== 0) checkInvalidValue(len.pxTerm, context);
+  } else if (len.unit !== 8 && len.pxTerm !== 0) {
+    checkInvalidValue(len.pxTerm, context);
+  }
+}
+
+function checkColor(color, context) {
+  for (let i = 0; i < 4; i += 1) {
+    const channel = color[i];
+    checkFinite(channel, context);
+    if (!(channel >= 0 && channel <= 1)) checkInvalidValue(channel, context);
+  }
+}
+
+function checkAxis(axis, keywordMax, nonNegative, context) {
+  if (axis.kind > 3) checkInvalidValue(axis.kind, context);
+  if (axis.keyword > keywordMax) throw new RangeError(`invalid enum code ${axis.keyword} at ${context}`);
+  if (axis.unit > 9) throw new RangeError(`invalid enum code ${axis.unit} at ${context}`);
+  checkFinite(axis.value, context);
+  checkFinite(axis.pxTerm, context);
+  if (axis.unit !== 8 && axis.pxTerm !== 0) checkInvalidValue(axis.pxTerm, context);
+  switch (axis.kind) {
+    case 0:
+      if (axis.keyword !== 0 || axis.unit !== 0 || axis.value !== 0 || axis.pxTerm !== 0) {
+        checkInvalidValue(0, context);
+      }
+      break;
+    case 1:
+      if (axis.keyword === 0 || axis.unit !== 0 || axis.value !== 0 || axis.pxTerm !== 0) {
+        checkInvalidValue(1, context);
+      }
+      break;
+    case 2:
+      if (axis.keyword !== 0 || axis.unit === 0) checkInvalidValue(2, context);
+      break;
+    case 3:
+      if (axis.keyword === 0 || axis.unit === 0) checkInvalidValue(3, context);
+      break;
+    default:
+      break;
+  }
+  if (nonNegative && axis.kind !== 1 && axis.unit !== 8 && axis.value < 0) {
+    checkInvalidValue(axis.value, context);
+  }
+}
+
+function checkRadius(radius, keywordMax, context) {
+  // ASV2 radius kind codes differ from axisPosition: 0 unset, 1 length, 2 keyword.
+  if (radius.kind > 2) checkInvalidValue(radius.kind, context);
+  if (radius.keyword > keywordMax) throw new RangeError(`invalid enum code ${radius.keyword} at ${context}`);
+  if (radius.unit > 9) throw new RangeError(`invalid enum code ${radius.unit} at ${context}`);
+  checkFinite(radius.value, context);
+  checkFinite(radius.pxTerm, context);
+  if (radius.unit !== 8 && radius.pxTerm !== 0) checkInvalidValue(radius.pxTerm, context);
+  if (radius.kind === 0) {
+    if (radius.keyword !== 0 || radius.unit !== 0 || radius.value !== 0 || radius.pxTerm !== 0) {
+      checkInvalidValue(0, context);
+    }
+  } else if (radius.kind === 1) {
+    if (radius.keyword !== 0 || radius.unit === 0) checkInvalidValue(1, context);
+    if (radius.unit !== 8 && radius.value < 0) checkInvalidValue(radius.value, context);
+  } else if (radius.keyword === 0 || radius.unit !== 0 || radius.value !== 0) {
+    checkInvalidValue(2, context);
+  }
+}
+
+function checkStringRef(value, ctx, context) {
+  if (value > ctx.strings) {
+    throw new RangeError(`reference ${value} out of range (limit ${ctx.strings}) at ${context}`);
+  }
+}
+
+function checkRequiredStringRef(value, ctx, context) {
+  if (value === 0 || value > ctx.strings) {
+    throw new RangeError(`reference ${value} out of range (limit ${ctx.strings}) at ${context}`);
+  }
+}
+
+function checkTableRef(value, targetKindIndex, ctx, context) {
+  const limit = ctx.counts[targetKindIndex];
+  if (value > limit) {
+    throw new RangeError(`reference ${value} out of range (limit ${limit}) at ${context}`);
+  }
+}
+
+function checkCount(length, min, max, context) {
+  if (length > max) throw new RangeError(`value ${length} exceeds limit ${max} at ${context}`);
+  if (length < min) checkInvalidValue(length, context);
+}
+
+function checkBoolValue(value, context) {
+  if (typeof value !== 'boolean') throw new RangeError(`invalid bool word at ${context}`);
+}
+
+function validateGradientsRow(row) {
+  checkEnumValue(row.kind, isGradientKind, 'gradients.kind');
+  checkLength(row.angle, true, 'gradients.angle');
+  checkLength(row.center.x, false, 'gradients.centerX');
+  checkLength(row.center.y, false, 'gradients.centerY');
+  checkLength(row.end.x, false, 'gradients.endX');
+  checkLength(row.end.y, false, 'gradients.endY');
+  checkEnumValue(row.shape, isGradientShape, 'gradients.shape');
+  checkEnumValue(row.sizeKind, isGradientSize, 'gradients.sizeKind');
+  checkLength(row.sizeX, false, 'gradients.sizeX');
+  checkLength(row.sizeY, false, 'gradients.sizeY');
+  checkCount(row.stops.length, 1, UST1_MAX_CHILDREN, 'gradients.stops');
+  for (const stop of row.stops) {
+    checkLength(stop.offset, false, 'gradients.stop.offset');
+    checkColor(stop.color, 'gradients.stop.color');
+  }
+}
+
+function validateShadowsRow(row) {
+  checkEnumValue(row.target, isShadowTarget, 'shadows.target');
+  checkCount(row.layers.length, 1, UST1_MAX_CHILDREN, 'shadows.layers');
+  for (const layer of row.layers) {
+    checkFinite(layer.offsetX, 'shadows.offsetX');
+    checkFinite(layer.offsetY, 'shadows.offsetY');
+    checkFinite(layer.blur, 'shadows.blur');
+    if (layer.blur < 0) checkInvalidValue(layer.blur, 'shadows.blur');
+    checkFinite(layer.spread, 'shadows.spread');
+    checkColor(layer.color, 'shadows.color');
+    checkBoolValue(layer.inset, 'shadows.inset');
+  }
+  if (row.target === 3) {
+    if (row.boxLayers < 1 || row.textLayers < 1) {
+      checkInvalidValue(row.boxLayers, 'shadows.boxLayers/textLayers');
+    }
+    if (row.boxLayers + row.textLayers !== row.layers.length) {
+      checkInvalidValue(row.boxLayers, 'shadows.boxLayers+textLayers');
+    }
+  } else if (row.boxLayers !== 0 || row.textLayers !== 0) {
+    checkInvalidValue(row.boxLayers, 'shadows.boxLayers/textLayers');
+  }
+}
+
+function validateTransformsRow(row) {
+  for (const value of row.matrix) checkFinite(value, 'transforms.matrix');
+  checkLength(row.originX, false, 'transforms.originX');
+  checkLength(row.originY, false, 'transforms.originY');
+  checkLength(row.originZ, false, 'transforms.originZ');
+  checkFinite(row.translatePercentX, 'transforms.translatePercentX');
+  checkFinite(row.translatePercentY, 'transforms.translatePercentY');
+  checkFinite(row.translatePercentCrossX, 'transforms.translatePercentCrossX');
+  checkFinite(row.translatePercentCrossY, 'transforms.translatePercentCrossY');
+  checkLength(row.perspective, false, 'transforms.perspective');
+}
+
+function validateClipShapesRow(row) {
+  checkEnumValue(row.kind, isClipKind, 'clipShapes.kind');
+  checkEnumValue(row.fillRule, isFillRule, 'clipShapes.fillRule');
+  checkCount(row.points.length, 0, UST1_MAX_CHILDREN, 'clipShapes.points');
+  if (row.kind === 1) {
+    if (row.points.length < 3) checkInvalidValue(row.points.length, 'clipShapes.points');
+  } else if (row.points.length !== 0) {
+    checkInvalidValue(row.points.length, 'clipShapes.points');
+  }
+  for (const point of row.points) {
+    checkLength(point.x, false, 'clipShapes.point.x');
+    checkLength(point.y, false, 'clipShapes.point.y');
+  }
+  checkLength(row.insetTop, false, 'clipShapes.insetTop');
+  checkLength(row.insetRight, false, 'clipShapes.insetRight');
+  checkLength(row.insetBottom, false, 'clipShapes.insetBottom');
+  checkLength(row.insetLeft, false, 'clipShapes.insetLeft');
+  for (const [name, list] of [['clipShapes.roundHorizontal', row.roundHorizontal], ['clipShapes.roundVertical', row.roundVertical]]) {
+    if (list.length !== 0 && list.length !== 4) checkInvalidValue(list.length, name);
+    for (const len of list) {
+      checkLength(len, false, name);
+      if (len.unit !== 8 && len.value < 0) checkInvalidValue(len.value, name);
+    }
+  }
+  checkRadius(row.radius, 4, 'clipShapes.radius');
+  checkRadius(row.radiusX, 4, 'clipShapes.radiusX');
+  checkRadius(row.radiusY, 4, 'clipShapes.radiusY');
+  checkAxis(row.positionX, 5, false, 'clipShapes.positionX');
+  checkAxis(row.positionY, 5, false, 'clipShapes.positionY');
+  checkFinite(row.refBoxX, 'clipShapes.refBoxX');
+  checkFinite(row.refBoxY, 'clipShapes.refBoxY');
+  checkFinite(row.refBoxW, 'clipShapes.refBoxW');
+  checkFinite(row.refBoxH, 'clipShapes.refBoxH');
+  if (!(row.refBoxW > 0) || !(row.refBoxH > 0)) checkInvalidValue(row.refBoxW, 'clipShapes.refBox');
+}
+
+function validateFiltersRow(row, ctx) {
+  checkCount(row.steps.length, 1, UST1_MAX_CHILDREN, 'filters.steps');
+  for (const step of row.steps) {
+    checkEnumValue(step.kind, isFilterKind, 'filters.kind');
+    checkFinite(step.value, 'filters.value');
+    checkFinite(step.offsetX, 'filters.offsetX');
+    checkFinite(step.offsetY, 'filters.offsetY');
+    checkFinite(step.blur, 'filters.blur');
+    checkColor(step.color, 'filters.color');
+    checkTableRef(step.shadowRef, KIND_SHADOWS, ctx, 'filters.shadowRef');
+    if (step.kind === 10) {
+      checkRequiredStringRef(step.resourceId, ctx, 'filters.resourceId');
+      if (step.shadowRef !== 0) checkInvalidValue(step.shadowRef, 'filters.shadowRef');
+    } else if (step.kind === 11) {
+      if (step.resourceId !== 0) checkInvalidValue(step.resourceId, 'filters.resourceId');
+      if (step.blur < 0) checkInvalidValue(step.blur, 'filters.blur');
+    } else {
+      if (step.resourceId !== 0) checkInvalidValue(step.resourceId, 'filters.resourceId');
+      if (step.shadowRef !== 0) checkInvalidValue(step.shadowRef, 'filters.shadowRef');
+      if (step.kind === 1 && step.value < 0) checkInvalidValue(step.value, 'filters.value');
+      if (step.kind !== 9 && step.value < 0) checkInvalidValue(step.value, 'filters.value');
+      if ([4, 5, 6, 8].includes(step.kind) && step.value > 1) checkInvalidValue(step.value, 'filters.value');
+    }
+  }
+}
+
+function validateBackgroundLayersRow(row, ctx) {
+  checkCount(row.layers.length, 1, UST1_MAX_CHILDREN, 'backgroundLayers.layers');
+  for (const layer of row.layers) {
+    checkEnumValue(layer.kind, isBgLayerKind, 'backgroundLayers.kind');
+    checkColor(layer.color, 'backgroundLayers.color');
+    checkTableRef(layer.gradientRef, KIND_GRADIENTS, ctx, 'backgroundLayers.gradientRef');
+    checkTableRef(layer.imageRef, KIND_IMAGES, ctx, 'backgroundLayers.imageRef');
+    if (layer.kind === 2) {
+      if (layer.gradientRef === 0 || layer.imageRef !== 0) checkInvalidValue(layer.gradientRef, 'backgroundLayers.gradientRef');
+    } else if (layer.kind === 3) {
+      if (layer.imageRef === 0 || layer.gradientRef !== 0) checkInvalidValue(layer.imageRef, 'backgroundLayers.imageRef');
+    } else if (layer.gradientRef !== 0 || layer.imageRef !== 0) {
+      checkInvalidValue(layer.gradientRef, 'backgroundLayers.refs');
+    }
+    checkEnumValue(layer.sizeKind, isBgSizeKind, 'backgroundLayers.sizeKind');
+    checkLength(layer.sizeX, false, 'backgroundLayers.sizeX');
+    checkLength(layer.sizeY, false, 'backgroundLayers.sizeY');
+    if (layer.sizeKind === 2 || layer.sizeKind === 3) {
+      if (layer.sizeX.unit !== 0 || layer.sizeX.value !== 0
+        || layer.sizeY.unit !== 0 || layer.sizeY.value !== 0) {
+        checkInvalidValue(layer.sizeKind, 'backgroundLayers.size');
+      }
+    }
+    checkAxis(layer.positionX, 5, false, 'backgroundLayers.positionX');
+    checkAxis(layer.positionY, 5, false, 'backgroundLayers.positionY');
+    checkEnumValue(layer.repeatX, isBgRepeat, 'backgroundLayers.repeatX');
+    checkEnumValue(layer.repeatY, isBgRepeat, 'backgroundLayers.repeatY');
+    checkEnumValue(layer.clip, isBgClip, 'backgroundLayers.clip');
+    checkEnumValue(layer.origin, isBgOrigin, 'backgroundLayers.origin');
+    checkEnumValue(layer.attachment, isBgAttachment, 'backgroundLayers.attachment');
+  }
+}
+
+function validateGridLine(line, ctx, context) {
+  checkEnumValue(line.kind, isGridLineKind, context);
+  switch (line.kind) {
+    case UST1_GRID_LINE_AUTO:
+      if (line.value !== 0 || line.name !== 0) checkInvalidValue(line.value, context);
+      break;
+    case UST1_GRID_LINE_INTEGER:
+      if (line.name !== 0) checkInvalidValue(line.name, context);
+      break;
+    case UST1_GRID_LINE_SPAN:
+      if (line.name !== 0 || (line.value | 0) < 1) checkInvalidValue(line.value, context);
+      break;
+    case UST1_GRID_LINE_NAMED:
+      checkRequiredStringRef(line.name, ctx, context);
+      break;
+    case UST1_GRID_LINE_SPAN_NAMED:
+      checkRequiredStringRef(line.name, ctx, context);
+      if ((line.value | 0) < 1) checkInvalidValue(line.value, context);
+      break;
+    default:
+      break;
+  }
+}
+
+function validateTrackNode(node, ctx, depth, context) {
+  if (depth > UST1_MAX_TRACK_DEPTH) {
+    throw new RangeError(`value ${depth} exceeds limit ${UST1_MAX_TRACK_DEPTH} at ${context}`);
+  }
+  checkEnumValue(node.kind, isGridTrackKind, context);
+  checkEnumValue(node.countKind, isGridRepeatKind, context);
+  if (node.unit > 9) throw new RangeError(`invalid enum code ${node.unit} at ${context}`);
+  checkFinite(node.value, context);
+  checkFinite(node.pxTerm, context);
+  if (node.unit !== 8 && node.pxTerm !== 0) checkInvalidValue(node.pxTerm, context);
+  const kind = node.kind;
+  if (kind === 2) {
+    if (node.unit === 0) checkInvalidValue(node.unit, context);
+    if (node.unit !== 8 && node.value < 0) checkInvalidValue(node.value, context);
+  } else if (kind === 3) {
+    if (node.unit !== 0 || node.value < 0) checkInvalidValue(node.unit, context);
+  } else if (kind === 8) {
+    if (node.unit !== 0 || node.value !== 0) checkInvalidValue(node.unit, context);
+    if (node.countKind === 1) {
+      if (node.count < 1) checkInvalidValue(node.count, context);
+    } else if (node.countKind === 2 || node.countKind === 3) {
+      if (node.count !== 0) checkInvalidValue(node.count, context);
+    } else {
+      checkInvalidValue(node.countKind, context);
+    }
+  } else if (node.unit !== 0 || node.value !== 0) {
+    checkInvalidValue(node.unit, context);
+  }
+  if (kind !== 8 && (node.countKind !== 0 || node.count !== 0)) {
+    checkInvalidValue(node.count, context);
+  }
+  const isMinmax = kind === 6;
+  const isFit = kind === 7;
+  if ((node.fitValue !== null) !== isFit) checkInvalidValue(node.fitValue === null ? 0 : 1, context);
+  if ((node.min !== null) !== isMinmax || (node.max !== null) !== isMinmax) {
+    checkInvalidValue(0, context);
+  }
+  if (node.fitValue !== null) {
+    validateTrackNode(node.fitValue, ctx, depth + 1, context);
+    if (node.fitValue.kind !== 2) checkInvalidValue(node.fitValue.kind, context);
+  }
+  if (node.min !== null) {
+    validateTrackNode(node.min, ctx, depth + 1, context);
+    if (node.min.kind === 3 || [6, 7, 8, 9].includes(node.min.kind)) {
+      checkInvalidValue(node.min.kind, context);
+    }
+  }
+  if (node.max !== null) {
+    validateTrackNode(node.max, ctx, depth + 1, context);
+    if ([6, 7, 8, 9].includes(node.max.kind)) checkInvalidValue(node.max.kind, context);
+  }
+  if (kind === 8) {
+    checkCount(node.tracks.length, 1, UST1_MAX_CHILDREN, context);
+  } else if (node.tracks.length !== 0) {
+    checkInvalidValue(node.tracks.length, context);
+  }
+  for (const child of node.tracks) validateTrackNode(child, ctx, depth + 1, context);
+  if (kind === 9) {
+    checkCount(node.nameIds.length, 1, UST1_MAX_CHILDREN, context);
+  } else if (node.nameIds.length !== 0) {
+    checkInvalidValue(node.nameIds.length, context);
+  }
+  for (const id of node.nameIds) checkRequiredStringRef(id, ctx, context);
+}
+
+function validateTrackList(tracks, ctx, context) {
+  checkCount(tracks.length, 1, UST1_MAX_CHILDREN, context);
+  for (const node of tracks) validateTrackNode(node, ctx, 1, context);
+}
+
+function validateGridTracksRow(row, ctx) {
+  checkEnumValue(row.axis, isGridAxis, 'gridTracks.axis');
+  if (row.axis === 3) {
+    validateTrackList(row.columnTracks, ctx, 'gridTracks.columnTracks');
+    validateTrackList(row.rowTracks, ctx, 'gridTracks.rowTracks');
+    if (row.tracks.length !== row.columnTracks.length) {
+      checkInvalidValue(row.tracks.length, 'gridTracks.tracks');
+    }
+    for (const node of row.tracks) validateTrackNode(node, ctx, 1, 'gridTracks.tracks');
+  } else {
+    validateTrackList(row.tracks, ctx, 'gridTracks.tracks');
+    if (row.columnTracks.length !== 0 || row.rowTracks.length !== 0) {
+      checkInvalidValue(row.columnTracks.length, 'gridTracks.columnTracks');
+    }
+  }
+  if ((row.autoFlow & ~UST1_GRID_AUTO_FLOW_KNOWN) !== 0) {
+    throw new RangeError(`invalid enum code ${row.autoFlow} at gridTracks.autoFlow`);
+  }
+  if ((row.autoFlow & UST1_GRID_AUTO_FLOW_ROW) !== 0 && (row.autoFlow & UST1_GRID_AUTO_FLOW_COLUMN) !== 0) {
+    checkInvalidValue(row.autoFlow, 'gridTracks.autoFlow');
+  }
+  validateGridLine(row.columnStart, ctx, 'gridTracks.columnStart');
+  validateGridLine(row.columnEnd, ctx, 'gridTracks.columnEnd');
+  validateGridLine(row.rowStart, ctx, 'gridTracks.rowStart');
+  validateGridLine(row.rowEnd, ctx, 'gridTracks.rowEnd');
+  checkStringRef(row.templateAreas, ctx, 'gridTracks.templateAreas');
+  checkStringRef(row.area, ctx, 'gridTracks.area');
+  if ((row.flags & ~UST1_GRID_FLAGS_KNOWN) !== 0) {
+    throw new RangeError(`invalid enum code ${row.flags} at gridTracks.flags`);
+  }
+  const templateAreasPresent = (row.flags & UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT) !== 0;
+  const explicit = (row.flags & UST1_GRID_FLAG_EXPLICIT) !== 0;
+  if (!templateAreasPresent && row.templateAreas !== 0) {
+    checkInvalidValue(row.templateAreas, 'gridTracks.templateAreas');
+  }
+  const lineSet = (line) => line.kind !== 0 || line.value !== 0 || line.name !== 0;
+  const hasExtensionPayload = row.autoFlow !== 0
+    || lineSet(row.columnStart)
+    || lineSet(row.columnEnd)
+    || lineSet(row.rowStart)
+    || lineSet(row.rowEnd)
+    || row.templateAreas !== 0
+    || row.area !== 0
+    || templateAreasPresent;
+  if (hasExtensionPayload && !explicit) checkInvalidValue(row.flags, 'gridTracks.flags');
+}
+
+function validateAnimationsRow(row, ctx) {
+  checkCount(row.entries.length, 1, UST1_MAX_CHILDREN, 'animations.entries');
+  for (const entry of row.entries) {
+    checkEnumValue(entry.entryKind, isAnimationEntryKind, 'animations.entryKind');
+    checkStringRef(entry.keyframesRef, ctx, 'animations.keyframesRef');
+    checkStringRef(entry.propertyId, ctx, 'animations.propertyId');
+    checkFinite(entry.duration, 'animations.duration');
+    if (entry.duration < 0) checkInvalidValue(entry.duration, 'animations.duration');
+    checkFinite(entry.delay, 'animations.delay');
+    checkEnumValue(entry.easingKind, isEasingKind, 'animations.easingKind');
+    checkEnumValue(entry.easingKeyword, isEasingKeyword, 'animations.easingKeyword');
+    checkFinite(entry.bezierX1, 'animations.bezierX1');
+    checkFinite(entry.bezierY1, 'animations.bezierY1');
+    checkFinite(entry.bezierX2, 'animations.bezierX2');
+    checkFinite(entry.bezierY2, 'animations.bezierY2');
+    checkEnumValue(entry.stepsPosition, isStepsPosition, 'animations.stepsPosition');
+    checkEnumValue(entry.iterationKind, isIterationKind, 'animations.iterationKind');
+    checkFinite(entry.iterationCount, 'animations.iterationCount');
+    checkEnumValue(entry.direction, isAnimationDirection, 'animations.direction');
+    checkEnumValue(entry.fillMode, isFillMode, 'animations.fillMode');
+    checkEnumValue(entry.playState, isPlayState, 'animations.playState');
+    checkCount(entry.easingStops.length, 0, UST1_MAX_CHILDREN, 'animations.easingStops');
+
+    if (entry.entryKind === 1) {
+      if (entry.propertyId !== 0) checkInvalidValue(entry.propertyId, 'animations.propertyId');
+    } else if (entry.entryKind === 2) {
+      if (entry.propertyId === 0) {
+        throw new RangeError(`reference 0 out of range (limit ${ctx.strings}) at animations.propertyId`);
+      }
+      if (entry.keyframesRef !== 0) checkInvalidValue(entry.keyframesRef, 'animations.keyframesRef');
+      if (entry.iterationKind !== 0 || entry.iterationCount !== 0) {
+        checkInvalidValue(entry.iterationKind, 'animations.iteration');
+      }
+    }
+
+    if (entry.easingKind === 1) {
+      if (entry.easingKeyword === 0) {
+        throw new RangeError('invalid enum code 0 at animations.easingKeyword');
+      }
+    } else if (entry.easingKind === 2) {
+      if (entry.easingKeyword !== 0
+        || !(entry.bezierX1 >= 0 && entry.bezierX1 <= 1)
+        || !(entry.bezierX2 >= 0 && entry.bezierX2 <= 1)) {
+        checkInvalidValue(entry.bezierX1, 'animations.bezier');
+      }
+    } else if (entry.easingKind === 3) {
+      if (entry.easingKeyword !== 0
+        || entry.stepsCount < 1
+        || (entry.stepsPosition === 3 && entry.stepsCount < 2)) {
+        checkInvalidValue(entry.stepsCount, 'animations.stepsCount');
+      }
+    } else if (entry.easingKind === 4) {
+      if (entry.easingKeyword !== 0) checkInvalidValue(entry.easingKeyword, 'animations.easingKeyword');
+    } else if (entry.easingKeyword !== 0 || entry.stepsCount !== 0 || entry.stepsPosition !== 0) {
+      checkInvalidValue(entry.easingKind, 'animations.easing');
+    }
+    if (entry.easingKind !== 2
+      && (entry.bezierX1 !== 0 || entry.bezierY1 !== 0 || entry.bezierX2 !== 0 || entry.bezierY2 !== 0)) {
+      checkInvalidValue(entry.bezierX1, 'animations.bezier');
+    }
+    if (entry.easingKind !== 3 && (entry.stepsCount !== 0 || entry.stepsPosition !== 0)) {
+      checkInvalidValue(entry.stepsCount, 'animations.steps');
+    }
+    if (entry.iterationKind === 1) {
+      if (!(entry.iterationCount > 0)) checkInvalidValue(entry.iterationCount, 'animations.iterationCount');
+    } else if (entry.iterationCount !== 0) {
+      checkInvalidValue(entry.iterationCount, 'animations.iterationCount');
+    }
+    if (entry.easingKind === 4) {
+      if (entry.easingStops.length < 4 || entry.easingStops.length % 2 !== 0) {
+        checkInvalidValue(entry.easingStops.length, 'animations.easingStops');
+      }
+    } else if (entry.easingStops.length !== 0) {
+      checkInvalidValue(entry.easingStops.length, 'animations.easingStops');
+    }
+    let previousOffset = null;
+    for (let i = 0; i < entry.easingStops.length; i += 1) {
+      const value = entry.easingStops[i];
+      checkFinite(value, 'animations.easingStops');
+      if (i % 2 === 0) {
+        if (!(value >= 0 && value <= 1)) checkInvalidValue(value, 'animations.easingStops');
+        if (previousOffset !== null && value < previousOffset) checkInvalidValue(value, 'animations.easingStops');
+        previousOffset = value;
+      }
+    }
+  }
+}
+
+function validateTextExtrasRow(row, ctx) {
+  checkFinite(row.textStrokeWidth, 'textExtras.textStrokeWidth');
+  if (row.textStrokeWidth < 0) checkInvalidValue(row.textStrokeWidth, 'textExtras.textStrokeWidth');
+  checkColor(row.textStrokeColor, 'textExtras.textStrokeColor');
+  checkColor(row.textFillColor, 'textExtras.textFillColor');
+  const mask = row.fontVariantNumericMask;
+  if ((mask & ~FONT_VARIANT_NUMERIC_KNOWN) !== 0) {
+    throw new RangeError(`invalid enum code ${mask} at textExtras.fontVariantNumericMask`);
+  }
+  if ((mask & FONT_VARIANT_NORMAL) !== 0 && mask !== FONT_VARIANT_NORMAL) {
+    checkInvalidValue(mask, 'textExtras.fontVariantNumericMask');
+  }
+  if ((mask & FONT_VARIANT_LINING) !== 0 && (mask & FONT_VARIANT_OLDSTYLE) !== 0) {
+    checkInvalidValue(mask, 'textExtras.fontVariantNumericMask');
+  }
+  if ((mask & FONT_VARIANT_PROPORTIONAL) !== 0 && (mask & FONT_VARIANT_TABULAR) !== 0) {
+    checkInvalidValue(mask, 'textExtras.fontVariantNumericMask');
+  }
+  if ((mask & FONT_VARIANT_DIAGONAL_FRACTIONS) !== 0 && (mask & FONT_VARIANT_STACKED_FRACTIONS) !== 0) {
+    checkInvalidValue(mask, 'textExtras.fontVariantNumericMask');
+  }
+  checkStringRef(row.fontFamilyId, ctx, 'textExtras.fontFamilyId');
+  checkEnumValue(row.fontStyle, isFontStyle, 'textExtras.fontStyle');
+  checkEnumValue(row.whiteSpace, isWhiteSpace, 'textExtras.whiteSpace');
+  checkEnumValue(row.wordBreak, isWordBreak, 'textExtras.wordBreak');
+  checkEnumValue(row.overflowWrap, isOverflowWrap, 'textExtras.overflowWrap');
+  checkEnumValue(row.flexBasisKind, isFlexBasisKind, 'textExtras.flexBasisKind');
+  checkFinite(row.flexBasisValue, 'textExtras.flexBasisValue');
+  checkFinite(row.flexBasisPxTerm, 'textExtras.flexBasisPxTerm');
+  if (row.flexBasisKind !== 0 && row.flexBasisKind !== 3 && row.flexBasisPxTerm !== 0) {
+    checkInvalidValue(row.flexBasisPxTerm, 'textExtras.flexBasisPxTerm');
+  }
+}
+
+function validateTableStylesRow(row) {
+  checkEnumValue(row.tableLayout, isTableLayout, 'tableStyles.tableLayout');
+  checkEnumValue(row.borderCollapse, isBorderCollapse, 'tableStyles.borderCollapse');
+  checkLength(row.borderSpacingX, false, 'tableStyles.borderSpacingX');
+  checkLength(row.borderSpacingY, false, 'tableStyles.borderSpacingY');
+  if (row.borderSpacingCount > 2) checkInvalidValue(row.borderSpacingCount, 'tableStyles.borderSpacingCount');
+  checkEnumValue(row.captionSide, isCaptionSide, 'tableStyles.captionSide');
+  checkEnumValue(row.emptyCells, isEmptyCells, 'tableStyles.emptyCells');
+  for (const spacing of [row.borderSpacingX, row.borderSpacingY]) {
+    if (spacing.unit === 2 || spacing.unit === 8) {
+      throw new RangeError(`invalid enum code ${spacing.unit} at tableStyles.borderSpacing`);
+    }
+  }
+  if (row.borderSpacingCount === 0) {
+    for (const spacing of [row.borderSpacingX, row.borderSpacingY]) {
+      if (spacing.unit !== 0 || spacing.value !== 0) checkInvalidValue(spacing.unit, 'tableStyles.borderSpacing');
+    }
+  } else {
+    for (const spacing of [row.borderSpacingX, row.borderSpacingY]) {
+      if (spacing.value < 0) checkInvalidValue(spacing.value, 'tableStyles.borderSpacing');
+    }
+    if (row.borderSpacingCount === 1 && (row.borderSpacingY.unit !== 0 || row.borderSpacingY.value !== 0)) {
+      checkInvalidValue(row.borderSpacingY.unit, 'tableStyles.borderSpacingY');
+    }
+  }
+}
+
+function validateImagesRow(row, ctx) {
+  checkStringRef(row.resourceId, ctx, 'images.resourceId');
+  checkFinite(row.intrinsicWidth, 'images.intrinsicWidth');
+  checkFinite(row.intrinsicHeight, 'images.intrinsicHeight');
+  if (row.intrinsicWidth < 0 || row.intrinsicHeight < 0) {
+    checkInvalidValue(row.intrinsicWidth, 'images.intrinsic');
+  }
+  checkEnumValue(row.objectFit, isObjectFit, 'images.objectFit');
+  checkAxis(row.objectPositionX, 5, false, 'images.objectPositionX');
+  checkAxis(row.objectPositionY, 5, false, 'images.objectPositionY');
+}
+
+const ROW_VALIDATORS = Object.freeze({
+  gradients: validateGradientsRow,
+  shadows: validateShadowsRow,
+  transforms: validateTransformsRow,
+  clipShapes: validateClipShapesRow,
+  filters: (row, ctx) => validateFiltersRow(row, ctx),
+  backdropFilters: (row, ctx) => validateFiltersRow(row, ctx),
+  backgroundLayers: (row, ctx) => validateBackgroundLayersRow(row, ctx),
+  gridTracks: (row, ctx) => validateGridTracksRow(row, ctx),
+  animations: (row, ctx) => validateAnimationsRow(row, ctx),
+  textExtras: (row, ctx) => validateTextExtrasRow(row, ctx),
+  tableStyles: validateTableStylesRow,
+  images: (row, ctx) => validateImagesRow(row, ctx),
+});
+
+function validateRow(kind, row, ctx) {
+  ROW_VALIDATORS[kind](row, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Row word encoding (canonical field order, mask-aware)
+// ---------------------------------------------------------------------------
+
+function pushF32Word(out, value, context) {
+  out.push(f32Bits(value, context));
+}
+
+function pushLengthWords(out, len, context) {
+  out.push(len.unit >>> 0);
+  pushF32Word(out, len.value, context);
+  pushF32Word(out, len.pxTerm, context);
+}
+
+function pushColorWords(out, color, context) {
+  for (let i = 0; i < 4; i += 1) pushF32Word(out, color[i], context);
+}
+
+function pushAxisWords(out, axis, context) {
+  out.push(axis.kind >>> 0);
+  out.push(axis.keyword >>> 0);
+  out.push(axis.unit >>> 0);
+  pushF32Word(out, axis.value, context);
+  pushF32Word(out, axis.pxTerm, context);
+}
+
+function pushLineWords(out, line) {
+  out.push(line.kind >>> 0);
+  out.push(line.value >>> 0);
+  out.push(line.name >>> 0);
+}
+
+function pushTrackWords(out, node, depth, context) {
+  if (depth > UST1_MAX_TRACK_DEPTH) {
+    throw new RangeError(`value ${depth} exceeds limit ${UST1_MAX_TRACK_DEPTH} at ${context}`);
+  }
+  out.push(node.kind >>> 0);
+  out.push(node.unit >>> 0);
+  pushF32Word(out, node.value, context);
+  pushF32Word(out, node.pxTerm, context);
+  out.push(node.countKind >>> 0);
+  out.push(node.count >>> 0);
+  for (const child of [node.min, node.max, node.fitValue]) {
+    if (child === null) {
+      out.push(0);
+    } else {
+      out.push(1);
+      pushTrackWords(out, child, depth + 1, context);
+    }
+  }
+  out.push(node.tracks.length >>> 0);
+  for (const child of node.tracks) pushTrackWords(out, child, depth + 1, context);
+  out.push(node.nameIds.length >>> 0);
+  for (const id of node.nameIds) out.push(id >>> 0);
+}
+
+function pushTrackListWords(out, tracks, context) {
+  out.push(tracks.length >>> 0);
+  for (const track of tracks) pushTrackWords(out, track, 1, context);
+}
+
+function encodeRowWords(kind, row, fieldMaskLo) {
+  const out = [];
+  switch (kind) {
+    case 'gradients': {
+      out.push(row.kind >>> 0);
+      pushLengthWords(out, row.angle, 'gradients.angle');
+      pushLengthWords(out, row.center.x, 'gradients.centerX');
+      pushLengthWords(out, row.center.y, 'gradients.centerY');
+      pushLengthWords(out, row.end.x, 'gradients.endX');
+      pushLengthWords(out, row.end.y, 'gradients.endY');
+      out.push(row.shape >>> 0);
+      out.push(row.sizeKind >>> 0);
+      pushLengthWords(out, row.sizeX, 'gradients.sizeX');
+      pushLengthWords(out, row.sizeY, 'gradients.sizeY');
+      out.push(row.stops.length >>> 0);
+      for (const stop of row.stops) {
+        pushLengthWords(out, stop.offset, 'gradients.stop.offset');
+        pushColorWords(out, stop.color, 'gradients.stop.color');
+      }
+      break;
+    }
+    case 'shadows': {
+      out.push(row.target >>> 0);
+      out.push(row.boxLayers >>> 0);
+      out.push(row.textLayers >>> 0);
+      out.push(row.layers.length >>> 0);
+      for (const layer of row.layers) {
+        pushF32Word(out, layer.offsetX, 'shadows.offsetX');
+        pushF32Word(out, layer.offsetY, 'shadows.offsetY');
+        pushF32Word(out, layer.blur, 'shadows.blur');
+        pushF32Word(out, layer.spread, 'shadows.spread');
+        pushColorWords(out, layer.color, 'shadows.color');
+        out.push(layer.inset ? 1 : 0);
+      }
+      break;
+    }
+    case 'transforms': {
+      for (const value of row.matrix) pushF32Word(out, value, 'transforms.matrix');
+      pushLengthWords(out, row.originX, 'transforms.originX');
+      pushLengthWords(out, row.originY, 'transforms.originY');
+      pushLengthWords(out, row.originZ, 'transforms.originZ');
+      pushF32Word(out, row.translatePercentX, 'transforms.translatePercentX');
+      pushF32Word(out, row.translatePercentY, 'transforms.translatePercentY');
+      pushF32Word(out, row.translatePercentCrossX, 'transforms.translatePercentCrossX');
+      pushF32Word(out, row.translatePercentCrossY, 'transforms.translatePercentCrossY');
+      pushLengthWords(out, row.perspective, 'transforms.perspective');
+      break;
+    }
+    case 'clipShapes': {
+      out.push(row.kind >>> 0);
+      out.push(row.fillRule >>> 0);
+      out.push(row.points.length >>> 0);
+      for (const point of row.points) {
+        pushLengthWords(out, point.x, 'clipShapes.point.x');
+        pushLengthWords(out, point.y, 'clipShapes.point.y');
+      }
+      pushLengthWords(out, row.insetTop, 'clipShapes.insetTop');
+      pushLengthWords(out, row.insetRight, 'clipShapes.insetRight');
+      pushLengthWords(out, row.insetBottom, 'clipShapes.insetBottom');
+      pushLengthWords(out, row.insetLeft, 'clipShapes.insetLeft');
+      out.push(row.roundHorizontal.length >>> 0);
+      for (const len of row.roundHorizontal) pushLengthWords(out, len, 'clipShapes.roundHorizontal');
+      out.push(row.roundVertical.length >>> 0);
+      for (const len of row.roundVertical) pushLengthWords(out, len, 'clipShapes.roundVertical');
+      pushAxisWords(out, row.radius, 'clipShapes.radius');
+      pushAxisWords(out, row.radiusX, 'clipShapes.radiusX');
+      pushAxisWords(out, row.radiusY, 'clipShapes.radiusY');
+      pushAxisWords(out, row.positionX, 'clipShapes.positionX');
+      pushAxisWords(out, row.positionY, 'clipShapes.positionY');
+      pushF32Word(out, row.refBoxX, 'clipShapes.refBoxX');
+      pushF32Word(out, row.refBoxY, 'clipShapes.refBoxY');
+      pushF32Word(out, row.refBoxW, 'clipShapes.refBoxW');
+      pushF32Word(out, row.refBoxH, 'clipShapes.refBoxH');
+      break;
+    }
+    case 'filters':
+    case 'backdropFilters': {
+      out.push(row.steps.length >>> 0);
+      for (const step of row.steps) {
+        out.push(step.kind >>> 0);
+        pushF32Word(out, step.value, 'filters.value');
+        out.push(step.resourceId >>> 0);
+        out.push(step.shadowRef >>> 0);
+        pushF32Word(out, step.offsetX, 'filters.offsetX');
+        pushF32Word(out, step.offsetY, 'filters.offsetY');
+        pushF32Word(out, step.blur, 'filters.blur');
+        pushColorWords(out, step.color, 'filters.color');
+      }
+      break;
+    }
+    case 'backgroundLayers': {
+      out.push(row.layers.length >>> 0);
+      for (const layer of row.layers) {
+        out.push(layer.kind >>> 0);
+        pushColorWords(out, layer.color, 'backgroundLayers.color');
+        out.push(layer.gradientRef >>> 0);
+        out.push(layer.imageRef >>> 0);
+        out.push(layer.sizeKind >>> 0);
+        pushLengthWords(out, layer.sizeX, 'backgroundLayers.sizeX');
+        pushLengthWords(out, layer.sizeY, 'backgroundLayers.sizeY');
+        pushAxisWords(out, layer.positionX, 'backgroundLayers.positionX');
+        pushAxisWords(out, layer.positionY, 'backgroundLayers.positionY');
+        out.push(layer.repeatX >>> 0);
+        out.push(layer.repeatY >>> 0);
+        out.push(layer.clip >>> 0);
+        out.push(layer.origin >>> 0);
+        out.push(layer.attachment >>> 0);
+      }
+      break;
+    }
+    case 'gridTracks': {
+      out.push(row.axis >>> 0);
+      pushTrackListWords(out, row.tracks, 'gridTracks.tracks');
+      pushTrackListWords(out, row.columnTracks, 'gridTracks.columnTracks');
+      pushTrackListWords(out, row.rowTracks, 'gridTracks.rowTracks');
+      if (fieldMaskLo & UST1_GRID_EXT_AUTO_FLOW) out.push(row.autoFlow >>> 0);
+      if (fieldMaskLo & UST1_GRID_EXT_PLACEMENT) {
+        pushLineWords(out, row.columnStart);
+        pushLineWords(out, row.columnEnd);
+        pushLineWords(out, row.rowStart);
+        pushLineWords(out, row.rowEnd);
+      }
+      if (fieldMaskLo & UST1_GRID_EXT_TEMPLATE_AREAS) out.push(row.templateAreas >>> 0);
+      if (fieldMaskLo & UST1_GRID_EXT_AREA) out.push(row.area >>> 0);
+      if (fieldMaskLo & UST1_GRID_EXT_FLAGS) out.push(row.flags >>> 0);
+      break;
+    }
+    case 'animations': {
+      out.push(row.entries.length >>> 0);
+      for (const entry of row.entries) {
+        out.push(entry.entryKind >>> 0);
+        out.push(entry.keyframesRef >>> 0);
+        out.push(entry.propertyId >>> 0);
+        pushF32Word(out, entry.duration, 'animations.duration');
+        pushF32Word(out, entry.delay, 'animations.delay');
+        out.push(entry.easingKind >>> 0);
+        out.push(entry.easingKeyword >>> 0);
+        pushF32Word(out, entry.bezierX1, 'animations.bezierX1');
+        pushF32Word(out, entry.bezierY1, 'animations.bezierY1');
+        pushF32Word(out, entry.bezierX2, 'animations.bezierX2');
+        pushF32Word(out, entry.bezierY2, 'animations.bezierY2');
+        out.push(entry.stepsCount >>> 0);
+        out.push(entry.stepsPosition >>> 0);
+        out.push(entry.iterationKind >>> 0);
+        pushF32Word(out, entry.iterationCount, 'animations.iterationCount');
+        out.push(entry.direction >>> 0);
+        out.push(entry.fillMode >>> 0);
+        out.push(entry.playState >>> 0);
+        out.push(entry.easingStops.length >>> 0);
+        for (const stop of entry.easingStops) pushF32Word(out, stop, 'animations.easingStops');
+      }
+      break;
+    }
+    case 'textExtras': {
+      out.push(row.hasTextStroke ? 1 : 0);
+      pushF32Word(out, row.textStrokeWidth, 'textExtras.textStrokeWidth');
+      pushColorWords(out, row.textStrokeColor, 'textExtras.textStrokeColor');
+      out.push(row.hasTextFillColor ? 1 : 0);
+      pushColorWords(out, row.textFillColor, 'textExtras.textFillColor');
+      out.push(row.fontVariantNumericMask >>> 0);
+      out.push(row.fontFamilyId >>> 0);
+      out.push(row.fontStyle >>> 0);
+      out.push(row.whiteSpace >>> 0);
+      out.push(row.wordBreak >>> 0);
+      out.push(row.overflowWrap >>> 0);
+      out.push(row.flexBasisKind >>> 0);
+      pushF32Word(out, row.flexBasisValue, 'textExtras.flexBasisValue');
+      pushF32Word(out, row.flexBasisPxTerm, 'textExtras.flexBasisPxTerm');
+      if (fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT) out.push(row.fontChainId >>> 0);
+      break;
+    }
+    case 'tableStyles': {
+      out.push(row.tableLayout >>> 0);
+      out.push(row.borderCollapse >>> 0);
+      pushLengthWords(out, row.borderSpacingX, 'tableStyles.borderSpacingX');
+      pushLengthWords(out, row.borderSpacingY, 'tableStyles.borderSpacingY');
+      out.push(row.borderSpacingCount >>> 0);
+      out.push(row.captionSide >>> 0);
+      out.push(row.emptyCells >>> 0);
+      break;
+    }
+    case 'images': {
+      out.push(row.resourceId >>> 0);
+      pushF32Word(out, row.intrinsicWidth, 'images.intrinsicWidth');
+      pushF32Word(out, row.intrinsicHeight, 'images.intrinsicHeight');
+      out.push(row.objectFit >>> 0);
+      pushAxisWords(out, row.objectPositionX, 'images.objectPositionX');
+      pushAxisWords(out, row.objectPositionY, 'images.objectPositionY');
+      break;
+    }
+    default:
+      throw new TypeError(`unknown side table kind ${describeValue(kind)}`);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Row word decoding (strict, bounds-checked, canonical-aware)
+// ---------------------------------------------------------------------------
+
+function makeWordReader(words, start, end, canonical) {
+  return {
+    words,
+    cursor: start,
+    end,
+    canonical,
+    remaining() {
+      return this.end - this.cursor;
+    },
+    u32(context) {
+      if (this.cursor >= this.end) {
+        throw new RangeError(`truncated UST1 stream at ${context}`);
+      }
+      const value = this.words[this.cursor] >>> 0;
+      this.cursor += 1;
+      return value;
+    },
+    f32(context) {
+      const bits = this.u32(context);
+      u32Scratch[0] = bits;
+      const value = f32Scratch[0];
+      if (!Number.isFinite(value)) {
+        throw new RangeError(`non-finite f32 at ${context}`);
+      }
+      if (this.canonical && bits === 0x80000000) {
+        throw new RangeError(`negative zero f32 in canonical stream at ${context}`);
+      }
+      return value === 0 ? 0 : value;
+    },
+    bool(context) {
+      const word = this.u32(context);
+      if (word === 0) return false;
+      if (word === 1) return true;
+      throw new RangeError(`invalid bool word ${word} at ${context}`);
+    },
+    count(max, context) {
+      const value = this.u32(context);
+      if (value > max) {
+        throw new RangeError(`value ${value} exceeds limit ${max} at ${context}`);
+      }
+      if (value > this.remaining()) {
+        throw new RangeError(`truncated UST1 stream at ${context}`);
+      }
+      return value;
+    },
+    length(context) {
+      const unit = this.u32(context);
+      const value = this.f32(context);
+      const pxTerm = this.f32(context);
+      return { unit, value, pxTerm };
+    },
+    color(context) {
+      return [this.f32(context), this.f32(context), this.f32(context), this.f32(context)];
+    },
+    axis(context) {
+      const kind = this.u32(context);
+      const keyword = this.u32(context);
+      const unit = this.u32(context);
+      const value = this.f32(context);
+      const pxTerm = this.f32(context);
+      return { kind, keyword, unit, value, pxTerm };
+    },
+    line(context) {
+      return {
+        kind: this.u32(context),
+        value: this.u32(context),
+        name: this.u32(context),
+      };
+    },
+    optionalTrack(depth, context) {
+      const word = this.u32(context);
+      if (word === 0) return null;
+      if (word === 1) return this.track(depth, context);
+      throw new RangeError(`invalid bool word ${word} at ${context}`);
+    },
+    track(depth, context) {
+      if (depth > UST1_MAX_TRACK_DEPTH) {
+        throw new RangeError(`value ${depth} exceeds limit ${UST1_MAX_TRACK_DEPTH} at ${context}`);
+      }
+      const kind = this.u32(context);
+      const unit = this.u32(context);
+      const value = this.f32(context);
+      const pxTerm = this.f32(context);
+      const countKind = this.u32(context);
+      const count = this.u32(context);
+      const min = this.optionalTrack(depth + 1, context);
+      const max = this.optionalTrack(depth + 1, context);
+      const fitValue = this.optionalTrack(depth + 1, context);
+      const trackCount = this.count(UST1_MAX_CHILDREN, context);
+      const tracks = new Array(trackCount);
+      for (let i = 0; i < trackCount; i += 1) tracks[i] = this.track(depth + 1, context);
+      const nameCount = this.count(UST1_MAX_CHILDREN, context);
+      const nameIds = new Array(nameCount);
+      for (let i = 0; i < nameCount; i += 1) nameIds[i] = this.u32(context);
+      return { kind, unit, value, pxTerm, countKind, count, min, max, fitValue, tracks, nameIds };
+    },
+    trackList(context) {
+      const count = this.count(UST1_MAX_CHILDREN, context);
+      const tracks = new Array(count);
+      for (let i = 0; i < count; i += 1) tracks[i] = this.track(1, context);
+      return tracks;
+    },
+  };
+}
+
+function decodeGradientsRow(r) {
+  const kind = r.u32('gradients.kind');
+  const angle = r.length('gradients.angle');
+  const centerX = r.length('gradients.centerX');
+  const centerY = r.length('gradients.centerY');
+  const endX = r.length('gradients.endX');
+  const endY = r.length('gradients.endY');
+  const shape = r.u32('gradients.shape');
+  const sizeKind = r.u32('gradients.sizeKind');
+  const sizeX = r.length('gradients.sizeX');
+  const sizeY = r.length('gradients.sizeY');
+  const stopCount = r.count(UST1_MAX_CHILDREN, 'gradients.stops');
+  const stops = new Array(stopCount);
+  for (let i = 0; i < stopCount; i += 1) {
+    stops[i] = {
+      offset: r.length('gradients.stop.offset'),
+      color: r.color('gradients.stop.color'),
+    };
+  }
+  return {
+    kind,
+    angle,
+    center: { x: centerX, y: centerY },
+    end: { x: endX, y: endY },
+    shape,
+    sizeKind,
+    sizeX,
+    sizeY,
+    stops,
+  };
+}
+
+function decodeShadowsRow(r) {
+  const target = r.u32('shadows.target');
+  const boxLayers = r.u32('shadows.boxLayers');
+  const textLayers = r.u32('shadows.textLayers');
+  const layerCount = r.count(UST1_MAX_CHILDREN, 'shadows.layers');
+  const layers = new Array(layerCount);
+  for (let i = 0; i < layerCount; i += 1) {
+    layers[i] = {
+      offsetX: r.f32('shadows.offsetX'),
+      offsetY: r.f32('shadows.offsetY'),
+      blur: r.f32('shadows.blur'),
+      spread: r.f32('shadows.spread'),
+      color: r.color('shadows.color'),
+      inset: r.bool('shadows.inset'),
+    };
+  }
+  return { target, boxLayers, textLayers, layers };
+}
+
+function decodeTransformsRow(r) {
+  const matrix = new Array(6);
+  for (let i = 0; i < 6; i += 1) matrix[i] = r.f32('transforms.matrix');
+  const originX = r.length('transforms.originX');
+  const originY = r.length('transforms.originY');
+  const originZ = r.length('transforms.originZ');
+  const translatePercentX = r.f32('transforms.translatePercentX');
+  const translatePercentY = r.f32('transforms.translatePercentY');
+  const translatePercentCrossX = r.f32('transforms.translatePercentCrossX');
+  const translatePercentCrossY = r.f32('transforms.translatePercentCrossY');
+  const perspective = r.length('transforms.perspective');
+  return {
+    matrix,
+    originX,
+    originY,
+    originZ,
+    translatePercentX,
+    translatePercentY,
+    translatePercentCrossX,
+    translatePercentCrossY,
+    perspective,
+  };
+}
+
+function decodeClipShapesRow(r) {
+  const kind = r.u32('clipShapes.kind');
+  const fillRule = r.u32('clipShapes.fillRule');
+  const pointCount = r.count(UST1_MAX_CHILDREN, 'clipShapes.points');
+  const points = new Array(pointCount);
+  for (let i = 0; i < pointCount; i += 1) {
+    points[i] = {
+      x: r.length('clipShapes.point.x'),
+      y: r.length('clipShapes.point.y'),
+    };
+  }
+  const insetTop = r.length('clipShapes.insetTop');
+  const insetRight = r.length('clipShapes.insetRight');
+  const insetBottom = r.length('clipShapes.insetBottom');
+  const insetLeft = r.length('clipShapes.insetLeft');
+  const roundHCount = r.count(4, 'clipShapes.roundHorizontal');
+  const roundHorizontal = new Array(roundHCount);
+  for (let i = 0; i < roundHCount; i += 1) roundHorizontal[i] = r.length('clipShapes.roundHorizontal');
+  const roundVCount = r.count(4, 'clipShapes.roundVertical');
+  const roundVertical = new Array(roundVCount);
+  for (let i = 0; i < roundVCount; i += 1) roundVertical[i] = r.length('clipShapes.roundVertical');
+  const radius = r.axis('clipShapes.radius');
+  const radiusX = r.axis('clipShapes.radiusX');
+  const radiusY = r.axis('clipShapes.radiusY');
+  const positionX = r.axis('clipShapes.positionX');
+  const positionY = r.axis('clipShapes.positionY');
+  const refBoxX = r.f32('clipShapes.refBoxX');
+  const refBoxY = r.f32('clipShapes.refBoxY');
+  const refBoxW = r.f32('clipShapes.refBoxW');
+  const refBoxH = r.f32('clipShapes.refBoxH');
+  return {
+    kind,
+    fillRule,
+    points,
+    insetTop,
+    insetRight,
+    insetBottom,
+    insetLeft,
+    roundHorizontal,
+    roundVertical,
+    radius,
+    radiusX,
+    radiusY,
+    positionX,
+    positionY,
+    refBoxX,
+    refBoxY,
+    refBoxW,
+    refBoxH,
+  };
+}
+
+function decodeFilterRow(r) {
+  const stepCount = r.count(UST1_MAX_CHILDREN, 'filters.steps');
+  const steps = new Array(stepCount);
+  for (let i = 0; i < stepCount; i += 1) {
+    steps[i] = {
+      kind: r.u32('filters.kind'),
+      value: r.f32('filters.value'),
+      resourceId: r.u32('filters.resourceId'),
+      shadowRef: r.u32('filters.shadowRef'),
+      offsetX: r.f32('filters.offsetX'),
+      offsetY: r.f32('filters.offsetY'),
+      blur: r.f32('filters.blur'),
+      color: r.color('filters.color'),
+    };
+  }
+  return { steps };
+}
+
+function decodeBackgroundLayersRow(r) {
+  const layerCount = r.count(UST1_MAX_CHILDREN, 'backgroundLayers.layers');
+  const layers = new Array(layerCount);
+  for (let i = 0; i < layerCount; i += 1) {
+    layers[i] = {
+      kind: r.u32('backgroundLayers.kind'),
+      color: r.color('backgroundLayers.color'),
+      gradientRef: r.u32('backgroundLayers.gradientRef'),
+      imageRef: r.u32('backgroundLayers.imageRef'),
+      sizeKind: r.u32('backgroundLayers.sizeKind'),
+      sizeX: r.length('backgroundLayers.sizeX'),
+      sizeY: r.length('backgroundLayers.sizeY'),
+      positionX: r.axis('backgroundLayers.positionX'),
+      positionY: r.axis('backgroundLayers.positionY'),
+      repeatX: r.u32('backgroundLayers.repeatX'),
+      repeatY: r.u32('backgroundLayers.repeatY'),
+      clip: r.u32('backgroundLayers.clip'),
+      origin: r.u32('backgroundLayers.origin'),
+      attachment: r.u32('backgroundLayers.attachment'),
+    };
+  }
+  return { layers };
+}
+
+function decodeGridTracksRow(r, fieldMaskLo) {
+  const axis = r.u32('gridTracks.axis');
+  const tracks = r.trackList('gridTracks.tracks');
+  const columnTracks = r.trackList('gridTracks.columnTracks');
+  const rowTracks = r.trackList('gridTracks.rowTracks');
+  const row = {
+    axis,
+    tracks,
+    columnTracks,
+    rowTracks,
+    autoFlow: 0,
+    columnStart: { kind: 0, value: 0, name: 0 },
+    columnEnd: { kind: 0, value: 0, name: 0 },
+    rowStart: { kind: 0, value: 0, name: 0 },
+    rowEnd: { kind: 0, value: 0, name: 0 },
+    templateAreas: 0,
+    area: 0,
+    flags: 0,
+  };
+  if (fieldMaskLo & UST1_GRID_EXT_AUTO_FLOW) row.autoFlow = r.u32('gridTracks.autoFlow');
+  if (fieldMaskLo & UST1_GRID_EXT_PLACEMENT) {
+    row.columnStart = r.line('gridTracks.columnStart');
+    row.columnEnd = r.line('gridTracks.columnEnd');
+    row.rowStart = r.line('gridTracks.rowStart');
+    row.rowEnd = r.line('gridTracks.rowEnd');
+  }
+  if (fieldMaskLo & UST1_GRID_EXT_TEMPLATE_AREAS) row.templateAreas = r.u32('gridTracks.templateAreas');
+  if (fieldMaskLo & UST1_GRID_EXT_AREA) row.area = r.u32('gridTracks.area');
+  if (fieldMaskLo & UST1_GRID_EXT_FLAGS) row.flags = r.u32('gridTracks.flags');
+  return row;
+}
+
+function decodeAnimationsRow(r) {
+  const entryCount = r.count(UST1_MAX_CHILDREN, 'animations.entries');
+  const entries = new Array(entryCount);
+  for (let i = 0; i < entryCount; i += 1) {
+    const entryKind = r.u32('animations.entryKind');
+    const keyframesRef = r.u32('animations.keyframesRef');
+    const propertyId = r.u32('animations.propertyId');
+    const duration = r.f32('animations.duration');
+    const delay = r.f32('animations.delay');
+    const easingKind = r.u32('animations.easingKind');
+    const easingKeyword = r.u32('animations.easingKeyword');
+    const bezierX1 = r.f32('animations.bezierX1');
+    const bezierY1 = r.f32('animations.bezierY1');
+    const bezierX2 = r.f32('animations.bezierX2');
+    const bezierY2 = r.f32('animations.bezierY2');
+    const stepsCount = r.u32('animations.stepsCount');
+    const stepsPosition = r.u32('animations.stepsPosition');
+    const iterationKind = r.u32('animations.iterationKind');
+    const iterationCount = r.f32('animations.iterationCount');
+    const direction = r.u32('animations.direction');
+    const fillMode = r.u32('animations.fillMode');
+    const playState = r.u32('animations.playState');
+    const stopCount = r.count(UST1_MAX_CHILDREN, 'animations.easingStops');
+    const easingStops = new Array(stopCount);
+    for (let k = 0; k < stopCount; k += 1) easingStops[k] = r.f32('animations.easingStops');
+    entries[i] = {
+      entryKind,
+      keyframesRef,
+      propertyId,
+      duration,
+      delay,
+      easingKind,
+      easingKeyword,
+      bezierX1,
+      bezierY1,
+      bezierX2,
+      bezierY2,
+      stepsCount,
+      stepsPosition,
+      iterationKind,
+      iterationCount,
+      direction,
+      fillMode,
+      playState,
+      easingStops,
+    };
+  }
+  return { entries };
+}
+
+function decodeTextExtrasRow(r, fieldMaskLo) {
+  const hasTextStroke = r.bool('textExtras.hasTextStroke');
+  const textStrokeWidth = r.f32('textExtras.textStrokeWidth');
+  const textStrokeColor = r.color('textExtras.textStrokeColor');
+  const hasTextFillColor = r.bool('textExtras.hasTextFillColor');
+  const textFillColor = r.color('textExtras.textFillColor');
+  const fontVariantNumericMask = r.u32('textExtras.fontVariantNumericMask');
+  const fontFamilyId = r.u32('textExtras.fontFamilyId');
+  const fontStyle = r.u32('textExtras.fontStyle');
+  const whiteSpace = r.u32('textExtras.whiteSpace');
+  const wordBreak = r.u32('textExtras.wordBreak');
+  const overflowWrap = r.u32('textExtras.overflowWrap');
+  const flexBasisKind = r.u32('textExtras.flexBasisKind');
+  const flexBasisValue = r.f32('textExtras.flexBasisValue');
+  const flexBasisPxTerm = r.f32('textExtras.flexBasisPxTerm');
+  const fontChainId = (fieldMaskLo & TEXT_EXTRAS_FONT_CHAIN_BIT)
+    ? r.u32('textExtras.fontChainId')
+    : 0;
+  return {
+    hasTextStroke,
+    textStrokeWidth,
+    textStrokeColor,
+    hasTextFillColor,
+    textFillColor,
+    fontVariantNumericMask,
+    fontFamilyId,
+    fontStyle,
+    whiteSpace,
+    wordBreak,
+    overflowWrap,
+    flexBasisKind,
+    flexBasisValue,
+    flexBasisPxTerm,
+    fontChainId,
+  };
+}
+
+function decodeTableStylesRow(r) {
+  return {
+    tableLayout: r.u32('tableStyles.tableLayout'),
+    borderCollapse: r.u32('tableStyles.borderCollapse'),
+    borderSpacingX: r.length('tableStyles.borderSpacingX'),
+    borderSpacingY: r.length('tableStyles.borderSpacingY'),
+    borderSpacingCount: r.u32('tableStyles.borderSpacingCount'),
+    captionSide: r.u32('tableStyles.captionSide'),
+    emptyCells: r.u32('tableStyles.emptyCells'),
+  };
+}
+
+function decodeImagesRow(r) {
+  return {
+    resourceId: r.u32('images.resourceId'),
+    intrinsicWidth: r.f32('images.intrinsicWidth'),
+    intrinsicHeight: r.f32('images.intrinsicHeight'),
+    objectFit: r.u32('images.objectFit'),
+    objectPositionX: r.axis('images.objectPositionX'),
+    objectPositionY: r.axis('images.objectPositionY'),
+  };
+}
+
+function decodeRowWords(kind, r, fieldMaskLo) {
+  switch (kind) {
+    case 'gradients': return decodeGradientsRow(r);
+    case 'shadows': return decodeShadowsRow(r);
+    case 'transforms': return decodeTransformsRow(r);
+    case 'clipShapes': return decodeClipShapesRow(r);
+    case 'filters':
+    case 'backdropFilters': return decodeFilterRow(r);
+    case 'backgroundLayers': return decodeBackgroundLayersRow(r);
+    case 'gridTracks': return decodeGridTracksRow(r, fieldMaskLo);
+    case 'animations': return decodeAnimationsRow(r);
+    case 'textExtras': return decodeTextExtrasRow(r, fieldMaskLo);
+    case 'tableStyles': return decodeTableStylesRow(r);
+    case 'images': return decodeImagesRow(r);
+    default: throw new TypeError(`unknown side table kind ${describeValue(kind)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Document validation and canonicalization
+// ---------------------------------------------------------------------------
+
+function tableCounts(tables) {
+  const counts = new Array(UST1_TABLE_COUNT);
+  for (let i = 0; i < UST1_TABLE_COUNT; i += 1) {
+    counts[i] = tables[SIDE_TABLE_KIND[i]].length;
+  }
+  return counts;
+}
+
+function validateTablesRows(tables, strings, rejectDuplicates) {
+  const counts = tableCounts(tables);
+  for (let i = 0; i < UST1_TABLE_COUNT; i += 1) {
+    if (counts[i] > UST1_MAX_ROWS_PER_TABLE) {
+      throw new RangeError(`table ${SIDE_TABLE_KIND[i]} row count ${counts[i]} exceeds limit ${UST1_MAX_ROWS_PER_TABLE}`);
+    }
+  }
+  const ctx = { strings: strings.length, counts };
+  for (let kindIndex = 0; kindIndex < UST1_TABLE_COUNT; kindIndex += 1) {
+    const kind = SIDE_TABLE_KIND[kindIndex];
+    const rows = tables[kind];
+    let seen = null;
+    if (rejectDuplicates) seen = new Set();
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      validateRow(kind, row, ctx);
+      if (rejectDuplicates) {
+        const mask = canonicalFieldMask(kindIndex);
+        const words = encodeRowWords(kind, row, mask);
+        const key = words.join(',');
+        if (seen.has(key)) {
+          throw new RangeError(`table ${kind} row ${i} duplicates an earlier row`);
+        }
+        seen.add(key);
+      }
+    }
+  }
+}
+
+function validateDocument(doc, rejectDuplicates) {
+  if (rejectDuplicates) {
+    const seen = new Set();
+    for (let i = 0; i < doc.strings.length; i += 1) {
+      if (seen.has(doc.strings[i])) {
+        throw new RangeError(`string ${i} is a duplicate`);
+      }
+      seen.add(doc.strings[i]);
+    }
+  }
+  validateTablesRows(doc.tables, doc.strings, rejectDuplicates);
+}
+
+function mapStringId(value, map) {
+  if (value === 0) return 0;
+  const mapped = map[value - 1];
+  if (mapped === undefined) {
+    throw new RangeError(`reference ${value} out of range (limit ${map.length}) at stringId`);
+  }
+  return mapped;
+}
+
+function mapRowRef(value, map) {
+  if (value === 0) return 0;
+  const mapped = map[value - 1];
+  if (mapped === undefined) {
+    throw new RangeError(`reference ${value} out of range (limit ${map.length}) at rowRef`);
+  }
+  return mapped;
+}
+
+function remapTrackStrings(node, map) {
+  for (let i = 0; i < node.nameIds.length; i += 1) {
+    node.nameIds[i] = mapStringId(node.nameIds[i], map);
+  }
+  if (node.min !== null) remapTrackStrings(node.min, map);
+  if (node.max !== null) remapTrackStrings(node.max, map);
+  if (node.fitValue !== null) remapTrackStrings(node.fitValue, map);
+  for (const child of node.tracks) remapTrackStrings(child, map);
+}
+
+function remapStringRefs(tables, map) {
+  for (const tableKind of ['filters', 'backdropFilters']) {
+    for (const row of tables[tableKind]) {
+      for (const step of row.steps) step.resourceId = mapStringId(step.resourceId, map);
+    }
+  }
+  for (const row of tables.gridTracks) {
+    row.templateAreas = mapStringId(row.templateAreas, map);
+    row.area = mapStringId(row.area, map);
+    row.columnStart.name = mapStringId(row.columnStart.name, map);
+    row.columnEnd.name = mapStringId(row.columnEnd.name, map);
+    row.rowStart.name = mapStringId(row.rowStart.name, map);
+    row.rowEnd.name = mapStringId(row.rowEnd.name, map);
+    for (const node of row.tracks) remapTrackStrings(node, map);
+    for (const node of row.columnTracks) remapTrackStrings(node, map);
+    for (const node of row.rowTracks) remapTrackStrings(node, map);
+  }
+  for (const row of tables.animations) {
+    for (const entry of row.entries) {
+      entry.keyframesRef = mapStringId(entry.keyframesRef, map);
+      entry.propertyId = mapStringId(entry.propertyId, map);
+    }
+  }
+  for (const row of tables.textExtras) {
+    row.fontFamilyId = mapStringId(row.fontFamilyId, map);
+  }
+  for (const row of tables.images) {
+    row.resourceId = mapStringId(row.resourceId, map);
+  }
+}
+
+function remapFilterRefs(filters, shadowMap) {
+  for (const row of filters) {
+    for (const step of row.steps) {
+      step.shadowRef = mapRowRef(step.shadowRef, shadowMap);
+    }
+  }
+}
+
+function remapBackgroundRefs(rows, gradientMap, imageMap) {
+  for (const row of rows) {
+    for (const layer of row.layers) {
+      layer.gradientRef = mapRowRef(layer.gradientRef, gradientMap);
+      layer.imageRef = mapRowRef(layer.imageRef, imageMap);
+    }
+  }
+}
+
+function canonicalizeRows(kind, rows) {
+  const kindIndex = SIDE_TABLE_INDEX[kind];
+  const mask = canonicalFieldMask(kindIndex);
+  const items = new Array(rows.length);
+  for (let i = 0; i < rows.length; i += 1) {
+    items[i] = { words: encodeRowWords(kind, rows[i], mask), row: rows[i], index: i };
+  }
+  items.sort((a, b) => {
+    const cmp = compareRowWords(a.words, b.words);
+    if (cmp !== 0) return cmp;
+    return a.index - b.index;
+  });
+  const out = [];
+  const map = new Array(rows.length).fill(0);
+  let previous = null;
+  for (const item of items) {
+    if (previous !== null && compareRowWords(previous, item.words) === 0) {
+      map[item.index] = out.length;
+      continue;
+    }
+    out.push(item.row);
+    map[item.index] = out.length;
+    previous = item.words;
+  }
+  return { rows: out, map };
+}
+
+function canonicalizeDocument(doc) {
+  const inputStrings = doc.strings;
+  const uniqueByString = new Map();
+  for (let i = 0; i < inputStrings.length; i += 1) {
+    const s = inputStrings[i];
+    const bytes = utf8EncodeText(s, `strings[${i}]`);
+    if (!uniqueByString.has(s)) uniqueByString.set(s, { s, bytes });
+  }
+  const canonicalPairs = Array.from(uniqueByString.values());
+  canonicalPairs.sort((a, b) => compareByteArrays(a.bytes, b.bytes));
+  const newIdByString = new Map();
+  for (let i = 0; i < canonicalPairs.length; i += 1) {
+    newIdByString.set(canonicalPairs[i].s, i + 1);
+  }
+  const stringMap = new Array(inputStrings.length);
+  for (let i = 0; i < inputStrings.length; i += 1) {
+    stringMap[i] = newIdByString.get(inputStrings[i]);
+  }
+  remapStringRefs(doc.tables, stringMap);
+
+  const tables = doc.tables;
+  let result = canonicalizeRows('shadows', tables.shadows);
+  tables.shadows = result.rows;
+  const shadowMap = result.map;
+  remapFilterRefs(tables.filters, shadowMap);
+  remapFilterRefs(tables.backdropFilters, shadowMap);
+
+  result = canonicalizeRows('gradients', tables.gradients);
+  tables.gradients = result.rows;
+  const gradientMap = result.map;
+
+  result = canonicalizeRows('images', tables.images);
+  tables.images = result.rows;
+  const imageMap = result.map;
+  remapBackgroundRefs(tables.backgroundLayers, gradientMap, imageMap);
+
+  result = canonicalizeRows('filters', tables.filters);
+  tables.filters = result.rows;
+  result = canonicalizeRows('backdropFilters', tables.backdropFilters);
+  tables.backdropFilters = result.rows;
+  result = canonicalizeRows('backgroundLayers', tables.backgroundLayers);
+  tables.backgroundLayers = result.rows;
+  result = canonicalizeRows('transforms', tables.transforms);
+  tables.transforms = result.rows;
+  result = canonicalizeRows('clipShapes', tables.clipShapes);
+  tables.clipShapes = result.rows;
+  result = canonicalizeRows('gridTracks', tables.gridTracks);
+  tables.gridTracks = result.rows;
+  result = canonicalizeRows('animations', tables.animations);
+  tables.animations = result.rows;
+  result = canonicalizeRows('textExtras', tables.textExtras);
+  tables.textExtras = result.rows;
+  result = canonicalizeRows('tableStyles', tables.tableStyles);
+  tables.tableStyles = result.rows;
+
+  return {
+    tables,
+    strings: canonicalPairs.map((pair) => pair.s),
+    styleCount: doc.styleCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Stream build
+// ---------------------------------------------------------------------------
+
+function buildPoolWords(strings) {
+  const bytes = [];
+  const offsets = [0];
+  for (let i = 0; i < strings.length; i += 1) {
+    const encoded = utf8EncodeText(strings[i], `strings[${i}]`);
+    for (const b of encoded) bytes.push(b);
+    offsets.push(bytes.length);
+  }
+  while (bytes.length % 4 !== 0) bytes.push(0);
+  const words = offsets.slice();
+  for (let i = 0; i < bytes.length; i += 4) {
+    words.push((bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0);
+  }
+  return words;
+}
+
+function buildUst1Stream(doc, canonical) {
+  const tableEntries = new Array(UST1_TABLE_COUNT);
+  const tableWords = [];
+  let cursor = UST1_ROWS_BASE_OFFSET_WORDS;
+  for (let index = 0; index < UST1_TABLE_COUNT; index += 1) {
+    const kind = SIDE_TABLE_KIND[index];
+    const mask = canonicalFieldMask(index);
+    const rows = doc.tables[kind];
+    if (rows.length > UST1_MAX_ROWS_PER_TABLE) {
+      throw new RangeError(`table ${index} row count ${rows.length} exceeds limit ${UST1_MAX_ROWS_PER_TABLE}`);
+    }
+    const start = tableWords.length;
+    for (const row of rows) {
+      const words = encodeRowWords(kind, row, mask);
+      for (const w of words) tableWords.push(w);
+    }
+    const wordsLen = tableWords.length - start;
+    if (cursor + wordsLen > UST1_MAX_WORDS) {
+      throw new RangeError(`word count ${cursor + wordsLen} exceeds maximum ${UST1_MAX_WORDS}`);
+    }
+    tableEntries[index] = {
+      kind: index,
+      tableVersion: UST1_TABLE_VERSION,
+      fieldMaskLo: mask,
+      fieldMaskHi: 0,
+      rowCount: rows.length,
+      rowsOffsetWords: cursor,
+    };
+    cursor += wordsLen;
+  }
+  let poolOffset = 0;
+  let poolWords = [];
+  if (doc.strings.length > 0) {
+    poolOffset = cursor;
+    poolWords = buildPoolWords(doc.strings);
+    cursor += poolWords.length;
+  }
+  const totalWords = cursor;
+  if (totalWords > UST1_MAX_WORDS) {
+    throw new RangeError(`word count ${totalWords} exceeds maximum ${UST1_MAX_WORDS}`);
+  }
+  const stringCount = doc.strings.length;
+  if (stringCount > U32_MAX) throw new RangeError('stringCount exceeds u32');
+  const flags = (canonical ? UST1_FLAG_CANONICAL_SORTED_ROWS : 0)
+    | (stringCount > 0 ? UST1_FLAG_HAS_STRING_POOL : 0);
+  const words = new Array(totalWords);
+  words[0] = UST1_MAGIC_WORD;
+  words[1] = UST1_VERSION;
+  words[2] = UST1_SCHEMA_REV;
+  words[3] = UST1_STYLE_SCHEMA_REV;
+  words[4] = flags >>> 0;
+  words[5] = totalWords >>> 0;
+  words[6] = doc.styleCount >>> 0;
+  words[7] = UST1_TABLE_COUNT;
+  words[8] = stringCount >>> 0;
+  words[9] = poolOffset >>> 0;
+  words[10] = poolWords.length >>> 0;
+  words[11] = UST1_TABLE_DIR_OFFSET_WORDS;
+  words[12] = UST1_TABLE_DIR_WORDS;
+  words[13] = 0;
+  words[14] = 0;
+  words[15] = 0;
+  let pos = UST1_HEADER_WORDS;
+  for (const entry of tableEntries) {
+    words[pos] = entry.kind >>> 0;
+    words[pos + 1] = entry.tableVersion >>> 0;
+    words[pos + 2] = entry.fieldMaskLo >>> 0;
+    words[pos + 3] = entry.fieldMaskHi >>> 0;
+    words[pos + 4] = entry.rowCount >>> 0;
+    words[pos + 5] = entry.rowsOffsetWords >>> 0;
+    pos += UST1_TABLE_DIR_ENTRY_WORDS;
+  }
+  for (const w of tableWords) {
+    words[pos] = w >>> 0;
+    pos += 1;
+  }
+  for (const w of poolWords) {
+    words[pos] = w >>> 0;
+    pos += 1;
+  }
+  const bytes = wordsToBytes(words);
+  const checksum = computeUst1Checksum(bytes);
+  const view = new DataView(bytes.buffer);
+  view.setUint32(14 * 4, checksum, true);
+  return bytes;
+}
+
+// ---------------------------------------------------------------------------
+// Stream decode
+// ---------------------------------------------------------------------------
+
+function hex32(value) {
+  return `0x${(value >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function decodePool(pool, stringCount, canonical) {
+  const offsetWords = stringCount + 1;
+  if (offsetWords > pool.length) {
+    throw new RangeError(`stringCount ${stringCount} does not fit pool words ${pool.length}`);
+  }
+  const offsets = pool.slice(0, offsetWords);
+  if (offsets[0] !== 0) {
+    throw new RangeError('string offset entry 0 is not monotonic');
+  }
+  const byteLen = (pool.length - offsetWords) * 4;
+  for (let i = 1; i < offsetWords; i += 1) {
+    const prev = offsets[i - 1];
+    const cur = offsets[i];
+    if (cur < prev) throw new RangeError(`string offset entry ${i} is not monotonic`);
+    if (cur > byteLen) throw new RangeError(`string offset entry ${i} is out of bounds`);
+  }
+  const dataLen = offsets[stringCount];
+  if (dataLen > byteLen) throw new RangeError(`string offset entry ${stringCount} is out of bounds`);
+  const padding = byteLen - dataLen;
+  if (padding > 3) {
+    throw new RangeError(`value ${padding} exceeds limit 3 at stringPool.padding`);
+  }
+  const data = new Uint8Array(byteLen);
+  const dataView = new DataView(data.buffer);
+  for (let w = 0; w < pool.length - offsetWords; w += 1) {
+    dataView.setUint32(w * 4, pool[offsetWords + w] >>> 0, true);
+  }
+  for (let i = dataLen; i < byteLen; i += 1) {
+    if (data[i] !== 0) throw new RangeError('string pool padding is non-zero');
+  }
+  const strings = new Array(stringCount);
+  const seen = new Set();
+  let prevStart = 0;
+  let prevEnd = 0;
+  for (let i = 0; i < stringCount; i += 1) {
+    const start = offsets[i];
+    const end = offsets[i + 1];
+    const text = utf8DecodeSlice(data, start, end, `string ${i}`);
+    if (seen.has(text)) throw new RangeError(`string ${i} is a duplicate`);
+    seen.add(text);
+    if (canonical && i > 0 && compareByteRanges(data, prevStart, prevEnd, data, start, end) >= 0) {
+      throw new RangeError(`string ${i} is not in canonical ascending order`);
+    }
+    prevStart = start;
+    prevEnd = end;
+    strings[i] = text;
+  }
+  return strings;
+}
+
+function decodeUst1Bytes(bytes) {
+  if (bytes.length === 0) throw new RangeError('empty UST1 stream');
+  if (bytes.length % 4 !== 0) {
+    throw new RangeError(`UST1 byte length ${bytes.length} is not a multiple of 4`);
+  }
+  const wordLen = bytes.length / 4;
+  if (wordLen < UST1_HEADER_WORDS) throw new RangeError('truncated UST1 header');
+  if (wordLen > UST1_MAX_WORDS) {
+    throw new RangeError(`UST1 word count ${wordLen} exceeds maximum ${UST1_MAX_WORDS}`);
+  }
+  const dataView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const words = new Array(wordLen);
+  for (let i = 0; i < wordLen; i += 1) words[i] = dataView.getUint32(i * 4, true) >>> 0;
+
+  const magic = words[0];
+  if (magic !== UST1_MAGIC_WORD) throw new RangeError(`bad UST1 magic ${hex32(magic)}`);
+  const version = words[1];
+  if (version !== UST1_VERSION) throw new RangeError(`unsupported UST1 version ${version}`);
+  const schemaRev = words[2];
+  if (schemaRev !== UST1_SCHEMA_REV) throw new RangeError(`unsupported UST1 schemaRev ${schemaRev}`);
+  const styleSchemaRev = words[3];
+  if (styleSchemaRev !== UST1_STYLE_SCHEMA_REV) {
+    throw new RangeError(`unsupported UST1 styleSchemaRev ${styleSchemaRev}`);
+  }
+  const flags = words[4];
+  if ((flags & ~UST1_KNOWN_FLAGS) !== 0) throw new RangeError(`unknown UST1 flags ${hex32(flags)}`);
+  if (words[13] !== 0) throw new RangeError('reserved header word 13 is non-zero');
+  if (words[15] !== 0) throw new RangeError('reserved header word 15 is non-zero');
+  const totalWords = words[5];
+  if (totalWords > UST1_MAX_WORDS) {
+    throw new RangeError(`UST1 word count ${totalWords} exceeds maximum ${UST1_MAX_WORDS}`);
+  }
+  if (totalWords !== wordLen) {
+    throw new RangeError(`header totalWords ${totalWords} does not match actual ${wordLen}`);
+  }
+  const declaredChecksum = words[14];
+  const computedChecksum = computeUst1Checksum(bytes);
+  if (declaredChecksum !== computedChecksum) {
+    throw new RangeError(`checksum mismatch: declared ${hex32(declaredChecksum)}, computed ${hex32(computedChecksum)}`);
+  }
+  const styleCount = words[6];
+  const tableCount = words[7];
+  if (tableCount !== UST1_TABLE_COUNT) throw new RangeError(`unsupported tableCount ${tableCount} (expected 12)`);
+  const stringCount = words[8];
+  const poolOffset = words[9];
+  const poolWordCount = words[10];
+  const tableDirOffset = words[11];
+  if (tableDirOffset !== UST1_TABLE_DIR_OFFSET_WORDS) {
+    throw new RangeError(`unsupported tableDirOffsetWords ${tableDirOffset} (expected 16)`);
+  }
+  const tableDirWords = words[12];
+  if (tableDirWords !== UST1_TABLE_DIR_WORDS) {
+    throw new RangeError(`unsupported tableDirWordCount ${tableDirWords} (expected 72)`);
+  }
+  const canonical = (flags & UST1_FLAG_CANONICAL_SORTED_ROWS) !== 0;
+  const hasPool = (flags & UST1_FLAG_HAS_STRING_POOL) !== 0;
+  if (hasPool) {
+    if (stringCount === 0 || poolWordCount === 0 || poolOffset === 0) {
+      throw new RangeError('string pool flag/fields are inconsistent');
+    }
+  } else if (stringCount !== 0 || poolWordCount !== 0 || poolOffset !== 0) {
+    throw new RangeError('string pool flag/fields are inconsistent');
+  }
+
+  if (wordLen < UST1_ROWS_BASE_OFFSET_WORDS) {
+    throw new RangeError('truncated UST1 table directory');
+  }
+  const directory = new Array(UST1_TABLE_COUNT);
+  for (let index = 0; index < UST1_TABLE_COUNT; index += 1) {
+    const base = UST1_HEADER_WORDS + index * UST1_TABLE_DIR_ENTRY_WORDS;
+    const kind = words[base];
+    if (kind !== index) {
+      throw new RangeError(`table directory entry ${index} has unexpected kind ${kind}`);
+    }
+    const tableVersion = words[base + 1];
+    if (tableVersion !== UST1_TABLE_VERSION) {
+      throw new RangeError(`table ${kind} has unsupported version ${tableVersion}`);
+    }
+    const fieldMaskLo = words[base + 2];
+    const fieldMaskHi = words[base + 3];
+    if (fieldMaskHi !== 0 || (fieldMaskLo & ~knownFieldMask(kind)) !== 0) {
+      throw new RangeError(`table ${kind} field mask 0x${hex32(fieldMaskHi).slice(2)}${hex32(fieldMaskLo).slice(2)} has unknown bits`);
+    }
+    if (canonical && (fieldMaskLo !== canonicalFieldMask(kind) || fieldMaskHi !== 0)) {
+      throw new RangeError(`table ${kind} field mask 0x${hex32(fieldMaskHi).slice(2)}${hex32(fieldMaskLo).slice(2)} is not canonical`);
+    }
+    const rowCount = words[base + 4];
+    if (rowCount > UST1_MAX_ROWS_PER_TABLE) {
+      throw new RangeError(`table ${kind} row count ${rowCount} exceeds limit ${UST1_MAX_ROWS_PER_TABLE}`);
+    }
+    const rowsOffsetWords = words[base + 5];
+    directory[index] = { kind, tableVersion, fieldMaskLo, fieldMaskHi, rowCount, rowsOffsetWords };
+  }
+
+  const reader = makeWordReader(words, UST1_ROWS_BASE_OFFSET_WORDS, wordLen, canonical);
+  const tables = createSideTables();
+  for (const entry of directory) {
+    const expectedOffset = reader.cursor;
+    if (entry.rowsOffsetWords !== expectedOffset) {
+      throw new RangeError(`table ${entry.kind} rowsOffsetWords ${entry.rowsOffsetWords} != expected ${expectedOffset}`);
+    }
+    const minWords = minRowWords(entry.kind, entry.fieldMaskLo);
+    if (entry.rowCount > Math.floor(reader.remaining() / minWords)) {
+      throw new RangeError(`table ${entry.kind} row count ${entry.rowCount} cannot fit remaining words`);
+    }
+    const kind = SIDE_TABLE_KIND[entry.kind];
+    const rows = new Array(entry.rowCount);
+    for (let i = 0; i < entry.rowCount; i += 1) {
+      rows[i] = decodeRowWords(kind, reader, entry.fieldMaskLo);
+    }
+    tables[kind] = rows;
+  }
+
+  let strings;
+  if (hasPool) {
+    const expectedOffset = reader.cursor;
+    if (poolOffset !== expectedOffset) {
+      throw new RangeError(`string pool offset ${poolOffset} != expected ${expectedOffset}`);
+    }
+    const available = wordLen - reader.cursor;
+    if (poolWordCount > available) {
+      throw new RangeError(`string pool size ${poolWordCount} exceeds available ${available}`);
+    }
+    if (poolWordCount < available) {
+      throw new RangeError(`${available - poolWordCount} trailing word(s) after the last section`);
+    }
+    const pool = words.slice(reader.cursor, reader.cursor + poolWordCount);
+    strings = decodePool(pool, stringCount, canonical);
+  } else {
+    if (reader.cursor !== wordLen) {
+      throw new RangeError(`${wordLen - reader.cursor} trailing word(s) after the last section`);
+    }
+    strings = [];
+  }
+
+  validateTablesRows(tables, strings, false);
+
+  for (const entry of directory) {
+    const kind = SIDE_TABLE_KIND[entry.kind];
+    const rows = tables[kind];
+    const seen = new Set();
+    let previous = null;
+    for (let i = 0; i < rows.length; i += 1) {
+      const rowWords = encodeRowWords(kind, rows[i], entry.fieldMaskLo);
+      const key = rowWords.join(',');
+      if (seen.has(key)) {
+        throw new RangeError(`table ${entry.kind} row ${i} duplicates an earlier row`);
+      }
+      seen.add(key);
+      if (canonical) {
+        if (previous !== null && compareRowWords(previous, rowWords) >= 0) {
+          throw new RangeError(`table ${entry.kind} row ${i} is not in canonical ascending order`);
+        }
+        previous = rowWords;
+      }
+    }
+  }
+
+  return {
+    header: {
+      magic,
+      version,
+      schemaRev,
+      styleSchemaRev,
+      flags,
+      totalWords,
+      styleCount,
+      tableCount,
+      stringCount,
+      stringPoolOffsetWords: poolOffset,
+      stringPoolWordCount: poolWordCount,
+      tableDirOffsetWords: tableDirOffset,
+      tableDirWordCount: tableDirWords,
+      reserved0: 0,
+      checksum32: declaredChecksum,
+      reserved1: 0,
+    },
+    directory,
+    tables: publicTablesFromNormalized(tables),
+    strings,
+    styleCount,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Normalized rows -> public JS row shapes (ASV2-decode compatible)
+// ---------------------------------------------------------------------------
+
+function publicLength(len) {
+  const out = { value: len.value, unit: len.unit };
+  if (len.pxTerm !== 0 || len.unit === 8) out.pxTerm = len.pxTerm;
+  return out;
+}
+
+function publicAxis(axis) {
+  const out = { kind: axis.kind, keyword: axis.keyword, unit: axis.unit, value: axis.value };
+  if (axis.pxTerm !== 0 || axis.unit === 8) out.pxTerm = axis.pxTerm;
+  return out;
+}
+
+function publicGridLine(line) {
+  return { kind: line.kind, value: line.value, name: line.name };
+}
+
+function publicTrack(node) {
+  const out = {
+    kind: node.kind,
+    unit: node.unit,
+    value: node.value,
+    countKind: node.countKind,
+    count: node.count,
+    min: node.min === null ? null : publicTrack(node.min),
+    max: node.max === null ? null : publicTrack(node.max),
+    fitValue: node.fitValue === null ? null : publicTrack(node.fitValue),
+    tracks: node.tracks.map(publicTrack),
+    nameIds: node.nameIds.slice(),
+  };
+  if (node.pxTerm !== 0 || node.unit === 8) out.pxTerm = node.pxTerm;
+  return out;
+}
+
+function toPublicRow(kind, row) {
+  switch (kind) {
+    case 'gradients':
+      return {
+        kind: row.kind,
+        angle: publicLength(row.angle),
+        center: { x: publicLength(row.center.x), y: publicLength(row.center.y) },
+        end: { x: publicLength(row.end.x), y: publicLength(row.end.y) },
+        shape: row.shape,
+        sizeKind: row.sizeKind,
+        sizeX: publicLength(row.sizeX),
+        sizeY: publicLength(row.sizeY),
+        stops: row.stops.map((stop) => ({ offset: publicLength(stop.offset), color: stop.color.slice() })),
+      };
+    case 'shadows': {
+      const layers = row.layers.map((layer) => ({
+        offsetX: layer.offsetX,
+        offsetY: layer.offsetY,
+        blur: layer.blur,
+        spread: layer.spread,
+        color: layer.color.slice(),
+        inset: layer.inset,
+      }));
+      if (row.boxLayers === 0 && row.textLayers === 0) return { target: row.target, layers };
+      return { target: row.target, boxLayers: row.boxLayers, textLayers: row.textLayers, layers };
+    }
+    case 'transforms': {
+      const out = {
+        matrix: row.matrix.slice(),
+        originX: publicLength(row.originX),
+        originY: publicLength(row.originY),
+        originZ: publicLength(row.originZ),
+        translatePercentX: row.translatePercentX,
+        translatePercentY: row.translatePercentY,
+        perspective: publicLength(row.perspective),
+      };
+      if (row.translatePercentCrossX !== 0 || row.translatePercentCrossY !== 0) {
+        out.translatePercentCrossX = row.translatePercentCrossX;
+        out.translatePercentCrossY = row.translatePercentCrossY;
+      }
+      return out;
+    }
+    case 'clipShapes':
+      return {
+        kind: row.kind,
+        fillRule: row.fillRule,
+        points: row.points.map((point) => ({ x: publicLength(point.x), y: publicLength(point.y) })),
+        insetTop: publicLength(row.insetTop),
+        insetRight: publicLength(row.insetRight),
+        insetBottom: publicLength(row.insetBottom),
+        insetLeft: publicLength(row.insetLeft),
+        roundHorizontal: row.roundHorizontal.map(publicLength),
+        roundVertical: row.roundVertical.map(publicLength),
+        radius: publicAxis(row.radius),
+        radiusX: publicAxis(row.radiusX),
+        radiusY: publicAxis(row.radiusY),
+        positionX: publicAxis(row.positionX),
+        positionY: publicAxis(row.positionY),
+        refBoxX: row.refBoxX,
+        refBoxY: row.refBoxY,
+        refBoxW: row.refBoxW,
+        refBoxH: row.refBoxH,
+      };
+    case 'filters':
+    case 'backdropFilters':
+      return {
+        steps: row.steps.map((step) => ({
+          kind: step.kind,
+          value: step.value,
+          resourceId: step.resourceId,
+          shadowRef: step.shadowRef,
+          offsetX: step.offsetX,
+          offsetY: step.offsetY,
+          blur: step.blur,
+          color: step.color.slice(),
+        })),
+      };
+    case 'backgroundLayers':
+      return {
+        layers: row.layers.map((layer) => ({
+          kind: layer.kind,
+          color: layer.color.slice(),
+          gradientRef: layer.gradientRef,
+          imageRef: layer.imageRef,
+          sizeKind: layer.sizeKind,
+          sizeX: publicLength(layer.sizeX),
+          sizeY: publicLength(layer.sizeY),
+          positionX: publicAxis(layer.positionX),
+          positionY: publicAxis(layer.positionY),
+          repeatX: layer.repeatX,
+          repeatY: layer.repeatY,
+          clip: layer.clip,
+          origin: layer.origin,
+          attachment: layer.attachment,
+        })),
+      };
+    case 'gridTracks': {
+      const out = (row.columnTracks.length === 0 && row.rowTracks.length === 0)
+        ? { axis: row.axis, tracks: row.tracks.map(publicTrack) }
+        : {
+          axis: row.axis,
+          tracks: row.tracks.map(publicTrack),
+          columnTracks: row.columnTracks.map(publicTrack),
+          rowTracks: row.rowTracks.map(publicTrack),
+        };
+      const lineSet = (line) => line.kind !== 0 || line.value !== 0 || line.name !== 0;
+      const hasExt = row.autoFlow !== 0
+        || lineSet(row.columnStart) || lineSet(row.columnEnd)
+        || lineSet(row.rowStart) || lineSet(row.rowEnd)
+        || row.templateAreas !== 0 || row.area !== 0 || row.flags !== 0;
+      if (hasExt) {
+        out.autoFlow = row.autoFlow;
+        out.columnStart = publicGridLine(row.columnStart);
+        out.columnEnd = publicGridLine(row.columnEnd);
+        out.rowStart = publicGridLine(row.rowStart);
+        out.rowEnd = publicGridLine(row.rowEnd);
+        out.templateAreas = row.templateAreas;
+        out.area = row.area;
+        out.flags = row.flags;
+      }
+      return out;
+    }
+    case 'animations':
+      return {
+        entries: row.entries.map((entry) => ({
+          entryKind: entry.entryKind,
+          keyframesRef: entry.keyframesRef,
+          propertyId: entry.propertyId,
+          duration: entry.duration,
+          delay: entry.delay,
+          easingKind: entry.easingKind,
+          easingKeyword: entry.easingKeyword,
+          bezierX1: entry.bezierX1,
+          bezierY1: entry.bezierY1,
+          bezierX2: entry.bezierX2,
+          bezierY2: entry.bezierY2,
+          stepsCount: entry.stepsCount,
+          stepsPosition: entry.stepsPosition,
+          iterationKind: entry.iterationKind,
+          iterationCount: entry.iterationCount,
+          direction: entry.direction,
+          fillMode: entry.fillMode,
+          playState: entry.playState,
+          easingStops: entry.easingStops.slice(),
+        })),
+      };
+    case 'textExtras': {
+      const out = {
+        hasTextStroke: row.hasTextStroke,
+        textStrokeWidth: row.textStrokeWidth,
+        textStrokeColor: row.textStrokeColor.slice(),
+        hasTextFillColor: row.hasTextFillColor,
+        textFillColor: row.textFillColor.slice(),
+        fontVariantNumericMask: row.fontVariantNumericMask,
+        fontFamilyId: row.fontFamilyId,
+        fontStyle: row.fontStyle,
+        whiteSpace: row.whiteSpace,
+        wordBreak: row.wordBreak,
+        overflowWrap: row.overflowWrap,
+      };
+      if (row.flexBasisKind !== 0 || row.flexBasisValue !== 0 || row.flexBasisPxTerm !== 0) {
+        out.flexBasisKind = row.flexBasisKind;
+        out.flexBasisValue = row.flexBasisValue;
+        out.flexBasisPxTerm = row.flexBasisPxTerm;
+      }
+      if (row.fontChainId !== 0) out.fontChainId = row.fontChainId;
+      return out;
+    }
+    case 'tableStyles':
+      return {
+        tableLayout: row.tableLayout,
+        borderCollapse: row.borderCollapse,
+        borderSpacingX: publicLength(row.borderSpacingX),
+        borderSpacingY: publicLength(row.borderSpacingY),
+        borderSpacingCount: row.borderSpacingCount,
+        captionSide: row.captionSide,
+        emptyCells: row.emptyCells,
+      };
+    case 'images':
+      return {
+        resourceId: row.resourceId,
+        intrinsicWidth: row.intrinsicWidth,
+        intrinsicHeight: row.intrinsicHeight,
+        objectFit: row.objectFit,
+        objectPositionX: publicAxis(row.objectPositionX),
+        objectPositionY: publicAxis(row.objectPositionY),
+      };
+    default:
+      throw new TypeError(`unknown side table kind ${describeValue(kind)}`);
+  }
+}
+
+function publicTablesFromNormalized(tables) {
+  const out = createSideTables();
+  for (const kind of SIDE_TABLE_KIND) {
+    out[kind] = tables[kind].map((row) => toPublicRow(kind, row));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Public codec API
+// ---------------------------------------------------------------------------
+
+function prefixError(prefix, err) {
+  if (err instanceof TypeError || err instanceof RangeError) {
+    if (typeof err.message === 'string' && err.message.startsWith(`${prefix}:`)) return err;
+    const Ctor = err instanceof TypeError ? TypeError : RangeError;
+    return new Ctor(`${prefix}: ${err.message}`);
+  }
+  return err;
+}
+
+function encodeUst1Internal(input, options) {
+  if (options !== undefined && !isPlainRecord(options)) {
+    throw new TypeError('options must be a plain object');
+  }
+  const opts = options || {};
+  if (opts.canonical !== undefined && typeof opts.canonical !== 'boolean') {
+    throw new TypeError('options.canonical must be a boolean');
+  }
+  const canonical = opts.canonical === true;
+  if (!isPlainRecord(input)) {
+    throw new TypeError(`input must be a plain object, got ${describeValue(input)}`);
+  }
+  let tablesRaw;
+  let stringsRaw;
+  let styleCountRaw;
+  let hasTablesKey = false;
+  try {
+    hasTablesKey = OWN.call(input, 'tables');
+  } catch {
+    throw new TypeError('input could not be inspected');
+  }
+  if (hasTablesKey) {
+    tablesRaw = input.tables;
+    stringsRaw = opts.strings !== undefined
+      ? opts.strings
+      : (OWN.call(input, 'strings') ? input.strings : undefined);
+    styleCountRaw = opts.styleCount !== undefined
+      ? opts.styleCount
+      : (OWN.call(input, 'styleCount') ? input.styleCount : 0);
+  } else {
+    tablesRaw = input;
+    stringsRaw = opts.strings;
+    styleCountRaw = opts.styleCount !== undefined ? opts.styleCount : 0;
+  }
+  const styleCount = styleCountRaw === undefined ? 0 : normalizeU32Value(styleCountRaw, 'styleCount');
+  const tables = normalizeTables(tablesRaw);
+  const strings = normalizeStrings(stringsRaw);
+  if (canonical) {
+    const doc = { tables, strings, styleCount };
+    validateDocument(doc, false);
+    const canon = canonicalizeDocument(doc);
+    validateDocument(canon, true);
+    return buildUst1Stream(canon, true);
+  }
+  const doc = { tables, strings, styleCount };
+  validateDocument(doc, true);
+  return buildUst1Stream(doc, false);
+}
+
+/**
+ * Encode a UST1 stream. `input` is either a side-tables container (12 kinds)
+ * with string pool ids via `options.strings`, or a doc object
+ * `{ tables, strings, styleCount }` (a decoded UST1 object is accepted).
+ * String pool arrays are 0-based (`StringId = index + 1`).
+ *
+ * @param {object} input
+ * @param {{ strings?: string[], styleCount?: number, canonical?: boolean }} [options]
+ * @returns {Uint8Array}
+ */
+export function encodeUst1(input, options) {
+  try {
+    return encodeUst1Internal(input, options);
+  } catch (err) {
+    throw prefixError('encodeUst1', err);
+  }
+}
+
+/**
+ * Strictly decode and validate a UST1 stream.
+ *
+ * @param {Uint8Array|ArrayBuffer} input
+ * @returns {{header: object, directory: object[], tables: object, strings: string[], styleCount: number}}
+ */
+export function decodeUst1(input) {
+  try {
+    if (input === undefined || input === null) {
+      throw new TypeError('expected a Uint8Array or ArrayBuffer');
+    }
+    const bytes = toByteView(input);
+    return decodeUst1Bytes(bytes);
+  } catch (err) {
+    throw prefixError('decodeUst1', err);
+  }
+}
+
+/**
+ * Decode with clear semantics: a zero-length stream maps to null (clear),
+ * while any non-empty malformed stream throws.
+ *
+ * @param {Uint8Array|ArrayBuffer} input
+ * @returns {object|null}
+ */
+export function decodeUst1Clearable(input) {
+  try {
+    if (input === undefined || input === null) {
+      throw new TypeError('expected a Uint8Array or ArrayBuffer');
+    }
+    const bytes = toByteView(input);
+    if (bytes.length === 0) return null;
+    return decodeUst1Bytes(bytes);
+  } catch (err) {
+    throw prefixError('decodeUst1Clearable', err);
+  }
+}
+
+/**
+ * Non-throwing validation report: decodes strictly and reports the first
+ * error string when invalid.
+ *
+ * @param {Uint8Array|ArrayBuffer} input
+ * @returns {{valid: boolean, errors: string[], header?: object, directory?: object[], decoded?: object}}}
+ */
+export function validateUst1(input) {
+  try {
+    const decoded = decodeUst1(input);
+    return {
+      valid: true,
+      errors: [],
+      header: decoded.header,
+      directory: decoded.directory,
+      decoded,
+    };
+  } catch (err) {
+    return {
+      valid: false,
+      errors: [err instanceof Error ? err.message : String(err)],
+      header: null,
+      directory: null,
+      decoded: null,
+    };
+  }
+}
+
+/**
+ * Resolve a StringId against a decoded UST1 payload or a raw strings array.
+ * 0 maps to null; out-of-range ids throw.
+ *
+ * @param {object|string[]} source decoded UST1 object or strings array
+ * @param {number} stringId
+ * @returns {string|null}
+ */
+export function getUst1String(source, stringId) {
+  let strings = null;
+  if (Array.isArray(source)) strings = source;
+  else if (isPlainRecord(source) && Array.isArray(source.strings)) strings = source.strings;
+  if (strings === null) {
+    throw new TypeError('getUst1String: expected a strings array or decoded UST1 object');
+  }
+  if (typeof stringId !== 'number' || !Number.isInteger(stringId) || stringId < 0 || stringId > U32_MAX) {
+    throw new RangeError('getUst1String: stringId must be a u32');
+  }
+  if (stringId === 0) return null;
+  if (stringId > strings.length) {
+    throw new RangeError(`getUst1String: stringId ${stringId} out of range (limit ${strings.length})`);
+  }
+  return strings[stringId - 1];
+}
+
+// ---------------------------------------------------------------------------
+// ASV2 <-> UST1 translator
+// ---------------------------------------------------------------------------
+
+const STRING_POOL_CATEGORIES = Object.freeze([
+  'resources',
+  'fontFamilies',
+  'keyframes',
+  'properties',
+  'gridLineNames',
+]);
+
+const GRID_EXTENSION_ROW_KEYS = Object.freeze([
+  'autoFlow', 'columnStart', 'columnEnd', 'rowStart', 'rowEnd',
+  'templateAreas', 'area', 'flags',
+]);
+
+function insertPoolEntry(entry, id, text, label) {
+  if (entry.byId.has(id)) {
+    if (entry.byId.get(id) !== text) throw new RangeError(`${label} defines id ${id} twice`);
+    return;
+  }
+  entry.byId.set(id, text);
+  if (entry.byString.has(text)) {
+    const existing = entry.byString.get(text);
+    if (existing !== id) entry.ambiguous.add(text);
+  } else {
+    entry.byString.set(text, id);
+  }
+}
+
+function normalizeStringPool(pool, category) {
+  if (pool === undefined || pool === null) return null;
+  const label = `stringPools.${category}`;
+  const entry = { byId: new Map(), byString: new Map(), ambiguous: new Set() };
+  if (Array.isArray(pool)) {
+    for (let id = 1; id < pool.length; id += 1) {
+      const value = pool[id];
+      if (value === undefined) continue;
+      if (typeof value !== 'string') {
+        throw new TypeError(`${label}[${id}] must be a string, got ${describeValue(value)}`);
+      }
+      insertPoolEntry(entry, id, value, label);
+    }
+    return entry;
+  }
+  if (pool instanceof Map) {
+    for (const [id, value] of pool) {
+      if (typeof id !== 'number' || !Number.isInteger(id) || id < 1 || id > U32_MAX) {
+        throw new RangeError(`${label} map key ${describeValue(id)} must be a 1-based u32 id`);
+      }
+      if (typeof value !== 'string') {
+        throw new TypeError(`${label}[${id}] must be a string, got ${describeValue(value)}`);
+      }
+      insertPoolEntry(entry, id, value, label);
+    }
+    return entry;
+  }
+  if (isPlainRecord(pool)) {
+    for (const key of Object.keys(pool)) {
+      if (!/^[1-9][0-9]*$/.test(key)) {
+        throw new RangeError(`${label} object key ${JSON.stringify(key)} must be a 1-based u32 id`);
+      }
+      const id = Number(key);
+      if (id > U32_MAX) throw new RangeError(`${label} object key ${key} exceeds u32`);
+      const value = pool[key];
+      if (typeof value !== 'string') {
+        throw new TypeError(`${label}[${key}] must be a string, got ${describeValue(value)}`);
+      }
+      insertPoolEntry(entry, id, value, label);
+    }
+    return entry;
+  }
+  throw new TypeError(`${label} must be an array, Map, or plain object`);
+}
+
+function buildStringPoolAccessor(pools) {
+  const accessor = {};
+  if (pools === undefined || pools === null) {
+    for (const category of STRING_POOL_CATEGORIES) accessor[category] = null;
+    return accessor;
+  }
+  if (!isPlainRecord(pools)) {
+    throw new TypeError('options.stringPools must be a plain object');
+  }
+  for (const key of Object.keys(pools)) {
+    if (!STRING_POOL_CATEGORIES.includes(key)) {
+      throw new TypeError(`unknown stringPools category ${describeValue(key)}`);
+    }
+  }
+  for (const category of STRING_POOL_CATEGORIES) {
+    accessor[category] = normalizeStringPool(pools[category], category);
+  }
+  return accessor;
+}
+
+function forwardResolveString(accessor, category, id, label) {
+  if (id === 0) return null;
+  const pool = accessor[category];
+  if (pool === null) {
+    throw new RangeError(`${label}: stringPools.${category} is required for id ${id}`);
+  }
+  const text = pool.byId.get(id);
+  if (text === undefined) {
+    throw new RangeError(`${label}: stringPools.${category}[${id}] is not defined`);
+  }
+  return text;
+}
+
+function reverseLookupStringId(accessor, strings, category, stringId, label) {
+  if (stringId === 0) return 0;
+  if (stringId > strings.length) {
+    throw new RangeError(`${label}: StringId ${stringId} exceeds stringCount ${strings.length}`);
+  }
+  const text = strings[stringId - 1];
+  const pool = accessor[category];
+  if (pool === null) {
+    throw new RangeError(`${label}: stringPools.${category} is required for string ${JSON.stringify(text)}`);
+  }
+  if (pool.ambiguous.has(text)) {
+    throw new RangeError(`${label}: stringPools.${category} maps ${JSON.stringify(text)} to multiple ids`);
+  }
+  const id = pool.byString.get(text);
+  if (id === undefined) {
+    throw new RangeError(`${label}: stringPools.${category} has no id for string ${JSON.stringify(text)}`);
+  }
+  return id;
+}
+
+function mapTrackNameIdsForward(node, intern) {
+  for (let i = 0; i < node.nameIds.length; i += 1) {
+    node.nameIds[i] = intern('gridLineNames', node.nameIds[i]);
+  }
+  if (node.min !== null && node.min !== undefined) mapTrackNameIdsForward(node.min, intern);
+  if (node.max !== null && node.max !== undefined) mapTrackNameIdsForward(node.max, intern);
+  if (node.fitValue !== null && node.fitValue !== undefined) mapTrackNameIdsForward(node.fitValue, intern);
+  if (Array.isArray(node.tracks)) {
+    for (const child of node.tracks) mapTrackNameIdsForward(child, intern);
+  }
+}
+
+function mapTrackNameIdsReverse(node, lookup) {
+  for (let i = 0; i < node.nameIds.length; i += 1) {
+    node.nameIds[i] = lookup('gridLineNames', node.nameIds[i]);
+  }
+  if (node.min !== null && node.min !== undefined) mapTrackNameIdsReverse(node.min, lookup);
+  if (node.max !== null && node.max !== undefined) mapTrackNameIdsReverse(node.max, lookup);
+  if (node.fitValue !== null && node.fitValue !== undefined) mapTrackNameIdsReverse(node.fitValue, lookup);
+  if (Array.isArray(node.tracks)) {
+    for (const child of node.tracks) mapTrackNameIdsReverse(child, lookup);
+  }
+}
+
+function asv2ToUst1Internal(input, options) {
+  if (options !== undefined && !isPlainRecord(options)) {
+    throw new TypeError('options must be a plain object');
+  }
+  const opts = options || {};
+  let tables;
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
+    tables = decodeSideTablesV2(toByteView(input));
+  } else if (isPlainRecord(input)) {
+    const errors = collectSideTablesErrors(input);
+    if (errors.length > 0) throw new RangeError(`invalid ASV2 tables: ${errors[0]}`);
+    tables = input;
+  } else {
+    throw new TypeError('input must be ASV2 bytes (Uint8Array/ArrayBuffer) or a side-tables container');
+  }
+  const accessor = buildStringPoolAccessor(opts.stringPools);
+  const poolStrings = [];
+  const stringToId = new Map();
+  const intern = (category, id) => {
+    if (id === 0) return 0;
+    const text = forwardResolveString(accessor, category, id, 'asv2ToUst1');
+    const existing = stringToId.get(text);
+    if (existing !== undefined) return existing;
+    poolStrings.push(text);
+    const newId = poolStrings.length;
+    stringToId.set(text, newId);
+    return newId;
+  };
+  const outTables = createSideTables();
+  for (const kind of SIDE_TABLE_KIND) {
+    const rows = tables[kind];
+    const outRows = new Array(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = cloneSideRow(rows[i]);
+      switch (kind) {
+        case 'images':
+          row.resourceId = intern('resources', row.resourceId);
+          break;
+        case 'filters':
+        case 'backdropFilters':
+          for (const step of row.steps) step.resourceId = intern('resources', step.resourceId);
+          break;
+        case 'textExtras':
+          row.fontFamilyId = intern('fontFamilies', row.fontFamilyId);
+          break;
+        case 'animations':
+          for (const entry of row.entries) {
+            entry.keyframesRef = intern('keyframes', entry.keyframesRef);
+            entry.propertyId = intern('properties', entry.propertyId);
+          }
+          break;
+        case 'gridTracks': {
+          for (const node of row.tracks) mapTrackNameIdsForward(node, intern);
+          if (Array.isArray(row.columnTracks)) {
+            for (const node of row.columnTracks) mapTrackNameIdsForward(node, intern);
+          }
+          if (Array.isArray(row.rowTracks)) {
+            for (const node of row.rowTracks) mapTrackNameIdsForward(node, intern);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      outRows[i] = row;
+    }
+    outTables[kind] = outRows;
+  }
+  const styleCount = opts.styleCount === undefined ? 0 : opts.styleCount;
+  return encodeUst1Internal(
+    { tables: outTables, strings: poolStrings, styleCount },
+    { canonical: opts.canonical === true },
+  );
+}
+
+/**
+ * Translate ASV2 side-table bytes or a side-tables container to UST1 bytes.
+ * ASV2 numeric string ids are resolved through `options.stringPools`
+ * (`resources`, `fontFamilies`, `keyframes`, `properties`, `gridLineNames`;
+ * 1-based arrays / Maps / plain objects) into the self-contained UST1 pool.
+ *
+ * @param {Uint8Array|ArrayBuffer|object} input
+ * @param {{ stringPools?: object, canonical?: boolean, styleCount?: number }} [options]
+ * @returns {Uint8Array}
+ */
+export function asv2ToUst1(input, options) {
+  try {
+    return asv2ToUst1Internal(input, options);
+  } catch (err) {
+    throw prefixError('asv2ToUst1', err);
+  }
+}
+
+function ust1ToAsv2Internal(input, options) {
+  if (options !== undefined && !isPlainRecord(options)) {
+    throw new TypeError('options must be a plain object');
+  }
+  const opts = options || {};
+  let decoded;
+  if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
+    decoded = decodeUst1Bytes(toByteView(input));
+  } else if (isPlainRecord(input) && isPlainRecord(input.tables) && Array.isArray(input.strings)) {
+    for (const kind of SIDE_TABLE_KIND) {
+      if (!Array.isArray(input.tables[kind])) {
+        throw new TypeError(`decoded UST1 input is missing tables.${kind}`);
+      }
+    }
+    decoded = input;
+  } else {
+    throw new TypeError('input must be UST1 bytes (Uint8Array/ArrayBuffer) or a decoded UST1 object');
+  }
+  const accessor = buildStringPoolAccessor(opts.stringPools);
+  const strings = decoded.strings;
+  const lookup = (category, stringId) => reverseLookupStringId(accessor, strings, category, stringId, 'ust1ToAsv2');
+  const outTables = createSideTables();
+  for (const kind of SIDE_TABLE_KIND) {
+    const rows = decoded.tables[kind];
+    const outRows = new Array(rows.length);
+    for (let i = 0; i < rows.length; i += 1) {
+      const src = rows[i];
+      if (kind === 'gridTracks') {
+        for (const key of GRID_EXTENSION_ROW_KEYS) {
+          if (OWN.call(src, key)) {
+            throw new RangeError(`gridTracks row ${i} carries UST1 extended field ${key} not representable in ASV2`);
+          }
+        }
+      }
+      if (kind === 'textExtras' && OWN.call(src, 'fontChainId')) {
+        throw new RangeError(`textExtras row ${i} carries UST1 fontChainId not representable in ASV2`);
+      }
+      const row = cloneSideRow(src);
+      switch (kind) {
+        case 'images':
+          row.resourceId = lookup('resources', row.resourceId);
+          break;
+        case 'filters':
+        case 'backdropFilters':
+          for (const step of row.steps) step.resourceId = lookup('resources', step.resourceId);
+          break;
+        case 'textExtras':
+          row.fontFamilyId = lookup('fontFamilies', row.fontFamilyId);
+          break;
+        case 'animations':
+          for (const entry of row.entries) {
+            entry.keyframesRef = lookup('keyframes', entry.keyframesRef);
+            entry.propertyId = lookup('properties', entry.propertyId);
+          }
+          break;
+        case 'gridTracks': {
+          for (const node of row.tracks) mapTrackNameIdsReverse(node, lookup);
+          if (Array.isArray(row.columnTracks)) {
+            for (const node of row.columnTracks) mapTrackNameIdsReverse(node, lookup);
+          }
+          if (Array.isArray(row.rowTracks)) {
+            for (const node of row.rowTracks) mapTrackNameIdsReverse(node, lookup);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      outRows[i] = row;
+    }
+    outTables[kind] = outRows;
+  }
+  return encodeSideTablesV2(outTables, { canonical: opts.canonical === true });
+}
+
+/**
+ * Translate UST1 bytes (or a decoded UST1 object) back to ASV2 bytes.
+ * Every referenced UST1 string must resolve through `options.stringPools`
+ * to its ASV2 numeric id. UST1-only gridTracks extension fields and
+ * textExtras.fontChainId are rejected fail-closed.
+ *
+ * @param {Uint8Array|ArrayBuffer|object} input
+ * @param {{ stringPools?: object, canonical?: boolean }} [options]
+ * @returns {Uint8Array}
+ */
+export function ust1ToAsv2(input, options) {
+  try {
+    return ust1ToAsv2Internal(input, options);
+  } catch (err) {
+    throw prefixError('ust1ToAsv2', err);
+  }
+}
