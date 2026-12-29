@@ -295,16 +295,20 @@
  * checked against paired legacy handles/extras — including structured animation/transition
  * entries decoded and compared against the extras `animation`/`transition` shorthand strings),
  * paint/font/layout words and typed side rows (textExtras, shadows, filters,
- * backdropFilters, images, transforms, backgroundLayers, gradients, animations) are preferred, with
- * the legacy record/extras/side tables as fallback for v2-null nodes and unrepresented fields
- * (clip-path resolved geometry, textOverflow/decoration/selection, mix-blend/isolation, radial
- * gradients with authored descriptor, conic gradients). A v2-only input (no extras record at all)
- * trusts the animations row as the sole source, like every other side row. `buildRenderPlan` also
- * accepts optional `styleRecordV2Of(node, pseudo)` and `styleRecordV2SideTables` (or `sideTablesV2`)
- * inputs and reads the resolver-stamped `node.styleRecordV2` when no provider is given; explicit
- * `boxExtrasOf` /
- * `backgroundLayersOf` values keep their legacy precedence where paint-time recovery can override
- * the resolver snapshot (backdrop-filter, background layers, blend/isolation).
+ * backdropFilters, images, transforms, backgroundLayers, gradients, animations, clipShapes) are
+ * preferred once the record+tables are accepted (M172): a row that is present and decodes owns its
+ * style field (symbolic clip-path shape, filter, backdrop-filter, box/text shadows,
+ * animation/transition shorthand + structured records, transform/transform-origin, background
+ * layers), and the BoxExtras/extras reads for it are skipped; an absent (word 0) or undecodable row
+ * keeps the legacy record/extras/side-table/provider fallback, which assembly recovery and the
+ * display-list providers rely on. Unrepresented fields stay on the legacy path (clip-path resolved
+ * geometry, textOverflow/decoration/selection, mix-blend/isolation, backgroundClip, textGradient,
+ * radial gradients with authored descriptor, conic gradients). A v2-only input (no extras record at
+ * all) trusts a present row as the sole source. `buildRenderPlan` also accepts optional
+ * `styleRecordV2Of(node, pseudo)` and `styleRecordV2SideTables` (or `sideTablesV2`) inputs and reads
+ * the resolver-stamped `node.styleRecordV2` when no provider is given; explicit `boxExtrasOf` /
+ * `backgroundLayersOf` values supply the fallback for absent/undecodable rows and the residual
+ * blend/isolation fields.
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
  * the list field is absent/empty) supplies the chain, `fontFamily` only supplies the list when both are
  * absent and its parsed first name otherwise derives from the preserved list, so normalizing an
@@ -579,10 +583,13 @@ import {
   SIDE_V2_ANGLE_UNIT,
   SIDE_V2_AXIS_KIND,
   SIDE_V2_BG_LAYER_KIND,
+  SIDE_V2_CLIP_KIND,
+  SIDE_V2_CLIP_RADIUS_KEYWORD,
   SIDE_V2_EASING_KEYWORD,
   SIDE_V2_EASING_KIND,
   SIDE_V2_FILL_MODE,
   SIDE_V2_FILTER_KIND,
+  SIDE_V2_FILL_RULE,
   SIDE_V2_FONT_VARIANT_NUMERIC_BITS,
   SIDE_V2_GRADIENT_KIND,
   SIDE_V2_GRADIENT_SHAPE,
@@ -613,8 +620,11 @@ import {
   parseLength,
   parseShadowList,
   parseTransitionShorthand,
+  resolveClipPath,
   resolveLength,
   sampleAnimationProgress,
+  serializeAnimationShorthand,
+  serializeTransitionShorthand,
   splitTopLevel,
   splitValueTokens,
 } from '../air-style/values.mjs';
@@ -1483,6 +1493,18 @@ const V2_FILTER_TYPE_NAME = new Map([
   [SIDE_V2_FILTER_KIND.url, 'url'],
   [SIDE_V2_FILTER_KIND.dropShadow, 'drop-shadow'],
 ]);
+const V2_CLIP_KIND_NAME = new Map([
+  [SIDE_V2_CLIP_KIND.polygon, 'polygon'],
+  [SIDE_V2_CLIP_KIND.inset, 'inset'],
+  [SIDE_V2_CLIP_KIND.circle, 'circle'],
+  [SIDE_V2_CLIP_KIND.ellipse, 'ellipse'],
+]);
+const V2_CLIP_RADIUS_KEYWORD_NAME = new Map([
+  [SIDE_V2_CLIP_RADIUS_KEYWORD.closestSide, 'closest-side'],
+  [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestSide, 'farthest-side'],
+  [SIDE_V2_CLIP_RADIUS_KEYWORD.closestCorner, 'closest-corner'],
+  [SIDE_V2_CLIP_RADIUS_KEYWORD.farthestCorner, 'farthest-corner'],
+]);
 const LEGACY_TEXT_ALIGN_CODE_BY_NAME = Object.freeze({
   left: 0, center: 1, right: 2, justify: 3, start: 4, end: 5,
 });
@@ -1632,6 +1654,164 @@ function v2TransformRecordFromRow(row) {
   const cy = finiteOr(Number(row.translatePercentCrossY), 0);
   if (tx === 0 && ty === 0 && cx === 0 && cy === 0) return matrix;
   return { matrix, pctW: [tx, cy], pctH: [cx, ty] };
+}
+
+function v2ClipLengthToken(length) {
+  if (!length || typeof length !== 'object') return null;
+  const unit = length.unit >>> 0;
+  if (unit === SIDE_V2_UNIT.unset) return null;
+  if (unit === SIDE_V2_UNIT.linear) {
+    const pct = Number(length.value);
+    const px = Number(length.pxTerm);
+    if (!Number.isFinite(pct) || !Number.isFinite(px)) return undefined;
+    if (px === 0) return { type: 'length', value: pct, unit: '%' };
+    if (pct === 0) return { type: 'length', value: px, unit: 'px' };
+    const sign = px < 0 ? '-' : '+';
+    return { type: 'length', value: 0, unit: 'calc', expression: `calc(${pct}% ${sign} ${Math.abs(px)}px)` };
+  }
+  const unitName = V2_LENGTH_UNIT_NAME.get(unit);
+  if (unitName === undefined) return undefined;
+  const value = Number(length.value);
+  if (!Number.isFinite(value)) return undefined;
+  return { type: 'length', value, unit: unitName };
+}
+
+function v2ClipRadiusToken(row) {
+  if (!row || typeof row !== 'object') return undefined;
+  const kind = row.kind >>> 0;
+  if (kind === 1) return v2ClipLengthToken(row);
+  if (kind === 2) {
+    const keyword = V2_CLIP_RADIUS_KEYWORD_NAME.get(row.keyword >>> 0);
+    return keyword === undefined ? undefined : { type: 'keyword', value: keyword };
+  }
+  return null;
+}
+
+function v2ClipPositionToken(axis) {
+  if (!axis || typeof axis !== 'object') return undefined;
+  const kind = axis.kind >>> 0;
+  if (kind === SIDE_V2_AXIS_KIND.unset) return undefined;
+  if (kind === SIDE_V2_AXIS_KIND.keyword) {
+    const keyword = V2_POSITION_KEYWORD_NAME.get(axis.keyword >>> 0);
+    return keyword === undefined || keyword === 'unset' ? undefined : { type: 'keyword', value: keyword };
+  }
+  if (kind === SIDE_V2_AXIS_KIND.length) return v2ClipLengthToken(axis);
+  if (kind === SIDE_V2_AXIS_KIND.edgeOffset) {
+    const keyword = V2_POSITION_KEYWORD_NAME.get(axis.keyword >>> 0);
+    const offset = v2ClipLengthToken(axis);
+    if (keyword === undefined || keyword === 'unset' || offset === null || offset === undefined) return undefined;
+    return { type: 'offset', keyword, offset };
+  }
+  return undefined;
+}
+
+function clipPathFromV2Row(row) {
+  try {
+    if (!row || typeof row !== 'object') return undefined;
+    const kind = V2_CLIP_KIND_NAME.get(row.kind >>> 0);
+    if (kind === 'polygon') {
+      if (!Array.isArray(row.points) || row.points.length < 3) return undefined;
+      const points = [];
+      for (const point of row.points) {
+        if (!point || typeof point !== 'object') return undefined;
+        const x = v2ClipLengthToken(point.x);
+        const y = v2ClipLengthToken(point.y);
+        if (!x || !y) return undefined;
+        points.push({ x, y });
+      }
+      const fillRuleCode = row.fillRule >>> 0;
+      const fillRule = fillRuleCode === SIDE_V2_FILL_RULE.evenodd ? 'evenodd' : 'nonzero';
+      return { type: 'polygon', fillRule, points };
+    }
+    if (kind === 'inset') {
+      const top = v2ClipLengthToken(row.insetTop);
+      const right = v2ClipLengthToken(row.insetRight);
+      const bottom = v2ClipLengthToken(row.insetBottom);
+      const left = v2ClipLengthToken(row.insetLeft);
+      if (!top || !right || !bottom || !left) return undefined;
+      let round = null;
+      const horizontalRaw = Array.isArray(row.roundHorizontal) ? row.roundHorizontal : [];
+      const verticalRaw = Array.isArray(row.roundVertical) ? row.roundVertical : [];
+      if (horizontalRaw.length !== 0 && horizontalRaw.length !== 4) return undefined;
+      if (verticalRaw.length !== 0 && verticalRaw.length !== 4) return undefined;
+      if (horizontalRaw.length === 4) {
+        const horizontal = horizontalRaw.map((item) => v2ClipLengthToken(item));
+        if (horizontal.some((item) => !item)) return undefined;
+        let vertical = null;
+        if (verticalRaw.length === 4) {
+          vertical = verticalRaw.map((item) => v2ClipLengthToken(item));
+          if (vertical.some((item) => !item)) return undefined;
+        }
+        round = { horizontal, vertical };
+      }
+      return { type: 'inset', top, right, bottom, left, round };
+    }
+    if (kind === 'circle' || kind === 'ellipse') {
+      const positionX = v2ClipPositionToken(row.positionX);
+      const positionY = v2ClipPositionToken(row.positionY);
+      if (!positionX || !positionY) return undefined;
+      if (kind === 'circle') {
+        const radius = v2ClipRadiusToken(row.radius);
+        if (!radius) return undefined;
+        return { type: 'circle', radius, position: { x: positionX, y: positionY } };
+      }
+      const radiusX = v2ClipRadiusToken(row.radiusX);
+      const radiusY = v2ClipRadiusToken(row.radiusY);
+      if (!radiusX || !radiusY) return undefined;
+      return { type: 'ellipse', radiusX, radiusY, position: { x: positionX, y: positionY } };
+    }
+    return undefined;
+  } catch (_clipDecodeError) {
+    return undefined;
+  }
+}
+
+function v2ClipResolvedEqual(a, b) {
+  if (a === b) return true;
+  if (typeof a === 'number' || typeof b === 'number') {
+    return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-6;
+  }
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!v2ClipResolvedEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(b, key)) return false;
+    if (!v2ClipResolvedEqual(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function v2ClipPathsAgree(v2Shape, legacyShape) {
+  if (v2Shape === null || v2Shape === undefined) return legacyShape === null || legacyShape === undefined;
+  if (legacyShape === null || legacyShape === undefined) return false;
+  try {
+    if (JSON.stringify(v2Shape) === JSON.stringify(legacyShape)) return true;
+  } catch (_clipJsonError) {
+    // Fall through to geometric comparison.
+  }
+  try {
+    const box = {
+      width: 200,
+      height: 100,
+      viewport: { width: 200, height: 100 },
+      parentFontSize: 16,
+      rootFontSize: 16,
+    };
+    const a = resolveClipPath(v2Shape, box);
+    const b = resolveClipPath(legacyShape, box);
+    if (!a || !b) return false;
+    return v2ClipResolvedEqual(a, b);
+  } catch (_clipCompareError) {
+    return false;
+  }
 }
 
 function resolveStyleTransformSide(style, sideTables) {
@@ -2425,6 +2605,16 @@ function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) 
       }
     }
 
+    // clipShapes (word 111): decoded symbolic clip-path vs extras clipPath.
+    const clipShapeWord = words[SIDE_TABLE_REF_WORD.clipShapes] >>> 0;
+    if (tables && clipShapeWord !== 0) {
+      const clipState = v2RowState({ words, tables }, 'clipShapes');
+      if (!clipState || !clipState.available || !clipState.row) return false;
+      const v2Clip = clipPathFromV2Row(clipState.row);
+      if (v2Clip === undefined) return false;
+      if (extraBox && !v2ClipPathsAgree(v2Clip, extraBox.clipPath)) return false;
+    }
+
     // gradients (word 108): presence + reconstructed gradient vs GRAD_REF.
     const gradRefLegacy = readStyleU32(record, STYLE_U32.GRAD_REF);
     const gradWord = words[SIDE_TABLE_REF_WORD.gradients] >>> 0;
@@ -2721,6 +2911,33 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
   if (v2ctx && !v2WordsConsistentWithRecord(v2ctx.words, record, sideTables, extras, v2ctx.tables)) v2ctx = null;
   const vw = v2ctx ? v2ctx.words : null;
   const vt = v2ctx ? v2ctx.tables : null;
+  const v2OwnsRows = Boolean(v2ctx && vt);
+  // M172: each v2 row owns its style field only when the row is present and
+  // decodes; an absent (word 0) or undecodable row keeps the legacy
+  // BoxExtras/extras/provider fallback that assembly recovery relies on.
+  const clipRowState = v2RowState(v2ctx, 'clipShapes');
+  const filtersRowState = v2RowState(v2ctx, 'filters');
+  const backdropFiltersRowState = v2RowState(v2ctx, 'backdropFilters');
+  const shadowState = v2RowState(v2ctx, 'shadows');
+  const transformsState = v2RowState(v2ctx, 'transforms');
+  const backgroundLayersState = v2RowState(v2ctx, 'backgroundLayers');
+  const animationsState = v2RowState(v2ctx, 'animations');
+  const v2DecodedClip = v2OwnsRows && clipRowState && clipRowState.available && clipRowState.row
+    ? clipPathFromV2Row(clipRowState.row)
+    : undefined;
+  const v2ClipOwned = v2DecodedClip !== undefined && v2DecodedClip !== null;
+  const v2FilterChain = v2OwnsRows && filtersRowState && filtersRowState.available && filtersRowState.row
+    ? v2FilterChainFromRow(filtersRowState.row, vt)
+    : null;
+  const v2BackdropFilterChain = v2OwnsRows && backdropFiltersRowState && backdropFiltersRowState.available && backdropFiltersRowState.row
+    ? v2FilterChainFromRow(backdropFiltersRowState.row, vt)
+    : null;
+  const v2BackgroundLayersDecoded = v2OwnsRows && backgroundLayersState && backgroundLayersState.available && backgroundLayersState.row
+    ? legacyBackgroundLayersFromV2Row(backgroundLayersState.row, vt)
+    : undefined;
+  const v2AnimationStyle = v2OwnsRows && animationsState && animationsState.available && animationsState.row
+    ? v2AnimationStyleFromRow(animationsState.row, vt)
+    : null;
   const v2F = (word) => {
     if (!vw) return null;
     const value = readV2F32(vw, word);
@@ -2839,7 +3056,15 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
   // real resolver-produced element/pseudo record. Without this the whole
   // text-shadow list vanished on the StyleRecord path (glyph.textShadow
   // undefined). Missing/empty stays [] like defaultNormalizedStyle.
-  let textShadowRef = (() => {
+  let textShadowRef = [];
+  let shadowMeta = null;
+  if (shadowState && shadowState.available) {
+    const shadowSplit = v2ShadowLayerSplit(shadowState.row);
+    shadowMeta = { available: true, boxLayers: shadowSplit.box, textLayers: shadowSplit.text };
+    textShadowRef = normalizeTextShadowLayers({ textShadow: shadowSplit.text });
+  } else {
+    // Dead extras read guard (M172): only consult extras/side tables when the
+    // shadow row is unavailable; an available row (incl. word 0) owns the field.
     let layers = [];
     try {
       if (extras && typeof extras === 'object' && !Array.isArray(extras)) {
@@ -2860,14 +3085,7 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
         layers = [];
       }
     }
-    return layers;
-  })();
-  const shadowState = v2RowState(v2ctx, 'shadows');
-  let shadowMeta = null;
-  if (shadowState && shadowState.available) {
-    const shadowSplit = v2ShadowLayerSplit(shadowState.row);
-    shadowMeta = { available: true, boxLayers: shadowSplit.box, textLayers: shadowSplit.text };
-    textShadowRef = normalizeTextShadowLayers({ textShadow: shadowSplit.text });
+    textShadowRef = layers;
   }
   const boxFields = mergeBoxExtrasFields({
     objectFit: null,
@@ -2891,7 +3109,16 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
     textDecoration: null,
     selectionStyle: null,
     transformOrigin: null,
-  }, extras);
+  }, extras, {
+    skipV2OwnedFields: {
+      clipPath: v2ClipOwned,
+      filter: v2FilterChain !== null,
+      backdropFilter: v2BackdropFilterChain !== null,
+      animation: Boolean(v2AnimationStyle),
+      transition: Boolean(v2AnimationStyle),
+      backgroundLayers: v2BackgroundLayersDecoded !== undefined,
+    },
+  });
   const legacyBackdropBlur = Math.max(0, finiteOr(f(STYLE_U32.BACKDROP_BLUR), 0));
   const textExtrasRowValid = textExtrasAvailable && textExtrasRow !== null;
   let textStroke = boxFields.textStroke;
@@ -2908,30 +3135,30 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
       ? meaningfulFontVariantNumeric(v2FontVariantKeywords(textExtrasRow.fontVariantNumericMask))
       : null;
   }
-  let filter = boxFields.filter;
-  let backdropFilter = boxFields.backdropFilter;
-  let backdropBlur = boxFields.backdropBlur;
-  const filtersState = v2RowState(v2ctx, 'filters');
-  if (filtersState && filtersState.available) {
-    if (!filtersState.row) {
-      filter = [];
+  let clipPath = boxFields.clipPath;
+  let resolvedClipPath = boxFields.resolvedClipPath;
+  let clipBox = boxFields.clipBox;
+  if (v2ClipOwned) {
+    clipPath = v2DecodedClip;
+    if (boxFields.resolvedClipPath === null) {
+      resolvedClipPath = null;
+      clipBox = null;
     } else {
-      const chain = v2FilterChainFromRow(filtersState.row, vt);
-      if (chain !== null) filter = chain;
+      resolvedClipPath = boxFields.resolvedClipPath;
+      clipBox = boxFields.clipBox;
     }
   }
-  const backdropFiltersState = v2RowState(v2ctx, 'backdropFilters');
-  if (backdropFiltersState && backdropFiltersState.available && backdropFilter.length === 0) {
-    if (!backdropFiltersState.row) {
-      backdropFilter = [];
-      backdropBlur = legacyBackdropBlur;
-    } else {
-      const chain = v2FilterChainFromRow(backdropFiltersState.row, vt);
-      if (chain !== null) {
-        backdropFilter = chain;
-        backdropBlur = chain.length > 0 ? backdropBlurFromFilterChain(chain) : legacyBackdropBlur;
-      }
-    }
+  const filter = v2FilterChain !== null ? v2FilterChain : boxFields.filter;
+  let backdropFilter;
+  let backdropBlur;
+  if (v2BackdropFilterChain !== null) {
+    backdropFilter = v2BackdropFilterChain;
+    backdropBlur = v2BackdropFilterChain.length > 0
+      ? backdropBlurFromFilterChain(v2BackdropFilterChain)
+      : legacyBackdropBlur;
+  } else {
+    backdropFilter = boxFields.backdropFilter;
+    backdropBlur = boxFields.backdropBlur;
   }
   let objectFit = boxFields.objectFit;
   let objectPosition = boxFields.objectPosition;
@@ -2965,7 +3192,6 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
   }
   let transformOrigin = boxFields.transformOrigin;
   let transformMeta = null;
-  const transformsState = v2RowState(v2ctx, 'transforms');
   if (transformsState && transformsState.available) {
     const row = transformsState.row;
     if (!row) {
@@ -2989,7 +3215,6 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
     }
   }
   let backgroundLayersMeta = null;
-  const backgroundLayersState = v2RowState(v2ctx, 'backgroundLayers');
   if (backgroundLayersState && backgroundLayersState.available) {
     if (!backgroundLayersState.row) {
       backgroundLayersMeta = { available: true, layers: null };
@@ -2998,11 +3223,27 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
       if (layers !== undefined) backgroundLayersMeta = { available: true, layers };
     }
   }
-  let animationStyleMeta = null;
-  const animationsState = v2RowState(v2ctx, 'animations');
-  if (animationsState && animationsState.available && animationsState.row) {
-    const parsedAnimationStyle = v2AnimationStyleFromRow(animationsState.row, vt);
-    if (parsedAnimationStyle) animationStyleMeta = parsedAnimationStyle;
+  const animationStyleMeta = v2AnimationStyle;
+  let animation = boxFields.animation;
+  let transition = boxFields.transition;
+  if (animationStyleMeta) {
+    let rawAnimation = null;
+    let rawTransition = null;
+    if (extras && typeof extras === 'object' && !Array.isArray(extras)) {
+      try {
+        if (animationStyleMeta.animations.length > 0 && typeof extras.animation === 'string') rawAnimation = extras.animation;
+        if (animationStyleMeta.transitions.length > 0 && typeof extras.transition === 'string') rawTransition = extras.transition;
+      } catch (_rawShorthandError) {
+        rawAnimation = null;
+        rawTransition = null;
+      }
+    }
+    animation = rawAnimation !== null
+      ? rawAnimation
+      : (animationStyleMeta.animations.length > 0 ? serializeAnimationShorthand(animationStyleMeta.animations) : null);
+    transition = rawTransition !== null
+      ? rawTransition
+      : (animationStyleMeta.transitions.length > 0 ? serializeTransitionShorthand(animationStyleMeta.transitions) : null);
   }
   const style = {
     bgColor,
@@ -3048,14 +3289,14 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
     fontFamily: fontFamilyInfo.name,
     fontFamilyList: fontFamilyInfo.list,
     fontFamilyCss: fontFamilyInfo.css,
-    clipPath: boxFields.clipPath,
-    resolvedClipPath: boxFields.resolvedClipPath,
-    clipBox: boxFields.clipBox,
+    clipPath,
+    resolvedClipPath,
+    clipBox,
     filter,
     backdropFilter,
     fontVariantNumeric,
-    animation: boxFields.animation,
-    transition: boxFields.transition,
+    animation,
+    transition,
     backgroundClip: boxFields.backgroundClip,
     textFillColor,
     textStroke,
@@ -5165,6 +5406,12 @@ function structuredAnimationRecords(style) {
   if (raw === undefined && style.animationStyle && typeof style.animationStyle === 'object') {
     raw = style.animationStyle.animations;
   }
+  if (raw === undefined || raw === null) {
+    const meta = styleV2MetaOf(style);
+    if (meta && meta.animationStyle && Array.isArray(meta.animationStyle.animations) && meta.animationStyle.animations.length > 0) {
+      raw = meta.animationStyle.animations;
+    }
+  }
   if (raw === undefined || raw === null) return null;
   const list = Array.isArray(raw) ? raw : [raw];
   if (list.length === 0 || !list.every((r) => r && typeof r === 'object' && !Array.isArray(r))) return null;
@@ -5340,7 +5587,7 @@ export function sampleAnimatedStyle(input = {}) {
   if (!resolvedStaticTransform && style.transform !== undefined && style.transform !== null) {
     resolvedStaticTransform = normalizeMatrix(style.transform);
   }
-  if (!resolvedStaticTransform && style.transformRef !== undefined && style.transformRef !== null) {
+  if (!resolvedStaticTransform) {
     try {
       resolvedStaticTransform = normalizeMatrix(resolveStyleTransformSide(style, input.sideTables));
     } catch (_refError) {
@@ -5643,9 +5890,7 @@ function captureTransitionComputed(style, sideTables) {
   let matrix = null;
   try {
     if (style.transform !== undefined && style.transform !== null) matrix = normalizeMatrix(style.transform);
-    if (!matrix && style.transformRef !== undefined && style.transformRef !== null) {
-      matrix = normalizeMatrix(resolveStyleTransformSide(style, sideTables));
-    }
+    if (!matrix) matrix = normalizeMatrix(resolveStyleTransformSide(style, sideTables));
   } catch (_transitionTransformError) {
     matrix = null;
   }
@@ -5821,6 +6066,11 @@ function resolveTransitionRecordsForStyle(style, structured) {
     if (style.transitions !== undefined) rawStructured = style.transitions;
     else if (style.transitionStyle && typeof style.transitionStyle === 'object' && style.transitionStyle.transitions !== undefined) {
       rawStructured = style.transitionStyle.transitions;
+    } else {
+      const meta = styleV2MetaOf(style);
+      if (meta && meta.animationStyle && Array.isArray(meta.animationStyle.transitions) && meta.animationStyle.transitions.length > 0) {
+        rawStructured = meta.animationStyle.transitions;
+      }
     }
   }
   if (rawStructured !== null && rawStructured !== undefined) {
@@ -6060,27 +6310,40 @@ export function normalizeTextFillColor(value) {
   return color.slice();
 }
 
-export function normalizeBoxExtras(raw) {
+export function normalizeBoxExtras(raw, options) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  // M172: per-field skip flags for v2 row-owned fields; transforms/background
+  // layer ownership is decided per row so an absent v2 row keeps the legacy
+  // BoxExtras fallback (assembly clip/backdrop/background recovery relies on it).
+  const skip = options && options.skipV2OwnedFields && typeof options.skipV2OwnedFields === 'object'
+    ? options.skipV2OwnedFields : null;
+  const skipClipPath = Boolean(skip && skip.clipPath);
+  const skipFilter = Boolean(skip && skip.filter);
+  const skipBackdropFilter = Boolean(skip && skip.backdropFilter);
+  const skipAnimation = Boolean(skip && skip.animation);
+  const skipTransition = Boolean(skip && skip.transition);
+  const skipBackgroundLayers = Boolean(skip && skip.backgroundLayers);
   const objectFitRaw = raw.objectFit !== undefined ? raw.objectFit : raw.object_fit;
   const objectPositionRaw = raw.objectPosition !== undefined ? raw.objectPosition : raw.object_position;
   const fontVariantNumericRaw = raw.fontVariantNumeric !== undefined ? raw.fontVariantNumeric : raw.font_variant_numeric;
-  const backgroundLayersRaw = raw.backgroundLayers !== undefined ? raw.backgroundLayers : raw.background_layers;
+  const backgroundLayersRaw = skipBackgroundLayers
+    ? null
+    : (raw.backgroundLayers !== undefined ? raw.backgroundLayers : raw.background_layers);
   const transformOriginRaw = raw.transformOrigin !== undefined ? raw.transformOrigin : raw.transform_origin;
   return {
     objectFit: normalizeObjectFit(objectFitRaw),
     objectPosition: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
-    clipPath: raw.clipPath && typeof raw.clipPath === 'object' && !Array.isArray(raw.clipPath) ? cloneExtraValue(raw.clipPath) : null,
+    clipPath: !skipClipPath && raw.clipPath && typeof raw.clipPath === 'object' && !Array.isArray(raw.clipPath) ? cloneExtraValue(raw.clipPath) : null,
     resolvedClipPath: raw.resolvedClipPath && typeof raw.resolvedClipPath === 'object' && !Array.isArray(raw.resolvedClipPath) ? cloneExtraValue(raw.resolvedClipPath) : null,
     clipBox: raw.clipBox && typeof raw.clipBox === 'object' && !Array.isArray(raw.clipBox) ? cloneExtraValue(raw.clipBox) : null,
-    filter: normalizeFilterChain(raw.filter),
-    backdropFilter: normalizeFilterChain(raw.backdropFilter !== undefined ? raw.backdropFilter : raw.backdrop_filter),
+    filter: skipFilter ? [] : normalizeFilterChain(raw.filter),
+    backdropFilter: skipBackdropFilter ? [] : normalizeFilterChain(raw.backdropFilter !== undefined ? raw.backdropFilter : raw.backdrop_filter),
     fontVariantNumeric: Array.isArray(fontVariantNumericRaw)
       ? fontVariantNumericRaw.filter((keyword) => typeof keyword === 'string')
       : null,
-    animation: typeof raw.animation === 'string' ? raw.animation : null,
-    transition: typeof raw.transition === 'string' ? raw.transition : null,
-    backgroundLayers: Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
+    animation: !skipAnimation && typeof raw.animation === 'string' ? raw.animation : null,
+    transition: !skipTransition && typeof raw.transition === 'string' ? raw.transition : null,
+    backgroundLayers: !skipBackgroundLayers && Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
     // M791-R2: no `textGradient` key here. The strict contracts validator does not declare a
     // BoxExtras field by that name, so emitting it (cloned or null) breaks strict validation of
     // legitimate normalized output (M775). The clipped-text glyph fill still resolves an explicit
@@ -6123,8 +6386,11 @@ function meaningfulFontVariantNumeric(value) {
   return keywords;
 }
 
-function mergeBoxExtrasFields(explicit, extras) {
-  const box = normalizeBoxExtras(extras);
+function mergeBoxExtrasFields(explicit, extras, options) {
+  const skip = options && options.skipV2OwnedFields && typeof options.skipV2OwnedFields === 'object'
+    ? options.skipV2OwnedFields : null;
+  const skipClipPath = Boolean(skip && skip.clipPath);
+  const box = normalizeBoxExtras(extras, options);
   let objectFit = explicit.objectFit !== undefined ? explicit.objectFit : null;
   if (objectFit === null && box && box.objectFit !== null && extrasDeclaresObjectFit(box)) objectFit = box.objectFit;
   let positionRaw = explicit.objectPositionRaw;
@@ -6141,7 +6407,7 @@ function mergeBoxExtrasFields(explicit, extras) {
   if (resolvedClipPath === null && box && box.resolvedClipPath !== null) resolvedClipPath = box.resolvedClipPath;
   let clipBox = explicit.clipBox !== undefined ? explicit.clipBox : null;
   if (clipBox === null && box && box.clipBox !== null) clipBox = box.clipBox;
-  if (clipPath === null || resolvedClipPath === null) { resolvedClipPath = null; clipBox = null; }
+  if (!skipClipPath && (clipPath === null || resolvedClipPath === null)) { resolvedClipPath = null; clipBox = null; }
   let filter = explicit.filter !== undefined ? explicit.filter : null;
   if (filter === null && box) filter = box.filter;
   let backdropFilter = explicit.backdropFilter !== undefined ? explicit.backdropFilter : null;
@@ -9054,12 +9320,16 @@ export function buildRenderPlan(input = {}) {
 
   function backgroundLayersForStyle(style, node, pseudo) {
     if (style && Array.isArray(style.backgroundLayers)) return style.backgroundLayers;
+    const meta = styleV2MetaOf(style);
+    if (meta && meta.backgroundLayers && meta.backgroundLayers.available && Array.isArray(meta.backgroundLayers.layers)) {
+      // M172: decoded v2 row layers win; still consult the provider (cached,
+      // fail-closed on errors) because assembly collects background geometry
+      // and conic paint state inside getBackgroundLayers.
+      getBackgroundLayersOptional(node, pseudo);
+      return meta.backgroundLayers.layers;
+    }
     const provided = getBackgroundLayersOptional(node, pseudo);
     if (Array.isArray(provided)) return provided;
-    const meta = styleV2MetaOf(style);
-    if (meta && meta.backgroundLayers && meta.backgroundLayers.available) {
-      return Array.isArray(meta.backgroundLayers.layers) ? meta.backgroundLayers.layers : null;
-    }
     return provided;
   }
   const providedGradientBuilder = input.gradTableBuilder;
@@ -9172,15 +9442,14 @@ export function buildRenderPlan(input = {}) {
     if (animationSamplingActive && style) {
       const styleMeta = styleV2MetaOf(style);
       const v2AnimationStyle = styleMeta && styleMeta.animationStyle ? styleMeta.animationStyle : null;
-      let structured = null;
-      if (typeof rawAnimationStyleOf === 'function') {
+      let structured = v2AnimationStyle || null;
+      if (!structured && typeof rawAnimationStyleOf === 'function') {
         try {
           structured = rawAnimationStyleOf(originNode, pseudo);
         } catch (_animStyleError) {
           structured = null;
         }
       }
-      if (!structured && v2AnimationStyle) structured = v2AnimationStyle;
       const hasShorthand = (typeof style.animation === 'string' && style.animation.trim().length > 0)
         || Boolean(v2AnimationStyle && Array.isArray(v2AnimationStyle.animations) && v2AnimationStyle.animations.length > 0);
       // M747: the pause entry is also the removal signal — a tracked origin whose
@@ -9270,17 +9539,17 @@ export function buildRenderPlan(input = {}) {
     }
     if (!computed) return animatedStyle;
     let transitionStructured = null;
-    if (typeof rawTransitionStyleOf === 'function') {
+    const transitionStyleMeta = styleV2MetaOf(style);
+    if (transitionStyleMeta && transitionStyleMeta.animationStyle
+      && Array.isArray(transitionStyleMeta.animationStyle.transitions)
+      && transitionStyleMeta.animationStyle.transitions.length > 0) {
+      transitionStructured = { transitions: transitionStyleMeta.animationStyle.transitions };
+    }
+    if (!transitionStructured && typeof rawTransitionStyleOf === 'function') {
       try {
         transitionStructured = rawTransitionStyleOf(originNode, pseudo);
       } catch (_transitionStyleError) {
         transitionStructured = null;
-      }
-    }
-    if (!transitionStructured) {
-      const styleMeta = styleV2MetaOf(style);
-      if (styleMeta && styleMeta.animationStyle && Array.isArray(styleMeta.animationStyle.transitions) && styleMeta.animationStyle.transitions.length > 0) {
-        transitionStructured = { transitions: styleMeta.animationStyle.transitions };
       }
     }
     const transitionRecords = resolveTransitionRecordsForStyle(style, transitionStructured);
@@ -10200,7 +10469,12 @@ export function buildRenderPlan(input = {}) {
     );
     entry.normalizedStyle = normalizeStyle(entry.rawStyle, sideTables, extras, v2Pseudo);
     if (Array.isArray(entry.backgroundLayers)) {
-      entry.normalizedStyle = copyStyleV2Meta(entry.normalizedStyle, { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers });
+      const nextStyle = copyStyleV2Meta(entry.normalizedStyle, { ...entry.normalizedStyle, backgroundLayers: entry.backgroundLayers });
+      const meta = styleV2MetaOf(nextStyle);
+      if (meta) {
+        attachStyleV2Meta(nextStyle, { ...meta, backgroundLayers: { available: true, layers: entry.backgroundLayers } });
+      }
+      entry.normalizedStyle = nextStyle;
     }
     entry.styleReady = true;
     return entry.normalizedStyle;
