@@ -29,24 +29,19 @@ export const DEFAULT_WARNING_THRESHOLDS = Object.freeze({
 
 export const DEFAULT_TOP_FILES_LIMIT = 20;
 
-// M1460/M1491: canonical legacy audit wasm package paths. Phase E (wx air
-// cutover) places both wasm files in the dedicated `audit-wasm` subpackage so
-// the main package stays tiny (no multi-MB engine JS / wasm in main); the
-// paths must stay byte-identical to the runtime constants (wx-entry
-// WX_ENTRY_AUDIT_WASM_PATHS / engine-entry BOOT_PREWARM_WASM_PATHS). The gate
-// never imports src/ (tools-only); tests pin both sides to these literals.
+// M1460/M1491/M223: the dedicated `audit-wasm` subpackage is the only wasm
+// home on the wx path (the main package stays tiny: no multi-MB engine JS /
+// wasm in main). The canonical paths stay byte-identical to the runtime
+// constants (wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry
+// BOOT_PREWARM_WASM_PATHS). The gate never imports src/ (tools-only); tests
+// pin both sides to these literals.
 export const AUDIT_WASM_SUBPACKAGE_ROOT = 'audit-wasm';
-export const AUDIT_WASM_PACKAGE_PATHS = Object.freeze({
-  layout: 'audit-wasm/audit_layout_kernel.wasm',
-  font: 'audit-wasm/audit_font_shaper.wasm',
-});
 
-// M186/M196: canonical single unified persistent core package paths. wx-build
-// stages/loads ONLY `audit-wasm/audit_core.wasm` + its brotli twin
-// `audit-wasm/audit_core.wasm.br` by default (logical names `core` / `core-br`;
-// mirrors wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry
-// BOOT_PREWARM_WASM_PATHS). The legacy layout/font pair above stays
-// explicit-only (`legacy-two-wasm` mode).
+// M186/M196/M223: canonical single unified persistent core package paths.
+// wx-build stages/loads ONLY `audit-wasm/audit_core.wasm` + its brotli twin
+// `audit-wasm/audit_core.wasm.br` (logical names `core` / `core-br`; mirrors
+// wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry
+// BOOT_PREWARM_WASM_PATHS).
 export const AUDIT_CORE_WASM_PACKAGE_PATHS = Object.freeze({
   core: 'audit-wasm/audit_core.wasm',
 });
@@ -54,19 +49,32 @@ export const AUDIT_CORE_WASM_BR_PACKAGE_PATHS = Object.freeze({
   'core-br': 'audit-wasm/audit_core.wasm.br',
 });
 
-// Placement/final-form modes: `core` is the default final form (single unified
-// audit_core.wasm pair); `legacy-two-wasm` is explicit-only and validates the
-// legacy standalone layout/font pair at its canonical paths.
+// Placement/final-form modes: `core` is the only final form (single unified
+// audit_core.wasm pair). The former `legacy-two-wasm` mode was retired (M223).
 export const AUDIT_WASM_MODES = Object.freeze({
   core: 'core',
-  legacyTwoWasm: 'legacy-two-wasm',
 });
+
+// M223: retired standalone layout/font shaper artifacts. Any appearance of
+// these basenames (plain or brotli twin) anywhere in a package fails closed:
+// the wx runtime loads only the single unified core.
+export const STANDALONE_KERNEL_WASM_BASENAMES = Object.freeze([
+  'audit_layout_kernel.wasm',
+  'audit_layout_kernel.wasm.br',
+  'audit_font_shaper.wasm',
+  'audit_font_shaper.wasm.br',
+]);
+
+export function isStandaloneKernelWasmPath(relPath) {
+  const posix = toPosixPath(relPath).replace(/^\/+/, '');
+  const base = posix.split('/').pop().toLowerCase();
+  return STANDALONE_KERNEL_WASM_BASENAMES.includes(base);
+}
 
 export const LEGACY_TYPORA_WASM_BASENAME = 'layout_kernel.wasm';
 
-// M92/M196: pinned final-form export surfaces for the unified core plus the
-// legacy audit wasm modules. Mirrors src/platform/wx/wx-wasm-loader.mjs
-// (AUDIT_CORE_* / AUDIT_*_EXPORTS / AUDIT_*_REQUIRED_EXPORTS) but stays a
+// M92/M196/M223: pinned final-form export surface for the single unified core.
+// Mirrors src/platform/wx/wx-wasm-loader.mjs (AUDIT_CORE_*_EXPORTS) but stays a
 // self-contained literal: tools/ must not import src/ (the wx-build manifest
 // and this gate share the package paths above by literal pinning, and tests
 // pin the export lists to the loader profiles so drift fails loudly).
@@ -203,18 +211,10 @@ export const AUDIT_WASM_FINAL_FORM = Object.freeze({
     [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory', '__data_end', '__heap_base'],
     [...AUDIT_CORE_NAMESPACE_EXPORT_NAMES, 'air_core_abi_version', 'air_core_capabilities', 'memory'],
   ),
-  layout: pinnedExports(
-    ['memory', 'air_layout_abi_version', 'air_layout_apply_delta', 'air_layout_clip_count', 'air_layout_clip_ptr', 'air_layout_input_capacity', 'air_layout_input_ensure_capacity', 'air_layout_input_ptr', 'air_layout_lines_count', 'air_layout_lines_ptr', 'air_layout_lines_stride', 'air_layout_output_count', 'air_layout_output_ptr', 'air_layout_output_stride', 'air_layout_pseudo_count', 'air_layout_pseudo_ptr', 'air_layout_register_font_asset', 'air_layout_relayout', 'air_layout_relayout_viewport', 'air_layout_session_free', 'air_layout_session_new', 'air_layout_set_clip_shapes', 'air_layout_set_pseudo_specs', 'air_layout_set_side_tables', 'air_layout_set_tree', 'air_layout_set_tree_flat_styles', 'air_layout_stage_text_run', 'air_layout_sticky_count', 'air_layout_sticky_ptr', 'air_layout_touched_count', 'air_layout_touched_ptr', 'air_layout_touched_range_count', 'air_layout_touched_range_stride', 'air_layout_touched_ranges_ptr', 'air_layout_touched_stride', '__data_end', '__heap_base'],
-    ['air_layout_abi_version', 'air_layout_apply_delta', 'air_layout_clip_count', 'air_layout_clip_ptr', 'air_layout_input_capacity', 'air_layout_input_ensure_capacity', 'air_layout_input_ptr', 'air_layout_lines_count', 'air_layout_lines_ptr', 'air_layout_lines_stride', 'air_layout_output_count', 'air_layout_output_ptr', 'air_layout_output_stride', 'air_layout_pseudo_count', 'air_layout_pseudo_ptr', 'air_layout_register_font_asset', 'air_layout_relayout', 'air_layout_relayout_viewport', 'air_layout_session_free', 'air_layout_session_new', 'air_layout_set_clip_shapes', 'air_layout_set_pseudo_specs', 'air_layout_set_side_tables', 'air_layout_set_tree', 'air_layout_set_tree_flat_styles', 'air_layout_stage_text_run', 'air_layout_sticky_count', 'air_layout_sticky_ptr', 'air_layout_touched_count', 'air_layout_touched_ptr', 'air_layout_touched_range_count', 'air_layout_touched_range_stride', 'air_layout_touched_ranges_ptr', 'air_layout_touched_stride', 'memory'],
-  ),
-  font: pinnedExports(
-    ['memory', 'fs_advance_of', 'fs_ascender_px', 'fs_check_shaping', 'fs_descender_px', 'fs_fill_advances', 'fs_font_hash', 'fs_glyph_bbox', 'fs_input_capacity', 'fs_input_ensure_capacity', 'fs_input_ptr', 'fs_kern_of', 'fs_line_height_px', 'fs_output_ptr', 'fs_parse_face', 'fs_units_per_em', '__data_end', '__heap_base'],
-    ['fs_input_capacity', 'fs_input_ensure_capacity', 'fs_input_ptr', 'fs_parse_face', 'fs_units_per_em', 'fs_font_hash', 'fs_ascender_px', 'fs_descender_px', 'fs_line_height_px', 'fs_advance_of', 'fs_kern_of', 'fs_output_ptr', 'fs_fill_advances', 'fs_check_shaping', 'memory'],
-  ),
 });
 
 // Resolve the final-form expectation for a logical wasm name. Callers may
-// supply custom expectations via options.wasmFinalForm { layout?, font? },
+// supply custom expectations via options.wasmFinalForm { core? } (or core-br),
 // but fail-closed: a custom expectation may only ADD required exports or
 // SHRINK the allowed surface relative to the pinned profile; it may never
 // drop a pinned required export or widen the allowed set (that would be a
@@ -234,12 +234,12 @@ export const AUDIT_WASM_FINAL_FORM = Object.freeze({
 // Use stageAuditWasm:false / runGate:false for probe-only builds that must
 // ship placeholder wasm.
 export function resolveWasmFinalFormExpectation(logicalName, overrides) {
-  // M196: `core-br` (the .wasm.br twin of the single unified core) shares the
-  // pinned `core` module surface; legacy twins keep their layout/font names.
+  // M196/M223: `core-br` (the .wasm.br twin of the single unified core) shares
+  // the pinned `core` module surface; standalone layout/font twins are retired.
   const profileName = logicalName === 'core-br' ? 'core' : logicalName;
   const pinned = AUDIT_WASM_FINAL_FORM[profileName];
   if (!pinned) {
-    throw new PackageGateError(`unknown audit wasm logical name '${logicalName}' (core/core-br/layout/font only)`, 'INVALID_ARGUMENTS');
+    throw new PackageGateError(`unknown audit wasm logical name '${logicalName}' (core/core-br only)`, 'INVALID_ARGUMENTS');
   }
   if (overrides === undefined || overrides === null) return pinned;
   if (typeof overrides !== 'object' || Array.isArray(overrides)) {
@@ -340,13 +340,11 @@ function readWasmFileBytes(file) {
 // threshold is ever relaxed: declared limits may only tighten the defaults.
 // ---------------------------------------------------------------------------
 
-// Canonical .wasm.br companions of the plain legacy audit wasm artifacts
-// ('audit-wasm/audit_layout_kernel.wasm.br' / '..._font_shaper.wasm.br').
-// The unified-core twin ('audit-wasm/audit_core.wasm.br', logical `core-br`)
-// lives in AUDIT_CORE_WASM_BR_PACKAGE_PATHS above (M186/M196).
-export const AUDIT_WASM_BR_PACKAGE_PATHS = Object.freeze(
-  Object.fromEntries(Object.entries(AUDIT_WASM_PACKAGE_PATHS).map(([name, p]) => [name, `${p}.br`])),
-);
+// Canonical .wasm.br companion of the unified core
+// ('audit-wasm/audit_core.wasm.br', logical `core-br`) lives in
+// AUDIT_CORE_WASM_BR_PACKAGE_PATHS above (M186/M196). The former legacy
+// layout/font .br twins were retired (M223) and fail closed as standalone
+// kernel wasm.
 
 export function isWasmBrPackagePath(relPath) {
   return toPosixPath(relPath).toLowerCase().endsWith('.wasm.br');
@@ -565,28 +563,25 @@ export function isLegacyTyporaWasmPath(relPath) {
   return base === LEGACY_TYPORA_WASM_BASENAME || base === `${LEGACY_TYPORA_WASM_BASENAME}.br`;
 }
 
-// M1460/M196: size floor for "real" audit wasm. Committed dist files are far
-// above it (unified core ~1.5 MB; legacy layout ~898 KB, shaper ~192 KB);
-// tiny stubs named like the real files must not satisfy the placement check.
-// The threshold is per logical name and can be tightened via
-// options.auditWasmMinBytes (still fail-closed: overrides may only raise the
-// floor, never lower it). The core-br twin is validated against the `core`
-// floor (applied to its decompressed bytes).
+// M1460/M196/M223: size floor for "real" audit wasm. Committed dist files are
+// far above it (unified core ~1.5 MB); tiny stubs named like the real files
+// must not satisfy the placement check. The threshold can be tightened via
+// options.auditWasmMinBytes.core (still fail-closed: overrides may only raise
+// the floor, never lower it). The core-br twin is validated against the
+// `core` floor (applied to its decompressed bytes).
 export const AUDIT_WASM_MIN_BYTES = 50000;
 
 export function resolveAuditWasmMinBytes(overrides) {
   const resolved = {
     core: AUDIT_WASM_MIN_BYTES,
-    layout: AUDIT_WASM_MIN_BYTES,
-    font: AUDIT_WASM_MIN_BYTES,
   };
   if (overrides === undefined || overrides === null) return resolved;
   if (typeof overrides !== 'object' || Array.isArray(overrides)) {
-    throw new PackageGateError('auditWasmMinBytes 必须是 { core?, layout?, font? } 对象', 'INVALID_AUDIT_WASM_MIN_BYTES');
+    throw new PackageGateError('auditWasmMinBytes 必须是 { core? } 对象', 'INVALID_AUDIT_WASM_MIN_BYTES');
   }
   for (const key of Object.keys(overrides)) {
     if (!Object.prototype.hasOwnProperty.call(resolved, key)) {
-      throw new PackageGateError(`auditWasmMinBytes.${key} 是未知逻辑名（仅允许 core/layout/font）`, 'INVALID_AUDIT_WASM_MIN_BYTES');
+      throw new PackageGateError(`auditWasmMinBytes.${key} 是未知逻辑名（仅允许 core）`, 'INVALID_AUDIT_WASM_MIN_BYTES');
     }
     const val = overrides[key];
     if (val === undefined) continue;
@@ -604,26 +599,23 @@ export function resolveAuditWasmMinBytes(overrides) {
   return resolved;
 }
 
-// A *.wasm.br file carrying one of the audit wasm basenames (unified core
-// `audit_core.wasm.br` or legacy layout/font twins) outside its canonical
-// 'audit-wasm/<name>.wasm.br' path (M92-R2/M196). The runtime loads audit
-// wasm by the canonical path only, but a stray audit-named .br elsewhere in
-// the package is a *shipped* final-form artifact a loader could pick up
-// through another path; it must surface as an explicit rejection, never pass
-// silently as generic bytes.
+// A *.wasm.br file carrying the unified core basename
+// (`audit_core.wasm.br`) outside its canonical 'audit-wasm/audit_core.wasm.br'
+// path (M92-R2/M196). The runtime loads audit wasm by the canonical path
+// only, but a stray audit-named .br elsewhere in the package is a *shipped*
+// final-form artifact a loader could pick up through another path; it must
+// surface as an explicit rejection, never pass silently as generic bytes.
 export function isStrayAuditWasmBrPath(relPath) {
   const posix = toPosixPath(relPath).replace(/^\/+/, '');
   if (!posix.toLowerCase().endsWith('.wasm.br')) return false;
-  const canonical = new Set([
-    ...Object.values(AUDIT_WASM_BR_PACKAGE_PATHS),
-    ...Object.values(AUDIT_CORE_WASM_BR_PACKAGE_PATHS),
-  ].map((p) => p.toLowerCase()));
+  const canonical = new Set(
+    Object.values(AUDIT_CORE_WASM_BR_PACKAGE_PATHS).map((p) => p.toLowerCase()),
+  );
   if (canonical.has(posix.toLowerCase())) return false;
   const base = posix.split('/').pop().toLowerCase();
-  const auditBases = new Set([
-    ...Object.values(AUDIT_WASM_PACKAGE_PATHS).map((p) => `${p.split('/').pop().toLowerCase()}.br`),
-    ...Object.values(AUDIT_CORE_WASM_PACKAGE_PATHS).map((p) => `${p.split('/').pop().toLowerCase()}.br`),
-  ]);
+  const auditBases = new Set(
+    Object.values(AUDIT_CORE_WASM_PACKAGE_PATHS).map((p) => `${p.split('/').pop().toLowerCase()}.br`),
+  );
   return auditBases.has(base);
 }
 
@@ -637,10 +629,7 @@ export function collectAuditWasmPlacement(files, subpackages) {
     if (f && typeof f.path === 'string') byPath.set(toPosixPath(f.path), f);
   }
   const auditFiles = [];
-  for (const [logicalName, packagePath] of [
-    ...Object.entries(AUDIT_CORE_WASM_PACKAGE_PATHS),
-    ...Object.entries(AUDIT_WASM_PACKAGE_PATHS),
-  ]) {
+  for (const [logicalName, packagePath] of Object.entries(AUDIT_CORE_WASM_PACKAGE_PATHS)) {
     const found = byPath.get(packagePath);
     if (found) {
       auditFiles.push({
@@ -653,15 +642,11 @@ export function collectAuditWasmPlacement(files, subpackages) {
       });
     }
   }
-  // M92/M196: brotli final-form companions ('<canonical>.wasm.br') collected
-  // the same way (unified core-br + legacy layout/font twins); placement/export
-  // validation happens in evaluateWxPackageSizes when readable bytes are
-  // available.
+  // M92/M196: brotli final-form companion ('audit-wasm/audit_core.wasm.br')
+  // collected the same way; placement/export validation happens in
+  // evaluateWxPackageSizes when readable bytes are available.
   const wasmBrFiles = [];
-  for (const [logicalName, packagePath] of [
-    ...Object.entries(AUDIT_CORE_WASM_BR_PACKAGE_PATHS),
-    ...Object.entries(AUDIT_WASM_BR_PACKAGE_PATHS),
-  ]) {
+  for (const [logicalName, packagePath] of Object.entries(AUDIT_CORE_WASM_BR_PACKAGE_PATHS)) {
     const found = byPath.get(packagePath);
     if (found) {
       wasmBrFiles.push({
@@ -674,6 +659,16 @@ export function collectAuditWasmPlacement(files, subpackages) {
       });
     }
   }
+  // M223: retired standalone layout/font shaper wasm (plain or .br twin)
+  // anywhere in the package is a hard fail.
+  const standaloneKernelWasmFiles = list
+    .filter((f) => f && typeof f.path === 'string' && isStandaloneKernelWasmPath(f.path))
+    .map((f) => ({
+      path: toPosixPath(f.path),
+      bytes: typeof f.bytes === 'number' ? f.bytes : 0,
+      ownerType: f.ownerType || 'main',
+      subpackageRoot: f.subpackageRoot ?? null,
+    }));
   const legacyWasmFiles = list
     .filter((f) => f && typeof f.path === 'string' && isLegacyTyporaWasmPath(f.path))
     .map((f) => ({ path: toPosixPath(f.path), bytes: typeof f.bytes === 'number' ? f.bytes : 0, ownerType: f.ownerType || 'main' }));
@@ -709,6 +704,7 @@ export function collectAuditWasmPlacement(files, subpackages) {
   return {
     auditFiles,
     legacyWasmFiles,
+    standaloneKernelWasmFiles,
     fontAssetFiles,
     fontAssetsInMain,
     precompiledRulesFiles,
@@ -721,16 +717,14 @@ export function collectAuditWasmPlacement(files, subpackages) {
 
 // Decide whether the strict audit placement check applies. Enabled when the
 // caller forces it (requireAuditWasm) or when the manifest explicitly
-// declares audit wasm (an entry flagged auditWasm/auditCore/legacyTwoWasm:true,
-// or game.json wasmFiles entries), so legacy fixtures that merely carry probe
-// wasm at canonical names keep today's verdict. Direct API callers that pass
-// bare {packagePath, bytes} entries WITHOUT the audit flag keep the historical
+// declares audit wasm (an entry flagged auditWasm/auditCore:true, or game.json
+// wasmFiles entries), so legacy fixtures that merely carry probe wasm at
+// canonical names keep today's verdict. Direct API callers that pass bare
+// {packagePath, bytes} entries WITHOUT the audit flag keep the historical
 // behavior too; the flag is what build-wx sets on its staged entries.
 export function shouldCheckAuditWasmPlacement({ manifestEntries, requireAuditWasm } = {}) {
   if (requireAuditWasm === true) return true;
   const canonical = new Set([
-    ...Object.values(AUDIT_WASM_PACKAGE_PATHS),
-    ...Object.values(AUDIT_WASM_BR_PACKAGE_PATHS),
     ...Object.values(AUDIT_CORE_WASM_PACKAGE_PATHS),
     ...Object.values(AUDIT_CORE_WASM_BR_PACKAGE_PATHS),
   ]);
@@ -739,7 +733,7 @@ export function shouldCheckAuditWasmPlacement({ manifestEntries, requireAuditWas
     if (!e || typeof e !== 'object') continue;
     const p = manifestEntryPackagePath(e);
     if (!p || !canonical.has(p)) continue;
-    if (e.auditWasm === true || e.auditCore === true || e.legacyTwoWasm === true || e.fromGameJsonManifest === true) return true;
+    if (e.auditWasm === true || e.auditCore === true || e.fromGameJsonManifest === true) return true;
   }
   return false;
 }
@@ -751,48 +745,19 @@ function manifestEntryPackagePath(entry) {
   return p ? toPosixPath(p).replace(/^\.\//, '') : null;
 }
 
-// M196: resolve which canonical audit wasm package shape the gate validates.
-//   - explicit options.auditWasmMode ('core' | 'legacy-two-wasm') wins;
-//   - otherwise manifest entries declaring the unified core pair (canonical
-//     core paths with audit flags, or auditCore:true) select `core`;
-//   - manifest entries explicitly declaring the legacy pair
-//     (legacyTwoWasm:true or canonical legacy paths with audit flags) select
-//     `legacy-two-wasm`;
-//   - default (no audit declaration) is `core`, the wx-build final form, so a
-//     core-only package passes and requireAuditWasm rejects a missing core.
-// Unknown explicit modes throw INVALID_ARGUMENTS (fail-closed, never guessed).
-export function resolveAuditWasmMode({ auditWasmMode, manifestEntries } = {}) {
+// M196/M223: the single unified core is the only audit wasm package shape.
+// `options.auditWasmMode` may only be 'core'; the retired 'legacy-two-wasm'
+// mode (and any other value) throws INVALID_ARGUMENTS fail-closed.
+export function resolveAuditWasmMode({ auditWasmMode } = {}) {
   if (auditWasmMode !== undefined && auditWasmMode !== null) {
-    if (auditWasmMode === AUDIT_WASM_MODES.core || auditWasmMode === AUDIT_WASM_MODES.legacyTwoWasm) {
+    if (auditWasmMode === AUDIT_WASM_MODES.core) {
       return { mode: auditWasmMode, source: 'option' };
     }
     throw new PackageGateError(
-      `auditWasmMode 必须是 '${AUDIT_WASM_MODES.core}' 或 '${AUDIT_WASM_MODES.legacyTwoWasm}'，收到 ${JSON.stringify(auditWasmMode)}（拒绝猜测模式）`,
+      `auditWasmMode 只支持 '${AUDIT_WASM_MODES.core}'（legacy-two-wasm 双 wasm 模式已随 M223 删除），收到 ${JSON.stringify(auditWasmMode)}（拒绝猜测模式）`,
       'INVALID_ARGUMENTS',
     );
   }
-  const corePaths = new Set([
-    ...Object.values(AUDIT_CORE_WASM_PACKAGE_PATHS),
-    ...Object.values(AUDIT_CORE_WASM_BR_PACKAGE_PATHS),
-  ]);
-  const legacyPaths = new Set([
-    ...Object.values(AUDIT_WASM_PACKAGE_PATHS),
-    ...Object.values(AUDIT_WASM_BR_PACKAGE_PATHS),
-  ]);
-  const entries = Array.isArray(manifestEntries) ? manifestEntries : [];
-  let coreDeclared = false;
-  let legacyDeclared = false;
-  for (const e of entries) {
-    if (!e || typeof e !== 'object') continue;
-    const clean = manifestEntryPackagePath(e);
-    const declared = e.auditWasm === true || e.auditCore === true || e.legacyTwoWasm === true || e.fromGameJsonManifest === true;
-    if (e.auditCore === true) coreDeclared = true;
-    if (clean !== null && declared && corePaths.has(clean)) coreDeclared = true;
-    if (e.legacyTwoWasm === true) legacyDeclared = true;
-    if (clean !== null && declared && legacyPaths.has(clean)) legacyDeclared = true;
-  }
-  if (coreDeclared) return { mode: AUDIT_WASM_MODES.core, source: 'manifest' };
-  if (legacyDeclared) return { mode: AUDIT_WASM_MODES.legacyTwoWasm, source: 'manifest' };
   return { mode: AUDIT_WASM_MODES.core, source: 'default' };
 }
 
@@ -2183,30 +2148,46 @@ export function evaluateWxPackageSizes(input, options = {}) {
   // check is disabled) and reported in the result either way.
   const resolvedAuditWasmMode = resolveAuditWasmMode({
     auditWasmMode: options ? options.auditWasmMode : undefined,
-    manifestEntries: manifestWasmEntries,
   });
   const auditWasmMode = resolvedAuditWasmMode.mode;
   const auditWasmModeSource = resolvedAuditWasmMode.source;
   const auditPlacement = collectAuditWasmPlacement(stats.packageFiles || [], stats.subpackageConfigs || []);
   const auditWasmChecks = [];
+  // M223: standalone layout/font shaper wasm (plain or .br twin) anywhere in
+  // the package fails closed unconditionally -- the wx runtime loads only the
+  // single unified core audit-wasm/audit_core.wasm.
+  for (const kernel of auditPlacement.standaloneKernelWasmFiles || []) {
+    const message = `standalone layout/font shaper wasm '${kernel.path}' (${kernel.bytes} B, owner=${kernel.ownerType}) was retired (M223): the wx runtime loads only the single unified core ${AUDIT_CORE_WASM_PACKAGE_PATHS.core}; standalone kernel wasm must never ship in a package`;
+    auditWasmChecks.push({
+      logicalName: 'standalone-kernel',
+      packagePath: kernel.path,
+      present: true,
+      bytes: kernel.bytes,
+      expectedBytes: null,
+      ownerType: kernel.ownerType,
+      pass: false,
+      code: 'STANDALONE_KERNEL_WASM_PRESENT',
+      message,
+    });
+    failures.push({
+      kind: 'audit-wasm-placement',
+      code: 'STANDALONE_KERNEL_WASM_PRESENT',
+      root: kernel.ownerType === 'main' ? null : (kernel.subpackageRoot ?? null),
+      name: 'main',
+      message,
+      file: kernel.path,
+      bytes: kernel.bytes,
+      severity: 'fail',
+      ruleSource: 'M223 single-core final form (standalone layout/font shaper wasm removed)',
+    });
+  }
   if (auditWasmEnabled) {
-    const isLegacyMode = auditWasmMode === AUDIT_WASM_MODES.legacyTwoWasm;
-    const plainSlots = isLegacyMode
-      ? [
-          { logicalName: 'layout', packagePath: AUDIT_WASM_PACKAGE_PATHS.layout },
-          { logicalName: 'font', packagePath: AUDIT_WASM_PACKAGE_PATHS.font },
-        ]
-      : [
-          { logicalName: 'core', packagePath: AUDIT_CORE_WASM_PACKAGE_PATHS.core },
-        ];
-    const brSlots = isLegacyMode
-      ? [
-          { logicalName: 'layout', packagePath: AUDIT_WASM_BR_PACKAGE_PATHS.layout, profileName: 'layout', plainLogicalName: 'layout' },
-          { logicalName: 'font', packagePath: AUDIT_WASM_BR_PACKAGE_PATHS.font, profileName: 'font', plainLogicalName: 'font' },
-        ]
-      : [
-          { logicalName: 'core-br', packagePath: AUDIT_CORE_WASM_BR_PACKAGE_PATHS['core-br'], profileName: 'core', plainLogicalName: 'core' },
-        ];
+    const plainSlots = [
+      { logicalName: 'core', packagePath: AUDIT_CORE_WASM_PACKAGE_PATHS.core },
+    ];
+    const brSlots = [
+      { logicalName: 'core-br', packagePath: AUDIT_CORE_WASM_BR_PACKAGE_PATHS['core-br'], profileName: 'core', plainLogicalName: 'core' },
+    ];
     const wasmFinalFormOverrides = options && options.wasmFinalForm && typeof options.wasmFinalForm === 'object'
       ? options.wasmFinalForm
       : null;
@@ -2241,9 +2222,7 @@ export function evaluateWxPackageSizes(input, options = {}) {
       if (!found) {
         pass = false;
         code = 'AUDIT_WASM_MISSING';
-        message = isLegacyMode
-          ? `audit wasm '${logicalName}' missing at canonical package path '${packagePath}' (runtime loader/boot look there; see wx-entry WX_ENTRY_AUDIT_WASM_PATHS / engine-entry BOOT_PREWARM_WASM_PATHS)`
-          : `audit wasm '${logicalName}' missing at canonical package path '${packagePath}' (M186 single-core final form: runtime loader/boot look there; see wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS.core / engine-entry BOOT_PREWARM_WASM_PATHS.core; an explicit legacy-two-wasm package must pass auditWasmMode:'legacy-two-wasm' or declare legacy manifest entries)`;
+        message = `audit wasm '${logicalName}' missing at canonical package path '${packagePath}' (M186/M223 single-core final form: the runtime loads only the unified core; see wx-entry WX_ENTRY_AUDIT_CORE_WASM_PATHS.core / engine-entry BOOT_PREWARM_WASM_PATHS.core)`;
       } else if (found.ownerType === 'main') {
         pass = false;
         code = 'AUDIT_WASM_WRONG_PACKAGE';
@@ -2430,9 +2409,7 @@ export function evaluateWxPackageSizes(input, options = {}) {
               if (!same) {
                 pass = false;
                 code = 'AUDIT_WASM_BR_PLAIN_MISMATCH';
-                const plainPath = isLegacyMode
-                  ? AUDIT_WASM_PACKAGE_PATHS[plainLogicalName]
-                  : AUDIT_CORE_WASM_PACKAGE_PATHS[plainLogicalName];
+                const plainPath = AUDIT_CORE_WASM_PACKAGE_PATHS[plainLogicalName];
                 message = `audit wasm.br '${logicalName}' at '${packagePath}' does not decompress to the shipped plain '${plainPath}' bytes (final-form twins must agree)`;
               }
             }
@@ -2465,13 +2442,13 @@ export function evaluateWxPackageSizes(input, options = {}) {
         });
       }
     }
-    // M92-R2: stray audit-named .wasm.br artifacts outside the canonical
-    // twin paths fail closed. A shipped-but-malformed .br a loader might
-    // pick up via another path must never pass silently as generic bytes.
-    // (Legacy layout_kernel.wasm.br is handled by the LEGACY_WASM_PRESENT
-    // loop below, not here.)
+    // M92-R2: stray audit-named .wasm.br artifacts outside the canonical twin
+    // paths fail closed. A shipped-but-malformed .br a loader might pick up
+    // via another path must never pass silently as generic bytes.
+    // (Legacy typora layout_kernel.wasm.br is handled by the
+    // LEGACY_WASM_PRESENT loop below; standalone audit_layout_kernel /
+    // audit_font_shaper twins are caught by the standalone-kernel check.)
     const canonicalBrPathList = [
-      ...Object.values(AUDIT_WASM_BR_PACKAGE_PATHS),
       ...Object.values(AUDIT_CORE_WASM_BR_PACKAGE_PATHS),
     ].join("' / '");
     for (const stray of auditPlacement.strayWasmBrFiles || []) {
@@ -2670,16 +2647,15 @@ export function evaluateWxPackageSizes(input, options = {}) {
       checks: auditWasmChecks,
       auditFiles: auditPlacement.auditFiles,
       legacyWasmFiles: auditPlacement.legacyWasmFiles,
+      standaloneKernelWasmFiles: auditPlacement.standaloneKernelWasmFiles || [],
       fontAssetFiles: auditPlacement.fontAssetFiles,
       fontAssetsInMain: auditPlacement.fontAssetsInMain,
       precompiledRulesFiles: auditPlacement.precompiledRulesFiles,
       precompiledRulesInMain: auditPlacement.precompiledRulesInMain,
       minBytes: AUDIT_WASM_MIN_BYTES,
       minBytesByLogical: { ...auditWasmMinBytes },
-      canonicalPaths: { ...AUDIT_WASM_PACKAGE_PATHS },
       coreCanonicalPaths: { ...AUDIT_CORE_WASM_PACKAGE_PATHS },
       // M92 final-form facts (wasm.br companions + bundle-limits metadata).
-      wasmBrPackagePaths: { ...AUDIT_WASM_BR_PACKAGE_PATHS },
       coreBrPackagePaths: { ...AUDIT_CORE_WASM_BR_PACKAGE_PATHS },
       wasmBrFiles: auditPlacement.wasmBrFiles || [],
       strayWasmBrFiles: auditPlacement.strayWasmBrFiles || [],
@@ -2810,7 +2786,7 @@ export function formatPackageGateReport(result) {
       lines.push(`    [${c.pass ? 'PASS' : 'FAIL'}] ${c.logicalName} ${c.packagePath} bytes=${c.bytes}${c.expectedBytes !== null && c.expectedBytes !== undefined ? ` expected=${c.expectedBytes}` : ''}${c.code ? ` code=${c.code}` : ''}`);
     }
     if (ap.enabled) {
-      lines.push(`    fontAssets: total=${(ap.fontAssetFiles || []).length} inMain=${(ap.fontAssetsInMain || []).length} legacyWasm=${(ap.legacyWasmFiles || []).length}`);
+      lines.push(`    fontAssets: total=${(ap.fontAssetFiles || []).length} inMain=${(ap.fontAssetsInMain || []).length} legacyWasm=${(ap.legacyWasmFiles || []).length} standaloneKernelWasm=${(ap.standaloneKernelWasmFiles || []).length}`);
       lines.push(`    wasm.br finals: total=${(ap.wasmBrFiles || []).length} maxDecompressedBytes=${ap.wasmBrMaxDecompressedBytes}`);
       const metaKeys = Object.keys(ap.bundleLimitsMetadata || {});
       if (metaKeys.length > 0) {

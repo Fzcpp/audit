@@ -14,14 +14,15 @@
 //   globalThis.WXWebAssembly → WebAssembly 适配；标准 WebAssembly 或不支持路径
 //   字符串（或路径 instantiate 失败）时走 arrayBuffer + instantiate 兜底
 //   （不使用流式编译，也不隐式发起远程下载）。
-// - 导出名列表校验（37 exports 布局内核 v2-only / 18 exports 字体整形 / 112 exports
-//   统一 audit-core profile，或调用方显式 expectedExports 非空列表）；缺导出、
+// - 导出名列表校验（统一 audit-core profile：112 exports = 109 函数 + memory +
+//   __data_end/__heap_base，或调用方显式 expectedExports 非空列表）；缺导出、
 //   类型不符、结果形状畸形或 audit-core profile 出现额外未声明导出一律抛
-//   WxWasmLoaderError，绝不伪造成功。既有 layout/font profile 的校验语义保持不变。
-// - M186 单核加载面：loadWxCoreWasm 以 audit-core profile 优先加载
+//   WxWasmLoaderError，绝不伪造成功。
+// - M186/M223 单核加载面：loadWxCoreWasm 以 audit-core profile 优先加载
 //   audit_core.wasm（plain），宿主无法实例化时回退 .wasm.br 孪生一次；导出/ABI
 //   （air_core_abi_version===1、air_core_capabilities 已知掩码）校验失败绝不重试
-//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。
+//   掩盖，双缺失抛 WX_WASM_CORE_UNAVAILABLE。旧独立布局/字体 shaper profile
+//   已随 M223 删除（唯一核心只有 audit-core）。
 
 import { WASM_URL_RE, WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 
@@ -41,12 +42,29 @@ export const WX_WASM_ERROR_CODES = Object.freeze({
   FALLBACK_FAILED: 'WX_WASM_FALLBACK_FAILED',
   CORE_UNAVAILABLE: 'WX_WASM_CORE_UNAVAILABLE',
   CORE_ABI_INVALID: 'WX_WASM_CORE_ABI_INVALID',
+  LEGACY_KERNEL_PATH: 'WX_WASM_LEGACY_KERNEL_PATH',
 });
 
 export const WX_WASM_CORE_PROFILE = 'audit-core';
 export const WX_WASM_CORE_ABI_VERSION = 1;
 export const WX_WASM_CORE_CAPABILITY_MASK = 0x7e;
 export const WX_WASM_CORE_PACKAGE_PATHS = WX_ENTRY_AUDIT_CORE_WASM_PATHS;
+
+// M223: the retired standalone layout/font shaper artifacts. The single
+// unified core is the only wasm the wx runtime loads; any attempt to load
+// these basenames through the core loader fails closed.
+export const LEGACY_STANDALONE_KERNEL_WASM_BASENAMES = Object.freeze([
+  'audit_layout_kernel.wasm',
+  'audit_layout_kernel.wasm.br',
+  'audit_font_shaper.wasm',
+  'audit_font_shaper.wasm.br',
+]);
+
+export function isLegacyStandaloneKernelWasmPath(relPath) {
+  if (typeof relPath !== 'string' || relPath.length === 0) return false;
+  const base = relPath.replace(/\\/g, '/').split('/').pop().toLowerCase();
+  return LEGACY_STANDALONE_KERNEL_WASM_BASENAMES.includes(base);
+}
 
 export class WxWasmLoaderError extends Error {
   constructor(message, code, details = {}) {
@@ -62,140 +80,12 @@ export class WxWasmLoaderError extends Error {
   }
 }
 
-// 布局内核（crates/audit-layout-kernel/dist/audit_layout_kernel.wasm）当前 dist 的
-// 完整导出名（37 项：34 个 ABI v2 air_layout_* 导出 + memory + 2 个内部 global；
-// Phase E 起只保留 v2 导出命名空间，旧 23 个 audit_* v1 导出已删除）。完整列表
-// 用于观测与对拍；加载器默认要求 REQUIRED_EXPORTS（34 个 air_layout_* + memory），
-// 不强制 __data_end/__heap_base（docs/07 §4.4 要求 ABI 不导出 Global，iOS 重建去掉后
-// 不应阻断加载）。
-export const AUDIT_LAYOUT_KERNEL_EXPORTS = Object.freeze([
-  'memory',
-  'air_layout_abi_version',
-  'air_layout_apply_delta',
-  'air_layout_clip_count',
-  'air_layout_clip_ptr',
-  'air_layout_input_capacity',
-  'air_layout_input_ensure_capacity',
-  'air_layout_input_ptr',
-  'air_layout_lines_count',
-  'air_layout_lines_ptr',
-  'air_layout_lines_stride',
-  'air_layout_output_count',
-  'air_layout_output_ptr',
-  'air_layout_output_stride',
-  'air_layout_pseudo_count',
-  'air_layout_pseudo_ptr',
-  'air_layout_register_font_asset',
-  'air_layout_relayout',
-  'air_layout_relayout_viewport',
-  'air_layout_session_free',
-  'air_layout_session_new',
-  'air_layout_set_clip_shapes',
-  'air_layout_set_pseudo_specs',
-  'air_layout_set_side_tables',
-  'air_layout_set_tree',
-  'air_layout_set_tree_flat_styles',
-  'air_layout_stage_text_run',
-  'air_layout_sticky_count',
-  'air_layout_sticky_ptr',
-  'air_layout_touched_count',
-  'air_layout_touched_ptr',
-  'air_layout_touched_range_count',
-  'air_layout_touched_range_stride',
-  'air_layout_touched_ranges_ptr',
-  'air_layout_touched_stride',
-  '__data_end',
-  '__heap_base',
-]);
-
-export const AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS = Object.freeze([
-  'air_layout_abi_version',
-  'air_layout_apply_delta',
-  'air_layout_clip_count',
-  'air_layout_clip_ptr',
-  'air_layout_input_capacity',
-  'air_layout_input_ensure_capacity',
-  'air_layout_input_ptr',
-  'air_layout_lines_count',
-  'air_layout_lines_ptr',
-  'air_layout_lines_stride',
-  'air_layout_output_count',
-  'air_layout_output_ptr',
-  'air_layout_output_stride',
-  'air_layout_pseudo_count',
-  'air_layout_pseudo_ptr',
-  'air_layout_register_font_asset',
-  'air_layout_relayout',
-  'air_layout_relayout_viewport',
-  'air_layout_session_free',
-  'air_layout_session_new',
-  'air_layout_set_clip_shapes',
-  'air_layout_set_pseudo_specs',
-  'air_layout_set_side_tables',
-  'air_layout_set_tree',
-  'air_layout_set_tree_flat_styles',
-  'air_layout_stage_text_run',
-  'air_layout_sticky_count',
-  'air_layout_sticky_ptr',
-  'air_layout_touched_count',
-  'air_layout_touched_ptr',
-  'air_layout_touched_range_count',
-  'air_layout_touched_range_stride',
-  'air_layout_touched_ranges_ptr',
-  'air_layout_touched_stride',
-  'memory',
-]);
-
-
-// 字体整形（crates/audit-font-shaper/dist/audit_font_shaper.wasm）当前 dist 的
-// 完整导出名（18 项：15 个函数 + memory + 2 个内部 global；M525 增加
-// fs_glyph_bbox 字形墨迹包围盒导出）；必需列表不含 __data_end/__heap_base，
-// 原因同布局内核。
-export const AUDIT_FONT_SHAPER_EXPORTS = Object.freeze([
-  'memory',
-  'fs_advance_of',
-  'fs_ascender_px',
-  'fs_check_shaping',
-  'fs_descender_px',
-  'fs_fill_advances',
-  'fs_font_hash',
-  'fs_glyph_bbox',
-  'fs_input_capacity',
-  'fs_input_ensure_capacity',
-  'fs_input_ptr',
-  'fs_kern_of',
-  'fs_line_height_px',
-  'fs_output_ptr',
-  'fs_parse_face',
-  'fs_units_per_em',
-  '__data_end',
-  '__heap_base',
-]);
-
-export const AUDIT_FONT_SHAPER_REQUIRED_EXPORTS = Object.freeze([
-  'fs_input_capacity',
-  'fs_input_ensure_capacity',
-  'fs_input_ptr',
-  'fs_parse_face',
-  'fs_units_per_em',
-  'fs_font_hash',
-  'fs_ascender_px',
-  'fs_descender_px',
-  'fs_line_height_px',
-  'fs_advance_of',
-  'fs_kern_of',
-  'fs_output_ptr',
-  'fs_fill_advances',
-  'fs_check_shaping',
-  'memory',
-]);
-
 // 统一 audit-core（P6 persistent core，audit_core.wasm）导出契约：四个命名空间
 // 共 107 个导出（34 air_layout_* + 15 air_style_* + 43 air_render_* + 15 fs_*），
 // 加 air_core_abi_version / air_core_capabilities / memory / __data_end / __heap_base
 // 共 112 个完整导出名；必需列表 110 项不强制 __data_end/__heap_base（与既有
-// layout/font profile 的 ABI 不导出 Global 策略一致）。audit-core profile 额外
-// fail-closed 拒绝任何未声明的额外导出。
+// ABI 不导出 Global 策略一致）。audit-core profile 额外 fail-closed 拒绝任何
+// 未声明的额外导出。
 export const AUDIT_CORE_NAMESPACE_EXPORTS = Object.freeze([
   'air_layout_abi_version',
   'air_layout_apply_delta',
@@ -323,18 +213,6 @@ export const AUDIT_CORE_REQUIRED_EXPORTS = Object.freeze([
 ]);
 
 export const WASM_EXPORT_PROFILES = Object.freeze({
-  'audit-layout-kernel': Object.freeze({
-    profile: 'audit-layout-kernel',
-    exportNames: AUDIT_LAYOUT_KERNEL_EXPORTS,
-    requiredExports: AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
-    expectedExportCount: AUDIT_LAYOUT_KERNEL_EXPORTS.length,
-  }),
-  'audit-font-shaper': Object.freeze({
-    profile: 'audit-font-shaper',
-    exportNames: AUDIT_FONT_SHAPER_EXPORTS,
-    requiredExports: AUDIT_FONT_SHAPER_REQUIRED_EXPORTS,
-    expectedExportCount: AUDIT_FONT_SHAPER_EXPORTS.length,
-  }),
   'audit-core': Object.freeze({
     profile: 'audit-core',
     exportNames: AUDIT_CORE_EXPORTS,
@@ -1052,6 +930,13 @@ export async function loadWxCoreWasm(options = {}) {
   }
   const rawPath = options.packagePath !== undefined ? options.packagePath : WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
   const cleanPath = cleanPackageWasmPath(rawPath);
+  if (isLegacyStandaloneKernelWasmPath(cleanPath)) {
+    throw new WxWasmLoaderError(
+      `loadWxCoreWasm(${cleanPath}): standalone layout/font shaper wasm was retired (M223); the single unified core ${WX_ENTRY_AUDIT_CORE_WASM_PATHS.core} is the only wasm the wx runtime loads`,
+      WX_WASM_ERROR_CODES.LEGACY_KERNEL_PATH,
+      { phase: 'core-load', path: cleanPath },
+    );
+  }
   if (options.brPackagePath !== undefined && options.brPackagePath !== null) {
     if (typeof options.brPackagePath !== 'string' || options.brPackagePath.length === 0) {
       throw optionError(`options.brPackagePath must be a non-empty string, got ${describeValue(options.brPackagePath)}`);

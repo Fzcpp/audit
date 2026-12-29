@@ -51,13 +51,8 @@ export const WX_ENTRY_AUDIT_CORE_WASM_PATHS = Object.freeze({
   coreBr: 'audit-wasm/audit_core.wasm.br',
 });
 export const WX_ENTRY_DEFAULT_CORE_WASM_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
-// Legacy standalone two-wasm layout/font paths (explicit legacy option only;
-// never the default staging/loading path since M186).
-export const WX_ENTRY_AUDIT_WASM_PATHS = Object.freeze({
-  layout: 'audit-wasm/audit_layout_kernel.wasm',
-  font: 'audit-wasm/audit_font_shaper.wasm',
-});
-export const WX_ENTRY_DEFAULT_FONT_WASM_PATH = WX_ENTRY_AUDIT_WASM_PATHS.font;
+// M223: the retired standalone layout/font shaper package paths and the
+// explicit two-wasm options are gone; bootGame rejects them fail-closed.
 export const WX_ENTRY_DEFAULT_TEMPLATE_PATH = 'template.html';
 export const WX_ENTRY_DEFAULT_RULES_PATH = 'rules.apr1';
 export const WX_ENTRY_DEFAULT_KEYFRAMES_PATH = 'keyframes.json';
@@ -669,9 +664,17 @@ export function createWxEntry(options = {}) {
       }
       packagedFontAsset = fontAssetBytes;
     }
+    const legacyWasmKeys = ['fontWasmPackagePath', 'layoutWasmPackagePath', 'legacyTwoWasm', 'fontWasmBytes', 'wasmBytes', 'packagePath'];
+    const passedLegacyWasmKeys = legacyWasmKeys.filter((key) => bootOptions[key] !== undefined);
+    if (passedLegacyWasmKeys.length > 0) {
+      throw new WxEntryError(
+        `bootGame(${subName}): legacy standalone two-wasm options (${passedLegacyWasmKeys.join(', ')}) were retired (M223); the single unified core audit_core.wasm is the only wasm source`,
+        'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
+      );
+    }
     const internalKeys = new Set([
       'token', 'createAirBoot', 'templatePath', 'fontPath', 'html', 'fontFaces', 'faces', 'fontBytes',
-      'fontFamily', 'fontWasmPackagePath', 'layoutWasmPackagePath', 'coreWasmPackagePath',
+      'fontFamily', 'coreWasmPackagePath',
       'subpackage', 'subpackageName',
       'precompiledRulesPath', 'rulesPath', 'keyframesPath', 'allowCssTextCompile', 'fontAssetPath',
     ]);
@@ -691,36 +694,10 @@ export function createWxEntry(options = {}) {
     airOptions.wx = wx;
     airOptions.html = html;
     airOptions.fontFamily = fontFamily;
-    // M186: single unified core is the default wasm boot source. Explicit
-    // legacy wasm options (`fontWasmPackagePath` / `layoutWasmPackagePath` /
-    // `legacyTwoWasm` / raw bytes) keep the old two-wasm loading path for
-    // callers that still inject standalone artifacts; in that case the default
-    // core path must NOT be injected — wx-air-boot gives an explicit core
-    // option precedence over legacy options, so forwarding a defaulted core
-    // path alongside an explicit legacy font path would silently ignore the
-    // legacy path. An explicit core path combined with explicit legacy options
-    // is rejected fail-closed instead of silently preferring one source.
+    // M186/M223: the single unified core is the only wasm boot source;
+    // standalone layout/font wasm options were retired and are rejected above.
     const explicitCoreWasmPath = bootOptions.coreWasmPackagePath !== undefined && bootOptions.coreWasmPackagePath !== null;
-    const explicitLegacyFontPath = bootOptions.fontWasmPackagePath !== undefined && bootOptions.fontWasmPackagePath !== null;
-    const explicitLegacyLayoutPath = bootOptions.layoutWasmPackagePath !== undefined && bootOptions.layoutWasmPackagePath !== null;
-    const explicitLegacyWasm = explicitLegacyFontPath
-      || explicitLegacyLayoutPath
-      || bootOptions.legacyTwoWasm === true
-      || (bootOptions.fontWasmBytes !== undefined && bootOptions.fontWasmBytes !== null)
-      || (bootOptions.wasmBytes !== undefined && bootOptions.wasmBytes !== null)
-      || (bootOptions.packagePath !== undefined && bootOptions.packagePath !== null);
-    if (explicitCoreWasmPath && explicitLegacyWasm) {
-      throw new WxEntryError(
-        `bootGame(${subName}): explicit coreWasmPackagePath cannot be combined with legacy wasm options (fontWasmPackagePath/layoutWasmPackagePath/legacyTwoWasm/fontWasmBytes)`,
-        'WX_ENTRY_WASM_SOURCE_CONFLICT',
-      );
-    }
-    if (explicitLegacyWasm) {
-      airOptions.fontWasmPackagePath = explicitLegacyFontPath ? bootOptions.fontWasmPackagePath : WX_ENTRY_DEFAULT_FONT_WASM_PATH;
-      airOptions.layoutWasmPackagePath = explicitLegacyLayoutPath ? bootOptions.layoutWasmPackagePath : WX_ENTRY_AUDIT_WASM_PATHS.layout;
-    } else {
-      airOptions.coreWasmPackagePath = explicitCoreWasmPath ? bootOptions.coreWasmPackagePath : WX_ENTRY_DEFAULT_CORE_WASM_PATH;
-    }
+    airOptions.coreWasmPackagePath = explicitCoreWasmPath ? bootOptions.coreWasmPackagePath : WX_ENTRY_DEFAULT_CORE_WASM_PATH;
     let controller;
     try {
       controller = await createAirBoot(airOptions);

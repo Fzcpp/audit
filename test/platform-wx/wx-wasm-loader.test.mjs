@@ -1,5 +1,5 @@
 // M424: wx wasm loader 单测（L1-static-host-shim 口径）。
-// 覆盖：37/18 导出名列表（v2-only 34 air_layout_* + memory + 2 globals）与 committed dist 对拍、包路径守卫负例矩阵、
+// 覆盖：112 导出统一 audit-core profile（107 命名空间 + 2 core ABI + memory + 2 globals）与 committed core dist 对拍、包路径守卫负例矩阵、
 // 假 WXWebAssembly 的 {instance}/直接 instance 两种返回形态（同步与 Promise）、
 // arrayBuffer + instantiate 字节兜底（非标准 wx fetch 只认 arrayBuffer()）、
 // 导出缺失/类型不符 fail-closed、明确错误码与 default host 适配。
@@ -11,10 +11,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  AUDIT_FONT_SHAPER_EXPORTS,
-  AUDIT_FONT_SHAPER_REQUIRED_EXPORTS,
-  AUDIT_LAYOUT_KERNEL_EXPORTS,
-  AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
+  AUDIT_CORE_EXPORTS,
+  AUDIT_CORE_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
   WX_WASM_ERROR_CODES,
   WX_WASM_LOADER_EVIDENCE_LAYER,
@@ -33,8 +31,7 @@ import * as indexExports from '../../src/platform/wx/index.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
-const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 function makeFakeExports(names) {
   const out = {};
@@ -61,52 +58,36 @@ function makeHost(impl) {
 
 const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code === code && e.errCode === code;
 
-test('export profiles are non-empty (37 layout / 18 font) and match committed dist wasm export names', () => {
+test('export profiles: only the 112-export audit-core profile exists and it matches committed core dist export names', () => {
   assert.equal(WX_WASM_LOADER_SCHEMA_VERSION, 'audit-wx-wasm-loader/1');
   assert.equal(WX_WASM_LOADER_EVIDENCE_LAYER, 'L1-static-host-shim');
 
-  assert.ok(Array.isArray(AUDIT_LAYOUT_KERNEL_EXPORTS));
-  assert.ok(Array.isArray(AUDIT_FONT_SHAPER_EXPORTS));
-  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 37, 'layout kernel dist exports 37 names (34 air_layout_* + memory + 2 globals)');
-  assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 18, 'font shaper dist exports 18 names');
-  assert.ok(AUDIT_LAYOUT_KERNEL_EXPORTS.length > 0);
-  assert.ok(AUDIT_FONT_SHAPER_EXPORTS.length > 0);
-  assert.equal(new Set(AUDIT_LAYOUT_KERNEL_EXPORTS).size, 37);
-  assert.equal(new Set(AUDIT_FONT_SHAPER_EXPORTS).size, 18);
-
-  assert.ok(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length > 0);
-  assert.ok(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.length > 0);
-  assert.equal(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length, 35, '34 air_layout_* functions + memory');
-  assert.equal(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.length, 15, '14 required functions + memory');
-  assert.equal(new Set(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS).size, 35);
-  assert.equal(new Set(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS).size, 15);
-  for (const name of AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS) {
-    assert.ok(AUDIT_LAYOUT_KERNEL_EXPORTS.includes(name), `layout required export ${name} must be in full list`);
+  assert.ok(Array.isArray(AUDIT_CORE_EXPORTS));
+  assert.ok(Array.isArray(AUDIT_CORE_REQUIRED_EXPORTS));
+  assert.equal(AUDIT_CORE_EXPORTS.length, 112, 'unified core exports 112 names (109 functions + memory + 2 globals)');
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 110, '110 required (109 functions + memory)');
+  assert.equal(new Set(AUDIT_CORE_EXPORTS).size, 112);
+  assert.equal(new Set(AUDIT_CORE_REQUIRED_EXPORTS).size, 110);
+  for (const name of AUDIT_CORE_REQUIRED_EXPORTS) {
+    assert.ok(AUDIT_CORE_EXPORTS.includes(name), `required export ${name} must be in full list`);
   }
-  for (const name of AUDIT_FONT_SHAPER_REQUIRED_EXPORTS) {
-    assert.ok(AUDIT_FONT_SHAPER_EXPORTS.includes(name), `font required export ${name} must be in full list`);
-  }
-  assert.ok(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.includes('memory'));
-  assert.ok(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.includes('memory'));
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('memory'));
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.includes('__data_end'), false);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.includes('__heap_base'), false);
 
-  const layoutProfile = WASM_EXPORT_PROFILES['audit-layout-kernel'];
-  const fontProfile = WASM_EXPORT_PROFILES['audit-font-shaper'];
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
+  const coreProfile = WASM_EXPORT_PROFILES['audit-core'];
   assert.ok(Object.isFrozen(WASM_EXPORT_PROFILES));
-  assert.equal(layoutProfile.exportNames, AUDIT_LAYOUT_KERNEL_EXPORTS);
-  assert.equal(layoutProfile.requiredExports, AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
-  assert.equal(layoutProfile.expectedExportCount, 37);
-  assert.equal(fontProfile.exportNames, AUDIT_FONT_SHAPER_EXPORTS);
-  assert.equal(fontProfile.requiredExports, AUDIT_FONT_SHAPER_REQUIRED_EXPORTS);
-  assert.equal(fontProfile.expectedExportCount, 18);
+  assert.equal(coreProfile.exportNames, AUDIT_CORE_EXPORTS);
+  assert.equal(coreProfile.requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
+  assert.equal(coreProfile.expectedExportCount, 112);
+  assert.equal(coreProfile.rejectUnexpectedExports, true);
+  assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
+  assert.equal(WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 
-  for (const [label, wasmPath, expectedNames] of [
-    ['layout', LAYOUT_WASM_PATH, AUDIT_LAYOUT_KERNEL_EXPORTS],
-    ['font', FONT_WASM_PATH, AUDIT_FONT_SHAPER_EXPORTS],
-  ]) {
-    const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));
-    const actual = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
-    assert.deepEqual(actual, [...expectedNames].sort(), `${label} profile must match committed dist exports exactly`);
-  }
+  const mod = new WebAssembly.Module(fs.readFileSync(CORE_WASM_PATH));
+  const actual = WebAssembly.Module.exports(mod).map((e) => e.name).sort();
+  assert.deepEqual(actual, [...AUDIT_CORE_EXPORTS].sort(), 'audit-core profile must match committed core dist exports exactly');
 });
 
 test('path guard accepts only clean relative .wasm/.wasm.br package paths (fail-closed rejects)', async () => {
@@ -167,10 +148,10 @@ test('path guard accepts only clean relative .wasm/.wasm.br package paths (fail-
   }
 
   // 路径守卫必须在触碰宿主之前 fail-closed：假宿主零调用。
-  const { host, calls } = makeHost(() => ({ instance: { exports: makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS) } }));
+  const { host, calls } = makeHost(() => ({ instance: { exports: makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS) } }));
   for (const bad of badPaths) {
     await assert.rejects(
-      instantiateWxWasm(bad, { host, profile: 'audit-layout-kernel' }),
+      instantiateWxWasm(bad, { host, profile: 'audit-core' }),
       (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INVALID_PATH',
       `instantiate must reject invalid path ${JSON.stringify(String(bad))}`,
     );
@@ -179,7 +160,7 @@ test('path guard accepts only clean relative .wasm/.wasm.br package paths (fail-
 });
 
 test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise) with imports forwarded', async () => {
-  const exportsObj = makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
+  const exportsObj = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   const fakeModule = { tag: 'fake-module' };
   const imports = { env: { log: () => 0 } };
 
@@ -187,7 +168,7 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   const syncWrap = makeHost(() => ({ module: fakeModule, instance: { exports: exportsObj } }));
   const res1 = await instantiateWxWasm('./audit_layout_kernel.wasm', {
     host: syncWrap.host,
-    profile: 'audit-layout-kernel',
+    profile: 'audit-core',
     imports,
   });
   assert.equal(syncWrap.calls.length, 1);
@@ -200,10 +181,10 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   assert.equal(res1.instance.exports, exportsObj);
   assert.equal(res1.module, fakeModule);
   assert.equal(res1.validatedExports, true);
-  assert.equal(res1.profile, 'audit-layout-kernel');
-  assert.equal(res1.expectedExports.length, 35);
-  assert.equal(res1.exportCount, 35);
-  assert.deepEqual([...res1.exportNames].sort(), [...AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS].sort());
+  assert.equal(res1.profile, 'audit-core');
+  assert.equal(res1.expectedExports.length, 110);
+  assert.equal(res1.exportCount, 110);
+  assert.deepEqual([...res1.exportNames].sort(), [...AUDIT_CORE_REQUIRED_EXPORTS].sort());
   assert.equal(res1.hostKind, 'injected');
   assert.equal(res1.hostSource, 'options.host');
   assert.equal(res1.fallbackReason, null);
@@ -211,43 +192,43 @@ test('fake WXWebAssembly: {instance} and direct instance shapes (sync + Promise)
   // 同步直接 instance
   const directInstance = { exports: exportsObj };
   const syncDirect = makeHost(() => directInstance);
-  const res2 = await instantiateWxWasm('k.wasm', { host: syncDirect.host, profile: 'audit-layout-kernel' });
+  const res2 = await instantiateWxWasm('k.wasm', { host: syncDirect.host, profile: 'audit-core' });
   assert.equal(res2.instance, directInstance);
   assert.equal(res2.exports, exportsObj);
   assert.equal(res2.mode, 'wx-path');
 
   // Promise 直接 instance
   const asyncDirect = makeHost(async () => directInstance);
-  const res3 = await instantiateWxWasm('k.wasm', { host: asyncDirect.host, profile: 'audit-layout-kernel' });
+  const res3 = await instantiateWxWasm('k.wasm', { host: asyncDirect.host, profile: 'audit-core' });
   assert.equal(res3.instance, directInstance);
   assert.equal(res3.exports, exportsObj);
 
   // Promise { instance }
   const inner = { exports: exportsObj };
   const asyncWrap = makeHost(async () => ({ instance: inner }));
-  const res4 = await instantiateWxWasm('k.wasm', { host: asyncWrap.host, profile: 'audit-layout-kernel', imports });
+  const res4 = await instantiateWxWasm('k.wasm', { host: asyncWrap.host, profile: 'audit-core', imports });
   assert.equal(res4.instance, inner);
   assert.equal(asyncWrap.calls[0][1], imports);
 
-  // 37 导出完整列表（34 个 ABI v2 air_layout_* 导出 + memory + 2 个内部 global）也要能作为 expectedExports 通过
-  const fullExports = makeFakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
+  // 112 导出完整列表（107 命名空间 + 2 core ABI + memory + 2 个内部 global）也要能作为 expectedExports 通过
+  const fullExports = makeFakeExports(AUDIT_CORE_EXPORTS);
   const fullHost = makeHost(() => ({ instance: { exports: fullExports } }));
   const res5 = await instantiateWxWasm('audit_layout_kernel.wasm', {
     host: fullHost.host,
-    profile: 'audit-layout-kernel',
-    expectedExports: AUDIT_LAYOUT_KERNEL_EXPORTS,
+    profile: 'audit-core',
+    expectedExports: AUDIT_CORE_EXPORTS,
   });
-  assert.equal(res5.exportCount, 37);
+  assert.equal(res5.exportCount, 112);
   assert.ok(res5.exportNames.includes('__data_end'));
   assert.ok(res5.exportNames.includes('__heap_base'));
-  assert.equal(res5.expectedExports.length, 37);
+  assert.equal(res5.expectedExports.length, 112);
 });
 
 test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mode when only standard host exists', async () => {
   const hadWx = Object.prototype.hasOwnProperty.call(globalThis, 'WXWebAssembly');
   const prevWx = globalThis.WXWebAssembly;
   try {
-    const exportsObj = makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
+    const exportsObj = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
     const calls = [];
     globalThis.WXWebAssembly = {
       instantiate(p, i) {
@@ -255,7 +236,7 @@ test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mo
         return { instance: { exports: exportsObj } };
       },
     };
-    const res = await instantiateWxWasm('audit_layout_kernel.wasm', { profile: 'audit-layout-kernel' });
+    const res = await instantiateWxWasm('audit_layout_kernel.wasm', { profile: 'audit-core' });
     assert.equal(calls.length, 1);
     assert.equal(calls[0][0], 'audit_layout_kernel.wasm');
     assert.equal(res.hostSource, 'WXWebAssembly');
@@ -270,10 +251,10 @@ test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mo
   // Node 默认无 WXWebAssembly：适配到标准 WebAssembly（字节模式，需显式字节源）
   let readPath = null;
   const res = await instantiateWxWasm('./audit_layout_kernel.wasm', {
-    profile: 'audit-layout-kernel',
+    profile: 'audit-core',
     readBytes(p) {
       readPath = p;
-      return fs.readFileSync(LAYOUT_WASM_PATH);
+      return fs.readFileSync(CORE_WASM_PATH);
     },
   });
   assert.equal(readPath, 'audit_layout_kernel.wasm');
@@ -282,12 +263,12 @@ test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mo
   assert.equal(res.mode, 'bytes');
   assert.equal(res.usedByteFallback, false);
   assert.equal(res.validatedExports, true);
-  assert.equal(res.exportCount, 37);
+  assert.equal(res.exportCount, 112);
   assert.equal(typeof res.exports.air_layout_relayout, 'function');
   assert.ok(res.exports.memory.buffer.byteLength > 0);
 
   await assert.rejects(
-    instantiateWxWasm('audit_layout_kernel.wasm', { profile: 'audit-layout-kernel' }),
+    instantiateWxWasm('audit_layout_kernel.wasm', { profile: 'audit-core' }),
     (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_FALLBACK_UNAVAILABLE',
   );
 
@@ -296,8 +277,8 @@ test('default host adaptation prefers WXWebAssembly and uses WebAssembly byte mo
     await assert.rejects(
       instantiateWxWasm('audit_layout_kernel.wasm', {
         host,
-        profile: 'audit-layout-kernel',
-        readBytes: () => fs.readFileSync(LAYOUT_WASM_PATH),
+        profile: 'audit-core',
+        readBytes: () => fs.readFileSync(CORE_WASM_PATH),
       }),
       isLoaderError('WX_WASM_HOST_UNAVAILABLE'),
     );
@@ -312,7 +293,7 @@ test('no wasm host at all fails with WX_WASM_HOST_UNAVAILABLE', async () => {
     delete globalThis.WXWebAssembly;
     Object.defineProperty(globalThis, 'WebAssembly', { value: undefined, configurable: true, writable: true });
     await assert.rejects(
-      instantiateWxWasm('k.wasm', { profile: 'audit-layout-kernel' }),
+      instantiateWxWasm('k.wasm', { profile: 'audit-core' }),
       isLoaderError('WX_WASM_HOST_UNAVAILABLE'),
     );
   } finally {
@@ -323,7 +304,7 @@ test('no wasm host at all fails with WX_WASM_HOST_UNAVAILABLE', async () => {
 });
 
 test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetch or readBytes', async () => {
-  const layoutExports = makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
+  const layoutExports = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   const imports = { env: {} };
   const fakeBytes = Uint8Array.from([0, 97, 115, 109]).buffer;
 
@@ -342,7 +323,7 @@ test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetc
   };
   const res = await instantiateWxWasm('./audit_layout_kernel.wasm', {
     host: pathHost.host,
-    profile: 'audit-layout-kernel',
+    profile: 'audit-core',
     imports,
     fetch: async (p) => {
       fetchCalls.push(p);
@@ -377,7 +358,7 @@ test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetc
   };
   const res2 = await instantiateWxWasm('audit_layout_kernel.wasm', {
     host: { instantiate: async () => { throw new Error('path mode unsupported'); } },
-    profile: 'audit-layout-kernel',
+    profile: 'audit-core',
     readBytes(p) {
       readPaths.push(p);
       return bytesView;
@@ -392,14 +373,14 @@ test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetc
   // (c) 真实回退：假 path host 失败 + 真实字体 wasm 字节 + 真实 WebAssembly.instantiate
   const res3 = await instantiateWxWasm('audit_font_shaper.wasm', {
     host: { instantiate: () => Promise.reject(new Error('only support file type')) },
-    profile: 'audit-font-shaper',
-    readBytes: () => fs.readFileSync(FONT_WASM_PATH),
+    profile: 'audit-core',
+    readBytes: () => fs.readFileSync(CORE_WASM_PATH),
   });
   assert.equal(res3.mode, 'bytes-fallback');
   assert.equal(res3.usedByteFallback, true);
   assert.equal(res3.hostSource, 'WebAssembly');
   assert.equal(res3.hostKind, 'webassembly');
-  assert.equal(res3.exportCount, 18);
+  assert.equal(res3.exportCount, 112);
   assert.equal(typeof res3.exports.fs_parse_face, 'function');
   assert.equal(res3.validatedExports, true);
 
@@ -408,7 +389,7 @@ test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetc
   const byteInputs2 = [];
   const res4 = await instantiateWxWasm('k.wasm', {
     host: pathHost.host,
-    profile: 'audit-layout-kernel',
+    profile: 'audit-core',
     bytes: fakeBytes,
     readBytes: () => { otherSourcesCalled += 1; return fakeBytes; },
     fetch: () => { otherSourcesCalled += 1; return { arrayBuffer: async () => fakeBytes }; },
@@ -434,7 +415,7 @@ test('byte fallback: path failure falls back to arrayBuffer+instantiate via fetc
       return { instance: { exports: layoutExports } };
     },
   };
-  const res5 = await instantiateWxWasm('k.wasm', { host: fakeWa, profile: 'audit-layout-kernel', bytes: bytesView });
+  const res5 = await instantiateWxWasm('k.wasm', { host: fakeWa, profile: 'audit-core', bytes: bytesView });
   assert.equal(fakeWaCalls.length, 1);
   assert.equal(fakeWaCalls[0][0], bytesView);
   assert.equal(res5.mode, 'bytes');
@@ -447,7 +428,7 @@ test('byte fallback failure modes are explicit and never fake success', async ()
 
   // 无字节源：路径失败直接 INSTANTIATE_FAILED（不假装进过 fallback）
   await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: rejecting, profile: 'audit-layout-kernel' }),
+    instantiateWxWasm('k.wasm', { host: rejecting, profile: 'audit-core' }),
     (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INSTANTIATE_FAILED'
       && e.errCode === 'WX_WASM_INSTANTIATE_FAILED' && e.cause instanceof Error
       && /only support file type/.test(e.cause.message) && e.path === 'k.wasm',
@@ -458,9 +439,9 @@ test('byte fallback failure modes are explicit and never fake success', async ()
   await assert.rejects(
     instantiateWxWasm('k.wasm', {
       host: rejecting,
-      profile: 'audit-layout-kernel',
+      profile: 'audit-core',
       allowByteFallback: false,
-      readBytes: () => { readCalls += 1; return fs.readFileSync(LAYOUT_WASM_PATH); },
+      readBytes: () => { readCalls += 1; return fs.readFileSync(CORE_WASM_PATH); },
     }),
     isLoaderError('WX_WASM_INSTANTIATE_FAILED'),
   );
@@ -515,7 +496,7 @@ test('byte fallback failure modes are explicit and never fake success', async ()
     instantiate: () => { throw new Error('primary bytes boom'); },
   };
   await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: fakeWa, profile: 'audit-layout-kernel' }),
+    instantiateWxWasm('k.wasm', { host: fakeWa, profile: 'audit-core' }),
     isLoaderError('WX_WASM_FALLBACK_UNAVAILABLE'),
   );
   await assert.rejects(
@@ -525,14 +506,14 @@ test('byte fallback failure modes are explicit and never fake success', async ()
 });
 
 test('export validation fails closed on missing or wrong-type exports and never falls back', async () => {
-  const missingStep = makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
+  const missingStep = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   delete missingStep.air_layout_relayout;
   const ctx = makeHost(() => ({ instance: { exports: missingStep } }));
   let readCalls = 0;
   await assert.rejects(
     instantiateWxWasm('audit_layout_kernel.wasm', {
       host: ctx.host,
-      profile: 'audit-layout-kernel',
+      profile: 'audit-core',
       readBytes: () => { readCalls += 1; return new Uint8Array([0]); },
     }),
     (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_MISSING_EXPORTS'
@@ -541,32 +522,32 @@ test('export validation fails closed on missing or wrong-type exports and never 
   assert.equal(ctx.calls.length, 1);
   assert.equal(readCalls, 0, 'ABI failure must not be masked by byte fallback');
 
-  const missingFont = makeFakeExports(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS);
+  const missingFont = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   delete missingFont.fs_parse_face;
   await assert.rejects(
     instantiateWxWasm('audit_font_shaper.wasm', {
       host: { instantiate: () => ({ instance: { exports: missingFont } }) },
-      profile: 'audit-font-shaper',
+      profile: 'audit-core',
     }),
     (e) => e.code === 'WX_WASM_MISSING_EXPORTS' && e.missing.includes('fs_parse_face'),
   );
 
-  const wrongType = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS), air_layout_relayout: 123 };
+  const wrongType = { ...makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS), air_layout_relayout: 123 };
   await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: { instantiate: () => ({ exports: wrongType }) }, profile: 'audit-layout-kernel' }),
+    instantiateWxWasm('k.wasm', { host: { instantiate: () => ({ exports: wrongType }) }, profile: 'audit-core' }),
     (e) => e.code === 'WX_WASM_EXPORTS_INVALID' && e.invalid.some((x) => x.name === 'air_layout_relayout'),
   );
 
-  const badMemory = { ...makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS), memory: {} };
+  const badMemory = { ...makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS), memory: {} };
   await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: { instantiate: () => ({ exports: badMemory }) }, profile: 'audit-layout-kernel' }),
+    instantiateWxWasm('k.wasm', { host: { instantiate: () => ({ exports: badMemory }) }, profile: 'audit-core' }),
     (e) => e.code === 'WX_WASM_EXPORTS_INVALID' && e.invalid.some((x) => x.name === 'memory'),
   );
 
-  const noMemory = makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
+  const noMemory = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   delete noMemory.memory;
   await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: { instantiate: () => ({ exports: noMemory }) }, profile: 'audit-layout-kernel' }),
+    instantiateWxWasm('k.wasm', { host: { instantiate: () => ({ exports: noMemory }) }, profile: 'audit-core' }),
     (e) => e.code === 'WX_WASM_MISSING_EXPORTS' && e.missing.includes('memory'),
   );
 
@@ -596,29 +577,29 @@ test('export validation fails closed on missing or wrong-type exports and never 
 });
 
 test('validateWasmExports direct API: exports/instance shapes, explicit codes, non-empty list', () => {
-  const exportsObj = makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
-  assert.equal(validateWasmExports(exportsObj, { profile: 'audit-layout-kernel' }), exportsObj);
-  assert.equal(validateWasmExports({ exports: exportsObj }, { profile: 'audit-layout-kernel' }), exportsObj);
-  assert.equal(validateWasmExports({ instance: { exports: exportsObj } }, { profile: 'audit-layout-kernel' }), exportsObj);
+  const exportsObj = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
+  assert.equal(validateWasmExports(exportsObj, { profile: 'audit-core' }), exportsObj);
+  assert.equal(validateWasmExports({ exports: exportsObj }, { profile: 'audit-core' }), exportsObj);
+  assert.equal(validateWasmExports({ instance: { exports: exportsObj } }, { profile: 'audit-core' }), exportsObj);
   assert.equal(validateWasmExports(exportsObj), exportsObj);
 
-  assert.throws(() => validateWasmExports(null, { profile: 'audit-layout-kernel' }), isLoaderError('WX_WASM_EXPORTS_INVALID'));
-  assert.throws(() => validateWasmExports('not-object', { profile: 'audit-layout-kernel' }), isLoaderError('WX_WASM_EXPORTS_INVALID'));
-  assert.throws(() => validateWasmExports([], { profile: 'audit-layout-kernel' }), isLoaderError('WX_WASM_EXPORTS_INVALID'));
+  assert.throws(() => validateWasmExports(null, { profile: 'audit-core' }), isLoaderError('WX_WASM_EXPORTS_INVALID'));
+  assert.throws(() => validateWasmExports('not-object', { profile: 'audit-core' }), isLoaderError('WX_WASM_EXPORTS_INVALID'));
+  assert.throws(() => validateWasmExports([], { profile: 'audit-core' }), isLoaderError('WX_WASM_EXPORTS_INVALID'));
   assert.throws(() => validateWasmExports(null), isLoaderError('WX_WASM_EXPORTS_INVALID'));
   assert.throws(() => validateWasmExports(exportsObj, { expectedExports: [] }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
   assert.throws(() => validateWasmExports(exportsObj, { expectedExports: 'air_layout_relayout' }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
   assert.throws(() => validateWasmExports(exportsObj, { expectedExports: ['air_layout_relayout', ''] }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
   assert.throws(() => validateWasmExports(exportsObj, { profile: 'nope' }), isLoaderError('WX_WASM_INVALID_OPTIONS'));
   assert.throws(
-    () => validateWasmExports(exportsObj, { profile: 'audit-layout-kernel', expectedExports: ['not_there'] }),
+    () => validateWasmExports(exportsObj, { profile: 'audit-core', expectedExports: ['not_there'] }),
     (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_MISSING_EXPORTS' && e.missing.includes('not_there'),
   );
   assert.throws(() => validateWasmExports(exportsObj, null), TypeError);
 });
 
 test('instantiateWxWasm validates options, host results, and error class shape fail-closed', async () => {
-  const exportsObj = makeFakeExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
+  const exportsObj = makeFakeExports(AUDIT_CORE_REQUIRED_EXPORTS);
   const okHost = { instantiate: () => ({ instance: { exports: exportsObj } }) };
 
   const err = new WxWasmLoaderError('msg', 'WX_CODE', { phase: 'x', missing: ['a'] });
@@ -656,7 +637,7 @@ test('instantiateWxWasm validates options, host results, and error class shape f
   // host 返回畸形结果 → INVALID_RESULT（不伪造成功）
   for (const bad of [null, undefined, 'instance', 42, {}, { instance: null }, { instance: {} }, { instance: { exports: null } }, { exports: [] }]) {
     await assert.rejects(
-      instantiateWxWasm('k.wasm', { host: { instantiate: () => bad }, profile: 'audit-layout-kernel' }),
+      instantiateWxWasm('k.wasm', { host: { instantiate: () => bad }, profile: 'audit-core' }),
       (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INVALID_RESULT' && e.path === 'k.wasm',
       `expected WX_WASM_INVALID_RESULT for ${JSON.stringify(bad)}`,
     );
@@ -665,12 +646,12 @@ test('instantiateWxWasm validates options, host results, and error class shape f
   // host 同步抛错 / Promise 拒绝 → INSTANTIATE_FAILED，保留 cause
   const boom = new Error('boom');
   await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: { instantiate: () => { throw boom; } }, profile: 'audit-layout-kernel' }),
+    instantiateWxWasm('k.wasm', { host: { instantiate: () => { throw boom; } }, profile: 'audit-core' }),
     (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INSTANTIATE_FAILED' && e.cause === boom && /boom/.test(e.message),
   );
   const rejected = new Error('rejected');
   await assert.rejects(
-    instantiateWxWasm('k.wasm', { host: { instantiate: async () => { throw rejected; } }, profile: 'audit-layout-kernel' }),
+    instantiateWxWasm('k.wasm', { host: { instantiate: async () => { throw rejected; } }, profile: 'audit-core' }),
     (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_INSTANTIATE_FAILED' && e.cause === rejected,
   );
 });
@@ -704,7 +685,16 @@ test('loader source hygiene and platform index re-export are intact', () => {
   assert.equal(indexExports.validateWasmExports, validateWasmExports);
   assert.equal(indexExports.WX_WASM_ERROR_CODES, WX_WASM_ERROR_CODES);
   assert.equal(indexExports.WxWasmLoaderError, WxWasmLoaderError);
-  assert.equal(indexExports.AUDIT_LAYOUT_KERNEL_EXPORTS, AUDIT_LAYOUT_KERNEL_EXPORTS);
-  assert.equal(indexExports.AUDIT_FONT_SHAPER_EXPORTS, AUDIT_FONT_SHAPER_EXPORTS);
+  assert.equal(indexExports.AUDIT_CORE_EXPORTS, AUDIT_CORE_EXPORTS);
   assert.equal(indexExports.WASM_EXPORT_PROFILES, WASM_EXPORT_PROFILES);
+  for (const retired of [
+    'AUDIT_LAYOUT_KERNEL_EXPORTS',
+    'AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS',
+    'AUDIT_FONT_SHAPER_EXPORTS',
+    'AUDIT_FONT_SHAPER_REQUIRED_EXPORTS',
+    'WX_ENTRY_AUDIT_WASM_PATHS',
+    'WX_ENTRY_DEFAULT_FONT_WASM_PATH',
+  ]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(indexExports, retired), false, `retired export ${retired} must be gone from index`);
+  }
 });

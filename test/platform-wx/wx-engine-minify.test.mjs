@@ -573,7 +573,6 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
     'validateWasmExports',
     'WASM_EXPORT_PROFILES',
     'WX_AIR_BOOT_SCHEMA_VERSION',
-    'WX_ENTRY_AUDIT_WASM_PATHS',
     'PROBE_LOG_PREFIX',
     'WASM_URL_RE',
     'wxAirBoot',
@@ -597,6 +596,12 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
     'openContainer',
     'loadFontShaper',
     'createAuditKernelSessionSync',
+    'WX_ENTRY_AUDIT_WASM_PATHS',
+    'WX_ENTRY_DEFAULT_FONT_WASM_PATH',
+    'WX_AIR_FONT_PACKAGE_PATH',
+    'WX_AIR_FONT_PROFILE',
+    'AUDIT_LAYOUT_KERNEL_EXPORTS',
+    'AUDIT_FONT_SHAPER_EXPORTS',
   ]) {
     assert.equal(result.names.includes(name), false, 'legacy export must be gone: ' + name);
   }
@@ -605,7 +610,9 @@ test('M475 vm parity: minified real bundle exports match unminified bundle and r
   assert.equal(miniExports.PROBE_LOG_PREFIX, '[audit-wx-build]');
   assert.equal(miniExports.wxAirBoot.createWxAirBoot, miniExports.createWxAirBoot);
   assert.equal(miniExports.wxWasmLoader.instantiateWxWasm, miniExports.instantiateWxWasm);
-  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'].expectedExportCount, 18);
+  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 112);
+  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
+  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
   // Real calls on the minified bundle (not read-only imports): path guard + profile table work.
   assert.equal(miniExports.cleanPackageWasmPath('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
   assert.equal(miniExports.cleanPackageWasmPath('./audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');

@@ -16,9 +16,8 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import {
-  AUDIT_FONT_SHAPER_EXPORTS,
-  AUDIT_LAYOUT_KERNEL_EXPORTS,
-  AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
+  AUDIT_CORE_EXPORTS,
+  AUDIT_CORE_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
   WxWasmLoaderError,
   cleanPackageWasmPath,
@@ -114,22 +113,22 @@ test('M58: profile required-set is prebuilt and shared; extra expectedExports st
   assert.ok(LOADER_SRC.includes('expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports'), 'copy-on-write share kept');
   assert.ok(LOADER_SRC.includes('const mergedSet = new Set(expectedSet);'), 'merge branch copies the shared set before adding extras');
   assert.equal(LOADER_SRC.includes('expectedSet.add(name)'), false, 'shared prebuilt set is never mutated');
-  assert.equal(Object.isFrozen(WASM_EXPORT_PROFILES['audit-layout-kernel']), true);
-  assert.equal(Object.isFrozen(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS), true);
-  const layout = fakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
+  assert.equal(Object.isFrozen(WASM_EXPORT_PROFILES['audit-core']), true);
+  assert.equal(Object.isFrozen(AUDIT_CORE_REQUIRED_EXPORTS), true);
+  const layout = fakeExports(AUDIT_CORE_EXPORTS);
   // profile-only: same object returned, no copy semantics change
-  assert.equal(validateWasmExports(layout, { profile: 'audit-layout-kernel' }), layout);
-  assert.equal(validateWasmExports(layout, { profile: 'audit-layout-kernel', expectedExports: ['memory'] }), layout);
+  assert.equal(validateWasmExports(layout, { profile: 'audit-core' }), layout);
+  assert.equal(validateWasmExports(layout, { profile: 'audit-core', expectedExports: ['memory'] }), layout);
   assert.throws(
-    () => validateWasmExports(layout, { profile: 'audit-layout-kernel', expectedExports: ['no_such_export'] }),
+    () => validateWasmExports(layout, { profile: 'audit-core', expectedExports: ['no_such_export'] }),
     (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_MISSING_EXPORTS',
   );
-  const font = fakeExports(AUDIT_FONT_SHAPER_EXPORTS);
-  assert.equal(validateWasmExports(font, { profile: 'audit-font-shaper' }), font);
+  const font = fakeExports(AUDIT_CORE_EXPORTS);
+  assert.equal(validateWasmExports(font, { profile: 'audit-core' }), font);
   // mutating a caller-side copy must not poison the frozen profile list
-  const snapshot = [...AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS];
-  validateWasmExports(layout, { profile: 'audit-layout-kernel', expectedExports: ['air_layout_abi_version'] });
-  assert.deepEqual([...AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS], snapshot);
+  const snapshot = [...AUDIT_CORE_REQUIRED_EXPORTS];
+  validateWasmExports(layout, { profile: 'audit-core', expectedExports: ['air_layout_abi_version'] });
+  assert.deepEqual([...AUDIT_CORE_REQUIRED_EXPORTS], snapshot);
 });
 
 // M58 review P1-1 regression: merging an extra expectedExports name must not
@@ -139,24 +138,24 @@ test('M58: profile required-set is prebuilt and shared; extra expectedExports st
 // after a passing merge with a different extra name in between.
 test('M58 review P1-1: profile+expectedExports merge never poisons the shared required set (twice-throws regression)', () => {
   const isMissing = (e) => e instanceof WxWasmLoaderError && e.code === 'WX_WASM_MISSING_EXPORTS';
-  const opts = { profile: 'audit-layout-kernel', expectedExports: ['no_such_export_xyz'] };
-  const layout = fakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
+  const opts = { profile: 'audit-core', expectedExports: ['no_such_export_xyz'] };
+  const layout = fakeExports(AUDIT_CORE_EXPORTS);
   // the exact reproducing sequence from the review: call 1 and call 2 must
   // both throw (pre-fix, call 2 silently returned).
   assert.throws(() => validateWasmExports(layout, opts), isMissing, 'first failing call');
   assert.throws(() => validateWasmExports(layout, opts), isMissing, 'second identical failing call must still throw');
   assert.throws(() => validateWasmExports(layout, opts), isMissing, 'third identical failing call must still throw');
   // profile-only still passes afterwards
-  assert.equal(validateWasmExports(layout, { profile: 'audit-layout-kernel' }), layout);
+  assert.equal(validateWasmExports(layout, { profile: 'audit-core' }), layout);
   // passing merge with a different extra name must not poison either
-  assert.equal(validateWasmExports(layout, { profile: 'audit-layout-kernel', expectedExports: ['memory'] }), layout);
+  assert.equal(validateWasmExports(layout, { profile: 'audit-core', expectedExports: ['memory'] }), layout);
   assert.throws(() => validateWasmExports(layout, opts), isMissing, 'still fail-closed after a passing merge');
   // the other profile is independent and likewise fail-closed twice in a row
-  const fontOpts = { profile: 'audit-font-shaper', expectedExports: ['no_such_export_xyz'] };
-  const font = fakeExports(AUDIT_FONT_SHAPER_EXPORTS);
+  const fontOpts = { profile: 'audit-core', expectedExports: ['no_such_export_xyz'] };
+  const font = fakeExports(AUDIT_CORE_EXPORTS);
   assert.throws(() => validateWasmExports(font, fontOpts), isMissing);
   assert.throws(() => validateWasmExports(font, fontOpts), isMissing);
-  assert.equal(validateWasmExports(font, { profile: 'audit-font-shaper' }), font);
+  assert.equal(validateWasmExports(font, { profile: 'audit-core' }), font);
 });
 
 test('M58: build collision guards use prebuilt lowercase sets; canonical-path error text unchanged', () => {
@@ -168,15 +167,21 @@ test('M58: build collision guards use prebuilt lowercase sets; canonical-path er
     assert.throws(() => validateWasmUrl(dest), (e) => e && e.code === 'WX_BUILD_INVALID_WASM_URL', `expected reject: ${dest}`);
   }
   // canonical audit wasm paths still accepted; other audit-wasm/* still rejected with same message shape
-  assert.equal(validateWasmUrl('audit-wasm/audit_layout_kernel.wasm'), 'audit-wasm/audit_layout_kernel.wasm');
-  assert.equal(validateWasmUrl('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
-  // M186: unified core plain + brotli twin are canonical audit-wasm destinations.
   assert.equal(validateWasmUrl('audit-wasm/audit_core.wasm'), 'audit-wasm/audit_core.wasm');
   assert.equal(validateWasmUrl('audit-wasm/audit_core.wasm.br'), 'audit-wasm/audit_core.wasm.br');
+  // M223: the retired standalone layout/font shaper paths are no longer canonical.
+  assert.throws(
+    () => validateWasmUrl('audit-wasm/audit_layout_kernel.wasm'),
+    (e) => e && e.code === 'WX_BUILD_INVALID_WASM_URL',
+  );
+  assert.throws(
+    () => validateWasmUrl('audit-wasm/audit_font_shaper.wasm'),
+    (e) => e && e.code === 'WX_BUILD_INVALID_WASM_URL',
+  );
   assert.throws(
     () => validateWasmUrl('audit-wasm/other.wasm'),
     (e) => e && e.code === 'WX_BUILD_INVALID_WASM_URL'
-      && /only the canonical audit wasm paths audit-wasm\/audit_layout_kernel\.wasm, audit-wasm\/audit_font_shaper\.wasm, audit-wasm\/audit_core\.wasm, audit-wasm\/audit_core\.wasm\.br are allowed/.test(e.message),
+      && /only the canonical audit wasm paths audit-wasm\/audit_core\.wasm, audit-wasm\/audit_core\.wasm\.br are allowed/.test(e.message),
   );
   assert.ok(WX_BUILD_KNOWN_GENERATED.includes('game.json'));
 });

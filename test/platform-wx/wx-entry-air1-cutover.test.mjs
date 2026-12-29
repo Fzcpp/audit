@@ -44,7 +44,7 @@ import {
   buildWxPackage,
 } from '../../tools/wx-build/build-wx.mjs';
 import {
-  AUDIT_WASM_PACKAGE_PATHS,
+  AUDIT_CORE_WASM_PACKAGE_PATHS,
   inspectWxPackageDir,
   runPackageGate,
 } from '../../tools/wx-package-gate/package-gate.mjs';
@@ -52,7 +52,6 @@ import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import {
   WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE,
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
-  WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
   WX_ENTRY_ENGINE_GLOBAL_KEY,
@@ -858,9 +857,8 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
   assert.equal(WX_ENTRY_ENGINE_GLOBAL_KEY, ENGINE_BUNDLE_GLOBAL_KEY);
   assert.equal(WX_BUILD_ENGINE_SUBPACKAGE.name, WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE);
   assert.equal(WX_BUILD_WASM_SUBPACKAGE.name, WX_ENTRY_AUDIT_WASM_SUBPACKAGE);
-  assert.deepEqual({ ...AUDIT_WASM_PACKAGE_PATHS }, { ...WX_ENTRY_AUDIT_WASM_PATHS });
-  assert.equal(AUDIT_WASM_PACKAGE_PATHS.layout, 'audit-wasm/audit_layout_kernel.wasm');
-  assert.equal(AUDIT_WASM_PACKAGE_PATHS.font, 'audit-wasm/audit_font_shaper.wasm');
+  assert.deepEqual({ ...AUDIT_CORE_WASM_PACKAGE_PATHS }, { core: WX_ENTRY_AUDIT_CORE_WASM_PATHS.core });
+  assert.equal(AUDIT_CORE_WASM_PACKAGE_PATHS.core, 'audit-wasm/audit_core.wasm');
 
   withTempDir('m1491-cutover-build-', (tmp) => {
     const { built, outDir } = buildCutoverFixture(tmp);
@@ -926,8 +924,8 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
       assert.equal(sha256Hex(disk), sha256Hex(distBytes));
       assert.ok(built.buildInfo.files.includes(canonical));
     }
-    assert.equal(fs.existsSync(path.join(outDir, WX_ENTRY_AUDIT_WASM_PATHS.layout)), false, 'legacy layout kernel must not be staged by default');
-    assert.equal(fs.existsSync(path.join(outDir, WX_ENTRY_AUDIT_WASM_PATHS.font)), false, 'legacy font shaper must not be staged by default');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'retired layout kernel must not be staged');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'audit_font_shaper.wasm')), false, 'retired font shaper must not be staged');
     assert.equal(budgets.wasmBytes, fs.statSync(CORE_WASM_PATH).size + fs.statSync(CORE_BR_WASM_PATH).size);
     assert.ok(fs.existsSync(path.join(outDir, 'audit-wasm', 'game.js')));
 
@@ -955,16 +953,20 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
     assert.equal(JSON.parse(fs.readFileSync(path.join(outDir, keyframesRel), 'utf8')).version, 1);
     assert.equal(built.buildInfo.precompiledRules.sha256, rulesManifest.sha256);
 
-    // Independent re-inspection: package-gate PASS. The legacy gate audit-placement
-    // check only knows layout/font canonical paths, so it stays disabled for the
-    // core-only package; build-wx's own core validation (above) is the fail-closed gate.
+    // Independent re-inspection: package-gate PASS with the audit-placement
+    // check enabled and validating the single unified core pair (M223).
     const again = runPackageGate({
       dir: outDir,
       wasmManifestEntries: built.buildInfo.wasmFiles,
     });
     assert.equal(again.pass, true, JSON.stringify(again.failures));
-    assert.equal(again.auditWasmPlacement.enabled, false);
-    assert.equal(again.auditWasmPlacement.checks.length, 0);
+    assert.equal(again.auditWasmPlacement.enabled, true);
+    assert.equal(again.auditWasmPlacement.mode, 'core');
+    assert.deepEqual(
+      again.auditWasmPlacement.checks.map((c) => c.logicalName).sort(),
+      ['core', 'core-br'],
+    );
+    assert.equal(again.auditWasmPlacement.checks.every((c) => c.pass === true), true, JSON.stringify(again.auditWasmPlacement.checks));
     const inspection = inspectWxPackageDir(outDir);
     assert.equal(inspection.manifest.subpackageCount, 3);
     assert.deepEqual(inspection.stats.subpackages.map((s) => s.root).sort(), ['audit-engine', 'audit-wasm', 'games/audit-smoke']);
@@ -1369,17 +1371,17 @@ test('M1491 (b4) subpackage factory boots AIR1 via global engine slot without cr
   });
 });
 
-test('M186 r1 (b5) explicit legacy fontWasmPackagePath composes through createWxEntry().bootGame() and real createWxAirBoot on a legacy-only host', async () => {
-  await withTempDir('m186-cutover-legacy-', async (tmp) => {
+test('M223 (b5) retired legacy fontWasmPackagePath is rejected fail-closed through createWxEntry().bootGame() on a legacy-only host', async () => {
+  await withTempDir('m223-cutover-legacy-', async (tmp) => {
     const { built, bundleSrc, files } = buildCutoverFixture(tmp);
     assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
-    // Legacy-only package: the unified core is absent; only the standalone
-    // layout + font wasm exist at their canonical audit-wasm package paths.
+    // Legacy-only host package: the unified core is absent; only the retired
+    // standalone layout + font wasm exist at their old canonical paths.
     const legacyFiles = new Map(files);
     legacyFiles.delete(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
     legacyFiles.delete(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr);
-    legacyFiles.set(WX_ENTRY_AUDIT_WASM_PATHS.font, new Uint8Array(fs.readFileSync(FONT_WASM_PATH)));
-    legacyFiles.set(WX_ENTRY_AUDIT_WASM_PATHS.layout, new Uint8Array(fs.readFileSync(LAYOUT_WASM_PATH)));
+    legacyFiles.set('audit-wasm/audit_font_shaper.wasm', new Uint8Array(fs.readFileSync(FONT_WASM_PATH)));
+    legacyFiles.set('audit-wasm/audit_layout_kernel.wasm', new Uint8Array(fs.readFileSync(LAYOUT_WASM_PATH)));
 
     const env = createCutoverWxEnv({ files: legacyFiles, autoSuccess: true });
     const sandbox = {
@@ -1397,28 +1399,29 @@ test('M186 r1 (b5) explicit legacy fontWasmPackagePath composes through createWx
       subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
     });
     await entry.loadSubpackage('audit-smoke');
-    const controller = await entry.bootGame('audit-smoke', {
-      fontWasmPackagePath: WX_ENTRY_AUDIT_WASM_PATHS.font,
-    });
-    try {
-      assert.equal(controller.coreWasm, null, 'explicit legacy option must not load the unified core');
-      assert.equal(controller.fontWasm.profile, 'audit-font-shaper');
-      assert.equal(controller.fontWasm.path, WX_ENTRY_AUDIT_WASM_PATHS.font);
-      assert.equal(controller.fontWasm.exportCount, 18);
-      assert.equal(controller.fontWasm.openedFaces.length, 0);
-      assert.equal(controller.assembly.fontEngine.fontAssetBacked, true);
-      assert.deepEqual(
-        env.state.wasmCalls.slice().sort(),
-        [WX_ENTRY_AUDIT_WASM_PATHS.font, WX_ENTRY_AUDIT_WASM_PATHS.layout].sort(),
-        'legacy path must instantiate both standalone wasm modules and never attempt the core',
-      );
-      const frame = controller.renderFrame(16);
-      assert.equal(frame.rendered, true, JSON.stringify(frame));
-      assert.ok(frame.drawCalls >= 1, `drawCalls must be > 0, got ${frame.drawCalls}`);
-    } finally {
-      controller.dispose();
-    }
+    const before = env.state.wasmCalls.length;
+    await assert.rejects(
+      () => entry.bootGame('audit-smoke', { fontWasmPackagePath: 'audit-wasm/audit_font_shaper.wasm' }),
+      (err) => err && err.code === 'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
+    );
+    await assert.rejects(
+      () => entry.bootGame('audit-smoke', { layoutWasmPackagePath: 'audit-wasm/audit_layout_kernel.wasm' }),
+      (err) => err && err.code === 'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
+    );
+    await assert.rejects(
+      () => entry.bootGame('audit-smoke', { legacyTwoWasm: true }),
+      (err) => err && err.code === 'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
+    );
+    assert.equal(env.state.wasmCalls.length, before, 'rejected legacy options must not instantiate any wasm');
+    assert.equal(entry.currentController, null, 'rejected legacy options must not create a controller');
     assert.equal(liveTouchListeners(env.state), 0);
     assert.equal(env.state.resizeHandlers.length, 0);
+
+    // Without the unified core the single-core boot path still fails closed
+    // (never falls back to the retired standalone modules).
+    await assert.rejects(
+      () => entry.bootGame('audit-smoke', {}),
+      (err) => err && err.code === 'WX_AIR_BOOT_CORE_WASM_FAILED',
+    );
   });
 });

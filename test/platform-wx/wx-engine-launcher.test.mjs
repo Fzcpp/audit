@@ -48,14 +48,11 @@ import * as wxAirFontModule from '../../src/platform/wx/wx-air-font.mjs';
 import * as wxWasmLoaderModule from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
-  WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_ENGINE_GLOBAL_KEY,
 } from '../../src/platform/wx/wx-entry.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const ENGINE_ENTRY_PATH = path.join(AUDIT_ROOT, 'tools', 'wx-build', 'engine-entry.mjs');
-const LAYOUT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
-const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 
 const BOOT_OK_RE = new RegExp(
   '^\\[audit-wx-engine\\] boot prewarm ok bootPrewarmMs=\\d+(?:\\.\\d+)? wasmCoreMs=\\d+(?:\\.\\d+)?'
@@ -129,7 +126,6 @@ test('M1491 engine-entry exports the AIR1 wx engine surface and drops the retire
   assert.equal(engineEntryModule.validateWasmExports, wxWasmLoaderModule.validateWasmExports);
   assert.equal(engineEntryModule.WX_AIR_BOOT_SCHEMA_VERSION, WX_AIR_BOOT_SCHEMA_VERSION);
   assert.equal(engineEntryModule.WX_ENTRY_ENGINE_GLOBAL_KEY, ENGINE_BUNDLE_GLOBAL_KEY);
-  assert.equal(engineEntryModule.WX_ENTRY_AUDIT_WASM_PATHS.font, WX_ENTRY_AUDIT_WASM_PATHS.font);
 
   // Namespace exports carry the direct modules (no legacy namespaces).
   assert.equal(engineEntryModule.wxAirBoot.createWxAirBoot, createWxAirBoot);
@@ -162,6 +158,13 @@ test('M1491 engine-entry exports the AIR1 wx engine surface and drops the retire
     'openTemplatePackage',
     'validatePackage',
     'bootAuditEngine',
+    'WX_ENTRY_AUDIT_WASM_PATHS',
+    'WX_ENTRY_DEFAULT_FONT_WASM_PATH',
+    'WX_AIR_FONT_PACKAGE_PATH',
+    'WX_AIR_FONT_PROFILE',
+    'WX_AIR_LAYOUT_KERNEL_PACKAGE_PATH',
+    'AUDIT_LAYOUT_KERNEL_EXPORTS',
+    'AUDIT_FONT_SHAPER_EXPORTS',
   ]) {
     assert.equal(Object.prototype.hasOwnProperty.call(engineEntryModule, name), false, `legacy export ${name} must be gone from engine-entry`);
   }
@@ -410,8 +413,6 @@ function makeLauncherWx(files) {
 }
 
 test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewarms with committed wasm, loads game subpackage and runs AIR1 boot + probes (locked vm)', async () => {
-  assert.ok(fs.existsSync(LAYOUT_WASM_PATH));
-  assert.ok(fs.existsSync(FONT_WASM_PATH));
   await withTempDir('audit-wx-engine-launcher-', async (tmp) => {
     const built = buildWxPackage({
       cwd: tmp,

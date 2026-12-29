@@ -1,8 +1,8 @@
-// M196: single-core audit wasm placement/final-form gate tests. The default
-// `core` mode accepts the canonical unified package
+// M196/M223: single-core audit wasm placement/final-form gate tests. The only
+// mode is `core`: it accepts the canonical unified package
 // (audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br, logical
-// core/core-br) and rejects a missing core when requireAuditWasm; explicit
-// `legacy-two-wasm` mode keeps validating the legacy layout/font pair.
+// core/core-br) and rejects a missing core when requireAuditWasm; the retired
+// standalone layout/font shaper wasm (and legacy-two-wasm mode) fails closed.
 // Pure Node, no Chrome / WeChat CLI involved.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,17 +16,17 @@ import {
   AUDIT_CORE_WASM_BR_PACKAGE_PATHS,
   AUDIT_CORE_WASM_PACKAGE_PATHS,
   AUDIT_WASM_BR_MAX_DECOMPRESSED_BYTES,
-  AUDIT_WASM_BR_PACKAGE_PATHS,
   AUDIT_WASM_FINAL_FORM,
   AUDIT_WASM_MIN_BYTES,
   AUDIT_WASM_MODES,
-  AUDIT_WASM_PACKAGE_PATHS,
   collectAuditWasmPlacement,
   evaluateWxPackageSizes,
   formatPackageGateReport,
   inspectWxPackageDir,
   inspectWxPackageFiles,
+  isStandaloneKernelWasmPath,
   isStrayAuditWasmBrPath,
+  PackageGateError,
   resolveAuditWasmMinBytes,
   resolveAuditWasmMode,
   resolveWasmFinalFormExpectation,
@@ -35,6 +35,7 @@ import {
   validateWasmBrFinalForm,
   validateWasmModuleFinalForm,
 } from '../../tools/wx-package-gate/package-gate.mjs';
+import * as gateModule from '../../tools/wx-package-gate/package-gate.mjs';
 import { runCli } from '../../tools/wx-package-gate/check-wx-package.mjs';
 import {
   AUDIT_CORE_EXPORTS,
@@ -129,20 +130,18 @@ function buildMinimalCoreSurfaceWasm(padToBytes) {
   return Buffer.from(parts);
 }
 
-test('M196 core constants, pinned 112-export profile and helper surfaces', () => {
+test('M196/M223 core constants, pinned 112-export profile and helper surfaces (single unified core)', () => {
   assert.deepEqual({ ...AUDIT_CORE_WASM_PACKAGE_PATHS }, { core: 'audit-wasm/audit_core.wasm' });
   assert.deepEqual({ ...AUDIT_CORE_WASM_BR_PACKAGE_PATHS }, { 'core-br': 'audit-wasm/audit_core.wasm.br' });
-  assert.equal(AUDIT_WASM_MODES.core, 'core');
-  assert.equal(AUDIT_WASM_MODES.legacyTwoWasm, 'legacy-two-wasm');
-  // Legacy canonical paths stay untouched for explicit legacy-two-wasm mode.
-  assert.deepEqual({ ...AUDIT_WASM_PACKAGE_PATHS }, {
-    layout: 'audit-wasm/audit_layout_kernel.wasm',
-    font: 'audit-wasm/audit_font_shaper.wasm',
-  });
-  assert.deepEqual({ ...AUDIT_WASM_BR_PACKAGE_PATHS }, {
-    layout: 'audit-wasm/audit_layout_kernel.wasm.br',
-    font: 'audit-wasm/audit_font_shaper.wasm.br',
-  });
+  assert.deepEqual({ ...AUDIT_WASM_MODES }, { core: 'core' });
+  assert.equal(Object.prototype.hasOwnProperty.call(AUDIT_WASM_MODES, 'legacyTwoWasm'), false);
+  // M223: the retired standalone layout/font paths exist nowhere as gate exports.
+  assert.equal(Object.prototype.hasOwnProperty.call(gateModule, 'AUDIT_WASM_PACKAGE_PATHS'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(gateModule, 'AUDIT_WASM_BR_PACKAGE_PATHS'), false);
+  assert.deepEqual(Object.keys(AUDIT_WASM_FINAL_FORM), ['core']);
+  const isInvalidArgs = (e) => e instanceof PackageGateError && e.code === 'INVALID_ARGUMENTS';
+  assert.throws(() => resolveWasmFinalFormExpectation('layout', undefined), isInvalidArgs);
+  assert.throws(() => resolveWasmFinalFormExpectation('font', undefined), isInvalidArgs);
   // The pinned core surface mirrors wx-wasm-loader's audit-core profile exactly.
   assert.equal(AUDIT_CORE_EXPORTS.length, 112);
   assert.deepEqual([...AUDIT_WASM_FINAL_FORM.core.allNames], [...AUDIT_CORE_EXPORTS]);
@@ -151,10 +150,11 @@ test('M196 core constants, pinned 112-export profile and helper surfaces', () =>
   assert.equal(AUDIT_WASM_FINAL_FORM.core.requiredExports.find((r) => r.name === 'air_core_abi_version').kind, 'function');
 
   assert.equal(AUDIT_WASM_MIN_BYTES, 50000);
-  assert.deepEqual(resolveAuditWasmMinBytes(undefined), { core: 50000, layout: 50000, font: 50000 });
-  assert.deepEqual(resolveAuditWasmMinBytes({ core: 80000 }), { core: 80000, layout: 50000, font: 50000 });
+  assert.deepEqual(resolveAuditWasmMinBytes(undefined), { core: 50000 });
+  assert.deepEqual(resolveAuditWasmMinBytes({ core: 80000 }), { core: 80000 });
   assert.throws(() => resolveAuditWasmMinBytes({ core: 49999 }), /放宽|RELAXATION/);
-  assert.throws(() => resolveAuditWasmMinBytes({ bogus: 1 }), /未知/);
+  assert.throws(() => resolveAuditWasmMinBytes({ layout: 60000 }), /未知|仅允许 core/);
+  assert.throws(() => resolveAuditWasmMinBytes({ bogus: 1 }), /未知|仅允许 core/);
 
   // core-br shares the pinned core surface; overrides stay tighten-only.
   const coreExp = resolveWasmFinalFormExpectation('core', undefined);
@@ -173,12 +173,17 @@ test('M196 core constants, pinned 112-export profile and helper surfaces', () =>
   const tightened = resolveWasmFinalFormExpectation('core', { requiredExports: [{ name: 'extra_required_export' }] });
   assert.ok(tightened.requiredNames.includes('extra_required_export'));
 
-  // Stray detection covers the unified core twin.
+  // Stray detection covers the unified core twin; standalone kernels are a
+  // separate unconditional fail-closed class.
   assert.equal(isStrayAuditWasmBrPath(CORE_BR_PATH), false);
   assert.equal(isStrayAuditWasmBrPath('audit_core.wasm.br'), true);
   assert.equal(isStrayAuditWasmBrPath('games/x/audit_core.wasm.br'), true);
   assert.equal(isStrayAuditWasmBrPath('audit-wasm/audit_layout_kernel.wasm.br'), false);
   assert.equal(isStrayAuditWasmBrPath('kernel.wasm.br'), false);
+  assert.equal(isStandaloneKernelWasmPath(LAYOUT_PATH), true);
+  assert.equal(isStandaloneKernelWasmPath(FONT_PATH), true);
+  assert.equal(isStandaloneKernelWasmPath(CORE_PATH), false);
+  assert.equal(isStandaloneKernelWasmPath(CORE_BR_PATH), false);
 
   // Enablement recognizes core declarations (and still ignores bare entries).
   assert.equal(shouldCheckAuditWasmPlacement({ manifestEntries: [{ packagePath: CORE_PATH, bytes: 1, auditWasm: true }] }), true);
@@ -186,8 +191,8 @@ test('M196 core constants, pinned 112-export profile and helper surfaces', () =>
   assert.equal(shouldCheckAuditWasmPlacement({ manifestEntries: [{ packagePath: CORE_PATH, bytes: 1, auditCore: true }] }), true);
   assert.equal(shouldCheckAuditWasmPlacement({ manifestEntries: [{ packagePath: CORE_PATH, bytes: 1 }] }), false);
   assert.equal(shouldCheckAuditWasmPlacement({ manifestEntries: [], requireAuditWasm: true }), true);
+  assert.equal(shouldCheckAuditWasmPlacement({ manifestEntries: [{ packagePath: LAYOUT_PATH, bytes: 1, legacyTwoWasm: true }] }), false);
 });
-
 test('M196 core profile: real dist audit_core.wasm(.br) passes; legacy modules cross-wired fail closed', () => {
   const { core, coreBr, layout } = loadDist();
   const verdict = validateWasmModuleFinalForm(core, AUDIT_WASM_FINAL_FORM.core);
@@ -207,10 +212,6 @@ test('M196 core profile: real dist audit_core.wasm(.br) passes; legacy modules c
   const layoutAsCore = validateWasmModuleFinalForm(layout, AUDIT_WASM_FINAL_FORM.core);
   assert.equal(layoutAsCore.pass, false);
   assert.equal(layoutAsCore.code, 'AUDIT_WASM_FINAL_FORM_MISSING_EXPORTS');
-  // The unified core has exports outside the legacy layout surface.
-  const coreAsLayout = validateWasmModuleFinalForm(core, AUDIT_WASM_FINAL_FORM.layout);
-  assert.equal(coreAsLayout.pass, false);
-  assert.equal(coreAsLayout.code, 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS');
 
   assert.equal(
     validateWasmBrFinalForm(Buffer.from([0xff, 0x00, 0x11]), AUDIT_WASM_FINAL_FORM.core).code,
@@ -222,63 +223,27 @@ test('M196 core profile: real dist audit_core.wasm(.br) passes; legacy modules c
   );
 });
 
-test('M196 resolveAuditWasmMode: core default, manifest declarations, explicit legacy, invalid rejected', () => {
+test('M196/M223 resolveAuditWasmMode: core is the only mode; retired legacy-two-wasm and invalid values throw', () => {
   assert.deepEqual(resolveAuditWasmMode({}), { mode: 'core', source: 'default' });
   assert.deepEqual(resolveAuditWasmMode({ manifestEntries: [] }), { mode: 'core', source: 'default' });
   assert.deepEqual(resolveAuditWasmMode({ auditWasmMode: 'core' }), { mode: 'core', source: 'option' });
   assert.deepEqual(
-    resolveAuditWasmMode({ auditWasmMode: 'legacy-two-wasm', manifestEntries: [{ packagePath: CORE_PATH, auditWasm: true }] }),
-    { mode: 'legacy-two-wasm', source: 'option' },
-    'explicit option wins over manifest declarations',
-  );
-  assert.deepEqual(
     resolveAuditWasmMode({ manifestEntries: [{ packagePath: CORE_PATH, bytes: 1, auditWasm: true }] }),
-    { mode: 'core', source: 'manifest' },
-  );
-  assert.deepEqual(
-    resolveAuditWasmMode({ manifestEntries: [{ packagePath: CORE_PATH, bytes: 1, auditCore: true }] }),
-    { mode: 'core', source: 'manifest' },
-  );
-  assert.deepEqual(
-    resolveAuditWasmMode({ manifestEntries: [{ packagePath: CORE_BR_PATH, bytes: 1, auditWasm: true }] }),
-    { mode: 'core', source: 'manifest' },
-  );
-  assert.deepEqual(
-    resolveAuditWasmMode({ manifestEntries: [{ packagePath: LAYOUT_PATH, bytes: 1, auditWasm: true }] }),
-    { mode: 'legacy-two-wasm', source: 'manifest' },
-  );
-  assert.deepEqual(
-    resolveAuditWasmMode({ manifestEntries: [{ packagePath: FONT_PATH, bytes: 1, fromGameJsonManifest: true }] }),
-    { mode: 'legacy-two-wasm', source: 'manifest' },
-  );
-  assert.deepEqual(
-    resolveAuditWasmMode({ manifestEntries: [{ packagePath: LAYOUT_PATH, bytes: 1, legacyTwoWasm: true }] }),
-    { mode: 'legacy-two-wasm', source: 'manifest' },
-  );
-  // Bare legacy entries without audit flags never select legacy mode.
-  assert.deepEqual(
-    resolveAuditWasmMode({ manifestEntries: [{ packagePath: LAYOUT_PATH, bytes: 1 }] }),
     { mode: 'core', source: 'default' },
   );
-  // Core declaration wins over a coexisting legacy declaration.
+  // Legacy manifest declarations no longer select any mode.
   assert.deepEqual(
-    resolveAuditWasmMode({
-      manifestEntries: [
-        { packagePath: LAYOUT_PATH, bytes: 1, auditWasm: true, legacyTwoWasm: true },
-        { packagePath: CORE_PATH, bytes: 1, auditWasm: true },
-      ],
-    }),
-    { mode: 'core', source: 'manifest' },
+    resolveAuditWasmMode({ manifestEntries: [{ packagePath: LAYOUT_PATH, bytes: 1, legacyTwoWasm: true }] }),
+    { mode: 'core', source: 'default' },
   );
-  for (const bad of ['bogus', 'legacy', '', true, 42]) {
+  for (const bad of ['legacy-two-wasm', 'legacy', 'bogus', '', true, 42]) {
     assert.throws(
       () => resolveAuditWasmMode({ auditWasmMode: bad }),
-      (e) => e.code === 'INVALID_ARGUMENTS' && /auditWasmMode/.test(e.message),
+      (e) => e instanceof PackageGateError && e.code === 'INVALID_ARGUMENTS' && /auditWasmMode/.test(e.message),
       `invalid auditWasmMode ${JSON.stringify(bad)} must throw fail-closed`,
     );
   }
 });
-
 test('M196 collectAuditWasmPlacement surfaces core / core-br with subpackage attribution', () => {
   const { core, coreBr } = loadDist();
   const files = [
@@ -423,7 +388,7 @@ test('M196 core default: missing core / wrong package / tiny stub / manifest siz
   assert.equal(mismatch.pass, false);
   assert.equal(mismatch.auditWasmPlacement.enabled, true);
   assert.equal(mismatch.auditWasmPlacement.mode, 'core');
-  assert.equal(mismatch.auditWasmPlacement.modeSource, 'manifest');
+  assert.equal(mismatch.auditWasmPlacement.modeSource, 'default');
   assert.ok(mismatch.failures.some((f) => f.code === 'AUDIT_WASM_SIZE_MISMATCH' && f.name === 'core'));
 });
 
@@ -513,7 +478,7 @@ test('M196 core-br wrong-package / stray placement rejected', () => {
   assert.ok(straySub.failures.some((f) => f.code === 'AUDIT_WASM_BR_STRAY_PATH' && f.file === 'games/audit-smoke/audit_core.wasm.br'));
 });
 
-test('M196 explicit legacy-two-wasm: legacy pair passes only when declared; core default rejects it', () => {
+test('M223 retired legacy-two-wasm packages fail closed unconditionally (standalone kernel wasm + missing unified core)', () => {
   const { layout, font } = loadDist();
   const legacyFiles = [
     { path: 'game.js', bytes: 100 },
@@ -522,52 +487,42 @@ test('M196 explicit legacy-two-wasm: legacy pair passes only when declared; core
     { path: 'audit-wasm/game.js', bytes: 133 },
     { path: 'games/audit-smoke/package.bin', bytes: 200 },
   ];
-  const viaOption = evaluateWxPackageSizes(inspectWxPackageFiles(legacyFiles, { manifest: MANIFEST }), {
-    requireAuditWasm: true,
-    auditWasmMode: 'legacy-two-wasm',
-  });
-  assert.equal(viaOption.pass, true, JSON.stringify(viaOption.failures));
-  assert.equal(viaOption.auditWasmPlacement.mode, 'legacy-two-wasm');
-  assert.equal(viaOption.auditWasmPlacement.modeSource, 'option');
-  assert.deepEqual(viaOption.auditWasmPlacement.checks.map((c) => c.logicalName).sort(), ['font', 'layout']);
-  for (const check of viaOption.auditWasmPlacement.checks) {
-    assert.equal(check.pass, true, check.message);
-    assert.equal(check.finalForm.performed, true);
-    assert.equal(check.finalForm.importCount, 0);
-  }
+  // Even without requireAuditWasm the retired standalone kernel wasm fails closed.
+  const noRequire = evaluateWxPackageSizes(inspectWxPackageFiles(legacyFiles, { manifest: MANIFEST }), {});
+  assert.equal(noRequire.pass, false);
+  assert.equal(noRequire.auditWasmPlacement.standaloneKernelWasmFiles.length, 2);
+  assert.ok(noRequire.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT' && f.file === LAYOUT_PATH));
+  assert.ok(noRequire.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT' && f.file === FONT_PATH));
 
+  // Legacy manifest entries never enable legacy placement; core is missing.
   const viaManifest = evaluateWxPackageSizes(inspectWxPackageFiles(legacyFiles, { manifest: MANIFEST }), {
     wasmManifestEntries: [
       { packagePath: LAYOUT_PATH, bytes: layout.length, auditWasm: true, legacyTwoWasm: true },
       { packagePath: FONT_PATH, bytes: font.length, auditWasm: true, legacyTwoWasm: true },
     ],
   });
-  assert.equal(viaManifest.pass, true, JSON.stringify(viaManifest.failures));
-  assert.equal(viaManifest.auditWasmPlacement.enabled, true);
-  assert.equal(viaManifest.auditWasmPlacement.mode, 'legacy-two-wasm');
-  assert.equal(viaManifest.auditWasmPlacement.modeSource, 'manifest');
+  assert.equal(viaManifest.pass, false);
+  assert.equal(viaManifest.auditWasmPlacement.mode, 'core');
+  assert.equal(viaManifest.auditWasmPlacement.enabled, false, 'legacy path entries must not enable the core placement check');
+  assert.ok(viaManifest.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT'));
 
-  // Default mode is core: without an explicit legacy declaration the legacy
-  // pair is rejected for its missing core under requireAuditWasm.
-  const asDefault = evaluateWxPackageSizes(inspectWxPackageFiles(legacyFiles, { manifest: MANIFEST }), { requireAuditWasm: true });
-  assert.equal(asDefault.pass, false);
-  assert.equal(asDefault.auditWasmPlacement.mode, 'core');
-  assert.equal(asDefault.auditWasmPlacement.modeSource, 'default');
-  assert.ok(asDefault.failures.some((f) => f.code === 'AUDIT_WASM_MISSING' && f.name === 'core'));
-
-  const forcedCore = evaluateWxPackageSizes(inspectWxPackageFiles(legacyFiles, { manifest: MANIFEST }), {
-    requireAuditWasm: true,
-    auditWasmMode: 'core',
-  });
-  assert.equal(forcedCore.pass, false);
-  assert.equal(forcedCore.auditWasmPlacement.modeSource, 'option');
-  assert.ok(forcedCore.failures.some((f) => f.code === 'AUDIT_WASM_MISSING' && f.name === 'core'));
+  // The retired explicit mode option throws fail-closed.
+  assert.throws(
+    () => evaluateWxPackageSizes(inspectWxPackageFiles(legacyFiles, { manifest: MANIFEST }), {
+      requireAuditWasm: true,
+      auditWasmMode: 'legacy-two-wasm',
+    }),
+    (e) => e instanceof PackageGateError && e.code === 'INVALID_ARGUMENTS',
+  );
 });
-
 test('M196 auditWasmMode is validated eagerly even when the check is disabled', () => {
   const inspection = inspectWxPackageFiles([{ path: 'game.js', bytes: 10 }]);
   assert.throws(
     () => evaluateWxPackageSizes(inspection, { auditWasmMode: 'bogus' }),
+    (e) => e.code === 'INVALID_ARGUMENTS' && /auditWasmMode/.test(e.message),
+  );
+  assert.throws(
+    () => evaluateWxPackageSizes(inspection, { auditWasmMode: 'legacy-two-wasm' }),
     (e) => e.code === 'INVALID_ARGUMENTS' && /auditWasmMode/.test(e.message),
   );
 });
@@ -593,7 +548,7 @@ test('M196 wasmFinalForm overrides tighten the core pin fail-closed', () => {
   );
 });
 
-test('M196 build-wx M186 manifest entries: core/core-br declare core mode; legacyTwoWasm entries declare legacy mode', () => {
+test('M196/M223 build-wx manifest entries: core/core-br declare the unified core; legacyTwoWasm entries fail closed', () => {
   const { core, coreBr, layout, font } = loadDist();
   const coreGate = evaluateWxPackageSizes(inspectWxPackageFiles(goodCoreFiles(core, coreBr), { manifest: MANIFEST }), {
     wasmManifestEntries: [
@@ -604,7 +559,6 @@ test('M196 build-wx M186 manifest entries: core/core-br declare core mode; legac
   assert.equal(coreGate.pass, true, JSON.stringify(coreGate.failures));
   assert.equal(coreGate.auditWasmPlacement.enabled, true);
   assert.equal(coreGate.auditWasmPlacement.mode, 'core');
-  assert.equal(coreGate.auditWasmPlacement.modeSource, 'manifest');
   assert.equal(coreGate.auditWasmPlacement.checks.length, 2);
   for (const c of coreGate.auditWasmPlacement.checks) assert.equal(c.pass, true, c.message);
 
@@ -621,15 +575,11 @@ test('M196 build-wx M186 manifest entries: core/core-br declare core mode; legac
       { logicalName: 'font', packagePath: FONT_PATH, dest: FONT_PATH, path: FONT_PATH, bytes: font.length, auditWasm: true, legacyTwoWasm: true },
     ],
   });
-  assert.equal(legacyGate.pass, true, JSON.stringify(legacyGate.failures));
-  assert.equal(legacyGate.auditWasmPlacement.enabled, true);
-  assert.equal(legacyGate.auditWasmPlacement.mode, 'legacy-two-wasm');
-  assert.equal(legacyGate.auditWasmPlacement.modeSource, 'manifest');
-  assert.equal(legacyGate.auditWasmPlacement.checks.length, 2);
-  for (const c of legacyGate.auditWasmPlacement.checks) assert.equal(c.pass, true, c.message);
+  assert.equal(legacyGate.pass, false, 'retired legacy manifest entries must fail closed');
+  assert.ok(legacyGate.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT' && f.file === LAYOUT_PATH));
+  assert.ok(legacyGate.failures.some((f) => f.code === 'STANDALONE_KERNEL_WASM_PRESENT' && f.file === FONT_PATH));
 });
-
-test('M196 dir-level end-to-end + CLI: real core dist passes; explicit legacy fails closed on core-only', () => {
+test('M196/M223 dir-level end-to-end + CLI: real core dist passes; retired legacy mode/switch fail closed', () => {
   const { core, coreBr } = loadDist();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm196-core-dir-'));
   try {
@@ -655,10 +605,11 @@ test('M196 dir-level end-to-end + CLI: real core dist passes; explicit legacy fa
     assert.equal(run.pass, true, JSON.stringify(run.failures));
     assert.equal(run.auditWasmPlacement.mode, 'core');
 
-    const legacyRun = runPackageGate({ dir: tmp, requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
-    assert.equal(legacyRun.pass, false);
-    assert.ok(legacyRun.failures.some((f) => f.code === 'AUDIT_WASM_MISSING' && f.name === 'layout'));
-    assert.ok(legacyRun.failures.some((f) => f.code === 'AUDIT_WASM_MISSING' && f.name === 'font'));
+    // The retired legacy mode option throws fail-closed at the API boundary.
+    assert.throws(
+      () => runPackageGate({ dir: tmp, requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' }),
+      (e) => e instanceof PackageGateError && e.code === 'INVALID_ARGUMENTS',
+    );
 
     const sink = { write() {} };
     const jsonOut = path.join(tmp, 'out', 'core.json');
@@ -669,16 +620,14 @@ test('M196 dir-level end-to-end + CLI: real core dist passes; explicit legacy fa
     assert.equal(parsed.auditWasmPlacement.mode, 'core');
     assert.equal(parsed.cli.auditWasmMode, null);
 
+    // CLI: --audit-wasm-mode legacy-two-wasm is a usage error (exit 2), no report written.
     const legacyJson = path.join(tmp, 'out', 'legacy.json');
     const legacyExit = runCli(
       ['--dir', tmp, '--require-audit-wasm', '--audit-wasm-mode', 'legacy-two-wasm', '--json', legacyJson],
       { stdout: sink, stderr: sink },
     );
-    assert.equal(legacyExit, 1);
-    const legacyParsed = JSON.parse(fs.readFileSync(legacyJson, 'utf8'));
-    assert.equal(legacyParsed.pass, false);
-    assert.equal(legacyParsed.auditWasmPlacement.mode, 'legacy-two-wasm');
-    assert.equal(legacyParsed.cli.auditWasmMode, 'legacy-two-wasm');
+    assert.equal(legacyExit, 2);
+    assert.equal(fs.existsSync(legacyJson), false);
 
     // Tamper: replace core with an all-zero module of the same size -> fail closed.
     fs.writeFileSync(path.join(tmp, CORE_PATH), Buffer.alloc(core.length, 0));
