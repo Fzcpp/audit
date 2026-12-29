@@ -415,28 +415,80 @@ function parseCssColorInternal(input, currentColor, seen, label) {
 }
 
 
-function hslToSrgbUnit(hDeg, s, l) {
+const _HSL_SCRATCH = [0, 0, 0];
+const _HSL_A = [0, 0, 0];
+const _HSL_B = [0, 0, 0];
+const _HUE_FIXED = [0, 0];
+// Out-param variants: the interpolation hot path fills a caller scratch triple
+// instead of allocating two [h,s,l] arrays plus the [r,g,b] result per call.
+// Arithmetic is identical to the allocating helpers they replace.
+function hslToSrgbUnitInto(hDeg, s, l, out) {
   const hue = normalizeHueDeg(hDeg);
+  const a = s * Math.min(l, 1 - l);
   const f = (n) => {
     const k = (n + hue / 30) % 12;
-    const a = s * Math.min(l, 1 - l);
     return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
   };
-  return [clamp01(f(0)), clamp01(f(8)), clamp01(f(4))];
+  out[0] = clamp01(f(0));
+  out[1] = clamp01(f(8));
+  out[2] = clamp01(f(4));
+  return out;
 }
 
-function srgbUnitToHsl(r, g, b) {
+function hslToSrgbUnit(hDeg, s, l) {
+  return hslToSrgbUnitInto(hDeg, s, l, [0, 0, 0]);
+}
+
+function srgbUnitToHslInto(r, g, b, out) {
   const max = Math.max(r, g, b);
   const min = Math.min(r, g, b);
   const l = (max + min) / 2;
   const d = max - min;
-  if (d <= 0 || l <= 0 || l >= 1) return [0, 0, l];
+  if (d <= 0 || l <= 0 || l >= 1) {
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = l;
+    return out;
+  }
   const s = d / (1 - Math.abs(2 * l - 1));
   let h;
   if (max === r) h = ((g - b) / d) % 6;
   else if (max === g) h = (b - r) / d + 2;
   else h = (r - g) / d + 4;
-  return [normalizeHueDeg(h * 60), clamp01(s), clamp01(l)];
+  out[0] = normalizeHueDeg(h * 60);
+  out[1] = clamp01(s);
+  out[2] = clamp01(l);
+  return out;
+}
+
+function srgbUnitToHsl(r, g, b) {
+  return srgbUnitToHslInto(r, g, b, [0, 0, 0]);
+}
+
+// Hue fixup writes [t1, t2] into a 2-slot out instead of allocating the pair.
+// Returns `out` so callers read fixed[0] / fixed[1] exactly as before.
+function fixupHueAnglesInto(theta1, theta2, method, out) {
+  if (typeof theta1 !== 'number' || !Number.isFinite(theta1) || typeof theta2 !== 'number' || !Number.isFinite(theta2)) {
+    throw new TypeError(`fixupHueAngles: hue angles must be finite numbers, got (${String(theta1)}, ${String(theta2)})`);
+  }
+  let t1 = normalizeHueDeg(theta1);
+  let t2 = normalizeHueDeg(theta2);
+  const m = normalizeHueMethod(method);
+  const d = t2 - t1;
+  if (m === 'shorter') {
+    if (d > 180) t1 += 360;
+    else if (d < -180) t2 += 360;
+  } else if (m === 'longer') {
+    if (d > 0 && d < 180) t1 += 360;
+    else if (d > -180 && d <= 0) t2 += 360;
+  } else if (m === 'increasing') {
+    if (t2 < t1) t2 += 360;
+  } else if (m === 'decreasing') {
+    if (t1 < t2) t1 += 360;
+  }
+  out[0] = t1;
+  out[1] = t2;
+  return out;
 }
 
 /**
@@ -503,25 +555,7 @@ export const parseColorString = parseCssColor;
  *  - `'decreasing'`: θ₂ - θ₁ ∈ (-360, 0].
  */
 export function fixupHueAngles(theta1, theta2, method = 'shorter') {
-  if (typeof theta1 !== 'number' || !Number.isFinite(theta1) || typeof theta2 !== 'number' || !Number.isFinite(theta2)) {
-    throw new TypeError(`fixupHueAngles: hue angles must be finite numbers, got (${String(theta1)}, ${String(theta2)})`);
-  }
-  let t1 = normalizeHueDeg(theta1);
-  let t2 = normalizeHueDeg(theta2);
-  const m = normalizeHueMethod(method);
-  const d = t2 - t1;
-  if (m === 'shorter') {
-    if (d > 180) t1 += 360;
-    else if (d < -180) t2 += 360;
-  } else if (m === 'longer') {
-    if (d > 0 && d < 180) t1 += 360;
-    else if (d > -180 && d <= 0) t2 += 360;
-  } else if (m === 'increasing') {
-    if (t2 < t1) t2 += 360;
-  } else if (m === 'decreasing') {
-    if (t1 < t2) t1 += 360;
-  }
-  return [t1, t2];
+  return fixupHueAnglesInto(theta1, theta2, method, [0, 0]);
 }
 
 function normalizeHueMethod(method) {
@@ -622,12 +656,12 @@ export function interpolateCssColor(from, to, t, options = undefined) {
   }
 
   if (space === 'hsl') {
-    const ha = srgbUnitToHsl(a[0], a[1], a[2]);
-    const hb = srgbUnitToHsl(b[0], b[1], b[2]);
+    const ha = srgbUnitToHslInto(a[0], a[1], a[2], _HSL_A);
+    const hb = srgbUnitToHslInto(b[0], b[1], b[2], _HSL_B);
     // Powerless hue (S = 0) acts as a missing hue component: fill from the other endpoint.
     if (ha[1] === 0 && hb[1] !== 0) ha[0] = hb[0];
     else if (hb[1] === 0 && ha[1] !== 0) hb[0] = ha[0];
-    const fixed = fixupHueAngles(ha[0], hb[0], hueMethod);
+    const fixed = fixupHueAnglesInto(ha[0], hb[0], hueMethod, _HUE_FIXED);
     const h = fixed[0] + (fixed[1] - fixed[0]) * tc;
     const aA = a[3];
     const aB = b[3];
@@ -655,7 +689,7 @@ export function interpolateCssColor(from, to, t, options = undefined) {
       target[0] = 0; target[1] = 0; target[2] = 0; target[3] = 0;
       return target;
     }
-    const rgb = hslToSrgbUnit(h, clamp01(s), clamp01(l));
+    const rgb = hslToSrgbUnitInto(h, clamp01(s), clamp01(l), _HSL_SCRATCH);
     target[0] = rgb[0];
     target[1] = rgb[1];
     target[2] = rgb[2];
@@ -910,8 +944,8 @@ export function normalizeTimingSpec(timingSpec, defaults = null) {
       for (let i = 0; i < tokens.length; i += 1) {
         const tok = tokens[i];
         const lower = tok.toLowerCase();
-        if (parseTimeMsSafe(tok) !== null) {
-          const ms = parseTimeMsSafe(tok);
+        const ms = parseTimeMsSafe(tok);
+        if (ms !== null) {
           if (foundTime === 0) duration = ms;
           else if (foundTime === 1) delay = ms;
           foundTime += 1;
@@ -1003,8 +1037,6 @@ function computeLinearOrDiscrete(track, p, localMs) {
     case 'number':
     case 'float':
       if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
-      if (localMs < 0) return track.fromVal;
-      if (localMs >= track.duration) return track.toVal;
       return track.fromVal + (track.toVal - track.fromVal) * p;
     case INTERP_VISIBILITY:
       return mixVisibility(track.fromVal, track.toVal, p);
