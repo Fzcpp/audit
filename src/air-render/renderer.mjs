@@ -115,7 +115,7 @@ import {
 // createGLStateCache is the shared ARRAY_BUFFER bind cache). Both modules are
 // pure JS / browser-safe.
 import { mergeByteRanges, createGLStateCache } from '../gpu-uploader/index.mjs';
-import { createStencilClipStack } from './stencil-clip.mjs';
+import { createStencilClipStack, STENCIL_CLIP_ERROR_CODES } from './stencil-clip.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 
 export const WEBGL2_REQUIRED_METHODS = Object.freeze([
@@ -2560,14 +2560,18 @@ export class WebGL2InstancedRenderer {
   }
 
   // --- M1484 / Phase D: bit-plane stencil clip stack integration -----------------
-  _clipContractError(field, reason, valueSummary, cause) {
-    const err = new RenderContractError([{
+  // stencil-clip.mjs is the single stencil clip implementation: mask-bit writes,
+  // content overlays, empty-clip NEVER state and depth overflow all go through it.
+  _clipContractError(field, reason, valueSummary, cause, code) {
+    const violation = {
       index: null,
       nodeId: null,
       field,
       reason: cause && cause.message ? `${reason}: ${cause.message}` : reason,
       valueSummary: valueSummary === undefined || valueSummary === null ? null : String(valueSummary),
-    }], 1);
+    };
+    if (code !== undefined && code !== null) violation.code = String(code);
+    const err = new RenderContractError([violation], 1);
     if (cause !== undefined && cause !== null) err.cause = cause;
     return err;
   }
@@ -2714,36 +2718,6 @@ export class WebGL2InstancedRenderer {
     throw this._clipContractError('clip-path', 'unsupported clip shape type for stencil clip', shape.type, null);
   }
 
-  // Ambient stencil snapshot used only by the empty-clip NEVER draw path; mask and
-  // content state for non-empty shapes are owned by stencil-clip.mjs.
-  _stencilState() {
-    const gl = this.gl;
-    const num = (pname, fallback) => {
-      try {
-        const v = typeof gl.getParameter === 'function' ? gl.getParameter(pname) : undefined;
-        return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
-      } catch { return fallback; }
-    };
-    let stencilTest = false;
-    try {
-      stencilTest = typeof gl.isEnabled === 'function' ? !!gl.isEnabled(0x0b90) : false;
-    } catch { stencilTest = false; }
-    return {
-      stencilTest,
-      mask: num(0x0b98, 0xff) & 0xff,
-      func: [num(0x0b92, 0x0207), num(0x0b97, 0) & 0xff, num(0x0b93, 0xff) & 0xff],
-      op: [num(0x0b94, 0x1e00), num(0x0b95, 0x1e00), num(0x0b96, 0x1e00)],
-    };
-  }
-
-  _restoreStencilState(s) {
-    const gl = this.gl;
-    if (s.stencilTest) gl.enable(0x0b90); else gl.disable(0x0b90);
-    gl.stencilMask(s.mask);
-    gl.stencilFunc(s.func[0], s.func[1], s.func[2]);
-    gl.stencilOp(s.op[0], s.op[1], s.op[2]);
-  }
-
   // Draw a contiguous instance range; ranges carrying CLIP_PATH instances are split into
   // clip-state runs and drawn through the bit-plane stencil clip stack (push -> draw -> pop).
   _drawInstanceRange(first, n, uploadData, clipTableRef, program) {
@@ -2795,36 +2769,18 @@ export class WebGL2InstancedRenderer {
           throw this._clipContractError('clip-path', 'CLIP_PATH instance has no clip table slot', `slot=${slot}`, null);
         }
         const shape = this._stencilShapeForSlot(clipTableRef, slot);
-        if (!shape) {
-          // Empty clip region: issue the content draw with stencil func NEVER
-          // (no stencil writes, every fragment fails) so the run paints nothing
-          // while the renderer still accounts for the packed instances.
-          const ambient = this._stencilState();
-          try {
-            gl.enable(0x0b90);
-            gl.stencilMask(0);
-            gl.stencilFunc(0x0200, 0, 0xff);
-            gl.stencilOp(0x1e00, 0x1e00, 0x1e00);
-            this._useProgramTracked(program);
-            this._trackInstanceClips(uploadData, first + i, runLen);
-            this._bindInstanceAttribOffsets(first + i);
-            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
-            this._recordDrawCall();
-            this._stats.instanceCount += runLen;
-          } finally {
-            this._restoreStencilState(ambient);
-          }
-          i = j;
-          continue;
-        }
-        const pushed = stack.push(shape);
-        if (pushed.mode !== 'stencil') {
+        // Empty clip regions and non-empty shapes both go through stencil-clip.mjs:
+        // pushEmpty() keeps the run's NEVER semantics and instance accounting inside
+        // the single stencil implementation.
+        const pushed = shape === null ? stack.pushEmpty() : stack.push(shape);
+        if (pushed.mode !== 'stencil' && pushed.mode !== 'empty') {
           stack.pop();
           throw this._clipContractError(
             'clip-path',
-            'clip nesting depth exceeds the stencil bit budget (>7 levels; FBO mask overflow layer unavailable)',
+            'clip nesting depth exceeds the stencil bit budget (>7 levels); an FBO mask overflow layer is required for deeper nesting',
             `depth=${pushed.depth}`,
             null,
+            STENCIL_CLIP_ERROR_CODES.DEPTH_EXCEEDED,
           );
         }
         try {

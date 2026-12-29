@@ -1471,6 +1471,75 @@ test('seventh nested push stays exact in stencil; eighth returns fbo-overflow wi
   assert.deepEqual(gl.snapshotState(), ambient);
 });
 
+test('pushEmpty forces NEVER content (zero pixels) while keeping ancestor stencil bits intact', () => {
+  const { gl, stack, drawGeometry } = createHarness();
+  const ambient = gl.snapshotState();
+  const A = { kind: 'rect', rect: [8, 8, 48, 48] };
+  assert.equal(stack.push(A).bit, 0x01);
+  const empty = stack.pushEmpty();
+  assert.equal(empty.mode, 'empty');
+  assert.equal(empty.reason, 'empty-clip');
+  assert.equal(empty.depth, 2);
+  assert.equal(empty.level, null);
+  assert.equal(empty.bit, 0);
+  assert.equal(empty.activeMask, 0x01);
+  assert.equal(gl.stencil[32 * 64 + 32], 0x01, 'empty push does not disturb ancestor bit');
+  assert.equal(stack.getState().emptyDepth, 1);
+  assert.equal(stack.getState().empty, true);
+
+  const desc = stack.prepareForContentDraw();
+  assert.equal(desc.mode, 'empty');
+  assert.equal(desc.empty, true);
+  assert.equal(desc.stencilTest, true);
+  assert.equal(desc.stencilFunc, gl.NEVER);
+  assert.equal(desc.ref, 0);
+  assert.equal(desc.mask, 0xff);
+  assert.equal(desc.stencilMask, 0);
+  assert.equal(desc.activeMask, 0x01);
+  assert.deepEqual(desc.stencilOp, [gl.KEEP, gl.KEEP, gl.KEEP]);
+  drawRect(gl, drawGeometry, 0, 0, 64, 64, 111);
+  assert.ok(hasNoColor(gl), 'empty clip NEVER paints no pixels');
+  desc.restore();
+
+  // An empty frame consumes no stencil bit: the next stencil level gets the next bit.
+  const B = { kind: 'circle', cx: 32, cy: 32, rx: 18 };
+  const rB = stack.push(B);
+  assert.equal(rB.mode, 'stencil');
+  assert.equal(rB.level, 1);
+  assert.equal(rB.bit, 0x02);
+  assert.equal(rB.depth, 3);
+
+  // Empty still dominates: content stays NEVER even with active stencil bits 0x03.
+  const desc2 = stack.prepareForContentDraw();
+  assert.equal(desc2.mode, 'empty');
+  assert.equal(desc2.activeMask, 0x03);
+  assert.equal(desc2.stencilFunc, gl.NEVER);
+  assert.deepEqual([...desc2.bits], [1, 2]);
+  drawRect(gl, drawGeometry, 0, 0, 64, 64, 112);
+  assert.ok(hasNoColor(gl), 'empty frame dominates nested stencil bits');
+  desc2.restore();
+
+  // Pop B -> empty still active -> NEVER; pop empty -> parent A EQUAL 0x01; pop A -> ambient.
+  const popB = stack.pop();
+  assert.equal(popB.mode, 'stencil');
+  const afterPopB = gl.snapshotState();
+  assert.equal(afterPopB.front.func, gl.NEVER);
+  assert.equal(afterPopB.front.writeMask, 0);
+  const popEmpty = stack.pop();
+  assert.equal(popEmpty.mode, 'empty');
+  const afterPopEmpty = gl.snapshotState();
+  assert.equal(afterPopEmpty.front.func, gl.EQUAL);
+  assert.equal(afterPopEmpty.front.ref, 0x01);
+  assert.equal(afterPopEmpty.front.mask, 0x01);
+  assert.equal(afterPopEmpty.front.writeMask, 0);
+  const popA = stack.pop();
+  assert.equal(popA.mode, 'stencil');
+  assert.equal(stack.getState().depth, 0);
+  assert.equal(stack.getState().emptyDepth, 0);
+  assert.ok(hasNoStencil(gl));
+  assert.deepEqual(gl.snapshotState(), ambient);
+});
+
 test('withClip unwinds stack, stencil and GL state when drawSubtreeFn throws', () => {
   const { gl, stack, drawGeometry } = createHarness();
   const ambient = setAmbientState(gl);
