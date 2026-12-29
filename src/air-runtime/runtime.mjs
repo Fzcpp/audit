@@ -105,6 +105,15 @@
  *     returning side tables; merged with optional `deps.getSideTables()` and the latest `resolveTree` /
  *     `resolveDirty` result side tables, cached per frame), `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
+ *   - `deps.renderPlanKernel` (optional, M114): prepared render-plan kernel invocation. Accepts an injected
+ *     unified-core `{ exports, memory }` pair (render namespace `air_render_*` sharing one memory), an existing
+ *     `RenderPlanBridge`, standalone wasm bytes/module/options, or an already-resolved kernel handle. Aliases:
+ *     `deps.renderPlanBridge`, `deps.renderPlanCore` / `deps.unifiedCore`, `deps.renderPlanWasmBytes` /
+ *     `deps.renderPlanWasmModule` / `deps.renderPlanWasmExports` (at most one source). Resolution runs
+ *     fail-closed ABI/capability/memory checks at construction (see `render-plan-kernel.mjs`) and is exposed as
+ *     `runtime.renderPlanKernel` (`null` when absent) plus `runtime.invokeRenderPlanKernel(input)` /
+ *     `runtime.disposeRenderPlanKernel()`. The injected kernel does not replace the default pure-JS
+ *     `buildRenderPlan` frame path, so frame output is unchanged whether or not a kernel is injected.
  *
  * Font-family lists: layout font descriptors (`layoutOptionsFor`) resolve the complete CSS family list from
  * normalized `fontFamilyCss` / `fontFamilyList`, `fontFamilyStrId` side tables, raw style and font base (in that
@@ -242,6 +251,11 @@ import {
   resolveFontFamilyCss,
 } from './render-plan.mjs';
 import { createFrameScheduler } from './scheduler.mjs';
+import {
+  RenderPlanKernelError,
+  RENDER_PLAN_KERNEL_ERROR,
+  resolveRuntimeRenderPlanKernel,
+} from './render-plan-kernel.mjs';
 
 // M874: sticky side-band scroll integration helpers (M845 metadata x M846 math).
 // Pure helpers are module-scope so RC2 tests can pin them directly; the runtime
@@ -1232,6 +1246,9 @@ export function createAirRuntime(deps) {
   if (!directStyleOf && !resolveNodeFn) {
     throw new TypeError('createAirRuntime: deps.styleOf, styleResolver.styleOf, or styleResolver.resolveNode is required');
   }
+  // M114: optional render-plan kernel invocation (injected unified-core exports + memory, bridge,
+  // or standalone wasm source); absent leaves the default pure-JS plan path unchanged.
+  let renderPlanKernel = resolveRuntimeRenderPlanKernel(deps);
   let resolvedStyles = null;
   let resolvedSideTables = null;
   const directBoxExtrasOf = typeof deps.boxExtrasOf === 'function'
@@ -3485,6 +3502,23 @@ export function createAirRuntime(deps) {
     ? deps.cancelFrame
     : (platform && typeof platform.cancelFrame === 'function' ? (handle) => platform.cancelFrame(handle) : undefined);
 
+  function invokeRenderPlanKernel(input) {
+    if (!renderPlanKernel) {
+      throw new RenderPlanKernelError(
+        'render-plan kernel is not configured; pass deps.renderPlanKernel (injected unified-core exports + memory, a bridge, or a standalone wasm source)',
+        RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE,
+      );
+    }
+    return renderPlanKernel.invoke(input);
+  }
+
+  function disposeRenderPlanKernel() {
+    if (!renderPlanKernel) return false;
+    const kernel = renderPlanKernel;
+    renderPlanKernel = null;
+    return kernel.dispose();
+  }
+
   const runtime = {
     init,
     handleDirty,
@@ -3503,6 +3537,9 @@ export function createAirRuntime(deps) {
     clearError,
     stop,
     diagnostics,
+    get renderPlanKernel() { return renderPlanKernel; },
+    invokeRenderPlanKernel,
+    disposeRenderPlanKernel,
   };
 
   const scheduler = deps.scheduler && typeof deps.scheduler.markDirty === 'function'
