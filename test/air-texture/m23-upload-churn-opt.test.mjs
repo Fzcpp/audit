@@ -312,6 +312,34 @@ test('M23 batcher caches coalesced snapshots across peek/consume and invalidates
   assert.equal(merged.rects.length, 2, 'restored pre-attempt rect plus during-attempt rect');
 });
 
+// P2-1 (M23 R2): mergeOwner runs before rect normalization, so a mark whose
+// rect fails normalization can still shrink the key's owner width/height.
+// peek() re-derives bounds from the owner map (pre-cache semantics): the
+// cached snapshot coalesced under the old 64x64 bounds must be invalidated
+// by such a failed mark, and the next peek re-coalesces under 16x16 —
+// dropping the now out-of-bounds rect while hasPending stays true (the
+// tracked rect is retained, only its bounds interpretation moves).
+test('M23 batcher failed mark with shrunk owner dims invalidates the cached snapshot (P2-1)', () => {
+  const b = createAtlasUploadBatcher({ maxRects: 10 });
+  assert.equal(b.markDirty('k', { x: 40, y: 40, w: 4, h: 4 }, { width: 64, height: 64 }), true);
+  const first = b.peek('k'); // builds the cache under 64x64
+  assert.deepEqual(
+    first.rects.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h })),
+    [{ x: 40, y: 40, w: 4, h: 4 }],
+  );
+  // Out of bounds under the new 16x16 owners: the mark fails (false) but the
+  // owner shrink must still invalidate the stale snapshot.
+  assert.equal(b.markDirty('k', { x: 100, y: 20, w: 4, h: 4 }, { width: 16, height: 16 }), false);
+  assert.equal(b.hasPending('k'), true, 'tracked rect retained across the failed mark');
+  assert.deepEqual(b.peek('k'), { full: false, rects: [] }, 'peek re-coalesces under 16x16 and drops the out-of-bounds rect');
+  // A subsequent in-bounds mark under the shrunk owners works normally.
+  assert.equal(b.markDirty('k', { x: 1, y: 1, w: 2, h: 2 }, { width: 16, height: 16 }), true);
+  assert.deepEqual(
+    b.peek('k').rects.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h })),
+    [{ x: 1, y: 1, w: 2, h: 2 }],
+  );
+});
+
 test('M23 queueAtlasUpdate deferred data blit takes the direct-copy fast path and the clipped-offset path exactly', () => {
   const W = 16;
   const H = 16;

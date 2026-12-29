@@ -297,6 +297,12 @@ export function createAtlasUploadBatcher(options = {}) {
     const width = owner.width !== undefined ? Number(owner.width) : (owner.atlasWidth !== undefined ? Number(owner.atlasWidth) : undefined);
     const height = owner.height !== undefined ? Number(owner.height) : (owner.atlasHeight !== undefined ? Number(owner.atlasHeight) : undefined);
     const s = stateFor(key);
+    // P2-1: mergeOwner may have changed this key's width/height even when
+    // the rect below fails normalization — peek() re-derives bounds from the
+    // owner map, so any cached snapshot coalesced under the old bounds must
+    // be dropped here unconditionally (a failed mark then only forces one
+    // re-coalesce on the next peek, matching the pre-cache semantics).
+    s.merged = null;
     if (s.full) return true;
     if (rect === undefined || rect === null || owner.full === true) {
       s.full = true;
