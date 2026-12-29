@@ -36,6 +36,35 @@ export function validateClassToken(token) {
   }
   return t;
 }
+/**
+ * getElementsByClassName tokenisation (M63): same ASCII-whitespace split
+ * as the old split/filter call sites, but de-duplicated (a repeated token
+ * is an identical predicate, so dedup cannot change results) and without
+ * split/filter intermediates. NBSP stays inside tokens, like parseClassList.
+ * Coercion follows the query APIs' DOMString conversion (M63 r2, review
+ * P1-1): null -> "null", undefined/missing -> "undefined", so those match
+ * literal class tokens like the base split sites did. parseClassList's own
+ * null->'' guard (className setter semantics) must not leak into queries.
+ */
+export function parseClassTokenList(className) {
+  return parseClassList(String(className));
+}
+/**
+ * Tag-name upper-case match for the getElementsByTagName / bare-tag
+ * querySelector fast paths (M63 r2, review P1-2). Base parity reads the
+ * live tagName through JS toUpperCase, whose length-changing expansions
+ * (ß->SS, ﬀ->FF, ſ->S, ı->I) diverge from `_tagLower` round-trips, and
+ * code may rewrite `tagName` after construction. Elements carry
+ * `_tagUpper` (construction-time raw.toUpperCase()) plus `tagName`, still
+ * the construction display value: while `tagName === _tagDisplay` the
+ * stored upper is exact (single compare, no allocation); any rewrite
+ * (user assignment, SVG adoption, clone canonicalisation) or foreign
+ * element shape falls back to the live base comparison.
+ */
+export function tagUpperMatches(el, upperTag) {
+  if (typeof el._tagUpper === 'string' && el.tagName === el._tagDisplay) return el._tagUpper === upperTag;
+  return String(el.tagName).toUpperCase() === upperTag;
+}
 export function parseClassList(className) {
   // 手工分词扫描：免 split 中间数组与 Set 分配（类名表通常很短，
   // 去重走 out.indexOf 线性扫；语义与旧 split+Set 版逐字一致）。

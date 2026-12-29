@@ -53,10 +53,10 @@
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
 import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs';
-import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
+import { queryAll, queryOne, collectElements, collectMatchingElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
-import { SVG_NS, compareTreeOrder } from './helpers.mjs';
+import { SVG_NS, compareTreeOrder, parseClassTokenList, tagUpperMatches } from './helpers.mjs';
 import { collectHitElementsAtPoint, readViewportSize } from './hit-test.mjs';
 
 /** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
@@ -455,48 +455,44 @@ export class VirtualDocument extends VNode {
   querySelectorAll(selector) { return queryAll(this.documentElement || this, selector, true); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return makeNodeList(collectElements(this.documentElement || this, true)
-      .filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => t === '*' || tagUpperMatches(e, t))); // M63
   }
   getElementsByClassName(cls) {
-    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
+    const tokens = parseClassTokenList(cls); // M63
     if (!tokens.length) return makeNodeList([]);
-    return makeNodeList(collectElements(this.documentElement || this, true)
-      .filter((e) => tokens.every((t) => e.classList.contains(t))));
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
   }
   getElementsByName(name) {
     const v = String(name);
-    return makeNodeList(collectElements(this.documentElement || this, true)
-      .filter((e) => e.getAttribute('name') === v));
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => { const at = e._attrs; if (at && typeof at.get === 'function') { const av = at.get('name'); return av !== undefined && av === v; } return e.getAttribute('name') === v; })); // M63
   }
   getElementsByTagNameNS(ns, localName) {
     const n = ns == null ? '' : String(ns);
     const ln = localName == null ? '' : String(localName);
     const wantLocal = ln === '*' ? '*' : ln.toLowerCase();
-    return makeNodeList(collectElements(this.documentElement || this, true).filter((e) => {
-      if (n !== '' && (e.namespaceURI ?? '') !== n) return false;
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => { // M63
+      if (n !== '') { const elNs = typeof e._svgNamespace === 'boolean' ? (e._svgNamespace ? SVG_NS : 'http' + '://www.w3.org/1999/xhtml') : (e.namespaceURI ?? ''); if (elNs !== n) return false; }
       if (wantLocal === '*') return true;
-      return String(e.localName ?? e._tagLower ?? '').toLowerCase() === wantLocal;
+      const canon = e._tagCanonical;
+      if (typeof canon === 'string' && canon.indexOf(':') >= 0) return String(e.localName ?? e._tagLower ?? '').toLowerCase() === wantLocal;
+      return (typeof e._tagLower === 'string' ? e._tagLower : String(e.localName ?? e._tagLower ?? '').toLowerCase()) === wantLocal;
     }));
   }
   // Document element collections (M649, static Arrays like all other vnode
   // lists; namedItem works via makeNodeList id/name matching):
   // forms/images/embeds/plugins/links/anchors/applets/scripts.
   _elementsByTagList(tag) {
-    return makeNodeList(collectElements(this.documentElement || this, true)
-      .filter((e) => e._tagLower === tag));
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => e._tagLower === tag)); // M63
   }
   get forms() { return this._elementsByTagList('form'); }
   get images() { return this._elementsByTagList('img'); }
   get embeds() { return this._elementsByTagList('embed'); }
   get plugins() { return this._elementsByTagList('object'); }
   get links() {
-    return makeNodeList(collectElements(this.documentElement || this, true)
-      .filter((e) => (e._tagLower === 'a' || e._tagLower === 'area') && typeof e.hasAttribute === 'function' && e.hasAttribute('href')));
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => (e._tagLower === 'a' || e._tagLower === 'area') && typeof e.hasAttribute === 'function' && e.hasAttribute('href'))); // M63
   }
   get anchors() {
-    return makeNodeList(collectElements(this.documentElement || this, true)
-      .filter((e) => e._tagLower === 'a' && typeof e.hasAttribute === 'function' && e.hasAttribute('name')));
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => e._tagLower === 'a' && typeof e.hasAttribute === 'function' && e.hasAttribute('name'))); // M63
   }
   get applets() { return this._elementsByTagList('applet'); }
   get scripts() { return this._elementsByTagList('script'); }
@@ -602,7 +598,9 @@ export class VirtualDocument extends VNode {
   flushDirtyBatch(options) {
     const notify = !options || options.notify !== false;
     if (this._delivering) return [];
-    const batch = this._dirtyRecords.map((r) => ({ node: r.node, mask: r.mask }));
+    const recs = this._dirtyRecords; // M63: manual copy loop (same fresh records/order)
+    const batch = new Array(recs.length);
+    for (let i = 0; i < recs.length; i++) batch[i] = { node: recs[i].node, mask: recs[i].mask };
     this._dirtyRecords = [];
     this._dirtyIndex.clear();
     if (notify && batch.length && this._dirtySubscribers.size) {
@@ -721,8 +719,10 @@ export class VirtualDocument extends VNode {
   }
   /** 全部存活动画（running/paused/finished-fill）；Document.getAnimations() 面。 */
   getAnimations() {
-    return (Array.isArray(this._animations) ? [...this._animations] : [])
-      .filter((a) => a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished'));
+    const src = Array.isArray(this._animations) ? this._animations : []; // M63 single-pass
+    const out = [];
+    for (let i = 0; i < src.length; i++) { const a = src[i]; if (a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished')) out.push(a); }
+    return out;
   }
   /** 注入 WAAPI 时钟（函数或 null）；未注入时 waapi 回退 Date.now。 */
   setAnimationClock(fn) {

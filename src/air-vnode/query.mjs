@@ -24,7 +24,7 @@
  * `<template>` 内容惰性（M614）：文档/祖先作用域查询跳过 template 子树，
  * 仅 template 自身作用域与其 content 视图可查到内容元素。
  */
-import { parseClassList, isAncestorFieldsetDisabled } from './helpers.mjs';
+import { parseClassList, isAncestorFieldsetDisabled, tagUpperMatches } from './helpers.mjs';
 
 export class SelectorSyntaxError extends TypeError {
   constructor(message, selector) {
@@ -1043,7 +1043,24 @@ function matchesAttr(el, a) {
   if (a.caseInsensitive) { val = val.toLowerCase(); expected = expected.toLowerCase(); }
   switch (a.op) {
     case '=': return val === expected;
-    case '~=': return expected !== '' && !/[\t\n\f\r ]/.test(expected) && val.split(/[\t\n\f\r ]+/).includes(expected);
+    case '~=': {
+      if (expected === '') return false;
+      // M63: manual token scan (no split array); ASCII-whitespace check inline.
+      for (let ei = 0; ei < expected.length; ei++) {
+        const ec = expected[ei];
+        if (ec === ' ' || ec === '\t' || ec === '\n' || ec === '\f' || ec === '\r') return false;
+      }
+      const n = val.length; let vi = 0;
+      while (vi < n) {
+        while (vi < n && (val[vi] === ' ' || val[vi] === '\t' || val[vi] === '\n' || val[vi] === '\f' || val[vi] === '\r')) vi++;
+        if (vi >= n) break;
+        let vj = vi + 1;
+        while (vj < n && val[vj] !== ' ' && val[vj] !== '\t' && val[vj] !== '\n' && val[vj] !== '\f' && val[vj] !== '\r') vj++;
+        if (vj - vi === expected.length && val.slice(vi, vj) === expected) return true;
+        vi = vj;
+      }
+      return false;
+    }
     case '|=': return val === expected || val.startsWith(`${expected}-`);
     case '^=': return expected !== '' && val.startsWith(expected);
     case '$=': return expected !== '' && val.endsWith(expected);
@@ -1131,6 +1148,25 @@ export function collectElements(root, includeRoot) {
   walk(root, includeRoot);
   return out;
 }
+/**
+ * M63: streaming collect with predicate (same document order + template inertness as collectElements,
+ * but no full intermediate array). Used by getElementsByTagName/ClassName/Name/NS.
+ */
+export function collectMatchingElements(root, includeRoot, pred) {
+  const out = [];
+  const walk = (node, includeSelf) => {
+    if (includeSelf && isElement(node) && pred(node)) out.push(node);
+    const skipChildren = node && node.nodeType === 1 && node._tagLower === 'template' && node !== root;
+    if (!skipChildren && node && node.childNodes) {
+      for (const c of node.childNodes) {
+        if (isElement(c) && pred(c)) out.push(c);
+        walk(c, false);
+      }
+    }
+  };
+  walk(root, includeRoot);
+  return out;
+}
 /** 给结果数组挂上非枚举的 item(index) 方法与 namedItem(name)（HTMLCollection 兼容）。 */
 export function makeNodeList(items) {
   const list = Array.isArray(items) ? items.slice() : Array.from(items);
@@ -1203,6 +1239,34 @@ export function queryOne(root, selector, includeRoot) {
   const compiled = compileSelector(selector);
   if (compiled.idList && compiled.idList.length === 1 && isDocumentScope(root, includeRoot)) {
     return queryDocumentById(root, compiled.idList[0]);
+  }
+  // M63 fast path: bare tag selector on a VElement tree: stream and match
+  // the upper tag in one pass (no collectElements array, no per-node
+  // matchesAnyGroup). Falls through for any other compound shape.
+  // M63 r2 (review P1-2): comparison is tagUpperMatches — the same live
+  // tagName.toUpperCase() semantics as base matchesCompound (length-
+  // changing case expansions, tagName rewrites), with the stored upper
+  // as the single-compare fast path. matchesCompound stays the oracle.
+  if (!compiled.idList && compiled.groups.length === 1 && compiled.groups[0].length === 1) {
+    const _c0 = compiled.groups[0][0].compound;
+    if (_c0 && !_c0.unsupported && _c0.id === null && _c0.classes.length === 0 && _c0.attrs.length === 0 && _c0.pseudos.length === 0 && _c0.tag) {
+      const _wantAll = _c0.tag === '*';
+      const _wantUpper = _c0.tag;
+      let _found = null;
+      const _walk = (node, includeSelf) => {
+        if (_found) return;
+        if (includeSelf && isElement(node) && (_wantAll || String(node.tagName || '').toUpperCase() !== _wantUpper ? _wantAll : tagUpperMatches(node, _wantUpper))) { _found = node; return; }
+        const skipChildren = node && node.nodeType === 1 && node._tagLower === 'template' && node !== root;
+        if (_found || skipChildren || !node || !node.childNodes) return;
+        for (const c of node.childNodes) {
+          if (isElement(c) && (_wantAll || String(c.tagName || '').toUpperCase() !== _wantUpper ? _wantAll : tagUpperMatches(c, _wantUpper))) { _found = c; return; }
+          _walk(c, false);
+          if (_found) return;
+        }
+      };
+      _walk(root, includeRoot);
+      return _found;
+    }
   }
   // Multi-#id lists (e.g. "#note, #a") have no single-id fast path and fall
   // through to the tree-order scan below: matchesAnyGroup checks each element
