@@ -186,3 +186,39 @@ test('M73 parseArgs: repeated --in accumulates, duplicates/unknown fail-closed',
   assert.throws(() => parseArgs(['--mode', 'turbo']), /generic\|text\|font/);
   assert.throws(() => parseArgs(['--quality=abc']), /必须是整数/);
 });
+
+test('M105 P2-R2-2 packInputs: manifest == input wasm rejected before write, source preserved (single-file + dir + win32 case)', () => {
+  withTempDir('m105-p2r22-packinputs-', (dir) => {
+    const srcDir = path.join(dir, 'src');
+    const outDir = path.join(dir, 'out');
+    fs.mkdirSync(srcDir, { recursive: true });
+    const wasmPath = path.join(srcDir, 'kernel.wasm');
+    const original = wasmFixture(8);
+    fs.writeFileSync(wasmPath, original);
+
+    // 单文件输入 + manifest 指向输入本身 → 写盘前拒绝，源字节与 .br 均不被动
+    assert.throws(
+      () => packInputs({ inputPaths: [wasmPath], outDir, manifestPath: wasmPath }),
+      /清单路径不得覆盖输入/,
+    );
+    assert.deepEqual(fs.readFileSync(wasmPath), original, '源 wasm 字节必须原样保留');
+    assert.equal(fs.existsSync(path.join(outDir, 'kernel.wasm.br')), false, '拒绝时不得先写 .br');
+
+    // 目录输入：manifest 指向目录内收集到的某个 wasm 文件 → 同样拒绝
+    assert.throws(
+      () => packInputs({ inputPaths: [srcDir], outDir, manifestPath: wasmPath }),
+      /清单路径不得覆盖输入/,
+    );
+    assert.deepEqual(fs.readFileSync(wasmPath), original);
+
+    // 大小写变体（NTFS 大小写不敏感）：KERNEL.WASM 指向同一文件亦拒
+    if (process.platform === 'win32') {
+      const upper = path.join(srcDir, 'KERNEL.WASM');
+      assert.throws(
+        () => packInputs({ inputPaths: [wasmPath], outDir, manifestPath: upper }),
+        /清单路径不得覆盖输入/,
+      );
+      assert.deepEqual(fs.readFileSync(wasmPath), original);
+    }
+  });
+});

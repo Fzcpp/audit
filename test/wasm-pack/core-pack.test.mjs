@@ -397,6 +397,72 @@ test('M105 P2-2 validateCoreManifest: budgetsPass/pass/failures recomputed; exac
   });
 });
 
+test('M105 P2-R2-1 validateCoreManifest: budgetExceeded contents recomputed; consistently tampered exceeded+failures fail-closed', () => {
+  withTempDir('m105-p2r21-exceeded-', (dir) => {
+    // 诚实超限清单：rawBytes 预算收紧到 10 B（其余预算维持官方上限）
+    const { manifest: honest, outDir, original } = packToManifestDir(dir, { budgetOverrides: { rawBytes: 10 } });
+    assert.equal(honest.pass, false, JSON.stringify(honest));
+    assert.equal(honest.budgetsPass, false);
+    assert.equal(honest.files[0].budgetPass, false);
+    assert.ok(honest.files[0].budgetExceeded.length >= 1);
+    assert.ok(honest.failures.length >= 1);
+    const readFile = (rel) => fs.readFileSync(path.join(outDir, ...rel.split('/')));
+    const opts = { budgetOverrides: { rawBytes: 10 }, readFile, expectedBytes: original };
+    const clone = () => JSON.parse(JSON.stringify(honest));
+
+    // 诚实清单（超限如实登记）仍通过真往返复核（新复算不误伤）
+    const rOk = validateCoreManifest(clone(), opts);
+    assert.equal(rOk.ok, true, JSON.stringify(rOk.errors));
+
+    // 一致篡改：budgetExceeded[0].actual/limit 改值并同步改 failures[0].message
+    // ——旧校验只做自洽比对会放行，现在由尺寸+预算复算深比对拦下
+    const t1 = clone();
+    t1.files[0].budgetExceeded[0].actual = 999999;
+    t1.files[0].budgetExceeded[0].limit = 12345;
+    const b1 = t1.files[0].budgetExceeded[0];
+    t1.failures[0].message = `预算超限 ${b1.field}: ${b1.actual} B > ${b1.limit} B`;
+    const r1 = validateCoreManifest(t1, opts);
+    assert.equal(r1.ok, false, JSON.stringify(r1.errors));
+    assert.ok(r1.errors.some((e) => e.code === 'budget-exceeded-mismatch'), JSON.stringify(r1.errors));
+
+    // 字段互换：三项预算一致收紧到 5 B，但声明列表漏掉 rawBytes 项、
+    // 只留 brotliBytes/singlePackageBytes 且 failures 由其派生自洽 —— 仍须被复算拦下
+    const t2 = clone();
+    const f2 = t2.files[0];
+    f2.budgets = { rawBytes: 5, brotliBytes: 5, singlePackageBytes: 5 };
+    t2.budgets = { ...f2.budgets };
+    f2.budgetExceeded = [
+      { field: 'brotliBytes', actual: f2.compressedBytes, limit: 5 },
+      { field: 'singlePackageBytes', actual: f2.compressedBytes, limit: 5 },
+    ];
+    t2.failures = f2.budgetExceeded.map((b) => ({
+      input: f2.input, output: f2.output, code: 'budget-exceeded',
+      message: `预算超限 ${b.field}: ${b.actual} B > ${b.limit} B`,
+    }));
+    const r2 = validateCoreManifest(t2, {
+      budgetOverrides: { rawBytes: 5, brotliBytes: 5, singlePackageBytes: 5 },
+      readFile, expectedBytes: original,
+    });
+    assert.equal(r2.ok, false, JSON.stringify(r2.errors));
+    assert.ok(r2.errors.some((e) => e.code === 'budget-exceeded-mismatch'), JSON.stringify(r2.errors));
+
+    // exceeded 项多余键（形状不恰为 field/actual/limit 三键）→ 深比对拒绝
+    const t3 = clone();
+    t3.files[0].budgetExceeded[0].extra = 1;
+    const r3 = validateCoreManifest(t3, opts);
+    assert.equal(r3.ok, false, JSON.stringify(r3.errors));
+    assert.ok(r3.errors.some((e) => e.code === 'budget-exceeded-mismatch'), JSON.stringify(r3.errors));
+
+    // exceeded 项重复（项数与复算不一致）且 failures 同步自洽 → 仍拒绝
+    const t4 = clone();
+    t4.files[0].budgetExceeded.push({ ...t4.files[0].budgetExceeded[0] });
+    t4.failures.push({ ...t4.failures[0] });
+    const r4 = validateCoreManifest(t4, opts);
+    assert.equal(r4.ok, false, JSON.stringify(r4.errors));
+    assert.ok(r4.errors.some((e) => e.code === 'budget-exceeded-mismatch'), JSON.stringify(r4.errors));
+  });
+});
+
 test('M105 P2-3 reports/ guard: win32 case-variant (REPORTS) rejected; non-reports allowed', () => {
   // 直接以临时 audit 根注入校验 reports 判定（函数以 isUnderDir 实现，
   // win32 下大小写折叠；非 win32 平台大小写敏感，此用例在 win32 上有牙）

@@ -215,8 +215,21 @@ const TOP_LEVEL_KEYS = [
   'budgetsPass', 'params', 'totals', 'fileCount', 'files', 'failures',
 ];
 
+// 由给定的 budgetExceeded 列表派生期望的顶层 failures（与 buildManifest 同口径）。
+// 校验器以「由尺寸+预算复算的 exceeded 列表」调用本函数派生期望 failures，
+// 不再以清单自报的 entry.budgetExceeded 派生——自报列表与其 failures 一致
+// 篡改（如把 actual/limit 改大并同步改 message）必须被复算深比对拦下。
+function expectedFailuresFromExceeded(entry, exceededList) {
+  return exceededList.map((b) => ({
+    input: entry.input,
+    output: entry.output,
+    code: 'budget-exceeded',
+    message: `预算超限 ${b.field}: ${b.actual} B > ${b.limit} B`,
+  }));
+}
+
 // 由条目 budgetExceeded 派生期望的顶层 failures（与 buildManifest 同口径）。
-// 供校验器复核清单 failures 与预算复算结论的一致性（自报不得盖过复核）。
+// 仅在预算无法复算（尺寸/预算非法，已由其他错误 fail-closed）时作回退派生。
 function expectedFailures(entry) {
   if (!Array.isArray(entry.budgetExceeded)) return null;
   if (entry.budgetPass === true) return [];
@@ -226,6 +239,20 @@ function expectedFailures(entry) {
     code: 'budget-exceeded',
     message: `预算超限 ${b && b.field}: ${b && b.actual} B > ${b && b.limit} B`,
   }));
+}
+
+// budgetExceeded 深比对（逐项 field/actual/limit 且键集恰为三键）：
+// 键序不敏感，值/项数/多余键任一不符即视为与复算不一致。
+function budgetExceededEquals(declared, recomputed) {
+  if (!Array.isArray(declared) || declared.length !== recomputed.length) return false;
+  for (let i = 0; i < recomputed.length; i += 1) {
+    const d = declared[i];
+    const r = recomputed[i];
+    if (d === null || typeof d !== 'object' || Array.isArray(d)) return false;
+    if (Object.keys(d).length !== 3) return false;
+    if (d.field !== r.field || d.actual !== r.actual || d.limit !== r.limit) return false;
+  }
+  return true;
 }
 
 function isPlainObject(v) {
@@ -333,15 +360,26 @@ export function validateCoreManifest(manifest, options = {}) {
   // 预算复算（computedPass）在此先算一份，预算复核段复用（以 entry.budgets 为
   // 声明上限复算，与下文以此判超限/exceeded 一致）；budgets 缺失/非法时跳过深比对，
   // 由 budget-mismatch / entry-budget-mismatch 已 fail-closed。
-  let computedPassForTop = null;
+  // 复算 exceeded 列表（字段/实测值/上限三元组，与 packCoreBuffer 同形状、同顺序）：
+  // 由条目尺寸与 entry.budgets 复算，供 budgetsPass/pass 复核、failures 派生
+  // 与 budgetExceeded 内容深比对共用；尺寸/预算非法时为 null（已由其他复核
+  // fail-closed，此处各复核跳过深比对）。
+  let computedExceededList = null;
   if (sizeOk && isPlainObject(entry.budgets)
     && Number.isInteger(entry.budgets.rawBytes) && Number.isInteger(entry.budgets.brotliBytes)
     && Number.isInteger(entry.budgets.singlePackageBytes)) {
-    const exceededNow = (entry.originalBytes > entry.budgets.rawBytes ? 1 : 0)
-      + (entry.compressedBytes > entry.budgets.brotliBytes ? 1 : 0)
-      + (entry.compressedBytes > entry.budgets.singlePackageBytes ? 1 : 0);
-    computedPassForTop = exceededNow === 0;
+    computedExceededList = [];
+    if (entry.originalBytes > entry.budgets.rawBytes) {
+      computedExceededList.push({ field: 'rawBytes', actual: entry.originalBytes, limit: entry.budgets.rawBytes });
+    }
+    if (entry.compressedBytes > entry.budgets.brotliBytes) {
+      computedExceededList.push({ field: 'brotliBytes', actual: entry.compressedBytes, limit: entry.budgets.brotliBytes });
+    }
+    if (entry.compressedBytes > entry.budgets.singlePackageBytes) {
+      computedExceededList.push({ field: 'singlePackageBytes', actual: entry.compressedBytes, limit: entry.budgets.singlePackageBytes });
+    }
   }
+  const computedPassForTop = computedExceededList === null ? null : computedExceededList.length === 0;
   if (computedPassForTop !== null && entry.budgetPass !== computedPassForTop) {
     fail('budget-pass-mismatch', `budgetPass=${String(entry.budgetPass)} 与复算超限结论（pass=${computedPassForTop}）冲突`);
   }
@@ -354,11 +392,27 @@ export function validateCoreManifest(manifest, options = {}) {
       fail('pass-mismatch', `清单 pass=${String(manifest.pass)} 与复算预算结论（pass=${expectedTopPass}）不一致（AND 取值，自报不得盖过复核）`);
     }
   }
+  // budgetExceeded 内容深比对（P2-R2-1）：清单声明的 budgetExceeded 必须与
+  // 由尺寸+预算复算的列表逐项相等（field/actual/limit），仅比对非空性不够——
+  // 「字段/值/上限与 failures 一并自洽篡改」必须在此被复算拦下。
+  if (computedExceededList !== null) {
+    if (!budgetExceededEquals(entry.budgetExceeded, computedExceededList)) {
+      fail(
+        'budget-exceeded-mismatch',
+        `budgetExceeded 与尺寸+预算复算结论不一致（复算=${JSON.stringify(computedExceededList)}，声明=${JSON.stringify(entry.budgetExceeded)}）`,
+      );
+    }
+  }
   // failures 与预算复算结论一致（唯 budget-exceeded 条目）：清单 failures 必须恰为
   // 期望的 failures 派生（预算通过时为空数组；超限时恰含对应条目且 code/message 一致）。
   // 假 failures（如预算通过却注入 fake 条目）或缺失/多余条目即 fail-closed。
+  // 有复算列表时由复算列表派生期望 failures（不取自报 budgetExceeded），
+  // 使「exceeded+failures 一并篡改自洽」同样 fail-closed；无复算时回退到
+  // 自报派生（此时其他复核已 fail-closed）。
   {
-    const expectedF = expectedFailures(entry);
+    const expectedF = computedExceededList !== null
+      ? expectedFailuresFromExceeded(entry, computedExceededList)
+      : expectedFailures(entry);
     if (expectedF !== null) {
       if (!Array.isArray(manifest.failures) || !deepEqual(manifest.failures, expectedF)) {
         fail('failures-mismatch', '清单 failures 与预算复算结论不一致（通过时须为空数组，超限时须恰含 budget-exceeded 条目）');
@@ -388,15 +442,14 @@ export function validateCoreManifest(manifest, options = {}) {
     fail('budget-top-entry-mismatch', '顶层 budgets 与 files[0].budgets 不一致');
   }
 
-  // 预算复核：以复算尺寸（非声明 budgetPass）判超限，声明与复算冲突即拒。
-  if (sizeOk && isPlainObject(entry.budgets)) {
-    const computedExceeded = [];
-    if (entry.originalBytes > entry.budgets.rawBytes) computedExceeded.push('rawBytes');
-    if (entry.compressedBytes > entry.budgets.brotliBytes) computedExceeded.push('brotliBytes');
-    if (entry.compressedBytes > entry.budgets.singlePackageBytes) computedExceeded.push('singlePackageBytes');
-    const computedPass = computedExceeded.length === 0;
+  // 预算复核：以复算 exceeded 列表（非声明 budgetPass）判超限，声明与复算冲突即拒。
+  // exceeding 内容（field/actual/limit）已由上方 budget-exceeded-mismatch 深比对
+  // 复核；此处只复核 budgetPass 结论与 budgetExceeded 的数组性/空非空一致性
+  // （与 computedPass 的交叉检查保留作纵深防御，与深比对同口径）。
+  if (computedExceededList !== null) {
+    const computedPass = computedExceededList.length === 0;
     if (entry.budgetPass !== computedPass) {
-      fail('budget-pass-mismatch', `budgetPass=${String(entry.budgetPass)} 与复算超限=${computedExceeded.join(',') || '无'} 冲突`);
+      fail('budget-pass-mismatch', `budgetPass=${String(entry.budgetPass)} 与复算超限=${computedExceededList.map((b) => b.field).join(',') || '无'} 冲突`);
     }
     if (!Array.isArray(entry.budgetExceeded)) {
       fail('budget-exceeded-invalid', 'budgetExceeded 必须是数组');
@@ -406,7 +459,7 @@ export function validateCoreManifest(manifest, options = {}) {
       fail('budget-exceeded-invalid', '预算已超限但 budgetExceeded 为空');
     }
     if (!computedPass && entry.budgetPass === true) {
-      fail('budget-exceeded', `核心尺寸超过预算：${computedExceeded.join(', ')}`);
+      fail('budget-exceeded', `核心尺寸超过预算：${computedExceededList.map((b) => b.field).join(', ')}`);
     }
   }
 

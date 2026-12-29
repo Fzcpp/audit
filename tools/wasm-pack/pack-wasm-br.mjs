@@ -255,6 +255,12 @@ export function packInputs({ inputPaths, outDir, manifestPath, params = {}, dryR
       if (samePathWindowsSafe(outFileAbs, file) || samePathWindowsSafe(outFileAbs, manifestAbs)) {
         throw new Error(`输出路径不得覆盖输入或清单文件：${brRel}`);
       }
+      // 清单不得覆盖输入 wasm（P2-R2-2）：--manifest 若指向某收集到的输入
+      // 文件本身，写清单会把源 wasm 洗掉。写盘前（逐文件读入/写出之前，
+      // items 收集阶段）对每个已收输入拒绝（大小写不敏感，与核心路径同口径）。
+      if (samePathWindowsSafe(manifestAbs, file)) {
+        throw new Error(`清单路径不得覆盖输入 wasm 文件：${manifestAbs}（与输入相同：${file}）`);
+      }
       items.push({ inputAbs: file, rel, brRel, outFileAbs });
     }
   }

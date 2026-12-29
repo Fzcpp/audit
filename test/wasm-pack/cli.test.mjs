@@ -88,3 +88,18 @@ test('M73 CLI --help exit 0; --dry-run exit 0 and writes nothing', () => {
     assert.equal(fs.existsSync(outDir), false);
   });
 });
+
+test('M105 CLI P2-R2-2 generic pack: --manifest == input exit 2 and source preserved', () => {
+  withTempDir('m105-cli-p2r22-', (dir) => {
+    const wasmPath = path.join(dir, 'kernel.wasm');
+    const original = wasmFixture(8);
+    fs.writeFileSync(wasmPath, original);
+    const outDir = path.join(dir, 'packed');
+
+    // 通用模式 --manifest 指向输入 wasm 本身 → exit 2，源文件不被清单 JSON 覆盖
+    const r = runCli(['--in', wasmPath, '--out', outDir, '--manifest', wasmPath]);
+    assert.equal(r.status, 2, `stdout=${r.stdout} stderr=${r.stderr}`);
+    assert.match(r.stderr, /清单路径不得覆盖输入/);
+    assert.deepEqual(fs.readFileSync(wasmPath), original, '源 wasm 字节必须逐字节保留');
+  });
+});
