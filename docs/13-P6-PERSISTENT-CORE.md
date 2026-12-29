@@ -1,14 +1,14 @@
 # 13 · P6 持久核心统一计划（Persistent Core Unification）
 
-> **状态**：计划文档，as-of Tower 基线 `audit-tower-base = 0c419b9b`（2026-12-29 核对，本工作树 `feat/docs-p6-persistent-core-plan` 起点）＋ M66 survey 结案＋ M94–M114 波次任务单。**本文不声称任何统一核心产物已经合入**：`crates/audit-core`、统一门工具、JS 注入臂均仍为在途任务，落地状态一律以各任务合入后的 `git log` 与本仓 `docs/09` §0 台账为准。
+> **状态**：计划与进度文档，as-of Tower 基线 `audit-tower-base = ac493eaa`（2026-12-29 核对；初版落盘基线为 `0c419b9b`，M108）＋ M66 survey 结案 ＋ M94–M114 波次同步（M125）。**已合入**：M94 统一核心建仓、M95–M98 四 kernel `core_embed` rlib 嵌入 API、M99–M104 JS 核心库、M105 wasm-pack 清单、M106 wx 导出 profile、M107 ABI 矩阵测试、M108 本计划、M109 浏览器 `.wasm.br` 回退、M110 报告校验器、M111 导出面门工具、M113 布局注入臂、M114 渲染注入臂。**尚未合入**：M112 边表/度量权威设计 survey（分支仍在基线点、无先行提交）。**诚实边界**：`crates/audit-core/dist/audit_core.wasm` 当前仍是 bootstrap 骨架（158 B / 5 exports、`air_core_capabilities()` 返回 0）；四 rlib 尚未真正链接进同一 cdylib，112 导出与能力掩码 `0x7e` 仍是目标契约而非当前产物事实（见 §0/§11）。落地状态一律以各任务合入后的 `git log` 与本仓 `docs/09` §0 台账为准。
 >
 > **定位**：ADR-030「重 Rust 轻 JS」终态愿景在计算内核侧的工程收敛计划——把目前四份独立 Rust wasm（布局、样式、渲染计划、字体 shaping）统一为**一份持久 cdylib、单一线性内存、单一 ABI 导出面**，双宿主（微信小游戏合集／浏览器）共用同一份核心产物。本文是 P6 的单一事实源；硬边界与统一硬门数字仍以 `00-VISION-AND-BOUNDARIES.md` §3（H1–H8）与 §4/§5 为准，本文不得放宽其中任何阈值。关联：[`DECISIONS.md`](DECISIONS.md) ADR-021 / ADR-028 / ADR-030、`ARCHITECTURE-NO-COMPROMISE.md` Phase B/C 与 §6、`09-CURRENT-STATUS-AND-ROADMAP.md` §0.6 方向 7／§0.7。
 
 ## 0. 证据分层与 as-of 口径
 
-- 【代码实证】四 crate 当前产物于基线 `0c419b9b` 本仓实测（`WebAssembly.Module.exports/imports`＋文件字节）：布局 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` **882,801 B / 37 exports / 0 imports**（34 个 `air_layout_*`＋`memory`＋`__data_end`/`__heap_base`）；样式 `crates/audit-style-kernel/dist/audit_style_kernel.wasm` **536,591 B / 18 exports / 0 imports**（15 个 `air_style_*`＋3 个通用）；渲染计划 `crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm` **121,888 B / 46 exports / 0 imports**（43 个 `air_render_*`＋3 个通用）；字体 `crates/audit-font-shaper/dist/audit_font_shaper.wasm` **188,465 B / 18 exports / 0 imports**（15 个 `fs_*`＋3 个通用）。四者均为 `crate-type = ["cdylib", "rlib"]`、0 imports【代码实证】（`crates/*/Cargo.toml`）。
+- 【代码实证】五 crate 当前产物于基线 `ac493eaa` 本仓实测（`WebAssembly.Module.exports/imports`＋文件字节，M125）：统一核心骨架 `crates/audit-core/dist/audit_core.wasm` **158 B / 5 exports / 0 imports**（`memory`＋`air_core_abi_version`/`air_core_capabilities`＋`__data_end`/`__heap_base`；实测 `air_core_abi_version()=1`、`air_core_capabilities()=0`，即 bootstrap 未链接任何命名空间）；布局 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` **882,768 B / 37 exports / 0 imports**（34 个 `air_layout_*`＋`memory`＋`__data_end`/`__heap_base`，M95 后由 882,801 B 变为 882,768 B）；样式 `crates/audit-style-kernel/dist/audit_style_kernel.wasm` **540,220 B / 18 exports / 0 imports**（15 个 `air_style_*`＋3 个通用，M96 后由 536,591 B 增长）；渲染计划 `crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm` **121,888 B / 46 exports / 0 imports**（43 个 `air_render_*`＋3 个通用，M97 未改字节数）；字体 `crates/audit-font-shaper/dist/audit_font_shaper.wasm` **188,465 B / 18 exports / 0 imports**（15 个 `fs_*`＋3 个通用，M98 未改字节数）。五者均为 `crate-type = ["cdylib", "rlib"]`、0 imports【代码实证】（`crates/*/Cargo.toml`；`audit-core` 当前无依赖、命名空间模块仅钉导出名清单）。
 - 【代码实证】四份原始导出合计 37＋18＋46＋18 = **119** 项，其中每个 crate 各有一份 `memory`/`__data_end`/`__heap_base`（四份通用导出，统一后只保留一份 3 项）。**112 项是统一 ABI 的目标契约数**（34＋15＋43＋15＝107 个命名空间函数＋`air_core_abi_version`＋`air_core_capabilities`＋`memory`＋`__data_end`＋`__heap_base` = 112），由 M94 任务单定义、M111 门工具按此校验、M110 报告校验器按此复核【任务单口径】。119→112 的差额 7 项＝重复通用导出收敛 9 项（12→3，四个 crate 各一份的 `memory`/`__data_end`/`__heap_base` 三项收敛为一份三项）减新增核心导出 2 项（`air_core_abi_version`/`air_core_capabilities`）；其成立前提是四命名空间函数面在抽取时不增减（布局 34、样式 15、渲染 43、字体 15，各命名空间当前导出总数减该 crate 的 `memory`/`__data_end`/`__heap_base` 三项通用导出），且各命名空间原有 `*_abi_version` 出口原样保留（布局/样式/渲染有 `*_abi_version`，字体 `fs_*` 无，与核心版本出口并存，版本语义在 `ABI.md` 逐项对照）。**最终导出清单以 M94 落盘的 `crates/audit-core/ABI.md` 与 M111 门工具的期望表为准**；若抽取中函数面变更，须同步修订本数并经评审，不得静默漂移。
-- 【未证实待验】统一核心的总体积、Brotli 压缩比、冷实例化与冷挂载耗时均未实测；四份 raw 合计约 1.73 MB 仅为上限参考（统一后共享同一份 std/运行时与单一内存，去重后通常更小，但不承诺数值）【估算/推断】。不承诺 wasm 一定更小（ADR-030）。
+- 【未证实待验】集成后统一核心的总体积、Brotli 压缩比、冷实例化与冷挂载耗时均未实测（当前 `audit_core.wasm` 158 B 只是骨架，不可与四独立产物比较）；四个独立 crate raw 合计 882,768＋540,220＋121,888＋188,465＝**1,733,341 B**（`ac493eaa` 实测）仅为上限参考，统一后共享同一份 std/运行时与单一内存，去重后通常更小，但不承诺数值【估算/推断】。不承诺 wasm 一定更小（ADR-030）。
 
 ## 1. 目标
 
@@ -48,13 +48,13 @@
 
 | 阶段 | 内容 | 入口任务 | 验收要点 |
 |---|---|---|---|
-| P6-0 | `crates/audit-core` 骨架：模块命名空间占位、`air_core_abi_version/capabilities`、`ABI.md` 112 项契约、空构建 0 imports 确定性重建 | M94 | 门工具对骨架产物按「能力位掩码限定子集」口径校验（见 §8）；`cargo test --offline --locked` 过 |
-| P6-1 | 布局 kernel 以 rlib 依赖链接进 core（`core_embed` API／force-link），独立 cdylib 保持 37 导出逐字节兼容 | M95（前置）＋抽取任务 | 独立产物不变；core 内 `air_layout_*` 34 项行为 parity（241-box 等既有 oracle 不变） |
-| P6-2 | 样式 kernel 同法链接（15 项）；风格侧 `static mut` 全局治理（§6）与 core 单内存共存验证 | 抽取任务（待派） | 样式 parity；无重复 `memory` 导出；会话隔离（多会话交错）不串扰 |
-| P6-3 | 渲染计划 kernel 链接（43 项） | 抽取任务（待派） | render-plan parity（既有 kernel-bridge parity 套件全绿） |
-| P6-4 | 字体 shaper 链接（`fs_*` 15 项）；字体度量权威收敛（§5） | 抽取任务（待派）＋ M112 设计 | shaping parity；`fontHash`/`faceIndex` 绑定不漂移 |
-| P6-5 | JS 注入臂切默认：布局（M113）、渲染（M114）注入臂经 parity/像素门后切默认；样式/字体绑定同法跟进 | M113／M114＋后续 | 默认路径改为单一核心实例；独立四产物保留构建与回退开关，直至退役任务另立 |
-| P6-6 | 共享输入 arena 与 side 表统一（§4/§7，M112 设计定案后实施） | M112 后续实施波次 | 跨命名空间零拷贝交接；旧 SST1/AIRS 双流退役或收敛为单流（以 M112 定案为准） |
+| P6-0 | `crates/audit-core` 骨架：模块命名空间占位、`air_core_abi_version/capabilities`、`ABI.md` 112 项契约、空构建 0 imports 确定性重建 | M94 ✅ merged（`3a3aee58`，含 r2 `100d8cc0` 能力掩码 `0x7e`） | 门工具对骨架按「能力位掩码限定子集」口径校验（见 §8）；当前骨架 158 B / 5 exports、能力返回 0 |
+| P6-1 | 布局 kernel 以 rlib 依赖链接进 core（`core_embed` API／force-link），独立 cdylib 保持 37 导出兼容 | M95 embed API ✅ merged（`de38306a`/`1d9ba696`）；真链接入 core 为 M115+（见 §11） | 独立产物 882,768 B / 37 不变；core 内 `air_layout_*` 34 项行为 parity（241-box 等既有 oracle 不变）——待真链接后验收 |
+| P6-2 | 样式 kernel 同法链接（15 项）；风格侧 `static mut` 全局治理（§6）与 core 单内存共存验证 | M96 embed API＋`thread_local` 治理 ✅ merged（`58067e1d`/`1d56b0cd`）；真链接入 core 为 M115+ | 样式 parity；无重复 `memory` 导出；会话隔离（多会话交错）不串扰——`static mut` 已归零【代码实证】 |
+| P6-3 | 渲染计划 kernel 链接（43 项） | M97 embed API ✅ merged（`d33acc4f`/`06364223`）；真链接入 core 为 M115+ | render-plan parity（既有 kernel-bridge parity 套件全绿）——待真链接后验收 |
+| P6-4 | 字体 shaper 链接（`fs_*` 15 项）；字体度量权威收敛（§5） | M98 embed API ✅ merged（`f8e111a8`/`7d36b75f`）；真链接入 core＋M112 设计为 M115+ | shaping parity；`fontHash`/`faceIndex` 绑定不漂移 |
+| P6-5 | JS 注入臂：布局（M113）、渲染（M114）注入臂已落盘（默认路径不变）；经 parity/像素门后才切默认；样式/字体绑定同法跟进 | M113 ✅ merged（`0cbe20a3`）、M114 ✅ merged（`ac493eaa`）；切默认待 M115+ | 注入臂 fail-closed（版本/能力不符回退独立路径）；默认仍为独立四产物，直至退役任务另立 |
+| P6-6 | 共享输入 arena 与 side 表统一（§4/§7，M112 设计定案后实施） | M112 survey 未合入（见 §11）；M104 JS arena 协议 ✅ merged（`9d32d991`）为先行件 | 跨命名空间零拷贝交接；旧 SST1/AIRS 双流退役或收敛为单流（以 M112 定案为准） |
 
 每阶段纪律：改 Rust 四件套同提交（源码＋重编 `dist/*.wasm`＋`cargo test`＋定向 Node 套件）；JS 侧默认路径不变直至该阶段 parity 门通过；阶段间可以用 v2 消费者（M1 布局消费、M12 渲染消费，Tower 基线已合入）与独立 crate 对拍，不设运行时开关跨越未验证阶段。
 
@@ -87,9 +87,9 @@ M112 须产出：统一 side 表数据结构（建议以 `style_id` 为唯一行
 
 ## 6. 全局状态治理：static mut 移除
 
-【代码实证，基线 `0c419b9b`】：`crates/audit-style-kernel/src/abi.rs:35-36` 仍有 `static mut SESSIONS`/`static mut INPUT` 两处无保护全局（`crates/audit-style-kernel/src/abi.rs:72-76` 的访问器直接返回 `&'static mut` 引用）；其余三 crate 已用 `thread_local!`＋`RefCell`（`audit-layout-kernel/src/v2_abi.rs:5556-5557` 注释明示「绝不使用 static mut／无保护全局」、样式池同法，render-plan `wasm_abi.rs`、font-shaper `lib.rs`、layout `compiled_style.rs` 同形）。
+【代码实证，基线 `ac493eaa`】：样式 kernel 的两处无保护全局已由 M96（`1d56b0cd`）治理完成——`crates/audit-style-kernel/src/abi.rs` 现为 `thread_local! { static SESSIONS: RefCell<…>; static INPUT: RefCell<…> }`，全仓 `grep "static mut" crates/` 仅剩注释提及（布局 `v2_abi.rs` 的「绝不使用 static mut」注释与 render-plan `core_embed.rs` 的文档说明），无实际 `static mut` 声明。其余三 crate 同为 `thread_local!`＋`RefCell` 形态（布局 `v2_abi.rs:5557`、render-plan `wasm_abi.rs`、font-shaper `lib.rs`、layout `compiled_style.rs` 同形）。
 
-风险：`static mut` 在多 crate 链接进同一 cdylib 后与其它命名空间的全局状态同居一内存，借用检查被绕过、重入/交错调用即可能产生未定义行为别名；且与「持久核心单实例」假设冲突（无法安全支持多会话交错）。治理要求（P6-2 前置）：样式 kernel 改为与布局侧相同的 `thread_local! { static …: RefCell<…> }` 形态（wasm 单线程下等价安全），删除全部 `static mut`；补多会话交错负例（A/B 会话交错 resolve＋arena 交错写，输出与独立跑严格一致）；以 `grep static mut crates/` 归零作为该阶段验收项之一。**新代码禁止引入 `static mut`**；Rust 侧既有纪律（禁 `Vec::from_raw_parts` 接管共享指针、JS 侧每次扩容后基于最新 `memory.buffer` 重建视图）继续适用。
+残余风险：真链接进同一 cdylib 后，多命名空间的 `thread_local` 状态同居一内存，仍须以多会话交错负例（A/B 会话交错 resolve＋arena 交错写，输出与独立跑严格一致）验收隔离性；`thread_local` 在 wasm 单线程下与原进程级语义等价，native 多线程下天然隔离。**新代码禁止引入 `static mut`**；Rust 侧既有纪律（禁 `Vec::from_raw_parts` 接管共享指针、JS 侧每次扩容后基于最新 `memory.buffer` 重建视图）继续适用。
 
 ## 7. 零拷贝共享输入 arena
 
@@ -105,7 +105,7 @@ M112 须产出：统一 side 表数据结构（建议以 `style_id` 为唯一行
 现状【代码实证】：
 
 - **微信**：`WXWebAssembly.instantiate` 只接受代码包内相对路径字符串（`.wasm`/`.wasm.br`），加载器 `src/platform/wx/wx-wasm-loader.mjs` 已支持 `.br` 路径校验（`WASM_URL_RE = /\.wasm(?:\.br)?$/i`，`src/platform/wx/wx-entry.mjs:63`），`tools/wx-build/build-wx.mjs` 支持 `--wasm-out <pkg.wasm[.br]>` 双份产物。当前 wx 引擎包双 wasm 为布局＋FontShaper 两份独立文件（`audit-wasm` 分包）。
-- **浏览器**：`src/air-web-boot` 资源加载仍以明文 `.wasm` 为主路径；`.wasm.br` 的 fetch＋解压回退为在途任务 M109（fail-closed：解压器不可用/解压失败回退明文、尺寸上限、类型化错误码不变、src 零 `node:` 导入）。
+- **浏览器**：M109（`603354a3`）已合入——`src/air-web-boot/resources.mjs` 提供 fail-closed `.wasm.br` 加载回退（解压器不可用/解压失败回退明文、尺寸上限、类型化错误码、src 零 `node:` 导入）；JS 侧另有 M101 透明 `.wasm.br` loader（`src/air-kernel-core/br-loader.mjs`，注入/流式解压器）与 M99 统一核心 loader（`core-loader.mjs`）。
 
 统一核心加载契约：
 
@@ -132,7 +132,7 @@ M112 须产出：统一 side 表数据结构（建议以 `style_id` 为唯一行
 
 | 风险 | 影响 | 缓解／回退 |
 |---|---|---|
-| 链接后全局状态串扰（样式 `static mut`、四份会话池同居一内存） | 交错调用别名、输出污染 | P6-2 前先治理 `static mut`（§6）；多会话交错负例入红门；独立 crate 保留构建可回退 |
+| 链接后全局状态串扰（四份会话池同居一内存；样式 `static mut` 已由 M96 治理，见 §6） | 交错调用别名、输出污染 | 多会话交错负例入红门；独立 crate 保留构建可回退 |
 | 导出面漂移（112 契约与实际抽取不一致） | JS 绑定静默调空函数 | M111 期望表逐名校验＋M110 报告复核 AND；`ABI.md` 为单一清单，变更须同步三处（core、门工具、校验器） |
 | `memory.grow` detach 后旧视图误用 | 拷贝写错位、脏读 | arena 单写入点＋既有「基于最新 buffer 重建视图」纪律全命名空间收敛一处；负例覆盖扩容后写 |
 | side 表双流收敛引入数值漂移（SST1/AIRS 合并） | 布局/样式输出漂移 | M112 定案前双写双读对拍；原子整批校验；parity oracle 不放宽（逐字节） |
@@ -142,32 +142,59 @@ M112 须产出：统一 side 表数据结构（建议以 `style_id` 为唯一行
 | 微信包体与单文件上限 | 分包超限 | 官方硬限口径（总包 30 MiB／主包 4 MiB／独立分包 4 MiB；普通分包无单包上限，ADR-029）；单 wasm 文件进 `audit-wasm` 分包，尺寸由 M111 登记披露 |
 | 一次性切换引入不可归因回归 | 定位困难 | 严格分阶段（§3）：布局＋样式→渲染＋字体→注入切默认→arena；每阶段独立回退点 |
 
-## 11. 任务映射与状态（as-of 基线 `0c419b9b`，2026-12-29）
+## 11. 任务映射与状态（as-of 基线 `ac493eaa`，2026-12-29，M125 同步；`0c419b9b` 初版口径见文内状态栏）
 
-| 任务 | 内容 | 状态口径 |
+`0c419b9b..ac493eaa` 共 54 个提交（20 个 merge ＋其实现/修复提交），逐任务以 `git log` 合入 SHA 对账【代码实证】：
+
+| 任务 | 内容 | 状态（合入 SHA） |
 |---|---|---|
 | M66 | 四 crate 统一 survey（零 diff 只读）：导出/内存清点、crate 布局、ABI、共享内存、staging、风险与测试策略 | ✅ 结案（merged） |
-| M94 | `crates/audit-core` 建仓＋112 导出契约 `ABI.md`＋`air_core_abi_version/capabilities`＋0 imports 确定性重建 | 在途（active） |
-| M95 | 布局 kernel rlib 嵌入 API（`core_embed`）＋独立 cdylib 37 导出兼容 | 在途（active） |
-| M108 | 本文（P6 计划落盘）＋README/`09`/ARCHITECTURE 指针 | 本文档 |
-| M109 | `air-web-boot` `.wasm.br` 加载回退（fail-closed） | 在途（active） |
-| M110 | `perf-gate` 统一核心产物报告校验器（112/单内存/能力位掩码） | 在途 |
-| M111 | `tools/air-core-gate` 导出面门工具（112 期望表＋`.br` 往返） | 在途 |
-| M112 | SST1×AIRS 边表统一＋字体度量单一权威＋共享 arena 设计 survey（零 diff，产 `docs/14-P6-SIDETABLE-METRICS-DESIGN.md`） | 在途（active） |
-| M113 | `air-layout` 注入统一核心 exports＋共享 memory（默认路径不变） | 在途 |
-| M114 | `air-runtime` 渲染命名空间注入臂（默认不变） | 在途 |
-| 后续（待派） | 样式/渲染/字体 kernel 抽取进 core、注入臂切默认、arena 实施、独立四产物退役 | 未派发；以 `docs/09` §0 台账滚动登记 |
+| M94 | `crates/audit-core` 建仓＋112 导出契约 `ABI.md`＋`air_core_abi_version/capabilities`（已知能力掩码 `0x7e`，bit0 保留）＋0 imports 确定性重建 | ✅ merged `3a3aee58`（实现 `f2b0b9db`＋r2 `100d8cc0`）；骨架 158 B / 5 exports、能力返回 0 |
+| M95 | 布局 kernel rlib 嵌入 API（`core_embed`）＋force-link，独立 cdylib 37 导出兼容 | ✅ merged `de38306a`（`1d9ba696`）；独立 wasm 882,768 B |
+| M96 | 样式 kernel `core_embed` API＋安全 `thread_local` ABI 状态（`static mut` 治理） | ✅ merged `58067e1d`（`1d56b0cd`）；独立 wasm 540,220 B |
+| M97 | 渲染计划 kernel `core_embed` API 与嵌入测试 | ✅ merged `d33acc4f`（`06364223`）；独立 wasm 121,888 B 未变 |
+| M98 | 字体 shaper `core_embed` API 与嵌入契约测试 | ✅ merged `f8e111a8`（`7d36b75f`）；独立 wasm 188,465 B 未变 |
+| M99 | `air-kernel-core` 独立核心 loader（统一 `audit_core.wasm`） | ✅ merged `9efc76a1`（`abfb3421`，`core-loader.mjs`） |
+| M100 | 统一核心 ABI LE codec（header/descriptors/capabilities，fail-closed） | ✅ merged `eb6544ea`（`67f47518`＋r1 `c73e4d9e`，`abi-codec.mjs`） |
+| M101 | 透明 `.wasm.br` loader（注入/流式解压器，fail-closed 上限） | ✅ merged `c0e1efd1`（`cfb23be0`＋`c2a30a4a`＋`ce30033d`，`br-loader.mjs`） |
+| M102 | 纯 JS 能力路由器（双路径迁移，敌意 getter/坏选项 fail-closed，dist 前缀钉定） | ✅ merged `2439dc66`（`73b556cf`＋`26cae18a`＋`4f27f3ad`，`capability-router.mjs`） |
+| M103 | JS 会话生命周期包装（引用计数/泄漏守卫） | ✅ merged `92e1c6b2`（`1bcc9599`，`session-lifecycle.mjs`） |
+| M104 | 共享线性内存 arena JS 协议 | ✅ merged `9d32d991`（`a8651a04`，`shared-arena.mjs`） |
+| M105 | 统一核心 manifest pack＋validate（`tools/wasm-pack`，路径守卫与预算复算） | ✅ merged `2a66d229`（`f17ea91e`＋`ba270b53`＋`5b055d36`） |
+| M106 | wx 加载器统一 `audit-core` 导出 profile | ✅ merged `cf30aa45`（`edaafed1`，`wx-wasm-loader.mjs`） |
+| M107 | 跨 kernel ABI 矩阵测试（四份 dist wasm） | ✅ merged `1131bd88`（`10351791`，`test/air-kernel-core/abi-matrix.test.mjs`） |
+| M108 | 本文（P6 计划落盘）＋README/`09`/ARCHITECTURE 指针＋白名单登记 | ✅ merged `7a075094`（`7d7357e4`＋r2 `04615bc1`） |
+| M109 | `air-web-boot` `.wasm.br` 加载回退（fail-closed） | ✅ merged `261ba45e`（`603354a3`，`resources.mjs`） |
+| M110 | `perf-gate` 统一核心产物报告校验器（112/单内存/能力位掩码） | ✅ merged `45cc41f9`（`08345ee5`，`core-artifact-report-validator.mjs`） |
+| M111 | `tools/air-core-gate` 导出面门工具（112 期望表＋section/index 结构校验＋`.br` 往返，r1–r3 加固） | ✅ merged `718bd0c4`（`d0948535`＋`9bff657c`＋`8e016728`＋`db450eae`） |
+| M112 | SST1×AIRS 边表统一＋字体度量单一权威＋共享 arena 设计 survey（零 diff，产 `docs/14-P6-SIDETABLE-METRICS-DESIGN.md`） | ⏳ 未合入：分支 `feat/survey-side-table-metrics-unification` 仍在 `0c419b9b`（基线祖先、无先行提交），`docs/14-*` 未落盘 |
+| M113 | `air-layout` 注入统一核心 exports＋共享 memory（默认路径不变） | ✅ merged `0cbe20a3`（`8fdee8f6`＋`3c855579`，`rust-layout.mjs` 注入臂） |
+| M114 | `air-runtime` 渲染命名空间注入臂（默认不变，fail-closed ABI/能力检查） | ✅ merged `ac493eaa`（`0d07afdd`＋`2f78be4b`，`render-plan-kernel.mjs`） |
+
+JS 核心库落盘面（`src/air-kernel-core/`，均纯 Node 定向测试）：`core-loader.mjs`（M99）、`abi-codec.mjs`（M100）、`br-loader.mjs`（M101）、`capability-router.mjs`（M102）、`session-lifecycle.mjs`（M103）、`shared-arena.mjs`（M104）；门工具 `tools/air-core-gate/`（M111）、报告校验器 `src/perf-gate/core-artifact-report-validator.mjs`（M110）、清单打包 `tools/wasm-pack/core-pack.mjs`（M105）。注入臂：布局 `src/air-layout/rust-layout.mjs`（M113）、渲染 `src/air-runtime/render-plan-kernel.mjs`（M114），两者默认路径仍走独立四产物、注入校验失败 fail-closed 回退。
 
 注：M112 的产出文件 `docs/14-P6-SIDETABLE-METRICS-DESIGN.md` 与本文同属 P6 文档族，落盘时须同步登记入白名单（见 §12）。
 
+### 11.1 下一波次计划（M115+，自 `ac493eaa` 起）
+
+本节只登记顺序与验收要点，不预写合入时点与收益数字；每项仍须 parity/像素/确定性重建门：
+
+1. **M112 先行**：完成 SST1×AIRS 边表统一＋字体度量单一权威＋共享 arena 设计 survey 并落盘 `docs/14-*`（同法登记白名单）；P6-2/P6-6 的真实施以其定案为前置。
+2. **四 kernel 真链接进 `audit-core`**：在 M95–M98 `core_embed` API 之上把布局（34）＋样式（15）先行链入、渲染（43）＋字体（15）随后链入，`air_core_capabilities()` 按 `ABI.md` 已知掩码 `0x7e`（bits 1–6；bit0 与 7–31 保留须为 0）逐命名空间置位；独立四 cdylib 保持可构建/可回退，core 内四命名空间 parity 与独立产物逐项对拍（241-box、行哈希、SST/AIRS oracle）。
+3. **注入臂扩面与切默认评审**：样式/字体 JS 绑定同法接注入臂（M113/M114 模式）；布局/渲染注入臂经 parity＋浏览器像素非回退门全绿后，才评审是否切默认（切默认前默认独立路径不变）。
+4. **双门首跑**：集成产物以 M111 门工具（112 期望表＋`.br` 往返）与 M110 校验器双复核 AND；登记 raw/`.br` 尺寸与导出计数（不设自设字节预算，沿 ADR-029 口径）。
+5. **arena 实施**（M112 定案后）：§7 共享输入 arena 落地，跨命名空间零拷贝交接；旧 SST1/AIRS 双流按定案双写→单写→删旧收敛（以 M112 为准）。
+6. **双端首验**：wx 侧单文件 `audit_core.wasm[.br]` 进 `audit-wasm` 分包（现双文件收敛）、浏览器侧 M109/M101 回退路径，以 L1 静态门＋浏览器参考窗登记；L3/L4 与 `windowValid=true` 正式窗未跑前不宣称性能/像素结论。
+7. **退役另立**：独立四产物删除/退役与 JS 重复计算清扫另立任务，不在本波次预告删除时点。
+
 ## 12. 文档登记与关联更新
 
-- 本文按 M108 任务单新建，已于本批提交登记入白名单：`AGENTS.md` §1 白名单扩为 15 篇（00～13＋`DECISIONS.md`）、`test/smoke.test.mjs` 的 `EXPECTED_DOC_FILENAMES` 增加 `13-P6-PERSISTENT-CORE.md`（评审 P1-1 修复，经 r1 定性「先登记后合入」）。M112 的 `14-P6-SIDETABLE-METRICS-DESIGN.md` 落盘时须按同法一并登记（在册之前不得在 README 导航以链接形式引用）。
+- 本文按 M108 任务单新建，已于该批登记入白名单：`AGENTS.md` §1 白名单为 15 篇（00～13＋`DECISIONS.md`）、`test/smoke.test.mjs` 的 `EXPECTED_DOC_FILENAMES` 含 `13-P6-PERSISTENT-CORE.md`。M112 的 `14-P6-SIDETABLE-METRICS-DESIGN.md` 落盘时须按同法一并登记（在册之前不得在 README 导航以链接形式引用）；M125 同步只更新进度口径，不新增文档、不改白名单。
 - 关联更新：`README.md` 当前状态段与文档导航新增本文指针；`09-CURRENT-STATUS-AND-ROADMAP.md` §0.6 方向 7 增加 P6 子条、§0 新增 P6 坐标注记；`ARCHITECTURE-NO-COMPROMISE.md` 顶部状态栏增加 P6 增补行。M1/M2 正式 `windowValid=true` 硬门仍未通过，本文不改变该结论。
 
-## 13. 验证记录（本文落盘时实测）
+## 13. 验证记录（本文同步时实测）
 
-- 四 crate 产物字节/导出/导入：见 §0（基线 `0c419b9b` 本机 Node `WebAssembly.Module` 实测）。
-- 相对链接：本文相对链接只指向既有落盘文档与同目录文件；`docs/14-P6-SIDETABLE-METRICS-DESIGN.md` 为规划引用（M112 在途，未落盘前链接目标不存在，合入后自动成立）。
-- `node --test test/smoke.test.mjs`：白名单登记后 6/6 exit 0（登记前为 5 pass / 1 fail，唯一红项即白名单断言；评审 r1 已复现并定性为 P1-1）。
+- 五 crate 产物字节/导出/导入：见 §0（基线 `ac493eaa` 本机 Node `WebAssembly.Module`＋`sha256sum` 实测；初版基线 `0c419b9b` 数字保留于 §0 增量表述中）。
+- 相对链接：本文相对链接只指向既有落盘文档与同目录文件；`docs/14-P6-SIDETABLE-METRICS-DESIGN.md` 为规划引用（M112 未合入，未落盘前链接目标不存在，合入后自动成立）。
+- `node --test test/smoke.test.mjs`：见 M125 任务报告（白名单/链接/锚点自检）。
 - `git diff --check`：提交前执行并记录于任务报告。
