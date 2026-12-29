@@ -541,6 +541,9 @@ test('real wasm: toFontAssetMetrics maps to legacy FAF1 semantics and encodes a 
   assert.equal(mapped.metricAlgoVersion, FONT_AUTHORITY_METRIC_ALGO_VERSION);
   assert.equal(mapped.source, 'font-shaper-authority');
 
+  // toFontAssetMetrics maps to the legacy px FAF1 semantics (descenderUnits is a
+  // signed -200 there, while v2 units require a magnitude >= 0), so pin the explicit
+  // legacy v1 encode/decode path instead of the v2 default.
   const assetBytes = encodeFontAsset({
     unitsPerEm: mapped.unitsPerEm,
     fontSizePx: mapped.fontSizePx,
@@ -553,7 +556,7 @@ test('real wasm: toFontAssetMetrics maps to legacy FAF1 semantics and encodes a 
     codePoints: [65, 86],
     advances: [authority.getAdvance(65), authority.getAdvance(86)],
     kernPairs: [[65, 86, authority.getKern(65, 86)]],
-  });
+  }, { version: 1 });
   const decoded = decodeFontAsset(assetBytes);
   assert.equal(decoded.xHeight, null);
   assert.equal(decoded.hasXHeight, false);
@@ -597,6 +600,7 @@ test('real wasm: negative FAF1 lineGap maps from lineHeight - (ascent + descent)
   closeTo(mapped.lineHeightPx, 19);
   closeTo(mapped.lineGap, -1);
   assert.equal(mapped.lineGapUnits, -50);
+  // Legacy px FAF1 mapping: explicit v1 encode/decode (see the legacy-semantics test above).
   const decoded = decodeFontAsset(encodeFontAsset({
     unitsPerEm: mapped.unitsPerEm,
     fontSizePx: mapped.fontSizePx,
@@ -608,7 +612,7 @@ test('real wasm: negative FAF1 lineGap maps from lineHeight - (ascent + descent)
     fontHash: mapped.fontHash,
     codePoints: [65],
     advances: [authority.getAdvance(65)],
-  }));
+  }, { version: 1 }));
   closeTo(decoded.lineGap, -1);
   assert.equal(decoded.xHeight, null);
 });

@@ -22,19 +22,21 @@ import {
 const BASE = 'https://games.test/shaper-gate/index.html';
 const SIMPLE_HTML = '<html><body><div class="box">Hi</div></body></html>';
 
+// FAF1 v2 units-shaped fixture (unitsPerEm 1000 / fontSizePx 1000 => units == px);
+// bare encodeFontAsset uses the M159 v2 default without a version field.
 function simpleAssetObject() {
   return {
     unitsPerEm: 1000,
     fontSizePx: 1000,
-    ascent: 800,
-    descent: 200,
-    lineGap: 40,
-    xHeight: 500,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 40,
+    xHeightUnits: 500,
     faceIndex: 0,
     fontHash: 0x0badf00d,
     codePoints: [0x20, 0x48, 0x69],
-    advances: [250, 620, 640],
-    kernPairs: [],
+    advancesUnits: [250, 620, 640],
+    kernPairsUnits: [],
     coverageIntervals: [{ start: 0x20, end: 0x7e }],
   };
 }
