@@ -451,6 +451,15 @@ function resolveViews(record) {
             RESOLVED_VIEWS.set(record, {
               f32, u32, i32: derivedI32, legacyDouble: false,
               buffer: expected, bufferByteLength: expected.byteLength,
+              // Round 2 (M89): the memoized entry was admitted by the
+              // full path, so its three views satisfy sameLen and the
+              // buffer is the declared one; record the capacity verdict
+              // with the identity facts so memo hits skip the integer
+              // checks in assertRecordCapacity. A short record's verdict
+              // is false and the entry is never served as sufficient —
+              // assertRecordCapacity re-derives and throws as before.
+              memoCapacityOk: isWholeRecordCapacity(u32Len)
+                && isWholeRecordCapacity(f32Len) && isWholeRecordCapacity(i32Len),
             });
           } catch { /* revoked/hostile record: miss next time */ }
         }
@@ -476,6 +485,13 @@ function assertRecordCapacity(views, forDefaults) {
   const legacyDouble = views.legacyDouble === true;
   // Legacy untyped doubles (plain arrays, no .buffer): the derived i32
   // aliases u32, so judge capacity by the real f32/u32 lengths only.
+  // Round 2 (M89): a memo entry carries a capacity verdict computed at
+  // admission (resolveViews / createStyleRecord seed), so the three
+  // integer checks here are skipped on the memo path only. The fallback
+  // below re-derives the verdict from the live lengths, so any record
+  // without a verdict (legacy doubles, bare buffers/views) gets exactly
+  // the pre-round-2 verdicts.
+  if (views.memoCapacityOk === true) return;
   const short = !isWholeRecordCapacity(u32 && u32.length)
     || !isWholeRecordCapacity(f32 && f32.length)
     || (!legacyDouble && !isWholeRecordCapacity(i32 && i32.length));
@@ -539,9 +555,11 @@ export function createStyleRecord() {
   writeStyleDefaultsToViews(rec.f32, rec.u32, rec.i32);
   // Seed the view memo so the very first accessor call on a fresh record
   // already takes the fast path (records are resolved 80x per layout).
+  // A fresh record is always a full 80-word record, so the seeded entry
+  // carries the capacity verdict (round 2, M89).
   RESOLVED_VIEWS.set(rec, {
     f32: rec.f32, u32: rec.u32, i32: rec.i32, legacyDouble: false,
-    buffer, bufferByteLength: buffer.byteLength,
+    buffer, bufferByteLength: buffer.byteLength, memoCapacityOk: true,
   });
   return rec;
 }

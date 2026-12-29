@@ -446,12 +446,31 @@ for (const name of ['order', 'aspectRatio', 'lineHeight', 'zIndex']) KNOWN_FIELD
 const LINE_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const LINE_PX_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)px$/;
 
+// Exact fast trim (M89 round 2): String.prototype.trim copies the string
+// on every slot (26 length + 17 enum trims per record), even though
+// resolver-emitted tokens are almost always already exact. The scan
+// below returns the input unchanged when the first and last code units
+// are not trim-strippable (ECMAScript WhiteSpace + LineTerminator: the
+// characters trim removes — the regex's `\s` class plus U+FEFF, which
+// `\s` already includes in ECMAScript), and only then allocates via the
+// native trim. The fast path therefore accepts/rejects exactly the
+// same strings as trim: a string whose edges trim would strip falls
+// back to trim, and no other string can differ. Empty strings return
+// '' (trim of '' is '').
+const TRIM_EDGE_RE = /^[\s\uFEFF]|[\s\uFEFF]$/;
+
+function trimToken(s) {
+  if (s.length === 0) return s;
+  if (!TRIM_EDGE_RE.test(s)) return s;
+  return s.trim();
+}
+
 function writeLength(out, offset, slot, raw) {
   if (raw === undefined || raw === null) return;
   const unitIndex = offset + slot.unitWord;
   const valueIndex = offset + slot.valueWord;
   if (typeof raw === 'string') {
-    const token = raw.trim();
+    const token = trimToken(raw);
     if (token === 'none') return;
     if (token === 'auto') {
       if (!slot.allowAuto) {
@@ -472,7 +491,7 @@ function writeLength(out, offset, slot, raw) {
     if (typeof unit !== 'string') {
       throw new TypeError(`encodeStyleRecordV2: ${slot.field}: unit must be a string`);
     }
-    const token = unit.trim();
+    const token = trimToken(unit);
     if (token === 'auto') {
       if (!slot.allowAuto) {
         throw new RangeError(`encodeStyleRecordV2: ${slot.field}: unit "auto" is not allowed on this slot`);
@@ -497,7 +516,7 @@ function writeEnum(out, offset, slot, raw) {
   if (typeof raw !== 'string') {
     throw new TypeError(`encodeStyleRecordV2: ${slot.field}: enum keyword must be a string`);
   }
-  const token = raw.trim();
+  const token = trimToken(raw);
   if (token === '') return;
   if (!OWN.call(slot.table, token)) {
     throw new RangeError(`encodeStyleRecordV2: ${slot.field}: unknown keyword "${raw}"`);
@@ -524,7 +543,7 @@ function writeOrder(out, offset, raw) {
 
 function writeAspectRatio(out, offset, raw) {
   if (raw === undefined || raw === null) return;
-  if (typeof raw === 'string' && raw.trim() === 'auto') return;
+  if (typeof raw === 'string' && trimToken(raw) === 'auto') return;
   if (typeof raw !== 'number') {
     throw new TypeError('encodeStyleRecordV2: aspectRatio must be a finite number or "auto"');
   }
@@ -543,7 +562,7 @@ function writeLineHeight(out, offset, raw) {
     return;
   }
   if (typeof raw === 'string') {
-    const token = raw.trim();
+    const token = trimToken(raw);
     if (token === '') return;
     if (token === 'normal') {
       out[kindIndex] = STYLE_V2_KIND.lineHeight.normal;
@@ -567,7 +586,7 @@ function writeLineHeight(out, offset, raw) {
     if (typeof unit !== 'string') {
       throw new TypeError('encodeStyleRecordV2: lineHeight: unit must be a string');
     }
-    const token = unit.trim();
+    const token = trimToken(unit);
     if (token === 'normal') {
       out[kindIndex] = STYLE_V2_KIND.lineHeight.normal;
       return;
@@ -592,7 +611,7 @@ function writeZIndex(out, offset, raw) {
   const kindIndex = offset + STYLE_V2_WORD.Z_INDEX_KIND;
   const valueIndex = offset + STYLE_V2_WORD.Z_INDEX_VALUE;
   if (typeof raw === 'string') {
-    if (raw.trim() === 'auto') {
+    if (trimToken(raw) === 'auto') {
       out[kindIndex] = STYLE_V2_KIND.zIndex.auto;
       return;
     }

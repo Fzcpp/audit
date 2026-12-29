@@ -561,6 +561,78 @@ function sideRowRuntimeKey(value, depth) {
   throw new TypeError('addSideRowRuntime: row holds a non-typed value');
 }
 
+// Cheap structural witness for a row (M89 round 2): a fixed-size
+// compositional hash over the same canonical facts the key encodes —
+// container kind/length, sorted-key count and per-key hash, number value,
+// string length+hash — computed in the same depth-first, sorted-key,
+// -0-normalized traversal as sideRowRuntimeKey. Two rows with equal
+// canonical keys always fingerprint equal; unequal fingerprints are a
+// proof the keys differ (the fingerprint is a pure function of the
+// canonical content — any difference in kind, key set, number (+0
+// canonicalized), string identity, or nested structure perturbs it).
+// Collisions in the 32-bit mix can only cost an extra exact-key check,
+// never a wrong answer: the witness never accepts a row on its own. It
+// exists purely to keep the interning fast paths (prefix verification,
+// rebuild scan) from paying an exact string-key build per row — hash
+// combines are arithmetic on values instead of string concatenation.
+const FP_SEED = 2166136261;
+const FP_PRIME = 16777619;
+
+function fpCombine(h, x) {
+  // FNV-1a style step over one 32-bit word of input.
+  return Math.imul(h ^ (x | 0), FP_PRIME);
+}
+
+function fpString(h, s) {
+  // FNV-1a over UTF-16 code units; the length is folded by the caller.
+  let x = h;
+  for (let i = 0; i < s.length; i += 1) {
+    x = Math.imul(x ^ s.charCodeAt(i), FP_PRIME);
+  }
+  return x;
+}
+
+const f64Scratch = new Float64Array(1);
+const u32ScratchFromF64 = new Uint32Array(f64Scratch.buffer);
+
+function sideRowFingerprint(value, depth) {
+  if (depth > 32) {
+    throw new TypeError('addSideRowRuntime: row exceeds maximum nesting depth');
+  }
+  if (value === null) return fpCombine(FP_SEED, 0x6e);
+  const t = typeof value;
+  if (t === 'number') {
+    // -0 canonicalizes to +0, exactly like the key.
+    f64Scratch[0] = value === 0 ? 0 : value;
+    return fpCombine(
+      fpCombine(FP_SEED, 0x23),
+      u32ScratchFromF64[0] ^ Math.imul(u32ScratchFromF64[1], 0x9e3779b1),
+    );
+  }
+  if (t === 'boolean') return fpCombine(FP_SEED, value ? 0x74 : 0x66);
+  if (t === 'string') {
+    return fpCombine(fpCombine(FP_SEED, 0x73 ^ value.length), fpString(FP_SEED, value));
+  }
+  if (Array.isArray(value)) {
+    let h = fpCombine(FP_SEED, 0x5b ^ value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      h = fpCombine(h, sideRowFingerprint(value[i], depth + 1));
+    }
+    return h;
+  }
+  if (t === 'object') {
+    const keys = Object.keys(value).sort();
+    let h = fpCombine(FP_SEED, 0x7b ^ keys.length);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      h = fpCombine(h, fpCombine(FP_SEED, 0x6b ^ k.length) ^ fpString(FP_SEED, k));
+      h = fpCombine(h, sideRowFingerprint(value[k], depth + 1) ^ (h >>> 13));
+    }
+    return h;
+  }
+  throw new TypeError('addSideRowRuntime: row holds a non-typed value');
+}
+
 function isSideTableKindRuntime(tableKind) {
   return typeof tableKind === 'string' && Object.prototype.hasOwnProperty.call(SIDE_TABLE_INDEX, tableKind);
 }
@@ -592,6 +664,17 @@ function isSideTableKindRuntime(tableKind) {
 // that no longer canonicalize at all (non-typed values, excessive nesting)
 // are fail-closed: their key-computation TypeError propagates — corrupt
 // tables are never silently skipped.
+//
+// Round 2 (M89): exact-key re-verification of prefix rows is gated by a
+// cheap structural witness (sideRowFingerprint). The witness uses the
+// identical traversal (sorted keys, -0 canonicalization, same failures),
+// so every throw the base exact scan would produce from an earlier row
+// still propagates in scan order. A witness mismatch proves the exact
+// keys differ, so the exact key build is skipped; a match is always
+// confirmed with the exact key before it can decide anything. Per-row
+// witnesses are tracked in the same WeakMap entry (`fps`); a stored
+// row whose current witness differs from its recorded one changed
+// behind our back and takes the full-scan path.
 const SIDE_TABLE_INDEXES = new WeakMap();
 
 function sideTableIndexFor(tables, tableKind) {
@@ -600,12 +683,12 @@ function sideTableIndexFor(tables, tableKind) {
     perTable = new Map();
     SIDE_TABLE_INDEXES.set(tables, perTable);
   }
-  let index = perTable.get(tableKind);
-  if (index === undefined) {
-    index = new Map();
-    perTable.set(tableKind, index);
+  let entry = perTable.get(tableKind);
+  if (entry === undefined) {
+    entry = { byKey: new Map(), fps: new Map() };
+    perTable.set(tableKind, entry);
   }
-  return index;
+  return entry;
 }
 
 export function addSideRowRuntime(tables, tableKind, row) {
@@ -620,38 +703,52 @@ export function addSideRowRuntime(tables, tableKind, row) {
     throw new TypeError('addSideRowRuntime: tables.' + tableKind + ' must be an array created by createSideTables()');
   }
   const key = sideRowRuntimeKey(row, 0);
-  const index = sideTableIndexFor(tables, tableKind);
+  const fp = sideRowFingerprint(row, 0);
+  const { byKey: index, fps } = sideTableIndexFor(tables, tableKind);
   const hit = index.get(key);
   if (hit !== undefined && hit >= 1 && hit <= table.length) {
-    // Base-exact prefix verification: key every row before the hit in
-    // scan order, unguarded. A corrupt/throwing-getter earlier row throws
-    // exactly as the base linear scan did (fail-closed — never silently
-    // skipped); an earlier row canonicalizing to the same key is the
-    // first match and wins, so repair the index to it and return it.
-    let earlier = false;
+    // Base-exact prefix verification: walk every row before the hit in
+    // scan order, unguarded. The witness pass throws exactly where the
+    // base exact-key pass threw; only a witness-equal row pays the
+    // exact-key build, and only an exact match can win. A recorded
+    // witness that no longer matches the row proves external drift:
+    // fall through to the full scan.
+    let drifted = false;
+    let earlier = 0;
     for (let i = 0; i < hit - 1; i += 1) {
-      if (sideRowRuntimeKey(table[i], 0) === key) {
-        index.set(key, i + 1);
-        earlier = true;
+      const prev = table[i];
+      const prevFp = sideRowFingerprint(prev, 0);
+      const storedFp = fps.get(i + 1);
+      if (storedFp !== undefined && storedFp !== prevFp) {
+        drifted = true;
         break;
       }
+      if (prevFp === fp && sideRowRuntimeKey(prev, 0) === key) {
+        index.set(key, i + 1);
+        earlier = i + 1;
+        break;
+      }
+      if (storedFp === undefined) fps.set(i + 1, prevFp);
     }
-    if (earlier) return index.get(key);
-    // Re-verify the hit row itself: it must still canonicalize to the
-    // same key. A caller who replaced/spliced/mutated rows behind our
-    // back misses here and takes the full scan path below, exactly as
-    // before this index existed.
-    if (sideRowRuntimeKey(table[hit - 1], 0) === key) return hit;
+    if (earlier) return earlier;
+    if (!drifted) {
+      // Re-verify the hit row itself: it must still canonicalize to the
+      // same key. A caller who replaced/spliced/mutated rows behind our
+      // back misses here and takes the full scan path below, exactly as
+      // before this index existed.
+      const hitRow = table[hit - 1];
+      if (sideRowFingerprint(hitRow, 0) === fp && sideRowRuntimeKey(hitRow, 0) === key) return hit;
+    }
   }
   for (let i = 0; i < table.length; i += 1) {
-    const existingKey = sideRowRuntimeKey(table[i], 0);
-    if (existingKey === key) {
+    const existing = table[i];
+    const existingFp = sideRowFingerprint(existing, 0);
+    if (existingFp === fp && sideRowRuntimeKey(existing, 0) === key) {
+      fps.set(i + 1, existingFp);
       index.set(key, i + 1);
       return i + 1;
     }
-    // Rebuild drifted entries while scanning (e.g. externally appended
-    // rows): first occurrence wins, matching the linear scan's order.
-    if (!index.has(existingKey)) index.set(existingKey, i + 1);
+    if (!fps.has(i + 1)) fps.set(i + 1, existingFp);
   }
   if (table.length >= SIDE_TABLES_V2_MAX_ROWS_PER_TABLE) {
     throw new RangeError('addSideRowRuntime: tables.' + tableKind + ' already holds the maximum ' + SIDE_TABLES_V2_MAX_ROWS_PER_TABLE + ' rows');
@@ -659,6 +756,7 @@ export function addSideRowRuntime(tables, tableKind, row) {
   const clone = cloneSideRow(row);
   table.push(clone);
   index.set(key, table.length);
+  fps.set(table.length, fp);
   return table.length;
 }
 
