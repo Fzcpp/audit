@@ -272,7 +272,7 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 32 unit + 7 `core_embed` integration = 39
+- `cargo test --offline --locked`: 33 unit + 7 `core_embed` integration = 40
   passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
@@ -280,7 +280,9 @@ node --test test/air-style-kernel/*.test.mjs
   families and `env()` in non-custom declarations, emit, side-table
   interning/serialization/snapshot rollback; SST1 v2 roundtrip across all 12
   tables + four string pools incl. non-BMP UTF-16 strings, deterministic bytes,
-  rollback of all four pools after mid-emit error, and fail-closed decode
+  a 10-row `tableStyles` roundtrip regression pinning the 46-byte per-row
+  minimum (the decoder previously overstated it as 50 and rejected >= 7
+  rows), rollback of all four pools after mid-emit error, and fail-closed decode
   rejects for legacy v1/unknown version, bad magic/table count/pool count,
   non-zero `gridTracks`, invalid boolean flag, truncation and trailing bytes;
   integration `tests/core_embed.rs` covers rlib linkage via `core_embed`
@@ -369,6 +371,16 @@ node --test test/air-style-kernel/*.test.mjs
   negatives, and unified-core `{ exports, memory }` binding/loader shapes
   (sync + async loaders, instance/exports/memory aliases, conflict and invalid
   memory rejection).
+- `node --test test/air-kernel-core/style-unified-core-sst1.test.mjs`: 2
+  passed / 0 failed; loads the committed unified core
+  `crates/audit-core/dist/audit_core.wasm` (rebuilt from this SST1 v2 style
+  kernel, 1,498,628 B, sha256
+  `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`, 112
+  exports, capabilities `0x7e`) through `loadCoreWasm` and resolves the corpus
+  via `createStyleKernelBridge` in sync and async unified-core binding/loader
+  shapes. The output is byte-identical to the standalone style kernel wasm,
+  carries SST1 header version 2, and decodes all four non-empty string pools
+  (`resources` / `fontFamilies` / `keyframes` / `properties`).
 
 ## Review round-2 rework notes (M40 r3)
 

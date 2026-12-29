@@ -37,7 +37,7 @@ const SST1_FILTER_STEP_MIN_BYTES: usize = 76;
 const SST1_BG_LAYER_MIN_BYTES: usize = 136;
 const SST1_ANIMATION_ENTRY_MIN_BYTES: usize = 104;
 const SST1_TEXT_EXTRAS_MIN_BYTES: usize = 102;
-const SST1_TABLE_STYLE_MIN_BYTES: usize = 50;
+const SST1_TABLE_STYLE_MIN_BYTES: usize = 46;
 const SST1_IMAGE_MIN_BYTES: usize = 66;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1410,6 +1410,27 @@ mod tests {
         let empty_bytes = serialize_side_tables(&empty);
         assert_eq!(empty_bytes.len(), 12 + 12 * 4 + 4 + 4 * 4);
         assert_eq!(decode_side_tables(&empty_bytes).unwrap(), empty);
+    }
+
+    #[test]
+    fn decodes_many_table_style_rows_roundtrip() {
+        // Regression for the overstated per-row minimum: with 46-byte
+        // minimal rows (no px_term), >= 7 rows shrank the trailing budget
+        // below `count * 50` and valid dumps were rejected as Truncated.
+        let mut tables = SideTables::default();
+        for i in 0..10u32 {
+            tables.table_styles.push(TableStylesRow {
+                table_layout: i % 3,
+                border_collapse: (i + 1) % 2,
+                border_spacing_x: SideLength::new(i as f64, 1),
+                border_spacing_y: SideLength::new((i as f64) * 0.5, 2),
+                border_spacing_count: i % 5,
+                caption_side: i % 2,
+                empty_cells: i % 3,
+            });
+        }
+        let bytes = serialize_side_tables(&tables);
+        assert_eq!(decode_side_tables(&bytes), Ok(tables));
     }
 
     #[test]

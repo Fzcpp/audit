@@ -341,11 +341,13 @@ node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm -
 
 ## 9. Provenance and limitations
 
-- Committed `dist/audit_core.wasm`: **1497332 B**, sha256
-  `0021245240b9c178382ae252fbaa2accf271cb096cea37e61c6301662629cdd1`,
+- Committed `dist/audit_core.wasm`: **1498628 B**, sha256
+  `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
   `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
-  `air_core_capabilities() == 0x7e`.
+  `air_core_capabilities() == 0x7e`. The linked style namespace emits SST1
+  version 2 (12 side tables + the four string intern pools); the core was
+  rebuilt for M116 without changing any export name or count.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
 - Byte determinism is verified for two fresh `CARGO_TARGET_DIR` offline

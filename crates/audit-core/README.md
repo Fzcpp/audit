@@ -67,11 +67,14 @@ building.
 
 ## Provenance
 
-- `dist/audit_core.wasm`: 1497332 B, sha256
-  `0021245240b9c178382ae252fbaa2accf271cb096cea37e61c6301662629cdd1`,
+- `dist/audit_core.wasm`: 1498628 B, sha256
+  `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`,
   0 imports, 1 memory, 112 exports (`memory`, `__data_end`, `__heap_base` +
   109 function exports), `air_core_abi_version` (-> 1),
-  `air_core_capabilities` (-> 0x7e).
+  `air_core_capabilities` (-> 0x7e). Rebuilt by M116 after the linked
+  `audit-style-kernel` switched to SST1 v2 with the four string intern pools;
+  `createStyleKernelBridge` resolves SST1 v2 through the unified core
+  (`test/air-kernel-core/style-unified-core-sst1.test.mjs`).
 - Size/sha256 are provenance only (no asserted size budget).
 - Byte-identical rebuild holds for two fresh `CARGO_TARGET_DIR` offline
   `--locked` builds of the same source path; cross-path builds embed source
