@@ -11,6 +11,18 @@ export const CORE_FUNCTION_EXPORTS = Object.freeze([
 export const REQUIRED_LINKER_EXPORTS = Object.freeze(['memory', '__data_end', '__heap_base']);
 export const EXPECTED_ABI_VERSION = 1;
 export const EXPECTED_BOOTSTRAP_CAPABILITIES = 0;
+// Canonical capability mapping (M102/M110/M113/M114/M99 majority):
+// bit0 RESERVED (must be 0), bit1 LAYOUT=0x02, bit2 STYLE=0x04,
+// bit3 RENDER_PLAN=0x08, bit4 FONT=0x10, bit5 SHARED_MEMORY=0x20,
+// bit6 ZERO_COPY_ARENA=0x40; KNOWN_MASK = 0x7e (bits 1..6).
+export const CAP_RESERVED_BIT0 = 0x01;
+export const CAP_LAYOUT = 0x02;
+export const CAP_STYLE = 0x04;
+export const CAP_RENDER_PLAN = 0x08;
+export const CAP_FONT = 0x10;
+export const CAP_SHARED_MEMORY = 0x20;
+export const CAP_ZERO_COPY_ARENA = 0x40;
+export const KNOWN_CAPABILITIES = 0x7e;
 
 const EXPORT_KINDS = ['function', 'table', 'memory', 'global', 'tag'];
 
@@ -170,8 +182,13 @@ export function verifyCoreWasm(input, options = {}) {
       `air_core_capabilities()=${capabilities}, expected ${expectedCapabilities}`,
     );
   }
-  if ((capabilities & ~0x0f) !== 0) {
-    fail(`air_core_capabilities()=${capabilities} sets reserved bits`);
+  if ((capabilities & CAP_RESERVED_BIT0) !== 0) {
+    fail(`air_core_capabilities()=${capabilities} sets reserved bit 0`);
+  }
+  if ((capabilities & ~KNOWN_CAPABILITIES) !== 0) {
+    fail(
+      `air_core_capabilities()=${capabilities} sets bits outside KNOWN_CAPABILITIES (0x${KNOWN_CAPABILITIES.toString(16)})`,
+    );
   }
   return {
     size: bytes.length,

@@ -41,14 +41,19 @@ linked into this crate.
 
 | Bit | Mask | Constant | Meaning |
 | --- | --- | --- | --- |
-| 0 | `0x01` | `CAP_LAYOUT` | All 34 `air_layout_*` exports are linked and functional |
-| 1 | `0x02` | `CAP_STYLE` | All 15 `air_style_*` exports are linked and functional |
-| 2 | `0x04` | `CAP_RENDER_PLAN` | All 43 `air_render_*` exports are linked and functional |
-| 3 | `0x08` | `CAP_FONT` | All 15 `fs_*` exports are linked and functional |
-| 4..31 | — | reserved | Must be `0` under core ABI version 1; consumers must ignore unknown bits |
+| 0 | `0x01` | reserved | RESERVED under core ABI version 1; must always be `0` |
+| 1 | `0x02` | `CAP_LAYOUT` | All 34 `air_layout_*` exports are linked and functional |
+| 2 | `0x04` | `CAP_STYLE` | All 15 `air_style_*` exports are linked and functional |
+| 3 | `0x08` | `CAP_RENDER_PLAN` | All 43 `air_render_*` exports are linked and functional |
+| 4 | `0x10` | `CAP_FONT` | All 15 `fs_*` exports are linked and functional |
+| 5 | `0x20` | `CAP_SHARED_MEMORY` | One shared linear memory (`memory`) is exported |
+| 6 | `0x40` | `CAP_ZERO_COPY_ARENA` | The zero-copy arena layout is in use |
+| 7..31 | — | reserved | Must be `0` under core ABI version 1; consumers must ignore unknown bits |
 
-- Bootstrap build: `0` (no namespace linked). Integrated target: `0x0f` (all
-  four namespaces linked).
+- Known mask (`KNOWN_CAPABILITIES`): `0x7e` (bits 1..6). Bit 0 is reserved
+  and must be `0`; bits 7..31 are reserved and must be `0`.
+- Bootstrap build: `0` (no namespace linked). Integrated target: `0x7e`
+  (all four namespaces linked, shared memory, and zero-copy arena).
 - A namespace bit may only be set when **all** exports of that namespace are
   present in the module. A build must never advertise a namespace whose
   exports are absent; consumers fail closed when a required bit is missing or
@@ -123,11 +128,14 @@ The namespace ABI versions are independent of the core ABI version:
 | Namespace | Prefix | Exports | Capability bit | Source contract |
 | --- | --- | --- | --- | --- |
 | Core | `air_core_` | 2 | — | `crates/audit-core` (this document) |
-| Layout | `air_layout_` | 34 | `0x01` | `crates/audit-layout-kernel/src/v2_abi.rs` (ABI v2) |
-| Style | `air_style_` | 15 | `0x02` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
-| Render-plan | `air_render_` | 43 | `0x04` | `crates/audit-render-plan-kernel/src/wasm_abi.rs`, `crates/audit-render-plan-kernel/ABI.md` (ABI v3) |
-| Font-shaper | `fs_` | 15 | `0x08` | `crates/audit-font-shaper/src/lib.rs` |
+| Layout | `air_layout_` | 34 | `0x02` | `crates/audit-layout-kernel/src/v2_abi.rs` (ABI v2) |
+| Style | `air_style_` | 15 | `0x04` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
+| Render-plan | `air_render_` | 43 | `0x08` | `crates/audit-render-plan-kernel/src/wasm_abi.rs`, `crates/audit-render-plan-kernel/ABI.md` (ABI v3) |
+| Font-shaper | `fs_` | 15 | `0x10` | `crates/audit-font-shaper/src/lib.rs` |
 | **Total** | | **109** | | 2 + 34 + 15 + 43 + 15 |
+
+112 combined exports in the integrated module = 109 functions + `memory` +
+`__data_end` + `__heap_base` (the three linker exports of §1.1).
 
 `crates/audit-core/tests/abi_contract.rs` pins these counts, the unique-name
 union, the prefixes and the capability bits, and checks that this document
@@ -192,9 +200,10 @@ reads). Output pointer rules are in §1.5.
 Source: `crates/audit-style-kernel/src/abi.rs` and
 `crates/audit-style-kernel/README.md`. Status codes: `0` OK, `1..9` APR1
 decode errors, `10` bad handle, `11` out-of-bounds, `20` rules not set,
-`21` tree not set, `100..106` AST1 tree errors; per-node errors written by
-`air_style_resolve` are `0` OK, `1` non-representable, `2` unsupported
-feature. Pointers are `u32` linear-memory addresses.
+`21` tree not set, `101..107` AST1 tree errors (`100 + tree_err` with
+`tree_err` in `1..7`; `100` itself is never returned); per-node errors
+written by `air_style_resolve` are `0` OK, `1` non-representable, `2`
+unsupported feature. Pointers are `u32` linear-memory addresses.
 
 - `air_style_abi_version() -> u32` — namespace ABI version, always `1`.
 - `air_style_session_new() -> u32` — create a session; returns a 1-based handle.
@@ -329,6 +338,7 @@ fresh target directories and requires byte-identical output.
   `.github/workflows/pr-gate.yml` M1406 note), so cross-path consumers verify
   the export surface and ABI behavior instead of a byte hash.
 - Not yet implemented in this bootstrap: namespace linkage (exports 3–109),
-  capability bits `0x01..0x08`, the JS loader (separate scope), and any
-  runtime wiring. The namespace modules currently pin export-name lists and
-  capability bits only.
+  capability bits `0x02..0x10` (namespace) and `0x20`/`0x40` (shared memory /
+  zero-copy arena), the JS loader (separate scope), and any runtime wiring.
+  The namespace modules currently pin export-name lists and capability bits
+  only.

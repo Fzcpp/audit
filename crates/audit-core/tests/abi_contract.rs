@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use audit_core::{
     air_core_abi_version, air_core_capabilities, font, layout, render_plan, style, ABI_VERSION,
-    CAP_FONT, CAP_LAYOUT, CAP_RENDER_PLAN, CAP_STYLE, CORE_EXPORT_NAMES, KNOWN_CAPABILITIES,
-    LINKED_CAPABILITIES,
+    CAP_FONT, CAP_LAYOUT, CAP_RENDER_PLAN, CAP_RESERVED_BIT0, CAP_SHARED_MEMORY, CAP_STYLE,
+    CAP_ZERO_COPY_ARENA, CORE_EXPORT_NAMES, KNOWN_CAPABILITIES, LINKED_CAPABILITIES,
+    NAMESPACE_CAPABILITIES,
 };
 
 const ABI_MD: &str = include_str!("../ABI.md");
@@ -33,22 +34,45 @@ fn bootstrap_capabilities_are_zero_and_within_known_mask() {
     assert_eq!(LINKED_CAPABILITIES, 0, "bootstrap links no namespace yet");
     assert_eq!(capabilities, 0);
     assert_eq!(capabilities & !KNOWN_CAPABILITIES, 0);
-    assert_eq!(KNOWN_CAPABILITIES, 0x0f);
-    assert_eq!(KNOWN_CAPABILITIES.count_ones(), 4);
+    assert_eq!(capabilities & CAP_RESERVED_BIT0, 0, "bit 0 is reserved");
+    assert_eq!(KNOWN_CAPABILITIES, 0x7e);
+    assert_eq!(KNOWN_CAPABILITIES.count_ones(), 6);
+    assert_eq!(NAMESPACE_CAPABILITIES, 0x1e);
+    assert_eq!(NAMESPACE_CAPABILITIES.count_ones(), 4);
 }
 
 #[test]
 fn capability_bits_are_single_distinct_bits_matching_namespace_modules() {
+    // Canonical mapping (M102/M110/M113/M114/M99 majority):
+    // bit0 RESERVED, bit1 LAYOUT, bit2 STYLE, bit3 RENDER_PLAN, bit4 FONT,
+    // bit5 SHARED_MEMORY, bit6 ZERO_COPY_ARENA; KNOWN_MASK = 0x7e.
+    assert_eq!(CAP_RESERVED_BIT0, 0x01);
+    assert_eq!(CAP_LAYOUT, 0x02);
+    assert_eq!(CAP_STYLE, 0x04);
+    assert_eq!(CAP_RENDER_PLAN, 0x08);
+    assert_eq!(CAP_FONT, 0x10);
+    assert_eq!(CAP_SHARED_MEMORY, 0x20);
+    assert_eq!(CAP_ZERO_COPY_ARENA, 0x40);
     let bits = [CAP_LAYOUT, CAP_STYLE, CAP_RENDER_PLAN, CAP_FONT];
     for (i, bit) in bits.iter().enumerate() {
-        assert_eq!(bit.count_ones(), 1, "bit {i} must be a single bit");
-        assert_eq!(*bit, 1 << i);
+        assert_eq!(bit.count_ones(), 1, "namespace bit {i} must be a single bit");
+        assert_eq!(*bit, 1 << (i + 1), "namespace bit {i} must be bit {} (bit0 reserved)", i + 1);
         for (j, other) in bits.iter().enumerate() {
             if i != j {
                 assert_eq!(bit & other, 0, "bits {i} and {j} must not overlap");
             }
         }
     }
+    assert_eq!(CAP_SHARED_MEMORY.count_ones(), 1);
+    assert_eq!(CAP_ZERO_COPY_ARENA.count_ones(), 1);
+    assert_eq!(KNOWN_CAPABILITIES & CAP_RESERVED_BIT0, 0, "bit 0 must not be in the known mask");
+    assert!(KNOWN_CAPABILITIES & CAP_SHARED_MEMORY != 0);
+    assert!(KNOWN_CAPABILITIES & CAP_ZERO_COPY_ARENA != 0);
+    assert_eq!(
+        KNOWN_CAPABILITIES,
+        CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT | CAP_SHARED_MEMORY | CAP_ZERO_COPY_ARENA
+    );
+    assert_eq!(NAMESPACE_CAPABILITIES, CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT);
     assert_eq!(layout::CAPABILITY_BIT, CAP_LAYOUT);
     assert_eq!(style::CAPABILITY_BIT, CAP_STYLE);
     assert_eq!(render_plan::CAPABILITY_BIT, CAP_RENDER_PLAN);
@@ -116,8 +140,31 @@ fn abi_md_documents_every_contract_export() {
         ABI_MD.contains("109"),
         "ABI.md must state the 109-function union count"
     );
-    for bit in ["0x01", "0x02", "0x04", "0x08"] {
+    assert!(
+        ABI_MD.contains("112 combined exports"),
+        "ABI.md must state the 112 combined-export count (109 functions + 3 linker exports)"
+    );
+    assert!(
+        ABI_MD.contains("101..107"),
+        "ABI.md must state the AST1 tree error range 101..107 (100 + tree_err 1..7)"
+    );
+    assert!(
+        !ABI_MD.contains("100..106"),
+        "ABI.md must not state the stale AST1 tree error range 100..106"
+    );
+    for bit in ["0x01", "0x02", "0x04", "0x08", "0x10", "0x20", "0x40", "0x7e"] {
         assert!(ABI_MD.contains(bit), "ABI.md must document capability bit {bit}");
+    }
+    for name in [
+        "CAP_LAYOUT",
+        "CAP_STYLE",
+        "CAP_RENDER_PLAN",
+        "CAP_FONT",
+        "CAP_SHARED_MEMORY",
+        "CAP_ZERO_COPY_ARENA",
+        "KNOWN_CAPABILITIES",
+    ] {
+        assert!(ABI_MD.contains(name), "ABI.md must document capability constant {name}");
     }
     for symbol in ["`memory`", "`__data_end`", "`__heap_base`"] {
         assert!(

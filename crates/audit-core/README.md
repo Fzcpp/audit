@@ -11,11 +11,14 @@ contract, and exports the core ABI; no namespace is linked yet.
 - `air_core_abi_version() -> u32` — returns `1`.
 - `air_core_capabilities() -> u32` — linked-namespace bitmask; returns `0`
   in the bootstrap build (no namespace linked yet):
-  - bit 0 `0x01`: layout namespace (34 `air_layout_*` exports)
-  - bit 1 `0x02`: style namespace (15 `air_style_*` exports)
-  - bit 2 `0x04`: render-plan namespace (43 `air_render_*` exports)
-  - bit 3 `0x08`: font-shaper namespace (15 `fs_*` exports)
-  - bits 4..31: reserved, must be 0 under core ABI v1
+  - bit 0 `0x01`: reserved, must be 0 under core ABI v1
+  - bit 1 `0x02`: layout namespace (34 `air_layout_*` exports)
+  - bit 2 `0x04`: style namespace (15 `air_style_*` exports)
+  - bit 3 `0x08`: render-plan namespace (43 `air_render_*` exports)
+  - bit 4 `0x10`: font-shaper namespace (15 `fs_*` exports)
+  - bit 5 `0x20`: shared memory
+  - bit 6 `0x40`: zero-copy arena
+  - bits 7..31: reserved, must be 0 under core ABI v1 (known mask `0x7e`)
 - linker exports: `memory` (one shared memory), `__data_end`, `__heap_base`.
 - 0 imports; module instantiates with `{}`.
 
