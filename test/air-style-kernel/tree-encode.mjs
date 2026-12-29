@@ -5,6 +5,7 @@
 
 export const TREE_MAGIC = 'AST1';
 export const TREE_VERSION = 1;
+export const KIND_PSEUDO = 4;
 
 const PSEUDO_BITS = Object.freeze({
   hover: 1 << 0,
@@ -81,9 +82,47 @@ function isElement(node) {
 export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
 export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
 
+function collectPseudoNodes(entries) {
+  const out = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const { node } = entries[i];
+    if (!isElement(node)) continue;
+    const pseudos = node.__pseudoElements;
+    if (!Array.isArray(pseudos)) continue;
+    for (const pseudo of pseudos) {
+      if (typeof pseudo !== 'string' || pseudo.trim() === '') {
+        throw new RangeError('encodeTree: __pseudoElements entries must be non-empty strings');
+      }
+      out.push({ node, originIndex: i, pseudo });
+    }
+  }
+  return out;
+}
+
+/** Pseudo nodes appended by `encodeTree`, in encoded order (after all normal nodes). */
+export function pseudoNodeIndices(root) {
+  const entries = collectNodes(root);
+  const pseudos = collectPseudoNodes(entries);
+  return pseudos.map((p, i) => ({
+    node: p.node,
+    originIndex: p.originIndex,
+    pseudo: p.pseudo,
+    index: entries.length + i,
+  }));
+}
+
+/** Number of AST1 nodes (normal + pseudo) encoded for `root`. */
+export function treeNodeCount(root) {
+  const entries = collectNodes(root);
+  return entries.length + collectPseudoNodes(entries).length;
+}
+
 /**
  * Encode a resolver virtual tree (`doc()` / `el()` / `textNode()` from
- * test/air-style/helpers.mjs) into AST1 bytes.
+ * test/air-style/helpers.mjs) into AST1 bytes. Element nodes carrying a
+ * `__pseudoElements` string array get trailing `KIND_PSEUDO` nodes (parent =
+ * origin element index, normalized pseudo name string) appended after all
+ * normal nodes.
  * @param {object} root
  * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1}} options
  *   `schemaRev: 1` sets `TREE_FLAG_SCHEMA_REV1` so the style kernel emits
@@ -100,10 +139,11 @@ export function encodeTree(root, options) {
   const flags = (options.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
     | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0);
   const entries = collectNodes(root);
+  const pseudos = collectPseudoNodes(entries);
   const w = new Writer();
   w.ascii(TREE_MAGIC);
   w.u32(TREE_VERSION);
-  w.u32(entries.length);
+  w.u32(entries.length + pseudos.length);
   w.f64(vp.width || 0);
   w.f64(vp.height || 0);
   w.f64(defaultFontSize);
@@ -164,6 +204,18 @@ export function encodeTree(root, options) {
       w.string(value);
       w.u8(important ? 1 : 0);
     }
+  }
+  for (const { originIndex, pseudo } of pseudos) {
+    w.i32(originIndex);
+    w.u8(KIND_PSEUDO);
+    w.u32(0); // flags
+    w.u32(0); // pseudo_state_bits
+    w.string('');
+    w.string('');
+    w.string('');
+    w.u32(0); // attributes
+    w.u32(0); // inline declarations
+    w.string(pseudo);
   }
   return w.toUint8Array();
 }

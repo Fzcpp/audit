@@ -3,9 +3,13 @@
 //! `src/air-style/resolver.mjs` `computeElementEntry` + helper functions.
 //!
 //! Out of the PoC slice (typed `NODE_ERR_UNSUPPORTED` row error when a node
-//! needs them): grid track templates/lines, pseudo-elements, and env() in any
-//! non-custom declaration value (including calc(), unknown-name fallbacks,
-//! shorthands, side-table properties and var()-resolved custom properties).
+//! needs them): grid track templates/lines and env() in any non-custom
+//! declaration value (including calc(), unknown-name fallbacks, shorthands,
+//! side-table properties and var()-resolved custom properties). Pseudo-element
+//! rules are supported through `KIND_PSEUDO` tree nodes: their declarations
+//! come only from pseudo-element selectors matched against the originating
+//! element (no UA defaults, no inline declarations) and they inherit from that
+//! element's computed entry, mirroring JS `resolvePseudo`.
 //! Other invalid values (unknown units, caption-side keywords outside
 //! top/bottom/left/right, invalid 3/4-value object-position) follow JS
 //! drop/default handling and stay error 0.
@@ -1422,13 +1426,35 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
     let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count];
     for node_index in 0..node_count {
         let node = &tree.nodes[node_index as usize];
-        if !node.is_element() {
+        let source = if node.is_pseudo() {
+            match (node.parent, node.pseudo.as_deref()) {
+                (Some(origin), Some(name)) => PseudoSource::Pseudo { origin, name },
+                // decode_tree guarantees an element parent and a normalized
+                // pseudo name; skip defensively without emitting a row.
+                _ => continue,
+            }
+        } else if node.is_element() {
+            PseudoSource::Element
+        } else {
             continue;
-        }
+        };
         let parent_entry = node
             .parent
             .and_then(|p| entries[p as usize].as_ref());
-        let entry = resolve_node(table, tree, &index, &env, node_index as u32, parent_entry);
+        let entry = match resolve_node(ResolveNodeInput {
+            table,
+            tree,
+            index: &index,
+            env: &env,
+            node_index: node_index as u32,
+            parent: parent_entry,
+            source,
+        }) {
+            Some(entry) => entry,
+            // Pseudo node whose pseudo-element rules never matched: unresolved
+            // (mirrors JS `resolvePseudo` returning null) — zero row, error 0.
+            None => continue,
+        };
         let side_snapshot = out.side_tables.snapshot();
         match emit_node(&entry, &mut out.side_tables, tree.viewport_w, tree.viewport_h, tree.schema_rev) {
             Ok(words) => {
@@ -1451,49 +1477,86 @@ pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
     out
 }
 
-fn resolve_node(
-    table: &RuleTable,
-    tree: &Tree,
-    index: &SelectorIndex,
-    env: &MediaEnv,
+/// Declaration source for one resolved row: an element (matched element rules
+/// + UA defaults + inline declarations) or a pseudo element (pseudo-element
+/// rules matched against the originating element only).
+#[derive(Debug, Clone, Copy)]
+enum PseudoSource<'a> {
+    Element,
+    Pseudo { origin: u32, name: &'a str },
+}
+
+struct ResolveNodeInput<'a, 'b> {
+    table: &'a RuleTable,
+    tree: &'a Tree,
+    index: &'a SelectorIndex,
+    env: &'a MediaEnv,
     node_index: u32,
-    parent: Option<&ComputedEntry>,
-) -> ComputedEntry {
+    parent: Option<&'a ComputedEntry>,
+    source: PseudoSource<'b>,
+}
+
+fn collect_rule_declarations(
+    table: &RuleTable,
+    rule_index: u32,
+    spec: crate::apr1::Spec,
+    decls: &mut Vec<Decl>,
+) {
+    let rule = &table.rules[rule_index as usize];
+    let mut normalized_index = 0u32;
+    for d in &rule.decls {
+        let prop = normalize_property_name(&table.string_lossy(d.prop));
+        if prop.is_empty() {
+            continue;
+        }
+        let raw_value = table.string_lossy(d.value);
+        let (value, important) = split_important(&raw_value, d.important);
+        if value.is_empty() {
+            continue;
+        }
+        decls.push(Decl {
+            prop,
+            value,
+            important,
+            inline: false,
+            ua: false,
+            specificity: spec.0,
+            order: rule.order,
+            index: normalized_index,
+        });
+        normalized_index += 1;
+    }
+}
+
+fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
+    let ResolveNodeInput { table, tree, index, env, node_index, parent, source } = input;
     let viewport_w = tree.viewport_w;
     let viewport_h = tree.viewport_h;
     let default_font_size = tree.default_font_size;
 
     let mut decls: Vec<Decl> = Vec::new();
-    for (rule_index, spec) in index.matching_rules(table, tree, node_index, env) {
-        let rule = &table.rules[rule_index as usize];
-        let mut normalized_index = 0u32;
-        for d in &rule.decls {
-            let prop = normalize_property_name(&table.string_lossy(d.prop));
-            if prop.is_empty() {
-                continue;
+    match source {
+        PseudoSource::Element => {
+            for (rule_index, spec) in index.matching_rules(table, tree, node_index, env) {
+                collect_rule_declarations(table, rule_index, spec, &mut decls);
             }
-            let raw_value = table.string_lossy(d.value);
-            let (value, important) = split_important(&raw_value, d.important);
-            if value.is_empty() {
-                continue;
+            if tree.ua_defaults {
+                collect_ua_declarations(tree, node_index, &mut decls);
             }
-            decls.push(Decl {
-                prop,
-                value,
-                important,
-                inline: false,
-                ua: false,
-                specificity: spec.0,
-                order: rule.order,
-                index: normalized_index,
-            });
-            normalized_index += 1;
+            collect_inline_declarations(tree, node_index, &mut decls);
+        }
+        PseudoSource::Pseudo { origin, name } => {
+            let matched = index.matching_pseudo_rules(table, tree, origin, name, env);
+            if matched.is_empty() {
+                // No pseudo-element rule matches: JS `resolvePseudo` returns
+                // null, so the kernel leaves the row unresolved.
+                return None;
+            }
+            for (rule_index, spec) in matched {
+                collect_rule_declarations(table, rule_index, spec, &mut decls);
+            }
         }
     }
-    if tree.ua_defaults {
-        collect_ua_declarations(tree, node_index, &mut decls);
-    }
-    collect_inline_declarations(tree, node_index, &mut decls);
 
     // cascadeRaw: priority sort, last (highest priority) declaration wins.
     let mut sorted_all = decls.clone();
@@ -2506,13 +2569,25 @@ fn resolve_node(
     if unsupported_value {
         entry.error = Some(NodeError::unsupported());
     }
+    if matches!(source, PseudoSource::Pseudo { .. }) {
+        // A pseudo element inherits its computed values from the origin
+        // element. When the origin row failed closed (env()/unsupported/
+        // non-representable), the inherited inputs are untrustworthy, so the
+        // pseudo row fails closed with the same error instead of silently
+        // diverging from JS `resolvePseudo`.
+        if let Some(parent_err) = parent.and_then(|p| p.error) {
+            if entry.error.is_none() {
+                entry.error = Some(parent_err);
+            }
+        }
+    }
     let _ = reset_longhands;
     let _ = node_id;
     let _ = pseudo_bit_for_name;
     let _ = split_top_level;
     let _ = split_value_tokens;
     let _ = clamp01;
-    entry
+    Some(entry)
 }
 
 fn is_integer_token(s: &str) -> bool {
@@ -2540,8 +2615,9 @@ mod tests {
         expected_transform_pct_flags, validate_style_record, ValidateOptions,
     };
     use crate::tree::{
-        decode_tree, encode_tree_for_test, encode_tree_with_flags_for_test, KIND_DOCUMENT,
-        KIND_ELEMENT, TREE_FLAG_SCHEMA_REV1, TREE_FLAG_UA_DEFAULTS,
+        decode_tree, encode_tree_for_test, encode_tree_with_flags_for_test,
+        encode_tree_with_pseudos_for_test, KIND_DOCUMENT, KIND_ELEMENT, TREE_FLAG_SCHEMA_REV1,
+        TREE_FLAG_UA_DEFAULTS,
     };
 
     fn enc_str(w: &mut Vec<u8>, s: &str) {
@@ -2588,6 +2664,44 @@ mod tests {
         }
         w.push(0); // media null
         enc_spec(&mut w, [0, 1, 0]);
+        w.extend_from_slice(&order.to_le_bytes());
+        w.push(0);
+        w.push(0);
+        w.push(0);
+        w
+    }
+
+    fn pseudo_class_rule(class: &str, pseudo: &str, decls: &[(&str, &str)], order: f64) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(1); // LIST
+        enc_spec(&mut w, [0, 1, 1]);
+        enc_str(&mut w, &format!(".{class}{pseudo}"));
+        w.extend_from_slice(&1u32.to_le_bytes()); // complexes
+        // complex
+        w.push(2);
+        enc_spec(&mut w, [0, 1, 1]);
+        w.push(1);
+        enc_str(&mut w, pseudo);
+        w.extend_from_slice(&1u32.to_le_bytes()); // parts
+        // compound
+        w.push(3);
+        enc_spec(&mut w, [0, 1, 1]);
+        w.push(1);
+        enc_str(&mut w, pseudo);
+        w.extend_from_slice(&1u32.to_le_bytes()); // simples
+        // class simple
+        w.push(7);
+        enc_spec(&mut w, [0, 1, 0]);
+        enc_str(&mut w, class);
+        w.extend_from_slice(&0u32.to_le_bytes()); // combinators
+        w.extend_from_slice(&(decls.len() as u32).to_le_bytes());
+        for (prop, value) in decls {
+            enc_str(&mut w, prop);
+            enc_str(&mut w, value);
+            w.push(0);
+        }
+        w.push(0); // media null
+        enc_spec(&mut w, [0, 1, 1]);
         w.extend_from_slice(&order.to_le_bytes());
         w.push(0);
         w.push(0);
@@ -2971,5 +3085,153 @@ mod tests {
         assert_eq!(out.errors[12], NODE_ERR_NONE);
         assert_eq!(out.errors[13], NODE_ERR_NONE);
         assert_eq!(out.resolved_nodes, 2);
+    }
+
+    #[test]
+    fn pseudo_nodes_resolve_from_pseudo_rules_and_inherit_from_origin() {
+        let rules = table(&[
+            class_rule(
+                "card",
+                &[
+                    ("color", "#ff0000"),
+                    ("font-size", "20px"),
+                    ("--accent", "#00ff00"),
+                    ("padding-left", "3px"),
+                ],
+                0.0,
+            ),
+            pseudo_class_rule(
+                "card",
+                "::before",
+                &[
+                    ("display", "inline"),
+                    ("content", "\"x\""),
+                    ("color", "var(--accent)"),
+                ],
+                1.0,
+            ),
+            pseudo_class_rule(
+                "card",
+                "::after",
+                &[("background-image", "linear-gradient(red, blue)"), ("width", "2em")],
+                2.0,
+            ),
+            pseudo_class_rule(
+                "card",
+                "::marker",
+                &[("padding-left", "env(unknown-var, 12px)")],
+                3.0,
+            ),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (
+                0,
+                KIND_ELEMENT,
+                0,
+                0,
+                "DIV",
+                "",
+                "card",
+                vec![],
+                vec![("padding-left", "7px", false)],
+            ),
+        ];
+        let tree = decode_tree(&encode_tree_with_pseudos_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            &nodes,
+            &[
+                (1, "::before"),
+                (1, "::after"),
+                (1, "::first-line"),
+                (1, "::marker"),
+            ],
+        ))
+        .unwrap();
+        let out = resolve_all(&rules, &tree);
+        // 0 document, 1 card, 2 ::before, 3 ::after, 4 ::first-line
+        // (no matching rule -> unresolved), 5 ::marker (env() -> error 2).
+        assert_eq!(out.errors, vec![0, 0, 0, 0, 0, NODE_ERR_UNSUPPORTED]);
+        assert_eq!(out.resolved_nodes, 3, "card + ::before + ::after");
+        assert!(out.records[4].iter().all(|&w| w == 0), "unmatched pseudo row stays zeroed");
+        assert!(out.records[5].iter().all(|&w| w == 0), "env() pseudo row stays zeroed");
+
+        let card = out.records[1];
+        assert_eq!(card[W_PADDING_LEFT_VALUE], 0x40e00000, "inline padding 7px");
+        let before = out.records[2];
+        assert_eq!(before[W_DISPLAY], 3, "pseudo rule display: inline");
+        assert_eq!(
+            before[W_FONT_SIZE_VALUE], card[W_FONT_SIZE_VALUE],
+            "::before inherits font-size from origin"
+        );
+        assert_eq!(before[W_COLOR_R], 0, "color var(--accent) green r");
+        assert_eq!(before[W_COLOR_G], 0x3f800000, "color var(--accent) green g");
+        assert_eq!(before[W_COLOR_B], 0, "color var(--accent) green b");
+        assert_eq!(
+            before[W_PADDING_LEFT_VALUE], 0,
+            "origin inline padding is not applied to the pseudo element"
+        );
+        assert_eq!(
+            card[W_FONT_SIZE_VALUE], 0x41a00000,
+            "origin font-size 20px"
+        );
+
+        let after = out.records[3];
+        assert_eq!(after[W_WIDTH_UNIT], U2_PX, "width 2em resolves to px");
+        assert_eq!(
+            after[W_COLOR_R], 0x3f800000,
+            "::after inherits origin red color"
+        );
+        assert_eq!(
+            after[W_FONT_SIZE_VALUE], card[W_FONT_SIZE_VALUE],
+            "::after inherits font-size"
+        );
+        assert_eq!(after[W_WIDTH_VALUE], 0x42200000, "2em @ origin 20px = 40px");
+        assert!(
+            !out.side_tables.gradients.is_empty(),
+            "::after background gradient emits a side row"
+        );
+        assert!(
+            !out.side_tables.background_layers.is_empty(),
+            "::after background layers emits a side row"
+        );
+
+        // Determinism: resolving the same tree twice yields identical output.
+        let out2 = resolve_all(&rules, &tree);
+        assert_eq!(out.records, out2.records);
+        assert_eq!(out.errors, out2.errors);
+        assert_eq!(out.side_tables, out2.side_tables);
+    }
+
+    #[test]
+    fn pseudo_nodes_fail_closed_when_origin_row_failed_closed() {
+        let rules = table(&[
+            class_rule("env-parent", &[("color", "env(unknown-var, red)")], 0.0),
+            pseudo_class_rule("env-parent", "::before", &[("display", "inline")], 1.0),
+        ]);
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "env-parent", vec![], vec![]),
+        ];
+        let tree = decode_tree(&encode_tree_with_pseudos_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            &nodes,
+            &[(1, "::before")],
+        ))
+        .unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors, vec![0, NODE_ERR_UNSUPPORTED, NODE_ERR_UNSUPPORTED]);
+        assert!(out.records[1].iter().all(|&w| w == 0), "origin row zeroed");
+        assert!(
+            out.records[2].iter().all(|&w| w == 0),
+            "pseudo inheriting from a failed origin row fails closed"
+        );
+        assert_eq!(out.resolved_nodes, 0);
     }
 }

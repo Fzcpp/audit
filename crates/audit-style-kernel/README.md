@@ -17,6 +17,21 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   `grid-template-columns/rows` and
   `grid-auto-columns/rows` with non-`none` values are out of slice and report
   the typed row error `2`.
+- **pseudo-element rules (M200)**: selector lists split into element complexes
+  and pseudo-element complexes (`::before`, `::after`, legacy `:before`,
+  `::first-line`, `::first-letter`, `::marker`, `::placeholder`, `::selection`,
+  `::part(foo)`, ...), normalized with the JS `normalizePseudoElement` rules.
+  Pseudo-element complexes are bucket-indexed per normalized pseudo name and
+  never match as element selectors; `KIND_PSEUDO` AST1 nodes attached to an
+  originating element match those rules against the origin (JS
+  `matchPseudoElementSelector` semantics: normalized name equality, best
+  specificity per rule, media filtered), cascade only the pseudo declarations
+  (no UA defaults, no inline declarations) and inherit from the origin
+  element's computed entry, then emit a normal 128-word StyleRecord v2 row +
+  side rows. A pseudo node whose pseudo-element rules never match stays
+  unresolved (zeroed row, error `0`, matching JS `resolvePseudo` returning
+  null); a pseudo node whose origin element row failed closed fails closed
+  with the same row error.
 - **StyleRecord v2 128-word emission** (identical word layout to
   `src/air-contracts/style-record-v2.mjs` + the paint/font words 86..107 and
   side refs 108..119 from `src/air-style/style-record-v2-emit.mjs`) and
@@ -138,8 +153,7 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
     (`grid-template-columns`, `grid-template-rows`, `grid-auto-rows`,
     `grid-auto-columns`); other `grid-*` longhands (`grid-column`, `grid-row`,
     `grid-area`, `grid-template-areas`, `grid-auto-flow`) follow the JS
-    resolver with error `0`;
-  - pseudo-element selectors (never matched as element selectors).
+    resolver with error `0`.
 
 Rows with an error keep the previous zeroed record (no partial/silent data).
 If an emit-time error happens after a node already interned side-table rows
@@ -180,7 +194,7 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~541 KB)
+## ABI (wasm32-unknown-unknown, 0 imports, ~621 KB)
 
 Exports (`air_style_*` namespace):
 
@@ -203,14 +217,19 @@ Exports (`air_style_*` namespace):
   a bad handle is reported before the bounds check; a zero-length input is
   accepted at any pointer, never dereferenced, and decoded as an empty
   (truncated) APR1 blob; atomic: on error previous rules stay)
-- `air_style_set_tree(handle, ptr, len) -> status` (0 OK, `100 + tree_err`,
-  10 bad handle, 11 out-of-bounds as above)
+- `air_style_set_tree(handle, ptr, len) -> status` (0 OK, `100 + tree_err`
+  with tree errors 1..8 (`101` magic, `102` version, `103` truncated, `104`
+  limit, `105` bad parent/leaf violation, `106` bad kind, `107` bad flag,
+  `108` bad pseudo name), 10 bad handle, 11 out-of-bounds as above)
 - `air_style_resolve(handle) -> status` (0 OK; 20 rules missing, 21 tree
   missing)
 - `air_style_node_count(handle)`, `air_style_styles_ptr(handle)` (node_count *
-  128 u32 words, one row per AST1 node; non-element nodes are zero rows),
-  `air_style_errors_ptr(handle)` (node_count u32 row errors),
-  `air_style_recomputed_count(handle)`
+  128 u32 words, one row per AST1 node; text/document/comment nodes are zero
+  rows, pseudo rows are emitted for `KIND_PSEUDO` nodes and stay zeroed when
+  no pseudo-element rule matches), `air_style_errors_ptr(handle)` (node_count
+  u32 row errors), `air_style_recomputed_count(handle)` (rows successfully
+  emitted: element rows + resolved pseudo rows; unresolved/errored rows are
+  excluded)
 - `air_style_side_bytes_ptr/len(handle)` (non-canonical UST1 v1 side-table
   stream incl. the merged string pool; legacy SST1 v2 dumps stay decodable
   through `decode_side_tables` and the JS bridge for migration),
@@ -264,11 +283,23 @@ Header `AST1`, version 1, node_count, viewport w/h f64, defaultFontSize f64,
 flags (bit0 UA defaults, bit1 `TREE_FLAG_SCHEMA_REV1` opts into StyleRecord
 v2 schema rev 1 emission; bit1 clear keeps rev0), then per node: parent i32
 (-1 root), kind u8
-(0 element / 1 text / 2 document / 3 comment), flags u32 (bit0 disabled,
+(0 element / 1 text / 2 document / 3 comment / 4 pseudo element), flags u32 (bit0 disabled,
 bit1 checked, bit2 non-empty text), pseudo_state_bits u32 (hover=1, active=2,
 focus=4, focus-visible=8, focus-within=16, disabled=32, checked=64, enabled=128),
 tag/id/class strings, attributes, inline declarations. Strings are u32 UTF-16
 code-unit length + LE u16 units. Nodes are parent-before-child, node 0 root.
+
+`KIND_PSEUDO` (4, M200) nodes carry one trailing pseudo-name string after the
+standard node payload (e.g. `::before`, `::after`, `:BEFORE`, `::part(foo)`),
+normalized on decode with the JS `normalizePseudoElement` rules. Their parent
+must be an element (the originating element) and pseudo nodes are leaves: a
+pseudo node without an element parent or any node parented to a pseudo node is
+rejected with `TREE_ERR_BAD_PARENT` (5), a malformed pseudo name with
+`TREE_ERR_BAD_PSEUDO` (8). Pseudo nodes never enter the element child lists
+(`children` / `child_elements`) so structural selectors, `:empty` and `:has`
+are unaffected. Trees without kind-4 nodes keep the exact pre-existing byte
+layout, and the test encoder (`test/air-style-kernel/tree-encode.mjs`) appends
+pseudo nodes for element nodes carrying a `__pseudoElements` string array.
 
 ### UST1 side-table payload (`src/ust1.rs`, live) and legacy SST1 (`src/side_tables.rs`)
 
@@ -341,12 +372,13 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 48 unit + 9 `core_embed` integration = 57
+- `cargo test --offline --locked`: 54 unit + 9 `core_embed` integration = 63
   passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
-  `:has`/complex state pseudos, cascade incl. fail-closed unsupported value
-  families and `env()` in non-custom declarations, emit, side-table
+  `:has`/complex state pseudos and pseudo-element buckets/cascade (M200),
+  cascade incl. fail-closed unsupported value families, `env()` in non-custom
+  declarations and `KIND_PSEUDO` rows, emit, side-table
   interning/serialization/snapshot rollback; SST1 v2 roundtrip across all 12
   tables + four string pools incl. non-BMP UTF-16 strings, deterministic bytes,
   a 10-row `tableStyles` roundtrip regression pinning the 46-byte per-row
@@ -359,7 +391,7 @@ node --test test/air-style-kernel/*.test.mjs
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `node --test test/air-style-kernel/*.test.mjs`: 35 passed / 0 failed:
+- `node --test test/air-style-kernel/*.test.mjs`: 41 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
@@ -466,12 +498,32 @@ node --test test/air-style-kernel/*.test.mjs
     record validates; `tree::tests::
     schema_rev_header_flag_defaults_to_rev0_and_opts_into_rev1` covers the
     header flag.
-- wasm artifact: `dist/audit_style_kernel.wasm` (M182: 615,803 B, sha256
+  - M200 pseudo-element parity (`pseudo.test.mjs` + Rust `selector`/`cascade`/
+    `tree` tests): AST1 `KIND_PSEUDO` nodes (parent element + normalized
+    pseudo name; legacy `:before`, uppercase `::BEFORE`, `::part(foo)`) resolve
+    pseudo-element rules for `::before`/`::after`/`::first-line`/`::first-letter`/
+    `::marker`/`::placeholder`/`::selection`/`::part(foo)` with JS
+    `resolvePseudo` parity for 128-word records (rev0 projection and opt-in
+    rev1 words 120..125) and typed side tables (gradient, box-shadow,
+    background layers, font-family pool rows), covering mixed element+pseudo
+    selector lists, higher-specificity overrides, `!important`, user-action
+    pseudo-classes after the pseudo-element (`::before:hover`), media-bounded
+    pseudo rules, descendant-combinator origins, inherited text/font
+    properties, custom properties + `var()`, origin inline declarations not
+    applied to pseudo rows, `:empty` unaffected by pseudo nodes, unresolved
+    pseudo rows (no matching rule: zeroed row, error 0), `env()` in pseudo
+    rules and failed-origin inheritance (error 2 + zeroed rows), malformed
+    pseudo names rejected at tree decode (`treeStatus` 108 =
+    `100 + TREE_ERR_BAD_PSEUDO`), and pseudo-free trees keeping the
+    pre-existing AST1 byte layout.
+- wasm artifact: `dist/audit_style_kernel.wasm` (M200: 621,429 B, sha256
+  `97cb3e47036dec0b7f7d23223a0209bb2e3b97cdb9a5f4a11fe80a272ed519df`;
+  M182 provenance: 615,803 B, sha256
   `bcdc24bacbdecda756e1a162d76074116522672a15ac9ebed69ef8d28a90fd6e`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`, no `ust1_*` exports because `audit-ust1` is linked with
   `default-features = false`); an offline rebuild in two clean temp
-  `CARGO_TARGET_DIR`s is byte-identical. M141 added the rev1 words/validator
+  `CARGO_TARGET_DIR`s is byte-identical (re-verified for M200). M141 added the rev1 words/validator
   logic and the opt-in tree flag; M182 switches the side-table payload to
   UST1 v1 while keeping the 15-function ABI and 18-export surface unchanged
   (ABI version stays 1). `audit-ust1`'s standalone default-feature wasm

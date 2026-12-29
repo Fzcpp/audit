@@ -5,14 +5,21 @@
 //! `:nth-*` `of` filters, attribute operators, structural/state pseudos) on
 //! the decoded APR1 AST. `SelectorIndex` builds a rightmost-compound bucket
 //! index at rule-set time so matching is O(candidate rules) instead of
-//! O(rules x nodes). Media evaluation mirrors the supported subset of
-//! `resolver.mjs` `matchesMediaResolved` (bounds objects + dimension/pointer/
-//! hover/reduced-motion media strings).
+//! O(rules x nodes). Pseudo-element complexes (normalized `::name` on the
+//! complex) go into a separate bucket keyed by pseudo name and are matched
+//! against the originating element for `KIND_PSEUDO` tree nodes, mirroring
+//! `matchPseudoElementSelector`; they never match as element selectors. Media
+//! evaluation mirrors the supported subset of `resolver.mjs`
+//! `matchesMediaResolved` (bounds objects + dimension/pointer/hover/
+//! reduced-motion media strings).
 
 use std::collections::HashMap;
 
 use crate::apr1::{ComplexId, Media, PseudoKind, RuleTable, Simple, Spec, StrId};
-use crate::tree::{Tree, KIND_TEXT, NODE_FLAG_CHECKED, NODE_FLAG_DISABLED, NODE_FLAG_HAS_TEXT};
+use crate::tree::{
+    normalize_pseudo_element, Tree, KIND_TEXT, NODE_FLAG_CHECKED, NODE_FLAG_DISABLED,
+    NODE_FLAG_HAS_TEXT,
+};
 
 pub const PSEUDO_BIT_HOVER: u32 = 1 << 0;
 pub const PSEUDO_BIT_ACTIVE: u32 = 1 << 1;
@@ -240,7 +247,7 @@ struct IndexEntry {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct SelectorIndex {
+struct BucketIndex {
     entries: Vec<IndexEntry>,
     id_buckets: HashMap<String, Vec<u32>>,
     class_buckets: HashMap<String, Vec<u32>>,
@@ -248,73 +255,57 @@ pub struct SelectorIndex {
     universal: Vec<u32>,
 }
 
-fn compare_spec(a: Spec, b: Spec) -> std::cmp::Ordering {
-    for i in 0..3 {
-        if a.0[i] != b.0[i] {
-            return a.0[i].cmp(&b.0[i]);
-        }
-    }
-    std::cmp::Ordering::Equal
-}
-
-impl SelectorIndex {
-    pub fn build(table: &RuleTable) -> Self {
-        let mut index = SelectorIndex::default();
-        for (rule_index, rule) in table.rules.iter().enumerate() {
-            for &complex_id in &rule.selector.selectors {
-                let complex = table.complex(complex_id);
-                if complex.pseudo_element.is_some() {
-                    // Pseudo-element selectors target ::before/::after, never
-                    // the element itself (out of the PoC element-style slice).
-                    continue;
+impl BucketIndex {
+    fn push_complex(
+        &mut self,
+        table: &RuleTable,
+        rule_index: u32,
+        complex_id: ComplexId,
+        complex: &crate::apr1::Complex,
+    ) {
+        let entry_id = self.entries.len() as u32;
+        self.entries.push(IndexEntry {
+            rule_index,
+            complex: complex_id,
+            spec: complex.spec,
+        });
+        let rightmost = match complex.parts.last() {
+            Some(&cid) => table.compound(cid),
+            None => return,
+        };
+        let mut indexed_by_id = false;
+        let mut classes: Vec<String> = Vec::new();
+        let mut types: Vec<String> = Vec::new();
+        for &sid in &rightmost.simples {
+            match table.simple(sid) {
+                Simple::Id { name, .. } => {
+                    self.id_buckets
+                        .entry(table.string_lossy(*name))
+                        .or_default()
+                        .push(entry_id);
+                    indexed_by_id = true;
                 }
-                let entry_id = index.entries.len() as u32;
-                index.entries.push(IndexEntry {
-                    rule_index: rule_index as u32,
-                    complex: complex_id,
-                    spec: complex.spec,
-                });
-                let rightmost = match complex.parts.last() {
-                    Some(&cid) => table.compound(cid),
-                    None => continue,
-                };
-                let mut indexed_by_id = false;
-                let mut classes: Vec<String> = Vec::new();
-                let mut types: Vec<String> = Vec::new();
-                for &sid in &rightmost.simples {
-                    match table.simple(sid) {
-                        Simple::Id { name, .. } => {
-                            index
-                                .id_buckets
-                                .entry(table.string_lossy(*name))
-                                .or_default()
-                                .push(entry_id);
-                            indexed_by_id = true;
-                        }
-                        Simple::Class { name, .. } => classes.push(table.string_lossy(*name)),
-                        Simple::Type { name, .. } => types.push(table.string_lossy(*name)),
-                        _ => {}
-                    }
-                }
-                if indexed_by_id {
-                    continue;
-                }
-                if !classes.is_empty() {
-                    for class in classes {
-                        index.class_buckets.entry(class).or_default().push(entry_id);
-                    }
-                    continue;
-                }
-                if !types.is_empty() {
-                    for t in types {
-                        index.type_buckets.entry(t).or_default().push(entry_id);
-                    }
-                    continue;
-                }
-                index.universal.push(entry_id);
+                Simple::Class { name, .. } => classes.push(table.string_lossy(*name)),
+                Simple::Type { name, .. } => types.push(table.string_lossy(*name)),
+                _ => {}
             }
         }
-        index
+        if indexed_by_id {
+            return;
+        }
+        if !classes.is_empty() {
+            for class in classes {
+                self.class_buckets.entry(class).or_default().push(entry_id);
+            }
+            return;
+        }
+        if !types.is_empty() {
+            for t in types {
+                self.type_buckets.entry(t).or_default().push(entry_id);
+            }
+            return;
+        }
+        self.universal.push(entry_id);
     }
 
     fn candidates(&self, tree: &Tree, node_index: u32) -> Vec<u32> {
@@ -340,12 +331,9 @@ impl SelectorIndex {
         out
     }
 
-    /// One candidate per rule that may match `node_index`, in rule order.
-    pub fn matching_rules(&self, table: &RuleTable, tree: &Tree, node_index: u32, env: &MediaEnv) -> Vec<(u32, Spec)> {
-        let node = &tree.nodes[node_index as usize];
-        if !node.is_element() {
-            return Vec::new();
-        }
+    /// One entry per rule (best specificity of the matching complexes) that
+    /// may match `node_index`, in rule order.
+    fn matching(&self, table: &RuleTable, tree: &Tree, node_index: u32, env: &MediaEnv) -> Vec<(u32, Spec)> {
         let candidates = self.candidates(tree, node_index);
         let mut out: Vec<(u32, Spec)> = Vec::new();
         let mut current_rule: Option<u32> = None;
@@ -382,6 +370,85 @@ impl SelectorIndex {
             out.push((rule_index, spec));
         }
         out
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SelectorIndex {
+    elements: BucketIndex,
+    /// Pseudo-element complexes keyed by normalized pseudo name (`::before`,
+    /// `::first-line`, `::part(foo)`, ...), mirroring JS `_pseudoRules`
+    /// grouping by `complex.pseudoElement`.
+    pseudos: HashMap<String, BucketIndex>,
+}
+
+fn compare_spec(a: Spec, b: Spec) -> std::cmp::Ordering {
+    for i in 0..3 {
+        if a.0[i] != b.0[i] {
+            return a.0[i].cmp(&b.0[i]);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+impl SelectorIndex {
+    pub fn build(table: &RuleTable) -> Self {
+        let mut index = SelectorIndex::default();
+        for (rule_index, rule) in table.rules.iter().enumerate() {
+            for &complex_id in &rule.selector.selectors {
+                let complex = table.complex(complex_id);
+                match complex.pseudo_element {
+                    None => {
+                        index.elements.push_complex(table, rule_index as u32, complex_id, complex);
+                    }
+                    Some(sid) => {
+                        // Pseudo-element selectors target a pseudo node attached
+                        // to the origin element, never the element itself.
+                        let raw = table.string_lossy(sid);
+                        if let Some(name) = normalize_pseudo_element(&raw) {
+                            index
+                                .pseudos
+                                .entry(name)
+                                .or_default()
+                                .push_complex(table, rule_index as u32, complex_id, complex);
+                        }
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// Element rules matching `node_index` (pseudo-element complexes are
+    /// skipped, exactly like JS `collectMatchingDeclarations`).
+    pub fn matching_rules(&self, table: &RuleTable, tree: &Tree, node_index: u32, env: &MediaEnv) -> Vec<(u32, Spec)> {
+        let node = &tree.nodes[node_index as usize];
+        if !node.is_element() {
+            return Vec::new();
+        }
+        self.elements.matching(table, tree, node_index, env)
+    }
+
+    /// Pseudo-element rules for `pseudo_name` matching the originating
+    /// element `origin_index` (mirrors JS `matchPseudoElementSelector`:
+    /// normalized pseudo name equality, complex matched against the origin
+    /// element, best specificity across the rule's matching complexes).
+    pub fn matching_pseudo_rules(
+        &self,
+        table: &RuleTable,
+        tree: &Tree,
+        origin_index: u32,
+        pseudo_name: &str,
+        env: &MediaEnv,
+    ) -> Vec<(u32, Spec)> {
+        let node = &tree.nodes[origin_index as usize];
+        if !node.is_element() {
+            return Vec::new();
+        }
+        match self.pseudos.get(pseudo_name) {
+            Some(bucket) => bucket.matching(table, tree, origin_index, env),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -1055,6 +1122,52 @@ pub fn match_rule_selector(table: &RuleTable, tree: &Tree, rule_index: usize, no
     }
 }
 
+/// Test / caller helper: match one rule's pseudo-element selector list
+/// against the originating element `origin_index` for `pseudo_name`
+/// (normalized), returning the best matched specificity (mirrors JS
+/// `matchPseudoElementSelector`). Complexes for other pseudo elements are
+/// skipped.
+pub fn match_pseudo_rule_selector(
+    table: &RuleTable,
+    tree: &Tree,
+    rule_index: usize,
+    origin_index: u32,
+    pseudo_name: &str,
+) -> MatchResult {
+    let wanted = match normalize_pseudo_element(pseudo_name) {
+        Some(name) => name,
+        None => {
+            return MatchResult {
+                matched: false,
+                specificity: Spec([0, 0, 0]),
+            }
+        }
+    };
+    let rule = &table.rules[rule_index];
+    let mut matched = false;
+    let mut best = Spec([0, 0, 0]);
+    for &cid in &rule.selector.selectors {
+        let complex = table.complex(cid);
+        let complex_name = complex
+            .pseudo_element
+            .and_then(|sid| normalize_pseudo_element(&table.string_lossy(sid)));
+        if complex_name.as_deref() != Some(wanted.as_str()) {
+            continue;
+        }
+        if match_complex(table, tree, cid, origin_index) {
+            let spec = complex.spec;
+            if !matched || compare_spec(spec, best) == std::cmp::Ordering::Greater {
+                matched = true;
+                best = spec;
+            }
+        }
+    }
+    MatchResult {
+        matched,
+        specificity: if matched { best } else { Spec([0, 0, 0]) },
+    }
+}
+
 /// Expose `StrId` so downstream modules can build selector tests without
 /// re-importing the arena type.
 pub type SelectorStrId = StrId;
@@ -1455,5 +1568,86 @@ mod tests {
         let single = single_compound_complex(&[class_simple("state-child", [0, 1, 0])], [0, 1, 0]);
         let table3 = table_from_rules(&[rule_bytes(&[single], [0, 1, 0], 0.0)]);
         assert!(match_rule_selector(&table3, &tree2, 0, 2).matched);
+    }
+
+    fn class_complex_pseudo(class: &str, pseudo: &str, spec: [u32; 3]) -> Vec<u8> {
+        let mut comp = Vec::new();
+        comp.push(3); // COMPOUND
+        enc_spec(&mut comp, spec);
+        comp.push(0); // compound pseudo-element null
+        comp.extend_from_slice(&1u32.to_le_bytes()); // simples
+        comp.push(7); // class
+        enc_spec(&mut comp, [0, 1, 0]);
+        enc_str(&mut comp, class);
+        let mut w = Vec::new();
+        w.push(2); // COMPLEX
+        enc_spec(&mut w, spec);
+        w.push(1);
+        enc_str(&mut w, pseudo); // complex pseudo-element
+        w.extend_from_slice(&1u32.to_le_bytes()); // parts
+        w.extend_from_slice(&comp);
+        w.extend_from_slice(&0u32.to_le_bytes()); // combinators
+        w
+    }
+
+    #[test]
+    fn pseudo_element_rules_match_origin_and_never_elements() {
+        let tree = tree_for();
+        let env = MediaEnv::from_tree(&tree);
+        let before = class_complex_pseudo("card", "::before", [0, 1, 1]);
+        let after = class_complex_pseudo("card", "::after", [0, 2, 0]);
+        // Rule 0 mixes an element selector and a ::before selector; rule 1 is
+        // a ::after rule; rule 2 uses a legacy/uppercase pseudo spelling;
+        // rule 3 is element-only.
+        let element = class_complex("card");
+        let table = table_from_rules(&[
+            rule_bytes(&[element.clone(), before], [0, 1, 1], 0.0),
+            rule_bytes(&[after], [0, 2, 0], 1.0),
+            rule_bytes(
+                &[class_complex_pseudo("card", "::BEFORE", [0, 3, 0])],
+                [0, 3, 0],
+                2.0,
+            ),
+            rule_bytes(&[element], [0, 0, 0], 3.0),
+        ]);
+        let index = SelectorIndex::build(&table);
+        // Element matching sees the element complexes only (rules 0 and 3).
+        let element_matches = index.matching_rules(&table, &tree, 1, &env);
+        assert_eq!(element_matches.len(), 2);
+        assert_eq!(element_matches[0].0, 0);
+        assert_eq!(element_matches[1].0, 3);
+        assert!(
+            element_matches.iter().all(|&(r, _)| r != 1 && r != 2),
+            "pseudo-element complexes never match as element selectors"
+        );
+        // ::before matches rules 0 and 2 (normalized name), not rule 1.
+        let before_matches = index.matching_pseudo_rules(&table, &tree, 1, "::before", &env);
+        assert_eq!(before_matches.len(), 2);
+        assert_eq!(before_matches[0].0, 0);
+        assert_eq!(before_matches[0].1, Spec([0, 1, 1]));
+        assert_eq!(before_matches[1].0, 2);
+        assert_eq!(before_matches[1].1, Spec([0, 3, 0]));
+        // ::after matches rule 1 only.
+        let after_matches = index.matching_pseudo_rules(&table, &tree, 1, "::after", &env);
+        assert_eq!(after_matches.len(), 1);
+        assert_eq!(after_matches[0].0, 1);
+        // No bucket for unrelated pseudo names.
+        assert!(index.matching_pseudo_rules(&table, &tree, 1, "::first-line", &env).is_empty());
+        // Non-element origins never match.
+        assert!(index.matching_pseudo_rules(&table, &tree, 0, "::before", &env).is_empty());
+        // Direct helper mirrors matchPseudoElementSelector.
+        let direct = match_pseudo_rule_selector(&table, &tree, 2, 1, ":before");
+        assert!(direct.matched);
+        assert_eq!(direct.specificity, Spec([0, 3, 0]));
+        assert!(!match_pseudo_rule_selector(&table, &tree, 1, 1, "::before").matched);
+        // Rule 0's list contains a matching ::before complex (best spec).
+        let mixed = match_pseudo_rule_selector(&table, &tree, 0, 1, "::before");
+        assert!(mixed.matched);
+        assert_eq!(mixed.specificity, Spec([0, 1, 1]));
+        let mixed_after = match_pseudo_rule_selector(&table, &tree, 0, 1, "::after");
+        assert!(!mixed_after.matched);
+        // Element-only rule 3 never matches a pseudo-element selector.
+        assert!(!match_pseudo_rule_selector(&table, &tree, 3, 1, "::before").matched);
+        assert!(!match_pseudo_rule_selector(&table, &tree, 0, 1, "::").matched);
     }
 }
