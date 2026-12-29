@@ -47,7 +47,21 @@ import {
   verticalAlignFromRaw,
 } from './rev1.mjs';
 import { encodeTree, elementNodeIndices } from './tree-encode.mjs';
-import { decodeSst1 as referenceDecodeSst1, runKernel, SST1_STRING_POOLS, SST1_VERSION } from './wasm.mjs';
+import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+import {
+  STYLE_KERNEL_ERROR,
+  STYLE_KERNEL_SST1_STRING_POOLS,
+  STYLE_KERNEL_UST1_MAGIC,
+  STYLE_KERNEL_UST1_VERSION,
+  StyleKernelError,
+  decodeSideTables as bridgeDecodeSideTables,
+  decodeUst1SideTables as bridgeDecodeUst1SideTables,
+} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import {
+  decodeSideTables as referenceDecodeSideTables,
+  decodeUst1SideTables as referenceDecodeUst1SideTables,
+  runKernel,
+} from './wasm.mjs';
 
 function tablesWithPools(tables) {
   const interner = getStyleRecordV2Interner(tables);
@@ -57,6 +71,58 @@ function tablesWithPools(tables) {
   out.keyframes = [...interner.keyframes.keys()];
   out.properties = [...interner.properties.keys()];
   return out;
+}
+
+function f32RoundDeep(value) {
+  if (typeof value === 'number') {
+    const rounded = Math.fround(value);
+    return rounded === 0 ? 0 : rounded;
+  }
+  if (Array.isArray(value)) return value.map(f32RoundDeep);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = f32RoundDeep(value[key]);
+    return out;
+  }
+  return value;
+}
+
+// Mirrors the style kernel UST1 conversion: one deduplicated string pool in
+// category order (resources, fontFamilies, keyframes, properties) with every
+// row string reference remapped to the merged pool.
+function toUst1EncodeInput(tablesWithPools) {
+  const tables = {};
+  for (const kind of SIDE_TABLE_KIND) tables[kind] = JSON.parse(JSON.stringify(tablesWithPools[kind]));
+  const strings = [];
+  const globalId = new Map();
+  const categoryMaps = {};
+  for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) {
+    const map = [0];
+    for (const value of tablesWithPools[pool]) {
+      let id = globalId.get(value);
+      if (id === undefined) {
+        strings.push(value);
+        id = strings.length;
+        globalId.set(value, id);
+      }
+      map.push(id);
+    }
+    categoryMaps[pool] = map;
+  }
+  for (const row of tables.images) row.resourceId = categoryMaps.resources[row.resourceId];
+  for (const kind of ['filters', 'backdropFilters']) {
+    for (const row of tables[kind]) {
+      for (const step of row.steps) step.resourceId = categoryMaps.resources[step.resourceId];
+    }
+  }
+  for (const row of tables.textExtras) row.fontFamilyId = categoryMaps.fontFamilies[row.fontFamilyId];
+  for (const row of tables.animations) {
+    for (const entry of row.entries) {
+      entry.keyframesRef = categoryMaps.keyframes[entry.keyframesRef];
+      entry.propertyId = categoryMaps.properties[entry.propertyId];
+    }
+  }
+  return { tables, strings };
 }
 
 function rulesToApr1(rules) {
@@ -270,27 +336,50 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   }
   assertRecordsParity(run, expectedRev0, failClosed);
 
-  // SST1 v2 header: magic, version 2, 12 tables; decoded dump includes the
-  // four string intern pools matching the JS emitter interner arrays.
-  assert.equal(String.fromCharCode(...run.sideBytes.slice(0, 4)), 'SST1');
+  // UST1 v1 header: magic, version 1, schemaRev 1, styleSchemaRev 1,
+  // non-canonical insertion-order flags (bit0 clear, bit1 has string pool),
+  // 12 tables, directory at word 16 / 72 words.
+  assert.equal(String.fromCharCode(...run.sideBytes.slice(0, 4)), STYLE_KERNEL_UST1_MAGIC);
+  assert.equal(STYLE_KERNEL_UST1_MAGIC, 'UST1');
+  assert.equal(STYLE_KERNEL_UST1_VERSION, 1);
   const header = new DataView(run.sideBytes.buffer, run.sideBytes.byteOffset, run.sideBytes.byteLength);
-  assert.equal(header.getUint32(4, true), SST1_VERSION);
-  assert.equal(SST1_VERSION, 2);
-  assert.equal(header.getUint32(8, true), 12);
-  assert.deepEqual(run.sideTables, tablesWithPools(expected.tables));
-  assert.deepEqual(run.sideTables, referenceDecodeSst1(run.sideBytes));
-  for (const pool of SST1_STRING_POOLS) {
-    assert.ok(run.sideTables[pool].length > 0, `SST1 string pool ${pool} must be non-empty`);
+  assert.equal(header.getUint32(4, true), STYLE_KERNEL_UST1_VERSION);
+  assert.equal(header.getUint32(8, true), 1, 'UST1 schemaRev');
+  assert.equal(header.getUint32(12, true), 1, 'UST1 styleSchemaRev');
+  const flags = header.getUint32(16, true);
+  assert.equal(flags & 1, 0, 'non-canonical stream keeps insertion-order rows');
+  assert.equal(flags & 2, 2, 'string pool flag set');
+  assert.equal(header.getUint32(24, true), 0, 'styleCount metadata');
+  assert.equal(header.getUint32(28, true), 12, '12 side tables');
+  assert.equal(header.getUint32(44, true), 16, 'table directory offset');
+  assert.equal(header.getUint32(48, true), 72, 'table directory words');
+
+  // UST1 stores f32 row values; the decoded rows match the M141 corpus golden
+  // after f32 projection and reconstruct all four string intern pools.
+  const expectedSideTables = f32RoundDeep(tablesWithPools(expected.tables));
+  assert.deepEqual(run.sideTables, expectedSideTables);
+  assert.deepEqual(run.sideTables, referenceDecodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(run.sideTables, referenceDecodeSideTables(run.sideBytes));
+  assert.deepEqual(run.sideTables, bridgeDecodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(run.sideTables, bridgeDecodeSideTables(run.sideBytes));
+  for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) {
+    assert.ok(run.sideTables[pool].length > 0, `UST1 string pool ${pool} must be non-empty`);
   }
-  assert.ok(run.sideTables.resources.includes('bg.png'));
-  assert.ok(run.sideTables.fontFamilies.includes('"Test Font", monospace'));
-  assert.ok(run.sideTables.keyframes.includes('spin'));
-  assert.ok(run.sideTables.properties.includes('opacity'));
+  assert.deepEqual(run.sideTables.resources, ['bg.png', 'a.png', 'b.png']);
+  assert.deepEqual(run.sideTables.fontFamilies, ['"Test Font", monospace', 'monospace']);
+  assert.deepEqual(run.sideTables.keyframes, ['spin', 'fade', 'blink', 'pulse', 'a', 'b', 'slidein', 'slide']);
+  assert.deepEqual(run.sideTables.properties, ['opacity', 'transform', 'color', 'all']);
+
+  // Byte equality against the JS UST1 encoder for the same f32 rows and
+  // merged string pool (non-canonical).
+  const jsInput = toUst1EncodeInput(expectedSideTables);
+  const jsEncoded = encodeUst1({ tables: jsInput.tables, strings: jsInput.strings, styleCount: 0 }, { canonical: false });
+  assert.deepEqual(Array.from(jsEncoded), Array.from(run.sideBytes));
 
   // Decoded StyleRecord v2 field views agree per node.
   for (const { node, index } of expected.indexed) {
     if (isFailClosedNode(node, failClosed)) continue;
-    const jsView = decodeStyleRecordV2Fields(expectedRev0.records.get(node), expected.tables);
+    const jsView = decodeStyleRecordV2Fields(expectedRev0.records.get(node), expectedSideTables);
     const rustView = decodeStyleRecordV2Fields(run.records[index], run.sideTables);
     assert.deepEqual(rustView, jsView, `decoded view mismatch for ${describeNode(node)}`);
   }
@@ -307,7 +396,7 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   assert.deepEqual(
     SIDE_TABLE_KIND.filter((k) => !Object.prototype.hasOwnProperty.call(run.sideTables, k)),
     [],
-    'SST1 decode must expose all 12 side-table kinds',
+    'UST1 decode must expose all 12 side-table kinds',
   );
 
   // Slice 2 spot checks: radial/conic gradient kinds, edge-offset background
@@ -336,7 +425,7 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
     'infinite animation iteration kind is interned',
   );
   assert.ok(
-    animEntries.some((e) => e.entryKind === 2 && e.duration === 0.3 && e.easingKeyword === 2),
+    animEntries.some((e) => e.entryKind === 2 && e.duration === Math.fround(0.3) && e.easingKeyword === 2),
     'transition entry opacity 0.3s ease is interned',
   );
   const transformRows = run.sideTables.transforms;

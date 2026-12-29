@@ -211,7 +211,7 @@ test('M15 P2-2: parity-safe invalid values keep error 0 (JS drop/default semanti
   }
 });
 
-test('M15 P2-2: mid-emit error rolls back interned side rows (no orphans in SST1)', async () => {
+test('M15 P2-2: mid-emit error rolls back interned side rows (no orphans in the side-table stream)', async () => {
   const rules = [
     {
       selector: '.orphan',
@@ -236,7 +236,7 @@ test('M15 P2-2: mid-emit error rolls back interned side rows (no orphans in SST1
   assert.deepEqual(run.sideTables.textExtras, [], 'no orphan textExtras row');
 });
 
-test('M116 mid-emit error rolls back SST1 v2 string intern pools (no orphan ids)', async () => {
+test('M116/M182 mid-emit error rolls back UST1 string pool entries (no orphan ids)', async () => {
   const rules = [
     {
       selector: '.pools-ok',
@@ -272,10 +272,13 @@ test('M116 mid-emit error rolls back SST1 v2 string intern pools (no orphan ids)
   assert.ok(!run.sideTables.resources.includes('orphan.png'));
   assert.ok(!run.sideTables.keyframes.includes('fade'));
   assert.ok(!run.sideTables.properties.includes('transform'));
-  // SST1 header keeps the v2 layout: magic, version 2, 12 tables.
+  // UST1 v1 header keeps the non-canonical layout: magic, version 1,
+  // schemaRev 1, 12 tables.
+  assert.equal(String.fromCharCode(...run.sideBytes.slice(0, 4)), 'UST1');
   const view = new DataView(run.sideBytes.buffer, run.sideBytes.byteOffset, run.sideBytes.byteLength);
-  assert.equal(view.getUint32(4, true), 2);
-  assert.equal(view.getUint32(8, true), 12);
+  assert.equal(view.getUint32(4, true), 1);
+  assert.equal(view.getUint32(8, true), 1);
+  assert.equal(view.getUint32(28, true), 12);
 });
 
 test('M40 r3 P2-1: mixed-unit min/max/clamp percentage calc fails closed (error 1, zeroed rows); same-kind stays affine', async () => {

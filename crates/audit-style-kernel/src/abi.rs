@@ -25,8 +25,9 @@
 //!   air_style_styles_ptr(handle) -> u32 (node_count * 128 u32 words)
 //!   air_style_errors_ptr(handle) -> u32 (node_count u32 row error codes)
 //!   air_style_recomputed_count(handle) -> u32 (elements successfully emitted)
-//!   air_style_side_bytes_ptr(handle) -> u32 (SST1 v2 binary side-table dump,
-//!       including the four string intern pools)
+//!   air_style_side_bytes_ptr(handle) -> u32 (non-canonical UST1 v1 binary
+//!       side-table stream, including the merged string pool; legacy SST1 v2
+//!       dumps remain decodable by the JS bridge for migration)
 //!   air_style_side_bytes_len(handle) -> u32
 //!   air_style_side_row_count(handle, kind: u32) -> u32 (kind 0..11)
 //!

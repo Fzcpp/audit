@@ -7,7 +7,7 @@
 //!   - cascade / custom properties / shorthand / inheritance / legacy record
 //!     computation (`cascade`),
 //!   - StyleRecord v2 128-word emit + typed side tables (`emit`,
-//!     `side_tables`),
+//!     `side_tables`), emitted as a non-canonical UST1 v1 stream (`ust1`),
 //!   - a prototype wasm ABI (`abi`, namespace `air_style_*`, 0 imports),
 //!   - a safe embedding surface (`core_embed`) for rlib linkage into
 //!     `crates/audit-core` (init/force-link plus session handle helpers).
@@ -25,6 +25,7 @@ pub mod rev1;
 pub mod selector;
 pub mod side_tables;
 pub mod tree;
+pub mod ust1;
 pub mod values;
 
 use apr1::{decode_apr1, Apr1Error};
@@ -49,6 +50,7 @@ pub const STATUS_BAD_HANDLE: u32 = 10;
 pub const STATUS_OUT_OF_BOUNDS: u32 = 11;
 pub const STATUS_RULES_NOT_SET: u32 = 20;
 pub const STATUS_TREE_NOT_SET: u32 = 21;
+pub const STATUS_SIDE_ENCODE_FAILED: u32 = 30;
 pub const TREE_ERROR_BASE: u32 = 100;
 
 impl KernelSession {
@@ -74,7 +76,11 @@ impl KernelSession {
             None => return STATUS_TREE_NOT_SET,
         };
         let out = resolve_all(table, tree);
-        self.side_bytes = side_tables::serialize_side_tables(&out.side_tables);
+        let side_bytes = match ust1::encode_side_tables_ust1(&out.side_tables) {
+            Ok(bytes) => bytes,
+            Err(_) => return STATUS_SIDE_ENCODE_FAILED,
+        };
+        self.side_bytes = side_bytes;
         self.output = Some(out);
         STATUS_OK
     }

@@ -30,10 +30,14 @@
  * Inputs: APR1 v1 precompiled rules bytes (native decode) + AST1 tree snapshot
  * bytes (encoded here by `encodeTree`, byte-identical to the M15 test harness).
  * Outputs: one 128-word StyleRecord v2 row per AST1 node (copied out as
- * `Uint32Array`s), per-row typed error codes, the SST1 v2 side-table dump
- * decoded into the raw JS emitter row shapes plus the four string intern
- * pools (`resources`, `fontFamilies`, `keyframes`, `properties`), and
- * `sideRowCounts` cross-checked against the decoded tables.
+ * `Uint32Array`s), per-row typed error codes, the non-canonical UST1 v1
+ * side-table stream decoded into the raw JS emitter row shapes plus the four
+ * string intern pools (`resources`, `fontFamilies`, `keyframes`,
+ * `properties`), and `sideRowCounts` cross-checked against the decoded
+ * tables. `decodeSideTables` magic-dispatches: `UST1` streams use
+ * `decodeUst1SideTables`; legacy `SST1` v2 dumps (committed `audit-core`
+ * dist until its next rebuild, migration tests) stay decodable through the
+ * legacy SST1 decoder.
  *
  * Fail-closed semantics: invalid wasm sources, missing exports, bad ABI
  * version, rejected APR1/AST1 inputs, ABI status errors and out-of-slice node
@@ -45,6 +49,7 @@
 
 import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
 import { STYLE_RECORD_V2_STRIDE_WORDS } from '../air-contracts/style-record-v2.mjs';
+import { UST1_FLAG_CANONICAL_SORTED_ROWS, decodeUst1 } from '../air-contracts/ust1-codec.mjs';
 
 export const STYLE_KERNEL_WASM_RELATIVE_PATH = 'crates/audit-style-kernel/dist/audit_style_kernel.wasm';
 export const STYLE_KERNEL_ABI_VERSION = 1;
@@ -53,6 +58,8 @@ export const STYLE_KERNEL_SIDE_TABLE_COUNT = SIDE_TABLE_KIND.length;
 export const STYLE_KERNEL_SST1_VERSION = 2;
 export const STYLE_KERNEL_SST1_STRING_POOLS = Object.freeze(['resources', 'fontFamilies', 'keyframes', 'properties']);
 export const STYLE_KERNEL_SST1_STRING_POOL_COUNT = STYLE_KERNEL_SST1_STRING_POOLS.length;
+export const STYLE_KERNEL_UST1_MAGIC = 'UST1';
+export const STYLE_KERNEL_UST1_VERSION = 1;
 
 export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
 export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
@@ -82,6 +89,7 @@ export const STYLE_KERNEL_STATUS = Object.freeze({
   OUT_OF_BOUNDS: 11,
   RULES_NOT_SET: 20,
   TREE_NOT_SET: 21,
+  SIDE_ENCODE_FAILED: 30,
   TREE_ERROR_BASE: 100,
 });
 
@@ -137,6 +145,8 @@ export const STYLE_KERNEL_ERROR = Object.freeze({
   NOT_RESOLVED: 'STYLE_KERNEL_NOT_RESOLVED',
   DISPOSED: 'STYLE_KERNEL_DISPOSED',
   SST1_INVALID: 'STYLE_KERNEL_SST1_INVALID',
+  UST1_INVALID: 'STYLE_KERNEL_UST1_INVALID',
+  SIDE_ENCODE_FAILED: 'STYLE_KERNEL_SIDE_ENCODE_FAILED',
   ABI_VIOLATION: 'STYLE_KERNEL_ABI_VIOLATION',
   INJECTION_CONFLICT: 'STYLE_KERNEL_INJECTION_CONFLICT',
   MEMORY_INVALID: 'STYLE_KERNEL_MEMORY_INVALID',
@@ -925,6 +935,13 @@ function statusError(operation, status) {
         { operation, status: code },
       );
     }
+    if (code === STYLE_KERNEL_STATUS.SIDE_ENCODE_FAILED) {
+      return new StyleKernelError(
+        `style kernel resolve failed to encode the UST1 side-table stream (status ${code})`,
+        STYLE_KERNEL_ERROR.SIDE_ENCODE_FAILED,
+        { operation, status: code },
+      );
+    }
     return new StyleKernelError(
       `style kernel resolve failed with unexpected status ${code}`,
       STYLE_KERNEL_ERROR.RESOLVE_FAILED,
@@ -1301,17 +1318,15 @@ class SstReader {
 }
 
 /**
- * Decode an SST1 v2 side-table dump (`air_style_side_bytes_ptr/len`) into the
- * raw JS emitter row shapes (`style-record-v2-emit.mjs` `context.tables`) plus
- * the four string intern pools (`resources`, `fontFamilies`, `keyframes`,
- * `properties`) as ordered arrays (1-based ids = index + 1).
+ * Legacy SST1 v2 side-table decoder (migration path; `audit-core` dist and
+ * historical dumps). Mirrors `crates/audit-style-kernel/src/side_tables.rs`.
  *
  * Fail-closed: bad magic, any version other than
  * `STYLE_KERNEL_SST1_VERSION` (including legacy v1 dumps), wrong table/pool
  * counts, non-zero gridTracks, invalid booleans, truncation and trailing
  * bytes throw `STYLE_KERNEL_SST1_INVALID`.
  */
-export function decodeSideTables(bytes) {
+function decodeSst1SideTables(bytes) {
   const input = normalizeInputBytes(bytes, 'sideBytes');
   const r = new SstReader(input);
   const magic = r.ascii(4);
@@ -1582,6 +1597,339 @@ export function decodeSideTables(bytes) {
 }
 
 // ---------------------------------------------------------------------------
+// UST1 side-table decoder (non-canonical insertion-order stream)
+// ---------------------------------------------------------------------------
+
+function ustError(message, details = {}) {
+  return new StyleKernelError(`style kernel UST1 side tables invalid: ${message}`, STYLE_KERNEL_ERROR.UST1_INVALID, details);
+}
+
+function cloneUstLength(len) {
+  const out = { value: len.value, unit: len.unit };
+  if (len.pxTerm !== undefined) out.pxTerm = len.pxTerm;
+  return out;
+}
+
+function cloneUstAxis(axis) {
+  const out = { kind: axis.kind, keyword: axis.keyword, unit: axis.unit, value: axis.value };
+  if (axis.pxTerm !== undefined) out.pxTerm = axis.pxTerm;
+  return out;
+}
+
+function mapUst1SideTables(decoded) {
+  const header = decoded.header;
+  const tables = decoded.tables;
+  const strings = decoded.strings;
+  if ((header.flags & UST1_FLAG_CANONICAL_SORTED_ROWS) !== 0) {
+    throw ustError('canonical UST1 streams cannot be mapped to insertion-order StyleRecord row ids', {
+      flags: header.flags,
+    });
+  }
+  if (tables.gridTracks.length !== 0) {
+    throw ustError(`unexpected gridTracks rows ${tables.gridTracks.length}`, {
+      rows: tables.gridTracks.length,
+    });
+  }
+  const categoryIds = {
+    resources: new Set(),
+    fontFamilies: new Set(),
+    keyframes: new Set(),
+    properties: new Set(),
+  };
+  const ownerByString = new Map();
+  const claim = (category, id, context) => {
+    if (id === 0) return;
+    if (!Number.isInteger(id) || id < 0 || id > strings.length) {
+      throw ustError(`string reference ${id} out of range (limit ${strings.length}) at ${context}`, {
+        context,
+        stringId: id,
+        limit: strings.length,
+      });
+    }
+    const existing = ownerByString.get(id);
+    if (existing !== undefined && existing !== category) {
+      throw ustError(
+        `string id ${id} is referenced by conflicting categories ${existing} and ${category} at ${context}`,
+        { context, stringId: id, categories: [existing, category] },
+      );
+    }
+    ownerByString.set(id, category);
+    categoryIds[category].add(id);
+  };
+  for (const row of tables.images) claim('resources', row.resourceId, 'images.resourceId');
+  for (const kind of ['filters', 'backdropFilters']) {
+    for (const row of tables[kind]) {
+      for (const step of row.steps) claim('resources', step.resourceId, `${kind}.steps.resourceId`);
+    }
+  }
+  for (const row of tables.textExtras) claim('fontFamilies', row.fontFamilyId, 'textExtras.fontFamilyId');
+  for (const row of tables.animations) {
+    for (const entry of row.entries) {
+      claim('keyframes', entry.keyframesRef, 'animations.keyframesRef');
+      claim('properties', entry.propertyId, 'animations.propertyId');
+    }
+  }
+  for (let id = 1; id <= strings.length; id += 1) {
+    if (!ownerByString.has(id)) {
+      throw ustError(`string id ${id} is not referenced by any string category`, {
+        stringId: id,
+        value: strings[id - 1],
+      });
+    }
+  }
+  const buildCategory = (category) => {
+    const ids = Array.from(categoryIds[category]).sort((a, b) => a - b);
+    const pool = ids.map((id) => strings[id - 1]);
+    const map = new Map(ids.map((id, index) => [id, index + 1]));
+    return { pool, map };
+  };
+  const pools = {
+    resources: buildCategory('resources'),
+    fontFamilies: buildCategory('fontFamilies'),
+    keyframes: buildCategory('keyframes'),
+    properties: buildCategory('properties'),
+  };
+  const remap = (category, id, context) => {
+    if (id === 0) return 0;
+    const mapped = pools[category].map.get(id);
+    if (mapped === undefined) {
+      throw ustError(`string reference ${id} is not in category ${category} at ${context}`, {
+        context,
+        stringId: id,
+        category,
+      });
+    }
+    return mapped;
+  };
+
+  const out = {};
+  out.gradients = tables.gradients.map((row) => ({
+    kind: row.kind,
+    angle: cloneUstLength(row.angle),
+    center: { x: cloneUstLength(row.center.x), y: cloneUstLength(row.center.y) },
+    end: { x: cloneUstLength(row.end.x), y: cloneUstLength(row.end.y) },
+    shape: row.shape,
+    sizeKind: row.sizeKind,
+    sizeX: cloneUstLength(row.sizeX),
+    sizeY: cloneUstLength(row.sizeY),
+    stops: row.stops.map((stop) => ({
+      offset: cloneUstLength(stop.offset),
+      color: stop.color.slice(),
+    })),
+  }));
+  out.shadows = tables.shadows.map((row) => ({
+    target: row.target,
+    boxLayers: row.boxLayers === undefined ? 0 : row.boxLayers,
+    textLayers: row.textLayers === undefined ? 0 : row.textLayers,
+    layers: row.layers.map((layer) => ({
+      offsetX: layer.offsetX,
+      offsetY: layer.offsetY,
+      blur: layer.blur,
+      spread: layer.spread,
+      color: layer.color.slice(),
+      inset: layer.inset,
+    })),
+  }));
+  out.transforms = tables.transforms.map((row) => ({
+    matrix: row.matrix.slice(),
+    originX: cloneUstLength(row.originX),
+    originY: cloneUstLength(row.originY),
+    originZ: cloneUstLength(row.originZ),
+    translatePercentX: row.translatePercentX,
+    translatePercentY: row.translatePercentY,
+    translatePercentCrossX: row.translatePercentCrossX === undefined ? 0 : row.translatePercentCrossX,
+    translatePercentCrossY: row.translatePercentCrossY === undefined ? 0 : row.translatePercentCrossY,
+    perspective: cloneUstLength(row.perspective),
+  }));
+  out.clipShapes = tables.clipShapes.map((row) => ({
+    kind: row.kind,
+    fillRule: row.fillRule,
+    points: row.points.map((point) => ({ x: cloneUstLength(point.x), y: cloneUstLength(point.y) })),
+    insetTop: cloneUstLength(row.insetTop),
+    insetRight: cloneUstLength(row.insetRight),
+    insetBottom: cloneUstLength(row.insetBottom),
+    insetLeft: cloneUstLength(row.insetLeft),
+    roundHorizontal: row.roundHorizontal.map(cloneUstLength),
+    roundVertical: row.roundVertical.map(cloneUstLength),
+    radius: cloneUstAxis(row.radius),
+    radiusX: cloneUstAxis(row.radiusX),
+    radiusY: cloneUstAxis(row.radiusY),
+    positionX: cloneUstAxis(row.positionX),
+    positionY: cloneUstAxis(row.positionY),
+    refBoxX: row.refBoxX,
+    refBoxY: row.refBoxY,
+    refBoxW: row.refBoxW,
+    refBoxH: row.refBoxH,
+  }));
+  for (const kind of ['filters', 'backdropFilters']) {
+    out[kind] = tables[kind].map((row) => ({
+      steps: row.steps.map((step) => ({
+        kind: step.kind,
+        value: step.value,
+        resourceId: remap('resources', step.resourceId, `${kind}.steps.resourceId`),
+        shadowRef: step.shadowRef,
+        offsetX: step.offsetX,
+        offsetY: step.offsetY,
+        blur: step.blur,
+        color: step.color.slice(),
+      })),
+    }));
+  }
+  out.backgroundLayers = tables.backgroundLayers.map((row) => ({
+    layers: row.layers.map((layer) => ({
+      kind: layer.kind,
+      color: layer.color.slice(),
+      gradientRef: layer.gradientRef,
+      imageRef: layer.imageRef,
+      sizeKind: layer.sizeKind,
+      sizeX: cloneUstLength(layer.sizeX),
+      sizeY: cloneUstLength(layer.sizeY),
+      positionX: cloneUstAxis(layer.positionX),
+      positionY: cloneUstAxis(layer.positionY),
+      repeatX: layer.repeatX,
+      repeatY: layer.repeatY,
+      clip: layer.clip,
+      origin: layer.origin,
+      attachment: layer.attachment,
+    })),
+  }));
+  out.gridTracks = [];
+  out.animations = tables.animations.map((row) => ({
+    entries: row.entries.map((entry) => ({
+      entryKind: entry.entryKind,
+      keyframesRef: remap('keyframes', entry.keyframesRef, 'animations.keyframesRef'),
+      propertyId: remap('properties', entry.propertyId, 'animations.propertyId'),
+      duration: entry.duration,
+      delay: entry.delay,
+      easingKind: entry.easingKind,
+      easingKeyword: entry.easingKeyword,
+      bezierX1: entry.bezierX1,
+      bezierY1: entry.bezierY1,
+      bezierX2: entry.bezierX2,
+      bezierY2: entry.bezierY2,
+      stepsCount: entry.stepsCount,
+      stepsPosition: entry.stepsPosition,
+      iterationKind: entry.iterationKind,
+      iterationCount: entry.iterationCount,
+      direction: entry.direction,
+      fillMode: entry.fillMode,
+      playState: entry.playState,
+      easingStops: entry.easingStops.slice(),
+    })),
+  }));
+  out.textExtras = tables.textExtras.map((row) => {
+    if (row.fontChainId !== undefined && row.fontChainId !== 0) {
+      throw ustError(`textExtras fontChainId ${row.fontChainId} is not representable in raw JS rows`, {
+        fontChainId: row.fontChainId,
+      });
+    }
+    const flexBasisKind = row.flexBasisKind === undefined ? 0 : row.flexBasisKind;
+    const flexBasisValue = row.flexBasisValue === undefined ? 0 : row.flexBasisValue;
+    const flexBasisPxTerm = row.flexBasisPxTerm === undefined ? 0 : row.flexBasisPxTerm;
+    if (flexBasisKind === 0 && (flexBasisValue !== 0 || flexBasisPxTerm !== 0)) {
+      throw ustError('textExtras flexBasisValue/flexBasisPxTerm set with flexBasisKind 0', {
+        flexBasisValue,
+        flexBasisPxTerm,
+      });
+    }
+    const mapped = {
+      hasTextStroke: row.hasTextStroke,
+      textStrokeWidth: row.textStrokeWidth,
+      textStrokeColor: row.textStrokeColor.slice(),
+      hasTextFillColor: row.hasTextFillColor,
+      textFillColor: row.textFillColor.slice(),
+      fontVariantNumericMask: row.fontVariantNumericMask,
+      fontFamilyId: remap('fontFamilies', row.fontFamilyId, 'textExtras.fontFamilyId'),
+      fontStyle: row.fontStyle,
+      whiteSpace: row.whiteSpace,
+      wordBreak: row.wordBreak,
+      overflowWrap: row.overflowWrap,
+    };
+    if (flexBasisKind !== 0) {
+      mapped.flexBasisKind = flexBasisKind;
+      mapped.flexBasisValue = flexBasisValue;
+      mapped.flexBasisPxTerm = flexBasisPxTerm;
+    }
+    return mapped;
+  });
+  out.tableStyles = tables.tableStyles.map((row) => ({
+    tableLayout: row.tableLayout,
+    borderCollapse: row.borderCollapse,
+    borderSpacingX: cloneUstLength(row.borderSpacingX),
+    borderSpacingY: cloneUstLength(row.borderSpacingY),
+    borderSpacingCount: row.borderSpacingCount,
+    captionSide: row.captionSide,
+    emptyCells: row.emptyCells,
+  }));
+  out.images = tables.images.map((row) => ({
+    resourceId: remap('resources', row.resourceId, 'images.resourceId'),
+    intrinsicWidth: row.intrinsicWidth,
+    intrinsicHeight: row.intrinsicHeight,
+    objectFit: row.objectFit,
+    objectPositionX: cloneUstAxis(row.objectPositionX),
+    objectPositionY: cloneUstAxis(row.objectPositionY),
+  }));
+  out.resources = pools.resources.pool;
+  out.fontFamilies = pools.fontFamilies.pool;
+  out.keyframes = pools.keyframes.pool;
+  out.properties = pools.properties.pool;
+  return out;
+}
+
+/**
+ * Decode a non-canonical UST1 v1 side-table stream (the live
+ * `air_style_side_bytes_ptr/len` payload) into the raw JS emitter row shapes
+ * (`style-record-v2-emit.mjs` `context.tables`) plus the four string intern
+ * pools (`resources`, `fontFamilies`, `keyframes`, `properties`) as ordered
+ * arrays (1-based ids = index + 1).
+ *
+ * The UST1 stream carries one deduplicated string pool; the four category
+ * pools are reconstructed fail-closed from the row references: a StringId
+ * claimed by conflicting categories, an unreferenced StringId, an
+ * out-of-range reference, a canonical (sorted) stream, a non-empty
+ * gridTracks table or any UST1 codec/validation error throws
+ * `STYLE_KERNEL_UST1_INVALID`.
+ */
+export function decodeUst1SideTables(bytes) {
+  const input = normalizeInputBytes(bytes, 'sideBytes');
+  let decoded;
+  try {
+    decoded = decodeUst1(input);
+  } catch (err) {
+    throw ustError(errorMessage(err), { cause: err });
+  }
+  if (decoded.header.magic !== 0x31545355) {
+    throw ustError(`bad UST1 magic 0x${(decoded.header.magic >>> 0).toString(16)}`, { magic: decoded.header.magic });
+  }
+  if (decoded.header.version !== STYLE_KERNEL_UST1_VERSION) {
+    throw ustError(
+      `unsupported UST1 version ${decoded.header.version} (expected ${STYLE_KERNEL_UST1_VERSION})`,
+      { version: decoded.header.version, expectedVersion: STYLE_KERNEL_UST1_VERSION },
+    );
+  }
+  return mapUst1SideTables(decoded);
+}
+
+/**
+ * Decode a side-table payload (`air_style_side_bytes_ptr/len`) into the raw
+ * JS emitter row shapes plus the four string intern pools. Magic-dispatches:
+ * `UST1` streams go through `decodeUst1SideTables`; legacy `SST1` v2 dumps
+ * stay decodable through the legacy SST1 decoder. Any other magic or a
+ * malformed payload throws `STYLE_KERNEL_SST1_INVALID` /
+ * `STYLE_KERNEL_UST1_INVALID`.
+ */
+export function decodeSideTables(bytes) {
+  const input = normalizeInputBytes(bytes, 'sideBytes');
+  if (input.length >= 4) {
+    const magic = String.fromCharCode(input[0], input[1], input[2], input[3]);
+    if (magic === STYLE_KERNEL_UST1_MAGIC) return decodeUst1SideTables(input);
+    if (magic === 'SST1') return decodeSst1SideTables(input);
+    throw sstError(`bad magic ${JSON.stringify(magic)}`, { offset: 0 });
+  }
+  return decodeSst1SideTables(input);
+}
+
+// ---------------------------------------------------------------------------
 // Session / bridge
 // ---------------------------------------------------------------------------
 
@@ -1662,7 +2010,7 @@ function readSessionOutputs(exportsObj, handle) {
       const decodedCount = Array.isArray(rows) ? rows.length : -1;
       if (decodedCount !== count) {
         throw abiViolation(
-          `SST1 row count mismatch for ${tableKind}: wasm=${count} decoded=${decodedCount}`,
+          `side-table row count mismatch for ${tableKind}: wasm=${count} decoded=${decodedCount}`,
           { kind, table: tableKind, wasmCount: count, decodedCount },
         );
       }

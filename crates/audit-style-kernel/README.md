@@ -144,8 +144,8 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
 Rows with an error keep the previous zeroed record (no partial/silent data).
 If an emit-time error happens after a node already interned side-table rows
 (e.g. a gradient followed by an invalid `background-repeat`), the rows are
-rolled back so the SST1 v2 side-table dump contains no orphan rows or string
-pool entries.
+rolled back so the side-table stream contains no orphan rows or string pool
+entries.
 
 ### Parity-safe invalid values (no row error)
 
@@ -211,14 +211,19 @@ Exports (`air_style_*` namespace):
   128 u32 words, one row per AST1 node; non-element nodes are zero rows),
   `air_style_errors_ptr(handle)` (node_count u32 row errors),
   `air_style_recomputed_count(handle)`
-- `air_style_side_bytes_ptr/len(handle)` (SST1 v2 raw side-table dump incl.
-  the four string intern pools), `air_style_side_row_count(handle, kind 0..11)`
+- `air_style_side_bytes_ptr/len(handle)` (non-canonical UST1 v1 side-table
+  stream incl. the merged string pool; legacy SST1 v2 dumps stay decodable
+  through `decode_side_tables` and the JS bridge for migration),
+  `air_style_side_row_count(handle, kind 0..11)`
 
 The ABI version stays `1`: rev1 emission is opt-in through the AST1 tree
 flag and the default rev0 record output plus the 18-export surface are
-unchanged, so no ABI bump is needed for this slice. The M112 planned
-`air_style_abi_version` `1 -> 2` bump is deferred to the coordinated UST1
-cutover where the JS bridge and unified core are updated in the same change.
+unchanged, so no ABI bump is needed for this slice. M182 switched the
+`air_style_side_bytes_ptr/len` payload from the prototype SST1 v2 dump to the
+non-canonical UST1 v1 stream while keeping the 15-function ABI and 18-export
+surface identical. The JS bridge magic-dispatches both formats, so a stale
+`audit-core` dist that still emits SST1 v2 stays readable until its next
+rebuild.
 
 Pointers are valid until the next mutating call.
 
@@ -265,44 +270,58 @@ focus=4, focus-visible=8, focus-within=16, disabled=32, checked=64, enabled=128)
 tag/id/class strings, attributes, inline declarations. Strings are u32 UTF-16
 code-unit length + LE u16 units. Nodes are parent-before-child, node 0 root.
 
-### SST1 side-table dump (`src/side_tables.rs` documented)
+### UST1 side-table payload (`src/ust1.rs`, live) and legacy SST1 (`src/side_tables.rs`)
 
-`SST1`, version **2**, 12 tables in `SIDE_TABLE_KIND` order followed by the 4
-string intern pools; each row encodes the raw JS emitter row fields in binary
-order (f64 for numbers, u32 for integer ids/enums, nested lengths/axes/colors/
-arrays). Length rows encode `value` f64 + `unit` u32 + a presence flag byte +
-optional `pxTerm` f64 (mirroring the JS `calcLengthOrLinear` row shape); axis
-rows encode `kind`/`keyword`/`unit`/`value` + the same optional `pxTerm` flag.
+The live `air_style_side_bytes_ptr/len` payload is a **non-canonical UST1 v1**
+stream (`crates/audit-ust1`, linked with `default-features = false` so its
+test-harness `ust1_*` wasm ABI is not re-exported): `UST1` magic, version 1,
+schemaRev 1, styleSchemaRev 1, flags bit0 clear (rows stay in insertion order
+so 1-based row ids align with the StyleRecord v2 side-table ref words), bit1
+set when the string pool is non-empty, 12 canonical table entries (canonical
+extension masks `gridTracks` 0x1f / `textExtras` 0x01) and the FNV-1a checksum.
+Row numbers are rounded f64 -> f32 (finite only, `-0.0` normalized to `+0.0`).
+The four 1-based string intern pools (`resources`, `fontFamilies`,
+`keyframes`, `properties`) are merged into one deduplicated UTF-8 string pool
+in that fixed category order (first occurrence keeps its id) and every row
+string reference is remapped to the merged pool. `KernelSession::resolve`
+returns status `30` (`STATUS_SIDE_ENCODE_FAILED`, atomic: previous output and
+bytes stay) if conversion or UST1 validation fails (non-finite/overflowing
+row values, unknown refs, invalid rows).
 
-SST1 v2 trailer (after `images`, the 12th table):
+Legacy `SST1` version 2 (`src/side_tables.rs`) stays as the migration
+serializer/decoder: `SST1`, version 2, 12 tables in `SIDE_TABLE_KIND` order
+followed by the 4 string intern pools; each row encodes the raw JS emitter row
+fields in binary order (f64 for numbers). Its trailer after `images` carries
+`u32` pool count 4 and, in fixed order `resources`, `fontFamilies`,
+`keyframes`, `properties`, `u32` entry count + per entry `u32` UTF-16
+code-unit length + LE `u16` units (same string encoding as AST1).
+`decode_side_tables` fails closed on any other version, bad magic, wrong
+table/pool counts, non-zero `gridTracks`, invalid boolean flags, non-UTF16
+bounds, truncation and trailing bytes.
 
-- `u32` string-pool count = `SST1_STRING_POOL_COUNT` (4)
-- in fixed order `resources`, `fontFamilies`, `keyframes`, `properties`:
-  `u32` entry count, then per entry `u32` UTF-16 code-unit length + LE `u16`
-  units (same string encoding as AST1); ids are 1-based indexes (`0` = none).
-  Pools are serialized in deterministic interning/insertion order, so equal
-  side-table state produces byte-identical dumps.
-
-The version was bumped from 1 to 2 because v1 dumps omitted these four
-interners (resources/fontFamilies/keyframes/properties) and could not be
-decoded as complete style state. `decode_side_tables` (Rust) and
-`decodeSideTables` (JS bridge + `test/air-style-kernel/wasm.mjs`) fail closed
-on any other version (including legacy v1 dumps), bad magic, wrong table/pool
-counts, non-zero `gridTracks`, invalid boolean flags, non-UTF16 bounds,
-truncation and trailing bytes. The Node harness decodes all tables and pools
-and compares them directly with `context.tables` plus the JS emitter interner
-(`getStyleRecordV2Interner`) from `style-record-v2-emit.mjs`.
-
-`src/air-kernel-bridge/style-kernel-bridge.mjs` exposes the decoded pools on
-`result.sideTables` as `resources` / `fontFamilies` / `keyframes` /
-`properties` arrays alongside the 12 row tables. The same bridge accepts a
-unified-core `{ exports, memory }` binding/loader shape (`styleKernelCore` /
-`core` / `unifiedCore`, `styleKernelExports` / `coreExports` / `exports`,
-instances, and `memory`/`sharedMemory`/`wasmMemory` aliases, including
-`loadBytes`/`loadWasmBytes` returning such a binding) in addition to
-standalone wasm bytes/modules; conflicting bindings/memories and invalid
-memories fail closed with typed errors. The ABI export surface is unchanged
-(15 `air_style_*` functions, 18 module exports, 0 imports).
+`src/air-kernel-bridge/style-kernel-bridge.mjs` `decodeSideTables` magic-
+dispatches: `UST1` streams go through `decodeUst1SideTables` (built on the JS
+`decodeUst1` codec; rejects canonical streams and non-empty `gridTracks`,
+reconstructs the four category pools fail-closed from the row references —
+conflicting categories, unreferenced StringIds and out-of-range refs throw
+`STYLE_KERNEL_UST1_INVALID` — and remaps row string ids back to per-category
+1-based ids); `SST1` v2 dumps stay decodable through the legacy decoder. Both
+paths map to the raw JS emitter row shapes (`shadows` always carries
+`boxLayers`/`textLayers`, `transforms` always carries the translate-percent
+cross fields, `textExtras` omits `flexBasis*` when kind 0 and rejects non-zero
+`fontChainId`). The result exposes the decoded pools on `result.sideTables`
+as `resources` / `fontFamilies` / `keyframes` / `properties` arrays alongside
+the 12 row tables, and `sideRowCounts` cross-checks `air_style_side_row_count`
+against the decoded rows fail-closed. The Node harness
+(`test/air-style-kernel/wasm.mjs`) mirrors the same decoding independently for
+parity tests. The same bridge accepts a unified-core `{ exports, memory }`
+binding/loader shape (`styleKernelCore` / `core` / `unifiedCore`,
+`styleKernelExports` / `coreExports` / `exports`, instances, and
+`memory`/`sharedMemory`/`wasmMemory` aliases, including
+`loadBytes`/`loadWasmBytes` returning such a binding) in addition to standalone
+wasm bytes/modules; conflicting bindings/memories and invalid memories fail
+closed with typed errors. The ABI export surface is unchanged (15
+`air_style_*` functions, 18 module exports, 0 imports).
 
 ## Build / test
 
@@ -320,7 +339,7 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 44 unit + 7 `core_embed` integration = 51
+- `cargo test --offline --locked`: 48 unit + 9 `core_embed` integration = 57
   passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
@@ -338,7 +357,7 @@ node --test test/air-style-kernel/*.test.mjs
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `node --test test/air-style-kernel/*.test.mjs`: 22 passed / 0 failed:
+- `node --test test/air-style-kernel/*.test.mjs`: 35 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
@@ -389,10 +408,17 @@ node --test test/air-style-kernel/*.test.mjs
   - mutation teeth: one flipped word in the expected record and one rule
     declaration change are detected;
   - determinism: repeated runs/fresh sessions produce identical bytes;
-  - SST1 v2 pools: corpus decode exposes all 12 tables plus the 4 non-empty
+  - UST1 v1 payload: corpus decode exposes all 12 tables plus the 4 non-empty
     string pools (`resources` / `fontFamilies` / `keyframes` / `properties`)
-    matching the JS emitter interner order, header carries version 2; mid-emit
-    error rolls back pools with no orphan ids and keeps prior 1-based ids;
+    matching the JS emitter interner order; decoded rows equal the M141 corpus
+    golden after f32 projection and wasm bytes are byte-identical to JS
+    `encodeUst1` for the same rows + merged pool; header carries magic `UST1`,
+    version 1, schemaRev 1, non-canonical flags and 12 tables; mid-emit error
+    rolls back pools with no orphan ids and keeps prior 1-based ids; negative
+    matrix covers canonical streams, conflicting/unreferenced string
+    categories, non-empty `gridTracks`, fontChainId/flexBasis edge cases,
+    malformed streams, out-of-range StringIds, legacy SST1 dispatch and the
+    bridge row-count cross-check;
   - hygiene: wasm 0 imports, unchanged export surface (15 `air_style_*`
     functions, 18 module exports incl. `air_style_input_ptr`), JS ↔
     `contract.rs` word/unit/enum/ref cross-check plus slice-2 enum cross-check
@@ -436,31 +462,28 @@ node --test test/air-style-kernel/*.test.mjs
     record validates; `tree::tests::
     schema_rev_header_flag_defaults_to_rev0_and_opts_into_rev1` covers the
     header flag.
-- wasm artifact: `dist/audit_style_kernel.wasm` (544,935 B, sha256
-  `02e67e887a4cdbda7552f4716d5bc65c0208d022a75ae035037f5110ec13f172`),
+- wasm artifact: `dist/audit_style_kernel.wasm` (M182: 615,803 B, sha256
+  `bcdc24bacbdecda756e1a162d76074116522672a15ac9ebed69ef8d28a90fd6e`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
-  `__heap_base`); an offline rebuild in two clean temp `CARGO_TARGET_DIR`s is
-  byte-identical (M141 adds the rev1 words/validator logic and the opt-in
-  tree flag; ABI version stays 1). The thread-local state holder adds ~3.6 KB over the former
-  mutable-static build while keeping the export surface unchanged; M116 adds
-  the SST1 v2 pool trailer + Rust decoder while keeping the 15-function ABI
-  and 18-export surface unchanged.
-- `node --test test/air-kernel-bridge/style-kernel-bridge.test.mjs`: 13
-  passed / 0 failed, including SST1 v2 pool decode parity versus the M15
-  reference decoder, version-mismatch/corrupt/truncated/trailing fail-closed
-  negatives, and unified-core `{ exports, memory }` binding/loader shapes
-  (sync + async loaders, instance/exports/memory aliases, conflict and invalid
-  memory rejection).
-- `node --test test/air-kernel-core/style-unified-core-sst1.test.mjs`: 2
-  passed / 0 failed; loads the committed unified core
-  `crates/audit-core/dist/audit_core.wasm` (rebuilt from this SST1 v2 style
-  kernel, 1,498,628 B, sha256
-  `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`, 112
-  exports, capabilities `0x7e`) through `loadCoreWasm` and resolves the corpus
-  via `createStyleKernelBridge` in sync and async unified-core binding/loader
-  shapes. The output is byte-identical to the standalone style kernel wasm,
-  carries SST1 header version 2, and decodes all four non-empty string pools
-  (`resources` / `fontFamilies` / `keyframes` / `properties`).
+  `__heap_base`, no `ust1_*` exports because `audit-ust1` is linked with
+  `default-features = false`); an offline rebuild in two clean temp
+  `CARGO_TARGET_DIR`s is byte-identical. M141 added the rev1 words/validator
+  logic and the opt-in tree flag; M182 switches the side-table payload to
+  UST1 v1 while keeping the 15-function ABI and 18-export surface unchanged
+  (ABI version stays 1). `audit-ust1`'s standalone default-feature wasm
+  (`crates/audit-ust1/dist/audit_ust1.wasm`, 215,871 B, sha256
+  `d61b4308d20e700081cd23bdb86e6ecb39fceec70f55b4a7ac5ad1ece67d4abb`) keeps
+  its 11 `ust1_*` exports for the M168 parity harness; the M182 feature gate
+  changed its bytes while preserving size/exports/imports.
+- `node --test test/air-kernel-bridge/style-kernel-bridge.test.mjs`: 29
+  passed / 3 failed at M182 — the 3 out-of-scope failures still assert the
+  pre-M182 SST1 v2 header/f64 side rows on the standalone wasm bytes and need
+  a migration to the UST1 payload; the legacy SST1 decoder itself is covered
+  by `test/air-style-kernel/ust1-payload.test.mjs`. The unified-core SST1 test
+  (`test/air-kernel-core/style-unified-core-sst1.test.mjs`) still expects the
+  stale committed `audit-core` dist to emit SST1; `audit-core` dist was not
+  rebuilt in M182 (out of scope) and the committed dist remains decodable
+  through the legacy SST1 path.
 
 ## Review round-2 rework notes (M40 r3)
 

@@ -37,6 +37,8 @@ import { loadWasmBytes, WASM_PATH } from './wasm.mjs';
 import {
   STYLE_KERNEL_SST1_STRING_POOL_COUNT,
   STYLE_KERNEL_SST1_VERSION,
+  STYLE_KERNEL_UST1_MAGIC,
+  STYLE_KERNEL_UST1_VERSION,
 } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
 
 const CONTRACT_RS = readFileSync(
@@ -109,6 +111,41 @@ test('M15 wasm artifact: exists, valid module, 0 imports, air_style_* exports on
   assert.ok(rustPoolCount, 'side_tables.rs must declare SST1_STRING_POOL_COUNT');
   assert.equal(Number(rustPoolCount[1]), STYLE_KERNEL_SST1_STRING_POOL_COUNT);
   assert.equal(STYLE_KERNEL_SST1_STRING_POOL_COUNT, 4);
+  // M182: the live side-table payload is a non-canonical UST1 v1 stream; the
+  // bridge UST1 constants stay pinned against crates/audit-ust1.
+  const UST1_CONSTANTS_RS = readFileSync(
+    new URL('../../crates/audit-ust1/src/constants.rs', import.meta.url),
+    'utf8',
+  ).replace(/\r\n?/g, '\n');
+  const rustUst1Version = /pub const UST1_VERSION: u32 = (\d+);/.exec(UST1_CONSTANTS_RS);
+  assert.ok(rustUst1Version, 'audit-ust1 constants.rs must declare UST1_VERSION');
+  assert.equal(Number(rustUst1Version[1]), STYLE_KERNEL_UST1_VERSION);
+  assert.equal(STYLE_KERNEL_UST1_VERSION, 1);
+  assert.equal(STYLE_KERNEL_UST1_MAGIC, 'UST1');
+  assert.ok(UST1_CONSTANTS_RS.includes('pub const UST1_MAGIC_BYTES: [u8; 4] = *b"UST1";'));
+  const STYLE_CARGO_TOML = readFileSync(
+    new URL('../../crates/audit-style-kernel/Cargo.toml', import.meta.url),
+    'utf8',
+  ).replace(/\r\n?/g, '\n');
+  assert.ok(
+    STYLE_CARGO_TOML.includes('audit-ust1 = { path = "../audit-ust1", default-features = false }'),
+    'audit-style-kernel must depend on audit-ust1 via path dependency with the wasm ABI disabled',
+  );
+  const UST1_CARGO_TOML = readFileSync(
+    new URL('../../crates/audit-ust1/Cargo.toml', import.meta.url),
+    'utf8',
+  ).replace(/\r\n?/g, '\n');
+  assert.ok(UST1_CARGO_TOML.includes('[features]'), 'audit-ust1 must declare features');
+  assert.ok(UST1_CARGO_TOML.includes('default = ["wasm-abi"]'), 'audit-ust1 default feature keeps the wasm ABI');
+  assert.ok(UST1_CARGO_TOML.includes('wasm-abi = []'), 'audit-ust1 wasm-abi feature');
+  const UST1_LIB_RS = readFileSync(
+    new URL('../../crates/audit-ust1/src/lib.rs', import.meta.url),
+    'utf8',
+  ).replace(/\r\n?/g, '\n');
+  assert.ok(
+    UST1_LIB_RS.includes('#[cfg(feature = "wasm-abi")]\n#[allow(unsafe_code)]\npub mod wasm_abi;'),
+    'audit-ust1 wasm_abi module must be gated by the wasm-abi feature',
+  );
   assert.ok(bytes.length < 2 * 1024 * 1024, `PoC wasm size budget (actual ${bytes.length} B)`);
 });
 

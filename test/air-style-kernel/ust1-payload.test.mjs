@@ -1,0 +1,431 @@
+/**
+ * M182: non-canonical UST1 v1 side-table payload (style kernel).
+ *
+ * Covers the magic-dispatching `decodeSideTables` (UST1 live payload, legacy
+ * SST1 v2 migration path), the four-pool reconstruction from the merged UST1
+ * string pool, f32 row projection, and the fail-closed negative matrix
+ * (canonical streams, conflicting/unreferenced string categories, gridTracks,
+ * malformed streams, out-of-range refs, fontChainId/flexBasis edge cases) plus
+ * the ABI row-count cross-check.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+import {
+  STYLE_KERNEL_ERROR,
+  STYLE_KERNEL_STATUS,
+  STYLE_KERNEL_UST1_MAGIC,
+  STYLE_KERNEL_UST1_VERSION,
+  StyleKernelError,
+  createStyleKernelBridge,
+  decodeSideTables,
+  decodeUst1SideTables,
+  encodeTree,
+} from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
+import { encodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
+import {
+  SIDE_TABLE_KIND,
+  createSideTables,
+} from '../../src/air-contracts/style-side-tables-core.mjs';
+import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import { doc, el } from '../air-style/helpers.mjs';
+import {
+  decodeSideTables as referenceDecodeSideTables,
+  decodeUst1SideTables as referenceDecodeUst1SideTables,
+  loadWasmBytes,
+  runKernel,
+} from './wasm.mjs';
+
+const VIEWPORT = { width: 1000, height: 800 };
+
+function emptyTables() {
+  return createSideTables();
+}
+
+function emptySideTables() {
+  const out = {};
+  for (const kind of SIDE_TABLE_KIND) out[kind] = [];
+  out.resources = [];
+  out.fontFamilies = [];
+  out.keyframes = [];
+  out.properties = [];
+  return out;
+}
+
+function unsetLength() {
+  return { value: 0, unit: 0 };
+}
+
+function unsetAxis() {
+  return { kind: 0, keyword: 0, unit: 0, value: 0 };
+}
+
+function imageRow(resourceId) {
+  return {
+    resourceId,
+    intrinsicWidth: 0,
+    intrinsicHeight: 0,
+    objectFit: 0,
+    objectPositionX: unsetAxis(),
+    objectPositionY: unsetAxis(),
+  };
+}
+
+function textExtrasRow(overrides = {}) {
+  return {
+    hasTextStroke: false,
+    textStrokeWidth: 0,
+    textStrokeColor: [0, 0, 0, 0],
+    hasTextFillColor: false,
+    textFillColor: [0, 0, 0, 0],
+    fontVariantNumericMask: 1,
+    fontFamilyId: 0,
+    fontStyle: 1,
+    whiteSpace: 1,
+    wordBreak: 1,
+    overflowWrap: 1,
+    ...overrides,
+  };
+}
+
+function animationEntry(kind, keyframesRef, propertyId) {
+  return {
+    entryKind: kind,
+    keyframesRef,
+    propertyId,
+    duration: 0,
+    delay: 0,
+    easingKind: 0,
+    easingKeyword: 0,
+    bezierX1: 0,
+    bezierY1: 0,
+    bezierX2: 0,
+    bezierY2: 0,
+    stepsCount: 0,
+    stepsPosition: 0,
+    iterationKind: 0,
+    iterationCount: 0,
+    direction: 0,
+    fillMode: 0,
+    playState: 0,
+    easingStops: [],
+  };
+}
+
+function shadowRow() {
+  return {
+    target: 1,
+    layers: [{
+      offsetX: 1,
+      offsetY: 2,
+      blur: 3,
+      spread: 4,
+      color: [0, 0, 0, 1],
+      inset: false,
+    }],
+  };
+}
+
+function transformRow() {
+  return {
+    matrix: [1, 0, 0, 1, 0, 0],
+    originX: unsetLength(),
+    originY: unsetLength(),
+    originZ: unsetLength(),
+    translatePercentX: 0,
+    translatePercentY: 0,
+    perspective: unsetLength(),
+  };
+}
+
+function smallTables() {
+  const tables = emptyTables();
+  tables.images.push(imageRow(1), imageRow(2));
+  tables.filters.push({
+    steps: [{
+      kind: 10,
+      value: 0,
+      resourceId: 1,
+      shadowRef: 0,
+      offsetX: 0,
+      offsetY: 0,
+      blur: 0,
+      color: [0, 0, 0, 0],
+    }],
+  });
+  tables.textExtras.push(textExtrasRow({ fontFamilyId: 3 }));
+  tables.animations.push({
+    entries: [animationEntry(1, 4, 0), animationEntry(2, 0, 5)],
+  });
+  tables.shadows.push(shadowRow());
+  tables.transforms.push(transformRow());
+  return tables;
+}
+
+function smallStrings() {
+  return ['a.png', 'b.png', 'Arial', 'spin', 'opacity'];
+}
+
+function f32(value) {
+  const rounded = Math.fround(value);
+  return rounded === 0 ? 0 : rounded;
+}
+
+function fnv1a32(bytes) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = (i >= 56 && i < 60) ? 0 : bytes[i];
+    hash = Math.imul(hash ^ b, 0x01000193) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function patchWordsAndChecksum(bytes, patches) {
+  const out = bytes.slice();
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  for (const [word, value] of patches) view.setUint32(word * 4, value >>> 0, true);
+  view.setUint32(14 * 4, 0, true);
+  view.setUint32(14 * 4, fnv1a32(out), true);
+  return out;
+}
+
+function expectUst1Invalid(fn, pattern) {
+  assert.throws(fn, (err) => {
+    assert.ok(err instanceof StyleKernelError, `expected StyleKernelError, got ${err && err.name}`);
+    assert.equal(err.code, STYLE_KERNEL_ERROR.UST1_INVALID);
+    if (pattern) assert.match(err.message, pattern);
+    return true;
+  });
+}
+
+function expectSst1Invalid(fn, pattern) {
+  assert.throws(fn, (err) => {
+    assert.ok(err instanceof StyleKernelError, `expected StyleKernelError, got ${err && err.name}`);
+    assert.equal(err.code, STYLE_KERNEL_ERROR.SST1_INVALID);
+    if (pattern) assert.match(err.message, pattern);
+    return true;
+  });
+}
+
+function legacyEmptySst1() {
+  const bytes = new Uint8Array(12 + 12 * 4 + 4 + 4 * 4);
+  bytes.set([0x53, 0x53, 0x54, 0x31], 0);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  view.setUint32(4, 2, true);
+  view.setUint32(8, 12, true);
+  view.setUint32(12 + 12 * 4, 4, true);
+  return bytes;
+}
+
+function emptyKernelInputs() {
+  const rules = encodePrecompiledRules({ version: 1, rules: [] });
+  const root = doc([el('div', { className: 'x' })]);
+  return { rules, tree: encodeTree(root, { viewport: VIEWPORT }) };
+}
+
+test('M182 empty kernel emits non-canonical UST1 v1 with no pool and JS encodeUst1 byte parity', async () => {
+  const { rules, tree } = emptyKernelInputs();
+  const run = await runKernel(rules, tree);
+  assert.equal(run.status, 0);
+  assert.equal(String.fromCharCode(...run.sideBytes.slice(0, 4)), STYLE_KERNEL_UST1_MAGIC);
+  const view = new DataView(run.sideBytes.buffer, run.sideBytes.byteOffset, run.sideBytes.byteLength);
+  assert.equal(view.getUint32(4, true), STYLE_KERNEL_UST1_VERSION);
+  assert.equal(view.getUint32(8, true), 1, 'schemaRev');
+  assert.equal(view.getUint32(12, true), 1, 'styleSchemaRev');
+  assert.equal(view.getUint32(16, true), 0, 'no pool, non-canonical flags');
+  assert.equal(view.getUint32(20, true), 88, 'totalWords for 12 empty tables');
+  assert.equal(view.getUint32(24, true), 0, 'styleCount');
+  assert.equal(view.getUint32(28, true), 12, 'tableCount');
+  assert.equal(view.getUint32(32, true), 0, 'stringCount');
+  assert.equal(view.getUint32(44, true), 16, 'tableDirOffsetWords');
+  assert.equal(view.getUint32(48, true), 72, 'tableDirWordCount');
+  assert.equal(run.sideBytes.length, 88 * 4);
+
+  const expected = emptySideTables();
+  assert.deepEqual(run.sideTables, expected);
+  assert.deepEqual(decodeSideTables(run.sideBytes), expected);
+  assert.deepEqual(decodeUst1SideTables(run.sideBytes), expected);
+  assert.deepEqual(referenceDecodeSideTables(run.sideBytes), expected);
+  assert.deepEqual(referenceDecodeUst1SideTables(run.sideBytes), expected);
+
+  const jsBytes = encodeUst1(emptyTables(), { strings: [], styleCount: 0, canonical: false });
+  assert.deepEqual(Array.from(jsBytes), Array.from(run.sideBytes));
+});
+
+test('M182 decodeSideTables keeps the legacy SST1 v2 migration path', () => {
+  const empty = legacyEmptySst1();
+  const expected = emptySideTables();
+  assert.deepEqual(decodeSideTables(empty), expected);
+
+  const badVersion = empty.slice();
+  new DataView(badVersion.buffer, badVersion.byteOffset, badVersion.byteLength).setUint32(4, 1, true);
+  expectSst1Invalid(() => decodeSideTables(badVersion), /unsupported SST1 version 1/);
+
+  expectSst1Invalid(() => decodeSideTables(new Uint8Array([0x58, 0x58, 0x58, 0x58])), /bad magic/);
+  expectSst1Invalid(() => decodeSideTables(empty.slice(0, 3)), /truncated/);
+  const trailing = new Uint8Array(empty.length + 1);
+  trailing.set(empty);
+  expectSst1Invalid(() => decodeSideTables(trailing), /trailing bytes/);
+  expectUst1Invalid(() => decodeUst1SideTables(empty), /bad UST1 magic|magic/);
+});
+
+test('M182 UST1 decoder maps rows and reconstructs the four pools with local ids', () => {
+  const tables = smallTables();
+  const strings = smallStrings();
+  const bytes = encodeUst1({ tables, strings, styleCount: 0 }, { canonical: false });
+  const decoded = decodeUst1SideTables(bytes);
+  assert.deepEqual(decoded.resources, ['a.png', 'b.png']);
+  assert.deepEqual(decoded.fontFamilies, ['Arial']);
+  assert.deepEqual(decoded.keyframes, ['spin']);
+  assert.deepEqual(decoded.properties, ['opacity']);
+  assert.deepEqual(decoded.images.map((row) => row.resourceId), [1, 2]);
+  assert.deepEqual(decoded.filters[0].steps.map((step) => step.resourceId), [1]);
+  assert.equal(decoded.textExtras[0].fontFamilyId, 1);
+  assert.equal(decoded.animations[0].entries[0].keyframesRef, 1);
+  assert.equal(decoded.animations[0].entries[0].propertyId, 0);
+  assert.equal(decoded.animations[0].entries[1].keyframesRef, 0);
+  assert.equal(decoded.animations[0].entries[1].propertyId, 1);
+  assert.equal(decoded.shadows[0].boxLayers, 0);
+  assert.equal(decoded.shadows[0].textLayers, 0);
+  assert.equal(decoded.transforms[0].translatePercentCrossX, 0);
+  assert.equal(decoded.transforms[0].translatePercentCrossY, 0);
+  assert.equal(decoded.transforms[0].matrix[0], 1);
+
+  assert.deepEqual(decoded, referenceDecodeUst1SideTables(bytes));
+  assert.deepEqual(decoded, decodeSideTables(bytes));
+  assert.deepEqual(decoded, referenceDecodeSideTables(bytes));
+
+  // f32 projection: 0.1 row values come back as Math.fround(0.1).
+  const tablesF32 = emptyTables();
+  tablesF32.shadows.push({
+    target: 1,
+    layers: [{
+      offsetX: 0.1,
+      offsetY: 0.2,
+      blur: 0.3,
+      spread: 0,
+      color: [0, 0, 0, 1],
+      inset: false,
+    }],
+  });
+  const f32Bytes = encodeUst1({ tables: tablesF32, strings: [], styleCount: 0 }, { canonical: false });
+  const f32Decoded = decodeUst1SideTables(f32Bytes);
+  assert.equal(f32Decoded.shadows[0].layers[0].offsetX, f32(0.1));
+  assert.equal(f32Decoded.shadows[0].layers[0].offsetY, f32(0.2));
+  assert.equal(f32Decoded.shadows[0].layers[0].blur, f32(0.3));
+});
+
+test('M182 UST1 decoder fails closed on canonical streams, string category conflicts and unreferenced strings', () => {
+  const tables = smallTables();
+  const strings = smallStrings();
+  const canonical = encodeUst1({ tables, strings, styleCount: 0 }, { canonical: true });
+  expectUst1Invalid(() => decodeUst1SideTables(canonical), /canonical/);
+  expectUst1Invalid(() => decodeSideTables(canonical), /canonical/);
+
+  const conflictTables = emptyTables();
+  conflictTables.images.push(imageRow(1));
+  conflictTables.textExtras.push(textExtrasRow({ fontFamilyId: 1 }));
+  const conflict = encodeUst1({ tables: conflictTables, strings: ['shared'], styleCount: 0 }, { canonical: false });
+  expectUst1Invalid(() => decodeUst1SideTables(conflict), /conflicting categories/);
+
+  const unreferencedTables = emptyTables();
+  unreferencedTables.images.push(imageRow(1));
+  const unreferenced = encodeUst1(
+    { tables: unreferencedTables, strings: ['used', 'unused'], styleCount: 0 },
+    { canonical: false },
+  );
+  expectUst1Invalid(() => decodeUst1SideTables(unreferenced), /not referenced/);
+
+  const golden = JSON.parse(readFileSync(
+    new URL('../air-ust1/golden/rich-all-tables.json', import.meta.url),
+    'utf8',
+  ));
+  const goldenBytes = Buffer.from(golden.ust1.nonCanonical.base64, 'base64');
+  expectUst1Invalid(() => decodeUst1SideTables(new Uint8Array(goldenBytes)), /gridTracks/);
+});
+
+test('M182 UST1 decoder rejects fontChainId, flexBasis edge cases and malformed streams', () => {
+  const fontChainTables = emptyTables();
+  fontChainTables.textExtras.push(textExtrasRow({ fontChainId: 1 }));
+  const fontChain = encodeUst1({ tables: fontChainTables, strings: [], styleCount: 0 }, { canonical: false });
+  expectUst1Invalid(() => decodeUst1SideTables(fontChain), /fontChainId/);
+
+  const flexTables = emptyTables();
+  flexTables.textExtras.push(textExtrasRow({ flexBasisKind: 0, flexBasisValue: 5, flexBasisPxTerm: 0 }));
+  const flex = encodeUst1({ tables: flexTables, strings: [], styleCount: 0 }, { canonical: false });
+  expectUst1Invalid(() => decodeUst1SideTables(flex), /flexBasisKind 0/);
+
+  const baseTables = emptyTables();
+  baseTables.images.push(imageRow(1));
+  const base = encodeUst1({ tables: baseTables, strings: ['x'], styleCount: 0 }, { canonical: false });
+  assert.deepEqual(decodeUst1SideTables(base).images[0].resourceId, 1);
+
+  expectUst1Invalid(() => decodeSideTables(base.slice(0, base.length - 4)), /truncated|mismatch|totalWords/);
+  const trailing = new Uint8Array(base.length + 4);
+  trailing.set(base);
+  expectUst1Invalid(() => decodeSideTables(trailing), /trailing|mismatch|totalWords/);
+  const badChecksum = base.slice();
+  badChecksum[base.length - 8] ^= 0x01;
+  expectUst1Invalid(() => decodeSideTables(badChecksum), /checksum/);
+  const badVersion = patchWordsAndChecksum(base, [[1, 2]]);
+  expectUst1Invalid(() => decodeSideTables(badVersion), /UST1 version 2/);
+
+  // Patch the images row StringId to an out-of-range value with a repaired
+  // checksum: the UST1 codec must reject the reference before category mapping.
+  const view = new DataView(base.buffer, base.byteOffset, base.byteLength);
+  const imagesIndex = SIDE_TABLE_KIND.indexOf('images');
+  const rowsOffset = view.getUint32((16 + imagesIndex * 6 + 5) * 4, true);
+  const outOfRange = patchWordsAndChecksum(base, [[rowsOffset, 2]]);
+  expectUst1Invalid(() => decodeUst1SideTables(outOfRange), /out of range|reference/);
+
+  const badMagic = base.slice();
+  badMagic[0] = 0x58;
+  expectSst1Invalid(() => decodeSideTables(badMagic), /bad magic/);
+});
+
+test('M182 bridge row-count cross-check fails closed when wasm counts disagree with the UST1 decode', async () => {
+  const { rules, tree } = emptyKernelInputs();
+  const { instance } = await WebAssembly.instantiate(loadWasmBytes(), {});
+  const real = instance.exports;
+  let called = false;
+  const wrapped = {};
+  for (const name of [
+    'memory',
+    'air_style_abi_version',
+    'air_style_session_new',
+    'air_style_session_free',
+    'air_style_input_ensure',
+    'air_style_input_ptr',
+    'air_style_register_rules',
+    'air_style_set_tree',
+    'air_style_resolve',
+    'air_style_node_count',
+    'air_style_styles_ptr',
+    'air_style_errors_ptr',
+    'air_style_recomputed_count',
+    'air_style_side_bytes_ptr',
+    'air_style_side_bytes_len',
+  ]) {
+    wrapped[name] = real[name];
+  }
+  wrapped.air_style_side_row_count = (handle, kind) => {
+    called = true;
+    return kind === 0 ? 3 : real.air_style_side_row_count(handle, kind);
+  };
+  const bridge = createStyleKernelBridge({ wasmExports: wrapped });
+  assert.throws(
+    () => bridge.resolve({ rules, tree, allowNodeErrors: true }),
+    (err) => {
+      assert.ok(err instanceof StyleKernelError);
+      assert.equal(err.code, STYLE_KERNEL_ERROR.ABI_VIOLATION);
+      assert.match(err.message, /side-table row count mismatch/);
+      assert.deepEqual(err.details, { kind: 0, table: 'gradients', wasmCount: 3, decodedCount: 0 });
+      return true;
+    },
+  );
+  assert.ok(called, 'bridge consulted air_style_side_row_count');
+  assert.equal(STYLE_KERNEL_STATUS.SIDE_ENCODE_FAILED, 30);
+});
