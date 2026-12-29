@@ -4,7 +4,9 @@
 // Unlike core-gate.test.mjs (which drives the gate against hand-built
 // synthetic modules plus the four standalone kernel dists), this file
 // pins the *current* audit-core dist bytes end to end:
-//   exports 112, imports 0, memory 1, capabilities 0x7e, deterministic report.
+//   exports 112, imports 0, memory 1, capabilities 0x7e, deterministic report,
+//   plus the committed brotli twin audit_core.wasm.br (M173: present and
+//   round-tripping in both auto and required modes).
 //
 // The static pass proves the byte-level structure (magic/version, zero
 // imports, single memory32, exact 112-export pin, section order / index
@@ -19,6 +21,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { brotliDecompressSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -28,11 +31,14 @@ import {
   formatReport,
   parseWasm,
 } from '../../tools/air-core-gate/core-gate.mjs';
+import { validateCoreManifest } from '../../tools/wasm-pack/core-pack.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
 const CORE_DIST = path.join(AUDIT_DIR, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
+const CORE_BR_DIST = `${CORE_DIST}.br`;
 const CORE_DIST_LABEL = 'audit_core.wasm';
+const CORE_BR_LABEL = 'audit_core.wasm.br';
 
 // Pinned for core ABI version 1 (crates/audit-core/src/lib.rs):
 // bits 1..6 = layout | style | render-plan | font | shared-memory |
@@ -55,11 +61,21 @@ function readCoreDist() {
   return bytes;
 }
 
-test('M147 core dist pin: gate passes on the real audit_core.wasm (exports 112, imports 0, memory 1)', async () => {
+function readCoreBrDist() {
+  assert.equal(fs.existsSync(CORE_BR_DIST), true, `committed core brotli twin must exist: ${CORE_BR_DIST}`);
+  const bytes = fs.readFileSync(CORE_BR_DIST);
+  assert.ok(bytes.length > 0, 'committed core brotli twin must be non-empty');
+  return bytes;
+}
+
+test('M173 core dist pin: gate passes on the real audit_core.wasm (exports 112, imports 0, memory 1) with committed brotli twin', async () => {
   const bytes = readCoreDist();
+  const brBytes = readCoreBrDist();
   const report = await evaluateCoreGate(bytes, {
     inputLabel: CORE_DIST_LABEL,
     brMode: 'auto',
+    brBytes,
+    brLabel: CORE_BR_LABEL,
     probeAbi: true,
   });
 
@@ -122,11 +138,20 @@ test('M147 core dist pin: gate passes on the real audit_core.wasm (exports 112, 
     Object.keys(PINNED_EXPORT_COUNTS_BY_NAMESPACE).sort(),
   );
 
-  // No brotli twin is committed next to the dist today; auto mode accepts
-  // its absence explicitly (the twin, if added later, must round-trip).
+  // M173: the brotli twin is committed next to the dist and must
+  // round-trip to the exact committed wasm bytes in auto mode.
+  assert.equal(fs.existsSync(CORE_BR_DIST), true, 'M173 committed .wasm.br twin must exist');
   assert.equal(report.brTwin.mode, 'auto');
-  assert.equal(report.brTwin.status, 'absent');
-  assert.equal(fs.existsSync(`${CORE_DIST}.br`), false, 'pin assumes no committed .wasm.br twin');
+  assert.equal(report.brTwin.label, CORE_BR_LABEL);
+  assert.equal(report.brTwin.status, 'ok');
+  assert.equal(report.brTwin.roundTripOk, true);
+  assert.equal(report.brTwin.bytes, brBytes.length);
+  assert.equal(report.brTwin.compressedBytes, brBytes.length);
+  assert.equal(report.brTwin.decompressedBytes, bytes.length);
+  assert.equal(report.brTwin.originalBytes, bytes.length);
+  assert.ok(brBytes.length < bytes.length, 'brotli twin must be smaller than the raw wasm');
+  // Independent round-trip: inflate the twin without the gate.
+  assert.deepEqual(brotliDecompressSync(brBytes), bytes);
 
   // Static structure is clean.
   assert.deepEqual(report.structure, {
@@ -144,7 +169,50 @@ test('M147 core dist pin: gate passes on the real audit_core.wasm (exports 112, 
   assert.match(text, /pass=true/);
   assert.match(text, /imports=0 memories=1/);
   assert.match(text, /exports expected=112 actual=112/);
+  assert.match(text, /brTwin mode=auto status=ok/);
   assert.match(text, /abiProbe status=ok abiVersion=1 capabilities=126/);
+});
+
+test('M173 core dist pin: required brotli mode passes with the committed twin and fails without it', async () => {
+  const bytes = readCoreDist();
+  const brBytes = readCoreBrDist();
+  const withTwin = await evaluateCoreGate(bytes, {
+    inputLabel: CORE_DIST_LABEL,
+    brMode: 'required',
+    brBytes,
+    brLabel: CORE_BR_LABEL,
+    probeAbi: true,
+  });
+  assert.equal(withTwin.pass, true, JSON.stringify(withTwin.failures));
+  assert.equal(withTwin.brTwin.mode, 'required');
+  assert.equal(withTwin.brTwin.status, 'ok');
+  assert.equal(withTwin.brTwin.roundTripOk, true);
+
+  // Missing twin in required mode must fail closed (mutation tooth:
+  // removing the twin bytes flips pass to false).
+  const withoutTwin = await evaluateCoreGate(bytes, {
+    inputLabel: CORE_DIST_LABEL,
+    brMode: 'required',
+    probeAbi: true,
+  });
+  assert.equal(withoutTwin.pass, false);
+  assert.equal(withoutTwin.brTwin.status, 'missing-required');
+});
+
+test('M173 core dist pin: committed .wasm.br twin round-trips and matches the core-pack manifest', () => {
+  const bytes = readCoreDist();
+  const brBytes = readCoreBrDist();
+  assert.deepEqual(brotliDecompressSync(brBytes), bytes);
+
+  const manifestPath = path.join(path.dirname(CORE_DIST), 'wasm-core-pack.manifest.json');
+  assert.equal(fs.existsSync(manifestPath), true, `committed core-pack manifest must exist: ${manifestPath}`);
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/\r\n?/g, '\n'));
+  const check = validateCoreManifest(manifest, {
+    readFile: (rel) => fs.readFileSync(path.join(path.dirname(CORE_DIST), rel)),
+    expectedBytes: bytes,
+  });
+  assert.equal(check.ok, true, JSON.stringify(check.errors));
+  assert.equal(check.roundTripVerified, true);
 });
 
 test('M147 core dist pin: ABI probe returns abiVersion 1 and capabilities 0x7e', async () => {
@@ -152,6 +220,8 @@ test('M147 core dist pin: ABI probe returns abiVersion 1 and capabilities 0x7e',
   const report = await evaluateCoreGate(bytes, {
     inputLabel: CORE_DIST_LABEL,
     brMode: 'auto',
+    brBytes: readCoreBrDist(),
+    brLabel: CORE_BR_LABEL,
     probeAbi: true,
   });
   assert.equal(report.pass, true, JSON.stringify(report.failures));
@@ -194,7 +264,10 @@ test('M147 core dist pin: hand parser agrees with WebAssembly.Module on the real
 
 test('M147 core dist pin: report is byte-for-byte deterministic across evaluations', async () => {
   const bytes = readCoreDist();
-  const opts = { inputLabel: CORE_DIST_LABEL, brMode: 'auto', probeAbi: true };
+  const brBytes = readCoreBrDist();
+  const opts = {
+    inputLabel: CORE_DIST_LABEL, brMode: 'auto', brBytes, brLabel: CORE_BR_LABEL, probeAbi: true,
+  };
   const a = await evaluateCoreGate(bytes, opts);
   const b = await evaluateCoreGate(bytes, { ...opts });
   assert.equal(a.pass, true, JSON.stringify(a.failures));
@@ -203,8 +276,11 @@ test('M147 core dist pin: report is byte-for-byte deterministic across evaluatio
 
   // The static-only verdict (no probe) must agree on pass/counts and stay
   // deterministic too, so the pin does not depend on probe instantiation.
-  const s1 = await evaluateCoreGate(bytes, { inputLabel: CORE_DIST_LABEL, brMode: 'auto' });
-  const s2 = await evaluateCoreGate(bytes, { inputLabel: CORE_DIST_LABEL, brMode: 'auto' });
+  const staticOpts = {
+    inputLabel: CORE_DIST_LABEL, brMode: 'auto', brBytes, brLabel: CORE_BR_LABEL,
+  };
+  const s1 = await evaluateCoreGate(bytes, staticOpts);
+  const s2 = await evaluateCoreGate(bytes, { ...staticOpts });
   assert.equal(s1.pass, true, JSON.stringify(s1.failures));
   assert.equal(s1.abiProbe, null);
   assert.equal(JSON.stringify(s1), JSON.stringify(s2));

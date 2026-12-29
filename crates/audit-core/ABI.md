@@ -333,24 +333,42 @@ exactly one `memory` export, `__data_end` / `__heap_base` globals, exactly
 byte-identical output. `--verify-only` verifies the committed artifact without
 building.
 
-The standalone unified-core export gate also accepts the committed artifact:
+The standalone unified-core export gate also accepts the committed artifact
+(present brotli twin `audit_core.wasm.br` round-trips in both modes):
 
 ```bash
-node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-off --probe-abi
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-auto --probe-abi
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-required --probe-abi
+node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_core.wasm --out crates/audit-core/dist
 ```
 
 ## 9. Provenance and limitations
 
-- Committed `dist/audit_core.wasm`: **1510458 B**, sha256
-  `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`,
+- Committed `dist/audit_core.wasm`: **1516513 B**, sha256
+  `c977ebad77d6d2db39ef3c4ecac667748f349d1744474b08b735951570dfccf0`,
   0 imports, 1 memory, 112 exports = the 109 function exports above +
   `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
   `air_core_capabilities() == 0x7e`. The linked style namespace emits SST1
   version 2 (12 side tables + the four string intern pools); the core was
-  rebuilt for M156 after M141 (style StyleRecord v2 rev1 emit) and M142
-  (layout rev1 consumption) changed the kernel rlibs, without changing any
-  export name or count (previous build: 1498628 B /
+  rebuilt for M173 after M158 (layout FAF1 v2 decode) and M170
+  (`audit-arena` crate extraction into `audit-core` / `audit-layout-kernel`
+  path dependencies) changed the kernel rlibs, without changing any
+  export name or count (previous build M156: 1510458 B /
+  `688341291553b3ba0c4e237476a4679d1273a7249cdf460030260bff1fa7d673`;
+  before that M116: 1498628 B /
   `087db090b399dc4b368be3c86f0be1c3a5ded6f58da604a28a1af5c3355cfd03`).
+- Committed `dist/audit_core.wasm.br`: **418902 B**, sha256
+  `31ff5909998af4c2e3de44dfd9f23051d56ed47b91c04a199b7b8f5efb13b116`
+  (brotli quality 11 / lgwin 22 / generic, ratio 0.2762 vs the raw wasm),
+  generated deterministically by
+  `node tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist/audit_core.wasm --out crates/audit-core/dist`
+  (schema `audit-wasm-core-pack/1`; manifest
+  `dist/wasm-core-pack.manifest.json` committed alongside). The twin
+  decompresses byte-identically to `dist/audit_core.wasm`;
+  `test/air-core-gate/core-dist-pin.test.mjs` pins it present +
+  round-tripping in gate `auto` and `required` modes and re-validates
+  the manifest. The twin carries no ABI surface of its own — it is a
+  byte-level compressed copy of the wasm above.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
 - Byte determinism is verified for two fresh `CARGO_TARGET_DIR` offline
