@@ -665,7 +665,7 @@ node --test test/air-style-kernel/*.test.mjs
     rebuild to pick up gridTracks rows and env() resolution.
 - wasm artifact: `dist/audit_style_kernel.wasm` (M236 rebuild with
   gridTracks emission + env() resolution: 674,783 B, sha256
-  `73cce1179d6e78cd5b0691c2eb71fe82288f95a77535b4236edf011c093e57ae`;
+  `3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec`;
   M224 provenance: 622,398 B, sha256
   `fbf2a51aad8370811ba52ea9ab1a2dbfd01257b0d2bdeac7c8ab50eb2962d26f`;
   M212 provenance: 622,688 B, sha256
@@ -679,7 +679,7 @@ node --test test/air-style-kernel/*.test.mjs
   `default-features = false`); an offline rebuild in two clean temp
   `CARGO_TARGET_DIR`s is byte-identical (re-verified for M236: two clean
   temp target dirs produced the identical 674,783 B artifact / sha256
-  `73cce1179d6e78cd5b0691c2eb71fe82288f95a77535b4236edf011c093e57ae`).
+  `3e7a69e13b07dd4a8e346c2e25d90458b58723e54d1459020debf335cb8fc2ec`).
   M212 adds the Style-slot window/alignment validation and typed
   `StyleInputError` borrow path (+1,259 B) with the export surface and
   valid-input bytes unchanged; M141 added the rev1 words/validator
