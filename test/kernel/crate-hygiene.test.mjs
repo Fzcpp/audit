@@ -45,6 +45,7 @@ test('kernel v2 ABI tests are LF-normalized', () => {
     'v2-abi-exports.test.mjs',
     'v2-abi-driver.test.mjs',
     'v2-abi-side-tables.test.mjs',
+    'v2-abi-rev1.test.mjs',
   ];
   for (const name of files) {
     const raw = readFileSync(path.join(TEST_DIR, name), 'utf8');

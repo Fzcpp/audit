@@ -501,7 +501,17 @@ pub mod typed_style_v2 {
 ///   既有 `style::length` / `cached_length` 对同一文本解析出逐 bit 相同的 f32。
 /// - 非布局区（word 86..120：绘制/字体/侧表 ref 槽）由本布局解码器忽略，不影响 [`CompiledStyle`]；
 ///   保留区（word 120..128）在 rev 0 记录中必须为 0，非 0 → [`TypedStyleError::ReservedWordNonZero`]。
-/// - word 0 为记录 schema 版本（[`TYPED_STYLE_SCHEMA_REV`] = 0）；不匹配 → [`TypedStyleError::UnsupportedSchemaRev`]。
+/// - word 0 为记录 schema 版本：rev 0（[`TYPED_STYLE_SCHEMA_REV`] = 0）沿用原槽位语义；
+///   rev 1（[`TYPED_STYLE_SCHEMA_REV_V1`] = 1）启用 word 120..125（见下表），word 126..127 仍必须为 0。
+///   其他版本 → [`TypedStyleError::UnsupportedSchemaRev`]。
+/// - rev 1 字段（M112 §3.3 / M142）：word 120 displayOverride（0 无；1..21 = `SIDE_DISPLAY_*`，
+///   与 AIRS field 1 同码表）、word 121 textOverflow（0 未设置 / 1 clip / 2 ellipsis）、
+///   word 122 verticalAlign 数值单位（0 无 / 1 px / 2 % / 3 em / 4 rem / 5 vw / 6 vh）、
+///   word 123 verticalAlign 数值 f32 bits、word 124 fontChainId（0 未设置；本阶段仅结构接受，
+///   字体链 registry 绑定与度量消费属 Stage 3 字体权威）、word 125 transformPctFlags
+///   （`TRANSFORM_PCT_MASK` 子集）。一致性校验：unit 0 要求 word 123 为 0；unit 非 0 时
+///   word 123 必须有限；displayOverride/textOverflow 越界枚举、transformPctFlags 越界位、
+///   word 126..127 非 0 一律 fail-closed。
 ///
 /// # word 0..127 分配表（JS StyleRecord v2 序列化器与 Rust ABI 共用本表）
 ///
@@ -627,20 +637,46 @@ pub mod typed_style_v2 {
 /// | 117 | `TYPED_STYLE_WORD_TEXT_STROKE_REF` | ref | 侧表引用（忽略）：textStroke |
 /// | 118 | `TYPED_STYLE_WORD_TABLE_STYLE_REF` | ref | 侧表引用（忽略）：tableStyle |
 /// | 119 | `TYPED_STYLE_WORD_IMAGE_REF` | ref | 侧表引用（忽略）：images[] |
-/// | 120 | `TYPED_STYLE_WORD_RESERVED_0` | — | 保留，rev 0 必须为 0 |
-/// | 121 | `TYPED_STYLE_WORD_RESERVED_1` | — | 保留，rev 0 必须为 0 |
-/// | 122 | `TYPED_STYLE_WORD_RESERVED_2` | — | 保留，rev 0 必须为 0 |
-/// | 123 | `TYPED_STYLE_WORD_RESERVED_3` | — | 保留，rev 0 必须为 0 |
-/// | 124 | `TYPED_STYLE_WORD_RESERVED_4` | — | 保留，rev 0 必须为 0 |
-/// | 125 | `TYPED_STYLE_WORD_RESERVED_5` | — | 保留，rev 0 必须为 0 |
-/// | 126 | `TYPED_STYLE_WORD_RESERVED_6` | — | 保留，rev 0 必须为 0 |
-/// | 127 | `TYPED_STYLE_WORD_RESERVED_7` | — | 保留，rev 0 必须为 0 |
+/// | 120 | `TYPED_STYLE_WORD_RESERVED_0` | u32 | rev 0 保留（0）；rev 1 = displayOverride（`TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE`） |
+/// | 121 | `TYPED_STYLE_WORD_RESERVED_1` | u32 | rev 0 保留（0）；rev 1 = textOverflow（`TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW`） |
+/// | 122 | `TYPED_STYLE_WORD_RESERVED_2` | u32 | rev 0 保留（0）；rev 1 = verticalAlign unit（`TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT`） |
+/// | 123 | `TYPED_STYLE_WORD_RESERVED_3` | f32 | rev 0 保留（0）；rev 1 = verticalAlign value bits（`TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE`） |
+/// | 124 | `TYPED_STYLE_WORD_RESERVED_4` | u32 | rev 0 保留（0）；rev 1 = fontChainId（`TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID`） |
+/// | 125 | `TYPED_STYLE_WORD_RESERVED_5` | u32 | rev 0 保留（0）；rev 1 = transformPctFlags（`TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS`） |
+/// | 126 | `TYPED_STYLE_WORD_RESERVED_6` | u32 | rev 0/1 保留，必须为 0 |
+/// | 127 | `TYPED_STYLE_WORD_RESERVED_7` | u32 | rev 0/1 保留，必须为 0 |
 pub const TYPED_STYLE_STRIDE_WORDS: usize = 128;
 
-/// StyleRecord v2 记录内 schema 版本（word 0）当前值。
+/// StyleRecord v2 记录内 schema 版本（word 0）：rev 0 基准版本。
 pub const TYPED_STYLE_SCHEMA_REV: u32 = 0;
 
-/// 布局解码区 word 数（word 0..86 被 `style_from_typed_words` 消费；86..120 绘制/ref，120..128 保留）。
+/// StyleRecord v2 记录内 schema 版本（word 0）：rev 1（M112 §3.3，word 120..125 启用）。
+pub const TYPED_STYLE_SCHEMA_REV_V1: u32 = 1;
+
+/// rev 1 word 120：displayOverride（0 无；1..21 = `SIDE_DISPLAY_*`）。
+pub const TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE: usize = 120;
+/// rev 1 word 121：textOverflow（0 未设置 / 1 clip / 2 ellipsis）。
+pub const TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW: usize = 121;
+/// rev 1 word 122：verticalAlign 数值单位（0 无 / 1 px / 2 % / 3 em / 4 rem / 5 vw / 6 vh）。
+pub const TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT: usize = 122;
+/// rev 1 word 123：verticalAlign 数值 f32 bits。
+pub const TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE: usize = 123;
+/// rev 1 word 124：fontChainId（0 未设置）。
+pub const TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID: usize = 124;
+/// rev 1 word 125：transformPctFlags（`TRANSFORM_PCT_MASK` 子集）。
+pub const TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS: usize = 125;
+/// rev 1 word 126：保留，必须为 0。
+pub const TYPED_STYLE_REV1_WORD_RESERVED_0: usize = 126;
+/// rev 1 word 127：保留，必须为 0。
+pub const TYPED_STYLE_REV1_WORD_RESERVED_1: usize = 127;
+/// rev 1 word 121 textOverflow：未设置。
+pub const TYPED_STYLE_TEXT_OVERFLOW_UNSET: u32 = 0;
+/// rev 1 word 121 textOverflow：`clip`。
+pub const TYPED_STYLE_TEXT_OVERFLOW_CLIP: u32 = 1;
+/// rev 1 word 121 textOverflow：`ellipsis`。
+pub const TYPED_STYLE_TEXT_OVERFLOW_ELLIPSIS: u32 = 2;
+
+/// 布局解码区 word 数（word 0..86 被 `style_from_typed_words` 消费；86..120 绘制/ref，120..128 rev 0 保留 / rev 1 扩展）。
 pub const TYPED_STYLE_LAYOUT_WORDS: usize = 86;
 
 /// word 0: 记录 schema 版本（必须等于 [`TYPED_STYLE_SCHEMA_REV`]）。
@@ -1002,8 +1038,12 @@ pub enum TypedStyleError {
     UnknownKindCode { word: usize, slot: &'static str, kind: u32 },
     /// 枚举 word 取值超出对应关键字表。
     UnknownEnumCode { word: usize, slot: &'static str, code: u32 },
-    /// 保留 word（120..128）在 rev 0 记录中非 0。
+    /// 保留 word（rev 0: 120..128；rev 1: 126..128）非 0。
     ReservedWordNonZero { word: usize, value: u32 },
+    /// rev 1 记录内字段一致性错误（如 word 122 unit=0 却带非零 word 123 value）。
+    InconsistentRev1 { word: usize, slot: &'static str, detail: &'static str },
+    /// rev 1 位掩码字段含未登记高位（如 word 125 transformPctFlags）。
+    InvalidRev1Flags { word: usize, slot: &'static str, value: u32 },
 }
 
 impl std::fmt::Display for TypedStyleError {
@@ -1032,6 +1072,12 @@ impl std::fmt::Display for TypedStyleError {
             }
             TypedStyleError::ReservedWordNonZero { word, value } => {
                 write!(f, "reserved word {word} must be zero, found {value}")
+            }
+            TypedStyleError::InconsistentRev1 { word, slot, detail } => {
+                write!(f, "inconsistent rev 1 field {slot} at word {word}: {detail}")
+            }
+            TypedStyleError::InvalidRev1Flags { word, slot, value } => {
+                write!(f, "invalid rev 1 flags {value:#x} in {slot} at word {word}")
             }
         }
     }
@@ -1120,11 +1166,161 @@ fn push_f32_decimal(out: &mut String, value: f32) {
     let _ = write!(out, "{}", normalized);
 }
 
+/// rev 1 扩展字段（word 120..125）的解码结果；所有值已在 [`validate_rev1_fields`] 中校验。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TypedStyleRev1 {
+    pub(crate) display_override_code: u32,
+    pub(crate) text_overflow_code: u32,
+    pub(crate) vertical_align_unit: u32,
+    pub(crate) vertical_align_value_bits: u32,
+    pub(crate) font_chain_id: u32,
+    pub(crate) transform_pct_flags: u32,
+}
+
+impl TypedStyleRev1 {
+    pub(crate) fn display_override(&self) -> Option<&'static str> {
+        if self.display_override_code == 0 {
+            None
+        } else {
+            crate::layout::side_tables::display_keyword(self.display_override_code)
+        }
+    }
+
+    pub(crate) fn text_overflow(&self) -> Option<&'static str> {
+        match self.text_overflow_code {
+            TYPED_STYLE_TEXT_OVERFLOW_CLIP => Some("clip"),
+            TYPED_STYLE_TEXT_OVERFLOW_ELLIPSIS => Some("ellipsis"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn vertical_align_suffix(&self) -> Option<&'static str> {
+        match self.vertical_align_unit {
+            TYPED_STYLE_UNIT_PX => Some("px"),
+            TYPED_STYLE_UNIT_PERCENT => Some("%"),
+            TYPED_STYLE_UNIT_EM => Some("em"),
+            TYPED_STYLE_UNIT_REM => Some("rem"),
+            TYPED_STYLE_UNIT_VW => Some("vw"),
+            TYPED_STYLE_UNIT_VH => Some("vh"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn vertical_align_raw(&self) -> Option<String> {
+        let suffix = self.vertical_align_suffix()?;
+        let value = f32::from_bits(self.vertical_align_value_bits);
+        let mut out = String::new();
+        push_f32_decimal(&mut out, value);
+        out.push_str(suffix);
+        Some(out)
+    }
+}
+
+/// 校验并解码 rev 1 扩展字段（word 120..125 + 保留 word 126..127 零校验）。
+fn validate_rev1_fields(record: &[u32]) -> Result<TypedStyleRev1, TypedStyleError> {
+    let display_override_code = record[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE];
+    if display_override_code != 0
+        && crate::layout::side_tables::display_keyword(display_override_code).is_none()
+    {
+        return Err(TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE,
+            slot: "displayOverride",
+            code: display_override_code,
+        });
+    }
+    let text_overflow_code = record[TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW];
+    if text_overflow_code > TYPED_STYLE_TEXT_OVERFLOW_ELLIPSIS {
+        return Err(TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW,
+            slot: "textOverflow",
+            code: text_overflow_code,
+        });
+    }
+    let vertical_align_unit = record[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT];
+    let vertical_align_value_bits = record[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE];
+    match vertical_align_unit {
+        TYPED_STYLE_UNIT_AUTO_NONE => {
+            if vertical_align_value_bits != 0 {
+                return Err(TypedStyleError::InconsistentRev1 {
+                    word: TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE,
+                    slot: "verticalAlign",
+                    detail: "unit 0 requires zero value word",
+                });
+            }
+        }
+        TYPED_STYLE_UNIT_PX
+        | TYPED_STYLE_UNIT_PERCENT
+        | TYPED_STYLE_UNIT_EM
+        | TYPED_STYLE_UNIT_REM
+        | TYPED_STYLE_UNIT_VW
+        | TYPED_STYLE_UNIT_VH => {
+            if !f32::from_bits(vertical_align_value_bits).is_finite() {
+                return Err(TypedStyleError::NonFiniteF32 {
+                    word: TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE,
+                    slot: "verticalAlign",
+                });
+            }
+        }
+        other => {
+            return Err(TypedStyleError::UnknownUnitTag {
+                word: TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT,
+                slot: "verticalAlign",
+                unit: other,
+            });
+        }
+    }
+    let transform_pct_flags = record[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS];
+    if transform_pct_flags & !crate::layout::rich_output::TRANSFORM_PCT_MASK != 0 {
+        return Err(TypedStyleError::InvalidRev1Flags {
+            word: TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS,
+            slot: "transformPctFlags",
+            value: transform_pct_flags,
+        });
+    }
+    for word in [
+        TYPED_STYLE_REV1_WORD_RESERVED_0,
+        TYPED_STYLE_REV1_WORD_RESERVED_1,
+    ] {
+        let value = record[word];
+        if value != 0 {
+            return Err(TypedStyleError::ReservedWordNonZero { word, value });
+        }
+    }
+    Ok(TypedStyleRev1 {
+        display_override_code,
+        text_overflow_code,
+        vertical_align_unit,
+        vertical_align_value_bits,
+        font_chain_id: record[TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID],
+        transform_pct_flags,
+    })
+}
+
+/// 解码并校验一条 128-word 记录的 rev 1 扩展字段（rev 0 返回 `Ok(None)`；未知版本报错）。
+pub(crate) fn typed_style_rev1_fields(words: &[u32]) -> Result<Option<TypedStyleRev1>, TypedStyleError> {
+    if words.len() < TYPED_STYLE_STRIDE_WORDS {
+        return Err(TypedStyleError::TooShort {
+            len: words.len(),
+            required: TYPED_STYLE_STRIDE_WORDS,
+        });
+    }
+    let record = &words[..TYPED_STYLE_STRIDE_WORDS];
+    match record[TYPED_STYLE_WORD_SCHEMA_REV] {
+        TYPED_STYLE_SCHEMA_REV => Ok(None),
+        TYPED_STYLE_SCHEMA_REV_V1 => validate_rev1_fields(record).map(Some),
+        other => Err(TypedStyleError::UnsupportedSchemaRev {
+            found: other,
+            expected: TYPED_STYLE_SCHEMA_REV_V1,
+        }),
+    }
+}
+
 struct TypedStyleBuilder<'a> {
     words: &'a [u32],
     arena: String,
     fields: Vec<(u16, StyleRaw)>,
     extras: Vec<(Cow<'static, str>, StyleRaw)>,
+    rev1: Option<TypedStyleRev1>,
 }
 
 impl<'a> TypedStyleBuilder<'a> {
@@ -1134,6 +1330,7 @@ impl<'a> TypedStyleBuilder<'a> {
             arena: String::with_capacity(96),
             fields: Vec::with_capacity(48),
             extras: Vec::new(),
+            rev1: None,
         }
     }
 
@@ -1338,15 +1535,38 @@ impl<'a> TypedStyleBuilder<'a> {
         Ok(())
     }
 
+    fn override_field_raw(&mut self, field: Field, raw: StyleRaw) {
+        if let Some(slot) = self.fields.iter_mut().find(|(index, _)| *index == field as u16) {
+            slot.1 = raw;
+        } else {
+            self.fields.push((field as u16, raw));
+        }
+    }
+
     fn override_field(&mut self, field: Field, value: &str) {
         if value.is_empty() {
             return;
         }
         let raw = self.push_text(value);
-        if let Some(slot) = self.fields.iter_mut().find(|(index, _)| *index == field as u16) {
-            slot.1 = raw;
-        } else {
-            self.fields.push((field as u16, raw));
+        self.override_field_raw(field, raw);
+    }
+
+    /// rev 1 自包含字段（word 120..123）写入 `CompiledStyle`；word 124/125 在解码时已校验，
+    /// 其布局/输出消费由 v2_abi 的 `typed_style_rev1_*` 读取器完成。
+    fn apply_rev1_overrides(&mut self, rev1: &TypedStyleRev1, apply_display_override: bool) {
+        if apply_display_override {
+            if let Some(display) = rev1.display_override() {
+                self.override_field(Field::Display, display);
+            }
+        }
+        if let Some(mode) = rev1.text_overflow() {
+            let raw = self.push_text(mode);
+            self.emit_extra("textOverflow", raw);
+        }
+        if let Some(suffix) = rev1.vertical_align_suffix() {
+            let value = f32::from_bits(rev1.vertical_align_value_bits);
+            let raw = self.push_f32_with_suffix(value, suffix);
+            self.override_field_raw(Field::VerticalAlign, raw);
         }
     }
 
@@ -1428,8 +1648,9 @@ impl<'a> TypedStyleBuilder<'a> {
 ///
 /// 错误（全部返回 [`TypedStyleError`]，任意输入都不 panic）：
 /// - `words.len() < 128` → [`TypedStyleError::TooShort`]
-/// - word 0 != [`TYPED_STYLE_SCHEMA_REV`] → [`TypedStyleError::UnsupportedSchemaRev`]
-/// - 保留 word 120..128 非 0 → [`TypedStyleError::ReservedWordNonZero`]
+/// - word 0 既非 [`TYPED_STYLE_SCHEMA_REV`] 也非 [`TYPED_STYLE_SCHEMA_REV_V1`] → [`TypedStyleError::UnsupportedSchemaRev`]
+/// - rev 0 保留 word 120..128 非 0 / rev 1 word 126..127 非 0 → [`TypedStyleError::ReservedWordNonZero`]
+/// - rev 1 字段不一致 / 越界 → [`TypedStyleError::InconsistentRev1`] / `Unknown*` / `InvalidRev1Flags` / `NonFiniteF32`
 /// - 布局区任一 f32 载荷 NaN/±Inf → [`TypedStyleError::NonFiniteF32`]
 /// - 未知 unit tag / kind code / enum code / 非法 `auto` 单位 → 对应 `Unknown*` / `UnitNotAllowed`
 fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyleError> {
@@ -1438,21 +1659,31 @@ fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyl
     }
     let record = &words[..TYPED_STYLE_STRIDE_WORDS];
     let rev = record[TYPED_STYLE_WORD_SCHEMA_REV];
-    if rev != TYPED_STYLE_SCHEMA_REV {
-        return Err(TypedStyleError::UnsupportedSchemaRev { found: rev, expected: TYPED_STYLE_SCHEMA_REV });
-    }
-    for word in TYPED_STYLE_WORD_RESERVED_0..=TYPED_STYLE_WORD_RESERVED_7 {
-        let value = record[word];
-        if value != 0 {
-            return Err(TypedStyleError::ReservedWordNonZero { word, value });
+    let rev1 = match rev {
+        TYPED_STYLE_SCHEMA_REV => {
+            for word in TYPED_STYLE_WORD_RESERVED_0..=TYPED_STYLE_WORD_RESERVED_7 {
+                let value = record[word];
+                if value != 0 {
+                    return Err(TypedStyleError::ReservedWordNonZero { word, value });
+                }
+            }
+            None
         }
-    }
+        TYPED_STYLE_SCHEMA_REV_V1 => Some(validate_rev1_fields(record)?),
+        other => {
+            return Err(TypedStyleError::UnsupportedSchemaRev {
+                found: other,
+                expected: TYPED_STYLE_SCHEMA_REV_V1,
+            });
+        }
+    };
     for &(word, slot) in TYPED_STYLE_F32_PAYLOAD_SLOTS.iter() {
         if !f32::from_bits(record[word]).is_finite() {
             return Err(TypedStyleError::NonFiniteF32 { word, slot });
         }
     }
     let mut b = TypedStyleBuilder::new(record);
+    b.rev1 = rev1;
     b.apply_enum(Field::Display, TYPED_STYLE_WORD_DISPLAY, &TYPED_STYLE_DISPLAY_KEYWORDS, "display")?;
     b.apply_enum(Field::Position, TYPED_STYLE_WORD_POSITION, &TYPED_STYLE_POSITION_KEYWORDS, "position")?;
     b.apply_enum(Field::BoxSizing, TYPED_STYLE_WORD_BOX_SIZING, &TYPED_STYLE_BOX_SIZING_KEYWORDS, "boxSizing")?;
@@ -1485,31 +1716,81 @@ fn typed_style_builder(words: &[u32]) -> Result<TypedStyleBuilder<'_>, TypedStyl
 }
 
 pub fn style_from_typed_words(words: &[u32]) -> Result<CompiledStyle, TypedStyleError> {
-    Ok(typed_style_builder(words)?.finish())
+    let mut builder = typed_style_builder(words)?;
+    if let Some(rev1) = builder.rev1 {
+        builder.apply_rev1_overrides(&rev1, true);
+    }
+    Ok(builder.finish())
 }
 
 /// typed 解码 + ABI v2 侧表覆盖（grid 模板/放置、table 属性、text-overflow extra、
 /// 数值 vertical-align 播放与 raw display 覆盖）。侧表字段写入对应 `Field`（display 覆盖
 /// 同样落在 `Field::Display`，数值 vertical-align 落在 `Field::VerticalAlign`），因此编译后的
 /// 布局热读路径（`display()` / `raw(key)` / `keyword`）与 JSON 入口完全同语义。
+///
+/// rev 1 优先级（M142）：word 120 displayOverride、word 121 textOverflow、word 122/123
+/// 数值 vertical-align 非 0 时覆盖同义 AIRS 侧表字段；rev 1 字段未设置（0）时继续用侧表
+/// 字段兜底（迁移期双读）。`apply_display_override=false`（DISPLAY_NONE 覆盖样式）同时
+/// 抑制 rev 1 与侧表的 display override，其余字段照常生效。
 pub(crate) fn style_from_typed_words_with_side(
     words: &[u32],
     side: Option<&crate::layout::side_tables::V2SideStyle>,
     apply_display_override: bool,
 ) -> Result<CompiledStyle, TypedStyleError> {
     let mut builder = typed_style_builder(words)?;
+    let rev1 = builder.rev1;
+    if let Some(rev1) = rev1 {
+        builder.apply_rev1_overrides(&rev1, apply_display_override);
+    }
     if let Some(side) = side {
-        if apply_display_override {
-            builder.apply_side_overrides(side);
-        } else {
-            // Override styles only suppress the display override; every other side field
-            // (grid/table/text-overflow/vertical-align/...) still applies.
-            let mut side_only = side.clone();
+        let mut side_only = side.clone();
+        if !apply_display_override
+            || rev1.is_some_and(|rev1| rev1.display_override_code != 0)
+        {
             side_only.display_override = None;
-            builder.apply_side_overrides(&side_only);
         }
+        if rev1.is_some_and(|rev1| rev1.text_overflow_code != TYPED_STYLE_TEXT_OVERFLOW_UNSET) {
+            side_only.text_overflow = None;
+        }
+        if rev1.is_some_and(|rev1| rev1.vertical_align_unit != TYPED_STYLE_UNIT_AUTO_NONE) {
+            side_only.vertical_align = None;
+        }
+        builder.apply_side_overrides(&side_only);
     }
     Ok(builder.finish())
+}
+
+/// rev 1 word 125 transformPctFlags（仅非 0 时提供，迁移期让 AIRS field 19 兜底）。
+pub(crate) fn typed_style_rev1_transform_pct_flags(words: &[u32]) -> Option<u32> {
+    let rev1 = typed_style_rev1_fields(words).ok().flatten()?;
+    if rev1.transform_pct_flags != 0 {
+        Some(rev1.transform_pct_flags)
+    } else {
+        None
+    }
+}
+
+/// rev 1 word 121 textOverflow（仅已设置时提供，迁移期让 AIRS field 18 兜底）。
+pub(crate) fn typed_style_rev1_text_overflow(words: &[u32]) -> Option<&'static str> {
+    typed_style_rev1_fields(words).ok().flatten()?.text_overflow()
+}
+
+/// 逐行 transformPctFlags 有效值：rev 1 word 125 非 0 优先，否则回退 AIRS field 19。
+pub(crate) fn effective_transform_pct_flags(
+    words: &[u32],
+    side: Option<&crate::layout::side_tables::V2SideStyle>,
+) -> u32 {
+    typed_style_rev1_transform_pct_flags(words)
+        .or_else(|| side.map(|style| style.transform_pct_flags))
+        .unwrap_or(0)
+}
+
+/// 逐行 text-overflow 有效模式：rev 1 word 121 非 0 优先，否则回退 AIRS field 18。
+pub(crate) fn effective_text_overflow(
+    words: &[u32],
+    side: Option<&crate::layout::side_tables::V2SideStyle>,
+) -> Option<&'static str> {
+    typed_style_rev1_text_overflow(words).or_else(|| side.and_then(|style| style.text_overflow))
 }
 
 }
@@ -2403,11 +2684,11 @@ mod tests {
 
     #[test]
     fn m1432_nonfinite_schema_reserved_and_unknown_codes_are_typed_errors() {
-        // schema rev mismatch
+        // schema rev mismatch (rev 0 and rev 1 are accepted; anything else fails closed)
         let mut w = zero_words();
-        w[TYPED_STYLE_WORD_SCHEMA_REV] = 1;
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = 2;
         assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
-            found: 1, expected: TYPED_STYLE_SCHEMA_REV
+            found: 2, expected: TYPED_STYLE_SCHEMA_REV_V1
         });
         // NaN / +Inf / -Inf payloads rejected with the offending word + slot
         let mut w = zero_words();
@@ -2548,5 +2829,189 @@ mod tests {
         assert_eq!(without_display.get(crate::layout::Field::GridTemplateColumns), "100px 1fr");
         assert_eq!(without_display.get(crate::layout::Field::TableLayout), "fixed");
         assert_eq!(without_display.get(crate::layout::Field::VerticalAlign), "10px");
+    }
+
+    #[test]
+    fn rev1_words_match_airs_side_parity_and_take_precedence() {
+        use crate::layout::side_tables::{display_keyword, V2SideStyle};
+        use crate::style::effective_text_overflow;
+        use crate::style::effective_transform_pct_flags;
+
+        // rev 1 with no extension words decodes exactly like rev 0 (layout words 0..119 shared).
+        let mut rev1_blank = zero_words();
+        rev1_blank[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+        assert!(typed(&rev1_blank) == typed(&zero_words()), "rev1 blank matches rev0 blank");
+
+        // word 120 displayOverride: 1..21 maps identically to side field 1 (all codes).
+        for code in 1..=21u32 {
+            let mut words = zero_words();
+            words[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+            words[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE] = code;
+            let rev1_style = typed(&words);
+            let keyword = display_keyword(code).expect("valid SIDE_DISPLAY_* code");
+            let side = V2SideStyle { display_override: Some(keyword), ..V2SideStyle::default() };
+            let side_style = style_from_typed_words_with_side(&zero_words(), Some(&side), true).unwrap();
+            assert_eq!(rev1_style.display(), keyword, "code {code}");
+            assert!(rev1_style == side_style, "code {code} parity with AIRS field 1");
+        }
+
+        // word 121 textOverflow (1 clip / 2 ellipsis) matches side field 18 mode.
+        for (code, mode) in [(1u32, "clip"), (2u32, "ellipsis")] {
+            let mut words = zero_words();
+            words[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+            words[TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW] = code;
+            let rev1_style = typed(&words);
+            let side = V2SideStyle { text_overflow: Some(mode), ..V2SideStyle::default() };
+            let side_style = style_from_typed_words_with_side(&zero_words(), Some(&side), true).unwrap();
+            assert!(rev1_style == side_style, "textOverflow {mode} parity with AIRS field 18");
+        }
+
+        // words 122/123 numeric vertical-align match side field 20 raw formatting.
+        for (unit, value, raw) in [
+            (1u32, 10.5f32, "10.5px"),
+            (2, 250.0, "250%"),
+            (1, -2.0, "-2px"),
+            (3, 1.5, "1.5em"),
+            (4, 2.0, "2rem"),
+            (5, 10.0, "10vw"),
+            (6, 5.0, "5vh"),
+            (1, 0.0, "0px"),
+            (1, -0.0, "0px"),
+        ] {
+            let mut words = zero_words();
+            words[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+            words[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = unit;
+            words[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = value.to_bits();
+            let rev1_style = typed(&words);
+            assert_eq!(rev1_style.get(crate::layout::Field::VerticalAlign), raw);
+            let side = V2SideStyle { vertical_align: Some(raw.to_string()), ..V2SideStyle::default() };
+            let side_style = style_from_typed_words_with_side(&zero_words(), Some(&side), true).unwrap();
+            assert!(rev1_style == side_style, "vertical-align {unit}/{value} parity");
+        }
+
+        // rev 1 fields win over conflicting AIRS side fields; unset rev 1 fields fall back to AIRS.
+        let mut rev1 = zero_words();
+        rev1[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+        rev1[TYPED_STYLE_WORD_DISPLAY] = enum_code(&TYPED_STYLE_DISPLAY_KEYWORDS, "block");
+        rev1[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE] = 14; // table-row
+        rev1[TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW] = TYPED_STYLE_TEXT_OVERFLOW_CLIP;
+        rev1[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = TYPED_STYLE_UNIT_PX;
+        rev1[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = 3.0f32.to_bits();
+        rev1[TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID] = 42;
+        rev1[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] = 5;
+        let conflicting_side = V2SideStyle {
+            display_override: Some("table-cell"),
+            text_overflow: Some("ellipsis"),
+            vertical_align: Some("9px".to_string()),
+            transform_pct_flags: 9,
+            ..V2SideStyle::default()
+        };
+        let merged = style_from_typed_words_with_side(&rev1, Some(&conflicting_side), true).unwrap();
+        assert_eq!(merged.display(), "table-row");
+        assert_eq!(merged.get(crate::layout::Field::VerticalAlign), "3px");
+        let expected = style_from_typed_words_with_side(
+            &zero_words(),
+            Some(&V2SideStyle {
+                display_override: Some("table-row"),
+                text_overflow: Some("clip"),
+                vertical_align: Some("3px".to_string()),
+                ..V2SideStyle::default()
+            }),
+            true,
+        )
+        .unwrap();
+        assert!(merged == expected, "rev 1 clip/display/valign override conflicting AIRS");
+        assert_eq!(effective_transform_pct_flags(&rev1, Some(&conflicting_side)), 5);
+        assert_eq!(effective_text_overflow(&rev1, Some(&conflicting_side)), Some("clip"));
+
+        // rev 1 unset values fall back to AIRS; rev 0 always uses AIRS.
+        let mut rev1_unset = zero_words();
+        rev1_unset[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+        let fallback = style_from_typed_words_with_side(&rev1_unset, Some(&conflicting_side), true).unwrap();
+        assert_eq!(fallback.display(), "table-cell");
+        assert_eq!(fallback.get(crate::layout::Field::VerticalAlign), "9px");
+        assert_eq!(effective_transform_pct_flags(&rev1_unset, Some(&conflicting_side)), 9);
+        assert_eq!(effective_text_overflow(&rev1_unset, Some(&conflicting_side)), Some("ellipsis"));
+        assert_eq!(effective_transform_pct_flags(&zero_words(), Some(&conflicting_side)), 9);
+        assert_eq!(effective_text_overflow(&zero_words(), Some(&conflicting_side)), Some("ellipsis"));
+
+        // DISPLAY_NONE override styles suppress rev 1 display override but keep other rev 1 fields.
+        let no_display = style_from_typed_words_with_side(&rev1, Some(&conflicting_side), false).unwrap();
+        assert_eq!(no_display.display(), "block");
+        assert_eq!(no_display.get(crate::layout::Field::VerticalAlign), "3px");
+    }
+
+    #[test]
+    fn rev1_strict_validation_fail_closed() {
+        let rev1_blank = || {
+            let mut words = zero_words();
+            words[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+            words
+        };
+
+        let mut w = rev1_blank();
+        w[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE] = 22;
+        assert_eq!(decode_err(&w), TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE, slot: "displayOverride", code: 22,
+        });
+        let mut w = rev1_blank();
+        w[TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW] = 3;
+        assert_eq!(decode_err(&w), TypedStyleError::UnknownEnumCode {
+            word: TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW, slot: "textOverflow", code: 3,
+        });
+        let mut w = rev1_blank();
+        w[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = 7;
+        assert_eq!(decode_err(&w), TypedStyleError::UnknownUnitTag {
+            word: TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT, slot: "verticalAlign", unit: 7,
+        });
+        // unit 0 with any non-zero value word (including -0.0 bits) is inconsistent.
+        for bad_bits in [1u32, f32::NAN.to_bits(), (-0.0f32).to_bits()] {
+            let mut w = rev1_blank();
+            w[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = bad_bits;
+            assert_eq!(decode_err(&w), TypedStyleError::InconsistentRev1 {
+                word: TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE,
+                slot: "verticalAlign",
+                detail: "unit 0 requires zero value word",
+            });
+        }
+        for bad_value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut w = rev1_blank();
+            w[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = TYPED_STYLE_UNIT_PX;
+            w[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = bad_value.to_bits();
+            assert_eq!(decode_err(&w), TypedStyleError::NonFiniteF32 {
+                word: TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE, slot: "verticalAlign",
+            });
+        }
+        let mut w = rev1_blank();
+        w[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] =
+            crate::layout::rich_output::TRANSFORM_PCT_MASK + 1;
+        let bad_flags = crate::layout::rich_output::TRANSFORM_PCT_MASK + 1;
+        assert_eq!(decode_err(&w), TypedStyleError::InvalidRev1Flags {
+            word: TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS,
+            slot: "transformPctFlags",
+            value: bad_flags,
+        });
+        for word in [TYPED_STYLE_REV1_WORD_RESERVED_0, TYPED_STYLE_REV1_WORD_RESERVED_1] {
+            let mut w = rev1_blank();
+            w[word] = 1;
+            assert_eq!(decode_err(&w), TypedStyleError::ReservedWordNonZero { word, value: 1 });
+        }
+        let mut w = zero_words();
+        w[TYPED_STYLE_WORD_SCHEMA_REV] = 2;
+        assert_eq!(decode_err(&w), TypedStyleError::UnsupportedSchemaRev {
+            found: 2, expected: TYPED_STYLE_SCHEMA_REV_V1,
+        });
+
+        // Non-zero fontChainId is accepted structurally (registry binding is a later stage).
+        let mut w = rev1_blank();
+        w[TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID] = 42;
+        w[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = TYPED_STYLE_UNIT_PX;
+        w[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = 3.0f32.to_bits();
+        w[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] = 5;
+        assert!(style_from_typed_words(&w).is_ok());
+        let parsed = typed_style_rev1_fields(&w).unwrap().expect("rev 1 fields decode");
+        assert_eq!(parsed.font_chain_id, 42);
+        assert_eq!(parsed.vertical_align_raw().as_deref(), Some("3px"));
+        assert_eq!(parsed.transform_pct_flags, 5);
     }
 }

@@ -85,8 +85,8 @@
 //! | `sticky_index` / sticky 表 | 真实 `layout::positioning::solve_sticky_tree`（节点 flags/style `position:sticky` + inset 槽 + Header `scroll_x/y` 视口 + 最近祖先 content box 钳制），前序求解后按输出行映射 | 逐行可用；sticky 行经 `apply_sticky_rows` 回填 `rect_margin` 为位移后 margin box |
 //! | `clip_resolved` / resolved clip 几何表 | 真实 `layout::clip_resolve::resolve_clip_shape_for_box`（typed style word 111 `clipShapeRef` → `clipShapes` 侧表，1-based；`air_layout_set_clip_shapes` 注册 word 流） | 逐行可用；成功求解且非 `None` 形状写入可变长 word 表 |
 //! | 伪盒合成行 / 伪盒元数据表 | `layout::pseudo_box::synthesize_pseudo_rows`（`air_layout_set_pseudo_specs` 注册 `OriginPseudoSpecs`；展开为前序行交给真实引擎布局，输出 `FLAG_PSEUDO` + before/after 位，`air_layout_pseudo_ptr/count` 暴露 `(node_row, origin_row, pseudo_kind)`） | 存在伪规格时输出行数 = 展开行数；无规格时保持原始行序。M39：`V2AbiSession` 持久化展开视图，连续 `relayout` 复用缓存、基础会话变化时原位更新（样式表未变则保留已解码样式），不每次重建临时 `V2Session` |
-//! | `FLAG_ELLIPSIS` / `LINE_FLAG_ELLIPSIS` | 单行 nowrap/pre 文本行在 clipping 父盒溢出 + 样式链（side 表 `text-overflow`）声明 ellipsis + 省略号 advance 可测（side 表提示或 FontAsset `…` advance）时按扩展字素簇（UAX #29，同 `src/air-font/grapheme-break.mjs`）截断到父内容宽 | 逐行可用；无法实测省略号宽时 fail-safe 不截断不置位。**契约**：`LINE_FLAG_ELLIPSIS` 置位行的 `[start_char, end_char)` 末字符槽（`end_char - 1`）是保留给 `…`（U+2026）的虚拟占位槽，源前缀为 `[start_char, end_char - 1)`（可为空），末槽不消费源文本字符、`end_char` 之后仍可能有未显示源文本；消费方渲染 `源前缀 + "…"` |
-//! | `FLAG_PCT_TRANSFORM` / `transform_pct_flags` | side 表 `transform pct flags`（`TRANSFORM_PCT_MASK` 子集）直通 | 逐行可用；无侧表记录为 0 |
+//! | `FLAG_ELLIPSIS` / `LINE_FLAG_ELLIPSIS` | 单行 nowrap/pre 文本行在 clipping 父盒溢出 + 样式链声明 ellipsis（StyleRecord rev 1 word 121 非 0 优先，否则 side 表 `text-overflow` 兜底）+ 省略号 advance 可测（side 表提示或 FontAsset `…` advance）时按扩展字素簇（UAX #29，同 `src/air-font/grapheme-break.mjs`）截断到父内容宽 | 逐行可用；无法实测省略号宽时 fail-safe 不截断不置位。**契约**：`LINE_FLAG_ELLIPSIS` 置位行的 `[start_char, end_char)` 末字符槽（`end_char - 1`）是保留给 `…`（U+2026）的虚拟占位槽，源前缀为 `[start_char, end_char - 1)`（可为空），末槽不消费源文本字符、`end_char` 之后仍可能有未显示源文本；消费方渲染 `源前缀 + "…"` |
+//! | `FLAG_PCT_TRANSFORM` / `transform_pct_flags` | StyleRecord rev 1 word 125（`TRANSFORM_PCT_MASK` 子集，非 0 优先；否则 side 表 `transform pct flags` 兜底） | 逐行可用；两者均无记录为 0 |
 //! | touched 行/区间、`row_output_gen`、`line_gen` | `V2Session::relayout_begin/mark_relayout_complete` 与按行行盒 diff | 始终可用（`relayout` 成功后） |
 //!
 //! 输出行中不可用列写中性哨兵（`rect_margin`/`clip_rect` = 全零、`transform_resolved` =
@@ -162,7 +162,8 @@ use crate::layout::rich_output::{
 };
 use crate::style::font_asset::{decode_font_asset, FontAsset, FontAssetError};
 use crate::style::{
-    TypedStyleError, TYPED_STYLE_LINE_HEIGHT_KIND_PX, TYPED_STYLE_LINE_HEIGHT_KIND_UNITLESS,
+    effective_text_overflow, effective_transform_pct_flags, TypedStyleError,
+    TYPED_STYLE_LINE_HEIGHT_KIND_PX, TYPED_STYLE_LINE_HEIGHT_KIND_UNITLESS,
     TYPED_STYLE_POSITION_KEYWORDS, TYPED_STYLE_STRIDE_WORDS, TYPED_STYLE_UNIT_PX,
     TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_UNIT,
     TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_VALUE, TYPED_STYLE_WORD_BORDER_LEFT_WIDTH_UNIT,
@@ -3898,11 +3899,9 @@ impl V2AbiSession {
             } else {
                 None
             };
-            transform_pct_flags_by_row[row] = self
-                .side_tables
-                .style(style_id)
-                .map(|side| side.transform_pct_flags & V2_ABI_TRANSFORM_PCT_MASK)
-                .unwrap_or(0);
+            transform_pct_flags_by_row[row] =
+                effective_transform_pct_flags(words, self.side_tables.style(style_id))
+                    & V2_ABI_TRANSFORM_PCT_MASK;
             if rect_ok {
                 let margin_top = definite_px(
                     words,
@@ -4416,12 +4415,16 @@ impl V2AbiSession {
             let mut cursor = Some(row);
             while let Some(node_row) = cursor {
                 let style_id = columns.style_id[node_row];
-                if let Some(side) = self.side_tables.style(style_id) {
-                    if let Some(mode) = side.text_overflow {
-                        overflow_ellipsis = mode == "ellipsis";
-                        found_overflow = true;
-                        break;
-                    }
+                let words = self
+                    .session
+                    .style_raw_words(style_id)
+                    .unwrap_or(&zero_words);
+                if let Some(mode) =
+                    effective_text_overflow(words, self.side_tables.style(style_id))
+                {
+                    overflow_ellipsis = mode == "ellipsis";
+                    found_overflow = true;
+                    break;
                 }
                 let parent = columns.parent_index[node_row];
                 cursor = if parent >= 0 { Some(parent as usize) } else { None };
@@ -6899,9 +6902,14 @@ mod tests {
     use crate::style::font_asset::{FontAsset, FontMetrics as AssetFontMetrics, KernEntry};
     use crate::style::{
         TYPED_STYLE_DISPLAY_KEYWORDS, TYPED_STYLE_FLEX_DIRECTION_KEYWORDS,
-        TYPED_STYLE_OVERFLOW_KEYWORDS, TYPED_STYLE_SCALAR_KIND_VALUE,
+        TYPED_STYLE_OVERFLOW_KEYWORDS, TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE,
+        TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW, TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS,
+        TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT, TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE,
+        TYPED_STYLE_SCALAR_KIND_VALUE, TYPED_STYLE_SCHEMA_REV_V1,
+        TYPED_STYLE_TEXT_OVERFLOW_CLIP, TYPED_STYLE_TEXT_OVERFLOW_ELLIPSIS,
         TYPED_STYLE_UNIT_AUTO_KEYWORD, TYPED_STYLE_UNIT_PERCENT,
         TYPED_STYLE_WORD_DISPLAY, TYPED_STYLE_WORD_RESERVED_0, TYPED_STYLE_WORD_RESERVED_1,
+        TYPED_STYLE_WORD_SCHEMA_REV,
         TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_UNIT, TYPED_STYLE_WORD_BORDER_BOTTOM_WIDTH_VALUE,
         TYPED_STYLE_WORD_BORDER_LEFT_WIDTH_UNIT, TYPED_STYLE_WORD_BORDER_LEFT_WIDTH_VALUE,
         TYPED_STYLE_WORD_BORDER_RIGHT_WIDTH_UNIT, TYPED_STYLE_WORD_BORDER_RIGHT_WIDTH_VALUE,
@@ -11011,6 +11019,255 @@ mod tests {
         relayout_now(&mut session);
         let pct_y = session.output_rows()[2].rect_border[1];
         assert_close(baseline_y - pct_y, 10.0, "50% vertical-align raise");
+    }
+
+    // -----------------------------------------------------------------
+    // M142: StyleRecord rev 1 word 120..125 consumption (AIRS fallback precedence)
+    // -----------------------------------------------------------------
+
+    fn rev1_words(style: &mut [u32]) {
+        style[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+    }
+
+    #[test]
+    fn rev1_transform_pct_flags_precedence_and_rev0_parity() {
+        use crate::layout::side_tables::SIDE_FIELD_TRANSFORM_PCT_FLAGS;
+        let mut rev1_child = block(10.0, 10.0);
+        rev1_words(&mut rev1_child);
+        rev1_child[TYPED_STYLE_WORD_TRANSFORM_REF] = 7;
+        rev1_child[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] = 9;
+        let mut rev1_zero = block(10.0, 10.0);
+        rev1_words(&mut rev1_zero);
+        rev1_zero[TYPED_STYLE_WORD_TRANSFORM_REF] = 8;
+        let mut rev0_child = block(10.0, 10.0);
+        rev0_child[TYPED_STYLE_WORD_TRANSFORM_REF] = 7;
+        let styles = vec![block(200.0, 100.0), rev1_child, rev1_zero, rev0_child];
+        let specs = [spec(-1, 0, 100), spec(0, 1, 101), spec(0, 2, 102), spec(0, 3, 103)];
+        let mut session = build_session(styles, &specs);
+        let stream = side_stream_abi(&[
+            (1, vec![(SIDE_FIELD_TRANSFORM_PCT_FLAGS, vec![1])]),
+            (2, vec![(SIDE_FIELD_TRANSFORM_PCT_FLAGS, vec![9])]),
+            (3, vec![(SIDE_FIELD_TRANSFORM_PCT_FLAGS, vec![9])]),
+        ]);
+        session.set_side_tables_words(&stream).expect("side tables accepted");
+        relayout_now(&mut session);
+        let rows = session.output_rows();
+        assert_eq!(rows[1].transform_pct_flags, 9, "rev1 nonzero wins over conflicting AIRS field 19");
+        assert_ne!(rows[1].flags_out & V2_ABI_FLAG_PCT_TRANSFORM, 0);
+        assert_eq!(rows[2].transform_pct_flags, 9, "rev1 zero falls back to AIRS field 19");
+        assert_ne!(rows[2].flags_out & V2_ABI_FLAG_PCT_TRANSFORM, 0);
+        assert_eq!(rows[3].transform_pct_flags, 9, "rev0 uses AIRS field 19 unchanged");
+
+        // rev1-only row without AIRS field 19 still emits its flags.
+        let mut rev1_only = block(10.0, 10.0);
+        rev1_words(&mut rev1_only);
+        rev1_only[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] = 5;
+        let mut session = build_session(vec![block(200.0, 100.0), rev1_only], &[spec(-1, 0, 100), spec(0, 1, 101)]);
+        relayout_now(&mut session);
+        let rows = session.output_rows();
+        assert_eq!(rows[1].transform_pct_flags, 5);
+        assert_ne!(rows[1].flags_out & V2_ABI_FLAG_PCT_TRANSFORM, 0);
+    }
+
+    fn rev1_ellipsis_fixture(rev1_overflow: Option<u32>) -> (V2AbiSession, Vec<(u32, Vec<(u32, Vec<u32>)>)>) {
+        use crate::layout::side_tables::SIDE_FIELD_TEXT_OVERFLOW;
+        let mut root = auto_block();
+        set_width(&mut root, 32.0);
+        set_enum_word(&mut root, TYPED_STYLE_WORD_OVERFLOW, &TYPED_STYLE_OVERFLOW_KEYWORDS, "hidden");
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_enum_word(&mut text_style, TYPED_STYLE_WORD_WHITE_SPACE, &TYPED_STYLE_WHITE_SPACE_KEYWORDS, "nowrap");
+        if let Some(mode) = rev1_overflow {
+            rev1_words(&mut text_style);
+            text_style[TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW] = mode;
+        }
+        let session = build_session_with(
+            vec![root, text_style],
+            &[spec(-1, 0, 100), text_spec(0, 1, 101)],
+            &[(0, run_advances("abcdef", &[10.0; 6]))],
+            1,
+            (300.0, 200.0),
+        );
+        let records = vec![(1u32, vec![(SIDE_FIELD_TEXT_OVERFLOW, vec![2, 10.0f32.to_bits()])])];
+        (session, records)
+    }
+
+    #[test]
+    fn rev1_text_overflow_ellipsis_matches_airs_and_overrides_clip() {
+        let (mut rev0_session, rev0_records) = rev1_ellipsis_fixture(None);
+        let rev0_stream = side_stream_abi(&rev0_records);
+        rev0_session.set_side_tables_words(&rev0_stream).expect("rev0 side accepted");
+        relayout_now(&mut rev0_session);
+
+        let (mut rev1_session, rev1_records) = rev1_ellipsis_fixture(Some(TYPED_STYLE_TEXT_OVERFLOW_ELLIPSIS));
+        let rev1_stream = side_stream_abi(&rev1_records);
+        rev1_session.set_side_tables_words(&rev1_stream).expect("rev1 side accepted");
+        relayout_now(&mut rev1_session);
+        let rows = rev1_session.output_rows();
+        let lines = rev1_session.output_lines();
+        assert_ne!(rows[1].flags_out & V2_ABI_FLAG_ELLIPSIS, 0, "rev1 ellipsis truncates");
+        assert_ne!(lines[0].flags & V2_ABI_LINE_FLAG_ELLIPSIS, 0);
+        assert_eq!(lines[0].end_char, 3, "2 kept chars + ellipsis virtual slot");
+        assert_eq!(rev1_session.output_bytes(), rev0_session.output_bytes(), "rev1 parity with AIRS field 18");
+        assert_eq!(rev1_session.lines_bytes(), rev0_session.lines_bytes(), "rev1 line parity with AIRS field 18");
+
+        // Conflicting AIRS ellipsis + rev1 clip: rev1 word 121 wins -> no truncation.
+        let mut root = auto_block();
+        set_width(&mut root, 32.0);
+        set_enum_word(&mut root, TYPED_STYLE_WORD_OVERFLOW, &TYPED_STYLE_OVERFLOW_KEYWORDS, "hidden");
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_enum_word(&mut text_style, TYPED_STYLE_WORD_WHITE_SPACE, &TYPED_STYLE_WHITE_SPACE_KEYWORDS, "nowrap");
+        rev1_words(&mut text_style);
+        text_style[TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW] = TYPED_STYLE_TEXT_OVERFLOW_CLIP;
+        let mut session = build_session_with(
+            vec![root, text_style],
+            &[spec(-1, 0, 100), text_spec(0, 1, 101)],
+            &[(0, run_advances("abcdef", &[10.0; 6]))],
+            1,
+            (300.0, 200.0),
+        );
+        let stream = side_stream_abi(&rev1_records);
+        session.set_side_tables_words(&stream).expect("side accepted");
+        relayout_now(&mut session);
+        assert_eq!(session.output_rows()[1].flags_out & V2_ABI_FLAG_ELLIPSIS, 0);
+        assert_close(session.output_rows()[1].rect_border[2], 60.0, "clip keeps full width");
+    }
+
+    #[test]
+    fn rev1_vertical_align_numeric_matches_airs_and_overrides() {
+        use crate::layout::side_tables::SIDE_FIELD_VERTICAL_ALIGN;
+        let make = |rev1: Option<(u32, Option<f32>)>| {
+            let mut root = words();
+            set_display(&mut root, "block");
+            set_width(&mut root, 200.0);
+            set_line_height_px_test(&mut root, 20.0);
+            let mut text_style = words();
+            set_display(&mut text_style, "inline-block");
+            set_line_height_px_test(&mut text_style, 20.0);
+            let mut ib_style = words();
+            set_display(&mut ib_style, "inline-block");
+            set_width(&mut ib_style, 10.0);
+            set_height(&mut ib_style, 20.0);
+            set_line_height_px_test(&mut ib_style, 20.0);
+            if let Some((unit, value)) = rev1 {
+                rev1_words(&mut ib_style);
+                ib_style[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = unit;
+                if let Some(value) = value {
+                    ib_style[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = value.to_bits();
+                }
+            }
+            let tall_text = V2AbiTextRunInput::utf8("X")
+                .with_advances(vec![10.0])
+                .with_metrics(V2AbiTextMetrics {
+                    ascent: 30.0,
+                    descent: 5.0,
+                    normal_line_height: 35.0,
+                    line_ascent: Some(30.0),
+                    line_box_height: Some(35.0),
+                    trim_width: None,
+                    x_height: Some(10.0),
+                });
+            build_session_with(
+                vec![root, text_style, ib_style],
+                &[spec(-1, 0, 100), text_spec(0, 1, 101), spec(0, 2, 102)],
+                &[(0, tall_text)],
+                1,
+                (300.0, 200.0),
+            )
+        };
+        let mut baseline = make(None);
+        relayout_now(&mut baseline);
+        let baseline_y = baseline.output_rows()[2].rect_border[1];
+
+        let mut rev0 = make(None);
+        let rev0_stream =
+            side_stream_abi(&[(2, vec![(SIDE_FIELD_VERTICAL_ALIGN, vec![1, 5.0f32.to_bits()])])]);
+        rev0.set_side_tables_words(&rev0_stream).expect("side accepted");
+        relayout_now(&mut rev0);
+        assert_close(baseline_y - rev0.output_rows()[2].rect_border[1], 5.0, "AIRS 5px raise");
+
+        let mut rev1 = make(Some((1, Some(5.0))));
+        rev1.set_side_tables_words(&rev0_stream).expect("side accepted");
+        relayout_now(&mut rev1);
+        assert_close(baseline_y - rev1.output_rows()[2].rect_border[1], 5.0, "rev1 5px raise");
+        assert_eq!(rev1.output_bytes(), rev0.output_bytes(), "rev1 vertical-align parity with AIRS field 20");
+
+        // Conflicting AIRS 9px: rev1 5px wins.
+        let mut conflict = make(Some((1, Some(5.0))));
+        let conflict_stream =
+            side_stream_abi(&[(2, vec![(SIDE_FIELD_VERTICAL_ALIGN, vec![1, 9.0f32.to_bits()])])]);
+        conflict.set_side_tables_words(&conflict_stream).expect("side accepted");
+        relayout_now(&mut conflict);
+        assert_close(baseline_y - conflict.output_rows()[2].rect_border[1], 5.0, "rev1 wins over AIRS 9px");
+
+        // rev1 unit 0: AIRS 9px fallback applies.
+        let mut fallback = make(Some((0, None)));
+        fallback.set_side_tables_words(&conflict_stream).expect("side accepted");
+        relayout_now(&mut fallback);
+        assert_close(baseline_y - fallback.output_rows()[2].rect_border[1], 9.0, "rev1 unit 0 falls back to AIRS");
+    }
+
+    #[test]
+    fn rev1_display_override_table_matches_airs_and_invalid_rev1_is_atomic() {
+        use crate::layout::side_tables::{SIDE_DISPLAY_TABLE_ROW, SIDE_FIELD_DISPLAY_OVERRIDE};
+        let make_styles = |rev1: bool| {
+            let root = block(300.0, 20.0);
+            let mut table = words();
+            set_display(&mut table, "table");
+            set_width(&mut table, 200.0);
+            let mut row = words();
+            set_display(&mut row, "block");
+            if rev1 {
+                rev1_words(&mut row);
+                row[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE] = SIDE_DISPLAY_TABLE_ROW;
+            }
+            let mut cell1 = words();
+            set_display(&mut cell1, "table-cell");
+            set_width(&mut cell1, 100.0);
+            set_height(&mut cell1, 10.0);
+            let mut cell2 = words();
+            set_display(&mut cell2, "table-cell");
+            set_width(&mut cell2, 80.0);
+            set_height(&mut cell2, 15.0);
+            vec![root, table, row, cell1, cell2]
+        };
+        let specs = [spec(-1, 0, 20), spec(0, 1, 21), spec(1, 2, 22), spec(2, 3, 23), spec(2, 4, 24)];
+        let mut rev0 = build_session(make_styles(false), &specs);
+        let stream = side_stream_abi(&[(2, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_TABLE_ROW])])]);
+        rev0.set_side_tables_words(&stream).expect("side accepted");
+        relayout_now(&mut rev0);
+        let mut rev1 = build_session(make_styles(true), &specs);
+        relayout_now(&mut rev1);
+        assert_eq!(rev1.output_bytes(), rev0.output_bytes(), "rev1 displayOverride parity with AIRS field 1");
+        assert_close(rev1.output_rows()[3].rect_border[2], (100.0 * 200.0) / 180.0, "cell1 auto width");
+        assert_close(rev1.output_rows()[4].rect_border[2], (80.0 * 200.0) / 180.0, "cell2 auto width");
+
+        // Invalid rev1 style upsert rejected atomically (state hash + output preserved).
+        let before_hash = rev1.state_hash();
+        let before_output = rev1.output_bytes();
+        let mut bad = {
+            let mut styles = make_styles(true);
+            styles.remove(2)
+        };
+        bad[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = 0;
+        bad[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = 1;
+        let err = rev1
+            .apply_delta(V2AbiDelta {
+                style_upserts: vec![(2, bad)],
+                ..Default::default()
+            })
+            .expect_err("invalid rev1 update must fail closed");
+        assert!(matches!(
+            err,
+            V2AbiError::StyleDecode {
+                style_id: 2,
+                source: TypedStyleError::InconsistentRev1 { .. }
+            }
+        ));
+        assert_eq!(err.code(), V2_ABI_ERR_STYLE_DECODE);
+        assert_eq!(rev1.state_hash(), before_hash, "rejected rev1 delta keeps state hash");
+        assert_eq!(rev1.output_bytes(), before_output, "rejected rev1 delta keeps prior output");
     }
 
     // -----------------------------------------------------------------

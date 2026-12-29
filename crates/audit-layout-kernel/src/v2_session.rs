@@ -1757,9 +1757,13 @@ mod tests {
     use super::*;
     use crate::layout::Field;
     use crate::style::{
-        TYPED_STYLE_DISPLAY_KEYWORDS, TYPED_STYLE_UNIT_PX,
-        TYPED_STYLE_WORD_DISPLAY, TYPED_STYLE_WORD_FLEX_GROW_KIND, TYPED_STYLE_WORD_POSITION,
-        TYPED_STYLE_WORD_RESERVED_0, TYPED_STYLE_WORD_WIDTH_UNIT, TYPED_STYLE_WORD_WIDTH_VALUE,
+        TYPED_STYLE_DISPLAY_KEYWORDS, TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE,
+        TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID, TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW,
+        TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS, TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT,
+        TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE, TYPED_STYLE_SCHEMA_REV_V1,
+        TYPED_STYLE_UNIT_PX, TYPED_STYLE_WORD_DISPLAY, TYPED_STYLE_WORD_FLEX_GROW_KIND,
+        TYPED_STYLE_WORD_POSITION, TYPED_STYLE_WORD_RESERVED_0, TYPED_STYLE_WORD_SCHEMA_REV,
+        TYPED_STYLE_WORD_WIDTH_UNIT, TYPED_STYLE_WORD_WIDTH_VALUE,
     };
     use crate::v2_tree::{V2NodeFlags, V2_KNOWN_FLAGS_MASK};
 
@@ -2261,6 +2265,64 @@ mod tests {
     }
 
     #[test]
+    fn rev1_style_rows_accepted_in_set_full_tree_and_apply_delta_atomically() {
+        let mut rev1 = style_words(33.0);
+        rev1[TYPED_STYLE_WORD_SCHEMA_REV] = TYPED_STYLE_SCHEMA_REV_V1;
+        rev1[TYPED_STYLE_REV1_WORD_DISPLAY_OVERRIDE] = 14; // table-row
+        rev1[TYPED_STYLE_REV1_WORD_TEXT_OVERFLOW] = 2; // ellipsis
+        rev1[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = 1; // px
+        rev1[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = 7.0f32.to_bits();
+        rev1[TYPED_STYLE_REV1_WORD_FONT_CHAIN_ID] = 3;
+        rev1[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] = 5;
+
+        let mut input = sample_input();
+        input.styles[1] = rev1.clone();
+        let mut session = V2Session::new();
+        assert_eq!(session.set_full_tree(input).unwrap(), 1);
+        assert_eq!(session.style_raw_words(1), Some(rev1.as_slice()));
+        let compiled = session.compiled_style(1).unwrap();
+        assert_eq!(compiled.display(), "table-row");
+        assert_eq!(compiled.get(Field::VerticalAlign), "7px");
+        assert_eq!(session.style_gen(), &[1, 1, 1]);
+
+        // rev 1 delta update accepted, preserves raw words and bumps referencing rows only.
+        let mut rev1b = rev1.clone();
+        rev1b[TYPED_STYLE_REV1_WORD_TRANSFORM_PCT_FLAGS] = 1;
+        let generation = session
+            .apply_delta(V2SessionDelta {
+                style_updates: vec![(1, rev1b.clone())],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(generation, 2);
+        assert_eq!(session.style_raw_words(1), Some(rev1b.as_slice()));
+        assert_eq!(session.style_gen(), &[1, 2, 1]);
+        assert_eq!(session.node_gen(), &[1, 2, 1, 2]);
+
+        // invalid rev 1 update is atomic: previous rev 1 row and generations survive.
+        let before = session.clone();
+        let hash = session.serialize_state_hash();
+        let mut bad = rev1b.clone();
+        bad[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_UNIT] = 0;
+        bad[TYPED_STYLE_REV1_WORD_VERTICAL_ALIGN_VALUE] = 1; // unit 0 + nonzero value
+        let delta = V2SessionDelta {
+            style_updates: vec![(1, bad)],
+            ..Default::default()
+        };
+        assert_delta_rejected(&mut session, &before, hash, delta, |error| {
+            matches!(
+                error,
+                V2SessionError::StyleDecode {
+                    style_id: 1,
+                    source: TypedStyleError::InconsistentRev1 { .. }
+                }
+            )
+        });
+        assert_eq!(session.style_raw_words(1), Some(rev1b.as_slice()));
+        assert_eq!(session.style_gen(), &[1, 2, 1]);
+    }
+
+    #[test]
     fn apply_delta_multi_style_atomic_valid_plus_invalid() {
         let mut session = baseline_session();
         let before = session.clone();
@@ -2360,15 +2422,15 @@ mod tests {
         });
 
         let mut words = style_words(1.0);
-        words[0] = 1;
+        words[0] = 2;
         assert_style_update_rejected(&mut session, &before, hash, words, |error| {
             matches!(
                 error,
                 V2SessionError::StyleDecode {
                     style_id: 1,
                     source: TypedStyleError::UnsupportedSchemaRev {
-                        found: 1,
-                        expected: 0
+                        found: 2,
+                        expected: 1
                     }
                 }
             )
