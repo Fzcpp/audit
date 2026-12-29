@@ -52,7 +52,9 @@ fn float_key_bits(floats: &[block::FloatBox]) -> Vec<[u32; 5]> {
 }
 
 /// 子树缓存的精确输入键：layout_box 的上下文参数逐 bit 入键；绝对 border_x/border_y
-/// 不再入键：所有几何按根内容原点存相对值，命中时统一平移恢复（与模板键同源）。
+/// 不入键，但跨帧命中要求目标布局原点与捕获原点逐 bit 相同，且相对快照的每个平移坐标
+/// 往返逐 bit 精确（`relative_roundtrip_exact`）；任一不满足按 miss 重排，
+/// 保证恢复几何与 fresh full 逐 bit 一致。
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CallKey {
     absolute: bool,
@@ -138,37 +140,61 @@ struct CachedNode {
     subgrid_origin: Option<Box<(usize, usize, usize, usize)>>,
 }
 
+/// 把绝对坐标转成相对原点坐标，同时返回往返 `fl(fl(abs - origin) + origin) == abs` 是否逐 bit 精确。
+#[inline]
+fn subtract_origin_exact(value: &mut f32, origin: f32) -> bool {
+    let absolute = *value;
+    let relative = absolute - origin;
+    *value = relative;
+    (relative + origin).to_bits() == absolute.to_bits()
+}
+
 impl CachedSubtree {
-    /// 本帧内新写入的条目暂存绝对坐标（同原点复用可逐 bit 还原），帧末转回相对坐标供后续帧平移恢复。
+    /// 本帧内新写入的条目暂存绝对坐标（同原点复用可逐 bit 还原），帧末转回相对坐标供后续帧同原点恢复。
+    /// 同时逐坐标检查相对往返是否逐 bit 精确：任一平移坐标不精确即置 `relative_roundtrip_exact = false`，
+    /// 后续同原点命中查表按 miss 重排，避免 `fl(fl(abs - origin) + origin)` 产生 1 ulp 偏离 fresh full。
     fn convert_fresh_to_relative(&mut self) {
         let ox = self.origin_abs_x;
         let oy = self.origin_abs_y;
-        let CachedSubtree { nodes, lines, laid_rect_rel, laid_content_rel, fresh_laid, .. } = self;
-        for node in nodes.iter_mut() {
-            if node.has_out {
-                node.rect_rel[0] -= ox; node.rect_rel[1] -= oy;
-                node.content_rel[0] -= ox; node.content_rel[1] -= oy;
-                for line in &mut lines[node.out_start as usize..node.out_end as usize] {
-                    line.x -= ox; line.baseline -= oy;
+        let mut exact = true;
+        {
+            let CachedSubtree { nodes, lines, laid_rect_rel, laid_content_rel, fresh_laid, relative_roundtrip_exact, .. } = self;
+            for node in nodes.iter_mut() {
+                if node.has_out {
+                    exact &= subtract_origin_exact(&mut node.rect_rel[0], ox);
+                    exact &= subtract_origin_exact(&mut node.rect_rel[1], oy);
+                    exact &= subtract_origin_exact(&mut node.content_rel[0], ox);
+                    exact &= subtract_origin_exact(&mut node.content_rel[1], oy);
+                    for line in &mut lines[node.out_start as usize..node.out_end as usize] {
+                        exact &= subtract_origin_exact(&mut line.x, ox);
+                        exact &= subtract_origin_exact(&mut line.baseline, oy);
+                    }
+                }
+                if node.has_lines_map {
+                    for line in &mut lines[node.map_start as usize..node.map_end as usize] {
+                        exact &= subtract_origin_exact(&mut line.x, ox);
+                        exact &= subtract_origin_exact(&mut line.baseline, oy);
+                    }
+                }
+                if node.has_padding {
+                    exact &= subtract_origin_exact(&mut node.padding_rel[0], ox);
+                    exact &= subtract_origin_exact(&mut node.padding_rel[1], oy);
                 }
             }
-            if node.has_lines_map {
-                for line in &mut lines[node.map_start as usize..node.map_end as usize] {
-                    line.x -= ox; line.baseline -= oy;
-                }
-            }
-            if node.has_padding {
-                node.padding_rel[0] -= ox; node.padding_rel[1] -= oy;
-            }
+            exact &= subtract_origin_exact(&mut laid_rect_rel[0], ox);
+            exact &= subtract_origin_exact(&mut laid_rect_rel[1], oy);
+            exact &= subtract_origin_exact(&mut laid_content_rel[0], ox);
+            exact &= subtract_origin_exact(&mut laid_content_rel[1], oy);
+            *fresh_laid = None;
+            *relative_roundtrip_exact = exact;
         }
-        laid_rect_rel[0] -= ox; laid_rect_rel[1] -= oy;
-        laid_content_rel[0] -= ox; laid_content_rel[1] -= oy;
-        *fresh_laid = None;
     }
 }
 
 /// 一个缓存边界（BFC/flex/grid item/绝对定位盒）的整棵相对坐标快照。
-/// 键不含绝对原点；命中时按 `border + origin_rel` 平移恢复，与全量重排 bit 等价。
+/// 键不含绝对原点；仅当目标布局原点与捕获原点逐 bit 一致，且每个平移坐标的
+/// `fl(fl(abs - origin) + origin) == abs` 逐 bit 成立（`relative_roundtrip_exact`）时才恢复
+/// （与 fresh full 逐 bit 等价）；否则按 miss 重排。
 #[derive(Clone)]
 pub struct CachedSubtree {
     key: CallKey,
@@ -186,6 +212,9 @@ pub struct CachedSubtree {
     bottom_margin: f32,
     /// 本帧内刚写入时的原始绝对 Laid：同目标复用时直接返回，避免相对坐标往返的 1 ulp 误差。
     fresh_laid: Option<Laid>,
+    /// 相对坐标快照同原点恢复是否逐 bit 精确；由 `convert_fresh_to_relative` 逐坐标计算，
+    /// false 时命中查表按 miss 重排。
+    relative_roundtrip_exact: bool,
     /// W1：measure pass 跳过 out-of-flow 后写入的局部快照（仅含常规流几何）；
     /// 最终 pass 命中时复用相对盒、补排 abs 子树并回写完整快照。
     incomplete_out_of_flow: bool,
@@ -799,6 +828,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if let Some(cache) = self.cache.as_mut() {
                     if crate::layout::WASM_BODY3_FAST { cache.put_variant_back(index, entry); } else { cache.put_variant(index, entry); }
                 }
+            } else if entry.origin_abs_x.to_bits() != target_x.to_bits()
+                || entry.origin_abs_y.to_bits() != target_y.to_bits()
+                || !entry.relative_roundtrip_exact
+            {
+                // 跨帧布局原点变化，或相对坐标往返对某个平移坐标不逐 bit 精确：
+                // 按 miss 重新布局保证与 fresh full 逐 bit 一致。
+                if let Some(cache) = self.cache.as_mut() {
+                    if crate::layout::WASM_BODY3_FAST { cache.put_variant_back(index, entry); } else { cache.put_variant(index, entry); }
+                }
             } else {
                 let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
                 entry.last_target_x = target_x;
@@ -953,17 +991,26 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 } else {
                     (border_x + entry.origin_rel_x, border_y + entry.origin_rel_y)
                 };
-                let same_target = entry.last_target_x.to_bits() == target_x.to_bits()
-                    && entry.last_target_y.to_bits() == target_y.to_bits();
-                let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
-                entry.last_target_x = target_x;
-                entry.last_target_y = target_y;
-                if entry.incomplete_out_of_flow && self.measure_depth == 0 {
-                    fast_hit = Some((laid, Some(entry)));
-                } else {
+                if entry.origin_abs_x.to_bits() != target_x.to_bits()
+                    || entry.origin_abs_y.to_bits() != target_y.to_bits()
+                    || !entry.relative_roundtrip_exact
+                {
+                    // 跨帧布局原点变化，或相对坐标往返对某个平移坐标不逐 bit 精确：
+                    // 按 miss 重新布局保证与 fresh full 逐 bit 一致。
                     list.push(entry);
-                    add_hit = true;
-                    fast_hit = Some((laid, None));
+                } else {
+                    let same_target = entry.last_target_x.to_bits() == target_x.to_bits()
+                        && entry.last_target_y.to_bits() == target_y.to_bits();
+                    let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
+                    entry.last_target_x = target_x;
+                    entry.last_target_y = target_y;
+                    if entry.incomplete_out_of_flow && self.measure_depth == 0 {
+                        fast_hit = Some((laid, Some(entry)));
+                    } else {
+                        list.push(entry);
+                        add_hit = true;
+                        fast_hit = Some((laid, None));
+                    }
                 }
             }
         }
@@ -1464,6 +1511,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     laid_content_rel: laid.content,
                     bottom_margin: laid.bottom_margin,
                     fresh_laid: Some(laid),
+                    relative_roundtrip_exact: true,
                     incomplete_out_of_flow,
                     nodes: cached_nodes,
                     lines: cached_lines,
@@ -1753,6 +1801,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     last_target_x: origin_x, last_target_y: origin_y,
                     laid_rect_rel, laid_content_rel,
                     bottom_margin: laid.bottom_margin, fresh_laid: Some(laid),
+                    relative_roundtrip_exact: true,
                     incomplete_out_of_flow, nodes, lines,
                 });
             }
@@ -1795,6 +1844,7 @@ mod tests {
             laid_content_rel: [0.0; 4],
             bottom_margin: 0.0,
             fresh_laid: None,
+            relative_roundtrip_exact: true,
             incomplete_out_of_flow: false,
             nodes: Vec::new(),
             lines: Vec::new(),
@@ -2081,5 +2131,103 @@ mod tests {
             let buf = cache.take_linebox_buf(3);
             assert!(buf.is_empty() && buf.capacity() >= 3);
         }
+    }
+
+    #[test]
+    fn convert_fresh_to_relative_marks_round_trip_exactness() {
+        // 二进制精确值：往返逐 bit 精确，标记 true。
+        let mut exact = entry(1);
+        exact.origin_abs_x = 10.0;
+        exact.origin_abs_y = 20.0;
+        exact.laid_rect_rel = [10.0, 20.0, 100.0, 50.0];
+        exact.laid_content_rel = [11.0, 21.0, 90.0, 40.0];
+        exact.nodes = vec![CachedNode {
+            index: 5,
+            rect_rel: [10.0, 20.0, 60.0, 30.0],
+            content_rel: [11.0, 21.0, 50.0, 20.0],
+            padding_rel: [11.0, 22.0, 3.0, 4.0],
+            out_start: 0,
+            out_end: 1,
+            map_start: 1,
+            map_end: 2,
+            has_out: true,
+            has_lines_map: true,
+            has_padding: true,
+            effective_font: None,
+            subgrid_origin: None,
+        }];
+        exact.lines = vec![
+            LineBox { start: 0, end: 1, x: 12.0, width: 30.0, baseline: 25.0 },
+            LineBox { start: 0, end: 1, x: 13.0, width: 30.0, baseline: 26.0 },
+        ];
+        exact.fresh_laid = Some(Laid {
+            rect: [10.0, 20.0, 100.0, 50.0],
+            content: [11.0, 21.0, 90.0, 40.0],
+            bottom_margin: 0.0,
+        });
+        exact.convert_fresh_to_relative();
+        assert!(exact.relative_roundtrip_exact, "binary-exact values round-trip bit-exact");
+
+        // 小数坐标：fl(fl(6.6 - 1.2) + 1.2) != 6.6，必须标记 false 触发 miss 重排。
+        let rel = 6.6f32 - 1.2f32;
+        assert_ne!(
+            (rel + 1.2f32).to_bits(),
+            6.6f32.to_bits(),
+            "fixture must exercise a non-exact f32 round-trip"
+        );
+        let mut node_inexact = entry(2);
+        node_inexact.origin_abs_y = 1.2;
+        node_inexact.laid_rect_rel = [0.0, 0.0, 10.0, 10.0];
+        node_inexact.laid_content_rel = [0.0, 0.0, 10.0, 10.0];
+        node_inexact.nodes = vec![CachedNode {
+            index: 5,
+            rect_rel: [0.0, 6.6, 50.0, 10.0],
+            content_rel: [0.0, 6.6, 50.0, 10.0],
+            padding_rel: [0.0; 4],
+            out_start: 0,
+            out_end: 0,
+            map_start: 0,
+            map_end: 0,
+            has_out: true,
+            has_lines_map: false,
+            has_padding: false,
+            effective_font: None,
+            subgrid_origin: None,
+        }];
+        node_inexact.fresh_laid = Some(Laid {
+            rect: [0.0, 6.6, 50.0, 10.0],
+            content: [0.0, 6.6, 50.0, 10.0],
+            bottom_margin: 0.0,
+        });
+        node_inexact.convert_fresh_to_relative();
+        assert!(!node_inexact.relative_roundtrip_exact, "node coordinate drift must clear exact flag");
+
+        // laid 坐标同样参与精确性检查（节点全精确、仅 laid 不精确）。
+        let mut laid_inexact = entry(3);
+        laid_inexact.origin_abs_y = 1.2;
+        laid_inexact.nodes = vec![CachedNode {
+            index: 5,
+            rect_rel: [0.0, 1.2, 50.0, 10.0],
+            content_rel: [0.0, 1.2, 50.0, 10.0],
+            padding_rel: [0.0; 4],
+            out_start: 0,
+            out_end: 0,
+            map_start: 0,
+            map_end: 0,
+            has_out: true,
+            has_lines_map: false,
+            has_padding: false,
+            effective_font: None,
+            subgrid_origin: None,
+        }];
+        laid_inexact.laid_rect_rel = [0.0, 6.6, 50.0, 10.0];
+        laid_inexact.laid_content_rel = [0.0, 1.2, 50.0, 10.0];
+        laid_inexact.fresh_laid = Some(Laid {
+            rect: [0.0, 6.6, 50.0, 10.0],
+            content: [0.0, 1.2, 50.0, 10.0],
+            bottom_margin: 0.0,
+        });
+        laid_inexact.convert_fresh_to_relative();
+        assert!(!laid_inexact.relative_roundtrip_exact, "laid coordinate drift must clear exact flag");
     }
 }
