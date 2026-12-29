@@ -50,7 +50,16 @@ shorthands) is reused verbatim from
 ```rust
 #[path = "../../audit-style-kernel/src/values.rs"]
 pub mod values;
+
+#[path = "../../audit-style-kernel/src/grid.rs"]
+pub mod grid;
 ```
+
+The `grid` include (M244) sits next to `values`: M236 moved the grid
+shorthand expansion (`grid-column` / `grid-row` / `grid-area` /
+`grid-template`) out of `values.rs` into `grid.rs`, which `values.rs` calls
+as `crate::grid::*`; `grid.rs` itself only uses `crate::values`, so the
+shared parser tree compiles unchanged in this crate.
 
 This is deliberate: a path dependency on `audit-style-kernel` as an rlib
 would pull its 15 `#[no_mangle] air_style_*` exports into this crate's
@@ -69,8 +78,9 @@ The CSS Easing Level 1 engine (`linear` / bezier keywords /
 
 | module | role |
 |---|---|
-| `lib.rs` | constants, status codes, module wiring, `values` path include |
+| `lib.rs` | constants, status codes, module wiring, `values` + `grid` path includes |
 | `values.rs` (`#[path]` include) | shared CSS value parser from audit-style-kernel |
+| `grid.rs` (`#[path]` include) | shared CSS grid shorthand expansion from audit-style-kernel (M236, included since M244) |
 | `easing.rs` | CSS Easing Level 1 port (`evaluate_timing_function`) |
 | `key1.rs` | KEY1 blob decoder + declaration block parser |
 | `tree.rs` | AnimNodeRow decoder/validator (bounds, pseudo, cycles) |
@@ -105,11 +115,14 @@ initializer for future linking into `audit-core` (`CAP_ANIM = 0x400`).
 
 Committed dist provenance: `dist/audit_anim_kernel.wasm` 15 exports
 (12 functions + `memory` / `__data_end` / `__heap_base`), 0 imports,
-439,021 B, sha256
-`06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64`
-(M224 rebuild against the renumbered audit-ust1 gridTracks mask, built
-in-place from this worktree with two fresh `CARGO_TARGET_DIR`s producing
-identical bytes; previous M203 rework r1 provenance: 438,173 B, sha256
+468,851 B, sha256
+`214b1e0eab2d90e1e4071ca7d9cbd0f03768fc5d2f32d46b4d595a967b4713d6`
+(M244 rebuild after adding the `grid.rs` path include required by the M236
+`values.rs` grid shorthand expansion; built in-place from this worktree with
+two fresh `CARGO_TARGET_DIR`s producing identical bytes; previous M224
+rebuild against the renumbered audit-ust1 gridTracks mask: 439,021 B, sha256
+`06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64`;
+previous M203 rework r1 provenance: 438,173 B, sha256
 `f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`;
 see ABI.md for the cross-checkout path caveat).
 

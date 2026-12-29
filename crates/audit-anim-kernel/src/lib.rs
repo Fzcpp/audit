@@ -38,6 +38,14 @@
 #[path = "../../audit-style-kernel/src/values.rs"]
 pub mod values;
 
+// M236 moved grid shorthand expansion (`grid-column` / `grid-row` /
+// `grid-area` / `grid-template`) from `values.rs` into `grid.rs`, which
+// `values.rs` calls as `crate::grid::*`; include it next to `values` so the
+// shared parser tree compiles in this crate too (grid.rs only uses
+// `crate::values`).
+#[path = "../../audit-style-kernel/src/grid.rs"]
+pub mod grid;
+
 pub mod anim;
 pub mod core_embed;
 pub mod easing;
