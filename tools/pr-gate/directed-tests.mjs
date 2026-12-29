@@ -3,10 +3,19 @@
 // 映射规则（与仓库目录同名对应 + 内核/ crate 的显式规则，无额外配置表）：
 // - src/<name>/**、tools/<name>/**  ->  test/<name>/*.test.mjs
 // - test/<name>/**                  ->  test/<name>/*.test.mjs
-// - crates/audit-font-shaper/**     ->  test/air-font/*.test.mjs（canonical air-font 绑定测试）
-// - crates/audit-layout-kernel/** 与其余 crates/**
-//                                   ->  test/kernel/*.test.mjs + test/air-layout/*.test.mjs
-//                                      （真实布局/会话测试；不走 smoke 兜底，确保 Rust 内核改动有实质测试覆盖）
+// - crates/audit-font-shaper/** 与 crates/audit-font-metrics/**
+//                                   ->  test/air-font/*.test.mjs（canonical air-font 绑定测试；
+//                                      旧 src/font-shaper-rs/ 已删除，不再引用）
+// - crates/audit-layout-kernel/**   ->  test/kernel/*.test.mjs + test/air-layout/*.test.mjs
+//                                      （真实布局/会话测试；旧顶层 kernel/session.mjs 已删除，
+//                                      test/kernel 为现行纯 Node v2 ABI 测试集）
+// - crates/audit-style-kernel/**    ->  test/air-style-kernel/*.test.mjs
+// - crates/audit-render-plan-kernel/** -> test/air-render-plan-kernel/*.test.mjs
+// - crates/audit-core/**            ->  test/air-kernel-core/*.test.mjs + test/air-core-gate/*.test.mjs
+//                                      + test/air-style-kernel/*.test.mjs + test/air-render-plan-kernel/*.test.mjs
+//                                      （统一核心聚合 layout/style/render/font 命名空间，须连带三域测试）
+// - 其余 crates/**                  ->  test/kernel/*.test.mjs + test/air-layout/*.test.mjs
+//                                      （不走 smoke 兜底，确保 Rust 内核改动有实质测试覆盖）
 // - 无映射（找不到同名 test 子目录或子目录无测试文件）-> 跑仓库 smoke 测试兜底。
 //
 // resolveDirectedTests 是纯函数（只需 testRoot 指向真实 test/ 目录，单测以临时目录或仓库目录调用）；
@@ -54,6 +63,16 @@ export const resolveDirectedTests = ({ changedFiles = [], testRoot } = {}) => {
       candidateNames = [second];
     } else if (head === 'crates' && second === 'audit-font-shaper') {
       candidateNames = ['air-font'];
+    } else if (head === 'crates' && second === 'audit-font-metrics') {
+      candidateNames = ['air-font'];
+    } else if (head === 'crates' && second === 'audit-style-kernel') {
+      candidateNames = ['air-style-kernel'];
+    } else if (head === 'crates' && second === 'audit-render-plan-kernel') {
+      candidateNames = ['air-render-plan-kernel'];
+    } else if (head === 'crates' && second === 'audit-core') {
+      // 统一核心聚合 layout/style/render/font 四命名空间：自身门（air-kernel-core +
+      // air-core-gate）之外连带 style/render 两域测试（M150）。
+      candidateNames = ['air-kernel-core', 'air-core-gate', 'air-style-kernel', 'air-render-plan-kernel'];
     } else if (head === 'crates') {
       candidateNames = ['kernel', 'air-layout'];
     }
