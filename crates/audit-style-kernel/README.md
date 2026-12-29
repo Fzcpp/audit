@@ -63,7 +63,12 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
     `linear` + `pxTerm` on the length row like JS `calcLengthOrLinear`, in
     gradient centers / explicit radii / stop offsets, `background-size`
     axes, `transform-origin`, clip-shape lengths and background-position
-    axis rows (axis kind 2/3);
+    axis rows (axis kind 2/3). Whether a `%` expression is representable is
+    decided by a port of the JS symbolic `decomposeAffinePercentCalc`
+    (piecewise-affine segments in the percentage base), so same-kind
+    percentage `min()`/`max()`/`clamp()` stay affine
+    (`calc(min(10%, 100%) + 2px)` → linear 10 + pxTerm 2) while piecewise
+    mixed-unit forms fail closed with error `1` exactly like the JS emitter;
   - `animation`/`transition` declarations and their longhands → `animations`
     side table (effect/duration/delay/easing/cubic-bezier/steps/iteration/
     direction/fill/play-state).
@@ -78,7 +83,12 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
 
 - `0` OK
 - `1` non-representable in the rev-0 128-word schema (e.g. unresolved
-  percentage `calc()` flex-basis decomposition, non-finite values, invalid
+  percentage `calc()` flex-basis decomposition, mixed-unit or piecewise
+  `min()`/`max()`/`clamp()` percentage math that JS
+  `decomposeAffinePercentCalc` cannot reduce to one affine row (e.g.
+  `background-size: clamp(100px, 50%, 300px)`,
+  `calc(1px + clamp(10%, 5px, 20%))`, in all length-row contexts), non-finite
+  values, invalid
   `background-repeat`/`background-origin`/`background-attachment` keywords
   that the JS emitter rejects with a `RangeError` — including a `background`
   shorthand box keyword `text` that lands on the origin list — and linear
@@ -139,7 +149,7 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~519 KB)
+## ABI (wasm32-unknown-unknown, 0 imports, ~537 KB)
 
 Exports (`air_style_*` namespace):
 
@@ -206,12 +216,13 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 27 passed / 0 failed (APR1 decode, values
-  incl. `grad` angles / prefixed gradients / `background` shorthand expansion,
-  selector incl. per-node `:has`/complex state pseudos, cascade incl.
-  fail-closed unsupported value families and `env()` in non-custom
-  declarations, emit, side-table interning/serialization/snapshot rollback).
-- `node --test test/air-style-kernel/*.test.mjs`: 14 passed / 0 failed:
+- `cargo test --offline --locked`: 28 passed / 0 failed (APR1 decode, values
+  incl. `grad` angles / prefixed gradients / `background` shorthand expansion
+  and affine percentage-calc decomposition, selector incl. per-node
+  `:has`/complex state pseudos, cascade incl. fail-closed unsupported value
+  families and `env()` in non-custom declarations, emit, side-table
+  interning/serialization/snapshot rollback).
+- `node --test test/air-style-kernel/*.test.mjs`: 15 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
@@ -220,7 +231,8 @@ node --test test/air-style-kernel/*.test.mjs
     gradients with kinds 1..6, shadows, transforms incl. rotate/skew/grad
     matrices, clipShapes incl. `pxTerm`, filters, backdropFilters,
     backgroundLayers incl. edge-offset position axes, linear `pxTerm` offsets
-    and `background-size` pxTerm rows, animations with animation + transition
+    and `background-size` pxTerm rows from same-kind percentage
+    `min()`/`max()`/`clamp()` calc, animations with animation + transition
     entries, textExtras, tableStyles, images) deep-equal to JS
     `StyleResolver` + `style-record-v2-emit.mjs` on the supported corpus
     nodes; the corpus includes color functions (`hsl/hsla/hwb/lab/lch/oklab/
@@ -259,17 +271,48 @@ node --test test/air-style-kernel/*.test.mjs
     line-height/filter/backdrop-filter/shadow/transform/clip-path/object-
     position/unit slots, including `calc()` and `var()`-resolved values)
     reports error 2 + zeroed rows; an unreferenced custom property holding
-    `env()` and parity-safe invalid values stay error 0; mid-emit error
+    `env()` and parity-safe invalid values stay error 0; mixed-unit/piecewise
+    `min()`/`max()`/`clamp()` percentage calc (`background-size:
+    clamp(100px, 50%, 300px)`, `calc(1px + clamp(10%, 5px, 20%))`,
+    `calc(clamp(10%, 5px, 20%) - 1px)`) reports error 1 + zeroed rows in
+    every length-row context while same-kind percentage forms still resolve
+    with the affine `linear` + `pxTerm` row (JS `decomposeAffinePercentCalc`
+    parity); mid-emit error
     (`background-repeat: bogus` after a gradient row was interned; error 1,
     JS emitter throws RangeError) rolls back interned side rows (no SST1
     orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap) and
     `air_style_input_ptr` matches `air_style_input_ensure`; invalid APR1/tree
     rejected atomically.
-- wasm artifact: `dist/audit_style_kernel.wasm` (518,628 B, sha256
-  `1e382059a6ffa205baef65b0f4b164fc6dec5e9e17c999c548e526e3829ad115`),
+- wasm artifact: `dist/audit_style_kernel.wasm` (536,591 B, sha256
+  `d1a89d2df3787801515d5ed8a6a4ac91f216501aef7ab517285e9a2733b9926c`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`); an offline rebuild in a clean temp `CARGO_TARGET_DIR` is
   byte-identical.
+
+## Review round-2 rework notes (M40 r3)
+
+- P2-1 fixed: percentage `calc()`/`min()`/`max()`/`clamp()` representability
+  is now decided by a Rust port of JS `decomposeAffinePercentCalc` (symbolic
+  piecewise-affine segments in the percentage base) instead of the previous
+  three-point numeric probe. The probe misclassified mixed-unit
+  `min()/max()/clamp()` (`clamp(100px, 50%, 300px)`,
+  `calc(1px + clamp(10%, 5px, 20%))`, `calc(clamp(10%, 5px, 20%) - 1px)`) as
+  affine and emitted a fabricated row with error `0`, while JS
+  `decomposeAffinePercentCalc` returns `null` and `calcLengthOrLinear` throws
+  `RangeError` (error `1`). These now fail closed as error `1` in all nine
+  probed length-row contexts (background-size x/y, background-position axis,
+  gradient center/stop/radius, transform-origin, clip inset, background
+  shorthand size), and same-kind percentage `min()/max()/clamp()` remains
+  supported: `calc(min(10%, 100%) + 2px)` → linear 10 + pxTerm 2,
+  `calc(max(10%, 50%) + 2px)` → linear 50 + pxTerm 2,
+  `calc(clamp(10%, 20%, 30%) + 1px)` → linear 20 + pxTerm 1. Corpus adds the
+  same-kind forms (incl. a gradient center), `negative.test.mjs` adds the
+  mixed-unit error-1 cases across contexts, and a Rust unit test covers the
+  decomposition itself. A 153-combination differential probe (17 expressions
+  × 9 contexts) plus a 600-case random expression fuzz against the JS
+  emitter report zero error/row/side-table mismatches (one pre-existing
+  non-percentage `calc(0 * 0.5)` gradient-stop divergence exists on the base
+  slice and is unrelated to this change).
 
 ## Review round-1 rework notes (M40 r2)
 

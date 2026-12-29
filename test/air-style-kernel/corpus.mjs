@@ -444,6 +444,11 @@ export const CORPUS_RULES = [
   { selector: '.bg-size-pxterm', declarations: { 'background-image': 'linear-gradient(red, blue)', 'background-size': 'calc(50% + 1px) 20%' } },
   { selector: '.t-origin-pxterm', declarations: { transform: 'rotate(10deg)', 'transform-origin': 'calc(10% + 2px) 20%' } },
   { selector: '.clip-pxterm', declarations: { 'clip-path': 'inset(calc(10% + 2px))' } },
+  // ---- Slice 2 r3: same-kind percentage min()/max()/clamp() calc stays affine ----
+  { selector: '.bg-size-min-kind', declarations: { 'background-image': 'linear-gradient(red, blue)', 'background-size': 'calc(min(10%, 100%) + 2px) 20%' } },
+  { selector: '.bg-size-max-kind', declarations: { 'background-image': 'linear-gradient(red, blue)', 'background-size': 'calc(max(10%, 50%) + 2px) 20%' } },
+  { selector: '.bg-size-clamp-pct', declarations: { 'background-image': 'linear-gradient(red, blue)', 'background-size': 'calc(clamp(10%, 20%, 30%) + 1px) 20%' } },
+  { selector: '.grad-center-min-kind', declarations: { 'background-image': 'radial-gradient(circle at calc(min(10%, 100%) + 2px) 20%, red, blue)' } },
 ];
 
 export function buildCorpus() {
@@ -654,6 +659,11 @@ export function buildCorpus() {
     el('div', { className: 'bg-size-pxterm' }),
     el('div', { className: 't-origin-pxterm' }),
     el('div', { className: 'clip-pxterm' }),
+    // ---- Slice 2 r3 nodes ----
+    el('div', { className: 'bg-size-min-kind' }),
+    el('div', { className: 'bg-size-max-kind' }),
+    el('div', { className: 'bg-size-clamp-pct' }),
+    el('div', { className: 'grad-center-min-kind' }),
   ];
   const root = doc(topLevel);
   return { root, viewport: VIEWPORT };

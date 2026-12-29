@@ -310,6 +310,24 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
     run.sideTables.clipShapes.some((shape) => shape.insetTop.pxTerm !== undefined),
     'corpus must exercise clip-path pxTerm lengths',
   );
+  // Same-kind percentage min()/max()/clamp() calc() stays affine (JS
+  // decomposeAffinePercentCalc returns one segment) and keeps the pxTerm row.
+  assert.ok(
+    bgLayers.some((layer) => layer.sizeX.value === 10 && layer.sizeX.pxTerm === 2),
+    'corpus must exercise calc(min(10%, 100%) + 2px) as linear 10 + pxTerm 2',
+  );
+  assert.ok(
+    bgLayers.some((layer) => layer.sizeX.value === 50 && layer.sizeX.pxTerm === 2),
+    'corpus must exercise calc(max(10%, 50%) + 2px) as linear 50 + pxTerm 2',
+  );
+  assert.ok(
+    bgLayers.some((layer) => layer.sizeX.value === 20 && layer.sizeX.pxTerm === 1),
+    'corpus must exercise calc(clamp(10%, 20%, 30%) + 1px) as linear 20 + pxTerm 1',
+  );
+  assert.ok(
+    run.sideTables.gradients.some((g) => g.center.x.value === 10 && g.center.x.pxTerm === 2),
+    'corpus must exercise min() percentage calc in a gradient center row',
+  );
 
   // Literal spot checks (independent of the parity comparison).
   const byIndex = new Map(expected.indexed.map(({ node, index }) => [describeNode(node), index]));

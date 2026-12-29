@@ -774,6 +774,560 @@ pub fn evaluate_calc(text: &str, ctx: &LengthCtx) -> Option<CalcResult> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Exact affine-in-percent decomposition of calc()/min()/max()/clamp()
+// (mirrors JS `decomposeAffinePercentCalc` in src/air-style/values.mjs).
+//
+// A length as a function of the percentage base B (B >= 0) is a sorted
+// piecewise-affine list: on [start_i, start_{i+1}) the value is
+// `p_i * B / 100 + c_i`. Only a single segment is representable as one rev-0
+// length row; min()/max()/clamp() with mixed percentage/px branches produce
+// multiple segments and must fail closed (JS `calcLengthOrLinear` throws
+// RangeError).
+// ---------------------------------------------------------------------------
+
+const AFFINE_MAX_SEGMENTS: usize = 32;
+const AFFINE_EPS: f64 = 1e-12;
+
+#[derive(Debug, Clone, Copy)]
+struct AffineSeg {
+    start: f64,
+    p: f64,
+    c: f64,
+}
+
+#[derive(Debug, Clone)]
+enum AffineTerm {
+    Num(f64),
+    Len(Vec<AffineSeg>),
+}
+
+fn affine_finite(value: f64) -> Option<f64> {
+    if value.is_finite() {
+        Some(if value == 0.0 { 0.0 } else { value })
+    } else {
+        None
+    }
+}
+
+fn affine_close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= AFFINE_EPS * 1.0f64.max(a.abs()).max(b.abs())
+}
+
+fn affine_len_term(segments: Vec<AffineSeg>) -> Option<Vec<AffineSeg>> {
+    if segments.is_empty() || segments.len() > AFFINE_MAX_SEGMENTS {
+        return None;
+    }
+    let mut out: Vec<AffineSeg> = Vec::with_capacity(segments.len());
+    for (i, seg) in segments.iter().enumerate() {
+        let start = affine_finite(seg.start)?;
+        let p = affine_finite(seg.p)?;
+        let c = affine_finite(seg.c)?;
+        if i == 0 && start != 0.0 {
+            return None;
+        }
+        if i > 0 && !(start > out[i - 1].start) {
+            return None;
+        }
+        out.push(AffineSeg { start, p, c });
+    }
+    Some(out)
+}
+
+fn affine_const_len(px: f64) -> Option<Vec<AffineSeg>> {
+    let c = affine_finite(px)?;
+    affine_len_term(vec![AffineSeg { start: 0.0, p: 0.0, c }])
+}
+
+fn affine_percent_len(pct: f64) -> Option<Vec<AffineSeg>> {
+    let p = affine_finite(pct)?;
+    affine_len_term(vec![AffineSeg { start: 0.0, p, c: 0.0 }])
+}
+
+fn affine_push_segment(out: &mut Vec<AffineSeg>, start: f64, p: f64, c: f64) -> bool {
+    if let Some(prev) = out.last() {
+        if prev.start == start {
+            let last = out.len() - 1;
+            out[last] = AffineSeg { start, p, c };
+            return true;
+        }
+        if affine_close(prev.p, p) && affine_close(prev.c, c) {
+            return true;
+        }
+    }
+    if out.len() >= AFFINE_MAX_SEGMENTS {
+        return false;
+    }
+    out.push(AffineSeg { start, p, c });
+    true
+}
+
+fn affine_breakpoints(a: &[AffineSeg], b: &[AffineSeg]) -> Vec<f64> {
+    let mut points: Vec<f64> = Vec::with_capacity(a.len() + b.len() + 1);
+    points.push(0.0);
+    for seg in a {
+        points.push(seg.start);
+    }
+    for seg in b {
+        points.push(seg.start);
+    }
+    points.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    points.dedup();
+    points
+}
+
+fn affine_segment_at(segs: &[AffineSeg], x: f64) -> AffineSeg {
+    let mut lo = 0usize;
+    let mut hi = segs.len() - 1;
+    while lo < hi {
+        let mid = (lo + hi + 1) >> 1;
+        if segs[mid].start <= x {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    segs[lo]
+}
+
+fn affine_linear_combine(a: &[AffineSeg], b: &[AffineSeg], sign: f64) -> Option<Vec<AffineSeg>> {
+    let points = affine_breakpoints(a, b);
+    let mut out: Vec<AffineSeg> = Vec::new();
+    for i in 0..points.len() {
+        let start = points[i];
+        let end = if i + 1 < points.len() { points[i + 1] } else { f64::INFINITY };
+        if end <= start {
+            continue;
+        }
+        let sa = affine_segment_at(a, start);
+        let sb = affine_segment_at(b, start);
+        let p = affine_finite(sa.p + sign * sb.p)?;
+        let c = affine_finite(sa.c + sign * sb.c)?;
+        if !affine_push_segment(&mut out, start, p, c) {
+            return None;
+        }
+    }
+    affine_len_term(out)
+}
+
+fn affine_scale(a: &[AffineSeg], factor: f64, divide: bool) -> Option<Vec<AffineSeg>> {
+    let k = affine_finite(factor)?;
+    if divide && k == 0.0 {
+        return None;
+    }
+    let mut out: Vec<AffineSeg> = Vec::new();
+    for seg in a {
+        let p = affine_finite(if divide { seg.p / k } else { seg.p * k })?;
+        let c = affine_finite(if divide { seg.c / k } else { seg.c * k })?;
+        if !affine_push_segment(&mut out, seg.start, p, c) {
+            return None;
+        }
+    }
+    affine_len_term(out)
+}
+
+fn affine_min_max(a: &[AffineSeg], b: &[AffineSeg], is_min: bool) -> Option<Vec<AffineSeg>> {
+    let points = affine_breakpoints(a, b);
+    let mut out: Vec<AffineSeg> = Vec::new();
+    for i in 0..points.len() {
+        let lo = points[i];
+        let hi = if i + 1 < points.len() { points[i + 1] } else { f64::INFINITY };
+        if hi <= lo {
+            continue;
+        }
+        let sa = affine_segment_at(a, lo);
+        let sb = affine_segment_at(b, lo);
+        let dp = sa.p - sb.p;
+        let dc = sa.c - sb.c;
+        let mut cuts: Vec<f64> = vec![lo];
+        if !affine_close(dp, 0.0) {
+            // Crossing of the two affine branches: (dp * B) / 100 + dc = 0.
+            let root = (-dc * 100.0) / dp;
+            let hi_abs = if hi.is_finite() { hi.abs() } else { 0.0 };
+            let eps = AFFINE_EPS * 1.0f64.max(lo.abs()).max(hi_abs);
+            if root.is_finite() && root > lo + eps && (!hi.is_finite() || root < hi - eps) {
+                cuts.push(root);
+            }
+        }
+        for k in 0..cuts.len() {
+            let start = cuts[k];
+            let end = if k + 1 < cuts.len() { cuts[k + 1] } else { hi };
+            if end <= start {
+                continue;
+            }
+            let pick_a;
+            if affine_close(dp, 0.0) && affine_close(dc, 0.0) {
+                pick_a = true;
+            } else if affine_close(dp, 0.0) {
+                pick_a = if is_min { dc <= 0.0 } else { dc >= 0.0 };
+            } else {
+                let finite_end = end.is_finite();
+                let mut probe = if finite_end {
+                    start + (end - start) / 2.0
+                } else if start > 0.0 {
+                    start * 2.0
+                } else {
+                    1.0
+                };
+                let mut diff = (dp * probe) / 100.0 + dc;
+                if !diff.is_finite() || affine_close(diff, 0.0) {
+                    probe = if finite_end {
+                        start + (end - start) * 0.75
+                    } else if start > 0.0 {
+                        start * 1.5
+                    } else {
+                        1.5
+                    };
+                    diff = (dp * probe) / 100.0 + dc;
+                    if !diff.is_finite() || affine_close(diff, 0.0) {
+                        diff = dp;
+                    }
+                }
+                pick_a = if is_min { diff <= 0.0 } else { diff >= 0.0 };
+            }
+            let chosen = if pick_a { sa } else { sb };
+            if !affine_push_segment(&mut out, start, chosen.p, chosen.c) {
+                return None;
+            }
+        }
+    }
+    affine_len_term(out)
+}
+
+struct AffineCalcParser {
+    chars: Vec<char>,
+    pos: usize,
+    vw_base: f64,
+    vh_base: f64,
+    parent_font_size: f64,
+    root_font_size: f64,
+    ch_base: f64,
+}
+
+impl AffineCalcParser {
+    fn skip_ws(&mut self) {
+        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_number(&mut self) -> Option<f64> {
+        let start = self.pos;
+        let mut saw_digit = false;
+        while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+            self.pos += 1;
+            saw_digit = true;
+        }
+        if self.pos < self.chars.len() && self.chars[self.pos] == '.' {
+            self.pos += 1;
+            while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                self.pos += 1;
+                saw_digit = true;
+            }
+        }
+        if !saw_digit {
+            self.pos = start;
+            return None;
+        }
+        if self.pos < self.chars.len() && (self.chars[self.pos] == 'e' || self.chars[self.pos] == 'E') {
+            let exp_start = self.pos;
+            self.pos += 1;
+            if self.pos < self.chars.len() && (self.chars[self.pos] == '+' || self.chars[self.pos] == '-') {
+                self.pos += 1;
+            }
+            if self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            } else {
+                self.pos = exp_start;
+            }
+        }
+        let text: String = self.chars[start..self.pos].iter().collect();
+        let value: f64 = text.parse().ok()?;
+        if value.is_finite() {
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    fn make_num(value: f64) -> Option<AffineTerm> {
+        affine_finite(value).map(AffineTerm::Num)
+    }
+
+    fn parse_number_with_unit(&mut self, sign: f64) -> Option<AffineTerm> {
+        if self.pos >= self.chars.len() {
+            return None;
+        }
+        let num = self.parse_number()?;
+        let signed = sign * num;
+        let mut unit = String::new();
+        if self.pos < self.chars.len() && self.chars[self.pos] == '%' {
+            unit.push('%');
+            self.pos += 1;
+        } else {
+            let u_start = self.pos;
+            while self.pos < self.chars.len() && self.chars[self.pos].is_ascii_alphabetic() {
+                self.pos += 1;
+            }
+            unit = self.chars[u_start..self.pos].iter().collect::<String>().to_lowercase();
+        }
+        match unit.as_str() {
+            "" => Self::make_num(signed),
+            "px" => affine_const_len(signed).map(AffineTerm::Len),
+            "em" => affine_const_len(signed * self.parent_font_size).map(AffineTerm::Len),
+            "rem" => affine_const_len(signed * self.root_font_size).map(AffineTerm::Len),
+            "ch" => affine_const_len(signed * self.ch_base).map(AffineTerm::Len),
+            "vw" => affine_const_len(percent_base_to_px(signed, self.vw_base)?).map(AffineTerm::Len),
+            "vh" => affine_const_len(percent_base_to_px(signed, self.vh_base)?).map(AffineTerm::Len),
+            "%" => affine_percent_len(signed).map(AffineTerm::Len),
+            _ => None,
+        }
+    }
+
+    fn parse_value(&mut self) -> Option<AffineTerm> {
+        self.skip_ws();
+        if self.pos >= self.chars.len() {
+            return None;
+        }
+        let ch = self.chars[self.pos];
+        if ch == '(' {
+            self.pos += 1;
+            let inner = self.parse_sum()?;
+            self.skip_ws();
+            if self.pos >= self.chars.len() || self.chars[self.pos] != ')' {
+                return None;
+            }
+            self.pos += 1;
+            return Some(inner);
+        }
+        if ch == '+' || ch == '-' {
+            self.pos += 1;
+            let sign = if ch == '-' { -1.0 } else { 1.0 };
+            return self.parse_number_with_unit(sign);
+        }
+        if ch.is_ascii_digit() || ch == '.' {
+            return self.parse_number_with_unit(1.0);
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' || ch == '-' {
+            return self.parse_function();
+        }
+        None
+    }
+
+    fn parse_function(&mut self) -> Option<AffineTerm> {
+        let name_start = self.pos;
+        while self.pos < self.chars.len() {
+            let c = self.chars[self.pos];
+            if c.is_ascii_alphabetic() || c.is_ascii_digit() || c == '_' || c == '-' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let name: String = self.chars[name_start..self.pos].iter().collect::<String>().to_lowercase();
+        if name.is_empty() || self.pos >= self.chars.len() || self.chars[self.pos] != '(' {
+            return None;
+        }
+        if name != "calc" && name != "clamp" && name != "min" && name != "max" {
+            return None;
+        }
+        self.pos += 1;
+        self.skip_ws();
+        if self.pos >= self.chars.len() || self.chars[self.pos] == ')' {
+            return None;
+        }
+        let mut args: Vec<AffineTerm> = Vec::new();
+        loop {
+            let arg = self.parse_sum()?;
+            args.push(arg);
+            self.skip_ws();
+            if self.pos < self.chars.len() && self.chars[self.pos] == ',' {
+                self.pos += 1;
+                self.skip_ws();
+                continue;
+            }
+            if self.pos < self.chars.len() && self.chars[self.pos] == ')' {
+                self.pos += 1;
+                break;
+            }
+            return None;
+        }
+        if name == "calc" {
+            return if args.len() == 1 { args.pop() } else { None };
+        }
+        let first_is_num = matches!(args[0], AffineTerm::Num(_));
+        for arg in args.iter().skip(1) {
+            if matches!(arg, AffineTerm::Num(_)) != first_is_num {
+                return None;
+            }
+        }
+        if first_is_num {
+            let values: Vec<f64> = args
+                .iter()
+                .map(|arg| if let AffineTerm::Num(v) = arg { *v } else { 0.0 })
+                .collect();
+            if name == "clamp" {
+                if values.len() != 3 {
+                    return None;
+                }
+                return Self::make_num(values[0].max(values[1].min(values[2])));
+            }
+            let mut value = values[0];
+            for v in values.iter().skip(1) {
+                value = if name == "min" { value.min(*v) } else { value.max(*v) };
+            }
+            return Self::make_num(value);
+        }
+        let mut segs: Vec<Vec<AffineSeg>> = Vec::with_capacity(args.len());
+        for arg in args {
+            if let AffineTerm::Len(s) = arg {
+                segs.push(s);
+            } else {
+                return None;
+            }
+        }
+        if name == "clamp" {
+            if segs.len() != 3 {
+                return None;
+            }
+            let inner = affine_min_max(&segs[1], &segs[2], true)?;
+            return affine_min_max(&segs[0], &inner, false).map(AffineTerm::Len);
+        }
+        let mut value = segs[0].clone();
+        for s in segs.iter().skip(1) {
+            value = affine_min_max(&value, s, name == "min")?;
+        }
+        Some(AffineTerm::Len(value))
+    }
+
+    fn parse_product(&mut self) -> Option<AffineTerm> {
+        let mut left = self.parse_value()?;
+        loop {
+            self.skip_ws();
+            if self.pos >= self.chars.len() {
+                break;
+            }
+            let ch = self.chars[self.pos];
+            if ch != '*' && ch != '/' {
+                break;
+            }
+            self.pos += 1;
+            let right = self.parse_value()?;
+            if ch == '*' {
+                left = match (&left, &right) {
+                    (AffineTerm::Len(_), AffineTerm::Len(_)) => return None,
+                    (AffineTerm::Num(a), AffineTerm::Num(b)) => Self::make_num(*a * *b)?,
+                    (AffineTerm::Len(segs), AffineTerm::Num(n)) => {
+                        AffineTerm::Len(affine_scale(segs, *n, false)?)
+                    }
+                    (AffineTerm::Num(n), AffineTerm::Len(segs)) => {
+                        AffineTerm::Len(affine_scale(segs, *n, false)?)
+                    }
+                };
+            } else {
+                let k = match right {
+                    AffineTerm::Num(k) => k,
+                    AffineTerm::Len(_) => return None,
+                };
+                if k == 0.0 {
+                    return None;
+                }
+                left = match left {
+                    AffineTerm::Num(a) => Self::make_num(a / k)?,
+                    AffineTerm::Len(segs) => AffineTerm::Len(affine_scale(&segs, k, true)?),
+                };
+            }
+        }
+        Some(left)
+    }
+
+    fn parse_sum(&mut self) -> Option<AffineTerm> {
+        let mut left = self.parse_product()?;
+        loop {
+            self.skip_ws();
+            if self.pos >= self.chars.len() {
+                break;
+            }
+            let ch = self.chars[self.pos];
+            if ch != '+' && ch != '-' {
+                break;
+            }
+            // CSS Values 4 §10.8: binary + and - require whitespace on both sides.
+            if self.pos == 0
+                || !self.chars[self.pos - 1].is_whitespace()
+                || self.pos + 1 >= self.chars.len()
+                || !self.chars[self.pos + 1].is_whitespace()
+            {
+                return None;
+            }
+            self.pos += 1;
+            let right = self.parse_product()?;
+            let left_is_num = matches!(left, AffineTerm::Num(_));
+            let right_is_num = matches!(right, AffineTerm::Num(_));
+            if left_is_num != right_is_num {
+                return None;
+            }
+            left = if left_is_num {
+                let (AffineTerm::Num(a), AffineTerm::Num(b)) = (left, right) else {
+                    return None;
+                };
+                Self::make_num(if ch == '+' { a + b } else { a - b })?
+            } else {
+                let (AffineTerm::Len(a), AffineTerm::Len(b)) = (left, right) else {
+                    return None;
+                };
+                let sign = if ch == '+' { 1.0 } else { -1.0 };
+                AffineTerm::Len(affine_linear_combine(&a, &b, sign)?)
+            };
+        }
+        Some(left)
+    }
+}
+
+/// Exact affine decomposition `pct% of base + px` for a percentage math
+/// expression (JS `decomposeAffinePercentCalc`). Returns `None` for env(),
+/// malformed expressions, non-length results and piecewise min/max/clamp.
+pub fn decompose_affine_percent_calc(text: &str, ctx: &LengthCtx) -> Option<(f64, f64)> {
+    if has_env_call(text) {
+        return None;
+    }
+    let source = text.trim();
+    if source.is_empty() {
+        return None;
+    }
+    let vw_base = if ctx.viewport_w.is_finite() && ctx.viewport_w >= 0.0 { ctx.viewport_w } else { 0.0 };
+    let vh_base = if ctx.viewport_h.is_finite() && ctx.viewport_h >= 0.0 { ctx.viewport_h } else { 0.0 };
+    let parent_font_size = font_size_base_or_default(ctx.parent_font_size);
+    let root_font_size = font_size_base_or_default(ctx.root_font_size);
+    let ch_base = parent_font_size * 0.5;
+    let mut parser = AffineCalcParser {
+        chars: source.chars().collect(),
+        pos: 0,
+        vw_base,
+        vh_base,
+        parent_font_size,
+        root_font_size,
+        ch_base,
+    };
+    let result = parser.parse_sum()?;
+    parser.skip_ws();
+    if parser.pos != parser.chars.len() {
+        return None;
+    }
+    let AffineTerm::Len(segs) = result else {
+        return None;
+    };
+    if segs.len() != 1 {
+        return None;
+    }
+    let seg = segs[0];
+    let pct = affine_finite(seg.p)?;
+    let px = affine_finite(seg.c)?;
+    Some((pct, px))
+}
+
 pub fn resolve_length(len: &Length, ctx: &LengthCtx) -> Option<f64> {
     if len.unit == LenUnit::Calc && has_env_call(&len.expression) {
         return None;
@@ -6450,6 +7004,32 @@ mod tests {
         assert!(expand_shorthand("background", "url(a.png) / cover / auto", None).is_none());
         assert!(expand_shorthand("background", "", None).is_none());
         assert!(expand_shorthand("background", "none", None).is_some());
+    }
+
+    #[test]
+    fn affine_percent_calc_decomposition() {
+        let c = ctx().with_percent_base(1000.0);
+        // Single-segment affine expressions.
+        assert_eq!(decompose_affine_percent_calc("calc(10% + 2px)", &c), Some((10.0, 2.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(50%)", &c), Some((50.0, 0.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(2em + 10%)", &c), Some((10.0, 32.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(10% * 2)", &c), Some((20.0, 0.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(10% / 2)", &c), Some((5.0, 0.0)));
+        assert_eq!(decompose_affine_percent_calc("min(10% + 5px, 10% + 20px)", &c), Some((10.0, 5.0)));
+        // Same-kind percentage min/max/clamp stay affine (JS same-kind rule).
+        assert_eq!(decompose_affine_percent_calc("calc(min(10%, 100%) + 2px)", &c), Some((10.0, 2.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(max(10%, 50%) + 2px)", &c), Some((50.0, 2.0)));
+        assert_eq!(decompose_affine_percent_calc("calc(clamp(10%, 20%, 30%) + 1px)", &c), Some((20.0, 1.0)));
+        // Piecewise mixed-unit min/max/clamp are not a single affine row.
+        assert_eq!(decompose_affine_percent_calc("clamp(100px, 50%, 300px)", &c), None);
+        assert_eq!(decompose_affine_percent_calc("calc(1px + clamp(10%, 5px, 20%))", &c), None);
+        assert_eq!(decompose_affine_percent_calc("calc(clamp(10%, 5px, 20%) - 1px)", &c), None);
+        assert_eq!(decompose_affine_percent_calc("min(10%, 20px)", &c), None);
+        assert_eq!(decompose_affine_percent_calc("max(20px, 10%)", &c), None);
+        // env() and malformed math fail closed.
+        assert_eq!(decompose_affine_percent_calc("calc(10% + env(x))", &c), None);
+        assert_eq!(decompose_affine_percent_calc("calc(10%+)", &c), None);
+        assert_eq!(decompose_affine_percent_calc("", &c), None);
     }
 
 }

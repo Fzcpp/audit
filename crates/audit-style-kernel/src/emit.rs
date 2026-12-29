@@ -76,41 +76,19 @@ fn calc_length_or_linear(
 ) -> Result<SideLength, NodeError> {
     let ctx = len_ctx(entry, viewport_w, viewport_h);
     if expression.contains('%') {
-        let lower = expression.to_lowercase();
-        if lower.contains("env(") {
-            return Err(err_non_rep());
-        }
-        let eval_at = |base: f64| -> Option<f64> {
-            let c = values::LengthCtx {
-                parent_font_size: ctx.parent_font_size,
-                root_font_size: ctx.root_font_size,
-                viewport_w: ctx.viewport_w,
-                viewport_h: ctx.viewport_h,
-                percent_base: Some(base),
-            };
-            let res = evaluate_calc(expression, &c)?;
-            if res.is_length && res.value.is_finite() {
-                Some(res.value)
-            } else {
-                None
-            }
-        };
-        let v0 = eval_at(0.0).ok_or_else(err_non_rep)?;
-        let v100 = eval_at(100.0).ok_or_else(err_non_rep)?;
-        let v200 = eval_at(200.0).ok_or_else(err_non_rep)?;
-        let pct = v100 - v0;
-        if (v200 - (v0 + 2.0 * pct)).abs() > 1e-6 {
-            return Err(err_non_rep());
-        }
-        if pct != 0.0 && v0 != 0.0 {
-            // Mirrors JS `calcLengthOrLinear`: percentage-affine calc() rides
-            // unit `linear` with the constant px term on the row.
-            return Ok(SideLength::with_px_term(pct, SIDE_U2_LINEAR, Some(v0)));
+        // Mirrors JS `calcLengthOrLinear`: percentage expressions must
+        // decompose into one affine length (`pct% of base + px`). Piecewise
+        // min()/max()/clamp() with mixed %/px branches and env() fail closed
+        // with the typed error 1 (JS emitter throws RangeError).
+        let (pct, px) = values::decompose_affine_percent_calc(expression, &ctx)
+            .ok_or_else(err_non_rep)?;
+        if pct != 0.0 && px != 0.0 {
+            return Ok(SideLength::with_px_term(pct, SIDE_U2_LINEAR, Some(px)));
         }
         if pct != 0.0 {
             return Ok(SideLength::new(pct, SIDE_U2_PERCENT));
         }
-        return Ok(SideLength::new(v0, SIDE_U2_PX));
+        return Ok(SideLength::new(px, SIDE_U2_PX));
     }
     let res = evaluate_calc(expression, &ctx).ok_or_else(err_non_rep)?;
     if !res.is_length || !res.value.is_finite() {
