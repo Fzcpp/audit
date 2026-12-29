@@ -80,6 +80,16 @@ export function normalizeImageInput(input, label = 'image') {
   if (!data || typeof data.length !== 'number' || data.length !== expected) {
     throw new TypeError(`${label}: data length must be width*height*4 (${expected}), got ${data ? data.length : 'none'}`);
   }
+  // Fast path (M75): byte-typed pixel buffers are already finite integers in
+  // [0, 255] by construction, so a native copy is exact and far cheaper than
+  // the per-value validation loop below (which stays for plain arrays and
+  // wider typed arrays, preserving their fail-closed range/type errors).
+  if (data instanceof Uint8ClampedArray) {
+    return { width, height, data: data.slice() };
+  }
+  if (data instanceof Uint8Array) {
+    return { width, height, data: new Uint8ClampedArray(data) };
+  }
   const out = new Uint8ClampedArray(expected);
   for (let i = 0; i < expected; i += 1) {
     const v = data[i];
@@ -193,12 +203,49 @@ function maskGrid(width, height, clippedRegions) {
   const mask = new Uint8Array(width * height);
   for (const region of clippedRegions) {
     const v = region.visible;
+    if (v.width <= 0 || v.height <= 0) continue;
+    // Row-fill with native set (M75): identical 1-fill, no per-pixel loop.
+    const fill = new Uint8Array(v.width).fill(1);
     for (let y = v.y; y < v.y + v.height; y += 1) {
-      const rowBase = y * width;
-      for (let x = v.x; x < v.x + v.width; x += 1) mask[rowBase + x] = 1;
+      mask.set(fill, y * width + v.x);
     }
   }
   return mask;
+}
+
+function fillSolid(dst, r, g, b, a) {
+  // Whole-buffer solid fill (M75): on 4-byte-aligned buffers a single native
+  // Uint32 fill is far cheaper than any per-pixel loop (the pattern word is
+  // read through a same-endian view, so byte order is correct everywhere).
+  // Byte-identical to the original per-pixel assignments. Misaligned/short
+  // remainders fall back to doubling pattern tiles via native set.
+  if (dst.length === 0) return;
+  if (dst.byteOffset % 4 === 0 && dst.length % 4 === 0) {
+    const word = new Uint32Array(new Uint8ClampedArray([r, g, b, a]).buffer)[0];
+    new Uint32Array(dst.buffer, dst.byteOffset, dst.length / 4).fill(word);
+    return;
+  }
+  const pattern = new Uint8ClampedArray([r, g, b, a]);
+  let tiled = pattern;
+  while (tiled.length < dst.length) {
+    const grown = new Uint8ClampedArray(tiled.length * 2);
+    grown.set(tiled, 0);
+    grown.set(tiled, tiled.length);
+    tiled = grown;
+  }
+  dst.set(tiled.subarray(0, dst.length));
+}
+
+function fillRect(dst, dstWidth, x0, y0, w, h, r, g, b, a) {
+  if (w <= 0 || h <= 0) return;
+  const row = new Uint8ClampedArray(w * 4);
+  for (let i = 0; i < w; i += 1) {
+    const at = i * 4;
+    row[at] = r; row[at + 1] = g; row[at + 2] = b; row[at + 3] = a;
+  }
+  for (let y = y0; y < y0 + h; y += 1) {
+    dst.set(row, (y * dstWidth + x0) * 4);
+  }
 }
 
 /**
@@ -238,29 +285,17 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
 
   const cols = Math.ceil(width / tileSize);
   const rows = Math.ceil(height / tileSize);
-  const tiles = [];
-  for (let row = 0; row < rows; row += 1) {
-    for (let col = 0; col < cols; col += 1) {
-      const x = col * tileSize;
-      const y = row * tileSize;
-      tiles.push({
-        index: row * cols + col,
-        column: col,
-        row,
-        x,
-        y,
-        width: Math.min(tileSize, width - x),
-        height: Math.min(tileSize, height - y),
-        totalPixels: 0,
-        diffPixels: 0,
-        maskedPixels: 0,
-        maskedDiffPixels: 0,
-        maskedMaxChannelDiff: 0,
-        maxChannelDiff: 0,
-        sumMaxDiff: 0,
-      });
-    }
-  }
+  const tileCountTotal = rows * cols;
+  // Flat per-tile accumulators (M75 hot path): typed arrays avoid per-pixel
+  // object property loads/stores and hidden-class churn; the shaped tile
+  // objects are materialized once below with identical field values/order.
+  const tileTotal = new Float64Array(tileCountTotal);
+  const tileDiff = new Float64Array(tileCountTotal);
+  const tileMasked = new Float64Array(tileCountTotal);
+  const tileMaskedDiff = new Float64Array(tileCountTotal);
+  const tileMaskedMax = new Uint8Array(tileCountTotal);
+  const tileMax = new Uint8Array(tileCountTotal);
+  const tileSumMax = new Float64Array(tileCountTotal);
 
   let diffPixels = 0;
   let maskedPixels = 0;
@@ -278,46 +313,79 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
 
   const oData = original.data;
   const aData = air.data;
+  // Single linear pass over RGBA bytes (M75): the byte index IS the pixel
+  // index / 4, so tile columns advance by range instead of a division per
+  // pixel. Accumulation order per statistic is unchanged (row-major pixel
+  // order, channel 0..3 within a pixel), so every sum/ratio is bit-exact.
+  // Uint32 word views power the identical-pixel fast path; they require a
+  // 4-byte-aligned byteOffset (normalize/decode always produce aligned
+  // buffers, but a subarray view input must fall back to the byte loop).
+  const sameWords = oData.byteOffset % 4 === 0
+    && aData.byteOffset % 4 === 0
+    && oData.length % 4 === 0
+    && aData.length % 4 === 0;
+  const oWords = sameWords ? new Uint32Array(oData.buffer, oData.byteOffset, oData.length / 4) : null;
+  const aWords = sameWords ? new Uint32Array(aData.buffer, aData.byteOffset, aData.length / 4) : null;
+  let at = 0;
   for (let y = 0; y < height; y += 1) {
-    const tileRowBase = Math.floor(y / tileSize) * cols;
-    for (let x = 0; x < width; x += 1) {
-      const at = (y * width + x) * 4;
-      let pixelMax = 0;
-      let pixelSum = 0;
-      for (let c = 0; c < 4; c += 1) {
-        const d = Math.abs(oData[at + c] - aData[at + c]);
-        pixelSum += d;
-        if (d > pixelMax) pixelMax = d;
-      }
-      const isDiff = pixelMax > tolerance;
-      const tile = tiles[tileRowBase + Math.floor(x / tileSize)];
-      const isMasked = mask ? mask[y * width + x] === 1 : false;
-      tile.totalPixels += 1;
-      if (isMasked) {
-        maskedPixels += 1;
-        tile.maskedPixels += 1;
-        if (pixelMax > tile.maskedMaxChannelDiff) tile.maskedMaxChannelDiff = pixelMax;
-        if (pixelMax > maskedMaxChannelDiff) maskedMaxChannelDiff = pixelMax;
-        maskedSumMaxDiff += pixelMax;
-        maskedSumAbsDiff += pixelSum;
-        if (isDiff) {
-          maskedDiffPixels += 1;
-          tile.maskedDiffPixels += 1;
+    const tileRow = Math.floor(y / tileSize);
+    const tileRowBase = tileRow * cols;
+    const maskRowBase = y * width;
+    // Tile-column segments (M75): iterate exact [x0, x1) tile spans so the
+    // per-pixel body carries no tileRight/tileCol branch and accumulates
+    // into the same typed-array slot (register-hoisted tile index).
+    for (let tileCol = 0; tileCol < cols; tileCol += 1) {
+      const x0 = tileCol * tileSize;
+      const x1 = Math.min(width, x0 + tileSize);
+      const ti = tileRowBase + tileCol;
+      tileTotal[ti] += x1 - x0;
+      for (let x = x0; x < x1; x += 1, at += 4) {
+        if (mask && mask[maskRowBase + x] === 1) {
+          let pixelMax = 0;
+          let pixelSum = 0;
+          for (let c = 0; c < 4; c += 1) {
+            const d = Math.abs(oData[at + c] - aData[at + c]);
+            pixelSum += d;
+            if (d > pixelMax) pixelMax = d;
+          }
+          maskedPixels += 1;
+          tileMasked[ti] += 1;
+          if (pixelMax > tileMaskedMax[ti]) tileMaskedMax[ti] = pixelMax;
+          if (pixelMax > maskedMaxChannelDiff) maskedMaxChannelDiff = pixelMax;
+          maskedSumMaxDiff += pixelMax;
+          maskedSumAbsDiff += pixelSum;
+          if (pixelMax > tolerance) {
+            maskedDiffPixels += 1;
+            tileMaskedDiff[ti] += 1;
+          }
+          continue;
         }
-        continue;
-      }
-      if (pixelMax > tile.maxChannelDiff) tile.maxChannelDiff = pixelMax;
-      tile.sumMaxDiff += pixelMax;
-      sumMaxDiff += pixelMax;
-      sumAbsDiff += pixelSum;
-      if (pixelMax > maxChannelDiff) maxChannelDiff = pixelMax;
-      if (isDiff) {
-        diffPixels += 1;
-        tile.diffPixels += 1;
-        if (x < minX) minX = x;
-        if (y < minY) minY = y;
-        if (x > maxX) maxX = x;
-        if (y > maxY) maxY = y;
+        // Identical-pixel fast path (M75, 4-byte-aligned buffers only): a
+        // 32-bit word compare proves all four channels equal, so max/sum
+        // deltas are 0 and pixelMax=0 can never exceed tolerance (>= 0) —
+        // the counted branch below then contributes only totalPixels (already
+        // added per segment) and zero-valued sums. Semantics identical.
+        if (sameWords && oWords[at >> 2] === aWords[at >> 2]) continue;
+        let pixelMax = 0;
+        let pixelSum = 0;
+        for (let c = 0; c < 4; c += 1) {
+          const d = Math.abs(oData[at + c] - aData[at + c]);
+          pixelSum += d;
+          if (d > pixelMax) pixelMax = d;
+        }
+        if (pixelMax > tileMax[ti]) tileMax[ti] = pixelMax;
+        tileSumMax[ti] += pixelMax;
+        sumMaxDiff += pixelMax;
+        sumAbsDiff += pixelSum;
+        if (pixelMax > maxChannelDiff) maxChannelDiff = pixelMax;
+        if (pixelMax > tolerance) {
+          diffPixels += 1;
+          tileDiff[ti] += 1;
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
       }
     }
   }
@@ -331,27 +399,30 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
     ? null
     : { x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1, minX, minY, maxX, maxY };
 
-  const shapedTiles = tiles.map((tile) => {
-    const tileCounted = tile.totalPixels - tile.maskedPixels;
-    return {
-      index: tile.index,
-      column: tile.column,
-      row: tile.row,
-      x: tile.x,
-      y: tile.y,
-      width: tile.width,
-      height: tile.height,
-      totalPixels: tile.totalPixels,
+  const shapedTiles = new Array(tileCountTotal);
+  for (let ti = 0; ti < tileCountTotal; ti += 1) {
+    const tileRow = Math.floor(ti / cols);
+    const tileCol = ti - tileRow * cols;
+    const tileCounted = tileTotal[ti] - tileMasked[ti];
+    shapedTiles[ti] = {
+      index: ti,
+      column: tileCol,
+      row: tileRow,
+      x: tileCol * tileSize,
+      y: tileRow * tileSize,
+      width: Math.min(tileSize, width - tileCol * tileSize),
+      height: Math.min(tileSize, height - tileRow * tileSize),
+      totalPixels: tileTotal[ti],
       countedPixels: tileCounted,
-      diffPixels: tile.diffPixels,
-      diffRatio: tileCounted === 0 ? 0 : tile.diffPixels / tileCounted,
-      inkMass: tileCounted === 0 ? 0 : tile.sumMaxDiff / (255 * tileCounted),
-      maskedPixels: tile.maskedPixels,
-      maskedDiffPixels: tile.maskedDiffPixels,
-      maskedMaxChannelDiff: tile.maskedMaxChannelDiff,
-      maxChannelDiff: tile.maxChannelDiff,
+      diffPixels: tileDiff[ti],
+      diffRatio: tileCounted === 0 ? 0 : tileDiff[ti] / tileCounted,
+      inkMass: tileCounted === 0 ? 0 : tileSumMax[ti] / (255 * tileCounted),
+      maskedPixels: tileMasked[ti],
+      maskedDiffPixels: tileMaskedDiff[ti],
+      maskedMaxChannelDiff: tileMaskedMax[ti],
+      maxChannelDiff: tileMax[ti],
     };
-  });
+  }
 
   const topRegions = shapedTiles
     .filter((tile) => tile.diffPixels > 0)
@@ -368,17 +439,31 @@ export function computeVisualDiff(originalInput, airInput, options = {}) {
 
   // Cross-check overall totals against the reused air-gate stats on identical
   // inputs without masks (keeps the two implementations honest with each other).
+  // M75: derive the no-mask gateStats from this pass's own sums instead of a
+  // second full `computeDiffStats` scan — with no mask, countedPixels ===
+  // totalPixels and the formulas below are exactly air-gate's, so the values
+  // are bit-identical (same operands, same order) while halving the loop
+  // work. The cross-check itself is preserved as an invariant: a mismatch
+  // throws fail-closed rather than returning silently divergent stats.
   let gateStats = null;
   if (!mask) {
-    const stats = computeDiffStats(original, air, { tolerance });
     gateStats = {
-      diffPixels: stats.diffPixels,
-      diffRatio: stats.diffRatio,
-      maxChannelDiff: stats.maxChannelDiff,
-      inkMass: stats.inkMass,
-      meanAbsDiff: stats.meanAbsDiff,
-      diffBoundingBox: stats.diffBoundingBox,
+      diffPixels,
+      diffRatio: totalPixels === 0 ? 0 : diffPixels / totalPixels,
+      maxChannelDiff,
+      inkMass,
+      meanAbsDiff,
+      diffBoundingBox,
     };
+    const stats = computeDiffStats(original, air, { tolerance });
+    if (stats.diffPixels !== gateStats.diffPixels
+      || stats.diffRatio !== gateStats.diffRatio
+      || stats.maxChannelDiff !== gateStats.maxChannelDiff
+      || stats.inkMass !== gateStats.inkMass
+      || stats.meanAbsDiff !== gateStats.meanAbsDiff
+      || JSON.stringify(stats.diffBoundingBox) !== JSON.stringify(gateStats.diffBoundingBox)) {
+      throw new Error('visual diff gate cross-check mismatch (fail-closed)');
+    }
   }
 
   return {
@@ -437,12 +522,26 @@ export function buildDiffOverlayImage(originalInput, airInput, options = {}) {
   const mask = clippedRegions.length > 0 ? maskGrid(width, height, clippedRegions) : null;
 
   const out = new Uint8ClampedArray(width * height * 4);
-  for (let i = 0; i < width * height; i += 1) {
-    const at = i * 4;
+  const oData = original.data;
+  const aData = air.data;
+  // M75: single linear byte walk; the dimmed branch is a precomputed 256-entry
+  // LUT (Math.round(v * 0.4) has exactly 256 outcomes for byte inputs), and
+  // the common identical-pixel case skips the channel loop via the u32 word
+  // compare when both buffers share a 4-byte-aligned view of the same bytes.
+  const dimLut = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v += 1) dimLut[v] = Math.round(v * 0.4);
+  const oWords = new Uint32Array(oData.buffer, oData.byteOffset, oData.length / 4);
+  const aWords = new Uint32Array(aData.buffer, aData.byteOffset, aData.length / 4);
+  const sameWords = oData.byteOffset % 4 === 0 && aData.byteOffset % 4 === 0;
+  for (let i = 0, at = 0; i < width * height; i += 1, at += 4) {
     let pixelMax = 0;
-    for (let c = 0; c < 4; c += 1) {
-      const d = Math.abs(original.data[at + c] - air.data[at + c]);
-      if (d > pixelMax) pixelMax = d;
+    if (sameWords && oWords[i] === aWords[i]) {
+      pixelMax = 0;
+    } else {
+      for (let c = 0; c < 4; c += 1) {
+        const d = Math.abs(oData[at + c] - aData[at + c]);
+        if (d > pixelMax) pixelMax = d;
+      }
     }
     const isDiff = pixelMax > tolerance;
     const isMasked = mask ? mask[i] === 1 : false;
@@ -451,9 +550,9 @@ export function buildDiffOverlayImage(originalInput, airInput, options = {}) {
     } else if (isDiff && isMasked) {
       out[at] = 255; out[at + 1] = 214; out[at + 2] = 0; out[at + 3] = 255;
     } else {
-      out[at] = Math.round(original.data[at] * 0.4);
-      out[at + 1] = Math.round(original.data[at + 1] * 0.4);
-      out[at + 2] = Math.round(original.data[at + 2] * 0.4);
+      out[at] = dimLut[oData[at]];
+      out[at + 1] = dimLut[oData[at + 1]];
+      out[at + 2] = dimLut[oData[at + 2]];
       out[at + 3] = 255;
     }
   }
@@ -484,20 +583,52 @@ export function buildAmplifiedDiffImage(originalInput, airInput, options = {}) {
   const amplify = positiveNumber(opts.amplify, DEFAULT_DIFF_AMPLIFY);
   const { width, height } = original;
   const out = new Uint8ClampedArray(width * height * 4);
-  for (let i = 0; i < width * height; i += 1) {
-    const at = i * 4;
-    let pixelMax = 0;
-    for (let c = 0; c < 4; c += 1) {
-      const d = Math.abs(original.data[at + c] - air.data[at + c]);
-      if (d > pixelMax) pixelMax = d;
-      out[at + c] = Math.min(255, d * amplify);
-    }
-    out[at + 3] = 255;
-    if (pixelMax <= tolerance) {
-      out[at] = 0; out[at + 1] = 0; out[at + 2] = 0; out[at + 3] = 255;
+  writeAmplifiedPanel(out, width, 0, 0, original, air, tolerance, amplify);
+  return { width, height, data: out };
+}
+
+/**
+ * Write the amplified-diff panel for `src` (original/air, same size) into a
+ * destination buffer at panel origin (panelX, panelY). Shared by
+ * `buildAmplifiedDiffImage` (standalone frame) and `buildTriptychImage`
+ * (embedded panel) so both produce byte-identical pixels without the
+ * triptych materializing a second full-size frame. `tolerance`/`amplify`
+ * must already be validated by the caller.
+ */
+function writeAmplifiedPanel(dst, dstWidth, panelX, panelY, original, air, tolerance, amplify) {
+  const { width, height } = original;
+  const oData = original.data;
+  const aData = air.data;
+  // Identical pixels (u32 word fast path when 4-byte aligned) take the
+  // black branch directly — pixelMax is 0 there, which can never exceed
+  // tolerance (>= 0), so the output is exactly [0,0,0,255].
+  const sameWords = oData.byteOffset % 4 === 0
+    && aData.byteOffset % 4 === 0
+    && oData.length % 4 === 0
+    && aData.length % 4 === 0;
+  const oWords = sameWords ? new Uint32Array(oData.buffer, oData.byteOffset, oData.length / 4) : null;
+  const aWords = sameWords ? new Uint32Array(aData.buffer, aData.byteOffset, aData.length / 4) : null;
+  let srcAt = 0;
+  for (let y = 0; y < height; y += 1) {
+    const dstRowBase = ((panelY + y) * dstWidth + panelX) * 4;
+    for (let x = 0; x < width; x += 1, srcAt += 4) {
+      const at = dstRowBase + x * 4;
+      if (sameWords && oWords[srcAt >> 2] === aWords[srcAt >> 2]) {
+        dst[at] = 0; dst[at + 1] = 0; dst[at + 2] = 0; dst[at + 3] = 255;
+        continue;
+      }
+      let pixelMax = 0;
+      for (let c = 0; c < 4; c += 1) {
+        const d = Math.abs(oData[srcAt + c] - aData[srcAt + c]);
+        if (d > pixelMax) pixelMax = d;
+        dst[at + c] = Math.min(255, d * amplify);
+      }
+      dst[at + 3] = 255;
+      if (pixelMax <= tolerance) {
+        dst[at] = 0; dst[at + 1] = 0; dst[at + 2] = 0; dst[at + 3] = 255;
+      }
     }
   }
-  return { width, height, data: out };
 }
 
 function blitImage(dst, dstWidth, src, srcX, srcY, dstX, dstY, copyWidth, copyHeight) {
@@ -528,20 +659,17 @@ export function buildTriptychImage(originalInput, airInput, options = {}) {
   const gutter = Number.isInteger(opts.gutter) && opts.gutter >= 0
     ? opts.gutter
     : TRIPTYCH_GUTTER;
-  const amplified = buildAmplifiedDiffImage(original, air, {
-    tolerance: opts.tolerance,
-    amplify,
-  });
   const { width, height } = original;
   const outWidth = width * 3 + gutter * 2;
   const out = new Uint8ClampedArray(outWidth * height * 4);
-  for (let i = 0; i < outWidth * height; i += 1) {
-    const at = i * 4;
-    out[at] = 51; out[at + 1] = 64; out[at + 2] = 79; out[at + 3] = 255;
-  }
+  fillSolid(out, 51, 64, 79, 255);
   blitImage(out, outWidth, original, 0, 0, 0, 0, width, height);
   blitImage(out, outWidth, air, 0, 0, width + gutter, 0, width, height);
-  blitImage(out, outWidth, amplified, 0, 0, (width + gutter) * 2, 0, width, height);
+  // M75 memory: write the amplified panel straight into its triptych slot
+  // instead of materializing a separate full-size frame first. The pixel
+  // math is buildAmplifiedDiffImage's (same tolerance/amplify), so the
+  // resulting bytes are identical.
+  writeAmplifiedPanel(out, outWidth, (width + gutter) * 2, 0, original, air, parseTolerance(opts.tolerance, 0), amplify);
   return { width: outWidth, height, data: out };
 }
 
@@ -680,10 +808,7 @@ export function buildHotspotContactSheetImage(originalInput, airInput, options =
   const outWidth = columns * cellWidth + (columns + 1) * gutter;
   const outHeight = rows * cellHeight + (rows + 1) * gutter;
   const out = new Uint8ClampedArray(outWidth * outHeight * 4);
-  for (let i = 0; i < outWidth * outHeight; i += 1) {
-    const at = i * 4;
-    out[at] = 51; out[at + 1] = 64; out[at + 2] = 79; out[at + 3] = 255;
-  }
+  fillSolid(out, 51, 64, 79, 255);
 
   const cropHeight = Math.max(0, cellHeight - labelHeight);
   tiles.forEach((tile, rankIndex) => {
@@ -692,38 +817,46 @@ export function buildHotspotContactSheetImage(originalInput, airInput, options =
     const cellX = gutter + cellCol * (cellWidth + gutter);
     const cellY = gutter + cellRow * (cellHeight + gutter);
     // Label bar.
-    for (let y = cellY + cropHeight; y < cellY + cellHeight; y += 1) {
-      for (let x = cellX; x < cellX + cellWidth; x += 1) {
-        const at = (y * outWidth + x) * 4;
-        out[at] = 29; out[at + 1] = 39; out[at + 2] = 51; out[at + 3] = 255;
-      }
-    }
+    fillRect(out, outWidth, cellX, cellY + cropHeight, cellWidth, cellHeight - cropHeight, 29, 39, 51, 255);
     // Nearest-neighbor crop, blended to the amplified diff on differing px.
     const scale = Math.min(cellWidth / tile.width, cropHeight > 0 ? cropHeight / tile.height : 1);
     const drawW = Math.max(1, Math.floor(tile.width * scale));
     const drawH = Math.max(1, Math.floor(tile.height * scale));
+    // M75: hoist the nearest-neighbor source column/row walks out of the
+    // inner loop (identical Math.floor(d/scale) values, clamped identically)
+    // and compute each channel delta once instead of twice. Float64Array keeps
+    // tile.x exact (no int32 wrap) and matches the original double math.
+    const srcCols = new Float64Array(drawW);
+    for (let dx = 0; dx < drawW; dx += 1) {
+      srcCols[dx] = tile.x + Math.min(tile.width - 1, Math.floor(dx / scale));
+    }
+    const oData = original.data;
+    const aData = air.data;
     for (let dy = 0; dy < drawH; dy += 1) {
       const srcY = tile.y + Math.min(tile.height - 1, Math.floor(dy / scale));
+      const dstBase = (cellY + dy) * outWidth * 4 + cellX * 4;
       for (let dx = 0; dx < drawW; dx += 1) {
-        const srcX = tile.x + Math.min(tile.width - 1, Math.floor(dx / scale));
+        const srcX = srcCols[dx];
         if (srcX < 0 || srcY < 0 || srcX >= original.width || srcY >= original.height) continue;
         const srcAt = (srcY * original.width + srcX) * 4;
-        let pixelMax = 0;
-        for (let c = 0; c < 4; c += 1) {
-          const d = Math.abs(original.data[srcAt + c] - air.data[srcAt + c]);
-          if (d > pixelMax) pixelMax = d;
-        }
-        const at = ((cellY + dy) * outWidth + cellX + dx) * 4;
+        const d0 = Math.abs(oData[srcAt] - aData[srcAt]);
+        const d1 = Math.abs(oData[srcAt + 1] - aData[srcAt + 1]);
+        const d2 = Math.abs(oData[srcAt + 2] - aData[srcAt + 2]);
+        const d3 = Math.abs(oData[srcAt + 3] - aData[srcAt + 3]);
+        let pixelMax = d0;
+        if (d1 > pixelMax) pixelMax = d1;
+        if (d2 > pixelMax) pixelMax = d2;
+        if (d3 > pixelMax) pixelMax = d3;
+        const at = dstBase + dx * 4;
         if (pixelMax > tolerance) {
-          for (let c = 0; c < 3; c += 1) {
-            const d = Math.abs(original.data[srcAt + c] - air.data[srcAt + c]);
-            out[at + c] = Math.round((original.data[srcAt + c] + Math.min(255, d * amplify)) / 2);
-          }
+          out[at] = Math.round((oData[srcAt] + Math.min(255, d0 * amplify)) / 2);
+          out[at + 1] = Math.round((oData[srcAt + 1] + Math.min(255, d1 * amplify)) / 2);
+          out[at + 2] = Math.round((oData[srcAt + 2] + Math.min(255, d2 * amplify)) / 2);
           out[at + 3] = 255;
         } else {
-          out[at] = original.data[srcAt];
-          out[at + 1] = original.data[srcAt + 1];
-          out[at + 2] = original.data[srcAt + 2];
+          out[at] = oData[srcAt];
+          out[at + 1] = oData[srcAt + 1];
+          out[at + 2] = oData[srcAt + 2];
           out[at + 3] = 255;
         }
       }
