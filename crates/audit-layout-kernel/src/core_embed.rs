@@ -1,9 +1,12 @@
 //! Embedding surface for linking `audit-layout-kernel` into a unified core crate
 //! (for example `crates/audit-core`) as an `rlib` dependency.
 //!
-//! The standalone `cdylib` build stays unchanged: the 34 `air_layout_*` C ABI
-//! functions plus the linker-provided `memory`, `__data_end` and `__heap_base`
-//! exports (37 total, 0 imports).
+//! The standalone `cdylib` build stays unchanged with the default feature set:
+//! the 34 `air_layout_*` C ABI functions plus the linker-provided `memory`,
+//! `__data_end` and `__heap_base` exports (37 total, 0 imports). With
+//! `--features abi-v2` six additive CAP_TEXT exports are enabled (40 functions,
+//! 43 exports total): `air_layout_set_text_options`, `air_layout_glyphs_*` and
+//! `air_layout_text_out_*`.
 //!
 //! When linked into a host `cdylib`:
 //!
@@ -30,13 +33,23 @@ pub use crate::v2_abi::{
 pub const EXPORT_PREFIX: &str = "air_layout_";
 
 /// Number of `air_layout_*` C ABI functions exported by the standalone `cdylib`.
+///
+/// 34 with the default feature set; 40 when the additive `abi-v2` text-output
+/// feature is enabled (CAP_TEXT: `set_text_options`, glyph rows, text_out).
+#[cfg(not(feature = "abi-v2"))]
 pub const EXPORT_COUNT: usize = 34;
+/// Number of `air_layout_*` C ABI functions exported with `--features abi-v2`.
+#[cfg(feature = "abi-v2")]
+pub const EXPORT_COUNT: usize = 40;
 
-/// Total exports of the standalone `cdylib`: 34 functions + `memory`,
-/// `__data_end` and `__heap_base` (linker-synthesized, not owned by this crate).
+/// Total exports of the standalone `cdylib`: [`EXPORT_COUNT`] functions +
+/// `memory`, `__data_end` and `__heap_base` (linker-synthesized, not owned by
+/// this crate).
 pub const STANDALONE_WASM_EXPORT_COUNT: usize = EXPORT_COUNT + 3;
 
-/// Sorted names of the 34 `air_layout_*` C ABI exports owned by this crate.
+/// Sorted names of the 34 `air_layout_*` C ABI exports owned by this crate
+/// (v1 default feature set).
+#[cfg(not(feature = "abi-v2"))]
 pub const EXPORTS: [&str; EXPORT_COUNT] = [
     "air_layout_abi_version",
     "air_layout_apply_delta",
@@ -74,6 +87,53 @@ pub const EXPORTS: [&str; EXPORT_COUNT] = [
     "air_layout_touched_stride",
 ];
 
+/// Sorted names of the 40 `air_layout_*` C ABI exports (v1 34 + 6 additive
+/// CAP_TEXT text-output exports) enabled by `--features abi-v2`.
+#[cfg(feature = "abi-v2")]
+pub const EXPORTS: [&str; EXPORT_COUNT] = [
+    "air_layout_abi_version",
+    "air_layout_apply_delta",
+    "air_layout_clip_count",
+    "air_layout_clip_ptr",
+    "air_layout_glyphs_count",
+    "air_layout_glyphs_ptr",
+    "air_layout_glyphs_stride",
+    "air_layout_input_capacity",
+    "air_layout_input_ensure_capacity",
+    "air_layout_input_ptr",
+    "air_layout_lines_count",
+    "air_layout_lines_ptr",
+    "air_layout_lines_stride",
+    "air_layout_output_count",
+    "air_layout_output_ptr",
+    "air_layout_output_stride",
+    "air_layout_pseudo_count",
+    "air_layout_pseudo_ptr",
+    "air_layout_register_font_asset",
+    "air_layout_relayout",
+    "air_layout_relayout_viewport",
+    "air_layout_session_free",
+    "air_layout_session_new",
+    "air_layout_set_clip_shapes",
+    "air_layout_set_pseudo_specs",
+    "air_layout_set_side_tables",
+    "air_layout_set_text_options",
+    "air_layout_set_tree",
+    "air_layout_set_tree_flat_styles",
+    "air_layout_stage_text_run",
+    "air_layout_sticky_count",
+    "air_layout_sticky_ptr",
+    "air_layout_text_out_len",
+    "air_layout_text_out_ptr",
+    "air_layout_touched_count",
+    "air_layout_touched_ptr",
+    "air_layout_touched_range_count",
+    "air_layout_touched_range_stride",
+    "air_layout_touched_ranges_ptr",
+    "air_layout_touched_stride",
+];
+
+#[cfg(not(feature = "abi-v2"))]
 fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
     [
         crate::v2_abi::air_layout_abi_version as *const (),
@@ -104,6 +164,52 @@ fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
         crate::v2_abi::air_layout_stage_text_run as *const (),
         crate::v2_abi::air_layout_sticky_count as *const (),
         crate::v2_abi::air_layout_sticky_ptr as *const (),
+        crate::v2_abi::air_layout_touched_count as *const (),
+        crate::v2_abi::air_layout_touched_ptr as *const (),
+        crate::v2_abi::air_layout_touched_range_count as *const (),
+        crate::v2_abi::air_layout_touched_range_stride as *const (),
+        crate::v2_abi::air_layout_touched_ranges_ptr as *const (),
+        crate::v2_abi::air_layout_touched_stride as *const (),
+    ]
+}
+
+#[cfg(feature = "abi-v2")]
+fn export_symbol_table() -> [*const (); EXPORT_COUNT] {
+    [
+        crate::v2_abi::air_layout_abi_version as *const (),
+        crate::v2_abi::air_layout_apply_delta as *const (),
+        crate::v2_abi::air_layout_clip_count as *const (),
+        crate::v2_abi::air_layout_clip_ptr as *const (),
+        crate::v2_abi::air_layout_glyphs_count as *const (),
+        crate::v2_abi::air_layout_glyphs_ptr as *const (),
+        crate::v2_abi::air_layout_glyphs_stride as *const (),
+        crate::v2_abi::air_layout_input_capacity as *const (),
+        crate::v2_abi::air_layout_input_ensure_capacity as *const (),
+        crate::v2_abi::air_layout_input_ptr as *const (),
+        crate::v2_abi::air_layout_lines_count as *const (),
+        crate::v2_abi::air_layout_lines_ptr as *const (),
+        crate::v2_abi::air_layout_lines_stride as *const (),
+        crate::v2_abi::air_layout_output_count as *const (),
+        crate::v2_abi::air_layout_output_ptr as *const (),
+        crate::v2_abi::air_layout_output_stride as *const (),
+        crate::v2_abi::air_layout_pseudo_count as *const (),
+        crate::v2_abi::air_layout_pseudo_ptr as *const (),
+        crate::v2_abi::air_layout_register_font_asset as *const (),
+        crate::v2_abi::air_layout_relayout as *const (),
+        crate::v2_abi::air_layout_relayout_viewport as *const (),
+        crate::v2_abi::air_layout_session_free as *const (),
+        crate::v2_abi::air_layout_session_new as *const (),
+        crate::v2_abi::air_layout_set_clip_shapes as *const (),
+        crate::v2_abi::air_layout_set_pseudo_specs as *const (),
+        crate::v2_abi::air_layout_set_side_tables as *const (),
+        crate::v2_abi::air_layout_set_text_options as *const (),
+        crate::v2_abi::air_layout_set_tree as *const (),
+        crate::v2_abi::air_layout_set_tree_flat_styles as *const (),
+        crate::v2_abi::air_layout_stage_text_run as *const (),
+        crate::v2_abi::air_layout_sticky_count as *const (),
+        crate::v2_abi::air_layout_sticky_ptr as *const (),
+        crate::v2_abi::air_layout_text_out_len as *const (),
+        crate::v2_abi::air_layout_text_out_ptr as *const (),
         crate::v2_abi::air_layout_touched_count as *const (),
         crate::v2_abi::air_layout_touched_ptr as *const (),
         crate::v2_abi::air_layout_touched_range_count as *const (),

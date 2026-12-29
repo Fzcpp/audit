@@ -49,6 +49,8 @@
 //! | 18 | text-overflow | `[1=clip, 2=ellipsis, (optional) ellipsis_advance f32bits]` |
 //! | 19 | transform pct flags | `[flags]` (subset of `TRANSFORM_PCT_MASK`) |
 //! | 20 | vertical-align | `[unit, f32bits]` (unit = `SIDE_UNIT_*`; numeric length/percentage) |
+//! | 21 | word-spacing (`abi-v2` only) | `[f32bits]` finite px consumed by the M205 RUST_PIPELINE text option |
+//! | 22 | font-variant-numeric (`abi-v2` only) | `[mask]` UST1 textExtras bit layout (bit4 = tabular-nums); known mask 0x1ff with normal/exclusive/conflict validation |
 //!
 //! Track list payload: `[track_count, trackNode...]`.
 //! `trackNode` kinds match `SIDE_V2_GRID_TRACK_KIND`:
@@ -111,6 +113,41 @@ pub(crate) const SIDE_FIELD_EMPTY_CELLS: u32 = 17;
 pub(crate) const SIDE_FIELD_TEXT_OVERFLOW: u32 = 18;
 pub(crate) const SIDE_FIELD_TRANSFORM_PCT_FLAGS: u32 = 19;
 pub(crate) const SIDE_FIELD_VERTICAL_ALIGN: u32 = 20;
+/// M205 `abi-v2` additive field: word-spacing px `[f32bits]` consumed by the
+/// RUST_PIPELINE text option (StyleRecord v2 has no word-spacing slot).
+#[cfg(feature = "abi-v2")]
+pub(crate) const SIDE_FIELD_WORD_SPACING: u32 = 21;
+/// M205 `abi-v2` additive field: font-variant-numeric mask `[bits]` using the
+/// UST1 textExtras enum bit layout (bit4 = tabular-nums) consumed by the
+/// RUST_PIPELINE text option.
+#[cfg(feature = "abi-v2")]
+pub(crate) const SIDE_FIELD_FONT_VARIANT_NUMERIC: u32 = 22;
+
+/// Known `font-variant-numeric` mask bits (mirrors UST1 textExtras).
+#[cfg(feature = "abi-v2")]
+pub(crate) const FONT_VARIANT_NUMERIC_KNOWN: u32 = 0x1ff;
+/// `font-variant-numeric: normal` (exclusive bit0).
+#[cfg(feature = "abi-v2")]
+pub(crate) const FONT_VARIANT_NUMERIC_NORMAL: u32 = 1 << 0;
+/// Lining numbers (excludes oldstyle).
+#[cfg(feature = "abi-v2")]
+pub(crate) const FONT_VARIANT_NUMERIC_LINING: u32 = 1 << 1;
+/// Oldstyle figures (excludes lining).
+#[cfg(feature = "abi-v2")]
+pub(crate) const FONT_VARIANT_NUMERIC_OLDSTYLE: u32 = 1 << 2;
+/// Proportional figures (excludes tabular).
+#[cfg(feature = "abi-v2")]
+pub(crate) const FONT_VARIANT_NUMERIC_PROPORTIONAL: u32 = 1 << 3;
+/// Tabular figures (excludes proportional) — drives glyph flag bit2 and digit
+/// advance equalization in the RUST_PIPELINE.
+#[cfg(feature = "abi-v2")]
+pub(crate) const FONT_VARIANT_NUMERIC_TABULAR: u32 = 1 << 4;
+/// Diagonal fractions (excludes stacked).
+#[cfg(feature = "abi-v2")]
+pub(crate) const FONT_VARIANT_NUMERIC_DIAGONAL_FRACTIONS: u32 = 1 << 5;
+/// Stacked fractions (excludes diagonal).
+#[cfg(feature = "abi-v2")]
+pub(crate) const FONT_VARIANT_NUMERIC_STACKED_FRACTIONS: u32 = 1 << 6;
 
 /// `text-overflow` side field codes (`SIDE_FIELD_TEXT_OVERFLOW`).
 pub(crate) const SIDE_TEXT_OVERFLOW_CLIP: u32 = 1;
@@ -245,6 +282,21 @@ pub(crate) struct V2SideStyle {
     pub(crate) transform_pct_flags: u32,
     /// 数值 `vertical-align` 规范原文（`"{v}px"` / `"{v}%"` / ...），覆盖 word 85 枚举。
     pub(crate) vertical_align: Option<String>,
+    /// M205 `abi-v2`: CSS `word-spacing` px (field 21).
+    #[cfg(feature = "abi-v2")]
+    pub(crate) word_spacing_px: Option<f32>,
+    /// M205 `abi-v2`: `font-variant-numeric` mask (field 22, UST1 bit layout).
+    #[cfg(feature = "abi-v2")]
+    pub(crate) font_variant_numeric_mask: Option<u32>,
+}
+
+#[cfg(feature = "abi-v2")]
+impl V2SideStyle {
+    /// Whether the RUST_PIPELINE should equalize ASCII digit advances for this style.
+    pub(crate) fn tabular_numeric(&self) -> bool {
+        self.font_variant_numeric_mask
+            .is_some_and(|mask| mask & FONT_VARIANT_NUMERIC_TABULAR != 0)
+    }
 }
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -358,6 +410,23 @@ fn side_hash_style(hash: &mut u64, style: &V2SideStyle) {
     }
     side_hash_u32(hash, style.transform_pct_flags);
     side_hash_opt(hash, style.vertical_align.as_deref());
+    #[cfg(feature = "abi-v2")]
+    {
+        match style.word_spacing_px {
+            None => side_hash_u32(hash, 0),
+            Some(value) => {
+                side_hash_u32(hash, 1);
+                side_hash_u32(hash, value.to_bits());
+            }
+        }
+        match style.font_variant_numeric_mask {
+            None => side_hash_u32(hash, 0),
+            Some(mask) => {
+                side_hash_u32(hash, 1);
+                side_hash_u32(hash, mask);
+            }
+        }
+    }
 }
 
 struct Cursor<'a> {
@@ -785,6 +854,40 @@ fn parse_field(style: &mut V2SideStyle, field_id: u32, payload: &[u32]) -> Resul
             raw.push_str(suffix);
             style.vertical_align = Some(raw);
         }
+        #[cfg(feature = "abi-v2")]
+        SIDE_FIELD_WORD_SPACING => {
+            expect_len(payload, 1, "word_spacing")?;
+            let value = f32::from_bits(payload[0]);
+            if !value.is_finite() {
+                return Err(SideTableError::InvalidF32("word_spacing"));
+            }
+            style.word_spacing_px = Some(value);
+        }
+        #[cfg(feature = "abi-v2")]
+        SIDE_FIELD_FONT_VARIANT_NUMERIC => {
+            expect_len(payload, 1, "font_variant_numeric")?;
+            let mask = payload[0];
+            if mask & !FONT_VARIANT_NUMERIC_KNOWN != 0 {
+                return Err(SideTableError::InvalidEnum("font_variant_numeric", mask));
+            }
+            if mask & FONT_VARIANT_NUMERIC_NORMAL != 0 && mask != FONT_VARIANT_NUMERIC_NORMAL {
+                return Err(SideTableError::InvalidEnum("font_variant_numeric", mask));
+            }
+            if mask & FONT_VARIANT_NUMERIC_LINING != 0 && mask & FONT_VARIANT_NUMERIC_OLDSTYLE != 0 {
+                return Err(SideTableError::InvalidEnum("font_variant_numeric", mask));
+            }
+            if mask & FONT_VARIANT_NUMERIC_PROPORTIONAL != 0
+                && mask & FONT_VARIANT_NUMERIC_TABULAR != 0
+            {
+                return Err(SideTableError::InvalidEnum("font_variant_numeric", mask));
+            }
+            if mask & FONT_VARIANT_NUMERIC_DIAGONAL_FRACTIONS != 0
+                && mask & FONT_VARIANT_NUMERIC_STACKED_FRACTIONS != 0
+            {
+                return Err(SideTableError::InvalidEnum("font_variant_numeric", mask));
+            }
+            style.font_variant_numeric_mask = Some(mask);
+        }
         other => return Err(SideTableError::UnknownField(other)),
     }
     Ok(())
@@ -1187,5 +1290,31 @@ mod tests {
         assert_eq!(tables_a.changed_style_ids(&tables_a), Vec::<u32>::new());
         assert_eq!(tables_a.changed_style_ids(&tables_empty), vec![1, 4]);
         assert_eq!(tables_empty.changed_style_ids(&tables_b), vec![1, 4, 7]);
+    }
+}
+
+#[cfg(all(test, not(feature = "abi-v2")))]
+mod abi_v2_feature_off_tests {
+    use super::*;
+
+    #[test]
+    fn abi_v2_side_table_fields_stay_unknown_when_feature_off() {
+        for field_id in [21u32, 22u32] {
+            let words = vec![
+                SIDE_TABLE_MAGIC,
+                SIDE_TABLE_VERSION,
+                1,
+                1,
+                1,
+                field_id,
+                1,
+                0,
+            ];
+            assert_eq!(
+                parse_side_tables_words(&words).unwrap_err(),
+                SideTableError::UnknownField(field_id),
+                "field {field_id} must stay unknown when abi-v2 is off"
+            );
+        }
     }
 }

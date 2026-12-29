@@ -2817,6 +2817,7 @@ mod tests {
             ellipsis_advance: Some(8.0),
             transform_pct_flags: 0,
             vertical_align: Some("10px".to_string()),
+            ..V2SideStyle::default()
         };
         let with_display = style_from_typed_words_with_side(&w, Some(&side), true).unwrap();
         assert_eq!(with_display.display(), "table-row");

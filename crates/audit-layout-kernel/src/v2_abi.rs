@@ -36,6 +36,20 @@
 //!   `air_layout_pseudo_ptr`、`air_layout_pseudo_count`、`air_layout_set_side_tables`
 //!   （ABI v2 共 34 个 `air_layout_*`）。
 //!
+//! # M205 `abi-v2` additive text outputs（Cargo feature `abi-v2`，默认关闭）
+//!
+//! Feature `abi-v2`（默认 off，v1 34 导出/行为保持不变）开启 CAP_TEXT 附加面：
+//! `air_layout_set_text_options`（bit0 `V2_TEXT_OPT_RUST_PIPELINE`：kernel 从 typed
+//! style + side tables（word-spacing 字段 21 / font-variant-numeric 字段 22）+ 已注册
+//! FontChain 应用 text-transform / white-space / letter+word spacing / font-variant-numeric，
+//! 消费原始文本；bit1 `V2_TEXT_OPT_EMIT_GLYPHS`：输出 64 B `LayoutGlyphRow` 行与 UTF-8
+//! `text_out` 缓冲）、`air_layout_glyphs_stride/count/ptr`、`air_layout_text_out_ptr/len`。
+//! `air_layout_register_font_asset` 在 feature 开启时同时接受 FAF1 单 face 与 FCH1 多 face
+//! 链容器（magic `FCH1`，version 1，faceCount，`[offset,len]` 表；结构错误 →
+//! [`V2_ABI_ERR_FONT_CHAIN_DECODE`] = 42，空链 → 26，坏 FAF1 face → 24，原子失败不污染注册表）。
+//! 文本选项跨 `relayout` / `apply_delta` 保持，仅随会话 new/free 清除；flags = 0 时
+//! `output_bytes` / `lines_bytes` 与 v1 逐字节一致，glyph/text 计数恒 0。
+//!
 //! C 导出面的其余 Rust 侧能力（供内部接线与测试消费）：
 //!
 //! - [`V2AbiHeader`]：ABI v2 Header 校验（`abi_version == 2`、`flags` 已知位、`viewport_w/h`
@@ -138,6 +152,8 @@ use crate::layout::font_run_bridge::{
     build_text_input as build_font_run_text_input, FontRunBridgeError, TextRunFontSpec,
     TextTransformMode, WhiteSpaceMode,
 };
+#[cfg(feature = "abi-v2")]
+use crate::layout::font_run_bridge::{is_zero_width_format_glyph, spacing_tail_mask};
 use crate::layout::grapheme::cluster_boundaries;
 use crate::layout::pseudo_box::{
     synthesize_pseudo_rows, OriginPseudoSpecs, PseudoBoxError, PseudoBoxSpec, PseudoInputRow,
@@ -164,6 +180,8 @@ use crate::layout::rich_output::{
     TRANSFORM_PCT_MASK,
 };
 use crate::style::font_asset::{decode_font_asset, FontAsset, FontAssetError};
+#[cfg(feature = "abi-v2")]
+use crate::style::TYPED_STYLE_WORD_TEXT_TRANSFORM;
 use crate::style::{
     effective_text_overflow, effective_transform_pct_flags, TypedStyleError,
     TYPED_STYLE_LINE_HEIGHT_KIND_PX, TYPED_STYLE_LINE_HEIGHT_KIND_UNITLESS,
@@ -438,6 +456,13 @@ pub const V2_ABI_ERR_PSEUDO: u32 = 38;
 pub const V2_ABI_ERR_FONT_RUN: u32 = 39;
 /// sticky 求解失败（`positioning::solve_sticky_tree` 结构化错误）。
 pub const V2_ABI_ERR_STICKY: u32 = 40;
+/// M205 `abi-v2`: unknown `air_layout_set_text_options` flag bits (2..31).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_ERR_INVALID_TEXT_OPTIONS: u32 = 41;
+/// M205 `abi-v2`: malformed FCH1 font chain container (header/version/face count/
+/// alignment/bounds/overlap/duplicate). Bad FAF1 faces keep code 24.
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_ERR_FONT_CHAIN_DECODE: u32 = 42;
 
 /// `flags_out` 附加位：`::before` 合成伪盒（与 `FLAG_PSEUDO` 同时置位）。
 pub const V2_ABI_FLAG_PSEUDO_BEFORE: u32 = 1 << 10;
@@ -474,6 +499,203 @@ pub const V2_ABI_PSEUDO_STRIDE_WORDS: usize = 3;
 pub const V2_ABI_PSEUDO_OFF_NODE_ROW: usize = 0;
 pub const V2_ABI_PSEUDO_OFF_ORIGIN_ROW: usize = 4;
 pub const V2_ABI_PSEUDO_OFF_PSEUDO_KIND: usize = 8;
+
+// ---------------------------------------------------------------------------
+// M205 `abi-v2` (CAP_TEXT): text options, LayoutGlyphRow, FCH1 font chain
+// ---------------------------------------------------------------------------
+
+/// M205 text option bit0: kernel applies the text pipeline (text-transform,
+/// white-space, letter/word spacing, font-variant-numeric) from the typed
+/// style + side tables + registered FontChain over the raw input text.
+#[cfg(feature = "abi-v2")]
+pub const V2_TEXT_OPT_RUST_PIPELINE: u32 = 1 << 0;
+/// M205 text option bit1: emit `LayoutGlyphRow` rows and the UTF-8 visual
+/// text_out buffer (`air_layout_glyphs_*` / `air_layout_text_out_*`).
+#[cfg(feature = "abi-v2")]
+pub const V2_TEXT_OPT_EMIT_GLYPHS: u32 = 1 << 1;
+/// Known bits of `air_layout_set_text_options`; bits 2..31 are rejected with
+/// [`V2_ABI_ERR_INVALID_TEXT_OPTIONS`].
+#[cfg(feature = "abi-v2")]
+pub const V2_TEXT_OPT_KNOWN_MASK: u32 = V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS;
+
+/// `LayoutGlyphRow` byte stride (64 B = 16 little-endian u32 words, 8-byte aligned).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_STRIDE_BYTES: usize = 64;
+/// `LayoutGlyphRow` 4-byte word count (16).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_STRIDE_WORDS: usize = 16;
+/// `LayoutGlyphRow::node_row` byte offset (output row index).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_NODE_ROW: usize = 0;
+/// `LayoutGlyphRow::line_index` byte offset.
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_LINE_INDEX: usize = 4;
+/// `LayoutGlyphRow::char_start` byte offset (scalar start in the run visual text).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_CHAR_START: usize = 8;
+/// `LayoutGlyphRow::char_end` byte offset (exclusive).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_CHAR_END: usize = 12;
+/// `LayoutGlyphRow::text_byte_start` byte offset (into `air_layout_text_out`).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_TEXT_BYTE_START: usize = 16;
+/// `LayoutGlyphRow::text_byte_end` byte offset (exclusive).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_TEXT_BYTE_END: usize = 20;
+/// `LayoutGlyphRow::x` byte offset (cluster pen x, same space as line row x).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_X: usize = 24;
+/// `LayoutGlyphRow::baseline_y` byte offset (same space as line row baseline_y).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_BASELINE_Y: usize = 28;
+/// `LayoutGlyphRow::advance` byte offset (cluster advance px).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_ADVANCE: usize = 32;
+/// `LayoutGlyphRow::font_asset_id` byte offset (`u32::MAX` = none).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_FONT_ASSET_ID: usize = 36;
+/// `LayoutGlyphRow::face_slot` byte offset (0-based face index in the chain).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_FACE_SLOT: usize = 40;
+/// `LayoutGlyphRow::code_point` byte offset (first scalar of the cluster).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_CODE_POINT: usize = 44;
+/// `LayoutGlyphRow::flags` byte offset (`V2_ABI_GLYPH_FLAG_*`).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_FLAGS: usize = 48;
+/// `LayoutGlyphRow::cluster_index` byte offset (ordinal within the line).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_CLUSTER_INDEX: usize = 52;
+/// `LayoutGlyphRow::reserved0` byte offset (must be 0).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_RESERVED0: usize = 56;
+/// `LayoutGlyphRow::reserved1` byte offset (must be 0).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_OFF_RESERVED1: usize = 60;
+
+/// Glyph flag bit0: hidden zero-width format glyph / soft hyphen placeholder.
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_FLAG_HIDDEN: u32 = 1 << 0;
+/// Glyph flag bit1: virtual U+2026 ellipsis placeholder slot (`line.end_char - 1`).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_FLAG_ELLIPSIS: u32 = 1 << 1;
+/// Glyph flag bit2: tabular-numeric digit (RUST_PIPELINE + tabular-nums).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_FLAG_TABULAR: u32 = 1 << 2;
+/// Glyph flag bit3: ASCII space cluster (justify expansion point).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_FLAG_JUSTIFY_SPACE: u32 = 1 << 3;
+/// Glyph flag bit4: cluster carries the letter-spacing tail (spacingAfter).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_FLAG_SPACING_TAIL: u32 = 1 << 4;
+/// Glyph flag bit5: fallback face (`face_slot > 0`).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_FLAG_FALLBACK_FACE: u32 = 1 << 5;
+/// Glyph flag bit6: missing glyph (reserved; the kernel fails closed on missing
+/// glyphs and has no policy that permits emitting them, so it is always 0).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_GLYPH_FLAG_MISSING: u32 = 1 << 6;
+
+/// FCH1 font chain container magic (bytes 0..4).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_FCH1_MAGIC: [u8; 4] = *b"FCH1";
+/// FCH1 container version (word 1 must equal 1).
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_FCH1_VERSION: u32 = 1;
+/// Maximum number of faces accepted in one FCH1 chain container.
+#[cfg(feature = "abi-v2")]
+pub const V2_ABI_FCH1_MAX_FACES: usize = 64;
+
+/// M205 `LayoutGlyphRow` (64 B, `#[repr(C)]`, 16 little-endian words).
+///
+/// Layout (byte offset → field):
+/// `0 node_row`, `4 line_index`, `8 char_start`, `12 char_end`,
+/// `16 text_byte_start`, `20 text_byte_end`, `24 x` (f32), `28 baseline_y` (f32),
+/// `32 advance` (f32), `36 font_asset_id`, `40 face_slot`, `44 code_point`,
+/// `48 flags`, `52 cluster_index`, `56 reserved0` (0), `60 reserved1` (0).
+///
+/// `char_start`/`char_end` are scalar (Rust `char`) indices into the row's
+/// visual text; `text_byte_start`/`text_byte_end` index the UTF-8 `text_out`
+/// buffer (concatenated visual text of `HAS_TEXT` rows in node_row order).
+/// The virtual ellipsis slot (`flags` bit1) has `code_point = U+2026` and an
+/// empty byte range at the end of the kept prefix.
+#[cfg(feature = "abi-v2")]
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LayoutGlyphRow {
+    pub node_row: u32,
+    pub line_index: u32,
+    pub char_start: u32,
+    pub char_end: u32,
+    pub text_byte_start: u32,
+    pub text_byte_end: u32,
+    pub x: f32,
+    pub baseline_y: f32,
+    pub advance: f32,
+    pub font_asset_id: u32,
+    pub face_slot: u32,
+    pub code_point: u32,
+    pub flags: u32,
+    pub cluster_index: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+}
+
+#[cfg(feature = "abi-v2")]
+impl LayoutGlyphRow {
+    /// Little-endian packed bytes (64 B) matching the ABI offsets above.
+    pub fn to_le_bytes(&self) -> [u8; V2_ABI_GLYPH_STRIDE_BYTES] {
+        let mut out = [0u8; V2_ABI_GLYPH_STRIDE_BYTES];
+        let put_u32 = |out: &mut [u8; V2_ABI_GLYPH_STRIDE_BYTES], offset: usize, value: u32| {
+            out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let put_f32 = |out: &mut [u8; V2_ABI_GLYPH_STRIDE_BYTES], offset: usize, value: f32| {
+            let sanitized = if value.is_finite() { value } else { 0.0 };
+            out[offset..offset + 4].copy_from_slice(&sanitized.to_le_bytes());
+        };
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_NODE_ROW, self.node_row);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_LINE_INDEX, self.line_index);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_CHAR_START, self.char_start);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_CHAR_END, self.char_end);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_TEXT_BYTE_START, self.text_byte_start);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_TEXT_BYTE_END, self.text_byte_end);
+        put_f32(&mut out, V2_ABI_GLYPH_OFF_X, self.x);
+        put_f32(&mut out, V2_ABI_GLYPH_OFF_BASELINE_Y, self.baseline_y);
+        put_f32(&mut out, V2_ABI_GLYPH_OFF_ADVANCE, self.advance);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_FONT_ASSET_ID, self.font_asset_id);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_FACE_SLOT, self.face_slot);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_CODE_POINT, self.code_point);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_FLAGS, self.flags);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_CLUSTER_INDEX, self.cluster_index);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_RESERVED0, self.reserved0);
+        put_u32(&mut out, V2_ABI_GLYPH_OFF_RESERVED1, self.reserved1);
+        out
+    }
+}
+
+#[cfg(feature = "abi-v2")]
+const _: () = {
+    assert!(std::mem::size_of::<LayoutGlyphRow>() == V2_ABI_GLYPH_STRIDE_BYTES);
+    assert!(V2_ABI_GLYPH_STRIDE_BYTES == 64);
+    assert!(V2_ABI_GLYPH_STRIDE_BYTES == V2_ABI_GLYPH_STRIDE_WORDS * 4);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, node_row) == V2_ABI_GLYPH_OFF_NODE_ROW);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, line_index) == V2_ABI_GLYPH_OFF_LINE_INDEX);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, char_start) == V2_ABI_GLYPH_OFF_CHAR_START);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, char_end) == V2_ABI_GLYPH_OFF_CHAR_END);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, text_byte_start) == V2_ABI_GLYPH_OFF_TEXT_BYTE_START);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, text_byte_end) == V2_ABI_GLYPH_OFF_TEXT_BYTE_END);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, x) == V2_ABI_GLYPH_OFF_X);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, baseline_y) == V2_ABI_GLYPH_OFF_BASELINE_Y);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, advance) == V2_ABI_GLYPH_OFF_ADVANCE);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, font_asset_id) == V2_ABI_GLYPH_OFF_FONT_ASSET_ID);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, face_slot) == V2_ABI_GLYPH_OFF_FACE_SLOT);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, code_point) == V2_ABI_GLYPH_OFF_CODE_POINT);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, flags) == V2_ABI_GLYPH_OFF_FLAGS);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, cluster_index) == V2_ABI_GLYPH_OFF_CLUSTER_INDEX);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, reserved0) == V2_ABI_GLYPH_OFF_RESERVED0);
+    assert!(std::mem::offset_of!(LayoutGlyphRow, reserved1) == V2_ABI_GLYPH_OFF_RESERVED1);
+    assert!(V2_ABI_GLYPH_OFF_RESERVED1 + 4 == V2_ABI_GLYPH_STRIDE_BYTES);
+};
 
 /// resolved clip 几何表记录 kind（每条记录头 4 word：`node_row`、`shape_kind`、
 /// `fill_rule`、`point_count`，随后载荷为 little-endian f32/u32 word）。
@@ -712,6 +934,12 @@ pub enum V2AbiError {
     Pseudo(PseudoBoxError),
     FontRun { run_id: u32, source: FontRunBridgeError },
     Sticky(StickyError),
+    /// M205 `abi-v2`: unknown bits in `air_layout_set_text_options`.
+    #[cfg(feature = "abi-v2")]
+    InvalidTextOptions { flags: u32 },
+    /// M205 `abi-v2`: malformed FCH1 font chain container.
+    #[cfg(feature = "abi-v2")]
+    FontChainDecode { font_asset_id: u32, detail: &'static str },
 }
 
 impl V2AbiError {
@@ -758,6 +986,10 @@ impl V2AbiError {
             V2AbiError::Pseudo(_) => V2_ABI_ERR_PSEUDO,
             V2AbiError::FontRun { .. } => V2_ABI_ERR_FONT_RUN,
             V2AbiError::Sticky(_) => V2_ABI_ERR_STICKY,
+            #[cfg(feature = "abi-v2")]
+            V2AbiError::InvalidTextOptions { .. } => V2_ABI_ERR_INVALID_TEXT_OPTIONS,
+            #[cfg(feature = "abi-v2")]
+            V2AbiError::FontChainDecode { .. } => V2_ABI_ERR_FONT_CHAIN_DECODE,
         }
     }
 }
@@ -883,6 +1115,20 @@ impl fmt::Display for V2AbiError {
                 write!(f, "text run {run_id} font run bridge failed: {source}")
             }
             V2AbiError::Sticky(error) => write!(f, "sticky solver error: {error}"),
+            #[cfg(feature = "abi-v2")]
+            V2AbiError::InvalidTextOptions { flags } => write!(
+                f,
+                "text options flags {flags:#x} contain unknown bits (known mask {:#x})",
+                V2_TEXT_OPT_KNOWN_MASK
+            ),
+            #[cfg(feature = "abi-v2")]
+            V2AbiError::FontChainDecode {
+                font_asset_id,
+                detail,
+            } => write!(
+                f,
+                "font asset {font_asset_id} FCH1 chain container decode failed: {detail}"
+            ),
         }
     }
 }
@@ -1422,22 +1668,271 @@ fn map_font_run_error(run_id: u32, error: FontRunBridgeError) -> V2AbiError {
     }
 }
 
+/// M205 `abi-v2` RUST_PIPELINE per-row parameters (constructed only when the
+/// session text options bit0 is set; `None` keeps legacy materialization).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TextPipelineConfig {
+    word_spacing_px: f32,
+    tabular_numeric: bool,
+}
+
+/// M205 `abi-v2`: apply the typed-style `text-transform` enum (word 107) to
+/// the raw run text before white-space normalization. Mirrors the JS
+/// `applyTextTransform` semantics: uppercase/lowercase via Unicode scalar
+/// mapping; capitalize uppercases the first letter of each word while keeping
+/// grapheme-extend scalars attached and treating non-letter/non-digit scalars
+/// as word breaks.
+#[cfg(feature = "abi-v2")]
+fn apply_text_transform_code(raw: &str, mode_code: u32) -> String {
+    match mode_code {
+        1 => raw.chars().flat_map(|ch| ch.to_uppercase()).collect(),
+        2 => raw.chars().flat_map(|ch| ch.to_lowercase()).collect(),
+        3 => capitalize_text(raw),
+        _ => raw.to_string(),
+    }
+}
+
+#[cfg(feature = "abi-v2")]
+fn capitalize_text(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    let boundaries = cluster_boundaries(&chars);
+    let mut is_extend = vec![false; chars.len()];
+    for pair in boundaries.windows(2) {
+        for index in (pair[0] + 1)..pair[1] {
+            is_extend[index] = true;
+        }
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut at_word_start = true;
+    for (index, &ch) in chars.iter().enumerate() {
+        if is_extend[index] {
+            out.push(ch);
+            continue;
+        }
+        let upper: String = ch.to_uppercase().collect();
+        let lower: String = ch.to_lowercase().collect();
+        let is_letter = upper != lower;
+        let is_digit = ch.is_ascii_digit();
+        if at_word_start && is_letter {
+            out.push_str(&upper);
+            at_word_start = false;
+        } else {
+            out.push(ch);
+        }
+        if !is_letter && !is_digit {
+            at_word_start = true;
+        }
+    }
+    out
+}
+
+/// M205 `abi-v2`: decode an FCH1 font chain container into chain entries
+/// (face slot = index, face 0 primary). Atomic: all faces decode before the
+/// caller inserts the chain. Container structural errors map to
+/// [`V2_ABI_ERR_FONT_CHAIN_DECODE`]; face-count 0 maps to the existing
+/// [`V2_ABI_ERR_EMPTY_FONT_CHAIN`] and each bad FAF1 face keeps the existing
+/// [`V2_ABI_ERR_FONT_ASSET_DECODE`].
+#[cfg(feature = "abi-v2")]
+fn decode_fch1_faces(
+    font_asset_id: u32,
+    bytes: &[u8],
+) -> Result<Vec<FontChainEntry>, V2AbiError> {
+    let fail = |detail: &'static str| V2AbiError::FontChainDecode {
+        font_asset_id,
+        detail,
+    };
+    if bytes.len() < 12 {
+        return Err(fail("header_too_short"));
+    }
+    if bytes[..4] != V2_ABI_FCH1_MAGIC {
+        return Err(fail("bad_magic"));
+    }
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if version != V2_ABI_FCH1_VERSION {
+        return Err(fail("unsupported_version"));
+    }
+    let face_count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if face_count == 0 {
+        return Err(V2AbiError::EmptyFontChain { font_asset_id });
+    }
+    if face_count > V2_ABI_FCH1_MAX_FACES {
+        return Err(V2AbiError::CapacityExceeded {
+            what: "font_chain.faces",
+            requested: face_count,
+            limit: V2_ABI_FCH1_MAX_FACES,
+        });
+    }
+    let table_bytes = face_count
+        .checked_mul(8)
+        .and_then(|value| value.checked_add(12))
+        .ok_or_else(|| fail("table_overflow"))?;
+    if bytes.len() < table_bytes {
+        return Err(fail("table_truncated"));
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(face_count);
+    for index in 0..face_count {
+        let base = 12 + index * 8;
+        let offset = u32::from_le_bytes([
+            bytes[base],
+            bytes[base + 1],
+            bytes[base + 2],
+            bytes[base + 3],
+        ]) as usize;
+        let length = u32::from_le_bytes([
+            bytes[base + 4],
+            bytes[base + 5],
+            bytes[base + 6],
+            bytes[base + 7],
+        ]) as usize;
+        if offset % 4 != 0 {
+            return Err(fail("face_offset_unaligned"));
+        }
+        if length == 0 {
+            return Err(fail("face_empty"));
+        }
+        if offset < table_bytes {
+            return Err(fail("face_overlaps_header"));
+        }
+        let end = offset.checked_add(length).ok_or_else(|| fail("face_out_of_bounds"))?;
+        if end > bytes.len() {
+            return Err(fail("face_out_of_bounds"));
+        }
+        ranges.push((offset, end));
+    }
+    let mut sorted = ranges.clone();
+    sorted.sort_unstable();
+    for pair in sorted.windows(2) {
+        if pair[1].0 < pair[0].1 {
+            return Err(fail("face_overlap"));
+        }
+    }
+    let mut entries = Vec::with_capacity(face_count);
+    for (offset, end) in ranges {
+        let asset = decode_font_asset(&bytes[offset..end]).map_err(|source| {
+            V2AbiError::FontAssetDecode {
+                font_asset_id,
+                source,
+            }
+        })?;
+        entries.push(FontChainEntry::new(asset, font_asset_id));
+    }
+    Ok(entries)
+}
+
+/// M205 `abi-v2` materialized per-row text data used by the glyph emitter.
+#[cfg(feature = "abi-v2")]
+struct RowGlyphInfo {
+    chars: Vec<char>,
+    advances: Vec<f32>,
+    byte_offsets: Vec<u32>,
+    boundaries: Vec<usize>,
+    tail: Vec<bool>,
+    asset_id: u32,
+    font_size: f32,
+    tabular: bool,
+}
+
+/// M205 `abi-v2`: build one `LayoutGlyphRow` for the scalar cluster `[cs, ce)`
+/// (or the virtual ellipsis slot when `ellipsis_slot` is set).
+#[cfg(feature = "abi-v2")]
+#[allow(clippy::too_many_arguments)]
+fn glyph_row_for_cluster(
+    session: &V2AbiSession,
+    info: &RowGlyphInfo,
+    line: &RichLineRow,
+    cs: usize,
+    ce: usize,
+    pen: f32,
+    cluster_index: u32,
+    ellipsis_slot: bool,
+    ellipsis_advance: f32,
+) -> LayoutGlyphRow {
+    let (code_point, advance, mut flags, byte_start, byte_end) = if ellipsis_slot {
+        let advance = if ellipsis_advance.is_finite() && ellipsis_advance >= 0.0 {
+            ellipsis_advance
+        } else {
+            0.0
+        };
+        let byte = info.byte_offsets.get(cs).copied().unwrap_or(0);
+        (0x2026u32, advance, V2_ABI_GLYPH_FLAG_ELLIPSIS, byte, byte)
+    } else {
+        let code_point = info.chars.get(cs).copied().unwrap_or('\u{FFFD}') as u32;
+        let mut advance = 0.0f32;
+        if ce <= info.advances.len() {
+            for &value in &info.advances[cs..ce] {
+                advance += value;
+            }
+        }
+        if !advance.is_finite() {
+            advance = 0.0;
+        }
+        let mut flags = 0u32;
+        if ce == cs + 1 && is_zero_width_format_glyph(code_point) && advance == 0.0 {
+            flags |= V2_ABI_GLYPH_FLAG_HIDDEN;
+        }
+        if info.tabular && (0x30..=0x39).contains(&code_point) {
+            flags |= V2_ABI_GLYPH_FLAG_TABULAR;
+        }
+        if code_point == 0x20 {
+            flags |= V2_ABI_GLYPH_FLAG_JUSTIFY_SPACE;
+        }
+        if info
+            .tail
+            .get(cs..ce)
+            .is_some_and(|slice| slice.iter().any(|&tail| tail))
+        {
+            flags |= V2_ABI_GLYPH_FLAG_SPACING_TAIL;
+        }
+        let byte_start = info.byte_offsets.get(cs).copied().unwrap_or(0);
+        let byte_end = info.byte_offsets.get(ce).copied().unwrap_or(byte_start);
+        (code_point, advance, flags, byte_start, byte_end)
+    };
+    let mut face_slot = 0u32;
+    if info.asset_id != V2_ABI_FONT_ASSET_NONE {
+        if let Some(chain) = session.font_assets.get(&info.asset_id) {
+            if let Ok(face) = chain.resolve_face_index(code_point, info.font_size) {
+                face_slot = usize_to_u32_saturating(face);
+                if face > 0 {
+                    flags |= V2_ABI_GLYPH_FLAG_FALLBACK_FACE;
+                }
+            }
+        }
+    }
+    LayoutGlyphRow {
+        node_row: line.node_row,
+        line_index: line.line_index,
+        char_start: usize_to_u32_saturating(cs),
+        char_end: usize_to_u32_saturating(ce),
+        text_byte_start: byte_start,
+        text_byte_end: byte_end,
+        x: finite_bounded(pen, 0.0),
+        baseline_y: finite_bounded(line.baseline_y, 0.0),
+        advance,
+        font_asset_id: info.asset_id,
+        face_slot,
+        code_point,
+        flags,
+        cluster_index,
+        reserved0: 0,
+        reserved1: 0,
+    }
+}
+
 /// 将暂存文本运行解析为 driver 的 [`V2TextInput`]（缺失 advance/度量一律结构化失败）。
 ///
 /// FontAsset 字链路径经 `layout::font_run_bridge::build_text_input`（真实字体度量 +
 /// 同面 kern + 空白归一化 + letter-spacing + line-height 行盒），并由节点 typed style
 /// 提供 `font-size` / `line-height` / `white-space` / `letter-spacing`；显式 advance/度量
 /// 覆盖仍优先于桥结果，不调用 0.5em 猜宽。
-fn materialize_text_run(
-    row: u32,
-    run_id: u32,
+fn resolve_run_font_size(
     staged: &StagedTextRun,
     header: &V2AbiHeader,
-    font_assets: &BTreeMap<u32, FontChain>,
     style_words: &[u32],
-) -> Result<V2TextInput, V2AbiError> {
-    let asset_id = staged.font_asset_id.unwrap_or(header.font_asset_id);
-    let font_size = match staged.font_size_px {
+) -> f32 {
+    match staged.font_size_px {
         Some(value) => value,
         None => {
             if style_words[TYPED_STYLE_WORD_FONT_SIZE_KIND] == 1 {
@@ -1451,7 +1946,20 @@ fn materialize_text_run(
                 header.root_font_size
             }
         }
-    };
+    }
+}
+
+fn materialize_text_run(
+    row: u32,
+    run_id: u32,
+    staged: &StagedTextRun,
+    header: &V2AbiHeader,
+    font_assets: &BTreeMap<u32, FontChain>,
+    style_words: &[u32],
+    pipeline: Option<&TextPipelineConfig>,
+) -> Result<V2TextInput, V2AbiError> {
+    let asset_id = staged.font_asset_id.unwrap_or(header.font_asset_id);
+    let font_size = resolve_run_font_size(staged, header, style_words);
     if !font_size.is_finite() || font_size < 0.0 {
         return Err(V2AbiError::TextInputInvalid {
             run_id,
@@ -1489,6 +1997,42 @@ fn materialize_text_run(
         input.x_height = metrics.x_height;
         Ok(())
     };
+
+    // 0) M205 RUST_PIPELINE: kernel applies text-transform/white-space/letter+
+    //    word spacing/font-variant-numeric from the typed style + side tables
+    //    over the raw text using the registered FontChain (explicit advances
+    //    are ignored in this mode; explicit metrics still override).
+    #[cfg(feature = "abi-v2")]
+    if let Some(pipeline) = pipeline {
+        let chain = if asset_id == V2_ABI_FONT_ASSET_NONE {
+            None
+        } else {
+            font_assets.get(&asset_id).filter(|chain| !chain.is_empty())
+        };
+        let chain = match chain {
+            Some(chain) => chain,
+            None => {
+                return Err(V2AbiError::FontAssetMissing {
+                    font_asset_id: asset_id,
+                    run_id,
+                })
+            }
+        };
+        let transform_code = style_words[TYPED_STYLE_WORD_TEXT_TRANSFORM];
+        let visual_text = apply_text_transform_code(&staged.text, transform_code);
+        let mut spec = text_run_font_spec_for_row(staged, font_size, style_words);
+        spec.word_spacing_px = pipeline.word_spacing_px;
+        spec.cluster_letter_spacing = true;
+        spec.tabular_numeric = pipeline.tabular_numeric;
+        let mut input = build_font_run_text_input(chain, &visual_text, &spec)
+            .map_err(|source| map_font_run_error(run_id, source))?;
+        if let Some(metrics) = &staged.metrics {
+            apply_explicit_metrics(&mut input, metrics)?;
+        }
+        return Ok(input);
+    }
+    #[cfg(not(feature = "abi-v2"))]
+    let _ = pipeline;
 
     // 1) FontAsset 计算 advance（无显式 advance 列）：走 font_run_bridge 全路径。
     if staged.advances.is_none() {
@@ -1752,6 +2296,10 @@ struct BuiltOutputTables {
     clip_words: Vec<u32>,
     clip_ranges: Vec<(u32, u32)>,
     clip_entry_count: usize,
+    #[cfg(feature = "abi-v2")]
+    glyph_rows: Vec<LayoutGlyphRow>,
+    #[cfg(feature = "abi-v2")]
+    text_out: Vec<u8>,
 }
 
 /// 整次 relayout 输出复用的完整输入 key（命中即可跳过 driver 与输出组装，输出逐字节不变）。
@@ -2274,6 +2822,7 @@ impl RowTextCache {
         header: &V2AbiHeader,
         font_asset_gen: u64,
         side_tables_gen: u64,
+        text_options: u32,
     ) -> Result<RowTextSyncStats, V2AbiError> {
         let n = view_columns.parent_index.len();
         let mut stats = RowTextSyncStats {
@@ -2334,6 +2883,25 @@ impl RowTextCache {
             self.memo.misses = self.memo.misses.saturating_add(1);
             stats.memo_misses += 1;
             let style_words = base_session.style_raw_words(style_id).unwrap_or(&zero_words);
+            let pipeline: Option<TextPipelineConfig> = {
+                #[cfg(feature = "abi-v2")]
+                {
+                    if text_options & V2_TEXT_OPT_RUST_PIPELINE != 0 {
+                        let side = side_tables.style(style_id);
+                        Some(TextPipelineConfig {
+                            word_spacing_px: side.and_then(|style| style.word_spacing_px).unwrap_or(0.0),
+                            tabular_numeric: side.is_some_and(|style| style.tabular_numeric()),
+                        })
+                    } else {
+                        None
+                    }
+                }
+                #[cfg(not(feature = "abi-v2"))]
+                {
+                    let _ = (text_options, style_id, side_tables);
+                    None
+                }
+            };
             let input = materialize_text_run(
                 row as u32,
                 run_id,
@@ -2341,6 +2909,7 @@ impl RowTextCache {
                 header,
                 font_assets,
                 style_words,
+                pipeline.as_ref(),
             )?;
             let line_ascent = input.line_ascent.unwrap_or(input.ascent);
             let line_box_height = input.line_box_height.unwrap_or(input.normal_line_height);
@@ -2589,6 +3158,16 @@ pub struct V2AbiSession {
     text_cache: RowTextCache,
     /// 累计缓存/增量物化统计（仅成功 relayout 后提交）。
     cache_stats: V2AbiCacheStats,
+    /// M205 `abi-v2` session text options (`V2_TEXT_OPT_*`); persists across
+    /// relayout/apply_delta, cleared only by session new/free.
+    #[cfg(feature = "abi-v2")]
+    text_options: u32,
+    /// M205 `abi-v2` LayoutGlyphRow rows from the last successful relayout.
+    #[cfg(feature = "abi-v2")]
+    glyph_rows: Vec<LayoutGlyphRow>,
+    /// M205 `abi-v2` UTF-8 visual text buffer backing glyph byte offsets.
+    #[cfg(feature = "abi-v2")]
+    text_out: Vec<u8>,
 }
 
 impl Default for V2AbiSession {
@@ -2649,12 +3228,28 @@ impl V2AbiSession {
             pseudo_view: None,
             text_cache: RowTextCache::default(),
             cache_stats: V2AbiCacheStats::default(),
+            #[cfg(feature = "abi-v2")]
+            text_options: 0,
+            #[cfg(feature = "abi-v2")]
+            glyph_rows: Vec::new(),
+            #[cfg(feature = "abi-v2")]
+            text_out: Vec::new(),
         }
     }
 
     /// 本对象的 ABI 版本（恒 [`V2_ABI_VERSION`]）。
     pub fn abi_version(&self) -> u32 {
         V2_ABI_VERSION
+    }
+
+    #[cfg(feature = "abi-v2")]
+    fn effective_text_options(&self) -> u32 {
+        self.text_options
+    }
+
+    #[cfg(not(feature = "abi-v2"))]
+    fn effective_text_options(&self) -> u32 {
+        0
     }
 
     /// 累计缓存/增量物化统计（Rust 诊断面；不改 wasm 导出契约）。
@@ -2744,6 +3339,54 @@ impl V2AbiSession {
 
     pub fn last_dpr(&self) -> f32 {
         self.last_dpr
+    }
+
+    // ---- M205 abi-v2 text options / glyph outputs ----
+
+    /// Current text option flags (default 0).
+    #[cfg(feature = "abi-v2")]
+    pub fn text_options(&self) -> u32 {
+        self.text_options
+    }
+
+    /// Set the session text options. Bits 2..31 are rejected with
+    /// [`V2_ABI_ERR_INVALID_TEXT_OPTIONS`] and leave state unchanged. Changing
+    /// the flags invalidates cached text/rows and clears prior output (the
+    /// next `relayout` rebuilds it under the new options). The option persists
+    /// across `relayout` / `apply_delta` and is cleared only by a new session.
+    #[cfg(feature = "abi-v2")]
+    pub fn set_text_options(&mut self, flags: u32) -> Result<(), V2AbiError> {
+        if flags & !V2_TEXT_OPT_KNOWN_MASK != 0 {
+            return Err(V2AbiError::InvalidTextOptions { flags });
+        }
+        if flags != self.text_options {
+            self.text_options = flags;
+            self.glyph_rows.clear();
+            self.text_out.clear();
+            self.text_cache.clear_entries();
+            self.text_cache_revision = self.text_cache_revision.saturating_add(1);
+            self.clear_output_state();
+        }
+        Ok(())
+    }
+
+    /// Emitted glyph rows from the last successful relayout (empty unless the
+    /// `EMIT_GLYPHS` text option is active).
+    #[cfg(feature = "abi-v2")]
+    pub fn glyph_rows(&self) -> &[LayoutGlyphRow] {
+        &self.glyph_rows
+    }
+
+    /// Glyph row count (0 when the option is off or no text was laid out).
+    #[cfg(feature = "abi-v2")]
+    pub fn glyph_row_count(&self) -> u32 {
+        usize_to_u32_saturating(self.glyph_rows.len())
+    }
+
+    /// UTF-8 visual text buffer backing glyph byte offsets.
+    #[cfg(feature = "abi-v2")]
+    pub fn text_out(&self) -> &[u8] {
+        &self.text_out
     }
 
     // ---- State hashes / digests ----
@@ -2895,6 +3538,11 @@ impl V2AbiSession {
             hash_clip_shape(&mut hash, shape);
         }
         hash_u64(&mut hash, self.side_tables.state_hash());
+        #[cfg(feature = "abi-v2")]
+        if self.text_options != 0 {
+            fnv_update(&mut hash, b"v2-abi-text-options-v1");
+            hash_u32(&mut hash, self.text_options);
+        }
         hash
     }
 
@@ -2937,6 +3585,17 @@ impl V2AbiSession {
         for &gen in row_gens {
             hash_u64(&mut hash, gen);
         }
+        #[cfg(feature = "abi-v2")]
+        if self.text_options != 0 || !self.glyph_rows.is_empty() || !self.text_out.is_empty() {
+            fnv_update(&mut hash, b"v2-abi-glyphs-v1");
+            hash_u32(&mut hash, self.text_options);
+            hash_u64(&mut hash, self.glyph_rows.len() as u64);
+            for row in &self.glyph_rows {
+                fnv_update(&mut hash, &row.to_le_bytes());
+            }
+            hash_u64(&mut hash, self.text_out.len() as u64);
+            fnv_update(&mut hash, &self.text_out);
+        }
         hash
     }
 
@@ -2966,11 +3625,18 @@ impl V2AbiSession {
         self.last_dpr = 0.0;
         self.last_output_key = None;
         self.driver_output_cache = None;
+        #[cfg(feature = "abi-v2")]
+        {
+            self.glyph_rows.clear();
+            self.text_out.clear();
+        }
     }
 
     // ---- FontAsset registration ----
 
-    /// 注册单 face FAF1 FontAsset 字节（经真实 `decode_font_asset` 解码）；失败不污染注册表。
+    /// 注册 FAF1 FontAsset 字节（单 face）或 — under `abi-v2` — an FCH1 font
+    /// chain container. Decode is atomic: failure leaves the registry and
+    /// `font_asset_gen` untouched.
     pub fn register_font_asset(
         &mut self,
         font_asset_id: u32,
@@ -2978,6 +3644,13 @@ impl V2AbiSession {
     ) -> Result<(), V2AbiError> {
         if font_asset_id == V2_ABI_FONT_ASSET_NONE {
             return Err(V2AbiError::InvalidFontAssetId { font_asset_id });
+        }
+        #[cfg(feature = "abi-v2")]
+        if faf1_bytes.len() >= 4 && faf1_bytes[..4] == V2_ABI_FCH1_MAGIC {
+            let entries = decode_fch1_faces(font_asset_id, faf1_bytes)?;
+            self.font_assets.insert(font_asset_id, FontChain::new(entries));
+            self.font_asset_gen = self.font_asset_gen.saturating_add(1);
+            return Ok(());
         }
         let asset = decode_font_asset(faf1_bytes)
             .map_err(|source| V2AbiError::FontAssetDecode { font_asset_id, source })?;
@@ -3447,6 +4120,7 @@ impl V2AbiSession {
             None
         };
         let pseudo_active = self.pseudo_view.is_some();
+        let effective_text_options = self.effective_text_options();
 
         let text_stats = {
             let layout_session = layout_session_ref(&self.pseudo_view, &self.session);
@@ -3462,6 +4136,7 @@ impl V2AbiSession {
                 header,
                 self.font_asset_gen,
                 self.side_tables_gen,
+                effective_text_options,
             ) {
                 Ok(stats) => stats,
                 Err(error) => {
@@ -3616,6 +4291,11 @@ impl V2AbiSession {
             self.line_gen = built.line_gen;
             self.output_row_gen = built.output_row_gen;
             self.output_changed_rows = built.changed_output_rows;
+            #[cfg(feature = "abi-v2")]
+            {
+                self.glyph_rows = built.glyph_rows;
+                self.text_out = built.text_out;
+            }
             self.line_baseline = Some(LineBaseline {
                 ranges: built.line_ranges,
                 lines: self.tables.lines.clone(),
@@ -3837,6 +4517,162 @@ impl V2AbiSession {
         header.style_count = usize_to_u32_saturating(self.session.style_count());
         header.text_run_count = self.session.text_run_count();
         self.relayout(&header, dirty_rows)
+    }
+
+    /// M205 `abi-v2`: build `LayoutGlyphRow` rows + the `text_out` UTF-8 buffer
+    /// from the final line rows and materialized per-row text inputs. `text_out`
+    /// is the concatenation of each `HAS_TEXT` row's visual text in node_row
+    /// order; glyph rows are emitted in line order (node_row asc, line_index
+    /// asc) and cluster order within each line. The virtual ellipsis slot has
+    /// `code_point = U+2026`, `flags` bit1, and an empty byte range at the kept
+    /// prefix end.
+    #[cfg(feature = "abi-v2")]
+    fn build_glyph_output(
+        &self,
+        lines: &[RichLineRow],
+        text_inputs: &[Option<V2TextInput>],
+        columns: &V2OwnedTreeColumns,
+        ellipsis_advances: &[Option<f32>],
+        header: &V2AbiHeader,
+    ) -> (Vec<LayoutGlyphRow>, Vec<u8>) {
+        let n = columns.parent_index.len();
+        let zero_words = [0u32; TYPED_STYLE_STRIDE_WORDS];
+        let pipeline_on = self.text_options & V2_TEXT_OPT_RUST_PIPELINE != 0;
+        let mut text_out: Vec<u8> = Vec::new();
+        let mut row_infos: Vec<Option<RowGlyphInfo>> = Vec::with_capacity(n);
+        for row in 0..n {
+            let mut info: Option<RowGlyphInfo> = None;
+            if columns.flags[row] & V2NodeFlags::HAS_TEXT != 0 {
+                if let Some(Some(input)) = text_inputs.get(row) {
+                    let chars: Vec<char> = input.text.chars().collect();
+                    if !chars.is_empty() && input.advances.len() == chars.len() {
+                        let base = text_out.len();
+                        text_out.extend_from_slice(input.text.as_bytes());
+                        let mut byte_offsets = Vec::with_capacity(chars.len() + 1);
+                        let mut offset = usize_to_u32_saturating(base);
+                        byte_offsets.push(offset);
+                        for &ch in &chars {
+                            offset = offset.saturating_add(ch.len_utf8() as u32);
+                            byte_offsets.push(offset);
+                        }
+                        let style_id = columns.style_id[row];
+                        let words = self.session.style_raw_words(style_id).unwrap_or(&zero_words);
+                        let preserve_spaces = white_space_mode_from_code(
+                            words[TYPED_STYLE_WORD_WHITE_SPACE],
+                        )
+                        .preserves_spaces();
+                        let boundaries = cluster_boundaries(&chars);
+                        let tail = spacing_tail_mask(&chars, preserve_spaces);
+                        let run_id = columns.text_run_id[row];
+                        let staged = self.text_runs.get(&run_id);
+                        let asset_id = staged
+                            .and_then(|staged| staged.font_asset_id)
+                            .unwrap_or(header.font_asset_id);
+                        let font_size = match staged {
+                            Some(staged) => resolve_run_font_size(staged, header, words),
+                            None => header.root_font_size,
+                        };
+                        let side = self.side_tables.style(style_id);
+                        let tabular = pipeline_on
+                            && side.is_some_and(|style| style.tabular_numeric());
+                        info = Some(RowGlyphInfo {
+                            chars,
+                            advances: input.advances.clone(),
+                            byte_offsets,
+                            boundaries,
+                            tail,
+                            asset_id,
+                            font_size,
+                            tabular,
+                        });
+                    }
+                }
+            }
+            row_infos.push(info);
+        }
+
+        let mut glyphs: Vec<LayoutGlyphRow> = Vec::new();
+        for line in lines {
+            let node_row = line.node_row as usize;
+            if node_row >= n {
+                continue;
+            }
+            let Some(info) = row_infos[node_row].as_ref() else {
+                continue;
+            };
+            let char_count = info.chars.len();
+            let start = line.start_char as usize;
+            let mut end = line.end_char as usize;
+            if start >= char_count {
+                continue;
+            }
+            if end > char_count {
+                end = char_count;
+            }
+            if end <= start {
+                continue;
+            }
+            let ellipsis = line.flags & V2_ABI_LINE_FLAG_ELLIPSIS != 0;
+            let source_end = if ellipsis {
+                end.saturating_sub(1).max(start)
+            } else {
+                end
+            };
+            let mut pen = line.x;
+            let mut cluster_index = 0u32;
+            if start < source_end && info.boundaries.len() >= 2 {
+                for pair in info.boundaries.windows(2) {
+                    let b0 = pair[0];
+                    let b1 = pair[1];
+                    if b1 <= start || b0 >= source_end {
+                        continue;
+                    }
+                    let cs = b0.max(start);
+                    let ce = b1.min(source_end);
+                    if cs >= ce {
+                        continue;
+                    }
+                    let glyph = glyph_row_for_cluster(
+                        self,
+                        info,
+                        line,
+                        cs,
+                        ce,
+                        pen,
+                        cluster_index,
+                        false,
+                        0.0,
+                    );
+                    pen += if glyph.advance.is_finite() {
+                        glyph.advance
+                    } else {
+                        0.0
+                    };
+                    glyphs.push(glyph);
+                    cluster_index = cluster_index.saturating_add(1);
+                }
+            }
+            if ellipsis {
+                let advance = ellipsis_advances
+                    .get(node_row)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(0.0);
+                let glyph = glyph_row_for_cluster(
+                    self,
+                    info,
+                    line,
+                    source_end,
+                    source_end.saturating_add(1).min(char_count),
+                    pen,
+                    cluster_index,
+                    true,
+                    advance,
+                );
+                glyphs.push(glyph);
+            }
+        }
+        (glyphs, text_out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4622,6 +5458,13 @@ impl V2AbiSession {
             }
         }
 
+        #[cfg(feature = "abi-v2")]
+        let (glyph_rows, text_out) = if self.text_options & V2_TEXT_OPT_EMIT_GLYPHS != 0 {
+            self.build_glyph_output(&lines, text_inputs, columns, ellipsis_advances, header)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let mut tables = RichOutputTables {
             rows,
             lines,
@@ -4731,6 +5574,10 @@ impl V2AbiSession {
             clip_words,
             clip_ranges,
             clip_entry_count,
+            #[cfg(feature = "abi-v2")]
+            glyph_rows,
+            #[cfg(feature = "abi-v2")]
+            text_out,
         })
     }
 
@@ -6656,6 +7503,73 @@ pub extern "C" fn air_layout_lines_ptr(handle: u32) -> *const u8 {
 pub extern "C" fn air_layout_lines_count(handle: u32) -> u32 {
     with_wasm_session_ref(handle, |slot| {
         usize_to_u32_saturating(slot.session.output_lines().len())
+    })
+    .unwrap_or(0)
+}
+
+/// M205 `abi-v2` (CAP_TEXT): set session text options. `flags` bit0
+/// `V2_TEXT_OPT_RUST_PIPELINE`, bit1 `V2_TEXT_OPT_EMIT_GLYPHS`; bits 2..31 are
+/// rejected with `V2_ABI_ERR_INVALID_TEXT_OPTIONS` (41). Returns 0 on success,
+/// 32 for an invalid handle.
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_layout_set_text_options(handle: u32, flags: u32) -> u32 {
+    ffi_status(|| with_wasm_session(handle, |slot| slot.session.set_text_options(flags)))
+}
+
+/// M205 `abi-v2`: `LayoutGlyphRow` byte stride (64).
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_layout_glyphs_stride() -> u32 {
+    V2_ABI_GLYPH_STRIDE_BYTES as u32
+}
+
+/// M205 `abi-v2`: glyph row count (0 invalid handle / option off / no text).
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_layout_glyphs_count(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| slot.session.glyph_row_count()).unwrap_or(0)
+}
+
+/// M205 `abi-v2`: glyph rows pointer (`count * 64` bytes; null for invalid
+/// handle or empty table). Valid until the next mutating call on the session
+/// or memory.grow.
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_layout_glyphs_ptr(handle: u32) -> *const u8 {
+    with_wasm_session_ref(handle, |slot| {
+        let rows = slot.session.glyph_rows();
+        if rows.is_empty() {
+            ptr::null()
+        } else {
+            rows.as_ptr() as *const u8
+        }
+    })
+    .unwrap_or(ptr::null())
+}
+
+/// M205 `abi-v2`: normalized visual text buffer pointer (UTF-8; null for
+/// invalid handle or empty buffer).
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_layout_text_out_ptr(handle: u32) -> *const u8 {
+    with_wasm_session_ref(handle, |slot| {
+        let bytes = slot.session.text_out();
+        if bytes.is_empty() {
+            ptr::null()
+        } else {
+            bytes.as_ptr()
+        }
+    })
+    .unwrap_or(ptr::null())
+}
+
+/// M205 `abi-v2`: normalized visual text buffer byte length (0 none/invalid).
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_layout_text_out_len(handle: u32) -> u32 {
+    with_wasm_session_ref(handle, |slot| {
+        usize_to_u32_saturating(slot.session.text_out().len())
     })
     .unwrap_or(0)
 }
@@ -14631,5 +15545,1035 @@ mod tests {
             .unwrap();
         relayout_now(&mut session);
         m126_assert_oracle(&mut session, "recovered after missing text run");
+    }
+
+    // -----------------------------------------------------------------
+    // M205 abi-v2: text options, LayoutGlyphRow, text_out, FCH1 chain
+    // -----------------------------------------------------------------
+    #[cfg(feature = "abi-v2")]
+    mod abi_v2_text {
+        use super::*;
+        use crate::layout::side_tables::{
+            FONT_VARIANT_NUMERIC_TABULAR, SIDE_FIELD_FONT_VARIANT_NUMERIC,
+            SIDE_FIELD_WORD_SPACING,
+        };
+
+        const PIPELINE_FONT: &[u8] =
+            include_bytes!("../tests/fixtures/font_asset_text_pipeline.faf1");
+        const FCH1_CHAIN: &[u8] = include_bytes!("../tests/fixtures/font_chain_fch1.bin");
+        const PARITY_CORPUS: &str =
+            include_str!("../tests/fixtures/text_layout_parity_corpus.json");
+
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Corpus {
+            cases: Vec<ParityCase>,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct ParityCase {
+            name: String,
+            input: CaseInput,
+            expected: CaseExpected,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct CaseInput {
+            text: String,
+            white_space: String,
+            letter_spacing: f32,
+            word_spacing: f32,
+            text_transform: String,
+            tabular_numeric: bool,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct CaseExpected {
+            visual_text: String,
+            text_out: String,
+            glyph_count: u32,
+            lines: Vec<ExpectedLine>,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct ExpectedLine {
+            line_index: u32,
+            text: String,
+            width: f32,
+            baseline_y: f32,
+            x: f32,
+            y: f32,
+            clusters: Vec<ExpectedCluster>,
+        }
+
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        #[allow(dead_code)]
+        struct ExpectedCluster {
+            char_start: u32,
+            char_end: u32,
+            text: String,
+            code_point: u32,
+            advance_px: f32,
+            x: f32,
+            hidden: bool,
+            justify_space: bool,
+            spacing_after: bool,
+            tabular: bool,
+        }
+
+        fn close(actual: f32, expected: f32, tol: f32, what: &str) {
+            assert!(
+                (actual - expected).abs() <= tol,
+                "{what}: expected {expected}, got {actual} (tol {tol})"
+            );
+        }
+
+        fn transform_code(keyword: &str) -> u32 {
+            match keyword {
+                "uppercase" => 1,
+                "lowercase" => 2,
+                "capitalize" => 3,
+                _ => 0,
+            }
+        }
+
+        fn pipeline_text_style(
+            white_space: &str,
+            letter_spacing: f32,
+            transform_code: u32,
+        ) -> Vec<u32> {
+            let mut style = words();
+            set_display(&mut style, "block");
+            set_width(&mut style, 1000.0);
+            set_scalar(
+                &mut style,
+                TYPED_STYLE_WORD_FONT_SIZE_KIND,
+                TYPED_STYLE_WORD_FONT_SIZE_VALUE,
+                16.0,
+            );
+            style[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] = TYPED_STYLE_LINE_HEIGHT_KIND_PX;
+            style[TYPED_STYLE_WORD_LINE_HEIGHT_VALUE] = 17.0f32.to_bits();
+            style[TYPED_STYLE_WORD_WHITE_SPACE] =
+                code_of(&TYPED_STYLE_WHITE_SPACE_KEYWORDS, white_space);
+            style[TYPED_STYLE_WORD_LETTER_SPACING] = letter_spacing.to_bits();
+            style[TYPED_STYLE_WORD_TEXT_TRANSFORM] = transform_code;
+            style
+        }
+
+        fn pipeline_root_style() -> Vec<u32> {
+            let mut root = words();
+            set_display(&mut root, "block");
+            set_width(&mut root, 1000.0);
+            set_height(&mut root, 200.0);
+            root
+        }
+
+        fn build_pipeline_session(
+            text: &str,
+            white_space: &str,
+            letter_spacing: f32,
+            transform_code: u32,
+            text_options: u32,
+            font_bytes: &[u8],
+            side_fields: Vec<(u32, Vec<u32>)>,
+        ) -> V2AbiSession {
+            let mut session = V2AbiSession::new();
+            session
+                .register_font_asset(1, font_bytes)
+                .expect("register font asset");
+            session
+                .set_text_options(text_options)
+                .expect("valid text options");
+            if !side_fields.is_empty() {
+                let stream = side_stream_abi(&[(1, side_fields)]);
+                session
+                    .set_side_tables_words(&stream)
+                    .expect("valid side tables");
+            }
+            let styles = vec![
+                pipeline_root_style(),
+                pipeline_text_style(white_space, letter_spacing, transform_code),
+            ];
+            let specs = [spec(-1, 0, 1), text_spec(0, 1, 2)];
+            let mut h = header(2, 2, 1);
+            h.viewport_w = 1000.0;
+            h.viewport_h = 300.0;
+            h.font_asset_id = 1;
+            session
+                .set_tree(&h, columns_from(&specs), styles)
+                .expect("set_tree succeeds");
+            session
+                .stage_text_run(0, V2AbiTextRunInput::utf8(text))
+                .expect("stage text run");
+            session
+        }
+
+        fn pipeline_session_with_text(
+            text: &str,
+            options: u32,
+            font_bytes: &[u8],
+        ) -> V2AbiSession {
+            let session = build_pipeline_session(
+                text,
+                "normal",
+                0.0,
+                0,
+                options,
+                font_bytes,
+                Vec::new(),
+            );
+            session
+        }
+
+        fn fch1_with_bytes(version: u32, face_count: u32, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(12 + body.len());
+            out.extend_from_slice(b"FCH1");
+            out.extend_from_slice(&version.to_le_bytes());
+            out.extend_from_slice(&face_count.to_le_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        #[test]
+        fn abi_v2_layout_glyph_constants_and_little_endian_packing() {
+            assert_eq!(V2_ABI_GLYPH_STRIDE_BYTES, 64);
+            assert_eq!(V2_ABI_GLYPH_STRIDE_WORDS, 16);
+            assert_eq!(std::mem::size_of::<LayoutGlyphRow>(), 64);
+            assert_eq!(std::mem::align_of::<LayoutGlyphRow>(), 8);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, node_row), 0);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, line_index), 4);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, char_start), 8);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, char_end), 12);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, text_byte_start), 16);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, text_byte_end), 20);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, x), 24);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, baseline_y), 28);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, advance), 32);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, font_asset_id), 36);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, face_slot), 40);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, code_point), 44);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, flags), 48);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, cluster_index), 52);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, reserved0), 56);
+            assert_eq!(std::mem::offset_of!(LayoutGlyphRow, reserved1), 60);
+            assert_eq!(V2_TEXT_OPT_RUST_PIPELINE, 1);
+            assert_eq!(V2_TEXT_OPT_EMIT_GLYPHS, 2);
+            assert_eq!(V2_TEXT_OPT_KNOWN_MASK, 3);
+            assert_eq!(V2_ABI_GLYPH_FLAG_HIDDEN, 1 << 0);
+            assert_eq!(V2_ABI_GLYPH_FLAG_ELLIPSIS, 1 << 1);
+            assert_eq!(V2_ABI_GLYPH_FLAG_TABULAR, 1 << 2);
+            assert_eq!(V2_ABI_GLYPH_FLAG_JUSTIFY_SPACE, 1 << 3);
+            assert_eq!(V2_ABI_GLYPH_FLAG_SPACING_TAIL, 1 << 4);
+            assert_eq!(V2_ABI_GLYPH_FLAG_FALLBACK_FACE, 1 << 5);
+            assert_eq!(V2_ABI_GLYPH_FLAG_MISSING, 1 << 6);
+            assert_eq!(V2_ABI_ERR_INVALID_TEXT_OPTIONS, 41);
+            assert_eq!(V2_ABI_ERR_FONT_CHAIN_DECODE, 42);
+
+            let row = LayoutGlyphRow {
+                node_row: 1,
+                line_index: 2,
+                char_start: 3,
+                char_end: 4,
+                text_byte_start: 5,
+                text_byte_end: 9,
+                x: 10.5,
+                baseline_y: 11.5,
+                advance: 12.5,
+                font_asset_id: 7,
+                face_slot: 1,
+                code_point: 0x4e2d,
+                flags: 0x55,
+                cluster_index: 6,
+                reserved0: 0,
+                reserved1: 0,
+            };
+            let bytes = row.to_le_bytes();
+            assert_eq!(bytes.len(), 64);
+            assert_eq!(read_u32_le(&bytes, 0), 1);
+            assert_eq!(read_u32_le(&bytes, 4), 2);
+            assert_eq!(read_u32_le(&bytes, 8), 3);
+            assert_eq!(read_u32_le(&bytes, 12), 4);
+            assert_eq!(read_u32_le(&bytes, 16), 5);
+            assert_eq!(read_u32_le(&bytes, 20), 9);
+            assert_eq!(read_f32_le(&bytes, 24), 10.5);
+            assert_eq!(read_f32_le(&bytes, 28), 11.5);
+            assert_eq!(read_f32_le(&bytes, 32), 12.5);
+            assert_eq!(read_u32_le(&bytes, 36), 7);
+            assert_eq!(read_u32_le(&bytes, 40), 1);
+            assert_eq!(read_u32_le(&bytes, 44), 0x4e2d);
+            assert_eq!(read_u32_le(&bytes, 48), 0x55);
+            assert_eq!(read_u32_le(&bytes, 52), 6);
+            assert_eq!(read_u32_le(&bytes, 56), 0);
+            assert_eq!(read_u32_le(&bytes, 60), 0);
+        }
+
+        #[test]
+        fn abi_v2_parity_corpus_matches_js_layout_text() {
+            let corpus: Corpus =
+                serde_json::from_str(PARITY_CORPUS).expect("parity corpus must parse");
+            assert_eq!(corpus.cases.len(), 12);
+            for case in &corpus.cases {
+                let side_fields = vec![
+                    (
+                        SIDE_FIELD_WORD_SPACING,
+                        vec![case.input.word_spacing.to_bits()],
+                    ),
+                    (
+                        SIDE_FIELD_FONT_VARIANT_NUMERIC,
+                        vec![if case.input.tabular_numeric {
+                            FONT_VARIANT_NUMERIC_TABULAR
+                        } else {
+                            0
+                        }],
+                    ),
+                ];
+                let mut session = build_pipeline_session(
+                    &case.input.text,
+                    &case.input.white_space,
+                    case.input.letter_spacing,
+                    transform_code(&case.input.text_transform),
+                    V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS,
+                    PIPELINE_FONT,
+                    side_fields,
+                );
+                let report = session
+                    .relayout(&current_header(&session), &[])
+                    .unwrap_or_else(|error| panic!("{}: relayout failed: {error}", case.name));
+                let _ = report;
+                let name = &case.name;
+                assert_eq!(
+                    std::str::from_utf8(session.text_out()).unwrap(),
+                    case.expected.text_out,
+                    "{name}: text_out"
+                );
+                let lines: Vec<&RichLineRow> = session
+                    .output_lines()
+                    .iter()
+                    .filter(|line| line.node_row == 1)
+                    .collect();
+                assert_eq!(
+                    lines.len(),
+                    case.expected.lines.len(),
+                    "{name}: line count"
+                );
+                let glyphs = session.glyph_rows();
+                let expected_glyph_count: usize = case
+                    .expected
+                    .lines
+                    .iter()
+                    .map(|line| line.clusters.len())
+                    .sum();
+                assert_eq!(glyphs.len(), expected_glyph_count, "{name}: glyph count");
+                let text_bytes = session.text_out();
+                for expected_line in &case.expected.lines {
+                    let line = lines
+                        .iter()
+                        .find(|line| line.line_index == expected_line.line_index)
+                        .unwrap_or_else(|| panic!("{name}: missing line {}", expected_line.line_index));
+                    close(line.w, expected_line.width, 1.0e-3, &format!("{name}: line width"));
+                    close(
+                        line.baseline_y,
+                        expected_line.baseline_y,
+                        1.0e-3,
+                        &format!("{name}: line baseline"),
+                    );
+                    close(line.x, expected_line.x, 1.0e-3, &format!("{name}: line x"));
+                    if let Some(first) = expected_line.clusters.first() {
+                        assert_eq!(line.start_char, first.char_start, "{name}: line start_char");
+                    }
+                    if let Some(last) = expected_line.clusters.last() {
+                        assert_eq!(line.end_char, last.char_end, "{name}: line end_char");
+                    }
+                    let line_glyphs: Vec<&LayoutGlyphRow> = glyphs
+                        .iter()
+                        .filter(|glyph| glyph.line_index == expected_line.line_index)
+                        .collect();
+                    assert_eq!(
+                        line_glyphs.len(),
+                        expected_line.clusters.len(),
+                        "{name}: line {} glyph count",
+                        expected_line.line_index
+                    );
+                    for (index, (glyph, cluster)) in line_glyphs
+                        .iter()
+                        .zip(expected_line.clusters.iter())
+                        .enumerate()
+                    {
+                        let ctx = format!("{name}: line {} cluster {index}", expected_line.line_index);
+                        assert_eq!(glyph.node_row, 1, "{ctx}: node_row");
+                        assert_eq!(glyph.line_index, expected_line.line_index, "{ctx}: line_index");
+                        assert_eq!(glyph.char_start, cluster.char_start, "{ctx}: char_start");
+                        assert_eq!(glyph.char_end, cluster.char_end, "{ctx}: char_end");
+                        assert_eq!(glyph.code_point, cluster.code_point, "{ctx}: code_point");
+                        assert_eq!(glyph.cluster_index, index as u32, "{ctx}: cluster_index");
+                        assert_eq!(glyph.font_asset_id, 1, "{ctx}: font_asset_id");
+                        assert_eq!(glyph.face_slot, 0, "{ctx}: face_slot");
+                        assert_eq!(glyph.reserved0, 0, "{ctx}: reserved0");
+                        assert_eq!(glyph.reserved1, 0, "{ctx}: reserved1");
+                        close(glyph.advance, cluster.advance_px, 1.0e-3, &format!("{ctx}: advance"));
+                        close(glyph.x - line.x, cluster.x, 1.0e-3, &format!("{ctx}: x"));
+                        close(
+                            glyph.baseline_y,
+                            line.baseline_y,
+                            1.0e-6,
+                            &format!("{ctx}: baseline_y"),
+                        );
+                        assert_eq!(
+                            glyph.flags & V2_ABI_GLYPH_FLAG_HIDDEN != 0,
+                            cluster.hidden,
+                            "{ctx}: hidden flag"
+                        );
+                        assert_eq!(
+                            glyph.flags & V2_ABI_GLYPH_FLAG_JUSTIFY_SPACE != 0,
+                            cluster.justify_space,
+                            "{ctx}: justify-space flag"
+                        );
+                        assert_eq!(
+                            glyph.flags & V2_ABI_GLYPH_FLAG_SPACING_TAIL != 0,
+                            cluster.spacing_after,
+                            "{ctx}: spacing-tail flag"
+                        );
+                        assert_eq!(
+                            glyph.flags & V2_ABI_GLYPH_FLAG_TABULAR != 0,
+                            cluster.tabular,
+                            "{ctx}: tabular flag"
+                        );
+                        assert_eq!(glyph.flags & V2_ABI_GLYPH_FLAG_ELLIPSIS, 0, "{ctx}: ellipsis");
+                        assert_eq!(glyph.flags & V2_ABI_GLYPH_FLAG_FALLBACK_FACE, 0, "{ctx}: fallback");
+                        assert_eq!(glyph.flags & V2_ABI_GLYPH_FLAG_MISSING, 0, "{ctx}: missing");
+                        assert_eq!(
+                            &text_bytes[glyph.text_byte_start as usize..glyph.text_byte_end as usize],
+                            cluster.text.as_bytes(),
+                            "{ctx}: text_out byte slice"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn abi_v2_fch1_chain_overload_and_fallback_face() {
+            let mut session = pipeline_session_with_text(
+                "A中\u{1f600}",
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS,
+                FCH1_CHAIN,
+            );
+            relayout_now(&mut session);
+            let glyphs = session.glyph_rows();
+            assert_eq!(glyphs.len(), 3);
+            assert_eq!(glyphs[0].code_point, 0x41);
+            assert_eq!(glyphs[0].face_slot, 0);
+            assert_eq!(glyphs[0].flags & V2_ABI_GLYPH_FLAG_FALLBACK_FACE, 0);
+            close(glyphs[0].advance, 11.0, 1.0e-4, "primary face advance");
+            assert_eq!(glyphs[1].code_point, 0x4e2d);
+            assert_eq!(glyphs[1].face_slot, 1);
+            assert_ne!(glyphs[1].flags & V2_ABI_GLYPH_FLAG_FALLBACK_FACE, 0);
+            close(glyphs[1].advance, 15.5, 1.0e-4, "fallback CJK advance");
+            assert_eq!(glyphs[2].code_point, 0x1f600);
+            assert_eq!(glyphs[2].face_slot, 1);
+            assert_ne!(glyphs[2].flags & V2_ABI_GLYPH_FLAG_FALLBACK_FACE, 0);
+            close(glyphs[2].advance, 18.0, 1.0e-4, "fallback emoji advance");
+            assert_eq!(
+                std::str::from_utf8(session.text_out()).unwrap(),
+                "A中\u{1f600}"
+            );
+            assert_eq!(session.text_out().len(), 1 + 3 + 4);
+            assert_eq!((glyphs[0].text_byte_start, glyphs[0].text_byte_end), (0, 1));
+            assert_eq!((glyphs[1].text_byte_start, glyphs[1].text_byte_end), (1, 4));
+            assert_eq!((glyphs[2].text_byte_start, glyphs[2].text_byte_end), (4, 8));
+            assert_eq!(glyphs[1].char_start, 1);
+            assert_eq!(glyphs[1].char_end, 2);
+            assert_eq!(glyphs[2].char_start, 2);
+            assert_eq!(glyphs[2].char_end, 3);
+            assert_eq!(session.font_asset_count(), 1);
+
+            // Registering the FCH1 chain directly via the Rust API also works.
+            let mut direct = V2AbiSession::new();
+            direct.register_font_asset(9, FCH1_CHAIN).expect("FCH1 registers");
+            assert_eq!(direct.font_asset_ids(), vec![9]);
+
+            // The FFI overload accepts the same FCH1 container and rejects malformed ones with code 42.
+            let handle = air_layout_session_new();
+            assert_ne!(handle, 0);
+            assert_eq!(
+                air_layout_register_font_asset(
+                    handle,
+                    3,
+                    FCH1_CHAIN.as_ptr(),
+                    FCH1_CHAIN.len() as u32,
+                ),
+                V2_ABI_ERR_OK
+            );
+            let bad = b"FCH1\x02\x00\x00\x00\x01\x00\x00\x00";
+            assert_eq!(
+                air_layout_register_font_asset(handle, 3, bad.as_ptr(), bad.len() as u32),
+                V2_ABI_ERR_FONT_CHAIN_DECODE
+            );
+            air_layout_session_free(handle);
+        }
+
+        #[test]
+        fn abi_v2_fch1_negative_matrix_is_atomic() {
+            let mut session = V2AbiSession::new();
+            session.register_font_asset(9, FCH1_CHAIN).expect("valid chain");
+            let state_before = session.state_hash();
+            let ids_before = session.font_asset_ids();
+
+            // 1) header too short
+            let mut cases: Vec<(&str, Vec<u8>, u32)> = Vec::new();
+            cases.push(("short", b"FCH1".to_vec(), V2_ABI_ERR_FONT_CHAIN_DECODE));
+            let mut bad_version = FCH1_CHAIN.to_vec();
+            bad_version[4] = 2;
+            cases.push(("bad_version", bad_version, V2_ABI_ERR_FONT_CHAIN_DECODE));
+            let zero_faces = fch1_with_bytes(1, 0, &[]);
+            cases.push(("empty_faces", zero_faces, V2_ABI_ERR_EMPTY_FONT_CHAIN));
+            let too_many = fch1_with_bytes(1, (V2_ABI_FCH1_MAX_FACES + 1) as u32, &[]);
+            cases.push(("too_many_faces", too_many, V2_ABI_ERR_CAPACITY_EXCEEDED));
+            let truncated_table = fch1_with_bytes(1, 2, &[0u8; 8]);
+            cases.push(("table_truncated", truncated_table, V2_ABI_ERR_FONT_CHAIN_DECODE));
+            let off0 = read_u32_le(FCH1_CHAIN, 12);
+            let len0 = read_u32_le(FCH1_CHAIN, 16);
+            let mut unaligned = FCH1_CHAIN.to_vec();
+            unaligned[12..16].copy_from_slice(&(off0 + 1).to_le_bytes());
+            cases.push(("unaligned_offset", unaligned, V2_ABI_ERR_FONT_CHAIN_DECODE));
+            let mut overlaps_header = FCH1_CHAIN.to_vec();
+            overlaps_header[12..16].copy_from_slice(&4u32.to_le_bytes());
+            cases.push(("overlaps_header", overlaps_header, V2_ABI_ERR_FONT_CHAIN_DECODE));
+            let mut out_of_bounds = FCH1_CHAIN.to_vec();
+            let len = FCH1_CHAIN.len() as u32;
+            out_of_bounds[12..16].copy_from_slice(&(len - 4).to_le_bytes());
+            out_of_bounds[16..20].copy_from_slice(&8u32.to_le_bytes());
+            cases.push(("out_of_bounds", out_of_bounds, V2_ABI_ERR_FONT_CHAIN_DECODE));
+            let mut empty_face = FCH1_CHAIN.to_vec();
+            empty_face[16..20].copy_from_slice(&0u32.to_le_bytes());
+            cases.push(("empty_face", empty_face, V2_ABI_ERR_FONT_CHAIN_DECODE));
+            let mut duplicate_face = FCH1_CHAIN.to_vec();
+            duplicate_face[20..24].copy_from_slice(&off0.to_le_bytes());
+            duplicate_face[24..28].copy_from_slice(&len0.to_le_bytes());
+            cases.push(("overlap_faces", duplicate_face, V2_ABI_ERR_FONT_CHAIN_DECODE));
+            let mut bad_faf1 = FCH1_CHAIN.to_vec();
+            bad_faf1[off0 as usize] = b'X';
+            cases.push(("bad_faf1_face", bad_faf1, V2_ABI_ERR_FONT_ASSET_DECODE));
+            cases.push((
+                "bad_magic_not_fch1",
+                b"XCH1\x01\x00\x00\x00\x01\x00\x00\x00".to_vec(),
+                V2_ABI_ERR_FONT_ASSET_DECODE,
+            ));
+
+            for (label, bytes, expected_code) in cases {
+                let error = session
+                    .register_font_asset(9, &bytes)
+                    .expect_err(&format!("{label} must be rejected"));
+                assert_eq!(error.code(), expected_code, "{label}: error code");
+                assert_eq!(session.state_hash(), state_before, "{label}: state must stay unchanged");
+                assert_eq!(session.font_asset_ids(), ids_before, "{label}: registry unchanged");
+            }
+
+            // The valid chain is still usable after all rejected attempts.
+            let mut text_session = pipeline_session_with_text(
+                "中",
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS,
+                FCH1_CHAIN,
+            );
+            relayout_now(&mut text_session);
+            assert_eq!(text_session.glyph_rows()[0].face_slot, 1);
+        }
+
+        #[test]
+        fn abi_v2_text_options_validation_persistence_and_isolation() {
+            let mut session = V2AbiSession::new();
+            assert_eq!(session.text_options(), 0);
+            for bad in [1u32 << 2, 1 << 31, u32::MAX] {
+                let error = session.set_text_options(bad).unwrap_err();
+                assert_eq!(error.code(), V2_ABI_ERR_INVALID_TEXT_OPTIONS);
+                assert_eq!(session.text_options(), 0);
+            }
+            let initial_state = session.state_hash();
+
+            let mut session = build_pipeline_session(
+                "ab",
+                "normal",
+                0.0,
+                1, // uppercase
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS,
+                PIPELINE_FONT,
+                Vec::new(),
+            );
+            relayout_now(&mut session);
+            assert_eq!(std::str::from_utf8(session.text_out()).unwrap(), "AB");
+            assert_eq!(session.glyph_row_count(), 2);
+            let digest_before = session.output_digest();
+
+            // Invalid flags keep the option and prior glyph output untouched.
+            assert_eq!(
+                session.set_text_options(1 << 4).unwrap_err().code(),
+                V2_ABI_ERR_INVALID_TEXT_OPTIONS
+            );
+            assert_eq!(
+                session.text_options(),
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS
+            );
+            assert_eq!(session.glyph_row_count(), 2);
+            assert_eq!(session.output_digest(), digest_before);
+
+            // Option persists across apply_delta and relayout; the delta text update re-runs the pipeline.
+            let mut delta = V2AbiDelta::default();
+            delta.text_run_updates.push((0, V2AbiTextRunInput::utf8("cd")));
+            session.apply_delta(delta).expect("delta accepted");
+            assert_eq!(
+                session.text_options(),
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS
+            );
+            assert_eq!(session.glyph_row_count(), 0, "apply_delta clears output");
+            relayout_now(&mut session);
+            assert_eq!(std::str::from_utf8(session.text_out()).unwrap(), "CD");
+            assert_eq!(session.glyph_row_count(), 2);
+
+            // Setting flags to 0 clears glyph/text output and leaves v1 outputs identical.
+            session.set_text_options(0).expect("clear options");
+            assert_eq!(session.text_options(), 0);
+            assert_eq!(session.glyph_row_count(), 0);
+            assert!(session.text_out().is_empty());
+            assert!(!session.has_output(), "option change invalidates output until relayout");
+            relayout_now(&mut session);
+            assert_eq!(session.glyph_row_count(), 0);
+            assert!(session.text_out().is_empty());
+
+            // Session isolation: a second session keeps its own options and output.
+            let mut other = pipeline_session_with_text(
+                "ab",
+                V2_TEXT_OPT_EMIT_GLYPHS,
+                PIPELINE_FONT,
+            );
+            relayout_now(&mut other);
+            assert_eq!(std::str::from_utf8(other.text_out()).unwrap(), "ab");
+            assert_eq!(other.glyph_row_count(), 2);
+            session.set_text_options(0).expect("no-op");
+            assert_eq!(other.text_options(), V2_TEXT_OPT_EMIT_GLYPHS);
+            assert_eq!(other.glyph_row_count(), 2);
+            let _ = initial_state;
+        }
+
+        #[test]
+        fn abi_v2_ffi_exports_handles_and_pointer_lifetime() {
+            assert_eq!(air_layout_glyphs_stride(), 64);
+            assert_eq!(
+                air_layout_set_text_options(0, 0),
+                V2_ABI_ERR_INVALID_HANDLE
+            );
+            assert_eq!(air_layout_glyphs_count(0), 0);
+            assert!(air_layout_glyphs_ptr(0).is_null());
+            assert_eq!(air_layout_text_out_len(0), 0);
+            assert!(air_layout_text_out_ptr(0).is_null());
+
+            let handle = air_layout_session_new();
+            assert_ne!(handle, 0);
+            assert_eq!(
+                air_layout_set_text_options(handle, 1 << 3),
+                V2_ABI_ERR_INVALID_TEXT_OPTIONS
+            );
+            assert_eq!(
+                air_layout_set_text_options(handle, V2_TEXT_OPT_EMIT_GLYPHS),
+                V2_ABI_ERR_OK
+            );
+            assert_eq!(air_layout_glyphs_count(handle), 0);
+            assert!(air_layout_glyphs_ptr(handle).is_null());
+            assert_eq!(air_layout_text_out_len(handle), 0);
+            assert!(air_layout_text_out_ptr(handle).is_null());
+
+            with_wasm_session(handle, |slot| {
+                let mut h = header(2, 2, 1);
+                h.viewport_w = 1000.0;
+                h.viewport_h = 300.0;
+                h.font_asset_id = 1;
+                slot.session
+                    .register_font_asset(1, PIPELINE_FONT)
+                    .map_err(|error| error)?;
+                let styles = vec![pipeline_root_style(), pipeline_text_style("normal", 0.0, 0)];
+                let specs = [spec(-1, 0, 1), text_spec(0, 1, 2)];
+                slot.session
+                    .set_tree(&h, columns_from(&specs), styles)
+                    .map_err(|error| error)?;
+                slot.session
+                    .stage_text_run(0, V2AbiTextRunInput::utf8("ab"))
+                    .map_err(|error| error)?;
+                slot.session.relayout(&h, &[]).map_err(|error| error)?;
+                Ok(())
+            })
+            .expect("FFI session populated");
+
+            let count = air_layout_glyphs_count(handle);
+            assert_eq!(count, 2);
+            let ptr = air_layout_glyphs_ptr(handle);
+            assert!(!ptr.is_null());
+            let first = unsafe { std::ptr::read_unaligned(ptr as *const LayoutGlyphRow) };
+            assert_eq!(first.node_row, 1);
+            assert_eq!(first.code_point, 0x61);
+            assert_eq!(first.font_asset_id, 1);
+            let text_len = air_layout_text_out_len(handle);
+            assert_eq!(text_len, 2);
+            let text_ptr = air_layout_text_out_ptr(handle);
+            assert!(!text_ptr.is_null());
+            let bytes = unsafe { std::slice::from_raw_parts(text_ptr, text_len as usize) };
+            assert_eq!(std::str::from_utf8(bytes).unwrap(), "ab");
+
+            // Pointer content stays stable until a mutating call; a relayout with new text updates it.
+            with_wasm_session(handle, |slot| {
+                slot.session
+                    .stage_text_run(0, V2AbiTextRunInput::utf8("xyz"))
+                    .map_err(|error| error)?;
+                let h = current_header(&slot.session);
+                slot.session.relayout(&h, &[]).map_err(|error| error)?;
+                Ok(())
+            })
+            .expect("relayout after text update");
+            assert_eq!(air_layout_glyphs_count(handle), 3);
+            let text_len2 = air_layout_text_out_len(handle);
+            let text_ptr2 = air_layout_text_out_ptr(handle);
+            let bytes2 = unsafe { std::slice::from_raw_parts(text_ptr2, text_len2 as usize) };
+            assert_eq!(std::str::from_utf8(bytes2).unwrap(), "xyz");
+
+            // Session isolation across two live FFI handles: each keeps its own
+            // glyph/text buffers and freeing one leaves the other intact.
+            let handle2 = air_layout_session_new();
+            assert_ne!(handle2, 0);
+            assert_ne!(handle2, handle);
+            assert_eq!(
+                air_layout_set_text_options(handle2, V2_TEXT_OPT_EMIT_GLYPHS),
+                V2_ABI_ERR_OK
+            );
+            with_wasm_session(handle2, |slot| {
+                let mut h = header(2, 2, 1);
+                h.viewport_w = 1000.0;
+                h.viewport_h = 300.0;
+                h.font_asset_id = 1;
+                slot.session
+                    .register_font_asset(1, PIPELINE_FONT)
+                    .map_err(|error| error)?;
+                let styles = vec![pipeline_root_style(), pipeline_text_style("normal", 0.0, 0)];
+                let specs = [spec(-1, 0, 1), text_spec(0, 1, 2)];
+                slot.session
+                    .set_tree(&h, columns_from(&specs), styles)
+                    .map_err(|error| error)?;
+                slot.session
+                    .stage_text_run(0, V2AbiTextRunInput::utf8("z"))
+                    .map_err(|error| error)?;
+                slot.session.relayout(&h, &[]).map_err(|error| error)?;
+                Ok(())
+            })
+            .expect("second FFI session populated");
+            assert_eq!(air_layout_glyphs_count(handle2), 1);
+            assert_eq!(air_layout_glyphs_count(handle), 3);
+            let text_ptr_h2 = air_layout_text_out_ptr(handle2);
+            let bytes_h2 =
+                unsafe { std::slice::from_raw_parts(text_ptr_h2, air_layout_text_out_len(handle2) as usize) };
+            assert_eq!(std::str::from_utf8(bytes_h2).unwrap(), "z");
+            air_layout_session_free(handle2);
+            assert_eq!(air_layout_glyphs_count(handle2), 0);
+            assert_eq!(air_layout_glyphs_count(handle), 3);
+
+            // Invalid flags leave the output untouched.
+            assert_eq!(
+                air_layout_set_text_options(handle, 1 << 5),
+                V2_ABI_ERR_INVALID_TEXT_OPTIONS
+            );
+            assert_eq!(air_layout_glyphs_count(handle), 3);
+
+            // Setting options to 0 clears glyphs/text until the next relayout.
+            assert_eq!(air_layout_set_text_options(handle, 0), V2_ABI_ERR_OK);
+            assert_eq!(air_layout_glyphs_count(handle), 0);
+            assert!(air_layout_glyphs_ptr(handle).is_null());
+            assert_eq!(air_layout_text_out_len(handle), 0);
+            assert!(air_layout_text_out_ptr(handle).is_null());
+
+            air_layout_session_free(handle);
+            assert_eq!(air_layout_glyphs_count(handle), 0);
+            assert!(air_layout_glyphs_ptr(handle).is_null());
+            assert_eq!(air_layout_text_out_len(handle), 0);
+            assert!(air_layout_text_out_ptr(handle).is_null());
+            assert_eq!(
+                air_layout_set_text_options(handle, 0),
+                V2_ABI_ERR_INVALID_HANDLE
+            );
+        }
+
+        #[test]
+        fn abi_v2_flags_zero_and_emit_only_keep_v1_output_bytes() {
+            let build_v1 = |options: Option<u32>| {
+                let mut session = V2AbiSession::new();
+                session.register_font_asset(1, PIPELINE_FONT).expect("font");
+                if let Some(flags) = options {
+                    session.set_text_options(flags).expect("options");
+                }
+                let styles = vec![pipeline_root_style(), pipeline_text_style("normal", 0.0, 0)];
+                let specs = [spec(-1, 0, 1), text_spec(0, 1, 2)];
+                let mut h = header(2, 2, 1);
+                h.viewport_w = 1000.0;
+                h.viewport_h = 300.0;
+                h.font_asset_id = 1;
+                session
+                    .set_tree(&h, columns_from(&specs), styles)
+                    .expect("tree");
+                session
+                    .stage_text_run(0, V2AbiTextRunInput::utf8("AV"))
+                    .expect("run");
+                relayout_now(&mut session);
+                session
+            };
+            let baseline = build_v1(None);
+            let zero = build_v1(Some(0));
+            let emit_only = build_v1(Some(V2_TEXT_OPT_EMIT_GLYPHS));
+            assert_eq!(baseline.output_bytes(), zero.output_bytes());
+            assert_eq!(baseline.lines_bytes(), zero.lines_bytes());
+            assert_eq!(baseline.output_digest(), zero.output_digest());
+            assert_eq!(baseline.state_hash(), zero.state_hash());
+            assert_eq!(zero.glyph_row_count(), 0);
+            assert!(zero.text_out().is_empty());
+
+            // EMIT_GLYPHS alone leaves the rich/lines outputs byte-identical.
+            assert_eq!(baseline.output_bytes(), emit_only.output_bytes());
+            assert_eq!(baseline.lines_bytes(), emit_only.lines_bytes());
+            assert_eq!(emit_only.glyph_row_count(), 2);
+            assert_eq!(std::str::from_utf8(emit_only.text_out()).unwrap(), "AV");
+            let glyphs = emit_only.glyph_rows();
+            close(glyphs[0].advance, 11.0, 1.0e-4, "A advance");
+            close(glyphs[1].advance, 11.0, 1.0e-4, "V kerned advance");
+            close(glyphs[0].x, 0.0, 1.0e-4, "initial pen x");
+            close(glyphs[1].x - glyphs[0].x, 11.0, 1.0e-4, "pen advance");
+            assert_ne!(glyphs[0].flags & V2_ABI_GLYPH_FLAG_SPACING_TAIL, 0);
+        }
+
+        #[test]
+        fn abi_v2_pipeline_requires_font_asset_and_missing_glyph_fails_closed() {
+            // RUST_PIPELINE without a registered FontAsset fails with code 23.
+            let mut root = pipeline_root_style();
+            set_width(&mut root, 1000.0);
+            let mut text_style = pipeline_text_style("normal", 0.0, 0);
+            set_width(&mut text_style, 1000.0);
+            let styles = vec![root, text_style];
+            let specs = [spec(-1, 0, 1), text_spec(0, 1, 2)];
+            let mut session = V2AbiSession::new();
+            let mut h = header(2, 2, 1);
+            h.viewport_w = 1000.0;
+            h.viewport_h = 300.0;
+            session
+                .set_tree(&h, columns_from(&specs), styles.clone())
+                .expect("tree");
+            session
+                .stage_text_run(
+                    0,
+                    V2AbiTextRunInput::utf8("ab")
+                        .with_advances(vec![10.0, 10.0])
+                        .with_metrics(metrics_20()),
+                )
+                .expect("stage explicit");
+            session
+                .set_text_options(V2_TEXT_OPT_RUST_PIPELINE)
+                .expect("options");
+            let error = session.relayout(&h, &[]).expect_err("pipeline needs FontAsset");
+            assert_eq!(error.code(), V2_ABI_ERR_FONT_ASSET_MISSING);
+            assert_eq!(session.glyph_row_count(), 0);
+
+            // EMIT_GLYPHS alone uses explicit advances and emits glyph rows.
+            session.set_text_options(V2_TEXT_OPT_EMIT_GLYPHS).expect("emit only");
+            relayout_now(&mut session);
+            assert_eq!(session.glyph_row_count(), 2);
+            let glyphs = session.glyph_rows();
+            close(glyphs[0].advance, 10.0, 1.0e-4, "explicit advance 0");
+            close(glyphs[1].advance, 10.0, 1.0e-4, "explicit advance 1");
+            assert_eq!(glyphs[0].font_asset_id, V2_ABI_FONT_ASSET_NONE);
+            assert_eq!(glyphs[0].face_slot, 0);
+
+            // Missing glyph under RUST_PIPELINE fails closed with code 25 (never emits MISSING flag).
+            let mut missing = pipeline_session_with_text(
+                "A中",
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS,
+                PIPELINE_FONT,
+            );
+            let error = missing
+                .relayout(&current_header(&missing), &[])
+                .expect_err("single face lacks U+4E2D");
+            assert_eq!(error.code(), V2_ABI_ERR_FONT_ADVANCE);
+            assert_eq!(missing.glyph_row_count(), 0);
+        }
+
+        #[test]
+        fn abi_v2_ellipsis_virtual_glyph_slot() {
+            use crate::layout::side_tables::{
+                SIDE_FIELD_TEXT_OVERFLOW, SIDE_TEXT_OVERFLOW_ELLIPSIS,
+            };
+            let mut root = auto_block();
+            set_width(&mut root, 32.0);
+            set_enum_word(
+                &mut root,
+                TYPED_STYLE_WORD_OVERFLOW,
+                &TYPED_STYLE_OVERFLOW_KEYWORDS,
+                "hidden",
+            );
+            let mut text_style = words();
+            set_display(&mut text_style, "inline-block");
+            set_enum_word(
+                &mut text_style,
+                TYPED_STYLE_WORD_WHITE_SPACE,
+                &TYPED_STYLE_WHITE_SPACE_KEYWORDS,
+                "nowrap",
+            );
+            let styles = vec![root, text_style];
+            let specs = [spec(-1, 0, 100), text_spec(0, 1, 101)];
+            let mut session = build_session_with(
+                styles,
+                &specs,
+                &[(0, run_advances("abcdef", &[10.0; 6]))],
+                1,
+                (300.0, 200.0),
+            );
+            session
+                .set_text_options(V2_TEXT_OPT_EMIT_GLYPHS)
+                .expect("options");
+            let stream = side_stream_abi(&[(
+                1,
+                vec![(
+                    SIDE_FIELD_TEXT_OVERFLOW,
+                    vec![SIDE_TEXT_OVERFLOW_ELLIPSIS, 10.0f32.to_bits()],
+                )],
+            )]);
+            session.set_side_tables_words(&stream).expect("side tables");
+            relayout_now(&mut session);
+            let lines = session.output_lines();
+            assert_eq!(lines.len(), 1);
+            let line = &lines[0];
+            assert_ne!(line.flags & V2_ABI_LINE_FLAG_ELLIPSIS, 0);
+            assert_eq!(line.start_char, 0);
+            assert_eq!(line.end_char, 3, "2 kept chars + ellipsis slot");
+            let glyphs = session.glyph_rows();
+            assert_eq!(glyphs.len(), 3);
+            for (index, glyph) in glyphs.iter().enumerate() {
+                assert_eq!(glyph.cluster_index, index as u32);
+                assert_eq!(glyph.code_point, if index < 2 { 0x61 + index as u32 } else { 0x2026 });
+                assert_eq!(glyph.flags & V2_ABI_GLYPH_FLAG_ELLIPSIS != 0, index == 2);
+            }
+            let ellipsis = &glyphs[2];
+            assert_eq!(ellipsis.char_start, 2);
+            assert_eq!(ellipsis.char_end, 3);
+            close(ellipsis.advance, 10.0, 1.0e-4, "ellipsis advance");
+            close(ellipsis.x - glyphs[0].x, 20.0, 1.0e-4, "ellipsis pen x");
+            assert_eq!(ellipsis.text_byte_start, ellipsis.text_byte_end);
+            assert_eq!(ellipsis.text_byte_start, 2, "empty byte range at kept prefix end");
+            assert_eq!(std::str::from_utf8(session.text_out()).unwrap(), "abcdef");
+            assert_eq!(session.text_out().len(), 6);
+
+            // Option off: no glyph rows / text_out while line contract stays the same.
+            session.set_text_options(0).expect("off");
+            relayout_now(&mut session);
+            assert_eq!(session.glyph_row_count(), 0);
+            assert!(session.text_out().is_empty());
+            assert_eq!(session.output_lines()[0].end_char, 3);
+            assert_ne!(
+                session.output_lines()[0].flags & V2_ABI_LINE_FLAG_ELLIPSIS,
+                0
+            );
+        }
+
+        #[test]
+        fn abi_v2_empty_text_and_delta_text_update_glyphs() {
+            let mut empty = pipeline_session_with_text(
+                "",
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS,
+                PIPELINE_FONT,
+            );
+            relayout_now(&mut empty);
+            assert_eq!(empty.glyph_row_count(), 0);
+            assert!(empty.text_out().is_empty());
+
+            let mut session = pipeline_session_with_text(
+                "a b",
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS,
+                PIPELINE_FONT,
+            );
+            relayout_now(&mut session);
+            assert_eq!(session.glyph_row_count(), 3);
+            assert_eq!(std::str::from_utf8(session.text_out()).unwrap(), "a b");
+            let mut delta = V2AbiDelta::default();
+            delta
+                .text_run_updates
+                .push((0, V2AbiTextRunInput::utf8("xyz")));
+            session.apply_delta(delta).expect("delta");
+            relayout_now(&mut session);
+            assert_eq!(session.glyph_row_count(), 3);
+            assert_eq!(std::str::from_utf8(session.text_out()).unwrap(), "xyz");
+            let glyphs = session.glyph_rows();
+            assert_eq!(glyphs[0].code_point, 0x78);
+            assert_eq!(glyphs[2].code_point, 0x7a);
+            assert_eq!(glyphs[2].text_byte_end, 3);
+        }
+
+        #[test]
+        fn abi_v2_side_table_word_spacing_and_tabular_validation() {
+            let mut session = V2AbiSession::new();
+            let bad_word_spacing = side_stream_abi(&[(
+                1,
+                vec![(SIDE_FIELD_WORD_SPACING, vec![f32::NAN.to_bits()])],
+            )]);
+            assert_eq!(
+                session.set_side_tables_words(&bad_word_spacing).unwrap_err().code(),
+                V2_ABI_ERR_INVALID_RECORD
+            );
+            for mask in [0x200u32, 0x1 | FONT_VARIANT_NUMERIC_TABULAR, (1 << 3) | FONT_VARIANT_NUMERIC_TABULAR, (1 << 5) | (1 << 6)] {
+                let bad = side_stream_abi(&[(
+                    1,
+                    vec![(SIDE_FIELD_FONT_VARIANT_NUMERIC, vec![mask])],
+                )]);
+                assert_eq!(
+                    session.set_side_tables_words(&bad).unwrap_err().code(),
+                    V2_ABI_ERR_INVALID_RECORD,
+                    "mask {mask:#x} must be rejected"
+                );
+            }
+            // Valid fields parse.
+            let good = side_stream_abi(&[(
+                1,
+                vec![
+                    (SIDE_FIELD_WORD_SPACING, vec![(-1.5f32).to_bits()]),
+                    (SIDE_FIELD_FONT_VARIANT_NUMERIC, vec![FONT_VARIANT_NUMERIC_TABULAR]),
+                ],
+            )]);
+            session.set_side_tables_words(&good).expect("valid side table fields");
+        }
+
+        #[test]
+        fn abi_v2_output_digest_tracks_glyphs_and_atomic_failure() {
+            let mut session = pipeline_session_with_text(
+                "ab",
+                V2_TEXT_OPT_RUST_PIPELINE | V2_TEXT_OPT_EMIT_GLYPHS,
+                PIPELINE_FONT,
+            );
+            relayout_now(&mut session);
+            let digest_with_glyphs = session.output_digest();
+            let state_with_options = session.state_hash();
+
+            // Failed relayout keeps state + output digest unchanged (glyphs included).
+            let bad_header = V2AbiHeader {
+                node_count: 3,
+                ..current_header(&session)
+            };
+            assert!(session.relayout(&bad_header, &[]).is_err());
+            assert_eq!(session.output_digest(), digest_with_glyphs);
+            assert_eq!(session.state_hash(), state_with_options);
+            assert_eq!(session.glyph_row_count(), 2);
+
+            // Turning EMIT_GLYPHS off changes the digest (glyph buffer differs).
+            session.set_text_options(V2_TEXT_OPT_RUST_PIPELINE).expect("pipeline only");
+            relayout_now(&mut session);
+            assert_eq!(session.glyph_row_count(), 0);
+            assert_ne!(session.output_digest(), digest_with_glyphs);
+        }
     }
 }
