@@ -107,7 +107,7 @@
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import {
   createCompositePrograms,
-  buildSeparableKernel,
+  buildSeparableKernelUpload,
   buildDualKawasePasses,
   normalizeRadii,
   normalizeTintColor,
@@ -1867,6 +1867,11 @@ export function computeElementFilterRegion(item, options = {}) {
   };
 }
 
+// M87 r3: shared read-only zero uniforms for the no-group-filter upload
+// (WebGL uploads never mutate the source; the mock records a copy).
+const EMPTY_GROUP_FILTER_MATRICES = new Float32Array(FILTER_MAX_OPS * 9);
+const EMPTY_GROUP_FILTER_OFFSETS = new Float32Array(FILTER_MAX_OPS * 3);
+
 function makeUniformSetter(gl) {
   const cache = new WeakMap();
   const loc = (program, name) => {
@@ -2188,8 +2193,8 @@ function runBlurChain(a) {
   if (algorithm === 'gaussian') {
     const sigma = blurPx / 2;
     const radiusCap = Math.min(64, Math.ceil(sigma * 3));
-    const kernel = buildSeparableKernel(sigma, radiusCap);
-    const kernelRadius = Math.min(64, Math.max(1, (kernel.length - 1) >> 1));
+    const weightsUpload = buildSeparableKernelUpload(sigma, radiusCap);
+    const kernelRadius = Math.min(64, Math.max(1, (weightsUpload.length - 1) >> 1));
     for (const key of ['gaussianH', 'gaussianV']) {
       const dstW = working.logicalW;
       const dstH = working.logicalH;
@@ -2197,7 +2202,7 @@ function runBlurChain(a) {
         uvRect: working.uvRect.slice(),
         uvClamp: windowUvClamp,
         texelSize: [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)],
-        weights: new Float32Array(kernel),
+        weights: weightsUpload,
         radius: kernelRadius,
         step: key === 'gaussianH' ? [1, 0] : [0, 1],
       });
@@ -3156,8 +3161,8 @@ export function createElementFilterPass(options = {}) {
           const gf = geo.groupFilter;
           setU.i1(groupProgram, 'u_filterStepCount', gf ? gf.stepCount : 0);
           setU.f1(groupProgram, 'u_filterAlpha', gf ? gf.alpha : geo.filterAlpha);
-          setU.fv1(groupProgram, 'u_filterMatrixData', gf ? gf.matrices : new Float32Array(FILTER_MAX_OPS * 9));
-          setU.fv1(groupProgram, 'u_filterOffsetData', gf ? gf.offsets : new Float32Array(FILTER_MAX_OPS * 3));
+          setU.fv1(groupProgram, 'u_filterMatrixData', gf ? gf.matrices : EMPTY_GROUP_FILTER_MATRICES);
+          setU.fv1(groupProgram, 'u_filterOffsetData', gf ? gf.offsets : EMPTY_GROUP_FILTER_OFFSETS);
 
           callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
           state.drawCalls += 1;

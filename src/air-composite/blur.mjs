@@ -119,6 +119,28 @@ export function buildSeparableKernel(sigma, radius) {
   return weights.slice();
 }
 
+// M87 r3: internal upload view shared by the two gaussian chains below
+// (blur.mjs + filter-exec.mjs each draw the same H/V kernel twice per
+// frame). The cached Float32Array is shared read-only: WebGL uniform
+// uploads never mutate the source array, and the mock records a copy.
+// Public buildSeparableKernel keeps its copy-per-call contract above.
+const SEPARABLE_KERNEL_UPLOAD_CACHE = new Map();
+
+export function buildSeparableKernelUpload(sigma, radius) {
+  const cacheable = (typeof sigma === 'number' || sigma === undefined || sigma === null)
+    && (typeof radius === 'number' || radius === undefined);
+  if (!cacheable) return new Float32Array(buildSeparableKernel(sigma, radius));
+  const cacheKey = `${sigma}|${radius}`;
+  const cached = SEPARABLE_KERNEL_UPLOAD_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const uploaded = new Float32Array(buildSeparableKernel(sigma, radius));
+  if (SEPARABLE_KERNEL_UPLOAD_CACHE.size >= SEPARABLE_KERNEL_CACHE_MAX) {
+    SEPARABLE_KERNEL_UPLOAD_CACHE.clear();
+  }
+  SEPARABLE_KERNEL_UPLOAD_CACHE.set(cacheKey, uploaded);
+  return uploaded;
+}
+
 function computeSeparableKernel(sigma, radius) {
   const s = strictFiniteNumber(sigma);
   if (sigma === undefined || sigma === null || (Number.isFinite(s) && s <= 0)) {
@@ -2123,10 +2145,10 @@ function setUniform1iRequired(gl, programs, key, name, v) {
     return;
   }
   const program = programs[key];
-  const fresh = typeof gl.getUniformLocation === 'function' ? gl.getUniformLocation(program, name) : null;
-  if (fresh === null || fresh === undefined) {
-    throw new Error(`blur: uniform ${name} upload failed (expected ${v}, read back undefined)`);
-  }
+  // M87 r3: reuse the cached location (identity already proven above) instead
+  // of a fresh getUniformLocation round-trip per required upload. The fresh
+  // null check is preserved: a cached null already threw at the loc guard.
+  const fresh = loc;
   const fromMap = (owner) => (owner && owner.uniformValues instanceof Map && owner.uniformValues.has(name)
     ? owner.uniformValues.get(name)
     : undefined);
@@ -2588,12 +2610,12 @@ export function runBackdropPass(options = {}) {
       } else if (step.kind === 'gaussianH' || step.kind === 'gaussianV') {
         const sigma = plan.blurPx / 2;
         const radiusCap = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.ceil(sigma * 3));
-        const kernel = buildSeparableKernel(sigma, radiusCap);
-        const kernelRadius = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.max(1, (kernel.length - 1) >> 1));
+        const weightsUpload = buildSeparableKernelUpload(sigma, radiusCap);
+        const kernelRadius = Math.min(MAX_GAUSSIAN_KERNEL_RADIUS, Math.max(1, (weightsUpload.length - 1) >> 1));
         programKey = step.kind;
         uniforms.uvClamp = plan.windowUvClamp;
         uniforms.texelSize = [1 / Math.max(1, working.logicalW), 1 / Math.max(1, working.logicalH)];
-        uniforms.weights = new Float32Array(kernel);
+        uniforms.weights = weightsUpload;
         uniforms.radius = kernelRadius;
         uniforms.step = step.kind === 'gaussianH' ? [1, 0] : [0, 1];
       } else {
