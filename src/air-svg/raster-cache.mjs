@@ -317,33 +317,35 @@ export function createSvgRasterCache(options = {}) {
     if (set.size === 0) byNode.delete(node);
   }
 
+  // M54 round-2: one oldest-settled eviction step shared by evictToFit
+  // (pre-insert) and trimSettledEntries (post-settle); the loops differed
+  // only in their size predicates (`>=` before insert, `>` after a burst
+  // of concurrent settles exceeded the bound). Eviction order (oldest
+  // inserted settled entry first) and the never-evict-in-flight rule are
+  // unchanged.
+  function evictOldestSettled() {
+    for (const [oldKey, oldEntry] of entries) {
+      if (oldEntry.settled) {
+        dropEntry(oldKey, oldEntry);
+        return true;
+      }
+    }
+    return false;
+  }
+  // (The trim-after-settle loop below and the pre-insert loop above share
+  // this step; only their size predicates differ.)
+
   function evictToFit() {
     if (!bounded) return;
     while (entries.size >= maxEntries) {
-      let evicted = false;
-      for (const [oldKey, oldEntry] of entries) {
-        if (oldEntry.settled) {
-          dropEntry(oldKey, oldEntry);
-          evicted = true;
-          break;
-        }
-      }
-      if (!evicted) break;
+      if (!evictOldestSettled()) break;
     }
   }
 
   function trimSettledEntries() {
     if (!bounded) return;
     while (entries.size > maxEntries) {
-      let evicted = false;
-      for (const [oldKey, oldEntry] of entries) {
-        if (oldEntry.settled) {
-          dropEntry(oldKey, oldEntry);
-          evicted = true;
-          break;
-        }
-      }
-      if (!evicted) break;
+      if (!evictOldestSettled()) break;
     }
   }
 

@@ -175,6 +175,22 @@ const VAR_TOKEN_RE = /var\(/i;
 const UNSAFE_ATTR_TOKEN_RE = /(?:javascript|vbscript|livescript)\s*:|@import|expression\s*\(|(?:url|image(?:-set)?|src)\s*\(/i;
 const TEXT_ESCAPE_MAP = Object.freeze({ '&': '&amp;', '<': '&lt;', '>': '&gt;' });
 const ATTR_ESCAPE_MAP = Object.freeze({ '&': '&amp;', '"': '&quot;', '<': '&lt;' });
+// M54 round-2: reject fast paths for sanitizeCssPaintValue /
+// sanitizeCssDeclarationValue. Neither shortcut may skip a check that
+// `analyzeCssTokens` or the declaration scan performs for the same input:
+//  - typeof number (finite) -> String(n) has no quotes/backslash/semicolon/
+//    braces/equals/angle brackets or `/*` anywhere and passes every
+//    control-char regex, so the full scan is a no-op for paint values.
+//  - A string with no `/ \ ; { } = < > " '` and no control chars is
+//    url-free (a url( token needs `(`; a `\`-escaped `url(`, a `/*` comment,
+//    or a quote all carry one of those chars), so every token scan below is
+//    a no-op too — except the `expression(`/script-scheme word scans and
+//    the `@import` boundary scan, which UNSAFE_ATTR_TOKEN_RE (defined
+//    above) covers verbatim. Both classes also exclude `"`/`'` so an
+//    unterminated string can never take the shortcut (decl path).
+// All inputs outside these shapes run the unchanged full scans.
+const CSS_PAINT_SAFE_NOSCAN_RE = /^[^/\\;{}="\r\n<>\u0000-\b\u000b\f\u000e-\u001f\u007f']+$/;
+const CSS_DECL_SAFE_NOSCAN_RE = /^[^/\\;{}"'\u0000-\b\u000b\f\u000e-\u001f\u007f]+$/;
 
 const URL_ATTRS = new Set([
   'href', 'xlink:href', 'src', 'action', 'formaction', 'poster',
@@ -337,6 +353,26 @@ const CSS_PRESENTATION_ATTRS = new Set([
 
 const BAKE_PROPS = new Set([
   'fill', 'stroke', 'color', 'stop-color', 'flood-color', 'lighting-color',
+]);
+
+// M54 round-2: precomputed prop lists/camel names. The per-element loops
+// over PRESENTATION_PROPS + RESOLVED_EXTRA_PROPS (normalizeResolved,
+// readResolverCascaded, resolvedStyleSignature, the serializeElement bake)
+// previously allocated a fresh spread array and re-derived kebabToCamel
+// spellings on every element.
+const PRESENTATION_PLUS_EXTRA_PROPS = Object.freeze([
+  ...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS,
+]);
+const PRESENTATION_CAMEL_NAMES = Object.freeze(
+  PRESENTATION_PLUS_EXTRA_PROPS.map((prop) => kebabToCamel(prop)),
+);
+const BAKE_PROPS_LIST = Object.freeze([...BAKE_PROPS]);
+// M54 round-2: the inline->attribute fold prop set was rebuilt (spread of
+// CSS_PRESENTATION_ATTRS plus three literals) on every serializeElement
+// call; hoisted to module scope with identical membership/iteration order.
+const INLINE_ATTR_FOLD_PROPS = Object.freeze([
+  ...CSS_PRESENTATION_ATTRS,
+  'vector-effect', 'paint-order', 'visibility',
 ]);
 
 const RECORD_NORMALIZED = Symbol('airSvgRecordNormalized');
@@ -642,6 +678,12 @@ const PAINT_ALPHA_PROPS = Object.freeze({
   'stop-color': 'stop-opacity',
   'flood-color': 'flood-opacity',
 });
+
+// M54 round-2: the four (paint, opacity) pairs in declaration order —
+// serializeElement iterated Object.keys(PAINT_ALPHA_PROPS) per element.
+const PAINT_ALPHA_PAIRS = Object.freeze([
+  'fill', 'stroke', 'stop-color', 'flood-color',
+]);
 
 function splitTopLevelSlash(text) {
   let depth = 0;
@@ -1482,7 +1524,11 @@ function sanitizeCssPaintValue(raw) {
   let s;
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw)) return null;
-    s = String(raw);
+    // M54 round-2 fast path: a finite number's spelling carries none of
+    // the token classes the scan below rejects (see the
+    // CSS_PAINT_SAFE_NOSCAN_RE note) and passes analyzeCssTokens trivially,
+    // so the full scan is a no-op for numeric paint values.
+    return String(raw);
   } else if (typeof raw === 'string') {
     if (hasXmlInvalidChar(raw)) return null;
     s = raw.trim();
@@ -1490,6 +1536,13 @@ function sanitizeCssPaintValue(raw) {
     return null;
   }
   if (!s) return null;
+  // M54 round-2 fast path (same equivalence classes as the M22
+  // isSafeAttrValue shortcut): a token-free value runs no scan at all.
+  // The `;{}=` check inside analyzeCssTokens is covered by the class,
+  // which excludes `;` `{` `}` `=` as well as `/`, `\`, quotes, `<>` and
+  // control chars; the remaining checks are the word scans mirrored in
+  // UNSAFE_ATTR_TOKEN_RE.
+  if (CSS_PAINT_SAFE_NOSCAN_RE.test(s) && !UNSAFE_ATTR_TOKEN_RE.test(s)) return s;
   const masked = maskCssUrlTokens(s, scanCssUrls(s).urls);
   if (/[;{}\\\r\n<>]/.test(masked)) return null;
   if (masked.includes('/*') || masked.includes('*/')) return null;
@@ -1501,6 +1554,16 @@ function sanitizeCssPaintValue(raw) {
 function sanitizeCssDeclarationValue(raw) {
   const s = xmlSafeText(raw).trim();
   if (!s) return null;
+  // M54 round-2 fast path: with no `/`, `\`, `;`, braces, quotes or
+  // control chars the value cannot carry a url(...) (comment-stripped or
+  // decoded), a resource function (`(` after url/image-set/image/src
+  // needs the token chars above to hide; UNSAFE_ATTR_TOKEN_RE covers the
+  // plain spelling), comments, escapes or an unterminated string — every
+  // scan below is a no-op except the word scans mirrored in
+  // UNSAFE_ATTR_TOKEN_RE. The `expression(`/script-scheme checks run on
+  // the comment-stripped and decoded forms below, which equal `s` here
+  // (no comments, no escapes).
+  if (CSS_DECL_SAFE_NOSCAN_RE.test(s) && !UNSAFE_ATTR_TOKEN_RE.test(s)) return s;
   // A CSS comment is legal between a function name and its `(` (comments
   // are stripped before tokenization), so comment text must never hide a
   // following url(...) that carries an unsafe target. Strip comments for
@@ -2185,19 +2248,12 @@ function formatDecls(decls) {
     .join('; ');
 }
 
-function declValue(decls, propLower) {
-  for (let i = decls.length - 1; i >= 0; i -= 1) {
-    if (decls[i].prop.toLowerCase() === propLower) return decls[i].value;
-  }
-  return null;
-}
-
 // M22 hot-path: index the sanitized inline declarations once per element.
-// serializeElement probes winningInlineDecl/declValue for the same props up
-// to a dozen times (opacity, display, fold set, paint/alpha state), and each
-// probe rescanned the array with a fresh toLowerCase per entry. The index
-// keeps the exact winners (last wins at equal importance, !important wins
-// overall) and the last value per prop, keyed by already-lowercased prop.
+// serializeElement probes the same props (opacity, display, fold set,
+// paint/alpha state) up to a dozen times, and each probe used to rescan the
+// array with a fresh toLowerCase per entry. The index keeps the exact
+// winners (last wins at equal importance, !important wins overall) and the
+// last value per prop, keyed by already-lowercased prop.
 function buildDeclIndex(decls) {
   const winners = new Map();
   const lastValue = new Map();
@@ -2443,9 +2499,10 @@ function normalizeResolved(raw) {
   const source = raw instanceof Map ? Object.fromEntries(raw) : raw;
   if (!source || typeof source !== 'object') return null;
   const out = {};
-  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
+  for (let pi = 0; pi < PRESENTATION_PLUS_EXTRA_PROPS.length; pi += 1) {
+    const prop = PRESENTATION_PLUS_EXTRA_PROPS[pi];
     let v = source[prop];
-    if (v === null || v === undefined) v = source[kebabToCamel(prop)];
+    if (v === null || v === undefined) v = source[PRESENTATION_CAMEL_NAMES[pi]];
     if (v === null || v === undefined) continue;
     if (typeof v === 'number') {
       if (Number.isFinite(v)) out[prop] = String(v);
@@ -2500,7 +2557,7 @@ function compareCascadeDecl(a, b) {
   return a.index - b.index;
 }
 
-function collectResolverCandidates(resolver, node) {
+function collectResolverCandidates(resolver, node, knownInlineDecls) {
   const candidates = [];
   let rules = null;
   try { rules = resolver._rules; } catch { rules = null; }
@@ -2532,7 +2589,10 @@ function collectResolverCandidates(resolver, node) {
       }
     }
   }
-  const inlineDecls = collectInlineDecls(node);
+  // M54 round-2: when the caller supplies the element's inline decls
+  // (serializeElement does — it already collected them for its index),
+  // reuse them instead of re-collecting/re-parsing the style here.
+  const inlineDecls = Array.isArray(knownInlineDecls) ? knownInlineDecls : collectInlineDecls(node);
   for (let i = 0; i < inlineDecls.length; i += 1) {
     const d = inlineDecls[i];
     if (!d || typeof d.prop !== 'string') continue;
@@ -2629,10 +2689,11 @@ function computeResolverResets(resolver, node, entry, candidates) {
 // when the walk cannot run; callers then keep the pre-M720 behavior.
 function computeResolverDirectCascades(entry, candidates) {
   if (!entry || !(entry.effective instanceof Map)) return null;
-  const wanted = new Set([...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]);
   const direct = new Set();
   for (const candidate of candidates || []) {
-    if (wanted.has(candidate.prop)) direct.add(candidate.prop);
+    // M54 round-2: PRESENTATION_PLUS_EXTRA_PROPS membership was previously
+    // a fresh `new Set([...])` per element; the frozen list is the set.
+    if (PRESENTATION_PLUS_EXTRA_PROPS.includes(candidate.prop)) direct.add(candidate.prop);
   }
   return direct;
 }
@@ -2640,7 +2701,7 @@ function computeResolverDirectCascades(entry, candidates) {
 function readResolverCascaded(entry) {
   if (!entry || !(entry.effective instanceof Map)) return null;
   const out = {};
-  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
+  for (const prop of PRESENTATION_PLUS_EXTRA_PROPS) {
     if (prop === 'color' || prop === 'opacity') continue;
     if (!entry.effective.has(prop)) continue;
     const v = entry.effective.get(prop);
@@ -2655,7 +2716,7 @@ function readResolverCascaded(entry) {
   return Object.keys(out).length > 0 ? out : null;
 }
 
-function resolveStyleFor(node, resolveStyle) {
+function resolveStyleFor(node, resolveStyle, knownInlineDecls) {
   if (resolveStyle === null || resolveStyle === undefined) return null;
   if (typeof resolveStyle === 'function') {
     // M910: a throwing resolver callback degrades to "no resolved
@@ -2690,7 +2751,7 @@ function resolveStyleFor(node, resolveStyle) {
       // effective map still carries direct declarations the bake must
       // honor over inherited values).
       try {
-        candidates = collectResolverCandidates(resolveStyle, node);
+        candidates = collectResolverCandidates(resolveStyle, node, knownInlineDecls);
       } catch {
         candidatesFailed = true;
       }
@@ -3459,7 +3520,7 @@ export function resolvedStyleSignature(node, resolveStyle) {
   }
   if (!resolved) return '';
   const parts = [];
-  for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
+  for (const prop of PRESENTATION_PLUS_EXTRA_PROPS) {
     const value = resolved[prop];
     if (value === null || value === undefined) continue;
     parts.push(`${prop}=${typeof value === 'string' ? value : String(value)}`);
@@ -3491,6 +3552,9 @@ function normalizeColorCandidate(v) {
 
 function serializeStyleElement(node, ctx, tag) {
   let rawText = '';
+  // M54 round-2: collect the inline declarations once (the scope copy
+  // and the emitted style attribute both read them).
+  const styleDecls = sanitizeStyleDecls(collectInlineDecls(node));
   for (const child of childrenOf(node)) {
     if (child && child.nodeType === 3) rawText += textDataOf(child);
   }
@@ -3502,7 +3566,7 @@ function serializeStyleElement(node, ctx, tag) {
   // first (a substituted paint value is then fallback-checked), and the
   // external-url fallback recovery still applies to anything left.
   const styleScope = new Map(ctx.varScope || undefined);
-  for (const d of sanitizeStyleDecls(collectInlineDecls(node))) {
+  for (const d of styleDecls) {
     if (d.prop.startsWith('--')) styleScope.set(d.prop, d.value);
   }
   const text = rewriteStylePaintFallbacks(rewriteStyleVarTokens(xmlSafeText(rawText), styleScope));
@@ -3520,7 +3584,7 @@ function serializeStyleElement(node, ctx, tag) {
   }
   if (!cssResourceFunctionsAreSafe(decoded)) return '';
   const attrs = buildAttrMap(node, ctx);
-  const decls = sanitizeStyleDecls(collectInlineDecls(node));
+  const decls = styleDecls;
   let attrStr = '';
   for (const entry of attrs.values()) {
     attrStr += ` ${entry.name}="${escapeAttr(entry.value)}"`;
@@ -3609,8 +3673,13 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   if (!tagInfo) return '';
   if (lower === 'style') return serializeStyleElement(node, ctx, tagInfo.tag);
 
-  const resolved = resolveStyleFor(node, ctx.resolveStyle);
-  const inlineDecls = sanitizeStyleDecls(collectInlineDecls(node));
+  // M54 round-2: collect the inline declarations once and hand them to
+  // resolveStyleFor's candidate walk (it re-collected the same style
+  // before); sanitizeStyleDecls copies, so the raw list stays intact for
+  // the cascade comparison exactly as collectInlineDecls returned it.
+  const rawInlineDecls = collectInlineDecls(node);
+  const resolved = resolveStyleFor(node, ctx.resolveStyle, rawInlineDecls);
+  const inlineDecls = sanitizeStyleDecls(rawInlineDecls);
   const declIndex = buildDeclIndex(inlineDecls);
   const attrs = buildAttrMap(node, ctx);
 
@@ -3753,7 +3822,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   const resets = resolved && resolved[RESOLVED_RESETS] ? resolved[RESOLVED_RESETS] : null;
   const overrides = new Map();
   if (resolved) {
-    for (const prop of [...PRESENTATION_PROPS, ...RESOLVED_EXTRA_PROPS]) {
+    for (const prop of PRESENTATION_PLUS_EXTRA_PROPS) {
       let v = resolved[prop];
       if (resets
         && Object.prototype.hasOwnProperty.call(resets, prop)
@@ -3835,10 +3904,7 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   // understands (CSS_PRESENTATION_ATTRS plus the M720 keyword set);
   // `color`/`opacity` keep the resolver/override paths above, and a
   // resolver reset/override for the prop already handled it.
-  const INLINE_ATTR_FOLD_PROPS = new Set([
-    ...CSS_PRESENTATION_ATTRS,
-    'vector-effect', 'paint-order', 'visibility',
-  ]);
+  // M54 round-2: INLINE_ATTR_FOLD_PROPS is the module-level list.
   for (const prop of INLINE_ATTR_FOLD_PROPS) {
     if (prop === 'color' || prop === 'opacity') continue;
     if (overrides.has(prop)) continue;
@@ -3949,42 +4015,6 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   // winning inline declaration is next (it outranks the presentation
   // attribute, author-origin specificity 0); the attribute is last. Wide
   // keywords and unresolvable var() tokens never decide visibility here.
-  const computedKeyword = (prop) => {
-    if (overrides.has(prop)) return overrides.get(prop);
-    const winner = winnerOf(declIndex, prop);
-    if (winner) {
-      const raw = String(winner.value ?? '').trim();
-      if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
-        const substituted = resolveVarsIn(raw).trim();
-        if (!/var\(/.test(substituted)
-          && !PAINT_FALLBACK_WIDE_KEYWORDS.has(substituted.toLowerCase())) {
-          return substituted;
-        }
-      }
-    }
-    const attrEntry = attrs.get(prop);
-    return attrEntry ? attrEntry.value : null;
-  };
-  const computedOpacity = () => {
-    if (overrides.has('opacity')) {
-      const parsed = parseOpacityValue(overrides.get('opacity'));
-      if (parsed !== null) return parsed;
-    }
-    const winner = winnerOf(declIndex, 'opacity');
-    if (winner) {
-      const raw = String(winner.value ?? '').trim();
-      if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
-        const parsed = parseOpacityValue(resolveOpacityVarsIn(raw));
-        if (parsed !== null) return parsed;
-      }
-    }
-    const attrEntry = attrs.get('opacity');
-    if (attrEntry) {
-      const parsed = parseOpacityValue(resolveOpacityVarsIn(attrEntry.value));
-      if (parsed !== null) return parsed;
-    }
-    return 1;
-  };
   if (!isRoot) {
     // `display` is carried as a presentation attribute by the M720 bake,
     // and that pin (a Map/plain-object `display: 'none'` value baked onto
@@ -4008,16 +4038,57 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
           && typeof ctx.resolveStyle.resolveNode === 'function');
       if (isResolverObject) omitForDisplay = true;
     }
-    if (!omitForDisplay) {
-      const inlineDisplay = computedKeyword('display');
-      if (typeof inlineDisplay === 'string' && inlineDisplay.toLowerCase() === 'none'
-        && winnerOf(declIndex, 'display') !== null
-        && !overrides.has('display')) {
-        omitForDisplay = true;
+    if (!omitForDisplay && !overrides.has('display')) {
+      // M54 round-2: the former computedKeyword('display') evaluated
+      // overrides first, then the inline winner (var-substituted, wide
+      // keywords rejected), then the authored attribute — but the
+      // `winnerOf(...'display') !== null` conjunct below restricts the
+      // omit to the inline channel anyway, so the attribute-only read
+      // was unreachable (no winner implies no omit). Evaluate only the
+      // inline winner's substituted value; identical verdicts.
+      const displayWinner = winnerOf(declIndex, 'display');
+      if (displayWinner !== null) {
+        const raw = String(displayWinner.value ?? '').trim();
+        if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
+          const substituted = resolveVarsIn(raw).trim();
+          if (!/var\(/.test(substituted)
+            && !PAINT_FALLBACK_WIDE_KEYWORDS.has(substituted.toLowerCase())
+            && substituted.toLowerCase() === 'none') {
+            omitForDisplay = true;
+          }
+        }
       }
     }
     if (omitForDisplay) return '';
-    if (computedOpacity() === 0) return '';
+    // M54 round-2: the former computedOpacity() with identical channel
+    // order (resolver override, inline winner, authored attribute)
+    // inlined — it was called exactly once here, returning the first
+    // parsed value (an explicit 1 included); a null sentinel mirrors
+    // that early-return exactly.
+    let computedOpacityValue = null;
+    if (overrides.has('opacity')) {
+      const parsed = parseOpacityValue(overrides.get('opacity'));
+      if (parsed !== null) computedOpacityValue = parsed;
+    }
+    if (computedOpacityValue === null) {
+      const opacityWinner = winnerOf(declIndex, 'opacity');
+      let viaInline = null;
+      if (opacityWinner) {
+        const raw = String(opacityWinner.value ?? '').trim();
+        if (!PAINT_FALLBACK_WIDE_KEYWORDS.has(raw.toLowerCase())) {
+          viaInline = parseOpacityValue(resolveOpacityVarsIn(raw));
+        }
+      }
+      if (viaInline !== null) computedOpacityValue = viaInline;
+      else {
+        const attrEntry = attrs.get('opacity');
+        if (attrEntry) {
+          const parsedAttr = parseOpacityValue(resolveOpacityVarsIn(attrEntry.value));
+          if (parsedAttr !== null) computedOpacityValue = parsedAttr;
+        }
+      }
+    }
+    if (computedOpacityValue === 0) return '';
   }
   let finalInlineDecls = inlineDecls;
   if (overrides.size > 0) {
@@ -4029,7 +4100,6 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   // Subsequent .map builds new decl objects, so the index stays valid as
   // a winner *lookup* (the fold mutates value on the final objects and
   // re-resolves by prop name, never by object identity).
-  let finalDeclIndex = declIndex;
   finalInlineDecls = finalInlineDecls.map((d) => {
     const propLower = d.prop.toLowerCase();
     // M742: resolve var() in inline paint/color declarations before the
@@ -4076,9 +4146,9 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
     }
     return d;
   }).filter((d) => d !== null);
-  finalDeclIndex = buildDeclIndex(finalInlineDecls);
+  const finalDeclIndex = buildDeclIndex(finalInlineDecls);
 
-  for (const propName of BAKE_PROPS) {
+  for (const propName of BAKE_PROPS_LIST) {
     const entry = attrs.get(propName);
     if (entry && !overrides.has(propName)) {
       const safeAttr = sanitizeResolvedPresentationValue(propName, resolveVarsIn(entry.value));
@@ -4134,7 +4204,9 @@ function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
   // track the paint alpha and CSS *-opacity in effect for children.
   const prevPaintState = ctx.paintState || null;
   const nextPaintState = {};
-  for (const paintProp of Object.keys(PAINT_ALPHA_PROPS)) {
+  // M54 round-2: Object.keys(PAINT_ALPHA_PROPS) ran per element; the
+  // frozen Object.entries-derived list is identical (same key order).
+  for (const paintProp of PAINT_ALPHA_PAIRS) {
     const opacityProp = PAINT_ALPHA_PROPS[paintProp];
     const prevEntry = prevPaintState && prevPaintState[paintProp]
       ? prevPaintState[paintProp]

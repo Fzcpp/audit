@@ -221,21 +221,60 @@ function attrEntriesOf(node) {
 }
 
 function mapAttrValue(node, lowerName) {
-  for (const [k, v] of attrEntriesOf(node)) {
-    if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
-  }
+  // M54 round-2: direct Map probe (exact key first, then the
+  // case-insensitive walk) instead of materializing attrEntriesOf's pair
+  // array for a single lookup. Channel precedence mirrors
+  // attrEntriesOf exactly: `_attrs` wins outright (any hit returns);
+  // on a miss the walk continues through `attributes`, then the
+  // getAttributeNames channel, then the plain-object channel — the
+  // first channel that carries the name decides, as before.
+  const fromMap = (map) => {
+    let hit = map.has(lowerName);
+    if (hit) {
+      const v = map.get(lowerName);
+      return { found: true, value: v == null ? '' : String(v) };
+    }
+    for (const [k, v] of map) {
+      if (String(k).toLowerCase() === lowerName) {
+        return { found: true, value: v == null ? '' : String(v) };
+      }
+    }
+    return { found: false, value: null };
+  };
+  try {
+    if (node && node._attrs instanceof Map) {
+      const hit = fromMap(node._attrs);
+      if (hit.found) return hit.value;
+    }
+  } catch { /* fall through */ }
+  try {
+    if (node && node.attributes instanceof Map) {
+      const hit = fromMap(node.attributes);
+      if (hit.found) return hit.value;
+    }
+  } catch { /* fall through */ }
+  try {
+    if (typeof node.getAttributeNames === 'function') {
+      let getAttr = null;
+      try { getAttr = typeof node.getAttribute === 'function' ? node.getAttribute : null; }
+      catch { getAttr = null; }
+      for (const name of node.getAttributeNames()) {
+        if (String(name).toLowerCase() !== lowerName) continue;
+        let v = '';
+        try { v = getAttr ? getAttr.call(node, name) : ''; } catch { v = ''; }
+        return v == null ? '' : String(v);
+      }
+      return null;
+    }
+  } catch { /* fall through */ }
+  try {
+    if (node && node.attributes && typeof node.attributes === 'object') {
+      for (const [k, v] of Object.entries(node.attributes)) {
+        if (String(k).toLowerCase() === lowerName) return v == null ? '' : String(v);
+      }
+    }
+  } catch { /* fall through */ }
   return null;
-}
-
-function attrValue(node, lowerName) {
-  if (node && typeof node.getAttribute === 'function') {
-    try {
-      const v = node.getAttribute(lowerName);
-      if (typeof v === 'string') return v;
-      if (v !== null && v !== undefined) return String(v);
-    } catch { /* fall through to attribute maps */ }
-  }
-  return mapAttrValue(node, lowerName);
 }
 
 function deriveSize(node) {
