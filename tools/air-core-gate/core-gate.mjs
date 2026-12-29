@@ -10,8 +10,10 @@
 //      plus the host exports memory / __data_end / __heap_base), compared
 //      by name AND kind; missing / extra / kind-mismatch / duplicates all fail
 //   5. canonical section order (custom sections anywhere; datacount in
-//      its spec slot between element and code) and every export index
-//      inside its index space (imported + defined counts per kind), so
+//      its spec slot between element and code), every export index inside
+//      its index space (imported + defined counts per kind; on a clean
+//      parse an absent defining section means defined = 0), and every
+//      function/import type index inside the type index space, so
 //      binaries no engine can instantiate never pass the static gate
 //   6. optional brotli twin (.wasm.br): existence (mode-dependent), brotli
 //      round-trip byte identity (length + sha256) and size summary
@@ -396,6 +398,14 @@ class Reader {
     }
     throw new ParseFailure('leb-overflow', `${what}: signed LEB128 超过 10 字节`);
   }
+
+  // Walk one heap-type operand for ref.null (0xd0): a single negative
+  // s33 encodes abstract heap types (func/extern/any/...), while a
+  // non-negative value is a type index. Only the byte count matters for
+  // the count-only global-init scan, so reuse the sLEB walk.
+  heapTypeToEnd(what) {
+    this.slebToEnd(what);
+  }
 }
 
 function parseImportSection(r, out) {
@@ -438,14 +448,19 @@ function parseMemorySection(r, out) {
 // Count-only parses of the sections that define the remaining index
 // spaces (function/table/global). Bodies are deliberately NOT walked:
 // only the leading count vector matters for export-index validation, and
-// deep body validation stays with the platform loader.
+// deep body validation stays with the platform loader. Function type
+// indexes are additionally recorded so they can be range-checked against
+// the type-section count (a function declared with a type index outside
+// the type space is rejected by every engine at compile time).
 function parseFunctionSection(r, out) {
   const count = r.uleb('function count');
+  const typeIndexes = [];
   for (let i = 0; i < count; i += 1) {
-    r.uleb(`function[${i}] type index`);
+    typeIndexes.push(r.uleb(`function[${i}] type index`));
   }
   r.done('function section');
   out.counts.defined.function = count;
+  out.functionTypeIndexes = typeIndexes;
 }
 
 function parseTableSection(r, out) {
@@ -469,10 +484,17 @@ function parseGlobalSection(r, out) {
     if (mutability !== 0x00 && mutability !== 0x01) {
       throw new ParseFailure('invalid-global-mutability', `global[${i}]: mutability 字节必须是 0x00/0x01，收到 0x${mutability.toString(16)}`);
     }
-    // init expression: constant instructions terminated by `end` (0x0b),
-    // as in every const / global.get initializer the dist kernels emit.
-    // A nested block opcode cannot appear in a constant expression, so a
-    // flat scan to the terminator is a sound count-only walk.
+    // init expression: constant instructions terminated by `end` (0x0b).
+    // Covers the single-value const forms (*.const, global.get, ref.null,
+    // ref.func), the extended-const integer arithmetic the platform
+    // accepts in constant expressions (i32/i64 add/sub/mul only -- f32/f64
+    // arithmetic and all other operators are rejected by the platform in
+    // const context, verified against WebAssembly.Module), and v128.const
+    // (0xfd-prefixed: u32 lane-subopcode 12 + 16 payload bytes). A nested
+    // block opcode cannot appear in a constant expression, so a flat scan
+    // to the terminator is a sound count-only walk; any other opcode fails
+    // closed as unsupported-global-init rather than risking a long-skip
+    // desync past `end`.
     let terminated = false;
     while (r.remaining() > 0) {
       const op = r.byte(`global[${i}] init opcode`);
@@ -481,9 +503,17 @@ function parseGlobalSection(r, out) {
       else if (op === 0x43) r.skipBytes(4, `global[${i}] f32.const operand`);
       else if (op === 0x44) r.skipBytes(8, `global[${i}] f64.const operand`);
       else if (op === 0x23) r.uleb(`global[${i}] global.get index`);
-      else if (op === 0xd0) r.byte(`global[${i}] ref.null` + ' heap type');
+      else if (op === 0xd0) r.heapTypeToEnd(`global[${i}] ref.null heap type`);
       else if (op === 0xd2) r.uleb(`global[${i}] ref.func index`);
-      else {
+      else if (op === 0x6a || op === 0x6b || op === 0x6c || op === 0x7c || op === 0x7d || op === 0x7e) {
+        // extended-const: i32.add/sub/mul (0x6a/6b/6c), i64.add/sub/mul (0x7c/7d/7e)
+      } else if (op === 0xfd) {
+        const lane = r.uleb(`global[${i}] v128.const lane subopcode`);
+        if (lane !== 12) {
+          throw new ParseFailure('unsupported-global-init', `global[${i}]: init 表达式含未支持的 0xfd 子操作码 ${lane}（仅 v128.const=12 合法于常量表达式）`);
+        }
+        r.skipBytes(16, `global[${i}] v128.const payload`);
+      } else {
         throw new ParseFailure('unsupported-global-init', `global[${i}]: init 表达式含未支持的操作码 0x${op.toString(16)}`);
       }
     }
@@ -524,18 +554,33 @@ export function parseWasm(bytesInput) {
     errors: [],
     // Index-space totals actually measured by the parser:
     //   defined counts come from the count vectors of sections
-    //   3/4/5/6 (null when that section never parsed -- validation is
-    //   then skipped, and the `parse` check already fails closed);
+    //   3/4/5/6; null while a section never parsed. On a CLEAN parse an
+    //   absent section provably means defined = 0, so validation treats
+    //   null as 0 in that case (P1-A); on a failed parsevalidation is
+    //   skipped because counts are unknown (the `parse` check fails
+    //   closed meanwhile).
     //   imported counts come from the fully decoded import entries.
     counts: {
       imported: { function: 0, table: 0, memory: 0, global: 0 },
       defined: { function: null, table: null, memory: null, global: null },
     },
+    // Defined-function type indexes (section 3 entries, in order) and the
+    // type-section count, for the type-index range check. Both stay null
+    // until their section has been read; an absent type section on a clean
+    // parse means typeCount = 0.
+    functionTypeIndexes: null,
+    typeCount: null,
+    // Import entries whose type index falls outside the type space
+    // ({module, name, typeIndex, spaceSize}); only computed on clean parse.
+    importTypeIndexErrors: [],
     // Canonical section-order violations (empty on well-formed input).
     sectionOrderErrors: [],
     // Export entries whose index falls outside its index space
-    // ({name, kind, index, spaceSize}); only computed when the relevant
-    // index space is fully measured AND parsing otherwise succeeded.
+    // ({name, kind, index, spaceSize}); only computed on a clean parse,
+    // where an absent defining section counts as defined = 0.
+    // Defined functions whose type index falls outside the type space
+    // ({index, name, typeIndex, spaceSize, kind:'function'}); only
+    // computed on a clean parse.
     exportIndexErrors: [],
   };
   const fail = (code, message) => { out.errors.push({ code, message }); };
@@ -601,7 +646,15 @@ export function parseWasm(bytesInput) {
         seenSingleton.add(id);
       }
       const sr = new Reader(buf, r.pos, sectionEnd);
-      if (id === 2) parseImportSection(sr, out);
+      if (id === 1) {
+        // Count-only type-section read: only the entry count matters for
+        // the function/import type-index range check, so the functypes
+        // themselves are not walked (deep body validation stays with the
+        // platform loader). The section is not required to be consumed
+        // here; `done` is deliberately not enforced for this section.
+        out.typeCount = sr.uleb('type count');
+      }
+      else if (id === 2) parseImportSection(sr, out);
       else if (id === 3) parseFunctionSection(sr, out);
       else if (id === 4) parseTableSection(sr, out);
       else if (id === 5) parseMemorySection(sr, out);
@@ -620,9 +673,14 @@ export function parseWasm(bytesInput) {
   for (const imp of out.imports) out.counts.imported[imp.kind] += 1;
 
   // Export-index validation (the static gate must never bless a binary
-  // no engine can instantiate). Requires a clean parse and a measured
-  // defined count for the entry's kind; note datacount (12) is legal
-  // both before element (9) and after code (10), and its position
+  // no engine can instantiate). Only computed on a CLEAN parse: then an
+  // absent defining section provably means defined = 0, so validation
+  // runs against imported + 0 for that kind instead of being skipped
+  // (P1-A: a 112-export module with no function/global section at all is
+  // rejected by every engine and must fail closed here). On a failed
+  // parse the counts are unknown, so validation is skipped and the
+  // `parse` check already fails closed meanwhile. Note datacount (12) is
+  // legal both before element (9) and after code (10), and its position
   // relative to those does not affect any index space -- section-order
   // is intentionally not a hard parse error, it is a gate failure.
   if (out.errors.length === 0) {
@@ -632,17 +690,39 @@ export function parseWasm(bytesInput) {
       memory: out.counts.imported.memory + (out.counts.defined.memory ?? 0),
       global: out.counts.imported.global + (out.counts.defined.global ?? 0),
     };
-    const measured = {
-      function: out.counts.defined.function !== null,
-      table: out.counts.defined.table !== null,
-      memory: out.counts.defined.memory !== null,
-      global: out.counts.defined.global !== null,
-    };
     for (const e of out.exports) {
-      if (!measured[e.kind]) continue;
       const spaceSize = spaces[e.kind];
       if (!(e.index >= 0 && e.index < spaceSize)) {
         out.exportIndexErrors.push({ name: e.name, kind: e.kind, index: e.index, spaceSize });
+      }
+    }
+    // Function type-index validation: every defined (and imported)
+    // function's type index must fall inside the type space. An absent
+    // type section on a clean parse means typeCount = 0. Defined
+    // violations are appended to exportIndexErrors ({name: null,
+    // kind:'function', index: defined position, typeIndex, spaceSize})
+    // so the existing `export-index-out-of-range` failure/summary covers
+    // them deterministically; imported violations go to
+    // importTypeIndexErrors (the module already fails the zero-import
+    // check, this pins the divergence from the platform in both
+    // directions).
+    const typeSpaceSize = out.typeCount ?? 0;
+    if (out.functionTypeIndexes !== null) {
+      for (let i = 0; i < out.functionTypeIndexes.length; i += 1) {
+        const typeIndex = out.functionTypeIndexes[i];
+        if (!(typeIndex >= 0 && typeIndex < typeSpaceSize)) {
+          out.exportIndexErrors.push({
+            name: null, kind: 'function', index: i, typeIndex, spaceSize: typeSpaceSize,
+          });
+        }
+      }
+    }
+    for (const imp of out.imports) {
+      if (imp.kind !== 'function') continue;
+      if (!(imp.typeIndex >= 0 && imp.typeIndex < typeSpaceSize)) {
+        out.importTypeIndexErrors.push({
+          module: imp.module, name: imp.name, typeIndex: imp.typeIndex, spaceSize: typeSpaceSize,
+        });
       }
     }
   }
@@ -918,7 +998,9 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
     failures.push({
       code: 'export-index-out-of-range',
       message: parsed.exportIndexErrors
-        .map((e) => `${e.name}:${e.kind} index=${e.index} space=${e.spaceSize}`)
+        .map((e) => (e.name === null
+          ? `function[${e.index}] typeIndex=${e.typeIndex} space=${e.spaceSize}`
+          : `${e.name}:${e.kind} index=${e.index} space=${e.spaceSize}`))
         .join('; '),
     });
   }
@@ -976,8 +1058,15 @@ export async function evaluateCoreGate(bytesInput, options = {}) {
     exports: exportCompare,
     structure: {
       sectionOrderErrors: parsed.sectionOrderErrors.map((e) => ({ code: e.code, message: e.message })),
-      exportIndexErrors: parsed.exportIndexErrors.map((e) => ({
-        name: e.name, kind: e.kind, index: e.index, spaceSize: e.spaceSize,
+      exportIndexErrors: parsed.exportIndexErrors.map((e) => (e.name === null
+        ? {
+          name: null, kind: e.kind, index: e.index, typeIndex: e.typeIndex, spaceSize: e.spaceSize,
+        }
+        : {
+          name: e.name, kind: e.kind, index: e.index, spaceSize: e.spaceSize,
+        })),
+      importTypeIndexErrors: parsed.importTypeIndexErrors.map((e) => ({
+        module: e.module, name: e.name, typeIndex: e.typeIndex, spaceSize: e.spaceSize,
       })),
     },
     brTwin: twin,

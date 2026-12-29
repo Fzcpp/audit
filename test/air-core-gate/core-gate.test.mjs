@@ -127,7 +127,7 @@ test('M111 synthetic passing module: all checks pass, deterministic report shape
   assert.deepEqual(report.checks.map((c) => `${c.name}=${c.ok}`), [
     'header=true', 'parse=true', 'imports=true', 'memory=true', 'exports=true', 'structure=true', 'brTwin=true',
   ]);
-  assert.deepEqual(report.structure, { sectionOrderErrors: [], exportIndexErrors: [] });
+  assert.deepEqual(report.structure, { sectionOrderErrors: [], exportIndexErrors: [], importTypeIndexErrors: [] });
   assert.equal(report.header.magicOk, true);
   assert.equal(report.header.version, 1);
   assert.equal(report.imports.count, 0);
