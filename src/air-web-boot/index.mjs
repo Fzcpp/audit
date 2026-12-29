@@ -27,6 +27,14 @@ export {
 } from './images.mjs';
 export { GL_SOURCE_UPLOAD_METHODS, glSourceArgIndex, installGlSourceUnwrap, resolveGlUploadSource } from './gl-sources.mjs';
 export {
+  createResourceLoader,
+  createWasmLoader,
+  decompressWasmBr,
+  fetchWasmWithLoader,
+  isWasmBrUrl,
+  wasmBrUrl,
+} from './resources.mjs';
+export {
   buildScenePassGraph,
   bufferedInstanceCount,
   collectRootNodeIds,
