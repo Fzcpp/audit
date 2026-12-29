@@ -102,6 +102,20 @@ pub struct DecodedStyle {
     /// `None`.
     #[cfg(feature = "abi-v2")]
     pub background_layers_ref: Option<u32>,
+    /// StyleRecord v2 word 112 raw filters side-ref id (1-based row id) under
+    /// Cargo feature `abi-v2`; 0 and `SIDE_REF_NONE` both decode to `None`.
+    #[cfg(feature = "abi-v2")]
+    pub filter_ref: Option<u32>,
+    /// StyleRecord v2 word 113 raw backdropFilters side-ref id (1-based row
+    /// id) under Cargo feature `abi-v2`; 0 and `SIDE_REF_NONE` both decode to
+    /// `None`.
+    #[cfg(feature = "abi-v2")]
+    pub backdrop_filter_ref: Option<u32>,
+    /// StyleRecord v2 word 117 raw textExtras side-ref id (1-based row id)
+    /// under Cargo feature `abi-v2`; 0 and `SIDE_REF_NONE` both decode to
+    /// `None`.
+    #[cfg(feature = "abi-v2")]
+    pub text_extras_ref: Option<u32>,
 }
 
 fn decode_enum(row: &[u32], word: usize, max_code: u32) -> Result<u32, StyleError> {
@@ -234,6 +248,24 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         value => Some(value),
     };
 
+    #[cfg(feature = "abi-v2")]
+    let filter_ref = match row[crate::WORD_FILTER_REF] {
+        0 | crate::SIDE_REF_NONE => None,
+        value => Some(value),
+    };
+
+    #[cfg(feature = "abi-v2")]
+    let backdrop_filter_ref = match row[crate::WORD_BACKDROP_FILTER_REF] {
+        0 | crate::SIDE_REF_NONE => None,
+        value => Some(value),
+    };
+
+    #[cfg(feature = "abi-v2")]
+    let text_extras_ref = match row[crate::WORD_TEXT_EXTRAS_REF] {
+        0 | crate::SIDE_REF_NONE => None,
+        value => Some(value),
+    };
+
     let mut side_ref_feature = None;
     for word in WORD_SIDE_REF_UNSUPPORTED_FIRST..=WORD_SIDE_REF_LAST {
         if word == WORD_TRANSFORM_REF {
@@ -243,6 +275,9 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         if word == crate::WORD_CLIP_SHAPE_REF
             || word == crate::WORD_SHADOW_REF
             || word == crate::WORD_BACKGROUND_LAYERS_REF
+            || word == crate::WORD_FILTER_REF
+            || word == crate::WORD_BACKDROP_FILTER_REF
+            || word == crate::WORD_TEXT_EXTRAS_REF
         {
             continue;
         }
@@ -274,6 +309,12 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         shadow_ref,
         #[cfg(feature = "abi-v2")]
         background_layers_ref,
+        #[cfg(feature = "abi-v2")]
+        filter_ref,
+        #[cfg(feature = "abi-v2")]
+        backdrop_filter_ref,
+        #[cfg(feature = "abi-v2")]
+        text_extras_ref,
     })
 }
 

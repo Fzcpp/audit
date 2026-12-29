@@ -166,6 +166,13 @@ export function stylePair(spec = {}) {
   if (spec.transformOrigin !== undefined) jsStyle.transformOrigin = spec.transformOrigin;
   if (spec.shadowRef !== undefined) jsStyle.shadowRef = spec.shadowRef;
   if (spec.backgroundLayers !== undefined) jsStyle.backgroundLayers = spec.backgroundLayers;
+  if (spec.filterRef !== undefined) jsStyle.filterRef = spec.filterRef;
+  if (spec.filter !== undefined) jsStyle.filter = spec.filter;
+  if (spec.backdropFilter !== undefined) jsStyle.backdropFilter = spec.backdropFilter;
+  if (spec.backdropBlur !== undefined) jsStyle.backdropBlur = fround(spec.backdropBlur);
+  if (spec.textShadowRef !== undefined) jsStyle.textShadowRef = spec.textShadowRef;
+  if (spec.textStroke !== undefined) jsStyle.textStroke = spec.textStroke;
+  if (spec.textFillColor !== undefined) jsStyle.textFillColor = spec.textFillColor;
 
   const fields = {
     display,
@@ -193,6 +200,9 @@ export function stylePair(spec = {}) {
   if (spec.shadowRef !== undefined) row[109] = (spec.shadowRef + 1) >>> 0;
   if (spec.transformRef !== undefined) row[110] = (spec.transformRef + 1) >>> 0;
   if (spec.bgLayersRef !== undefined) row[114] = (spec.bgLayersRef + 1) >>> 0;
+  if (spec.filterRef !== undefined) row[112] = (spec.filterRef + 1) >>> 0;
+  if (spec.backdropFilterRef !== undefined) row[113] = (spec.backdropFilterRef + 1) >>> 0;
+  if (spec.textExtrasRef !== undefined) row[117] = (spec.textExtrasRef + 1) >>> 0;
   return { jsStyle, row };
 }
 
@@ -760,6 +770,24 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     version: e.air_render_grad_table_version(handle),
     data: gradTableData,
   };
+  let textShadows = new Float32Array(0);
+  let textShadowCount = 0;
+  if (typeof e.air_render_text_shadow_count === 'function') {
+    textShadowCount = e.air_render_text_shadow_count(handle);
+    if (textShadowCount > 0) {
+      const tsPtr = e.air_render_text_shadow_ptr(handle);
+      textShadows = new Float32Array(e.memory.buffer, tsPtr, textShadowCount * 8).slice();
+    }
+  }
+  let drawItemCount = 0;
+  let drawItems = new Uint32Array(0);
+  if (typeof e.air_render_draw_item_count === 'function') {
+    drawItemCount = e.air_render_draw_item_count(handle);
+    if (drawItemCount > 0) {
+      const dPtr = e.air_render_draw_items_ptr(handle);
+      drawItems = new Uint32Array(e.memory.buffer, dPtr, drawItemCount).slice();
+    }
+  }
   let protocolError = '';
   const peLen = e.air_render_protocol_error_len(handle);
   if (peLen > 0) {
@@ -779,6 +807,10 @@ export function runKernelTables(kernel, viewport, tables, options = {}) {
     instances,
     batches,
     gradTable,
+    textShadowCount,
+    textShadows,
+    drawItemCount,
+    drawItems,
     planVersion: e.air_render_plan_version(handle),
     lastStatus: e.air_render_last_status(handle),
     unsupportedFeature: e.air_render_unsupported_feature(handle),
@@ -863,7 +895,7 @@ export function decodeBatchRows(batches) {
   return out;
 }
 
-const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5 });
+const ROLE_BY_NAME = Object.freeze({ background: 1, border: 2, glyph: 3, gradient: 4, shadow: 5, 'backdrop-blur': 6, filter: 7 });
 
 function roundDeep(value) {
   if (Array.isArray(value)) return value.map(roundDeep);

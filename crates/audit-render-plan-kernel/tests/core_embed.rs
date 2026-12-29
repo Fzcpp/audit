@@ -132,10 +132,11 @@ fn metadata_describes_46_export_abi_contract() {
     }
     #[cfg(feature = "abi-v2")]
     {
-        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 50);
-        assert_eq!(core_embed::WASM_EXPORT_COUNT, 53);
+        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 52);
+        assert_eq!(core_embed::WASM_EXPORT_COUNT, 55);
         assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
-        // The 7 Phase 4 additive exports (M199 §3).
+        // The 7 Phase 4 additive exports (M199 §3) plus the 2 text-shadow
+        // output exports (M231).
         for added in [
             "air_render_set_side_tables",
             "air_render_clip_table_len",
@@ -144,6 +145,8 @@ fn metadata_describes_46_export_abi_contract() {
             "air_render_clip_table_height",
             "air_render_draw_item_count",
             "air_render_draw_items_ptr",
+            "air_render_text_shadow_count",
+            "air_render_text_shadow_ptr",
         ] {
             assert!(
                 core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
@@ -287,10 +290,10 @@ fn source_has_no_extra_no_mangle_exports() {
             }
         }
     }
-    // Source text always declares the 43 v1 exports plus the 7 `abi-v2`
+    // Source text always declares the 43 v1 exports plus the 9 `abi-v2`
     // gated exports; only the active build compiles the latter in.
     #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 7);
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9);
     #[cfg(feature = "abi-v2")]
     assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT);
 }

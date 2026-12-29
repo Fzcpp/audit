@@ -560,7 +560,8 @@ abiV2Test('abi-v2 negatives: shadow refs fail closed on empty table, out-of-rang
     assert.equal(readProtocolError(kernel, r.handle), 'shadow-ref-out-of-range');
     freeHandle(kernel, r);
   }
-  // text-only shadow row -> feature 2 (text-shadow glyph metadata out of slice)
+  // text-only shadow row resolves for elements: no box-shadow item, only the
+  // background box paints.
   {
     const { scene, doc } = elementScene({ shadowRef: 0 }, (d) => {
       d.tables.shadows = [shadowRow(
@@ -569,11 +570,12 @@ abiV2Test('abi-v2 negatives: shadow refs fail closed on empty table, out-of-rang
       )];
     });
     const r = runScene(scene, doc, kernel);
-    assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
-    assert.equal(r.unsupportedFeature, 2);
+    assert.equal(r.status, STATUS_OK);
+    assert.equal(r.itemCount, 1, 'only the background box');
     freeHandle(kernel, r);
   }
-  // combined box+text shadow row -> feature 2
+  // combined box+text shadow row resolves: its box half paints a shadow item,
+  // its text half rides the element's text children.
   {
     const { scene, doc } = elementScene({ shadowRef: 0 }, (d) => {
       d.tables.shadows = [shadowRow(
@@ -585,8 +587,8 @@ abiV2Test('abi-v2 negatives: shadow refs fail closed on empty table, out-of-rang
       )];
     });
     const r = runScene(scene, doc, kernel);
-    assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
-    assert.equal(r.unsupportedFeature, 2);
+    assert.equal(r.status, STATUS_OK);
+    assert.equal(r.itemCount, 2, 'box shadow + background box');
     freeHandle(kernel, r);
   }
   // No staged side tables at all + word 109 -> feature 2
@@ -627,6 +629,7 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
   const unsupportedDocs = [
     {
       label: 'image layer',
+      feature: 20,
       doc: (d) => {
         d.tables.shadows = [shadowRow([{ x: 0, y: 0, blur: 1, spread: 0, color: [0, 0, 0, 1] }])];
         d.tables.images = [{
@@ -644,12 +647,14 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
     },
     {
       label: 'color layer',
+      feature: 21,
       doc: (d) => {
         d.tables.backgroundLayers = [{ layers: [bgLayer({ kind: 1, gradientRef: 0 })] }];
       },
     },
     {
       label: 'conic gradient layer',
+      feature: 19,
       doc: (d) => {
         d.tables.gradients = [{
           kind: 3,
@@ -666,10 +671,22 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
       },
     },
     {
-      label: 'repeating gradient layer',
+      label: 'repeating tiled linear layer',
+      feature: 22,
       doc: (d) => {
         d.tables.gradients = [{
-          ...linearRow(90, [stopPct(0, [1, 0, 0, 1]), stopPct(100, [0, 0, 1, 1])]),
+          ...linearRow(90, [stopPct(25, [1, 0, 0, 1]), stopPct(75, [0, 0, 1, 1])]),
+          kind: 4,
+        }];
+        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+      },
+    },
+    {
+      label: 'repeating clipped linear layer',
+      feature: 23,
+      doc: (d) => {
+        d.tables.gradients = [{
+          ...linearRow(90, [stopPct(-50, [1, 0, 0, 1]), stopPct(150, [0, 0, 1, 1])]),
           kind: 4,
         }];
         d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
@@ -677,13 +694,18 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
     },
     {
       label: 'non-default radial layer',
+      feature: 7,
       doc: (d) => {
-        d.tables.gradients = [radialRow([stopPct(0, [1, 0, 0, 1]), stopPct(100, [0, 0, 1, 1])], 5)];
+        d.tables.gradients = [{
+          ...radialRow([stopPct(0, [1, 0, 0, 1]), stopPct(100, [0, 0, 1, 1])], 2),
+          shape: 1,
+        }];
         d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
       },
     },
     {
       label: 'em length stop',
+      feature: 7,
       doc: (d) => {
         d.tables.gradients = [linearRow(180, [
           { offset: len(3, 2), color: [1, 0, 0, 1] },
@@ -694,6 +716,7 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
     },
     {
       label: 'linear calc length stop',
+      feature: 7,
       doc: (d) => {
         d.tables.gradients = [linearRow(180, [
           { offset: len(8, 50), color: [1, 0, 0, 1] },
@@ -703,11 +726,11 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
       },
     },
   ];
-  for (const { label, doc: mutate } of unsupportedDocs) {
+  for (const { label, doc: mutate, feature } of unsupportedDocs) {
     const { scene, doc } = elementScene({ bgLayersRef: 0 }, mutate);
     const r = runScene(scene, doc, kernel);
     assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE, `${label}: status`);
-    assert.equal(r.unsupportedFeature, 7, `${label}: feature`);
+    assert.equal(r.unsupportedFeature, feature, `${label}: feature`);
     assert.equal(r.unsupportedNode, 41, `${label}: node`);
     freeHandle(kernel, r);
   }
@@ -721,28 +744,65 @@ abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, o
   }
 });
 
-abiV2Test('abi-v2 negatives: filters/backdropFilters stay fail-closed even with staged rows', async () => {
+abiV2Test('abi-v2 negatives: filters/backdropFilters unsupported functions fail closed with distinct codes', async () => {
   const kernel = abiV2Kernel();
-  for (const [word, feature] of [[112, 5], [113, 6]]) {
+  const cases = [
+    { kind: 10, value: 0, feature: 16, resourceId: 1, strings: ['https://example.invalid/f.svg'] },
+    { kind: 11, value: 0, feature: 17 },
+    { kind: 2, value: 2, feature: 18 },
+    { kind: 3, value: 2, feature: 18 },
+    { kind: 4, value: 0.5, feature: 18 },
+    { kind: 5, value: 0.5, feature: 18 },
+    { kind: 6, value: 0.5, feature: 18 },
+    { kind: 7, value: 2, feature: 18 },
+    { kind: 8, value: 0.5, feature: 18 },
+    { kind: 9, value: 45, feature: 18 },
+  ];
+  for (const c of cases) {
+    for (const [word, table] of [[112, 'filters'], [113, 'backdropFilters']]) {
+      const { scene, doc } = elementScene({}, (d) => {
+        const step = {
+          kind: c.kind,
+          value: c.value,
+          resourceId: c.resourceId ?? 0,
+          shadowRef: 0,
+          offsetX: 2,
+          offsetY: 3,
+          blur: 4,
+          color: [0, 0, 1, 1],
+        };
+        d.tables[table] = [{ steps: [step] }];
+        if (c.strings) d.strings = c.strings.slice();
+      });
+      scene.tables.styles[styleRowOffset(scene.tables, 0) + word] = 1;
+      const r = runScene(scene, doc, kernel);
+      assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE, `kind ${c.kind} word ${word} status`);
+      assert.equal(r.unsupportedFeature, c.feature, `kind ${c.kind} word ${word} feature`);
+      assert.equal(r.unsupportedNode, 41, `kind ${c.kind} word ${word} node`);
+      freeHandle(kernel, r);
+    }
+  }
+  // Blur-only chains now build successfully with composite items (negative
+  // control for the matrix above).
+  for (const [word, table] of [[112, 'filters'], [113, 'backdropFilters']]) {
     const { scene, doc } = elementScene({}, (d) => {
-      const step = {
-        kind: 1,
-        value: 4,
-        resourceId: 0,
-        shadowRef: 0,
-        offsetX: 0,
-        offsetY: 0,
-        blur: 0,
-        color: [0, 0, 0, 1],
-      };
-      d.tables.filters = [{ steps: [step] }];
-      d.tables.backdropFilters = [{ steps: [step] }];
+      d.tables[table] = [{
+        steps: [{
+          kind: 1,
+          value: 4,
+          resourceId: 0,
+          shadowRef: 0,
+          offsetX: 0,
+          offsetY: 0,
+          blur: 0,
+          color: [0, 0, 0, 1],
+        }],
+      }];
     });
     scene.tables.styles[styleRowOffset(scene.tables, 0) + word] = 1;
     const r = runScene(scene, doc, kernel);
-    assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE, `word ${word} status`);
-    assert.equal(r.unsupportedFeature, feature, `word ${word} feature`);
-    assert.equal(r.unsupportedNode, 41, `word ${word} node`);
+    assert.equal(r.status, STATUS_OK, `blur word ${word} status`);
+    assert.equal(r.itemCount, 2, `blur word ${word} items (background + composite)`);
     freeHandle(kernel, r);
   }
 });
@@ -790,7 +850,8 @@ abiV2Test('abi-v2 negatives: text-node own style rows ignore 114 but validate ow
     assert.equal(r.itemCount, 2, 'parent box + glyph (text-shadow metadata not in slice)');
     freeHandle(kernel, r);
   }
-  // word 109 on a text node's own style row referencing a text shadow row fails closed feature 2
+  // word 109 on a text node's own style row referencing a text shadow row
+  // resolves into the text-shadow output table.
   {
     const { scene, doc } = buildTextScene(109, 1, (d) => {
       d.tables.shadows = [shadowRow(
@@ -799,9 +860,14 @@ abiV2Test('abi-v2 negatives: text-node own style rows ignore 114 but validate ow
       )];
     });
     const r = runScene(scene, doc, kernel);
-    assert.equal(r.status, STATUS_UNSUPPORTED_FEATURE);
-    assert.equal(r.unsupportedFeature, 2);
-    assert.equal(r.unsupportedNode, 51);
+    assert.equal(r.status, STATUS_OK);
+    assert.equal(r.itemCount, 2, 'parent box + glyph');
+    assert.equal(r.textShadowCount, 1);
+    assert.deepEqual(
+      Array.from(r.textShadows).map(Math.fround),
+      [1, 0, 1, 2, 0, 0, 0, 1],
+      'text shadow row [itemIndex, x, y, blur, r, g, b, a]',
+    );
     freeHandle(kernel, r);
   }
   // word 109 on a text node with no staged side tables fails closed feature 2

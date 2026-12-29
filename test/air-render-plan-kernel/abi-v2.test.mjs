@@ -33,6 +33,8 @@ const ADDED_V2_EXPORTS = [
   'air_render_clip_table_height',
   'air_render_draw_item_count',
   'air_render_draw_items_ptr',
+  'air_render_text_shadow_count',
+  'air_render_text_shadow_ptr',
 ];
 
 // Shared fixture document (same shape as the Rust `js_encoded_ust1_fixture`
@@ -182,8 +184,8 @@ test(
     const exportsList = WebAssembly.Module.exports(module);
     const funcs = exportsList.filter((e) => e.kind === 'function').map((e) => e.name).sort();
     assert.equal(imports.length, 0);
-    assert.equal(exportsList.length, 53);
-    assert.equal(funcs.length, 50);
+    assert.equal(exportsList.length, 55);
+    assert.equal(funcs.length, 52);
     for (const added of ADDED_V2_EXPORTS) {
       assert.ok(funcs.includes(added), `abi-v2 artifact must export ${added}`);
     }

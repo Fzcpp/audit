@@ -625,7 +625,8 @@ pub extern "C" fn air_render_draw_item_count(handle: u32) -> u32 {
 }
 
 /// Draw index map `draw_i -> source item row index` (length
-/// `draw_item_count`; identity when no items are filtered).
+/// `draw_item_count`; excludes composite markers: BACKDROP_BLUR items and
+/// LAYER_QUAD filter items, mirroring `createDrawRenderPlan`).
 #[cfg(feature = "abi-v2")]
 #[no_mangle]
 pub extern "C" fn air_render_draw_items_ptr(handle: u32) -> *const u32 {
@@ -639,6 +640,38 @@ pub extern "C" fn air_render_draw_items_ptr(handle: u32) -> *const u32 {
             .and_then(|slot| slot.as_ref())
         {
             Some(session) => session.draw_items.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Text-shadow output row count (each row is `TEXT_SHADOW_STRIDE_FLOATS` = 8
+/// f32 words: `[itemIndex, x, y, blur, r, g, b, a]`, matching JS glyph
+/// `item.textShadow` layers). 0 when no glyph carries a visible text-shadow.
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_render_text_shadow_count(handle: u32) -> u32 {
+    read_session(handle, |s| {
+        (s.text_shadows.len() / crate::TEXT_SHADOW_STRIDE_FLOATS) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// Text-shadow output table pointer (f32; gate on `air_render_text_shadow_count`;
+/// valid until the next mutating call on the session).
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_render_text_shadow_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.text_shadows.as_ptr(),
             None => std::ptr::null(),
         }
     })

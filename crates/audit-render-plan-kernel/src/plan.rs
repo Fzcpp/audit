@@ -18,9 +18,11 @@ use crate::style::{
 use crate::transform::{decode_transform, Matrix6};
 #[cfg(feature = "abi-v2")]
 use crate::side_tables::{
-    resolve_ust1_background_layers, resolve_ust1_clip_shape, resolve_ust1_gradient, resolve_ust1_shadow,
-    resolve_ust1_transform, ClipTable, ClipTableBuilder, ResolvedClipShape, ResolvedShadowLayer,
-    RowResolveError, SideTableSet,
+    resolve_ust1_background_layers, resolve_ust1_backdrop_filter, resolve_ust1_clip_shape,
+    resolve_ust1_filter, resolve_ust1_gradient, resolve_ust1_shadow, resolve_ust1_text_extras,
+    resolve_ust1_transform, BackgroundGradientLayer, ClipTable, ClipTableBuilder,
+    ResolvedClipShape, ResolvedShadowLayer, ResolvedShadowRow, ResolvedTextExtras,
+    ResolvedTextShadowLayer, RowResolveError, SideTableSet,
 };
 use crate::{
     clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, GLYPH_STRIDE_U32,
@@ -149,6 +151,16 @@ pub struct PlanOutput {
     /// (feature `abi-v2`).
     #[cfg(feature = "abi-v2")]
     pub clip_table: Option<ClipTable>,
+    /// Draw index map `draw_i -> source item row index` excluding composite
+    /// markers (BACKDROP_BLUR items and LAYER_QUAD filter items), mirroring
+    /// `createDrawRenderPlan` (feature `abi-v2`).
+    #[cfg(feature = "abi-v2")]
+    pub draw_items: Vec<u32>,
+    /// Text-shadow output rows matching JS glyph `item.textShadow`
+    /// (`scaledTextShadows`), stride 8: `[itemIndex, x, y, blur, r, g, b, a]`
+    /// (feature `abi-v2`).
+    #[cfg(feature = "abi-v2")]
+    pub text_shadows: Vec<f32>,
 }
 
 /// UST1 side-table view handed to `build_plan_with_side` (feature `abi-v2`):
@@ -196,13 +208,19 @@ struct NodeRow {
     rect: Option<[f64; 4]>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct WalkCtx {
     clip_layout: Option<[f64; 4]>,
     opacity: f64,
     parent_style_row: Option<usize>,
     parent_rect: Option<[f64; 4]>,
     depth: usize,
+    #[cfg(feature = "abi-v2")]
+    inherited_text_stroke: Option<Stroke>,
+    #[cfg(feature = "abi-v2")]
+    inherited_text_fill: Option<[f64; 4]>,
+    #[cfg(feature = "abi-v2")]
+    inherited_text_shadow: Vec<ResolvedTextShadowLayer>,
 }
 
 /// Resolved element transform: the f64 matrix, the optional origin px (against
@@ -412,14 +430,31 @@ fn clamp_color4(raw: [f64; 4]) -> [f64; 4] {
 }
 
 /// Optional Phase 4b paint inputs (feature `abi-v2`): resolved box-shadow
-/// layers with the shadow row handle, and the resolved backgroundLayers
-/// gradient list (index 0 = topmost / painted last).
+/// layers with the shadow row handle, the resolved backgroundLayers gradient
+/// layer plans (index 0 = topmost / painted last), and the element filter
+/// composite item payloads (backdrop blur padding / element filter blur px).
 #[derive(Default)]
 struct PaintExtras<'a> {
     #[cfg(feature = "abi-v2")]
     shadows: Option<(&'a [ResolvedShadowLayer], f64)>,
     #[cfg(feature = "abi-v2")]
-    bg_layers: Option<&'a [NormalizedGradient]>,
+    bg_layers: Option<&'a [BackgroundGradientLayer]>,
+    #[cfg(feature = "abi-v2")]
+    backdrop_blur: Option<f64>,
+    #[cfg(feature = "abi-v2")]
+    filter_blur: Option<f64>,
+    #[cfg(not(feature = "abi-v2"))]
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+/// Per-glyph style fallbacks resolved from the effective style row
+/// (`textExtras` table 9 + inherited element values). Empty when `abi-v2` is
+/// off, keeping the v1 glyph path unchanged.
+struct EmitRunExtras<'a> {
+    text_stroke: Option<Stroke>,
+    text_fill: Option<[f64; 4]>,
+    #[cfg(feature = "abi-v2")]
+    text_shadow: &'a [ResolvedTextShadowLayer],
     #[cfg(not(feature = "abi-v2"))]
     _marker: core::marker::PhantomData<&'a ()>,
 }
@@ -432,6 +467,10 @@ struct Walker<'a> {
     visited: Vec<bool>,
     items: Vec<Item>,
     grad_table: GradientTableBuilder,
+    #[cfg(feature = "abi-v2")]
+    text_shadows: Vec<f32>,
+    #[cfg(feature = "abi-v2")]
+    subtree_filter_trigger_memo: Vec<Option<bool>>,
 }
 
 impl<'a> Walker<'a> {
@@ -575,7 +614,8 @@ impl<'a> Walker<'a> {
                 };
                 return match resolve_ust1_gradient(row) {
                     Ok(g) => Ok(Some((gref, g))),
-                    Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                    Err(RowResolveError::Unsupported)
+                    | Err(RowResolveError::UnsupportedCode(_)) => Err(PlanError::Unsupported {
                         feature: crate::FEATURE_GRADIENT_TABLE,
                         node: node.node_id,
                     }),
@@ -639,7 +679,8 @@ impl<'a> Walker<'a> {
                         origin_px: decoded.resolve_origin_px(w, h),
                         baked_shift: decoded.baked_shift,
                     })),
-                    Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                    Err(RowResolveError::Unsupported)
+                    | Err(RowResolveError::UnsupportedCode(_)) => Err(PlanError::Unsupported {
                         feature: crate::FEATURE_TRANSFORM_TABLE,
                         node: node.node_id,
                     }),
@@ -701,7 +742,8 @@ impl<'a> Walker<'a> {
         };
         match resolve_ust1_clip_shape(row) {
             Ok(shape) => Ok(Some(shape)),
-            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+            Err(RowResolveError::Unsupported)
+            | Err(RowResolveError::UnsupportedCode(_)) => Err(PlanError::Unsupported {
                 feature: crate::FEATURE_CLIP_SHAPE_TABLE,
                 node: node.node_id,
             }),
@@ -712,13 +754,14 @@ impl<'a> Walker<'a> {
     /// Resolve the element's shadows side row (word 109) under feature
     /// `abi-v2` from the staged UST1 shadows table. Without UST1 side tables
     /// (or with an empty shadows table) the ref keeps the pre-slice fail-closed
-    /// behavior (feature 2). Text-shadow layers fail closed feature 2.
+    /// behavior (feature 2). Text-shadow targets (2 / 3) are split into the
+    /// row's text layers; box layers (target 1 / 3) paint box-shadow items.
     #[cfg(feature = "abi-v2")]
     fn resolve_shadow(
         &self,
         node: &NodeRow,
         style: &DecodedStyle,
-    ) -> Result<Option<(u32, Vec<ResolvedShadowLayer>)>, PlanError> {
+    ) -> Result<Option<(u32, ResolvedShadowRow)>, PlanError> {
         let Some(sref) = style.shadow_ref else {
             return Ok(None);
         };
@@ -740,11 +783,13 @@ impl<'a> Walker<'a> {
             return Err(PlanError::protocol("shadow-ref-out-of-range"));
         };
         match resolve_ust1_shadow(row) {
-            Ok(layers) => Ok(Some((sref, layers))),
-            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
-                feature: crate::FEATURE_SHADOW_TABLE,
-                node: node.node_id,
-            }),
+            Ok(resolved) => Ok(Some((sref, resolved))),
+            Err(RowResolveError::Unsupported) | Err(RowResolveError::UnsupportedCode(_)) => {
+                Err(PlanError::Unsupported {
+                    feature: crate::FEATURE_SHADOW_TABLE,
+                    node: node.node_id,
+                })
+            }
             Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
         }
     }
@@ -753,16 +798,16 @@ impl<'a> Walker<'a> {
     /// feature `abi-v2` from the staged UST1 backgroundLayers table. Without
     /// UST1 side tables (or with an empty backgroundLayers table) the ref
     /// keeps the pre-slice fail-closed behavior (feature 7). Unsupported layer
-    /// kinds / repeating or conic layers fail closed feature 7. Gradient stop
-    /// offsets resolve with `normalizeLayerGradient` layer semantics against
-    /// the node's layout rect (px length stops scale by the gradient line
-    /// length / radial rx).
+    /// kinds / gradient families fail closed with their explicit feature code.
+    /// Gradient stop offsets resolve with `normalizeLayerGradient` layer
+    /// semantics against the node's layout rect (px length stops scale by the
+    /// gradient line length / radial rx).
     #[cfg(feature = "abi-v2")]
     fn resolve_background_layers(
         &self,
         node: &NodeRow,
         style: &DecodedStyle,
-    ) -> Result<Option<(u32, Vec<NormalizedGradient>)>, PlanError> {
+    ) -> Result<Option<(u32, Vec<BackgroundGradientLayer>)>, PlanError> {
         let Some(bref) = style.background_layers_ref else {
             return Ok(None);
         };
@@ -784,15 +829,201 @@ impl<'a> Walker<'a> {
             return Err(PlanError::protocol("background-layers-ref-out-of-range"));
         };
         let rect = node.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
-        match resolve_ust1_background_layers(row, &view.ust1.document.tables.gradients, &rect) {
+        let rounded_corners = resolve_box_radii(style, &rect)
+            .iter()
+            .any(|value| *value > 0.0);
+        match resolve_ust1_background_layers(
+            row,
+            &view.ust1.document.tables.gradients,
+            &rect,
+            rounded_corners,
+        ) {
             Ok(Some(layers)) => Ok(Some((bref, layers))),
             Ok(None) => Ok(None),
             Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
                 feature: crate::FEATURE_BACKGROUND_LAYERS,
                 node: node.node_id,
             }),
+            Err(RowResolveError::UnsupportedCode(code)) => Err(PlanError::Unsupported {
+                feature: code,
+                node: node.node_id,
+            }),
             Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
         }
+    }
+
+    /// Resolve the element's filters side row (word 112) under feature
+    /// `abi-v2` from the staged UST1 filters table: `Some(blurPx)` when the
+    /// element emits a LAYER_QUAD filter item, `None` when the chain carries no
+    /// paint work. Without UST1 side tables (or with an empty filters table)
+    /// the ref keeps the pre-slice fail-closed behavior (feature 5).
+    /// Non-representable functions fail closed with their explicit feature
+    /// code (url 16, drop-shadow 17, composite color/opacity step 18).
+    #[cfg(feature = "abi-v2")]
+    fn resolve_filters(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<f64>, PlanError> {
+        let Some(fref) = style.filter_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_FILTER_CHAIN,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.filters;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_FILTER_CHAIN,
+                node: node.node_id,
+            });
+        }
+        let index = (fref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("filter-ref-out-of-range"));
+        };
+        match resolve_ust1_filter(row) {
+            Ok(blur) => Ok(blur),
+            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                feature: crate::FEATURE_FILTER_CHAIN,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::UnsupportedCode(code)) => Err(PlanError::Unsupported {
+                feature: code,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
+    /// Resolve the element's backdropFilters side row (word 113) under feature
+    /// `abi-v2` from the staged UST1 backdropFilters table: `Some(blurPx)`
+    /// (root sum of squares of the blur radii, mirroring JS
+    /// `backdropBlurFromFilterChain`) when the element emits a BACKDROP_BLUR
+    /// item. Without UST1 side tables (or with an empty backdropFilters table)
+    /// the ref keeps the pre-slice fail-closed behavior (feature 6).
+    #[cfg(feature = "abi-v2")]
+    fn resolve_backdrop_filters(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<f64>, PlanError> {
+        let Some(bref) = style.backdrop_filter_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKDROP_FILTER_CHAIN,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.backdrop_filters;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKDROP_FILTER_CHAIN,
+                node: node.node_id,
+            });
+        }
+        let index = (bref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("backdrop-filter-ref-out-of-range"));
+        };
+        match resolve_ust1_backdrop_filter(row) {
+            Ok(blur) => Ok(blur),
+            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKDROP_FILTER_CHAIN,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::UnsupportedCode(code)) => Err(PlanError::Unsupported {
+                feature: code,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
+    /// Resolve a style row's textExtras side row (word 117) under feature
+    /// `abi-v2` from the staged UST1 textExtras table. Without UST1 side tables
+    /// (or with an empty textExtras table) the ref keeps the pre-slice
+    /// fail-closed behavior (feature 10).
+    #[cfg(feature = "abi-v2")]
+    fn resolve_text_extras(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<ResolvedTextExtras>, PlanError> {
+        let Some(tref) = style.text_extras_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_TEXT_EXTRAS,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.text_extras;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_TEXT_EXTRAS,
+                node: node.node_id,
+            });
+        }
+        let index = (tref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("text-extras-ref-out-of-range"));
+        };
+        Ok(Some(resolve_ust1_text_extras(row)))
+    }
+
+    /// Conservative subtree scan for the CSS group-isolation trigger
+    /// (`subtreeHasOpacityIsolationTrigger`): any descendant element whose raw
+    /// style row carries a non-zero filters (word 112) or backdropFilters
+    /// (word 113) side ref. Only consulted when an element's own opacity is
+    /// below 1; memoized per node.
+    #[cfg(feature = "abi-v2")]
+    fn subtree_has_filter_trigger(&mut self, root_index: usize) -> bool {
+        if let Some(cached) = self.subtree_filter_trigger_memo[root_index] {
+            return cached;
+        }
+        let mut triggered = false;
+        let mut stack: Vec<usize> = Vec::new();
+        if let Ok(root) = read_node_row(self.input, root_index) {
+            if let Ok(children) = self.node_children(&root) {
+                stack.extend(children.iter().map(|&c| c as usize));
+            }
+        }
+        let mut steps = 0usize;
+        while let Some(index) = stack.pop() {
+            steps += 1;
+            if steps > self.node_count.saturating_mul(2) {
+                break;
+            }
+            let Ok(node) = read_node_row(self.input, index) else {
+                continue;
+            };
+            if node.kind == 0 {
+                if let Ok(row) = style_row(self.input, node.style_row as usize) {
+                    for word in [crate::WORD_FILTER_REF, crate::WORD_BACKDROP_FILTER_REF] {
+                        let value = row[word];
+                        if value != 0 && value != crate::SIDE_REF_NONE {
+                            triggered = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if triggered {
+                break;
+            }
+            if let Ok(children) = self.node_children(&node) {
+                stack.extend(children.iter().map(|&c| c as usize));
+            }
+        }
+        self.subtree_filter_trigger_memo[root_index] = Some(triggered);
+        triggered
     }
 
     fn visit_element(
@@ -819,6 +1050,26 @@ impl<'a> Walker<'a> {
         let shadow = self.resolve_shadow(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let background_layers = self.resolve_background_layers(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let filter_blur = self.resolve_filters(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let backdrop_blur = self.resolve_backdrop_filters(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let text_extras = self.resolve_text_extras(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        if style.opacity < 1.0 {
+            let emits_group = matches!(node.rect, Some(r) if r[2] > 0.0 && r[3] > 0.0);
+            if emits_group {
+                let own_trigger = filter_blur.is_some() || backdrop_blur.is_some();
+                let trigger = own_trigger || self.subtree_has_filter_trigger(node_index);
+                if trigger {
+                    return Err(PlanError::Unsupported {
+                        feature: crate::FEATURE_GROUP_ISOLATION,
+                        node: node.node_id,
+                    });
+                }
+            }
+        }
         let (matrix, transform_origin) = match transform.as_ref() {
             Some(t) => (t.matrix, t.origin_px),
             None => (IDENTITY_MATRIX, None),
@@ -847,10 +1098,12 @@ impl<'a> Walker<'a> {
                     let paint_item_start = self.items.len();
                     #[cfg(feature = "abi-v2")]
                     let extras = PaintExtras {
-                        shadows: shadow.as_ref().map(|(sref, layers)| {
-                            (layers.as_slice(), (*sref - 1) as f64)
+                        shadows: shadow.as_ref().map(|(sref, row)| {
+                            (row.box_layers.as_slice(), (*sref - 1) as f64)
                         }),
                         bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                        backdrop_blur,
+                        filter_blur,
                     };
                     #[cfg(not(feature = "abi-v2"))]
                     let extras = PaintExtras {
@@ -891,12 +1144,34 @@ impl<'a> Walker<'a> {
         };
 
         let ordered = self.ordered_children(node)?;
+        #[cfg(feature = "abi-v2")]
+        let inherited_text_stroke = text_extras
+            .as_ref()
+            .and_then(|extras| extras.text_stroke.map(|(width, color)| Stroke { width, color }))
+            .or_else(|| ctx.inherited_text_stroke.clone());
+        #[cfg(feature = "abi-v2")]
+        let inherited_text_fill = text_extras
+            .as_ref()
+            .and_then(|extras| extras.text_fill_color)
+            .or(ctx.inherited_text_fill);
+        #[cfg(feature = "abi-v2")]
+        let inherited_text_shadow = shadow
+            .as_ref()
+            .map(|(_, row)| row.text_layers.clone())
+            .filter(|layers| !layers.is_empty())
+            .unwrap_or_else(|| ctx.inherited_text_shadow.clone());
         let child_ctx = WalkCtx {
             clip_layout: child_clip,
             opacity,
             parent_style_row: Some(node.style_row as usize),
             parent_rect: rect,
             depth: ctx.depth + 1,
+            #[cfg(feature = "abi-v2")]
+            inherited_text_stroke,
+            #[cfg(feature = "abi-v2")]
+            inherited_text_fill,
+            #[cfg(feature = "abi-v2")]
+            inherited_text_shadow,
         };
         for child_index in ordered {
             self.visit(child_index, &child_ctx)?;
@@ -917,6 +1192,8 @@ impl<'a> Walker<'a> {
         opacity: f64,
         matrix: &Matrix6,
         transform_origin: Option<[f64; 2]>,
+        #[cfg_attr(not(feature = "abi-v2"), allow(unused_variables))] flags_override: Option<u32>,
+        #[cfg_attr(not(feature = "abi-v2"), allow(unused_variables))] geometry_override: Option<[f64; 4]>,
     ) {
         // M516: the shader reads gradient colors only from uGradTable, so the
         // element's accumulated opacity scales every stop alpha before
@@ -945,7 +1222,7 @@ impl<'a> Walker<'a> {
         first_color[3] = clamp01(first_color[3] * opacity);
         let (kind, extra, uv_rect) = match gradient.kind {
             GradientKind::Radial => {
-                let geom = radial_geometry_of(gradient, rect);
+                let geom = geometry_override.unwrap_or_else(|| radial_geometry_of(gradient, rect));
                 (
                     KIND_RADIAL_GRAD,
                     [geom[0], geom[1], geom[2], geom[3]],
@@ -958,11 +1235,11 @@ impl<'a> Walker<'a> {
                 None,
             ),
         };
-        let flags = if gradient.repeating {
+        let flags = flags_override.unwrap_or(if gradient.repeating {
             INSTANCE_FLAG_GRADIENT_REPEAT
         } else {
             0
-        };
+        });
         self.items.push(Item {
             kind,
             role: ROLE_CODE_GRADIENT,
@@ -1160,8 +1437,122 @@ impl<'a> Walker<'a> {
         });
     }
 
+    /// Emit one composite-marker item (BACKDROP_BLUR / LAYER_QUAD filter),
+    /// mirroring JS `emitItem` for the backdrop-blur / filter composite pushes:
+    /// color `[1, 1, 1, opacity]`, transparent border, `uvRect = DEFAULT_UV`,
+    /// `auxHandle = -1`, `extra = [blurPx, 0, 0, 0]`, resolved matrix, no
+    /// transform-origin token (JS emits these without `transformOrigin`).
+    #[cfg(feature = "abi-v2")]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_composite_item(
+        &mut self,
+        node_id: i32,
+        kind: f64,
+        role: f64,
+        blur_px: f64,
+        screen: &[f64; 4],
+        box_radius: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+        matrix: &Matrix6,
+    ) {
+        self.items.push(Item {
+            kind,
+            role,
+            node_id,
+            rect: *screen,
+            matrix: *matrix,
+            transform_origin: None,
+            radius: *box_radius,
+            radius_y: None,
+            color: [1.0, 1.0, 1.0, opacity],
+            border_color: crate::TRANSPARENT,
+            border_width: 0.0,
+            clip_rect: *clip,
+            texture_ref: None,
+            tex_or_atlas_page: 0.0,
+            glyph_uvs: None,
+            uv_rect: Some(DEFAULT_UV),
+            aux_handle: -1.0,
+            flags: 0,
+            opacity,
+            extra: [blur_px, 0.0, 0.0, 0.0],
+            border_widths: None,
+            a_extra: None,
+            border_style: None,
+            text_stroke: None,
+            clip_shape: None,
+        });
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn paint_box_surface(
+        &mut self,
+        node_id: i32,
+        style: &DecodedStyle,
+        rect: &[f64; 4],
+        screen: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+        gradient: Option<&(u32, NormalizedGradient)>,
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
+        extras: &PaintExtras<'_>,
+    ) {
+        #[cfg_attr(not(feature = "abi-v2"), allow(unused_variables))]
+        let box_radius = resolve_box_radii(style, rect);
+        // CSS backdrop-filter order: the backdrop snapshot is emitted BEFORE
+        // this element's own outer shadows / background / border; the element's
+        // filter composite item is emitted AFTER its own paint (before
+        // descendants), mirroring paintBoxSurface item order.
+        #[cfg(feature = "abi-v2")]
+        if let Some(blur_px) = extras.backdrop_blur {
+            if blur_px > 0.0 {
+                self.emit_composite_item(
+                    node_id,
+                    crate::KIND_BACKDROP_BLUR,
+                    crate::ROLE_CODE_BACKDROP_BLUR,
+                    blur_px,
+                    screen,
+                    &box_radius,
+                    clip,
+                    opacity,
+                    matrix,
+                );
+            }
+        }
+        self.paint_box_surface_core(
+            node_id,
+            style,
+            rect,
+            screen,
+            clip,
+            opacity,
+            gradient,
+            matrix,
+            transform_origin,
+            extras,
+        );
+        #[cfg(feature = "abi-v2")]
+        if let Some(blur_px) = extras.filter_blur {
+            if blur_px > 0.0 {
+                self.emit_composite_item(
+                    node_id,
+                    crate::KIND_LAYER_QUAD,
+                    crate::ROLE_CODE_FILTER,
+                    blur_px,
+                    screen,
+                    &box_radius,
+                    clip,
+                    opacity,
+                    matrix,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_box_surface_core(
         &mut self,
         node_id: i32,
         style: &DecodedStyle,
@@ -1249,7 +1640,7 @@ impl<'a> Walker<'a> {
                     self.emit_gradient_item(
                         node_id,
                         single_aux,
-                        layer,
+                        &layer.gradient,
                         &box_radius,
                         rect,
                         screen,
@@ -1257,6 +1648,8 @@ impl<'a> Walker<'a> {
                         opacity,
                         matrix,
                         transform_origin,
+                        Some(layer.flags),
+                        layer.geometry,
                     );
                 }
                 if border_visible {
@@ -1321,6 +1714,8 @@ impl<'a> Walker<'a> {
                 opacity,
                 matrix,
                 transform_origin,
+                None,
+                None,
             );
             if border_visible {
                 self.emit_border_only_box(
@@ -1425,15 +1820,50 @@ impl<'a> Walker<'a> {
         // A gradient ref on a text node's own style row is ignored: JS
         // `visitTextNode` never reads `gradRef`, and a text node sharing its
         // gradient-parent's row must still paint its glyphs. The same holds
-        // for backgroundLayers (word 114) and clipShapes (word 111). A shadow
-        // ref (word 109) is box-shadow metadata for elements; a distinct own
-        // style row still validates the referenced row so text-shadow layers
-        // (unsupported glyph metadata) and malformed refs fail closed.
+        // for backgroundLayers (word 114), clipShapes (word 111) and the
+        // filter / backdropFilter chains (words 112/113; JS visitTextNode
+        // never emits composite items for text nodes). A shadow ref (word 109)
+        // resolves the text-shadow half for glyph items; word 117 textExtras
+        // resolves the style-level glyph stroke / fill fallback.
         let distinct_own = ctx.parent_style_row != Some(node.style_row as usize);
         #[cfg(feature = "abi-v2")]
-        if distinct_own && style.shadow_ref.is_some() {
-            let _ = self.resolve_shadow(node, &style)?;
-        }
+        let own_shadow_text: Vec<ResolvedTextShadowLayer> = if style.shadow_ref.is_some() {
+            self.resolve_shadow(node, &style)?
+                .map(|(_, row)| row.text_layers)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "abi-v2")]
+        let effective_text_shadow: Vec<ResolvedTextShadowLayer> = if own_shadow_text.is_empty() {
+            ctx.inherited_text_shadow.clone()
+        } else {
+            own_shadow_text
+        };
+        #[cfg(feature = "abi-v2")]
+        let text_extras = self.resolve_text_extras(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let run_stroke = text_extras
+            .as_ref()
+            .and_then(|extras| extras.text_stroke.map(|(width, color)| Stroke { width, color }))
+            .or_else(|| ctx.inherited_text_stroke.clone());
+        #[cfg(feature = "abi-v2")]
+        let run_fill = text_extras
+            .as_ref()
+            .and_then(|extras| extras.text_fill_color)
+            .or(ctx.inherited_text_fill);
+        #[cfg(feature = "abi-v2")]
+        let run_extras = EmitRunExtras {
+            text_stroke: run_stroke,
+            text_fill: run_fill,
+            text_shadow: &effective_text_shadow,
+        };
+        #[cfg(not(feature = "abi-v2"))]
+        let run_extras = EmitRunExtras {
+            text_stroke: None,
+            text_fill: None,
+            _marker: core::marker::PhantomData,
+        };
         let opacity = clamp01(ctx.opacity * if distinct_own { style.opacity } else { 1.0 });
         let base_style_color = style.color;
         let input: &'a PlanInput<'a> = self.input;
@@ -1474,6 +1904,9 @@ impl<'a> Walker<'a> {
                 base_style_color,
                 node_id,
                 &clip_screen_opt,
+                &run_extras,
+                #[cfg(feature = "abi-v2")]
+                &mut self.text_shadows,
             )?;
             let next = run[RUN_NEXT_OFFSET];
             if next == RUN_ROW_NONE {
@@ -1502,6 +1935,8 @@ fn emit_run(
     base_style_color: [f64; 4],
     node_id: i32,
     clip_screen_opt: &Option<[f64; 4]>,
+    extras: &EmitRunExtras<'_>,
+    #[cfg(feature = "abi-v2")] text_shadow_rows: &mut Vec<f32>,
 ) -> Result<(), PlanError> {
     let run_rect_raw = [
         f32_bits_to_f64(run[0]),
@@ -1575,7 +2010,9 @@ fn emit_run(
             f32_bits_to_f64(grow[10]),
             f32_bits_to_f64(grow[11]),
         ];
-        let base = if (glyph_flags & GLYPH_FLAG_HAS_COLOR) != 0
+        let base = if let Some(fill) = extras.text_fill {
+            clamp_color4(fill)
+        } else if (glyph_flags & GLYPH_FLAG_HAS_COLOR) != 0
             && glyph_color_raw.iter().all(|v| v.is_finite())
         {
             clamp_color4(glyph_color_raw)
@@ -1613,7 +2050,7 @@ fn emit_run(
             f32_bits_to_f64(grow[17]),
             f32_bits_to_f64(grow[18]),
         ];
-        let text_stroke = if stroke_width.is_finite()
+        let glyph_stroke = if stroke_width.is_finite()
             && stroke_width > 0.0
             && stroke_color_raw.iter().all(|v| v.is_finite())
         {
@@ -1634,6 +2071,28 @@ fn emit_run(
             }
         } else {
             None
+        };
+        let text_stroke = match glyph_stroke {
+            Some(stroke) => Some(stroke),
+            None => match extras.text_stroke.as_ref() {
+                Some(stroke)
+                    if stroke.width.is_finite()
+                        && stroke.width > 0.0
+                        && stroke.color.iter().all(|v| v.is_finite()) =>
+                {
+                    let mut sc = clamp_color4(stroke.color);
+                    sc[3] = clamp01(sc[3] * opacity);
+                    if sc[3] > 0.0 {
+                        Some(Stroke {
+                            width: stroke.width,
+                            color: sc,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
         };
 
         items.push(Item {
@@ -1666,6 +2125,27 @@ fn emit_run(
             #[cfg(feature = "abi-v2")]
             clip_shape: None,
         });
+        #[cfg(feature = "abi-v2")]
+        if !extras.text_shadow.is_empty() {
+            let item_index = (items.len() - 1) as f64;
+            for layer in extras.text_shadow {
+                let alpha = clamp01(layer.color[3] * opacity);
+                if alpha > 0.0 {
+                    for value in [
+                        item_index,
+                        layer.x,
+                        layer.y,
+                        layer.blur,
+                        layer.color[0],
+                        layer.color[1],
+                        layer.color[2],
+                        alpha,
+                    ] {
+                        text_shadow_rows.push(out_f32(value));
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1759,6 +2239,10 @@ fn build_plan_inner<'a>(
             grad_table: None,
             #[cfg(feature = "abi-v2")]
             clip_table: None,
+            #[cfg(feature = "abi-v2")]
+            draw_items: Vec::new(),
+            #[cfg(feature = "abi-v2")]
+            text_shadows: Vec::new(),
         });
     }
     for i in 0..node_count {
@@ -1812,6 +2296,10 @@ fn build_plan_inner<'a>(
         visited: vec![false; node_count],
         items: Vec::new(),
         grad_table: GradientTableBuilder::new(),
+        #[cfg(feature = "abi-v2")]
+        text_shadows: Vec::new(),
+        #[cfg(feature = "abi-v2")]
+        subtree_filter_trigger_memo: vec![None; node_count],
     };
     let root_ctx = WalkCtx {
         clip_layout: None,
@@ -1819,11 +2307,19 @@ fn build_plan_inner<'a>(
         parent_style_row: None,
         parent_rect: None,
         depth: 0,
+        #[cfg(feature = "abi-v2")]
+        inherited_text_stroke: None,
+        #[cfg(feature = "abi-v2")]
+        inherited_text_fill: None,
+        #[cfg(feature = "abi-v2")]
+        inherited_text_shadow: Vec::new(),
     };
     walker.visit(0, &root_ctx)?;
     let grad_table = walker.grad_table.build();
     #[cfg(feature = "abi-v2")]
     let mut items = walker.items;
+    #[cfg(feature = "abi-v2")]
+    let text_shadows = walker.text_shadows;
     #[cfg(feature = "abi-v2")]
     let clip_table = {
         let mut builder = ClipTableBuilder::new();
@@ -1842,6 +2338,17 @@ fn build_plan_inner<'a>(
             None
         }
     };
+    #[cfg(feature = "abi-v2")]
+    let draw_items: Vec<u32> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            !(item.kind == crate::KIND_BACKDROP_BLUR
+                || (item.kind == crate::KIND_LAYER_QUAD
+                    && item.role == crate::ROLE_CODE_FILTER))
+        })
+        .map(|(index, _)| index as u32)
+        .collect();
     Ok(PlanOutput {
         #[cfg(feature = "abi-v2")]
         items,
@@ -1850,6 +2357,10 @@ fn build_plan_inner<'a>(
         grad_table,
         #[cfg(feature = "abi-v2")]
         clip_table,
+        #[cfg(feature = "abi-v2")]
+        draw_items,
+        #[cfg(feature = "abi-v2")]
+        text_shadows,
     })
 }
 
