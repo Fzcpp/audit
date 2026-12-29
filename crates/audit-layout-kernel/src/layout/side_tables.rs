@@ -263,61 +263,101 @@ impl V2SideTables {
 
     /// Deterministic content hash used by `V2AbiSession::state_hash`.
     pub(crate) fn state_hash(&self) -> u64 {
-        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-        const FNV_PRIME: u64 = 0x100_0000_01b3;
-        fn hash_u32(hash: &mut u64, value: u32) {
-            for byte in value.to_le_bytes() {
-                *hash ^= u64::from(byte);
-                *hash = hash.wrapping_mul(FNV_PRIME);
-            }
-        }
-        fn hash_opt(hash: &mut u64, value: Option<&str>) {
-            match value {
-                None => hash_u32(hash, 0),
-                Some(text) => {
-                    hash_u32(hash, 1);
-                    hash_u32(hash, text.len() as u32);
-                    for byte in text.as_bytes() {
-                        *hash ^= u64::from(*byte);
-                        *hash = hash.wrapping_mul(FNV_PRIME);
-                    }
-                }
-            }
-        }
-        let mut hash = FNV_OFFSET;
-        hash_u32(&mut hash, self.styles.len() as u32);
+        let mut hash = SIDE_HASH_OFFSET;
+        side_hash_u32(&mut hash, self.styles.len() as u32);
         for (&style_id, style) in &self.styles {
-            hash_u32(&mut hash, style_id);
-            hash_opt(&mut hash, style.display_override);
-            hash_opt(&mut hash, style.grid.template_columns.as_deref());
-            hash_opt(&mut hash, style.grid.template_rows.as_deref());
-            hash_opt(&mut hash, style.grid.auto_columns.as_deref());
-            hash_opt(&mut hash, style.grid.auto_rows.as_deref());
-            hash_opt(&mut hash, style.grid.auto_flow.as_deref());
-            hash_opt(&mut hash, style.grid.column_start.as_deref());
-            hash_opt(&mut hash, style.grid.column_end.as_deref());
-            hash_opt(&mut hash, style.grid.row_start.as_deref());
-            hash_opt(&mut hash, style.grid.row_end.as_deref());
-            hash_opt(&mut hash, style.grid.template_areas.as_deref());
-            hash_opt(&mut hash, style.grid.area.as_deref());
-            hash_opt(&mut hash, style.table.table_layout);
-            hash_opt(&mut hash, style.table.border_collapse);
-            hash_opt(&mut hash, style.table.border_spacing.as_deref());
-            hash_opt(&mut hash, style.table.caption_side);
-            hash_opt(&mut hash, style.table.empty_cells);
-            hash_opt(&mut hash, style.text_overflow);
-            match style.ellipsis_advance {
-                None => hash_u32(&mut hash, 0),
-                Some(value) => {
-                    hash_u32(&mut hash, 1);
-                    hash_u32(&mut hash, value.to_bits());
-                }
-            }
-            hash_u32(&mut hash, style.transform_pct_flags);
-            hash_opt(&mut hash, style.vertical_align.as_deref());
+            side_hash_u32(&mut hash, style_id);
+            side_hash_style(&mut hash, style);
         }
         hash
     }
+
+    /// 单 style_id 的确定性侧表内容哈希（缺失与存在空记录哈希不同）。
+    /// 供 `V2StyleTableCache` 做逐 style 侧表失效判定：侧表整体变化后，只有内容哈希
+    /// 改变的 style_id 需要重新解码。
+    pub(crate) fn style_hash(&self, style_id: u32) -> u64 {
+        let mut hash = SIDE_HASH_OFFSET;
+        side_hash_u32(&mut hash, style_id);
+        match self.styles.get(&style_id) {
+            None => side_hash_u32(&mut hash, 0),
+            Some(style) => {
+                side_hash_u32(&mut hash, 1);
+                side_hash_style(&mut hash, style);
+            }
+        }
+        hash
+    }
+
+    /// 两个侧表之间内容不同的 style_id（含新增/删除），升序确定性返回。
+    pub(crate) fn changed_style_ids(&self, other: &V2SideTables) -> Vec<u32> {
+        let mut changed: Vec<u32> = Vec::new();
+        for (&style_id, style) in &self.styles {
+            if other.styles.get(&style_id) != Some(style) {
+                changed.push(style_id);
+            }
+        }
+        for &style_id in other.styles.keys() {
+            if !self.styles.contains_key(&style_id) {
+                changed.push(style_id);
+            }
+        }
+        changed.sort_unstable();
+        changed
+    }
+}
+
+const SIDE_HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const SIDE_HASH_PRIME: u64 = 0x100_0000_01b3;
+
+fn side_hash_u32(hash: &mut u64, value: u32) {
+    for byte in value.to_le_bytes() {
+        *hash ^= u64::from(byte);
+        *hash = hash.wrapping_mul(SIDE_HASH_PRIME);
+    }
+}
+
+fn side_hash_opt(hash: &mut u64, value: Option<&str>) {
+    match value {
+        None => side_hash_u32(hash, 0),
+        Some(text) => {
+            side_hash_u32(hash, 1);
+            side_hash_u32(hash, text.len() as u32);
+            for byte in text.as_bytes() {
+                *hash ^= u64::from(*byte);
+                *hash = hash.wrapping_mul(SIDE_HASH_PRIME);
+            }
+        }
+    }
+}
+
+fn side_hash_style(hash: &mut u64, style: &V2SideStyle) {
+    side_hash_opt(hash, style.display_override);
+    side_hash_opt(hash, style.grid.template_columns.as_deref());
+    side_hash_opt(hash, style.grid.template_rows.as_deref());
+    side_hash_opt(hash, style.grid.auto_columns.as_deref());
+    side_hash_opt(hash, style.grid.auto_rows.as_deref());
+    side_hash_opt(hash, style.grid.auto_flow.as_deref());
+    side_hash_opt(hash, style.grid.column_start.as_deref());
+    side_hash_opt(hash, style.grid.column_end.as_deref());
+    side_hash_opt(hash, style.grid.row_start.as_deref());
+    side_hash_opt(hash, style.grid.row_end.as_deref());
+    side_hash_opt(hash, style.grid.template_areas.as_deref());
+    side_hash_opt(hash, style.grid.area.as_deref());
+    side_hash_opt(hash, style.table.table_layout);
+    side_hash_opt(hash, style.table.border_collapse);
+    side_hash_opt(hash, style.table.border_spacing.as_deref());
+    side_hash_opt(hash, style.table.caption_side);
+    side_hash_opt(hash, style.table.empty_cells);
+    side_hash_opt(hash, style.text_overflow);
+    match style.ellipsis_advance {
+        None => side_hash_u32(hash, 0),
+        Some(value) => {
+            side_hash_u32(hash, 1);
+            side_hash_u32(hash, value.to_bits());
+        }
+    }
+    side_hash_u32(hash, style.transform_pct_flags);
+    side_hash_opt(hash, style.vertical_align.as_deref());
 }
 
 struct Cursor<'a> {
@@ -1116,5 +1156,36 @@ mod tests {
             parse_side_tables_words(&bad_valign_value),
             Err(SideTableError::InvalidF32("vertical_align"))
         );
+    }
+
+    #[test]
+    fn style_hash_and_changed_style_ids_are_per_style_and_deterministic() {
+        let stream_a = build_stream(&[
+            (1, vec![(SIDE_FIELD_GRID_AUTO_FLOW, vec![0])]),
+            (4, vec![(SIDE_FIELD_TABLE_LAYOUT, vec![1])]),
+        ]);
+        let stream_b = build_stream(&[
+            (1, vec![(SIDE_FIELD_GRID_AUTO_FLOW, vec![0])]),
+            (4, vec![(SIDE_FIELD_TABLE_LAYOUT, vec![2])]),
+            (7, vec![(SIDE_FIELD_DISPLAY_OVERRIDE, vec![SIDE_DISPLAY_NONE])]),
+        ]);
+        let stream_empty = build_stream(&[]);
+        let tables_a = parse_side_tables_words(&stream_a).unwrap();
+        let tables_b = parse_side_tables_words(&stream_b).unwrap();
+        let tables_empty = parse_side_tables_words(&stream_empty).unwrap();
+
+        assert_eq!(tables_a.style_hash(1), tables_b.style_hash(1));
+        assert_ne!(tables_a.style_hash(4), tables_b.style_hash(4));
+        assert_ne!(tables_a.style_hash(7), tables_b.style_hash(7));
+        assert_eq!(tables_empty.style_hash(1), tables_empty.style_hash(1));
+        assert_ne!(tables_a.style_hash(1), tables_a.style_hash(4));
+        assert_ne!(tables_empty.style_hash(1), tables_b.style_hash(7));
+        assert_ne!(tables_a.state_hash(), tables_b.state_hash());
+
+        assert_eq!(tables_a.changed_style_ids(&tables_b), vec![4, 7]);
+        assert_eq!(tables_b.changed_style_ids(&tables_a), vec![4, 7]);
+        assert_eq!(tables_a.changed_style_ids(&tables_a), Vec::<u32>::new());
+        assert_eq!(tables_a.changed_style_ids(&tables_empty), vec![1, 4]);
+        assert_eq!(tables_empty.changed_style_ids(&tables_b), vec![1, 4, 7]);
     }
 }
