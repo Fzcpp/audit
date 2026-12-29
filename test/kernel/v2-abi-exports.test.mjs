@@ -411,14 +411,36 @@ test('air_layout handles, pointer guards and structured error codes never trap',
     ERR_NULL_POINTER,
   );
 
-  // Input scratch: grows with rounding and stays 4-byte aligned.
+  // Input staging: shared audit-arena Layout slot, capacity rounds to 64 B,
+  // the pointer is the slot base, and anything above the 64 MiB cap fails
+  // closed with a null pointer instead of silently clamping.
+  const capacityBefore = api.air_layout_input_capacity() >>> 0;
+  assert.equal(capacityBefore % 64, 0);
+
   const p1 = api.air_layout_input_ensure_capacity(37);
   assert.notEqual(p1, 0);
-  assert.equal(p1 % 4, 0);
+  assert.equal(p1 % 64, 0);
   assert.ok(api.air_layout_input_capacity() >= 37);
   const p2 = api.air_layout_input_ptr();
   assert.equal(p2, p1);
-  assert.equal(p2 % 4, 0);
+  assert.equal(p2 % 64, 0);
+
+  // Growth rounds capacity up to the next 64-byte boundary.
+  const p3 = api.air_layout_input_ensure_capacity(capacityBefore + 1);
+  assert.notEqual(p3, 0);
+  assert.equal(p3 % 64, 0);
+  assert.equal(api.air_layout_input_capacity(), capacityBefore + 64);
+  assert.equal(api.air_layout_input_ptr(), p3);
+
+  // Smaller re-stage reuses the slot (same base, capacity unchanged).
+  const p4 = api.air_layout_input_ensure_capacity(16);
+  assert.equal(p4, p3);
+  assert.equal(api.air_layout_input_capacity(), capacityBefore + 64);
+
+  // Above the 64 MiB arena cap: null pointer, no silent clamp, slot untouched.
+  assert.equal(api.air_layout_input_ensure_capacity(64 * 1024 * 1024 + 1) >>> 0, 0);
+  assert.equal(api.air_layout_input_capacity(), capacityBefore + 64);
+  assert.equal(api.air_layout_input_ptr(), p3);
 
   api.air_layout_session_free(h1);
   api.air_layout_session_free(h2);
