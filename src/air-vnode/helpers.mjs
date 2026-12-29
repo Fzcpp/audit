@@ -50,6 +50,44 @@ export function parseClassTokenList(className) {
   return parseClassList(String(className));
 }
 /**
+ * 零分配 class token 命中（M82 round 3）：`parseClassTokenList` 的谓词直查版。
+ * 两路与既有查询口径逐字一致、互为 oracle：
+ * - 元素携带 `_cls` 数组（VElement 路径）：查询串手动扫 ASCII 空白分词，
+ *   每个 token 以线性扫 `_cls` 查命中（长度预筛），免分词数组/Set 与逐节点闭包；
+ * - 否则回退 `parseClassTokenList` + 逐 token `classList.contains`
+ *   （外部假节点语义，与 getElementsByClassName 旧 fallback 同口径）。
+ * 查询串 coercion 与 parseClassTokenList 同口径（DOMString：null->"null"、
+ * undefined/缺失->"undefined"）；空分词恒 false。
+ */
+export function classTokensMatch(el, className) {
+  const s = String(className);
+  const clsArr = el && el._cls;
+  if (Array.isArray(clsArr)) {
+    const n = s.length;
+    let i = 0;
+    let any = false;
+    while (i < n) {
+      while (i < n && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\f' || s[i] === '\r')) i++;
+      if (i >= n) break;
+      let j = i + 1;
+      while (j < n && s[j] !== ' ' && s[j] !== '\t' && s[j] !== '\n' && s[j] !== '\f' && s[j] !== '\r') j++;
+      any = true;
+      let found = false;
+      for (let k = 0; k < clsArr.length; k++) {
+        const cv = clsArr[k];
+        if (typeof cv === 'string' && cv.length === j - i && cv === s.slice(i, j)) { found = true; break; }
+      }
+      if (!found) return false;
+      i = j;
+    }
+    return any;
+  }
+  const tokens = parseClassList(s);
+  if (!tokens.length) return false;
+  // 与旧 getElementsByClassName fallback 逐字同口径（无 classList 时抛错）。
+  return tokens.every((tk) => el.classList.contains(tk));
+}
+/**
  * Tag-name upper-case match for the getElementsByTagName / bare-tag
  * querySelector fast paths (M63 r2, review P1-2). Base parity reads the
  * live tagName through JS toUpperCase, whose length-changing expansions

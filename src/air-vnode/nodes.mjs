@@ -126,7 +126,7 @@
  */
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
-  validateClassToken, parseClassList, parseClassTokenList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
+  validateClassToken, parseClassList, parseClassTokenList, classTokensMatch, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
   ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled, compareTreeOrder, tagUpperMatches,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
@@ -3145,9 +3145,7 @@ export class VFragment extends VNode {
     return getElementsByTagNameNSImpl(this, false, ns, localName);
   }
   getElementsByClassName(cls) {
-    const tokens = parseClassTokenList(cls); // M63
-    if (!tokens.length) return makeNodeList([]);
-    return makeNodeList(collectMatchingElements(this, false, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
+    return makeNodeList(collectMatchingElements(this, false, (e) => classTokensMatch(e, cls))); // M82 round 3
   }
 }
 
@@ -4067,9 +4065,7 @@ export class VElement extends VNode {
         return getElementsByTagNameNSImpl(this, false, ns, localName);
       };
       frag.getElementsByClassName = function (cls) {
-        const tokens = parseClassTokenList(cls); // M63
-        if (!tokens.length) return makeNodeList([]);
-        return makeNodeList(collectMatchingElements(this, false, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
+        return makeNodeList(collectMatchingElements(this, false, (e) => classTokensMatch(e, cls))); // M82 round 3
       };
       this._templateContent = frag;
     }
@@ -4586,9 +4582,7 @@ export class VElement extends VNode {
     return getElementsByTagNameNSImpl(this, false, ns, localName);
   }
   getElementsByClassName(cls) {
-    const tokens = parseClassTokenList(cls); // M63
-    if (!tokens.length) return makeNodeList([]);
-    return makeNodeList(collectMatchingElements(this, false, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
+    return makeNodeList(collectMatchingElements(this, false, (e) => classTokensMatch(e, cls))); // M82 round 3
   }
   matches(selector) { return matchesElement(this, selector); }
   closest(selector) {
@@ -4619,9 +4613,7 @@ export class VElement extends VNode {
         return getElementsByTagNameNSImpl(this, false, ns, localName);
       };
       tfrag.getElementsByClassName = function (cls) {
-        const tokens = parseClassTokenList(cls); // M63
-        if (!tokens.length) return makeNodeList([]);
-        return makeNodeList(collectMatchingElements(this, false, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
+        return makeNodeList(collectMatchingElements(this, false, (e) => classTokensMatch(e, cls))); // M82 round 3
       };
       copy._templateContent = tfrag;
     }
