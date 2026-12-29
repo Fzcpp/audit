@@ -26,7 +26,9 @@
  *     the layout namespace (assembly `layoutExports`). Explicit legacy
  *     options (`fontWasmBytes` / `fontWasmPackagePath` / `packagePath` /
  *     `wasmBytes` / `legacyTwoWasm`) keep the old standalone
- *     `audit_font_shaper.wasm` + `audit_layout_kernel.wasm` two-wasm loading.
+ *     `audit_font_shaper.wasm` + `audit_layout_kernel.wasm` two-wasm loading;
+ *     combining explicit core options with explicit legacy options fails closed
+ *     with WX_AIR_BOOT_WASM_SOURCE_CONFLICT (no silent precedence).
  *     Without face bytes (`fontFaces` / `faces` / `fontBytes`) and without an
  *     explicit `options.fontMetricsProvider` override the boot fails closed
  *     with WX_AIR_BOOT_FONT_REQUIRED instead of falling back to guessed
@@ -80,6 +82,7 @@ export const WX_AIR_BOOT_ERROR_CODES = Object.freeze({
   FONT_SHAPER_FAILED: 'WX_AIR_BOOT_FONT_SHAPER_FAILED',
   CORE_WASM_FAILED: 'WX_AIR_BOOT_CORE_WASM_FAILED',
   LAYOUT_WASM_FAILED: 'WX_AIR_BOOT_LAYOUT_WASM_FAILED',
+  WASM_SOURCE_CONFLICT: 'WX_AIR_BOOT_WASM_SOURCE_CONFLICT',
   PRECOMPILED_RULES_INVALID: 'WX_AIR_BOOT_PRECOMPILED_RULES_INVALID',
   KEYFRAMES_INVALID: 'WX_AIR_BOOT_KEYFRAMES_INVALID',
   ASSEMBLY_FAILED: 'WX_AIR_BOOT_ASSEMBLY_FAILED',
@@ -509,6 +512,8 @@ export async function createWxAirBoot(options = {}) {
     //    legacy mode (explicit fontWasmBytes / fontWasmPackagePath / packagePath /
     //    wasmBytes / legacyTwoWasm): standalone audit_font_shaper.wasm profile and
     //    standalone audit_layout_kernel.wasm loader, kept for explicit callers.
+    //    Explicit core options combined with explicit legacy options fail closed:
+    //    silent precedence would ignore one of the caller's wasm sources.
     const explicitLegacyFont = options.legacyTwoWasm === true
       || options.fontWasmBytes !== undefined
       || options.wasmBytes !== undefined
@@ -520,6 +525,12 @@ export async function createWxAirBoot(options = {}) {
       || options.coreWasmModule !== undefined
       || options.coreWasmBytes !== undefined
       || options.coreWasmPackagePath !== undefined;
+    if (hasCoreOption && explicitLegacyFont) {
+      throw new WxAirBootError(
+        'createWxAirBoot: explicit unified-core wasm options cannot be combined with explicit legacy two-wasm options (fontWasmPackagePath/fontWasmBytes/packagePath/wasmBytes/legacyTwoWasm)',
+        WX_AIR_BOOT_ERROR_CODES.WASM_SOURCE_CONFLICT,
+      );
+    }
     const coreMode = hasCoreOption || !explicitLegacyFont;
     let coreExports = null;
     let coreWasmMeta = null;

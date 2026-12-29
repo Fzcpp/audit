@@ -1488,6 +1488,25 @@ test('options validation and failure paths fail closed with structured errors an
   );
   assert.equal(liveTouchListeners(failLegacyMock.state), 0);
 
+  // Explicit core options combined with explicit legacy options fail closed
+  // (no silent core-over-legacy precedence) and release host subscriptions.
+  const conflictMock = createMockWx();
+  await assert.rejects(
+    createWxAirBoot({
+      wx: conflictMock.wx,
+      screenCanvas: conflictMock.state.screenCanvas,
+      html: UI_HTML,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+      coreWasmPackagePath: WX_AIR_CORE_WASM_PACKAGE_PATH,
+      fontWasmPackagePath: WX_AIR_FONT_PACKAGE_PATH,
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.WASM_SOURCE_CONFLICT,
+  );
+  assert.equal(conflictMock.state.wasmCalls.length, 0, 'conflicting wasm options must not instantiate anything');
+  assert.equal(liveTouchListeners(conflictMock.state), 0);
+  assert.equal(conflictMock.state.resizeHandlers.length, 0);
+
   // WebGL2 missing fails closed at assembly creation (no fallback context).
   const noGlMock = createMockWx({
     screenCanvas: {

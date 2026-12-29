@@ -16,7 +16,9 @@ import {
   WxBuildError,
   auditWasmStagingMode,
   buildWxPackage,
+  parseBuildWxArgs,
   planWxBuild,
+  runCli,
   validateAuditCoreArtifact,
 } from '../../tools/wx-build/build-wx.mjs';
 import { WX_ENTRY_AUDIT_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
@@ -427,11 +429,11 @@ test('M186 audit-wasm staging mode policy: core default, explicit legacy two-was
   assert.equal(auditWasmStagingMode({ engineEntry: 'engine/main.mjs' }), 'core');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: true }), 'core');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: 'core' }), 'core');
-  assert.equal(auditWasmStagingMode({ stageLegacyAuditWasm: true, engineBundle: true }), 'legacy-two-wasm');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: 'legacy-two-wasm' }), 'legacy-two-wasm');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: 'legacy' }), 'legacy-two-wasm');
-  // Explicit --wasm sources at the legacy canonical basenames select legacy mode.
-  assert.equal(auditWasmStagingMode({ wasmSources: ['host/audit_layout_kernel.wasm', 'host/audit_font_shaper.wasm'], engineBundle: true }), 'legacy-two-wasm');
+  // Explicit --wasm sources at the legacy canonical basenames select legacy
+  // mode for probe-only builds; audit_core.wasm(.br) basenames select core.
+  assert.equal(auditWasmStagingMode({ wasmSources: ['host/audit_layout_kernel.wasm', 'host/audit_font_shaper.wasm'] }), 'legacy-two-wasm');
   assert.equal(auditWasmStagingMode({ wasmSources: ['host/audit_core.wasm'], engineBundle: true }), 'core');
   assert.equal(auditWasmStagingMode({ wasmSources: ['host/audit_core.wasm.br'] }), 'core');
   // Legacy layout/font overrides select legacy mode; core override selects core mode.
@@ -442,6 +444,67 @@ test('M186 audit-wasm staging mode policy: core default, explicit legacy two-was
   assert.equal(auditWasmStagingMode({}), 'none');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: false, engineBundle: true }), 'none');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: 'never', engineBundle: true }), 'none');
+});
+
+test('M186 r1 legacy two-wasm staging is rejected fail-closed with an engine bundle (policy/plan/CLI)', () => {
+  const isReject = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE';
+  // Every legacy-selecting option combination is rejected when an engine bundle is requested.
+  for (const opts of [
+    { stageLegacyAuditWasm: true, engineBundle: true },
+    { stageLegacyAuditWasm: true, engineEntry: 'engine/main.mjs' },
+    { stageAuditWasm: 'legacy-two-wasm', engineBundle: true },
+    { stageAuditWasm: 'legacy', engineEntry: 'engine/main.mjs' },
+    { auditWasmOverrides: { layout: 'x.wasm' }, engineBundle: true },
+    { wasmSources: ['host/audit_layout_kernel.wasm'], engineBundle: true },
+    { wasmSources: ['host/audit_layout_kernel.wasm', 'host/audit_font_shaper.wasm'], engineBundle: true },
+  ]) {
+    assert.throws(() => auditWasmStagingMode(opts), isReject, JSON.stringify(opts));
+  }
+  // Core mode / opt-out combinations remain accepted with an engine bundle.
+  assert.equal(auditWasmStagingMode({ stageAuditWasm: 'core', engineBundle: true }), 'core');
+  assert.equal(auditWasmStagingMode({ stageAuditWasm: false, engineBundle: true, stageLegacyAuditWasm: true }), 'none');
+
+  withTempDir('m186-legacy-engine-bundle-', (tmp) => {
+    assert.throws(
+      () => planWxBuild({
+        cwd: tmp,
+        synthetic: true,
+        gameId: 'audit-smoke',
+        engineBundle: true,
+        stageLegacyAuditWasm: true,
+      }),
+      isReject,
+      'plan must reject legacy two-wasm staging with an engine bundle before any write',
+    );
+    assert.throws(
+      () => planWxBuild({
+        cwd: tmp,
+        synthetic: true,
+        gameId: 'audit-smoke',
+        engineEntry: 'engine/main.mjs',
+        auditWasmOverrides: { layout: 'x.wasm' },
+      }),
+      isReject,
+    );
+    assert.equal(fs.existsSync(path.join(tmp, 'out')), false, 'rejected plan must not create output');
+    assert.equal(fs.existsSync(path.join(tmp, 'wx-build.marker.json')), false);
+  });
+
+  // CLI parse-time usage error (exit 2) for --legacy-two-wasm + engine bundle.
+  assert.throws(
+    () => parseBuildWxArgs(['--synthetic', '--game', 'audit-smoke', '--engine-bundle', '--legacy-two-wasm']),
+    /--legacy-two-wasm cannot be combined/,
+  );
+  assert.throws(
+    () => parseBuildWxArgs(['--synthetic', '--legacy-two-wasm', '--engine-entry', 'engine/main.mjs']),
+    /--legacy-two-wasm cannot be combined/,
+  );
+  const streams = { stdout: { write() {} }, stderr: { write() {} } };
+  assert.equal(
+    runCli(['--synthetic', '--game', 'audit-smoke', '--engine-bundle', '--legacy-two-wasm'], { ...streams, cwd: os.tmpdir() }),
+    2,
+    'CLI must exit 2 (usage error) for the rejected combination',
+  );
 });
 
 test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / bad ABI / br mismatch / corrupt br fail closed', () => {

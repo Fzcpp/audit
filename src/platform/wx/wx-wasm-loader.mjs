@@ -985,8 +985,10 @@ export function coreWasmBrPath(cleanPath) {
 
 // Validate the unified core ABI probes fail-closed: `air_core_abi_version()`
 // must return 1 and `air_core_capabilities()` a known bitmask (reserved bit 0
-// clear, no bits outside 0x7e). Mirrors src/air-kernel-core/capability-router
-// rules; callers that need a namespace bit still gate on the returned mask.
+// clear, no bits outside 0x7e) carrying both the layout (0x2) and font (0x10)
+// capability bits the wx boot path relies on (mirrors build-wx
+// validateAuditCoreArtifact, font-core-adapter and layout-options requirements;
+// callers that need an extra namespace bit still gate on the returned mask).
 export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
   const fail = (why, details = {}) => new WxWasmLoaderError(
     `verifyCoreWasmAbi(${label}): ${why}`,
@@ -1024,6 +1026,9 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
   if ((mask & ~WX_WASM_CORE_CAPABILITY_MASK) !== 0) {
     throw fail(`air_core_capabilities() carries unknown bits (mask ${mask}; known mask 0x7e)`);
   }
+  if ((mask & 0x12) !== 0x12) {
+    throw fail(`air_core_capabilities() mask ${mask} lacks the required layout(0x2)/font(0x10) capability bits`);
+  }
   return { abiVersion: version, capabilities: mask };
 }
 
@@ -1033,13 +1038,18 @@ export function verifyCoreWasmAbi(exportsObj, label = 'audit-core') {
 //   - options.packagePath (default WX_ENTRY_AUDIT_CORE_WASM_PATHS.core)
 //   - options.brPackagePath (explicit .wasm.br twin; default `${path}.br`)
 //   - options.brFallback (default true; skipped for explicit `.wasm.br` input,
-//     `bytes` input, `mode: 'bytes'`, or injected instantiateWxWasmFn? no —
-//     injected fn receives both candidate paths)
+//     `bytes` input or `mode: 'bytes'`; an injected instantiateWxWasmFn
+//     receives both candidate paths)
 //   - options.instantiateWxWasmFn (test/integration injection)
+// `options.expectedExports` is rejected: the unified core is pinned to the
+// strict 112-export audit-core profile (no widening).
 // Success result: instantiateWxWasm result plus `corePath`, `coreBrFallback`,
 // `attemptedPaths`, `coreAbiVersion`, `capabilities`.
 export async function loadWxCoreWasm(options = {}) {
   if (!isPlainObject(options)) throw new TypeError('loadWxCoreWasm: options must be a plain object');
+  if (options.expectedExports !== undefined) {
+    throw optionError('options.expectedExports is not supported by loadWxCoreWasm: the unified core is pinned to the strict 112-export audit-core profile');
+  }
   const rawPath = options.packagePath !== undefined ? options.packagePath : WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
   const cleanPath = cleanPackageWasmPath(rawPath);
   if (options.brPackagePath !== undefined && options.brPackagePath !== null) {
@@ -1061,7 +1071,7 @@ export async function loadWxCoreWasm(options = {}) {
     throw optionError(`options.instantiateWxWasmFn must be a function, got ${describeValue(options.instantiateWxWasmFn)}`);
   }
   const loaderOptions = { profile: WX_WASM_CORE_PROFILE };
-  for (const key of ['host', 'hostKind', 'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'bytes', 'allowByteFallback', 'expectedExports']) {
+  for (const key of ['host', 'hostKind', 'byteHost', 'mode', 'imports', 'readBytes', 'fetch', 'bytes', 'allowByteFallback']) {
     if (options[key] !== undefined) loaderOptions[key] = options[key];
   }
   const brFallbackEnabled = options.brFallback !== false

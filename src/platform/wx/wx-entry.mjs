@@ -698,20 +698,35 @@ export function createWxEntry(options = {}) {
     airOptions.html = html;
     airOptions.fontFamily = fontFamily;
     if (fontFaces !== undefined) airOptions.fontFaces = fontFaces;
-    // M186: single unified core is the default wasm boot source. An explicit
-    // legacy `fontWasmPackagePath` (optionally paired with
-    // `layoutWasmPackagePath`) keeps the old two-wasm loading path for callers
-    // that still inject standalone artifacts; otherwise the core path is used.
-    airOptions.coreWasmPackagePath = bootOptions.coreWasmPackagePath !== undefined && bootOptions.coreWasmPackagePath !== null
-      ? bootOptions.coreWasmPackagePath
-      : WX_ENTRY_DEFAULT_CORE_WASM_PATH;
-    if (bootOptions.fontWasmPackagePath !== undefined && bootOptions.fontWasmPackagePath !== null) {
-      airOptions.fontWasmPackagePath = bootOptions.fontWasmPackagePath;
-      airOptions.layoutWasmPackagePath = bootOptions.layoutWasmPackagePath !== undefined && bootOptions.layoutWasmPackagePath !== null
-        ? bootOptions.layoutWasmPackagePath
-        : WX_ENTRY_AUDIT_WASM_PATHS.layout;
-    } else if (bootOptions.layoutWasmPackagePath !== undefined && bootOptions.layoutWasmPackagePath !== null) {
-      airOptions.layoutWasmPackagePath = bootOptions.layoutWasmPackagePath;
+    // M186: single unified core is the default wasm boot source. Explicit
+    // legacy wasm options (`fontWasmPackagePath` / `layoutWasmPackagePath` /
+    // `legacyTwoWasm` / raw bytes) keep the old two-wasm loading path for
+    // callers that still inject standalone artifacts; in that case the default
+    // core path must NOT be injected — wx-air-boot gives an explicit core
+    // option precedence over legacy options, so forwarding a defaulted core
+    // path alongside an explicit legacy font path would silently ignore the
+    // legacy path. An explicit core path combined with explicit legacy options
+    // is rejected fail-closed instead of silently preferring one source.
+    const explicitCoreWasmPath = bootOptions.coreWasmPackagePath !== undefined && bootOptions.coreWasmPackagePath !== null;
+    const explicitLegacyFontPath = bootOptions.fontWasmPackagePath !== undefined && bootOptions.fontWasmPackagePath !== null;
+    const explicitLegacyLayoutPath = bootOptions.layoutWasmPackagePath !== undefined && bootOptions.layoutWasmPackagePath !== null;
+    const explicitLegacyWasm = explicitLegacyFontPath
+      || explicitLegacyLayoutPath
+      || bootOptions.legacyTwoWasm === true
+      || (bootOptions.fontWasmBytes !== undefined && bootOptions.fontWasmBytes !== null)
+      || (bootOptions.wasmBytes !== undefined && bootOptions.wasmBytes !== null)
+      || (bootOptions.packagePath !== undefined && bootOptions.packagePath !== null);
+    if (explicitCoreWasmPath && explicitLegacyWasm) {
+      throw new WxEntryError(
+        `bootGame(${subName}): explicit coreWasmPackagePath cannot be combined with legacy wasm options (fontWasmPackagePath/layoutWasmPackagePath/legacyTwoWasm/fontWasmBytes)`,
+        'WX_ENTRY_WASM_SOURCE_CONFLICT',
+      );
+    }
+    if (explicitLegacyWasm) {
+      airOptions.fontWasmPackagePath = explicitLegacyFontPath ? bootOptions.fontWasmPackagePath : WX_ENTRY_DEFAULT_FONT_WASM_PATH;
+      airOptions.layoutWasmPackagePath = explicitLegacyLayoutPath ? bootOptions.layoutWasmPackagePath : WX_ENTRY_AUDIT_WASM_PATHS.layout;
+    } else {
+      airOptions.coreWasmPackagePath = explicitCoreWasmPath ? bootOptions.coreWasmPackagePath : WX_ENTRY_DEFAULT_CORE_WASM_PATH;
     }
     let controller;
     try {

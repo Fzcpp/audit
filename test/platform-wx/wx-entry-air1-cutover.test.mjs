@@ -11,7 +11,9 @@
 // (b) vm execution with codeGeneration { strings: false, wasm: true }: engine
 //     bundle + generated launcher + createWxEntry().bootGame() boot
 //     createWxAirBoot on one VirtualDocument, render frames with drawCalls > 0
-//     and dispose cleanly;
+//     and dispose cleanly; (b5) explicit legacy fontWasmPackagePath composes
+//     through createWxEntry().bootGame() + real createWxAirBoot on a host that
+//     only ships the standalone layout/font wasm (no unified core);
 // (c) static & runtime proof the legacy mountir chain is gone (bundle source,
 //     module list, wx-entry source contain no mountPipeline / wx-mount-pipeline
 //     / prototypes/mountir / font-shaper-rs / text-l1 / kernel-session / ir-wx);
@@ -1356,5 +1358,59 @@ test('M1491 (b4) subpackage factory boots AIR1 via global engine slot without cr
       controller.dispose();
     }
     assert.equal(liveTouchListeners(env.state), 0);
+  });
+});
+
+test('M186 r1 (b5) explicit legacy fontWasmPackagePath composes through createWxEntry().bootGame() and real createWxAirBoot on a legacy-only host', async () => {
+  await withTempDir('m186-cutover-legacy-', async (tmp) => {
+    const { built, bundleSrc, files } = buildCutoverFixture(tmp);
+    assert.equal(built.gate.pass, true, JSON.stringify(built.gate.failures));
+    // Legacy-only package: the unified core is absent; only the standalone
+    // layout + font wasm exist at their canonical audit-wasm package paths.
+    const legacyFiles = new Map(files);
+    legacyFiles.delete(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
+    legacyFiles.delete(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr);
+    legacyFiles.set(WX_ENTRY_AUDIT_WASM_PATHS.font, new Uint8Array(fs.readFileSync(FONT_WASM_PATH)));
+    legacyFiles.set(WX_ENTRY_AUDIT_WASM_PATHS.layout, new Uint8Array(fs.readFileSync(LAYOUT_WASM_PATH)));
+
+    const env = createCutoverWxEnv({ files: legacyFiles, autoSuccess: true });
+    const sandbox = {
+      console: { log: () => undefined, error: () => undefined },
+      module: { exports: {} },
+      exports: {},
+      wx: env.wx,
+    };
+    const ctx = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: true } });
+    prepareVmContext(sandbox, ctx, env);
+    vm.runInContext(bundleSrc, ctx, { filename: 'audit-engine/game.js' });
+    const engine = sandbox[ENGINE_BUNDLE_GLOBAL_KEY];
+    const entry = engine.createWxEntry({
+      wx: env.wx,
+      subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
+    });
+    await entry.loadSubpackage('audit-smoke');
+    const controller = await entry.bootGame('audit-smoke', {
+      fontPath: 'fonts/ui.ttf',
+      fontWasmPackagePath: WX_ENTRY_AUDIT_WASM_PATHS.font,
+    });
+    try {
+      assert.equal(controller.coreWasm, null, 'explicit legacy option must not load the unified core');
+      assert.equal(controller.fontWasm.profile, 'audit-font-shaper');
+      assert.equal(controller.fontWasm.path, WX_ENTRY_AUDIT_WASM_PATHS.font);
+      assert.equal(controller.fontWasm.exportCount, 18);
+      assert.equal(controller.fontWasm.openedFaces.length, 1);
+      assert.deepEqual(
+        env.state.wasmCalls.slice().sort(),
+        [WX_ENTRY_AUDIT_WASM_PATHS.font, WX_ENTRY_AUDIT_WASM_PATHS.layout].sort(),
+        'legacy path must instantiate both standalone wasm modules and never attempt the core',
+      );
+      const frame = controller.renderFrame(16);
+      assert.equal(frame.rendered, true, JSON.stringify(frame));
+      assert.ok(frame.drawCalls >= 1, `drawCalls must be > 0, got ${frame.drawCalls}`);
+    } finally {
+      controller.dispose();
+    }
+    assert.equal(liveTouchListeners(env.state), 0);
+    assert.equal(env.state.resizeHandlers.length, 0);
   });
 });

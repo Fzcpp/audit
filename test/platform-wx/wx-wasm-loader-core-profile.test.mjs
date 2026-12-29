@@ -426,6 +426,9 @@ test('M186 verifyCoreWasmAbi pins version 1 and the known 0x7e capability mask f
     ['zero version', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { abi: 0 })],
     ['reserved bit 0', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x7f })],
     ['unknown high bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x17e })],
+    ['missing layout bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x10 })],
+    ['missing font bit', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x02 })],
+    ['zero mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 0x00 })],
     ['non-integer mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: 1.5 })],
     ['string mask', makeCoreMockExports(AUDIT_CORE_REQUIRED_EXPORTS, { caps: '0x7e' })],
   ];
@@ -499,6 +502,13 @@ test('M186 loadWxCoreWasm loads plain, falls back to .wasm.br once, and fails cl
       && Array.isArray(e.attempts) && e.attempts.length === 2 && e.attempts.every((a) => a.ok === false),
   );
   assert.deepEqual(failCalls, ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br']);
+
+  // expectedExports cannot widen the strict 112-export audit-core profile: the
+  // option is rejected fail-closed before any instantiate attempt.
+  await assert.rejects(
+    () => loadWxCoreWasm({ expectedExports: ['custom_export'], host: { instantiate() { throw new Error('must not instantiate'); } } }),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.INVALID_OPTIONS,
+  );
 
   // ABI/export validation failures on the plain path are NEVER masked by the .br retry.
   const noRetryCalls = [];

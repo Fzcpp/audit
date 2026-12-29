@@ -27,6 +27,10 @@
 //   --wasm-out 时落到 audit-wasm 子包规范路径（M186/M1491），其它 basename 保持历史
 //   主包路径。默认 staging 只产出统一核心对 audit_core.wasm + .wasm.br，并在 plan
 //   阶段 fail-closed 校验 112 exports / 0 imports / core ABI / br 孪生逐字节一致。
+//   legacy 双 wasm staging 仅限无引擎 bundle 的 probe-only 构建：与
+//   --engine-bundle/--engine-entry 的组合在 CLI 解析与 plan 阶段 fail-closed 拒绝
+//   （WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE），因为预热与生成启动器
+//   只加载统一核心路径。
 // - 带引擎 bundle 时游戏分包加载成功回调里经 engine.createWxEntry(...).bootGame()
 //   走共享 AIR1 单文档树栈（读取 bakery template.html + 可选包内字体），渲染首帧并
 //   输出 `[audit-wx-engine] air boot ok game=<id> drawCalls=... stack=air1`，失败
@@ -1899,9 +1903,12 @@ function explicitWasmSourceBasenames(options) {
 // load), explicit stageAuditWasm:true / 'core', and core override options.
 // Legacy two-wasm staging requires the explicit
 // stageLegacyAuditWasm:true / stageAuditWasm:'legacy-two-wasm' / --legacy-two-wasm
-// switch, or a legacy layout/font override with no core override.
+// switch, or a legacy layout/font override with no core override. It is
+// rejected fail-closed (WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE) when an
+// engine bundle is requested: the shared engine prewarm and generated launcher
+// load only the unified audit_core.wasm(+.wasm.br) pair.
 // Explicit opt-outs: stageAuditWasm === false (or legacy 'never').
-export function auditWasmStagingMode(options = {}) {
+function computeAuditWasmStagingMode(options) {
   if (options.stageAuditWasm === false || options.stageAuditWasm === 'never') return 'none';
   if (options.stageLegacyAuditWasm === true
     || options.stageAuditWasm === 'legacy-two-wasm'
@@ -1922,6 +1929,17 @@ export function auditWasmStagingMode(options = {}) {
   if (srcNames.includes('audit_layout_kernel.wasm') || srcNames.includes('audit_font_shaper.wasm')) return 'legacy-two-wasm';
   if (hasEngineBundleIntent(options)) return 'core';
   return 'none';
+}
+
+export function auditWasmStagingMode(options = {}) {
+  const mode = computeAuditWasmStagingMode(options);
+  if (mode === 'legacy-two-wasm' && hasEngineBundleIntent(options)) {
+    throw new WxBuildError(
+      'legacy two-wasm audit staging (--legacy-two-wasm / stageLegacyAuditWasm / legacy layout+font overrides or --wasm basenames) cannot be combined with an engine bundle (--engine-bundle / --engine-entry): the shared engine prewarm and generated launcher load only the unified audit_core.wasm + audit_core.wasm.br twin',
+      'WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE',
+    );
+  }
+  return mode;
 }
 
 export function auditWasmStagingForBuild(options = {}) {
@@ -3134,6 +3152,13 @@ export function parseBuildWxArgs(argv) {
   if (options.engineEntry && options.engineBundle !== false) {
     throw new Error('specify only one of --engine-entry and --engine-bundle');
   }
+  // M186 r1 P1: 引擎 bundle 的 prewarm 与生成启动器只加载统一 audit_core.wasm(.br)，
+  // --legacy-two-wasm 与 --engine-bundle/--engine-entry 的组合在 CLI 解析期即拒绝
+  // （usage error，exit 2）；planWxBuild/auditWasmStagingMode 对直接调用方同样
+  // fail-closed 抛 WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE。
+  if (options.stageLegacyAuditWasm && (options.engineBundle !== false || options.engineEntry)) {
+    throw new Error('option --legacy-two-wasm cannot be combined with --engine-bundle/--engine-entry: the engine bundle prewarm and generated launcher load only the unified audit_core.wasm + audit_core.wasm.br twin');
+  }
   if (options.wasmUrls.length > 0 && options.wasmSources.length > 0 && options.wasmUrls.length !== options.wasmSources.length) {
     throw new Error(`option --wasm-out must be given once per --wasm (got ${options.wasmUrls.length} destination(s) for ${options.wasmSources.length} source(s))`);
   }
@@ -3147,7 +3172,7 @@ export function parseBuildWxArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--site <dir>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--site <dir>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--legacy-two-wasm] [--force]',
     '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
     '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
     '',
@@ -3172,7 +3197,10 @@ export function usageText() {
     '(M186 single-core final form: default engine-bundle builds auto-stage',
     'ONLY audit_core.wasm + its .wasm.br twin and validate 112 exports / 0',
     'imports / core ABI / byte-identical br twin fail-closed in plan; legacy',
-    'two-wasm staging requires --legacy-two-wasm / stageLegacyAuditWasm:true;',
+    'two-wasm staging requires --legacy-two-wasm / stageLegacyAuditWasm:true and',
+    'is probe-only: it is rejected fail-closed when combined with an engine',
+    'bundle (--engine-bundle/--engine-entry), whose prewarm and generated',
+    'launcher load only the unified core;',
     'audit wasm never ships in the main package) and probed by the launcher;',
     'a single --wasm keeps the M288 semantics unchanged.',
     '--wasm-out pairs positionally with --wasm and must be given the same',
@@ -3254,7 +3282,8 @@ export function usageText() {
     'audit-engine subpackage (auto-executed bundle) and the audit-wasm',
     'subpackage (canonical staged single unified core audit_core.wasm +',
     'audit_core.wasm.br; legacy audit_layout_kernel.wasm +',
-    'audit_font_shaper.wasm only with --legacy-two-wasm), runs the shared',
+    'audit_font_shaper.wasm two-wasm staging is not supported with an engine',
+    'bundle and fails closed at plan/CLI time), runs the shared',
     'AIR1 engine-level zero-template boot prewarm (bootWxAuditEngine:',
     'wx-wasm-loader audit-core profile single instantiation of the',
     '112-export unified core; plain .wasm first, .wasm.br twin fallback,',
