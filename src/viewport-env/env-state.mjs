@@ -1924,10 +1924,7 @@ export function compileMediaQuery(mqString) {
   const text = coercibleQueryText(mqString);
   const key = text === null ? UNPRINTABLE_QUERY : text;
   if (queryCompileCache.has(key)) {
-    const hit = queryCompileCache.get(key);
-    queryCompileCache.delete(key);
-    queryCompileCache.set(key, hit);
-    return hit;
+    return queryCompileCache.get(key);
   }
   const compiled = compileMediaQueryUncached(key);
   Object.freeze(compiled);

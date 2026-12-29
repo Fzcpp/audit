@@ -410,7 +410,10 @@ function buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compi
 }
 
 function makePublicRecord(entry, envState) {
-  const currentMatches = entry.compiledQueries.map((c) => Boolean(c.evaluate(envState)));
+  const currentMatches = Array.isArray(entry.currentMatches)
+    && entry.currentMatches.length === entry.compiledQueries.length
+    ? entry.currentMatches.slice()
+    : entry.compiledQueries.map((c) => Boolean(c.evaluate(envState)));
   return {
     templateId: entry.templateId,
     envMask: entry.envMask,
@@ -659,6 +662,8 @@ export class EnvDependencyRegistry {
 
     const record = makePublicRecord(entry, this.envState);
     entry.record = record;
+    entry.currentMatches = record.mediaQueryMatches.slice();
+    entry.currentMatchesAll = entry.currentMatches;
     if (existing) this._unindexEntry(existing);
     this.templates.set(templateId, entry);
     this._indexEntry(entry);
@@ -953,8 +958,9 @@ export class EnvDependencyRegistry {
         unaffectedCount += 1;
         continue;
       }
-      const prevMatches = entry.currentMatches
-        ? entry.currentMatches.slice()
+      const prevMatches = entry.currentMatches != null
+        && entry.currentMatches.length === entry.compiledQueries.length
+        ? entry.currentMatches
         : entry.compiledQueries.map((c) => Boolean(c.evaluate(prevSnapshot)));
       const nextMatches = entry.compiledQueries.map((c) => {
         this._stats.evaluateCalls += 1;
