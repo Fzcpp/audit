@@ -122,6 +122,9 @@ const NAMED_COLORS = [
   'lightgray', 'lightgrey', 'dimgray', 'whitesmoke', 'beige', 'ivory',
   'khaki', 'skyblue', 'steelblue', 'slategray', 'midnightblue', 'darkblue',
   'darkgreen', 'darkred', 'darkorange', 'rebeccapurple',
+  // M163: canonical NAMED_COLORS expanded 47 -> 149 keys (incl. transparent),
+  // so these standard CSS names resolve at parity instead of throwing.
+  'aliceblue', 'dimgrey', 'slategrey',
   'RED', ' blue ', 'RebeccaPurple', '  #F00  ', ' RGB(255, 0, 0) ',
 ];
 
@@ -208,8 +211,11 @@ test('M1467 color(display-p3 1 0 0) canonical + batch parity (no longer malforme
   }
 });
 
-test('M1446 non-color inputs still throw TypeError', () => {
-  for (const bad of ['not-a-color', 'aliceblue', 'dimgrey', 'slategrey', '', '   ']) {
+test('M163 non-color inputs still throw TypeError (M1446; standard names now resolve)', () => {
+  // M163 widened the canonical NAMED_COLORS table to the full standard CSS
+  // set, so aliceblue/dimgrey/slategrey resolve (see VALID_CORPUS parity
+  // entries above) instead of throwing.
+  for (const bad of ['not-a-color', '', '   ']) {
     assert.throws(() => parseColor(bad), TypeError, `batch TypeError for ${JSON.stringify(bad)}`);
   }
   assert.throws(() => parseColor(null), TypeError);

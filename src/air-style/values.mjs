@@ -97,7 +97,7 @@ function parseColorMixPercentToken(token) {
   return null;
 }
 
-const NAMED_COLORS = Object.freeze({
+export const NAMED_COLORS = Object.freeze({
   transparent: [0, 0, 0, 0],
   black: [0, 0, 0, 1],
   white: [255, 255, 255, 1],
@@ -145,6 +145,32 @@ const NAMED_COLORS = Object.freeze({
   darkred: [139, 0, 0, 1],
   darkorange: [255, 140, 0, 1],
   rebeccapurple: [102, 51, 153, 1],
+  aliceblue: [240, 248, 255, 1], antiquewhite: [250, 235, 215, 1], aquamarine: [127, 255, 212, 1], azure: [240, 255, 255, 1],
+  bisque: [255, 228, 196, 1], blanchedalmond: [255, 235, 205, 1], blueviolet: [138, 43, 226, 1], burlywood: [222, 184, 135, 1],
+  cadetblue: [95, 158, 160, 1], chartreuse: [127, 255, 0, 1], chocolate: [210, 105, 30, 1], cornflowerblue: [100, 149, 237, 1],
+  cornsilk: [255, 248, 220, 1], darkcyan: [0, 139, 139, 1], darkgoldenrod: [184, 134, 11, 1], darkkhaki: [189, 183, 107, 1],
+  darkmagenta: [139, 0, 139, 1], darkolivegreen: [85, 107, 47, 1], darkorchid: [153, 50, 204, 1], darksalmon: [233, 150, 122, 1],
+  darkseagreen: [143, 188, 143, 1], darkslateblue: [72, 61, 139, 1], darkslategray: [47, 79, 79, 1], darkslategrey: [47, 79, 79, 1],
+  darkturquoise: [0, 206, 209, 1], darkviolet: [148, 0, 211, 1], deeppink: [255, 20, 147, 1], deepskyblue: [0, 191, 255, 1],
+  dimgrey: [105, 105, 105, 1], dodgerblue: [30, 144, 255, 1], firebrick: [178, 34, 34, 1], floralwhite: [255, 250, 240, 1],
+  forestgreen: [34, 139, 34, 1], gainsboro: [220, 220, 220, 1], ghostwhite: [248, 248, 255, 1], goldenrod: [218, 165, 32, 1],
+  greenyellow: [173, 255, 47, 1], honeydew: [240, 255, 240, 1], hotpink: [255, 105, 180, 1], indianred: [205, 92, 92, 1],
+  lavender: [230, 230, 250, 1], lavenderblush: [255, 240, 245, 1], lawngreen: [124, 252, 0, 1], lemonchiffon: [255, 250, 205, 1],
+  lightblue: [173, 216, 230, 1], lightcoral: [240, 128, 128, 1], lightcyan: [224, 255, 255, 1], lightgoldenrodyellow: [250, 250, 210, 1],
+  lightgreen: [144, 238, 144, 1], lightpink: [255, 182, 193, 1], lightsalmon: [255, 160, 122, 1], lightseagreen: [32, 178, 170, 1],
+  lightskyblue: [135, 206, 250, 1], lightslategray: [119, 136, 153, 1], lightslategrey: [119, 136, 153, 1], lightsteelblue: [176, 196, 222, 1],
+  lightyellow: [255, 255, 224, 1], limegreen: [50, 205, 50, 1], linen: [250, 240, 230, 1], mediumaquamarine: [102, 205, 170, 1],
+  mediumblue: [0, 0, 205, 1], mediumorchid: [186, 85, 211, 1], mediumpurple: [147, 112, 219, 1], mediumseagreen: [60, 179, 113, 1],
+  mediumslateblue: [123, 104, 238, 1], mediumspringgreen: [0, 250, 154, 1], mediumturquoise: [72, 209, 204, 1], mediumvioletred: [199, 21, 133, 1],
+  mintcream: [245, 255, 250, 1], mistyrose: [255, 228, 225, 1], moccasin: [255, 228, 181, 1], navajowhite: [255, 222, 173, 1],
+  oldlace: [253, 245, 230, 1], olivedrab: [107, 142, 35, 1], orangered: [255, 69, 0, 1], orchid: [218, 112, 214, 1],
+  palegoldenrod: [238, 232, 170, 1], palegreen: [152, 251, 152, 1], paleturquoise: [175, 238, 238, 1], palevioletred: [219, 112, 147, 1],
+  papayawhip: [255, 239, 213, 1], peachpuff: [255, 218, 185, 1], peru: [205, 133, 63, 1], plum: [221, 160, 221, 1],
+  powderblue: [176, 224, 230, 1], rosybrown: [188, 143, 143, 1], royalblue: [65, 105, 225, 1], saddlebrown: [139, 69, 19, 1],
+  salmon: [250, 128, 114, 1], sandybrown: [244, 164, 96, 1], seagreen: [46, 139, 87, 1], seashell: [255, 245, 238, 1],
+  sienna: [160, 82, 45, 1], slateblue: [106, 90, 205, 1], slategrey: [112, 128, 144, 1], snow: [255, 250, 250, 1],
+  springgreen: [0, 255, 127, 1], tan: [210, 180, 140, 1], thistle: [216, 191, 216, 1], turquoise: [64, 224, 208, 1],
+  wheat: [245, 222, 179, 1], yellowgreen: [154, 205, 50, 1],
 });
 
 function rgba(r, g, b, a) {
@@ -954,6 +980,38 @@ function parseColorUncached(trimmed, lower, currentColor, mixDepth) {
   if (named) return rgba(named[0] / 255, named[1] / 255, named[2] / 255, named[3]);
   return null;
 }
+
+/**
+ * CSS system colors (CSS Color 4 current set + CSS2 legacy set), lowercase.
+ * Canonical table for the single-parser color grammar: `parseColor` above
+ * cannot resolve system colors to concrete rgba (they are host-dependent),
+ * so validators that only need *recognition* (e.g. air-vnode longhand
+ * grammar) share this set instead of duplicating it. Frozen array; callers
+ * build their own Set if they need O(1) lookup.
+ */
+export const SYSTEM_COLORS = Object.freeze((
+  'accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext '
+  + 'field fieldtext graytext highlight highlighttext linktext mark marktext selecteditem '
+  + 'selecteditemtext visitedtext activeborder activecaption appworkspace background buttonhighlight '
+  + 'buttonshadow captiontext inactiveborder inactivecaption inactivecaptiontext infobackground infotext '
+  + 'menu menutext scrollbar threeddarkshadow threedface threedhighlight threedlightshadow threedshadow '
+  + 'window windowframe windowtext'
+).split(' '));
+
+/**
+ * Color function names recognized by the single-parser color grammar
+ * (the `parseColorUncached` dispatch above: rgb/rgba, hsl/hsla, hwb, lab,
+ * lch, oklab, oklch, color, color-mix), plus the CSS Color 5/6 functions
+ * `light-dark()`, `device-cmyk()` and `contrast-color()` which this parser
+ * recognizes grammatically but cannot yet resolve to rgba (they still
+ * return null from `parseColor`). A validator that needs the *grammar*
+ * (balanced single function call) shares this list instead of duplicating
+ * it; `parseColor` remains the authority for resolvable values.
+ */
+export const COLOR_FUNCTION_NAMES = Object.freeze([
+  'rgb', 'rgba', 'hsl', 'hsla', 'hwb', 'lab', 'lch', 'oklab', 'oklch',
+  'color', 'color-mix', 'light-dark', 'device-cmyk', 'contrast-color',
+]);
 
 // Scientific notation is accepted (`1e2px`, `1.5e-1rem`); the exponent group
 // requires digits after `e`, so unit-led tokens like `1em` still parse `em`

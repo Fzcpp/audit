@@ -11,7 +11,7 @@ import {
   parseColor,
 } from '../../src/air-render/batch.mjs';
 import { buildRenderPlan, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
-import { parseColor as parseStyleColor } from '../../src/air-style/values.mjs';
+import { NAMED_COLORS, parseColor as parseStyleColor } from '../../src/air-style/values.mjs';
 import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import {
@@ -46,30 +46,49 @@ test('M772 parseColor: CSS named colors resolve; currentColor and unknown names 
   closeArray(parseColor('transparent'), [0, 0, 0, 0], 1e-9, 'transparent keyword');
   assert.throws(() => parseColor('currentColor'), TypeError, 'currentColor has no resolvable value in a bare spec');
   assert.throws(() => parseColor('not-a-color'), TypeError, 'unknown bare names keep the TypeError contract');
-  // M1446: names outside the canonical air-style table (aliceblue, the
-  // grey spellings, ...) now throw TypeError — one source of truth wins.
-  assert.throws(() => parseColor('aliceblue'), TypeError, 'M1446: aliceblue outside canonical table throws');
-  assert.throws(() => parseColor('dimgrey'), TypeError, 'M1446: dimgrey outside canonical table throws');
-  assert.throws(() => parseColor('slategrey'), TypeError, 'M1446: slategrey outside canonical table throws');
+  // M163: the canonical air-style table widened 47 -> 149 keys (incl.
+  // transparent), so the standard CSS names below resolve through the
+  // canonical parser instead of throwing (values verified against
+  // NAMED_COLORS in src/air-style/values.mjs).
+  closeArray(parseColor('aliceblue'), [240 / 255, 248 / 255, 1, 1], 1e-9, 'M163 aliceblue resolves');
+  closeArray(parseColor('dimgrey'), [105 / 255, 105 / 255, 105 / 255, 1], 1e-9, 'M163 dimgrey resolves');
+  closeArray(parseColor('slategrey'), [112 / 255, 128 / 255, 144 / 255, 1], 1e-9, 'M163 slategrey resolves');
+  // Case-insensitivity + surrounding whitespace still apply to named colors.
+  closeArray(parseColor(' AliceBlue '), [240 / 255, 248 / 255, 1, 1], 1e-9, 'M163 case/trim named color');
 });
 
-test('M772 named-color parity: every name air-style knows resolves identically in air-render', () => {
-  // M1446: the canonical air-style NAMED_COLORS is the single source of
-  // truth (a 47-name common subset incl. transparent); air-render delegates
-  // to it, so every name it knows must agree exactly.
+test('M163 named-color parity: every canonical name resolves identically in air-render', () => {
+  // M163: the canonical air-style NAMED_COLORS is the single source of
+  // truth (149 keys incl. transparent, expanded 47 -> 149); air-render
+  // delegates to it, so every name it knows must agree exactly.
   const shared = ['transparent', 'black', 'white', 'red', 'green', 'lime', 'blue', 'yellow',
     'cyan', 'aqua', 'magenta', 'fuchsia', 'gray', 'grey', 'silver', 'maroon', 'olive', 'teal',
     'navy', 'purple', 'orange', 'gold', 'pink', 'brown', 'indigo', 'violet', 'coral', 'tomato',
     'crimson', 'darkgray', 'darkgrey', 'lightgray', 'lightgrey', 'dimgray',
     'whitesmoke', 'beige', 'ivory', 'khaki', 'skyblue', 'steelblue', 'slategray',
-    'midnightblue', 'darkblue', 'darkgreen', 'darkred', 'darkorange', 'rebeccapurple'];
+    'midnightblue', 'darkblue', 'darkgreen', 'darkred', 'darkorange', 'rebeccapurple',
+    'aliceblue', 'dimgrey', 'slategrey', 'antiquewhite', 'azure', 'bisque',
+    'cornflowerblue', 'darkslategrey', 'dodgerblue', 'floralwhite', 'ghostwhite',
+    'honeydew', 'hotpink', 'lavender', 'lightblue', 'limegreen', 'linen',
+    'mediumslateblue', 'mintcream', 'moccasin', 'oldlace', 'orchid', 'papayawhip',
+    'peachpuff', 'peru', 'plum', 'powderblue', 'rosybrown', 'royalblue',
+    'saddlebrown', 'salmon', 'seagreen', 'seashell', 'sienna', 'slateblue',
+    'snow', 'springgreen', 'tan', 'thistle', 'turquoise', 'wheat', 'yellowgreen'];
+  const missing = shared.filter((name) => !(name in NAMED_COLORS));
+  assert.deepEqual(missing, [], 'every parity-fixture name exists in the canonical table');
+  assert.equal(Object.keys(NAMED_COLORS).length, 149, 'canonical table has 149 keys (incl. transparent)');
   for (const name of shared) {
     const style = parseStyleColor(name);
     assert.ok(style, `air-style knows ${name}`);
     closeArray(parseColor(name), [style.r, style.g, style.b, style.a], 1e-9, `parity ${name}`);
   }
-  // M1446: the former air-render-only names now follow the canonical
-  // table exactly (null there -> TypeError here; see the test above).
+  // M163 additionally pins every key of the canonical table, so a future
+  // removal or batch-parser break cannot hide behind a subset fixture.
+  for (const name of Object.keys(NAMED_COLORS)) {
+    const style = parseStyleColor(name);
+    assert.ok(style, `air-style knows canonical ${name}`);
+    closeArray(parseColor(name), [style.r, style.g, style.b, style.a], 1e-9, `canonical parity ${name}`);
+  }
 });
 
 test('M772 shadow normalizers: named colors paint their own color; currentColor degrades to opaque black', () => {

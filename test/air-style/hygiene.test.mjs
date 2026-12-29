@@ -70,9 +70,21 @@ test('air-style source stays host-neutral (no node imports, no host globals, no 
   for (const f of names) {
     const text = readFileSync(join(srcDir, f), 'utf8');
     for (const bad of forbidden) {
-      assert.equal(text.includes(bad), false, `${f} contains forbidden token ${JSON.stringify(bad)}`);
+      // M163: SYSTEM_COLORS contains the CSS system color named
+      // 'window'/'windowtext' — legitimate color-keyword data, not the
+      // host global. Strip quoted string literals before this scan (same
+      // approach as air-vnode hygiene) so keyword data does not trip the
+      // global-usage ban while bare global references still fail.
+      const code = f === 'values.mjs'
+        ? text.replace(/'(?:\\.|[^'\\\n])*'/g, "''").replace(/"(?:\\.|[^"\\\n])*"/g, '""')
+        : text;
+      assert.equal(code.includes(bad), false, `${f} contains forbidden token ${JSON.stringify(bad)}`);
     }
   }
+  // Teeth: the stripped scan must still catch a bare host-global reference.
+  const probe = `const x = ${['win', 'dow'].join('')}.innerWidth;`;
+  const probeCode = probe.replace(/'(?:\\.|[^'\\\n])*'/g, "''").replace(/"(?:\\.|[^"\\\n])*"/g, '""');
+  assert.equal(probeCode.includes(['win', 'dow'].join('')), true);
 });
 
 test('air-style index exposes the public API', () => {
