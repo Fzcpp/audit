@@ -11,8 +11,13 @@ description = "Audit Rust render-plan PoC slice: paint order, clip, box/glyph/gr
 name = "audit_render_plan_kernel"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+abi-v2 = ["dep:audit-ust1"]
+
 [dependencies]
 audit-arena = { path = "../audit-arena" }
+audit-ust1 = { path = "../audit-ust1", default-features = false, optional = true }
 
 [profile.release]
 opt-level = 3

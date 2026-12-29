@@ -471,11 +471,16 @@ fn style_decode_edge_cases_fail_closed() {
     let mut row = valid_style_row();
     row[87] = 1;
     assert_eq!(decode_style(&row), Err(StyleError::Unsupported(15)));
-    // Side-ref mapping: word 109 -> 2, 111..119 -> 4..12; word 110 is transform.
     for w in [109usize, 111, 112, 113, 114, 115, 116, 117, 118, 119] {
         let mut row = valid_style_row();
         row[w] = 7;
         let decoded = decode_style(&row).expect("side ref is surfaced, not decoded as error");
+        #[cfg(feature = "abi-v2")]
+        if w == 111 {
+            assert_eq!(decoded.clip_shape_ref, Some(7), "word 111 is the clip-shape ref");
+            assert_eq!(decoded.side_ref_feature, None, "word 111");
+            continue;
+        }
         assert_eq!(decoded.side_ref_feature, Some((w - 108 + 1) as u32), "word {w}");
     }
     let mut row = valid_style_row();
@@ -487,9 +492,14 @@ fn style_decode_edge_cases_fail_closed() {
         let mut row = valid_style_row();
         row[108] = sentinel;
         row[110] = sentinel;
+        row[111] = sentinel;
         let decoded = decode_style(&row).unwrap();
         assert_eq!(decoded.gradient_ref, None);
         assert_eq!(decoded.transform_ref, None);
+        #[cfg(feature = "abi-v2")]
+        assert_eq!(decoded.clip_shape_ref, None);
+        #[cfg(not(feature = "abi-v2"))]
+        assert_eq!(decoded.side_ref_feature, if sentinel == 0 { None } else { Some(4) });
     }
     // Non-finite f32 paint colors clamp/fallback without panicking.
     let mut row = valid_style_row();
@@ -1598,6 +1608,8 @@ fn random_item(rng: &mut Rng) -> Item {
         a_extra,
         border_style,
         text_stroke,
+        #[cfg(feature = "abi-v2")]
+        clip_shape: None,
     }
 }
 

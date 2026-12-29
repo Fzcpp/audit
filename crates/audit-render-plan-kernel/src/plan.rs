@@ -16,6 +16,8 @@ use crate::style::{
     BORDER_STYLE_DOTTED,
 };
 use crate::transform::{decode_transform, Matrix6};
+#[cfg(feature = "abi-v2")]
+use crate::side_tables::{resolve_ust1_clip_shape, resolve_ust1_gradient, resolve_ust1_transform, ClipTable, ClipTableBuilder, ResolvedClipShape, RowResolveError, SideTableSet};
 use crate::{
     clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, GLYPH_STRIDE_U32,
     GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, IDENTITY_MATRIX, INSTANCE_FLAG_GRADIENT_REPEAT,
@@ -91,6 +93,11 @@ pub struct Item {
     pub a_extra: Option<[f64; 4]>,
     pub border_style: Option<u32>,
     pub text_stroke: Option<Stroke>,
+    /// Resolved clip-path geometry attached by the element owning a UST1
+    /// clipShapes ref (feature `abi-v2`); consumed during clip-table
+    /// interning in `build_plan_with_side` (never serialized in item rows).
+    #[cfg(feature = "abi-v2")]
+    pub clip_shape: Option<ResolvedClipShape>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +140,44 @@ pub struct PlanInput<'a> {
 pub struct PlanOutput {
     pub items: Vec<Item>,
     pub grad_table: Option<GradientTable>,
+    /// Clip table payload matching `ClipShapeTableBuilder` (`width * height *
+    /// 4` f32) when the plan interns at least one resolved clip shape
+    /// (feature `abi-v2`).
+    #[cfg(feature = "abi-v2")]
+    pub clip_table: Option<ClipTable>,
+}
+
+/// UST1 side-table view handed to `build_plan_with_side` (feature `abi-v2`):
+/// decoded non-canonical UST1 tables plus which of the gradient/transform
+/// slices still come from UST1 rather than a later legacy `set_gradients` /
+/// `set_transforms` override.
+#[cfg(feature = "abi-v2")]
+#[derive(Clone, Copy)]
+pub struct SideTableView<'a> {
+    pub ust1: &'a SideTableSet,
+    pub use_ust1_gradients: bool,
+    pub use_ust1_transforms: bool,
+}
+
+struct SideCtx<'a> {
+    #[cfg(feature = "abi-v2")]
+    view: Option<&'a SideTableView<'a>>,
+    #[cfg(not(feature = "abi-v2"))]
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> SideCtx<'a> {
+    #[cfg(not(feature = "abi-v2"))]
+    fn none() -> Self {
+        SideCtx {
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    #[cfg(feature = "abi-v2")]
+    fn new(view: Option<&'a SideTableView<'a>>) -> Self {
+        SideCtx { view }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -364,6 +409,8 @@ fn clamp_color4(raw: [f64; 4]) -> [f64; 4] {
 
 struct Walker<'a> {
     input: &'a PlanInput<'a>,
+    #[cfg_attr(not(feature = "abi-v2"), allow(dead_code))]
+    side: SideCtx<'a>,
     node_count: usize,
     visited: Vec<bool>,
     items: Vec<Item>,
@@ -495,6 +542,30 @@ impl<'a> Walker<'a> {
         let Some(gref) = style.gradient_ref else {
             return Ok(None);
         };
+        #[cfg(feature = "abi-v2")]
+        if let Some(view) = self.side.view {
+            if view.use_ust1_gradients {
+                let rows = &view.ust1.document.tables.gradients;
+                if rows.is_empty() {
+                    return Err(PlanError::Unsupported {
+                        feature: crate::FEATURE_GRADIENT_TABLE,
+                        node: node.node_id,
+                    });
+                }
+                let index = (gref - 1) as usize;
+                let Some(row) = rows.get(index) else {
+                    return Err(PlanError::protocol("gradient-ref-out-of-range"));
+                };
+                return match resolve_ust1_gradient(row) {
+                    Ok(g) => Ok(Some((gref, g))),
+                    Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                        feature: crate::FEATURE_GRADIENT_TABLE,
+                        node: node.node_id,
+                    }),
+                    Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+                };
+            }
+        }
         let rows = self.input.gradients;
         let row_count = rows.len() / GRADIENT_STRIDE_U32;
         if row_count == 0 {
@@ -516,7 +587,9 @@ impl<'a> Walker<'a> {
     /// staged the ref keeps the pre-slice fail-closed behavior (feature 3);
     /// with rows staged the referenced row is decoded and resolved against the
     /// element box, mirroring `elementLocalTransform` (percent translate) and
-    /// `resolveTransformOriginPx` (origin px).
+    /// `resolveTransformOriginPx` (origin px). Under feature `abi-v2` the
+    /// transform slice comes from the UST1 transforms table unless a legacy
+    /// `set_transforms` call overrode it after `set_side_tables`.
     fn resolve_transform(
         &self,
         node: &NodeRow,
@@ -525,6 +598,38 @@ impl<'a> Walker<'a> {
         let Some(tref) = style.transform_ref else {
             return Ok(None);
         };
+        let (w, h) = match node.rect {
+            Some(rect) => (rect[2], rect[3]),
+            None => (0.0, 0.0),
+        };
+        #[cfg(feature = "abi-v2")]
+        if let Some(view) = self.side.view {
+            if view.use_ust1_transforms {
+                let rows = &view.ust1.document.tables.transforms;
+                if rows.is_empty() {
+                    return Err(PlanError::Unsupported {
+                        feature: crate::FEATURE_TRANSFORM_TABLE,
+                        node: node.node_id,
+                    });
+                }
+                let index = (tref - 1) as usize;
+                let Some(row) = rows.get(index) else {
+                    return Err(PlanError::protocol("transform-ref-out-of-range"));
+                };
+                return match resolve_ust1_transform(row) {
+                    Ok(decoded) => Ok(Some(ResolvedTransform {
+                        matrix: decoded.resolve_matrix(w, h),
+                        origin_px: decoded.resolve_origin_px(w, h),
+                        baked_shift: decoded.baked_shift,
+                    })),
+                    Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                        feature: crate::FEATURE_TRANSFORM_TABLE,
+                        node: node.node_id,
+                    }),
+                    Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+                };
+            }
+        }
         let rows = self.input.transforms;
         let row_count = rows.len() / TRANSFORM_STRIDE_U32;
         if row_count == 0 {
@@ -540,15 +645,51 @@ impl<'a> Walker<'a> {
         let base = index * TRANSFORM_STRIDE_U32;
         let decoded =
             decode_transform(&rows[base..base + TRANSFORM_STRIDE_U32]).map_err(PlanError::protocol)?;
-        let (w, h) = match node.rect {
-            Some(rect) => (rect[2], rect[3]),
-            None => (0.0, 0.0),
-        };
         Ok(Some(ResolvedTransform {
             matrix: decoded.resolve_matrix(w, h),
             origin_px: decoded.resolve_origin_px(w, h),
             baked_shift: decoded.baked_shift,
         }))
+    }
+
+    /// Resolve the element's clipShapes side row (word 111) under feature
+    /// `abi-v2` from the staged UST1 clipShapes table. Without UST1 side
+    /// tables (or with an empty clipShapes table) the ref keeps the pre-slice
+    /// fail-closed behavior (feature 4).
+    #[cfg(feature = "abi-v2")]
+    fn resolve_clip_shape(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<ResolvedClipShape>, PlanError> {
+        let Some(cref) = style.clip_shape_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_CLIP_SHAPE_TABLE,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.clip_shapes;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_CLIP_SHAPE_TABLE,
+                node: node.node_id,
+            });
+        }
+        let index = (cref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("clip-shape-ref-out-of-range"));
+        };
+        match resolve_ust1_clip_shape(row) {
+            Ok(shape) => Ok(Some(shape)),
+            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                feature: crate::FEATURE_CLIP_SHAPE_TABLE,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
     }
 
     fn visit_element(
@@ -569,6 +710,8 @@ impl<'a> Walker<'a> {
         }
         let gradient = self.resolve_gradient(node, &style)?;
         let transform = self.resolve_transform(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let clip_shape = self.resolve_clip_shape(node, &style)?;
         let (matrix, transform_origin) = match transform.as_ref() {
             Some(t) => (t.matrix, t.origin_px),
             None => (IDENTITY_MATRIX, None),
@@ -593,6 +736,8 @@ impl<'a> Walker<'a> {
                         }
                         _ => (rect, screen),
                     };
+                    #[cfg(feature = "abi-v2")]
+                    let paint_item_start = self.items.len();
                     self.paint_box_surface(
                         node_id,
                         &style,
@@ -604,6 +749,12 @@ impl<'a> Walker<'a> {
                         &matrix,
                         transform_origin,
                     );
+                    #[cfg(feature = "abi-v2")]
+                    if let Some(shape) = clip_shape.as_ref() {
+                        for item in &mut self.items[paint_item_start..] {
+                            item.clip_shape = Some(shape.clone());
+                        }
+                    }
                 }
             }
         }
@@ -720,6 +871,8 @@ impl<'a> Walker<'a> {
             a_extra: None,
             border_style: None,
             text_stroke: None,
+            #[cfg(feature = "abi-v2")]
+            clip_shape: None,
         });
     }
 
@@ -787,6 +940,8 @@ impl<'a> Walker<'a> {
             a_extra,
             border_style: border_style_field,
             text_stroke: None,
+            #[cfg(feature = "abi-v2")]
+            clip_shape: None,
         });
     }
 
@@ -1141,6 +1296,8 @@ fn emit_run(
             a_extra: None,
             border_style: None,
             text_stroke,
+            #[cfg(feature = "abi-v2")]
+            clip_shape: None,
         });
     }
     Ok(())
@@ -1187,7 +1344,36 @@ fn bounds_of_glyphs(glyphs: &[u32]) -> Option<[f64; 4]> {
 
 /// Build plan items plus the gradient table for the input slice. Pure
 /// function; no hidden state.
+#[cfg(not(feature = "abi-v2"))]
 pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
+    build_plan_inner(input, SideCtx::none())
+}
+
+/// Build plan items plus the gradient table for the input slice. Pure
+/// function; no hidden state. Under feature `abi-v2` the UST1 side-table
+/// consumption path is `build_plan_with_side`; this entry point is the
+/// side-table-free v1 behavior.
+#[cfg(feature = "abi-v2")]
+pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
+    build_plan_with_side(input, None)
+}
+
+/// Build plan items with an optional decoded UST1 side-table view (feature
+/// `abi-v2`): resolves gradient/transform/clipShapes refs from UST1 where the
+/// view selects it, interns item clip shapes into the `ClipShapeTableBuilder`
+/// payload and stamps the clip slot / `CLIP_PATH` flag on the owning items.
+#[cfg(feature = "abi-v2")]
+pub fn build_plan_with_side<'a>(
+    input: &'a PlanInput<'a>,
+    side: Option<&'a SideTableView<'a>>,
+) -> Result<PlanOutput, PlanError> {
+    build_plan_inner(input, SideCtx::new(side))
+}
+
+fn build_plan_inner<'a>(
+    input: &'a PlanInput<'a>,
+    side: SideCtx<'a>,
+) -> Result<PlanOutput, PlanError> {
     if input.nodes.len() % NODE_STRIDE_U32 != 0
         || input.runs.len() % RUN_STRIDE_U32 != 0
         || input.glyphs.len() % GLYPH_STRIDE_U32 != 0
@@ -1204,6 +1390,8 @@ pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
         return Ok(PlanOutput {
             items: Vec::new(),
             grad_table: None,
+            #[cfg(feature = "abi-v2")]
+            clip_table: None,
         });
     }
     for i in 0..node_count {
@@ -1252,6 +1440,7 @@ pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
 
     let mut walker = Walker {
         input,
+        side,
         node_count,
         visited: vec![false; node_count],
         items: Vec::new(),
@@ -1266,9 +1455,34 @@ pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
     };
     walker.visit(0, &root_ctx)?;
     let grad_table = walker.grad_table.build();
+    #[cfg(feature = "abi-v2")]
+    let mut items = walker.items;
+    #[cfg(feature = "abi-v2")]
+    let clip_table = {
+        let mut builder = ClipTableBuilder::new();
+        let mut any = false;
+        for item in items.iter_mut() {
+            if let Some(shape) = item.clip_shape.take() {
+                any = true;
+                let slot = builder.add_shape(shape);
+                item.aux_handle = slot as f64;
+                item.flags |= crate::INSTANCE_FLAG_CLIP_PATH;
+            }
+        }
+        if any {
+            builder.build()
+        } else {
+            None
+        }
+    };
     Ok(PlanOutput {
+        #[cfg(feature = "abi-v2")]
+        items,
+        #[cfg(not(feature = "abi-v2"))]
         items: walker.items,
         grad_table,
+        #[cfg(feature = "abi-v2")]
+        clip_table,
     })
 }
 

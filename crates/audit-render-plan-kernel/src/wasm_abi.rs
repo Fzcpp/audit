@@ -541,3 +541,105 @@ pub extern "C" fn air_render_protocol_error_ptr(handle: u32) -> *const u8 {
 pub extern "C" fn air_render_protocol_error_len(handle: u32) -> u32 {
     read_session(handle, |s| s.protocol_error.len() as u32).unwrap_or(0)
 }
+
+// ---- Phase 4 render ABI v2 additive exports (M199 §3, CAP_RENDER_EXT 0x800) ----
+//
+// Compiled only with Cargo feature `abi-v2` (default off): the v1 artifact
+// keeps its 43 function exports / 46 total exports unchanged.
+
+/// Stage a complete non-canonical UST1 v1 side-table stream (12 tables +
+/// string pool + FNV-1a checksum; `word_count` = header `totalWords`).
+/// Validates and decodes atomically; canonical streams are rejected
+/// fail-closed. Returns `STATUS_OK`, `STATUS_PROTOCOL_ERROR` (with the
+/// diagnostic in `protocol_error`), `STATUS_INVALID_ARGUMENT` (pointer/count)
+/// or `STATUS_INVALID_HANDLE`.
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub unsafe extern "C" fn air_render_set_side_tables(
+    handle: u32,
+    ptr: *const u32,
+    word_count: u32,
+) -> u32 {
+    let words = match copy_u32_words(
+        ptr,
+        word_count as usize,
+        crate::side_tables::MAX_SIDE_TABLE_WORDS,
+    ) {
+        Ok(v) => v,
+        Err(status) => return status,
+    };
+    match with_session(handle, |s| s.set_side_tables(&words)) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+/// Clip table float count (`width * height * 4`); 0 when absent.
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_render_clip_table_len(handle: u32) -> u32 {
+    read_session(handle, |s| s.clip_table.len() as u32).unwrap_or(0)
+}
+
+/// Clip table payload pointer (gate on `clip_table_len`; valid until the next
+/// mutating call on the session).
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_render_clip_table_ptr(handle: u32) -> *const f32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.clip_table.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}
+
+/// Clip table texel width = `clipTableWidthTexelsForMaxPoints(maxPoints)`;
+/// 0 when absent.
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_render_clip_table_width(handle: u32) -> u32 {
+    read_session(handle, |s| s.clip_table_width).unwrap_or(0)
+}
+
+/// Clip table row count (= clip shape count); 0 when absent.
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_render_clip_table_height(handle: u32) -> u32 {
+    read_session(handle, |s| s.clip_table_height).unwrap_or(0)
+}
+
+/// Drawable item count after composite-marker exclusion (mirror of
+/// `createDrawRenderPlan` `itemCount`).
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_render_draw_item_count(handle: u32) -> u32 {
+    read_session(handle, |s| s.draw_items.len() as u32).unwrap_or(0)
+}
+
+/// Draw index map `draw_i -> source item row index` (length
+/// `draw_item_count`; identity when no items are filtered).
+#[cfg(feature = "abi-v2")]
+#[no_mangle]
+pub extern "C" fn air_render_draw_items_ptr(handle: u32) -> *const u32 {
+    SESSIONS.with(|cell| {
+        let table = cell.borrow();
+        if handle == 0 {
+            return std::ptr::null();
+        }
+        match table
+            .get((handle - 1) as usize)
+            .and_then(|slot| slot.as_ref())
+        {
+            Some(session) => session.draw_items.as_ptr(),
+            None => std::ptr::null(),
+        }
+    })
+}

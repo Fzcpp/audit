@@ -26,6 +26,13 @@
 //! SideRef words 109..119 (110 is the transform ref) fail closed with status
 //! `STATUS_UNSUPPORTED_FEATURE`. See `ABI.md` for the full input/output
 //! layout and the gap list.
+//!
+//! Cargo feature `abi-v2` (default off, M199 §3 Phase 4) adds 7 exports
+//! without changing the v1 43-export surface: `air_render_set_side_tables`
+//! decodes a non-canonical UST1 v1 stream (12 tables + pool) and wires the
+//! transforms / gradients / clipShapes tables into the plan, plus the clip
+//! table (`air_render_clip_table_*`) and draw map (`air_render_draw_item_*`)
+//! outputs. `air_render_abi_version` stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -35,6 +42,8 @@ pub mod session;
 pub mod style;
 pub mod transform;
 pub mod wasm_abi;
+#[cfg(feature = "abi-v2")]
+pub mod side_tables;
 
 /// ABI v3: additive transform slice (transform side rows, item matrix /
 /// origin output table) on top of v2 (legacy single-gradient `GRAD_REF` slice)
@@ -86,6 +95,11 @@ pub const STATUS_INVALID_HANDLE: u32 = 1;
 pub const STATUS_PROTOCOL_ERROR: u32 = 2;
 pub const STATUS_UNSUPPORTED_FEATURE: u32 = 3;
 pub const STATUS_INVALID_ARGUMENT: u32 = 4;
+
+/// StyleRecord v2 word 111: `clipShapes` side-table ref (1-based row id into
+/// the UST1 clipShapes table) consumed under Cargo feature `abi-v2`.
+#[cfg(feature = "abi-v2")]
+pub const WORD_CLIP_SHAPE_REF: usize = 111;
 
 // Unsupported feature codes (SideRef word 108..119 map to 1..12).
 pub const FEATURE_GRADIENT_TABLE: u32 = 1;

@@ -124,8 +124,41 @@ fn metadata_describes_46_export_abi_contract() {
     assert_eq!(AIR_RENDER_ABI_VERSION, 3);
     assert_eq!(core_embed::ABI_VERSION, AIR_RENDER_ABI_VERSION);
     assert_eq!(core_embed::NAMESPACE_PREFIX, "air_render_");
-    assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 43);
-    assert_eq!(core_embed::WASM_EXPORT_COUNT, 46);
+    #[cfg(not(feature = "abi-v2"))]
+    {
+        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 43);
+        assert_eq!(core_embed::WASM_EXPORT_COUNT, 46);
+        assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
+    }
+    #[cfg(feature = "abi-v2")]
+    {
+        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 50);
+        assert_eq!(core_embed::WASM_EXPORT_COUNT, 53);
+        assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
+        // The 7 Phase 4 additive exports (M199 §3).
+        for added in [
+            "air_render_set_side_tables",
+            "air_render_clip_table_len",
+            "air_render_clip_table_ptr",
+            "air_render_clip_table_width",
+            "air_render_clip_table_height",
+            "air_render_draw_item_count",
+            "air_render_draw_items_ptr",
+        ] {
+            assert!(
+                core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
+                "missing abi-v2 export {added}"
+            );
+            assert!(
+                !core_embed::V1_EXPORT_FUNCTION_NAMES.contains(&added),
+                "{added} must not be part of the v1 export list"
+            );
+        }
+        // Every v1 export stays present in the v2 list.
+        for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
+            assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
+        }
+    }
     assert_eq!(
         core_embed::WASM_EXPORT_COUNT,
         core_embed::EXPORT_FUNCTION_COUNT + core_embed::NON_FUNCTION_EXPORT_NAMES.len()
@@ -177,8 +210,16 @@ fn committed_wasm_matches_embed_contract() {
     assert!(bytes.len() > 1024, "unexpectedly small wasm artifact");
     let shape = parse_wasm(&bytes);
 
+    // The committed standalone artifact is the v1 (feature off) build: 43
+    // function exports / 46 total exports, also while testing with abi-v2 on.
+    #[cfg(not(feature = "abi-v2"))]
+    let expected_names: Vec<&str> = core_embed::EXPORT_FUNCTION_NAMES.to_vec();
+    #[cfg(feature = "abi-v2")]
+    let expected_names: Vec<&str> = core_embed::V1_EXPORT_FUNCTION_NAMES.to_vec();
+    let expected_wasm_exports = expected_names.len() + core_embed::NON_FUNCTION_EXPORT_NAMES.len();
+
     assert_eq!(shape.imports, core_embed::WASM_IMPORT_COUNT);
-    assert_eq!(shape.exports.len(), core_embed::WASM_EXPORT_COUNT);
+    assert_eq!(shape.exports.len(), expected_wasm_exports);
 
     let mut function_names: Vec<&str> = shape
         .exports
@@ -187,10 +228,7 @@ fn committed_wasm_matches_embed_contract() {
         .map(|(_, name)| name.as_str())
         .collect();
     function_names.sort_unstable();
-    assert_eq!(
-        function_names,
-        core_embed::EXPORT_FUNCTION_NAMES.to_vec()
-    );
+    assert_eq!(function_names, expected_names);
 
     let memory_names: Vec<&str> = shape
         .exports
@@ -230,6 +268,7 @@ fn source_has_no_extra_no_mangle_exports() {
         ("pack.rs", include_str!("../src/pack.rs")),
         ("plan.rs", include_str!("../src/plan.rs")),
         ("session.rs", include_str!("../src/session.rs")),
+        ("side_tables.rs", include_str!("../src/side_tables.rs")),
         ("style.rs", include_str!("../src/style.rs")),
         ("transform.rs", include_str!("../src/transform.rs")),
         ("wasm_abi.rs", include_str!("../src/wasm_abi.rs")),
@@ -248,6 +287,11 @@ fn source_has_no_extra_no_mangle_exports() {
             }
         }
     }
+    // Source text always declares the 43 v1 exports plus the 7 `abi-v2`
+    // gated exports; only the active build compiles the latter in.
+    #[cfg(not(feature = "abi-v2"))]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 7);
+    #[cfg(feature = "abi-v2")]
     assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT);
 }
 
