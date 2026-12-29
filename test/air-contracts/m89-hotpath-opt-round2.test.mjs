@@ -154,6 +154,126 @@ test('M89: witness leaves no enumerable state on the container', () => {
   assert.deepEqual(Object.keys(tables), [...SIDE_TABLE_KIND]);
 });
 
+// ---- review r1 rework: NaN canonicalization + single-read capture ---------
+
+function nanWithBits(hi, lo) {
+  const buf = new ArrayBuffer(8);
+  const dv = new DataView(buf);
+  dv.setUint32(0, lo, true);
+  dv.setUint32(4, hi, true);
+  return dv.getFloat64(0, true);
+}
+
+test('M89r2: NaN payload bits do not split interning identity (review P2-1)', () => {
+  const nanP1 = nanWithBits(0x7ff80001, 0);
+  const nanP2 = nanWithBits(0x7ff80002, 0);
+  const nanNeg = nanWithBits(0xfff80001, 0);
+  assert.ok(Number.isNaN(nanP1) && Number.isNaN(nanP2) && Number.isNaN(nanNeg));
+  // Stored P1, candidate P2: base key renders both as #NaN -> one id.
+  const t1 = createSideTables();
+  assert.equal(addSideRowRuntime(t1, 'gradients', { kind: 1, angle: nanP1 }), 1);
+  assert.equal(addSideRowRuntime(t1, 'gradients', { kind: 1, angle: nanP2 }), 1);
+  assert.equal(t1.gradients.length, 1, 'no duplicate row appended');
+  assert.ok(Number.isNaN(t1.gradients[0].angle), 'stored clone keeps a NaN angle');
+  // Symmetric: stored P2, candidate P1.
+  const t2 = createSideTables();
+  assert.equal(addSideRowRuntime(t2, 'gradients', { kind: 1, angle: nanP2 }), 1);
+  assert.equal(addSideRowRuntime(t2, 'gradients', { kind: 1, angle: nanP1 }), 1);
+  assert.equal(t2.gradients.length, 1);
+  // Negative NaN vs positive NaN also canonicalize together (key: `#NaN`
+  // has no sign), and a payload NaN dedups against plain NaN on the
+  // prefix path as well (target at id 2, payload twin at id 1).
+  const t3 = createSideTables();
+  addSideRowRuntime(t3, 'gradients', { kind: 1, angle: nanNeg });
+  addSideRowRuntime(t3, 'gradients', { kind: 2, angle: 90 });
+  assert.equal(addSideRowRuntime(t3, 'gradients', { kind: 1, angle: nanP1 }), 1, 'sign/payload twins dedup via prefix');
+  assert.equal(addSideRowRuntime(t3, 'gradients', { kind: 1, angle: NaN }), 1, 'plain NaN dedups too');
+  assert.equal(t3.gradients.length, 2);
+});
+
+test('M89r2: candidate getter sees exactly one read; throw-on-2nd-read no longer throws (review P2-2)', () => {
+  // Documented residual behavior (see the index comment in
+  // style-side-tables-core): the appended clone is built from the
+  // single capture, so a candidate whose getter throws only on its
+  // second read succeeds with first-read content where base's
+  // key+clone double read would have thrown after the scan matched
+  // nothing. A getter throwing on the FIRST read still throws, in
+  // both base and this path.
+  const t = createSideTables();
+  let reads = 0;
+  const cand = { kind: 1 };
+  Object.defineProperty(cand, 'angle', {
+    enumerable: true,
+    get() { reads += 1; if (reads > 1) throw new TypeError('boom on read ' + reads); return 45; },
+  });
+  assert.equal(addSideRowRuntime(t, 'gradients', cand), 1);
+  assert.equal(reads, 1, 'candidate property read exactly once');
+  assert.equal(t.gradients[0].angle, 45, 'stored clone carries the captured value');
+
+  const t2 = createSideTables();
+  const alwaysThrows = { kind: 1 };
+  Object.defineProperty(alwaysThrows, 'angle', {
+    enumerable: true,
+    get() { throw new TypeError('boom immediately'); },
+  });
+  assert.throws(() => addSideRowRuntime(t2, 'gradients', alwaysThrows), TypeError);
+  assert.equal(t2.gradients.length, 0);
+});
+
+test('M89r2: stored-row getter throwing on 2nd read resolves base-exactly (review P2-2)', () => {
+  // Hit-row path: first-read content equals the target. Base returns
+  // the id on its single key read; the witness previously threw on
+  // the confirming key build. Single capture reads once -> id 1.
+  const t = createSideTables();
+  addSideRowRuntime(t, 'gradients', { kind: 1, angle: 45 });
+  addSideRowRuntime(t, 'gradients', { kind: 2, angle: 90 });
+  let reads = 0;
+  const poison = { kind: 1 };
+  Object.defineProperty(poison, 'angle', {
+    enumerable: true,
+    get() { reads += 1; if (reads > 1) throw new TypeError('boom on read ' + reads); return 45; },
+  });
+  t.gradients[0] = poison;
+  assert.equal(addSideRowRuntime(t, 'gradients', { kind: 1, angle: 45 }), 1);
+  assert.equal(reads, 1);
+
+  // Prefix path: the poisoned row precedes the target at id 2. Base
+  // mismatches on its single key read and moves on; capture does the
+  // same (one read, witness mismatch, no throw) -> id 2.
+  const t2 = createSideTables();
+  addSideRowRuntime(t2, 'gradients', { kind: 1, angle: 45 });
+  addSideRowRuntime(t2, 'gradients', { kind: 2, angle: 90 });
+  let reads2 = 0;
+  const poison2 = { kind: 1 };
+  Object.defineProperty(poison2, 'angle', {
+    enumerable: true,
+    get() { reads2 += 1; if (reads2 > 1) throw new TypeError('boom on read ' + reads2); return 45; },
+  });
+  t2.gradients[0] = poison2;
+  assert.equal(addSideRowRuntime(t2, 'gradients', { kind: 2, angle: 90 }), 2);
+  assert.equal(reads2, 1);
+});
+
+test('M89r2: flipping candidate getter yields one consistent capture (review P2-2)', () => {
+  // Getter returns 2 on first read, 3 afterwards. The capture takes
+  // the 2: key, witness and stored clone all describe angle 2, so a
+  // stable-2 intern dedups and a stable-3 intern appends — the
+  // recorded witness can no longer disagree with the indexed key.
+  const t = createSideTables();
+  let reads = 0;
+  const cand = { kind: 1 };
+  Object.defineProperty(cand, 'angle', {
+    enumerable: true,
+    get() { reads += 1; return reads === 1 ? 2 : 3; },
+  });
+  assert.equal(addSideRowRuntime(t, 'gradients', cand), 1);
+  assert.equal(reads, 1);
+  assert.equal(t.gradients[0].angle, 2, 'clone built from the same capture as key/witness');
+  assert.equal(addSideRowRuntime(t, 'gradients', { kind: 1, angle: 2 }), 1, 'stable-2 dedups');
+  assert.equal(addSideRowRuntime(t, 'gradients', { kind: 1, angle: 3 }), 2, 'stable-3 is a different row');
+  assert.equal(t.gradients.length, 2);
+});
+
 // ---- exact fast trim (style-record-v2) -----------------------------------
 
 test('M89: trim fast path separates exact tokens from whitespace-padded tokens', () => {
