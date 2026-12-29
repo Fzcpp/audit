@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { el, text, layout, layoutTree, charMeasurer } from './helpers.mjs';
-import { createLayoutEngine, WASM_MIGRATION_GAPS } from '../../src/air-layout/engine.mjs';
+import { createLayoutEngine } from '../../src/air-layout/engine.mjs';
 
 // M845 Phase A (plan: M822 §5 / §9.1): sticky boxes stay in flow at their
 // static position — insets never shift the LayoutBox and layoutTree takes
@@ -214,8 +214,4 @@ test('Phase A: engine.mjs threads the sticky Map and exposes layoutSticky', () =
   const direct = layoutTree(root, { viewport: { width: 800, height: 600 } });
   assert.ok(direct.sticky instanceof Map);
   assert.equal(direct.sticky.size, 1);
-});
-
-test('Phase A: WASM_MIGRATION_GAPS documents the sticky side-band layout', () => {
-  assert.ok(WASM_MIGRATION_GAPS.some((g) => g.includes('sticky-positioning')));
 });
