@@ -1557,7 +1557,7 @@ function parseHslFunction(inner) {
 
 // Perceptual color spaces (CSS Color 4): OKLab/OKLCH and Lab/LCH convert
 // to sRGB through a linear-light intermediate, then clamp to gamut. The
-// Oklab inverse matrix matches tools/state-baker/field-plan.mjs.
+// Oklab inverse matrix uses the fixed sRGB conversion coefficients.
 function clamp01(value) {
   return Math.min(1, Math.max(0, value));
 }

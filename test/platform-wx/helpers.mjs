@@ -1,7 +1,6 @@
 // 测试夹具助手：构造最小合法 AIR1 字节（与 tools/wx-build 的
 // buildMinimalAir1 同源契约：SEC_ENV_BIND + SEC_STRINGS）。
-import { buildContainer, buildStringsSection } from '../../src/ir/container.mjs';
-import { SEC_ENV_BIND, SEC_STRINGS } from '../../src/ir-loader/format.mjs';
+import { buildContainer, buildStringsSection, SEC_ENV_BIND, SEC_STRINGS } from '../../tools/wx-build/air1-container.mjs';
 
 export function buildMinimalAir1BytesForTest(options = {}) {
   const strings = Array.isArray(options.strings) && options.strings.length > 0

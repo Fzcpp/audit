@@ -6,7 +6,7 @@
 
 外层 tower 仓路径 `audit/.github/workflows/pr-gate.yml` 同步到内层公开仓 `Fzcpp/audit` 后即仓库根 `.github/workflows/pr-gate.yml`，脚本引用写作仓库根相对 `node tools/pr-gate/scope-check.mjs`、`node tools/pr-gate/directed-tests.mjs`，与内层仓根（即 `audit/` 内容）一致。
 
-双调用形态兼容：外层 tower 仓调用时文件清单可能带 `audit/` 前缀（如 `audit/src/ir/bytes.mjs`），内层仓调用时为根相对（`src/ir/bytes.mjs`）。`scope-check.mjs` 与 `directed-tests.mjs` 在比对/映射前统一用 `stripAuditPrefix` 去掉开头的 `audit/` 前缀，两种写法得到同一仓库根相对路径。
+双调用形态兼容：外层 tower 仓调用时文件清单可能带 `audit/` 前缀（如 `audit/src/air-runtime/runtime.mjs`），内层仓调用时为根相对（`src/air-runtime/runtime.mjs`）。`scope-check.mjs` 与 `directed-tests.mjs` 在比对/映射前统一用 `stripAuditPrefix` 去掉开头的 `audit/` 前缀，两种写法得到同一仓库根相对路径。
 
 ## 文件清单
 

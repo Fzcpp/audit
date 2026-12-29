@@ -98,7 +98,7 @@ export function buildEvidenceGapChecklist() {
       topic: 'JSVM 运行时限制（禁 eval/new Function、缺 TextEncoder/Path2D、Promise iOS15≤ 宏任务化）',
       layer: 'L4-real-device-only',
       status: 'pending-real-device-verify',
-      detail: 'L1/Node 静态层已由 audit/tools/wx-ir-audit（禁用 eval/Function/TextEncoder/TextDecoder 的 JSVM 检查器）+ test/ir-loader 无 TextEncoder 模拟提供静态守卫（docs/07:29,90-95,474-478）。但真机 JSVM 缺失全局的最终确认（JSVM 无 TextEncoder/Path2D/Request）与 iOS 15 及以下 Promise 宏任务化时序只能在 L4 真机游戏内日志亲验（docs/07:122-125,461），此前不得标为已覆盖闭环，故如实标 pending-real-device-verify。',
+      detail: 'L1/Node 静态层已由 audit/tools/wx-ir-audit（禁用 eval/Function/TextEncoder/TextDecoder 的 JSVM 检查器）提供静态守卫（docs/07:29,90-95,474-478）。但真机 JSVM 缺失全局的最终确认（JSVM 无 TextEncoder/Path2D/Request）与 iOS 15 及以下 Promise 宏任务化时序只能在 L4 真机游戏内日志亲验（docs/07:122-125,461），此前不得标为已覆盖闭环，故如实标 pending-real-device-verify。',
       refs: ['audit/tools/wx-ir-audit/check-wx-sources.mjs', 'docs/07:29,122-125,461'],
     },
     {

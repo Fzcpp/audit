@@ -136,14 +136,14 @@ export function mergeDirtyMask(a, b) {
  * 与上方 VNode 节点变更 `DIRTY`/`DIRTY_MASK`（`DIRTY_MASK === 255`）区分：
  * 本节的 `DIRTY_CLASS_MASK` 是补丁元数据 `dirtyClassMask` 位掩码
  * （bit0=LAYOUT、bit1=GEOM、bit2=FIELD），用于 `src/runtime/dirty.mjs`
- * DirtyTracker 通道、`tools/compiler/compile-templates.mjs` 与
- * `src/ir-loader/format.mjs`；`DIRTY_LEVEL` 是旧调度器的序数等级枚举。
+ * DirtyTracker 通道；`DIRTY_LEVEL` 是旧调度器的序数等级枚举
+ * （旧 IR 编译/加载链随 Phase F 退役）。
  *
  * THREE DIFFERENT REPRESENTATIONS EXIST IN THIS CODEBASE — NEVER MIX THEM:
  * 1. DIRTY_CLASS_MASK (bitmask): { NONE:0, LAYOUT:1, GEOM:2, FIELD:4, ALL:7 }.
  *    Used by patch metadata `dirtyClassMask` (bit0=LAYOUT, bit1=GEOM, bit2=FIELD)
- *    and by `src/runtime/dirty.mjs` DirtyTracker flags / channels, as well as
- *    `tools/compiler/compile-templates.mjs` and `src/ir-loader/format.mjs`.
+ *    and by `src/runtime/dirty.mjs` DirtyTracker flags / channels.
+ *    (The old compiler / IR-loader consumers were retired in Phase F.)
  * 2. DIRTY_LEVEL (ordinal level enum): { CLEAN:0, FIELD:1, GEOM:2, LAYOUT:3 }.
  *    Used by legacy ordinal dirty levels (`dirtyLevel >= DIRTY_LAYOUT`).
  * 3. Legacy scheduler-internal `record.dirtyMask` bit positions (removed with
