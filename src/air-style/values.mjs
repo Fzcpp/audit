@@ -2542,11 +2542,11 @@ const SHORTHAND_LONGHANDS_CACHE_LIMIT = 512;
 export function shorthandLonghands(prop) {
   const key = String(prop).toLowerCase();
   const hit = shorthandLonghandsCache.get(key);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) return hit.slice();
   const result = shorthandLonghandsUncached(key);
   if (shorthandLonghandsCache.size >= SHORTHAND_LONGHANDS_CACHE_LIMIT) shorthandLonghandsCache.clear();
   shorthandLonghandsCache.set(key, result);
-  return result;
+  return result.slice();
 }
 
 function shorthandLonghandsUncached(p) {
@@ -3163,11 +3163,11 @@ export function expandShorthand(prop, value) {
   if (typeof prop !== 'string' || typeof value !== 'string') return null;
   const key = prop + '\u0001' + value;
   const hit = expandShorthandCache.get(key);
-  if (hit !== undefined) return hit;
+  if (hit !== undefined) return hit === null ? null : { ...hit };
   const result = expandShorthandUncached(prop, value);
   if (expandShorthandCache.size >= EXPAND_SHORTHAND_CACHE_LIMIT) expandShorthandCache.clear();
   expandShorthandCache.set(key, result);
-  return result;
+  return result === null ? null : { ...result };
 }
 
 function expandShorthandUncached(prop, value) {
@@ -3291,9 +3291,10 @@ function findVarEnd(text, start) {
  */
 export function resolveVars(text, lookup, options = {}) {
   if (typeof text !== 'string' || typeof lookup !== 'function') return null;
+  const maxDepth = options.maxDepth === undefined ? VAR_MAX_DEPTH : options.maxDepth;
+  if (maxDepth < 0) return null;
   // No `var(` substring means the scan below would copy the input verbatim.
   if (text.indexOf('var(') < 0) return text;
-  const maxDepth = options.maxDepth === undefined ? VAR_MAX_DEPTH : options.maxDepth;
   const resolveString = (input, depth, active) => {
     if (depth > maxDepth) return null;
     let out = '';

@@ -1081,6 +1081,9 @@ function isCssWhitespaceCode(c) {
 function classStringHasToken(raw, token) {
   const tlen = token.length;
   if (tlen === 0) return false;
+  for (let i = 0; i < tlen; i++) {
+    if (isCssWhitespaceCode(token.charCodeAt(i))) return false;
+  }
   const len = raw.length;
   let from = 0;
   while (from <= len - tlen) {

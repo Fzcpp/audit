@@ -274,6 +274,15 @@ test('M31 class token matching preserves source precedence and token boundaries'
   attrSource.attributes = { class: 'a b' };
   assert.equal(matches(attrSource, '.b'), true);
   assert.equal(matches(attrSource, '.bb'), false);
+
+  const split = el('div', { className: 'a b' });
+  assert.equal(matches(split, '.a\\ b'), false, 'escaped-whitespace class selector never matches split tokens');
+  assert.equal(matches(split, '.a\\9 b'), false, 'hex-escaped tab in class selector never matches');
+  const single = el('div', { className: 'a b' });
+  single.attributes = { class: 'a b' };
+  assert.equal(matches(single, 'div.a\\ b'), false);
+  assert.equal(matches(single, '.a'), true);
+  assert.equal(matches(single, '.b'), true);
 });
 
 test('M31 value caches preserve expandShorthand, shorthandLonghands and resolveVars behavior', () => {
@@ -305,6 +314,66 @@ test('M31 value caches preserve expandShorthand, shorthandLonghands and resolveV
   assert.equal(resolveVars('var(--a)', (n) => (n === '--a' ? '4px' : undefined)), '4px');
   assert.equal(resolveVars('calc(var(--a) * 2)', (n) => (n === '--a' ? '4px' : undefined)), 'calc(4px * 2)');
   assert.equal(resolveVars('12px', null), null);
+  assert.equal(resolveVars('plain', () => undefined, { maxDepth: -1 }), null, 'negative maxDepth still rejects var-free input');
+  assert.equal(resolveVars('plain', () => undefined, { maxDepth: 0 }), 'plain');
+  assert.equal(resolveVars('var(--a)', (n) => (n === '--a' ? '4px' : undefined), { maxDepth: -1 }), null);
+  assert.equal(resolveVars('var(--a)', (n) => (n === '--a' ? '4px' : undefined), { maxDepth: 0 }), null);
+  assert.throws(() => resolveVars('plain', () => undefined, null), TypeError, 'null options keeps base TypeError');
+});
+
+test('M31 value caches return fresh copies so callers cannot poison them', () => {
+  const first = shorthandLonghands('margin');
+  const second = shorthandLonghands('margin');
+  assert.notEqual(first, second, 'each call returns a fresh array');
+  first.push('MUTATED');
+  assert.deepEqual(shorthandLonghands('margin'), ['margin-top', 'margin-right', 'margin-bottom', 'margin-left']);
+
+  const firstExpand = expandShorthand('margin', '1px 2px');
+  const secondExpand = expandShorthand('margin', '1px 2px');
+  assert.notEqual(firstExpand, secondExpand, 'each call returns a fresh object');
+  firstExpand['margin-top'] = 'MUTATED';
+  firstExpand.extra = 'MUTATED';
+  assert.deepEqual(expandShorthand('margin', '1px 2px'), {
+    'margin-top': '1px', 'margin-right': '2px', 'margin-bottom': '1px', 'margin-left': '2px',
+  });
+  assert.equal(expandShorthand('margin', 'var(--x)'), null);
+  assert.equal(expandShorthand('margin', 'var(--x)'), null);
+
+  const borderFirst = shorthandLonghands('border-bottom');
+  borderFirst.length = 0;
+  assert.deepEqual(shorthandLonghands('border-bottom'), ['border-bottom-width', 'border-bottom-style', 'border-bottom-color']);
+
+  const fallbackFirst = shorthandLonghands('unknown-prop');
+  fallbackFirst.push('MUTATED');
+  assert.deepEqual(shorthandLonghands('unknown-prop'), ['unknown-prop'], 'longhand fallback is also copy-on-return');
+
+  const logicalFirst = shorthandLonghands('margin-inline');
+  logicalFirst.push('MUTATED');
+  assert.deepEqual(shorthandLonghands('margin-inline'), ['margin-inline-start', 'margin-inline-end']);
+});
+
+test('M31 escaped-whitespace class selectors never match split class tokens end to end', () => {
+  const rules = compileCssTextsToRules([
+    '.a\\ b { color: red; }',
+    'div.a\\ b { background-color: blue; }',
+    '.a { color: #00ff00; }',
+  ]).rules;
+  const resolver = new StyleResolver().setRules(rules);
+  const node = el('div', { className: 'a b' });
+  const rec = resolver.resolveNode(node, { viewport: { width: 100, height: 100 } });
+  assert.deepEqual([
+    readStyleF32(rec, STYLE_U32.COLOR_R),
+    readStyleF32(rec, STYLE_U32.COLOR_G),
+    readStyleF32(rec, STYLE_U32.COLOR_B),
+  ], [0, 1, 0], 'only the plain .a rule applies to class="a b"');
+
+  const attrNode = el('div', { className: '' });
+  attrNode.attributes = { class: 'a b' };
+  const attrRec = resolver.resolveNode(attrNode, { viewport: { width: 100, height: 100 } });
+  assert.deepEqual([
+    readStyleF32(attrRec, STYLE_U32.COLOR_R),
+    readStyleF32(attrRec, STYLE_U32.COLOR_G),
+  ], [0, 1], 'attribute class source behaves the same');
 });
 
 test('M31 shared rule declaration templates preserve cascade ties and AST-object selectors', () => {
