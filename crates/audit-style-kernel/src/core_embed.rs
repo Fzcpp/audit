@@ -1,8 +1,10 @@
 //! Safe embedding API for linking the style kernel as an rlib into
 //! `crates/audit-core` (and for native Rust callers).
 //!
-//! The standalone wasm ABI (`crate::abi`) exposes the 15 `air_style_*`
-//! functions over linear memory. When this crate is linked into `audit-core`
+//! The standalone wasm ABI (`crate::abi`) exposes 15 `air_style_*` functions
+//! over linear memory (17 with the default-off `abi-v3` handoff-producer
+//! feature, which adds `air_style_publish_segments` and
+//! `air_style_segment_id`). When this crate is linked into `audit-core`
 //! as an rlib, those `#[no_mangle]` symbols are folded into the embedding
 //! cdylib and share its single memory. All mutable state lives in crate-local
 //! thread-local state (the `SESSIONS` `RefCell` and the `audit-arena`
@@ -19,15 +21,21 @@
 
 pub use crate::KernelSession;
 pub use crate::{
-    ABI_VERSION, STATUS_BAD_HANDLE, STATUS_INPUT_MISALIGNED, STATUS_OK, STATUS_OUT_OF_BOUNDS,
+    ABI_VERSION, STATUS_BAD_HANDLE, STATUS_HANDOFF_ERROR_BASE, STATUS_INPUT_MISALIGNED,
+    STATUS_OK, STATUS_OUT_OF_BOUNDS, STATUS_OUTPUT_GENERATION_OVERFLOW, STATUS_OUTPUT_NOT_RESOLVED,
     STATUS_RULES_NOT_SET, STATUS_TREE_NOT_SET, TREE_ERROR_BASE,
 };
 
 use crate::abi;
 
-/// Names of the 15 `air_style_*` functions exported by the standalone wasm
-/// module. The other 3 of the 18 module exports (`memory`, `__data_end`,
-/// `__heap_base`) are emitted by the wasm linker.
+/// Names of the `air_style_*` functions exported by the standalone wasm
+/// module.
+///
+/// Default features: 15 functions (the other 3 of the 18 module exports —
+/// `memory`, `__data_end`, `__heap_base` — are emitted by the wasm linker).
+/// With the default-off `abi-v3` feature: 17 functions (20 module exports),
+/// adding `air_style_publish_segments` and `air_style_segment_id`.
+#[cfg(not(feature = "abi-v3"))]
 pub const ABI_FUNCTION_EXPORTS: [&str; 15] = [
     "air_style_abi_version",
     "air_style_session_new",
@@ -46,6 +54,29 @@ pub const ABI_FUNCTION_EXPORTS: [&str; 15] = [
     "air_style_side_row_count",
 ];
 
+/// Names of the 17 `air_style_*` functions exported with `abi-v3` (20 wasm
+/// module exports including `memory`, `__data_end` and `__heap_base`).
+#[cfg(feature = "abi-v3")]
+pub const ABI_FUNCTION_EXPORTS: [&str; 17] = [
+    "air_style_abi_version",
+    "air_style_session_new",
+    "air_style_session_free",
+    "air_style_input_ensure",
+    "air_style_input_ptr",
+    "air_style_register_rules",
+    "air_style_set_tree",
+    "air_style_resolve",
+    "air_style_node_count",
+    "air_style_styles_ptr",
+    "air_style_errors_ptr",
+    "air_style_recomputed_count",
+    "air_style_side_bytes_ptr",
+    "air_style_side_bytes_len",
+    "air_style_side_row_count",
+    "air_style_publish_segments",
+    "air_style_segment_id",
+];
+
 /// Idempotent initialization hook for embedders.
 ///
 /// Touches the thread-local state holder and retains the `air_style_*` ABI
@@ -60,6 +91,7 @@ pub fn init() {
 /// artifact. Calling [`init`] invokes this; calling it directly is also safe
 /// and idempotent.
 pub fn force_link() {
+    #[cfg(not(feature = "abi-v3"))]
     let symbols: [usize; 15] = [
         abi::air_style_abi_version as *const () as usize,
         abi::air_style_session_new as *const () as usize,
@@ -76,6 +108,26 @@ pub fn force_link() {
         abi::air_style_side_bytes_ptr as *const () as usize,
         abi::air_style_side_bytes_len as *const () as usize,
         abi::air_style_side_row_count as *const () as usize,
+    ];
+    #[cfg(feature = "abi-v3")]
+    let symbols: [usize; 17] = [
+        abi::air_style_abi_version as *const () as usize,
+        abi::air_style_session_new as *const () as usize,
+        abi::air_style_session_free as *const () as usize,
+        abi::air_style_input_ensure as *const () as usize,
+        abi::air_style_input_ptr as *const () as usize,
+        abi::air_style_register_rules as *const () as usize,
+        abi::air_style_set_tree as *const () as usize,
+        abi::air_style_resolve as *const () as usize,
+        abi::air_style_node_count as *const () as usize,
+        abi::air_style_styles_ptr as *const () as usize,
+        abi::air_style_errors_ptr as *const () as usize,
+        abi::air_style_recomputed_count as *const () as usize,
+        abi::air_style_side_bytes_ptr as *const () as usize,
+        abi::air_style_side_bytes_len as *const () as usize,
+        abi::air_style_side_row_count as *const () as usize,
+        abi::air_style_publish_segments as *const () as usize,
+        abi::air_style_segment_id as *const () as usize,
     ];
     let _ = core::hint::black_box(symbols);
 }
@@ -157,5 +209,20 @@ pub fn errors(handle: u32) -> Option<Vec<u32>> {
 
 /// Copy of the UST1 side-table stream, or `None` for a bad handle.
 pub fn side_bytes(handle: u32) -> Option<Vec<u8>> {
-    abi::with_session_ref(handle, |session| session.side_bytes.clone())
+    abi::with_session_ref(handle, |session| session.side_bytes_le())
+}
+
+/// Publish the session outputs as `STYLE_ROWS` / `STYLE_UST1` handoff
+/// segments (`abi-v3`; status semantics of
+/// [`crate::abi::air_style_publish_segments`]).
+#[cfg(feature = "abi-v3")]
+pub fn publish_segments(handle: u32) -> u32 {
+    abi::air_style_publish_segments(handle)
+}
+
+/// Current live segment id for `kind` (`1` STYLE_ROWS, `2` STYLE_UST1; `0`
+/// when none/stale/released/invalid) (`abi-v3`).
+#[cfg(feature = "abi-v3")]
+pub fn segment_id(handle: u32, kind: u32) -> u32 {
+    abi::air_style_segment_id(handle, kind)
 }
