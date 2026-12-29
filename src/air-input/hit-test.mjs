@@ -593,6 +593,118 @@ function snapshotsEqual(a, b) {
   return true;
 }
 
+// M56 round2 (P2 residual): every property read the entries fast path and
+// its settled consumers rely on. Admission compares each read against the
+// value derived from `_entries` (see consumedReadValue); any mismatch
+// fails closed to legacy reads. A defineProperty-forged prototype object
+// whose own fields diverge on ANY consumed read is therefore rejected —
+// the admitted residue is exactly the behaviorally-equivalent class
+// (all reads agree with `_entries`, hence entries results == legacy
+// results), which no in-tree construction produces.
+const CONSUMED_STYLE_READS = [
+  'display', 'visibility', 'pointerEvents', 'pointer-events',
+  'zIndex', 'z-index', 'position', 'opacity', 'isolation',
+  'overflowX', 'overflow-x', 'overflowY', 'overflow-y', 'overflow',
+  'transform', 'transformRef', 'transformOrigin', 'transform-origin',
+  'borderRadius', 'border-radius', 'radius',
+  'borderTopLeftRadius', 'border-top-left-radius',
+  'borderTopRightRadius', 'border-top-right-radius',
+  'borderBottomRightRadius', 'border-bottom-right-radius',
+  'borderBottomLeftRadius', 'border-bottom-left-radius',
+  'isFlexItem', 'isGridItem',
+];
+
+// Border-radius corner normalization in the declaration's shorthand
+// synthesis (style.mjs normalizeRadiusLonghandValue): 1 token as-is,
+// 2 tokens collapsed when equal, anything else -> cannot synthesize.
+function normalizeRadiusCornerTokens(value) {
+  const tokens = value.trim().split(/\s+/).filter((t) => t !== '');
+  if (tokens.length === 1) return tokens[0];
+  if (tokens.length === 2) return tokens[0] === tokens[1] ? tokens[0] : `${tokens[0]} ${tokens[1]}`;
+  return null;
+}
+
+const RADIUS_CORNER_NAMES = [
+  'borderTopLeftRadius', 'borderTopRightRadius',
+  'borderBottomRightRadius', 'borderBottomLeftRadius',
+];
+
+function collapseRadiusValues(values) {
+  if (values.length === 4) {
+    const [t, r, b, l] = values;
+    if (t === r && r === b && b === l) return t;
+    if (t === b && r === l) return `${t} ${r}`;
+    if (r === l) return `${t} ${r} ${b}`;
+    return `${t} ${r} ${b} ${l}`;
+  }
+  if (values.length === 2) {
+    return values[0] === values[1] ? values[0] : `${values[0]} ${values[1]}`;
+  }
+  return null;
+}
+
+// The declaration's borderRadius shorthand synthesis for the four corner
+// longhands in the map ('' when any corner is missing or unnormalizable,
+// matching _synthesizeShorthand: equal priorities are guaranteed here
+// because admission requires the empty priority, so the priority check
+// in the genuine synthesis always passes).
+function synthesizedBorderRadius(map) {
+  const hs = [];
+  const vs = [];
+  for (const name of RADIUS_CORNER_NAMES) {
+    const raw = map.get(name);
+    if (raw === undefined) return '';
+    const norm = normalizeRadiusCornerTokens(raw);
+    if (norm === null) return '';
+    const toks = norm.split(' ');
+    hs.push(toks[0]);
+    vs.push(toks.length === 2 ? toks[1] : toks[0]);
+  }
+  const hStr = collapseRadiusValues(hs);
+  if (hStr === null) return '';
+  if (hs.every((h, i) => h === vs[i])) return hStr;
+  const vStr = collapseRadiusValues(vs);
+  return vStr === null ? '' : `${hStr} / ${vStr}`;
+}
+
+// Value a genuine VStyleDeclaration proxy returns for a consumed property
+// name, derived from the entries map: stored longhand (or ''), kebab
+// reads canonicalize to the camel entry, overflow/borderRadius
+// synthesized from their longhands when fully present.
+function consumedReadValue(map, name) {
+  const isRadiusLonghandSource = name === 'borderTopLeftRadius' || name === 'border-top-left-radius'
+    || name === 'borderTopRightRadius' || name === 'border-top-right-radius'
+    || name === 'borderBottomRightRadius' || name === 'border-bottom-right-radius'
+    || name === 'borderBottomLeftRadius' || name === 'border-bottom-left-radius';
+  if (!isRadiusLonghandSource && name !== 'borderRadius' && name !== 'border-radius') {
+    if (name === 'overflow') {
+      const ox = map.get('overflowX');
+      const oy = map.get('overflowY');
+      if (ox === undefined || oy === undefined) return '';
+      return collapseRadiusValues([ox, oy]);
+    }
+    if (name.includes('-')) {
+      // camelize: overflow-x -> overflowX, pointer-events -> pointerEvents,
+      // z-index -> zIndex, transform-origin -> transformOrigin,
+      // border-top-left-radius -> borderTopLeftRadius, ...
+      const camel = name.replace(/-([a-z])/g, (_m, ch) => ch.toUpperCase());
+      const v = map.get(camel);
+      return v === undefined ? '' : v;
+    }
+    const v = map.get(name);
+    return v === undefined ? '' : v;
+  }
+  if (name === 'borderRadius' || name === 'border-radius') {
+    return synthesizedBorderRadius(map);
+  }
+  // radius longhand or its kebab spelling -> the camel entry
+  const camel = name.includes('-')
+    ? name.replace(/-([a-z])/g, (_m, ch) => ch.toUpperCase())
+    : name;
+  const v = map.get(camel);
+  return v === undefined ? '' : v;
+}
+
 /**
  * M56 round2: VStyleDeclaration entries fast path for readStyleInfo.
  *
@@ -615,14 +727,20 @@ function snapshotsEqual(a, b) {
  * - brand: the object must be `instanceof VStyleDeclaration` (the genuine
  *   constructor imported from air-vnode/style.mjs; air-vnode has no
  *   air-input imports so there is no cycle). A foreign class that merely
- *   reuses the name `VStyleDeclaration` is rejected.
- * - proxy shape: `instanceof` alone is still spoofable via
- *   `Object.create(VStyleDeclaration.prototype)` + own fields, so the get
- *   trap behaviors the fast path relies on are verified: `length` mirrors
- *   `_entries.length`, `cssText` is a string, every undeclared property
- *   read returns '' (the genuine proxy's sentinel, never undefined), and
- *   the consumed `display` read equals the stored entry (or '' when
- *   absent). Any mismatch -> null -> legacy property reads.
+ *   reuses the name `VStyleDeclaration` is rejected. `instanceof` alone is
+ *   still forgeable via `Object.create(VStyleDeclaration.prototype)`, so
+ *   admission additionally verifies EVERY property read the entries fast
+ *   path (and its settled-transform/radius/flex consumers) relies on
+ *   against the entries map — see CONSUMED_READS below. Assignment-based
+ *   spoofs fail twice over: `length`/`cssText` are accessor-only on the
+ *   prototype (plain assignment throws), and any other diverging own
+ *   field mismatches a consumed read. A fully-behavior-equivalent foreign
+ *   object (every consumed read agreeing with `_entries`) is
+ *   indistinguishable from the genuine proxy by construction — and
+ *   returning identical values to legacy reads is exactly what admission
+ *   then guarantees, so the residue is behavioral equivalence, not a
+ *   divergence. (A true private brand would require changing
+ *   `src/air-vnode/style.mjs`, outside this mission's scope.)
  * - entries: `_entries` must be an array of triples with string name and
  *   value (empty/absent priority only), camel names must be unique (legacy
  *   proxy get returns the FIRST match; a duplicate would make entry-map
@@ -670,13 +788,49 @@ function admitStyleEntries(style) {
     snapshot[j + 1] = value;
     snapshot[j + 2] = priority;
   }
-  // Genuine proxy get-trap brand checks (see admission docs above).
+  // Genuine proxy get-trap brand checks (see admission docs above):
+  // length/cssText shape, the '' undeclared sentinel, and EVERY consumed
+  // property read compared against the entries-derived value. The
+  // consumed set is exactly what readEntriesStyleInfo plus the settled
+  // consumers (nodeOwnTransform transform/transformRef skip,
+  // radiiForNode radius probe, isFlexGridContainerStyle display read)
+  // would obtain from a genuine proxy:
+  //   longhands          -> entry value, or '' when absent;
+  //   kebab spellings    -> the same camel entry (proxy canonicalizes the
+  //                         name, so 'z-index' reads the zIndex entry);
+  //   pointerEvents      -> when the empty/missing camel falls back to
+  //                         'pointer-events' in the legacy chain, both
+  //                         reads are '' on a genuine proxy, so that
+  //                         fallback stays a no-op — same for the
+  //                         overflowX/overflowY kebab fallbacks;
+  //   overflow shorthand -> synthesized from the longhands when both are
+  //                         present ('x' or 'x y'), else '' (a genuine
+  //                         declaration never stores an `overflow` entry;
+  //                         collapseLonghandValues for 2 values);
+  //   borderRadius       -> the four corner longhands collapsed per the
+  //                         declaration's own synthesis (normalize each
+  //                         corner to 1-2 tokens, `h / v` when the
+  //                         horizontal/vertical quads differ), else '';
+  //                         'radius' is NOT a shorthand longhand, so it
+  //                         reads its own entry verbatim;
+  //   isFlexItem/isGridItem -> stored strings ('true'), never boolean true,
+  //                         so the legacy `=== true` flags are false for
+  //                         every entry value map.get can return.
+  // A hand-crafted object (e.g. Object.create(VStyleDeclaration.prototype)
+  // with defineProperty own fields diverging on any consumed read) fails
+  // closed to the legacy path; only a behaviorally equivalent object —
+  // every consumed read equal to the entries-derived value — is admitted,
+  // and that object's entries results equal its legacy results by
+  // construction. All checks run once per admission (the settled cache
+  // thereafter validates the content snapshot alone).
   try {
     if (style.length !== n) return null;
     if (typeof style.cssText !== 'string') return null;
     if (style.m56AdmitSentinel !== '') return null;
-    const display = map.get('display');
-    if (style.display !== (display === undefined ? '' : display)) return null;
+    for (const name of CONSUMED_STYLE_READS) {
+      const expected = consumedReadValue(map, name);
+      if (style[name] !== expected) return null;
+    }
   } catch {
     return null;
   }

@@ -436,6 +436,186 @@ test('M56 P1-2: forged same-named VStyleDeclaration classes fail closed to legac
   assert.equal(readStyleInfo(protoNoField).displayNone, false, 'prototype spoof without own field still legacy');
 });
 
+// M56 round2 P2 (review-m56-input-r2 P2-1): the reviewer's tailored
+// defineProperty prototype spoof — length/cssText/sentinel/display forged
+// to match _entries while a consumed field (visibility) diverges — must
+// fail closed to legacy reads. Admission now verifies EVERY consumed
+// read against the entries map, so any single diverging own field
+// (visibility, display, overflow, borderRadius, kebab spellings, ...)
+// rejects. Only a behaviorally equivalent object (every consumed read
+// agreeing with _entries) is admitted, and its entries results then
+// equal its legacy results by construction.
+
+function definePropertySpoof(fields) {
+  const genuine = vnodeStyle({ display: 'block' });
+  const VStyle = Object.getPrototypeOf(genuine).constructor;
+  const spoof = Object.create(VStyle.prototype);
+  for (const [name, value] of Object.entries(fields)) {
+    Object.defineProperty(spoof, name, {
+      value, writable: true, enumerable: true, configurable: true,
+    });
+  }
+  return { spoof, VStyle };
+}
+
+// Entries-derived expectation for every consumed read, mirrored from the
+// genuine proxy behavior admission assumes.
+function consumedExpectations(entriesObj) {
+  const g = entriesObj;
+  const tl = g.borderTopLeftRadius;
+  const tr = g.borderTopRightRadius;
+  const br = g.borderBottomRightRadius;
+  const bl = g.borderBottomLeftRadius;
+  const radius = (tl !== undefined && tr !== undefined && br !== undefined && bl !== undefined)
+    ? g.borderRadius : '';
+  return {
+    display: g.display ?? '',
+    visibility: g.visibility ?? '',
+    pointerEvents: g.pointerEvents ?? '',
+    'pointer-events': g['pointer-events'] ?? '',
+    zIndex: g.zIndex ?? '',
+    'z-index': g['z-index'] ?? '',
+    position: g.position ?? '',
+    opacity: g.opacity ?? '',
+    isolation: g.isolation ?? '',
+    overflowX: g.overflowX ?? '',
+    'overflow-x': g['overflow-x'] ?? '',
+    overflowY: g.overflowY ?? '',
+    'overflow-y': g['overflow-y'] ?? '',
+    overflow: g.overflow ?? '',
+    transform: g.transform ?? '',
+    transformRef: g.transformRef ?? '',
+    transformOrigin: g.transformOrigin ?? '',
+    'transform-origin': g['transform-origin'] ?? '',
+    borderRadius: radius,
+    'border-radius': radius,
+    radius: g.radius ?? '',
+    borderTopLeftRadius: tl ?? '',
+    'border-top-left-radius': g['border-top-left-radius'] ?? '',
+    borderTopRightRadius: tr ?? '',
+    'border-top-right-radius': g['border-top-right-radius'] ?? '',
+    borderBottomRightRadius: br ?? '',
+    'border-bottom-right-radius': g['border-bottom-right-radius'] ?? '',
+    borderBottomLeftRadius: bl ?? '',
+    'border-bottom-left-radius': g['border-bottom-left-radius'] ?? '',
+    isFlexItem: g.isFlexItem ?? '',
+    isGridItem: g.isGridItem ?? '',
+  };
+}
+
+test('M56 P2-1: defineProperty proto spoof with a diverging consumed field fails closed to legacy', () => {
+  const entries = [
+    ['display', 'none', ''], ['visibility', 'hidden', ''], ['overflowX', 'hidden', ''],
+  ];
+  const expect = consumedExpectations({
+    display: 'none', visibility: 'hidden', overflowX: 'hidden',
+  });
+  // The reviewer's exact probe: display/length/cssText/sentinel forged to
+  // match _entries, visibility forged to diverge. Legacy own-field reads
+  // give display:none + visibility:visible; entries semantics would give
+  // visibility:hidden. Admission must reject on the visibility mismatch.
+  const { spoof } = definePropertySpoof({
+    _entries: entries,
+    length: 3,
+    cssText: 'display: none; visibility: hidden; overflow-x: hidden',
+    m56AdmitSentinel: '',
+    display: 'none',
+    visibility: 'visible',
+    overflowX: 'hidden',
+  });
+  const legacy = {
+    display: spoof.display, visibility: spoof.visibility, overflowX: spoof.overflowX,
+    // defineProperty own fields for every other consumed name, read back
+    // verbatim ('' where entries declare nothing) — the legacy path must
+    // see the same values the spoof exposes, never entries semantics.
+    pointerEvents: spoof.pointerEvents, zIndex: spoof.zIndex, position: spoof.position,
+    opacity: spoof.opacity, overflowY: spoof.overflowY, overflow: spoof.overflow,
+    transform: spoof.transform, isolation: spoof.isolation,
+    isFlexItem: spoof.isFlexItem, isGridItem: spoof.isGridItem,
+    'pointer-events': spoof['pointer-events'], 'z-index': spoof['z-index'],
+  };
+  assert.deepEqual(
+    infoTuple(readStyleInfo(spoof)),
+    infoTuple(readStyleInfo(legacy)),
+    'diverging visibility spoof reads legacy own fields',
+  );
+  assert.equal(readStyleInfo(spoof).visibilityState, 'visible');
+  assert.equal(readStyleInfo(spoof).displayNone, true, 'own display:none still honored by legacy path');
+
+  // Every single consumed-read divergence rejects: forge one field at a
+  // time (all others matching entries) and confirm legacy semantics.
+  const divergences = [
+    ['display', 'block'],
+    ['visibility', 'visible'],
+    ['overflowX', 'visible'],
+    ['overflow', 'visible'],
+    ['borderRadius', '9px'],
+    ['radius', '9px'],
+    ['pointerEvents', 'auto'],
+    ['pointer-events', 'auto'],
+    ['zIndex', '7'],
+    ['z-index', '7'],
+    ['position', 'absolute'],
+    ['opacity', '0.5'],
+    ['transform', 'scale(2)'],
+    ['transformRef', '3'],
+    ['transformOrigin', '0 0'],
+    ['transform-origin', '0 0'],
+    ['borderTopLeftRadius', '9px'],
+    ['border-top-left-radius', '9px'],
+    ['isFlexItem', true],
+    ['isGridItem', true],
+  ];
+  for (const [field, forged] of divergences) {
+    const fields = { _entries: entries, length: 3, cssText: 'x', m56AdmitSentinel: '', ...expect };
+    fields[field] = forged;
+    const { spoof: s2 } = definePropertySpoof(fields);
+    assert.deepEqual(
+      infoTuple(readStyleInfo(s2)),
+      infoTuple(readStyleInfo({
+        display: s2.display, visibility: s2.visibility, pointerEvents: s2.pointerEvents,
+        zIndex: s2.zIndex, position: s2.position, opacity: s2.opacity,
+        overflowX: s2.overflowX, overflowY: s2.overflowY, overflow: s2.overflow,
+        transform: s2.transform, isolation: s2.isolation,
+        isFlexItem: s2.isFlexItem, isGridItem: s2.isGridItem,
+        'pointer-events': s2['pointer-events'], 'z-index': s2['z-index'],
+      })),
+      `diverging ${field} must fail closed to legacy`,
+    );
+  }
+});
+
+test('M56 P2-1: behaviorally equivalent defineProperty spoof admits and equals legacy (residue pinned)', () => {
+  const entries = [
+    ['display', 'none', ''], ['visibility', 'hidden', ''], ['overflowX', 'hidden', ''],
+    ['borderTopLeftRadius', '2px', ''], ['borderTopRightRadius', '2px', ''],
+    ['borderBottomRightRadius', '2px', ''], ['borderBottomLeftRadius', '2px', ''],
+  ];
+  const src = vnodeStyle({
+    display: 'none', visibility: 'hidden', overflowX: 'hidden',
+    borderTopLeftRadius: '2px', borderTopRightRadius: '2px',
+    borderBottomRightRadius: '2px', borderBottomLeftRadius: '2px',
+  });
+  const expect = consumedExpectations(src);
+  const { spoof } = definePropertySpoof({
+    _entries: entries,
+    length: entries.length,
+    cssText: src.cssText,
+    m56AdmitSentinel: '',
+    ...expect,
+  });
+  const legacyFields = {
+    display: spoof.display, visibility: spoof.visibility, pointerEvents: spoof.pointerEvents,
+    zIndex: spoof.zIndex, position: spoof.position, opacity: spoof.opacity,
+    overflowX: spoof.overflowX, overflowY: spoof.overflowY, overflow: spoof.overflow,
+    transform: spoof.transform, isFlexItem: spoof.isFlexItem, isGridItem: spoof.isGridItem,
+  };
+  assert.deepEqual(infoTuple(readStyleInfo(spoof)), infoTuple(readStyleInfo(legacyFields)),
+    'fully-equivalent spoof: entries results equal legacy results');
+  assert.equal(readStyleInfo(spoof).displayNone, true);
+  assert.equal(readStyleInfo(spoof).visibilityState, 'hidden');
+});
+
 test('M56 P1-2: objects inheriting a genuine declaration stay exact on the entries path', () => {
   const genuine = vnodeStyle({ display: 'none', overflowX: 'hidden' });
   const VStyle = Object.getPrototypeOf(genuine).constructor;
