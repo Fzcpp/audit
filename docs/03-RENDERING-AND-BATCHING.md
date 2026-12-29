@@ -2,6 +2,8 @@
 
 > 适用范围：`audit` 保留态实例批渲染、完整 `batchKey` 与固定实例槽 `order/IB` 合批、矢量批 A 与纹理/字形批 B、硬件 stencil 裁剪与 `clipSetId`、三个离屏 pass 岛与单叶颜色矩阵 filter 直算、3D `<canvas>` 叠放契约、WebGL1 兜底。组件模板、槽位字段与 `VecInstance`/`TexInstance` 字节偏移定义见 [02-IR-SPEC-AND-SLOTS](02-IR-SPEC-AND-SLOTS.md)；布局与文本度量见 [04-LAYOUT-AND-TEXT-PIPELINE](04-LAYOUT-AND-TEXT-PIPELINE.md)；DOM 桥与 L1/L2/L3 回退执行见 [05-DOM-BRIDGE-AND-FALLBACK](05-DOM-BRIDGE-AND-FALLBACK.md)；质量门与干净锁窗口径见 [06-QUALITY-GATES-AND-MILESTONES](06-QUALITY-GATES-AND-MILESTONES.md)；微信平台约束见 [07-WEIXIN-PLATFORM-CONSTRAINTS](07-WEIXIN-PLATFORM-CONSTRAINTS.md)；基线差异档案见 [08-BASELINE-DIVERGENCES](08-BASELINE-DIVERGENCES.md)；当前状态与路线图见 [09-CURRENT-STATUS-AND-ROADMAP.md](09-CURRENT-STATUS-AND-ROADMAP.md)；工程手册见 [10-ENGINEERING-HANDBOOK.md](10-ENGINEERING-HANDBOOK.md)；证据台账见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md)（文档白名单共 13 篇 `docs/*.md`：`00`～`11` 与 `DECISIONS.md`，另含根级 `README.md` 与 `AGENTS.md`）。M21 WebGL2 批 A 原型实测见本文 §13。
 
+> **现状对齐（wave3，2026-12-29）**：本文三模式机/present-split/隔离桥等旧渲染章节为历史规范，统一 WebGL2 pass 图已合入（#264）且 stencil 已收敛单一实现（#279：按 hunk 回退 #265 renderer 内联版、恢复 `src/air-render/stencil-clip.mjs` 栈实现，保留空区域 NEVER 语义），group FBO composite hook 已合入（#275）；旧 `src/render-plan`/`src/scene-assembler` 已删（F-3a #285、F-0 #280），活路径为唯一 pass 图。现时状态见 `docs/09` §0.1b / `docs/11` §0.1d【代码实证】。
+
 ## 0. 基线、双像素靶契约与统一硬门
 
 ### 0.1 基线与证据分层【代码实证】

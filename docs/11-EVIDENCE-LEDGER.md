@@ -2,6 +2,8 @@
 
 ## 0. 最新证据坐标与未达标总表（2026-12-29，`Fzcpp/audit` `main`）
 
+> **体积门禁口径更新（2026-12-29，PR #291）**：自设 3.85 MiB 引擎 bundle 舒适目标已移除，仅保留 4 MiB 分包/主包硬限与 3.8 MiB 主包余量 warning；下文历史行（§0.1c 及更早 §1～§14）中出现的 3.85 MiB 目标/4,037,017 B 均为当时口径快照，不再作为当前门禁。
+
 > 下方 §1～§14 为从立项、MS1 到 2026-12-26/27 各批次的历史证据留档（其中 `mountIR`/`LK2` 原型指标与 typora `M0b` 基线指标均非当前 AIR1 直驱运行链成绩）。**现行结论以本节与 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 顶部状态栏为准。** 所有数字均按三类证据标签标注。
 
 ### 0.1 已合入 `main`（PR #255 / 历史 PR，经独立评审与测试）的本轮关键证据【代码实证 / 报告实测】
@@ -48,6 +50,40 @@
 | #270 `cb7390f6` | Phase E 首步：删 `audit_abi.rs`（5,111 行）/23 个旧 `audit_*` wasm 导出/AuditSource 双单态化；新增 `fx_hash.rs`；`wx-wasm-loader` profile 改 v2（37/35）、`wx-engine-boot` 预热改 v2（1 合成探针节点，abiVersion 2）；删 15 个旧 v1 test/kernel 文件；`kernel-gate` 冒烟改校验 v2 `air_layout_*` 且禁止 `audit_*`；`kernel/session.mjs` 已无生产 import | cargo **547/0**、kernel **18/18**、platform-wx **387/387**、air-gate **183/183**、air-layout **805/805**、platform **11/11**、air-assembly **963/963** | wasm 1,079,759→**790,070 B（−289,689 B / −26.8%）、导出 60→37**（34 `air_layout_*` + memory + `__data_end`/`__heap_base`）、0 imports，sha256 `2675ba9d14793ef6f012d4157a160a5f31c06b971b4860badacf2ceacf4c2e64`；**诚实披露：790,070 B 仍高于历史预算 584,723 B（205,347 B），但仓库已无自动化测试读取该数字（旧 hygiene 测试不在树中），记历史预算失效/待重审、当前实测 790,070 B 无自动门**；已知范围外遗留 `test/font-authority`、`test/font-shaper-rs`、`test/mountir*`、`test/render-plan-soa`、`test/text-l1`、`test/remote-verify`、`test/m1-gate/m443-boot-prewarm` 与 `tools/m1/formal-window-run.mjs` 仍引用旧 v1/`kernel/session`，随后续 Phase E JS 死代码清理 PR 删除（在途） |
 
 进行中（未合入，不记入上表完成项）：Phase E JS 死代码清扫（删 `js-layout.mjs`/`lk2`/`layout-l2`/`layout-scheduler`/`text-l1`/`font-shaper-rs`/`font-authority`/`text-pack`/`wx-mount-pipeline` 与旧测试、`browser-host.getIsolatedWebGL2Context`）；真实 Chrome Phase C 像素验证（另有 agent 在验证）；预烘焙默认收尾（APR1/模板/FontAsset 默认）未做；3.85 MiB bundle 目标当前通过但余量仅靠 JS 硬切释放（现约 3.94 MB，余 ~98 KB）。
+### 0.1d 2026-12-29 wave3（PR #272–#290）证据对照表
+
+> 基点 `Fzcpp/audit` `main`/分支头 `91e94d153`（PR #290 F-7 本批即将合入）。每行含 PR/merge sha 与诚实边界；§0.1b/§0.1c 历史表保留不回改。目录存废以本任务 `ls`/`grep` + `git log` 实测为准，体积以 `stat`+`WebAssembly.Module.exports` 复算为准。
+
+| PR / merge sha | 做了什么 | 测试命令与真实数字 / 产物与诚实边界 |
+|---|---|---|
+| #272 `beedc3fde` | Chrome canary 修复（Phase C 浏览器验证批） | fruit-ninja 主菜单双视口 tol24 像素差 10.95%/11.54%（#272 时点，后由 #273 回落）；`windowValid=false` 参考窗【报告实测】 |
+| #273 `a4c42aca2` | Rust flex 固有宽修复 `intrinsic_width_uncached` | 布局 wasm **790,805 B / 37 exports / 0 imports**，sha256 `0d57e72d1105497bac4ae4723f46b76d7e94c9273704e6268b8bc58bfc2bd52d`【代码实证】；Chrome 复测见下「口径注记」 |
+| #274 `5fe21f159` | Phase E JS 清扫：删 372 文件、−178k 行（`js-layout`/`lk2`/`font-shaper-rs`/`text-l1`/`font-authority`/`text-pack`/`render-plan-soa`/`wx-mount-pipeline`/`kernel` 等） | bundle 3,951,820 B / 92 modules【代码实证】 |
+| #275 `8d05be565` | group-FBO：mix-blend/group opacity group FBO composite hook | 【代码实证】 |
+| #276 `cde71a6a9` | 基线红测修复：m361 staging 静态闭包、aot manifest、wx-ir 扫描器 `Function.prototype` 豁免 | 【代码实证】 |
+| #277 `1295bc372` | F-1：assembly 透传 `fontAsset`/`fontAssets`/`fontAssetFamily`/`strictFontAsset` | 【代码实证】 |
+| #278 `f592750fd` | F-2：Web boot FontAsset 选项归一化/取字节/转发，错误码 `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` 字面常量 | 【代码实证】 |
+| #279 `8e6c171bc` | stencil 单一实现：按 hunk 回退 #265 renderer 内联版，恢复 `stencil-clip.mjs` 栈实现，保留空区域 NEVER 语义 | bundle 4,006,686 B / 96 loaded / 93 bundled【代码实证】 |
+| #280 `764543a76` | F-0：删 `scene-assembler`、`ir-wx` | 【代码实证】 |
+| #281 `f309de3e3` | F-1 死目录：删 `field-mapper`、`template-matcher`、`aot-baseline`、`fragment-pipeline`、`fragment-replay` | 【代码实证】 |
+| #282 `7d58363de` | wx APR1 预烘焙链：`build-wx` 自动烘焙 `rules.apr1` + `keyframes.json`（旁路 sidecar，APR1 v1 未变；`--site`/`siteDir` 优先，外链 `<link>` 硬失败；manifest 记 sha256/bytes/ruleCount/diagnostics/sourceCssSha256 与 keyframes）；`wx-entry.bootGame` 默认 fail-closed（`WX_ENTRY_PRECOMPILED_RULES_REQUIRED/INVALID`、`WX_ENTRY_KEYFRAMES_REQUIRED/INVALID`，仅 `allowCssTextCompile:true` 走旧文本）；`wx-air-boot` 转发并跳过 collectStyleTexts；主包 `.apr1` 判负 `PRECOMPILED_RULES_IN_MAIN_PACKAGE` | 【代码实证】仅 L1 静态/mock 口径 |
+| #283 `52153102a` | F-5a：删 `aot-bundler` | 【代码实证】 |
+| #284 `43fae765a` | F-6a：删 `opt-in`、`opt-in-planner` | 【代码实证】 |
+| #285 `5e94a4e40` | F-3a：删 `scroll-controller`、`render-plan`（src/）、`pointer-routing`、`test/m1-interactions` | 【代码实证】 |
+| #286 `92e79d552` | F-6b：删 `fallback-policy`、`fallback-circuit`、`circuit-drill*`；M2 circuitDrill 收口扁平节、嵌套 adapter 删除、缺 runner 即 missing-runner fail-closed，四道熔断门/阈值/拒绝码不变 | 【代码实证】 |
+| #287 `e4b133a76` | F-5b：删 `dom-bridge`、`dom-p0-verify`；M2 双跑链改双臂 native + native-again，schema `m2-dual-run/1`，pageerror 臂 5→4 | 【代码实证】 |
+| #288 `34be10271` | wx FontAsset 预烘焙链：`build-wx` 在 host TTF + site 时自动烘焙 `font.faf1`（`extractCharsetFromSite`+`bakeFontAssetSync`，`kernScope:'ascii+common'`、`kernTopN:512`，漏字抛 `WX_BUILD_FONT_ASSET_MISSING_GLYPHS`；manifest `air1[].fontAsset` 等字段）；`wx-entry.bootGame` 默认读 `font.faf1` 注入 FontAsset 族选项，与 legacy ttf 互斥（`WX_ENTRY_FONT_SOURCE_CONFLICT`），损坏 fail-closed `WX_ENTRY_FONT_ASSET_INVALID`，缺失沿用 legacy 无字体流程；`wx-air-boot` 转发并修正不被 shaper-backed metricsProvider 遮蔽；`FONT_REQUIRED` 放行 FontAsset | 【代码实证】仅 L1 |
+| #289 `6fff5558a` | F-6c：删 `runtime`、`reconcile`、`reconcile-ir`、`package-validator`、`event-geometry` 残件（sync-read-guard）、`prototypes/mountir` 旧链；保留 draw-plan 纯几何函数 | 【代码实证】 |
+| PR #290 `91e94d153` | F-7：工具侧内联 `tools/wx-build/air1-container.mjs`（568 行）并删 `src/ir`/`src/ir-loader`/`tools/compiler`/`tools/state-baker` 及测试，删退役 `wx-mount-renderer`/`wx-engine-boot`/`wx-engine-mount-timing` 三文件及 4 测试；字节等价 golden 测试通过 | PR #290 视为已合入/本批即将合入【代码实证】 |
+
+**口径注记（wave3）**：
+
+- **bundle/wasm 实测**【代码实证】：当前 wx 引擎 bundle **4,017,320 B / 93 modules**（仅保留 4 MiB 分包硬限，余约 177 KB（自设 3.85 MiB 舒适目标已由 PR #291 移除，上传压缩后余量更宽裕）；L1 静态口径，`test/platform-wx` 断言 `moduleCount=93`）；布局 wasm **790,805 B / 37 exports / 0 imports**（sha256 `0d57e72d…c58bfc2bd52d`）、FontShaper wasm **176,642 B / 18 exports / 0 imports**（sha256 `23aeba487734e827…`），均为本任务 `stat`+`WebAssembly.Module.exports/imports` 复算。
+- **全量测试（F-7 等价基线实跑）**【报告实测】：`node --test` **13,791 tests / 13,776 pass / 15 skipped / 0 fail / exit 0**（124.9s）；bundle 门与 minify 门全过。
+- **Chrome 复测（#273 生效）**【报告实测】：fruit-ninja 主菜单双视口 tol24 像素差从 #272 的 10.95%/11.54% 回落 **3.52%/3.24%**（新采原版）或 **3.73%/3.70%**（Phase 0 黄金），低于 Phase 0 基线 3.87%/5.83%；胶囊/卡片竖排塌陷消失；零 console/page error、无 `RenderContractError`；残余为小字文本 1–2 字折行微差与背景随机水果位置差；SwiftShader 参考窗 `windowValid=false/perfClaim=false`；产物在 `verify-output/audit-migration-work/verify-273-fruit-ninja/`（仓外，不入库）。不得升级为正式像素门或性能结论。
+- **§6.6 D1 对账**【代码实证】：已删 17、保留 2（`gpu-uploader` 例外、`perf-gate` 暂留 F-4 条件批）；`src/viewport-env`/`src/transition`/`tools/m1`/`tools/m2`/`tools/harness` 保留，`tools/mountir`+`prototypes/mountir` 剩余属 F-2 待定。逐行见 ARCHITECTURE-NO-COMPROMISE §6.6。
+- **未证实/未做**【未证实待验】：L3/L4 未验（wx 全链仅 L1）；Rsk-4 FontAsset 字形栅格化仍走平台 canvas 族；预烘焙相对文本编译的运行时耗时收益未证实；F-2、R-5、R-6、T-1、T-2 未做。`reports/**` 历史数字不回改。
+
 
 ### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
 
@@ -57,7 +93,7 @@
 | M1 冷挂载 ≤20ms / M2 冷切 `frameMs` ≤20–25ms、`wallToSettled` ≤40–50ms | **未通过** | 旧 `mountIR` 原型非独占窗 `syncMs` 23.7ms（DPR1 中位）与 own-rust 远程无效窗 57.8/62.7ms 均 >20ms 且非当前 AIR1 直驱；当前 AIR1 尚无干净窗正式挂载读数 |
 | 高负载 + SwiftShader 下的单格浏览器采集 | **未通过（卡死/超时实录）** | 2026-12-29 高并发 CPU 满载下：AIR clash battle ~26 min 主进程退出（DevTools 端口拒连，孤儿渲染进程自旋，由 Chief 精确清 PID 恢复 Chrome=0）；加固 driver 后 `brick-breaker level-1` canary attempt 1 撞 480s 硬看门狗超时（看门狗与孤儿清理有效 `chromeAfter=0`），attempt 2 被 agent 2h 超时打断。对比参考：原版 clash battle 黄金采集单格 `durationMs=71,587ms`（同样 `windowValid=false`）。解释：软光栅下 JS 布局/DOM shim/全屏 FBO 每帧总开销大 + 负载争抢；非干净硬件 GPU 正式结论 |
 | 18 格对局像素对拍（含 M1485/M1492 等修复后的新结果） | **未完成（M1496 `paused`）** | 旧 M1457 轮参考结果（2026-12-28，当时未含后续修复，`windowValid=false, perfClaim=false`）：完成配对屏 tol24 如 brick-breaker level-1 **1.0692%**、fruit-ninja gameplay **0.9359%**、flippy-knife gameplay **0.9268%**（相位差嫌疑）、random-dice difficulty **4.0356%**、brick-breaker level-select **2.7846%**，crossy gameplay **30.9582%**（3D 世界桥接差异），clash deck 与 sheep board 走 fallback 对（14.95% / 20.23%，非硬门通过）。新修复后的 18 格重测**未产出** |
-| 未合分支上的布局/合成修复（M1511）与在途工作 | **已合入 `main`（M1503/M1505 语义经 #262 进 Rust 并由 #268 硬切；M1511 语义经 #264 Phase D 吸收；V2LayoutDriver 补完见 #266）** | M1511 原分支 `cf32bc5b` 仅历史参考（归档分支 `archive/feat/backdrop-filter-pass-order-and-no-self-b`）；当前在途仅 Phase E JS 死代码清扫与真实 Chrome Phase C 像素验证，不记为完成 |
+| 未合分支上的布局/合成修复（M1511）与在途工作 | **已合入 `main`（M1503/M1505 语义经 #262 进 Rust 并由 #268 硬切；M1511 语义经 #264 Phase D 吸收；V2LayoutDriver 补完见 #266）** | M1511 原分支 `cf32bc5b` 仅历史参考（归档分支 `archive/feat/backdrop-filter-pass-order-and-no-self-b`）；wave3 更新：Phase E 清扫（#274）与 Chrome 复测（#272/#273）已完成，见 §0.1d；仍在途 F-2/R-5/R-6/T-1/T-2 与 L3/L4 |
 | 微信模拟器（L3）与真机（L4）运行 `wx-air-boot` | **未验证（【未证实待验】）** | M1491 只到 L1-static + mock-wx `vm` 层；平台坑清单（`WXWebAssembly` 包路径/iOS Promise 宏任务/JSVM 禁 eval/WebGL2 ≥2.24.0 与 iOS 高性能实例限制）见 `docs/07`，终验待用户主导 |
 
 ---
