@@ -301,13 +301,21 @@ function tablesState(tables) {
 // memo hit is only ever returned for a row the contract itself would dedupe.
 const ROW_INTERN_MEMO = new WeakMap();
 
+function emitRowKeyString(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c === 0x22 || c === 0x5c || (c >= 0xd800 && c <= 0xdfff)) return JSON.stringify(value);
+  }
+  return '"' + value + '"';
+}
+
 function emitRowKey(value, depth) {
   if (depth > 32) return undefined;
   if (value === null) return 'n';
   const t = typeof value;
   if (t === 'number') return '#' + (value === 0 ? 0 : value);
   if (t === 'boolean') return value ? 't' : 'f';
-  if (t === 'string') return 's' + JSON.stringify(value);
+  if (t === 'string') return 's' + emitRowKeyString(value);
   if (Array.isArray(value)) {
     let out = '[';
     for (let i = 0; i < value.length; i += 1) {
@@ -319,13 +327,14 @@ function emitRowKey(value, depth) {
     return out + ']';
   }
   if (t === 'object') {
-    const keys = Object.keys(value).sort();
+    const keys = Object.keys(value);
+    if (keys.length > 1) keys.sort();
     let out = '{';
     for (let i = 0; i < keys.length; i += 1) {
       const item = emitRowKey(value[keys[i]], depth + 1);
       if (item === undefined) return undefined;
       if (i > 0) out += ',';
-      out += JSON.stringify(keys[i]) + ':' + item;
+      out += emitRowKeyString(keys[i]) + ':' + item;
     }
     return out + '}';
   }

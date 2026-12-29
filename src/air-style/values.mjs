@@ -917,13 +917,13 @@ export function parseColor(text, currentColor = null, mixDepth = 0) {
   if (typeof text !== 'string') return null;
   const trimmed = text.trim();
   if (!trimmed) return null;
-  const lower = trimmed.toLowerCase();
-  if (lower === 'currentcolor' || mixDepth !== 0 || lower.includes('color-mix(')) {
-    return parseColorUncached(trimmed, lower, currentColor, mixDepth);
-  }
   const hit = parseColorCache.get(trimmed);
   if (hit !== undefined) {
     return hit === null ? null : { r: hit.r, g: hit.g, b: hit.b, a: hit.a };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'currentcolor' || mixDepth !== 0 || lower.includes('color-mix(')) {
+    return parseColorUncached(trimmed, lower, currentColor, mixDepth);
   }
   const result = parseColorUncached(trimmed, lower, currentColor, mixDepth);
   if (parseColorCache.size >= PARSE_COLOR_CACHE_LIMIT) parseColorCache.clear();
@@ -3238,12 +3238,19 @@ export const SHORTHAND_PROPS = Object.freeze([
   'transition',
 ]);
 
+const SHORTHAND_SET = new Set(SHORTHAND_PROPS);
+
 /**
  * @param {string} prop kebab-case property name
  * @returns {boolean}
  */
 export function isShorthand(prop) {
-  return SHORTHAND_PROPS.includes(String(prop).toLowerCase());
+  if (typeof prop === 'string') {
+    if (SHORTHAND_SET.has(prop)) return true;
+    const lower = prop.toLowerCase();
+    return lower !== prop && SHORTHAND_SET.has(lower);
+  }
+  return SHORTHAND_SET.has(String(prop).toLowerCase());
 }
 
 function findVarEnd(text, start) {

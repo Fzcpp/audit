@@ -112,6 +112,7 @@ const EMPTY_PARTS = Object.freeze([]);
 const MAX_SELECTOR_DEPTH = 64;
 const MAX_COMPLEX_PARTS = 256;
 const MAX_MATCH_DEPTH = 512;
+const hasOwnPropFn = Object.prototype.hasOwnProperty;
 
 function isWs(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
@@ -793,7 +794,8 @@ export function isElementNode(node) {
   try {
     if (!node || typeof node !== 'object') return false;
     if (typeof node.nodeType === 'number' && node.nodeType !== 1) return false;
-    return typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+    const tag = node.tagName;
+    return typeof tag === 'string' && tag.length > 0 && tag[0] !== '#';
   } catch {
     return false;
   }
@@ -927,6 +929,27 @@ function lookupAttributeRaw(node, lowerName) {
   try {
     const attrs = node.attributes;
     if (attrs) {
+      const attrsType = typeof attrs;
+      if (attrsType === 'object' && typeof attrs.get !== 'function' && typeof attrs.has !== 'function'
+        && typeof attrs.getNamedItem !== 'function' && typeof attrs.item !== 'function' && !Array.isArray(attrs)) {
+        let arrayLike = false;
+        try {
+          arrayLike = isArrayLike(attrs);
+        } catch {
+          return null;
+        }
+        if (!arrayLike) {
+          for (const k in attrs) {
+            if (!hasOwnPropFn.call(attrs, k)) continue;
+            if (attrItemNameMatches(k, lowerName)) return normalizeAttrValue(attrs[k]);
+          }
+          if (typeof node.getAttribute === 'function') {
+            const v = node.getAttribute(lowerName);
+            return normalizeAttrValue(v);
+          }
+          return null;
+        }
+      }
       if (typeof attrs.get === 'function' && typeof attrs.has === 'function') {
         if (attrs.has(lowerName)) return normalizeAttrValue(attrs.get(lowerName));
         for (const [k, v] of attrs) {
@@ -952,9 +975,8 @@ function lookupAttributeRaw(node, lowerName) {
         if (scanned !== undefined) return scanned;
       }
       if (typeof attrs === 'object' && !Array.isArray(attrs)) {
-        const keys = Object.keys(attrs);
-        for (let i = 0; i < keys.length; i++) {
-          const k = keys[i];
+        for (const k in attrs) {
+          if (!hasOwnPropFn.call(attrs, k)) continue;
           if (attrItemNameMatches(k, lowerName)) return normalizeAttrValue(attrs[k]);
         }
       }
@@ -1005,7 +1027,7 @@ function classNameString(node) {
   // non-string className simply yields no string (never propagates).
   try {
     const cn = node ? node.className : undefined;
-    if (typeof cn === 'string' && cn) return cn;
+    if (typeof cn === 'string') return cn;
     if (cn && typeof cn === 'object' && typeof cn.baseVal === 'string' && cn.baseVal) {
       return cn.baseVal;
     }
@@ -1082,17 +1104,21 @@ function classStringHasToken(raw, token) {
   const tlen = token.length;
   if (tlen === 0) return false;
   for (let i = 0; i < tlen; i++) {
-    if (isCssWhitespaceCode(token.charCodeAt(i))) return false;
+    const c = token.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 12 || c === 13) return false;
   }
   const len = raw.length;
+  if (tlen > len) return false;
   let from = 0;
-  while (from <= len - tlen) {
+  const limit = len - tlen;
+  while (from <= limit) {
     const idx = raw.indexOf(token, from);
     if (idx < 0) return false;
     const before = idx === 0 ? 32 : raw.charCodeAt(idx - 1);
     const end = idx + tlen;
     const after = end === len ? 32 : raw.charCodeAt(end);
-    if (isCssWhitespaceCode(before) && isCssWhitespaceCode(after)) return true;
+    if ((before === 32 || before === 9 || before === 10 || before === 12 || before === 13)
+      && (after === 32 || after === 9 || after === 10 || after === 12 || after === 13)) return true;
     from = idx + 1;
   }
   return false;
@@ -1114,10 +1140,11 @@ function hasClassToken(node, token) {
   return classListContains(node, token);
 }
 
-function getId(node) {
+export function getId(node) {
   if (!node || typeof node !== 'object') return '';
   try {
-    if (typeof node.id === 'string' && node.id) return node.id;
+    const id = node.id;
+    if (typeof id === 'string' && id) return id;
   } catch {
     return '';
   }
@@ -1192,8 +1219,16 @@ export function resolvePseudoStates(pseudoStates, node) {
 function stateValueIncludes(v, name) {
   if (v === undefined || v === null || v === false) return false;
   if (typeof v === 'string') return v.toLowerCase() === name;
-  if (v instanceof Set || Array.isArray(v)) {
-    for (const s of v) if (String(s).toLowerCase() === name) return true;
+  if (v instanceof Set) {
+    if (v.has(name)) return true;
+    for (const s of v) if ((typeof s === 'string' ? s : String(s)).toLowerCase() === name) return true;
+    return false;
+  }
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) {
+      const s = v[i];
+      if ((typeof s === 'string' ? s : String(s)).toLowerCase() === name) return true;
+    }
     return false;
   }
   if (typeof v === 'object') {
@@ -1552,24 +1587,8 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
   switch (simple.kind) {
     case 'universal':
       return true;
-    case 'type': {
-      const tn = node.tagName;
-      if (typeof tn === 'string') {
-        const want = simple.name;
-        if (typeof want === 'string' && tn.length === want.length) {
-          let i = 0;
-          for (; i < tn.length; i++) {
-            let c = tn.charCodeAt(i);
-            if (c > 127) break;
-            if (c >= 97 && c <= 122) c -= 32;
-            if (c !== want.charCodeAt(i)) return false;
-          }
-          if (i === tn.length) return true;
-        }
-        return tn.toUpperCase() === simple.name;
-      }
-      return String(tn).toUpperCase() === simple.name;
-    }
+    case 'type':
+      return matchTypeSimple(simple, node);
     case 'id':
       return getId(node) === simple.name;
     case 'class':
@@ -1644,13 +1663,50 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
   }
 }
 
+function matchTypeSimple(simple, node) {
+  const tn = node.tagName;
+  const want = simple.name;
+  if (typeof tn === 'string') {
+    if (typeof want === 'string' && tn.length === want.length) {
+      let i = 0;
+      for (; i < tn.length; i++) {
+        let c = tn.charCodeAt(i);
+        if (c > 127) break;
+        if (c >= 97 && c <= 122) c -= 32;
+        if (c !== want.charCodeAt(i)) return false;
+      }
+      if (i === tn.length) return true;
+    }
+    return tn.toUpperCase() === simple.name;
+  }
+  return String(tn).toUpperCase() === simple.name;
+}
+
 function matchCompound(compound, node, pseudoStates, depth = 0) {
   if (!compound || typeof compound !== 'object' || !Array.isArray(compound.simples)) return false;
   if (depth > MAX_MATCH_DEPTH) return false;
   if (!isElementNode(node)) return false;
-  for (const simple of compound.simples) {
+  const simples = compound.simples;
+  for (let i = 0; i < simples.length; i++) {
+    const simple = simples[i];
     if (!simple || typeof simple !== 'object') return false;
-    if (!matchSimple(simple, node, pseudoStates, depth + 1)) return false;
+    if (depth >= MAX_MATCH_DEPTH) return false;
+    const kind = simple.kind;
+    if (kind === 'class') {
+      if (!hasClassToken(node, simple.name)) return false;
+    } else if (kind === 'type') {
+      if (!matchTypeSimple(simple, node)) return false;
+    } else if (kind === 'id') {
+      if (getId(node) !== simple.name) return false;
+    } else if (kind === 'universal') {
+      continue;
+    } else if (kind === 'attr') {
+      if (!matchAttribute(simple, node)) return false;
+    } else if (kind === 'pseudo') {
+      if (!matchSimple(simple, node, pseudoStates, depth + 1)) return false;
+    } else if (!matchSimple(simple, node, pseudoStates, depth + 1)) {
+      return false;
+    }
   }
   return true;
 }
@@ -1713,9 +1769,11 @@ function ancestorSeenSet(depth) {
 function matchComplex(complex, node, pseudoStates, depth = 0) {
   if (!complex || typeof complex !== 'object' || depth > MAX_MATCH_DEPTH) return false;
   if (complex.kind === 'compound') return matchCompound(complex, node, pseudoStates, depth + 1);
-  if (!Array.isArray(complex.parts) || complex.parts.length === 0 || complex.parts.length > MAX_COMPLEX_PARTS) return false;
-  if (!Array.isArray(complex.combinators) || complex.combinators.length !== complex.parts.length - 1) return false;
-  return matchComplexFrom(complex, complex.parts.length - 1, node, pseudoStates, depth + 1);
+  const parts = complex.parts;
+  if (!Array.isArray(parts) || parts.length === 0 || parts.length > MAX_COMPLEX_PARTS) return false;
+  if (!Array.isArray(complex.combinators) || complex.combinators.length !== parts.length - 1) return false;
+  if (parts.length === 1) return matchCompound(parts[0], node, pseudoStates, depth + 2);
+  return matchComplexFrom(complex, parts.length - 1, node, pseudoStates, depth + 1);
 }
 
 function toComplexList(ast) {
@@ -1831,6 +1889,31 @@ export function matchPseudoElementSelector(ast, vnode, pseudoElement, pseudoStat
  */
 export function matchSelectorAst(ast, vnode, pseudoStates = null) {
   return matchSelector(ast, vnode, pseudoStates).matched;
+}
+
+/**
+ * Allocation-free boolean counterpart of `matchSelector` for cascade callers
+ * that already know the rule specificity: matches any pseudo-element-free
+ * complex selector in the list without materializing specificity arrays.
+ * Never throws; malformed selectors/ASTs fail closed to false.
+ * @param {object|string} ast
+ * @param {object} vnode
+ * @param {*} [pseudoStates]
+ * @returns {boolean}
+ */
+export function matchSelectorBoolean(ast, vnode, pseudoStates = null) {
+  try {
+    const complexes = toComplexList(resolveAstForMatch(ast));
+    if (!complexes) return false;
+    for (let i = 0; i < complexes.length; i++) {
+      const complex = complexes[i];
+      if (!complex || typeof complex !== 'object' || complex.pseudoElement) continue;
+      if (matchComplex(complex, vnode, pseudoStates)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 const parseCache = new Map();
