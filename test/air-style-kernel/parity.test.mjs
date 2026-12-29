@@ -29,10 +29,21 @@ import {
   createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,
   emitStyleRecordV2ForNode,
+  getStyleRecordV2Interner,
 } from '../../src/air-style/style-record-v2-emit.mjs';
 import { CORPUS_FAIL_CLOSED, CORPUS_RULES, buildCorpus, VIEWPORT } from './corpus.mjs';
 import { encodeTree, elementNodeIndices } from './tree-encode.mjs';
-import { runKernel } from './wasm.mjs';
+import { decodeSst1 as referenceDecodeSst1, runKernel, SST1_STRING_POOLS, SST1_VERSION } from './wasm.mjs';
+
+function tablesWithPools(tables) {
+  const interner = getStyleRecordV2Interner(tables);
+  const out = { ...tables };
+  out.resources = [...interner.resources.keys()];
+  out.fontFamilies = [...interner.fontFamilies.keys()];
+  out.keyframes = [...interner.keyframes.keys()];
+  out.properties = [...interner.properties.keys()];
+  return out;
+}
 
 function rulesToApr1(rules) {
   const tableRules = rules.map((rule, index) => {
@@ -215,8 +226,22 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
   }
   assertRecordsParity(run, expected, failClosed);
 
-  // Raw side-table dump equality (row ids, row fields, row order, interned ids).
-  assert.deepEqual(run.sideTables, expected.tables);
+  // SST1 v2 header: magic, version 2, 12 tables; decoded dump includes the
+  // four string intern pools matching the JS emitter interner arrays.
+  assert.equal(String.fromCharCode(...run.sideBytes.slice(0, 4)), 'SST1');
+  const header = new DataView(run.sideBytes.buffer, run.sideBytes.byteOffset, run.sideBytes.byteLength);
+  assert.equal(header.getUint32(4, true), SST1_VERSION);
+  assert.equal(SST1_VERSION, 2);
+  assert.equal(header.getUint32(8, true), 12);
+  assert.deepEqual(run.sideTables, tablesWithPools(expected.tables));
+  assert.deepEqual(run.sideTables, referenceDecodeSst1(run.sideBytes));
+  for (const pool of SST1_STRING_POOLS) {
+    assert.ok(run.sideTables[pool].length > 0, `SST1 string pool ${pool} must be non-empty`);
+  }
+  assert.ok(run.sideTables.resources.includes('bg.png'));
+  assert.ok(run.sideTables.fontFamilies.includes('"Test Font", monospace'));
+  assert.ok(run.sideTables.keyframes.includes('spin'));
+  assert.ok(run.sideTables.properties.includes('opacity'));
 
   // Decoded StyleRecord v2 field views agree per node.
   for (const { node, index } of expected.indexed) {

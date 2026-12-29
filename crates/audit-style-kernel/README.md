@@ -114,7 +114,8 @@ Per-node error codes returned by `air_style_errors_ptr` (also `NodeError`):
 Rows with an error keep the previous zeroed record (no partial/silent data).
 If an emit-time error happens after a node already interned side-table rows
 (e.g. a gradient followed by an invalid `background-repeat`), the rows are
-rolled back so the SST1 side-table dump contains no orphan rows.
+rolled back so the SST1 v2 side-table dump contains no orphan rows or string
+pool entries.
 
 ### Parity-safe invalid values (no row error)
 
@@ -149,7 +150,7 @@ corpus):
   background-color, border-color) and does not put them in gradient stop /
   shadow color rows.
 
-## ABI (wasm32-unknown-unknown, 0 imports, ~540 KB)
+## ABI (wasm32-unknown-unknown, 0 imports, ~542 KB)
 
 Exports (`air_style_*` namespace):
 
@@ -174,8 +175,8 @@ Exports (`air_style_*` namespace):
   128 u32 words, one row per AST1 node; non-element nodes are zero rows),
   `air_style_errors_ptr(handle)` (node_count u32 row errors),
   `air_style_recomputed_count(handle)`
-- `air_style_side_bytes_ptr/len(handle)` (SST1 raw side-table dump),
-  `air_style_side_row_count(handle, kind 0..11)`
+- `air_style_side_bytes_ptr/len(handle)` (SST1 v2 raw side-table dump incl.
+  the four string intern pools), `air_style_side_row_count(handle, kind 0..11)`
 
 Pointers are valid until the next mutating call.
 
@@ -218,14 +219,42 @@ code-unit length + LE u16 units. Nodes are parent-before-child, node 0 root.
 
 ### SST1 side-table dump (`src/side_tables.rs` documented)
 
-`SST1`, version 1, 12 tables in `SIDE_TABLE_KIND` order; each row encodes the
-raw JS emitter row fields in binary order (f64 for numbers, u32 for integer
-ids/enums, nested lengths/axes/colors/arrays). Length rows encode `value` f64 +
-`unit` u32 + a presence flag byte + optional `pxTerm` f64 (mirroring the JS
-`calcLengthOrLinear` row shape); axis rows encode `kind`/`keyword`/`unit`/
-`value` + the same optional `pxTerm` flag. The Node adapter
-(`test/air-style-kernel/wasm.mjs`) decodes SST1 and compares it directly with
-`context.tables` produced by `style-record-v2-emit.mjs`.
+`SST1`, version **2**, 12 tables in `SIDE_TABLE_KIND` order followed by the 4
+string intern pools; each row encodes the raw JS emitter row fields in binary
+order (f64 for numbers, u32 for integer ids/enums, nested lengths/axes/colors/
+arrays). Length rows encode `value` f64 + `unit` u32 + a presence flag byte +
+optional `pxTerm` f64 (mirroring the JS `calcLengthOrLinear` row shape); axis
+rows encode `kind`/`keyword`/`unit`/`value` + the same optional `pxTerm` flag.
+
+SST1 v2 trailer (after `images`, the 12th table):
+
+- `u32` string-pool count = `SST1_STRING_POOL_COUNT` (4)
+- in fixed order `resources`, `fontFamilies`, `keyframes`, `properties`:
+  `u32` entry count, then per entry `u32` UTF-16 code-unit length + LE `u16`
+  units (same string encoding as AST1); ids are 1-based indexes (`0` = none).
+  Pools are serialized in deterministic interning/insertion order, so equal
+  side-table state produces byte-identical dumps.
+
+The version was bumped from 1 to 2 because v1 dumps omitted these four
+interners (resources/fontFamilies/keyframes/properties) and could not be
+decoded as complete style state. `decode_side_tables` (Rust) and
+`decodeSideTables` (JS bridge + `test/air-style-kernel/wasm.mjs`) fail closed
+on any other version (including legacy v1 dumps), bad magic, wrong table/pool
+counts, non-zero `gridTracks`, invalid boolean flags, non-UTF16 bounds,
+truncation and trailing bytes. The Node harness decodes all tables and pools
+and compares them directly with `context.tables` plus the JS emitter interner
+(`getStyleRecordV2Interner`) from `style-record-v2-emit.mjs`.
+
+`src/air-kernel-bridge/style-kernel-bridge.mjs` exposes the decoded pools on
+`result.sideTables` as `resources` / `fontFamilies` / `keyframes` /
+`properties` arrays alongside the 12 row tables. The same bridge accepts a
+unified-core `{ exports, memory }` binding/loader shape (`styleKernelCore` /
+`core` / `unifiedCore`, `styleKernelExports` / `coreExports` / `exports`,
+instances, and `memory`/`sharedMemory`/`wasmMemory` aliases, including
+`loadBytes`/`loadWasmBytes` returning such a binding) in addition to
+standalone wasm bytes/modules; conflicting bindings/memories and invalid
+memories fail closed with typed errors. The ABI export surface is unchanged
+(15 `air_style_*` functions, 18 module exports, 0 imports).
 
 ## Build / test
 
@@ -243,18 +272,23 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 28 unit + 7 `core_embed` integration = 35
+- `cargo test --offline --locked`: 32 unit + 7 `core_embed` integration = 39
   passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
   `:has`/complex state pseudos, cascade incl. fail-closed unsupported value
   families and `env()` in non-custom declarations, emit, side-table
-  interning/serialization/snapshot rollback; integration `tests/core_embed.rs`
-  covers rlib linkage via `core_embed` init/force-link, full handle pipeline
-  statuses, fail-closed atomic rejection, multi-session and cross-thread
+  interning/serialization/snapshot rollback; SST1 v2 roundtrip across all 12
+  tables + four string pools incl. non-BMP UTF-16 strings, deterministic bytes,
+  rollback of all four pools after mid-emit error, and fail-closed decode
+  rejects for legacy v1/unknown version, bad magic/table count/pool count,
+  non-zero `gridTracks`, invalid boolean flag, truncation and trailing bytes;
+  integration `tests/core_embed.rs` covers rlib linkage via `core_embed`
+  init/force-link, full handle pipeline statuses, SST1 v2 decode of side bytes,
+  fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `node --test test/air-style-kernel/*.test.mjs`: 15 passed / 0 failed:
+- `node --test test/air-style-kernel/*.test.mjs`: 16 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
@@ -292,10 +326,16 @@ node --test test/air-style-kernel/*.test.mjs
   - mutation teeth: one flipped word in the expected record and one rule
     declaration change are detected;
   - determinism: repeated runs/fresh sessions produce identical bytes;
-  - hygiene: wasm 0 imports, expected `air_style_*` export surface (incl.
-    `air_style_input_ptr`), JS ↔ `contract.rs` word/unit/enum/ref
-    cross-check plus slice-2 enum cross-check (gradient kind/shape/size, axis
-    kind, animation easing/steps/iteration/direction/fill/play state);
+  - SST1 v2 pools: corpus decode exposes all 12 tables plus the 4 non-empty
+    string pools (`resources` / `fontFamilies` / `keyframes` / `properties`)
+    matching the JS emitter interner order, header carries version 2; mid-emit
+    error rolls back pools with no orphan ids and keeps prior 1-based ids;
+  - hygiene: wasm 0 imports, unchanged export surface (15 `air_style_*`
+    functions, 18 module exports incl. `air_style_input_ptr`), JS ↔
+    `contract.rs` word/unit/enum/ref cross-check plus slice-2 enum cross-check
+    (gradient kind/shape/size, axis kind, animation
+    easing/steps/iteration/direction/fill/play state), and Rust ↔ JS SST1
+    version/pool-count constant cross-check;
   - fail-closed negatives: unsupported nodes report error 2 with zeroed rows
     while supported siblings still resolve; remaining out-of-slice grid
     template/auto track families report error 2; `env()` in non-custom
@@ -315,12 +355,20 @@ node --test test/air-style-kernel/*.test.mjs
     orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap) and
     `air_style_input_ptr` matches `air_style_input_ensure`; invalid APR1/tree
     rejected atomically.
-- wasm artifact: `dist/audit_style_kernel.wasm` (540,220 B, sha256
-  `9e5fad8021e95b32b76c065e4cb5ea2b1fb86995913154776d0030fc4e1aec0b`),
+- wasm artifact: `dist/audit_style_kernel.wasm` (541,537 B, sha256
+  `acfd7d9d4652dae675758f73526f1043de7dc3a2f70bb9b4c8c92f8b6a290407`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
   `__heap_base`); an offline rebuild in a clean temp `CARGO_TARGET_DIR` is
   byte-identical. The thread-local state holder adds ~3.6 KB over the former
-  mutable-static build while keeping the export surface unchanged.
+  mutable-static build while keeping the export surface unchanged; M116 adds
+  the SST1 v2 pool trailer + Rust decoder while keeping the 15-function ABI
+  and 18-export surface unchanged.
+- `node --test test/air-kernel-bridge/style-kernel-bridge.test.mjs`: 13
+  passed / 0 failed, including SST1 v2 pool decode parity versus the M15
+  reference decoder, version-mismatch/corrupt/truncated/trailing fail-closed
+  negatives, and unified-core `{ exports, memory }` binding/loader shapes
+  (sync + async loaders, instance/exports/memory aliases, conflict and invalid
+  memory rejection).
 
 ## Review round-2 rework notes (M40 r3)
 

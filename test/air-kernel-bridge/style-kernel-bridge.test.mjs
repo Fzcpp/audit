@@ -25,6 +25,9 @@ import {
   STYLE_KERNEL_RECORD_WORDS,
   STYLE_KERNEL_REQUIRED_EXPORTS,
   STYLE_KERNEL_SIDE_TABLE_COUNT,
+  STYLE_KERNEL_SST1_STRING_POOLS,
+  STYLE_KERNEL_SST1_STRING_POOL_COUNT,
+  STYLE_KERNEL_SST1_VERSION,
   STYLE_KERNEL_TREE_ERROR,
   STYLE_KERNEL_WASM_RELATIVE_PATH,
   apr1StatusToJsErrorName,
@@ -48,6 +51,7 @@ import {
   createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,
   emitStyleRecordV2ForNode,
+  getStyleRecordV2Interner,
 } from '../../src/air-style/style-record-v2-emit.mjs';
 import {
   encodePrecompiledRules,
@@ -68,6 +72,16 @@ const BRIDGE_SOURCE_PATH = fileURLToPath(
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
+
+function tablesWithPools(tables) {
+  const interner = getStyleRecordV2Interner(tables);
+  const out = { ...tables };
+  out.resources = [...interner.resources.keys()];
+  out.fontFamilies = [...interner.fontFamilies.keys()];
+  out.keyframes = [...interner.keyframes.keys()];
+  out.properties = [...interner.properties.keys()];
+  return out;
+}
 
 function rulesToApr1(rules) {
   return encodePrecompiledRules({
@@ -426,6 +440,140 @@ test('M67 wasm loading failures are typed and fail-closed', async () => {
 });
 
 // ---------------------------------------------------------------------------
+// 2b. Unified core { exports, memory } binding / loader shapes (M116)
+// ---------------------------------------------------------------------------
+
+test('M116 unified core { exports, memory } binding/loader shapes are accepted and conflicts fail closed', async () => {
+  const wasmModule = new WebAssembly.Module(WASM_BYTES);
+  const instance = new WebAssembly.Instance(wasmModule, {});
+  const exportsObj = instance.exports;
+  const memory = exportsObj.memory;
+  const rules = rulesToApr1([{ selector: '.card', declarations: { color: '#112233', width: '10px' } }]);
+  const tree = encodeTree(doc([el('div', { className: 'card' })]), { viewport: VIEWPORT });
+  const baseline = createStyleKernelBridge(exportsObj).resolve({ rules, tree, allowNodeErrors: true });
+  assert.equal(baseline.ok, true);
+
+  const accepted = [
+    ['styleKernelCore wrapper', { styleKernelCore: { exports: exportsObj, memory } }],
+    ['core wrapper', { core: { exports: exportsObj, memory } }],
+    ['unifiedCore wrapper', { unifiedCore: { exports: exportsObj, memory } }],
+    ['core instance', { core: instance }],
+    ['core exports', { core: exportsObj }],
+    ['styleKernelExports + sharedMemory', { styleKernelExports: exportsObj, sharedMemory: memory }],
+    ['exports + wasmMemory', { exports: exportsObj, wasmMemory: memory }],
+    ['coreExports + styleKernelMemory', { coreExports: exportsObj, styleKernelMemory: memory }],
+    ['wrapper + coreMemory alias', { unifiedCore: { exports: exportsObj, memory }, coreMemory: memory }],
+    ['wasmExports wrapper { exports, memory }', { wasmExports: { exports: exportsObj, memory } }],
+    ['loadBytes returning wrapper', { loadBytes: () => ({ exports: exportsObj, memory }) }],
+    ['loadWasmBytes returning wrapper', { loadWasmBytes: () => ({ exports: exportsObj, memory }) }],
+    ['loadBytes returning instance', { loadBytes: () => instance }],
+    ['loadBytes returning exports', { loadBytes: () => exportsObj }],
+  ];
+  for (const [label, options] of accepted) {
+    const candidate = createStyleKernelBridge(options);
+    assert.ok(candidate instanceof StyleKernelBridge, label);
+    const out = candidate.resolve({ rules, tree, allowNodeErrors: true });
+    assert.equal(out.nodeCount, baseline.nodeCount, label);
+    assert.deepEqual(Array.from(out.records[1]), Array.from(baseline.records[1]), label);
+    assert.deepEqual(Array.from(out.sideBytes), Array.from(baseline.sideBytes), label);
+  }
+
+  // Same binding forwarded as both Instance and its .exports normalizes to one.
+  const sameBinding = createStyleKernelBridge({ core: instance, styleKernelExports: exportsObj, memory });
+  assert.deepEqual(
+    Array.from(sameBinding.resolve({ rules, tree, allowNodeErrors: true }).sideBytes),
+    Array.from(baseline.sideBytes),
+  );
+
+  // Async loader shapes (promise / async function returning { exports, memory }).
+  for (const options of [
+    { loadBytes: async () => ({ exports: exportsObj, memory }) },
+    { loadBytes: Promise.resolve({ exports: exportsObj, memory }) },
+    { styleKernelCore: { exports: exportsObj, memory } },
+    { styleKernelCore: Promise.resolve({ exports: exportsObj, memory }) },
+  ]) {
+    const asyncBridge = await createStyleKernelBridgeAsync(options);
+    const out = asyncBridge.resolve({ rules, tree, allowNodeErrors: true });
+    assert.deepEqual(Array.from(out.sideBytes), Array.from(baseline.sideBytes));
+  }
+
+  // Wrapper memory fills in an exports table that lacks `memory`.
+  const withoutMemory = fakeExports();
+  delete withoutMemory.memory;
+  const fakeMemory = { buffer: new ArrayBuffer(0) };
+  const filledSync = createStyleKernelBridge({ loadBytes: () => ({ exports: withoutMemory, memory: fakeMemory }) });
+  assert.ok(filledSync instanceof StyleKernelBridge);
+  const filledWrapper = createStyleKernelBridge({ core: { exports: withoutMemory, memory: fakeMemory } });
+  assert.ok(filledWrapper instanceof StyleKernelBridge);
+  const filledAsync = await createStyleKernelBridgeAsync({
+    loadBytes: async () => ({ exports: withoutMemory, memory: fakeMemory }),
+  });
+  assert.ok(filledAsync instanceof StyleKernelBridge);
+
+  // Conflicting bindings, conflicting memories and invalid memories fail closed.
+  const otherInstance = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES), {});
+  assert.throws(
+    () => createStyleKernelBridge({ styleKernelExports: exportsObj, coreExports: otherInstance.exports }),
+    hasCode(STYLE_KERNEL_ERROR.INJECTION_CONFLICT, (err) => {
+      assert.deepEqual(err.details.conflict, ['styleKernelExports', 'coreExports']);
+    }),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ core: instance, wasmExports: otherInstance.exports }),
+    hasCode(STYLE_KERNEL_ERROR.INJECTION_CONFLICT),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ styleKernelExports: exportsObj, memory: fakeMemory }),
+    hasCode(STYLE_KERNEL_ERROR.MEMORY_CONFLICT),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ styleKernelCore: { exports: exportsObj, memory: fakeMemory } }),
+    hasCode(STYLE_KERNEL_ERROR.MEMORY_CONFLICT),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ styleKernelCore: { exports: exportsObj }, sharedMemory: fakeMemory }),
+    hasCode(STYLE_KERNEL_ERROR.MEMORY_CONFLICT),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ styleKernelExports: exportsObj, memory: { nope: true } }),
+    hasCode(STYLE_KERNEL_ERROR.MEMORY_INVALID),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ styleKernelCore: { exports: exportsObj, memory: 42 } }),
+    hasCode(STYLE_KERNEL_ERROR.MEMORY_INVALID),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ styleKernelExports: exportsObj, wasmMemory: 'nope' }),
+    hasCode(STYLE_KERNEL_ERROR.MEMORY_INVALID),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ loadBytes: () => ({ exports: exportsObj, memory: fakeMemory }) }),
+    hasCode(STYLE_KERNEL_ERROR.MEMORY_CONFLICT),
+  );
+  await assert.rejects(
+    () => createStyleKernelBridgeAsync({ loadBytes: async () => ({ exports: exportsObj, memory: fakeMemory }) }),
+    hasCode(STYLE_KERNEL_ERROR.MEMORY_CONFLICT),
+  );
+  // Malformed bindings and memory-only injection are rejected.
+  assert.throws(
+    () => createStyleKernelBridge({ core: 'not-a-binding' }),
+    hasCode(STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ core: {} }),
+    hasCode(STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ core: { exports: {} } }),
+    hasCode(STYLE_KERNEL_ERROR.MISSING_EXPORT),
+  );
+  assert.throws(
+    () => createStyleKernelBridge({ memory: fakeMemory }),
+    hasCode(STYLE_KERNEL_ERROR.INVALID_WASM_SOURCE),
+  );
+});
+
+// ---------------------------------------------------------------------------
 // 3. AST1 tree encoder parity
 // ---------------------------------------------------------------------------
 
@@ -547,8 +695,20 @@ test('M67 corpus parity: 128-word records, typed row errors, SST1 side tables an
 
   assertRecordsParity(run, expected, CORPUS_FAIL_CLOSED_SET);
 
-  // Raw side-table dump equality (row ids, row fields, row order, interned ids).
-  assert.deepEqual(run.sideTables, expected.tables);
+  // Raw side-table dump equality (row ids, row fields, row order, interned ids)
+  // plus the SST1 v2 string intern pools matched against the JS interner.
+  assert.equal(STYLE_KERNEL_SST1_VERSION, 2);
+  const header = new DataView(run.sideBytes.buffer, run.sideBytes.byteOffset, run.sideBytes.byteLength);
+  assert.equal(header.getUint32(4, true), STYLE_KERNEL_SST1_VERSION, 'SST1 header carries bumped version 2');
+  assert.equal(header.getUint32(8, true), STYLE_KERNEL_SIDE_TABLE_COUNT);
+  assert.deepEqual(run.sideTables, tablesWithPools(expected.tables));
+  for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) {
+    assert.ok(run.sideTables[pool].length > 0, `SST1 string pool ${pool} must be non-empty`);
+  }
+  assert.deepEqual(run.sideTables.resources, ['bg.png', 'a.png', 'b.png']);
+  assert.ok(run.sideTables.fontFamilies.includes('"Test Font", monospace'));
+  assert.ok(run.sideTables.keyframes.includes('spin'));
+  assert.ok(run.sideTables.properties.includes('opacity'));
   // Our SST1 decoder agrees with the M15 reference decoder on the same bytes.
   assert.deepEqual(run.sideTables, referenceDecodeSst1(run.sideBytes));
   assert.equal(run.sideRowCounts.length, STYLE_KERNEL_SIDE_TABLE_COUNT);
@@ -1077,33 +1237,68 @@ test('M67 parity assertions have teeth: a single mutated word or rule change is 
 // 8. SST1 decoder fail-closed behavior
 // ---------------------------------------------------------------------------
 
-test('M67 decodeSideTables: valid dump matches reference decoder; corrupt input throws typed errors', () => {
+test('M67/M116 decodeSideTables: SST1 v2 dump matches reference decoder; corrupt/mismatched input throws typed errors', () => {
   const run = bridge.resolve({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES, allowNodeErrors: true });
   const decoded = decodeSideTables(run.sideBytes);
   assert.deepEqual(decoded, run.sideTables);
   assert.deepEqual(decoded, referenceDecodeSst1(run.sideBytes));
-  assert.deepEqual(Object.keys(decoded), [...SIDE_TABLE_KIND]);
+  assert.deepEqual(Object.keys(decoded), [...SIDE_TABLE_KIND, ...STYLE_KERNEL_SST1_STRING_POOLS]);
+  assert.equal(STYLE_KERNEL_SST1_STRING_POOL_COUNT, 4);
+  assert.deepEqual(STYLE_KERNEL_SST1_STRING_POOLS, ['resources', 'fontFamilies', 'keyframes', 'properties']);
 
-  // Minimal empty SST1 header (all 12 tables empty) decodes cleanly.
-  const emptyHeader = new Uint8Array(4 + 4 + 4 + STYLE_KERNEL_SIDE_TABLE_COUNT * 4);
+  // Minimal empty SST1 v2 header (12 empty tables + 4 empty string pools).
+  const poolCountOffset = 4 + 4 + 4 + STYLE_KERNEL_SIDE_TABLE_COUNT * 4;
+  const emptyHeader = new Uint8Array(poolCountOffset + 4 + STYLE_KERNEL_SST1_STRING_POOL_COUNT * 4);
   emptyHeader.set([0x53, 0x53, 0x54, 0x31], 0); // "SST1"
   const headerView = new DataView(emptyHeader.buffer, emptyHeader.byteOffset, emptyHeader.byteLength);
-  headerView.setUint32(4, 1, true);
+  headerView.setUint32(4, STYLE_KERNEL_SST1_VERSION, true);
   headerView.setUint32(8, STYLE_KERNEL_SIDE_TABLE_COUNT, true);
+  headerView.setUint32(poolCountOffset, STYLE_KERNEL_SST1_STRING_POOL_COUNT, true);
   const empty = decodeSideTables(emptyHeader);
-  assert.equal(Object.keys(empty).length, STYLE_KERNEL_SIDE_TABLE_COUNT);
+  assert.equal(Object.keys(empty).length, STYLE_KERNEL_SIDE_TABLE_COUNT + STYLE_KERNEL_SST1_STRING_POOL_COUNT);
   for (const kind of SIDE_TABLE_KIND) assert.deepEqual(empty[kind], []);
+  for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) assert.deepEqual(empty[pool], []);
 
-  // Bad magic / version / table count.
+  // Bad magic / version / table count / pool count.
   const badMagic = run.sideBytes.slice();
   badMagic[0] = 0x58;
   assert.throws(() => decodeSideTables(badMagic), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
-  const badVersion = run.sideBytes.slice();
-  badVersion[4] = 2;
-  assert.throws(() => decodeSideTables(badVersion), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
+  const badVersionV1 = run.sideBytes.slice();
+  badVersionV1[4] = 1;
+  assert.throws(
+    () => decodeSideTables(badVersionV1),
+    hasCode(STYLE_KERNEL_ERROR.SST1_INVALID, (err) => {
+      assert.equal(err.details.versionMismatch, true);
+      assert.equal(err.details.expectedVersion, STYLE_KERNEL_SST1_VERSION);
+      assert.equal(err.details.actualVersion, 1);
+    }),
+  );
+  const badVersionV3 = run.sideBytes.slice();
+  badVersionV3[4] = STYLE_KERNEL_SST1_VERSION + 1;
+  assert.throws(
+    () => decodeSideTables(badVersionV3),
+    hasCode(STYLE_KERNEL_ERROR.SST1_INVALID, (err) => {
+      assert.equal(err.details.expectedVersion, STYLE_KERNEL_SST1_VERSION);
+      assert.equal(err.details.actualVersion, STYLE_KERNEL_SST1_VERSION + 1);
+    }),
+  );
   const badCount = run.sideBytes.slice();
   badCount[8] = STYLE_KERNEL_SIDE_TABLE_COUNT - 1;
   assert.throws(() => decodeSideTables(badCount), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
+  const badPoolCount = emptyHeader.slice();
+  new DataView(badPoolCount.buffer, badPoolCount.byteOffset, badPoolCount.byteLength)
+    .setUint32(poolCountOffset, STYLE_KERNEL_SST1_STRING_POOL_COUNT - 1, true);
+  assert.throws(() => decodeSideTables(badPoolCount), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
+  // A legacy v1 header (no pool trailer) is rejected fail-closed.
+  const legacyV1 = emptyHeader.slice(0, 4 + 4 + 4 + STYLE_KERNEL_SIDE_TABLE_COUNT * 4);
+  new DataView(legacyV1.buffer, legacyV1.byteOffset, legacyV1.byteLength).setUint32(4, 1, true);
+  assert.throws(() => decodeSideTables(legacyV1), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
+
+  // Pool payload truncation (declared string count without string bytes).
+  const truncatedPool = emptyHeader.slice();
+  new DataView(truncatedPool.buffer, truncatedPool.byteOffset, truncatedPool.byteLength)
+    .setUint32(poolCountOffset + 4, 1, true);
+  assert.throws(() => decodeSideTables(truncatedPool), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
 
   // Truncation at header and body boundaries.
   for (const cut of [0, 1, 3, 4, 7, 8, 11, 12, 16, 32, 64, run.sideBytes.length - 1]) {

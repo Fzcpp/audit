@@ -2668,6 +2668,72 @@ mod tests {
     }
 
     #[test]
+    fn sst1_string_pools_cover_all_four_interners_and_roundtrip() {
+        let rules = table(&[class_rule(
+            "pools",
+            &[
+                ("background-image", "url(\"a.png\")"),
+                ("font-family", "\"Test Font\", monospace"),
+                ("animation", "spin 1s linear"),
+                ("transition", "opacity 0.3s ease"),
+            ],
+            0.0,
+        )]);
+        let tree_bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "pools", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors, vec![NODE_ERR_NONE, NODE_ERR_NONE]);
+        assert_eq!(out.side_tables.resources, vec!["a.png".to_string()]);
+        assert_eq!(out.side_tables.font_families, vec!["\"Test Font\", monospace".to_string()]);
+        assert_eq!(out.side_tables.keyframes, vec!["spin".to_string()]);
+        assert_eq!(out.side_tables.properties, vec!["opacity".to_string()]);
+        let bytes = crate::side_tables::serialize_side_tables(&out.side_tables);
+        let decoded = crate::side_tables::decode_side_tables(&bytes).expect("decode SST1 v2");
+        assert_eq!(decoded, out.side_tables);
+    }
+
+    #[test]
+    fn mid_emit_error_rolls_back_string_pools() {
+        let rules = table(&[class_rule(
+            "orphan",
+            &[
+                ("background-image", "url(\"orphan.png\")"),
+                ("font-family", "Arial"),
+                ("animation", "spin 1s linear"),
+                ("transition", "opacity 0.3s ease"),
+                ("background-repeat", "bogus"),
+            ],
+            0.0,
+        )]);
+        let tree_bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "orphan", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors[1], NODE_ERR_NON_REPRESENTABLE);
+        assert!(out.side_tables.resources.is_empty(), "resource pool rolled back");
+        assert!(out.side_tables.font_families.is_empty(), "fontFamilies pool rolled back");
+        assert!(out.side_tables.keyframes.is_empty(), "keyframes pool rolled back");
+        assert!(out.side_tables.properties.is_empty(), "properties pool rolled back");
+        assert!(out.side_tables.gradients.is_empty());
+        assert!(out.side_tables.background_layers.is_empty());
+    }
+
+    #[test]
     fn normalize_property_name_and_important() {
         assert_eq!(normalize_property_name("backgroundColor"), "background-color");
         assert_eq!(normalize_property_name("-webkit-text-stroke"), "text-stroke");

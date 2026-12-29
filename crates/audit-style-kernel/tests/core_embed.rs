@@ -195,6 +195,10 @@ fn handle_api_runs_full_pipeline_and_preserves_fail_closed_semantics() {
     let side = core_embed::side_bytes(h).expect("side bytes");
     assert_eq!(side.len() as u32, side_len);
     assert!(side.starts_with(b"SST1"));
+    assert_eq!(&side[4..8], &2u32.to_le_bytes(), "SST1 version 2");
+    assert_eq!(&side[8..12], &12u32.to_le_bytes(), "12 side tables");
+    let decoded = audit_style_kernel::side_tables::decode_side_tables(&side).expect("decode SST1");
+    assert_eq!(decoded, audit_style_kernel::side_tables::SideTables::default());
     for kind in 0..=12 {
         assert_eq!(core_embed::side_row_count(h, kind), 0, "kind {kind}");
     }

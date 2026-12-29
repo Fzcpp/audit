@@ -4,8 +4,12 @@
 //! interns through `addSideRowRuntime`: identical fields, identical numeric
 //! values (f64 as computed by JS), identical 1-based row ids and insertion
 //! order. Rows are canonicalised by exact field equality (matching the JS
-//! canonical JSON key). `SST1` is the prototype binary dump used by the Node
-//! parity test to compare Rust rows against the JS emitter's raw tables.
+//! canonical JSON key). `SST1` (version 2) is the prototype binary dump used
+//! by the Node parity test to compare Rust rows against the JS emitter's raw
+//! tables; it serializes the 12 tables followed by the four string intern
+//! pools (resources, fontFamilies, keyframes, properties) in deterministic
+//! insertion order. `decode_side_tables` mirrors the serializer and fails
+//! closed on magic/version/table/pool/flag/truncation/trailing mismatches.
 //!
 //! Implemented tables: gradients (linear / radial / conic and their repeating
 //! forms), shadows, transforms (incl. rotate/skew), clipShapes, filters,
@@ -15,8 +19,38 @@
 //! README; nodes needing it report a typed row error).
 
 pub const SST1_MAGIC: [u8; 4] = *b"SST1";
-pub const SST1_VERSION: u32 = 1;
+pub const SST1_VERSION: u32 = 2;
 pub const SIDE_TABLE_COUNT: usize = 12;
+/// String intern pools appended after the 12 side tables, in fixed order:
+/// resources, fontFamilies, keyframes, properties. Ids are 1-based indexes
+/// into the corresponding pool (`0` means none).
+pub const SST1_STRING_POOL_COUNT: u32 = 4;
+/// Maximum UTF-16 code units per serialized string pool entry (matches AST1).
+pub const SST1_MAX_STRING_UNITS: usize = 0x3fffffff;
+const SST1_POOL_MIN_BYTES: usize = 4;
+const SST1_GRADIENT_MIN_BYTES: usize = 106;
+const SST1_SHADOW_ROW_MIN_BYTES: usize = 16;
+const SST1_SHADOW_LAYER_MIN_BYTES: usize = 65;
+const SST1_TRANSFORM_MIN_BYTES: usize = 132;
+const SST1_CLIP_MIN_BYTES: usize = 209;
+const SST1_FILTER_STEP_MIN_BYTES: usize = 76;
+const SST1_BG_LAYER_MIN_BYTES: usize = 136;
+const SST1_ANIMATION_ENTRY_MIN_BYTES: usize = 104;
+const SST1_TEXT_EXTRAS_MIN_BYTES: usize = 102;
+const SST1_TABLE_STYLE_MIN_BYTES: usize = 50;
+const SST1_IMAGE_MIN_BYTES: usize = 66;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sst1Error {
+    Truncated,
+    BadMagic,
+    BadVersion,
+    BadTableCount,
+    BadPoolCount,
+    BadFlag,
+    UnexpectedGridTracks,
+    TrailingBytes,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SideLength {
@@ -285,7 +319,7 @@ pub struct SideTablesSnapshot {
     properties: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SideTables {
     pub gradients: Vec<GradientRow>,
     pub shadows: Vec<ShadowsRow>,
@@ -452,6 +486,14 @@ impl Sink {
     }
     fn f64(&mut self, v: f64) {
         self.out.extend_from_slice(&norm_f64(v).to_le_bytes());
+    }
+    fn string(&mut self, value: &str) {
+        let units: Vec<u16> = value.encode_utf16().collect();
+        self.u32(units.len() as u32);
+        self.out.reserve(units.len() * 2);
+        for unit in units {
+            self.out.extend_from_slice(&unit.to_le_bytes());
+        }
     }
     fn color(&mut self, c: [f64; 4]) {
         for v in c {
@@ -683,107 +725,788 @@ pub fn serialize_side_tables(tables: &SideTables) -> Vec<u8> {
         s.axis(&row.object_position_x);
         s.axis(&row.object_position_y);
     }
+    // string intern pools (SST1 v2): resources, fontFamilies, keyframes,
+    // properties — insertion order, 1-based ids.
+    s.u32(SST1_STRING_POOL_COUNT);
+    for pool in [
+        &tables.resources,
+        &tables.font_families,
+        &tables.keyframes,
+        &tables.properties,
+    ] {
+        s.u32(pool.len() as u32);
+        for value in pool {
+            s.string(value);
+        }
+    }
     s.out
+}
+
+struct Sst1Reader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Sst1Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, offset: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.offset
+    }
+
+    fn u8(&mut self) -> Result<u8, Sst1Error> {
+        if self.remaining() < 1 {
+            return Err(Sst1Error::Truncated);
+        }
+        let value = self.bytes[self.offset];
+        self.offset += 1;
+        Ok(value)
+    }
+
+    fn bool(&mut self) -> Result<bool, Sst1Error> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Sst1Error::BadFlag),
+        }
+    }
+
+    fn u32(&mut self) -> Result<u32, Sst1Error> {
+        if self.remaining() < 4 {
+            return Err(Sst1Error::Truncated);
+        }
+        let value = u32::from_le_bytes([
+            self.bytes[self.offset],
+            self.bytes[self.offset + 1],
+            self.bytes[self.offset + 2],
+            self.bytes[self.offset + 3],
+        ]);
+        self.offset += 4;
+        Ok(value)
+    }
+
+    fn f64(&mut self) -> Result<f64, Sst1Error> {
+        if self.remaining() < 8 {
+            return Err(Sst1Error::Truncated);
+        }
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&self.bytes[self.offset..self.offset + 8]);
+        self.offset += 8;
+        Ok(f64::from_le_bytes(buf))
+    }
+
+    fn color(&mut self) -> Result<[f64; 4], Sst1Error> {
+        Ok([self.f64()?, self.f64()?, self.f64()?, self.f64()?])
+    }
+
+    fn length(&mut self) -> Result<SideLength, Sst1Error> {
+        let value = self.f64()?;
+        let unit = self.u32()?;
+        let px_term = if self.bool()? { Some(self.f64()?) } else { None };
+        Ok(SideLength { value, unit, px_term })
+    }
+
+    fn axis(&mut self) -> Result<AxisPos, Sst1Error> {
+        let kind = self.u32()?;
+        let keyword = self.u32()?;
+        let unit = self.u32()?;
+        let value = self.f64()?;
+        let px_term = if self.bool()? { Some(self.f64()?) } else { None };
+        Ok(AxisPos { kind, keyword, unit, value, px_term })
+    }
+
+    fn count(&mut self, min_bytes: usize) -> Result<usize, Sst1Error> {
+        let count = self.u32()? as usize;
+        if count > self.remaining() / min_bytes.max(1) {
+            return Err(Sst1Error::Truncated);
+        }
+        Ok(count)
+    }
+
+    fn string(&mut self) -> Result<String, Sst1Error> {
+        let units = self.u32()? as usize;
+        if units > SST1_MAX_STRING_UNITS {
+            return Err(Sst1Error::Truncated);
+        }
+        if units > self.remaining() / 2 {
+            return Err(Sst1Error::Truncated);
+        }
+        let mut buf: Vec<u16> = Vec::with_capacity(units);
+        for _ in 0..units {
+            let low = self.bytes[self.offset] as u16;
+            let high = self.bytes[self.offset + 1] as u16;
+            self.offset += 2;
+            buf.push(low | (high << 8));
+        }
+        Ok(String::from_utf16_lossy(&buf))
+    }
+}
+
+/// Decode an SST1 side-table dump (mirrors `serialize_side_tables`).
+///
+/// Fail-closed: bad magic, any version other than [`SST1_VERSION`], wrong
+/// table/pool counts, non-zero `gridTracks`, invalid boolean flags, truncated
+/// input and trailing bytes all return a typed [`Sst1Error`].
+pub fn decode_side_tables(bytes: &[u8]) -> Result<SideTables, Sst1Error> {
+    let mut r = Sst1Reader::new(bytes);
+    if r.remaining() < 4 {
+        return Err(Sst1Error::Truncated);
+    }
+    if &bytes[..4] != SST1_MAGIC.as_slice() {
+        return Err(Sst1Error::BadMagic);
+    }
+    r.offset = 4;
+    if r.u32()? != SST1_VERSION {
+        return Err(Sst1Error::BadVersion);
+    }
+    if r.u32()? as usize != SIDE_TABLE_COUNT {
+        return Err(Sst1Error::BadTableCount);
+    }
+
+    let mut tables = SideTables::default();
+
+    // gradients (0)
+    for _ in 0..r.count(SST1_GRADIENT_MIN_BYTES)? {
+        let kind = r.u32()?;
+        let angle_value = r.f64()?;
+        let angle_unit = r.u32()?;
+        let center_x = r.length()?;
+        let center_y = r.length()?;
+        let end_x = r.length()?;
+        let end_y = r.length()?;
+        let shape = r.u32()?;
+        let size_kind = r.u32()?;
+        let size_x = r.length()?;
+        let size_y = r.length()?;
+        let mut stops = Vec::new();
+        for _ in 0..r.count(4 + 32)? {
+            stops.push(GradientStopRow { offset: r.length()?, color: r.color()? });
+        }
+        tables.gradients.push(GradientRow {
+            kind,
+            angle_value,
+            angle_unit,
+            center_x,
+            center_y,
+            end_x,
+            end_y,
+            shape,
+            size_kind,
+            size_x,
+            size_y,
+            stops,
+        });
+    }
+
+    // shadows (1)
+    for _ in 0..r.count(SST1_SHADOW_ROW_MIN_BYTES)? {
+        let target = r.u32()?;
+        let box_layers = r.u32()?;
+        let text_layers = r.u32()?;
+        let mut layers = Vec::new();
+        for _ in 0..r.count(SST1_SHADOW_LAYER_MIN_BYTES)? {
+            layers.push(ShadowLayerRow {
+                offset_x: r.f64()?,
+                offset_y: r.f64()?,
+                blur: r.f64()?,
+                spread: r.f64()?,
+                color: r.color()?,
+                inset: r.bool()?,
+            });
+        }
+        tables.shadows.push(ShadowsRow { target, box_layers, text_layers, layers });
+    }
+
+    // transforms (2)
+    for _ in 0..r.count(SST1_TRANSFORM_MIN_BYTES)? {
+        let matrix = [
+            r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?, r.f64()?,
+        ];
+        let origin_x = r.length()?;
+        let origin_y = r.length()?;
+        let origin_z = r.length()?;
+        let translate_percent_x = r.f64()?;
+        let translate_percent_y = r.f64()?;
+        let translate_percent_cross_x = r.f64()?;
+        let translate_percent_cross_y = r.f64()?;
+        let perspective = r.length()?;
+        tables.transforms.push(TransformRow {
+            matrix,
+            origin_x,
+            origin_y,
+            origin_z,
+            translate_percent_x,
+            translate_percent_y,
+            translate_percent_cross_x,
+            translate_percent_cross_y,
+            perspective,
+        });
+    }
+
+    // clipShapes (3)
+    for _ in 0..r.count(SST1_CLIP_MIN_BYTES)? {
+        let kind = r.u32()?;
+        let fill_rule = r.u32()?;
+        let mut points = Vec::new();
+        for _ in 0..r.count(26)? {
+            points.push((r.length()?, r.length()?));
+        }
+        let inset_top = r.length()?;
+        let inset_right = r.length()?;
+        let inset_bottom = r.length()?;
+        let inset_left = r.length()?;
+        let mut round_horizontal = Vec::new();
+        for _ in 0..r.count(13)? {
+            round_horizontal.push(r.length()?);
+        }
+        let mut round_vertical = Vec::new();
+        for _ in 0..r.count(13)? {
+            round_vertical.push(r.length()?);
+        }
+        let radius = r.axis()?;
+        let radius_x = r.axis()?;
+        let radius_y = r.axis()?;
+        let position_x = r.axis()?;
+        let position_y = r.axis()?;
+        let ref_box_x = r.f64()?;
+        let ref_box_y = r.f64()?;
+        let ref_box_w = r.f64()?;
+        let ref_box_h = r.f64()?;
+        tables.clip_shapes.push(ClipShapeRow {
+            kind,
+            fill_rule,
+            points,
+            inset_top,
+            inset_right,
+            inset_bottom,
+            inset_left,
+            round_horizontal,
+            round_vertical,
+            radius,
+            radius_x,
+            radius_y,
+            position_x,
+            position_y,
+            ref_box_x,
+            ref_box_y,
+            ref_box_w,
+            ref_box_h,
+        });
+    }
+
+    // filters (4), backdropFilters (5)
+    for table_index in 0..2 {
+        let mut rows = Vec::new();
+        for _ in 0..r.count(4)? {
+            let mut steps = Vec::new();
+            for _ in 0..r.count(SST1_FILTER_STEP_MIN_BYTES)? {
+                steps.push(FilterStepRow {
+                    kind: r.u32()?,
+                    value: r.f64()?,
+                    resource_id: r.u32()?,
+                    shadow_ref: r.u32()?,
+                    offset_x: r.f64()?,
+                    offset_y: r.f64()?,
+                    blur: r.f64()?,
+                    color: r.color()?,
+                });
+            }
+            rows.push(FiltersRow { steps });
+        }
+        if table_index == 0 {
+            tables.filters = rows;
+        } else {
+            tables.backdrop_filters = rows;
+        }
+    }
+
+    // backgroundLayers (6)
+    for _ in 0..r.count(4)? {
+        let mut layers = Vec::new();
+        for _ in 0..r.count(SST1_BG_LAYER_MIN_BYTES)? {
+            layers.push(BgLayerRow {
+                kind: r.u32()?,
+                color: r.color()?,
+                gradient_ref: r.u32()?,
+                image_ref: r.u32()?,
+                size_kind: r.u32()?,
+                size_x: r.length()?,
+                size_y: r.length()?,
+                position_x: r.axis()?,
+                position_y: r.axis()?,
+                repeat_x: r.u32()?,
+                repeat_y: r.u32()?,
+                clip: r.u32()?,
+                origin: r.u32()?,
+                attachment: r.u32()?,
+            });
+        }
+        tables.background_layers.push(BackgroundLayersRow { layers });
+    }
+
+    // gridTracks (7): empty in this slice
+    if r.u32()? != 0 {
+        return Err(Sst1Error::UnexpectedGridTracks);
+    }
+
+    // animations (8)
+    for _ in 0..r.count(4)? {
+        let mut entries = Vec::new();
+        for _ in 0..r.count(SST1_ANIMATION_ENTRY_MIN_BYTES)? {
+            let entry_kind = r.u32()?;
+            let keyframes_ref = r.u32()?;
+            let property_id = r.u32()?;
+            let duration = r.f64()?;
+            let delay = r.f64()?;
+            let easing_kind = r.u32()?;
+            let easing_keyword = r.u32()?;
+            let bezier_x1 = r.f64()?;
+            let bezier_y1 = r.f64()?;
+            let bezier_x2 = r.f64()?;
+            let bezier_y2 = r.f64()?;
+            let steps_count = r.u32()?;
+            let steps_position = r.u32()?;
+            let iteration_kind = r.u32()?;
+            let iteration_count = r.f64()?;
+            let direction = r.u32()?;
+            let fill_mode = r.u32()?;
+            let play_state = r.u32()?;
+            let mut easing_stops = Vec::new();
+            for _ in 0..r.count(8)? {
+                easing_stops.push(r.f64()?);
+            }
+            entries.push(AnimationEntryRow {
+                entry_kind,
+                keyframes_ref,
+                property_id,
+                duration,
+                delay,
+                easing_kind,
+                easing_keyword,
+                bezier_x1,
+                bezier_y1,
+                bezier_x2,
+                bezier_y2,
+                steps_count,
+                steps_position,
+                iteration_kind,
+                iteration_count,
+                direction,
+                fill_mode,
+                play_state,
+                easing_stops,
+            });
+        }
+        tables.animations.push(AnimationsRow { entries });
+    }
+
+    // textExtras (9)
+    for _ in 0..r.count(SST1_TEXT_EXTRAS_MIN_BYTES)? {
+        let has_text_stroke = r.bool()?;
+        let text_stroke_width = r.f64()?;
+        let text_stroke_color = r.color()?;
+        let has_text_fill_color = r.bool()?;
+        let text_fill_color = r.color()?;
+        let font_variant_numeric_mask = r.u32()?;
+        let font_family_id = r.u32()?;
+        let font_style = r.u32()?;
+        let white_space = r.u32()?;
+        let word_break = r.u32()?;
+        let overflow_wrap = r.u32()?;
+        let flex_basis_kind = r.u32()?;
+        let (flex_basis_value, flex_basis_px_term) = if flex_basis_kind != 0 {
+            (r.f64()?, r.f64()?)
+        } else {
+            (0.0, 0.0)
+        };
+        tables.text_extras.push(TextExtrasRow {
+            has_text_stroke,
+            text_stroke_width,
+            text_stroke_color,
+            has_text_fill_color,
+            text_fill_color,
+            font_variant_numeric_mask,
+            font_family_id,
+            font_style,
+            white_space,
+            word_break,
+            overflow_wrap,
+            flex_basis_kind,
+            flex_basis_value,
+            flex_basis_px_term,
+        });
+    }
+
+    // tableStyles (10)
+    for _ in 0..r.count(SST1_TABLE_STYLE_MIN_BYTES)? {
+        tables.table_styles.push(TableStylesRow {
+            table_layout: r.u32()?,
+            border_collapse: r.u32()?,
+            border_spacing_x: r.length()?,
+            border_spacing_y: r.length()?,
+            border_spacing_count: r.u32()?,
+            caption_side: r.u32()?,
+            empty_cells: r.u32()?,
+        });
+    }
+
+    // images (11)
+    for _ in 0..r.count(SST1_IMAGE_MIN_BYTES)? {
+        tables.images.push(ImagesRow {
+            resource_id: r.u32()?,
+            intrinsic_width: r.f64()?,
+            intrinsic_height: r.f64()?,
+            object_fit: r.u32()?,
+            object_position_x: r.axis()?,
+            object_position_y: r.axis()?,
+        });
+    }
+
+    // string intern pools (SST1 v2)
+    if r.u32()? != SST1_STRING_POOL_COUNT {
+        return Err(Sst1Error::BadPoolCount);
+    }
+    let mut pools: [Vec<String>; 4] = Default::default();
+    for pool in pools.iter_mut() {
+        for _ in 0..r.count(SST1_POOL_MIN_BYTES)? {
+            pool.push(r.string()?);
+        }
+    }
+    let [resources, font_families, keyframes, properties] = pools;
+    tables.resources = resources;
+    tables.font_families = font_families;
+    tables.keyframes = keyframes;
+    tables.properties = properties;
+
+    if r.remaining() != 0 {
+        return Err(Sst1Error::TrailingBytes);
+    }
+    Ok(tables)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn sample_text_extras() -> TextExtrasRow {
+        TextExtrasRow {
+            has_text_stroke: true,
+            text_stroke_width: 1.5,
+            text_stroke_color: [0.1, 0.2, 0.3, 1.0],
+            has_text_fill_color: true,
+            text_fill_color: [0.9, 0.8, 0.7, 0.6],
+            font_variant_numeric_mask: 5,
+            font_family_id: 2,
+            font_style: 2,
+            white_space: 3,
+            word_break: 4,
+            overflow_wrap: 5,
+            flex_basis_kind: 2,
+            flex_basis_value: 42.5,
+            flex_basis_px_term: 3.25,
+        }
+    }
+
+    fn sample_tables() -> SideTables {
+        let mut tables = SideTables::default();
+        let px_term = Some(2.5);
+        tables.gradients.push(GradientRow {
+            kind: 2,
+            angle_value: 45.0,
+            angle_unit: 1,
+            center_x: SideLength::with_px_term(10.0, 8, px_term),
+            center_y: SideLength::new(20.0, 2),
+            end_x: SideLength::unset(),
+            end_y: SideLength::unset(),
+            shape: 1,
+            size_kind: 2,
+            size_x: SideLength::new(30.0, 3),
+            size_y: SideLength::new(40.0, 4),
+            stops: vec![
+                GradientStopRow { offset: SideLength::new(0.0, 2), color: [1.0, 0.0, 0.0, 1.0] },
+                GradientStopRow {
+                    offset: SideLength::with_px_term(50.0, 8, Some(-1.5)),
+                    color: [0.0, 1.0, 0.0, 0.5],
+                },
+            ],
+        });
+        tables.shadows.push(ShadowsRow {
+            target: 1,
+            box_layers: 1,
+            text_layers: 0,
+            layers: vec![ShadowLayerRow {
+                offset_x: 1.0,
+                offset_y: 2.0,
+                blur: 3.0,
+                spread: 4.0,
+                color: [0.0, 0.0, 0.0, 0.5],
+                inset: true,
+            }],
+        });
+        tables.transforms.push(TransformRow {
+            matrix: [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            origin_x: SideLength::new(10.0, 1),
+            origin_y: SideLength::with_px_term(20.0, 8, Some(4.0)),
+            origin_z: SideLength::unset(),
+            translate_percent_x: 12.5,
+            translate_percent_y: 25.0,
+            translate_percent_cross_x: -3.0,
+            translate_percent_cross_y: 4.0,
+            perspective: SideLength::new(500.0, 1),
+        });
+        tables.clip_shapes.push(ClipShapeRow {
+            kind: 1,
+            fill_rule: 2,
+            points: vec![(SideLength::new(1.0, 1), SideLength::new(2.0, 1))],
+            inset_top: SideLength::new(3.0, 1),
+            inset_right: SideLength::new(4.0, 1),
+            inset_bottom: SideLength::new(5.0, 1),
+            inset_left: SideLength::with_px_term(6.0, 8, Some(7.0)),
+            round_horizontal: vec![SideLength::new(8.0, 1)],
+            round_vertical: vec![SideLength::new(9.0, 1)],
+            radius: AxisPos::keyword(4),
+            radius_x: AxisPos::from_length(SideLength::new(10.0, 1)),
+            radius_y: AxisPos::from_length(SideLength::with_px_term(11.0, 8, Some(1.0))),
+            position_x: AxisPos::keyword(2),
+            position_y: AxisPos::keyword(3),
+            ref_box_x: 1.0,
+            ref_box_y: 2.0,
+            ref_box_w: 3.0,
+            ref_box_h: 4.0,
+        });
+        let filter_step = FilterStepRow {
+            kind: 9,
+            value: 90.0,
+            resource_id: 1,
+            shadow_ref: 2,
+            offset_x: 1.0,
+            offset_y: 2.0,
+            blur: 3.0,
+            color: [0.2, 0.3, 0.4, 1.0],
+        };
+        tables.filters.push(FiltersRow { steps: vec![filter_step.clone()] });
+        tables.backdrop_filters.push(FiltersRow { steps: vec![filter_step] });
+        tables.background_layers.push(BackgroundLayersRow {
+            layers: vec![BgLayerRow {
+                kind: 2,
+                color: [0.1, 0.2, 0.3, 0.4],
+                gradient_ref: 1,
+                image_ref: 2,
+                size_kind: 3,
+                size_x: SideLength::with_px_term(10.0, 8, Some(2.0)),
+                size_y: SideLength::new(20.0, 2),
+                position_x: AxisPos::keyword(1),
+                position_y: AxisPos::from_length(SideLength::new(30.0, 1)),
+                repeat_x: 1,
+                repeat_y: 2,
+                clip: 3,
+                origin: 4,
+                attachment: 5,
+            }],
+        });
+        tables.animations.push(AnimationsRow {
+            entries: vec![AnimationEntryRow {
+                entry_kind: 1,
+                keyframes_ref: 2,
+                property_id: 3,
+                duration: 1.5,
+                delay: 0.25,
+                easing_kind: 2,
+                easing_keyword: 4,
+                bezier_x1: 0.1,
+                bezier_y1: 0.2,
+                bezier_x2: 0.3,
+                bezier_y2: 0.4,
+                steps_count: 4,
+                steps_position: 5,
+                iteration_kind: 2,
+                iteration_count: 3.0,
+                direction: 4,
+                fill_mode: 2,
+                play_state: 1,
+                easing_stops: vec![0.25, 0.75],
+            }],
+        });
+        tables.text_extras.push(sample_text_extras());
+        tables.table_styles.push(TableStylesRow {
+            table_layout: 2,
+            border_collapse: 1,
+            border_spacing_x: SideLength::new(1.0, 1),
+            border_spacing_y: SideLength::with_px_term(2.0, 8, Some(3.0)),
+            border_spacing_count: 2,
+            caption_side: 3,
+            empty_cells: 2,
+        });
+        tables.images.push(ImagesRow {
+            resource_id: 1,
+            intrinsic_width: 64.0,
+            intrinsic_height: 32.0,
+            object_fit: 4,
+            object_position_x: AxisPos::from_length(SideLength::new(50.0, 2)),
+            object_position_y: AxisPos::keyword(2),
+        });
+        tables.resources = vec![
+            "https://x/a.png".to_string(),
+            "https://x/emoji-\u{1F600}.png".to_string(),
+        ];
+        tables.font_families = vec!["Arial".to_string(), "\"Test Font\", monospace".to_string()];
+        tables.keyframes = vec!["spin".to_string(), "fade".to_string()];
+        tables.properties = vec!["opacity".to_string(), "transform".to_string()];
+        tables
+    }
+
     #[test]
     fn interns_rows_and_strings_stably() {
         let mut tables = SideTables::default();
-        let row = TextExtrasRow {
-            has_text_stroke: false,
-            text_stroke_width: 0.0,
-            text_stroke_color: [0.0; 4],
-            has_text_fill_color: false,
-            text_fill_color: [0.0; 4],
-            font_variant_numeric_mask: 1,
-            font_family_id: 0,
-            font_style: 1,
-            white_space: 1,
-            word_break: 1,
-            overflow_wrap: 1,
-            flex_basis_kind: 0,
-            flex_basis_value: 0.0,
-            flex_basis_px_term: 0.0,
-        };
+        let row = sample_text_extras();
         let a = tables.intern_text_extras(row.clone());
         let b = tables.intern_text_extras(row.clone());
         assert_eq!(a, 1);
         assert_eq!(b, 1);
         let mut other = row;
-        other.font_style = 2;
+        other.font_style = 3;
         assert_eq!(tables.intern_text_extras(other), 2);
         assert_eq!(tables.intern_font_family("Arial"), 1);
         assert_eq!(tables.intern_font_family("Arial"), 1);
         assert_eq!(tables.intern_font_family("Test Font"), 2);
         assert_eq!(tables.intern_resource("https://x/a.png"), 1);
+        assert_eq!(tables.intern_keyframes("spin"), 1);
+        assert_eq!(tables.intern_keyframes("spin"), 1);
+        assert_eq!(tables.intern_property("opacity"), 1);
+        assert_eq!(tables.intern_property("transform"), 2);
     }
 
     #[test]
-    fn serializes_deterministically() {
-        let mut tables = SideTables::default();
-        tables.intern_gradient(GradientRow {
-            kind: 1,
-            angle_value: 90.0,
-            angle_unit: 1,
-            center_x: SideLength::unset(),
-            center_y: SideLength::unset(),
-            end_x: SideLength::unset(),
-            end_y: SideLength::unset(),
-            shape: 0,
-            size_kind: 0,
-            size_x: SideLength::unset(),
-            size_y: SideLength::unset(),
-            stops: vec![
-                GradientStopRow {
-                    offset: SideLength::new(0.0, 2),
-                    color: [1.0, 0.0, 0.0, 1.0],
-                },
-                GradientStopRow {
-                    offset: SideLength::new(100.0, 2),
-                    color: [0.0, 1.0, 0.0, 1.0],
-                },
-            ],
-        });
+    fn serializes_deterministically_with_version_2_header() {
+        let tables = sample_tables();
         let a = serialize_side_tables(&tables);
         let b = serialize_side_tables(&tables);
         assert_eq!(a, b);
         assert_eq!(&a[..4], &SST1_MAGIC);
+        assert_eq!(u32::from_le_bytes([a[4], a[5], a[6], a[7]]), SST1_VERSION);
+        assert_eq!(SST1_VERSION, 2);
+        assert_eq!(&a[8..12], &(SIDE_TABLE_COUNT as u32).to_le_bytes());
+        // A second independently constructed equal table set serializes
+        // byte-identically (deterministic pool ordering).
+        assert_eq!(a, serialize_side_tables(&sample_tables()));
+    }
+
+    #[test]
+    fn decodes_all_tables_and_four_string_pools_roundtrip() {
+        let tables = sample_tables();
+        let bytes = serialize_side_tables(&tables);
+        let decoded = decode_side_tables(&bytes).expect("decode SST1 v2");
+        assert_eq!(decoded, tables);
+        assert_eq!(decoded.resources.len(), 2);
+        assert_eq!(decoded.font_families.len(), 2);
+        assert_eq!(decoded.keyframes.len(), 2);
+        assert_eq!(decoded.properties.len(), 2);
+        assert_eq!(decoded.resources[1], "https://x/emoji-\u{1F600}.png");
+        assert_eq!(decoded.font_families[1], "\"Test Font\", monospace");
+        // Empty tables still carry the 4 empty string pools (v2 trailer).
+        let empty = SideTables::default();
+        let empty_bytes = serialize_side_tables(&empty);
+        assert_eq!(empty_bytes.len(), 12 + 12 * 4 + 4 + 4 * 4);
+        assert_eq!(decode_side_tables(&empty_bytes).unwrap(), empty);
+    }
+
+    #[test]
+    fn decode_fails_closed_on_version_mismatch_and_format_errors() {
+        let bytes = serialize_side_tables(&SideTables::default());
+        let mut bad_magic = bytes.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(decode_side_tables(&bad_magic), Err(Sst1Error::BadMagic));
+
+        // Legacy SST1 v1 header is rejected (version mismatch fail-closed).
+        let mut v1 = bytes.clone();
+        v1[4..8].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(decode_side_tables(&v1), Err(Sst1Error::BadVersion));
+        let mut v3 = bytes.clone();
+        v3[4..8].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(decode_side_tables(&v3), Err(Sst1Error::BadVersion));
+
+        let mut bad_tables = bytes.clone();
+        bad_tables[8..12].copy_from_slice(&(SIDE_TABLE_COUNT as u32 - 1).to_le_bytes());
+        assert_eq!(decode_side_tables(&bad_tables), Err(Sst1Error::BadTableCount));
+
+        // Non-zero gridTracks count is out of slice.
+        let grid_offset = 12 + 7 * 4;
+        let mut grid = bytes.clone();
+        grid[grid_offset..grid_offset + 4].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(decode_side_tables(&grid), Err(Sst1Error::UnexpectedGridTracks));
+
+        // Pool count must be exactly 4.
+        let pool_count_offset = 12 + 12 * 4;
+        let mut bad_pools = bytes.clone();
+        bad_pools[pool_count_offset..pool_count_offset + 4].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(decode_side_tables(&bad_pools), Err(Sst1Error::BadPoolCount));
+
+        // Truncation at every structural boundary fails closed.
+        for cut in [0, 1, 3, 4, 7, 8, 11, 12, 16, 32, 60, 64, 68, bytes.len() - 1] {
+            assert_eq!(
+                decode_side_tables(&bytes[..cut]),
+                Err(Sst1Error::Truncated),
+                "truncated at {cut}"
+            );
+        }
+
+        // Trailing bytes after the pool trailer are rejected.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(decode_side_tables(&trailing), Err(Sst1Error::TrailingBytes));
+
+        // Invalid boolean flag byte (shadow layer inset) fails closed.
+        let mut shadow_tables = SideTables::default();
+        shadow_tables.shadows.push(ShadowsRow {
+            target: 0,
+            box_layers: 1,
+            text_layers: 0,
+            layers: vec![ShadowLayerRow {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                blur: 0.0,
+                spread: 0.0,
+                color: [0.0; 4],
+                inset: false,
+            }],
+        });
+        let mut shadow_bytes = serialize_side_tables(&shadow_tables);
+        // header 12 + gradients count 4 + shadows count 4 + row (target, box,
+        // text, layer count = 16) + 4 f64 offsets (32) + color (32) = 100.
+        let inset_flag_offset = 12 + 4 + 4 + 16 + 32 + 32;
+        shadow_bytes[inset_flag_offset] = 2;
+        assert_eq!(decode_side_tables(&shadow_bytes), Err(Sst1Error::BadFlag));
     }
 
     #[test]
     fn snapshot_and_restore_roll_back_interning() {
         let mut tables = SideTables::default();
-        let row = TextExtrasRow {
-            has_text_stroke: false,
-            text_stroke_width: 0.0,
-            text_stroke_color: [0.0; 4],
-            has_text_fill_color: false,
-            text_fill_color: [0.0; 4],
-            font_variant_numeric_mask: 1,
-            font_family_id: 0,
-            font_style: 1,
-            white_space: 1,
-            word_break: 1,
-            overflow_wrap: 1,
-            flex_basis_kind: 0,
-            flex_basis_value: 0.0,
-            flex_basis_px_term: 0.0,
-        };
+        let row = sample_text_extras();
         assert_eq!(tables.intern_text_extras(row.clone()), 1);
         assert_eq!(tables.intern_resource("https://x/a.png"), 1);
+        assert_eq!(tables.intern_font_family("Arial"), 1);
+        assert_eq!(tables.intern_keyframes("spin"), 1);
+        assert_eq!(tables.intern_property("opacity"), 1);
         let snap = tables.snapshot();
         let mut other = row;
-        other.font_style = 2;
+        other.font_style = 3;
         assert_eq!(tables.intern_text_extras(other), 2);
         assert_eq!(tables.intern_resource("https://x/b.png"), 2);
+        assert_eq!(tables.intern_font_family("Comic"), 2);
+        assert_eq!(tables.intern_keyframes("fade"), 2);
+        assert_eq!(tables.intern_property("transform"), 2);
         tables.restore(snap);
         assert_eq!(tables.text_extras.len(), 1);
-        assert_eq!(tables.resources.len(), 1);
+        assert_eq!(tables.resources, vec!["https://x/a.png".to_string()]);
+        assert_eq!(tables.font_families, vec!["Arial".to_string()]);
+        assert_eq!(tables.keyframes, vec!["spin".to_string()]);
+        assert_eq!(tables.properties, vec!["opacity".to_string()]);
         // interning after restore reuses ids deterministically
         assert_eq!(tables.intern_resource("https://x/b.png"), 2);
+        assert_eq!(tables.intern_font_family("Comic"), 2);
+        assert_eq!(tables.intern_keyframes("fade"), 2);
+        assert_eq!(tables.intern_property("transform"), 2);
     }
 }

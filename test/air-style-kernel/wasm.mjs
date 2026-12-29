@@ -125,6 +125,17 @@ class LeReader {
   color() {
     return [this.f64(), this.f64(), this.f64(), this.f64()];
   }
+  string() {
+    const units = this.u32();
+    this.ensure(units * 2);
+    let out = '';
+    for (let i = 0; i < units; i += 1) {
+      const offset = this.offset + i * 2;
+      out += String.fromCharCode(this.bytes[offset] | (this.bytes[offset + 1] << 8));
+    }
+    this.offset += units * 2;
+    return out;
+  }
   length() {
     const value = this.f64();
     const unit = this.u32();
@@ -145,12 +156,15 @@ class LeReader {
   }
 }
 
+export const SST1_VERSION = 2;
+export const SST1_STRING_POOLS = Object.freeze(['resources', 'fontFamilies', 'keyframes', 'properties']);
+
 export function decodeSst1(bytes) {
   const r = new LeReader(bytes);
   const magic = r.ascii(4);
   if (magic !== 'SST1') throw new Error(`bad SST1 magic ${magic}`);
   const version = r.u32();
-  if (version !== 1) throw new Error(`bad SST1 version ${version}`);
+  if (version !== SST1_VERSION) throw new Error(`bad SST1 version ${version}`);
   const tableCount = r.u32();
   if (tableCount !== 12) throw new Error(`bad SST1 table count ${tableCount}`);
   const tables = {};
@@ -377,6 +391,16 @@ export function decodeSst1(bytes) {
     });
   }
   tables.images = images;
+  // SST1 v2 string intern pools: resources, fontFamilies, keyframes, properties.
+  const poolCount = r.u32();
+  if (poolCount !== SST1_STRING_POOLS.length) {
+    throw new Error(`bad SST1 string pool count ${poolCount}`);
+  }
+  for (const pool of SST1_STRING_POOLS) {
+    const list = [];
+    for (let i = 0, n = r.u32(); i < n; i += 1) list.push(r.string());
+    tables[pool] = list;
+  }
   if (r.offset !== bytes.length) {
     throw new Error(`SST1 trailing bytes: ${bytes.length - r.offset}`);
   }
