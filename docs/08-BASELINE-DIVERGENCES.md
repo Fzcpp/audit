@@ -14,6 +14,8 @@
 
 ---
 
+> **2026-12-30 状态指针（as-of base `e6e223f7`，M216）**：本文为基线偏离静态审计与防回潮记录（对 typora 锁定基线 `c8b2f04`），与当前引擎产物状态无直接耦合；当前合入状态见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1j。
+
 ## 0. 基线、引用与 Part A 铁律声明
 
 - typora 基线：`c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 sha `c8b2f04`，PR #284），只读锁定于 `D:/Projects2027/lowpoly-game/typora-wt-audit`。下文所有 `路径:行号` 默认相对 **typora 仓根**、均在 `c8b2f04` 实际打开核对；游戏代码写 `games/<id>/...:行号`；根仓报告/文档加「根仓」前缀。

@@ -6,7 +6,7 @@
 
 ### 0.1 阶段结论（一句话）
 
-**最新（2026-12-30，as-of base `820de50b17d736df2b19cac7190bea61f356b865`，ADR-032 政策生效）**：项目处于**无妥协 AIR1 终态重建的加速收敛期**。工作政策改为**架构优先的激进终态策略（ADR-032，用户 2026-12-30 指令）**：迁移期允许回归（如实登记 backlog）、逐任务测试与全量 `npm test` 延后到稳定化阶段、wall-clock/性能/计时阈值类测试不修不重跑不阻塞、评审只阻塞架构/数据完整性/内存安全/ABI 契约四类、波次制每波最多 32 并行、每波收尾 commit+push（细则 `docs/12` §10）。**最新合并状态见 §0.1g**：UST1 codecs+parity、StyleRecord rev1 全链、FAF1 v2 默认链、audit-arena 单例 + layout/style/render 输入 staging、BoxExtras Wave A 均已合入（统一核心 `audit_core.wasm` **1,523,719 B / 112 exports** + `.br` **418,773 B**，M179 重编），M150/M152/M153/M155/M161/M162/M163/M169/M171/M172/M174/M178 移除/收尾完成；**M180–M184 在途**；剩余过渡形态路线图见 §0.1h，延后测试/已知回归 backlog 见 §0.1i。下方 §0.1b–§0.1f、§1 及更早各批次均为历史时点快照台账。**性能上目前没有任何 `windowValid=true` 证据表明比原版 DOM 快；M1/M2 正式硬门仍未通过（迁移期延后执行，不冒称）。**
+**最新（2026-12-30，as-of base `e6e223f7046bbb7ac16d58c109e559e8bb75ff78`，M216 文档同步；ADR-032 政策生效）**：项目处于**无妥协 AIR1 终态重建的加速收敛期**。工作政策为**架构优先的激进终态策略（ADR-032，用户 2026-12-30 指令）**：迁移期允许回归（如实登记 backlog）、逐任务测试与全量 `npm test` 延后到稳定化阶段、wall-clock/性能/计时阈值类测试不修不重跑不阻塞、评审只阻塞架构/数据完整性/内存安全/ABI 契约四类、波次制每波最多 32 并行、每波收尾 commit+push（细则 `docs/12` §10）；模型策略 **UnseeFast DeepSeek V4.1 Flash 1214 默认 + Unsee K3.2 Flash 视觉**。**最新合并状态见 §0.1j**：`820de50b..e6e223f7` 共 31 个 merge 合入——M180–M211（M180 Font 槽、M181 隐藏通道替换、M182 style UST1 payload、M183 Web boot 默认统一核心、M184 BoxExtras Wave B、M186 wx 单 core、M190/M191/M193 删 JS arena/过渡件、M192 字体 text-run authority、M195 core 重编、M196–M198 宿主默认、M200 伪元素、M201–M203 hit/svg/anim 新 crate、M204 双 profile 工具、M205–M206 abi-v2 扩面、M207 UST1 gridTracks、M208 wx 删 legacy ttf/CSS 文本回退、M211 ABI v2 链接与 `dist-v2`）与随后合入的 M209（layout 零拷贝）、M210（render abi-v2 shadows/backgroundLayers）；统一核心 v1 `audit_core.wasm` **1,585,210 B / 112 exports / ABI 1 / caps `0x7e`**（`.br` 433,649 B），ABI v2 `dist-v2/audit_core.wasm` **2,147,427 B / 157 exports / ABI 2 / caps `0xffe`**（`.br` 544,724 B，`abi-v2` feature 默认 off），`crates/` 11 个 crate；在途见 §0.1j（M212–M215、M220、M223–M229；M1/M2 正式硬门仍未通过，迁移期延后执行，不冒称）。§0.1g–§0.1i 为 `820de50b` 时点快照保留，§0.1b–§0.1f、§1 及更早各批次同为历史台账。
 ### 0.1b wave3：Phase E/F 已落地事实（2026-12-29，PR #272–#293，基线 `91e94d153`；PR #291 移除 3.85 MiB 目标、PR #293/ADR-029 移除普通分包 4 MiB 自设预算）
 
 > 本节 supersede §0.1 中「旧 JS 仍在磁盘 / 预烘焙默认未做 / Phase E 在途」与 §0.2「当前坐标 `cb7390f63`」等当期表述；§0.2 二/三波摘要与下方历史快照保留不回改。PR #290 已合入（`b4eebbf06`）、PR #291 移除自设 3.85 MiB 引擎 bundle 目标（仅保留 4 MiB 硬限）。逐 PR 证据见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §0.1d，蓝图状态见 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) §6.6/§7.6/§7.7 wave3 注记。
@@ -39,6 +39,8 @@
 
 ### 0.1g 2026-12-30 波次同步：M134–M179 已合入状态与 M180–M184 在途（as-of base `820de50b17d736df2b19cac7190bea61f356b865`，M185 文档同步）
 
+> **后续波次（as-of base `e6e223f7`，M180–M211、M209/M210 与 M217 已合入）见 §0.1j；本节为 `820de50b` 时点快照保留。**
+>
 > 本节为当前权威状态快照，supersede §0.1c/§0.1d/§0.1e/§0.1f 中「UST1/rev1/FAF1 v2/arena 未合入、默认未切、audit-core 1,498,628 B」等过时当期表述（历史行保留）。合入与否以 `git log` / `git merge-base --is-ancestor` 复核；dist 数字为本任务在 `820de50b` 工作树以 Node `WebAssembly.Module.exports/imports` + `sha256sum` 实测【代码实证】（本任务按 ADR-032 迁移期口径未重跑 cargo/全量测试）。
 
 **产物实测（`820de50b` 树）**：
@@ -73,7 +75,77 @@
 - **在途登记（未合入 `820de50b`，不预写结果）**：**M180** `font-kernel-inputs-via-audit-arena`（active，分支 `55ba1fa9` 1 提交：font-shaper Engine.input → arena Font 槽、64 MiB cap、高水位容量契约与 `fs_input_capacity` 对齐）；**M181** `remove-air-math-lengths-hidden-channel`（completed 未合入，分支 `00d56a7f`：`__airMathLengths` 隐藏通道 → typed `mathLengthDecomps` side channel，覆盖 resolver/rust-layout/runtime）；**M182** `style-kernel-emit-ust1-payload`（active，worktree 有未提交改动：style kernel `air_style_side_bytes_*` 由 SST1 v2 改 UST1 v1、JS bridge magic 分发、Rust/JS 字节 parity）；**M183** `web-boot-default-unified-core`（active，无提交：Web boot/assembly 默认走 `audit_core.wasm(.br)`，停止默认 fetch 独立 layout/font wasm，显式 legacy 路径保留/fail-closed，预计有设计内 test fallout）；**M184** `boxextras-wave-b-text-image-rows`（active，无提交，依赖 M181：render-plan + layout-options 优先 images/textExtras 行）。
 - **诚实边界**：M1/M2 正式 `windowValid=true` 硬门仍未通过、L3/L4 仍未验；本任务按 ADR-032 迁移期政策未跑 cargo/全量 `node --test`，只跑 smoke 6/6 + `git diff --check`；上述「已合入」均为 `git log`/`git merge-base --is-ancestor` 核对的祖先事实，不冒称运行时功能全绿；体积/sha 为 provenance 不换算时延；survey 报告不在仓内，只以 tower inbox 与本节摘要为准。
 
+### 0.1j 2026-12-30 终态收敛波次同步：M180–M211、M209/M210 与 M217 已合入与本波在途（M212–M215 等未合入；as-of base `e6e223f7046bbb7ac16d58c109e559e8bb75ff78`，M216 文档同步；同步起点 `77dc932f` 后 M209/M210/M217 随后合入）
+
+> 本节为本轮权威状态快照，supersede §0.1g 的「M180–M184 在途」与 `820de50b` 产物数字（§0.1g/§0.1h/§0.1i 原文作 `820de50b` 时点快照保留）。本任务同步开始时 base 为 `77dc932f`（M211）；同步期间 `audit-tower-base` 依次前进到 `f17e16d9`（M209 `35af7875`、M210 `f17e16d9` 合入）与 `e6e223f7`（M217 `e00c5cb8` 合入），本任务 fast-forward 到 `e6e223f7` 后在当前树复核。合入事实以 `git log --first-parent` 与 `git merge-base --is-ancestor` 复核；dist 数字为本任务在 `e6e223f7` 树以 Node `WebAssembly.Module.exports/imports` + 实例化 + 文件字节 + `sha256sum` 实测【代码实证】；按 ADR-032 迁移期口径，本任务未重跑 cargo/全量 `node --test`（只跑 `node --test test/smoke.test.mjs` 与 `git diff --check`）。
+
+**产物实测（`e6e223f7` 树）**：
+
+| 产物 | 字节 | 导出 / 导入 | sha256 | 来源 / 状态 |
+|---|---|---|---|---|
+| `crates/audit-core/dist/audit_core.wasm`（ABI v1，默认） | **1,585,210 B** | **112 exports / 0 imports / 单 `memory`**（109 函数 + `memory`/`__data_end`/`__heap_base`；layout 34 / render 43 / style 15 / font `fs_*` 15 / core 2；`air_core_abi_version()=1`、`air_core_capabilities()=0x7e`） | `4a937cbcddf02979a08ec1fcbd49369826b4461d765a7c9da5145448a94bc7a7` | M195 重编（M180 Font 槽 + M182 style UST1 payload）；M179 为 1,523,719 B |
+| `crates/audit-core/dist/audit_core.wasm.br` | **433,649 B** | Brotli q11 / lgwin 22 / mode 0，ratio 0.2736，roundTrip ok，manifest `audit-wasm-core-pack/1` | `5cc15a7c4d3e3b59a21310f11120b51380beb587fd75260b3e86b3397ce38fe4` | M195 重编同步刷新 |
+| `crates/audit-core/dist-v2/audit_core.wasm`（ABI v2，`--features abi-v2`） | **2,147,427 B** | **157 exports / 0 imports / 单 `memory`**（154 函数 + 3 linker；layout 40 / render 50 / style 15 / hit 11 / svg 9 / anim 12 / core 2 / font `fs_*` 15；`air_core_abi_version()=2`、`air_core_capabilities()=0xffe`） | `6d25d0783375996d75f2a5ccbcd4a56a8791fb3b4e0ad4e791cc1c92195953fc` | M211 新增（`fcf1ee18`；`abi-v2` feature 默认 off，v1 产物与 112/0x7e 不变）；契约见 `crates/audit-core/ABI.md` §10 |
+| `crates/audit-core/dist-v2/audit_core.wasm.br` | **544,724 B** | ratio 0.2537，roundTrip ok，manifest `audit-wasm-core-pack/1` | `499e16ab6dc4a16949cc98387c14a5a76e0477337f28a33f88e055b2c1df031b` | M211 同步落盘 |
+| `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` | **898,501 B** | 37 / 0 | `f15ce640055eae1aba397fb78363e04f4a31f3a7c04feff8c3520d0a202064de` | M209 零拷贝 arena 借用输入（`debb4f16`，merge `35af7875`） |
+| `crates/audit-style-kernel/dist/audit_style_kernel.wasm` | **621,429 B** | 18 / 0 | `97cb3e47036dec0b7f7d23223a0209bb2e3b97cdb9a5f4a11fe80a272ed519df` | M182 改发非规范 UST1 v1 payload（`0539a151`）+ M200 伪元素规则（`088f3efa`） |
+| `crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm` | **124,754 B** | 46 / 0 | `a40fdd62fb5624661356ab73309a6daae3cfff2ad4e3a0be7ca2f041936dd8d7` | M206 abi-v2 UST1 side tables/clip table/draw map（`a017062e`）+ M210 shadows/backgroundLayers（`6e88a972` + r1 `59165282`，merge `f17e16d9`） |
+| `crates/audit-font-shaper/dist/audit_font_shaper.wasm` | **192,752 B** | 18 / 0 | `69bf392e8e1dde3a933fab2eac68938f1039e29f2a4777e73fc4fd46f7785cc6` | M180 Font 槽（`6082970d`） |
+| `crates/audit-ust1/dist/audit_ust1.wasm` | **217,608 B** | 14 / 0 | `daafcbf344eafbd89558682c700bac1136d38971b6c1544c020815c30b0b110a` | 仅 parity harness 测试导出（M182 + M207 gridTracks 扩展字段），不进 112/157 契约 |
+| `crates/audit-hit-kernel/dist/audit_hit_kernel.wasm` | **62,473 B** | 14 / 0（`air_hit_*` 11 + linker 3） | `be0c2118a29de06bae5c5f5d9f4619f2bf97c1cf79c1f8fc13c4eec41730f11d` | M201 新 crate（`6825110d`） |
+| `crates/audit-svg-kernel/dist/audit_svg_kernel.wasm` | **272,233 B** | 12 / 0（`air_svg_*` 9 + linker 3） | `fceb64edc045916ef68dc40a5308c1f0402d07e44bfcdc736a2de1c37176a376` | M202 新 crate（`5c438472` + r1 `059fac93` + r2 `941588eb`） |
+| `crates/audit-anim-kernel/dist/audit_anim_kernel.wasm` | **438,173 B** | 15 / 0（`air_anim_*` 12 + linker 3） | `f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9` | M203 新 crate（`ebd882a2` + r1 `7f114dff`） |
+
+- `crates/` 现为 **11 个 crate**：既有 8 个（`audit-core`、`audit-layout-kernel`、`audit-style-kernel`、`audit-render-plan-kernel`、`audit-font-shaper`、`audit-font-metrics`、`audit-ust1`、`audit-arena`）+ 本波新增 3 个（`audit-hit-kernel`、`audit-svg-kernel`、`audit-anim-kernel`）；`audit-font-metrics`/`audit-arena` 仍为 rlib 无 dist。
+- 资产计数（`e6e223f7` 实测）：`src/` **25 目录 / 175 个 `.mjs`**（`820de50b` 为 179：净减 4 个 `.mjs`——M189 删 `air-platform/browser-font-metrics.mjs`、M191 删 `transition/timeline.mjs` 与 `transition/color-tween.mjs`、M193 删 `air-kernel-core/shared-arena.mjs`；M190 改写 `air-kernel-core/core-arena-layout.mjs` 而非删文件）、`tools/` **34 目录 / 232 文件**、`test/` **69 个测试子目录 + `smoke.test.mjs`**（1,256 个 `.test.mjs` / 1,299 个 `.mjs`）、`reports/` 23 目录、`prototypes/` 4 目录。
+- ABI v2 口径：`crates/audit-core/Cargo.toml` `[features] default = []`、`abi-v2` 默认关闭；v1 产物保持 112 exports / ABI 1 / caps `0x7e`；v2 产物为 157 exports / ABI 2 / caps `0xffe`（M204 双 profile 工具：`crates/audit-core/scripts/build-wasm.mjs --abi 2`、`verify-wasm.mjs --abi 2`、`tools/air-core-gate/check-core.mjs --abi 2 --br-required --probe-abi`、`tools/wasm-pack/pack-wasm-br.mjs`）。体积/sha 仅 provenance（ADR-029/ADR-031），不换算时延。
+
+**已合入（`820de50b..e6e223f7` 共 31 个 merge = `77dc932f` 内 28 个 + 随后 M209/M210 2 个 + M217 1 个，`git log --first-parent` 实测）**：
+
+| 主题 | 已合入任务（merge `h` / 关键提交） | 事实摘要【代码实证】 |
+|---|---|---|
+| 隐藏通道 / 度量启发式移除 | M181 `84634f18`（`00d56a7f`）、M189 `ff6ff9ea`（`55f8eec7`） | `__airMathLengths` 隐藏通道替换为 typed `mathLengthDecomps` side channel（resolver/rust-layout/runtime）；删除 canvas 字体度量启发式（0.5em/1.2em 等）。 |
+| arena 四槽补齐 / JS arena 退役 | M180 `57983682`（`6082970d`）、M190 `cb151e79`（`a2913c90`）、M191 `fc2664a6`（`b1089347`）、M193 `aad4aedc`（`14c8925d`） | M180 font-shaper `Engine.input` → `audit-arena` Font 槽（Font/Style/Layout/Render 四槽齐全、64 MiB cap、高水位容量契约）；M190 退役 JS `CoreArenaLayout` 分配器（改 Rust arena 参考模型）；M191 删 test-only transition 旧计算模块；M193 删死 `SharedArena` JS 分配器模块。 |
+| 样式 rev1/UST1 发射 | M182 `beceb501`（`0539a151`+`b813edb4`）、M200 `606f9889`（`088f3efa`） | style kernel `air_style_side_bytes_*` 改发非规范 UST1 v1 payload（12 表 + 单池，JS bridge magic 分发，旧 SST1 v2 dump 迁移期仍可解）；M200 增加伪元素规则匹配与 AST1 伪节点；style kernel 仍 opt-in（`src/air-kernel-bridge/style-kernel-bridge.mjs` 无生产 importer）。 |
+| 统一核心默认与宿主对齐 | M183 `df09b109`（`711475a3`）、M186 `9389ff76`（`4d0d07c2`+`e2c6d30c`）、M196 `25701e82`（`f52580a1`）、M197 `ef89f1f6`（`c8f223b8`）、M198 `2cd3ca3b`（`b7459bf5`） | M183 Web boot/assembly 默认走 `audit_core.wasm(.br)`；M186 wx 打包/加载切单统一 core（`.br`；r1 让显式 legacy 二 wasm 路径仍可用且 legacy+engine-bundle 冲突 fail-closed）；M196 wx-package-gate 接受单 core `audit_core.wasm(.br)` 放置并保留显式 legacy 模式；M197 browser-adapter 静态宿主默认统一 core；M198 sample-runner/demo 对齐统一 core 默认。 |
+| 核心重编 / 字体权威 / 形状统一 / hit-test 统一 / BoxExtras | M195 `888e0562`（`1c885042`）、M192 `744c7cec`（`2c91d62f`）、M184 `db71d944`（`2ad34549`）、M187 `623eb4db`（`caa0ec1c`）、M194 `547f4546`（`29f59a1f`） | M195 以 M180+M182 内核重编 v1 core（1,585,210 B + `.br` 433,649 B）；M192 布局字链 `air_layout_register_font_asset` text-run authority；M184 BoxExtras Wave B（优先 v2 `images`/`textExtras` 行）；M187 统一 glyph page 分配/上传/UV/dirty 到单一 canonical；M194 JS hit-test 统一到 canonical `air-input` 路径。 |
+| 样式/渲染 ABI v2 扩面 | M205 `d68be093`（`a2ba82a1`）、M206 `2a47d2bf`（`a017062e`）、M210 `f17e16d9`（`6e88a972`+`59165282`） | M205 layout abi-v2 文本选项/glyph 行/`text_out`/FCH1（导出 34→40）；M206 render abi-v2 UST1 side tables + clip table + draw map（导出 43→50）；M210 render abi-v2 shadows 与 backgroundLayers 展开（r1 层渐变 stop 语义，dist 124,754 B）；均在 `abi-v2` profile/独立 crate 形态，v1 渲染默认未切。 |
+| 新 kernel crate | M201 `cb793bc0`（`6825110d`）、M202 `fd24d616`（`5c438472`+`059fac93`+`941588eb`）、M203 `f458cc85`（`ebd882a2`+`7f114dff`） | 新增 `crates/audit-hit-kernel`（`air_hit_*` 11 / HIT1 parity）、`crates/audit-svg-kernel`（`air_svg_*` 9 / SVG1 + `serializeSvgNode` 字节 parity）、`crates/audit-anim-kernel`（`air_anim_*` 12 / UST1+KEY1 采样 parity），均 0 imports、同提交提交 `dist/*.wasm`。 |
+| UST1 扩展 / wx 旧回退删除 | M207 `ef21f336`（`95ad93d5`）、M208 `efa32497`（`0e7d4f65`） | M207 UST1 `gridTracks` 扩展字段（autoColumns/autoRows）与 emitter 字段；M208 删除 wx 侧 legacy ttf 字体度量路径与 CSS 文本编译 `allowCssTextCompile` 回退（wx-entry/boot fail-closed，改要求烘焙 `rules.apr1`/`font.faf1`；Web `air-web-boot` 的 `allowCssTextCompile` 显式 dev 回退保留）。 |
+| ABI v2 链接与双 profile | M204 `fd22d219`（`99287854`）、M211 `77dc932f`（`fcf1ee18`） | M204 双 profile ABI v1/v2 工具链、loader 与契约测试；M211 以 `abi-v2` feature 链接 layout/render abi-v2 导出与 hit/svg/anim 命名空间，产出 `dist-v2/audit_core.wasm(.br)`（157 exports / ABI 2 / 0xffe），v1 默认产物不变。 |
+| 布局零拷贝（随后合入） | M209 `35af7875`（`debb4f16`） | layout kernel abi-v2 零拷贝 arena 借用输入（`arena_input_zero_copy` 测试；`v2_abi.rs`/`v2_session.rs`/`v2_tree.rs`），dist 898,501 B / 37 exports；`docs/14` 阶段 4b 的 layout 侧首步。 |
+| pr-gate crate 映射 | M217 `e6e223f7`（`e00c5cb8`） | 显式 crate → directed-test 映射与 cargo 命令、未知 crate fail-closed（`tools/pr-gate/directed-tests.mjs` + `test/pr-gate`，3 文件 +367/−48）。 |
+| 文档同步 | M185 `e8ca6c0f`（`f15a7164`）、M216（本任务） | M185 记录 ADR-032 与 `820de50b` 快照（§0.1g–§0.1i 等）；M216 本节与跨文档 as-of `e6e223f7` 同步。 |
+
+- **在途 / 未合入 `e6e223f7`（tower 台账在 M216 同步时查询；除另注外分支尖仍为 `77dc932f` 无新提交，不预写结果）**：**M212** style-kernel 零拷贝输入、**M213** font-kernel 零拷贝输入、**M214** svg kernel 生产适配、**M215** tools 单 core 旧加载器退役、**M223** wx 单 core legacy 二 wasm 退役、**M224** UST1 gridTracks 消费方与 ASV2 parity、**M225** anim kernel 生产适配、**M226** hit kernel 生产适配、**M227** core 重编（M209/M210 内核）、**M228** Web 预烘焙默认 fail-closed、**M229** layout UST1 side tables consumer；**M220** BoxExtras Wave C survey（completed 未合入）。已合入/结案：**M217** pr-gate crate 映射已合入 `e6e223f7`（`e00c5cb8`）；survey **M218** CoreArena 阶段 5 交接、**M219** hit kernel 接线计划、**M221** Web 预烘焙默认计划、**M222** render-plan JS→Rust 迁移计划 台账已 merged（本地 base 无代码提交，零 diff 以台账/报告为准）。M216（本任务）以 docs-only 方式交付本节。
+- **模型策略与 ADR-032 波次政策（记录，不改变既有决定）**：模型策略（`docs/12` §10.4 / ADR-032 第 7 条）为默认 worker 模型 **UnseeFast DeepSeek V4.1 Flash 1214**（本波任务台账记作 `deepseek-v4.1-flash-1214`）、视觉/像素类任务 **Unsee K3.2 Flash**（台账记作 `kimi-k3.2-flash`）；波次政策为架构优先、迁移期允许回归并登记 backlog、逐任务定向测试与全量 `npm test` 延后到稳定化阶段、wall-clock/性能/计时阈值类测试不修不重跑不阻塞、评审只阻塞架构偏离/数据完整性/内存安全/ABI 契约四类、每波最多 32 并行、每波收尾 Tower/Chief 统一 commit+push、硬门数值（`00` §3/§4）与诚实红线不放宽。
+
+**终态路线图状态（as-of `e6e223f7`；承接 §0.1h 的 W 编号，§0.1h 为 `820de50b` 时点快照保留）**：
+
+| 项 | 已合入（证据） | 本波在途 | 剩余动作 |
+|---|---|---|---|
+| W0.1–W0.3 门禁/文档/`.br` 孪生 | M150/M173/M179/M185；`.br` 孪生同步 v1（M195）与 v2 `dist-v2/`（M211） | M216；M217 pr-gate 映射已合入 `e6e223f7` | 稳定化阶段重跑门与文档全量复核 |
+| W1.3 `__airMathLengths` 隐藏通道 | ✅ M181 `84634f18`（typed `mathLengthDecomps`） | — | 稳定化回归 calc/min/max parity |
+| W1.4/W1.5 `fs_*` 适配统一 / boot shaper 门 | ✅ M171 / M154（既有） | — | 删旧适配别名/测试专属面（若有） |
+| W2.1 UST1 单流 | 🟡 部分：M134/M135/M168 codec+parity；**M182 style kernel 发非规范 UST1 v1 payload 已合入**（`beceb501`）；M207 gridTracks 扩展字段 emit；M195 core 重编带入 | M224（UST1 gridTracks 消费方 + ASV2 parity）、M212（style 零拷贝）、M229（layout UST1 side tables consumer） | 布局内核 UST1 双读→单读并退 AIRS（当前仍只读 AIRS）；随后删 SST1 dump/ASV2 codec/translator（`docs/14` 阶段 5–6） |
+| W2.2 FAF1 v2 / 字体权威端态 | 🟡 部分：FAF1 v2 全链（既有 M139/M140/M158/M159/M160/M166/M171）；M189 删 canvas 度量启发式；**M192 布局字链 `air_layout_register_font_asset` text-run authority 已合入** | M213（font 零拷贝） | 单一权威缓存/键收敛、ellipsis advance 权威出口（D-5）、Rust 默认编码 v2 与 v1 解码退役（D-3）、删多余 JS 度量源 |
+| W2.3 StyleRecord rev1 | ✅ rev1 全链（既有）+ M182 UST1 payload + M200 伪元素 | M212 | 删 rev0 路径；删 `STYLE_STRIDE_U32=80`/BoxExtras/side getter（随 W3.4） |
+| W2.4 CoreArena + 阶段 4b/5 | 🟡 M170 单例 + M169 去裸 arena + M175/M176/M177 三槽（既有）+ **M180 Font 槽 → 四槽齐全**；M190 退役 JS `CoreArenaLayout`；M193 删 `SharedArena` JS 模块；**M209 layout 零拷贝 arena 借用输入已合入（`35af7875`，898,501 B）** | M212 style 零拷贝、M213 font 零拷贝、M227 core 重编（M209/M210 内核）；M218 survey 已 merged | 阶段 4b：样式/字体 session setter 停拷贝、唯一写入点视图重建；阶段 5：跨命名空间核心内直读 handoff；随后删 JS arena 协议测试件 |
+| W3.1 统一核心默认（Web/wx/工具） | ✅ M183 Web boot/assembly 默认统一 core；M186 wx 单 core 打包/加载；M196 wx-package-gate 单 core 放置；M197 browser-adapter 默认；M198 sample-runner/demo 默认 | M215 tools 单 core 旧加载器退役、M223 wx legacy 二 wasm 退役、M227 core 重编 | 删剩余 legacy 双 wasm 加载器/显式 legacy 兼容路径；ABI v2 切默认（M204 双 profile 工具/契约 + M211 `dist-v2` 已合入，`abi-v2` 默认仍 off） |
+| W3.2 预烘焙默认收尾 | 🟡 wx：**M208 删 legacy ttf 与 CSS 文本编译回退（`efa32497`，`allowCssTextCompile`/旧 ttf 选项 fail-closed）**；Web boot 提供 `prebake` 契约（opt-in，`src/air-web-boot/boot.mjs`） | M228 Web 预烘焙默认 fail-closed 在途（M221 survey 已 merged） | Web 预烘焙默认 R-5（无 `prebake` 选项时仍走 `compileCssTextToRules` 旧路径）+ T-1 模板去 `<style>` + T-2 模板 AIR1 直载；Web `allowCssTextCompile` dev 回退保留 |
+| W3.3 字体度量权威端态 | 🟡 FAF1 v2 默认链 + M192 布局 text-run authority + M189 去启发式 | M213 | Rust FontRun 断行默认切换；删 `measureTextRun` hook/0.5em/1.2em 启发式残余与多余 JS 度量源；D-5 ellipsis advance |
+| W3.4 样式核心默认 | ⬜ 未切默认（`style-kernel-bridge.mjs` 仍无生产 importer）；能力储备：M182 UST1 payload + M200 伪元素 | M212 | 切 resolver 到 style kernel（APR1 rules + AST1 parity + UST1）→ 删 v1 发射器/旧槽/side getter |
+| W3.5 渲染核心默认 | ⬜ 未切默认（`air-runtime` 默认 JS render-plan，`renderPlanKernel` 仅注入）；能力储备：M206 render abi-v2 UST1 side tables/clip table/draw map + M210 shadows/backgroundLayers 已合入 | M222 survey 已 merged（零 diff，方案以报告为准） | 扩面 Rust render-plan 切片 → 切默认 → 删 JS 主体 |
+| W3.6 文本 shaping/断行迁移 | ⬜ 未做（`src/air-font/text-layout.mjs` 仍在） | — | 依赖 W3.3；保留 canvas 光栅宿主 |
+| W4 退役独立产物/旧工具 | ⬜ 未做（11 crate 独立 dist 仍可构建） | M215、M223 | 统一核心默认稳定后逐项零引用 grep 退役独立 dist/旧 bridge/adapter/harness |
+| BoxExtras Wave B/C | ✅ **Wave B 已合入（M184 `db71d944`）**；Wave A 既有（M172） | M220 Wave C 矩阵 survey | Wave C 6 个无 v2 槽残差字段（textGradient/textDecoration/selectionStyle/mixBlendMode/isolation/backgroundClip）定案；全消费者迁移后删 `getBoxExtras` 帧设与 BoxExtras 字段 |
+| hit / svg / anim kernel 接线 | ✅ crate 已合入（M201/M202/M203）+ v2 core 链接（M211）；JS hit-test 统一 canonical `air-input`（M194） | M214 svg 生产适配、M225 anim 生产适配、M226 hit 生产适配；M219 survey 已 merged | hit/svg/anim 生产运行链接线或明确退役期；保持 v1/v2 契约一致 |
+
+- **诚实边界（不变）**：M1 正式 `windowValid=true` 硬门、M2 十五门、M3、L3 模拟器/L4 真机均仍未通过/未验；统一核心 v1/v2 与独立产物体积/sha 仅 provenance，不换算时延；「已合入」为 `git log`/祖先关系事实，不冒称运行时全绿或测试全绿；本任务按 ADR-032 未重跑 cargo/全量 `node --test`/浏览器，只跑 `node --test test/smoke.test.mjs` 与 `git diff --check`。
+
 ### 0.1h 剩余过渡形态路线图（按 M149/M164/M165，状态 as-of `820de50b`）
+
+> 后续状态（as-of `e6e223f7`）见 §0.1j 的终态路线图表；本节为 `820de50b` 时点快照保留。
 
 > 逐项把三份 survey 的过渡形态清单映射到当前合入状态：✅ 已落地 / 🟡 部分或附加在途 / ⬜ 未做。每项在稳定化阶段前须以 build+ABI/内存安全/契约正确为底线，删除前做零引用 grep 与对应删断言转红验证。
 
@@ -116,6 +188,7 @@
 | BoxExtras Wave B（M184 在途）+ Wave C | layout-options/render-plan 读 v2 images/textExtras 行；Wave C 6 个无 v2 槽残差字段 | 合入时登记 snapshot 差异 | 全消费者迁移后删 `getBoxExtras` 帧设与 BoxExtras 字段 |
 | 未更新文档/注释（scope 外） | docs/01–08 中可能的旧口径、代码内陈旧注释（layout-options/text-layout 等） | 本任务不越界改 docs/01–08，发现时走 `tower.finding` | 对应 owner 清理 |
 | 全量/定向测试未在迁移期执行 | 迁移期各任务按 ADR-032 未跑全量 `node --test` 与 `cargo test`；本任务仅跑 `node --test test/smoke.test.mjs` 6/6 + `git diff --check` | 已知未测，不冒称绿 | 稳定化阶段统一全量运行并清零 |
+| 本轮 M180–M211 合入 + M209/M210/M217（as-of `e6e223f7`，M216 登记） | 默认切换/删旧类改动（M181 隐藏通道替换、M182 UST1 payload、M183 Web boot 默认统一核心、M184 BoxExtras Wave B、M186 wx 单 core、M189 删度量启发式、M190/M191/M193 删 JS arena/过渡件、M200 伪元素、M201–M203 新 crate、M206/M207/M210/M211 ABI v2 与 `dist-v2`、M208 删 wx legacy ttf/CSS 文本回退）的受影响测试与删除测试按各任务交付报告登记；本汇总任务未重跑全量（只跑 smoke + `git diff --check`），不另造红测数字 | 迁移期允许；不冒称绿 | 稳定化阶段全量 `node --test` + cargo 重跑，逐项清零 |
 
 ### 0.2 仓库与协作拓扑（已落地，【代码实证】）
 

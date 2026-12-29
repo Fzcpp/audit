@@ -4,8 +4,10 @@
 
 > 下方早期条目中含 `tower-base-20261224`、`audit/...` 外层前缀、`audit-inner` 内嵌 `.git`、Chief 子树导出镜像脚本等字样均属**历史时点记录**。现行规则以本节、`AGENTS.md` 与 ADR-027 为准。所有下列参数名均已实读源码核对。
 
-### 0.0 激进终态策略与 2026-12-30 当前坐标（ADR-032，as-of `820de50b17d736df2b19cac7190bea61f356b865`）
+### 0.0 激进终态策略与 2026-12-30 当前坐标（ADR-032，as-of `e6e223f7046bbb7ac16d58c109e559e8bb75ff78`，M216 同步）
 
+> **最新坐标（`e6e223f7` 树实测）**：`src/` **25 目录 / 175 个 `.mjs`**、`tools/` **34 目录 / 232 文件**、`test/` **69 个测试子目录 + `smoke.test.mjs`**（1,256 个 `.test.mjs` / 1,299 个 `.mjs`）、`crates/` **11 个 crate**（既有 8：`audit-core`、`audit-layout-kernel`、`audit-style-kernel`、`audit-render-plan-kernel`、`audit-font-shaper`、`audit-font-metrics`、`audit-ust1`、`audit-arena`；新增 3：`audit-hit-kernel`、`audit-svg-kernel`、`audit-anim-kernel`）、`reports/` **23 目录**、`prototypes/` 4 目录。统一核心 v1 `crates/audit-core/dist/audit_core.wasm` **1,585,210 B / 112 exports / 0 imports / ABI 1 / caps `0x7e`**（sha256 `4a937cbc…c7a7`）+ `.br` **433,649 B**（`5cc15a7c…8fe4`）；ABI v2 `crates/audit-core/dist-v2/audit_core.wasm` **2,147,427 B / 157 exports / 0 imports / ABI 2 / caps `0xffe`**（`6d25d078…53fc`）+ `.br` **544,724 B**（`499e16ab…031b`），`abi-v2` feature 默认 off、v1 不变。`820de50b..e6e223f7` 合入 31 merge（M180–M211 + M209/M210 + M217）；在途 M212–M215、M220、M223–M229；详见 `docs/09` §0.1j。下方两条为上一轮 `820de50b` 快照保留。
+>
 > 政策单一事实源为 [`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md) §10 与 `DECISIONS.md` ADR-032；本节只做工程操作层面的落地口径同步。
 
 - **政策（2026-12-30 用户指令）**：架构优先；终态迁移期**允许回归**；逐任务定向测试与全量 `npm test` **延后到稳定化阶段**；**wall-clock/性能/计时阈值类测试失败（timer ceilings、microbenchmark 等）不修、不重跑、不阻塞**，性能优化与计时门禁整体延后；评审只阻塞**架构偏离 / 数据完整性 / 内存安全 / ABI 契约**四类；波次制每波最多 **32 个并行 worker**、每波收尾由 Tower/Chief 统一 **commit+push**；默认 worker 模型 **UnseeFast DeepSeek V4.1 Flash 1214**、视觉任务 **Unsee K3.2 Flash**。硬门数值与诚实口径红线不放宽，稳定化阶段恢复全部质量门。
