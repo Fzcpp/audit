@@ -1136,6 +1136,10 @@ export function shouldAllocateGroupLayer(groupOptions) {
 }
 
 const FILTER_UNIFORM_MAX_STEPS = 8;
+// M87 r3: shared read-only zero uniforms for the no-filter upload path
+// (WebGL uploads never mutate the source; the mock records a copy).
+const EMPTY_FILTER_MATRICES = new Float32Array(FILTER_UNIFORM_MAX_STEPS * 9);
+const EMPTY_FILTER_OFFSETS = new Float32Array(FILTER_UNIFORM_MAX_STEPS * 3);
 
 /**
  * M872: normalize a group `filter` option into the stepwise descriptor the
@@ -1301,11 +1305,11 @@ function uploadGroupFilterUniforms(gl, getLocation, filter, contentOffsetPx, qua
   }
   const matrixLoc = getLocation('u_filterMatrixData');
   if (matrixLoc !== null && matrixLoc !== undefined && typeof gl.uniform1fv === 'function') {
-    gl.uniform1fv(matrixLoc, filter ? filter.matrices : new Float32Array(FILTER_UNIFORM_MAX_STEPS * 9));
+    gl.uniform1fv(matrixLoc, filter ? filter.matrices : EMPTY_FILTER_MATRICES);
   }
   const offsetLoc = getLocation('u_filterOffsetData');
   if (offsetLoc !== null && offsetLoc !== undefined && typeof gl.uniform1fv === 'function') {
-    gl.uniform1fv(offsetLoc, filter ? filter.offsets : new Float32Array(FILTER_UNIFORM_MAX_STEPS * 3));
+    gl.uniform1fv(offsetLoc, filter ? filter.offsets : EMPTY_FILTER_OFFSETS);
   }
   const contentLoc = getLocation('u_contentOffsetPx');
   if (contentLoc !== null && contentLoc !== undefined && typeof gl.uniform2f === 'function') {
