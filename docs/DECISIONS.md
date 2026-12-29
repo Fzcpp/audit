@@ -873,3 +873,22 @@
   - 同时取消 30 MiB 总包上限：30 MiB 是官方硬限（平台拒绝线），保留。
 - **可推翻条件**：仅当微信官方规则变更（如总量上限变化）或用户明确要求恢复自设单包预算时修订；官方硬限不得放宽。
 - **关联**：ADR-025（微信最终目标与 L4 验收）、docs/07 §2.1/§2.2、`tools/wx-package-gate/package-gate.mjs`、`test/wx-package-gate/`、`test/platform-wx/wx-engine-bundle.test.mjs`、PR #291（移除 3.85 MiB 目标）、PR #293（本 ADR 实现）。
+
+
+---
+
+## ADR-030：终态架构愿景——重 Rust 轻 JS（Rust 计算内核 + 极薄 JS 宿主壳）（2026-12-29 用户决策）
+
+- **状态**：已批准（用户 2026-12-29 明确要求：「写进咱们文档的愿景，最终要重 Rust 轻 JS」）。
+- **背景与实证**【代码实证】：当前引擎 bundle 4,017,320 B / 93 modules（minified；gzip 910,568 B / Brotli 681,443 B），计算密集模块如 `render-plan.mjs` 529KB、`air-style/resolver+values+v2-emit` ~658KB、`batch.mjs` 293KB、`runtime.mjs` 233KB（源字节口径）；已有 Rust 布局 wasm 790,805 B（Brotli 231,843 B / 37 exports）与 FontShaper wasm 176,642 B（Brotli 62,587 B / 18 exports）接管布局/字形。`WXWebAssembly` 支持 `.wasm.br` 原生解压（基础库 ≥2.14.0）；JSVM 禁 `eval`/`new Function`，JS 代码不可运行时自解压执行。
+- **决策（终态愿景，非一次性重写）**：
+  1. 引擎终态采用**重 Rust 轻 JS**：计算与状态内核（CSS/样式解析与级联、选择器匹配、StyleRecord v2 发射、布局、字形 shaping/度量、render-plan/打包/diff、几何/裁剪/SVG 序列化、实例批数据准备、图集/资源规划等）归入 Rust→WebAssembly，向「持久 Rust 核心（vnode/style/layout/render-plan 常驻 wasm 线性内存）+ 零拷贝 typed-array ABI」收敛。
+  2. JS 仅保留不可回避的宿主薄壳：WebGL2 调用与 GLSL 编译、canvas 文字栅格化、`wx.*`/DOM/事件/网络/FS 桥与游戏可见的最小 VirtualDocument 对象层；**新增计算逻辑不得在 JS 层重复实现**，新模块默认 Rust crate + wasm。
+  3. 推进方式按测量驱动分阶段：先做现有双 wasm `.wasm.br` 化与真实 Chrome 分段 CPU profiling，再按热点逐个 PoC 迁移（优先 style/cascade、render-plan/实例准备等）；每步保持 parity/像素/性能门与冷启动/内存实测，不做一次性全量重写。
+  4. 诚实体量口径：Rust→wasm 不保证比 minified JS 更小（std/泛型/字符串/压缩比差异、JS 胶水叠加），每模块须以 `wasm.br + JS 胶水` vs `minified JS + br` 及冷启动/运行实测对比决定；官方包体硬限口径沿用 ADR-029。
+- **被否替代方案**：
+  - 继续保持 JS 为主计算层、只做 JS 微优化：与「双端同核心、无妥协终态」和性能可预测性目标相悖，否决为终态方向。
+  - 把所有 JS 盲目塞进 wasm 或一次性全量重写：GL/宿主桥不可进 wasm，且泛型/字符串逻辑可能更大，风险不可控；否决。
+  - 运行时 JS 自解压执行（eval/new Function）：微信 JSVM 禁止，否决。
+- **可推翻条件**：仅用户本人可改终态架构方向；官方硬门与数值不放宽。
+- **关联**：ADR-021（Rust 自有化）、ADR-025/028（微信终局与双端同核心）、ADR-029（包体硬限）、`docs/00` §1.0、`docs/ARCHITECTURE-NO-COMPROMISE.md`、`docs/09` §0.6、`AGENTS.md` 硬约束。

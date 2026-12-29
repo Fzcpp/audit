@@ -2,6 +2,8 @@
 
 ## 0. 最新证据坐标与未达标总表（2026-12-29，`Fzcpp/audit` `main`）
 
+> **终态架构愿景（2026-12-29，ADR-030，用户决策）**：重 Rust 轻 JS——计算与状态内核收敛 Rust→wasm 持久核心、JS 仅宿主薄壳。支持性实测【代码实证】：引擎 JS minified 4,017,320 B（gzip 910,568 B / Brotli 681,443 B）；layout wasm 790,805 B（Brotli 231,843 B）、font shaper wasm 176,642 B（Brotli 62,587 B），故近端可先做 `.wasm.br` + 真实 Chrome profiling 再逐热点 PoC 迁移（详见 ADR-030 / docs/09 §0.6）。
+
 > **体积门禁口径更新（2026-12-29，PR #291 + PR #293/ADR-029）**：自设 3.85 MiB 引擎 bundle 舒适目标（PR #291）与普通分包 4 MiB 工程预算（PR #293/ADR-029）均已移除；仅保留官方硬限（主包 4 MiB、总包 30 MiB、独立分包 4 MiB）与 3.8 MiB 主包余量 warning；普通分包无单包上限。下文历史行（§0.1c 及更早 §1～§14）中出现的 3.85 MiB 目标/4,037,017 B/普通分包 4 MiB 预算均为当时口径快照，不再作为当前门禁。
 
 > 下方 §1～§14 为从立项、MS1 到 2026-12-26/27 各批次的历史证据留档（其中 `mountIR`/`LK2` 原型指标与 typora `M0b` 基线指标均非当前 AIR1 直驱运行链成绩）。**现行结论以本节与 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 顶部状态栏为准。** 所有数字均按三类证据标签标注。

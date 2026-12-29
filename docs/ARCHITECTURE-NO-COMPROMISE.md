@@ -29,6 +29,8 @@
 > **Phase F 预烘焙默认化（wx 侧已落地）**：#282 `build-wx` 自动烘焙 `rules.apr1` + `keyframes.json`（`@keyframes` 旁路 sidecar，APR1 v1 格式未变；`--site`/`siteDir` 优先，inline/synthetic 烘焙 inline `<style>`、外链 `<link>` 硬失败；manifest 记 sha256/bytes/ruleCount/diagnostics/sourceCssSha256 与 keyframes；`wx-entry.bootGame` 默认 fail-closed 读 rules/keyframes，仅显式 `allowCssTextCompile:true` 走旧文本；`wx-air-boot` 转发并跳过 collectStyleTexts；主包 `.apr1` 判负 `PRECOMPILED_RULES_IN_MAIN_PACKAGE`）；#288 `build-wx` 在 host TTF + site 时自动烘焙 `font.faf1`（`kernScope:'ascii+common'`、`kernTopN:512`，漏字抛 `WX_BUILD_FONT_ASSET_MISSING_GLYPHS`），`wx-entry.bootGame` 默认注入 `fontAsset`/`fontAssetFamily`/`strictFontAsset` 并与 legacy ttf 互斥、损坏 fail-closed。当前 bundle 实测 **4,017,320 B / 93 modules**（3.85 MiB 目标 4,037,017 B 余 **19,697 B**；4 MiB 硬限余约 177 KB；L1 静态口径）【代码实证】。Chrome 复测（#273 生效）：fruit-ninja 主菜单双视口 tol24 像素差 **3.52%/3.24%**（新采原版）或 **3.73%/3.70%**（Phase 0 黄金），低于 Phase 0 基线 3.87%/5.83%，塌陷消失、零 console/page error【报告实测，SwiftShader 参考窗 `windowValid=false/perfClaim=false`，产物在仓外 `verify-output/audit-migration-work/verify-273-fruit-ninja/` 不入库】。全量基线：`node --test` **13,791 tests / 13,776 pass / 15 skipped / 0 fail / exit 0**（124.9s，bundle/minify 门全过）【报告实测】。未决：L3/L4 未验（wx 全链仅 L1）、Rsk-4 字形栅格化仍走平台 canvas 族、预烘焙运行时耗时收益【未证实待验】、F-2/R-5/R-6/T-1/T-2 未做（见 §7.7 wave3 注记与 §6.6 回填）。
 > - **M1496** 18 格对局 AIR vs 原版黄金图 Chrome 对拍：因采集墙钟过慢与超时已于 2026-12-29 由 Chief 标记 `paused`（worker `timed_out`），**18 格完整对拍未产出**。
 
+> **【ADR-030 终态愿景：重 Rust 轻 JS（2026-12-29 用户决策）】** 引擎终态的计算与状态内核（样式解析/级联、选择器匹配、`StyleRecord v2` 发射、布局、字形 shaping/度量、render-plan/打包/diff、几何/裁剪/SVG 序列化、实例批数据准备、图集/资源规划等）归入 Rust→WebAssembly，向「持久 Rust 核心（vnode/style/layout/render-plan 常驻 wasm 线性内存）+ 零拷贝 typed-array ABI」收敛；JS 只保留不可回避的宿主薄壳（WebGL2 `gl.*` 与 GLSL 编译、canvas 文字栅格、`wx.*`/DOM/事件/网络/FS 桥、游戏可见的最小 `VirtualDocument` 对象层）。新增计算逻辑默认 Rust crate + wasm，不在 JS 层重复实现；按真实 Chrome profiling 驱动分阶段迁移（先 `.wasm.br` + profiling 再逐热点 PoC），不承诺 wasm 一定更小、不做一次性全量重写。详见 ADR-030。
+
 ## 目录
 
 1. 背景与铁律
@@ -422,6 +424,8 @@
 | 资源/字体 | 单一 texture manager + gpu-uploader + 单 shaper 封装 + FontAsset（§3.3.3/3.5） | 五上传实现、第二 shaper 封装、0.5em 回退 |
 
 预烘焙（§3.4）横贯列 1–3 的构建期：规则表、模板 IR、FontAsset 在构建期以与运行期**同一 schema** 产出，运行期加载而非重解析。
+
+计算/状态内核归属（ADR-030 终态愿景）：五源中的计算与状态逐步全部收敛到 Rust/wasm 持久核心（样式/级联、布局、shaping、render-plan、几何/裁剪、批数据准备等），JS 仅保留宿主薄壳与最小 VirtualDocument 对象层；详见 ADR-030 与 `docs/00` §1.0。
 
 ---
 
