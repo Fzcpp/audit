@@ -28,16 +28,20 @@
  *   side_bytes_len / side_row_count.
  *
  * Inputs: APR1 v1 precompiled rules bytes (native decode) + AST1 tree snapshot
- * bytes (encoded here by `encodeTree`, byte-identical to the M15 test harness).
+ * bytes (encoded here by `encodeTree`, byte-identical to the M15 test harness;
+ * optional `safeAreaInsets` sets `TREE_FLAG_SAFE_AREA_INSETS` and appends the
+ * four f64 insets top/right/bottom/left after the header flags, M236).
  * Outputs: one 128-word StyleRecord v2 row per AST1 node (copied out as
  * `Uint32Array`s), per-row typed error codes, the non-canonical UST1 v1
- * side-table stream decoded into the raw JS emitter row shapes plus the four
- * string intern pools (`resources`, `fontFamilies`, `keyframes`,
- * `properties`), and `sideRowCounts` cross-checked against the decoded
- * tables. `decodeSideTables` magic-dispatches: `UST1` streams use
+ * side-table stream decoded into the raw JS emitter row shapes (including the
+ * M236 gridTracks rows) plus the string intern pools (`resources`,
+ * `fontFamilies`, `keyframes`, `properties`, and the optional `gridLineNames`
+ * pool when named grid lines exist), and `sideRowCounts` cross-checked against
+ * the decoded tables. `decodeSideTables` magic-dispatches: `UST1` streams use
  * `decodeUst1SideTables`; legacy `SST1` v2 dumps (committed `audit-core`
  * dist until its next rebuild, migration tests) stay decodable through the
- * legacy SST1 decoder.
+ * legacy SST1 decoder (accepting gridTracks rows and the optional fifth
+ * `gridLineNames` pool too).
  *
  * Fail-closed semantics: invalid wasm sources, missing exports, bad ABI
  * version, rejected APR1/AST1 inputs, ABI status errors and out-of-slice node
@@ -58,11 +62,14 @@ export const STYLE_KERNEL_SIDE_TABLE_COUNT = SIDE_TABLE_KIND.length;
 export const STYLE_KERNEL_SST1_VERSION = 2;
 export const STYLE_KERNEL_SST1_STRING_POOLS = Object.freeze(['resources', 'fontFamilies', 'keyframes', 'properties']);
 export const STYLE_KERNEL_SST1_STRING_POOL_COUNT = STYLE_KERNEL_SST1_STRING_POOLS.length;
+export const STYLE_KERNEL_SST1_GRID_LINE_NAMES_POOL = 'gridLineNames';
+export const STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES = STYLE_KERNEL_SST1_STRING_POOL_COUNT + 1;
 export const STYLE_KERNEL_UST1_MAGIC = 'UST1';
 export const STYLE_KERNEL_UST1_VERSION = 1;
 
 export const TREE_FLAG_UA_DEFAULTS = 1 << 0;
 export const TREE_FLAG_SCHEMA_REV1 = 1 << 1;
+export const TREE_FLAG_SAFE_AREA_INSETS = 1 << 2;
 
 export const STYLE_KERNEL_REQUIRED_EXPORTS = Object.freeze([
   'memory',
@@ -1095,9 +1102,12 @@ function pseudoBitsOf(node) {
  * test harness (`test/air-style-kernel/tree-encode.mjs`).
  *
  * @param {object} root
- * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1}} [options]
+ * @param {{viewport?:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean, schemaRev?:0|1, safeAreaInsets?:{top?:number,right?:number,bottom?:number,left?:number}|number[]}} [options]
  *   `schemaRev: 1` sets `TREE_FLAG_SCHEMA_REV1` so the style kernel emits
  *   StyleRecord v2 rev1 words 120-125; default (0 / omitted) keeps rev0.
+ *   `safeAreaInsets` (M236) sets `TREE_FLAG_SAFE_AREA_INSETS` and appends the
+ *   four f64 insets (top, right, bottom, left) right after the header flags;
+ *   omitted keeps the pre-M236 flag-clear byte layout (zero insets).
  * @returns {Uint8Array}
  */
 export function encodeTree(root, options = {}) {
@@ -1111,8 +1121,23 @@ export function encodeTree(root, options = {}) {
   if (schemaRev !== 0 && schemaRev !== 1) {
     throw treeEncodeError('schemaRev must be 0 or 1', { schemaRev: opts.schemaRev });
   }
+  let safeArea = null;
+  if (opts.safeAreaInsets !== undefined && opts.safeAreaInsets !== null) {
+    const raw = opts.safeAreaInsets;
+    const readInset = (key, index) => {
+      const value = Array.isArray(raw) ? raw[index] : raw[key];
+      if (value === undefined) return 0;
+      const numeric = Number(value);
+      if (!Number.isFinite(numeric)) {
+        throw treeEncodeError(`safeAreaInsets.${key} must be finite`, { key, value });
+      }
+      return numeric > 0 ? numeric : 0;
+    };
+    safeArea = [readInset('top', 0), readInset('right', 1), readInset('bottom', 2), readInset('left', 3)];
+  }
   const flags = (opts.uaDefaults === false ? 0 : TREE_FLAG_UA_DEFAULTS)
-    | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0);
+    | (schemaRev === 1 ? TREE_FLAG_SCHEMA_REV1 : 0)
+    | (safeArea !== null ? TREE_FLAG_SAFE_AREA_INSETS : 0);
   const entries = collectTreeEntries(root);
   const writer = new ByteWriter(64 + entries.length * 64);
   writer.ascii('AST1');
@@ -1122,6 +1147,9 @@ export function encodeTree(root, options = {}) {
   writer.f64(viewport.height || 0);
   writer.f64(defaultFontSize);
   writer.u32(flags);
+  if (safeArea !== null) {
+    for (const inset of safeArea) writer.f64(inset);
+  }
   for (const { node, parentIndex } of entries) {
     writer.i32(parentIndex);
     let kind = 0;
@@ -1319,12 +1347,13 @@ class SstReader {
 
 /**
  * Legacy SST1 v2 side-table decoder (migration path; `audit-core` dist and
- * historical dumps). Mirrors `crates/audit-style-kernel/src/side_tables.rs`.
+ * historical dumps). Mirrors `crates/audit-style-kernel/src/side_tables.rs`
+ * (M236 gridTracks rows + optional fifth `gridLineNames` pool).
  *
  * Fail-closed: bad magic, any version other than
  * `STYLE_KERNEL_SST1_VERSION` (including legacy v1 dumps), wrong table/pool
- * counts, non-zero gridTracks, invalid booleans, truncation and trailing
- * bytes throw `STYLE_KERNEL_SST1_INVALID`.
+ * counts, invalid booleans, truncation and trailing bytes throw
+ * `STYLE_KERNEL_SST1_INVALID`.
  */
 function decodeSst1SideTables(bytes) {
   const input = normalizeInputBytes(bytes, 'sideBytes');
@@ -1497,9 +1526,57 @@ function decodeSst1SideTables(bytes) {
     tables.backgroundLayers.push({ layers });
   }
 
-  const gridCountOffset = r.offset;
-  const gridCount = r.u32();
-  if (gridCount !== 0) throw sstError(`unexpected gridTracks rows ${gridCount}`, { offset: gridCountOffset });
+  const readTrackNode = (depth) => {
+    if (depth > 64) throw sstError('grid track nesting exceeds depth 64', { offset: r.offset, depth });
+    const kind = r.u32();
+    const unit = r.u32();
+    const value = r.f64();
+    const pxTerm = r.bool() ? r.f64() : 0;
+    const countKind = r.u32();
+    const count = r.u32();
+    const min = r.bool() ? readTrackNode(depth + 1) : null;
+    const max = r.bool() ? readTrackNode(depth + 1) : null;
+    const fitValue = r.bool() ? readTrackNode(depth + 1) : null;
+    const tracks = [];
+    for (let i = 0, n = r.count(10); i < n; i += 1) tracks.push(readTrackNode(depth + 1));
+    const nameIds = [];
+    for (let i = 0, n = r.count(4); i < n; i += 1) nameIds.push(r.u32());
+    return { kind, unit, value, pxTerm, countKind, count, min, max, fitValue, tracks, nameIds };
+  };
+  const readTrackList = () => {
+    const out = [];
+    for (let i = 0, n = r.count(12); i < n; i += 1) out.push(readTrackNode(0));
+    return out;
+  };
+  const readGridLine = () => ({ kind: r.u32(), value: r.u32(), name: r.u32() });
+  for (let i = 0, n = r.count(12); i < n; i += 1) {
+    const axis = r.u32();
+    const tracks = readTrackList();
+    const columnTracks = readTrackList();
+    const rowTracks = readTrackList();
+    const autoFlow = r.u32();
+    const columnStart = readGridLine();
+    const columnEnd = readGridLine();
+    const rowStart = readGridLine();
+    const rowEnd = readGridLine();
+    const flags = r.u32();
+    const autoColumns = readTrackList();
+    const autoRows = readTrackList();
+    tables.gridTracks.push({
+      axis,
+      tracks,
+      columnTracks,
+      rowTracks,
+      autoFlow,
+      columnStart,
+      columnEnd,
+      rowStart,
+      rowEnd,
+      flags,
+      autoColumns,
+      autoRows,
+    });
+  }
   for (let i = 0, n = r.count(4); i < n; i += 1) {
     const entries = [];
     for (let j = 0, en = r.count(4); j < en; j += 1) {
@@ -1578,16 +1655,27 @@ function decodeSst1SideTables(bytes) {
 
   const poolCountOffset = r.offset;
   const poolCount = r.u32();
-  if (poolCount !== STYLE_KERNEL_SST1_STRING_POOL_COUNT) {
+  if (poolCount !== STYLE_KERNEL_SST1_STRING_POOL_COUNT
+    && poolCount !== STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES) {
     throw sstError(
-      `unexpected string pool count ${poolCount} (expected ${STYLE_KERNEL_SST1_STRING_POOL_COUNT})`,
-      { offset: poolCountOffset, poolCount, expected: STYLE_KERNEL_SST1_STRING_POOL_COUNT },
+      `unexpected string pool count ${poolCount} (expected ${STYLE_KERNEL_SST1_STRING_POOL_COUNT} or ${STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES})`,
+      {
+        offset: poolCountOffset,
+        poolCount,
+        expected: STYLE_KERNEL_SST1_STRING_POOL_COUNT,
+        expectedWithGridLineNames: STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES,
+      },
     );
   }
   for (const poolName of STYLE_KERNEL_SST1_STRING_POOLS) {
     const pool = [];
     for (let i = 0, n = r.count(4); i < n; i += 1) pool.push(r.string());
     tables[poolName] = pool;
+  }
+  if (poolCount === STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES) {
+    const pool = [];
+    for (let i = 0, n = r.count(4); i < n; i += 1) pool.push(r.string());
+    tables[STYLE_KERNEL_SST1_GRID_LINE_NAMES_POOL] = pool;
   }
 
   if (r.offset !== input.length) {
@@ -1625,21 +1713,18 @@ function mapUst1SideTables(decoded) {
       flags: header.flags,
     });
   }
-  if (tables.gridTracks.length !== 0) {
-    throw ustError(`unexpected gridTracks rows ${tables.gridTracks.length}`, {
-      rows: tables.gridTracks.length,
-    });
-  }
   const categoryIds = {
     resources: new Set(),
     fontFamilies: new Set(),
     keyframes: new Set(),
     properties: new Set(),
+    gridLineNames: new Set(),
   };
   // The UST1 stream carries one deduplicated pool, so a StringId may be
   // referenced by several categories (e.g. a keyframe name that also names a
-  // transition property or a font family). Every StringId must still be
-  // claimed by at least one category.
+  // transition property or a font family, or a grid line name shared with a
+  // custom property). Every StringId must still be claimed by at least one
+  // category.
   const referenced = new Set();
   const claim = (category, id, context) => {
     if (id === 0) return;
@@ -1666,6 +1751,30 @@ function mapUst1SideTables(decoded) {
       claim('properties', entry.propertyId, 'animations.propertyId');
     }
   }
+  const claimTrackNames = (node, context) => {
+    for (const id of node.nameIds) claim('gridLineNames', id, `${context}.nameIds`);
+    for (const field of ['min', 'max', 'fitValue']) {
+      const child = node[field];
+      if (child !== null && child !== undefined) claimTrackNames(child, `${context}.${field}`);
+    }
+    for (const child of node.tracks) claimTrackNames(child, `${context}.tracks`);
+  };
+  for (const row of tables.gridTracks) {
+    for (const lineKey of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+      const line = row[lineKey];
+      if (line) claim('gridLineNames', line.name, `gridTracks.${lineKey}.name`);
+    }
+    for (const [listKey, list] of [
+      ['tracks', row.tracks],
+      ['columnTracks', row.columnTracks],
+      ['rowTracks', row.rowTracks],
+      ['autoColumns', row.autoColumns],
+      ['autoRows', row.autoRows],
+    ]) {
+      if (!Array.isArray(list)) continue;
+      for (const node of list) claimTrackNames(node, `gridTracks.${listKey}`);
+    }
+  }
   for (let id = 1; id <= strings.length; id += 1) {
     if (!referenced.has(id)) {
       throw ustError(`string id ${id} is not referenced by any string category`, {
@@ -1685,6 +1794,7 @@ function mapUst1SideTables(decoded) {
     fontFamilies: buildCategory('fontFamilies'),
     keyframes: buildCategory('keyframes'),
     properties: buildCategory('properties'),
+    gridLineNames: buildCategory('gridLineNames'),
   };
   const remap = (category, id, context) => {
     if (id === 0) return 0;
@@ -1790,7 +1900,42 @@ function mapUst1SideTables(decoded) {
       attachment: layer.attachment,
     })),
   }));
-  out.gridTracks = [];
+  const remapTrack = (node) => {
+    const mapped = { ...node };
+    mapped.min = node.min === null || node.min === undefined ? null : remapTrack(node.min);
+    mapped.max = node.max === null || node.max === undefined ? null : remapTrack(node.max);
+    mapped.fitValue = node.fitValue === null || node.fitValue === undefined ? null : remapTrack(node.fitValue);
+    mapped.tracks = node.tracks.map(remapTrack);
+    mapped.nameIds = node.nameIds.map((id) => remap('gridLineNames', id, 'gridTracks.track.nameIds'));
+    return mapped;
+  };
+  const remapLine = (line, context) => ({
+    ...line,
+    name: remap('gridLineNames', line.name, context),
+  });
+  out.gridTracks = tables.gridTracks.map((row) => {
+    const raw = {
+      axis: row.axis,
+      tracks: row.tracks.map(remapTrack),
+      columnTracks: (row.columnTracks === undefined ? [] : row.columnTracks).map(remapTrack),
+      rowTracks: (row.rowTracks === undefined ? [] : row.rowTracks).map(remapTrack),
+    };
+    if (row.autoFlow !== undefined && row.autoFlow !== 0) raw.autoFlow = row.autoFlow;
+    for (const lineKey of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+      const line = row[lineKey];
+      if (line && (line.kind !== 0 || line.value !== 0 || line.name !== 0)) {
+        raw[lineKey] = remapLine(line, `gridTracks.${lineKey}.name`);
+      }
+    }
+    if (row.flags !== undefined && row.flags !== 0) raw.flags = row.flags;
+    if (Array.isArray(row.autoColumns) && row.autoColumns.length !== 0) {
+      raw.autoColumns = row.autoColumns.map(remapTrack);
+    }
+    if (Array.isArray(row.autoRows) && row.autoRows.length !== 0) {
+      raw.autoRows = row.autoRows.map(remapTrack);
+    }
+    return raw;
+  });
   out.animations = tables.animations.map((row) => ({
     entries: row.entries.map((entry) => ({
       entryKind: entry.entryKind,
@@ -1870,23 +2015,28 @@ function mapUst1SideTables(decoded) {
   out.fontFamilies = pools.fontFamilies.pool;
   out.keyframes = pools.keyframes.pool;
   out.properties = pools.properties.pool;
+  // M236: grid line names are a fifth UST1 category. The key is only exposed
+  // when the pool is non-empty so streams without named grid lines keep the
+  // legacy four-pool decoded shape.
+  if (pools.gridLineNames.pool.length > 0) out.gridLineNames = pools.gridLineNames.pool;
   return out;
 }
 
 /**
  * Decode a non-canonical UST1 v1 side-table stream (the live
  * `air_style_side_bytes_ptr/len` payload) into the raw JS emitter row shapes
- * (`style-record-v2-emit.mjs` `context.tables`) plus the four string intern
- * pools (`resources`, `fontFamilies`, `keyframes`, `properties`) as ordered
- * arrays (1-based ids = index + 1).
+ * (`style-record-v2-emit.mjs` `context.tables`, including the M236 gridTracks
+ * rows with autoFlow / placement GridLines / flags / autoColumns / autoRows)
+ * plus the string intern pools (`resources`, `fontFamilies`, `keyframes`,
+ * `properties`, and the optional `gridLineNames` pool when named grid lines
+ * exist) as ordered arrays (1-based ids = index + 1).
  *
- * The UST1 stream carries one deduplicated string pool; the four category
- * pools are reconstructed fail-closed from the row references: a StringId may
- * be claimed by several categories (each category pool lists its claimed ids
- * in ascending StringId order mapped to local 1-based ids), while an
- * unreferenced StringId, an out-of-range reference, a canonical (sorted)
- * stream, a non-empty gridTracks table or any UST1 codec/validation error
- * throws `STYLE_KERNEL_UST1_INVALID`.
+ * The UST1 stream carries one deduplicated string pool; the category pools are
+ * reconstructed fail-closed from the row references: a StringId may be claimed
+ * by several categories (each category pool lists its claimed ids in ascending
+ * StringId order mapped to local 1-based ids), while an unreferenced StringId,
+ * an out-of-range reference, a canonical (sorted) stream or any UST1
+ * codec/validation error throws `STYLE_KERNEL_UST1_INVALID`.
  */
 export function decodeUst1SideTables(bytes) {
   const input = normalizeInputBytes(bytes, 'sideBytes');
@@ -1910,7 +2060,9 @@ export function decodeUst1SideTables(bytes) {
 
 /**
  * Decode a side-table payload (`air_style_side_bytes_ptr/len`) into the raw
- * JS emitter row shapes plus the four string intern pools. Magic-dispatches:
+ * JS emitter row shapes plus the string intern pools (`resources`,
+ * `fontFamilies`, `keyframes`, `properties`, and the optional `gridLineNames`
+ * pool when named grid lines exist). Magic-dispatches:
  * `UST1` streams go through `decodeUst1SideTables`; legacy `SST1` v2 dumps
  * stay decodable through the legacy SST1 decoder. Any other magic or a
  * malformed payload throws `STYLE_KERNEL_SST1_INVALID` /
