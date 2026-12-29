@@ -212,41 +212,26 @@ function throwDeclaredTrap(err, entryLabel, typeNoun) {
   throw new TypeError(`${entryLabel}: unreadable ${typeNoun} (${msg})`);
 }
 
-const snapshotKeySets = new WeakMap();
-
+// Base fail-closed semantics: every allowed key is probed through
+// `hasOwnProperty` (which routes through the `getOwnPropertyDescriptor` trap
+// on a Proxy) before reading it. Enumerating with `Reflect.ownKeys` instead
+// would skip that probe for proxies whose ownKeys listing is non-empty, so
+// descriptor/has traps must stay on the per-key probe path.
 function snapshotProps(source, keys, { throwOnTrap = false } = {}) {
   const out = Object.create(null);
   if (!source) return out;
-  let keySet = snapshotKeySets.get(keys);
-  if (!keySet) {
-    keySet = new Set(keys);
-    snapshotKeySets.set(keys, keySet);
-  }
-  let ownKeys;
-  try {
-    ownKeys = Reflect.ownKeys(source);
-  } catch (err) {
-    if (throwOnTrap) throw trapTaggedError('', err);
-    return out;
-  }
-  for (const key of ownKeys) {
-    if (typeof key !== 'string' || !keySet.has(key)) continue;
+  for (const key of keys) {
+    let has;
+    if (throwOnTrap) {
+      try { has = hasOwnInternal(source, key); } catch (err) { throw trapTaggedError(key, err); }
+    } else {
+      try { has = hasOwnInternal(source, key); } catch { has = false; }
+    }
+    if (!has) continue;
     if (throwOnTrap) {
       try { out[key] = source[key]; } catch (err) { throw trapTaggedError(key, err); }
     } else {
       try { out[key] = source[key]; } catch { out[key] = undefined; }
-    }
-  }
-  if (throwOnTrap && ownKeys.length === 0) {
-    // A proxy whose ownKeys trap reports no keys can still trap on
-    // hasOwnProperty (the legacy probe path threw there). Only an empty
-    // key listing can hide traps this way; non-empty listings already
-    // surfaced every own key above.
-    for (const key of keys) {
-      let has;
-      try { has = hasOwnInternal(source, key); } catch (err) { throw trapTaggedError(key, err); }
-      if (!has) continue;
-      try { out[key] = source[key]; } catch (err) { throw trapTaggedError(key, err); }
     }
   }
   return out;
@@ -482,15 +467,15 @@ function safeLowerString(raw) {
   return coerced === null ? '' : coerced.toLowerCase();
 }
 
+// True brand for genuine EnvState instances. Plain `__isEnvState`-shaped
+// objects and `Object.create(envState)` children are not registered, so they
+// keep the generic public-field resolver semantics (own-property probing,
+// coercion, defaults) instead of reading backing fields.
+const envStateInstances = new WeakSet();
+
 function readEnvFeature(env, feature) {
   const target = env && typeof env === 'object' ? env : {};
-  let isEnvState = false;
-  try {
-    isEnvState = target.__isEnvState === true
-      && typeof target._width === 'number'
-      && typeof target._height === 'number';
-  } catch { isEnvState = false; }
-  if (isEnvState) {
+  if (envStateInstances.has(target)) {
     switch (feature) {
       case 'width': return target._width;
       case 'height': return target._height;
@@ -708,8 +693,6 @@ class EnvState {
     setBacking('_listeners', new Set());
     setBacking('_notifying', false);
     setBacking('_snapshotCache', null);
-    setBacking('_snapshotVersion', 0);
-    setBacking('_snapshotCacheVersion', -1);
 
     const isEnvState = this;
     Object.defineProperties(this, {
@@ -828,6 +811,7 @@ class EnvState {
     });
 
     Object.defineProperty(this, '__isEnvState', { value: true, enumerable: false });
+    envStateInstances.add(this);
   }
 
   get aspectRatio() {
@@ -864,7 +848,6 @@ class EnvState {
 
   _invalidateSnapshot() {
     this._snapshotCache = null;
-    this._snapshotVersion = (this._snapshotVersion || 0) + 1;
   }
 
   _notify(mask) {
@@ -914,14 +897,14 @@ class EnvState {
       mask |= ENV_ROOT_PX;
     } else if (field === 'hover') {
       const next = normalizeHover(value);
-      if (next === this._hover && next === this.anyHover) return;
+      if (next === this._hover) return;
       const prevAny = this.anyHover;
       this._hover = next;
       mask |= ENV_HOVER;
       if (this.anyHover === prevAny) mask &= ~ENV_HOVER;
     } else if (field === 'pointer') {
       const next = normalizePointer(value, 'pointer');
-      if (next === this._pointer && next === this.anyPointer) return;
+      if (next === this._pointer) return;
       const prevAny = this.anyPointer;
       this._pointer = next;
       mask |= ENV_POINTER;
@@ -1047,7 +1030,11 @@ class EnvState {
 
   getSafeAreaInsets() {
     const cached = this._snapshotCache;
-    if (cached && this._snapshotCacheVersion === this._snapshotVersion) {
+    if (cached
+      && cached.safeAreaInsets.top === this._safeAreaInsets.top
+      && cached.safeAreaInsets.right === this._safeAreaInsets.right
+      && cached.safeAreaInsets.bottom === this._safeAreaInsets.bottom
+      && cached.safeAreaInsets.left === this._safeAreaInsets.left) {
       return cached.safeAreaInsets;
     }
     return Object.freeze({ ...this.safeAreaInsets });
@@ -1097,9 +1084,6 @@ class EnvState {
     const prevPointer = this._pointer;
     const prevAnyHover = this._anyHoverOverride || this._hover;
     const prevAnyPointer = this._anyPointerOverride || this._pointer;
-    const prevOrientationOverride = this._orientationOverride;
-    const prevAnyHoverOverride = this._anyHoverOverride;
-    const prevAnyPointerOverride = this._anyPointerOverride;
     const hasHover = effective.hover !== undefined;
     const nextHover = hasHover ? normalizeHover(effective.hover) : prevHover;
     const pointerCoarseRaw = effective.pointerCoarse !== undefined
@@ -1236,14 +1220,6 @@ class EnvState {
     if (result !== 0) {
       this._invalidateSnapshot();
       this._notify(result);
-    } else if (
-      this._width !== prevWidth || this._height !== prevHeight || this._dpr !== prevDpr
-      || this._rootPx !== prevRootPx || this._hover !== prevHover || this._pointer !== prevPointer
-      || this._orientation !== prevOrientation
-      || this._orientationOverride !== prevOrientationOverride
-      || this._anyHoverOverride !== prevAnyHoverOverride || this._anyPointerOverride !== prevAnyPointerOverride
-    ) {
-      this._invalidateSnapshot();
     }
     return result;
   }
@@ -1420,8 +1396,30 @@ class EnvState {
   }
 
   snapshot() {
-    if (this._snapshotCache !== null && this._snapshotCache !== undefined) {
-      return this._snapshotCache;
+    // The memoized snapshot is reused only while every backing field it was
+    // derived from still matches. All public mutators clear the cache, and
+    // this cheap freshness check also catches direct backing-field pokes
+    // (e.g. `env._width = 1234`), which the base implementation reflected
+    // immediately without any invalidation call.
+    const cached = this._snapshotCache;
+    if (cached !== null && cached !== undefined
+      && cached.width === this._width
+      && cached.height === this._height
+      && cached.dpr === this._dpr
+      && cached.rootPx === this._rootPx
+      && cached.hover === this._hover
+      && cached.pointer === this._pointer
+      && cached.prefersReducedMotion === this._prefersReducedMotion
+      && cached.colorGamut === this._colorGamut
+      && cached.colorScheme === this._colorScheme
+      && cached.orientation === this._orientation
+      && cached.anyHover === (this._anyHoverOverride || this._hover)
+      && cached.anyPointer === (this._anyPointerOverride || this._pointer)
+      && cached.safeAreaInsets.top === this._safeAreaInsets.top
+      && cached.safeAreaInsets.right === this._safeAreaInsets.right
+      && cached.safeAreaInsets.bottom === this._safeAreaInsets.bottom
+      && cached.safeAreaInsets.left === this._safeAreaInsets.left) {
+      return cached;
     }
     const snap = Object.freeze({
       width: this.width,
@@ -1456,7 +1454,6 @@ class EnvState {
       'safe-area-inset-left': this.safeAreaInsets.left,
     });
     this._snapshotCache = snap;
-    this._snapshotCacheVersion = this._snapshotVersion;
     return snap;
   }
 
