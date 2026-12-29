@@ -852,12 +852,6 @@ export function createBrowserHost(env, options) {
     return syncMediaState();
   }
 
-  function refreshMediaStateFromViewport(vpOverride) {
-    // Resize paths reach here once: re-derive from the live viewport so a
-    // size flip notifies subscribers even without pointer/hover movement.
-    return syncMediaState(vpOverride);
-  }
-
   function ensureMediaResizeFollow() {
     if (mediaResizeFollowAttached) return;
     const win = env.window && typeof env.window === 'object' ? env.window : null;
