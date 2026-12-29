@@ -5,7 +5,7 @@
 
 > **【2026-12-29 门禁适用与当前状态注记】** 本文全部数值硬门、像素容差、`windowValid=true` 干净窗条件与防假绿协议**原样有效、零放宽**。环境优先级按 ADR-025 与 ADR-026 的先后修订关系理解：**最终交付与正式验收目标平台为微信小游戏（L4 真机性能为准、L3 模拟器不作性能门）**，但**日常迭代与性能达标主口径按 ADR-026 回本机硬件 GPU（本机 Windows Chrome 159 + AMD D3D11）`windowValid=true` 干净窗**，日常暂不做微信模拟器/真机校准（浏览器全达标后由用户主导）。当前 `main` 真实状态：① M1/M2 正式 `windowValid=true` 硬门**仍未通过**（旧文 `mountIR` 原型数字属非独占窗或纯 Node，不可当当前 AIR1 直驱成绩）；② 现行 AIR1 浏览器采集脚本 `tools/air-sample-runner/browser-boot.mjs` **尚未采集 `frameMs`/`layoutMs`/`drawMs`**，必须先在单干净窗补齐帧分项计时与点击 `wallToSettled` 再跑正式 A/B；③ 工具链默认 Chrome 参数含 `--use-angle=swiftshader`（CPU 软光栅），软光栅下的墙钟卡顿/超时**不得**直接当成硬件 GPU 正式性能结论，必须与硬件 GPU 分开标注；④ M1512 已合入封堵 `screenshot.errors`/`stepsPass=false`/`stepsTimedOut`/canvas 残图回退在 `run-sample` 与 `sample-gate` 的假绿；⑤ 历史 milestone 表中的 `mountIR`/`LK2` 路线名称为立项时命名，终态架构验收对象以 [`ARCHITECTURE-NO-COMPROMISE.md`](ARCHITECTURE-NO-COMPROMISE.md) 与 ADR-028 的同核心引擎为准。
 
-> **2026-12-30 状态指针（as-of base `e6e223f7`，M216）**：本文硬门数值、像素容差、`windowValid=true` 条件与防假绿协议原样有效（ADR-032 迁移期延后执行、不放宽）；当前产物与合入坐标见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1j（统一核心 v1 1,585,210 B / 112 exports / ABI 1 / `0x7e`；ABI v2 `dist-v2` 2,147,427 B / 157 exports / ABI 2 / `0xffe`）。
+> **2026-12-30 状态指针（as-of base `e415afee4`，M246）**：本文硬门数值、像素容差、`windowValid=true` 条件与防假绿协议原样有效（ADR-032 迁移期延后执行、不放宽）；当前产物与合入坐标见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1k（统一核心 v1 1,655,589 B / 112 exports / ABI 1 / `0x7e`；ABI v2 `dist-v2` 2,197,205 B / 159 exports / ABI 2 / `0xffe`；上一轮 as-of `e6e223f7` 快照见 §0.1j）。
 
 ## 0. 基线坐标、引用约定与证据标签
 
