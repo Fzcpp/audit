@@ -507,6 +507,37 @@ test('attr/style/custom row negative matrix', () => {
   assertSetError('custom id out of range', mk({ customs: [[9, 2]] }), SVG1_ERROR.CUSTOM_ROW_INVALID);
 });
 
+
+test('wasm32 usize wrap: 0xFFFFFFFF row counts return typed 116/118 instead of trap or accept', () => {
+  // Base doc carries one attr, one style and one custom row. For each range set
+  // start=1 with count=0xFFFFFFFF: start+count wraps to 0 in 32-bit usize, so an
+  // unchecked wasm32 build accepts the row (or traps later on slice 1..0).
+  const base = buildSvg1({
+    nodes: [nodeRow({
+      parent: -1, nodeId: 0, nodeType: 1, tagStringId: 1,
+      attrStart: 0, attrCount: 1,
+      styleStart: 0, styleCount: 1,
+      customStart: 0, customCount: 1,
+    })],
+    attrs: [[2, 3, 0]],
+    styles: [[2, 3, 0]],
+    customs: [[4, 3]],
+    strings: ['svg', 'fill', '#fff', '--x'],
+  });
+  assertSetOk('overflow base', base);
+  const row = wordView(base).u32(5);
+  const withRange = (startOff, countOff) => {
+    const dv = wordView(base);
+    dv.setU32(row + startOff, 1);
+    dv.setU32(row + countOff, 0xFFFFFFFF);
+    return dv.toWords();
+  };
+  assertSetError('attr count wrap', withRange(6, 7), SVG1_ERROR.NODE_ROW_INVALID);
+  assertSetError('style count wrap', withRange(9, 10), SVG1_ERROR.NODE_ROW_INVALID);
+  assertSetError('custom count wrap', withRange(11, 12), SVG1_ERROR.NODE_ROW_INVALID);
+  assertSetError('child count wrap', withRange(1, 2), SVG1_ERROR.CHILD_LINK_INVALID);
+});
+
 test('option errors: invalid width/height/color/overrideColor map to 200..203', () => {
   const mkOpt = ({ width = null, height = null, color = null, overrideColor = null } = {}) => {
     const strings = ['svg'];

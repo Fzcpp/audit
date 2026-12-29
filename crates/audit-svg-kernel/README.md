@@ -114,6 +114,11 @@ consume exactly `stringPoolWordCount` words. Empty strings are allowed.
 - Every other row has `0 <= parent < row` (topological order, no cycles) and
   is referenced by exactly one parent child range; child ranges are CSR
   indices `child_start .. child_start + child_count` into node rows.
+- All node child / attr / style / custom ranges are validated with checked
+  addition (`start + count` overflow or `end > sectionCount` rejects with
+  `CHILD_LINK_INVALID` / `NODE_ROW_INVALID`); the doc accessors and serializer
+  child loops use the same checked ranges, so 32-bit `usize` targets (wasm32)
+  cannot wrap.
 - Element: `tag_string_id` in `1..=stringCount`, tag non-empty and already
   lowercased (`tag == toLowerCase(tag)`), `text_string_id == 0`.
 - Text: `tag_string_id == 0`, `text_string_id` in `1..=stringCount`, no
@@ -142,13 +147,16 @@ its camelCase alias); values are trimmed and empty values dropped, matching
 ### Custom rows (stride 2 words)
 
 `[name_string_id, value_string_id]` — name must match
-`^--[A-Za-z0-9_-]+$`. Rows are scope additions applied at the node after the
-inherited scope and before the node's own inline custom declarations. The root
-node's list is the boot scope (the host folds `options.customProps` into it
-before any root resolved custom properties, so a root resolved custom
-property of the same name overrides `options.customProps` — matching
-`serializeSvgNode`'s bootScope → ensureVarScope merge order). The boot scope is
-also used to resolve `var(...)` in `options.color` / `options.overrideColor`.
+`^--[A-Za-z0-9_-]+$` (the host must only pack valid custom names: resolved
+custom keys that fail the regex are dropped host-side, matching JS where
+`var()` can never reference them). Rows are scope additions applied at the
+node after the inherited scope and before the node's own inline custom
+declarations. The root node's list is the boot scope (the host folds
+`options.customProps` into it before any root resolved custom properties, so
+a root resolved custom property of the same name overrides
+`options.customProps` — matching `serializeSvgNode`'s bootScope →
+ensureVarScope merge order). The boot scope is also used to resolve `var(...)`
+in `options.color` / `options.overrideColor`.
 
 ## Serializer parity contract
 
@@ -160,17 +168,21 @@ input model:
   filtering (invalid controls and noncharacters dropped; unpaired surrogates
   cannot occur in valid UTF-8), `&`/`<`/`>` and `&`/`"`/`<` escaping.
 - Attribute map (`buildAttrMap`), inline `style` parsing (`parseStyleDecls`,
-  `normalizeStyleProp`, `sanitizeStyleDecls`), CSS comment stripping, CSS
-  escape decoding, URL token scan/mask, resource-function validation
-  (`image-set`/`image`/`src`), paint/declaration sanitizers, paint-server
-  fallback recovery, strict fold value domain checks.
+  `normalizeStyleProp`, `sanitizeStyleDecls`; the inline-style channel is the
+  exact lowercase `style` attribute key, matching JS duck-typed
+  `_attrs.get('style')` and real `VElement` keys canonicalized on store), CSS
+  comment stripping, CSS escape decoding, URL token scan/mask,
+  resource-function validation (`image-set`/`image`/`src`), paint/declaration
+  sanitizers, paint-server fallback recovery, strict fold value domain checks.
 - `resolveStyle` parity for plain-object / `Map` / function sources:
   presentation properties are baked as presentation attributes/overrides
   (opacity family numeric clamp, strict `var()` substitution for
   `STRICT_VAR_PROPS`, `font-family` declaration sanitizer), `currentColor`
   baking (including var fallbacks, `url()` fragments and quoted strings),
   paint-alpha splitting (`rgba`/`hsla`/4- and 8-digit hex → opaque rgb/hex
-  carrier + `*-opacity`), paint-state alpha folding across the tree,
+  carrier + `*-opacity`; the function-body regex excludes JS `.` line
+  terminators `\n`, `\r`, U+2028, U+2029), paint-state alpha folding across
+  the tree,
   inline→attribute fold (`INLINE_ATTR_FOLD_PROPS`), `display:none` /
   `opacity: 0` omission (inline only; a plain-object resolved
   `display: none` keeps the baked attribute, mirroring the JS
@@ -205,14 +217,15 @@ node --test ../../test/air-svg-kernel
 ```
 
 The committed `dist/audit_svg_kernel.wasm` is the deterministic output of the
-release build (0 imports, 12 exports, 271,121 B, sha256
-`a4f9753b19f8723c189477a21284c6b7124bb7a563029cc02f7ad4a9c21658e1`); a clean
+release build (0 imports, 12 exports, 271,065 B, sha256
+`5fdc812661059cdb2d9f84ce8720d6ac12f357ba0bcc4bea2c738bb68499f6b1`); a clean
 `CARGO_TARGET_DIR` rebuild reproduces it byte-for-byte. `Cargo.lock` has no
 external dependencies.
 
-Verification suites: `cargo test --offline --locked` (20 tests: codec
-round-trip, typed decode error matrix, serializer, sanitizer/CSS units, native
-session/wasm-ABI smoke, core_embed surface) and `node --test
-test/air-svg-kernel` (parity corpus vs `serializeSvgNode`, negative
-matrix/ABI lifecycle, deterministic sanitizer fuzz with 400 hostile trees +
-targeted paint/URL corpora + attribute sweep).
+Verification suites: `cargo test --offline --locked` (21 tests: codec
+round-trip, typed decode error matrix incl. u32::MAX range overflow, serializer,
+sanitizer/CSS units, native session/wasm-ABI smoke, core_embed surface) and
+`node --test test/air-svg-kernel` (51 tests: parity corpus vs
+`serializeSvgNode`, negative matrix/ABI lifecycle incl. wasm32 0xFFFFFFFF row
+count overflow → typed 116/118, deterministic sanitizer fuzz with 400 hostile
+trees + targeted paint/URL corpora + attribute sweep).

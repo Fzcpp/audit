@@ -1978,4 +1978,3 @@ pub fn rewrite_style_paint_fallbacks(text: &str) -> String {
     out.extend(chars[last..len].iter());
     out
 }
-

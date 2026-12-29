@@ -307,6 +307,47 @@ fn decode_rejects_string_pool_and_row_corruption() {
 }
 
 #[test]
+fn decode_rejects_u32_max_row_counts_without_wrapping() {
+    let mut b = root_svg();
+    b.push_attr(0, "fill", "red");
+    b.push_style(0, "fill", "red");
+    b.push_custom(0, "--x", "red");
+    let words = encode_svg1(&b.build()).unwrap();
+    let node_off = words[5] as usize;
+
+    let mut w = words.clone();
+    w[node_off + 6] = 1;
+    w[node_off + 7] = u32::MAX;
+    assert_eq!(decode_svg1(&w).unwrap_err().code(), 116);
+
+    let mut w = words.clone();
+    w[node_off + 9] = 1;
+    w[node_off + 10] = u32::MAX;
+    assert_eq!(decode_svg1(&w).unwrap_err().code(), 116);
+
+    let mut w = words.clone();
+    w[node_off + 11] = 1;
+    w[node_off + 12] = u32::MAX;
+    assert_eq!(decode_svg1(&w).unwrap_err().code(), 116);
+
+    let mut w = words.clone();
+    w[node_off + 1] = 1;
+    w[node_off + 2] = u32::MAX;
+    assert_eq!(decode_svg1(&w).unwrap_err().code(), 118);
+
+    let doc = Svg1Doc::default();
+    let row = Svg1Node {
+        attr_start: 1,
+        attr_count: u32::MAX,
+        ..Default::default()
+    };
+    assert!(doc.node_attrs(&row).is_empty());
+    assert!(doc.node_styles(&row).is_empty());
+    assert!(doc.node_customs(&row).is_empty());
+    assert!(doc.child_rows(&row).is_empty());
+}
+
+#[test]
 fn decode_rejects_tree_deeper_than_512() {
     let mut b = Builder::new();
     b.push_node(-1, 1, Some("svg"), None);

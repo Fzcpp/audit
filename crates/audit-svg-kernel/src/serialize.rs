@@ -769,9 +769,12 @@ fn format_decls(decls: &[Decl]) -> String {
 }
 
 fn collect_inline_decls(doc: &Svg1Doc, node: &Svg1Node) -> Vec<Decl> {
+    // Duck-typed JS nodes read the exact `style` key (`_attrs.get('style')`);
+    // real VElement attributes are canonicalized to lowercase on store, so
+    // the exact key is the only inline-style channel.
     for a in doc.node_attrs(node) {
         let name = doc.string(a.name_string_id).unwrap_or("");
-        if js_to_lower(name) == "style" {
+        if name == "style" {
             let value = doc.string(a.value_string_id).unwrap_or("");
             return parse_style_decls(value);
         }
@@ -2180,7 +2183,7 @@ fn serialize_element(
     if let Some(nv) = &nested_viewport {
         ctx.viewport_size = Some((nv.width, nv.height));
     }
-    for child in node.child_start as usize..(node.child_start + node.child_count) as usize {
+    for child in doc.child_rows(node) {
         let cnode = &doc.nodes[child];
         match cnode.node_type {
             NODE_TYPE_TEXT => {
@@ -2278,7 +2281,7 @@ fn serialize_style_element(doc: &Svg1Doc, node: &Svg1Node, ctx: &mut Ctx, tag: &
     let raw_decls = collect_inline_decls(doc, node);
     let style_decls = sanitize_style_decls(&raw_decls);
     let mut raw_text = String::new();
-    for child in node.child_start as usize..(node.child_start + node.child_count) as usize {
+    for child in doc.child_rows(node) {
         let cnode = &doc.nodes[child];
         if cnode.node_type == NODE_TYPE_TEXT {
             raw_text.push_str(doc.string(cnode.text_string_id).unwrap_or(""));
@@ -2337,4 +2340,3 @@ fn serialize_style_element(doc: &Svg1Doc, node: &Svg1Node, ctx: &mut Ctx, tag: &
         out.push_str(&format!("<{}{}>{}</{}>", tag, attr_str, escape_text(&text), tag));
     }
 }
-

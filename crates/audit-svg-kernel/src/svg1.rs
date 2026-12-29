@@ -194,6 +194,18 @@ pub struct Svg1Doc {
     pub override_color: Option<String>,
 }
 
+/// Checked `start .. start + count` range into a section of `len` rows.
+/// Uses `checked_add` so 32-bit `usize` targets (wasm32) cannot wrap.
+fn checked_row_range(start: u32, count: u32, len: usize) -> Option<std::ops::Range<usize>> {
+    let start = start as usize;
+    let end = start.checked_add(count as usize)?;
+    if end > len {
+        None
+    } else {
+        Some(start..end)
+    }
+}
+
 impl Svg1Doc {
     /// StringId lookup: `0` = none, `1..=strings.len()` = pool entry.
     pub fn string(&self, id: u32) -> Option<&str> {
@@ -204,27 +216,31 @@ impl Svg1Doc {
     }
 
     pub fn node_attrs(&self, node: &Svg1Node) -> &[Svg1Attr] {
-        let start = node.attr_start as usize;
-        let end = start + node.attr_count as usize;
-        &self.attrs[start..end]
+        match checked_row_range(node.attr_start, node.attr_count, self.attrs.len()) {
+            Some(range) => &self.attrs[range],
+            None => &[],
+        }
     }
 
     pub fn node_styles(&self, node: &Svg1Node) -> &[Svg1Style] {
-        let start = node.style_start as usize;
-        let end = start + node.style_count as usize;
-        &self.styles[start..end]
+        match checked_row_range(node.style_start, node.style_count, self.styles.len()) {
+            Some(range) => &self.styles[range],
+            None => &[],
+        }
     }
 
     pub fn node_customs(&self, node: &Svg1Node) -> &[Svg1Custom] {
-        let start = node.custom_start as usize;
-        let end = start + node.custom_count as usize;
-        &self.customs[start..end]
+        match checked_row_range(node.custom_start, node.custom_count, self.customs.len()) {
+            Some(range) => &self.customs[range],
+            None => &[],
+        }
     }
 
     pub fn child_rows(&self, node: &Svg1Node) -> Vec<usize> {
-        let start = node.child_start as usize;
-        let end = start + node.child_count as usize;
-        (start..end).collect()
+        match checked_row_range(node.child_start, node.child_count, self.nodes.len()) {
+            Some(range) => range.collect(),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -385,14 +401,14 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
     // ---- string pool ----
     let mut strings: Vec<String> = Vec::with_capacity(string_count);
     let mut seen: HashSet<String> = HashSet::with_capacity(string_count);
-    let pool_end = pool_off as usize + pool_words;
-    let mut pos = pool_off as usize;
+    let (pool_start, pool_end) = pool_range;
+    let mut pos = pool_start;
     let mut total_bytes = 0usize;
     for idx in 0..string_count {
         if pos >= pool_end {
             return Err(Svg1Error::StringPoolSizeMismatch {
                 declared: words[14],
-                actual: pos - pool_off as usize,
+                actual: pos - pool_start,
             });
         }
         let byte_len = words[pos] as usize;
@@ -404,14 +420,23 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
             return Err(Svg1Error::StringPoolTooLarge(total_bytes));
         }
         let word_len = (byte_len + 3) / 4;
-        if pos + word_len > pool_end {
+        let next = match pos.checked_add(word_len) {
+            Some(next) => next,
+            None => {
+                return Err(Svg1Error::StringPoolSizeMismatch {
+                    declared: words[14],
+                    actual: pool_end - pool_start,
+                })
+            }
+        };
+        if next > pool_end {
             return Err(Svg1Error::StringPoolSizeMismatch {
                 declared: words[14],
-                actual: pool_end - pool_off as usize,
+                actual: pool_end - pool_start,
             });
         }
         let mut bytes = Vec::with_capacity(word_len * 4);
-        for w in &words[pos..pos + word_len] {
+        for w in &words[pos..next] {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
         if bytes[byte_len..].iter().any(|b| *b != 0) {
@@ -423,12 +448,12 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
             return Err(Svg1Error::DuplicateString { string: idx + 1 });
         }
         strings.push(s);
-        pos += word_len;
+        pos = next;
     }
     if pos != pool_end {
         return Err(Svg1Error::StringPoolSizeMismatch {
             declared: words[14],
-            actual: pos - pool_off as usize,
+            actual: pos - pool_start,
         });
     }
     let get_str = |id: u32| -> Option<&str> {
@@ -538,29 +563,25 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
                         field: "textStringId",
                     });
                 }
-                let child_end = node.child_start as usize + node.child_count as usize;
-                if node.child_start as usize > node_count || child_end > node_count {
+                if checked_row_range(node.child_start, node.child_count, node_count).is_none() {
                     return Err(Svg1Error::ChildLinkInvalid {
                         node: row,
                         field: "child range",
                     });
                 }
-                let attr_end = node.attr_start as usize + node.attr_count as usize;
-                if node.attr_start as usize > attr_count || attr_end > attr_count {
+                if checked_row_range(node.attr_start, node.attr_count, attr_count).is_none() {
                     return Err(Svg1Error::NodeRowInvalid {
                         row,
                         field: "attr range",
                     });
                 }
-                let style_end = node.style_start as usize + node.style_count as usize;
-                if node.style_start as usize > style_count || style_end > style_count {
+                if checked_row_range(node.style_start, node.style_count, style_count).is_none() {
                     return Err(Svg1Error::NodeRowInvalid {
                         row,
                         field: "style range",
                     });
                 }
-                let custom_end = node.custom_start as usize + node.custom_count as usize;
-                if node.custom_start as usize > custom_count || custom_end > custom_count {
+                if checked_row_range(node.custom_start, node.custom_count, custom_count).is_none() {
                     return Err(Svg1Error::NodeRowInvalid {
                         row,
                         field: "custom range",
@@ -590,17 +611,16 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
                         field: "text payload",
                     });
                 }
-                if node.attr_start as usize > attr_count
-                    || node.style_start as usize > style_count
-                    || node.custom_start as usize > custom_count
+                if checked_row_range(node.attr_start, 0, attr_count).is_none()
+                    || checked_row_range(node.style_start, 0, style_count).is_none()
+                    || checked_row_range(node.custom_start, 0, custom_count).is_none()
                 {
                     return Err(Svg1Error::NodeRowInvalid {
                         row,
                         field: "start range",
                     });
                 }
-                let child_end = node.child_start as usize;
-                if child_end > node_count {
+                if checked_row_range(node.child_start, 0, node_count).is_none() {
                     return Err(Svg1Error::ChildLinkInvalid {
                         node: row,
                         field: "child range",
@@ -630,10 +650,10 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
                         field: "comment payload",
                     });
                 }
-                if node.attr_start as usize > attr_count
-                    || node.style_start as usize > style_count
-                    || node.custom_start as usize > custom_count
-                    || node.child_start as usize > node_count
+                if checked_row_range(node.attr_start, 0, attr_count).is_none()
+                    || checked_row_range(node.style_start, 0, style_count).is_none()
+                    || checked_row_range(node.custom_start, 0, custom_count).is_none()
+                    || checked_row_range(node.child_start, 0, node_count).is_none()
                 {
                     return Err(Svg1Error::NodeRowInvalid {
                         row,
@@ -664,7 +684,14 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
     let mut refs = vec![0u32; node_count];
     let mut depth = vec![0usize; node_count];
     for (row, node) in nodes.iter().enumerate() {
-        for c in node.child_start as usize..node.child_start as usize + node.child_count as usize {
+        let Some(child_range) = checked_row_range(node.child_start, node.child_count, node_count)
+        else {
+            return Err(Svg1Error::ChildLinkInvalid {
+                node: row,
+                field: "child range",
+            });
+        };
+        for c in child_range {
             if c >= node_count {
                 return Err(Svg1Error::ChildLinkInvalid {
                     node: row,

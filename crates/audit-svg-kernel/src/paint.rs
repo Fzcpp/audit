@@ -247,7 +247,11 @@ pub fn split_opaque_paint_color(color: &str) -> Option<(String, f64)> {
     if let (Some(kind), Some(paren)) = (fn_kind, paren_at) {
         if chars.last() == Some(&')') && len > paren + 1 {
             let inner: Vec<char> = chars[paren + 1..len - 1].to_vec();
-            if !inner.contains(&'\n') && !inner.contains(&'\r') {
+            // JS `.` in /^(rgba?|hsla?)\((.*)\)$/ also excludes U+2028/U+2029.
+            if !inner
+                .iter()
+                .any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+            {
                 let slash_at = split_top_level_slash(&inner);
                 let (channels_raw, mut alpha_raw): (Vec<char>, Option<String>) = if slash_at >= 0 {
                     (

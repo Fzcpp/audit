@@ -157,6 +157,14 @@ test('duplicate/case-colliding attribute names: first occurrence wins', () => {
   assertParity('dup attrs', node);
 });
 
+test('case-variant STYLE attribute on duck-typed nodes is ignored (exact style key)', () => {
+  const out = assertParity('STYLE duck-typed', el('svg', { viewBox: '0 0 10 10' }, [
+    el('path', { d: 'M0 0', STYLE: 'fill: red' }),
+  ]));
+  assert.doesNotMatch(out, /style=/);
+  assert.match(out, /<path d="M0 0"\/>/);
+});
+
 // ---------- inline style + CSS sanitizer ----------
 
 test('inline style declarations: sanitize, format, important, custom props ignored in emission', () => {
@@ -257,6 +265,22 @@ test('paint alpha split: rgba/hsla/hex alpha on currentColor and resolved paints
   ]), { color: '#ff000080' });
 });
 
+test('paint alpha split: U+2028/U+2029 in rgba/hsla body keeps the color verbatim', () => {
+  const path = el('path', { d: 'M0 0' });
+  const root = el('svg', { viewBox: '0 0 10 10' }, [path]);
+  const out = assertParity('u2028 resolved alpha', root, {
+    resolveStyle: new Map([[path, {
+      fill: 'rgba(10, 20, 30, 0.5\u2028)',
+      stroke: 'hsla(120, 100%, 25%, 0.5\u2029)',
+    }]]),
+  });
+  assert.doesNotMatch(out, /fill-opacity|stroke-opacity/);
+  const optOut = assertParity('u2028 color option', el('svg', { viewBox: '0 0 10 10' }, [
+    el('path', { fill: 'currentColor' }),
+  ]), { color: 'rgba(10, 20, 30, 0.5\u2028)' });
+  assert.doesNotMatch(optOut, /fill-opacity/);
+});
+
 // ---------- resolveStyle (StyleRows / CustomRows) ----------
 
 test('resolved style rows bake presentation attributes and overrides', () => {
@@ -332,6 +356,18 @@ test('resolved styles with only custom props are dropped (normalizeResolved quir
     [path, { '--x': '#ff0000' }],
   ]);
   assertParity('custom-only resolved', root, { resolveStyle });
+});
+
+test('resolved custom props with invalid names are dropped host-side', () => {
+  const path = el('path', { d: 'M0 0', fill: 'red' });
+  const root = el('svg', { viewBox: '0 0 10 10' }, [path]);
+  const resolveStyle = new Map([[path, {
+    fill: 'red',
+    '--': 'ignored',
+    '--bad name': 'ignored',
+    '--x': '#0f0',
+  }]]);
+  assertParity('invalid resolved custom names', root, { resolveStyle });
 });
 
 test('resolved style inline-supplies-paint skip, inline→attribute fold, wide keywords', () => {

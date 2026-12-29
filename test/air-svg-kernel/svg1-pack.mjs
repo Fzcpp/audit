@@ -144,7 +144,10 @@ function normalizeResolvedLikeJs(raw) {
   }
   const custom = [];
   for (const key of Object.keys(source)) {
-    if (key.startsWith('--') && typeof source[key] === 'string') {
+    // Host contract: custom rows require `^--[A-Za-z0-9_-]+$` (decode
+    // rejects anything else with 121); JS var() lookup can never reference
+    // an invalid name, so the packer drops those keys.
+    if (key.startsWith('--') && CUSTOM_PROP_NAME_RE.test(key) && typeof source[key] === 'string') {
       custom.push([key, source[key]]);
     }
   }
