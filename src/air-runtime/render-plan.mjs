@@ -615,6 +615,20 @@ import {
   SIDE_V2_WORD_BREAK,
 } from '../air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_PAINT_WORD, getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
+import {
+  ANIM_KERNEL_ERROR,
+  ANIM_KERNEL_NAMESPACE,
+  AnimKernelAdapterError,
+  createAnimTransitionRegistry,
+  decodeRowOverrides,
+  encodeKey1Keyframes,
+  isAnimKernelAdapter,
+  isAnimKernelAdapterError,
+  keyframesFromLookup,
+  packUst1SideTables,
+  pseudoCodeOf,
+  resolveAnimKernelAdapter,
+} from './anim-kernel-adapter.mjs';
 import { NODE_FLAGS } from '../air-contracts/abi.mjs';
 import {
   INSTANCE_STRIDE_FLOATS,
@@ -5734,6 +5748,10 @@ function sampleRecordAtElapsed(spec, elapsedMs) {
  * endpoint synthesizes from the underlying chain (lower in-effect records, else static style)
  * at the current instant. Missing clock or keyframes returns null so plans stay byte-identical.
  *
+ * Test-only JS oracle: production animation sampling inside `buildRenderPlan`
+ * routes through the unified core (`anim-kernel-adapter.mjs`, `air_anim_*`);
+ * only parity/oracle tests import this function.
+ *
  * @param {{ style: object, keyframesOf?: *, getKeyframes?: *, timeMs: number, startMs?: number, viewport?: object, rootFontSize?: number, sideTables?: object, staticTransform?: *, recordElapsedMs?: Array<number|null> }} input
  * @returns {object|null}
  */
@@ -6322,6 +6340,9 @@ function applyTransitionStyleOverrides(baseStyle, overrides) {
 
 /**
  * Create a stateful CSS transition registry for `buildRenderPlan({ transitionRegistry, transitionTimeMs })`.
+ * Test-only JS oracle implementation (behaviour parity reference for the Rust
+ * `audit-anim-kernel`); production code routes through the unified core adapter via
+ * `createTransitionRegistry(options)` below.
  * Per element/pseudo entry (keyed by node object identity + pseudo string) it keeps the last
  * observed computed values and active interpolation tracks (`from`, `to`, `startTimeMs`,
  * `durationMs`, `delayMs`, `timingFunction`). `advance({ node, pseudo, computed, transitionRecords,
@@ -6333,7 +6354,7 @@ function applyTransitionStyleOverrides(baseStyle, overrides) {
  * byte-identical to the static path. Call `pruneUnvisited(seen)` with the nodes visited in a
  * plan (Set/Map/array/iterable), or `clear()` to reset, to bound memory across DOM changes.
  */
-export function createTransitionRegistry() {
+export function createTransitionRegistryOracle() {
   const entries = new Map();
 
   function advance(input = {}) {
@@ -6491,6 +6512,19 @@ export function createTransitionRegistry() {
       return count;
     },
   };
+}
+
+/**
+ * Production CSS transition registry backed by the unified core animation
+ * kernel (`air_anim_*`, CAP_ANIM 0x400) through `anim-kernel-adapter.mjs`.
+ * Re-exported for production modules (`air-assembly`); the pure-JS registry
+ * above is the test oracle (`createTransitionRegistryOracle`). Options are
+ * forwarded to `createAnimTransitionRegistry`; `advance()` resolves the core
+ * from `options`/`input.animKernelAdapter`/`resolveAdapter` and fails closed
+ * with `ANIM_KERNEL_ADAPTER_CORE_REQUIRED` when no CAP_ANIM core is bound.
+ */
+export function createTransitionRegistry(options = {}) {
+  return createAnimTransitionRegistry(options);
 }
 
 /**
@@ -9298,6 +9332,46 @@ function defaultTextRunProvider() {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Animation kernel adapter wiring (core ABI v2 `air_anim_*`, CAP_ANIM 0x400).
+// Production animation/transition sampling runs through the unified core via
+// `anim-kernel-adapter.mjs`; the pure-JS `sampleAnimatedStyle` and
+// `createTransitionRegistryOracle` implementations are kept only as the test
+// oracle (parity tests import them from test files). No JS fallback: when
+// sampling is required and no CAP_ANIM core is injected the production path
+// throws a typed `AnimKernelAdapterError`.
+// ---------------------------------------------------------------------------
+
+let defaultAnimKernelAdapter = null;
+
+function normalizeAnimKernelSourceValue(value) {
+  if (value === undefined || value === null) return null;
+  if (isAnimKernelAdapter(value)) return value;
+  return resolveAnimKernelAdapter(value);
+}
+
+/**
+ * Configure the module-level default animation kernel adapter used by
+ * `buildRenderPlan` when the plan input carries no explicit `animKernel` /
+ * `animKernelAdapter` / `animCore` / `unifiedCore` source. Accepts an adapter
+ * from `createAnimKernelAdapter`, a unified-core binding `{ exports, memory,
+ * capabilities }`, a bootstrap result, exports+memory, or wasm bytes; `null`
+ * clears it. Validation is fail-closed (CAP_ANIM required).
+ */
+export function setAnimKernelAdapter(value) {
+  if (value === null || value === undefined) {
+    defaultAnimKernelAdapter = null;
+    return null;
+  }
+  defaultAnimKernelAdapter = normalizeAnimKernelSourceValue(value);
+  return defaultAnimKernelAdapter;
+}
+
+/** Current module-level default animation kernel adapter (or null). */
+export function getAnimKernelAdapter() {
+  return defaultAnimKernelAdapter;
+}
+
 /**
  * Pure: build the ordered RenderPlan from the virtual tree. `backdropBlurs` mirrors every
  * `RENDER_KIND.BACKDROP_BLUR` item as `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity }`,
@@ -9309,6 +9383,36 @@ export function buildRenderPlan(input = {}) {
   const { root, styleOf } = input || {};
   if (!root || typeof root !== 'object') throw new TypeError('buildRenderPlan: root is required');
   if (typeof styleOf !== 'function') throw new TypeError('buildRenderPlan: styleOf(node) is required');
+  // Core animation kernel wiring (CAP_ANIM 0x400): an explicit plan-input
+  // source wins over the module-level default set via `setAnimKernelAdapter`.
+  const explicitAnimKernelSource = input.animKernel !== undefined && input.animKernel !== null
+    ? input.animKernel
+    : (input.animKernelAdapter !== undefined && input.animKernelAdapter !== null
+      ? input.animKernelAdapter
+      : (input.animCore !== undefined && input.animCore !== null
+        ? input.animCore
+        : (input.unifiedCore !== undefined && input.unifiedCore !== null ? input.unifiedCore : null)));
+  const planAnimKernelAdapter = explicitAnimKernelSource !== null
+    ? normalizeAnimKernelSourceValue(explicitAnimKernelSource)
+    : defaultAnimKernelAdapter;
+  let planAnimSession = null;
+  let planAnimSessionTables = null;
+  let planAnimSessionKeyframes = null;
+  const planAnimUst1Cache = new WeakMap();
+  const planAnimKeyframesCache = new Map();
+  function disposePlanAnimSession() {
+    if (planAnimSession !== null) {
+      try {
+        planAnimSession.dispose();
+      } catch (_animSessionDisposeError) {
+        // Kernel handle already released or invalid; nothing left to free.
+      }
+      planAnimSession = null;
+      planAnimSessionTables = null;
+      planAnimSessionKeyframes = null;
+    }
+  }
+  try {
   const layoutOf = typeof input.layoutOf === 'function' ? input.layoutOf : () => null;
   const fontGlyphsOf = typeof input.fontGlyphsOf === 'function' ? input.fontGlyphsOf : null;
   const textRunsProvider = typeof input.textRunsProvider === 'function' ? input.textRunsProvider : null;
@@ -9450,6 +9554,65 @@ export function buildRenderPlan(input = {}) {
   let animationSampleCount = 0;
   let animationRunningSampleCount = 0;
   const animationMetaTrack = input.__trackAnimationMeta !== false;
+  function requirePlanAnimSession() {
+    if (planAnimKernelAdapter === null) {
+      throw new AnimKernelAdapterError(
+        'render-plan: production animation/transition sampling requires a unified core adapter with CAP_ANIM (inject input.animKernel/input.unifiedCore or call setAnimKernelAdapter; the JS sampler is a test oracle only)',
+        ANIM_KERNEL_ERROR.CORE_REQUIRED,
+        { namespace: ANIM_KERNEL_NAMESPACE, reason: 'core-required' },
+      );
+    }
+    if (planAnimSession === null) planAnimSession = planAnimKernelAdapter.createSession();
+    return planAnimSession;
+  }  function planAnimUst1WordsFor(tables) {
+    if (tables !== null && typeof tables === 'object' && planAnimUst1Cache.has(tables)) {
+      return planAnimUst1Cache.get(tables);
+    }
+    const words = packUst1SideTables(tables);
+    if (tables !== null && typeof tables === 'object') planAnimUst1Cache.set(tables, words);
+    return words;
+  }
+  function sampleAnimatedStyleViaCore(v2, originNode, pseudo) {
+    if (planAnimKernelAdapter === null) return null;
+    const animState = v2RowState({ words: v2.words, tables: v2.tables }, 'animations');
+    if (!animState || !animState.available || !animState.row) return null;
+    const animStyle = v2AnimationStyleFromRow(animState.row, v2.tables);
+    if (!animStyle || animStyle.animations.length === 0) return null;
+    const names = animStyle.animations
+      .map((record) => (record && typeof record.name === 'string' ? record.name.trim() : ''))
+      .filter((name) => name !== '');
+    if (names.length === 0) return null;
+    const spec = keyframesFromLookup(animationKeyframesLookup, names);
+    if (spec.keyframes.length === 0) return null;
+    const keyframesSignature = spec.keyframes.map((block) => block.name.toLowerCase()).sort().join('\u0000');
+    let keyframesWords = planAnimKeyframesCache.get(keyframesSignature);
+    if (keyframesWords === undefined) {
+      keyframesWords = encodeKey1Keyframes(spec);
+      planAnimKeyframesCache.set(keyframesSignature, keyframesWords);
+    }
+    const session = requirePlanAnimSession();
+    const ust1Words = planAnimUst1WordsFor(v2.tables);
+    if (planAnimSessionTables !== ust1Words) {
+      session.setSideTables(ust1Words);
+      planAnimSessionTables = ust1Words;
+    }
+    if (planAnimSessionKeyframes !== keyframesWords) {
+      session.setKeyframes(keyframesWords);
+      planAnimSessionKeyframes = keyframesWords;
+    }
+    const res = session.sample({
+      timeMs: animationTimeMs - animationStartMs,
+      styleRows: [v2.words],
+      nodeRows: [{
+        nodeId: nodeIdOf(originNode),
+        styleRow: 0,
+        pseudo: pseudoCodeOf(pseudo),
+      }],
+      flags: 1,
+    });
+    const outputTables = res.sideTables ? res.sideTables.tables : v2.tables;
+    return decodeRowOverrides(v2.words, res.rows[0], outputTables);
+  }
   // M699: stateful transition sampling channel. Requires both a registry and a finite
   // virtual clock; absent either leaves plans byte-identical and the registry untouched.
   const rawTransitionStyleOf = typeof input.transitionStyleOf === 'function'
@@ -9769,22 +9932,20 @@ export function buildRenderPlan(input = {}) {
           }
         }
         let animated = null;
-        try {
-          animated = sampleAnimatedStyle({
-            style: effectiveStyle,
-            recordElapsedMs: overrideRecordElapsedMs,
-            keyframesOf: animationKeyframesLookup,
-            timeMs: animationTimeMs,
-            startMs: animationStartMs,
-            viewport: { width: viewport.width, height: viewport.height },
-            rootFontSize,
-            sideTables,
-            __skipLookupWrap: true,
-            __pauseElapsedOverride: true,
-            __stopsMemo: animationStopsMemo,
-          });
-        } catch (_sampleError) {
-          animated = null;
+        // Production sampling routes through the unified core (`air_anim_*`,
+        // CAP_ANIM 0x400). The kernel ABI takes the StyleRecord v2 row + UST1
+        // side tables + KEY1 keyframes and has no viewport/rootFontSize or
+        // per-record pause-elapsed parameters; `recordElapsedMs` /
+        // `__pauseElapsedOverride` stay runtime-side pause bookkeeping only
+        // (documented migration gap, no JS fallback sampler here).
+        const v2SampleContext = styleRecordV2ForNode(originNode, pseudo);
+        if (v2SampleContext && v2SampleContext.words && v2SampleContext.tables) {
+          try {
+            animated = sampleAnimatedStyleViaCore(v2SampleContext, originNode, pseudo);
+          } catch (sampleError) {
+            if (isAnimKernelAdapterError(sampleError)) throw sampleError;
+            animated = null;
+          }
         }
         if (animationMetaTrack) {
           animationSampleCount += 1;
@@ -9848,8 +10009,10 @@ export function buildRenderPlan(input = {}) {
         transitionRecords,
         timeMs: transitionTimeMs,
         startMs: transitionStartMs,
+        animKernelAdapter: planAnimKernelAdapter,
       });
-    } catch (_transitionAdvanceError) {
+    } catch (transitionAdvanceError) {
+      if (isAnimKernelAdapterError(transitionAdvanceError)) throw transitionAdvanceError;
       result = null;
     }
     transitionSampleCount += 1;
@@ -12654,6 +12817,9 @@ export function buildRenderPlan(input = {}) {
     });
   }
   return plan;
+  } finally {
+    disposePlanAnimSession();
+  }
 }
 
 /**
@@ -13304,6 +13470,9 @@ export function packRenderPlan(plan, options = {}) {
 export const RENDER_PLAN_EXPORTS = Object.freeze({
   buildRenderPlan,
   createTransitionRegistry,
+  createTransitionRegistryOracle,
+  setAnimKernelAdapter,
+  getAnimKernelAdapter,
   createGradientTableBuilder,
   createDrawRenderPlan,
   preparePseudoElements,

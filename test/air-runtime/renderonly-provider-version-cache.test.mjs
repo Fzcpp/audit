@@ -14,7 +14,7 @@ import { readFileSync } from 'node:fs';
 
 import { RENDER_KIND } from '../../src/air-contracts/index.mjs';
 import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
-import { createTransitionRegistry } from '../../src/air-runtime/render-plan.mjs';
+import { createTransitionRegistryOracle as createTransitionRegistry } from '../../src/air-runtime/render-plan.mjs';
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
 
 const VIEWPORT = { width: 400, height: 200, dpr: 1 };
