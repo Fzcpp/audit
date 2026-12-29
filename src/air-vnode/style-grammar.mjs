@@ -38,40 +38,24 @@ const ANGLE_UNITS = new Set(['deg', 'grad', 'rad', 'turn']);
 
 const CSS_WIDE_KEYWORDS = new Set(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
 
-const NAMED_COLORS = new Set((
-  'aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue '
-  + 'blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk '
-  + 'crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki '
-  + 'darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen '
-  + 'darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue '
-  + 'dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite '
-  + 'gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki '
-  + 'lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan '
-  + 'lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen '
-  + 'lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen '
-  + 'magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen '
-  + 'mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream '
-  + 'mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid '
-  + 'palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum '
-  + 'powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown '
-  + 'seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen '
-  + 'steelblue tan teal thistle tomato turquoise violet wheat white whitesmoke yellow yellowgreen'
-).split(' '));
+// Color keyword / function grammar is owned by the single parser in
+// air-style/values.mjs (M163 dedupe): NAMED_COLORS (now the full 148-name
+// CSS table, `transparent` included), SYSTEM_COLORS and
+// COLOR_FUNCTION_NAMES are imported from there instead of duplicating the
+// tables here. `transparent` was already accepted by isColorValue below,
+// so folding it into the named set changes nothing; previously accepted
+// names/functions are preserved 1:1. values.mjs is browser-safe (no node:
+// imports in its transitive deps) so this import keeps air-vnode
+// browser-safe; see test/air-vnode/hygiene.test.mjs allowlist.
+import {
+  NAMED_COLORS as CANONICAL_NAMED_COLORS,
+  SYSTEM_COLORS as CANONICAL_SYSTEM_COLORS,
+  COLOR_FUNCTION_NAMES as CANONICAL_COLOR_FUNCTION_NAMES,
+} from '../air-style/values.mjs';
 
-/** CSS 系统色（CSS Color 4 现行集 + CSS2 旧集），小写存储、大小写不敏感匹配。 */
-const SYSTEM_COLORS = new Set((
-  'accentcolor accentcolortext activetext buttonborder buttonface buttontext canvas canvastext '
-  + 'field fieldtext graytext highlight highlighttext linktext mark marktext selecteditem '
-  + 'selecteditemtext visitedtext activeborder activecaption appworkspace background buttonhighlight '
-  + 'buttonshadow captiontext inactiveborder inactivecaption inactivecaptiontext infobackground infotext '
-  + 'menu menutext scrollbar threeddarkshadow threedface threedhighlight threedlightshadow threedshadow '
-  + 'window windowframe windowtext'
-).split(' '));
-
-const COLOR_FUNCTION_NAMES = new Set([
-  'rgb', 'rgba', 'hsl', 'hsla', 'hwb', 'lab', 'lch', 'oklab', 'oklch',
-  'color', 'color-mix', 'light-dark', 'device-cmyk', 'contrast-color',
-]);
+const NAMED_COLORS = new Set(Object.keys(CANONICAL_NAMED_COLORS));
+const SYSTEM_COLORS = new Set(CANONICAL_SYSTEM_COLORS);
+const COLOR_FUNCTION_NAMES = new Set(CANONICAL_COLOR_FUNCTION_NAMES);
 
 const TRANSFORM_FUNCTION_NAMES = new Set([
   'matrix', 'matrix3d', 'translate', 'translate3d', 'translatex', 'translatey', 'translatez',
