@@ -320,14 +320,51 @@ function near(actual, expected, label, eps = EPS) {
   );
 }
 
-function assertBoxNear(actual, expected, label) {
+// M123: layout boxes are Float32 and the kernel derives rect w/h from absolute
+// coordinates (`(top + lineHeight) - top`). When the dirty pass restores an
+// unchanged subtree translated to its new offset while the fresh oracle
+// recomputes it there, identical CSS geometry may round to a neighbouring f32
+// value — bounded by the IEEE-754 spacing of the box's coordinate scale (see
+// rust-layout's delta parity note). Use that exact bound for the oracle
+// comparison instead of a flat 1e-6; real layout drift (e.g. 0.01px) still fails.
+function f32Ulp(value) {
+  const magnitude = Math.abs(Number(value));
+  if (!Number.isFinite(magnitude)) return Infinity;
+  if (magnitude === 0) return 2 ** -149;
+  return 2 ** (Math.floor(Math.log2(magnitude)) - 23);
+}
+
+function geometryTolerance(...coords) {
+  let scale = 1;
+  for (const value of coords) {
+    const n = Number(value);
+    if (Number.isFinite(n)) scale = Math.max(scale, Math.abs(n));
+  }
+  return Math.max(EPS, 2 * f32Ulp(scale));
+}
+
+function boxGeometryTolerance(actual, expected) {
+  return geometryTolerance(
+    actual.x, actual.y, actual.x + actual.w, actual.y + actual.h,
+    expected.x, expected.y, expected.x + expected.w, expected.y + expected.h,
+  );
+}
+
+function rectGeometryTolerance(actual, expected) {
+  return geometryTolerance(
+    actual[0], actual[1], actual[0] + actual[2], actual[1] + actual[3],
+    expected[0], expected[1], expected[0] + expected[2], expected[1] + expected[3],
+  );
+}
+
+function assertBoxNear(actual, expected, label, tolerance = EPS) {
   for (const field of ['x', 'y', 'w', 'h']) {
-    near(actual[field], expected[field], `${label}.${field}`);
+    near(actual[field], expected[field], `${label}.${field}`, tolerance);
   }
   if (actual.contentW === null || expected.contentW === null) {
     assert.equal(actual.contentW, expected.contentW, `${label}.contentW null parity`);
   } else {
-    near(actual.contentW, expected.contentW, `${label}.contentW`);
+    near(actual.contentW, expected.contentW, `${label}.contentW`, tolerance);
   }
   const actualTransform = actual.resolvedTransform || null;
   const expectedTransform = expected.resolvedTransform || null;
@@ -401,7 +438,8 @@ async function assertMatchesOracle(rig, label) {
       `${label}: laid-out node set matches full recompute oracle`,
     );
     for (const [path, liveBox] of liveBoxes) {
-      assertBoxNear(liveBox, oracleBoxes.get(path), `${label}: box ${path}`);
+      const oracleBox = oracleBoxes.get(path);
+      assertBoxNear(liveBox, oracleBox, `${label}: box ${path}`, boxGeometryTolerance(liveBox, oracleBox));
     }
 
     const livePlanInput = rig.lastPlanInput();
@@ -420,8 +458,9 @@ async function assertMatchesOracle(rig, label) {
       assert.equal(liveItem.kind, oracleItem.kind, `${label}: item[${i}] kind`);
       assert.equal(liveItem.role, oracleItem.role, `${label}: item[${i}] role`);
       assert.equal(liveItem.text, oracleItem.text, `${label}: item[${i}] text`);
+      const itemTolerance = rectGeometryTolerance(liveItem.rect, oracleItem.rect);
       for (let k = 0; k < 4; k += 1) {
-        near(liveItem.rect[k], oracleItem.rect[k], `${label}: item[${i}] ${liveItem.path} rect[${k}]`);
+        near(liveItem.rect[k], oracleItem.rect[k], `${label}: item[${i}] ${liveItem.path} rect[${k}]`, itemTolerance);
       }
     }
 
@@ -431,8 +470,9 @@ async function assertMatchesOracle(rig, label) {
     for (let i = 0; i < liveRuns.length; i += 1) {
       assert.equal(liveRuns[i].text, oracleRuns[i].text, `${label}: textRun[${i}] text`);
       assert.equal(liveRuns[i].glyphCount, oracleRuns[i].glyphCount, `${label}: textRun[${i}] glyphCount`);
+      const runTolerance = rectGeometryTolerance(liveRuns[i].rect, oracleRuns[i].rect);
       for (let k = 0; k < 4; k += 1) {
-        near(liveRuns[i].rect[k], oracleRuns[i].rect[k], `${label}: textRun[${i}] rect[${k}]`);
+        near(liveRuns[i].rect[k], oracleRuns[i].rect[k], `${label}: textRun[${i}] rect[${k}]`, runTolerance);
       }
     }
   } finally {
@@ -1305,5 +1345,70 @@ test('M1493 resolver without side-entry introspection falls back to conservative
     assert.equal(counts.layout, 2);
   } finally {
     runtime.stop();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. M123 regression: exact f32 geometry bound for relocated dirty subtrees
+// ---------------------------------------------------------------------------
+
+test('M123 relocated dirty subtree boxes stay within exact f32 coordinate ulps and real drift is rejected', async () => {
+  const scenarios = [
+    {
+      name: 'wrap reflow',
+      html: '<div class="root" id="root">'
+        + '<div class="card" id="card-0"><span class="label" id="label-0">Item</span><span class="badge" id="badge-0">B</span></div>'
+        + '<div class="card" id="card-1"><span class="label" id="label-1">Next</span><span class="badge" id="badge-1">B</span></div>'
+        + '</div>',
+      cssTexts: [WRAP_CSS],
+      mutate(rig) {
+        rig.textOf('label-0').textContent = 'Item zero wraps onto several lines inside the narrow fixed-width label column';
+      },
+      pick(rig) {
+        return rig.byId('label-1');
+      },
+    },
+    {
+      name: 'class inheritance',
+      html: undefined,
+      cssTexts: undefined,
+      mutate(rig) {
+        rig.byId('card-20').className = 'card huge';
+      },
+      pick(rig) {
+        return rig.textOf('label-35');
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const rig = await createRig({ html: scenario.html, cssTexts: scenario.cssTexts });
+    let oracle = null;
+    try {
+      assert.equal(rig.frame(16).rendered, true, `${scenario.name}: mount rendered`);
+      scenario.mutate(rig);
+      assert.equal(rig.frame(48).rendered, true, `${scenario.name}: dirty frame rendered`);
+      oracle = await createRig({ html: rig.doc.documentElement.outerHTML, cssTexts: scenario.cssTexts });
+      assert.equal(oracle.frame(16).rendered, true, `${scenario.name}: oracle rendered`);
+      const livePath = buildPathMaps(rig).nodePath.get(scenario.pick(rig));
+      const oraclePath = buildPathMaps(oracle).nodePath.get(scenario.pick(oracle));
+      assert.ok(livePath && oraclePath, `${scenario.name}: selector path resolved in both layouts`);
+      const liveBox = layoutBoxesByPath(rig).get(livePath);
+      const oracleBox = layoutBoxesByPath(oracle).get(oraclePath);
+      assert.ok(liveBox && oracleBox, `${scenario.name}: relocated box captured in both layouts`);
+      const drift = Math.abs(liveBox.h - oracleBox.h);
+      assert.ok(drift > EPS, `${scenario.name}: fixture exposes f32 coordinate rounding (drift=${drift})`);
+      const tolerance = boxGeometryTolerance(liveBox, oracleBox);
+      assert.ok(drift <= tolerance, `${scenario.name}: drift ${drift} stays within f32 coordinate bound ${tolerance}`);
+      assert.ok(tolerance <= 1e-3, `${scenario.name}: f32 coordinate bound stays tight (${tolerance})`);
+      assertBoxNear(liveBox, oracleBox, `${scenario.name}: relocated box`, tolerance);
+      assert.throws(
+        () => assertBoxNear(liveBox, { ...oracleBox, h: oracleBox.h + 0.01 }, `${scenario.name}: mutated oracle`, tolerance),
+        new RegExp(`${scenario.name}: mutated oracle\\.h`),
+        `${scenario.name}: a real 0.01px drift is rejected`,
+      );
+    } finally {
+      if (oracle) oracle.dispose();
+      rig.dispose();
+    }
   }
 });
