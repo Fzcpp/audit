@@ -89,6 +89,13 @@ function pageBytes(page) {
 // scaled by bpp, so rgba8 (>= 2px wide) rects compared/copied the wrong
 // rows — a dirty rgba glyph could be deduped against, or copied from, bytes
 // belonging to a different glyph, desyncing the shadow from the page).
+// M53 R2: word-at-a-time rows. Both row starts share the same pixel x, so
+// their byte offsets differ only by the stride delta; comparing 32-bit
+// words is exact when the row length is a multiple of 4 bytes and both
+// offsets are 4-aligned, with a bytewise tail for the remainder (and a
+// fully bytewise fallback when alignment is unavailable). Semantics are
+// identical: true iff every byte in the rect matches, false on any
+// out-of-bounds row (length checks run per row before comparing).
 function sameBytesInRect(a, strideA, b, strideB, rect, bpp = 1) {
   if (!a || !b) return false;
   const rowBytes = rect.w * bpp;
@@ -96,7 +103,22 @@ function sameBytesInRect(a, strideA, b, strideB, rect, bpp = 1) {
     const ra = ((rect.y + row) * strideA + rect.x) * bpp;
     const rb = ((rect.y + row) * strideB + rect.x) * bpp;
     if (ra + rowBytes > a.length || rb + rowBytes > b.length) return false;
-    for (let col = 0; col < rowBytes; col += 1) {
+    const words = Math.floor(rowBytes / 4);
+    let rowEqual = true;
+    if (words > 0 && ra % 4 === 0 && rb % 4 === 0
+      && a instanceof Uint8Array && b instanceof Uint8Array && a.constructor === b.constructor) {
+      const wa = new Uint32Array(a.buffer, a.byteOffset + ra, words);
+      const wb = new Uint32Array(b.buffer, b.byteOffset + rb, words);
+      for (let wi = 0; wi < words; wi += 1) {
+        if (wa[wi] !== wb[wi]) { rowEqual = false; break; }
+      }
+    } else {
+      for (let col = 0; col < words * 4; col += 1) {
+        if (a[ra + col] !== b[rb + col]) { rowEqual = false; break; }
+      }
+    }
+    if (!rowEqual) return false;
+    for (let col = words * 4; col < rowBytes; col += 1) {
       if (a[ra + col] !== b[rb + col]) return false;
     }
   }

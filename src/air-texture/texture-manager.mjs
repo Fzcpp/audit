@@ -2691,6 +2691,56 @@ export function createTextureManager(options = {}) {
         const shadow = atlasGpuShadows.get(rec.texId);
         const coherentShadow = shadow && shadow.length === rec.byteLength;
         if (coherentShadow) {
+          // M53 R2: opt-in byte-identical full-page fast path. When the
+          // caller passes `skipIdenticalFullUpload: true`, an incoming
+          // page byte-identical to the GPU shadow skips the per-pixel
+          // diff AND the redundant whole-page texSubImage2D: same
+          // uploads/bytes accounting and fallback counter as the legacy
+          // fallback (which is exactly where this call lands today),
+          // minus the transfer itself. Default (option absent) keeps the
+          // legacy diff-to-fallback sequence byte-for-byte — identical
+          // re-uploads still issue their texSubImage2D, throw/binding
+          // behavior included (M829/M908/M1054/M1463 contracts pin this).
+          // Callers that already dedupe by fingerprint (image uploader)
+          // never reach here on the identical path; atlas pipelines that
+          // re-sync whole pages per frame opt in explicitly.
+          // Word-at-a-time equality (exact for any size via the byte
+          // tail); short-circuits on the first differing word.
+          if (update.skipIdenticalFullUpload === true) {
+            const shadowView = shadow.subarray(0, rec.byteLength);
+            const incomingView = pixels.subarray(0, rec.byteLength);
+            let byteIdentical = true;
+            const wordCount = Math.floor(rec.byteLength / 4);
+            if (wordCount > 0
+              && shadowView.byteOffset % 4 === 0 && incomingView.byteOffset % 4 === 0) {
+              const sw = new Uint32Array(shadowView.buffer, shadowView.byteOffset, wordCount);
+              const iw = new Uint32Array(incomingView.buffer, incomingView.byteOffset, wordCount);
+              for (let wi = 0; wi < wordCount; wi += 1) {
+                if (sw[wi] !== iw[wi]) { byteIdentical = false; break; }
+              }
+            } else {
+              for (let bi = 0; bi < wordCount * 4; bi += 1) {
+                if (shadowView[bi] !== incomingView[bi]) { byteIdentical = false; break; }
+              }
+            }
+            if (byteIdentical) {
+              for (let bi = wordCount * 4; bi < rec.byteLength; bi += 1) {
+                if (shadowView[bi] !== incomingView[bi]) { byteIdentical = false; break; }
+              }
+            }
+            if (byteIdentical) {
+              uploadsFrame += 1;
+              uploadsTotal += 1;
+              uploadBytesFrame += byteLength;
+              uploadBytesTotal += byteLength;
+              fullPageUploadsFallback += 1;
+              const mirror = ensureMirror(rec, pixels);
+              mirror.set(incomingView);
+              rec.nativeSourceOnly = false;
+              atlasBatcher.clear(rec.texId);
+              return byteLength;
+            }
+          }
           const rects = diffFullPageRects(pixels, shadow, rec.width, rec.height, rec.bytesPerPixel);
           const atlasArea = rec.width * rec.height;
           let sumArea = 0;
