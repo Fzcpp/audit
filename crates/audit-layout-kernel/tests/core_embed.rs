@@ -192,8 +192,9 @@ fn embedded_exports_and_public_api_work_through_rlib() {
 
     let scratch = air_layout_input_ensure_capacity(16);
     assert!(!scratch.is_null());
-    assert_eq!(scratch as usize % 4, 0);
+    assert_eq!(scratch as usize % 64, 0);
     assert!(air_layout_input_capacity() >= 16);
+    assert_eq!(air_layout_input_capacity() % 64, 0);
     assert_eq!(air_layout_input_ptr(), scratch);
 
     assert_eq!(std::mem::size_of::<V2AbiHeader>(), 48);

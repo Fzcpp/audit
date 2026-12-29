@@ -148,8 +148,8 @@ pub fn force_link() -> usize {
 
 /// Initialize embedded use from a unified core host.
 ///
-/// Retains every C ABI export via [`force_link`], touches the thread-local
-/// input scratch state so the first host call observes initialized state, and
+/// Retains every C ABI export via [`force_link`], touches the shared arena
+/// input staging state so the first host call observes initialized state, and
 /// returns the layout ABI version ([`V2_ABI_VERSION`]). Idempotent.
 pub fn init() -> u32 {
     let _ = force_link();

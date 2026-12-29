@@ -17,8 +17,11 @@
 //!   绝不 panic 跨 FFI（导出函数外层 `catch_unwind` 仅作纵深防御；wasm 默认 abort 策略下
 //!   所有不安全输入已在校验层被拒绝）。
 //! - **输入暂存缓冲**：`air_layout_input_ptr` / `air_layout_input_capacity` /
-//!   `air_layout_input_ensure_capacity` 提供 4 字节对齐、跨调用持久的线性内存暂存缓冲
-//!   （`Vec<u32>` 后备；扩容后宿主必须按最新 `memory.buffer` 重建视图）。
+//!   `air_layout_input_ensure_capacity` 经共享 `audit-arena` 单例的 Layout 槽提供
+//!   64 字节对齐、跨调用持久的线性内存暂存区；容量按 64 字节向上取整，指针为槽基址。
+//!   请求超过 64 MiB 或竞技场总上限时 fail-closed（返回空指针，不截断也不改动布局/
+//!   容量/游标）；扩容可能重定位槽并增长线性内存，宿主必须按最新 `memory.buffer`
+//!   重建视图。
 //! - **输出指针**：`air_layout_output_ptr`（`RichOutputRow`，stride 136 B）与
 //!   `air_layout_lines_ptr`（`RichLineRow`，stride 40 B）返回会话内部只读行的原始指针，
 //!   仅在下一次修改该会话的导出调用之前有效；`air_layout_touched_ptr`（u32 行号，stride 4 B）
@@ -5590,9 +5593,6 @@ thread_local! {
     // wasm 单线程；RefCell 做运行期借用保护，绝不使用 static mut / 无保护全局。
     static V2_WASM_REGISTRY: std::cell::RefCell<V2WasmRegistry> =
         std::cell::RefCell::new(V2WasmRegistry { next_handle: 1, slots: BTreeMap::new() });
-    // 4 字节对齐的输入暂存缓冲（Vec<u32> 保证对齐；按字节容量对外）。
-    static V2_WASM_INPUT_BUF: std::cell::RefCell<Vec<u32>> =
-        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn ffi_status(f: impl FnOnce() -> Result<(), V2AbiError>) -> u32 {
@@ -6376,39 +6376,29 @@ pub extern "C" fn air_layout_session_free(handle: u32) {
     }));
 }
 
-/// 输入暂存缓冲指针（4 字节对齐；容量见 [`air_layout_input_capacity`]）。
+/// 输入暂存缓冲指针（共享 `audit-arena` 单例 Layout 槽基址，64 字节对齐；
+/// 容量见 [`air_layout_input_capacity`]）。
 #[no_mangle]
 pub extern "C" fn air_layout_input_ptr() -> *mut u8 {
-    V2_WASM_INPUT_BUF.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut words) => words.as_mut_ptr() as *mut u8,
-        Err(_) => ptr::null_mut(),
-    })
+    audit_arena::ptr(audit_arena::LAYOUT_SLOT)
 }
 
-/// 输入暂存缓冲当前字节容量。
+/// 输入暂存缓冲当前字节容量（Layout 槽容量，按 64 字节对齐）。
 #[no_mangle]
 pub extern "C" fn air_layout_input_capacity() -> u32 {
-    V2_WASM_INPUT_BUF.with(|cell| match cell.try_borrow() {
-        Ok(words) => usize_to_u32_saturating(words.len().saturating_mul(4)),
-        Err(_) => 0,
-    })
+    usize_to_u32_saturating(audit_arena::capacity(audit_arena::LAYOUT_SLOT))
 }
 
-/// 确保输入暂存缓冲至少 `bytes` 字节（上限 [`V2_ABI_MAX_BYTES`]），返回 4 字节对齐指针。
+/// 在共享 `audit-arena` 单例的 Layout 槽暂存至少 `bytes` 字节，返回 64 字节对齐槽基址。
+/// 只重置 Layout 槽游标；容量按 64 字节向上取整。请求超过 64 MiB 或竞技场总上限时
+/// fail-closed 返回空指针（绝不静默截断），布局、容量与游标保持不变。
 /// 扩容后线性内存可能增长，宿主必须按最新 `memory.buffer` 重建视图。
 #[no_mangle]
 pub extern "C" fn air_layout_input_ensure_capacity(bytes: u32) -> *mut u8 {
-    let clamped = (bytes as usize).min(V2_ABI_MAX_BYTES);
-    let needed_words = clamped.saturating_add(3) / 4;
-    V2_WASM_INPUT_BUF.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut words) => {
-            if words.len() < needed_words {
-                words.resize(needed_words, 0);
-            }
-            words.as_mut_ptr() as *mut u8
-        }
+    match audit_arena::stage_ensure(audit_arena::LAYOUT_SLOT, bytes as usize) {
+        Ok(staged) => staged,
         Err(_) => ptr::null_mut(),
-    })
+    }
 }
 
 /// 注册单 face FAF1 FontAsset 字节（薄封装 [`V2AbiSession::register_font_asset`]）。
@@ -9677,11 +9667,12 @@ mod tests {
         assert_eq!(air_layout_relayout(h1, &hdr, ptr::null(), 0), V2_ABI_ERR_OK);
         assert_eq!(air_layout_output_count(h1), 1);
 
-        // Input scratch buffer is 4-byte aligned and grows.
+        // Input staging lives in the shared audit-arena Layout slot (64 B aligned).
         let input_ptr = air_layout_input_ensure_capacity(37);
         assert!(!input_ptr.is_null());
-        assert_eq!(input_ptr as usize % 4, 0);
+        assert_eq!(input_ptr as usize % 64, 0);
         assert!(air_layout_input_capacity() >= 37);
+        assert_eq!(air_layout_input_capacity() % 64, 0);
         assert_eq!(air_layout_input_ptr(), input_ptr);
 
         air_layout_session_free(h1);

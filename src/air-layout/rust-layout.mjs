@@ -4,7 +4,8 @@
  * Runtime layout is driven exclusively through the committed
  * `audit_layout_kernel.wasm` `air_layout_*` ABI v2 exports:
  *   - `air_layout_session_new` / `air_layout_session_free`
- *   - `air_layout_input_ensure_capacity` (persistent 4-byte aligned scratch arena)
+ *   - `air_layout_input_ensure_capacity` (shared `audit-arena` Layout slot:
+ *     64-byte aligned capacity, 64 MiB fail-closed cap, pointer is the slot base)
  *   - `air_layout_stage_text_run` (UTF-8 text bytes + per-char advances + metrics)
  *   - `air_layout_set_tree` / `air_layout_set_tree_flat_styles` (9 node SoA columns +
  *     flat 128-word StyleRecord v2 table)
@@ -229,6 +230,7 @@ const REQUIRED_EXPORTS = Object.freeze([
   'air_layout_abi_version',
   'air_layout_session_new',
   'air_layout_session_free',
+  'air_layout_input_capacity',
   'air_layout_input_ensure_capacity',
   'air_layout_stage_text_run',
   'air_layout_set_tree',
@@ -598,6 +600,52 @@ function missingExports(exportsObj) {
     if (typeof safeGet(exportsObj, REQUIRED_FUNCTIONS[i]) !== 'function') missing.push(REQUIRED_FUNCTIONS[i]);
   }
   return missing;
+}
+
+// Stage the layout input scratch arena through the shared `audit-arena`
+// Layout slot and fail closed unless the reported capacity covers every
+// requested byte before any write. `air_layout_input_ensure_capacity` returns
+// 0 above the 64 MiB arena cap; `air_layout_input_capacity` reports the
+// 64-byte-aligned slot capacity. Growth may relocate the slot and detach old
+// views, so callers rebuild DataView/Uint8Array from the latest
+// `api.memory.buffer` after this call.
+function stageInputArena(api, requestedBytes) {
+  const requested = Math.max(0, Math.floor(Number(requestedBytes) || 0));
+  let basePtr = 0;
+  try {
+    basePtr = api.air_layout_input_ensure_capacity(requestedBytes) >>> 0;
+  } catch (err) {
+    throw new RustLayoutError(
+      `rust-layout: air_layout_input_ensure_capacity threw: ${err && err.message ? err.message : String(err)}`,
+      'AIR_LAYOUT_INPUT_CAPACITY',
+      { stage: 'arena', requested, cause: err },
+    );
+  }
+  if (!basePtr) {
+    throw new RustLayoutError(
+      'rust-layout: air_layout_input_ensure_capacity failed',
+      'AIR_LAYOUT_INPUT_CAPACITY',
+      { stage: 'arena', requested },
+    );
+  }
+  let capacity = 0;
+  try {
+    capacity = api.air_layout_input_capacity() >>> 0;
+  } catch (err) {
+    throw new RustLayoutError(
+      `rust-layout: air_layout_input_capacity threw: ${err && err.message ? err.message : String(err)}`,
+      'AIR_LAYOUT_INPUT_CAPACITY',
+      { stage: 'arena', requested, cause: err },
+    );
+  }
+  if (capacity < requested) {
+    throw new RustLayoutError(
+      `rust-layout: layout input arena capacity ${capacity} is below requested ${requested} bytes`,
+      'AIR_LAYOUT_INPUT_CAPACITY',
+      { stage: 'arena', requested, capacity },
+    );
+  }
+  return basePtr;
 }
 
 function checkLayoutAbiVersion(exportsObj) {
@@ -3744,19 +3792,19 @@ export function createRustLayout(options = {}) {
     const dirtyOff = reserve(Math.max(4, n * 4), 4);
     const deltaOff = reserve(DELTA_DESC_BYTES, 4);
     const totalBytes = cursor;
-    const basePtr = api.air_layout_input_ensure_capacity(totalBytes + 64) >>> 0;
-    if (!basePtr) {
-      throw new RustLayoutError('rust-layout: air_layout_input_ensure_capacity failed', 'AIR_LAYOUT_INPUT_CAPACITY', { stage: 'arena' });
-    }
-    const memory = api.memory.buffer;
-    let dv = new DataView(memory);
-    let rawBytes = new Uint8Array(memory);
+    const basePtr = stageInputArena(api, totalBytes + 64);
     const abs = (off) => (basePtr + off) >>> 0;
+    let dv = null;
+    let rawBytes = null;
     const refreshViews = () => {
       const live = api.memory.buffer;
       dv = new DataView(live);
       rawBytes = new Uint8Array(live);
     };
+    // Staging verified the slot capacity and may have grown memory (the
+    // shared arena relocates its slots): rebuild views from the latest buffer
+    // before writing.
+    refreshViews();
 
     const headerPtr = abs(headerOff);
     dv.setUint32(headerPtr, V2_VERSION, true);
@@ -5388,10 +5436,10 @@ export function createRustLayout(options = {}) {
     }
     const totalBytes = cursor;
     allocList.push(totalBytes);
-    const basePtr = api.air_layout_input_ensure_capacity(totalBytes + 64) >>> 0;
-    if (!basePtr) {
-      throw new RustLayoutError('rust-layout: air_layout_input_ensure_capacity failed', 'AIR_LAYOUT_INPUT_CAPACITY', { stage: 'arena' });
-    }
+    const basePtr = stageInputArena(api, totalBytes + 64);
+    // Staging verified the slot capacity and may have grown memory (the
+    // shared arena relocates its slots): rebuild views from the latest buffer
+    // before writing.
     const memory = api.memory.buffer;
     const dv = new DataView(memory);
     const rawBytes = new Uint8Array(memory);
