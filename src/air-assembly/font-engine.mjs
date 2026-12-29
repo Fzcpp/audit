@@ -639,6 +639,10 @@ function safeGet(target, key, fallback = undefined) {
 }
 
 function safeNumber(value, fallback) {
+  // M62: numeric fast path — numbers skip the try/catch + Number() (both
+  // identity for them); every non-number still goes through the historical
+  // guarded coercion, so string/object traps degrade exactly as before.
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
   try {
     const n = Number(value);
     return Number.isFinite(n) ? n : fallback;

@@ -103,6 +103,11 @@ function safeCall(fn, thisArg, args) {
 
 function finiteNumber(value) {
   if (value === null || value === undefined) return null;
+  // M62: numeric fast path before the string-trim probe — a finite number
+  // returns itself; NaN/Infinity still degrade to null. Non-numbers keep
+  // the historical coercion below exactly (blank strings -> null via the
+  // trim probe, numeric strings/booleans/objects via Number()).
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   if (typeof value === 'string' && value.trim() === '') return null;
   const n = typeof value === 'number' ? value : Number(value);
   return Number.isFinite(n) ? n : null;
@@ -174,6 +179,12 @@ function cachedCanonicalPosition(text) {
   return value;
 }
 
+// M62: `parseConicCenter` reaches the same canonical position parser for
+// every `conic-gradient(... at ...)` descriptor — per node, per frame —
+// so it shares the position memo above. The cached value is the canonical
+// string (or null), and `entryFromCanonicalPosition` re-derives FRESH axis
+// records per call, so a caller mutating one center result cannot poison
+// later ones.
 // True for a single declaration entry (no top-level comma list); the
 // canonical list parsers accept comma lists, but these entry-level exports
 // contractually parse one layer only.
@@ -971,7 +982,7 @@ function parseConicCenter(descriptor) {
   if (typeof descriptor !== 'string') return fallback;
   const match = /^at\s+([\s\S]+)$/i.exec(descriptor.trim());
   if (!match) return fallback;
-  const canonical = parseBackgroundPosition(match[1].trim());
+  const canonical = cachedCanonicalPosition(match[1].trim());
   if (canonical === null) return fallback;
   const entry = entryFromCanonicalPosition(canonical);
   if (!entry) return fallback;

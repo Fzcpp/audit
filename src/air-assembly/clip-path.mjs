@@ -180,6 +180,13 @@ function safeGet(obj, key) {
 }
 
 function finiteNumber(value) {
+  // M62: numeric fast path — the overwhelmingly common caller shape is an
+  // already-numeric length/coordinate. `typeof` is checked first so the
+  // historical `Number(value)` coercion still sees every non-number input
+  // exactly as before (numeric strings, booleans, null -> 0, objects with
+  // valueOf, ...); only the `Number()` call itself is skipped for numbers,
+  // which is the identity. NaN/Infinity still degrade to null.
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
