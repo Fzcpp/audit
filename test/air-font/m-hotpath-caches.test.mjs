@@ -573,6 +573,67 @@ test('hotpath: provider target memo honors defaults-chain mutation and fingerpri
   );
 });
 
+test('hotpath: provider memos honor object-descriptor chain in-place mutation (P2-1 object chains)', () => {
+  const shaper = new AirFontShaper(makeMockShaperExports());
+  shaper.openFace(new Uint8Array(16), { family: 'ChainA', sizePx: 16, weight: 500 });
+  shaper.openFace(new Uint8Array(16), { family: 'ChainB', sizePx: 16, weight: 600 });
+
+  // Object-valued chain fields are a supported fallbackFamilyList shape
+  // ({family:...}, {families:[...]}, ...). Mutating the descriptor's own
+  // properties in place (same object reference) must miss both provider
+  // memos and re-resolve, exactly like the pre-memo base code.
+  const plain = shaper.toMetricsProvider();
+  const descFace = { family: 'Missing', fallbacks: { family: 'ChainA' }, sizePx: 16 };
+  assert.equal(plain.getMetrics(descFace).weight, 500);
+  descFace.fallbacks.family = 'ChainB';
+  assert.equal(plain.getMetrics(descFace).weight, 600);
+  assert.equal(plain.getMetrics(descFace).weight, 600);
+
+  const arrDescFace = { family: 'Missing', fallbacks: { families: ['ChainA'] }, sizePx: 16 };
+  assert.equal(plain.getMetrics(arrDescFace).weight, 500);
+  arrDescFace.fallbacks.families[0] = 'ChainB';
+  assert.equal(plain.getMetrics(arrDescFace).weight, 600);
+
+  const listDescFace = { family: 'Missing', familyList: { families: ['ChainA'] }, sizePx: 16 };
+  assert.equal(plain.getMetrics(listDescFace).weight, 500);
+  listDescFace.familyList.families.push('ChainB');
+  listDescFace.familyList.families[0] = 'Missing2';
+  assert.equal(plain.getMetrics(listDescFace).weight, 600);
+
+  // Defaults chain merged by computeTarget: object descriptor mutation on
+  // the defaults bag must re-resolve the memoized per-face target.
+  const defaults = { fallbackFamilies: { family: 'ChainA' } };
+  const defaulted = shaper.toMetricsProvider(defaults);
+  const plainFace = { family: 'Missing', sizePx: 16 };
+  assert.equal(defaulted.getMetrics(plainFace).weight, 500);
+  defaults.fallbackFamilies.family = 'ChainB';
+  assert.equal(defaulted.getMetrics(plainFace).weight, 600);
+
+  const arrDefaults = { fallbacks: { families: ['ChainA'] } };
+  const arrDefaulted = shaper.toMetricsProvider(arrDefaults);
+  const arrPlainFace = { family: 'Missing', sizePx: 16 };
+  assert.equal(arrDefaulted.getMetrics(arrPlainFace).weight, 500);
+  arrDefaults.fallbacks.families[0] = 'ChainB';
+  assert.equal(arrDefaulted.getMetrics(arrPlainFace).weight, 600);
+
+  // Fallback provider record-entry memo: same object-chain mutation
+  // contract (autoChain:false so the registered-face chain cannot mask it).
+  const fb = shaper.toFallbackMetricsProvider({
+    coverage: { hasCodePoint: (_descriptor, cp) => cp === 65 },
+    autoChain: false,
+  });
+  const fbDescFace = { family: 'Missing', fallbacks: { family: 'ChainA' }, sizePx: 16 };
+  assert.equal(fb.getMetrics(fbDescFace).family, 'ChainA');
+  fbDescFace.fallbacks.family = 'ChainB';
+  assert.equal(fb.getMetrics(fbDescFace).family, 'ChainB');
+  assert.equal(fb.getMetrics(fbDescFace).family, 'ChainB');
+
+  const fbArrFace = { family: 'Missing', fallbackFamilies: { families: ['ChainA'] }, sizePx: 16 };
+  assert.equal(fb.getMetrics(fbArrFace).family, 'ChainA');
+  fbArrFace.fallbackFamilies.families[0] = 'ChainB';
+  assert.equal(fb.getMetrics(fbArrFace).family, 'ChainB');
+});
+
 test('hotpath: toFallbackMetricsProvider caches chain/resolution/descriptors and invalidates correctly', () => {
   const shaper = new AirFontShaper(makeMockShaperExports());
   shaper.openFace(new Uint8Array(16), { family: 'Latin', sizePx: 16 });
