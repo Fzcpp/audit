@@ -1,7 +1,10 @@
+use std::cell::RefCell;
 use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
-use ttf_parser::gsub::SubstitutionSubtable;
-use ttf_parser::opentype_layout::{ClassDefinition, Coverage};
-use ttf_parser::{Face, FaceParsingError, GlyphId};
+use ttf_parser::gsub::{LigatureSubstitution, SubstitutionSubtable};
+use ttf_parser::opentype_layout::{
+    ChainedContextLookup, ClassDefinition, ContextLookup, Coverage, LayoutTable,
+};
+use ttf_parser::{Face, FaceParsingError, GlyphId, LazyArray16};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShaperError {
@@ -88,236 +91,95 @@ impl GlyphBBoxCode {
     }
 }
 
+/// Sorted, disjoint inclusive ranges of code points that are combining marks or variation
+/// selectors (see [`is_combining_mark_or_variation_selector`]).
+///
+/// Stored as a table so a lookup is a single comparison for ASCII/Latin text (`< 0x0300`) and a
+/// binary search otherwise, instead of walking a 223-branch range match on every hot-path
+/// advance/kern query. The exhaustive test in this file pins the table against the original
+/// `matches!` range list for every `u32` in `0..=0x10FFFF`.
+static COMBINING_MARK_RANGES: &[(u32, u32)] = &[
+    (0x0300, 0x036F),    (0x0483, 0x0489),    (0x0591, 0x05BD),    (0x05BF, 0x05BF),
+    (0x05C1, 0x05C2),    (0x05C4, 0x05C7),    (0x0610, 0x061A),    (0x064B, 0x065F),
+    (0x0670, 0x0670),    (0x06D6, 0x06DC),    (0x06DF, 0x06E4),    (0x06E7, 0x06E8),
+    (0x06EA, 0x06ED),    (0x0711, 0x0711),    (0x0730, 0x074A),    (0x07A6, 0x07B0),
+    (0x07EB, 0x07F3),    (0x07FD, 0x07FD),    (0x0816, 0x0819),    (0x081B, 0x0823),
+    (0x0825, 0x0827),    (0x0829, 0x082D),    (0x0859, 0x085B),    (0x08D3, 0x0902),
+    (0x093A, 0x093A),    (0x093C, 0x093C),    (0x0941, 0x0948),    (0x094D, 0x094D),
+    (0x0951, 0x0957),    (0x0962, 0x0963),    (0x0981, 0x0981),    (0x09BC, 0x09BC),
+    (0x09C1, 0x09C4),    (0x09CD, 0x09CD),    (0x09E2, 0x09E3),    (0x0A01, 0x0A02),
+    (0x0A3C, 0x0A3C),    (0x0A41, 0x0A42),    (0x0A47, 0x0A48),    (0x0A4B, 0x0A4D),
+    (0x0A51, 0x0A51),    (0x0A70, 0x0A71),    (0x0A75, 0x0A75),    (0x0A81, 0x0A82),
+    (0x0ABC, 0x0ABC),    (0x0AC1, 0x0AC5),    (0x0AC7, 0x0AC8),    (0x0ACD, 0x0ACD),
+    (0x0AE2, 0x0AE3),    (0x0B01, 0x0B01),    (0x0B3C, 0x0B3C),    (0x0B3F, 0x0B3F),
+    (0x0B41, 0x0B44),    (0x0B4D, 0x0B4D),    (0x0B56, 0x0B56),    (0x0B62, 0x0B63),
+    (0x0B82, 0x0B82),    (0x0BC0, 0x0BC0),    (0x0BCD, 0x0BCD),    (0x0C3E, 0x0C40),
+    (0x0C46, 0x0C48),    (0x0C4A, 0x0C4D),    (0x0C55, 0x0C56),    (0x0C62, 0x0C63),
+    (0x0C81, 0x0C81),    (0x0CBC, 0x0CBC),    (0x0CBF, 0x0CBF),    (0x0CC6, 0x0CC6),
+    (0x0CCC, 0x0CCD),    (0x0CE2, 0x0CE3),    (0x0D01, 0x0D01),    (0x0D41, 0x0D44),
+    (0x0D4D, 0x0D4D),    (0x0D62, 0x0D63),    (0x0DCA, 0x0DCA),    (0x0DD2, 0x0DD4),
+    (0x0DD6, 0x0DD6),    (0x0E31, 0x0E31),    (0x0E34, 0x0E3A),    (0x0E47, 0x0E4E),
+    (0x0EB1, 0x0EB1),    (0x0EB4, 0x0EB9),    (0x0EBB, 0x0EBC),    (0x0EC8, 0x0ECD),
+    (0x0F18, 0x0F19),    (0x0F35, 0x0F35),    (0x0F37, 0x0F37),    (0x0F39, 0x0F39),
+    (0x0F71, 0x0F7E),    (0x0F80, 0x0F84),    (0x0F86, 0x0F87),    (0x0F8D, 0x0F97),
+    (0x0F99, 0x0FBC),    (0x0FC6, 0x0FC6),    (0x102D, 0x1030),    (0x1032, 0x1037),
+    (0x1039, 0x103A),    (0x103D, 0x103E),    (0x1058, 0x1059),    (0x105E, 0x1060),
+    (0x1071, 0x1074),    (0x1082, 0x1082),    (0x1085, 0x1086),    (0x108D, 0x108D),
+    (0x109D, 0x109D),    (0x135D, 0x135F),    (0x1712, 0x1714),    (0x1732, 0x1734),
+    (0x1752, 0x1753),    (0x1772, 0x1773),    (0x17B4, 0x17B5),    (0x17B7, 0x17BD),
+    (0x17C6, 0x17C6),    (0x17C9, 0x17D3),    (0x17DD, 0x17DD),    (0x180B, 0x180E),
+    (0x18A9, 0x18A9),    (0x1920, 0x1922),    (0x1927, 0x1928),    (0x1932, 0x1932),
+    (0x1939, 0x193B),    (0x1A17, 0x1A18),    (0x1A1B, 0x1A1B),    (0x1A56, 0x1A56),
+    (0x1A58, 0x1A5E),    (0x1A60, 0x1A60),    (0x1A62, 0x1A62),    (0x1A65, 0x1A6C),
+    (0x1A73, 0x1A7C),    (0x1A7F, 0x1A7F),    (0x1AB0, 0x1ABE),    (0x1B00, 0x1B03),
+    (0x1B34, 0x1B34),    (0x1B36, 0x1B3A),    (0x1B3C, 0x1B3C),    (0x1B42, 0x1B42),
+    (0x1B6B, 0x1B73),    (0x1B80, 0x1B81),    (0x1BA2, 0x1BA5),    (0x1BA8, 0x1BA9),
+    (0x1BAB, 0x1BAB),    (0x1BE6, 0x1BE6),    (0x1BE8, 0x1BE9),    (0x1BED, 0x1BED),
+    (0x1BEF, 0x1BF1),    (0x1C2C, 0x1C33),    (0x1C36, 0x1C37),    (0x1CD0, 0x1CD2),
+    (0x1CD4, 0x1CE0),    (0x1CE2, 0x1CE8),    (0x1CED, 0x1CED),    (0x1CF4, 0x1CF4),
+    (0x1DC0, 0x1DF5),    (0x1DFC, 0x1DFF),    (0x20D0, 0x20F0),    (0x2CEF, 0x2CF1),
+    (0x2D7F, 0x2D7F),    (0x2DE0, 0x2DFF),    (0x302A, 0x302F),    (0x3099, 0x309A),
+    (0xA66F, 0xA672),    (0xA674, 0xA67D),    (0xA69E, 0xA69F),    (0xA6F0, 0xA6F1),
+    (0xA802, 0xA802),    (0xA806, 0xA806),    (0xA80B, 0xA80B),    (0xA825, 0xA826),
+    (0xA8C4, 0xA8C4),    (0xA8E0, 0xA8F1),    (0xA926, 0xA92D),    (0xA947, 0xA951),
+    (0xA980, 0xA982),    (0xA9B3, 0xA9B3),    (0xA9B6, 0xA9B9),    (0xA9BC, 0xA9BD),
+    (0xA9E5, 0xA9E5),    (0xAA29, 0xAA2C),    (0xAA31, 0xAA32),    (0xAA35, 0xAA36),
+    (0xAA43, 0xAA43),    (0xAA4C, 0xAA4C),    (0xAA7C, 0xAA7C),    (0xAAB0, 0xAAB0),
+    (0xAAB2, 0xAAB4),    (0xAAB7, 0xAAB8),    (0xAABE, 0xAABF),    (0xAAC1, 0xAAC1),
+    (0xAAEC, 0xAAED),    (0xAAEF, 0xAAF1),    (0xABE5, 0xABE5),    (0xABE8, 0xABE8),
+    (0xABE9, 0xABE9),    (0xABEC, 0xABED),    (0xFB1E, 0xFB1E),    (0xFE00, 0xFE0F),
+    (0xFE20, 0xFE2F),    (0x101FD, 0x101FD),    (0x102E0, 0x102E0),    (0x10376, 0x1037A),
+    (0x10A01, 0x10A03),    (0x10A05, 0x10A06),    (0x10A0C, 0x10A0F),    (0x10A38, 0x10A3A),
+    (0x10A3F, 0x10A3F),    (0x10AE5, 0x10AE6),    (0x16AF0, 0x16AF4),    (0x16B30, 0x16B36),
+    (0x16F8F, 0x16F92),    (0x1BC9D, 0x1BC9E),    (0x1D167, 0x1D169),    (0x1D17B, 0x1D182),
+    (0x1D185, 0x1D18B),    (0x1D1AA, 0x1D1AD),    (0x1D242, 0x1D244),    (0x1DA00, 0x1DA36),
+    (0x1DA3B, 0x1DA6C),    (0x1DA75, 0x1DA75),    (0x1DA84, 0x1DA84),    (0x1DA9B, 0x1DA9F),
+    (0x1DAA1, 0x1DAAF),    (0x1E8D0, 0x1E8D6),    (0xE0100, 0xE01EF),
+];
+
 /// Combining marks and variation selectors whose advance is defined to be zero: they attach
 /// to the preceding base glyph instead of advancing the pen. Mirrors the ranges classified by
 /// `pen-run.mjs` (`isCombiningMark` / `isVariationSelector`) plus the enclosing combining marks
 /// block and the supplementary-plane variation selectors.
+#[inline]
 pub fn is_combining_mark_or_variation_selector(cp: u32) -> bool {
-    matches!(cp,
-        0x0300..=0x036F
-        | 0x0483..=0x0489
-        | 0x0591..=0x05BD
-        | 0x05BF
-        | 0x05C1..=0x05C2
-        | 0x05C4..=0x05C7
-        | 0x0610..=0x061A
-        | 0x064B..=0x065F
-        | 0x0670
-        | 0x06D6..=0x06DC
-        | 0x06DF..=0x06E4
-        | 0x06E7..=0x06E8
-        | 0x06EA..=0x06ED
-        | 0x0711
-        | 0x0730..=0x074A
-        | 0x07A6..=0x07B0
-        | 0x07EB..=0x07F3
-        | 0x07FD
-        | 0x0816..=0x0819
-        | 0x081B..=0x0823
-        | 0x0825..=0x0827
-        | 0x0829..=0x082D
-        | 0x0859..=0x085B
-        | 0x08D3..=0x0902
-        | 0x093A
-        | 0x093C
-        | 0x0941..=0x0948
-        | 0x094D
-        | 0x0951..=0x0957
-        | 0x0962..=0x0963
-        | 0x0981
-        | 0x09BC
-        | 0x09C1..=0x09C4
-        | 0x09CD
-        | 0x09E2..=0x09E3
-        | 0x0A01..=0x0A02
-        | 0x0A3C
-        | 0x0A41..=0x0A42
-        | 0x0A47..=0x0A48
-        | 0x0A4B..=0x0A4D
-        | 0x0A51
-        | 0x0A70..=0x0A71
-        | 0x0A75
-        | 0x0A81..=0x0A82
-        | 0x0ABC
-        | 0x0AC1..=0x0AC5
-        | 0x0AC7..=0x0AC8
-        | 0x0ACD
-        | 0x0AE2..=0x0AE3
-        | 0x0B01
-        | 0x0B3C
-        | 0x0B3F
-        | 0x0B41..=0x0B44
-        | 0x0B4D
-        | 0x0B56
-        | 0x0B62..=0x0B63
-        | 0x0B82
-        | 0x0BC0
-        | 0x0BCD
-        | 0x0C3E..=0x0C40
-        | 0x0C46..=0x0C48
-        | 0x0C4A..=0x0C4D
-        | 0x0C55..=0x0C56
-        | 0x0C62..=0x0C63
-        | 0x0C81
-        | 0x0CBC
-        | 0x0CBF
-        | 0x0CC6
-        | 0x0CCC..=0x0CCD
-        | 0x0CE2..=0x0CE3
-        | 0x0D01
-        | 0x0D41..=0x0D44
-        | 0x0D4D
-        | 0x0D62..=0x0D63
-        | 0x0DCA
-        | 0x0DD2..=0x0DD4
-        | 0x0DD6
-        | 0x0E31
-        | 0x0E34..=0x0E3A
-        | 0x0E47..=0x0E4E
-        | 0x0EB1
-        | 0x0EB4..=0x0EB9
-        | 0x0EBB..=0x0EBC
-        | 0x0EC8..=0x0ECD
-        | 0x0F18..=0x0F19
-        | 0x0F35
-        | 0x0F37
-        | 0x0F39
-        | 0x0F71..=0x0F7E
-        | 0x0F80..=0x0F84
-        | 0x0F86..=0x0F87
-        | 0x0F8D..=0x0F97
-        | 0x0F99..=0x0FBC
-        | 0x0FC6
-        | 0x102D..=0x1030
-        | 0x1032..=0x1037
-        | 0x1039..=0x103A
-        | 0x103D..=0x103E
-        | 0x1058..=0x1059
-        | 0x105E..=0x1060
-        | 0x1071..=0x1074
-        | 0x1082
-        | 0x1085..=0x1086
-        | 0x108D
-        | 0x109D
-        | 0x135D..=0x135F
-        | 0x1712..=0x1714
-        | 0x1732..=0x1734
-        | 0x1752..=0x1753
-        | 0x1772..=0x1773
-        | 0x17B4..=0x17B5
-        | 0x17B7..=0x17BD
-        | 0x17C6
-        | 0x17C9..=0x17D3
-        | 0x17DD
-        | 0x180B..=0x180E
-        | 0x18A9
-        | 0x1920..=0x1922
-        | 0x1927..=0x1928
-        | 0x1932
-        | 0x1939..=0x193B
-        | 0x1A17..=0x1A18
-        | 0x1A1B
-        | 0x1A56
-        | 0x1A58..=0x1A5E
-        | 0x1A60
-        | 0x1A62
-        | 0x1A65..=0x1A6C
-        | 0x1A73..=0x1A7C
-        | 0x1A7F
-        | 0x1AB0..=0x1ABE
-        | 0x1B00..=0x1B03
-        | 0x1B34
-        | 0x1B36..=0x1B3A
-        | 0x1B3C
-        | 0x1B42
-        | 0x1B6B..=0x1B73
-        | 0x1B80..=0x1B81
-        | 0x1BA2..=0x1BA5
-        | 0x1BA8..=0x1BA9
-        | 0x1BAB
-        | 0x1BE6
-        | 0x1BE8..=0x1BE9
-        | 0x1BED
-        | 0x1BEF..=0x1BF1
-        | 0x1C2C..=0x1C33
-        | 0x1C36..=0x1C37
-        | 0x1CD0..=0x1CD2
-        | 0x1CD4..=0x1CE0
-        | 0x1CE2..=0x1CE8
-        | 0x1CED
-        | 0x1CF4
-        | 0x1DC0..=0x1DF5
-        | 0x1DFC..=0x1DFF
-        | 0x20D0..=0x20F0
-        | 0x2CEF..=0x2CF1
-        | 0x2D7F
-        | 0x2DE0..=0x2DFF
-        | 0x302A..=0x302F
-        | 0x3099..=0x309A
-        | 0xA66F..=0xA672
-        | 0xA674..=0xA67D
-        | 0xA69E..=0xA69F
-        | 0xA6F0..=0xA6F1
-        | 0xA802
-        | 0xA806
-        | 0xA80B
-        | 0xA825..=0xA826
-        | 0xA8C4
-        | 0xA8E0..=0xA8F1
-        | 0xA926..=0xA92D
-        | 0xA947..=0xA951
-        | 0xA980..=0xA982
-        | 0xA9B3
-        | 0xA9B6..=0xA9B9
-        | 0xA9BC..=0xA9BD
-        | 0xA9E5
-        | 0xAA29..=0xAA2C
-        | 0xAA31..=0xAA32
-        | 0xAA35..=0xAA36
-        | 0xAA43
-        | 0xAA4C
-        | 0xAA7C
-        | 0xAAB0
-        | 0xAAB2..=0xAAB4
-        | 0xAAB7..=0xAAB8
-        | 0xAABE..=0xAABF
-        | 0xAAC1
-        | 0xAAEC..=0xAAED
-        | 0xAAEF..=0xAAF1
-        | 0xABE5
-        | 0xABE8
-        | 0xABE9
-        | 0xABEC..=0xABED
-        | 0xFB1E
-        | 0xFE00..=0xFE0F
-        | 0xFE20..=0xFE2F
-        | 0x101FD
-        | 0x102E0
-        | 0x10376..=0x1037A
-        | 0x10A01..=0x10A03
-        | 0x10A05..=0x10A06
-        | 0x10A0C..=0x10A0F
-        | 0x10A38..=0x10A3A
-        | 0x10A3F
-        | 0x10AE5..=0x10AE6
-        | 0x16AF0..=0x16AF4
-        | 0x16B30..=0x16B36
-        | 0x16F8F..=0x16F92
-        | 0x1BC9D..=0x1BC9E
-        | 0x1D167..=0x1D169
-        | 0x1D17B..=0x1D182
-        | 0x1D185..=0x1D18B
-        | 0x1D1AA..=0x1D1AD
-        | 0x1D242..=0x1D244
-        | 0x1DA00..=0x1DA36
-        | 0x1DA3B..=0x1DA6C
-        | 0x1DA75
-        | 0x1DA84
-        | 0x1DA9B..=0x1DA9F
-        | 0x1DAA1..=0x1DAAF
-        | 0x1E8D0..=0x1E8D6
-        | 0xE0100..=0xE01EF
-    )
+    if cp < 0x0300 || cp > 0xE01EF {
+        return false;
+    }
+    let mut lo = 0usize;
+    let mut hi = COMBINING_MARK_RANGES.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (start, end) = COMBINING_MARK_RANGES[mid];
+        if cp < start {
+            hi = mid;
+        } else if cp > end {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    false
 }
 
 impl From<FaceParsingError> for ShaperError {
@@ -478,48 +340,42 @@ fn collect_gsub_lookup_indices(face: &Face<'_>, tags: &[&[u8; 4]]) -> Vec<u16> {
     lookup_indices
 }
 
-/// True when any GSUB `liga`/`clig` ligature rule starting with glyph `first` has trailing
-/// components matching `glyphs[start..]` (i.e. the code-point sequence would shape into one
-/// ligature glyph whose advance this shaper never reads).
-fn has_ligature_match(face: &Face<'_>, lookups: &[u16], glyphs: &[GlyphId], start: usize) -> bool {
-    let Some(gsub) = face.tables().gsub else {
+/// True when a single GSUB ligature subtable has a rule starting at `start` whose trailing
+/// components match `glyphs[start + 1..]`.
+fn ligature_subtable_matches(
+    lig: &LigatureSubstitution<'_>,
+    glyphs: &[GlyphId],
+    start: usize,
+) -> bool {
+    let first = glyphs[start];
+    let Some(set_index) = lig.coverage.get(first) else {
         return false;
     };
-    let first = glyphs[start];
-    for &lookup_idx in lookups {
-        let Some(lookup) = gsub.lookups.get(lookup_idx) else {
+    let Some(set) = lig.ligature_sets.get(set_index) else {
+        return false;
+    };
+    for record in set.into_iter() {
+        let components = record.components;
+        if components.is_empty() {
             continue;
-        };
-        for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
-            let SubstitutionSubtable::Ligature(lig) = subtable else {
-                continue;
+        }
+        let mut pos = start + 1;
+        let mut matches = true;
+        for i in 0..components.len() {
+            let Some(component) = components.get(i) else {
+                matches = false;
+                break;
             };
-            let Some(set_index) = lig.coverage.get(first) else {
-                continue;
-            };
-            let Some(set) = lig.ligature_sets.get(set_index) else {
-                continue;
-            };
-            for record in set.into_iter() {
-                let comps: Vec<GlyphId> = record.components.into_iter().collect();
-                if comps.is_empty() {
-                    continue;
-                }
-                let mut pos = start + 1;
-                let mut matches = true;
-                for component in comps {
-                    match glyphs.get(pos) {
-                        Some(&g) if g == component => pos += 1,
-                        _ => {
-                            matches = false;
-                            break;
-                        }
-                    }
-                }
-                if matches {
-                    return true;
+            match glyphs.get(pos) {
+                Some(&g) if g == component => pos += 1,
+                _ => {
+                    matches = false;
+                    break;
                 }
             }
+        }
+        if matches {
+            return true;
         }
     }
     false
@@ -529,212 +385,216 @@ fn coverage_contains(coverage: &Coverage<'_>, glyph: GlyphId) -> bool {
     coverage.get(glyph).is_some()
 }
 
-/// True when a GSUB contextual / chained contextual rule (format conventions shared by
-/// ContextLookup and ChainedContextLookup via the glyph/class/coverage matchers below) or a
-/// reverse-chaining single substitution matches at position `start`.
-fn has_contextual_match(
-    face: &Face<'_>,
+/// True when any GSUB `liga`/`clig` ligature rule starting with glyph `first` has trailing
+/// components matching `glyphs[start..]` (i.e. the code-point sequence would shape into one
+/// ligature glyph whose advance this shaper never reads). Fallback scan used when a glyph's
+/// candidate list overflowed.
+fn has_ligature_match(
+    gsub: &LayoutTable<'_>,
     lookups: &[u16],
     glyphs: &[GlyphId],
     start: usize,
 ) -> bool {
-    let Some(gsub) = face.tables().gsub else {
-        return false;
-    };
-    use ttf_parser::opentype_layout::{ChainedContextLookup, ContextLookup};
-    let first = glyphs[start];
     for &lookup_idx in lookups {
         let Some(lookup) = gsub.lookups.get(lookup_idx) else {
             continue;
         };
         for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
-            match subtable {
-                SubstitutionSubtable::Context(ctx) => {
-                    let hit = match &ctx {
-                        ContextLookup::Format1 { coverage, sets } => {
-                            coverage_contains(coverage, first)
-                                && sets.get(coverage.get(first).unwrap_or(0)).is_some_and(|set| {
-                                    set.into_iter().any(|rule| {
-                                        glyph_seq_matches(rule.input.into_iter(), glyphs, start)
-                                    })
-                                })
-                        }
-                        ContextLookup::Format2 {
-                            coverage,
-                            classes,
-                            sets,
-                        } => {
-                            coverage_contains(coverage, first)
-                                && sets
-                                    .get(classes.get(first))
-                                    .is_some_and(|set| {
-                                        set.into_iter().any(|rule| {
-                                            class_seq_matches(
-                                                rule.input.into_iter(),
-                                                classes,
-                                                glyphs,
-                                                start,
-                                            )
-                                        })
-                                    })
-                        }
-                        ContextLookup::Format3 {
-                            coverage,
-                            coverages,
-                            lookups: _,
-                        } => {
-                            if !coverage_contains(coverage, first) {
-                                false
-                            } else {
-                                let mut pos = start + 1;
-                                let mut ok = true;
-                                for i in 0..coverages.len() {
-                                    let Some(cov) = coverages.get(i) else {
-                                        ok = false;
-                                        break;
-                                    };
-                                    match glyphs.get(pos) {
-                                        Some(&g) if cov.contains(g) => pos += 1,
-                                        _ => {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                ok
-                            }
-                        }
-                    };
-                    if hit {
-                        return true;
-                    }
+            if let SubstitutionSubtable::Ligature(lig) = subtable {
+                if ligature_subtable_matches(&lig, glyphs, start) {
+                    return true;
                 }
-                SubstitutionSubtable::ChainContext(chain) => {
-                    let hit = match &chain {
-                        ChainedContextLookup::Format1 { coverage, sets } => {
-                            coverage_contains(coverage, first)
-                                && sets.get(coverage.get(first).unwrap_or(0)).is_some_and(|set| {
-                                    set.into_iter().any(|rule| {
-                                        let input_len = rule.input.len() as usize;
-                                        backtrack_glyph_matches(
-                                            rule.backtrack.into_iter(),
-                                            glyphs,
-                                            start,
-                                        ) && glyph_seq_matches(
-                                            rule.input.into_iter(),
-                                            glyphs,
-                                            start,
-                                        ) && seq_after_matches(
-                                            rule.lookahead.into_iter(),
-                                            glyphs,
-                                            start + 1 + input_len,
-                                        )
-                                    })
-                                })
-                        }
-                        ChainedContextLookup::Format2 {
-                            coverage,
-                            backtrack_classes,
-                            input_classes,
-                            lookahead_classes,
-                            sets,
-                        } => {
-                            coverage_contains(coverage, first)
-                                && sets
-                                    .get(input_classes.get(first))
-                                    .is_some_and(|set| {
-                                        set.into_iter().any(|rule| {
-                                            let input_len = rule.input.len() as usize;
-                                            backtrack_class_matches(
-                                                rule.backtrack.into_iter(),
-                                                backtrack_classes,
-                                                glyphs,
-                                                start,
-                                            ) && class_seq_matches(
-                                                rule.input.into_iter(),
-                                                input_classes,
-                                                glyphs,
-                                                start,
-                                            ) && class_after_matches(
-                                                rule.lookahead.into_iter(),
-                                                lookahead_classes,
-                                                glyphs,
-                                                start + 1 + input_len,
-                                            )
-                                        })
-                                    })
-                        }
-                        ChainedContextLookup::Format3 {
-                            coverage,
-                            backtrack_coverages,
-                            input_coverages,
-                            lookahead_coverages,
-                            lookups: _,
-                        } => {
-                            if !coverage_contains(coverage, first) {
-                                false
-                            } else {
-                                let mut ok = true;
-                                for i in 0..backtrack_coverages.len() {
-                                    let pos = start.checked_sub((backtrack_coverages.len() - i) as usize);
-                                    let Some(cov) = backtrack_coverages.get(i) else {
-                                        ok = false;
-                                        break;
-                                    };
-                                    match pos.and_then(|p| glyphs.get(p)) {
-                                        Some(&g) if cov.contains(g) => {}
-                                        _ => {
-                                            ok = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if ok {
-                                    let mut pos = start + 1;
-                                    for i in 0..input_coverages.len() {
-                                        let Some(cov) = input_coverages.get(i) else {
-                                            ok = false;
-                                            break;
-                                        };
-                                        match glyphs.get(pos) {
-                                            Some(&g) if cov.contains(g) => pos += 1,
-                                            _ => {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if ok {
-                                    let mut pos = start + 1 + input_coverages.len() as usize;
-                                    for i in 0..lookahead_coverages.len() {
-                                        let Some(cov) = lookahead_coverages.get(i) else {
-                                            ok = false;
-                                            break;
-                                        };
-                                        match glyphs.get(pos) {
-                                            Some(&g) if cov.contains(g) => pos += 1,
-                                            _ => {
-                                                ok = false;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                ok
-                            }
-                        }
-                    };
-                    if hit {
-                        return true;
-                    }
+            }
+        }
+    }
+    false
+}
+
+fn context_lookup_matches(
+    ctx: &ContextLookup<'_>,
+    glyphs: &[GlyphId],
+    start: usize,
+) -> bool {
+    let first = glyphs[start];
+    match ctx {
+        ContextLookup::Format1 { coverage, sets } => {
+            coverage_contains(coverage, first)
+                && sets
+                    .get(coverage.get(first).unwrap_or(0))
+                    .is_some_and(|set| {
+                        set.into_iter().any(|rule| {
+                            glyph_seq_matches(rule.input.into_iter(), glyphs, start)
+                        })
+                    })
+        }
+        ContextLookup::Format2 {
+            coverage,
+            classes,
+            sets,
+        } => coverage_contains(coverage, first)
+            && sets.get(classes.get(first)).is_some_and(|set| {
+                set.into_iter().any(|rule| {
+                    class_seq_matches(rule.input.into_iter(), classes, glyphs, start)
+                })
+            }),
+        ContextLookup::Format3 {
+            coverage,
+            coverages,
+            lookups: _,
+        } => {
+            if !coverage_contains(coverage, first) {
+                return false;
+            }
+            let mut pos = start + 1;
+            for i in 0..coverages.len() {
+                let Some(cov) = coverages.get(i) else {
+                    return false;
+                };
+                match glyphs.get(pos) {
+                    Some(&g) if cov.contains(g) => pos += 1,
+                    _ => return false,
                 }
-                SubstitutionSubtable::ReverseChainSingle(rev) => {
-                    if rev.coverage.get(first).is_some() {
-                        return true;
-                    }
+            }
+            true
+        }
+    }
+}
+
+fn chained_context_lookup_matches(
+    chain: &ChainedContextLookup<'_>,
+    glyphs: &[GlyphId],
+    start: usize,
+) -> bool {
+    let first = glyphs[start];
+    match chain {
+        ChainedContextLookup::Format1 { coverage, sets } => {
+            coverage_contains(coverage, first)
+                && sets
+                    .get(coverage.get(first).unwrap_or(0))
+                    .is_some_and(|set| {
+                        set.into_iter().any(|rule| {
+                            let input_len = rule.input.len() as usize;
+                            backtrack_glyph_matches(rule.backtrack, glyphs, start)
+                                && glyph_seq_matches(rule.input.into_iter(), glyphs, start)
+                                && seq_after_matches(
+                                    rule.lookahead.into_iter(),
+                                    glyphs,
+                                    start + 1 + input_len,
+                                )
+                        })
+                    })
+        }
+        ChainedContextLookup::Format2 {
+            coverage,
+            backtrack_classes,
+            input_classes,
+            lookahead_classes,
+            sets,
+        } => {
+            coverage_contains(coverage, first)
+                && sets
+                    .get(input_classes.get(first))
+                    .is_some_and(|set| {
+                        set.into_iter().any(|rule| {
+                            let input_len = rule.input.len() as usize;
+                            backtrack_class_matches(
+                                rule.backtrack,
+                                backtrack_classes,
+                                glyphs,
+                                start,
+                            ) && class_seq_matches(
+                                rule.input.into_iter(),
+                                input_classes,
+                                glyphs,
+                                start,
+                            ) && class_after_matches(
+                                rule.lookahead.into_iter(),
+                                lookahead_classes,
+                                glyphs,
+                                start + 1 + input_len,
+                            )
+                        })
+                    })
+        }
+        ChainedContextLookup::Format3 {
+            coverage,
+            backtrack_coverages,
+            input_coverages,
+            lookahead_coverages,
+            lookups: _,
+        } => {
+            if !coverage_contains(coverage, first) {
+                return false;
+            }
+            for i in 0..backtrack_coverages.len() {
+                let pos = start.checked_sub((backtrack_coverages.len() - i) as usize);
+                let Some(cov) = backtrack_coverages.get(i) else {
+                    return false;
+                };
+                match pos.and_then(|p| glyphs.get(p)) {
+                    Some(&g) if cov.contains(g) => {}
+                    _ => return false,
                 }
-                _ => {}
+            }
+            let mut pos = start + 1;
+            for i in 0..input_coverages.len() {
+                let Some(cov) = input_coverages.get(i) else {
+                    return false;
+                };
+                match glyphs.get(pos) {
+                    Some(&g) if cov.contains(g) => pos += 1,
+                    _ => return false,
+                }
+            }
+            let mut pos = start + 1 + input_coverages.len() as usize;
+            for i in 0..lookahead_coverages.len() {
+                let Some(cov) = lookahead_coverages.get(i) else {
+                    return false;
+                };
+                match glyphs.get(pos) {
+                    Some(&g) if cov.contains(g) => pos += 1,
+                    _ => return false,
+                }
+            }
+            true
+        }
+    }
+}
+
+fn contextual_subtable_matches(
+    subtable: &SubstitutionSubtable<'_>,
+    glyphs: &[GlyphId],
+    start: usize,
+) -> bool {
+    match subtable {
+        SubstitutionSubtable::Context(ctx) => context_lookup_matches(ctx, glyphs, start),
+        SubstitutionSubtable::ChainContext(chain) => {
+            chained_context_lookup_matches(chain, glyphs, start)
+        }
+        SubstitutionSubtable::ReverseChainSingle(rev) => {
+            rev.coverage.get(glyphs[start]).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// True when a GSUB contextual / chained contextual rule (format conventions shared by
+/// ContextLookup and ChainedContextLookup via the glyph/class/coverage matchers below) or a
+/// reverse-chaining single substitution matches at position `start`. Fallback scan used when a
+/// glyph's candidate list overflowed.
+fn has_contextual_match(
+    gsub: &LayoutTable<'_>,
+    lookups: &[u16],
+    glyphs: &[GlyphId],
+    start: usize,
+) -> bool {
+    for &lookup_idx in lookups {
+        let Some(lookup) = gsub.lookups.get(lookup_idx) else {
+            continue;
+        };
+        for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
+            if contextual_subtable_matches(&subtable, glyphs, start) {
+                return true;
             }
         }
     }
@@ -773,15 +633,18 @@ fn class_seq_matches(
 }
 
 fn backtrack_glyph_matches(
-    backtrack: impl Iterator<Item = u16>,
+    backtrack: LazyArray16<'_, u16>,
     glyphs: &[GlyphId],
     start: usize,
 ) -> bool {
-    let wants: Vec<u16> = backtrack.collect();
-    for (i, want) in wants.iter().enumerate() {
-        let pos = start.checked_sub(wants.len() - i);
+    let len = backtrack.len() as usize;
+    for i in 0..len {
+        let Some(want) = backtrack.get(i as u16) else {
+            return false;
+        };
+        let pos = start.checked_sub(len - i);
         match pos.and_then(|p| glyphs.get(p)) {
-            Some(g) if g.0 == *want => {}
+            Some(g) if g.0 == want => {}
             _ => return false,
         }
     }
@@ -789,16 +652,19 @@ fn backtrack_glyph_matches(
 }
 
 fn backtrack_class_matches(
-    backtrack: impl Iterator<Item = u16>,
+    backtrack: LazyArray16<'_, u16>,
     classes: &ClassDefinition<'_>,
     glyphs: &[GlyphId],
     start: usize,
 ) -> bool {
-    let wants: Vec<u16> = backtrack.collect();
-    for (i, want) in wants.iter().enumerate() {
-        let pos = start.checked_sub(wants.len() - i);
+    let len = backtrack.len() as usize;
+    for i in 0..len {
+        let Some(want) = backtrack.get(i as u16) else {
+            return false;
+        };
+        let pos = start.checked_sub(len - i);
         match pos.and_then(|p| glyphs.get(p)) {
-            Some(&g) if classes.get(g) == *want => {}
+            Some(&g) if classes.get(g) == want => {}
             _ => return false,
         }
     }
@@ -944,9 +810,302 @@ fn kern_in_face(
     }
 }
 
-#[derive(Debug)]
+const ADVANCE_CACHE_CAPACITY: usize = 1024;
+const KERN_CACHE_CAPACITY: usize = 512;
+const BBOX_CACHE_CAPACITY: usize = 256;
+
+#[derive(Clone, Copy)]
+struct CacheSlot<V> {
+    key: u64,
+    value: V,
+}
+
+/// Fixed-capacity open-addressed cache keyed by a non-zero `u64` (`0` means empty slot).
+/// Lookups and inserts are bounded by `capacity`; when the load reaches 75% the table is reset
+/// so memory stays flat and probing can never loop on a full table.
+struct OpenCache<V: Copy + Default> {
+    capacity: usize,
+    max_load: usize,
+    len: usize,
+    slots: Vec<CacheSlot<V>>,
+}
+
+#[inline]
+fn mix_cache_key(key: u64) -> u32 {
+    let mut x = (key as u32) ^ (((key >> 32) as u32).rotate_left(16));
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7FEB_352D);
+    x ^= x >> 15;
+    x
+}
+
+impl<V: Copy + Default> OpenCache<V> {
+    fn new(capacity: usize) -> Self {
+        debug_assert!(capacity.is_power_of_two());
+        Self {
+            capacity,
+            max_load: capacity - capacity / 4,
+            len: 0,
+            slots: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: u64) -> Option<V> {
+        if self.slots.is_empty() || key == 0 {
+            return None;
+        }
+        let mask = self.capacity - 1;
+        let mut idx = (mix_cache_key(key) as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.key == key {
+                return Some(slot.value);
+            }
+            if slot.key == 0 {
+                return None;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: u64, value: V) {
+        if key == 0 {
+            return;
+        }
+        if self.slots.is_empty() {
+            self.slots = vec![
+                CacheSlot {
+                    key: 0,
+                    value: V::default(),
+                };
+                self.capacity
+            ];
+        }
+        if self.len >= self.max_load {
+            for slot in self.slots.iter_mut() {
+                slot.key = 0;
+            }
+            self.len = 0;
+        }
+        let mask = self.capacity - 1;
+        let mut idx = (mix_cache_key(key) as usize) & mask;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.key == key {
+                slot.value = value;
+                return;
+            }
+            if slot.key == 0 {
+                *slot = CacheSlot { key, value };
+                self.len += 1;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BboxCacheValue {
+    code: i32,
+    rect: [f32; 4],
+}
+
+struct QueryCaches {
+    advance: OpenCache<f32>,
+    kern: OpenCache<f32>,
+    bbox: OpenCache<BboxCacheValue>,
+}
+
+impl QueryCaches {
+    fn new() -> Self {
+        Self {
+            advance: OpenCache::new(ADVANCE_CACHE_CAPACITY),
+            kern: OpenCache::new(KERN_CACHE_CAPACITY),
+            bbox: OpenCache::new(BBOX_CACHE_CAPACITY),
+        }
+    }
+}
+
+#[inline]
+fn cached_advance(
+    face: &Face<'_>,
+    units_per_em: u32,
+    font_size_px: f32,
+    cache: &mut OpenCache<f32>,
+    code_point: u32,
+) -> f32 {
+    let key = u64::from(code_point) + 1;
+    if let Some(value) = cache.get(key) {
+        return value;
+    }
+    let value = advance_in_face(face, units_per_em, font_size_px, code_point);
+    cache.insert(key, value);
+    value
+}
+
+#[inline]
+fn bbox_from_cache(value: BboxCacheValue) -> Result<[f32; 4], GlyphBBoxCode> {
+    match value.code {
+        0 => Ok(value.rect),
+        2 => Err(GlyphBBoxCode::NoGlyph),
+        _ => Err(GlyphBBoxCode::NoOutline),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GsubSubtableRef {
+    lookup_idx: u16,
+    subtable_idx: u16,
+}
+
+const GLYPH_CANDIDATE_BUCKETS: usize = 128;
+const GLYPH_CANDIDATE_WAYS: usize = 2;
+const MAX_CANDIDATES_PER_GLYPH: usize = 1024;
+
+#[derive(Default)]
+struct GlyphCandidates {
+    glyph: u16,
+    overflowed: bool,
+    liga: Vec<GsubSubtableRef>,
+    ctx: Vec<GsubSubtableRef>,
+}
+
+/// Two-way set-associative per-glyph cache of GSUB subtables whose coverage contains that first
+/// glyph.
+///
+/// `has_ligature_match`/`has_contextual_match` used to walk every collected lookup subtable and
+/// re-parse its coverage for every sequence position (e.g. 42 lookups / 134 subtables per start
+/// on Arial). Caching the covered subtable references per glyph reduces a repeated
+/// `check_supported_shaping_glyphs` call to only the handful of subtables that can match; the
+/// second way keeps adjacent glyph ids from evicting each other on every position.
+struct GlyphCandidateCache {
+    slots: Vec<[Option<GlyphCandidates>; GLYPH_CANDIDATE_WAYS]>,
+}
+
+impl GlyphCandidateCache {
+    fn new() -> Self {
+        Self { slots: Vec::new() }
+    }
+}
+
+fn build_glyph_candidates(
+    gsub: &LayoutTable<'_>,
+    liga_lookups: &[u16],
+    ctx_lookups: &[u16],
+    glyph: GlyphId,
+) -> GlyphCandidates {
+    let mut out = GlyphCandidates {
+        glyph: glyph.0,
+        overflowed: false,
+        liga: Vec::new(),
+        ctx: Vec::new(),
+    };
+    let mut total = 0usize;
+    'build: {
+        for &lookup_idx in liga_lookups {
+            let Some(lookup) = gsub.lookups.get(lookup_idx) else {
+                continue;
+            };
+            let mut subtable_idx: u16 = 0;
+            for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
+                if matches!(subtable, SubstitutionSubtable::Ligature(_))
+                    && subtable.coverage().get(glyph).is_some()
+                {
+                    total += 1;
+                    if total > MAX_CANDIDATES_PER_GLYPH {
+                        out.overflowed = true;
+                        out.liga.clear();
+                        out.ctx.clear();
+                        break 'build;
+                    }
+                    out.liga.push(GsubSubtableRef {
+                        lookup_idx,
+                        subtable_idx,
+                    });
+                }
+                subtable_idx = subtable_idx.saturating_add(1);
+            }
+        }
+        for &lookup_idx in ctx_lookups {
+            let Some(lookup) = gsub.lookups.get(lookup_idx) else {
+                continue;
+            };
+            let mut subtable_idx: u16 = 0;
+            for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
+                let is_contextual = matches!(
+                    subtable,
+                    SubstitutionSubtable::Context(_)
+                        | SubstitutionSubtable::ChainContext(_)
+                        | SubstitutionSubtable::ReverseChainSingle(_)
+                );
+                if is_contextual && subtable.coverage().get(glyph).is_some() {
+                    total += 1;
+                    if total > MAX_CANDIDATES_PER_GLYPH {
+                        out.overflowed = true;
+                        out.liga.clear();
+                        out.ctx.clear();
+                        break 'build;
+                    }
+                    out.ctx.push(GsubSubtableRef {
+                        lookup_idx,
+                        subtable_idx,
+                    });
+                }
+                subtable_idx = subtable_idx.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+fn ensure_glyph_candidates<'a>(
+    cache: &'a mut GlyphCandidateCache,
+    gsub: &LayoutTable<'_>,
+    liga_lookups: &[u16],
+    ctx_lookups: &[u16],
+    glyph: GlyphId,
+) -> &'a GlyphCandidates {
+    if cache.slots.is_empty() {
+        cache.slots.resize_with(GLYPH_CANDIDATE_BUCKETS, || [None, None]);
+    }
+    let bucket_idx = (mix_cache_key(u64::from(glyph.0)) as usize) & (GLYPH_CANDIDATE_BUCKETS - 1);
+    let hit_way = (0..GLYPH_CANDIDATE_WAYS).find(|&way| match &cache.slots[bucket_idx][way] {
+        Some(cands) => cands.glyph == glyph.0,
+        None => false,
+    });
+    if let Some(way) = hit_way {
+        return cache.slots[bucket_idx][way].as_ref().expect("checked Some");
+    }
+    let built = build_glyph_candidates(gsub, liga_lookups, ctx_lookups, glyph);
+    let victim = if cache.slots[bucket_idx][0].is_none() {
+        0
+    } else if cache.slots[bucket_idx][1].is_none() {
+        1
+    } else {
+        1
+    };
+    let cands = cache.slots[bucket_idx][victim].get_or_insert_with(GlyphCandidates::default);
+    cands.glyph = built.glyph;
+    cands.overflowed = built.overflowed;
+    cands.liga = built.liga;
+    cands.ctx = built.ctx;
+    cands
+}
+
+/// Cached metrics for one parsed face at one font size.
+///
+/// The parsed `ttf_parser::Face` is retained for the lifetime of the value so queries
+/// (`advance_of`, `kern_of`, `glyph_bbox`, `fill_advances`, `check_supported_shaping`) do not
+/// re-run table screening and table parsing on every call. Per-code-point results are memoized
+/// in bounded caches; a new `FaceMetrics::parse` replaces the caches wholesale.
 pub struct FaceMetrics {
-    font_bytes: Vec<u8>,
+    // `face` borrows `font_bytes`'s heap allocation: declared first so it is dropped before
+    // `font_bytes` is freed. `font_bytes` is a `Box<[u8]>` whose heap buffer does not move when
+    // the struct is moved, and its bytes are never mutated after construction.
+    face: Face<'static>,
+    font_bytes: Box<[u8]>,
     font_hash: u32,
     face_index: u32,
     units_per_em: u32,
@@ -957,6 +1116,19 @@ pub struct FaceMetrics {
     gpos_kern_lookups: Vec<u16>,
     gsub_liga_lookups: Vec<u16>,
     gsub_context_lookups: Vec<u16>,
+    caches: RefCell<QueryCaches>,
+    gsub_candidates: RefCell<GlyphCandidateCache>,
+}
+
+impl std::fmt::Debug for FaceMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FaceMetrics")
+            .field("font_hash", &self.font_hash)
+            .field("face_index", &self.face_index)
+            .field("units_per_em", &self.units_per_em)
+            .field("font_size_px", &self.font_size_px)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FaceMetrics {
@@ -964,7 +1136,8 @@ impl FaceMetrics {
         if !font_size_px.is_finite() || font_size_px < 0.0 {
             return Err(ShaperError::InvalidFontSize);
         }
-        let face = crate::safety::parse_face(bytes, face_index)?;
+        let font_bytes: Box<[u8]> = bytes.to_vec().into_boxed_slice();
+        let face = crate::safety::parse_face(&font_bytes, face_index)?;
         check_cmap_unicode_formats(&face)?;
         let units_per_em = face.units_per_em();
         if units_per_em == 0 {
@@ -972,10 +1145,10 @@ impl FaceMetrics {
         }
 
         let hhea = face.tables().hhea;
-        let font_hash = fnv1a_32(bytes);
+        let font_hash = fnv1a_32(&font_bytes);
         let gpos_kern_lookups = if face.tables().gpos.is_some() {
             crate::safety::filter_safe_gpos_pair_lookups(
-                crate::safety::raw_table_bytes(bytes, face_index, b"GPOS"),
+                crate::safety::raw_table_bytes(&font_bytes, face_index, b"GPOS"),
                 collect_gpos_kern_lookups(&face),
             )
         } else {
@@ -985,8 +1158,15 @@ impl FaceMetrics {
         let gsub_context_lookups =
             collect_gsub_lookup_indices(&face, &[b"ccmp", b"locl", b"rlig", b"dist", b"abvm", b"blwm"]);
 
+        // SAFETY: `face` borrows only from `font_bytes`'s heap allocation. That allocation is
+        // owned by the `Box<[u8]>` moved into `Self` (a `Box` move does not move the heap
+        // buffer), the bytes are never mutated afterwards, and `face` is declared before
+        // `font_bytes` so it is dropped first.
+        let face: Face<'static> = unsafe { std::mem::transmute(face) };
+
         Ok(Self {
-            font_bytes: bytes.to_vec(),
+            face,
+            font_bytes,
             font_hash,
             face_index,
             units_per_em: u32::from(units_per_em),
@@ -997,6 +1177,8 @@ impl FaceMetrics {
             gpos_kern_lookups,
             gsub_liga_lookups,
             gsub_context_lookups,
+            caches: RefCell::new(QueryCaches::new()),
+            gsub_candidates: RefCell::new(GlyphCandidateCache::new()),
         })
     }
 
@@ -1031,10 +1213,14 @@ impl FaceMetrics {
     }
 
     pub fn advance_of(&self, code_point: u32) -> f32 {
-        match crate::safety::parse_face(&self.font_bytes, self.face_index) {
-            Ok(face) => advance_in_face(&face, self.units_per_em, self.font_size_px, code_point),
-            Err(_) => 0.0,
-        }
+        let mut caches = self.caches.borrow_mut();
+        cached_advance(
+            &self.face,
+            self.units_per_em,
+            self.font_size_px,
+            &mut caches.advance,
+            code_point,
+        )
     }
 
     /// Glyph ink bounding box for `code_point` in font units (y positive up):
@@ -1048,18 +1234,35 @@ impl FaceMetrics {
     /// [`GlyphBBoxCode::NoGlyph`] (ttf-parser's format-4 `idRangeOffset == 0` path can yield
     /// `Some(GlyphId(0))` for the mandatory `U+FFFF` sentinel and for wrap-to-0 deltas).
     pub fn glyph_bbox(&self, code_point: u32) -> Result<[f32; 4], GlyphBBoxCode> {
-        let Ok(face) = crate::safety::parse_face(&self.font_bytes, self.face_index) else {
-            return Err(GlyphBBoxCode::NoFace);
+        let key = u64::from(code_point) + 1;
+        if let Some(cached) = self.caches.borrow_mut().bbox.get(key) {
+            return bbox_from_cache(cached);
+        }
+        let result = self.glyph_bbox_uncached(code_point);
+        let cached = match result {
+            Ok(rect) => BboxCacheValue { code: 0, rect },
+            Err(code) => BboxCacheValue {
+                code: code.code(),
+                rect: [0.0; 4],
+            },
         };
+        self.caches.borrow_mut().bbox.insert(key, cached);
+        result
+    }
+
+    fn glyph_bbox_uncached(&self, code_point: u32) -> Result<[f32; 4], GlyphBBoxCode> {
         let Some(ch) = char::from_u32(code_point) else {
             return Err(GlyphBBoxCode::NoGlyph);
         };
-        let Some(glyph) = face.glyph_index(ch).filter(|g| g.0 != 0) else {
+        let Some(glyph) = self.face.glyph_index(ch).filter(|g| g.0 != 0) else {
             return Err(GlyphBBoxCode::NoGlyph);
         };
-        let Some(rect) =
-            crate::safety::safe_glyph_bounding_box(&self.font_bytes, self.face_index, &face, glyph)
-        else {
+        let Some(rect) = crate::safety::safe_glyph_bounding_box(
+            &self.font_bytes,
+            self.face_index,
+            &self.face,
+            glyph,
+        ) else {
             return Err(GlyphBBoxCode::NoOutline);
         };
         Ok([
@@ -1071,17 +1274,28 @@ impl FaceMetrics {
     }
 
     pub fn kern_of(&self, left_cp: u32, right_cp: u32) -> f32 {
-        match crate::safety::parse_face(&self.font_bytes, self.face_index) {
-            Ok(face) => kern_in_face(
-                &face,
-                &self.gpos_kern_lookups,
-                self.units_per_em,
-                self.font_size_px,
-                left_cp,
-                right_cp,
-            ),
-            Err(_) => 0.0,
+        if is_combining_mark_or_variation_selector(left_cp)
+            || is_combining_mark_or_variation_selector(right_cp)
+        {
+            return 0.0;
         }
+        if char::from_u32(left_cp).is_none() || char::from_u32(right_cp).is_none() {
+            return 0.0;
+        }
+        let key = ((u64::from(left_cp) + 1) << 32) | u64::from(right_cp);
+        if let Some(value) = self.caches.borrow_mut().kern.get(key) {
+            return value;
+        }
+        let value = kern_in_face(
+            &self.face,
+            &self.gpos_kern_lookups,
+            self.units_per_em,
+            self.font_size_px,
+            left_cp,
+            right_cp,
+        );
+        self.caches.borrow_mut().kern.insert(key, value);
+        value
     }
 
     /// Sequence-level honesty check: [`ShapingCode::Ok`] only when every glyph of the
@@ -1089,31 +1303,86 @@ impl FaceMetrics {
     /// GSUB ligature or contextual rule means the shaped glyph differs, so callers must not
     /// present the summed plain advances as the shaped width.
     pub fn check_supported_shaping(&self, code_points: &[u32]) -> ShapingCode {
-        if code_points.len() < 2
-            || (self.gsub_liga_lookups.is_empty() && self.gsub_context_lookups.is_empty())
-        {
+        if code_points.len() < 2 || !self.has_gsub_rules() {
             return ShapingCode::Ok;
         }
-        let Ok(face) = crate::safety::parse_face(&self.font_bytes, self.face_index) else {
-            return ShapingCode::Ok;
-        };
         let mut glyphs = Vec::with_capacity(code_points.len());
         for &cp in code_points {
-            match char::from_u32(cp) {
-                Some(ch) => glyphs.push(face.glyph_index(ch).unwrap_or(GlyphId(0))),
-                None => glyphs.push(GlyphId(0)),
-            }
+            glyphs.push(self.glyph_for_code_point(cp));
         }
+        self.check_supported_shaping_glyphs(&glyphs)
+    }
+
+    #[inline]
+    pub(crate) fn has_gsub_rules(&self) -> bool {
+        !self.gsub_liga_lookups.is_empty() || !self.gsub_context_lookups.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn glyph_for_code_point(&self, cp: u32) -> GlyphId {
+        match char::from_u32(cp) {
+            Some(ch) => self.face.glyph_index(ch).unwrap_or(GlyphId(0)),
+            None => GlyphId(0),
+        }
+    }
+
+    pub(crate) fn check_supported_shaping_glyphs(&self, glyphs: &[GlyphId]) -> ShapingCode {
+        if glyphs.len() < 2 || !self.has_gsub_rules() {
+            return ShapingCode::Ok;
+        }
+        let Some(gsub) = self.face.tables().gsub else {
+            return ShapingCode::Ok;
+        };
+        let mut cache = self.gsub_candidates.borrow_mut();
         for start in 0..glyphs.len() {
-            if !self.gsub_liga_lookups.is_empty()
-                && has_ligature_match(&face, &self.gsub_liga_lookups, &glyphs, start)
-            {
-                return ShapingCode::UnsupportedLigature;
+            let first = glyphs[start];
+            let candidates = ensure_glyph_candidates(
+                &mut cache,
+                &gsub,
+                &self.gsub_liga_lookups,
+                &self.gsub_context_lookups,
+                first,
+            );
+            if candidates.overflowed {
+                if !self.gsub_liga_lookups.is_empty()
+                    && has_ligature_match(&gsub, &self.gsub_liga_lookups, glyphs, start)
+                {
+                    return ShapingCode::UnsupportedLigature;
+                }
+                if !self.gsub_context_lookups.is_empty()
+                    && has_contextual_match(&gsub, &self.gsub_context_lookups, glyphs, start)
+                {
+                    return ShapingCode::UnsupportedContextual;
+                }
+                continue;
             }
-            if !self.gsub_context_lookups.is_empty()
-                && has_contextual_match(&face, &self.gsub_context_lookups, &glyphs, start)
-            {
-                return ShapingCode::UnsupportedContextual;
+            for entry in &candidates.liga {
+                let Some(lookup) = gsub.lookups.get(entry.lookup_idx) else {
+                    continue;
+                };
+                let Some(subtable) =
+                    lookup.subtables.get::<SubstitutionSubtable<'_>>(entry.subtable_idx)
+                else {
+                    continue;
+                };
+                if let SubstitutionSubtable::Ligature(lig) = subtable {
+                    if ligature_subtable_matches(&lig, glyphs, start) {
+                        return ShapingCode::UnsupportedLigature;
+                    }
+                }
+            }
+            for entry in &candidates.ctx {
+                let Some(lookup) = gsub.lookups.get(entry.lookup_idx) else {
+                    continue;
+                };
+                let Some(subtable) =
+                    lookup.subtables.get::<SubstitutionSubtable<'_>>(entry.subtable_idx)
+                else {
+                    continue;
+                };
+                if contextual_subtable_matches(&subtable, glyphs, start) {
+                    return ShapingCode::UnsupportedContextual;
+                }
             }
         }
         ShapingCode::Ok
@@ -1122,17 +1391,34 @@ impl FaceMetrics {
     pub fn fill_advances(&self, code_points: &[u32], out: &mut Vec<f32>) -> u32 {
         out.clear();
         out.reserve(code_points.len());
-        if let Ok(face) = crate::safety::parse_face(&self.font_bytes, self.face_index) {
-            for &cp in code_points {
-                out.push(advance_in_face(
-                    &face,
-                    self.units_per_em,
-                    self.font_size_px,
-                    cp,
-                ));
-            }
-        } else {
-            out.resize(code_points.len(), 0.0);
+        let mut caches = self.caches.borrow_mut();
+        for &cp in code_points {
+            out.push(cached_advance(
+                &self.face,
+                self.units_per_em,
+                self.font_size_px,
+                &mut caches.advance,
+                cp,
+            ));
+        }
+        out.len() as u32
+    }
+
+    /// Same as [`Self::fill_advances`] but decodes LE `u32` code points straight from the shared
+    /// input byte buffer (no intermediate `Vec<u32>` allocation).
+    pub(crate) fn fill_advances_le_bytes(&self, input: &[u8], out: &mut Vec<f32>) -> u32 {
+        out.clear();
+        out.reserve(input.len() / 4);
+        let mut caches = self.caches.borrow_mut();
+        for chunk in input.chunks_exact(4) {
+            let cp = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            out.push(cached_advance(
+                &self.face,
+                self.units_per_em,
+                self.font_size_px,
+                &mut caches.advance,
+                cp,
+            ));
         }
         out.len() as u32
     }
@@ -1348,5 +1634,441 @@ mod m1216_shaper_tests {
         }
         assert_eq!(m.glyph_bbox(0xFFFF), Err(GlyphBBoxCode::NoGlyph));
         assert_eq!(m.glyph_bbox(65), Ok([-20.0, -10.0, 580.0, 720.0]));
+    }
+
+    /// Original M72 `matches!` range list, kept test-only as the oracle for the table-based
+    /// `is_combining_mark_or_variation_selector`.
+    fn combining_mark_matches_reference(cp: u32) -> bool {
+        matches!(cp,
+            0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0711
+            | 0x0730..=0x074A
+            | 0x07A6..=0x07B0
+            | 0x07EB..=0x07F3
+            | 0x07FD
+            | 0x0816..=0x0819
+            | 0x081B..=0x0823
+            | 0x0825..=0x0827
+            | 0x0829..=0x082D
+            | 0x0859..=0x085B
+            | 0x08D3..=0x0902
+            | 0x093A
+            | 0x093C
+            | 0x0941..=0x0948
+            | 0x094D
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981
+            | 0x09BC
+            | 0x09C1..=0x09C4
+            | 0x09CD
+            | 0x09E2..=0x09E3
+            | 0x0A01..=0x0A02
+            | 0x0A3C
+            | 0x0A41..=0x0A42
+            | 0x0A47..=0x0A48
+            | 0x0A4B..=0x0A4D
+            | 0x0A51
+            | 0x0A70..=0x0A71
+            | 0x0A75
+            | 0x0A81..=0x0A82
+            | 0x0ABC
+            | 0x0AC1..=0x0AC5
+            | 0x0AC7..=0x0AC8
+            | 0x0ACD
+            | 0x0AE2..=0x0AE3
+            | 0x0B01
+            | 0x0B3C
+            | 0x0B3F
+            | 0x0B41..=0x0B44
+            | 0x0B4D
+            | 0x0B56
+            | 0x0B62..=0x0B63
+            | 0x0B82
+            | 0x0BC0
+            | 0x0BCD
+            | 0x0C3E..=0x0C40
+            | 0x0C46..=0x0C48
+            | 0x0C4A..=0x0C4D
+            | 0x0C55..=0x0C56
+            | 0x0C62..=0x0C63
+            | 0x0C81
+            | 0x0CBC
+            | 0x0CBF
+            | 0x0CC6
+            | 0x0CCC..=0x0CCD
+            | 0x0CE2..=0x0CE3
+            | 0x0D01
+            | 0x0D41..=0x0D44
+            | 0x0D4D
+            | 0x0D62..=0x0D63
+            | 0x0DCA
+            | 0x0DD2..=0x0DD4
+            | 0x0DD6
+            | 0x0E31
+            | 0x0E34..=0x0E3A
+            | 0x0E47..=0x0E4E
+            | 0x0EB1
+            | 0x0EB4..=0x0EB9
+            | 0x0EBB..=0x0EBC
+            | 0x0EC8..=0x0ECD
+            | 0x0F18..=0x0F19
+            | 0x0F35
+            | 0x0F37
+            | 0x0F39
+            | 0x0F71..=0x0F7E
+            | 0x0F80..=0x0F84
+            | 0x0F86..=0x0F87
+            | 0x0F8D..=0x0F97
+            | 0x0F99..=0x0FBC
+            | 0x0FC6
+            | 0x102D..=0x1030
+            | 0x1032..=0x1037
+            | 0x1039..=0x103A
+            | 0x103D..=0x103E
+            | 0x1058..=0x1059
+            | 0x105E..=0x1060
+            | 0x1071..=0x1074
+            | 0x1082
+            | 0x1085..=0x1086
+            | 0x108D
+            | 0x109D
+            | 0x135D..=0x135F
+            | 0x1712..=0x1714
+            | 0x1732..=0x1734
+            | 0x1752..=0x1753
+            | 0x1772..=0x1773
+            | 0x17B4..=0x17B5
+            | 0x17B7..=0x17BD
+            | 0x17C6
+            | 0x17C9..=0x17D3
+            | 0x17DD
+            | 0x180B..=0x180E
+            | 0x18A9
+            | 0x1920..=0x1922
+            | 0x1927..=0x1928
+            | 0x1932
+            | 0x1939..=0x193B
+            | 0x1A17..=0x1A18
+            | 0x1A1B
+            | 0x1A56
+            | 0x1A58..=0x1A5E
+            | 0x1A60
+            | 0x1A62
+            | 0x1A65..=0x1A6C
+            | 0x1A73..=0x1A7C
+            | 0x1A7F
+            | 0x1AB0..=0x1ABE
+            | 0x1B00..=0x1B03
+            | 0x1B34
+            | 0x1B36..=0x1B3A
+            | 0x1B3C
+            | 0x1B42
+            | 0x1B6B..=0x1B73
+            | 0x1B80..=0x1B81
+            | 0x1BA2..=0x1BA5
+            | 0x1BA8..=0x1BA9
+            | 0x1BAB
+            | 0x1BE6
+            | 0x1BE8..=0x1BE9
+            | 0x1BED
+            | 0x1BEF..=0x1BF1
+            | 0x1C2C..=0x1C33
+            | 0x1C36..=0x1C37
+            | 0x1CD0..=0x1CD2
+            | 0x1CD4..=0x1CE0
+            | 0x1CE2..=0x1CE8
+            | 0x1CED
+            | 0x1CF4
+            | 0x1DC0..=0x1DF5
+            | 0x1DFC..=0x1DFF
+            | 0x20D0..=0x20F0
+            | 0x2CEF..=0x2CF1
+            | 0x2D7F
+            | 0x2DE0..=0x2DFF
+            | 0x302A..=0x302F
+            | 0x3099..=0x309A
+            | 0xA66F..=0xA672
+            | 0xA674..=0xA67D
+            | 0xA69E..=0xA69F
+            | 0xA6F0..=0xA6F1
+            | 0xA802
+            | 0xA806
+            | 0xA80B
+            | 0xA825..=0xA826
+            | 0xA8C4
+            | 0xA8E0..=0xA8F1
+            | 0xA926..=0xA92D
+            | 0xA947..=0xA951
+            | 0xA980..=0xA982
+            | 0xA9B3
+            | 0xA9B6..=0xA9B9
+            | 0xA9BC..=0xA9BD
+            | 0xA9E5
+            | 0xAA29..=0xAA2C
+            | 0xAA31..=0xAA32
+            | 0xAA35..=0xAA36
+            | 0xAA43
+            | 0xAA4C
+            | 0xAA7C
+            | 0xAAB0
+            | 0xAAB2..=0xAAB4
+            | 0xAAB7..=0xAAB8
+            | 0xAABE..=0xAABF
+            | 0xAAC1
+            | 0xAAEC..=0xAAED
+            | 0xAAEF..=0xAAF1
+            | 0xABE5
+            | 0xABE8
+            | 0xABE9
+            | 0xABEC..=0xABED
+            | 0xFB1E
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x101FD
+            | 0x102E0
+            | 0x10376..=0x1037A
+            | 0x10A01..=0x10A03
+            | 0x10A05..=0x10A06
+            | 0x10A0C..=0x10A0F
+            | 0x10A38..=0x10A3A
+            | 0x10A3F
+            | 0x10AE5..=0x10AE6
+            | 0x16AF0..=0x16AF4
+            | 0x16B30..=0x16B36
+            | 0x16F8F..=0x16F92
+            | 0x1BC9D..=0x1BC9E
+            | 0x1D167..=0x1D169
+            | 0x1D17B..=0x1D182
+            | 0x1D185..=0x1D18B
+            | 0x1D1AA..=0x1D1AD
+            | 0x1D242..=0x1D244
+            | 0x1DA00..=0x1DA36
+            | 0x1DA3B..=0x1DA6C
+            | 0x1DA75
+            | 0x1DA84
+            | 0x1DA9B..=0x1DA9F
+            | 0x1DAA1..=0x1DAAF
+            | 0x1E8D0..=0x1E8D6
+            | 0xE0100..=0xE01EF
+        )
+    }
+
+    #[test]
+    fn combining_mark_table_matches_reference_exhaustively() {
+        assert_eq!(COMBINING_MARK_RANGES.len(), 223);
+        for window in COMBINING_MARK_RANGES.windows(2) {
+            assert!(window[0].0 <= window[0].1, "range start > end: {:?}", window[0]);
+            assert!(
+                window[0].1 < window[1].0,
+                "ranges unsorted or overlapping: {:?} then {:?}",
+                window[0],
+                window[1]
+            );
+        }
+        for cp in 0u32..=0x10FFFF {
+            assert_eq!(
+                is_combining_mark_or_variation_selector(cp),
+                combining_mark_matches_reference(cp),
+                "table mismatch at U+{cp:04X}"
+            );
+        }
+        for cp in [0x110000u32, 0x11_0000, 0xFFFF_FFFF, 0xD800, 0xDFFF] {
+            assert_eq!(
+                is_combining_mark_or_variation_selector(cp),
+                combining_mark_matches_reference(cp),
+                "table mismatch at U+{cp:X}"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_gsub_candidates_match_fallback_scan_for_all_sequences() {
+        fn brute_force(m: &FaceMetrics, cps: &[u32]) -> ShapingCode {
+            if cps.len() < 2 || !m.has_gsub_rules() {
+                return ShapingCode::Ok;
+            }
+            let Some(gsub) = m.face.tables().gsub else {
+                return ShapingCode::Ok;
+            };
+            let glyphs: Vec<GlyphId> = cps.iter().map(|&cp| m.glyph_for_code_point(cp)).collect();
+            for start in 0..glyphs.len() {
+                if !m.gsub_liga_lookups.is_empty()
+                    && has_ligature_match(&gsub, &m.gsub_liga_lookups, &glyphs, start)
+                {
+                    return ShapingCode::UnsupportedLigature;
+                }
+                if !m.gsub_context_lookups.is_empty()
+                    && has_contextual_match(&gsub, &m.gsub_context_lookups, &glyphs, start)
+                {
+                    return ShapingCode::UnsupportedContextual;
+                }
+            }
+            ShapingCode::Ok
+        }
+
+        let ttf = fixture::build_minimal_ttf_with_gsub();
+        let m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+        let alphabet = [65u32, 86, 0x4E00, 0x4E01, 0xD800, 0x4E2D];
+        let mut seq = Vec::new();
+        for len in 2..=4usize {
+            let total = alphabet.len().pow(len as u32);
+            for mut n in 0..total {
+                seq.clear();
+                for _ in 0..len {
+                    seq.push(alphabet[n % alphabet.len()]);
+                    n /= alphabet.len();
+                }
+                let expected = brute_force(&m, &seq);
+                let first = m.check_supported_shaping(&seq);
+                let second = m.check_supported_shaping(&seq);
+                assert_eq!(first, expected, "candidate vs fallback for {seq:?}");
+                assert_eq!(second, expected, "cached candidate vs fallback for {seq:?}");
+            }
+        }
+        // Real system font with large GSUB coverage (skipped when unavailable).
+        for path in [
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/calibri.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ] {
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            let Ok(real) = FaceMetrics::parse(&bytes, 0, 16.0) else { continue };
+            for text in [
+                "AVATAR ToWa Rd fi fl ff fi fl",
+                "WAVE AV Ta Va Yo Te 0123",
+                "Score 12345 quick brown fox jumps over the lazy dog",
+            ] {
+                let cps: Vec<u32> = text.chars().map(|ch| ch as u32).collect();
+                let expected = brute_force(&real, &cps);
+                assert_eq!(real.check_supported_shaping(&cps), expected, "{path} {text}");
+                assert_eq!(real.check_supported_shaping(&cps), expected, "{path} cached {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn caches_match_uncached_results_and_stay_bounded() {
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+        let sample: Vec<u32> = (0u32..600)
+            .chain([
+                0x0301, 0xFE0F, 0x4E00, 0x4E01, 0x4E2D, 0x1F600, 0xD800, 0xFFFF, 0x11_0000,
+                u32::MAX,
+            ])
+            .collect();
+
+        let first_adv: Vec<u32> = sample.iter().map(|&cp| m.advance_of(cp).to_bits()).collect();
+        let first_bbox: Vec<Result<[u32; 4], i32>> = sample
+            .iter()
+            .map(|&cp| {
+                m.glyph_bbox(cp)
+                    .map(|rect| rect.map(f32::to_bits))
+                    .map_err(|code| code.code())
+            })
+            .collect();
+        for (i, &cp) in sample.iter().enumerate() {
+            assert_eq!(m.advance_of(cp).to_bits(), first_adv[i], "cached advance U+{cp:X}");
+            let bbox = m
+                .glyph_bbox(cp)
+                .map(|rect| rect.map(f32::to_bits))
+                .map_err(|code| code.code());
+            assert_eq!(bbox, first_bbox[i], "cached bbox U+{cp:X}");
+            let direct = advance_in_face(&m.face, m.units_per_em, m.font_size_px, cp);
+            assert_eq!(first_adv[i], direct.to_bits(), "uncached advance U+{cp:X}");
+        }
+
+        let pairs = [
+            (65u32, 86u32),
+            (86, 65),
+            (65, 65),
+            (0x4E00, 0x4E01),
+            (0, 0),
+            (0, 65),
+            (0xFFFF_FFFF, 0),
+            (0x0301, 65),
+        ];
+        let mut first_kern = Vec::new();
+        for &(left, right) in &pairs {
+            first_kern.push(m.kern_of(left, right).to_bits());
+        }
+        for (i, &(left, right)) in pairs.iter().enumerate() {
+            assert_eq!(m.kern_of(left, right).to_bits(), first_kern[i]);
+            let direct = kern_in_face(
+                &m.face,
+                &m.gpos_kern_lookups,
+                m.units_per_em,
+                m.font_size_px,
+                left,
+                right,
+            );
+            assert_eq!(first_kern[i], direct.to_bits(), "uncached kern ({left},{right})");
+        }
+
+        // Push 3,000 distinct code points and 4,000 distinct pairs through the caches.
+        let many: Vec<u32> = (0u32..3000).map(|i| ((i * 37) % 0x3000) + 0x100).collect();
+        for &cp in &many {
+            let _ = m.advance_of(cp);
+            let _ = m.glyph_bbox(cp);
+        }
+        for i in 0..4000u32 {
+            let _ = m.kern_of(65 + (i % 26), 65 + ((i / 26) % 26));
+        }
+        {
+            let caches = m.caches.borrow();
+            assert!(caches.advance.slots.len() <= ADVANCE_CACHE_CAPACITY);
+            assert!(caches.advance.len <= caches.advance.max_load);
+            assert!(caches.kern.slots.len() <= KERN_CACHE_CAPACITY);
+            assert!(caches.kern.len <= caches.kern.max_load);
+            assert!(caches.bbox.slots.len() <= BBOX_CACHE_CAPACITY);
+            assert!(caches.bbox.len <= caches.bbox.max_load);
+        }
+        for &cp in &many {
+            let direct = advance_in_face(&m.face, m.units_per_em, m.font_size_px, cp);
+            assert_eq!(
+                m.advance_of(cp).to_bits(),
+                direct.to_bits(),
+                "post-reset advance U+{cp:X}"
+            );
+        }
+    }
+
+    #[test]
+    fn moved_face_metrics_keeps_stored_face_valid_and_le_bytes_matches_slice_path() {
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let mut list = Vec::new();
+        list.push(FaceMetrics::parse(&ttf, 0, 16.0).unwrap());
+        list.push(FaceMetrics::parse(&ttf, 0, 32.0).unwrap());
+        let boxed = Box::new(list.pop().unwrap());
+        assert!((boxed.advance_of(65) - 19.2).abs() < 1e-4);
+        let smaller = list.pop().unwrap();
+        assert!((smaller.advance_of(65) - 9.6).abs() < 1e-4);
+        assert_eq!(smaller.glyph_bbox(65), Ok([-20.0, -10.0, 580.0, 720.0]));
+
+        let cps: [u32; 6] = [65, 86, 0x4E00, 0x0301, 0x1F600, 0xFFFF_FFFF];
+        let mut bytes = Vec::new();
+        for cp in cps {
+            bytes.extend_from_slice(&cp.to_le_bytes());
+        }
+        let mut slice_out = Vec::new();
+        let mut bytes_out = Vec::new();
+        assert_eq!(smaller.fill_advances(&cps, &mut slice_out), 6);
+        assert_eq!(smaller.fill_advances_le_bytes(&bytes, &mut bytes_out), 6);
+        assert_eq!(
+            slice_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            bytes_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
     }
 }
