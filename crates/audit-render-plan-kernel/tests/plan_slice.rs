@@ -312,7 +312,14 @@ fn style_decode_defaults_and_paint_words() {
     assert_eq!(decode_style(&row).unwrap().transform_ref, None);
     let mut row = style_row();
     row[111] = 1;
+    #[cfg(not(feature = "abi-v2"))]
     assert_eq!(decode_style(&row).unwrap().side_ref_feature, Some(4));
+    #[cfg(feature = "abi-v2")]
+    {
+        let decoded = decode_style(&row).unwrap();
+        assert_eq!(decoded.clip_shape_ref, Some(1));
+        assert_eq!(decoded.side_ref_feature, None);
+    }
 }
 
 #[test]

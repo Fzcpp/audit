@@ -664,9 +664,145 @@ in u32 words (`capacity / 4`, 64-byte aligned so a multiple of 16 words);
 `MAX_STAGE_BYTES` is the canonical `ARENA_MAX_BYTES` (64 MiB) and over-cap
 requests return null with layout, capacities and cursors unchanged. Export
 count stays 46 (43 functions + `memory` / `__data_end` / `__heap_base`) with 0
-imports and unchanged signatures. Committed
-`dist/audit_render_plan_kernel.wasm` is 124,728 B, sha256
-`ff173f4164172ad580859698455bbfb63486b8e39fe85ef6b2f034a4cae7a31d`; two fresh
-`CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
-(same sha256; size/sha are provenance only — no exact pin is asserted by
-tests).
+imports and unchanged signatures.
+
+M206 (Phase 4 render ABI v2, 2026-12-30) adds the additive exports behind
+Cargo feature `abi-v2` (default off) — see "ABI v2" below. The committed
+feature-off `dist/audit_render_plan_kernel.wasm` is 124,747 B, sha256
+`c8d210f6f178ab2f5e0efefd20d9f65367e39e214db219dffd029b8eb18e2663`, 0 imports,
+46 exports (43 functions + `memory` / `__data_end` / `__heap_base`); a fresh
+`CARGO_TARGET_DIR` offline `--locked` release rebuild is byte-identical
+(size/sha are provenance only — no exact pin is asserted by tests). The
+feature-on parity artifact (not committed; built for
+`test/air-render-plan-kernel/abi-v2.test.mjs`) is 238,054 B, sha256
+`8f191b9b6ff6405a7506a0418dd2c71a2fcece08d3952506cd37514d5747de7a`, 0 imports,
+53 exports (50 functions), also deterministic across fresh target dirs.
+
+## ABI v2 — Phase 4 render side tables, clip table, draw map (Cargo feature `abi-v2`)
+
+All M199 §3 additive exports compile only with `--features abi-v2` (default
+off). With the feature off the crate surface is the v1 43-function / 46-export
+artifact described above and behavior is unchanged. With the feature on the
+namespace keeps `air_render_abi_version() == 3` and adds 7 exports
+(`CAP_RENDER_EXT` 0x800 in the core cutover), 50 functions / 53 exports total:
+
+- `air_render_set_side_tables(handle, ptr, word_count) -> u32` — stages a
+  complete **non-canonical** UST1 v1 stream (`word_count` = header
+  `totalWords`) decoded through the shared `audit-ust1` codec. All 12 tables,
+  string pool, directory offsets and the FNV-1a checksum are validated
+  atomically; canonical streams (header flags bit0 set) are rejected because
+  canonical row renumbering would break StyleRecord v2 ref-word alignment
+  (words 108..119 = 1-based row ids in insertion order). Replaces all
+  side-table slices and clears any legacy `set_gradients` / `set_transforms`
+  override; failed calls leave the previous tables untouched. Returns
+  `STATUS_OK`, `STATUS_PROTOCOL_ERROR` (diagnostic in `protocol_error`),
+  `STATUS_INVALID_ARGUMENT` (pointer/alignment/count > 64 MiB word cap) or
+  `STATUS_INVALID_HANDLE`.
+- `air_render_clip_table_len(handle) -> u32` — clip table float count
+  (`width * height * 4`); 0 absent.
+- `air_render_clip_table_ptr(handle) -> *const f32` — clip table payload
+  pointer (gate on len; valid until the next mutating call).
+- `air_render_clip_table_width(handle) -> u32` — texel width =
+  `clipTableWidthTexelsForMaxPoints(maxPoints)` (`1 + 2 * capacity`,
+  capacity = power-of-two bucket `>= max(largest polygon point count, 64)`,
+  widths 129..8193); 0 absent.
+- `air_render_clip_table_height(handle) -> u32` — row count = deduped interned
+  shape count; 0 absent.
+- `air_render_draw_item_count(handle) -> u32` — drawable item count after
+  composite-marker exclusion (mirror of `createDrawRenderPlan` `itemCount`).
+- `air_render_draw_items_ptr(handle) -> *const u32` — draw index map
+  `draw_i -> source item row index` (length `draw_item_count`). The slice
+  emits no filter/backdrop/group composite markers (those families stay
+  fail-closed), so the map is the identity over all item rows.
+
+### Consumption under `abi-v2`
+
+- **Transforms (table 2, word 110)**: `matrix[6]` plus
+  `translatePercentX`/`translatePercentCrossX` (width/height coefficients of
+  `tx`) and `translatePercentCrossY`/`translatePercentY` (coefficients of
+  `ty`) map to the same internal percent-translate resolution as the legacy
+  20-word rows (`pctW = [tx, cy]`, `pctH = [cx, ty]`). `originX`/`originY`
+  Length units: unset(0) -> unset, px(1) -> px, percent(2) -> percent,
+  em/rem/vw/vh/autoKeyword/linear/ch(3..=9) -> unresolved (resolves to 0 px,
+  mirroring `resolveOriginAxisPx` null). A non-zero `originZ` or `perspective`
+  is a 3D request and fails closed as `STATUS_UNSUPPORTED_FEATURE` feature 3;
+  a one-sided origin fails as `STATUS_PROTOCOL_ERROR`
+  `transform-origin-invalid`; out-of-range refs are `transform-ref-out-of-range`.
+- **Gradients (table 0, word 108)**: kinds linear(1)/radial(2) and repeating
+  linear(4)/repeating radial(5) map to the normalized gradient
+  (`legacyGradientFromV2Row` + `normalizeGradient` semantics): angle deg or
+  unset (default 180), percent stop offsets -> value/100, unset and
+  non-percent length stop units -> omitted position. Conic kinds (3/6),
+  non-default radial geometry (anything other than center 50%/50%, ellipse,
+  farthest-corner, unset sizes), non-deg angle units and linear(8) stop offsets
+  fail closed as `STATUS_UNSUPPORTED_FEATURE` feature 1. Out-of-range refs are
+  `gradient-ref-out-of-range`.
+- **ClipShapes (table 3, word 111)**: polygon(1), inset(2), circle(3),
+  ellipse(4) resolve against the row's stored reference box
+  (`ref_box_x/y/w/h`) to absolute-px `ResolvedClipShape` mirroring
+  `clipPathFromV2Row` + `resolveClipPath` + `normalizeResolvedClipShape`
+  (point/inset/round percentages against box width/height, corner-overlap
+  radius scaling, circle diagonal percentage base, radius keywords
+  closest/farthest side/corner, zero radius / negative inset rect -> sentinel
+  empty shape circle at `[-1e9, -1e9]` radius 0). Length units px(1),
+  percent(2) and linear(8) are resolved; em/rem/vw/vh/autoKeyword/ch fail
+  closed as feature 4; `rect`(5)/`xywh`(6) kinds (not decoded by the JS v2
+  clip row decoder) fail closed as feature 4; out-of-range refs are
+  `clip-shape-ref-out-of-range`; a clip ref with no staged UST1 clipShapes
+  keeps the pre-slice feature 4 failure.
+  Each box/gradient item emitted by the element carries the resolved shape;
+  at the end of a successful build shapes are interned in item order (deduped
+  by normalized geometry) into the clip table payload matching
+  `ClipShapeTableBuilder.addShape`: row texel 0 = `[kind, fillRule,
+  pointCount, 0]` (kind 1 polygon / 2 inset / 3 circle / 4 ellipse; fillRule
+  1 evenodd else 0), polygon vertices at texel `1 + 2i` with paired texel
+  zeroed, inset rect at texel 1, horizontal radii texel 2, vertical radii
+  texel 3, circle `[cx, cy, r, 0]` / ellipse `[cx, cy, rx, ry]` at texel 1,
+  unused columns zero. The owning items get `auxHandle = slot` (overwriting
+  the gradient row handle like `packRenderPlan`) and `INSTANCE_FLAGS.CLIP_PATH`
+  (bit 7 = 128), so instance `aParams.z/w` and batch `has_clip_path` follow.
+- **Unported families fail closed with existing codes**: shadows (word 109 ->
+  feature 2), filters/backdropFilters (112/113 -> 5/6), backgroundLayers
+  (114 -> 7), gridTracks (115 -> 8), animations (116 -> 9), textExtras
+  (117 -> 10), tableStyles (118 -> 11), images (119 -> 12), with the offending
+  node id in `unsupported_node`. Text-node own style rows ignore word 111 like
+  word 108 (JS `visitTextNode` never reads either).
+- **Legacy compatibility**: `air_render_set_gradients` / `set_transforms`
+  remain supported; each replaces its own slice when called after
+  `set_side_tables` (a zero-row call overrides that slice to empty), while
+  `set_side_tables` replaces all slices and clears both overrides.
+- **Fail-closed outputs**: a failed build clears the clip table (len/width/
+  height 0) and the draw map.
+
+Protocol error codes added under `abi-v2`: `ust1-empty-stream`,
+`ust1-unaligned-length`, `ust1-truncated-header`, `ust1-truncated-table-directory`,
+`ust1-truncated`, `ust1-bad-magic`, `ust1-unsupported-version`,
+`ust1-unsupported-schema-rev`, `ust1-unsupported-style-schema-rev`,
+`ust1-unknown-flags`, `ust1-string-pool-flag-mismatch`,
+`ust1-reserved-word-nonzero`, `ust1-word-count-overflow`,
+`ust1-total-words-mismatch`, `ust1-bad-table-count`,
+`ust1-bad-table-dir-offset`, `ust1-bad-table-dir-words`, `ust1-bad-table-kind`,
+`ust1-unsupported-table-version`, `ust1-unknown-field-mask`,
+`ust1-non-canonical-field-mask`, `ust1-row-count-limit`,
+`ust1-row-count-overflow`, `ust1-rows-offset-mismatch`,
+`ust1-string-pool-offset-mismatch`, `ust1-string-pool-size-mismatch`,
+`ust1-string-count-mismatch`, `ust1-string-offsets-not-monotonic`,
+`ust1-string-offset-out-of-bounds`, `ust1-string-pool-padding-nonzero`,
+`ust1-invalid-utf8`, `ust1-duplicate-string`, `ust1-strings-not-sorted`,
+`ust1-non-finite-f32`, `ust1-non-canonical-negative-zero`,
+`ust1-invalid-bool`, `ust1-invalid-enum`, `ust1-invalid-ref`,
+`ust1-limit-exceeded`, `ust1-invalid-value`, `ust1-duplicate-row`,
+`ust1-rows-not-sorted`, `ust1-checksum-mismatch`, `ust1-trailing-words`,
+`ust1-canonical-stream`, `transform-origin-invalid`,
+`transform-ref-out-of-range`, `gradient-ref-out-of-range`,
+`clip-shape-ref-out-of-range`, `clip-shape-invalid`.
+
+Build / verify commands:
+
+```
+cargo test --offline --locked --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cargo build --offline --locked --release --target wasm32-unknown-unknown --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml
+cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_render_plan_kernel.wasm out/abi-v2/
+node --test test/air-render-plan-kernel/abi-v2.test.mjs
+```

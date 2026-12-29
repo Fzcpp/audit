@@ -6,7 +6,12 @@
 //! until the next mutating call.
 
 use crate::pack::{compute_batches, serialize_batches, write_instance};
+#[cfg(not(feature = "abi-v2"))]
 use crate::plan::{build_plan, write_item_matrix_row, write_item_row, PlanError, PlanInput, Viewport};
+#[cfg(feature = "abi-v2")]
+use crate::plan::{build_plan_with_side, write_item_matrix_row, write_item_row, PlanError, PlanInput, SideTableView, Viewport};
+#[cfg(feature = "abi-v2")]
+use crate::side_tables::{decode_side_tables, SideTableSet};
 use crate::{
     GLYPH_STRIDE_U32, GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_STRIDE_FLOATS,
     ITEM_MATRIX_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32, RUN_STRIDE_U32,
@@ -55,6 +60,31 @@ pub struct RenderSession {
     pub unsupported_feature: u32,
     pub unsupported_node: i32,
     pub protocol_error: &'static str,
+    /// Decoded non-canonical UST1 side-table document staged by
+    /// `air_render_set_side_tables` (feature `abi-v2`); replaced atomically.
+    #[cfg(feature = "abi-v2")]
+    pub side_tables: Option<SideTableSet>,
+    /// Whether a legacy `set_gradients` call replaced the UST1 gradients
+    /// slice after the last `set_side_tables` (feature `abi-v2`).
+    #[cfg(feature = "abi-v2")]
+    pub legacy_gradients_set: bool,
+    /// Whether a legacy `set_transforms` call replaced the UST1 transforms
+    /// slice after the last `set_side_tables` (feature `abi-v2`).
+    #[cfg(feature = "abi-v2")]
+    pub legacy_transforms_set: bool,
+    /// Clip table payload (`width * height * 4` f32) built from the resolved
+    /// clip shapes interned during the last successful build (feature `abi-v2`).
+    #[cfg(feature = "abi-v2")]
+    pub clip_table: Vec<f32>,
+    #[cfg(feature = "abi-v2")]
+    pub clip_table_width: u32,
+    #[cfg(feature = "abi-v2")]
+    pub clip_table_height: u32,
+    /// Draw index map `draw_i -> source item row index` of the last successful
+    /// build (feature `abi-v2`); identity over all items while the slice emits
+    /// no filter/backdrop/group composite markers.
+    #[cfg(feature = "abi-v2")]
+    pub draw_items: Vec<u32>,
 }
 
 impl Default for RenderSession {
@@ -97,6 +127,20 @@ impl RenderSession {
             unsupported_feature: 0,
             unsupported_node: -1,
             protocol_error: "",
+            #[cfg(feature = "abi-v2")]
+            side_tables: None,
+            #[cfg(feature = "abi-v2")]
+            legacy_gradients_set: false,
+            #[cfg(feature = "abi-v2")]
+            legacy_transforms_set: false,
+            #[cfg(feature = "abi-v2")]
+            clip_table: Vec::new(),
+            #[cfg(feature = "abi-v2")]
+            clip_table_width: 0,
+            #[cfg(feature = "abi-v2")]
+            clip_table_height: 0,
+            #[cfg(feature = "abi-v2")]
+            draw_items: Vec::new(),
         }
     }
 
@@ -166,6 +210,10 @@ impl RenderSession {
         self.gradients.extend_from_slice(rows);
         self.gradient_stops.clear();
         self.gradient_stops.extend_from_slice(stops);
+        #[cfg(feature = "abi-v2")]
+        {
+            self.legacy_gradients_set = true;
+        }
         STATUS_OK
     }
 
@@ -175,7 +223,37 @@ impl RenderSession {
         }
         self.transforms.clear();
         self.transforms.extend_from_slice(rows);
+        #[cfg(feature = "abi-v2")]
+        {
+            self.legacy_transforms_set = true;
+        }
         STATUS_OK
+    }
+
+    /// Stage a complete non-canonical UST1 v1 side-table stream (12 tables +
+    /// string pool + FNV-1a checksum) decoded atomically through `audit-ust1`
+    /// (feature `abi-v2`). Replaces all side-table slices and clears any legacy
+    /// `set_gradients` / `set_transforms` override. Canonical streams and any
+    /// malformed stream are rejected fail-closed without modifying session
+    /// side tables; the diagnostic code lands in `protocol_error`.
+    #[cfg(feature = "abi-v2")]
+    pub fn set_side_tables(&mut self, words: &[u32]) -> u32 {
+        match decode_side_tables(words) {
+            Ok(set) => {
+                self.side_tables = Some(set);
+                self.legacy_gradients_set = false;
+                self.legacy_transforms_set = false;
+                self.gradients.clear();
+                self.gradient_stops.clear();
+                self.transforms.clear();
+                self.protocol_error = "";
+                STATUS_OK
+            }
+            Err(code) => {
+                self.protocol_error = code;
+                STATUS_PROTOCOL_ERROR
+            }
+        }
     }
 
     fn clear_grad_table(&mut self) {
@@ -196,6 +274,13 @@ impl RenderSession {
         self.instance_count = 0;
         self.batch_count = 0;
         self.clear_grad_table();
+        #[cfg(feature = "abi-v2")]
+        {
+            self.clip_table.clear();
+            self.clip_table_width = 0;
+            self.clip_table_height = 0;
+            self.draw_items.clear();
+        }
         self.last_status = status;
         self.unsupported_feature = feature;
         self.unsupported_node = node;
@@ -225,7 +310,18 @@ impl RenderSession {
             gradient_stops: &self.gradient_stops,
             transforms: &self.transforms,
         };
-        let output = match build_plan(&input) {
+        #[cfg(feature = "abi-v2")]
+        let build_result = {
+            let side_view = self.side_tables.as_ref().map(|tables| SideTableView {
+                ust1: tables,
+                use_ust1_gradients: !self.legacy_gradients_set,
+                use_ust1_transforms: !self.legacy_transforms_set,
+            });
+            build_plan_with_side(&input, side_view.as_ref())
+        };
+        #[cfg(not(feature = "abi-v2"))]
+        let build_result = build_plan(&input);
+        let output = match build_result {
             Ok(output) => output,
             Err(PlanError::Protocol(msg)) => {
                 return self.fail(STATUS_PROTOCOL_ERROR, 0, -1, msg);
@@ -234,6 +330,8 @@ impl RenderSession {
                 return self.fail(STATUS_UNSUPPORTED_FEATURE, feature, node, "");
             }
         };
+        #[cfg(feature = "abi-v2")]
+        let clip_table = output.clip_table;
         let items = output.items;
 
         let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
@@ -270,6 +368,22 @@ impl RenderSession {
                 self.grad_table_version = table.version;
             }
             None => self.clear_grad_table(),
+        }
+        #[cfg(feature = "abi-v2")]
+        {
+            match clip_table {
+                Some(table) => {
+                    self.clip_table = table.data;
+                    self.clip_table_width = table.width;
+                    self.clip_table_height = table.height;
+                }
+                None => {
+                    self.clip_table.clear();
+                    self.clip_table_width = 0;
+                    self.clip_table_height = 0;
+                }
+            }
+            self.draw_items = (0..items.len() as u32).collect();
         }
         self.plan_version = self.plan_version.wrapping_add(1);
         self.last_status = STATUS_OK;
