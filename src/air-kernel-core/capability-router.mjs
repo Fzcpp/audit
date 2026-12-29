@@ -124,16 +124,32 @@ const OWN = Object.prototype.hasOwnProperty;
 // Bitmask validation / parsing
 // ---------------------------------------------------------------------------
 
+function safeIsArray(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
 function describeValue(value) {
   if (value === null) return 'null';
   if (typeof value === 'number') return `number ${String(value)}`;
   if (typeof value === 'bigint') return `bigint ${String(value)}`;
-  if (Array.isArray(value)) return 'array';
+  if (safeIsArray(value)) return 'array';
   return typeof value;
 }
 
 function errorMessage(err) {
-  return err && err.message ? err.message : String(err);
+  try {
+    return err && err.message ? err.message : String(err);
+  } catch {
+    try {
+      return String(err);
+    } catch {
+      return 'unprintable error';
+    }
+  }
 }
 
 /**
@@ -153,9 +169,18 @@ function readProperty(obj, key, label, code) {
 }
 
 function isPlainObject(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  if (!value || typeof value !== 'object') return false;
+  try {
+    if (Array.isArray(value)) return false;
+    const proto = Object.getPrototypeOf(value);
+    return proto === Object.prototype || proto === null;
+  } catch (err) {
+    throw new CapabilityRouterError(
+      `options probe threw: ${errorMessage(err)}`,
+      CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+      { cause: err },
+    );
+  }
 }
 
 function assertPlainOptions(value, label) {
@@ -171,7 +196,17 @@ function assertPlainOptions(value, label) {
 }
 
 function readOwnProperty(obj, key, label, code) {
-  return OWN.call(obj, key) ? readProperty(obj, key, label, code) : undefined;
+  let has;
+  try {
+    has = OWN.call(obj, key);
+  } catch (err) {
+    throw new CapabilityRouterError(
+      `${label}: reading property ${JSON.stringify(key)} threw: ${errorMessage(err)}`,
+      code,
+      { cause: err },
+    );
+  }
+  return has ? readProperty(obj, key, label, code) : undefined;
 }
 
 /**
@@ -377,7 +412,7 @@ function normalizeMode(value, label) {
 
 function normalizeTables(value, label) {
   if (value === undefined || value === null) return Object.freeze({});
-  if (typeof value !== 'object' || Array.isArray(value)) {
+  if (typeof value !== 'object' || safeIsArray(value)) {
     throw new CapabilityRouterError(
       `${label} must be an object mapping namespace -> table`,
       CAPABILITY_ROUTER_ERROR.INVALID_TABLES,
@@ -485,7 +520,7 @@ export function createCapabilityRouter(optionsInput) {
     CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
   );
   if (forceInput !== undefined && forceInput !== null) {
-    if (typeof forceInput !== 'object' || Array.isArray(forceInput)) {
+    if (typeof forceInput !== 'object' || safeIsArray(forceInput)) {
       throw new CapabilityRouterError(
         'options.force must be an object mapping namespace -> core|legacy|true|false',
         CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,

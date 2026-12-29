@@ -88,6 +88,35 @@ function throwingGetterObject(entries) {
   return obj;
 }
 
+function assertRouterCause(fn, code) {
+  let captured;
+  assert.throws(() => {
+    try {
+      fn();
+    } catch (err) {
+      captured = err;
+      throw err;
+    }
+  }, (err) => {
+    assert.ok(err instanceof CapabilityRouterError, `expected CapabilityRouterError, got ${err}`);
+    assert.equal(err.code, code);
+    assert.ok(typeof err.message === 'string' && err.message.length > 0);
+    return true;
+  });
+  assert.ok(captured.cause !== undefined, 'original hostile error preserved as cause');
+  return captured;
+}
+
+function proxied(target, traps) {
+  return new Proxy(target, traps);
+}
+
+function revokedProxy() {
+  const revocable = Proxy.revocable({}, {});
+  revocable.revoke();
+  return revocable.proxy;
+}
+
 // ---------------------------------------------------------------------------
 // Capability bits
 // ---------------------------------------------------------------------------
@@ -401,6 +430,72 @@ test('hostile getters: createCapabilityRouter wraps force-value getters (o4)', (
     }),
     CAPABILITY_ROUTER_ERROR.INVALID_MODE,
   );
+});
+
+test('hostile proxies: getPrototypeOf traps wrap as INVALID_OPTIONS (o6)', () => {
+  const trapProxy = proxied({}, {
+    getPrototypeOf() { throw new Error('trap getPrototypeOf'); },
+  });
+  const err = assertRouterCause(
+    () => createCapabilityRouter(trapProxy),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  assert.equal(err.cause.message, 'trap getPrototypeOf');
+  assertRouterCause(
+    () => decideRoute(FULL_MASK, 'layout', trapProxy),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+});
+
+test('hostile proxies: getOwnPropertyDescriptor traps wrap on wrapper path (o7)', () => {
+  const trapWrapper = proxied({}, {
+    get() { return undefined; },
+    getOwnPropertyDescriptor() { throw new Error('trap getOwnPropertyDescriptor'); },
+  });
+  const err = assertRouterCause(
+    () => resolveCapabilities(trapWrapper),
+    CAPABILITY_ROUTER_ERROR.INVALID_CAPABILITIES,
+  );
+  assert.equal(err.cause.message, 'trap getOwnPropertyDescriptor');
+});
+
+test('hostile proxies: revoked proxies wrap before routing (o8)', () => {
+  const revoked = revokedProxy();
+  assertRouterCause(
+    () => createCapabilityRouter(revoked),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  assertRouterCause(
+    () => decideRoute(FULL_MASK, 'layout', revoked),
+    CAPABILITY_ROUTER_ERROR.INVALID_OPTIONS,
+  );
+  // Revoked exports objects fail closed through the same wrapped reads.
+  assertRouterCause(
+    () => resolveCapabilities(revoked),
+    CAPABILITY_ROUTER_ERROR.CAPABILITIES_UNAVAILABLE,
+  );
+});
+
+test('hostile getters: throwing objects with hostile message getters still wrap (o9)', () => {
+  const hostileThrown = {};
+  Object.defineProperty(hostileThrown, 'message', {
+    get() { throw new Error('hostile message getter'); },
+  });
+  const options = { capabilities: FULL_MASK };
+  Object.defineProperty(options, 'mode', {
+    enumerable: true,
+    get() { throw hostileThrown; },
+  });
+  const err = assertRouterError(
+    () => createCapabilityRouter(options),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  const captured = assertRouterCause(
+    () => createCapabilityRouter(options),
+    CAPABILITY_ROUTER_ERROR.INVALID_MODE,
+  );
+  assert.equal(captured.cause, hostileThrown);
+  void err;
 });
 
 test('decideRoute: non-plain-object options reject INVALID_OPTIONS (o5)', () => {
