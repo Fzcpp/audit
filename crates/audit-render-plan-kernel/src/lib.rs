@@ -2,23 +2,28 @@
 //!
 //! A narrow, self-contained Rust slice of the JS render-plan pipeline:
 //! boxes + text glyphs + legacy single gradients from StyleRecord v2 paint
-//! rows. It covers
+//! rows plus transform side rows. It covers
 //! - tree traversal in CSS paint order (z-index sibling ordering),
 //! - overflow clip inheritance (with the M710 root/body degenerate-clip rescue),
 //! - BOX (background / border, solid / dashed / dotted, per-side widths),
 //!   legacy single `GRAD_REF` gradient (linear / radial, stop normalization,
 //!   radial descriptor geometry, `uGradTable` interning) and GLYPH item
 //!   emission matching `src/air-runtime/render-plan.mjs` `emitItem`,
+//! - element transform matrices (StyleRecord v2 word 110 side ref): percent
+//!   translate resolution, `transform-origin` px resolution, the M947
+//!   layout-baked pure-translation shift and the item matrix / origin output
+//!   table,
 //! - instance packing to the 44-float `INSTANCE_ATTRIBS` contract matching
-//!   `renderPlanItemToInstanceFields` + `writeInstance`,
+//!   `renderPlanItemToInstanceFields` + `writeInstance` (including
+//!   `aMatLoc1` / `aMatLoc2`),
 //! - default-options batch grouping matching `groupInstances` /
 //!   `computeBatchesInto`.
 //!
 //! Everything outside that slice (shadows, multi-layer background gradients,
-//! images, filters, backdrop, groups, transforms, clip-path shapes / clip
-//! table, pseudo elements, selection, decorations, ellipsis,
-//! animation/transition sampling) is intentionally out of scope; input rows
-//! carrying the remaining SideRef words 109..119 fail closed with status
+//! images, filters, backdrop, groups, clip-path shapes / clip table, pseudo
+//! elements, selection, decorations, ellipsis, animation/transition
+//! sampling) is intentionally out of scope; input rows carrying the remaining
+//! SideRef words 109..119 (110 is the transform ref) fail closed with status
 //! `STATUS_UNSUPPORTED_FEATURE`. See `ABI.md` for the full input/output
 //! layout and the gap list.
 
@@ -27,11 +32,13 @@ pub mod pack;
 pub mod plan;
 pub mod session;
 pub mod style;
+pub mod transform;
 pub mod wasm_abi;
 
-/// ABI v2: additive legacy single-gradient (`GRAD_REF`) slice on top of v1
-/// (boxes + glyphs + instance packing + default batch grouping).
-pub const AIR_RENDER_ABI_VERSION: u32 = 2;
+/// ABI v3: additive transform slice (transform side rows, item matrix /
+/// origin output table) on top of v2 (legacy single-gradient `GRAD_REF` slice)
+/// and v1 (boxes + glyphs + instance packing + default batch grouping).
+pub const AIR_RENDER_ABI_VERSION: u32 = 3;
 
 /// Flat output item row stride in f32 words (288 B).
 pub const ITEM_STRIDE_FLOATS: usize = 72;
@@ -53,14 +60,24 @@ pub const GLYPH_STRIDE_U32: usize = 20;
 pub const GRADIENT_STRIDE_U32: usize = 32;
 /// Gradient stop row stride in u32 words (32 B).
 pub const GRADIENT_STOP_STRIDE_U32: usize = 8;
+/// Transform side-table row stride in u32 words (80 B).
+pub const TRANSFORM_STRIDE_U32: usize = 20;
+
+/// Per-item transform output row stride in f32 words: matrix 6 + origin 2.
+pub const ITEM_MATRIX_STRIDE_FLOATS: usize = 8;
+pub const ITEM_MATRIX_OFF_MATRIX: usize = 0;
+pub const ITEM_MATRIX_OFF_ORIGIN: usize = 6;
 
 /// `uGradTable` layout: 2 texels (8 floats) per stop, colors unpremultiplied.
 pub const GRADIENT_TABLE_TEXELS_PER_STOP: usize = 2;
 pub const GRADIENT_TABLE_FLOATS_PER_STOP: usize = 8;
 pub const GRADIENT_TABLE_MAX_STOPS: usize = 64;
 pub const GRADIENT_TABLE_INITIAL_TEXELS: usize = 16;
+/// Shared sentinel for every StyleRecord v2 SideRef word (`AUX_NONE`): same
+/// meaning as word value 0 (no side-table row referenced).
+pub const SIDE_REF_NONE: u32 = u32::MAX;
 /// StyleRecord v2 word 108 sentinel (`AUX_NONE`) — same as word 0: no gradient.
-pub const GRADIENT_REF_NONE: u32 = u32::MAX;
+pub const GRADIENT_REF_NONE: u32 = SIDE_REF_NONE;
 
 // Status codes returned by the wasm ABI.
 pub const STATUS_OK: u32 = 0;
@@ -144,6 +161,9 @@ pub const INSTANCE_FLAG_GLYPH_GRADIENT_FILL: u32 = 256;
 pub const DEFAULT_UV: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
 pub const NO_CLIP: [f64; 4] = [0.0, 0.0, -1.0, 0.0];
 pub const TRANSPARENT: [f64; 4] = [0.0, 0.0, 0.0, 0.0];
+/// `IDENTITY_MATRIX` from `src/air-runtime/render-plan.mjs` (2D affine, no
+/// perspective column).
+pub const IDENTITY_MATRIX: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 #[inline]
 pub(crate) fn clamp01(v: f64) -> f64 {

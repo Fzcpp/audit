@@ -5,9 +5,11 @@
 //! 86..107 mirror `STYLE_V2_PAINT_WORD` in
 //! `src/air-style/style-record-v2-emit.mjs`. Word 108 is the gradient side-ref
 //! id (`0` / `AUX_NONE` = none, otherwise a 1-based gradient row id, decoded
-//! into `gradient_ref`). Words 109..119 are the remaining SideRef words; a
-//! non-zero value is reported as an unsupported feature for the slicing
-//! contract (the caller decides when to fail closed).
+//! into `gradient_ref`); word 110 is the transform side-ref id (same 1-based
+//! row id convention, decoded into `transform_ref`). Words 109 and 111..119
+//! are the remaining SideRef words; a non-zero value is reported as an
+//! unsupported feature for the slicing contract (the caller decides when to
+//! fail closed).
 
 use crate::{clamp01, f32_bits_to_f64, finite_or};
 
@@ -34,6 +36,7 @@ pub const WORD_LETTER_SPACING: usize = 105;
 pub const WORD_FONT_WEIGHT: usize = 106;
 pub const WORD_GRADIENT_REF: usize = 108;
 pub const WORD_SIDE_REF_FIRST: usize = 108;
+pub const WORD_TRANSFORM_REF: usize = 110;
 pub const WORD_SIDE_REF_UNSUPPORTED_FIRST: usize = 109;
 pub const WORD_SIDE_REF_LAST: usize = 119;
 pub const WORD_RESERVED_FIRST: usize = 120;
@@ -77,6 +80,9 @@ pub struct DecodedStyle {
     /// StyleRecord v2 word 108 raw gradient side-ref id (1-based row id);
     /// 0 and `GRADIENT_REF_NONE` (`AUX_NONE`) both decode to `None`.
     pub gradient_ref: Option<u32>,
+    /// StyleRecord v2 word 110 raw transform side-ref id (1-based row id);
+    /// 0 and `AUX_NONE` both decode to `None`.
+    pub transform_ref: Option<u32>,
     /// First non-zero SideRef word 109..119 mapped to a feature code (2..12),
     /// if any.
     pub side_ref_feature: Option<u32>,
@@ -185,12 +191,20 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     };
 
     let gradient_ref = match row[WORD_GRADIENT_REF] {
-        0 | crate::GRADIENT_REF_NONE => None,
+        0 | crate::SIDE_REF_NONE => None,
+        value => Some(value),
+    };
+
+    let transform_ref = match row[WORD_TRANSFORM_REF] {
+        0 | crate::SIDE_REF_NONE => None,
         value => Some(value),
     };
 
     let mut side_ref_feature = None;
     for word in WORD_SIDE_REF_UNSUPPORTED_FIRST..=WORD_SIDE_REF_LAST {
+        if word == WORD_TRANSFORM_REF {
+            continue;
+        }
         if row[word] != 0 {
             side_ref_feature = Some((word - WORD_SIDE_REF_FIRST + 1) as u32);
             break;
@@ -211,6 +225,7 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         border_color,
         radius,
         gradient_ref,
+        transform_ref,
         side_ref_feature,
     })
 }

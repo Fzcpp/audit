@@ -15,20 +15,22 @@ use crate::style::{
     decode_style, decode_z_index, DecodedStyle, StyleError, BORDER_STYLE_DASHED,
     BORDER_STYLE_DOTTED,
 };
+use crate::transform::{decode_transform, Matrix6};
 use crate::{
     clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, GLYPH_STRIDE_U32,
-    GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_FLAG_GRADIENT_REPEAT,
-    ITEM_OFF_AUX_HANDLE, ITEM_OFF_A_EXTRA, ITEM_OFF_A_EXTRA_PRESENT, ITEM_OFF_BORDER_COLOR,
-    ITEM_OFF_BORDER_STYLE, ITEM_OFF_BORDER_STYLE_PRESENT, ITEM_OFF_BORDER_WIDTH,
-    ITEM_OFF_BORDER_WIDTHS, ITEM_OFF_BORDER_WIDTHS_PRESENT, ITEM_OFF_CLIP_PRESENT,
-    ITEM_OFF_CLIP_RECT, ITEM_OFF_COLOR, ITEM_OFF_EXTRA, ITEM_OFF_FLAGS, ITEM_OFF_GLYPH_UVS,
-    ITEM_OFF_GLYPH_UVS_PRESENT, ITEM_OFF_KIND, ITEM_OFF_NODE_ID, ITEM_OFF_OPACITY, ITEM_OFF_RADIUS,
-    ITEM_OFF_RADIUS_Y, ITEM_OFF_RADIUS_Y_PRESENT, ITEM_OFF_RECT, ITEM_OFF_ROLE,
-    ITEM_OFF_TEXTURE_REF, ITEM_OFF_TEXTURE_REF_PRESENT, ITEM_OFF_TEXT_STROKE_COLOR,
-    ITEM_OFF_TEXT_STROKE_PRESENT, ITEM_OFF_TEXT_STROKE_WIDTH, ITEM_OFF_TEX_PAGE, ITEM_OFF_UV_RECT,
-    ITEM_OFF_UV_RECT_PRESENT, ITEM_STRIDE_FLOATS, KIND_BOX, KIND_GLYPH, KIND_LINEAR_GRAD,
-    KIND_RADIAL_GRAD, NODE_STRIDE_U32, ROLE_CODE_BACKGROUND, ROLE_CODE_BORDER, ROLE_CODE_GLYPH,
-    ROLE_CODE_GRADIENT, RUN_STRIDE_U32, STYLE_STRIDE_U32,
+    GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, IDENTITY_MATRIX, INSTANCE_FLAG_GRADIENT_REPEAT,
+    ITEM_MATRIX_OFF_MATRIX, ITEM_MATRIX_OFF_ORIGIN, ITEM_MATRIX_STRIDE_FLOATS, ITEM_OFF_AUX_HANDLE,
+    ITEM_OFF_A_EXTRA, ITEM_OFF_A_EXTRA_PRESENT, ITEM_OFF_BORDER_COLOR, ITEM_OFF_BORDER_STYLE,
+    ITEM_OFF_BORDER_STYLE_PRESENT, ITEM_OFF_BORDER_WIDTH, ITEM_OFF_BORDER_WIDTHS,
+    ITEM_OFF_BORDER_WIDTHS_PRESENT, ITEM_OFF_CLIP_PRESENT, ITEM_OFF_CLIP_RECT, ITEM_OFF_COLOR,
+    ITEM_OFF_EXTRA, ITEM_OFF_FLAGS, ITEM_OFF_GLYPH_UVS, ITEM_OFF_GLYPH_UVS_PRESENT, ITEM_OFF_KIND,
+    ITEM_OFF_NODE_ID, ITEM_OFF_OPACITY, ITEM_OFF_RADIUS, ITEM_OFF_RADIUS_Y,
+    ITEM_OFF_RADIUS_Y_PRESENT, ITEM_OFF_RECT, ITEM_OFF_ROLE, ITEM_OFF_TEXTURE_REF,
+    ITEM_OFF_TEXTURE_REF_PRESENT, ITEM_OFF_TEXT_STROKE_COLOR, ITEM_OFF_TEXT_STROKE_PRESENT,
+    ITEM_OFF_TEXT_STROKE_WIDTH, ITEM_OFF_TEX_PAGE, ITEM_OFF_UV_RECT, ITEM_OFF_UV_RECT_PRESENT,
+    ITEM_STRIDE_FLOATS, KIND_BOX, KIND_GLYPH, KIND_LINEAR_GRAD, KIND_RADIAL_GRAD, NODE_STRIDE_U32,
+    ROLE_CODE_BACKGROUND, ROLE_CODE_BORDER, ROLE_CODE_GLYPH, ROLE_CODE_GRADIENT, RUN_STRIDE_U32,
+    STYLE_STRIDE_U32, TRANSFORM_STRIDE_U32,
 };
 
 const MAX_DEPTH: usize = 512;
@@ -65,6 +67,12 @@ pub struct Item {
     pub role: f64,
     pub node_id: i32,
     pub rect: [f64; 4],
+    /// Resolved element transform matrix (identity for glyph items), as
+    /// `emitItem` stores it on `item.matrix`.
+    pub matrix: Matrix6,
+    /// Resolved transform-origin px relative to the item rect, `None` when the
+    /// item carries no origin token (packing keeps the legacy `[0, 0]` slots).
+    pub transform_origin: Option<[f64; 2]>,
     pub radius: [f64; 4],
     pub radius_y: Option<[f64; 4]>,
     pub color: [f64; 4],
@@ -115,6 +123,7 @@ pub struct PlanInput<'a> {
     pub glyphs: &'a [u32],
     pub gradients: &'a [u32],
     pub gradient_stops: &'a [u32],
+    pub transforms: &'a [u32],
 }
 
 /// Result of one full build: emitted items plus the `uGradTable` frame built
@@ -144,6 +153,15 @@ struct WalkCtx {
     parent_style_row: Option<usize>,
     parent_rect: Option<[f64; 4]>,
     depth: usize,
+}
+
+/// Resolved element transform: the f64 matrix, the optional origin px (against
+/// the element box) and the M947 layout-baked pure-translation shift.
+#[derive(Debug, Clone, Copy)]
+struct ResolvedTransform {
+    matrix: Matrix6,
+    origin_px: Option<[f64; 2]>,
+    baked_shift: Option<[f64; 2]>,
 }
 
 fn read_node_row(input: &PlanInput, index: usize) -> Result<NodeRow, PlanError> {
@@ -490,6 +508,45 @@ impl<'a> Walker<'a> {
         Ok(gradient.map(|g| (gref, g)))
     }
 
+    /// Resolve the element's transform side row (word 110). With no rows
+    /// staged the ref keeps the pre-slice fail-closed behavior (feature 3);
+    /// with rows staged the referenced row is decoded and resolved against the
+    /// element box, mirroring `elementLocalTransform` (percent translate) and
+    /// `resolveTransformOriginPx` (origin px).
+    fn resolve_transform(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<ResolvedTransform>, PlanError> {
+        let Some(tref) = style.transform_ref else {
+            return Ok(None);
+        };
+        let rows = self.input.transforms;
+        let row_count = rows.len() / TRANSFORM_STRIDE_U32;
+        if row_count == 0 {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_TRANSFORM_TABLE,
+                node: node.node_id,
+            });
+        }
+        let index = (tref - 1) as usize;
+        if index >= row_count {
+            return Err(PlanError::protocol("transform-ref-out-of-range"));
+        }
+        let base = index * TRANSFORM_STRIDE_U32;
+        let decoded =
+            decode_transform(&rows[base..base + TRANSFORM_STRIDE_U32]).map_err(PlanError::protocol)?;
+        let (w, h) = match node.rect {
+            Some(rect) => (rect[2], rect[3]),
+            None => (0.0, 0.0),
+        };
+        Ok(Some(ResolvedTransform {
+            matrix: decoded.resolve_matrix(w, h),
+            origin_px: decoded.resolve_origin_px(w, h),
+            baked_shift: decoded.baked_shift,
+        }))
+    }
+
     fn visit_element(
         &mut self,
         node_index: usize,
@@ -507,6 +564,11 @@ impl<'a> Walker<'a> {
             });
         }
         let gradient = self.resolve_gradient(node, &style)?;
+        let transform = self.resolve_transform(node, &style)?;
+        let (matrix, transform_origin) = match transform.as_ref() {
+            Some(t) => (t.matrix, t.origin_px),
+            None => (IDENTITY_MATRIX, None),
+        };
         let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
         let opacity = clamp01(ctx.opacity * style.opacity);
         let rect = node.rect;
@@ -516,14 +578,27 @@ impl<'a> Walker<'a> {
             if rect[2] > 0.0 && rect[3] > 0.0 {
                 let screen = to_screen_rect(&rect, &self.input.viewport);
                 if rect_intersects_clip(&screen, &clip_screen_opt) {
+                    // M947: a layout-baked pure-translation transform pairs its
+                    // resolved matrix with the pre-bake rect so the shader
+                    // applies the translation exactly once. The child clip below
+                    // keeps the post-bake rect, matching JS.
+                    let (paint_rect, paint_screen) = match transform.as_ref().and_then(|t| t.baked_shift) {
+                        Some(shift) if shift[0] != 0.0 || shift[1] != 0.0 => {
+                            let shifted = [rect[0] - shift[0], rect[1] - shift[1], rect[2], rect[3]];
+                            (shifted, to_screen_rect(&shifted, &self.input.viewport))
+                        }
+                        _ => (rect, screen),
+                    };
                     self.paint_box_surface(
                         node_id,
                         &style,
-                        &rect,
-                        &screen,
+                        &paint_rect,
+                        &paint_screen,
                         &clip_screen_opt,
                         opacity,
                         gradient.as_ref(),
+                        &matrix,
+                        transform_origin,
                     );
                 }
             }
@@ -566,6 +641,8 @@ impl<'a> Walker<'a> {
         screen: &[f64; 4],
         clip: &Option<[f64; 4]>,
         opacity: f64,
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
     ) {
         // M516: the shader reads gradient colors only from uGradTable, so the
         // element's accumulated opacity scales every stop alpha before
@@ -617,6 +694,8 @@ impl<'a> Walker<'a> {
             role: ROLE_CODE_GRADIENT,
             node_id,
             rect: *screen,
+            matrix: *matrix,
+            transform_origin,
             radius: *box_radius,
             radius_y: None,
             color: first_color,
@@ -658,6 +737,8 @@ impl<'a> Walker<'a> {
         role: f64,
         border_pattern: u32,
         style_border_widths: [f64; 4],
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
     ) {
         let mut border_widths = if border_width > 0.0 && border_color[3] > 0.0 {
             non_uniform_border_widths4(style_border_widths)
@@ -682,6 +763,8 @@ impl<'a> Walker<'a> {
             role,
             node_id,
             rect: *screen,
+            matrix: *matrix,
+            transform_origin,
             radius: *box_radius,
             radius_y: None,
             color: fill,
@@ -713,6 +796,8 @@ impl<'a> Walker<'a> {
         clip: &Option<[f64; 4]>,
         opacity: f64,
         gradient: Option<&(u32, NormalizedGradient)>,
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
     ) {
         let border_visible =
             style.border_width > 0.0 && style.border_style != 0 && style.border_color[3] > 0.0;
@@ -740,6 +825,8 @@ impl<'a> Walker<'a> {
                 screen,
                 clip,
                 opacity,
+                matrix,
+                transform_origin,
             );
             if border_visible {
                 let mut border_color = style.border_color;
@@ -756,6 +843,8 @@ impl<'a> Walker<'a> {
                     ROLE_CODE_BORDER,
                     border_pattern,
                     style.border_widths,
+                    matrix,
+                    transform_origin,
                 );
             }
             return;
@@ -799,6 +888,8 @@ impl<'a> Walker<'a> {
             role,
             border_pattern,
             style.border_widths,
+            matrix,
+            transform_origin,
         );
     }
 
@@ -1024,6 +1115,10 @@ fn emit_run(
             role: ROLE_CODE_GLYPH,
             node_id,
             rect: glyph_screen,
+            // JS `visitTextNode` emits glyph items with IDENTITY_MATRIX and
+            // `emitItem` never attaches a transformOrigin token to GLYPH kind.
+            matrix: IDENTITY_MATRIX,
+            transform_origin: None,
             radius: [0.0; 4],
             radius_y: None,
             color,
@@ -1095,6 +1190,7 @@ pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
         || input.styles.len() % STYLE_STRIDE_U32 != 0
         || input.gradients.len() % GRADIENT_STRIDE_U32 != 0
         || input.gradient_stops.len() % GRADIENT_STOP_STRIDE_U32 != 0
+        || input.transforms.len() % TRANSFORM_STRIDE_U32 != 0
     {
         return Err(PlanError::protocol("table-length-not-aligned"));
     }
@@ -1284,5 +1380,22 @@ pub fn write_item_row(item: &Item, out: &mut Vec<f32>) {
             }
         }
         None => set(ITEM_OFF_RADIUS_Y_PRESENT, 0.0),
+    }
+}
+
+/// Serialize one item's transform row into the per-item matrix output table
+/// (stride 8: matrix `[a, b, c, d, tx, ty]`, then resolved origin px
+/// `[originX, originY]`; absent origin packs as `[0, 0]`). Mirrors the
+/// `aMatLoc1` / `aMatLoc2` slots `renderPlanItemToInstanceFields` produces.
+pub fn write_item_matrix_row(item: &Item, out: &mut Vec<f32>) {
+    let start = out.len();
+    out.resize(start + ITEM_MATRIX_STRIDE_FLOATS, 0.0);
+    let row = &mut out[start..start + ITEM_MATRIX_STRIDE_FLOATS];
+    for i in 0..6 {
+        row[ITEM_MATRIX_OFF_MATRIX + i] = out_f32(item.matrix[i]);
+    }
+    let origin = item.transform_origin.unwrap_or([0.0, 0.0]);
+    for i in 0..2 {
+        row[ITEM_MATRIX_OFF_ORIGIN + i] = out_f32(origin[i]);
     }
 }

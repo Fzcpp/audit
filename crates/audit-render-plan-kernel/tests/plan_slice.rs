@@ -1,13 +1,25 @@
 use audit_render_plan_kernel as kernel;
 use kernel::gradient::{decode_gradient, radial_geometry_of, GradientKind, GradientTableBuilder};
 use kernel::pack::{compute_batches, pack_item_fields, write_instance};
-use kernel::plan::{build_items, Item, PlanError, PlanInput, PlanOutput, Viewport};
+use kernel::plan::{
+    build_items, write_item_matrix_row, Item, PlanError, PlanInput, PlanOutput, Viewport,
+};
 use kernel::style::{decode_style, StyleError};
+use kernel::transform::{
+    decode_transform, ORIGIN_UNIT_CENTER, ORIGIN_UNIT_END, ORIGIN_UNIT_PERCENT, ORIGIN_UNIT_PX,
+    ORIGIN_UNIT_START, ORIGIN_UNIT_UNSET, ORIGIN_UNIT_UNRESOLVED, TRANSFORM_FLAG_BAKED_SHIFT,
+    TRANSFORM_FLAG_ORIGIN_PRESENT, TRANSFORM_OFF_BAKED_X, TRANSFORM_OFF_BAKED_Y,
+    TRANSFORM_OFF_FLAGS, TRANSFORM_OFF_MATRIX, TRANSFORM_OFF_ORIGIN_X_UNIT,
+    TRANSFORM_OFF_ORIGIN_X_VALUE, TRANSFORM_OFF_ORIGIN_Y_UNIT, TRANSFORM_OFF_ORIGIN_Y_VALUE,
+    TRANSFORM_OFF_PCT_W,
+};
 use kernel::{
-    FEATURE_BORDER_WIDTH_UNIT, FEATURE_GRADIENT_TABLE, FEATURE_SHADOW_TABLE, FEATURE_UNKNOWN_ENUM,
-    FEATURE_VISIBILITY, GLYPH_STRIDE_U32, GRADIENT_STRIDE_U32, INSTANCE_FLAG_GLYPH_STROKE,
-    INSTANCE_FLAG_GRADIENT_REPEAT, INSTANCE_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32,
-    ROLE_CODE_GRADIENT, RUN_STRIDE_U32, STYLE_STRIDE_U32,
+    FEATURE_BORDER_WIDTH_UNIT, FEATURE_GRADIENT_TABLE, FEATURE_SHADOW_TABLE,
+    FEATURE_TRANSFORM_TABLE, FEATURE_UNKNOWN_ENUM, FEATURE_VISIBILITY, GLYPH_STRIDE_U32,
+    GRADIENT_STRIDE_U32, INSTANCE_FLAG_GLYPH_STROKE, INSTANCE_FLAG_GRADIENT_REPEAT,
+    INSTANCE_STRIDE_FLOATS, ITEM_MATRIX_OFF_MATRIX, ITEM_MATRIX_OFF_ORIGIN,
+    ITEM_MATRIX_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32, ROLE_CODE_GRADIENT,
+    RUN_STRIDE_U32, STYLE_STRIDE_U32, TRANSFORM_STRIDE_U32,
 };
 
 fn f32w(v: f32) -> u32 {
@@ -132,6 +144,7 @@ fn build(
         glyphs,
         gradients: &[],
         gradient_stops: &[],
+        transforms: &[],
     };
     build_items(&input)
 }
@@ -157,6 +170,7 @@ fn build_plan_with_gradients(
         glyphs: &[],
         gradients,
         gradient_stops,
+        transforms: &[],
     };
     kernel::plan::build_plan(&input)
 }
@@ -222,6 +236,8 @@ fn style_decode_defaults_and_paint_words() {
     assert_eq!(style.border_style, 0);
     assert_eq!(style.bg_color, [0.0; 4]);
     assert_eq!(style.radius, [0.0; 4]);
+    assert_eq!(style.gradient_ref, None);
+    assert_eq!(style.transform_ref, None);
     assert_eq!(style.side_ref_feature, None);
 
     let row = with_radius(
@@ -283,6 +299,20 @@ fn style_decode_defaults_and_paint_words() {
         decode_style(&row).unwrap().side_ref_feature,
         Some(FEATURE_SHADOW_TABLE)
     );
+
+    // word 110 is the transform ref (supported side table); 0 and 0xffffffff
+    // both decode to None and do not raise side_ref_feature.
+    let mut row = style_row();
+    row[110] = 3;
+    let style = decode_style(&row).unwrap();
+    assert_eq!(style.transform_ref, Some(3));
+    assert_eq!(style.side_ref_feature, None);
+    let mut row = style_row();
+    row[110] = u32::MAX;
+    assert_eq!(decode_style(&row).unwrap().transform_ref, None);
+    let mut row = style_row();
+    row[111] = 1;
+    assert_eq!(decode_style(&row).unwrap().side_ref_feature, Some(4));
 }
 
 #[test]
@@ -1451,4 +1481,346 @@ fn gradient_fail_closed_and_culled_gradients_do_not_intern_stops() {
         "wrapper box + clipper border box; gradient child culled"
     );
     assert!(out.grad_table.is_none(), "culled gradient interns no stops");
+}
+
+fn with_transform_ref(mut row: Vec<u32>, ref_id: u32) -> Vec<u32> {
+    row[110] = ref_id;
+    row
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transform_row(
+    matrix: [f32; 6],
+    pct: [f32; 4],
+    flags: u32,
+    origin_x: (u32, f32),
+    origin_y: (u32, f32),
+    baked: Option<[f32; 2]>,
+) -> [u32; TRANSFORM_STRIDE_U32] {
+    let mut row = [0u32; TRANSFORM_STRIDE_U32];
+    for i in 0..6 {
+        row[TRANSFORM_OFF_MATRIX + i] = f32w(matrix[i]);
+    }
+    for i in 0..4 {
+        row[TRANSFORM_OFF_PCT_W + i] = f32w(pct[i]);
+    }
+    row[TRANSFORM_OFF_FLAGS] = flags;
+    row[TRANSFORM_OFF_ORIGIN_X_UNIT] = origin_x.0;
+    row[TRANSFORM_OFF_ORIGIN_X_VALUE] = f32w(origin_x.1);
+    row[TRANSFORM_OFF_ORIGIN_Y_UNIT] = origin_y.0;
+    row[TRANSFORM_OFF_ORIGIN_Y_VALUE] = f32w(origin_y.1);
+    if let Some([bx, by]) = baked {
+        row[TRANSFORM_OFF_BAKED_X] = f32w(bx);
+        row[TRANSFORM_OFF_BAKED_Y] = f32w(by);
+    }
+    row
+}
+
+fn build_plan_with_transforms(
+    nodes: &[[u32; NODE_STRIDE_U32]],
+    children: &[u32],
+    styles: &[Vec<u32>],
+    transforms: &[u32],
+) -> Result<PlanOutput, PlanError> {
+    let nodes_flat: Vec<u32> = nodes.iter().flat_map(|n| n.iter().copied()).collect();
+    let styles_flat: Vec<u32> = styles
+        .iter()
+        .flat_map(|s| s.iter().copied())
+        .collect::<Vec<u32>>();
+    let input = PlanInput {
+        viewport: viewport_zero(),
+        nodes: &nodes_flat,
+        children,
+        styles: &styles_flat,
+        runs: &[],
+        glyphs: &[],
+        gradients: &[],
+        gradient_stops: &[],
+        transforms,
+    };
+    kernel::plan::build_plan(&input)
+}
+
+#[test]
+fn transform_decode_resolve_matrix_and_origin_px() {
+    // identity row: no flags, zero pct/origin/baked
+    let row = transform_row(
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0; 4],
+        0,
+        (0, 0.0),
+        (0, 0.0),
+        None,
+    );
+    let decoded = decode_transform(&row).unwrap();
+    assert_eq!(decoded.matrix, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(decoded.origin, None);
+    assert_eq!(decoded.baked_shift, None);
+    assert_eq!(decoded.resolve_matrix(40.0, 20.0), [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(decoded.resolve_origin_px(40.0, 20.0), None);
+
+    // percent translate: tx = (wx*W + hx*H)/100, ty = (wy*W + hy*H)/100
+    let row = transform_row(
+        [1.0, 0.0, 0.0, 1.0, 5.0, -3.0],
+        [50.0, -25.0, 10.0, 25.0],
+        0,
+        (0, 0.0),
+        (0, 0.0),
+        None,
+    );
+    let decoded = decode_transform(&row).unwrap();
+    assert_eq!(decoded.resolve_matrix(100.0, 60.0), [1.0, 0.0, 0.0, 1.0, 61.0, -13.0]);
+
+    // cleanMatrix: |v| < 1e-12 collapses to +0; non-finite box dims count as 0
+    let row = transform_row(
+        [1.0, 5e-13, -5e-13, 1.0, 0.0, 0.0],
+        [50.0, 0.0, 0.0, 50.0],
+        0,
+        (0, 0.0),
+        (0, 0.0),
+        None,
+    );
+    let decoded = decode_transform(&row).unwrap();
+    let resolved = decoded.resolve_matrix(f64::NAN, 0.0);
+    assert_eq!(resolved, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(resolved[1].to_bits(), 0);
+
+    // origin axes: center / px / percent / start / end / unset / unresolved
+    let origin_row = |ux: u32, vx: f32, uy: u32, vy: f32| {
+        transform_row(
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0; 4],
+            TRANSFORM_FLAG_ORIGIN_PRESENT,
+            (ux, vx),
+            (uy, vy),
+            None,
+        )
+    };
+    let decoded = decode_transform(&origin_row(ORIGIN_UNIT_CENTER, 0.0, ORIGIN_UNIT_CENTER, 0.0)).unwrap();
+    assert_eq!(decoded.resolve_origin_px(40.0, 20.0), Some([20.0, 10.0]));
+    let decoded = decode_transform(&origin_row(ORIGIN_UNIT_PX, 7.5, ORIGIN_UNIT_PX, -2.0)).unwrap();
+    assert_eq!(decoded.resolve_origin_px(40.0, 20.0), Some([7.5, -2.0]));
+    let decoded = decode_transform(&origin_row(ORIGIN_UNIT_PERCENT, 25.0, ORIGIN_UNIT_PERCENT, 75.0)).unwrap();
+    assert_eq!(decoded.resolve_origin_px(40.0, 20.0), Some([10.0, 15.0]));
+    let decoded = decode_transform(&origin_row(ORIGIN_UNIT_START, 99.0, ORIGIN_UNIT_END, 99.0)).unwrap();
+    assert_eq!(decoded.resolve_origin_px(40.0, 20.0), Some([0.0, 20.0]));
+    let decoded = decode_transform(&origin_row(ORIGIN_UNIT_UNSET, 0.0, ORIGIN_UNIT_UNSET, 0.0)).unwrap();
+    assert_eq!(decoded.resolve_origin_px(40.0, 20.0), Some([20.0, 10.0]));
+    let decoded = decode_transform(&origin_row(ORIGIN_UNIT_UNRESOLVED, 0.0, ORIGIN_UNIT_UNRESOLVED, 0.0)).unwrap();
+    assert_eq!(decoded.resolve_origin_px(40.0, 20.0), Some([0.0, 0.0]));
+    // negative-zero origin normalizes to +0; negative box dims clamp to 0
+    let decoded = decode_transform(&origin_row(ORIGIN_UNIT_PX, -0.0, ORIGIN_UNIT_PX, 0.0)).unwrap();
+    let origin = decoded.resolve_origin_px(-10.0, -5.0).unwrap();
+    assert_eq!(origin, [0.0, 0.0]);
+    assert_eq!(origin[0].to_bits(), 0);
+
+    // baked pure-translation shift
+    let row = transform_row(
+        [1.0, 0.0, 0.0, 1.0, 25.0, 20.0],
+        [0.0; 4],
+        TRANSFORM_FLAG_BAKED_SHIFT,
+        (0, 0.0),
+        (0, 0.0),
+        Some([25.0, 20.0]),
+    );
+    let decoded = decode_transform(&row).unwrap();
+    assert_eq!(decoded.baked_shift, Some([25.0, 20.0]));
+    assert_eq!(decoded.resolve_matrix(50.0, 40.0), [1.0, 0.0, 0.0, 1.0, 25.0, 20.0]);
+}
+
+#[test]
+fn transform_decode_fail_closed() {
+    let base = transform_row(
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0; 4],
+        0,
+        (0, 0.0),
+        (0, 0.0),
+        None,
+    );
+    assert_eq!(decode_transform(&base[..TRANSFORM_STRIDE_U32 - 1]), Err("transform-row-invalid"));
+
+    // non-finite matrix entry
+    let mut row = base;
+    row[TRANSFORM_OFF_MATRIX] = f32w(f32::NAN);
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+    let mut row = base;
+    row[TRANSFORM_OFF_MATRIX + 4] = f32w(f32::INFINITY);
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+
+    // unknown flag bit
+    let mut row = base;
+    row[TRANSFORM_OFF_FLAGS] = 4;
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+
+    // reserved words 17..19 must be zero
+    let mut row = base;
+    row[17] = 1;
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+    let mut row = base;
+    row[19] = 1;
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+
+    // invalid origin unit
+    let mut row = base;
+    row[TRANSFORM_OFF_ORIGIN_X_UNIT] = 7;
+    row[TRANSFORM_OFF_FLAGS] = TRANSFORM_FLAG_ORIGIN_PRESENT;
+    assert_eq!(decode_transform(&row), Err("transform-origin-invalid"));
+
+    // origin words non-zero while the origin flag is off
+    let mut row = base;
+    row[TRANSFORM_OFF_ORIGIN_X_UNIT] = ORIGIN_UNIT_PX;
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+    let mut row = base;
+    row[TRANSFORM_OFF_ORIGIN_Y_VALUE] = f32w(1.0);
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+
+    // baked words non-zero while the baked flag is off
+    let mut row = base;
+    row[TRANSFORM_OFF_BAKED_X] = f32w(1.0);
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+
+    // baked flag on non-translation matrix
+    let mut row = transform_row(
+        [2.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0; 4],
+        TRANSFORM_FLAG_BAKED_SHIFT,
+        (0, 0.0),
+        (0, 0.0),
+        Some([0.0, 0.0]),
+    );
+    assert_eq!(decode_transform(&row), Err("transform-baked-shift-not-translation"));
+    // ... but rotation with zero baked words and flag off is fine
+    row[TRANSFORM_OFF_FLAGS] = 0;
+    row[TRANSFORM_OFF_BAKED_X] = 0;
+    row[TRANSFORM_OFF_BAKED_Y] = 0;
+    assert!(decode_transform(&row).is_ok());
+
+    // non-finite baked shift
+    let row = transform_row(
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0; 4],
+        TRANSFORM_FLAG_BAKED_SHIFT,
+        (0, 0.0),
+        (0, 0.0),
+        Some([f32::NAN, 0.0]),
+    );
+    assert_eq!(decode_transform(&row), Err("transform-row-invalid"));
+}
+
+#[test]
+fn transform_plan_emission_origin_matrix_baked_shift_and_fail_closed() {
+    // root -> baked node (overflow hidden, border) -> child
+    let styles = vec![
+        with_bg(style_row(), [0.1, 0.1, 0.1, 1.0]),
+        with_border(
+            with_overflow_hidden(with_bg(with_transform_ref(style_row(), 1), [1.0, 0.0, 0.0, 1.0])),
+            [2.0; 4],
+            1,
+            [1.0; 4],
+        ),
+        with_bg(style_row(), [0.0, 1.0, 0.0, 1.0]),
+    ];
+    let nodes = [
+        node(-1, 0, 1, 1, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 80.0])),
+        node(0, 1, 1, 2, 1, u32::MAX, 0, Some([35.0, 30.0, 50.0, 40.0])),
+        node(1, 0, 0, 3, 2, u32::MAX, 0, Some([37.0, 32.0, 20.0, 20.0])),
+    ];
+    let rows = [transform_row(
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [50.0, 0.0, 0.0, 50.0],
+        TRANSFORM_FLAG_BAKED_SHIFT,
+        (0, 0.0),
+        (0, 0.0),
+        Some([25.0, 20.0]),
+    )];
+    let transforms: Vec<u32> = rows.iter().flat_map(|r| r.iter().copied()).collect();
+    let output = build_plan_with_transforms(&nodes, &[1, 2], &styles, &transforms).unwrap();
+    let items = &output.items;
+    assert_eq!(items.len(), 3);
+
+    // root box: identity matrix, no origin
+    assert_eq!(items[0].node_id, 1);
+    assert_eq!(items[0].matrix, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    assert_eq!(items[0].transform_origin, None);
+
+    // baked node: paint rect = layout rect - baked shift; matrix = resolved
+    assert_eq!(items[1].node_id, 2);
+    assert_eq!(items[1].rect, [10.0, 10.0, 50.0, 40.0]);
+    assert_eq!(items[1].matrix, [1.0, 0.0, 0.0, 1.0, 25.0, 20.0]);
+    assert_eq!(items[1].transform_origin, None);
+    assert_eq!(items[1].clip_rect, None);
+
+    // child keeps its own rect and is clipped by the post-bake parent padding box
+    assert_eq!(items[2].node_id, 3);
+    assert_eq!(items[2].rect, [37.0, 32.0, 20.0, 20.0]);
+    assert_eq!(items[2].clip_rect, Some([37.0, 32.0, 46.0, 36.0]));
+
+    // matrix output row serialization (stride 8)
+    let mut matrix_rows = Vec::new();
+    write_item_matrix_row(&items[1], &mut matrix_rows);
+    assert_eq!(matrix_rows.len(), ITEM_MATRIX_STRIDE_FLOATS);
+    assert_eq!(
+        &matrix_rows[ITEM_MATRIX_OFF_MATRIX..ITEM_MATRIX_OFF_MATRIX + 6],
+        &[1.0, 0.0, 0.0, 1.0, 25.0, 20.0]
+    );
+    assert_eq!(matrix_rows[ITEM_MATRIX_OFF_ORIGIN], 0.0);
+    assert_eq!(matrix_rows[ITEM_MATRIX_OFF_ORIGIN + 1], 0.0);
+
+    // origin resolution + packing: center origin at 50x40 -> [25, 20]
+    let origin_rows = [transform_row(
+        [2.0, 0.5, -0.5, 3.0, 7.0, -3.0],
+        [0.0; 4],
+        TRANSFORM_FLAG_ORIGIN_PRESENT,
+        (ORIGIN_UNIT_CENTER, 0.0),
+        (ORIGIN_UNIT_PERCENT, 25.0),
+        None,
+    )];
+    let origin_flat: Vec<u32> = origin_rows.iter().flat_map(|r| r.iter().copied()).collect();
+    let origin_styles = vec![with_bg(with_transform_ref(style_row(), 1), [0.5, 0.5, 0.5, 1.0])];
+    let origin_nodes = [node(-1, 0, 0, 9, 0, u32::MAX, 0, Some([10.0, 20.0, 50.0, 40.0]))];
+    let out = build_plan_with_transforms(&origin_nodes, &[], &origin_styles, &origin_flat).unwrap();
+    let item = &out.items[0];
+    assert_eq!(item.matrix, [2.0, 0.5, -0.5, 3.0, 7.0, -3.0]);
+    assert_eq!(item.transform_origin, Some([25.0, 10.0]));
+    let fields = pack_item_fields(item);
+    assert_eq!(&fields[4..12], &[2.0, 0.5, -0.5, 3.0, 7.0, -3.0, 25.0, 10.0]);
+    let mut matrix_rows = Vec::new();
+    write_item_matrix_row(item, &mut matrix_rows);
+    assert_eq!(&matrix_rows[6..8], &[25.0, 10.0]);
+    // packed instance mirrors the same slots in f32
+    let mut instances = vec![0.0f32; INSTANCE_STRIDE_FLOATS];
+    write_instance(&mut instances, 0, item);
+    assert_eq!(&instances[4..12], &[2.0, 0.5, -0.5, 3.0, 7.0, -3.0, 25.0, 10.0]);
+
+    // no rows staged -> feature 3 fail-closed with the offending node id
+    let err = build_plan_with_transforms(&nodes, &[1, 2], &styles, &[]).err().expect("expected build failure");
+    assert_eq!(err, PlanError::Unsupported { feature: FEATURE_TRANSFORM_TABLE, node: 2 });
+
+    // ref out of range with rows staged
+    let mut two_rows = vec![0u32; 2 * TRANSFORM_STRIDE_U32];
+    two_rows[..TRANSFORM_STRIDE_U32].copy_from_slice(&transform_row(
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        [0.0; 4],
+        0,
+        (0, 0.0),
+        (0, 0.0),
+        None,
+    ));
+    let mut node_ref2 = styles.clone();
+    node_ref2[1][110] = 3;
+    let err = build_plan_with_transforms(&nodes, &[1, 2], &node_ref2, &two_rows).err().expect("expected build failure");
+    assert_eq!(err, PlanError::Protocol("transform-ref-out-of-range"));
+
+    // malformed row fails closed
+    let mut bad = two_rows.clone();
+    bad[0] = f32w(f32::NAN);
+    let mut style_ref3 = styles.clone();
+    style_ref3[1][110] = 1;
+    let err = build_plan_with_transforms(&nodes, &[1, 2], &style_ref3, &bad).err().expect("expected build failure");
+    assert_eq!(err, PlanError::Protocol("transform-row-invalid"));
+
+    // misaligned transform table length
+    let err = build_plan_with_transforms(&nodes, &[1, 2], &styles, &[0u32; 7]).err().expect("expected build failure");
+    assert_eq!(err, PlanError::Protocol("table-length-not-aligned"));
 }

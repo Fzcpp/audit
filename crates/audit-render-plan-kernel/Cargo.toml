@@ -3,7 +3,7 @@ name = "audit-render-plan-kernel"
 version = "0.1.0"
 edition = "2021"
 license = "PolyForm-Noncommercial-1.0.0"
-description = "Audit Rust render-plan PoC slice: paint order, clip, box/glyph/gradient item emission, 44-float instance packing, default batch grouping and gradient table"
+description = "Audit Rust render-plan PoC slice: paint order, clip, box/glyph/gradient item emission, transform matrix / origin resolution, 44-float instance packing, default batch grouping and gradient table"
 
 [workspace]
 
