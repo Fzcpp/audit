@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
@@ -838,4 +839,155 @@ test('air_layout text runs + FAF1 FontAsset feed lines; delta text updates rerun
   } finally {
     api.air_layout_session_free(handle2);
   }
+});
+
+function readHexFile(relPath) {
+  const clean = readFileSync(path.join(AUDIT_DIR, relPath), 'utf8').replace(/\s+/g, '');
+  assert.equal(clean.length % 2, 0, `${relPath}: even hex length`);
+  return Buffer.from(clean, 'hex');
+}
+
+test('M158 FAF1 v2 bytes register through air_layout_register_font_asset and drive layout from canonical units', async () => {
+  const api = await instantiateKernel();
+  const arena = makeArena(api);
+  arena.reserve(16384);
+
+  const richBytes = readHexFile('crates/audit-font-metrics/tests/golden/faf1_v2_m140_rich.hex');
+  const basicBytes = readHexFile('crates/audit-font-metrics/tests/golden/faf1_v2_basic.hex');
+  const v1Bytes = readFileSync(FAF1_FIXTURE_PATH);
+  assert.equal(richBytes.byteLength, 312);
+  assert.equal(basicBytes.byteLength, 232);
+
+  // Negative decode paths through the wasm ABI return ERR_FONT_ASSET_DECODE.
+  const badChecksum = Buffer.from(richBytes);
+  badChecksum[104] ^= 0x01;
+  for (const [label, bytes] of [
+    ['bad checksum', badChecksum],
+    ['truncated', richBytes.subarray(0, richBytes.byteLength - 1)],
+    ['short header', richBytes.subarray(0, 16)],
+  ]) {
+    arena.reserve(4096);
+    const ptr = arena.alloc(bytes.byteLength);
+    arena.writeBytes(ptr, bytes);
+    const handle = api.air_layout_session_new();
+    assert.notEqual(handle, 0);
+    try {
+      assert.equal(
+        api.air_layout_register_font_asset(handle, 5, ptr, bytes.byteLength),
+        ERR_FONT_ASSET_DECODE,
+        `${label}: corrupt v2 bytes must fail closed`,
+      );
+    } finally {
+      api.air_layout_session_free(handle);
+    }
+  }
+
+  const layoutWithV2 = (bytes, fontAssetId, text, rootFontSize) => {
+    arena.reserve(16384);
+    const fontPtr = arena.alloc(bytes.byteLength);
+    arena.writeBytes(fontPtr, bytes);
+    const textBuf = Buffer.from(text, 'utf8');
+    const textPtr = arena.alloc(textBuf.byteLength);
+    arena.writeBytes(textPtr, textBuf);
+    const header = arena.alloc(48);
+    writeHeader(arena, header, { nodeCount: 1, styleCount: 1, textRunCount: 1, fontAssetId, rootFontSize });
+    const parent = arena.alloc(4);
+    arena.i32(parent, -1);
+    const styleId = arena.alloc(4);
+    arena.u32(styleId, 0);
+    const flags = arena.alloc(4);
+    arena.u32(flags, 1); // HAS_TEXT
+    const textRunId = arena.alloc(4);
+    arena.u32(textRunId, 0);
+    const iw = arena.alloc(4);
+    arena.f32(iw, 0);
+    const ih = arena.alloc(4);
+    arena.f32(ih, 0);
+    const cs = arena.alloc(2);
+    arena.u16(cs, 1);
+    const rs = arena.alloc(2);
+    arena.u16(rs, 1);
+    const ext = arena.alloc(4);
+    arena.u32(ext, 9);
+    const styleTable = arena.alloc(512);
+    writeBlockStyle(arena, styleTable, 300, 160);
+    const desc = arena.alloc(72);
+    writeTextRunDesc(arena, desc, { runId: 0, bytesPtr: textPtr, bytesLen: textBuf.byteLength, fontAssetId });
+
+    const handle = api.air_layout_session_new();
+    assert.notEqual(handle, 0);
+    try {
+      assert.equal(api.air_layout_register_font_asset(handle, fontAssetId, fontPtr, bytes.byteLength), ERR_OK);
+      assert.equal(api.air_layout_stage_text_run(handle, desc), ERR_OK);
+      assert.equal(
+        api.air_layout_set_tree(handle, header, parent, styleId, flags, textRunId, iw, ih, cs, rs, ext, styleTable),
+        ERR_OK,
+      );
+      assert.equal(api.air_layout_relayout(handle, header, 0, 0), ERR_OK);
+      assert.equal(api.air_layout_lines_count(handle), 1);
+      const dv = new DataView(api.memory.buffer);
+      return {
+        line: readLine(dv, api.air_layout_lines_ptr(handle), 0),
+        row: readRow(dv, api.air_layout_output_ptr(handle), 0),
+      };
+    } finally {
+      api.air_layout_session_free(handle);
+    }
+  };
+
+  // Basic golden (upem 1000, bake 16) at 24px exercises canonical units_to_px
+  // rounding: 600*24/1000 == 14.399999618530273 (0x41666666), whereas scaling
+  // baked px 9.6 by 24/16 gives 0x41666667.
+  const basic24 = layoutWithV2(basicBytes, 6, 'A', 24);
+  assert.equal(basic24.line.endChar, 1);
+  assert.equal(basic24.line.w, 14.399999618530273);
+  assert.notEqual(basic24.line.w, Math.fround(Math.fround(600 * 16 / 1000) * (24 / 16)));
+  assert.equal(basic24.line.baselineY, Math.fround(Math.fround(800 * 24) / 1000));
+  assert.equal(basic24.line.baselineY, 19.200000762939453);
+  const asc = Math.fround(Math.fround(800 * 24) / 1000);
+  const desc = Math.fround(Math.fround(200 * 24) / 1000);
+  const gap = Math.fround(Math.fround(-50 * 24) / 1000);
+  const natural = Math.fround(Math.fround(asc + desc) + gap);
+  assert.equal(natural, 22.799999237060547);
+  assert.equal(basic24.line.h, natural);
+  assert.equal(basic24.row.flagsOut & 256, 256, 'HAS_BASELINE flag set');
+
+  // Rich golden (upem 2048) at 32px: A=21, V=22 + kern -2.5 => 40.5; metrics from units.
+  const rich32 = layoutWithV2(richBytes, 5, 'AV', 32);
+  assert.equal(rich32.line.endChar, 2);
+  assert.equal(rich32.line.w, 40.5);
+  assert.equal(rich32.line.baselineY, 25.59375);
+  assert.equal(rich32.line.h, 33.046875);
+  assert.equal(rich32.row.baselineY, 25.59375);
+
+  // JS M140 encoder bytes (version 2 opt-in) decode and lay out identically.
+  const jsEncoded = encodeFontAsset(
+    {
+      version: 2,
+      unitsPerEm: 2000,
+      fontSizePx: 16,
+      ascenderUnits: 1600,
+      descenderUnits: 400,
+      lineGapUnits: 100,
+      faceIndex: 1,
+      fontHash: 0x11223344,
+      codePoints: [0x41, 0x56],
+      advancesUnits: [1000, 500],
+      kernPairsUnits: [[0x41, 0x56, -100]],
+      coverageIntervals: [[0x41, 0x56]],
+    },
+    { version: 2 },
+  );
+  const jsBytes = Buffer.from(jsEncoded.buffer, jsEncoded.byteOffset, jsEncoded.byteLength);
+  const jsLayout = layoutWithV2(jsBytes, 8, 'AV', 20);
+  // A = 1000*20/2000 = 10; V = 500*20/2000 = 5 + kern -100*20/2000 = -1 => 4; width 14.
+  assert.equal(jsLayout.line.w, 14);
+  assert.equal(jsLayout.line.baselineY, 16);
+  assert.equal(jsLayout.line.h, 21);
+
+  // v1 fixture still registers alongside v2 bytes and drives layout.
+  const v1Layout = layoutWithV2(v1Bytes, 7, 'AV', 16);
+  assert.equal(v1Layout.line.endChar, 2);
+  assert.equal(v1Layout.line.w, 19.5);
+  assert.equal(v1Layout.line.baselineY, 12.796875);
 });
