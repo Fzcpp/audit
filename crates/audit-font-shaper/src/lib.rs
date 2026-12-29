@@ -78,6 +78,18 @@ impl Engine {
     }
 
     pub fn parse_face(&mut self, face_index: u32, font_size_px: f32) -> i32 {
+        if !font_size_px.is_finite() || font_size_px < 0.0 {
+            self.metrics = None;
+            return ShaperError::InvalidFontSize.code();
+        }
+        if let Some(metrics) = self.metrics.as_mut() {
+            if metrics.matches_source(&self.input, face_index) {
+                if !metrics.font_size_matches(font_size_px) {
+                    metrics.reuse_for_size(font_size_px);
+                }
+                return 0;
+            }
+        }
         match FaceMetrics::parse(&self.input, face_index, font_size_px) {
             Ok(metrics) => {
                 self.metrics = Some(metrics);
@@ -150,12 +162,7 @@ impl Engine {
         if byte_len > input.len() {
             return ShapingCode::Ok.code();
         }
-        shaping_glyphs.clear();
-        shaping_glyphs.reserve(count);
-        for chunk in input[..byte_len].chunks_exact(4) {
-            let cp = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            shaping_glyphs.push(metrics.glyph_for_code_point(cp));
-        }
+        metrics.fill_glyphs_le_bytes(&input[..byte_len], shaping_glyphs);
         metrics.check_supported_shaping_glyphs(shaping_glyphs).code()
     }
 
@@ -1777,5 +1784,194 @@ mod tests {
         assert!((out[1] - 19.84).abs() < 1e-4);
         assert_eq!(out[0].to_bits(), out[2].to_bits());
         assert_eq!(out[1].to_bits(), out[3].to_bits());
+    }
+
+    fn stage_bytes(engine: &mut Engine, bytes: &[u8]) {
+        let ptr = engine.ensure_input_capacity(bytes.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+    }
+
+    #[test]
+    fn parse_face_reuses_resident_metrics_across_sizes_bit_exact() {
+        let ttf = fixture::build_minimal_ttf_with_gsub();
+        let sample: [u32; 10] = [
+            65, 86, 32, 0x4E00, 0x4E01, 0x0301, 0xFE0F, 0x1F600, 0xD800, 0xFFFF,
+        ];
+        let pairs = [
+            (65u32, 86u32),
+            (86, 65),
+            (65, 65),
+            (32, 65),
+            (0x4E00, 0x0301),
+            (0xD800, 65),
+        ];
+        let assert_matches_fresh = |engine: &Engine, size: f32| {
+            let fresh = FaceMetrics::parse(&ttf, 0, size).unwrap();
+            let m = engine.metrics().expect("metrics must be present");
+            assert_eq!(m.units_per_em(), fresh.units_per_em());
+            assert_eq!(m.font_hash(), fresh.font_hash());
+            assert_eq!(
+                m.ascender_px().to_bits(),
+                fresh.ascender_px().to_bits(),
+                "ascender size {size}"
+            );
+            assert_eq!(
+                m.descender_px().to_bits(),
+                fresh.descender_px().to_bits(),
+                "descender size {size}"
+            );
+            assert_eq!(
+                m.line_height_px().to_bits(),
+                fresh.line_height_px().to_bits(),
+                "line height size {size}"
+            );
+            for &cp in &sample {
+                assert_eq!(
+                    m.advance_of(cp).to_bits(),
+                    fresh.advance_of(cp).to_bits(),
+                    "advance U+{cp:X} size {size}"
+                );
+                assert_eq!(
+                    m.glyph_bbox(cp).map(|r| r.map(f32::to_bits)),
+                    fresh.glyph_bbox(cp).map(|r| r.map(f32::to_bits)),
+                    "bbox U+{cp:X} size {size}"
+                );
+            }
+            for &(left, right) in &pairs {
+                assert_eq!(
+                    m.kern_of(left, right).to_bits(),
+                    fresh.kern_of(left, right).to_bits(),
+                    "kern ({left},{right}) size {size}"
+                );
+            }
+        };
+
+        let mut engine = Engine::new();
+        stage_bytes(&mut engine, &ttf);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_matches_fresh(&engine, 16.0);
+
+        // Stage code points and run shaping so the resident face holds built GSUB candidates.
+        let cps = [65u32, 86];
+        let mut cp_bytes = Vec::new();
+        for cp in cps {
+            cp_bytes.extend_from_slice(&cp.to_le_bytes());
+        }
+        stage_bytes(&mut engine, &cp_bytes);
+        assert_eq!(
+            engine.check_shaping(2),
+            ShapingCode::UnsupportedLigature.code()
+        );
+        let builds_before = engine.metrics().unwrap().glyph_candidate_builds();
+        assert!(builds_before > 0);
+
+        // Restage the exact font bytes: same-size and changed-size parses reuse the resident
+        // FaceMetrics (parsed face, decoded GSUB tables and candidate cache stay resident).
+        stage_bytes(&mut engine, &ttf);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().glyph_candidate_builds(), builds_before);
+        assert_matches_fresh(&engine, 16.0);
+
+        assert_eq!(engine.parse_face(0, 32.0), 0);
+        assert_eq!(engine.metrics().unwrap().glyph_candidate_builds(), builds_before);
+        assert_matches_fresh(&engine, 32.0);
+
+        // check_shaping at the new size uses the kept glyph/candidate caches (no rebuilds).
+        stage_bytes(&mut engine, &cp_bytes);
+        assert_eq!(
+            engine.check_shaping(2),
+            ShapingCode::UnsupportedLigature.code()
+        );
+        assert_eq!(engine.metrics().unwrap().glyph_candidate_builds(), builds_before);
+
+        // fill_advances at the reused size matches a fresh parse bit-for-bit.
+        let fresh_32 = FaceMetrics::parse(&ttf, 0, 32.0).unwrap();
+        let mut fresh_out = Vec::new();
+        fresh_32.fill_advances(&sample, &mut fresh_out);
+        let mut sample_bytes = Vec::new();
+        for cp in sample {
+            sample_bytes.extend_from_slice(&cp.to_le_bytes());
+        }
+        stage_bytes(&mut engine, &sample_bytes);
+        assert_eq!(engine.fill_advances(sample.len() as u32), sample.len() as u32);
+        let base = engine.output_ptr();
+        let out = unsafe { std::slice::from_raw_parts(base, sample.len()) };
+        for (i, expected) in fresh_out.iter().enumerate() {
+            assert_eq!(out[i].to_bits(), expected.to_bits(), "fill advance {i} at 32px");
+        }
+
+        stage_bytes(&mut engine, &ttf);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().glyph_candidate_builds(), builds_before);
+        assert_matches_fresh(&engine, 16.0);
+
+        // -0.0 has different bits than +0.0 and must re-scale exactly like a fresh parse.
+        assert_eq!(engine.parse_face(0, -0.0), 0);
+        assert_matches_fresh(&engine, -0.0);
+
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_matches_fresh(&engine, 16.0);
+    }
+
+    #[test]
+    fn parse_face_reparses_on_source_change_and_errors_clear_metrics() {
+        let ttc = fixture::build_minimal_ttc();
+        let ttf = fixture::build_minimal_ttf();
+        let mut engine = Engine::new();
+        stage_bytes(&mut engine, &ttc);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
+
+        // Same bytes, different face index: must reparse, not reuse face 0's metrics.
+        assert_eq!(engine.parse_face(1, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().units_per_em(), 2000);
+        assert!((engine.metrics().unwrap().advance_of(65) - 4.8).abs() < 1e-4);
+
+        // Invalid sizes drop the parsed face, preserving prior error semantics.
+        assert_eq!(
+            engine.parse_face(1, -1.0),
+            ShaperError::InvalidFontSize.code()
+        );
+        assert!(engine.metrics().is_none());
+        assert_eq!(engine.fill_advances(1), 0);
+        assert_eq!(engine.glyph_bbox(65), GlyphBBoxCode::NoFace.code());
+
+        stage_bytes(&mut engine, &ttc);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
+
+        // Same length but mutated source bytes must not reuse the resident metrics.
+        engine.input[0] ^= 0xFF;
+        assert_eq!(
+            engine.parse_face(0, 16.0),
+            ShaperError::UnknownMagic.code()
+        );
+        assert!(engine.metrics().is_none());
+
+        stage_bytes(&mut engine, &ttc);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
+
+        // Different valid font bytes (also different length) reparse cleanly.
+        stage_bytes(&mut engine, &ttf);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
+        assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
+
+        // Trailing bytes beyond the stored font bytes also bypass the reuse fast path.
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32 + 4);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+            std::ptr::write_bytes(ptr.add(ttf.len()), 0, 4);
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
+
+        // Restoring the exact byte slice reuses again without error.
+        stage_bytes(&mut engine, &ttf);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
     }
 }
