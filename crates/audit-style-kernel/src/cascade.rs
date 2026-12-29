@@ -2,17 +2,23 @@
 //! legacy-record fields. Port of the supported subset of
 //! `src/air-style/resolver.mjs` `computeElementEntry` + helper functions.
 //!
-//! Out of the PoC slice (typed `NODE_ERR_UNSUPPORTED` row error when a node
-//! needs them): grid track templates/lines and env() in any non-custom
-//! declaration value (including calc(), unknown-name fallbacks, shorthands,
-//! side-table properties and var()-resolved custom properties). Pseudo-element
+//! M236 added CSS grid support (grid-template-columns/rows, grid-auto-rows/
+//! columns, grid-auto-flow, grid-column/row/area/template shorthands and
+//! grid-line placements, emitted as gridTracks side rows) and `env()`
+//! resolution: `env(safe-area-inset-top/right/bottom/left)` reads the AST1
+//! header safe-area insets (flag bit2, default 0), unknown names resolve
+//! through their fallback (nested fallbacks bounded to 8 rounds) including
+//! inside calc()/var() expansions. `env()` terms that cannot be resolved
+//! (unknown name without a fallback, malformed call, unusable viewport) still
+//! fail closed with the typed `NODE_ERR_UNSUPPORTED` row error. Pseudo-element
 //! rules are supported through `KIND_PSEUDO` tree nodes: their declarations
 //! come only from pseudo-element selectors matched against the originating
 //! element (no UA defaults, no inline declarations) and they inherit from that
 //! element's computed entry, mirroring JS `resolvePseudo`.
 //! Other invalid values (unknown units, caption-side keywords outside
-//! top/bottom/left/right, invalid 3/4-value object-position) follow JS
-//! drop/default handling and stay error 0.
+//! top/bottom/left/right, invalid 3/4-value object-position, invalid grid
+//! track/line/auto-flow values that JS drops) follow JS drop/default handling
+//! and stay error 0.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -424,6 +430,15 @@ pub(crate) struct GridStyle {
     pub align_self: String,
     pub justify_self: String,
     pub justify_items: String,
+    pub template_columns: Vec<crate::grid::GridTrack>,
+    pub template_rows: Vec<crate::grid::GridTrack>,
+    pub auto_rows: Vec<crate::grid::GridTrack>,
+    pub auto_columns: Vec<crate::grid::GridTrack>,
+    pub auto_flow: String,
+    pub column_start: String,
+    pub column_end: String,
+    pub row_start: String,
+    pub row_end: String,
 }
 
 #[derive(Debug, Clone)]
@@ -729,6 +744,7 @@ fn is_valid_margin_value(text: &str, opts: &FilterOpts) -> bool {
                 viewport_w: opts.length_ctx.viewport_w,
                 viewport_h: opts.length_ctx.viewport_h,
                 percent_base: Some(opts.length_ctx.viewport_w),
+                safe_area: opts.length_ctx.safe_area,
             };
             if let Some(res) = evaluate_calc(&len.expression, &ctx) {
                 if res.is_length && res.value.is_finite() {
@@ -781,6 +797,7 @@ fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
                     } else {
                         opts.length_ctx.viewport_w
                     }),
+                    safe_area: opts.length_ctx.safe_area,
                 };
                 return match evaluate_calc(&len.expression, &ctx) {
                     Some(res) => res.is_length && res.value.is_finite() && res.value >= 0.0,
@@ -792,6 +809,16 @@ fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
         "justify-items" | "align-items" | "align-self" | "justify-self" => {
             parse_alignment_keyword(prop, t).is_some()
         }
+        "grid-template-columns" | "grid-template-rows" => {
+            crate::grid::parse_grid_track_list(t, false).is_some()
+        }
+        "grid-auto-rows" | "grid-auto-columns" => {
+            crate::grid::parse_grid_track_list(t, true).is_some()
+        }
+        "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
+            crate::grid::normalize_grid_line(t).is_some()
+        }
+        "grid-auto-flow" => crate::grid::parse_grid_auto_flow(t).is_some(),
         "object-fit" => matches!(low.as_str(), "fill" | "contain" | "cover" | "none" | "scale-down"),
         "object-position" => values::parse_object_position(t).is_some(),
         "clip-path" => low == "none" || parse_clip_path(t).is_some(),
@@ -826,6 +853,7 @@ fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
                     viewport_w: opts.length_ctx.viewport_w,
                     viewport_h: opts.length_ctx.viewport_h,
                     percent_base: Some(opts.length_ctx.viewport_w),
+                    safe_area: opts.length_ctx.safe_area,
                 };
                 return match evaluate_calc(&len.expression, &ctx) {
                     Some(res) => res.is_length && res.value.is_finite() && res.value >= 0.0,
@@ -855,6 +883,7 @@ fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
                     viewport_w: opts.length_ctx.viewport_w,
                     viewport_h: opts.length_ctx.viewport_h,
                     percent_base: Some(opts.length_ctx.viewport_w),
+                    safe_area: opts.length_ctx.safe_area,
                 };
                 return match evaluate_calc(&expression, &ctx) {
                     Some(res) => res.is_length && res.value.is_finite() && res.value >= 0.0,
@@ -918,6 +947,9 @@ fn is_valid_side_shorthand(prop: &str, value: &str, opts: &FilterOpts) -> bool {
         }
         "animation" => values::parse_animation_shorthand(value).is_some(),
         "transition" => values::parse_transition_shorthand(value).is_some(),
+        "grid-column" | "grid-row" | "grid-area" | "grid-template" => {
+            expand_shorthand(prop, value, None).is_some()
+        }
         "gap" | "grid-gap" => {
             if let Some(expanded) = expand_shorthand(prop, value, None) {
                 let r = expanded
@@ -1101,6 +1133,7 @@ fn percent_decomp(expression: &str, ctx: LengthCtx) -> Option<(f64, f64)> {
             viewport_w: ctx.viewport_w,
             viewport_h: ctx.viewport_h,
             percent_base: Some(base),
+            safe_area: ctx.safe_area,
         };
         let res = evaluate_calc(expression, &c)?;
         if res.is_length && res.value.is_finite() {
@@ -1125,6 +1158,7 @@ fn classify_flex_basis(
     root_font_size: f64,
     viewport_w: f64,
     viewport_h: f64,
+    safe_area: [f64; 4],
 ) -> Result<FlexClass, NodeError> {
     let fb = match flex_basis {
         None => return Ok(FlexClass::unset()),
@@ -1193,7 +1227,8 @@ fn classify_flex_basis(
         },
         FlexBasis::Calc { expression } => {
             let ctx = LengthCtx::new(font_size, root_font_size, viewport_w, viewport_h)
-                .with_percent_base(viewport_w);
+                .with_percent_base(viewport_w)
+                .with_safe_area(safe_area);
             if expression.contains('%') {
                 let (pct, px) = match percent_decomp(expression, ctx) {
                     Some(v) => v,
@@ -1360,6 +1395,7 @@ fn resolve_font_size_first(
     default_font_size: f64,
     viewport_w: f64,
     viewport_h: f64,
+    safe_area: [f64; 4],
 ) -> f64 {
     if let Some(value) = own {
         let lv = value.to_lowercase();
@@ -1367,7 +1403,7 @@ fn resolve_font_size_first(
             return default_font_size;
         }
         if lv != "inherit" {
-            if let Some(v) = resolve_font_size(value, parent_font_size, root_font_size, viewport_w, viewport_h) {
+            if let Some(v) = resolve_font_size(value, parent_font_size, root_font_size, viewport_w, viewport_h, safe_area) {
                 return v;
             }
         }
@@ -1583,9 +1619,19 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     }
     let lookup = |name: &str| -> Option<String> { raw_custom.get(name).cloned() };
 
-    // Fail-closed detection for JS-supported value families the kernel slice
-    // does not implement. Without this the declaration would be silently
-    // dropped and the row would diverge with error 0.
+    // Fail-closed detection for `env()` calls the kernel cannot resolve.
+    // Known safe-area names (`safe-area-inset-top/right/bottom/left`) and
+    // unknown names carrying a resolvable fallback resolve like JS; an unknown
+    // env name without a fallback (or a malformed env call / nested
+    // unresolvable fallback) reports the typed unsupported row error instead
+    // of silently dropping the declaration. Unreferenced custom properties
+    // holding env() stay error 0, matching JS.
+    let parent_font_size = parent.map(|p| p.font_size).unwrap_or(default_font_size);
+    let root_font_size = parent
+        .map(|p| p.root_font_size_for_children)
+        .unwrap_or(default_font_size);
+    let env_scan_ctx = LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h)
+        .with_safe_area(tree.safe_area);
     let mut unsupported_value = false;
     for d in &decls {
         if d.prop.starts_with("--") {
@@ -1598,25 +1644,16 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         if value.is_empty() {
             continue;
         }
-        if values::has_env_function(&value) {
-            // env()/safe-area resolution is out of the PoC slice while the JS
-            // resolver implements it (known safe-area names, unknown-name
-            // fallbacks, calc(), filter/shadow/transform/clip-path values).
-            // Fail closed for every non-custom property instead of silently
-            // dropping the declaration.
+        if values::has_env_call(&value) && !values::env_terms_resolvable(&value, &env_scan_ctx) {
             unsupported_value = true;
         }
     }
 
-    let parent_font_size = parent.map(|p| p.font_size).unwrap_or(default_font_size);
-    let root_font_size = parent
-        .map(|p| p.root_font_size_for_children)
-        .unwrap_or(default_font_size);
     let parent_color = parent.map(|p| p.color).unwrap_or(Color::BLACK);
 
     let mut filter_opts = FilterOpts {
         current_color: parent_color,
-        length_ctx: LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h),
+        length_ctx: LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h).with_safe_area(tree.safe_area),
     };
 
     let mut normal_decls: Vec<Decl> = Vec::new();
@@ -1644,12 +1681,13 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         default_font_size,
         viewport_w,
         viewport_h,
+        tree.safe_area,
     );
     let root_font_size_for_children = parent
         .map(|p| p.root_font_size_for_children)
         .unwrap_or(font_size);
     let rem_base = root_font_size_for_children;
-    filter_opts.length_ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h);
+    filter_opts.length_ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
     let accepted_side = filter_side_table_decls(&side_decls, &lookup, &filter_opts, false);
     let mut filtered_winners = filtered_normal;
     for d in accepted_side {
@@ -1816,7 +1854,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     // line-height
     let mut line_height = font_size * 1.2;
     if let Some(raw) = effective.get("line-height") {
-        if let Some(lh) = resolve_line_height(raw, font_size, parent_font_size, rem_base, viewport_w, viewport_h) {
+        if let Some(lh) = resolve_line_height(raw, font_size, parent_font_size, rem_base, viewport_w, viewport_h, tree.safe_area) {
             line_height = lh;
         }
     }
@@ -1838,7 +1876,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             if s == "normal" {
                 letter_spacing = 0.0;
             } else {
-                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h);
+                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
                 if let Some(px) = resolve_px_value(raw, &ctx) {
                     letter_spacing = px;
                 }
@@ -1904,7 +1942,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     }
 
     // shadows
-    let shadow_ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h)
+    let shadow_ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
         .with_percent_base(viewport_w);
     let mut text_shadow: Vec<ShadowLayer> = if initial_set.contains("text-shadow") {
         Vec::new()
@@ -1952,7 +1990,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     // transform
     if let Some(raw) = effective.get("transform") {
         if trim_ws(raw).to_lowercase() != "none" {
-            let tctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+            let tctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
             match parse_transform(raw, &tctx) {
                 TransformOutcome::Ok(t) => entry.transform = Some(t),
                 TransformOutcome::Invalid => {}
@@ -1999,9 +2037,19 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             Some(r) => r,
             None => continue,
         };
-        if raw.to_lowercase().contains("env(") {
-            // env()/safe-area is out of the PoC slice.
-            entry.error = Some(NodeError::unsupported());
+        if values::has_env_call(raw) {
+            // JS unit-slot env branch: resolveEnvLengthPx(raw, ...,
+            // percentBase) with the tree safe-area insets; null/!finite keeps
+            // the slot unset.
+            let percent_base = if *height_base { viewport_h } else { viewport_w };
+            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h)
+                .with_percent_base(percent_base)
+                .with_safe_area(tree.safe_area);
+            if let Some(px) = values::resolve_env_length_px(raw, &ctx) {
+                if px.is_finite() {
+                    write_unit_slot(&mut rec, *slot, U1_PX, px);
+                }
+            }
             continue;
         }
         let len = match parse_length(raw) {
@@ -2018,7 +2066,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             }
             LenUnit::Calc => {
                 if matches!(*prop, "left" | "right" | "top" | "bottom") {
-                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
                     if let Some((pct, px)) = percent_decomp(&len.expression, ctx) {
                         if pct != 0.0 {
                             let margin_prop = format!("margin-{prop}");
@@ -2034,7 +2082,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                         }
                     }
                 }
-                let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h)
+                let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
                     .with_percent_base(percent_base);
                 if let Some(px) = resolve_length(&len, &ctx) {
                     if px.is_finite() {
@@ -2087,11 +2135,11 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             if let Some((_, v)) = BORDER_WIDTH_KEYWORDS.iter().find(|(k, _)| *k == low) {
                 Some(*v)
             } else {
-                let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+                let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
                 resolve_px_value(raw, &ctx)
             }
         } else {
-            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
             resolve_px_value(raw, &ctx)
         };
         if let Some(px) = px {
@@ -2114,7 +2162,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     // row-gap / column-gap
     if let Some(raw) = effective.get("row-gap") {
         if trim_ws(raw).to_lowercase() != "normal" {
-            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
                 .with_percent_base(viewport_h);
             if let Some(px) = resolve_px_value(raw, &ctx) {
                 if px.is_finite() && px >= 0.0 {
@@ -2125,7 +2173,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
     }
     if let Some(raw) = effective.get("column-gap") {
         if trim_ws(raw).to_lowercase() != "normal" {
-            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
                 .with_percent_base(viewport_w);
             if let Some(px) = resolve_px_value(raw, &ctx) {
                 if px.is_finite() && px >= 0.0 {
@@ -2137,7 +2185,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
 
     // opacity
     if let Some(raw) = effective.get("opacity") {
-        let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+        let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
         if let Some(v) = parse_number_or_percent(raw, &ctx) {
             rec.write_f32(L_OPACITY, v.min(1.0).max(0.0));
         }
@@ -2166,7 +2214,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             || lower.starts_with("min(")
             || lower.starts_with("max(")
         {
-            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
             if let Some(res) = evaluate_calc(&s, &ctx) {
                 if !res.is_length && res.value.is_finite() && res.value >= 0.0 {
                     rec.write_f32(slot, res.value);
@@ -2213,7 +2261,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                     let _ = lower_chars;
                     let arg: String = chars[arg_start..end].iter().collect();
                     let arg = trim_ws(&arg);
-                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area);
                     if let Some(px) = resolve_px_value(arg, &ctx) {
                         rec.write_f32(L_BACKDROP_BLUR, px.max(0.0));
                     }
@@ -2243,7 +2291,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         let parsed = parse_flex_basis(raw).unwrap_or(FlexBasis::Auto);
         let value = match parsed {
             FlexBasis::Calc { expression } => {
-                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
                     .with_percent_base(viewport_w);
                 match resolve_length(
                     &values::Length {
@@ -2267,7 +2315,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         };
         if let Some(v) = value {
             entry.flex_basis = Some(v);
-            match classify_flex_basis(&entry.flex_basis, font_size, rem_base, viewport_w, viewport_h) {
+            match classify_flex_basis(&entry.flex_basis, font_size, rem_base, viewport_w, viewport_h, tree.safe_area) {
                 Ok(fc) => entry.flex_class = fc,
                 Err(err) => {
                     entry.error = Some(err);
@@ -2292,7 +2340,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                     let mut px: Option<f64> = None;
                     if let Some(l) = len {
                         if !matches!(l.unit, LenUnit::Auto | LenUnit::None | LenUnit::Percent) {
-                            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+                            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
                                 .with_percent_base(viewport_w);
                             px = resolve_length(&l, &ctx);
                         }
@@ -2415,15 +2463,26 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         || display_code == D_INLINE_GRID
         || declared_side_props.iter().any(|p| is_grid_related_prop(p));
     if grid_relevant {
-        // grid template tracks are out of slice when present.
-        for prop in ["grid-template-columns", "grid-template-rows", "grid-auto-rows", "grid-auto-columns"] {
-            if let Some(raw) = effective.get(prop) {
-                let low = trim_ws(raw).to_lowercase();
-                if !low.is_empty() && low != "none" {
-                    entry.error = Some(NodeError::unsupported());
-                }
+        let read_tracks = |prop: &str, kind_auto: bool, fallback: Vec<crate::grid::GridTrack>| -> Vec<crate::grid::GridTrack> {
+            match effective.get(prop) {
+                Some(raw) => crate::grid::parse_grid_track_list(raw, kind_auto).unwrap_or(fallback),
+                None => fallback,
             }
-        }
+        };
+        let template_columns = read_tracks("grid-template-columns", false, Vec::new());
+        let template_rows = read_tracks("grid-template-rows", false, Vec::new());
+        let auto_rows = read_tracks("grid-auto-rows", true, vec![crate::grid::GridTrack::Auto]);
+        let auto_columns = read_tracks("grid-auto-columns", true, vec![crate::grid::GridTrack::Auto]);
+        let auto_flow = effective
+            .get("grid-auto-flow")
+            .and_then(|raw| crate::grid::parse_grid_auto_flow(raw))
+            .unwrap_or_else(|| "row".to_string());
+        let read_line = |prop: &str| -> String {
+            effective
+                .get(prop)
+                .and_then(|raw| crate::grid::normalize_grid_line(raw))
+                .unwrap_or_else(|| "auto".to_string())
+        };
         let read_align = |prop: &str, fallback: &str| -> String {
             effective
                 .get(prop)
@@ -2434,6 +2493,15 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
             align_self: read_align("align-self", "auto"),
             justify_self: read_align("justify-self", "auto"),
             justify_items: read_align("justify-items", "normal"),
+            template_columns,
+            template_rows,
+            auto_rows,
+            auto_columns,
+            auto_flow,
+            column_start: read_line("grid-column-start"),
+            column_end: read_line("grid-column-end"),
+            row_start: read_line("grid-row-start"),
+            row_end: read_line("grid-row-end"),
         });
     }
 
@@ -2454,7 +2522,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
         let empty_cells = read_kw("empty-cells", parse_empty_cells, "show");
         let mut border_spacing = "0px".to_string();
         if let Some(raw) = effective.get("border-spacing") {
-            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
                 .with_percent_base(viewport_w);
             if let Some(tokens) = parse_border_spacing(raw, &ctx) {
                 border_spacing = tokens.join(" ");
@@ -2514,7 +2582,7 @@ fn resolve_node(input: ResolveNodeInput<'_, '_>) -> Option<ComputedEntry> {
                 }
             }
         }
-        let filter_ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+        let filter_ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h).with_safe_area(tree.safe_area)
             .with_percent_base(viewport_w);
         if let Some(filter_raw) = effective.get("filter") {
             if let Some(parsed) = parse_filter_list(filter_raw, color, &filter_ctx) {
@@ -2616,8 +2684,8 @@ mod tests {
     };
     use crate::tree::{
         decode_tree, encode_tree_for_test, encode_tree_with_flags_for_test,
-        encode_tree_with_pseudos_for_test, KIND_DOCUMENT, KIND_ELEMENT, TREE_FLAG_SCHEMA_REV1,
-        TREE_FLAG_UA_DEFAULTS,
+        encode_tree_with_pseudos_for_test, encode_tree_with_safe_area_for_test, KIND_DOCUMENT,
+        KIND_ELEMENT, TREE_FLAG_SCHEMA_REV1, TREE_FLAG_UA_DEFAULTS,
     };
 
     fn enc_str(w: &mut Vec<u8>, s: &str) {
@@ -2884,6 +2952,7 @@ mod tests {
             class_rule("anim", &[("animation", "x 1s linear")], 2.0),
             class_rule("gridt", &[("display", "grid"), ("grid-template-columns", "1fr 1fr")], 3.0),
             class_rule("calcenv", &[("width", "env(safe-area-inset-top)")], 4.0),
+            class_rule("envnofb", &[("width", "env(no-such-var)")], 5.0),
         ]);
         let tree_bytes = encode_tree_for_test(
             1000.0,
@@ -2896,6 +2965,7 @@ mod tests {
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "anim", vec![], vec![]),
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "gridt", vec![], vec![]),
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "calcenv", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envnofb", vec![], vec![]),
             ],
         );
         let tree = decode_tree(&tree_bytes).unwrap();
@@ -2903,11 +2973,16 @@ mod tests {
         assert_eq!(out.errors[1], NODE_ERR_NONE);
         assert_eq!(out.errors[2], NODE_ERR_NONE, "rotate transform resolves");
         assert_eq!(out.errors[3], NODE_ERR_NONE, "animation resolves");
-        assert_eq!(out.errors[4], NODE_ERR_UNSUPPORTED, "grid template stays fail-closed");
-        assert_eq!(out.errors[5], NODE_ERR_UNSUPPORTED, "env stays fail-closed");
-        assert!(out.records[4].iter().all(|&w| w == 0));
-        assert!(out.records[5].iter().all(|&w| w == 0));
-        assert_eq!(out.resolved_nodes, 3);
+        assert_eq!(out.errors[4], NODE_ERR_NONE, "grid template resolves (M236)");
+        assert_eq!(out.errors[5], NODE_ERR_NONE, "known safe-area env resolves (M236)");
+        assert_eq!(out.errors[6], NODE_ERR_UNSUPPORTED, "unknown env without fallback fails closed");
+        assert!(out.records[6].iter().all(|&w| w == 0));
+        assert_eq!(out.resolved_nodes, 5);
+        assert_eq!(out.side_tables.grid_tracks.len(), 1, "gridTracks side row interned");
+        assert_eq!(out.side_tables.grid_tracks[0].axis, GRID_AXIS_COLUMNS);
+        assert_eq!(out.side_tables.grid_tracks[0].tracks.len(), 2);
+        assert_eq!(out.records[5][W_WIDTH_UNIT], U2_PX);
+        assert_eq!(out.records[5][W_WIDTH_VALUE], 0);
     }
 
     #[test]
@@ -3036,7 +3111,7 @@ mod tests {
     }
 
     #[test]
-    fn env_functions_fail_closed_for_non_custom_declarations() {
+    fn env_functions_resolve_safe_area_and_fail_closed_for_unknown_without_fallback() {
         let rules = table(&[
             class_rule("envcalc", &[("padding-left", "calc(10px + env(safe-area-inset-left))")], 0.0),
             class_rule("envfallback", &[("padding-left", "env(unknown-var, 12px)")], 1.0),
@@ -3051,11 +3126,17 @@ mod tests {
             class_rule("envvar", &[("--x", "env(unknown-var, 12px)"), ("padding-left", "var(--x)")], 10.0),
             class_rule("unused", &[("--x", "env(unknown-var, 12px)"), ("color", "#00ff00")], 11.0),
             class_rule("ok", &[("color", "#ff0000")], 12.0),
+            class_rule("nofb", &[("padding-left", "env(no-such-var)")], 13.0),
+            class_rule("nofb-var", &[("--x", "env(no-such-var)"), ("padding-left", "var(--x)")], 14.0),
+            class_rule("nofb-nested", &[("padding-left", "env(a, env(no-such-var))")], 15.0),
+            class_rule("nested", &[("padding-left", "env(a, env(safe-area-inset-top, 7px))")], 16.0),
         ]);
-        let tree_bytes = encode_tree_for_test(
+        let tree_bytes = encode_tree_with_safe_area_for_test(
             1000.0,
             800.0,
             16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            Some([47.0, 5.0, 34.0, 2.0]),
             &[
                 (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "envcalc", vec![], vec![]),
@@ -3071,20 +3152,43 @@ mod tests {
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "envvar", vec![], vec![]),
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "unused", vec![], vec![]),
                 (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "nofb", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "nofb-var", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "nofb-nested", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "nested", vec![], vec![]),
             ],
+            &[],
         );
         let tree = decode_tree(&tree_bytes).unwrap();
         let out = resolve_all(&rules, &tree);
-        assert_eq!(out.errors[0], NODE_ERR_NONE);
-        for idx in 1..=11 {
+        for idx in 0..=13 {
+            assert_eq!(out.errors[idx], NODE_ERR_NONE, "node {idx} resolves");
+        }
+        for idx in 14..=16 {
             assert_eq!(out.errors[idx], NODE_ERR_UNSUPPORTED, "node {idx} must fail closed");
             assert!(out.records[idx].iter().all(|&w| w == 0), "node {idx} record must be zeroed");
         }
-        // An unreferenced custom property holding env() is not a declaration
-        // value itself; it stays error 0 like the JS resolver.
-        assert_eq!(out.errors[12], NODE_ERR_NONE);
-        assert_eq!(out.errors[13], NODE_ERR_NONE);
-        assert_eq!(out.resolved_nodes, 2);
+        assert_eq!(out.resolved_nodes, 14);
+        let px = |v: f32| v.to_bits();
+        assert_eq!(out.records[1][W_PADDING_LEFT_UNIT], U2_PX);
+        assert_eq!(out.records[1][W_PADDING_LEFT_VALUE], px(12.0), "calc(10px + 2px)");
+        assert_eq!(out.records[2][W_PADDING_LEFT_VALUE], px(12.0), "fallback 12px");
+        assert_eq!(out.records[3][W_PADDING_LEFT_VALUE], px(12.0), "padding shorthand");
+        assert_eq!(out.records[11][W_PADDING_LEFT_VALUE], px(12.0), "var() -> env fallback");
+        assert_eq!(out.records[17][W_PADDING_LEFT_VALUE], px(47.0), "nested fallback known inset");
+        assert_eq!(out.records[10][W_FONT_SIZE_VALUE], px(7.0), "font-size calc(5px + 2px)");
+        assert_eq!(out.side_tables.filters[0].steps[0].kind, 1, "blur filter step");
+        assert_eq!(out.side_tables.filters[0].steps[0].value, 2.0);
+        assert_eq!(out.side_tables.clip_shapes[0].inset_top.value, 5.0);
+        assert!(
+            out.side_tables.images.iter().any(|r| {
+                r.object_position_x.value == 10.0 && r.object_position_y.value == 25.0
+            }),
+            "object-position calc env resolves at emit time with zero insets"
+        );
+        assert_eq!(out.side_tables.shadows[0].layers[0].blur, 7.0);
+        assert_eq!(out.side_tables.transforms[0].matrix[4], 7.0);
+        assert_eq!(out.records[12][W_COLOR_R], 0, "unreferenced custom prop env stays error 0");
     }
 
     #[test]
@@ -3153,11 +3257,12 @@ mod tests {
         .unwrap();
         let out = resolve_all(&rules, &tree);
         // 0 document, 1 card, 2 ::before, 3 ::after, 4 ::first-line
-        // (no matching rule -> unresolved), 5 ::marker (env() -> error 2).
-        assert_eq!(out.errors, vec![0, 0, 0, 0, 0, NODE_ERR_UNSUPPORTED]);
-        assert_eq!(out.resolved_nodes, 3, "card + ::before + ::after");
+        // (no matching rule -> unresolved), 5 ::marker (env fallback resolves).
+        assert_eq!(out.errors, vec![0, 0, 0, 0, 0, 0]);
+        assert_eq!(out.resolved_nodes, 4, "card + ::before + ::after + ::marker");
         assert!(out.records[4].iter().all(|&w| w == 0), "unmatched pseudo row stays zeroed");
-        assert!(out.records[5].iter().all(|&w| w == 0), "env() pseudo row stays zeroed");
+        assert_eq!(out.records[5][W_PADDING_LEFT_UNIT], U2_PX);
+        assert_eq!(out.records[5][W_PADDING_LEFT_VALUE], 12.0f32.to_bits());
 
         let card = out.records[1];
         assert_eq!(card[W_PADDING_LEFT_VALUE], 0x40e00000, "inline padding 7px");
@@ -3209,7 +3314,7 @@ mod tests {
     #[test]
     fn pseudo_nodes_fail_closed_when_origin_row_failed_closed() {
         let rules = table(&[
-            class_rule("env-parent", &[("color", "env(unknown-var, red)")], 0.0),
+            class_rule("env-parent", &[("color", "env(no-such-var)")], 0.0),
             pseudo_class_rule("env-parent", "::before", &[("display", "inline")], 1.0),
         ]);
         let nodes = [

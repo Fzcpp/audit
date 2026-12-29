@@ -26,6 +26,12 @@ import {
   SIDE_V2_GRADIENT_KIND,
   SIDE_V2_GRADIENT_SHAPE,
   SIDE_V2_GRADIENT_SIZE,
+  SIDE_V2_GRID_AUTO_FLOW,
+  SIDE_V2_GRID_AXIS,
+  SIDE_V2_GRID_FLAG,
+  SIDE_V2_GRID_LINE_KIND,
+  SIDE_V2_GRID_REPEAT_KIND,
+  SIDE_V2_GRID_TRACK_KIND,
   SIDE_V2_ITERATION_KIND,
   SIDE_V2_PLAY_STATE,
   SIDE_V2_STEPS_POSITION,
@@ -33,6 +39,7 @@ import {
   SIDE_TABLE_KIND,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_PAINT_WORD } from '../../src/air-style/style-record-v2-emit.mjs';
+import { TREE_FLAG_SAFE_AREA_INSETS } from './tree-encode.mjs';
 import { loadWasmBytes, WASM_PATH } from './wasm.mjs';
 import {
   STYLE_KERNEL_SST1_STRING_POOL_COUNT,
@@ -348,4 +355,49 @@ test('M141 rev1 contract cross-check: words 120-127, enum/unit tables, transform
   // output and the 18-export surface are unchanged.
   const instance = new WebAssembly.Instance(new WebAssembly.Module(loadWasmBytes()), {});
   assert.equal(instance.exports.air_style_abi_version(), 1);
+});
+
+test('M236 grid contract cross-check: gridTracks enums and AST1 safe-area flag match JS contracts', () => {
+  const eq = (rustName, value, label) => {
+    assert.equal(rustConst(rustName), value, `${label}: contract.rs ${rustName} must equal ${value}`);
+  };
+  eq('GRID_AXIS_COLUMNS', SIDE_V2_GRID_AXIS.columns, 'grid axis columns');
+  eq('GRID_AXIS_ROWS', SIDE_V2_GRID_AXIS.rows, 'grid axis rows');
+  eq('GRID_AXIS_BOTH', SIDE_V2_GRID_AXIS.both, 'grid axis both');
+  eq('GRID_TRACK_AUTO', SIDE_V2_GRID_TRACK_KIND.auto, 'track kind auto');
+  eq('GRID_TRACK_LENGTH', SIDE_V2_GRID_TRACK_KIND.length, 'track kind length');
+  eq('GRID_TRACK_FR', SIDE_V2_GRID_TRACK_KIND.fr, 'track kind fr');
+  eq('GRID_TRACK_MIN_CONTENT', SIDE_V2_GRID_TRACK_KIND.minContent, 'track kind minContent');
+  eq('GRID_TRACK_MAX_CONTENT', SIDE_V2_GRID_TRACK_KIND.maxContent, 'track kind maxContent');
+  eq('GRID_TRACK_MINMAX', SIDE_V2_GRID_TRACK_KIND.minmax, 'track kind minmax');
+  eq('GRID_TRACK_FIT_CONTENT', SIDE_V2_GRID_TRACK_KIND.fitContent, 'track kind fitContent');
+  eq('GRID_TRACK_REPEAT', SIDE_V2_GRID_TRACK_KIND.repeat, 'track kind repeat');
+  eq('GRID_TRACK_LINE_NAMES', SIDE_V2_GRID_TRACK_KIND.lineNames, 'track kind lineNames');
+  eq('GRID_REPEAT_UNSET', SIDE_V2_GRID_REPEAT_KIND.unset, 'repeat kind unset');
+  eq('GRID_REPEAT_INTEGER', SIDE_V2_GRID_REPEAT_KIND.integer, 'repeat kind integer');
+  eq('GRID_REPEAT_AUTO_FILL', SIDE_V2_GRID_REPEAT_KIND.autoFill, 'repeat kind autoFill');
+  eq('GRID_REPEAT_AUTO_FIT', SIDE_V2_GRID_REPEAT_KIND.autoFit, 'repeat kind autoFit');
+  eq('GRID_AUTO_FLOW_ROW', SIDE_V2_GRID_AUTO_FLOW.row, 'autoFlow row');
+  eq('GRID_AUTO_FLOW_COLUMN', SIDE_V2_GRID_AUTO_FLOW.column, 'autoFlow column');
+  eq('GRID_AUTO_FLOW_DENSE', SIDE_V2_GRID_AUTO_FLOW.dense, 'autoFlow dense');
+  eq('GRID_AUTO_FLOW_KNOWN', SIDE_V2_GRID_AUTO_FLOW.known, 'autoFlow known mask');
+  eq('GRID_FLAG_EXPLICIT', SIDE_V2_GRID_FLAG.explicit, 'grid flags explicit');
+  eq('GRID_FLAGS_KNOWN', SIDE_V2_GRID_FLAG.known, 'grid flags known mask');
+  eq('GRID_LINE_AUTO', SIDE_V2_GRID_LINE_KIND.auto, 'grid line auto');
+  eq('GRID_LINE_INTEGER', SIDE_V2_GRID_LINE_KIND.integer, 'grid line integer');
+  eq('GRID_LINE_SPAN', SIDE_V2_GRID_LINE_KIND.span, 'grid line span');
+  eq('GRID_LINE_NAMED', SIDE_V2_GRID_LINE_KIND.named, 'grid line named');
+  eq('GRID_LINE_SPAN_NAMED', SIDE_V2_GRID_LINE_KIND.spanNamed, 'grid line spanNamed');
+  // AST1 header flag bit2 (safe-area insets) stays in sync with the Rust
+  // decoder and the test encoder.
+  assert.equal(TREE_FLAG_SAFE_AREA_INSETS, 1 << 2);
+  eq('TREE_FLAG_SAFE_AREA_INSETS', TREE_FLAG_SAFE_AREA_INSETS, 'AST1 safe-area flag');
+  const treeRs = readFileSync(
+    new URL('../../crates/audit-style-kernel/src/tree.rs', import.meta.url),
+    'utf8',
+  ).replace(/\r\n?/g, '\n');
+  assert.ok(treeRs.includes('pub const TREE_FLAG_SAFE_AREA_INSETS: u32 = 1 << 2;'));
+  // M236 keeps the 15 unconditional air_style_* exports / 18 wasm exports
+  // (no new export added for grid/env; results ride existing outputs).
+  assert.equal(rustUsizeConst('W_GRID_TRACKS_REF'), 115);
 });

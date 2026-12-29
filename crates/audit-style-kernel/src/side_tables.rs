@@ -14,9 +14,15 @@
 //! Implemented tables: gradients (linear / radial / conic and their repeating
 //! forms), shadows, transforms (incl. rotate/skew), clipShapes, filters,
 //! backdropFilters, backgroundLayers (incl. 3/4-value edge-offset positions),
-//! animations (animation + transition entries), textExtras, tableStyles,
-//! images. `gridTracks` stays empty in this slice (documented in the crate
-//! README; nodes needing it report a typed row error).
+//! gridTracks (template/auto track lists, grid-line placements, autoFlow,
+//! extension flags; M236), animations (animation + transition entries),
+//! textExtras, tableStyles, images.
+//!
+//! SST1 v2 trailer: the four legacy pools (`resources`, `fontFamilies`,
+//! `keyframes`, `properties`) stay byte-identical for dumps whose
+//! `grid_line_names` pool is empty; when named grid lines exist an optional
+//! fifth pool (`gridLineNames`) is appended and the pool count is 5. The
+//! decoder accepts both 4 and 5.
 
 pub const SST1_MAGIC: [u8; 4] = *b"SST1";
 pub const SST1_VERSION: u32 = 2;
@@ -25,6 +31,10 @@ pub const SIDE_TABLE_COUNT: usize = 12;
 /// resources, fontFamilies, keyframes, properties. Ids are 1-based indexes
 /// into the corresponding pool (`0` means none).
 pub const SST1_STRING_POOL_COUNT: u32 = 4;
+/// Optional fifth string pool index for named grid lines (M236): written only
+/// when `SideTables::grid_line_names` is non-empty so legacy 4-pool dumps keep
+/// their exact byte layout.
+pub const SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES: u32 = 5;
 /// Maximum UTF-16 code units per serialized string pool entry (matches AST1).
 pub const SST1_MAX_STRING_UNITS: usize = 0x3fffffff;
 const SST1_POOL_MIN_BYTES: usize = 4;
@@ -48,7 +58,6 @@ pub enum Sst1Error {
     BadTableCount,
     BadPoolCount,
     BadFlag,
-    UnexpectedGridTracks,
     TrailingBytes,
 }
 
@@ -234,6 +243,62 @@ pub struct BackgroundLayersRow {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct GridTrackNode {
+    pub kind: u32,
+    pub unit: u32,
+    pub value: f64,
+    pub px_term: Option<f64>,
+    pub count_kind: u32,
+    pub count: u32,
+    pub min: Option<Box<GridTrackNode>>,
+    pub max: Option<Box<GridTrackNode>>,
+    pub fit_value: Option<Box<GridTrackNode>>,
+    pub tracks: Vec<GridTrackNode>,
+    pub name_ids: Vec<u32>,
+}
+
+impl GridTrackNode {
+    pub fn simple(kind: u32) -> Self {
+        Self {
+            kind,
+            unit: 0,
+            value: 0.0,
+            px_term: None,
+            count_kind: 0,
+            count: 0,
+            min: None,
+            max: None,
+            fit_value: None,
+            tracks: Vec::new(),
+            name_ids: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GridLineRow {
+    pub kind: u32,
+    pub value: u32,
+    pub name: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GridTracksRow {
+    pub axis: u32,
+    pub tracks: Vec<GridTrackNode>,
+    pub column_tracks: Vec<GridTrackNode>,
+    pub row_tracks: Vec<GridTrackNode>,
+    pub auto_flow: u32,
+    pub column_start: GridLineRow,
+    pub column_end: GridLineRow,
+    pub row_start: GridLineRow,
+    pub row_end: GridLineRow,
+    pub grid_flags: u32,
+    pub auto_columns: Vec<GridTrackNode>,
+    pub auto_rows: Vec<GridTrackNode>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TextExtrasRow {
     pub has_text_stroke: bool,
     pub text_stroke_width: f64,
@@ -309,6 +374,7 @@ pub struct SideTablesSnapshot {
     filters: usize,
     backdrop_filters: usize,
     background_layers: usize,
+    grid_tracks: usize,
     animations: usize,
     text_extras: usize,
     table_styles: usize,
@@ -317,6 +383,7 @@ pub struct SideTablesSnapshot {
     font_families: usize,
     keyframes: usize,
     properties: usize,
+    grid_line_names: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -328,6 +395,7 @@ pub struct SideTables {
     pub filters: Vec<FiltersRow>,
     pub backdrop_filters: Vec<FiltersRow>,
     pub background_layers: Vec<BackgroundLayersRow>,
+    pub grid_tracks: Vec<GridTracksRow>,
     pub animations: Vec<AnimationsRow>,
     pub text_extras: Vec<TextExtrasRow>,
     pub table_styles: Vec<TableStylesRow>,
@@ -336,6 +404,7 @@ pub struct SideTables {
     pub font_families: Vec<String>,
     pub keyframes: Vec<String>,
     pub properties: Vec<String>,
+    pub grid_line_names: Vec<String>,
 }
 
 impl SideTables {
@@ -359,6 +428,9 @@ impl SideTables {
     }
     pub fn intern_background_layers(&mut self, row: BackgroundLayersRow) -> u32 {
         intern_row(&mut self.background_layers, row)
+    }
+    pub fn intern_grid_tracks(&mut self, row: GridTracksRow) -> u32 {
+        intern_row(&mut self.grid_tracks, row)
     }
     pub fn intern_animations(&mut self, row: AnimationsRow) -> u32 {
         intern_row(&mut self.animations, row)
@@ -384,6 +456,9 @@ impl SideTables {
     pub fn intern_property(&mut self, value: &str) -> u32 {
         intern_string(&mut self.properties, value)
     }
+    pub fn intern_grid_line_name(&mut self, value: &str) -> u32 {
+        intern_string(&mut self.grid_line_names, value)
+    }
     pub fn row_counts(&self) -> [usize; SIDE_TABLE_COUNT] {
         [
             self.gradients.len(),
@@ -393,7 +468,7 @@ impl SideTables {
             self.filters.len(),
             self.backdrop_filters.len(),
             self.background_layers.len(),
-            0,
+            self.grid_tracks.len(),
             self.animations.len(),
             self.text_extras.len(),
             self.table_styles.len(),
@@ -410,6 +485,7 @@ impl SideTables {
             filters: self.filters.len(),
             backdrop_filters: self.backdrop_filters.len(),
             background_layers: self.background_layers.len(),
+            grid_tracks: self.grid_tracks.len(),
             animations: self.animations.len(),
             text_extras: self.text_extras.len(),
             table_styles: self.table_styles.len(),
@@ -418,6 +494,7 @@ impl SideTables {
             font_families: self.font_families.len(),
             keyframes: self.keyframes.len(),
             properties: self.properties.len(),
+            grid_line_names: self.grid_line_names.len(),
         }
     }
 
@@ -432,6 +509,7 @@ impl SideTables {
         self.filters.truncate(snapshot.filters);
         self.backdrop_filters.truncate(snapshot.backdrop_filters);
         self.background_layers.truncate(snapshot.background_layers);
+        self.grid_tracks.truncate(snapshot.grid_tracks);
         self.animations.truncate(snapshot.animations);
         self.text_extras.truncate(snapshot.text_extras);
         self.table_styles.truncate(snapshot.table_styles);
@@ -440,6 +518,7 @@ impl SideTables {
         self.font_families.truncate(snapshot.font_families);
         self.keyframes.truncate(snapshot.keyframes);
         self.properties.truncate(snapshot.properties);
+        self.grid_line_names.truncate(snapshot.grid_line_names);
     }
 }
 
@@ -524,6 +603,60 @@ impl Sink {
             }
             None => self.u8(0),
         }
+    }
+    fn track(&mut self, node: &GridTrackNode) {
+        self.u32(node.kind);
+        self.u32(node.unit);
+        self.f64(node.value);
+        match node.px_term {
+            Some(v) => {
+                self.u8(1);
+                self.f64(v);
+            }
+            None => self.u8(0),
+        }
+        self.u32(node.count_kind);
+        self.u32(node.count);
+        match &node.min {
+            Some(child) => {
+                self.u8(1);
+                self.track(child);
+            }
+            None => self.u8(0),
+        }
+        match &node.max {
+            Some(child) => {
+                self.u8(1);
+                self.track(child);
+            }
+            None => self.u8(0),
+        }
+        match &node.fit_value {
+            Some(child) => {
+                self.u8(1);
+                self.track(child);
+            }
+            None => self.u8(0),
+        }
+        self.u32(node.tracks.len() as u32);
+        for child in &node.tracks {
+            self.track(child);
+        }
+        self.u32(node.name_ids.len() as u32);
+        for id in &node.name_ids {
+            self.u32(*id);
+        }
+    }
+    fn track_list(&mut self, tracks: &[GridTrackNode]) {
+        self.u32(tracks.len() as u32);
+        for node in tracks {
+            self.track(node);
+        }
+    }
+    fn grid_line(&mut self, line: &GridLineRow) {
+        self.u32(line.kind);
+        self.u32(line.value);
+        self.u32(line.name);
     }
 }
 
@@ -654,8 +787,22 @@ pub fn serialize_side_tables(tables: &SideTables) -> Vec<u8> {
             s.u32(layer.attachment);
         }
     }
-    // gridTracks (7): empty in this slice
-    s.u32(0);
+    // gridTracks (7)
+    s.u32(tables.grid_tracks.len() as u32);
+    for row in &tables.grid_tracks {
+        s.u32(row.axis);
+        s.track_list(&row.tracks);
+        s.track_list(&row.column_tracks);
+        s.track_list(&row.row_tracks);
+        s.u32(row.auto_flow);
+        s.grid_line(&row.column_start);
+        s.grid_line(&row.column_end);
+        s.grid_line(&row.row_start);
+        s.grid_line(&row.row_end);
+        s.u32(row.grid_flags);
+        s.track_list(&row.auto_columns);
+        s.track_list(&row.auto_rows);
+    }
     // animations (8)
     s.u32(tables.animations.len() as u32);
     for row in &tables.animations {
@@ -727,8 +874,14 @@ pub fn serialize_side_tables(tables: &SideTables) -> Vec<u8> {
         s.axis(&row.object_position_y);
     }
     // string intern pools (SST1 v2): resources, fontFamilies, keyframes,
-    // properties — insertion order, 1-based ids.
-    s.u32(SST1_STRING_POOL_COUNT);
+    // properties — insertion order, 1-based ids; optional fifth gridLineNames
+    // pool when named grid lines exist (M236).
+    let has_grid_line_names = !tables.grid_line_names.is_empty();
+    s.u32(if has_grid_line_names {
+        SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES
+    } else {
+        SST1_STRING_POOL_COUNT
+    });
     for pool in [
         &tables.resources,
         &tables.font_families,
@@ -737,6 +890,12 @@ pub fn serialize_side_tables(tables: &SideTables) -> Vec<u8> {
     ] {
         s.u32(pool.len() as u32);
         for value in pool {
+            s.string(value);
+        }
+    }
+    if has_grid_line_names {
+        s.u32(tables.grid_line_names.len() as u32);
+        for value in &tables.grid_line_names {
             s.string(value);
         }
     }
@@ -816,6 +975,58 @@ impl<'a> Sst1Reader<'a> {
         let value = self.f64()?;
         let px_term = if self.bool()? { Some(self.f64()?) } else { None };
         Ok(AxisPos { kind, keyword, unit, value, px_term })
+    }
+
+    fn track(&mut self, depth: usize) -> Result<GridTrackNode, Sst1Error> {
+        if depth > 64 {
+            return Err(Sst1Error::Truncated);
+        }
+        let kind = self.u32()?;
+        let unit = self.u32()?;
+        let value = self.f64()?;
+        let px_term = if self.bool()? { Some(self.f64()?) } else { None };
+        let count_kind = self.u32()?;
+        let count = self.u32()?;
+        let min = if self.bool()? { Some(Box::new(self.track(depth + 1)?)) } else { None };
+        let max = if self.bool()? { Some(Box::new(self.track(depth + 1)?)) } else { None };
+        let fit_value = if self.bool()? { Some(Box::new(self.track(depth + 1)?)) } else { None };
+        let mut tracks = Vec::new();
+        for _ in 0..self.count(10)? {
+            tracks.push(self.track(depth + 1)?);
+        }
+        let mut name_ids = Vec::new();
+        for _ in 0..self.count(4)? {
+            name_ids.push(self.u32()?);
+        }
+        Ok(GridTrackNode {
+            kind,
+            unit,
+            value,
+            px_term,
+            count_kind,
+            count,
+            min,
+            max,
+            fit_value,
+            tracks,
+            name_ids,
+        })
+    }
+
+    fn track_list(&mut self) -> Result<Vec<GridTrackNode>, Sst1Error> {
+        let mut out = Vec::new();
+        for _ in 0..self.count(12)? {
+            out.push(self.track(0)?);
+        }
+        Ok(out)
+    }
+
+    fn grid_line(&mut self) -> Result<GridLineRow, Sst1Error> {
+        Ok(GridLineRow {
+            kind: self.u32()?,
+            value: self.u32()?,
+            name: self.u32()?,
+        })
     }
 
     fn count(&mut self, min_bytes: usize) -> Result<usize, Sst1Error> {
@@ -1047,9 +1258,34 @@ pub fn decode_side_tables(bytes: &[u8]) -> Result<SideTables, Sst1Error> {
         tables.background_layers.push(BackgroundLayersRow { layers });
     }
 
-    // gridTracks (7): empty in this slice
-    if r.u32()? != 0 {
-        return Err(Sst1Error::UnexpectedGridTracks);
+    // gridTracks (7)
+    for _ in 0..r.count(12)? {
+        let axis = r.u32()?;
+        let tracks = r.track_list()?;
+        let column_tracks = r.track_list()?;
+        let row_tracks = r.track_list()?;
+        let auto_flow = r.u32()?;
+        let column_start = r.grid_line()?;
+        let column_end = r.grid_line()?;
+        let row_start = r.grid_line()?;
+        let row_end = r.grid_line()?;
+        let grid_flags = r.u32()?;
+        let auto_columns = r.track_list()?;
+        let auto_rows = r.track_list()?;
+        tables.grid_tracks.push(GridTracksRow {
+            axis,
+            tracks,
+            column_tracks,
+            row_tracks,
+            auto_flow,
+            column_start,
+            column_end,
+            row_start,
+            row_end,
+            grid_flags,
+            auto_columns,
+            auto_rows,
+        });
     }
 
     // animations (8)
@@ -1165,8 +1401,11 @@ pub fn decode_side_tables(bytes: &[u8]) -> Result<SideTables, Sst1Error> {
         });
     }
 
-    // string intern pools (SST1 v2)
-    if r.u32()? != SST1_STRING_POOL_COUNT {
+    // string intern pools (SST1 v2; optional fifth gridLineNames pool)
+    let pool_count = r.u32()?;
+    if pool_count != SST1_STRING_POOL_COUNT
+        && pool_count != SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES
+    {
         return Err(Sst1Error::BadPoolCount);
     }
     let mut pools: [Vec<String>; 4] = Default::default();
@@ -1180,6 +1419,13 @@ pub fn decode_side_tables(bytes: &[u8]) -> Result<SideTables, Sst1Error> {
     tables.font_families = font_families;
     tables.keyframes = keyframes;
     tables.properties = properties;
+    if pool_count == SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES {
+        let mut grid_line_names = Vec::new();
+        for _ in 0..r.count(SST1_POOL_MIN_BYTES)? {
+            grid_line_names.push(r.string()?);
+        }
+        tables.grid_line_names = grid_line_names;
+    }
 
     if r.remaining() != 0 {
         return Err(Sst1Error::TrailingBytes);
@@ -1348,6 +1594,34 @@ mod tests {
             object_position_x: AxisPos::from_length(SideLength::new(50.0, 2)),
             object_position_y: AxisPos::keyword(2),
         });
+        let mut line_names = GridTrackNode::simple(9);
+        line_names.name_ids = vec![1];
+        let mut repeat = GridTrackNode::simple(8);
+        repeat.count_kind = 1;
+        repeat.count = 2;
+        repeat.tracks = vec![GridTrackNode::simple(4)];
+        let mut minmax = GridTrackNode::simple(6);
+        minmax.min = Some(Box::new({
+            let mut n = GridTrackNode::simple(2);
+            n.unit = 1;
+            n.value = 10.0;
+            n
+        }));
+        minmax.max = Some(Box::new(GridTrackNode::simple(3)));
+        tables.grid_tracks.push(GridTracksRow {
+            axis: 3,
+            tracks: vec![line_names.clone(), minmax.clone(), repeat.clone()],
+            column_tracks: vec![line_names, minmax],
+            row_tracks: vec![repeat],
+            auto_flow: 6,
+            column_start: GridLineRow { kind: 3, value: 1, name: 1 },
+            column_end: GridLineRow { kind: 4, value: 2, name: 1 },
+            row_start: GridLineRow { kind: 1, value: 2, name: 0 },
+            row_end: GridLineRow { kind: 2, value: 3, name: 0 },
+            grid_flags: 1,
+            auto_columns: vec![GridTrackNode::simple(1)],
+            auto_rows: vec![GridTrackNode::simple(5)],
+        });
         tables.resources = vec![
             "https://x/a.png".to_string(),
             "https://x/emoji-\u{1F600}.png".to_string(),
@@ -1355,6 +1629,7 @@ mod tests {
         tables.font_families = vec!["Arial".to_string(), "\"Test Font\", monospace".to_string()];
         tables.keyframes = vec!["spin".to_string(), "fade".to_string()];
         tables.properties = vec!["opacity".to_string(), "transform".to_string()];
+        tables.grid_line_names = vec!["main".to_string()];
         tables
     }
 
@@ -1404,6 +1679,20 @@ mod tests {
         assert_eq!(decoded.font_families.len(), 2);
         assert_eq!(decoded.keyframes.len(), 2);
         assert_eq!(decoded.properties.len(), 2);
+        assert_eq!(decoded.grid_tracks.len(), 1);
+        assert_eq!(decoded.grid_line_names, vec!["main".to_string()]);
+        // SST1 gridTracks row encoding round-trips nested track nodes, the
+        // extension lines/autoFlow/flags and auto track lists.
+        let row = &decoded.grid_tracks[0];
+        assert_eq!(row.axis, 3);
+        assert_eq!(row.tracks.len(), 3);
+        assert_eq!(row.column_tracks.len(), 2);
+        assert_eq!(row.row_tracks.len(), 1);
+        assert_eq!(row.auto_flow, 6);
+        assert_eq!(row.column_start, GridLineRow { kind: 3, value: 1, name: 1 });
+        assert_eq!(row.column_end, GridLineRow { kind: 4, value: 2, name: 1 });
+        assert_eq!(row.auto_columns.len(), 1);
+        assert_eq!(row.auto_rows.len(), 1);
         assert_eq!(decoded.resources[1], "https://x/emoji-\u{1F600}.png");
         assert_eq!(decoded.font_families[1], "\"Test Font\", monospace");
         // Empty tables still carry the 4 empty string pools (v2 trailer).
@@ -1453,17 +1742,14 @@ mod tests {
         bad_tables[8..12].copy_from_slice(&(SIDE_TABLE_COUNT as u32 - 1).to_le_bytes());
         assert_eq!(decode_side_tables(&bad_tables), Err(Sst1Error::BadTableCount));
 
-        // Non-zero gridTracks count is out of slice.
-        let grid_offset = 12 + 7 * 4;
-        let mut grid = bytes.clone();
-        grid[grid_offset..grid_offset + 4].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(decode_side_tables(&grid), Err(Sst1Error::UnexpectedGridTracks));
-
-        // Pool count must be exactly 4.
+        // Pool count accepts 4 (legacy) or 5 (with gridLineNames) only.
         let pool_count_offset = 12 + 12 * 4;
         let mut bad_pools = bytes.clone();
         bad_pools[pool_count_offset..pool_count_offset + 4].copy_from_slice(&3u32.to_le_bytes());
         assert_eq!(decode_side_tables(&bad_pools), Err(Sst1Error::BadPoolCount));
+        let mut six_pools = bytes.clone();
+        six_pools[pool_count_offset..pool_count_offset + 4].copy_from_slice(&6u32.to_le_bytes());
+        assert_eq!(decode_side_tables(&six_pools), Err(Sst1Error::BadPoolCount));
 
         // Truncation at every structural boundary fails closed.
         for cut in [0, 1, 3, 4, 7, 8, 11, 12, 16, 32, 60, 64, 68, bytes.len() - 1] {

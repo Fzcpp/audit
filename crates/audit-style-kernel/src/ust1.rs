@@ -25,15 +25,15 @@ use audit_ust1::{
     AnimationEntry, AnimationsRow as UstAnimationsRow, Axis, BackgroundLayer,
     BackgroundLayersRow as UstBackgroundLayersRow, ClipPoint, ClipShapeRow as UstClipShapeRow,
     FilterRow as UstFilterRow, FilterStep, GradientRow as UstGradientRow, GradientStop,
-    ImagesRow as UstImagesRow, Length, ShadowLayer, ShadowsRow as UstShadowsRow,
-    SideTables as UstSideTables, TableStylesRow as UstTableStylesRow,
-    TextExtrasRow as UstTextExtrasRow, TransformRow as UstTransformRow, Ust1Document,
-    Ust1Error,
+    GridLine as UstGridLine, GridTracksRow as UstGridTracksRow, ImagesRow as UstImagesRow,
+    Length, ShadowLayer, ShadowsRow as UstShadowsRow, SideTables as UstSideTables,
+    TableStylesRow as UstTableStylesRow, TextExtrasRow as UstTextExtrasRow, TrackNode as UstTrackNode,
+    TransformRow as UstTransformRow, Ust1Document, Ust1Error,
 };
 
 use crate::side_tables::{
-    AxisPos, ClipShapeRow, FiltersRow, ShadowLayerRow, SideLength, SideTables, TableStylesRow,
-    TextExtrasRow,
+    AxisPos, ClipShapeRow, FiltersRow, GridLineRow, GridTrackNode, GridTracksRow, ShadowLayerRow,
+    SideLength, SideTables, TableStylesRow, TextExtrasRow,
 };
 
 /// Header `styleCount` metadata written for style-kernel payloads.
@@ -95,6 +95,7 @@ struct PoolMap {
     font_families: Vec<u32>,
     keyframes: Vec<u32>,
     properties: Vec<u32>,
+    grid_line_names: Vec<u32>,
 }
 
 fn build_pool_map(tables: &SideTables) -> PoolMap {
@@ -125,12 +126,14 @@ fn build_pool_map(tables: &SideTables) -> PoolMap {
     let font_families = map_pool(&tables.font_families, &mut strings, &mut index);
     let keyframes = map_pool(&tables.keyframes, &mut strings, &mut index);
     let properties = map_pool(&tables.properties, &mut strings, &mut index);
+    let grid_line_names = map_pool(&tables.grid_line_names, &mut strings, &mut index);
     PoolMap {
         strings,
         resources,
         font_families,
         keyframes,
         properties,
+        grid_line_names,
     }
 }
 
@@ -257,6 +260,11 @@ fn convert_tables(tables: &SideTables, pool: &PoolMap) -> Result<UstSideTables, 
         background_layers.push(UstBackgroundLayersRow { layers });
     }
 
+    let mut grid_tracks = Vec::with_capacity(tables.grid_tracks.len());
+    for row in &tables.grid_tracks {
+        grid_tracks.push(convert_grid_tracks_row(row, pool)?);
+    }
+
     let mut animations = Vec::with_capacity(tables.animations.len());
     for row in &tables.animations {
         let mut entries = Vec::with_capacity(row.entries.len());
@@ -320,11 +328,87 @@ fn convert_tables(tables: &SideTables, pool: &PoolMap) -> Result<UstSideTables, 
         filters,
         backdrop_filters,
         background_layers,
-        grid_tracks: Vec::new(),
+        grid_tracks,
         animations,
         text_extras,
         table_styles,
         images,
+    })
+}
+
+fn convert_grid_line(line: &GridLineRow, pool: &PoolMap) -> Result<UstGridLine, Ust1Error> {
+    Ok(UstGridLine {
+        kind: line.kind,
+        value: line.value,
+        name: remap(&pool.grid_line_names, line.name, "ust1.gridTracks.line.name")?,
+    })
+}
+
+fn convert_track_node(node: &GridTrackNode, pool: &PoolMap) -> Result<UstTrackNode, Ust1Error> {
+    let px_term = match node.px_term {
+        Some(v) => f32_of(v, "ust1.gridTracks.track.pxTerm")?,
+        None => 0.0,
+    };
+    let mut name_ids = Vec::with_capacity(node.name_ids.len());
+    for id in &node.name_ids {
+        name_ids.push(remap(&pool.grid_line_names, *id, "ust1.gridTracks.track.nameIds")?);
+    }
+    let mut tracks = Vec::with_capacity(node.tracks.len());
+    for child in &node.tracks {
+        tracks.push(convert_track_node(child, pool)?);
+    }
+    let min = match &node.min {
+        Some(child) => Some(Box::new(convert_track_node(child, pool)?)),
+        None => None,
+    };
+    let max = match &node.max {
+        Some(child) => Some(Box::new(convert_track_node(child, pool)?)),
+        None => None,
+    };
+    let fit_value = match &node.fit_value {
+        Some(child) => Some(Box::new(convert_track_node(child, pool)?)),
+        None => None,
+    };
+    Ok(UstTrackNode {
+        kind: node.kind,
+        unit: node.unit,
+        value: f32_of(node.value, "ust1.gridTracks.track.value")?,
+        px_term,
+        count_kind: node.count_kind,
+        count: node.count,
+        min,
+        max,
+        fit_value,
+        tracks,
+        name_ids,
+    })
+}
+
+fn convert_track_list(
+    tracks: &[GridTrackNode],
+    pool: &PoolMap,
+) -> Result<Vec<UstTrackNode>, Ust1Error> {
+    let mut out = Vec::with_capacity(tracks.len());
+    for node in tracks {
+        out.push(convert_track_node(node, pool)?);
+    }
+    Ok(out)
+}
+
+fn convert_grid_tracks_row(row: &GridTracksRow, pool: &PoolMap) -> Result<UstGridTracksRow, Ust1Error> {
+    Ok(UstGridTracksRow {
+        axis: row.axis,
+        tracks: convert_track_list(&row.tracks, pool)?,
+        column_tracks: convert_track_list(&row.column_tracks, pool)?,
+        row_tracks: convert_track_list(&row.row_tracks, pool)?,
+        auto_flow: row.auto_flow,
+        column_start: convert_grid_line(&row.column_start, pool)?,
+        column_end: convert_grid_line(&row.column_end, pool)?,
+        row_start: convert_grid_line(&row.row_start, pool)?,
+        row_end: convert_grid_line(&row.row_end, pool)?,
+        grid_flags: row.grid_flags,
+        auto_columns: convert_track_list(&row.auto_columns, pool)?,
+        auto_rows: convert_track_list(&row.auto_rows, pool)?,
     })
 }
 
@@ -792,5 +876,69 @@ mod tests {
             encode_side_tables_ust1(&tables),
             Err(Ust1Error::InvalidEnum { context: "gradients.kind", .. })
         ));
+    }
+
+    #[test]
+    fn grid_tracks_rows_and_grid_line_names_pool_roundtrip() {
+        let mut tables = SideTables::default();
+        let mut line_name = GridTrackNode::simple(9);
+        line_name.name_ids = vec![1, 2];
+        let mut minmax = GridTrackNode::simple(6);
+        minmax.min = Some(Box::new(GridTrackNode::simple(4)));
+        minmax.max = Some(Box::new({
+            let mut fr = GridTrackNode::simple(3);
+            fr.value = 2.0;
+            fr
+        }));
+        let mut linear = GridTrackNode::simple(2);
+        linear.unit = 8;
+        linear.value = 10.0;
+        linear.px_term = Some(2.5);
+        tables.grid_tracks.push(GridTracksRow {
+            axis: 3,
+            tracks: vec![line_name.clone(), minmax.clone()],
+            column_tracks: vec![line_name, minmax],
+            row_tracks: vec![linear],
+            auto_flow: 6,
+            column_start: GridLineRow { kind: 3, value: 1, name: 1 },
+            column_end: GridLineRow { kind: 4, value: 2, name: 2 },
+            row_start: GridLineRow { kind: 1, value: 2, name: 0 },
+            row_end: GridLineRow { kind: 2, value: 3, name: 0 },
+            grid_flags: 1,
+            auto_columns: vec![{
+                let mut n = GridTrackNode::simple(2);
+                n.unit = 1;
+                n.value = 40.0;
+                n
+            }],
+            auto_rows: vec![GridTrackNode::simple(1)],
+        });
+        tables.grid_line_names = vec!["header".to_string(), "main".to_string()];
+        tables.properties = vec!["main".to_string()];
+        let bytes = encode_side_tables_ust1(&tables).expect("encode");
+        // Merged pool order: resources, fontFamilies, keyframes, properties,
+        // gridLineNames (deduplicated: "main" shared between properties and
+        // gridLineNames).
+        let doc = decode_side_tables_ust1(&bytes).expect("decode");
+        assert_eq!(doc.strings, vec!["main".to_string(), "header".to_string()]);
+        let row = &doc.tables.grid_tracks[0];
+        assert_eq!(row.axis, 3);
+        assert_eq!(row.tracks.len(), 2);
+        assert_eq!(row.column_tracks.len(), 2);
+        assert_eq!(row.row_tracks.len(), 1);
+        assert_eq!(row.tracks[0].name_ids, vec![2, 1], "names remapped into merged pool");
+        assert_eq!(row.column_start.name, 2);
+        assert_eq!(row.column_end.name, 1);
+        assert_eq!(row.auto_flow, 6);
+        assert_eq!(row.grid_flags, 1);
+        assert_eq!(row.auto_columns.len(), 1);
+        assert_eq!(row.auto_rows.len(), 1);
+        assert_eq!(row.row_tracks[0].unit, 8);
+        assert_eq!(row.row_tracks[0].px_term, 2.5);
+        // Field-mask bits: base 0x07 + autoColumns bit3 + autoRows bit4.
+        let word = |i: usize| u32::from_le_bytes([bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]]);
+        let grid_dir = 16 + 7 * 6;
+        assert_eq!(word(grid_dir + 2), 0x1f, "gridTracks mask 0x1f");
+        assert_eq!(word(grid_dir + 4), 1, "one gridTracks row");
     }
 }
