@@ -297,6 +297,10 @@ pub const LINE_FLAG_FIRST: u32 = 1 << 0;
 /// 行表 `flags` bit1：该节点末行。
 pub const LINE_FLAG_LAST: u32 = 1 << 1;
 /// 行表 `flags` bit2：该行以省略号截断（节点 `ellipsis` 置位时落在其末行）。
+///
+/// 置位行的 `[start_char, end_char)` 末字符槽（`end_char - 1`）是保留给 U+2026 `…`
+/// 的虚拟占位槽：源文本只保留 `[start_char, end_char - 1)` 前缀（可为空），该槽不消费
+/// 源文本字符；消费方应渲染 `源前缀 + "…"`，`end_char` 之后仍可能有未显示的源文本。
 pub const LINE_FLAG_ELLIPSIS: u32 = 1 << 2;
 
 /// `sticky_index` 无 sticky 行哨兵（非 sticky 节点）。
@@ -391,7 +395,8 @@ pub struct RichLineRow {
     pub line_index: u32,
     /// 行首字符偏移（相对节点文本）。
     pub start_char: u32,
-    /// 行尾字符偏移（不含）。
+    /// 行尾字符偏移（不含）。`LINE_FLAG_ELLIPSIS` 置位时末字符槽（`end_char - 1`）是
+    /// U+2026 `…` 的虚拟占位槽，实际源文本前缀为 `[start_char, end_char - 1)`。
     pub end_char: u32,
     /// 行盒左缘 x。
     pub x: f32,

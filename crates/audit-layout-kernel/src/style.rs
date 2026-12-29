@@ -979,6 +979,8 @@ pub const TYPED_STYLE_WHITE_SPACE_KEYWORDS: [&str; 7] = [
     "", "normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces",
 ];
 /// vertical-align 枚举表（word 85）：下标 = code，0 为未设置哨兵。
+/// 数值（`<length>` / `<percentage>`）无 word 槽位（120..127 为 rev 0 保留零），
+/// 经 side table 字段 20（`SIDE_FIELD_VERTICAL_ALIGN`）以规范原文覆盖本字段。
 pub const TYPED_STYLE_VERTICAL_ALIGN_KEYWORDS: [&str; 9] = [
     "", "baseline", "middle", "top", "bottom", "text-top", "text-bottom", "sub", "super",
 ];
@@ -1403,6 +1405,13 @@ impl<'a> TypedStyleBuilder<'a> {
             let raw = self.push_text(value);
             self.extras.push((Cow::Borrowed("emptyCells"), raw));
         }
+        if let Some(value) = side.text_overflow {
+            let raw = self.push_text(value);
+            self.extras.push((Cow::Borrowed("textOverflow"), raw));
+        }
+        if let Some(value) = side.vertical_align.as_deref() {
+            self.override_field(Field::VerticalAlign, value);
+        }
     }
 
     fn finish(self) -> CompiledStyle {
@@ -1479,8 +1488,9 @@ pub fn style_from_typed_words(words: &[u32]) -> Result<CompiledStyle, TypedStyle
     Ok(typed_style_builder(words)?.finish())
 }
 
-/// typed 解码 + ABI v2 侧表覆盖（grid 模板/放置、table 属性与 raw display 覆盖）。
-/// 侧表字段写入对应 `Field`（display 覆盖同样落在 `Field::Display`），因此编译后的
+/// typed 解码 + ABI v2 侧表覆盖（grid 模板/放置、table 属性、text-overflow extra、
+/// 数值 vertical-align 播放与 raw display 覆盖）。侧表字段写入对应 `Field`（display 覆盖
+/// 同样落在 `Field::Display`，数值 vertical-align 落在 `Field::VerticalAlign`），因此编译后的
 /// 布局热读路径（`display()` / `raw(key)` / `keyword`）与 JSON 入口完全同语义。
 pub(crate) fn style_from_typed_words_with_side(
     words: &[u32],
@@ -1492,10 +1502,11 @@ pub(crate) fn style_from_typed_words_with_side(
         if apply_display_override {
             builder.apply_side_overrides(side);
         } else {
-            let mut grid_only = crate::layout::side_tables::V2SideStyle::default();
-            grid_only.grid = side.grid.clone();
-            grid_only.table = side.table.clone();
-            builder.apply_side_overrides(&grid_only);
+            // Override styles only suppress the display override; every other side field
+            // (grid/table/text-overflow/vertical-align/...) still applies.
+            let mut side_only = side.clone();
+            side_only.display_override = None;
+            builder.apply_side_overrides(&side_only);
         }
     }
     Ok(builder.finish())
@@ -2520,6 +2531,10 @@ mod tests {
                 border_spacing: Some("5px 3px".to_string()),
                 ..V2TableSide::default()
             },
+            text_overflow: Some("ellipsis"),
+            ellipsis_advance: Some(8.0),
+            transform_pct_flags: 0,
+            vertical_align: Some("10px".to_string()),
         };
         let with_display = style_from_typed_words_with_side(&w, Some(&side), true).unwrap();
         assert_eq!(with_display.display(), "table-row");
@@ -2527,9 +2542,11 @@ mod tests {
         assert_eq!(with_display.get(crate::layout::Field::GridColumnStart), "2");
         assert_eq!(with_display.get(crate::layout::Field::TableLayout), "fixed");
         assert_eq!(with_display.get(crate::layout::Field::BorderSpacing), "5px 3px");
+        assert_eq!(with_display.get(crate::layout::Field::VerticalAlign), "10px");
         let without_display = style_from_typed_words_with_side(&w, Some(&side), false).unwrap();
         assert_eq!(without_display.display(), "block");
         assert_eq!(without_display.get(crate::layout::Field::GridTemplateColumns), "100px 1fr");
         assert_eq!(without_display.get(crate::layout::Field::TableLayout), "fixed");
+        assert_eq!(without_display.get(crate::layout::Field::VerticalAlign), "10px");
     }
 }
