@@ -1,5 +1,13 @@
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import { createFboPool } from './fbo-pool.mjs';
+import {
+  readTrackedActiveTexture,
+  readTrackedCurrentProgram,
+  readTrackedMaxTextureSize,
+  readTrackedTextureBinding,
+  readTrackedViewport,
+  snapshotTrackedGLState,
+} from './gl-state-tracker.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FLUSH: 0xaa11,
@@ -97,7 +105,32 @@ function strictFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : NaN;
 }
 
+// M36: separable kernels are a pure function of (sigma, radius) and the
+// gaussian chain rebuilds the identical kernel for the H and V passes of
+// every item on every frame. Cache the computed weights (bounded) and hand
+// out a copy so callers can never mutate the cached entry.
+const SEPARABLE_KERNEL_CACHE = new Map();
+const SEPARABLE_KERNEL_CACHE_MAX = 256;
+
 export function buildSeparableKernel(sigma, radius) {
+  // Only genuine finite-number inputs may hit the cache: a string-keyed
+  // lookup would alias '2' onto the numeric-2 entry and silently accept
+  // garbage the strict validator below rejects (m1014).
+  const cacheable = (typeof sigma === 'number' || sigma === undefined || sigma === null)
+    && (typeof radius === 'number' || radius === undefined);
+  if (!cacheable) return computeSeparableKernel(sigma, radius);
+  const cacheKey = `${sigma}|${radius}`;
+  const cached = SEPARABLE_KERNEL_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached.slice();
+  const weights = computeSeparableKernel(sigma, radius);
+  if (SEPARABLE_KERNEL_CACHE.size >= SEPARABLE_KERNEL_CACHE_MAX) {
+    SEPARABLE_KERNEL_CACHE.clear();
+  }
+  SEPARABLE_KERNEL_CACHE.set(cacheKey, weights);
+  return weights.slice();
+}
+
+function computeSeparableKernel(sigma, radius) {
   const s = strictFiniteNumber(sigma);
   if (sigma === undefined || sigma === null || (Number.isFinite(s) && s <= 0)) {
     return [1];
@@ -1768,15 +1801,15 @@ function restoreMaskUnpackState(gl, saved) {
 function borrowMaskTextureUnit(gl) {
   const texture0 = enumOf(gl, 'TEXTURE0');
   const targetUnit = texture0 + MASK_POINT_TEXTURE_UNIT;
-  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
-  const prevActive = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
+  // M36: tracked reads; the borrow's own activeTexture/bindTexture calls are
+  // tracked by the wrappers, so releaseMaskTextureUnit restores stay coherent.
+  const prevActive = readTrackedActiveTexture(gl);
   let switched = false;
   if (prevActive !== targetUnit) {
     callIf(gl, 'activeTexture', targetUnit);
     switched = true;
   }
-  const bindingRaw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  const prevBinding = bindingRaw === undefined ? null : bindingRaw;
+  const prevBinding = readTrackedTextureBinding(gl, targetUnit);
   return { targetUnit, prevActive, switched, prevBinding };
 }
 
@@ -1819,7 +1852,7 @@ function ensureMaskPointsTexture(gl, points) {
     MASK_POINT_TEXTURES.set(gl, state);
   }
   if (!state.maxSize) {
-    const rawMax = safeGetParameter(gl, enumOf(gl, 'MAX_TEXTURE_SIZE'));
+    const rawMax = readTrackedMaxTextureSize(gl);
     const maxNum = typeof rawMax === 'number' ? rawMax : Number(rawMax);
     state.maxSize = Number.isFinite(maxNum) && maxNum >= 2 ? Math.floor(maxNum) : 4096;
   }
@@ -1982,9 +2015,7 @@ function seedPremultiplyDefaults(gl, programs) {
     // Uniforms are per-program state: bind the program first (a strict GL
     // rejects a location that does not belong to the current program), then
     // restore the caller's program so creation leaves GL state untouched.
-    const prev = typeof gl.getParameter === 'function'
-      ? gl.getParameter(gl.CURRENT_PROGRAM)
-      : undefined;
+    const prev = readTrackedCurrentProgram(gl);
     callIf(gl, 'useProgram', programs[key]);
     gl.uniform1i(loc, v);
     callIf(gl, 'useProgram', prev === undefined ? null : prev);
@@ -2138,65 +2169,11 @@ function setUniform1fv(gl, programs, key, name, v) {
   if (loc !== null && loc !== undefined) gl.uniform1fv(loc, v);
 }
 
+// M36: tracked entry-state read (see backdrop-blur-pass.mjs snapshotGLState).
+// The legacy shape had no hasStateQuery gate (restoreGLState ran field by
+// field); the tracked snapshot's extra hasStateQuery field is inert here.
 function snapshotGLState(gl) {
-  const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
-  const mergedRaw = drawRaw !== undefined ? drawRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
-  const drawFb = mergedRaw === undefined ? null : mergedRaw;
-  const readRaw = safeGetParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
-  const readFb = readRaw === undefined ? drawFb : readRaw;
-  const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
-  const viewport = vpRaw && vpRaw.length >= 4 ? [vpRaw[0], vpRaw[1], vpRaw[2], vpRaw[3]] : null;
-  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
-  const scissorBox = scissorRaw && scissorRaw.length >= 4
-    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
-    : null;
-  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
-  const texture0 = enumOf(gl, 'TEXTURE0');
-  const activeTex = activeRaw === undefined ? texture0 : activeRaw;
-
-  // Read TEXTURE0 binding explicitly so the caller's active unit cannot alias it.
-  callIf(gl, 'activeTexture', texture0);
-  const unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  let activeRawTex;
-  if (activeTex !== texture0) {
-    callIf(gl, 'activeTexture', activeTex);
-    activeRawTex = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  }
-  callIf(gl, 'activeTexture', activeTex);
-
-  const progRaw = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM'));
-  const vaoRaw = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING'));
-  const clearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
-  const clearColor = clearRaw && clearRaw.length >= 4
-    ? [Number(clearRaw[0]), Number(clearRaw[1]), Number(clearRaw[2]), Number(clearRaw[3])]
-    : null;
-  const caps = {};
-  const canQueryCaps = typeof gl.isEnabled === 'function';
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
-    caps[key] = canQueryCaps ? Boolean(callIf(gl, 'isEnabled', enumOf(gl, key))) : undefined;
-  }
-  const blend = [
-    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_ALPHA')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_ALPHA')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_ALPHA')),
-  ];
-  return {
-    drawFb,
-    readFb,
-    viewport,
-    scissorBox,
-    activeTex,
-    unit0Binding: unit0Raw === undefined ? null : unit0Raw,
-    activeBinding: activeRawTex === undefined ? null : activeRawTex,
-    prog: progRaw === undefined ? null : progRaw,
-    vao: vaoRaw === undefined ? null : vaoRaw,
-    clearColor,
-    caps,
-    blend,
-  };
+  return snapshotTrackedGLState(gl);
 }
 
 function restoreGLState(gl, saved) {
@@ -2322,7 +2299,7 @@ export function runBackdropPass(options = {}) {
   const fboPool = options.fboPool || null;
   const algorithm = resolvePlanAlgorithm(options.algorithm);
 
-  const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
+  const vpRaw = readTrackedViewport(gl);
   const viewportWidth = options.viewportWidth !== undefined
     ? options.viewportWidth
     : vpRaw && vpRaw.length >= 4
@@ -2809,8 +2786,7 @@ export function runBackdropPass(options = {}) {
     {
       const maskUnit = texture0 + MASK_POINT_TEXTURE_UNIT;
       callIf(gl, 'activeTexture', maskUnit);
-      const prevMaskRaw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-      const prevMaskBinding = prevMaskRaw === undefined ? null : prevMaskRaw;
+      const prevMaskBinding = readTrackedTextureBinding(gl, maskUnit);
       callIf(gl, 'bindTexture', textureTarget, maskUpload ? maskUpload.texture : null);
       try {
         drawQuad(gl, state);

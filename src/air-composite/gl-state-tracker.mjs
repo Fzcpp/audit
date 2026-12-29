@@ -43,6 +43,7 @@ const GL_FALLBACK = Object.freeze({
   ACTIVE_TEXTURE: 0x84e0,
   CURRENT_PROGRAM: 0x8b8d,
   VERTEX_ARRAY_BINDING: 0x85b5,
+  RENDERBUFFER_BINDING: 0x8ca7,
   BLEND: 0x0be2,
   SCISSOR_TEST: 0x0c11,
   STENCIL_TEST: 0x0b90,
@@ -126,6 +127,7 @@ function createTrackerState() {
     scissorBox: null,
     activeTex: undefined,
     textures: new Map(),
+    renderbuffer: null,
     prog: undefined,
     vao: undefined,
     clearColor: null,
@@ -149,6 +151,7 @@ function readStateFromGL(state, gl) {
     state.scissorBox = null;
     state.activeTex = texture0;
     state.textures = new Map([[texture0, null]]);
+    state.renderbuffer = null;
     state.prog = undefined;
     state.vao = undefined;
     state.clearColor = null;
@@ -206,6 +209,7 @@ function readStateFromGL(state, gl) {
     safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_RGB')),
     safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_ALPHA')),
   ];
+  state.renderbuffer = normalizeBinding(safeGetParameter(gl, enumOf(gl, 'RENDERBUFFER_BINDING')));
   state.prog = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM'));
   state.vao = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING'));
 }
@@ -250,6 +254,13 @@ const STATE_MUTATORS = Object.freeze([
   }],
   ['bindVertexArray', (state, gl, args) => {
     state.vao = args[0] === undefined ? null : args[0];
+  }],
+  ['bindRenderbuffer', (state, gl, args) => {
+    state.renderbuffer = args[1] === undefined ? null : args[1];
+  }],
+  ['deleteRenderbuffer', (state, gl, args) => {
+    const rb = args[0];
+    if (rb && state.renderbuffer === rb) state.renderbuffer = null;
   }],
   ['activeTexture', (state, gl, args) => {
     const unit = args[0];
@@ -618,6 +629,11 @@ export function readTrackedDrawFramebuffer(gl) {
   return state.drawFb;
 }
 
+export function readTrackedReadFramebuffer(gl) {
+  const state = ensureState(gl);
+  return state.readFb;
+}
+
 export function readTrackedClearColor(gl) {
   const state = ensureState(gl);
   return state.clearColor ? state.clearColor.slice() : null;
@@ -630,6 +646,98 @@ export function readTrackedCapEnabled(gl, capName) {
 }
 
 const MAX_TEXTURE_SIZE_CACHE = new WeakMap();
+
+export function readTrackedCurrentProgram(gl) {
+  const state = ensureState(gl);
+  return state.prog;
+}
+
+export function readTrackedActiveTexture(gl) {
+  const state = ensureState(gl);
+  return state.activeTex === undefined ? enumOf(gl, 'TEXTURE0') : state.activeTex;
+}
+
+export function readTrackedTextureBinding(gl, unit) {
+  const state = ensureState(gl);
+  return bindingForUnit(gl, state, unit);
+}
+
+export function readTrackedRenderbuffer(gl) {
+  const state = ensureState(gl);
+  return state.renderbuffer === undefined ? null : state.renderbuffer;
+}
+
+/**
+ * Full snapshot in the legacy per-module shape (hasStateQuery + draw/read
+ * framebuffers, viewport/scissor quads, active texture + unit-0/active
+ * bindings, program, VAO, renderbuffer, clear color, caps by name and the
+ * 6-entry blend array). Backdrop-blur, filter-exec and blur keep their own
+ * restore/transition helpers but read entry state through this one cache, so
+ * a frame that runs pipeline + backdrop + filter + blur issues the seed
+ * queries once instead of once per internal snapshot.
+ *
+ * `capNames` selects which caps are materialised (backdrop/blur use the 4
+ * composite caps, filter-exec adds CULL_FACE); `finiteQuads` applies the
+ * backdrop module's finite-only quad validation (a non-finite viewport
+ * component snapshots as null there); `clearColorFiniteGuard: true` nulls a
+ * clear color with any non-finite component. The default (omitted/false)
+ * passes any length>=4 clear color through verbatim, non-finite components
+ * included — that is the legacy per-module read (backdrop/filter/blur all
+ * kept `[Number(raw[0]), ...]` exactly as queried), so restore re-applies
+ * even a hostile wrapper's non-finite value exactly as before. Real WebGL
+ * clear colors are finite.
+ */
+export function snapshotTrackedGLState(gl, options = {}) {
+  const state = ensureState(gl);
+  const base = baseSnapshotFields(gl, state);
+  const hasStateQuery = Boolean(gl && typeof gl.getParameter === 'function');
+  if (!hasStateQuery) {
+    return {
+      hasStateQuery,
+      drawFb: null,
+      readFb: null,
+      viewport: null,
+      scissorBox: null,
+      activeTex: base.activeTex,
+      unit0Binding: null,
+      activeBinding: null,
+      prog: null,
+      vao: undefined,
+      renderbuffer: null,
+      clearColor: null,
+      caps: state.hasIsEnabled && typeof gl.isEnabled === 'function'
+        ? capsFor(state, gl, options.capNames || COMPOSITE_CAP_NAMES, true)
+        : {},
+      blend: [undefined, undefined, undefined, undefined, undefined, undefined],
+    };
+  }
+  const drawFb = state.drawFb !== undefined ? state.drawFb : null;
+  const readFb = state.readFb !== undefined ? state.readFb : drawFb;
+  let { viewport, scissorBox, clearColor } = base;
+  if (options.finiteQuads) {
+    if (viewport && !viewport.every(Number.isFinite)) viewport = null;
+    if (scissorBox && !scissorBox.every(Number.isFinite)) scissorBox = null;
+  }
+  if (options.clearColorFiniteGuard && clearColor && !clearColor.every(Number.isFinite)) {
+    clearColor = null;
+  }
+  return {
+    hasStateQuery,
+    drawFb: drawFb || null,
+    readFb: readFb === undefined ? (drawFb || null) : readFb,
+    viewport,
+    scissorBox,
+    activeTex: base.activeTex,
+    unit0Binding: base.unit0Binding,
+    activeBinding: base.activeBinding,
+    prog: state.prog || null,
+    vao: state.vao,
+    renderbuffer: state.renderbuffer === undefined ? null : state.renderbuffer,
+    clearColor,
+    caps: capsFor(state, gl, options.capNames || COMPOSITE_CAP_NAMES, state.hasIsEnabled),
+    blend: base.blend,
+  };
+}
 
 export function readTrackedMaxTextureSize(gl) {
   if (MAX_TEXTURE_SIZE_CACHE.has(gl)) return MAX_TEXTURE_SIZE_CACHE.get(gl);
