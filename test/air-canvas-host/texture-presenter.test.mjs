@@ -494,18 +494,19 @@ test('presenter upload with zero-size backing does not allocate texture and draw
   assert.equal(presenter.drawReady(), true);
 });
 
-test('presenter upload to non-default unit restores original unit and binds uploaded texture on requested unit during texSubImage2D', () => {
+test('presenter upload to non-default unit delegates to the manager unit-0 upload path and preserves unit 2 and caller active unit', () => {
   const gl = createMockGL();
   gl.activeTexture(GL.TEXTURE0 + 1);
   const presenter = createCanvasTexturePresenter({ gl, unit: 2 });
   presenter.upload(createFakeHostCanvas(8, 8), { frameId: 1 });
 
   const subCall = gl.callsTo('texSubImage2D')[0];
-  assert.equal(subCall.activeUnit, 2, 'upload happened on unit 2');
+  assert.equal(subCall.activeUnit, 0, 'manager uploads on its canonical unit 0');
   assert.equal(subCall.args.length, 7);
-  assert.equal(gl.textures[0].subUploads[0].activeUnit, 2, 'mock recorded subUpload on unit 2 with our texture bound');
+  assert.equal(gl.textures[0].subUploads[0].activeUnit, 0, 'mock recorded subUpload on unit 0 with our texture bound');
   assert.equal(gl.activeUnit, 1, 'caller active unit 1 restored');
-  assert.equal(gl.boundByUnit.get(2) || null, null, 'prior (empty) binding on unit 2 restored');
+  assert.equal(gl.boundByUnit.get(2) || null, null, 'prior (empty) binding on unit 2 preserved');
+  assert.equal(gl.boundByUnit.get(0) || null, null, 'prior (empty) unit 0 binding restored by the manager/restore wrapper');
 });
 
 
@@ -614,17 +615,60 @@ test('presenter markDirty forces re-upload on same size without texStorage2D rea
 function createContractFakeTextureManager(gl) {
   const map = new Map();
   let nextId = 1;
+  const activeNow = () => {
+    const a = gl.getParameter(gl.ACTIVE_TEXTURE);
+    return typeof a === 'number' && a >= gl.TEXTURE0 ? a : gl.TEXTURE0;
+  };
   return {
     createTexture(opts) {
       const id = nextId++;
       const handle = gl.createTexture();
-      const unit = gl.activeUnit;
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, handle);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, opts.format === 'r8' ? gl.R8 : gl.RGBA8, opts.width, opts.height);
-      gl.activeTexture(gl.TEXTURE0 + unit);
+      const prevActive = activeNow();
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, handle);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, opts.format === 'r8' ? gl.R8 : gl.RGBA8, opts.width, opts.height);
+        if (opts.source) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, opts.source);
+      } finally {
+        gl.activeTexture(prevActive);
+      }
       map.set(id, { handle, width: opts.width, height: opts.height, refCount: 1 });
       return id;
+    },
+    updateSubTexture(id, update) {
+      const rec = map.get(id);
+      if (!rec) throw new Error('contract fake textureManager: unknown texture');
+      const prevActive = activeNow();
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, rec.handle);
+        if (update.source) {
+          gl.texSubImage2D(gl.TEXTURE_2D, 0, update.x, update.y, update.width, update.height, gl.RGBA, gl.UNSIGNED_BYTE, update.source);
+        }
+      } finally {
+        gl.activeTexture(prevActive);
+      }
+      return 0;
+    },
+    savePrimaryBinding() {
+      const prevActive = activeNow();
+      let bound = null;
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        bound = gl.getParameter(gl.TEXTURE_BINDING_2D) || null;
+      } finally {
+        gl.activeTexture(prevActive);
+      }
+      return { known: true, handle: bound };
+    },
+    restorePrimaryBinding(saved) {
+      const prevActive = activeNow();
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, saved && saved.handle ? saved.handle : null);
+      } finally {
+        gl.activeTexture(prevActive);
+      }
     },
     release(id) {
       const rec = map.get(id);

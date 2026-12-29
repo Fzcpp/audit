@@ -1,4 +1,11 @@
 export { createTextureManager } from './texture-manager.mjs';
+export {
+  createTextureQuadDrawer,
+  TEXTURE_QUAD_VERTEX_SHADER,
+  TEXTURE_QUAD_FRAGMENT_SHADER,
+  TEXTURE_QUAD_REQUIRED_METHODS,
+  getMissingTextureQuadMethods,
+} from './texture-manager.mjs';
 export { createGlyphPageAllocator } from './glyph-page.mjs';
 export { createImageRegistry } from './image-registry.mjs';
 export { createImageResourceUploader, IMAGE_PAGE_BASE } from './image-resource-uploader.mjs';
