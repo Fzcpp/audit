@@ -3314,7 +3314,9 @@ function ruleMatchesMediaForCtx(rule, ctx) {
 // subject condition (id > class > type) from each rightmost compound. A
 // single-simple compound is an exact matcher, so a bucket hit proves a match;
 // any unconstrained complex/AST-object rule stays in `always`, and a replaced
-// rule.ast falls back to the unindexed scan.
+// rule.ast falls back to the unindexed scan. String-parsed selector ASTs are
+// frozen in setRules so in-place mutation cannot stale the indexed buckets;
+// caller-supplied AST objects stay live-mutable and unindexed (`always`).
 const SUBJECT_REQ_ID = 1;
 const SUBJECT_REQ_CLASS = 2;
 const SUBJECT_REQ_TAG = 3;
@@ -3413,8 +3415,9 @@ function buildRuleIndex(rules) {
 
 function collectIndexedCandidateIndices(node, index, rules) {
   const asts = index.astRefs;
-  // Callers may swap a rule's ast after setRules; the index is only valid for
-  // the parsed selector objects it was built from.
+  // Callers may replace a rule's ast after setRules; the index is only valid
+  // for the selector objects it was built from (string-parsed selector ASTs
+  // are frozen, so in-place mutation is rejected rather than going stale).
   for (let i = asts.length - 1; i >= 0; i--) {
     if (rules[i].ast !== asts[i]) return null;
   }
@@ -5622,12 +5625,18 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     else normalDecls.push(d);
   }
   const filteredWinners = filterSideTableDecls(normalDecls);
+  // Match buildLonghandMap's input order for the font/font-size pre-scan:
+  // filteredWinners.values() preserves first-insertion property order and a
+  // stable compareDeclPriority sort keeps that order on equal priorities.
+  const ownFontDecls = [];
+  for (const d of filteredWinners.values()) {
+    if (d.prop === 'font-size' || d.prop === 'font') ownFontDecls.push(d);
+  }
+  if (ownFontDecls.length > 1) ownFontDecls.sort(compareDeclPriority);
   let ownFontSizeValue = null;
-  for (let i = 0; i < normalDecls.length; i++) {
-    const d = normalDecls[i];
+  for (let i = 0; i < ownFontDecls.length; i++) {
+    const d = ownFontDecls[i];
     const prop = d.prop;
-    if (prop !== 'font-size' && prop !== 'font') continue;
-    if (filteredWinners.get(prop) !== d) continue;
     let value = resolveVarsFor(rawCustom, d.value, lookup);
     if (value === null) continue;
     value = value.trim();
@@ -6826,6 +6835,7 @@ export class StyleResolver {
       const order = typeof rule.order === 'number' ? rule.order : i;
       const media = rule.media === undefined ? null : rule.media;
       const selectorText = typeof rule.selector === 'string' ? rule.selector : (ast && typeof ast.text === 'string' ? ast.text : '');
+      const stringSelector = typeof rule.selector === 'string';
       const complexes = astComplexList(ast);
       const elementSelectors = [];
       const pseudoGroups = new Map();
@@ -6842,8 +6852,16 @@ export class StyleResolver {
         }
       }
       if (elementSelectors.length > 0) {
+        const elementAst = { kind: 'list', selectors: elementSelectors, specificity: maxSpecificityList(elementSelectors), text: selectorText };
+        if (stringSelector) {
+          // String-parsed selectors feed the subject prefilter and come from
+          // the shared parse cache; freezing the wrapper and selector list
+          // keeps the indexed buckets valid (replace rule.ast to swap one).
+          Object.freeze(elementSelectors);
+          Object.freeze(elementAst);
+        }
         const entry = {
-          ast: { kind: 'list', selectors: elementSelectors, specificity: maxSpecificityList(elementSelectors), text: selectorText },
+          ast: elementAst,
           declarations,
           sharedDecls: typeof rule.selector === 'string' && elementSelectors.length === 1
             ? buildSharedDecls(declarations, order, elementSelectors[0])
@@ -8589,9 +8607,19 @@ export class StyleResolver {
 }
 
 const selectorAstCache = new Map();
+function deepFreezeSelectorAst(value) {
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) deepFreezeSelectorAst(value[i]);
+    return Object.freeze(value);
+  }
+  const keys = Object.keys(value);
+  for (let i = 0; i < keys.length; i++) deepFreezeSelectorAst(value[keys[i]]);
+  return Object.freeze(value);
+}
 function parseSelectorListCached(text) {
   if (selectorAstCache.has(text)) return selectorAstCache.get(text);
-  const ast = parseSelectorList(text);
+  const ast = deepFreezeSelectorAst(parseSelectorList(text));
   if (selectorAstCache.size >= 500) selectorAstCache.clear();
   selectorAstCache.set(text, ast);
   return ast;

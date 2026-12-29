@@ -112,7 +112,6 @@ const EMPTY_PARTS = Object.freeze([]);
 const MAX_SELECTOR_DEPTH = 64;
 const MAX_COMPLEX_PARTS = 256;
 const MAX_MATCH_DEPTH = 512;
-const ENUM_PROTO_CLEAN = Object.keys(Object.prototype).length === 0;
 const hasOwnPropFn = Object.prototype.hasOwnProperty;
 
 function isWs(ch) {
@@ -941,7 +940,7 @@ function lookupAttributeRaw(node, lowerName) {
         }
         if (!arrayLike) {
           for (const k in attrs) {
-            if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+            if (!hasOwnPropFn.call(attrs, k)) continue;
             if (attrItemNameMatches(k, lowerName)) return normalizeAttrValue(attrs[k]);
           }
           if (typeof node.getAttribute === 'function') {
@@ -977,7 +976,7 @@ function lookupAttributeRaw(node, lowerName) {
       }
       if (typeof attrs === 'object' && !Array.isArray(attrs)) {
         for (const k in attrs) {
-          if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+          if (!hasOwnPropFn.call(attrs, k)) continue;
           if (attrItemNameMatches(k, lowerName)) return normalizeAttrValue(attrs[k]);
         }
       }

@@ -426,3 +426,101 @@ test('M74 value caches and row key fast paths preserve public semantics', () => 
     'repeated emission through the row-key memo matches a fresh resolver',
   );
 });
+
+test('M74 equal-order font/font-size ties follow baseline filteredWinners order', () => {
+  const tie1 = new StyleResolver().setRules([
+    { selector: '.t', declarations: { 'font-size': '20px' }, order: 5 },
+    { selector: '.t', declarations: { font: '12px serif' }, order: 5 },
+    { selector: '.t', declarations: { 'font-size': '30px' }, order: 5 },
+  ]);
+  const tieNode1 = el('div', { className: 't' });
+  assert.equal(
+    readStyleF32(tie1.resolveNode(tieNode1, { viewport: VP }), STYLE_U32.FONT_SIZE),
+    12,
+    'equal-order tie applies the font shorthand in filteredWinners key order',
+  );
+
+  const tie2 = new StyleResolver().setRules([
+    { selector: '.t', declarations: { font: '12px serif' }, order: 5 },
+    { selector: '.t', declarations: { 'font-size': '24px' }, order: 5 },
+    { selector: '.t', declarations: { font: 'inherit' }, order: 5 },
+  ]);
+  const tieNode2 = el('div', { className: 't' });
+  assert.equal(
+    readStyleF32(tie2.resolveNode(tieNode2, { viewport: VP }), STYLE_U32.FONT_SIZE),
+    24,
+    'font: inherit tie resolves the final font-size winner to 24px',
+  );
+});
+
+test('M74 plain attribute container fast path ignores inherited prototype keys', () => {
+  const protoAttrs = Object.create({
+    class: 'proto',
+    id: 'proto-id',
+    'data-k': 'v',
+    'data-flag': '1',
+  });
+  const node = el('div', { className: '' });
+  node.attributes = protoAttrs;
+  assert.equal(getAttribute(node, 'class'), null);
+  assert.equal(getAttribute(node, 'id'), null);
+  assert.equal(getAttribute(node, 'data-k'), null);
+  assert.equal(getId(node), '');
+
+  const rules = compileCssTextsToRules([
+    '.proto { color: rgb(1, 2, 3); }',
+    '#proto-id { background-color: rgb(4, 5, 6); }',
+    '[data-k="v"] { opacity: 0.4; }',
+    'div.proto { z-index: 9; }',
+  ]).rules;
+  const resolver = new StyleResolver().setRules(rules);
+  const protoRec = resolver.resolveNode(node, { viewport: VP });
+  assert.deepEqual(rgb255(protoRec), [0, 0, 0], 'inherited class key matches no class rule');
+  assert.deepEqual(rgb255(protoRec, 'BG_COLOR'), [0, 0, 0], 'inherited id key matches no id rule');
+  assert.equal(readStyleF32(protoRec, STYLE_U32.OPACITY), 1, 'inherited data-* key matches no attribute rule');
+  assert.equal(readStyleI32(protoRec, STYLE_U32.Z_INDEX), 0);
+
+  const ownAttrs = { class: 'proto', id: 'proto-id', 'data-k': 'v' };
+  const ownNode = el('div', { className: '' });
+  ownNode.attributes = ownAttrs;
+  assert.equal(getId(ownNode), 'proto-id');
+  const ownRec = resolver.resolveNode(ownNode, { viewport: VP });
+  assert.deepEqual(rgb255(ownRec), [1, 2, 3]);
+  assert.deepEqual(rgb255(ownRec, 'BG_COLOR'), [4, 5, 6]);
+  assert.equal(readStyleF32(ownRec, STYLE_U32.OPACITY), Math.fround(0.4));
+  assert.equal(readStyleI32(ownRec, STYLE_U32.Z_INDEX), 9);
+
+  const nullProto = Object.create(null);
+  nullProto.class = 'proto';
+  assert.equal(getAttribute({ attributes: nullProto }, 'class'), 'proto');
+});
+
+test('M74 string-parsed rule selector ASTs are frozen so the prefilter cannot go stale', () => {
+  const resolver = new StyleResolver().setRules([
+    { selector: '.a', declarations: { color: 'rgb(10, 20, 30)' }, order: 0 },
+  ]);
+  const entry = resolver._rules[0];
+  const node = el('div', { className: 'a' });
+  assert.deepEqual(resolveColor(resolver, node), [10, 20, 30]);
+
+  assert.throws(() => {
+    entry.ast.selectors[0].parts[0].simples[0].name = 'b';
+  }, TypeError, 'nested selector simple is frozen');
+  assert.throws(() => {
+    entry.ast.selectors[0] = parseSelectorList('.b').selectors[0];
+  }, TypeError, 'selector list is frozen');
+  assert.throws(() => {
+    entry.ast.selectors.push(parseSelectorList('.b').selectors[0]);
+  }, TypeError, 'wrapper selector array does not accept new entries');
+
+  resolver.invalidateAll();
+  assert.deepEqual(resolveColor(resolver, node), [10, 20, 30], 'frozen selector still matches .a');
+  node.className = 'b';
+  assert.deepEqual(resolveColor(resolver, node), [0, 0, 0], 'frozen selector does not match .b');
+
+  resolver._rules[0].ast = parseSelectorList('.b');
+  resolver.invalidateAll();
+  assert.deepEqual(resolveColor(resolver, node), [10, 20, 30], 'replaced ast still matches .b');
+  node.className = 'a';
+  assert.deepEqual(resolveColor(resolver, node), [0, 0, 0], 'replaced ast no longer matches .a');
+});
