@@ -9,6 +9,7 @@ import {
   shapePhaseTimings,
   buildAbbaOrder,
   summarizeAbbaComparison,
+  ABBA_PAIRS_CAP,
 } from '../../tools/air-perf/pure-stats.mjs';
 import { computeWindowSummary } from '../../tools/air-perf/harness.mjs';
 import { measureScenario } from '../../tools/air-perf/measure.mjs';
@@ -48,7 +49,7 @@ test('M16 shapePhaseTimings: measured phases, upload alias, honest nulls and sha
   assert.equal(empty.layoutRan, null);
 });
 
-test('M16 buildAbbaOrder: A B B A blocks per pair, invalid inputs fail closed', () => {
+test('M16 buildAbbaOrder (plan stub): A B B A blocks per pair, invalid inputs fail closed', () => {
   assert.deepEqual(buildAbbaOrder(['orig', 'air'], 1), {
     order: ['orig', 'air', 'air', 'orig'], pairs: 1, valid: true, reasons: [],
   });
@@ -73,6 +74,7 @@ test('M16 summarizeAbbaComparison: per-arm phase medians, honest nulls, window g
     { arm: 'orig', timings: { frameMs: 22, layoutMs: 6, drawMs: 11 } },
   ];
   const cmp = summarizeAbbaComparison(runs, { windowValid: true, minPairs: 2 });
+  assert.equal(cmp.valid, true);
   assert.equal(cmp.windowValid, true);
   assert.equal(cmp.formalGate, false);
   assert.equal(cmp.pairedRounds, 2);
@@ -99,7 +101,28 @@ test('M16 summarizeAbbaComparison: per-arm phase medians, honest nulls, window g
   // Empty / malformed runs fail closed without throwing.
   const empty = summarizeAbbaComparison(null);
   assert.equal(empty.windowValid, false);
+  assert.equal(empty.valid, false);
+  assert.deepEqual(empty.phases, {});
   assert.deepEqual(empty.arms, []);
+});
+
+test('M16 summarizeAbbaComparison: >2 or <2 arms fail closed, no windowValid claim', () => {
+  const three = summarizeAbbaComparison([
+    { arm: 'a', timings: { frameMs: 1 } },
+    { arm: 'b', timings: { frameMs: 2 } },
+    { arm: 'c', timings: { frameMs: 3 } },
+  ], { windowValid: true, minPairs: 1 });
+  assert.equal(three.windowValid, false);
+  assert.equal(three.valid, false);
+  assert.equal(three.hasEnoughPairs, false);
+  assert.deepEqual(three.phases, {});
+  assert.ok(three.reasons.some((r) => r.includes('exactly two')));
+  assert.deepEqual(three.arms, ['a', 'b', 'c']);
+
+  const one = summarizeAbbaComparison([{ arm: 'a', timings: { frameMs: 1 } }], { windowValid: true });
+  assert.equal(one.windowValid, false);
+  assert.equal(one.valid, false);
+  assert.deepEqual(one.phases, {});
 });
 
 test('M16 computeWindowSummary: phase fields join the cross-round timing summary', () => {
@@ -122,6 +145,44 @@ test('M16 computeWindowSummary: phase fields join the cross-round timing summary
   assert.equal(summary.timing.wallToSettled.p50, 100.5);
   assert.equal(summary.timing.layoutMs.n, 0);
   assert.ok(summary.timingNotes.some((n) => n.includes('frameMs')));
+});
+
+test('M16 computeWindowSummary: measured 0ms phase survives (idle frame), boot/mount 0 still dropped', () => {
+  const rounds = [
+    {
+      timing: {
+        bootPrewarmMs: 0, mountMs: 0, firstFrameMs: 0, mountWallMs: 0,
+        frameMs: 0, layoutMs: 0, layoutRan: false, planMs: 0, buildMs: 0,
+        glUploadMs: 0, drawMs: 0, backdropMs: 0, wallToSettled: 0,
+      },
+      frameStats: { p50: 16 },
+      interaction: { eventCount: 1, clickToNextPaintMs: { n: 1 } },
+      idle: { rafCallbacksIn1s: 60 },
+      memory: { retainedSlopeBytesPerCycle: 0 },
+      cpu: { prePageCpuMs: 5, postPageCpuMs: 5 },
+    },
+  ];
+  const summary = computeWindowSummary(rounds);
+  for (const field of PHASE_TIMING_FIELDS) {
+    assert.equal(summary.timing[field].n, 1, `${field} measured 0 must survive as n=1`);
+    assert.equal(summary.timing[field].p50, 0, `${field} p50 must be 0, not null`);
+  }
+  for (const field of ['bootPrewarmMs', 'mountMs', 'firstFrameMs', 'mountWallMs']) {
+    assert.equal(summary.timing[field].n, 0, `${field} 0 stays dropped (pre-existing >0 filter)`);
+    assert.equal(summary.timing[field].p50, null);
+  }
+  // Mixed idle/active rounds: the 0 is a real sample in the median, not dropped.
+  const mixed = computeWindowSummary([0, 10].map((v) => ({
+    timing: { frameMs: v, layoutMs: 0, drawMs: 6 },
+    frameStats: { p50: 16 },
+    interaction: { eventCount: 1, clickToNextPaintMs: { n: 1 } },
+    idle: { rafCallbacksIn1s: 60 },
+    memory: { retainedSlopeBytesPerCycle: 0 },
+    cpu: { prePageCpuMs: 5, postPageCpuMs: 5 },
+  })));
+  assert.equal(mixed.timing.frameMs.n, 2);
+  assert.equal(mixed.timing.frameMs.p50, 5);
+  assert.equal(mixed.timing.layoutMs.n, 2);
 });
 
 test('M16 measureScenario mock: per-phase timings flow through, absent phases null', async () => {
@@ -198,11 +259,13 @@ test('M16 HUD stress fixture: deterministic 10Hz bucket, no randomness, writer r
   assert.equal(fs.readFileSync(written.htmlPath, 'utf8'), FLIPPY_KNIFE_HUD_STRESS_HTML);
 });
 
-test('M16 CLI: --hud-stress and --abba-* parsing, conflicts fail closed with exit 2', async () => {
+test('M16 CLI: --hud-stress and --abba-* parsing (plan stub), conflicts and over-cap pairs fail closed with exit 2', async () => {
   assert.equal(parseArgs(['--hud-stress']).hudStress, true);
   const abba = parseArgs(['--hud-stress', '--abba-pairs', '2', '--abba-a', 'orig', '--abba-b', 'air']);
   assert.equal(abba.abbaPairs, 2);
   assert.equal(abba.abbaA, 'orig');
+  // Cap boundary: exactly ABBA_PAIRS_CAP parses (plan order built lazily in main).
+  assert.equal(parseArgs(['--hud-stress', '--abba-pairs', String(ABBA_PAIRS_CAP)]).abbaPairs, ABBA_PAIRS_CAP);
 
   const badArgvs = [
     ['--hud-stress', '--self-test'],
@@ -210,6 +273,8 @@ test('M16 CLI: --hud-stress and --abba-* parsing, conflicts fail closed with exi
     ['--hud-stress', '--serve-dir', '/tmp'],
     ['--hud-stress', '--abba-pairs', '0'],
     ['--hud-stress', '--abba-pairs', 'nope'],
+    ['--hud-stress', '--abba-pairs', String(ABBA_PAIRS_CAP + 1)],
+    ['--hud-stress', '--abba-pairs', '1000000'],
     ['--hud-stress', '--abba-a', 'same', '--abba-b', 'same'],
     ['--hud-stress', '--out'],
   ];
@@ -227,7 +292,7 @@ test('M16 CLI: --hud-stress and --abba-* parsing, conflicts fail closed with exi
   assert.equal(called, 0);
 });
 
-test('M16 CLI --hud-stress: injected harness receives HUD scenario + ABBA plan, fixture exists during run', async (t) => {
+test('M16 CLI --hud-stress (plan stub): injected harness receives HUD scenario + ABBA plan, fixture exists during run', async (t) => {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'air-perf-hud-cli-'));
   t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
   let seen = null;

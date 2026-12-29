@@ -118,12 +118,20 @@ export async function drainBeforePerfWindow(options = {}) {
 
 export function summarizeCrossRoundTiming(rounds) {
   const fields = ['bootPrewarmMs', 'mountMs', 'firstFrameMs', 'mountWallMs', ...PHASE_TIMING_FIELDS];
+  const phaseFields = new Set(PHASE_TIMING_FIELDS);
   const out = {};
   const notes = [];
   for (const key of fields) {
+    // Phase fields keep measured 0 (idle frame: layoutMs=0 with
+    // layoutRan=false is a real measurement, shapePhaseTimings keeps it);
+    // boot/mount fields keep the pre-existing >0 filter (they are elapsed
+    // spans whose 0 is the unmeasured sentinel, not an idle phase).
+    const keep = phaseFields.has(key)
+      ? (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0
+      : (v) => typeof v === 'number' && Number.isFinite(v) && v > 0;
     const values = rounds
       .map((r) => r && r.timing ? r.timing[key] : null)
-      .filter((v) => typeof v === 'number' && Number.isFinite(v) && v > 0);
+      .filter(keep);
     const summary = summarizeSamples(values);
     const p95 = values.length >= 5 ? summary.p95 : null;
     if (values.length < 5 && values.length > 0) {
@@ -638,9 +646,10 @@ export async function runPerfHarness(options = {}) {
   for (const n of summary.timingNotes) unverified.push(n);
 
   // M16: per-phase cross-round summary + optional ABBA comparison. The ABBA
-  // block is only emitted when the caller supplied `abbaRuns` (recorded
-  // arm/timings pairs); its windowValid claim still requires this window to
-  // be valid, so a dirty window stays reference-only.
+  // comparison is only emitted when the caller supplied `abbaRuns` (recorded
+  // arm/timings pairs, programmatic API only -- the CLI is a plan stub and
+  // never produces abbaRuns); its windowValid claim still requires this
+  // window to be valid, so a dirty window stays reference-only.
   const phaseSummary = {};
   for (const field of PHASE_TIMING_FIELDS) phaseSummary[field] = summary.timing[field] || null;
   const abbaComparison = Array.isArray(options.abbaRuns)

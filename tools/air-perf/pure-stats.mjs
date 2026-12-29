@@ -172,10 +172,13 @@ function isFinitePositive(v) {
  * Window validity protocol (all conditions must hold, missing/wrong-typed fields fail closed).
  */
 /**
- * M16: ABBA pairing plan. With `pairs` pairs (default 1) the arm order is
- * A B B A repeated per pair, e.g. pairs=2 -> A B B A A B B A. Invalid arm
- * labels or pair counts fail closed with an empty order plus a reason --
- * never a silently truncated plan. Pure; does not schedule anything.
+ * M16: ABBA pairing plan (pure plan, plan-only stub: nothing executes it).
+ * With `pairs` pairs (default 1) the arm order is A B B A repeated per
+ * pair, e.g. pairs=2 -> A B B A A B B A. Invalid arm labels or pair
+ * counts fail closed with an empty order plus a reason -- never a
+ * silently truncated plan. Pure; does not schedule anything. The CLI
+ * records this plan in the report only; no arm is run automatically and
+ * abbaComparison stays null from the CLI (see run-air-perf.mjs).
  */
 export function buildAbbaOrder(arms, pairs = 1) {
   const reasons = [];
@@ -184,7 +187,7 @@ export function buildAbbaOrder(arms, pairs = 1) {
     || typeof arms[1] !== 'string' || arms[1].length === 0) {
     reasons.push('arms must be an array of exactly two non-empty arm labels');
   }
-  if (!Number.isInteger(pairs) || pairs < 1 || pairs > 1000) {
+  if (!Number.isInteger(pairs) || pairs < 1 || pairs > ABBA_PAIRS_CAP) {
     reasons.push('pairs must be an integer in [1, 1000]');
   }
   if (reasons.length > 0) return { order: [], pairs: null, valid: false, reasons };
@@ -195,6 +198,8 @@ export function buildAbbaOrder(arms, pairs = 1) {
   return { order, pairs, valid: true, reasons };
 }
 
+export const ABBA_PAIRS_CAP = 1000;
+
 /**
  * M16: reduce ABBA-paired per-phase samples to an A-versus-B comparison.
  * `runs` is an array of `{ arm, timings }` (timings = raw lastFrame-shaped
@@ -204,6 +209,10 @@ export function buildAbbaOrder(arms, pairs = 1) {
  * `windowValid: true` AND both arms have >= `minPairs` paired rounds; a
  * missing/false window claim downgrades the comparison to reference-only
  * (measured numbers are kept, the claim is not fabricated).
+ * Fails closed unless exactly two distinct arm labels are present: with
+ * != 2 arms `valid` is false, `windowValid`/`hasEnoughPairs` are false, and
+ * `phases` is an empty object -- extra arms are never silently carried as
+ * reference-only columns that could still claim windowValid.
  */
 export function summarizeAbbaComparison(runs, options = {}) {
   const opts = options !== null && typeof options === 'object' && !Array.isArray(options) ? options : {};
@@ -219,6 +228,25 @@ export function summarizeAbbaComparison(runs, options = {}) {
     }
     byArm.get(run.arm).push(run);
   }
+  if (arms.length !== 2) {
+    return {
+      arms,
+      aArm: arms[0] ?? null,
+      bArm: arms[1] ?? null,
+      aRounds: arms[0] !== undefined ? byArm.get(arms[0]).length : 0,
+      bRounds: arms[1] !== undefined ? byArm.get(arms[1]).length : 0,
+      pairedRounds: 0,
+      minPairs,
+      hasEnoughPairs: false,
+      windowValid: false,
+      valid: false,
+      formalGate: false,
+      phases: {},
+      reasons: [
+        `ABBA comparison needs exactly two distinct arm labels (got ${arms.length}); comparison not made`,
+      ],
+    };
+  }
   const phases = {};
   for (const field of PHASE_TIMING_FIELDS) {
     const perArm = {};
@@ -233,16 +261,15 @@ export function summarizeAbbaComparison(runs, options = {}) {
     }
     phases[field] = perArm;
   }
-  const aArm = arms[0] ?? null;
-  const bArm = arms[1] ?? null;
-  const aRounds = aArm === null ? 0 : byArm.get(aArm).length;
-  const bRounds = bArm === null ? 0 : byArm.get(bArm).length;
+  const aArm = arms[0];
+  const bArm = arms[1];
+  const aRounds = byArm.get(aArm).length;
+  const bRounds = byArm.get(bArm).length;
   const pairedRounds = Math.min(aRounds, bRounds);
-  const hasEnoughPairs = aArm !== null && bArm !== null && pairedRounds >= minPairs;
+  const hasEnoughPairs = pairedRounds >= minPairs;
   const windowValid = opts.windowValid === true && hasEnoughPairs;
   const reasons = [];
   if (opts.windowValid !== true) reasons.push('reference-only: caller windowValid is not true (clean-window claim not made)');
-  if (aArm === null || bArm === null) reasons.push('ABBA comparison needs two distinct arm labels');
   else if (!hasEnoughPairs) reasons.push(`paired rounds ${pairedRounds} below minPairs ${minPairs}`);
   return {
     arms,
@@ -254,6 +281,7 @@ export function summarizeAbbaComparison(runs, options = {}) {
     minPairs,
     hasEnoughPairs,
     windowValid,
+    valid: true,
     formalGate: false,
     phases,
     reasons,
