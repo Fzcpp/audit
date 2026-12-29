@@ -5,11 +5,11 @@
  * environment (document / window / performance / requestAnimationFrame / cancelAnimationFrame /
  * FontFace / fetch / createImageBitmap / ResizeObserver / Blob / DecompressionStream) from the page
  * globals, then calls `createAirGameBoot` from `/src/air-web-boot/index.mjs` with `baseUrl`
- * pointing at the sample game site (`<origin>/game/<id>/`). The boot defaults to the unified
- * persistent core (`/crates/audit-core/dist/audit_core.wasm`, with the `.wasm.br` twin enabled
- * through M109 mirror fallback); the legacy standalone shaper / layout kernel are fetched only
- * when a caller explicitly opts into the legacy path (`legacyWasm: true`, `shaperUrl` /
- * `?shaper=`, or explicit `shaperWasmBytes`). The original game page (HTML/CSS/scripts) is fetched through the
+ * pointing at the sample game site (`<origin>/game/<id>/`). The unified persistent core
+ * (`/crates/audit-core/dist/audit_core.wasm`, with the `.wasm.br` twin enabled through M109
+ * mirror fallback) is the only wasm source; the retired standalone shaper/layout kernel inputs
+ * (`legacyWasm`, `shaperWasmBytes`, `shaperUrl`, `bootOptions.shaper`, `bootOptions.layoutWasmUrl`)
+ * fail closed (`SAMPLE_LEGACY_WASM_RETIRED`) instead of falling back to per-kernel dists. The original game page (HTML/CSS/scripts) is fetched through the
  * same origin; its scripts execute inside the virtual document (VirtualDocument + webhost),
  * while the real page document only ever hosts the single AIR screen canvas.
  *
@@ -154,7 +154,6 @@ export {
 export const SAMPLE_BROWSER_BOOT_VERSION = 'air-sample-browser-boot/1';
 export const CORE_WASM_PATH = '/crates/audit-core/dist/audit_core.wasm';
 export const CORE_WASM_BR_PATH = `${CORE_WASM_PATH}.br`;
-export const LEGACY_SHAPER_WASM_PATH = '/crates/audit-font-shaper/dist/audit_font_shaper.wasm';
 export const SYSTEM_FONTS_MANIFEST_PATH = '/fonts/manifest';
 export const DEFAULT_SAMPLE_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
 export const DEFAULT_MIN_FRAMES = 3;
@@ -734,7 +733,7 @@ const SAMPLE_ERROR_CODES = Object.freeze({
   BASE_URL_REQUIRED: 'SAMPLE_BASE_URL_REQUIRED',
   ENV_UNAVAILABLE: 'SAMPLE_ENV_UNAVAILABLE',
   FETCH_UNAVAILABLE: 'SAMPLE_FETCH_UNAVAILABLE',
-  SHAPER_FETCH_FAILED: 'SAMPLE_SHAPER_FETCH_FAILED',
+  LEGACY_WASM_RETIRED: 'SAMPLE_LEGACY_WASM_RETIRED',
   FRAME_TIMEOUT: 'SAMPLE_BOOT_TIMEOUT',
   SCRIPT_FAILED: 'SAMPLE_SCRIPT_FAILED',
 });
@@ -840,8 +839,8 @@ function nowMsFrom(globals) {
 
 /**
  * Resolve the unified core wasm URL for a game base URL. Absolute http(s) base URLs contribute
- * their origin; anything else falls back to a same-origin absolute path. Mirrors the legacy
- * shaper resolver below and `resolveCoreWasmUrlCandidates` in `src/air-web-boot/resources.mjs`.
+ * their origin; anything else falls back to a same-origin absolute path. Mirrors
+ * `resolveCoreWasmUrlCandidates` in `src/air-web-boot/resources.mjs`.
  */
 export function resolveCoreWasmUrl(baseUrl) {
   if (typeof baseUrl === 'string' && /^https?:\/\//i.test(baseUrl)) {
@@ -853,23 +852,6 @@ export function resolveCoreWasmUrl(baseUrl) {
     }
   }
   return CORE_WASM_PATH;
-}
-
-/**
- * Resolve the legacy standalone FontShaper wasm URL for a game base URL. Kept only for the
- * explicit legacy opt-in (`legacyWasm: true` / `?shaper=`); the default boot path uses the
- * unified core (`resolveCoreWasmUrl`) and never fetches this standalone artifact.
- */
-export function resolveShaperWasmUrl(baseUrl) {
-  if (typeof baseUrl === 'string' && /^https?:\/\//i.test(baseUrl)) {
-    try {
-      const origin = new URL(baseUrl).origin;
-      if (origin && origin !== 'null') return `${origin}${LEGACY_SHAPER_WASM_PATH}`;
-    } catch {
-      // Fall through to the relative absolute path.
-    }
-  }
-  return LEGACY_SHAPER_WASM_PATH;
 }
 
 /**
@@ -1493,41 +1475,6 @@ export function createBrowserEnvFromPage(globals, baseUrl) {
 }
 
 /**
- * Legacy-only: fetch the standalone FontShaper wasm bytes through the env fetch for the explicit
- * legacy opt-in path. Fails closed with `SAMPLE_SHAPER_FETCH_FAILED` on HTTP errors.
- */
-export async function fetchShaperWasmBytes(env, baseUrl, shaperUrl) {
-  if (!env || typeof env.fetch !== 'function') {
-    throw sampleError(SAMPLE_ERROR_CODES.FETCH_UNAVAILABLE, 'fetchShaperWasmBytes: env.fetch is required');
-  }
-  const url = typeof shaperUrl === 'string' && shaperUrl.length > 0 ? shaperUrl : resolveShaperWasmUrl(baseUrl);
-  let res;
-  try {
-    res = await env.fetch(url);
-  } catch (err) {
-    throw sampleError(
-      SAMPLE_ERROR_CODES.SHAPER_FETCH_FAILED,
-      `failed to fetch FontShaper wasm from ${url}: ${errorMessageOf(err)}`,
-      err,
-    );
-  }
-  if (!res || res.ok === false) {
-    throw sampleError(
-      SAMPLE_ERROR_CODES.SHAPER_FETCH_FAILED,
-      `failed to fetch FontShaper wasm from ${url} (${res ? res.status : 'no-response'})`,
-    );
-  }
-  if (typeof res.arrayBuffer !== 'function') {
-    throw sampleError(SAMPLE_ERROR_CODES.SHAPER_FETCH_FAILED, `FontShaper wasm response for ${url} has no arrayBuffer()`);
-  }
-  const buf = await res.arrayBuffer();
-  if (buf instanceof Uint8Array) return buf;
-  if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
-  if (ArrayBuffer.isView(buf)) return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-  throw sampleError(SAMPLE_ERROR_CODES.SHAPER_FETCH_FAILED, `FontShaper wasm response for ${url} is not binary data`);
-}
-
-/**
  * Standard browser globals shadowed as parameters when evaluating game scripts. Each is bound to
  * the corresponding property of the virtual window first; when the virtual window does not
  * supply it, standard Web APIs fall back to the ambient page globals (see `evaluateGameScript`)
@@ -1997,12 +1944,9 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *                  `createAirGameBoot` (mutually exclusive). Default: the root-served
  *                  `/crates/audit-core/dist/audit_core.wasm` resolved from `baseUrl` with the
  *                  `.wasm.br` twin fallback enabled (`options.wasmBr` defaults to true).
- *   legacyWasm     true opts into the legacy standalone path: fetches the standalone
- *                  FontShaper wasm (or uses `shaperWasmBytes`/`options.shaper`) and forwards
- *                  `legacyWasm: true` so the standalone layout kernel is auto-loaded.
- *   shaperWasmBytes / shaperUrl   legacy-only overrides (explicit shaper bytes or URL; passing
- *                  either opts into the legacy standalone path; the default unified-core boot
- *                  never fetches the standalone shaper)
+ *                  The retired standalone-kernel inputs (`legacyWasm`, `shaperWasmBytes`,
+ *                  `shaperUrl`, `bootOptions.shaper`, `bootOptions.layoutWasmUrl`) fail closed
+ *                  with `SAMPLE_LEGACY_WASM_RETIRED`.
  *   fetchText/fetchBytes          injected loaders (default env.fetch)
  *   evaluator      script evaluator `(code, win, meta)` (default `evaluateGameScript` with
  *                  ambient page globals + `baseUrl`)
@@ -2400,20 +2344,18 @@ export async function bootSampleInPage(options = {}) {
       || (callerBootOptions.coreWasmUrl !== undefined && callerBootOptions.coreWasmUrl !== null)
       || (callerBootOptions.coreWasm !== undefined && callerBootOptions.coreWasm !== null)
       || (callerBootOptions.unifiedCore !== undefined && callerBootOptions.unifiedCore !== null);
-    const hasLegacyShaperBytes = options.shaperWasmBytes !== undefined && options.shaperWasmBytes !== null;
-    const hasLegacyShaperUrl = typeof options.shaperUrl === 'string' && options.shaperUrl.length > 0;
-    const hasLegacyShaperObject = callerBootOptions.shaper !== undefined && callerBootOptions.shaper !== null;
-    const legacyFlag = callerBootOptions.legacyWasm !== undefined && callerBootOptions.legacyWasm !== null
-      ? callerBootOptions.legacyWasm === true
-      : options.legacyWasm === true;
-    const legacyWasmRequested = legacyFlag || hasLegacyShaperBytes || hasLegacyShaperUrl || hasLegacyShaperObject;
-    const legacyWasmActive = legacyWasmRequested && !hasExplicitCoreForm;
-    let shaperWasmBytes = hasLegacyShaperBytes ? options.shaperWasmBytes : null;
-    if (legacyWasmActive && shaperWasmBytes === null && !hasLegacyShaperObject) {
-      shaperWasmBytes = await fetchShaperWasmBytes(
-        env,
-        baseUrl,
-        hasLegacyShaperUrl ? options.shaperUrl : undefined,
+    const legacyWasmRequested = (options.legacyWasm !== undefined && options.legacyWasm !== null && options.legacyWasm !== false)
+      || (options.shaperWasmBytes !== undefined && options.shaperWasmBytes !== null)
+      || (typeof options.shaperUrl === 'string' && options.shaperUrl.length > 0)
+      || (callerBootOptions.legacyWasm !== undefined && callerBootOptions.legacyWasm !== null
+        && callerBootOptions.legacyWasm !== false)
+      || (callerBootOptions.shaper !== undefined && callerBootOptions.shaper !== null)
+      || (callerBootOptions.shaperWasmBytes !== undefined && callerBootOptions.shaperWasmBytes !== null)
+      || (typeof callerBootOptions.layoutWasmUrl === 'string' && callerBootOptions.layoutWasmUrl.length > 0);
+    if (legacyWasmRequested) {
+      throw sampleError(
+        SAMPLE_ERROR_CODES.LEGACY_WASM_RETIRED,
+        'bootSampleInPage: 独立内核 wasm（legacyWasm/shaperWasmBytes/shaperUrl/bootOptions.shaper/bootOptions.layoutWasmUrl）路径已退役；统一持久核心 audit_core.wasm 是唯一 wasm 源',
       );
     }
     const fontsManifestRaw = options.fontsManifestUrl !== undefined && options.fontsManifestUrl !== null
@@ -2465,9 +2407,6 @@ export async function bootSampleInPage(options = {}) {
       mode,
       scriptErrors,
     };
-    if (legacyWasmActive) {
-      if (bootOptions.legacyWasm === undefined || bootOptions.legacyWasm === null) bootOptions.legacyWasm = true;
-    }
     if (bootOptions.wasmBr === undefined && bootOptions.allowWasmBr === undefined) {
       bootOptions.wasmBr = true;
     }
@@ -2621,12 +2560,11 @@ export async function bootSampleInPage(options = {}) {
       baseUrl,
       options: bootOptions,
     };
-    if (shaperWasmBytes !== null) bootInput.shaperWasmBytes = shaperWasmBytes;
     if (hasExplicitCoreForm) {
       if (options.coreWasmUrl !== undefined && options.coreWasmUrl !== null) bootInput.coreWasmUrl = options.coreWasmUrl;
       if (options.coreWasm !== undefined && options.coreWasm !== null) bootInput.coreWasm = options.coreWasm;
       if (options.unifiedCore !== undefined && options.unifiedCore !== null) bootInput.unifiedCore = options.unifiedCore;
-    } else if (!legacyWasmActive) {
+    } else {
       bootInput.coreWasmUrl = resolveCoreWasmUrl(baseUrl);
     }
     if (options.viewport && typeof options.viewport === 'object') bootInput.viewport = { ...options.viewport };

@@ -17,7 +17,7 @@ import {
   createBaseResolvingFetch,
   createBrowserEnvFromPage,
   evaluateGameScript,
-  resolveShaperWasmUrl,
+  resolveCoreWasmUrl,
   sampleFailureFromDiagnostics,
 } from '../../tools/air-sample-runner/browser-boot.mjs';
 import { buildSampleReport, runSample } from '../../tools/air-sample-runner/run-sample.mjs';
@@ -197,13 +197,41 @@ test('runner-page: invalid game id is refused', () => {
   );
 });
 
-test('browser-boot: resolveShaperWasmUrl derives the origin from absolute base URLs', () => {
-  assert.equal(
-    resolveShaperWasmUrl('http://127.0.0.1:8080/game/brick-breaker/'),
-    'http://127.0.0.1:8080/crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+test('runner-page: legacy ?shaper= / ?legacy-wasm opt-ins fail closed', () => {
+  for (const query of [
+    { 'legacy-wasm': '1' },
+    { 'legacy-wasm': 'true' },
+    { 'legacy-wasm': 'on' },
+    { shaper: 'http://127.0.0.1:1/crates/audit-font-shaper/dist/audit_font_shaper.wasm' },
+    { core: 'http://127.0.0.1:1/custom-core.wasm', shaper: '/x.wasm' },
+  ]) {
+    assert.throws(
+      () => resolveRunnerConfig({ gameId: 'brick-breaker', baseUrl: 'http://127.0.0.1:1', query }),
+      /已退役/,
+      JSON.stringify(query),
+    );
+  }
+  assert.throws(
+    () => resolveRunnerConfig({ gameId: 'brick-breaker', baseUrl: 'http://x', query: {}, legacyWasm: true }),
+    /已退役/,
   );
-  assert.equal(resolveShaperWasmUrl('/game/brick-breaker/'), '/crates/audit-font-shaper/dist/audit_font_shaper.wasm');
-  assert.equal(resolveShaperWasmUrl(null), '/crates/audit-font-shaper/dist/audit_font_shaper.wasm');
+  // 显式关断值不算 legacy 请求；页面配置不再携带 legacyWasm/shaperUrl 字段。
+  const off = resolveRunnerConfig({ gameId: 'brick-breaker', baseUrl: 'http://x', query: { 'legacy-wasm': '0', shaper: '' }, legacyWasm: false });
+  assert.equal('legacyWasm' in off, false);
+  assert.equal('shaperUrl' in off, false);
+  const html = renderRunnerPage({ gameId: 'brick-breaker', baseUrl: 'http://x', query: { core: 'http://x/core.wasm' } });
+  assert.ok(html.includes('"coreWasmUrl":"http://x/core.wasm"'));
+  assert.equal(html.includes('legacyWasm'), false);
+  assert.equal(html.includes('shaperUrl'), false);
+});
+
+test('browser-boot: resolveCoreWasmUrl derives the origin from absolute base URLs', () => {
+  assert.equal(
+    resolveCoreWasmUrl('http://127.0.0.1:8080/game/brick-breaker/'),
+    'http://127.0.0.1:8080/crates/audit-core/dist/audit_core.wasm',
+  );
+  assert.equal(resolveCoreWasmUrl('/game/brick-breaker/'), '/crates/audit-core/dist/audit_core.wasm');
+  assert.equal(resolveCoreWasmUrl(null), '/crates/audit-core/dist/audit_core.wasm');
 });
 
 test('browser-boot: base-resolving fetch anchors relative URLs at the game base', async () => {
@@ -215,10 +243,10 @@ test('browser-boot: base-resolving fetch anchors relative URLs at the game base'
   const wrapped = createBaseResolvingFetch(fetchFn, 'http://127.0.0.1:9/game/brick-breaker/');
   await wrapped('styles.css?v=30');
   await wrapped('http://127.0.0.1:9/src/air-web-boot/index.mjs');
-  await wrapped('/crates/audit-font-shaper/dist/audit_font_shaper.wasm');
+  await wrapped('/crates/audit-core/dist/audit_core.wasm');
   assert.equal(seen[0], 'http://127.0.0.1:9/game/brick-breaker/styles.css?v=30');
   assert.equal(seen[1], 'http://127.0.0.1:9/src/air-web-boot/index.mjs');
-  assert.equal(seen[2], 'http://127.0.0.1:9/crates/audit-font-shaper/dist/audit_font_shaper.wasm');
+  assert.equal(seen[2], 'http://127.0.0.1:9/crates/audit-core/dist/audit_core.wasm');
 });
 
 test('browser-boot: createBrowserEnvFromPage wires document/window/performance/rAF/FontFace/fetch/createImageBitmap', () => {
@@ -287,7 +315,6 @@ test('browser-boot: bootSampleInPage boots via injected factory and publishes wi
     globals,
     baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
     createBoot,
-    shaperWasmBytes: new Uint8Array([1, 2, 3]),
     minFrames: 3,
     timeoutMs: 5000,
   });
@@ -302,7 +329,9 @@ test('browser-boot: bootSampleInPage boots via injected factory and publishes wi
   const { sample, boot } = await promise;
   assert.equal(createBoot.calls.length, 1);
   assert.equal(createBoot.calls[0].baseUrl, 'http://127.0.0.1:9/game/brick-breaker/');
-  assert.deepEqual(createBoot.calls[0].shaperWasmBytes, new Uint8Array([1, 2, 3]));
+  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:9/crates/audit-core/dist/audit_core.wasm');
+  assert.equal('shaperWasmBytes' in createBoot.calls[0], false, '独立 shaper wasm 不再注入');
+  assert.equal('layoutWasmUrl' in createBoot.calls[0], false, '独立 layout wasm 不再注入');
   assert.equal(typeof createBoot.calls[0].options.evaluator, 'function');
   assert.equal(sample.ready, true);
   assert.equal(sample.frameCount, 5);
@@ -325,7 +354,6 @@ test('browser-boot: bootSampleInPage refuses missing baseUrl and records failure
       globals,
       baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
       createBoot: failingBoot,
-      shaperWasmBytes: new Uint8Array([1]),
     }),
     /synthetic init failure/,
   );
@@ -334,7 +362,7 @@ test('browser-boot: bootSampleInPage refuses missing baseUrl and records failure
   assert.equal(sample.error.message, 'synthetic init failure');
 });
 
-test('browser-boot: bootSampleInPage fetches shaper wasm through env.fetch when bytes are not injected', async () => {
+test('browser-boot: default boot wires the unified core URL and never fetches standalone kernel dists', async () => {
   const fetched = [];
   const { globals, drainRaf } = createFakePageGlobals({
     fetch: (url) => {
@@ -362,8 +390,77 @@ test('browser-boot: bootSampleInPage fetches shaper wasm through env.fetch when 
     await new Promise((r) => setTimeout(r, 0));
   }
   await promise;
-  assert.deepEqual(fetched, ['http://127.0.0.1:77/crates/audit-font-shaper/dist/audit_font_shaper.wasm']);
-  assert.deepEqual(createBoot.calls[0].shaperWasmBytes, new Uint8Array([9, 9, 9]));
+  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:77/crates/audit-core/dist/audit_core.wasm');
+  assert.equal('shaperWasmBytes' in createBoot.calls[0], false);
+  assert.equal(fetched.some((u) => u.includes('audit_font_shaper') || u.includes('audit_layout_kernel')), false, `不得抓取独立内核 dist：${fetched.join(' , ')}`);
+  // 显式 core 源形式优先于默认 coreWasmUrl。
+  const explicit = createFakeBootFactory({ frames: 3 });
+  const p2 = bootSampleInPage({
+    globals,
+    baseUrl: 'http://127.0.0.1:77/game/brick-breaker/',
+    createBoot: explicit,
+    coreWasmUrl: 'http://127.0.0.1:77/custom-core.wasm',
+    minFrames: 3,
+    timeoutMs: 5000,
+  });
+  let settled2 = false;
+  p2.then(() => { settled2 = true; }, () => { settled2 = true; });
+  for (let i = 0; i < 50 && !settled2; i += 1) {
+    drainRaf(2000 + i);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  await p2;
+  assert.equal(explicit.calls[0].coreWasmUrl, 'http://127.0.0.1:77/custom-core.wasm');
+});
+
+test('browser-boot: retired standalone-kernel options fail closed (no silent fallback to per-kernel dists)', async () => {
+  for (const legacyOptions of [
+    { legacyWasm: true },
+    { legacyWasm: 'yes' },
+    { shaperWasmBytes: new Uint8Array([9, 9, 9]) },
+    { shaperUrl: 'http://127.0.0.1:77/crates/audit-font-shaper/dist/audit_font_shaper.wasm' },
+    { bootOptions: { legacyWasm: true } },
+    { bootOptions: { shaper: { advance: () => 0 } } },
+    { bootOptions: { shaperWasmBytes: new Uint8Array([1]) } },
+    { bootOptions: { layoutWasmUrl: 'http://127.0.0.1:77/crates/audit-layout-kernel/dist/audit_layout_kernel.wasm' } },
+  ]) {
+    const { globals } = createFakePageGlobals();
+    const createBoot = createFakeBootFactory({ frames: 3 });
+    await assert.rejects(
+      () => bootSampleInPage({
+        globals,
+        baseUrl: 'http://127.0.0.1:77/game/brick-breaker/',
+        createBoot,
+        ...legacyOptions,
+        minFrames: 3,
+        timeoutMs: 5000,
+      }),
+      (err) => err && err.code === 'SAMPLE_LEGACY_WASM_RETIRED',
+      JSON.stringify(legacyOptions),
+    );
+    assert.equal(createBoot.calls.length, 0, 'legacy 请求不得创建 boot');
+  }
+  // 显式 false / null 不算 legacy 请求，默认统一核心 boot 正常创建。
+  const { globals, drainRaf } = createFakePageGlobals();
+  const createBoot = createFakeBootFactory({ frames: 3 });
+  const promise = bootSampleInPage({
+    globals,
+    baseUrl: 'http://127.0.0.1:77/game/brick-breaker/',
+    createBoot,
+    legacyWasm: false,
+    bootOptions: { legacyWasm: false, shaper: null, layoutWasmUrl: null },
+    minFrames: 3,
+    timeoutMs: 5000,
+  });
+  let settled = false;
+  promise.then(() => { settled = true; }, () => { settled = true; });
+  for (let i = 0; i < 50 && !settled; i += 1) {
+    drainRaf(3000 + i);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+  await promise;
+  assert.equal(createBoot.calls.length, 1);
+  assert.equal(createBoot.calls[0].coreWasmUrl, 'http://127.0.0.1:77/crates/audit-core/dist/audit_core.wasm');
 });
 
 test('browser-boot: evaluateGameScript falls back to ambient Web APIs but keeps DOM/timers virtual', async () => {
@@ -476,7 +573,6 @@ test('browser-boot: bootSampleInPage defaults scriptErrors to throw and fails cl
     globals,
     baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
     createBoot: passingBoot,
-    shaperWasmBytes: new Uint8Array([1]),
     minFrames: 3,
     timeoutMs: 5000,
   });
@@ -507,7 +603,6 @@ test('browser-boot: bootSampleInPage defaults scriptErrors to throw and fails cl
       globals: g2,
       baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
       createBoot: failingBoot,
-      shaperWasmBytes: new Uint8Array([1]),
       minFrames: 3,
       timeoutMs: 5000,
       scriptErrors,
@@ -553,7 +648,6 @@ test('browser-boot: bootSampleInPage passes ambient page globals and baseUrl to 
     globals,
     baseUrl: 'http://127.0.0.1:9/game/crossy-road/',
     createBoot,
-    shaperWasmBytes: new Uint8Array([1]),
     minFrames: 3,
     timeoutMs: 5000,
   });
@@ -601,7 +695,6 @@ test('browser-boot: throwing requestAnimationFrame callback fails closed before 
       globals,
       baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
       createBoot: createRealWebhostBootFactory(html, scheduler),
-      shaperWasmBytes: new Uint8Array([1]),
       minFrames: 3,
       timeoutMs: 5000,
     }), { drainRaf, onIteration: () => scheduler.runFrames() });
@@ -646,7 +739,6 @@ test('browser-boot: throwing setTimeout callback fails closed before ready', asy
       globals,
       baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
       createBoot: createRealWebhostBootFactory(html, scheduler),
-      shaperWasmBytes: new Uint8Array([1]),
       minFrames: 3,
       timeoutMs: 5000,
     }), {
@@ -689,7 +781,6 @@ test('browser-boot: throwing DOMContentLoaded listener is captured and fails clo
       globals,
       baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
       createBoot: createRealWebhostBootFactory(html, scheduler),
-      shaperWasmBytes: new Uint8Array([1]),
       minFrames: 3,
       timeoutMs: 5000,
     }), { drainRaf, onIteration: () => scheduler.runFrames() });
@@ -730,7 +821,6 @@ test('browser-boot: virtual console.error and window error listeners fail closed
         globals,
         baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
         createBoot: createRealWebhostBootFactory(html, scheduler),
-        shaperWasmBytes: new Uint8Array([1]),
         minFrames: 3,
         timeoutMs: 5000,
       }), { drainRaf, onIteration: () => scheduler.runFrames() });
@@ -767,7 +857,6 @@ test('browser-boot: real page window error and unhandledrejection fail closed an
         globals,
         baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
         createBoot,
-        shaperWasmBytes: new Uint8Array([1]),
         minFrames: 3,
         timeoutMs: 5000,
       }), { drainRaf });
@@ -794,7 +883,6 @@ test('browser-boot: real page window error and unhandledrejection fail closed an
     globals,
     baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
     createBoot: createFakeBootFactory({ frames: 5 }),
-    shaperWasmBytes: new Uint8Array([1]),
     minFrames: 3,
     timeoutMs: 5000,
   });
@@ -820,7 +908,6 @@ test('browser-boot: throwing handleEvent object listener on DOMContentLoaded fai
       globals,
       baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
       createBoot: createRealWebhostBootFactory(html, scheduler),
-      shaperWasmBytes: new Uint8Array([1]),
       minFrames: 3,
       timeoutMs: 5000,
     }), { drainRaf, onIteration: () => scheduler.runFrames() });
@@ -860,7 +947,6 @@ test('browser-boot: throwing handleEvent object listener on post-boot custom doc
       globals,
       baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
       createBoot: createRealWebhostBootFactory(html, scheduler),
-      shaperWasmBytes: new Uint8Array([1]),
       minFrames: 3,
       timeoutMs: 5000,
     }), { drainRaf, onIteration: () => scheduler.runFrames() });
@@ -901,7 +987,6 @@ test('browser-boot: non-throwing handleEvent object listener still runs and pass
     globals,
     baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
     createBoot: createRealWebhostBootFactory(html, scheduler),
-    shaperWasmBytes: new Uint8Array([1]),
     minFrames: 3,
     timeoutMs: 5000,
   }), { drainRaf, onIteration: () => scheduler.runFrames() });

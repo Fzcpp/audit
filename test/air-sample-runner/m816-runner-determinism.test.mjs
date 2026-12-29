@@ -24,6 +24,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import {
@@ -66,7 +67,6 @@ async function bootWith(createBoot, extraOptions = {}) {
     globals,
     baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
     createBoot,
-    shaperWasmBytes: new Uint8Array([1]),
     minFrames: 3,
     timeoutMs: 5000,
     ...extraOptions,
@@ -320,6 +320,17 @@ test('m816 browser-boot: embedded resolves on the sample; frozen clock forwards 
 
 const REAL_BOOT_HTML = '<html><body><div>hi</div></body></html>';
 
+// M215: real-boot harness supplies the unified core bytes explicitly (no fetch);
+// the retired standalone shaper/layout wasm path is never used.
+let cachedCoreWasm = null;
+function readCoreWasmBytes() {
+  if (cachedCoreWasm === null) {
+    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+    cachedCoreWasm = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
+  }
+  return cachedCoreWasm;
+}
+
 function realBootFactory(fakeHost, fakeEnv) {
   let bootRef = null;
   const createBoot = (input) => {
@@ -340,7 +351,7 @@ async function bootRealSample({ frozenClockMs, minFrames = 3, bootOptionsExtra =
     globals,
     baseUrl: 'https://games.test/game/',
     createBoot,
-    shaperWasmBytes: new Uint8Array([1]),
+    coreWasm: readCoreWasmBytes(),
     mode: 'dom-ui',
     minFrames,
     timeoutMs: 15000,
@@ -430,7 +441,7 @@ test('m816 r2 real boot: unfrozen mode keeps real host timestamps (mutation guar
     globals,
     baseUrl: 'https://games.test/game/',
     createBoot,
-    shaperWasmBytes: new Uint8Array([1]),
+    coreWasm: readCoreWasmBytes(),
     mode: 'dom-ui',
     minFrames: 3,
     timeoutMs: 15000,

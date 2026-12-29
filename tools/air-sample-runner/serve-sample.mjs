@@ -11,7 +11,7 @@
  *                                  `lowpoly.json` `entry` (when declared), else `game.html`.
  *   `/src/...`                  -> `audit/src/...` (browser ESM for the boot + webhost stack)
  *   `/crates/...`               -> `audit/crates/...` (unified core `audit-core/dist/audit_core.wasm(.br)`;
- *                                  legacy standalone layout/shaper only for explicit legacy boots)
+ *                                  the only wasm source — legacy standalone boots are retired)
  *   `/tools/air-sample-runner/...` -> `audit/tools/air-sample-runner/...` (browser-boot.mjs)
  *   `/fonts/manifest`, `/fonts/<file>` -> opt-in (`--system-fonts` / `systemFonts: true`)
  *                                  read-only serving of a local system font directory

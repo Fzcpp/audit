@@ -8,6 +8,7 @@ import { EventEmitter } from 'node:events';
 import {
   resolveChromePath,
   buildChromeArgs,
+  buildHeadlessPageUrl,
   extractDevToolsWsUrl,
   parseRunnerArgs,
   formatRunnerHelp,
@@ -115,10 +116,17 @@ test('runner: parseRunnerArgs and formatRunnerHelp document flags/env', () => {
   assert.equal(opts.ignoreBrowserLocks, true);
 
   assert.throws(() => parseRunnerArgs(['--unknown-flag']), /unknown argument/);
+  assert.throws(() => parseRunnerArgs(['--legacy-wasm']), /已退役/);
+  assert.throws(() => parseRunnerArgs(['--legacy-wasm=1']), /unknown argument/);
+  assert.throws(() => buildHeadlessPageUrl('http://127.0.0.1:1/', { legacyWasm: true }), /已退役/);
+  assert.equal(buildHeadlessPageUrl('http://127.0.0.1:1/'), 'http://127.0.0.1:1/');
+  assert.equal(buildHeadlessPageUrl('http://127.0.0.1:1/', { disableFont: true }), 'http://127.0.0.1:1/?disableFont=1');
+  assert.equal(buildHeadlessPageUrl('http://127.0.0.1:1/?x=1', { disableFont: true }), 'http://127.0.0.1:1/?x=1&disableFont=1');
   const help = formatRunnerHelp();
   assert.match(help, /--chrome/);
   assert.match(help, /\$CHROME/);
   assert.match(help, /--timeout-ms/);
+  assert.equal(help.includes('--legacy-wasm'), false);
 });
 
 test('runner: terminateChromeChild kills stubborn child and resolves', async () => {

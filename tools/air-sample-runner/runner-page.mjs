@@ -20,12 +20,9 @@
  *   ?script-errors=<mode> `throw` (default, fail-closed) or `record` (still fails closed on
  *                         failed-script/boot-error diagnostics)
  *   ?core=<url>           unified `audit_core.wasm` URL override (default root-served
- *                         `/crates/audit-core/dist/audit_core.wasm` + `.wasm.br` fallback)
- *   ?shaper=<url>         LEGACY-only standalone FontShaper wasm URL override (explicit opt-in
- *                         to the legacy standalone layout/shaper path; ignored when a core
- *                         override is also given)
- *   ?legacy-wasm=1        LEGACY-only opt-in: boot the standalone layout/shaper wasm path
- *                         instead of the default unified core
+ *                         `/crates/audit-core/dist/audit_core.wasm` + `.wasm.br` fallback);
+ *                         the only wasm source (`?shaper=` / `?legacy-wasm` are retired and
+ *                         fail closed)
  *   ?fonts=0              disable the server-provided system font manifest for this page
  *   ?preserve-drawing-buffer=0  disable the M566 `preserveDrawingBuffer: true` context override
  *                         (default enabled so the runner screenshot can read webgl2-3d frames)
@@ -164,12 +161,15 @@ function parseStandaloneEnabled(raw) {
   return v === '1' || v === 'true' || v === 'on' || v === 'yes';
 }
 
-// M183: explicit legacy standalone layout/shaper opt-in only; junk never
-// enables it and the default boot path stays on the unified core.
-function parseLegacyWasmEnabled(raw) {
-  if (typeof raw !== 'string') return false;
-  const v = raw.trim().toLowerCase();
-  return v === '1' || v === 'true' || v === 'on' || v === 'yes';
+// M215: legacy standalone layout/shaper opt-ins are retired; any non-falsy
+// legacy value fails closed instead of silently booting the unified core.
+function legacyOptInRequested(raw) {
+  if (raw === undefined || raw === null || raw === false) return false;
+  if (typeof raw === 'string') {
+    const v = raw.trim().toLowerCase();
+    return !(v === '' || v === '0' || v === 'false' || v === 'off' || v === 'no');
+  }
+  return true;
 }
 
 // M816 (M796 gap #5): frozen-clock capture pins the boot virtual clock.
@@ -318,12 +318,15 @@ export function resolveRunnerConfig(options = {}) {
       }
     }
   }
-  // M183: default unified-core boot. Explicit `?core=` picks a core URL;
-  // `?shaper=` / `?legacy-wasm=1` opt into the legacy standalone path.
+  // M215: unified-core boot only. Explicit `?core=` picks a core URL; the
+  // retired `?shaper=` / `?legacy-wasm` standalone opt-ins fail closed.
+  if (legacyOptInRequested(query['legacy-wasm']) || legacyOptInRequested(options.legacyWasm)
+    || (typeof query.shaper === 'string' && query.shaper.length > 0)) {
+    throw new Error('legacy 独立内核 wasm 选项（?legacy-wasm / ?shaper= / options.legacyWasm）已退役：统一核心 audit_core.wasm 是唯一 wasm 源');
+  }
   const coreQuery = typeof query.core === 'string' && query.core.trim().length > 0 ? query.core.trim() : null;
   const coreWasmUrl = coreQuery
     || (typeof options.coreWasmUrl === 'string' && options.coreWasmUrl.trim().length > 0 ? options.coreWasmUrl.trim() : null);
-  const legacyWasm = parseLegacyWasmEnabled(query['legacy-wasm']) || options.legacyWasm === true;
   return {
     gameId,
     gameBaseUrl,
@@ -333,8 +336,6 @@ export function resolveRunnerConfig(options = {}) {
     timeoutMs: positiveInt(query['timeout-ms'], 15000),
     scriptErrors,
     coreWasmUrl,
-    legacyWasm,
-    shaperUrl: typeof query.shaper === 'string' && query.shaper.length > 0 ? query.shaper : null,
     fontsManifestUrl,
     preserveDrawingBuffer,
     pinRenderScale,
@@ -362,8 +363,6 @@ export function renderRunnerPage(options = {}) {
     timeoutMs: cfg.timeoutMs,
     scriptErrors: cfg.scriptErrors,
     ...(cfg.coreWasmUrl ? { coreWasmUrl: cfg.coreWasmUrl } : {}),
-    ...(cfg.legacyWasm ? { legacyWasm: true } : {}),
-    ...(cfg.shaperUrl ? { shaperUrl: cfg.shaperUrl } : {}),
     ...(cfg.fontsManifestUrl ? { fontsManifestUrl: cfg.fontsManifestUrl } : {}),
     preserveDrawingBuffer: cfg.preserveDrawingBuffer,
     ...(cfg.pinRenderScale !== null ? { pinRenderScale: cfg.pinRenderScale } : {}),

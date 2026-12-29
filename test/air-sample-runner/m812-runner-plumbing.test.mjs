@@ -43,7 +43,6 @@ async function bootWith(createBoot, extraOptions = {}) {
     globals,
     baseUrl: 'http://127.0.0.1:9/game/brick-breaker/',
     createBoot,
-    shaperWasmBytes: new Uint8Array([1]),
     minFrames: 3,
     timeoutMs: 5000,
     ...extraOptions,
