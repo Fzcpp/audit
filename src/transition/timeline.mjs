@@ -943,12 +943,24 @@ const ANIMATION_FILL_SET = new Set(ANIMATION_FILL_MODES);
 
 /** Direction-adjust a local (per-iteration) progress per CSS Animations 1 §4. */
 export function directedAnimationProgress(localProgress, iterationIndex, direction = 'normal') {
+  // Tiny fixed tables keyed by a validated direction code supplied by
+  // sampleAnimationTimeline (the only hot caller); the public switch below
+  // is kept for direct/external calls with arbitrary direction strings.
   switch (direction) {
     case 'reverse': return 1 - localProgress;
     case 'alternate': return (iterationIndex % 2 === 1) ? 1 - localProgress : localProgress;
     case 'alternate-reverse': return (iterationIndex % 2 === 0) ? 1 - localProgress : localProgress;
     default: return localProgress;
   }
+}
+
+function directedProgressByCode(localProgress, iterationIndex, code) {
+  // code: 0 normal, 1 reverse, 2 alternate, 3 alternate-reverse (validated).
+  if (code === 1) return 1 - localProgress;
+  const odd = (iterationIndex % 2) !== 0;
+  if (code === 2) return odd ? 1 - localProgress : localProgress;
+  if (code === 3) return odd ? localProgress : 1 - localProgress;
+  return localProgress;
 }
 
 /**
@@ -1007,11 +1019,17 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
   if (!Number.isFinite(delayMs)) return null;
 
   const direction = spec.direction === undefined ? 'normal' : String(spec.direction).toLowerCase();
-  if (!ANIMATION_DIRECTION_SET.has(direction)) return null;
+  const directionCode = direction === 'normal' ? 0
+    : direction === 'reverse' ? 1
+      : direction === 'alternate' ? 2
+        : direction === 'alternate-reverse' ? 3 : -1;
+  if (directionCode < 0) return null;
   const fillMode = (spec.fillMode !== undefined ? spec.fillMode
     : (spec.fill !== undefined ? spec.fill : 'none'));
   const fill = String(fillMode).toLowerCase();
-  if (!ANIMATION_FILL_SET.has(fill)) return null;
+  const fillFwd = fill === 'forwards' || fill === 'both';
+  const fillBwd = fill === 'backwards' || fill === 'both';
+  if (!fillFwd && !fillBwd && fill !== 'none') return null;
 
   const rawIterations = spec.iterations !== undefined ? spec.iterations
     : (spec.iterationCount !== undefined ? spec.iterationCount : 1);
@@ -1034,7 +1052,7 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
   }
 
   const finish = (phase, iteration, localProgress) => {
-    const progress = directedAnimationProgress(localProgress, iteration, direction);
+    const progress = directedProgressByCode(localProgress, iteration, directionCode);
     return { phase, iteration, localProgress, progress, easedProgress: easingFn(progress) };
   };
 
@@ -1045,14 +1063,14 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
   // 1e-6 ms so boundary samples do not report a stale before/active phase.
   if (localMs < 0 && localMs > -1e-6) localMs = 0;
   if (localMs < 0) {
-    if (fill === 'backwards' || fill === 'both') return finish('before', 0, 0);
+    if (fillBwd) return finish('before', 0, 0);
     return null;
   }
 
   const totalMs = infinite ? Infinity : durationMs * iterations;
   if (!(durationMs > 0)) {
     // Zero-duration: never active; forwards fill pins the directed end.
-    if (fill === 'forwards' || fill === 'both') {
+    if (fillFwd) {
       const lastIteration = infinite ? 0 : Math.max(0, Math.ceil(iterations) - 1);
       const frac = infinite ? 1 : (iterations - Math.floor(iterations) || 1);
       return finish('after', lastIteration, frac);
@@ -1061,7 +1079,7 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
   }
 
   if (localMs >= totalMs || (Number.isFinite(totalMs) && totalMs - localMs >= 0 && totalMs - localMs < 1e-6)) {
-    if (fill === 'forwards' || fill === 'both') {
+    if (fillFwd) {
       const lastIteration = Math.ceil(iterations) - 1;
       const frac = iterations - Math.floor(iterations);
       return finish('after', lastIteration, frac === 0 ? 1 : frac);
@@ -1076,7 +1094,7 @@ export function sampleAnimationTimeline(spec, elapsedMs) {
     // Within dust of the end of the final iteration: report `after` so an
     // exact-boundary sample converted through seconds does not linger an
     // ulp short of done (same guard as the air-style sampler).
-    if (fill === 'forwards' || fill === 'both') {
+    if (fillFwd) {
       const lastIteration = Math.ceil(iterations) - 1;
       const frac = iterations - Math.floor(iterations);
       return finish('after', lastIteration, frac === 0 ? 1 : frac);

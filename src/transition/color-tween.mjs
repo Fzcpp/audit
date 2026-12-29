@@ -56,9 +56,15 @@ export function mixRgba(a, b, t, out4, premul = false) {
   // keeps the premul detour so outA becomes NaN and RGB is forced to 0,
   // bit-identical to the pre-round2 formula.
   if (premul && (aA !== 1 || bA !== 1 || !Number.isFinite(t))) {
-    const pR = a[0] * aA + (b[0] * bA - a[0] * aA) * t;
-    const pG = a[1] * aA + (b[1] * bA - a[1] * aA) * t;
-    const pB = a[2] * aA + (b[2] * bA - a[2] * aA) * t;
+    // Factored form: each premultiplied product is computed once instead of
+    // twice; (bP - aP) is the identical subtraction as (b*bA - a*aA), so every
+    // intermediate double is bit-identical to the unfactored formula.
+    const aPr = a[0] * aA;
+    const aPg = a[1] * aA;
+    const aPb = a[2] * aA;
+    const pR = aPr + (b[0] * bA - aPr) * t;
+    const pG = aPg + (b[1] * bA - aPg) * t;
+    const pB = aPb + (b[2] * bA - aPb) * t;
     if (outA > 0) {
       out4[0] = pR / outA;
       out4[1] = pG / outA;
@@ -191,6 +197,31 @@ function parseCssColorEndpoint(input, currentColor, label) {
     EMPTY_SEEN.clear();
     _emptySeenInUse = false;
   }
+}
+
+// Bounded read-only endpoint cache for the string hot path. Only plain color
+// strings with no currentColor context (and no `currentcolor` token, whose
+// resolution depends on the context) are cached; parse results are a pure
+// function of the raw string in that case. Cached arrays are module-internal
+// and read-only (interpolate/format paths never mutate or return them), so
+// repeat interpolations of the same endpoint strings skip the full CSS parse
+// while every value stays bit-identical. Failures are never cached.
+const _COLOR_ENDPOINT_CACHE_MAX = 256;
+const _COLOR_ENDPOINT_CACHE = new Map();
+const _CURRENT_COLOR_RE = /currentcolor/i;
+const _CURRENT_COLOR_EMBEDDED_RE = /currentcolor\s*\(/i;
+
+function parseCssColorEndpointCached(input, currentColor, label) {
+  if (typeof input === 'string' && currentColor === undefined && input.length <= 256 && !_CURRENT_COLOR_RE.test(input)
+    && !_CURRENT_COLOR_EMBEDDED_RE.test(input)) {
+    const hit = _COLOR_ENDPOINT_CACHE.get(input);
+    if (hit !== undefined) return hit;
+    const parsed = parseCssColorEndpoint(input, undefined, label);
+    if (_COLOR_ENDPOINT_CACHE.size >= _COLOR_ENDPOINT_CACHE_MAX) _COLOR_ENDPOINT_CACHE.clear();
+    _COLOR_ENDPOINT_CACHE.set(input, parsed);
+    return parsed;
+  }
+  return parseCssColorEndpoint(input, currentColor, label);
 }
 
 function clamp01(n) {
@@ -420,7 +451,8 @@ function parseCssColorInternal(input, currentColor, seen, label) {
   // above; embedded forms substitute the resolved context color as an
   // rgb() token whose canonical parseColor then owns the outer grammar.
   let toParse = healed;
-  if (/currentcolor/i.test(toParse) && currentColor !== undefined && currentColor !== null) {
+  const _hasCurrentColorToken = /currentcolor/i.test(toParse);
+  if (_hasCurrentColorToken && currentColor !== undefined && currentColor !== null) {
     const resolved = resolveCurrentColor(currentColor, label, seen);
     const rgbTok = `rgb(${Math.round(resolved[0] * 255)} ${Math.round(resolved[1] * 255)} ${Math.round(resolved[2] * 255)} / ${resolved[3]})`;
     toParse = toParse.replace(/currentcolor/gi, rgbTok);
@@ -565,7 +597,7 @@ export function parseCssColor(input, currentColor = undefined, out = undefined) 
       throw new RangeError('parseCssColor: out must be an Array or TypedArray of length >= 4');
     }
   }
-  const rgba = parseCssColorInternal(input, currentColor, new Set(), 'parseCssColor');
+  const rgba = parseCssColorEndpoint(input, currentColor, 'parseCssColor');
   if (out !== undefined && out !== null) {
     out[0] = rgba[0];
     out[1] = rgba[1];
@@ -623,10 +655,12 @@ function normalizeColorSpace(space) {
   throw new RangeError(`Unsupported CSS color interpolation space: ${String(space)} (expected 'srgb' or 'hsl')`);
 }
 
+const EMPTY_INTERP_OPTS = Object.freeze({});
+
 function normalizeCssInterpolationOptions(options) {
   if (typeof options === 'boolean') return { premul: options };
   if (Array.isArray(options) || ArrayBuffer.isView(options)) return { out: options };
-  return options && typeof options === 'object' ? options : {};
+  return options && typeof options === 'object' ? options : EMPTY_INTERP_OPTS;
 }
 
 /**
@@ -661,7 +695,7 @@ export function interpolateCssColor(from, to, t, options = undefined) {
   if (typeof t !== 'number' || Number.isNaN(t)) {
     throw new TypeError(`color progress must be a non-NaN number (got ${String(t)})`);
   }
-  const opts = normalizeCssInterpolationOptions(options);
+  const opts = (options === undefined || options === null) ? EMPTY_INTERP_OPTS : normalizeCssInterpolationOptions(options);
   const clamp = opts.clamp !== false;
   const tc = clamp ? (t < 0 ? 0 : (t > 1 ? 1 : t)) : t;
   if (!Number.isFinite(tc)) throw new RangeError(`color progress must be finite when clamp is false (got ${String(t)})`);
@@ -680,11 +714,21 @@ export function interpolateCssColor(from, to, t, options = undefined) {
   }
 
   const curCtx = opts.currentColor;
+  const fromCtx = opts.fromCurrentColor !== undefined ? opts.fromCurrentColor : curCtx;
+  const toCtx = opts.toCurrentColor !== undefined ? opts.toCurrentColor : curCtx;
+  return interpolateCssColorCore(from, to, tc, target, clamp, space, premul, hueMethod, fromCtx, toCtx);
+}
+
+// Shared interpolation core: `t`/`tc`, space/premul/hue and the target buffer
+// are already validated by the public entry points, so both
+// `interpolateCssColor` and the `mixCssColor` out-param form run this exact
+// body (same validation order, same arithmetic) without an options copy.
+function interpolateCssColorCore(from, to, tc, target, clamp, space, premul, hueMethod, fromCtx, toCtx) {
   // Each endpoint parse starts and ends with an empty EMPTY_SEEN (cleared in
   // finally), so FROM and TO are isolated from each other exactly like the
   // former per-parse `new Set()`, with zero Set allocations on this hot path.
-  const a = parseCssColorEndpoint(from, opts.fromCurrentColor !== undefined ? opts.fromCurrentColor : curCtx, 'interpolateCssColor(from)');
-  const b = parseCssColorEndpoint(to, opts.toCurrentColor !== undefined ? opts.toCurrentColor : curCtx, 'interpolateCssColor(to)');
+  const a = parseCssColorEndpointCached(from, fromCtx, 'interpolateCssColor(from)');
+  const b = parseCssColorEndpointCached(to, toCtx, 'interpolateCssColor(to)');
 
   if (tc === 0) {
     target[0] = a[0]; target[1] = a[1]; target[2] = a[2]; target[3] = a[3];
@@ -756,11 +800,27 @@ export function mixCssColor(from, to, t, outOrOptions = undefined, maybeOptions 
   if (outOrOptions !== null && typeof outOrOptions === 'object'
     && (Array.isArray(outOrOptions) || ArrayBuffer.isView(outOrOptions))
     && typeof outOrOptions.length === 'number' && outOrOptions.length >= 4) {
-    const opts = normalizeCssInterpolationOptions(maybeOptions);
-    const merged = {};
-    for (const k of Object.keys(opts)) merged[k] = opts[k];
-    merged.out = outOrOptions;
-    return interpolateCssColor(from, to, t, merged);
+    // Out-param form: resolve options inline and enter the shared core
+    // directly (no merged-options copy, no second normalize pass). The
+    // validation order and defaults mirror interpolateCssColor exactly;
+    // the branch condition above already guarantees the out length contract.
+    if (typeof t !== 'number' || Number.isNaN(t)) {
+      throw new TypeError(`color progress must be a non-NaN number (got ${String(t)})`);
+    }
+    const opts = (maybeOptions === undefined || maybeOptions === null)
+      ? EMPTY_INTERP_OPTS
+      : normalizeCssInterpolationOptions(maybeOptions);
+    const clamp = opts.clamp !== false;
+    const tc = clamp ? (t < 0 ? 0 : (t > 1 ? 1 : t)) : t;
+    if (!Number.isFinite(tc)) throw new RangeError(`color progress must be finite when clamp is false (got ${String(t)})`);
+    const space = normalizeColorSpace(opts.space !== undefined ? opts.space : opts.colorSpace);
+    const premul = opts.premul !== undefined ? Boolean(opts.premul)
+      : (opts.premultiplied !== undefined ? Boolean(opts.premultiplied) : true);
+    const hueMethod = normalizeHueMethod(opts.hue !== undefined ? opts.hue : opts.hueInterpolation);
+    const curCtx = opts.currentColor;
+    const fromCtx = opts.fromCurrentColor !== undefined ? opts.fromCurrentColor : curCtx;
+    const toCtx = opts.toCurrentColor !== undefined ? opts.toCurrentColor : curCtx;
+    return interpolateCssColorCore(from, to, tc, outOrOptions, clamp, space, premul, hueMethod, fromCtx, toCtx);
   }
   return interpolateCssColor(from, to, t, outOrOptions);
 }
@@ -776,7 +836,7 @@ export const tweenColor = interpolateCssColor;
  */
 export function formatCssColor(color, options = undefined) {
   const opts = options && typeof options === 'object' ? options : {};
-  const rgba = parseCssColorInternal(color, opts.currentColor, new Set(), 'formatCssColor');
+  const rgba = parseCssColorEndpointCached(color, opts.currentColor, 'formatCssColor');
   const fmt = String(opts.format || opts.syntax || (opts.hex ? 'hex' : 'rgba')).trim().toLowerCase();
   if (fmt === 'hex' || fmt === 'hexadecimal') {
     const toHex = (v) => Math.round(clamp01(v) * 255).toString(16).padStart(2, '0');
@@ -1134,7 +1194,25 @@ export class TransitionTrack {
     if (this.duration <= 0) return local < 0 ? this.fromVal : this.toVal;
     if (local < 0) return this.fromVal;
     if (local >= this.duration) return this.toVal;
-    return computeLinearOrDiscrete(this, this.easingFn(local / this.duration), local);
+    const p = this.easingFn(local / this.duration);
+    switch (this.kind) {
+      case INTERP_LINEAR:
+      case 'number':
+      case 'float':
+        if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
+        return this.fromVal + (this.toVal - this.fromVal) * p;
+      case INTERP_VISIBILITY:
+        return mixVisibility(this.fromVal, this.toVal, p);
+      case INTERP_DISPLAY:
+        return mixDisplay(this.fromVal, this.toVal, p);
+      case INTERP_INTEGER:
+      case 'css-integer':
+        return mixCssInteger(this.fromVal, this.toVal, p);
+      case INTERP_DISCRETE:
+      case INTERP_ENUM:
+      default:
+        return mixDiscrete(this.fromVal, this.toVal, p);
+    }
   }
 
   /**
@@ -1155,12 +1233,34 @@ export class TransitionTrack {
       value = this.fromVal;
     } else if (local >= this.duration) {
       value = this.toVal;
-    } else if (this.kind === INTERP_LINEAR) {
-      const p = this.easingFn(local / this.duration);
-      if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
-      value = this.fromVal + (this.toVal - this.fromVal) * p;
     } else {
-      value = this.valueAt(nowMs);
+      // Direct evaluation for every kind (same switch as valueAt): the value
+      // is fully computed before any field/view write below, so a NaN easing
+      // result still rejects before touching the view.
+      const p = this.easingFn(local / this.duration);
+      switch (this.kind) {
+        case INTERP_LINEAR:
+        case 'number':
+        case 'float':
+          if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
+          value = this.fromVal + (this.toVal - this.fromVal) * p;
+          break;
+        case INTERP_VISIBILITY:
+          value = mixVisibility(this.fromVal, this.toVal, p);
+          break;
+        case INTERP_DISPLAY:
+          value = mixDisplay(this.fromVal, this.toVal, p);
+          break;
+        case INTERP_INTEGER:
+        case 'css-integer':
+          value = mixCssInteger(this.fromVal, this.toVal, p);
+          break;
+        case INTERP_DISCRETE:
+        case INTERP_ENUM:
+        default:
+          value = mixDiscrete(this.fromVal, this.toVal, p);
+          break;
+      }
     }
     this.currentVal = value;
     this.finished = local >= this.duration;
@@ -1253,7 +1353,12 @@ export class ColorTransitionTrack {
 
   sampleAt(nowMs, out4) {
     if (!Number.isFinite(nowMs)) throw new RangeError(`nowMs must be finite, got ${nowMs}`);
-    const local = nowMs - (this.startTime + this.delay);
+    return this.sampleAtLocal(nowMs - (this.startTime + this.delay), out4);
+  }
+
+  // Local-time core shared by sampleAt/advance: writes into out4 and returns
+  // it. `local` must already be the validated finite `nowMs - (start+delay)`.
+  sampleAtLocal(local, out4) {
     if (this.duration <= 0) {
       return mixRgba(this.from, this.to, local < 0 ? 0 : 1, out4, this.premul);
     }
@@ -1284,8 +1389,10 @@ export class ColorTransitionTrack {
   }
 
   advance(nowMs) {
-    this.sampleAt(nowMs, this.current);
-    this.finished = nowMs - (this.startTime + this.delay) >= this.duration;
+    if (!Number.isFinite(nowMs)) throw new RangeError(`nowMs must be finite, got ${nowMs}`);
+    const local = nowMs - (this.startTime + this.delay);
+    this.sampleAtLocal(local, this.current);
+    this.finished = local >= this.duration;
     const idx = this.floatIndex;
     const v = this.view;
     const c0 = this.current[0];
@@ -1450,7 +1557,7 @@ export class DirtySpanCollector {
       if (views[i] !== firstView) { singleView = false; break; }
     }
     if (singleView) {
-      ranks.fill(0);
+      ranks.fill(0, 0, n);
     } else {
       const rankOfView = this._viewRankMap || (this._viewRankMap = new Map());
       rankOfView.clear();
@@ -2038,6 +2145,7 @@ export class TransitionManager {
     const collect = this._collectSpans;
     const pending = this._pendingSpans;
     collect.reset();
+    const prevDirtyCount = this.dirtyCount;
     this.dirtyCount = 0;
 
     // Reserve worst-case span slots before emitting; cold-path _ensureCapacity already
@@ -2079,7 +2187,10 @@ export class TransitionManager {
         else throw new TypeError('dirtySink must be a function, DirtyTracker, or array');
       }
     }
-    for (let k = mergedCount; k < this._dirtyCapacity; k += 1) this.dirtyViews[k] = null;
+    // Clear only the slots the previous tick left live-but-stale; slots beyond
+    // prevDirtyCount are already null (clear()/growth invariant) and slots
+    // below mergedCount were just rewritten above.
+    for (let k = mergedCount; k < prevDirtyCount; k += 1) this.dirtyViews[k] = null;
     if (this.dirtyList.length !== mergedCount) this.dirtyList.length = mergedCount;
     this.dirtyCount = mergedCount;
     return this.dirtyBuffer;
