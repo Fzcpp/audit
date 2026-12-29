@@ -20,7 +20,7 @@ import {
 } from '../../tools/wx-build/build-wx.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';
-import { decodeFontAsset } from '../../src/air-font/font-asset.mjs';
+import { decodeFontAsset, encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { extractCharsetFromSite } from '../../tools/air-font-bake/charset.mjs';
 import { inspectWxPackageDir } from '../../tools/wx-package-gate/package-gate.mjs';
 import {
@@ -559,5 +559,69 @@ test('Phase F F-3: bootGame injects packaged font.faf1 by default (fontAsset/fon
     await entry.loadSubpackage('audit-smoke');
     await entry.bootGame('audit-smoke', { fontAsset: faf1 });
     assert.deepEqual(new Uint8Array(captured[0].fontAsset), faf1);
+  }
+});
+
+test('M160 wx-entry isValidFaf1 accepts FAF1 v1+v2 packaged assets and rejects unknown versions fail-closed', async () => {
+  // Smallest valid assets, hand-built for both codec versions.
+  const shared = {
+    unitsPerEm: 1000,
+    fontSizePx: 16,
+    faceIndex: 0,
+    fontHash: 0x5eedfa11,
+    codePoints: [0x41, 0x56],
+  };
+  const v1 = encodeFontAsset({
+    ...shared,
+    version: 1,
+    ascent: 12.8,
+    descent: 3.2,
+    lineGap: 0,
+    xHeight: null,
+    advances: [8, 16],
+    kernPairs: [[0x41, 0x56, -2]],
+  });
+  const v2 = encodeFontAsset({
+    ...shared,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    advancesUnits: [500, 1000],
+    kernPairsUnits: [[0x41, 0x56, -125]],
+  });
+  const versionOf = (bytes) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(4, true);
+  assert.equal(versionOf(v1), 1, 'pinned v1 asset carries version 1');
+  assert.equal(versionOf(v2), 2, 'bare-default asset carries version 2');
+
+  // Both versions pass the entry gate and reach createAirBoot unchanged.
+  for (const [label, bytes] of [['v1', v1], ['v2', v2]]) {
+    const { entry, captured } = makeEntryWithFiles(bootFiles({ fontAssetBytes: bytes }));
+    await entry.loadSubpackage('audit-smoke');
+    await entry.bootGame('audit-smoke', {});
+    assert.equal(captured.length, 1, `${label} packaged FAF1 is accepted at the entry`);
+    assert.deepEqual(new Uint8Array(captured[0].fontAsset), bytes, `${label} bytes forwarded unchanged`);
+  }
+
+  // Unknown versions and per-version checksum corruption fail closed even
+  // when the surrounding bytes are otherwise a valid v2 asset.
+  const unknownVersion = new Uint8Array(v2);
+  new DataView(unknownVersion.buffer, unknownVersion.byteOffset, unknownVersion.byteLength)
+    .setUint32(4, 3, true);
+  const v1ChecksumFlip = new Uint8Array(v1);
+  v1ChecksumFlip[v1ChecksumFlip.length - 1] ^= 0xff;
+  const v2ChecksumFlip = new Uint8Array(v2);
+  v2ChecksumFlip[v2ChecksumFlip.length - 1] ^= 0xff;
+  for (const [label, bytes] of [
+    ['unknown version 3', unknownVersion],
+    ['v1 payload checksum flip', v1ChecksumFlip],
+    ['v2 whole-buffer checksum flip', v2ChecksumFlip],
+  ]) {
+    const { entry } = makeEntryWithFiles(bootFiles({ fontAssetBytes: bytes }));
+    await entry.loadSubpackage('audit-smoke');
+    await assert.rejects(
+      entry.bootGame('audit-smoke', {}),
+      (e) => e.code === 'WX_ENTRY_FONT_ASSET_INVALID',
+      label,
+    );
   }
 });

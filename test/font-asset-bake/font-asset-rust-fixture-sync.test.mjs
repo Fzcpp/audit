@@ -182,6 +182,10 @@ const KINSOKU_END_INTERVALS = Object.freeze([
 export function buildFixtureAsset() {
   const pairs = FIXTURE_CODE_POINT_PAIRS.slice().reverse();
   return {
+    // Committed fixture is a legacy FAF1 v1 asset: pin version 1 so bare
+    // encodeFontAsset(buildFixtureAsset()) keeps producing v1 bytes under
+    // the v2 encode default (M159/M160).
+    version: 1,
     unitsPerEm: 2048,
     fontSizePx: 16,
     ascent: 1638 / 128,
@@ -283,7 +287,7 @@ function buildExpectedObject(fixtureBytes) {
   }));
   return {
     format: FONT_ASSET_MAGIC,
-    version: FONT_ASSET_VERSION,
+    version: 1,
     headerBytes: FONT_ASSET_HEADER_BYTES,
     byteLength: fixtureBytes.byteLength,
     checksum,
@@ -335,14 +339,14 @@ test('M1470 expected JSON equals JS decode of committed fixture and packs all se
   const dv = new DataView(fixtureBytes.buffer, fixtureBytes.byteOffset, fixtureBytes.byteLength);
 
   assert.equal(expected.format, FONT_ASSET_MAGIC);
-  assert.equal(expected.version, FONT_ASSET_VERSION);
+  assert.equal(expected.version, 1);
   assert.equal(expected.headerBytes, FONT_ASSET_HEADER_BYTES);
   assert.equal(expected.byteLength, fixtureBytes.byteLength);
   assert.equal(expected.checksum, dv.getUint32(104, true));
   assert.equal(expected.checksum, fnv1a32Bytes(fixtureBytes, FONT_ASSET_HEADER_BYTES, fixtureBytes.byteLength));
   assert.deepEqual(decoded, expected.decoded);
 
-  assert.equal(decoded.version, FONT_ASSET_VERSION);
+  assert.equal(decoded.version, 1);
   assert.equal(decoded.flags, FONT_ASSET_FLAG_HAS_XHEIGHT | FONT_ASSET_FLAG_HAS_KERN | FONT_ASSET_FLAG_HAS_COVERAGE);
   assert.equal(decoded.advanceMode, FONT_ASSET_ADVANCE_MODE_CODEPOINT);
   assert.equal(decoded.faceIndex, 2);
