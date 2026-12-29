@@ -10,6 +10,7 @@
 
 import { createRustLayout, RUST_LAYOUT_SOURCE } from './rust-layout.mjs';
 import { AUX_NONE, STYLE_U32, readStyleF32, readStyleU32 } from '../air-contracts/style-contract.mjs';
+import { SIDE_TABLE_KIND } from '../air-contracts/style-side-tables-core.mjs';
 
 export const LAYOUT_ENGINE_SOURCE = RUST_LAYOUT_SOURCE;
 
@@ -187,6 +188,8 @@ export function createLayoutEngine(options = {}) {
     getStyleRecord: opts.getStyleRecord,
     styleOf: opts.styleOf,
     getStyleRecordV2: opts.getStyleRecordV2,
+    getStyleRecordV2SideTables: opts.getStyleRecordV2SideTables,
+    sideTablesV2: opts.sideTablesV2,
     measureTextRun: opts.measureTextRun,
     getFlexBasis: opts.getFlexBasis,
     getGridStyle: opts.getGridStyle,
@@ -242,7 +245,8 @@ export function createLayoutEngine(options = {}) {
     'getFlexBasis', 'getGridStyle', 'getMarginAuto', 'getVerticalAlign', 'getAspectRatio',
     'getIntrinsicSize', 'getFlexStyle', 'getAlignSelf', 'getAlignContent', 'getFlexOrder',
     'getTableStyle', 'getTableSpan', 'getTextOverflow', 'getPseudoStyle', 'getPseudoBox',
-    'getPseudoContent', 'getRootFontSize',
+    'getPseudoContent', 'getRootFontSize', 'getStyleRecordV2',
+    'getMathLengthDecomps', 'getTextStyle',
   ];
   const hookSources = HOOK_NAMES;
 
@@ -602,6 +606,126 @@ export function createLayoutEngine(options = {}) {
     return v !== undefined ? v : safeGet(opts, 'textOverflow');
   }
 
+  // StyleRecord v2: 128-word rows; ref words 108..119 address the typed
+  // side tables (SIDE_TABLE_KIND order). rust-layout reads all 128 words,
+  // so the cache fingerprint must cover every word, not just v1's 80.
+  const V2_WORDS = 128;
+  const V2_REF_FIRST = 108;
+  const V2_REF_COUNT = SIDE_TABLE_KIND.length;
+  function fillV2Words(out, offset, record) {
+    // Mirrors rust-layout readV2Words acceptance: Uint32Array / {u32} /
+    // ArrayBuffer / other integer views with word0 === 0 and reserved
+    // words 120..127 === 0. Returns false (zero-filled) otherwise so a
+    // v2-only mutation that flips validity still misses the cache.
+    for (let i = 0; i < V2_WORDS; i++) out[offset + i] = 0xffffffff;
+    if (!record || typeof record !== 'object') return false;
+    try {
+      let w = null;
+      if (record instanceof Uint32Array && record.length >= V2_WORDS) w = record;
+      else if (record.u32 && typeof record.u32.length === 'number' && record.u32.length >= V2_WORDS) w = record.u32;
+      else if (record instanceof ArrayBuffer && record.byteLength >= V2_WORDS * 4) w = new Uint32Array(record, 0, V2_WORDS);
+      else if (ArrayBuffer.isView(record) && record.byteLength >= V2_WORDS * 4 && !(record instanceof Float32Array)) {
+        w = new Uint32Array(record.buffer, record.byteOffset, V2_WORDS);
+      }
+      if (!w || w.length < V2_WORDS || (w[0] >>> 0) !== 0) return false;
+      for (let i = 120; i < 128; i++) if ((w[i] >>> 0) !== 0) return false;
+      for (let i = 0; i < V2_WORDS; i++) out[offset + i] = w[i] >>> 0;
+      return true;
+    } catch (_e) { return false; }
+  }
+  function v2GetterOf(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const v = effectiveHook(co, 'getStyleRecordV2');
+    return v;
+  }
+  function v2RecordFor(node, getter, v1WordsRow, v1Ok) {
+    // Mirror rust-layout resolveStyleFor precedence exactly:
+    // hooked v2 wins; else stamped v2 wins only when the stamped source
+    // (node.styleRecord) is absent/equal to the hooked v1 record or its
+    // v1 words equal the v1 record's; else the v1 words convert. View
+    // {buffer}/ArrayBuffer records compare by identity here (same object
+    // => same words); a fresh-but-equal view object on the next pass would
+    // fall through to v1 conversion — still a miss-safe fingerprint
+    // because the v1 row is fingerprinted separately.
+    let hooked = null;
+    if (getter) {
+      try { hooked = getter(node, null); } catch (_e) { hooked = null; }
+    }
+    if (hooked) return [hooked, null];
+    const stamped = safeGet(node, 'styleRecordV2');
+    if (!stamped) return [null, null];
+    // Swallow-check: stamped accepted only in the no-v1 / matching-v1 cases.
+    if (!v1Ok) return [null, stamped];
+    const stampedSource = safeGet(node, 'styleRecord');
+    if (!stampedSource) return [null, stamped];
+    const a = new Uint32Array(80);
+    const b = new Uint32Array(80);
+    const aOk = fillRecordWords(a, 0, stampedSource);
+    const bOk = fillRecordWords(b, 0, v1WordsRow);
+    void bOk;
+    if (aOk) {
+      let equal = true;
+      for (let i = 0; i < 80; i++) if (a[i] !== v1WordsRow[i]) { equal = false; break; }
+      if (equal) return [null, stamped];
+    }
+    return [null, null];
+  }
+  function sideTablesV2Of(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    if (typeof safeGet(co, 'getStyleRecordV2SideTables') === 'function') {
+      try { return co.getStyleRecordV2SideTables() || null; } catch (_e) { return null; }
+    }
+    if (safeGet(co, 'sideTablesV2') !== undefined) return safeGet(co, 'sideTablesV2') || null;
+    if (typeof safeGet(opts, 'getStyleRecordV2SideTables') === 'function') {
+      try { return opts.getStyleRecordV2SideTables() || null; } catch (_e) { return null; }
+    }
+    return safeGet(opts, 'sideTablesV2') || null;
+  }
+  function sideTablesFnOf(callOptions) {
+    const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    if (typeof safeGet(co, 'getSideTables') === 'function') return safeGet(co, 'getSideTables');
+    if (safeGet(co, 'sideTables') !== undefined) return safeGet(co, 'sideTables');
+    if (typeof safeGet(opts, 'getSideTables') === 'function') return safeGet(opts, 'getSideTables');
+    return safeGet(opts, 'sideTables');
+  }
+  function typedRowIsArrayForm(table) {
+    return Array.isArray(table);
+  }
+  function typedEntryDesc(tables, kind, ref) {
+    // 1-based ids into SIDE_TABLE_KIND arrays. Descriptor is a canonical
+    // scalarText serialization (depth-bounded, sorted keys) so in-place
+    // row mutations miss. Returns 'none'/'missing'/'err' sentinels.
+    if (!tables || typeof tables !== 'object') return 'none';
+    let table;
+    try { table = tables[kind]; } catch (_e) { return 'err'; }
+    if (!table || typeof table !== 'object') return 'none';
+    let entry;
+    try {
+      if (typedRowIsArrayForm(table)) {
+        if (!(ref >= 1 && ref <= table.length)) return 'missing';
+        entry = table[ref - 1];
+      } else if (ArrayBuffer.isView(table)) {
+        entry = table[ref - 1];
+      } else if (typeof table.get === 'function') {
+        entry = table.get(ref);
+      } else if (Object.prototype.hasOwnProperty.call(table, ref)) {
+        entry = table[ref];
+      } else if (Object.prototype.hasOwnProperty.call(table, ref - 1)) {
+        entry = table[ref - 1];
+      } else return 'missing';
+    } catch (_e) { return 'err'; }
+    if (entry == null) return 'none';
+    return scalarText(entry, 4);
+  }
+  function typedSideEntries(tables, refsByKind) {
+    // refsByKind: array of [kind, ref] (unique, sorted by kind then ref).
+    const out = new Array(refsByKind.length);
+    for (let i = 0; i < refsByKind.length; i++) {
+      out[i] = typedEntryDesc(tables, refsByKind[i][0], refsByKind[i][1]);
+    }
+    return out;
+  }
+
   function transformTableOf(callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
     let raw;
@@ -647,6 +771,7 @@ export function createLayoutEngine(options = {}) {
   function captureSnapshot(rootNode, callOptions) {
     const co = callOptions && typeof callOptions === 'object' ? callOptions : {};
     const getter = styleGetterOf(co);
+    const v2Getter = v2GetterOf(co);
     const nodes = collectNodes(rootNode);
     const n = nodes.length;
     const vp = viewportOf(co);
@@ -664,6 +789,12 @@ export function createLayoutEngine(options = {}) {
     const childShapes = new Array(n);
     const transformRefs = [];
     const seenRef = new Set();
+    // StyleRecord v2 fingerprints: [hooked, stamped] per node, 128 words
+    // each; plus the set of referenced typed side-table rows (kind, ref).
+    const v2Words = new Uint32Array(n * 2 * V2_WORDS);
+    const v2Ok = new Array(n * 2);
+    const refSeen = new Set();
+    const typedRefs = [];
     for (let i = 0; i < n; i++) {
       const node = nodes[i];
       const rec = recordFor(node, getter);
@@ -677,6 +808,20 @@ export function createLayoutEngine(options = {}) {
         seenRef.add(ref);
         transformRefs.push(ref);
       }
+      const pair = v2RecordFor(node, v2Getter, words.subarray(i * 80, i * 80 + 80), recOk[i]);
+      for (let s = 0; s < 2; s++) {
+        const slot = i * 2 + s;
+        v2Ok[slot] = fillV2Words(v2Words, slot * V2_WORDS, pair[s]);
+        if (v2Ok[slot]) {
+          for (let k = 0; k < V2_REF_COUNT; k++) {
+            const r = v2Words[slot * V2_WORDS + V2_REF_FIRST + k] >>> 0;
+            if (r !== 0) {
+              const key = k + ':' + r;
+              if (!refSeen.has(key)) { refSeen.add(key); typedRefs.push([SIDE_TABLE_KIND[k], r]); }
+            }
+          }
+        }
+      }
     }
     transformRefs.sort((a, b) => a - b);
     const table = transformTableOf(co);
@@ -684,6 +829,10 @@ export function createLayoutEngine(options = {}) {
     for (let i = 0; i < transformRefs.length; i++) {
       transformVals[i] = transformEntryDesc(table, transformRefs[i]);
     }
+    typedRefs.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+    const sideTablesV2 = sideTablesV2Of(co);
+    const typedVals = typedSideEntries(sideTablesV2, typedRefs);
+    const sideTablesFn = sideTablesFnOf(co);
 
     // Hook identities + pseudoEnabled gate (hook outputs are captured by
     // recording during a real pass and replayed lazily on identity change).
@@ -692,7 +841,7 @@ export function createLayoutEngine(options = {}) {
     const pseudoEnabled = typeof hookFns[HOOK_NAMES.indexOf('getPseudoStyle')] === 'function'
       || typeof hookFns[HOOK_NAMES.indexOf('getPseudoBox')] === 'function';
 
-    return { rootNode, vp, meas, rfs, tod, pseudoEnabled, nodes, words, recOk, texts, fields, childShapes, hookFnIds, transformRefs, transformVals };
+    return { rootNode, vp, meas, rfs, tod, pseudoEnabled, nodes, words, recOk, texts, fields, childShapes, hookFnIds, transformRefs, transformVals, v2Words, v2Ok, typedRefs, typedVals, sideTablesV2Fn: effectiveHook(co, 'getStyleRecordV2SideTables'), sideTablesV2Ref: sideTablesV2, sideTablesFn };
   }
 
   function dirtyHinted(callOptions) {
@@ -731,6 +880,35 @@ export function createLayoutEngine(options = {}) {
     for (let i = 0; i < n; i++) {
       if (!fieldsEqual(cached.fields[i], fresh.fields[i])) return false;
     }
+
+    // StyleRecord v2 (128 words, hooked + stamped per node): pure-v2
+    // mutations (no v1 record change) must miss. Validity flips miss too.
+    if (cached.v2Words && fresh.v2Words) {
+      if (cached.v2Words.length !== fresh.v2Words.length) return false;
+      for (let i = 0; i < cached.v2Ok.length; i++) {
+        if (cached.v2Ok[i] !== fresh.v2Ok[i]) return false;
+      }
+      const cv = cached.v2Words;
+      const fv = fresh.v2Words;
+      for (let i = 0; i < cv.length; i++) {
+        if (cv[i] !== fv[i]) return false;
+      }
+    } else if ((cached.v2Words != null) !== (fresh.v2Words != null)) return false;
+    // Typed side tables: referenced rows (by kind, 1-based ref) must be
+    // value-identical; a new table container or row content misses.
+    if (cached.typedRefs && fresh.typedRefs) {
+      if (cached.typedRefs.length !== fresh.typedRefs.length) return false;
+      for (let i = 0; i < cached.typedRefs.length; i++) {
+        if (cached.typedRefs[i][0] !== fresh.typedRefs[i][0]) return false;
+        if (cached.typedRefs[i][1] !== fresh.typedRefs[i][1]) return false;
+        if (cached.typedVals[i] !== fresh.typedVals[i]) return false;
+      }
+    }
+    // Side-table provider identity: same fn + same container may still
+    // hit via the row descriptors above; a changed provider with an
+    // empty referenced-row set cannot affect layout (no refs), so only
+    // the row comparison gates reuse. Container identity alone never hits
+    // when rows changed (descriptors compare by value).
 
     // Transform side tables: compare value snapshots at referenced refs.
     if (cached.transformRefs.length !== fresh.transformRefs.length) return false;
@@ -930,7 +1108,20 @@ export function createLayoutEngine(options = {}) {
       const engineVp = safeGet(opts, 'viewport');
       if (engineVp && typeof engineVp === 'object') passOpts.viewport = engineVp;
     }
+    // Forward engine-level v2 side-table providers when the call did not
+    // supply one (rust-layout reads getStyleRecordV2SideTables from its
+    // per-call/engine opts; the engine opts already carry the engine-level
+    // hook, but an explicit call-level pass keeps call-wins semantics).
+    if (passOpts.getStyleRecordV2SideTables === undefined && typeof safeGet(opts, 'getStyleRecordV2SideTables') === 'function') {
+      passOpts.getStyleRecordV2SideTables = opts.getStyleRecordV2SideTables;
+    }
+    if (passOpts.sideTablesV2 === undefined && safeGet(opts, 'sideTablesV2') !== undefined) {
+      passOpts.sideTablesV2 = opts.sideTablesV2;
+    }
     const res = rust.layoutTree(rootNode, passOpts);
+    // The pass itself can mutate stamped v2 records (resolver re-resolve
+    // during layout); re-fingerprint so the cached snapshot describes the
+    // inputs the pass actually consumed, not a pre-pass transient.
     const wrapped = {
       nodes: res.nodes,
       pseudos: res.pseudos,
@@ -940,6 +1131,7 @@ export function createLayoutEngine(options = {}) {
     };
     lastResult = wrapped;
     lastById = buildById(wrapped);
+    fresh = captureSnapshot(rootNode, co);
     fresh.hookCalls = recordedHooks;
     cache = { root: rootNode, parts: fresh, result: wrapped };
     return wrapped;
