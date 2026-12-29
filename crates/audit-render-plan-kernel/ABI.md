@@ -551,6 +551,41 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   【未证实待验】; no engineering size budget is claimed for this prototype
   (the wasm artifact size/sha is provenance only).
 
+## Embedding in a shared core cdylib (`rlib` / `core_embed`)
+
+`Cargo.toml` declares `crate-type = ["cdylib", "rlib"]`. The standalone
+`dist/audit_render_plan_kernel.wasm` remains the canonical single-kernel
+artifact; `crates/audit-core` (or another embedding cdylib) instead depends on
+this crate as a path/rlib dependency and calls
+`audit_render_plan_kernel::core_embed::init()` at least once:
+
+- Referencing the crate pulls the 43 `#[no_mangle] pub extern "C"`
+  `air_render_*` functions from `src/wasm_abi.rs` into the embedding cdylib.
+  An unreferenced Cargo dependency is not linked and exports none of them;
+  `core_embed::init()` also observes `core_embed::export_symbols()` (name and
+  function address for all 43 exports) so the table stays live under LTO /
+  wasm section GC.
+- The embedded module keeps the same 46 exports / 0 imports contract: 43
+  `air_render_*` functions plus the single linker-emitted `memory`,
+  `__data_end` and `__heap_base`. The rlib defines no memory, no
+  `#[export_name]`, no `static mut`, and `core_embed` adds no `#[no_mangle]`
+  symbols of its own; all kernel state lives in the const-initialized
+  `thread_local` `RefCell` tables in `wasm_abi.rs`. Linking multiple kernels
+  into one cdylib therefore yields one shared memory and disjoint export
+  namespaces (`air_render_*` / `air_layout_*` / `air_style_*` / `fs_*`).
+- `core_embed` API: `NAMESPACE_PREFIX = "air_render_"`, `ABI_VERSION = 3`,
+  `EXPORT_FUNCTION_COUNT = 43`, `WASM_EXPORT_COUNT = 46`,
+  `WASM_IMPORT_COUNT = 0`, `NON_FUNCTION_EXPORT_NAMES`, sorted
+  `EXPORT_FUNCTION_NAMES`, `export_symbols() -> [ExportSymbol; 43]`, and
+  `init() -> u32` (idempotent, allocation-free, returns `STATUS_OK`, does not
+  clear live sessions on the calling thread). `core_embed` is not itself a
+  wasm export.
+- `tests/core_embed.rs` covers the embed API, validates `init()` against live
+  ABI sessions/staging, checks no extra `#[no_mangle]` / `#[export_name]`
+  exists in `src/`, and parses the committed wasm to assert 0 imports /
+  46 exports (43 functions matching `EXPORT_FUNCTION_NAMES` + `memory` +
+  `__data_end` / `__heap_base`).
+
 ## Build / test
 
 ```bash
@@ -562,12 +597,16 @@ cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_r
 node --test test/air-render-plan-kernel/*.test.mjs
 ```
 
-Provenance (M70, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
+Provenance (M97, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
 is 121,888 B, sha256
-`b188023afe81d512bf8b3f1bd879ac9bce8f44083158eb9508f6938f20792e1a`, 0 imports,
+`f317c825c9c893bf866721c845117ba539492eb21b4dc6a2b6affe6c5e7ca129`, 0 imports,
 43 function exports + `memory` / `__data_end` / `__heap_base`; two fresh
 `CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical to
 the committed artifact (same sha256; size/sha are provenance only — no exact
-pin is asserted by tests). Prior v2 artifact (M41): 116,355 B, sha256
+pin is asserted by tests). M97 added the `rlib` embedding API (`core_embed`)
+without changing the ABI version or export names; the rebuild reordered
+function/code indices, so the blob differs from the M70 artifact (121,888 B,
+sha256 `b188023afe81d512bf8b3f1bd879ac9bce8f44083158eb9508f6938f20792e1a`,
+same 46 exports / 0 imports). Prior v2 artifact (M41): 116,355 B, sha256
 `7f56c7cd614d11a6dc837d3c91a6491171bb22231a38ded0cfab949df3374ddb`, 39 function
 exports.

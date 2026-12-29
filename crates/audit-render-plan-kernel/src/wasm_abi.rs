@@ -23,6 +23,14 @@ thread_local! {
 /// the cap return null instead of attempting an unbounded allocation.
 pub const MAX_STAGE_BYTES: u64 = 1 << 30;
 
+/// Touch the thread-local session and staging tables so an embedding
+/// `core_embed::init` call initializes them on the current thread without
+/// allocating or clearing live sessions.
+pub(crate) fn ensure_thread_local_state() {
+    SESSIONS.with(|_| {});
+    INPUT_STAGE.with(|_| {});
+}
+
 /// Grow the shared u32-aligned input staging buffer to at least `bytes`
 /// bytes and return its pointer in wasm linear memory. The host copies one
 /// input table here and immediately hands the pointer to the matching
