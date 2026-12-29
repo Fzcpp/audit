@@ -43,6 +43,17 @@
 //! `fs_input_capacity()` reports the high-water slot capacity (64-byte aligned, `>=` the
 //! last requested length). Over-cap requests return a null pointer fail-closed and leave the
 //! arena layout, capacities and cursors unchanged.
+//!
+//! Zero-copy input (M213): `FaceMetrics::parse` borrows the staged Font slot slice directly
+//! instead of copying the font blob (`FaceMetrics<'a>` borrows the caller slice / arena
+//! window for `'a`). `Engine` records a `SourceStamp` (slot base, length, cursor, relocation
+//! epoch, font hash) and validates it fail-closed on every face access
+//! (`validate_font_slot_span`: null / misaligned / oversized / out-of-slot / truncated /
+//! stale relocation / changed cursor). Cross-slot arena growth relocates the storage: the
+//! borrowed face is FNV-verified and rebuilt on the new slot base (still borrowed, no copy).
+//! Restaging the Font slot (code points or another font) escapes the resident face to an
+//! owned backing store once (copy-on-restage) so the documented `fs_*` behavior — resident
+//! metrics keep answering after code-point staging — stays byte-identical.
 
 mod safety;
 mod shaper;
@@ -68,28 +79,268 @@ use ttf_parser::GlyphId;
 /// null pointer and `fs_input_capacity()` staying below the request.
 pub const MAX_INPUT_CAPACITY: u32 = audit_arena::ARENA_MAX_BYTES as u32;
 
-/// Borrow the staged Font slot bytes as a slice of `len` bytes.
-///
-/// The Font slot is the shared `audit-arena` thread-local singleton slot
-/// (`FONT_SLOT`, slot 0, 64-byte aligned). `stage_ensure` keeps
-/// `capacity >= cursor` and relocation copies the staged cursor bytes, so
-/// `[slot_base, slot_base + len)` stays inside the slot until another actor
-/// restages the Font slot.
-fn staged_input(len: usize) -> &'static [u8] {
-    if len == 0 {
-        return &[];
+/// Snapshot of the shared `audit-arena` Font-slot window (`FONT_SLOT`, slot 0,
+/// 64-byte aligned). `used` is the slot cursor, set by the last successful
+/// `stage_ensure(FONT_SLOT, len)`; `relocation_epoch` bumps whenever any slot's
+/// growth reallocates the arena storage and repacks the slots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FontSlotWindow {
+    base: usize,
+    capacity: usize,
+    used: usize,
+    relocation_epoch: u64,
+}
+
+fn font_slot_window() -> FontSlotWindow {
+    let layout = audit_arena::slot_layout();
+    let index = audit_arena::FONT_SLOT.index();
+    FontSlotWindow {
+        base: audit_arena::ptr(audit_arena::FONT_SLOT) as usize,
+        capacity: layout.capacities[index],
+        used: layout.used[index],
+        relocation_epoch: layout.relocation_epoch,
     }
-    // SAFETY: `len` is the cursor recorded by the last successful
-    // `audit_arena::stage_ensure(FONT_SLOT, len)`; the arena storage lives for
-    // the thread and no mutable borrow of it exists while callers read.
-    unsafe {
-        std::slice::from_raw_parts(audit_arena::ptr(audit_arena::FONT_SLOT) as *const u8, len)
+}
+
+impl FontSlotWindow {
+    /// Borrow the staged Font slot prefix `[base, base + len)` as a slice.
+    ///
+    /// Fail-closed: returns `None` unless the Font slot base is non-null and
+    /// 64-byte aligned and `len` fits in both the slot capacity window and the
+    /// staged cursor prefix (`len <= used`), so a truncated, out-of-slot or
+    /// stale window never yields a slice.
+    fn staged_slice(&self, len: usize) -> Option<&'static [u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        if self.base == 0
+            || self.base % audit_arena::SLOT_ALIGN != 0
+            || len > self.capacity
+            || len > self.used
+        {
+            return None;
+        }
+        // SAFETY: the window check proved `[base, base + len)` lies inside the
+        // thread-local Font slot's staged prefix; the slice is only used while
+        // the caller holds no arena-mutating borrow.
+        Some(unsafe { std::slice::from_raw_parts(self.base as *const u8, len) })
+    }
+}
+
+/// Why a borrowed Font-slot input span was rejected (fail-closed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArenaInputError {
+    /// `align` is not a power of two in `1..=SLOT_ALIGN`.
+    InvalidAlignment { align: usize },
+    /// Non-empty span with a null pointer.
+    NullPointer { len: usize },
+    /// Pointer address does not satisfy the requested alignment.
+    Misaligned { address: usize, align: usize },
+    /// Span length exceeds the 64 MiB arena cap.
+    Oversized { len: usize, limit: usize },
+    /// Span falls outside the Font slot capacity window (outside the slot or
+    /// crossing its end).
+    OutOfSlot { offset: usize, len: usize, capacity: usize },
+    /// Span extends past the staged Font-slot cursor (truncated input).
+    Truncated { offset: usize, len: usize, used: usize },
+    /// Arena storage was relocated since the source was recorded (stale
+    /// pointer into the freed previous storage).
+    StaleRelocation { recorded: u64, current: u64 },
+    /// Font-slot base moved without a relocation epoch bump (stale pointer).
+    StalePointer { expected: usize, found: usize },
+    /// Font-slot cursor changed since the source was recorded (the slot was
+    /// restaged with a different staged length).
+    SlotCursorChanged { recorded: usize, current: usize },
+}
+
+/// Validate `[ptr, ptr + len)` against the shared `audit-arena` Font slot
+/// window and return its slot-relative offset.
+///
+/// Fail-closed validation order: alignment argument → 64 MiB length cap →
+/// null pointer → pointer alignment → slot membership (inside
+/// `[base, base + capacity)`) → staged prefix membership (`end <= used`).
+/// A zero-length span is valid without touching `ptr`.
+pub fn validate_font_slot_span(
+    ptr: *const u8,
+    len: usize,
+    align: usize,
+) -> Result<usize, ArenaInputError> {
+    if align == 0 || !align.is_power_of_two() || align > audit_arena::SLOT_ALIGN {
+        return Err(ArenaInputError::InvalidAlignment { align });
+    }
+    if len > MAX_INPUT_CAPACITY as usize {
+        return Err(ArenaInputError::Oversized {
+            len,
+            limit: MAX_INPUT_CAPACITY as usize,
+        });
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    if ptr.is_null() {
+        return Err(ArenaInputError::NullPointer { len });
+    }
+    let address = ptr as usize;
+    if align > 1 && address % align != 0 {
+        return Err(ArenaInputError::Misaligned { address, align });
+    }
+    let window = font_slot_window();
+    let out_of_slot = || ArenaInputError::OutOfSlot {
+        offset: 0,
+        len,
+        capacity: window.capacity,
+    };
+    let offset = address.checked_sub(window.base).ok_or_else(out_of_slot)?;
+    let end = offset.checked_add(len).ok_or_else(out_of_slot)?;
+    if end > window.capacity {
+        return Err(ArenaInputError::OutOfSlot {
+            offset,
+            len,
+            capacity: window.capacity,
+        });
+    }
+    if end > window.used {
+        return Err(ArenaInputError::Truncated {
+            offset,
+            len,
+            used: window.used,
+        });
+    }
+    Ok(offset)
+}
+
+/// Recorded provenance of an arena-borrowed resident face: the staged window it
+/// was parsed from plus the scalar identity needed to revalidate and rebuild
+/// it after an arena relocation without ever reading a potentially stale
+/// `Face`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SourceStamp {
+    len: usize,
+    base_addr: usize,
+    relocation_epoch: u64,
+    used: usize,
+    face_index: u32,
+    font_size_bits: u32,
+    font_hash: u32,
+}
+
+impl SourceStamp {
+    fn capture(
+        len: usize,
+        face_index: u32,
+        font_size_bits: u32,
+        font_hash: u32,
+    ) -> Result<Self, ArenaInputError> {
+        let window = font_slot_window();
+        if len > MAX_INPUT_CAPACITY as usize {
+            return Err(ArenaInputError::Oversized {
+                len,
+                limit: MAX_INPUT_CAPACITY as usize,
+            });
+        }
+        if window.base == 0 || window.base % audit_arena::SLOT_ALIGN != 0 {
+            return Err(ArenaInputError::Misaligned {
+                address: window.base,
+                align: audit_arena::SLOT_ALIGN,
+            });
+        }
+        if len > window.capacity {
+            return Err(ArenaInputError::OutOfSlot {
+                offset: 0,
+                len,
+                capacity: window.capacity,
+            });
+        }
+        if len > window.used {
+            return Err(ArenaInputError::Truncated {
+                offset: 0,
+                len,
+                used: window.used,
+            });
+        }
+        Ok(Self::from_window(
+            &window,
+            len,
+            face_index,
+            font_size_bits,
+            font_hash,
+        ))
+    }
+
+    fn from_window(
+        window: &FontSlotWindow,
+        len: usize,
+        face_index: u32,
+        font_size_bits: u32,
+        font_hash: u32,
+    ) -> Self {
+        Self {
+            len,
+            base_addr: window.base,
+            relocation_epoch: window.relocation_epoch,
+            used: window.used,
+            face_index,
+            font_size_bits,
+            font_hash,
+        }
+    }
+
+    fn validate(&self) -> Result<(), ArenaInputError> {
+        if self.len > MAX_INPUT_CAPACITY as usize {
+            return Err(ArenaInputError::Oversized {
+                len: self.len,
+                limit: MAX_INPUT_CAPACITY as usize,
+            });
+        }
+        let window = font_slot_window();
+        if window.relocation_epoch != self.relocation_epoch {
+            return Err(ArenaInputError::StaleRelocation {
+                recorded: self.relocation_epoch,
+                current: window.relocation_epoch,
+            });
+        }
+        if window.base != self.base_addr {
+            return Err(ArenaInputError::StalePointer {
+                expected: self.base_addr,
+                found: window.base,
+            });
+        }
+        if window.base == 0 || window.base % audit_arena::SLOT_ALIGN != 0 {
+            return Err(ArenaInputError::Misaligned {
+                address: window.base,
+                align: audit_arena::SLOT_ALIGN,
+            });
+        }
+        if self.len > window.capacity {
+            return Err(ArenaInputError::OutOfSlot {
+                offset: 0,
+                len: self.len,
+                capacity: window.capacity,
+            });
+        }
+        if self.len > window.used {
+            return Err(ArenaInputError::Truncated {
+                offset: 0,
+                len: self.len,
+                used: window.used,
+            });
+        }
+        if window.used != self.used {
+            return Err(ArenaInputError::SlotCursorChanged {
+                recorded: self.used,
+                current: window.used,
+            });
+        }
+        Ok(())
     }
 }
 
 pub struct Engine {
     input_len: usize,
-    metrics: Option<FaceMetrics>,
+    metrics: Option<FaceMetrics<'static>>,
+    /// `Some` while `metrics` borrows the shared Font slot window; `None` when
+    /// there is no face or the metrics owns its backing bytes.
+    source: Option<SourceStamp>,
     advance_output: Vec<f32>,
     shaping_glyphs: Vec<GlyphId>,
 }
@@ -99,6 +350,7 @@ impl Engine {
         Self {
             input_len: 0,
             metrics: None,
+            source: None,
             advance_output: Vec::new(),
             shaping_glyphs: Vec::new(),
         }
@@ -127,7 +379,19 @@ impl Engine {
     /// Requests above [`MAX_INPUT_CAPACITY`] (or that would exceed the total
     /// arena cap) fail closed with a null pointer and leave the arena layout,
     /// capacities, cursors and the staged length unchanged.
+    ///
+    /// M213: if the resident face currently borrows the Font slot, its bytes
+    /// are copied into an owned backing store once (copy-on-restage escape)
+    /// before the slot is reused, preserving the documented behavior that
+    /// staging code points over the input buffer does not affect the resident
+    /// face (`fs_fill_advances` / `fs_check_shaping` / `fs_advance_of` keep
+    /// answering). The over-cap refusal runs before the escape so a refused
+    /// request leaves the borrowed state and the arena untouched.
     pub fn ensure_input_capacity(&mut self, bytes: u32) -> *mut u8 {
+        if bytes > MAX_INPUT_CAPACITY {
+            return std::ptr::null_mut();
+        }
+        self.materialize_borrowed_source();
         match audit_arena::stage_ensure(audit_arena::FONT_SLOT, bytes as usize) {
             Ok(ptr) => {
                 self.input_len = bytes as usize;
@@ -137,12 +401,125 @@ impl Engine {
         }
     }
 
+    /// Rebuild a borrowed face on the current Font slot window after the
+    /// recorded source became stale (arena relocation or same-length restage):
+    /// the arena copies the staged cursor bytes on relocation, so verify the
+    /// bytes at the new base by FNV hash before accepting them. Any window,
+    /// hash or parse failure fails closed (`None`).
+    fn rebuild_source_from_current(
+        window: &FontSlotWindow,
+        stamp: &SourceStamp,
+    ) -> Option<(FaceMetrics<'static>, SourceStamp)> {
+        let slice = window.staged_slice(stamp.len)?;
+        if fnv1a_32(slice) != stamp.font_hash {
+            return None;
+        }
+        let size = f32::from_bits(stamp.font_size_bits);
+        let metrics = FaceMetrics::parse(slice, stamp.face_index, size).ok()?;
+        let fresh = SourceStamp::from_window(
+            window,
+            stamp.len,
+            stamp.face_index,
+            stamp.font_size_bits,
+            stamp.font_hash,
+        );
+        Some((metrics, fresh))
+    }
+
+    /// Validate a borrowed resident face against the shared Font slot window.
+    /// On relocation the stored `Face` may reference the freed previous
+    /// storage, so it is dropped before the hash check and rebuilt on the new
+    /// slot base; a truncated/out-of-slot/tampered source drops the face
+    /// fail-closed.
+    fn refresh_borrowed_source(&mut self) {
+        let Some(stamp) = self.source else {
+            return;
+        };
+        match stamp.validate() {
+            Ok(()) => {}
+            Err(ArenaInputError::StaleRelocation { .. })
+            | Err(ArenaInputError::StalePointer { .. })
+            | Err(ArenaInputError::SlotCursorChanged { .. }) => {
+                let window = font_slot_window();
+                self.metrics = None;
+                self.source = None;
+                if let Some((metrics, fresh)) = Self::rebuild_source_from_current(&window, &stamp) {
+                    self.metrics = Some(metrics);
+                    self.source = Some(fresh);
+                }
+            }
+            Err(_) => {
+                self.metrics = None;
+                self.source = None;
+            }
+        }
+    }
+
+    /// Copy-on-restage escape: called before the Font slot cursor is reset. If
+    /// the resident face borrows the slot, materialize its source into an owned
+    /// backing store (keeping the parses state/caches when the window is still
+    /// intact) so the face survives code-point/font restaging. A stale or
+    /// tampered window drops the face fail-closed.
+    fn materialize_borrowed_source(&mut self) {
+        let Some(stamp) = self.source else {
+            return;
+        };
+        match stamp.validate() {
+            Ok(()) => {
+                let metrics = self.metrics.take();
+                self.source = None;
+                if let Some(metrics) = metrics {
+                    if let Ok(owned) = metrics.into_owned() {
+                        self.metrics = Some(owned);
+                    }
+                }
+            }
+            Err(ArenaInputError::StaleRelocation { .. })
+            | Err(ArenaInputError::StalePointer { .. })
+            | Err(ArenaInputError::SlotCursorChanged { .. }) => {
+                let window = font_slot_window();
+                self.metrics = None;
+                self.source = None;
+                if let Some(slice) = window.staged_slice(stamp.len) {
+                    if fnv1a_32(slice) == stamp.font_hash {
+                        let boxed: Box<[u8]> = slice.to_vec().into_boxed_slice();
+                        let size = f32::from_bits(stamp.font_size_bits);
+                        if let Ok(owned) =
+                            FaceMetrics::parse_owned(boxed, stamp.face_index, size)
+                        {
+                            self.metrics = Some(owned);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                self.metrics = None;
+                self.source = None;
+            }
+        }
+    }
+
     pub fn parse_face(&mut self, face_index: u32, font_size_px: f32) -> i32 {
         if !font_size_px.is_finite() || font_size_px < 0.0 {
             self.metrics = None;
+            self.source = None;
             return ShaperError::InvalidFontSize.code();
         }
-        let input = staged_input(self.input_len);
+        self.refresh_borrowed_source();
+        let Some(input) = font_slot_window().staged_slice(self.input_len) else {
+            self.metrics = None;
+            self.source = None;
+            return ShaperError::MalformedFont.code();
+        };
+        // A borrowed source aliases the staged slot, so a caller that mutated the
+        // staged bytes in place (without restaging) leaves matching pointers but
+        // different content; verify the recorded FNV hash before reusing it.
+        if let Some(stamp) = self.source {
+            if fnv1a_32(input) != stamp.font_hash {
+                self.metrics = None;
+                self.source = None;
+            }
+        }
         if let Some(metrics) = self.metrics.as_mut() {
             if metrics.matches_source(input, face_index) {
                 if !metrics.font_size_matches(font_size_px) {
@@ -153,11 +530,28 @@ impl Engine {
         }
         match FaceMetrics::parse(input, face_index, font_size_px) {
             Ok(metrics) => {
-                self.metrics = Some(metrics);
-                0
+                let stamp = SourceStamp::capture(
+                    input.len(),
+                    face_index,
+                    font_size_px.to_bits(),
+                    metrics.font_hash(),
+                );
+                match stamp {
+                    Ok(stamp) => {
+                        self.metrics = Some(metrics);
+                        self.source = Some(stamp);
+                        0
+                    }
+                    Err(_) => {
+                        self.metrics = None;
+                        self.source = None;
+                        ShaperError::MalformedFont.code()
+                    }
+                }
             }
             Err(err) => {
                 self.metrics = None;
+                self.source = None;
                 err.code()
             }
         }
@@ -169,7 +563,7 @@ impl Engine {
         if byte_len > self.input_len {
             return None;
         }
-        let input = staged_input(self.input_len);
+        let input = font_slot_window().staged_slice(self.input_len)?;
         let mut cps = Vec::with_capacity(count);
         for i in 0..count {
             let off = i * 4;
@@ -185,6 +579,7 @@ impl Engine {
     }
 
     pub fn fill_advances(&mut self, code_point_count: u32) -> u32 {
+        self.refresh_borrowed_source();
         let count = code_point_count as usize;
         let Some(byte_len) = count.checked_mul(4) else {
             return 0;
@@ -201,7 +596,9 @@ impl Engine {
         let Some(metrics) = metrics.as_ref() else {
             return 0;
         };
-        let input = staged_input(*input_len);
+        let Some(input) = font_slot_window().staged_slice(*input_len) else {
+            return 0;
+        };
         metrics.fill_advances_le_bytes(&input[..byte_len], advance_output)
     }
 
@@ -213,6 +610,7 @@ impl Engine {
     /// GSUB ligature/contextual rules returns `0` regardless of the buffer because no sequence
     /// can match such rules.
     pub fn check_shaping(&mut self, code_point_count: u32) -> i32 {
+        self.refresh_borrowed_source();
         let Engine {
             input_len,
             metrics,
@@ -232,7 +630,9 @@ impl Engine {
         if byte_len > *input_len {
             return ShapingCode::InvalidInput.code();
         }
-        let input = staged_input(*input_len);
+        let Some(input) = font_slot_window().staged_slice(*input_len) else {
+            return ShapingCode::InvalidInput.code();
+        };
         metrics.fill_glyphs_le_bytes(&input[..byte_len], shaping_glyphs);
         metrics.check_supported_shaping_glyphs(shaping_glyphs).code()
     }
@@ -247,6 +647,7 @@ impl Engine {
     /// `fs_glyph_bbox` call overwrites it. Calling this does not affect `fs_advance_of`,
     /// `fs_kern_of`, `fs_fill_advances` or other face metrics.
     pub fn glyph_bbox(&mut self, code_point: u32) -> i32 {
+        self.refresh_borrowed_source();
         let Some(metrics) = self.metrics.as_ref() else {
             return GlyphBBoxCode::NoFace.code();
         };
@@ -260,7 +661,11 @@ impl Engine {
         }
     }
 
-    pub fn metrics(&self) -> Option<&FaceMetrics> {
+    /// Resident face metrics (validated against the shared Font slot window
+    /// first; a relocated borrow is rebuilt on the new slot base, a stale or
+    /// truncated source drops the face fail-closed).
+    pub fn metrics(&mut self) -> Option<&FaceMetrics<'static>> {
+        self.refresh_borrowed_source();
         self.metrics.as_ref()
     }
 
@@ -301,33 +706,33 @@ pub extern "C" fn fs_parse_face(face_index: u32, font_size_px: f32) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn fs_units_per_em() -> u32 {
-    ENGINE.with(|e| e.borrow().metrics().map(|m| m.units_per_em()).unwrap_or(0))
+    ENGINE.with(|e| e.borrow_mut().metrics().map(|m| m.units_per_em()).unwrap_or(0))
 }
 
 #[no_mangle]
 pub extern "C" fn fs_font_hash() -> u32 {
-    ENGINE.with(|e| e.borrow().metrics().map(|m| m.font_hash()).unwrap_or(0))
+    ENGINE.with(|e| e.borrow_mut().metrics().map(|m| m.font_hash()).unwrap_or(0))
 }
 
 #[no_mangle]
 pub extern "C" fn fs_ascender_px() -> f32 {
-    ENGINE.with(|e| e.borrow().metrics().map(|m| m.ascender_px()).unwrap_or(0.0))
+    ENGINE.with(|e| e.borrow_mut().metrics().map(|m| m.ascender_px()).unwrap_or(0.0))
 }
 
 #[no_mangle]
 pub extern "C" fn fs_descender_px() -> f32 {
-    ENGINE.with(|e| e.borrow().metrics().map(|m| m.descender_px()).unwrap_or(0.0))
+    ENGINE.with(|e| e.borrow_mut().metrics().map(|m| m.descender_px()).unwrap_or(0.0))
 }
 
 #[no_mangle]
 pub extern "C" fn fs_line_height_px() -> f32 {
-    ENGINE.with(|e| e.borrow().metrics().map(|m| m.line_height_px()).unwrap_or(0.0))
+    ENGINE.with(|e| e.borrow_mut().metrics().map(|m| m.line_height_px()).unwrap_or(0.0))
 }
 
 #[no_mangle]
 pub extern "C" fn fs_advance_of(code_point: u32) -> f32 {
     ENGINE.with(|e| {
-        e.borrow()
+        e.borrow_mut()
             .metrics()
             .map(|m| m.advance_of(code_point))
             .unwrap_or(0.0)
@@ -337,7 +742,7 @@ pub extern "C" fn fs_advance_of(code_point: u32) -> f32 {
 #[no_mangle]
 pub extern "C" fn fs_kern_of(left_cp: u32, right_cp: u32) -> f32 {
     ENGINE.with(|e| {
-        e.borrow()
+        e.borrow_mut()
             .metrics()
             .map(|m| m.kern_of(left_cp, right_cp))
             .unwrap_or(0.0)
@@ -564,7 +969,8 @@ mod tests {
 
     #[test]
     fn cmap_format14_uvs_is_ignored_and_base_unicode_mapping_is_preserved() {
-        let base = FaceMetrics::parse(&fixture::build_minimal_ttf(), 0, 16.0).unwrap();
+        let base_font = fixture::build_minimal_ttf();
+        let base = FaceMetrics::parse(&base_font, 0, 16.0).unwrap();
         for font in [
             fixture::build_minimal_ttf_with_cmap_format14(),
             fixture::build_minimal_ttf_with_cmap_format12_and_format14(),
@@ -1899,7 +2305,7 @@ mod tests {
             (0x4E00, 0x0301),
             (0xD800, 65),
         ];
-        let assert_matches_fresh = |engine: &Engine, size: f32| {
+        let assert_matches_fresh = |engine: &mut Engine, size: f32| {
             let fresh = FaceMetrics::parse(&ttf, 0, size).unwrap();
             let m = engine.metrics().expect("metrics must be present");
             assert_eq!(m.units_per_em(), fresh.units_per_em());
@@ -1943,7 +2349,7 @@ mod tests {
         let mut engine = Engine::new();
         stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
-        assert_matches_fresh(&engine, 16.0);
+        assert_matches_fresh(&mut engine, 16.0);
 
         // Stage code points and run shaping so the resident face holds built GSUB candidates.
         let cps = [65u32, 86];
@@ -1964,11 +2370,11 @@ mod tests {
         stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
         assert_eq!(engine.metrics().unwrap().glyph_candidate_builds(), builds_before);
-        assert_matches_fresh(&engine, 16.0);
+        assert_matches_fresh(&mut engine, 16.0);
 
         assert_eq!(engine.parse_face(0, 32.0), 0);
         assert_eq!(engine.metrics().unwrap().glyph_candidate_builds(), builds_before);
-        assert_matches_fresh(&engine, 32.0);
+        assert_matches_fresh(&mut engine, 32.0);
 
         // check_shaping at the new size uses the kept glyph/candidate caches (no rebuilds).
         stage_bytes(&mut engine, &cp_bytes);
@@ -1997,14 +2403,14 @@ mod tests {
         stage_bytes(&mut engine, &ttf);
         assert_eq!(engine.parse_face(0, 16.0), 0);
         assert_eq!(engine.metrics().unwrap().glyph_candidate_builds(), builds_before);
-        assert_matches_fresh(&engine, 16.0);
+        assert_matches_fresh(&mut engine, 16.0);
 
         // -0.0 has different bits than +0.0 and must re-scale exactly like a fresh parse.
         assert_eq!(engine.parse_face(0, -0.0), 0);
-        assert_matches_fresh(&engine, -0.0);
+        assert_matches_fresh(&mut engine, -0.0);
 
         assert_eq!(engine.parse_face(0, 16.0), 0);
-        assert_matches_fresh(&engine, 16.0);
+        assert_matches_fresh(&mut engine, 16.0);
     }
 
     #[test]
@@ -2507,5 +2913,99 @@ mod tests {
         let face0_offset_bytes = ttc[12..16].to_vec();
         dup[16..20].copy_from_slice(&face0_offset_bytes);
         assert_eq!(check_both(&dup, 1, "ttc duplicate face offset"), None);
+    }
+
+    /// M213: the private borrowed-source stamp captures the staged Font slot
+    /// window and reports every fail-closed rejection variant (truncated,
+    /// stale relocation, cursor changed, stale pointer, out-of-slot, oversized).
+    #[test]
+    fn source_stamp_validates_window_membership_relocation_and_cursor() {
+        std::thread::spawn(|| {
+            let ttf = fixture::build_minimal_ttf();
+            let mut engine = Engine::new();
+            let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+            assert!(!ptr.is_null());
+            unsafe {
+                std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+            }
+            assert_eq!(engine.parse_face(0, 16.0), 0);
+            let stamp = engine.source.expect("parse must record a borrowed source stamp");
+            assert_eq!(stamp.len, ttf.len());
+            assert_eq!(stamp.base_addr, audit_arena::ptr(audit_arena::FONT_SLOT) as usize);
+            assert_eq!(stamp.face_index, 0);
+            assert_eq!(stamp.font_size_bits, 16.0f32.to_bits());
+            assert_eq!(stamp.font_hash, fnv1a_32(&ttf));
+            assert_eq!(stamp.validate(), Ok(()));
+
+            // Truncated: external restage shrinks the cursor below the source.
+            audit_arena::stage_ensure(audit_arena::FONT_SLOT, ttf.len() - 1).unwrap();
+            assert_eq!(
+                stamp.validate(),
+                Err(ArenaInputError::Truncated {
+                    offset: 0,
+                    len: ttf.len(),
+                    used: ttf.len() - 1
+                })
+            );
+
+            // Out-of-slot: recorded length larger than the slot capacity window.
+            let mut too_wide = stamp;
+            let capacity = audit_arena::capacity(audit_arena::FONT_SLOT);
+            too_wide.len = capacity + 1;
+            assert_eq!(
+                too_wide.validate(),
+                Err(ArenaInputError::OutOfSlot {
+                    offset: 0,
+                    len: capacity + 1,
+                    capacity
+                })
+            );
+
+            // Oversized: recorded length above the 64 MiB arena cap.
+            let mut oversized = stamp;
+            oversized.len = MAX_INPUT_CAPACITY as usize + 1;
+            assert_eq!(
+                oversized.validate(),
+                Err(ArenaInputError::Oversized {
+                    len: MAX_INPUT_CAPACITY as usize + 1,
+                    limit: MAX_INPUT_CAPACITY as usize
+                })
+            );
+
+            // Cursor changed: same base/epoch but the staged cursor differs.
+            audit_arena::stage_ensure(audit_arena::FONT_SLOT, ttf.len()).unwrap();
+            let mut cursor_changed = stamp;
+            cursor_changed.used = ttf.len() + 1;
+            assert_eq!(
+                cursor_changed.validate(),
+                Err(ArenaInputError::SlotCursorChanged {
+                    recorded: ttf.len() + 1,
+                    current: ttf.len()
+                })
+            );
+
+            // Stale pointer: recorded base differs without an epoch change.
+            let mut stale_base = stamp;
+            stale_base.base_addr = stamp.base_addr.wrapping_add(64);
+            assert_eq!(
+                stale_base.validate(),
+                Err(ArenaInputError::StalePointer {
+                    expected: stamp.base_addr.wrapping_add(64),
+                    found: stamp.base_addr
+                })
+            );
+
+            // Stale relocation: growing another slot bumps the arena epoch.
+            audit_arena::stage_ensure(audit_arena::STYLE_SLOT, 256).unwrap();
+            match stamp.validate() {
+                Err(ArenaInputError::StaleRelocation { recorded, current }) => {
+                    assert_eq!(recorded, stamp.relocation_epoch);
+                    assert!(current > recorded, "relocation epoch must advance");
+                }
+                other => panic!("expected StaleRelocation, got {other:?}"),
+            }
+        })
+        .join()
+        .expect("fresh-thread source stamp test panicked");
     }
 }
