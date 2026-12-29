@@ -2,7 +2,7 @@
 
 use crate::canonical;
 use crate::checksum;
-use crate::codec::{encode_row_words, visit_kind_rows};
+use crate::codec::{encode_row_words, grid_tracks_field_mask, visit_kind_rows};
 use crate::constants::*;
 use crate::error::Ust1Error;
 use crate::types::*;
@@ -28,7 +28,11 @@ pub(crate) fn build_stream(doc: &Ust1Document, canonical: bool) -> Result<Vec<u8
     let mut cursor: usize = UST1_ROWS_BASE_OFFSET_WORDS;
 
     for kind in TableKind::ALL {
-        let mask = canonical_field_mask(kind);
+        let mask = if kind == TableKind::GridTracks {
+            grid_tracks_field_mask(&doc.tables.grid_tracks)
+        } else {
+            canonical_field_mask(kind)
+        };
         let row_count = doc.tables.row_count(kind);
         if row_count > UST1_MAX_ROWS_PER_TABLE {
             return Err(Ust1Error::RowCountLimit {

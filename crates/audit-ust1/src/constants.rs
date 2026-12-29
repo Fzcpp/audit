@@ -35,12 +35,29 @@ pub const GRID_EXT_PLACEMENT: u32 = 1 << 1;
 pub const GRID_EXT_TEMPLATE_AREAS: u32 = 1 << 2;
 pub const GRID_EXT_AREA: u32 = 1 << 3;
 pub const GRID_EXT_FLAGS: u32 = 1 << 4;
+/// `autoColumns` track list (payload-derived: bit set iff some row is non-empty).
+pub const GRID_EXT_AUTO_COLUMNS: u32 = 1 << 5;
+/// `autoRows` track list (payload-derived: bit set iff some row is non-empty).
+pub const GRID_EXT_AUTO_ROWS: u32 = 1 << 6;
 pub const GRID_KNOWN_FIELD_MASK: u32 = GRID_EXT_AUTO_FLOW
     | GRID_EXT_PLACEMENT
     | GRID_EXT_TEMPLATE_AREAS
     | GRID_EXT_AREA
+    | GRID_EXT_FLAGS
+    | GRID_EXT_AUTO_COLUMNS
+    | GRID_EXT_AUTO_ROWS;
+/// Bits every canonical gridTracks table mask carries (0x1f). The full
+/// canonical mask is [`crate::codec::grid_tracks_field_mask`]: it adds
+/// bit5/bit6 from the table payload so tables without auto-track payload
+/// keep mask 0x1f and their pre-extension bytes.
+pub const GRID_CANONICAL_BASE_FIELD_MASK: u32 = GRID_EXT_AUTO_FLOW
+    | GRID_EXT_PLACEMENT
+    | GRID_EXT_TEMPLATE_AREAS
+    | GRID_EXT_AREA
     | GRID_EXT_FLAGS;
-pub const GRID_CANONICAL_FIELD_MASK: u32 = GRID_KNOWN_FIELD_MASK;
+pub const GRID_CANONICAL_FIELD_MASK: u32 = GRID_CANONICAL_BASE_FIELD_MASK;
+/// Payload-derived gridTracks mask bits (bit5 autoColumns, bit6 autoRows).
+pub const GRID_PAYLOAD_FIELD_MASK: u32 = GRID_EXT_AUTO_COLUMNS | GRID_EXT_AUTO_ROWS;
 
 /// textExtras field-mask bit for the appended `fontChainId` word.
 pub const TEXT_EXTRAS_EXT_FONT_CHAIN_ID: u32 = 1 << 0;
@@ -158,8 +175,10 @@ pub const fn known_field_mask(kind: TableKind) -> u32 {
     }
 }
 
-/// Canonical (all-extension) field-mask bits emitted by this encoder and
-/// required when the canonical flag is set.
+/// Canonical field-mask bits emitted by this encoder and required when the
+/// canonical flag is set. For `gridTracks` this is the base mask `0x1f`:
+/// the full per-table mask adds bit5/bit6 from the payload via
+/// [`crate::codec::grid_tracks_field_mask`].
 pub const fn canonical_field_mask(kind: TableKind) -> u32 {
     match kind {
         TableKind::GridTracks => GRID_CANONICAL_FIELD_MASK,
@@ -193,6 +212,12 @@ pub(crate) const fn min_row_words(kind: TableKind, field_mask: u32) -> usize {
                 n += 1;
             }
             if field_mask & GRID_EXT_FLAGS != 0 {
+                n += 1;
+            }
+            if field_mask & GRID_EXT_AUTO_COLUMNS != 0 {
+                n += 1;
+            }
+            if field_mask & GRID_EXT_AUTO_ROWS != 0 {
                 n += 1;
             }
             n

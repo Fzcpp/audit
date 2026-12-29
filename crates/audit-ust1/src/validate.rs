@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::codec::{encode_row_words, SideRowRef};
+use crate::codec::{encode_row_words, grid_tracks_field_mask, SideRowRef};
 use crate::constants::*;
 use crate::error::Ust1Error;
 use crate::types::*;
@@ -72,10 +72,15 @@ pub(crate) fn validate_tables(
             });
         }
         let mut seen: BTreeSet<Vec<u32>> = BTreeSet::new();
+        let dup_mask = if kind == TableKind::GridTracks {
+            grid_tracks_field_mask(&tables.grid_tracks)
+        } else {
+            canonical_field_mask(kind)
+        };
         let mut check_dup = |index: usize, row: SideRowRef<'_>| -> Result<(), Ust1Error> {
             validate_row(kind, &row, ctx)?;
             if reject_duplicates {
-                let words = encode_row_words(kind, &row, canonical_field_mask(kind))?;
+                let words = encode_row_words(kind, &row, dup_mask)?;
                 if !seen.insert(words) {
                     return Err(Ust1Error::DuplicateRow {
                         kind: kind.as_u32(),
@@ -982,6 +987,12 @@ fn validate_grid_tracks(row: &GridTracksRow, ctx: &RefCtx) -> Result<(), Ust1Err
             });
         }
     }
+    if !row.auto_columns.is_empty() {
+        validate_track_list(&row.auto_columns, ctx, "gridTracks.autoColumns")?;
+    }
+    if !row.auto_rows.is_empty() {
+        validate_track_list(&row.auto_rows, ctx, "gridTracks.autoRows")?;
+    }
     if row.auto_flow & !GRID_AUTO_FLOW_KNOWN != 0 {
         return Err(Ust1Error::InvalidEnum {
             context: "gridTracks.autoFlow",
@@ -1022,7 +1033,9 @@ fn validate_grid_tracks(row: &GridTracksRow, ctx: &RefCtx) -> Result<(), Ust1Err
         || line_set(&row.row_end)
         || row.template_areas != 0
         || row.area != 0
-        || template_areas_present;
+        || template_areas_present
+        || !row.auto_columns.is_empty()
+        || !row.auto_rows.is_empty();
     if has_extension_payload && !explicit {
         return Err(Ust1Error::InvalidValue {
             context: "gridTracks.flags",

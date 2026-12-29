@@ -95,9 +95,25 @@ fn push_track_list(
     Ok(())
 }
 
+/// Canonical field mask for a `gridTracks` table: base canonical mask `0x1f`
+/// plus bit5 `autoColumns` / bit6 `autoRows` when at least one row carries a
+/// non-empty list. Tables without auto-track payload keep mask `0x1f`, so
+/// their encoded bytes are identical to the pre-extension encoding.
+pub fn grid_tracks_field_mask(rows: &[GridTracksRow]) -> u32 {
+    let mut mask = GRID_CANONICAL_FIELD_MASK;
+    if rows.iter().any(|row| !row.auto_columns.is_empty()) {
+        mask |= GRID_EXT_AUTO_COLUMNS;
+    }
+    if rows.iter().any(|row| !row.auto_rows.is_empty()) {
+        mask |= GRID_EXT_AUTO_ROWS;
+    }
+    mask
+}
+
 /// Encode one table row in canonical field order using the given field mask
 /// for optional extension fields. The canonical encoder passes
-/// [`canonical_field_mask`] (all extension fields present).
+/// [`canonical_field_mask`] (all extension fields present), except for
+/// `gridTracks` where it passes [`grid_tracks_field_mask`].
 pub fn encode_row_words(
     kind: TableKind,
     row: &SideRowRef<'_>,
@@ -250,6 +266,12 @@ pub fn encode_row_words(
             }
             if field_mask_lo & GRID_EXT_FLAGS != 0 {
                 out.push(r.grid_flags);
+            }
+            if field_mask_lo & GRID_EXT_AUTO_COLUMNS != 0 {
+                push_track_list(&mut out, &r.auto_columns, "gridTracks.autoColumns")?;
+            }
+            if field_mask_lo & GRID_EXT_AUTO_ROWS != 0 {
+                push_track_list(&mut out, &r.auto_rows, "gridTracks.autoRows")?;
             }
         }
         (TableKind::Animations, SideRowRef::Animations(r)) => {
@@ -820,6 +842,12 @@ pub(crate) fn decode_grid_tracks_row(
     }
     if field_mask_lo & GRID_EXT_FLAGS != 0 {
         out.grid_flags = r.u32("gridTracks.flags")?;
+    }
+    if field_mask_lo & GRID_EXT_AUTO_COLUMNS != 0 {
+        out.auto_columns = r.track_list("gridTracks.autoColumns")?;
+    }
+    if field_mask_lo & GRID_EXT_AUTO_ROWS != 0 {
+        out.auto_rows = r.track_list("gridTracks.autoRows")?;
     }
     Ok(out)
 }

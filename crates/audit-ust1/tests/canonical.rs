@@ -467,3 +467,78 @@ fn encode_rejects_duplicates_and_canonicalize_removes_them() {
     let bytes = encode_canonical(&doc).unwrap();
     assert_eq!(decode(&bytes).unwrap().strings, vec!["alpha"]);
 }
+
+#[test]
+fn canonicalize_remaps_auto_track_strings_and_keeps_auto_payload_in_row_key() {
+    let doc = Ust1Document {
+        style_count: 0,
+        strings: vec![
+            "zeta".to_string(),
+            "alpha".to_string(),
+            "alpha".to_string(),
+            "beta".to_string(),
+            "line".to_string(),
+        ],
+        tables: SideTables {
+            grid_tracks: vec![
+                GridTracksRow {
+                    axis: 1,
+                    tracks: vec![TrackNode::simple(1)],
+                    auto_columns: vec![TrackNode {
+                        kind: 9,
+                        name_ids: vec![4], // beta -> canonical 2
+                        ..TrackNode::simple(9)
+                    }],
+                    auto_rows: vec![TrackNode {
+                        kind: 9,
+                        name_ids: vec![5], // line -> canonical 3
+                        ..TrackNode::simple(9)
+                    }],
+                    grid_flags: GRID_FLAG_EXPLICIT,
+                    ..GridTracksRow::default()
+                },
+                GridTracksRow {
+                    axis: 1,
+                    tracks: vec![TrackNode::simple(1)],
+                    auto_columns: vec![TrackNode {
+                        kind: 9,
+                        name_ids: vec![2], // alpha -> canonical 1
+                        ..TrackNode::simple(9)
+                    }],
+                    grid_flags: GRID_FLAG_EXPLICIT,
+                    ..GridTracksRow::default()
+                },
+            ],
+            ..SideTables::default()
+        },
+    };
+    let canonical = canonicalize(&doc).unwrap();
+    assert_eq!(canonical.strings, vec!["alpha", "beta", "line", "zeta"]);
+    assert_eq!(
+        grid_tracks_field_mask(&canonical.tables.grid_tracks),
+        GRID_KNOWN_FIELD_MASK
+    );
+    assert_eq!(
+        canonical.tables.grid_tracks.len(),
+        2,
+        "rows differing only in auto payload are not deduplicated"
+    );
+    let by_name = |name: &str| {
+        canonical
+            .tables
+            .grid_tracks
+            .iter()
+            .find(|row| {
+                row.auto_columns
+                    .first()
+                    .is_some_and(|node| canonical.string_id(node.name_ids[0]) == Some(name))
+            })
+            .unwrap_or_else(|| panic!("row with auto column name {name}"))
+    };
+    let alpha_row = by_name("alpha");
+    assert!(alpha_row.auto_rows.is_empty());
+    let beta_row = by_name("beta");
+    assert_eq!(canonical.string_id(beta_row.auto_rows[0].name_ids[0]), Some("line"));
+    let bytes = encode_canonical(&doc).unwrap();
+    assert_eq!(decode(&bytes).unwrap(), canonical);
+}

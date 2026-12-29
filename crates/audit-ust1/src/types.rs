@@ -230,6 +230,9 @@ pub struct GridTracksRow {
     /// StringId into the UST1 string pool (`0` = none).
     pub area: u32,
     pub grid_flags: u32,
+    // v1 extension fields (fieldMask bits 5/6; empty = default `auto` track).
+    pub auto_columns: Vec<TrackNode>,
+    pub auto_rows: Vec<TrackNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]

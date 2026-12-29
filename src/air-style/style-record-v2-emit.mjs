@@ -96,7 +96,16 @@
  * Single-ref-word completeness: one shadows row and one gridTracks row per
  * record suffice because combined rows exist — box+text shadows share a
  * `combined` row (boxLayers/textLayers split), and both grid template axes
- * share a `both` row (columnTracks/rowTracks). `flex-basis: content`,
+ * share a `both` row (columnTracks/rowTracks). The gridTracks row also
+ * carries the UST1 gridTracks extension fields (M207) when the resolver
+ * gridStyle holds non-initial values: `autoFlow` (bitmask, initial `row`
+ * omitted), placement lines `columnStart/columnEnd/rowStart/rowEnd`
+ * (`GridLine` records, initial `auto` omitted, named line names interned in
+ * the gridLineNames pool), `autoColumns`/`autoRows` track lists (initial
+ * `[{type:'auto'}]` omitted) and `flags` explicit. Rows whose gridStyle is
+ * all CSS-initial keep the exact pre-extension shape and bytes;
+ * `templateAreas`/`area` are not exposed by the v1 resolver gridStyle and
+ * stay unemitted. `flex-basis: content`,
  * `ch` and linear flex-basis ride the textExtras row
  * (`flexBasisKind` 1/2/3) because the frozen Rust layout unit tag stops at
  * `autoKeyword` (7). Unnamed animations emit `keyframesRef: 0`, transition
@@ -1603,22 +1612,202 @@ function trackNodeFromGolden(track, resolved, ctx, state, label) {
   }
 }
 
+// UST1 gridTracks extension wire codes (pinned to
+// src/air-contracts/ust1-codec.mjs; kept local so the emitter stays a thin
+// leaf without importing the codec/validator module graph).
+const UST1_GRID_EXT = Object.freeze({
+  AUTO_FLOW_ROW: 1 << 0,
+  AUTO_FLOW_COLUMN: 1 << 1,
+  AUTO_FLOW_DENSE: 1 << 2,
+  LINE_INTEGER: 1,
+  LINE_SPAN: 2,
+  LINE_NAMED: 3,
+  LINE_SPAN_NAMED: 4,
+  FLAG_EXPLICIT: 1 << 0,
+});
+
+const GRID_LINE_INTEGER_RE = /^[+-]?\d+$/;
+
+function gridAutoFlowBits(text, label) {
+  if (typeof text !== 'string') {
+    throw new TypeError(`style-record-v2-emit: ${label} must be a string`);
+  }
+  const tokens = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    throw new RangeError(`style-record-v2-emit: ${label} "${String(text)}" has no UST1 encoding`);
+  }
+  let axis = null;
+  let dense = false;
+  for (const tok of tokens) {
+    if (tok === 'row' || tok === 'column') {
+      if (axis !== null) throw new RangeError(`style-record-v2-emit: ${label} "${String(text)}" has no UST1 encoding`);
+      axis = tok;
+      continue;
+    }
+    if (tok === 'dense') {
+      if (dense) throw new RangeError(`style-record-v2-emit: ${label} "${String(text)}" has no UST1 encoding`);
+      dense = true;
+      continue;
+    }
+    throw new RangeError(`style-record-v2-emit: ${label} "${String(text)}" has no UST1 encoding`);
+  }
+  const resolvedAxis = axis || 'row';
+  // CSS initial `row` is the omitted default (UST1 autoFlow 0).
+  if (resolvedAxis === 'row' && !dense) return 0;
+  return (resolvedAxis === 'column' ? UST1_GRID_EXT.AUTO_FLOW_COLUMN : UST1_GRID_EXT.AUTO_FLOW_ROW)
+    | (dense ? UST1_GRID_EXT.AUTO_FLOW_DENSE : 0);
+}
+
+function gridLineFromStyle(text, state, label) {
+  if (typeof text !== 'string') {
+    throw new TypeError(`style-record-v2-emit: ${label} must be a string`);
+  }
+  const trimmed = text.trim().replace(/\s+/g, ' ');
+  if (trimmed === '') {
+    throw new RangeError(`style-record-v2-emit: ${label} "${String(text)}" has no UST1 grid line encoding`);
+  }
+  if (trimmed.toLowerCase() === 'auto') return null;
+  if (GRID_LINE_INTEGER_RE.test(trimmed)) {
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n) || n === 0) {
+      throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+    }
+    return { kind: UST1_GRID_EXT.LINE_INTEGER, value: (n | 0) >>> 0, name: 0 };
+  }
+  const tokens = trimmed.split(' ');
+  if (tokens.length > 3) {
+    throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+  }
+  let span = false;
+  let intVal = null;
+  let ident = null;
+  for (const tok of tokens) {
+    const low = tok.toLowerCase();
+    if (low === 'span') {
+      if (span) throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+      span = true;
+      continue;
+    }
+    if (GRID_LINE_INTEGER_RE.test(low)) {
+      if (intVal !== null) throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+      const n = Number(low);
+      if (!Number.isSafeInteger(n) || n === 0) {
+        throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+      }
+      intVal = n;
+      continue;
+    }
+    if (low === 'auto' || ident !== null) {
+      throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+    }
+    ident = tok;
+  }
+  if (span) {
+    if (ident !== null) {
+      const nth = intVal === null ? 1 : intVal;
+      if (nth < 1) throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+      return {
+        kind: UST1_GRID_EXT.LINE_SPAN_NAMED,
+        value: nth >>> 0,
+        name: internId(state.gridLineNames, ident, `${label}.name`),
+      };
+    }
+    if (intVal === null || intVal < 1) {
+      throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+    }
+    return { kind: UST1_GRID_EXT.LINE_SPAN, value: intVal >>> 0, name: 0 };
+  }
+  if (ident !== null) {
+    const nth = intVal === null ? 1 : intVal;
+    return {
+      kind: UST1_GRID_EXT.LINE_NAMED,
+      value: (nth | 0) >>> 0,
+      name: internId(state.gridLineNames, ident, `${label}.name`),
+    };
+  }
+  throw new RangeError(`style-record-v2-emit: ${label} "${text}" has no UST1 grid line encoding`);
+}
+
+function gridAutoTracksFromStyle(tracks, resolved, ctx, state, label) {
+  if (!Array.isArray(tracks) || tracks.length === 0) return null;
+  // CSS initial `grid-auto-*: auto` ([{type:'auto'}]) is the omitted default.
+  if (tracks.length === 1 && tracks[0] && typeof tracks[0] === 'object' && tracks[0].type === 'auto') return null;
+  return tracks.map((track, i) => trackNodeFromGolden(track, resolved, ctx, state, `${label}[${i}]`));
+}
+
+function gridTracksExtensionFromStyle(gridStyle, resolved, ctx, state) {
+  const autoFlow = gridAutoFlowBits(
+    gridStyle.autoFlow === undefined ? 'row' : gridStyle.autoFlow,
+    'gridStyle.autoFlow',
+  );
+  const columnStart = gridLineFromStyle(
+    gridStyle.columnStart === undefined ? 'auto' : gridStyle.columnStart,
+    state,
+    'gridStyle.columnStart',
+  );
+  const columnEnd = gridLineFromStyle(
+    gridStyle.columnEnd === undefined ? 'auto' : gridStyle.columnEnd,
+    state,
+    'gridStyle.columnEnd',
+  );
+  const rowStart = gridLineFromStyle(
+    gridStyle.rowStart === undefined ? 'auto' : gridStyle.rowStart,
+    state,
+    'gridStyle.rowStart',
+  );
+  const rowEnd = gridLineFromStyle(
+    gridStyle.rowEnd === undefined ? 'auto' : gridStyle.rowEnd,
+    state,
+    'gridStyle.rowEnd',
+  );
+  const autoColumns = gridAutoTracksFromStyle(
+    gridStyle.autoColumns,
+    resolved,
+    ctx,
+    state,
+    'gridStyle.autoColumns',
+  );
+  const autoRows = gridAutoTracksFromStyle(
+    gridStyle.autoRows,
+    resolved,
+    ctx,
+    state,
+    'gridStyle.autoRows',
+  );
+  const hasPayload = autoFlow !== 0
+    || columnStart !== null || columnEnd !== null
+    || rowStart !== null || rowEnd !== null
+    || autoColumns !== null || autoRows !== null;
+  if (!hasPayload) return null;
+  const out = { flags: UST1_GRID_EXT.FLAG_EXPLICIT };
+  if (autoFlow !== 0) out.autoFlow = autoFlow;
+  if (columnStart !== null) out.columnStart = columnStart;
+  if (columnEnd !== null) out.columnEnd = columnEnd;
+  if (rowStart !== null) out.rowStart = rowStart;
+  if (rowEnd !== null) out.rowEnd = rowEnd;
+  if (autoColumns !== null) out.autoColumns = autoColumns;
+  if (autoRows !== null) out.autoRows = autoRows;
+  return out;
+}
+
 function gridTracksRowFromStyle(gridStyle, resolved, ctx, state) {
   if (!gridStyle) return null;
   const columns = Array.isArray(gridStyle.templateColumns) ? gridStyle.templateColumns : [];
   const rows = Array.isArray(gridStyle.templateRows) ? gridStyle.templateRows : [];
+  let row = null;
   if (columns.length > 0 && rows.length > 0) {
     const columnTracks = columns.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateColumns[${i}]`));
     const rowTracks = rows.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateRows[${i}]`));
-    return { axis: SIDE_V2_GRID_AXIS.both, tracks: columnTracks, columnTracks, rowTracks };
+    row = { axis: SIDE_V2_GRID_AXIS.both, tracks: columnTracks, columnTracks, rowTracks };
+  } else if (columns.length > 0) {
+    row = { axis: SIDE_V2_GRID_AXIS.columns, tracks: columns.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateColumns[${i}]`)), columnTracks: [], rowTracks: [] };
+  } else if (rows.length > 0) {
+    row = { axis: SIDE_V2_GRID_AXIS.rows, tracks: rows.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateRows[${i}]`)), columnTracks: [], rowTracks: [] };
   }
-  if (columns.length > 0) {
-    return { axis: SIDE_V2_GRID_AXIS.columns, tracks: columns.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateColumns[${i}]`)), columnTracks: [], rowTracks: [] };
-  }
-  if (rows.length > 0) {
-    return { axis: SIDE_V2_GRID_AXIS.rows, tracks: rows.map((t, i) => trackNodeFromGolden(t, resolved, ctx, state, `grid.templateRows[${i}]`)), columnTracks: [], rowTracks: [] };
-  }
-  return null;
+  if (row === null) return null;
+  const ext = gridTracksExtensionFromStyle(gridStyle, resolved, ctx, state);
+  if (ext !== null) Object.assign(row, ext);
+  return row;
 }
 
 // ---------------------------------------------------------------------------

@@ -361,6 +361,19 @@ pub fn sample_document() -> Ust1Document {
         tracks: Vec::new(),
         name_ids: vec![STR_LINE_NAME_A],
     };
+    let auto_track = TrackNode {
+        kind: 2,
+        unit: 1,
+        value: 60.0,
+        px_term: 0.0,
+        count_kind: 0,
+        count: 0,
+        min: None,
+        max: None,
+        fit_value: None,
+        tracks: Vec::new(),
+        name_ids: Vec::new(),
+    };
     let grid1 = GridTracksRow {
         axis: 1,
         tracks: vec![length_track],
@@ -382,6 +395,8 @@ pub fn sample_document() -> Ust1Document {
         template_areas: STR_AREA_HEADER,
         area: STR_LINE_ONE,
         grid_flags: GRID_FLAG_EXPLICIT | GRID_FLAG_TEMPLATE_AREAS_PRESENT,
+        auto_columns: vec![auto_track],
+        auto_rows: Vec::new(),
     };
     let grid2 = GridTracksRow {
         axis: 3,
@@ -404,6 +419,8 @@ pub fn sample_document() -> Ust1Document {
         template_areas: 0,
         area: 0,
         grid_flags: GRID_FLAG_EXPLICIT,
+        auto_columns: Vec::new(),
+        auto_rows: vec![TrackNode::simple(1)],
     };
     tables.grid_tracks = vec![grid1, grid2];
 
@@ -604,7 +621,11 @@ pub fn mutated_with_checksum(bytes: &[u8], f: impl FnOnce(&mut [u8])) -> Vec<u8>
 }
 
 pub fn table_row_words(doc: &Ust1Document, kind: TableKind) -> Vec<Vec<u32>> {
-    let mask = canonical_field_mask(kind);
+    let mask = if kind == TableKind::GridTracks {
+        grid_tracks_field_mask(&doc.tables.grid_tracks)
+    } else {
+        canonical_field_mask(kind)
+    };
     let mut rows = Vec::new();
     audit_ust1::codec::visit_kind_rows(&doc.tables, kind, |_i, row| {
         rows.push(encode_row_words(kind, &row, mask)?);
