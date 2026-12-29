@@ -8,8 +8,10 @@
 # 三个 job：
 #   scope-guard     读取 PR diff 文件清单与 PR 正文 Scope 段，超出声明 scope 或混入污染类文件直接失败。
 #   directed-tests  按改动路径映射到对应 test/ 子目录，单进程（--test-concurrency=1）执行，透传真实退出码；无映射跑 smoke。
-#   kernel-gate     Rust 内核门：cargo test（--locked）+ wasm32 release 构建 + 新构建与已提交 dist 两个 wasm 的
-#                   WebAssembly 导出冒烟（不比字节哈希：M1406 证实相同源码在不同构建路径下 md5 不同）。
+#   kernel-gate     Rust 内核门：layout-kernel cargo test（--locked）+ wasm32 release 构建 + 新构建与已提交 dist 两个 wasm 的
+#                   WebAssembly 导出冒烟（不比字节哈希：M1406 证实相同源码在不同构建路径下 md5 不同）；
+#                   并覆盖统一核心 crates/audit-core：cargo test --offline --locked + wasm32 双构建确定性比对
+#                   （同路径双 CARGO_TARGET_DIR 逐字节一致）+ tools/air-core-gate 对 committed dist 的 fail-closed 导出门。
 #
 # 路径过滤：src/**、tools/**、test/**、.github/**、crates/**、kernel/**、docs/**、reports/**、README.md、AGENTS.md 触发（含纯 docs-only、纯 reports-only 与纯根文档-only（仅改 README.md/AGENTS.md）PR：必需检查 scope-guard + directed-tests（unmapped→smoke）+ kernel-gate 须出现且全绿才能合入，避免根文档-only PR 永不触发必需检查而无法合并（PR #76/M299 复盘，M302 回归）；paths 仅扩大触发面，不放宽任何门禁判定）。
 # 注意：路径过滤在本文件写内层仓根相对形式（src/** 等）。若 workflows/ 被同步到外层 tower 仓的 audit/ 前缀之下，
@@ -127,6 +129,66 @@ jobs:
         run: |
           set -euo pipefail
           rustup run stable cargo test --manifest-path crates/audit-layout-kernel/Cargo.toml --locked
+
+      - name: cargo test（audit-core，--offline --locked：零依赖 Cargo.lock 已入库）
+        run: |
+          set -euo pipefail
+          rustup run stable cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
+
+      - name: audit-core wasm32 release 双构建确定性比对 + 导出面校验（同路径双 target 逐字节一致；不与 committed dist 比字节哈希）
+        run: |
+          set -euo pipefail
+          # build-wasm.mjs --deterministic 依次以 determinism-a / determinism-b 两个全新
+          # target 目录离线构建、要求逐字节一致。脚本内的 cargo 调用只认单 token 的
+          # $CARGO（默认 cargo），无法承载 "rustup run stable cargo" 双 token，故这里
+          # 先把 stable cargo 绝对路径钉进 PATH 前段并清空 CARGO_TARGET_DIR 覆盖，
+          # 让脚本自带的 determinism-a/b 子目录成为唯一定位（不受 runner 临时目录
+          # 绝对路径差异影响两次构建的内嵌路径——同一次运行内两次构建共用同一源码根）。
+          # cross-path 字节哈希不作门（ABI.md §9 / M1406）：两次构建同源码根逐字节比对，
+          # 再对安装后的 dist 跑 verify-wasm.mjs 校验导出面与 abi=1/caps=0。
+          stable_bin="$(rustup which --toolchain stable cargo)"
+          stable_dir="$(dirname "${stable_bin}")"
+          export PATH="${stable_dir}:${PATH}"
+          unset CARGO_TARGET_DIR
+          build_output="$(node crates/audit-core/scripts/build-wasm.mjs --deterministic)"
+          printf '%s\n' "${build_output}"
+          node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist/audit_core.wasm
+
+      - name: air-core-gate 对 committed dist 的 fail-closed 导出门（112 集成面期望 + 5 既有导出面，缺一即红）
+        run: |
+          set -euo pipefail
+          # 当前 audit-core 是 bootstrap 骨架（158 B：2 个 air_core_* + memory/__data_end/__heap_base），
+          # air-core-gate 默认钉的是集成后 112 导出面；直接以默认期望跑 committed dist 必然缺 107 项红。
+          # 这里双道并行、任一失败即整 job 失败（fail-closed）：
+          #   (a) 默认 112 集成期望：bootstrap 阶段预期 exit 1（缺 107 个命名空间导出）——用独立子 shell
+          #       捕获退出码并断言正是 1（结构错误 2 或意外通过 0 都是回归信号，须同步更新本步）；
+          #   (b) bootstrap 5 导出面 --expect-file 精确期望 + --probe-abi：必须 exit 0，
+          #       钉死已提交 dist 的 header/0 imports/单 memory/精确导出集/结构/ABI 探针。
+          # 命名空间接线后删除 (a) 的预期失败分支、只保留默认全量门（届时 dist 须含全部 109 函数）。
+          set +e
+          node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --probe-abi
+          integrated_rc=$?
+          set -e
+          if [ "${integrated_rc}" -ne 1 ]; then
+            echo "[pr-gate] air-core-gate 集成期望返回 ${integrated_rc}（bootstrap 阶段预期 1=缺命名空间导出）；若 audit-core 已接线命名空间，请同步改为全量 112 导出必过门" >&2
+            exit 1
+          fi
+          echo "[pr-gate] air-core-gate 集成期望按 bootstrap 口径缺导出而红（exit 1），符合预期；继续 bootstrap 精确面校验"
+          core_expect_file="${RUNNER_TEMP:-/tmp}/audit-core-bootstrap-expect.json"
+          mkdir -p "$(dirname "${core_expect_file}")"
+          cat > "${core_expect_file}" <<'EXPECTEOF'
+          {
+            "exports": [
+              { "name": "air_core_abi_version", "kind": "function" },
+              { "name": "air_core_capabilities", "kind": "function" },
+              { "name": "memory", "kind": "memory" },
+              { "name": "__data_end", "kind": "global" },
+              { "name": "__heap_base", "kind": "global" }
+            ]
+          }
+          EXPECTEOF
+          node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm \
+            --expect-file "${core_expect_file}" --probe-abi
 
       - name: 构建 wasm32 release 并冒烟验证新构建与已提交 dist 的导出面（不比字节哈希）
         run: |
