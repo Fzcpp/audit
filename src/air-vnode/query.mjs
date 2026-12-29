@@ -24,7 +24,7 @@
  * `<template>` 内容惰性（M614）：文档/祖先作用域查询跳过 template 子树，
  * 仅 template 自身作用域与其 content 视图可查到内容元素。
  */
-import { parseClassList, isAncestorFieldsetDisabled } from './helpers.mjs';
+import { parseClassList, isAncestorFieldsetDisabled, tagUpperMatches } from './helpers.mjs';
 
 export class SelectorSyntaxError extends TypeError {
   constructor(message, selector) {
@@ -1241,21 +1241,25 @@ export function queryOne(root, selector, includeRoot) {
     return queryDocumentById(root, compiled.idList[0]);
   }
   // M63 fast path: bare tag selector on a VElement tree: stream and match
-  // _tagLower in one pass (no collectElements array, no per-node
+  // the upper tag in one pass (no collectElements array, no per-node
   // matchesAnyGroup). Falls through for any other compound shape.
+  // M63 r2 (review P1-2): comparison is tagUpperMatches — the same live
+  // tagName.toUpperCase() semantics as base matchesCompound (length-
+  // changing case expansions, tagName rewrites), with the stored upper
+  // as the single-compare fast path. matchesCompound stays the oracle.
   if (!compiled.idList && compiled.groups.length === 1 && compiled.groups[0].length === 1) {
     const _c0 = compiled.groups[0][0].compound;
     if (_c0 && !_c0.unsupported && _c0.id === null && _c0.classes.length === 0 && _c0.attrs.length === 0 && _c0.pseudos.length === 0 && _c0.tag) {
       const _wantAll = _c0.tag === '*';
-      const _wantLower = _wantAll ? null : _c0.tag.toLowerCase();
+      const _wantUpper = _c0.tag;
       let _found = null;
       const _walk = (node, includeSelf) => {
         if (_found) return;
-        if (includeSelf && isElement(node) && (_wantAll || (typeof node._tagLower === 'string' ? node._tagLower : String(node.tagName || '').toLowerCase()) === _wantLower)) { _found = node; return; }
+        if (includeSelf && isElement(node) && (_wantAll || String(node.tagName || '').toUpperCase() !== _wantUpper ? _wantAll : tagUpperMatches(node, _wantUpper))) { _found = node; return; }
         const skipChildren = node && node.nodeType === 1 && node._tagLower === 'template' && node !== root;
         if (_found || skipChildren || !node || !node.childNodes) return;
         for (const c of node.childNodes) {
-          if (isElement(c) && (_wantAll || (typeof c._tagLower === 'string' ? c._tagLower : String(c.tagName || '').toLowerCase()) === _wantLower)) { _found = c; return; }
+          if (isElement(c) && (_wantAll || String(c.tagName || '').toUpperCase() !== _wantUpper ? _wantAll : tagUpperMatches(c, _wantUpper))) { _found = c; return; }
           _walk(c, false);
           if (_found) return;
         }

@@ -56,7 +56,7 @@ import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs
 import { queryAll, queryOne, collectElements, collectMatchingElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
-import { SVG_NS, compareTreeOrder, parseClassTokenList } from './helpers.mjs';
+import { SVG_NS, compareTreeOrder, parseClassTokenList, tagUpperMatches } from './helpers.mjs';
 import { collectHitElementsAtPoint, readViewportSize } from './hit-test.mjs';
 
 /** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
@@ -455,7 +455,7 @@ export class VirtualDocument extends VNode {
   querySelectorAll(selector) { return queryAll(this.documentElement || this, selector, true); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => t === '*' || tagUpperMatches(e, t))); // M63
   }
   getElementsByClassName(cls) {
     const tokens = parseClassTokenList(cls); // M63

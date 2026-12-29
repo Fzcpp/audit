@@ -127,7 +127,7 @@
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
   validateClassToken, parseClassList, parseClassTokenList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
-  ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled, compareTreeOrder,
+  ASCII_WHITESPACE_RE, isAncestorFieldsetDisabled, compareTreeOrder, tagUpperMatches,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
 import { SVG_NS as _SVG_NS, HTML_NS as _HTML_NS } from './helpers.mjs';
@@ -3139,7 +3139,7 @@ export class VFragment extends VNode {
   querySelectorAll(selector) { return queryAll(this, selector, false); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
+    return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || tagUpperMatches(e, t))); // M63
   }
   getElementsByTagNameNS(ns, localName) {
     return getElementsByTagNameNSImpl(this, false, ns, localName);
@@ -3636,6 +3636,8 @@ export class VElement extends VNode {
     const displayTag = isSvg ? canonicalSvgTagName(raw) : raw.toUpperCase();
     super(1, displayTag);
     this._tagLower = lower;
+    this._tagUpper = raw.toUpperCase();
+    this._tagDisplay = displayTag;
     this._tagCanonical = isSvg ? displayTag : lower;
     this.tagName = displayTag;
     this.nodeName = displayTag;
@@ -4059,7 +4061,7 @@ export class VElement extends VNode {
       frag.querySelectorAll = function (sel) { return queryAll(this, sel, false); };
       frag.getElementsByTagName = function (tag) {
         const t = String(tag).toUpperCase();
-        return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
+        return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || tagUpperMatches(e, t))); // M63
       };
       frag.getElementsByTagNameNS = function (ns, localName) {
         return getElementsByTagNameNSImpl(this, false, ns, localName);
@@ -4578,7 +4580,7 @@ export class VElement extends VNode {
   querySelectorAll(selector) { return queryAll(this, selector, false); }
   getElementsByTagName(tag) {
     const t = String(tag).toUpperCase();
-    return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
+    return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || tagUpperMatches(e, t))); // M63
   }
   getElementsByTagNameNS(ns, localName) {
     return getElementsByTagNameNSImpl(this, false, ns, localName);
@@ -4611,7 +4613,7 @@ export class VElement extends VNode {
       tfrag.querySelectorAll = function (sel) { return queryAll(this, sel, false); };
       tfrag.getElementsByTagName = function (tag) {
         const t = String(tag).toUpperCase();
-        return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || (typeof e._tagLower === 'string' ? e._tagLower === t.toLowerCase() : String(e.tagName).toUpperCase() === t))); // M63
+        return makeNodeList(collectMatchingElements(this, false, (e) => t === '*' || tagUpperMatches(e, t))); // M63
       };
       tfrag.getElementsByTagNameNS = function (ns, localName) {
         return getElementsByTagNameNSImpl(this, false, ns, localName);
