@@ -409,8 +409,35 @@ function buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compi
   };
 }
 
-function makePublicRecord(entry, envState) {
-  const currentMatches = entry.compiledQueries.map((c) => Boolean(c.evaluate(envState)));
+// Tracked matches are only trusted while the env snapshot they were evaluated
+// against is still the live memoized snapshot. EnvState.snapshot() returns the
+// same frozen object until any backing field changes (including direct
+// backing-field pokes), so identity comparison is a cheap freshness guard
+// that keeps out-of-band env mutation visible to registry queries.
+function snapshotIdentity(envState) {
+  const snapshotFn = safeGet(envState, 'snapshot');
+  if (typeof snapshotFn !== 'function') return null;
+  try {
+    const snap = snapshotFn.call(envState);
+    return snap !== null && typeof snap === 'object' ? snap : null;
+  } catch {
+    return null;
+  }
+}
+
+function hasFreshTrackedMatches(entry, stamp) {
+  return stamp !== null
+    && Array.isArray(entry.currentMatches)
+    && entry.currentMatches.length === entry.compiledQueries.length
+    && entry.currentMatchesSnapshot === stamp;
+}
+
+function makePublicRecord(entry, envState, stamp = snapshotIdentity(envState)) {
+  if (!hasFreshTrackedMatches(entry, stamp)) {
+    entry.currentMatches = entry.compiledQueries.map((c) => Boolean(c.evaluate(envState)));
+    entry.currentMatchesSnapshot = stamp;
+  }
+  const currentMatches = entry.currentMatches.slice();
   return {
     templateId: entry.templateId,
     envMask: entry.envMask,
@@ -633,6 +660,9 @@ export class EnvDependencyRegistry {
       && existing._safeAreaLayoutMask === safeAreaLayoutMask
       && existing.mediaQueries.length === mediaQueries.length
       && existing.mediaQueries.every((q, i) => q === mediaQueries[i])) {
+      const stamp = snapshotIdentity(this.envState);
+      if (hasFreshTrackedMatches(existing, stamp)) return existing.record;
+      existing.record = makePublicRecord(existing, this.envState, stamp);
       return existing.record;
     }
 
@@ -953,8 +983,8 @@ export class EnvDependencyRegistry {
         unaffectedCount += 1;
         continue;
       }
-      const prevMatches = entry.currentMatches
-        ? entry.currentMatches.slice()
+      const prevMatches = hasFreshTrackedMatches(entry, prevSnapshot)
+        ? entry.currentMatches
         : entry.compiledQueries.map((c) => Boolean(c.evaluate(prevSnapshot)));
       const nextMatches = entry.compiledQueries.map((c) => {
         this._stats.evaluateCalls += 1;
@@ -972,10 +1002,16 @@ export class EnvDependencyRegistry {
         }
       }
       entry.currentMatches = nextMatches;
-      entry.currentMatchesAll = nextMatches;
+      entry.currentMatchesSnapshot = nextSnapshot;
       if (entry.record) {
         for (let i = 0; i < entry.record.matchMedia.length; i += 1) {
           entry.record.matchMedia[i].matches = nextMatches[i];
+        }
+        if (Array.isArray(entry.record.mediaQueryMatches)
+          && entry.record.mediaQueryMatches.length === nextMatches.length) {
+          for (let i = 0; i < nextMatches.length; i += 1) {
+            entry.record.mediaQueryMatches[i] = nextMatches[i];
+          }
         }
       }
       const maskHit = (changedEnvBits & entry.envMask) !== 0;
