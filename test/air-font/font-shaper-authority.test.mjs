@@ -252,13 +252,15 @@ function createMockCore(options = {}) {
 // Source hygiene and module contract
 // ---------------------------------------------------------------------------
 
-test('source hygiene: pure JS, zero imports, no node builtins/eval/DOM/CRLF', () => {
+test('source hygiene: pure JS, only the canonical local adapter import, no node builtins/eval/DOM/CRLF', () => {
   const rawBytes = fs.readFileSync(MODULE_URL);
   const text = rawBytes.toString('utf8');
   assert.equal(rawBytes.includes(0x0d), false, 'source must use LF line endings');
-  assert.equal(/^\s*import\s/m.test(text), false, 'source must contain no import statements');
+  const importSpecifiers = [...text.matchAll(/\bfrom\s+["']([^"']+)["']/g)].map((m) => m[1]);
+  const staticImports = [...text.matchAll(/^\s*import\s[^;]*;\s*$/gm)].map((m) => m[0]);
+  assert.equal(staticImports.length, importSpecifiers.length, 'every static import must have a literal from-clause');
+  assert.deepEqual(importSpecifiers, ['./font-core-adapter.mjs'], 'only the canonical font-core-adapter kernel import is allowed');
   assert.equal(/\bimport\s*\(/.test(text), false, 'source must contain no dynamic import()');
-  assert.equal(/\bfrom\s*["']/.test(text), false, 'source must contain no imports');
   assert.equal(/\brequire\s*\(/.test(text), false, 'source must contain no require()');
   assert.equal(/\beval\s*\(/.test(text), false, 'source must contain no eval()');
   assert.equal(/\bnew\s+Function\b/.test(text), false, 'source must contain no new Function');

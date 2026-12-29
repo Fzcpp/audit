@@ -1,7 +1,24 @@
 /**
- * air-font 模块统一入口：字体整形桥接 + 文本排版断行 + 字形图集打包。
+ * air-font 模块统一入口：canonical fs_* 适配器 + 字体整形桥接 + 文本排版断行 + 字形图集打包。
  * 纯 JS ESM，浏览器 / 微信小游戏 / Node 通用。
  */
+
+export {
+  FONT_CORE_NAMESPACE,
+  FONT_CORE_ABI_VERSION,
+  FONT_CORE_CAPABILITY,
+  FONT_CORE_KNOWN_CAPABILITIES,
+  FONT_CORE_REQUIRED_FUNCTIONS,
+  FONT_CORE_REQUIRED_EXPORTS,
+  FONT_CORE_PARSE_STATUS,
+  FONT_CORE_GLYPH_BBOX_STATUS,
+  FONT_CORE_SHAPING,
+  FONT_CORE_ERROR,
+  FontCoreAdapterError,
+  createFontCoreAdapter,
+  resolveFontCoreAdapter,
+  isFontCoreAdapter,
+} from './font-core-adapter.mjs';
 
 export {
   DEFAULT_METRICS_CACHE_LIMIT,

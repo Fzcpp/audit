@@ -1,5 +1,10 @@
 /**
- * Pure JS adapter for the unified persistent core font-shaper namespace (`fs_*`, 15 exports).
+ * Canonical pure JS adapter for the unified persistent core font-shaper
+ * namespace (`fs_*`, 15 exports). All fs_* binding validation, input staging,
+ * output reading and typed native-result checks live in this module; the
+ * sibling adapters (`font-shaper-authority.mjs`, `font-shaper.mjs`) delegate
+ * their validation/staging to the shared internals exported at the bottom of
+ * this file so there is a single implementation of those rules.
  *
  * A host injects the unified core exports table and shared linear memory (or a
  * `{ exports, memory }` wrapper, a wasm Instance, or a raw exports table); this
@@ -38,12 +43,12 @@
  *     grow memory (never cached across calls), ranges are bounds- and
  *     alignment-checked, and zero-count reads never dereference a pointer.
  *
- * The adapter is stateless: it does not cache parsed faces or advance values and
- * does not alter `font-shaper.mjs`. The font namespace has one process-global
- * engine slot; calling parseFace replaces the active face, and fillAdvances /
- * checkShaping overwrite the shared input staging bytes (stage font bytes again
- * before the next parseFace). Pure JS + WebAssembly only: no Node built-ins, no
- * host globals, no dynamic code generation, LF endings.
+ * The adapter is stateless: it does not cache parsed faces or advance values.
+ * The font namespace has one process-global engine slot; calling parseFace
+ * replaces the active face, and fillAdvances / checkShaping overwrite the shared
+ * input staging bytes (stage font bytes again before the next parseFace). Pure
+ * JS + WebAssembly only: no Node built-ins, no host globals, no dynamic code
+ * generation, LF endings.
  */
 
 export const FONT_CORE_NAMESPACE = 'font';
@@ -168,6 +173,72 @@ function adapterError(message, code, details = undefined) {
   return new FontCoreAdapterError(message, code, details);
 }
 
+const MAX_U32 = 0xffffffff;
+const MAX_CODE_POINT = 0x10ffff;
+const MAX_STAGE_CODE_POINTS = Math.floor(MAX_U32 / 4);
+
+const CORE_CODE_MAP = Object.freeze({
+  INVALID_OPTIONS: FONT_CORE_ERROR.INVALID_OPTIONS,
+  INVALID_SOURCE: FONT_CORE_ERROR.INVALID_SOURCE,
+  INJECTION_CONFLICT: FONT_CORE_ERROR.INJECTION_CONFLICT,
+  INVALID_EXPORTS: FONT_CORE_ERROR.INVALID_EXPORTS,
+  MISSING_EXPORTS: FONT_CORE_ERROR.MISSING_EXPORTS,
+  CORE_PROBES_MISSING: FONT_CORE_ERROR.CORE_PROBES_MISSING,
+  CORE_PROBE_FAILED: FONT_CORE_ERROR.CORE_PROBE_FAILED,
+  CORE_ABI_VERSION_MISMATCH: FONT_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
+  CAPABILITIES_INVALID: FONT_CORE_ERROR.CAPABILITIES_INVALID,
+  CAPABILITY_MISSING: FONT_CORE_ERROR.CAPABILITY_UNSUPPORTED,
+  MEMORY_INVALID: FONT_CORE_ERROR.MEMORY_INVALID,
+  MEMORY_MISMATCH: FONT_CORE_ERROR.MEMORY_MISMATCH,
+  MEMORY_OUT_OF_BOUNDS: FONT_CORE_ERROR.MEMORY_OUT_OF_BOUNDS,
+  MEMORY_ALIGNMENT: FONT_CORE_ERROR.MEMORY_ALIGNMENT,
+  DISPOSED: FONT_CORE_ERROR.DISPOSED,
+  INVALID_INPUT_LENGTH: FONT_CORE_ERROR.INVALID_INPUT_LENGTH,
+  INPUT_CAPACITY: FONT_CORE_ERROR.INPUT_CAPACITY_SHORT,
+  INVALID_FACE_INDEX: FONT_CORE_ERROR.INVALID_FACE_INDEX,
+  INVALID_FONT_SIZE: FONT_CORE_ERROR.INVALID_FONT_SIZE,
+  INVALID_CODE_POINT: FONT_CORE_ERROR.INVALID_CODE_POINT,
+  INVALID_ARGUMENT: FONT_CORE_ERROR.INVALID_ARGUMENT,
+  INVALID_RESULT: FONT_CORE_ERROR.INVALID_RESULT,
+  INVALID_NATIVE_RETURN: FONT_CORE_ERROR.INVALID_RESULT,
+  EXPORT_CALL_FAILED: FONT_CORE_ERROR.EXPORT_CALL_FAILED,
+  NATIVE_CALL_FAILED: FONT_CORE_ERROR.EXPORT_CALL_FAILED,
+  INVALID_FONT_BYTES: FONT_CORE_ERROR.INVALID_ARGUMENT,
+  INVALID_OUTPUT: FONT_CORE_ERROR.INVALID_ARGUMENT,
+  PARSE_FAILED: FONT_CORE_ERROR.PARSE_FAILED,
+  GLYPH_BBOX_FAILED: FONT_CORE_ERROR.GLYPH_BBOX_FAILED,
+  CHECK_SHAPING_FAILED: FONT_CORE_ERROR.CHECK_SHAPING_FAILED,
+  FILL_ADVANCES_FAILED: FONT_CORE_ERROR.FILL_ADVANCES_FAILED,
+});
+
+function coreFail(key, text, details) {
+  throw adapterError(`font-core-adapter: ${text}`, CORE_CODE_MAP[key], details);
+}
+
+// ---------------------------------------------------------------------------
+// Shared primitives (also exposed to sibling adapters through internals)
+// ---------------------------------------------------------------------------
+
+function isObjectLike(value) {
+  return Boolean(value) && (typeof value === 'object' || typeof value === 'function');
+}
+
+function present(value) {
+  return value !== undefined && value !== null;
+}
+
+function readProp(target, key) {
+  try {
+    return { ok: true, value: target[key] };
+  } catch (error) {
+    return { ok: false, error };
+  }
+}
+
+function hasOwnEntry(entries, key) {
+  return Object.prototype.hasOwnProperty.call(entries, key);
+}
+
 function errorText(error) {
   try {
     if (error && error.message !== undefined) return String(error.message);
@@ -190,339 +261,115 @@ function describeValue(value) {
   }
 }
 
-function isObjectLike(value) {
-  return Boolean(value) && (typeof value === 'object' || typeof value === 'function');
-}
-
-function present(value) {
-  return value !== undefined && value !== null;
-}
-
-function readProp(target, key) {
-  try {
-    return { ok: true, value: target[key] };
-  } catch (error) {
-    return { ok: false, error };
-  }
-}
-
-function hasEntry(entries, key) {
-  return Object.prototype.hasOwnProperty.call(entries, key);
-}
-
-const MAX_U32 = 0xffffffff;
-const MAX_CODE_POINT = 0x10ffff;
-const MAX_STAGE_CODE_POINTS = Math.floor(MAX_U32 / 4);
-
-// ---------------------------------------------------------------------------
-// Memory and pointer helpers (always re-read memory.buffer after wasm calls)
-// ---------------------------------------------------------------------------
-
 function isArrayBufferLike(buffer) {
   if (!buffer || typeof buffer !== 'object') return false;
   try {
     const tag = Object.prototype.toString.call(buffer);
     if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
     const length = buffer.byteLength;
-    return typeof length === 'number' && Number.isFinite(length) && length > 0;
+    return typeof length === 'number' && Number.isFinite(length) && length >= 0;
   } catch (_error) {
     return false;
   }
 }
 
-function validateMemoryLike(memory, source) {
-  if (!isObjectLike(memory)) {
-    throw adapterError(
-      `font-core-adapter: memory from ${source} must be a WebAssembly memory-like object`,
-      FONT_CORE_ERROR.MEMORY_INVALID,
-      { source, reason: 'not-object' },
-    );
-  }
-  if (ArrayBuffer.isView(memory) || isArrayBufferLike(memory)) {
-    throw adapterError(
-      `font-core-adapter: memory from ${source} must expose .buffer, not be a bare buffer or view`,
-      FONT_CORE_ERROR.MEMORY_INVALID,
-      { source, reason: 'not-memory' },
-    );
-  }
-  const res = readProp(memory, 'buffer');
-  if (!res.ok) {
-    throw adapterError(
-      `font-core-adapter: memory.buffer getter from ${source} threw: ${errorText(res.error)}`,
-      FONT_CORE_ERROR.MEMORY_INVALID,
-      { source, reason: 'buffer-getter', cause: res.error },
-    );
-  }
-  if (!isArrayBufferLike(res.value)) {
-    throw adapterError(
-      `font-core-adapter: memory.buffer from ${source} must be a non-empty ArrayBuffer or SharedArrayBuffer`,
-      FONT_CORE_ERROR.MEMORY_INVALID,
-      { source, reason: 'invalid-buffer' },
-    );
-  }
-  return memory;
+function isNonEmptyArrayBufferLike(buffer) {
+  return isArrayBufferLike(buffer) && buffer.byteLength > 0;
 }
 
-function readMemoryBuffer(memory) {
-  const res = readProp(memory, 'buffer');
-  if (!res.ok) {
-    throw adapterError(
-      `font-core-adapter: memory.buffer getter threw: ${errorText(res.error)}`,
-      FONT_CORE_ERROR.MEMORY_INVALID,
-      { reason: 'buffer-getter', cause: res.error },
-    );
-  }
-  if (!isArrayBufferLike(res.value)) {
-    throw adapterError(
-      'font-core-adapter: memory.buffer is not a non-empty ArrayBuffer or SharedArrayBuffer',
-      FONT_CORE_ERROR.MEMORY_INVALID,
-      { reason: 'invalid-buffer' },
-    );
-  }
-  return res.value;
+function isByteSource(value) {
+  return value instanceof Uint8Array
+    || value instanceof ArrayBuffer
+    || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
+    || (ArrayBuffer.isView(value) && !(value instanceof DataView));
 }
 
-function assertMemoryRange(memory, pointer, byteLength, target, alignment = 1) {
-  if (byteLength === 0) return null;
-  const buffer = readMemoryBuffer(memory);
-  if (pointer === 0) {
-    throw adapterError(
-      `font-core-adapter: ${target} pointer is null for ${byteLength} bytes`,
-      FONT_CORE_ERROR.MEMORY_OUT_OF_BOUNDS,
-      { target, pointer, byteLength, reason: 'null-pointer' },
-    );
+function normalizeCodePointValue(value) {
+  if (typeof value === 'string' && value.length > 0) {
+    const points = Array.from(value);
+    if (points.length !== 1) return -1;
+    const cp = points[0].codePointAt(0);
+    return cp !== undefined && cp <= MAX_CODE_POINT ? cp : -1;
   }
-  if (alignment > 1 && pointer % alignment !== 0) {
-    throw adapterError(
-      `font-core-adapter: ${target} pointer ${pointer} is not ${alignment}-byte aligned`,
-      FONT_CORE_ERROR.MEMORY_ALIGNMENT,
-      { target, pointer, alignment },
-    );
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_CODE_POINT) {
+    return value;
   }
-  const end = pointer + byteLength;
-  if (!Number.isSafeInteger(end) || end > buffer.byteLength) {
-    throw adapterError(
-      `font-core-adapter: ${target} range [${pointer}, ${end}) exceeds memory size ${buffer.byteLength}`,
-      FONT_CORE_ERROR.MEMORY_OUT_OF_BOUNDS,
-      { target, pointer, byteLength, end, memoryByteLength: buffer.byteLength },
-    );
-  }
-  return buffer;
+  return -1;
 }
 
-function readOutputFloats(memory, pointer, count, exportName) {
-  if (count === 0) return new Float32Array(0);
-  const byteLength = count * 4;
-  const buffer = assertMemoryRange(memory, pointer, byteLength, 'output', 4);
-  const dv = new DataView(buffer, pointer, byteLength);
-  const values = new Float32Array(count);
-  for (let i = 0; i < count; i += 1) {
-    const value = dv.getFloat32(i * 4, true);
-    if (!Number.isFinite(value)) {
-      throw adapterError(
-        `font-core-adapter: ${exportName} output[${i}] is not finite`,
-        FONT_CORE_ERROR.INVALID_RESULT,
-        { exportName, index: i },
-      );
-    }
-    values[i] = value;
-  }
-  return values;
-}
-
-// ---------------------------------------------------------------------------
-// Value normalization and result checks
-// ---------------------------------------------------------------------------
-
-function toU32Result(value, exportName) {
-  if (typeof value !== 'number' || !Number.isInteger(value)
-    || value < -0x80000000 || value > MAX_U32) {
-    throw adapterError(
-      `font-core-adapter: ${exportName}() returned a non-u32 result (${describeValue(value)})`,
-      FONT_CORE_ERROR.INVALID_RESULT,
-      { exportName, result: typeof value === 'number' && Number.isFinite(value) ? value : undefined },
-    );
-  }
-  return value >>> 0;
-}
-
-function toI32Result(value, exportName) {
-  if (typeof value !== 'number' || !Number.isInteger(value)
-    || value < -0x80000000 || value > MAX_U32) {
-    throw adapterError(
-      `font-core-adapter: ${exportName}() returned a non-i32 result (${describeValue(value)})`,
-      FONT_CORE_ERROR.INVALID_RESULT,
-      { exportName, result: typeof value === 'number' && Number.isFinite(value) ? value : undefined },
-    );
-  }
-  return value | 0;
-}
-
-function toFiniteNumber(value, exportName) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw adapterError(
-      `font-core-adapter: ${exportName}() returned a non-finite number (${describeValue(value)})`,
-      FONT_CORE_ERROR.INVALID_RESULT,
-      { exportName },
-    );
-  }
-  return value;
-}
-
-function normalizeInputByteLength(value, label = 'byteLength') {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_U32) {
-    throw adapterError(
-      `font-core-adapter: ${label} must be a uint32 integer, got ${describeValue(value)}`,
-      FONT_CORE_ERROR.INVALID_INPUT_LENGTH,
-      { label, value: typeof value === 'number' && Number.isFinite(value) ? value : undefined },
-    );
-  }
-  return value;
-}
-
-function normalizeFaceIndex(value) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_U32) {
-    throw adapterError(
-      `font-core-adapter: faceIndex must be a uint32 integer, got ${describeValue(value)}`,
-      FONT_CORE_ERROR.INVALID_FACE_INDEX,
-      { faceIndex: typeof value === 'number' && Number.isFinite(value) ? value : undefined },
-    );
-  }
-  return value >>> 0;
-}
-
-function normalizeFontSize(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    throw adapterError(
-      `font-core-adapter: fontSizePx must be a positive finite number, got ${describeValue(value)}`,
-      FONT_CORE_ERROR.INVALID_FONT_SIZE,
-      { fontSizePx: typeof value === 'number' && Number.isFinite(value) ? value : undefined },
-    );
-  }
-  const rounded = Math.fround(value);
-  if (!Number.isFinite(rounded) || rounded <= 0) {
-    throw adapterError(
-      `font-core-adapter: fontSizePx ${value} is not representable as a positive f32`,
-      FONT_CORE_ERROR.INVALID_FONT_SIZE,
-      { fontSizePx: value },
-    );
-  }
-  return rounded;
-}
-
-function normalizeCodePoint(value, label = 'codePoint') {
+function normalizeCodePointStrict(value, label = 'codePoint', fail = coreFail) {
   if (typeof value === 'string') {
     let chars;
     try {
       chars = Array.from(value);
     } catch (error) {
-      throw adapterError(
-        `font-core-adapter: ${label} string could not be read: ${errorText(error)}`,
-        FONT_CORE_ERROR.INVALID_CODE_POINT,
-        { label, cause: error },
-      );
+      fail('INVALID_CODE_POINT', `${label} string could not be read: ${errorText(error)}`, { label, cause: error });
     }
     if (chars.length !== 1) {
-      throw adapterError(
-        `font-core-adapter: ${label} string must contain exactly one code point, got ${describeValue(value)}`,
-        FONT_CORE_ERROR.INVALID_CODE_POINT,
-        { label, reason: 'string-not-single-code-point' },
-      );
+      fail('INVALID_CODE_POINT', `${label} string must contain exactly one code point, got ${describeValue(value)}`, { label, reason: 'string-not-single-code-point' });
     }
     const cp = chars[0].codePointAt(0);
     if (cp === undefined || cp > MAX_CODE_POINT) {
-      throw adapterError(
-        `font-core-adapter: ${label} string does not encode a valid code point`,
-        FONT_CORE_ERROR.INVALID_CODE_POINT,
-        { label, reason: 'string-code-point-invalid' },
-      );
+      fail('INVALID_CODE_POINT', `${label} string does not encode a valid code point`, { label, reason: 'string-code-point-invalid' });
     }
     return cp;
   }
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= MAX_CODE_POINT) {
     return value >>> 0;
   }
-  throw adapterError(
-    `font-core-adapter: invalid ${label} ${describeValue(value)}`,
-    FONT_CORE_ERROR.INVALID_CODE_POINT,
-    { label, value: typeof value === 'number' && Number.isFinite(value) ? value : undefined },
-  );
+  fail('INVALID_CODE_POINT', `invalid ${label} ${describeValue(value)}`, {
+    label,
+    value: typeof value === 'number' && Number.isFinite(value) ? value : undefined,
+  });
+  return 0;
 }
 
-function collectCodePoints(input, label) {
+function collectCodePoints(input, label, fail = coreFail) {
   if (typeof input === 'string') {
     const cps = [];
     for (const ch of input) {
       const cp = ch.codePointAt(0);
       if (cp === undefined || cp > MAX_CODE_POINT) {
-        throw adapterError(
-          `font-core-adapter: ${label} contains an invalid code point`,
-          FONT_CORE_ERROR.INVALID_CODE_POINT,
-          { label, index: cps.length },
-        );
+        fail('INVALID_CODE_POINT', `${label} contains an invalid code point`, { label, index: cps.length });
       }
       cps.push(cp);
       if (cps.length > MAX_STAGE_CODE_POINTS) {
-        throw adapterError(
-          `font-core-adapter: ${label} exceeds the uint32 staged byte limit`,
-          FONT_CORE_ERROR.INVALID_INPUT_LENGTH,
-          { label, max: MAX_STAGE_CODE_POINTS },
-        );
+        fail('INVALID_INPUT_LENGTH', `${label} exceeds the uint32 staged byte limit`, { label, max: MAX_STAGE_CODE_POINTS });
       }
     }
     return cps;
   }
   if (input === null || input === undefined) {
-    throw adapterError(
-      `font-core-adapter: ${label} must be a string or iterable of code points`,
-      FONT_CORE_ERROR.INVALID_CODE_POINT,
-      { label, reason: 'not-iterable' },
-    );
+    fail('INVALID_CODE_POINT', `${label} must be a string or iterable of code points`, { label, reason: 'not-iterable' });
   }
   let iteratorFn;
   try {
     iteratorFn = input[Symbol.iterator];
   } catch (error) {
-    throw adapterError(
-      `font-core-adapter: reading ${label}[Symbol.iterator] threw: ${errorText(error)}`,
-      FONT_CORE_ERROR.INVALID_CODE_POINT,
-      { label, cause: error },
-    );
+    fail('INVALID_CODE_POINT', `reading ${label}[Symbol.iterator] threw: ${errorText(error)}`, { label, cause: error });
   }
   if (typeof iteratorFn !== 'function') {
-    throw adapterError(
-      `font-core-adapter: ${label} must be a string or iterable of code points`,
-      FONT_CORE_ERROR.INVALID_CODE_POINT,
-      { label, reason: 'not-iterable' },
-    );
+    fail('INVALID_CODE_POINT', `${label} must be a string or iterable of code points`, { label, reason: 'not-iterable' });
   }
   const cps = [];
   let index = 0;
   try {
     for (const item of input) {
-      const cp = normalizeCodePoint(item, `${label}[${index}]`);
+      const cp = normalizeCodePointStrict(item, `${label}[${index}]`, fail);
       cps.push(cp);
       index += 1;
       if (cps.length > MAX_STAGE_CODE_POINTS) {
-        throw adapterError(
-          `font-core-adapter: ${label} exceeds the uint32 staged byte limit`,
-          FONT_CORE_ERROR.INVALID_INPUT_LENGTH,
-          { label, max: MAX_STAGE_CODE_POINTS },
-        );
+        fail('INVALID_INPUT_LENGTH', `${label} exceeds the uint32 staged byte limit`, { label, max: MAX_STAGE_CODE_POINTS });
       }
     }
   } catch (error) {
-    if (error instanceof FontCoreAdapterError) throw error;
-    throw adapterError(
-      `font-core-adapter: iterating ${label} failed: ${errorText(error)}`,
-      FONT_CORE_ERROR.INVALID_CODE_POINT,
-      { label, cause: error },
-    );
+    if (error && typeof error === 'object' && error.name === 'FontCoreAdapterError') throw error;
+    fail('INVALID_CODE_POINT', `iterating ${label} failed: ${errorText(error)}`, { label, cause: error });
   }
   return cps;
 }
 
-function toByteView(value, label = 'bytes') {
+function toByteView(value, label, fail = coreFail) {
   try {
     if (ArrayBuffer.isView(value)) {
       return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
@@ -532,47 +379,287 @@ function toByteView(value, label = 'bytes') {
       return new Uint8Array(value);
     }
   } catch (error) {
-    throw adapterError(
-      `font-core-adapter: ${label} could not be read: ${errorText(error)}`,
-      FONT_CORE_ERROR.INVALID_ARGUMENT,
-      { argument: label, cause: error },
-    );
+    fail('INVALID_ARGUMENT', `${label} could not be read: ${errorText(error)}`, { argument: label, cause: error });
   }
-  throw adapterError(
-    `font-core-adapter: ${label} must be a Uint8Array, ArrayBuffer, SharedArrayBuffer, or ArrayBuffer view`,
-    FONT_CORE_ERROR.INVALID_ARGUMENT,
-    { argument: label, type: typeof value },
-  );
+  fail('INVALID_ARGUMENT', `${label} must be a Uint8Array, ArrayBuffer, SharedArrayBuffer, or ArrayBuffer view`, { argument: label, type: typeof value });
+  return null;
 }
 
-const PARSE_STATUS_REASONS = Object.freeze({
-  1: 'unknown-magic',
-  2: 'face-index-out-of-bounds',
-  3: 'malformed-font',
-  4: 'no-head-table',
-  5: 'no-hhea-table',
-  6: 'no-maxp-table',
-  7: 'invalid-font-size',
-  8: 'zero-units-per-em',
-  9: 'unsupported-cmap-format',
-});
+function toByteViewSnapshot(value, label, fail) {
+  const isBytes = isByteSource(value);
+  if (!isBytes) {
+    fail('INVALID_FONT_BYTES', `${label} must be a Uint8Array, ArrayBuffer, or ArrayBufferView`, { label, type: typeof value });
+  }
+  try {
+    let view;
+    if (value instanceof ArrayBuffer || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
+      view = new Uint8Array(value);
+    } else {
+      view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
+  } catch (error) {
+    fail('INVALID_FONT_BYTES', `${label} could not be copied (detached or unreadable buffer): ${errorText(error)}`, { label, reason: 'unreadable-buffer', cause: error });
+    return null;
+  }
+}
+
+function readEnumerableKeys(exportsObj, fail, text) {
+  try {
+    return Object.keys(exportsObj);
+  } catch (error) {
+    fail('INVALID_EXPORTS', `${text}: ${errorText(error)}`, { cause: error });
+    return null;
+  }
+}
 
 function parseStatusReason(code) {
-  return PARSE_STATUS_REASONS[code] || 'unknown';
+  switch (code) {
+    case 1: return 'unknown-magic';
+    case 2: return 'face-index-out-of-bounds';
+    case 3: return 'malformed-font';
+    case 4: return 'no-head-table';
+    case 5: return 'no-hhea-table';
+    case 6: return 'no-maxp-table';
+    case 7: return 'invalid-font-size';
+    case 8: return 'zero-units-per-em';
+    case 9: return 'unsupported-cmap-format';
+    default: return 'unknown';
+  }
 }
 
-const BBOX_STATUS_REASONS = Object.freeze({
-  1: 'no-face',
-  2: 'no-glyph',
-  3: 'no-outline',
-});
+function glyphBBoxReason(code) {
+  switch (code) {
+    case 1: return 'no-face';
+    case 2: return 'no-glyph';
+    case 3: return 'no-outline';
+    default: return 'unknown';
+  }
+}
 
-function bboxStatusReason(code) {
-  return BBOX_STATUS_REASONS[code] || 'unknown';
+function shapingReasonForCode(code) {
+  if (code === FONT_CORE_SHAPING.OK) return 'ok';
+  if (code === FONT_CORE_SHAPING.UNSUPPORTED_LIGATURE) return 'unsupported-ligature';
+  if (code === FONT_CORE_SHAPING.UNSUPPORTED_CONTEXTUAL) return 'unsupported-contextual';
+  return 'unknown';
 }
 
 // ---------------------------------------------------------------------------
-// Injection option parsing and binding validation
+// Shared binding validation rules (core adapter + authority + shaper surfaces)
+// ---------------------------------------------------------------------------
+
+function readOptionValues(options, keys, fail) {
+  const entries = {};
+  for (const key of keys) {
+    const res = readProp(options, key);
+    if (!res.ok) {
+      fail('INVALID_OPTIONS', `options.${key} getter threw: ${errorText(res.error)}`, { key, cause: res.error });
+    }
+    if (present(res.value)) entries[key] = res.value;
+  }
+  return entries;
+}
+
+function validateMemoryShape(memory, source, fail) {
+  if (!isObjectLike(memory)) {
+    fail('MEMORY_INVALID', `memory from ${source} must be a WebAssembly memory-like object`, { source, reason: 'not-object' });
+  }
+  if (ArrayBuffer.isView(memory) || isArrayBufferLike(memory)) {
+    fail('MEMORY_INVALID', `memory from ${source} must expose .buffer, not be a bare buffer or view`, { source, reason: 'not-memory' });
+  }
+  const res = readProp(memory, 'buffer');
+  if (!res.ok) {
+    fail('MEMORY_INVALID', `memory.buffer getter from ${source} threw: ${errorText(res.error)}`, { source, reason: 'buffer-getter', cause: res.error });
+  }
+  if (!isNonEmptyArrayBufferLike(res.value)) {
+    fail('MEMORY_INVALID', `memory.buffer from ${source} must be a non-empty ArrayBuffer or SharedArrayBuffer`, { source, reason: 'invalid-buffer' });
+  }
+  return memory;
+}
+
+function validateCapabilityMask(raw, source, fail) {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > MAX_U32) {
+    fail('CAPABILITIES_INVALID', `${source} provided an invalid capability mask (${describeValue(raw)})`, {
+      source,
+      reason: 'not-u32',
+      capabilities: typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined,
+    });
+  }
+  const mask = raw >>> 0;
+  if ((mask & FONT_CORE_CAPABILITY.RESERVED) !== 0) {
+    fail('CAPABILITIES_INVALID', `${source} set reserved capability bit 0 (mask ${mask})`, {
+      source,
+      reason: 'reserved-bit',
+      mask,
+      capabilities: mask,
+    });
+  }
+  const unknownBits = (mask & ~FONT_CORE_KNOWN_CAPABILITIES) >>> 0;
+  if (unknownBits !== 0) {
+    fail('CAPABILITIES_INVALID', `${source} set unknown capability bits (mask ${mask}, unknown ${unknownBits})`, {
+      source,
+      reason: 'unknown-bits',
+      mask,
+      capabilities: mask,
+      unknownBits,
+    });
+  }
+  if ((mask & FONT_CORE_CAPABILITY.FONT) === 0) {
+    fail('CAPABILITY_MISSING', `${source} does not advertise the font namespace capability (mask ${mask}, need bit ${FONT_CORE_CAPABILITY.FONT})`, {
+      source,
+      mask,
+      capabilities: mask,
+      requiredBit: FONT_CORE_CAPABILITY.FONT,
+      namespace: FONT_CORE_NAMESPACE,
+    });
+  }
+  return mask;
+}
+
+function extractCapabilityMaskValue(value, source, fail) {
+  if (typeof value === 'number') return value;
+  if (isObjectLike(value)) {
+    const res = readProp(value, 'mask');
+    if (!res.ok) {
+      fail('CAPABILITIES_INVALID', `${source}.mask getter threw: ${errorText(res.error)}`, {
+        source,
+        reason: 'mask-getter',
+        cause: res.error,
+      });
+    }
+    if (typeof res.value === 'number') return res.value;
+  }
+  return value;
+}
+
+function flattenCapabilityValues(value, source, out) {
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      flattenCapabilityValues(value[i], `${source}[${i}]`, out);
+    }
+    return;
+  }
+  out.push({ value, source });
+}
+
+function validateWrapperCapabilityMasks(entries, exportMask, fail) {
+  let wrapperMask = null;
+  let wrapperSource = null;
+  for (const entry of entries) {
+    const raw = extractCapabilityMaskValue(entry.value, entry.source, fail);
+    const mask = validateCapabilityMask(raw, entry.source, fail);
+    if (wrapperMask === null) {
+      wrapperMask = mask;
+      wrapperSource = entry.source;
+    } else if (wrapperMask !== mask) {
+      fail('CAPABILITIES_INVALID', `injected capability masks disagree (${wrapperSource} mask ${wrapperMask} vs ${entry.source} mask ${mask})`, {
+        source: entry.source,
+        reason: 'disagree',
+        expected: wrapperMask,
+        actual: mask,
+        sources: [wrapperSource, entry.source],
+      });
+    }
+  }
+  if (exportMask !== null && wrapperMask !== null && exportMask !== wrapperMask) {
+    fail('CAPABILITIES_INVALID', `injected capability mask ${wrapperMask} from ${wrapperSource} disagrees with air_core_capabilities() mask ${exportMask}`, {
+      source: wrapperSource,
+      reason: 'mismatch',
+      expected: exportMask,
+      actual: wrapperMask,
+    });
+  }
+  return wrapperMask;
+}
+
+function readCoreProbeFunctions(exportsObj, source, fail) {
+  const abiRes = readProp(exportsObj, 'air_core_abi_version');
+  if (!abiRes.ok) {
+    fail('INVALID_EXPORTS', `exports.air_core_abi_version getter threw: ${errorText(abiRes.error)}`, {
+      exportName: 'air_core_abi_version',
+      source,
+      cause: abiRes.error,
+    });
+  }
+  const capsRes = readProp(exportsObj, 'air_core_capabilities');
+  if (!capsRes.ok) {
+    fail('INVALID_EXPORTS', `exports.air_core_capabilities getter threw: ${errorText(capsRes.error)}`, {
+      exportName: 'air_core_capabilities',
+      source,
+      cause: capsRes.error,
+    });
+  }
+  return { abi: abiRes.value, caps: capsRes.value };
+}
+
+function callCoreProbe(probeFn, exportName, exportsObj, fail, source) {
+  try {
+    return probeFn.call(exportsObj);
+  } catch (error) {
+    fail('CORE_PROBE_FAILED', `air_core_${exportName === 'air_core_abi_version' ? 'abi_version' : 'capabilities'}() threw: ${errorText(error)}`, {
+      probe: exportName,
+      source,
+      cause: error,
+    });
+    return undefined;
+  }
+}
+
+function validateCoreAbiVersion(coreAbi, source, fail) {
+  if (typeof coreAbi !== 'number' || !Number.isInteger(coreAbi) || coreAbi !== FONT_CORE_ABI_VERSION) {
+    fail('CORE_ABI_VERSION_MISMATCH', `core ABI version ${typeof coreAbi === 'number' ? String(coreAbi) : describeValue(coreAbi)} is unsupported (expected ${FONT_CORE_ABI_VERSION})`, {
+      expected: FONT_CORE_ABI_VERSION,
+      actual: typeof coreAbi === 'number' ? coreAbi : describeValue(coreAbi),
+      abiVersion: coreAbi,
+      source,
+    });
+  }
+}
+
+function readRequiredFunctionMap(exportsObj, source, requiredFunctions, fail, profile) {
+  if (profile === 'authority' && !isObjectLike(exportsObj)) {
+    fail('INVALID_EXPORTS', 'exports must be a wasm exports object', { type: typeof exportsObj });
+  }
+  const fns = {};
+  const missing = [];
+  for (const name of requiredFunctions) {
+    const res = readProp(exportsObj, name);
+    if (!res.ok) {
+      fail('INVALID_EXPORTS', `exports.${name} getter threw: ${errorText(res.error)}`, {
+        exportName: name,
+        source,
+        cause: res.error,
+      });
+    }
+    if (typeof res.value !== 'function') missing.push(name);
+    else fns[name] = res.value;
+  }
+  if (missing.length > 0) {
+    const text = profile === 'authority'
+      ? `font-shaper wasm is missing required fs_* exports: ${missing.join(', ')}`
+      : `wasm module is missing required font-shaper exports: ${missing.join(', ')}`;
+    fail('MISSING_EXPORTS', text, { missing, source });
+  }
+  return fns;
+}
+
+function validateExportsPresenceLenient(exportsObj, requiredFunctions) {
+  const requiredExports = ['memory', ...requiredFunctions];
+  if (!exportsObj || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')) {
+    return { ok: false, missing: [...requiredExports] };
+  }
+  const missing = [];
+  if (!exportsObj.memory || !exportsObj.memory.buffer) missing.push('memory');
+  for (const name of requiredFunctions) {
+    if (typeof exportsObj[name] !== 'function') missing.push(name);
+  }
+  return { ok: missing.length === 0, missing };
+}
+
+// ---------------------------------------------------------------------------
+// Core adapter profile: option tables, binding validation, adapter surface
 // ---------------------------------------------------------------------------
 
 const CORE_INJECTION_KEYS = Object.freeze(['fontCore', 'core', 'unifiedCore']);
@@ -616,142 +703,145 @@ const FOREIGN_NAMESPACE_PREFIXES = Object.freeze([
   'air_render_',
 ]);
 
-function readOptionEntries(options) {
-  const entries = {};
-  for (const key of ALL_OPTION_KEYS) {
-    const res = readProp(options, key);
-    if (!res.ok) {
-      throw adapterError(
-        `font-core-adapter: options.${key} getter threw: ${errorText(res.error)}`,
-        FONT_CORE_ERROR.INVALID_OPTIONS,
-        { key, cause: res.error },
-      );
-    }
-    if (present(res.value)) entries[key] = res.value;
-  }
-  return entries;
-}
-
-function looksLikeRawFontExports(value) {
-  if (!isObjectLike(value) || Array.isArray(value)) return false;
-  let keys;
-  try {
-    keys = Object.keys(value);
-  } catch (error) {
-    throw adapterError(
-      `font-core-adapter: exports keys could not be read: ${errorText(error)}`,
-      FONT_CORE_ERROR.INVALID_EXPORTS,
-      { cause: error },
-    );
-  }
+function looksLikeRawFontExports(value, mode, fail) {
+  if (!isObjectLike(value) || Array.isArray(value) || isByteSource(value)) return false;
+  const keys = readEnumerableKeys(value, fail, 'exports keys could not be read');
+  if (mode.requireNoExportsKey && keys.includes('exports')) return false;
   return keys.some((key) => key.startsWith('fs_')
-    || FOREIGN_NAMESPACE_PREFIXES.some((prefix) => key.startsWith(prefix)));
+    || (mode.includeForeignPrefixes && FOREIGN_NAMESPACE_PREFIXES.some((prefix) => key.startsWith(prefix))));
 }
 
-function readWrapperField(value, field, key, errorCode) {
-  const res = readProp(value, field);
+function exportsHaveCorePrefixes(exportsObj, fail) {
+  const keys = readEnumerableKeys(exportsObj, fail, 'exports keys could not be read');
+  return keys.some((key) => FOREIGN_NAMESPACE_PREFIXES.some((prefix) => key.startsWith(prefix)));
+}
+
+function readWrapperMemoryStrict(value, key, fail) {
+  const res = readProp(value, 'memory');
   if (!res.ok) {
-    throw adapterError(
-      `font-core-adapter: ${key}.${field} getter threw: ${errorText(res.error)}`,
-      errorCode,
-      { source: `${key}.${field}`, cause: res.error },
-    );
+    fail('MEMORY_INVALID', `${key}.memory getter threw: ${errorText(res.error)}`, { source: `${key}.memory`, cause: res.error });
   }
   return res.value;
 }
 
-function readWrapperCapabilities(value, key) {
-  const capsRes = readProp(value, 'capabilities');
-  if (!capsRes.ok) {
-    throw adapterError(
-      `font-core-adapter: ${key}.capabilities getter threw: ${errorText(capsRes.error)}`,
-      FONT_CORE_ERROR.CAPABILITIES_INVALID,
-      { source: `${key}.capabilities`, cause: capsRes.error },
-    );
+function readWrapperMemoryAuthority(value, key, fail) {
+  const res = readProp(value, 'memory');
+  if (!res.ok) {
+    fail('MEMORY_INVALID', `${key}.memory getter threw: ${errorText(res.error)}`, { reason: 'wrapper-memory-getter', source: key, cause: res.error });
   }
-  if (present(capsRes.value)) return capsRes.value;
-  const altRes = readProp(value, 'airCoreCapabilities');
-  if (!altRes.ok) {
-    throw adapterError(
-      `font-core-adapter: ${key}.airCoreCapabilities getter threw: ${errorText(altRes.error)}`,
-      FONT_CORE_ERROR.CAPABILITIES_INVALID,
-      { source: `${key}.airCoreCapabilities`, cause: altRes.error },
-    );
-  }
-  return altRes.value;
+  return present(res.value) ? res.value : undefined;
 }
 
-function extractCandidate(entry) {
+function readWrapperCapabilitiesStrict(value, key, fail) {
+  const capsRes = readProp(value, 'capabilities');
+  if (!capsRes.ok) {
+    fail('CAPABILITIES_INVALID', `${key}.capabilities getter threw: ${errorText(capsRes.error)}`, { source: `${key}.capabilities`, cause: capsRes.error });
+  }
+  if (present(capsRes.value)) return [{ source: `${key}.capabilities`, value: capsRes.value }];
+  const altRes = readProp(value, 'airCoreCapabilities');
+  if (!altRes.ok) {
+    fail('CAPABILITIES_INVALID', `${key}.airCoreCapabilities getter threw: ${errorText(altRes.error)}`, { source: `${key}.airCoreCapabilities`, cause: altRes.error });
+  }
+  if (present(altRes.value)) return [{ source: `${key}.capabilities`, value: altRes.value }];
+  return [];
+}
+
+function readWrapperCapabilitiesAuthority(value, key, fail) {
+  const out = [];
+  for (const field of ['capabilities', 'airCoreCapabilities']) {
+    const res = readProp(value, field);
+    if (!res.ok) {
+      fail('CAPABILITIES_INVALID', `${key}.${field} getter threw: ${errorText(res.error)}`, { source: `${key}.${field}`, cause: res.error });
+    }
+    if (present(res.value)) out.push({ source: `${key}.${field}`, value: res.value });
+  }
+  return out;
+}
+
+function extractBindingCandidate(entry, mode, fail) {
   const { key, value } = entry;
   if (!isObjectLike(value)) {
-    throw adapterError(
-      `font-core-adapter: ${key} is not an exports table, wasm instance, or { exports, memory } binding`,
-      FONT_CORE_ERROR.INVALID_EXPORTS,
-      { source: key, type: typeof value },
-    );
+    if (mode.strict) {
+      fail('INVALID_EXPORTS', `${key} is not an exports table, wasm instance, or { exports, memory } binding`, { source: key, type: typeof value });
+    } else {
+      fail('INVALID_EXPORTS', `${key} must be a wasm exports table, Instance, or { exports, memory } binding`, { source: key, type: typeof value });
+    }
   }
   const exportsRes = readProp(value, 'exports');
   if (!exportsRes.ok) {
-    throw adapterError(
-      `font-core-adapter: ${key}.exports getter threw: ${errorText(exportsRes.error)}`,
-      FONT_CORE_ERROR.INVALID_EXPORTS,
-      { source: key, cause: exportsRes.error },
-    );
+    fail('INVALID_EXPORTS', `${key}.exports getter threw: ${errorText(exportsRes.error)}`, { source: key, cause: exportsRes.error });
   }
-  if (present(exportsRes.value)) {
-    if (!isObjectLike(exportsRes.value)) {
-      throw adapterError(
-        `font-core-adapter: ${key}.exports is not an exports object`,
-        FONT_CORE_ERROR.INVALID_EXPORTS,
-        { source: key, reason: 'exports-not-object' },
-      );
+  if (mode.strict) {
+    if (present(exportsRes.value)) {
+      if (!isObjectLike(exportsRes.value)) {
+        fail('INVALID_EXPORTS', `${key}.exports is not an exports object`, { source: key, reason: 'exports-not-object' });
+      }
+      return {
+        key,
+        exports: exportsRes.value,
+        wrapper: true,
+        wrapperMemory: readWrapperMemoryStrict(value, key, fail),
+        wrapperCapabilities: readWrapperCapabilitiesStrict(value, key, fail),
+      };
     }
+    const instanceRes = readProp(value, 'instance');
+    if (!instanceRes.ok) {
+      fail('INVALID_EXPORTS', `${key}.instance getter threw: ${errorText(instanceRes.error)}`, { source: key, cause: instanceRes.error });
+    }
+    if (present(instanceRes.value)) {
+      if (!isObjectLike(instanceRes.value)) {
+        fail('INVALID_EXPORTS', `${key}.instance is not a wasm instance-like object`, { source: key, reason: 'instance-not-object' });
+      }
+      const nestedRes = readProp(instanceRes.value, 'exports');
+      if (!nestedRes.ok) {
+        fail('INVALID_EXPORTS', `${key}.instance.exports getter threw: ${errorText(nestedRes.error)}`, { source: key, cause: nestedRes.error });
+      }
+      if (present(nestedRes.value)) {
+        if (!isObjectLike(nestedRes.value)) {
+          fail('INVALID_EXPORTS', `${key}.instance.exports is not an exports object`, { source: key, reason: 'instance-exports-not-object' });
+        }
+        return {
+          key,
+          exports: nestedRes.value,
+          wrapper: true,
+          wrapperMemory: readWrapperMemoryStrict(value, key, fail),
+          wrapperCapabilities: readWrapperCapabilitiesStrict(value, key, fail),
+        };
+      }
+    }
+    return {
+      key,
+      exports: value,
+      wrapper: false,
+      wrapperMemory: undefined,
+      wrapperCapabilities: [],
+    };
+  }
+  if (isObjectLike(exportsRes.value)) {
     return {
       key,
       exports: exportsRes.value,
       wrapper: true,
-      wrapperMemory: readWrapperField(value, 'memory', key, FONT_CORE_ERROR.MEMORY_INVALID),
-      wrapperCapabilities: readWrapperCapabilities(value, key),
+      wrapperMemory: readWrapperMemoryAuthority(value, key, fail),
+      wrapperCapabilities: readWrapperCapabilitiesAuthority(value, key, fail),
     };
   }
   const instanceRes = readProp(value, 'instance');
   if (!instanceRes.ok) {
-    throw adapterError(
-      `font-core-adapter: ${key}.instance getter threw: ${errorText(instanceRes.error)}`,
-      FONT_CORE_ERROR.INVALID_EXPORTS,
-      { source: key, cause: instanceRes.error },
-    );
+    fail('INVALID_EXPORTS', `${key}.instance getter threw: ${errorText(instanceRes.error)}`, { source: key, cause: instanceRes.error });
   }
-  if (present(instanceRes.value)) {
-    if (!isObjectLike(instanceRes.value)) {
-      throw adapterError(
-        `font-core-adapter: ${key}.instance is not a wasm instance-like object`,
-        FONT_CORE_ERROR.INVALID_EXPORTS,
-        { source: key, reason: 'instance-not-object' },
-      );
-    }
+  if (isObjectLike(instanceRes.value)) {
     const nestedRes = readProp(instanceRes.value, 'exports');
     if (!nestedRes.ok) {
-      throw adapterError(
-        `font-core-adapter: ${key}.instance.exports getter threw: ${errorText(nestedRes.error)}`,
-        FONT_CORE_ERROR.INVALID_EXPORTS,
-        { source: key, cause: nestedRes.error },
-      );
+      fail('INVALID_EXPORTS', `${key}.instance.exports getter threw: ${errorText(nestedRes.error)}`, { source: key, cause: nestedRes.error });
     }
-    if (present(nestedRes.value)) {
-      if (!isObjectLike(nestedRes.value)) {
-        throw adapterError(
-          `font-core-adapter: ${key}.instance.exports is not an exports object`,
-          FONT_CORE_ERROR.INVALID_EXPORTS,
-          { source: key, reason: 'instance-exports-not-object' },
-        );
-      }
+    if (isObjectLike(nestedRes.value)) {
       return {
         key,
         exports: nestedRes.value,
         wrapper: true,
-        wrapperMemory: readWrapperField(value, 'memory', key, FONT_CORE_ERROR.MEMORY_INVALID),
-        wrapperCapabilities: readWrapperCapabilities(value, key),
+        wrapperMemory: readWrapperMemoryAuthority(value, key, fail),
+        wrapperCapabilities: readWrapperCapabilitiesAuthority(value, key, fail),
       };
     }
   }
@@ -760,201 +850,11 @@ function extractCandidate(entry) {
     exports: value,
     wrapper: false,
     wrapperMemory: undefined,
-    wrapperCapabilities: undefined,
+    wrapperCapabilities: [],
   };
 }
 
-function readRequiredFunctions(exportsObj, source) {
-  const fns = {};
-  const missing = [];
-  for (const name of FONT_CORE_REQUIRED_FUNCTIONS) {
-    const res = readProp(exportsObj, name);
-    if (!res.ok) {
-      throw adapterError(
-        `font-core-adapter: exports.${name} getter threw: ${errorText(res.error)}`,
-        FONT_CORE_ERROR.INVALID_EXPORTS,
-        { exportName: name, source, cause: res.error },
-      );
-    }
-    if (typeof res.value !== 'function') missing.push(name);
-    else fns[name] = res.value;
-  }
-  if (missing.length > 0) {
-    throw adapterError(
-      `font-core-adapter: wasm module is missing required font-shaper exports: ${missing.join(', ')}`,
-      FONT_CORE_ERROR.MISSING_EXPORTS,
-      { missing, source },
-    );
-  }
-  return fns;
-}
-
-function readCoreProbes(exportsObj, source) {
-  const abiRes = readProp(exportsObj, 'air_core_abi_version');
-  if (!abiRes.ok) {
-    throw adapterError(
-      `font-core-adapter: exports.air_core_abi_version getter threw: ${errorText(abiRes.error)}`,
-      FONT_CORE_ERROR.INVALID_EXPORTS,
-      { exportName: 'air_core_abi_version', source, cause: abiRes.error },
-    );
-  }
-  const capsRes = readProp(exportsObj, 'air_core_capabilities');
-  if (!capsRes.ok) {
-    throw adapterError(
-      `font-core-adapter: exports.air_core_capabilities getter threw: ${errorText(capsRes.error)}`,
-      FONT_CORE_ERROR.INVALID_EXPORTS,
-      { exportName: 'air_core_capabilities', source, cause: capsRes.error },
-    );
-  }
-  return { abi: abiRes.value, caps: capsRes.value };
-}
-
-function coreSurfacePresent(exportsObj, probes, source) {
-  if (present(probes.abi) || present(probes.caps)) return true;
-  let keys;
-  try {
-    keys = Object.keys(exportsObj);
-  } catch (error) {
-    throw adapterError(
-      `font-core-adapter: exports keys could not be read: ${errorText(error)}`,
-      FONT_CORE_ERROR.INVALID_EXPORTS,
-      { source, cause: error },
-    );
-  }
-  return keys.some((key) => FOREIGN_NAMESPACE_PREFIXES.some((prefix) => key.startsWith(prefix)));
-}
-
-function validateCapabilityMask(raw, source) {
-  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > MAX_U32) {
-    throw adapterError(
-      `font-core-adapter: ${source} provided an invalid capability mask (${describeValue(raw)})`,
-      FONT_CORE_ERROR.CAPABILITIES_INVALID,
-      { source, reason: 'not-u32', capabilities: typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined },
-    );
-  }
-  const mask = raw >>> 0;
-  if ((mask & FONT_CORE_CAPABILITY.RESERVED) !== 0) {
-    throw adapterError(
-      `font-core-adapter: ${source} set reserved capability bit 0 (mask ${mask})`,
-      FONT_CORE_ERROR.CAPABILITIES_INVALID,
-      { source, reason: 'reserved-bit', mask, capabilities: mask },
-    );
-  }
-  const unknownBits = (mask & ~FONT_CORE_KNOWN_CAPABILITIES) >>> 0;
-  if (unknownBits !== 0) {
-    throw adapterError(
-      `font-core-adapter: ${source} set unknown capability bits (mask ${mask}, unknown ${unknownBits})`,
-      FONT_CORE_ERROR.CAPABILITIES_INVALID,
-      { source, reason: 'unknown-bits', mask, capabilities: mask, unknownBits },
-    );
-  }
-  if ((mask & FONT_CORE_CAPABILITY.FONT) === 0) {
-    throw adapterError(
-      `font-core-adapter: ${source} does not advertise the font namespace capability (mask ${mask}, need bit ${FONT_CORE_CAPABILITY.FONT})`,
-      FONT_CORE_ERROR.CAPABILITY_UNSUPPORTED,
-      { source, mask, capabilities: mask, requiredBit: FONT_CORE_CAPABILITY.FONT },
-    );
-  }
-  return mask;
-}
-
-function validateUnifiedCoreSurface(exportsObj, source, probes) {
-  if (!coreSurfacePresent(exportsObj, probes, source)) {
-    return { coreAbiVersion: null, exportMask: null };
-  }
-  const missing = [];
-  if (typeof probes.abi !== 'function') missing.push('air_core_abi_version');
-  if (typeof probes.caps !== 'function') missing.push('air_core_capabilities');
-  if (missing.length > 0) {
-    throw adapterError(
-      `font-core-adapter: unified core surface is missing callable exports: ${missing.join(', ')}`,
-      FONT_CORE_ERROR.CORE_PROBES_MISSING,
-      { missing, source },
-    );
-  }
-  let coreAbi;
-  try {
-    coreAbi = probes.abi.call(exportsObj);
-  } catch (error) {
-    throw adapterError(
-      `font-core-adapter: air_core_abi_version() threw: ${errorText(error)}`,
-      FONT_CORE_ERROR.CORE_PROBE_FAILED,
-      { probe: 'air_core_abi_version', source, cause: error },
-    );
-  }
-  if (typeof coreAbi !== 'number' || !Number.isInteger(coreAbi) || coreAbi !== FONT_CORE_ABI_VERSION) {
-    throw adapterError(
-      `font-core-adapter: unsupported unified core ABI version ${describeValue(coreAbi)} (expected ${FONT_CORE_ABI_VERSION})`,
-      FONT_CORE_ERROR.CORE_ABI_VERSION_MISMATCH,
-      { expected: FONT_CORE_ABI_VERSION, actual: typeof coreAbi === 'number' ? coreAbi : describeValue(coreAbi), source },
-    );
-  }
-  let rawMask;
-  try {
-    rawMask = probes.caps.call(exportsObj);
-  } catch (error) {
-    throw adapterError(
-      `font-core-adapter: air_core_capabilities() threw: ${errorText(error)}`,
-      FONT_CORE_ERROR.CORE_PROBE_FAILED,
-      { probe: 'air_core_capabilities', source, cause: error },
-    );
-  }
-  const exportMask = validateCapabilityMask(rawMask, 'air_core_capabilities');
-  return { coreAbiVersion: coreAbi, exportMask };
-}
-
-function flattenCapabilityValues(value, source, out) {
-  if (Array.isArray(value)) {
-    for (let i = 0; i < value.length; i += 1) {
-      flattenCapabilityValues(value[i], `${source}[${i}]`, out);
-    }
-    return;
-  }
-  out.push({ value, source });
-}
-
-function readWrapperCapabilityMask(value, source) {
-  if (typeof value === 'number') return value;
-  if (isObjectLike(value)) {
-    const res = readProp(value, 'mask');
-    if (!res.ok) {
-      throw adapterError(
-        `font-core-adapter: ${source}.mask getter threw: ${errorText(res.error)}`,
-        FONT_CORE_ERROR.CAPABILITIES_INVALID,
-        { source, reason: 'mask-getter', cause: res.error },
-      );
-    }
-    if (typeof res.value === 'number') return res.value;
-  }
-  return value;
-}
-
-function validateWrapperCapabilities(entries, exportMask) {
-  let wrapperMask = null;
-  for (const entry of entries) {
-    const raw = readWrapperCapabilityMask(entry.value, entry.source);
-    const mask = validateCapabilityMask(raw, entry.source);
-    if (wrapperMask === null) {
-      wrapperMask = mask;
-    } else if (wrapperMask !== mask) {
-      throw adapterError(
-        `font-core-adapter: injected capabilities masks disagree (${wrapperMask} vs ${mask})`,
-        FONT_CORE_ERROR.CAPABILITIES_INVALID,
-        { source: entry.source, reason: 'disagree', expected: wrapperMask, actual: mask },
-      );
-    }
-  }
-  if (exportMask !== null && wrapperMask !== null && exportMask !== wrapperMask) {
-    throw adapterError(
-      `font-core-adapter: injected capabilities mask ${wrapperMask} disagrees with air_core_capabilities() mask ${exportMask}`,
-      FONT_CORE_ERROR.CAPABILITIES_INVALID,
-      { reason: 'mismatch', expected: exportMask, actual: wrapperMask },
-    );
-  }
-  return wrapperMask;
-}
-
-function resolveMemoryCandidates(memoryEntries) {
+function resolveMemoryCandidates(memoryEntries, fail, profile) {
   let memory = null;
   let memorySource = null;
   const seen = new Set();
@@ -964,26 +864,362 @@ function resolveMemoryCandidates(memoryEntries) {
       if (seen.has(value)) continue;
       seen.add(value);
     }
-    validateMemoryLike(value, entry.source);
+    validateMemoryShape(value, entry.source, fail);
     if (memory === null) {
       memory = value;
       memorySource = entry.source;
     } else if (value !== memory) {
-      throw adapterError(
-        `font-core-adapter: conflicting shared memories injected (${memorySource} vs ${entry.source})`,
-        FONT_CORE_ERROR.MEMORY_MISMATCH,
-        { sources: [memorySource, entry.source] },
-      );
+      const text = profile === 'authority'
+        ? `rejected conflicting shared memories (${memorySource} vs ${entry.source})`
+        : `conflicting shared memories injected (${memorySource} vs ${entry.source})`;
+      fail('MEMORY_MISMATCH', text, {
+        sources: [memorySource, entry.source],
+        reason: 'conflicting-memory',
+      });
     }
   }
   if (memory === null) {
-    throw adapterError(
-      'font-core-adapter: a shared memory is required (exports.memory, wrapper.memory, or a memory option)',
-      FONT_CORE_ERROR.MEMORY_INVALID,
-      { reason: 'missing' },
-    );
+    const text = profile === 'authority'
+      ? 'requires a shared memory (exports.memory or injected memory)'
+      : 'a shared memory is required (exports.memory, wrapper.memory, or a memory option)';
+    fail('MEMORY_INVALID', text, { reason: 'missing' });
   }
   return memory;
+}
+
+function coreOptionsIsContainer(value) {
+  return !isObjectLike(value) || Array.isArray(value) || ArrayBuffer.isView(value) || isArrayBufferLike(value);
+}
+
+function resolveCoreBinding(options, required) {
+  if (!present(options)) {
+    if (!required) return null;
+    coreFail('INVALID_SOURCE', 'an injected exports/memory source is required');
+  }
+  if (coreOptionsIsContainer(options)) {
+    coreFail('INVALID_OPTIONS', `options must be an object, got ${describeValue(options)}`, { type: typeof options });
+  }
+  const entries = readOptionValues(options, ALL_OPTION_KEYS, coreFail);
+  const sourceEntries = [];
+  for (const key of SOURCE_INJECTION_KEYS) {
+    if (hasOwnEntry(entries, key)) sourceEntries.push({ key, value: entries[key] });
+  }
+  const memoryEntries = [];
+  for (const key of MEMORY_INJECTION_KEYS) {
+    if (hasOwnEntry(entries, key)) memoryEntries.push({ source: `options.${key}`, value: entries[key] });
+  }
+  if (sourceEntries.length === 0) {
+    if (looksLikeRawFontExports(options, { requireNoExportsKey: false, includeForeignPrefixes: true }, coreFail)) {
+      sourceEntries.push({ key: 'exports', value: options });
+    } else if (memoryEntries.length > 0) {
+      for (const entry of memoryEntries) validateMemoryShape(entry.value, entry.source, coreFail);
+      coreFail('MISSING_EXPORTS', 'shared memory was injected without font-shaper exports', {
+        missing: FONT_CORE_REQUIRED_FUNCTIONS.slice(),
+        reason: 'memory-without-exports',
+      });
+    } else {
+      if (!required) return null;
+      coreFail('INVALID_SOURCE', 'no injected font-shaper exports were supplied');
+    }
+  }
+  const candidates = sourceEntries.map((entry) => extractBindingCandidate(entry, { strict: true }, coreFail));
+  const primary = candidates[0];
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (candidates[i].exports !== primary.exports) {
+      coreFail('INJECTION_CONFLICT', 'options provide conflicting wasm injection bindings', {
+        conflict: sourceEntries.map((entry) => entry.key),
+      });
+    }
+  }
+  const source = primary.key;
+  const exportsObj = primary.exports;
+  const fns = readRequiredFunctionMap(exportsObj, source, FONT_CORE_REQUIRED_FUNCTIONS, coreFail, 'core');
+
+  const exportsMemoryRes = readProp(exportsObj, 'memory');
+  if (!exportsMemoryRes.ok) {
+    coreFail('MEMORY_INVALID', `exports.memory getter threw: ${errorText(exportsMemoryRes.error)}`, {
+      source: 'exports.memory',
+      reason: 'buffer-getter',
+      cause: exportsMemoryRes.error,
+    });
+  }
+  if (present(exportsMemoryRes.value)) {
+    memoryEntries.unshift({ source: 'exports.memory', value: exportsMemoryRes.value });
+  }
+  for (const candidate of candidates) {
+    if (present(candidate.wrapperMemory)) {
+      memoryEntries.push({ source: `${candidate.key}.memory`, value: candidate.wrapperMemory });
+    }
+  }
+  const memory = resolveMemoryCandidates(memoryEntries, coreFail, 'core');
+
+  const probes = readCoreProbeFunctions(exportsObj, source, coreFail);
+  const corePresent = present(probes.abi) || present(probes.caps) || exportsHaveCorePrefixes(exportsObj, coreFail);
+  let coreAbiVersion = null;
+  let exportMask = null;
+  if (corePresent) {
+    const missing = [];
+    if (typeof probes.abi !== 'function') missing.push('air_core_abi_version');
+    if (typeof probes.caps !== 'function') missing.push('air_core_capabilities');
+    if (missing.length > 0) {
+      coreFail('CORE_PROBES_MISSING', `unified core surface is missing callable exports: ${missing.join(', ')}`, { missing, source });
+    }
+    coreAbiVersion = callCoreProbe(probes.abi, 'air_core_abi_version', exportsObj, coreFail, source);
+    validateCoreAbiVersion(coreAbiVersion, source, coreFail);
+    const rawMask = callCoreProbe(probes.caps, 'air_core_capabilities', exportsObj, coreFail, source);
+    exportMask = validateCapabilityMask(rawMask, 'air_core_capabilities', coreFail);
+  }
+
+  const capabilityEntries = [];
+  for (const candidate of candidates) {
+    for (const entry of candidate.wrapperCapabilities) {
+      flattenCapabilityValues(entry.value, entry.source, capabilityEntries);
+    }
+  }
+  for (const key of CAPABILITIES_INJECTION_KEYS) {
+    if (hasOwnEntry(entries, key)) {
+      flattenCapabilityValues(entries[key], `options.${key}`, capabilityEntries);
+    }
+  }
+  const wrapperMask = validateWrapperCapabilityMasks(capabilityEntries, exportMask, coreFail);
+  const capabilities = exportMask !== null ? exportMask : wrapperMask;
+  return {
+    fns,
+    exportsObj,
+    memory,
+    mode: capabilities !== null ? 'unified-core' : 'standalone',
+    coreAbiVersion,
+    capabilities,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Shared memory and output helpers
+// ---------------------------------------------------------------------------
+
+function readCoreMemoryBuffer(memory) {
+  const res = readProp(memory, 'buffer');
+  if (!res.ok) {
+    coreFail('MEMORY_INVALID', `memory.buffer getter threw: ${errorText(res.error)}`, { reason: 'buffer-getter', cause: res.error });
+  }
+  if (!isNonEmptyArrayBufferLike(res.value)) {
+    coreFail('MEMORY_INVALID', 'memory.buffer is not a non-empty ArrayBuffer or SharedArrayBuffer', { reason: 'invalid-buffer' });
+  }
+  return res.value;
+}
+
+function readAuthorityMemoryBuffer(memory, fail) {
+  const res = readProp(memory, 'buffer');
+  if (!res.ok) {
+    fail('MEMORY_INVALID', `memory.buffer getter threw: ${errorText(res.error)}`, { reason: 'buffer-getter', cause: res.error });
+  }
+  if (!isNonEmptyArrayBufferLike(res.value)) {
+    fail('MEMORY_INVALID', 'memory.buffer is not a non-empty ArrayBuffer', { reason: 'invalid-buffer' });
+  }
+  return res.value;
+}
+
+function assertCoreMemoryRange(memory, pointer, byteLength, target, alignment = 1) {
+  if (byteLength === 0) return null;
+  const buffer = readCoreMemoryBuffer(memory);
+  if (pointer === 0) {
+    coreFail('MEMORY_OUT_OF_BOUNDS', `${target} pointer is null for ${byteLength} bytes`, {
+      target, pointer, byteLength, reason: 'null-pointer',
+    });
+  }
+  if (alignment > 1 && pointer % alignment !== 0) {
+    coreFail('MEMORY_ALIGNMENT', `${target} pointer ${pointer} is not ${alignment}-byte aligned`, {
+      target, pointer, alignment,
+    });
+  }
+  const end = pointer + byteLength;
+  if (!Number.isSafeInteger(end) || end > buffer.byteLength) {
+    coreFail('MEMORY_OUT_OF_BOUNDS', `${target} range [${pointer}, ${end}) exceeds memory size ${buffer.byteLength}`, {
+      target, pointer, byteLength, end, memoryByteLength: buffer.byteLength,
+    });
+  }
+  return buffer;
+}
+
+function readFiniteFloatsView(buffer, pointer, count, onNonFinite) {
+  if (count === 0) return new Float32Array(0);
+  const byteLength = count * 4;
+  const dv = new DataView(buffer, pointer, byteLength);
+  const values = new Float32Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const value = dv.getFloat32(i * 4, true);
+    if (!Number.isFinite(value)) onNonFinite(value, i);
+    values[i] = value;
+  }
+  return values;
+}
+
+// ---------------------------------------------------------------------------
+// Shared input staging (one implementation for every access profile)
+// ---------------------------------------------------------------------------
+
+function stageInputPayload({ mode, call, memory, fail, onCapacityShort, byteLength, count, write }) {
+  if (mode === 'shaper') {
+    call('fs_input_ensure_capacity', byteLength >>> 0);
+    const ptr = call('fs_input_ptr') >>> 0;
+    const capacity = call('fs_input_capacity') >>> 0;
+    if (capacity < byteLength) {
+      if (typeof onCapacityShort === 'function') onCapacityShort(capacity, byteLength);
+      throw new RangeError(`wasm input buffer capacity ${capacity} < ${byteLength}`);
+    }
+    if (byteLength > 0) write(memory.buffer, ptr, byteLength);
+    return { ptr, capacity };
+  }
+  if (mode === 'core') {
+    const ptr = toU32Result(call('fs_input_ensure_capacity', byteLength), 'fs_input_ensure_capacity');
+    const capacity = toU32Result(call('fs_input_capacity'), 'fs_input_capacity');
+    if (capacity < byteLength) {
+      fail('INPUT_CAPACITY', `fs_input_ensure_capacity(${byteLength}) left input capacity at ${capacity}`, {
+        requested: byteLength, capacity, pointer: ptr,
+      });
+    }
+    if (byteLength > 0) {
+      const buffer = assertCoreMemoryRange(memory, ptr, byteLength, 'input', 1);
+      write(buffer, ptr, byteLength);
+    }
+    return { ptr, capacity };
+  }
+  // authority profile
+  const ensurePtr = authorityU32(call('fs_input_ensure_capacity', byteLength), 'fs_input_ensure_capacity', fail);
+  const capacity = authorityU32(call('fs_input_capacity'), 'fs_input_capacity', fail);
+  if (capacity < byteLength) {
+    const details = { requested: byteLength, capacity };
+    if (count !== undefined) details.count = count;
+    fail('INPUT_CAPACITY', `input capacity ${capacity} < requested ${byteLength} bytes after fs_input_ensure_capacity`, details);
+  }
+  const ptr = authorityU32(call('fs_input_ptr'), 'fs_input_ptr', fail);
+  if (ptr !== ensurePtr) {
+    fail('INVALID_NATIVE_RETURN', `fs_input_ensure_capacity returned pointer 0x${ensurePtr.toString(16)} but fs_input_ptr() reports 0x${ptr.toString(16)}`, {
+      exportName: 'fs_input_ensure_capacity', ensurePtr, inputPtr: ptr, reason: 'pointer-mismatch',
+    });
+  }
+  const buffer = readAuthorityMemoryBuffer(memory, fail);
+  if (ptr > buffer.byteLength || byteLength > buffer.byteLength - ptr) {
+    fail('INPUT_OUT_OF_RANGE', `input range [${ptr}, ${ptr + byteLength}) exceeds memory byteLength ${buffer.byteLength}`, {
+      pointer: ptr, length: byteLength, memoryBytes: buffer.byteLength,
+    });
+  }
+  write(buffer, ptr, byteLength);
+  return { ptr, capacity };
+}
+
+function writeBytesToBuffer(view) {
+  return (buffer, pointer, byteLength) => {
+    new Uint8Array(buffer, pointer, byteLength).set(view);
+  };
+}
+
+function writeCodePointsToBuffer(cps) {
+  return (buffer, pointer, byteLength) => {
+    const dv = new DataView(buffer, pointer, byteLength);
+    for (let i = 0; i < cps.length; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Core result validation
+// ---------------------------------------------------------------------------
+
+function toU32Result(value, exportName) {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < -0x80000000 || value > MAX_U32) {
+    coreFail('INVALID_RESULT', `${exportName}() returned a non-u32 result (${describeValue(value)})`, {
+      exportName,
+      result: typeof value === 'number' && Number.isFinite(value) ? value : undefined,
+    });
+  }
+  return value >>> 0;
+}
+
+function toI32Result(value, exportName) {
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < -0x80000000 || value > MAX_U32) {
+    coreFail('INVALID_RESULT', `${exportName}() returned a non-i32 result (${describeValue(value)})`, {
+      exportName,
+      result: typeof value === 'number' && Number.isFinite(value) ? value : undefined,
+    });
+  }
+  return value | 0;
+}
+
+function toFiniteNumber(value, exportName) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    coreFail('INVALID_RESULT', `${exportName}() returned a non-finite number (${describeValue(value)})`, { exportName });
+  }
+  return value;
+}
+
+function normalizeInputByteLength(value, label = 'byteLength') {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_U32) {
+    coreFail('INVALID_INPUT_LENGTH', `${label} must be a uint32 integer, got ${describeValue(value)}`, {
+      label,
+      value: typeof value === 'number' && Number.isFinite(value) ? value : undefined,
+    });
+  }
+  return value;
+}
+
+function normalizeFaceIndex(value) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > MAX_U32) {
+    coreFail('INVALID_FACE_INDEX', `faceIndex must be a uint32 integer, got ${describeValue(value)}`, {
+      faceIndex: typeof value === 'number' && Number.isFinite(value) ? value : undefined,
+    });
+  }
+  return value >>> 0;
+}
+
+function normalizeFontSize(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    coreFail('INVALID_FONT_SIZE', `fontSizePx must be a positive finite number, got ${describeValue(value)}`, {
+      fontSizePx: typeof value === 'number' && Number.isFinite(value) ? value : undefined,
+    });
+  }
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded) || rounded <= 0) {
+    coreFail('INVALID_FONT_SIZE', `fontSizePx ${value} is not representable as a positive f32`, { fontSizePx: value });
+  }
+  return rounded;
+}
+
+// ---------------------------------------------------------------------------
+// Authority helper delegation (used by createAuthorityFsAccess)
+// ---------------------------------------------------------------------------
+
+function authorityU32(value, exportName, fail, { signed = false } = {}) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < -0x80000000 || value > MAX_U32) {
+    fail('INVALID_NATIVE_RETURN', `export ${exportName} returned a non-integer value: ${String(value)}`, {
+      exportName, actual: value, reason: 'not-integer',
+    });
+  }
+  if (!signed && value < 0) {
+    fail('INVALID_NATIVE_RETURN', `export ${exportName} returned a negative value: ${String(value)}`, {
+      exportName, actual: value, reason: 'negative',
+    });
+  }
+  return value >>> 0;
+}
+
+function authorityI32(value, exportName, fail) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff) {
+    fail('INVALID_NATIVE_RETURN', `export ${exportName} returned a non-integer value: ${String(value)}`, {
+      exportName, actual: value, reason: 'not-integer',
+    });
+  }
+  return value;
+}
+
+function authorityF32(value, exportName, fail) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    fail('INVALID_NATIVE_RETURN', `export ${exportName} returned a non-finite number: ${String(value)}`, {
+      exportName, actual: value, reason: 'not-finite',
+    });
+  }
+  return value;
 }
 
 // ---------------------------------------------------------------------------
@@ -996,114 +1232,13 @@ export function isFontCoreAdapter(value) {
   return isObjectLike(value) && ADAPTER_INSTANCES.has(value);
 }
 
-function createOrResolveAdapter(options, required) {
-  if (isFontCoreAdapter(options)) {
-    if (options.disposed) {
-      throw adapterError('font-core-adapter: adapter has been disposed', FONT_CORE_ERROR.DISPOSED);
-    }
-    return options;
-  }
-  if (!present(options)) {
-    if (!required) return null;
-    throw adapterError(
-      'font-core-adapter: an injected exports/memory source is required',
-      FONT_CORE_ERROR.INVALID_SOURCE,
-    );
-  }
-  if (!isObjectLike(options) || Array.isArray(options) || ArrayBuffer.isView(options) || isArrayBufferLike(options)) {
-    throw adapterError(
-      `font-core-adapter: options must be an object, got ${describeValue(options)}`,
-      FONT_CORE_ERROR.INVALID_OPTIONS,
-      { type: typeof options },
-    );
-  }
-  const entries = readOptionEntries(options);
-  const sourceEntries = [];
-  for (const key of SOURCE_INJECTION_KEYS) {
-    if (hasEntry(entries, key)) sourceEntries.push({ key, value: entries[key] });
-  }
-  const memoryEntries = [];
-  for (const key of MEMORY_INJECTION_KEYS) {
-    if (hasEntry(entries, key)) memoryEntries.push({ source: `options.${key}`, value: entries[key] });
-  }
-  if (sourceEntries.length === 0) {
-    if (looksLikeRawFontExports(options)) {
-      sourceEntries.push({ key: 'exports', value: options });
-    } else if (memoryEntries.length > 0) {
-      for (const entry of memoryEntries) validateMemoryLike(entry.value, entry.source);
-      throw adapterError(
-        'font-core-adapter: shared memory was injected without font-shaper exports',
-        FONT_CORE_ERROR.MISSING_EXPORTS,
-        { missing: FONT_CORE_REQUIRED_FUNCTIONS.slice(), reason: 'memory-without-exports' },
-      );
-    } else {
-      if (!required) return null;
-      throw adapterError(
-        'font-core-adapter: no injected font-shaper exports were supplied',
-        FONT_CORE_ERROR.INVALID_SOURCE,
-      );
-    }
-  }
-
-  const candidates = sourceEntries.map(extractCandidate);
-  const primary = candidates[0];
-  for (let i = 1; i < candidates.length; i += 1) {
-    if (candidates[i].exports !== primary.exports) {
-      throw adapterError(
-        'font-core-adapter: options provide conflicting wasm injection bindings',
-        FONT_CORE_ERROR.INJECTION_CONFLICT,
-        { conflict: sourceEntries.map((entry) => entry.key) },
-      );
-    }
-  }
-  const source = primary.key;
-  const exportsObj = primary.exports;
-  const fns = readRequiredFunctions(exportsObj, source);
-
-  const exportsMemoryRes = readProp(exportsObj, 'memory');
-  if (!exportsMemoryRes.ok) {
-    throw adapterError(
-      `font-core-adapter: exports.memory getter threw: ${errorText(exportsMemoryRes.error)}`,
-      FONT_CORE_ERROR.MEMORY_INVALID,
-      { source: 'exports.memory', reason: 'buffer-getter', cause: exportsMemoryRes.error },
-    );
-  }
-  if (present(exportsMemoryRes.value)) {
-    memoryEntries.unshift({ source: 'exports.memory', value: exportsMemoryRes.value });
-  }
-  for (const candidate of candidates) {
-    if (present(candidate.wrapperMemory)) {
-      memoryEntries.push({ source: `${candidate.key}.memory`, value: candidate.wrapperMemory });
-    }
-  }
-  const memory = resolveMemoryCandidates(memoryEntries);
-
-  const probes = readCoreProbes(exportsObj, source);
-  const core = validateUnifiedCoreSurface(exportsObj, source, probes);
-
-  const capabilityEntries = [];
-  for (const candidate of candidates) {
-    if (present(candidate.wrapperCapabilities)) {
-      flattenCapabilityValues(candidate.wrapperCapabilities, `${candidate.key}.capabilities`, capabilityEntries);
-    }
-  }
-  for (const key of CAPABILITIES_INJECTION_KEYS) {
-    if (hasEntry(entries, key)) {
-      flattenCapabilityValues(entries[key], `options.${key}`, capabilityEntries);
-    }
-  }
-  const wrapperMask = validateWrapperCapabilities(capabilityEntries, core.exportMask);
-  const capabilities = core.exportMask !== null ? core.exportMask : wrapperMask;
-  const coreAbiVersion = core.coreAbiVersion;
-  const mode = capabilities !== null ? 'unified-core' : 'standalone';
-
-  // ----- adapter state and helpers ---------------------------------------
-
+function buildCoreAdapter(bound) {
+  const { fns, exportsObj, memory, mode, coreAbiVersion, capabilities } = bound;
   const state = { disposed: false };
 
   function assertAlive() {
     if (state.disposed) {
-      throw adapterError('font-core-adapter: adapter has been disposed', FONT_CORE_ERROR.DISPOSED);
+      coreFail('DISPOSED', 'adapter has been disposed');
     }
   }
 
@@ -1112,27 +1247,20 @@ function createOrResolveAdapter(options, required) {
     try {
       return fn.apply(exportsObj, args);
     } catch (error) {
-      throw adapterError(
-        `font-core-adapter: ${name}() threw: ${errorText(error)}`,
-        FONT_CORE_ERROR.EXPORT_CALL_FAILED,
-        { exportName: name, cause: error },
-      );
+      coreFail('EXPORT_CALL_FAILED', `${name}() threw: ${errorText(error)}`, { exportName: name, cause: error });
+      return undefined;
     }
   }
 
   function ensureInputCapacityInternal(byteLength) {
-    const rawPtr = invoke('fs_input_ensure_capacity', byteLength);
-    const ptr = toU32Result(rawPtr, 'fs_input_ensure_capacity');
-    const capacity = toU32Result(invoke('fs_input_capacity'), 'fs_input_capacity');
-    if (capacity < byteLength) {
-      throw adapterError(
-        `font-core-adapter: fs_input_ensure_capacity(${byteLength}) left input capacity at ${capacity}`,
-        FONT_CORE_ERROR.INPUT_CAPACITY_SHORT,
-        { requested: byteLength, capacity, pointer: ptr },
-      );
-    }
-    if (byteLength > 0) assertMemoryRange(memory, ptr, byteLength, 'input');
-    return { ptr, capacity };
+    return stageInputPayload({
+      mode: 'core',
+      call: invoke,
+      memory,
+      fail: coreFail,
+      byteLength,
+      write: () => {},
+    });
   }
 
   function stageCodePointArray(cps) {
@@ -1140,14 +1268,12 @@ function createOrResolveAdapter(options, required) {
     const byteLength = count * 4;
     const { ptr } = ensureInputCapacityInternal(byteLength);
     if (byteLength > 0) {
-      const buffer = assertMemoryRange(memory, ptr, byteLength, 'input');
+      const buffer = assertCoreMemoryRange(memory, ptr, byteLength, 'input', 1);
       const dv = new DataView(buffer, ptr, byteLength);
       for (let i = 0; i < count; i += 1) dv.setUint32(i * 4, cps[i] >>> 0, true);
     }
     return { ptr, count, byteLength };
   }
-
-  // ----- input staging -----------------------------------------------------
 
   function inputPtr() {
     assertAlive();
@@ -1169,11 +1295,14 @@ function createOrResolveAdapter(options, required) {
     assertAlive();
     const view = toByteView(bytes, 'bytes');
     const byteLength = view.byteLength;
-    const { ptr } = ensureInputCapacityInternal(byteLength);
-    if (byteLength > 0) {
-      const buffer = assertMemoryRange(memory, ptr, byteLength, 'input');
-      new Uint8Array(buffer, ptr, byteLength).set(view);
-    }
+    const { ptr } = stageInputPayload({
+      mode: 'core',
+      call: invoke,
+      memory,
+      fail: coreFail,
+      byteLength,
+      write: writeBytesToBuffer(view),
+    });
     return { ptr, byteLength };
   }
 
@@ -1183,8 +1312,6 @@ function createOrResolveAdapter(options, required) {
     return stageCodePointArray(cps);
   }
 
-  // ----- face loading and metrics ------------------------------------------
-
   function parseFace(faceIndex, fontSizePx) {
     assertAlive();
     const index = normalizeFaceIndex(faceIndex);
@@ -1192,17 +1319,13 @@ function createOrResolveAdapter(options, required) {
     const status = toI32Result(invoke('fs_parse_face', index, size), 'fs_parse_face');
     if (status !== FONT_CORE_PARSE_STATUS.OK) {
       const reason = parseStatusReason(status);
-      throw adapterError(
-        `font-core-adapter: fs_parse_face(${index}, ${size}) failed with status ${status} (${reason})`,
-        FONT_CORE_ERROR.PARSE_FAILED,
-        {
-          nativeCode: status,
-          parseErrorCode: status,
-          parseError: reason,
-          faceIndex: index,
-          fontSizePx: size,
-        },
-      );
+      coreFail('PARSE_FAILED', `fs_parse_face(${index}, ${size}) failed with status ${status} (${reason})`, {
+        nativeCode: status,
+        parseErrorCode: status,
+        parseError: reason,
+        faceIndex: index,
+        fontSizePx: size,
+      });
     }
     return { ok: true, status: 0, faceIndex: index, fontSizePx: size };
   }
@@ -1232,18 +1355,16 @@ function createOrResolveAdapter(options, required) {
     return toFiniteNumber(invoke('fs_line_height_px'), 'fs_line_height_px');
   }
 
-  // ----- queries -----------------------------------------------------------
-
   function advanceOf(codePoint) {
     assertAlive();
-    const cp = normalizeCodePoint(codePoint);
+    const cp = normalizeCodePointStrict(codePoint, 'codePoint');
     return toFiniteNumber(invoke('fs_advance_of', cp), 'fs_advance_of');
   }
 
   function kernOf(leftCodePoint, rightCodePoint) {
     assertAlive();
-    const left = normalizeCodePoint(leftCodePoint, 'leftCodePoint');
-    const right = normalizeCodePoint(rightCodePoint, 'rightCodePoint');
+    const left = normalizeCodePointStrict(leftCodePoint, 'leftCodePoint');
+    const right = normalizeCodePointStrict(rightCodePoint, 'rightCodePoint');
     return toFiniteNumber(invoke('fs_kern_of', left, right), 'fs_kern_of');
   }
 
@@ -1252,20 +1373,29 @@ function createOrResolveAdapter(options, required) {
     return toU32Result(invoke('fs_output_ptr'), 'fs_output_ptr');
   }
 
+  function readOutputFloatsFrom(pointer, count, exportName) {
+    if (count === 0) return new Float32Array(0);
+    const buffer = assertCoreMemoryRange(memory, pointer, count * 4, 'output', 4);
+    return readFiniteFloatsView(buffer, pointer, count, (value, index) => {
+      coreFail('INVALID_RESULT', `${exportName} output[${index}] is not finite`, { exportName, index });
+    });
+  }
+
   function glyphBBox(codePoint) {
     assertAlive();
-    const cp = normalizeCodePoint(codePoint);
+    const cp = normalizeCodePointStrict(codePoint, 'codePoint');
     const status = toI32Result(invoke('fs_glyph_bbox', cp), 'fs_glyph_bbox');
     if (status !== FONT_CORE_GLYPH_BBOX_STATUS.OK) {
-      const reason = bboxStatusReason(status);
-      throw adapterError(
-        `font-core-adapter: fs_glyph_bbox(${cp}) failed with status ${status} (${reason})`,
-        FONT_CORE_ERROR.GLYPH_BBOX_FAILED,
-        { nativeCode: status, bboxCode: status, bboxReason: reason, codePoint: cp },
-      );
+      const reason = glyphBBoxReason(status);
+      coreFail('GLYPH_BBOX_FAILED', `fs_glyph_bbox(${cp}) failed with status ${status} (${reason})`, {
+        nativeCode: status,
+        bboxCode: status,
+        bboxReason: reason,
+        codePoint: cp,
+      });
     }
     const outPtr = toU32Result(invoke('fs_output_ptr'), 'fs_output_ptr');
-    const values = readOutputFloats(memory, outPtr, 4, 'fs_glyph_bbox');
+    const values = readOutputFloatsFrom(outPtr, 4, 'fs_glyph_bbox');
     return { xMin: values[0], yMin: values[1], xMax: values[2], yMax: values[3] };
   }
 
@@ -1282,11 +1412,10 @@ function createOrResolveAdapter(options, required) {
     if (code === FONT_CORE_SHAPING.UNSUPPORTED_CONTEXTUAL) {
       return { ok: false, code: 42, reason: 'unsupported-contextual' };
     }
-    throw adapterError(
-      `font-core-adapter: fs_check_shaping(${count}) returned unexpected status ${code}`,
-      FONT_CORE_ERROR.CHECK_SHAPING_FAILED,
-      { nativeCode: code, count },
-    );
+    coreFail('CHECK_SHAPING_FAILED', `fs_check_shaping(${count}) returned unexpected status ${code}`, {
+      nativeCode: code, count,
+    });
+    return null;
   }
 
   function fillAdvances(codePoints, maybeOut) {
@@ -1296,43 +1425,33 @@ function createOrResolveAdapter(options, required) {
     let out = null;
     if (maybeOut !== undefined && maybeOut !== null) {
       if (!(maybeOut instanceof Float32Array)) {
-        throw adapterError(
-          'font-core-adapter: fillAdvances out must be a Float32Array',
-          FONT_CORE_ERROR.INVALID_ARGUMENT,
-          { argument: 'out', type: typeof maybeOut },
-        );
+        coreFail('INVALID_ARGUMENT', 'fillAdvances out must be a Float32Array', { argument: 'out', type: typeof maybeOut });
       }
       if (maybeOut.length < count) {
-        throw adapterError(
-          `font-core-adapter: fillAdvances out length ${maybeOut.length} < ${count}`,
-          FONT_CORE_ERROR.INVALID_ARGUMENT,
-          { argument: 'out', expected: count, actual: maybeOut.length },
-        );
+        coreFail('INVALID_ARGUMENT', `fillAdvances out length ${maybeOut.length} < ${count}`, {
+          argument: 'out', expected: count, actual: maybeOut.length,
+        });
       }
       out = maybeOut;
     }
     if (count > 0) stageCodePointArray(cps);
     const written = toU32Result(invoke('fs_fill_advances', count >>> 0), 'fs_fill_advances');
     if (written !== count) {
-      throw adapterError(
-        `font-core-adapter: fs_fill_advances(${count}) wrote ${written} advances (expected ${count})`,
-        FONT_CORE_ERROR.FILL_ADVANCES_FAILED,
-        { expected: count, written, nativeCode: written, count },
-      );
+      coreFail('FILL_ADVANCES_FAILED', `fs_fill_advances(${count}) wrote ${written} advances (expected ${count})`, {
+        expected: count, written, nativeCode: written, count,
+      });
     }
     if (count === 0) {
       return out || new Float32Array(0);
     }
     const outPtr = toU32Result(invoke('fs_output_ptr'), 'fs_output_ptr');
-    const values = readOutputFloats(memory, outPtr, count, 'fs_fill_advances');
+    const values = readOutputFloatsFrom(outPtr, count, 'fs_fill_advances');
     if (out) {
       out.set(values, 0);
       return out;
     }
     return values;
   }
-
-  // ----- metadata / lifecycle ---------------------------------------------
 
   function hasCapability(bit) {
     if (capabilities === null || capabilities === undefined) return false;
@@ -1401,6 +1520,18 @@ function createOrResolveAdapter(options, required) {
   return adapter;
 }
 
+function createOrResolveAdapter(options, required) {
+  if (isFontCoreAdapter(options)) {
+    if (options.disposed) {
+      coreFail('DISPOSED', 'adapter has been disposed');
+    }
+    return options;
+  }
+  const bound = resolveCoreBinding(options, required);
+  if (bound === null) return null;
+  return buildCoreAdapter(bound);
+}
+
 /**
  * Create a validated font-shaper namespace adapter from an injected unified-core
  * exports/memory binding. Throws `FontCoreAdapterError` (`INVALID_SOURCE`) when
@@ -1418,5 +1549,342 @@ export function createFontCoreAdapter(options) {
 export function resolveFontCoreAdapter(options) {
   return createOrResolveAdapter(options, false);
 }
+
+// ---------------------------------------------------------------------------
+// Authority profile binding helpers (delegated from font-shaper-authority.mjs)
+// ---------------------------------------------------------------------------
+
+const AUTHORITY_STANDALONE_KEYS = Object.freeze([
+  'wasmBytes',
+  'wasmModule',
+  'embeddedBytes',
+  'loadBytes',
+  'loadWasmBytes',
+  'instantiate',
+]);
+const AUTHORITY_EXPORTS_KEYS = Object.freeze([
+  'fontExports',
+  'wasmExports',
+  'fontWasmExports',
+  'exports',
+  'coreExports',
+]);
+const AUTHORITY_MEMORY_KEYS = Object.freeze([
+  'memory',
+  'sharedMemory',
+  'wasmMemory',
+  'fontMemory',
+  'coreMemory',
+]);
+const AUTHORITY_OPTION_KEYS = Object.freeze([
+  ...CORE_INJECTION_KEYS,
+  ...AUTHORITY_EXPORTS_KEYS,
+  ...INSTANCE_INJECTION_KEYS,
+  ...AUTHORITY_MEMORY_KEYS,
+  ...CAPABILITIES_INJECTION_KEYS,
+  ...AUTHORITY_STANDALONE_KEYS,
+]);
+
+function classifyAuthorityBindingOptions(options, fail) {
+  if (!isObjectLike(options)) {
+    fail('INVALID_OPTIONS', `options must be an object (received ${typeof options})`, { type: typeof options });
+  }
+  if (looksLikeRawFontExports(options, { requireNoExportsKey: true, includeForeignPrefixes: false }, fail)) {
+    const binding = {
+      key: 'exports',
+      exportsObj: options,
+      wrapper: false,
+      wrapperMemory: undefined,
+      wrapperCapabilities: [],
+      explicitCore: false,
+    };
+    return { kind: 'binding', bindings: [binding], memoryOptions: [], capabilityOptions: [] };
+  }
+  const entries = readOptionValues(options, AUTHORITY_OPTION_KEYS, fail);
+  const standaloneKeys = AUTHORITY_STANDALONE_KEYS.filter((key) => hasOwnEntry(entries, key));
+  if (standaloneKeys.length > 0) {
+    fail('INVALID_SOURCE', `requires injected fs_* exports + shared memory; standalone wasm source options are not supported (${standaloneKeys.join(', ')})`, {
+      keys: standaloneKeys,
+      reason: 'standalone-wasm-unsupported',
+    });
+  }
+  const coreKeys = CORE_INJECTION_KEYS.filter((key) => hasOwnEntry(entries, key));
+  const exportsKeys = AUTHORITY_EXPORTS_KEYS.filter((key) => hasOwnEntry(entries, key));
+  const instanceKeys = INSTANCE_INJECTION_KEYS.filter((key) => hasOwnEntry(entries, key));
+  const sourceKeys = [...coreKeys, ...exportsKeys, ...instanceKeys];
+  const memoryOptions = AUTHORITY_MEMORY_KEYS
+    .filter((key) => hasOwnEntry(entries, key))
+    .map((key) => ({ source: `options.${key}`, value: entries[key] }));
+  const capabilityOptions = CAPABILITIES_INJECTION_KEYS
+    .filter((key) => hasOwnEntry(entries, key))
+    .map((key) => ({ source: `options.${key}`, value: entries[key] }));
+  if (sourceKeys.length === 0) {
+    if (memoryOptions.length > 0 || capabilityOptions.length > 0) {
+      fail('INVALID_SOURCE', 'injection provided memory/capabilities without font exports', { reason: 'memory-without-exports' });
+    }
+    return { kind: 'none' };
+  }
+  const explicitCore = coreKeys.length > 0;
+  const bindings = sourceKeys.map((key) => {
+    const extracted = extractBindingCandidate({ key, value: entries[key] }, { strict: false }, fail);
+    return {
+      key,
+      exportsObj: extracted.exports,
+      wrapper: extracted.wrapper,
+      wrapperMemory: extracted.wrapperMemory,
+      wrapperCapabilities: extracted.wrapperCapabilities,
+      explicitCore,
+    };
+  });
+  for (let i = 1; i < bindings.length; i += 1) {
+    if (bindings[i].exportsObj !== bindings[0].exportsObj) {
+      fail('INJECTION_CONFLICT', `options provide conflicting exports bindings (${bindings.map((b) => b.key).join(', ')})`, {
+        conflict: bindings.map((b) => b.key).slice(),
+      });
+    }
+  }
+  return { kind: 'binding', bindings, memoryOptions, capabilityOptions };
+}
+
+function withResolvedMemory(exportsObj, memory, fail) {
+  if (!memory) return exportsObj;
+  const existing = readProp(exportsObj, 'memory');
+  if (existing.ok && existing.value === memory) return exportsObj;
+  const bound = {};
+  const keys = readEnumerableKeys(exportsObj, fail, 'exports keys could not be read');
+  for (const key of keys) {
+    const res = readProp(exportsObj, key);
+    if (!res.ok) {
+      fail('INVALID_EXPORTS', `exports.${key} getter threw while binding memory: ${errorText(res.error)}`, {
+        exportName: key, cause: res.error,
+      });
+    }
+    bound[key] = res.value;
+  }
+  bound.memory = memory;
+  return bound;
+}
+
+function validateAuthorityCoreSurface(exportsObj, explicitCore, wrapperList, fail) {
+  const probes = readCoreProbeFunctions(exportsObj, undefined, fail);
+  const probePresent = probes.abi !== undefined || probes.caps !== undefined;
+  const unifiedCore = explicitCore || probePresent || wrapperList.length > 0 || exportsHaveCorePrefixes(exportsObj, fail);
+  if (!unifiedCore) {
+    return { unifiedCore: false, coreAbiVersion: null, capabilities: null };
+  }
+  const missingProbes = [];
+  if (typeof probes.abi !== 'function') missingProbes.push('air_core_abi_version');
+  if (typeof probes.caps !== 'function') missingProbes.push('air_core_capabilities');
+  if (missingProbes.length > 0) {
+    fail('CORE_PROBES_MISSING', `unified-core exports are missing ${missingProbes.join(', ')}`, {
+      missing: missingProbes,
+      explicitCore: Boolean(explicitCore),
+    });
+  }
+  const coreAbi = callCoreProbe(probes.abi, 'air_core_abi_version', exportsObj, fail, undefined);
+  validateCoreAbiVersion(coreAbi, undefined, fail);
+  const rawMask = callCoreProbe(probes.caps, 'air_core_capabilities', exportsObj, fail, undefined);
+  const exportMask = validateCapabilityMask(rawMask, 'air_core_capabilities', fail);
+  const wrapperMask = validateWrapperCapabilityMasks(wrapperList, exportMask, fail);
+  void wrapperMask;
+  return { unifiedCore: true, coreAbiVersion: coreAbi, capabilities: exportMask };
+}
+
+function buildAuthorityBindingSpec(classified, fail, requiredFunctions) {
+  if (!classified || classified.kind !== 'binding') {
+    fail('INVALID_SOURCE', 'source is required (injected fs_* exports + shared memory)');
+  }
+  const bindings = classified.bindings;
+  const primaryExports = bindings[0].exportsObj;
+  const fns = readRequiredFunctionMap(primaryExports, undefined, requiredFunctions, fail, 'authority');
+  const memoryCandidates = [];
+  for (const binding of bindings) {
+    const memorySource = binding.wrapper ? `${binding.key}.exports.memory` : `${binding.key}.memory`;
+    const memRes = readProp(binding.exportsObj, 'memory');
+    if (!memRes.ok) {
+      fail('MEMORY_INVALID', `exports.memory getter threw: ${errorText(memRes.error)}`, {
+        source: memorySource,
+        reason: 'exports-memory-getter',
+        cause: memRes.error,
+      });
+    }
+    if (present(memRes.value)) memoryCandidates.push({ source: memorySource, value: memRes.value });
+    if (binding.wrapperMemory !== undefined) {
+      memoryCandidates.push({ source: `${binding.key}.memory`, value: binding.wrapperMemory });
+    }
+  }
+  for (const entry of classified.memoryOptions) memoryCandidates.push(entry);
+  const memory = resolveMemoryCandidates(memoryCandidates, fail, 'authority');
+  const wrapperCapabilities = [];
+  for (const binding of bindings) {
+    for (const cap of binding.wrapperCapabilities) wrapperCapabilities.push(cap);
+  }
+  for (const cap of classified.capabilityOptions) wrapperCapabilities.push(cap);
+  const core = validateAuthorityCoreSurface(primaryExports, bindings[0].explicitCore, wrapperCapabilities, fail);
+  const boundExports = withResolvedMemory(primaryExports, memory, fail);
+  return {
+    fns,
+    exportsObj: boundExports,
+    memory,
+    mode: core.unifiedCore ? 'unified-core' : 'standalone',
+    coreAbiVersion: core.coreAbiVersion,
+    capabilities: core.capabilities,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Authority fs_* access (delegated from font-shaper-authority.mjs)
+// ---------------------------------------------------------------------------
+
+function createAuthorityFsAccess({ fns, exportsObj, memory, fail }) {
+  function call(exportName, ...args) {
+    const fn = fns[exportName];
+    try {
+      return fn.call(exportsObj, ...args);
+    } catch (error) {
+      fail('NATIVE_CALL_FAILED', `export ${exportName} threw: ${errorText(error)}`, { exportName, cause: error });
+      return undefined;
+    }
+  }
+
+  function u32Result(value, exportName, options = {}) {
+    return authorityU32(value, exportName, fail, options);
+  }
+
+  function i32Result(value, exportName) {
+    return authorityI32(value, exportName, fail);
+  }
+
+  function f32Result(value, exportName) {
+    return authorityF32(value, exportName, fail);
+  }
+
+  function readMemoryBuffer() {
+    return readAuthorityMemoryBuffer(memory, fail);
+  }
+
+  function stageBytes(bytes) {
+    const n = bytes.byteLength;
+    if (!Number.isInteger(n) || n <= 0 || n > MAX_U32) {
+      fail('INVALID_FONT_BYTES', `fontBytes length ${String(n)} is invalid`, { length: n });
+    }
+    stageInputPayload({
+      mode: 'authority',
+      call,
+      memory,
+      fail,
+      byteLength: n,
+      write: writeBytesToBuffer(bytes),
+    });
+  }
+
+  function stageCodePoints(cps) {
+    const count = cps.length;
+    if (count === 0) return;
+    const byteLength = count * 4;
+    if (!Number.isSafeInteger(byteLength) || byteLength <= 0 || byteLength > MAX_U32) {
+      fail('INVALID_CODE_POINT', `code point staging length ${String(byteLength)} is invalid`, { count, byteLength });
+    }
+    stageInputPayload({
+      mode: 'authority',
+      call,
+      memory,
+      fail,
+      byteLength,
+      count,
+      write: writeCodePointsToBuffer(cps),
+    });
+  }
+
+  function readOutputFloats(count, exportName) {
+    if (count === 0) return new Float32Array(0);
+    const ptr = authorityU32(call('fs_output_ptr'), 'fs_output_ptr', fail);
+    const buffer = readAuthorityMemoryBuffer(memory, fail);
+    const byteLength = count * 4;
+    if (ptr > buffer.byteLength || byteLength > buffer.byteLength - ptr) {
+      fail('OUTPUT_OUT_OF_RANGE', `output range [${ptr}, ${ptr + byteLength}) exceeds memory byteLength ${buffer.byteLength}`, {
+        pointer: ptr,
+        length: byteLength,
+        memoryBytes: buffer.byteLength,
+        exportName,
+      });
+    }
+    return readFiniteFloatsView(buffer, ptr, count, (value, index) => {
+      fail('INVALID_NATIVE_RETURN', `${exportName} produced non-finite output at index ${index}: ${String(value)}`, {
+        exportName, index, actual: value, reason: 'non-finite-output',
+      });
+    });
+  }
+
+  return { call, u32Result, i32Result, f32Result, readMemoryBuffer, stageBytes, stageCodePoints, readOutputFloats };
+}
+
+// ---------------------------------------------------------------------------
+// Shaper fs_* access (delegated from font-shaper.mjs)
+// ---------------------------------------------------------------------------
+
+function createShaperFsAccess(exportsObj, memory, onCapacityShort) {
+  const resolveExports = typeof exportsObj === 'function' ? exportsObj : () => exportsObj;
+  const call = (name, ...args) => resolveExports()[name](...args);
+  function stageInputBytes(bytes) {
+    const byteLength = bytes.byteLength;
+    return stageInputPayload({
+      mode: 'shaper',
+      call,
+      memory,
+      onCapacityShort,
+      byteLength,
+      write: writeBytesToBuffer(bytes),
+    });
+  }
+
+  function stageInputCodePoints(cps) {
+    const byteLength = cps.length * 4;
+    if (byteLength === 0) return;
+    stageInputPayload({
+      mode: 'shaper',
+      call,
+      memory,
+      byteLength,
+      write: writeCodePointsToBuffer(cps),
+    });
+  }
+
+  return { stageInputBytes, stageInputCodePoints };
+}
+
+function readRawFloat32(memory, pointer, count) {
+  return new Float32Array(memory.buffer, pointer, count);
+}
+
+/**
+ * Internal shared fs_* kernel used by the sibling adapters
+ * (`font-shaper-authority.mjs`, `font-shaper.mjs`). Not part of the air-font
+ * public index surface: only the canonical adapter exports below are re-exported.
+ */
+export const FONT_ADAPTER_INTERNALS = Object.freeze({
+  REQUIRED_FUNCTIONS: FONT_CORE_REQUIRED_FUNCTIONS,
+  REQUIRED_EXPORTS: FONT_CORE_REQUIRED_EXPORTS,
+  validateExportsPresenceLenient,
+  createShaperFsAccess,
+  createAuthorityFsAccess,
+  classifyAuthorityBindingOptions,
+  buildAuthorityBindingSpec,
+  normalizeCodePointValue,
+  normalizeCodePointStrict,
+  collectCodePoints,
+  toByteViewSnapshot,
+  parseStatusReason,
+  glyphBBoxReason,
+  shapingReasonForCode,
+  readRawFloat32,
+  readProp,
+  isObjectLike,
+  present,
+  isArrayBufferLike,
+  isByteSource,
+  errorText,
+  describeValue,
+});
 
 export default createFontCoreAdapter;
