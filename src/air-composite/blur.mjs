@@ -1752,9 +1752,10 @@ const MASK_UNPACK_PIN = Object.freeze([
 // (Three.js leaves UNPACK_FLIP_Y_WEBGL=true) must never flip or skew the
 // vertex table. Best-effort: missing pixelStorei or rejected params are
 // skipped, never thrown. M55: prev values come from the tracked pixel-store
-// cache (seeded once / kept current through wrapped pixelStorei) instead of
-// six getParameter polls per upload, skipping a restore entry exactly when
-// the tracked value is unreadable, mirroring the legacy guard.
+// cache (seeded once / kept current through wrapped pixelStorei; a
+// post-seed pixelStorei replacement is re-detected and reseeded there)
+// instead of six getParameter polls per upload, skipping a restore entry
+// exactly when the tracked value is unreadable, mirroring the legacy guard.
 function pinMaskUnpackState(gl) {
   const saved = [];
   if (!gl || typeof gl.pixelStorei !== 'function') return saved;

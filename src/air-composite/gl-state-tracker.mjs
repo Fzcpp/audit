@@ -10,6 +10,12 @@
  *   - the first snapshot seeds the fields once from getParameter/isEnabled;
  *   - state-mutating GL methods on the context are wrapped once per context so
  *     external writers (renderer, Three, host callbacks) keep the cache in sync;
+ *   - pixelStorei is wrapped like the other mutators, but a host that replaces
+ *     `gl.pixelStorei` after the seed (a common pattern: instrumented contexts,
+ *     test doubles, host-side pin wrappers) silently bypasses the mutator, so
+ *     the installed wrapper's identity is re-checked before tracked reads —
+ *     on mismatch the pixel-store cache is reseeded from GL and the replacement
+ *     is wrapped (per-read live queries when it cannot be wrapped);
  *   - pre-installed transform wrappers on viewport/scissor (air-web-boot's
  *     letterbox proxy, marked `__airViewportProxyState`/`__airScissorProxyState`)
  *     map caller args before they reach GL: those methods are left unwrapped
@@ -140,6 +146,11 @@ function createTrackerState() {
     caps: new Map(),
     blend: [undefined, undefined, undefined, undefined, undefined, undefined],
     pixelStore: new Map(),
+    // Identity of the pixelStorei wrapper this tracker installed (null when
+    // the method was not wrapped). Re-checked before tracked pixel-store
+    // reads: a host replacement bypasses the mutator and would leave the
+    // cache stale. `false` = unwrappable: reseed per read instead.
+    pixelStoreiWrapped: undefined,
   };
 }
 
@@ -431,6 +442,7 @@ function makeTrackedMutator(gl, state, original, update) {
 
 function installStateWrappers(gl, state) {
   const installed = [];
+  state.pixelStoreiWrapped = false;
   const prevProxyViewport = state.proxyViewport;
   const prevProxyScissor = state.proxyScissor;
   state.proxyViewport = false;
@@ -455,6 +467,7 @@ function installStateWrappers(gl, state) {
       gl[name] = wrapped;
       if (gl[name] !== wrapped) throw new Error('GL state tracker wrapper was not installed');
       installed.push([name, original]);
+      if (name === 'pixelStorei') state.pixelStoreiWrapped = wrapped;
     }
     return true;
   } catch {
@@ -467,6 +480,7 @@ function installStateWrappers(gl, state) {
     }
     state.proxyViewport = prevProxyViewport;
     state.proxyScissor = prevProxyScissor;
+    state.pixelStoreiWrapped = false;
     return false;
   }
 }
@@ -713,8 +727,40 @@ export function readTrackedRenderbuffer(gl) {
   return state.renderbuffer === undefined ? null : state.renderbuffer;
 }
 
+// The wrapped pixelStorei mutator is the only thing keeping the pixel-store
+// cache current, so a post-seed replacement of `gl.pixelStorei` (host-side
+// instrumentation, test doubles, another module's pin wrapper) silently
+// writes around the tracker. Detect that by identity — mirroring the
+// viewport-proxy handling — and re-establish tracking: reseed from GL, then
+// wrap the replacement so later writes stay tracked. When the replacement
+// cannot be wrapped (or there is no getParameter to read from), the cache is
+// refreshed from GL per read via the `false` sentinel; `undefined` means the
+// method was never wrapped and the untracked per-snapshot path owns the seed.
+function refreshPixelStoreTracking(gl, state) {
+  let current;
+  try {
+    current = gl ? gl.pixelStorei : undefined;
+  } catch {
+    current = undefined;
+  }
+  if (current === state.pixelStoreiWrapped) return;
+  state.pixelStore = readPixelStoreFromGL(state, gl);
+  state.pixelStoreiWrapped = false;
+  if (typeof current !== 'function') return;
+  const update = STATE_MUTATOR_BY_NAME.get('pixelStorei');
+  if (!update) return;
+  const wrapped = makeTrackedMutator(gl, state, current, update);
+  try {
+    gl.pixelStorei = wrapped;
+    if (gl.pixelStorei === wrapped) state.pixelStoreiWrapped = wrapped;
+  } catch {
+    // Unwrappable replacement: the `false` sentinel keeps later reads live.
+  }
+}
+
 export function readTrackedPixelStorei(gl, pname) {
   const state = ensureState(gl);
+  if (state.pixelStoreiWrapped !== undefined) refreshPixelStoreTracking(gl, state);
   if (!(state.pixelStore instanceof Map) || !state.pixelStore.has(pname)) return undefined;
   return state.pixelStore.get(pname);
 }

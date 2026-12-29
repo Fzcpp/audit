@@ -96,7 +96,7 @@ function instrumentGetParameter(env) {
   };
 }
 
-function makePolygonItem() {
+function makePolygonItem(shift = 0) {
   return {
     kind: RENDER_KIND.BACKDROP_BLUR,
     role: 'backdrop-blur',
@@ -111,9 +111,9 @@ function makePolygonItem() {
       type: 'polygon',
       fillRule: 'nonzero',
       points: [
-        { x: 40, y: 50 },
-        { x: 120, y: 50 },
-        { x: 120, y: 110 },
+        { x: 40 + shift, y: 50 },
+        { x: 120 + shift, y: 50 },
+        { x: 120 + shift, y: 110 },
       ],
     },
   };
@@ -189,6 +189,115 @@ test('m55 mask pin: steady polygon uploads issue zero UNPACK getParameter polls 
   assert.equal(store.get(UNPACK.FLIP_Y), false);
   assert.equal(store.get(UNPACK.ALIGNMENT), 8);
   assert.deepEqual(env.errors, []);
+  queries.restore();
+});
+
+test('m55 mask pin: post-seed pixelStorei replacement is detected, reseeded and re-tracked (no silent caller-state revert)', () => {
+  const env = createMockGL({ defaultViewportWidth: 400, defaultViewportHeight: 300 });
+  const { store } = installUnpackStore(env, {
+    [UNPACK.FLIP_Y]: true,
+    [UNPACK.PREMULTIPLY_ALPHA]: true,
+    [UNPACK.ROW_LENGTH]: 3,
+    [UNPACK.SKIP_ROWS]: 2,
+    [UNPACK.SKIP_PIXELS]: 5,
+    [UNPACK.ALIGNMENT]: 1,
+  });
+  const gl = env.gl;
+  gl.viewport(0, 0, 400, 300);
+  const pool = createFboPool({ gl, maxWidth: 1024, maxHeight: 1024 });
+  const pass = createBackdropBlurPass({ gl, fboPool: pool });
+  const queries = instrumentGetParameter(env);
+  const callerTuple = () => new Map(UNPACK_NAMES.map((p) => [p, store.get(p)]));
+
+  // Warm-up frame seeds the tracker: pixelStorei is wrapped, cache = [true,…,1].
+  const warm = pass.apply({ items: [makePolygonItem()] });
+  assert.equal(warm.ok, true, JSON.stringify(warm.error || warm.code || ''));
+  assert.deepEqual(callerTuple(), new Map([
+    [UNPACK.FLIP_Y, true],
+    [UNPACK.PREMULTIPLY_ALPHA, true],
+    [UNPACK.ROW_LENGTH, 3],
+    [UNPACK.SKIP_ROWS, 2],
+    [UNPACK.SKIP_PIXELS, 5],
+    [UNPACK.ALIGNMENT, 1],
+  ]));
+
+  // The host REPLACES gl.pixelStorei after the seed with a bare store-writing
+  // function (the review probe scenario): wrapper bypassed, so the cache no
+  // longer sees the FLIP_Y=false / ALIGNMENT=8 writes that follow.
+  const hostReplacement = function hostReplacementPixelStorei(pname, value) {
+    env.calls.push({ method: 'pixelStorei', args: [pname, value] });
+    store.set(pname, value);
+  };
+  gl.pixelStorei = hostReplacement;
+  gl.pixelStorei(UNPACK.FLIP_Y, false);
+  gl.pixelStorei(UNPACK.ALIGNMENT, 8);
+  const bypassTuple = callerTuple();
+  assert.deepEqual(bypassTuple, new Map([
+    [UNPACK.FLIP_Y, false],
+    [UNPACK.PREMULTIPLY_ALPHA, true],
+    [UNPACK.ROW_LENGTH, 3],
+    [UNPACK.SKIP_ROWS, 2],
+    [UNPACK.SKIP_PIXELS, 5],
+    [UNPACK.ALIGNMENT, 8],
+  ]), 'probe setup: live store is [false,…,8] while the stale cache is [true,…,1]');
+
+  // The next polygon frame uploads (shifted points), so the pin runs. The
+  // stale cache [true,…,1] must NOT be what gets restored: detection on the
+  // pin's first tracked read reseeds from GL and re-applies [false,…,8].
+  const reconciled = pass.apply({ items: [makePolygonItem(1)] });
+  assert.equal(reconciled.ok, true, JSON.stringify(reconciled.error || reconciled.code || ''));
+  assert.equal(reconciled.appliedCount, 1);
+  assert.deepEqual(callerTuple(), bypassTuple, 'post-replacement frame restores the live caller tuple, not the stale seed');
+  assert.equal(store.get(UNPACK.FLIP_Y), false, 'FLIP_Y not reverted to the stale true');
+  assert.equal(store.get(UNPACK.ALIGNMENT), 8, 'ALIGNMENT not reverted to the stale 1');
+
+  // The replacement was re-wrapped: writes through gl.pixelStorei are
+  // tracked again and the steady path is query-free once more.
+  assert.notEqual(gl.pixelStorei, hostReplacement, 'replacement re-wrapped for tracking');
+  gl.pixelStorei(UNPACK.ROW_LENGTH, 9);
+  queries.reset();
+  const steady = pass.apply({ items: [makePolygonItem(2)] });
+  assert.equal(steady.ok, true, JSON.stringify(steady.error || steady.code || ''));
+  assert.equal(steady.appliedCount, 1);
+  assert.equal(queries.total(), 0, 're-tracked steady frame issues no getParameter at all');
+  assert.equal(store.get(UNPACK.ROW_LENGTH), 9, 'write through the re-wrapped replacement is tracked and restored');
+  assert.equal(store.get(UNPACK.FLIP_Y), false);
+  assert.equal(store.get(UNPACK.ALIGNMENT), 8);
+  assert.deepEqual(env.errors, []);
+  queries.restore();
+});
+
+test('m55 tracker: unwrappable pixelStorei replacement falls back to a live per-read reseed', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const { store } = installUnpackStore(env, { [UNPACK.FLIP_Y]: true, [UNPACK.ALIGNMENT]: 1 });
+  const gl = env.gl;
+  const queries = instrumentGetParameter(env);
+
+  const seeded = snapshotTrackedGLState(gl);
+  assert.equal(seeded.hasStateQuery, true);
+  assert.equal(readTrackedPixelStorei(gl, UNPACK.FLIP_Y), true);
+
+  // Install a replacement whose identity can never stick (accessor-backed
+  // setter swallows writes): the tracker must keep reading live values
+  // instead of trusting the cache.
+  const hostile = function hostileReplacementPixelStorei(pname, value) {
+    store.set(pname, value);
+  };
+  Object.defineProperty(gl, 'pixelStorei', {
+    configurable: true,
+    get: () => hostile,
+    set: () => {},
+  });
+  gl.pixelStorei(UNPACK.FLIP_Y, false);
+  gl.pixelStorei(UNPACK.ALIGNMENT, 8);
+
+  queries.reset();
+  assert.equal(readTrackedPixelStorei(gl, UNPACK.FLIP_Y), false, 'live value wins over the stale cache');
+  assert.equal(readTrackedPixelStorei(gl, UNPACK.ALIGNMENT), 8, 'live alignment wins over the stale cache');
+  assert.equal(queries.unpackTotal(), 12, 'each live read reseeds all six UNPACK flags');
+  // A second bypassed write through the replacement is still seen live.
+  gl.pixelStorei(UNPACK.FLIP_Y, true);
+  assert.equal(readTrackedPixelStorei(gl, UNPACK.FLIP_Y), true);
   queries.restore();
 });
 
