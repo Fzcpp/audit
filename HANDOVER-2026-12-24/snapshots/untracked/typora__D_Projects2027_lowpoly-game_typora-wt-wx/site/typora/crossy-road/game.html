@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#74c9f0">
+<title>天天过马路 3D · CROSSY ROAD</title>
+<meta name="description" content="天天过马路 3D：低多边形无尽跳跃。躲汽车、过河流、避火车，别让老鹰抓到你。收集金币解锁 8 名方块角色。">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css?v=185468767d">
+</head>
+<body class="state-loading">
+<canvas id="stage" aria-label="天天过马路 3D 游戏画面"></canvas>
+<div class="world-vignette" aria-hidden="true"></div>
+
+<header class="hud" id="hud" aria-live="polite">
+  <div class="hud-left">
+    <div class="hud-pill score-pill">
+      <span class="score-icon" aria-hidden="true"></span>
+      <div class="pill-text"><small>得分</small><strong id="score">0</strong></div>
+    </div>
+    <div class="hud-pill coin-pill" id="coin-pill">
+      <span class="coin-icon" aria-hidden="true"></span>
+      <strong id="hud-coins">0</strong>
+    </div>
+    <div class="hud-pill best-pill"><small>最高</small><strong id="hud-best">0</strong></div>
+  </div>
+  <div class="hud-actions">
+    <button class="round-btn" id="sound-btn" type="button" title="音效开关" aria-label="音效开关">♪</button>
+    <button class="round-btn" id="pause-btn" type="button" title="暂停" aria-label="暂停">Ⅱ</button>
+  </div>
+</header>
+
+<div class="eagle-warning" id="eagle-warning" role="status" aria-live="assertive" hidden>
+  <span class="eagle-badge" aria-hidden="true"></span>
+  <span>老鹰来了！快向前跳！</span>
+</div>
+
+<div class="train-warning" id="train-warning" role="status" aria-live="assertive" hidden>
+  <span class="train-badge" aria-hidden="true">!</span>
+  <span>火车即将通过</span>
+</div>
+
+<section class="screen menu-screen" id="menu">
+  <div class="menu-panel">
+    <p class="eyebrow"><span class="dot"></span> LOWPOLY 游戏厅 · 无尽跳跃</p>
+    <h1 class="logo">
+      <span class="logo-cn">天天过马路</span>
+      <span class="logo-badge">3D</span>
+    </h1>
+    <p class="subtitle">CROSSY ROAD · 一步一格，越过车流与河流</p>
+    <div class="menu-actions">
+      <button class="btn primary big" id="play-btn" type="button" disabled>正在载入角色…</button>
+      <div class="boot-progress" id="boot-progress" role="progressbar" aria-label="载入进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i id="boot-progress-fill"></i></div>
+      <div class="menu-row">
+        <button class="btn secondary" id="shop-btn" type="button">角色收藏 <b class="inline-coin" id="menu-coins">0</b></button>
+        <button class="btn ghost" id="records-btn" type="button">纪录榜</button>
+        <button class="btn ghost" id="exit-btn" type="button">返回游戏厅</button>
+      </div>
+    </div>
+    <div class="menu-meta">
+      <div><span>最高纪录</span><strong id="menu-best">0</strong></div>
+      <div><span>角色收集</span><strong id="menu-roster">1 / 8</strong></div>
+    </div>
+    <p class="menu-keys"><kbd>WASD</kbd> / <kbd>方向键</kbd> 跳跃 · <kbd>Space</kbd> 按住蓄力 · <kbd>P</kbd> 暂停 · <kbd>M</kbd> 静音</p>
+    <p class="menu-keys menu-keys-touch">按住画面或空格蓄力，拖动选择方向，松手起跳。</p>
+    <button class="menu-help" id="help-btn" type="button">玩法</button>
+  </div>
+  <div class="character-plate">
+    <strong id="menu-char-name">小鸡</strong>
+    <span id="menu-char-line">一切史诗旅程的起点</span>
+  </div>
+</section>
+
+<section class="screen shop-screen" id="shop" hidden>
+  <div class="shop-panel">
+    <header class="shop-head">
+      <div>
+        <p class="eyebrow"><span class="dot"></span> 角色收藏</p>
+        <h2>选一个过马路搭子</h2>
+      </div>
+      <div class="shop-wallet"><span class="coin-icon" aria-hidden="true"></span><b id="shop-coins">0</b></div>
+      <button class="close-btn" id="shop-close" type="button" aria-label="关闭角色收藏">×</button>
+    </header>
+    <div class="shop-grid" id="shop-grid"></div>
+    <p class="shop-note">金币会在每局结束时存入钱包。角色只是外观，不影响跳跃速度。</p>
+  </div>
+</section>
+
+<section class="screen tutorial-screen" id="tutorial" hidden>
+  <div class="card tutorial-card">
+    <p class="eyebrow"><span class="dot"></span> 新手指南</p>
+    <h2>三步，过马路</h2>
+    <div class="tutorial-steps">
+      <div class="tutorial-step">
+        <span class="tutorial-num">1</span>
+        <div><b>按住蓄力</b><p>按住画面，角色会蹲下，脚下亮起蓄力圈。</p></div>
+        <span class="tutorial-glyph">◉</span>
+      </div>
+      <div class="tutorial-step">
+        <span class="tutorial-num">2</span>
+        <div><b>拖动选方向</b><p>向左、右、下拖动会改变方向；点按或向上拖就是向前。</p></div>
+        <span class="tutorial-glyph">⇆</span>
+      </div>
+      <div class="tutorial-step">
+        <span class="tutorial-num">3</span>
+        <div><b>松手起跳</b><p>躲汽车、踩木头过河、避开火车。别站着不动，老鹰会来。</p></div>
+        <span class="tutorial-glyph">↑</span>
+      </div>
+    </div>
+    <p class="welcome-note" id="welcome-note" hidden>新人礼物：<b>20 金币</b> 已经放进金币钱包。</p>
+    <div class="menu-row tutorial-actions">
+      <button class="btn primary" id="tutorial-start" type="button">开始过马路</button>
+      <button class="btn ghost" id="tutorial-close" type="button">先看看菜单</button>
+    </div>
+  </div>
+</section>
+
+<section class="screen records-screen" id="records" hidden>
+  <div class="shop-panel records-panel">
+    <header class="shop-head">
+      <div>
+        <p class="eyebrow"><span class="dot"></span> 本地纪录</p>
+        <h2>挑战自己的最远格数</h2>
+      </div>
+      <button class="close-btn" id="records-close" type="button" aria-label="关闭纪录">×</button>
+    </header>
+    <div class="record-stats" id="record-stats"></div>
+    <ol class="score-list" id="score-list"></ol>
+    <p class="shop-note">纪录只保存在本机浏览器里；每次结算都会自动记录。</p>
+  </div>
+</section>
+
+<section class="screen boot-error-screen" id="boot-error" hidden>
+  <div class="card compact">
+    <p class="eyebrow"><span class="dot"></span> 载入失败</p>
+    <h2>没能把角色带上路</h2>
+    <p class="lead">模型或网络暂时不可用。请检查网络，重新载入一次。</p>
+    <div class="stack">
+      <button class="btn primary" id="reload-btn" type="button">重新载入</button>
+      <button class="btn ghost" id="boot-exit" type="button">返回游戏厅</button>
+    </div>
+  </div>
+</section>
+
+<section class="screen pause-screen" id="pause" hidden>
+  <div class="card compact">
+    <p class="eyebrow"><span class="dot"></span> 已暂停</p>
+    <h2>歇一会儿</h2>
+    <p class="lead">车流不会等你，但游戏会。</p>
+    <div class="stack">
+      <button class="btn primary" id="resume-btn" type="button">继续游戏 <kbd>P</kbd></button>
+      <button class="btn secondary" id="pause-restart" type="button">重新开始</button>
+      <button class="btn ghost" id="pause-exit" type="button">返回游戏厅</button>
+    </div>
+  </div>
+</section>
+
+<section class="screen over-screen" id="over" hidden>
+  <div class="card over-card">
+    <p class="eyebrow" id="over-eyebrow"><span class="dot"></span> 被撞飞了</p>
+    <h2>本局结束</h2>
+    <div class="result-big">
+      <span>得分</span>
+      <strong id="final-score">0</strong>
+      <small id="new-record" hidden>新纪录！</small>
+    </div>
+    <div class="result-grid">
+      <div><span>最远格数</span><b id="final-rows">0</b></div>
+      <div><span>收集金币</span><b id="final-coins">+0</b></div>
+      <div><span>最高纪录</span><b id="final-best">0</b></div>
+    </div>
+    <div class="menu-row over-actions">
+      <button class="btn primary" id="again-btn" type="button">再来一局 <kbd>R</kbd></button>
+      <button class="btn secondary" id="over-menu-btn" type="button">返回菜单</button>
+    </div>
+    <p class="hint">按 <kbd>R</kbd> 或 <kbd>Enter</kbd> 立即重开。</p>
+  </div>
+</section>
+
+<div class="charge-hud" id="charge-hud" hidden>
+  <div class="charge-orb" id="charge-orb" aria-hidden="true"><span class="charge-arrow" id="charge-arrow">↑</span></div>
+  <div class="charge-copy"><b>蓄力</b><span id="charge-label">松手向前跳</span></div>
+</div>
+
+<div class="touch-pad" id="touch-pad" aria-label="触摸操作">
+  <button type="button" data-dir="up" aria-label="向前跳">▲</button>
+  <button type="button" data-dir="left" aria-label="向左跳">◀</button>
+  <button type="button" data-dir="down" aria-label="向后跳">▼</button>
+  <button type="button" data-dir="right" aria-label="向右跳">▶</button>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="game.js?v=f6b29558a2"></script>
+</body>
+</html>

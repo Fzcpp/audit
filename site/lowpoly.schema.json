@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fzcpp.github.io/lowpoly-game/lowpoly.schema.json",
+  "title": "lowpoly.json",
+  "description": "lowpoly-game 子游戏元数据。",
+  "type": "object",
+  "required": ["id", "title", "description", "status"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "maxLength": 40
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40
+    },
+    "subtitle": {
+      "type": "string",
+      "maxLength": 80
+    },
+    "description": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "tags": {
+      "type": "array",
+      "maxItems": 6,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 12
+      }
+    },
+    "status": {
+      "enum": ["playable", "wip", "coming-soon"]
+    },
+    "entry": {
+      "type": "string",
+      "pattern": "^[^/].*$"
+    },
+    "cover": {
+      "type": "string",
+      "pattern": "^[^/].*$"
+    },
+    "accent": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$"
+    },
+    "featured": {
+      "type": "boolean"
+    },
+    "order": {
+      "type": "number"
+    },
+    "players": {
+      "type": "string",
+      "maxLength": 20
+    },
+    "genre": {
+      "type": "string",
+      "maxLength": 20
+    },
+    "repo": {
+      "type": "string",
+      "format": "uri"
+    },
+    "output": {
+      "type": "string",
+      "pattern": "^[^/].*$"
+    },
+    "audit": {
+      "type": "boolean",
+      "description": "为 true 时总站构建生成 audit 适配版（site/audit/<id>/，own-rust 布局内核 + WebGL2 mountIR），并在 games.json 写入 auditUrl；原版与 Audit 二选一，播放器工具栏的 Audit 按钮据此切换。"
+    },
+    "typora": {
+      "type": "boolean",
+      "description": "已废弃兼容别名：构建期作为 audit opt-in 兼容读取，不再生成 typora 适配版。"
+    },
+    "build": {
+      "oneOf": [
+        {
+          "type": "boolean",
+          "const": false
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "install": {
+              "type": ["string", "null"]
+            },
+            "build": {
+              "type": ["string", "null"]
+            },
+            "stage": {
+              "type": ["string", "null"]
+            },
+            "output": {
+              "type": "string",
+              "pattern": "^[^/].*$"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "enum": ["playable", "wip"]
+          }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "required": ["entry"]
+      }
+    }
+  ]
+}

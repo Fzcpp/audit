@@ -1,0 +1,5478 @@
+{
+  "version": 1,
+  "game": "metro-dash",
+  "viewport": {
+    "width": 800,
+    "height": 997
+  },
+  "html": {
+    "lang": "zh-CN",
+    "title": "地铁疾跑 3D · NIGHT LINE",
+    "bodyClass": "state-ready"
+  },
+  "root": {
+    "tag": "body",
+    "id": "",
+    "classes": [
+      "state-ready"
+    ],
+    "attrs": {},
+    "text": null,
+    "style": {},
+    "children": [
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n"
+      },
+      {
+        "tag": "canvas",
+        "id": "stage",
+        "classes": [],
+        "attrs": {
+          "aria-label": "地铁疾跑 3D 游戏画面"
+        },
+        "text": null,
+        "style": {},
+        "children": []
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n"
+      },
+      {
+        "tag": "div",
+        "id": "",
+        "classes": [
+          "vignette"
+        ],
+        "attrs": {
+          "aria-hidden": "true"
+        },
+        "text": null,
+        "style": {},
+        "children": []
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n\n"
+      },
+      {
+        "tag": "div",
+        "id": "hud",
+        "classes": [
+          "hud"
+        ],
+        "attrs": {
+          "aria-live": "polite"
+        },
+        "text": null,
+        "style": {},
+        "children": [
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "div",
+            "id": "",
+            "classes": [
+              "hud-stats"
+            ],
+            "attrs": {},
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "div",
+                "id": "",
+                "classes": [
+                  "stat",
+                  "stat-main"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "得分",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "strong",
+                    "id": "score",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "0",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "small",
+                    "id": "distance",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "0 m",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n    "
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "div",
+                "id": "",
+                "classes": [
+                  "stat"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "金币",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "strong",
+                    "id": "coins",
+                    "classes": [
+                      "gold"
+                    ],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "0",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n    "
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "div",
+                "id": "",
+                "classes": [
+                  "stat",
+                  "stat-best"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "最高",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "strong",
+                    "id": "best",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "0",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n    "
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n  "
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "div",
+            "id": "",
+            "classes": [
+              "hud-actions"
+            ],
+            "attrs": {},
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "button",
+                "id": "sound-btn",
+                "classes": [
+                  "icon-btn"
+                ],
+                "attrs": {
+                  "type": "button",
+                  "title": "音效开关",
+                  "aria-label": "音效开关"
+                },
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "♪",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "button",
+                "id": "pause-btn",
+                "classes": [
+                  "icon-btn",
+                  "pause-btn"
+                ],
+                "attrs": {
+                  "type": "button",
+                  "title": "暂停",
+                  "aria-label": "暂停"
+                },
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "Ⅱ",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n  "
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n"
+          }
+        ]
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n\n"
+      },
+      {
+        "tag": "div",
+        "id": "powerups",
+        "classes": [
+          "powerups"
+        ],
+        "attrs": {
+          "aria-live": "polite"
+        },
+        "text": null,
+        "style": {},
+        "children": [
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "span",
+            "id": "pu-shield",
+            "classes": [
+              "powerup",
+              "pu-shield"
+            ],
+            "attrs": {
+              "hidden": ""
+            },
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": "护盾",
+                "style": {},
+                "children": []
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "span",
+            "id": "pu-magnet",
+            "classes": [
+              "powerup",
+              "pu-magnet"
+            ],
+            "attrs": {
+              "hidden": ""
+            },
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": "磁铁 ",
+                "style": {},
+                "children": []
+              },
+              {
+                "tag": "b",
+                "id": "pu-magnet-time",
+                "classes": [],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": []
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "span",
+            "id": "pu-x2",
+            "classes": [
+              "powerup",
+              "pu-x2"
+            ],
+            "attrs": {
+              "hidden": ""
+            },
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": "双倍 ",
+                "style": {},
+                "children": []
+              },
+              {
+                "tag": "b",
+                "id": "pu-x2-time",
+                "classes": [],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": []
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n"
+          }
+        ]
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n\n"
+      },
+      {
+        "tag": "div",
+        "id": "start-overlay",
+        "classes": [
+          "overlay"
+        ],
+        "attrs": {},
+        "text": null,
+        "style": {},
+        "children": [
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "section",
+            "id": "",
+            "classes": [
+              "panel",
+              "start-panel"
+            ],
+            "attrs": {},
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "eyebrow"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " NIGHT LINE · 无尽跑酷",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "h1",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "地铁",
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "br",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "em",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "疾跑 3D",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "lead"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "霓虹地铁线没有终点。变道、起跳、滑铲；看到车头的橙色坡道就冲上去，从车顶继续跑。",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "div",
+                "id": "",
+                "classes": [
+                  "keys"
+                ],
+                "attrs": {
+                  "aria-label": "操作方式"
+                },
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "A",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "D",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " / ",
+                        "style": {},
+                        "children": []
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "←",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "→",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " 变道",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "W",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " / ",
+                        "style": {},
+                        "children": []
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "↑",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " / ",
+                        "style": {},
+                        "children": []
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "空格",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " 跳跃",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "S",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " / ",
+                        "style": {},
+                        "children": []
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "↓",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " 滑铲",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "P",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " / ",
+                        "style": {},
+                        "children": []
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "Esc",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": " 暂停",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n    "
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "button",
+                "id": "start-btn",
+                "classes": [
+                  "btn",
+                  "primary"
+                ],
+                "attrs": {
+                  "type": "button",
+                  "disabled": ""
+                },
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "正在载入…",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "hint"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "手机上左右/上下滑动屏幕；也可以使用底部方向键。橙色坡道能跑上车顶，空中贴住长车侧可以飞檐走壁。",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "best-line"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "历史最高 ",
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "b",
+                    "id": "start-best",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "0",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n  "
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n"
+          }
+        ]
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n\n"
+      },
+      {
+        "tag": "div",
+        "id": "pause-overlay",
+        "classes": [
+          "overlay"
+        ],
+        "attrs": {
+          "hidden": ""
+        },
+        "text": null,
+        "style": {},
+        "children": [
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "section",
+            "id": "",
+            "classes": [
+              "panel",
+              "compact"
+            ],
+            "attrs": {},
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "eyebrow"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " PAUSED",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "h2",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "已暂停",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "lead"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "喘口气，地铁不会跑掉。",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "div",
+                "id": "",
+                "classes": [
+                  "menu"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "button",
+                    "id": "resume-btn",
+                    "classes": [
+                      "btn",
+                      "primary"
+                    ],
+                    "attrs": {
+                      "type": "button"
+                    },
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "继续奔跑 ",
+                        "style": {},
+                        "children": []
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "P",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "button",
+                    "id": "pause-restart",
+                    "classes": [
+                      "btn",
+                      "ghost"
+                    ],
+                    "attrs": {
+                      "type": "button"
+                    },
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "重新开始",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "button",
+                    "id": "pause-exit",
+                    "classes": [
+                      "btn",
+                      "ghost"
+                    ],
+                    "attrs": {
+                      "type": "button"
+                    },
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "返回游戏厅",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n    "
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n  "
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n"
+          }
+        ]
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n\n"
+      },
+      {
+        "tag": "div",
+        "id": "over-overlay",
+        "classes": [
+          "overlay"
+        ],
+        "attrs": {
+          "hidden": ""
+        },
+        "text": null,
+        "style": {},
+        "children": [
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "section",
+            "id": "",
+            "classes": [
+              "panel"
+            ],
+            "attrs": {},
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "eyebrow"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "span",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " RUN OVER",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "h2",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "本次结束",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "new-record",
+                "classes": [
+                  "new-record"
+                ],
+                "attrs": {
+                  "hidden": ""
+                },
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "新纪录！",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "div",
+                "id": "",
+                "classes": [
+                  "result"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "div",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "span",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "得分",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "b",
+                        "id": "final-score",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "0",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "div",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "span",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "金币",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "b",
+                        "id": "final-coins",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "0",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "div",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "span",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "距离",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      },
+                      {
+                        "tag": "b",
+                        "id": "final-distance",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "0 m",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n    "
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "best-line"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "历史最高 ",
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "b",
+                    "id": "final-best",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "0",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "div",
+                "id": "",
+                "classes": [
+                  "actions"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "button",
+                    "id": "again-btn",
+                    "classes": [
+                      "btn",
+                      "primary"
+                    ],
+                    "attrs": {
+                      "type": "button"
+                    },
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "再跑一次 ",
+                        "style": {},
+                        "children": []
+                      },
+                      {
+                        "tag": "kbd",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": null,
+                        "style": {},
+                        "children": [
+                          {
+                            "tag": "#text",
+                            "id": "",
+                            "classes": [],
+                            "attrs": {},
+                            "text": "R",
+                            "style": {},
+                            "children": []
+                          }
+                        ]
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n      "
+                  },
+                  {
+                    "tag": "button",
+                    "id": "over-exit",
+                    "classes": [
+                      "btn",
+                      "ghost"
+                    ],
+                    "attrs": {
+                      "type": "button"
+                    },
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "返回游戏厅",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " ",
+                    "style": {},
+                    "children": [],
+                    "raw": "\n    "
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n    "
+              },
+              {
+                "tag": "p",
+                "id": "",
+                "classes": [
+                  "hint"
+                ],
+                "attrs": {},
+                "text": null,
+                "style": {},
+                "children": [
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": "按 ",
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "kbd",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "R",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " 或 ",
+                    "style": {},
+                    "children": []
+                  },
+                  {
+                    "tag": "kbd",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": null,
+                    "style": {},
+                    "children": [
+                      {
+                        "tag": "#text",
+                        "id": "",
+                        "classes": [],
+                        "attrs": {},
+                        "text": "Enter",
+                        "style": {},
+                        "children": []
+                      }
+                    ]
+                  },
+                  {
+                    "tag": "#text",
+                    "id": "",
+                    "classes": [],
+                    "attrs": {},
+                    "text": " 直接重开。",
+                    "style": {},
+                    "children": []
+                  }
+                ]
+              },
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": " ",
+                "style": {},
+                "children": [],
+                "raw": "\n  "
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n"
+          }
+        ]
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n\n"
+      },
+      {
+        "tag": "div",
+        "id": "touch-pad",
+        "classes": [
+          "touch-pad"
+        ],
+        "attrs": {
+          "aria-label": "触摸操作"
+        },
+        "text": null,
+        "style": {},
+        "children": [
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "button",
+            "id": "",
+            "classes": [],
+            "attrs": {
+              "type": "button",
+              "data-action": "up",
+              "aria-label": "跳跃"
+            },
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": "↑",
+                "style": {},
+                "children": []
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "button",
+            "id": "",
+            "classes": [],
+            "attrs": {
+              "type": "button",
+              "data-action": "left",
+              "aria-label": "向左变道"
+            },
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": "←",
+                "style": {},
+                "children": []
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "button",
+            "id": "",
+            "classes": [],
+            "attrs": {
+              "type": "button",
+              "data-action": "down",
+              "aria-label": "滑铲"
+            },
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": "↓",
+                "style": {},
+                "children": []
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n  "
+          },
+          {
+            "tag": "button",
+            "id": "",
+            "classes": [],
+            "attrs": {
+              "type": "button",
+              "data-action": "right",
+              "aria-label": "向右变道"
+            },
+            "text": null,
+            "style": {},
+            "children": [
+              {
+                "tag": "#text",
+                "id": "",
+                "classes": [],
+                "attrs": {},
+                "text": "→",
+                "style": {},
+                "children": []
+              }
+            ]
+          },
+          {
+            "tag": "#text",
+            "id": "",
+            "classes": [],
+            "attrs": {},
+            "text": " ",
+            "style": {},
+            "children": [],
+            "raw": "\n"
+          }
+        ]
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n\n"
+      },
+      {
+        "tag": "div",
+        "id": "toast",
+        "classes": [
+          "toast"
+        ],
+        "attrs": {
+          "hidden": ""
+        },
+        "text": null,
+        "style": {},
+        "children": []
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n\n"
+      },
+      {
+        "tag": "#text",
+        "id": "",
+        "classes": [],
+        "attrs": {},
+        "text": " ",
+        "style": {},
+        "children": [],
+        "raw": "\n"
+      }
+    ]
+  },
+  "rules": [
+    {
+      "selector": "*",
+      "specificity": [
+        0,
+        0,
+        0
+      ],
+      "order": 0,
+      "style": {
+        "boxSizing": "border-box"
+      },
+      "important": false
+    },
+    {
+      "selector": "html",
+      "specificity": [
+        0,
+        0,
+        1
+      ],
+      "order": 1,
+      "style": {
+        "width": "100%",
+        "height": "100%",
+        "margin": {
+          "top": 0,
+          "right": 0,
+          "bottom": 0,
+          "left": 0
+        },
+        "marginTop": 0,
+        "marginRight": 0,
+        "marginBottom": 0,
+        "marginLeft": 0,
+        "overflow": "hidden",
+        "background": "var(--bg)",
+        "color": "var(--text)",
+        "fontFamily": "var(--font-ui)"
+      },
+      "important": false
+    },
+    {
+      "selector": "body",
+      "specificity": [
+        0,
+        0,
+        1
+      ],
+      "order": 2,
+      "style": {
+        "width": "100%",
+        "height": "100%",
+        "margin": {
+          "top": 0,
+          "right": 0,
+          "bottom": 0,
+          "left": 0
+        },
+        "marginTop": 0,
+        "marginRight": 0,
+        "marginBottom": 0,
+        "marginLeft": 0,
+        "overflow": "hidden",
+        "background": "var(--bg)",
+        "color": "var(--text)",
+        "fontFamily": "var(--font-ui)"
+      },
+      "important": false
+    },
+    {
+      "selector": "button",
+      "specificity": [
+        0,
+        0,
+        1
+      ],
+      "order": 3,
+      "style": {
+        "font": "inherit",
+        "color": "inherit"
+      },
+      "important": false
+    },
+    {
+      "selector": "[hidden]",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 4,
+      "style": {
+        "display": "none"
+      },
+      "important": true
+    },
+    {
+      "selector": "#stage",
+      "specificity": [
+        1,
+        0,
+        0
+      ],
+      "order": 5,
+      "style": {
+        "position": "fixed",
+        "top": 0,
+        "right": 0,
+        "bottom": 0,
+        "left": 0,
+        "display": "block",
+        "width": "100%",
+        "height": "100%",
+        "outline": "none"
+      },
+      "important": false
+    },
+    {
+      "selector": ".vignette",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 6,
+      "style": {
+        "position": "fixed",
+        "top": 0,
+        "right": 0,
+        "bottom": 0,
+        "left": 0,
+        "zIndex": 2,
+        "pointerEvents": "none",
+        "background": {
+          "type": "background",
+          "layers": [
+            {
+              "type": "radial",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "transparent",
+                  "offset": 48,
+                  "unit": "%"
+                },
+                {
+                  "color": "rgba(2, 5, 12, .52)",
+                  "offset": 100,
+                  "unit": "%"
+                }
+              ],
+              "shape": "ellipse",
+              "size": {
+                "rx": {
+                  "offset": 120,
+                  "unit": "%"
+                },
+                "ry": {
+                  "offset": 90,
+                  "unit": "%"
+                }
+              },
+              "center": {
+                "x": "50%",
+                "y": "38%"
+              }
+            },
+            {
+              "type": "linear",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "rgba(4, 7, 16, .25)",
+                  "offset": null,
+                  "unit": "%"
+                },
+                {
+                  "color": "transparent",
+                  "offset": 22,
+                  "unit": "%"
+                },
+                {
+                  "color": "transparent",
+                  "offset": 74,
+                  "unit": "%"
+                },
+                {
+                  "color": "rgba(4, 7, 16, .5)",
+                  "offset": null,
+                  "unit": "%"
+                }
+              ],
+              "angle": 180
+            }
+          ],
+          "color": null,
+          "raw": "radial-gradient(120% 90% at 50% 38%, transparent 48%, rgba(2, 5, 12, .52) 100%),\r\n    linear-gradient(180deg, rgba(4, 7, 16, .25), transparent 22%, transparent 74%, rgba(4, 7, 16, .5))",
+          "unsupported": []
+        },
+        "transition": "box-shadow .18s ease",
+        "transitionProperty": "box-shadow",
+        "transitionDuration": ".18s",
+        "transitionTimingFunction": "ease"
+      },
+      "important": false,
+      "motion": {
+        "transition": "box-shadow .18s ease",
+        "transitionProperty": "box-shadow",
+        "transitionDuration": ".18s",
+        "transitionTimingFunction": "ease"
+      }
+    },
+    {
+      "selector": "body.near-miss .vignette",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 7,
+      "style": {
+        "boxShadow": {
+          "color": "rgba(95, 240, 255, .32)",
+          "x": 0,
+          "y": 0,
+          "blur": 100,
+          "spread": 0,
+          "inset": true
+        },
+        "boxShadowLayers": [
+          {
+            "color": "rgba(95, 240, 255, .32)",
+            "x": 0,
+            "y": 0,
+            "blur": 100,
+            "spread": 0,
+            "inset": true
+          }
+        ]
+      },
+      "important": false
+    },
+    {
+      "selector": ".hud",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 8,
+      "style": {
+        "position": "fixed",
+        "zIndex": 12,
+        "top": 0,
+        "right": 0,
+        "bottom": "auto",
+        "left": 0,
+        "display": "flex",
+        "alignItems": "flex-start",
+        "justifyContent": "space-between",
+        "rowGap": 16,
+        "columnGap": 16,
+        "padding": {
+          "top": 18,
+          "right": 22,
+          "bottom": 18,
+          "left": 22
+        },
+        "paddingTop": 18,
+        "paddingRight": 22,
+        "paddingBottom": 18,
+        "paddingLeft": 22,
+        "pointerEvents": "none",
+        "transition": "opacity .25s ease",
+        "transitionProperty": "opacity",
+        "transitionDuration": ".25s",
+        "transitionTimingFunction": "ease"
+      },
+      "important": false,
+      "motion": {
+        "transition": "opacity .25s ease",
+        "transitionProperty": "opacity",
+        "transitionDuration": ".25s",
+        "transitionTimingFunction": "ease"
+      }
+    },
+    {
+      "selector": "body.state-ready .hud",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 9,
+      "style": {
+        "opacity": 0,
+        "pointerEvents": "none"
+      },
+      "important": false
+    },
+    {
+      "selector": "body.state-over .hud",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 10,
+      "style": {
+        "opacity": 0,
+        "pointerEvents": "none"
+      },
+      "important": false
+    },
+    {
+      "selector": "body.state-paused .hud",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 11,
+      "style": {
+        "opacity": 0.35,
+        "pointerEvents": "none"
+      },
+      "important": false
+    },
+    {
+      "selector": ".hud-stats",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 12,
+      "style": {
+        "display": "flex",
+        "alignItems": "stretch",
+        "rowGap": 8,
+        "columnGap": 8,
+        "flexWrap": "wrap"
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 13,
+      "style": {
+        "minWidth": 88,
+        "padding": {
+          "top": 9,
+          "right": 13,
+          "bottom": 10,
+          "left": 13
+        },
+        "paddingTop": 9,
+        "paddingRight": 13,
+        "paddingBottom": 10,
+        "paddingLeft": 13,
+        "border": "1px solid var(--line)",
+        "borderRadius": 12,
+        "background": {
+          "type": "background",
+          "layers": [
+            {
+              "type": "linear",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "rgba(12, 20, 37, .8)",
+                  "offset": null,
+                  "unit": "%"
+                },
+                {
+                  "color": "rgba(8, 13, 25, .64)",
+                  "offset": null,
+                  "unit": "%"
+                }
+              ],
+              "angle": 180
+            }
+          ],
+          "color": null,
+          "raw": "linear-gradient(180deg, rgba(12, 20, 37, .8), rgba(8, 13, 25, .64))",
+          "unsupported": []
+        },
+        "boxShadow": {
+          "color": "rgba(0, 0, 0, .18)",
+          "x": 0,
+          "y": 12,
+          "blur": 30,
+          "spread": 0,
+          "inset": false
+        },
+        "boxShadowLayers": [
+          {
+            "color": "rgba(0, 0, 0, .18)",
+            "x": 0,
+            "y": 12,
+            "blur": 30,
+            "spread": 0,
+            "inset": false
+          }
+        ],
+        "backdropFilter": "blur(12px)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat span",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 14,
+      "style": {
+        "display": "block",
+        "color": "var(--muted)",
+        "fontSize": 9,
+        "letterSpacing": ".18em",
+        "textTransform": "uppercase"
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat strong",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 15,
+      "style": {
+        "display": "block",
+        "marginTop": 2,
+        "fontFamily": "var(--font-display)",
+        "fontSize": 25,
+        "lineHeight": "1",
+        "fontVariantNumeric": "tabular-nums"
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat small",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 16,
+      "style": {
+        "color": "var(--dim)",
+        "fontSize": 10,
+        "fontVariantNumeric": "tabular-nums"
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat-main",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 17,
+      "style": {
+        "minWidth": 122
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat-main strong",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 18,
+      "style": {
+        "fontSize": 34,
+        "color": "var(--text)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat .gold",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 20,
+      "style": {
+        "color": "var(--orange)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat-best strong",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 21,
+      "style": {
+        "color": "var(--cyan)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".stat-best",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 22,
+      "style": {
+        "display": "none"
+      },
+      "important": false
+    },
+    {
+      "selector": ".hud-actions",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 23,
+      "style": {
+        "display": "flex",
+        "rowGap": 6,
+        "columnGap": 6,
+        "pointerEvents": "auto"
+      },
+      "important": false
+    },
+    {
+      "selector": ".powerups",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 24,
+      "style": {
+        "position": "fixed",
+        "zIndex": 13,
+        "top": 88,
+        "left": 22,
+        "display": "flex",
+        "flexWrap": "wrap",
+        "rowGap": 6,
+        "columnGap": 6,
+        "maxWidth": 280,
+        "pointerEvents": "none",
+        "transition": "opacity .25s ease",
+        "transitionProperty": "opacity",
+        "transitionDuration": ".25s",
+        "transitionTimingFunction": "ease"
+      },
+      "important": false,
+      "motion": {
+        "transition": "opacity .25s ease",
+        "transitionProperty": "opacity",
+        "transitionDuration": ".25s",
+        "transitionTimingFunction": "ease"
+      }
+    },
+    {
+      "selector": "body.state-ready .powerups",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 25,
+      "style": {
+        "opacity": 0
+      },
+      "important": false
+    },
+    {
+      "selector": "body.state-over .powerups",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 26,
+      "style": {
+        "opacity": 0
+      },
+      "important": false
+    },
+    {
+      "selector": "body.state-paused .powerups",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 27,
+      "style": {
+        "opacity": 0.35
+      },
+      "important": false
+    },
+    {
+      "selector": ".powerup",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 28,
+      "style": {
+        "padding": {
+          "top": 5,
+          "right": 9,
+          "bottom": 5,
+          "left": 9
+        },
+        "paddingTop": 5,
+        "paddingRight": 9,
+        "paddingBottom": 5,
+        "paddingLeft": 9,
+        "border": "1px solid var(--line-strong)",
+        "borderRadius": 999,
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(8, 14, 27, .72)",
+          "raw": "rgba(8, 14, 27, .72)",
+          "unsupported": []
+        },
+        "fontSize": 10,
+        "fontWeight": "700",
+        "letterSpacing": ".04em",
+        "backdropFilter": "blur(8px)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".powerup b",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 29,
+      "style": {
+        "marginLeft": 3,
+        "fontFamily": "var(--font-mono)",
+        "fontSize": 10,
+        "fontWeight": "700"
+      },
+      "important": false
+    },
+    {
+      "selector": ".pu-shield",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 30,
+      "style": {
+        "color": "var(--cyan)",
+        "borderTopColor": "rgba(95, 240, 255, .38)",
+        "borderRightColor": "rgba(95, 240, 255, .38)",
+        "borderBottomColor": "rgba(95, 240, 255, .38)",
+        "borderLeftColor": "rgba(95, 240, 255, .38)",
+        "borderColor": "rgba(95, 240, 255, .38)",
+        "boxShadow": {
+          "color": "rgba(95, 240, 255, .1)",
+          "x": 0,
+          "y": 0,
+          "blur": 18,
+          "spread": 0,
+          "inset": false
+        },
+        "boxShadowLayers": [
+          {
+            "color": "rgba(95, 240, 255, .1)",
+            "x": 0,
+            "y": 0,
+            "blur": 18,
+            "spread": 0,
+            "inset": false
+          }
+        ]
+      },
+      "important": false
+    },
+    {
+      "selector": ".pu-magnet",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 31,
+      "style": {
+        "color": "var(--magenta)",
+        "borderTopColor": "rgba(255, 79, 216, .38)",
+        "borderRightColor": "rgba(255, 79, 216, .38)",
+        "borderBottomColor": "rgba(255, 79, 216, .38)",
+        "borderLeftColor": "rgba(255, 79, 216, .38)",
+        "borderColor": "rgba(255, 79, 216, .38)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".pu-x2",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 32,
+      "style": {
+        "color": "var(--orange)",
+        "borderTopColor": "rgba(255, 178, 56, .4)",
+        "borderRightColor": "rgba(255, 178, 56, .4)",
+        "borderBottomColor": "rgba(255, 178, 56, .4)",
+        "borderLeftColor": "rgba(255, 178, 56, .4)",
+        "borderColor": "rgba(255, 178, 56, .4)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".icon-btn",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 33,
+      "style": {
+        "width": 40,
+        "height": 40,
+        "border": "1px solid var(--line)",
+        "borderRadius": 10,
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(9, 15, 28, .72)",
+          "raw": "rgba(9, 15, 28, .72)",
+          "unsupported": []
+        },
+        "color": "var(--text)",
+        "fontSize": 16,
+        "fontWeight": "800",
+        "cursor": "pointer",
+        "backdropFilter": "blur(10px)",
+        "transition": "background .18s ease, border-color .18s ease, transform .18s ease",
+        "transitionProperty": "background, border-color, transform",
+        "transitionDuration": ".18s, .18s, .18s",
+        "transitionTimingFunction": "ease, ease, ease",
+        "transitionDelay": "0s, 0s, 0s"
+      },
+      "important": false,
+      "motion": {
+        "transition": "background .18s ease, border-color .18s ease, transform .18s ease",
+        "transitionProperty": "background, border-color, transform",
+        "transitionDuration": ".18s, .18s, .18s",
+        "transitionTimingFunction": "ease, ease, ease",
+        "transitionDelay": "0s, 0s, 0s"
+      }
+    },
+    {
+      "selector": ".icon-btn.hover",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 34,
+      "style": {
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(23, 35, 57, .9)",
+          "raw": "rgba(23, 35, 57, .9)",
+          "unsupported": []
+        },
+        "borderColor": "var(--line-strong)",
+        "transform": "translateY(-1px)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".icon-btn.is-muted",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 35,
+      "style": {
+        "color": "var(--dim)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".overlay",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 36,
+      "style": {
+        "position": "fixed",
+        "zIndex": 20,
+        "top": 0,
+        "right": 0,
+        "bottom": 0,
+        "left": 0,
+        "display": "grid",
+        "alignItems": "center",
+        "justifyItems": "center",
+        "padding": {
+          "top": 24,
+          "right": 24,
+          "bottom": 24,
+          "left": 24
+        },
+        "paddingTop": 24,
+        "paddingRight": 24,
+        "paddingBottom": 24,
+        "paddingLeft": 24,
+        "overflow": "auto",
+        "background": {
+          "type": "background",
+          "layers": [
+            {
+              "type": "radial",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "rgba(8, 14, 28, .46)",
+                  "offset": null,
+                  "unit": "%"
+                },
+                {
+                  "color": "rgba(3, 6, 14, .9)",
+                  "offset": 78,
+                  "unit": "%"
+                }
+              ],
+              "shape": "ellipse",
+              "size": {
+                "rx": {
+                  "offset": 90,
+                  "unit": "%"
+                },
+                "ry": {
+                  "offset": 80,
+                  "unit": "%"
+                }
+              },
+              "center": {
+                "x": "50%",
+                "y": "42%"
+              }
+            },
+            {
+              "type": "linear",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "rgba(3, 6, 14, .55)",
+                  "offset": null,
+                  "unit": "%"
+                },
+                {
+                  "color": "rgba(3, 6, 14, .82)",
+                  "offset": null,
+                  "unit": "%"
+                }
+              ],
+              "angle": 180
+            }
+          ],
+          "color": null,
+          "raw": "radial-gradient(90% 80% at 50% 42%, rgba(8, 14, 28, .46), rgba(3, 6, 14, .9) 78%),\r\n    linear-gradient(180deg, rgba(3, 6, 14, .55), rgba(3, 6, 14, .82))",
+          "unsupported": []
+        },
+        "backdropFilter": "blur(7px)",
+        "animation": "overlay-in .28s ease both",
+        "animationName": "overlay-in",
+        "animationDuration": ".28s",
+        "animationTimingFunction": "ease",
+        "animationFillMode": "both"
+      },
+      "important": false,
+      "motion": {
+        "animation": "overlay-in .28s ease both",
+        "animationName": "overlay-in",
+        "animationDuration": ".28s",
+        "animationTimingFunction": "ease",
+        "animationFillMode": "both"
+      }
+    },
+    {
+      "selector": "#start-overlay",
+      "specificity": [
+        1,
+        0,
+        0
+      ],
+      "order": 37,
+      "style": {
+        "background": {
+          "type": "background",
+          "layers": [
+            {
+              "type": "radial",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "rgba(8, 14, 28, .22)",
+                  "offset": null,
+                  "unit": "%"
+                },
+                {
+                  "color": "rgba(3, 6, 14, .8)",
+                  "offset": 82,
+                  "unit": "%"
+                }
+              ],
+              "shape": "ellipse",
+              "size": {
+                "rx": {
+                  "offset": 82,
+                  "unit": "%"
+                },
+                "ry": {
+                  "offset": 78,
+                  "unit": "%"
+                }
+              },
+              "center": {
+                "x": "50%",
+                "y": "42%"
+              }
+            },
+            {
+              "type": "linear",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "rgba(3, 6, 14, .28)",
+                  "offset": null,
+                  "unit": "%"
+                },
+                {
+                  "color": "rgba(3, 6, 14, .72)",
+                  "offset": null,
+                  "unit": "%"
+                }
+              ],
+              "angle": 180
+            }
+          ],
+          "color": null,
+          "raw": "radial-gradient(82% 78% at 50% 42%, rgba(8, 14, 28, .22), rgba(3, 6, 14, .8) 82%),\r\n    linear-gradient(180deg, rgba(3, 6, 14, .28), rgba(3, 6, 14, .72))",
+          "unsupported": []
+        },
+        "backdropFilter": "blur(3px)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".panel",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 38,
+      "style": {
+        "position": "relative",
+        "width": "min(560px, 100%)",
+        "padding": {
+          "top": "clamp(26px, 5vw, 44px)",
+          "right": "clamp(26px, 5vw, 44px)",
+          "bottom": "clamp(26px, 5vw, 44px)",
+          "left": "clamp(26px, 5vw, 44px)"
+        },
+        "paddingTop": "clamp(26px, 5vw, 44px)",
+        "paddingRight": "clamp(26px, 5vw, 44px)",
+        "paddingBottom": "clamp(26px, 5vw, 44px)",
+        "paddingLeft": "clamp(26px, 5vw, 44px)",
+        "border": "1px solid var(--line)",
+        "borderRadius": 24,
+        "background": {
+          "type": "background",
+          "layers": [
+            {
+              "type": "radial",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "rgba(95, 240, 255, .08)",
+                  "offset": null,
+                  "unit": "%"
+                },
+                {
+                  "color": "transparent",
+                  "offset": 58,
+                  "unit": "%"
+                }
+              ],
+              "shape": "ellipse",
+              "size": {
+                "rx": {
+                  "offset": 90,
+                  "unit": "%"
+                },
+                "ry": {
+                  "offset": 80,
+                  "unit": "%"
+                }
+              },
+              "center": {
+                "x": "16%",
+                "y": "0%"
+              }
+            },
+            {
+              "type": "linear",
+              "repeating": false,
+              "stops": [
+                {
+                  "color": "rgba(17, 26, 46, .96)",
+                  "offset": null,
+                  "unit": "%"
+                },
+                {
+                  "color": "rgba(8, 13, 25, .97)",
+                  "offset": null,
+                  "unit": "%"
+                }
+              ],
+              "angle": 155
+            }
+          ],
+          "color": null,
+          "raw": "radial-gradient(90% 80% at 16% 0%, rgba(95, 240, 255, .08), transparent 58%),\r\n    linear-gradient(155deg, rgba(17, 26, 46, .96), rgba(8, 13, 25, .97))",
+          "unsupported": []
+        },
+        "boxShadow": {
+          "color": "rgba(0, 0, 0, .52)",
+          "x": 0,
+          "y": 28,
+          "blur": 90,
+          "spread": 0,
+          "inset": false
+        },
+        "boxShadowLayers": [
+          {
+            "color": "rgba(0, 0, 0, .52)",
+            "x": 0,
+            "y": 28,
+            "blur": 90,
+            "spread": 0,
+            "inset": false
+          },
+          {
+            "color": "rgba(255, 255, 255, .04)",
+            "x": 0,
+            "y": 1,
+            "blur": 0,
+            "spread": 0,
+            "inset": true
+          }
+        ]
+      },
+      "important": false
+    },
+    {
+      "selector": ".panel.compact",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 40,
+      "style": {
+        "width": "min(420px, 100%)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".start-panel",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 41,
+      "style": {
+        "width": "min(620px, 100%)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".eyebrow",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 42,
+      "style": {
+        "display": "flex",
+        "alignItems": "center",
+        "rowGap": 9,
+        "columnGap": 9,
+        "margin": {
+          "top": 0,
+          "right": 0,
+          "bottom": 18,
+          "left": 0
+        },
+        "marginTop": 0,
+        "marginRight": 0,
+        "marginBottom": 18,
+        "marginLeft": 0,
+        "color": "var(--cyan)",
+        "fontFamily": "var(--font-mono)",
+        "fontSize": 10,
+        "letterSpacing": ".18em",
+        "textTransform": "uppercase"
+      },
+      "important": false
+    },
+    {
+      "selector": ".eyebrow span",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 43,
+      "style": {
+        "width": 6,
+        "height": 6,
+        "borderRadius": "50%",
+        "background": "var(--orange)",
+        "boxShadow": {
+          "color": "rgba(255, 178, 56, .12)",
+          "x": 0,
+          "y": 0,
+          "blur": 0,
+          "spread": 4,
+          "inset": false
+        },
+        "boxShadowLayers": [
+          {
+            "color": "rgba(255, 178, 56, .12)",
+            "x": 0,
+            "y": 0,
+            "blur": 0,
+            "spread": 4,
+            "inset": false
+          },
+          {
+            "color": "rgba(255, 178, 56, .55)",
+            "x": 0,
+            "y": 0,
+            "blur": 16,
+            "spread": 0,
+            "inset": false
+          }
+        ]
+      },
+      "important": false
+    },
+    {
+      "selector": "h1",
+      "specificity": [
+        0,
+        0,
+        1
+      ],
+      "order": 44,
+      "style": {
+        "margin": {
+          "top": 0,
+          "right": 0,
+          "bottom": 0,
+          "left": 0
+        },
+        "marginTop": 0,
+        "marginRight": 0,
+        "marginBottom": 0,
+        "marginLeft": 0,
+        "fontFamily": "var(--font-display)",
+        "fontSize": "clamp(58px, 9vw, 88px)",
+        "lineHeight": ".84",
+        "fontWeight": "900",
+        "letterSpacing": "-.045em",
+        "textTransform": "uppercase",
+        "textShadow": {
+          "color": "rgba(0, 0, 0, .36)",
+          "x": 0,
+          "y": 16,
+          "blur": 46,
+          "spread": 0,
+          "inset": false
+        }
+      },
+      "important": false
+    },
+    {
+      "selector": "h1 em",
+      "specificity": [
+        0,
+        0,
+        2
+      ],
+      "order": 45,
+      "style": {
+        "color": "var(--orange)",
+        "fontStyle": "normal",
+        "textShadow": {
+          "color": "rgba(255, 178, 56, .28)",
+          "x": 0,
+          "y": 0,
+          "blur": 34,
+          "spread": 0,
+          "inset": false
+        }
+      },
+      "important": false
+    },
+    {
+      "selector": "h2",
+      "specificity": [
+        0,
+        0,
+        1
+      ],
+      "order": 46,
+      "style": {
+        "margin": {
+          "top": 0,
+          "right": 0,
+          "bottom": 10,
+          "left": 0
+        },
+        "marginTop": 0,
+        "marginRight": 0,
+        "marginBottom": 10,
+        "marginLeft": 0,
+        "fontFamily": "var(--font-display)",
+        "fontSize": "clamp(36px, 6vw, 52px)",
+        "lineHeight": "1",
+        "letterSpacing": "-.035em"
+      },
+      "important": false
+    },
+    {
+      "selector": ".lead",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 47,
+      "style": {
+        "maxWidth": "46ch",
+        "margin": {
+          "top": 20,
+          "right": 0,
+          "bottom": 24,
+          "left": 0
+        },
+        "marginTop": 20,
+        "marginRight": 0,
+        "marginBottom": 24,
+        "marginLeft": 0,
+        "color": "var(--muted)",
+        "fontSize": 14,
+        "lineHeight": "1.8"
+      },
+      "important": false
+    },
+    {
+      "selector": ".keys",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 48,
+      "style": {
+        "display": "flex",
+        "flexWrap": "wrap",
+        "rowGap": 8,
+        "columnGap": 14,
+        "margin": {
+          "top": 0,
+          "right": 0,
+          "bottom": 26,
+          "left": 0
+        },
+        "marginTop": 0,
+        "marginRight": 0,
+        "marginBottom": 26,
+        "marginLeft": 0,
+        "color": "var(--muted)",
+        "fontSize": 12
+      },
+      "important": false
+    },
+    {
+      "selector": ".keys span",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 49,
+      "style": {
+        "display": "inline-flex",
+        "alignItems": "center",
+        "rowGap": 4,
+        "columnGap": 4,
+        "padding": {
+          "top": 6,
+          "right": 9,
+          "bottom": 6,
+          "left": 9
+        },
+        "paddingTop": 6,
+        "paddingRight": 9,
+        "paddingBottom": 6,
+        "paddingLeft": 9,
+        "border": "1px solid var(--line)",
+        "borderRadius": 7,
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(255, 255, 255, .025)",
+          "raw": "rgba(255, 255, 255, .025)",
+          "unsupported": []
+        }
+      },
+      "important": false
+    },
+    {
+      "selector": "kbd",
+      "specificity": [
+        0,
+        0,
+        1
+      ],
+      "order": 50,
+      "style": {
+        "display": "inline-block",
+        "padding": {
+          "top": 1,
+          "right": 5,
+          "bottom": 1,
+          "left": 5
+        },
+        "paddingTop": 1,
+        "paddingRight": 5,
+        "paddingBottom": 1,
+        "paddingLeft": 5,
+        "borderWidth": 1,
+        "borderColor": "rgba(180, 205, 235, .26)",
+        "borderStyle": "solid",
+        "borderTopWidth": 1,
+        "borderTopColor": "rgba(180, 205, 235, .26)",
+        "borderTopStyle": "solid",
+        "borderRightWidth": 1,
+        "borderRightColor": "rgba(180, 205, 235, .26)",
+        "borderRightStyle": "solid",
+        "borderBottomWidth": 2,
+        "borderBottomColor": "rgba(180, 205, 235, .26)",
+        "borderBottomStyle": "solid",
+        "borderLeftWidth": 1,
+        "borderLeftColor": "rgba(180, 205, 235, .26)",
+        "borderLeftStyle": "solid",
+        "borderRadius": 4,
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(255, 255, 255, .045)",
+          "raw": "rgba(255, 255, 255, .045)",
+          "unsupported": []
+        },
+        "color": "var(--text)",
+        "fontFamily": "var(--font-mono)",
+        "fontSize": 10,
+        "lineHeight": "1.5"
+      },
+      "important": false
+    },
+    {
+      "selector": ".btn",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 51,
+      "style": {
+        "display": "inline-flex",
+        "alignItems": "center",
+        "justifyContent": "center",
+        "rowGap": 9,
+        "columnGap": 9,
+        "minHeight": 46,
+        "padding": {
+          "top": 0,
+          "right": 20,
+          "bottom": 0,
+          "left": 20
+        },
+        "paddingTop": 0,
+        "paddingRight": 20,
+        "paddingBottom": 0,
+        "paddingLeft": 20,
+        "borderWidth": 1,
+        "borderColor": "transparent",
+        "borderStyle": "solid",
+        "borderTopWidth": 1,
+        "borderTopColor": "transparent",
+        "borderTopStyle": "solid",
+        "borderRightWidth": 1,
+        "borderRightColor": "transparent",
+        "borderRightStyle": "solid",
+        "borderBottomWidth": 1,
+        "borderBottomColor": "transparent",
+        "borderBottomStyle": "solid",
+        "borderLeftWidth": 1,
+        "borderLeftColor": "transparent",
+        "borderLeftStyle": "solid",
+        "borderRadius": 11,
+        "fontWeight": "800",
+        "fontSize": 13,
+        "cursor": "pointer",
+        "transition": "transform .18s ease, background .18s ease, border-color .18s ease, box-shadow .18s ease",
+        "transitionProperty": "transform, background, border-color, box-shadow",
+        "transitionDuration": ".18s, .18s, .18s, .18s",
+        "transitionTimingFunction": "ease, ease, ease, ease",
+        "transitionDelay": "0s, 0s, 0s, 0s"
+      },
+      "important": false,
+      "motion": {
+        "transition": "transform .18s ease, background .18s ease, border-color .18s ease, box-shadow .18s ease",
+        "transitionProperty": "transform, background, border-color, box-shadow",
+        "transitionDuration": ".18s, .18s, .18s, .18s",
+        "transitionTimingFunction": "ease, ease, ease, ease",
+        "transitionDelay": "0s, 0s, 0s, 0s"
+      }
+    },
+    {
+      "selector": ".btn.hover",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 52,
+      "style": {
+        "transform": "translateY(-2px)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".btn.primary",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 53,
+      "style": {
+        "background": "linear-gradient(135deg, var(--orange), var(--orange-2))",
+        "color": "#1a0d03",
+        "boxShadow": {
+          "color": "rgba(255, 138, 61, .22)",
+          "x": 0,
+          "y": 14,
+          "blur": 30,
+          "spread": 0,
+          "inset": false
+        },
+        "boxShadowLayers": [
+          {
+            "color": "rgba(255, 138, 61, .22)",
+            "x": 0,
+            "y": 14,
+            "blur": 30,
+            "spread": 0,
+            "inset": false
+          }
+        ]
+      },
+      "important": false
+    },
+    {
+      "selector": ".btn.primary.hover",
+      "specificity": [
+        0,
+        3,
+        0
+      ],
+      "order": 54,
+      "style": {
+        "boxShadow": {
+          "color": "rgba(255, 138, 61, .32)",
+          "x": 0,
+          "y": 18,
+          "blur": 38,
+          "spread": 0,
+          "inset": false
+        },
+        "boxShadowLayers": [
+          {
+            "color": "rgba(255, 138, 61, .32)",
+            "x": 0,
+            "y": 18,
+            "blur": 38,
+            "spread": 0,
+            "inset": false
+          }
+        ]
+      },
+      "important": false
+    },
+    {
+      "selector": ".btn.primary kbd",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 55,
+      "style": {
+        "borderTopColor": "rgba(26, 13, 3, .24)",
+        "borderRightColor": "rgba(26, 13, 3, .24)",
+        "borderBottomColor": "rgba(26, 13, 3, .24)",
+        "borderLeftColor": "rgba(26, 13, 3, .24)",
+        "borderColor": "rgba(26, 13, 3, .24)",
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(26, 13, 3, .12)",
+          "raw": "rgba(26, 13, 3, .12)",
+          "unsupported": []
+        },
+        "color": "#1a0d03"
+      },
+      "important": false
+    },
+    {
+      "selector": ".btn.ghost",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 56,
+      "style": {
+        "borderColor": "var(--line-strong)",
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(255, 255, 255, .025)",
+          "raw": "rgba(255, 255, 255, .025)",
+          "unsupported": []
+        },
+        "color": "var(--text)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".btn.ghost.hover",
+      "specificity": [
+        0,
+        3,
+        0
+      ],
+      "order": 57,
+      "style": {
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(255, 255, 255, .065)",
+          "raw": "rgba(255, 255, 255, .065)",
+          "unsupported": []
+        },
+        "borderTopColor": "rgba(200, 220, 245, .46)",
+        "borderRightColor": "rgba(200, 220, 245, .46)",
+        "borderBottomColor": "rgba(200, 220, 245, .46)",
+        "borderLeftColor": "rgba(200, 220, 245, .46)",
+        "borderColor": "rgba(200, 220, 245, .46)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".hint",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 58,
+      "style": {
+        "margin": {
+          "top": 16,
+          "right": 0,
+          "bottom": 0,
+          "left": 0
+        },
+        "marginTop": 16,
+        "marginRight": 0,
+        "marginBottom": 0,
+        "marginLeft": 0,
+        "color": "var(--dim)",
+        "fontSize": 11,
+        "lineHeight": "1.7"
+      },
+      "important": false
+    },
+    {
+      "selector": ".best-line",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 59,
+      "style": {
+        "margin": {
+          "top": 14,
+          "right": 0,
+          "bottom": 0,
+          "left": 0
+        },
+        "marginTop": 14,
+        "marginRight": 0,
+        "marginBottom": 0,
+        "marginLeft": 0,
+        "color": "var(--dim)",
+        "fontSize": 11,
+        "letterSpacing": ".05em"
+      },
+      "important": false
+    },
+    {
+      "selector": ".best-line b",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 60,
+      "style": {
+        "color": "var(--cyan)",
+        "fontFamily": "var(--font-display)",
+        "fontSize": 16
+      },
+      "important": false
+    },
+    {
+      "selector": ".menu",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 61,
+      "style": {
+        "display": "grid",
+        "rowGap": 9,
+        "columnGap": 9,
+        "marginTop": 24
+      },
+      "important": false
+    },
+    {
+      "selector": ".menu .btn",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 62,
+      "style": {
+        "justifyContent": "flex-start",
+        "paddingLeft": 18,
+        "paddingRight": 18
+      },
+      "important": false
+    },
+    {
+      "selector": ".actions",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 63,
+      "style": {
+        "display": "flex",
+        "flexWrap": "wrap",
+        "rowGap": 9,
+        "columnGap": 9,
+        "marginTop": 22
+      },
+      "important": false
+    },
+    {
+      "selector": ".new-record",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 64,
+      "style": {
+        "display": "inline-block",
+        "margin": {
+          "top": 12,
+          "right": 0,
+          "bottom": 0,
+          "left": 0
+        },
+        "marginTop": 12,
+        "marginRight": 0,
+        "marginBottom": 0,
+        "marginLeft": 0,
+        "padding": {
+          "top": 6,
+          "right": 11,
+          "bottom": 6,
+          "left": 11
+        },
+        "paddingTop": 6,
+        "paddingRight": 11,
+        "paddingBottom": 6,
+        "paddingLeft": 11,
+        "borderWidth": 1,
+        "borderColor": "rgba(255, 178, 56, .48)",
+        "borderStyle": "solid",
+        "borderTopWidth": 1,
+        "borderTopColor": "rgba(255, 178, 56, .48)",
+        "borderTopStyle": "solid",
+        "borderRightWidth": 1,
+        "borderRightColor": "rgba(255, 178, 56, .48)",
+        "borderRightStyle": "solid",
+        "borderBottomWidth": 1,
+        "borderBottomColor": "rgba(255, 178, 56, .48)",
+        "borderBottomStyle": "solid",
+        "borderLeftWidth": 1,
+        "borderLeftColor": "rgba(255, 178, 56, .48)",
+        "borderLeftStyle": "solid",
+        "borderRadius": 999,
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(255, 178, 56, .1)",
+          "raw": "rgba(255, 178, 56, .1)",
+          "unsupported": []
+        },
+        "color": "var(--orange)",
+        "fontFamily": "var(--font-display)",
+        "fontSize": 14,
+        "fontWeight": "800",
+        "letterSpacing": ".08em",
+        "animation": "record-pop .6s cubic-bezier(.2, .8, .2, 1) both",
+        "animationName": "record-pop",
+        "animationDuration": ".6s",
+        "animationTimingFunction": "cubic-bezier(.2, .8, .2, 1)",
+        "animationFillMode": "both"
+      },
+      "important": false,
+      "motion": {
+        "animation": "record-pop .6s cubic-bezier(.2, .8, .2, 1) both",
+        "animationName": "record-pop",
+        "animationDuration": ".6s",
+        "animationTimingFunction": "cubic-bezier(.2, .8, .2, 1)",
+        "animationFillMode": "both"
+      }
+    },
+    {
+      "selector": ".result",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 65,
+      "style": {
+        "display": "grid",
+        "gridTemplateColumns": "repeat(3, minmax(0, 1fr))",
+        "rowGap": 1,
+        "columnGap": 1,
+        "margin": {
+          "top": 24,
+          "right": 0,
+          "bottom": 0,
+          "left": 0
+        },
+        "marginTop": 24,
+        "marginRight": 0,
+        "marginBottom": 0,
+        "marginLeft": 0,
+        "border": "1px solid var(--line)",
+        "borderRadius": 14,
+        "overflow": "hidden",
+        "background": "var(--line)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".result > div",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 66,
+      "style": {
+        "padding": {
+          "top": 14,
+          "right": 14,
+          "bottom": 14,
+          "left": 14
+        },
+        "paddingTop": 14,
+        "paddingRight": 14,
+        "paddingBottom": 14,
+        "paddingLeft": 14,
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(8, 13, 25, .76)",
+          "raw": "rgba(8, 13, 25, .76)",
+          "unsupported": []
+        }
+      },
+      "important": false
+    },
+    {
+      "selector": ".result span",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 67,
+      "style": {
+        "display": "block",
+        "color": "var(--dim)",
+        "fontSize": 9,
+        "letterSpacing": ".14em"
+      },
+      "important": false
+    },
+    {
+      "selector": ".result b",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 68,
+      "style": {
+        "display": "block",
+        "marginTop": 6,
+        "fontFamily": "var(--font-display)",
+        "fontSize": "clamp(22px, 4vw, 32px)",
+        "lineHeight": "1",
+        "fontVariantNumeric": "tabular-nums"
+      },
+      "important": false
+    },
+    {
+      "selector": ".result > div:nth-child(2) b",
+      "specificity": [
+        0,
+        2,
+        2
+      ],
+      "order": 69,
+      "style": {
+        "color": "var(--orange)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".result > div:nth-child(3) b",
+      "specificity": [
+        0,
+        2,
+        2
+      ],
+      "order": 70,
+      "style": {
+        "color": "var(--cyan)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".touch-pad",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 71,
+      "style": {
+        "position": "fixed",
+        "zIndex": 14,
+        "left": "50%",
+        "bottom": "max(18px, env(safe-area-inset-bottom))",
+        "display": "none",
+        "gridTemplateColumns": "repeat(3, 50px)",
+        "gridTemplateRows": "repeat(2, 50px)",
+        "rowGap": 7,
+        "columnGap": 7,
+        "transform": "translateX(-50%)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".touch-pad button",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 72,
+      "style": {
+        "borderWidth": 1,
+        "borderColor": "rgba(180, 205, 235, .24)",
+        "borderStyle": "solid",
+        "borderTopWidth": 1,
+        "borderTopColor": "rgba(180, 205, 235, .24)",
+        "borderTopStyle": "solid",
+        "borderRightWidth": 1,
+        "borderRightColor": "rgba(180, 205, 235, .24)",
+        "borderRightStyle": "solid",
+        "borderBottomWidth": 1,
+        "borderBottomColor": "rgba(180, 205, 235, .24)",
+        "borderBottomStyle": "solid",
+        "borderLeftWidth": 1,
+        "borderLeftColor": "rgba(180, 205, 235, .24)",
+        "borderLeftStyle": "solid",
+        "borderRadius": 12,
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(8, 14, 27, .62)",
+          "raw": "rgba(8, 14, 27, .62)",
+          "unsupported": []
+        },
+        "color": "var(--text)",
+        "fontSize": 20,
+        "fontWeight": "800",
+        "cursor": "pointer",
+        "backdropFilter": "blur(8px)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".touch-pad button.pressed",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 73,
+      "style": {
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(255, 178, 56, .22)",
+          "raw": "rgba(255, 178, 56, .22)",
+          "unsupported": []
+        },
+        "borderColor": "var(--orange)"
+      },
+      "important": false
+    },
+    {
+      "selector": ".touch-pad [data-action=\"up\"]",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 74,
+      "style": {
+        "gridColumn": "2",
+        "gridColumnStart": "2",
+        "gridColumnEnd": "auto",
+        "gridRow": "1",
+        "gridRowStart": "1",
+        "gridRowEnd": "auto"
+      },
+      "important": false
+    },
+    {
+      "selector": ".touch-pad [data-action=\"left\"]",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 75,
+      "style": {
+        "gridColumn": "1",
+        "gridColumnStart": "1",
+        "gridColumnEnd": "auto",
+        "gridRow": "2",
+        "gridRowStart": "2",
+        "gridRowEnd": "auto"
+      },
+      "important": false
+    },
+    {
+      "selector": ".touch-pad [data-action=\"down\"]",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 76,
+      "style": {
+        "gridColumn": "2",
+        "gridColumnStart": "2",
+        "gridColumnEnd": "auto",
+        "gridRow": "2",
+        "gridRowStart": "2",
+        "gridRowEnd": "auto"
+      },
+      "important": false
+    },
+    {
+      "selector": ".touch-pad [data-action=\"right\"]",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 77,
+      "style": {
+        "gridColumn": "3",
+        "gridColumnStart": "3",
+        "gridColumnEnd": "auto",
+        "gridRow": "2",
+        "gridRowStart": "2",
+        "gridRowEnd": "auto"
+      },
+      "important": false
+    },
+    {
+      "selector": ".touch-pad",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 78,
+      "style": {
+        "display": "grid"
+      },
+      "important": false,
+      "media": "(pointer: coarse), (hover: none)"
+    },
+    {
+      "selector": "body.state-ready .touch-pad",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 79,
+      "style": {
+        "display": "none"
+      },
+      "important": false,
+      "media": "(pointer: coarse), (hover: none)"
+    },
+    {
+      "selector": "body.state-over .touch-pad",
+      "specificity": [
+        0,
+        2,
+        1
+      ],
+      "order": 80,
+      "style": {
+        "display": "none"
+      },
+      "important": false,
+      "media": "(pointer: coarse), (hover: none)"
+    },
+    {
+      "selector": ".hint",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 81,
+      "style": {
+        "maxWidth": "34ch"
+      },
+      "important": false,
+      "media": "(pointer: coarse), (hover: none)"
+    },
+    {
+      "selector": ".toast",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 82,
+      "style": {
+        "position": "fixed",
+        "zIndex": 40,
+        "top": 84,
+        "left": "50%",
+        "transform": "translateX(-50%)",
+        "padding": {
+          "top": 9,
+          "right": 15,
+          "bottom": 9,
+          "left": 15
+        },
+        "paddingTop": 9,
+        "paddingRight": 15,
+        "paddingBottom": 9,
+        "paddingLeft": 15,
+        "borderWidth": 1,
+        "borderColor": "rgba(255, 178, 56, .32)",
+        "borderStyle": "solid",
+        "borderTopWidth": 1,
+        "borderTopColor": "rgba(255, 178, 56, .32)",
+        "borderTopStyle": "solid",
+        "borderRightWidth": 1,
+        "borderRightColor": "rgba(255, 178, 56, .32)",
+        "borderRightStyle": "solid",
+        "borderBottomWidth": 1,
+        "borderBottomColor": "rgba(255, 178, 56, .32)",
+        "borderBottomStyle": "solid",
+        "borderLeftWidth": 1,
+        "borderLeftColor": "rgba(255, 178, 56, .32)",
+        "borderLeftStyle": "solid",
+        "borderRadius": 999,
+        "background": {
+          "type": "background",
+          "layers": [],
+          "color": "rgba(11, 17, 31, .9)",
+          "raw": "rgba(11, 17, 31, .9)",
+          "unsupported": []
+        },
+        "color": "var(--orange)",
+        "fontSize": 12,
+        "fontWeight": "700",
+        "letterSpacing": ".04em",
+        "boxShadow": {
+          "color": "rgba(0, 0, 0, .38)",
+          "x": 0,
+          "y": 12,
+          "blur": 34,
+          "spread": 0,
+          "inset": false
+        },
+        "boxShadowLayers": [
+          {
+            "color": "rgba(0, 0, 0, .38)",
+            "x": 0,
+            "y": 12,
+            "blur": 34,
+            "spread": 0,
+            "inset": false
+          }
+        ],
+        "backdropFilter": "blur(10px)",
+        "pointerEvents": "none",
+        "animation": "toast-in .25s ease both",
+        "animationName": "toast-in",
+        "animationDuration": ".25s",
+        "animationTimingFunction": "ease",
+        "animationFillMode": "both"
+      },
+      "important": false,
+      "motion": {
+        "animation": "toast-in .25s ease both",
+        "animationName": "toast-in",
+        "animationDuration": ".25s",
+        "animationTimingFunction": "ease",
+        "animationFillMode": "both"
+      }
+    },
+    {
+      "selector": ":focus-visible",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 83,
+      "style": {
+        "outline": "2px solid var(--cyan)",
+        "outlineOffset": 3
+      },
+      "important": false
+    },
+    {
+      "selector": ".hud",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 84,
+      "style": {
+        "padding": {
+          "top": 12,
+          "right": 12,
+          "bottom": 12,
+          "left": 12
+        },
+        "paddingTop": 12,
+        "paddingRight": 12,
+        "paddingBottom": 12,
+        "paddingLeft": 12,
+        "rowGap": 8,
+        "columnGap": 8
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".hud-stats",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 85,
+      "style": {
+        "rowGap": 5,
+        "columnGap": 5
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".stat",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 86,
+      "style": {
+        "minWidth": 66,
+        "padding": {
+          "top": 7,
+          "right": 9,
+          "bottom": 8,
+          "left": 9
+        },
+        "paddingTop": 7,
+        "paddingRight": 9,
+        "paddingBottom": 8,
+        "paddingLeft": 9
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".stat span",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 87,
+      "style": {
+        "fontSize": 8
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".stat strong",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 88,
+      "style": {
+        "fontSize": 20
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".stat-main",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 89,
+      "style": {
+        "minWidth": 96
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".stat-main strong",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 90,
+      "style": {
+        "fontSize": 28
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".icon-btn",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 91,
+      "style": {
+        "width": 36,
+        "height": 36
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".powerups",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 92,
+      "style": {
+        "top": 70,
+        "left": 12,
+        "maxWidth": 230
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".overlay",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 93,
+      "style": {
+        "padding": {
+          "top": 14,
+          "right": 14,
+          "bottom": 14,
+          "left": 14
+        },
+        "paddingTop": 14,
+        "paddingRight": 14,
+        "paddingBottom": 14,
+        "paddingLeft": 14
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".panel",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 94,
+      "style": {
+        "padding": {
+          "top": 24,
+          "right": 20,
+          "bottom": 24,
+          "left": 20
+        },
+        "paddingTop": 24,
+        "paddingRight": 20,
+        "paddingBottom": 24,
+        "paddingLeft": 20,
+        "borderRadius": 19
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": "h1",
+      "specificity": [
+        0,
+        0,
+        1
+      ],
+      "order": 95,
+      "style": {
+        "fontSize": "clamp(48px, 16vw, 70px)"
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".lead",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 96,
+      "style": {
+        "fontSize": 13,
+        "margin": {
+          "top": 16,
+          "right": 0,
+          "bottom": 18,
+          "left": 0
+        },
+        "marginTop": 16,
+        "marginRight": 0,
+        "marginBottom": 18,
+        "marginLeft": 0
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".keys",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 97,
+      "style": {
+        "rowGap": 6,
+        "columnGap": 6,
+        "marginBottom": 20,
+        "fontSize": 10
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".keys span",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 98,
+      "style": {
+        "padding": {
+          "top": 5,
+          "right": 7,
+          "bottom": 5,
+          "left": 7
+        },
+        "paddingTop": 5,
+        "paddingRight": 7,
+        "paddingBottom": 5,
+        "paddingLeft": 7
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".result > div",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 99,
+      "style": {
+        "padding": {
+          "top": 11,
+          "right": 9,
+          "bottom": 11,
+          "left": 9
+        },
+        "paddingTop": 11,
+        "paddingRight": 9,
+        "paddingBottom": 11,
+        "paddingLeft": 9
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": ".actions .btn",
+      "specificity": [
+        0,
+        2,
+        0
+      ],
+      "order": 100,
+      "style": {
+        "flex": 1,
+        "flexGrow": 1,
+        "flexShrink": 1,
+        "flexBasis": "0%"
+      },
+      "important": false,
+      "media": "(max-width: 700px)"
+    },
+    {
+      "selector": "*",
+      "specificity": [
+        0,
+        0,
+        0
+      ],
+      "order": 101,
+      "style": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      },
+      "important": true,
+      "media": "(prefers-reduced-motion: reduce)",
+      "motion": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      }
+    }
+  ],
+  "pseudoRules": [
+    {
+      "selector": ".stat-main strong",
+      "pseudo": "::after",
+      "specificity": [
+        0,
+        1,
+        1
+      ],
+      "order": 19,
+      "style": {},
+      "content": {
+        "type": "string",
+        "value": "",
+        "raw": "\"\""
+      },
+      "counters": {
+        "increment": [],
+        "reset": []
+      },
+      "important": false
+    },
+    {
+      "selector": ".panel",
+      "pseudo": "::before",
+      "specificity": [
+        0,
+        1,
+        0
+      ],
+      "order": 39,
+      "style": {
+        "position": "absolute",
+        "top": -1,
+        "left": 28,
+        "width": 96,
+        "height": 2,
+        "borderRadius": 2,
+        "background": "linear-gradient(90deg, var(--orange), rgba(255, 178, 56, 0))"
+      },
+      "content": {
+        "type": "string",
+        "value": "",
+        "raw": "\"\""
+      },
+      "counters": {
+        "increment": [],
+        "reset": []
+      },
+      "important": false
+    },
+    {
+      "selector": "*",
+      "pseudo": "::before",
+      "specificity": [
+        0,
+        0,
+        0
+      ],
+      "order": 102,
+      "style": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      },
+      "counters": {
+        "increment": [],
+        "reset": []
+      },
+      "important": true,
+      "media": "(prefers-reduced-motion: reduce)",
+      "motion": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      }
+    },
+    {
+      "selector": "*",
+      "pseudo": "::after",
+      "specificity": [
+        0,
+        0,
+        0
+      ],
+      "order": 103,
+      "style": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      },
+      "counters": {
+        "increment": [],
+        "reset": []
+      },
+      "important": true,
+      "media": "(prefers-reduced-motion: reduce)",
+      "motion": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      }
+    }
+  ],
+  "keyframes": {
+    "overlay-in": [
+      {
+        "offset": "from",
+        "style": {
+          "opacity": 0
+        }
+      },
+      {
+        "offset": "to",
+        "style": {
+          "opacity": 1
+        }
+      }
+    ],
+    "toast-in": [
+      {
+        "offset": "from",
+        "style": {
+          "opacity": 0,
+          "transform": "translate(-50%, -8px)"
+        }
+      },
+      {
+        "offset": "to",
+        "style": {
+          "opacity": 1,
+          "transform": "translate(-50%, 0)"
+        }
+      }
+    ],
+    "record-pop": [
+      {
+        "offset": "from",
+        "style": {
+          "opacity": 0,
+          "transform": "scale(.8)"
+        }
+      },
+      {
+        "offset": "to",
+        "style": {
+          "opacity": 1,
+          "transform": "scale(1)"
+        }
+      }
+    ]
+  },
+  "animations": [
+    {
+      "selector": ".vignette",
+      "motion": {
+        "transition": "box-shadow .18s ease",
+        "transitionProperty": "box-shadow",
+        "transitionDuration": ".18s",
+        "transitionTimingFunction": "ease"
+      },
+      "order": 6,
+      "important": false
+    },
+    {
+      "selector": ".hud",
+      "motion": {
+        "transition": "opacity .25s ease",
+        "transitionProperty": "opacity",
+        "transitionDuration": ".25s",
+        "transitionTimingFunction": "ease"
+      },
+      "order": 8,
+      "important": false
+    },
+    {
+      "selector": ".powerups",
+      "motion": {
+        "transition": "opacity .25s ease",
+        "transitionProperty": "opacity",
+        "transitionDuration": ".25s",
+        "transitionTimingFunction": "ease"
+      },
+      "order": 24,
+      "important": false
+    },
+    {
+      "selector": ".icon-btn",
+      "motion": {
+        "transition": "background .18s ease, border-color .18s ease, transform .18s ease",
+        "transitionProperty": "background, border-color, transform",
+        "transitionDuration": ".18s, .18s, .18s",
+        "transitionTimingFunction": "ease, ease, ease",
+        "transitionDelay": "0s, 0s, 0s"
+      },
+      "order": 33,
+      "important": false
+    },
+    {
+      "selector": ".overlay",
+      "motion": {
+        "animation": "overlay-in .28s ease both",
+        "animationName": "overlay-in",
+        "animationDuration": ".28s",
+        "animationTimingFunction": "ease",
+        "animationFillMode": "both"
+      },
+      "order": 36,
+      "important": false,
+      "names": [
+        "overlay-in"
+      ]
+    },
+    {
+      "selector": ".btn",
+      "motion": {
+        "transition": "transform .18s ease, background .18s ease, border-color .18s ease, box-shadow .18s ease",
+        "transitionProperty": "transform, background, border-color, box-shadow",
+        "transitionDuration": ".18s, .18s, .18s, .18s",
+        "transitionTimingFunction": "ease, ease, ease, ease",
+        "transitionDelay": "0s, 0s, 0s, 0s"
+      },
+      "order": 51,
+      "important": false
+    },
+    {
+      "selector": ".new-record",
+      "motion": {
+        "animation": "record-pop .6s cubic-bezier(.2, .8, .2, 1) both",
+        "animationName": "record-pop",
+        "animationDuration": ".6s",
+        "animationTimingFunction": "cubic-bezier(.2, .8, .2, 1)",
+        "animationFillMode": "both"
+      },
+      "order": 64,
+      "important": false,
+      "names": [
+        "record-pop"
+      ]
+    },
+    {
+      "selector": ".toast",
+      "motion": {
+        "animation": "toast-in .25s ease both",
+        "animationName": "toast-in",
+        "animationDuration": ".25s",
+        "animationTimingFunction": "ease",
+        "animationFillMode": "both"
+      },
+      "order": 82,
+      "important": false,
+      "names": [
+        "toast-in"
+      ]
+    },
+    {
+      "selector": "*",
+      "motion": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      },
+      "order": 101,
+      "important": true
+    },
+    {
+      "selector": "*",
+      "motion": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      },
+      "order": 102,
+      "important": true
+    },
+    {
+      "selector": "*",
+      "motion": {
+        "animationDuration": ".01ms",
+        "animationIterationCount": "1",
+        "transitionDuration": ".01ms"
+      },
+      "order": 103,
+      "important": true
+    }
+  ],
+  "variables": {
+    "--bg": "#060a14",
+    "--panel": "rgba(10, 16, 30, .88)",
+    "--line": "rgba(158, 190, 230, .18)",
+    "--line-strong": "rgba(158, 190, 230, .34)",
+    "--text": "#f1f5ff",
+    "--muted": "#8e9fbb",
+    "--dim": "#5c6b84",
+    "--orange": "#ffb238",
+    "--orange-2": "#ff7a3d",
+    "--cyan": "#5ff0ff",
+    "--magenta": "#ff4fd8",
+    "--danger": "#ff5b6e",
+    "--font-ui": "\"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+    "--font-display": "\"Bahnschrift\", \"DIN Alternate\", \"Arial Black\", \"Microsoft YaHei\", sans-serif",
+    "--font-mono": "\"Cascadia Code\", \"SFMono-Regular\", Consolas, monospace"
+  },
+  "dynamicVariables": {
+    "--bg": "#060a14",
+    "--panel": "rgba(10, 16, 30, .88)",
+    "--line": "rgba(158, 190, 230, .18)",
+    "--line-strong": "rgba(158, 190, 230, .34)",
+    "--text": "#f1f5ff",
+    "--muted": "#8e9fbb",
+    "--dim": "#5c6b84",
+    "--orange": "#ffb238",
+    "--orange-2": "#ff7a3d",
+    "--cyan": "#5ff0ff",
+    "--magenta": "#ff4fd8",
+    "--danger": "#ff5b6e",
+    "--font-ui": "\"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+    "--font-display": "\"Bahnschrift\", \"DIN Alternate\", \"Arial Black\", \"Microsoft YaHei\", sans-serif",
+    "--font-mono": "\"Cascadia Code\", \"SFMono-Regular\", Consolas, monospace"
+  },
+  "deferredProperties": [],
+  "ignoredProperties": [
+    "WebkitFontSmoothing",
+    "WebkitUserSelect",
+    "userSelect",
+    "touchAction",
+    "WebkitTapHighlightColor"
+  ],
+  "unsupported": [],
+  "runtimeLengths": 12,
+  "scripts": [
+    "game.js"
+  ],
+  "assets": [
+    {
+      "path": "favicon.svg",
+      "type": "image"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "schema": "audit-air1-project/2",
+  "gameId": "brick-breaker",
+  "game": "game",
+  "engineRoot": "__engine"
+}
