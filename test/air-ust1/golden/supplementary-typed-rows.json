@@ -1,0 +1,200 @@
+{
+  "id": "supplementary-typed-rows",
+  "note": "Rows with no CSS->emitter path today: linearStops easing, rect/xywh clip shapes. Interned via addSideRow.",
+  "added": [
+    {
+      "id": "animations-linear-stops",
+      "table": "animations",
+      "rowId": 1
+    },
+    {
+      "id": "clip-rect",
+      "table": "clipShapes",
+      "rowId": 1
+    },
+    {
+      "id": "clip-xywh",
+      "table": "clipShapes",
+      "rowId": 2
+    }
+  ],
+  "tableCounts": {
+    "gradients": 0,
+    "shadows": 0,
+    "transforms": 0,
+    "clipShapes": 2,
+    "filters": 0,
+    "backdropFilters": 0,
+    "backgroundLayers": 0,
+    "gridTracks": 0,
+    "animations": 1,
+    "textExtras": 0,
+    "tableStyles": 0,
+    "images": 0
+  },
+  "tables": {
+    "gradients": [],
+    "shadows": [],
+    "transforms": [],
+    "clipShapes": [
+      {
+        "fillRule": 0,
+        "insetBottom": {
+          "unit": 1,
+          "value": 30
+        },
+        "insetLeft": {
+          "unit": 1,
+          "value": 40
+        },
+        "insetRight": {
+          "unit": 1,
+          "value": 20
+        },
+        "insetTop": {
+          "unit": 1,
+          "value": 10
+        },
+        "kind": 5,
+        "points": [],
+        "positionX": {
+          "keyword": 0,
+          "kind": 0,
+          "unit": 0,
+          "value": 0
+        },
+        "positionY": {
+          "keyword": 0,
+          "kind": 0,
+          "unit": 0,
+          "value": 0
+        },
+        "radius": {
+          "keyword": 0,
+          "kind": 0,
+          "unit": 0,
+          "value": 0
+        },
+        "radiusX": {
+          "keyword": 0,
+          "kind": 0,
+          "unit": 0,
+          "value": 0
+        },
+        "radiusY": {
+          "keyword": 0,
+          "kind": 0,
+          "unit": 0,
+          "value": 0
+        },
+        "refBoxH": 100,
+        "refBoxW": 200,
+        "refBoxX": 0,
+        "refBoxY": 0,
+        "roundHorizontal": [],
+        "roundVertical": []
+      },
+      {
+        "fillRule": 1,
+        "insetBottom": {
+          "unit": 1,
+          "value": 20
+        },
+        "insetLeft": {
+          "unit": 1,
+          "value": 50
+        },
+        "insetRight": {
+          "unit": 1,
+          "value": 100
+        },
+        "insetTop": {
+          "unit": 1,
+          "value": 10
+        },
+        "kind": 6,
+        "points": [],
+        "positionX": {
+          "keyword": 1,
+          "kind": 1,
+          "unit": 0,
+          "value": 0
+        },
+        "positionY": {
+          "keyword": 3,
+          "kind": 1,
+          "unit": 0,
+          "value": 0
+        },
+        "radius": {
+          "keyword": 0,
+          "kind": 0,
+          "unit": 0,
+          "value": 0
+        },
+        "radiusX": {
+          "keyword": 0,
+          "kind": 0,
+          "unit": 0,
+          "value": 0
+        },
+        "radiusY": {
+          "keyword": 0,
+          "kind": 0,
+          "unit": 0,
+          "value": 0
+        },
+        "refBoxH": 100,
+        "refBoxW": 200,
+        "refBoxX": 0,
+        "refBoxY": 0,
+        "roundHorizontal": [],
+        "roundVertical": []
+      }
+    ],
+    "filters": [],
+    "backdropFilters": [],
+    "backgroundLayers": [],
+    "gridTracks": [],
+    "animations": [
+      {
+        "entries": [
+          {
+            "bezierX1": 0,
+            "bezierX2": 0,
+            "bezierY1": 0,
+            "bezierY2": 0,
+            "delay": 0,
+            "direction": 1,
+            "duration": 1,
+            "easingKeyword": 0,
+            "easingKind": 4,
+            "easingStops": [
+              0,
+              0,
+              0.5,
+              2,
+              1,
+              1
+            ],
+            "entryKind": 1,
+            "fillMode": 1,
+            "iterationCount": 0,
+            "iterationKind": 2,
+            "keyframesRef": 11,
+            "playState": 1,
+            "propertyId": 0,
+            "stepsCount": 0,
+            "stepsPosition": 0
+          }
+        ]
+      }
+    ],
+    "textExtras": [],
+    "tableStyles": [],
+    "images": []
+  },
+  "asv2Base64": "QVNWMgIAAAAMAAAAAAAAAAAAAAAAAAAAAgAAAAUAAAAAAAAAAAAAAAEAAAAAACBBAAAAAAEAAAAAAKBBAAAAAAEAAAAAAPBBAAAAAAEAAAAAACBCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABIQwAAyEIGAAAAAQAAAAAAAAABAAAAAAAgQQAAAAABAAAAAADIQgAAAAABAAAAAACgQQAAAAABAAAAAABIQgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAAAAAAAAAAAAAAAAAAAQAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASEMAAMhCAAAAAAAAAAAAAAAAAAAAAAEAAAABAAAAAQAAAAsAAAAAAAAAAACAPwAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAQAAAAEAAAABAAAABgAAAAAAAAAAAAAAAAAAPwAAAEAAAIA/AACAPwAAAAAAAAAAAAAAAA==",
+  "asv2Bytes": 532,
+  "asv2Sha256": "82d810c3fc5b4e37d2ed068b6e2995f2a63f8fb38fca661affeb68884730a949"
+}
