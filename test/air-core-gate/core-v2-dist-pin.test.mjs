@@ -13,10 +13,10 @@
 // M227, M224 and M234 rebuilt both profiles together from the same base,
 // v1 export surface unchanged).
 //
-// Note: `tools/air-core-gate/core-gate.mjs` is outside this mission's scope
-// and still pins the pre-M231 157-export v2 table, so the real-artifact gate
-// evaluations below pass the 159-export expected list explicitly via the
-// gate's `expected` / `--expect-file` override.
+// `tools/air-core-gate/core-gate.mjs` and `src/air-kernel-core/core-loader.mjs`
+// pin the same post-M231 159-export v2 surface (M238), so the real-artifact
+// gate evaluations below run against the default --abi 2 pinned table and
+// cross-check it against the verify-wasm v2 table.
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,6 +28,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
+  EXPECTED_EXPORTS_V2,
   EXPECTED_EXPORT_COUNT_V2,
   GATE_SCHEMA,
   evaluateCoreGate,
@@ -63,15 +64,15 @@ const PINNED_EXPORT_COUNTS_V2 = {
   svg: 9,
 };
 // 156 function exports (verify-wasm v2 table) + memory / __data_end /
-// __heap_base = 159 exports; fed to the gate's `expected` override because
-// the out-of-scope core-gate pinned table predates the M231 text-shadow pair.
+// __heap_base = 159 exports; cross-checked against the gate's default pinned
+// v2 table (see the first test) and also usable via --expect-file.
 const V2_EXPECTED_EXPORTS_159 = Object.freeze([
   ...EXPECTED_FUNCTION_EXPORTS_V2.map((name) => ({ name, kind: 'function' })),
   { name: 'memory', kind: 'memory' },
   { name: '__data_end', kind: 'global' },
   { name: '__heap_base', kind: 'global' },
 ]);
-const GATE_V2_OPTIONS = Object.freeze({ abi: 2, expected: V2_EXPECTED_EXPORTS_159 });
+const GATE_V2_OPTIONS = Object.freeze({ abi: 2 });
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -139,6 +140,13 @@ test('M211/M234 core ABI v2 dist pin: gate passes on real dist-v2 artifact (159 
 
   assert.equal(V2_EXPECTED_EXPORTS_159.length, 159);
   assert.equal(EXPECTED_FUNCTION_EXPORTS_V2.length, 156);
+  assert.equal(EXPECTED_EXPORT_COUNT_V2, 159);
+  assert.equal(EXPECTED_EXPORTS_V2.length, 159);
+  assert.deepEqual(
+    EXPECTED_EXPORTS_V2.map((e) => `${e.name}:${e.kind}`).sort(),
+    V2_EXPECTED_EXPORTS_159.map((e) => `${e.name}:${e.kind}`).sort(),
+    'default pinned core-gate v2 table must equal the verify-wasm v2 surface',
+  );
   assert.equal(report.exports.expectedCount, 159);
   assert.equal(report.exports.actualCount, 159);
   assert.equal(report.exports.uniqueActualCount, 159);
@@ -360,20 +368,14 @@ test('M211/M234 core ABI v2 dist pin: verify-wasm / build-wasm --verify-only / c
     assert.match(gateCli.stdout, /brTwin mode=required status=ok/);
     assert.match(gateCli.stdout, /abiProbe status=ok abiVersion=2 capabilities=4094/);
 
-    // The out-of-scope core-gate pinned v2 table is still the pre-M231
-    // 157-export surface (M234 finding filed). Until it is updated, the
-    // default pinned gate rejects the real dist-v2 on the 2 extra exports;
-    // once the tool carries the 159-export table this branch flips to pass.
+    // M238: the default pinned gate carries the 159-export v2 surface, so
+    // dist-v2 passes --abi 2 without any --expect-file override.
     const pinnedCli = runNode(CHECK_CORE_CLI, [CORE_V2_DIST, '--abi', '2', '--br-required', '--probe-abi']);
-    if (EXPECTED_EXPORT_COUNT_V2 === 157) {
-      assert.equal(pinnedCli.status, 1, `${pinnedCli.stdout}\n${pinnedCli.stderr}`);
-      assert.match(pinnedCli.stdout, /exports expected=157 actual=159/);
-      assert.match(pinnedCli.stdout, /FAIL exports-extra: .*air_render_text_shadow_count,air_render_text_shadow_ptr/);
-    } else {
-      assert.equal(EXPECTED_EXPORT_COUNT_V2, 159);
-      assert.equal(pinnedCli.status, 0, `${pinnedCli.stdout}\n${pinnedCli.stderr}`);
-      assert.match(pinnedCli.stdout, /exports expected=159 actual=159/);
-    }
+    assert.equal(EXPECTED_EXPORT_COUNT_V2, 159);
+    assert.equal(pinnedCli.status, 0, `${pinnedCli.stdout}\n${pinnedCli.stderr}`);
+    assert.match(pinnedCli.stdout, /exports expected=159 actual=159/);
+    assert.match(pinnedCli.stdout, /brTwin mode=required status=ok/);
+    assert.match(pinnedCli.stdout, /abiProbe status=ok abiVersion=2 capabilities=4094/);
   });
 });
 

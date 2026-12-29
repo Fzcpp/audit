@@ -12,7 +12,7 @@
 //   --json-out. No report is written without --json-out.
 // - --abi selects the core ABI profile: 1 (default during the dual-artifact
 //   compatibility window: 112 exports / abi 1 / caps 0x7e) or 2
-//   (157 exports = 154 functions + 3 linker / abi 2 / caps 0xffe).
+//   (159 exports = 156 functions + 3 linker / abi 2 / caps 0xffe).
 // - Brotli twin: looked up as <input>.br next to the input. `auto` (default)
 //   passes when it is absent, `required` fails when absent; when present it
 //   must brotli-round-trip to the exact input bytes in every mode that
@@ -57,7 +57,7 @@ export function usageText() {
     'Usage:',
     '  node tools/air-core-gate/check-core.mjs <core.wasm> [--abi 1|2] [--br-required|--br-auto|--br-off] [--expect-file <json>] [--probe-abi] [--json-out <path>] [--allow-reports-write]',
     '',
-    'Checks (fail-closed): magic/version, 0 imports, single memory, exact expected exports (default --abi 1: pinned 112; --abi 2: pinned 157), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe).',
+    'Checks (fail-closed): magic/version, 0 imports, single memory, exact expected exports (default --abi 1: pinned 112; --abi 2: pinned 159), brotli twin, optional ABI probe asserting the profile abi/caps (v1: 1/0x7e, v2: 2/0xffe).',
     '',
     'Twin lookup: <input>.wasm.br next to the input. Default --br-auto: absent twin passes, present twin must round-trip.',
     '',

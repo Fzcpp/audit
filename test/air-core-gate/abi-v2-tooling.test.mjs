@@ -8,11 +8,11 @@
 //   - build-wasm.mjs --abi 1|2 --out-dir argument/feature mapping and
 //     --verify-only profile selection (no cargo invocation here)
 //   - core-gate.mjs / check-core.mjs --abi 1|2 profiles + probe asserting
-//     abi/caps for the selected profile (the out-of-scope core-gate pinned v2
-//     table still covers the pre-M231 154-function / 157-export surface)
+//     abi/caps for the selected profile (core-gate pinned v2 table carries
+//     the post-M231 156-function / 159-export surface)
 //   - cross-tool table agreement with src/air-kernel-core/core-loader.mjs
-//     (same pre-M231 154-function pin; verify-wasm adds exactly the 2 M231
-//     text-shadow exports on top)
+//     (same post-M231 156-function pin; verify-wasm, core-gate and
+//     core-loader agree on the full 159-export surface)
 // The committed v1 dist artifact stays pinned at 112 / abi 1 / 0x7e.
 
 import test from 'node:test';
@@ -146,11 +146,11 @@ function readV1Dist() {
 // Expected tables
 // ---------------------------------------------------------------------------
 
-test('M204/M234 v2 expected tables: core-gate 154+3=157, verify-wasm 156+3=159, caps 0xffe', () => {
+test('M204/M234 v2 expected tables: core-gate 156+3=159, verify-wasm 156+3=159, caps 0xffe', () => {
   assert.equal(EXPECTED_EXPORT_COUNT, 112);
-  assert.equal(EXPECTED_EXPORT_COUNT_V2, 157);
-  assert.equal(EXPECTED_EXPORTS_V2.length, 157);
-  assert.equal(new Set(EXPECTED_EXPORTS_V2.map((e) => e.name)).size, 157);
+  assert.equal(EXPECTED_EXPORT_COUNT_V2, 159);
+  assert.equal(EXPECTED_EXPORTS_V2.length, 159);
+  assert.equal(new Set(EXPECTED_EXPORTS_V2.map((e) => e.name)).size, 159);
   const counts = {};
   for (const entry of EXPECTED_EXPORTS_V2) counts[entry.namespace] = (counts[entry.namespace] ?? 0) + 1;
   assert.deepEqual(counts, {
@@ -160,11 +160,11 @@ test('M204/M234 v2 expected tables: core-gate 154+3=157, verify-wasm 156+3=159, 
     hit: 11,
     host: 3,
     layout: 40,
-    render: 50,
+    render: 52,
     style: 15,
     svg: 9,
   });
-  assert.equal(EXPECTED_EXPORTS_V2.filter((e) => e.kind === 'function').length, 154);
+  assert.equal(EXPECTED_EXPORTS_V2.filter((e) => e.kind === 'function').length, 156);
   assert.deepEqual(
     EXPECTED_EXPORTS_V2.filter((e) => e.kind !== 'function').map((e) => `${e.name}:${e.namespace}`),
     ['memory:host', '__data_end:host', '__heap_base:host'],
@@ -172,8 +172,8 @@ test('M204/M234 v2 expected tables: core-gate 154+3=157, verify-wasm 156+3=159, 
   assert.deepEqual(ABI_PROFILES[1].capabilities, 0x7e);
   assert.deepEqual(ABI_PROFILES[2].capabilities, 0xffe);
   assert.equal(ABI_PROFILES[2].abiVersion, 2);
-  assert.equal(ABI_PROFILES[2].functionCount, 154);
-  assert.equal(ABI_PROFILES[2].exportCount, 157);
+  assert.equal(ABI_PROFILES[2].functionCount, 156);
+  assert.equal(ABI_PROFILES[2].exportCount, 159);
   assert.equal(resolveAbiProfile(1), ABI_PROFILES[1]);
   assert.equal(resolveAbiProfile(2), ABI_PROFILES[2]);
   assert.equal(resolveAbiProfile(undefined), ABI_PROFILES[1]);
@@ -205,13 +205,13 @@ test('M204/M234 v2 expected tables: core-gate 154+3=157, verify-wasm 156+3=159, 
   assert.equal(resolveVerifyProfile(2).abiVersion, 2);
   assert.throws(() => resolveVerifyProfile(0), /ABI profile/);
 
-  // v1 is a strict subset of v2; the 45 added names are exactly the new
+  // v1 is a strict subset of v2; the 47 added names are exactly the new
   // layout/render/hit/svg/anim exports and every new namespace is prefixed.
   const v1Names = new Set(EXPECTED_EXPORTS.map((e) => e.name));
   const v2Names = new Set(EXPECTED_EXPORTS_V2.map((e) => e.name));
   for (const name of v1Names) assert.ok(v2Names.has(name), `v2 must keep v1 export ${name}`);
   const added = [...v2Names].filter((name) => !v1Names.has(name)).sort();
-  assert.equal(added.length, 45);
+  assert.equal(added.length, 47);
   for (const name of added) {
     assert.ok(
       name.startsWith('air_layout_')
@@ -245,7 +245,7 @@ test('M204/M234 v2 expected tables: core-gate 154+3=157, verify-wasm 156+3=159, 
   for (const name of ANIM_FUNCTION_EXPORTS) assert.ok(name.startsWith('air_anim_'), name);
 });
 
-test('M204/M234 cross-tool expected tables agree (verify-wasm = core-gate = core-loader, plus the 2 M231 text-shadow exports)', () => {
+test('M204/M234 cross-tool expected tables agree (verify-wasm = core-gate = core-loader, 159-export v2 surface)', () => {
   const sorted = (list) => [...list].sort();
   const gateFn = (exports) => sorted(exports.filter((e) => e.kind === 'function').map((e) => e.name));
   const gateHost = (exports) => sorted(exports.filter((e) => e.namespace === 'host').map((e) => e.name));
@@ -256,23 +256,22 @@ test('M204/M234 cross-tool expected tables agree (verify-wasm = core-gate = core
 
   assert.deepEqual(gateFn(EXPECTED_EXPORTS_V2), sorted(CORE_FUNCTION_EXPORTS_V2));
   assert.deepEqual(gateHost(EXPECTED_EXPORTS_V2), ['__data_end', '__heap_base', 'memory']);
-  assert.equal(CORE_FUNCTION_EXPORTS_V2.length, 154);
-  assert.equal(CORE_REQUIRED_EXPORTS_V2.length, 155);
-  assert.equal(CORE_REQUIRED_EXPORTS_V2[154], 'memory');
+  assert.equal(CORE_FUNCTION_EXPORTS_V2.length, 156);
+  assert.equal(CORE_REQUIRED_EXPORTS_V2.length, 157);
+  assert.equal(CORE_REQUIRED_EXPORTS_V2[156], 'memory');
 
-  // M234: verify-wasm carries the post-M231 v2 surface (156 functions); the
-  // out-of-scope core-gate / core-loader pinned tables still list the 154-name
-  // pre-M231 subset, so the verify table is that subset plus exactly the two
-  // text-shadow output exports.
+  // M234: verify-wasm, core-gate and core-loader all carry the post-M231 v2
+  // surface (156 functions, including the two text-shadow output exports).
   const verifyV2 = sorted(EXPECTED_FUNCTION_EXPORTS_V2);
   const pinnedV2 = sorted(CORE_FUNCTION_EXPORTS_V2);
   assert.equal(verifyV2.length, 156);
+  assert.equal(pinnedV2.length, 156);
   assert.deepEqual(pinnedV2, gateFn(EXPECTED_EXPORTS_V2));
-  for (const name of pinnedV2) assert.ok(verifyV2.includes(name), `verify-wasm v2 table must keep ${name}`);
-  assert.deepEqual(
-    verifyV2.filter((name) => !pinnedV2.includes(name)),
-    ['air_render_text_shadow_count', 'air_render_text_shadow_ptr'],
-  );
+  assert.deepEqual(verifyV2, pinnedV2);
+  for (const name of ['air_render_text_shadow_count', 'air_render_text_shadow_ptr']) {
+    assert.ok(pinnedV2.includes(name), `core-loader v2 table must contain ${name}`);
+    assert.ok(gateFn(EXPECTED_EXPORTS_V2).includes(name), `core-gate v2 table must contain ${name}`);
+  }
 
   // Per-namespace classification agrees between core-loader lists and
   // core-gate namespaceOf for the v2 surface.
@@ -286,13 +285,13 @@ test('M204/M234 cross-tool expected tables agree (verify-wasm = core-gate = core
   assert.deepEqual(loaderNamespaceCounts, {
     layout: 40,
     style: 15,
-    render: 50,
+    render: 52,
     font: 15,
     hit: 11,
     svg: 9,
     anim: 12,
   });
-  assert.equal(LOADER_ABI_PROFILES[2].functionExportCount, 154);
+  assert.equal(LOADER_ABI_PROFILES[2].functionExportCount, 156);
   assert.equal(LOADER_ABI_PROFILES[1].functionExportCount, 109);
   assert.equal(resolveCoreAbiProfile(2), LOADER_ABI_PROFILES[2]);
 
@@ -456,14 +455,14 @@ test('M204 build-wasm CLI --verify-only --abi/--out-dir verifies the right profi
 // core-gate / check-core
 // ---------------------------------------------------------------------------
 
-test('M204 core-gate --abi 2 profile passes the synthetic 157-export v2 module and asserts abi/caps', async () => {
+test('M204 core-gate --abi 2 profile passes the synthetic 159-export v2 module and asserts abi/caps', async () => {
   const v2Wasm = v2PassingWasm();
   const report = await evaluateCoreGate(v2Wasm, { abi: 2, probeAbi: true });
   assert.equal(report.pass, true, JSON.stringify(report.failures));
   assert.deepEqual(report.failures, []);
   assert.deepEqual(report.abiProfile, { abi: 2, abiVersion: 2, capabilities: 0xffe });
-  assert.equal(report.exports.expectedCount, 157);
-  assert.equal(report.exports.actualCount, 157);
+  assert.equal(report.exports.expectedCount, 159);
+  assert.equal(report.exports.actualCount, 159);
   assert.deepEqual(report.exports.missing, []);
   assert.deepEqual(report.exports.extra, []);
   assert.deepEqual(report.exports.namespaces, {
@@ -473,7 +472,7 @@ test('M204 core-gate --abi 2 profile passes the synthetic 157-export v2 module a
     hit: { expected: 11, present: 11 },
     host: { expected: 3, present: 3 },
     layout: { expected: 40, present: 40 },
-    render: { expected: 50, present: 50 },
+    render: { expected: 52, present: 52 },
     style: { expected: 15, present: 15 },
     svg: { expected: 9, present: 9 },
   });
@@ -484,12 +483,12 @@ test('M204 core-gate --abi 2 profile passes the synthetic 157-export v2 module a
     error: null,
   });
 
-  // Default profile (abi 1) rejects the v2 module: 45 extra exports and,
+  // Default profile (abi 1) rejects the v2 module: 47 extra exports and,
   // with the probe, an abi/caps mismatch.
   const asV1 = await evaluateCoreGate(v2Wasm, { probeAbi: true });
   assert.equal(asV1.pass, false);
   assert.ok(asV1.failures.some((f) => f.code === 'exports-extra'));
-  assert.equal(asV1.exports.extra.length, 45);
+  assert.equal(asV1.exports.extra.length, 47);
   assert.equal(asV1.abiProbe.status, 'abi-mismatch');
 
   // v1 committed dist stays green under the default profile; --abi 2 rejects it.
@@ -501,7 +500,7 @@ test('M204 core-gate --abi 2 profile passes the synthetic 157-export v2 module a
   const v1AsV2 = await evaluateCoreGate(v1Dist, { abi: 2 });
   assert.equal(v1AsV2.pass, false);
   assert.ok(v1AsV2.failures.some((f) => f.code === 'exports-missing'));
-  assert.equal(v1AsV2.exports.missing.length, 45);
+  assert.equal(v1AsV2.exports.missing.length, 47);
 
   assert.throws(() => resolveAbiProfile(9), /abi/);
 });
@@ -551,7 +550,7 @@ test('M204 check-core CLI --abi 2: exit codes, report profile and parseArgs', ()
     const ok = runNode(CHECK_CORE_CLI, [v2Path, '--abi', '2', '--probe-abi', '--br-off', '--json-out', jsonOut]);
     assert.equal(ok.status, 0, `${ok.stdout}\n${ok.stderr}`);
     assert.match(ok.stdout, /abiProfile abi=2 abiVersion=2 capabilities=4094/);
-    assert.match(ok.stdout, /exports expected=157 actual=157/);
+    assert.match(ok.stdout, /exports expected=159 actual=159/);
     assert.match(ok.stdout, /abiProbe status=ok abiVersion=2 capabilities=4094/);
     const report = JSON.parse(fs.readFileSync(jsonOut, 'utf8'));
     assert.equal(report.pass, true);

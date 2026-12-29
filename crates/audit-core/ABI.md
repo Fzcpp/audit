@@ -368,10 +368,10 @@ cargo test --offline --locked --features abi-v2 --manifest-path crates/audit-cor
 
 `build-wasm.mjs --abi 2` appends `--features abi-v2` to the cargo build;
 `verify-wasm.mjs --abi 2` and `check-core.mjs --abi 2` select the 159-export
-/ ABI 2 / `0xffe` profile (the gate's pinned default v2 table in the
-out-of-scope `tools/air-core-gate/core-gate.mjs` still lists the pre-M231
-157 exports; the gate accepts the 159-export expected list via
-`--expect-file` until that tool is updated).
+/ ABI 2 / `0xffe` profile (the gate's pinned default v2 table in
+`tools/air-core-gate/core-gate.mjs` carries the full 159-export post-M231
+surface, including the two text-shadow output exports; no `--expect-file`
+override is needed).
 
 ## 9. Provenance and limitations
 

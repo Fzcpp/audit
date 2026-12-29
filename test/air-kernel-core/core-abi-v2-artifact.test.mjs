@@ -7,13 +7,12 @@
 // The existing abi-v2-profile tests cover the JS-side v2 tables with
 // synthetic export objects; this file pins the actual linked wasm module:
 //   - core-loader loadCoreWasm({ abi: 2 }) accepts dist-v2 and validates its
-//     required 154-function subset + memory + abiVersion 2 + capabilities
-//     0xffe (the out-of-scope core-loader pinned table still covers the
-//     pre-M231 154-function subset; the artifact's 156th/157th functions,
-//     air_render_text_shadow_count / _ptr, are asserted directly below)
+//     full 156-function table + memory + abiVersion 2 + capabilities 0xffe
+//     (the post-M231 v2 table includes the two text-shadow output exports,
+//     air_render_text_shadow_count / _ptr)
 //   - default abi 1 rejects dist-v2 fail-closed (ABI_VERSION_MISMATCH)
 //   - v1 committed dist still loads under the default abi 1 profile and is
-//     rejected under abi 2 (MISSING_EXPORT, 45 exports short)
+//     rejected under abi 2 (MISSING_EXPORT, 47 exports short)
 //   - core-bootstrap bootstrapCore(core, { abi: 2 }) binds all seven
 //     namespaces, probes their namespace ABI versions, and binds session
 //     lifecycles for layout/style/render/hit/svg/anim (font has none)
@@ -62,8 +61,9 @@ test('M211 core-loader: committed dist-v2 wasm loads under abi: 2 and is rejecte
   for (const name of CORE_FUNCTION_EXPORTS_V2) {
     assert.equal(typeof core.exports[name], 'function', `dist-v2 must export ${name}`);
   }
-  assert.equal(CORE_FUNCTION_EXPORTS_V2.length, 154);
+  assert.equal(CORE_FUNCTION_EXPORTS_V2.length, 156);
   for (const name of ['air_render_text_shadow_count', 'air_render_text_shadow_ptr']) {
+    assert.ok(CORE_FUNCTION_EXPORTS_V2.includes(name), `core-loader v2 table must contain ${name}`);
     assert.equal(typeof core.exports[name], 'function', `dist-v2 must export M231 ${name}`);
     assert.equal(Object.keys(core.exports).includes(name), true);
   }
@@ -99,7 +99,7 @@ test('M211 core-loader: committed v1 dist still loads under default abi 1 and fa
     (err) => err instanceof CoreLoaderError
       && err.code === CORE_LOADER_ERROR.MISSING_EXPORT
       && Array.isArray(err.missing)
-      && err.missing.length === 45,
+      && err.missing.length === 47,
   );
 });
 
