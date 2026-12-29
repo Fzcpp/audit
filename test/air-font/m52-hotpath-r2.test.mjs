@@ -101,8 +101,8 @@ function makeCountingShaperExports() {
   const ex = {
     memory: { buffer },
     fs_input_capacity: () => buffer.byteLength,
-    fs_input_ensure_capacity: () => { counters.ensure += 1; },
-    fs_input_ptr: () => 0,
+    fs_input_ensure_capacity: () => { counters.ensure += 1; return 256; },
+    fs_input_ptr: () => 256,
     fs_parse_face: () => { counters.parse += 1; return 0; },
     fs_units_per_em: () => 1000,
     fs_font_hash: () => 0x12345678,
@@ -116,7 +116,7 @@ function makeCountingShaperExports() {
     fs_fill_advances: (count) => {
       counters.fill += 1;
       const dv = new DataView(buffer, 8192, count * 4);
-      const u32 = new Uint32Array(buffer, 0, count);
+      const u32 = new Uint32Array(buffer, 256, count);
       for (let i = 0; i < count; i += 1) dv.setFloat32(i * 4, 10 + (u32[i] % 7), true);
       return count;
     },

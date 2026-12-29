@@ -54,8 +54,8 @@ function makeMockExports({ withVariationSetter = true, setterRejects = null } = 
   const exportsObj = {
     memory: { buffer },
     fs_input_capacity: () => 64 * 1024,
-    fs_input_ensure_capacity: () => 0,
-    fs_input_ptr: () => 0,
+    fs_input_ensure_capacity: () => 256,
+    fs_input_ptr: () => 256,
     fs_parse_face: (faceIndex, sizePx) => {
       state.parses.push({ faceIndex, sizePx });
       state.currentWght = 400;

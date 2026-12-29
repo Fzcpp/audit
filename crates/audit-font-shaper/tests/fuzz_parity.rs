@@ -787,13 +787,21 @@ fn engine_shell_state_machine_fuzz_matches_fresh_oracle() {
             7 => {
                 let request = [MAX_INPUT_CAPACITY + 1, u32::MAX][rng.below(2) as usize];
                 let before = engine.input_len();
+                let before_capacity = engine.input_capacity();
+                let before_ptr = engine.input_ptr();
                 let ptr = engine.ensure_input_capacity(request);
-                assert!(!ptr.is_null(), "step {step}");
+                assert!(ptr.is_null(), "step {step}");
                 assert_eq!(
                     engine.input_len(),
                     before,
                     "step {step}: oversized capacity request must be refused"
                 );
+                assert_eq!(
+                    engine.input_capacity(),
+                    before_capacity,
+                    "step {step}: oversized capacity request must not change capacity"
+                );
+                assert_eq!(engine.input_ptr(), before_ptr, "step {step}");
             }
             _ => {
                 let count = [u32::MAX, u32::MAX / 4, 1_000_000, 9999][rng.below(4) as usize];

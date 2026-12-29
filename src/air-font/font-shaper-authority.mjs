@@ -5,8 +5,12 @@
  * `crates/audit-core/ABI.md` §7). Binding classification/validation, input
  * staging, output reads and typed native-result checks are delegated to the
  * canonical `font-core-adapter.mjs` shared kernel (FONT_ADAPTER_INTERNALS);
- * this module keeps only the authority state machine (shared-engine ledger,
+ * This module keeps only the authority state machine (shared-engine ledger,
  * native metrics fingerprint, parse/query methods and FontAsset mapping).
+ * M180: input staging is backed by the shared `audit-arena` Font slot (64-byte
+ * aligned high-water capacity `>=` requested bytes, 64 MiB fail-closed cap);
+ * capacity/null-pointer/pointer-equality checks live in the canonical adapter
+ * staging kernel shared by every access profile.
  *
  * Routes every font-metrics query of the font namespace through
  * caller-injected wasm exports plus a single shared linear memory. The host

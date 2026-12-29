@@ -1353,7 +1353,8 @@ test('M131 real audit_font_shaper.wasm works through an injected Instance (stand
   const staged = adapter.stageInput(font);
   assert.equal(staged.byteLength, font.byteLength);
   assert.equal(adapter.inputPtr(), staged.ptr);
-  assert.equal(adapter.inputCapacity(), font.byteLength);
+  assert.ok(adapter.inputCapacity() >= font.byteLength, 'Font slot capacity is high-water >= requested');
+  assert.equal(adapter.inputCapacity() % 64, 0, 'Font slot capacity is 64-byte aligned');
 
   assert.deepEqual(adapter.parseFace(0, 16), { ok: true, status: 0, faceIndex: 0, fontSizePx: 16 });
   assert.equal(adapter.unitsPerEm(), 1000);

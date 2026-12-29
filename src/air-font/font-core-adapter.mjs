@@ -13,7 +13,9 @@
  *
  *   - input staging: inputPtr / inputCapacity / ensureInputCapacity / stageInput /
  *     stageCodePoints -> fs_input_ptr / fs_input_capacity /
- *     fs_input_ensure_capacity
+ *     fs_input_ensure_capacity; the slot is backed by the shared `audit-arena`
+ *     Font slot (64-byte aligned high-water capacity `>=` requested bytes,
+ *     64 MiB fail-closed cap, fail-closed null pointer on over-cap requests)
  *   - face loading: parseFace -> fs_parse_face
  *   - face metrics: unitsPerEm / fontHash / ascenderPx / descenderPx /
  *     lineHeightPx -> fs_units_per_em / fs_font_hash / fs_ascender_px /
@@ -41,10 +43,14 @@
  *     `FILL_ADVANCES_FAILED`, `CHECK_SHAPING_FAILED`) with nativeCode details;
  *   - pointers are re-read from the live memory buffer after every call that may
  *     grow memory (never cached across calls), ranges are bounds- and
- *     alignment-checked, and zero-count reads never dereference a pointer.
+ *     alignment-checked, null input pointers are rejected fail-closed before any
+ *     write, and zero-count reads never dereference a pointer.
  *
- * The adapter is stateless: it does not cache parsed faces or advance values.
- * The font namespace has one process-global engine slot; calling parseFace
+ * The shared input slot reports high-water capacity: `fs_input_capacity()` is
+ * the 64-byte-aligned `audit-arena` Font slot capacity, which is `>=` the last
+ * requested length and does not shrink on smaller requests. Staging succeeds
+ * only when capacity covers the request; an over-cap request fails closed. The
+ * font namespace has one process-global engine slot; calling parseFace
  * replaces the active face, and fillAdvances / checkShaping overwrite the shared
  * input staging bytes (stage font bytes again before the next parseFace). Pure
  * JS + WebAssembly only: no Node built-ins, no host globals, no dynamic code
@@ -1058,16 +1064,50 @@ function readFiniteFloatsView(buffer, pointer, count, onNonFinite) {
 // Shared input staging (one implementation for every access profile)
 // ---------------------------------------------------------------------------
 
-function stageInputPayload({ mode, call, memory, fail, onCapacityShort, byteLength, count, write }) {
+// Stage `byteLength` input bytes in the font namespace's shared input slot and
+// copy the payload into linear memory. The slot is backed by the shared
+// `audit-arena` Font slot (64-byte aligned, 64 MiB fail-closed total cap):
+// `fs_input_capacity` reports the high-water slot capacity (`>=` requested
+// bytes; it does not shrink on smaller requests) and
+// `fs_input_ensure_capacity` returns the 64-byte-aligned slot base pointer, or
+// 0 fail-closed when the request exceeds the 64 MiB arena cap or allocation
+// fails. Every profile verifies the reported capacity covers the request and
+// rejects a null/out-of-range pointer before writing; the memory buffer is
+// re-read after staging because growth or arena relocation detaches earlier
+// views.
+function stageInputPayload({ mode, call, memory, fail, onStageError, byteLength, count, write }) {
   if (mode === 'shaper') {
-    call('fs_input_ensure_capacity', byteLength >>> 0);
+    const failStage = (message, details) => {
+      if (typeof onStageError === 'function') onStageError(message, details);
+      throw new RangeError(message);
+    };
+    const ensurePtr = call('fs_input_ensure_capacity', byteLength >>> 0) >>> 0;
     const ptr = call('fs_input_ptr') >>> 0;
     const capacity = call('fs_input_capacity') >>> 0;
     if (capacity < byteLength) {
-      if (typeof onCapacityShort === 'function') onCapacityShort(capacity, byteLength);
-      throw new RangeError(`wasm input buffer capacity ${capacity} < ${byteLength}`);
+      failStage(`wasm input buffer capacity ${capacity} < ${byteLength}`, {
+        reason: 'capacity-short', capacity, requested: byteLength, ptr, ensurePtr,
+      });
     }
-    if (byteLength > 0) write(memory.buffer, ptr, byteLength);
+    if (ptr !== ensurePtr) {
+      failStage(`fs_input_ensure_capacity returned pointer ${ensurePtr} but fs_input_ptr() reports ${ptr}`, {
+        reason: 'pointer-mismatch', ensurePtr, inputPtr: ptr, requested: byteLength,
+      });
+    }
+    if (byteLength > 0) {
+      if (ptr === 0) {
+        failStage(`fs_input_ensure_capacity(${byteLength}) returned a null pointer (staging failed closed: over the 64 MiB arena cap or allocation failure)`, {
+          reason: 'null-pointer', ensurePtr, ptr, requested: byteLength,
+        });
+      }
+      const buffer = memory.buffer;
+      if (!Number.isSafeInteger(ptr + byteLength) || ptr + byteLength > buffer.byteLength) {
+        failStage(`wasm input range [${ptr}, ${ptr + byteLength}) exceeds memory byteLength ${buffer.byteLength}`, {
+          reason: 'out-of-range', pointer: ptr, length: byteLength, memoryBytes: buffer.byteLength,
+        });
+      }
+      write(buffer, ptr, byteLength);
+    }
     return { ptr, capacity };
   }
   if (mode === 'core') {
@@ -1079,6 +1119,9 @@ function stageInputPayload({ mode, call, memory, fail, onCapacityShort, byteLeng
       });
     }
     if (byteLength > 0) {
+      // High-water capacity covers the request; reject a null pointer
+      // (MEMORY_OUT_OF_BOUNDS null-pointer) and any range past the live buffer
+      // before writing.
       const buffer = assertCoreMemoryRange(memory, ptr, byteLength, 'input', 1);
       write(buffer, ptr, byteLength);
     }
@@ -1091,6 +1134,17 @@ function stageInputPayload({ mode, call, memory, fail, onCapacityShort, byteLeng
     const details = { requested: byteLength, capacity };
     if (count !== undefined) details.count = count;
     fail('INPUT_CAPACITY', `input capacity ${capacity} < requested ${byteLength} bytes after fs_input_ensure_capacity`, details);
+  }
+  if (byteLength > 0 && ensurePtr === 0) {
+    const details = {
+      exportName: 'fs_input_ensure_capacity',
+      ensurePtr,
+      inputPtr: 0,
+      length: byteLength,
+      reason: 'null-pointer',
+    };
+    if (count !== undefined) details.count = count;
+    fail('INPUT_OUT_OF_RANGE', `fs_input_ensure_capacity(${byteLength}) returned a null pointer for non-empty input (staging failed closed: over the 64 MiB arena cap or allocation failure)`, details);
   }
   const ptr = authorityU32(call('fs_input_ptr'), 'fs_input_ptr', fail);
   if (ptr !== ensurePtr) {
@@ -1823,7 +1877,7 @@ function createAuthorityFsAccess({ fns, exportsObj, memory, fail }) {
 // Shaper fs_* access (delegated from font-shaper.mjs)
 // ---------------------------------------------------------------------------
 
-function createShaperFsAccess(exportsObj, memory, onCapacityShort) {
+function createShaperFsAccess(exportsObj, memory, onStageError) {
   const resolveExports = typeof exportsObj === 'function' ? exportsObj : () => exportsObj;
   const call = (name, ...args) => resolveExports()[name](...args);
   function stageInputBytes(bytes) {
@@ -1832,7 +1886,7 @@ function createShaperFsAccess(exportsObj, memory, onCapacityShort) {
       mode: 'shaper',
       call,
       memory,
-      onCapacityShort,
+      onStageError,
       byteLength,
       write: writeBytesToBuffer(bytes),
     });
@@ -1845,6 +1899,7 @@ function createShaperFsAccess(exportsObj, memory, onCapacityShort) {
       mode: 'shaper',
       call,
       memory,
+      onStageError,
       byteLength,
       write: writeCodePointsToBuffer(cps),
     });

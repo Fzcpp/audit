@@ -81,7 +81,8 @@ fn stage_font(bytes: &[u8]) {
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
     }
-    assert_eq!(fs_input_capacity(), bytes.len() as u32);
+    assert!(fs_input_capacity() >= bytes.len() as u32);
+    assert_eq!(fs_input_capacity() % 64, 0);
     assert_eq!(fs_input_ptr(), ptr);
 }
 
@@ -274,7 +275,8 @@ fn core_embed_reexports_public_engine_and_metrics_api() {
     assert_eq!(core_embed::ShapingCode::UnsupportedLigature.code(), 41);
     assert_eq!(core_embed::ShapingCode::InvalidInput.code(), 43);
     assert_eq!(core_embed::GlyphBBoxCode::NoGlyph.code(), 2);
-    assert_eq!(core_embed::MAX_INPUT_CAPACITY, 256 * 1024 * 1024);
+    assert_eq!(core_embed::MAX_INPUT_CAPACITY, 64 * 1024 * 1024);
+    assert_eq!(core_embed::MAX_INPUT_CAPACITY, audit_arena::ARENA_MAX_BYTES as u32);
 }
 
 /// M128: FFI shell fail-closed contracts through the exported `fs_*` entry points:
@@ -316,7 +318,7 @@ fn ffi_buffer_cap_and_fail_closed_shaping_codes() {
 
     // Stage one code point (4 bytes): count 2 must fail closed, count 1 is valid.
     stage_code_points(&[65]);
-    assert_eq!(fs_input_capacity(), 4);
+    assert!(fs_input_capacity() >= 4);
     assert_eq!(fs_check_shaping(2), 43);
     assert_eq!(fs_check_shaping(u32::MAX), 43);
     assert_eq!(fs_check_shaping(1), 0);
@@ -328,11 +330,15 @@ fn ffi_buffer_cap_and_fail_closed_shaping_codes() {
     stage_code_points(&[65, 86]);
     assert_eq!(fs_check_shaping(2), 41);
 
-    // Oversized capacity requests are refused: capacity and staged bytes stay unchanged.
+    // Oversized capacity requests fail closed with a null pointer and leave the
+    // Font slot capacity, base pointer and staged bytes unchanged.
+    let capacity_before_refusal = fs_input_capacity();
+    let ptr_before_refusal = fs_input_ptr();
     for request in [core_embed::MAX_INPUT_CAPACITY + 1, u32::MAX] {
         let ptr = fs_input_ensure_capacity(request);
-        assert!(!ptr.is_null());
-        assert_eq!(fs_input_capacity(), 8, "request {request} must not resize");
+        assert!(ptr.is_null(), "request {request} must fail closed with a null pointer");
+        assert_eq!(fs_input_capacity(), capacity_before_refusal, "request {request} must not resize");
+        assert_eq!(fs_input_ptr(), ptr_before_refusal, "request {request} must not move the slot");
     }
     // The staged bytes are still [65, 86] (not a font): parse fails UnknownMagic (1) and drops
     // the resident face fail-closed.
@@ -356,5 +362,146 @@ fn ffi_buffer_cap_and_fail_closed_shaping_codes() {
     assert_eq!(fs_check_shaping(2), 41);
     let grown = fs_input_ensure_capacity(4096);
     assert!(!grown.is_null());
-    assert_eq!(fs_input_capacity(), 4096);
+    assert!(fs_input_capacity() >= 4096);
+    assert_eq!(fs_input_capacity() % 64, 0);
+}
+
+#[test]
+fn input_staging_uses_arena_font_slot_and_resets_only_its_cursor() {
+    std::thread::spawn(|| {
+        let font = audit_arena::FONT_SLOT.index();
+        let style = audit_arena::STYLE_SLOT.index();
+        let ttf = fixture::build_minimal_ttf();
+        assert_eq!(audit_arena::slot_layout().used[font], 0);
+
+        // Zero-length staging returns the aligned Font slot base and mirrors
+        // fs_input_ptr; the slot capacity may still be zero.
+        let zero = fs_input_ensure_capacity(0);
+        assert!(!zero.is_null());
+        assert_eq!(zero as usize % audit_arena::SLOT_ALIGN, 0);
+        assert_eq!(zero, fs_input_ptr());
+        assert_eq!(zero, audit_arena::ptr(audit_arena::FONT_SLOT));
+        assert_eq!(fs_input_capacity(), 0);
+
+        // Stage the font bytes in the Font slot: 64-byte-aligned base, cursor
+        // equal to the requested length, high-water capacity aligned up.
+        let staged = fs_input_ensure_capacity(ttf.len() as u32);
+        assert_eq!(staged, fs_input_ptr());
+        assert_eq!(staged, audit_arena::ptr(audit_arena::FONT_SLOT));
+        let layout = audit_arena::slot_layout();
+        let capacity = layout.capacities[font];
+        assert_eq!(layout.offsets[font], 0);
+        assert_eq!(layout.used[font], ttf.len());
+        assert!(capacity >= ttf.len());
+        assert_eq!(capacity % audit_arena::SLOT_ALIGN, 0);
+        assert_eq!(fs_input_capacity() as usize, capacity);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), staged, ttf.len());
+        }
+        assert_eq!(fs_parse_face(0, 16.0), 0);
+        assert_eq!(fs_units_per_em(), 1000);
+        let hash = fs_font_hash();
+
+        // Repeat/smaller staging resets only the Font cursor: the slot base
+        // and high-water capacity stay put instead of growing without bound.
+        for _ in 0..16 {
+            assert_eq!(fs_input_ensure_capacity(ttf.len() as u32), staged);
+        }
+        assert_eq!(audit_arena::slot_layout(), layout);
+        assert_eq!(fs_input_ensure_capacity(16), staged);
+        let shrunk = audit_arena::slot_layout();
+        assert_eq!(shrunk.used[font], 16);
+        assert_eq!(shrunk.capacities[font], capacity);
+        assert_eq!(shrunk.relocation_epoch, layout.relocation_epoch);
+        assert_eq!(fs_input_capacity() as usize, capacity);
+
+        // Restage the full font: the cursor returns to ttf.len().
+        let restaged = fs_input_ensure_capacity(ttf.len() as u32);
+        assert_eq!(restaged, staged);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), restaged, ttf.len());
+        }
+        assert_eq!(fs_parse_face(0, 16.0), 0);
+        assert_eq!(fs_font_hash(), hash);
+
+        // Growing the Style slot relocates the shared arena: the staged Font
+        // bytes are copied to the new slot location, fs_input_ptr follows the
+        // new Font slot base and the resident metrics keep answering.
+        audit_arena::stage_ensure(audit_arena::STYLE_SLOT, 1024).unwrap();
+        let relaid = audit_arena::slot_layout();
+        assert_eq!(relaid.offsets[font], 0);
+        assert_eq!(relaid.offsets[style], capacity);
+        assert_eq!(relaid.capacities[style], 1024);
+        assert_eq!(relaid.used[style], 1024);
+        assert_eq!(relaid.used[font], ttf.len());
+        assert_eq!(relaid.capacities[font], capacity);
+        let relocated = fs_input_ptr();
+        assert_eq!(relocated, audit_arena::ptr(audit_arena::FONT_SLOT));
+        assert_eq!(relocated as usize % audit_arena::SLOT_ALIGN, 0);
+        assert_ne!(relocated, staged);
+        assert_eq!(fs_input_capacity() as usize, capacity);
+        let preserved = unsafe { std::slice::from_raw_parts(relocated, ttf.len()) };
+        assert_eq!(preserved, ttf.as_slice());
+        assert_eq!(fs_units_per_em(), 1000);
+        assert_eq!(fs_font_hash(), hash);
+        assert_eq!(fs_parse_face(0, 16.0), 0);
+        assert_eq!(fs_parse_face(0, 32.0), 0);
+        assert!((fs_ascender_px() - 25.6).abs() < 1e-4);
+
+        // Over-cap staging fails closed (null) and leaves the arena unchanged.
+        let before_over = audit_arena::slot_layout();
+        assert!(fs_input_ensure_capacity(audit_arena::ARENA_MAX_BYTES as u32 + 1).is_null());
+        assert_eq!(audit_arena::slot_layout(), before_over);
+        assert_eq!(fs_input_ptr(), relocated);
+        assert_eq!(fs_input_capacity() as usize, capacity);
+        // A valid restage still works after the refused request.
+        assert_eq!(fs_input_ensure_capacity(32), relocated);
+        assert_eq!(audit_arena::slot_layout().used[font], 32);
+    })
+    .join()
+    .expect("fresh-thread arena staging test panicked");
+}
+
+#[test]
+fn input_staging_accepts_exact_64_mib_cap_and_rejects_one_byte_more() {
+    std::thread::spawn(|| {
+        let cap = audit_arena::ARENA_MAX_BYTES;
+        assert_eq!(cap, 64 * 1024 * 1024);
+        assert_eq!(core_embed::MAX_INPUT_CAPACITY, cap as u32);
+        assert!(fs_input_ensure_capacity(cap as u32 + 1).is_null());
+        assert_eq!(audit_arena::slot_layout().total_bytes, 0);
+        assert_eq!(fs_input_capacity(), 0);
+        assert_eq!(fs_input_ptr(), audit_arena::ptr(audit_arena::FONT_SLOT));
+
+        let ptr = fs_input_ensure_capacity(cap as u32);
+        assert!(!ptr.is_null());
+        assert_eq!(ptr, fs_input_ptr());
+        assert_eq!(ptr as usize % audit_arena::SLOT_ALIGN, 0);
+        let font = audit_arena::FONT_SLOT.index();
+        let layout = audit_arena::slot_layout();
+        assert_eq!(layout.capacities[font], cap);
+        assert_eq!(layout.used[font], cap);
+        assert_eq!(layout.total_bytes, cap);
+        assert_eq!(fs_input_capacity() as usize, cap);
+        unsafe {
+            *ptr = 0x5a;
+            *ptr.add(cap - 1) = 0xa5;
+            assert_eq!(*ptr, 0x5a);
+            assert_eq!(*ptr.add(cap - 1), 0xa5);
+        }
+
+        // One byte above the cap fails closed without touching the layout.
+        assert!(fs_input_ensure_capacity(cap as u32 + 1).is_null());
+        assert_eq!(fs_input_ptr(), ptr);
+        assert_eq!(audit_arena::slot_layout(), layout);
+        assert_eq!(fs_input_capacity() as usize, cap);
+        // No other namespace slot can grow once the arena is at the cap.
+        assert_eq!(
+            audit_arena::stage_ensure(audit_arena::STYLE_SLOT, 1).unwrap_err(),
+            audit_arena::ArenaError::OutOfMemory
+        );
+        assert_eq!(audit_arena::slot_layout(), layout);
+    })
+    .join()
+    .expect("fresh-thread cap test panicked");
 }
