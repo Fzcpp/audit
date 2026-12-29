@@ -30,6 +30,9 @@ export async function instantiateKernel() {
 
 function writeInput(exports, bytes) {
   const ptr = exports.air_style_input_ensure(bytes.length);
+  if (ptr === 0) {
+    throw new Error(`air_style_input_ensure(${bytes.length}) returned 0 (over 64 MiB arena cap)`);
+  }
   const view = new Uint8Array(exports.memory.buffer, ptr, bytes.length);
   view.set(bytes);
   return ptr;
