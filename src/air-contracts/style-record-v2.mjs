@@ -12,7 +12,9 @@
  *
  * Word 0..85 (STYLE_RECORD_V2_LAYOUT_WORDS = 86 words) are the only words
  * `style_from_typed_words` reads:
- *   - word 0: schema rev (must be STYLE_RECORD_V2_SCHEMA_REV = 0);
+ *   - word 0: schema rev (STYLE_RECORD_V2_SCHEMA_REV = 0 for the rev0 records
+ *     this encoder emits; STYLE_RECORD_V2_SCHEMA_REV_V1 = 1 is the M112 rev1
+ *     contract described below);
  *   - enum words (1..6, 57, 58, 67..72, 79, 80, 85): Rust keyword table index,
  *     0 = unset sentinel (`""`);
  *   - length slots (26 pairs): `*_UNIT` tag (STYLE_V2_UNIT) + `*_VALUE` word
@@ -33,12 +35,31 @@
  *     `push_f32_decimal` normalization (`-0.0` prints as `0`).
  *   - i32 payloads (`order`, `zIndex`) are stored as `value >>> 0`, the exact
  *     two's-complement bit pattern Rust reads back with `words[i] as i32`.
- *   - Word 0 is always written as STYLE_RECORD_V2_SCHEMA_REV.
+ *   - Word 0 is always written as STYLE_RECORD_V2_SCHEMA_REV (rev 0).
  *   - All-zero `[0u32; 128]` decodes in Rust to the same `CompiledStyle` as
  *     the empty JSON style `{}`; `encodeStyleRecordV2({})` is that all-zero
  *     record. Words 86..127 (paint/font fields 86..107, side-table refs
- *     108..119, reserved-zero 120..127) are ignored by the Rust layout
- *     decoder and are always emitted as 0 by this encoder.
+ *     108..119, reserved-zero 120..127 in rev 0) are ignored by the Rust
+ *     layout decoder and are always emitted as 0 by this encoder.
+ *
+ * Schema rev 1 (M112 contract; this encoder still emits rev 0 records):
+ *   - word 0: STYLE_RECORD_V2_SCHEMA_REV_V1 (1);
+ *   - word 120: displayOverride enum (0 = unset; 1..21 = keyword table
+ *     STYLE_V2_REV1_DISPLAY_OVERRIDE, matching Rust SIDE_DISPLAY_*);
+ *   - word 121: textOverflow enum (0 = unset, 1 = clip, 2 = ellipsis);
+ *   - word 122: verticalAlign numeric unit (0 = none, 1 px, 2 %, 3 em,
+ *     4 rem, 5 vw, 6 vh);
+ *   - word 123: verticalAlign numeric value f32 bits (must be 0 when unit is
+ *     0, and finite when unit is non-zero);
+ *   - word 124: fontChainId u32 (0 = unset);
+ *   - word 125: transformPctFlags u32 (subset of STYLE_V2_REV1_TRANSFORM_PCT.mask);
+ *   - words 126..127: reserved zero.
+ * Words 0..119 keep the exact rev0 layout/paint/ref semantics. Rev0 records
+ * must keep words 120..127 zero. `decodeStyleRecordV2Strict` accepts rev0 and
+ * rev1 records fail-closed: rev0 rejects nonzero 120..127; rev1 checks
+ * reserved 126..127 zero, enum ranges, verticalAlign unit/value consistency,
+ * transformPctFlags mask (and optional expected derivation), and an optional
+ * fontChainId registry bound.
  *
  * Length input grammar (`width`, `marginTop`, `flexBasis`, ...):
  *   - `undefined` / `null` -> unit tag 0 (unset), value word 0;
@@ -339,6 +360,81 @@ export const STYLE_V2_SIDE_REF = Object.freeze({
   backdropFilterChainId: 113,
   backgroundLayersId: 114,
   fontFamilyTableId: null,
+});
+
+/**
+ * Schema rev 1 (M112) extension words 120..125. Words 126..127 stay reserved
+ * zero in rev 1, while rev 0 records must keep all of 120..127 zero.
+ */
+export const STYLE_RECORD_V2_SCHEMA_REV_V1 = 1;
+export const STYLE_RECORD_V2_SUPPORTED_SCHEMA_REVS = Object.freeze([
+  STYLE_RECORD_V2_SCHEMA_REV,
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
+]);
+export const STYLE_V2_REV0_RESERVED_WORDS = Object.freeze([120, 121, 122, 123, 124, 125, 126, 127]);
+export const STYLE_V2_REV1_RESERVED_WORDS = Object.freeze([126, 127]);
+export const STYLE_V2_REV1_WORD = Object.freeze({
+  DISPLAY_OVERRIDE: 120,
+  TEXT_OVERFLOW: 121,
+  VERTICAL_ALIGN_UNIT: 122,
+  VERTICAL_ALIGN_VALUE: 123,
+  FONT_CHAIN_ID: 124,
+  TRANSFORM_PCT_FLAGS: 125,
+});
+
+/**
+ * Rev1 word 120 displayOverride enum, mirroring Rust `SIDE_DISPLAY_*`
+ * (`crates/audit-layout-kernel/src/layout/side_tables.rs`). Code 0 is the
+ * unset sentinel (no override) and is not a keyword.
+ */
+export const STYLE_V2_REV1_DISPLAY_OVERRIDE = Object.freeze({
+  none: 1,
+  block: 2,
+  inline: 3,
+  'inline-block': 4,
+  flex: 5,
+  'inline-flex': 6,
+  grid: 7,
+  'inline-grid': 8,
+  table: 9,
+  'inline-table': 10,
+  'list-item': 11,
+  contents: 12,
+  'flow-root': 13,
+  'table-row': 14,
+  'table-row-group': 15,
+  'table-header-group': 16,
+  'table-footer-group': 17,
+  'table-caption': 18,
+  'table-column': 19,
+  'table-column-group': 20,
+  'table-cell': 21,
+});
+
+/** Rev1 word 121 textOverflow enum (0 = unset sentinel, not listed). */
+export const STYLE_V2_REV1_TEXT_OVERFLOW = Object.freeze({
+  clip: 1,
+  ellipsis: 2,
+});
+
+/** Rev1 words 122/123 vertical-align numeric unit tags (0 = none/unset). */
+export const STYLE_V2_REV1_VERTICAL_ALIGN_UNIT = Object.freeze({
+  none: 0,
+  px: 1,
+  percent: 2,
+  em: 3,
+  rem: 4,
+  vw: 5,
+  vh: 6,
+});
+
+/** Rev1 word 125 transformPctFlags bits, mirroring Rust `TRANSFORM_PCT_*`. */
+export const STYLE_V2_REV1_TRANSFORM_PCT = Object.freeze({
+  translateX: 1,
+  translateY: 2,
+  scaleX: 4,
+  scaleY: 8,
+  mask: 15,
 });
 
 const OWN = Object.prototype.hasOwnProperty;
@@ -677,4 +773,291 @@ export function encodeStyleRecordV2Batch(listOfFields) {
     encodeInto(out, index * STYLE_RECORD_V2_STRIDE_WORDS, listOfFields[index], `fields[${index}]`);
   }
   return out;
+}
+
+function reverseKeywordTable(table, maxCode) {
+  const out = new Array(maxCode + 1).fill(null);
+  for (const key of Object.keys(table)) {
+    out[table[key]] = key;
+  }
+  return Object.freeze(out);
+}
+
+const REV1_DISPLAY_OVERRIDE_KEYWORDS = reverseKeywordTable(STYLE_V2_REV1_DISPLAY_OVERRIDE, 21);
+const REV1_TEXT_OVERFLOW_KEYWORDS = reverseKeywordTable(STYLE_V2_REV1_TEXT_OVERFLOW, 2);
+const REV1_VERTICAL_ALIGN_UNIT_KEYWORDS = reverseKeywordTable(STYLE_V2_REV1_VERTICAL_ALIGN_UNIT, 6);
+
+/**
+ * Typed fail-closed error raised by `decodeStyleRecordV2Strict` for malformed
+ * or unsupported records. `code` is a stable machine-readable tag, `word` is
+ * the offending word index when applicable, and `field` names the rev1 field
+ * for enum/unit/range failures.
+ */
+export class StyleRecordV2DecodeError extends RangeError {
+  constructor(code, message, word, value, field) {
+    super(`decodeStyleRecordV2Strict: ${message}`);
+    this.name = 'StyleRecordV2DecodeError';
+    this.code = code;
+    this.word = word;
+    this.value = value;
+    this.field = field === undefined ? null : field;
+  }
+}
+
+function readRevDecodeOptions(options) {
+  const result = { fontChainRegistrySize: null, expectedTransformPctFlags: null };
+  if (options === undefined) return result;
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('decodeStyleRecordV2Strict: options must be a plain object');
+  }
+  for (const key of Object.keys(options)) {
+    if (key !== 'fontChainRegistrySize' && key !== 'expectedTransformPctFlags') {
+      throw new TypeError(`decodeStyleRecordV2Strict: unknown option "${key}"`);
+    }
+  }
+  if (
+    OWN.call(options, 'fontChainRegistrySize')
+    && options.fontChainRegistrySize !== undefined
+    && options.fontChainRegistrySize !== null
+  ) {
+    const size = options.fontChainRegistrySize;
+    if (typeof size !== 'number') {
+      throw new TypeError('decodeStyleRecordV2Strict: options.fontChainRegistrySize must be a number');
+    }
+    if (!Number.isInteger(size) || size < 0 || size > 0xffffffff) {
+      throw new RangeError('decodeStyleRecordV2Strict: options.fontChainRegistrySize must be an unsigned 32-bit integer');
+    }
+    result.fontChainRegistrySize = size;
+  }
+  if (
+    OWN.call(options, 'expectedTransformPctFlags')
+    && options.expectedTransformPctFlags !== undefined
+    && options.expectedTransformPctFlags !== null
+  ) {
+    const expected = options.expectedTransformPctFlags;
+    if (typeof expected !== 'number') {
+      throw new TypeError('decodeStyleRecordV2Strict: options.expectedTransformPctFlags must be a number');
+    }
+    if (!Number.isInteger(expected) || expected < 0 || expected > STYLE_V2_REV1_TRANSFORM_PCT.mask) {
+      throw new RangeError('decodeStyleRecordV2Strict: options.expectedTransformPctFlags must be an integer subset of the transform pct mask');
+    }
+    result.expectedTransformPctFlags = expected;
+  }
+  return result;
+}
+
+function f32ValueFromBits(bits, field) {
+  u32Scratch[0] = bits;
+  const value = f32Scratch[0];
+  if (!Number.isFinite(value)) {
+    throw new StyleRecordV2DecodeError(
+      'NonFiniteF32',
+      `${field} value at word ${STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE} must be a finite f32, got 0x${bits.toString(16)}`,
+      STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE,
+      bits,
+      field,
+    );
+  }
+  return value;
+}
+
+/**
+ * Strict StyleRecord v2 decoder supporting both schema rev 0 and rev 1.
+ *
+ * Fail-closed rules:
+ *   - `words` must be a Uint32Array of exactly STYLE_RECORD_V2_STRIDE_WORDS;
+ *   - rev 0 rejects any nonzero word in 120..127 (rev0 has no rev1 fields);
+ *   - rev 1 requires reserved words 126..127 zero, validates displayOverride
+ *     (0..21), textOverflow (0..2), verticalAlign unit (0..6), rejects unit 0
+ *     with a nonzero value word, requires a finite f32 value when unit is
+ *     non-zero, validates transformPctFlags against the known mask, and
+ *     validates fontChainId against `options.fontChainRegistrySize` when given;
+ *   - any schema rev other than 0 or 1 is rejected;
+ *   - `options.expectedTransformPctFlags` (derived from the transforms side
+ *     row by the caller) must equal word 125 (or 0 for rev0).
+ *
+ * @param {Uint32Array} words 128-word StyleRecord v2
+ * @param {{ fontChainRegistrySize?: number, expectedTransformPctFlags?: number }} [options]
+ * @returns {Readonly<object>} decoded rev1 overlay view (zeroed for rev0)
+ */
+export function decodeStyleRecordV2Strict(words, options) {
+  if (!(words instanceof Uint32Array)) {
+    throw new TypeError('decodeStyleRecordV2Strict: words must be a Uint32Array');
+  }
+  if (words.length !== STYLE_RECORD_V2_STRIDE_WORDS) {
+    throw new RangeError(
+      `decodeStyleRecordV2Strict: words must contain exactly ${STYLE_RECORD_V2_STRIDE_WORDS} words, got ${words.length}`,
+    );
+  }
+  const opts = readRevDecodeOptions(options);
+  const schemaRev = words[STYLE_V2_WORD.SCHEMA_REV] >>> 0;
+
+  if (schemaRev === STYLE_RECORD_V2_SCHEMA_REV) {
+    for (const word of STYLE_V2_REV0_RESERVED_WORDS) {
+      const value = words[word] >>> 0;
+      if (value !== 0) {
+        throw new StyleRecordV2DecodeError(
+          'ReservedWordNonZero',
+          `rev0 reserved word ${word} must be zero, got 0x${value.toString(16)}`,
+          word,
+          value,
+        );
+      }
+    }
+    if (opts.expectedTransformPctFlags !== null && opts.expectedTransformPctFlags !== 0) {
+      throw new StyleRecordV2DecodeError(
+        'TransformPctFlagsMismatch',
+        `rev0 record carries no transformPctFlags word; expected 0x${opts.expectedTransformPctFlags.toString(16)}, got 0x0`,
+        STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS,
+        0,
+        'transformPctFlags',
+      );
+    }
+    return Object.freeze({
+      schemaRev: STYLE_RECORD_V2_SCHEMA_REV,
+      displayOverride: 0,
+      displayOverrideKeyword: null,
+      textOverflow: 0,
+      textOverflowKeyword: null,
+      verticalAlign: Object.freeze({
+        unit: 0,
+        unitName: 'none',
+        valueBits: 0,
+        value: 0,
+      }),
+      fontChainId: 0,
+      transformPctFlags: 0,
+    });
+  }
+
+  if (schemaRev !== STYLE_RECORD_V2_SCHEMA_REV_V1) {
+    throw new StyleRecordV2DecodeError(
+      'UnsupportedSchemaRev',
+      `unsupported schema rev ${schemaRev} (supported: 0, 1)`,
+      STYLE_V2_WORD.SCHEMA_REV,
+      schemaRev,
+    );
+  }
+
+  for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
+    const value = words[word] >>> 0;
+    if (value !== 0) {
+      throw new StyleRecordV2DecodeError(
+        'ReservedWordNonZero',
+        `rev1 reserved word ${word} must be zero, got 0x${value.toString(16)}`,
+        word,
+        value,
+      );
+    }
+  }
+
+  const displayOverride = words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] >>> 0;
+  const displayOverrideKeyword = displayOverride === 0
+    ? null
+    : REV1_DISPLAY_OVERRIDE_KEYWORDS[displayOverride];
+  if (
+    displayOverride !== 0
+    && (displayOverrideKeyword === null || displayOverrideKeyword === undefined)
+  ) {
+    throw new StyleRecordV2DecodeError(
+      'InvalidEnum',
+      `rev1 displayOverride code ${displayOverride} at word ${STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE} is invalid`,
+      STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE,
+      displayOverride,
+      'displayOverride',
+    );
+  }
+
+  const textOverflow = words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] >>> 0;
+  const textOverflowKeyword = textOverflow === 0
+    ? null
+    : REV1_TEXT_OVERFLOW_KEYWORDS[textOverflow];
+  if (
+    textOverflow !== 0
+    && (textOverflowKeyword === null || textOverflowKeyword === undefined)
+  ) {
+    throw new StyleRecordV2DecodeError(
+      'InvalidEnum',
+      `rev1 textOverflow code ${textOverflow} at word ${STYLE_V2_REV1_WORD.TEXT_OVERFLOW} is invalid`,
+      STYLE_V2_REV1_WORD.TEXT_OVERFLOW,
+      textOverflow,
+      'textOverflow',
+    );
+  }
+
+  const verticalAlignUnit = words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] >>> 0;
+  const verticalAlignUnitName = REV1_VERTICAL_ALIGN_UNIT_KEYWORDS[verticalAlignUnit];
+  if (verticalAlignUnitName === null || verticalAlignUnitName === undefined) {
+    throw new StyleRecordV2DecodeError(
+      'InvalidUnit',
+      `rev1 verticalAlign unit ${verticalAlignUnit} at word ${STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT} is invalid`,
+      STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT,
+      verticalAlignUnit,
+      'verticalAlign',
+    );
+  }
+
+  const verticalAlignValueBits = words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE] >>> 0;
+  let verticalAlignValue;
+  if (verticalAlignUnit === 0) {
+    if (verticalAlignValueBits !== 0) {
+      throw new StyleRecordV2DecodeError(
+        'UnitValueMismatch',
+        `rev1 verticalAlign unit 0 requires value word ${STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE} to be zero, got 0x${verticalAlignValueBits.toString(16)}`,
+        STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE,
+        verticalAlignValueBits,
+        'verticalAlign',
+      );
+    }
+    verticalAlignValue = 0;
+  } else {
+    verticalAlignValue = f32ValueFromBits(verticalAlignValueBits, 'verticalAlign');
+  }
+
+  const fontChainId = words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID] >>> 0;
+  if (opts.fontChainRegistrySize !== null && fontChainId > opts.fontChainRegistrySize) {
+    throw new StyleRecordV2DecodeError(
+      'FontChainOutOfRange',
+      `rev1 fontChainId ${fontChainId} at word ${STYLE_V2_REV1_WORD.FONT_CHAIN_ID} exceeds registry size ${opts.fontChainRegistrySize}`,
+      STYLE_V2_REV1_WORD.FONT_CHAIN_ID,
+      fontChainId,
+      'fontChainId',
+    );
+  }
+
+  const transformPctFlags = words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS] >>> 0;
+  if (transformPctFlags > STYLE_V2_REV1_TRANSFORM_PCT.mask) {
+    throw new StyleRecordV2DecodeError(
+      'InvalidTransformPctFlags',
+      `rev1 transformPctFlags 0x${transformPctFlags.toString(16)} at word ${STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS} has bits outside mask 0x${STYLE_V2_REV1_TRANSFORM_PCT.mask.toString(16)}`,
+      STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS,
+      transformPctFlags,
+      'transformPctFlags',
+    );
+  }
+  if (opts.expectedTransformPctFlags !== null && transformPctFlags !== opts.expectedTransformPctFlags) {
+    throw new StyleRecordV2DecodeError(
+      'TransformPctFlagsMismatch',
+      `rev1 transformPctFlags 0x${transformPctFlags.toString(16)} does not match expected 0x${opts.expectedTransformPctFlags.toString(16)}`,
+      STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS,
+      transformPctFlags,
+      'transformPctFlags',
+    );
+  }
+
+  return Object.freeze({
+    schemaRev: STYLE_RECORD_V2_SCHEMA_REV_V1,
+    displayOverride,
+    displayOverrideKeyword,
+    textOverflow,
+    textOverflowKeyword,
+    verticalAlign: Object.freeze({
+      unit: verticalAlignUnit,
+      unitName: verticalAlignUnitName,
+      valueBits: verticalAlignValueBits,
+      value: verticalAlignValue,
+    }),
+    fontChainId,
+    transformPctFlags,
+  });
 }
