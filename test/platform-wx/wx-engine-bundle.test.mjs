@@ -49,7 +49,6 @@ import {
 } from '../../tools/wx-package-gate/package-gate.mjs';
 import {
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
-  WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_ENGINE_GLOBAL_KEY,
 } from '../../src/platform/wx/wx-entry.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
@@ -140,8 +139,8 @@ function writeSimpleEngine(root) {
 function makeWasmPair(tmp) {
   const dir = path.join(tmp, 'assets');
   fs.mkdirSync(dir, { recursive: true });
-  const layout = path.join(dir, 'audit_layout_kernel.wasm');
-  const font = path.join(dir, 'audit_font_shaper.wasm');
+  const layout = path.join(dir, 'probe_layout.wasm');
+  const font = path.join(dir, 'probe_font_shaper.wasm');
   // M92 final-form contract: builds that run the package gate now validate the
   // staged audit wasm as a genuine module (compiles, 0 imports, pinned export
   // surface), so header-only fakes fail with AUDIT_WASM_FINAL_FORM_COMPILE_FAILED.
@@ -597,7 +596,6 @@ test('M1491 real engine bundle: AIR1 export surface, 94-module pruned closure, s
     'cleanPackageWasmPath',
     'WASM_EXPORT_PROFILES',
     'WX_AIR_BOOT_SCHEMA_VERSION',
-    'WX_ENTRY_AUDIT_WASM_PATHS',
     'PROBE_LOG_PREFIX',
     'WASM_URL_RE',
     'wxAirBoot',
@@ -642,6 +640,13 @@ test('M1491 real engine bundle: AIR1 export surface, 94-module pruned closure, s
     'penRun',
     'openContainer',
     'validatePackage',
+    'WX_ENTRY_AUDIT_WASM_PATHS',
+    'WX_ENTRY_DEFAULT_FONT_WASM_PATH',
+    'WX_AIR_FONT_PACKAGE_PATH',
+    'WX_AIR_FONT_PROFILE',
+    'WX_AIR_LAYOUT_KERNEL_PACKAGE_PATH',
+    'AUDIT_LAYOUT_KERNEL_EXPORTS',
+    'AUDIT_FONT_SHAPER_EXPORTS',
   ]) {
     assert.equal(Object.prototype.hasOwnProperty.call(ex, name), false, `legacy export must be gone: ${name}`);
   }
@@ -706,8 +711,8 @@ test('M1491/M186 build: engine bundle lands at audit-engine/game.js, unified cor
     assert.equal(built.buildInfo.auditCore.exports, 112);
     assert.equal(built.buildInfo.auditCore.imports, 0);
     assert.equal(built.buildInfo.auditCore.br.matchesPlain, true);
-    assert.equal(fs.existsSync(path.join(outDir, WX_ENTRY_AUDIT_WASM_PATHS.layout)), false, 'legacy layout kernel must not be staged by default');
-    assert.equal(fs.existsSync(path.join(outDir, WX_ENTRY_AUDIT_WASM_PATHS.font)), false, 'legacy font shaper must not be staged by default');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'retired layout kernel must not be staged');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm', 'audit_font_shaper.wasm')), false, 'retired font shaper must not be staged');
     for (const entry of built.buildInfo.wasmFiles) {
       assert.equal(entry.auditWasm, true);
       assert.equal(entry.packagePath.startsWith('audit-wasm/'), true);
@@ -821,7 +826,8 @@ test('M1491 CLI/parse: --engine-entry/--engine-bundle aliases, --template-html, 
     assert.ok(usage.includes('--wasm may be REPEATED'), 'usage must document repeatable --wasm');
     assert.ok(usage.includes('single --wasm keeps the M288 semantics'));
     assert.ok(usage.includes('audit-engine/game.js'));
-    assert.ok(usage.includes('audit-wasm/audit_layout_kernel.wasm'));
+    assert.equal(usage.includes('audit-wasm/audit_layout_kernel.wasm'), false, 'usage must not document the retired legacy pair');
+    assert.ok(usage.includes('audit-wasm/audit_core.wasm'));
     assert.ok(usage.includes('__AUDIT_WX_AIR_ENGINE__'));
     assert.ok(usage.includes('--engine-entry'));
     assert.ok(usage.includes('--template-html'));
@@ -855,9 +861,19 @@ test('M1491 CLI/parse: --engine-entry/--engine-bundle aliases, --template-html, 
     // CLI usage errors exit 2; missing engine entry fail-closed exit 1 with no output dir.
     assert.equal(runCli(['--synthetic', '--engine-entry', 'a.mjs', '--engine-bundle'], { ...streams, cwd: tmp }), 2);
     assert.equal(runCli(['--synthetic', '--wasm', layout, '--wasm', font, '--wasm-out', 'one.wasm'], { ...streams, cwd: tmp }), 2);
-    // Legacy two-wasm sources combined with an engine bundle are a usage error (exit 2).
-    assert.equal(runCli(['--synthetic', '--wasm', layout, '--wasm', font, '--engine-entry', 'engine/main.mjs', '--out', 'out/cli-legacy-engine'], { ...streams, cwd: tmp }), 2);
-    assert.equal(fs.existsSync(path.join(tmp, 'out', 'cli-legacy-engine')), false, 'rejected legacy+engine CLI run must not create output');
+    // Retired standalone layout/font shaper sources are rejected fail-closed (exit 2),
+    // with or without an engine bundle, and create no output.
+    const legacyDir = path.join(tmp, 'legacy-assets');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    const legacyLayout = path.join(legacyDir, 'audit_layout_kernel.wasm');
+    const legacyFont = path.join(legacyDir, 'audit_font_shaper.wasm');
+    fs.copyFileSync(layout, legacyLayout);
+    fs.copyFileSync(font, legacyFont);
+    assert.equal(runCli(['--synthetic', '--wasm', legacyLayout, '--wasm', legacyFont, '--engine-entry', 'engine/main.mjs', '--out', 'out/cli-legacy-engine'], { ...streams, cwd: tmp }), 2);
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'cli-legacy-engine')), false, 'rejected legacy CLI run must not create output');
+    assert.equal(runCli(['--synthetic', '--wasm', legacyLayout, '--out', 'out/cli-legacy-probe'], { ...streams, cwd: tmp }), 2);
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'cli-legacy-probe')), false, 'rejected legacy probe run must not create output');
+    assert.equal(runCli(['--synthetic', '--out', 'out/cli-legacy-flag', '--legacy-two-wasm'], { ...streams, cwd: tmp }), 2);
     const missingOut = path.join(tmp, 'out', 'missing-engine');
     const missingCode = runCli(['--synthetic', '--game', 'audit-smoke', '--out', 'out/missing-engine', '--engine-entry', 'engine/nope.mjs'], { ...streams, cwd: tmp });
     assert.equal(missingCode, 1);
@@ -878,8 +894,8 @@ test('M1491 guards/fail-closed: reserved subpackage paths, wasm/font collisions,
     assert.throws(() => validateWasmUrl('SHARED/kernel.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
     assert.throws(() => validateWasmUrl('shared/../kernel.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
     assert.throws(() => validateWasmUrl('audit-wasm/other.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
-    assert.equal(validateWasmUrl('audit-wasm/audit_layout_kernel.wasm'), 'audit-wasm/audit_layout_kernel.wasm');
-    assert.equal(validateWasmUrl('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
+    assert.throws(() => validateWasmUrl('audit-wasm/audit_layout_kernel.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
+    assert.throws(() => validateWasmUrl('audit-wasm/audit_font_shaper.wasm'), isCode('WX_BUILD_INVALID_WASM_URL'));
     assert.throws(() => validateFontPath('shared/audit-engine.js'), isCode('WX_BUILD_INVALID_FONT_PATH'));
     assert.throws(() => validateFontPath('shared/ui.ttf'), isCode('WX_BUILD_INVALID_FONT_PATH'));
     assert.throws(() => validateFontPath('shared'), isCode('WX_BUILD_INVALID_FONT_PATH'));
@@ -930,7 +946,7 @@ test('M1491 guards/fail-closed: reserved subpackage paths, wasm/font collisions,
 
     const dupDir = path.join(tmp, 'assets2');
     fs.mkdirSync(dupDir, { recursive: true });
-    const dupLayout = path.join(dupDir, 'audit_layout_kernel.wasm');
+    const dupLayout = path.join(dupDir, 'probe_layout.wasm');
     fs.writeFileSync(dupLayout, Uint8Array.from([...WASM_MAGIC, 0x02]));
 
     const cases = [

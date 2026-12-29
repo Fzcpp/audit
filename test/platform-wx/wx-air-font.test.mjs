@@ -14,8 +14,6 @@ import {
   WX_AIR_FONT_CORE_PACKAGE_PATH,
   WX_AIR_FONT_CORE_PROFILE,
   WX_AIR_FONT_ERROR_CODES,
-  WX_AIR_FONT_PACKAGE_PATH,
-  WX_AIR_FONT_PROFILE,
   WX_AIR_FONT_SCHEMA_VERSION,
   WxAirFontError,
   buildWxFontMetricsDefaults,
@@ -24,7 +22,6 @@ import {
 } from '../../src/platform/wx/wx-air-font.mjs';
 import {
   AUDIT_CORE_EXPORTS,
-  AUDIT_FONT_SHAPER_EXPORTS,
   WASM_EXPORT_PROFILES,
   WxWasmLoaderError,
   instantiateWxWasm,
@@ -173,14 +170,11 @@ const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code 
 
 test('happy path: real loadWxCoreWasm + mock WXWebAssembly bridge yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
-  // M186: default profile is the unified core (112 exports); the legacy
-  // standalone audit-font-shaper profile stays available explicitly.
+  // M186/M223: the unified core (112 exports) is the only font wasm profile.
   assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
   assert.equal(WX_AIR_FONT_CORE_PACKAGE_PATH, 'audit-wasm/audit_core.wasm');
-  assert.equal(WX_AIR_FONT_PROFILE, 'audit-font-shaper');
-  assert.equal(WX_AIR_FONT_PACKAGE_PATH, 'audit_font_shaper.wasm');
   assert.equal(WASM_EXPORT_PROFILES[WX_AIR_FONT_CORE_PROFILE].expectedExportCount, 112);
-  assert.equal(WASM_EXPORT_PROFILES[WX_AIR_FONT_PROFILE].expectedExportCount, 18);
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
 
   const wx = makeMockWx({ [WX_AIR_FONT_CORE_PACKAGE_PATH]: readCoreWasmBytes() });
   const result = await createWxFontShaper({ wx });
@@ -220,16 +214,11 @@ test('happy path: real loadWxCoreWasm + mock WXWebAssembly bridge yields genuine
 
   result.shaper.dispose();
 
-  // Explicit legacy standalone font profile keeps the 18-export contract.
-  const legacyWx = makeMockWx({ [WX_AIR_FONT_PACKAGE_PATH]: readWasmBytes() });
-  const legacy = await createWxFontShaper({ wx: legacyWx, profile: WX_AIR_FONT_PROFILE });
-  assert.equal(legacyWx.calls.length, 1);
-  assert.equal(legacyWx.calls[0][0], 'audit_font_shaper.wasm');
-  assert.equal(legacy.profile, 'audit-font-shaper');
-  assert.equal(legacy.path, 'audit_font_shaper.wasm');
-  assert.equal(legacy.exportCount, 18, 'legacy font shaper wasm exports 18 names');
-  assert.deepEqual(Object.keys(legacy.wasmExports).sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
-  legacy.shaper.dispose();
+  // M223: the retired standalone audit-font-shaper profile is rejected fail-closed.
+  await assert.rejects(
+    () => createWxFontShaper({ wx, profile: 'audit-font-shaper' }),
+    (e) => isAirFontError('WX_AIR_FONT_LEGACY_PROFILE_UNSUPPORTED')(e) && /audit-font-shaper/.test(e.message),
+  );
 });
 
 test('synthetic face: provider advances match direct shaper calls exactly (no guessed fallback)', async () => {
@@ -512,13 +501,11 @@ test('option validation: profile lock, host shape, faces shape, defaults shape, 
   assert.ok(Math.abs(injected.fontMetricsProvider.getAdvance({ family: 'TestSans', sizePx: 20 }, 65) - 12) < 1e-3);
   injected.shaper.dispose();
 
-  // loader 透传：bytes 直供走 bytes 主模式（标准 WebAssembly 宿主）；legacy 与 core 各自校验各自 profile
-  const viaBytes = await createWxFontShaper({ bytes: readWasmBytes(), profile: WX_AIR_FONT_PROFILE });
-  assert.equal(viaBytes.mode, 'bytes');
-  assert.equal(viaBytes.profile, 'audit-font-shaper');
-  assert.equal(viaBytes.exportCount, 18);
-  assert.ok(viaBytes.shaper instanceof AirFontShaper);
-  viaBytes.shaper.dispose();
+  // loader 透传：bytes 直供走 bytes 主模式（标准 WebAssembly 宿主），仅 core profile
+  await assert.rejects(
+    () => createWxFontShaper({ bytes: readWasmBytes(), profile: 'audit-font-shaper' }),
+    (e) => isAirFontError('WX_AIR_FONT_LEGACY_PROFILE_UNSUPPORTED')(e),
+  );
   const viaCoreBytes = await createWxFontShaper({ bytes: readCoreWasmBytes() });
   assert.equal(viaCoreBytes.mode, 'bytes');
   assert.equal(viaCoreBytes.profile, 'audit-core');
@@ -553,22 +540,28 @@ test('module hygiene: zero node imports, no eval/Function, no second font pipeli
   assert.ok(raw.includes("from '../../air-font/font-shaper.mjs'"), 'must use the canonical AirFontShaper wrapper');
   assert.ok(raw.includes("from '../../air-font/font-core-adapter.mjs'"), 'must wire the canonical fs_* adapter');
   assert.ok(raw.includes("from './wx-wasm-loader.mjs'"), 'must load wasm through the wx-wasm-loader');
-  assert.ok(raw.includes("'audit-font-shaper'"), 'must pin the canonical audit-font-shaper legacy profile');
+  assert.ok(raw.includes("'audit-font-shaper'"), 'must keep the retired profile name only for the fail-closed rejection');
   assert.ok(raw.includes("'audit-core'"), 'must pin the unified audit-core profile');
   assert.ok(raw.includes('loadWxCoreWasm'), 'must load the unified core through loadWxCoreWasm');
-  assert.ok(includesInstantiateWxWasmImport(raw), 'must import instantiateWxWasm');
+  assert.ok(raw.includes('instantiateWxWasmFn'), 'must keep the instantiateWxWasmFn injection seam');
+  assert.ok(raw.includes('validateWasmExports'), 'must validate wasm exports');
 });
 
-function includesInstantiateWxWasmImport(raw) {
-  return /\binstantiateWxWasm\b/.test(raw) && /\bvalidateWasmExports\b/.test(raw);
-}
 
-test('loader cross-check: instantiateWxWasm direct call still validates the same 18-export profile', async () => {
-  const res = await instantiateWxWasm(WX_AIR_FONT_PACKAGE_PATH, {
-    readBytes: () => readWasmBytes(),
-    profile: WX_AIR_FONT_PROFILE,
+
+test('M223 loader cross-check: the retired standalone profile is rejected; the unified core profile passes on committed dist', async () => {
+  await assert.rejects(
+    () => instantiateWxWasm('audit-wasm/audit_font_shaper.wasm', {
+      readBytes: () => readWasmBytes(),
+      profile: 'audit-font-shaper',
+    }),
+    isLoaderError('WX_WASM_INVALID_OPTIONS'),
+  );
+  const res = await instantiateWxWasm('audit-wasm/audit_core.wasm', {
+    readBytes: () => readCoreWasmBytes(),
+    profile: 'audit-core',
   });
-  assert.equal(res.profile, 'audit-font-shaper');
-  assert.equal(res.exportCount, 18);
+  assert.equal(res.profile, 'audit-core');
+  assert.equal(res.exportCount, 112);
   assert.equal(res.validatedExports, true);
 });

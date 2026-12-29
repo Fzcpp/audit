@@ -21,17 +21,19 @@ import {
   runCli,
   validateAuditCoreArtifact,
 } from '../../tools/wx-build/build-wx.mjs';
-import { WX_ENTRY_AUDIT_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
+import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
+import * as wxEntryModule from '../../src/platform/wx/wx-entry.mjs';
 import { cleanPackageWasmPath } from '../../src/platform/wx/wx-wasm-loader.mjs';
 import {
-  AUDIT_WASM_PACKAGE_PATHS,
+  AUDIT_CORE_WASM_PACKAGE_PATHS,
   evaluateWxPackageSizes,
   inspectWxPackageFiles,
   inspectWxPackageDir,
+  isStandaloneKernelWasmPath,
 } from '../../tools/wx-package-gate/package-gate.mjs';
+import * as gateModule from '../../tools/wx-package-gate/package-gate.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const LAYOUT_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
 const FONT_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const CORE_BR_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm.br');
@@ -50,18 +52,23 @@ function withTempDir(prefix, fn) {
   }
 }
 
-test('M1491 canonical audit wasm paths match the AIR1 runtime loader constants exactly', () => {
-  assert.equal(AUDIT_WASM_PACKAGE_PATHS.layout, WX_ENTRY_AUDIT_WASM_PATHS.layout);
-  assert.equal(AUDIT_WASM_PACKAGE_PATHS.font, WX_ENTRY_AUDIT_WASM_PATHS.font);
-  assert.equal(WX_ENTRY_AUDIT_WASM_PATHS.layout, 'audit-wasm/audit_layout_kernel.wasm');
-  assert.equal(WX_ENTRY_AUDIT_WASM_PATHS.font, 'audit-wasm/audit_font_shaper.wasm');
-  assert.equal(cleanPackageWasmPath(WX_ENTRY_AUDIT_WASM_PATHS.layout), 'audit-wasm/audit_layout_kernel.wasm');
-  assert.equal(cleanPackageWasmPath(WX_ENTRY_AUDIT_WASM_PATHS.font), 'audit-wasm/audit_font_shaper.wasm');
-  // Legacy main-root placements are no longer canonical (Phase E M1491 subpackage layout).
-  assert.notEqual(AUDIT_WASM_PACKAGE_PATHS.layout, 'audit_layout_kernel.wasm');
-  assert.notEqual(AUDIT_WASM_PACKAGE_PATHS.font, 'audit_font_shaper.wasm');
+test('M1491/M223 canonical audit wasm paths match the AIR1 runtime loader constants exactly (single unified core)', () => {
+  assert.equal(AUDIT_CORE_WASM_PACKAGE_PATHS.core, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
+  assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, 'audit-wasm/audit_core.wasm');
+  assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr, 'audit-wasm/audit_core.wasm.br');
+  assert.equal(cleanPackageWasmPath(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core), 'audit-wasm/audit_core.wasm');
+  assert.equal(cleanPackageWasmPath(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr), 'audit-wasm/audit_core.wasm.br');
+  // M223: the retired standalone two-wasm package-path exports are gone.
+  assert.equal(Object.prototype.hasOwnProperty.call(wxEntryModule, 'WX_ENTRY_AUDIT_WASM_PATHS'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(wxEntryModule, 'WX_ENTRY_DEFAULT_FONT_WASM_PATH'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(gateModule, 'AUDIT_WASM_PACKAGE_PATHS'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(gateModule, 'AUDIT_WASM_BR_PACKAGE_PATHS'), false);
+  assert.equal(isStandaloneKernelWasmPath('audit-wasm/audit_layout_kernel.wasm'), true);
+  assert.equal(isStandaloneKernelWasmPath('audit-wasm/audit_font_shaper.wasm'), true);
+  assert.equal(isStandaloneKernelWasmPath('audit-wasm/audit_layout_kernel.wasm.br'), true);
+  assert.equal(isStandaloneKernelWasmPath('audit-wasm/audit_font_shaper.wasm.br'), true);
+  assert.equal(isStandaloneKernelWasmPath('audit-wasm/audit_core.wasm'), false);
 });
-
 test('M186 default staging stages ONLY the unified audit_core.wasm + .wasm.br twin at the audit-core loader paths', () => {
   withTempDir('m186-wasm-default-', (tmp) => {
     const { buildInfo, gate, outDir } = buildWxPackage({
@@ -72,10 +79,12 @@ test('M186 default staging stages ONLY the unified audit_core.wasm + .wasm.br tw
       stageAuditWasm: true,
     });
     assert.equal(gate.pass, true, JSON.stringify(gate.failures));
-    // The legacy gate audit-placement check only knows the layout/font canonical
-    // paths, so a core-only package leaves it disabled; build-wx validates the
-    // unified core pair fail-closed itself (112 exports / 0 imports / ABI / br twin).
-    assert.equal(gate.auditWasmPlacement.enabled, false);
+    // M223: the gate audit-placement check is enabled and validates the single
+    // unified core pair (core / core-br) fail-closed.
+    assert.equal(gate.auditWasmPlacement.enabled, true);
+    assert.equal(gate.auditWasmPlacement.mode, 'core');
+    assert.deepEqual(gate.auditWasmPlacement.checks.map((c) => c.logicalName).sort(), ['core', 'core-br']);
+    assert.equal(gate.auditWasmPlacement.checks.every((c) => c.pass === true), true, JSON.stringify(gate.auditWasmPlacement.checks));
     assert.ok(buildInfo.auditCore, 'buildInfo.auditCore must record the validated core pair');
     assert.equal(buildInfo.auditCore.validated, true);
     assert.equal(buildInfo.auditCore.profile, 'audit-core');
@@ -108,11 +117,10 @@ test('M186 default staging stages ONLY the unified audit_core.wasm + .wasm.br tw
     }
     assert.equal(buildInfo.wasmFiles.length, 2);
     assert.equal(buildInfo.auditWasm.stagingMode, 'core');
-    assert.equal(buildInfo.auditWasm.legacyTwoWasm, false);
     assert.equal(buildInfo.auditWasm.legacyWasmPresent, false);
     assert.equal(fs.existsSync(path.join(outDir, 'layout_kernel.wasm')), false, 'legacy typora wasm must not ship');
-    assert.equal(fs.existsSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.layout)), false, 'legacy layout kernel must not be staged by default');
-    assert.equal(fs.existsSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.font)), false, 'legacy font shaper must not be staged by default');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm/audit_layout_kernel.wasm')), false, 'legacy layout kernel must not be staged by default');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm/audit_font_shaper.wasm')), false, 'legacy font shaper must not be staged by default');
     assert.equal(fs.existsSync(path.join(outDir, 'audit_core.wasm')), false, 'core wasm must not be staged at the main root');
     assert.equal(fs.existsSync(path.join(outDir, 'audit_core.wasm.br')), false, 'core wasm.br must not be staged at the main root');
     // Budgets surface includes staged core wasm bytes in the audit-wasm subpackage (main stays tiny).
@@ -126,30 +134,32 @@ test('M186 default staging stages ONLY the unified audit_core.wasm + .wasm.br tw
   });
 });
 
-test('M186 legacy two-wasm staging stays explicit-only via stageAuditWasm:"legacy-two-wasm"', () => {
-  withTempDir('m186-wasm-legacy-', (tmp) => {
-    const { buildInfo, gate, outDir } = buildWxPackage({
-      cwd: tmp,
-      synthetic: true,
-      gameId: 'audit-smoke',
-      outDir: 'out/legacy',
-      stageAuditWasm: 'legacy-two-wasm',
-    });
-    assert.equal(gate.pass, true, JSON.stringify(gate.failures));
-    assert.equal(gate.auditWasmPlacement.enabled, true);
-    assert.equal(buildInfo.auditWasm.stagingMode, 'legacy-two-wasm');
-    assert.equal(buildInfo.auditWasm.legacyTwoWasm, true);
-    assert.equal(buildInfo.auditCore, null);
-    assert.deepEqual(buildInfo.wasmFiles.map((f) => f.packagePath), [
-      AUDIT_WASM_PACKAGE_PATHS.layout,
-      AUDIT_WASM_PACKAGE_PATHS.font,
-    ]);
-    assert.ok(fs.existsSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.layout)));
-    assert.ok(fs.existsSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.font)));
-    assert.equal(fs.existsSync(path.join(outDir, WX_BUILD_AUDIT_CORE_WASM_PATHS.core)), false, 'core must not be staged in explicit legacy mode');
+test('M223 retired legacy two-wasm staging modes are rejected fail-closed before any write', () => {
+  withTempDir('m223-wasm-legacy-', (tmp) => {
+    for (const legacyOpts of [
+      { stageAuditWasm: 'legacy-two-wasm' },
+      { stageAuditWasm: 'legacy' },
+      { stageLegacyAuditWasm: true },
+      { layoutWasmPath: path.join(tmp, 'x.wasm') },
+      { fontWasmPath: path.join(tmp, 'x.wasm') },
+      { auditWasmOverrides: { layout: path.join(tmp, 'x.wasm') } },
+      { auditWasmOverrides: { font: path.join(tmp, 'x.wasm') } },
+    ]) {
+      assert.throws(
+        () => buildWxPackage({
+          cwd: tmp,
+          synthetic: true,
+          gameId: 'audit-smoke',
+          outDir: 'out/legacy',
+          ...legacyOpts,
+        }),
+        (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED',
+        JSON.stringify(Object.keys(legacyOpts)),
+      );
+      assert.equal(fs.existsSync(path.join(tmp, 'out', 'legacy')), false, 'rejected legacy staging must not create output');
+    }
   });
 });
-
 test('M1460 manifest schema for old keys unchanged (additive fields only)', () => {
   withTempDir('m1460-schema-', (tmp) => {
     const { buildInfo } = buildWxPackage({
@@ -188,60 +198,35 @@ test('M186 explicit wasmSources keep positions; missing core slots are filled wh
     assert.ok(logicals.includes('core') && logicals.includes('core-br'), 'both unified core slots filled');
     assert.ok(fs.existsSync(path.join(outDir, WX_BUILD_AUDIT_CORE_WASM_PATHS.core)));
     assert.ok(fs.existsSync(path.join(outDir, WX_BUILD_AUDIT_CORE_WASM_PATHS.coreBr)));
-    assert.equal(fs.existsSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.layout)), false, 'legacy layout slot must not be filled in core mode');
-    assert.equal(fs.existsSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.font)), false, 'legacy font slot must not be filled in core mode');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm/audit_layout_kernel.wasm')), false, 'legacy layout slot must not be filled in core mode');
+    assert.equal(fs.existsSync(path.join(outDir, 'audit-wasm/audit_font_shaper.wasm')), false, 'legacy font slot must not be filled in core mode');
     assert.equal(fs.existsSync(path.join(outDir, 'audit_layout_kernel.wasm')), false);
     assert.equal(fs.existsSync(path.join(outDir, 'custom.wasm')), true);
   });
 });
 
-test('M1460 auditWasmOverrides substitute artifact bytes but do NOT bypass the final-form gate (M92-R2 contract)', () => {
-  withTempDir('m1460-override-', (tmp) => {
+test('M223 auditWasmOverrides only accepts the unified core (core/coreBr); layout/font overrides are rejected fail-closed', () => {
+  withTempDir('m223-override-', (tmp) => {
     const fakeLayout = path.join(tmp, 'fake-layout.wasm');
     const fakeFont = path.join(tmp, 'fake-font.wasm');
     fs.writeFileSync(fakeLayout, Buffer.alloc(60000, 0x61));
     fs.writeFileSync(fakeFont, Buffer.alloc(60000, 0x62));
-    const layoutSrc = fs.readFileSync(fakeLayout);
-    const fontSrc = fs.readFileSync(fakeFont);
-    const { buildInfo, gate, outDir } = buildWxPackage({
-      cwd: tmp,
-      synthetic: true,
-      gameId: 'audit-smoke',
-      outDir: 'out/override',
-      auditWasmOverrides: { layout: fakeLayout, font: fakeFont },
-    });
-    // Staging still substitutes the override bytes verbatim (bytes/sha256
-    // accounting is exact), but the build gate now final-form-validates
-    // the staged modules over the readable output dir: 60,000 B of filler
-    // clears the historical 50,000 B size floor, yet is not a wasm module
-    // at all, so both logical checks fail closed with BAD_MAGIC. This is
-    // the documented M92-R2 contract -- overrides replace artifacts, never
-    // expectations. Probe-only builds that need placeholder wasm must opt
-    // out explicitly (stageAuditWasm:false / runGate:false).
-    const layout = buildInfo.wasmFiles.find((f) => f.logicalName === 'layout');
-    assert.equal(layout.bytes, layoutSrc.byteLength);
-    assert.equal(layout.sha256, sha256Hex(layoutSrc));
-    const font = buildInfo.wasmFiles.find((f) => f.logicalName === 'font');
-    assert.equal(font.bytes, fontSrc.byteLength);
-    assert.equal(font.sha256, sha256Hex(fontSrc));
-    assert.equal(fs.readFileSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.layout)).equals(layoutSrc), true);
-    assert.equal(fs.readFileSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.font)).equals(fontSrc), true);
-
-    assert.equal(gate.pass, false, 'fake overrides must fail the build gate closed (M92-R2)');
-    assert.equal(buildInfo.gatePass, false);
-    for (const logicalName of ['layout', 'font']) {
-      assert.ok(
-        gate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_BAD_MAGIC' && f.name === logicalName),
-        `${logicalName} must fail final-form with BAD_MAGIC: ${JSON.stringify(gate.failures)}`,
+    for (const auditWasmOverrides of [{ layout: fakeLayout }, { font: fakeFont }, { layout: fakeLayout, font: fakeFont }]) {
+      assert.throws(
+        () => buildWxPackage({
+          cwd: tmp,
+          synthetic: true,
+          gameId: 'audit-smoke',
+          outDir: 'out/override',
+          auditWasmOverrides,
+        }),
+        (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED',
+        JSON.stringify(Object.keys(auditWasmOverrides)),
       );
-      const check = gate.auditWasmPlacement.checks.find((c) => c.logicalName === logicalName);
-      assert.equal(check.pass, false);
-      assert.equal(check.code, 'AUDIT_WASM_FINAL_FORM_BAD_MAGIC');
-      assert.equal(check.finalForm.performed, true);
+      assert.equal(fs.existsSync(path.join(tmp, 'out', 'override')), false, 'rejected override must not create output');
     }
   });
 });
-
 test('M1460 legacy typora layout_kernel.wasm dest is rejected in plan (fail-closed)', () => {
   withTempDir('m1460-legacy-', (tmp) => {
     const legacy = path.join(tmp, 'layout_kernel.wasm');
@@ -307,10 +292,6 @@ test('M1460 FontAsset bytes-form + explicit subpackage + relDir staging', () => 
       ir: [a, b],
       gameId: undefined,
       outDir: 'out/multi',
-      auditWasmOverrides: {
-        layout: LAYOUT_DIST,
-        font: FONT_DIST,
-      },
       fontAssets: [
         { bytes: new Uint8Array([1, 2, 3, 4, 5]), fileName: 'main.faf1', subpackage: 'b' },
         { bytes: Buffer.from('nested-fontasset'), fileName: 'nested.fontasset', subpackage: 'a', relDir: 'fonts' },
@@ -424,47 +405,44 @@ test('M1460 stageAuditWasm=false opt-out keeps declared-only semantics and gate 
   });
 });
 
-test('M186 audit-wasm staging mode policy: core default, explicit legacy two-wasm only', () => {
+test('M186/M223 audit-wasm staging mode policy: core default, retired legacy two-wasm options rejected', () => {
   assert.equal(auditWasmStagingMode({ engineBundle: true }), 'core');
   assert.equal(auditWasmStagingMode({ engineEntry: 'engine/main.mjs' }), 'core');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: true }), 'core');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: 'core' }), 'core');
-  assert.equal(auditWasmStagingMode({ stageAuditWasm: 'legacy-two-wasm' }), 'legacy-two-wasm');
-  assert.equal(auditWasmStagingMode({ stageAuditWasm: 'legacy' }), 'legacy-two-wasm');
-  // Explicit --wasm sources at the legacy canonical basenames select legacy
-  // mode for probe-only builds; audit_core.wasm(.br) basenames select core.
-  assert.equal(auditWasmStagingMode({ wasmSources: ['host/audit_layout_kernel.wasm', 'host/audit_font_shaper.wasm'] }), 'legacy-two-wasm');
+  // audit_core.wasm(.br) basenames / core overrides select core mode.
   assert.equal(auditWasmStagingMode({ wasmSources: ['host/audit_core.wasm'], engineBundle: true }), 'core');
   assert.equal(auditWasmStagingMode({ wasmSources: ['host/audit_core.wasm.br'] }), 'core');
-  // Legacy layout/font overrides select legacy mode; core override selects core mode.
-  assert.equal(auditWasmStagingMode({ auditWasmOverrides: { layout: 'x.wasm' } }), 'legacy-two-wasm');
   assert.equal(auditWasmStagingMode({ auditWasmOverrides: { core: 'x.wasm' } }), 'core');
-  assert.equal(auditWasmStagingMode({ stageAuditWasm: true, auditWasmOverrides: { layout: 'x.wasm' } }), 'legacy-two-wasm');
+  assert.equal(auditWasmStagingMode({ auditWasmOverrides: { coreBr: 'x.wasm.br' } }), 'core');
   // Probe-only / opt-out builds stay wasm-free.
   assert.equal(auditWasmStagingMode({}), 'none');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: false, engineBundle: true }), 'none');
   assert.equal(auditWasmStagingMode({ stageAuditWasm: 'never', engineBundle: true }), 'none');
-});
-
-test('M186 r1 legacy two-wasm staging is rejected fail-closed with an engine bundle (policy/plan/CLI)', () => {
-  const isReject = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE';
-  // Every legacy-selecting option combination is rejected when an engine bundle is requested.
+  assert.equal(auditWasmStagingMode({ stageAuditWasm: false, engineBundle: true, stageLegacyAuditWasm: false }), 'none');
+  // Every retired legacy-selecting option combination fails closed, with or without an engine bundle.
+  const isReject = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED';
   for (const opts of [
+    { stageAuditWasm: 'legacy-two-wasm' },
+    { stageAuditWasm: 'legacy' },
+    { stageLegacyAuditWasm: true },
     { stageLegacyAuditWasm: true, engineBundle: true },
     { stageLegacyAuditWasm: true, engineEntry: 'engine/main.mjs' },
     { stageAuditWasm: 'legacy-two-wasm', engineBundle: true },
-    { stageAuditWasm: 'legacy', engineEntry: 'engine/main.mjs' },
-    { auditWasmOverrides: { layout: 'x.wasm' }, engineBundle: true },
-    { wasmSources: ['host/audit_layout_kernel.wasm'], engineBundle: true },
+    { layoutWasmPath: 'x.wasm' },
+    { fontWasmPath: 'x.wasm' },
+    { auditWasmOverrides: { layout: 'x.wasm' } },
+    { auditWasmOverrides: { font: 'x.wasm' }, engineBundle: true },
+    { wasmSources: ['host/audit_layout_kernel.wasm'] },
     { wasmSources: ['host/audit_layout_kernel.wasm', 'host/audit_font_shaper.wasm'], engineBundle: true },
   ]) {
     assert.throws(() => auditWasmStagingMode(opts), isReject, JSON.stringify(opts));
   }
-  // Core mode / opt-out combinations remain accepted with an engine bundle.
-  assert.equal(auditWasmStagingMode({ stageAuditWasm: 'core', engineBundle: true }), 'core');
-  assert.equal(auditWasmStagingMode({ stageAuditWasm: false, engineBundle: true, stageLegacyAuditWasm: true }), 'none');
+});
 
-  withTempDir('m186-legacy-engine-bundle-', (tmp) => {
+test('M223 legacy two-wasm staging is rejected fail-closed in plan and CLI (exit 2, no output)', () => {
+  const isReject = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED';
+  withTempDir('m223-legacy-engine-bundle-', (tmp) => {
     assert.throws(
       () => planWxBuild({
         cwd: tmp,
@@ -474,7 +452,7 @@ test('M186 r1 legacy two-wasm staging is rejected fail-closed with an engine bun
         stageLegacyAuditWasm: true,
       }),
       isReject,
-      'plan must reject legacy two-wasm staging with an engine bundle before any write',
+      'plan must reject legacy two-wasm staging before any write',
     );
     assert.throws(
       () => planWxBuild({
@@ -490,23 +468,21 @@ test('M186 r1 legacy two-wasm staging is rejected fail-closed with an engine bun
     assert.equal(fs.existsSync(path.join(tmp, 'wx-build.marker.json')), false);
   });
 
-  // CLI parse-time usage error (exit 2) for --legacy-two-wasm + engine bundle.
-  assert.throws(
-    () => parseBuildWxArgs(['--synthetic', '--game', 'audit-smoke', '--engine-bundle', '--legacy-two-wasm']),
-    /--legacy-two-wasm cannot be combined/,
-  );
-  assert.throws(
-    () => parseBuildWxArgs(['--synthetic', '--legacy-two-wasm', '--engine-entry', 'engine/main.mjs']),
-    /--legacy-two-wasm cannot be combined/,
-  );
+  // CLI parse-time usage error (exit 2): the --legacy-two-wasm switch is gone.
+  for (const argv of [
+    ['--synthetic', '--game', 'audit-smoke', '--engine-bundle', '--legacy-two-wasm'],
+    ['--synthetic', '--legacy-two-wasm', '--engine-entry', 'engine/main.mjs'],
+    ['--synthetic', '--legacy-two-wasm'],
+  ]) {
+    assert.throws(() => parseBuildWxArgs(argv), /--legacy-two-wasm was removed/);
+  }
   const streams = { stdout: { write() {} }, stderr: { write() {} } };
   assert.equal(
     runCli(['--synthetic', '--game', 'audit-smoke', '--engine-bundle', '--legacy-two-wasm'], { ...streams, cwd: os.tmpdir() }),
     2,
-    'CLI must exit 2 (usage error) for the rejected combination',
+    'CLI must exit 2 (usage error) for the removed switch',
   );
 });
-
 test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / bad ABI / br mismatch / corrupt br fail closed', () => {
   const core = fs.readFileSync(CORE_DIST);
   const br = fs.readFileSync(CORE_BR_DIST);

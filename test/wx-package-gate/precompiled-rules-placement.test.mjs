@@ -25,8 +25,7 @@ function goodFiles() {
   return [
     { path: 'game.js', bytes: 100 },
     { path: 'game.json', bytes: 50 },
-    { path: 'audit-wasm/audit_layout_kernel.wasm', bytes: 548377 },
-    { path: 'audit-wasm/audit_font_shaper.wasm', bytes: 176642 },
+    { path: 'audit-wasm/audit_core.wasm', bytes: 60000 },
     { path: 'audit-wasm/game.js', bytes: 133 },
     { path: 'games/audit-smoke/package.bin', bytes: 200 },
   ];
@@ -42,13 +41,13 @@ test('Phase F: isPrecompiledRulesPackagePath classifies .apr1 case-insensitively
 });
 
 test('Phase F: .apr1 in the main package fails closed with PRECOMPILED_RULES_IN_MAIN_PACKAGE', () => {
-  const inMain = gateFor([...goodFiles(), { path: 'rules.apr1', bytes: 512 }], { requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
+  const inMain = gateFor([...goodFiles(), { path: 'rules.apr1', bytes: 512 }], { requireAuditWasm: true });
   assert.equal(inMain.pass, false);
   assert.ok(inMain.failures.some((f) => f.code === 'PRECOMPILED_RULES_IN_MAIN_PACKAGE'));
   assert.equal(inMain.auditWasmPlacement.precompiledRulesInMain.length, 1);
   assert.equal(inMain.auditWasmPlacement.precompiledRulesInMain[0].path, 'rules.apr1');
 
-  const nestedMain = gateFor([...goodFiles(), { path: 'fonts/sub/x.APR1', bytes: 128 }], { requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
+  const nestedMain = gateFor([...goodFiles(), { path: 'fonts/sub/x.APR1', bytes: 128 }], { requireAuditWasm: true });
   assert.equal(nestedMain.pass, false);
   assert.ok(nestedMain.failures.some((f) => f.code === 'PRECOMPILED_RULES_IN_MAIN_PACKAGE'));
 
@@ -69,7 +68,7 @@ test('Phase F: .apr1 inside a game subpackage passes and is tagged subpackage', 
     ...goodFiles(),
     { path: 'games/audit-smoke/rules.apr1', bytes: 512 },
     { path: 'games/audit-smoke/keyframes.json', bytes: 64 },
-  ], { requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
+  ], { requireAuditWasm: true });
   assert.equal(inSub.pass, true, JSON.stringify(inSub.failures));
   assert.equal(inSub.auditWasmPlacement.precompiledRulesInMain.length, 0);
   assert.equal(inSub.auditWasmPlacement.precompiledRulesFiles.length, 1);

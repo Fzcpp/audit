@@ -313,8 +313,9 @@ test('M79: real engine bundle shrinks further with identical tokens/AST/exports;
   }
   assert.equal(miniExports.cleanPackageWasmPath('audit-wasm/audit_font_shaper.wasm'), 'audit-wasm/audit_font_shaper.wasm');
   assert.throws(() => miniExports.cleanPackageWasmPath('../escape.wasm'), (e) => e && e.code === 'WX_WASM_INVALID_PATH');
-  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'].expectedExportCount, 37);
-  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'].expectedExportCount, 18);
+  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 112);
+  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
+  assert.equal(miniExports.WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 });
 
 test('M79: redundant second whole-bundle parse removed; minify failures still fail closed with no output', () => {

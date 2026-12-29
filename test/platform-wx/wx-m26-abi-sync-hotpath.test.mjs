@@ -1,5 +1,5 @@
-// M26: sync wx build/loader/boot with final-form ABI (M2 layout kernel
-// residuals + M4 texture manager fold) and optimize hot paths.
+// M26/M223: sync wx build/loader/boot with the final-form ABI and optimize hot
+// paths; the single unified audit-core profile is the only wasm profile.
 // Evidence layer: L1-static-host-shim / L1-file-bytes (pure Node; no DevTools).
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,9 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   AUDIT_CORE_EXPORTS,
-  AUDIT_FONT_SHAPER_EXPORTS,
-  AUDIT_LAYOUT_KERNEL_EXPORTS,
-  AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
+  AUDIT_CORE_REQUIRED_EXPORTS,
   WASM_EXPORT_PROFILES,
   validateWasmExports,
 } from '../../src/platform/wx/wx-wasm-loader.mjs';
@@ -20,11 +18,10 @@ import {
   BOOT_PREWARM_WASM_PATHS,
   bootWxAuditEngine,
 } from '../../tools/wx-build/engine-entry.mjs';
-import { WX_ENTRY_AUDIT_CORE_WASM_PATHS, WX_ENTRY_AUDIT_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
+import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from '../../src/platform/wx/wx-entry.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-const LAYOUT_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
-const FONT_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+const CORE_DIST = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 const LOADER_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-wasm-loader.mjs'), 'utf8');
 const BOOT_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'src', 'platform', 'wx', 'wx-air-boot.mjs'), 'utf8');
 const ENGINE_ENTRY_SRC = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'wx-build', 'engine-entry.mjs'), 'utf8');
@@ -45,45 +42,44 @@ function fakeExports(names) {
   return out;
 }
 
-test('M26: wx export profiles exactly match current committed dist after M2 (37 layout / 18 font)', () => {
-  // M429 budget-only policy: no exact-byte pin — dist size is provenance only
-  // (current committed layout dist is 888573 B; it legitimately drifts on
-  // every Rust rebuild). The real gate is the export-profile + 0-import
-  // structural assertions below; size only has to stay a valid wasm module
-  // comfortably inside the official 4 MiB independent-subpackage limit
-  // (src/perf-gate/core-artifact-report-validator.mjs
-  // CORE_ARTIFACT_PACKAGE_LIMIT_BYTES), the same budget-only shape as
-  // test/air-style-kernel/hygiene.test.mjs (< 2 MiB PoC budget there).
-  const layoutBytes = fs.readFileSync(LAYOUT_DIST);
-  assert.ok(layoutBytes.length > 0, 'layout dist must exist and be non-empty');
+test('M26/M223: the audit-core profile exactly matches the committed core dist (112 exports, single profile)', () => {
+  const coreBytes = fs.readFileSync(CORE_DIST);
+  assert.ok(coreBytes.length > 0, 'core dist must exist and be non-empty');
   assert.deepEqual(
-    Array.from(layoutBytes.slice(0, 8)),
+    Array.from(coreBytes.slice(0, 8)),
     [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
-    'layout dist must be a valid wasm module (magic + version 1)',
-  );
-  assert.ok(
-    layoutBytes.length < 4 * 1024 * 1024,
-    `layout dist size budget (actual ${layoutBytes.length} B; official independent-subpackage limit 4 MiB)`,
+    'core dist must be a valid wasm module (magic + version 1)',
   );
   assert.deepEqual(
-    WebAssembly.Module.imports(new WebAssembly.Module(layoutBytes)),
+    WebAssembly.Module.imports(new WebAssembly.Module(coreBytes)),
     [],
-    'layout dist must stay import-free (0 imports)',
+    'core dist must stay import-free (0 imports)',
   );
-  assert.deepEqual(distExports(LAYOUT_DIST).sort(), [...AUDIT_LAYOUT_KERNEL_EXPORTS].sort());
-  assert.deepEqual(distExports(FONT_DIST).sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
-  assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'].expectedExportCount, 37);
-  assert.equal(WASM_EXPORT_PROFILES['audit-font-shaper'].expectedExportCount, 18);
-  // M2 added no new wasm exports (residuals are internal ABI behavior).
-  assert.equal(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length, 35);
-  assert.ok(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.includes('air_layout_set_tree_flat_styles'));
-  assert.ok(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.includes('air_layout_register_font_asset'));
+  assert.deepEqual(distExports(CORE_DIST).sort(), [...AUDIT_CORE_EXPORTS].sort());
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core'].expectedExportCount, 112);
+  assert.equal(WASM_EXPORT_PROFILES['audit-core'].requiredExports, AUDIT_CORE_REQUIRED_EXPORTS);
+  assert.equal(AUDIT_CORE_REQUIRED_EXPORTS.length, 110);
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_set_tree_flat_styles'));
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_layout_register_font_asset'));
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_abi_version'));
+  assert.ok(AUDIT_CORE_REQUIRED_EXPORTS.includes('air_core_capabilities'));
 });
 
-test('M186: wx-air-boot pins the unified 112-export audit-core profile (stale 59-export comment gone)', () => {
+test('M186/M223: wx-air-boot pins the unified 112-export audit-core profile and retired the standalone two-wasm mode', () => {
   assert.equal(BOOT_SRC.includes('(59 exports)'), false);
   assert.ok(BOOT_SRC.includes('112-export'));
   assert.ok(BOOT_SRC.includes('audit-core'));
+  assert.equal(BOOT_SRC.includes('WX_AIR_LAYOUT_KERNEL_PACKAGE_PATH'), false);
+  assert.equal(BOOT_SRC.includes('LAYOUT_WASM_FAILED'), false);
+  assert.equal(BOOT_SRC.includes('WASM_SOURCE_CONFLICT'), false);
+  assert.equal(BOOT_SRC.includes("'audit_layout_kernel.wasm'"), false);
+  assert.equal(BOOT_SRC.includes("'audit-font-shaper'"), false);
+  assert.equal(BOOT_SRC.includes('legacyTwoWasm'), true, 'legacy option keys remain only in the fail-closed rejection list');
+  assert.equal(BOOT_SRC.includes('audit_layout_kernel.wasm'), false);
+  assert.equal(ENGINE_ENTRY_SRC.includes('WX_ENTRY_AUDIT_WASM_PATHS'), false);
+  assert.equal(ENGINE_ENTRY_SRC.includes('AUDIT_LAYOUT_KERNEL_EXPORTS'), false);
+  assert.equal(ENGINE_ENTRY_SRC.includes('AUDIT_FONT_SHAPER_EXPORTS'), false);
 });
 
 test('M26: loader resolveExpectedExports shares frozen profile list (no per-load copy) and stays Set-based', () => {
@@ -92,14 +88,14 @@ test('M26: loader resolveExpectedExports shares frozen profile list (no per-load
   assert.ok(LOADER_SRC.includes('WASM_PROFILE_NAMES'));
   assert.ok(LOADER_SRC.includes('HOST_KIND_SET'));
   // behavioral: extra expectedExports merge dedupes against the profile, order stable
-  const layout = fakeExports(AUDIT_LAYOUT_KERNEL_EXPORTS);
-  const ok = validateWasmExports(layout, {
-    profile: 'audit-layout-kernel',
+  const core = fakeExports(AUDIT_CORE_EXPORTS);
+  const ok = validateWasmExports(core, {
+    profile: 'audit-core',
     expectedExports: ['memory', 'air_layout_abi_version'],
   });
-  assert.equal(ok, layout);
+  assert.equal(ok, core);
   assert.throws(
-    () => validateWasmExports(layout, { profile: 'audit-layout-kernel', expectedExports: ['no_such_export'] }),
+    () => validateWasmExports(core, { profile: 'audit-core', expectedExports: ['no_such_export'] }),
     /missing 1 expected export/,
   );
 });

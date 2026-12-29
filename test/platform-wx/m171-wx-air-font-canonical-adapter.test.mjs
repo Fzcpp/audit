@@ -1,8 +1,9 @@
-// M171/M186: wx canonical font bridge parity — createWxFontShaper builds the
-// canonical font-core adapter from the validated wasm exports and hands it to
-// the canonical AirFontShaper wrapper. M186 default source is the unified
-// audit_core.wasm (`audit-core` 112-export profile, adapter mode
-// `unified-core`); the legacy standalone audit_font_shaper.wasm stays explicit.
+// M171/M186/M223: wx canonical font bridge parity — createWxFontShaper builds
+// the canonical font-core adapter from the validated wasm exports and hands it
+// to the canonical AirFontShaper wrapper. The single unified audit_core.wasm
+// (`audit-core` 112-export profile, adapter mode `unified-core`) is the only
+// font wasm source; the retired standalone audit_font_shaper.wasm profile is
+// rejected fail-closed.
 // L1-static-host-shim only (pure Node, real committed dist wasm).
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -12,7 +13,6 @@ import { fileURLToPath } from 'node:url';
 
 import {
   WX_AIR_FONT_ERROR_CODES,
-  WX_AIR_FONT_PROFILE,
   WxAirFontError,
   createWxFontShaper,
 } from '../../src/platform/wx/wx-air-font.mjs';
@@ -25,7 +25,6 @@ import { buildMinimalTtf } from '../air-font/fixture.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
-const FONT_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 const CORE_WASM_PATH = path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm');
 
 function readWasmBytes(filePath) {
@@ -73,35 +72,36 @@ test('M186 createWxFontShaper default uses the unified audit_core exports and wi
   directShaper.dispose();
 });
 
-test('M171 legacy explicit audit-font-shaper profile keeps standalone adapter mode and parity', async () => {
+test('M223 retired audit-font-shaper profile is rejected fail-closed (single unified core only)', async () => {
   const ttf = buildMinimalTtf({ includeKern: true });
-  const result = await createWxFontShaper({
-    profile: WX_AIR_FONT_PROFILE,
-    bytes: readWasmBytes(FONT_WASM_PATH),
-    fontBytes: ttf,
-    family: 'TestSans',
-    fontSizePx: 20,
-  });
-  assert.ok(result.shaper instanceof AirFontShaper);
-  assert.equal(isFontCoreAdapter(result.shaper.adapter), true);
-  assert.equal(result.shaper.adapter.mode, 'standalone');
-  assert.equal(result.profile, 'audit-font-shaper');
-  assert.equal(result.exportCount, 18);
-
-  const directExports = new WebAssembly.Instance(new WebAssembly.Module(readWasmBytes(FONT_WASM_PATH))).exports;
-  const directAdapter = createFontCoreAdapter({ fontExports: directExports });
-  const directShaper = new AirFontShaper(directAdapter);
-  directShaper.openFace(ttf, { family: 'TestSans', fontSizePx: 20 });
-  const face = { family: 'TestSans', sizePx: 20 };
-  for (const cp of [65, 86, 32, 0x4e00]) {
-    assert.equal(
-      result.fontMetricsProvider.getAdvance(face, cp),
-      directShaper.getAdvance(face, cp),
-      `legacy wx provider advance parity U+${cp.toString(16)}`,
-    );
-  }
-  result.shaper.dispose();
-  directShaper.dispose();
+  await assert.rejects(
+    () => createWxFontShaper({
+      profile: 'audit-font-shaper',
+      fontBytes: ttf,
+      family: 'TestSans',
+      fontSizePx: 20,
+    }),
+    (err) => err instanceof WxAirFontError
+      && err.code === WX_AIR_FONT_ERROR_CODES.LEGACY_PROFILE_UNSUPPORTED
+      && /audit-font-shaper/.test(err.message),
+  );
+  // The canonical path itself is core-only: pointing packagePath at the
+  // retired standalone font shaper basename fails closed inside the core loader.
+  const fakeWx = {
+    WXWebAssembly: {
+      instantiate() {
+        throw new Error('must not instantiate a retired standalone kernel');
+      },
+    },
+  };
+  await assert.rejects(
+    () => createWxFontShaper({
+      wx: fakeWx,
+      packagePath: 'audit-wasm/audit_font_shaper.wasm',
+      fontBytes: ttf,
+    }),
+    (err) => err && err.code === 'WX_WASM_LEGACY_KERNEL_PATH',
+  );
 });
 
 test('M171 wx bridge rejects fontShaperOptions.adapter override because wasm exports are always injected from the loader', async () => {

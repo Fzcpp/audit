@@ -33,7 +33,6 @@ import {
   validateProbeFontOption,
 } from '../../tools/wx-build/build-wx.mjs';
 import {
-  AUDIT_WASM_PACKAGE_PATHS,
   inspectWxPackageDir,
   runPackageGate,
 } from '../../tools/wx-package-gate/package-gate.mjs';
@@ -366,8 +365,8 @@ test('M478/M1491/M186 CLI --probe-font minimal: synthetic single-core engine-bun
       assert.equal(disk.byteLength, distBytes.byteLength, `${canonical} bytes must match dist`);
       assert.equal(sha256(disk), sha256(distBytes), `${canonical} sha256 must match dist`);
     }
-    assert.equal(fs.existsSync(path.join(outAbs, AUDIT_WASM_PACKAGE_PATHS.layout)), false, 'legacy layout kernel must not be staged by default');
-    assert.equal(fs.existsSync(path.join(outAbs, AUDIT_WASM_PACKAGE_PATHS.font)), false, 'legacy font shaper must not be staged by default');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm', 'audit_layout_kernel.wasm')), false, 'retired layout kernel must not be staged');
+    assert.equal(fs.existsSync(path.join(outAbs, 'audit-wasm', 'audit_font_shaper.wasm')), false, 'retired font shaper must not be staged');
     // Independent directory inspection: gate PASS + per-package budgets green
     // (main / audit-engine / audit-wasm all within their real limits). The
     // legacy gate audit-placement check only knows layout/font canonical paths,

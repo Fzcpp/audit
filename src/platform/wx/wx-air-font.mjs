@@ -1,18 +1,18 @@
 // audit 微信 canonical 字体整形桥（纯 JS，零宿主专属导入，Node/微信双运行）。
 //
 // 证据层级声明：L1-static-host-shim——Node 单测以 mock WXWebAssembly 桥接真实
-// instantiateWxWasm 代码路径，只证明契约自洽；微信开发者工具模拟器（L3）与真机
+// loadWxCoreWasm 代码路径，只证明契约自洽；微信开发者工具模拟器（L3）与真机
 // JSVM（L4）结论不在本模块口径内（docs/07 §8.2 分层铁律）。
 //
 // 设计红线：
 // - 字体管线唯一（ARCHITECTURE-NO-COMPROMISE §3.5 / Phase E）：微信侧与 Web 共用
 //   同一份 canonical fs_* 适配器 air-font/font-core-adapter.mjs、canonical JS 封装
-//   air-font/font-shaper.mjs；M186 起默认从统一持久核心 audit_core.wasm 的
-//   `audit-core` 112-export 命名空间（fs_* 子集）经 wx-wasm-loader.loadWxCoreWasm
-//   加载（plain 失败回退 .wasm.br，双缺失 fail-closed）；旧的独立
-//   audit_font_shaper.wasm（18 exports `audit-font-shaper` profile）仅作显式
-//   legacy 选项保留；缺导出一律以 WxWasmLoaderError fail-closed，绝不回退到第二套
-//   字体封装、绝不伪造度量。
+//   air-font/font-shaper.mjs；M186/M223 起唯一来源是统一持久核心 audit_core.wasm
+//   的 `audit-core` 112-export 命名空间（fs_* 子集），经
+//   wx-wasm-loader.loadWxCoreWasm 加载（plain 失败回退 .wasm.br，双缺失
+//   fail-closed）；旧独立 audit_font_shaper.wasm 的 `audit-font-shaper` profile 已
+//   随 M223 删除（传入即 fail-closed 拒绝）；缺导出一律以 WxWasmLoaderError
+//   fail-closed，绝不回退到第二套字体封装、绝不伪造度量。
 // - 默认包路径为 unified core 路径 'audit-wasm/audit_core.wasm'（与 wx-entry
 //   WX_ENTRY_AUDIT_CORE_WASM_PATHS / engine-entry BOOT_PREWARM_WASM_PATHS 一致）。
 // - 度量只来自已打开 face 的真实整形结果：provider 由 canonical
@@ -34,24 +34,21 @@ import { WX_ENTRY_AUDIT_CORE_WASM_PATHS } from './wx-entry.mjs';
 import {
   WASM_EXPORT_PROFILES,
   cleanPackageWasmPath,
-  instantiateWxWasm,
   loadWxCoreWasm,
   validateWasmExports,
 } from './wx-wasm-loader.mjs';
 
 export const WX_AIR_FONT_SCHEMA_VERSION = 'audit-wx-air-font/1';
 export const WX_AIR_FONT_EVIDENCE_LAYER = 'L1-static-host-shim';
-// M186: the font namespace now comes from the unified persistent core
-// (`audit_core.wasm`, 112-export `audit-core` profile) by default. The former
-// standalone `audit_font_shaper.wasm` profile stays available only as an
-// explicit legacy option (`profile: 'audit-font-shaper'`).
+// M186/M223: the font namespace comes only from the unified persistent core
+// (`audit_core.wasm`, 112-export `audit-core` profile). The former standalone
+// `audit_font_shaper.wasm` profile was retired and is rejected fail-closed.
 export const WX_AIR_FONT_CORE_PROFILE = 'audit-core';
 export const WX_AIR_FONT_CORE_PACKAGE_PATH = WX_ENTRY_AUDIT_CORE_WASM_PATHS.core;
-export const WX_AIR_FONT_PROFILE = 'audit-font-shaper';
-export const WX_AIR_FONT_PACKAGE_PATH = 'audit_font_shaper.wasm';
 
 export const WX_AIR_FONT_ERROR_CODES = Object.freeze({
   INVALID_OPTIONS: 'WX_AIR_FONT_INVALID_OPTIONS',
+  LEGACY_PROFILE_UNSUPPORTED: 'WX_AIR_FONT_LEGACY_PROFILE_UNSUPPORTED',
   INVALID_FACES: 'WX_AIR_FONT_INVALID_FACES',
   FACE_OPEN_FAILED: 'WX_AIR_FONT_FACE_OPEN_FAILED',
   SHAPER_INVALID: 'WX_AIR_FONT_SHAPER_INVALID',
@@ -84,7 +81,6 @@ const LOADER_PASSTHROUGH_KEYS = Object.freeze([
   'brFallback',
   'brPackagePath',
 ]);
-const FONT_SHAPER_PROFILES = Object.freeze([WX_AIR_FONT_CORE_PROFILE, WX_AIR_FONT_PROFILE]);
 const FONT_SHAPER_OPTION_CONFLICT_KEYS = Object.freeze([
   'adapter',
   'exports',
@@ -377,8 +373,8 @@ function extractWasmExports(rawResult) {
   return { exportsObj, instance };
 }
 
-// 经 wx-wasm-loader 加载 audit_font_shaper.wasm（profile「audit-font-shaper」），
-// 用 canonical createFontShaper({ exports }) 包裹成真实 AirFontShaper，并按需
+// 经 wx-wasm-loader 加载统一持久核心 audit_core.wasm（profile「audit-core」），
+// 用 canonical createFontShaper({ adapter }) 包裹成真实 AirFontShaper，并按需
 // 以 options.faces / options.fontBytes 预注册 face（shaper.openFace），最后用
 // canonical createFontMetricsProvider(shaper, defaults) 构造度量 provider。
 // 成功返回 { shaper, fontMetricsProvider, wasmExports, profile, path, mode,
@@ -388,13 +384,17 @@ function extractWasmExports(rawResult) {
 export async function createWxFontShaper(options = {}) {
   const opts = assertPlainOptions(options, 'createWxFontShaper');
 
-  let profileName = WX_AIR_FONT_CORE_PROFILE;
-  if (opts.profile !== undefined) {
-    if (typeof opts.profile !== 'string' || !FONT_SHAPER_PROFILES.includes(opts.profile)) {
-      throw optionError(`options.profile must be one of ${FONT_SHAPER_PROFILES.map((p) => JSON.stringify(p)).join(', ')}, got ${describeValue(opts.profile)}`);
+  if (opts.profile !== undefined && opts.profile !== WX_AIR_FONT_CORE_PROFILE) {
+    if (opts.profile === 'audit-font-shaper') {
+      throw new WxAirFontError(
+        'createWxFontShaper: profile "audit-font-shaper" was retired (M223 standalone audit_font_shaper.wasm removed); the single unified core profile "audit-core" is the only font wasm source',
+        WX_AIR_FONT_ERROR_CODES.LEGACY_PROFILE_UNSUPPORTED,
+        { phase: 'options' },
+      );
     }
-    profileName = opts.profile;
+    throw optionError(`options.profile must be ${JSON.stringify(WX_AIR_FONT_CORE_PROFILE)}, got ${describeValue(opts.profile)}`);
   }
+  const profileName = WX_AIR_FONT_CORE_PROFILE;
 
   let fontShaperOptions = {};
   if (opts.fontShaperOptions !== undefined) {
@@ -428,10 +428,9 @@ export async function createWxFontShaper(options = {}) {
       throw optionError('options.coreExports cannot be combined with packagePath/bytes/wasmBytes');
     }
     wasmExports = validateWasmExports(opts.coreExports, { profile: WX_AIR_FONT_CORE_PROFILE });
-    profileName = WX_AIR_FONT_CORE_PROFILE;
     rawResult = { path: null, mode: 'preloaded', hostKind: null, hostSource: null, usedByteFallback: false, usedBrFallback: false };
   } else {
-    const defaultPath = profileName === WX_AIR_FONT_CORE_PROFILE ? WX_AIR_FONT_CORE_PACKAGE_PATH : WX_AIR_FONT_PACKAGE_PATH;
+    const defaultPath = WX_AIR_FONT_CORE_PACKAGE_PATH;
     const rawPath = opts.packagePath !== undefined ? opts.packagePath : defaultPath;
     cleanPath = cleanPackageWasmPath(rawPath);
 
@@ -446,22 +445,13 @@ export async function createWxFontShaper(options = {}) {
     const wasmBytes = firstDefined(opts.bytes, opts.wasmBytes);
     if (wasmBytes !== undefined) loaderOptions.bytes = wasmBytes;
 
-    if (profileName === WX_AIR_FONT_CORE_PROFILE) {
-      // Single-core path: plain audit_core.wasm first, `.wasm.br` twin
-      // fallback; export/ABI failures fail closed and are never masked.
-      const coreOptions = { ...loaderOptions, packagePath: cleanPath };
-      if (opts.instantiateWxWasmFn !== undefined) coreOptions.instantiateWxWasmFn = opts.instantiateWxWasmFn;
-      rawResult = await loadWxCoreWasm(coreOptions);
-      wasmExports = validateWasmExports(extractWasmExports(rawResult).exportsObj, { profile: WX_AIR_FONT_CORE_PROFILE });
-    } else {
-      const instantiateFn = opts.instantiateWxWasmFn !== undefined ? opts.instantiateWxWasmFn : instantiateWxWasm;
-      if (typeof instantiateFn !== 'function') {
-        throw optionError(`options.instantiateWxWasmFn must be a function, got ${describeValue(opts.instantiateWxWasmFn)}`);
-      }
-      rawResult = await instantiateFn(cleanPath, loaderOptions);
-      const { exportsObj } = extractWasmExports(rawResult);
-      wasmExports = validateWasmExports(exportsObj, { profile: WX_AIR_FONT_PROFILE });
-    }
+    // Single-core path: plain audit_core.wasm first, `.wasm.br` twin
+    // fallback; export/ABI failures fail closed and are never masked. A
+    // retired standalone kernel basename is rejected inside loadWxCoreWasm.
+    const coreOptions = { ...loaderOptions, packagePath: cleanPath };
+    if (opts.instantiateWxWasmFn !== undefined) coreOptions.instantiateWxWasmFn = opts.instantiateWxWasmFn;
+    rawResult = await loadWxCoreWasm(coreOptions);
+    wasmExports = validateWasmExports(extractWasmExports(rawResult).exportsObj, { profile: WX_AIR_FONT_CORE_PROFILE });
   }
 
   let shaper;

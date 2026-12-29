@@ -3,11 +3,9 @@ import assert from 'node:assert/strict';
 
 import {
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
-  WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_DEFAULT_CORE_WASM_PATH,
   WX_ENTRY_DEFAULT_FONT_ASSET_PATH,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
-  WX_ENTRY_DEFAULT_FONT_WASM_PATH,
   WX_ENTRY_DEFAULT_KEYFRAMES_PATH,
   WX_ENTRY_DEFAULT_RULES_PATH,
   WX_ENTRY_DEFAULT_TEMPLATE_PATH,
@@ -19,6 +17,7 @@ import {
   isTokenLive,
 } from '../../src/platform/wx/wx-entry.mjs';
 import { createWxEnv } from '../../src/platform/wx/wx-env.mjs';
+import * as entryModule from '../../src/platform/wx/wx-entry.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
@@ -228,9 +227,9 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
   assert.equal(WX_ENTRY_DEFAULT_CORE_WASM_PATH, 'audit-wasm/audit_core.wasm');
   assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core, 'audit-wasm/audit_core.wasm');
   assert.equal(WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr, 'audit-wasm/audit_core.wasm.br');
-  // Legacy standalone paths stay exported for the explicit legacy option only.
-  assert.equal(WX_ENTRY_DEFAULT_FONT_WASM_PATH, 'audit-wasm/audit_font_shaper.wasm');
-  assert.equal(WX_ENTRY_AUDIT_WASM_PATHS.layout, 'audit-wasm/audit_layout_kernel.wasm');
+  // M223: the retired standalone two-wasm package paths are no longer exported.
+  assert.equal(Object.prototype.hasOwnProperty.call(entryModule, 'WX_ENTRY_AUDIT_WASM_PATHS'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(entryModule, 'WX_ENTRY_DEFAULT_FONT_WASM_PATH'), false);
   await entry.loadSubpackage('audit-smoke');
   await entry.bootGame('audit-smoke', { connectInput: false });
   assert.equal(calls.length, 1);
@@ -286,42 +285,31 @@ test('bootGame boots the injected createWxAirBoot with decoded template.html, pa
   }
   assert.equal(calls.length, 2, 'legacy options must never call createWxAirBoot');
 
-  // Explicit legacy font wasm option keeps the old two-wasm option wiring
-  // (font path + canonical legacy layout path) and must NOT forward a defaulted
-  // core path: wx-air-boot gives explicit core options precedence, so a
-  // defaulted core path here would silently ignore the legacy font path.
-  await entry.bootGame('audit-smoke', {
-    fontWasmPackagePath: WX_ENTRY_DEFAULT_FONT_WASM_PATH,
-  });
-  assert.equal(calls[2].fontWasmPackagePath, WX_ENTRY_DEFAULT_FONT_WASM_PATH);
-  assert.equal(calls[2].layoutWasmPackagePath, WX_ENTRY_AUDIT_WASM_PATHS.layout);
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(calls[2], 'coreWasmPackagePath'),
-    false,
-    'explicit legacy font path must not be shadowed by a defaulted core path',
-  );
-  // Explicit layout-only legacy option defaults the legacy font path as well
-  // and still omits the core path.
-  await entry.bootGame('audit-smoke', {
-    layoutWasmPackagePath: 'alt/audit_layout_kernel.wasm',
-  });
-  assert.equal(calls[3].layoutWasmPackagePath, 'alt/audit_layout_kernel.wasm');
-  assert.equal(calls[3].fontWasmPackagePath, WX_ENTRY_DEFAULT_FONT_WASM_PATH);
-  assert.equal(Object.prototype.hasOwnProperty.call(calls[3], 'coreWasmPackagePath'), false);
+  // M223: legacy standalone two-wasm options are rejected fail-closed and
+  // never reach createWxAirBoot (no silent ignore, no silent precedence).
+  for (const legacyOpts of [
+    { fontWasmPackagePath: 'audit-wasm/audit_font_shaper.wasm' },
+    { layoutWasmPackagePath: 'audit-wasm/audit_layout_kernel.wasm' },
+    { legacyTwoWasm: true },
+    { fontWasmBytes: new Uint8Array([0, 97, 115, 109]) },
+    { wasmBytes: new Uint8Array([0, 97, 115, 109]) },
+    { packagePath: 'audit-wasm/audit_font_shaper.wasm' },
+    { coreWasmPackagePath: 'alt/audit_core.wasm', fontWasmPackagePath: 'audit-wasm/audit_font_shaper.wasm' },
+  ]) {
+    await assert.rejects(
+      entry.bootGame('audit-smoke', legacyOpts),
+      (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_LEGACY_WASM_UNSUPPORTED',
+      JSON.stringify(Object.keys(legacyOpts)),
+    );
+  }
+  assert.equal(calls.length, 2, 'legacy wasm options must never call createWxAirBoot');
+
   // Explicit core path alone keeps the single-core default wiring.
   await entry.bootGame('audit-smoke', { coreWasmPackagePath: 'alt/audit_core.wasm' });
-  assert.equal(calls[4].coreWasmPackagePath, 'alt/audit_core.wasm');
-  assert.equal(Object.prototype.hasOwnProperty.call(calls[4], 'fontWasmPackagePath'), false);
-  assert.equal(Object.prototype.hasOwnProperty.call(calls[4], 'layoutWasmPackagePath'), false);
-  // Explicit core path combined with legacy options fails closed before boot.
-  await assert.rejects(
-    entry.bootGame('audit-smoke', {
-      coreWasmPackagePath: 'alt/audit_core.wasm',
-      fontWasmPackagePath: WX_ENTRY_DEFAULT_FONT_WASM_PATH,
-    }),
-    (e) => e instanceof WxEntryError && e.code === 'WX_ENTRY_WASM_SOURCE_CONFLICT',
-  );
-  assert.equal(calls.length, 5, 'conflicting wasm sources must never call createWxAirBoot');
+  assert.equal(calls[2].coreWasmPackagePath, 'alt/audit_core.wasm');
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[2], 'fontWasmPackagePath'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[2], 'layoutWasmPackagePath'), false);
+  assert.equal(calls.length, 3);
 });
 
 test('bootGame templatePath is subpackage-root relative; missing template / no boot factory fail closed', async () => {

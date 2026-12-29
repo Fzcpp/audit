@@ -1,9 +1,10 @@
-// M106: wx wasm loader unified audit-core profile tests (L1-static-host-shim).
+// M106/M223: wx wasm loader unified audit-core profile tests (L1-static-host-shim).
 // Covers the 112-export unified core contract (107 namespace exports + 2 core
 // ABI exports + memory + 2 internal globals), required set of 110 (no internal
 // globals), strict fail-closed rejection of missing / extra / malformed
 // exports, copy-on-write safety for caller-supplied expectedExports, and that
-// the legacy layout/font profiles keep their exact behavior.
+// the retired legacy layout/font profiles and standalone kernel basenames are
+// rejected fail-closed (single unified core only).
 // Pure Node unit tests with mock export objects; no simulator/browser/wasm build.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,10 +17,7 @@ import {
   AUDIT_CORE_EXPORTS,
   AUDIT_CORE_NAMESPACE_EXPORTS,
   AUDIT_CORE_REQUIRED_EXPORTS,
-  AUDIT_FONT_SHAPER_EXPORTS,
-  AUDIT_FONT_SHAPER_REQUIRED_EXPORTS,
-  AUDIT_LAYOUT_KERNEL_EXPORTS,
-  AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
+  LEGACY_STANDALONE_KERNEL_WASM_BASENAMES,
   WASM_EXPORT_PROFILES,
   WX_WASM_CORE_ABI_VERSION,
   WX_WASM_CORE_CAPABILITY_MASK,
@@ -29,6 +27,7 @@ import {
   WxWasmLoaderError,
   coreWasmBrPath,
   instantiateWxWasm,
+  isLegacyStandaloneKernelWasmPath,
   loadWxCoreWasm,
   validateWasmExports,
   verifyCoreWasmAbi,
@@ -347,50 +346,73 @@ test('audit-core caller expectedExports merge extends allowed set copy-on-write 
   assert.throws(() => validateWasmExports(withExtra, { profile: 'audit-core' }), isLoaderError('WX_WASM_UNEXPECTED_EXPORTS'));
 });
 
-test('legacy layout/font profiles keep unchanged export lists and permissive extra-export behavior', () => {
-  const layoutProfile = WASM_EXPORT_PROFILES['audit-layout-kernel'];
-  const fontProfile = WASM_EXPORT_PROFILES['audit-font-shaper'];
-  assert.equal(layoutProfile.expectedExportCount, 37);
-  assert.equal(fontProfile.expectedExportCount, 18);
-  assert.equal(layoutProfile.rejectUnexpectedExports, undefined);
-  assert.equal(fontProfile.rejectUnexpectedExports, undefined);
-  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 37);
-  assert.equal(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length, 35);
-  assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 18);
-  assert.equal(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.length, 15);
+test('M223 legacy layout/font profiles and standalone kernel basenames are retired fail-closed', async () => {
+  // Only the unified core profile exists; both legacy profile names are gone.
+  assert.deepEqual(Object.keys(WASM_EXPORT_PROFILES), ['audit-core']);
+  assert.equal(WASM_EXPORT_PROFILES['audit-layout-kernel'], undefined);
+  assert.equal(WASM_EXPORT_PROFILES['audit-font-shaper'], undefined);
 
-  // Extra exports outside a legacy profile's full list were and remain accepted.
-  const layoutWithExtra = { ...makeMockExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS), legacy_extra: () => 0 };
-  assert.equal(validateWasmExports(layoutWithExtra, { profile: 'audit-layout-kernel' }), layoutWithExtra);
-  const fontWithExtra = { ...makeMockExports(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS), legacy_extra: () => 0 };
-  assert.equal(validateWasmExports(fontWithExtra, { profile: 'audit-font-shaper' }), fontWithExtra);
-
-  // Missing exports still fail closed for legacy profiles.
-  const missing = makeMockExports(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS);
-  delete missing.air_layout_relayout;
+  const someExports = makeMockExports(AUDIT_CORE_REQUIRED_EXPORTS);
+  for (const legacyProfile of ['audit-layout-kernel', 'audit-font-shaper']) {
+    assert.throws(
+      () => validateWasmExports(someExports, { profile: legacyProfile }),
+      isLoaderError('WX_WASM_INVALID_OPTIONS'),
+      `retired profile ${legacyProfile} must be rejected fail-closed`,
+    );
+  }
   assert.throws(
-    () => validateWasmExports(missing, { profile: 'audit-layout-kernel' }),
-    isLoaderError('WX_WASM_MISSING_EXPORTS'),
-  );
-  const missingFont = makeMockExports(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS);
-  delete missingFont.fs_parse_face;
-  assert.throws(
-    () => validateWasmExports(missingFont, { profile: 'audit-font-shaper' }),
-    isLoaderError('WX_WASM_MISSING_EXPORTS'),
-  );
-
-  // Committed layout/font dist exports still validate under their legacy profiles.
-  const layoutActual = distExports(WASM_DISTS.layout);
-  const layoutActualMock = makeMockExports(layoutActual);
-  assert.equal(validateWasmExports(layoutActualMock, { profile: 'audit-layout-kernel' }), layoutActualMock);
-  const fontActual = distExports(WASM_DISTS.font);
-  const fontActualMock = makeMockExports(fontActual);
-  assert.equal(validateWasmExports(fontActualMock, { profile: 'audit-font-shaper' }), fontActualMock);
-
-  assert.throws(
-    () => validateWasmExports(makeMockExports(AUDIT_CORE_REQUIRED_EXPORTS), { profile: 'no-such-profile' }),
+    () => validateWasmExports(someExports, { profile: 'no-such-profile' }),
     isLoaderError('WX_WASM_INVALID_OPTIONS'),
   );
+
+  // Standalone layout/font shaper basenames (plain and .br twins) are retired.
+  assert.deepEqual([...LEGACY_STANDALONE_KERNEL_WASM_BASENAMES].sort(), [
+    'audit_font_shaper.wasm',
+    'audit_font_shaper.wasm.br',
+    'audit_layout_kernel.wasm',
+    'audit_layout_kernel.wasm.br',
+  ]);
+  for (const legacyPath of [
+    'audit_layout_kernel.wasm',
+    'audit-wasm/audit_layout_kernel.wasm',
+    'audit_layout_kernel.wasm.br',
+    'audit_font_shaper.wasm',
+    'audit-wasm/audit_font_shaper.wasm',
+    'audit-wasm/audit_font_shaper.wasm.br',
+  ]) {
+    assert.equal(isLegacyStandaloneKernelWasmPath(legacyPath), true, `${legacyPath} is a retired standalone kernel`);
+  }
+  for (const corePath of ['audit-wasm/audit_core.wasm', 'audit-wasm/audit_core.wasm.br', 'audit_core.wasm']) {
+    assert.equal(isLegacyStandaloneKernelWasmPath(corePath), false, `${corePath} is not a standalone kernel`);
+  }
+  assert.equal(isLegacyStandaloneKernelWasmPath(''), false);
+  assert.equal(isLegacyStandaloneKernelWasmPath(null), false);
+
+  // The core loader refuses a retired standalone kernel package path before
+  // any instantiate attempt, with a typed error.
+  let instantiateCalls = 0;
+  const host = { instantiate() { instantiateCalls += 1; return Promise.resolve({ instance: { exports: someExports } }); } };
+  await assert.rejects(
+    () => loadWxCoreWasm({ packagePath: 'audit-wasm/audit_layout_kernel.wasm', host }),
+    (e) => e instanceof WxWasmLoaderError
+      && e.code === WX_WASM_ERROR_CODES.LEGACY_KERNEL_PATH
+      && e.path === 'audit-wasm/audit_layout_kernel.wasm'
+      && e.phase === 'core-load',
+  );
+  await assert.rejects(
+    () => loadWxCoreWasm({ packagePath: 'audit-wasm/audit_font_shaper.wasm.br', host }),
+    (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.LEGACY_KERNEL_PATH,
+  );
+  assert.equal(instantiateCalls, 0, 'retired kernel paths must not instantiate anything');
+
+  // The committed standalone layout/font dist modules are NOT valid unified
+  // cores: the strict audit-core profile rejects them fail-closed.
+  for (const dist of [WASM_DISTS.layout, WASM_DISTS.font]) {
+    assert.throws(
+      () => validateWasmExports(makeMockExports(distExports(dist)), { profile: 'audit-core' }),
+      (e) => e instanceof WxWasmLoaderError && e.code === WX_WASM_ERROR_CODES.MISSING_EXPORTS,
+    );
+  }
 });
 
 function makeCoreMockExports(names = AUDIT_CORE_REQUIRED_EXPORTS, { abi = 1, caps = 0x7e } = {}) {

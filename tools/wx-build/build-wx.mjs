@@ -22,15 +22,12 @@
 //   + 可选字体资产（--subpackage-font / FontAsset）。
 // - 主包字体（--font / --probe-font minimal -> fonts/*）与探针资产（--wasm/--wasm-out、
 //   --font/--font-out）保留 M288 探针语义；--wasm 可重复：basename 为
-//   audit_core.wasm / audit_core.wasm.br（默认单核）或 legacy
-//   audit_layout_kernel.wasm / audit_font_shaper.wasm（显式 legacy 双 wasm）且未显式
-//   --wasm-out 时落到 audit-wasm 子包规范路径（M186/M1491），其它 basename 保持历史
-//   主包路径。默认 staging 只产出统一核心对 audit_core.wasm + .wasm.br，并在 plan
-//   阶段 fail-closed 校验 112 exports / 0 imports / core ABI / br 孪生逐字节一致。
-//   legacy 双 wasm staging 仅限无引擎 bundle 的 probe-only 构建：与
-//   --engine-bundle/--engine-entry 的组合在 CLI 解析与 plan 阶段 fail-closed 拒绝
-//   （WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE），因为预热与生成启动器
-//   只加载统一核心路径。
+//   audit_core.wasm / audit_core.wasm.br 且未显式 --wasm-out 时落到 audit-wasm
+//   子包规范路径（M186/M223），其它 basename 保持历史主包路径。默认 staging 只产出
+//   统一核心对 audit_core.wasm + .wasm.br，并在 plan 阶段 fail-closed 校验 112
+//   exports / 0 imports / core ABI / br 孪生逐字节一致；旧独立
+//   audit_layout_kernel.wasm / audit_font_shaper.wasm 已被 M223 删除，传入即
+//   fail-closed 拒绝（WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED）。
 // - 带引擎 bundle 时游戏分包加载成功回调里经 engine.createWxEntry(...).bootGame()
 //   走共享 AIR1 单文档树栈（读取 bakery template.html + 可选包内字体），渲染首帧并
 //   输出 `[audit-wx-engine] air boot ok game=<id> drawCalls=... stack=air1`，失败
@@ -71,12 +68,10 @@ import {
   WASM_URL_RE,
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
   WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE,
-  WX_ENTRY_AUDIT_WASM_PATHS,
   WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
   WX_ENTRY_DEFAULT_CORE_WASM_PATH,
   WX_ENTRY_DEFAULT_FONT_ASSET_PATH,
   WX_ENTRY_DEFAULT_FONT_FAMILY,
-  WX_ENTRY_DEFAULT_FONT_WASM_PATH,
   WX_ENTRY_DEFAULT_KEYFRAMES_PATH,
   WX_ENTRY_DEFAULT_RULES_PATH,
   WX_ENTRY_DEFAULT_TEMPLATE_PATH,
@@ -112,9 +107,9 @@ import {
   unionCharsets,
 } from '../air-font-bake/charset.mjs';
 import {
-  AUDIT_WASM_PACKAGE_PATHS,
   LEGACY_TYPORA_WASM_BASENAME,
   isLegacyTyporaWasmPath,
+  isStandaloneKernelWasmPath,
   runPackageGate,
 } from '../wx-package-gate/package-gate.mjs';
 import {
@@ -139,7 +134,6 @@ export const WX_BUILD_WASM_SUBPACKAGE = Object.freeze({
   root: WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
 });
 export const WX_BUILD_AIR_FONT_FAMILY = WX_ENTRY_DEFAULT_FONT_FAMILY;
-export const WX_BUILD_AIR_FONT_WASM_PATH = WX_ENTRY_DEFAULT_FONT_WASM_PATH;
 export const WX_BUILD_AIR_CORE_WASM_PATH = WX_ENTRY_DEFAULT_CORE_WASM_PATH;
 export const WX_BUILD_AIR_TEMPLATE_PATH = WX_ENTRY_DEFAULT_TEMPLATE_PATH;
 export const WX_BUILD_AIR_RULES_PATH = WX_ENTRY_DEFAULT_RULES_PATH;
@@ -155,31 +149,13 @@ export const WX_BUILD_DEFAULT_ENGINE_ENTRY = 'tools/wx-build/engine-entry.mjs';
 export const WX_BUILD_DEFAULT_APPID = 'audit-wx-build';
 export const DEFAULT_OUT_DIR = 'out/wx-build';
 
-// M1460/M1491/M186: canonical audit wasm staging. Since M186 the default
-// final-form staging is the SINGLE unified persistent core
-// (`crates/audit-core/dist/audit_core.wasm` + its committed brotli twin
-// `audit_core.wasm.br`) at the runtime loader paths
-// (`WX_ENTRY_AUDIT_CORE_WASM_PATHS`). The legacy standalone layout/font
-// staging (gate `AUDIT_WASM_PACKAGE_PATHS`) is explicit legacy only
-// (`stageLegacyAuditWasm: true` / `--legacy-two-wasm`).
-// `WX_BUILD_AUDIT_WASM_PATHS` is kept re-exported from the gate's single
-// source so legacy manifest pins and the gate keep agreeing.
-export const WX_BUILD_AUDIT_WASM_PATHS = AUDIT_WASM_PACKAGE_PATHS;
+// M1460/M1491/M186/M223: canonical audit wasm staging. The single unified
+// persistent core (`crates/audit-core/dist/audit_core.wasm` + its committed
+// brotli twin `audit_core.wasm.br`) at the runtime loader paths
+// (`WX_ENTRY_AUDIT_CORE_WASM_PATHS`) is the ONLY wasm build-wx stages. The
+// retired standalone layout/font shaper wasm is rejected fail-closed.
 export const WX_BUILD_AUDIT_CORE_WASM_PATHS = WX_ENTRY_AUDIT_CORE_WASM_PATHS;
 export const WX_BUILD_LEGACY_WASM_BASENAME = LEGACY_TYPORA_WASM_BASENAME;
-
-const AUDIT_DIST_WASM = Object.freeze({
-  layout: Object.freeze({
-    logicalName: 'layout',
-    packagePath: AUDIT_WASM_PACKAGE_PATHS.layout,
-    distRel: ['crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm'],
-  }),
-  font: Object.freeze({
-    logicalName: 'font',
-    packagePath: AUDIT_WASM_PACKAGE_PATHS.font,
-    distRel: ['crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'],
-  }),
-});
 
 const AUDIT_CORE_DIST = Object.freeze({
   logicalName: 'core',
@@ -188,17 +164,6 @@ const AUDIT_CORE_DIST = Object.freeze({
   distRel: ['crates', 'audit-core', 'dist', 'audit_core.wasm'],
   distBrRel: ['crates', 'audit-core', 'dist', 'audit_core.wasm.br'],
 });
-
-export function auditDistWasmPath(logicalName) {
-  const spec = AUDIT_DIST_WASM[logicalName];
-  if (!spec) {
-    throw new WxBuildError(
-      `unknown audit wasm logical name "${String(logicalName)}" (expected layout/font)`,
-      'WX_BUILD_INVALID_AUDIT_WASM',
-    );
-  }
-  return path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', ...spec.distRel);
-}
 
 export function auditCoreDistWasmPath(kind = 'wasm') {
   const rel = kind === 'br' ? AUDIT_CORE_DIST.distBrRel : AUDIT_CORE_DIST.distRel;
@@ -217,6 +182,12 @@ function assertNotLegacyWasmDest(dest, label) {
     throw new WxBuildError(
       `${label}: "${dest}" is the legacy typora '${LEGACY_TYPORA_WASM_BASENAME}' (tools-only); it must never ship in a wx game package (M1460)`,
       'WX_BUILD_INVALID_WASM_URL',
+    );
+  }
+  if (isStandaloneKernelWasmPath(dest)) {
+    throw new WxBuildError(
+      `${label}: "${dest}" is the retired standalone layout/font shaper wasm (M223); the single unified core ${AUDIT_CORE_DIST.packagePath} is the only audit wasm`,
+      'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED',
     );
   }
 }
@@ -252,7 +223,6 @@ const WX_BUILD_KNOWN_GENERATED_LOWER = new Set(
   WX_BUILD_KNOWN_GENERATED.map((name) => name.toLowerCase()),
 );
 const CANONICAL_AUDIT_WASM_PATHS_LOWER = [
-  ...Object.values(AUDIT_WASM_PACKAGE_PATHS).map((q) => q.toLowerCase()),
   WX_ENTRY_AUDIT_CORE_WASM_PATHS.core.toLowerCase(),
   WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr.toLowerCase(),
 ];
@@ -1147,8 +1117,8 @@ export function launcherGameJs(plan) {
       ? WX_BUILD_WASM_SUBPACKAGE.name
       : null;
   } else if (plan && Array.isArray(plan.wasmUrls)) {
-    const hasAuditWasm = plan.wasmUrls.some((u) => u === AUDIT_WASM_PACKAGE_PATHS.layout || u === AUDIT_WASM_PACKAGE_PATHS.font
-      || u === WX_ENTRY_AUDIT_CORE_WASM_PATHS.core || u === WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr);
+    const hasAuditWasm = plan.wasmUrls.some((u) => u === WX_ENTRY_AUDIT_CORE_WASM_PATHS.core
+      || u === WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr);
     wasmSubpackageName = hasAuditWasm ? WX_BUILD_WASM_SUBPACKAGE.name : null;
   } else if (hasEngineBundle) {
     wasmSubpackageName = WX_BUILD_WASM_SUBPACKAGE.name;
@@ -1816,49 +1786,32 @@ const DEFAULT_ENGINE_ENTRY_ABS = path.join(path.dirname(fileURLToPath(import.met
 // M425：--wasm 可重复（G1）。rawSources 为空时 rawDests 走 M288 的 declared-only
 // 预置语义（包内文件必须已存在，构建后在 clean 前校验）；有源时 --wasm-out
 // 与 --wasm 按出现顺序位置配对，数量不一致直接 usage/plan 拒绝。
-function resolveAuditWasmOverride(options, logicalName) {
-  if (Object.prototype.hasOwnProperty.call(options, 'auditWasmOverrides')
-    && options.auditWasmOverrides !== undefined && options.auditWasmOverrides !== null) {
-    const overrides = options.auditWasmOverrides;
-    if (typeof overrides !== 'object' || Array.isArray(overrides)) {
-      throw new WxBuildError('options.auditWasmOverrides must be an object { core?, coreBr?, layout?, font? }', 'WX_BUILD_INVALID_AUDIT_WASM');
-    }
-    const value = overrides[logicalName];
-    if (value !== undefined) {
-      if (typeof value !== 'string' || !value.trim()) {
-        throw new WxBuildError(`options.auditWasmOverrides.${logicalName} must be a non-empty host path`, 'WX_BUILD_INVALID_AUDIT_WASM');
-      }
-      return value;
-    }
-  }
-  if (logicalName === 'layout' && Object.prototype.hasOwnProperty.call(options, 'layoutWasmPath')
-    && options.layoutWasmPath !== undefined && options.layoutWasmPath !== null) {
-    if (typeof options.layoutWasmPath !== 'string' || !options.layoutWasmPath.trim()) {
-      throw new WxBuildError('options.layoutWasmPath must be a non-empty host path', 'WX_BUILD_INVALID_AUDIT_WASM');
-    }
-    return options.layoutWasmPath;
-  }
-  if (logicalName === 'font' && Object.prototype.hasOwnProperty.call(options, 'fontWasmPath')
-    && options.fontWasmPath !== undefined && options.fontWasmPath !== null) {
-    if (typeof options.fontWasmPath !== 'string' || !options.fontWasmPath.trim()) {
-      throw new WxBuildError('options.fontWasmPath must be a non-empty host path', 'WX_BUILD_INVALID_AUDIT_WASM');
-    }
-    return options.fontWasmPath;
-  }
-  return null;
-}
-
 function hasEngineBundleIntent(options) {
   return (options.engineEntry !== undefined && options.engineEntry !== null)
     || (options.engineBundle !== undefined && options.engineBundle !== null && options.engineBundle !== false);
 }
 
-function hasLegacyAuditWasmOverride(options) {
+function legacyAuditWasmOptionKey(options) {
+  if (options.stageLegacyAuditWasm !== undefined && options.stageLegacyAuditWasm !== false) return 'stageLegacyAuditWasm';
+  if (options.stageAuditWasm === 'legacy-two-wasm' || options.stageAuditWasm === 'legacy') return 'stageAuditWasm';
+  if (options.layoutWasmPath !== undefined && options.layoutWasmPath !== null) return 'layoutWasmPath';
+  if (options.fontWasmPath !== undefined && options.fontWasmPath !== null) return 'fontWasmPath';
   if (options.auditWasmOverrides && typeof options.auditWasmOverrides === 'object' && !Array.isArray(options.auditWasmOverrides)) {
-    if (options.auditWasmOverrides.layout !== undefined || options.auditWasmOverrides.font !== undefined) return true;
+    if (options.auditWasmOverrides.layout !== undefined) return 'auditWasmOverrides.layout';
+    if (options.auditWasmOverrides.font !== undefined) return 'auditWasmOverrides.font';
   }
-  return (options.layoutWasmPath !== undefined && options.layoutWasmPath !== null)
-    || (options.fontWasmPath !== undefined && options.fontWasmPath !== null);
+  if (explicitWasmSourceBasenames(options).some((name) => isStandaloneKernelWasmPath(name))) return 'wasmSources';
+  return null;
+}
+
+function assertNoLegacyAuditWasmOption(options) {
+  const legacyKey = legacyAuditWasmOptionKey(options);
+  if (legacyKey !== null) {
+    throw new WxBuildError(
+      `options.${legacyKey} selects the retired legacy two-wasm audit staging (M223); the single unified core audit_core.wasm(+.wasm.br) is the only wasm build-wx stages`,
+      'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED',
+    );
+  }
 }
 
 function hasCoreAuditWasmOverride(options) {
@@ -1880,52 +1833,28 @@ function explicitWasmSourceBasenames(options) {
     .map((s) => path.posix.basename(s.replace(/\\/g, '/')));
 }
 
-// M186 staging policy modes:
-//   'core'            – single unified audit_core.wasm + .wasm.br twin (default)
-//   'legacy-two-wasm' – explicit legacy standalone layout + font staging
-//   'none'            – probe-only builds (no engine bundle, no explicit request)
+// M186/M223 staging policy modes:
+//   'core' – single unified audit_core.wasm + .wasm.br twin (default)
+//   'none' – probe-only builds (no engine bundle, no explicit request)
 // Default core staging triggers for engine-bundle builds (engine-entry AIR1
 // prewarm + wx-entry bootGame load the single core after audit-wasm subpackage
-// load), explicit stageAuditWasm:true / 'core', and core override options.
-// Legacy two-wasm staging requires the explicit
-// stageLegacyAuditWasm:true / stageAuditWasm:'legacy-two-wasm' / --legacy-two-wasm
-// switch, or a legacy layout/font override with no core override. It is
-// rejected fail-closed (WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE) when an
-// engine bundle is requested: the shared engine prewarm and generated launcher
-// load only the unified audit_core.wasm(+.wasm.br) pair.
-// Explicit opt-outs: stageAuditWasm === false (or legacy 'never').
+// load), explicit stageAuditWasm:true / 'core', explicit audit_core.wasm(.br)
+// --wasm basenames and core override options.
+// Explicit opt-out: stageAuditWasm === false (or 'never').
+// Retired legacy two-wasm staging options fail closed.
 function computeAuditWasmStagingMode(options) {
+  assertNoLegacyAuditWasmOption(options);
   if (options.stageAuditWasm === false || options.stageAuditWasm === 'never') return 'none';
-  if (options.stageLegacyAuditWasm === true
-    || options.stageAuditWasm === 'legacy-two-wasm'
-    || options.stageAuditWasm === 'legacy') {
-    return 'legacy-two-wasm';
-  }
-  if (options.stageAuditWasm === true || options.stageAuditWasm === 'core') {
-    if (hasLegacyAuditWasmOverride(options) && !hasCoreAuditWasmOverride(options)) return 'legacy-two-wasm';
-    return 'core';
-  }
+  if (options.stageAuditWasm === true || options.stageAuditWasm === 'core') return 'core';
   if (hasCoreAuditWasmOverride(options)) return 'core';
-  if (hasLegacyAuditWasmOverride(options)) return 'legacy-two-wasm';
-  // Explicit --wasm sources at the legacy canonical basenames
-  // (audit_layout_kernel.wasm / audit_font_shaper.wasm) are an explicit
-  // legacy two-wasm request; audit_core.wasm(.br) basenames select core mode.
   const srcNames = explicitWasmSourceBasenames(options);
   if (srcNames.includes('audit_core.wasm') || srcNames.includes('audit_core.wasm.br')) return 'core';
-  if (srcNames.includes('audit_layout_kernel.wasm') || srcNames.includes('audit_font_shaper.wasm')) return 'legacy-two-wasm';
   if (hasEngineBundleIntent(options)) return 'core';
   return 'none';
 }
 
 export function auditWasmStagingMode(options = {}) {
-  const mode = computeAuditWasmStagingMode(options);
-  if (mode === 'legacy-two-wasm' && hasEngineBundleIntent(options)) {
-    throw new WxBuildError(
-      'legacy two-wasm audit staging (--legacy-two-wasm / stageLegacyAuditWasm / legacy layout+font overrides or --wasm basenames) cannot be combined with an engine bundle (--engine-bundle / --engine-entry): the shared engine prewarm and generated launcher load only the unified audit_core.wasm + audit_core.wasm.br twin',
-      'WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE',
-    );
-  }
-  return mode;
+  return computeAuditWasmStagingMode(options);
 }
 
 export function auditWasmStagingForBuild(options = {}) {
@@ -1949,7 +1878,15 @@ function resolveCoreWasmOverride(options, key) {
   if (options.auditWasmOverrides !== undefined && options.auditWasmOverrides !== null) {
     const overrides = options.auditWasmOverrides;
     if (typeof overrides !== 'object' || Array.isArray(overrides)) {
-      throw new WxBuildError('options.auditWasmOverrides must be an object { core?, coreBr?, layout?, font? }', 'WX_BUILD_INVALID_AUDIT_WASM');
+      throw new WxBuildError('options.auditWasmOverrides must be an object { core?, coreBr? }', 'WX_BUILD_INVALID_AUDIT_WASM');
+    }
+    for (const overrideKey of Object.keys(overrides)) {
+      if (overrideKey !== 'core' && overrideKey !== 'coreBr') {
+        throw new WxBuildError(
+          `options.auditWasmOverrides.${overrideKey} is not supported (M223): only the unified core override (core/coreBr) exists; standalone layout/font wasm staging was retired`,
+          'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED',
+        );
+      }
     }
     if (overrides[key] !== undefined) {
       if (typeof overrides[key] !== 'string' || !overrides[key].trim()) {
@@ -2114,43 +2051,9 @@ function resolveAuditCoreWasmAssets(options, cwdAbs, existingAssets) {
   return { assets: staged, coreMeta };
 }
 
-function resolveLegacyAuditWasmAssets(options, cwdAbs, existingAssets) {
-  const haveLayout = existingAssets.some((a) => a.dest === AUDIT_WASM_PACKAGE_PATHS.layout);
-  const haveFont = existingAssets.some((a) => a.dest === AUDIT_WASM_PACKAGE_PATHS.font);
-  const staged = [];
-  for (const logicalName of ['layout', 'font']) {
-    if (logicalName === 'layout' && haveLayout) continue;
-    if (logicalName === 'font' && haveFont) continue;
-    const spec = AUDIT_DIST_WASM[logicalName];
-    const override = resolveAuditWasmOverride(options, logicalName);
-    const hostPath = override !== null ? path.resolve(cwdAbs, override) : auditDistWasmPath(logicalName);
-    let bytes;
-    try {
-      const stat = fs.statSync(hostPath);
-      if (!stat.isFile()) throw new WxBuildError(`audit wasm '${logicalName}' source is not a file: ${hostPath}`, 'WX_BUILD_ASSET_NOT_FOUND');
-      bytes = fs.readFileSync(hostPath);
-    } catch (e) {
-      if (e instanceof WxBuildError) throw e;
-      throw new WxBuildError(`audit wasm '${logicalName}' source not found: ${hostPath} (${e && e.message ? e.message : String(e)}); pass options.auditWasmOverrides.${logicalName} / options.stageAuditWasm=false to override`, 'WX_BUILD_ASSET_NOT_FOUND');
-    }
-    staged.push({
-      sourcePath: hostPath,
-      dest: spec.packagePath,
-      bytes,
-      logicalName,
-      auditWasm: true,
-      legacyTwoWasm: true,
-    });
-  }
-  return staged;
-}
-
 function resolveAuditWasmAssets(options, cwdAbs, existingAssets) {
   const mode = auditWasmStagingMode(options);
   if (mode === 'none') return { assets: [], auditCoreMeta: null, mode };
-  if (mode === 'legacy-two-wasm') {
-    return { assets: resolveLegacyAuditWasmAssets(options, cwdAbs, existingAssets), auditCoreMeta: null, mode };
-  }
   const { assets, coreMeta } = resolveAuditCoreWasmAssets(options, cwdAbs, existingAssets);
   return { assets, auditCoreMeta: coreMeta, mode };
 }
@@ -2306,17 +2209,21 @@ function collectWasmAssets(options, cwdAbs) {
     explicitAssets = rawSources.map((src, index) => {
       const { abs, bytes } = loadHostAssetBytes(src, cwdAbs, 'options.wasmSource (--wasm)');
       const fallback = path.basename(abs);
-      // Phase E canonical layout (M186 single core): explicit audit dist wasm
-      // passed by its canonical basename (audit_core.wasm / audit_core.wasm.br /
-      // audit_layout_kernel.wasm / audit_font_shaper.wasm) without an explicit
-      // --wasm-out lands directly in the audit-wasm subpackage; explicit custom
-      // dests keep historical main-package paths.
+      if (isStandaloneKernelWasmPath(fallback)) {
+        throw new WxBuildError(
+          `options.wasmSource (--wasm) "${src}" is a retired standalone layout/font shaper wasm (M223); the single unified core audit_core.wasm(+.wasm.br) is the only audit wasm`,
+          'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED',
+        );
+      }
+      // Phase E canonical layout (M186/M223 single core): explicit unified
+      // core wasm passed by its canonical basename (audit_core.wasm /
+      // audit_core.wasm.br) without an explicit --wasm-out lands directly in
+      // the audit-wasm subpackage; explicit custom dests keep historical
+      // main-package paths.
       let defaultDest = fallback;
       let mappedAudit = false;
       let mappedCore = false;
       const canonicalByBasename = new Map([
-        [path.posix.basename(AUDIT_WASM_PACKAGE_PATHS.layout), { dest: AUDIT_WASM_PACKAGE_PATHS.layout, core: false }],
-        [path.posix.basename(AUDIT_WASM_PACKAGE_PATHS.font), { dest: AUDIT_WASM_PACKAGE_PATHS.font, core: false }],
         [path.posix.basename(AUDIT_CORE_DIST.packagePath), { dest: AUDIT_CORE_DIST.packagePath, core: true }],
         [path.posix.basename(AUDIT_CORE_DIST.packageBrPath), { dest: AUDIT_CORE_DIST.packageBrPath, core: true }],
       ]);
@@ -2340,11 +2247,10 @@ function collectWasmAssets(options, cwdAbs) {
       };
     });
   }
-  // M1460/M1491/M186: stage canonical audit wasm not already supplied explicitly
-  // at the EXACT runtime paths (default: single audit_core.wasm + .wasm.br twin;
-  // legacy explicit: audit_layout_kernel.wasm + audit_font_shaper.wasm).
-  // Explicit --wasm assets keep their positions/dests (backward compatible);
-  // audit staging only fills missing logical slots.
+  // M1460/M1491/M186/M223: stage canonical unified core wasm not already
+  // supplied explicitly at the EXACT runtime paths (single audit_core.wasm +
+  // .wasm.br twin). Explicit --wasm assets keep their positions/dests
+  // (backward compatible); audit staging only fills missing logical slots.
   const auditStaging = resolveAuditWasmAssets(options, cwdAbs, explicitAssets);
   return {
     assets: [...explicitAssets, ...auditStaging.assets],
@@ -2496,8 +2402,6 @@ export function planWxBuild(options = {}) {
     subpackages.push({ name: WX_BUILD_ENGINE_SUBPACKAGE.name, root: WX_BUILD_ENGINE_SUBPACKAGE.root });
   }
   const hasAuditWasmAsset = wasmAssets.some((a) => a.auditWasm === true
-    || a.dest === AUDIT_WASM_PACKAGE_PATHS.layout
-    || a.dest === AUDIT_WASM_PACKAGE_PATHS.font
     || a.dest.toLowerCase() === WX_ENTRY_AUDIT_CORE_WASM_PATHS.core.toLowerCase()
     || a.dest.toLowerCase() === WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr.toLowerCase());
   if (hasAuditWasmAsset) {
@@ -2552,7 +2456,6 @@ export function planWxBuild(options = {}) {
     subpackages,
     stageAuditWasm: wasmPlan.auditWasmMode !== 'none',
     auditWasmMode: wasmPlan.auditWasmMode,
-    legacyTwoWasm: wasmPlan.auditWasmMode === 'legacy-two-wasm',
     auditCore: wasmPlan.auditCoreMeta,
     engineBundle,
     templates,
@@ -2809,10 +2712,8 @@ export function buildWxPackage(options = {}) {
       bytes = fs.readFileSync(path.join(outDir, wasmAsset.dest));
     }
     const logicalName = wasmAsset.logicalName
-      || (wasmAsset.dest === AUDIT_WASM_PACKAGE_PATHS.layout ? 'layout'
-        : wasmAsset.dest === AUDIT_WASM_PACKAGE_PATHS.font ? 'font'
-          : wasmAsset.dest === WX_ENTRY_AUDIT_CORE_WASM_PATHS.core ? 'core'
-            : wasmAsset.dest === WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr ? 'core-br' : null);
+      || (wasmAsset.dest === WX_ENTRY_AUDIT_CORE_WASM_PATHS.core ? 'core'
+        : wasmAsset.dest === WX_ENTRY_AUDIT_CORE_WASM_PATHS.coreBr ? 'core-br' : null);
     const entry = {
       logicalName,
       packagePath: wasmAsset.dest,
@@ -2828,7 +2729,6 @@ export function buildWxPackage(options = {}) {
       // historical sizing-only gating in build-wx's own package gate.
       auditWasm: wasmAsset.auditWasm === true,
       ...(wasmAsset.auditCore === true ? { auditCore: true } : {}),
-      ...(wasmAsset.legacyTwoWasm === true ? { legacyTwoWasm: true } : {}),
     };
     wasmFiles.push(entry);
   }
@@ -2850,10 +2750,7 @@ export function buildWxPackage(options = {}) {
     auditWasm: {
       stageAuditWasm: plan.stageAuditWasm === true,
       stagingMode: plan.auditWasmMode,
-      legacyTwoWasm: plan.legacyTwoWasm === true,
       corePaths: { ...WX_ENTRY_AUDIT_CORE_WASM_PATHS },
-      // legacy gate canonical paths (kept for backward-compatible manifests)
-      canonicalPaths: { ...AUDIT_WASM_PACKAGE_PATHS },
       legacyWasmBasename: LEGACY_TYPORA_WASM_BASENAME,
       legacyWasmPresent,
     },
@@ -3012,7 +2909,6 @@ export function parseBuildWxArgs(argv) {
     engineBundle: false,
     fontAssetBake: null,
     fontAssetExtraChars: null,
-    stageLegacyAuditWasm: false,
   };
   const needValue = (flag, idx) => {
     const v = argv[idx + 1];
@@ -3026,7 +2922,9 @@ export function parseBuildWxArgs(argv) {
     if (arg === '--synthetic') { options.synthetic = true; continue; }
     if (arg === '--no-gate') { options.noGate = true; continue; }
     if (arg === '--force') { options.force = true; continue; }
-    if (arg === '--legacy-two-wasm') { options.stageLegacyAuditWasm = true; continue; }
+    if (arg === '--legacy-two-wasm') {
+      throw new Error('option --legacy-two-wasm was removed (M223): the single unified core audit_core.wasm(+.wasm.br) is the only audit wasm staged');
+    }
     if (arg === '--font-asset-bake') {
       if (options.fontAssetBake === false) throw new Error('option --font-asset-bake cannot be combined with --no-font-asset-bake');
       options.fontAssetBake = true;
@@ -3079,8 +2977,7 @@ export function parseBuildWxArgs(argv) {
         if (options.appId) throw new Error('option --appid may be specified only once');
         options.appId = value;
       } else if (flag === '--wasm') {
-        // M425：--wasm 可重复（主包可同时带 audit_layout_kernel.wasm +
-        // audit_font_shaper.wasm）；单 --wasm 语义与 M288 相同。
+        // M425：--wasm 可重复；单 --wasm 语义与 M288 相同。
         options.wasmSources.push(value);
       } else if (flag === '--wasm-out') {
         // 与 --wasm 按出现顺序位置配对；仅声明包内预置路径（无 --wasm）时
@@ -3138,13 +3035,6 @@ export function parseBuildWxArgs(argv) {
   if (options.engineEntry && options.engineBundle !== false) {
     throw new Error('specify only one of --engine-entry and --engine-bundle');
   }
-  // M186 r1 P1: 引擎 bundle 的 prewarm 与生成启动器只加载统一 audit_core.wasm(.br)，
-  // --legacy-two-wasm 与 --engine-bundle/--engine-entry 的组合在 CLI 解析期即拒绝
-  // （usage error，exit 2）；planWxBuild/auditWasmStagingMode 对直接调用方同样
-  // fail-closed 抛 WX_BUILD_INVALID_LEGACY_TWO_WASM_ENGINE_BUNDLE。
-  if (options.stageLegacyAuditWasm && (options.engineBundle !== false || options.engineEntry)) {
-    throw new Error('option --legacy-two-wasm cannot be combined with --engine-bundle/--engine-entry: the engine bundle prewarm and generated launcher load only the unified audit_core.wasm + audit_core.wasm.br twin');
-  }
   if (options.wasmUrls.length > 0 && options.wasmSources.length > 0 && options.wasmUrls.length !== options.wasmSources.length) {
     throw new Error(`option --wasm-out must be given once per --wasm (got ${options.wasmUrls.length} destination(s) for ${options.wasmSources.length} source(s))`);
   }
@@ -3158,7 +3048,7 @@ export function parseBuildWxArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--site <dir>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--legacy-two-wasm] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--template-html <host.html>] [--site <dir>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
     '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
     '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
     '',
@@ -3175,25 +3065,18 @@ export function usageText() {
     'Probe assets (L3 launcher): --wasm <host-file> copies a host .wasm/.wasm.br',
     'file into the package (package path defaults to its basename; override',
     'with --wasm-out <package-path.wasm[.br]>). --wasm may be REPEATED:',
-    'passing the legacy audit_layout_kernel.wasm + audit_font_shaper.wasm',
-    'basenames selects the explicit legacy two-wasm staging at',
-    'audit-wasm/audit_layout_kernel.wasm + audit-wasm/audit_font_shaper.wasm;',
     'passing audit_core.wasm / audit_core.wasm.br selects the unified core',
     'paths audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br',
-    '(M186 single-core final form: default engine-bundle builds auto-stage',
-    'ONLY audit_core.wasm + its .wasm.br twin and validate 112 exports / 0',
-    'imports / core ABI / byte-identical br twin fail-closed in plan; legacy',
-    'two-wasm staging requires --legacy-two-wasm / stageLegacyAuditWasm:true and',
-    'is probe-only: it is rejected fail-closed when combined with an engine',
-    'bundle (--engine-bundle/--engine-entry), whose prewarm and generated',
-    'launcher load only the unified core;',
-    'audit wasm never ships in the main package) and probed by the launcher;',
-    'a single --wasm keeps the M288 semantics unchanged.',
+    '(M186/M223 single-core final form: engine-bundle builds auto-stage ONLY',
+    'audit_core.wasm + its .wasm.br twin and validate 112 exports / 0 imports /',
+    'core ABI / byte-identical br twin fail-closed in plan; the retired',
+    'standalone audit_layout_kernel.wasm / audit_font_shaper.wasm basenames are',
+    'rejected fail-closed; audit wasm never ships in the main package) and',
+    'probed by the launcher; a single --wasm keeps the M288 semantics unchanged.',
     '--wasm-out pairs positionally with --wasm and must be given the same',
     'number of times (omitting --wasm-out uses each host basename;',
-    'audit_core.wasm(.br) / audit_layout_kernel.wasm / audit_font_shaper.wasm',
-    'map to the audit-wasm subpackage, other basenames keep historical',
-    'main-package paths).',
+    'audit_core.wasm(.br) maps to the audit-wasm subpackage, other basenames',
+    'keep historical main-package paths).',
     '--font <host-file> likewise copies a host font file (default package',
     'path fonts/<basename>; override with --font-out <package-path>).',
     '--probe-font minimal (M478) is an opt-in build-time generated probe font:',
@@ -3267,9 +3150,8 @@ export function usageText() {
     'cleaned or written. With an engine bundle the main launcher loads the',
     'audit-engine subpackage (auto-executed bundle) and the audit-wasm',
     'subpackage (canonical staged single unified core audit_core.wasm +',
-    'audit_core.wasm.br; legacy audit_layout_kernel.wasm +',
-    'audit_font_shaper.wasm two-wasm staging is not supported with an engine',
-    'bundle and fails closed at plan/CLI time), runs the shared',
+    'audit_core.wasm.br; standalone layout/font shaper wasm is retired and',
+    'rejected fail-closed), runs the shared',
     'AIR1 engine-level zero-template boot prewarm (bootWxAuditEngine:',
     'wx-wasm-loader audit-core profile single instantiation of the',
     '112-export unified core; plain .wasm first, .wasm.br twin fallback,',
@@ -3293,7 +3175,6 @@ export function usageText() {
     '  audit-engine/game.js (only with --engine-entry/--engine-bundle; shared',
     '  AIR1 engine bundle, auto-executed on wx.loadSubpackage)',
     '  audit-wasm/audit_core.wasm + audit-wasm/audit_core.wasm.br',
-    '  (legacy explicit only: audit_layout_kernel.wasm + audit_font_shaper.wasm)',
     '  (+ audit-wasm/game.js marker; canonical audit wasm paths, never main)',
     '  games/<id>/package.bin (AIR1 bytes, uncompressed) + games/<id>/game.js +',
     '  games/<id>/template.html (baked AIR1 HTML document; synthetic default or',
@@ -3361,7 +3242,6 @@ export function runCli(argv, io = {}) {
       siteDir: opts.siteDir || undefined,
       fontAssetBake: opts.fontAssetBake === null ? undefined : opts.fontAssetBake,
       fontAssetExtraChars: opts.fontAssetExtraChars || undefined,
-      stageLegacyAuditWasm: opts.stageLegacyAuditWasm === true ? true : undefined,
       engineEntry: opts.engineEntry || undefined,
       engineBundle: opts.engineBundle === false ? undefined : opts.engineBundle,
       outDir: opts.outDir || DEFAULT_OUT_DIR,
@@ -3393,7 +3273,7 @@ export function runCli(argv, io = {}) {
   } catch (e) {
     if (e instanceof WxBuildError) {
       stderr.write(`[wx-build] build error [${e.code}]: ${e.message}\n`);
-      return e.code && String(e.code).startsWith('WX_BUILD_INVALID') ? EXIT_USAGE_ERROR : EXIT_BUILD_FAILED;
+      return e.code && (String(e.code).startsWith('WX_BUILD_INVALID') || e.code === 'WX_BUILD_STANDALONE_KERNEL_WASM_UNSUPPORTED') ? EXIT_USAGE_ERROR : EXIT_BUILD_FAILED;
     }
     if (e instanceof Error && (e.code === 'ENOENT' || e.code === 'ENOTDIR' || e.code === 'EACCES')) {
       stderr.write(`[wx-build] input error [${e.code}]: ${e.message}\n`);
