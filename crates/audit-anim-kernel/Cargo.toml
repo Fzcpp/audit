@@ -1,0 +1,35 @@
+[package]
+name = "audit-anim-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Audit animation/transition sampling kernel (core ABI v2 Phase 6/4d): air_anim_* namespace, UST1 animations side table + KEY1 keyframes blob decoders, sampleAnimatedStyle/sampleTransitionTrack/createTransitionRegistry semantics"
+
+[workspace]
+
+[lib]
+name = "audit_anim_kernel"
+# cdylib: standalone dist/audit_anim_kernel.wasm; rlib: linked into audit-core later.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The `air_anim_*` wasm C ABI export module is on by default for standalone
+# builds; when the crate is linked as an rlib into a unified core, the core
+# can turn it off (the namespace surface stays available through core_embed).
+default = ["wasm-abi"]
+wasm-abi = []
+
+[dependencies]
+# UST1 codec only (default-features = false keeps the ust1_* test-harness wasm
+# ABI out of any linked cdylib). The CSS value parser is reused by source
+# path in lib.rs from `crates/audit-style-kernel/src/values.rs` instead of a
+# path dependency: linking the style kernel rlib would leak its 15
+# `air_style_*` #[no_mangle] exports into this crate's standalone wasm.
+audit-ust1 = { path = "../audit-ust1", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
