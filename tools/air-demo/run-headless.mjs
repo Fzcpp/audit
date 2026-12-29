@@ -31,6 +31,8 @@
  *     [--timeout-ms <ms>]          (default 20000 overall boot/frame wait; per-CDP-call timeout 10000)
  *     [--keep-profile]             (keep temp Chrome profile for debugging; cleaned by default)
  *     [--no-font]                  (disable optional font loading -> boxes-only sample)
+ *     [--legacy-wasm]              (LEGACY opt-in: boot the standalone layout/shaper wasm path;
+ *                                  default is the unified audit_core.wasm(.br) + unifiedCore)
  *     [--dump-dom]                 (strict evidence cross-check: CDP outerHTML + native --dump-dom)
  *     [--ignore-browser-locks]     (skip .team lock/slot guard; for tests only)
  *
@@ -182,6 +184,14 @@ export function buildChromeArgs(options = {}) {
   return args;
 }
 
+export function buildHeadlessPageUrl(url, options = {}) {
+  const query = [];
+  if (options.disableFont) query.push('disableFont=1');
+  if (options.legacyWasm) query.push('legacy-wasm=1');
+  if (query.length === 0) return url;
+  return url + (String(url).includes('?') ? '&' : '?') + query.join('&');
+}
+
 export function parseRunnerArgs(argv = process.argv.slice(2)) {
   const options = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -195,6 +205,7 @@ export function parseRunnerArgs(argv = process.argv.slice(2)) {
       case '--timeout-ms': options.timeoutMs = Number(next()); break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--no-font': options.disableFont = true; break;
+      case '--legacy-wasm': options.legacyWasm = true; break;
       case '--dump-dom': options.dumpDom = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--help':
@@ -216,6 +227,7 @@ export function formatRunnerHelp() {
     '  --timeout-ms <ms>        Wait budget for frames/readiness (default: 20000)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --no-font                Disable optional text label rendering',
+    '  --legacy-wasm            Legacy opt-in: boot the standalone layout/shaper wasm path (default: unified audit_core.wasm(.br))',
     '  --dump-dom               Strict cross-check of hidden evidence (CDP outerHTML + native --dump-dom)',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
     'Exit codes: 0 = smoke gate PASS, 1 = FAIL (fail-closed).',
@@ -744,7 +756,7 @@ export async function captureInChrome(options, deps = {}) {
     await cdp.send('Log.enable', {}, sessionId);
     await cdp.send('Emulation.setDeviceMetricsOverride', { width: 800, height: 600, deviceScaleFactor: 1, mobile: false }, sessionId);
 
-    const pageUrl = options.url + (options.disableFont ? (options.url.includes('?') ? '&' : '?') + 'disableFont=1' : '');
+    const pageUrl = buildHeadlessPageUrl(options.url, options);
     await cdp.send('Page.navigate', { url: pageUrl }, sessionId);
 
     const bootDeadline = Date.now() + timeoutMs;
@@ -1094,7 +1106,7 @@ export async function runHeadlessDemo(options = {}, deps = {}) {
     // Native `--dump-dom` second pass (see runDumpDomPass notes): strict
     // cross-check of its embedded evidence against the captured state.
     if (options.dumpDom && !deps.captureFn) {
-      const dump = await runDumpDomPass({ chromePath: chromeResolution.path, url }, deps);
+      const dump = await runDumpDomPass({ chromePath: chromeResolution.path, url: buildHeadlessPageUrl(url, resolvedOpts) }, deps);
       if (!dump.ok) {
         captured.pageErrors = [...(captured.pageErrors || []), `dump-dom pass failed: ${dump.reason}`];
       } else {
