@@ -206,6 +206,12 @@
  * -> diagnostics. M765: with a `snapshot`-capable composite hook and backdrop-blur items, the draw runs in
  * segments (`planBackdropDrawSegments`) and each backdrop segment's snapshot/present runs at its paint
  * position, before the trailing subtree segment draws.
+ * Frame orchestration streamlining (M25): clean frames reuse the committed provider snapshot object and an
+ * instance-scoped text-scan scratch (no per-frame snapshot object/Set/stack allocations); render-only frames
+ * skip the no-op style/layout phase helpers, dirty-batch expansion and unused clock probes, and reuse the
+ * plan-derived diagnostics (rendered runs / glyph count) computed on the build frame. A build frame samples
+ * the frame clock once (`planTimeMs`) for both animation and transition sampling. Dirty/plan-reuse semantics
+ * and diagnostics fields are unchanged.
  * Timing is only recorded when a `now()` function is injected; without it timing fields stay explicit null.
  * Every frame runs inside a fail-closed guard: a throwing dependency is recorded on `diagnostics.error` /
  * `errorCount`, the previous frame plan remains intact, dirty state is preserved for retry, and renderFrame
@@ -1007,6 +1013,12 @@ function nodeLayoutFingerprint(node, record, resolver) {
 }
 
 const EMPTY_TEXTURE_BINDINGS = Object.freeze({});
+// M25: shared read-only results for clean/render-only frame fast paths so a frame
+// that skips style/layout does not allocate replacement outcome objects/arrays.
+const EMPTY_FRAME_LIST = Object.freeze([]);
+const NO_STYLE_OUTCOME = Object.freeze({ via: 'none', result: null });
+const NO_LAYOUT_PLAN = Object.freeze({ layoutNeeded: false, updates: null });
+const LAYOUT_PLAN_REQUIRED = Object.freeze({ layoutNeeded: true, updates: null });
 const WHITESPACE_CODE_POINTS = new Set([9, 10, 13, 32, 0xa0]);
 
 function glyphCodePointOf(glyph) {
@@ -2120,10 +2132,14 @@ export function createAirRuntime(deps) {
   }
 
   function stickyScrollController() {
-    const candidates = [deps.scrollController, deps.scrollCoordinator, deps.scrollModel, deps.scrollContainer];
-    for (const candidate of candidates) {
-      if (candidate && typeof candidate === 'object') return candidate;
-    }
+    const direct = deps.scrollController;
+    if (direct && typeof direct === 'object') return direct;
+    const coordinator = deps.scrollCoordinator;
+    if (coordinator && typeof coordinator === 'object') return coordinator;
+    const model = deps.scrollModel;
+    if (model && typeof model === 'object') return model;
+    const container = deps.scrollContainer;
+    if (container && typeof container === 'object') return container;
     return null;
   }
 
@@ -2255,6 +2271,10 @@ export function createAirRuntime(deps) {
   // nested sticky subtrees ride together. Returns null when nothing sticks
   // (legacy byte-identical frames).
   function computeStickyDisplacements(viewport) {
+    // M25: nothing adopted in the layout side band and no provider configured —
+    // return before allocating the discovery map every frame.
+    const hasProvider = typeof deps.stickyOf === 'function' || typeof deps.getSticky === 'function';
+    if (!stickyMetaMap && !hasProvider) return null;
     const discovered = new Map();
     if (stickyMetaMap) {
       for (const [node, meta] of stickyMetaMap) discovered.set(node, meta);
@@ -2263,7 +2283,6 @@ export function createAirRuntime(deps) {
     // walking the subtree looking for provider metadata. Bounded by the same
     // subtree walk layoutBoxes uses elsewhere; only runs when a provider is
     // configured and the side band was empty.
-    const hasProvider = typeof deps.stickyOf === 'function' || typeof deps.getSticky === 'function';
     if (hasProvider && discovered.size === 0 && root && typeof root === 'object') {
       const stack = [root];
       const seen = new Set();
@@ -3244,17 +3263,17 @@ export function createAirRuntime(deps) {
 
   function providerVersionToken(provider) {
     if (!provider || (typeof provider !== 'object' && typeof provider !== 'function')) return '';
-    const parts = [];
+    let out = '';
     try {
       for (const key of ['version', 'revision', 'generation']) {
         const raw = provider[key];
-        if (typeof raw === 'number' && Number.isFinite(raw)) parts.push(`${key}:${raw}`);
-        else if (typeof raw === 'string' && raw.length <= 64) parts.push(`${key}:${raw}`);
+        if (typeof raw === 'number' && Number.isFinite(raw)) out += `${out ? ',' : ''}${key}:${raw}`;
+        else if (typeof raw === 'string' && raw.length <= 64) out += `${out ? ',' : ''}${key}:${raw}`;
       }
     } catch (_providerVersionError) {
       return 'opaque';
     }
-    return parts.join(',');
+    return out;
   }
 
   // M1417: opt-in version token for the render-plan provider bundle (box extras,
@@ -3289,30 +3308,18 @@ export function createAirRuntime(deps) {
     };
   }
 
-  function planProviderIdentitiesMatch(cached, current) {
-    return Boolean(cached && current)
-      && cached.boxExtras === current.boxExtras
-      && cached.backgroundLayers === current.backgroundLayers
-      && cached.pseudoBackgroundLayers === current.pseudoBackgroundLayers
-      && cached.pseudoBoxExtras === current.pseudoBoxExtras
-      && cached.pseudoElements === current.pseudoElements
-      && cached.providerVersionSource === current.providerVersionSource;
-  }
-
-  function snapshotProviderInputs() {
-    return {
-      layoutEngine: deps.layoutEngine,
-      layoutTree: deps.layoutTree,
-      fontEngine: deps.fontEngine,
-      measureText: deps.measureText,
-      textLayout: deps.textLayout,
-      textRunsProvider: deps.textRunsProvider,
-      layoutEngineVersion: providerVersionToken(deps.layoutEngine),
-      fontEngineVersion: providerVersionToken(deps.fontEngine),
-      measureTextVersion: providerVersionToken(deps.measureText),
-      textLayoutVersion: providerVersionToken(deps.textLayout),
-      textRunsProviderVersion: providerVersionToken(deps.textRunsProvider),
-    };
+  // M25: allocation-free identity check against the cached plan provider bundle.
+  function cachedPlanProviderIdentitiesMatch() {
+    const cached = cachedPlanProviderIdentities;
+    if (!cached) return false;
+    return cached.boxExtras === boxExtrasProvider
+      && cached.backgroundLayers === backgroundLayersProvider
+      && cached.pseudoBackgroundLayers === pseudoBackgroundLayersProvider
+      && cached.pseudoBoxExtras === (typeof deps.pseudoBoxExtrasOf === 'function' ? deps.pseudoBoxExtrasOf : null)
+      && cached.pseudoElements === (deps.pseudoElements === undefined ? null : deps.pseudoElements)
+      && cached.providerVersionSource === (typeof deps.getRenderPlanProviderVersion === 'function'
+        ? deps.getRenderPlanProviderVersion
+        : null);
   }
 
   function providerInputsMatch(snapshot, current) {
@@ -3330,8 +3337,56 @@ export function createAirRuntime(deps) {
       && snapshot.textRunsProviderVersion === current.textRunsProviderVersion;
   }
 
+  // M25: compare the live provider bindings/version tokens against the committed
+  // snapshot without allocating a fresh snapshot object on every unchanged frame;
+  // only a binding or version change materialises a new immutable snapshot (so a
+  // cached plan's snapshot reference stays intact).
+  function refreshProviderInputSnapshot() {
+    const layoutEngineInput = deps.layoutEngine;
+    const layoutTreeInput = deps.layoutTree;
+    const fontEngineInput = deps.fontEngine;
+    const measureTextInput = deps.measureText;
+    const textLayoutInput = deps.textLayout;
+    const textRunsProviderInput = deps.textRunsProvider;
+    const layoutEngineVersion = providerVersionToken(layoutEngineInput);
+    const fontEngineVersion = providerVersionToken(fontEngineInput);
+    const measureTextVersion = providerVersionToken(measureTextInput);
+    const textLayoutVersion = providerVersionToken(textLayoutInput);
+    const textRunsProviderVersion = providerVersionToken(textRunsProviderInput);
+    const previous = providerInputSnapshot;
+    if (previous
+      && previous.layoutEngine === layoutEngineInput
+      && previous.layoutTree === layoutTreeInput
+      && previous.fontEngine === fontEngineInput
+      && previous.measureText === measureTextInput
+      && previous.textLayout === textLayoutInput
+      && previous.textRunsProvider === textRunsProviderInput
+      && previous.layoutEngineVersion === layoutEngineVersion
+      && previous.fontEngineVersion === fontEngineVersion
+      && previous.measureTextVersion === measureTextVersion
+      && previous.textLayoutVersion === textLayoutVersion
+      && previous.textRunsProviderVersion === textRunsProviderVersion) {
+      return false;
+    }
+    providerInputSnapshot = {
+      layoutEngine: layoutEngineInput,
+      layoutTree: layoutTreeInput,
+      fontEngine: fontEngineInput,
+      measureText: measureTextInput,
+      textLayout: textLayoutInput,
+      textRunsProvider: textRunsProviderInput,
+      layoutEngineVersion,
+      fontEngineVersion,
+      measureTextVersion,
+      textLayoutVersion,
+      textRunsProviderVersion,
+    };
+    return true;
+  }
+
   bindProviderInputs();
-  let providerInputSnapshot = snapshotProviderInputs();
+  let providerInputSnapshot = null;
+  refreshProviderInputSnapshot();
 
   const diagnostics = createDiagnosticsCollector({
     publish: typeof deps.publishDiagnostics === 'function' ? deps.publishDiagnostics : null,
@@ -3400,6 +3455,10 @@ export function createAirRuntime(deps) {
   let cachedProviderSnapshot = null;
   let cachedPlanProviderVersion = null;
   let cachedPlanProviderIdentities = null;
+  // M25: plan-derived diagnostics (rendered runs / glyph count) are identical for
+  // a plan-reuse frame, so they are computed on the build frame and reused.
+  let cachedPlanRenderedRuns = null;
+  let cachedPlanDrawnGlyphs = 0;
   let planBuilds = 0;
   let planReuses = 0;
   // M745: this frame's viewport + adopted pseudo boxes for clip resolution
@@ -3617,25 +3676,52 @@ export function createAirRuntime(deps) {
   }
 
   // M1275: flat [node, text, node, text, ...] snapshot over every laid-out text node.
-  // Bounded/cycle-safe like layoutBoxes()'s subtree walk.
+  // Bounded/cycle-safe like layoutBoxes()'s subtree walk. M25: the walk reuses an
+  // instance-scoped stack/seen scratch that is cleared before returning so a scan
+  // on every clean frame does not allocate (or retain) a fresh Set/stack per frame;
+  // a nested scan falls back to fresh locals.
+  const textScanStack = [];
+  const textScanSeen = new Set();
+  let textScanInFlight = false;
   function scanTextContents() {
     const entries = [];
     if (!root || typeof root !== 'object') return entries;
-    const seen = new Set();
-    const stack = [root];
-    let guard = 0;
-    while (stack.length > 0 && guard <= 200000) {
-      guard += 1;
-      const node = stack.pop();
-      if (!node || typeof node !== 'object' || seen.has(node)) continue;
-      seen.add(node);
-      if (looksLikeTextNode(node)) {
-        entries.push(node, nodeTextContent(node));
-        continue;
+    let stack;
+    let seen;
+    let ownsScratch = false;
+    if (textScanInFlight) {
+      stack = [root];
+      seen = new Set();
+    } else {
+      textScanInFlight = true;
+      ownsScratch = true;
+      stack = textScanStack;
+      seen = textScanSeen;
+      stack.length = 0;
+      seen.clear();
+      stack.push(root);
+    }
+    try {
+      let guard = 0;
+      while (stack.length > 0 && guard <= 200000) {
+        guard += 1;
+        const node = stack.pop();
+        if (!node || typeof node !== 'object' || seen.has(node)) continue;
+        seen.add(node);
+        if (looksLikeTextNode(node)) {
+          entries.push(node, nodeTextContent(node));
+          continue;
+        }
+        const children = childNodesOf(node);
+        if (children) {
+          for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+        }
       }
-      const children = childNodesOf(node);
-      if (children) {
-        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    } finally {
+      if (ownsScratch) {
+        stack.length = 0;
+        seen.clear();
+        textScanInFlight = false;
       }
     }
     return entries;
@@ -3697,6 +3783,8 @@ export function createAirRuntime(deps) {
     cachedDrawPlan = drawPlan;
     cachedFullPacked = packed;
     cachedDrawPacked = drawPacked;
+    cachedPlanRenderedRuns = null;
+    cachedPlanDrawnGlyphs = 0;
     cachedViewport = {
       width: viewport.width,
       height: viewport.height,
@@ -3730,6 +3818,8 @@ export function createAirRuntime(deps) {
     cachedProviderSnapshot = null;
     cachedPlanProviderVersion = null;
     cachedPlanProviderIdentities = null;
+    cachedPlanRenderedRuns = null;
+    cachedPlanDrawnGlyphs = 0;
   }
 
   // M1400: a render-only frame reuses the cached plan only when every plan input is
@@ -3759,7 +3849,7 @@ export function createAirRuntime(deps) {
     const versionedPlan = providerVersion !== null
       && cachedPlanProviderVersion !== null
       && providerVersion === cachedPlanProviderVersion
-      && planProviderIdentitiesMatch(cachedPlanProviderIdentities, snapshotPlanProviderIdentities());
+      && cachedPlanProviderIdentitiesMatch();
     const providerChannelsActive = Boolean(
       boxExtrasProvider
       || backgroundLayersProvider
@@ -3956,7 +4046,7 @@ export function createAirRuntime(deps) {
         adoptStyleResult(result);
         return { via: 'resolveDirty', result };
       }
-      return { via: 'none', result: null };
+      return NO_STYLE_OUTCOME;
     }
     if (frameDirtyRecords.length > 0) {
       if (typeof styleResolver.resolveDirty === 'function') {
@@ -3966,9 +4056,9 @@ export function createAirRuntime(deps) {
       }
       // A full-tree style map would be stale after a dirty batch; fall back to per-node lookup.
       resolvedStyles = null;
-      return { via: 'none', result: null };
+      return NO_STYLE_OUTCOME;
     }
-    return { via: 'none', result: null };
+    return NO_STYLE_OUTCOME;
   }
 
   // M1493: decide whether a style pass requires layoutTree. A full/incremental
@@ -3980,7 +4070,7 @@ export function createAirRuntime(deps) {
   function resolveLayoutPlanForStyle(styleOutcome, baselineNeeded, frameDirtyRecords, viewport, styleDirtyFlag) {
     if (styleOutcome.via === 'resolveTree') {
       refreshLayoutFingerprintsFromStyles(styleOutcome.result && styleOutcome.result.styles);
-      return { layoutNeeded: true, updates: null };
+      return LAYOUT_PLAN_REQUIRED;
     }
     if (styleOutcome.via === 'resolveDirty') {
       const impact = evaluateDirtyLayoutFingerprints(styleOutcome);
@@ -3991,7 +4081,7 @@ export function createAirRuntime(deps) {
         || !layoutViewportMatches(viewport);
       return { layoutNeeded, updates: impact.trusted ? impact.updates : null };
     }
-    return { layoutNeeded: baselineNeeded || styleDirtyFlag === true, updates: null };
+    return baselineNeeded || styleDirtyFlag === true ? LAYOUT_PLAN_REQUIRED : NO_LAYOUT_PLAN;
   }
 
   function runLayoutPass(viewport, timestamp, frameDirtyNodes, setPhase) {
@@ -4133,7 +4223,7 @@ export function createAirRuntime(deps) {
       const { frameDirtyNodes, frameDirtyRecords } = buildExpandedDirtyBatch(viewport, timestamp);
       frameResolveOptions = { viewport, timestamp };
       let phase = 'style';
-      let styleOutcome = { via: 'none', result: null };
+      let styleOutcome = NO_STYLE_OUTCOME;
       let styleResolved = false;
       let layoutRan = false;
       let layoutNeeded = false;
@@ -4177,11 +4267,11 @@ export function createAirRuntime(deps) {
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
-    const nextProviderInputs = snapshotProviderInputs();
-    if (!providerInputsMatch(providerInputSnapshot, nextProviderInputs)) {
-      // M1400 review fix (P1-1): a replaced text/layout/measure provider invalidates any
-      // cached plan and forces a rebuild that consumes the new bindings.
-      providerInputSnapshot = nextProviderInputs;
+    if (refreshProviderInputSnapshot()) {
+      // M1400 review fix (P1-1): a replaced text/layout/measure provider (or a bumped
+      // provider version token) invalidates any cached plan and forces a rebuild that
+      // consumes the new bindings. An unchanged frame reuses the committed snapshot
+      // object instead of allocating a fresh comparison snapshot every frame.
       bindProviderInputs({ preserveLayoutTree: true });
       clearLayoutFingerprints();
       clearCachedPlan();
@@ -4209,13 +4299,19 @@ export function createAirRuntime(deps) {
       styleDirty,
       layoutDirty,
       renderOnly: renderOnlyDirty,
-      dirtyRecords: new Map(dirtyNodes),
+      // M25: a frame entering with no queued dirty records carries nothing to restore
+      // on failure; only a non-empty entry snapshot is materialised.
+      dirtyRecords: dirtyNodes.size > 0 ? new Map(dirtyNodes) : null,
     };
     diagnostics.beginFrame();
-    frameBoxExtrasCache = new Map();
-    framePseudoBoxExtrasCache = new Map();
-    frameBackgroundLayersCache = new Map();
-    framePseudoBackgroundLayersCache = new Map();
+    // M25: per-frame provider caches only exist when their provider is wired; a
+    // plain runtime (no extras/background/pseudo providers) skips four Map
+    // allocations per rendered frame. Provider results are still cached per node
+    // when the channel is active (read* providers treat a null cache as uncached).
+    frameBoxExtrasCache = boxExtrasProvider ? new Map() : null;
+    framePseudoBoxExtrasCache = typeof deps.pseudoBoxExtrasOf === 'function' ? new Map() : null;
+    frameBackgroundLayersCache = backgroundLayersProvider ? new Map() : null;
+    framePseudoBackgroundLayersCache = pseudoBackgroundLayersProvider ? new Map() : null;
     invalidateFrameSideTables();
     let phase = 'viewport';
     frameActive = true;
@@ -4223,39 +4319,59 @@ export function createAirRuntime(deps) {
       const viewport = readViewport();
       lastViewport = viewport;
       frameClipViewport = viewport;
-      const { frameDirtyNodes, frameDirtyRecords } = buildExpandedDirtyBatch(viewport, timestamp);
-      frameResolveOptions = { viewport, timestamp };
-      const layoutT0 = readNow();
+      // M25 render-only fast path: a render-only frame provably skips style
+      // resolution and layout (clean flags, no queued dirty records, adopted
+      // layout), so the no-op style/layout outcome objects and the dirty-batch
+      // expansion arrays are shared constants instead of per-frame allocations.
       const renderOnlyFrame = frameState.renderOnly
         && !frameState.fullResolve
         && !frameState.styleDirty
         && !frameState.layoutDirty
-        && frameDirtyRecords.length === 0
+        && dirtyNodes.size === 0
         && typeof layoutOfFn === 'function'
         && hasRenderedOnce;
-
-      phase = 'style';
-      const styleOutcome = resolveStylePhase(viewport, timestamp, frameState.fullResolve, frameDirtyRecords, frameDirtyNodes);
-      const baselineLayoutNeeded = frameState.fullResolve || frameState.layoutDirty || typeof layoutOfFn !== 'function';
-      const layoutPlan = resolveLayoutPlanForStyle(
-        styleOutcome,
-        baselineLayoutNeeded,
-        frameDirtyRecords,
-        viewport,
-        frameState.styleDirty,
-      );
-      const layoutNeeded = layoutPlan.layoutNeeded;
+      let frameDirtyNodes;
+      let frameDirtyRecords;
+      if (renderOnlyFrame) {
+        frameDirtyNodes = EMPTY_FRAME_LIST;
+        frameDirtyRecords = EMPTY_FRAME_LIST;
+      } else {
+        const expanded = buildExpandedDirtyBatch(viewport, timestamp);
+        frameDirtyNodes = expanded.frameDirtyNodes;
+        frameDirtyRecords = expanded.frameDirtyRecords;
+      }
+      frameResolveOptions = { viewport, timestamp };
+      // M25: the layout timer only matters when layout can run; a render-only frame
+      // never runs layout (layoutNeeded stays false below), so its clock read is skipped.
+      const layoutT0 = renderOnlyFrame ? null : readNow();
+      let layoutNeeded = false;
+      let layoutUpdates = null;
+      if (!renderOnlyFrame) {
+        phase = 'style';
+        const styleOutcome = resolveStylePhase(viewport, timestamp, frameState.fullResolve, frameDirtyRecords, frameDirtyNodes);
+        const baselineLayoutNeeded = frameState.fullResolve || frameState.layoutDirty || typeof layoutOfFn !== 'function';
+        const layoutPlan = resolveLayoutPlanForStyle(
+          styleOutcome,
+          baselineLayoutNeeded,
+          frameDirtyRecords,
+          viewport,
+          frameState.styleDirty,
+        );
+        layoutNeeded = layoutPlan.layoutNeeded;
+        layoutUpdates = layoutPlan.updates;
+      }
 
       if (layoutNeeded) {
         runLayoutPass(viewport, timestamp, frameDirtyNodes, (nextPhase) => { phase = nextPhase; });
       }
-      commitLayoutFingerprintUpdates(layoutPlan.updates);
+      if (layoutUpdates !== null) commitLayoutFingerprintUpdates(layoutUpdates);
 
       const layoutMs = layoutNeeded ? elapsed(layoutT0) : null;
 
       phase = 'build';
       const planTimeMs = resolveFrameTimestampMs(timestamp);
-      const animOriginMs = Number.isFinite(Number(deps.animationStartMs)) ? Number(deps.animationStartMs) : 0;
+      const animOriginRaw = Number(deps.animationStartMs);
+      const animOriginMs = Number.isFinite(animOriginRaw) ? animOriginRaw : 0;
       frameTracking.originMs = animOriginMs;
       frameTracking.elapsedMs = planTimeMs !== null ? planTimeMs - animOriginMs : 0;
       frameTracking.runningCount = 0;
@@ -4323,7 +4439,10 @@ export function createAirRuntime(deps) {
           pseudoElements: deps.pseudoElements,
           pseudoBoxExtrasOf: typeof deps.pseudoBoxExtrasOf === 'function' ? readPseudoBoxExtras : undefined,
           keyframesOf: keyframesProvider === null || keyframesProvider === undefined ? undefined : keyframesProvider,
-          animationTimeMs: resolveFrameTimestampMs(timestamp) !== null ? resolveFrameTimestampMs(timestamp) : undefined,
+          // M25: reuse the frame's single clock sample (`planTimeMs`) instead of
+          // resolving the timestamp a second time (which read now() twice and could
+          // diverge from transitionTimeMs / frameTracking).
+          animationTimeMs: planTimeMs !== null ? planTimeMs : undefined,
           animationStartMs: deps.animationStartMs,
           animationStyleOf: animationStyleProvider || undefined,
           animationPauseEntryOf: trackAnimations
@@ -4339,7 +4458,7 @@ export function createAirRuntime(deps) {
         // `air-render` must not draw BACKDROP_BLUR items as textured quads: they are composite-pass
         // inputs. Pack the renderer draw view (unchanged when the plan has no backdrop-blur item) and
         // keep the full plan for the composite hook.
-        const planGroupsForDraw = Array.isArray(plan.groups) ? plan.groups : [];
+        const planGroupsForDraw = Array.isArray(plan.groups) ? plan.groups : EMPTY_FRAME_LIST;
         drawPlan = hookOwnsGroupContent && planGroupsForDraw.length > 0
           ? createDrawRenderPlan(plan, { excludeGroupContent: true })
           : createDrawRenderPlan(plan);
@@ -4363,10 +4482,13 @@ export function createAirRuntime(deps) {
       const buildMs = elapsed(buildT0);
 
       phase = 'upload';
-      const uploadT0 = readNow();
       let uploadStats = null;
       let uploadMeasured = false;
+      let uploadT0 = null;
       if (textureManager) {
+        // M25: the upload phase clock read is only meaningful when an upload
+        // channel exists; a runtime without one leaves uploadMs null as before.
+        uploadT0 = readNow();
         uploadMeasured = true;
         if (typeof textureManager.sync === 'function') {
           uploadStats = textureManager.sync(plan, { viewport, packed, timestamp });
@@ -4395,8 +4517,10 @@ export function createAirRuntime(deps) {
       // M1474: expose plan group descriptors (`plan.groups`: blendMode /
       // mixBlendMode keyword, group opacity, isolated flag, full-plan item
       // range) on every composite/snapshot ctx when the plan has groups.
-      const planGroups = Array.isArray(plan.groups) ? plan.groups : [];
-      const compositeCtx = { viewport, plan, packed, timestamp };
+      const planGroups = Array.isArray(plan.groups) ? plan.groups : EMPTY_FRAME_LIST;
+      // M25: no composite hook and no plan groups means the composite ctx is never
+      // read; only materialise it for the legacy present / snapshot / group paths.
+      const compositeCtx = composite || planGroups.length > 0 ? { viewport, plan, packed, timestamp } : null;
       if (planGroups.length > 0) {
         compositeCtx.groups = planGroups;
         // M1474: group-FBO execution inputs. `applyGroups(ctx)` consumes the
@@ -4414,7 +4538,9 @@ export function createAirRuntime(deps) {
         );
       }
       phase = 'draw';
-      const drawT0 = readNow();
+      // M25: the draw-phase clock read is only consumed when a renderer exists
+      // (drawMs falls back to null without one).
+      const drawT0 = renderer ? readNow() : null;
       let drawStats = null;
       let frameInstanceCount = drawPacked ? drawPacked.instanceCount : 0;
       let drawCallsTotal = 0;
@@ -4696,18 +4822,36 @@ export function createAirRuntime(deps) {
       } else if (drawStats && Number.isInteger(drawStats.textureUploads) && drawStats.textureUploads >= 0) {
         textureUploads = drawStats.textureUploads;
       }
-      const renderedRuns = buildRenderedRuns(plan);
-      const drawnGlyphs = countGlyphItems(plan);
-      if (drawStats && typeof drawStats.nonBlankAlphaRatio === 'number' && Number.isFinite(drawStats.nonBlankAlphaRatio)) {
-        diagnostics.setCounts({ nonBlankAlphaRatio: drawStats.nonBlankAlphaRatio });
+      // M25: a plan-reuse frame reproduces the cached plan content, so its
+      // plan-derived diagnostics mirrors (rendered runs / glyph count) are computed
+      // on the build frame and reused instead of re-walking and re-sorting the plan
+      // every render-only frame. A plan rebuild recomputes and refreshes them.
+      let renderedRuns;
+      let drawnGlyphs;
+      if (reuseCachedPlan && cachedPlanRenderedRuns !== null) {
+        renderedRuns = cachedPlanRenderedRuns;
+        drawnGlyphs = cachedPlanDrawnGlyphs;
+      } else {
+        renderedRuns = buildRenderedRuns(plan);
+        drawnGlyphs = countGlyphItems(plan);
+        if (cachedPlan !== null) {
+          cachedPlanRenderedRuns = renderedRuns;
+          cachedPlanDrawnGlyphs = drawnGlyphs;
+        }
       }
-      diagnostics.setCounts({
+      // M25: one setCounts call per frame (the previous split call re-sanitized the
+      // stored renderedRuns inside getCounts for every frame carrying an alpha ratio).
+      const frameCounts = {
         drawnBoxes: plan.boxes.length,
         drawnTextRuns: plan.textRuns.length,
         drawnGlyphs,
         drawCalls,
         renderedRuns,
-      });
+      };
+      if (drawStats && typeof drawStats.nonBlankAlphaRatio === 'number' && Number.isFinite(drawStats.nonBlankAlphaRatio)) {
+        frameCounts.nonBlankAlphaRatio = drawStats.nonBlankAlphaRatio;
+      }
+      diagnostics.setCounts(frameCounts);
       const frameMs = elapsed(frameStart);
       diagnostics.endFrame({
         frameMs,
@@ -4774,9 +4918,11 @@ export function createAirRuntime(deps) {
       fullResolve = fullResolve || frameState.fullResolve;
       styleDirty = true;
       layoutDirty = true;
-      for (const [node, mask] of frameState.dirtyRecords) {
-        const restoreMask = mask === undefined ? null : mask;
-        dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), restoreMask));
+      if (frameState.dirtyRecords) {
+        for (const [node, mask] of frameState.dirtyRecords) {
+          const restoreMask = mask === undefined ? null : mask;
+          dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), restoreMask));
+        }
       }
       const message = error && typeof error.message === 'string' ? error.message : String(error);
       failedFrames += 1;
