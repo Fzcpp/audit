@@ -51,7 +51,7 @@ export const PREBAKE_RULES_VERSION = 1;
 export const PREBAKE_KEYFRAMES_FORMAT = 'audit-web-keyframes/1';
 export const PREBAKE_KEYFRAMES_VERSION = 1;
 export const PREBAKE_FONT_ASSET_FORMAT = 'FAF1';
-export const PREBAKE_FONT_ASSET_VERSION = 1;
+export const PREBAKE_FONT_ASSET_VERSION = 2;
 
 export const ENGINE_ASSET_FILES = Object.freeze([
   { src: 'src', dest: 'src', kind: 'dir' },

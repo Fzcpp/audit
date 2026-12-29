@@ -147,6 +147,10 @@ test('M1451 baker over synthetic TTF matches shaper metrics/advances/kern', asyn
   const metrics = shaper.getMetrics(face);
   assert.equal(metrics.unitsPerEm, 1000);
   const decoded = decodeFontAsset(bytes);
+  assert.equal(decoded.version, 2, 'bakers emit FAF1 v2');
+  assert.equal(meta.version, 2);
+  assert.equal(meta.schema, 'audit.faf1-meta/v2');
+  assert.ok(Array.isArray(decoded.advancesUnits) && decoded.advancesUnits.length === sample.length, 'v2 units advances are stored');
   assert.equal(decoded.unitsPerEm, metrics.unitsPerEm);
   assert.ok(Math.abs(decoded.ascent - Math.abs(metrics.ascent)) < 1e-4, `ascent ${decoded.ascent} vs ${metrics.ascent}`);
   assert.ok(Math.abs(decoded.descent - Math.abs(metrics.descent)) < 1e-4, `descent ${decoded.descent} vs ${metrics.descent}`);
@@ -322,6 +326,8 @@ test('M1451 real-font integration: bake twice byte-identical, metrics/advances m
   assert.deepEqual(Array.from(second.bytes), Array.from(bytes), 'real-font bake is deterministic');
 
   const decoded = decodeFontAsset(bytes);
+  assert.equal(decoded.version, 2, 'real-font baker emits FAF1 v2');
+  assert.equal(meta.version, 2);
   const shaper = createFontShaper({ wasmBytes });
   const face = shaper.openFace(fontBytes, { faceIndex: 0, fontSizePx });
   const metrics = shaper.getMetrics(face);

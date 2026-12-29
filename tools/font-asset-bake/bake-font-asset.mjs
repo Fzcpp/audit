@@ -15,6 +15,21 @@ const MAX_CODE_POINT = 0x10ffff;
 const SURROGATE_START = 0xd800;
 const SURROGATE_END = 0xdfff;
 
+export const FAF1_BAKE_VERSION = 2;
+export const FAF1_BAKE_METRIC_ALGO_VERSION = 1;
+
+function pxToUnits(valuePx, unitsPerEm, fontSizePx, label) {
+  const units = Math.fround((valuePx * unitsPerEm) / fontSizePx);
+  if (!Number.isFinite(units)) {
+    throw new RangeError(`bakeFontAsset: ${label} px value ${valuePx} does not fit f32 font units`);
+  }
+  return units === 0 ? 0 : units;
+}
+
+function explicitCoverageSource(coverageIntervals, probeCpsLen) {
+  return coverageIntervals && coverageIntervals.length > 0 ? 1 : 0;
+}
+
 export const FAF1_KERN_SCOPES = Object.freeze(['ascii-only', 'ascii+common', 'top-n', 'all', 'none']);
 export const DEFAULT_FAF1_KERN_SCOPE = 'ascii+common';
 export const DEFAULT_FAF1_KERN_TOP_N = 512;
@@ -413,28 +428,62 @@ export function bakeFontAssetSync(options = {}) {
     throw new RangeError(`bakeFontAsset: xHeight must be a non-negative finite number or null, got ${options.xHeight}`);
   }
 
+  // FAF1 v2 stores font units + derived px. The shaper reports px directly.
+  const ascenderUnits = metrics.ascenderUnits !== undefined && metrics.ascenderUnits !== null
+    && Number.isFinite(Number(metrics.ascenderUnits))
+    ? Math.abs(Math.fround(Number(metrics.ascenderUnits)))
+    : pxToUnits(Math.fround(ascent), unitsPerEm, Math.fround(fontSizePx), 'ascent');
+  const descenderUnitsRaw = metrics.descenderUnits !== undefined && metrics.descenderUnits !== null
+    && Number.isFinite(Number(metrics.descenderUnits))
+    ? Math.abs(Math.fround(Number(metrics.descenderUnits)))
+    : pxToUnits(Math.fround(descent), unitsPerEm, Math.fround(fontSizePx), 'descent');
+  const lineGapUnits = metrics.lineGapUnits !== undefined && metrics.lineGapUnits !== null
+    && Number.isFinite(Number(metrics.lineGapUnits))
+    ? Math.fround(Number(metrics.lineGapUnits))
+    : pxToUnits(Math.fround(lineGap), unitsPerEm, Math.fround(fontSizePx), 'lineGap');
+  const xHeightUnits = xHeight !== null
+    ? pxToUnits(Math.fround(xHeight), unitsPerEm, Math.fround(fontSizePx), 'xHeight')
+    : null;
+  const advancesUnits = advances.map((v, i) => pxToUnits(v, unitsPerEm, Math.fround(fontSizePx), `advance U+${codePoints[i].toString(16)}`));
+  const kernPairsUnits = kernPairs.map(([l, r, v]) => [l, r, pxToUnits(v, unitsPerEm, Math.fround(fontSizePx), `kern (${l},${r})`)]);
+
+  const hasExplicitCoverage = options.coverageIntervals !== undefined && options.coverageIntervals !== null;
+  const coverageSource = explicitCoverageSource(coverageIntervals, uniqueProbes.length) === 0
+    ? 0
+    : (hasExplicitCoverage ? 2 : 1);
+
   const asset = {
+    version: FAF1_BAKE_VERSION,
     unitsPerEm,
     fontSizePx: Math.fround(fontSizePx),
+    ascenderUnits,
+    descenderUnits: descenderUnitsRaw,
+    lineGapUnits,
+    xHeightUnits,
+    metricAlgoVersion: FAF1_BAKE_METRIC_ALGO_VERSION,
+    shapingFlags: 0,
+    coverageSource,
+    faceIndex,
+    fontHash,
+    codePoints: codePoints.slice(),
+    advancesUnits,
+    kernPairsUnits,
     ascent: Math.fround(ascent),
     descent: Math.fround(descent),
     lineGap: Math.fround(lineGap),
     xHeight,
-    faceIndex,
-    fontHash,
-    codePoints: codePoints.slice(),
     advances: advances.slice(),
-    kernPairs,
+    kernPairs: kernPairs.map((p) => p.slice()),
     coverageIntervals,
     prohibitStartIntervals,
     prohibitEndIntervals,
   };
-  const bytes = encodeFontAsset(asset);
+  const bytes = encodeFontAsset(asset, { version: FAF1_BAKE_VERSION });
   const decoded = decodeFontAsset(bytes);
   const meta = {
-    schema: 'audit.faf1-meta/v1',
+    schema: 'audit.faf1-meta/v2',
     format: 'FAF1',
-    version: 1,
+    version: FAF1_BAKE_VERSION,
     extension: '.faf1',
     faceIndex,
     fontSizePx: Math.fround(fontSizePx),

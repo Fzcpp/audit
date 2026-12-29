@@ -166,12 +166,25 @@ function readU32LE(bytes, offset) {
 function isValidFaf1(bytes) {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength < 128
     || bytes[0] !== 0x46 || bytes[1] !== 0x41 || bytes[2] !== 0x46 || bytes[3] !== 0x31
-    || readU32LE(bytes, 4) !== 1 || readU32LE(bytes, 12) !== 128
+    || readU32LE(bytes, 12) !== 128
     || readU32LE(bytes, 16) !== bytes.byteLength) return false;
+  const version = readU32LE(bytes, 4);
   let hash = 0x811c9dc5;
-  for (let i = 128; i < bytes.byteLength; i += 1) {
-    hash ^= bytes[i];
-    hash = Math.imul(hash, 0x01000193);
+  if (version === 1) {
+    // v1 checksum: FNV-1a32 over the payload bytes [128, totalBytes).
+    for (let i = 128; i < bytes.byteLength; i += 1) {
+      hash ^= bytes[i];
+      hash = Math.imul(hash, 0x01000193);
+    }
+  } else if (version === 2) {
+    // v2 checksum: FNV-1a32 over the whole buffer [0, totalBytes) with the
+    // four checksum bytes 104..107 fed as zero (see font-asset codec).
+    for (let i = 0; i < bytes.byteLength; i += 1) {
+      hash ^= (i >= 104 && i < 108) ? 0 : bytes[i];
+      hash = Math.imul(hash, 0x01000193);
+    }
+  } else {
+    return false;
   }
   return (hash >>> 0) === readU32LE(bytes, 104);
 }

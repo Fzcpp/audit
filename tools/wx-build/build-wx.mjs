@@ -81,6 +81,7 @@ import { decodePrecompiledRules } from '../air-compiler/precompiled-rules.mjs';
 import {
   DEFAULT_FAF1_KERN_SCOPE,
   DEFAULT_FAF1_KERN_TOP_N,
+  FAF1_BAKE_VERSION,
   bakeFontAssetSync,
 } from '../font-asset-bake/bake-font-asset.mjs';
 import {
@@ -952,7 +953,7 @@ function resolveBakedFontAsset(options, templates, mainFontAsset, subpackageFont
   const bytes = Buffer.from(baked.bytes);
   return {
     format: 'FAF1',
-    formatVersion: 1,
+    formatVersion: FAF1_BAKE_VERSION,
     fileName: WX_BUILD_AIR_FONT_ASSET_PATH,
     bytes,
     sha256: sha256Hex(bytes),

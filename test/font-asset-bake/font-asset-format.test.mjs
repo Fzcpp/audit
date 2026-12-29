@@ -25,6 +25,9 @@ import {
   isProhibitLineEnd,
 } from '../../src/air-font/text-layout.mjs';
 
+// Legacy FAF1 v1 px-shaped asset: the explicit version: 1 pins every bare
+// encodeFontAsset(asset) call below to the v1 encoder (the codec default is
+// v2 since M159; see the bare-default v2 test at the end of this file).
 function syntheticAsset(overrides = {}) {
   const codePoints = [];
   for (let cp = 0x20; cp <= 0x7e; cp += 1) codePoints.push(cp);
@@ -33,6 +36,7 @@ function syntheticAsset(overrides = {}) {
   const advances = codePoints.map((cp) => (cp >= 0x4e00 ? 16 : 8.5));
   const derived = buildLineBreakProhibitIntervals();
   return {
+    version: 1,
     unitsPerEm: 2048,
     fontSizePx: 16,
     ascent: 14.5,
@@ -57,7 +61,7 @@ function assertThrowsRangeOrType(fn, label) {
 
 test('M1451 FAF1 constants and magic', () => {
   assert.equal(FONT_ASSET_MAGIC, 'FAF1');
-  assert.equal(FONT_ASSET_VERSION, 1);
+  assert.equal(FONT_ASSET_VERSION, 2);
   assert.equal(FONT_ASSET_HEADER_BYTES, 128);
 });
 
@@ -128,6 +132,7 @@ test('M1451 encoding is deterministic and byte-identical on repeat', () => {
   // Decode -> re-encode is a fixed point.
   const decoded = decodeFontAsset(a);
   const reencoded = encodeFontAsset({
+    version: 1,
     unitsPerEm: decoded.unitsPerEm,
     fontSizePx: decoded.fontSizePx,
     ascent: decoded.ascent,
@@ -336,4 +341,31 @@ test('M1451 FontAsset kinsoku sections decode to exactly the text-layout sets', 
   };
   assert.deepEqual(expand(decoded.prohibitStartIntervals), fromCodePoints(LINE_BREAK_PROHIBIT_START));
   assert.deepEqual(expand(decoded.prohibitEndIntervals), fromCodePoints(LINE_BREAK_PROHIBIT_END));
+});
+
+test('M160 bare encodeFontAsset defaults to FAF1 v2 (units-based)', () => {
+  const bytes = encodeFontAsset({
+    unitsPerEm: 1000,
+    fontSizePx: 16,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
+    faceIndex: 0,
+    fontHash: 0xdeadbeef,
+    codePoints: [65, 86, 0x4e2d],
+    advancesUnits: [500, 1000, 2000],
+    kernPairsUnits: [[65, 86, -125]],
+  });
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  assert.equal(view.getUint32(4, true), 2, 'bare default encodes version 2');
+  const decoded = decodeFontAsset(bytes);
+  assert.equal(decoded.version, 2);
+  assert.deepEqual(decoded.advancesUnits, [500, 1000, 2000]);
+  assert.deepEqual(decoded.kernPairsUnits, [{ left: 65, right: 86, value: -125 }]);
+  // Derived px compatibility fields: units * fontSizePx / unitsPerEm.
+  assert.deepEqual(decoded.advances, [8, 16, 32]);
+  assert.deepEqual(decoded.kernPairs, [{ left: 65, right: 86, value: -2 }]);
+  assert.equal(decoded.ascent, Math.fround(12.8));
+  assert.equal(decoded.descent, Math.fround(3.2));
+  assert.equal(decoded.xHeight, null, 'v2 missing xHeight decodes to null sentinel');
 });
