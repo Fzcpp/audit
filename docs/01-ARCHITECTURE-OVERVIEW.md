@@ -11,6 +11,8 @@
 > - **wave3 同步（2026-12-29，PR #272–#290）**：上方「旧 `src/runtime`/`src/lk2`/`src/layout-l2`/`src/dom-bridge` 等仍在磁盘」已过时——Phase E（#274）与 Phase F F-0–F-7（#280–#290）已物理删除 `src/runtime`/`src/lk2`/`src/layout-l2*`/`src/dom-bridge`/`src/ir`/`src/ir-loader`/`src/font-shaper-rs`/`src/text-l1` 等（`kernel/` 亦删），wx-build 改用 `tools/wx-build/air1-container.mjs` 内联副本；wx 预烘焙/FontAsset 已默认 fail-closed（#282/#288）。当前 bundle 4,017,320 B / 93 modules、全量 13,776 pass / 0 fail / 15 skipped，现时状态见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1b 与 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §0.1d【代码实证】。
 
 > - **重 Rust 轻 JS（ADR-030 终态愿景）**：计算与状态内核（样式/级联、布局、shaping、render-plan、几何/裁剪/批数据准备等）逐步全部收敛到 Rust→WebAssembly 持久核心，JS 仅保留 WebGL2/GLSL、canvas 文字栅格、`wx.*`/DOM/事件/网络/FS 桥与最小 VirtualDocument 对象层等宿主薄壳；新增计算逻辑默认 Rust crate + wasm，禁止在 JS 层重复实现。详见 ADR-030 与 `docs/00` §1.0。
+>
+> - **P6 统一核心增补（2026-12-29，M148 同步，合入尖 `4b5c4c59` / as-of `73b42ed1`）**：四 kernel 已真链接为一份 [`13-P6-PERSISTENT-CORE.md`](13-P6-PERSISTENT-CORE.md) 契约下的持久核心——`crates/audit-core/dist/audit_core.wasm` **1,498,628 B / 112 exports（109 函数 + `memory`/`__data_end`/`__heap_base`）/ 0 imports / 单 `memory`**，`air_core_capabilities()=0x7e`（M115 `4f20dcd5`、M116 SST1 v2 + 字符串池）；四独立产物同步在树（布局 886,395 B / 37 exports、样式 541,537 B / 18、渲染计划 122,163 B / 46、字体 188,478 B / 18，均 0 imports）【代码实证】。JS 侧核心库、加载器与四注入/opt-in 适配已落盘（见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §0.1d），但**运行时默认仍走旧独立产物/纯 JS 路径**；ASV2/SST1/AIRS 三流未统一、共享 arena 未接线、字体度量权威未切默认。本文 §3.5 的 LK2/`kernel_step` 协议与 §4 目录表为立项/MS1 时点快照，保留作演进参考，现行运行链以 `ARCHITECTURE-NO-COMPROMISE.md` 状态栏与 `09` §0 为准。
 
 ## 1. 设计总纲：把三种纠缠拆开
 

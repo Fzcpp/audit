@@ -118,6 +118,40 @@
 - **在途（未合入，不记入上表完成项；本表只编码 merged / in-flight，台账子状态与快照之后的分支尖只登记在台账）**：M31（尖 `6548b4dd`）、M40（尖 `996c8ed2`）、M41（尖 `1e0bdb42`）、M48（尖 `b89b7f32`）均已核非基线祖先；M42 与 M49–M65 为 in-flight（快照时点分支尖见 `docs/09` §0.7.4 台账注记，快照后尖变动只登记在台账）。分支自测数字以合入时重跑为准，本节不重断言。
 - **未通过/未测**【未证实待验】：`windowValid=true` 正式 A/B 账本仍未产出（M30/M47 仅工具链落盘，硬件 runner 为 M65 计划项）；M1/M2 正式硬门仍未通过；L3/L4 未验；F-2/R-5（main 口径）/R-6/T-1/T-2 未做（R-5 在 Tower 基线已由 M5 落地）。全量 `node --test` 数字仍为 §0.1b 口径（13,791 tests），r6 未重跑全量补数。
 
+### 0.1f 2026-12-29 P6 统一核心真链接波次（M115–M147 组，Tower 合入尖 `4b5c4c59`，mission as-of `73b42ed1`，M148 同步）证据对照表
+
+> 基点 `audit-tower-base` 合入尖 **`4b5c4c59`**（M144 merge）；mission as-of 为其父 **`73b42ed1`**（M147 merge）。`ac493eaa..4b5c4c59` 共 46 提交 / 21 merge（`git log` 实测）。五份 dist wasm 于 `4b5c4c59` 树以 Node `WebAssembly.Module.exports/imports` + 实例化（core）+ `sha256sum` 实测【代码实证】；测试数只引各合入提交/PR 已声明的定向套件，本任务未重跑 cargo/全量，不补未跑数字。与 §0.1b–§0.1e（`main` wave3 / Tower 第二波次）是不同坐标线，§0.1c 的骨架口径由本节 supersede、历史行保留。
+
+| Mission / 合入 sha | 做了什么 | 产物与诚实边界 |
+|---|---|---|
+| M115 `965def3e`（实现 `4f20dcd5`） | 四 kernel 真链接进 `crates/audit-core`：path 依赖四 crate、`core_embed` re-export + `init/force_link`，导出面 158 B 骨架 → **1,497,332 B / 112 exports / caps `0x7e`** | 统一核心由目标契约变为在树产物；独立四产物保持可构建/可回退，默认运行路径未切 |
+| M116 `a19a913d`（`61a2fc08` + r1 `230fb88e`） | 样式 SST1 v1 → **SST1 v2 + 四字符串 intern 池**（12 side 表 + 池段）；`tableStyles` decoder minimum 修复；`createStyleKernelBridge` 经统一核心解析 SST1 v2 | core 重编 → **1,498,628 B**（导出名/计数不变）；样式独立 dist 540,220 → **541,537 B / 18 exports**（`acfd7d9d…407`） |
+| M117 `b54f9760`（`9848f4bf`） | AIRS 边表 **fields 18–20** 发射：text-overflow/ellipsis advance、transform pct flags、numeric vertical-align（`src/air-layout/rust-layout.mjs` +366） | CSS-correct 发射侧补齐；AIRS 仍为独立 word 流，未与 SST1/UST1 统一 |
+| M118 `f7301c67`（`e761ab1f`） | 纯 JS core bootstrap（layout/runtime/render-plan 绑定，fail-closed） | 新增 `src/air-kernel-core/core-bootstrap.mjs`；注入/opt-in，无默认切换 |
+| M119 `bd65c7fb`（`096970ca`） | kernel-bridge 渲染桥接受统一核心 `{exports,memory}` | `render-plan-bridge.mjs` +677；能力/版本不符 fail-closed 回退旧桥 |
+| M120 `f9b44c75`（`fe8595fd` + `f2a8bb95`） | font-shaper 度量权威适配器：协调共享 engine、快照 caller buffers | 新增 `src/air-font/font-shaper-authority.mjs`；适配器落盘，text-layout 默认接线（M143）未合入 |
+| M121 `c86500be`（`63179622`） | `kernel-gate` CI 覆盖 audit-core 测试与确定性构建 | 仅 `.github/workflows/pr-gate.yml`；跨路径字节不 pin（source path 嵌入），只核 exports/ABI 行为 |
+| M122 `16e8cb24`（`9ab8cc3a`） | 陈旧 layout dist pin 修复 854,643 → 882,768 | 测试 pin 修复，无产物语义变化 |
+| M123 `9bf8b437`（`908284c8`） | runtime dirty-vs-oracle f32 几何以坐标 ulp 界定 | 仅测试边界修复（`dirty-incremental-frame.test.mjs`） |
+| M124 `4a3c9bb3`（`e7c42430`） | core-vs-legacy ABBA 臂配置 + 统一核心产物元数据校验 | 新增 `tools/air-perf/{core-artifact,run-core-vs-legacy}.mjs`；测量工具，未跑硬件正式窗 |
+| M125 `70d85089`（`52775272`） | 文档同步 M94–M114（as-of `ac493eaa`） | §0.1c 历史行来源，本节 supersede 其骨架口径 |
+| M126 `59587be0`（`4c91c436` + `7b06d2ab`） | layout kernel fuzz parity：同源 cache round-trip 漂移关闭 + decimal fuzz 扩面 | 独立布局 dist 886,587 → **886,395 B / 37 exports**（`63add7fc…b65d4f`）；touched/调用数不换算浏览器时延 |
+| M127 `b911e208`（`16a75855`） | render-plan 确定性 fuzz/property + fail-closed ABI 加固 | 独立渲染 dist 121,888 → **122,163 B / 46 exports**（`af59047f…206`），含 Rust `fuzz_property.rs` 2,042 行 |
+| M128 `86205053`（`4b425788`） | font-shaper fail-closed shaping/buffer caps + fuzz parity | 独立字体 dist 188,465 → **188,478 B / 18 exports**（`4ff50a71…cb`） |
+| M129 `ce3371bb`（`744ee1bc`） | web-boot 可选统一核心加载（`coreWasmUrl`/`unifiedCore`/`coreWasm` 互斥 opt-in） | 缺省零变化（legacy 独立 wasm 解析）；显式来源冲突 fail-closed |
+| M130 `0f3812ab`（`df7a8678`） | style-core-adapter（注入统一核心样式命名空间） | 新增 `src/air-style/style-core-adapter.mjs` 1,719 行；注入臂，默认 JS resolver 未切 |
+| M131 `ec39d40a`（`943c04c1`） | font-core-adapter（注入 `fs_*` exports/memory） | 新增 `src/air-font/font-core-adapter.mjs` 1,422 行；注入臂，默认 shaper 路径未切 |
+| M132 `1e56055f`（`9efcd9f4` + `4e2b6c6b`） | assembly 转发统一核心 layout/font/runtime 绑定（fail-closed + capability mask 校验） | `assembly.mjs`/`font-engine.mjs`/`layout-options.mjs`；无注入时默认路径不变 |
+| M133 `38e2f9a5`（`289f0380`） | bootstrap 测试 pin 真实 caps `0x7e` / 112 exports | 仅测试期望更新（`core-bootstrap.test.mjs`） |
+| M144 `4b5c4c59`（`4faa2132`） | UST1 Stage-0 golden corpus（`test/air-ust1/` corpus + 11 golden JSON + manifest） | 15 文件 +5,218 行，纯测试夹具；UST1 编解码器本身（M134/M135）未合入 |
+| M147 `73b42ed1`（`6e4551fe`） | core gate 对真实 `audit_core` dist 的 pin 测试 | 新增 `test/air-core-gate/core-dist-pin.test.mjs` 211 行；门工具对在树产物的回归钉 |
+
+**口径注记（P6 真链接波次）**：
+
+- **wasm 实测**【代码实证】（`4b5c4c59` 树）：统一核心 **1,498,628 B / 112 exports / 0 imports / 单 `memory`**（`087db090…cfd03`，abi 1 / caps `0x7e`）；独立四产物布局 **886,395 B / 37 / 0**（`63add7fc…b65d4f`）、样式 **541,537 B / 18 / 0**（`acfd7d9d…407`）、渲染计划 **122,163 B / 46 / 0**（`af59047f…206`）、字体 **188,478 B / 18 / 0**（`4ff50a71…cb`）。独立合计 1,738,573 B 仅作参考，统一后去重通常不同，不承诺更小（ADR-030）；体积为 provenance，无自设字节预算门（ADR-029）。
+- **在途（completed/active 未合入，不记入上表完成项）**【台账实测，`tower.status`】：M134 UST1 Rust codec（active）、M135 UST1 JS codec + ASV2 translator（active）、M136 StyleRecord v2 rev1 contracts（completed，分支尖 `0f0a86f9` 非基线祖先）、M137 设计文档登记（active，文档未落盘）、M138 CoreArena Rust 模块（active）、M139 FAF1 v2 Rust crate（active）、M140 FAF1 v2 JS codec（active）、M141 style rev1 emit（active）、M142 layout rev1 consume（active）、M143 text-layout 字体权威接线（active）、M145 legacy removal inventory（completed 未合入）、M146 CoreArena JS slot protocol（completed，评审 `fix-then-merge` 待合入）；M112 survey 仍停 `0c419b9b` 未合入。
+- **未通过/未测**【未证实待验】：运行时默认仍走旧独立产物/纯 JS（M129–M132 均 opt-in/注入）；ASV2/SST1/AIRS 未统一（UST1 仅 Stage-0 golden）；零拷贝 arena 未接线（M138/M146 未合入）；字体权威未切默认（M143 未合入）；`windowValid=true` 正式 A/B、M1/M2 硬门、L3/L4 仍未通过/未验。本任务未重跑 `cargo test`/全量 `node --test`，不补未跑数字。
+
 ### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
 
 | 目标项 | 现状结论 | 原因与已有事实边界 |
