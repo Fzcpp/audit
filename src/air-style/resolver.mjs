@@ -308,9 +308,11 @@ import {
   compareSpecificity,
   getAttribute,
   getClassName,
+  getId,
   isElementNode,
   matchPseudoElementSelector,
   matchSelector,
+  matchSelectorBoolean,
   normalizePseudoElement,
   parseSelectorList,
   resolvePseudoStates,
@@ -369,7 +371,51 @@ import {
 
 export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
 
+const parsedLengthCache = new Map();
+const PARSED_LENGTH_CACHE_LIMIT = 512;
+
+// Call sites only read the normalized { value, unit, expression } fields, so
+// parsed lengths are safe to share by raw source text.
+function parseLengthMemo(text) {
+  if (typeof text !== 'string') return parseLength(text);
+  const hit = parsedLengthCache.get(text);
+  if (hit !== undefined) return hit;
+  const parsed = parseLength(text);
+  if (parsedLengthCache.size >= PARSED_LENGTH_CACHE_LIMIT) parsedLengthCache.clear();
+  parsedLengthCache.set(text, parsed);
+  return parsed;
+}
+
 const EMPTY_SHADOWS = Object.freeze([]);
+// Internal read-only shorthand expansion lists (the public helper returns
+// fresh copies every call so callers cannot poison its cache).
+const shorthandLonghandListCache = new Map();
+
+function shorthandLonghandList(prop) {
+  let list = shorthandLonghandListCache.get(prop);
+  if (list === undefined) {
+    list = Object.freeze(shorthandLonghands(prop));
+    if (shorthandLonghandListCache.size >= 128) shorthandLonghandListCache.clear();
+    shorthandLonghandListCache.set(prop, list);
+  }
+  return list;
+}
+const NO_MARGIN_AUTO_JSON = '{"top":false,"right":false,"bottom":false,"left":false}';
+
+function jsonNumberValue(value) {
+  return typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)
+    ? String(value)
+    : JSON.stringify(value);
+}
+
+function jsonStringValue(value) {
+  if (typeof value !== 'string') return JSON.stringify(value);
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c < 0x20 || c === 0x22 || c === 0x5c || (c >= 0xd800 && c <= 0xdfff)) return JSON.stringify(value);
+  }
+  return '"' + value + '"';
+}
 
 const INHERITED_PROPS = Object.freeze([
   'color',
@@ -1599,14 +1645,6 @@ function compareDeclPriority(a, b) {
   return a.index - b.index;
 }
 
-function cascadeRaw(sorted) {
-  const winners = new Map();
-  for (let i = 0; i < sorted.length; i++) {
-    winners.set(sorted[i].prop, sorted[i]);
-  }
-  return winners;
-}
-
 function specComponent(v) {
   return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
 }
@@ -1635,36 +1673,82 @@ function buildSharedDecls(declarations, order, complex) {
   return out;
 }
 
-function buildLonghandMap(sortedWinners, lookup) {
+// Custom-property maps are copy-on-write: once an entry is built its map is
+// never mutated again, so JSON/var lookups can be cached by map identity.
+const rawCustomJsonMemo = new WeakMap();
+
+function rawCustomEntriesJson(rawCustom) {
+  const cached = rawCustomJsonMemo.get(rawCustom);
+  if (cached !== undefined) return cached;
+  const entries = [];
+  for (const [k, v] of rawCustom) entries.push([k, v]);
+  if (entries.length > 1) entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const json = JSON.stringify(entries);
+  rawCustomJsonMemo.set(rawCustom, json);
+  return json;
+}
+
+const rawCustomVarsMemo = new WeakMap();
+
+function resolveVarsFor(rawCustom, text, lookup) {
+  let memo = rawCustomVarsMemo.get(rawCustom);
+  if (memo === undefined) {
+    memo = new Map();
+    rawCustomVarsMemo.set(rawCustom, memo);
+  }
+  const hit = memo.get(text);
+  if (hit !== undefined) return hit;
+  const result = resolveVars(text, lookup);
+  if (memo.size >= 512) memo.clear();
+  memo.set(text, result);
+  return result;
+}
+
+function buildLonghandMap(sortedWinners, lookup, rawCustom) {
   const longhands = new Map();
   const resetLonghands = new Set();
-  for (const d of sortedWinners) {
-    let value = resolveVars(d.value, lookup);
+  for (let i = 0; i < sortedWinners.length; i++) {
+    const d = sortedWinners[i];
+    const prop = d.prop;
+    let value = resolveVarsFor(rawCustom, d.value, lookup);
     if (value === null) continue;
     value = value.trim();
     if (!value) continue;
-    let lower = value.toLowerCase();
+    let lower = null;
+    const vlen = value.length;
+    if (vlen === 7 || vlen === 5 || vlen === 6 || vlen === 12) lower = value.toLowerCase();
     if (lower === 'unset' || lower === 'revert' || lower === 'revert-layer') {
-      lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
+      lower = INHERITED_SET.has(prop) ? 'inherit' : 'initial';
     }
+    const shorthand = isShorthand(prop);
     if (lower === 'initial') {
-      for (const lp of shorthandLonghands(d.prop)) {
-        resetLonghands.add(lp);
-        if (INHERITED_SET.has(lp)) longhands.set(lp, { value: 'initial', decl: d });
-        else longhands.delete(lp);
+      if (shorthand) {
+        for (const lp of shorthandLonghandList(prop)) {
+          resetLonghands.add(lp);
+          if (INHERITED_SET.has(lp)) longhands.set(lp, { value: 'initial', decl: d });
+          else longhands.delete(lp);
+        }
+      } else {
+        resetLonghands.add(prop);
+        if (INHERITED_SET.has(prop)) longhands.set(prop, { value: 'initial', decl: d });
+        else longhands.delete(prop);
       }
       continue;
     }
     if (lower === 'inherit') {
-      for (const lp of shorthandLonghands(d.prop)) longhands.set(lp, { value: 'inherit', decl: d });
+      if (shorthand) {
+        for (const lp of shorthandLonghandList(prop)) longhands.set(lp, { value: 'inherit', decl: d });
+      } else {
+        longhands.set(prop, { value: 'inherit', decl: d });
+      }
       continue;
     }
-    if (isShorthand(d.prop)) {
-      const expanded = expandShorthand(d.prop, value);
+    if (shorthand) {
+      const expanded = expandShorthand(prop, value);
       if (!expanded) continue;
       for (const lp of Object.keys(expanded)) longhands.set(lp, { value: expanded[lp], decl: d });
     } else {
-      longhands.set(d.prop, { value, decl: d });
+      longhands.set(prop, { value, decl: d });
     }
   }
   return { longhands, resetLonghands };
@@ -1675,7 +1759,7 @@ function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase
   if (typeof raw === 'string' && SAFE_AREA_ENV_CALL_RE.test(raw)) {
     return resolveEnvLengthPx(raw, parentFontSize, rootFontSize, viewport, base);
   }
-  const len = parseLength(raw);
+  const len = parseLengthMemo(raw);
   if (!len) return null;
   if (len.unit === 'auto' || len.unit === 'none') return null;
   return resolveLength(len, {
@@ -1710,7 +1794,7 @@ function resolveFontSize(raw, parentFontSize, rootFontSize, viewport) {
   if (FONT_SIZE_KEYWORDS[s] !== undefined) return FONT_SIZE_KEYWORDS[s];
   if (s === 'smaller') return parentFontSize * 0.8333333333;
   if (s === 'larger') return parentFontSize * 1.2;
-  const len = parseLength(s);
+  const len = parseLengthMemo(s);
   if (!len) return null;
   if (len.unit === 'auto' || len.unit === 'none') return null;
   const px = resolveLength(len, {
@@ -1750,7 +1834,7 @@ function resolveLineHeight(raw, fontSize, parentFontSize, rootFontSize, viewport
     const n = Number(s);
     return Number.isFinite(n) ? Math.max(0, n * fontSize) : null;
   }
-  const len = parseLength(s);
+  const len = parseLengthMemo(s);
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
   if (len.unit === 'calc') {
     const res = evaluateCalc(len.expression, { parentFontSize, rootFontSize, viewport, percentBase: fontSize });
@@ -1791,7 +1875,7 @@ function parseAngleDegrees(raw) {
 function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, percentBase) {
   const s = String(raw).trim();
   if (s === '0') return 0;
-  const len = parseLength(s);
+  const len = parseLengthMemo(s);
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
   return resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
 }
@@ -1833,7 +1917,7 @@ function mathHasPercentUnderBranchDecision(expression) {
 function parseTransformTranslateParts(raw, parentFontSize, rootFontSize, viewport) {
   const s = String(raw).trim();
   if (s === '0') return { abs: 0, pct: 0 };
-  const len = parseLength(s);
+  const len = parseLengthMemo(s);
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
   if (len.unit === 'calc' && mathHasPercentUnderBranchDecision(len.expression)) return null;
   const at = (percentBase) => resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
@@ -2025,7 +2109,7 @@ export function parseTransformOrigin(text) {
     return true;
   };
   const isLengthToken = (tok) => {
-    const len = parseLength(tok);
+    const len = parseLengthMemo(tok);
     if (!len) return false;
     if (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === '%' || len.unit === 'vw' || len.unit === 'vh') return true;
     if (len.unit === 'calc') return hasSpacedCalcOps(tok) && checkMathExpressionValid(len.expression);
@@ -2454,6 +2538,7 @@ const FLEX_CASCADE_PROPS = Object.freeze(['flex-basis', 'flex']);
 const MARGIN_LONGHANDS = Object.freeze(['margin-top', 'margin-right', 'margin-bottom', 'margin-left']);
 const MARGIN_LONGHAND_SET = new Set(MARGIN_LONGHANDS);
 const NO_MARGIN_AUTO = Object.freeze({ top: false, right: false, bottom: false, left: false });
+const EMPTY_DECL_MAP = new Map();
 
 const COUNTER_PROPS = Object.freeze(['counter-reset', 'counter-set', 'counter-increment']);
 const COUNTER_PROP_SET = new Set(COUNTER_PROPS);
@@ -2525,7 +2610,7 @@ function isValidMarginValue(value, filterOpts) {
   const text = typeof value === 'string' ? value.trim() : String(value);
   if (!text) return false;
   if (text.toLowerCase() === 'auto') return true;
-  const len = parseLength(text);
+  const len = parseLengthMemo(text);
   if (len && len.unit === 'none') return false;
   if (!len) {
     const m = MARGIN_LENGTH_RE.exec(text);
@@ -2738,7 +2823,7 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (prop === 'grid-auto-flow') return parseGridAutoFlow(text) !== null;
   if (prop === 'column-gap' || prop === 'row-gap') {
     if (low === 'normal') return true;
-    const len = parseLength(text);
+    const len = parseLengthMemo(text);
     if (!len || len.unit === 'auto' || len.unit === 'none') return false;
     if (len.unit === 'calc') {
       const baseCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {};
@@ -2785,7 +2870,7 @@ function isValidSideTableValue(prop, value, filterOpts) {
   if (COUNTER_PROP_SET.has(prop)) return parseCounterList(text, prop) !== null;
   if (prop === 'content') return parseCssContent(text) !== null;
   if (prop === 'text-stroke-width') {
-    const len = parseLength(text);
+    const len = parseLengthMemo(text);
     if (!len || len.unit === 'auto' || len.unit === 'none' || len.unit === '%') return false;
     if (len.unit === 'calc') {
       const baseCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : {};
@@ -2955,7 +3040,7 @@ function buildTextStroke(widthTouched, colorTouched, widthInherited, effective, 
     if (raw === undefined) {
       width = 0;
     } else {
-      const len = parseLength(raw);
+      const len = parseLengthMemo(raw);
       let px = null;
       if (len && len.unit !== 'auto' && len.unit !== 'none' && len.unit !== '%') {
         px = resolveLength(len, { parentFontSize: fontSize, rootFontSize, viewport, percentBase: viewport.width });
@@ -3225,9 +3310,218 @@ function ruleMatchesMediaForCtx(rule, ctx) {
   return matched;
 }
 
+// Cascade candidate index: for string-parsed selectors, derive one necessary
+// subject condition (id > class > type) from each rightmost compound. A
+// single-simple compound is an exact matcher, so a bucket hit proves a match;
+// any unconstrained complex/AST-object rule stays in `always`, and a replaced
+// rule.ast falls back to the unindexed scan.
+const SUBJECT_REQ_ID = 1;
+const SUBJECT_REQ_CLASS = 2;
+const SUBJECT_REQ_TAG = 3;
+const RULE_SUBJECT_REQUIREMENTS = new WeakMap();
+
+function subjectRequirementForComplex(complex) {
+  if (!complex || typeof complex !== 'object') return null;
+  const parts = complex.parts;
+  if (!Array.isArray(parts) || parts.length === 0) return null;
+  const part = parts[parts.length - 1];
+  const simples = part && part.simples;
+  if (!Array.isArray(simples)) return null;
+  let id = null;
+  let cls = null;
+  let tag = null;
+  let soleKind = null;
+  for (let i = 0; i < simples.length; i++) {
+    const s = simples[i];
+    if (!s || typeof s !== 'object') continue;
+    if (s.kind === 'id') {
+      if (id === null && typeof s.name === 'string') id = s.name;
+      if (simples.length === 1) soleKind = 'id';
+    } else if (s.kind === 'class') {
+      if (cls === null && typeof s.name === 'string') cls = s.name;
+      if (simples.length === 1) soleKind = 'class';
+    } else if (s.kind === 'type') {
+      if (tag === null && typeof s.name === 'string') tag = s.name;
+      if (simples.length === 1) soleKind = 'type';
+    }
+  }
+  const exact = parts.length === 1 && simples.length === 1 && soleKind !== null
+    && !complex.pseudoElement && !(part && part.pseudoElement);
+  if (id !== null) return { kind: SUBJECT_REQ_ID, value: id, exact };
+  if (cls !== null) return { kind: SUBJECT_REQ_CLASS, value: cls, exact };
+  if (tag !== null) return { kind: SUBJECT_REQ_TAG, value: tag, exact };
+  return null;
+}
+
+function buildRuleIndex(rules) {
+  const byId = new Map();
+  const byClass = new Map();
+  const byTag = new Map();
+  const always = [];
+  const astRefs = new Array(rules.length);
+  const exactSubject = new Uint8Array(rules.length);
+  const addIdx = (map, key, idx) => {
+    let list = map.get(key);
+    if (list === undefined) {
+      list = [];
+      map.set(key, list);
+    }
+    list.push(idx);
+  };
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    astRefs[i] = rule.ast;
+    const reqs = RULE_SUBJECT_REQUIREMENTS.get(rule);
+    if (!reqs || reqs.length === 0) {
+      always.push(i);
+      continue;
+    }
+    let constrained = true;
+    let allExact = true;
+    for (let j = 0; j < reqs.length; j++) {
+      const req = reqs[j];
+      if (req === null || req === undefined) {
+        constrained = false;
+        break;
+      }
+      if (req.exact !== true) allExact = false;
+    }
+    if (!constrained) {
+      always.push(i);
+      continue;
+    }
+    if (allExact) exactSubject[i] = 1;
+    for (let j = 0; j < reqs.length; j++) {
+      const req = reqs[j];
+      if (req.kind === SUBJECT_REQ_ID) addIdx(byId, req.value, i);
+      else if (req.kind === SUBJECT_REQ_CLASS) addIdx(byClass, req.value, i);
+      else addIdx(byTag, req.value, i);
+    }
+  }
+  return {
+    byId,
+    byClass,
+    byTag,
+    always,
+    astRefs,
+    exactSubject,
+    stamps: new Uint32Array(rules.length),
+    stampGen: 0,
+    ruleCount: rules.length,
+  };
+}
+
+function collectIndexedCandidateIndices(node, index, rules) {
+  const asts = index.astRefs;
+  // Callers may swap a rule's ast after setRules; the index is only valid for
+  // the parsed selector objects it was built from.
+  for (let i = asts.length - 1; i >= 0; i--) {
+    if (rules[i].ast !== asts[i]) return null;
+  }
+  const out = [];
+  let gen = index.stampGen + 1;
+  if (gen >= 0xffffffff) {
+    index.stamps.fill(0);
+    gen = 1;
+  }
+  index.stampGen = gen;
+  const stamps = index.stamps;
+  const push = (i) => {
+    if (stamps[i] !== gen) {
+      stamps[i] = gen;
+      out.push(i);
+    }
+  };
+  const always = index.always;
+  for (let i = 0; i < always.length; i++) push(always[i]);
+  if (index.byId.size > 0) {
+    const id = getId(node);
+    if (id) {
+      const list = index.byId.get(id);
+      if (list) for (let i = 0; i < list.length; i++) push(list[i]);
+    }
+  }
+  if (index.byClass.size > 0) {
+    const raw = getAttribute(node, 'class');
+    if (raw) {
+      const len = raw.length;
+      let start = -1;
+      for (let pos = 0; pos <= len; pos++) {
+        const c = pos < len ? raw.charCodeAt(pos) : 32;
+        const ws = c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
+        if (ws) {
+          if (start >= 0) {
+            const tok = raw.slice(start, pos);
+            const list = index.byClass.get(tok);
+            if (list) for (let i = 0; i < list.length; i++) push(list[i]);
+            start = -1;
+          }
+        } else if (start < 0) {
+          start = pos;
+        }
+      }
+    } else {
+      let hasContains = false;
+      try {
+        const list = node.classList;
+        hasContains = !!(list && (typeof list === 'object' || typeof list === 'function') && typeof list.contains === 'function');
+      } catch {
+        hasContains = true;
+      }
+      if (hasContains) return null;
+    }
+  }
+  if (index.byTag.size > 0) {
+    const tn = node.tagName;
+    const tag = typeof tn === 'string' ? tn.toUpperCase() : String(tn).toUpperCase();
+    const list = index.byTag.get(tag);
+    if (list) for (let i = 0; i < list.length; i++) push(list[i]);
+  }
+  if (out.length > 1) out.sort((a, b) => a - b);
+  return out;
+}
+
 function collectMatchingDeclarations(resolver, node, ctx, out) {
   const rules = resolver._rules;
   const pseudoStates = ctx.pseudoStates;
+  const index = resolver._ruleIndex;
+  if (index && index.ruleCount === rules.length) {
+    let candidates = null;
+    try {
+      candidates = collectIndexedCandidateIndices(node, index, rules);
+    } catch {
+      candidates = null;
+    }
+    if (candidates !== null) {
+      const count = candidates.length;
+      for (let k = 0; k < count; k++) {
+        const rule = rules[candidates[k]];
+        if (rule.media !== null && !ruleMatchesMediaForCtx(rule, ctx)) continue;
+        const shared = rule.sharedDecls;
+        if (shared !== null && shared !== undefined) {
+          if (index.exactSubject[candidates[k]] !== 1 && !matchSelectorBoolean(rule.ast, node, pseudoStates)) continue;
+          for (let j = 0; j < shared.length; j++) out.push(shared[j]);
+          continue;
+        }
+        const m = matchSelector(rule.ast, node, pseudoStates);
+        if (!m.matched) continue;
+        const spec = m.specificity;
+        for (let j = 0; j < rule.declarations.length; j++) {
+          const d = rule.declarations[j];
+          out.push({
+            prop: d.prop,
+            value: d.value,
+            important: d.important,
+            inline: false,
+            specificity: spec,
+            order: rule.order,
+            index: j,
+          });
+        }
+      }
+      return;
+    }
+  }
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
     if (rule.media !== null && !ruleMatchesMediaForCtx(rule, ctx)) continue;
@@ -3461,13 +3755,22 @@ function captureSiblingFingerprint(node, after) {
   return out;
 }
 
-function lightStyleFingerprint(node) {
-  const style = node.style;
-  if (style === null || style === undefined) return '';
-  if (typeof style === 'string') return `~${style}`;
-  if (typeof style !== 'object') return '';
-  const parts = [];
-  if (typeof style.cssText === 'string' && style.cssText) parts.push(`cssText=${style.cssText}`);
+// Per-resolve-call memo for input snapshots/fingerprints. `_prepareContext`
+// starts a fresh scope on every public resolve entry, so mutations between
+// calls (even inside a held beginResolvePass loop) are always re-read.
+let lightFpCache = new WeakMap();
+let lightFastSnapCache = new WeakMap();
+let lightSnapFpCache = new WeakMap();
+
+function beginSnapshotScope() {
+  lightFpCache = new WeakMap();
+  lightFastSnapCache = new WeakMap();
+  lightSnapFpCache = new WeakMap();
+}
+
+function styleFingerprintParts(style) {
+  let parts = null;
+  if (typeof style.cssText === 'string' && style.cssText) parts = [`cssText=${style.cssText}`];
   for (const k in style) {
     if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
     if (k === 'cssText' || k === 'length' || k === 'node') continue;
@@ -3475,21 +3778,38 @@ function lightStyleFingerprint(node) {
     if (raw === null || raw === undefined || typeof raw === 'function') continue;
     if (k === '_values' && raw && typeof raw === 'object') {
       const bag = captureBagSnap(raw);
-      if (bag) for (let i = 0; i < bag.keys.length; i++) parts.push(`_${bag.keys[i]}=${bag.vals[i]}`);
+      if (bag) {
+        for (let i = 0; i < bag.keys.length; i++) {
+          if (parts === null) parts = [];
+          parts.push(`_${bag.keys[i]}=${bag.vals[i]}`);
+        }
+      }
       continue;
     }
     if (typeof raw === 'object') {
       if (raw.value === undefined || raw.value === null) continue;
+      if (parts === null) parts = [];
       parts.push(`${k}=${raw.value}${raw.important === true ? '!' : ''}`);
     } else {
+      if (parts === null) parts = [];
       parts.push(`${k}=${raw}`);
     }
   }
-  parts.sort();
+  if (parts !== null && parts.length > 1) parts.sort();
+  return parts;
+}
+
+function lightStyleFingerprint(node) {
+  const style = node.style;
+  if (style === null || style === undefined) return '';
+  if (typeof style === 'string') return `~${style}`;
+  if (typeof style !== 'object') return '';
+  const parts = styleFingerprintParts(style);
+  if (parts === null) return '';
   return parts.join(';');
 }
 
-function lightNodeFingerprint(node) {
+function computeLightNodeFingerprint(node) {
   try {
     const cls = typeof node.className === 'string' ? node.className : '';
     const tag = typeof node.tagName === 'string' ? node.tagName : '';
@@ -3499,10 +3819,11 @@ function lightNodeFingerprint(node) {
     let hid = '';
     const attrs = node.attributes;
     if (attrs && typeof attrs === 'object') {
-      const parts = [];
+      let parts = null;
       if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
         attrs.forEach((v, k) => {
           if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+          if (parts === null) parts = [];
           parts.push(`${k}=${v}`);
         });
       } else {
@@ -3510,11 +3831,14 @@ function lightNodeFingerprint(node) {
           if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
           const v = attrs[k];
           if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+          if (parts === null) parts = [];
           parts.push(`${k}=${v}`);
         }
       }
-      parts.sort();
-      hid = parts.join('|');
+      if (parts !== null) {
+        if (parts.length > 1) parts.sort();
+        hid = parts.join('|');
+      }
     }
     const styleFp = lightStyleFingerprint(node);
     const flags = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
@@ -3522,6 +3846,17 @@ function lightNodeFingerprint(node) {
   } catch {
     return null;
   }
+}
+
+function lightNodeFingerprint(node) {
+  if (node === null || (typeof node !== 'object' && typeof node !== 'function')) {
+    return computeLightNodeFingerprint(node);
+  }
+  const cached = lightFpCache.get(node);
+  if (cached !== undefined) return cached;
+  const fp = computeLightNodeFingerprint(node);
+  if (fp !== null) lightFpCache.set(node, fp);
+  return fp;
 }
 
 function textChildFingerprint(node) {
@@ -3584,6 +3919,25 @@ function captureNodeInputs(node, needSiblingSnap = false, needDescSnap = false, 
   if (!node || typeof node !== 'object') return null;
   try {
     const style = node.style;
+    let kidsSrc = 'none';
+    try {
+      if (isArrayLikeKids(node.childNodes)) kidsSrc = Array.isArray(node.childNodes) ? 'childNodes' : 'childNodesAL';
+      else if (isArrayLikeKids(node.children)) kidsSrc = 'children';
+    } catch {
+      kidsSrc = 'none';
+    }
+    let kidsChildrenLen = -1;
+    try {
+      if (isArrayLikeKids(node.children)) kidsChildrenLen = node.children.length;
+    } catch {
+      kidsChildrenLen = -1;
+    }
+    let childNodesLenAL = -1;
+    try {
+      if (isArrayLikeKids(node.childNodes)) childNodesLenAL = node.childNodes.length;
+    } catch {
+      childNodesLenAL = -1;
+    }
     const snap = {
       tag: typeof node.tagName === 'string' ? node.tagName : '',
       cls: typeof node.className === 'string' ? node.className : '',
@@ -3606,13 +3960,15 @@ function captureNodeInputs(node, needSiblingSnap = false, needDescSnap = false, 
       attrMapVals: null,
       pseudoArr: null,
       kidsLen: Array.isArray(node.childNodes) ? node.childNodes.length : -1,
-      kidsSrc: (() => { try { if (isArrayLikeKids(node.childNodes)) return Array.isArray(node.childNodes) ? 'childNodes' : 'childNodesAL'; if (isArrayLikeKids(node.children)) return 'children'; } catch { return 'none'; } return 'none'; })(),
-      kidsChildrenLen: (() => { try { return isArrayLikeKids(node.children) ? node.children.length : -1; } catch { return -1; } })(),
-      childNodesLenAL: (() => { try { return isArrayLikeKids(node.childNodes) ? node.childNodes.length : -1; } catch { return -1; } })(),
+      kidsSrc,
+      kidsChildrenLen,
+      childNodesLenAL,
       prevSibs: null,
       prevSibPs: null,
+      prevSibLights: null,
       nextSibs: null,
       nextSibPs: null,
+      nextSibLights: null,
       descFp: null,
       textFp: null,
     };
@@ -3685,23 +4041,29 @@ function captureNodeInputs(node, needSiblingSnap = false, needDescSnap = false, 
       const sibs = captureSiblingFingerprint(node, false);
       if (sibs === null) return null;
       snap.prevSibs = sibs;
-      const fps = [];
+      const fps = new Array(sibs.length);
+      const lights = new Array(sibs.length);
       for (let i = 0; i < sibs.length; i++) {
-        const fp = lightNodeFingerprint(sibs[i]);
-        if (fp === null) return null;
-        fps.push(fp);
+        const light = captureLightFastSnap(sibs[i]);
+        if (light === null) return null;
+        lights[i] = light;
+        fps[i] = fingerprintFromLightSnap(light);
       }
       snap.prevSibPs = fps;
+      snap.prevSibLights = lights;
       const nsibs = captureSiblingFingerprint(node, true);
       if (nsibs === null) return null;
       snap.nextSibs = nsibs;
-      const nfps = [];
+      const nfps = new Array(nsibs.length);
+      const nlights = new Array(nsibs.length);
       for (let i = 0; i < nsibs.length; i++) {
-        const fp = lightNodeFingerprint(nsibs[i]);
-        if (fp === null) return null;
-        nfps.push(fp);
+        const light = captureLightFastSnap(nsibs[i]);
+        if (light === null) return null;
+        nlights[i] = light;
+        nfps[i] = fingerprintFromLightSnap(light);
       }
       snap.nextSibPs = nfps;
+      snap.nextSibLights = nlights;
     }
     if (needDescSnap) {
       const desc = captureDescendantFingerprint(node);
@@ -3719,6 +4081,40 @@ function captureNodeInputs(node, needSiblingSnap = false, needDescSnap = false, 
   }
 }
 
+function siblingLightsMatch(node, after, expectedRefs, expectedLights) {
+  const parent = node.parentNode;
+  if (!parent || typeof parent !== 'object') return expectedRefs.length === 0;
+  const kids = kidListOf(parent);
+  if (!kids) return expectedRefs.length === 0;
+  const len = Math.min(kids.length, 1000000);
+  let idx = -1;
+  for (let i = 0; i < len; i++) {
+    if (kids[i] === node) { idx = i; break; }
+  }
+  if (idx < 0) return expectedRefs.length === 0;
+  let p = 0;
+  if (after) {
+    for (let i = idx + 1; i < len; i++) {
+      const c = kids[i];
+      if (!isElementNode(c)) continue;
+      if (p >= expectedRefs.length || expectedRefs[p] !== c) return false;
+      const light = captureLightFastSnap(c);
+      if (light === null || !lightSnapsEqual(light, expectedLights[p])) return false;
+      p += 1;
+    }
+  } else {
+    for (let i = 0; i < idx; i++) {
+      const c = kids[i];
+      if (!isElementNode(c)) continue;
+      if (p >= expectedRefs.length || expectedRefs[p] !== c) return false;
+      const light = captureLightFastSnap(c);
+      if (light === null || !lightSnapsEqual(light, expectedLights[p])) return false;
+      p += 1;
+    }
+  }
+  return p === expectedRefs.length;
+}
+
 function nodeMatchesSuffix(node, snap) {
   try {
     if (snap.kidsSrc === 'childNodes') {
@@ -3732,22 +4128,10 @@ function nodeMatchesSuffix(node, snap) {
       return false;
     }
     if (snap.prevSibs !== null && snap.prevSibs !== undefined) {
-      const sibs = captureSiblingFingerprint(node, false);
-      if (sibs === null) return false;
-      if (sibs.length !== snap.prevSibs.length) return false;
-      for (let i = 0; i < sibs.length; i++) {
-        if (sibs[i] !== snap.prevSibs[i]) return false;
-        if (lightNodeFingerprint(sibs[i]) !== snap.prevSibPs[i]) return false;
-      }
+      if (!siblingLightsMatch(node, false, snap.prevSibs, snap.prevSibLights)) return false;
     }
     if (snap.nextSibs !== null && snap.nextSibs !== undefined) {
-      const sibs = captureSiblingFingerprint(node, true);
-      if (sibs === null) return false;
-      if (sibs.length !== snap.nextSibs.length) return false;
-      for (let i = 0; i < sibs.length; i++) {
-        if (sibs[i] !== snap.nextSibs[i]) return false;
-        if (lightNodeFingerprint(sibs[i]) !== snap.nextSibPs[i]) return false;
-      }
+      if (!siblingLightsMatch(node, true, snap.nextSibs, snap.nextSibLights)) return false;
     }
     if (snap.descFp !== null && snap.descFp !== undefined) {
       const desc = captureDescendantFingerprint(node);
@@ -3939,7 +4323,22 @@ function nodeMatchesMemoSnap(node, snap, sibSnap, needsSiblingCheck) {
   }
 }
 
-function captureLightFastSnap(node) {
+const EMPTY_SNAP_LIST = Object.freeze([]);
+
+function plainAttrParts(attrs) {
+  let parts = null;
+  for (const k in attrs) {
+    if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
+    const v = attrs[k];
+    if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+    if (parts === null) parts = [];
+    parts.push(`${k}=${v}`);
+  }
+  if (parts !== null && parts.length > 1) parts.sort();
+  return parts;
+}
+
+function computeLightFastSnap(node) {
   try {
     const cls = typeof node.className === 'string' ? node.className : '';
     const tag = typeof node.tagName === 'string' ? node.tagName : '';
@@ -3954,23 +4353,17 @@ function captureLightFastSnap(node) {
     if (attrs && typeof attrs === 'object') {
       if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
         attrKind = 1;
-        const pairs = [];
+        let pairs = null;
         attrs.forEach((v, k) => {
           if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+          if (pairs === null) pairs = [];
           pairs.push(`${k}=${v}`);
         });
-        attrPairs = pairs;
+        attrPairs = pairs === null ? EMPTY_SNAP_LIST : pairs;
       } else {
         attrKind = 2;
-        const parts = [];
-        for (const k in attrs) {
-          if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
-          const v = attrs[k];
-          if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
-          parts.push(`${k}=${v}`);
-        }
-        parts.sort();
-        attrPairs = parts;
+        const parts = plainAttrParts(attrs);
+        attrPairs = parts === null ? EMPTY_SNAP_LIST : parts;
       }
     }
     const style = node.style;
@@ -3982,27 +4375,8 @@ function captureLightFastSnap(node) {
       styleStr = style;
     } else if (style && typeof style === 'object') {
       styleKind = 2;
-      const parts = [];
-      if (typeof style.cssText === 'string' && style.cssText) parts.push(`cssText=${style.cssText}`);
-      for (const k in style) {
-        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
-        if (k === 'cssText' || k === 'length' || k === 'node') continue;
-        const raw = style[k];
-        if (raw === null || raw === undefined || typeof raw === 'function') continue;
-        if (k === '_values' && raw && typeof raw === 'object') {
-          const bag = captureBagSnap(raw);
-          if (bag) for (let i = 0; i < bag.keys.length; i++) parts.push(`_${bag.keys[i]}=${bag.vals[i]}`);
-          continue;
-        }
-        if (typeof raw === 'object') {
-          if (raw.value === undefined || raw.value === null) continue;
-          parts.push(`${k}=${raw.value}${raw.important === true ? '!' : ''}`);
-        } else {
-          parts.push(`${k}=${raw}`);
-        }
-      }
-      parts.sort();
-      styleEntries = parts;
+      const parts = styleFingerprintParts(style);
+      styleEntries = parts === null ? EMPTY_SNAP_LIST : parts;
     }
     return { tag, idPart, cls, flags, attrKind, attrPairs, styleKind, styleStr, styleEntries };
   } catch {
@@ -4010,105 +4384,64 @@ function captureLightFastSnap(node) {
   }
 }
 
+function captureLightFastSnap(node) {
+  if (node === null || (typeof node !== 'object' && typeof node !== 'function')) return computeLightFastSnap(node);
+  const cached = lightFastSnapCache.get(node);
+  if (cached !== undefined) return cached;
+  const snap = computeLightFastSnap(node);
+  if (snap !== null) lightFastSnapCache.set(node, snap);
+  return snap;
+}
+
+function fingerprintFromLightSnap(light) {
+  const cached = lightSnapFpCache.get(light);
+  if (cached !== undefined) return cached;
+  let hid = '';
+  if (light.attrKind === 1) {
+    const pairs = light.attrPairs;
+    if (pairs.length === 1) hid = pairs[0];
+    else if (pairs.length > 1) hid = pairs.slice().sort().join('|');
+  } else if (light.attrKind === 2) {
+    const pairs = light.attrPairs;
+    if (pairs.length > 0) hid = pairs.join('|');
+  }
+  let styleFp = '';
+  if (light.styleKind === 1) styleFp = `~${light.styleStr}`;
+  else if (light.styleKind === 2 && light.styleEntries.length > 0) styleFp = light.styleEntries.join(';');
+  const fp = `${light.tag}#${light.idPart}.${light.cls}@${hid}~${styleFp}~${light.flags}`;
+  lightSnapFpCache.set(light, fp);
+  return fp;
+}
+
+function lightSnapsEqual(a, b) {
+  if (a === b) return true;
+  if (a.tag !== b.tag || a.idPart !== b.idPart || a.cls !== b.cls || a.flags !== b.flags) return false;
+  if (a.attrKind !== b.attrKind || a.styleKind !== b.styleKind) return false;
+  if (a.attrKind !== 0) {
+    const ap = a.attrPairs;
+    const bp = b.attrPairs;
+    if (ap.length !== bp.length) return false;
+    for (let i = 0; i < ap.length; i++) {
+      if (ap[i] !== bp[i]) return false;
+    }
+  }
+  if (a.styleKind === 1) {
+    if (a.styleStr !== b.styleStr) return false;
+  } else if (a.styleKind === 2) {
+    const ae = a.styleEntries;
+    const be = b.styleEntries;
+    if (ae.length !== be.length) return false;
+    for (let i = 0; i < ae.length; i++) {
+      if (ae[i] !== be[i]) return false;
+    }
+  }
+  return true;
+}
+
 function lightFastSnapMatches(node, snap) {
   if (!snap) return false;
-  try {
-    const cls = typeof node.className === 'string' ? node.className : '';
-    const tag = typeof node.tagName === 'string' ? node.tagName : '';
-    if (cls !== snap.cls || tag !== snap.tag) return false;
-    const rawId = node.id;
-    let idPart = '';
-    if (rawId !== null && typeof rawId === 'object') idPart = '?';
-    else if (rawId !== undefined && rawId !== null) idPart = String(rawId);
-    if (idPart !== snap.idPart) return false;
-    const flags = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
-    if (flags !== snap.flags) return false;
-    const attrs = node.attributes;
-    if (snap.attrKind === 0) {
-      if (attrs && typeof attrs === 'object') {
-        if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
-          if (typeof attrs.size === 'number' && attrs.size > 0) {
-            let found = false;
-            attrs.forEach((v) => {
-              if (found) return;
-              if (v === null || typeof v === 'object' || typeof v === 'function') return;
-              found = true;
-            });
-            if (found) return false;
-          }
-        } else {
-          for (const k in attrs) {
-            if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
-            const v = attrs[k];
-            if (v === null || typeof v === 'object' || typeof v === 'function') continue;
-            return false;
-          }
-        }
-      }
-    } else if (snap.attrKind === 1) {
-      if (!attrs || typeof attrs !== 'object') return false;
-      if (!(typeof attrs.forEach === 'function' && typeof attrs.get === 'function')) return false;
-      const pairs = snap.attrPairs || [];
-      let i = 0;
-      let ok = true;
-      attrs.forEach((v, k) => {
-        if (!ok) return;
-        if (v === null || typeof v === 'object' || typeof v === 'function') return;
-        if (i >= pairs.length || `${k}=${v}` !== pairs[i]) { ok = false; return; }
-        i += 1;
-      });
-      if (!ok || i !== pairs.length) return false;
-    } else {
-      if (!attrs || typeof attrs !== 'object') return false;
-      if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') return false;
-      const parts = [];
-      for (const k in attrs) {
-        if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(attrs, k)) continue;
-        const v = attrs[k];
-        if (v === null || typeof v === 'object' || typeof v === 'function') continue;
-        parts.push(`${k}=${v}`);
-      }
-      parts.sort();
-      const pairs = snap.attrPairs || [];
-      if (parts.length !== pairs.length) return false;
-      for (let i = 0; i < parts.length; i++) if (parts[i] !== pairs[i]) return false;
-    }
-    const style = node.style;
-    if (snap.styleKind === 0) {
-      return style === null || style === undefined;
-    }
-    if (snap.styleKind === 1) {
-      return typeof style === 'string' && style === snap.styleStr;
-    }
-    if (!style || typeof style !== 'object') return false;
-    if (typeof style === 'string') return false;
-    const parts = [];
-    if (typeof style.cssText === 'string' && style.cssText) parts.push(`cssText=${style.cssText}`);
-    for (const k in style) {
-      if (!ENUM_PROTO_CLEAN && !hasOwnPropFn.call(style, k)) continue;
-      if (k === 'cssText' || k === 'length' || k === 'node') continue;
-      const raw = style[k];
-      if (raw === null || raw === undefined || typeof raw === 'function') continue;
-      if (k === '_values' && raw && typeof raw === 'object') {
-        const bag = captureBagSnap(raw);
-        if (bag) for (let i = 0; i < bag.keys.length; i++) parts.push(`_${bag.keys[i]}=${bag.vals[i]}`);
-        continue;
-      }
-      if (typeof raw === 'object') {
-        if (raw.value === undefined || raw.value === null) continue;
-        parts.push(`${k}=${raw.value}${raw.important === true ? '!' : ''}`);
-      } else {
-        parts.push(`${k}=${raw}`);
-      }
-    }
-    parts.sort();
-    const entries = snap.styleEntries || [];
-    if (parts.length !== entries.length) return false;
-    for (let i = 0; i < parts.length; i++) if (parts[i] !== entries[i]) return false;
-    return true;
-  } catch {
-    return false;
-  }
+  const live = captureLightFastSnap(node);
+  return live !== null && lightSnapsEqual(live, snap);
 }
 
 function captureSiblingFastList(node, after) {
@@ -5111,6 +5444,20 @@ function emitEntryStyleRecordV2(resolver, entry, viewport) {
   const transformRef = readStyleU32(record, STYLE_U32.TRANSFORM_REF);
   const table = resolver._tables;
   const effective = entry.effective;
+  let background = null;
+  if (effective && typeof effective.get === 'function'
+    && (effective.has('background-size') || effective.has('background-position')
+      || effective.has('background-repeat') || effective.has('background-clip')
+      || effective.has('background-origin') || effective.has('background-attachment'))) {
+    background = {
+      size: effective.get('background-size') ?? null,
+      position: effective.get('background-position') ?? null,
+      repeat: effective.get('background-repeat') ?? null,
+      clip: effective.get('background-clip') ?? null,
+      origin: effective.get('background-origin') ?? null,
+      attachment: effective.get('background-attachment') ?? null,
+    };
+  }
   const resolved = {
     record,
     boxExtras: entry.boxExtras,
@@ -5139,16 +5486,7 @@ function emitEntryStyleRecordV2(resolver, entry, viewport) {
       : null,
     fontSize: entry.fontSize,
     rootFontSize: entry.rootFontSizeForChildren,
-    background: effective && typeof effective.get === 'function'
-      ? {
-        size: effective.get('background-size') ?? null,
-        position: effective.get('background-position') ?? null,
-        repeat: effective.get('background-repeat') ?? null,
-        clip: effective.get('background-clip') ?? null,
-        origin: effective.get('background-origin') ?? null,
-        attachment: effective.get('background-attachment') ?? null,
-      }
-      : null,
+    background,
     viewport,
   };
   try {
@@ -5174,8 +5512,16 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   } else {
     collectPseudoDeclarations(resolver, node, pseudoElement, ctx, decls);
   }
-  decls.sort(compareDeclPriority);
-  const winners = cascadeRaw(decls);
+  if (decls.length > 1) decls.sort(compareDeclPriority);
+  let customWinners = null;
+  for (let i = 0; i < decls.length; i++) {
+    const d = decls[i];
+    const prop = d.prop;
+    if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45) {
+      if (customWinners === null) customWinners = new Map();
+      customWinners.set(prop, d);
+    }
+  }
 
   let rawCustom = parentEntry ? parentEntry.rawCustom : new Map();
   let rawCustomOwned = !parentEntry;
@@ -5186,23 +5532,24 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
     return rawCustom;
   };
-  for (const [prop, d] of winners) {
-    if (!prop.startsWith('--')) continue;
-    // M1282 (CSS Variables 1 §3): custom properties are inherited, and
-    // the CSS-wide keywords resolve against that inheritance.
-    // `initial` yields the guaranteed-invalid value — represented by
-    // deleting the entry so var() takes its fallback (or invalidates
-    // the referencing declaration), exactly like a missing property.
-    // `inherit` and `unset` (a custom property is inherited, so unset
-    // behaves as inherit) keep the parent's inherited entry unchanged.
-    const kw = d.value.trim().toLowerCase();
-    if (kw === 'initial') {
-      if (rawCustom.has(prop)) ownRawCustom().delete(prop);
-    } else if (kw === 'inherit' || kw === 'unset') {
-      // Keep the inherited entry (already copied above); at the root
-      // there is none, so the property stays guaranteed-invalid.
-    } else {
-      ownRawCustom().set(prop, d.value);
+  if (customWinners !== null) {
+    for (const [prop, d] of customWinners) {
+      // M1282 (CSS Variables 1 §3): custom properties are inherited, and
+      // the CSS-wide keywords resolve against that inheritance.
+      // `initial` yields the guaranteed-invalid value — represented by
+      // deleting the entry so var() takes its fallback (or invalidates
+      // the referencing declaration), exactly like a missing property.
+      // `inherit` and `unset` (a custom property is inherited, so unset
+      // behaves as inherit) keep the parent's inherited entry unchanged.
+      const kw = d.value.trim().toLowerCase();
+      if (kw === 'initial') {
+        if (rawCustom.has(prop)) ownRawCustom().delete(prop);
+      } else if (kw === 'inherit' || kw === 'unset') {
+        // Keep the inherited entry (already copied above); at the root
+        // there is none, so the property stays guaranteed-invalid.
+      } else {
+        ownRawCustom().set(prop, d.value);
+      }
     }
   }
   const lookup = (name) => (rawCustom.has(name) ? rawCustom.get(name) : undefined);
@@ -5219,8 +5566,8 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       percentBase: viewport.width,
     },
   };
-  // `candidates` are already sorted by priority: decls are sorted once before
-  // cascadeRaw and the normal/side splits below preserve that order.
+  // `candidates` are already sorted by priority: decls are sorted once above
+  // and the normal/side splits below preserve that order.
   const filterSideTableDecls = (candidates) => {
     const sorted = candidates;
     const accepted = new Map();
@@ -5231,7 +5578,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         continue;
       }
       if (prop === 'color') {
-        let value = resolveVars(d.value, lookup);
+        let value = resolveVarsFor(rawCustom, d.value, lookup);
         if (value === null) continue;
         value = value.trim();
         if (!value) continue;
@@ -5251,7 +5598,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         accepted.set(prop, d);
         continue;
       }
-      let value = resolveVars(d.value, lookup);
+      let value = resolveVarsFor(rawCustom, d.value, lookup);
       if (value === null) continue;
       value = value.trim();
       if (!value) continue;
@@ -5275,19 +5622,56 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     else normalDecls.push(d);
   }
   const filteredWinners = filterSideTableDecls(normalDecls);
-  const normalSorted = [];
-  for (const d of filteredWinners.values()) {
-    if (!d.prop.startsWith('--')) normalSorted.push(d);
+  let ownFontSizeValue = null;
+  for (let i = 0; i < normalDecls.length; i++) {
+    const d = normalDecls[i];
+    const prop = d.prop;
+    if (prop !== 'font-size' && prop !== 'font') continue;
+    if (filteredWinners.get(prop) !== d) continue;
+    let value = resolveVarsFor(rawCustom, d.value, lookup);
+    if (value === null) continue;
+    value = value.trim();
+    if (!value) continue;
+    let lower = null;
+    const vlen = value.length;
+    if (vlen === 7 || vlen === 5 || vlen === 6 || vlen === 12) lower = value.toLowerCase();
+    if (lower === 'unset' || lower === 'revert' || lower === 'revert-layer') {
+      lower = INHERITED_SET.has(prop) ? 'inherit' : 'initial';
+    }
+    if (prop === 'font') {
+      if (lower === 'initial') {
+        for (const lp of shorthandLonghandList(prop)) {
+          if (lp === 'font-size') ownFontSizeValue = INHERITED_SET.has(lp) ? 'initial' : null;
+        }
+        continue;
+      }
+      if (lower === 'inherit') {
+        for (const lp of shorthandLonghandList(prop)) {
+          if (lp === 'font-size') ownFontSizeValue = 'inherit';
+        }
+        continue;
+      }
+      const expanded = expandShorthand(prop, value);
+      if (!expanded || expanded['font-size'] === undefined) continue;
+      ownFontSizeValue = expanded['font-size'];
+      continue;
+    }
+    if (lower === 'initial') {
+      ownFontSizeValue = INHERITED_SET.has(prop) ? 'initial' : null;
+      continue;
+    }
+    if (lower === 'inherit') {
+      ownFontSizeValue = 'inherit';
+      continue;
+    }
+    ownFontSizeValue = value;
   }
-  normalSorted.sort(compareDeclPriority);
-  const normalLonghands = buildLonghandMap(normalSorted, lookup).longhands;
   let fontSize = parentFontSize;
-  const ownFontSize = normalLonghands.get('font-size');
-  if (ownFontSize) {
-    const lv = ownFontSize.value.toLowerCase();
+  if (ownFontSizeValue !== null) {
+    const lv = ownFontSizeValue.length === 7 ? ownFontSizeValue.toLowerCase() : '';
     if (lv === 'initial') fontSize = resolver._defaultFontSize;
     else if (lv !== 'inherit') {
-      const v = resolveFontSize(ownFontSize.value, parentFontSize, rootFontSize, viewport);
+      const v = resolveFontSize(ownFontSizeValue, parentFontSize, rootFontSize, viewport);
       if (v !== null) fontSize = v;
     }
   }
@@ -5295,46 +5679,59 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const remBase = rootFontSizeForChildren;
   sideFilterOpts.lengthCtx.parentFontSize = fontSize;
   sideFilterOpts.lengthCtx.rootFontSize = remBase;
-  const acceptedSide = filterSideTableDecls(sideDecls);
+  const acceptedSide = sideDecls.length === 0 ? EMPTY_DECL_MAP : filterSideTableDecls(sideDecls);
   for (const [prop, d] of acceptedSide) filteredWinners.set(prop, d);
   const declaredSideProps = new Set();
+  const hasLonghandDeclaration = new Set();
   for (const prop of filteredWinners.keys()) {
     if (prop.startsWith('--')) continue;
-    for (const lp of shorthandLonghands(prop)) declaredSideProps.add(lp);
     declaredSideProps.add(prop);
+    hasLonghandDeclaration.add(prop);
+    if (isShorthand(prop)) {
+      for (const lp of shorthandLonghandList(prop)) {
+        declaredSideProps.add(lp);
+        hasLonghandDeclaration.add(lp);
+      }
+    }
   }
-  const allDeclProps = new Set();
-  for (const d of decls) {
-    if (d.prop.startsWith('--')) continue;
-    allDeclProps.add(d.prop);
-    for (const lp of shorthandLonghands(d.prop)) allDeclProps.add(lp);
+  for (let i = 0; i < decls.length; i++) {
+    const prop = decls[i].prop;
+    if (prop.startsWith('--')) continue;
+    hasLonghandDeclaration.add(prop);
+    if (isShorthand(prop)) {
+      for (const lp of shorthandLonghandList(prop)) hasLonghandDeclaration.add(lp);
+    }
   }
 
   const sortedWinners = [];
   for (const d of filteredWinners.values()) {
     if (!d.prop.startsWith('--')) sortedWinners.push(d);
   }
-  sortedWinners.sort(compareDeclPriority);
+  if (sortedWinners.length > 1) sortedWinners.sort(compareDeclPriority);
 
-  const { longhands, resetLonghands } = buildLonghandMap(sortedWinners, lookup);
+  const { longhands, resetLonghands } = buildLonghandMap(sortedWinners, lookup, rawCustom);
+  for (const lp of longhands.keys()) hasLonghandDeclaration.add(lp);
+  for (const lp of resetLonghands) hasLonghandDeclaration.add(lp);
 
   const effective = new Map();
   const initialSet = new Set();
   const inheritedLonghands = new Set();
   for (const [p, info] of longhands) {
     const v = info.value;
-    const lv = v.toLowerCase();
-    if (lv === 'initial') {
-      initialSet.add(p);
-      continue;
-    }
-    if (lv === 'inherit') {
-      inheritedLonghands.add(p);
-      if (parentEntry) {
-        const pv = parentEntry.effective.has(p) ? parentEntry.effective.get(p) : parentEntry.inheritedEffective.get(p);
-        if (pv !== undefined) effective.set(p, pv);
+    if (v.length === 7) {
+      const lv = v.toLowerCase();
+      if (lv === 'initial') {
+        initialSet.add(p);
+        continue;
       }
-      continue;
+      if (lv === 'inherit') {
+        inheritedLonghands.add(p);
+        if (parentEntry) {
+          const pv = parentEntry.effective.has(p) ? parentEntry.effective.get(p) : parentEntry.inheritedEffective.get(p);
+          if (pv !== undefined) effective.set(p, pv);
+        }
+        continue;
+      }
     }
     effective.set(p, v);
   }
@@ -5516,6 +5913,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   }
 
   const calcLengths = {};
+  let hasCalcLengths = false;
   let constraintMath = null;
   for (const prop of UNIT_SLOT_PROPS) {
     const raw = effective.get(prop);
@@ -5529,7 +5927,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       writeStyleF32(rec, slot + 1, px);
       continue;
     }
-    const len = parseLength(raw);
+    const len = parseLengthMemo(raw);
     if (!len) continue;
     if (len.unit === 'none') {
       if (prop !== 'max-width' && prop !== 'max-height') continue;
@@ -5552,6 +5950,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
             // identical for the absolute/relative positioning equations
             // (CSS2 §10.3.7 / §9.4.3) whenever the margin is not auto.
             calcLengths[prop] = { pct: decomp.pct, px: decomp.px, expression: len.expression };
+            hasCalcLengths = true;
             writeStyleU32(rec, slot, UNIT.PCT);
             writeStyleF32(rec, slot + 1, decomp.pct);
             continue;
@@ -5690,17 +6089,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     }
   }
 
-  const customEntries = [];
-  for (const [k, v] of rawCustom) customEntries.push([k, v]);
-  customEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const inheritedEntries = [];
   for (const [k, v] of inheritedEffective) inheritedEntries.push([k, v]);
-  inheritedEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  if (inheritedEntries.length > 1) inheritedEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
 
-  const hasLonghandDeclaration = new Set(longhands.keys());
-  for (const lp of resetLonghands) hasLonghandDeclaration.add(lp);
-  for (const lp of declaredSideProps) hasLonghandDeclaration.add(lp);
-  for (const lp of allDeclProps) hasLonghandDeclaration.add(lp);
   let animationRawText = null;
   let transitionRawText = null;
   let anyAnimationLonghand = false;
@@ -5711,7 +6103,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   }
   for (const d of sortedWinners) {
     if (d.prop !== 'animation' && d.prop !== 'transition') continue;
-    const rv = resolveVars(d.value, lookup);
+    const rv = resolveVarsFor(rawCustom, d.value, lookup);
     if (rv === null) continue;
     const t = rv.trim();
     if (!t || isCssWideKeyword(t.toLowerCase())) {
@@ -5773,32 +6165,57 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   // descendants and pseudo-elements, `cp` covers explicit `clip-path: inherit`
   // (M789): when the parent's resolved value changes (DIRTY.STYLE-only update),
   // its fingerprint changes and children re-resolve.
-  const inheritedFingerprint = JSON.stringify({
-    fs: fontSize,
-    rfs: rootFontSizeForChildren,
-    color: [color.r, color.g, color.b, color.a],
-    custom: customEntries,
-    inh: inheritedEntries,
-    fb: flexBasis,
-    an: animationStyle,
-    ts: textStroke,
-    tsh: textShadow,
-    bf: effective.has('backdrop-filter') ? effective.get('backdrop-filter') : null,
-    flt: effective.has('filter') ? effective.get('filter') : null,
-    tp: textPaint,
-    ma: marginAuto,
-    ct: contentRaw,
-    cr: counterReset,
-    cs: counterSet,
-    ci: counterIncrement,
-    cl: calcLengths,
-    cp: boxExtras ? boxExtras.clipPath : null,
-    bs: shadowGroup ? shadowGroup.boxShadow : EMPTY_SHADOWS,
-    ws: whiteSpace,
-    wb: wordBreak,
-    ow: overflowWrap,
-    tbl: tableStyle,
-  });
+  const inheritedEntriesJson = inheritedEntries.length === 0 ? '[]' : JSON.stringify(inheritedEntries);
+  const flexBasisJson = flexBasis === null
+    ? 'null'
+    : (typeof flexBasis === 'string' ? jsonStringValue(flexBasis) : JSON.stringify(flexBasis));
+  const animationJson = animationStyle === null ? 'null' : JSON.stringify(animationStyle);
+  const textStrokeJson = textStroke === null ? 'null' : JSON.stringify(textStroke);
+  const textShadowJson = textShadow === EMPTY_SHADOWS || textShadow.length === 0 ? '[]' : JSON.stringify(textShadow);
+  const bfRaw = effective.has('backdrop-filter') ? effective.get('backdrop-filter') : null;
+  const bfJson = bfRaw === null || bfRaw === undefined ? 'null' : jsonStringValue(bfRaw);
+  const fltRaw = effective.has('filter') ? effective.get('filter') : null;
+  const fltJson = fltRaw === null || fltRaw === undefined ? 'null' : jsonStringValue(fltRaw);
+  const textPaintJson = textPaint === null ? 'null' : JSON.stringify(textPaint);
+  const marginAutoJson = marginAuto === NO_MARGIN_AUTO ? NO_MARGIN_AUTO_JSON : JSON.stringify(marginAuto);
+  const contentJson = contentRaw === null ? 'null' : jsonStringValue(contentRaw);
+  const counterResetJson = counterReset === null ? 'null' : JSON.stringify(counterReset);
+  const counterSetJson = counterSet === null ? 'null' : JSON.stringify(counterSet);
+  const counterIncrementJson = counterIncrement === null ? 'null' : JSON.stringify(counterIncrement);
+  const calcLengthsJson = hasCalcLengths ? JSON.stringify(calcLengths) : '{}';
+  const clipPathValue = boxExtras ? boxExtras.clipPath : null;
+  const clipPathJson = clipPathValue === null || clipPathValue === undefined ? 'null' : JSON.stringify(clipPathValue);
+  const boxShadowValue = shadowGroup ? shadowGroup.boxShadow : null;
+  const boxShadowJson = boxShadowValue === null || boxShadowValue === EMPTY_SHADOWS || boxShadowValue.length === 0
+    ? '[]'
+    : JSON.stringify(boxShadowValue);
+  const tableStyleJson = tableStyle === null ? 'null' : JSON.stringify(tableStyle);
+  const inheritedFingerprint = '{"fs":' + jsonNumberValue(fontSize)
+    + ',"rfs":' + jsonNumberValue(rootFontSizeForChildren)
+    + ',"color":[' + jsonNumberValue(color.r) + ',' + jsonNumberValue(color.g) + ','
+    + jsonNumberValue(color.b) + ',' + jsonNumberValue(color.a) + ']'
+    + ',"custom":' + rawCustomEntriesJson(rawCustom)
+    + ',"inh":' + inheritedEntriesJson
+    + ',"fb":' + flexBasisJson
+    + ',"an":' + animationJson
+    + ',"ts":' + textStrokeJson
+    + ',"tsh":' + textShadowJson
+    + ',"bf":' + bfJson
+    + ',"flt":' + fltJson
+    + ',"tp":' + textPaintJson
+    + ',"ma":' + marginAutoJson
+    + ',"ct":' + contentJson
+    + ',"cr":' + counterResetJson
+    + ',"cs":' + counterSetJson
+    + ',"ci":' + counterIncrementJson
+    + ',"cl":' + calcLengthsJson
+    + ',"cp":' + clipPathJson
+    + ',"bs":' + boxShadowJson
+    + ',"ws":' + jsonStringValue(whiteSpace)
+    + ',"wb":' + jsonStringValue(wordBreak)
+    + ',"ow":' + jsonStringValue(overflowWrap)
+    + ',"tbl":' + tableStyleJson
+    + '}';
 
   const entry = {
     node,
@@ -5837,7 +6254,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     counterReset,
     counterSet,
     counterIncrement,
-    calcLengths: Object.keys(calcLengths).length > 0 ? calcLengths : null,
+    calcLengths: hasCalcLengths ? calcLengths : null,
     flexBasis,
     textStroke,
     textPaint,
@@ -6304,6 +6721,7 @@ export class StyleResolver {
     this._uaDefaults = options.uaDefaults !== false;
     this._rules = [];
     this._pseudoRules = [];
+    this._ruleIndex = null;
     this._cache = new Map();
     this._pseudoCache = new Map();
     this._tables = createSideTables();
@@ -6424,7 +6842,7 @@ export class StyleResolver {
         }
       }
       if (elementSelectors.length > 0) {
-        parsed.push({
+        const entry = {
           ast: { kind: 'list', selectors: elementSelectors, specificity: maxSpecificityList(elementSelectors), text: selectorText },
           declarations,
           sharedDecls: typeof rule.selector === 'string' && elementSelectors.length === 1
@@ -6433,7 +6851,15 @@ export class StyleResolver {
           media,
           order,
           index: i,
-        });
+        };
+        if (typeof rule.selector === 'string') {
+          const reqs = new Array(elementSelectors.length);
+          for (let k = 0; k < elementSelectors.length; k++) {
+            reqs[k] = subjectRequirementForComplex(elementSelectors[k]);
+          }
+          RULE_SUBJECT_REQUIREMENTS.set(entry, reqs);
+        }
+        parsed.push(entry);
       }
       for (const [pseudoElement, group] of pseudoGroups) {
         pseudoParsed.push({
@@ -6454,6 +6880,7 @@ export class StyleResolver {
     pseudoParsed.sort((a, b) => (a.order - b.order) || (a.index - b.index));
     this._rules = parsed;
     this._pseudoRules = pseudoParsed;
+    this._ruleIndex = buildRuleIndex(parsed);
     this._needSiblingSnap = needsSiblingSnapshot(parsed, pseudoParsed);
     this._needDescSnap = needsDescendantSnapshot(parsed, pseudoParsed);
     this._needEmptySnap = needsEmptySnapshot(parsed, pseudoParsed);
@@ -7121,8 +7548,7 @@ export class StyleResolver {
 
   _computeEntryMemoized(node, parentEntry, ctx, pseudoKey, pseudoElement = null, knownSnap, depPseudoKey = '') {
     const pseudoTag = pseudoElement || '';
-    const parentFp = parentEntry ? parentEntry.inheritedFingerprint : '';
-    const stateKey = `${ctx.contextKey}|${pseudoKey}|${depPseudoKey}|${parentFp}`;
+    const stateKey = `${ctx.contextKey}|${pseudoKey}|${depPseudoKey}`;
     const snap = knownSnap !== undefined ? knownSnap : captureNodeInputs(node, this._needSiblingSnap, this._needDescSnap, this._needEmptySnap);
     const childrenRef = Array.isArray(node.childNodes) ? node.childNodes : (isArrayLikeKids(node.children) ? node.children : null);
 
@@ -7177,6 +7603,7 @@ export class StyleResolver {
   }
 
   _prepareContext(options) {
+    beginSnapshotScope();
     // M1282: refresh the object-media fingerprint before any memo is
     // consulted, so an in-place mutation between resolves changes the
     // context key (and bumps the generation) on this very call.
