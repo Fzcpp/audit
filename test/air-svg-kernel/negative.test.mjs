@@ -591,3 +591,140 @@ test('valid root with all option kinds resolves color var against root CustomRow
   const r = assertSetOk('root custom var option', words);
   assert.equal(r.text, '<svg xmlns="http://www.w3.org/2000/svg" color="#00ff00" width="48"/>');
 });
+
+// ---------- header stringCount (word 12) bounds ----------
+
+function stageWordsOn(exports, words) {
+  const ptr = exports.air_svg_input_ensure(words.length * 4);
+  assert.notEqual(ptr, 0, 'staging buffer must be available');
+  const view = new DataView(exports.memory.buffer);
+  for (let i = 0; i < words.length; i += 1) view.setUint32(ptr + i * 4, words[i] >>> 0, true);
+  return ptr;
+}
+
+function freshKernel() {
+  return new WebAssembly.Instance(wasmModule, {}).exports;
+}
+
+test('header stringCount above stringPoolWordCount returns typed 110 without trap or instance poisoning', () => {
+  const base = minimalSvg1Words();
+  const poolWords = wordView(base).u32(14);
+  assert.equal(poolWords, 2, 'minimal pool: byteLength word + one padded data word');
+  const extremes = [
+    poolWords + 1,
+    0x00100000,
+    0x00ffffff,
+    0x04000000,
+    0x10000000,
+    0x40000000,
+    0x7fffffff,
+    0x80000000,
+    0xfffffffe,
+    0xffffffff,
+  ];
+
+  for (const value of extremes) {
+    const h = newSession();
+    assert.notEqual(h, 0);
+    try {
+      const bad = wordView(base).setU32(12, value).toWords();
+      const ptr = stageWords(bad);
+      assert.equal(
+        wasmExports.air_svg_set_input(h, ptr, bad.length),
+        SVG1_ERROR.STRING_POOL_SIZE_MISMATCH,
+        `stringCount 0x${value.toString(16)} must be typed 110`,
+      );
+      assert.equal(wasmExports.air_svg_last_status(h), SVG1_ERROR.STRING_POOL_SIZE_MISMATCH);
+      // the same handle and the shared instance stay usable after rejection
+      const good = minimalSvg1Words();
+      const gptr = stageWords(good);
+      assert.equal(wasmExports.air_svg_set_input(h, gptr, good.length), STATUS_OK);
+      assert.equal(wasmExports.air_svg_serialize(h), STATUS_OK);
+      assert.equal(
+        new TextDecoder().decode(readOutput(h).bytes),
+        '<svg xmlns="http://www.w3.org/2000/svg"/>',
+      );
+    } finally {
+      freeSession(h);
+    }
+  }
+
+  // A pristine instance hit with 0xFFFFFFFF keeps session_new/set_input alive
+  // (the pre-fix trap poisoned every later call on the shared instance).
+  const ex = freshKernel();
+  const badWords = wordView(base).setU32(12, 0xffffffff).toWords();
+  const h = ex.air_svg_session_new();
+  assert.notEqual(h, 0);
+  const badPtr = stageWordsOn(ex, badWords);
+  assert.equal(ex.air_svg_set_input(h, badPtr, badWords.length), SVG1_ERROR.STRING_POOL_SIZE_MISMATCH);
+  assert.equal(ex.air_svg_last_status(h), SVG1_ERROR.STRING_POOL_SIZE_MISMATCH);
+  const goodPtr = stageWordsOn(ex, base);
+  assert.equal(ex.air_svg_set_input(h, goodPtr, base.length), STATUS_OK);
+  assert.equal(ex.air_svg_serialize(h), STATUS_OK);
+  const h2 = ex.air_svg_session_new();
+  assert.notEqual(h2, 0);
+  assert.equal(ex.air_svg_session_free(h2), STATUS_OK);
+  assert.equal(ex.air_svg_session_free(h), STATUS_OK);
+});
+
+test('header stringCount memory-amplification guard: huge counts on a tiny blob do not grow linear memory', () => {
+  const base = minimalSvg1Words();
+  for (const value of [0x04000000, 0x00100000, 0x00ffffff, 0xffffffff]) {
+    const ex = freshKernel();
+    const h = ex.air_svg_session_new();
+    assert.notEqual(h, 0);
+    try {
+      const bad = wordView(base).setU32(12, value).toWords();
+      const ptr = stageWordsOn(ex, bad);
+      const before = ex.memory.buffer.byteLength;
+      const status = ex.air_svg_set_input(h, ptr, bad.length);
+      const after = ex.memory.buffer.byteLength;
+      assert.equal(status, SVG1_ERROR.STRING_POOL_SIZE_MISMATCH, `stringCount 0x${value.toString(16)}`);
+      assert.ok(
+        after - before <= 1024 * 1024,
+        `decoding stringCount 0x${value.toString(16)} grew memory by ${after - before} B (before ${before}, after ${after})`,
+      );
+      const good = minimalSvg1Words();
+      const gptr = stageWordsOn(ex, good);
+      assert.equal(ex.air_svg_set_input(h, gptr, good.length), STATUS_OK);
+      assert.equal(ex.air_svg_serialize(h), STATUS_OK);
+    } finally {
+      ex.air_svg_session_free(h);
+    }
+  }
+});
+
+test('single-word mutation sweep: no header/row/pool word mutation traps the kernel', () => {
+  const { words: richWords } = packBase();
+  const docs = [minimalSvg1Words(), richWords];
+  const values = [0, 1, 0x00100000, 0x40000000, 0x7fffffff, 0x80000000, 0xffffffff];
+  const ex = freshKernel();
+  for (const base of docs) {
+    for (let i = 0; i < base.length; i += 1) {
+      for (const value of values) {
+        const mutated = base.slice();
+        mutated[i] = value >>> 0;
+        const h = ex.air_svg_session_new();
+        assert.notEqual(h, 0);
+        try {
+          const ptr = stageWordsOn(ex, mutated);
+          const status = ex.air_svg_set_input(h, ptr, mutated.length);
+          assert.equal(ex.air_svg_last_status(h), status);
+          assert.ok(
+            status === STATUS_OK || (status >= 100 && status <= 123) || (status >= 200 && status <= 203),
+            `unexpected status ${status} for word ${i} = 0x${value.toString(16)}`,
+          );
+          if (status === STATUS_OK) {
+            const ser = ex.air_svg_serialize(h);
+            assert.ok(
+              ser === STATUS_OK || (ser >= 200 && ser <= 203),
+              `unexpected serialize status ${ser} for word ${i} = 0x${value.toString(16)}`,
+            );
+          }
+        } finally {
+          ex.air_svg_session_free(h);
+        }
+      }
+    }
+  }
+});

@@ -244,16 +244,31 @@ thread_local! {
     static SESSIONS: RefCell<Vec<Option<SvgSession>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Run `f` over the session behind `handle`. The session is temporarily taken
+/// out of the slot table so no `RefCell` borrow is held while `f` runs: a
+/// trap inside `f` (panic = abort on wasm) can then not leave the table
+/// borrowed and poison every later call; the slot is restored on normal
+/// return.
 #[allow(dead_code)] // used by the wasm-abi / core-embed features
 pub(crate) fn with_session<R>(handle: u32, f: impl FnOnce(&mut SvgSession) -> R) -> Option<R> {
     if handle == 0 {
         return None;
     }
+    let index = (handle - 1) as usize;
+    let mut session = SESSIONS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.get_mut(index).and_then(|slot| slot.take())
+    })?;
+    let result = f(&mut session);
     SESSIONS.with(|cell| {
         let mut list = cell.borrow_mut();
-        list.get_mut((handle - 1) as usize)
-            .and_then(|slot| slot.as_mut().map(f))
-    })
+        if let Some(slot) = list.get_mut(index) {
+            if slot.is_none() {
+                *slot = Some(session);
+            }
+        }
+    });
+    Some(result)
 }
 
 #[allow(dead_code)] // used by the wasm-abi / core-embed features

@@ -348,6 +348,65 @@ fn decode_rejects_u32_max_row_counts_without_wrapping() {
 }
 
 #[test]
+fn decode_bounds_string_count_before_pool_reservations() {
+    let base = encode_svg1(&minimal_doc()).unwrap();
+    let pool_words = base[14];
+    assert!(pool_words >= 1);
+    for value in [
+        pool_words + 1,
+        0x0400_0000,
+        0x1000_0000,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_fffe,
+        u32::MAX,
+    ] {
+        let mut w = base.clone();
+        w[12] = value;
+        let err = decode_svg1(&w).unwrap_err();
+        assert_eq!(err.code(), 110, "stringCount {value:#x}");
+        assert_eq!(err.name(), "STRING_POOL_SIZE_MISMATCH");
+    }
+
+    // stringCount == poolWords is still rejected when entries do not consume
+    // the declared words (one entry cannot cover both words here).
+    let mut w = base.clone();
+    w[12] = pool_words;
+    assert_eq!(decode_svg1(&w).unwrap_err().code(), 110);
+
+    // A rejected body leaves the session and shared wasm-ABI state usable.
+    let mut session = SvgSession::new();
+    let mut bad = base.clone();
+    bad[12] = u32::MAX;
+    assert_eq!(session.set_input_words(&bad), 110);
+    assert_eq!(session.last_status(), 110);
+    assert_eq!(session.set_input_words(&base), STATUS_OK);
+    assert_eq!(session.serialize(), STATUS_OK);
+    assert_eq!(
+        std::str::from_utf8(session.output()).unwrap(),
+        format!("<svg xmlns=\"{}\"/>", SVG_NS)
+    );
+
+    let handle = wasm_abi::air_svg_session_new();
+    assert_ne!(handle, 0);
+    assert_eq!(
+        wasm_abi::air_svg_set_input(handle, bad.as_ptr(), bad.len() as u32),
+        110
+    );
+    assert_eq!(wasm_abi::air_svg_last_status(handle), 110);
+    assert_eq!(
+        wasm_abi::air_svg_set_input(handle, base.as_ptr(), base.len() as u32),
+        STATUS_OK
+    );
+    assert_eq!(wasm_abi::air_svg_serialize(handle), STATUS_OK);
+    let other = wasm_abi::air_svg_session_new();
+    assert_ne!(other, 0);
+    assert_ne!(other, handle);
+    assert_eq!(wasm_abi::air_svg_session_free(other), STATUS_OK);
+    assert_eq!(wasm_abi::air_svg_session_free(handle), STATUS_OK);
+}
+
+#[test]
 fn decode_rejects_tree_deeper_than_512() {
     let mut b = Builder::new();
     b.push_node(-1, 1, Some("svg"), None);

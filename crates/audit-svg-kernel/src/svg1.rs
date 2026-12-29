@@ -399,8 +399,20 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
     }
 
     // ---- string pool ----
-    let mut strings: Vec<String> = Vec::with_capacity(string_count);
-    let mut seen: HashSet<String> = HashSet::with_capacity(string_count);
+    // Every pool entry consumes at least its `u32 byteLength` word, so a
+    // string count above the declared pool words can never be valid. Reject
+    // it before any reservation so a hostile header cannot amplify memory or
+    // abort the shared wasm instance.
+    if string_count > pool_words {
+        return Err(Svg1Error::StringPoolSizeMismatch {
+            declared: words[14],
+            actual: string_count,
+        });
+    }
+    // Reservations grow with entries actually validated (never with the raw
+    // header count) and are fallible: allocation failure maps to typed 114.
+    let mut strings: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let (pool_start, pool_end) = pool_range;
     let mut pos = pool_start;
     let mut total_bytes = 0usize;
@@ -435,7 +447,10 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
                 actual: pool_end - pool_start,
             });
         }
-        let mut bytes = Vec::with_capacity(word_len * 4);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(word_len * 4)
+            .map_err(|_| Svg1Error::StringPoolTooLarge(total_bytes))?;
         for w in &words[pos..next] {
             bytes.extend_from_slice(&w.to_le_bytes());
         }
@@ -444,9 +459,20 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
         }
         bytes.truncate(byte_len);
         let s = String::from_utf8(bytes).map_err(|_| Svg1Error::InvalidUtf8 { string: idx + 1 })?;
-        if !seen.insert(s.clone()) {
+        if seen.contains(&s) {
             return Err(Svg1Error::DuplicateString { string: idx + 1 });
         }
+        seen.try_reserve(1)
+            .map_err(|_| Svg1Error::StringPoolTooLarge(total_bytes))?;
+        strings
+            .try_reserve(1)
+            .map_err(|_| Svg1Error::StringPoolTooLarge(total_bytes))?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(s.len())
+            .map_err(|_| Svg1Error::StringPoolTooLarge(total_bytes))?;
+        owned.push_str(&s);
+        seen.insert(owned);
         strings.push(s);
         pos = next;
     }
@@ -486,12 +512,24 @@ pub fn decode_svg1(words: &[u32]) -> Result<Svg1Doc, Svg1Error> {
             return Err(Svg1Error::OptionFieldInconsistent { field });
         }
     }
-    let width = width_id.checked_sub(1).map(|_| get_str(width_id).unwrap_or("").to_string());
-    let height = height_id.checked_sub(1).map(|_| get_str(height_id).unwrap_or("").to_string());
-    let color = color_id.checked_sub(1).map(|_| get_str(color_id).unwrap_or("").to_string());
-    let override_color = override_color_id
-        .checked_sub(1)
-        .map(|_| get_str(override_color_id).unwrap_or("").to_string());
+    let clone_checked = |s: &str| -> Result<String, Svg1Error> {
+        let mut out = String::new();
+        out.try_reserve_exact(s.len())
+            .map_err(|_| Svg1Error::StringPoolTooLarge(s.len()))?;
+        out.push_str(s);
+        Ok(out)
+    };
+    let opt_string = |id: u32| -> Result<Option<String>, Svg1Error> {
+        if id == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(clone_checked(get_str(id).unwrap_or(""))?))
+        }
+    };
+    let width = opt_string(width_id)?;
+    let height = opt_string(height_id)?;
+    let color = opt_string(color_id)?;
+    let override_color = opt_string(override_color_id)?;
 
     // ---- node rows ----
     let mut nodes: Vec<Svg1Node> = Vec::with_capacity(node_count);

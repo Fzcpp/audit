@@ -39,7 +39,10 @@ exports for linking into `audit-core` as an `rlib`.
 
 Sessions live in a thread-local `RefCell<Vec<Option<SvgSession>>>` table; input
 staging is a separate thread-local `RefCell<Vec<u8>>` (per-namespace staging,
-no `CoreArena` slot change). `wasm32-unknown-unknown` is single-threaded, so
+no `CoreArena` slot change). `with_session` takes the session out of its slot
+while the call runs and restores it on normal return, so no `RefCell` borrow
+is held across decode/serialize (a trap cannot leave the table borrowed and
+poison every later call). `wasm32-unknown-unknown` is single-threaded, so
 the holders behave as process-wide state there; native threads get isolated
 state. No `static mut`, no imports, `#![deny(unsafe_code)]` with the lint
 allowed only on `wasm_abi` (raw-pointer read of the caller-staged input).
@@ -102,6 +105,13 @@ Option validation (`air_svg_set_input`, `200..=203`): `200`
 4-byte boundary]`. Entries are valid UTF-8 only, must not duplicate an earlier
 entry, padding bytes must be zero, total packed bytes <= 64 MiB. The pool must
 consume exactly `stringPoolWordCount` words. Empty strings are allowed.
+`stringCount` must not exceed `stringPoolWordCount` (every entry consumes at
+least its `byteLength` word); larger counts are rejected with
+`STRING_POOL_SIZE_MISMATCH` before any pool reservation. The `strings` /
+duplicate-set containers grow with validated entries via fallible
+`try_reserve` (allocation failure maps to `STRING_POOL_TOO_LARGE`, as do the
+option-string clones), so a hostile header cannot amplify memory or abort the
+wasm instance.
 
 ### Node rows (stride 16 words, 64 B)
 
@@ -217,15 +227,17 @@ node --test ../../test/air-svg-kernel
 ```
 
 The committed `dist/audit_svg_kernel.wasm` is the deterministic output of the
-release build (0 imports, 12 exports, 271,065 B, sha256
-`5fdc812661059cdb2d9f84ce8720d6ac12f357ba0bcc4bea2c738bb68499f6b1`); a clean
+release build (0 imports, 12 exports, 272,233 B, sha256
+`fceb64edc045916ef68dc40a5308c1f0402d07e44bfcdc736a2de1c37176a376`); a clean
 `CARGO_TARGET_DIR` rebuild reproduces it byte-for-byte. `Cargo.lock` has no
 external dependencies.
 
-Verification suites: `cargo test --offline --locked` (21 tests: codec
-round-trip, typed decode error matrix incl. u32::MAX range overflow, serializer,
-sanitizer/CSS units, native session/wasm-ABI smoke, core_embed surface) and
-`node --test test/air-svg-kernel` (51 tests: parity corpus vs
-`serializeSvgNode`, negative matrix/ABI lifecycle incl. wasm32 0xFFFFFFFF row
-count overflow → typed 116/118, deterministic sanitizer fuzz with 400 hostile
-trees + targeted paint/URL corpora + attribute sweep).
+Verification suites: `cargo test --offline --locked` (22 tests: codec
+round-trip, typed decode error matrix incl. u32::MAX range overflow and
+bounded `stringCount`, serializer, sanitizer/CSS units, native session/wasm-ABI
+smoke, core_embed surface) and `node --test test/air-svg-kernel` (54 tests:
+parity corpus vs `serializeSvgNode`, negative matrix/ABI lifecycle incl.
+wasm32 0xFFFFFFFF row count overflow → typed 116/118, header `stringCount`
+extremes → typed 110 with instance survival and bounded linear-memory growth,
+single-word mutation sweep with no traps, deterministic sanitizer fuzz with 400
+hostile trees + targeted paint/URL corpora + attribute sweep).
