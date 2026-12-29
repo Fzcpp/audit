@@ -35,6 +35,14 @@
 //! `2` no glyph mapped for the code point, `3` outline/bbox unavailable. The output buffer is
 //! transient shared state: read it immediately; any later `fs_fill_advances` or `fs_glyph_bbox`
 //! call overwrites it. Failed queries leave the buffer untouched.
+//!
+//! Input staging: `fs_input_ensure_capacity` / `fs_input_ptr` / `fs_input_capacity` are
+//! backed by the shared `audit-arena` thread-local singleton's Font slot (slot 0, 64-byte
+//! aligned, 64 MiB total arena cap fail-closed). `stage_ensure` resets only the Font slot
+//! cursor, so repeated staging stays at the slot base instead of growing without bound;
+//! `fs_input_capacity()` reports the high-water slot capacity (64-byte aligned, `>=` the
+//! last requested length). Over-cap requests return a null pointer fail-closed and leave the
+//! arena layout, capacities and cursors unchanged.
 
 mod safety;
 mod shaper;
@@ -51,14 +59,36 @@ use shaper::FaceMetrics;
 use std::cell::RefCell;
 use ttf_parser::GlyphId;
 
-/// Upper bound accepted by [`Engine::ensure_input_capacity`] / `fs_input_ensure_capacity`.
-/// Requests above the cap leave the staged buffer unchanged instead of attempting a
-/// multi-gigabyte `Vec::resize` (which aborts the `panic = "abort"` wasm build). Callers
-/// observe the refusal fail-closed through `fs_input_capacity()` staying below the request.
-pub const MAX_INPUT_CAPACITY: u32 = 256 * 1024 * 1024;
+/// Upper bound accepted by [`Engine::ensure_input_capacity`] /
+/// [`fs_input_ensure_capacity`]: the canonical `audit-arena` 64 MiB total arena
+/// cap ([`audit_arena::ARENA_MAX_BYTES`]). Requests above the cap fail closed
+/// with a null pointer (leaving the arena layout, capacities and cursors
+/// unchanged) instead of attempting a multi-gigabyte allocation (which aborts
+/// the `panic = "abort"` wasm build). Callers observe the refusal through the
+/// null pointer and `fs_input_capacity()` staying below the request.
+pub const MAX_INPUT_CAPACITY: u32 = audit_arena::ARENA_MAX_BYTES as u32;
+
+/// Borrow the staged Font slot bytes as a slice of `len` bytes.
+///
+/// The Font slot is the shared `audit-arena` thread-local singleton slot
+/// (`FONT_SLOT`, slot 0, 64-byte aligned). `stage_ensure` keeps
+/// `capacity >= cursor` and relocation copies the staged cursor bytes, so
+/// `[slot_base, slot_base + len)` stays inside the slot until another actor
+/// restages the Font slot.
+fn staged_input(len: usize) -> &'static [u8] {
+    if len == 0 {
+        return &[];
+    }
+    // SAFETY: `len` is the cursor recorded by the last successful
+    // `audit_arena::stage_ensure(FONT_SLOT, len)`; the arena storage lives for
+    // the thread and no mutable borrow of it exists while callers read.
+    unsafe {
+        std::slice::from_raw_parts(audit_arena::ptr(audit_arena::FONT_SLOT) as *const u8, len)
+    }
+}
 
 pub struct Engine {
-    input: Vec<u8>,
+    input_len: usize,
     metrics: Option<FaceMetrics>,
     advance_output: Vec<f32>,
     shaping_glyphs: Vec<GlyphId>,
@@ -67,30 +97,44 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Self {
         Self {
-            input: Vec::new(),
+            input_len: 0,
             metrics: None,
             advance_output: Vec::new(),
             shaping_glyphs: Vec::new(),
         }
     }
 
+    /// Base pointer of the shared `audit-arena` Font slot (64-byte aligned).
     pub fn input_ptr(&mut self) -> *mut u8 {
-        self.input.as_mut_ptr()
+        audit_arena::ptr(audit_arena::FONT_SLOT)
     }
 
+    /// Staged input length in bytes (the Font slot cursor set by the last
+    /// successful [`Engine::ensure_input_capacity`] call).
     pub fn input_len(&self) -> u32 {
-        self.input.len() as u32
+        self.input_len as u32
     }
 
-    /// Resize the staged input buffer to `bytes` (zero-filled) and return its pointer.
-    /// Requests above [`MAX_INPUT_CAPACITY`] are refused without resizing: callers must check
-    /// [`Engine::input_len`] / `fs_input_capacity` and fail closed if it stayed below `bytes`.
+    /// High-water byte capacity of the shared Font slot (64-byte aligned,
+    /// `>= input_len()` after any successful staging).
+    pub fn input_capacity(&self) -> u32 {
+        audit_arena::capacity(audit_arena::FONT_SLOT) as u32
+    }
+
+    /// Stage `bytes` in the shared `audit-arena` Font slot and return its
+    /// 64-byte-aligned base pointer. Only the Font slot cursor is reset;
+    /// capacity grows to the 64-byte-aligned size under the 64 MiB arena cap.
+    /// Requests above [`MAX_INPUT_CAPACITY`] (or that would exceed the total
+    /// arena cap) fail closed with a null pointer and leave the arena layout,
+    /// capacities, cursors and the staged length unchanged.
     pub fn ensure_input_capacity(&mut self, bytes: u32) -> *mut u8 {
-        if bytes > MAX_INPUT_CAPACITY {
-            return self.input.as_mut_ptr();
+        match audit_arena::stage_ensure(audit_arena::FONT_SLOT, bytes as usize) {
+            Ok(ptr) => {
+                self.input_len = bytes as usize;
+                ptr
+            }
+            Err(_) => std::ptr::null_mut(),
         }
-        self.input.resize(bytes as usize, 0);
-        self.input.as_mut_ptr()
     }
 
     pub fn parse_face(&mut self, face_index: u32, font_size_px: f32) -> i32 {
@@ -98,15 +142,16 @@ impl Engine {
             self.metrics = None;
             return ShaperError::InvalidFontSize.code();
         }
+        let input = staged_input(self.input_len);
         if let Some(metrics) = self.metrics.as_mut() {
-            if metrics.matches_source(&self.input, face_index) {
+            if metrics.matches_source(input, face_index) {
                 if !metrics.font_size_matches(font_size_px) {
                     metrics.reuse_for_size(font_size_px);
                 }
                 return 0;
             }
         }
-        match FaceMetrics::parse(&self.input, face_index, font_size_px) {
+        match FaceMetrics::parse(input, face_index, font_size_px) {
             Ok(metrics) => {
                 self.metrics = Some(metrics);
                 0
@@ -121,17 +166,18 @@ impl Engine {
     pub fn read_code_points(&self, code_point_count: u32) -> Option<Vec<u32>> {
         let count = code_point_count as usize;
         let byte_len = count.checked_mul(4)?;
-        if byte_len > self.input.len() {
+        if byte_len > self.input_len {
             return None;
         }
+        let input = staged_input(self.input_len);
         let mut cps = Vec::with_capacity(count);
         for i in 0..count {
             let off = i * 4;
             let cp = u32::from_le_bytes([
-                self.input[off],
-                self.input[off + 1],
-                self.input[off + 2],
-                self.input[off + 3],
+                input[off],
+                input[off + 1],
+                input[off + 2],
+                input[off + 3],
             ]);
             cps.push(cp);
         }
@@ -143,11 +189,11 @@ impl Engine {
         let Some(byte_len) = count.checked_mul(4) else {
             return 0;
         };
-        if byte_len > self.input.len() {
+        if byte_len > self.input_len {
             return 0;
         }
         let Engine {
-            input,
+            input_len,
             metrics,
             advance_output,
             ..
@@ -155,6 +201,7 @@ impl Engine {
         let Some(metrics) = metrics.as_ref() else {
             return 0;
         };
+        let input = staged_input(*input_len);
         metrics.fill_advances_le_bytes(&input[..byte_len], advance_output)
     }
 
@@ -167,7 +214,7 @@ impl Engine {
     /// can match such rules.
     pub fn check_shaping(&mut self, code_point_count: u32) -> i32 {
         let Engine {
-            input,
+            input_len,
             metrics,
             shaping_glyphs,
             ..
@@ -182,9 +229,10 @@ impl Engine {
         let Some(byte_len) = count.checked_mul(4) else {
             return ShapingCode::InvalidInput.code();
         };
-        if byte_len > input.len() {
+        if byte_len > *input_len {
             return ShapingCode::InvalidInput.code();
         }
+        let input = staged_input(*input_len);
         metrics.fill_glyphs_le_bytes(&input[..byte_len], shaping_glyphs);
         metrics.check_supported_shaping_glyphs(shaping_glyphs).code()
     }
@@ -238,7 +286,7 @@ pub extern "C" fn fs_input_ptr() -> *mut u8 {
 
 #[no_mangle]
 pub extern "C" fn fs_input_capacity() -> u32 {
-    ENGINE.with(|e| e.borrow().input_len())
+    ENGINE.with(|e| e.borrow().input_capacity())
 }
 
 #[no_mangle]
@@ -418,11 +466,11 @@ mod tests {
         assert_eq!(engine.parse_face(0, 0.0), 0);
 
         engine.ensure_input_capacity(4);
-        engine.input[0..4].copy_from_slice(b"BAD!");
+        staged_mut(&mut engine).copy_from_slice(b"BAD!");
         assert_eq!(engine.parse_face(0, 16.0), ShaperError::UnknownMagic.code());
 
         engine.ensure_input_capacity(100);
-        engine.input.fill(0);
+        staged_mut(&mut engine).fill(0);
         assert_eq!(engine.parse_face(0, 16.0), ShaperError::UnknownMagic.code());
     }
 
@@ -651,7 +699,7 @@ mod tests {
 
         // A failed parse drops the face and reports no-face again without touching the buffer.
         engine.ensure_input_capacity(4);
-        engine.input[0..4].copy_from_slice(b"BAD!");
+        staged_mut(&mut engine).copy_from_slice(b"BAD!");
         assert_eq!(engine.parse_face(0, 16.0), ShaperError::UnknownMagic.code());
         assert_eq!(engine.glyph_bbox(65), GlyphBBoxCode::NoFace.code());
         assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
@@ -1812,9 +1860,29 @@ mod tests {
 
     fn stage_bytes(engine: &mut Engine, bytes: &[u8]) {
         let ptr = engine.ensure_input_capacity(bytes.len() as u32);
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        assert!(!ptr.is_null());
+        if !bytes.is_empty() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            }
         }
+    }
+
+    /// Copy the currently staged Font slot bytes (length = `Engine::input_len`).
+    fn staged_bytes_copy(engine: &mut Engine) -> Vec<u8> {
+        let len = engine.input_len() as usize;
+        let ptr = engine.input_ptr();
+        if len == 0 {
+            return Vec::new();
+        }
+        unsafe { std::slice::from_raw_parts(ptr, len).to_vec() }
+    }
+
+    /// Mutable view of the currently staged Font slot bytes.
+    fn staged_mut(engine: &mut Engine) -> &mut [u8] {
+        let len = engine.input_len() as usize;
+        let ptr = engine.input_ptr();
+        unsafe { std::slice::from_raw_parts_mut(ptr, len) }
     }
 
     #[test]
@@ -1967,7 +2035,7 @@ mod tests {
         assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
 
         // Same length but mutated source bytes must not reuse the resident metrics.
-        engine.input[0] ^= 0xFF;
+        staged_mut(&mut engine)[0] ^= 0xFF;
         assert_eq!(
             engine.parse_face(0, 16.0),
             ShaperError::UnknownMagic.code()
@@ -2082,9 +2150,11 @@ mod tests {
         assert_eq!(engine.fill_advances(1), 1);
     }
 
-    /// M128: oversized `ensure_input_capacity` requests are refused without allocating or
-    /// touching the staged bytes, so callers see `input_len() < requested` and fail closed
-    /// instead of tripping a multi-gigabyte allocation abort in wasm.
+    /// M128/M180: oversized `ensure_input_capacity` requests above the 64 MiB
+    /// `audit-arena` Font slot cap fail closed with a null pointer without
+    /// allocating, relocating or touching the staged bytes; ordinary growth and
+    /// shrink stage the requested length while the arena keeps the high-water
+    /// 64-byte-aligned capacity.
     #[test]
     fn engine_buffer_capacity_cap_refuses_oversized_requests() {
         let ttf = fixture::build_minimal_ttf();
@@ -2093,7 +2163,11 @@ mod tests {
         assert_eq!(engine.parse_face(0, 16.0), 0);
         let before_len = engine.input_len();
         assert_eq!(before_len as usize, ttf.len());
-        assert_eq!(before_len, engine.input.len() as u32);
+        let before_capacity = engine.input_capacity();
+        assert!(before_capacity >= before_len);
+        assert_eq!(before_capacity % audit_arena::SLOT_ALIGN as u32, 0);
+        let before_ptr = engine.input_ptr();
+        assert_eq!(before_ptr as usize % audit_arena::SLOT_ALIGN, 0);
 
         for bytes in [
             MAX_INPUT_CAPACITY + 1,
@@ -2106,29 +2180,129 @@ mod tests {
             }));
             assert!(res.is_ok(), "capacity request {bytes} panicked");
             let ptr = res.unwrap();
-            assert!(!ptr.is_null());
+            assert!(
+                ptr.is_null(),
+                "refused request {bytes} must fail closed with a null pointer"
+            );
             assert_eq!(
                 engine.input_len(),
                 before_len,
                 "refused request {bytes} must leave the staged length unchanged"
             );
-            assert_eq!(engine.input, ttf, "refused request {bytes} must preserve staged bytes");
+            assert_eq!(
+                engine.input_capacity(),
+                before_capacity,
+                "refused request {bytes} must leave the Font slot capacity unchanged"
+            );
+            assert_eq!(
+                engine.input_ptr(),
+                before_ptr,
+                "refused request {bytes} must leave the Font slot base unchanged"
+            );
+            assert_eq!(
+                staged_bytes_copy(&mut engine),
+                ttf,
+                "refused request {bytes} must preserve staged bytes"
+            );
             // The intact staged source still reuses the resident metrics (or reparses).
             assert_eq!(engine.parse_face(0, 16.0), 0, "after refused request {bytes}");
             assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
         }
 
-        // Ordinary growth and shrink below the cap keep the previous resize semantics.
+        // Ordinary growth and shrink below the cap stage the requested length
+        // while the arena keeps the high-water 64-byte-aligned capacity.
         let grown = engine.ensure_input_capacity(64);
         assert!(!grown.is_null());
+        assert_eq!(grown, before_ptr, "Font is the only populated slot: base stays put");
         assert_eq!(engine.input_len(), 64);
+        assert!(engine.input_capacity() >= 64);
+        assert_eq!(engine.input_capacity() % audit_arena::SLOT_ALIGN as u32, 0);
+        let high_water = engine.input_capacity();
         let shrunk = engine.ensure_input_capacity(8);
         assert!(!shrunk.is_null());
+        assert_eq!(shrunk, grown);
         assert_eq!(engine.input_len(), 8);
+        assert_eq!(engine.input_capacity(), high_water);
         let zero = engine.ensure_input_capacity(0);
         assert!(!zero.is_null());
+        assert_eq!(zero, grown);
         assert_eq!(engine.input_len(), 0);
-        assert_eq!(MAX_INPUT_CAPACITY, 256 * 1024 * 1024);
+        assert_eq!(engine.input_capacity(), high_water);
+        assert_eq!(MAX_INPUT_CAPACITY, 64 * 1024 * 1024);
+        assert_eq!(MAX_INPUT_CAPACITY, audit_arena::ARENA_MAX_BYTES as u32);
+    }
+
+    /// M180: repeated staging resets only the Font slot cursor, and growing
+    /// another slot relocates the shared arena while preserving the staged Font
+    /// bytes and updating the slot base pointer.
+    #[test]
+    fn engine_input_staging_uses_font_slot_and_survives_cross_slot_relocation() {
+        let ttf = fixture::build_minimal_ttf();
+        let mut engine = Engine::new();
+        stage_bytes(&mut engine, &ttf);
+        assert_eq!(engine.input_len() as usize, ttf.len());
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        let layout_before = audit_arena::slot_layout();
+        let font = audit_arena::FONT_SLOT.index();
+        assert_eq!(layout_before.used[font], ttf.len());
+        assert_eq!(layout_before.offsets[font], 0);
+        assert!(layout_before.capacities[font] >= ttf.len());
+        assert_eq!(layout_before.capacities[font] % audit_arena::SLOT_ALIGN, 0);
+        let base_before = engine.input_ptr();
+        assert_eq!(base_before as usize % audit_arena::SLOT_ALIGN, 0);
+        assert_eq!(base_before, audit_arena::ptr(audit_arena::FONT_SLOT));
+
+        // Repeat staging stays at the slot base and does not accumulate cursor
+        // or capacity; smaller staging only resets the Font cursor.
+        for _ in 0..8 {
+            assert_eq!(engine.ensure_input_capacity(ttf.len() as u32), base_before);
+        }
+        assert_eq!(audit_arena::slot_layout(), layout_before);
+        assert_eq!(engine.ensure_input_capacity(16), base_before);
+        let shrunk = audit_arena::slot_layout();
+        assert_eq!(shrunk.used[font], 16);
+        assert_eq!(shrunk.capacities[font], layout_before.capacities[font]);
+        assert_eq!(shrunk.relocation_epoch, layout_before.relocation_epoch);
+        // Re-stage the font bytes (cursor restored to ttf.len()).
+        stage_bytes(&mut engine, &ttf);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+
+        // Growing another namespace slot relocates the shared arena; the Font
+        // cursor bytes are copied to the new location and input_ptr follows.
+        audit_arena::stage_ensure(audit_arena::STYLE_SLOT, 1024).unwrap();
+        let relocated_layout = audit_arena::slot_layout();
+        let style = audit_arena::STYLE_SLOT.index();
+        assert!(relocated_layout.relocation_epoch > layout_before.relocation_epoch);
+        assert_eq!(relocated_layout.offsets[font], 0);
+        assert_eq!(
+            relocated_layout.offsets[style],
+            layout_before.capacities[font],
+            "Style is packed right after the Font slot capacity"
+        );
+        assert_eq!(relocated_layout.capacities[style], 1024);
+        assert_eq!(relocated_layout.used[style], 1024);
+        assert_eq!(relocated_layout.used[font], ttf.len());
+        assert_eq!(relocated_layout.capacities[font], layout_before.capacities[font]);
+        let relocated = engine.input_ptr();
+        assert_eq!(relocated, audit_arena::ptr(audit_arena::FONT_SLOT));
+        assert_ne!(relocated, base_before);
+        assert_eq!(relocated as usize % audit_arena::SLOT_ALIGN, 0);
+        assert_eq!(engine.input_capacity() as usize, relocated_layout.capacities[font]);
+        assert_eq!(staged_bytes_copy(&mut engine), ttf);
+        assert_eq!(engine.ensure_input_capacity(ttf.len() as u32), relocated);
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
+        assert_eq!(engine.metrics().unwrap().font_hash(), fnv1a_32(&ttf));
+
+        // Over-cap staging still fails closed after relocation.
+        let before_over = audit_arena::slot_layout();
+        assert!(engine
+            .ensure_input_capacity(audit_arena::ARENA_MAX_BYTES as u32 + 1)
+            .is_null());
+        assert_eq!(audit_arena::slot_layout(), before_over);
+        assert_eq!(engine.input_ptr(), relocated);
+        assert_eq!(engine.input_len() as usize, ttf.len());
+        assert_eq!(engine.parse_face(0, 16.0), 0);
     }
 
     /// M128: randomized-order size transitions through `Engine::parse_face` are bit-exact

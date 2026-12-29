@@ -23,6 +23,9 @@
  * wasm 实例化不读文件系统：wasm 字节、WebAssembly 命名空间 / Module / Instance 构造器或 instantiate 函数均由调用方注入。
  * M171：fs_* 输入暂存/校验委托给 canonical air-font/font-core-adapter.mjs（createFontCoreAdapter
  * 产生的 adapter 可通过 createFontShaper({ adapter }) / new AirFontShaper(adapter) 直接注入）。
+ * M180：wasm 输入暂存迁到共享 audit-arena Font slot（64 字节对齐高水位容量、64 MiB 上限
+ * fail-closed；fs_input_capacity 返回槽容量 >= 请求长度）。因此 skip-copy 快路径改为
+ * 「owner 匹配 + 记录长度未截断 + 容量 >= 字节数」并保留解析后 fontHash 复核重试。
  */
 
 import { createGraphemeTracker } from './grapheme-break.mjs';
@@ -747,8 +750,8 @@ export class AirFontShaper {
     // Face-list epoch + value-keyed resolution memo: invalidated on openFace/dispose.
     this._facesEpoch = 0;
     this._resolveCache = new Map();
-    this._shaperFs = adapter ? null : adapterCore.createShaperFsAccess(() => this.exports, this.memory, (capacity, requested) => {
-      throw new FontShaperError(`wasm input buffer capacity ${capacity} < ${requested}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED);
+    this._shaperFs = adapter ? null : adapterCore.createShaperFsAccess(() => this.exports, this.memory, (message, details) => {
+      throw new FontShaperError(message, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, details);
     });
   }
 
@@ -834,11 +837,12 @@ export class AirFontShaper {
       }
     }
     const byteLength = faceRec.bytes.byteLength;
-    // 仅当 input 仍完整保留本 face 的字节（owner 匹配、长度未截断）才跳过 19.7MB 拷贝；
+    // 仅当 input 仍完整保留本 face 的字节（owner 匹配、长度未截断、Font slot 高水位容量 >= 请求长度）才跳过 19.7MB 拷贝；
     // 解析后用 wasm 对实际 input 算出的 fnv1a(fontHash) 与首次解析记录的 hash 比对，绝不读陈旧字节。
+    const inputCapacity = this.exports.fs_input_capacity() >>> 0;
     const canSkipCopy = state.inputOwner === owner
       && state.inputByteLength === byteLength
-      && (this.exports.fs_input_capacity() >>> 0) === byteLength;
+      && inputCapacity >= byteLength;
     if (!canSkipCopy) {
       this._writeBytesToInput(faceRec.bytes);
       state.inputOwner = owner;

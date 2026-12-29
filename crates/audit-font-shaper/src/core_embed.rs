@@ -7,6 +7,13 @@
 //! address of every exported entry point keeps all 15 `#[no_mangle]` functions
 //! in the link even under LTO and `--gc-sections`.
 //!
+//! Input staging lives in the shared `audit-arena` thread-local singleton's
+//! Font slot (slot 0, 64-byte aligned, 64 MiB fail-closed total cap); the
+//! resident engine state stays in the crate-local thread-local `ENGINE`
+//! `RefCell`. No `static mut` globals exist, so linking several kernels into
+//! one core cannot collide on font symbols or globals, and the kernels share one
+//! arena per thread.
+//!
 //! This module adds no `#[no_mangle]` symbol, linear memory, allocator or panic
 //! handler, so embedding does not introduce duplicate symbols or a second
 //! memory; the unified wasm keeps the single memory emitted by the root crate's

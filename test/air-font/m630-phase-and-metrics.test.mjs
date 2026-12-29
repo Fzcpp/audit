@@ -87,8 +87,8 @@ function mockShaper(options) {
   const exportsObj = {
     memory: { buffer: new ArrayBuffer(64 * 1024) },
     fs_input_capacity: () => 64 * 1024,
-    fs_input_ensure_capacity: () => {},
-    fs_input_ptr: () => 0,
+    fs_input_ensure_capacity: () => 256,
+    fs_input_ptr: () => 256,
     fs_parse_face: () => { parses += 1; return 0; },
     fs_units_per_em: () => 1000,
     fs_font_hash: () => 7,

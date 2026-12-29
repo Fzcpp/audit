@@ -103,7 +103,8 @@ test('M171 canonical adapter and font-shaper authority agree on real wasm ABI re
   const adapter = createFontCoreAdapter(freshExports());
   const staged = adapter.stageInput(font);
   assert.equal(staged.byteLength, font.byteLength);
-  assert.equal(adapter.inputCapacity(), font.byteLength);
+  assert.ok(adapter.inputCapacity() >= font.byteLength, 'Font slot capacity is high-water >= requested');
+  assert.equal(adapter.inputCapacity() % 64, 0, 'Font slot capacity is 64-byte aligned');
   assert.deepEqual(adapter.parseFace(0, 20), { ok: true, status: 0, faceIndex: 0, fontSizePx: 20 });
 
   assert.equal(authorityMetrics.unitsPerEm, adapter.unitsPerEm());
@@ -233,7 +234,7 @@ test('M171 AirFontShaper via canonical adapter matches raw exports for metrics/a
   );
 });
 
-test('M171 shaper-wired adapter preserves exact capacity staging and the fs_input_capacity equality skip-copy check', () => {
+test('M171/M180 shaper-wired adapter: high-water capacity staging and owner-tracked skip-copy with hash-verified recovery', () => {
   const font = buildMinimalTtf({ includeKern: true });
   const counters = { ensure: 0, parse: 0 };
   const ex = freshExports();
@@ -244,40 +245,70 @@ test('M171 shaper-wired adapter preserves exact capacity staging and the fs_inpu
   const face = shaper.openFace(font, { family: 'Cap', fontSizePx: 16 });
   assert.equal(counters.ensure, 1, 'openFace stages font bytes exactly once');
   assert.equal(counters.parse, 1, 'openFace parses once');
-  assert.equal(wrapped.fs_input_capacity(), font.byteLength, 'staged capacity equals byteLength (equality invariant)');
+  const stagedCapacity = wrapped.fs_input_capacity() >>> 0;
+  assert.ok(stagedCapacity >= font.byteLength, 'Font slot capacity is high-water >= requested');
+  assert.equal(stagedCapacity % 64, 0, 'Font slot capacity is 64-byte aligned');
   assert.equal(shaper._shared.inputByteLength, font.byteLength);
+  assert.equal(shaper._shared.inputOwner, `font:${face.id}`);
 
   const advA16 = shaper.getAdvance(face, 65);
   const ensureAfterOpen = counters.ensure;
 
-  // Same-face size switch keeps the exact-capacity input bytes resident: no re-copy.
+  // Same-face size switch keeps the owner-tracked input bytes resident: no re-copy.
   const advA20 = shaper.getAdvance({ family: 'Cap', sizePx: 20 }, 65);
   assert.ok(advA20 > advA16, 'size 20 advance scales up');
   assert.equal(counters.ensure, ensureAfterOpen, 'same-face size switch skips the byte re-copy');
   assert.equal(counters.parse, 2, 'size change re-parses once');
 
-  // External staging resize breaks the capacity === byteLength invariant; the
-  // next size switch must rewrite the exact bytes and restore exact capacity.
+  // Raw external staging growth keeps the high-water capacity >= byteLength and
+  // the owner tracking intact: the next size switch skips the byte copy, the
+  // parse sees the enlarged staged length and the fontHash verification
+  // recovers by rewriting the exact font bytes once.
   ex.fs_input_ensure_capacity(font.byteLength + 16);
-  assert.notEqual(wrapped.fs_input_capacity(), font.byteLength);
-  const ensureBeforeRewrite = counters.ensure;
+  const grownCapacity = wrapped.fs_input_capacity() >>> 0;
+  assert.ok(grownCapacity >= font.byteLength + 16, 'high-water capacity grew to cover the raw request');
+  assert.equal(grownCapacity % 64, 0);
+  const ensureBeforeRecovery = counters.ensure;
+  const parseBeforeRecovery = counters.parse;
   const advV16 = shaper.getAdvance({ family: 'Cap', sizePx: 16 }, 86);
-  assert.equal(counters.ensure, ensureBeforeRewrite + 1, 'capacity mismatch forces an exact-size byte rewrite');
-  assert.equal(wrapped.fs_input_capacity(), font.byteLength, 'rewrite restores exact capacity');
-  assert.equal(wrapped.fs_input_ptr() !== 0, true);
+  assert.equal(counters.ensure, ensureBeforeRecovery + 1, 'hash mismatch forces an exact-size byte rewrite');
+  assert.equal(counters.parse, parseBeforeRecovery + 2, 'mismatched parse is retried once after the rewrite');
+  assert.ok(wrapped.fs_input_capacity() >= font.byteLength, 'rewrite keeps the high-water capacity');
+  assert.equal(wrapped.fs_input_capacity() % 64, 0);
+  assert.notEqual(wrapped.fs_input_ptr(), 0);
+  assert.equal(wrapped.fs_input_ptr() % 64, 0, 'Font slot base pointer is 64-byte aligned');
 
   // Independent oracle instance yields the same 16px advance after the rewrite.
   const oracle = createFontShaper({ wasmBytes: WASM_BYTES });
   oracle.openFace(font, { family: 'Cap', fontSizePx: 16 });
   assert.equal(advV16, oracle.getAdvance(86));
 
-  // Batch staging through the canonical adapter overwrites input with code points.
-  // Use code points not yet in the advance cache so the fill path runs.
+  // Batch staging through the canonical adapter overwrites input with code points
+  // and flips the shared owner to 'cps'. Use code points not yet in the advance
+  // cache so the fill path runs.
   const batch = shaper.getAdvances({ family: 'Cap', sizePx: 16 }, [67, 68]);
   assert.equal(batch.length, 2);
-  assert.equal(wrapped.fs_input_capacity(), 8, 'two code points stage 8 LE bytes');
+  assert.equal(shaper._shared.inputOwner, 'cps');
+  assert.equal(shaper._shared.inputByteLength, 0);
+  const capAfterBatch = wrapped.fs_input_capacity() >>> 0;
+  assert.ok(capAfterBatch >= 8, 'high-water capacity still covers the staged code points');
+  assert.equal(capAfterBatch % 64, 0);
+  const inputPtr = wrapped.fs_input_ptr() >>> 0;
+  assert.equal(inputPtr % 64, 0);
+  assert.deepEqual(Array.from(new Uint32Array(wrapped.memory.buffer, inputPtr, 2)), [67, 68]);
   assert.equal(shaper.getAdvance({ family: 'Cap', sizePx: 16 }, 67), batch[0]);
   assert.equal(shaper.getAdvance({ family: 'Cap', sizePx: 16 }, 68), batch[1]);
+
+  // Owner tracking forces a byte rewrite on the next face parse even though the
+  // high-water capacity still covers the font length.
+  const ensureBeforeOwnerRewrite = counters.ensure;
+  const advV20 = shaper.getAdvance({ family: 'Cap', sizePx: 20 }, 86);
+  assert.equal(counters.ensure, ensureBeforeOwnerRewrite + 1, 'cps owner mismatch forces a font byte rewrite');
+  assert.equal(shaper._shared.inputOwner, `font:${face.id}`);
+  assert.equal(shaper._shared.inputByteLength, font.byteLength);
+  const oracle20 = createFontShaper({ wasmBytes: WASM_BYTES });
+  oracle20.openFace(font, { family: 'Cap', fontSizePx: 20 });
+  assert.equal(advV20, oracle20.getAdvance(86));
 });
 
 test('M171 consolidated kernel keeps capacity, pointer equality, null-pointer and growth-refresh checks', () => {
@@ -380,10 +411,10 @@ test('M171 staging implementation lives only in the canonical font-core-adapter 
   const coreSrc = read('../../src/air-font/font-core-adapter.mjs');
 
   // font-shaper keeps exactly one direct fs_input call: the documented
-  // fs_input_capacity === byteLength skip-copy equality check (font-shaper.mjs:840-846).
+  // owner-tracked high-water capacity (>= byteLength) skip-copy check.
   assert.equal((shaperSrc.match(/fs_input_ensure_capacity\s*\(/g) || []).length, 0, 'font-shaper must not call fs_input_ensure_capacity directly');
   assert.equal((shaperSrc.match(/fs_input_ptr\s*\(/g) || []).length, 0, 'font-shaper must not call fs_input_ptr directly');
-  assert.equal((shaperSrc.match(/this\.exports\.fs_input_capacity\s*\(/g) || []).length, 1, 'font-shaper keeps only the skip-copy capacity equality check');
+  assert.equal((shaperSrc.match(/this\.exports\.fs_input_capacity\s*\(/g) || []).length, 1, 'font-shaper keeps only the skip-copy capacity check');
   assert.equal(shaperSrc.includes('new DataView(this.memory.buffer'), false, 'font-shaper must not stage code points inline');
   assert.ok(shaperSrc.includes("from './font-core-adapter.mjs'"), 'font-shaper must import the canonical adapter kernel');
 
