@@ -1,7 +1,10 @@
-// M1460/M1491: pure package-gate unit tests for audit wasm placement +
+// M1460/M1491/M196: pure package-gate unit tests for audit wasm placement +
 // FontAsset subpackage-only placement. No Chrome / WeChat CLI involved.
-// Phase E canonical layout: both audit wasm files live in the dedicated
-// `audit-wasm` subpackage (never in main); the main package stays tiny.
+// Phase E canonical layout: audit wasm lives in the dedicated `audit-wasm`
+// subpackage (never in main); the main package stays tiny. Since M186/M196 the
+// default final form is the single unified core; this file exercises the
+// explicit `legacy-two-wasm` mode that keeps validating the legacy
+// layout/font pair at its canonical paths.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   AUDIT_WASM_MIN_BYTES,
+  AUDIT_WASM_MODES,
   AUDIT_WASM_PACKAGE_PATHS,
   AUDIT_WASM_SUBPACKAGE_ROOT,
   collectAuditWasmPlacement,
@@ -37,6 +41,7 @@ const MANIFEST = {
 };
 const LAYOUT_PATH = 'audit-wasm/audit_layout_kernel.wasm';
 const FONT_PATH = 'audit-wasm/audit_font_shaper.wasm';
+const LEGACY = Object.freeze({ auditWasmMode: AUDIT_WASM_MODES.legacyTwoWasm });
 
 function gateFor(files, options = {}, manifest = MANIFEST) {
   return evaluateWxPackageSizes(inspectWxPackageFiles(files, { manifest }), options);
@@ -91,14 +96,17 @@ test('M1491 helpers: subpackage wasm canonical paths, classifiers and placement 
 });
 
 test('M1460 min-bytes override only tightens (relaxation forbidden)', () => {
-  assert.deepEqual(resolveAuditWasmMinBytes(undefined), { layout: 50000, font: 50000 });
-  assert.deepEqual(resolveAuditWasmMinBytes({ layout: 60000 }), { layout: 60000, font: 50000 });
+  assert.deepEqual(resolveAuditWasmMinBytes(undefined), { core: 50000, layout: 50000, font: 50000 });
+  assert.deepEqual(resolveAuditWasmMinBytes({ core: 60000 }), { core: 60000, layout: 50000, font: 50000 });
+  assert.deepEqual(resolveAuditWasmMinBytes({ layout: 60000 }), { core: 50000, layout: 60000, font: 50000 });
   assert.throws(() => resolveAuditWasmMinBytes({ layout: 49999 }), /放宽|RELAXATION/);
+  assert.throws(() => resolveAuditWasmMinBytes({ core: 49999 }), /放宽|RELAXATION/);
   assert.throws(() => resolveAuditWasmMinBytes({ bogus: 1 }), /未知/);
 });
 
 test('M1491 audit-wasm subpackage wasm passes with manifest sizes while main stays tiny', () => {
   const gate = gateFor(goodFiles(), {
+    ...LEGACY,
     requireAuditWasm: true,
     wasmManifestEntries: [
       { logicalName: 'layout', packagePath: LAYOUT_PATH, bytes: 548377 },
@@ -108,6 +116,8 @@ test('M1491 audit-wasm subpackage wasm passes with manifest sizes while main sta
   assert.equal(gate.pass, true, JSON.stringify(gate.failures));
   assert.equal(gate.exitCode, 0);
   assert.equal(gate.auditWasmPlacement.enabled, true);
+  assert.equal(gate.auditWasmPlacement.mode, 'legacy-two-wasm');
+  assert.equal(gate.auditWasmPlacement.modeSource, 'option');
   const checks = gate.auditWasmPlacement.checks.filter((c) => c.logicalName === 'layout' || c.logicalName === 'font');
   assert.equal(checks.length, 2);
   for (const check of checks) {
@@ -131,23 +141,26 @@ test('M1460 manifest-driven enablement: declared audit wasm sizes are verified',
     ],
   });
   assert.equal(gate.auditWasmPlacement.enabled, true, 'manifest listing audit wasm must enable the check');
+  assert.equal(gate.auditWasmPlacement.mode, 'legacy-two-wasm', 'legacy canonical manifest entries select explicit legacy mode');
+  assert.equal(gate.auditWasmPlacement.modeSource, 'manifest');
   assert.equal(gate.pass, false);
   assert.ok(gate.failures.some((f) => f.code === 'AUDIT_WASM_SIZE_MISMATCH'));
 });
 
 test('M1491 missing / tiny-stub / main-root placed audit wasm fail closed when required', () => {
-  const missing = gateFor(goodFiles().filter((f) => f.path !== FONT_PATH), { requireAuditWasm: true });
+  const missing = gateFor(goodFiles().filter((f) => f.path !== FONT_PATH), { ...LEGACY, requireAuditWasm: true });
   assert.equal(missing.pass, false);
   assert.ok(missing.failures.some((f) => f.code === 'AUDIT_WASM_MISSING'));
 
   const tiny = gateFor(
     goodFiles().map((f) => (f.path === LAYOUT_PATH ? { ...f, bytes: 1024 } : f)),
-    { requireAuditWasm: true },
+    { ...LEGACY, requireAuditWasm: true },
   );
   assert.equal(tiny.pass, false);
   assert.ok(tiny.failures.some((f) => f.code === 'AUDIT_WASM_TOO_SMALL'));
 
   const raisedFloor = gateFor(goodFiles(), {
+    ...LEGACY,
     requireAuditWasm: true,
     auditWasmMinBytes: { font: 200000 },
   });
@@ -162,41 +175,41 @@ test('M1491 missing / tiny-stub / main-root placed audit wasm fail closed when r
     { path: 'audit_layout_kernel.wasm', bytes: 548377 },
     { path: 'audit_font_shaper.wasm', bytes: 176642 },
     { path: 'games/audit-smoke/package.bin', bytes: 200 },
-  ], { requireAuditWasm: true });
+  ], { ...LEGACY, requireAuditWasm: true });
   assert.equal(mainRoot.pass, false);
   assert.ok(mainRoot.failures.some((f) => f.code === 'AUDIT_WASM_MISSING'));
 
   // A package that does not declare the audit-wasm subpackage attributes those
   // files to main -> AUDIT_WASM_WRONG_PACKAGE (never silently accepted).
   const wrongManifest = { subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }] };
-  const wrongPackage = gateFor(goodFiles(), { requireAuditWasm: true }, wrongManifest);
+  const wrongPackage = gateFor(goodFiles(), { ...LEGACY, requireAuditWasm: true }, wrongManifest);
   assert.equal(wrongPackage.pass, false);
   assert.ok(wrongPackage.failures.some((f) => f.code === 'AUDIT_WASM_WRONG_PACKAGE'));
 });
 
 test('M1460 legacy typora wasm anywhere in the package fails when enabled', () => {
-  const gate = gateFor([...goodFiles(), { path: 'layout_kernel.wasm', bytes: 733959 }], { requireAuditWasm: true });
+  const gate = gateFor([...goodFiles(), { path: 'layout_kernel.wasm', bytes: 733959 }], { ...LEGACY, requireAuditWasm: true });
   assert.equal(gate.pass, false);
   assert.ok(gate.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
   assert.equal(gate.auditWasmPlacement.legacyWasmFiles.length, 1);
 
-  const nestedLegacy = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm', bytes: 733959 }], { requireAuditWasm: true });
+  const nestedLegacy = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm', bytes: 733959 }], { ...LEGACY, requireAuditWasm: true });
   assert.equal(nestedLegacy.pass, false);
   assert.ok(nestedLegacy.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
 
   // M92: the brotli twin of the legacy artifact is equally forbidden.
-  const legacyBr = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm.br', bytes: 733959 }], { requireAuditWasm: true });
+  const legacyBr = gateFor([...goodFiles(), { path: 'audit-wasm/layout_kernel.wasm.br', bytes: 733959 }], { ...LEGACY, requireAuditWasm: true });
   assert.equal(legacyBr.pass, false);
   assert.ok(legacyBr.failures.some((f) => f.code === 'LEGACY_WASM_PRESENT'));
   assert.equal(isLegacyTyporaWasmPath('audit-wasm/layout_kernel.wasm.br'), true);
 });
 
 test('M1460 FontAsset in main fails; in subpackage passes; disabled keeps legacy verdict', () => {
-  const inMain = gateFor([...goodFiles(), { path: 'rogue.faf1', bytes: 999 }], { requireAuditWasm: true });
+  const inMain = gateFor([...goodFiles(), { path: 'rogue.faf1', bytes: 999 }], { ...LEGACY, requireAuditWasm: true });
   assert.equal(inMain.pass, false);
   assert.ok(inMain.failures.some((f) => f.code === 'FONTASSET_IN_MAIN_PACKAGE'));
 
-  const inMainFontasset = gateFor([...goodFiles(), { path: 'fonts/rogue.fontasset', bytes: 999 }], { requireAuditWasm: true });
+  const inMainFontasset = gateFor([...goodFiles(), { path: 'fonts/rogue.fontasset', bytes: 999 }], { ...LEGACY, requireAuditWasm: true });
   assert.equal(inMainFontasset.pass, false);
   assert.ok(inMainFontasset.failures.some((f) => f.code === 'FONTASSET_IN_MAIN_PACKAGE'));
 
@@ -212,7 +225,7 @@ test('M1460 FontAsset in main fails; in subpackage passes; disabled keeps legacy
 });
 
 test('official size budgets still bind when audit wasm present (main 4 MiB + total 30 MiB + main warn line; normal sub uncapped)', () => {
-  const over = gateFor([...goodFiles(), { path: 'pad.bin', bytes: 4 * MiB }], { requireAuditWasm: true });
+  const over = gateFor([...goodFiles(), { path: 'pad.bin', bytes: 4 * MiB }], { ...LEGACY, requireAuditWasm: true });
   assert.equal(over.pass, false);
   assert.ok(over.failures.some((f) => f.code === 'MAIN_PACKAGE_OVER_LIMIT'));
 
@@ -220,7 +233,7 @@ test('official size budgets still bind when audit wasm present (main 4 MiB + tot
   // subpackage passes while the total stays under 30 MiB.
   const bigNormal = gateFor(
     [...goodFiles(), { path: 'games/audit-smoke/pad.bin', bytes: 4 * MiB }],
-    { requireAuditWasm: true },
+    { ...LEGACY, requireAuditWasm: true },
   );
   assert.equal(bigNormal.pass, true, JSON.stringify(bigNormal.failures));
   const bigSub = bigNormal.actual.allSubpackages.find((s) => s.root === 'games/audit-smoke');
@@ -230,7 +243,7 @@ test('official size budgets still bind when audit wasm present (main 4 MiB + tot
   // Total >30 MiB still fails via the official total cap.
   const overTotal = gateFor(
     [...goodFiles(), { path: 'games/audit-smoke/pad.bin', bytes: 30 * MiB }],
-    { requireAuditWasm: true },
+    { ...LEGACY, requireAuditWasm: true },
   );
   assert.equal(overTotal.pass, false);
   assert.ok(overTotal.failures.some((f) => f.code === 'TOTAL_PACKAGE_OVER_LIMIT'));
@@ -240,7 +253,7 @@ test('official size budgets still bind when audit wasm present (main 4 MiB + tot
   const warnPad = Math.floor(3.85 * MiB) - mainBase;
   const warnOnly = gateFor(
     [...goodFiles(), { path: 'pad.bin', bytes: warnPad }],
-    { requireAuditWasm: true },
+    { ...LEGACY, requireAuditWasm: true },
   );
   assert.equal(warnOnly.pass, true, JSON.stringify(warnOnly.failures));
   assert.ok(warnOnly.warnings.some((w) => w.code === 'MAIN_PACKAGE_HEADROOM_WARNING'));
@@ -254,6 +267,17 @@ test('M1460 CLI args: --require-audit-wasm boolean flag parsing', () => {
   assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--require-audit-wasm', '--require-audit-wasm']), /重复/);
   assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--require-audit-wasm=true']), /不接受取值/);
   assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--bogus-flag']), /未知/);
+});
+
+test('M196 CLI args: --audit-wasm-mode selects explicit core/legacy mode fail-closed', () => {
+  assert.equal(parseCheckWxPackageArgs(['--dir', 'pkg']).auditWasmMode, null);
+  assert.equal(parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode', 'legacy-two-wasm']).auditWasmMode, 'legacy-two-wasm');
+  assert.equal(parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode=core']).auditWasmMode, 'core');
+  assert.throws(() => parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode', 'bogus']), /取值非法|仅支持/);
+  assert.throws(
+    () => parseCheckWxPackageArgs(['--dir', 'pkg', '--audit-wasm-mode', 'core', '--audit-wasm-mode', 'core']),
+    /重复/,
+  );
 });
 
 test('M1491 dir-level end-to-end via evaluate on a temp package dir (audit-wasm subpackage)', () => {
@@ -273,9 +297,10 @@ test('M1491 dir-level end-to-end via evaluate on a temp package dir (audit-wasm 
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_layout_kernel.wasm'), layoutBytes);
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_font_shaper.wasm'), fontBytes);
     fs.writeFileSync(path.join(tmp, 'games', 'audit-smoke', 'ui.faf1'), Buffer.alloc(1234, 0x63));
-    const ok = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });
+    const ok = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { ...LEGACY, requireAuditWasm: true });
     assert.equal(ok.pass, true, JSON.stringify(ok.failures));
     assert.equal(ok.auditWasmPlacement.enabled, true);
+    assert.equal(ok.auditWasmPlacement.mode, 'legacy-two-wasm');
     assert.ok(ok.actual.mainBytes < 5000, `main must stay tiny: ${ok.actual.mainBytes}`);
     assert.equal(ok.actual.allSubpackages.find((s) => s.root === 'audit-wasm').bytes, 133 + layoutBytes.length + fontBytes.length);
     for (const name of ['layout', 'font']) {
@@ -285,7 +310,7 @@ test('M1491 dir-level end-to-end via evaluate on a temp package dir (audit-wasm 
     }
 
     fs.writeFileSync(path.join(tmp, 'rogue.faf1'), Buffer.alloc(10, 0x64));
-    const bad = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });
+    const bad = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { ...LEGACY, requireAuditWasm: true });
     assert.equal(bad.pass, false);
     assert.ok(bad.failures.some((f) => f.code === 'FONTASSET_IN_MAIN_PACKAGE'));
   } finally {

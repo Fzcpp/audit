@@ -42,13 +42,13 @@ test('Phase F: isPrecompiledRulesPackagePath classifies .apr1 case-insensitively
 });
 
 test('Phase F: .apr1 in the main package fails closed with PRECOMPILED_RULES_IN_MAIN_PACKAGE', () => {
-  const inMain = gateFor([...goodFiles(), { path: 'rules.apr1', bytes: 512 }], { requireAuditWasm: true });
+  const inMain = gateFor([...goodFiles(), { path: 'rules.apr1', bytes: 512 }], { requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
   assert.equal(inMain.pass, false);
   assert.ok(inMain.failures.some((f) => f.code === 'PRECOMPILED_RULES_IN_MAIN_PACKAGE'));
   assert.equal(inMain.auditWasmPlacement.precompiledRulesInMain.length, 1);
   assert.equal(inMain.auditWasmPlacement.precompiledRulesInMain[0].path, 'rules.apr1');
 
-  const nestedMain = gateFor([...goodFiles(), { path: 'fonts/sub/x.APR1', bytes: 128 }], { requireAuditWasm: true });
+  const nestedMain = gateFor([...goodFiles(), { path: 'fonts/sub/x.APR1', bytes: 128 }], { requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
   assert.equal(nestedMain.pass, false);
   assert.ok(nestedMain.failures.some((f) => f.code === 'PRECOMPILED_RULES_IN_MAIN_PACKAGE'));
 
@@ -69,7 +69,7 @@ test('Phase F: .apr1 inside a game subpackage passes and is tagged subpackage', 
     ...goodFiles(),
     { path: 'games/audit-smoke/rules.apr1', bytes: 512 },
     { path: 'games/audit-smoke/keyframes.json', bytes: 64 },
-  ], { requireAuditWasm: true });
+  ], { requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
   assert.equal(inSub.pass, true, JSON.stringify(inSub.failures));
   assert.equal(inSub.auditWasmPlacement.precompiledRulesInMain.length, 0);
   assert.equal(inSub.auditWasmPlacement.precompiledRulesFiles.length, 1);

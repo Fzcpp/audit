@@ -345,7 +345,9 @@ test('M92 normalizeBundleLimitsMetadata: tighten-only, unknown/malformed rejecte
 });
 
 function gateForFiles(files, options = {}, manifest = MANIFEST) {
-  return evaluateWxPackageSizes(inspectWxPackageFiles(files, { manifest }), options);
+  // M196: this file exercises the explicit legacy-two-wasm layout/font pair;
+  // the single-core default mode is covered by m196-core-placement.test.mjs.
+  return evaluateWxPackageSizes(inspectWxPackageFiles(files, { manifest }), { auditWasmMode: 'legacy-two-wasm', ...options });
 }
 
 function goodPlainFiles(layoutBytes, fontBytes) {
@@ -510,13 +512,13 @@ test('M92 dir-level end-to-end: real dist wasm staged in audit-wasm passes; stub
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_layout_kernel.wasm.br'), brotliCompressSync(layout));
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_font_shaper.wasm.br'), brotliCompressSync(font));
 
-    const ok = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });
+    const ok = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
     assert.equal(ok.pass, true, JSON.stringify(ok.failures));
 
     // Replace the layout wasm with a same-size zero stub: placement and
     // size still pass, final-form content must fail closed.
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_layout_kernel.wasm'), Buffer.alloc(layout.length, 0));
-    const bad = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true });
+    const bad = evaluateWxPackageSizes(inspectWxPackageDir(tmp), { requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
     assert.equal(bad.pass, false);
     assert.ok(bad.failures.some((f) => f.name === 'layout'));
   } finally {
@@ -643,7 +645,7 @@ test('M92 runPackageGate forwards final-form options without relaxing limits', (
     fs.writeFileSync(path.join(tmp, 'game.js'), Buffer.alloc(100, 0x61));
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_layout_kernel.wasm'), layout);
     fs.writeFileSync(path.join(tmp, 'audit-wasm', 'audit_font_shaper.wasm'), font);
-    const gate = runPackageGate({ dir: tmp, requireAuditWasm: true });
+    const gate = runPackageGate({ dir: tmp, requireAuditWasm: true, auditWasmMode: 'legacy-two-wasm' });
     assert.equal(gate.pass, true, JSON.stringify(gate.failures));
     assert.equal(gate.auditWasmPlacement.checks.filter((c) => c.finalForm && c.finalForm.performed).length, 2);
     // Relaxing via runPackageGate limits still throws.
