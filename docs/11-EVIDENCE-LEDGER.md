@@ -87,6 +87,37 @@
 - **未证实/未做**【未证实待验】：L3/L4 未验（wx 全链仅 L1）；Rsk-4 FontAsset 字形栅格化仍走平台 canvas 族；预烘焙相对文本编译的运行时耗时收益未证实；F-2、R-5、R-6、T-1、T-2 未做。`reports/**` 历史数字不回改。
 
 
+### 0.1e 2026-12-29 Tower 第二波次（M29/M30–M48 组，as-of `027769bb`）证据对照表
+
+> 基点 `audit-tower-base = 027769bb71d0bdbf4659a57f4c5f76acc89bec20`（M39 合入提交）。`ab30befb..027769bb` 的 `--first-parent` 共 18 个 merge；每行合入 SHA 均经 `git merge-base --is-ancestor` 核为基线祖先，wasm 字节/exports/imports/sha256 于 `027769bb` 树实测（`git ls-tree -l` + Node `WebAssembly.Module` + `sha256sum`）。与 §0.1b（main 第二波 PR #255–#262）、§0.1c（main 第三波 PR #264–#270）、§0.1d（main wave3 PR #272–#290）是三条不同坐标线，本节仅 Tower 基线。【代码实证】
+
+| Mission / 合入 sha | 做了什么 | 产物与诚实边界 |
+|---|---|---|
+| M29 `27ad5313` | 文档同步 r5：本节前身（`docs/09` §0.7.4 二分口径）+ README | 纯文档；`ab30befb` 时点计数（merged 25 / in-flight 13 / 台账 38）为该时点快照，r6 已更新（`09` §0.7.4） |
+| M36 `f547ee27` | composite 后-M11 热路径：backdrop/filter/blur/fbo-pool 状态读走已跟踪缓存，新增 `gl-state-tracker.mjs`（实现 `3505799d` + r2 `0f63beae`） | 6 文件 +575/−198；纯 Node 定向证据，无浏览器时延主张 |
+| M1 `eb8f0c81` | 布局 v2 消费者：`rust-layout.mjs` 热路径切 v2 字 + typed side 表、持久会话 + `air_layout_apply_delta` | 4 文件（含新测试 `m1-layout-hooks-freshness`/`m1-v2-consumer-delta`）；仅 Tower 基线已合入（main 口径 v1 消费者仍未切） |
+| M5 `15c0d615` | Web 预烘焙默认：browser-adapter 烘焙 + air-web-boot 默认直载 rules/keyframes fail-closed | 7 文件 +1,484/−87；仅 Tower 基线（main 口径 R-5 仍未做）；T-1/T-2 未做 |
+| M32 `18a7f0cc` | vnode 热路径削分配（`helpers`/`nodes`/`query`/`serialize`） | 5 文件；纯 Node 定向证据 |
+| M30 `e202e822` | ABBA paired runner：双臂 ABBA 交替、n≥15、分段指标诚实 `null`、fail-closed（`tools/air-perf/abba-runner.mjs`） | 实现 `da0d0e59` + r1 `903cc051`；**是测量工具链，未跑硬件窗、无 A/B 账本** |
+| M24 `67559296` | canvas-host backend/presenter 每帧分配优化 | 3 文件（含新测试）；纯 Node 定向证据 |
+| M15 `2394b5b8` | Rust style kernel PoC：新 crate `crates/audit-style-kernel`（APR1 解码 + bucket 选择器 + 级联 + v2 行切片，Node parity vs JS resolver） | dist wasm **400,394 B / 18 exports / 0 imports**（sha256 `a7fc611c…a4370`，`027769bb` 树实测）；PoC 切片，运行链 facade 硬切未做 |
+| M19 `8e31178e` | font 宿主热路径：grapheme/layout-plan/atlas/shaper 缓存（实现 `b0e4ff44` + P2-1 修复三连） | 7 文件 +1,882/−440；纯 Node 定向证据 |
+| M20 `fdea0ade` | FontShaper 优化：parsed face 缓存 + advance/kern/bbox memoization | dist wasm 176,642→**180,252 B / 18 exports / 0 imports**（sha256 `ce358e2b…0812`）；体积增长为缓存结构所致，不换算时延 |
+| M47 `ff9c401c` | ABBA 浏览器 executor + dual-arm CLI driver（`abba-sample-executor.mjs` + `run-abba-dual.mjs`，实现 `13b74fba`） | 4 文件纯新增 +1,612；**executor 已落盘，硬件 GPU 正式账本仍未产出**（待 M65） |
+| M37 `7700e74b` | render 热路径：batch 展开线性化、clip geometry/draw scans 缓存（实现 `7db5575a`） | 4 文件；纯 Node 定向证据 |
+| M12 `a7c55eaf` | render-plan v2 消费：`render-plan.mjs` 切 v2 行 + typed side 表（实现 `5acea871` + `6774dae2` + `45d2a64e`） | 2 文件 +3,102/−75；仅 Tower 基线已合入（main 口径仍为 v1 消费者） |
+| M45 `dd500016` | contracts 热路径：StyleRecord views memoize、`writeInstance` unroll、side-row interning 索引（实现 `19074d84` + r2 `2cab0fd3` + r3 `3bb9dcb3`） | 4 文件；fail-closed interning 语义经 r2/r3 评审加固 |
+| M43 `bc12fa67` | air-assembly 热路径（实现 `4bf50424` + r2 `3516bbfe`） | 4 文件；纯 Node 定向证据 |
+| M44 `0c633ede` | web-boot 冷启：loader 去双拷贝、CSS 单遍收集、selector memo（实现 `c7718258` + r2 `f421cf57`） | 6 文件；冷启耗时收益未经浏览器正式窗验证【未证实待验】 |
+| M46 `45252ff3` | viewport-env 热路径：EnvState snapshot memoize、feature 快路径（实现 `b315e0c5` + r2 `9c80c2e5`） | 3 文件；纯 Node 定向证据 |
+| M39 `027769bb` | 布局增量 Stage 1：持久 pseudo 展开视图 + gen-keyed 文本物化行缓存（实现 `2ce886c8`） | dist wasm 813,246→**827,203 B / 37 exports / 0 imports**（sha256 `4fa86950…970`）；Stage 2（M49）未做，增量收益未经正式窗验证【未证实待验】 |
+
+**口径注记（Tower 第二波次）**：
+
+- **wasm 实测**【代码实证】（`027769bb` 树）：`crates/` 四 crate——layout **827,203 B / 37 exports / 0 imports**（`4fa86950…970`）、FontShaper **180,252 B / 18 / 0**（`ce358e2b…0812`）、style **400,394 B / 18 / 0**（`a7fc611c…a4370`）、render-plan **65,108 B / 32 / 0**（`be5e48ac…733`，M17 后未变；M41 扩面分支 dist 未合入）；Brotli 数沿用 `ab30befb` 时点口径未重测，不换算浏览器时延。
+- **在途（已交卷未合入，不记入上表完成项）**：M31（尖 `6548b4dd`）、M40（尖 `996c8ed2`）、M41（尖 `1e0bdb42`）、M48（尖 `b89b7f32`）均已核非基线祖先；M42 与 M49–M65 快照时点尚无自有提交（尖仍为 `027769bb`）。分支自测数字以合入时重跑为准，本节不重断言。
+- **未通过/未测**【未证实待验】：`windowValid=true` 正式 A/B 账本仍未产出（M30/M47 仅工具链落盘，硬件 runner 为 M65 计划项）；M1/M2 正式硬门仍未通过；L3/L4 未验；F-2/R-5（main 口径）/R-6/T-1/T-2 未做（R-5 在 Tower 基线已由 M5 落地）。全量 `node --test` 数字仍为 §0.1b 口径（13,791 tests），r6 未重跑全量补数。
+
 ### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
 
 | 目标项 | 现状结论 | 原因与已有事实边界 |
