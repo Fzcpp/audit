@@ -50,10 +50,24 @@
  *   pure CSS/font-family inspection helpers, never throwing on hostile inputs.
  * - `loadImageBatch(sources, options)`: bounded parallel binary URL loads with
  *   URL dedup and optional per-item failure isolation.
+ * - `wasmBrUrl(url)` / `isWasmBrUrl(url)` / `decompressWasmBr(bytes, options)` /
+ *   `createWasmLoader(config)` and `loader.fetchWasm(url, meta)` (M109):
+ *   fail-closed plain-first wasm loading with an opt-in `.wasm.br` fallback.
+ *   The plain `.wasm` variant is always preferred; the brotli variant is
+ *   requested only after a plain 404 / fetch failure (probes opt in with
+ *   `meta.preferBr` or a `wasmBr: true` config / `*.wasm.br` URL) or when
+ *   the caller explicitly asks for brotli. Decompression uses the injected
+ *   `decompressBrotli` / `decompressBr` function first and the injected
+ *   `DecompressionStream` constructor second (never an ambient global), and
+ *   every failure is typed (`AIR_WEB_BOOT_WASM_*`): unsupported decompressors
+ *   or a failed/oversized plain fetch are rethrown typed, nothing is
+ *   invented. `maxBytes` caps the compressed payload first and the
+ *   decompressed payload second; the wasm magic header is verified.
  */
 
 import { resolveUrl, defaultBaseHref } from '../air-webhost/url.mjs';
 import { decodeUtf8Bytes, collectScriptElements } from '../air-webhost/scripts.mjs';
+import { AIR_WEB_BOOT_ERROR, AirWebBootError } from './errors.mjs';
 
 export function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -177,6 +191,163 @@ function assertWithinByteLimit(byteLength, url, maxBytes) {
       'RESOURCE_TOO_LARGE',
       `response exceeds maxBytes (${byteLength} > ${maxBytes}) for ${url}`,
       { url, maxBytes, byteLength },
+    );
+  }
+}
+
+// ---- wasm / wasm.br helpers (M109) ----
+// Pure URL surgery (mirrors tools/wasm-pack `brRelativePath` output naming:
+// `.wasm` -> `.wasm.br`, query/fragment preserved after the suffix) plus a
+// fail-closed decompressor resolution. The decompressor is always injected
+// (opts.decompressBrotli / opts.decompressBr, then the injected
+// DecompressionStream constructor from `opts.DecompressionStream` or
+// `opts.env.DecompressionStream`); no ambient host global is ever read.
+export function isWasmBrUrl(url) {
+  return typeof url === 'string' && /\.wasm\.br(?:[?#]|$)/i.test(url);
+}
+
+export function wasmBrUrl(url) {
+  if (typeof url !== 'string' || url.length === 0) return url;
+  if (isWasmBrUrl(url)) return url;
+  const cut = url.search(/[?#]/);
+  const head = cut >= 0 ? url.slice(0, cut) : url;
+  const tail = cut >= 0 ? url.slice(cut) : '';
+  return /\.wasm$/i.test(head) ? `${head}.br${tail}` : null;
+}
+
+function stripWasmBrSuffix(url) {
+  const cut = url.search(/[?#]/);
+  const head = cut >= 0 ? url.slice(0, cut) : url;
+  const tail = cut >= 0 ? url.slice(cut) : '';
+  return /\.wasm\.br$/i.test(head) ? `${head.slice(0, -3)}${tail}` : url;
+}
+
+const WASM_MAGIC = Object.freeze([0x00, 0x61, 0x73, 0x6d]);
+
+function isWasmBytes(bytes) {
+  return bytes instanceof Uint8Array && bytes.byteLength >= 8
+    && bytes[0] === WASM_MAGIC[0] && bytes[1] === WASM_MAGIC[1]
+    && bytes[2] === WASM_MAGIC[2] && bytes[3] === WASM_MAGIC[3]
+    && bytes[4] === 0x01 && bytes[5] === 0x00 && bytes[6] === 0x00 && bytes[7] === 0x00;
+}
+
+function assertWasmBytes(bytes, url, cause) {
+  if (!isWasmBytes(bytes)) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_INVALID,
+      `air-web-boot: payload from ${url} is not a valid wasm module (bad magic/version)`,
+      cause !== undefined && cause !== null ? { url, cause } : { url },
+    );
+  }
+  return bytes;
+}
+
+function wrapPlainWasmError(plainError, plainUrl) {
+  if (plainError instanceof AirWebBootError) return plainError;
+  return new AirWebBootError(
+    AIR_WEB_BOOT_ERROR.WASM_FETCH_FAILED,
+    `air-web-boot: failed to fetch wasm from ${plainUrl}: ${safeString(safeGet(plainError, 'message'), 'unknown error')}`,
+    { url: plainUrl, cause: plainError },
+  );
+}
+
+// Decompress brotli bytes with an injected function or DecompressionStream.
+// Function form: `decompressBrotli(bytes)` / `decompressBr(bytes)` may return
+// Uint8Array/ArrayBuffer/view synchronously or as a Promise; a wrong-shaped
+// result is a decompress failure, never a silent pass-through. Stream form:
+// `new InjectedDecompressionStream('brotli')` with `readable`/`writable`
+// web streams; a missing reader/writer surface is an unsupported error.
+// When neither is injected the error is `AIR_WEB_BOOT_WASM_BR_UNSUPPORTED`.
+export async function decompressWasmBr(bytes, options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const input = copyToUint8Array(bytes);
+  if (!input) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_BR_DECOMPRESS_FAILED,
+      'air-web-boot: wasm brotli decompression received a non-byte payload',
+      {},
+    );
+  }
+  const fn = typeof safeGet(opts, 'decompressBrotli') === 'function'
+    ? safeGet(opts, 'decompressBrotli')
+    : (typeof safeGet(opts, 'decompressBr') === 'function' ? safeGet(opts, 'decompressBr') : null);
+  if (fn) {
+    let out;
+    try {
+      out = await fn(new Uint8Array(input));
+    } catch (err) {
+      throw new AirWebBootError(
+        AIR_WEB_BOOT_ERROR.WASM_BR_DECOMPRESS_FAILED,
+        `air-web-boot: injected brotli decompressor failed: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
+        { cause: err },
+      );
+    }
+    const decoded = copyToUint8Array(out);
+    if (!decoded) {
+      throw new AirWebBootError(
+        AIR_WEB_BOOT_ERROR.WASM_BR_DECOMPRESS_FAILED,
+        'air-web-boot: injected brotli decompressor returned a non-byte payload',
+        {},
+      );
+    }
+    return decoded;
+  }
+  const StreamCtor = typeof safeGet(opts, 'DecompressionStream') === 'function'
+    ? safeGet(opts, 'DecompressionStream')
+    : (isObjectLike(safeGet(opts, 'env')) && typeof safeGet(safeGet(opts, 'env'), 'DecompressionStream') === 'function'
+      ? safeGet(safeGet(opts, 'env'), 'DecompressionStream')
+      : null);
+  if (!StreamCtor) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_BR_UNSUPPORTED,
+      'air-web-boot: wasm brotli decompression is unsupported (no injected decompressBrotli/decompressBr function and no DecompressionStream constructor)',
+      {},
+    );
+  }
+  let stream;
+  try {
+    stream = new StreamCtor('brotli');
+  } catch (err) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_BR_UNSUPPORTED,
+      `air-web-boot: DecompressionStream('brotli') is unsupported: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
+      { cause: err },
+    );
+  }
+  const readable = safeGet(stream, 'readable');
+  const writable = safeGet(stream, 'writable');
+  if (!readable || !writable || typeof safeGet(writable, 'getWriter') !== 'function' || typeof safeGet(readable, 'getReader') !== 'function') {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_BR_UNSUPPORTED,
+      'air-web-boot: DecompressionStream instance lacks readable/writable web-stream surfaces',
+      {},
+    );
+  }
+  try {
+    const writer = writable.getWriter();
+    const reader = readable.getReader();
+    const writePromise = writer.write(input).then(() => writer.close());
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = copyToUint8Array(value);
+      if (!chunk) throw new Error('DecompressionStream emitted a non-byte chunk');
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    await writePromise;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) { out.set(chunk, offset); offset += chunk.byteLength; }
+    return out;
+  } catch (err) {
+    if (err instanceof AirWebBootError) throw err;
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_BR_DECOMPRESS_FAILED,
+      `air-web-boot: DecompressionStream('brotli') decompression failed: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
+      { cause: err },
     );
   }
 }
@@ -505,6 +676,96 @@ export function createResourceLoader(config) {
     });
   }
 
+  // ---- wasm / wasm.br loading (M109) ----
+  // The plain variant always wins. The brotli variant is probed only when the
+  // caller opts in (`meta.preferBr`, a `wasmBr: true` / `allowWasmBr: true`
+  // config, or a `.wasm.br` URL) AND the plain fetch fails or returns a
+  // non-ok response: an unsupported decompressor, a decompression failure,
+  // or an over-limit decompressed payload is then rethrown as a typed
+  // `AIR_WEB_BOOT_WASM_BR_*` / `AIR_WEB_BOOT_WASM_TOO_LARGE` error, and an
+  // invalid wasm header as `AIR_WEB_BOOT_WASM_INVALID`. When brotli is not
+  // opted in, a failed plain fetch is rethrown as
+  // `AIR_WEB_BOOT_WASM_FETCH_FAILED` (cause preserved). The brotli fetch
+  // itself reuses this loader's byte precedence + dedup + per-caller limits.
+  async function fetchWasm(url, meta) {
+    calls.wasm = (calls.wasm || 0) + 1;
+    const urlText = typeof url === 'string' ? url : safeString(url, '');
+    const isBr = isWasmBrUrl(urlText);
+    const plainUrl = isBr ? stripWasmBrSuffix(urlText) : urlText;
+    const brOptIn = isBr
+      || (isObjectLike(meta) && (safeGet(meta, 'preferBr') === true || safeGet(meta, 'wasmBr') === true))
+      || safeGet(opts, 'wasmBr') === true
+      || safeGet(opts, 'allowWasmBr') === true
+      || typeof safeGet(opts, 'decompressBrotli') === 'function'
+      || typeof safeGet(opts, 'decompressBr') === 'function'
+      || typeof safeGet(opts, 'DecompressionStream') === 'function'
+      || (isObjectLike(safeGet(opts, 'env')) && typeof safeGet(safeGet(opts, 'env'), 'DecompressionStream') === 'function');
+    const max = effectiveLoaderMax(meta);
+    let plainError = null;
+    try {
+      const value = await fetchBytes(plainUrl, meta);
+      const bytes = await responseToBytes(value, plainUrl, null);
+      assertWithinByteLimit(bytes.byteLength, plainUrl, max);
+      assertWasmBytes(bytes, plainUrl);
+      return { bytes, url: plainUrl, source: isBr ? 'plain-after-br-url' : 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
+    } catch (err) {
+      plainError = err;
+    }
+    if (!brOptIn) {
+      throw wrapPlainWasmError(plainError, plainUrl);
+    }
+    const brUrl = wasmBrUrl(plainUrl);
+    if (!brUrl) {
+      throw wrapPlainWasmError(plainError, plainUrl);
+    }
+    let compressed;
+    try {
+      const value = await fetchBytes(brUrl, meta);
+      compressed = await responseToBytes(value, brUrl, null);
+      assertWithinByteLimit(compressed.byteLength, brUrl, max);
+    } catch (err) {
+      throw new AirWebBootError(
+        AIR_WEB_BOOT_ERROR.WASM_FETCH_FAILED,
+        `air-web-boot: failed to fetch wasm brotli variant from ${brUrl}: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
+        { url: brUrl, cause: err },
+      );
+    }
+    let decompressed;
+    try {
+      decompressed = await decompressWasmBr(compressed, {
+        decompressBrotli: safeGet(opts, 'decompressBrotli'),
+        decompressBr: safeGet(opts, 'decompressBr'),
+        DecompressionStream: safeGet(opts, 'DecompressionStream'),
+        env: safeGet(opts, 'env'),
+      });
+    } catch (err) {
+      if (err instanceof AirWebBootError) {
+        if (err.details && err.details.url === undefined) err.details = { ...err.details, url: brUrl };
+        throw err;
+      }
+      throw new AirWebBootError(
+        AIR_WEB_BOOT_ERROR.WASM_BR_DECOMPRESS_FAILED,
+        `air-web-boot: failed to decompress wasm brotli variant from ${brUrl}: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
+        { url: brUrl, cause: err },
+      );
+    }
+    if (max !== null && decompressed.byteLength > max) {
+      throw new AirWebBootError(
+        AIR_WEB_BOOT_ERROR.WASM_TOO_LARGE,
+        `air-web-boot: decompressed wasm exceeds maxBytes (${decompressed.byteLength} > ${max}) for ${brUrl}`,
+        { url: brUrl, maxBytes: max, byteLength: decompressed.byteLength, cause: plainError },
+      );
+    }
+    assertWasmBytes(decompressed, brUrl, plainError);
+    return { bytes: decompressed, url: brUrl, source: 'br', compressedBytes: compressed.byteLength, decompressedBytes: decompressed.byteLength };
+  }
+
+  function fetchWasmTracked(url, meta) {
+    const pending = fetchWasm(url, meta);
+    track(pending);
+    return pending;
+  }
+
   function fetchTextTracked(url) {
     const pending = fetchText(url);
     track(pending);
@@ -523,10 +784,18 @@ export function createResourceLoader(config) {
     return pending;
   }
 
-  return {
+  // Convenience wrapper over the standalone `fetchWasmWithLoader` below so
+  // hosts with only a resource loader (no direct fetch functions) share the
+  // exact same fail-closed semantics.
+  async function fetchWasmWithLoader(url, meta) {
+    return fetchWasmWithLoaderImpl(url, meta, api);
+  }
+
+  const api = {
     hasAnyLoader,
     fetchText: fetchTextTracked,
     fetchBytes: fetchBytesTracked,
+    fetchWasm: fetchWasmTracked,
     loadScriptBytes: loadScriptBytesTracked,
     track,
     whenReady,
@@ -535,6 +804,114 @@ export function createResourceLoader(config) {
     // pending count is exposed via getPending() / whenReady() instead, so
     // strict deep-equal consumers of getStats() never break (M1291).
     getStats: () => ({ ...calls }),
+  };
+  api.fetchWasmWithLoader = fetchWasmWithLoader;
+  return api;
+}
+
+// Standalone wasm loader over an arbitrary fetchBytes-capable host. `config`
+// accepts the same decompressor injection points as `createResourceLoader`
+// (`decompressBrotli` / `decompressBr` / `DecompressionStream` / `env`) plus
+// optional `maxBytes` (config and/or per-call `meta.maxBytes`, stricter wins).
+// Plain is preferred; brotli is probed only after a plain failure when the
+// caller opts in via `meta.preferBr`/`meta.wasmBr`, config `wasmBr`/
+// `allowWasmBr`, an injected decompressor, or a `.wasm.br` URL. All failures
+// are typed `AIR_WEB_BOOT_WASM_*` errors; invalid URLs, missing fetchers and
+// empty payloads fail closed instead of inventing bytes.
+export async function fetchWasmWithLoader(url, meta, loader) {
+  return fetchWasmWithLoaderImpl(url, meta, loader);
+}
+
+async function fetchWasmWithLoaderImpl(url, meta, loader) {
+  const opts = isObjectLike(meta) ? meta : {};
+  const host = isObjectLike(loader) ? loader : {};
+  const urlText = typeof url === 'string' ? url : safeString(url, '');
+  if (typeof url !== 'string' || urlText.length === 0) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_INVALID,
+      'air-web-boot: wasm URL must be a non-empty string',
+      { url: typeof url === 'string' ? url : null },
+    );
+  }
+  if (typeof safeGet(host, 'fetchBytes') !== 'function') {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_FETCH_FAILED,
+      `air-web-boot: no fetchBytes loader available for wasm ${urlText}`,
+      { url: urlText },
+    );
+  }
+  const isBr = isWasmBrUrl(urlText);
+  const plainUrl = isBr ? stripWasmBrSuffix(urlText) : urlText;
+  const max = positiveLimit(safeGet(opts, 'maxBytes')) ?? positiveLimit(safeGet(opts, 'maxWasmBytes'));
+  const brOptIn = isBr
+    || safeGet(opts, 'preferBr') === true
+    || safeGet(opts, 'wasmBr') === true
+    || typeof safeGet(opts, 'decompressBrotli') === 'function'
+    || typeof safeGet(opts, 'decompressBr') === 'function'
+    || typeof safeGet(opts, 'DecompressionStream') === 'function'
+    || (isObjectLike(safeGet(opts, 'env')) && typeof safeGet(safeGet(opts, 'env'), 'DecompressionStream') === 'function');
+  let plainError = null;
+  try {
+    const value = await host.fetchBytes(plainUrl, meta);
+    const bytes = await responseToBytes(value, plainUrl, null);
+    assertWithinByteLimit(bytes.byteLength, plainUrl, max);
+    assertWasmBytes(bytes, plainUrl);
+    return { bytes, url: plainUrl, source: isBr ? 'plain-after-br-url' : 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
+  } catch (err) {
+    plainError = err;
+  }
+  if (!brOptIn) throw wrapPlainWasmError(plainError, plainUrl);
+  const brUrl = wasmBrUrl(plainUrl);
+  if (!brUrl) throw wrapPlainWasmError(plainError, plainUrl);
+  let compressed;
+  try {
+    const value = await host.fetchBytes(brUrl, meta);
+    compressed = await responseToBytes(value, brUrl, null);
+    assertWithinByteLimit(compressed.byteLength, brUrl, max);
+  } catch (err) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_FETCH_FAILED,
+      `air-web-boot: failed to fetch wasm brotli variant from ${brUrl}: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
+      { url: brUrl, cause: err },
+    );
+  }
+  let decompressed;
+  try {
+    decompressed = await decompressWasmBr(compressed, {
+      decompressBrotli: safeGet(opts, 'decompressBrotli'),
+      decompressBr: safeGet(opts, 'decompressBr'),
+      DecompressionStream: safeGet(opts, 'DecompressionStream'),
+      env: safeGet(opts, 'env'),
+    });
+  } catch (err) {
+    if (err instanceof AirWebBootError) {
+      if (err.details && err.details.url === undefined) err.details = { ...err.details, url: brUrl };
+      throw err;
+    }
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_BR_DECOMPRESS_FAILED,
+      `air-web-boot: failed to decompress wasm brotli variant from ${brUrl}: ${safeString(safeGet(err, 'message'), 'unknown error')}`,
+      { url: brUrl, cause: err },
+    );
+  }
+  if (max !== null && decompressed.byteLength > max) {
+    throw new AirWebBootError(
+      AIR_WEB_BOOT_ERROR.WASM_TOO_LARGE,
+      `air-web-boot: decompressed wasm exceeds maxBytes (${decompressed.byteLength} > ${max}) for ${brUrl}`,
+      { url: brUrl, maxBytes: max, byteLength: decompressed.byteLength, cause: plainError },
+    );
+  }
+  assertWasmBytes(decompressed, brUrl, plainError);
+  return { bytes: decompressed, url: brUrl, source: 'br', compressedBytes: compressed.byteLength, decompressedBytes: decompressed.byteLength };
+}
+
+export function createWasmLoader(config) {
+  const opts = isObjectLike(config) ? config : {};
+  return {
+    fetchWasm(url, meta) {
+      const merged = { ...opts, ...(isObjectLike(meta) ? meta : {}) };
+      return fetchWasmWithLoaderImpl(url, merged, opts);
+    },
   };
 }
 

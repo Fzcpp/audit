@@ -806,6 +806,9 @@ function validateFactoryInput(input) {
   validateFn('fetchText', input.fetchText);
   validateFn('fetchBytes', options.fetchBytes);
   validateFn('fetchText', options.fetchText);
+  validateFn('decompressBrotli', input.decompressBrotli);
+  validateFn('decompressBrotli', options.decompressBrotli);
+  validateFn('decompressBr', options.decompressBr);
   validateFn('evaluator', options.evaluator);
   validateFn('evaluator', deps.evaluate);
   validateFn('present', options.present);
@@ -1155,6 +1158,20 @@ function validateFactoryInput(input) {
   if (layoutWasmUrl !== undefined && layoutWasmUrl !== null && typeof layoutWasmUrl !== 'string') {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: layoutWasmUrl must be a string');
   }
+  // M109 wasm.br fallback opt-in: `wasmBr`/`allowWasmBr` booleans or an
+  // injected brotli decompressor (`decompressBrotli`/`decompressBr`,
+  // input or options). A non-boolean flag or non-function decompressor
+  // fails closed at factory time.
+  const wasmBrRaw = input.wasmBr !== undefined ? input.wasmBr
+    : (options.wasmBr !== undefined ? options.wasmBr
+      : (input.allowWasmBr !== undefined ? input.allowWasmBr : options.allowWasmBr));
+  if (wasmBrRaw !== undefined && wasmBrRaw !== null && typeof wasmBrRaw !== 'boolean') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: wasmBr/allowWasmBr must be a boolean');
+  }
+  const decompressBrotli = typeof input.decompressBrotli === 'function' ? input.decompressBrotli
+    : (typeof options.decompressBrotli === 'function' ? options.decompressBrotli : null);
+  const decompressBr = typeof options.decompressBr === 'function' ? options.decompressBr : null;
+  const wasmBrEnabled = wasmBrRaw === true || decompressBrotli !== null || decompressBr !== null;
 
   for (const key of ['clickThresholdPx', 'clickIntervalMs']) {
     if (options[key] !== undefined && options[key] !== null) {
@@ -1239,6 +1256,9 @@ function validateFactoryInput(input) {
     layoutWasmInstance: layoutWasmInstance !== undefined ? layoutWasmInstance : null,
     layoutExports: layoutExports !== undefined ? layoutExports : null,
     layoutWasmUrl: typeof layoutWasmUrl === 'string' && layoutWasmUrl.length > 0 ? layoutWasmUrl : null,
+    wasmBr: wasmBrEnabled,
+    decompressBrotli,
+    decompressBr,
     composite: composite || null,
     cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
     precompiledRules,
@@ -6388,6 +6408,9 @@ export function createAirGameBoot(input = {}) {
       fetchText: cfg.fetchText,
       fetchBytes: cfg.fetchBytes,
       loadScriptBytes: deps.loadScriptBytes,
+      wasmBr: cfg.wasmBr === true,
+      decompressBrotli: cfg.decompressBrotli || undefined,
+      decompressBr: cfg.decompressBr || undefined,
     });
     const rawBase = typeof cfg.baseUrl === 'string' && cfg.baseUrl.trim() !== '' ? cfg.baseUrl : null;
     if (cfg.html === null && !rawBase) {
@@ -7207,7 +7230,13 @@ export function createAirGameBoot(input = {}) {
     }
     // Layout kernel wasm: explicit bytes/module/instance/exports win; otherwise
     // fetch audit_layout_kernel.wasm relative to the game base URL (or an
-    // explicit layoutWasmUrl).
+    // explicit layoutWasmUrl). M109: when the caller opts into the wasm.br
+    // fallback (`wasmBr`/`allowWasmBr` or an injected decompressor), each
+    // candidate is loaded via `loader.fetchWasm` (plain preferred, brotli
+    // probed only after a plain failure, size-capped and magic-checked);
+    // otherwise the legacy plain fetch + unwrap path is unchanged. A
+    // `fetchWasm` result whose bytes fail the empty check still fails
+    // closed via the `!resolvedLayoutWasmBytes` gate below.
     let resolvedLayoutWasmBytes = cfg.layoutWasmBytes;
     const layoutOptions = isObjectLike(options.layoutOptions) ? options.layoutOptions : null;
     const explicitLayoutSource = Boolean(
@@ -7224,8 +7253,13 @@ export function createAirGameBoot(input = {}) {
       let lastLayoutUrl = layoutUrls[0] || null;
       for (const candidateUrl of layoutUrls) {
         try {
-          const fetchedLayout = await loader.fetchBytes(candidateUrl, { maxBytes: 64 * 1024 * 1024 });
-          resolvedLayoutWasmBytes = await unwrapLayoutWasmBytes(fetchedLayout, candidateUrl);
+          if (cfg.wasmBr === true && typeof loader.fetchWasm === 'function') {
+            const fetchedLayout = await loader.fetchWasm(candidateUrl, { maxBytes: 64 * 1024 * 1024, preferBr: true });
+            resolvedLayoutWasmBytes = fetchedLayout && fetchedLayout.bytes;
+          } else {
+            const fetchedLayout = await loader.fetchBytes(candidateUrl, { maxBytes: 64 * 1024 * 1024 });
+            resolvedLayoutWasmBytes = await unwrapLayoutWasmBytes(fetchedLayout, candidateUrl);
+          }
           lastLayoutUrl = candidateUrl;
           lastLayoutError = null;
           break;
