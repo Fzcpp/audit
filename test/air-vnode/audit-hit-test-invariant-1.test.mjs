@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 
 import { collectHitElementsAtPoint, readViewportSize } from '../../src/air-vnode/hit-test.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { attachHitCore } from './hit-core-fixture.mjs';
 
 const BOX = { x: 0, y: 0, width: 100, height: 100 };
 
@@ -48,6 +49,7 @@ test('guard: -0 point coordinates behave like 0', () => {
 test('guard: real document elementFromPoint still works', () => {
   const map = new Map();
   const d = createVirtualDocument();
+  attachHitCore(d);
   d._layoutProvider = (node) => map.get(node) ?? null;
   d.body.innerHTML = '<div id="a"><span id="b"></span></div>';
   const a = d.getElementById('a');

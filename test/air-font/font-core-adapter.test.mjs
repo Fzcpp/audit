@@ -191,10 +191,10 @@ function callsFor(mock, name) {
 
 test('M131 exports the font-shaper namespace contract constants', () => {
   assert.equal(defaultExport, createFontCoreAdapter);
-  assert.equal(FONT_CORE_ABI_VERSION, 1);
+  assert.equal(FONT_CORE_ABI_VERSION, 2);
   assert.equal(FONT_CORE_CAPABILITY.FONT, 0x10);
   assert.equal(FONT_CORE_CAPABILITY.SHARED_MEMORY, 0x20);
-  assert.equal(FONT_CORE_KNOWN_CAPABILITIES, 0x7e);
+  assert.equal(FONT_CORE_KNOWN_CAPABILITIES, 0xffe);
   assert.equal(FONT_CORE_REQUIRED_FUNCTIONS.length, 15);
   assert.equal(FONT_CORE_REQUIRED_EXPORTS.length, 16);
   assert.equal(FONT_CORE_REQUIRED_EXPORTS[0], 'memory');
@@ -531,9 +531,9 @@ test('M131 unified core validation rejects bad capability masks fail-closed', ()
     [0x02, FONT_CORE_ERROR.CAPABILITY_UNSUPPORTED],
     [0x00, FONT_CORE_ERROR.CAPABILITY_UNSUPPORTED],
     [0x11, FONT_CORE_ERROR.CAPABILITIES_INVALID, (err) => assert.equal(err.reason, 'reserved-bit')],
-    [0x90, FONT_CORE_ERROR.CAPABILITIES_INVALID, (err) => {
+    [0x1010, FONT_CORE_ERROR.CAPABILITIES_INVALID, (err) => {
       assert.equal(err.reason, 'unknown-bits');
-      assert.equal(err.unknownBits, 0x80);
+      assert.equal(err.unknownBits, 0x1000);
     }],
     [0x80000010, FONT_CORE_ERROR.CAPABILITIES_INVALID, (err) => assert.equal(err.reason, 'unknown-bits')],
     [0xffffffff, FONT_CORE_ERROR.CAPABILITIES_INVALID, (err) => assert.equal(err.reason, 'reserved-bit')],
@@ -578,9 +578,9 @@ test('M131 unified core probes: incomplete, throwing, wrong version and foreign 
     assert.deepEqual(err.missing, ['air_core_capabilities']);
   });
 
-  for (const badAbi of [0, 2, -1, 1.5, '1', null, NaN, Infinity, 0x100000001]) {
+  for (const badAbi of [0, 3, -1, 1.5, '1', null, NaN, Infinity, 0x100000001]) {
     expectError(make({ abi: () => badAbi, caps: () => 0x7e }), FONT_CORE_ERROR.CORE_ABI_VERSION_MISMATCH, (err) => {
-      assert.equal(err.expected, 1);
+      assert.equal(err.expected, 2);
     });
   }
 
@@ -1407,13 +1407,13 @@ test('M131 real audit_font_shaper.wasm works through an injected Instance (stand
 test('M131 real audit_font_shaper.wasm glyphBBox outlines and unified-core wrapper shape', () => {
   const instance = freshRealInstance();
   const wrapped = withCoreProbes(funcsOnly(instance.exports), {
-    abi: () => 1,
-    caps: () => 0x7e,
+    abi: () => 2,
+    caps: () => 0xffe,
   });
   const adapter = createFontCoreAdapter({ exports: wrapped, memory: instance.exports.memory });
   assert.equal(adapter.mode, 'unified-core');
   assert.equal(adapter.coreAbiVersion, FONT_CORE_ABI_VERSION);
-  assert.equal(adapter.capabilities, 0x7e);
+  assert.equal(adapter.capabilities, 0xffe);
   assert.equal(adapter.hasCapability(FONT_CORE_CAPABILITY.FONT), true);
   assert.equal(adapter.hasCapability(FONT_CORE_CAPABILITY.SHARED_MEMORY), true);
 

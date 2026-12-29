@@ -1289,10 +1289,10 @@ test('unified core: missing probes and capability/version mismatches fail closed
   const capsWithoutProbes = createMockCore();
   expectError(() => createFontShaperAuthority({ fontExports: capsWithoutProbes.funcsOnly, memory: capsWithoutProbes.memory, capabilities: 0x7e }), FONT_AUTHORITY_ERROR.CORE_PROBES_MISSING);
 
-  for (const abi of [2, 0, '1', 1.5, Number.NaN, null]) {
+  for (const abi of [3, 0, '1', 1.5, Number.NaN, null]) {
     const m = createMockCore();
     expectError(() => createFontShaperAuthority(unifiedExports(m.exports, { abi })), FONT_AUTHORITY_ERROR.CORE_ABI_VERSION_MISMATCH, (error) => {
-      assert.equal(error.expected, 1);
+      assert.equal(error.expected, 2);
     });
   }
   {
@@ -1313,7 +1313,7 @@ test('unified core: missing probes and capability/version mismatches fail closed
     '126',
     Number.NaN,
     0x7f, // reserved bit 0
-    0xfe, // unknown bit 7
+    0x10fe, // unknown bit 12
     0x1ff,
   ];
   for (const caps of invalidMasks) {

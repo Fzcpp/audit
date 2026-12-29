@@ -44,11 +44,16 @@
  * selector 支持范围见 query.mjs（状态伪类、属性运算符、an+b；语法错误抛
  * SelectorSyntaxError，合法但未实现的伪类不抛错并按不匹配处理）。
  *
- * 文档元素命中查询（M924）：`elementFromPoint(x, y)` / `elementsFromPoint(x, y)`
+ * 文档元素命中查询（M924/M233）：`elementFromPoint(x, y)` / `elementsFromPoint(x, y)`
  * 按 CSSOM View 语义工作，坐标为视口 CSS px（与 getBoundingClientRect 同一
- * 空间）；实现见 hit-test.mjs，几何经各节点 `_layoutRect()` 与文档级
- * `_layoutProvider` 读取（boot 注入的布局提供者同样生效），未挂布局或点
- * 越界/非有限时返回 null/[] 且不抛错。
+ * 空间）；命中计算走统一核心 `air_hit_*` 命名空间适配器
+ *（`src/air-input/hit-core-adapter.mjs`，core ABI v2，CAP_HIT_TEST），核心经
+ * `setHitCoreProvider(core | () => core)` 注入（web boot 按需解析 `boot.core`）；
+ * 几何经各节点 `_layoutRect()` / `_layoutProvider` 与样式（StyleRecord v2/v1
+ * 或行内 style）由 `hit1-pack.mjs` 打包。未注入核心时 fail-closed：越界/
+ * 非有限返回 null/[]，无核心亦返回 null/[] 且不抛错。本模块不导入
+ * `./hit-test.mjs`（JS 命中 oracle 仅作为测试用 re-export 保留，不在生产
+ * 模块图内）；视口尺寸读取使用 `./helpers.mjs` 的 `readViewportSize`。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
@@ -56,8 +61,8 @@ import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs
 import { queryAll, queryOne, collectElements, collectMatchingElements, makeNodeList, hasAttrFastOk } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
-import { SVG_NS, compareTreeOrder, classTokensMatch, tagUpperMatches } from './helpers.mjs';
-import { collectHitElementsAtPoint, readViewportSize } from './hit-test.mjs';
+import { SVG_NS, compareTreeOrder, classTokensMatch, tagUpperMatches, readViewportSize } from './helpers.mjs';
+import { createHitCoreAdapter } from '../air-input/hit-core-adapter.mjs';
 
 /** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
 function coerceDouble(value) {
@@ -131,6 +136,9 @@ export class VirtualDocument extends VNode {
     this._platform = null;
     this._eventErrorHandler = null;
     this._layoutProvider = null;
+    this._hitCoreProvider = null;
+    this._hitCoreAdapter = null;
+    this._hitCoreAdapterSource = null;
     this._animations = [];
     this._animationClock = null;
     this._canvasBackend = null;
@@ -351,6 +359,59 @@ export class VirtualDocument extends VNode {
       },
     };
   }
+  /**
+   * M233: inject the unified-core hit-test binding for elementFromPoint /
+   * elementsFromPoint. Accepts a core handle `{ exports, memory, capabilities }`,
+   * a provider function resolved lazily on every query (the web boot loads the
+   * core after document creation), or null to clear. Without a core the
+   * document hit queries fail closed (null / []).
+   */
+  setHitCoreProvider(provider) {
+    this._disposeHitCoreAdapter();
+    this._hitCoreProvider = typeof provider === 'function'
+      || (provider !== null && typeof provider === 'object')
+      ? provider
+      : null;
+    return this;
+  }
+  _disposeHitCoreAdapter() {
+    const adapter = this._hitCoreAdapter;
+    this._hitCoreAdapter = null;
+    this._hitCoreAdapterSource = null;
+    if (adapter && typeof adapter.dispose === 'function') {
+      try { adapter.dispose(); } catch { /* best-effort release */ }
+    }
+  }
+  _hitCoreAdapterFor() {
+    const provider = this._hitCoreProvider;
+    if (!provider) {
+      if (this._hitCoreAdapter !== null || this._hitCoreAdapterSource !== null) this._disposeHitCoreAdapter();
+      return null;
+    }
+    let source = provider;
+    if (typeof provider === 'function') {
+      try {
+        source = provider();
+      } catch {
+        this._disposeHitCoreAdapter();
+        return null;
+      }
+    }
+    if (!source || typeof source !== 'object') {
+      this._disposeHitCoreAdapter();
+      return null;
+    }
+    if (source !== this._hitCoreAdapterSource) {
+      this._disposeHitCoreAdapter();
+      this._hitCoreAdapterSource = source;
+      try {
+        this._hitCoreAdapter = createHitCoreAdapter({ core: source });
+      } catch {
+        this._hitCoreAdapter = null;
+      }
+    }
+    return this._hitCoreAdapter;
+  }
   _hitPoints(x, y) {
     const px = coerceDouble(x);
     const py = coerceDouble(y);
@@ -364,7 +425,13 @@ export class VirtualDocument extends VNode {
       try { hitEl = this.body; } catch { hitEl = null; }
     }
     if (!hitEl) return null;
-    return collectHitElementsAtPoint(this, px, py);
+    const adapter = this._hitCoreAdapterFor();
+    if (!adapter) return null;
+    try {
+      return adapter.collectHitElementsAtPoint({ doc: this, x: px, y: py });
+    } catch {
+      return null;
+    }
   }
   /** CSSOM View：点处最上层元素；坐标为视口 CSS px，越界/非有限/无法转换返回 null。 */
   elementFromPoint(x, y) {

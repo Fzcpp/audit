@@ -98,7 +98,7 @@ const HARNESS_HTML = '<html><body><button id="play">play</button><script>window.
 let cachedCoreWasm = null;
 function readCoreWasmBytes() {
   if (cachedCoreWasm === null) {
-    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url));
     cachedCoreWasm = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
   }
   return cachedCoreWasm;
@@ -131,7 +131,16 @@ async function bootFrozenHarness({ seed = 1000, minFrames = 1, minGameAgeMs, sea
       w.requestAnimationFrame(loop);
     },
   });
-  const createBoot = (input) => createAirGameBoot({ ...input, host: fakeHost.host, env: fakeEnv.env });
+  const createBoot = (input) => createAirGameBoot({
+    ...input,
+    host: fakeHost.host,
+    env: fakeEnv.env,
+    options: {
+      precompiledRules: { version: 1, rules: [] },
+      keyframes: [],
+      ...(input && input.options ? input.options : {}),
+    },
+  });
   const { globals, drainRaf } = createFakePageGlobals();
   if (typeof search === 'string' && search.length > 0) {
     globals.location.search = search.startsWith('?') ? search : `?${search}`;

@@ -1883,7 +1883,7 @@ test('bridge: unified core {exports,memory} wrapper/instance bindings share memo
     assert.ok(bridge instanceof RenderPlanBridge, `${label}: bridge instance`);
     assert.equal(bridge.abiVersion, 3, `${label}: render abi`);
     assert.equal(bridge.isUnifiedCore, true, `${label}: unified core detected`);
-    assert.equal(bridge.coreAbiVersion, 1, `${label}: core abi`);
+    assert.equal(bridge.coreAbiVersion, RENDER_PLAN_BRIDGE_CORE_ABI_VERSION, `${label}: core abi`);
     assert.equal(bridge.capabilities, expectedCapabilities, `${label}: capabilities`);
     const result = bridge.build(scene);
     assert.equal(result.ok, true, `${label}: build ok`);
@@ -1998,7 +1998,7 @@ test('bridge: unified core {exports,memory} wrapper/instance bindings share memo
     };
     const bridge = createRenderPlanBridge({ core: { exports: boundExports, memory: split.memory } });
     assert.equal(bridge.isUnifiedCore, true);
-    assert.equal(bridge.coreAbiVersion, 1);
+    assert.equal(bridge.coreAbiVersion, RENDER_PLAN_BRIDGE_CORE_ABI_VERSION);
     assert.equal(bridge.capabilities, RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER);
     assert.equal(bridge.build(scene).ok, true);
     bridge.dispose();
@@ -2006,8 +2006,8 @@ test('bridge: unified core {exports,memory} wrapper/instance bindings share memo
 });
 
 test('bridge: unified core contract validates air_render_* surface, core ABI and capability mask fail-closed', () => {
-  assert.equal(RENDER_PLAN_BRIDGE_CORE_ABI_VERSION, 1);
-  assert.equal(RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES, 0b1111110);
+  assert.equal(RENDER_PLAN_BRIDGE_CORE_ABI_VERSION, 2);
+  assert.equal(RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES, 0xffe);
   assert.deepEqual(RENDER_PLAN_BRIDGE_CORE_CAPABILITY, {
     RESERVED: 1,
     LAYOUT: 2,
@@ -2074,9 +2074,9 @@ test('bridge: unified core contract validates air_render_* surface, core ABI and
   );
 
   expectBridgeError(
-    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 2 }))),
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 3 }))),
     RENDER_PLAN_BRIDGE_ERROR.CORE_ABI_VERSION_MISMATCH,
-    (err) => err.abiVersion === 2 && err.expected === 1,
+    (err) => err.abiVersion === 3 && err.expected === 2,
   );
   expectBridgeError(
     () => createRenderPlanBridge(wrap(unifiedCoreExports(split, {
@@ -2107,7 +2107,7 @@ test('bridge: unified core contract validates air_render_* surface, core ABI and
       (err) => err.reason === 'reserved-bit-set',
     );
   }
-  for (const mask of [1 << 7, (1 << 7) | RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER, 0x80000000]) {
+  for (const mask of [1 << 12, (1 << 12) | RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER, 0x80000000]) {
     expectBridgeError(
       () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { caps: mask }))),
       RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,

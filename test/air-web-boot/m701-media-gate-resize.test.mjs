@@ -25,7 +25,7 @@ import {
   createStubPresenterFactory,
   utf8Bytes,
 } from './helpers.mjs';
-import { createAirGameBoot } from './helpers.mjs';
+import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const GL_HTML = '<html><body><canvas id="gl" width="300" height="150"></canvas><img id="pic" src="hero.png"><div id="menu" style="position:fixed;inset:0">MENU</div><script>setup</script></body></html>';
@@ -76,6 +76,7 @@ function mediaGatedBoot({ html = GL_HTML, mode, bootOptions = {}, fetch, createI
       mode,
       virtualTime: 0,
       evaluator: evaluator.evaluate,
+      coreWasm: readCoreWasm(),
       ...bootOptions,
       deps: { createAssembly: stub },
     },

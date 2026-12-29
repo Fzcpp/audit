@@ -19,6 +19,7 @@ import {
   STEP_EVAL_WRAPPER_EXPRESSION,
 } from '../../tools/air-sample-runner/run-sample.mjs';
 import { createAirWebHost } from '../../src/air-webhost/index.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 
 function withTempDir(prefix, fn) {
@@ -40,11 +41,11 @@ function makeRealVirtualWorld() {
   const gameWebhost = createAirWebHost({
     doc: gameDoc,
     viewport: { width: 1000, height: 900, dpr: 1 },
-    cssTexts: [{
-      href: './game.css',
-      text: '.tutorial-box { display: flex; color: rgb(10, 20, 30); }'
+    // M228: runtime CSS text compilation is removed; pass the decoded baked rule table.
+    precompiledRules: bakeCssTextsToPrecompiledTable([
+      '.tutorial-box { display: flex; color: rgb(10, 20, 30); }'
         + '.hud { display: grid; color: rgb(200, 100, 50); }',
-    }],
+    ]).table,
   });
   const tutorialEl = gameWebhost.window.document.getElementById('tutorial');
   tutorialEl.style.setProperty('opacity', '0.5');

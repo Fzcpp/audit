@@ -9,6 +9,7 @@ import {
   createFetchTable,
   createStubAssemblyFactory as createBaseStubAssemblyFactory,
   createStubPresenterFactory,
+  readCoreWasm,
 } from './helpers.mjs';
 import { createAirGameBoot } from './helpers.mjs';
 
@@ -66,6 +67,9 @@ function buildBoot(options = {}) {
       mode: options.mode,
       evaluator: options.evaluator,
       getLayoutOf: options.getLayoutOf,
+      // M233: custom-assembly boots skip the implicit core; inject the ABI v2
+      // core explicitly so input-bridge hit testing runs in-core (CAP_HIT_TEST).
+      coreWasm: options.coreWasm === undefined ? readCoreWasm() : options.coreWasm,
       deps,
     },
   });
@@ -444,7 +448,7 @@ test('injected host platform is validated and wired for input and frames', async
     baseUrl: BASE,
     fetchText: createFetchTable({ [BASE]: html }).fetchText,
     viewport: { width: 500, height: 400, dpr: 2 },
-    options: { evaluator: evaluator.evaluate, deps: { createAssembly: stubAssembly } },
+    options: { evaluator: evaluator.evaluate, coreWasm: readCoreWasm(), deps: { createAssembly: stubAssembly } },
   });
   try {
     await boot.init();

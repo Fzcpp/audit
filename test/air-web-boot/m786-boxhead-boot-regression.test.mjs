@@ -23,7 +23,7 @@ import {
   createRecordingEvaluator,
   createStubAssemblyFactory,
 } from './helpers.mjs';
-import { createAirGameBoot } from './helpers.mjs';
+import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 
@@ -56,6 +56,7 @@ function svgBoot({ html = boxheadHtml(), bootOptions = {}, envExtra = {} } = {})
       mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
+      coreWasm: readCoreWasm(),
       ...bootOptions,
       deps: { createAssembly: stub },
     },

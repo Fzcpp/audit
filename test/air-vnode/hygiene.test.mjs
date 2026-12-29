@@ -60,14 +60,21 @@ test('runtime sources have no node: imports, no DOM globals, no dynamic codegen'
     assert.equal(/[A-Za-z]:[/\\]/.test(text), false, `${name} must not contain a drive-letter literal`);
     // 相对路径只能指向 air-contracts 或同目录模块；例外：style-grammar.mjs
     // 导入 air-style/values.mjs 的 canonical 颜色表（M163 去重，browser-safe
-    // 单向依赖，values 传递依赖无 node: 导入）；hit-test.mjs 再导出唯一规范
-    // 命中实现 air-input/hit-test.mjs（M194 去重，air-input/hit-test 仅反向
-    // 静态导入 air-vnode/style.mjs 的 VStyleDeclaration，无初始化期求值）。
+    // 单向依赖，values 传递依赖无 node: 导入）；M233 起 document.mjs 导入
+    // air-input/hit-core-adapter.mjs（统一核心 air_hit_* 适配器），视口尺寸读取
+    // 使用 ./helpers.mjs 的 readViewportSize；hit-test.mjs 仅作测试用 oracle
+    // re-export（M194 去重，air-input/hit-test 仅反向静态导入 air-vnode/style.mjs
+    // 的 VStyleDeclaration，无初始化期求值），生产模块不得导入它。
     for (const m of text.matchAll(/from\s+['"](\.[^'"]+)['"]/g)) {
       const p = m[1];
       const isCanonicalColorImport = name === 'style-grammar.mjs' && p === '../air-style/values.mjs';
       const isCanonicalHitTestDelegation = name === 'hit-test.mjs' && p === '../air-input/hit-test.mjs';
-      assert.ok(p.startsWith('./') || p.startsWith('../air-contracts/') || isCanonicalColorImport || isCanonicalHitTestDelegation, `${name} has disallowed relative import ${p}`);
+      const isHitCoreAdapterImport = name === 'document.mjs' && p === '../air-input/hit-core-adapter.mjs';
+      const isHitTestOracleImport = p.includes('air-input/hit-test') || p === './hit-test.mjs';
+      if (isHitTestOracleImport) {
+        assert.equal(name, 'hit-test.mjs', `${name} must not import the test-only hit-test oracle (${p})`);
+      }
+      assert.ok(p.startsWith('./') || p.startsWith('../air-contracts/') || isCanonicalColorImport || isCanonicalHitTestDelegation || isHitCoreAdapterImport, `${name} has disallowed relative import ${p}`);
     }
   }
 });

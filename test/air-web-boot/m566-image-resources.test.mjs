@@ -19,7 +19,7 @@ import {
   readFontShaperWasm,
   utf8Bytes,
 } from './helpers.mjs';
-import { createAirGameBoot } from './helpers.mjs';
+import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const LAYOUT_WASM = readLayoutWasm();
@@ -68,6 +68,7 @@ function createStubBoot(options = {}) {
       html: options.html,
       mode: options.mode,
       evaluator: options.evaluator || createRecordingEvaluator().evaluate,
+      coreWasm: readCoreWasm(),
       ...(options.bootOptions || {}),
       deps: { createAssembly: stub, ...(options.deps || {}) },
     },

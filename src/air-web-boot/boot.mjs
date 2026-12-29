@@ -373,8 +373,10 @@
  * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
  * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
- * Unified core wasm (M129/M183, default): the real AIR1 runtime assembly
- * boots the single `audit_core.wasm` by default. Explicit sources
+ * Unified core wasm (M129/M183/M233, default): the real AIR1 runtime assembly
+ * boots the single ABI v2 `audit_core.wasm` by default
+ * (`crates/audit-core/dist-v2/audit_core.wasm`, abi 2, capabilities `0xffe`).
+ * Explicit sources
  * `options.coreWasmUrl` / `input.coreWasmUrl` (or `options.unifiedCore` /
  * `input.unifiedCore`, or `options.coreWasm` / `input.coreWasm`) stay
  * supported and remain mutually exclusive; absent all three, boot resolves
@@ -385,20 +387,25 @@
  * `deps.createAssembly` factories keep the legacy opt-in behavior (pass an
  * explicit core form to forward a core to a custom factory). Init resolves
  * candidates via `resolveCoreWasmUrlCandidates` (default
- * `crates/audit-core/dist/audit_core.wasm` relative to the game base,
+ * `crates/audit-core/dist-v2/audit_core.wasm` relative to the game base,
  * root-relative and bare-relative fallbacks; an explicit URL resolves
  * against the bases only), fetches each candidate through `loader.fetchWasm`
  * (plain preferred, `.wasm.br` fallback per M109 when `wasmBr`/
  * `allowWasmBr` or an injected decompressor opts in, 64 MiB `maxBytes` cap,
  * magic checked) or the legacy plain `fetchBytes` + unwrap path otherwise,
  * then instantiates and validates via `src/air-kernel-core/core-loader.mjs`
- * `loadCoreWasmAsync` (ABI version, capability mask, all 109 function
- * exports + `memory`). A prebuilt `coreWasm` (bytes / `WebAssembly.Module` /
- * instance / exports / injected loader function) skips fetching entirely.
+ * `loadCoreWasmAsync({ abi: 2 })` (ABI version 2, capability mask, the ABI v2
+ * function export surface + `memory`). A prebuilt `coreWasm` (bytes /
+ * `WebAssembly.Module` / instance / exports / injected loader function) skips
+ * fetching entirely; injected loader handles are re-validated against the
+ * same ABI v2 export contract. The boot-owned capability check additionally
+ * requires the complete linked v2 capability mask (`0xffe`: layout, style,
+ * render, font, shared memory, zero-copy arena, text, hit-test, SVG, anim,
+ * render-ext) with reserved bit 0 clear and no unknown bits.
  * Every failure fails closed: `AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED` (no
  * candidate yielded bytes), `AIR_WEB_BOOT_CORE_WASM_LOAD_FAILED` (core-loader
- * rejection), or `AIR_WEB_BOOT_CORE_WASM_INVALID` (invalid namespace
- * capability bits) — never a silent standalone fallback. On success the
+ * rejection), or `AIR_WEB_BOOT_CORE_WASM_INVALID` (capability mask that does
+ * not satisfy the ABI v2 contract) — never a silent standalone fallback. On success the
  * validated `{ exports, memory, capabilities }` handle is exposed as
  * `boot.core` (with `boot.unifiedCore` as an alias), forwarded verbatim to
  * the assembly as `options.unifiedCore`, and reported (capabilities + the
@@ -432,10 +439,11 @@ import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs
 import { collectBackdropBlurItems, isBackdropBlurItem } from '../air-composite/backdrop-blur-pass.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
+import { setAnimKernelAdapter, getAnimKernelAdapter } from '../air-runtime/render-plan.mjs';
 import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
 import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
 import { createAudioShim } from '../air-audio/index.mjs';
-import { createSvgResourceRegistry } from '../air-svg/index.mjs';
+import { createSvgResourceRegistry, configureSvgCore, getConfiguredSvgCore, clearConfiguredSvgCore } from '../air-svg/index.mjs';
 import {
   createDocumentImageLoader,
   createSvgResolverBridge,
@@ -467,7 +475,7 @@ import {
   resolveDocumentBaseUrl,
   tagLowerOf,
 } from './resources.mjs';
-import { loadCoreWasmAsync } from '../air-kernel-core/core-loader.mjs';
+import { loadCoreWasmAsync, validateCoreExports, CORE_ABI_VERSION_V2, CORE_CAPABILITY_BITS_V2 } from '../air-kernel-core/core-loader.mjs';
 import { createLayoutFeedback } from './layout.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
@@ -1261,13 +1269,13 @@ function validateFactoryInput(input) {
   const decompressBr = typeof options.decompressBr === 'function' ? options.decompressBr : null;
   const wasmBrEnabled = wasmBrRaw === true || decompressBrotli !== null || decompressBr !== null;
 
-  // M183 unified-core default (see the module header): the unified
-  // `audit_core.wasm` is the default real-assembly boot source. Explicit URL
+  // M183/M233 unified-core default (see the module header): the ABI v2
+  // `audit_core.wasm` (`dist-v2`) is the default real-assembly boot source. Explicit URL
   // (`coreWasmUrl`), a prebuilt `unifiedCore` handle, or a `coreWasm` source
   // (bytes / module / instance / exports / loader function) are still
   // accepted; the three explicit forms remain mutually exclusive. Absent all
   // three, the real AIR1 assembly resolves the default
-  // `crates/audit-core/dist/audit_core.wasm` candidates unless the caller
+  // `crates/audit-core/dist-v2/audit_core.wasm` candidates unless the caller
   // supplied explicit legacy layout wasm inputs (layout bytes, exports,
   // instances, modules or an explicit `layoutWasmUrl`). A custom
   // `deps.createAssembly` factory never receives the implicit default core
@@ -1597,6 +1605,8 @@ export function createAirGameBoot(input = {}) {
   // M566 document image loader + inline SVG resource registry wiring
   let docImageLoader = null;
   let svgRegistry = null;
+  let bootSvgCoreAdapter = null;
+  let bootAnimKernelAdapter = null;
   let svgDecoder = null;
   let svgStyleBridge = null;
   let svgScanRoot = null;
@@ -6340,6 +6350,11 @@ export function createAirGameBoot(input = {}) {
   function cleanupResources() {
     const errors = [];
     phaseTickActive = false;
+    // M233: detach the document hit-core provider so the live doc never
+    // retains this boot's core closure after teardown.
+    if (doc && typeof doc.setHitCoreProvider === 'function') {
+      try { doc.setHitCoreProvider(null); } catch { /* best-effort */ }
+    }
     // Unwind boot phase-timing wrappers first (outermost last installed) so
     // layoutFeedback / resolverEnvWrap / assembly restore in LIFO order.
     restorePhaseTimingHooks();
@@ -6491,6 +6506,20 @@ export function createAirGameBoot(input = {}) {
       boot.svgRegistry = null;
       attempt('svgRegistry', () => { if (typeof registry.dispose === 'function') registry.dispose(); });
     }
+    if (bootSvgCoreAdapter !== null) {
+      const adapter = bootSvgCoreAdapter;
+      bootSvgCoreAdapter = null;
+      attempt('svgCore', () => {
+        if (typeof getConfiguredSvgCore === 'function' && getConfiguredSvgCore() === adapter) clearConfiguredSvgCore();
+      });
+    }
+    if (bootAnimKernelAdapter !== null) {
+      const adapter = bootAnimKernelAdapter;
+      bootAnimKernelAdapter = null;
+      attempt('animCore', () => {
+        if (typeof getAnimKernelAdapter === 'function' && getAnimKernelAdapter() === adapter) setAnimKernelAdapter(null);
+      });
+    }
     if (handle) {
       const h = handle;
       handle = null;
@@ -6617,6 +6646,13 @@ export function createAirGameBoot(input = {}) {
     // 4. VirtualDocument + canvas backend
     doc = buildDocumentFromHtml(htmlText);
     boot.doc = doc;
+    // M233: document.elementFromPoint/elementsFromPoint route through the
+    // unified core air_hit_* adapter (CAP_HIT_TEST). The core loads later in
+    // init; the provider resolves boot.core lazily and returns null before
+    // then, so document hit queries fail closed without a core.
+    if (typeof doc.setHitCoreProvider === 'function') {
+      try { doc.setHitCoreProvider(() => (boot && (boot.core || boot.unifiedCore)) || null); } catch { /* host document */ }
+    }
     if (typeof doc.setFrameScheduler === 'function') {
       try { doc.setFrameScheduler(QUIET_DOC_DIRTY_SCHEDULER); } catch { /* host document keeps its scheduler */ }
     }
@@ -7165,6 +7201,11 @@ export function createAirGameBoot(input = {}) {
       getViewport: () => readLiveViewport(),
       getLayoutOf: bootInputLayoutOf,
       now: () => nowMs(),
+      // M233: hit testing runs in-core through the unified ABI v2 air_hit_*
+      // namespace (CAP_HIT_TEST). The bridge is created before the core loads;
+      // the lazy provider resolves boot.core per hit test and returns null
+      // until it exists, which keeps a missing core fail-closed.
+      getCore: () => (boot && (boot.core || boot.unifiedCore)) || null,
     };
     for (const key of ['clickThresholdPx', 'clickIntervalMs', 'compatMouse', 'viewportToDocument']) {
       if (ibExtra[key] !== undefined) inputBridgeOptions[key] = ibExtra[key];
@@ -7370,7 +7411,29 @@ export function createAirGameBoot(input = {}) {
               {},
             );
           }
-          return loaded;
+          // M233: re-validate injected handles against the ABI v2 export
+          // contract (abi 2, full v2 function surface, memory, capabilities).
+          let validated;
+          try {
+            validated = validateCoreExports(loaded.exports, { abi: CORE_ABI_VERSION_V2 });
+          } catch (err) {
+            throw airWebBootError(
+              CODES.CORE_WASM_LOAD_FAILED,
+              `air-web-boot: injected core loader returned an invalid ABI v2 core: ${errorMessage(err)}`,
+              { cause: err, coreCode: err && err.code ? err.code : null },
+            );
+          }
+          if (loaded.capabilities !== undefined && loaded.capabilities !== null) {
+            const declared = typeof loaded.capabilities === 'number' ? (loaded.capabilities >>> 0) : null;
+            if (declared === null || declared !== validated.capabilities) {
+              throw airWebBootError(
+                CODES.CORE_WASM_INVALID,
+                `air-web-boot: injected core handle capabilities ${String(loaded.capabilities)} disagree with air_core_capabilities() mask ${validated.capabilities}`,
+                { capabilities: loaded.capabilities, expected: validated.capabilities },
+              );
+            }
+          }
+          return validated;
         }
         try {
           return await loadCoreWasmAsync(coreOptions);
@@ -7383,24 +7446,30 @@ export function createAirGameBoot(input = {}) {
         }
       };
       const coreOptionsFor = (extra) => {
-        const coreOptions = { ...extra };
+        const coreOptions = { ...extra, abi: CORE_ABI_VERSION_V2 };
         if (cfg.coreWebAssembly !== undefined) coreOptions.WebAssembly = cfg.coreWebAssembly;
         return coreOptions;
       };
-      const CORE_CAP_LAYOUT = 1 << 1;
-      const CORE_CAP_RESERVED = 1 << 0;
-      const CORE_KNOWN_MASK = 0x7e;
-      const assertCoreLayoutCapable = (handleObj) => {
+      // ABI v2 core contract (M233): the boot path consumes the complete
+      // linked namespace set from the unified core (layout, style, render,
+      // font, shared memory, zero-copy arena, text, hit-test, SVG, anim,
+      // render-ext). Reserved bit 0 must stay clear; unknown bits fail closed.
+      const CORE_CAP_RESERVED = CORE_CAPABILITY_BITS_V2.RESERVED;
+      const CORE_KNOWN_MASK = CORE_CAPABILITY_BITS_V2.KNOWN_MASK;
+      const CORE_REQUIRED_MASK = CORE_KNOWN_MASK;
+      const assertCoreCapabilities = (handleObj) => {
         const capabilities = handleObj && typeof handleObj.capabilities === 'number' ? handleObj.capabilities >>> 0 : null;
+        const missing = capabilities === null ? CORE_REQUIRED_MASK : (CORE_REQUIRED_MASK & ~capabilities) >>> 0;
+        const unknown = capabilities === null ? 0 : (capabilities & ~CORE_KNOWN_MASK) >>> 0;
         const invalid = capabilities === null
           || (capabilities & CORE_CAP_RESERVED) !== 0
-          || (capabilities & ~CORE_KNOWN_MASK) !== 0
-          || (capabilities & CORE_CAP_LAYOUT) === 0;
+          || unknown !== 0
+          || missing !== 0;
         if (invalid) {
           throw airWebBootError(
             CODES.CORE_WASM_INVALID,
-            `air-web-boot: unified core capabilities ${capabilities} do not advertise the layout namespace (bit 1) with a valid mask (reserved bit 0 = 0, known bits 1..6 only)`,
-            { capabilities },
+            `air-web-boot: unified core capabilities ${capabilities} do not satisfy the ABI v2 contract (required/known mask 0x${CORE_KNOWN_MASK.toString(16)}, reserved bit 0 = 0, missing 0x${missing.toString(16)}, unknown 0x${unknown.toString(16)})`,
+            { capabilities, required: CORE_REQUIRED_MASK, known: CORE_KNOWN_MASK, missing, unknown },
           );
         }
       };
@@ -7412,12 +7481,12 @@ export function createAirGameBoot(input = {}) {
           ? cfg.unifiedCore.exports
           : cfg.unifiedCore;
         resolvedCore = await loadCore(coreOptionsFor({ exports: prebuiltExports }));
-        assertCoreLayoutCapable(resolvedCore);
-        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0 };
+        assertCoreCapabilities(resolvedCore);
+        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: CORE_ABI_VERSION_V2 };
       } else if (cfg.coreWasm !== null) {
         resolvedCore = await loadCore(coreOptionsFor({ loadBytes: cfg.coreWasm }));
-        assertCoreLayoutCapable(resolvedCore);
-        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0 };
+        assertCoreCapabilities(resolvedCore);
+        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0, abiVersion: CORE_ABI_VERSION_V2 };
       } else {
         const coreEnvHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
           ? env.location.href
@@ -7454,17 +7523,36 @@ export function createAirGameBoot(input = {}) {
         }
         checkDisposed('core-wasm');
         resolvedCore = await loadCore(coreOptionsFor({ wasmBytes: fetchedCore.bytes }));
-        assertCoreLayoutCapable(resolvedCore);
+        assertCoreCapabilities(resolvedCore);
         coreInfo = {
           source: fetchedCore.source || 'plain',
           url: lastCoreUrl,
           capabilities: resolvedCore.capabilities >>> 0,
+          abiVersion: CORE_ABI_VERSION_V2,
           compressedBytes: typeof fetchedCore.compressedBytes === 'number' ? fetchedCore.compressedBytes : null,
           decompressedBytes: typeof fetchedCore.decompressedBytes === 'number' ? fetchedCore.decompressedBytes : fetchedCore.bytes.byteLength,
         };
       }
       boot.core = resolvedCore;
       boot.unifiedCore = resolvedCore;
+      // M233/M214: bind the ABI v2 core to the SVG namespace adapter. The
+      // registry/raster cache resolve the module-configured core per raster, so
+      // this binding covers the registry created before the core loaded.
+      try {
+        bootSvgCoreAdapter = configureSvgCore(resolvedCore);
+      } catch (err) {
+        bootSvgCoreAdapter = null;
+        pushError({ phase: 'svg-core', message: errorMessage(err) });
+      }
+      // M233/M225: bind the ABI v2 core as the module-level animation kernel
+      // adapter so buildRenderPlan @keyframes sampling and the assembly-owned
+      // transition registry sample through air_anim_* (CAP_ANIM 0x400).
+      try {
+        bootAnimKernelAdapter = setAnimKernelAdapter(resolvedCore);
+      } catch (err) {
+        bootAnimKernelAdapter = null;
+        pushError({ phase: 'anim-core', message: errorMessage(err) });
+      }
       checkDisposed('core-wasm');
     }
     // Layout kernel wasm (legacy standalone path only): explicit
@@ -8610,11 +8698,12 @@ export function createAirGameBoot(input = {}) {
         source: coreInfo.source,
         url: coreInfo.url,
         capabilities: coreInfo.capabilities,
+        abiVersion: coreInfo.abiVersion,
         ...(coreInfo.compressedBytes !== null && coreInfo.compressedBytes !== undefined
           ? { compressedBytes: coreInfo.compressedBytes } : {}),
         ...(coreInfo.decompressedBytes !== null && coreInfo.decompressedBytes !== undefined
           ? { decompressedBytes: coreInfo.decompressedBytes } : {}),
-      } : { enabled: false, source: null, url: null, capabilities: null },
+      } : { enabled: false, source: null, url: null, capabilities: null, abiVersion: null },
       input: activeBridge && typeof activeBridge.getState === 'function'
         ? safeCall(() => {
           const stateSnap = activeBridge.getState();

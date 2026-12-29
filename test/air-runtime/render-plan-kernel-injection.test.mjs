@@ -105,7 +105,7 @@ test('M114 module contract: constants, applied export surface and real wasm expo
   assert.equal(airRuntime.RuntimeRenderPlanKernelError, RuntimeRenderPlanKernelError);
   assert.equal(new RuntimeRenderPlanKernelError('x', 'CODE').name, 'RenderPlanKernelError');
   assert.equal(RENDER_PLAN_KERNEL_ABI_VERSION, 3);
-  assert.equal(AIR_CORE_ABI_VERSION, 1);
+  assert.equal(AIR_CORE_ABI_VERSION, 2);
   assert.deepEqual(AIR_CORE_CAPABILITY, Object.freeze({
     RESERVED: 1,
     LAYOUT: 2,
@@ -115,7 +115,7 @@ test('M114 module contract: constants, applied export surface and real wasm expo
     SHARED_MEMORY: 32,
     ZERO_COPY_ARENA: 64,
   }));
-  assert.equal(AIR_CORE_KNOWN_CAPABILITIES, 0b1111110);
+  assert.equal(AIR_CORE_KNOWN_CAPABILITIES, 0xffe);
   assert.equal(RENDER_PLAN_KERNEL_REQUIRED_EXPORTS.length, 43);
   assert.equal(new Set(RENDER_PLAN_KERNEL_REQUIRED_EXPORTS).size, 43);
   for (const name of RENDER_PLAN_KERNEL_REQUIRED_EXPORTS) {
@@ -235,7 +235,7 @@ test('M114 unified-core injection: exports + shared memory, wrappers and capabil
   const coreExports = unifiedExports(split, { caps: coreMask });
   const kernel = createRenderPlanKernel({ exports: coreExports, memory: split.memory });
   assert.equal(kernel.mode, 'unified-core');
-  assert.equal(kernel.coreAbiVersion, 1);
+  assert.equal(kernel.coreAbiVersion, 2);
   assert.equal(kernel.capabilities, coreMask);
   assert.equal(kernel.ownedBridge, true);
   assert.equal(kernel.hasCapability(AIR_CORE_CAPABILITY.RENDER), true);
@@ -370,9 +370,9 @@ test('M114 unified-core capability checks fail closed on missing, invalid or non
 
   // Core ABI version mismatch and probe throws.
   expectKernelError(
-    () => createRenderPlanKernel({ exports: unifiedExports(split, { abi: 2 }), memory: split.memory }),
+    () => createRenderPlanKernel({ exports: unifiedExports(split, { abi: 3 }), memory: split.memory }),
     RENDER_PLAN_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
-    (err) => err.abiVersion === 2 && err.expected === 1,
+    (err) => err.abiVersion === 3 && err.expected === 2,
   );
   expectKernelError(
     () => createRenderPlanKernel({
@@ -408,7 +408,7 @@ test('M114 unified-core capability checks fail closed on missing, invalid or non
     );
   }
   // Unknown bits outside the known mask are rejected, never masked off.
-  for (const mask of [1 << 7, (1 << 7) | AIR_CORE_CAPABILITY.RENDER, 0x80000000, 0b1111110 | (1 << 20)]) {
+  for (const mask of [1 << 12, (1 << 12) | AIR_CORE_CAPABILITY.RENDER, 0x80000000, 0xffe | (1 << 20)]) {
     expectKernelError(
       () => createRenderPlanKernel({ exports: unifiedExports(split, { caps: mask }), memory: split.memory }),
       RENDER_PLAN_KERNEL_ERROR.CAPABILITIES_INVALID,
@@ -423,7 +423,7 @@ test('M114 unified-core capability checks fail closed on missing, invalid or non
       (err) => err.namespace === 'render' && err.requiredBit === AIR_CORE_CAPABILITY.RENDER && err.capabilities === mask,
     );
   }
-  assert.equal(base.air_core_abi_version(), 1);
+  assert.equal(base.air_core_abi_version(), 2);
 
   // Memory disagreement between core wrapper and explicit option.
   const otherMemory = new WebAssembly.Memory({ initial: 1 });

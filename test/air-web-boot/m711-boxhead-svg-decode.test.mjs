@@ -10,7 +10,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSvgImageDecoder } from '../../src/air-web-boot/images.mjs';
+import { readFileSync } from 'node:fs';
 import { createSvgRasterCache } from '../../src/air-svg/index.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 
 function makeDoc() {
@@ -194,7 +196,11 @@ test('m711: boxhead icon + logo shapes rasterize end-to-end when Blob bitmaps ar
       decodeImage() { throw new Error('The source image could not be decoded.'); },
     },
   });
-  const cache = createSvgRasterCache({ decodeImage: decoder });
+  const svgCore = loadCoreWasm({
+    wasmBytes: new Uint8Array(readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url))),
+    abi: 2,
+  });
+  const cache = createSvgRasterCache({ decodeImage: decoder, svgCore });
   const doc = makeDoc();
   for (const name of Object.keys(BH_ICONS)) {
     const svg = parseSvg(doc, bhIcon(name));
