@@ -145,13 +145,18 @@
  * fontVariantNumeric, animation, transition, textStroke }`): `buildRenderPlan` accepts an optional `boxExtrasOf(node)` (alias
  * `getBoxExtras`) provider, called at most once per node per plan. The record feeds
  * `normalizeStyle(raw, sideTables, extras)`:
+ *   - `fontStyle` / `whiteSpace` / `wordBreak` / `overflowWrap` (M819/M184): normalized keyword strings
+ *     carried on plain and StyleRecord normalized styles. On the StyleRecord path the v2 `textExtras`
+ *     row owns them when present+decoded (`whiteSpace` preserves `break-spaces`, which the frozen
+ *     legacy slot folds to NORMAL); absent/undecodable rows fall back to the BoxExtras fields.
  *   - `objectFit` / `objectPosition`: extras supply normalized style fields when the raw style has no valid
  *     explicit `objectFit` AND the extras record carries a non-default fit declaration (`objectFit !== 'fill'`
  *     or `objectPosition !== '50% 50%'`). `getBoxExtras` returns a non-null record for any of the eight
  *     longhands (including inherited `font-variant-numeric`, `clip-path: none`, etc.) with the resolver
  *     default `objectFit: 'fill'`; that default-only form is never adopted, so unrelated extras leave legacy
  *     IMG sizing/clipping untouched. Non-default fit values (for example `object-fit: contain`) drive the M544
- *     object-fit geometry and content-box clipping as before.
+ *     object-fit geometry and content-box clipping as before. M184: a present+decoded v2 `images` row
+ *     owns both fields and skips the extras reads; word 0 / undecodable rows keep this extras fallback.
  *   - `backdropFilter`: parsed `blur(...)` entries derive `style.backdropBlur` as the root sum of squares of the
  *     blur radii (`blur(8px)` = 8, `blur(3px) blur(4px)` = 5; non-blur chains or `[]` derive 0); a positive
  *     `backdropBlur` emits the M544 BACKDROP_BLUR item and `plan.backdropBlurs` mirror when no explicit raw
@@ -301,7 +306,11 @@
  * animation/transition shorthand + structured records, transform/transform-origin, background
  * layers), and the BoxExtras/extras reads for it are skipped; an absent (word 0) or undecodable row
  * keeps the legacy record/extras/side-table/provider fallback, which assembly recovery and the
- * display-list providers rely on. Unrepresented fields stay on the legacy path (clip-path resolved
+ * display-list providers rely on. M184 extends the same ownership to the `images` row (word 119:
+ * `objectFit` / `objectPosition`) and the `textExtras` row (word 117: `textStroke`, `textFillColor`,
+ * `fontVariantNumeric`, `fontStyle`, `whiteSpace` incl. `break-spaces`, `wordBreak`, `overflowWrap`):
+ * a present+decoded row skips those BoxExtras fields, while an absent (word 0) or undecodable row
+ * falls back to extras. Unrepresented fields stay on the legacy path (clip-path resolved
  * geometry, textOverflow/decoration/selection, mix-blend/isolation, backgroundClip, textGradient,
  * radial gradients with authored descriptor, conic gradients). A v2-only input (no extras record at
  * all) trusts a present row as the sole source. `buildRenderPlan` also accepts optional
@@ -590,17 +599,20 @@ import {
   SIDE_V2_FILL_MODE,
   SIDE_V2_FILTER_KIND,
   SIDE_V2_FILL_RULE,
+  SIDE_V2_FONT_STYLE,
   SIDE_V2_FONT_VARIANT_NUMERIC_BITS,
   SIDE_V2_GRADIENT_KIND,
   SIDE_V2_GRADIENT_SHAPE,
   SIDE_V2_GRADIENT_SIZE,
   SIDE_V2_ITERATION_KIND,
   SIDE_V2_OBJECT_FIT,
+  SIDE_V2_OVERFLOW_WRAP,
   SIDE_V2_PLAY_STATE,
   SIDE_V2_POSITION_KEYWORD,
   SIDE_V2_SHADOW_TARGET,
   SIDE_V2_STEPS_POSITION,
   SIDE_V2_UNIT,
+  SIDE_V2_WORD_BREAK,
 } from '../air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_PAINT_WORD, getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
 import { NODE_FLAGS } from '../air-contracts/abi.mjs';
@@ -613,10 +625,14 @@ import { ClipShapeTableBuilder } from '../air-render/batch.mjs';
 import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
 import { SVG_NS } from '../air-vnode/helpers.mjs';
 import {
+  OVERFLOW_WRAP_KEYWORDS,
+  WHITE_SPACE_KEYWORDS,
+  WORD_BREAK_KEYWORDS,
   evaluateTimingFunction,
   expandShorthand,
   parseAnimationShorthand,
   parseColor,
+  parseFontStyle,
   parseLength,
   parseShadowList,
   parseTransitionShorthand,
@@ -967,6 +983,43 @@ function normalizeObjectFit(value) {
   if (typeof value !== 'string') return null;
   const key = value.trim().toLowerCase();
   return Object.prototype.hasOwnProperty.call(OBJECT_FIT_BY_NAME, key) ? OBJECT_FIT_BY_NAME[key] : null;
+}
+
+const WHITE_SPACE_KEYWORD_SET = new Set(WHITE_SPACE_KEYWORDS);
+const WORD_BREAK_KEYWORD_SET = new Set(WORD_BREAK_KEYWORDS);
+const OVERFLOW_WRAP_KEYWORD_SET = new Set(OVERFLOW_WRAP_KEYWORDS);
+
+function normalizeBoxKeyword(value, allowed) {
+  if (typeof value !== 'string') return null;
+  const low = value.trim().toLowerCase();
+  return allowed.has(low) ? low : null;
+}
+
+function normalizeBoxFontStyle(value) {
+  if (typeof value !== 'string') return null;
+  const low = value.trim().toLowerCase();
+  if (low === 'normal' || low === 'italic' || low === 'oblique') return low;
+  const parsed = parseFontStyle(value);
+  return parsed === 'normal' || parsed === 'italic' || parsed === 'oblique' ? parsed : null;
+}
+
+// M184: the typography keywords stay off the normalized BoxExtras record
+// (M775/M819 contract: normalizeBoxExtras drops fontStyle/whiteSpace/
+// wordBreak/overflowWrap) and are read through this helper by the v2
+// consistency cross-check and the mergeBoxExtrasFields fallback instead.
+function normalizeBoxTypographyFields(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const overflowWrapRaw = raw.overflowWrap !== undefined
+    ? raw.overflowWrap
+    : (raw.overflow_wrap !== undefined
+      ? raw.overflow_wrap
+      : (raw.wordWrap !== undefined ? raw.wordWrap : raw.word_wrap));
+  return {
+    fontStyle: normalizeBoxFontStyle(raw.fontStyle !== undefined ? raw.fontStyle : raw.font_style),
+    whiteSpace: normalizeBoxKeyword(raw.whiteSpace !== undefined ? raw.whiteSpace : raw.white_space, WHITE_SPACE_KEYWORD_SET),
+    wordBreak: normalizeBoxKeyword(raw.wordBreak !== undefined ? raw.wordBreak : raw.word_break, WORD_BREAK_KEYWORD_SET),
+    overflowWrap: normalizeBoxKeyword(overflowWrapRaw, OVERFLOW_WRAP_KEYWORD_SET),
+  };
 }
 
 function finiteOr(value, fallback) {
@@ -1426,6 +1479,22 @@ const V2_OVERFLOW_NAME = reverseEnumTable(STYLE_V2_ENUM.overflow);
 const V2_TEXT_ALIGN_NAME = reverseEnumTable(STYLE_V2_ENUM.textAlign);
 const V2_WHITE_SPACE_NAME = reverseEnumTable(STYLE_V2_ENUM.whiteSpace);
 const V2_OBJECT_FIT_NAME = reverseEnumTable(SIDE_V2_OBJECT_FIT);
+const V2_FONT_STYLE_NAME = new Map([
+  [SIDE_V2_FONT_STYLE.normal, 'normal'],
+  [SIDE_V2_FONT_STYLE.italic, 'italic'],
+  [SIDE_V2_FONT_STYLE.oblique, 'oblique'],
+]);
+const V2_WORD_BREAK_NAME = new Map([
+  [SIDE_V2_WORD_BREAK.normal, 'normal'],
+  [SIDE_V2_WORD_BREAK.breakAll, 'break-all'],
+  [SIDE_V2_WORD_BREAK.keepAll, 'keep-all'],
+  [SIDE_V2_WORD_BREAK.breakWord, 'break-word'],
+]);
+const V2_OVERFLOW_WRAP_NAME = new Map([
+  [SIDE_V2_OVERFLOW_WRAP.normal, 'normal'],
+  [SIDE_V2_OVERFLOW_WRAP.breakWord, 'break-word'],
+  [SIDE_V2_OVERFLOW_WRAP.anywhere, 'anywhere'],
+]);
 const V2_POSITION_KEYWORD_NAME = reverseEnumTable(SIDE_V2_POSITION_KEYWORD);
 const V2_EASING_KEYWORD_TOKEN = new Map([
   [SIDE_V2_EASING_KEYWORD.linear, 'linear'],
@@ -1633,6 +1702,87 @@ function v2ObjectPositionText(xAxis, yAxis) {
   if (x === null && y === null) return null;
   if (x === null || y === null) return undefined;
   return `${x} ${y}`;
+}
+
+// M184: decode an `images` row (word 119) into the object-fit/object-position
+// fields it owns. Returns null when the row is malformed (out-of-range enum or
+// undecodable axis) so callers fall back to the legacy extras path.
+function v2ImagesRowDecoded(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  try {
+    const fitCode = row.objectFit === undefined ? 0 : row.objectFit;
+    if (!Number.isInteger(fitCode) || fitCode < 0) return null;
+    let fitName = 'unset';
+    if (fitCode !== 0) {
+      fitName = V2_OBJECT_FIT_NAME.get(fitCode);
+      if (fitName === undefined) return null;
+    }
+    let fit = null;
+    if (fitName !== 'unset') {
+      fit = normalizeObjectFit(fitName);
+      if (fit === null) return null;
+    }
+    const positionText = v2ObjectPositionText(row.objectPositionX, row.objectPositionY);
+    if (positionText === undefined) return null;
+    return { fit, position: positionText };
+  } catch (_imagesDecodeError) {
+    return null;
+  }
+}
+
+function v2TextExtrasEnumName(code, table) {
+  if (code === undefined || code === null) return { ok: true, name: null };
+  if (!Number.isInteger(code) || code < 0) return { ok: false, name: null };
+  if (code === 0) return { ok: true, name: null };
+  const name = table.get(code);
+  return name === undefined ? { ok: false, name: null } : { ok: true, name };
+}
+
+// M184: decode a `textExtras` row (word 117) into the typography fields it
+// owns. Returns null when the row is malformed so callers keep the legacy
+// BoxExtras fallback.
+function v2TextExtrasRowDecoded(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  try {
+    const fontStyle = v2TextExtrasEnumName(row.fontStyle, V2_FONT_STYLE_NAME);
+    if (!fontStyle.ok) return null;
+    const whiteSpace = v2TextExtrasEnumName(row.whiteSpace, V2_WHITE_SPACE_NAME);
+    if (!whiteSpace.ok) return null;
+    const wordBreak = v2TextExtrasEnumName(row.wordBreak, V2_WORD_BREAK_NAME);
+    if (!wordBreak.ok) return null;
+    const overflowWrap = v2TextExtrasEnumName(row.overflowWrap, V2_OVERFLOW_WRAP_NAME);
+    if (!overflowWrap.ok) return null;
+    const hasTextStroke = row.hasTextStroke === undefined ? false : row.hasTextStroke;
+    if (typeof hasTextStroke !== 'boolean') return null;
+    let textStroke = null;
+    if (hasTextStroke) {
+      const width = Number(row.textStrokeWidth);
+      const color = normalizeColor4(row.textStrokeColor, null);
+      if (!Number.isFinite(width) || width <= 0 || !color || color[3] <= 0) return null;
+      textStroke = { width, color };
+    }
+    const hasTextFillColor = row.hasTextFillColor === undefined ? false : row.hasTextFillColor;
+    if (typeof hasTextFillColor !== 'boolean') return null;
+    let textFillColor = null;
+    if (hasTextFillColor) {
+      const fill = normalizeColor4(row.textFillColor, null);
+      if (!fill) return null;
+      textFillColor = fill;
+    }
+    const mask = row.fontVariantNumericMask === undefined ? 0 : row.fontVariantNumericMask;
+    if (!Number.isInteger(mask) || mask < 0) return null;
+    return {
+      fontStyle: fontStyle.name,
+      whiteSpace: whiteSpace.name,
+      wordBreak: wordBreak.name,
+      overflowWrap: overflowWrap.name,
+      textStroke,
+      textFillColor,
+      fontVariantNumeric: meaningfulFontVariantNumeric(v2FontVariantKeywords(mask)),
+    };
+  } catch (_textExtrasDecodeError) {
+    return null;
+  }
 }
 
 function v2TransformOriginFromRow(row) {
@@ -2572,6 +2722,9 @@ function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) 
     const extraBox = extras && typeof extras === 'object' && !Array.isArray(extras)
       ? normalizeBoxExtras(extras)
       : null;
+    const extraTypography = extras && typeof extras === 'object' && !Array.isArray(extras)
+      ? normalizeBoxTypographyFields(extras)
+      : null;
 
     // shadows (word 109): presence + grouped layer payload vs AUX_SHADOW_REF.
     const shadowRefLegacy = readStyleU32(record, STYLE_U32.AUX_SHADOW_REF);
@@ -2659,69 +2812,88 @@ function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) 
     }
 
     // images (word 119): resource url vs BG_IMAGE_RES_ID and object-fit /
-    // object-position vs extras.
+    // object-position vs extras. M184: a present row must decode (or the stamp
+    // is rejected) and its fields must agree with the extras record; extras are
+    // only a fallback for an absent (word 0) or undecodable row.
     const imageHandle = readStyleU32(record, STYLE_U32.BG_IMAGE_RES_ID);
     const imageWord = words[SIDE_TABLE_REF_WORD.images] >>> 0;
     if (tables && imageWord !== 0) {
       const imagesState = v2RowState({ words, tables }, 'images');
-      const imageRow = imagesState && imagesState.available ? imagesState.row : null;
-      if (imageRow) {
-        const resourceId = imageRow.resourceId !== undefined ? (imageRow.resourceId >>> 0) : 0;
-        const v2Url = resourceId === 0 ? null : v2InternerValue(tables, 'resources', resourceId);
-        if (sideTables) {
-          const legacyUrl = imageHandle !== AUX_NONE ? resolveSideRef(sideTables, 'image', imageHandle) : null;
-          const expectedUrl = typeof legacyUrl === 'string' && legacyUrl !== '' ? legacyUrl : null;
-          if (resourceId === 0) {
-            if (expectedUrl !== null) return false;
-          } else if (typeof v2Url === 'string' && v2Url !== '' && v2Url !== expectedUrl) {
-            return false;
-          }
+      if (!imagesState || !imagesState.available || !imagesState.row) return false;
+      const imageRow = imagesState.row;
+      const decodedImage = v2ImagesRowDecoded(imageRow);
+      if (decodedImage === null) return false;
+      const resourceId = imageRow.resourceId !== undefined ? (imageRow.resourceId >>> 0) : 0;
+      const v2Url = resourceId === 0 ? null : v2InternerValue(tables, 'resources', resourceId);
+      if (sideTables) {
+        const legacyUrl = imageHandle !== AUX_NONE ? resolveSideRef(sideTables, 'image', imageHandle) : null;
+        const expectedUrl = typeof legacyUrl === 'string' && legacyUrl !== '' ? legacyUrl : null;
+        if (resourceId === 0) {
+          if (expectedUrl !== null) return false;
+        } else if (typeof v2Url === 'string' && v2Url !== '' && v2Url !== expectedUrl) {
+          return false;
         }
-        if (extraBox) {
-          const fitName = V2_OBJECT_FIT_NAME.get(imageRow.objectFit >>> 0);
-          if (fitName !== undefined && fitName !== 'unset' && extraBox.objectFit !== null) {
-            const v2Fit = normalizeObjectFit(fitName);
-            if (v2Fit !== null && v2Fit !== extraBox.objectFit) return false;
-          }
-          if (typeof extraBox.objectPosition === 'string' && extraBox.objectPosition !== '') {
-            const v2Position = v2ObjectPositionText(imageRow.objectPositionX, imageRow.objectPositionY);
-            if (typeof v2Position === 'string'
-              && v2Position !== v2NormalizePositionText(extraBox.objectPosition)) return false;
-          }
+      }
+      if (extraBox) {
+        if (extraBox.objectFit !== null) {
+          if (decodedImage.fit === null) {
+            if (extraBox.objectFit !== DEFAULT_OBJECT_FIT) return false;
+          } else if (decodedImage.fit !== extraBox.objectFit) return false;
+        }
+        if (typeof extraBox.objectPosition === 'string' && extraBox.objectPosition !== '') {
+          const legacyPosition = v2NormalizePositionText(extraBox.objectPosition);
+          const v2Position = decodedImage.position === null
+            ? null
+            : v2NormalizePositionText(decodedImage.position);
+          if (v2Position === null) {
+            if (legacyPosition !== v2NormalizePositionText(DEFAULT_OBJECT_POSITION)) return false;
+          } else if (v2Position !== legacyPosition) return false;
         }
       }
     }
 
     // textExtras (word 117): font family interner id vs FONT_FAMILY_STR_ID,
-    // stroke/fill/variant vs extras.
+    // stroke/fill/variant and the typography keywords vs extras. M184: a
+    // present row must decode and agree with the extras record; extras are
+    // only a fallback for an absent (word 0) or undecodable row.
     const textExtrasWord = words[SIDE_TABLE_REF_WORD.textExtras] >>> 0;
     if (tables && textExtrasWord !== 0) {
       const textState = v2RowState({ words, tables }, 'textExtras');
-      const textRow = textState && textState.available ? textState.row : null;
-      if (textRow) {
-        if (sideTables) {
-          const fontHandle = readStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID);
-          const legacyFamilyRaw = fontHandle !== AUX_NONE ? lookupFontFamilyValue(sideTables, fontHandle) : undefined;
-          const expectedFamily = typeof legacyFamilyRaw === 'string' && legacyFamilyRaw !== '' ? legacyFamilyRaw : null;
-          const familyId = textRow.fontFamilyId !== undefined ? (textRow.fontFamilyId >>> 0) : 0;
-          if (familyId === 0) {
-            if (expectedFamily !== null) return false;
-          } else {
-            const v2Family = v2InternerValue(tables, 'fontFamilies', familyId);
-            if (typeof v2Family === 'string' && v2Family !== '' && v2Family !== expectedFamily) return false;
-          }
+      if (!textState || !textState.available || !textState.row) return false;
+      const textRow = textState.row;
+      const decodedText = v2TextExtrasRowDecoded(textRow);
+      if (decodedText === null) return false;
+      if (sideTables) {
+        const fontHandle = readStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID);
+        const legacyFamilyRaw = fontHandle !== AUX_NONE ? lookupFontFamilyValue(sideTables, fontHandle) : undefined;
+        const expectedFamily = typeof legacyFamilyRaw === 'string' && legacyFamilyRaw !== '' ? legacyFamilyRaw : null;
+        const familyId = textRow.fontFamilyId !== undefined ? (textRow.fontFamilyId >>> 0) : 0;
+        if (familyId === 0) {
+          if (expectedFamily !== null) return false;
+        } else {
+          const v2Family = v2InternerValue(tables, 'fontFamilies', familyId);
+          if (typeof v2Family === 'string' && v2Family !== '' && v2Family !== expectedFamily) return false;
         }
-        if (extraBox) {
-          const v2Stroke = textRow.hasTextStroke === true
-            ? normalizeTextStrokeRecord({ width: textRow.textStrokeWidth, color: textRow.textStrokeColor })
-            : null;
-          if (!v2TextStrokesAgree(v2Stroke, extraBox.textStroke)) return false;
-          const v2Fill = textRow.hasTextFillColor === true
-            ? normalizeTextFillColor(textRow.textFillColor)
-            : null;
-          if (!v2NullableColorsAgree(v2Fill, extraBox.textFillColor)) return false;
-          const v2Fvn = meaningfulFontVariantNumeric(v2FontVariantKeywords(textRow.fontVariantNumericMask));
-          if (!v2KeywordListsAgree(v2Fvn, meaningfulFontVariantNumeric(extraBox.fontVariantNumeric))) return false;
+      }
+      if (extraBox) {
+        if (!v2TextStrokesAgree(decodedText.textStroke, extraBox.textStroke)) return false;
+        if (!v2NullableColorsAgree(decodedText.textFillColor, extraBox.textFillColor)) return false;
+        if (!v2KeywordListsAgree(decodedText.fontVariantNumeric, meaningfulFontVariantNumeric(extraBox.fontVariantNumeric))) return false;
+        if (extraTypography && typeof extraTypography.fontStyle === 'string' && extraTypography.fontStyle !== '') {
+          const expected = decodedText.fontStyle !== null ? decodedText.fontStyle : 'normal';
+          if (extraTypography.fontStyle !== expected) return false;
+        }
+        if (extraTypography && typeof extraTypography.whiteSpace === 'string' && extraTypography.whiteSpace !== '') {
+          const expected = decodedText.whiteSpace !== null ? decodedText.whiteSpace : 'normal';
+          if (extraTypography.whiteSpace !== expected) return false;
+        }
+        if (extraTypography && typeof extraTypography.wordBreak === 'string' && extraTypography.wordBreak !== '') {
+          const expected = decodedText.wordBreak !== null ? decodedText.wordBreak : 'normal';
+          if (extraTypography.wordBreak !== expected) return false;
+        }
+        if (extraTypography && typeof extraTypography.overflowWrap === 'string' && extraTypography.overflowWrap !== '') {
+          const expected = decodedText.overflowWrap !== null ? decodedText.overflowWrap : 'normal';
+          if (extraTypography.overflowWrap !== expected) return false;
         }
       }
     }
@@ -2898,6 +3070,8 @@ function defaultNormalizedStyle() {
     transformOrigin: null,
     paddingWidths: [0, 0, 0, 0],
     whiteSpace: 'normal',
+    wordBreak: 'normal',
+    overflowWrap: 'normal',
     textAlign: 'left',
     textTransform: 'none',
   };
@@ -2922,6 +3096,18 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
   const transformsState = v2RowState(v2ctx, 'transforms');
   const backgroundLayersState = v2RowState(v2ctx, 'backgroundLayers');
   const animationsState = v2RowState(v2ctx, 'animations');
+  // M184: images (word 119) and textExtras (word 117) rows own their fields
+  // when present and decodable; an absent (word 0) or undecodable row keeps
+  // the legacy BoxExtras/extras fallback.
+  const imagesState = v2RowState(v2ctx, 'images');
+  const v2ImagesRow = imagesState && imagesState.available ? imagesState.row : null;
+  const v2ImagesDecoded = v2ImagesRow !== null ? v2ImagesRowDecoded(v2ImagesRow) : null;
+  const v2ImagesOwned = Boolean(v2OwnsRows && v2ImagesRow !== null && v2ImagesDecoded !== null);
+  const textExtrasState = v2RowState(v2ctx, 'textExtras');
+  const textExtrasAvailable = Boolean(textExtrasState && textExtrasState.available);
+  const textExtrasRow = textExtrasAvailable ? textExtrasState.row : null;
+  const v2TextExtrasDecoded = textExtrasRow !== null ? v2TextExtrasRowDecoded(textExtrasRow) : null;
+  const v2TextExtrasOwned = Boolean(v2OwnsRows && textExtrasRow !== null && v2TextExtrasDecoded !== null);
   const v2DecodedClip = v2OwnsRows && clipRowState && clipRowState.available && clipRowState.row
     ? clipPathFromV2Row(clipRowState.row)
     : undefined;
@@ -3016,11 +3202,6 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
     const name = V2_TEXT_ALIGN_NAME.get(vw[STYLE_V2_WORD.TEXT_ALIGN] >>> 0);
     if (name !== undefined && LEGACY_TEXT_ALIGN_CODE_BY_NAME[name] !== undefined) textAlign = name;
   }
-  let whiteSpace = enumKeyName(u(STYLE_U32.WHITE_SPACE), WHITE_SPACE, 'normal');
-  if (vw) {
-    const name = V2_WHITE_SPACE_NAME.get(vw[STYLE_V2_WORD.WHITE_SPACE] >>> 0);
-    if (name !== undefined && LEGACY_WHITE_SPACE_CODE_BY_NAME[name] !== undefined) whiteSpace = name;
-  }
   const v2LetterSpacing = vw ? v2F(STYLE_V2_PAINT_WORD.LETTER_SPACING) : null;
   const letterSpacing = v2LetterSpacing !== null ? v2LetterSpacing : finiteOr(f(STYLE_U32.LETTER_SPACING), 0);
   const v2FontWeight = vw ? v2F(STYLE_V2_PAINT_WORD.FONT_WEIGHT) : null;
@@ -3030,9 +3211,6 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
   const textTransformCode = vw ? (vw[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] >>> 0) : u(STYLE_U32.TEXT_TRANSFORM);
   const fontFamilyStrId = refValue(u(STYLE_U32.FONT_FAMILY_STR_ID));
   let fontFamilyInfo = resolveFontFamilyInfo(sideTables, fontFamilyStrId);
-  const textExtrasState = v2RowState(v2ctx, 'textExtras');
-  const textExtrasAvailable = Boolean(textExtrasState && textExtrasState.available);
-  const textExtrasRow = textExtrasAvailable ? textExtrasState.row : null;
   if (textExtrasAvailable) {
     const fontFamilyId = textExtrasRow && textExtrasRow.fontFamilyId !== undefined ? (textExtrasRow.fontFamilyId >>> 0) : 0;
     if (fontFamilyId === 0) {
@@ -3117,23 +3295,27 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
       animation: Boolean(v2AnimationStyle),
       transition: Boolean(v2AnimationStyle),
       backgroundLayers: v2BackgroundLayersDecoded !== undefined,
+      objectFit: v2ImagesOwned,
+      objectPosition: v2ImagesOwned,
+      textStroke: v2TextExtrasOwned,
+      textFillColor: v2TextExtrasOwned,
+      fontVariantNumeric: v2TextExtrasOwned,
+      fontStyle: v2TextExtrasOwned,
+      whiteSpace: v2TextExtrasOwned,
+      wordBreak: v2TextExtrasOwned,
+      overflowWrap: v2TextExtrasOwned,
     },
   });
   const legacyBackdropBlur = Math.max(0, finiteOr(f(STYLE_U32.BACKDROP_BLUR), 0));
-  const textExtrasRowValid = textExtrasAvailable && textExtrasRow !== null;
   let textStroke = boxFields.textStroke;
   let textFillColor = boxFields.textFillColor;
   let fontVariantNumeric = boxFields.fontVariantNumeric;
-  if (textExtrasAvailable) {
-    textStroke = textExtrasRowValid && textExtrasRow.hasTextStroke === true
-      ? normalizeTextStrokeRecord({ width: textExtrasRow.textStrokeWidth, color: textExtrasRow.textStrokeColor })
-      : null;
-    textFillColor = textExtrasRowValid && textExtrasRow.hasTextFillColor === true
-      ? normalizeTextFillColor(textExtrasRow.textFillColor)
-      : null;
-    fontVariantNumeric = textExtrasRowValid
-      ? meaningfulFontVariantNumeric(v2FontVariantKeywords(textExtrasRow.fontVariantNumericMask))
-      : null;
+  // M184: a present+decoded textExtras row owns stroke/fill/variant; absent
+  // (word 0) or undecodable rows keep the extras fallback merged above.
+  if (v2TextExtrasOwned) {
+    textStroke = v2TextExtrasDecoded.textStroke;
+    textFillColor = v2TextExtrasDecoded.textFillColor;
+    fontVariantNumeric = v2TextExtrasDecoded.fontVariantNumeric;
   }
   let clipPath = boxFields.clipPath;
   let resolvedClipPath = boxFields.resolvedClipPath;
@@ -3162,33 +3344,52 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
   }
   let objectFit = boxFields.objectFit;
   let objectPosition = boxFields.objectPosition;
-  const imagesState = v2RowState(v2ctx, 'images');
-  if (imagesState && imagesState.available && imagesState.row) {
-    const row = imagesState.row;
-    const fitName = V2_OBJECT_FIT_NAME.get(row.objectFit >>> 0);
-    const fitNorm = fitName !== undefined && fitName !== 'unset' ? normalizeObjectFit(fitName) : null;
-    const positionText = v2ObjectPositionText(row.objectPositionX, row.objectPositionY);
-    if (positionText !== undefined) {
-      const declares = (fitNorm !== null && fitNorm !== DEFAULT_OBJECT_FIT)
-        || (positionText !== null && positionText !== DEFAULT_OBJECT_POSITION);
-      if (declares && fitNorm !== null) {
-        objectFit = fitNorm;
-        objectPosition = positionText;
-      } else {
-        objectFit = null;
-        objectPosition = null;
-      }
+  // M184: a present+decoded images row owns object-fit/object-position; absent
+  // (word 0) or undecodable rows keep the extras fallback merged above.
+  if (v2ImagesOwned) {
+    const fitNorm = v2ImagesDecoded.fit;
+    const positionText = v2ImagesDecoded.position;
+    const declares = (fitNorm !== null && fitNorm !== DEFAULT_OBJECT_FIT)
+      || (positionText !== null && positionText !== DEFAULT_OBJECT_POSITION);
+    if (declares && fitNorm !== null) {
+      objectFit = fitNorm;
+      objectPosition = positionText;
+    } else {
+      objectFit = null;
+      objectPosition = null;
     }
   }
   let imageMeta = null;
-  if (imagesState && imagesState.available && imagesState.row) {
-    const resourceId = imagesState.row.resourceId !== undefined ? (imagesState.row.resourceId >>> 0) : 0;
+  if (v2ImagesRow !== null) {
+    const resourceId = v2ImagesRow.resourceId !== undefined ? (v2ImagesRow.resourceId >>> 0) : 0;
     if (resourceId === 0) {
       imageMeta = { available: true, url: null };
     } else {
       const url = v2InternerValue(vt, 'resources', resourceId);
       if (typeof url === 'string' && url !== '') imageMeta = { available: true, url };
     }
+  }
+  // M184: font-style / white-space / word-break / overflow-wrap follow the
+  // textExtras row when owned; otherwise the legacy channels (record slot /
+  // v2 word for white-space, BoxExtras extras for all four) apply.
+  let fontStyle = 'normal';
+  let whiteSpace = enumKeyName(u(STYLE_U32.WHITE_SPACE), WHITE_SPACE, 'normal');
+  if (vw) {
+    const name = V2_WHITE_SPACE_NAME.get(vw[STYLE_V2_WORD.WHITE_SPACE] >>> 0);
+    if (name !== undefined && LEGACY_WHITE_SPACE_CODE_BY_NAME[name] !== undefined) whiteSpace = name;
+  }
+  let wordBreak = 'normal';
+  let overflowWrap = 'normal';
+  if (v2TextExtrasOwned) {
+    if (v2TextExtrasDecoded.fontStyle !== null) fontStyle = v2TextExtrasDecoded.fontStyle;
+    if (v2TextExtrasDecoded.whiteSpace !== null) whiteSpace = v2TextExtrasDecoded.whiteSpace;
+    if (v2TextExtrasDecoded.wordBreak !== null) wordBreak = v2TextExtrasDecoded.wordBreak;
+    if (v2TextExtrasDecoded.overflowWrap !== null) overflowWrap = v2TextExtrasDecoded.overflowWrap;
+  } else {
+    if (boxFields.fontStyle !== null) fontStyle = boxFields.fontStyle;
+    if (boxFields.whiteSpace !== null) whiteSpace = boxFields.whiteSpace;
+    if (boxFields.wordBreak !== null) wordBreak = boxFields.wordBreak;
+    if (boxFields.overflowWrap !== null) overflowWrap = boxFields.overflowWrap;
   }
   let transformOrigin = boxFields.transformOrigin;
   let transformMeta = null;
@@ -3285,7 +3486,7 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
     fontFamilyStrId,
     lineHeight,
     fontWeight,
-    fontStyle: 'normal',
+    fontStyle,
     fontFamily: fontFamilyInfo.name,
     fontFamilyList: fontFamilyInfo.list,
     fontFamilyCss: fontFamilyInfo.css,
@@ -3309,6 +3510,8 @@ function normalizeStyleRecord(record, sideTables, extras, v2) {
     transformOrigin,
     paddingWidths,
     whiteSpace,
+    wordBreak,
+    overflowWrap,
     textAlign,
     textTransform: enumKeyName(textTransformCode, TEXT_TRANSFORM, 'none'),
   };
@@ -6315,6 +6518,8 @@ export function normalizeBoxExtras(raw, options) {
   // M172: per-field skip flags for v2 row-owned fields; transforms/background
   // layer ownership is decided per row so an absent v2 row keeps the legacy
   // BoxExtras fallback (assembly clip/backdrop/background recovery relies on it).
+  // M184 adds the images-row (objectFit/objectPosition) and textExtras-row
+  // (stroke/fill/variant + typography keywords) owned fields.
   const skip = options && options.skipV2OwnedFields && typeof options.skipV2OwnedFields === 'object'
     ? options.skipV2OwnedFields : null;
   const skipClipPath = Boolean(skip && skip.clipPath);
@@ -6323,24 +6528,39 @@ export function normalizeBoxExtras(raw, options) {
   const skipAnimation = Boolean(skip && skip.animation);
   const skipTransition = Boolean(skip && skip.transition);
   const skipBackgroundLayers = Boolean(skip && skip.backgroundLayers);
-  const objectFitRaw = raw.objectFit !== undefined ? raw.objectFit : raw.object_fit;
-  const objectPositionRaw = raw.objectPosition !== undefined ? raw.objectPosition : raw.object_position;
-  const fontVariantNumericRaw = raw.fontVariantNumeric !== undefined ? raw.fontVariantNumeric : raw.font_variant_numeric;
+  const skipObjectFit = Boolean(skip && skip.objectFit);
+  const skipObjectPosition = Boolean(skip && skip.objectPosition);
+  const skipFontVariantNumeric = Boolean(skip && skip.fontVariantNumeric);
+  const skipTextFillColor = Boolean(skip && skip.textFillColor);
+  const skipTextStroke = Boolean(skip && skip.textStroke);
+  const objectFitRaw = skipObjectFit
+    ? null
+    : (raw.objectFit !== undefined ? raw.objectFit : raw.object_fit);
+  const objectPositionRaw = skipObjectPosition
+    ? null
+    : (raw.objectPosition !== undefined ? raw.objectPosition : raw.object_position);
+  const fontVariantNumericRaw = skipFontVariantNumeric
+    ? null
+    : (raw.fontVariantNumeric !== undefined ? raw.fontVariantNumeric : raw.font_variant_numeric);
   const backgroundLayersRaw = skipBackgroundLayers
     ? null
     : (raw.backgroundLayers !== undefined ? raw.backgroundLayers : raw.background_layers);
   const transformOriginRaw = raw.transformOrigin !== undefined ? raw.transformOrigin : raw.transform_origin;
   return {
-    objectFit: normalizeObjectFit(objectFitRaw),
-    objectPosition: objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null,
+    objectFit: skipObjectFit ? null : normalizeObjectFit(objectFitRaw),
+    objectPosition: skipObjectPosition
+      ? null
+      : (objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null),
     clipPath: !skipClipPath && raw.clipPath && typeof raw.clipPath === 'object' && !Array.isArray(raw.clipPath) ? cloneExtraValue(raw.clipPath) : null,
     resolvedClipPath: raw.resolvedClipPath && typeof raw.resolvedClipPath === 'object' && !Array.isArray(raw.resolvedClipPath) ? cloneExtraValue(raw.resolvedClipPath) : null,
     clipBox: raw.clipBox && typeof raw.clipBox === 'object' && !Array.isArray(raw.clipBox) ? cloneExtraValue(raw.clipBox) : null,
     filter: skipFilter ? [] : normalizeFilterChain(raw.filter),
     backdropFilter: skipBackdropFilter ? [] : normalizeFilterChain(raw.backdropFilter !== undefined ? raw.backdropFilter : raw.backdrop_filter),
-    fontVariantNumeric: Array.isArray(fontVariantNumericRaw)
-      ? fontVariantNumericRaw.filter((keyword) => typeof keyword === 'string')
-      : null,
+    fontVariantNumeric: skipFontVariantNumeric
+      ? null
+      : (Array.isArray(fontVariantNumericRaw)
+        ? fontVariantNumericRaw.filter((keyword) => typeof keyword === 'string')
+        : null),
     animation: !skipAnimation && typeof raw.animation === 'string' ? raw.animation : null,
     transition: !skipTransition && typeof raw.transition === 'string' ? raw.transition : null,
     backgroundLayers: !skipBackgroundLayers && Array.isArray(backgroundLayersRaw) ? cloneExtraValue(backgroundLayersRaw) : null,
@@ -6349,8 +6569,12 @@ export function normalizeBoxExtras(raw, options) {
     // legitimate normalized output (M775). The clipped-text glyph fill still resolves an explicit
     // record from the raw extras via mergeBoxExtrasFields below; only the normalized record omits it.
     backgroundClip: normalizeBackgroundClip(raw.backgroundClip !== undefined ? raw.backgroundClip : raw.background_clip),
-    textFillColor: normalizeTextFillColor(raw.textFillColor !== undefined ? raw.textFillColor : raw.text_fill_color),
-    textStroke: normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
+    textFillColor: skipTextFillColor
+      ? null
+      : normalizeTextFillColor(raw.textFillColor !== undefined ? raw.textFillColor : raw.text_fill_color),
+    textStroke: skipTextStroke
+      ? null
+      : normalizeTextStrokeRecord(raw.textStroke !== undefined ? raw.textStroke : raw.text_stroke),
     // M850: the strict BoxExtras contract declares no textOverflow/textDecoration field,
     // so the normalized record never emits them (like textGradient); mergeBoxExtrasFields
     // reads both raw from extras instead.
@@ -6390,11 +6614,26 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   const skip = options && options.skipV2OwnedFields && typeof options.skipV2OwnedFields === 'object'
     ? options.skipV2OwnedFields : null;
   const skipClipPath = Boolean(skip && skip.clipPath);
+  const skipObjectFit = Boolean(skip && skip.objectFit);
+  const skipObjectPosition = Boolean(skip && skip.objectPosition);
+  const skipFontVariantNumeric = Boolean(skip && skip.fontVariantNumeric);
+  const skipTextStroke = Boolean(skip && skip.textStroke);
+  const skipTextFillColor = Boolean(skip && skip.textFillColor);
+  const skipFontStyle = Boolean(skip && skip.fontStyle);
+  const skipWhiteSpace = Boolean(skip && skip.whiteSpace);
+  const skipWordBreak = Boolean(skip && skip.wordBreak);
+  const skipOverflowWrap = Boolean(skip && skip.overflowWrap);
   const box = normalizeBoxExtras(extras, options);
-  let objectFit = explicit.objectFit !== undefined ? explicit.objectFit : null;
-  if (objectFit === null && box && box.objectFit !== null && extrasDeclaresObjectFit(box)) objectFit = box.objectFit;
-  let positionRaw = explicit.objectPositionRaw;
-  if ((positionRaw === undefined || positionRaw === null) && box && box.objectPosition !== null) positionRaw = box.objectPosition;
+  // M184: typography keywords are not part of the normalized BoxExtras record
+  // (see normalizeBoxTypographyFields); when all four are owned by a decoded
+  // v2 textExtras row the extras object is not touched at all.
+  const boxTypography = (skipFontStyle && skipWhiteSpace && skipWordBreak && skipOverflowWrap)
+    ? null
+    : normalizeBoxTypographyFields(extras);
+  let objectFit = !skipObjectFit && explicit.objectFit !== undefined ? explicit.objectFit : null;
+  if (!skipObjectFit && objectFit === null && box && box.objectFit !== null && extrasDeclaresObjectFit(box)) objectFit = box.objectFit;
+  let positionRaw = skipObjectPosition ? null : explicit.objectPositionRaw;
+  if (!skipObjectPosition && (positionRaw === undefined || positionRaw === null) && box && box.objectPosition !== null) positionRaw = box.objectPosition;
   const objectPosition = objectFit !== null && positionRaw !== undefined && positionRaw !== null
     ? cloneExtraValue(positionRaw)
     : null;
@@ -6412,8 +6651,28 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   if (filter === null && box) filter = box.filter;
   let backdropFilter = explicit.backdropFilter !== undefined ? explicit.backdropFilter : null;
   if (backdropFilter === null && box) backdropFilter = box.backdropFilter;
-  let fontVariantNumeric = explicit.fontVariantNumeric !== undefined ? explicit.fontVariantNumeric : null;
-  if (fontVariantNumeric === null && box) fontVariantNumeric = box.fontVariantNumeric;
+  let fontVariantNumeric = !skipFontVariantNumeric && explicit.fontVariantNumeric !== undefined ? explicit.fontVariantNumeric : null;
+  if (!skipFontVariantNumeric && fontVariantNumeric === null && box) fontVariantNumeric = box.fontVariantNumeric;
+  const fontStyle = skipFontStyle
+    ? null
+    : (explicit.fontStyle !== undefined && explicit.fontStyle !== null
+      ? explicit.fontStyle
+      : (boxTypography ? boxTypography.fontStyle : null));
+  const whiteSpace = skipWhiteSpace
+    ? null
+    : (explicit.whiteSpace !== undefined && explicit.whiteSpace !== null
+      ? explicit.whiteSpace
+      : (boxTypography ? boxTypography.whiteSpace : null));
+  const wordBreak = skipWordBreak
+    ? null
+    : (explicit.wordBreak !== undefined && explicit.wordBreak !== null
+      ? explicit.wordBreak
+      : (boxTypography ? boxTypography.wordBreak : null));
+  const overflowWrap = skipOverflowWrap
+    ? null
+    : (explicit.overflowWrap !== undefined && explicit.overflowWrap !== null
+      ? explicit.overflowWrap
+      : (boxTypography ? boxTypography.overflowWrap : null));
   const animation = explicit.animation !== undefined && explicit.animation !== null
     ? explicit.animation
     : (box ? box.animation : null);
@@ -6432,12 +6691,12 @@ function mergeBoxExtrasFields(explicit, extras, options) {
     && extras.textGradient && typeof extras.textGradient === 'object' && !Array.isArray(extras.textGradient)) {
     textGradientSource = cloneExtraValue(extras.textGradient);
   }
-  let textStroke = explicit.textStroke !== undefined ? explicit.textStroke : null;
-  if (textStroke === null && box && box.textStroke) textStroke = box.textStroke;
+  let textStroke = !skipTextStroke && explicit.textStroke !== undefined ? explicit.textStroke : null;
+  if (!skipTextStroke && textStroke === null && box && box.textStroke) textStroke = box.textStroke;
   let backgroundClip = explicit.backgroundClip !== undefined ? explicit.backgroundClip : null;
   if (backgroundClip === null && box) backgroundClip = box.backgroundClip;
-  let textFillColor = explicit.textFillColor !== undefined ? explicit.textFillColor : null;
-  if (textFillColor === null && box) textFillColor = box.textFillColor;
+  let textFillColor = !skipTextFillColor && explicit.textFillColor !== undefined ? explicit.textFillColor : null;
+  if (!skipTextFillColor && textFillColor === null && box) textFillColor = box.textFillColor;
   // M712: explicit style origin wins over the extras token; absent both means null (legacy zero slots).
   let transformOrigin = explicit.transformOrigin !== undefined ? explicit.transformOrigin : null;
   if (transformOrigin === null && box) transformOrigin = box.transformOrigin;
@@ -6498,6 +6757,10 @@ function mergeBoxExtrasFields(explicit, extras, options) {
     mixBlendMode: normalizeMixBlendModePaint(mixBlendModeRaw),
     isolation: normalizeIsolationPaint(isolationRaw),
     fontVariantNumeric: meaningfulFontVariantNumeric(fontVariantNumeric),
+    fontStyle,
+    whiteSpace,
+    wordBreak,
+    overflowWrap,
     animation,
     transition,
     backgroundLayers: Array.isArray(backgroundLayers) ? backgroundLayers : null,
@@ -6529,6 +6792,20 @@ function explicitBoxFieldsFromStyle(s) {
     mixBlendMode: readKeyedPaintField(s, MIX_BLEND_STYLE_KEYS),
     isolation: readKeyedPaintField(s, ISOLATION_STYLE_KEYS),
     fontVariantNumeric: Array.isArray(fontVariantRaw) ? fontVariantRaw.filter((keyword) => typeof keyword === 'string') : null,
+    fontStyle: typeof s.fontStyle === 'string' && s.fontStyle.length > 0 ? s.fontStyle : null,
+    whiteSpace: normalizeBoxKeyword(s.whiteSpace, WHITE_SPACE_KEYWORD_SET),
+    wordBreak: normalizeBoxKeyword(
+      s.wordBreak !== undefined ? s.wordBreak : s['word-break'],
+      WORD_BREAK_KEYWORD_SET,
+    ),
+    overflowWrap: normalizeBoxKeyword(
+      s.overflowWrap !== undefined
+        ? s.overflowWrap
+        : (s['overflow-wrap'] !== undefined
+          ? s['overflow-wrap']
+          : (s.wordWrap !== undefined ? s.wordWrap : s['word-wrap'])),
+      OVERFLOW_WRAP_KEYWORD_SET,
+    ),
     animation: typeof s.animation === 'string' ? s.animation : null,
     transition: typeof s.transition === 'string' ? s.transition : null,
     backgroundLayers: Array.isArray(s.backgroundLayers) ? cloneExtraValue(s.backgroundLayers) : null,
@@ -6588,7 +6865,14 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
       selectionStyle: null,
       transformOrigin: null,
     }, extras);
-    return { ...base, ...fields };
+    return {
+      ...base,
+      ...fields,
+      fontStyle: fields.fontStyle !== null ? fields.fontStyle : base.fontStyle,
+      whiteSpace: fields.whiteSpace !== null ? fields.whiteSpace : base.whiteSpace,
+      wordBreak: fields.wordBreak !== null ? fields.wordBreak : base.wordBreak,
+      overflowWrap: fields.overflowWrap !== null ? fields.overflowWrap : base.overflowWrap,
+    };
   }
   if (isStyleRecord(raw)) return normalizeStyleRecord(raw, sideTables, extras, v2);
   const s = raw;
@@ -6712,7 +6996,7 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
     fontFamilyStrId,
     lineHeight: parseLineHeightValue(s.lineHeight, fontSize),
     fontWeight: normalizeFontWeight(s.fontWeight),
-    fontStyle: typeof s.fontStyle === 'string' && s.fontStyle.length > 0 ? s.fontStyle : 'normal',
+    fontStyle: boxFields.fontStyle !== null ? boxFields.fontStyle : 'normal',
     fontFamily: sideInfo.name || plainName,
     fontFamilyList: sideInfo.list || plainList,
     fontFamilyCss: sideInfo.css || plainCss,
@@ -6738,7 +7022,9 @@ export function normalizeStyle(raw, sideTables, extras, v2) {
         : (s.padding !== undefined ? s.padding : [s.paddingTop, s.paddingRight, s.paddingBottom, s.paddingLeft]),
       ZERO4,
     ).map((v) => Math.max(0, v)),
-    whiteSpace: enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
+    whiteSpace: boxFields.whiteSpace !== null ? boxFields.whiteSpace : enumKeyName(s.whiteSpace, WHITE_SPACE, 'normal'),
+    wordBreak: boxFields.wordBreak !== null ? boxFields.wordBreak : 'normal',
+    overflowWrap: boxFields.overflowWrap !== null ? boxFields.overflowWrap : 'normal',
     textAlign: enumKeyName(s.textAlign, TEXT_ALIGN, 'left'),
     textTransform: enumKeyName(s.textTransform, TEXT_TRANSFORM, 'none'),
     ...((s.animationPlayState !== undefined || s['animation-play-state'] !== undefined)
