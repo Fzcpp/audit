@@ -3,10 +3,11 @@
  * M65: CLI driver for the hardware-GPU clean-window ABBA measurement runner.
  *
  * By default this CLI is PLAN-ONLY: it validates arms/pairs/seed bounds
- * (fail-closed), builds and prints the deterministic ABBA schedule
- * (`buildAbbaPairedSchedule`) and writes a plan result JSON; it launches no
- * browser and executes no arm. Execution requires the explicit `--execute`
- * flag AND one sample-options JSON file per arm (`--arm-a-options
+ * (fail-closed; --pairs must lie in [ABBA_MIN_PAIRS=15, ABBA_PAIRS_CAP=1000]
+ * in both plan-only and --execute mode), builds and prints the deterministic
+ * ABBA schedule (`buildAbbaPairedSchedule`) and writes a plan result JSON; it
+ * launches no browser and executes no arm. Execution requires the explicit
+ * `--execute` flag AND one sample-options JSON file per arm (`--arm-a-options
  * <file.json>` / `--arm-b-options <file.json>`); `--execute` without either
  * file refuses (exit 2). Raw clean-window metadata is supplied with
  * `--window-meta <file.json>` (optional with --execute; refused without it).
@@ -15,12 +16,15 @@
  * the enclosing hardware-GPU clean window (top-level gate fields consumed by
  * the shared air-perf window protocol: chromeLockHeld, measurementCompleted,
  * preCpuMs, postCpuMs, competingSlotsBefore, competingSlotsAfter, gpuRenderer,
- * bootErrors, pageErrors, optional prePageCpuMs/postPageCpuMs/
- * cpuDriftTolerance; any extra fields are preserved verbatim in the report's
- * `windowMeta`). Without metadata (or with incomplete/software-GPU metadata)
- * the report is reference-only: `windowValid:false` with explicit reasons,
- * numbers retained. `--require-valid-window` additionally fails (exit 1)
- * unless the report is `windowValid:true`.
+ * bootErrors, pageErrors, optional prePageCpuMs/postPageCpuMs; any extra
+ * fields are preserved verbatim in the report's `windowMeta`). A
+ * cpuDriftTolerance field inside the metadata JSON is ignored -- the window
+ * protocol default 0.15 applies and the CLI exposes no tolerance override, so
+ * the evidence file alone cannot relax the CPU-drift gate. Without metadata
+ * (or with incomplete/software-GPU metadata) the report is reference-only:
+ * `windowValid:false` with explicit reasons, numbers retained.
+ * `--require-valid-window` additionally fails (exit 1) unless the report is
+ * `windowValid:true`.
  *
  * Per-run sample reports land under `<out-dir>/runs/run-<NNNN>-<arm>/report.json`
  * and the structured report JSON (schema `air-hardware-measure/1`) is written
@@ -58,6 +62,7 @@ import {
   ABBA_MIN_PAIRS,
   buildAbbaPairedSchedule,
 } from './abba-runner.mjs';
+import { ABBA_PAIRS_CAP } from './pure-stats.mjs';
 import {
   createArmDispatchExecuteRun,
   createSampleRunnerExecuteRun,
@@ -160,7 +165,7 @@ export function parseHardwareMeasureArgs(argv) {
     const a = argv[i];
     switch (a) {
       case '--execute': args.execute = true; break;
-      case '--pairs': args.pairs = parseUnsignedInt(requireValue(argv, i, a), a, { min: 1, max: 1000000 }); i += 1; break;
+      case '--pairs': args.pairs = parseUnsignedInt(requireValue(argv, i, a), a, { min: ABBA_MIN_PAIRS, max: ABBA_PAIRS_CAP }); i += 1; break;
       case '--seed': args.seed = parseUnsignedInt(requireValue(argv, i, a), a, { min: 0, max: 0xffffffff }); i += 1; break;
       case '--abba-a': args.abbaA = requireValue(argv, i, a); i += 1; break;
       case '--abba-b': args.abbaB = requireValue(argv, i, a); i += 1; break;
@@ -197,8 +202,8 @@ export function parseHardwareMeasureArgs(argv) {
 export function formatHardwareMeasureUsage() {
   return [
     'Usage:',
-    `  node tools/air-perf/run-hardware-measure.mjs [--pairs ${ABBA_MIN_PAIRS}] [--seed ${ABBA_DEFAULT_SEED}] [--abba-a orig] [--abba-b air] (plan-only: prints the ABBA schedule, executes nothing)`,
-    '  node tools/air-perf/run-hardware-measure.mjs --execute --arm-a-options <a.json> --arm-b-options <b.json> [--window-meta <window.json>] [--out <file.json>] [--require-valid-window]',
+    `  node tools/air-perf/run-hardware-measure.mjs [--pairs <${ABBA_MIN_PAIRS}..${ABBA_PAIRS_CAP}>] [--seed ${ABBA_DEFAULT_SEED}] [--abba-a orig] [--abba-b air] (plan-only: prints the ABBA schedule, executes nothing)`,
+    '  node tools/air-perf/run-hardware-measure.mjs --execute --arm-a-options <a.json> --arm-b-options <b.json> [--window-meta <window.json>] [--out <file.json>] [--pairs <n>] [--seed <n>] [--require-valid-window]',
     '',
     '  --execute              Run both arms through the sample runner (default: plan-only, no browser launched)',
     '  --arm-a-options <f>    Sample-options JSON for the A arm (--execute only)',

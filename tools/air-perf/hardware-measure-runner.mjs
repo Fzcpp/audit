@@ -19,7 +19,10 @@
  *   held, measurement completed, pre/post CPU calibration drift within
  *   tolerance, zero competing slots before/after, hardware GPU renderer
  *   (required by default; software/SwiftShader refused), no boot/page errors.
- *   Missing/invalid fields fail closed with explicit reasons.
+ *   Missing/invalid fields fail closed with explicit reasons. A
+ *   `cpuDriftTolerance` inside the raw metadata is ignored: the tolerance is
+ *   only accepted via the explicit caller option (programmatic
+ *   `input.cpuDriftTolerance`), otherwise the protocol default 0.15 applies.
  * - That evaluated boolean is the ONLY clean-window claim passed to
  *   `runAbbaPairedRunner` (`windowValid`), and the report's `windowValid` is
  *   the AND of the evaluated window, the ABBA runner result validity and the
@@ -68,7 +71,7 @@ export const HARDWARE_MEASURE_INPUT_KEYS = Object.freeze([
   'cpuDriftTolerance',
 ]);
 export const HARDWARE_MEASURE_DEP_KEYS = Object.freeze(['executeRun', 'sleep', 'now']);
-export const HARDWARE_MEASURE_FORMAL_GATE_NOTE = 'formalGate=false marks this report as NOT a formal milestone acceptance report; windowValid reflects whether the enclosing hardware-GPU clean window was valid per the air-perf window protocol (evaluated from raw windowMeta) AND the ABBA comparison had enough paired rounds.';
+export const HARDWARE_MEASURE_FORMAL_GATE_NOTE = 'formalGate=false marks this report as NOT a formal milestone acceptance report; windowValid reflects whether the enclosing hardware-GPU clean window was valid per the air-perf window protocol (evaluated from raw windowMeta; a cpuDriftTolerance field inside windowMeta is ignored) AND the ABBA comparison had enough paired rounds.';
 
 const MAX_METADATA_DEPTH = 32;
 const MAX_METADATA_NODES = 20000;
@@ -179,15 +182,37 @@ function clonePlainData(value, pathLabel, state, ancestors) {
   ancestors.add(value);
   try {
     if (Array.isArray(value)) {
+      const symbols = Object.getOwnPropertySymbols(value);
+      if (symbols.length > 0) {
+        state.problems.push(`${pathLabel} must not have symbol keys (got ${symbols.map((s) => String(s)).join(', ')})`);
+      }
+      // Non-index own properties (accessors or data) on an array are never
+      // copied into the JSON-safe snapshot; record them as problems.
+      for (const key of Object.getOwnPropertyNames(value)) {
+        if (key === 'length') continue;
+        if (/^\d+$/.test(key) && Number(key) < value.length) continue;
+        const extraDesc = Object.getOwnPropertyDescriptor(value, key);
+        if (extraDesc && (extraDesc.get !== undefined || extraDesc.set !== undefined)) {
+          state.problems.push(`${pathLabel}.${key} is an accessor (getter/setter); skipped`);
+        } else {
+          state.problems.push(`${pathLabel} has an extra own property ${show(key)} (not an array element); skipped`);
+        }
+      }
       const out = [];
       for (let i = 0; i < value.length; i += 1) {
-        if (!Object.prototype.hasOwnProperty.call(value, i)) {
+        const desc = Object.getOwnPropertyDescriptor(value, i);
+        if (!desc) {
           state.problems.push(`${pathLabel}[${i}] is a sparse array hole; recorded as null`);
           out.push(null);
           continue;
         }
+        if (desc.get !== undefined || desc.set !== undefined) {
+          state.problems.push(`${pathLabel}[${i}] is an accessor (getter/setter); recorded as null`);
+          out.push(null);
+          continue;
+        }
         state.depth += 1;
-        out.push(clonePlainData(value[i], `${pathLabel}[${i}]`, state, ancestors));
+        out.push(clonePlainData(desc.value, `${pathLabel}[${i}]`, state, ancestors));
         state.depth -= 1;
       }
       return out;
@@ -210,7 +235,14 @@ function clonePlainData(value, pathLabel, state, ancestors) {
       }
       if (!desc.enumerable) continue;
       state.depth += 1;
-      out[key] = clonePlainData(desc.value, `${pathLabel}.${key}`, state, ancestors);
+      // defineProperty (not assignment) so an own `__proto__` key stays a data
+      // property instead of mutating the clone's prototype.
+      Object.defineProperty(out, key, {
+        value: clonePlainData(desc.value, `${pathLabel}.${key}`, state, ancestors),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
       state.depth -= 1;
     }
     return out;
@@ -249,8 +281,11 @@ export function snapshotWindowMeta(rawMeta) {
  * Evaluate raw clean-window metadata against the shared air-perf window
  * validity protocol. Only the snapshot is trusted; malformed metadata fails
  * closed even if the remaining fields look valid. `requireHardwareGpu`
- * defaults to true; `cpuDriftTolerance` (when provided) overrides a value in
- * the metadata.
+ * defaults to true. `cpuDriftTolerance` is accepted ONLY via this explicit
+ * caller option; a `cpuDriftTolerance` field inside the raw metadata JSON is
+ * ignored (never consumed as the protocol tolerance), so the evidence file
+ * alone can never loosen the CPU-drift gate -- the protocol default 0.15
+ * applies unless the caller explicitly overrides it.
  */
 export function evaluateCleanWindowMetadata(rawMeta, options = {}) {
   const opts = options !== null && typeof options === 'object' ? options : {};
@@ -258,10 +293,15 @@ export function evaluateCleanWindowMetadata(rawMeta, options = {}) {
   const snap = snapshotWindowMeta(rawMeta);
   const problems = snap.problems.slice();
   const validityInput = snap.value !== null ? { ...snap.value } : {};
+  const metadataSuppliedTolerance = Object.prototype.hasOwnProperty.call(validityInput, 'cpuDriftTolerance');
+  delete validityInput.cpuDriftTolerance;
   validityInput.requireHardwareGpu = requireHardwareGpu;
   if (opts.cpuDriftTolerance !== undefined) validityInput.cpuDriftTolerance = opts.cpuDriftTolerance;
   const evaluation = evaluateWindowValidity(validityInput);
   const reasons = evaluation.reasons.slice();
+  if (metadataSuppliedTolerance) {
+    reasons.push('windowMeta.cpuDriftTolerance is ignored (cpu drift tolerance is only accepted via the explicit caller option; the protocol default 0.15 applies otherwise)');
+  }
   if (problems.length > 0) {
     reasons.push(`window metadata is malformed (${problems.length} problem${problems.length === 1 ? '' : 's'}): ${problems[0]}`);
   }
@@ -377,7 +417,9 @@ function buildMeasurementReport({
  *              evaluateCleanWindowMetadata (missing/incomplete => windowValid
  *              false with reasons; numbers stay reference-only)
  *   requireHardwareGpu boolean (default true)
- *   cpuDriftTolerance  optional finite number >= 0 overriding metadata
+ *   cpuDriftTolerance  optional finite number >= 0 overriding the protocol
+ *              CPU-drift tolerance (default 0.15); a cpuDriftTolerance
+ *              field in windowMeta is ignored, never consumed
  *
  * deps keys (HARDWARE_MEASURE_DEP_KEYS):
  *   executeRun async ({ run, arm, runIndex }) => { timings } -- required

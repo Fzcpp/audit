@@ -683,9 +683,23 @@ test('M65 CLI parseHardwareMeasureArgs: plan-only defaults, flags, bounds and --
   assert.throws(() => parseHardwareMeasureArgs(['--window-meta', 'w.json']), /require --execute/);
   assert.throws(() => parseHardwareMeasureArgs(['--abba-a', 'same', '--abba-b', 'same']), /distinct arm labels/);
   assert.throws(() => parseHardwareMeasureArgs(['--pairs', '0']), /out of range/);
+  assert.throws(() => parseHardwareMeasureArgs(['--pairs', '3']), /out of range/);
+  assert.throws(() => parseHardwareMeasureArgs(['--pairs', '14']), /out of range/);
+  assert.throws(() => parseHardwareMeasureArgs(['--pairs', '1001']), /out of range/);
   assert.throws(() => parseHardwareMeasureArgs(['--pairs', '1.5']), /expects an integer/);
   assert.throws(() => parseHardwareMeasureArgs(['--pairs', 'abc']), /expects an integer/);
   assert.throws(() => parseHardwareMeasureArgs(['--pairs']), /requires a non-empty value/);
+  // --execute with out-of-range pairs refuses in argument parsing too.
+  assert.throws(
+    () => parseHardwareMeasureArgs(['--execute', '--pairs', '3', '--arm-a-options', 'a.json', '--arm-b-options', 'b.json']),
+    /out of range/,
+  );
+  assert.throws(
+    () => parseHardwareMeasureArgs(['--execute', '--pairs', '1001', '--arm-a-options', 'a.json', '--arm-b-options', 'b.json']),
+    /out of range/,
+  );
+  assert.equal(parseHardwareMeasureArgs(['--pairs', '15']).pairs, ABBA_MIN_PAIRS);
+  assert.equal(parseHardwareMeasureArgs(['--pairs', '1000']).pairs, 1000);
   assert.throws(() => parseHardwareMeasureArgs(['--seed', '-1']), /out of range/);
   assert.throws(() => parseHardwareMeasureArgs(['--seed', '4294967296']), /out of range/);
   assert.throws(() => parseHardwareMeasureArgs(['--nope']), /Unknown argument/);
@@ -757,16 +771,43 @@ test('M65 CLI plan-only default: prints schedule, writes plan result, launches n
   assert.equal(code2, HARDWARE_MEASURE_CLI_EXIT.INVALID_RESULT);
 });
 
-test('M65 CLI plan-only below the formal minimum pairs or over cap refuses (exit 2, no write)', async (t) => {
+test('M65 CLI pairs outside the ABBA bounds [15, 1000] refuse (exit 2, no write) in both plan-only and --execute mode', async (t) => {
   const dir = tmpDir(t);
+  const fileA = writeJsonFile(dir, 'a.json', { gameId: 'orig-game' });
+  const fileB = writeJsonFile(dir, 'b.json', { gameId: 'air-game' });
+  const windowFile = writeJsonFile(dir, 'window.json', validWindowMeta());
+  let sampled = 0;
+  const runSampleFn = async () => { sampled += 1; return passingSampleResult({}); };
+
   for (const pairs of ['3', '1001']) {
-    const outPath = path.join(dir, `too-${pairs}.json`);
-    const { deps, err } = makeIo();
-    const code = await main(['--pairs', pairs, '--out', outPath], deps);
-    assert.equal(code, HARDWARE_MEASURE_CLI_EXIT.INVALID_ARGUMENTS, pairs);
-    assert.equal(fs.existsSync(outPath), false, pairs);
-    assert.ok(err.some((l) => l.includes('invalid ABBA plan')), pairs);
+    // Plan-only: refused before any schedule is built or written.
+    const planOut = path.join(dir, `plan-too-${pairs}.json`);
+    const ioPlan = makeIo();
+    const planCode = await main(
+      ['--pairs', pairs, '--out', planOut],
+      { ...ioPlan.deps, runSampleFn },
+    );
+    assert.equal(planCode, HARDWARE_MEASURE_CLI_EXIT.INVALID_ARGUMENTS, pairs);
+    assert.equal(fs.existsSync(planOut), false, pairs);
+    assert.ok(ioPlan.err.some((l) => l.includes('out of range')), `${pairs}: ${ioPlan.err.join('; ')}`);
+
+    // Execute mode: refused during argument parsing, before executor
+    // construction or any arm run; no report is written (never mode:'executed').
+    const execOut = path.join(dir, `exec-too-${pairs}.json`);
+    const ioExec = makeIo();
+    const execCode = await main(
+      [
+        '--execute', '--pairs', pairs,
+        '--arm-a-options', fileA, '--arm-b-options', fileB,
+        '--window-meta', windowFile, '--out', execOut,
+      ],
+      { ...ioExec.deps, runSampleFn, sleep: async () => {} },
+    );
+    assert.equal(execCode, HARDWARE_MEASURE_CLI_EXIT.INVALID_ARGUMENTS, pairs);
+    assert.equal(fs.existsSync(execOut), false, pairs);
+    assert.ok(ioExec.err.some((l) => l.includes('out of range')), `${pairs}: ${ioExec.err.join('; ')}`);
   }
+  assert.equal(sampled, 0, 'out-of-range pairs must not execute any arm');
 });
 
 test('M65 CLI --execute with mock runSample + window meta: clean window propagated, comparison reduced, evidence recorded', async (t) => {
@@ -1049,4 +1090,172 @@ test('M65 CLI --execute custom arm labels drive per-arm dispatch and per-run pat
   assert.equal(result.comparison.bArm, 'air1');
   assert.equal(result.comparison.phases.frameMs.dom.p50, 10);
   assert.equal(result.comparison.phases.frameMs.air1.p50, 20);
+});
+test('M65 P2-1: raw windowMeta cpuDriftTolerance is ignored; tolerance only from the explicit caller option', async (t) => {
+  // Evidence JSON self-supplying a huge tolerance must NOT turn a 100%-drift
+  // window valid: only the explicit caller option can set the tolerance.
+  const driftedWithSelfTolerance = validWindowMeta({ preCpuMs: 100, postCpuMs: 200, cpuDriftTolerance: 1000 });
+  const direct = evaluateCleanWindowMetadata(driftedWithSelfTolerance, {});
+  assert.equal(direct.windowValid, false);
+  assert.equal(direct.metrics.cpuDrift, 1);
+  assert.equal(direct.metrics.cpuDriftTolerance, 0.15, 'protocol default 0.15 must apply');
+  assert.ok(direct.reasons.some((r) => r.includes('CPU calibration drift') && r.includes('0.15')));
+  assert.ok(direct.reasons.some((r) => r.includes('cpuDriftTolerance') && r.includes('ignored')));
+  // The raw field survives verbatim in the snapshot for auditability.
+  assert.equal(direct.snapshot.cpuDriftTolerance, 1000);
+
+  // Metadata cannot tighten the gate either (tolerance 0 ignored, default 0.15 applies).
+  const tightenedByMeta = evaluateCleanWindowMetadata(validWindowMeta({ preCpuMs: 100, postCpuMs: 105, cpuDriftTolerance: 0 }), {});
+  assert.equal(tightenedByMeta.windowValid, true, tightenedByMeta.reasons.join('; '));
+  assert.equal(tightenedByMeta.metrics.cpuDriftTolerance, 0.15);
+
+  // An explicit caller option still overrides the protocol default.
+  const explicit = evaluateCleanWindowMetadata(driftedWithSelfTolerance, { cpuDriftTolerance: 1.5 });
+  assert.equal(explicit.windowValid, true, explicit.reasons.join('; '));
+  assert.equal(explicit.metrics.cpuDriftTolerance, 1.5);
+
+  // runHardwareMeasurement: metadata self-tolerance cannot make the window valid.
+  const driver = makeMockDriver();
+  const report = await runHardwareMeasurement(
+    { windowMeta: driftedWithSelfTolerance },
+    { executeRun: driver.executeRun, sleep: async () => {} },
+  );
+  assert.equal(report.valid, true);
+  assert.equal(report.windowValid, false);
+  assert.equal(report.cleanWindowClaimed, false);
+  assert.equal(report.cleanWindow.windowValid, false);
+  assert.equal(report.cleanWindow.metrics.cpuDriftTolerance, 0.15);
+  assert.equal(report.windowMeta.cpuDriftTolerance, 1000, 'raw metadata extra preserved verbatim');
+  assert.ok(report.reasons.some((r) => r.includes('CPU calibration drift')));
+  assert.ok(report.reasons.some((r) => r.includes('cpuDriftTolerance') && r.includes('ignored')));
+
+  // Caller programmatic tolerance still works end-to-end.
+  const looseDriver = makeMockDriver();
+  const loose = await runHardwareMeasurement(
+    { windowMeta: driftedWithSelfTolerance, cpuDriftTolerance: 1.5 },
+    { executeRun: looseDriver.executeRun, sleep: async () => {} },
+  );
+  assert.equal(loose.valid, true);
+  assert.equal(loose.windowValid, true);
+  assert.equal(loose.cleanWindow.metrics.cpuDriftTolerance, 1.5);
+
+  // CLI: a --window-meta JSON cannot self-supply the tolerance either;
+  // --require-valid-window exits 1 and the report stays windowValid:false.
+  const dir = tmpDir(t);
+  const fileA = writeJsonFile(dir, 'a.json', { gameId: 'orig-game' });
+  const fileB = writeJsonFile(dir, 'b.json', { gameId: 'air-game' });
+  const windowFile = writeJsonFile(dir, 'self-tolerance-window.json', driftedWithSelfTolerance);
+  const outPath = path.join(dir, 'self-tolerance-out.json');
+  const io = makeIo();
+  let calls = 0;
+  const code = await main(
+    [
+      '--execute', '--arm-a-options', fileA, '--arm-b-options', fileB,
+      '--window-meta', windowFile, '--out', outPath, '--require-valid-window',
+    ],
+    {
+      ...io.deps,
+      sleep: async () => {},
+      runSampleFn: async (options) => { calls += 1; return passingSampleResult(options); },
+    },
+  );
+  assert.equal(code, HARDWARE_MEASURE_CLI_EXIT.INVALID_RESULT, io.err.join('\n'));
+  assert.equal(calls, ABBA_MIN_PAIRS * 4);
+  const result = JSON.parse(fs.readFileSync(outPath, 'utf8'));
+  assert.equal(result.valid, true);
+  assert.equal(result.windowValid, false);
+  assert.equal(result.cleanWindow.metrics.cpuDriftTolerance, 0.15);
+  assert.equal(result.windowMeta.cpuDriftTolerance, 1000);
+});
+
+test('M65 P2-3: snapshotWindowMeta inspects array index descriptors/symbols and preserves own __proto__ keys without prototype mutation', () => {
+  // Array index accessor: getter must NOT be invoked; element is recorded as
+  // null with an accessor problem (fail-closed downstream).
+  let indexGetterInvoked = 0;
+  const accArr = [1, 2];
+  Object.defineProperty(accArr, 0, {
+    enumerable: true,
+    configurable: true,
+    get() {
+      indexGetterInvoked += 1;
+      return 5;
+    },
+  });
+  const accSnap = snapshotWindowMeta({ chromeLockHeld: true, arr: accArr });
+  assert.equal(indexGetterInvoked, 0, 'array index getters must never be invoked');
+  assert.deepEqual(accSnap.value.arr, [null, 2]);
+  assert.ok(accSnap.problems.some((p) => p.includes('arr[0]') && p.includes('accessor')));
+  assert.equal(evaluateCleanWindowMetadata({ chromeLockHeld: true, arr: accArr }, {}).windowValid, false);
+
+  // Symbol keys on arrays are flagged (and not copied).
+  const symArr = [1];
+  symArr[Symbol('s')] = 1;
+  const symSnap = snapshotWindowMeta({ chromeLockHeld: true, arr: symArr });
+  assert.ok(symSnap.problems.some((p) => p.includes('symbol')));
+  assert.deepEqual(symSnap.value.arr, [1]);
+
+  // Extra non-index own properties on arrays are flagged and skipped.
+  let extraGetterInvoked = 0;
+  const extraArr = [1, 2];
+  extraArr.foo = 'bar';
+  Object.defineProperty(extraArr, 'hidden', {
+    enumerable: true,
+    get() {
+      extraGetterInvoked += 1;
+      return 1;
+    },
+  });
+  const extraSnap = snapshotWindowMeta({ arr: extraArr });
+  assert.equal(extraGetterInvoked, 0, 'extra array accessors must never be invoked');
+  assert.deepEqual(extraSnap.value.arr, [1, 2]);
+  assert.equal(Object.prototype.hasOwnProperty.call(extraSnap.value.arr, 'foo'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(extraSnap.value.arr, 'hidden'), false);
+  assert.ok(extraSnap.problems.some((p) => p.includes('extra own property') && p.includes('foo')));
+  assert.ok(extraSnap.problems.some((p) => p.includes('hidden') && p.includes('accessor')));
+
+  // Own __proto__ key (reachable via JSON.parse) is preserved as an own data
+  // property and does not mutate the snapshot's prototype.
+  const parsed = JSON.parse('{"__proto__":{"x":1},"chromeLockHeld":true}');
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed, '__proto__'), true);
+  const protoSnap = snapshotWindowMeta(parsed);
+  assert.deepEqual(protoSnap.problems, []);
+  assert.equal(Object.getPrototypeOf(protoSnap.value), Object.prototype, 'snapshot prototype must not be mutated');
+  assert.equal(Object.prototype.hasOwnProperty.call(protoSnap.value, '__proto__'), true);
+  assert.deepEqual(protoSnap.value.__proto__, { x: 1 });
+  assert.equal(Object.prototype.hasOwnProperty.call(protoSnap.value, 'x'), false);
+  assert.equal(Object.getPrototypeOf(protoSnap.value).x, undefined);
+
+  // Nested own __proto__ keys are equally preserved.
+  const nested = JSON.parse('{"lock":{"__proto__":{"polluted":true}},"chromeLockHeld":true}');
+  const nestedSnap = snapshotWindowMeta(nested);
+  assert.deepEqual(nestedSnap.problems, []);
+  assert.equal(Object.getPrototypeOf(nestedSnap.value.lock), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(nestedSnap.value.lock, '__proto__'), true);
+  assert.deepEqual(nestedSnap.value.lock.__proto__, { polluted: true });
+  assert.equal(({}).polluted, undefined);
+
+  // A complete metadata object carrying an own __proto__ key still evaluates
+  // normally (no prototype pollution, own key preserved in the snapshot).
+  const protoMetaJson = '{"__proto__":{"x":1},"chromeLockHeld":true,"measurementCompleted":true,"preCpuMs":100,"postCpuMs":105,"competingSlotsBefore":0,"competingSlotsAfter":0,"gpuRenderer":'
+    + JSON.stringify(HARDWARE_RENDERER)
+    + ',"bootErrors":[],"pageErrors":[]}';
+  const protoMeta = JSON.parse(protoMetaJson);
+  const evalRes = evaluateCleanWindowMetadata(protoMeta, {});
+  assert.equal(evalRes.windowValid, true, evalRes.reasons.join('; '));
+  assert.equal(Object.getPrototypeOf(evalRes.snapshot), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(evalRes.snapshot, '__proto__'), true);
+  assert.deepEqual(evalRes.snapshot.__proto__, { x: 1 });
+
+  // Same through runHardwareMeasurement: snapshot preserved verbatim with the
+  // own __proto__ key and the window evaluates cleanly.
+  return runHardwareMeasurement(
+    { windowMeta: protoMeta },
+    { executeRun: makeMockDriver().executeRun, sleep: async () => {} },
+  ).then((report) => {
+    assert.equal(report.valid, true);
+    assert.equal(report.windowValid, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(report.windowMeta, '__proto__'), true);
+    assert.deepEqual(report.windowMeta.__proto__, { x: 1 });
+    assert.equal(Object.getPrototypeOf(report.windowMeta), Object.prototype);
+  });
 });
