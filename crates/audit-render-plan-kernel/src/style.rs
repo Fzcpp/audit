@@ -1,0 +1,219 @@
+//! StyleRecord v2 paint-word decoding for the render-plan slice.
+//!
+//! Word indices mirror `src/air-contracts/style-record-v2.mjs` and
+//! `crates/audit-layout-kernel/src/style.rs` `typed_style_v2`; paint/font words
+//! 86..107 mirror `STYLE_V2_PAINT_WORD` in
+//! `src/air-style/style-record-v2-emit.mjs`. Words 108..119 are SideRef
+//! words; a non-zero value is reported as an unsupported feature for the
+//! slicing contract (the caller decides when to fail closed).
+
+use crate::{clamp01, f32_bits_to_f64, finite_or};
+
+pub const STYLE_V2_STRIDE_WORDS: usize = 128;
+
+pub const WORD_SCHEMA_REV: usize = 0;
+pub const WORD_DISPLAY: usize = 1;
+pub const WORD_OVERFLOW: usize = 4;
+pub const WORD_OVERFLOW_X: usize = 5;
+pub const WORD_OVERFLOW_Y: usize = 6;
+pub const WORD_BORDER_TOP_WIDTH_UNIT: usize = 35;
+pub const WORD_BORDER_TOP_WIDTH_VALUE: usize = 36;
+pub const WORD_Z_INDEX_KIND: usize = 81;
+pub const WORD_Z_INDEX_VALUE: usize = 82;
+pub const WORD_OPACITY_KIND: usize = 83;
+pub const WORD_OPACITY_VALUE: usize = 84;
+pub const WORD_BORDER_STYLE: usize = 86;
+pub const WORD_VISIBILITY: usize = 87;
+pub const WORD_BACKGROUND_COLOR_R: usize = 89;
+pub const WORD_COLOR_R: usize = 93;
+pub const WORD_BORDER_COLOR_R: usize = 97;
+pub const WORD_BORDER_RADIUS_TL: usize = 101;
+pub const WORD_LETTER_SPACING: usize = 105;
+pub const WORD_FONT_WEIGHT: usize = 106;
+pub const WORD_SIDE_REF_FIRST: usize = 108;
+pub const WORD_SIDE_REF_LAST: usize = 119;
+pub const WORD_RESERVED_FIRST: usize = 120;
+
+pub const UNIT_UNSET: u32 = 0;
+pub const UNIT_PX: u32 = 1;
+
+pub const DISPLAY_NONE_CODE: u32 = 1;
+pub const OVERFLOW_MAX_CODE: u32 = 5;
+
+pub const BORDER_STYLE_NONE: u32 = 0;
+pub const BORDER_STYLE_SOLID: u32 = 1;
+pub const BORDER_STYLE_DASHED: u32 = 2;
+pub const BORDER_STYLE_DOTTED: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StyleError {
+    /// Structurally invalid record (bad schema rev, reserved words, short row).
+    Protocol,
+    /// Well-formed record carrying a feature outside this PoC slice.
+    Unsupported(u32),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedStyle {
+    pub display_none: bool,
+    pub overflow_x_clips: bool,
+    pub overflow_y_clips: bool,
+    pub z_index: i32,
+    pub opacity: f64,
+    /// [top, right, bottom, left] CSS px.
+    pub border_widths: [f64; 4],
+    /// max of the four side widths (mirrors normalizeStyle / normalizeStyleRecord).
+    pub border_width: f64,
+    pub border_style: u32,
+    pub bg_color: [f64; 4],
+    pub color: [f64; 4],
+    pub border_color: [f64; 4],
+    /// [tl, tr, br, bl] numeric px radii.
+    pub radius: [f64; 4],
+    /// First non-zero SideRef word mapped to a feature code (1..12), if any.
+    pub side_ref_feature: Option<u32>,
+}
+
+fn decode_enum(
+    row: &[u32],
+    word: usize,
+    max_code: u32,
+) -> Result<u32, StyleError> {
+    let code = row[word];
+    if code > max_code {
+        return Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM));
+    }
+    Ok(code)
+}
+
+fn overflow_code(row: &[u32], word: usize, fallback: u32) -> Result<u32, StyleError> {
+    let code = row[word];
+    let code = if code == 0 { fallback } else { code };
+    if code > OVERFLOW_MAX_CODE {
+        return Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM));
+    }
+    Ok(code)
+}
+
+/// v2 overflow keyword codes: 0 unset, 1 visible .. 5 clip; anything but
+/// visible clips (matches `style.overflowX !== OVERFLOW.VISIBLE`).
+fn overflow_clips(code: u32) -> bool {
+    code != 0 && code != 1
+}
+
+/// Decode the full paint subset. `display`/`overflow`/`border width unit`/
+/// `visibility`/`opacity`/`z-index` kinds are validated here; SideRef words
+/// are surfaced through `side_ref_feature` so the caller can prune
+/// `display:none` subtrees before failing closed.
+pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
+    if row.len() < STYLE_V2_STRIDE_WORDS {
+        return Err(StyleError::Protocol);
+    }
+    if row[WORD_SCHEMA_REV] != 0 {
+        return Err(StyleError::Protocol);
+    }
+    for &word in &row[WORD_RESERVED_FIRST..STYLE_V2_STRIDE_WORDS] {
+        if word != 0 {
+            return Err(StyleError::Protocol);
+        }
+    }
+
+    let display_code = decode_enum(row, WORD_DISPLAY, 14)?;
+    let display_none = display_code == DISPLAY_NONE_CODE;
+
+    let overflow = overflow_code(row, WORD_OVERFLOW, 1)?;
+    let overflow_x = overflow_code(row, WORD_OVERFLOW_X, overflow)?;
+    let overflow_y = overflow_code(row, WORD_OVERFLOW_Y, overflow)?;
+
+    let mut border_widths = [0.0f64; 4];
+    for (i, slot) in border_widths.iter_mut().enumerate() {
+        let unit_word = WORD_BORDER_TOP_WIDTH_UNIT + i * 2;
+        let value_word = WORD_BORDER_TOP_WIDTH_VALUE + i * 2;
+        let unit = row[unit_word];
+        match unit {
+            UNIT_UNSET => *slot = 0.0,
+            UNIT_PX => {
+                let v = f32_bits_to_f64(row[value_word]);
+                *slot = finite_or(v, 0.0).max(0.0);
+            }
+            _ => return Err(StyleError::Unsupported(crate::FEATURE_BORDER_WIDTH_UNIT)),
+        }
+    }
+    let border_width = border_widths[0]
+        .max(border_widths[1])
+        .max(border_widths[2])
+        .max(border_widths[3]);
+
+    let border_style = decode_enum(row, WORD_BORDER_STYLE, BORDER_STYLE_DOTTED)?;
+    if row[WORD_VISIBILITY] != 0 {
+        return Err(StyleError::Unsupported(crate::FEATURE_VISIBILITY));
+    }
+
+    let color_at = |start: usize| -> [f64; 4] {
+        [
+            clamp01(f32_bits_to_f64(row[start])),
+            clamp01(f32_bits_to_f64(row[start + 1])),
+            clamp01(f32_bits_to_f64(row[start + 2])),
+            clamp01(f32_bits_to_f64(row[start + 3])),
+        ]
+    };
+    let bg_color = color_at(WORD_BACKGROUND_COLOR_R);
+    let color = color_at(WORD_COLOR_R);
+    let border_color = color_at(WORD_BORDER_COLOR_R);
+
+    let mut radius = [0.0f64; 4];
+    for (i, slot) in radius.iter_mut().enumerate() {
+        let v = f32_bits_to_f64(row[WORD_BORDER_RADIUS_TL + i]);
+        *slot = finite_or(v, 0.0).max(0.0);
+    }
+
+    let z_index = match row[WORD_Z_INDEX_KIND] {
+        0 | 2 => 0,
+        1 => row[WORD_Z_INDEX_VALUE] as i32,
+        _ => return Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM)),
+    };
+
+    let opacity = match row[WORD_OPACITY_KIND] {
+        0 => 1.0,
+        1 => clamp01(f32_bits_to_f64(row[WORD_OPACITY_VALUE])),
+        _ => return Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM)),
+    };
+
+    let mut side_ref_feature = None;
+    for word in WORD_SIDE_REF_FIRST..=WORD_SIDE_REF_LAST {
+        if row[word] != 0 {
+            side_ref_feature = Some((word - WORD_SIDE_REF_FIRST + 1) as u32);
+            break;
+        }
+    }
+
+    Ok(DecodedStyle {
+        display_none,
+        overflow_x_clips: overflow_clips(overflow_x),
+        overflow_y_clips: overflow_clips(overflow_y),
+        z_index,
+        opacity,
+        border_widths,
+        border_width,
+        border_style,
+        bg_color,
+        color,
+        border_color,
+        radius,
+        side_ref_feature,
+    })
+}
+
+/// Minimal z-index read used by the sibling paint-order classifier, which in
+/// JS calls `getStyle(child)` on every child (including `display:none` and
+/// text nodes) before pruning.
+pub fn decode_z_index(row: &[u32]) -> Result<i32, StyleError> {
+    if row.len() < STYLE_V2_STRIDE_WORDS || row[WORD_SCHEMA_REV] != 0 {
+        return Err(StyleError::Protocol);
+    }
+    match row[WORD_Z_INDEX_KIND] {
+        0 | 2 => Ok(0),
+        1 => Ok(row[WORD_Z_INDEX_VALUE] as i32),
+        _ => Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM)),
+    }
+}

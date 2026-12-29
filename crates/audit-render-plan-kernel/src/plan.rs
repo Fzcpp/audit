@@ -1,0 +1,1003 @@
+//! Box + text-glyph paint slice: traversal, clip, item emission.
+//!
+//! Mirrors the corresponding subset of `src/air-runtime/render-plan.mjs`:
+//! `visit` / `visitTextNode` / `paintBoxSurface` (combined background+border
+//! path only) / `emitItem` / `classifyChildren` / `contentClipRect` /
+//! `resolveBoxRadii` / `rectIntersectsClip`. All arithmetic is f64 over
+//! f32-widened inputs, matching JS number math; item row serialization rounds
+//! to f32 once at the output boundary.
+
+use crate::style::{
+    decode_style, decode_z_index, DecodedStyle, StyleError, BORDER_STYLE_DASHED, BORDER_STYLE_DOTTED,
+};
+use crate::{
+    clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, ITEM_OFF_A_EXTRA,
+    ITEM_OFF_A_EXTRA_PRESENT, ITEM_OFF_AUX_HANDLE, ITEM_OFF_BORDER_COLOR, ITEM_OFF_BORDER_STYLE,
+    ITEM_OFF_BORDER_STYLE_PRESENT, ITEM_OFF_BORDER_WIDTH, ITEM_OFF_BORDER_WIDTHS,
+    ITEM_OFF_BORDER_WIDTHS_PRESENT, ITEM_OFF_CLIP_PRESENT, ITEM_OFF_CLIP_RECT, ITEM_OFF_COLOR,
+    ITEM_OFF_EXTRA, ITEM_OFF_FLAGS, ITEM_OFF_GLYPH_UVS, ITEM_OFF_GLYPH_UVS_PRESENT,
+    ITEM_OFF_KIND, ITEM_OFF_NODE_ID, ITEM_OFF_OPACITY, ITEM_OFF_RADIUS, ITEM_OFF_RADIUS_Y,
+    ITEM_OFF_RADIUS_Y_PRESENT, ITEM_OFF_RECT, ITEM_OFF_ROLE, ITEM_OFF_TEX_PAGE,
+    ITEM_OFF_TEXTURE_REF, ITEM_OFF_TEXTURE_REF_PRESENT, ITEM_OFF_TEXT_STROKE_COLOR,
+    ITEM_OFF_TEXT_STROKE_PRESENT,
+    ITEM_OFF_TEXT_STROKE_WIDTH, ITEM_OFF_UV_RECT, ITEM_OFF_UV_RECT_PRESENT, ITEM_STRIDE_FLOATS,
+    KIND_BOX, KIND_GLYPH, NODE_STRIDE_U32, ROLE_CODE_BACKGROUND, ROLE_CODE_BORDER,
+    ROLE_CODE_GLYPH, RUN_STRIDE_U32, GLYPH_STRIDE_U32, STYLE_STRIDE_U32,
+};
+
+const MAX_DEPTH: usize = 512;
+const RUN_ROW_NONE: u32 = u32::MAX;
+
+const RUN_FLAG_HAS_COLOR: u32 = 1;
+const RUN_FLAG_HAS_TEXTURE: u32 = 2;
+const GLYPH_FLAG_HAS_COLOR: u32 = 1;
+const GLYPH_FLAG_HAS_TEXTURE: u32 = 2;
+
+const NODE_KIND_TEXT: u32 = 1;
+const NODE_RECT_FLAG_HAS_RECT: u32 = 1;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Viewport {
+    pub width: f64,
+    pub height: f64,
+    pub dpr: f64,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stroke {
+    pub width: f64,
+    pub color: [f64; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub kind: f64,
+    pub role: f64,
+    pub node_id: i32,
+    pub rect: [f64; 4],
+    pub radius: [f64; 4],
+    pub radius_y: Option<[f64; 4]>,
+    pub color: [f64; 4],
+    pub border_color: [f64; 4],
+    pub border_width: f64,
+    pub clip_rect: Option<[f64; 4]>,
+    pub texture_ref: Option<f64>,
+    pub tex_or_atlas_page: f64,
+    pub glyph_uvs: Option<[f64; 4]>,
+    pub uv_rect: Option<[f64; 4]>,
+    pub aux_handle: f64,
+    pub flags: u32,
+    pub opacity: f64,
+    pub extra: [f64; 4],
+    pub border_widths: Option<[f64; 4]>,
+    pub a_extra: Option<[f64; 4]>,
+    pub border_style: Option<u32>,
+    pub text_stroke: Option<Stroke>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    Protocol(&'static str),
+    Unsupported { feature: u32, node: i32 },
+}
+
+impl PlanError {
+    fn protocol(msg: &'static str) -> Self {
+        PlanError::Protocol(msg)
+    }
+}
+
+impl From<StyleError> for PlanError {
+    fn from(err: StyleError) -> Self {
+        match err {
+            StyleError::Protocol => PlanError::Protocol("style-record-invalid"),
+            StyleError::Unsupported(feature) => PlanError::Unsupported { feature, node: -1 },
+        }
+    }
+}
+
+pub struct PlanInput<'a> {
+    pub viewport: Viewport,
+    pub nodes: &'a [u32],
+    pub children: &'a [u32],
+    pub styles: &'a [u32],
+    pub runs: &'a [u32],
+    pub glyphs: &'a [u32],
+}
+
+#[derive(Debug, Clone)]
+struct NodeRow {
+    parent: i32,
+    child_start: u32,
+    child_count: u32,
+    node_id: i32,
+    style_row: u32,
+    run_row: u32,
+    kind: u32,
+    rect: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WalkCtx {
+    clip_layout: Option<[f64; 4]>,
+    opacity: f64,
+    parent_style_row: Option<usize>,
+    parent_rect: Option<[f64; 4]>,
+    depth: usize,
+}
+
+fn read_node_row(input: &PlanInput, index: usize) -> Result<NodeRow, PlanError> {
+    let base = index * NODE_STRIDE_U32;
+    let row = &input.nodes[base..base + NODE_STRIDE_U32];
+    let has_rect = (row[7] & NODE_RECT_FLAG_HAS_RECT) != 0;
+    let rect = if has_rect {
+        let r = [
+            f32_bits_to_f64(row[8]),
+            f32_bits_to_f64(row[9]),
+            f32_bits_to_f64(row[10]),
+            f32_bits_to_f64(row[11]),
+        ];
+        if !r.iter().all(|v| v.is_finite()) {
+            return Err(PlanError::protocol("node-rect-non-finite"));
+        }
+        Some(r)
+    } else {
+        None
+    };
+    Ok(NodeRow {
+        parent: row[0] as i32,
+        child_start: row[1],
+        child_count: row[2],
+        node_id: row[3] as i32,
+        style_row: row[4],
+        run_row: row[5],
+        kind: row[6],
+        rect,
+    })
+}
+
+fn style_row<'a>(input: &'a PlanInput, row_index: usize) -> Result<&'a [u32], PlanError> {
+    let style_count = input.styles.len() / STYLE_STRIDE_U32;
+    if row_index >= style_count {
+        return Err(PlanError::protocol("style-row-out-of-range"));
+    }
+    let base = row_index * STYLE_STRIDE_U32;
+    Ok(&input.styles[base..base + STYLE_STRIDE_U32])
+}
+
+fn map_style_error(err: StyleError, node_id: i32) -> PlanError {
+    match err {
+        StyleError::Protocol => PlanError::protocol("style-record-invalid"),
+        StyleError::Unsupported(feature) => PlanError::Unsupported {
+            feature,
+            node: node_id,
+        },
+    }
+}
+
+fn rect_intersects_clip(screen_rect: &[f64; 4], clip: &Option<[f64; 4]>) -> bool {
+    let Some(clip) = clip else {
+        return true;
+    };
+    if screen_rect[2] <= 0.0 || screen_rect[3] <= 0.0 {
+        return false;
+    }
+    if clip[2] <= 0.0 && clip[3] <= 0.0 {
+        return false;
+    }
+    if clip[2] <= 0.0 || clip[3] <= 0.0 {
+        return true;
+    }
+    screen_rect[0] < clip[0] + clip[2]
+        && screen_rect[0] + screen_rect[2] > clip[0]
+        && screen_rect[1] < clip[1] + clip[3]
+        && screen_rect[1] + screen_rect[3] > clip[1]
+}
+
+fn intersect_rect(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let x = a[0].max(b[0]);
+    let y = a[1].max(b[1]);
+    let right = (a[0] + a[2]).min(b[0] + b[2]);
+    let bottom = (a[1] + a[3]).min(b[1] + b[3]);
+    [x, y, (right - x).max(0.0), (bottom - y).max(0.0)]
+}
+
+fn to_screen_rect(rect: &[f64; 4], viewport: &Viewport) -> [f64; 4] {
+    [
+        rect[0] - viewport.scroll_x,
+        rect[1] - viewport.scroll_y,
+        rect[2],
+        rect[3],
+    ]
+}
+
+fn clip_screen(clip_layout: &Option<[f64; 4]>, viewport: &Viewport) -> Option<[f64; 4]> {
+    clip_layout.map(|c| {
+        [
+            c[0] - viewport.scroll_x,
+            c[1] - viewport.scroll_y,
+            c[2],
+            c[3],
+        ]
+    })
+}
+
+/// `resolveBoxRadii` numeric path with the CSS global overlap factor
+/// (`effectiveRadiiPair`) — circular corners only in this slice.
+fn resolve_box_radii(style: &DecodedStyle, rect: &[f64; 4]) -> [f64; 4] {
+    let w = finite_or(rect[2], 0.0).max(0.0);
+    let h = finite_or(rect[3], 0.0).max(0.0);
+    if !(w > 0.0) || !(h > 0.0) {
+        return [0.0; 4];
+    }
+    let base = style.radius;
+    let mut f = 1.0f64;
+    let sides = [
+        (base[0] + base[1], w),
+        (base[1] + base[2], h),
+        (base[2] + base[3], w),
+        (base[3] + base[0], h),
+    ];
+    for (sum, side) in sides {
+        if sum > side {
+            f = f.min(side / sum);
+        }
+    }
+    [
+        (base[0] * f).max(0.0),
+        (base[1] * f).max(0.0),
+        (base[2] * f).max(0.0),
+        (base[3] * f).max(0.0),
+    ]
+}
+
+fn content_clip_rect(
+    rect: &[f64; 4],
+    style: &DecodedStyle,
+    parent_clip: Option<[f64; 4]>,
+    subtree_extent: Option<[f64; 4]>,
+) -> Option<[f64; 4]> {
+    let clips = style.overflow_x_clips || style.overflow_y_clips;
+    if !clips {
+        return parent_clip;
+    }
+    let [top, right, bottom, left] = style.border_widths;
+    let mut own = [
+        rect[0] + left,
+        rect[1] + top,
+        (rect[2] - left - right).max(0.0),
+        (rect[3] - top - bottom).max(0.0),
+    ];
+    if own[2] <= 0.0 || own[3] <= 0.0 {
+        if let Some(ext) = subtree_extent {
+            if ext[2] > 0.0 && ext[3] > 0.0 {
+                let min_x = own[0].min(ext[0]);
+                let min_y = own[1].min(ext[1]);
+                let max_x = (own[0] + own[2]).max(ext[0] + ext[2]);
+                let max_y = (own[1] + own[3]).max(ext[1] + ext[3]);
+                own = [min_x, min_y, max_x - min_x, max_y - min_y];
+            }
+        }
+    }
+    Some(match parent_clip {
+        Some(p) => intersect_rect(own, p),
+        None => own,
+    })
+}
+
+fn non_uniform_border_widths4(raw: [f64; 4]) -> Option<[f64; 4]> {
+    let w = [
+        raw[0].max(0.0),
+        raw[1].max(0.0),
+        raw[2].max(0.0),
+        raw[3].max(0.0),
+    ];
+    if w[0] == w[1] && w[1] == w[2] && w[2] == w[3] {
+        return None;
+    }
+    if w[0] > 0.0 || w[1] > 0.0 || w[2] > 0.0 || w[3] > 0.0 {
+        Some(w)
+    } else {
+        None
+    }
+}
+
+fn exact_int(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v.trunc()
+    } else {
+        fallback
+    }
+}
+
+fn clamp_color4(raw: [f64; 4]) -> [f64; 4] {
+    if raw.iter().all(|v| v.is_finite()) {
+        [
+            clamp01(raw[0]),
+            clamp01(raw[1]),
+            clamp01(raw[2]),
+            clamp01(raw[3]),
+        ]
+    } else {
+        [0.0; 4]
+    }
+}
+
+struct Walker<'a> {
+    input: &'a PlanInput<'a>,
+    node_count: usize,
+    visited: Vec<bool>,
+    items: Vec<Item>,
+}
+
+impl<'a> Walker<'a> {
+    fn node_row(&self, index: usize) -> Result<NodeRow, PlanError> {
+        read_node_row(self.input, index)
+    }
+
+    fn decode_node_style(&self, node: &NodeRow) -> Result<DecodedStyle, PlanError> {
+        let row = style_row(self.input, node.style_row as usize)
+            .map_err(|_| PlanError::protocol("style-row-out-of-range"))?;
+        decode_style(row).map_err(|e| map_style_error(e, node.node_id))
+    }
+
+    fn node_children(&self, node: &NodeRow) -> Result<&'a [u32], PlanError> {
+        let start = node.child_start as usize;
+        let end = start + node.child_count as usize;
+        if end > self.input.children.len() {
+            return Err(PlanError::protocol("children-range-out-of-bounds"));
+        }
+        Ok(&self.input.children[start..end])
+    }
+
+    fn subtree_extent(&self, root_index: usize) -> Result<Option<[f64; 4]>, PlanError> {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut stack: Vec<usize> = vec![root_index];
+        let mut guard = 0usize;
+        while let Some(cur) = stack.pop() {
+            guard += 1;
+            if guard > 200_000 {
+                break;
+            }
+            let node = read_node_row(self.input, cur)?;
+            if let Some(r) = node.rect {
+                if r[2] > 0.0 && r[3] > 0.0 {
+                    if r[0] < min_x {
+                        min_x = r[0];
+                    }
+                    if r[1] < min_y {
+                        min_y = r[1];
+                    }
+                    if r[0] + r[2] > max_x {
+                        max_x = r[0] + r[2];
+                    }
+                    if r[1] + r[3] > max_y {
+                        max_y = r[1] + r[3];
+                    }
+                }
+            }
+            let children = self.node_children(&node)?;
+            for &child in children.iter().rev() {
+                stack.push(child as usize);
+            }
+        }
+        if !(max_x > min_x && max_y > min_y) {
+            return Ok(None);
+        }
+        Ok(Some([min_x, min_y, max_x - min_x, max_y - min_y]))
+    }
+
+    fn ordered_children(&self, node: &NodeRow) -> Result<Vec<usize>, PlanError> {
+        let children = self.node_children(node)?;
+        let mut negative: Vec<(i64, usize, usize)> = Vec::new();
+        let mut zero: Vec<usize> = Vec::new();
+        let mut positive: Vec<(i64, usize, usize)> = Vec::new();
+        for (order, &child_u32) in children.iter().enumerate() {
+            let child_index = child_u32 as usize;
+            if child_index >= self.node_count {
+                return Err(PlanError::protocol("child-index-out-of-range"));
+            }
+            let child = read_node_row(self.input, child_index)?;
+            let row = style_row(self.input, child.style_row as usize)?;
+            let z = decode_z_index(row).map_err(|e| map_style_error(e, child.node_id))? as i64;
+            if z < 0 {
+                negative.push((z, order, child_index));
+            } else if z > 0 {
+                positive.push((z, order, child_index));
+            } else {
+                zero.push(child_index);
+            }
+        }
+        negative.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        positive.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut ordered = Vec::with_capacity(children.len());
+        for (_, _, idx) in negative {
+            ordered.push(idx);
+        }
+        ordered.extend(zero);
+        for (_, _, idx) in positive {
+            ordered.push(idx);
+        }
+        Ok(ordered)
+    }
+
+    fn visit(&mut self, node_index: usize, ctx: &WalkCtx) -> Result<(), PlanError> {
+        if ctx.depth > MAX_DEPTH {
+            return Ok(());
+        }
+        if node_index >= self.node_count {
+            return Err(PlanError::protocol("node-index-out-of-range"));
+        }
+        if self.visited[node_index] {
+            return Err(PlanError::protocol("tree-cycle-or-duplicate-child"));
+        }
+        self.visited[node_index] = true;
+
+        let node = self.node_row(node_index)?;
+        match node.kind {
+            0 => self.visit_element(node_index, &node, ctx),
+            NODE_KIND_TEXT => self.visit_text_node(&node, ctx),
+            _ => Err(PlanError::protocol("unknown-node-kind")),
+        }
+    }
+
+    fn visit_element(
+        &mut self,
+        node_index: usize,
+        node: &NodeRow,
+        ctx: &WalkCtx,
+    ) -> Result<(), PlanError> {
+        let style = self.decode_node_style(node)?;
+        if style.display_none {
+            return Ok(());
+        }
+        if let Some(feature) = style.side_ref_feature {
+            return Err(PlanError::Unsupported {
+                feature,
+                node: node.node_id,
+            });
+        }
+        let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
+        let opacity = clamp01(ctx.opacity * style.opacity);
+        let rect = node.rect;
+        let clip_screen_opt = clip_screen(&ctx.clip_layout, &self.input.viewport);
+
+        if let Some(rect) = rect {
+            if rect[2] > 0.0 && rect[3] > 0.0 {
+                let screen = to_screen_rect(&rect, &self.input.viewport);
+                if rect_intersects_clip(&screen, &clip_screen_opt) {
+                    self.paint_box_surface(node_id, &style, &rect, &screen, &clip_screen_opt, opacity);
+                }
+            }
+        }
+
+        let child_clip = match rect {
+            Some(rect) => {
+                let subtree_extent = if ctx.depth <= 1 {
+                    self.subtree_extent(node_index)?
+                } else {
+                    None
+                };
+                content_clip_rect(&rect, &style, ctx.clip_layout, subtree_extent)
+            }
+            None => ctx.clip_layout,
+        };
+
+        let ordered = self.ordered_children(node)?;
+        let child_ctx = WalkCtx {
+            clip_layout: child_clip,
+            opacity,
+            parent_style_row: Some(node.style_row as usize),
+            parent_rect: rect,
+            depth: ctx.depth + 1,
+        };
+        for child_index in ordered {
+            self.visit(child_index, &child_ctx)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_box_surface(
+        &mut self,
+        node_id: i32,
+        style: &DecodedStyle,
+        rect: &[f64; 4],
+        screen: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+    ) {
+        let border_visible = style.border_width > 0.0
+            && style.border_style != 0
+            && style.border_color[3] > 0.0;
+        let border_pattern = if border_visible
+            && (style.border_style == BORDER_STYLE_DASHED || style.border_style == BORDER_STYLE_DOTTED)
+        {
+            style.border_style
+        } else {
+            0
+        };
+        let bg_visible = style.bg_color[3] > 0.0;
+        if !bg_visible && !border_visible {
+            return;
+        }
+
+        let box_radius = resolve_box_radii(style, rect);
+        let mut fill = if bg_visible {
+            style.bg_color
+        } else {
+            crate::TRANSPARENT
+        };
+        fill[3] = clamp01(fill[3] * opacity);
+        let mut border_color = if border_visible {
+            style.border_color
+        } else {
+            crate::TRANSPARENT
+        };
+        border_color[3] = clamp01(border_color[3] * opacity);
+        let border_width = if border_visible { style.border_width } else { 0.0 };
+        let role = if bg_visible {
+            ROLE_CODE_BACKGROUND
+        } else {
+            ROLE_CODE_BORDER
+        };
+
+        // emitItem: borderWidths attaches only when borderWidth > 0 and the
+        // (opacity-scaled) borderColor alpha > 0, and only when non-uniform.
+        let mut border_widths = if border_width > 0.0 && border_color[3] > 0.0 {
+            non_uniform_border_widths4(style.border_widths)
+        } else {
+            None
+        };
+
+        let mut a_extra = None;
+        let mut border_style_field = None;
+        let mut uv_rect = None;
+        if border_pattern == BORDER_STYLE_DASHED || border_pattern == BORDER_STYLE_DOTTED {
+            border_style_field = Some(border_pattern);
+            a_extra = Some([border_width, border_pattern as f64, 0.0, 0.0]);
+            if let Some(bw) = border_widths {
+                uv_rect = Some(bw);
+                border_widths = None;
+            } else {
+                uv_rect = Some([0.0; 4]);
+            }
+        }
+
+        self.items.push(Item {
+            kind: KIND_BOX,
+            role,
+            node_id,
+            rect: *screen,
+            radius: box_radius,
+            radius_y: None,
+            color: fill,
+            border_color,
+            border_width,
+            clip_rect: *clip,
+            texture_ref: None,
+            tex_or_atlas_page: 0.0,
+            glyph_uvs: None,
+            uv_rect,
+            aux_handle: -1.0,
+            flags: 0,
+            opacity,
+            extra: [border_width, 0.0, 0.0, 0.0],
+            border_widths,
+            a_extra,
+            border_style: border_style_field,
+            text_stroke: None,
+        });
+    }
+
+    fn visit_text_node(&mut self, node: &NodeRow, ctx: &WalkCtx) -> Result<(), PlanError> {
+        if node.run_row == RUN_ROW_NONE {
+            return Ok(());
+        }
+        let run_count = self.input.runs.len() / RUN_STRIDE_U32;
+        let run_index = node.run_row as usize;
+        if run_index >= run_count {
+            return Err(PlanError::protocol("run-row-out-of-range"));
+        }
+        let style = self.decode_node_style(node)?;
+        let distinct_own = ctx.parent_style_row != Some(node.style_row as usize);
+        let opacity = clamp01(ctx.opacity * if distinct_own { style.opacity } else { 1.0 });
+        let base_style_color = style.color;
+
+        let run_base = run_index * RUN_STRIDE_U32;
+        let run = &self.input.runs[run_base..run_base + RUN_STRIDE_U32];
+        let run_rect_raw = [
+            f32_bits_to_f64(run[0]),
+            f32_bits_to_f64(run[1]),
+            f32_bits_to_f64(run[2]),
+            f32_bits_to_f64(run[3]),
+        ];
+        let glyph_start = run[4] as usize;
+        let glyph_count = run[5] as usize;
+        let run_flags = run[6];
+        let glyph_total = self.input.glyphs.len() / GLYPH_STRIDE_U32;
+        if glyph_start + glyph_count > glyph_total {
+            return Err(PlanError::protocol("glyph-range-out-of-bounds"));
+        }
+        if glyph_count == 0 {
+            // Text-only runs (no glyph quads) are outside this slice.
+            return Ok(());
+        }
+
+        let glyphs_slice = &self.input.glyphs
+            [glyph_start * GLYPH_STRIDE_U32..(glyph_start + glyph_count) * GLYPH_STRIDE_U32];
+
+        let valid_rect = |r: &[f64; 4]| r.iter().all(|v| v.is_finite()) && r[2] > 0.0 && r[3] > 0.0;
+        let run_rect = if valid_rect(&run_rect_raw) {
+            run_rect_raw
+        } else if let Some(bounds) = bounds_of_glyphs(glyphs_slice) {
+            bounds
+        } else if let Some(fallback) = node.rect.or(ctx.parent_rect) {
+            fallback
+        } else {
+            return Ok(());
+        };
+        if !(run_rect[2] > 0.0) || !(run_rect[3] > 0.0) {
+            return Ok(());
+        }
+        let run_screen = to_screen_rect(&run_rect, &self.input.viewport);
+        let clip_screen_opt = clip_screen(&ctx.clip_layout, &self.input.viewport);
+        if !rect_intersects_clip(&run_screen, &clip_screen_opt) {
+            return Ok(());
+        }
+
+        let run_color = [
+            f32_bits_to_f64(run[7]),
+            f32_bits_to_f64(run[8]),
+            f32_bits_to_f64(run[9]),
+            f32_bits_to_f64(run[10]),
+        ];
+        let base_color = if (run_flags & RUN_FLAG_HAS_COLOR) != 0
+            && run_color.iter().all(|v| v.is_finite())
+        {
+            clamp_color4(run_color)
+        } else {
+            base_style_color
+        };
+        let run_texture = if (run_flags & RUN_FLAG_HAS_TEXTURE) != 0 {
+            Some(f32_bits_to_f64(run[11]))
+        } else {
+            None
+        };
+
+        let node_id = if node.node_id >= 0 { node.node_id } else { -1 };
+        for g in 0..glyph_count {
+            let gbase = g * GLYPH_STRIDE_U32;
+            let grow = &glyphs_slice[gbase..gbase + GLYPH_STRIDE_U32];
+            let glyph_rect = [
+                f32_bits_to_f64(grow[0]),
+                f32_bits_to_f64(grow[1]),
+                f32_bits_to_f64(grow[2]),
+                f32_bits_to_f64(grow[3]),
+            ];
+            if !valid_rect(&glyph_rect) {
+                continue;
+            }
+            let glyph_screen = to_screen_rect(&glyph_rect, &self.input.viewport);
+            if !rect_intersects_clip(&glyph_screen, &clip_screen_opt) {
+                continue;
+            }
+            let glyph_flags = grow[12];
+            let glyph_color_raw = [
+                f32_bits_to_f64(grow[8]),
+                f32_bits_to_f64(grow[9]),
+                f32_bits_to_f64(grow[10]),
+                f32_bits_to_f64(grow[11]),
+            ];
+            let base = if (glyph_flags & GLYPH_FLAG_HAS_COLOR) != 0
+                && glyph_color_raw.iter().all(|v| v.is_finite())
+            {
+                clamp_color4(glyph_color_raw)
+            } else {
+                base_color
+            };
+            let mut color = base;
+            color[3] = clamp01(color[3] * opacity);
+
+            let texture_ref = if (glyph_flags & GLYPH_FLAG_HAS_TEXTURE) != 0 {
+                f32_bits_to_f64(grow[13])
+            } else if let Some(t) = run_texture {
+                t
+            } else {
+                0.0
+            };
+            let tex_page = exact_int(texture_ref, 0.0).max(0.0);
+
+            let uvs_raw = [
+                f32_bits_to_f64(grow[4]),
+                f32_bits_to_f64(grow[5]),
+                f32_bits_to_f64(grow[6]),
+                f32_bits_to_f64(grow[7]),
+            ];
+            let uvs = if uvs_raw.iter().all(|v| v.is_finite()) {
+                uvs_raw
+            } else {
+                DEFAULT_UV
+            };
+
+            let stroke_width = f32_bits_to_f64(grow[14]);
+            let stroke_color_raw = [
+                f32_bits_to_f64(grow[15]),
+                f32_bits_to_f64(grow[16]),
+                f32_bits_to_f64(grow[17]),
+                f32_bits_to_f64(grow[18]),
+            ];
+            let text_stroke = if stroke_width.is_finite()
+                && stroke_width > 0.0
+                && stroke_color_raw.iter().all(|v| v.is_finite())
+            {
+                let mut sc = [
+                    clamp01(stroke_color_raw[0]),
+                    clamp01(stroke_color_raw[1]),
+                    clamp01(stroke_color_raw[2]),
+                    clamp01(stroke_color_raw[3]),
+                ];
+                sc[3] = clamp01(sc[3] * opacity);
+                if sc[3] > 0.0 {
+                    Some(Stroke {
+                        width: stroke_width,
+                        color: sc,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            self.items.push(Item {
+                kind: KIND_GLYPH,
+                role: ROLE_CODE_GLYPH,
+                node_id,
+                rect: glyph_screen,
+                radius: [0.0; 4],
+                radius_y: None,
+                color,
+                border_color: crate::TRANSPARENT,
+                border_width: 0.0,
+                clip_rect: clip_screen_opt,
+                texture_ref: Some(texture_ref),
+                tex_or_atlas_page: tex_page,
+                glyph_uvs: Some(uvs),
+                uv_rect: None,
+                aux_handle: -1.0,
+                flags: 0,
+                opacity,
+                extra: [0.0; 4],
+                border_widths: None,
+                a_extra: None,
+                border_style: None,
+                text_stroke,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn bounds_of_glyphs(glyphs: &[u32]) -> Option<[f64; 4]> {
+    let count = glyphs.len() / GLYPH_STRIDE_U32;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any = false;
+    for i in 0..count {
+        let base = i * GLYPH_STRIDE_U32;
+        let x = f32_bits_to_f64(glyphs[base]);
+        let y = f32_bits_to_f64(glyphs[base + 1]);
+        let w = f32_bits_to_f64(glyphs[base + 2]);
+        let h = f32_bits_to_f64(glyphs[base + 3]);
+        if !(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) || w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        any = true;
+        if x < min_x {
+            min_x = x;
+        }
+        if y < min_y {
+            min_y = y;
+        }
+        if x + w > max_x {
+            max_x = x + w;
+        }
+        if y + h > max_y {
+            max_y = y + h;
+        }
+    }
+    if !any || !(max_x > min_x && max_y > min_y) {
+        return None;
+    }
+    Some([min_x, min_y, max_x - min_x, max_y - min_y])
+}
+
+/// Build plan items for the input slice. Pure function; no hidden state.
+pub fn build_items(input: &PlanInput<'_>) -> Result<Vec<Item>, PlanError> {
+    if input.nodes.len() % NODE_STRIDE_U32 != 0
+        || input.runs.len() % RUN_STRIDE_U32 != 0
+        || input.glyphs.len() % GLYPH_STRIDE_U32 != 0
+        || input.styles.len() % STYLE_STRIDE_U32 != 0
+    {
+        return Err(PlanError::protocol("table-length-not-aligned"));
+    }
+    let node_count = input.nodes.len() / NODE_STRIDE_U32;
+    let style_count = input.styles.len() / STYLE_STRIDE_U32;
+    if node_count == 0 {
+        return Ok(Vec::new());
+    }
+    for i in 0..node_count {
+        let row = read_node_row(input, i)?;
+        if i == 0 {
+            if row.parent != -1 {
+                return Err(PlanError::protocol("root-parent-must-be-minus-one"));
+            }
+        } else if row.parent < -1 || row.parent as usize >= node_count {
+            return Err(PlanError::protocol("parent-index-out-of-range"));
+        }
+        if row.style_row as usize >= style_count {
+            return Err(PlanError::protocol("style-row-out-of-range"));
+        }
+        let start = row.child_start as usize;
+        let end = start + row.child_count as usize;
+        if end > input.children.len() {
+            return Err(PlanError::protocol("children-range-out-of-bounds"));
+        }
+        if row.kind > NODE_KIND_TEXT {
+            return Err(PlanError::protocol("unknown-node-kind"));
+        }
+        if row.run_row != RUN_ROW_NONE && row.run_row as usize >= (input.runs.len() / RUN_STRIDE_U32) {
+            return Err(PlanError::protocol("run-row-out-of-range"));
+        }
+        for &child in &input.children[start..end] {
+            if child as usize >= node_count {
+                return Err(PlanError::protocol("child-index-out-of-range"));
+            }
+        }
+    }
+
+    let viewport = input.viewport;
+    if !(viewport.width.is_finite()
+        && viewport.height.is_finite()
+        && viewport.dpr.is_finite()
+        && viewport.scroll_x.is_finite()
+        && viewport.scroll_y.is_finite())
+    {
+        return Err(PlanError::protocol("viewport-non-finite"));
+    }
+
+    let mut walker = Walker {
+        input,
+        node_count,
+        visited: vec![false; node_count],
+        items: Vec::new(),
+    };
+    let root_ctx = WalkCtx {
+        clip_layout: None,
+        opacity: 1.0,
+        parent_style_row: None,
+        parent_rect: None,
+        depth: 0,
+    };
+    walker.visit(0, &root_ctx)?;
+    Ok(walker.items)
+}
+
+/// Serialize one item to its flat f32 output row (stride 72).
+pub fn write_item_row(item: &Item, out: &mut Vec<f32>) {
+    let start = out.len();
+    out.resize(start + ITEM_STRIDE_FLOATS, 0.0);
+    let row = &mut out[start..start + ITEM_STRIDE_FLOATS];
+    let mut set = |offset: usize, value: f64| {
+        row[offset] = out_f32(value);
+    };
+    set(ITEM_OFF_KIND, item.kind);
+    set(ITEM_OFF_ROLE, item.role);
+    set(ITEM_OFF_NODE_ID, item.node_id as f64);
+    for i in 0..4 {
+        set(ITEM_OFF_RECT + i, item.rect[i]);
+    }
+    for i in 0..4 {
+        set(ITEM_OFF_RADIUS + i, item.radius[i]);
+    }
+    for i in 0..4 {
+        set(ITEM_OFF_COLOR + i, item.color[i]);
+    }
+    for i in 0..4 {
+        set(ITEM_OFF_BORDER_COLOR + i, item.border_color[i]);
+    }
+    set(ITEM_OFF_BORDER_WIDTH, item.border_width);
+    match &item.clip_rect {
+        Some(clip) => {
+            set(ITEM_OFF_CLIP_PRESENT, 1.0);
+            for i in 0..4 {
+                set(ITEM_OFF_CLIP_RECT + i, clip[i]);
+            }
+        }
+        None => set(ITEM_OFF_CLIP_PRESENT, 0.0),
+    }
+    match &item.texture_ref {
+        Some(tex_ref) => {
+            set(ITEM_OFF_TEXTURE_REF_PRESENT, 1.0);
+            set(ITEM_OFF_TEXTURE_REF, *tex_ref);
+        }
+        None => set(ITEM_OFF_TEXTURE_REF_PRESENT, 0.0),
+    }
+    set(ITEM_OFF_TEX_PAGE, item.tex_or_atlas_page);
+    match &item.glyph_uvs {
+        Some(uv) => {
+            set(ITEM_OFF_GLYPH_UVS_PRESENT, 1.0);
+            for i in 0..4 {
+                set(ITEM_OFF_GLYPH_UVS + i, uv[i]);
+            }
+        }
+        None => set(ITEM_OFF_GLYPH_UVS_PRESENT, 0.0),
+    }
+    match &item.uv_rect {
+        Some(uv) => {
+            set(ITEM_OFF_UV_RECT_PRESENT, 1.0);
+            for i in 0..4 {
+                set(ITEM_OFF_UV_RECT + i, uv[i]);
+            }
+        }
+        None => set(ITEM_OFF_UV_RECT_PRESENT, 0.0),
+    }
+    set(ITEM_OFF_AUX_HANDLE, item.aux_handle);
+    set(ITEM_OFF_FLAGS, item.flags as f64);
+    set(ITEM_OFF_OPACITY, item.opacity);
+    for i in 0..4 {
+        set(ITEM_OFF_EXTRA + i, item.extra[i]);
+    }
+    match &item.border_widths {
+        Some(bw) => {
+            set(ITEM_OFF_BORDER_WIDTHS_PRESENT, 1.0);
+            for i in 0..4 {
+                set(ITEM_OFF_BORDER_WIDTHS + i, bw[i]);
+            }
+        }
+        None => set(ITEM_OFF_BORDER_WIDTHS_PRESENT, 0.0),
+    }
+    match &item.a_extra {
+        Some(ax) => {
+            set(ITEM_OFF_A_EXTRA_PRESENT, 1.0);
+            for i in 0..4 {
+                set(ITEM_OFF_A_EXTRA + i, ax[i]);
+            }
+        }
+        None => set(ITEM_OFF_A_EXTRA_PRESENT, 0.0),
+    }
+    match item.border_style {
+        Some(code) => {
+            set(ITEM_OFF_BORDER_STYLE_PRESENT, 1.0);
+            set(ITEM_OFF_BORDER_STYLE, code as f64);
+        }
+        None => set(ITEM_OFF_BORDER_STYLE_PRESENT, 0.0),
+    }
+    match &item.text_stroke {
+        Some(stroke) => {
+            set(ITEM_OFF_TEXT_STROKE_PRESENT, 1.0);
+            set(ITEM_OFF_TEXT_STROKE_WIDTH, stroke.width);
+            for i in 0..4 {
+                set(ITEM_OFF_TEXT_STROKE_COLOR + i, stroke.color[i]);
+            }
+        }
+        None => set(ITEM_OFF_TEXT_STROKE_PRESENT, 0.0),
+    }
+    match &item.radius_y {
+        Some(ry) => {
+            set(ITEM_OFF_RADIUS_Y_PRESENT, 1.0);
+            for i in 0..4 {
+                set(ITEM_OFF_RADIUS_Y + i, ry[i]);
+            }
+        }
+        None => set(ITEM_OFF_RADIUS_Y_PRESENT, 0.0),
+    }
+}
