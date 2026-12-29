@@ -8,7 +8,7 @@
 
 import {
   SelectorCompileError,
-  compileSelector,
+  compileSelectorCached,
   normalizeMediaQuery,
   normalizeDeclaration,
 } from './selector-compile.mjs';
@@ -443,7 +443,7 @@ export async function extractRulesFromPage(evaluateFn, options = {}) {
     if (!rawRule || typeof rawRule !== 'object') continue;
     let compiled;
     try {
-      compiled = compileSelector(String(rawRule.selectorText == null ? '' : rawRule.selectorText));
+      compiled = compileSelectorCached(String(rawRule.selectorText == null ? '' : rawRule.selectorText));
     } catch (err) {
       if (err instanceof SelectorCompileError) {
         parseErrors++;

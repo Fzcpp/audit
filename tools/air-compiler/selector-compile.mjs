@@ -1004,6 +1004,29 @@ export function compileSelector(selectorText) {
   return { ast, specificity, key };
 }
 
+// Bounded LRU-free memo (M44 cold-start): bake/extract compile the same
+// selector branch repeatedly (repeated classes, generated rules), and the
+// parse + specificity + serialize triple costs ~all of compileSelector.
+// Viewed results are shared; callers must not mutate `ast`/`specificity`
+// (bake-rules and css-extract only read them, rule-adapter maps into fresh
+// objects). Errors are never cached. Non-string input keeps the legacy
+// `parseSelectorText` TypeError path via compileSelector below.
+const COMPILE_SELECTOR_CACHE_MAX = 4096;
+const compileSelectorCache = new Map();
+export function compileSelectorCacheSize() { return compileSelectorCache.size; }
+export function clearCompileSelectorCache() { compileSelectorCache.clear(); }
+
+/** Cached `compileSelector` (M44): same result shape, shared immutable-by-convention views. */
+export function compileSelectorCached(selectorText) {
+  if (typeof selectorText !== 'string') return compileSelector(selectorText);
+  const cached = compileSelectorCache.get(selectorText);
+  if (cached) return cached;
+  const compiled = compileSelector(selectorText);
+  if (compileSelectorCache.size >= COMPILE_SELECTOR_CACHE_MAX) compileSelectorCache.clear();
+  compileSelectorCache.set(selectorText, compiled);
+  return compiled;
+}
+
 function parseMediaWidthValue(raw) {
   const value = raw.trim().toLowerCase();
   if (value === '0') return 0;

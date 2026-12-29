@@ -73,7 +73,7 @@ import { fileURLToPath } from 'node:url';
 
 import { parseCssTextToRules, splitTopLevelCss } from '../../src/air-assembly/css-text.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
-import { compileSelector } from './selector-compile.mjs';
+import { compileSelectorCached } from './selector-compile.mjs';
 import { mapCompilerSelectorAstToResolverAst } from './rule-adapter.mjs';
 import {
   PRECOMPILED_RULES_VERSION,
@@ -160,7 +160,7 @@ function compileRuleSelectorAst(selectorText, order, diagnostics) {
     let complex = null;
     let compilerFailure = null;
     try {
-      const compiled = compileSelector(branch);
+      const compiled = compileSelectorCached(branch);
       const mapped = mapCompilerSelectorAstToResolverAst(
         { type: 'selectorList', selectors: compiled.ast.selectors },
         branch,
