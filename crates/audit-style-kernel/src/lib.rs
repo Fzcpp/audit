@@ -8,7 +8,9 @@
 //!     computation (`cascade`),
 //!   - StyleRecord v2 128-word emit + typed side tables (`emit`,
 //!     `side_tables`),
-//!   - a prototype wasm ABI (`abi`, namespace `air_style_*`, 0 imports).
+//!   - a prototype wasm ABI (`abi`, namespace `air_style_*`, 0 imports),
+//!   - a safe embedding surface (`core_embed`) for rlib linkage into
+//!     `crates/audit-core` (init/force-link plus session handle helpers).
 //!
 //! Not wired to the runtime. The supported corpus subset and out-of-slice
 //! features are documented in `crates/audit-style-kernel/README.md`.
@@ -17,6 +19,7 @@ pub mod abi;
 pub mod apr1;
 pub mod cascade;
 pub mod contract;
+pub mod core_embed;
 pub mod emit;
 pub mod selector;
 pub mod side_tables;
@@ -36,6 +39,9 @@ pub struct KernelSession {
     pub output: Option<ResolveOutput>,
     pub side_bytes: Vec<u8>,
 }
+
+/// Value returned by `air_style_abi_version()` and `core_embed::abi_version()`.
+pub const ABI_VERSION: u32 = 1;
 
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_BAD_HANDLE: u32 = 10;
