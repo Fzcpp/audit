@@ -225,6 +225,30 @@ function copyToUint8Array(value) {
   return null;
 }
 
+// Zero-copy view over the same bytes (M44 cold-start): used only where the
+// caller must not mutate the result and no ownership transfer is needed.
+// Returns null for non-byte values (arrays included: callers that need a
+// copy keep the copying path).
+function viewToUint8Array(value) {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  return null;
+}
+
+// Byte length without allocating a copy (M44 cold-start). Null when the value
+// is not byte-like; strings are measured by the caller via utf8ByteLength.
+function byteLengthOf(value) {
+  if (typeof value === 'string') return null;
+  if (value instanceof Uint8Array) return value.byteLength;
+  if (value instanceof ArrayBuffer) return value.byteLength;
+  if (ArrayBuffer.isView(value)) return value.byteLength;
+  if (Array.isArray(value)) return value.length;
+  return null;
+}
+
 function utf8Encode(text) {
   const out = [];
   const source = String(text);
@@ -243,6 +267,28 @@ function utf8Encode(text) {
     else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
   }
   return Uint8Array.from(out);
+}
+
+// UTF-8 byte length without allocating the encoded array (M44 cold-start):
+// `enforceScriptByteLimit` only needs the length for the maxBytes check.
+function utf8ByteLength(text) {
+  const source = String(text);
+  let bytes = 0;
+  for (let i = 0; i < source.length; i += 1) {
+    let cp = source.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < source.length) {
+      const low = source.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+        i += 1;
+      }
+    }
+    if (cp < 0x80) bytes += 1;
+    else if (cp < 0x800) bytes += 2;
+    else if (cp < 0x10000) bytes += 3;
+    else bytes += 4;
+  }
+  return bytes;
 }
 
 /**
@@ -347,19 +393,22 @@ export function createResourceLoader(config) {
   // or rejected for another caller's stricter limit. Byte-like results are
   // copied per caller only when the raw value came from the shared in-flight
   // map (`shared === true`), which preserves mutation isolation without
-  // changing the single-caller legacy return value.
+  // changing the single-caller legacy return value. The limit check itself
+  // never allocates a copy (M44 cold-start): lengths are read directly and
+  // only the shared-path isolation copy remains.
   function enforceScriptByteLimit(value, url, meta, shared) {
     const limit = effectiveLoaderMax(meta);
     if (limit === null) return value;
     if (typeof value === 'string') {
-      assertWithinByteLimit(utf8Encode(value).byteLength, url, limit);
+      assertWithinByteLimit(utf8ByteLength(value), url, limit);
       return value;
     }
-    if (isBytesLike(value)) {
-      const copy = copyToUint8Array(value);
-      if (copy) {
-        assertWithinByteLimit(copy.byteLength, url, limit);
-        return shared ? new Uint8Array(copy) : value;
+    const len = byteLengthOf(value);
+    if (len !== null) {
+      assertWithinByteLimit(len, url, limit);
+      if (shared && isBytesLike(value)) {
+        const view = viewToUint8Array(value);
+        return view ? new Uint8Array(view) : value;
       }
     }
     return value;
@@ -1673,6 +1722,15 @@ export function createFontFaceLoader(options = {}) {
 export function resolveDocumentBaseUrl(doc, pageBaseUrl) {
   const base = typeof pageBaseUrl === 'string' && pageBaseUrl.length > 0 ? pageBaseUrl : defaultBaseHref();
   if (!doc) return resolveUrl('', base) || base;
+  // M44 cold-start: single-pass collection scan (see scanBootCollectionNodes).
+  const scanned = scanBootCollectionNodes(doc);
+  if (scanned) {
+    const foundHref = firstBaseHrefOf(scanned.bases);
+    // Legacy propagation preserved: an unresolvable <base href> yields null
+    // here (resolveUrl returns null) rather than silently falling back to
+    // the page base (M44 r2 / P2-2).
+    return foundHref === null ? base : resolveUrl(foundHref, base);
+  }
   let found = null;
   const visit = (node) => {
     if (found !== null || !node) return false;
@@ -1709,11 +1767,106 @@ export function walkDocumentOrder(root, visit) {
   }
 }
 
+// Single forward pass collecting `<base>`/`<style>`/`<link>` elements in
+// document order (M44 cold-start). One recursive traversal (cheaper than the
+// stack walk's push/pop churn and repeated full-tree tag scans) replaces the
+// two walks `collectCssSources` used to pay: `resolveDocumentBaseUrl` (whole
+// tree when no `<base>` exists) plus the CSS walk. Template-content styles
+// ARE included (template children ride `childNodes`, exactly like the legacy
+// walk), so no correctness fallback is needed. Every collected element is
+// stamped with an incrementing walk sequence number (`seq`) so
+// `collectCssSources` can merge the per-tag lists by walk order in O(1) per
+// step: template fragments sort at their `<template>` position, matching the
+// legacy single walk exactly (an ancestor `parentNode` comparison cannot
+// order template children, whose `#fragment` parent chain is disconnected).
+// Returns null for duck-typed docs without a `childNodes` tree so callers
+// keep their legacy paths.
+function scanBootCollectionNodes(doc) {
+  if (!doc || !doc.childNodes) return null;
+  const bases = [];
+  const styles = [];
+  const links = [];
+  let seq = 0;
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      const tag = tagLowerOf(node);
+      if (tag === 'base') bases.push({ node, seq: seq++ });
+      else if (tag === 'style') styles.push({ node, seq: seq++ });
+      else if (tag === 'link') links.push({ node, seq: seq++ });
+    }
+    const kids = node.childNodes;
+    if (kids && kids.length) {
+      for (let i = 0; i < kids.length; i += 1) walk(kids[i]);
+    }
+  };
+  walk(doc);
+  return { bases, styles, links };
+}
+
+function firstBaseHrefOf(bases) {
+  for (let i = 0; i < bases.length; i += 1) {
+    const href = attrOf(bases[i].node, 'href');
+    if (href !== null && href.trim() !== '') return href.trim();
+  }
+  return null;
+}
+
 /**
  * Collect CSS sources in document order.
  * @returns {Array<{kind:'inline', text:string, index:number}|{kind:'external', href:string, url:string, media:string|null, index:number}>}
  */
 export function collectCssSources(doc, pageBaseUrl) {
+  // M44 cold-start: one collection scan resolves the document base and lists
+  // style/link elements in document order; merging the two same-tag lists by
+  // their walk sequence numbers reproduces the legacy single-walk order (and
+  // the legacy `index` numbering, which counts only kept sources) without a
+  // second walk. Duck-typed docs without a `childNodes` tree keep the legacy
+  // walk below.
+  const scanned = scanBootCollectionNodes(doc);
+  if (scanned) {
+    const pageBase = typeof pageBaseUrl === 'string' && pageBaseUrl.length > 0 ? pageBaseUrl : defaultBaseHref();
+    const foundHref = firstBaseHrefOf(scanned.bases);
+    // Legacy propagation preserved (M44 r2 / P2-2): when the winning
+    // <base href> is unresolvable, `resolveDocumentBaseUrl` returns null and
+    // external hrefs resolve against that null (resolveUrl then falls back
+    // to its own default base internally), exactly like the legacy walk.
+    const base = foundHref === null ? pageBase : resolveUrl(foundHref, pageBase);
+    const sources = [];
+    let index = 0;
+    let si = 0;
+    let li = 0;
+    const { styles, links } = scanned;
+    while (si < styles.length || li < links.length) {
+      const styleEntry = si < styles.length ? styles[si] : null;
+      const linkEntry = li < links.length ? links[li] : null;
+      if (linkEntry === null || (styleEntry !== null && styleEntry.seq < linkEntry.seq)) {
+        si += 1;
+        const style = styleEntry.node;
+        const text = typeof style.textContent === 'string' ? style.textContent : '';
+        sources.push({ kind: 'inline', index, text, media: attrOf(style, 'media') });
+        index += 1;
+      } else {
+        li += 1;
+        const link = linkEntry.node;
+        const rel = (attrOf(link, 'rel') || '').toLowerCase().split(/\s+/).filter(Boolean);
+        if (!rel.includes('stylesheet')) continue;
+        if (attrOf(link, 'disabled') !== null) continue;
+        const rawHref = attrOf(link, 'href');
+        if (rawHref === null || rawHref.trim() === '') continue;
+        const href = rawHref.trim();
+        sources.push({
+          kind: 'external',
+          index,
+          href,
+          url: resolveUrl(href, base),
+          media: attrOf(link, 'media'),
+        });
+        index += 1;
+      }
+    }
+    return sources;
+  }
   const base = resolveDocumentBaseUrl(doc, pageBaseUrl);
   const sources = [];
   let index = 0;
