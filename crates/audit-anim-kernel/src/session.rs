@@ -151,14 +151,25 @@ impl KernelSession {
             Ok(n) => n,
             Err(_) => return fail(self, STATUS_INVALID_TREE),
         };
+        let transitions_enabled = flags & SAMPLE_FLAG_TRANSITIONS != 0;
+        // Snapshot the persistent transition registry: any later failure
+        // (style row decode, override application, side-table re-encode)
+        // discards the scratch copy so a failed call mutates nothing but
+        // `last_status`.
+        let mut registry = if transitions_enabled {
+            self.registry.clone()
+        } else {
+            TransitionRegistry::new()
+        };
         if node_list.is_empty() {
             // Empty tree: valid, zero output rows/words.
+            if transitions_enabled {
+                let seen: BTreeSet<i32> = BTreeSet::new();
+                registry.prune_by_node_ids(&seen);
+                self.registry = registry;
+            }
             self.styles_out.clear();
             self.side_tables_out.clear();
-            if flags & SAMPLE_FLAG_TRANSITIONS != 0 {
-                let seen: BTreeSet<i32> = BTreeSet::new();
-                self.registry.prune_by_node_ids(&seen);
-            }
             self.last_status = STATUS_OK;
             return STATUS_OK;
         }
@@ -189,12 +200,12 @@ impl KernelSession {
                     }
                 }
             }
-            if flags & SAMPLE_FLAG_TRANSITIONS != 0 {
+            if transitions_enabled {
                 let computed = capture_computed(&static_style);
                 let records = static_style
                     .animation_ref
                     .map(|r| self.animation_rows[(r - 1) as usize].transitions.as_slice());
-                let advance = self.registry.advance(
+                let advance = registry.advance(
                     (node.node_id, node.pseudo),
                     &computed,
                     records,
@@ -211,8 +222,8 @@ impl KernelSession {
             out_styles.extend_from_slice(&out_row);
             visited.insert(node.node_id);
         }
-        if flags & SAMPLE_FLAG_TRANSITIONS != 0 {
-            self.registry.prune_by_node_ids(&visited);
+        if transitions_enabled {
+            registry.prune_by_node_ids(&visited);
         }
         let side_words: Vec<u32> = if dirty {
             let bytes = match audit_ust1::encode(&out_doc) {
@@ -223,6 +234,9 @@ impl KernelSession {
         } else {
             Vec::new()
         };
+        if transitions_enabled {
+            self.registry = registry;
+        }
         self.styles_out = out_styles;
         self.side_tables_out = side_words;
         self.last_status = STATUS_OK;

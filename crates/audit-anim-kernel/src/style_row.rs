@@ -13,7 +13,9 @@
 //!   - words 89..92 bgColor, 93..96 color, 97..100 borderColor (f32 RGBA);
 //!   - words 101..104 border radius (f32 px);
 //!   - side refs: word 109 shadows, word 110 transforms, word 116 animations
-//!     (1-based row ids into the UST1 tables; 0 and `u32::MAX` = none).
+//!     (1-based row ids into the UST1 tables; 0 and `u32::MAX` = none);
+//!   - rev1 word 125 `transformPctFlags` must match the transforms side row
+//!     word 110 points to (0 when there is no transform ref).
 
 use audit_ust1::{Length, ShadowLayer as UstShadowLayer, TransformRow, Ust1Document};
 
@@ -34,8 +36,12 @@ pub const WORD_BORDER_RADIUS_TL: usize = 101;
 pub const WORD_SHADOW_REF: usize = 109;
 pub const WORD_TRANSFORM_REF: usize = 110;
 pub const WORD_ANIMATIONS_REF: usize = 116;
+pub const WORD_TRANSFORM_PCT_FLAGS: usize = 125;
 
 pub const SIDE_REF_NONE: u32 = u32::MAX;
+pub const TRANSFORM_PCT_FLAGS_MASK: u32 = 0xF;
+pub const TRANSFORM_PCT_TRANSLATE_X: u32 = 1;
+pub const TRANSFORM_PCT_TRANSLATE_Y: u32 = 2;
 pub const KIND_SCALAR_UNSET: u32 = 0;
 pub const KIND_SCALAR_VALUE: u32 = 1;
 pub const UNIT_UNSET: u32 = 0;
@@ -67,6 +73,8 @@ pub struct StyleStatic {
     pub opacity: f64,
     pub transform: [f64; 6],
     pub transform_ref: Option<u32>,
+    pub transform_origin: [Length; 3],
+    pub transform_perspective: Length,
     pub color: [f64; 4],
     pub bg_color: [f64; 4],
     pub border_color: [f64; 4],
@@ -147,6 +155,23 @@ fn clean_matrix(m: [f64; 6]) -> [f64; 6] {
     out
 }
 
+/// Rev1 word 125 `transformPctFlags` expected for a transforms side row:
+/// translate-X bit when `translatePercentX` or `translatePercentCrossX` is
+/// nonzero, translate-Y bit when `translatePercentY` or
+/// `translatePercentCrossY` is nonzero (mirrors JS
+/// `v2Rev1TransformPctFlagsFromRow`).
+pub fn transform_pct_flags_of(row: &TransformRow) -> u32 {
+    let nonzero = |v: f32| v.is_finite() && v != 0.0;
+    let mut flags = 0u32;
+    if nonzero(row.translate_percent_x) || nonzero(row.translate_percent_cross_x) {
+        flags |= TRANSFORM_PCT_TRANSLATE_X;
+    }
+    if nonzero(row.translate_percent_y) || nonzero(row.translate_percent_cross_y) {
+        flags |= TRANSFORM_PCT_TRANSLATE_Y;
+    }
+    flags & TRANSFORM_PCT_FLAGS_MASK
+}
+
 /// Decode the paint/ref subset used by animation and transition sampling.
 /// Fails closed on malformed schema/kind/enum/non-finite values and
 /// out-of-range side refs.
@@ -166,6 +191,9 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
         1 => {
             if row[126] != 0 || row[127] != 0 {
                 return Err(StyleError::new("ReservedWordNonZero"));
+            }
+            if row[WORD_TRANSFORM_PCT_FLAGS] > TRANSFORM_PCT_FLAGS_MASK {
+                return Err(StyleError::new("InvalidTransformPctFlags"));
             }
         }
         _ => return Err(StyleError::new("UnsupportedSchemaRev")),
@@ -233,6 +261,8 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
 
     // Transform side row (word 110): 1-based row id into UST1 transforms.
     let transform_ref = side_ref(row[WORD_TRANSFORM_REF]);
+    let mut transform_origin = [Length::unset(); 3];
+    let mut transform_perspective = Length::unset();
     let transform = match transform_ref {
         None => IDENTITY_MATRIX,
         Some(id) => {
@@ -240,22 +270,30 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
             if id as usize > table.len() {
                 return Err(StyleError::new("TransformRefOutOfRange"));
             }
-            let row = &table[(id - 1) as usize];
+            let trow = &table[(id - 1) as usize];
             let matrix = [
-                row.matrix[0] as f64,
-                row.matrix[1] as f64,
-                row.matrix[2] as f64,
-                row.matrix[3] as f64,
-                row.matrix[4] as f64,
-                row.matrix[5] as f64,
+                trow.matrix[0] as f64,
+                trow.matrix[1] as f64,
+                trow.matrix[2] as f64,
+                trow.matrix[3] as f64,
+                trow.matrix[4] as f64,
+                trow.matrix[5] as f64,
             ];
             if !matrix.iter().all(|v| v.is_finite()) {
                 return Err(StyleError::new("NonFiniteTransform"));
             }
-            let tx = row.translate_percent_x as f64;
-            let ty = row.translate_percent_y as f64;
-            let cx = row.translate_percent_cross_x as f64;
-            let cy = row.translate_percent_cross_y as f64;
+            transform_origin = [trow.origin_x, trow.origin_y, trow.origin_z];
+            transform_perspective = trow.perspective;
+            // Rev1 word 125 must agree with the transforms side row
+            // (production `v2WordsConsistentWithRecord` derives the expected
+            // flags the same way and rejects mismatches).
+            if schema_rev == 1 && row[WORD_TRANSFORM_PCT_FLAGS] != transform_pct_flags_of(trow) {
+                return Err(StyleError::new("TransformPctFlagsMismatch"));
+            }
+            let tx = trow.translate_percent_x as f64;
+            let ty = trow.translate_percent_y as f64;
+            let cx = trow.translate_percent_cross_x as f64;
+            let cy = trow.translate_percent_cross_y as f64;
             // JS normalizeMatrix on a `{matrix, pctW, pctH}` record resolves
             // percentages against an undefined box -> 0 (cleanMatrix only).
             if tx == 0.0 && ty == 0.0 && cx == 0.0 && cy == 0.0 {
@@ -265,6 +303,9 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
             }
         }
     };
+    if schema_rev == 1 && transform_ref.is_none() && row[WORD_TRANSFORM_PCT_FLAGS] != 0 {
+        return Err(StyleError::new("TransformPctFlagsMismatch"));
+    }
 
     // Shadow side row (word 109): split box/text layers by target.
     let shadow_ref = side_ref(row[WORD_SHADOW_REF]);
@@ -310,6 +351,8 @@ pub fn decode_style_row(row: &[u32], doc: &Ust1Document) -> Result<StyleStatic, 
         opacity,
         transform,
         transform_ref,
+        transform_origin,
+        transform_perspective,
         color,
         bg_color,
         border_color,
@@ -390,4 +433,118 @@ pub fn transform_row_from_matrix(matrix: [f64; 6]) -> Result<TransformRow, &'sta
 
 pub fn status_of(_error: &StyleError) -> u32 {
     crate::STATUS_INVALID_STYLE_ROWS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use audit_ust1::{SideTables, Ust1Document};
+
+    fn base_row() -> [u32; 128] {
+        let mut row = [0u32; 128];
+        row[WORD_FONT_SIZE_KIND] = 1;
+        row[WORD_FONT_SIZE_VALUE] = 16.0f32.to_bits();
+        row[WORD_OPACITY_KIND] = 1;
+        row[WORD_OPACITY_VALUE] = 1.0f32.to_bits();
+        row
+    }
+
+    fn doc_with_transform(tx: f32) -> Ust1Document {
+        let mut tables = SideTables::default();
+        tables.transforms.push(TransformRow {
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            origin_x: Length::new(1, 10.0, 0.0),
+            origin_y: Length::new(1, 20.0, 0.0),
+            origin_z: Length::new(1, 3.0, 0.0),
+            translate_percent_x: tx,
+            ..Default::default()
+        });
+        Ust1Document {
+            style_count: 0,
+            strings: Vec::new(),
+            tables,
+        }
+    }
+
+    #[test]
+    fn rev1_transform_pct_flags_validated_against_transform_row() {
+        let doc_pct = doc_with_transform(10.0);
+        let mut row = base_row();
+        row[WORD_SCHEMA_REV] = 1;
+        row[WORD_TRANSFORM_REF] = 1;
+        row[WORD_TRANSFORM_PCT_FLAGS] = TRANSFORM_PCT_TRANSLATE_X;
+        let stat = decode_style_row(&row, &doc_pct).unwrap();
+        assert_eq!(stat.transform_origin[0], Length::new(1, 10.0, 0.0));
+        assert_eq!(stat.transform_origin[1], Length::new(1, 20.0, 0.0));
+        assert_eq!(stat.transform_origin[2], Length::new(1, 3.0, 0.0));
+        assert_eq!(stat.transform_perspective, Length::unset());
+
+        // Missing flag when the transforms row carries pct translate.
+        row[WORD_TRANSFORM_PCT_FLAGS] = 0;
+        assert_eq!(
+            decode_style_row(&row, &doc_pct).unwrap_err().code,
+            "TransformPctFlagsMismatch"
+        );
+        // Mask violation.
+        row[WORD_TRANSFORM_PCT_FLAGS] = 16;
+        assert_eq!(
+            decode_style_row(&row, &doc_pct).unwrap_err().code,
+            "InvalidTransformPctFlags"
+        );
+        // Wrong axis bit.
+        row[WORD_TRANSFORM_PCT_FLAGS] = TRANSFORM_PCT_TRANSLATE_Y;
+        assert_eq!(
+            decode_style_row(&row, &doc_pct).unwrap_err().code,
+            "TransformPctFlagsMismatch"
+        );
+
+        // Nonzero flags without a transform ref.
+        let doc_plain = doc_with_transform(0.0);
+        let mut no_ref = base_row();
+        no_ref[WORD_SCHEMA_REV] = 1;
+        no_ref[WORD_TRANSFORM_PCT_FLAGS] = 1;
+        assert_eq!(
+            decode_style_row(&no_ref, &doc_plain).unwrap_err().code,
+            "TransformPctFlagsMismatch"
+        );
+        // Zero flags with a pct-0 transform row.
+        no_ref[WORD_TRANSFORM_REF] = 1;
+        no_ref[WORD_TRANSFORM_PCT_FLAGS] = 0;
+        assert!(decode_style_row(&no_ref, &doc_plain).is_ok());
+        // Scale bits are mask-valid but never derivable from the row.
+        no_ref[WORD_TRANSFORM_PCT_FLAGS] = 4;
+        assert_eq!(
+            decode_style_row(&no_ref, &doc_plain).unwrap_err().code,
+            "TransformPctFlagsMismatch"
+        );
+
+        // rev0 keeps words 120..127 zero.
+        let mut rev0 = base_row();
+        rev0[WORD_TRANSFORM_PCT_FLAGS] = 1;
+        assert_eq!(
+            decode_style_row(&rev0, &doc_plain).unwrap_err().code,
+            "ReservedWordNonZero"
+        );
+    }
+
+    #[test]
+    fn transform_pct_flags_derivation() {
+        let mut row = TransformRow::default();
+        assert_eq!(transform_pct_flags_of(&row), 0);
+        row.translate_percent_x = -5.0;
+        assert_eq!(transform_pct_flags_of(&row), TRANSFORM_PCT_TRANSLATE_X);
+        row.translate_percent_y = 0.5;
+        assert_eq!(
+            transform_pct_flags_of(&row),
+            TRANSFORM_PCT_TRANSLATE_X | TRANSFORM_PCT_TRANSLATE_Y
+        );
+        let mut row = TransformRow::default();
+        row.translate_percent_cross_y = 1.0;
+        assert_eq!(transform_pct_flags_of(&row), TRANSFORM_PCT_TRANSLATE_Y);
+        // Non-finite coefficients mirror JS finiteOr(..., 0) -> no flag.
+        let mut row = TransformRow::default();
+        row.translate_percent_x = f32::NAN;
+        row.translate_percent_y = f32::INFINITY;
+        assert_eq!(transform_pct_flags_of(&row), 0);
+    }
 }

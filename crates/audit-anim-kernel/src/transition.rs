@@ -554,6 +554,8 @@ mod tests {
             opacity,
             transform: IDENTITY_MATRIX,
             transform_ref: None,
+            transform_origin: [audit_ust1::Length::unset(); 3],
+            transform_perspective: audit_ust1::Length::unset(),
             color,
             bg_color: [0.0, 0.0, 0.0, 0.0],
             border_color: [0.0, 0.0, 0.0, 1.0],

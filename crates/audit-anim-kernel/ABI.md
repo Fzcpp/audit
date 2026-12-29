@@ -32,13 +32,16 @@ Standalone wasm exports: 12 functions + `memory` / `__data_end` /
 | 3 | `STATUS_SIDE_TABLES_NOT_SET` | `sample` before a successful `set_side_tables` |
 | 4 | `STATUS_INVALID_SIDE_TABLES` | UST1 decode/validation failed, canonical stream (header flag bit0 set), semantically invalid `animations` row, or input not re-encodable for output side tables |
 | 5 | `STATUS_INVALID_KEYFRAMES` | KEY1 magic/version/flags/offsets/overlap/refs/UTF-8/duplicates/offset range/declaration syntax invalid |
-| 6 | `STATUS_INVALID_STYLE_ROWS` | 128-word StyleRecord v2 row invalid (schema rev, reserved words, enum/kind, non-finite paint value, out-of-range side ref) |
+| 6 | `STATUS_INVALID_STYLE_ROWS` | 128-word StyleRecord v2 row invalid (schema rev, reserved words, rev1 word 125 mask/row mismatch, enum/kind, non-finite paint value, out-of-range side ref) |
 | 7 | `STATUS_INVALID_TREE` | 8-word AnimNodeRow table invalid (bounds, pseudo, flags/reserved, parent cycle) |
 | 8 | `STATUS_INTERNAL_ERROR` | internal failure (e.g. output UST1 re-encode) |
 
 Mutating calls (`set_side_tables`, `set_keyframes`, `sample`) are atomic: a
 failed call leaves the previous side tables, keyframes, outputs and
 transition registry state untouched and only updates `last_status`.
+`sample` works on a snapshot of the transition registry and commits it only
+after every node row and the output UST1 stream were produced, so a failure in
+a later node (status 6/8) cannot advance tracks started by earlier nodes.
 `air_anim_last_status` returns the last result code; successful calls set it
 to 0.
 
@@ -153,12 +156,25 @@ The kernel reads the paint/ref subset used by sampling:
 | 109 | shadows side-ref (1-based UST1 shadows row; 0 / `0xFFFFFFFF` = none) |
 | 110 | transforms side-ref (1-based UST1 transforms row; 0 / `0xFFFFFFFF` = none) |
 | 116 | animations side-ref (1-based UST1 animations row; 0 / `0xFFFFFFFF` = none) |
+| 125 | rev1 `transformPctFlags` (subset of mask `0xF`; must equal the flags derived from the transforms row word 110 points to, 0 when none) |
 
 Transform side rows resolve to the 6-float matrix (percentage translation
 coefficients resolve against a zero box, exactly like `normalizeMatrix` with
-no box size in `sampleAnimatedStyle`). Shadow side rows split into box/text
+no box size in `sampleAnimatedStyle`). Their static `origin_x/y/z` and
+`perspective` lengths are captured and copied onto the transform rows the
+kernel appends. Shadow side rows split into box/text
 layers by `target` (1 box, 2 text, 3 combined with `boxLayers`/`textLayers`);
 text layers drop fully transparent (alpha ≤ 0) entries.
+
+Rev1 `transformPctFlags` (word 125) is validated fail-closed against the
+transforms side row (`translateX` bit when `translatePercentX` or
+`translatePercentCrossX` is nonzero, `translateY` bit when
+`translatePercentY` or `translatePercentCrossY` is nonzero; 0 without a
+transform ref), mirroring production `v2WordsConsistentWithRecord`. When a
+transform override repoints word 110, word 125 is rewritten to the flags of
+the new row (always 0: kernel-emitted transform rows carry no percentage
+coefficients), so the output row passes production
+`decodeStyleRecordV2Strict` with the derived expected flags.
 
 ## `air_anim_sample` flags and output
 
@@ -178,12 +194,14 @@ Output:
   when no transform/shadow/text-shadow override was applied. Otherwise a
   complete non-canonical UST1 v1 stream (same string pool and tables as the
   input, header flag bit0 clear) with appended `transforms` rows (matrix =
-  sampled matrix, origin/pct unset) and/or `shadows` rows (box layers from
-  the override or the static split; text layers from the override or the
+  sampled matrix, static `origin_x/y/z` + `perspective` copied from the input
+  transform row, percentage coefficients 0) and/or `shadows` rows (box layers
+  from the override or the static split; text layers from the override or the
   static split; target box 1 / text 2 / combined 3; empty box+text sets the
   row ref word 109 to 0) reused when an equal row already exists. The output
   rows' words 109/110 point into this stream (or the untouched input rows
-  when no side-table override occurred).
+  when no side-table override occurred); rev1 output rows keep word 125
+  consistent with the repointed transform row.
 
 ## Transition registry semantics
 
@@ -211,7 +229,9 @@ visit with transitions enabled (`flags` bit1):
    animation shadow mixer with inset-mismatch discrete flip.
 5. Transition overrides apply after (on top of) animation overrides.
 6. After the tree is processed, registry entries whose `node_id` was not
-   visited in this sample are pruned (`pruneUnvisited` by node-id set).
+   visited in this sample are pruned (`pruneUnvisited` by node-id set). The
+   registry snapshot is committed only when the whole sample succeeds; a
+   failed sample leaves it (and all outputs) untouched.
 
 ## Embedding (`core_embed`)
 
@@ -229,8 +249,17 @@ state is thread-local.
   tree, style row, sampling, transitions, ABI, and the reused values parser
   tests).
 - `cargo build --release --target wasm32-unknown-unknown --offline --locked`
-  produces the deterministic standalone `dist/audit_anim_kernel.wasm`
-  (15 exports / 0 imports).
-- M203 delivery provenance: see the `hygiene.test.mjs` output / commit
-  message for the current byte length and sha256 (the hygiene test asserts
-  structural invariants and a 1 MiB ceiling, not a pinned byte size).
+  produces the standalone `dist/audit_anim_kernel.wasm` (15 exports / 0
+  imports) deterministically for a given checkout path: two fresh
+  `CARGO_TARGET_DIR` builds from this worktree are byte-identical.
+  M203 rework r1 provenance: 438,173 B, sha256
+  `f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`.
+- Cross-checkout caveat: building the same source from a different absolute
+  directory produces a different sha256 because (a) `audit-ust1` panic
+  locations embed the absolute source path and (b) cargo's `-C metadata`
+  crate disambiguator hashes the path package id; the export/import surface
+  and behaviour are identical. `RUSTFLAGS="--remap-path-prefix=<repo-root>=/audit"`
+  normalises the embedded path bytes (identical size) but not the cargo
+  metadata hash, so byte-identical verification rebuilds in-place at the
+  same path; the hygiene test asserts structural invariants and a 1 MiB
+  ceiling instead of a pinned sha.

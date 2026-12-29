@@ -8,13 +8,14 @@ use audit_anim_kernel::anim::{
 use audit_anim_kernel::key1::KEY1_MAGIC;
 use audit_anim_kernel::session::{KernelSession, SAMPLE_FLAG_ANIMATIONS, SAMPLE_FLAG_TRANSITIONS};
 use audit_anim_kernel::style_row::{
-    WORD_ANIMATIONS_REF, WORD_OPACITY_KIND, WORD_OPACITY_VALUE, WORD_TRANSFORM_REF,
+    WORD_ANIMATIONS_REF, WORD_OPACITY_KIND, WORD_OPACITY_VALUE, WORD_TRANSFORM_PCT_FLAGS,
+    WORD_TRANSFORM_REF,
 };
 use audit_anim_kernel::{
-    STATUS_OK, STATUS_SIDE_TABLES_NOT_SET,
+    STATUS_INVALID_STYLE_ROWS, STATUS_OK, STATUS_SIDE_TABLES_NOT_SET,
 };
 use audit_ust1::{
-    AnimationEntry, AnimationsRow, SideTables, TransformRow, Ust1Document,
+    AnimationEntry, AnimationsRow, Length, SideTables, TransformRow, Ust1Document,
 };
 
 fn keyframes_blob(strings: &[&str], keyframes: &[(u32, u32, u32)], stops: &[(f32, u32, u32)]) -> Vec<u32> {
@@ -185,6 +186,120 @@ fn transform_override_emits_non_canonical_output_stream() {
     let matrix = decoded.document.tables.transforms[1].matrix;
     assert!((matrix[4] - 20.0).abs() < 1e-4, "tx={}", matrix[4]);
     assert_eq!(decoded.document.strings, doc.strings);
+}
+
+#[test]
+fn failed_multi_node_sample_is_atomic_for_transition_registry() {
+    let mut tables = SideTables::default();
+    tables.animations.push(AnimationsRow {
+        entries: vec![transition_entry(1, 0.4)],
+    });
+    let doc = Ust1Document {
+        style_count: 0,
+        strings: vec!["opacity".to_string()],
+        tables,
+    };
+    let bytes = audit_ust1::encode(&doc).unwrap();
+    let mut session = KernelSession::new();
+    assert_eq!(session.set_side_tables_bytes(&bytes), STATUS_OK);
+    let flags = SAMPLE_FLAG_TRANSITIONS;
+    let nodes = [node_row(1, 0), node_row(2, 1)].concat();
+    let row_hi = style_row(1.0, 1, 0);
+    let row_lo = style_row(0.0, 1, 0);
+    // t=0: both nodes (opacity 1) establish baselines.
+    assert_eq!(session.sample(0.0, &[row_hi, row_hi].concat(), &nodes, flags), STATUS_OK);
+    assert_eq!(session.registry().len(), 2);
+    // t=100: node1 changes to opacity 0 (would start a track); node2's row has
+    // schema rev 2 -> status 6. The failed call must not advance the registry.
+    let mut bad_row2 = row_hi;
+    bad_row2[0] = 2;
+    assert_eq!(
+        session.sample(100.0, &[row_lo, bad_row2].concat(), &nodes, flags),
+        STATUS_INVALID_STYLE_ROWS
+    );
+    assert_eq!(session.last_status(), STATUS_INVALID_STYLE_ROWS);
+    // Previous outputs (baseline frame) stay intact.
+    assert_eq!(session.styles_count(), 2);
+    assert_eq!(f32::from_bits(session.styles_out()[WORD_OPACITY_VALUE]), 1.0);
+    // t=300: valid frame. If the failed call had been non-atomic, node1's track
+    // would have started at t=100 and elapsed 200/400 would yield 0.5 here;
+    // atomic behaviour keeps the baseline 1.0 and starts the track at t=300.
+    assert_eq!(
+        session.sample(300.0, &[row_lo, row_hi].concat(), &nodes, flags),
+        STATUS_OK
+    );
+    let op1 = f32::from_bits(session.styles_out()[WORD_OPACITY_VALUE]);
+    assert!((op1 - 1.0).abs() < 1e-6, "node1 opacity at t=300 = {op1}");
+    // t=500: elapsed 200/400 of the track started at t=300 -> 0.5.
+    assert_eq!(
+        session.sample(500.0, &[row_lo, row_hi].concat(), &nodes, flags),
+        STATUS_OK
+    );
+    let op2 = f32::from_bits(session.styles_out()[WORD_OPACITY_VALUE]);
+    assert!((op2 - 0.5).abs() < 1e-6, "node1 opacity at t=500 = {op2}");
+}
+
+#[test]
+fn rev1_transform_override_clears_pct_flags_and_preserves_origin() {
+    let mut tables = SideTables::default();
+    tables.animations.push(AnimationsRow {
+        entries: vec![animation_entry(1)],
+    });
+    let origin_x = Length::new(1, 10.0, 0.0);
+    let origin_y = Length::new(1, 20.0, 0.0);
+    let origin_z = Length::new(1, 3.0, 0.0);
+    let perspective = Length::new(1, 100.0, 0.0);
+    tables.transforms.push(TransformRow {
+        matrix: [1.0, 0.0, 0.0, 1.0, 4.0, 0.0],
+        origin_x,
+        origin_y,
+        origin_z,
+        translate_percent_x: 10.0,
+        translate_percent_y: 0.0,
+        translate_percent_cross_x: 0.0,
+        translate_percent_cross_y: 0.0,
+        perspective,
+    });
+    let doc = Ust1Document {
+        style_count: 0,
+        strings: vec!["mv".to_string()],
+        tables,
+    };
+    let bytes = audit_ust1::encode(&doc).unwrap();
+    let kf = keyframes_blob(
+        &["mv", "transform: translateX(0px)", "transform: translateX(40px)"],
+        &[(1, 0, 2)],
+        &[(0.0, 2, 0), (1.0, 3, 0)],
+    );
+    let mut session = KernelSession::new();
+    assert_eq!(session.set_side_tables_bytes(&bytes), STATUS_OK);
+    assert_eq!(session.set_keyframes_words(&kf), STATUS_OK);
+    let mut row = style_row(1.0, 1, 1);
+    row[0] = 1; // schema rev 1
+    row[WORD_TRANSFORM_PCT_FLAGS] = 1; // translateX pct flag (tx = 10)
+    let node = node_row(1, 0);
+    assert_eq!(session.sample(500.0, &row, &node, SAMPLE_FLAG_ANIMATIONS), STATUS_OK);
+    let out = session.styles_out();
+    assert_eq!(out[WORD_TRANSFORM_REF], 2, "appended transform row id");
+    assert_eq!(out[WORD_TRANSFORM_PCT_FLAGS], 0, "pct flags follow the new pct-0 row");
+    let out_bytes = audit_anim_kernel::output::words_to_bytes(session.side_tables_out());
+    let decoded = audit_ust1::decode_with_header(&out_bytes).unwrap();
+    let appended = &decoded.document.tables.transforms[1];
+    assert_eq!(appended.translate_percent_x, 0.0);
+    assert_eq!(appended.translate_percent_y, 0.0);
+    assert_eq!(appended.translate_percent_cross_x, 0.0);
+    assert_eq!(appended.translate_percent_cross_y, 0.0);
+    assert_eq!(appended.origin_x, origin_x);
+    assert_eq!(appended.origin_y, origin_y);
+    assert_eq!(appended.origin_z, origin_z);
+    assert_eq!(appended.perspective, perspective);
+    // A mismatched rev1 pct flags word is rejected fail-closed.
+    let mut bad = row;
+    bad[WORD_TRANSFORM_PCT_FLAGS] = 0;
+    assert_eq!(
+        session.sample(500.0, &bad, &node, SAMPLE_FLAG_ANIMATIONS),
+        STATUS_INVALID_STYLE_ROWS
+    );
 }
 
 #[test]

@@ -13,13 +13,15 @@
 //! non-canonical UST1 v1 stream: a copy of the input document with the
 //! appended transform/shadow rows, valid for `air_render_set_side_tables`.
 
-use audit_ust1::{Length, ShadowLayer as UstShadowLayer, ShadowsRow, Ust1Document};
+use audit_ust1::{ShadowLayer as UstShadowLayer, ShadowsRow, Ust1Document};
 
 use crate::sample::AnimOverrides;
 use crate::style_row::{
-    RuntimeShadowLayer, StyleStatic, TextShadowLayer, WORD_BACKGROUND_COLOR_R, WORD_BORDER_COLOR_R,
-    WORD_BORDER_RADIUS_TL, WORD_BORDER_STYLE, WORD_BORDER_TOP_WIDTH_UNIT, WORD_COLOR_R,
-    WORD_OPACITY_KIND, WORD_OPACITY_VALUE, WORD_SHADOW_REF, WORD_TRANSFORM_REF, WORD_VISIBILITY,
+    transform_pct_flags_of, RuntimeShadowLayer, StyleStatic, TextShadowLayer,
+    WORD_BACKGROUND_COLOR_R, WORD_BORDER_COLOR_R, WORD_BORDER_RADIUS_TL, WORD_BORDER_STYLE,
+    WORD_BORDER_TOP_WIDTH_UNIT, WORD_COLOR_R, WORD_OPACITY_KIND, WORD_OPACITY_VALUE,
+    WORD_SCHEMA_REV, WORD_SHADOW_REF, WORD_TRANSFORM_PCT_FLAGS, WORD_TRANSFORM_REF,
+    WORD_VISIBILITY,
 };
 
 pub const SHADOW_TARGET_BOX: u32 = 1;
@@ -69,21 +71,30 @@ fn write_color(out: &mut [u32; 128], start: usize, color: [f64; 4]) -> Result<()
     Ok(())
 }
 
-fn append_transform_row(doc: &mut Ust1Document, matrix: [f64; 6]) -> Result<u32, &'static str> {
+/// Append (or reuse an equal) transforms row for a sampled matrix. The
+/// static `transform-origin` / `perspective` of the input transform row are
+/// preserved (production `sampleAnimatedStyle` only overrides the matrix);
+/// percentage translation coefficients stay 0 because the sampled matrix is
+/// already percentage-resolved.
+fn append_transform_row(
+    doc: &mut Ust1Document,
+    matrix: [f64; 6],
+    static_style: &StyleStatic,
+) -> Result<u32, &'static str> {
     let mut m = [0.0f32; 6];
     for i in 0..6 {
         m[i] = f32_value(matrix[i])?;
     }
     let candidate = audit_ust1::TransformRow {
         matrix: m,
-        origin_x: Length::unset(),
-        origin_y: Length::unset(),
-        origin_z: Length::unset(),
+        origin_x: static_style.transform_origin[0],
+        origin_y: static_style.transform_origin[1],
+        origin_z: static_style.transform_origin[2],
         translate_percent_x: 0.0,
         translate_percent_y: 0.0,
         translate_percent_cross_x: 0.0,
         translate_percent_cross_y: 0.0,
-        perspective: Length::unset(),
+        perspective: static_style.transform_perspective,
     };
     if let Some(pos) = doc.tables.transforms.iter().position(|r| *r == candidate) {
         return Ok((pos + 1) as u32);
@@ -183,8 +194,14 @@ pub fn apply_overrides(
         out[WORD_OPACITY_VALUE] = f32_word(clamp01(v))?;
     }
     if let Some(matrix) = overrides.transform {
-        let idx = append_transform_row(doc, matrix)?;
+        let idx = append_transform_row(doc, matrix, static_style)?;
         out[WORD_TRANSFORM_REF] = idx;
+        if out[WORD_SCHEMA_REV] == 1 {
+            // Rev1 word 125 must match the transform row word 110 now points
+            // to; kernel-emitted rows carry pct 0 -> flags 0.
+            out[WORD_TRANSFORM_PCT_FLAGS] =
+                transform_pct_flags_of(&doc.tables.transforms[(idx - 1) as usize]);
+        }
         *dirty = true;
     }
     if let Some(c) = overrides.color {

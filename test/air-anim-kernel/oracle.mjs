@@ -17,7 +17,8 @@ import {
   SIDE_V2_STEPS_POSITION,
 } from '../../src/air-contracts/style-side-tables-core.mjs';
 import { sampleAnimatedStyle, createTransitionRegistry } from '../../src/air-runtime/render-plan.mjs';
-import { f32OfWord, SIDE_REF_NONE } from './wasm.mjs';
+import { decodeStyleRecordV2Strict } from '../../src/air-contracts/style-record-v2.mjs';
+import { f32OfWord, SIDE_REF_NONE, transformPctFlagsFromRow } from './wasm.mjs';
 
 const clamp01 = (v) => (v < 0 ? 0 : (v > 1 ? 1 : v));
 const finiteOr = (v, fallback) => (Number.isFinite(v) ? v : fallback);
@@ -372,6 +373,33 @@ export function runJsVisitWithKeyframes({
 }
 
 export { createTransitionRegistry, sampleAnimatedStyle };
+
+/**
+ * Validate a 128-word StyleRecord v2 row through the production contract
+ * decoder (`decodeStyleRecordV2Strict`), deriving `expectedTransformPctFlags`
+ * from the transforms side row word 110 points to exactly like production
+ * `v2WordsConsistentWithRecord`. Rev0 rows only check reserved words zero.
+ */
+export function assertStrictDecode(assert, row, tables, label = '') {
+  const words = row instanceof Uint32Array ? row : Uint32Array.from(row);
+  const schemaRev = words[0] >>> 0;
+  if (schemaRev === 0) {
+    const decoded = decodeStyleRecordV2Strict(words);
+    assert.equal(decoded.transformPctFlags, 0, `${label} rev0 transformPctFlags`);
+    return decoded;
+  }
+  const transformRef = words[110] >>> 0;
+  let expected = null;
+  if (tables && Array.isArray(tables.transforms)) {
+    expected = transformRef === 0
+      ? 0
+      : transformPctFlagsFromRow(tables.transforms[transformRef - 1]);
+  }
+  return decodeStyleRecordV2Strict(
+    words,
+    expected === null ? undefined : { expectedTransformPctFlags: expected },
+  );
+}
 
 // ---------------------------------------------------------------------------
 // Comparison helpers

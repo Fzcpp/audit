@@ -48,7 +48,7 @@ function walk(dir, out = []) {
 test('committed wasm dist: exact 12-function surface, 0 imports, size budget', () => {
   assert.ok(existsSync(WASM_PATH), 'dist/audit_anim_kernel.wasm exists');
   const bytes = readFileSync(WASM_PATH);
-  // Budget ceiling (actual ~434 KB at M203 delivery); wasm growth inside the
+  // Budget ceiling (actual ~438 KB at M203 rework r1); wasm growth inside the
   // budget is normal — this is a structural ceiling, not a size pin.
   assert.ok(bytes.length <= 1024 * 1024, `wasm size ${bytes.length} within 1 MiB budget`);
   assert.ok(bytes.length > 1024);

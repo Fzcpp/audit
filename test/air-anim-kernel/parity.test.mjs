@@ -37,7 +37,12 @@ import {
   createTransitionRegistry,
   assertSampleMatches,
   decodeStatic,
+  assertStrictDecode,
 } from './oracle.mjs';
+import {
+  decodeStyleRecordV2Strict,
+  STYLE_V2_REV1_TRANSFORM_PCT,
+} from '../../src/air-contracts/style-record-v2.mjs';
 
 function parseDeclString(text) {
   const out = {};
@@ -92,6 +97,7 @@ async function checkOne({
     assert.equal(res.lastStatus, 0);
     const decoded = decodeUst1Doc(bytes);
     const tables = outputTables(decoded, res.sideWords).tables;
+    assertStrictDecode(assert, res.rows[0], tables, `strict ${prefix}`);
     const actual = decodeSampleRow(res.rows[0], tables);
     const js = runJsVisitWithKeyframes({
       row: styleRow,
@@ -932,6 +938,165 @@ test('flags and pass-through: disabled flags leave rows identical; rev1 rows pas
     res = kernel.sample(handle, 123, concatRows([plain]), concatRows([makeNodeRow({ nodeId: 3 })]), 3);
     assert.equal(res.status, 0);
     assert.deepEqual(Array.from(res.rows[0]), Array.from(plain));
+  } finally {
+    kernel.freeSession(handle);
+  }
+});
+
+test('rev1 transformPctFlags (word 125) cleared on transform override; output strict-decodes', async () => {
+  const kernel = await kernelFixture();
+  const pool = makeStringPool();
+  const doc = {
+    animations: [{ entries: [animationEntry(pool, { name: 'mv', duration: 1, timing: 'linear' })] }],
+    transforms: [transformRow([1, 0, 0, 1, 10, 0], { x: 10 })],
+    strings: pool.strings,
+  };
+  const keyframes = [
+    { name: 'mv', frames: [
+      { offset: 0, declarations: { transform: 'translateX(0px)' } },
+      { offset: 1, declarations: { transform: 'translateX(40px)' } },
+    ] },
+  ];
+  const row = makeStyleRow({
+    schemaRev: 1, transformRef: 1, animationsRef: 1,
+    transformPctFlags: STYLE_V2_REV1_TRANSFORM_PCT.translateX,
+  });
+  // Input row agrees with its pct transform row and production-decodes.
+  assert.doesNotThrow(() => decodeStyleRecordV2Strict(row, { expectedTransformPctFlags: 1 }));
+  const bytes = encodeUst1Doc(doc);
+  const handle = kernel.newSession();
+  try {
+    assert.equal(kernel.setSideTablesBytes(handle, bytes), 0);
+    assert.equal(kernel.setKeyframes(handle, encodeKey1({ keyframes })), 0);
+    const res = kernel.sample(handle, 500, concatRows([row]), concatRows([makeNodeRow({ nodeId: 1 })]), 1);
+    assert.equal(res.status, 0);
+    const decoded = decodeUst1Doc(bytes);
+    const outTables = outputTables(decoded, res.sideWords).tables;
+    const outRow = res.rows[0];
+    assert.equal(outRow[110], 2, 'transform row appended');
+    const appended = outTables.transforms[1];
+    assert.equal(appended.translatePercentX || 0, 0);
+    assert.equal(outRow[125], 0, 'rev1 word 125 follows the pct-0 row');
+    // Production strict decoder accepts the output row with expected flags 0.
+    const strict = decodeStyleRecordV2Strict(outRow, { expectedTransformPctFlags: 0 });
+    assert.equal(strict.transformPctFlags, 0);
+    assertStrictDecode(assert, outRow, outTables, 'rev1 animation override');
+    const sampled = decodeSampleRow(outRow, outTables);
+    assert.ok(Math.abs(sampled.transform[4] - 20) < 1e-4, `tx ${sampled.transform[4]}`);
+  } finally {
+    kernel.freeSession(handle);
+  }
+
+  // Transition transform override path (flags=2, rev1 rows).
+  const pool2 = makeStringPool();
+  const originExtras = {
+    originX: { unit: 1, value: 12 },
+    originY: { unit: 1, value: 8 },
+    originZ: { unit: 1, value: 2 },
+    perspective: { unit: 1, value: 100 },
+  };
+  const doc2 = {
+    animations: [{ entries: [transitionEntry(pool2, { property: 'transform', duration: 0.4, timing: 'linear' })] }],
+    transforms: [
+      transformRow([1, 0, 0, 1, 0, 0], { x: 10 }, originExtras),
+      transformRow([1, 0, 0, 1, 40, 0], {}, originExtras),
+    ],
+    strings: pool2.strings,
+  };
+  const bytes2 = encodeUst1Doc(doc2);
+  const handle2 = kernel.newSession();
+  try {
+    assert.equal(kernel.setSideTablesBytes(handle2, bytes2), 0);
+    const decoded2 = decodeUst1Doc(bytes2);
+    const rowA = makeStyleRow({
+      schemaRev: 1, transformRef: 1, animationsRef: 1,
+      transformPctFlags: STYLE_V2_REV1_TRANSFORM_PCT.translateX,
+    });
+    const rowB = makeStyleRow({ schemaRev: 1, transformRef: 2, animationsRef: 1, transformPctFlags: 0 });
+    const node = concatRows([makeNodeRow({ nodeId: 5 })]);
+    let res = kernel.sample(handle2, 0, concatRows([rowA]), node, 2);
+    assert.equal(res.status, 0);
+    assert.equal(res.rows[0][125], 1, 'baseline row keeps its matching pct flags');
+    assertStrictDecode(assert, res.rows[0], decoded2.tables, 'rev1 transition baseline');
+    res = kernel.sample(handle2, 100, concatRows([rowB]), node, 2); // track starts (from identity)
+    assert.equal(res.status, 0);
+    res = kernel.sample(handle2, 300, concatRows([rowB]), node, 2); // elapsed 200/400 -> tx 20
+    assert.equal(res.status, 0);
+    const outTables2 = outputTables(decoded2, res.sideWords).tables;
+    const outRow2 = res.rows[0];
+    assert.ok(outRow2[110] > 2, `transition override appends a pct-0 transform row (ref ${outRow2[110]})`);
+    assert.equal(outRow2[125], 0, 'rev1 word 125 follows the pct-0 row');
+    const appended2 = outTables2.transforms[outRow2[110] - 1];
+    assert.equal(appended2.translatePercentX || 0, 0);
+    assert.ok(Math.abs(appended2.matrix[4] - 20) < 1e-4, `tx ${appended2.matrix[4]}`);
+    assert.deepEqual(appended2.originX, { value: 12, unit: 1 });
+    assert.deepEqual(appended2.originY, { value: 8, unit: 1 });
+    assert.deepEqual(appended2.originZ, { value: 2, unit: 1 });
+    assert.deepEqual(appended2.perspective, { value: 100, unit: 1 });
+    assertStrictDecode(assert, outRow2, outTables2, 'rev1 transition override');
+    const strict2 = decodeStyleRecordV2Strict(outRow2, { expectedTransformPctFlags: 0 });
+    assert.equal(strict2.transformPctFlags, 0);
+  } finally {
+    kernel.freeSession(handle2);
+  }
+});
+
+test('appended transform row preserves static transform-origin/perspective; reuse compares them', async () => {
+  const kernel = await kernelFixture();
+  const originA = {
+    originX: { unit: 1, value: 10 },
+    originY: { unit: 1, value: 20 },
+    originZ: { unit: 1, value: 3 },
+    perspective: { unit: 1, value: 100 },
+  };
+  const originB = {
+    originX: { unit: 1, value: 99 },
+    originY: { unit: 1, value: 20 },
+    originZ: { unit: 1, value: 3 },
+    perspective: { unit: 1, value: 100 },
+  };
+  const pool = makeStringPool();
+  const doc = {
+    animations: [{ entries: [animationEntry(pool, { name: 'mv', duration: 1, timing: 'linear' })] }],
+    transforms: [
+      transformRow([1, 0, 0, 1, 4, 0], { x: 10 }, originA),
+      transformRow([1, 0, 0, 1, 20, 0], {}, originA),
+      transformRow([1, 0, 0, 1, 20, 0], {}, originB),
+    ],
+    strings: pool.strings,
+  };
+  const keyframes = [
+    { name: 'mv', frames: [
+      { offset: 0, declarations: { transform: 'translateX(0px)' } },
+      { offset: 1, declarations: { transform: 'translateX(40px)' } },
+    ] },
+  ];
+  const row = makeStyleRow({
+    schemaRev: 1, transformRef: 1, animationsRef: 1,
+    transformPctFlags: STYLE_V2_REV1_TRANSFORM_PCT.translateX,
+  });
+  const bytes = encodeUst1Doc(doc);
+  const handle = kernel.newSession();
+  try {
+    assert.equal(kernel.setSideTablesBytes(handle, bytes), 0);
+    assert.equal(kernel.setKeyframes(handle, encodeKey1({ keyframes })), 0);
+    const res = kernel.sample(handle, 500, concatRows([row]), concatRows([makeNodeRow({ nodeId: 1 })]), 1);
+    assert.equal(res.status, 0);
+    const decoded = decodeUst1Doc(bytes);
+    const outTables = outputTables(decoded, res.sideWords).tables;
+    const outRow = res.rows[0];
+    // Candidate matrix tx=20 with origin A equals row 2; a candidate that
+    // ignored origin would not match row 2 (origin A) or row 3 (origin B).
+    assert.equal(outRow[110], 2, 'reused transform row with the same origin');
+    const reused = outTables.transforms[1];
+    assert.equal(reused.translatePercentX || 0, 0);
+    assert.ok(Math.abs(reused.matrix[4] - 20) < 1e-4);
+    assert.deepEqual(reused.originX, { value: 10, unit: 1 });
+    assert.deepEqual(reused.originY, { value: 20, unit: 1 });
+    assert.deepEqual(reused.originZ, { value: 3, unit: 1 });
+    assert.deepEqual(reused.perspective, { value: 100, unit: 1 });
+    assert.equal(outRow[125], 0);
+    assertStrictDecode(assert, outRow, outTables, 'origin reuse');
   } finally {
     kernel.freeSession(handle);
   }

@@ -14,6 +14,7 @@ import {
   encodeKey1,
   makeStringPool,
   animationEntry,
+  transformRow,
   encodeUst1Doc,
   decodeUst1Doc,
   makeStyleRow,
@@ -261,6 +262,9 @@ test('AnimNodeRow, style row and argument negative matrix', async () => {
       ['transformRef out of range', (r) => { r[110] = 99; }],
       ['shadowRef out of range', (r) => { r[109] = 99; }],
       ['animationsRef out of range', (r) => { r[116] = 99; }],
+      ['rev1 pct flags without transform ref', (r) => { r[0] = 1; r[125] = 1; }],
+      ['rev1 pct flags outside mask', (r) => { r[0] = 1; r[125] = 16; }],
+      ['rev1 pct flags scale bit mismatch', (r) => { r[0] = 1; r[125] = 4; }],
     ];
     for (const [name, fn] of styleCases) {
       const badRow = makeStyleRow({ animationsRef: 1 });
@@ -274,6 +278,34 @@ test('AnimNodeRow, style row and argument negative matrix', async () => {
       const rev1 = makeStyleRow({ schemaRev: 1, animationsRef: 1 });
       rev1[126] = 1;
       assert.equal(kernel.sample(handle, 0, concatRows([rev1]), concatRows([makeNodeRow({ nodeId: 1 })]), 1).status, STATUS_INVALID_STYLE_ROWS);
+    }
+    // rev1 word 125 must match the transform row word 110 points to.
+    {
+      const poolT = makeStringPool();
+      const docT = {
+        animations: [{ entries: [animationEntry(poolT, { name: 'fade', duration: 1 })] }],
+        transforms: [transformRow([1, 0, 0, 1, 0, 0], { x: 10 })],
+        strings: poolT.strings,
+      };
+      const h = kernel.newSession();
+      try {
+        assert.equal(kernel.setSideTablesBytes(h, encodeUst1Doc(docT)), STATUS_OK);
+        const good = makeStyleRow({ schemaRev: 1, transformRef: 1, transformPctFlags: 1 });
+        assert.equal(
+          kernel.sample(h, 0, concatRows([good]), concatRows([makeNodeRow({ nodeId: 1 })]), 0).status,
+          STATUS_OK,
+        );
+        for (const flags of [0, 2, 4, 15]) {
+          const bad = makeStyleRow({ schemaRev: 1, transformRef: 1, transformPctFlags: flags });
+          assert.equal(
+            kernel.sample(h, 0, concatRows([bad]), concatRows([makeNodeRow({ nodeId: 1 })]), 0).status,
+            STATUS_INVALID_STYLE_ROWS,
+            `expected flags mismatch for word 125=${flags}`,
+          );
+        }
+      } finally {
+        kernel.freeSession(h);
+      }
     }
 
     // --- argument negatives (2) ---
@@ -462,6 +494,57 @@ function makeTransition(pool) {
     easingStops: [],
   };
 }
+
+test('failed multi-node sample leaves the transition registry and outputs untouched (atomicity)', async () => {
+  const kernel = await setupKernel();
+  const pool = makeStringPool();
+  const doc = {
+    animations: [{ entries: [makeTransition(pool)] }],
+    strings: pool.strings,
+  };
+  const handle = kernel.newSession();
+  try {
+    assert.equal(kernel.setSideTablesDoc(handle, doc), STATUS_OK);
+    const decoded = decodeUst1Doc(encodeUst1Doc(doc));
+    const inputTables = decoded.tables;
+    const nodes = concatRows([
+      makeNodeRow({ nodeId: 1, styleRow: 0 }),
+      makeNodeRow({ nodeId: 2, styleRow: 1 }),
+    ]);
+    const rowHi = makeStyleRow({ opacity: 1, animationsRef: 1 });
+    const rowLo = makeStyleRow({ opacity: 0, animationsRef: 1 });
+    // t=0: baselines for both nodes.
+    let res = kernel.sample(handle, 0, concatRows([rowHi, rowHi]), nodes, 2);
+    assert.equal(res.status, STATUS_OK);
+    assert.ok(Math.abs(decodeSampleRow(res.rows[0], inputTables).opacity - 1) < 1e-6);
+    // t=100: node1 changes to opacity 0 (would start a track); node2's style
+    // row has schema rev 2 -> status 6. The failed call must not advance the
+    // persistent registry nor replace outputs.
+    const badRow2 = makeStyleRow({ opacity: 1, animationsRef: 1 });
+    badRow2[0] = 2;
+    res = kernel.sample(handle, 100, concatRows([rowLo, badRow2]), nodes, 2);
+    assert.equal(res.status, STATUS_INVALID_STYLE_ROWS);
+    assert.equal(res.lastStatus, STATUS_INVALID_STYLE_ROWS);
+    assert.equal(kernel.exports.air_anim_styles_count(handle), 2, 'previous output rows retained');
+    const retainedPtr = kernel.exports.air_anim_styles_ptr(handle);
+    const retained = new Uint32Array(kernel.exports.memory.buffer, retainedPtr, 128).slice();
+    assert.ok(Math.abs(decodeSampleRow(retained, inputTables).opacity - 1) < 1e-6, 'previous output values retained');
+    // t=300: valid frame. Atomic failure means node1's track starts at t=300
+    // (elapsed 0 -> from=1); a non-atomic call started it at t=100 and would
+    // return 0.5 here.
+    res = kernel.sample(handle, 300, concatRows([rowLo, rowHi]), nodes, 2);
+    assert.equal(res.status, STATUS_OK);
+    let opacity = decodeSampleRow(res.rows[0], outputTables(decoded, res.sideWords).tables).opacity;
+    assert.ok(Math.abs(opacity - 1) < 1e-6, `t=300 opacity ${opacity}`);
+    // t=500: elapsed 200/400 of the track started at t=300 -> 0.5.
+    res = kernel.sample(handle, 500, concatRows([rowLo, rowHi]), nodes, 2);
+    assert.equal(res.status, STATUS_OK);
+    opacity = decodeSampleRow(res.rows[0], outputTables(decoded, res.sideWords).tables).opacity;
+    assert.ok(Math.abs(opacity - 0.5) < 1e-6, `t=500 opacity ${opacity}`);
+  } finally {
+    kernel.freeSession(handle);
+  }
+});
 
 test('input staging: zero bytes returns a valid pointer; cap enforced', async () => {
   const kernel = await setupKernel();

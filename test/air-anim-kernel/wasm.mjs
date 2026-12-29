@@ -369,19 +369,40 @@ export function transitionEntry(pool, opts) {
   };
 }
 
-export function transformRow(matrix, pct = {}) {
-  const unset = () => ({ unit: 0, value: 0, pxTerm: 0 });
+export function transformRow(matrix, pct = {}, extras = {}) {
+  const unset = { unit: 0, value: 0, pxTerm: 0 };
+  const asLength = (v) => (v === undefined || v === null ? unset : { pxTerm: 0, ...v });
   return {
     matrix: matrix.map((v) => Math.fround(v)),
-    originX: unset(),
-    originY: unset(),
-    originZ: unset(),
+    originX: asLength(extras.originX),
+    originY: asLength(extras.originY),
+    originZ: asLength(extras.originZ),
     translatePercentX: Math.fround(pct.x || 0),
     translatePercentY: Math.fround(pct.y || 0),
     translatePercentCrossX: Math.fround(pct.crossX || 0),
     translatePercentCrossY: Math.fround(pct.crossY || 0),
-    perspective: unset(),
+    perspective: asLength(extras.perspective),
   };
+}
+
+/** Rev1 word 125 transformPctFlags derived from one transforms side row
+ * (mirrors production `v2Rev1TransformPctFlagsFromRow`). */
+export function transformPctFlagsFromRow(row) {
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return null;
+  const matrix = row.matrix;
+  if (!Array.isArray(matrix) || matrix.length !== 6) return null;
+  for (let i = 0; i < 6; i += 1) {
+    if (!Number.isFinite(Number(matrix[i]))) return null;
+  }
+  const finiteOr = (v, fallback) => (Number.isFinite(v) ? v : fallback);
+  const tx = finiteOr(Number(row.translatePercentX), 0);
+  const ty = finiteOr(Number(row.translatePercentY), 0);
+  const cx = finiteOr(Number(row.translatePercentCrossX), 0);
+  const cy = finiteOr(Number(row.translatePercentCrossY), 0);
+  let flags = 0;
+  if (tx !== 0 || cx !== 0) flags |= 1;
+  if (ty !== 0 || cy !== 0) flags |= 2;
+  return flags & 15;
 }
 
 export function shadowLayer({ x = 0, y = 0, blur = 0, spread = 0, color = [0, 0, 0, 0.5], inset = false }) {
@@ -437,6 +458,7 @@ export function makeStyleRow(opts = {}) {
     shadowRef = 0,
     transformRef = 0,
     animationsRef = 0,
+    transformPctFlags = 0,
   } = opts;
   const row = new Uint32Array(128);
   row[0] = schemaRev;
@@ -462,6 +484,7 @@ export function makeStyleRow(opts = {}) {
   row[109] = shadowRef >>> 0;
   row[110] = transformRef >>> 0;
   row[116] = animationsRef >>> 0;
+  if (schemaRev === 1) row[125] = transformPctFlags >>> 0;
   return row;
 }
 
