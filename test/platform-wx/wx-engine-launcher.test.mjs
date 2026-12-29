@@ -507,10 +507,12 @@ test('M1491 real engine bundle launcher: loads audit-engine + audit-wasm, prewar
     assert.ok(text.includes('[audit-wx-build] subpackage loaded: audit-engine'));
     assert.ok(text.includes('[audit-wx-build] subpackage loaded: audit-wasm'));
     assert.ok(text.includes('[audit-wx-build] subpackage loaded: audit-smoke'));
-    // No packaged font in this synthetic probe package -> AIR1 boot fails closed honestly.
+    // No baked font.faf1 in this synthetic probe package -> AIR1 boot fails
+    // closed at the entry gate (legacy .ttf font source path removed).
     const airErrors = logs.filter((l) => l.level === 'error' && l.text.includes('air boot failed game=audit-smoke'));
     assert.equal(airErrors.length, 1, `expected one air boot failed line: ${text}`);
-    assert.ok(airErrors[0].text.includes(`code=${WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED}`), airErrors[0].text);
+    assert.ok(airErrors[0].text.includes('code=WX_ENTRY_FONT_ASSET_REQUIRED'), airErrors[0].text);
+    assert.ok(airErrors[0].text.includes('font.faf1'), airErrors[0].text);
     assert.equal(text.includes('air boot ok'), false, 'failure must never forge an air boot ok line');
     // Legacy L3 probe lines still run after the AIR1 boot attempt.
     assert.ok(text.includes('[audit-wx-build] air1 sections=2'));

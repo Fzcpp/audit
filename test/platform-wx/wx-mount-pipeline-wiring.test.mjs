@@ -199,7 +199,7 @@ test('M1491 factory boot: resolves engine from global slot lazily, injects wx ho
     const started = factory({ wx: wxHost, fontFamily: 'BaseFamily' });
     assert.equal(started.engine, engine);
 
-    const resolved = await started.createGame({ fontPath: 'fonts/a.ttf' }).boot({ cssTexts: ['#a{}'] });
+    const resolved = await started.createGame({ fontAssetPath: 'font.faf1' }).boot({ connectInput: false });
     assert.equal(resolved, controller);
     assert.equal(calls.entries.length >= 1, true);
     assert.equal(calls.entries[0].subpackages.length, 1);
@@ -211,30 +211,29 @@ test('M1491 factory boot: resolves engine from global slot lazily, injects wx ho
     assert.equal(calls.boots[0].name, 'audit-smoke');
     assert.equal(calls.boots[0].options.wx, wxHost);
     assert.equal(calls.boots[0].options.fontFamily, 'BaseFamily');
-    assert.equal(calls.boots[0].options.fontPath, 'fonts/a.ttf');
-    assert.equal(calls.boots[0].options.cssTexts.length, 1);
-    assert.equal(calls.boots[0].options.cssTexts[0], '#a{}');
+    assert.equal(calls.boots[0].options.fontAssetPath, 'font.faf1');
+    assert.equal(calls.boots[0].options.connectInput, false);
 
     // Per-call overrides win over createGame/factory options.
-    await started.createGame({ fontPath: 'fonts/a.ttf', fontFamily: 'GameFamily' }).boot({ fontFamily: 'CallFamily' });
+    await started.createGame({ fontAssetPath: 'font.faf1', fontFamily: 'GameFamily' }).boot({ fontFamily: 'CallFamily' });
     assert.equal(calls.boots[1].options.fontFamily, 'CallFamily');
-    assert.equal(calls.boots[1].options.fontPath, 'fonts/a.ttf');
+    assert.equal(calls.boots[1].options.fontAssetPath, 'font.faf1');
 
     // Phase F: precompiled rules/keyframes paths travel through the layered factory boot options.
     await started.boot({
       precompiledRulesPath: 'rules.apr1',
       keyframesPath: 'keyframes.json',
-      allowCssTextCompile: false,
+      fontAssetPath: 'font.faf1',
     });
     assert.equal(calls.boots[2].options.precompiledRulesPath, 'rules.apr1');
     assert.equal(calls.boots[2].options.keyframesPath, 'keyframes.json');
-    assert.equal(calls.boots[2].options.allowCssTextCompile, false);
+    assert.equal(calls.boots[2].options.fontAssetPath, 'font.faf1');
 
     // Direct createEntry forwards extra entry options (minus wx, which is injected).
-    const direct = started.createEntry({ wx: wxHost, fontFamily: 'EntryFamily', fontPath: 'fonts/x.ttf' });
+    const direct = started.createEntry({ wx: wxHost, fontFamily: 'EntryFamily', fontAssetPath: 'font.faf1' });
     assert.equal(direct.engine, engine);
     assert.equal(calls.entries[3].fontFamily, 'EntryFamily');
-    assert.equal(calls.entries[3].fontPath, 'fonts/x.ttf');
+    assert.equal(calls.entries[3].fontAssetPath, 'font.faf1');
     assert.equal(calls.entries[3].wx, wxHost);
 
     // Direct loadSubpackage calls entry.loadSubpackage(GAME_ID).
@@ -269,7 +268,7 @@ test('M1491 factory boot failure propagation: loadSubpackage reject and bootGame
     const bootErr = Object.assign(new Error('AIR1 boot rejected'), { code: 'WX_AIR_BOOT_FONT_REQUIRED' });
     const { engine: bootFailEngine, calls } = makeFakeEngine({ failBoot: bootErr });
     const startedBoot = factory({ engine: bootFailEngine, wx: wxHost });
-    await assert.rejects(startedBoot.boot({ fontPath: 'fonts/x.ttf' }), (e) => e === bootErr);
+    await assert.rejects(startedBoot.boot({}), (e) => e === bootErr);
     assert.deepEqual(calls.loads, ['audit-smoke'], 'subpackage load must still run before bootGame rejects');
     assert.equal(calls.boots.length, 1);
     await assert.rejects(startedBoot.createGame({}).boot({}), (e) => e === bootErr);

@@ -14,7 +14,7 @@ import {
   WX_AIR_BOOT_SCHEMA_VERSION,
   WX_AIR_CORE_WASM_PACKAGE_PATH,
   WxAirBootError,
-  createWxAirBoot,
+  createWxAirBoot as rawCreateWxAirBoot,
 } from '../../src/platform/wx/wx-air-boot.mjs';
 import {
   WX_AIR_FONT_CORE_PACKAGE_PATH,
@@ -771,6 +771,32 @@ const UI_HTML = [
 ].join('\n');
 
 // ---------------------------------------------------------------------------
+// Final-form wx test harness defaults: every boot requires precompiled APR1
+// rules and a baked FAF1 FontAsset (metrics). Tests that assert the fail-closed
+// missing-artifact behavior call rawCreateWxAirBoot directly.
+const UI_CSS_TEXT = UI_HTML.slice(UI_HTML.indexOf('<style>') + '<style>'.length, UI_HTML.indexOf('</style>'));
+const UI_RULES_BYTES = bakeCssTextsToPrecompiledTable([UI_CSS_TEXT]).bytes;
+const TEST_FONT_ASSET_BYTES = new Uint8Array((await bakeFontAsset({
+  fontBytes: TTF,
+  wasmBytes: WASM,
+  codePoints: [65, 86, 0x4e00],
+  kernScope: 'all',
+})).bytes);
+
+async function createWxAirBoot(options = {}) {
+  if (options && typeof options === 'object' && !Array.isArray(options)) {
+    const next = { ...options };
+    if (next.precompiledRules === undefined) next.precompiledRules = UI_RULES_BYTES;
+    if (next.fontAsset === undefined && next.fontAssets === undefined
+      && (next.fontFaces !== undefined || next.fontBytes !== undefined)) {
+      next.fontAsset = TEST_FONT_ASSET_BYTES;
+      if (next.fontAssetFamily === undefined) next.fontAssetFamily = 'TestSans';
+    }
+    return rawCreateWxAirBoot(next);
+  }
+  return rawCreateWxAirBoot(options);
+}
+
 // (0) static hygiene
 // ---------------------------------------------------------------------------
 test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens or codegen', () => {
@@ -811,7 +837,6 @@ test('hygiene: wx-air-boot source is pure ESM, LF-only, zero legacy-chain tokens
     './wx-wasm-loader.mjs',
     './wx-entry.mjs',
     '../../air-vnode/html-builder.mjs',
-    '../../air-assembly/css-text.mjs',
     '../../air-assembly/assembly.mjs',
     '../../air-input/bridge.mjs',
     '../../air-web-boot/layout.mjs',
@@ -923,15 +948,16 @@ test('options.html boots on one VirtualDocument with real AirFontShaper/provider
 // ---------------------------------------------------------------------------
 // (a2) doc entry: caller VirtualDocument adopted as live single tree
 // ---------------------------------------------------------------------------
-test('options.doc adopts the caller VirtualDocument, collects its <style> texts, and tracks live mutations', async () => {
+test('options.doc adopts the caller VirtualDocument, consumes precompiled APR1 rules, and tracks live mutations', async () => {
   const mock = createMockWx();
   const doc = buildDocumentFromHtml(UI_HTML);
   const card = doc.getElementById('card');
+  const rules = bakeCssTextsToPrecompiledTable([UI_CSS_TEXT, '#card.wide { width: 240px; }']);
   const boot = await createWxAirBoot({
     wx: mock.wx,
     screenCanvas: mock.state.screenCanvas,
     doc,
-    cssTexts: ['#card.wide { width: 240px; }'],
+    precompiledRules: rules.bytes,
     fontFaces: { TestSans: TTF },
     fontFamily: 'TestSans',
   });
@@ -944,7 +970,10 @@ test('options.doc adopts the caller VirtualDocument, collects its <style> texts,
     const first = boot.renderFrame(16);
     assert.equal(first.rendered, true);
     assert.equal(boot.runtime.getLayoutBox(card).w, 390);
-    assert.ok(boot.stats.assembly.css.sourceCount >= 2, 'inline <style> + options.cssTexts collected');
+    const cssStats = boot.assembly.getStats().css;
+    assert.equal(cssStats.precompiled, true, 'precompiled rules are the only CSS source');
+    assert.equal(cssStats.sourceCount, 0, 'no CSS text is collected/compiled');
+    assert.equal(cssStats.ruleCount, rules.ruleCount);
     assert.ok(mock.state.gl.state.draws.length >= 1);
 
     // Live single-tree mutation: same node, no mirror, layout follows after renderFrame.
@@ -1560,7 +1589,6 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
       wx: mock.wx,
       screenCanvas: mock.state.screenCanvas,
       html,
-      cssTexts: ['.ignored { color: red; }'],
       fontFaces: { TestSans: TTF },
       fontFamily: 'TestSans',
       precompiledRules,
@@ -1620,22 +1648,13 @@ test('Phase F precompiledRules: byte/ArrayBuffer/view/table normalization reache
   assert.equal(liveTouchListeners(invalidMock.state), 0, 'no host subscriptions leak on validation failures');
 });
 
-test('Phase F keyframes: options.keyframes alias drives an explicit assembly keyframes provider', async () => {
+test('Phase F keyframes: options.keyframes alias drives an explicit assembly keyframes provider (no CSS text compile arm)', async () => {
   const css = '@keyframes fade { from { opacity: 0; } to { opacity: 1; } } .box { width: 80px; height: 40px; animation: fade 2s linear; }';
   const html = `<html><head><style>${css}</style></head><body><div class="box"></div></body></html>`;
   const baked = bakeCssTextsToPrecompiledTable([css]);
   assert.equal(baked.keyframesCount, 1);
 
-  // Text-compiled arm: resolver registry feeds keyframes.
-  const textMock = createMockWx();
-  const textBoot = await createWxAirBoot({
-    wx: textMock.wx,
-    screenCanvas: textMock.state.screenCanvas,
-    html,
-    fontFaces: { TestSans: TTF },
-    fontFamily: 'TestSans',
-  });
-  // Precompiled arm: sidecar blocks injected through the wx `keyframes` alias.
+  // Precompiled rules + sidecar blocks injected through the wx `keyframes` alias.
   const preMock = createMockWx();
   const preBoot = await createWxAirBoot({
     wx: preMock.wx,
@@ -1647,40 +1666,26 @@ test('Phase F keyframes: options.keyframes alias drives an explicit assembly key
     fontFamily: 'TestSans',
   });
   try {
-    assert.equal(textBoot.assembly.getStats().css.precompiled, false);
-    assert.equal(textBoot.assembly.getStats().css.keyframesCount, 1);
     const preCss = preBoot.assembly.getStats().css;
     assert.equal(preCss.precompiled, true);
     assert.equal(preCss.sourceCount, 0);
     assert.equal(preCss.keyframesCount, 0, 'APR1 path leaves resolver registry empty; provider supplies frames');
     assert.equal(preBoot.assembly.getStats().animation.keyframesProvider, 'explicit');
 
-    const textResolver = textBoot.assembly.styleResolver;
-    const textProvider = (name) => textResolver.getKeyframes(name);
     const sidecarProvider = baked.keyframes;
     const animation = { opacity: 1, animation: 'fade 2s linear' };
-    for (const timeMs of [0, 250, 500, 1000, 1500, 2000]) {
-      const textSampled = sampleAnimatedStyle({ style: animation, keyframesOf: textProvider, timeMs });
-      const sidecarSampled = sampleAnimatedStyle({ style: animation, keyframesOf: sidecarProvider, timeMs });
-      assert.equal(Boolean(sidecarSampled), Boolean(textSampled), `sample presence parity at ${timeMs}`);
-      if (!textSampled) continue;
-      assert.ok(Math.abs(textSampled.opacity - sidecarSampled.opacity) <= 1e-6, `opacity parity at ${timeMs}`);
-      assert.equal(textSampled.animation, sidecarSampled.animation);
+    for (const [timeMs, expected] of [[0, 0], [250, 0.125], [500, 0.25], [1000, 0.5], [1500, 0.75]]) {
+      const sampled = sampleAnimatedStyle({ style: animation, keyframesOf: sidecarProvider, timeMs });
+      assert.ok(sampled, `sample present at ${timeMs}`);
+      assert.ok(Math.abs(sampled.opacity - expected) <= 1e-6, `opacity ${sampled.opacity} at ${timeMs} != ${expected}`);
     }
-    // Both arms resolve the animated box with the same layout and render frame.
-    const textBox = textBoot.doc.querySelector('.box');
-    const preBox = preBoot.doc.querySelector('.box');
-    const textFrame = textBoot.renderFrame(500);
-    const preFrame = preBoot.renderFrame(500);
-    assert.equal(textFrame.rendered, true);
-    assert.equal(preFrame.rendered, true);
-    assert.deepEqual(
-      { w: preBoot.runtime.getLayoutBox(preBox).w, h: preBoot.runtime.getLayoutBox(preBox).h },
-      { w: textBoot.runtime.getLayoutBox(textBox).w, h: textBoot.runtime.getLayoutBox(textBox).h },
-    );
+    const box = preBoot.doc.querySelector('.box');
+    const frame = preBoot.renderFrame(500);
+    assert.equal(frame.rendered, true);
+    assert.equal(preBoot.runtime.getLayoutBox(box).w, 80);
+    assert.equal(preBoot.runtime.getLayoutBox(box).h, 40);
     assert.equal(preBoot.assembly.getStats().animation.keyframesProvider, 'explicit');
   } finally {
-    textBoot.dispose();
     preBoot.dispose();
   }
 
@@ -1698,6 +1703,47 @@ test('Phase F keyframes: options.keyframes alias drives an explicit assembly key
     (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.INVALID_OPTIONS,
   );
   assert.equal(liveTouchListeners(badMock.state), 0);
+
+  // Final-form fail-closed gates (raw, no harness defaults): missing precompiled
+  // rules, explicit CSS text, and raw .ttf-only metrics all reject before any
+  // wasm instantiation or host subscription.
+  const gateMock = createMockWx();
+  await assert.rejects(
+    rawCreateWxAirBoot({
+      wx: gateMock.wx,
+      screenCanvas: gateMock.state.screenCanvas,
+      html,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.PRECOMPILED_RULES_REQUIRED,
+  );
+  await assert.rejects(
+    rawCreateWxAirBoot({
+      wx: gateMock.wx,
+      screenCanvas: gateMock.state.screenCanvas,
+      html,
+      precompiledRules: baked.bytes,
+      cssTexts: ['.extra { color: red; }'],
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.CSS_TEXT_UNSUPPORTED,
+  );
+  await assert.rejects(
+    rawCreateWxAirBoot({
+      wx: gateMock.wx,
+      screenCanvas: gateMock.state.screenCanvas,
+      html,
+      precompiledRules: baked.bytes,
+      fontFaces: { TestSans: TTF },
+      fontFamily: 'TestSans',
+    }),
+    (err) => err instanceof WxAirBootError && err.code === WX_AIR_BOOT_ERROR_CODES.FONT_REQUIRED,
+  );
+  assert.equal(gateMock.state.wasmCalls.length, 0, 'rejected boots must not instantiate wasm');
+  assert.equal(liveTouchListeners(gateMock.state), 0);
+  assert.equal(gateMock.state.resizeHandlers.length, 0);
 });
 
 
@@ -1777,7 +1823,15 @@ test('Phase F F-3: bootGame injects packaged font.faf1 and the real assembly rep
   mock.wx.loadSubpackage = (request) => {
     if (request && typeof request.success === 'function') request.success({});
   };
+  const bakedRules = bakeCssTextsToPrecompiledTable([UI_CSS_TEXT]);
   mock.state.files.set('games/audit-smoke/template.html', new Uint8Array(Buffer.from(UI_HTML, 'utf8')));
+  mock.state.files.set('games/audit-smoke/rules.apr1', new Uint8Array(bakedRules.bytes));
+  mock.state.files.set('games/audit-smoke/keyframes.json', new Uint8Array(Buffer.from(JSON.stringify({
+    format: 'audit-wx-keyframes/1',
+    version: 1,
+    sourceCssSha256: bakedRules.sourceCssSha256,
+    keyframes: bakedRules.keyframes,
+  }), 'utf8')));
   mock.state.files.set('games/audit-smoke/font.faf1', new Uint8Array(baked.bytes));
   const entry = createWxEntry({
     wx: mock.wx,
@@ -1787,7 +1841,6 @@ test('Phase F F-3: bootGame injects packaged font.faf1 and the real assembly rep
   await entry.loadSubpackage('audit-smoke');
   const controller = await entry.bootGame('audit-smoke', {
     screenCanvas: mock.state.screenCanvas,
-    allowCssTextCompile: true,
     fontFamily: 'TestSans',
   });
   try {

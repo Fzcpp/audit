@@ -14,12 +14,13 @@
 //    直接解码；不依赖任何旧模板加载/池包装运行时。
 // 4) AIR1 启动路径 bootGame(subpackageName, options)：读取分包烘焙的 UTF-8
 //    HTML 模板（默认 template.html；与 Web 同一构建产物文档格式）、Phase F
-//    预烘焙规则表（默认 rules.apr1，缺产物 fail-closed，显式
-//    allowCssTextCompile:true 才允许文本回退）与 @keyframes 旁路（默认
-//    keyframes.json，避免切换后静默丢动画），以及可选包内字体字节，经注入的
-//    createWxAirBoot（M1480：VirtualDocument + AirHostPlatform + canonical
-//    FontShaper wasm）在**同一 VirtualDocument** 上启动真实运行时；与 Web
-//    共用同一 AIR1 文档树契约与布局栈。
+//    预烘焙规则表（默认 rules.apr1，缺产物 fail-closed；CSS 文本编译回退与
+//    allowCssTextCompile 已移除）与 @keyframes 旁路（默认 keyframes.json，
+//    避免切换后静默丢动画），以及预烘焙 FontAsset（默认 font.faf1，FAF1，
+//    缺产物/损坏 fail-closed；legacy .ttf fontPath/fontFaces/fontBytes 路径
+//    已移除），经注入的 createWxAirBoot（M1480：VirtualDocument +
+//    AirHostPlatform + canonical FontShaper wasm）在**同一 VirtualDocument**
+//    上启动真实运行时；与 Web 共用同一 AIR1 文档树契约与布局栈。
 // 5) 最小 L3 探针 runL3Probe：AIR1 容器/池校验 + 尽力触达 wasm/loadFont/canvas2d；
 //    无包内资产（wasmUrl/fontPath 未显式给出）时对应项 skipped，不凭空调用。
 //
@@ -498,16 +499,21 @@ export function createWxEntry(options = {}) {
     if (token && token.stopped === true) {
       throw new WxEntryError('bootGame: boot token is stopped (stale generation callback dropped)', 'WX_ENTRY_BOOT_STOPPED');
     }
-    // Phase F precompiled rules default (fail-closed): the subpackage ships a
-    // baked APR1 table (games/<id>/rules.apr1) consumed directly by the
-    // assembly. A missing artifact throws instead of silently falling back to
-    // CSS text compilation; only an explicit allowCssTextCompile:true caller
-    // keeps the legacy text path.
-    const allowCssTextCompile = bootOptions.allowCssTextCompile === true;
+    // Phase F precompiled rules (fail-closed, no CSS text fallback): the
+    // subpackage ships a baked APR1 table (games/<id>/rules.apr1) consumed
+    // directly by the assembly. A missing artifact throws instead of silently
+    // falling back to CSS text compilation; the legacy allowCssTextCompile
+    // switch is removed and rejected fail-closed.
+    if (bootOptions.allowCssTextCompile !== undefined) {
+      throw new WxEntryError(
+        `bootGame(${subName}): allowCssTextCompile is no longer supported (CSS text compilation fallback removed; bake games/<id>/${WX_ENTRY_DEFAULT_RULES_PATH} at build time)`,
+        'WX_ENTRY_CSS_TEXT_COMPILE_UNSUPPORTED',
+      );
+    }
     const explicitPrecompiledRules = bootOptions.precompiledRules !== undefined && bootOptions.precompiledRules !== null;
     let precompiledRules;
     let rulesFromPackage = false;
-    if (!explicitPrecompiledRules && !allowCssTextCompile) {
+    if (!explicitPrecompiledRules) {
       const rawRulesPath = bootOptions.precompiledRulesPath !== undefined && bootOptions.precompiledRulesPath !== null
         ? bootOptions.precompiledRulesPath
         : (bootOptions.rulesPath !== undefined && bootOptions.rulesPath !== null
@@ -522,7 +528,7 @@ export function createWxEntry(options = {}) {
         rulesBytes = readPackageFile(subName, rulesPath);
       } catch (e) {
         const err = new WxEntryError(
-          `bootGame(${subName}): precompiled rules "${rulesPath}" are missing from the subpackage package (${e && e.message ? e.message : String(e)}); bake them at build time (tools/wx-build writes games/<id>/${WX_ENTRY_DEFAULT_RULES_PATH}); silent CSS text fallback is forbidden (pass allowCssTextCompile: true only for an explicit dev fallback)`,
+          `bootGame(${subName}): precompiled rules "${rulesPath}" are missing from the subpackage package (${e && e.message ? e.message : String(e)}); bake them at build time (tools/wx-build writes games/<id>/${WX_ENTRY_DEFAULT_RULES_PATH}); CSS text compilation fallback is forbidden`,
           'WX_ENTRY_PRECOMPILED_RULES_REQUIRED',
         );
         err.cause = e;
@@ -621,62 +627,50 @@ export function createWxEntry(options = {}) {
     const fontFamily = typeof bootOptions.fontFamily === 'string' && bootOptions.fontFamily.trim().length > 0
       ? bootOptions.fontFamily.trim()
       : WX_ENTRY_DEFAULT_FONT_FAMILY;
-    let fontFaces = bootOptions.fontFaces !== undefined ? bootOptions.fontFaces : bootOptions.faces;
-    const hasExplicitFaces = fontFaces !== undefined && fontFaces !== null
-      && !(Array.isArray(fontFaces) && fontFaces.length === 0);
-    // Phase F F-3: packaged FontAsset (default font.faf1) is the default metrics
-    // source. Explicit fontAsset/fontAssets/fontAssetPath and the legacy .ttf
-    // path/faces/bytes path are mutually exclusive; an explicit legacy source
-    // wins over auto-discovery of font.faf1.
+    // Phase F F-3 final form: the packaged FontAsset (default font.faf1, FAF1)
+    // is the only metrics source and is required fail-closed. The legacy .ttf
+    // font source path (fontPath/fontFaces/faces/fontBytes) is removed and
+    // rejected below; explicit fontAsset/fontAssets or fontAssetPath select
+    // the FontAsset source.
+    const legacyFontKeys = ['fontPath', 'fontFaces', 'faces', 'fontBytes'];
+    const passedLegacyFontKeys = legacyFontKeys.filter((key) => bootOptions[key] !== undefined);
+    if (passedLegacyFontKeys.length > 0) {
+      throw new WxEntryError(
+        `bootGame(${subName}): legacy .ttf font source options (${passedLegacyFontKeys.join(', ')}) are no longer supported; bake games/<id>/${WX_ENTRY_DEFAULT_FONT_ASSET_PATH} (FAF1) at build time`,
+        'WX_ENTRY_LEGACY_FONT_UNSUPPORTED',
+      );
+    }
     const explicitFontAsset = (bootOptions.fontAsset !== undefined && bootOptions.fontAsset !== null)
       || (bootOptions.fontAssets !== undefined && bootOptions.fontAssets !== null);
     const explicitFontAssetPath = bootOptions.fontAssetPath !== undefined && bootOptions.fontAssetPath !== null;
-    const legacyFontSource = hasExplicitFaces || bootOptions.fontBytes !== undefined
-      || (bootOptions.fontPath !== undefined && bootOptions.fontPath !== null);
-    if ((explicitFontAsset || explicitFontAssetPath) && legacyFontSource) {
-      throw new WxEntryError(`bootGame(${subName}): explicit FontAsset and legacy .ttf font options cannot be combined`, 'WX_ENTRY_FONT_SOURCE_CONFLICT');
-    }
     if (explicitFontAsset && explicitFontAssetPath) {
-      throw new WxEntryError(`bootGame(${subName}): fontAsset/fontAssets and fontAssetPath cannot be combined`, 'WX_ENTRY_FONT_SOURCE_CONFLICT');
+      throw new WxEntryError(`bootGame(${subName}): fontAsset/fontAssets and fontAssetPath cannot be combined`, 'WX_ENTRY_FONT_ASSET_CONFLICT');
     }
     let packagedFontAsset;
-    if (!explicitFontAsset && !legacyFontSource) {
+    if (!explicitFontAsset) {
       const rawFontAssetPath = explicitFontAssetPath ? bootOptions.fontAssetPath : WX_ENTRY_DEFAULT_FONT_ASSET_PATH;
       const fontAssetPath = normalizePackageRelativePath(rawFontAssetPath);
       if (!fontAssetPath) {
         throw new WxEntryError(`bootGame(${subName}): invalid fontAssetPath "${String(rawFontAssetPath)}"`, 'WX_ENTRY_INVALID_PATH');
       }
-      let fontAssetBytes = null;
+      let fontAssetBytes;
       try {
         fontAssetBytes = readPackageFile(subName, fontAssetPath);
       } catch (e) {
-        if (explicitFontAssetPath) {
-          const err = new WxEntryError(`bootGame(${subName}): FontAsset "${fontAssetPath}" is missing from the subpackage package (${e && e.message ? e.message : String(e)})`, 'WX_ENTRY_FONT_ASSET_REQUIRED');
-          err.cause = e;
-          throw err;
-        }
+        const err = new WxEntryError(
+          `bootGame(${subName}): FontAsset "${fontAssetPath}" is missing from the subpackage package (${e && e.message ? e.message : String(e)}); bake games/<id>/${WX_ENTRY_DEFAULT_FONT_ASSET_PATH} (FAF1) at build time`,
+          'WX_ENTRY_FONT_ASSET_REQUIRED',
+        );
+        err.cause = e;
+        throw err;
       }
-      if (fontAssetBytes !== null) {
-        if (!isValidFaf1(fontAssetBytes)) {
-          throw new WxEntryError(`bootGame(${subName}): FontAsset "${fontAssetPath}" is not valid FAF1 (magic/version/header/checksum)`, 'WX_ENTRY_FONT_ASSET_INVALID');
-        }
-        packagedFontAsset = fontAssetBytes;
+      if (!isValidFaf1(fontAssetBytes)) {
+        throw new WxEntryError(`bootGame(${subName}): FontAsset "${fontAssetPath}" is not valid FAF1 (magic/version/header/checksum)`, 'WX_ENTRY_FONT_ASSET_INVALID');
       }
-    }
-    if (!hasExplicitFaces && bootOptions.fontBytes === undefined && bootOptions.fontPath !== undefined && bootOptions.fontPath !== null) {
-      const fontPath = normalizePackageRelativePath(bootOptions.fontPath);
-      if (!fontPath) {
-        throw new WxEntryError(`bootGame(${subName}): invalid fontPath "${String(bootOptions.fontPath)}"`, 'WX_ENTRY_INVALID_PATH');
-      }
-      const fontBytes = readPackagePath(fontPath, `bootGame(${subName}): fontPath`);
-      fontFaces = [{ family: fontFamily, bytes: fontBytes }];
-    } else if (!hasExplicitFaces && bootOptions.fontBytes === undefined && bootOptions.fontMetricsProvider === undefined && bootOptions.metricsProvider === undefined) {
-      // Optional package font convention: games/<id>/fonts/<name>.ttf is not
-      // guessed silently; callers pass fontPath or fontFaces explicitly.
-      fontFaces = undefined;
+      packagedFontAsset = fontAssetBytes;
     }
     const internalKeys = new Set([
-      'token', 'createAirBoot', 'templatePath', 'fontPath', 'html', 'fontFaces', 'faces',
+      'token', 'createAirBoot', 'templatePath', 'fontPath', 'html', 'fontFaces', 'faces', 'fontBytes',
       'fontFamily', 'fontWasmPackagePath', 'layoutWasmPackagePath', 'coreWasmPackagePath',
       'subpackage', 'subpackageName',
       'precompiledRulesPath', 'rulesPath', 'keyframesPath', 'allowCssTextCompile', 'fontAssetPath',
@@ -697,7 +691,6 @@ export function createWxEntry(options = {}) {
     airOptions.wx = wx;
     airOptions.html = html;
     airOptions.fontFamily = fontFamily;
-    if (fontFaces !== undefined) airOptions.fontFaces = fontFaces;
     // M186: single unified core is the default wasm boot source. Explicit
     // legacy wasm options (`fontWasmPackagePath` / `layoutWasmPackagePath` /
     // `legacyTwoWasm` / raw bytes) keep the old two-wasm loading path for

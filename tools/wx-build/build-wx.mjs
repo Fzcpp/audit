@@ -1154,7 +1154,6 @@ export function launcherGameJs(plan) {
     wasmSubpackageName = WX_BUILD_WASM_SUBPACKAGE.name;
   }
   const templatePaths = {};
-  const fontPaths = {};
   const rulesPaths = {};
   const keyframesPaths = {};
   const fontAssetPaths = {};
@@ -1165,15 +1164,11 @@ export function launcherGameJs(plan) {
       rulesPaths[t.gameId] = WX_BUILD_AIR_RULES_PATH;
       keyframesPaths[t.gameId] = WX_BUILD_AIR_KEYFRAMES_PATH;
     }
-    if (plan && typeof plan.fontPath === 'string' && plan.fontPath) fontPaths[t.gameId] = plan.fontPath;
-    else if (plan && plan.subpackageFont && plan.subpackageFont.gameId === t.gameId) fontPaths[t.gameId] = plan.subpackageFont.dest;
     if (plan && Array.isArray(plan.fontAssets)
       && plan.fontAssets.some((asset) => asset.dest === `games/${t.gameId}/${WX_BUILD_AIR_FONT_ASSET_PATH}`)) {
       fontAssetPaths[t.gameId] = WX_BUILD_AIR_FONT_ASSET_PATH;
     }
   }
-  const hasPrebakedRules = Object.keys(rulesPaths).length > 0;
-  const hasFontAssetPaths = Object.keys(fontAssetPaths).length > 0;
   const subpackageLoadLines = (pad, withAirBoot, withSubpackageFontProbe) => [
     `${pad}if (wxApi && typeof wxApi.loadSubpackage === 'function') {`,
     `${pad}  SUBPACKAGES.forEach(function (name) {`,
@@ -1202,7 +1197,8 @@ export function launcherGameJs(plan) {
   // AIR1 engine-level zero-template boot prewarm, then triggers each game
   // subpackage; on game subpackage load success it boots the shared AIR1 stack
   // via engine.createWxEntry(...).bootGame(name, ...) (reads baked
-  // games/<id>/template.html + optional font bytes) and renders one frame.
+  // games/<id>/template.html, rules.apr1, keyframes.json and font.faf1
+  // fail-closed in wx-entry) and renders one frame.
   // Fail-closed: every failure logs one structured `[audit-wx-engine] ...`
   // error line and never forges an ok line or loads game subpackages early.
   const engineRuntimeLines = hasEngineBundle ? [
@@ -1349,14 +1345,9 @@ export function launcherGameJs(plan) {
     '      }',
     '      var bootOptions = {',
     '        templatePath: TEMPLATE_PATHS[name] || null,',
-    '        fontPath: FONT_PATHS[name] || null,',
-    ...(hasPrebakedRules ? [
-      '        precompiledRulesPath: RULES_PATHS[name] || null,',
-      '        keyframesPath: KEYFRAMES_PATHS[name] || null,',
-    ] : []),
-    ...(hasFontAssetPaths ? [
-      '        fontAssetPath: FONT_ASSET_PATHS[name] || null,',
-    ] : []),
+    '        precompiledRulesPath: RULES_PATHS[name] || null,',
+    '        keyframesPath: KEYFRAMES_PATHS[name] || null,',
+    '        fontAssetPath: FONT_ASSET_PATHS[name] || null,',
     '        fontFamily: AIR_FONT_FAMILY,',
     '        coreWasmPackagePath: AIR_CORE_WASM_PATH',
     '      };',
@@ -1524,14 +1515,9 @@ export function launcherGameJs(plan) {
       '  var AIR_BOOT_CONTROLLER = null;',
       '  var SCREEN_CANVAS = null;',
       `  var TEMPLATE_PATHS = ${JSON.stringify(templatePaths)};`,
-      ...(hasPrebakedRules ? [
-        `  var RULES_PATHS = ${JSON.stringify(rulesPaths)};`,
-        `  var KEYFRAMES_PATHS = ${JSON.stringify(keyframesPaths)};`,
-      ] : []),
-      ...(hasFontAssetPaths ? [
-        `  var FONT_ASSET_PATHS = ${JSON.stringify(fontAssetPaths)};`,
-      ] : []),
-      `  var FONT_PATHS = ${JSON.stringify(fontPaths)};`,
+      `  var RULES_PATHS = ${JSON.stringify(rulesPaths)};`,
+      `  var KEYFRAMES_PATHS = ${JSON.stringify(keyframesPaths)};`,
+      `  var FONT_ASSET_PATHS = ${JSON.stringify(fontAssetPaths)};`,
       `  var AIR_FONT_FAMILY = ${JSON.stringify(WX_BUILD_AIR_FONT_FAMILY)};`,
       `  var AIR_CORE_WASM_PATH = ${JSON.stringify(WX_BUILD_AIR_CORE_WASM_PATH)};`,
     ] : []),
@@ -3314,7 +3300,7 @@ export function usageText() {
     '  --template-html <host.html>) + games/<id>/rules.apr1 (Phase F precompiled',
     '  APR1 rule table, auto-baked from the template / --site <dir> / explicit',
     '  options.precompiledRules) + games/<id>/keyframes.json (@keyframes sidecar;',
-    '  bootGame reads both fail-closed and never silently falls back to CSS text',
+    '  bootGame reads both fail-closed and never silently falls back to CSS text)',
     '  games/<id>/fonts/<name>.ttf (only with --subpackage-font) + optional',
     '  main-package --font/--probe-font asset',
     '  games/<id>/font.faf1 (Phase F F-4 FontAsset: auto-baked with the real',
@@ -3323,9 +3309,9 @@ export function usageText() {
     '  --font-asset-extra-chars <chars> unions extra characters; --font-asset-bake',
     '  enables template-text charset when no --site is given;',
     '  --no-font-asset-bake disables auto-bake). Missing glyph coverage or bake',
-    '  errors fail the build closed. bootGame reads it fail-closed and injects',
-    '  fontAsset/fontAssetFamily/strictFontAsset (mutually exclusive with the',
-    '  explicit .ttf fontPath/fontFaces path)',
+    '  errors fail the build closed. bootGame requires it fail-closed and injects',
+    '  fontAsset/fontAssetFamily/strictFontAsset; the legacy .ttf fontPath/',
+    '  fontFaces metrics path and allowCssTextCompile fallback are removed)',
     '',    '--out safety: the target must not equal the working directory, be the',
     'filesystem root, or contain templates/inputs. A pre-existing non-empty',
     'directory without wx-build.marker.json is refused unless --force is',

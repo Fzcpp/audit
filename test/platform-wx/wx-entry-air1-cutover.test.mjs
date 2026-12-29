@@ -48,6 +48,7 @@ import {
   inspectWxPackageDir,
   runPackageGate,
 } from '../../tools/wx-package-gate/package-gate.mjs';
+import { bakeFontAsset } from '../../tools/font-asset-bake/bake-font-asset.mjs';
 import {
   WX_ENTRY_AUDIT_ENGINE_SUBPACKAGE,
   WX_ENTRY_AUDIT_CORE_WASM_PATHS,
@@ -654,6 +655,11 @@ function createMockGlyphCanvas() {
 // Mock wx host for the AIR1 cutover package layout
 // ---------------------------------------------------------------------------
 const TTF = buildTestTtf();
+const CUTOVER_FAF1 = new Uint8Array((await bakeFontAsset({
+  fontBytes: TTF,
+  codePoints: [65, 86, 0x4e00],
+  kernScope: 'all',
+})).bytes);
 
 function createCutoverWxEnv(options = {}) {
   const state = {
@@ -830,6 +836,8 @@ function buildCutoverFixture(tmp) {
     outDir: 'out/air1',
     fontSource: fontHost,
     templateHtml: FIXTURE_HTML,
+    fontAssetBake: false,
+    fontAssets: [{ bytes: CUTOVER_FAF1, fileName: 'font.faf1', subpackage: 'audit-smoke' }],
     engineBundle: true,
   });
   const outDir = built.outDir;
@@ -1104,9 +1112,7 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
       subpackages: [{ name: 'audit-smoke', root: 'games/audit-smoke' }],
     });
     await entry.loadSubpackage('audit-smoke');
-    const controller = await entry.bootGame('audit-smoke', {
-      fontPath: 'fonts/ui.ttf',
-    });
+    const controller = await entry.bootGame('audit-smoke', {});
     try {
       // Phase F: bootGame injected the packaged rules.apr1 bytes; the assembly
       // decoded them directly (no CSS text compile for the static stylesheets).
@@ -1130,9 +1136,11 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
       assert.equal(controller.fontWasm.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
       assert.equal(controller.fontWasm.profile, 'audit-core');
       assert.equal(controller.fontWasm.exportCount, 112);
-      assert.equal(controller.fontWasm.openedFaces.length, 1);
-      assert.equal(controller.fontWasm.openedFaces[0].family, WX_ENTRY_DEFAULT_FONT_FAMILY);
-      assert.equal(env.state.files.has('fonts/ui.ttf'), true);
+      // Final form: metrics come from baked games/<id>/font.faf1 (FontAsset);
+      // the legacy .ttf fontPath path is gone so no raw shaper face is opened.
+      assert.equal(controller.fontWasm.openedFaces.length, 0);
+      assert.equal(controller.assembly.fontEngine.fontAssetBacked, true);
+      assert.equal(controller.assembly.getStats().font.metricsSource, 'font-asset');
 
       const first = controller.renderFrame(16);
       assert.equal(first.rendered, true, JSON.stringify(first));
@@ -1349,7 +1357,7 @@ test('M1491 (b4) subpackage factory boots AIR1 via global engine slot without cr
     assert.equal(started.gameId, 'audit-smoke');
     assert.equal(started.root, 'games/audit-smoke');
     assert.equal(started.engine, sandbox[ENGINE_BUNDLE_GLOBAL_KEY]);
-    const controller = await started.boot({ fontPath: 'fonts/ui.ttf' });
+    const controller = await started.boot({});
     try {
       const frame = controller.renderFrame(0);
       assert.equal(frame.rendered, true);
@@ -1390,7 +1398,6 @@ test('M186 r1 (b5) explicit legacy fontWasmPackagePath composes through createWx
     });
     await entry.loadSubpackage('audit-smoke');
     const controller = await entry.bootGame('audit-smoke', {
-      fontPath: 'fonts/ui.ttf',
       fontWasmPackagePath: WX_ENTRY_AUDIT_WASM_PATHS.font,
     });
     try {
@@ -1398,7 +1405,8 @@ test('M186 r1 (b5) explicit legacy fontWasmPackagePath composes through createWx
       assert.equal(controller.fontWasm.profile, 'audit-font-shaper');
       assert.equal(controller.fontWasm.path, WX_ENTRY_AUDIT_WASM_PATHS.font);
       assert.equal(controller.fontWasm.exportCount, 18);
-      assert.equal(controller.fontWasm.openedFaces.length, 1);
+      assert.equal(controller.fontWasm.openedFaces.length, 0);
+      assert.equal(controller.assembly.fontEngine.fontAssetBacked, true);
       assert.deepEqual(
         env.state.wasmCalls.slice().sort(),
         [WX_ENTRY_AUDIT_WASM_PATHS.font, WX_ENTRY_AUDIT_WASM_PATHS.layout].sort(),
