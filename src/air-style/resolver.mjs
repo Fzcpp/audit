@@ -604,6 +604,28 @@ const INHERITED_ENUM_SLOTS = Object.freeze([
   ['pointer-events', STYLE_U32.POINTER_EVENTS, POINTER_EVENTS_MAP, POINTER_EVENTS.AUTO],
 ]);
 
+const ENUM_SLOT_PROPS = Object.freeze(Object.keys(ENUM_SLOTS));
+const UNIT_SLOT_PROPS = Object.freeze(Object.keys(UNIT_SLOTS));
+const FLOAT_PX_SLOT_PROPS = Object.freeze(Object.keys(FLOAT_PX_SLOTS));
+const BORDER_COLOR_EFFECTIVE_PROPS = Object.freeze([
+  'border-color',
+  'border-top-color',
+  'border-right-color',
+  'border-bottom-color',
+  'border-left-color',
+]);
+const BORDER_STYLE_EFFECTIVE_PROPS = Object.freeze([
+  'border-style',
+  'border-top-style',
+  'border-right-style',
+  'border-bottom-style',
+  'border-left-style',
+]);
+const FLEX_FACTOR_SLOTS = Object.freeze([
+  ['flex-grow', STYLE_U32.FLEX_GROW],
+  ['flex-shrink', STYLE_U32.FLEX_SHRINK],
+]);
+
 function freezeUaRule(selector, declarations) {
   return Object.freeze({ selector, declarations: Object.freeze(declarations) });
 }
@@ -1329,7 +1351,22 @@ function objectId(obj) {
 
 const PROPERTY_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
 
+const normalizedPropNameCache = new Map();
+const NORMALIZED_PROP_NAME_CACHE_LIMIT = 512;
+
 function normalizePropertyName(prop) {
+  if (typeof prop === 'string') {
+    const hit = normalizedPropNameCache.get(prop);
+    if (hit !== undefined) return hit;
+    const computed = normalizePropertyNameUncached(prop);
+    if (normalizedPropNameCache.size >= NORMALIZED_PROP_NAME_CACHE_LIMIT) normalizedPropNameCache.clear();
+    normalizedPropNameCache.set(prop, computed);
+    return computed;
+  }
+  return normalizePropertyNameUncached(prop);
+}
+
+function normalizePropertyNameUncached(prop) {
   let p = String(prop).trim();
   if (!p) return '';
   if (p.startsWith('--')) return p;
@@ -1562,13 +1599,40 @@ function compareDeclPriority(a, b) {
   return a.index - b.index;
 }
 
-function cascadeRaw(decls) {
+function cascadeRaw(sorted) {
   const winners = new Map();
-  const sorted = decls.slice().sort(compareDeclPriority);
-  for (const d of sorted) {
-    winners.set(d.prop, d);
+  for (let i = 0; i < sorted.length; i++) {
+    winners.set(sorted[i].prop, sorted[i]);
   }
   return winners;
+}
+
+function specComponent(v) {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0;
+}
+
+// Immutable per-rule declaration templates reused across every node match for
+// string selectors: a single-complex selector has one fixed specificity, so
+// the cascade entry for each declaration is identical for every node. Rules
+// authored as raw AST objects keep the per-match allocation path so caller
+// mutation of a shared AST still feeds matchSelector's live specificity.
+function buildSharedDecls(declarations, order, complex) {
+  const s = complex && Array.isArray(complex.specificity) ? complex.specificity : null;
+  const spec = s ? [specComponent(s[0]), specComponent(s[1]), specComponent(s[2])] : [0, 0, 0];
+  const out = new Array(declarations.length);
+  for (let j = 0; j < declarations.length; j++) {
+    const d = declarations[j];
+    out[j] = Object.freeze({
+      prop: d.prop,
+      value: d.value,
+      important: d.important,
+      inline: false,
+      specificity: spec,
+      order,
+      index: j,
+    });
+  }
+  return out;
 }
 
 function buildLonghandMap(sortedWinners, lookup) {
@@ -2786,6 +2850,37 @@ function isValidSideTableShorthand(prop, value, filterOpts) {
   return true;
 }
 
+const sideTableValidityCache = new Map();
+const SIDE_TABLE_VALIDITY_CACHE_LIMIT = 1024;
+
+function sideTableValidityKey(prefix, prop, value, filterOpts) {
+  const lc = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : null;
+  const vp = lc && lc.viewport && typeof lc.viewport === 'object' ? lc.viewport : null;
+  const sa = vp && vp.safeAreaInsets && typeof vp.safeAreaInsets === 'object' ? vp.safeAreaInsets : null;
+  const text = typeof value === 'string' ? value : `V:${String(value)}`;
+  return `${prefix}\u0001${prop}\u0001${text}\u0001${lc ? lc.parentFontSize : 'x'}\u0001${lc ? lc.rootFontSize : 'x'}\u0001${vp ? vp.width : 'x'}\u0001${vp ? vp.height : 'x'}\u0001${sa ? sa.top : 'x'}\u0001${sa ? sa.right : 'x'}\u0001${sa ? sa.bottom : 'x'}\u0001${sa ? sa.left : 'x'}\u0001${filterOpts && filterOpts.currentColor ? 1 : 0}`;
+}
+
+function isValidSideTableValueCached(prop, value, filterOpts) {
+  const key = sideTableValidityKey('V', prop, value, filterOpts);
+  const hit = sideTableValidityCache.get(key);
+  if (hit !== undefined) return hit;
+  const valid = isValidSideTableValue(prop, value, filterOpts);
+  if (sideTableValidityCache.size >= SIDE_TABLE_VALIDITY_CACHE_LIMIT) sideTableValidityCache.clear();
+  sideTableValidityCache.set(key, valid);
+  return valid;
+}
+
+function isValidSideTableShorthandCached(prop, value, filterOpts) {
+  const key = sideTableValidityKey('S', prop, value, filterOpts);
+  const hit = sideTableValidityCache.get(key);
+  if (hit !== undefined) return hit;
+  const valid = isValidSideTableShorthand(prop, value, filterOpts);
+  if (sideTableValidityCache.size >= SIDE_TABLE_VALIDITY_CACHE_LIMIT) sideTableValidityCache.clear();
+  sideTableValidityCache.set(key, valid);
+  return valid;
+}
+
 function isGridRelatedProp(prop) {
   return prop.startsWith('grid-') || GRID_EXTRA_LONGHANDS.has(prop);
 }
@@ -3138,6 +3233,11 @@ function collectMatchingDeclarations(resolver, node, ctx, out) {
     if (rule.media !== null && !ruleMatchesMediaForCtx(rule, ctx)) continue;
     const m = matchSelector(rule.ast, node, pseudoStates);
     if (!m.matched) continue;
+    const shared = rule.sharedDecls;
+    if (shared !== null && shared !== undefined) {
+      for (let j = 0; j < shared.length; j++) out.push(shared[j]);
+      continue;
+    }
     const spec = m.specificity;
     for (let j = 0; j < rule.declarations.length; j++) {
       const d = rule.declarations[j];
@@ -3163,6 +3263,11 @@ function collectPseudoDeclarations(resolver, node, pseudoElement, ctx, out) {
     if (rule.media !== null && !ruleMatchesMediaForCtx(rule, ctx)) continue;
     const m = matchPseudoElementSelector(rule.ast, node, pseudoElement, pseudoStates);
     if (!m.matched) continue;
+    const shared = rule.sharedDecls;
+    if (shared !== null && shared !== undefined) {
+      for (let j = 0; j < shared.length; j++) out.push(shared[j]);
+      continue;
+    }
     const spec = m.specificity;
     for (let j = 0; j < rule.declarations.length; j++) {
       const d = rule.declarations[j];
@@ -5069,9 +5174,18 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   } else {
     collectPseudoDeclarations(resolver, node, pseudoElement, ctx, decls);
   }
+  decls.sort(compareDeclPriority);
   const winners = cascadeRaw(decls);
 
-  const rawCustom = new Map(parentEntry ? parentEntry.rawCustom : []);
+  let rawCustom = parentEntry ? parentEntry.rawCustom : new Map();
+  let rawCustomOwned = !parentEntry;
+  const ownRawCustom = () => {
+    if (!rawCustomOwned) {
+      rawCustom = new Map(rawCustom);
+      rawCustomOwned = true;
+    }
+    return rawCustom;
+  };
   for (const [prop, d] of winners) {
     if (!prop.startsWith('--')) continue;
     // M1282 (CSS Variables 1 §3): custom properties are inherited, and
@@ -5083,12 +5197,12 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     // behaves as inherit) keep the parent's inherited entry unchanged.
     const kw = d.value.trim().toLowerCase();
     if (kw === 'initial') {
-      rawCustom.delete(prop);
+      if (rawCustom.has(prop)) ownRawCustom().delete(prop);
     } else if (kw === 'inherit' || kw === 'unset') {
       // Keep the inherited entry (already copied above); at the root
       // there is none, so the property stays guaranteed-invalid.
     } else {
-      rawCustom.set(prop, d.value);
+      ownRawCustom().set(prop, d.value);
     }
   }
   const lookup = (name) => (rawCustom.has(name) ? rawCustom.get(name) : undefined);
@@ -5105,8 +5219,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
       percentBase: viewport.width,
     },
   };
+  // `candidates` are already sorted by priority: decls are sorted once before
+  // cascadeRaw and the normal/side splits below preserve that order.
   const filterSideTableDecls = (candidates) => {
-    const sorted = candidates.slice().sort(compareDeclPriority);
+    const sorted = candidates;
     const accepted = new Map();
     for (const d of sorted) {
       const prop = d.prop;
@@ -5145,10 +5261,10 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
         continue;
       }
       if (isShorthand(prop)) {
-        if (isValidSideTableShorthand(prop, value, sideFilterOpts)) accepted.set(prop, d);
+        if (isValidSideTableShorthandCached(prop, value, sideFilterOpts)) accepted.set(prop, d);
         continue;
       }
-      if (isValidSideTableValue(prop, value, sideFilterOpts)) accepted.set(prop, d);
+      if (isValidSideTableValueCached(prop, value, sideFilterOpts)) accepted.set(prop, d);
     }
     return accepted;
   };
@@ -5248,25 +5364,13 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     if (c) writeColor(rec, STYLE_U32.BG_COLOR_R, c);
   }
 
-  const borderColorRaw = firstDefined(effective, [
-    'border-color',
-    'border-top-color',
-    'border-right-color',
-    'border-bottom-color',
-    'border-left-color',
-  ]);
+  const borderColorRaw = firstDefined(effective, BORDER_COLOR_EFFECTIVE_PROPS);
   if (borderColorRaw !== undefined) {
     const c = parseColor(borderColorRaw, color);
     if (c) writeColor(rec, STYLE_U32.BORDER_COLOR_R, c);
   }
 
-  const borderStyleRaw = firstDefined(effective, [
-    'border-style',
-    'border-top-style',
-    'border-right-style',
-    'border-bottom-style',
-    'border-left-style',
-  ]);
+  const borderStyleRaw = firstDefined(effective, BORDER_STYLE_EFFECTIVE_PROPS);
   if (borderStyleRaw !== undefined) {
     const e = BORDER_STYLE_MAP[borderStyleRaw.trim().toLowerCase()];
     if (e !== undefined) writeStyleU32(rec, STYLE_U32.BORDER_STYLE, e);
@@ -5320,7 +5424,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     writeStyleU32(rec, slot, value);
   }
 
-  for (const prop of Object.keys(ENUM_SLOTS)) {
+  for (const prop of ENUM_SLOT_PROPS) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
     const [slot, map] = ENUM_SLOTS[prop];
@@ -5413,7 +5517,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
 
   const calcLengths = {};
   let constraintMath = null;
-  for (const prop of Object.keys(UNIT_SLOTS)) {
+  for (const prop of UNIT_SLOT_PROPS) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
     const slot = UNIT_SLOTS[prop];
@@ -5497,7 +5601,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     } catch (_mathLengthsError) { /* record stays usable without the decomposition channel */ }
   }
 
-  for (const prop of Object.keys(FLOAT_PX_SLOTS)) {
+  for (const prop of FLOAT_PX_SLOT_PROPS) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
     let px;
@@ -5546,7 +5650,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     else if (/^[+-]?\d+$/.test(s)) writeStyleI32(rec, STYLE_U32.Z_INDEX, parseInt(s, 10));
   }
 
-  for (const [prop, slot] of [['flex-grow', STYLE_U32.FLEX_GROW], ['flex-shrink', STYLE_U32.FLEX_SHRINK]]) {
+  for (const [prop, slot] of FLEX_FACTOR_SLOTS) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
     const s = raw.trim();
@@ -6323,6 +6427,9 @@ export class StyleResolver {
         parsed.push({
           ast: { kind: 'list', selectors: elementSelectors, specificity: maxSpecificityList(elementSelectors), text: selectorText },
           declarations,
+          sharedDecls: typeof rule.selector === 'string' && elementSelectors.length === 1
+            ? buildSharedDecls(declarations, order, elementSelectors[0])
+            : null,
           media,
           order,
           index: i,
@@ -6334,6 +6441,9 @@ export class StyleResolver {
           pseudoElement,
           selector: selectorText,
           declarations,
+          sharedDecls: typeof rule.selector === 'string' && group.length === 1
+            ? buildSharedDecls(declarations, order, group[0])
+            : null,
           media,
           order,
           index: i,
