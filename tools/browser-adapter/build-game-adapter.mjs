@@ -1,28 +1,16 @@
-// Audit 浏览器适配版项目构建器（M492）：为指定游戏生成可直接打开的自包含项目
-// <out-root>/<id>/，把原游戏构建产物整目录复制进来，在入口 HTML 末尾注入
-// Audit WebGL2 UI 覆盖层运行时（__audit/overlay.mjs），并写入确定性的审计元数据。
+// Audit 浏览器适配版项目构建器（AIR1 终态引擎静态宿主）：
+// 为指定游戏生成可直接静态托管的 <out-root>/<id>/ 项目：
+//   - index.html：AIR1 浏览器宿主页（唯一可见节点由引擎创建 #air-canvas，不注入旧 DOM 覆盖层）
+//   - game/**：原游戏 site/ 整目录逐字节副本（排除 *.map 与旧 __audit）
+//   - scene.json：确定性元数据（schema=audit-air1-project/2，无时间戳/绝对路径）
+// 共享引擎资产写入 <out-root>/__engine/（每次构建幂等重生成/覆盖，不删其它游戏目录）。
 //
-// 用法（与总站 build-site.mjs 既有调用完全兼容）：
+// 用法（与总站 scripts/build-site.mjs 既有调用完全兼容）：
 //   node <auditDir>/tools/browser-adapter/build-game-adapter.mjs \
 //     --game <id> --games-root <abs gamesRoot> --engine-root <abs auditDir> \
 //     --out-root <abs site/audit> [--entry <entry>]
 //   node ... --games <id1,id2> ...
 //
-// 参数：
-//   --game <id>        单款构建（与 --games 二选一，必填其一）
-//   --games <id1,id2>  批量构建（顺序逐款；每款打印一行 JSON）
-//   --games-root <dir> 必填：games/ 根目录（其下直接是 <id>/lowpoly.json 与 site/）
-//   --engine-root <dir> audit 引擎根目录，缺省为本文件上两级（audit 根）
-//   --out-root <dir>   必填：产物根目录（通常为 site/audit）
-//   --entry <file>     缺省时读 <games-root>/<id>/lowpoly.json 的 entry，再缺省 index.html
-//
-// 产物 <out-root>/<id>/：
-//   - 原游戏 site/ 整目录的逐字节副本（排除 *.map，游戏自身运行文件齐全）
-//   - 若 entry 与 index.html 同名，直接在其上注入；否则从原 entry 生成注入后的
-//     index.html（内容 = 原 entry 原文 + 注入），原 game.html 等文件原样保留
-//   - scene.json（audit-adapter-project/1：gameId/entry/说明，无时间戳、无绝对路径）
-//   - __audit/overlay.mjs（自包含运行时，逐字节副本）
-//   - __audit/overrides.json（来自 tools/browser-adapter/overrides/<id>.json 的覆盖配置，缺省 {}）
 // stdout 成功时每款打印一行单行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}
 // 失败非零退出，stderr 输出中文原因。产物不含构建时间，逐字节可复现。
 
@@ -31,12 +19,33 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_ENGINE_ROOT = path.resolve(TOOL_DIR, '..', '..');
-const RUNTIME_REL = path.join('runtime', 'overlay.mjs');
+export const DEFAULT_ENGINE_ROOT = path.resolve(TOOL_DIR, '..', '..');
 
-export const SCENE_SCHEMA = 'audit-adapter-project/1';
-export const OVERLAY_REL = '__audit/overlay.mjs';
-export const INJECT_TAG = '<script type="module" src="./__audit/overlay.mjs"></script>';
+export const SCENE_SCHEMA = 'audit-air1-project/2';
+export const SCENE_MODE = 'air1-webgl2';
+export const ENGINE_DIR_NAME = '__engine';
+export const ENGINE_BASE = '../__engine/';
+export const GAME_BASE = './game/';
+export const ADAPTER_RUNTIME_REL = 'tools/browser-adapter/runtime/air-adapter.mjs';
+export const ADAPTER_SCHEMA_LITERAL = 'audit-air1-adapter/1';
+export const ADAPTER_KIND_LITERAL = 'air1-webgl2';
+
+export const ENGINE_ASSET_FILES = Object.freeze([
+  { src: 'src', dest: 'src', kind: 'dir' },
+  { src: 'tools/air-sample-runner/browser-boot.mjs', dest: 'tools/air-sample-runner/browser-boot.mjs', kind: 'file' },
+  { src: 'tools/air-sample-runner/step-clock.mjs', dest: 'tools/air-sample-runner/step-clock.mjs', kind: 'file' },
+  { src: ADAPTER_RUNTIME_REL, dest: ADAPTER_RUNTIME_REL, kind: 'file' },
+  {
+    src: 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
+    dest: 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
+    kind: 'file',
+  },
+  {
+    src: 'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+    dest: 'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+    kind: 'file',
+  },
+]);
 
 function fail(message) {
   throw new Error(message);
@@ -76,6 +85,13 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+function escapeJsJson(value) {
+  return JSON.stringify(value)
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
 export function readJsonIfExists(fileAbs) {
   if (!fs.existsSync(fileAbs)) return null;
   try {
@@ -99,45 +115,6 @@ export function resolveGameEntry({ gameId, gamesRoot, entryArg }) {
   return { gameDir, entry, title, lowpoly };
 }
 
-export const DEFAULT_OVERRIDES_DIR = path.join(TOOL_DIR, 'overrides');
-export const OVERRIDES_REL = '__audit/overrides.json';
-
-export function loadGameOverrides(gameId, overridesDir) {
-  assertValidGameId(gameId);
-  const dir = overridesDir ? path.resolve(overridesDir) : DEFAULT_OVERRIDES_DIR;
-  const fileAbs = path.join(dir, gameId + '.json');
-  if (!fs.existsSync(fileAbs)) return {};
-  let parsed;
-  try {
-    parsed = JSON.parse(fs.readFileSync(fileAbs, 'utf8').replace(/^\uFEFF/, ''));
-  } catch (err) {
-    fail(`游戏 ${gameId} 的 overrides 配置无法解析：${toPosix(fileAbs)}（${err.message}）`);
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    fail(`游戏 ${gameId} 的 overrides 配置必须是 JSON 对象：${toPosix(fileAbs)}`);
-  }
-  return parsed;
-}
-
-function sortJsonValue(value) {
-  if (Array.isArray(value)) return value.map(sortJsonValue);
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const k of Object.keys(value).sort(codeUnitCompare)) out[k] = sortJsonValue(value[k]);
-    return out;
-  }
-  return value;
-}
-
-// 在原 HTML 的 </body> 前插入约定脚本；原 HTML 其余部分一字不动。
-// 无 </body> 时在末尾追加。
-export function injectOverlayScript(htmlText) {
-  const tag = INJECT_TAG;
-  const idx = htmlText.toLowerCase().lastIndexOf('</body>');
-  if (idx === -1) return `${htmlText}\n${tag}\n`;
-  return `${htmlText.slice(0, idx)}${tag}\n${htmlText.slice(idx)}`;
-}
-
 function listFilesSorted(dirAbs) {
   const out = [];
   const walk = (d) => {
@@ -152,10 +129,112 @@ function listFilesSorted(dirAbs) {
   return out;
 }
 
-export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entryArg, overridesDir }) {
+function copyFileExact(srcAbs, dstAbs) {
+  fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+  fs.copyFileSync(srcAbs, dstAbs);
+}
+
+export function buildSceneMetadata({ gameId, title, entry }) {
+  return {
+    schema: SCENE_SCHEMA,
+    gameId,
+    title,
+    entry,
+    engineBase: ENGINE_BASE,
+    gameBase: GAME_BASE,
+    mode: SCENE_MODE,
+  };
+}
+
+/**
+ * 渲染 AIR1 浏览器宿主页。所有资源 URL 均为相对宿主页路径，不含绝对 `/src`；
+ * 真实 DOM 只有宿主脚本；唯一可见画布由引擎 BrowserHost 创建为 `#air-canvas`。
+ */
+export function renderGameIndexHtml({ title, scene }) {
+  const configJson = escapeJsJson(scene);
+  const titleHtml = escapeHtml(title || scene.gameId);
+  return [
+    '<!doctype html>',
+    '<html lang="zh-CN">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    `<title>${titleHtml}</title>`,
+    '<link rel="icon" href="data:,">',
+    '<style>html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#05080f}canvas#air-canvas{display:block;width:100vw !important;height:100vh !important}</style>',
+    '</head>',
+    '<body>',
+    '<script>',
+    `window.__auditAdapter = { schema: "${ADAPTER_SCHEMA_LITERAL}", kind: "${ADAPTER_KIND_LITERAL}", ready: false, renderedText: [], error: null };`,
+    '</script>',
+    '<script type="module">',
+    `import { bootAirAdapter } from "../__engine/${ADAPTER_RUNTIME_REL}";`,
+    `bootAirAdapter(${configJson});`,
+    '</script>',
+    '</body>',
+    '</html>',
+    '',
+  ].join('\n');
+}
+
+export function validateEngineAssets(engineRootAbs) {
+  const missing = [];
+  for (const asset of ENGINE_ASSET_FILES) {
+    const srcAbs = path.join(engineRootAbs, ...asset.src.split('/'));
+    if (!fs.existsSync(srcAbs)) {
+      missing.push(asset.src);
+      continue;
+    }
+    const stat = fs.statSync(srcAbs);
+    if (asset.kind === 'dir' && !stat.isDirectory()) missing.push(asset.src);
+    if (asset.kind === 'file' && !stat.isFile()) missing.push(asset.src);
+  }
+  if (missing.length > 0) {
+    fail(`Audit 引擎资产缺失：${missing.join('、')}（engine root: ${toPosix(engineRootAbs)}）`);
+  }
+}
+
+/**
+ * 幂等重生成/覆盖 <out-root>/__engine/，不触碰 out-root 下其它游戏目录。
+ */
+export function copyEngineAssets({ engineRoot, outRoot }) {
+  const engineRootAbs = path.resolve(engineRoot);
+  const outRootAbs = path.resolve(outRoot);
+  if (!fs.existsSync(engineRootAbs) || !fs.statSync(engineRootAbs).isDirectory()) {
+    fail(`引擎根目录不存在：${toPosix(engineRootAbs)}`);
+  }
+  validateEngineAssets(engineRootAbs);
+  const engineOut = path.join(outRootAbs, ENGINE_DIR_NAME);
+  fs.rmSync(engineOut, { recursive: true, force: true });
+  fs.mkdirSync(engineOut, { recursive: true });
+  let copiedFiles = 0;
+  for (const asset of ENGINE_ASSET_FILES) {
+    const srcAbs = path.join(engineRootAbs, ...asset.src.split('/'));
+    const dstAbs = path.join(engineOut, ...asset.dest.split('/'));
+    if (asset.kind === 'dir') {
+      for (const fileAbs of listFilesSorted(srcAbs)) {
+        const rel = path.relative(srcAbs, fileAbs);
+        if (rel.toLowerCase().endsWith('.map')) continue;
+        copyFileExact(fileAbs, path.join(dstAbs, rel));
+        copiedFiles += 1;
+      }
+    } else {
+      copyFileExact(srcAbs, dstAbs);
+      copiedFiles += 1;
+    }
+  }
+  return { engineOut, copiedFiles };
+}
+
+export function renderSceneText(scene) {
+  return `${JSON.stringify(scene, null, 2)}\n`;
+}
+
+export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entryArg }) {
   assertValidGameId(gameId);
   const outRootAbs = path.resolve(outRoot);
   const engineRootAbs = engineRoot ? path.resolve(engineRoot) : DEFAULT_ENGINE_ROOT;
+  validateEngineAssets(engineRootAbs);
   const { gameDir, entry, title } = resolveGameEntry({ gameId, gamesRoot, entryArg });
   if (!fs.existsSync(gameDir) || !fs.statSync(gameDir).isDirectory()) {
     fail(`游戏目录不存在：${gameId}（${toPosix(gameDir)}）`);
@@ -168,61 +247,34 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
   if (!entryAbs || !fs.existsSync(entryAbs) || !fs.statSync(entryAbs).isFile()) {
     fail(`游戏 ${gameId} 的入口文件不存在：${toPosix(path.relative(gameDir, entryAbs || path.join(siteDir, entry)))}（期望 ${toPosix(path.join(siteDir, entry))}）`);
   }
-  const runtimeAbs = path.join(TOOL_DIR, ...RUNTIME_REL.split(path.sep));
-  if (!fs.existsSync(runtimeAbs)) {
-    fail(`覆盖层运行时缺失：${toPosix(runtimeAbs)}`);
-  }
-  const overrides = loadGameOverrides(gameId, overridesDir);
-  void engineRootAbs;
+  if (!fs.existsSync(outRootAbs)) fs.mkdirSync(outRootAbs, { recursive: true });
+
+  // 1) 共享引擎资产（幂等覆盖；只重建 __engine，不删其它游戏目录）。
+  const { copiedFiles: engineFiles } = copyEngineAssets({ engineRoot: engineRootAbs, outRoot: outRootAbs });
 
   const gameOut = path.join(outRootAbs, gameId);
-  // 整目录重建：先清自己登记的 <id> 子目录，绝不动 out-root 下其它游戏。
+  // 2) 整目录重建自己登记的 <id> 子目录，绝不动 out-root 下其它游戏。
   fs.rmSync(gameOut, { recursive: true, force: true });
   fs.mkdirSync(gameOut, { recursive: true });
 
-  // 1) 递归复制原站 site/（排除 .map，不影响游戏运行）。
+  // 3) 递归复制原站 site/ 到 game/（排除 *.map 与旧 __audit 覆盖层目录）。
+  const gameOutDir = path.join(gameOut, 'game');
   const copied = [];
   for (const abs of listFilesSorted(siteDir)) {
     const rel = path.relative(siteDir, abs);
     if (rel.toLowerCase().endsWith('.map')) continue;
     if (rel === '__audit' || rel.startsWith('__audit' + path.sep)) continue;
-    const dst = path.join(gameOut, rel);
-    fs.mkdirSync(path.dirname(dst), { recursive: true });
-    fs.copyFileSync(abs, dst);
+    const dst = path.join(gameOutDir, rel);
+    copyFileExact(abs, dst);
     copied.push(toPosix(rel));
   }
-
-  // 2) 入口注入：entry 与 index.html 同名直接改副本；不同名从原 entry 生成 index.html。
-  const entryBase = path.posix.basename(entry);
-  const indexOut = path.join(gameOut, 'index.html');
-  if (entryBase === 'index.html' && entry.split('/').length === 1) {
-    const text = fs.readFileSync(indexOut, 'utf8');
-    fs.writeFileSync(indexOut, injectOverlayScript(text), 'utf8');
-  } else {
-    const sourceText = fs.readFileSync(entryAbs, 'utf8');
-    fs.writeFileSync(indexOut, injectOverlayScript(sourceText), 'utf8');
-  }
-  if (!copied.includes('index.html')) copied.push('index.html');
   copied.sort(codeUnitCompare);
 
-  // 3) 审计元数据与运行时副本。
-  const scene = {
-    schema: SCENE_SCHEMA,
-    gameId,
-    title,
-    entry,
-    mode: 'audit-webgl2-ui-overlay-project',
-    description: '自包含 Audit 适配项目：原游戏主界面（3D canvas 背景与 DOM 布局不变）由 Audit WebGL2 UI 覆盖层绘制面板与文字；图片/3D/SVG 元素保留原 DOM。',
-    overlay: OVERLAY_REL,
-    overrides: OVERRIDES_REL,
-    copiedFiles: copied,
-  };
-  fs.writeFileSync(path.join(gameOut, 'scene.json'), `${JSON.stringify(scene, null, 2)}\n`, 'utf8');
-  const overlayOut = path.join(gameOut, '__audit', 'overlay.mjs');
-  fs.mkdirSync(path.dirname(overlayOut), { recursive: true });
-  fs.copyFileSync(runtimeAbs, overlayOut);
-  const overridesOut = path.join(gameOut, OVERRIDES_REL);
-  fs.writeFileSync(overridesOut, `${JSON.stringify(sortJsonValue(overrides), null, 2)}\n`, 'utf8');
+  // 4) 确定性 scene 元数据与 AIR1 宿主页。
+  const scene = buildSceneMetadata({ gameId, title, entry });
+  fs.writeFileSync(path.join(gameOut, 'scene.json'), renderSceneText(scene), 'utf8');
+  const indexHtml = renderGameIndexHtml({ title, scene });
+  fs.writeFileSync(path.join(gameOut, 'index.html'), indexHtml, 'utf8');
 
   return {
     game: gameId,
@@ -232,6 +284,8 @@ export function buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entry
     entry,
     title,
     scene,
+    copiedFiles: copied,
+    engineFiles,
   };
 }
 
@@ -295,7 +349,7 @@ export function main(argv = process.argv.slice(2)) {
   const opts = parseArgs(argv);
   if (opts.help) {
     process.stdout.write([
-      'Audit 浏览器适配版项目构建器',
+      'Audit AIR1 浏览器适配版项目构建器',
       '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>]',
       '批量：node tools/browser-adapter/build-game-adapter.mjs --games <id1,id2> --games-root <dir> --out-root <dir>',
       '单款成功输出一行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}；批量时每款一行。',
@@ -317,8 +371,7 @@ export function main(argv = process.argv.slice(2)) {
   if (!fs.existsSync(gamesRoot) || !fs.statSync(gamesRoot).isDirectory()) {
     fail(`games 根目录不存在：${toPosix(gamesRoot)}`);
   }
-  const runtimeAbs = path.join(TOOL_DIR, ...RUNTIME_REL.split(path.sep));
-  if (!fs.existsSync(runtimeAbs)) fail(`覆盖层运行时缺失：${toPosix(runtimeAbs)}`);
+  validateEngineAssets(engineRoot);
   for (const gameId of gameIds) {
     const result = buildGameAdapter({ gameId, gamesRoot, engineRoot, outRoot, entryArg: opts.entry || undefined });
     process.stdout.write(`${JSON.stringify({ game: result.game, ok: true, out: result.out })}\n`);
