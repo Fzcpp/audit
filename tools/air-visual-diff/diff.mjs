@@ -824,8 +824,9 @@ export function buildHotspotContactSheetImage(originalInput, airInput, options =
     const drawH = Math.max(1, Math.floor(tile.height * scale));
     // M75: hoist the nearest-neighbor source column/row walks out of the
     // inner loop (identical Math.floor(d/scale) values, clamped identically)
-    // and compute each channel delta once instead of twice.
-    const srcCols = new Int32Array(drawW);
+    // and compute each channel delta once instead of twice. Float64Array keeps
+    // tile.x exact (no int32 wrap) and matches the original double math.
+    const srcCols = new Float64Array(drawW);
     for (let dx = 0; dx < drawW; dx += 1) {
       srcCols[dx] = tile.x + Math.min(tile.width - 1, Math.floor(dx / scale));
     }

@@ -400,6 +400,113 @@ test('m75: word fast paths handle misaligned subarray views without throwing', (
   assert.deepEqual(triptych.data, buildTriptychImage(alignedA, alignedB, {}).data);
 });
 
+test('m75: hotspot sheet with out-of-int32 tile.x/tile.y via opts.tiles matches unwrapped reference', () => {
+  const original = lcgImage(8, 8, 424242);
+  const air = lcgImage(8, 8, 535353);
+  const tolerance = 0;
+  const amplify = 4;
+  const labelHeight = 10;
+  const cellWidth = 160;
+  const cellHeight = 140;
+  const gutter = 8;
+  const columns = 4;
+
+  // opts.tiles accepts any integer x/y (Number.isInteger passes 2**32). Coordinates
+  // like 2**32 or 3*2**32 wrap to 0 under Int32Array storage and would paint pixels
+  // from the origin; 2**32+1 wraps to 1. All must stay out-of-bounds and keep the
+  // gray cell background, matching base float64 arithmetic.
+  const rawTiles = [
+    { x: 2 ** 32, y: 0, width: 4, height: 4, diffPixels: 100 },
+    { x: 2 ** 32 + 1, y: 1, width: 4, height: 4, diffPixels: 90 },
+    { x: -(2 ** 32), y: 0, width: 4, height: 4, diffPixels: 80 },
+    { x: 0, y: 2 ** 32, width: 4, height: 4, diffPixels: 70 },
+    { x: 3 * (2 ** 32), y: 2, width: 8, height: 8, diffPixels: 60 },
+    { x: 2, y: 2, width: 4, height: 4, diffPixels: 50 }, // in-bounds control tile
+  ];
+
+  const sheet = buildHotspotContactSheetImage(original, air, {
+    tiles: rawTiles, tolerance, amplify,
+  });
+  assert.ok(sheet, 'sheet renders for out-of-range integer tiles');
+  assert.equal(sheet.tiles.length, rawTiles.length);
+  assert.equal(sheet.width, columns * cellWidth + (columns + 1) * gutter);
+
+  const rows = Math.ceil(rawTiles.length / columns);
+  const outWidth = sheet.width;
+  const outHeight = rows * cellHeight + (rows + 1) * gutter;
+  assert.equal(sheet.height, outHeight);
+
+  // Brute-force reference using the pre-hoist per-pixel formula.
+  const expected = new Uint8ClampedArray(outWidth * outHeight * 4);
+  for (let i = 0; i < expected.length; i += 4) {
+    expected[i] = 51; expected[i + 1] = 64; expected[i + 2] = 79; expected[i + 3] = 255;
+  }
+  // Mirror fillRect + label bar + rank label of an all-out-of-bounds cell so a
+  // regression that only wraps *some* columns cannot hide behind labels.
+  const cropHeight = Math.max(0, cellHeight - labelHeight);
+  const sorted = rawTiles.map((t, index) => ({ ...t, index })).sort((a, b) => (
+    (b.diffPixels - a.diffPixels) || (b.index - a.index)
+  ));
+  sorted.forEach((tile, rankIndex) => {
+    const cellCol = rankIndex % columns;
+    const cellRow = Math.floor(rankIndex / columns);
+    const cellX = gutter + cellCol * (cellWidth + gutter);
+    const cellY = gutter + cellRow * (cellHeight + gutter);
+    const scale = Math.min(cellWidth / tile.width, cropHeight > 0 ? cropHeight / tile.height : 1);
+    const drawW = Math.max(1, Math.floor(tile.width * scale));
+    const drawH = Math.max(1, Math.floor(tile.height * scale));
+    for (let dy = 0; dy < drawH; dy += 1) {
+      const srcY = tile.y + Math.min(tile.height - 1, Math.floor(dy / scale));
+      for (let dx = 0; dx < drawW; dx += 1) {
+        const srcX = tile.x + Math.min(tile.width - 1, Math.floor(dx / scale));
+        if (srcX < 0 || srcY < 0 || srcX >= original.width || srcY >= original.height) continue;
+        const srcAt = (srcY * original.width + srcX) * 4;
+        const d0 = Math.abs(original.data[srcAt] - air.data[srcAt]);
+        const d1 = Math.abs(original.data[srcAt + 1] - air.data[srcAt + 1]);
+        const d2 = Math.abs(original.data[srcAt + 2] - air.data[srcAt + 2]);
+        const d3 = Math.abs(original.data[srcAt + 3] - air.data[srcAt + 3]);
+        const pixelMax = Math.max(d0, d1, d2, d3);
+        const at = ((cellY + dy) * outWidth + (cellX + dx)) * 4;
+        if (pixelMax > tolerance) {
+          expected[at] = Math.round((original.data[srcAt] + Math.min(255, d0 * amplify)) / 2);
+          expected[at + 1] = Math.round((original.data[srcAt + 1] + Math.min(255, d1 * amplify)) / 2);
+          expected[at + 2] = Math.round((original.data[srcAt + 2] + Math.min(255, d2 * amplify)) / 2);
+        } else {
+          expected[at] = original.data[srcAt];
+          expected[at + 1] = original.data[srcAt + 1];
+          expected[at + 2] = original.data[srcAt + 2];
+        }
+        expected[at + 3] = 255;
+      }
+    }
+  });
+
+  // Compare the whole crop region (all rows above the label bar) byte-for-byte.
+  // Label bars / rank text are identical inputs for sheet and reference, so mask
+  // only label-bar rows; every crop pixel must match including out-of-bounds gray.
+  for (let rankIndex = 0; rankIndex < sorted.length; rankIndex += 1) {
+    const cellCol = rankIndex % columns;
+    const cellRow = Math.floor(rankIndex / columns);
+    const cellX = gutter + cellCol * (cellWidth + gutter);
+    const cellY = gutter + cellRow * (cellHeight + gutter);
+    for (let y = cellY; y < cellY + cropHeight; y += 1) {
+      for (let x = cellX; x < cellX + cellWidth; x += 1) {
+        const at = (y * outWidth + x) * 4;
+        for (let c = 0; c < 4; c += 1) {
+          assert.equal(sheet.data[at + c], expected[at + c], `cell ${rankIndex} (${x},${y}) channel ${c}`);
+        }
+      }
+    }
+  }
+
+  // Explicit anchor on the P2-1 repro: cell pixel (0,0) for tile.x = 2**32 stays gray.
+  const firstAt = (gutter * sheet.width + gutter) * 4;
+  assert.deepEqual(
+    Array.from(sheet.data.subarray(firstAt, firstAt + 4)),
+    [51, 64, 79, 255],
+  );
+});
+
 test('m75: invalid inputs still fail closed after optimization', () => {
   const tiny = makeImage(2, 2, () => [0, 0, 0, 255]);
   // Size mismatch across every builder.
