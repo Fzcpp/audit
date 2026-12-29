@@ -7,7 +7,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import {
+  createAirGameBoot,
+  airWebBootError,
+  AIR_WEB_BOOT_ERROR as CODES,
+} from '../../src/air-web-boot/index.mjs';
 import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
 import {
   createFakeEnv,
@@ -225,6 +229,74 @@ test('M76 CSS prefetch: distinct external stylesheets are issued up front, await
     boot.dispose();
   }
 });
+
+// P2-1 regression (review round 1): after the await loop aborts on an early
+// entry, later prefetch chains are never awaited, so they must settle blind
+// ({ ok | error } entries) and can never surface as unhandled rejections.
+// Covers both abort flavors: dispose-before-first-settle (the first entry's
+// checkDisposed throws DISPOSED; a late second fetch resolving must be
+// swallowed) and a boot-error fetch failure on the first entry (a late
+// second fetch resolving after dispose must still be swallowed).
+for (const scenario of ['dispose-abort', 'boot-error-abort']) {
+  test(`M76 CSS prefetch P2-1 ${scenario}: late-settling second stylesheet produces no unhandled rejection`, async () => {
+    const html = '<html><head>'
+      + '<link rel="stylesheet" href="./a.css"><link rel="stylesheet" href="./b.css">'
+      + '</head><body><div class="x">x</div></body></html>';
+    const started = [];
+    const gates = { [CSS_A]: deferred(), [CSS_B]: deferred() };
+    const bootError = airWebBootError(
+      CODES.CSS_LOAD_FAILED,
+      'air-web-boot: failed to load stylesheet (gated boot-error fixture)',
+      { url: CSS_A },
+    );
+    const fetchText = (url) => {
+      if (url === BASE) return Promise.resolve(html);
+      started.push(url);
+      return gates[url].promise;
+    };
+    const fetchBytes = (url) => Promise.reject(new Error(`unexpected bytes fetch ${url}`));
+    const { boot, stub } = makeBoot({ fetchText, fetchBytes });
+    const unhandled = [];
+    const onUnhandled = (reason) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const initPromise = boot.init();
+      // Both stylesheet fetches are issued up front, in document order.
+      await waitForStarted(started, 2, 'P2-1 prefetch issuance');
+      assert.deepEqual(started, [CSS_A, CSS_B]);
+      if (scenario === 'dispose-abort') {
+        boot.dispose();
+        gates[CSS_A].resolve('.a { color: red; }');
+        await assert.rejects(
+          initPromise,
+          (err) => err.name === 'AirWebBootError' && err.code === CODES.DISPOSED,
+          'init rejects DISPOSED from the first entry check',
+        );
+      } else {
+        gates[CSS_A].reject(bootError);
+        await assert.rejects(
+          initPromise,
+          (err) => err === bootError,
+          'init rejects with the first entry boot error, unchanged',
+        );
+        boot.dispose();
+      }
+      // Late settle of the abandoned second chain: on the pre-fix code the
+      // ok-handler checkDisposed threw DISPOSED into a chain nobody awaited.
+      gates[CSS_B].resolve('.b { color: blue; }');
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(stub.instances.length, 0, 'assembly never created');
+      assert.deepEqual(
+        unhandled.map((e) => (e && e.code) || String(e)),
+        [],
+        'no unhandled rejection from the abandoned prefetch chain',
+      );
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+      boot.dispose();
+    }
+  });
+}
 
 test('M76 CSS prefetch: a failed stylesheet still fails closed with CSS_LOAD_FAILED at its document position', async () => {
   const html = '<html><head>'

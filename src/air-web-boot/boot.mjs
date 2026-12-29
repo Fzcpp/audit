@@ -6588,13 +6588,14 @@ export function createAirGameBoot(input = {}) {
     if (!prebakeSkipCssText) {
       // M76 r2: issue every distinct external fetch up front so the round
       // trips overlap instead of serializing one stylesheet at a time.
-      // Observable order is preserved exactly: the promise chain is awaited
-      // in document order, `checkDisposed` runs after each settle in that
-      // same order, a boot (disposed) error still aborts at the first URL
-      // that carries it, and the failure map records the same { ok, text |
-      // error } entries the sequential loop produced. Fetches for URLs
-      // behind a disposed abort may already be in flight (read-only);
-      // their rejections stay handled by the per-URL chain below.
+      // Observable order is preserved exactly: the chains settle blind into
+      // { ok, text | error } entries (they never reject), are awaited in
+      // document order, and the await loop below runs `checkDisposed` after
+      // each entry in that same order and rethrows a boot error at the
+      // first URL that carries it — identical to the sequential loop. A
+      // chain behind an aborting entry is never awaited, but because it
+      // can only settle into a recorded entry it cannot surface as an
+      // unhandled rejection either.
       const prefetchChain = [];
       for (const source of collectCssSources(doc, baseUrlResolved)) {
         if (source.kind !== 'external' || !source.url || prefetchedCss.has(source.url)) continue;
@@ -6603,22 +6604,27 @@ export function createAirGameBoot(input = {}) {
         // loop (which recorded it in prefetchedCss before moving on).
         prefetchedCss.set(source.url, null);
         const url = source.url;
-        prefetchChain.push(
-          Promise.resolve()
+        prefetchChain.push({
+          url,
+          pending: Promise.resolve()
             .then(() => loader.fetchText(url))
             .then(
-              (text) => {
-                checkDisposed('css-prefetch');
-                prefetchedCss.set(url, { ok: true, text });
-              },
-              (err) => {
-                if (isAirWebBootError(err)) throw err;
-                prefetchedCss.set(url, { ok: false, error: err });
-              },
+              (text) => ({ ok: true, text }),
+              (err) => ({ ok: false, error: err }),
             ),
-        );
+        });
       }
-      for (const pending of prefetchChain) await pending;
+      for (const { url, pending } of prefetchChain) {
+        const entry = await pending;
+        if (entry.ok) {
+          checkDisposed('css-prefetch');
+          prefetchedCss.set(url, entry);
+        } else if (isAirWebBootError(entry.error)) {
+          throw entry.error;
+        } else {
+          prefetchedCss.set(url, entry);
+        }
+      }
       checkDisposed('css-prefetch');
     }
 
