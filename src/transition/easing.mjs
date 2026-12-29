@@ -75,6 +75,13 @@ export function cubicBezier(x1, y1, x2, y2) {
   const mcx = 3 * (1 - p2x);
   const mbx = 3 * ((1 - p1x) - (1 - p2x)) - mcx;
   const max_ = 1 - mcx - mbx;
+  // Mirrored slope coefficients, precomputed once so the hot loop needs no
+  // per-iteration branch (value arithmetic is identical; slope in s-space is
+  // (3 * max_ * t + 2 * mbx) * t + mcx exactly as before).
+  const mSlopeA = 3 * max_;
+  const mSlopeB = 2 * mbx;
+  const dSlopeA = 3 * ax;
+  const dSlopeB = 2 * bx;
   // Bernstein basis avoids Horner cancellation for large or steeply opposed y1,y2
   // (e.g. By(0.5) for (1e15, -1e15) must be 0.125, not 0 from lost t^3) and never
   // overflows 3*y when y approaches Number.MAX_VALUE.
@@ -129,25 +136,43 @@ export function cubicBezier(x1, y1, x2, y2) {
     let high = 1;
     let t = target;
 
-    for (let i = 0; i < 64; i += 1) {
-      const value = mirrored
-        ? ((max_ * t + mbx) * t + mcx) * t
-        : ((ax * t + bx) * t + cx) * t;
-      if (value === target) {
-        return mirrored ? sampleMirroredY(t) : sampleY(t);
+    // Bracketed Newton-Raphson with bisection fallback whenever the tangent is
+    // flat or the Newton step leaves [low, high]. The loop is split by
+    // direction so the hot body carries no `mirrored` branch; both sides
+    // execute the identical arithmetic sequence (same bracket updates, same
+    // candidate acceptance, same bisection midpoint) in their own coefficients.
+    if (mirrored) {
+      for (let i = 0; i < 64; i += 1) {
+        const value = ((max_ * t + mbx) * t + mcx) * t;
+        if (value === target) return sampleMirroredY(t);
+        if (value < target) low = t;
+        else high = t;
+        if (high - low <= bracketTol) {
+          const mid = (low + high) * 0.5;
+          return sampleMirroredY(mid);
+        }
+        const slope = (mSlopeA * t + mSlopeB) * t + mcx;
+        let next = NaN;
+        if (slope > 1e-14) {
+          const candidate = t - (value - target) / slope;
+          if (candidate > low && candidate < high) next = candidate;
+        }
+        if (!(next >= low && next <= high)) next = (low + high) * 0.5;
+        t = next;
       }
+      const mid = (low + high) * 0.5;
+      return sampleMirroredY(mid);
+    }
+    for (let i = 0; i < 64; i += 1) {
+      const value = ((ax * t + bx) * t + cx) * t;
+      if (value === target) return sampleY(t);
       if (value < target) low = t;
       else high = t;
       if (high - low <= bracketTol) {
         const mid = (low + high) * 0.5;
-        return mirrored ? sampleMirroredY(mid) : sampleY(mid);
+        return sampleY(mid);
       }
-
-      // Bracketed Newton-Raphson with bisection fallback whenever the tangent is
-      // flat or the Newton step leaves [low, high].
-      const slope = mirrored
-        ? (3 * max_ * t + 2 * mbx) * t + mcx
-        : (3 * ax * t + 2 * bx) * t + cx;
+      const slope = (dSlopeA * t + dSlopeB) * t + cx;
       let next = NaN;
       if (slope > 1e-14) {
         const candidate = t - (value - target) / slope;
@@ -157,7 +182,7 @@ export function cubicBezier(x1, y1, x2, y2) {
       t = next;
     }
     const mid = (low + high) * 0.5;
-    return mirrored ? sampleMirroredY(mid) : sampleY(mid);
+    return sampleY(mid);
   }
 
   return evaluate;
@@ -183,23 +208,35 @@ export function steps(n, position = 'end') {
   const jumps = kind === STEP_JUMP_NONE ? count - 1 : (kind === STEP_JUMP_BOTH ? count + 1 : count);
   const incrementsOnStart = kind === STEP_JUMP_START || kind === STEP_JUMP_BOTH;
 
-  const evaluateSteps = function evaluateSteps(inputProgress, before = false) {
+  // Specialized evaluators: the step position is a construction-time constant,
+  // so each kind folds its `incrementsOnStart` branch and the integer-boundary
+  // `before` probe into its own body. Arithmetic is identical to the generic
+  // form for every input (same scaled value, same floor, same clamp order).
+  function evaluateStepsStart(inputProgress, before) {
     if (typeof inputProgress !== 'number' || Number.isNaN(inputProgress)) {
       throw new TypeError(`steps progress must be a finite number, got ${String(inputProgress)}`);
     }
-    if (!Number.isFinite(inputProgress)) {
-      return inputProgress > 0 ? 1 : 0;
-    }
+    if (!Number.isFinite(inputProgress)) return inputProgress > 0 ? 1 : 0;
     const scaled = inputProgress * count;
-    let currentStep = Math.floor(scaled);
-    if (incrementsOnStart) currentStep += 1;
-    if (before === true) {
-      if (scaled - currentStep + (incrementsOnStart ? 1 : 0) === 0) currentStep -= 1;
-    }
+    let currentStep = Math.floor(scaled) + 1;
+    if (before === true && scaled - currentStep + 1 === 0) currentStep -= 1;
     if (inputProgress >= 0 && currentStep < 0) currentStep = 0;
     if (inputProgress <= 1 && currentStep > jumps) currentStep = jumps;
     return currentStep / jumps;
-  };
+  }
+  function evaluateStepsEnd(inputProgress, before) {
+    if (typeof inputProgress !== 'number' || Number.isNaN(inputProgress)) {
+      throw new TypeError(`steps progress must be a finite number, got ${String(inputProgress)}`);
+    }
+    if (!Number.isFinite(inputProgress)) return inputProgress > 0 ? 1 : 0;
+    const scaled = inputProgress * count;
+    let currentStep = Math.floor(scaled);
+    if (before === true && scaled - currentStep === 0) currentStep -= 1;
+    if (inputProgress >= 0 && currentStep < 0) currentStep = 0;
+    if (inputProgress <= 1 && currentStep > jumps) currentStep = jumps;
+    return currentStep / jumps;
+  }
+  const evaluateSteps = incrementsOnStart ? evaluateStepsStart : evaluateStepsEnd;
   evaluateSteps.kind = EASING_STEPS;
   evaluateSteps.type = 'steps';
   evaluateSteps.count = count;
