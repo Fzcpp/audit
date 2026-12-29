@@ -1175,15 +1175,109 @@ for (const kebab of COMPUTED_STYLE_PROPERTIES) {
   KEBAB_BY_CAMEL.set(toCamelStyleProp(kebab), kebab);
 }
 
+// Hot snapshot template (M81): buildSnapshotValues fills every known
+// property before the snapshot constructor runs: the indexable property
+// list, the 'outline-color' initial value the list omits, and the
+// 'border-width' shorthand derived from the four side widths. The gate is
+// exact: same-key-count alone is not enough, every own key of values must
+// be a template key (the dense Object.keys pass also yields the insertion
+// order). Because the template set has no duplicates, equal cardinality
+// plus full membership also proves every template key is present. Extra
+// or unknown keys, sparse values, inherited/null prototypes and symbol
+// keys all fall back to the original per-entry build.
+const SNAPSHOT_TEMPLATE_KEYS = (() => {
+  const keys = [];
+  const seen = new Set();
+  const push = (key) => {
+    if (!seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  };
+  for (const key of COMPUTED_STYLE_PROPERTIES) push(key);
+  for (const key of Object.keys(INITIAL_VALUES)) push(key);
+  push('border-width');
+  return Object.freeze(keys);
+})();
+const SNAPSHOT_TEMPLATE_CAMELS = Object.freeze(
+  SNAPSHOT_TEMPLATE_KEYS.map((kebab) => toCamelStyleProp(kebab)),
+);
+const SNAPSHOT_TEMPLATE_SET = new Set(SNAPSHOT_TEMPLATE_KEYS);
+// Template key -> camel form, plus the (few) template keys the shared
+// camel table does not know. Precomputed once so adoption never
+// re-derives a camel form per snapshot.
+const SNAPSHOT_CAMEL_BY_KEBAB = new Map();
+const SNAPSHOT_TEMPLATE_UNKNOWN = [];
+for (let i = 0; i < SNAPSHOT_TEMPLATE_KEYS.length; i += 1) {
+  const kebab = SNAPSHOT_TEMPLATE_KEYS[i];
+  const camel = SNAPSHOT_TEMPLATE_CAMELS[i];
+  SNAPSHOT_CAMEL_BY_KEBAB.set(kebab, camel);
+  if (!KEBAB_BY_CAMEL.has(camel)) SNAPSHOT_TEMPLATE_UNKNOWN.push(Object.freeze([camel, kebab]));
+}
+Object.freeze(SNAPSHOT_TEMPLATE_UNKNOWN);
+// Diagnostic counter for regression tests proving the template path engages;
+// the snapshot build itself never reads it.
+let snapshotFastPathAdoptions = 0;
+export function getSnapshotFastPathAdoptions() { return snapshotFastPathAdoptions; }
+
 class ComputedStyleSnapshot {
   constructor(data) {
-    const values = new Map();
-    for (const [key, value] of Object.entries(data.values)) {
-      values.set(key, value === null || value === undefined ? '' : String(value));
+    // Hot template fast path (M81): buildSnapshotValues returns a plain
+    // values object holding exactly the full known key set, so the common
+    // case adopts it without a per-entry rebuild. The gate re-checks the
+    // value-object shape exactly: template-sized Object.keys, every key a
+    // template key (equal cardinality then implies full coverage), plain
+    // prototype and no symbol keys. Any deviation (extra/unknown keys,
+    // sparse values, inherited or symbol keys) falls through to the
+    // original per-entry build below, which keeps the exotic shapes
+    // (direct construction, hostile defines) behaving as before.
+    let fastValues = null;
+    let valueKeys = null;
+    if (data && data.values && data.custom
+      && typeof data.values === 'object' && typeof data.custom === 'object'
+      && Object.getPrototypeOf(data.values) === Object.prototype
+      && Object.getPrototypeOf(data.custom) === Object.prototype) {
+      valueKeys = Object.keys(data.values);
+      if (valueKeys.length === SNAPSHOT_TEMPLATE_KEYS.length
+        && Object.getOwnPropertySymbols(data.values).length === 0
+        && Object.getOwnPropertySymbols(data.custom).length === 0) {
+        let templateExact = true;
+        for (let i = 0; i < valueKeys.length; i += 1) {
+          if (!SNAPSHOT_TEMPLATE_SET.has(valueKeys[i])) { templateExact = false; break; }
+        }
+        if (templateExact) {
+          fastValues = data.values;
+          snapshotFastPathAdoptions += 1;
+        }
+      }
     }
+    const values = new Map();
+    if (fastValues) {
+      for (let i = 0; i < valueKeys.length; i += 1) {
+        const key = valueKeys[i];
+        const value = fastValues[key];
+        values.set(key, value === null || value === undefined ? '' : typeof value === 'string' ? value : String(value));
+      }
+    } else {
+      for (const [key, value] of Object.entries(data.values)) {
+        values.set(key, value === null || value === undefined ? '' : String(value));
+      }
+    }
+    // Custom values are read exactly once, in the same after-values order as
+    // the per-entry Object.entries path, so getter side effects and coercion
+    // stay identical on both paths.
     const custom = new Map();
-    for (const [key, value] of Object.entries(data.custom)) {
-      custom.set(key, value === null || value === undefined ? '' : String(value));
+    if (fastValues) {
+      const customKeys = Object.keys(data.custom);
+      for (let i = 0; i < customKeys.length; i += 1) {
+        const key = customKeys[i];
+        const value = data.custom[key];
+        custom.set(key, value === null || value === undefined ? '' : typeof value === 'string' ? value : String(value));
+      }
+    } else {
+      for (const [key, value] of Object.entries(data.custom)) {
+        custom.set(key, value === null || value === undefined ? '' : String(value));
+      }
     }
     // Camel names resolve through the shared KEBAB_BY_CAMEL table first;
     // only custom properties (and any non-known key) need a per-snapshot
@@ -1196,11 +1290,29 @@ class ComputedStyleSnapshot {
     // every key through toCamelStyleProp again.
     const camelMap = new Map();
     for (const key of custom.keys()) camelMap.set(key, key);
-    for (const key of values.keys()) {
-      if (!KEBAB_BY_CAMEL.has(key)) camelMap.set(toCamelStyleProp(key), key);
+    if (fastValues) {
+      // Template adoption: known camel names resolve through the shared
+      // KEBAB_BY_CAMEL table before camelMap is consulted, so only the
+      // template keys that table does not know (outline-color and
+      // border-width) need per-snapshot camel entries.
+      for (let i = 0; i < SNAPSHOT_TEMPLATE_UNKNOWN.length; i += 1) {
+        const [camel, kebab] = SNAPSHOT_TEMPLATE_UNKNOWN[i];
+        camelMap.set(camel, kebab);
+      }
+    } else {
+      for (const key of values.keys()) {
+        if (!KEBAB_BY_CAMEL.has(key)) camelMap.set(toCamelStyleProp(key), key);
+      }
     }
     const ownKeysCache = [];
-    if (custom.size === 0) {
+    if (fastValues) {
+      // Same insertion order the per-entry build produced: values keys
+      // in data.values order (template camels), then custom keys.
+      for (let i = 0; i < valueKeys.length; i += 1) {
+        ownKeysCache.push(SNAPSHOT_CAMEL_BY_KEBAB.get(valueKeys[i]));
+      }
+      for (const key of custom.keys()) ownKeysCache.push(key);
+    } else if (custom.size === 0) {
       let sawUnknownValueKey = false;
       for (const key of values.keys()) {
         if (!KEBAB_BY_CAMEL.has(key)) { sawUnknownValueKey = true; break; }
@@ -2410,8 +2522,17 @@ export function createComputedStyleService(options = {}) {
   // channel (delivering records to the runtime exactly once); a resolver with
   // an attached `__airFlushDirty` hook is used next, then the document's own
   // `flushDirtyBatch({ notify: true })`.
-  function flushPendingDirty() {
-    if (!doc || typeof doc.hasPendingDirty !== 'function' || !doc.hasPendingDirty()) return;
+  // Dirty-probe memo (M81): the clean path probes hasPendingDirty() once
+  // instead of twice. A pending document still flushes and is re-probed
+  // after the flush for the invalidate gate, so the gate always judges
+  // post-flush state (same as before the memo) and mutations landing
+  // during the flush are still seen.
+  function hasPendingDirty() {
+    return !!doc && typeof doc.hasPendingDirty === 'function' && doc.hasPendingDirty();
+  }
+
+  function flushPendingDirty(pending) {
+    if (!pending) return;
     const resolver = activeResolver();
     let flush = flushStylesIfDirtyFn;
     if (!flush && resolver && typeof resolver.__airFlushDirty === 'function') {
@@ -2441,7 +2562,8 @@ export function createComputedStyleService(options = {}) {
       throw new TypeError('getComputedStyle requires an Element');
     }
     const pseudoName = normalizePseudoArgument(pseudoElement);
-    flushPendingDirty();
+    const pendingDirty = hasPendingDirty();
+    flushPendingDirty(pendingDirty);
     const resolver = activeResolver();
     const viewport = getViewportFn() || { width: 0, height: 0 };
     const targetNode = element;
@@ -2465,8 +2587,10 @@ export function createComputedStyleService(options = {}) {
     // dirty record keeps the old unconditional invalidate. The resolver
     // cache also re-checks nodeMatchesInputs on every hit, so a direct
     // node field poke that bypasses the dirty channel still misses the
-    // cache and recomputes.
-    const docClean = !doc || typeof doc.hasPendingDirty !== 'function' || !doc.hasPendingDirty();
+    // cache and recomputes. When the entry probe already saw a clean
+    // document that single probe is conclusive; after a flush the gate
+    // re-probes so it judges the post-flush state.
+    const docClean = !pendingDirty || !hasPendingDirty();
     try {
       if (resolver && typeof resolver.invalidate === 'function' && !docClean) {
         resolver.invalidate(targetNode);
