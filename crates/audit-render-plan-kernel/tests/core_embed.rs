@@ -337,3 +337,60 @@ fn init_preserves_sessions_and_abi_behavior() {
         STATUS_INVALID_HANDLE
     );
 }
+
+#[test]
+fn input_staging_uses_shared_arena_render_slot_with_64mib_cap() {
+    use audit_arena::{
+        capacity, slot_layout, stage_ensure, ARENA_MAX_BYTES, FONT_SLOT, RENDER_SLOT, SLOT_ALIGN,
+    };
+
+    assert_eq!(wasm_abi::MAX_STAGE_BYTES, ARENA_MAX_BYTES as u64);
+    assert_eq!(wasm_abi::MAX_STAGE_BYTES, 64 * 1024 * 1024);
+
+    // A sibling slot staged in the shared singleton keeps its cursor across
+    // render staging: stage_ensure only resets the Render slot cursor.
+    let font_ptr = stage_ensure(FONT_SLOT, 320).expect("stage font slot");
+    assert!(!font_ptr.is_null());
+    let font_used_before = slot_layout().used[FONT_SLOT.index()];
+
+    let ptr = wasm_abi::air_render_input_ensure_capacity(128);
+    assert!(!ptr.is_null());
+    assert_eq!(ptr as usize % SLOT_ALIGN, 0);
+    let cap_after_small = wasm_abi::air_render_input_capacity_u32();
+    assert_eq!(cap_after_small as usize, capacity(RENDER_SLOT) / 4);
+    assert_eq!(cap_after_small, 32);
+    assert_eq!(cap_after_small % 16, 0, "slot capacity is 64-byte aligned");
+    let layout = slot_layout();
+    assert_eq!(layout.used[FONT_SLOT.index()], font_used_before);
+    assert_eq!(layout.capacities[FONT_SLOT.index()], 320);
+    assert_eq!(layout.used[RENDER_SLOT.index()], 128);
+    assert_eq!(layout.capacities[RENDER_SLOT.index()], 128);
+
+    // Requests above the canonical 64 MiB cap return null and leave the
+    // layout, capacities and cursors unchanged.
+    assert!(wasm_abi::air_render_input_ensure_capacity((ARENA_MAX_BYTES + 1) as u32).is_null());
+    assert!(wasm_abi::air_render_input_ensure_capacity(1 << 30).is_null());
+    assert!(wasm_abi::air_render_input_ensure_capacity(u32::MAX).is_null());
+    assert_eq!(wasm_abi::air_render_input_capacity_u32(), cap_after_small);
+    assert_eq!(slot_layout(), layout);
+
+    // Zero-byte staging is accepted, resets only the Render cursor and keeps
+    // the slot capacity.
+    let zero = wasm_abi::air_render_input_ensure_capacity(0);
+    assert!(!zero.is_null());
+    assert_eq!(zero as usize % SLOT_ALIGN, 0);
+    assert_eq!(wasm_abi::air_render_input_capacity_u32(), cap_after_small);
+    assert_eq!(slot_layout().used[RENDER_SLOT.index()], 0);
+    assert_eq!(slot_layout().used[FONT_SLOT.index()], font_used_before);
+
+    // Growth reports the arena slot capacity in u32 words, and init() keeps
+    // the staged capacity without clearing the slot.
+    let grown = wasm_abi::air_render_input_ensure_capacity(4096 * 4);
+    assert!(!grown.is_null());
+    assert_eq!(grown as usize % SLOT_ALIGN, 0);
+    assert_eq!(wasm_abi::air_render_input_capacity_u32(), 4096);
+    assert_eq!(slot_layout().used[RENDER_SLOT.index()], 4096 * 4);
+    assert_eq!(core_embed::init(), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_input_capacity_u32(), 4096);
+    assert_eq!(slot_layout().used[RENDER_SLOT.index()], 4096 * 4);
+}
