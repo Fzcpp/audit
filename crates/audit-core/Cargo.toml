@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "audit-core"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Audit unified persistent core: layout, style, render-plan and font-shaper namespaces in one wasm module with shared linear memory"
+
+[lib]
+name = "audit_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

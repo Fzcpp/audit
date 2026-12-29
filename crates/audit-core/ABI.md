@@ -1,0 +1,334 @@
+# audit-core — unified persistent core ABI contract (version 1, bootstrap)
+
+Status: **bootstrap skeleton**. `air_core_abi_version()` returns `1`. This
+build links no namespace yet, so `air_core_capabilities()` returns `0` and
+only the two core function exports plus the linker exports (`memory`,
+`__data_end`, `__heap_base`) are present. This document defines the complete
+109-function union contract that the integrated unified module must preserve
+verbatim when the layout, style, render-plan and font-shaper namespaces are
+linked into this crate.
+
+## 1. Module-level contract
+
+### 1.1 Artifact and target
+
+- Crate: `crates/audit-core` (`[workspace]` isolated, `cdylib` + `rlib`, no
+  dependencies in the bootstrap).
+- Target: `wasm32-unknown-unknown`; committed artifact
+  `crates/audit-core/dist/audit_core.wasm`.
+- **0 imports**: no WASI, no `env` host functions, tables, memories or
+  globals. The module instantiates with an empty import object (`{}`).
+- **Exactly one exported linear memory** named `memory`, shared by every
+  namespace.
+- Linker-generated exports: `memory` (memory), `__data_end` (global),
+  `__heap_base` (global). No `start` function.
+- Export names are preserved verbatim from the four standalone crates: no
+  renaming, no prefix rewriting, no duplicate names. Namespace prefixes are
+  disjoint (`air_layout_`, `air_style_`, `air_render_`, `fs_`), plus the
+  `air_core_` core ABI.
+- No Rust panic may cross the FFI boundary: entry points validate handles,
+  pointers, lengths and inputs and report typed status codes (each namespace
+  keeps its own code table, summarized in §4–§7).
+
+### 1.2 Core ABI exports (2)
+
+| Export | Signature | Contract |
+| --- | --- | --- |
+| `air_core_abi_version` | `air_core_abi_version() -> u32` | Core ABI version, always `1` for this contract |
+| `air_core_capabilities` | `air_core_capabilities() -> u32` | Bitmask of linked namespaces, see §1.3 |
+
+### 1.3 Capability bitmask (`air_core_capabilities`)
+
+| Bit | Mask | Constant | Meaning |
+| --- | --- | --- | --- |
+| 0 | `0x01` | `CAP_LAYOUT` | All 34 `air_layout_*` exports are linked and functional |
+| 1 | `0x02` | `CAP_STYLE` | All 15 `air_style_*` exports are linked and functional |
+| 2 | `0x04` | `CAP_RENDER_PLAN` | All 43 `air_render_*` exports are linked and functional |
+| 3 | `0x08` | `CAP_FONT` | All 15 `fs_*` exports are linked and functional |
+| 4..31 | — | reserved | Must be `0` under core ABI version 1; consumers must ignore unknown bits |
+
+- Bootstrap build: `0` (no namespace linked). Integrated target: `0x0f` (all
+  four namespaces linked).
+- A namespace bit may only be set when **all** exports of that namespace are
+  present in the module. A build must never advertise a namespace whose
+  exports are absent; consumers fail closed when a required bit is missing or
+  when a required export is missing.
+- Consumers should test bits with `(capabilities & MASK) !== 0`.
+
+### 1.4 Namespace ABI versions
+
+The namespace ABI versions are independent of the core ABI version:
+
+| Namespace | Version export | Value |
+| --- | --- | --- |
+| Core | `air_core_abi_version()` | `1` |
+| Layout | `air_layout_abi_version()` | `2` |
+| Style | `air_style_abi_version()` | `1` |
+| Render-plan | `air_render_abi_version()` | `3` |
+| Font-shaper | none | no version export among the 15 `fs_*` functions |
+
+### 1.5 Shared memory, pointers and lifetime rules
+
+- All four namespaces share one linear memory and one wasm allocator. Any
+  call that grows memory (`ensure_capacity`, large staging, session tables)
+  invalidates every JS typed-array view created from the old
+  `memory.buffer`; hosts must recreate views after every call and must never
+  cache typed arrays across calls.
+- Each namespace keeps its own input staging buffer inside the shared
+  memory:
+  - layout: `air_layout_input_ptr` / `air_layout_input_capacity` /
+    `air_layout_input_ensure_capacity` (4-byte aligned, cap 64 MiB);
+  - style: `air_style_input_ensure` / `air_style_input_ptr` (byte scratch);
+  - render-plan: `air_render_input_ensure_capacity` /
+    `air_render_input_capacity_u32` (u32-word staging, cap 1 GiB);
+  - font: `fs_input_ptr` / `fs_input_capacity` /
+    `fs_input_ensure_capacity` (font bytes or u32 little-endian code points).
+  The buffers are distinct; do not assume one namespace's staging contents
+  survive another namespace's call that may grow memory.
+- Pointer-returning outputs are valid only until the next mutating call on
+  the **same** namespace session (for example `set_tree`, `apply_delta`,
+  `relayout`, `resolve`, `build`, `session_free`), except that any memory
+  growth from any namespace still invalidates old JS views. Read output
+  buffers immediately after the producing call.
+- Zero-length inputs (`count == 0` / `len == 0`) never dereference the
+  pointer. Zero-count outputs may return null or a dangling pointer; callers
+  must gate every read on the matching count getter and never dereference a
+  pointer whose count is `0`.
+- Pointer parameters are offsets/pointers in the shared linear memory;
+  alignment requirements of each namespace remain in force (u32/i32/f32/u16
+  inputs require matching alignment where documented by the source crate).
+
+### 1.6 Session handles
+
+- Handles are opaque nonzero `u32` values scoped to their namespace. `0` is
+  invalid. A handle from one namespace must never be passed to another.
+- Layout allocates unique nonzero handles from a registry (wrapping allocator
+  skipping live handles); style uses a 1-based session table (freed slots
+  return error/zero); render-plan uses a 1-based table reusing freed slots.
+- The font namespace is a single process-global (wasm single-thread)
+  thread-local engine with no session handle; `fs_parse_face` replaces the
+  active face state.
+
+### 1.7 Fail-closed semantics
+
+- Invalid handles, null/misaligned pointers, out-of-range lengths or protocol
+  violations return nonzero typed status codes and, where the source crate
+  documents atomicity, leave previous session state/output unchanged.
+- Coverage gaps return typed unsupported-feature/protocol errors; they are
+  never silently converted into defaults. See each namespace section and the
+  source crate documentation for the exact tables.
+
+## 2. Union export count (109 functions)
+
+| Namespace | Prefix | Exports | Capability bit | Source contract |
+| --- | --- | --- | --- | --- |
+| Core | `air_core_` | 2 | — | `crates/audit-core` (this document) |
+| Layout | `air_layout_` | 34 | `0x01` | `crates/audit-layout-kernel/src/v2_abi.rs` (ABI v2) |
+| Style | `air_style_` | 15 | `0x02` | `crates/audit-style-kernel/src/abi.rs` (ABI v1) |
+| Render-plan | `air_render_` | 43 | `0x04` | `crates/audit-render-plan-kernel/src/wasm_abi.rs`, `crates/audit-render-plan-kernel/ABI.md` (ABI v3) |
+| Font-shaper | `fs_` | 15 | `0x08` | `crates/audit-font-shaper/src/lib.rs` |
+| **Total** | | **109** | | 2 + 34 + 15 + 43 + 15 |
+
+`crates/audit-core/tests/abi_contract.rs` pins these counts, the unique-name
+union, the prefixes and the capability bits, and checks that this document
+mentions every export signature.
+
+## 3. Core ABI (2 functions)
+
+- `air_core_abi_version() -> u32` — returns the core ABI version `1`.
+  Independent of the namespace versions (`air_layout_abi_version` = 2,
+  `air_style_abi_version` = 1, `air_render_abi_version` = 3).
+- `air_core_capabilities() -> u32` — returns the linked-namespace bitmask
+  described in §1.3. Bootstrap returns `0`.
+
+## 4. Layout namespace (34 functions, ABI v2)
+
+Source: `crates/audit-layout-kernel/src/v2_abi.rs` (standalone artifact
+`crates/audit-layout-kernel/dist/audit_layout_kernel.wasm`). All exports
+take/return `u32`/`f32`/pointers. Status codes are the `V2_ABI_ERR_*` table
+in the source (`0` OK, `1..40` typed errors such as invalid ABI version,
+invalid viewport, tree/style/text errors, null/misaligned pointer, capacity
+exceeded, invalid handle, session not ready, invalid record; `ffi_status`
+maps panics to `37`; invalid/expired handles return `32` or null/zero
+reads). Output pointer rules are in §1.5.
+
+- `air_layout_abi_version() -> u32` — namespace ABI version, always `2`.
+- `air_layout_output_stride() -> u32` — output row stride in bytes (`136`).
+- `air_layout_lines_stride() -> u32` — line row stride in bytes (`40`).
+- `air_layout_touched_stride() -> u32` — touched row-id element size in bytes (`4`).
+- `air_layout_touched_range_stride() -> u32` — touched `[start, end]` pair size in bytes (`8`).
+- `air_layout_session_new() -> u32` — create a session; returns a nonzero handle, or `0` on failure.
+- `air_layout_session_free(handle: u32)` — free a session handle; `0`/invalid is a no-op.
+- `air_layout_input_ptr() -> *mut u8` — 4-byte-aligned shared input staging pointer.
+- `air_layout_input_capacity() -> u32` — input staging capacity in bytes.
+- `air_layout_input_ensure_capacity(bytes: u32) -> *mut u8` — grow input staging to at least `bytes` bytes (cap 64 MiB) and return the pointer.
+- `air_layout_register_font_asset(handle: u32, font_asset_id: u32, faf1_ptr: *const u8, faf1_len: u32) -> u32` — register single-face FAF1 FontAsset bytes for `font_asset_id` (`0xffffffff` invalid).
+- `air_layout_stage_text_run(handle: u32, desc_ptr: *const V2AbiTextRunDesc) -> u32` — stage/upsert one text run descriptor.
+- `air_layout_set_tree(handle: u32, header_ptr: *const V2AbiHeader, parent_index: *const i32, style_id: *const u32, flags: *const u32, text_run_id: *const u32, intrinsic_w: *const f32, intrinsic_h: *const f32, col_span: *const u16, row_span: *const u16, external_node_id: *const u32, style_table: *const u32) -> u32` — full tree setup: 12-word header, nine node columns, flat 128-word typed StyleTable; atomic on failure.
+- `air_layout_set_tree_flat_styles(handle: u32, header_ptr: *const V2AbiHeader, parent_index: *const i32, style_id: *const u32, flags: *const u32, text_run_id: *const u32, intrinsic_w: *const f32, intrinsic_h: *const f32, col_span: *const u16, row_span: *const u16, external_node_id: *const u32, style_table: *const u32) -> u32` — alias of `air_layout_set_tree` with identical parameters and semantics.
+- `air_layout_apply_delta(handle: u32, delta_ptr: *const V2AbiDeltaDesc) -> u32` — apply a node/style/text incremental delta; on success old output is cleared (relayout required); failure leaves state unchanged.
+- `air_layout_relayout(handle: u32, header_ptr: *const V2AbiHeader, dirty_ptr: *const u32, dirty_count: u32) -> u32` — relayout with a full header plus optional dirty row ids (`dirty_count == 0` ignores the pointer).
+- `air_layout_relayout_viewport(handle: u32, dirty_ptr: *const u32, dirty_count: u32, viewport_w: f32, viewport_h: f32, scroll_x: f32, scroll_y: f32, dpr: f32) -> u32` — relayout keeping the last header's counts/font asset, overriding viewport/scroll/dpr.
+- `air_layout_output_ptr(handle: u32) -> *const u8` — output rows pointer (`count * 136` bytes); null for empty/invalid handle.
+- `air_layout_output_count(handle: u32) -> u32` — output row count (`0` for invalid handle).
+- `air_layout_lines_ptr(handle: u32) -> *const u8` — line rows pointer (`count * 40` bytes).
+- `air_layout_lines_count(handle: u32) -> u32` — line row count.
+- `air_layout_sticky_ptr(handle: u32) -> *const u8` — sticky table pointer (`count * 64` bytes).
+- `air_layout_sticky_count(handle: u32) -> u32` — sticky row count.
+- `air_layout_clip_ptr(handle: u32) -> *const u8` — resolved clip word-stream pointer.
+- `air_layout_clip_count(handle: u32) -> u32` — resolved clip record count.
+- `air_layout_pseudo_ptr(handle: u32) -> *const u8` — pseudo-box metadata pointer (12 bytes per output row).
+- `air_layout_pseudo_count(handle: u32) -> u32` — pseudo-box metadata row count (equals output row count).
+- `air_layout_set_pseudo_specs(handle: u32, descs_ptr: *const V2AbiPseudoSpecDesc, count: u32) -> u32` — set `::before`/`::after` pseudo specs; `count == 0` clears and ignores the pointer.
+- `air_layout_set_clip_shapes(handle: u32, words_ptr: *const u32, word_count: u32) -> u32` — register the clipShapes side table as a u32 word stream; atomic on malformed input.
+- `air_layout_set_side_tables(handle: u32, words_ptr: *const u32, word_count: u32) -> u32` — register AIRS layout side tables (grid tracks/placement, table attributes, raw display overrides); atomic on malformed input.
+- `air_layout_touched_ptr(handle: u32) -> *const u8` — touched row-id table pointer (u32, stride 4).
+- `air_layout_touched_count(handle: u32) -> u32` — touched row-id count.
+- `air_layout_touched_ranges_ptr(handle: u32) -> *const u8` — touched `[start, end]` range table pointer (stride 8).
+- `air_layout_touched_range_count(handle: u32) -> u32` — touched range count.
+
+## 5. Style namespace (15 functions, ABI v1)
+
+Source: `crates/audit-style-kernel/src/abi.rs` and
+`crates/audit-style-kernel/README.md`. Status codes: `0` OK, `1..9` APR1
+decode errors, `10` bad handle, `11` out-of-bounds, `20` rules not set,
+`21` tree not set, `100..106` AST1 tree errors; per-node errors written by
+`air_style_resolve` are `0` OK, `1` non-representable, `2` unsupported
+feature. Pointers are `u32` linear-memory addresses.
+
+- `air_style_abi_version() -> u32` — namespace ABI version, always `1`.
+- `air_style_session_new() -> u32` — create a session; returns a 1-based handle.
+- `air_style_session_free(handle: u32)` — free a session handle; `0` is a no-op.
+- `air_style_input_ensure(len: u32) -> u32` — grow the shared input scratch to at least `len` bytes and return its pointer.
+- `air_style_input_ptr() -> u32` — current shared input scratch pointer without resizing.
+- `air_style_register_rules(handle: u32, ptr: u32, len: u32) -> u32` — decode APR1 v1 rules from the input buffer; atomic on error.
+- `air_style_set_tree(handle: u32, ptr: u32, len: u32) -> u32` — decode an AST1 tree from the input buffer; atomic on error.
+- `air_style_resolve(handle: u32) -> u32` — run selector matching, cascade and StyleRecord v2 + SST1 emission; `0` OK.
+- `air_style_node_count(handle: u32) -> u32` — node count (`0` for invalid handle).
+- `air_style_styles_ptr(handle: u32) -> u32` — pointer to `node_count` rows of 128 u32 words (StyleRecord v2).
+- `air_style_errors_ptr(handle: u32) -> u32` — pointer to `node_count` u32 per-node row error codes.
+- `air_style_recomputed_count(handle: u32) -> u32` — number of elements successfully emitted.
+- `air_style_side_bytes_ptr(handle: u32) -> u32` — pointer to the SST1 side-table binary dump.
+- `air_style_side_bytes_len(handle: u32) -> u32` — SST1 dump byte length.
+- `air_style_side_row_count(handle: u32, kind: u32) -> u32` — row count for side-table kind `0..11` (`0` invalid/out of range).
+
+## 6. Render-plan namespace (43 functions, ABI v3)
+
+Source: `crates/audit-render-plan-kernel/src/wasm_abi.rs` and
+`crates/audit-render-plan-kernel/ABI.md` (input/output row layouts and the
+full gap list). Status codes: `0` OK, `1` invalid handle, `2` protocol
+error, `3` unsupported feature, `4` invalid argument. Builds are full
+rebuilds.
+
+- `air_render_abi_version() -> u32` — namespace ABI version, always `3`.
+- `air_render_item_stride_floats() -> u32` — item row stride in f32 (`72`).
+- `air_render_item_matrix_stride_floats() -> u32` — item matrix row stride in f32 (`8`).
+- `air_render_instance_stride_floats() -> u32` — instance row stride in f32 (`44`).
+- `air_render_batch_stride_u32() -> u32` — batch row stride in u32 (`8`).
+- `air_render_node_stride_u32() -> u32` — node input row stride in u32 (`12`).
+- `air_render_style_stride_u32() -> u32` — style input row stride in u32 (`128`).
+- `air_render_run_stride_u32() -> u32` — text run input row stride in u32 (`16`).
+- `air_render_glyph_stride_u32() -> u32` — glyph input row stride in u32 (`20`).
+- `air_render_gradient_stride_u32() -> u32` — gradient input row stride in u32 (`32`).
+- `air_render_gradient_stop_stride_u32() -> u32` — gradient stop input row stride in u32 (`8`).
+- `air_render_transform_stride_u32() -> u32` — transform input row stride in u32 (`20`).
+- `air_render_input_ensure_capacity(bytes: u32) -> *mut u8` — grow the u32-aligned staging buffer (cap 1 GiB) and return its pointer; null above the cap.
+- `air_render_input_capacity_u32() -> u32` — staging capacity in u32 words.
+- `air_render_session_new() -> u32` — create a session; returns a nonzero handle (freed slots are reused).
+- `air_render_session_free(handle: u32) -> u32` — free a session handle; returns status.
+- `air_render_set_viewport(handle: u32, width: f32, height: f32, dpr: f32, scroll_x: f32, scroll_y: f32) -> u32` — stage viewport/scroll/dpr.
+- `air_render_set_tree(handle: u32, nodes_ptr: *const u32, node_word_count: u32, children_ptr: *const u32, child_word_count: u32) -> u32` — stage node rows and children CSR.
+- `air_render_set_styles(handle: u32, rows_ptr: *const u32, style_word_count: u32) -> u32` — stage StyleRecord v2 rows.
+- `air_render_set_text(handle: u32, runs_ptr: *const u32, run_word_count: u32, glyphs_ptr: *const u32, glyph_word_count: u32) -> u32` — stage text run and glyph rows.
+- `air_render_set_gradients(handle: u32, rows_ptr: *const u32, row_word_count: u32, stops_ptr: *const u32, stop_word_count: u32) -> u32` — stage gradient and stop rows, replacing previous rows.
+- `air_render_set_transforms(handle: u32, rows_ptr: *const u32, row_word_count: u32) -> u32` — stage transform rows, replacing previous rows.
+- `air_render_build(handle: u32) -> u32` — run a full rebuild; failure clears outputs/item matrix/gradient table and only success increments `plan_version`.
+- `air_render_item_count(handle: u32) -> u32` — emitted item count.
+- `air_render_items_ptr(handle: u32) -> *const f32` — item rows pointer (stride 72 f32); gate on `air_render_item_count`.
+- `air_render_item_matrices_ptr(handle: u32) -> *const f32` — item matrix/origin table pointer (stride 8 f32, row count = item count).
+- `air_render_instance_count(handle: u32) -> u32` — packed instance count.
+- `air_render_instances_ptr(handle: u32) -> *const f32` — packed instance rows pointer (stride 44 f32).
+- `air_render_batch_count(handle: u32) -> u32` — batch count.
+- `air_render_batches_ptr(handle: u32) -> *const u32` — batch rows pointer (stride 8 u32).
+- `air_render_grad_table_present(handle: u32) -> u32` — `1` when a gradient table is present, else `0`.
+- `air_render_grad_table_len(handle: u32) -> u32` — gradient table payload float count (`0` absent).
+- `air_render_grad_table_ptr(handle: u32) -> *const f32` — gradient table payload pointer; gate on `air_render_grad_table_len`.
+- `air_render_grad_table_width(handle: u32) -> u32` — gradient table texel width (`len / 4`).
+- `air_render_grad_table_stop_count(handle: u32) -> u32` — stop count in the gradient table.
+- `air_render_grad_table_used_texels(handle: u32) -> u32` — used texels (`stopCount * 2`).
+- `air_render_grad_table_version(handle: u32) -> u32` — `1` for a fresh non-empty frame, `0` absent.
+- `air_render_plan_version(handle: u32) -> u32` — plan version incremented on each successful build.
+- `air_render_last_status(handle: u32) -> u32` — last build status code.
+- `air_render_unsupported_feature(handle: u32) -> u32` — unsupported feature code from the last build (`0` none).
+- `air_render_unsupported_node(handle: u32) -> i32` — offending node id from the last build (`-1` none).
+- `air_render_protocol_error_ptr(handle: u32) -> *const u8` — static ASCII protocol error code pointer.
+- `air_render_protocol_error_len(handle: u32) -> u32` — protocol error byte length.
+
+## 7. Font-shaper namespace (15 functions)
+
+Source: `crates/audit-font-shaper/src/lib.rs` and `src/shaper.rs`. No
+session handle: one process-global engine; `fs_parse_face` parses font bytes
+from the input buffer. Parse status codes: `0` OK, `1..9` (`ShaperError`:
+unknown magic, face index out of bounds, malformed font, missing head/hhea/
+maxp, invalid font size, zero units per em, unsupported cmap format).
+`fs_glyph_bbox` codes: `0` OK, `1` no face, `2` no glyph, `3` no outline.
+`fs_check_shaping` codes: `0` OK, `41` GSUB ligature match, `42` GSUB
+contextual match.
+
+- `fs_input_ptr() -> *mut u8` — shared input buffer pointer (font bytes or u32 little-endian code points).
+- `fs_input_capacity() -> u32` — input buffer length in bytes.
+- `fs_input_ensure_capacity(bytes: u32) -> *mut u8` — resize the input buffer to `bytes` bytes and return the pointer.
+- `fs_parse_face(face_index: u32, font_size_px: f32) -> i32` — parse the staged font bytes (TTF/TTC) at the given face and size; `0` OK.
+- `fs_units_per_em() -> u32` — units per em of the parsed face (`0` without a face).
+- `fs_font_hash() -> u32` — FNV-1a 32-bit hash of the parsed font bytes (`0` without a face).
+- `fs_ascender_px() -> f32` — ascender in px at the parsed size (`0.0` without a face).
+- `fs_descender_px() -> f32` — descender in px (`0.0` without a face).
+- `fs_line_height_px() -> f32` — line height in px (`0.0` without a face).
+- `fs_advance_of(code_point: u32) -> f32` — advance in px for one code point (`0.0` without a face; unmapped code points use the `.notdef` advance).
+- `fs_kern_of(left_cp: u32, right_cp: u32) -> f32` — direct pair kerning in px (`0.0` when no rule matches).
+- `fs_glyph_bbox(code_point: u32) -> i32` — write `[x_min, y_min, x_max, y_max]` in font units as four f32 values into the output buffer; `0` OK, `1` no face, `2` no glyph, `3` no outline.
+- `fs_output_ptr() -> *mut f32` — transient output buffer pointer; read immediately after `fs_fill_advances` or `fs_glyph_bbox`.
+- `fs_fill_advances(code_point_count: u32) -> u32` — fill one f32 advance per staged u32 code point; returns the count written (`0` without a face or when out of range).
+- `fs_check_shaping(code_point_count: u32) -> i32` — check staged code points for unsupported GSUB shaping; `0` ok, `41` ligature, `42` contextual.
+
+## 8. Build and verification commands
+
+```bash
+cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
+node crates/audit-core/scripts/build-wasm.mjs
+node crates/audit-core/scripts/build-wasm.mjs --deterministic
+node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist/audit_core.wasm
+```
+
+Raw cargo equivalent of the wasm build:
+
+```bash
+cargo build --release --offline --locked --target wasm32-unknown-unknown \
+  --manifest-path crates/audit-core/Cargo.toml
+```
+
+`scripts/build-wasm.mjs` builds offline/locked, copies the artifact to
+`crates/audit-core/dist/audit_core.wasm`, and runs the verifier (`0` imports,
+exactly one `memory` export, `__data_end` / `__heap_base` globals, exact
+bootstrap function exports, `air_core_abi_version() == 1`,
+`air_core_capabilities() == 0`). `--deterministic` builds twice into two
+fresh target directories and requires byte-identical output.
+`--verify-only` verifies the committed artifact without building.
+
+## 9. Bootstrap provenance and limitations
+
+- Committed `dist/audit_core.wasm`: **158 B**, sha256
+  `cd8bebd7bd3e379b9c8248b9d99f1c75222aea8619782fdb32be3158fa88b441`,
+  0 imports, exports = `memory` + `__data_end` + `__heap_base` +
+  `air_core_abi_version` + `air_core_capabilities`.
+- Size and sha256 are provenance only; no size budget is asserted by tests
+  or scripts.
+- Byte determinism is verified for two fresh `CARGO_TARGET_DIR` offline
+  `--locked` rebuilds of the same source tree at the same path. Builds from
+  different source paths are not byte-identical (embedded source paths; see
+  `.github/workflows/pr-gate.yml` M1406 note), so cross-path consumers verify
+  the export surface and ABI behavior instead of a byte hash.
+- Not yet implemented in this bootstrap: namespace linkage (exports 3–109),
+  capability bits `0x01..0x08`, the JS loader (separate scope), and any
+  runtime wiring. The namespace modules currently pin export-name lists and
+  capability bits only.
