@@ -89,7 +89,38 @@ const OPTIONAL_NONNEG_INT_FIELDS = Object.freeze([
   'resolveBlitCalls',
   'readPixelsCalls',
   'passUnderflowCount',
+  'fboStateQueryCalls',
+  'programStateQueryCalls',
+  'vaoStateQueryCalls',
+  'glErrorCalls',
+  'resourceCreates',
+  'resourceDeletes',
+  'resourceLive',
 ]);
+
+// Final-form invariant counter fields (M72): all eight must be present as non-negative integers
+// on every invariant frame (glErrorLastCode is the only signed field; see glErrorLastCode check).
+export const FINAL_FORM_INVARIANT_COUNTER_FIELDS = Object.freeze([
+  'fboStateQueryCalls',
+  'programStateQueryCalls',
+  'vaoStateQueryCalls',
+  'glErrorCalls',
+  'glErrorLastCode',
+  'resourceCreates',
+  'resourceDeletes',
+  'resourceLive',
+]);
+
+export const FINAL_FORM_INVARIANT_CHECK_IDS = Object.freeze([
+  'state-draw-identities',
+  'steady-state-no-queries',
+  'steady-state-no-resource-churn',
+  'gl-errors-clean',
+  'resource-lifetime-balanced',
+  'wrapper-self-check',
+]);
+
+export const FINAL_FORM_INVARIANT_SCHEMA = 'gl-gate-final-form-invariants/2';
 
 const ALL_SCENARIO_KEY_OR_ALIAS_SET = (() => {
   const s = new Set();
@@ -540,6 +571,30 @@ function validateAndCheckFrame(rawRec) {
       structuralInvalid = true;
     }
   }
+  // Final-form invariant counters: when present they must be integers; glErrorLastCode may be
+  // any integer (0 = clean drain) while the other seven must be non-negative.
+  for (const field of FINAL_FORM_INVARIANT_COUNTER_FIELDS) {
+    if (hasOwn(rec, field) && rec[field] !== undefined && rec[field] !== null) {
+      const value = rec[field];
+      if (typeof value !== 'number' || !Number.isInteger(value)) {
+        if (!reasons.includes('non-integer-or-negative-field:' + field)) {
+          reasons.push('non-integer-or-negative-field:' + field);
+        }
+        structuralInvalid = true;
+      } else if (value < 0 && field !== 'glErrorLastCode') {
+        if (!reasons.includes('non-integer-or-negative-field:' + field)) {
+          reasons.push('non-integer-or-negative-field:' + field);
+        }
+        structuralInvalid = true;
+      }
+    }
+  }
+  if (hasOwn(rec, 'resourceCreates') && isNonNegativeInt(rec.resourceCreates)
+    && hasOwn(rec, 'resourceDeletes') && isNonNegativeInt(rec.resourceDeletes)
+    && hasOwn(rec, 'resourceLive') && isNonNegativeInt(rec.resourceLive)
+    && rec.resourceLive !== rec.resourceCreates - rec.resourceDeletes) {
+    reasons.push('resource-lifetime-partition-mismatch');
+  }
 
   // 2. Frame-level window flags: if explicitly present, must be strictly true.
   for (const k of WINDOW_FLAG_KEYS) {
@@ -708,6 +763,372 @@ export function validateCounterFrame(raw) {
       label = 'unreadable-error';
     }
     return { valid: false, structuralInvalid: true, reasons: ['accessor-threw:' + label], record: null };
+  }
+}
+
+const FINAL_FORM_OPTION_KEYS = Object.freeze(['wrapperSelfCheck', 'requireCleanTeardown']);
+const FINAL_FORM_SELF_CHECK_KEYS = Object.freeze([
+  'contextWrapperInstalled',
+  'wrapperInstallOk',
+  'noProxyUsed',
+  'instanceofWebGL2',
+  'constructorIntact',
+  'prototypeChainIntact',
+  'drawMethodIsWrapped',
+  'allCounterIdentitiesHold',
+  'scopeExceptionSafe',
+  'selfCheckLeftCountersUnchanged',
+  'uiPassDepthBalanced',
+  'uiPassDepthZero',
+]);
+const STEADY_ZERO_DELTA_FIELDS = Object.freeze([
+  'fboStateQueryCalls',
+  'programStateQueryCalls',
+  'vaoStateQueryCalls',
+  'readPixelsCalls',
+  'resourceCreates',
+  'resourceDeletes',
+]);
+// readPixelsCalls is an already-declared optional counter included in the steady-state
+// zero-delta invariant alongside the query/resource counters.
+const STEADY_COUNTER_FIELDS = STEADY_ZERO_DELTA_FIELDS;
+
+function invariantErrorLabel(err) {
+  try {
+    const raw = err && err.message ? err.message : err;
+    const text = typeof raw === 'string' ? raw : String(raw);
+    return text ? text.slice(0, 200) : 'unreadable-error';
+  } catch {
+    return 'unreadable-error';
+  }
+}
+
+function materializeInvariantFrame(raw) {
+  const norm = normalizeFrameRecord(raw);
+  if (!norm.ok) return { record: null, reasons: dedupe(norm.reasons || []) };
+  return { record: snapshotFrameObject(norm.record), reasons: [] };
+}
+
+// Sound phase cross-check for JSON-string frames (M72 r2). normalizeFrameRecord merges
+// `{gl}` envelopes (inner spread first, outer fields override) and JSON.parse collapses
+// duplicate keys (last wins), so neither the merged record nor a single regex match can
+// detect a conflicting `"phase"` tag elsewhere in the raw text. Require ALL of:
+// 1. the parsed top-level object's OWN phase equals the merged phase (phase must be
+//    carried inline at the top level, not only inside an inner `gl` envelope), and
+// 2. every `"phase"` tag in the raw text equals the merged phase (no shadowed earlier
+//    tag, no conflicting nested tag, at least one tag present).
+function jsonStringPhaseMatches(rawText, mergedPhase) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return false;
+  }
+  if (!isPlainObject(parsed)) return false;
+  if (!hasOwn(parsed, 'phase') || parsed.phase !== mergedPhase) return false;
+  let seen = 0;
+  const re = /"phase"\s*:\s*"([^"]*)"/g;
+  let m = re.exec(rawText);
+  while (m !== null) {
+    seen += 1;
+    if (m[1] !== mergedPhase) return false;
+    m = re.exec(rawText);
+  }
+  return seen > 0;
+}
+
+function validateFinalFormSelfCheck(selfCheck, invalidReasons) {
+  if (!isPlainObject(selfCheck)) {
+    invalidReasons.push('wrapper-self-check-missing');
+    return false;
+  }
+  if (selfCheck.pass !== true) invalidReasons.push('wrapper-self-check-pass-not-true');
+  if (selfCheck.readOnly !== true) invalidReasons.push('wrapper-self-check-readonly-not-true');
+  if (selfCheck.glStateTouched !== false) invalidReasons.push('wrapper-self-check-gl-state-touched');
+  if (selfCheck.uiPassDepth !== 0) invalidReasons.push('wrapper-self-check-ui-pass-depth-not-zero');
+  if (!Array.isArray(selfCheck.errors) || selfCheck.errors.length !== 0) {
+    invalidReasons.push('wrapper-self-check-errors-nonempty');
+  }
+  if (!isPlainObject(selfCheck.checks)) {
+    invalidReasons.push('wrapper-self-check-checks-missing');
+  } else {
+    for (const key of FINAL_FORM_SELF_CHECK_KEYS) {
+      if (selfCheck.checks[key] !== true) invalidReasons.push('wrapper-self-check-check-not-true:' + key);
+    }
+    for (const key of Object.keys(selfCheck.checks)) {
+      if (selfCheck.checks[key] !== true) invalidReasons.push('wrapper-self-check-check-not-true:' + key);
+    }
+  }
+  if (!isPlainObject(selfCheck.info)) {
+    invalidReasons.push('wrapper-self-check-info-missing');
+  } else {
+    const info = selfCheck.info;
+    if (!isNonNegativeInt(info.passEnters) || !isNonNegativeInt(info.passExits) || info.passEnters !== info.passExits) {
+      invalidReasons.push('wrapper-self-check-pass-counters-unbalanced');
+    }
+    if (info.passUnderflowCount !== 0) invalidReasons.push('wrapper-self-check-pass-underflow-nonzero');
+    if (!isPlainObject(info.counterIdentities) || Object.keys(info.counterIdentities).length === 0) {
+      invalidReasons.push('wrapper-self-check-counter-identities-missing');
+    } else {
+      for (const key of Object.keys(info.counterIdentities)) {
+        if (info.counterIdentities[key] !== true) {
+          invalidReasons.push('wrapper-self-check-counter-identity-not-true:' + key);
+        }
+      }
+    }
+  }
+  return invalidReasons.length === 0;
+}
+
+/**
+ * Final-form WebGL2 invariant gate (M72). Pure, synchronous, never throws, zero browser launch.
+ *
+ * Input frames are wrapper snapshotCounters() records (flat object, JSON string, or `{gl}` envelope)
+ * each tagged with `phase: 'warmup' | 'steady' | 'teardown'` by the collector (JSON-string frames
+ * must carry the phase inside the parsed object; a missing/invalid phase is invalid, never guessed).
+ * The teardown boundary is never a steady interval; resourceLive === 0 is enforced on the final
+ * frame of ANY phase. Checks:
+ * - state-draw-identities: every frame passes validateCounterFrame exactly (required fields,
+ *   uiPassDepth === 0, draw/FBO/instance identities, lifetime partition when supplied).
+ * - steady-state-no-queries: between consecutive steady frames the synchronous state-query counters
+ *   (fbo/program/vao) and readPixelsCalls deltas are exactly 0.
+ * - steady-state-no-resource-churn: resourceCreates/resourceDeletes deltas are exactly 0.
+ * - gl-errors-clean: glErrorLastCode === 0 on every frame (snapshot-boundary drain of the ORIGINAL
+ *   getError; user getError calls are counted separately and are not state queries).
+ * - resource-lifetime-balanced: resourceLive === resourceCreates - resourceDeletes on every frame
+ *   and, with the default requireCleanTeardown, resourceLive === 0 on the final frame.
+ * - wrapper-self-check: options.wrapperSelfCheck is a passing wrapSelfCheck() result.
+ * Thresholds are never relaxed: unknown options and requireCleanTeardown !== true fail closed.
+ * Missing/malformed evidence is 'invalid'; a well-formed measured violation is 'fail'.
+ */
+export function evaluateFinalFormInvariants(frames, options = {}) {
+  const invalidReasons = [];
+  const failures = [];
+  try {
+    const opts = isPlainObject(options) ? options : null;
+    if (!opts) invalidReasons.push('invariant-options-not-object');
+    const optionsObj = opts || {};
+    for (const key of Object.keys(optionsObj)) {
+      if (!FINAL_FORM_OPTION_KEYS.includes(key)) invalidReasons.push('unknown-invariant-option:' + key);
+    }
+    if (hasOwn(optionsObj, 'requireCleanTeardown')
+      && optionsObj.requireCleanTeardown !== undefined
+      && optionsObj.requireCleanTeardown !== true) {
+      invalidReasons.push('invariant-option-relaxation:requireCleanTeardown');
+    }
+    const selfCheckOk = validateFinalFormSelfCheck(
+      hasOwn(optionsObj, 'wrapperSelfCheck') ? optionsObj.wrapperSelfCheck : undefined,
+      invalidReasons,
+    );
+
+    if (!Array.isArray(frames) || frames.length === 0) {
+      invalidReasons.push('invariant-frames-missing');
+    }
+
+    const records = [];
+    let warmupFrameCount = 0;
+    let steadyFrameCount = 0;
+    let teardownFrameCount = 0;
+    let invalidFrameCount = 0;
+    const frameReasons = [];
+
+    if (Array.isArray(frames)) {
+      for (let i = 0; i < frames.length; i += 1) {
+        const materialized = materializeInvariantFrame(frames[i]);
+        if (!materialized.record) {
+          invalidFrameCount += 1;
+          for (const r of materialized.reasons) frameReasons.push(r + '@' + i);
+          records.push(null);
+          continue;
+        }
+        const rec = materialized.record;
+        if (rec.phase !== 'warmup' && rec.phase !== 'steady' && rec.phase !== 'teardown') {
+          invalidFrameCount += 1;
+          frameReasons.push('invariant-frame-phase-invalid@' + i);
+          records.push(null);
+          continue;
+        }
+        if (typeof frames[i] === 'string') {
+          let tagOk = false;
+          try {
+            tagOk = jsonStringPhaseMatches(frames[i], rec.phase);
+          } catch {
+            tagOk = false;
+          }
+          if (!tagOk) {
+            invalidReasons.push('invariant-frame-phase-mismatch@' + i);
+          }
+        }
+        if (rec.phase === 'warmup') warmupFrameCount += 1;
+        else if (rec.phase === 'steady') steadyFrameCount += 1;
+        else teardownFrameCount += 1;
+        for (const field of FINAL_FORM_INVARIANT_COUNTER_FIELDS) {
+          if (!hasOwn(rec, field) || rec[field] === undefined || rec[field] === null) {
+            frameReasons.push('missing-invariant-field:' + field + '@' + i);
+          }
+        }
+        if (!hasOwn(rec, 'readPixelsCalls') || rec.readPixelsCalls === undefined || rec.readPixelsCalls === null) {
+          frameReasons.push('missing-invariant-field:readPixelsCalls@' + i);
+        }
+        const checked = validateCounterFrame(rec);
+        if (!checked.valid) {
+          invalidFrameCount += 1;
+          for (const r of checked.reasons) frameReasons.push('invalid-frame:' + r + '@' + i);
+        }
+        records.push(rec);
+      }
+    }
+
+    for (const r of frameReasons) {
+      if (r.startsWith('missing-invariant-field:') || r.startsWith('invariant-frame-phase-invalid')) invalidReasons.push(r);
+      else invalidReasons.push(r);
+    }
+    if (steadyFrameCount < 2) invalidReasons.push('steady-state-insufficient-frames');
+
+    const steadyDeltas = {};
+    for (const field of STEADY_ZERO_DELTA_FIELDS) steadyDeltas[field] = 0;
+    let intervalsChecked = 0;
+    let glErrorNonzeroCount = 0;
+    for (let i = 0; i < records.length; i += 1) {
+      const rec = records[i];
+      if (!rec) continue;
+      if (isNonNegativeInt(rec.glErrorLastCode) === false
+        && !(typeof rec.glErrorLastCode === 'number' && Number.isInteger(rec.glErrorLastCode))) {
+        invalidReasons.push('gl-error-code-invalid@' + i);
+      } else if (rec.glErrorLastCode !== 0) {
+        glErrorNonzeroCount += 1;
+        failures.push('gl-error-nonzero:' + rec.glErrorLastCode + '@' + i);
+      }
+      if (rec.phase !== 'steady') continue;
+      const prev = records[i - 1];
+      if (!prev || prev.phase !== 'steady') continue;
+      intervalsChecked += 1;
+      for (const field of STEADY_ZERO_DELTA_FIELDS) {
+        if (!isNonNegativeInt(rec[field]) || !isNonNegativeInt(prev[field])) {
+          invalidReasons.push('steady-counter-invalid:' + field + '@' + i);
+          continue;
+        }
+        const delta = rec[field] - prev[field];
+        if (delta < 0) invalidReasons.push('steady-counter-nonmonotonic:' + field + '@' + i);
+        else {
+          steadyDeltas[field] += delta;
+          if (delta > 0) failures.push('steady-state-delta-nonzero:' + field + '=' + delta + '@' + i);
+        }
+      }
+      if (isNonNegativeInt(rec.resourceLive) && isNonNegativeInt(prev.resourceLive)
+        && rec.resourceLive !== prev.resourceLive) {
+        failures.push('steady-state-resource-live-drift@' + i);
+      }
+    }
+    if (steadyFrameCount >= 2 && intervalsChecked === 0) {
+      invalidReasons.push('steady-state-no-consecutive-intervals');
+    }
+
+    let finalFrameLive = null;
+    for (let i = records.length - 1; i >= 0; i -= 1) {
+      if (records[i]) {
+        finalFrameLive = isNonNegativeInt(records[i].resourceLive) ? records[i].resourceLive : null;
+        break;
+      }
+    }
+    const cleanTeardownOk = finalFrameLive === 0;
+    if (finalFrameLive !== null && finalFrameLive !== 0) {
+      failures.push('resource-live-not-clean-at-teardown:' + finalFrameLive);
+    }
+
+    const uniqueInvalid = dedupe(invalidReasons);
+    const uniqueFailures = dedupe(failures);
+    const checks = {
+      'state-draw-identities': {
+        pass: invalidFrameCount === 0 && frameReasons.length === 0,
+        measured: { frameCount: Array.isArray(frames) ? frames.length : 0, invalidFrameCount, reasons: dedupe(frameReasons) },
+      },
+      'steady-state-no-queries': {
+        pass: intervalsChecked > 0 && steadyDeltas.fboStateQueryCalls === 0
+          && steadyDeltas.programStateQueryCalls === 0 && steadyDeltas.vaoStateQueryCalls === 0
+          && steadyDeltas.readPixelsCalls === 0 && !uniqueInvalid.some((r) => r.startsWith('steady-counter')),
+        measured: {
+          steadyFrameCount,
+          intervalsChecked,
+          fboStateQueryCalls: steadyDeltas.fboStateQueryCalls,
+          programStateQueryCalls: steadyDeltas.programStateQueryCalls,
+          vaoStateQueryCalls: steadyDeltas.vaoStateQueryCalls,
+          readPixelsCalls: steadyDeltas.readPixelsCalls,
+        },
+      },
+      'steady-state-no-resource-churn': {
+        pass: intervalsChecked > 0 && steadyDeltas.resourceCreates === 0 && steadyDeltas.resourceDeletes === 0
+          && !uniqueFailures.some((r) => r.startsWith('steady-state-resource-live-drift')),
+        measured: {
+          steadyFrameCount,
+          intervalsChecked,
+          resourceCreates: steadyDeltas.resourceCreates,
+          resourceDeletes: steadyDeltas.resourceDeletes,
+          finalResourceLive: finalFrameLive,
+        },
+      },
+      'gl-errors-clean': {
+        pass: glErrorNonzeroCount === 0 && !uniqueInvalid.some((r) => r.startsWith('gl-error-code-invalid')),
+        measured: { nonzeroFrameCount: glErrorNonzeroCount },
+      },
+      'resource-lifetime-balanced': {
+        pass: cleanTeardownOk && !uniqueInvalid.some((r) => r.includes('resource-lifetime-partition-mismatch')),
+        measured: { finalResourceLive: finalFrameLive, requireCleanTeardown: true },
+      },
+      'wrapper-self-check': {
+        pass: selfCheckOk,
+        measured: { provided: hasOwn(optionsObj, 'wrapperSelfCheck') && optionsObj.wrapperSelfCheck !== undefined },
+      },
+    };
+
+    const gateStatus = uniqueInvalid.length > 0 ? 'invalid' : (uniqueFailures.length > 0 ? 'fail' : 'pass');
+    const pass = gateStatus === 'pass';
+    return {
+      schema: FINAL_FORM_INVARIANT_SCHEMA,
+      gate: 'gl-gate-final-form-invariants',
+      gateStatus,
+      status: gateStatus,
+      pass,
+      formalWindow: false,
+      formalM1GlGateRunOnRealGames: false,
+      thresholds: { ...GL_GATE_THRESHOLDS },
+      officialThresholds: { ...GL_GATE_THRESHOLDS },
+      checkIds: FINAL_FORM_INVARIANT_CHECK_IDS.slice(),
+      checks,
+      frameCount: Array.isArray(frames) ? frames.length : 0,
+      steadyFrameCount,
+      warmupFrameCount,
+      teardownFrameCount,
+      invalidFrameCount,
+      intervalsChecked,
+      failures: uniqueFailures,
+      invalidReasons: uniqueInvalid,
+      reasonCodes: pass ? ['ok'] : dedupe([...uniqueInvalid, ...uniqueFailures]),
+    };
+  } catch (err) {
+    const reason = 'accessor-threw:' + invariantErrorLabel(err);
+    return {
+      schema: FINAL_FORM_INVARIANT_SCHEMA,
+      gate: 'gl-gate-final-form-invariants',
+      gateStatus: 'invalid',
+      status: 'invalid',
+      pass: false,
+      formalWindow: false,
+      formalM1GlGateRunOnRealGames: false,
+      thresholds: { ...GL_GATE_THRESHOLDS },
+      officialThresholds: { ...GL_GATE_THRESHOLDS },
+      checkIds: FINAL_FORM_INVARIANT_CHECK_IDS.slice(),
+      checks: {},
+      frameCount: 0,
+      steadyFrameCount: 0,
+      warmupFrameCount: 0,
+      teardownFrameCount: 0,
+      invalidFrameCount: 0,
+      intervalsChecked: 0,
+      failures: [],
+      invalidReasons: [reason],
+      reasonCodes: [reason],
+    };
   }
 }
 
