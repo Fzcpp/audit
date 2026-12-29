@@ -2,6 +2,14 @@ import { createCompositePrograms, MAX_MASK_POINTS, normalizeRadii, shaderSources
 import { buildFilterMatrix, isIdentityColorMatrix } from './filters.mjs';
 import { parseShadowList } from '../air-style/values.mjs';
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
+import {
+  snapshotLayerCompositorGLState as snapshotState,
+  readTrackedViewport,
+  readTrackedDrawFramebuffer,
+  readTrackedClearColor,
+  readTrackedCapEnabled,
+  readTrackedMaxTextureSize,
+} from './gl-state-tracker.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -83,17 +91,6 @@ function assertNoGlError(gl, context) {
   const code = drainGlError(gl);
   if (code !== 0) {
     throw new Error(`drawCompositeQuad: GL error 0x${code.toString(16)} during ${context}`);
-  }
-}
-
-function safeGetParameter(gl, pname) {
-  if (typeof gl.getParameter !== 'function' || pname === undefined) return undefined;
-  try {
-    return gl.getParameter(pname);
-  } catch (err) {
-    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
-    error.cause = err;
-    throw error;
   }
 }
 
@@ -766,7 +763,7 @@ function effectiveLayerLimits(gl, fboPool) {
   const poolMaxH = Number(safeField(fboPool, 'maxHeight'));
   if (Number.isFinite(poolMaxW) && poolMaxW > 0) maxWidth = Math.min(maxWidth, poolMaxW);
   if (Number.isFinite(poolMaxH) && poolMaxH > 0) maxHeight = Math.min(maxHeight, poolMaxH);
-  const glMax = Number(safeGetParameter(gl, enumOf(gl, 'MAX_TEXTURE_SIZE')));
+  const glMax = Number(readTrackedMaxTextureSize(gl));
   if (Number.isFinite(glMax) && glMax > 0) {
     maxWidth = Math.min(maxWidth, glMax);
     maxHeight = Math.min(maxHeight, glMax);
@@ -1361,16 +1358,10 @@ function applyCompositeScissor(gl, entry) {
 // caller's draw binding / clear color / scissor enable bit afterwards.
 function clearSnapshotTarget(gl, framebuffer) {
   const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
-  const prevRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
-  const merged = prevRaw !== undefined ? prevRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
-  const prevDraw = merged === undefined ? null : merged;
-  const prevClearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
-  const prevClear = prevClearRaw && prevClearRaw.length >= 4
-    ? [Number(prevClearRaw[0]), Number(prevClearRaw[1]), Number(prevClearRaw[2]), Number(prevClearRaw[3])]
-    : null;
-  const scissorWasEnabled = typeof gl.isEnabled === 'function'
-    ? Boolean(callIf(gl, 'isEnabled', enumOf(gl, 'SCISSOR_TEST')))
-    : false;
+  const trackedDraw = readTrackedDrawFramebuffer(gl);
+  const prevDraw = trackedDraw === undefined ? null : trackedDraw;
+  const prevClear = readTrackedClearColor(gl);
+  const scissorWasEnabled = readTrackedCapEnabled(gl, 'SCISSOR_TEST');
   callIf(gl, 'bindFramebuffer', drawTarget, framebuffer);
   callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
   if (typeof gl.clearColor === 'function') gl.clearColor(0, 0, 0, 0);
@@ -1397,10 +1388,7 @@ function clearLayerPadding(gl, { width, height, contentW, contentH, depthStencil
   const padRight = bucketW - cw;
   const padTop = bucketH - ch;
   if (!(padRight > 0 || padTop > 0)) return false;
-  const prevClearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
-  const prevClear = prevClearRaw && prevClearRaw.length >= 4
-    ? [Number(prevClearRaw[0]), Number(prevClearRaw[1]), Number(prevClearRaw[2]), Number(prevClearRaw[3])]
-    : null;
+  const prevClear = readTrackedClearColor(gl);
   const mask = enumOf(gl, 'COLOR_BUFFER_BIT')
     | (depthStencil ? enumOf(gl, 'DEPTH_BUFFER_BIT') | enumOf(gl, 'STENCIL_BUFFER_BIT') : 0);
   callIf(gl, 'enable', enumOf(gl, 'SCISSOR_TEST'));
@@ -1477,66 +1465,6 @@ export const groupLayerShaderSources = Object.freeze({
   vertex: shaderSources.groupLayerVertex,
   fragment: shaderSources.groupLayerFragment,
 });
-
-function snapshotState(gl) {
-  const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
-  const merged = drawRaw !== undefined ? drawRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
-  const drawFb = merged === undefined ? null : merged;
-  const readRaw = safeGetParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
-  const readFb = readRaw === undefined ? drawFb : readRaw;
-  const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
-  const viewport = vpRaw && vpRaw.length >= 4 ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])] : null;
-  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
-  const scissorBox = scissorRaw && scissorRaw.length >= 4
-    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
-    : null;
-  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
-  const texture0 = enumOf(gl, 'TEXTURE0');
-  const activeTex = activeRaw === undefined ? texture0 : activeRaw;
-
-  callIf(gl, 'activeTexture', texture0);
-  const unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  let activeBindingRaw;
-  if (activeTex !== texture0) {
-    callIf(gl, 'activeTexture', activeTex);
-    activeBindingRaw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  }
-  callIf(gl, 'activeTexture', activeTex);
-
-  const progRaw = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM'));
-  const vaoRaw = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING'));
-  const clearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
-  const clearColor = clearRaw && clearRaw.length >= 4
-    ? [Number(clearRaw[0]), Number(clearRaw[1]), Number(clearRaw[2]), Number(clearRaw[3])]
-    : null;
-  const caps = {};
-  const canQueryCaps = typeof gl.isEnabled === 'function';
-  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST', 'CULL_FACE']) {
-    caps[key] = canQueryCaps ? Boolean(callIf(gl, 'isEnabled', enumOf(gl, key))) : undefined;
-  }
-  const blend = [
-    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_ALPHA')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_ALPHA')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_ALPHA')),
-  ];
-  return {
-    drawFb,
-    readFb,
-    viewport,
-    scissorBox,
-    activeTex,
-    unit0Binding: unit0Raw === undefined ? null : unit0Raw,
-    activeBinding: activeBindingRaw === undefined ? null : activeBindingRaw,
-    prog: progRaw === undefined ? null : progRaw,
-    vao: vaoRaw === undefined ? null : vaoRaw,
-    clearColor,
-    caps,
-    blend,
-  };
-}
 
 function restoreState(gl, saved) {
   if (!saved) return;
@@ -1670,19 +1598,15 @@ export function createLayerCompositor(options = {}) {
   }
 
   function currentViewport() {
-    const raw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
-    if (raw && typeof raw.length === 'number' && raw.length >= 4) {
-      return [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])];
-    }
+    const raw = readTrackedViewport(gl);
+    if (raw) return raw;
     if (defaultViewport) return defaultViewport.slice();
     if (fboPool.maxWidth && fboPool.maxHeight) return [0, 0, fboPool.maxWidth, fboPool.maxHeight];
     return [0, 0, 1024, 1024];
   }
 
   function currentFramebuffer() {
-    const v = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
-    const merged = v !== undefined ? v : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
-    return merged === undefined ? undefined : merged;
+    return readTrackedDrawFramebuffer(gl);
   }
 
   function computeTargetRect(bounds, frameW, frameH) {

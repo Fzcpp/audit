@@ -65,9 +65,12 @@
  *
  * GL-state isolation: the whole composite (all phases) runs inside a snapshot/restore of the
  * draw/read framebuffer bindings, viewport, scissor box, program, VAO, texture unit 0 + active
- * unit bindings, cap enables and blend state, restored in `finally` on success and failure. The internal
- * backdrop pass additionally snapshots per item. Layers therefore cannot leak GL bindings to
- * the host; a layer that needs persistent bindings must re-establish them after composite.
+ * unit bindings, cap enables and blend state, restored in `finally` on success and failure. The
+ * snapshot reads a per-context tracked state cache (seeded once from getParameter/isEnabled,
+ * kept current through wrapped GL setters) instead of polling getParameter every frame. The
+ * internal backdrop pass additionally snapshots per item. Layers therefore cannot leak GL
+ * bindings to the host; a layer that needs persistent bindings must re-establish them after
+ * composite.
  *
  * Errors are fail-closed structured `CompositePipelineError`s (`code` in
  * `COMPOSITE_PIPELINE_ERROR_CODES`, `details`, `cause`; the underlying backdrop code is kept as
@@ -118,6 +121,7 @@ import {
   normalizeGroupOpacity,
 } from './group-layer.mjs';
 import { createFboPool } from './fbo-pool.mjs';
+import { snapshotPipelineGLState as snapshotGLState } from './gl-state-tracker.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -155,17 +159,6 @@ function enumOf(gl, key) {
 function callIf(gl, method, ...args) {
   if (gl && typeof gl[method] === 'function') return gl[method](...args);
   return undefined;
-}
-
-function safeGetParameter(gl, pname) {
-  if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
-  try {
-    return gl.getParameter(pname);
-  } catch (err) {
-    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
-    error.cause = err;
-    throw error;
-  }
 }
 
 function isObjectLike(value) {
@@ -329,68 +322,6 @@ function isPipelineError(err) {
 
 function makeError(code, message, details, cause, Ctor) {
   return createCompositePipelineError(code, message, details, cause, Ctor || Error);
-}
-
-function snapshotGLState(gl) {
-  const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
-  const mergedDraw = drawRaw !== undefined ? drawRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
-  const drawFb = mergedDraw !== undefined ? mergedDraw : null;
-  const readRaw = safeGetParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
-  const readFb = readRaw !== undefined ? readRaw : drawFb;
-  const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
-  const viewport = vpRaw && typeof vpRaw.length === 'number' && vpRaw.length >= 4
-    ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])]
-    : null;
-  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
-  const scissorBox = scissorRaw && typeof scissorRaw.length === 'number' && scissorRaw.length >= 4
-    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
-    : null;
-  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
-  const texture0 = enumOf(gl, 'TEXTURE0');
-  const activeTex = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
-
-  callIf(gl, 'activeTexture', texture0);
-  const unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  let activeBinding;
-  if (activeTex !== texture0) {
-    callIf(gl, 'activeTexture', activeTex);
-    activeBinding = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  }
-  callIf(gl, 'activeTexture', activeTex);
-
-  const clearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
-  const clearColor = clearRaw && clearRaw.length >= 4
-    ? [Number(clearRaw[0]), Number(clearRaw[1]), Number(clearRaw[2]), Number(clearRaw[3])]
-    : null;
-  const caps = {};
-  if (typeof gl.isEnabled === 'function') {
-    for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
-      caps[key] = Boolean(callIf(gl, 'isEnabled', enumOf(gl, key)));
-    }
-  }
-  const blend = [
-    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_ALPHA')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_ALPHA')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_ALPHA')),
-  ];
-  return {
-    hasStateQuery: typeof gl.getParameter === 'function',
-    drawFb: drawFb || null,
-    readFb: readFb === undefined ? (drawFb || null) : readFb,
-    viewport,
-    scissorBox,
-    activeTex,
-    unit0Binding: unit0Raw === undefined ? null : unit0Raw,
-    activeBinding: activeBinding === undefined ? null : activeBinding,
-    prog: safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM')) || null,
-    vao: safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING')),
-    clearColor,
-    caps,
-    blend,
-  };
 }
 
 function restoreGLState(gl, saved) {
