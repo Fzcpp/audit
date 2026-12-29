@@ -127,6 +127,99 @@ test('M24 plain wrapper reuses bound method closures while still calling the hos
   ctx.fillRect(1, 2, 3, 4);
   ctx.fillRect(5, 6, 7, 8);
   assert.equal(ctx.opLog.length, before + 2, 'cached closure still invokes the host per call');
+
+  // M24 r2 P2-2: identity alone passes whenever the closure is minted once,
+  // even if the memo shortcut regresses and every access re-reads the host
+  // property. Counting guarded host reads pins the shortcut itself: a repeated
+  // lookup must not touch the host again.
+  const raw = backend.getRawContext2D(el);
+  let fillRectReads = 0;
+  const originalFillRect = raw.fillRect;
+  Object.defineProperty(raw, 'fillRect', {
+    configurable: true,
+    get() {
+      fillRectReads += 1;
+      return originalFillRect;
+    },
+  });
+  for (let i = 0; i < 5; i += 1) ctx.fillRect;
+  assert.equal(fillRectReads, 0, 'repeated plain fillRect access never re-reads the host property');
+  assert.equal(ctx.fillRect, ctx.fillRect);
+});
+
+test('M24 enhanced wrapper shortcuts generic paint methods without re-reading the host', () => {
+  const { backend, el } = setupBackend({ enhanceContext: true });
+  const ctx = backend.getContext(el, '2d');
+  const raw = backend.getRawContext2D(el);
+
+  // P2-1: generic (non-intercepted) paint/path/gradient methods got no memo
+  // shortcut in enhance mode, so every access re-read the host property. A
+  // single prime per method is allowed; repeated accesses must not re-read.
+  const counters = Object.create(null);
+  for (const name of ['clearRect', 'beginPath', 'arc', 'stroke', 'fill', 'createLinearGradient', 'fillRect']) {
+    const original = raw[name];
+    counters[name] = 0;
+    Object.defineProperty(raw, name, {
+      configurable: true,
+      get() {
+        counters[name] += 1;
+        return original;
+      },
+    });
+    assert.equal(ctx[name], ctx[name], `enhanced ${name} closure is memoized`);
+    assert.equal(counters[name], 1, `repeated enhanced ${name} access reads the host once`);
+  }
+
+  // Tracked state-prop reads stay live and are never served from a memo.
+  let alphaReads = 0;
+  Object.defineProperty(raw, 'globalAlpha', {
+    configurable: true,
+    get() {
+      alphaReads += 1;
+      return 1;
+    },
+  });
+  ctx.globalAlpha;
+  ctx.globalAlpha;
+  assert.equal(alphaReads, 2, 'tracked-prop reads still reach the host on every access');
+
+  // Cached plain closures still invoke the host once per call.
+  const opsBefore = raw.opLog.length;
+  ctx.clearRect(0, 0, 10, 10);
+  ctx.fillRect(1, 1, 4, 4);
+  assert.equal(raw.opLog.filter((n) => n === 'clearRect').length, 1);
+  assert.equal(raw.opLog.filter((n) => n === 'fillRect').length, 1);
+  assert.ok(raw.opLog.length > opsBefore);
+});
+
+test('M24 shared-context upgrade reroutes intercepted names to enhanced closures', () => {
+  const sharedRaw = createFakeHostCanvas(100, 50).getContext('2d');
+  const rawCanvasA = createFakeHostCanvas(100, 50);
+  rawCanvasA.getContext = () => sharedRaw;
+  const rawCanvasB = createFakeHostCanvas(100, 50);
+  rawCanvasB.getContext = () => sharedRaw;
+
+  const elA = createVirtualCanvasElement({ width: 100, height: 50 });
+  const elB = createVirtualCanvasElement({ width: 100, height: 50 });
+  const backendA = createCanvasBackend({ createHostCanvas: () => rawCanvasA });
+  const wrapperA = backendA.getContext(elA, '2d');
+  // Mint plain closures before the enhanced owner upgrades the share.
+  const plainSave = wrapperA.save;
+  const plainMeasureText = wrapperA.measureText;
+  const plainDrawImage = wrapperA.drawImage;
+  const plainFillRect = wrapperA.fillRect;
+
+  const backendB = createCanvasBackend({ createHostCanvas: () => rawCanvasB, enhanceContext: true });
+  const wrapperB = backendB.getContext(elB, '2d');
+  assert.equal(wrapperA, wrapperB);
+  // Intercepted names must not be served the stale plain closures.
+  assert.notEqual(wrapperA.save, plainSave);
+  assert.notEqual(wrapperA.measureText, plainMeasureText);
+  assert.notEqual(wrapperA.drawImage, plainDrawImage);
+  assert.equal(wrapperA.save, wrapperA.save, 'upgraded save is memoized');
+  assert.equal(wrapperA.measureText, wrapperA.measureText, 'upgraded measureText is memoized');
+  // Generic names keep the plain memo across the upgrade.
+  assert.equal(wrapperA.fillRect, plainFillRect);
 });
 
 test('M24 enhanced wrapper caches intercepted method closures and keeps live tracked state', () => {

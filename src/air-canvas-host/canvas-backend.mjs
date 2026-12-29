@@ -1055,6 +1055,15 @@ function registerWrappedOwner(context, owner) {
       if (state.enhance) {
         const cachedEnhanced = enhancedBound.get(prop);
         if (cachedEnhanced !== undefined) return cachedEnhanced;
+        // M24 r2 P2-1: enhance mode must also shortcut generic (non-intercepted)
+        // paint methods. Tracked state-prop names are never in bound, so this
+        // lookup cannot shadow the tracked-prop logic below; but a name that
+        // enhancedMethod() now intercepts (shared-context upgrade after a plain
+        // closure was minted) must route through the enhanced path instead.
+        if (!ENHANCED_INTERCEPTED_METHODS.has(name0(prop))) {
+          const cachedPlain = bound.get(prop);
+          if (cachedPlain !== undefined) return cachedPlain;
+        }
       } else {
         const cachedBound = bound.get(prop);
         if (cachedBound !== undefined) return cachedBound;
@@ -1318,6 +1327,16 @@ const VALID_COMPOSITE_OPS = new Set([
   'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge',
   'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue',
   'saturation', 'color', 'luminosity',
+]);
+
+// M24 r2: the exact handled set of enhancedMethod() below. The Proxy get hot
+// memo consults it so a plain closure minted before a shared-context enhanced
+// upgrade is never served for a name that must now route enhanced; every other
+// method (all generic paint/path/gradient names) answers from the plain memo.
+const ENHANCED_INTERCEPTED_METHODS = new Set([
+  'measureText', 'getTransform', 'setTransform', 'resetTransform', 'save', 'restore',
+  'translate', 'scale', 'rotate', 'transform', 'setLineDash', 'getLineDash',
+  'fillText', 'strokeText', 'drawImage',
 ]);
 
 const NUMERIC_STATE_PROPS = new Set([
