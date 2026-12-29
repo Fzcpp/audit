@@ -86,7 +86,7 @@ import {
   readStyleF32, readStyleI32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
-  compareStackKeys, intersectRects, normalizeLayoutBox, rectContainsPoint,
+  compareStackKeys, intersectRects, normalizeLayoutBox,
 } from './geometry.mjs';
 import {
   composeTransformMatrix, inverseTransform, isIdentityTransform, multiplyTransforms,
@@ -108,18 +108,13 @@ const EMPTY_STYLE_INFO = Object.freeze({
 // 与既有几何断言逐字一致（`Object.keys`/`deepEqual` 不见新键），但遍历
 // 内部可读出显式声明。`visibilityState`: 'hidden'|'visible'|null；
 // `pointerState`: 'none'|'auto'|null（null = 未声明，须按祖先继承）。
+const STATE_ACCESSOR_KEYS = ['visibilityState', 'pointerState', 'overflowClipX', 'overflowClipY', 'positionStr'];
 function defineStateAccessors(obj, visibilityState, pointerState, overflowClipX, overflowClipY, positionStr) {
-  const defs = {
-    visibilityState,
-    pointerState,
-    overflowClipX,
-    overflowClipY,
-    positionStr,
-  };
-  for (const key of Object.keys(defs)) {
+  const values = [visibilityState, pointerState, overflowClipX, overflowClipY, positionStr];
+  for (let i = 0; i < STATE_ACCESSOR_KEYS.length; i += 1) {
     try {
-      Object.defineProperty(obj, key, {
-        enumerable: false, configurable: true, writable: false, value: defs[key],
+      Object.defineProperty(obj, STATE_ACCESSOR_KEYS[i], {
+        enumerable: false, configurable: true, writable: false, value: values[i],
       });
     } catch { /* 冻结/密封目标按无扩展字段处理（遍历侧有回退） */ }
   }
@@ -142,12 +137,13 @@ function resolvePointerState(info) {
   return info.pointerEventsNone ? 'none' : null;
 }
 
+const NO_OVERFLOW_CLIPS = Object.freeze({ overflowClipX: false, overflowClipY: false });
 function resolveOverflowClips(info) {
-  if (!info || typeof info !== 'object') return { overflowClipX: false, overflowClipY: false };
-  return {
-    overflowClipX: info.overflowClipX === true,
-    overflowClipY: info.overflowClipY === true,
-  };
+  if (!info || typeof info !== 'object') return NO_OVERFLOW_CLIPS;
+  const clipX = info.overflowClipX === true;
+  const clipY = info.overflowClipY === true;
+  if (!clipX && !clipY) return NO_OVERFLOW_CLIPS;
+  return { overflowClipX: clipX, overflowClipY: clipY };
 }
 
 function resolvePositionStr(info) {
@@ -223,6 +219,9 @@ function axisClipIntersect(clip, rect, clipX, clipY) {
 
 function clipContainsPoint(rect, px, py) {
   if (!rect) return false;
+  // 裁剪矩形均由归一化路（intersectRects/axisClipIntersect/transformRectAabb）产出，
+  // 分量恒有限（仅溢出轴以 ±Infinity 表示无界），px/py 已在入口校验有限：
+  // 直接内联半开判定，不再走 rectContainsPoint 的逐分量 finite 复核。
   const right = rect.width === Number.POSITIVE_INFINITY
     ? Number.POSITIVE_INFINITY : rect.x + rect.width;
   const bottom = rect.height === Number.POSITIVE_INFINITY
@@ -459,6 +458,24 @@ function pointerEventsStateOf(raw) {
   return 'auto';
 }
 
+function overflowValueClips(raw) {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && (raw === OVERFLOW.HIDDEN || raw === OVERFLOW.CLIP
+      || raw === OVERFLOW.SCROLL || raw === OVERFLOW.AUTO);
+  }
+  if (typeof raw === 'string') {
+    if (raw === '') return false;
+    // 单 token 快路径（绝大多数声明）：精确命中裁剪值时免 split/filter 数组；
+    // 双值简写（如 `hidden visible`）仍走逐 token 判定，语义不变。
+    const t = raw.trim().toLowerCase();
+    if (t === '') return false;
+    if (CLIP_OVERFLOW_VALUES.has(t)) return true;
+    if (!/\s/.test(t)) return false;
+    return t.split(/\s+/).some((tok) => CLIP_OVERFLOW_VALUES.has(tok));
+  }
+  return false;
+}
+
 function overflowAxisClips(style, camel, kebab, shorthand) {
   let raw;
   try { raw = style[camel]; } catch { raw = undefined; }
@@ -468,20 +485,57 @@ function overflowAxisClips(style, camel, kebab, shorthand) {
     try { raw = style[kebab]; } catch { raw = undefined; }
   }
   if ((raw === undefined || raw === null || raw === '') && shorthand !== undefined) raw = shorthand;
-  if (typeof raw === 'number' && Number.isFinite(raw)) {
-    return raw === OVERFLOW.HIDDEN || raw === OVERFLOW.CLIP
-      || raw === OVERFLOW.SCROLL || raw === OVERFLOW.AUTO;
+  return overflowValueClips(raw);
+}
+
+// 双轴一次读取：camel/kebab/shorthand 的取值与读取顺序同 overflowAxisClips
+// （宿主 getter 异常逐轴收敛）。长手均未声明时 shorthand 只读一次、只判一次双轴共用；
+// 任一轴有显式长手时另一轴仍按原口径回退（含再次读 shorthand 取值判定）。
+function overflowClipsOf(style) {
+  let rawX;
+  let rawY;
+  try { rawX = style.overflowX; } catch { rawX = undefined; }
+  try { rawY = style.overflowY; } catch { rawY = undefined; }
+  const xUndeclared = rawX === undefined || rawX === null || rawX === '';
+  const yUndeclared = rawY === undefined || rawY === null || rawY === '';
+  if (xUndeclared || yUndeclared) {
+    let kebabX;
+    let kebabY;
+    if (xUndeclared) {
+      try { kebabX = style['overflow-x']; } catch { kebabX = undefined; }
+      if (kebabX !== undefined && kebabX !== null && kebabX !== '') rawX = kebabX;
+    }
+    if (yUndeclared) {
+      try { kebabY = style['overflow-y']; } catch { kebabY = undefined; }
+      if (kebabY !== undefined && kebabY !== null && kebabY !== '') rawY = kebabY;
+    }
   }
-  if (typeof raw === 'string') {
-    const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return tokens.some((t) => CLIP_OVERFLOW_VALUES.has(t));
+  const xDeclared = rawX !== undefined && rawX !== null && rawX !== '';
+  const yDeclared = rawY !== undefined && rawY !== null && rawY !== '';
+  if (xDeclared && yDeclared) {
+    return [overflowValueClips(rawX), overflowValueClips(rawY)];
   }
-  return false;
+  let shorthand;
+  try { shorthand = style.overflow; } catch { shorthand = undefined; }
+  const shortClip = shorthand !== undefined ? overflowValueClips(shorthand) : false;
+  return [
+    xDeclared ? overflowValueClips(rawX) : shortClip,
+    yDeclared ? overflowValueClips(rawY) : shortClip,
+  ];
+}
+
+function isNoneTokenString(value) {
+  // 与 `value.trim().toLowerCase() === 'none'` 等价，但不分配小写副本。
+  const t = value.trim();
+  if (t.length !== 4) return false;
+  return (t.charCodeAt(0) | 32) === 110 && (t.charCodeAt(1) | 32) === 111
+    && (t.charCodeAt(2) | 32) === 110 && (t.charCodeAt(3) | 32) === 101;
 }
 
 function readObjectStyleInfo(style) {
   const display = style.display;
-  const displayNone = display === DISPLAY.NONE || lowerString(display) === 'none';
+  const displayNone = display === DISPLAY.NONE
+    || (typeof display === 'string' && isNoneTokenString(display));
 
   const visibility = style.visibility;
   const visibilityState = visibilityStateOf(visibility);
@@ -512,8 +566,11 @@ function readObjectStyleInfo(style) {
   // 显式 static 时忽略 zIndex（CSS），flex/grid 项除外；缺 position 字段保持旧行为。
   const positionRaw = style.position !== undefined ? style.position : undefined;
   const positionStr = lowerString(positionRaw);
+  // 仅字符串 display 命中 flex/grid 关键字（数值 DISPLAY 枚举在 plain-object
+  // 路径上不计数，与基线 `FLEX_GRID_DISPLAYS.has(lowerString(display)||'')` 一致：
+  // lowerString(数值) === null 故从不命中；数值枚举只在 StyleRecord 路径生效）。
   const isFlexGridItem = style.isFlexItem === true || style.isGridItem === true
-    || FLEX_GRID_DISPLAYS.has(lowerString(display) || '');
+    || (typeof display === 'string' && FLEX_GRID_DISPLAYS.has(display.trim().toLowerCase()));
   const effectiveZ = (positionStr === 'static' && !isFlexGridItem) ? 0 : zIndex;
 
   let opacityFormsContext = false;
@@ -528,14 +585,13 @@ function readObjectStyleInfo(style) {
   const rawTransform = style.transform;
   if (rawTransform !== undefined && rawTransform !== null && rawTransform !== '') {
     if (typeof rawTransform === 'string') {
-      const t = rawTransform.trim().toLowerCase();
-      if (t !== '' && t !== 'none') {
+      if (!isNoneTokenString(rawTransform) && rawTransform.trim() !== '') {
         const m = normalizeTransformMatrixSafe(rawTransform);
-        transformFormsContext = m ? !isIdentityTransform(m) : true;
+        transformFormsContext = m ? !isIdentityNormalized(m) : true;
       }
     } else if (Array.isArray(rawTransform) || ArrayBuffer.isView(rawTransform)) {
       const m = normalizeTransformMatrixSafe(rawTransform);
-      transformFormsContext = m ? !isIdentityTransform(m) : false;
+      transformFormsContext = m ? !isIdentityNormalized(m) : false;
     } else if (typeof rawTransform === 'object') {
       transformFormsContext = true;
     } else if (typeof rawTransform === 'number') {
@@ -549,10 +605,7 @@ function readObjectStyleInfo(style) {
   }
 
   const stackingContext = effectiveZ !== 0 || opacityFormsContext || transformFormsContext || isolationFormsContext;
-  let shorthandOverflow;
-  try { shorthandOverflow = style.overflow; } catch { shorthandOverflow = undefined; }
-  const overflowClipX = overflowAxisClips(style, 'overflowX', 'overflow-x', shorthandOverflow);
-  const overflowClipY = overflowAxisClips(style, 'overflowY', 'overflow-y', shorthandOverflow);
+  const [overflowClipX, overflowClipY] = overflowClipsOf(style);
   const resolvedPositionStr = positionStringOf(positionRaw);
   return defineStateAccessors({
     displayNone,
@@ -570,6 +623,13 @@ function normalizeTransformMatrixSafe(value) {
   } catch {
     return null;
   }
+}
+
+// 已归一化 6 元组（normalizeTransformMatrix 的输出恒为长度 6 的新鲜数组）：
+// 直接逐元比较恒等，不再经 isIdentityTransform 重新归一化（读回失败与
+// 非恒等同处理：归一化输出的分量恒为有限数，比较结果与原口径一致）。
+function isIdentityNormalized(m) {
+  return m[0] === 1 && m[1] === 0 && m[2] === 0 && m[3] === 1 && m[4] === 0 && m[5] === 0;
 }
 
 /**
@@ -1050,7 +1110,7 @@ export function hitTestDocument(input) {
         const ownClip = clipBoxOf(box.clipRect, transform);
         if (!ownClip) return;
         clip = clip ? intersectRects(clip, ownClip) : ownClip;
-        if (!clip || !rectContainsPoint(clip, x, y)) return;
+        if (!clip || !clipContainsPoint(clip, x, y)) return;
       }
 
       // 祖先 overflow 裁剪逃逸：fixed 后代在无变换祖先时逃逸（与 air-vnode 同口径）；
@@ -1078,19 +1138,17 @@ export function hitTestDocument(input) {
       const clipX = ownOverflowClips.overflowClipX;
       const clipY = ownOverflowClips.overflowClipY;
       let childOverflow = inheritedOverflow;
-      if ((clipX || clipY) && box) {
-        const ancRect = transform ? transformRectAabb(box, transform.matrix) : box;
-        if (ancRect) {
-          childOverflow = axisClipIntersect(inheritedOverflow, ancRect, clipX, clipY);
-        }
-      }
       const isPositioned = isPositionedStr(ownPositionStr);
       const resetCb = isPositioned ? inheritedOverflow : (cbOverflowClip || null);
       let childCbOverflow = resetCb;
-      if (isPositioned && (clipX || clipY) && box) {
+      if ((clipX || clipY) && box) {
+        // 同一祖先矩形只变换一次：childOverflow 与（定位时的）childCbOverflow 共用。
         const ancRect = transform ? transformRectAabb(box, transform.matrix) : box;
         if (ancRect) {
-          childCbOverflow = axisClipIntersect(resetCb, ancRect, clipX, clipY);
+          childOverflow = axisClipIntersect(inheritedOverflow, ancRect, clipX, clipY);
+          if (isPositioned) {
+            childCbOverflow = axisClipIntersect(resetCb, ancRect, clipX, clipY);
+          }
         }
       }
       const cbOutside = isPositioned ? false : ctx.containingBlockOutside;
@@ -1135,7 +1193,7 @@ export function hitTestDocument(input) {
         const ownClip = clipBoxOf(box.clipRect, transform);
         if (!ownClip) return;
         const clip = inheritedClip ? intersectRects(inheritedClip, ownClip) : ownClip;
-        if (!clip || !rectContainsPoint(clip, x, y)) return;
+        if (!clip || !clipContainsPoint(clip, x, y)) return;
       }
       if (!pointInBoxes(boxes, transform, radiiForNode(ownStyle, null, rawFirst, box))) return;
       const effVis = (info && resolveVisibilityState(info)) || ctx.effVisibility || 'visible';

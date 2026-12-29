@@ -73,6 +73,32 @@ function tagNameOf(el) {
   return raw.toUpperCase();
 }
 
+// 祖先链单次上溯的共享判定：合并 isInsideInert / isInsideHidden /
+// isDisabledFieldsetDescendant 三次独立 parentNode 遍历为一次。
+// 每项的短路语义与原三次遍历一致（任一命中即对应谓词为真）；
+// disabled-fieldset 例外仍逐条 fieldset 独立评估（isInsideFieldsetFirstLegend）。
+// inertelf/hiddenelf 仅在需要对应判定时读取（跳过原先无谓的 getAttribute）。
+function ancestorBarFlags(el, needInert, needHidden, needFieldset) {
+  let inert = false;
+  let hidden = false;
+  let fieldsetBlocked = false;
+  let cur = el;
+  let guard = 0;
+  while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
+    if (!inert && needInert && isInertElement(cur)) inert = true;
+    if (!hidden && needHidden && readAttr(cur, 'hidden') !== null) hidden = true;
+    if (needFieldset && cur !== el && !fieldsetBlocked
+      && tagNameOf(cur) === 'FIELDSET' && isDisabledElement(cur)
+      && !isInsideFieldsetFirstLegend(el, cur)) {
+      fieldsetBlocked = true;
+    }
+    if ((!needInert || inert) && (!needHidden || hidden) && (!needFieldset || fieldsetBlocked)) break;
+    cur = cur.parentNode;
+    guard += 1;
+  }
+  return { inert, hidden, fieldsetBlocked };
+}
+
 function readAttr(el, name) {
   if (!el || typeof el.getAttribute !== 'function') return null;
   try {
@@ -393,8 +419,9 @@ export function isLabelableElement(el) {
  */
 export function isDisabledForInteraction(el) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
-  if (isDisabledElement(el) || isInsideInert(el)) return true;
-  return isDisabledFieldsetDescendant(el);
+  if (isDisabledElement(el)) return true;
+  const flags = ancestorBarFlags(el, true, false, true);
+  return flags.inert || flags.fieldsetBlocked;
 }
 
 function isRadioChecked(el) {
@@ -462,9 +489,12 @@ export function isFocusableElement(el, options = {}) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
   if (inputTypeOf(el) === 'hidden') return false;
   if (isDisabledElement(el)) return false;
-  if (isInsideInert(el)) return false;
-  if (isFormControlTag(el) && isDisabledFieldsetDescendant(el)) return false;
-  if (isInsideHidden(el)) return false;
+  // inert/hidden/disabled-fieldset 三项祖先判定合并为一次上溯（语义与逐项短路一致）。
+  const needFieldset = isFormControlTag(el);
+  const flags = ancestorBarFlags(el, true, true, needFieldset);
+  if (flags.inert) return false;
+  if (needFieldset && flags.fieldsetBlocked) return false;
+  if (flags.hidden) return false;
   if (!isFocusableSummary(el)) return false;
   if (typeof options.isExcluded === 'function') {
     let excluded = false;
@@ -487,9 +517,11 @@ export function isFocusableElement(el, options = {}) {
 export function isActivatableElement(el) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
   if (isDisabledElement(el)) return false;
-  if (isInsideInert(el)) return false;
-  if (isFormControlTag(el) && isDisabledFieldsetDescendant(el)) return false;
-  if (isInsideHidden(el)) return false;
+  const needFieldset = isFormControlTag(el);
+  const flags = ancestorBarFlags(el, true, true, needFieldset);
+  if (flags.inert) return false;
+  if (needFieldset && flags.fieldsetBlocked) return false;
+  if (flags.hidden) return false;
   if (!isFocusableSummary(el)) return false;
   const tag = tagNameOf(el);
   if (tag === 'BUTTON' || tag === 'SUMMARY') return true;
@@ -568,19 +600,35 @@ export function collectTabOrder(root, options = {}) {
       || (tag === 'FIELDSET' && isDisabledElement(node));
 
     if (!excluded && !isDisabledElement(node)) {
-      const disabledByFieldset = nodeFieldsetDisabled && isFormControlTag(node)
+      const isFormControl = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
+      const disabledByFieldset = nodeFieldsetDisabled && isFormControl
         && isDisabledFieldsetDescendant(node);
       if (!disabledByFieldset) {
         const attr = tabIndexAttribute(node);
-        const natural = isNaturallyFocusable(node);
         // type=hidden 恒不可聚焦（即使带 tabindex）；第二个+ summary 不可聚焦（M662）。
         const barred = inputTypeOf(node) === 'hidden' || !isFocusableSummary(node);
-        if (!barred && (attr !== null || natural)) {
-          const order = attr !== null ? attr : 0;
-          if (order > 0) {
-            positives.push({ node, order, domIndex: myDomIndex });
-          } else if (order === 0) {
-            zeros.push({ node, order, domIndex: myDomIndex });
+        if (!barred) {
+          // 天然可聚焦判定只在无 tabindex 时需要（多数候选走此路，省一次判定）；
+          // 标签分支与 isNaturallyFocusable 同口径，含 summary/link/contenteditable。
+          let natural = false;
+          if (attr === null) {
+            if (tag === 'SUMMARY') natural = isFocusableSummary(node);
+            else if (FOCUSABLE_TAGS.has(tag)) natural = true;
+            else if (tag === 'INPUT') natural = inputTypeOf(node) !== 'hidden';
+            else if (tag === 'A' || tag === 'AREA') natural = readAttr(node, 'href') !== null;
+            else {
+              const editable = readAttr(node, 'contenteditable');
+              natural = (editable !== null && editable.trim().toLowerCase() !== 'false')
+                || node.isContentEditable === true;
+            }
+          }
+          if (attr !== null || natural) {
+            const order = attr !== null ? attr : 0;
+            if (order > 0) {
+              positives.push({ node, order, domIndex: myDomIndex });
+            } else if (order === 0) {
+              zeros.push({ node, order, domIndex: myDomIndex });
+            }
           }
         }
       }
