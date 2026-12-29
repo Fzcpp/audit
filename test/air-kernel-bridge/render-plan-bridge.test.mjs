@@ -28,7 +28,11 @@ import {
   ITEM_STRIDE_FLOATS,
   NODE_STRIDE_U32,
   RENDER_PLAN_BRIDGE_ABI_VERSION,
+  RENDER_PLAN_BRIDGE_CORE_ABI_VERSION,
+  RENDER_PLAN_BRIDGE_CORE_CAPABILITY,
+  RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES,
   RENDER_PLAN_BRIDGE_ERROR,
+  RENDER_PLAN_BRIDGE_REQUIRED_FUNCTIONS,
   RENDER_PLAN_STATUS,
   RENDER_PLAN_WASM_RELATIVE_PATH,
   RenderPlanBridge,
@@ -67,6 +71,42 @@ import {
 } from '../air-render-plan-kernel/helpers.mjs';
 
 const WASM_BYTES = new Uint8Array(readFileSync(WASM_PATH));
+
+function splitInstanceExports() {
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES), {});
+  const funcs = {};
+  for (const key of Object.keys(instance.exports)) {
+    if (key === 'memory') continue;
+    funcs[key] = instance.exports[key];
+  }
+  return { funcs, memory: instance.exports.memory };
+}
+
+function unifiedCoreExports(split, options = {}) {
+  const abi = options.abi === undefined ? RENDER_PLAN_BRIDGE_CORE_ABI_VERSION : options.abi;
+  const caps = options.caps === undefined
+    ? (RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER | RENDER_PLAN_BRIDGE_CORE_CAPABILITY.SHARED_MEMORY)
+    : options.caps;
+  const out = { ...split.funcs };
+  if (options.includeAbi !== false) out.air_core_abi_version = options.abiFn || (() => abi);
+  if (options.includeCaps !== false) out.air_core_capabilities = options.capsFn || (() => caps);
+  return out;
+}
+
+function expectBridgeError(fn, code, check) {
+  assert.throws(fn, (err) => {
+    assert.ok(
+      err instanceof RenderPlanBridgeError,
+      `expected RenderPlanBridgeError(${code}), got ${err && err.name}: ${err && err.message}`,
+    );
+    assert.equal(err.code, code, `error code ${err.code} != ${code}: ${err.message}`);
+    if (check) {
+      const result = check(err);
+      assert.notEqual(result, false, `extra check failed for ${code}: ${err.message}`);
+    }
+    return true;
+  });
+}
 
 function styleRowOffset(tables, nodeIndex) {
   return tables.nodes[nodeIndex * NODE_STRIDE_U32 + 4] * STYLE_STRIDE_U32;
@@ -1831,4 +1871,417 @@ test('bridge: lifecycle (lazy session, rebuilds, failed build keeps version, dis
   assert.equal(s2Again.planVersion, 2);
   assert.deepEqual(Array.from(s2Again.instances), Array.from(s1.instances));
   b2.dispose();
+});
+
+test('bridge: unified core {exports,memory} wrapper/instance bindings share memory and match standalone parity', async () => {
+  const scene = basicScene();
+  const standalone = createRenderPlanBridge({ wasmBytes: WASM_BYTES });
+  const expected = standalone.build(scene);
+  standalone.dispose();
+
+  const buildAndCheck = (bridge, label, expectedCapabilities = 40) => {
+    assert.ok(bridge instanceof RenderPlanBridge, `${label}: bridge instance`);
+    assert.equal(bridge.abiVersion, 3, `${label}: render abi`);
+    assert.equal(bridge.isUnifiedCore, true, `${label}: unified core detected`);
+    assert.equal(bridge.coreAbiVersion, 1, `${label}: core abi`);
+    assert.equal(bridge.capabilities, expectedCapabilities, `${label}: capabilities`);
+    const result = bridge.build(scene);
+    assert.equal(result.ok, true, `${label}: build ok`);
+    assert.equal(result.itemCount, expected.itemCount, `${label}: itemCount`);
+    assert.deepEqual(result.items, expected.items, `${label}: items parity`);
+    assert.deepEqual(Array.from(result.instances), Array.from(expected.instances), `${label}: instances parity`);
+    assert.deepEqual(result.batches, expected.batches, `${label}: batches parity`);
+    assert.equal(bridge.dispose(), true, `${label}: dispose`);
+  };
+
+  for (const key of ['core', 'unifiedCore', 'renderPlanCore']) {
+    const split = splitInstanceExports();
+    const exportsObj = unifiedCoreExports(split);
+    buildAndCheck(
+      createRenderPlanBridge({ [key]: { exports: exportsObj, memory: split.memory } }),
+      `${key} wrapper`,
+    );
+  }
+
+  {
+    const split = splitInstanceExports();
+    const exportsObj = unifiedCoreExports(split);
+    const instanceLike = { exports: exportsObj, memory: split.memory };
+    buildAndCheck(createRenderPlanBridge({ core: instanceLike }), 'instance-like wrapper');
+  }
+
+  for (const key of ['exports', 'wasmExports', 'coreExports']) {
+    const split = splitInstanceExports();
+    const exportsObj = unifiedCoreExports(split);
+    buildAndCheck(
+      createRenderPlanBridge({ [key]: { exports: exportsObj, memory: split.memory } }),
+      `${key} wrapper`,
+    );
+  }
+
+  {
+    const split = splitInstanceExports();
+    const exportsObj = unifiedCoreExports(split, { caps: RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES });
+    buildAndCheck(
+      createRenderPlanBridge({
+        exports: exportsObj,
+        memory: split.memory,
+        capabilities: RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES,
+      }),
+      'options wrapper',
+      RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES,
+    );
+  }
+
+  {
+    const split = splitInstanceExports();
+    const coreExports = {
+      ...unifiedCoreExports(split, { caps: RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES }),
+      memory: split.memory,
+    };
+    const loaderResult = {
+      exports: coreExports,
+      memory: split.memory,
+      capabilities: RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES,
+    };
+    buildAndCheck(
+      createRenderPlanBridge(loaderResult),
+      'loader result direct',
+      RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES,
+    );
+  }
+
+  {
+    const split = splitInstanceExports();
+    const raw = {
+      ...unifiedCoreExports(split, { caps: RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER }),
+      memory: split.memory,
+    };
+    buildAndCheck(
+      createRenderPlanBridge({ core: raw }),
+      'raw exports core',
+      RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER,
+    );
+    buildAndCheck(
+      createRenderPlanBridge({ core: { exports: raw } }),
+      'wrapper with exports-only memory',
+      RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER,
+    );
+  }
+
+  {
+    const split = splitInstanceExports();
+    const exportsObj = unifiedCoreExports(split);
+    buildAndCheck(
+      await createRenderPlanBridgeAsync({ core: { exports: exportsObj, memory: split.memory } }),
+      'async core wrapper',
+    );
+  }
+
+  {
+    const split = splitInstanceExports();
+    const exportsObj = unifiedCoreExports(split);
+    buildAndCheck(
+      new RenderPlanBridge({ exports: exportsObj, memory: split.memory }),
+      'constructor wrapper',
+    );
+  }
+
+  {
+    const split = splitInstanceExports();
+    const boundExports = {
+      ...split.funcs,
+      _abi: RENDER_PLAN_BRIDGE_CORE_ABI_VERSION,
+      _caps: RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER,
+      air_core_abi_version() { return this._abi; },
+      air_core_capabilities() { return this._caps; },
+    };
+    const bridge = createRenderPlanBridge({ core: { exports: boundExports, memory: split.memory } });
+    assert.equal(bridge.isUnifiedCore, true);
+    assert.equal(bridge.coreAbiVersion, 1);
+    assert.equal(bridge.capabilities, RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER);
+    assert.equal(bridge.build(scene).ok, true);
+    bridge.dispose();
+  }
+});
+
+test('bridge: unified core contract validates air_render_* surface, core ABI and capability mask fail-closed', () => {
+  assert.equal(RENDER_PLAN_BRIDGE_CORE_ABI_VERSION, 1);
+  assert.equal(RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES, 0b1111110);
+  assert.deepEqual(RENDER_PLAN_BRIDGE_CORE_CAPABILITY, {
+    RESERVED: 1,
+    LAYOUT: 2,
+    STYLE: 4,
+    RENDER: 8,
+    FONT: 16,
+    SHARED_MEMORY: 32,
+    ZERO_COPY_ARENA: 64,
+  });
+  assert.ok(
+    RENDER_PLAN_BRIDGE_REQUIRED_FUNCTIONS.every((name) => name.startsWith('air_render_')),
+    'required exports stay in the air_render_* namespace',
+  );
+
+  const split = splitInstanceExports();
+  const baseExports = unifiedCoreExports(split);
+  const wrap = (exportsObj, extra = {}) => ({
+    core: { exports: exportsObj, memory: split.memory, ...extra },
+  });
+
+  for (const [key, value] of [
+    ['air_layout_session_new', () => 0],
+    ['air_style_rules_ptr', () => 0],
+    ['fs_shape_glyph', () => 0],
+  ]) {
+    expectBridgeError(
+      () => createRenderPlanBridge(wrap({ ...split.funcs, [key]: value })),
+      RENDER_PLAN_BRIDGE_ERROR.CORE_PROBES_MISSING,
+      (err) => err.missing.includes('air_core_abi_version') && err.missing.includes('air_core_capabilities'),
+    );
+  }
+  expectBridgeError(
+    () => createRenderPlanBridge({ core: { exports: split.funcs, memory: split.memory } }),
+    RENDER_PLAN_BRIDGE_ERROR.CORE_PROBES_MISSING,
+    (err) => err.explicitCore === true && err.missing.length === 2,
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { includeCaps: false }))),
+    RENDER_PLAN_BRIDGE_ERROR.CORE_PROBES_MISSING,
+    (err) => err.missing.length === 1 && err.missing[0] === 'air_core_capabilities',
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { includeAbi: false }))),
+    RENDER_PLAN_BRIDGE_ERROR.CORE_PROBES_MISSING,
+    (err) => err.missing.length === 1 && err.missing[0] === 'air_core_abi_version',
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap({ ...baseExports, air_core_abi_version: 1 })),
+    RENDER_PLAN_BRIDGE_ERROR.CORE_PROBES_MISSING,
+    (err) => err.missing.length === 1 && err.missing[0] === 'air_core_abi_version',
+  );
+
+  const missingRender = { ...baseExports };
+  delete missingRender.air_render_build;
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(missingRender)),
+    RENDER_PLAN_BRIDGE_ERROR.MISSING_EXPORT,
+    (err) => err.missing.includes('air_render_build'),
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap({ ...baseExports, air_render_build: true })),
+    RENDER_PLAN_BRIDGE_ERROR.MISSING_EXPORT,
+    (err) => err.missing.includes('air_render_build'),
+  );
+
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { abi: 2 }))),
+    RENDER_PLAN_BRIDGE_ERROR.CORE_ABI_VERSION_MISMATCH,
+    (err) => err.abiVersion === 2 && err.expected === 1,
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, {
+      abiFn: () => { throw new Error('abi boom'); },
+    }))),
+    RENDER_PLAN_BRIDGE_ERROR.CORE_PROBE_FAILED,
+    (err) => err.probe === 'air_core_abi_version',
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(unifiedCoreExports(split, {
+      capsFn: () => { throw new Error('caps boom'); },
+    }))),
+    RENDER_PLAN_BRIDGE_ERROR.CORE_PROBE_FAILED,
+    (err) => err.probe === 'air_core_capabilities',
+  );
+
+  for (const bad of [NaN, -1, 1.5, 0x100000000, '8', {}, null, true, 8n]) {
+    expectBridgeError(
+      () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { capsFn: () => bad }))),
+      RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+      (err) => err.reason === 'not-u32',
+    );
+  }
+  for (const mask of [RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RESERVED, 0b1111111, 0xffffffff]) {
+    expectBridgeError(
+      () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { caps: mask }))),
+      RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+      (err) => err.reason === 'reserved-bit-set',
+    );
+  }
+  for (const mask of [1 << 7, (1 << 7) | RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER, 0x80000000]) {
+    expectBridgeError(
+      () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { caps: mask }))),
+      RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+      (err) => err.reason === 'unknown-bits',
+    );
+  }
+  for (const mask of [
+    0,
+    RENDER_PLAN_BRIDGE_CORE_CAPABILITY.LAYOUT
+      | RENDER_PLAN_BRIDGE_CORE_CAPABILITY.STYLE
+      | RENDER_PLAN_BRIDGE_CORE_CAPABILITY.FONT
+      | RENDER_PLAN_BRIDGE_CORE_CAPABILITY.SHARED_MEMORY,
+  ]) {
+    expectBridgeError(
+      () => createRenderPlanBridge(wrap(unifiedCoreExports(split, { caps: mask }))),
+      RENDER_PLAN_BRIDGE_ERROR.CAPABILITY_UNSUPPORTED,
+      (err) => err.namespace === 'render'
+        && err.requiredBit === RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER
+        && err.capabilities === mask,
+    );
+  }
+
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(baseExports, { capabilities: RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES })),
+    RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+    (err) => err.reason === 'wrapper-mismatch'
+      && err.wrapperMask === RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES
+      && err.exportMask === 40,
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge(wrap(
+      unifiedCoreExports(split, { caps: RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER }),
+      { capabilities: 3 },
+    )),
+    RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+    (err) => err.reason === 'reserved-bit-set',
+  );
+
+  for (const mask of [
+    RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER,
+    RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES,
+  ]) {
+    const bridge = createRenderPlanBridge(wrap(unifiedCoreExports(split, { caps: mask })));
+    assert.equal(bridge.capabilities, mask);
+    bridge.dispose();
+  }
+
+  expectBridgeError(
+    () => createRenderPlanBridge({
+      core: { exports: baseExports, memory: split.memory },
+      exports: baseExports,
+    }),
+    RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
+    (err) => Array.isArray(err.conflict)
+      && err.conflict.includes('core')
+      && err.conflict.includes('exports'),
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({ core: 42 }),
+    RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
+  );
+});
+
+test('bridge: unified core memory binding fails closed on missing, invalid and conflicting memory', async () => {
+  const split = splitInstanceExports();
+  const coreExports = unifiedCoreExports(split);
+  const memA = split.memory;
+  const memB = new WebAssembly.Memory({ initial: 1 });
+  const coreWithMemory = { ...coreExports, memory: memA };
+
+  expectBridgeError(
+    () => createRenderPlanBridge({ core: { exports: coreExports } }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+    (err) => err.reason === 'missing',
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({ exports: coreExports }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+    (err) => err.reason === 'missing',
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({ unifiedCore: { exports: coreExports, memory: null } }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+    (err) => err.reason === 'missing',
+  );
+  await assert.rejects(
+    () => createRenderPlanBridgeAsync({ core: { exports: coreExports } }),
+    (err) => err instanceof RenderPlanBridgeError
+      && err.code === RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID
+      && err.reason === 'missing',
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({ exports: { ...split.funcs } }),
+    RENDER_PLAN_BRIDGE_ERROR.MISSING_EXPORT,
+    (err) => err.missing.length === 1 && err.missing[0] === 'memory',
+  );
+
+  for (const [badMemory, reason] of [
+    [new Uint8Array(8), 'not-memory'],
+    [new ArrayBuffer(64), 'not-memory'],
+    [{}, 'invalid-buffer'],
+    [{ buffer: new ArrayBuffer(0) }, 'invalid-buffer'],
+    [{ buffer: new Uint8Array(8) }, 'invalid-buffer'],
+    ['not-a-memory', 'not-object'],
+    [42, 'not-object'],
+  ]) {
+    expectBridgeError(
+      () => createRenderPlanBridge({ core: { exports: coreExports, memory: badMemory } }),
+      RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+      (err) => err.reason === reason,
+    );
+  }
+  const throwingBuffer = {};
+  Object.defineProperty(throwingBuffer, 'buffer', {
+    get() { throw new Error('memory buffer boom'); },
+  });
+  expectBridgeError(
+    () => createRenderPlanBridge({ core: { exports: coreExports, memory: throwingBuffer } }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+    (err) => err.reason === 'buffer-getter',
+  );
+  const throwingWrapperMemory = {
+    exports: coreExports,
+    get memory() { throw new Error('wrapper memory boom'); },
+  };
+  expectBridgeError(
+    () => createRenderPlanBridge({ core: throwingWrapperMemory }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({
+      core: { exports: coreWithMemory, memory: memA },
+      get memory() { throw new Error('options memory boom'); },
+    }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+    (err) => err.reason === 'options-memory-getter',
+  );
+
+  expectBridgeError(
+    () => createRenderPlanBridge({ core: { exports: coreExports, memory: memA }, memory: memB }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_MISMATCH,
+    (err) => err.sources.includes('binding.memory') && err.sources.includes('options.memory'),
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({ core: { exports: coreWithMemory, memory: memB } }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_MISMATCH,
+    (err) => err.sources.includes('exports.memory') && err.sources.includes('binding.memory'),
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({ exports: coreWithMemory, memory: memB }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_MISMATCH,
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({ core: { exports: coreExports, memory: memA }, sharedMemory: memB }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_MISMATCH,
+  );
+  expectBridgeError(
+    () => createRenderPlanBridge({ exports: coreWithMemory, memory: memA, wasmMemory: memB }),
+    RENDER_PLAN_BRIDGE_ERROR.MEMORY_MISMATCH,
+  );
+  await assert.rejects(
+    () => createRenderPlanBridgeAsync({ core: { exports: coreExports, memory: memA }, memory: memB }),
+    (err) => err instanceof RenderPlanBridgeError
+      && err.code === RENDER_PLAN_BRIDGE_ERROR.MEMORY_MISMATCH,
+  );
+
+  const same = createRenderPlanBridge({
+    core: { exports: coreWithMemory, memory: memA },
+    memory: memA,
+    sharedMemory: memA,
+    wasmMemory: memA,
+    coreMemory: memA,
+  });
+  assert.equal(same.isUnifiedCore, true);
+  assert.equal(same.build({ viewport: { width: 10, height: 10 } }).ok, true);
+  same.dispose();
 });

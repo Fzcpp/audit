@@ -63,16 +63,38 @@
  * wasm bytes are supplied by the caller: `wasmBytes` / `embeddedBytes`,
  * `loadBytes` (a sync or async function returning bytes, or the bytes
  * themselves), `wasmModule`, `exports` / `instance`, or an injected
- * `instantiate`. This module performs no filesystem or Node built-in access
- * and has no host/DOM dependencies, so it is safe for browser and WeChat
- * mini-game bundles. No runtime wiring: this is a standalone adapter consumed
- * by its own Node parity tests until a later migration mission.
+ * `instantiate`. Hosts on the unified persistent core (`crates/audit-core`)
+ * may also inject a unified-core binding: `core` / `unifiedCore` /
+ * `renderPlanCore` (or an `exports` / `instance` wrapper, or a loader result
+ * `{ exports, memory, capabilities }`) carrying `{ exports, memory }` with
+ * one shared memory; such bindings are validated fail-closed against the core
+ * contract — every required `air_render_*` export callable, render ABI v3 +
+ * strides, `air_core_abi_version() === 1`, `air_core_capabilities()` reserved
+ * bit 0 clear / no unknown bits / RENDER bit (bit 3) set, and a valid,
+ * consistent shared memory (missing, invalid or conflicting memories fail
+ * closed). Standalone bindings without core probes keep the existing
+ * behavior. This module performs no filesystem or Node built-in access and has
+ * no host/DOM dependencies, so it is safe for browser and WeChat mini-game
+ * bundles. No runtime wiring: this is a standalone adapter consumed by its
+ * own Node parity tests until a later migration mission.
  */
 
 import { encodeStyleRecordV2 } from '../air-contracts/style-record-v2.mjs';
 
 export const RENDER_PLAN_WASM_RELATIVE_PATH = 'crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm';
 export const RENDER_PLAN_BRIDGE_ABI_VERSION = 3;
+
+export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION = 1;
+export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY = Object.freeze({
+  RESERVED: 1,
+  LAYOUT: 2,
+  STYLE: 4,
+  RENDER: 8,
+  FONT: 16,
+  SHARED_MEMORY: 32,
+  ZERO_COPY_ARENA: 64,
+});
+export const RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES = 0b1111110;
 
 export const ITEM_STRIDE_FLOATS = 72;
 export const ITEM_MATRIX_STRIDE_FLOATS = 8;
@@ -146,8 +168,16 @@ export const RENDER_PLAN_BRIDGE_ERROR = Object.freeze({
   WASM_INSTANTIATE_FAILED: 'WASM_INSTANTIATE_FAILED',
   ASYNC_INSTANTIATE_REQUIRED: 'ASYNC_INSTANTIATE_REQUIRED',
   MISSING_EXPORT: 'MISSING_EXPORT',
+  INVALID_EXPORTS: 'INVALID_EXPORTS',
   ABI_VERSION_MISMATCH: 'ABI_VERSION_MISMATCH',
   STRIDE_MISMATCH: 'STRIDE_MISMATCH',
+  MEMORY_INVALID: 'MEMORY_INVALID',
+  MEMORY_MISMATCH: 'MEMORY_MISMATCH',
+  CORE_PROBES_MISSING: 'CORE_PROBES_MISSING',
+  CORE_PROBE_FAILED: 'CORE_PROBE_FAILED',
+  CORE_ABI_VERSION_MISMATCH: 'CORE_ABI_VERSION_MISMATCH',
+  CAPABILITIES_INVALID: 'CAPABILITIES_INVALID',
+  CAPABILITY_UNSUPPORTED: 'CAPABILITY_UNSUPPORTED',
   SESSION_NEW_FAILED: 'SESSION_NEW_FAILED',
   INVALID_INPUT: 'INVALID_INPUT',
   INVALID_VIEWPORT: 'INVALID_VIEWPORT',
@@ -400,37 +430,262 @@ function isWasmModuleLike(value, WA) {
   }
 }
 
-function looksLikeExports(value) {
-  return Boolean(
-    value
-    && (typeof value === 'object' || typeof value === 'function')
-    && typeof value.air_render_session_new === 'function',
-  );
+const CORE_BINDING_KEYS = Object.freeze(['core', 'unifiedCore', 'renderPlanCore']);
+const EXPORTS_BINDING_KEYS = Object.freeze(['wasmExports', 'exports', 'coreExports']);
+const INSTANCE_BINDING_KEYS = Object.freeze(['wasmInstance', 'instance', 'coreInstance']);
+const MEMORY_OPTION_KEYS = Object.freeze(['memory', 'sharedMemory', 'wasmMemory', 'coreMemory']);
+const CORE_MARKER_EXPORTS = Object.freeze([
+  'air_render_session_new',
+  'air_render_abi_version',
+  'air_render_build',
+  'air_core_abi_version',
+  'air_core_capabilities',
+]);
+const CORE_SURFACE_PREFIXES = Object.freeze([
+  'air_render_',
+  'air_core_',
+  'air_layout_',
+  'air_style_',
+  'fs_',
+]);
+const OTHER_NAMESPACE_PREFIXES = Object.freeze(['air_layout_', 'air_style_', 'fs_']);
+
+function safeGet(target, key) {
+  try {
+    return { ok: true, value: target[key] };
+  } catch (error) {
+    return { ok: false, error };
+  }
 }
 
-function extractExports(value) {
+function readExportProp(exportsObj, name) {
+  const result = safeGet(exportsObj, name);
+  if (!result.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan wasm export ${name} getter threw: ${errorMessage(result.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { exportName: name, cause: result.error },
+    );
+  }
+  return result.value;
+}
+
+function looksLikeExports(value) {
+  if (!value || (typeof value !== 'object' && typeof value !== 'function')) return false;
+  const result = safeGet(value, 'air_render_session_new');
+  return result.ok && typeof result.value === 'function';
+}
+
+function isByteLike(value) {
+  return value instanceof ArrayBuffer
+    || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
+    || ArrayBuffer.isView(value)
+    || Array.isArray(value);
+}
+
+function looksLikeCoreExports(value) {
+  if (!value || (typeof value !== 'object' && typeof value !== 'function')) return false;
+  for (const key of CORE_MARKER_EXPORTS) {
+    const result = safeGet(value, key);
+    if (result.ok && result.value !== undefined) return true;
+  }
+  let keys;
+  try {
+    keys = Object.keys(value);
+  } catch (error) {
+    throw new RenderPlanBridgeError(
+      `render-plan wasm exports keys could not be read: ${errorMessage(error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { cause: error },
+    );
+  }
+  return keys.some((key) => CORE_SURFACE_PREFIXES.some((prefix) => key.startsWith(prefix)));
+}
+
+function readWrapperMemory(value, source) {
+  const result = safeGet(value, 'memory');
+  if (!result.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan binding ${source}.memory getter threw: ${errorMessage(result.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+      { source, key: 'memory', cause: result.error },
+    );
+  }
+  return result.value;
+}
+
+function readWrapperCapabilities(value, source) {
+  const first = safeGet(value, 'capabilities');
+  if (!first.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan binding ${source}.capabilities getter threw: ${errorMessage(first.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { source, key: 'capabilities', cause: first.error },
+    );
+  }
+  if (first.value !== undefined && first.value !== null) return first.value;
+  const second = safeGet(value, 'airCoreCapabilities');
+  if (!second.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan binding ${source}.airCoreCapabilities getter threw: ${errorMessage(second.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { source, key: 'airCoreCapabilities', cause: second.error },
+    );
+  }
+  return second.value;
+}
+
+function extractBinding(value, explicitCore, source) {
   if (!value || (typeof value !== 'object' && typeof value !== 'function')) return null;
-  if (value.exports && typeof value.exports === 'object') return value.exports;
-  if (looksLikeExports(value)) return value;
-  if (value.instance && value.instance.exports) return value.instance.exports;
+  if (isThenable(value) || isWasmModuleLike(value, null) || isByteLike(value)) return null;
+  const exportsProp = safeGet(value, 'exports');
+  if (!exportsProp.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan binding ${source}.exports getter threw: ${errorMessage(exportsProp.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { source, key: 'exports', cause: exportsProp.error },
+    );
+  }
+  if (exportsProp.value && typeof exportsProp.value === 'object') {
+    return {
+      exports: exportsProp.value,
+      memory: readWrapperMemory(value, source),
+      capabilities: readWrapperCapabilities(value, source),
+      explicitCore: Boolean(explicitCore),
+      source,
+    };
+  }
+  const instanceProp = safeGet(value, 'instance');
+  if (!instanceProp.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan binding ${source}.instance getter threw: ${errorMessage(instanceProp.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { source, key: 'instance', cause: instanceProp.error },
+    );
+  }
+  if (instanceProp.value && typeof instanceProp.value === 'object') {
+    const nestedExports = safeGet(instanceProp.value, 'exports');
+    if (nestedExports.ok && nestedExports.value && typeof nestedExports.value === 'object') {
+      let memory = readWrapperMemory(value, source);
+      if (memory === undefined || memory === null) {
+        memory = readWrapperMemory(instanceProp.value, `${source}.instance`);
+      }
+      return {
+        exports: nestedExports.value,
+        memory,
+        capabilities: readWrapperCapabilities(value, source),
+        explicitCore: Boolean(explicitCore),
+        source,
+      };
+    }
+  }
+  if (looksLikeExports(value) || looksLikeCoreExports(value)) {
+    return {
+      exports: value,
+      memory: undefined,
+      capabilities: undefined,
+      explicitCore: Boolean(explicitCore),
+      source,
+    };
+  }
+  if (explicitCore && isPlainObject(value)) {
+    return {
+      exports: value,
+      memory: undefined,
+      capabilities: undefined,
+      explicitCore: true,
+      source,
+    };
+  }
   return null;
 }
 
-function pickDirectExports(options) {
-  for (const candidate of [options.wasmExports, options.exports, options.wasmInstance, options.instance]) {
-    if (candidate === undefined || candidate === null) continue;
-    const ex = extractExports(candidate);
-    if (ex) return ex;
+function optionWrapperCapabilities(options) {
+  const first = safeGet(options, 'capabilities');
+  if (!first.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan bridge options.capabilities getter threw: ${errorMessage(first.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { key: 'capabilities', cause: first.error },
+    );
   }
-  for (const candidate of [options.wasmBytes, options.embeddedBytes, options.wasmModule, options.WebAssemblyModule]) {
-    if (candidate === undefined || candidate === null || isThenable(candidate)) continue;
-    const ex = extractExports(candidate);
-    if (ex) return ex;
+  if (first.value !== undefined && first.value !== null) return first.value;
+  const second = safeGet(options, 'airCoreCapabilities');
+  if (!second.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan bridge options.airCoreCapabilities getter threw: ${errorMessage(second.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { key: 'airCoreCapabilities', cause: second.error },
+    );
   }
-  for (const candidate of [options.loadBytes, options.loadWasmBytes]) {
-    if (candidate === undefined || candidate === null || typeof candidate === 'function' || isThenable(candidate)) continue;
-    const ex = extractExports(candidate);
-    if (ex) return ex;
+  return second.value;
+}
+
+function withOptionCapabilities(binding, options) {
+  if (binding.capabilities !== undefined && binding.capabilities !== null) return binding;
+  const capabilities = optionWrapperCapabilities(options);
+  if (capabilities === undefined || capabilities === null) return binding;
+  return { ...binding, capabilities };
+}
+
+function readOption(options, key) {
+  const result = safeGet(options, key);
+  if (!result.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan bridge options.${key} getter threw: ${errorMessage(result.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
+      { key, cause: result.error },
+    );
+  }
+  return result.value;
+}
+
+function firstPresentOption(options, keys) {
+  for (const key of keys) {
+    const value = readOption(options, key);
+    if (value !== undefined && value !== null) return { key, value };
+  }
+  return null;
+}
+
+function pickDirectBinding(options) {
+  const coreEntry = firstPresentOption(options, CORE_BINDING_KEYS);
+  if (coreEntry) {
+    const other = firstPresentOption(options, [...EXPORTS_BINDING_KEYS, ...INSTANCE_BINDING_KEYS]);
+    if (other) {
+      throw new RenderPlanBridgeError(
+        `render-plan bridge options combine core binding (${coreEntry.key}) with ${other.key}`,
+        RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
+        { conflict: [coreEntry.key, other.key] },
+      );
+    }
+    const binding = extractBinding(coreEntry.value, true, coreEntry.key);
+    if (!binding) {
+      throw new RenderPlanBridgeError(
+        `render-plan bridge options.${coreEntry.key} is not a unified-core exports/instance/wrapper binding`,
+        RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
+        { key: coreEntry.key },
+      );
+    }
+    return withOptionCapabilities(binding, options);
+  }
+  for (const key of [...EXPORTS_BINDING_KEYS, ...INSTANCE_BINDING_KEYS]) {
+    const value = readOption(options, key);
+    if (value === undefined || value === null) continue;
+    const binding = extractBinding(value, false, key);
+    if (binding) return withOptionCapabilities(binding, options);
+  }
+  for (const key of ['wasmBytes', 'embeddedBytes', 'wasmModule', 'WebAssemblyModule']) {
+    const value = readOption(options, key);
+    if (value === undefined || value === null || isThenable(value)) continue;
+    const binding = extractBinding(value, false, key);
+    if (binding) return withOptionCapabilities(binding, options);
+  }
+  for (const key of ['loadBytes', 'loadWasmBytes']) {
+    const value = readOption(options, key);
+    if (value === undefined || value === null || typeof value === 'function' || isThenable(value)) continue;
+    const binding = extractBinding(value, false, key);
+    if (binding) return withOptionCapabilities(binding, options);
   }
   return null;
 }
@@ -466,7 +721,7 @@ function pickLoader(options) {
 
 function missingSourceError() {
   return new RenderPlanBridgeError(
-    `render-plan wasm source is required: pass wasmBytes/embeddedBytes, a loadBytes function, a module, or exports (${RENDER_PLAN_WASM_RELATIVE_PATH})`,
+    `render-plan wasm source is required: pass wasmBytes/embeddedBytes, a loadBytes function, a module, exports, or a unified-core { exports, memory } binding (${RENDER_PLAN_WASM_RELATIVE_PATH})`,
     RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
     { expectedPath: RENDER_PLAN_WASM_RELATIVE_PATH },
   );
@@ -637,11 +892,254 @@ export function decodeInstanceClipRects(instances, count) {
 }
 
 // ---------------------------------------------------------------------------
+// Unified-core contract validation and shared memory resolution
+// ---------------------------------------------------------------------------
+
+function isArrayBufferLike(buffer) {
+  if (!buffer || typeof buffer !== 'object') return false;
+  let tag;
+  try {
+    tag = Object.prototype.toString.call(buffer);
+  } catch {
+    return false;
+  }
+  if (tag !== '[object ArrayBuffer]' && tag !== '[object SharedArrayBuffer]') return false;
+  const length = safeGet(buffer, 'byteLength');
+  return length.ok
+    && typeof length.value === 'number'
+    && Number.isFinite(length.value)
+    && length.value > 0;
+}
+
+function validateBridgeMemory(memory, source) {
+  if (!memory || (typeof memory !== 'object' && typeof memory !== 'function')) {
+    throw new RenderPlanBridgeError(
+      `render-plan memory (${source}) must be a WebAssembly.Memory-like object`,
+      RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+      { source, reason: 'not-object' },
+    );
+  }
+  if (ArrayBuffer.isView(memory) || isArrayBufferLike(memory)) {
+    throw new RenderPlanBridgeError(
+      `render-plan memory (${source}) must be a memory object exposing .buffer, not a bare buffer/view`,
+      RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+      { source, reason: 'not-memory' },
+    );
+  }
+  const buffer = safeGet(memory, 'buffer');
+  if (!buffer.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan memory (${source}).buffer getter threw: ${errorMessage(buffer.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+      { source, reason: 'buffer-getter', cause: buffer.error },
+    );
+  }
+  if (!isArrayBufferLike(buffer.value)) {
+    throw new RenderPlanBridgeError(
+      `render-plan memory (${source}).buffer must be a non-empty ArrayBuffer`,
+      RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+      { source, reason: 'invalid-buffer' },
+    );
+  }
+  return memory;
+}
+
+function resolveBridgeMemory(exportsObj, meta, options) {
+  const sources = [];
+  const add = (source, value) => {
+    if (value !== undefined && value !== null) sources.push({ source, value });
+  };
+  const exportedMemory = safeGet(exportsObj, 'memory');
+  if (!exportedMemory.ok) {
+    throw new RenderPlanBridgeError(
+      `render-plan wasm export memory getter threw: ${errorMessage(exportedMemory.error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+      { source: 'exports.memory', reason: 'exports-memory-getter', cause: exportedMemory.error },
+    );
+  }
+  add('exports.memory', exportedMemory.value);
+  add('binding.memory', meta.wrapperMemory);
+  for (const key of MEMORY_OPTION_KEYS) {
+    const result = safeGet(options, key);
+    if (!result.ok) {
+      throw new RenderPlanBridgeError(
+        `render-plan bridge options.${key} getter threw: ${errorMessage(result.error)}`,
+        RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+        { source: `options.${key}`, key, reason: 'options-memory-getter', cause: result.error },
+      );
+    }
+    add(`options.${key}`, result.value);
+  }
+  let chosen = null;
+  let chosenSource = null;
+  for (const entry of sources) {
+    if (chosen === null) {
+      chosen = entry.value;
+      chosenSource = entry.source;
+      continue;
+    }
+    if (entry.value === chosen) continue;
+    throw new RenderPlanBridgeError(
+      `render-plan conflicting shared memories injected (${chosenSource} vs ${entry.source})`,
+      RENDER_PLAN_BRIDGE_ERROR.MEMORY_MISMATCH,
+      { sources: [chosenSource, entry.source], reason: 'conflicting-memory' },
+    );
+  }
+  if (chosen === null) return { memory: null };
+  return { memory: validateBridgeMemory(chosen, chosenSource) };
+}
+
+function normalizeWrapperCapabilities(value) {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const mask = safeGet(value, 'mask');
+    if (mask.ok && typeof mask.value === 'number') return mask.value;
+  }
+  return value;
+}
+
+function validateCoreCapabilityMask(raw, source) {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
+    throw new RenderPlanBridgeError(
+      `render-plan unified-core capability mask from ${source} is not a u32: ${String(raw)}`,
+      RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+      { source, reason: 'not-u32', capabilities: raw },
+    );
+  }
+  const mask = raw >>> 0;
+  if ((mask & RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RESERVED) !== 0) {
+    throw new RenderPlanBridgeError(
+      `render-plan unified-core capability mask from ${source} sets reserved bit 0 (mask ${mask})`,
+      RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+      { source, reason: 'reserved-bit-set', capabilities: mask },
+    );
+  }
+  const outsideMask = (0xffffffff ^ RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES) >>> 0;
+  const unknownBits = ((mask & outsideMask) >>> 0);
+  if (unknownBits !== 0) {
+    throw new RenderPlanBridgeError(
+      `render-plan unified-core capability mask from ${source} sets unknown bits ${unknownBits} (mask ${mask})`,
+      RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+      { source, reason: 'unknown-bits', capabilities: mask, unknownBits },
+    );
+  }
+  if ((mask & RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER) === 0) {
+    throw new RenderPlanBridgeError(
+      `render-plan unified-core capability mask ${mask} lacks the render namespace bit (${RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER})`,
+      RENDER_PLAN_BRIDGE_ERROR.CAPABILITY_UNSUPPORTED,
+      {
+        source,
+        capabilities: mask,
+        namespace: 'render',
+        requiredBit: RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER,
+        required: RENDER_PLAN_BRIDGE_CORE_CAPABILITY.RENDER,
+      },
+    );
+  }
+  return mask;
+}
+
+function readCoreSurface(exportsObj) {
+  const abi = readExportProp(exportsObj, 'air_core_abi_version');
+  const caps = readExportProp(exportsObj, 'air_core_capabilities');
+  let keys;
+  try {
+    keys = Object.keys(exportsObj);
+  } catch (error) {
+    throw new RenderPlanBridgeError(
+      `render-plan wasm exports keys could not be read: ${errorMessage(error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.INVALID_EXPORTS,
+      { cause: error },
+    );
+  }
+  const hasOtherNamespace = keys.some(
+    (key) => OTHER_NAMESPACE_PREFIXES.some((prefix) => key.startsWith(prefix)),
+  );
+  return {
+    abi,
+    caps,
+    probePresent: abi !== undefined || caps !== undefined,
+    hasOtherNamespace,
+  };
+}
+
+function validateRenderPlanCoreContract(exportsObj, surface, wrapperCapabilities, explicitCore) {
+  const wrapperPresent = wrapperCapabilities !== undefined && wrapperCapabilities !== null;
+  const unified = Boolean(explicitCore || surface.probePresent || surface.hasOtherNamespace || wrapperPresent);
+  if (!unified) {
+    return Object.freeze({ unifiedCore: false, capabilities: null, coreAbiVersion: null });
+  }
+  const missing = [];
+  if (typeof surface.abi !== 'function') missing.push('air_core_abi_version');
+  if (typeof surface.caps !== 'function') missing.push('air_core_capabilities');
+  if (missing.length > 0) {
+    throw new RenderPlanBridgeError(
+      `render-plan unified-core exports are missing ${missing.join(', ')}`,
+      RENDER_PLAN_BRIDGE_ERROR.CORE_PROBES_MISSING,
+      { missing, explicitCore: Boolean(explicitCore) },
+    );
+  }
+  let abiVersion;
+  try {
+    abiVersion = surface.abi.call(exportsObj);
+  } catch (error) {
+    throw new RenderPlanBridgeError(
+      `render-plan kernel air_core_abi_version() threw: ${errorMessage(error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.CORE_PROBE_FAILED,
+      { probe: 'air_core_abi_version', cause: error },
+    );
+  }
+  if (typeof abiVersion !== 'number'
+    || !Number.isInteger(abiVersion)
+    || abiVersion !== RENDER_PLAN_BRIDGE_CORE_ABI_VERSION) {
+    throw new RenderPlanBridgeError(
+      `render-plan unified-core ABI version ${String(abiVersion)} is unsupported (expected ${RENDER_PLAN_BRIDGE_CORE_ABI_VERSION})`,
+      RENDER_PLAN_BRIDGE_ERROR.CORE_ABI_VERSION_MISMATCH,
+      { abiVersion, expected: RENDER_PLAN_BRIDGE_CORE_ABI_VERSION },
+    );
+  }
+  let rawMask;
+  try {
+    rawMask = surface.caps.call(exportsObj);
+  } catch (error) {
+    throw new RenderPlanBridgeError(
+      `render-plan kernel air_core_capabilities() threw: ${errorMessage(error)}`,
+      RENDER_PLAN_BRIDGE_ERROR.CORE_PROBE_FAILED,
+      { probe: 'air_core_capabilities', cause: error },
+    );
+  }
+  const exportMask = validateCoreCapabilityMask(rawMask, 'air_core_capabilities');
+  if (wrapperPresent) {
+    const wrapperMask = validateCoreCapabilityMask(
+      normalizeWrapperCapabilities(wrapperCapabilities),
+      'capabilities',
+    );
+    if (wrapperMask !== exportMask) {
+      throw new RenderPlanBridgeError(
+        `render-plan unified-core capabilities mask ${wrapperMask} disagrees with air_core_capabilities() mask ${exportMask}`,
+        RENDER_PLAN_BRIDGE_ERROR.CAPABILITIES_INVALID,
+        { reason: 'wrapper-mismatch', capabilities: wrapperMask, wrapperMask, exportMask },
+      );
+    }
+  }
+  return Object.freeze({
+    unifiedCore: true,
+    capabilities: exportMask,
+    coreAbiVersion: abiVersion,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // wasm loader (sync + async)
 // ---------------------------------------------------------------------------
 
-function createBridgeFromExports(exportsObj, options) {
-  return new RenderPlanBridge(exportsObj, options);
+function createBridgeFromBinding(binding, options) {
+  const meta = {
+    source: binding.source,
+    explicitCore: Boolean(binding.explicitCore),
+    wrapperMemory: binding.memory,
+    wrapperCapabilities: binding.capabilities,
+  };
+  return new RenderPlanBridge(binding.exports, options, meta);
 }
 
 function instantiateSync(source, options) {
@@ -664,14 +1162,14 @@ function instantiateSync(source, options) {
         RENDER_PLAN_BRIDGE_ERROR.ASYNC_INSTANTIATE_REQUIRED,
       );
     }
-    const ex = extractExports(result);
-    if (!ex) {
+    const binding = extractBinding(result, false, 'injected instantiate');
+    if (!binding) {
       throw new RenderPlanBridgeError(
         'injected instantiate did not return wasm exports or an Instance',
         RENDER_PLAN_BRIDGE_ERROR.WASM_INSTANTIATE_FAILED,
       );
     }
-    return ex;
+    return binding;
   }
 
   if (!WA) {
@@ -701,8 +1199,16 @@ function instantiateSync(source, options) {
   }
   try {
     const instance = new WA.Instance(resolvedModule, options.imports || {});
-    return instance.exports || extractExports(instance);
+    const binding = extractBinding(instance, false, 'wasm');
+    if (!binding) {
+      throw new RenderPlanBridgeError(
+        'render-plan wasm instance did not expose any exports',
+        RENDER_PLAN_BRIDGE_ERROR.WASM_INSTANTIATE_FAILED,
+      );
+    }
+    return binding;
   } catch (err) {
+    if (err instanceof RenderPlanBridgeError) throw err;
     throw new RenderPlanBridgeError(
       `failed to instantiate render-plan wasm: ${errorMessage(err)}`,
       RENDER_PLAN_BRIDGE_ERROR.WASM_INSTANTIATE_FAILED,
@@ -715,7 +1221,9 @@ function instantiateSync(source, options) {
  * Synchronously create a `RenderPlanBridge` from wasm bytes
  * (`wasmBytes` / `embeddedBytes`), a `loadBytes` function (sync) or bytes
  * value, a `WebAssembly.Module`, an instantiated `WebAssembly.Instance` /
- * exports object, or an injected `instantiate(input, imports)` function.
+ * exports object, a unified-core `{ exports, memory }` wrapper/instance
+ * (`core` / `unifiedCore` / `renderPlanCore` or an exports wrapper), or an
+ * injected `instantiate(input, imports)` function.
  */
 export function createRenderPlanBridge(options = {}) {
   if (!isPlainObject(options)) {
@@ -724,17 +1232,18 @@ export function createRenderPlanBridge(options = {}) {
       RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
     );
   }
-  const prebuilt = pickDirectExports(options);
-  if (prebuilt) return createBridgeFromExports(prebuilt, options);
+  const direct = pickDirectBinding(options);
+  if (direct) return createBridgeFromBinding(direct, options);
   const source = resolveSourceSync(options);
-  const ex = instantiateSync(source, options);
-  return createBridgeFromExports(ex, options);
+  const binding = instantiateSync(source, options);
+  return createBridgeFromBinding(binding, options);
 }
 
 /**
  * Asynchronously create a `RenderPlanBridge` (awaits Promise wasm bytes /
  * `loadBytes` (function or Promise) and uses `WebAssembly.instantiate` or an
- * async injected `instantiate`).
+ * async injected `instantiate`). Unified-core `{ exports, memory }` bindings
+ * are accepted synchronously through the same option keys as the sync factory.
  */
 export async function createRenderPlanBridgeAsync(options = {}) {
   if (!isPlainObject(options)) {
@@ -743,8 +1252,8 @@ export async function createRenderPlanBridgeAsync(options = {}) {
       RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
     );
   }
-  const prebuilt = pickDirectExports(options);
-  if (prebuilt) return createBridgeFromExports(prebuilt, options);
+  const direct = pickDirectBinding(options);
+  if (direct) return createBridgeFromBinding(direct, options);
 
   let source = pickSource(options);
   if (source === undefined) {
@@ -777,14 +1286,14 @@ export async function createRenderPlanBridgeAsync(options = {}) {
       if (err instanceof RenderPlanBridgeError) throw err;
       throw wasmInstantiateError(err, 'injected async instantiate failed');
     }
-    const ex = extractExports(result);
-    if (!ex) {
+    const binding = extractBinding(result, false, 'injected async instantiate');
+    if (!binding) {
       throw new RenderPlanBridgeError(
         'injected instantiate did not return wasm exports or an Instance',
         RENDER_PLAN_BRIDGE_ERROR.WASM_INSTANTIATE_FAILED,
       );
     }
-    return createBridgeFromExports(ex, options);
+    return createBridgeFromBinding(binding, options);
   }
 
   if (!WA) {
@@ -802,17 +1311,17 @@ export async function createRenderPlanBridgeAsync(options = {}) {
       if (err instanceof RenderPlanBridgeError) throw err;
       throw wasmInstantiateError(err, 'async wasm instantiation failed');
     }
-    const ex = extractExports(result);
-    if (!ex) {
+    const binding = extractBinding(result, false, 'async wasm instantiation');
+    if (!binding) {
       throw new RenderPlanBridgeError(
         'WebAssembly.instantiate did not return wasm exports or an Instance',
         RENDER_PLAN_BRIDGE_ERROR.WASM_INSTANTIATE_FAILED,
       );
     }
-    return createBridgeFromExports(ex, options);
+    return createBridgeFromBinding(binding, options);
   }
 
-  return createBridgeFromExports(instantiateSync(module || source, options), options);
+  return createBridgeFromBinding(instantiateSync(module || source, options), options);
 }
 
 // ---------------------------------------------------------------------------
@@ -820,29 +1329,77 @@ export async function createRenderPlanBridgeAsync(options = {}) {
 // ---------------------------------------------------------------------------
 
 export class RenderPlanBridge {
-  constructor(exportsObj, options = {}) {
+  constructor(exportsObj, options = {}, bindingMeta = null) {
     if (!exportsObj || (typeof exportsObj !== 'object' && typeof exportsObj !== 'function')) {
       throw new RenderPlanBridgeError(
         'RenderPlanBridge requires a wasm exports object',
         RENDER_PLAN_BRIDGE_ERROR.INVALID_WASM_SOURCE,
       );
     }
+    if (!looksLikeExports(exportsObj)) {
+      const wrapped = safeGet(exportsObj, 'exports');
+      if (wrapped.ok && wrapped.value && typeof wrapped.value === 'object') {
+        const wrapperMemory = readWrapperMemory(exportsObj, 'RenderPlanBridge');
+        const wrapperCapabilities = readWrapperCapabilities(exportsObj, 'RenderPlanBridge');
+        const previous = bindingMeta && typeof bindingMeta === 'object' ? bindingMeta : {};
+        bindingMeta = {
+          ...previous,
+          wrapperMemory: previous.wrapperMemory !== undefined ? previous.wrapperMemory : wrapperMemory,
+          wrapperCapabilities: previous.wrapperCapabilities !== undefined
+            ? previous.wrapperCapabilities
+            : wrapperCapabilities,
+        };
+        exportsObj = wrapped.value;
+      }
+    }
+    const opts = isPlainObject(options) ? options : {};
+    const meta = bindingMeta && typeof bindingMeta === 'object' ? bindingMeta : {};
     const missing = [];
     for (const name of RENDER_PLAN_BRIDGE_REQUIRED_FUNCTIONS) {
-      if (typeof exportsObj[name] !== 'function') missing.push(name);
+      if (typeof readExportProp(exportsObj, name) !== 'function') missing.push(name);
     }
-    const memory = exportsObj.memory || options.memory || null;
-    if (!memory || !memory.buffer) missing.push('memory');
+    const memoryInfo = resolveBridgeMemory(exportsObj, meta, opts);
+    const coreSurface = readCoreSurface(exportsObj);
+    const wrapperCapabilities = meta.wrapperCapabilities;
+    const wrapperCapPresent = wrapperCapabilities !== undefined && wrapperCapabilities !== null;
+    const unifiedRequested = Boolean(
+      meta.explicitCore
+      || coreSurface.probePresent
+      || coreSurface.hasOtherNamespace
+      || wrapperCapPresent,
+    );
     if (missing.length > 0) {
+      if (!memoryInfo.memory) missing.push('memory');
       throw new RenderPlanBridgeError(
         `render-plan wasm is missing required exports: ${missing.join(', ')}`,
         RENDER_PLAN_BRIDGE_ERROR.MISSING_EXPORT,
         { missing },
       );
     }
+    if (!memoryInfo.memory) {
+      if (unifiedRequested) {
+        throw new RenderPlanBridgeError(
+          'render-plan unified-core binding requires a shared memory (exports.memory, wrapper.memory, or injected memory)',
+          RENDER_PLAN_BRIDGE_ERROR.MEMORY_INVALID,
+          { reason: 'missing' },
+        );
+      }
+      throw new RenderPlanBridgeError(
+        'render-plan wasm is missing required exports: memory',
+        RENDER_PLAN_BRIDGE_ERROR.MISSING_EXPORT,
+        { missing: ['memory'] },
+      );
+    }
+    const core = validateRenderPlanCoreContract(
+      exportsObj,
+      coreSurface,
+      wrapperCapabilities,
+      meta.explicitCore,
+    );
 
     this._exports = exportsObj;
-    this._memory = memory;
+    this._memory = memoryInfo.memory;
+    this._core = core;
     this._handle = 0;
     this._disposed = false;
     this._buildCount = 0;
@@ -899,6 +1456,18 @@ export class RenderPlanBridge {
 
   get strides() {
     return this._strides;
+  }
+
+  get isUnifiedCore() {
+    return this._core.unifiedCore;
+  }
+
+  get coreAbiVersion() {
+    return this._core.coreAbiVersion;
+  }
+
+  get capabilities() {
+    return this._core.capabilities;
   }
 
   get handle() {
