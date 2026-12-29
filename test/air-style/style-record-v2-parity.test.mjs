@@ -57,11 +57,17 @@ import {
   readStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
 import {
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_V2_ENUM,
   STYLE_V2_KIND,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_RESERVED_WORDS,
+  STYLE_V2_REV1_TRANSFORM_PCT,
+  STYLE_V2_REV1_WORD,
   STYLE_V2_SIDE_REF,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
+  decodeStyleRecordV2Strict,
   encodeStyleRecordV2,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
@@ -128,6 +134,28 @@ const EMIT_SRC_TEXT = readFileSync(
   new URL('../../src/air-style/style-record-v2-emit.mjs', import.meta.url),
   'utf8',
 );
+
+// Independent M141 derivation of rev1 word 125 from a transforms side row.
+function expectedTransformPctFlagsFor(words, transforms) {
+  const ref = words[SIDE_TABLE_REF_WORD.transforms] >>> 0;
+  if (ref === 0) return 0;
+  const row = Array.isArray(transforms) ? transforms[ref - 1] : null;
+  if (!row || typeof row !== 'object') return 0;
+  const read = (value) => {
+    if (value === undefined || value === null) return 0;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : NaN;
+  };
+  const tx = read(row.translatePercentX);
+  const ty = read(row.translatePercentY);
+  const cx = read(row.translatePercentCrossX);
+  const cy = read(row.translatePercentCrossY);
+  if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(cx) || !Number.isFinite(cy)) return 0;
+  let flags = 0;
+  if (tx !== 0 || cx !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateX;
+  if (ty !== 0 || cy !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateY;
+  return flags & STYLE_V2_REV1_TRANSFORM_PCT.mask;
+}
 
 // ---------------------------------------------------------------------------
 // Fixture corpus: rich stylesheet + virtual tree (deterministic, no randomness)
@@ -2426,6 +2454,8 @@ test('M1468 emitter module API: buildStyleRecordV2FromResolved + emitStyleRecord
         origin: entry.effective.get('background-origin') ?? null,
         attachment: entry.effective.get('background-attachment') ?? null,
       },
+      textOverflow: entry.effective.get('text-overflow'),
+      verticalAlign: entry.effective.get('vertical-align'),
     };
     const direct = buildStyleRecordV2FromResolved(resolvedSnapshot, contextC);
     assert.deepEqual(direct, viaMethod, 'buildStyleRecordV2FromResolved must agree with emitStyleRecordV2ForNode');
@@ -2515,8 +2545,8 @@ test('M1468 Rust typed_style_v2 cross-check: emitted word indices and semantics 
     assert.ok(f32Slots.has(STYLE_V2_WORD[key]), `Rust f32 payload slot covers ${key}`);
   }
 
-  // The Rust decoder reads layout words 0..85 and never reads paint/ref/reserved words for layout;
-  // reserved 120..127 must be zero and every emitted record satisfies that.
+  // The Rust decoder reads layout words 0..85 and never reads paint/ref/rev1 words for layout;
+  // rev0 reserved 120..127 must be zero (rev1 keeps 126..127 zero; the emitted records are rev1).
   assert.ok(/pub fn style_from_typed_words/.test(STYLE_RS_TEXT));
   // M-PHASE-C：解码主体拆到 typed_style_builder，style_from_typed_words 为其薄封装；
   // 跨两函数截取，保持全部字段/token 覆盖断言强度不变。
@@ -2560,14 +2590,21 @@ test('M1468 Rust typed_style_v2 cross-check: emitted word indices and semantics 
     assert.ok(decoderBody.includes(token), `style_from_typed_words must reference ${token}`);
   }
 
-  // Every emitted record: schema rev 0, reserved words 0, all layout f32 payloads finite,
-  // and a sample record's literal words equal the Rust constant indices.
-  const { elements, records } = resolveCorpus();
+  // Every emitted record: schema rev 1, rev1 words valid under the strict M136
+  // grammar with the transforms-row derived flags, reserved 126..127 zero, and
+  // all layout f32 payloads finite; a sample record's literal words equal the
+  // Rust constant indices.
+  const { elements, records, context } = resolveCorpus();
   const byClass = new Map(elements.map((node) => [node.className.split(/\s+/)[0], node]));
   for (const node of elements) {
     const words = records.get(node);
-    assert.equal(words[STYLE_V2_WORD.SCHEMA_REV], 0);
-    for (const word of STYLE_V2_RESERVED_WORDS) assert.equal(words[word], 0, `reserved word ${word}`);
+    assert.equal(words[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V1);
+    for (const word of STYLE_V2_REV1_RESERVED_WORDS) assert.equal(words[word], 0, `reserved word ${word}`);
+    const expectedFlags = expectedTransformPctFlagsFor(words, context.tables.transforms);
+    assert.equal(words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS], expectedFlags, 'transformPctFlags derives from transforms row');
+    const decoded = decodeStyleRecordV2Strict(words, { expectedTransformPctFlags: expectedFlags });
+    assert.equal(decoded.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V1);
+    assert.equal(words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID], 0, 'fontChainId placeholder');
     for (const word of f32Slots) {
       assert.equal(Number.isFinite(words[word]), true, `layout f32 payload bits at word ${word}`);
     }
@@ -2597,7 +2634,8 @@ test('M1468 manifest/emitter guard: encoder leaves paint/ref/reserved words unto
   const sample = encodeStyleRecordV2({ display: 'flex', width: 10 });
   for (let word = 86; word < 128; word += 1) assert.equal(sample[word], 0, `encodeStyleRecordV2 word ${word}`);
   // Emitter writes paint f32 at Rust-documented indices, fills the paint enum
-  // words with legacy enum codes, and keeps reserved words zero.
+  // words with legacy enum codes, emits the rev1 extension words from the
+  // resolved values, and keeps rev1 reserved words 126..127 zero.
   const { elements, records } = resolveCorpus();
   const marginAll = records.get(elements.find((n) => n.className === 'margin-all'));
   assert.notEqual(marginAll[STYLE_V2_PAINT_WORD.COLOR_R], 0, 'paint color word is populated');
@@ -2605,8 +2643,15 @@ test('M1468 manifest/emitter guard: encoder leaves paint/ref/reserved words unto
   assert.equal(marginAll[STYLE_V2_PAINT_WORD.VISIBILITY], VISIBILITY.HIDDEN);
   assert.equal(marginAll[STYLE_V2_PAINT_WORD.POINTER_EVENTS], POINTER_EVENTS.NONE);
   assert.equal(marginAll[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM], TEXT_TRANSFORM.UPPERCASE);
-  for (const word of [120, 121, 122, 123, 124, 125, 126, 127]) {
-    assert.equal(marginAll[word], 0, `reserved word ${word} stays 0`);
+  assert.equal(marginAll[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V1);
+  assert.equal(marginAll[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE], STYLE_V2_REV1_DISPLAY_OVERRIDE.block);
+  assert.equal(marginAll[STYLE_V2_REV1_WORD.TEXT_OVERFLOW], 0);
+  assert.equal(marginAll[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], 0);
+  assert.equal(marginAll[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], 0);
+  assert.equal(marginAll[STYLE_V2_REV1_WORD.FONT_CHAIN_ID], 0);
+  assert.equal(marginAll[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS], 0);
+  for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
+    assert.equal(marginAll[word], 0, `rev1 reserved word ${word} stays 0`);
   }
 });
 

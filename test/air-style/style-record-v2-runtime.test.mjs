@@ -31,10 +31,16 @@ import {
   readStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
 import {
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_RECORD_V2_STRIDE_WORDS,
   STYLE_V2_ENUM,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_RESERVED_WORDS,
+  STYLE_V2_REV1_TRANSFORM_PCT,
+  STYLE_V2_REV1_WORD,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
+  decodeStyleRecordV2Strict,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import {
   SIDE_V2_AXIS_KIND,
@@ -194,8 +200,11 @@ test('runtime emission: every resolved node carries a 128-word v2 record stamped
     const words = resolver.getStyleRecordV2(node);
     assert.ok(words instanceof Uint32Array, `${node.className}: v2 words`);
     assert.equal(words.length, STYLE_RECORD_V2_STRIDE_WORDS, `${node.className}: 128 words`);
-    assert.equal(words[STYLE_V2_WORD.SCHEMA_REV], 0, `${node.className}: schema rev 0`);
-    for (let word = 120; word < 128; word += 1) assert.equal(words[word], 0, `${node.className}: reserved word ${word}`);
+    assert.equal(words[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V1, `${node.className}: schema rev 1`);
+    assert.equal(words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID], 0, `${node.className}: fontChainId placeholder`);
+    for (const word of STYLE_V2_REV1_RESERVED_WORDS) assert.equal(words[word], 0, `${node.className}: reserved word ${word}`);
+    const decodedRev1 = decodeStyleRecordV2Strict(words, { expectedTransformPctFlags: words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS] });
+    assert.equal(decodedRev1.schemaRev, STYLE_RECORD_V2_SCHEMA_REV_V1, `${node.className}: strict rev1 decode`);
     assert.equal(words, node.styleRecordV2, `${node.className}: node stamp is the cached words`);
     assert.equal(words, res.stylesV2.get(node), `${node.className}: stylesV2 entry is the cached words`);
     assert.equal(resolver.getStyleRecordV2Error(node), null, `${node.className}: no emission error`);

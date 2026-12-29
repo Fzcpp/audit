@@ -16,7 +16,7 @@
  * as the bridge/standalone entry (parity tests, stock-resolver emission)
  * and builds byte-identical words for the same inputs. The legacy 80-word
  * record and side getters stay authoritative until the Phase C/D consumer
- * switch; a rev-0-unrepresentable computed style is reported per-entry
+ * switch; an emitter-unrepresentable computed style is reported per-entry
  * (`styleRecordV2Error`), never by failing the v1 resolve.
  *
  * Pure ESM leaf (browser / WeChat mini-game safe): zero Node built-ins, zero
@@ -38,8 +38,9 @@
  *     `crates/audit-layout-kernel/src/style.rs` `typed_style_v2`. Rust's
  *     `style_from_typed_words` ignores the paint/font region for layout but
  *     declares these word indices/types; every emitted payload is a finite
- *     IEEE-754 f32 bit pattern (Rust rejects NaN/±Inf layout payloads and any
- *     non-zero reserved word 120..127). Words 86..88, 107 are the paint/font
+ *     IEEE-754 f32 bit pattern (Rust rejects NaN/±Inf layout payloads; every
+ *     emitted rev1 record is validated against the M136 rev1 grammar). Words
+ *     86..88, 107 are the paint/font
  *     *enum* words (`BORDER_STYLE`/`VISIBILITY`/`POINTER_EVENTS`/
  *     `TEXT_TRANSFORM`): `typed_style_v2` declares them as enum words with no
  *     keyword table, so they carry the frozen legacy enum code from
@@ -47,7 +48,15 @@
  *     decode back through `decodeStyleRecordV2Fields().paint.*Code`.
  *   - Words 108..119 (`SIDE_TABLE_REF_WORD`): 1-based u32 ids into the 12
  *     typed side tables (`style-side-tables.mjs`), 0 = none.
- *   - Words 120..127: reserved-zero, never written.
+ *   - Word 0 = STYLE_RECORD_V2_SCHEMA_REV_V1 and words 120..125 carry the
+ *     M112/M136/M141 rev1 extension derived from resolved values: word 120
+ *     displayOverride (legacy display keyword -> STYLE_V2_REV1_DISPLAY_OVERRIDE),
+ *     word 121 textOverflow (raw effective `text-overflow`: clip 1 / ellipsis 2,
+ *     else unset), words 122/123 verticalAlign numeric unit + f32 value bits
+ *     (raw effective `vertical-align`: px/%/em/rem/vw/vh, plain zero -> px 0),
+ *     word 124 fontChainId placeholder 0, word 125 transformPctFlags (percentage
+ *     translate coefficients of the transforms side row). Words 126..127 stay
+ *     reserved-zero. Words 1..119 keep the exact rev0 layout/paint/ref words.
  *
  * Side tables built via `addSideRowRuntime` from
  * `style-side-tables-core.mjs` (deduplicated, canonical 1-based ids; rows
@@ -100,8 +109,15 @@
  */
 
 import {
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
   STYLE_V2_ENUM,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_TEXT_OVERFLOW,
+  STYLE_V2_REV1_TRANSFORM_PCT,
+  STYLE_V2_REV1_VERTICAL_ALIGN_UNIT,
+  STYLE_V2_REV1_WORD,
   STYLE_V2_WORD,
+  decodeStyleRecordV2Strict,
 } from '../air-contracts/style-record-v2.mjs';
 import {
   SIDE_TABLE_KIND,
@@ -460,6 +476,83 @@ function legacyEnumName(table, code, label) {
     throw new RangeError(`style-record-v2-emit: legacy ${label} code ${code} is out of range`);
   }
   return name;
+}
+
+// ---------------------------------------------------------------------------
+// Schema rev 1 (M112/M136/M141) extension words 120..125
+// ---------------------------------------------------------------------------
+
+const REV1_VERTICAL_ALIGN_ZERO = /^[+-]?0+(?:\.0*)?$/;
+const REV1_VERTICAL_ALIGN_NUMBER = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%|em|rem|vw|vh)$/;
+
+/** Rev1 word 120: legacy display keyword -> SIDE_DISPLAY code (1..21). */
+function rev1DisplayOverrideCode(displayKeyword) {
+  const code = STYLE_V2_REV1_DISPLAY_OVERRIDE[displayKeyword];
+  if (code === undefined) {
+    throw new RangeError(`style-record-v2-emit: display "${displayKeyword}" has no StyleRecord v2 rev1 displayOverride code`);
+  }
+  return code;
+}
+
+/** Rev1 word 121: raw effective `text-overflow`, clip -> 1 / ellipsis -> 2. */
+function rev1TextOverflowCode(raw) {
+  if (raw === undefined || raw === null) return 0;
+  const text = String(raw).trim().toLowerCase();
+  if (text === 'clip') return STYLE_V2_REV1_TEXT_OVERFLOW.clip;
+  if (text === 'ellipsis') return STYLE_V2_REV1_TEXT_OVERFLOW.ellipsis;
+  return 0;
+}
+
+/**
+ * Rev1 words 122/123: numeric `vertical-align` only (mirrors the M141 Rust
+ * `vertical_align_numeric` / M117 `sideVerticalAlignPayload`): plain zero ->
+ * px 0; px/%/em/rem/vw/vh numbers; keywords / ch / calc() / invalid -> 0/0.
+ */
+function rev1VerticalAlignPayload(raw) {
+  if (typeof raw !== 'string') return { unit: 0, valueBits: 0 };
+  const text = raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
+  if (!text) return { unit: 0, valueBits: 0 };
+  if (REV1_VERTICAL_ALIGN_ZERO.test(text)) {
+    return { unit: STYLE_V2_REV1_VERTICAL_ALIGN_UNIT.px, valueBits: 0 };
+  }
+  const match = REV1_VERTICAL_ALIGN_NUMBER.exec(text);
+  if (match === null) return { unit: 0, valueBits: 0 };
+  const unitKey = match[2] === '%' ? 'percent' : match[2];
+  const unit = STYLE_V2_REV1_VERTICAL_ALIGN_UNIT[unitKey];
+  const value = Number(match[1]);
+  if (!Number.isFinite(value)) return { unit: 0, valueBits: 0 };
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) return { unit: 0, valueBits: 0 };
+  return { unit, valueBits: f32Bits(rounded, 'verticalAlign') };
+}
+
+/**
+ * Rev1 word 125: percentage translate coefficients of the transforms side row
+ * (mirrors M141 `transform_pct_flags_from_row` and the M157 bridge reader).
+ * Scale percentage flags have no representable field in the rev0 transforms
+ * row and stay unset; a malformed row fails closed to 0.
+ */
+function rev1TransformPctFlagsFromRow(row) {
+  if (!row || typeof row !== 'object') return 0;
+  const matrix = row.matrix;
+  if (!Array.isArray(matrix) || matrix.length !== 6) return 0;
+  for (let i = 0; i < 6; i += 1) {
+    if (!Number.isFinite(Number(matrix[i]))) return 0;
+  }
+  const readPct = (value) => {
+    if (value === undefined || value === null) return 0;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : NaN;
+  };
+  const tx = readPct(row.translatePercentX);
+  const ty = readPct(row.translatePercentY);
+  const cx = readPct(row.translatePercentCrossX);
+  const cy = readPct(row.translatePercentCrossY);
+  if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(cx) || !Number.isFinite(cy)) return 0;
+  let flags = 0;
+  if (tx !== 0 || cx !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateX;
+  if (ty !== 0 || cy !== 0) flags |= STYLE_V2_REV1_TRANSFORM_PCT.translateY;
+  return flags & STYLE_V2_REV1_TRANSFORM_PCT.mask;
 }
 
 const LEGACY_LENGTH_SLOTS = Object.freeze([
@@ -2080,7 +2173,7 @@ function buildLayoutFields(resolved, ctx) {
   const flexBasisClass = classifyFlexBasis(resolved.flexBasis, resolved, ctx);
   if (flexBasisClass.record !== undefined) fields.flexBasis = flexBasisClass.record;
 
-  return { fields, computedWhiteSpace, flexBasisInfo: flexBasisClass };
+  return { fields, computedWhiteSpace, flexBasisInfo: flexBasisClass, displayKeyword: display };
 }
 
 // ---------------------------------------------------------------------------
@@ -2110,7 +2203,18 @@ function buildLayoutFields(resolved, ctx) {
  *     fontSize,          // computed font size px (calc context)
  *     rootFontSize,      // root font size px (calc context)
  *     background,        // optional { size, position, repeat, clip, origin, attachment } raw effective strings
+ *     textOverflow,      // optional raw effective `text-overflow` string (rev1 word 121)
+ *     verticalAlign,     // optional raw effective `vertical-align` string (rev1 words 122/123)
  *   }
+ *
+ * Emitted records are schema rev 1 (word 0 = STYLE_RECORD_V2_SCHEMA_REV_V1):
+ * words 120..125 derive from the resolved values as described in the module
+ * header (displayOverride from the legacy display keyword, textOverflow /
+ * verticalAlign from the raw effective strings, transformPctFlags from the
+ * transforms row, fontChainId placeholder 0) and words 126..127 stay zero.
+ * Every emitted record is validated with `decodeStyleRecordV2Strict` (M136)
+ * before returning; a record the contract rejects throws RangeError instead
+ * of being emitted (the resolver records it on `styleRecordV2Error`).
  *
  * @param {object} resolved resolved snapshot
  * @param {object} [context] from createStyleRecordV2EmitContext()
@@ -2132,7 +2236,7 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   const boxExtras = resolved.boxExtras === undefined ? null : resolved.boxExtras;
   const refs = {};
 
-  const { fields, computedWhiteSpace, flexBasisInfo } = buildLayoutFields(resolved, ctx);
+  const { fields, computedWhiteSpace, flexBasisInfo, displayKeyword } = buildLayoutFields(resolved, ctx);
 
   // gradients: record-level GRAD_REF handle (word 108) — also interned by bgLayers.
   if (resolved.gradient !== null && resolved.gradient !== undefined) {
@@ -2155,6 +2259,7 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   // transforms (word 110)
   const transformRow = transformRowFromResolved(resolved, boxExtras, ctx);
   if (transformRow !== null) refs.transforms = internSideRow(tables, 'transforms', transformRow);
+  const transformPctFlags = transformRow !== null ? rev1TransformPctFlagsFromRow(transformRow) : 0;
 
   // clipShapes (word 111)
   if (boxExtras && boxExtras.clipPath !== null && boxExtras.clipPath !== undefined) {
@@ -2250,12 +2355,26 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   // Paint/font enum words 86..88, 107: typed_style_v2 declares them as enum
   // words without a keyword table, so they carry the frozen legacy enum code
   // (style-contract.mjs BORDER_STYLE / VISIBILITY / POINTER_EVENTS /
-  // TEXT_TRANSFORM) verbatim, keeping v1/v2 parity exact. Words 120..127 stay
-  // reserved-zero.
+  // TEXT_TRANSFORM) verbatim, keeping v1/v2 parity exact.
   words[STYLE_V2_PAINT_WORD.BORDER_STYLE] = readStyleU32(record, STYLE_U32.BORDER_STYLE) >>> 0;
   words[STYLE_V2_PAINT_WORD.VISIBILITY] = readStyleU32(record, STYLE_U32.VISIBILITY) >>> 0;
   words[STYLE_V2_PAINT_WORD.POINTER_EVENTS] = readStyleU32(record, STYLE_U32.POINTER_EVENTS) >>> 0;
   words[STYLE_V2_PAINT_WORD.TEXT_TRANSFORM] = readStyleU32(record, STYLE_U32.TEXT_TRANSFORM) >>> 0;
+
+  // Schema rev 1 (M112/M136/M141) extension words 120..125; words 1..119 above
+  // keep the exact rev0 semantics and 126..127 stay reserved-zero.
+  const verticalAlign = rev1VerticalAlignPayload(resolved.verticalAlign);
+  words[STYLE_V2_WORD.SCHEMA_REV] = STYLE_RECORD_V2_SCHEMA_REV_V1;
+  words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE] = rev1DisplayOverrideCode(displayKeyword);
+  words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW] = rev1TextOverflowCode(resolved.textOverflow);
+  words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT] = verticalAlign.unit;
+  words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE] = verticalAlign.valueBits;
+  // Placeholder until the font chain registry comes online (M112).
+  words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID] = 0;
+  words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS] = transformPctFlags;
+  // Release fail-closed self-check mirroring the M141 Rust style kernel emit:
+  // a record the M136 rev1 grammar rejects throws instead of being emitted.
+  decodeStyleRecordV2Strict(words, { expectedTransformPctFlags: transformPctFlags });
 
   return words;
 }
@@ -2320,14 +2439,17 @@ export function emitStyleRecordV2ForNode(resolver, node, options = {}) {
   const gradientHandle = readStyleU32(record, STYLE_U32.GRAD_REF);
   const imageHandle = readStyleU32(record, STYLE_U32.BG_IMAGE_RES_ID);
   const fontHandle = readStyleU32(record, STYLE_U32.FONT_FAMILY_STR_ID);
-  const background = entry && entry.effective && typeof entry.effective.get === 'function'
+  const effective = entry && entry.effective && typeof entry.effective.get === 'function'
+    ? entry.effective
+    : null;
+  const background = effective
     ? {
-      size: entry.effective.get('background-size') ?? null,
-      position: entry.effective.get('background-position') ?? null,
-      repeat: entry.effective.get('background-repeat') ?? null,
-      clip: entry.effective.get('background-clip') ?? null,
-      origin: entry.effective.get('background-origin') ?? null,
-      attachment: entry.effective.get('background-attachment') ?? null,
+      size: effective.get('background-size') ?? null,
+      position: effective.get('background-position') ?? null,
+      repeat: effective.get('background-repeat') ?? null,
+      clip: effective.get('background-clip') ?? null,
+      origin: effective.get('background-origin') ?? null,
+      attachment: effective.get('background-attachment') ?? null,
     }
     : null;
   const resolved = {
@@ -2355,6 +2477,8 @@ export function emitStyleRecordV2ForNode(resolver, node, options = {}) {
     fontSize: entry ? entry.fontSize : undefined,
     rootFontSize: entry ? entry.rootFontSizeForChildren : undefined,
     background,
+    textOverflow: effective ? effective.get('text-overflow') : undefined,
+    verticalAlign: effective ? effective.get('vertical-align') : undefined,
     viewport: opts.viewport,
   };
   const context = opts.context || createStyleRecordV2EmitContext({
