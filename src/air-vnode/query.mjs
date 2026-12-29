@@ -511,11 +511,67 @@ export function compileSelector(selector) {
 
 function elementSiblings(el) {
   if (!el.parentNode) return [el];
-  return el.parentNode.childNodes.filter(isElement);
+  const kids = el.parentNode.childNodes;
+  const out = [];
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (c.nodeType === 1) out.push(c);
+  }
+  return out;
 }
 function sameTypeSiblings(el) {
   const tag = String(el.tagName || '').toUpperCase();
-  return elementSiblings(el).filter((s) => String(s.tagName || '').toUpperCase() === tag);
+  if (!el.parentNode) return [el];
+  const kids = el.parentNode.childNodes;
+  const out = [];
+  for (let i = 0; i < kids.length; i++) {
+    const s = kids[i];
+    if (s.nodeType === 1 && String(s.tagName || '').toUpperCase() === tag) out.push(s);
+  }
+  return out;
+}
+// 结构伪类计数（免兄弟数组分配）：单趟扫 parent.childNodes。
+// el 无父时与旧 elementSiblings 的 [el] 语义一致（计位 1、总数 1）。
+function elementIndexOf(el) {
+  if (!el.parentNode) return 0;
+  const kids = el.parentNode.childNodes;
+  let idx = 0;
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (c === el) return idx;
+    if (c.nodeType === 1) idx++;
+  }
+  return -1;
+}
+function elementCountOf(el) {
+  if (!el.parentNode) return 1;
+  const kids = el.parentNode.childNodes;
+  let n = 0;
+  for (let i = 0; i < kids.length; i++) if (kids[i].nodeType === 1) n++;
+  return n;
+}
+function typeIndexOf(el) {
+  const tag = String(el.tagName || '').toUpperCase();
+  if (!el.parentNode) return 0;
+  const kids = el.parentNode.childNodes;
+  let idx = 0;
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (c === el) return idx;
+    if (c.nodeType === 1 && String(c.tagName || '').toUpperCase() === tag) idx++;
+  }
+  return -1;
+}
+function typeCountOf(el) {
+  const tag = String(el.tagName || '').toUpperCase();
+  if (!el.parentNode) return 1;
+  const kids = el.parentNode.childNodes;
+  let n = 0;
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (c.nodeType === 1 && String(c.tagName || '').toUpperCase() === tag) n++;
+  }
+  return n;
 }
 function prevElementSibling(el) {
   if (!el.parentNode) return null;
@@ -594,16 +650,17 @@ function matchesPseudo(el, p, scopeRoot) {
   if (p.name === 'has') {
     return p.rels.some((rel) => matchesHasRelative(el, rel, scopeRoot));
   }
-  if (p.name === 'first-child') { const sibs = elementSiblings(el); return sibs[0] === el; }
-  if (p.name === 'last-child') { const sibs = elementSiblings(el); return sibs[sibs.length - 1] === el; }
-  if (p.name === 'only-child') { const sibs = elementSiblings(el); return sibs.length === 1 && sibs[0] === el; }
-  if (p.name === 'nth-child') return nthOfMatches(el, elementSiblings(el), p, scopeRoot, false);
-  if (p.name === 'nth-last-child') return nthOfMatches(el, elementSiblings(el), p, scopeRoot, true);
-  if (p.name === 'first-of-type') { const sibs = sameTypeSiblings(el); return sibs[0] === el; }
-  if (p.name === 'last-of-type') { const sibs = sameTypeSiblings(el); return sibs[sibs.length - 1] === el; }
-  if (p.name === 'only-of-type') { const sibs = sameTypeSiblings(el); return sibs.length === 1 && sibs[0] === el; }
-  if (p.name === 'nth-of-type') return nthOfMatches(el, sameTypeSiblings(el), p, scopeRoot, false);
-  if (p.name === 'nth-last-of-type') return nthOfMatches(el, sameTypeSiblings(el), p, scopeRoot, true);
+  // 结构伪类（M32）：计数扫替代兄弟数组分配；ofGroups 分支保持旧数组路径。
+  if (p.name === 'first-child') return elementIndexOf(el) === 0;
+  if (p.name === 'last-child') { const i = elementIndexOf(el); return i >= 0 && i === elementCountOf(el) - 1; }
+  if (p.name === 'only-child') return elementIndexOf(el) === 0 && elementCountOf(el) === 1;
+  if (p.name === 'nth-child') return p.ofGroups ? nthOfMatches(el, elementSiblings(el), p, scopeRoot, false) : matchNth(elementIndexOf(el) + 1, p.a, p.b);
+  if (p.name === 'nth-last-child') return p.ofGroups ? nthOfMatches(el, elementSiblings(el), p, scopeRoot, true) : matchNth(elementCountOf(el) - elementIndexOf(el), p.a, p.b);
+  if (p.name === 'first-of-type') return typeIndexOf(el) === 0;
+  if (p.name === 'last-of-type') { const i = typeIndexOf(el); return i >= 0 && i === typeCountOf(el) - 1; }
+  if (p.name === 'only-of-type') return typeIndexOf(el) === 0 && typeCountOf(el) === 1;
+  if (p.name === 'nth-of-type') return p.ofGroups ? nthOfMatches(el, sameTypeSiblings(el), p, scopeRoot, false) : matchNth(typeIndexOf(el) + 1, p.a, p.b);
+  if (p.name === 'nth-last-of-type') return p.ofGroups ? nthOfMatches(el, sameTypeSiblings(el), p, scopeRoot, true) : matchNth(typeCountOf(el) - typeIndexOf(el), p.a, p.b);
   if (p.name === 'empty') {
     for (const c of el.childNodes || []) {
       if (c.nodeType === 1) return false;
@@ -1000,8 +1057,15 @@ export function matchesCompound(el, compound, scopeRoot) {
   if (compound.tag && compound.tag !== '*' && String(el.tagName || '').toUpperCase() !== compound.tag) return false;
   if (compound.id !== null && readAttr(el, 'id') !== compound.id) return false;
   if (compound.classes.length) {
-    const have = new Set(parseClassList(readAttr(el, 'class') ?? ''));
-    for (const c of compound.classes) if (!have.has(c)) return false;
+    // 免 parseClassList+Set 分配：直接对元素 _cls 命中（VElement 路径），
+    // 非 VElement 形状回退旧 Set 路径（保持外部假节点语义）。
+    const clsArr = el._cls;
+    if (Array.isArray(clsArr)) {
+      for (const c of compound.classes) if (clsArr.indexOf(c) < 0) return false;
+    } else {
+      const have = new Set(parseClassList(readAttr(el, 'class') ?? ''));
+      for (const c of compound.classes) if (!have.has(c)) return false;
+    }
   }
   for (const a of compound.attrs) {
     if (!matchesAttr(el, a)) return false;
@@ -1120,7 +1184,20 @@ function queryDocumentById(root, id) {
 export function queryAll(root, selector, includeRoot) {
   const compiled = compileSelector(selector);
   const groups = compiled.groups;
-  return makeNodeList(collectElements(root, includeRoot).filter((el) => matchesAnyGroup(el, groups, root)));
+  // 流式收集：免 collectElements 全量数组 + filter 中间数组双分配（M32）。
+  const out = [];
+  const walk = (node, includeSelf) => {
+    if (includeSelf && isElement(node) && matchesAnyGroup(node, groups, root)) out.push(node);
+    const skipChildren = node && node.nodeType === 1 && node._tagLower === 'template' && node !== root;
+    if (!skipChildren && node && node.childNodes) {
+      for (const c of node.childNodes) {
+        if (isElement(c) && matchesAnyGroup(c, groups, root)) out.push(c);
+        walk(c, false);
+      }
+    }
+  };
+  walk(root, includeRoot);
+  return makeNodeList(out);
 }
 export function queryOne(root, selector, includeRoot) {
   const compiled = compileSelector(selector);

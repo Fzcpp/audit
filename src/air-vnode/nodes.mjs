@@ -2725,9 +2725,20 @@ export class VNode {
     return null;
   }
   get children() {
-    return makeNodeList(this.childNodes.filter((c) => c.nodeType === 1));
+    const kids = this.childNodes;
+    const out = [];
+    for (let i = 0; i < kids.length; i++) {
+      const c = kids[i];
+      if (c.nodeType === 1) out.push(c);
+    }
+    return makeNodeList(out);
   }
-  get childElementCount() { return this.childNodes.reduce((n, c) => n + (c.nodeType === 1 ? 1 : 0), 0); }
+  get childElementCount() {
+    const kids = this.childNodes;
+    let n = 0;
+    for (let i = 0; i < kids.length; i++) if (kids[i].nodeType === 1) n++;
+    return n;
+  }
   get firstElementChild() {
     for (const c of this.childNodes) if (c.nodeType === 1) return c;
     return null;
@@ -2737,13 +2748,34 @@ export class VNode {
     return null;
   }
   get textContent() {
-    if (this.nodeType === 3 || this.nodeType === 8 || this.nodeType === 4) return this.data ?? '';
-    let out = '';
-    for (const c of this.childNodes) {
-      if (c.nodeType === 3 || c.nodeType === 4) out += c.data ?? '';
-      else if (c.nodeType === 1 || c.nodeType === 11) out += c.textContent;
+    if (this.nodeType === 3 || this.nodeType === 8 || this.nodeType === 4) {
+      const d = this.data;
+      return d === null || d === undefined ? '' : d;
     }
-    return out;
+    const kids = this.childNodes;
+    if (kids.length === 1) {
+      const only = kids[0];
+      const ot = only.nodeType;
+      if (ot === 3 || ot === 4) {
+        const d = only.data;
+        return d === null || d === undefined ? '' : d;
+      }
+    }
+    // 稀疏拼接：先收集文本块再 join，避免长子树下 out += 的反复拷贝；
+    // 深度优先序与旧递归拼接逐字等价（元素/片段递归、文本/CDATA 计入）。
+    const parts = [];
+    const stack = [];
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    while (stack.length) {
+      const c = stack.pop();
+      const t = c.nodeType;
+      if (t === 3 || t === 4) parts.push(c.data ?? '');
+      else if (t === 1 || t === 11) {
+        const ck = c.childNodes;
+        for (let i = ck.length - 1; i >= 0; i--) stack.push(ck[i]);
+      }
+    }
+    return parts.join('');
   }
   set textContent(value) {
     const v = value == null ? '' : String(value);
@@ -3847,6 +3879,7 @@ export class VElement extends VNode {
   _setAttrRawKey(key, value) {
     const val = value == null ? '' : String(value);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
+    const prevClassAttr = key === 'class' ? (this._attrs.get('class') ?? null) : null;
     this._attrs.set(key, val);
     if (key === 'src' && this._tagLower === 'img') {
       // No-op dedup only for a src that is genuinely loaded or genuinely still
@@ -3868,8 +3901,14 @@ export class VElement extends VNode {
     }
     if (key === 'class') {
       // In-place update keeps classList iterators handed out earlier live.
-      this._cls.splice(0, this._cls.length, ...parseClassList(val));
-      this._attrs.set('class', this._cls.join(' '));
+      // 同值早退（M32）：val 与写入前既存属性逐字相同时 _cls 必然已与之
+      // 一致（不变量：_cls 是 class 属性的规范化形），跳过重解析+splice+join；
+      // 仅空格/重复 token 差异的同义串仍走规范化回写，与旧行为逐字等价。
+      // 注意须在开头 _attrs.set 后以 prevClassAttr（写入前快照）比对。
+      if (val !== prevClassAttr) {
+        this._cls.splice(0, this._cls.length, ...parseClassList(val));
+        this._attrs.set('class', this._cls.join(' '));
+      }
     }
     if (key === 'style') {
       this._styleAttrSyncing = true;
@@ -4265,7 +4304,10 @@ export class VElement extends VNode {
   }
   // 内容序列化
   get innerHTML() {
-    return this.childNodes.map((c) => serializeNode(c)).join('');
+    const kids = this.childNodes;
+    let out = '';
+    for (let i = 0; i < kids.length; i++) out += serializeNode(kids[i]);
+    return out;
   }
   set innerHTML(html) {
     const _tpl = templateViewOf(this);

@@ -103,10 +103,14 @@ const RAWTEXT_TAGS_FOR_SERIALIZE = new Set(['script', 'style']);
 // RCDATA (textarea/title) needs no special case here: its text children
 // take the ordinary escapeText path, which is exactly the RCDATA rule.
 function serializeChildren(node, rawText) {
-  return (node.childNodes || []).map((c) => {
-    if (rawText && (c.nodeType === 3 || c.nodeType === 4)) return String(c.data ?? '');
-    return serializeNode(c);
-  }).join('');
+  const kids = node.childNodes || [];
+  let out = '';
+  for (let i = 0; i < kids.length; i++) {
+    const c = kids[i];
+    if (rawText && (c.nodeType === 3 || c.nodeType === 4)) out += String(c.data ?? '');
+    else out += serializeNode(c);
+  }
+  return out;
 }
 function isRawTextParent(node) {
   const parent = node && node.parentNode;
