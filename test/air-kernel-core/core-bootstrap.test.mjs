@@ -27,7 +27,6 @@ import {
   bootstrapCore,
   validateBootstrapCore,
 } from '../../src/air-kernel-core/core-bootstrap.mjs';
-import { SharedArena } from '../../src/air-kernel-core/shared-arena.mjs';
 import {
   CORE_ARENA_CANONICAL_CONSTANTS,
   CORE_ARENA_DEFAULT_RESERVE_ALIGN,
@@ -254,7 +253,7 @@ test('M133 real unified audit-core (capabilities 0x7e, 112 exports) validates wi
   assert.equal(boot.arena.bufferByteLength, real.memory.buffer.byteLength);
   assert.equal(boot.arena.capacityBytes, real.memory.buffer.byteLength);
   assert.ok(Object.isFrozen(boot.arena));
-  assert.ok(!(boot.arena instanceof SharedArena));
+  assert.equal(Object.getPrototypeOf(boot.arena), Object.prototype);
   assert.equal(typeof boot.arena.reserve, 'undefined');
   assert.equal(typeof boot.arena.allocU8, 'undefined');
   // M190: metadata mirrors the canonical Rust audit-arena layout constants.
