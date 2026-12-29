@@ -287,14 +287,17 @@
  * `v2` is a StyleRecord v2 `Uint32Array(128)` or `{ styleRecordV2, sideTablesV2 }`; for a legacy
  * StyleRecord whose v2 words/rows agree with it (colour/font/spacing/geometry/opacity/z-index
  * words, display/overflow/text-align/white-space enums, shadow presence, and side-row payloads
- * checked against paired legacy handles/extras), paint/font/layout words and typed side rows
- * (textExtras, shadows, filters,
+ * checked against paired legacy handles/extras — including structured animation/transition
+ * entries decoded and compared against the extras `animation`/`transition` shorthand strings),
+ * paint/font/layout words and typed side rows (textExtras, shadows, filters,
  * backdropFilters, images, transforms, backgroundLayers, gradients, animations) are preferred, with
  * the legacy record/extras/side tables as fallback for v2-null nodes and unrepresented fields
  * (clip-path resolved geometry, textOverflow/decoration/selection, mix-blend/isolation, radial
- * gradients with authored descriptor, conic gradients). `buildRenderPlan` also accepts optional
- * `styleRecordV2Of(node, pseudo)` and `styleRecordV2SideTables` (or `sideTablesV2`) inputs and reads
- * the resolver-stamped `node.styleRecordV2` when no provider is given; explicit `boxExtrasOf` /
+ * gradients with authored descriptor, conic gradients). A v2-only input (no extras record at all)
+ * trusts the animations row as the sole source, like every other side row. `buildRenderPlan` also
+ * accepts optional `styleRecordV2Of(node, pseudo)` and `styleRecordV2SideTables` (or `sideTablesV2`)
+ * inputs and reads the resolver-stamped `node.styleRecordV2` when no provider is given; explicit
+ * `boxExtrasOf` /
  * `backgroundLayersOf` values keep their legacy precedence where paint-time recovery can override
  * the resolver snapshot (backdrop-filter, background layers, blend/isolation).
  * Family-list fields win on pre-normalized input: a non-empty `fontFamilyList` (or `fontFamilyCss` when
@@ -1902,6 +1905,82 @@ function v2AnimationStyleFromRow(row, tables) {
   return { animations, transitions };
 }
 
+const V2_EASING_KEYWORD_KEYS = new Set([
+  'linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end',
+]);
+
+// Canonical easing token shared by decoded v2 easing rows and
+// shorthand-parsed timingFunction strings: lowercase keywords, whitespace-free
+// cubic-bezier numbers, and steps() with the CSS default `end` position
+// spelled out (`steps(4)` and `steps(4, end)` compare equal).
+function v2EasingCanonicalKey(timingFunction) {
+  if (typeof timingFunction !== 'string') return null;
+  const token = timingFunction.trim();
+  const low = token.toLowerCase();
+  if (V2_EASING_KEYWORD_KEYS.has(low)) return low;
+  if (low.startsWith('cubic-bezier(') && low.endsWith(')')) {
+    const parts = token.slice(token.indexOf('(') + 1, -1).split(',').map((p) => Number(p.trim()));
+    if (parts.length !== 4 || !parts.every(Number.isFinite)) return null;
+    return `cubic-bezier(${parts.join(',')})`;
+  }
+  if (low.startsWith('steps(') && low.endsWith(')')) {
+    const parts = token.slice(token.indexOf('(') + 1, -1).split(',').map((p) => p.trim().toLowerCase());
+    if (parts.length < 1 || parts.length > 2) return null;
+    const count = Number(parts[0]);
+    if (!Number.isInteger(count) || count < 1) return null;
+    const position = parts.length === 2 ? parts[1] : 'end';
+    return `steps(${count},${position})`;
+  }
+  return null;
+}
+
+function v2RecordList(value) {
+  if (value === null || value === undefined) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function v2AnimationListsAgree(v2List, legacyList) {
+  if (v2List.length !== legacyList.length) return false;
+  for (let i = 0; i < v2List.length; i += 1) {
+    const v2Entry = v2List[i];
+    const legacyEntry = legacyList[i];
+    if (!v2Entry || !legacyEntry || typeof legacyEntry !== 'object') return false;
+    const legacyName = legacyEntry.name === null || legacyEntry.name === undefined ? null : String(legacyEntry.name);
+    if ((v2Entry.name === null ? null : String(v2Entry.name)) !== legacyName) return false;
+    if (!sameV2Number(v2Entry.duration, Number(legacyEntry.duration === undefined ? 0 : legacyEntry.duration))) return false;
+    if (!sameV2Number(v2Entry.delay, Number(legacyEntry.delay === undefined ? 0 : legacyEntry.delay))) return false;
+    const v2Timing = v2EasingCanonicalKey(v2Entry.timingFunction);
+    const legacyTiming = v2EasingCanonicalKey(legacyEntry.timingFunction === undefined ? 'ease' : legacyEntry.timingFunction);
+    if (v2Timing === null || legacyTiming === null || v2Timing !== legacyTiming) return false;
+    const legacyIteration = legacyEntry.iterationCount === undefined ? 1 : legacyEntry.iterationCount;
+    if (legacyIteration === 'infinite') {
+      if (v2Entry.iterationCount !== 'infinite') return false;
+    } else if (v2Entry.iterationCount === 'infinite'
+      || !sameV2Number(v2Entry.iterationCount, Number(legacyIteration))) return false;
+    if (v2Entry.direction !== String(legacyEntry.direction === undefined ? 'normal' : legacyEntry.direction).toLowerCase()) return false;
+    if (v2Entry.fillMode !== String(legacyEntry.fillMode === undefined ? 'none' : legacyEntry.fillMode).toLowerCase()) return false;
+    if (v2Entry.playState !== String(legacyEntry.playState === undefined ? 'running' : legacyEntry.playState).toLowerCase()) return false;
+  }
+  return true;
+}
+
+function v2TransitionListsAgree(v2List, legacyList) {
+  if (v2List.length !== legacyList.length) return false;
+  for (let i = 0; i < v2List.length; i += 1) {
+    const v2Entry = v2List[i];
+    const legacyEntry = legacyList[i];
+    if (!v2Entry || !legacyEntry || typeof legacyEntry !== 'object') return false;
+    const legacyProperty = legacyEntry.property === undefined ? 'all' : String(legacyEntry.property);
+    if (v2Entry.property !== legacyProperty) return false;
+    if (!sameV2Number(v2Entry.duration, Number(legacyEntry.duration === undefined ? 0 : legacyEntry.duration))) return false;
+    if (!sameV2Number(v2Entry.delay, Number(legacyEntry.delay === undefined ? 0 : legacyEntry.delay))) return false;
+    const v2Timing = v2EasingCanonicalKey(v2Entry.timingFunction);
+    const legacyTiming = v2EasingCanonicalKey(legacyEntry.timingFunction === undefined ? 'ease' : legacyEntry.timingFunction);
+    if (v2Timing === null || legacyTiming === null || v2Timing !== legacyTiming) return false;
+  }
+  return true;
+}
+
 const V2_PAINT_F32_CHECKS = Object.freeze([
   [STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_R, STYLE_U32.BG_COLOR_R],
   [STYLE_V2_PAINT_WORD.BACKGROUND_COLOR_G, STYLE_U32.BG_COLOR_G],
@@ -2180,11 +2259,13 @@ function v2NormalizePositionText(value) {
 // counterpart — the record handle side tables (shadows/transform/gradient/
 // image url/font-family) and the box-extras record/duplicate fields
 // (text stroke/fill/variant, filter/backdrop chains, transform origin,
-// object-fit/position, background-layer list). Background-layer lists also
-// check their single-layer GRAD_REF / BG_IMAGE_RES_ID handle. Structured
-// animation rows and multi-layer background rows have no 1:1 legacy record
-// slot and are covered only by structural validity. When a legacy counterpart
-// is absent (v2-only inputs), the row is trusted as the sole source.
+// object-fit/position, background-layer list and its single-layer handles,
+// animation/transition entries vs the extras animation/transition shorthand
+// strings). Animation/transition entries are split by entryKind: a row
+// carrying entries of a kind whose extras shorthand is absent/empty, or whose
+// decoded entries disagree with the parsed shorthand, rejects the stamp. When
+// the extras record itself is absent (v2-only inputs), the animations row is
+// trusted as the sole source, like every other side row.
 function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) {
   try {
     if ((words[STYLE_V2_WORD.SCHEMA_REV] >>> 0) !== 0) return false;
@@ -2424,6 +2505,39 @@ function v2WordsConsistentWithRecord(words, record, sideTables, extras, tables) 
               if (!legacyRaw || !v2GradientsAgree(layer.gradient, legacyRaw)) return false;
             }
           }
+        }
+      }
+    }
+
+    // animations (word 116): decoded animation/transition entries vs the
+    // extras animation/transition shorthand strings (both serialize the same
+    // structured resolver records). A row carrying entries of a kind whose
+    // legacy shorthand is absent/empty conflicts, as does any field mismatch.
+    const animationsWord = words[SIDE_TABLE_REF_WORD.animations] >>> 0;
+    if (tables && animationsWord !== 0 && extraBox) {
+      const animationsState = v2RowState({ words, tables }, 'animations');
+      if (animationsState && animationsState.available && animationsState.row) {
+        const v2Animation = v2AnimationStyleFromRow(animationsState.row, tables);
+        if (!v2Animation) return false;
+        const legacyAnimationText = typeof extraBox.animation === 'string' && extraBox.animation.trim() !== ''
+          ? extraBox.animation
+          : null;
+        if (legacyAnimationText === null) {
+          if (v2Animation.animations.length > 0) return false;
+        } else {
+          const legacyAnimation = parseAnimationShorthand(legacyAnimationText);
+          if (legacyAnimation === null
+            || !v2AnimationListsAgree(v2Animation.animations, v2RecordList(legacyAnimation))) return false;
+        }
+        const legacyTransitionText = typeof extraBox.transition === 'string' && extraBox.transition.trim() !== ''
+          ? extraBox.transition
+          : null;
+        if (legacyTransitionText === null) {
+          if (v2Animation.transitions.length > 0) return false;
+        } else {
+          const legacyTransition = parseTransitionShorthand(legacyTransitionText);
+          if (legacyTransition === null
+            || !v2TransitionListsAgree(v2Animation.transitions, v2RecordList(legacyTransition))) return false;
         }
       }
     }

@@ -1190,3 +1190,299 @@ test('P2: a v2 row disagreeing with the legacy side table is rejected; matching 
   }));
   assert.ok(acceptedPlan.items.some((i) => i.nodeId === card.nodeId && i.role === 'shadow' && i.extra[0] === 9), 'agreeing v2 shadow row is consumed');
 });
+
+
+test('P2: foreign v2 animations row is rejected when extras carry no animation, plan falls back to legacy', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    {
+      selector: '.other',
+      declarations: {
+        'background-color': 'rgb(200, 0, 0)',
+        animation: 'spin 2s linear 0s 1 normal forwards',
+      },
+    },
+    {
+      selector: '.target',
+      declarations: {
+        'background-color': 'rgb(1, 2, 3)',
+        'box-shadow': '2px 3px 4px 1px rgb(0, 0, 0)',
+      },
+    },
+  ]);
+  resolver.setKeyframes([{
+    name: 'spin',
+    frames: [
+      { offset: 0, declarations: { 'background-color': 'rgb(200, 0, 0)' } },
+      { offset: 1, declarations: { 'background-color': 'rgb(0, 200, 0)' } },
+    ],
+  }]);
+  const other = el('div', { className: 'other' });
+  const target = el('div', { className: 'target' });
+  const root = doc([other, target]);
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [other, { x: 0, y: 0, width: 80, height: 40 }],
+    [target, { x: 0, y: 60, width: 100, height: 40 }],
+  ]);
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const record = res.styles.get(target);
+  const extras = resolver.getBoxExtras(target);
+  assert.ok(extras, 'target carries a box-extras record (box-shadow)');
+  assert.equal(extras.animation, null);
+  assert.equal(extras.transition, null);
+  assert.equal(target.styleRecordV2[SIDE_TABLE_REF_WORD.animations] >>> 0, 0, 'main resolver emits no animations row for the target');
+  const legacyStyle = normalizeStyle(record, res.sideTables, extras);
+  assert.equal(legacyStyle.animation, null);
+
+  // A second resolver stamps target with an animations row id that indexes
+  // the main resolver's row 1 (the `.other` node's red->green spin).
+  const foreign = new StyleResolver();
+  foreign.setRules([{
+    selector: '.target',
+    declarations: {
+      'background-color': 'rgb(1, 2, 3)',
+      'box-shadow': '2px 3px 4px 1px rgb(0, 0, 0)',
+      animation: 'spin 2s linear 0s 1 normal forwards',
+    },
+  }]);
+  foreign.setKeyframes([{
+    name: 'spin',
+    frames: [
+      { offset: 0, declarations: { opacity: '1' } },
+      { offset: 1, declarations: { opacity: '0.2' } },
+    ],
+  }]);
+  foreign.resolveNode(target, { viewport: VP });
+  const foreignWords = target.styleRecordV2;
+  assert.equal(foreignWords[SIDE_TABLE_REF_WORD.animations] >>> 0, 1, 'foreign stamp references animations row 1');
+  const sniffed = normalizeStyle(record, res.sideTables, extras, {
+    styleRecordV2: foreignWords,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.equal(Object.getOwnPropertySymbols(sniffed).length, 0, 'row carrying animation entries while extras.animation is null rejects the stamp');
+  assert.deepEqual(sniffed, legacyStyle);
+
+  const planBase = {
+    root,
+    styleOf: (n) => res.styles.get(n) || null,
+    layoutOf: (n) => rects.get(n) || null,
+    keyframesOf: (name) => resolver.getKeyframes(name),
+    animationTimeMs: 1000,
+    viewport: VP,
+  };
+  const legacyPlan = buildRenderPlan({
+    ...planBase,
+    sideTables: res.sideTables,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    animationStyleOf: (n, pseudo) => resolver.getAnimationStyle(n, pseudo),
+  });
+  const foreignPlan = buildRenderPlan({
+    ...planBase,
+    sideTables: res.sideTables,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    styleRecordV2SideTables: res.sideTablesV2,
+  });
+  assert.deepEqual(foreignPlan, legacyPlan, 'rejected animations row leaves the plan equal to legacy');
+  const bgOf = (plan, node) => plan.items.find((i) => i.nodeId === node.nodeId && i.role === 'background');
+  const otherLegacyBg = bgOf(legacyPlan, other);
+  assert.ok(Math.abs(otherLegacyBg.color[0] - 0.392) < 1e-3 && Math.abs(otherLegacyBg.color[1] - 0.392) < 1e-3,
+    `other node samples the spin animation midway, got ${otherLegacyBg.color}`);
+  const targetLegacyBg = bgOf(legacyPlan, target);
+  assert.ok(Math.abs(targetLegacyBg.color[0] - 1 / 255) < 1e-6 && Math.abs(targetLegacyBg.color[1] - 2 / 255) < 1e-6
+    && Math.abs(targetLegacyBg.color[2] - 3 / 255) < 1e-6 && targetLegacyBg.color[3] === 1,
+  `target static background is rgb(1, 2, 3), got ${targetLegacyBg.color}`);
+  assert.deepEqual(bgOf(foreignPlan, target).color, targetLegacyBg.color,
+    'target keeps its static background instead of the foreign spin midpoint');
+  const foreignPlanNullProvider = buildRenderPlan({
+    ...planBase,
+    sideTables: res.sideTables,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    styleRecordV2SideTables: res.sideTablesV2,
+    animationStyleOf: () => null,
+  });
+  assert.deepEqual(foreignPlanNullProvider, legacyPlan, 'null animationStyleOf provider falls back to the rejected stamp -> legacy');
+
+  // Documented boundary: a v2-only input (extras absent) trusts the
+  // animations row as the sole source, so the same foreign words do sample
+  // row 1 there; the gate only adjudicates stamps paired with extras.
+  const v2OnlyPlan = buildRenderPlan({
+    ...planBase,
+    styleRecordV2SideTables: res.sideTablesV2,
+  });
+  const v2OnlyBg = bgOf(v2OnlyPlan, target);
+  assert.ok(Math.abs(v2OnlyBg.color[0] - 0.392) < 1e-3 && Math.abs(v2OnlyBg.color[1] - 0.392) < 1e-3,
+    `v2-only target samples foreign row 1 as sole source, got ${v2OnlyBg.color}`);
+});
+
+test('P2: foreign v2 animations/transitions rows disagreeing with the target own animation/transition are rejected', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    {
+      selector: '.other',
+      declarations: {
+        'background-color': 'rgb(200, 0, 0)',
+        animation: 'spin 2s linear 0s 1 normal forwards',
+      },
+    },
+    {
+      selector: '.target',
+      declarations: {
+        'background-color': 'rgb(1, 2, 3)',
+        'box-shadow': '2px 3px 4px 1px rgb(0, 0, 0)',
+        animation: 'pulse 1s linear 0s 1 normal forwards',
+        transition: 'opacity 300ms ease 50ms',
+      },
+    },
+  ]);
+  resolver.setKeyframes([
+    {
+      name: 'spin',
+      frames: [
+        { offset: 0, declarations: { 'background-color': 'rgb(200, 0, 0)' } },
+        { offset: 1, declarations: { 'background-color': 'rgb(0, 200, 0)' } },
+      ],
+    },
+    {
+      name: 'pulse',
+      frames: [
+        { offset: 0, declarations: { 'background-color': 'rgb(20, 40, 60)' } },
+        { offset: 1, declarations: { 'background-color': 'rgb(120, 140, 160)' } },
+      ],
+    },
+  ]);
+  const other = el('div', { className: 'other' });
+  const target = el('div', { className: 'target' });
+  const root = doc([other, target]);
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [other, { x: 0, y: 0, width: 80, height: 40 }],
+    [target, { x: 0, y: 60, width: 100, height: 40 }],
+  ]);
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const record = res.styles.get(target);
+  const extras = resolver.getBoxExtras(target);
+  assert.equal(extras.animation, 'pulse 1s linear 0s 1 normal forwards');
+  assert.equal(extras.transition, 'opacity 300ms ease 50ms');
+  const ownWords = target.styleRecordV2;
+  assert.ok(ownWords[SIDE_TABLE_REF_WORD.animations] >>> 0 > 0, 'target carries its own animations row');
+  const legacyStyle = normalizeStyle(record, res.sideTables, extras);
+  assert.equal(legacyStyle.animation, 'pulse 1s linear 0s 1 normal forwards');
+  const ownNorm = normalizeStyle(record, res.sideTables, extras, {
+    styleRecordV2: ownWords,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.ok(Object.getOwnPropertySymbols(ownNorm).length > 0, 'agreeing own row is accepted');
+  assert.deepEqual(ownNorm, legacyStyle);
+
+  const foreign = new StyleResolver();
+  foreign.setRules([{
+    selector: '.target',
+    declarations: {
+      'background-color': 'rgb(1, 2, 3)',
+      'box-shadow': '2px 3px 4px 1px rgb(0, 0, 0)',
+      animation: 'spin 2s linear 0s 1 normal forwards',
+      transition: 'background-color 400ms linear 0s',
+    },
+  }]);
+  foreign.setKeyframes([{
+    name: 'spin',
+    frames: [
+      { offset: 0, declarations: { opacity: '1' } },
+      { offset: 1, declarations: { opacity: '0.2' } },
+    ],
+  }]);
+  foreign.resolveNode(target, { viewport: VP });
+  const foreignWords = target.styleRecordV2;
+  const foreignNorm = normalizeStyle(record, res.sideTables, extras, {
+    styleRecordV2: foreignWords,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.equal(Object.getOwnPropertySymbols(foreignNorm).length, 0, 'mismatched foreign animation/transition entries reject the stamp');
+  assert.deepEqual(foreignNorm, legacyStyle);
+
+  const planBase = {
+    root,
+    styleOf: (n) => res.styles.get(n) || null,
+    layoutOf: (n) => rects.get(n) || null,
+    keyframesOf: (name) => resolver.getKeyframes(name),
+    animationTimeMs: 500,
+    viewport: VP,
+  };
+  const legacyPlan = buildRenderPlan({
+    ...planBase,
+    sideTables: res.sideTables,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    animationStyleOf: (n, pseudo) => resolver.getAnimationStyle(n, pseudo),
+  });
+  const foreignPlan = buildRenderPlan({
+    ...planBase,
+    sideTables: res.sideTables,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    styleRecordV2SideTables: res.sideTablesV2,
+  });
+  assert.deepEqual(foreignPlan, legacyPlan, 'rejected foreign row leaves the plan equal to legacy');
+  const targetBg = (plan) => plan.items.find((i) => i.nodeId === target.nodeId && i.role === 'background');
+  const legacyBg = targetBg(legacyPlan);
+  assert.ok(Math.abs(legacyBg.color[0] - 70 / 255) < 1e-3 && Math.abs(legacyBg.color[1] - 90 / 255) < 1e-3,
+    `target samples its own pulse animation midway, got ${legacyBg.color}`);
+  assert.deepEqual(targetBg(foreignPlan).color, legacyBg.color);
+});
+
+test('P2: foreign v2 transitions row with different property/timing is rejected when extras.transition disagrees', () => {
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    { selector: '.other', declarations: { transition: 'background-color 400ms linear 0s' } },
+    { selector: '.target', declarations: { 'background-color': 'rgb(1, 2, 3)', transition: 'opacity 300ms ease 50ms' } },
+  ]);
+  const other = el('div', { className: 'other' });
+  const target = el('div', { className: 'target' });
+  const root = doc([other, target]);
+  const rects = new Map([
+    [root, { x: 0, y: 0, width: 300, height: 200 }],
+    [other, { x: 0, y: 0, width: 80, height: 40 }],
+    [target, { x: 0, y: 60, width: 100, height: 40 }],
+  ]);
+  const res = resolver.resolveTree(root, { viewport: VP });
+  const record = res.styles.get(target);
+  const extras = resolver.getBoxExtras(target);
+  assert.equal(extras.transition, 'opacity 300ms ease 50ms');
+  const legacyStyle = normalizeStyle(record, res.sideTables, extras);
+  assert.equal(legacyStyle.transition, 'opacity 300ms ease 50ms');
+  const ownNorm = normalizeStyle(record, res.sideTables, extras, {
+    styleRecordV2: target.styleRecordV2,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.ok(Object.getOwnPropertySymbols(ownNorm).length > 0, 'agreeing own transitions row is accepted');
+  assert.deepEqual(ownNorm, legacyStyle);
+
+  const foreign = new StyleResolver();
+  foreign.setRules([{
+    selector: '.target',
+    declarations: { 'background-color': 'rgb(1, 2, 3)', transition: 'background-color 400ms linear 0s' },
+  }]);
+  foreign.resolveNode(target, { viewport: VP });
+  const foreignNorm = normalizeStyle(record, res.sideTables, extras, {
+    styleRecordV2: target.styleRecordV2,
+    sideTablesV2: res.sideTablesV2,
+  });
+  assert.equal(Object.getOwnPropertySymbols(foreignNorm).length, 0, 'transition entries mismatching extras.transition reject the stamp');
+  assert.deepEqual(foreignNorm, legacyStyle);
+  const legacyPlan = buildRenderPlan({
+    root,
+    styleOf: (n) => res.styles.get(n) || null,
+    layoutOf: (n) => rects.get(n) || null,
+    sideTables: res.sideTables,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    viewport: VP,
+  });
+  const foreignPlan = buildRenderPlan({
+    root,
+    styleOf: (n) => res.styles.get(n) || null,
+    layoutOf: (n) => rects.get(n) || null,
+    boxExtrasOf: (n) => resolver.getBoxExtras(n),
+    styleRecordV2SideTables: res.sideTablesV2,
+    viewport: VP,
+  });
+  assert.deepEqual(foreignPlan, legacyPlan);
+});
