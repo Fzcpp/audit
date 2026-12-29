@@ -226,17 +226,6 @@ function callIf(gl, method, ...args) {
   return undefined;
 }
 
-function safeGetParameter(gl, pname) {
-  if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
-  try {
-    return gl.getParameter(pname);
-  } catch (err) {
-    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
-    error.cause = err;
-    throw error;
-  }
-}
-
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
 }

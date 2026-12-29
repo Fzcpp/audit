@@ -1,9 +1,9 @@
-import { RenderContractError } from '../air-contracts/scene-validate.mjs';
 import { createFboPool } from './fbo-pool.mjs';
 import {
   readTrackedActiveTexture,
   readTrackedCurrentProgram,
   readTrackedMaxTextureSize,
+  readTrackedPixelStorei,
   readTrackedTextureBinding,
   readTrackedViewport,
   snapshotTrackedGLState,
@@ -68,17 +68,6 @@ function enumOf(gl, key) {
 function callIf(gl, method, ...args) {
   if (typeof gl[method] === 'function') return gl[method](...args);
   return undefined;
-}
-
-function safeGetParameter(gl, pname) {
-  if (typeof gl.getParameter !== 'function' || pname === undefined) return undefined;
-  try {
-    return gl.getParameter(pname);
-  } catch (err) {
-    const error = new RenderContractError([{ index: null, nodeId: null, field: 'gl-state', reason: `gl.getParameter threw: ${err && err.message ? err.message : String(err)}`, valueSummary: String(pname) }], 1);
-    error.cause = err;
-    throw error;
-  }
 }
 
 export const MAX_GAUSSIAN_KERNEL_RADIUS = 64;
@@ -1761,12 +1750,14 @@ const MASK_UNPACK_PIN = Object.freeze([
 // Pin the tight unpack tuple for the mask-point upload and restore the
 // caller's values afterwards (M1415/M1312 discipline): a shared WebGL2 context
 // (Three.js leaves UNPACK_FLIP_Y_WEBGL=true) must never flip or skew the
-// vertex table. Best-effort: missing pixelStorei/getParameter or rejected
-// params are skipped, never thrown.
+// vertex table. Best-effort: missing pixelStorei or rejected params are
+// skipped, never thrown. M55: prev values come from the tracked pixel-store
+// cache (seeded once / kept current through wrapped pixelStorei) instead of
+// six getParameter polls per upload, skipping a restore entry exactly when
+// the tracked value is unreadable, mirroring the legacy guard.
 function pinMaskUnpackState(gl) {
   const saved = [];
   if (!gl || typeof gl.pixelStorei !== 'function') return saved;
-  const canQuery = typeof gl.getParameter === 'function';
   for (let i = 0; i < MASK_UNPACK_PIN.length; i += 1) {
     const [name, fallbackEnum, pinned] = MASK_UNPACK_PIN[i];
     let pname = fallbackEnum;
@@ -1774,13 +1765,9 @@ function pinMaskUnpackState(gl) {
       const raw = gl[name];
       if (typeof raw === 'number' && Number.isFinite(raw)) pname = raw;
     } catch { /* hostile getter: keep numeric fallback */ }
-    if (canQuery) {
-      try {
-        const prev = gl.getParameter(pname);
-        if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
-          saved.push([pname, prev]);
-        }
-      } catch { /* unreadable flag: skip restore, still pin */ }
+    const prev = readTrackedPixelStorei(gl, pname);
+    if (typeof prev === 'boolean' || (typeof prev === 'number' && Number.isFinite(prev))) {
+      saved.push([pname, prev]);
     }
     try {
       gl.pixelStorei(pname, pinned);
@@ -2010,7 +1997,7 @@ function createProgram(gl, fragmentSource, vertexSource = FULLSCREEN_VERTEX) {
 function seedPremultiplyDefaults(gl, programs) {
   const seed = (key, name, v) => {
     if (typeof gl.uniform1i !== 'function' || typeof gl.getUniformLocation !== 'function') return;
-    const loc = gl.getUniformLocation(programs[key], name);
+    const loc = uniformLoc(gl, programs, key, name);
     if (loc === null || loc === undefined) return;
     // Uniforms are per-program state: bind the program first (a strict GL
     // rejects a location that does not belong to the current program), then

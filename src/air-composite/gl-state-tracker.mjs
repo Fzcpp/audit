@@ -55,6 +55,12 @@ const GL_FALLBACK = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  UNPACK_FLIP_Y_WEBGL: 0x9240,
+  UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+  UNPACK_ROW_LENGTH: 0x0cf2,
+  UNPACK_SKIP_ROWS: 0x0cf6,
+  UNPACK_SKIP_PIXELS: 0x0cf4,
+  UNPACK_ALIGNMENT: 0x0cf5,
 });
 
 const COMPOSITE_CAP_NAMES = Object.freeze(['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']);
@@ -133,7 +139,35 @@ function createTrackerState() {
     clearColor: null,
     caps: new Map(),
     blend: [undefined, undefined, undefined, undefined, undefined, undefined],
+    pixelStore: new Map(),
   };
+}
+
+const TRACKED_PIXEL_STORE_NAMES = Object.freeze([
+  'UNPACK_FLIP_Y_WEBGL',
+  'UNPACK_PREMULTIPLY_ALPHA_WEBGL',
+  'UNPACK_ROW_LENGTH',
+  'UNPACK_SKIP_ROWS',
+  'UNPACK_SKIP_PIXELS',
+  'UNPACK_ALIGNMENT',
+]);
+
+function readPixelStoreFromGL(state, gl) {
+  const values = new Map();
+  if (!state.hasGetParameter) return values;
+  for (const name of TRACKED_PIXEL_STORE_NAMES) {
+    const pname = enumOf(gl, name);
+    let value;
+    try {
+      value = safeGetParameter(gl, pname);
+    } catch {
+      continue;
+    }
+    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      values.set(pname, value);
+    }
+  }
+  return values;
 }
 
 // Read every tracked field from the live context (one-time seed, or the
@@ -155,6 +189,7 @@ function readStateFromGL(state, gl) {
     state.prog = undefined;
     state.vao = undefined;
     state.clearColor = null;
+    state.pixelStore = new Map();
     const caps = new Map();
     if (state.hasIsEnabled) {
       for (const name of TRACKED_CAP_NAMES) {
@@ -163,6 +198,7 @@ function readStateFromGL(state, gl) {
     }
     state.caps = caps;
     state.blend = [undefined, undefined, undefined, undefined, undefined, undefined];
+    state.pixelStore = readPixelStoreFromGL(state, gl);
     return;
   }
 
@@ -212,6 +248,7 @@ function readStateFromGL(state, gl) {
   state.renderbuffer = normalizeBinding(safeGetParameter(gl, enumOf(gl, 'RENDERBUFFER_BINDING')));
   state.prog = safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM'));
   state.vao = safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING'));
+  state.pixelStore = readPixelStoreFromGL(state, gl);
 }
 
 function setBlendFactors(state, factors) {
@@ -315,6 +352,15 @@ const STATE_MUTATORS = Object.freeze([
   ['deleteVertexArray', (state, gl, args) => {
     const vao = args[0];
     if (vao && state.vao === vao) state.vao = null;
+  }],
+  ['pixelStorei', (state, gl, args) => {
+    const pname = args[0];
+    const value = args[1];
+    if (typeof pname !== 'number' || !Number.isFinite(pname)) return;
+    if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) {
+      if (!(state.pixelStore instanceof Map)) state.pixelStore = new Map();
+      state.pixelStore.set(pname, value);
+    }
   }],
 ]);
 
@@ -665,6 +711,12 @@ export function readTrackedTextureBinding(gl, unit) {
 export function readTrackedRenderbuffer(gl) {
   const state = ensureState(gl);
   return state.renderbuffer === undefined ? null : state.renderbuffer;
+}
+
+export function readTrackedPixelStorei(gl, pname) {
+  const state = ensureState(gl);
+  if (!(state.pixelStore instanceof Map) || !state.pixelStore.has(pname)) return undefined;
+  return state.pixelStore.get(pname);
 }
 
 /**
