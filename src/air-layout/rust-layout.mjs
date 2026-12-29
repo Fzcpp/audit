@@ -1353,8 +1353,7 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
   const synthetic = pseudoDescriptor ? (pseudoDescriptor.syntheticPseudoNode || null) : null;
   const marginSides = { top: false, right: false, bottom: false, left: false };
   let marginAuthoritative = false;
-  const applyMargins = true;
-  if (applyMargins && pseudoDescriptor) {
+  if (pseudoDescriptor) {
     if (pseudoDescriptor.marginAuto !== undefined) {
       mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(pseudoDescriptor.marginAuto));
       marginAuthoritative = pseudoDescriptor.marginAuto !== null && pseudoDescriptor.marginAuto !== undefined;
@@ -1372,12 +1371,12 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
         mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(safeGet(synthetic, 'pseudoMarginAuto')));
       }
     }
-  } else if (applyMargins && typeof env.getMarginAuto === 'function') {
+  } else if (typeof env.getMarginAuto === 'function') {
     let ma;
     try { ma = env.getMarginAuto(node, null); } catch (_mErr) { ma = null; }
     mergeMarginAutoSides(marginSides, marginAutoSidesFromValue(ma));
     marginAuthoritative = true;
-  } else if (applyMargins) {
+  } else {
     if (record) readMarginAutoFromStyleFields(record, marginSides);
     if (node && typeof node === 'object') {
       const styleRecordField = safeGet(node, 'styleRecord');
@@ -1395,25 +1394,23 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
       }
     }
   }
-  if (applyMargins) {
-    if (marginAuthoritative) {
-      const marginSlots = [
-        ['top', V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE],
-        ['right', V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
-        ['bottom', V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE],
-        ['left', V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
-      ];
-      for (const [side, unitWord, valueWord] of marginSlots) {
-        if (marginSides[side]) {
-          writeAutoKeyword(words, unitWord, valueWord);
-        } else if ((words[unitWord] >>> 0) === V2U.autoKeyword) {
-          words[unitWord] = V2U.px;
-          words[valueWord] = f32Bits(0);
-        }
+  if (marginAuthoritative) {
+    const marginSlots = [
+      ['top', V2W.MARGIN_TOP_UNIT, V2W.MARGIN_TOP_VALUE],
+      ['right', V2W.MARGIN_RIGHT_UNIT, V2W.MARGIN_RIGHT_VALUE],
+      ['bottom', V2W.MARGIN_BOTTOM_UNIT, V2W.MARGIN_BOTTOM_VALUE],
+      ['left', V2W.MARGIN_LEFT_UNIT, V2W.MARGIN_LEFT_VALUE],
+    ];
+    for (const [side, unitWord, valueWord] of marginSlots) {
+      if (marginSides[side]) {
+        writeAutoKeyword(words, unitWord, valueWord);
+      } else if ((words[unitWord] >>> 0) === V2U.autoKeyword) {
+        words[unitWord] = V2U.px;
+        words[valueWord] = f32Bits(0);
       }
-    } else {
-      applyMarginAuto(words, marginSides);
     }
+  } else {
+    applyMarginAuto(words, marginSides);
   }
 
   const needVerticalAlign = !onlyMissing || (words[V2W.VERTICAL_ALIGN] >>> 0) === 0;
@@ -3304,10 +3301,17 @@ export function createRustLayout(options = {}) {
     const borderTop = pxOrZero(V2W.BORDER_TOP_WIDTH_UNIT, V2W.BORDER_TOP_WIDTH_VALUE);
     const borderRight = pxOrZero(V2W.BORDER_RIGHT_WIDTH_UNIT, V2W.BORDER_RIGHT_WIDTH_VALUE);
     const borderBottom = pxOrZero(V2W.BORDER_BOTTOM_WIDTH_UNIT, V2W.BORDER_BOTTOM_WIDTH_VALUE);
-    const transformRef = words[V2_TRANSFORM_REF_WORD] >>> 0;
     const hasOrder = (words[V2W.ORDER_KIND] >>> 0) === STYLE_V2_KIND.order.integer;
-    const v1TransformRef = v1 ? (v1[STYLE_U32.TRANSFORM_REF] >>> 0) : 0;
-    const transformCb = transformRef !== 0 || (v1TransformRef !== 0 && v1TransformRef !== AUX_NONE);
+    // v1 TRANSFORM_REF handles are 0-based (`AUX_NONE` means "no transform"),
+    // so handle 0 is a real transform. When a v1 record is present it is
+    // authoritative: `transform-origin` alone emits a v2 transforms row with
+    // an identity matrix but must not establish a containing block. Only
+    // pure-v2 nodes (no v1 record at all) fall back to the v2 ref word; the
+    // v2 transforms row carries no presence flag, so a v2-only origin-only
+    // node still reads as a transform CB until that contract changes.
+    const v2TransformRef = words[V2_TRANSFORM_REF_WORD] >>> 0;
+    const v1TransformRef = v1 ? (v1[STYLE_U32.TRANSFORM_REF] >>> 0) : AUX_NONE;
+    const transformCb = v1 ? v1TransformRef !== AUX_NONE : v2TransformRef !== 0;
     return {
       node,
       words,

@@ -202,8 +202,8 @@ import {
   parseEmptyCells,
   parseTableLayout,
 } from '../air-style/table-style.mjs';
-import { matchSelector } from '../air-style/selector.mjs';
-import { matchesMedia } from '../air-style/resolver.mjs';
+import { isElementNode, matchSelector } from '../air-style/selector.mjs';
+import { matchesMedia, StyleResolver } from '../air-style/resolver.mjs';
 import { parseCssDeclarations } from './css-text.mjs';
 import { readStyleF32, readStyleU32, STYLE_U32, TEXT_ALIGN, WHITE_SPACE } from '../air-contracts/style-contract.mjs';
 import {
@@ -426,6 +426,314 @@ function isPseudoNameSupported(pseudo) {
   return normalizePseudoName(pseudo) !== null;
 }
 
+// Stock resolver method references captured at module load. A resolver only
+// qualifies for the side-entry fast path when it is a plain `StyleResolver`
+// instance whose prototype and accessor are still those exact functions
+// (subclasses, prototype patches and instance wrappers keep their overrides).
+const STOCK_RESOLVER_PROTO = StyleResolver.prototype;
+const STOCK_RESOLVER_METHODS = Object.freeze({
+  getMarginAuto: STOCK_RESOLVER_PROTO.getMarginAuto,
+  getGridStyle: STOCK_RESOLVER_PROTO.getGridStyle,
+  getRootFontSize: STOCK_RESOLVER_PROTO.getRootFontSize,
+  getFlexBasis: STOCK_RESOLVER_PROTO.getFlexBasis,
+  _lookupSideEntry: STOCK_RESOLVER_PROTO._lookupSideEntry,
+  _prepareContext: STOCK_RESOLVER_PROTO._prepareContext,
+});
+
+function isArrayLikeKidList(value) {
+  return !!value && (typeof value === 'object' || typeof value === 'function')
+    && typeof value.length === 'number' && Number.isFinite(value.length) && value.length >= 0;
+}
+
+// The helpers below mirror the resolver's own input-snapshot comparison
+// (`captureNodeInputs` / `nodeMatchesBaseInputs` / `nodeMatchesSuffix` in
+// air-style/resolver.mjs). Hooks use them to prove a cached side entry is
+// still current before serving it without going through the resolver
+// accessors; any mismatch or unsupported snapshot shape falls back to the
+// resolver, which revalidates and recomputes through the normal path.
+function styleMatchesInputSnap(node, snap) {
+  const style = node.style;
+  if (typeof style === 'string') return snap.styleStr === style;
+  if (style && typeof style === 'object') {
+    if (snap.styleStr !== null) return false;
+    if (snap.cssText !== (typeof style.cssText === 'string' ? style.cssText : null)) return false;
+    if (snap.hasBag) return false;
+    const keys = snap.styleKeys || [];
+    const vals = snap.styleVals || [];
+    const imps = snap.styleImps || [];
+    let i = 0;
+    for (const k in style) {
+      if (!Object.prototype.hasOwnProperty.call(style, k)) continue;
+      if (k === 'cssText' || k === 'length' || k === 'node') continue;
+      const raw = style[k];
+      if (raw === null || raw === undefined || typeof raw === 'function') continue;
+      if (k === '_values') return false;
+      if (typeof raw === 'object') {
+        if (raw.value === undefined || raw.value === null) continue;
+        if (i >= keys.length || keys[i] !== k || vals[i] !== raw.value || imps[i] !== (raw.important === true)) return false;
+      } else {
+        if (i >= keys.length || keys[i] !== k || vals[i] !== raw || imps[i] !== false) return false;
+      }
+      i += 1;
+    }
+    return i === keys.length;
+  }
+  if (snap.styleKeys && snap.styleKeys.length > 0) return false;
+  if (snap.hasBag || snap.cssText !== null) return false;
+  return true;
+}
+
+function attributesMatchInputSnap(node, snap) {
+  const attrs = node.attributes;
+  if (snap.attrMapSize >= 0) {
+    if (!attrs || attrs !== snap.attrRef || attrs.size !== snap.attrMapSize) return false;
+    const keys = snap.attrMapKeys || [];
+    const vals = snap.attrMapVals || [];
+    let i = 0;
+    let ok = true;
+    attrs.forEach((v, k) => {
+      if (!ok) return;
+      if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+      if (i >= keys.length || keys[i] !== k || vals[i] !== v) { ok = false; return; }
+      i += 1;
+    });
+    return ok && i === keys.length;
+  }
+  if (snap.attrKeys) {
+    if (attrs !== snap.attrRef || !attrs || typeof attrs !== 'object') return false;
+    const keys = snap.attrKeys;
+    const vals = snap.attrVals;
+    let j = 0;
+    for (const k in attrs) {
+      if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+      const v = attrs[k];
+      if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+      if (j >= keys.length || keys[j] !== k || vals[j] !== v) return false;
+      j += 1;
+    }
+    return j === keys.length;
+  }
+  if (attrs && typeof attrs === 'object') {
+    for (const k in attrs) {
+      if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+      const v = attrs[k];
+      if (v === null || typeof v === 'object' || typeof v === 'function') continue;
+      return false;
+    }
+  }
+  return true;
+}
+
+function kidListForSnap(host) {
+  try {
+    if (isArrayLikeKidList(host.childNodes)) return host.childNodes;
+    if (isArrayLikeKidList(host.children)) return host.children;
+  } catch { /* snapshot fails closed in caller */ }
+  return null;
+}
+
+function siblingNodesForSnap(node, after) {
+  try {
+    const parent = node.parentNode;
+    if (!parent || typeof parent !== 'object') return [];
+    const kids = kidListForSnap(parent);
+    if (!kids) return [];
+    const len = Math.min(kids.length, 1000000);
+    let idx = -1;
+    for (let i = 0; i < len; i += 1) {
+      if (kids[i] === node) { idx = i; break; }
+    }
+    if (idx < 0) return [];
+    const out = [];
+    if (after) {
+      for (let i = idx + 1; i < len; i += 1) if (isElementNode(kids[i])) out.push(kids[i]);
+    } else {
+      for (let i = 0; i < idx; i += 1) if (isElementNode(kids[i])) out.push(kids[i]);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function lightStyleFingerprintOf(node) {
+  const style = node.style;
+  if (style === null || style === undefined) return '';
+  if (typeof style === 'string') return `~${style}`;
+  if (typeof style !== 'object') return '';
+  const parts = [];
+  if (typeof style.cssText === 'string' && style.cssText) parts.push(`cssText=${style.cssText}`);
+  for (const k in style) {
+    if (!Object.prototype.hasOwnProperty.call(style, k)) continue;
+    if (k === 'cssText' || k === 'length' || k === 'node') continue;
+    const raw = style[k];
+    if (raw === null || raw === undefined || typeof raw === 'function') continue;
+    if (k === '_values' && raw && typeof raw === 'object') return null;
+    if (typeof raw === 'object') {
+      if (raw.value === undefined || raw.value === null) continue;
+      parts.push(`${k}=${raw.value}${raw.important === true ? '!' : ''}`);
+    } else {
+      parts.push(`${k}=${raw}`);
+    }
+  }
+  parts.sort();
+  return parts.join(';');
+}
+
+function lightNodeFingerprintOf(node) {
+  try {
+    const cls = typeof node.className === 'string' ? node.className : '';
+    const tag = typeof node.tagName === 'string' ? node.tagName : '';
+    let idPart = '';
+    if (node.id !== null && typeof node.id === 'object') idPart = '?';
+    else if (node.id !== undefined && node.id !== null) idPart = String(node.id);
+    let hid = '';
+    const attrs = node.attributes;
+    if (attrs && typeof attrs === 'object') {
+      const parts = [];
+      if (typeof attrs.forEach === 'function' && typeof attrs.get === 'function') {
+        attrs.forEach((v, k) => {
+          if (v !== null && typeof v === 'object' || typeof v === 'function') return;
+          parts.push(`${k}=${v}`);
+        });
+      } else {
+        for (const k in attrs) {
+          if (!Object.prototype.hasOwnProperty.call(attrs, k)) continue;
+          const v = attrs[k];
+          if (v !== null && typeof v === 'object' || typeof v === 'function') continue;
+          parts.push(`${k}=${v}`);
+        }
+      }
+      parts.sort();
+      hid = parts.join('|');
+    }
+    const styleFp = lightStyleFingerprintOf(node);
+    if (styleFp === null) return null;
+    const flags = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
+    return `${tag}#${idPart}.${cls}@${hid}~${styleFp}~${flags}`;
+  } catch {
+    return null;
+  }
+}
+
+function textChildFingerprintOf(node) {
+  const kids = kidListForSnap(node);
+  if (!kids) return null;
+  const len = kids.length;
+  if (len > 1000000) return null;
+  const parts = [];
+  for (let i = 0; i < len; i += 1) {
+    const c = kids[i];
+    if (!c || typeof c !== 'object') { parts.push('?'); continue; }
+    if (isElementNode(c)) { parts.push('<el>'); continue; }
+    const tag = typeof c.tagName === 'string' ? c.tagName.toUpperCase() : '';
+    const isText = tag === '#TEXT' || tag === '#CDATA_SECTION_NODE' || c.nodeType === 3 || c.nodeType === 4;
+    if (isText) {
+      const txt = typeof c.textContent === 'string' ? c.textContent : (typeof c.data === 'string' ? c.data : '');
+      parts.push(`t${c.nodeType}:${txt}`);
+    } else {
+      parts.push(typeof c.tagName === 'string' ? c.tagName : '?');
+    }
+  }
+  return parts.join('\u0001');
+}
+
+function descendantFingerprintOf(node) {
+  const out = [];
+  let budget = 100000;
+  const seen = new Set([node]);
+  const stack = [];
+  const pushKids = (host) => {
+    const kids = kidListForSnap(host);
+    if (!kids) return;
+    const len = Math.min(kids.length, 1000000);
+    for (let i = len - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  };
+  try {
+    pushKids(node);
+    while (stack.length > 0 && budget > 0) {
+      budget -= 1;
+      const cur = stack.pop();
+      if (!cur || typeof cur !== 'object' || seen.has(cur)) continue;
+      seen.add(cur);
+      if (!isElementNode(cur)) { pushKids(cur); continue; }
+      const fp = lightNodeFingerprintOf(cur);
+      if (fp === null) return null;
+      out.push(fp);
+      pushKids(cur);
+    }
+  } catch {
+    return null;
+  }
+  if (stack.length > 0) return null;
+  return out;
+}
+
+function nodeInputsMatchSnap(node, snap) {
+  if (!snap || typeof snap !== 'object') return false;
+  try {
+    const tag = typeof node.tagName === 'string' ? node.tagName : '';
+    if (tag !== snap.tag) return false;
+    const cls = typeof node.className === 'string' ? node.className : '';
+    if (cls !== snap.cls) return false;
+    if (snap.idObj || node.id !== snap.id) return false;
+    const flags = (node.hidden === true ? 1 : 0) | (node.disabled === true ? 2 : 0) | (node.checked === true ? 4 : 0);
+    if (flags !== snap.flags) return false;
+    const parentEl = isElementNode(node.parentNode) ? node.parentNode : null;
+    if (parentEl !== snap.parentEl) return false;
+    if (!styleMatchesInputSnap(node, snap)) return false;
+    if (!attributesMatchInputSnap(node, snap)) return false;
+    if (snap.pseudoArr) {
+      const ps = node._pseudo;
+      if (!ps || typeof ps.has !== 'function' || ps.size !== snap.pseudoArr.length) return false;
+      for (let i = 0; i < snap.pseudoArr.length; i += 1) if (!ps.has(snap.pseudoArr[i])) return false;
+    } else if (node._pseudo && typeof node._pseudo.size === 'number' && node._pseudo.size > 0) {
+      return false;
+    }
+    const kidsLen = Array.isArray(node.childNodes) ? node.childNodes.length : -1;
+    if (kidsLen !== snap.kidsLen) return false;
+    if (snap.kidsSrc === 'childNodes') {
+      if (!Array.isArray(node.childNodes) || node.childNodes.length !== snap.kidsLen) return false;
+    } else if (snap.kidsSrc === 'childNodesAL') {
+      if (!isArrayLikeKidList(node.childNodes) || node.childNodes.length !== snap.childNodesLenAL) return false;
+    } else if (snap.kidsSrc === 'children') {
+      if (isArrayLikeKidList(node.childNodes)) return false;
+      if (!isArrayLikeKidList(node.children) || node.children.length !== snap.kidsChildrenLen) return false;
+    } else if (snap.kidsSrc !== 'none') {
+      return false;
+    }
+    if (snap.prevSibs !== null && snap.prevSibs !== undefined) {
+      const prev = siblingNodesForSnap(node, false);
+      if (prev === null || prev.length !== snap.prevSibs.length) return false;
+      const prevPs = snap.prevSibPs || [];
+      for (let i = 0; i < prev.length; i += 1) {
+        if (prev[i] !== snap.prevSibs[i]) return false;
+        if (lightNodeFingerprintOf(prev[i]) !== prevPs[i]) return false;
+      }
+    }
+    if (snap.nextSibs !== null && snap.nextSibs !== undefined) {
+      const next = siblingNodesForSnap(node, true);
+      if (next === null || next.length !== snap.nextSibs.length) return false;
+      const nextPs = snap.nextSibPs || [];
+      for (let i = 0; i < next.length; i += 1) {
+        if (next[i] !== snap.nextSibs[i]) return false;
+        if (lightNodeFingerprintOf(next[i]) !== nextPs[i]) return false;
+      }
+    }
+    if (snap.descFp !== null && snap.descFp !== undefined) {
+      const desc = descendantFingerprintOf(node);
+      if (desc === null || desc.length !== snap.descFp.length) return false;
+      for (let i = 0; i < snap.descFp.length; i += 1) if (desc[i] !== snap.descFp[i]) return false;
+    }
+    if (snap.textFp !== null && snap.textFp !== undefined) {
+      if (textChildFingerprintOf(node) !== snap.textFp) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Build resolver-backed layout hooks. The returned functions accept `(node, viewport)` and can
  * be bound per `layoutTree` call. Adapted grid records are cached by structured-record identity
@@ -450,23 +758,6 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   const gridCache = new WeakMap();
   const resolveViewport = (viewport) => (isPlainObject(viewport) ? viewport : fallbackViewport);
 
-  // Element-shaped nodes only: `resolver.resolveNode` re-validates the whole
-  // ancestor chain per call, so hooks must never trigger it for text nodes or
-  // nodes that already have a cached resolver side entry.
-  function isElementishNode(node) {
-    if (!node || typeof node !== 'object') return false;
-    try {
-      const nt = node.nodeType;
-      if (typeof nt === 'number') return nt === 1;
-      const tag = node.tagName !== undefined ? node.tagName
-        : (node.tag !== undefined ? node.tag
-          : (node._tagLower !== undefined ? node._tagLower : node.nodeName));
-      return typeof tag === 'string' && tag.length > 0 && tag[0] !== '#';
-    } catch (_elementishError) {
-      return false;
-    }
-  }
-
   // Returns the cached resolver side entry (undefined when the resolver cannot
   // expose entries, null when absent). Never triggers a resolve.
   function sideEntryOf(node, pseudoElement) {
@@ -478,43 +769,171 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
-  // True only for the resolver's own prototype accessor (no own-property
-  // override / wrapper). Only then may the hook read the cached side entry
-  // directly; overridden or throwing accessors keep their runtime contract.
+  // True only for the resolver's own unmodified prototype method: exact
+  // `StyleResolver` prototype identity (rejects subclasses / custom prototype
+  // chains), no own-property override, and the prototype method still being
+  // the function captured at module load (rejects prototype patches).
   function isStockResolverMethod(name) {
-    if (!hasResolver || typeof resolver._lookupSideEntry !== 'function') return false;
+    if (!hasResolver) return false;
     try {
       if (Object.prototype.hasOwnProperty.call(resolver, name)) return false;
-      const proto = Object.getPrototypeOf(resolver);
-      return Boolean(proto && typeof proto[name] === 'function');
+      if (Object.getPrototypeOf(resolver) !== STOCK_RESOLVER_PROTO) return false;
+      const stock = STOCK_RESOLVER_METHODS[name];
+      if (typeof stock !== 'function') return false;
+      return resolver[name] === stock;
     } catch (_stockError) {
       return false;
     }
   }
 
-  function loadStructured(node, viewport) {
-    if (!hasResolver || typeof resolver.getGridStyle !== 'function') return null;
-    let structured;
+  function stockContextKey(viewport, validation) {
+    if (!isStockResolverMethod('_prepareContext')) return null;
     try {
-      structured = resolver.getGridStyle(node);
-    } catch (_gridError) {
-      structured = null;
+      const vp = resolveViewport(viewport);
+      if (validation && validation.viewport === vp && validation.contextKeyResolved) {
+        return validation.contextKey;
+      }
+      const prepared = resolver._prepareContext(vp ? { viewport: vp } : undefined);
+      const key = prepared && typeof prepared.contextKey === 'string' ? prepared.contextKey : null;
+      if (validation && validation.viewport === vp) {
+        validation.contextKey = key;
+        validation.contextKeyResolved = true;
+      }
+      return key;
+    } catch (_contextError) {
+      return null;
     }
-    if (structured === null || structured === undefined) {
-      const cached = sideEntryOf(node);
-      // A cached side entry with null gridStyle is authoritative (no grid
-      // declarations on this node); only genuinely unresolved elements resolve.
-      if (isElementishNode(node) && (cached === undefined || cached === null)) {
-        if (typeof resolver.resolveNode === 'function') {
-          try {
-            resolver.resolveNode(node, { viewport });
-          } catch (_resolveError) {
-            // Unresolvable node: no grid side record.
-          }
-          try {
-            structured = resolver.getGridStyle(node);
-          } catch (_gridErrorAfterResolve) {
-            structured = null;
+  }
+
+  // Validation tokens are created per `layoutTree` call by
+  // buildLayoutCallContext: within one synchronous layout pass a node's
+  // inputs cannot change, so the freshness verdict (fresh entry / null) and
+  // the resolver context key are computed once per node instead of once per
+  // hook call. Direct hook callers pass no token and validate per call.
+  function validationCacheGet(validation, node, viewport) {
+    if (!validation || !validation.entryCache) return { hit: false, entry: undefined };
+    if (validation.viewport !== resolveViewport(viewport)) return { hit: false, entry: undefined };
+    if (!validation.entryCache.has(node)) return { hit: false, entry: undefined };
+    return { hit: true, entry: validation.entryCache.get(node) };
+  }
+
+  function validationCacheSet(validation, node, viewport, entry) {
+    if (!validation || !validation.entryCache) return;
+    if (validation.viewport !== resolveViewport(viewport)) return;
+    validation.entryCache.set(node, entry);
+  }
+
+  // Cache reads are only served for a stock `StyleResolver` whose entry is
+  // clean, resolved in the current context, and matches the node/ancestor
+  // input snapshots captured at resolve time. Non-stock resolvers (fakes,
+  // subclasses, wrappers) keep the plain `_lookupSideEntry` read they were
+  // constructed against; stale/missing stock entries fall back to accessors.
+  function computeFreshSideEntry(node, viewport, validation) {
+    const entry = sideEntryOf(node);
+    if (!isStockResolverMethod('_lookupSideEntry')) return entry;
+    if (!entry || typeof entry !== 'object') return null;
+    if (entry.dirty === true) return null;
+    if (!isElementNode(node)) return null;
+    const contextKey = stockContextKey(viewport, validation);
+    if (contextKey === null || entry.contextKey !== contextKey) return null;
+    if (!entry.inputSnap || !nodeInputsMatchSnap(node, entry.inputSnap)) return null;
+    const chain = [];
+    let cur = node;
+    let guard = 0;
+    while (cur && guard < 100000) {
+      guard += 1;
+      chain.push(cur);
+      const parent = cur.parentNode;
+      cur = isElementNode(parent) ? parent : null;
+    }
+    let inherited = '';
+    for (let i = chain.length - 1; i >= 0; i -= 1) {
+      const link = chain[i];
+      const linkEntry = link === node ? entry : sideEntryOf(link);
+      if (!linkEntry || typeof linkEntry !== 'object' || linkEntry.dirty === true) return null;
+      if (linkEntry.contextKey !== contextKey) return null;
+      if (linkEntry.parentFingerprint !== inherited) return null;
+      if (link !== node && (!linkEntry.inputSnap || !nodeInputsMatchSnap(link, linkEntry.inputSnap))) return null;
+      inherited = linkEntry.inheritedFingerprint;
+    }
+    return entry;
+  }
+
+  function freshSideEntryOf(node, viewport, validation) {
+    const cached = validationCacheGet(validation, node, viewport);
+    if (cached.hit) return cached.entry;
+    const entry = computeFreshSideEntry(node, viewport, validation);
+    validationCacheSet(validation, node, viewport, entry);
+    return entry;
+  }
+
+  // Fresh cached entry when available; stale/missing element entries are
+  // refreshed through the resolver's own revalidation path (`resolveNode`)
+  // before falling back to the raw lookup (legacy behavior for fakes).
+  function refreshedSideEntryOf(node, viewport, validation) {
+    const cached = validationCacheGet(validation, node, viewport);
+    if (cached.hit) return cached.entry;
+    let entry = freshSideEntryOf(node, viewport, validation);
+    if (!entry && isElementNode(node) && viewport && typeof resolver.resolveNode === 'function') {
+      try {
+        resolver.resolveNode(node, { viewport });
+      } catch (_resolveError) {
+        // Unresolvable node: no side record.
+      }
+      entry = computeFreshSideEntry(node, viewport, validation);
+      if (!entry && !validation) entry = sideEntryOf(node);
+    }
+    validationCacheSet(validation, node, viewport, entry);
+    return entry;
+  }
+
+  function loadStructured(node, viewport, validation) {
+    if (!hasResolver || typeof resolver.getGridStyle !== 'function') return null;
+    const vp = resolveViewport(viewport);
+    let structured = null;
+    const stock = isStockResolverMethod('_lookupSideEntry') && isStockResolverMethod('getGridStyle');
+    if (stock) {
+      const entry = refreshedSideEntryOf(node, vp, validation);
+      if (entry) {
+        try {
+          structured = resolver.getGridStyle(node);
+        } catch (_gridError) {
+          structured = null;
+        }
+      } else if (!validation && isElementNode(node) && typeof resolver.resolveNode === 'function') {
+        try {
+          resolver.resolveNode(node, { viewport: vp });
+        } catch (_resolveError) {
+          // Unresolvable node: no grid side record.
+        }
+        try {
+          structured = resolver.getGridStyle(node);
+        } catch (_gridErrorAfterResolve) {
+          structured = null;
+        }
+      }
+    } else {
+      try {
+        structured = resolver.getGridStyle(node);
+      } catch (_gridError) {
+        structured = null;
+      }
+      if (structured === null || structured === undefined) {
+        const cached = sideEntryOf(node);
+        // A cached side entry with null gridStyle is authoritative (no grid
+        // declarations on this node); only genuinely unresolved elements resolve.
+        if (isElementNode(node) && (cached === undefined || cached === null)) {
+          if (typeof resolver.resolveNode === 'function') {
+            try {
+              resolver.resolveNode(node, { viewport: vp });
+            } catch (_resolveError) {
+              // Unresolvable node: no grid side record.
+            }
+            try {
+              structured = resolver.getGridStyle(node);
+            } catch (_gridErrorAfterResolve) {
+              structured = null;
+            }
           }
         }
       }
@@ -522,14 +941,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return isPlainObject(structured) ? structured : null;
   }
 
-  function calcContextForNode(node, viewport) {
+  function calcContextForNode(node, viewport, validation) {
     let fontSize = 16;
-    const entry = sideEntryOf(node);
+    const entry = freshSideEntryOf(node, viewport, validation);
     if (entry && Number.isFinite(entry.fontSize) && entry.fontSize >= 0) {
       fontSize = entry.fontSize;
-    } else if (hasResolver && (entry === null || entry === undefined) && isElementishNode(node) && typeof resolver.resolveNode === 'function') {
+    } else if (hasResolver && (entry === null || entry === undefined) && isElementNode(node) && typeof resolver.resolveNode === 'function') {
       try {
-        const record = resolver.resolveNode(node, { viewport });
+        const record = resolver.resolveNode(node, { viewport: resolveViewport(viewport) });
         if (record) {
           const resolved = readStyleF32(record, STYLE_U32.FONT_SIZE);
           if (Number.isFinite(resolved) && resolved >= 0) fontSize = resolved;
@@ -541,20 +960,20 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     let rootFontSize = 16;
     if (entry && Number.isFinite(entry.rootFontSizeForChildren) && entry.rootFontSizeForChildren > 0) {
       rootFontSize = entry.rootFontSizeForChildren;
-    } else if (hasResolver && typeof resolver.getRootFontSize === 'function' && (entry === undefined || entry === null)) {
-      if (isElementishNode(node) || entry === undefined) {
-        try {
-          const resolvedRoot = Number(resolver.getRootFontSize(node, { viewport }));
-          if (Number.isFinite(resolvedRoot) && resolvedRoot > 0) rootFontSize = resolvedRoot;
-        } catch (_rootFontError) {
-          // Default root font size.
-        }
+    } else if (hasResolver && typeof resolver.getRootFontSize === 'function') {
+      // Non-elements (e.g. a document root) reach the resolver too, so its
+      // configured defaultFontSize stays the rem fallback (pre-shortcut path).
+      try {
+        const resolvedRoot = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
+        if (Number.isFinite(resolvedRoot) && resolvedRoot > 0) rootFontSize = resolvedRoot;
+      } catch (_rootFontError) {
+        // Default root font size.
       }
     }
     return { parentFontSize: fontSize, rootFontSize, ...(isPlainObject(viewport) ? { viewport } : {}) };
   }
 
-  function marginAutoFor(node, viewport) {
+  function marginAutoFor(node, viewport, validation) {
     if (!hasResolver || typeof resolver.getMarginAuto !== 'function') return undefined;
     if (!node || typeof node !== 'object') return undefined;
     const vp = resolveViewport(viewport);
@@ -573,12 +992,9 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         }
         return value === null || value === undefined ? undefined : value;
       }
-      if (isStockResolverMethod('getMarginAuto')) {
-        const entry = sideEntryOf(node);
+      if (isStockResolverMethod('getMarginAuto') && isStockResolverMethod('_lookupSideEntry')) {
+        const entry = validation ? refreshedSideEntryOf(node, vp, validation) : freshSideEntryOf(node, vp);
         if (entry) return entry.marginAuto === null || entry.marginAuto === undefined ? undefined : entry.marginAuto;
-        // Unresolved non-elements have no auto margins of their own; cached
-        // entries above skip the per-node resolveNode chain revalidation.
-        if (entry === null && !isElementishNode(node)) return undefined;
       }
       return vp ? resolver.getMarginAuto(node, { viewport: vp }) : resolver.getMarginAuto(node);
     } catch (_marginAutoError) {
@@ -721,11 +1137,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return out;
   }
 
-  function mathLengthDecompsFor(node, viewport) {
+  function mathLengthDecompsFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     const vp = resolveViewport(viewport);
     try {
-      const effective = sideEffectiveFor(node, vp);
+      const effective = sideEffectiveFor(node, vp, validation);
       if (!effective || typeof effective.get !== 'function') return undefined;
       const out = {};
       let found = false;
@@ -741,7 +1157,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
-  function textOverflowFor(node, viewport) {
+  function textOverflowFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     const vp = resolveViewport(viewport);
     try {
@@ -759,24 +1175,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (value !== null && value !== undefined) return undefined;
       }
       if (typeof resolver._lookupSideEntry === 'function') {
-        let entry;
-        try {
-          entry = resolver._lookupSideEntry(node);
-        } catch (_lookupError) {
-          entry = null;
-        }
-        if (!entry && isElementishNode(node) && vp && typeof resolver.resolveNode === 'function') {
-          try {
-            resolver.resolveNode(node, { viewport: vp });
-          } catch (_resolveError) {
-            // Unresolvable node: no text-overflow declaration.
-          }
-          try {
-            entry = resolver._lookupSideEntry(node);
-          } catch (_lookupErrorAfterResolve) {
-            entry = null;
-          }
-        }
+        const entry = refreshedSideEntryOf(node, vp, validation);
         if (!entry || typeof entry !== 'object') return undefined;
         let effective;
         try {
@@ -859,7 +1258,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return Object.keys(out).length > 0 ? out : undefined;
   }
 
-  function tableStyleFor(node, viewport) {
+  function tableStyleFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     const vp = resolveViewport(viewport);
     try {
@@ -877,24 +1276,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (value !== null && value !== undefined) return undefined;
       }
       if (typeof resolver._lookupSideEntry === 'function') {
-        let entry;
-        try {
-          entry = resolver._lookupSideEntry(node);
-        } catch (_lookupError) {
-          entry = null;
-        }
-        if (!entry && isElementishNode(node) && vp && typeof resolver.resolveNode === 'function') {
-          try {
-            resolver.resolveNode(node, { viewport: vp });
-          } catch (_resolveError) {
-            // Unresolvable node: no table style side record.
-          }
-          try {
-            entry = resolver._lookupSideEntry(node);
-          } catch (_lookupErrorAfterResolve) {
-            entry = null;
-          }
-        }
+        const entry = refreshedSideEntryOf(node, vp, validation);
         if (!entry || typeof entry !== 'object') return undefined;
         let record;
         try {
@@ -1020,29 +1402,12 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // (pseudoVerticalAlign / pseudoAspectRatio set by air-layout), which the
   // engine reads before consulting these hooks, so they need no routing.
 
-  function sideEffectiveFor(node, viewport) {
+  function sideEffectiveFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     const vp = resolveViewport(viewport);
     try {
       if (typeof resolver._lookupSideEntry === 'function') {
-        let entry;
-        try {
-          entry = resolver._lookupSideEntry(node);
-        } catch (_lookupError) {
-          entry = null;
-        }
-        if (!entry && isElementishNode(node) && vp && typeof resolver.resolveNode === 'function') {
-          try {
-            resolver.resolveNode(node, { viewport: vp });
-          } catch (_resolveError) {
-            // Unresolvable node: no side record.
-          }
-          try {
-            entry = resolver._lookupSideEntry(node);
-          } catch (_lookupErrorAfterResolve) {
-            entry = null;
-          }
-        }
+        const entry = refreshedSideEntryOf(node, vp, validation);
         if (!entry || typeof entry !== 'object') return undefined;
         let effective;
         try {
@@ -1138,7 +1503,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return undefined;
   }
 
-  function aspectRatioFor(node, viewport) {
+  function aspectRatioFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
       const accessor = callResolverAccessor('getAspectRatio', node, viewport);
@@ -1148,7 +1513,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         // A throwing/empty accessor falls through to the side record below.
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
-      const effective = sideEffectiveFor(node, viewport);
+      const effective = sideEffectiveFor(node, viewport, validation);
       return normalizeAspectRatioBypass(sideEffectiveGet(effective, 'aspect-ratio'));
     } catch (_aspectRatioError) {
       return undefined;
@@ -1182,7 +1547,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return undefined;
   }
 
-  function verticalAlignFor(node, viewport) {
+  function verticalAlignFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
       const accessor = callResolverAccessor('getVerticalAlign', node, viewport);
@@ -1191,7 +1556,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (normalized !== undefined) return normalized;
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
-      const effective = sideEffectiveFor(node, viewport);
+      const effective = sideEffectiveFor(node, viewport, validation);
       return normalizeVerticalAlignBypass(sideEffectiveGet(effective, 'vertical-align'));
     } catch (_verticalAlignError) {
       return undefined;
@@ -1270,8 +1635,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
-  function flexBypassFields(node, viewport) {
-    const effective = sideEffectiveFor(node, viewport);
+  function flexBypassFields(node, viewport, validation) {
+    const effective = sideEffectiveFor(node, viewport, validation);
     return {
       alignSelf: normalizeAlignSelfBypass(sideEffectiveGet(effective, 'align-self')),
       alignContent: normalizeAlignContentBypass(sideEffectiveGet(effective, 'align-content')),
@@ -1279,11 +1644,11 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     };
   }
 
-  function flexStyleFor(node, viewport) {
+  function flexStyleFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
       const accessor = callResolverAccessor('getFlexStyle', node, viewport);
-      const side = flexBypassFields(node, viewport);
+      const side = flexBypassFields(node, viewport, validation);
       const out = {};
       // Per field: purpose-built accessor wins, side record fills the rest.
       const accessorAlignSelf = accessor.present && accessor.value && typeof accessor.value === 'object'
@@ -1307,7 +1672,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
-  function alignSelfFor(node, viewport) {
+  function alignSelfFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
       const accessor = callResolverAccessor('getAlignSelf', node, viewport);
@@ -1316,13 +1681,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (normalized !== undefined) return normalized;
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
-      return flexBypassFields(node, viewport).alignSelf;
+      return flexBypassFields(node, viewport, validation).alignSelf;
     } catch (_alignSelfError) {
       return undefined;
     }
   }
 
-  function alignContentFor(node, viewport) {
+  function alignContentFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
       const accessor = callResolverAccessor('getAlignContent', node, viewport);
@@ -1331,13 +1696,13 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (normalized !== undefined) return normalized;
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
-      return flexBypassFields(node, viewport).alignContent;
+      return flexBypassFields(node, viewport, validation).alignContent;
     } catch (_alignContentError) {
       return undefined;
     }
   }
 
-  function flexOrderFor(node, viewport) {
+  function flexOrderFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
       const accessor = callResolverAccessor('getFlexOrder', node, viewport);
@@ -1346,7 +1711,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (normalized !== undefined) return normalized;
         if (accessor.value !== null && accessor.value !== undefined) return undefined;
       }
-      return flexBypassFields(node, viewport).order;
+      return flexBypassFields(node, viewport, validation).order;
     } catch (_flexOrderError) {
       return undefined;
     }
@@ -1884,7 +2249,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return undefined;
   }
 
-  function textStyleFor(node, viewport) {
+  function textStyleFor(node, viewport, validation) {
     if (!hasResolver || !node || typeof node !== 'object') return undefined;
     try {
       const vp = resolveViewport(viewport);
@@ -1931,7 +2296,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       })();
       const effective = entry && entry.effective && typeof entry.effective.get === 'function'
         ? entry.effective
-        : (!entry ? sideEffectiveFor(node, viewport) : null);
+        : (!entry ? sideEffectiveFor(node, viewport, validation) : null);
       const parentFontSize = parentEntry
         ? fontSizeToPx(safeTextField(() => parentEntry.fontSize), undefined, rootFontSize)
         : undefined;
@@ -2408,27 +2773,28 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
 
   const hooks = {
-    getGridStyle(node, viewport) {
+    getGridStyle(node, viewport, validation) {
       if (!node || typeof node !== 'object') return null;
       const vp = resolveViewport(viewport);
-      const structured = loadStructured(node, vp);
+      const structured = loadStructured(node, vp, validation);
       if (!structured) return null;
       const cached = gridCache.get(structured);
       if (cached !== undefined) return cached;
-      const context = { getCalcContext: () => calcContextForNode(node, vp) };
+      const context = { getCalcContext: () => calcContextForNode(node, vp, validation) };
       const adapted = adaptGridStyleRecord(structured, context);
       gridCache.set(structured, adapted);
       return adapted;
     },
-    getRootFontSize(node, viewport) {
+    getRootFontSize(node, viewport, validation) {
       if (!hasResolver) return undefined;
       try {
-        if (isStockResolverMethod('getRootFontSize')) {
-          const entry = sideEntryOf(node);
+        if (isStockResolverMethod('getRootFontSize') && isStockResolverMethod('_lookupSideEntry')) {
+          const entry = validation
+            ? refreshedSideEntryOf(node, viewport, validation)
+            : freshSideEntryOf(node, viewport);
           if (entry && Number.isFinite(entry.rootFontSizeForChildren) && entry.rootFontSizeForChildren > 0) {
             return entry.rootFontSizeForChildren;
           }
-          if (entry === null && !isElementishNode(node)) return undefined;
         }
         if (typeof resolver.getRootFontSize !== 'function') return undefined;
         const value = Number(resolver.getRootFontSize(node, { viewport: resolveViewport(viewport) }));
@@ -2437,13 +2803,14 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         return undefined;
       }
     },
-    getFlexBasis(node, viewport) {
+    getFlexBasis(node, viewport, validation) {
       if (!hasResolver) return undefined;
       try {
-        if (isStockResolverMethod('getFlexBasis')) {
-          const entry = sideEntryOf(node);
+        if (isStockResolverMethod('getFlexBasis') && isStockResolverMethod('_lookupSideEntry')) {
+          const entry = validation
+            ? refreshedSideEntryOf(node, viewport, validation)
+            : freshSideEntryOf(node, viewport);
           if (entry) return entry.flexBasis;
-          if (entry === null && !isElementishNode(node)) return undefined;
         }
         if (typeof resolver.getFlexBasis !== 'function') return undefined;
         return resolver.getFlexBasis(node, { viewport: resolveViewport(viewport) });
@@ -2527,7 +2894,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // deck rail off-viewport). Forward a per-node decomposition keyed by
   // node identity; air-layout folds it against the containing block.
   if (hasResolver && (typeof resolver._lookupSideEntry === 'function' || typeof resolver.resolveNode === 'function')) {
-    hooks.getMathLengthDecomps = (node, viewport) => mathLengthDecompsFor(node, viewport);
+    hooks.getMathLengthDecomps = (node, viewport, validation) => mathLengthDecompsFor(node, viewport, validation);
   }
   // M1057: computed text-layout options. Same gating as the other
   // side-channel hooks, plus `resolveNode` (the StyleRecord slots
@@ -2568,6 +2935,13 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
   const user = isPlainObject(userLayoutOptions) ? userLayoutOptions : {};
   if (!hooks || typeof hooks !== 'object') return call;
   const viewport = call.viewport !== undefined ? call.viewport : fallbackViewport;
+  // Per-call validation token for resolver-backed hooks: a synchronous
+  // layoutTree pass cannot mutate node inputs between hook calls, so cached
+  // side-entry freshness and the resolver context key are validated once per
+  // node per call instead of once per hook call.
+  const validation = isPlainObject(viewport)
+    ? { viewport, entryCache: new Map(), contextKey: null, contextKeyResolved: false }
+    : null;
   // M790: explicit caller hooks/defaults always win over the resolver-backed
   // text-overflow adapter (engine backfills `layoutOptions.textOverflow`).
   if (
@@ -2591,7 +2965,7 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     && call.textOverflow === undefined
     && user.textOverflow === undefined
   ) {
-    call.getTextOverflow = (node) => hooks.getTextOverflow(node, viewport);
+    call.getTextOverflow = (node) => hooks.getTextOverflow(node, viewport, validation);
   }
   // M870: explicit caller hooks always win over the resolver-backed
   // table style/span adapters.
@@ -2600,7 +2974,7 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     && typeof call.getTableStyle !== 'function'
     && typeof user.getTableStyle !== 'function'
   ) {
-    call.getTableStyle = (node) => hooks.getTableStyle(node, viewport);
+    call.getTableStyle = (node) => hooks.getTableStyle(node, viewport, validation);
   }
   if (
     typeof hooks.getTableSpan === 'function'
@@ -2617,42 +2991,42 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     && typeof call.getAspectRatio !== 'function'
     && typeof user.getAspectRatio !== 'function'
   ) {
-    call.getAspectRatio = (node) => hooks.getAspectRatio(node, viewport);
+    call.getAspectRatio = (node) => hooks.getAspectRatio(node, viewport, validation);
   }
   if (
     typeof hooks.getVerticalAlign === 'function'
     && typeof call.getVerticalAlign !== 'function'
     && typeof user.getVerticalAlign !== 'function'
   ) {
-    call.getVerticalAlign = (node) => hooks.getVerticalAlign(node, viewport);
+    call.getVerticalAlign = (node) => hooks.getVerticalAlign(node, viewport, validation);
   }
   if (
     typeof hooks.getFlexStyle === 'function'
     && typeof call.getFlexStyle !== 'function'
     && typeof user.getFlexStyle !== 'function'
   ) {
-    call.getFlexStyle = (node) => hooks.getFlexStyle(node, viewport);
+    call.getFlexStyle = (node) => hooks.getFlexStyle(node, viewport, validation);
   }
   if (
     typeof hooks.getAlignSelf === 'function'
     && typeof call.getAlignSelf !== 'function'
     && typeof user.getAlignSelf !== 'function'
   ) {
-    call.getAlignSelf = (node) => hooks.getAlignSelf(node, viewport);
+    call.getAlignSelf = (node) => hooks.getAlignSelf(node, viewport, validation);
   }
   if (
     typeof hooks.getAlignContent === 'function'
     && typeof call.getAlignContent !== 'function'
     && typeof user.getAlignContent !== 'function'
   ) {
-    call.getAlignContent = (node) => hooks.getAlignContent(node, viewport);
+    call.getAlignContent = (node) => hooks.getAlignContent(node, viewport, validation);
   }
   if (
     typeof hooks.getFlexOrder === 'function'
     && typeof call.getFlexOrder !== 'function'
     && typeof user.getFlexOrder !== 'function'
   ) {
-    call.getFlexOrder = (node) => hooks.getFlexOrder(node, viewport);
+    call.getFlexOrder = (node) => hooks.getFlexOrder(node, viewport, validation);
   }
   // M1057: explicit caller hooks always win over the resolver-backed
   // text style adapter (same rule as the flex hooks above).
@@ -2661,20 +3035,20 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     && typeof call.getTextStyle !== 'function'
     && typeof user.getTextStyle !== 'function'
   ) {
-    call.getTextStyle = (node) => hooks.getTextStyle(node, viewport);
+    call.getTextStyle = (node) => hooks.getTextStyle(node, viewport, validation);
   }
   if (typeof hooks.getMathLengthDecomps === 'function'
     && typeof call.getMathLengthDecomps !== 'function'
     && typeof user.getMathLengthDecomps !== 'function'
     && call.mathLengthDecomps === undefined
     && user.mathLengthDecomps === undefined) {
-    call.getMathLengthDecomps = (node) => hooks.getMathLengthDecomps(node, viewport);
+    call.getMathLengthDecomps = (node) => hooks.getMathLengthDecomps(node, viewport, validation);
   }
   if (typeof call.getGridStyle !== 'function' && typeof user.getGridStyle !== 'function') {
-    call.getGridStyle = (node) => hooks.getGridStyle(node, viewport);
+    call.getGridStyle = (node) => hooks.getGridStyle(node, viewport, validation);
   }
   if (typeof call.getFlexBasis !== 'function' && typeof user.getFlexBasis !== 'function') {
-    call.getFlexBasis = (node) => hooks.getFlexBasis(node, viewport);
+    call.getFlexBasis = (node) => hooks.getFlexBasis(node, viewport, validation);
   }
   const callHasRootFontSize = call.rootFontSize !== undefined && call.rootFontSize !== null;
   const userHasRootFontSize = user.rootFontSize !== undefined && user.rootFontSize !== null;
@@ -2684,14 +3058,14 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     && !userHasRootFontSize
     && !callHasRootFontSize
   ) {
-    call.getRootFontSize = (node) => hooks.getRootFontSize(node, viewport);
+    call.getRootFontSize = (node) => hooks.getRootFontSize(node, viewport, validation);
   }
   if (
     typeof hooks.getMarginAuto === 'function'
     && typeof call.getMarginAuto !== 'function'
     && typeof user.getMarginAuto !== 'function'
   ) {
-    call.getMarginAuto = (node) => hooks.getMarginAuto(node, viewport);
+    call.getMarginAuto = (node) => hooks.getMarginAuto(node, viewport, validation);
   }
   const pseudoEnabled = !isPlainObject(options) || options.pseudoEnabled !== false;
   if (pseudoEnabled) {
