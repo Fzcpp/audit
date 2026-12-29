@@ -13,15 +13,21 @@
 //!       byte-identical to the pre-rev1 emitter)
 //!   node_count x node:
 //!     i32 parent (-1 for root)
-//!     u8  kind (0 element, 1 text, 2 document, 3 comment)
+//!     u8  kind (0 element, 1 text, 2 document, 3 comment, 4 pseudo element)
 //!     u32 flags (bit0 disabled, bit1 checked, bit2 non-empty text content)
 //!     u32 pseudo_state_bits (bit0 hover, 1 active, 2 focus, 3 focus-visible,
 //!         4 focus-within, 5 disabled, 6 checked, 7 enabled)
 //!     string tag, string id, string class (raw className)
 //!     u32 attribute_count; (string name, string value)*
 //!     u32 inline_count; (string prop, string value, u8 important)*
+//!     [kind 4 only] string pseudo (pseudo-element name, normalized to
+//!         `::name` / `::name(arg)` like JS `normalizePseudoElement`)
 //!
-//! Nodes are listed parent-before-child with node 0 as the root.
+//! Nodes are listed parent-before-child with node 0 as the root. Pseudo-element
+//! nodes (`KIND_PSEUDO`) are leaves whose parent must be an element (their
+//! originating element); they never enter the element child lists used by
+//! structural selectors and `:empty`. Trees without kind-4 nodes keep the
+//! exact pre-existing byte layout.
 
 pub const TREE_MAGIC: [u8; 4] = *b"AST1";
 pub const TREE_VERSION: u32 = 1;
@@ -36,6 +42,10 @@ pub const KIND_ELEMENT: u8 = 0;
 pub const KIND_TEXT: u8 = 1;
 pub const KIND_DOCUMENT: u8 = 2;
 pub const KIND_COMMENT: u8 = 3;
+/// Pseudo-element node (e.g. `::before`) attached to its originating element.
+/// Emitted as an extra node after the standard node payload, carrying the
+/// element parent and one trailing pseudo-name string.
+pub const KIND_PSEUDO: u8 = 4;
 
 pub const NODE_FLAG_DISABLED: u32 = 1 << 0;
 pub const NODE_FLAG_CHECKED: u32 = 1 << 1;
@@ -48,6 +58,7 @@ pub const TREE_ERR_LIMIT: u32 = 4;
 pub const TREE_ERR_BAD_PARENT: u32 = 5;
 pub const TREE_ERR_BAD_KIND: u32 = 6;
 pub const TREE_ERR_BAD_FLAG: u32 = 7;
+pub const TREE_ERR_BAD_PSEUDO: u32 = 8;
 
 const MAX_NODES: usize = 1_000_000;
 const MAX_STRING_UNITS: usize = 0x3fffffff;
@@ -64,6 +75,9 @@ pub struct TreeNode {
     pub classes: Vec<String>,
     pub attrs: Vec<(String, String)>,
     pub inline: Vec<(String, String, bool)>,
+    /// Normalized pseudo-element name (`::name` / `::name(arg)`) for
+    /// `KIND_PSEUDO` nodes; `None` for every other kind.
+    pub pseudo: Option<String>,
     pub children: Vec<u32>,
     pub child_elements: Vec<u32>,
 }
@@ -71,6 +85,10 @@ pub struct TreeNode {
 impl TreeNode {
     pub fn is_element(&self) -> bool {
         self.kind == KIND_ELEMENT && !self.tag.is_empty() && !self.tag.starts_with('#')
+    }
+
+    pub fn is_pseudo(&self) -> bool {
+        self.kind == KIND_PSEUDO
     }
 
     pub fn attr(&self, name: &str) -> Option<&str> {
@@ -198,8 +216,20 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
             Some(p)
         };
         let kind = r.u8()?;
-        if kind > 3 {
+        if kind > KIND_PSEUDO {
             return Err(TREE_ERR_BAD_KIND);
+        }
+        if kind == KIND_PSEUDO {
+            match parent {
+                Some(p) if nodes[p as usize].is_element() => {}
+                _ => return Err(TREE_ERR_BAD_PARENT),
+            }
+        } else if let Some(p) = parent {
+            if nodes[p as usize].is_pseudo() {
+                // Pseudo-element nodes are leaves: nothing may be parented to
+                // them.
+                return Err(TREE_ERR_BAD_PARENT);
+            }
         }
         let node_flags = r.u32()?;
         let pseudo_bits = r.u32()?;
@@ -230,6 +260,12 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
             }
             inline.push((prop, value, important == 1));
         }
+        let pseudo = if kind == KIND_PSEUDO {
+            let raw = r.string()?;
+            Some(normalize_pseudo_element(&raw).ok_or(TREE_ERR_BAD_PSEUDO)?)
+        } else {
+            None
+        };
         let classes = split_class_tokens(&class_raw);
         nodes.push(TreeNode {
             parent,
@@ -242,6 +278,7 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
             classes,
             attrs,
             inline,
+            pseudo,
             children: Vec::new(),
             child_elements: Vec::new(),
         });
@@ -250,6 +287,11 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         return Err(TREE_ERR_TRUNCATED);
     }
     for index in 0..nodes.len() {
+        // Pseudo-element nodes never enter the element child lists used by
+        // structural selectors / `:empty` / `:has`.
+        if nodes[index].is_pseudo() {
+            continue;
+        }
         let parent = nodes[index].parent;
         if let Some(p) = parent {
             let is_elem = nodes[index].is_element();
@@ -268,6 +310,53 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         schema_rev: if (flags & TREE_FLAG_SCHEMA_REV1) != 0 { 1 } else { 0 },
         nodes,
     })
+}
+
+/// Mirror of JS `normalizePseudoElement` (`src/air-style/selector.mjs`):
+/// trims, strips an optional `::`/`:` prefix, lower-cases the name and keeps
+/// an optional parenthesized argument (trimmed, non-empty) verbatim.
+/// Returns `None` for malformed names.
+pub fn normalize_pseudo_element(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = if let Some(rest) = trimmed.strip_prefix("::") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix(':') {
+        rest
+    } else {
+        trimmed
+    };
+    let (name, args) = match body.find('(') {
+        Some(idx) => {
+            let rest = &body[idx..];
+            if !rest.ends_with(')') {
+                return None;
+            }
+            (&body[..idx], Some(&rest[1..rest.len() - 1]))
+        }
+        None => (body, None),
+    };
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_' || first == '-') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    match args {
+        Some(inner) => {
+            let arg = inner.trim();
+            if arg.is_empty() {
+                return None;
+            }
+            Some(format!("::{lower}({arg})"))
+        }
+        None => Some(format!("::{lower}")),
+    }
 }
 
 pub fn split_class_tokens(raw: &str) -> Vec<String> {
@@ -306,6 +395,22 @@ pub fn encode_tree_with_flags_for_test(
     flags: u32,
     nodes: &[(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)],
 ) -> Vec<u8> {
+    encode_tree_with_pseudos_for_test(viewport_w, viewport_h, default_font_size, flags, nodes, &[])
+}
+
+/// Test helper: encode a tree with explicit header flags plus trailing
+/// `KIND_PSEUDO` nodes. Each `(origin, pseudo)` appends one pseudo node whose
+/// parent is the `origin` node index (into `nodes`) and whose trailing pseudo
+/// name string is `pseudo`. Pseudo node indices start at `nodes.len()`.
+#[cfg(test)]
+pub fn encode_tree_with_pseudos_for_test(
+    viewport_w: f64,
+    viewport_h: f64,
+    default_font_size: f64,
+    flags: u32,
+    nodes: &[(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)],
+    pseudos: &[(i32, &str)],
+) -> Vec<u8> {
     fn push_str(out: &mut Vec<u8>, s: &str) {
         let units: Vec<u16> = s.encode_utf16().collect();
         out.extend_from_slice(&(units.len() as u32).to_le_bytes());
@@ -316,7 +421,7 @@ pub fn encode_tree_with_flags_for_test(
     let mut out = Vec::new();
     out.extend_from_slice(&TREE_MAGIC);
     out.extend_from_slice(&TREE_VERSION.to_le_bytes());
-    out.extend_from_slice(&(nodes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&((nodes.len() + pseudos.len()) as u32).to_le_bytes());
     out.extend_from_slice(&viewport_w.to_le_bytes());
     out.extend_from_slice(&viewport_h.to_le_bytes());
     out.extend_from_slice(&default_font_size.to_le_bytes());
@@ -340,6 +445,18 @@ pub fn encode_tree_with_flags_for_test(
             push_str(&mut out, value);
             out.push(if *important { 1 } else { 0 });
         }
+    }
+    for (origin, pseudo) in pseudos {
+        out.extend_from_slice(&origin.to_le_bytes());
+        out.push(KIND_PSEUDO);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        push_str(&mut out, "");
+        push_str(&mut out, "");
+        push_str(&mut out, "");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        push_str(&mut out, pseudo);
     }
     out
 }
@@ -422,5 +539,163 @@ mod tests {
         .unwrap();
         assert_eq!(rev1_only.schema_rev, 1);
         assert!(!rev1_only.ua_defaults);
+    }
+
+    #[test]
+    fn normalize_pseudo_element_mirrors_js() {
+        assert_eq!(normalize_pseudo_element("::before").as_deref(), Some("::before"));
+        assert_eq!(normalize_pseudo_element("before").as_deref(), Some("::before"));
+        assert_eq!(normalize_pseudo_element(":AFTER").as_deref(), Some("::after"));
+        assert_eq!(normalize_pseudo_element("  ::First-Line ").as_deref(), Some("::first-line"));
+        assert_eq!(normalize_pseudo_element("::part(foo)").as_deref(), Some("::part(foo)"));
+        assert_eq!(
+            normalize_pseudo_element("PART( foo bar )").as_deref(),
+            Some("::part(foo bar)")
+        );
+        assert_eq!(normalize_pseudo_element("::a(b)c)").as_deref(), Some("::a(b)c)"));
+        assert_eq!(normalize_pseudo_element("::before()"), None);
+        assert_eq!(normalize_pseudo_element("::before( )"), None);
+        assert_eq!(normalize_pseudo_element("::"), None);
+        assert_eq!(normalize_pseudo_element("::1bad"), None);
+        assert_eq!(normalize_pseudo_element("::a(b)c"), None);
+        assert_eq!(normalize_pseudo_element("::a b"), None);
+        assert_eq!(normalize_pseudo_element(":: before"), None);
+        assert_eq!(normalize_pseudo_element("   "), None);
+    }
+
+    fn minimal_node_bytes(parent: i32, kind: u8, tag: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&parent.to_le_bytes());
+        out.push(kind);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let units: Vec<u16> = tag.encode_utf16().collect();
+        out.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // id
+        out.extend_from_slice(&0u32.to_le_bytes()); // class
+        out.extend_from_slice(&0u32.to_le_bytes()); // attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // inline
+        out
+    }
+
+    #[test]
+    fn pseudo_nodes_decode_normalized_and_stay_out_of_element_children() {
+        let nodes = [
+            (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+            (0, KIND_ELEMENT, 0, 0, "DIV", "", "card", vec![], vec![]),
+            (1, KIND_ELEMENT, 0, 0, "SPAN", "", "child", vec![], vec![]),
+        ];
+        let bytes = encode_tree_with_pseudos_for_test(
+            100.0,
+            100.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            &nodes,
+            &[(1, ":BEFORE"), (1, "::after"), (1, "::part(foo)")],
+        );
+        let tree = decode_tree(&bytes).unwrap();
+        assert_eq!(tree.nodes.len(), 6);
+        assert!(!tree.nodes[1].is_pseudo());
+        assert!(tree.nodes[1].is_element());
+        assert_eq!(tree.nodes[1].child_elements, vec![2]);
+        assert_eq!(tree.nodes[1].children, vec![2], "pseudo nodes are not DOM children");
+        assert!(tree.nodes[3].is_pseudo());
+        assert!(!tree.nodes[3].is_element());
+        assert_eq!(tree.nodes[3].parent, Some(1));
+        assert_eq!(tree.nodes[3].pseudo.as_deref(), Some("::before"));
+        assert_eq!(tree.nodes[4].pseudo.as_deref(), Some("::after"));
+        assert_eq!(tree.nodes[5].pseudo.as_deref(), Some("::part(foo)"));
+        assert_eq!(tree.nodes[0].children, vec![1]);
+        // Normal trees keep the exact same byte layout as before kind 4 existed.
+        let plain = encode_tree_for_test(100.0, 100.0, 16.0, &nodes);
+        assert_eq!(
+            plain,
+            encode_tree_with_pseudos_for_test(100.0, 100.0, 16.0, TREE_FLAG_UA_DEFAULTS, &nodes, &[])
+        );
+    }
+
+    #[test]
+    fn pseudo_nodes_reject_bad_name_and_non_element_origin() {
+        let nodes = [
+            (-1, KIND_ELEMENT, 0, 0, "DIV", "", "", vec![], vec![]),
+            (0, KIND_TEXT, 0, 0, "#TEXT", "", "", vec![], vec![]),
+        ];
+        let bad_name = encode_tree_with_pseudos_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            &nodes[..1],
+            &[(0, "::")],
+        );
+        assert_eq!(decode_tree(&bad_name).unwrap_err(), TREE_ERR_BAD_PSEUDO);
+        let empty_args = encode_tree_with_pseudos_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            &nodes[..1],
+            &[(0, "::part(  )")],
+        );
+        assert_eq!(decode_tree(&empty_args).unwrap_err(), TREE_ERR_BAD_PSEUDO);
+        let bad_parent = encode_tree_with_pseudos_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            &nodes,
+            &[(1, "::before")],
+        );
+        assert_eq!(decode_tree(&bad_parent).unwrap_err(), TREE_ERR_BAD_PARENT);
+        let no_parent = encode_tree_with_pseudos_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS,
+            &nodes[..1],
+            &[(-1, "::before")],
+        );
+        assert_eq!(decode_tree(&no_parent).unwrap_err(), TREE_ERR_BAD_PARENT);
+        // Unknown kind 5 is still rejected.
+        let unknown_kind = encode_tree_for_test(
+            10.0,
+            10.0,
+            16.0,
+            &[(-1, 5u8, 0, 0, "DIV", "", "", vec![], vec![])],
+        );
+        assert_eq!(decode_tree(&unknown_kind).unwrap_err(), TREE_ERR_BAD_KIND);
+        // A node parented to a pseudo node (index 1 here) is rejected as a leaf.
+        // Root element + pseudo(child of 0) + element(child of pseudo 1).
+        let mut with_pseudo = Vec::new();
+        with_pseudo.extend_from_slice(b"AST1");
+        with_pseudo.extend_from_slice(&1u32.to_le_bytes());
+        with_pseudo.extend_from_slice(&3u32.to_le_bytes());
+        with_pseudo.extend_from_slice(&10.0f64.to_le_bytes());
+        with_pseudo.extend_from_slice(&10.0f64.to_le_bytes());
+        with_pseudo.extend_from_slice(&16.0f64.to_le_bytes());
+        with_pseudo.extend_from_slice(&TREE_FLAG_UA_DEFAULTS.to_le_bytes());
+        with_pseudo.extend_from_slice(&minimal_node_bytes(-1, KIND_ELEMENT, "DIV"));
+        with_pseudo.extend_from_slice(&minimal_node_bytes(0, KIND_PSEUDO, ""));
+        {
+            // pseudo string "::before"
+            let units: Vec<u16> = "::before".encode_utf16().collect();
+            with_pseudo.extend_from_slice(&(units.len() as u32).to_le_bytes());
+            for u in units {
+                with_pseudo.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        let child_len = minimal_node_bytes(1, KIND_ELEMENT, "SPAN").len();
+        with_pseudo.extend_from_slice(&minimal_node_bytes(1, KIND_ELEMENT, "SPAN"));
+        assert_eq!(decode_tree(&with_pseudo).unwrap_err(), TREE_ERR_BAD_PARENT);
+        // Sanity: the same raw encoding without the trailing child decodes.
+        let mut only_pseudo = with_pseudo.clone();
+        only_pseudo.truncate(only_pseudo.len() - child_len);
+        only_pseudo[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let decoded = decode_tree(&only_pseudo).unwrap();
+        assert_eq!(decoded.nodes.len(), 2);
+        assert_eq!(decoded.nodes[1].pseudo.as_deref(), Some("::before"));
     }
 }
