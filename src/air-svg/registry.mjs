@@ -307,7 +307,10 @@ function scaleOneSided(width, height, node, explicitWidth, explicitHeight) {
 // (resolver/inline/attr/scope pieces built once), instead of the two
 // independent rootEffectiveColor/rootEffectiveFill walks every spec used
 // to pay. `colorOverride` (M1393) mirrors rootEffectiveFill exactly:
-// currentColor fills resolve against it when concrete.
+// currentColor fills resolve against it when concrete; the resolved fill
+// paint is used for variant identity and mirrors the serializer's root
+// fill resolution, so the key segment tracks exactly what the raster
+// bakes ('' when the root declares no fill).
 function rootColorFillFor(node, resolveStyle, customProps, colorOverride) {
   try {
     const both = rootEffectiveColorAndFill(node, { resolveStyle, customProps, colorOverride });
@@ -315,18 +318,6 @@ function rootColorFillFor(node, resolveStyle, customProps, colorOverride) {
   } catch {
     return { color: '', fill: '' };
   }
-}
-
-function rootColorFor(node, resolveStyle, customProps) {
-  return rootColorFillFor(node, resolveStyle, customProps, undefined).color;
-}
-
-// M1393: resolved root fill paint for variant identity. Mirrors the
-// serializer's root fill resolution (currentColor resolved through the
-// effective root color or an explicit variant color) so the key segment
-// tracks exactly what the raster bakes; '' when the root declares no fill.
-function rootFillFor(node, resolveStyle, customProps, colorOverride) {
-  return rootColorFillFor(node, resolveStyle, customProps, colorOverride).fill;
 }
 
 // M742-r2 P2-1: deterministic fingerprint of the effective var() scope

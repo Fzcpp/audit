@@ -171,13 +171,7 @@ const ALLOWED_XML_ATTRS = new Set(['xml:lang', 'xml:space', 'xml:id']);
 const CSS_PROP_NAME_RE = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9-]*)$/;
 // M22 hot-path: shared regexes for the per-element/per-attribute sanitizer
 // scans (no /g flag, so .test() carries no lastIndex state between calls).
-const HEX_DIGIT_RE = /[0-9a-fA-F]/;
-const CSS_WHITESPACE_RE = /\s/;
-const IMPORTANT_SUFFIX_RE = /\s*!\s*important\s*$/i;
 const VAR_TOKEN_RE = /var\(/i;
-const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
-const SEMICOLON_BRACE_EQ_RE = /[;{}=]/;
-const SEMICOLON_BRACE_RE = /[;{}]/;
 const UNSAFE_ATTR_TOKEN_RE = /(?:javascript|vbscript|livescript)\s*:|@import|expression\s*\(|(?:url|image(?:-set)?|src)\s*\(/i;
 const TEXT_ESCAPE_MAP = Object.freeze({ '&': '&amp;', '<': '&lt;', '>': '&gt;' });
 const ATTR_ESCAPE_MAP = Object.freeze({ '&': '&amp;', '"': '&quot;', '<': '&lt;' });
