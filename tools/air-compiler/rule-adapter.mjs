@@ -425,16 +425,24 @@ function buildResolverSelector(rule, selectorKey, order) {
   }
 }
 
+const IMPORTANT_SUFFIX_RE = /\s*!\s*important\s*$/i;
+
 function adaptDeclaration(decl, counters) {
   if (!decl || typeof decl !== 'object') return null;
   const prop = typeof decl.prop === 'string' ? decl.prop : '';
   if (!prop) return null;
   let value = decl.raw === null || decl.raw === undefined ? '' : String(decl.raw);
-  if (isRuntimeUnsupportedColorValue(value)) {
+  // M57 fast path: the color-function probe and the !important suffix scan
+  // are pure string predicates over the value; gate both behind a cheap
+  // `includes` pre-check so the common plain-value declaration pays neither
+  // regex. Semantics are unchanged (`COLOR_FUNCTION_RE` is anchored, so a
+  // value without `(`/`)`/color-name lead cannot match).
+  if (value.includes('(') && isRuntimeUnsupportedColorValue(value)) {
     counters.colorFunctionPassthroughCount += 1;
   }
   const important = decl.important === true;
-  if (important && !/\s*!\s*important\s*$/i.test(value)) {
+  // No `!` anywhere means the suffix regex cannot match — append without it.
+  if (important && (!value.includes('!') || !IMPORTANT_SUFFIX_RE.test(value))) {
     value = `${value} !important`;
   }
   return { prop, value, important };
