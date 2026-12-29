@@ -460,6 +460,26 @@ export function createGlyphAtlas(options = {}) {
   const keyOrder = new Map();
   let keyOrderSeq = 0;
   const placements = [];
+  // O(1) placement removal (M52 round 2): each placement carries its index in
+  // the shared `placements` array as a non-enumerable `_index`, so recordGlyph
+  // replacement and LRU page eviction swap-remove instead of indexOf+splice
+  // (which is O(n) per removal and O(n^2) for a full page clear). Fallback to
+  // a linear scan keeps behaviour correct if an index ever drifts.
+  function removePlacement(placement) {
+    if (!placement) return;
+    let idx = placement._index;
+    if (idx === undefined || placements[idx] !== placement) {
+      idx = placements.indexOf(placement);
+      if (idx < 0) return;
+    }
+    const lastIdx = placements.length - 1;
+    if (idx !== lastIdx) {
+      const last = placements[lastIdx];
+      placements[idx] = last;
+      last._index = idx;
+    }
+    placements.pop();
+  }
   let clock = 0;
   let lastError = null;
   // Monotonic mutation counter exposed to emitGlyphQuads' per-call lookup memo:
@@ -549,8 +569,7 @@ export function createGlyphAtlas(options = {}) {
       : lookupCodePoint(key);
     const prev = glyphs.get(key);
     if (prev) {
-      const prevIdx = placements.indexOf(prev._placement);
-      if (prevIdx >= 0) placements.splice(prevIdx, 1);
+      removePlacement(prev._placement);
       if (prev.codePoint !== inferredCp) removeFromCodePointIndex(key, prev.codePoint);
     }
     if (!keyOrder.has(key)) keyOrder.set(key, ++keyOrderSeq);
@@ -624,10 +643,15 @@ export function createGlyphAtlas(options = {}) {
       width,
       height,
     };
+    // `_index` is internal bookkeeping for O(1) swap-remove; keep it
+    // non-enumerable so page.placements enumeration (shape signatures in
+    // atlas-tracker) is unchanged.
+    Object.defineProperty(placement, '_index', { value: -1, writable: true, enumerable: false, configurable: true });
     Object.defineProperty(record, '_placement', { value: placement, enumerable: false });
     glyphs.set(key, record);
     addToCodePointIndex(key, inferredCp);
     placements.push(placement);
+    placement._index = placements.length - 1;
     // 替换已有 key 时 prev 已摘除旧 placement：跨页替换先扣减旧页计数，新 key 才增加当前页计数，
     // 避免 page.glyphCount 与 getStats().glyphCount 漂移（同页重录或同批重复 key 不重复计数）。
     if (prev && prev.pageIndex !== page.pageIndex) {
@@ -787,8 +811,7 @@ export function createGlyphAtlas(options = {}) {
       removeFromCodePointIndex(k, rec.codePoint);
       keyOrder.delete(k);
       glyphs.delete(k);
-      const idx = placements.indexOf(rec._placement);
-      if (idx >= 0) placements.splice(idx, 1);
+      removePlacement(rec._placement);
     }
     for (const [alias, target] of aliases.entries()) {
       if (staleKeys.has(target)) aliases.delete(alias);

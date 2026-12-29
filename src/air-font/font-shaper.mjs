@@ -1284,14 +1284,15 @@ export class AirFontShaper {
       out = maybeCodePoints;
     }
     const { faceRec, sizePx, variations } = this._resolveFace(faceTarget);
-    this._ensureFaceSize(faceRec, sizePx, variations);
     const vKey = variations !== undefined ? variationKeyOf(variations) : (faceRec.variationKey || '');
+    const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
+    const keyPrefix = vKey ? `${sizePx}|` : `${sizePx}|`;
+    const keySuffix = vKey ? `|${vKey}` : '';
 
     const cps = [];
     if (typeof cpsIterable === 'string') {
       for (const ch of cpsIterable) {
-        const cp = ch.codePointAt(0);
-        cps.push(cp);
+        cps.push(ch.codePointAt(0));
       }
     } else if (cpsIterable != null && typeof cpsIterable[Symbol.iterator] === 'function') {
       for (const item of cpsIterable) {
@@ -1304,6 +1305,34 @@ export class AirFontShaper {
     }
 
     const count = cps.length;
+    // Fully-cached batches skip the wasm round-trip entirely (M52 round 2):
+    // fs_fill_advances always re-stages codepoints + recomputes even when
+    // every (size, cp, variations) key is already in advanceCache. Serving
+    // from cache is bit-identical (values are the exact cached f32 returns)
+    // and leaves the shared wasm state untouched — the `loaded` resident
+    // face is preserved exactly as the fill path does. The resident-triple
+    // re-ensure mirrors getAdvance's hit path: with variations in play the
+    // wasm instance is re-ensured so a later uncached fill reads the right
+    // outline instance. Partial hits still fill the whole batch in wasm
+    // (fill semantics are all-or-nothing per call) and refresh the cache.
+    let allCached = count > 0;
+    if (allCached) {
+      for (let i = 0; i < count; i += 1) {
+        if (!cache.has(keyPrefix + cps[i] + keySuffix)) { allCached = false; break; }
+      }
+    }
+    if (allCached) {
+      if (vKey || (this._shared.variationKey || '')) this._ensureFaceSize(faceRec, sizePx, variations);
+      const cachedResult = out instanceof Float32Array ? out : new Float32Array(count);
+      if (cachedResult.length < count) {
+        throw new FontShaperError(`output Float32Array length ${cachedResult.length} < ${count}`, FONT_SHAPER_ERROR.INVALID_CODE_POINT);
+      }
+      for (let i = 0; i < count; i += 1) {
+        cachedResult[i] = cache.get(keyPrefix + cps[i] + keySuffix);
+      }
+      return cachedResult;
+    }
+    this._ensureFaceSize(faceRec, sizePx, variations);
     const byteCount = count * 4;
     // fs_fill_advances 固定从 input[0..count*4] 读码点且绝不改写 wasm 的已解析 metrics：
     // 只需在覆写了字节时把 inputOwner 标为 'cps'（下次真正 fs_parse_face 前会重写 face 字节），
@@ -1328,9 +1357,8 @@ export class AirFontShaper {
       result.set(new Float32Array(this.memory.buffer, outPtr, written), 0);
     }
     if (written > 0) {
-      const cache = faceRec.advanceCache || (faceRec.advanceCache = new Map());
       for (let i = 0; i < written; i += 1) {
-        const key = vKey ? `${sizePx}|${cps[i]}|${vKey}` : `${sizePx}|${cps[i]}`;
+        const key = keyPrefix + cps[i] + keySuffix;
         if (cache.has(key)) continue;
         if (cache.size >= ADVANCE_QUERY_CACHE_LIMIT) {
           const oldest = cache.keys().next().value;
