@@ -251,6 +251,47 @@ test('production transition registry interpolates through the core and matches t
   oracleRegistry.clear();
 });
 
+test('buildRenderPlan transform-only transition interpolates through the core (P1-1 regression)', () => {
+  const adapter = realAdapter();
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    { selector: '.tr', declarations: { width: '100px', height: '40px', 'background-color': 'rgb(255, 0, 0)', transform: 'translateX(0px)', transition: 'transform 400ms linear 0s' } },
+    { selector: '.tr2', declarations: { transform: 'translateX(100px)' } },
+  ]);
+  const node = el('div', { nodeId: 2, className: 'tr' });
+  const root = doc([node]);
+  const rects = new Map([[root, { x: 0, y: 0, width: 400, height: 300 }], [node, { x: 0, y: 0, width: 100, height: 40 }]]);
+  let res = resolver.resolveTree(root, { viewport: VP });
+  const registry = createTransitionRegistry();
+  const args = (timeMs) => ({
+    root,
+    styleOf: (n) => (res.styles.get(n) || null),
+    layoutOf: (n) => rects.get(n) || null,
+    styleRecordV2SideTables: res.sideTablesV2,
+    transitionRegistry: registry,
+    transitionTimeMs: timeMs,
+    viewport: VP,
+    animKernel: adapter,
+  });
+  const matrixAt = (plan) => plan.items.find((i) => i.nodeId === 2 && i.role === 'background').matrix;
+  buildRenderPlan(args(0));
+  node.className = 'tr tr2';
+  res = resolver.resolveTree(root, { viewport: VP });
+  const start = matrixAt(buildRenderPlan(args(100)));
+  close(start[4], 0, 1e-6, 'start instant keeps the before-change matrix');
+  const mid = matrixAt(buildRenderPlan(args(200)));
+  close(mid[0], 1, 1e-6);
+  close(mid[1], 0, 1e-6);
+  close(mid[2], 0, 1e-6);
+  close(mid[3], 1, 1e-6);
+  close(mid[4], 25, 1e-4, 'matrix@200ms tx 25 (25% of 100px over 400ms)');
+  close(mid[5], 0, 1e-6);
+  const end = matrixAt(buildRenderPlan(args(600)));
+  close(end[4], 100, 1e-4, 'settled at translateX(100px)');
+  assert.equal(registry.inspect(node, '').tracks.length, 0, 'settled transform track is not active');
+  registry.clear();
+});
+
 test('createTransitionRegistry without a core is inert (static plans, no JS fallback) and bad cores fail closed', () => {
   const fixture = transitionFixture();
   const registry = createTransitionRegistry();

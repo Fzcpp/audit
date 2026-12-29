@@ -164,15 +164,19 @@ test('adapter source resolution: core, unifiedCore, exports+memory, bootstrap, w
   const core = loadRealCore();
   assert.equal(resolveAnimKernelAdapter(null), null);
   assert.equal(resolveAnimKernelAdapter(undefined), null);
+  const boot = bootstrapCore(core, { abi: 2, require: ['anim'] });
   const a = resolveAnimKernelAdapter({ core });
   assert.equal(isAnimKernelAdapter(a), true);
   assert.equal(resolveAnimKernelAdapter(a), a, 'adapter passthrough');
   assert.equal(resolveAnimKernelAdapter({ adapter: a }), a);
+  // `{ adapter: <core source> }` resolves like `{ core }` / `{ unifiedCore }`.
+  assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ adapter: core })), true);
+  assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ adapter: boot })), true);
+  assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ adapter: { exports: core.exports, memory: core.memory } })), true);
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ unifiedCore: core })), true);
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ animCore: core })), true);
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ binding: core })), true);
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ exports: core.exports, memory: core.memory })), true);
-  const boot = bootstrapCore(core, { abi: 2, require: ['anim'] });
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ bootstrap: boot })), true);
   assert.equal(isAnimKernelAdapter(resolveAnimKernelAdapter({ wasmBytes: readFileSync(CORE_WASM_PATH) })), true);
   assert.equal(isAnimKernelAdapter(createAnimKernelAdapter({ adapter: a })), true);
@@ -756,6 +760,103 @@ test('adapter transition registry matches the JS oracle registry across frames',
   adapterRegistry.clear();
 });
 
+test('adapter transition registry: transform-only and box-shadow-only changes refresh side tables (P1-1 regression)', () => {
+  const adapter = realAdapter();
+  // Transform-only transition: the synthetic row words, strings and transition
+  // entries stay identical; only the transform table matrix changes, so the
+  // input signature must cover tables.transforms and refresh setSideTables.
+  const pool = makeStringPool();
+  const doc = {
+    animations: [{ entries: [transitionEntry(pool, { property: 'transform', duration: 0.4, timing: 'linear' })] }],
+    transforms: [transformRow([1, 0, 0, 1, 0, 0]), transformRow([1, 0, 0, 1, 100, 0])],
+    strings: pool.strings,
+  };
+  const decoded = decodeUst1Doc(encodeUst1Doc(doc));
+  const records = animationStyleFromRow(decoded.tables.animations[0], decoded.strings).transitions;
+  const oracleRegistry = createTransitionRegistryOracle();
+  const adapterRegistry = createAnimTransitionRegistry({ adapter });
+  const nodeObj = {};
+  for (const frame of [{ t: 0, ref: 1 }, { t: 100, ref: 2 }, { t: 200, ref: 2 }, { t: 300, ref: 2 }, { t: 600, ref: 2 }]) {
+    const row = makeStyleRow({ transformRef: frame.ref, animationsRef: 1 });
+    const staticFields = decodeStatic(row, decoded.tables);
+    const computed = captureComputedForRegistry(staticFields);
+    const oracleResult = oracleRegistry.advance({
+      node: nodeObj, pseudo: '', computed, transitionRecords: records, timeMs: frame.t, startMs: 0,
+    });
+    const adapterResult = adapterRegistry.advance({
+      node: nodeObj, pseudo: '', computed, transitionRecords: records, timeMs: frame.t, startMs: 0, animKernelAdapter: adapter,
+    });
+    assert.equal(adapterResult.runningCount, oracleResult.runningCount, `transform runningCount t=${frame.t}`);
+    if (frame.t === 200) {
+      assert.ok(adapterResult.overrides && adapterResult.overrides.transform, 'transform override present at 200ms');
+      const m = adapterResult.overrides.transform;
+      assert.ok(Math.abs(m[0] - 1) < 1e-6 && Math.abs(m[1]) < 1e-6 && Math.abs(m[2]) < 1e-6 && Math.abs(m[3] - 1) < 1e-6, 'matrix linear part');
+      assert.ok(Math.abs(m[4] - 25) < 1e-4, `matrix@200ms tx ${m[4]} (expected 25)`);
+      assert.ok(Math.abs(m[5]) < 1e-6, 'matrix@200ms ty 0');
+    }
+    if (oracleResult.overrides && oracleResult.overrides.transform) {
+      assert.ok(adapterResult.overrides && adapterResult.overrides.transform, `adapter transform override t=${frame.t}`);
+      for (let i = 0; i < 6; i += 1) {
+        assert.ok(Math.abs(adapterResult.overrides.transform[i] - oracleResult.overrides.transform[i]) < 1e-4, `matrix[${i}] t=${frame.t}`);
+      }
+    } else {
+      assert.equal(adapterResult.overrides ? adapterResult.overrides.transform : undefined, undefined, `no transform override t=${frame.t}`);
+    }
+    const oracleStyle = applyRegistryOverridesToStaticFields(staticFields, oracleResult.overrides);
+    const adapterStyle = applyRegistryOverridesToStaticFields(staticFields, adapterResult.overrides);
+    assertSampleMatches(assert, adapterStyle, oracleStyle, `transform registry parity t=${frame.t}`);
+  }
+  adapterRegistry.clear();
+
+  // Box-shadow-only transition: same layer count, changed offsets/blur/color.
+  const pool2 = makeStringPool();
+  const doc2 = {
+    animations: [{ entries: [transitionEntry(pool2, { property: 'box-shadow', duration: 0.4, timing: 'linear' })] }],
+    shadows: [
+      shadowRow(1, [shadowLayer({ x: 0, y: 0, blur: 0, spread: 0, color: [1, 0, 0, 0.5] })]),
+      shadowRow(1, [shadowLayer({ x: 8, y: 4, blur: 4, spread: 0, color: [0, 0, 1, 0.5] })]),
+    ],
+    strings: pool2.strings,
+  };
+  const decoded2 = decodeUst1Doc(encodeUst1Doc(doc2));
+  const records2 = animationStyleFromRow(decoded2.tables.animations[0], decoded2.strings).transitions;
+  const oracle2 = createTransitionRegistryOracle();
+  const adapter2 = createAnimTransitionRegistry({ adapter });
+  const nodeObj2 = {};
+  for (const frame of [{ t: 0, ref: 1 }, { t: 100, ref: 2 }, { t: 200, ref: 2 }, { t: 600, ref: 2 }]) {
+    const row = makeStyleRow({ shadowRef: frame.ref, animationsRef: 1 });
+    const staticFields = decodeStatic(row, decoded2.tables);
+    const computed = captureComputedForRegistry(staticFields);
+    const oracleResult = oracle2.advance({
+      node: nodeObj2, pseudo: '', computed, transitionRecords: records2, timeMs: frame.t, startMs: 0,
+    });
+    const adapterResult = adapter2.advance({
+      node: nodeObj2, pseudo: '', computed, transitionRecords: records2, timeMs: frame.t, startMs: 0, animKernelAdapter: adapter,
+    });
+    assert.equal(adapterResult.runningCount, oracleResult.runningCount, `shadow runningCount t=${frame.t}`);
+    if (frame.t === 200) {
+      assert.ok(adapterResult.overrides && Array.isArray(adapterResult.overrides.shadow), 'shadow override present at 200ms');
+      assert.equal(adapterResult.overrides.shadow.length, 1);
+      const layer = adapterResult.overrides.shadow[0];
+      assert.ok(Math.abs(layer.x - 2) < 1e-4, `shadow x ${layer.x} (expected 2)`);
+      assert.ok(Math.abs(layer.y - 1) < 1e-4, `shadow y ${layer.y} (expected 1)`);
+      assert.ok(Math.abs(layer.blur - 1) < 1e-4, `shadow blur ${layer.blur} (expected 1)`);
+      assert.ok(Math.abs(layer.spread) < 1e-6, 'shadow spread 0');
+      assert.ok(Math.abs(layer.color[0] - 0.75) < 1e-4, `shadow color r ${layer.color[0]}`);
+      assert.ok(Math.abs(layer.color[2] - 0.25) < 1e-4, `shadow color b ${layer.color[2]}`);
+      assert.ok(Math.abs(layer.color[3] - 0.5) < 1e-4, `shadow color a ${layer.color[3]}`);
+      assert.equal(layer.inset, false);
+    }
+    if (!oracleResult.overrides || !oracleResult.overrides.shadow) {
+      assert.equal(adapterResult.overrides ? adapterResult.overrides.shadow : undefined, undefined, `no shadow override t=${frame.t}`);
+    }
+    const oracleStyle = applyRegistryOverridesToStaticFields(staticFields, oracleResult.overrides);
+    const adapterStyle = applyRegistryOverridesToStaticFields(staticFields, adapterResult.overrides);
+    assertSampleMatches(assert, adapterStyle, oracleStyle, `shadow registry parity t=${frame.t}`);
+  }
+  adapter2.clear();
+});
+
 function applyRegistryOverridesToStaticFields(staticFields, overrides) {
   const out = {
     opacity: staticFields.opacity,
@@ -800,6 +901,11 @@ test('adapter transition registry: no core yields an inert registry; bad core fa
   assert.equal(inert.size, 0);
   const rInvalid = inert.advance({ node, timeMs: 0 });
   assert.equal(rInvalid.overrides, null);
+  // `{ adapter: <core source> }` is accepted like `{ core }` / `{ unifiedCore }`.
+  const viaAdapterOption = createAnimTransitionRegistry({ adapter: loadRealCore() });
+  assert.equal(viaAdapterOption.advance({ node, pseudo: '', computed, transitionRecords: null, timeMs: 0, startMs: 0 }).overrides, null);
+  assert.equal(viaAdapterOption.size, 1);
+  viaAdapterOption.dispose();
   // Explicit core lacking CAP_ANIM fails closed at construction.
   expectError(() => createAnimTransitionRegistry({ core: fakeCore({ coreCaps: 0x3fe }) }),
     ANIM_KERNEL_ERROR.CAPABILITY_MISSING, 'registry bad core');

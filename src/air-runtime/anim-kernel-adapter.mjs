@@ -673,7 +673,11 @@ function extractCore(options) {
   }
   if (OWN.call(options, 'adapter')) {
     const adapterVal = readProp(options, 'adapter').value;
-    if (isAnimKernelAdapter(adapterVal)) return adapterVal;
+    if (adapterVal !== undefined && adapterVal !== null) {
+      if (isAnimKernelAdapter(adapterVal)) return adapterVal;
+      const nested = extractCore(adapterVal);
+      if (nested !== null) return nested;
+    }
   }
   if (OWN.call(options, 'bootstrap') && options.bootstrap !== undefined && options.bootstrap !== null) {
     return extractCoreFromValue(options.bootstrap, 'options.bootstrap');
@@ -2150,7 +2154,11 @@ function buildTransitionInputs(computedInput, transitionRecords) {
     tables.animations = [{ entries }];
     row[WORD_ANIMATIONS_REF] = 1;
   }
-  const signature = `${Array.from(row).join(',')}|${strings.join('\u0001')}|${JSON.stringify(entries)}`;
+  // The transition side tables carry the transform matrix / shadow layers in
+  // `tables.transforms` / `tables.shadows` (the synthetic row always points at
+  // ref 1), so the signature must cover the whole table content: a
+  // transform-only or box-shadow-only change leaves every row word identical.
+  const signature = `${Array.from(row).join(',')}|${strings.join('\u0001')}|${JSON.stringify(entries)}|${JSON.stringify(tables)}`;
   return { row, tables, strings, signature };
 }
 
@@ -2215,7 +2223,7 @@ export function createAnimTransitionRegistry(options = {}) {
   for (const key of ['adapter', 'core', 'unifiedCore', 'animCore', 'exports', 'wasmExports', 'bootstrap', 'wasmBytes', 'wasmModule']) {
     if (!OWN.call(options, key)) continue;
     if (options[key] === undefined || options[key] === null) continue;
-    boundAdapter = resolveAnimKernelAdapter(key === 'adapter' ? options[key] : { [key]: options[key] });
+    boundAdapter = resolveAnimKernelAdapter({ [key]: options[key] });
     if (boundAdapter !== null) break;
   }
   const entries = new Map();

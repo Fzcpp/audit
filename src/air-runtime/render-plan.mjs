@@ -616,9 +616,6 @@ import {
 } from '../air-contracts/style-side-tables-core.mjs';
 import { STYLE_V2_PAINT_WORD, getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
 import {
-  ANIM_KERNEL_ERROR,
-  ANIM_KERNEL_NAMESPACE,
-  AnimKernelAdapterError,
   createAnimTransitionRegistry,
   decodeRowOverrides,
   encodeKey1Keyframes,
@@ -9337,9 +9334,10 @@ function defaultTextRunProvider() {
 // Production animation/transition sampling runs through the unified core via
 // `anim-kernel-adapter.mjs`; the pure-JS `sampleAnimatedStyle` and
 // `createTransitionRegistryOracle` implementations are kept only as the test
-// oracle (parity tests import them from test files). No JS fallback: when
-// sampling is required and no CAP_ANIM core is injected the production path
-// throws a typed `AnimKernelAdapterError`.
+// oracle (parity tests import them from test files). No JS fallback: absent an
+// injected core, production sampling is inactive (static plans); an explicitly
+// injected core lacking CAP_ANIM fails closed with a typed
+// `AnimKernelAdapterError`.
 // ---------------------------------------------------------------------------
 
 let defaultAnimKernelAdapter = null;
@@ -9555,16 +9553,10 @@ export function buildRenderPlan(input = {}) {
   let animationRunningSampleCount = 0;
   const animationMetaTrack = input.__trackAnimationMeta !== false;
   function requirePlanAnimSession() {
-    if (planAnimKernelAdapter === null) {
-      throw new AnimKernelAdapterError(
-        'render-plan: production animation/transition sampling requires a unified core adapter with CAP_ANIM (inject input.animKernel/input.unifiedCore or call setAnimKernelAdapter; the JS sampler is a test oracle only)',
-        ANIM_KERNEL_ERROR.CORE_REQUIRED,
-        { namespace: ANIM_KERNEL_NAMESPACE, reason: 'core-required' },
-      );
-    }
     if (planAnimSession === null) planAnimSession = planAnimKernelAdapter.createSession();
     return planAnimSession;
-  }  function planAnimUst1WordsFor(tables) {
+  }
+  function planAnimUst1WordsFor(tables) {
     if (tables !== null && typeof tables === 'object' && planAnimUst1Cache.has(tables)) {
       return planAnimUst1Cache.get(tables);
     }
