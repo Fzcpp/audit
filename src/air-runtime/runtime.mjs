@@ -3410,6 +3410,12 @@ export function createAirRuntime(deps) {
   // nodes collectable). Compared at frame entry so a text-content change invalidates
   // layout/glyph paint even when no dirty record was queued for it.
   let textContentSnapshot = new WeakMap();
+  // M50: number of [node, text] pair slots in the committed snapshot; when a scan
+  // matches the snapshot pairwise and has the same count, the snapshot is identical
+  // and the commit rebuild can be skipped. M50-r1: that shortcut is only sound for
+  // duplicate-free scans — a WeakMap collapses duplicate node refs, so a duplicate
+  // scan always reports `differs` and commits (see promoteChangedTextNodes).
+  let textContentEntryCount = 0;
   let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
   let layoutMap = null;
   const layoutOfFromDeps = typeof deps.layoutOf === 'function';
@@ -3679,26 +3685,42 @@ export function createAirRuntime(deps) {
   // Bounded/cycle-safe like layoutBoxes()'s subtree walk. M25: the walk reuses an
   // instance-scoped stack/seen scratch that is cleared before returning so a scan
   // on every clean frame does not allocate (or retain) a fresh Set/stack per frame;
-  // a nested scan falls back to fresh locals.
+  // a nested scan falls back to fresh locals. M50: text nodes are leaves in this
+  // walk, so they are recorded per occurrence without an element visited-set probe
+  // (the DFS order and the element cycle guard are unchanged); recording per
+  // occurrence preserves the pre-M50 entry sequence for duplicate refs.
+  // M50-r1: `scanTextContents.hasDuplicateTextRefs` reports whether the latest scan
+  // saw the same text-node identity twice. Real DOM/air-vnode trees keep a single
+  // parentNode per node, so this is synthetic-only; it exists so the commit skip in
+  // promoteChangedTextNodes can never mask a node-set change behind an equal count.
   const textScanStack = [];
   const textScanSeen = new Set();
+  const textScanTextSeen = new Set();
   let textScanInFlight = false;
   function scanTextContents() {
     const entries = [];
-    if (!root || typeof root !== 'object') return entries;
+    let hasDuplicateTextRefs = false;
+    if (!root || typeof root !== 'object') {
+      scanTextContents.hasDuplicateTextRefs = false;
+      return entries;
+    }
     let stack;
     let seen;
+    let textSeen;
     let ownsScratch = false;
     if (textScanInFlight) {
       stack = [root];
       seen = new Set();
+      textSeen = new Set();
     } else {
       textScanInFlight = true;
       ownsScratch = true;
       stack = textScanStack;
       seen = textScanSeen;
+      textSeen = textScanTextSeen;
       stack.length = 0;
       seen.clear();
+      textSeen.clear();
       stack.push(root);
     }
     try {
@@ -3706,12 +3728,15 @@ export function createAirRuntime(deps) {
       while (stack.length > 0 && guard <= 200000) {
         guard += 1;
         const node = stack.pop();
-        if (!node || typeof node !== 'object' || seen.has(node)) continue;
-        seen.add(node);
-        if (looksLikeTextNode(node)) {
+        if (!node || typeof node !== 'object') continue;
+        if (node.nodeType === 3 || node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE') {
+          if (textSeen.has(node)) hasDuplicateTextRefs = true;
+          else textSeen.add(node);
           entries.push(node, nodeTextContent(node));
           continue;
         }
+        if (seen.has(node)) continue;
+        seen.add(node);
         const children = childNodesOf(node);
         if (children) {
           for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
@@ -3721,16 +3746,23 @@ export function createAirRuntime(deps) {
       if (ownsScratch) {
         stack.length = 0;
         seen.clear();
+        textSeen.clear();
         textScanInFlight = false;
       }
     }
+    // One flag slot shared by every caller: promoteChangedTextNodes runs right
+    // after its own scan, so the nested-scan fallback cannot leak a stale value
+    // into a later frame (each scan overwrites it before returning).
+    scanTextContents.hasDuplicateTextRefs = hasDuplicateTextRefs;
     return entries;
   }
+  scanTextContents.hasDuplicateTextRefs = false;
 
   function commitTextContents(entries) {
     const next = new WeakMap();
     for (let i = 0; i + 1 < entries.length; i += 2) next.set(entries[i], entries[i + 1]);
     textContentSnapshot = next;
+    textContentEntryCount = entries.length;
   }
 
   // M1275: text content participates in the frame's dirty/memoization check. When a
@@ -3741,13 +3773,27 @@ export function createAirRuntime(deps) {
   // dirty hint and layout caches keyed on style/rect cannot serve stale glyph runs,
   // widths or centered x. Unchanged text nodes (and unrelated branches) add nothing,
   // so the clean-frame shortcut and paint-only render-only path stay intact.
+  // M50: returns true when the scanned pairs differ from the committed snapshot (a
+  // commit is required), false when the snapshot already matches exactly (same node
+  // set and texts), letting the frame skip rebuilding the WeakMap.
+  // M50-r1: a scan with duplicate text-node identities always differs. The WeakMap
+  // snapshot collapses duplicates to one key, so the equal-count + pairwise check
+  // alone could skip the commit after the node set changed behind an equal entry
+  // count (e.g. [A, B] -> [A, A] -> [A, B] with no dirty record on the silent
+  // frame), leaving a stale key for the re-added node. Forcing `differs` commits
+  // the duplicate scan's collapsed snapshot; duplicate entries stay idempotent in
+  // the WeakMap and in the dirtyNodes Map, so promoting them is a no-op.
   function promoteChangedTextNodes(frameTextEntries) {
-    if (!hasRenderedOnce || fullResolve) return false;
+    const eligible = hasRenderedOnce && !fullResolve;
     let changed = false;
+    let differs = scanTextContents.hasDuplicateTextRefs
+      || frameTextEntries.length !== textContentEntryCount;
     for (let i = 0; i + 1 < frameTextEntries.length; i += 2) {
       const node = frameTextEntries[i];
       const text = frameTextEntries[i + 1];
       if (textContentSnapshot.get(node) === text) continue;
+      differs = true;
+      if (!eligible) continue;
       changed = true;
       if (!dirtyNodes.has(node)) dirtyNodes.set(node, null);
     }
@@ -3755,7 +3801,7 @@ export function createAirRuntime(deps) {
       styleDirty = true;
       layoutDirty = true;
     }
-    return changed;
+    return differs;
   }
 
   function viewportMatchesCached(viewport) {
@@ -4208,7 +4254,7 @@ export function createAirRuntime(deps) {
       }
       flushDocumentDirty();
       const frameTextEntries = scanTextContents();
-      promoteChangedTextNodes(frameTextEntries);
+      const textSnapshotDiffers = promoteChangedTextNodes(frameTextEntries);
       const pending = fullResolve || styleDirty || layoutDirty || dirtyNodes.size > 0;
       if (!pending) {
         return {
@@ -4250,7 +4296,7 @@ export function createAirRuntime(deps) {
       styleDirty = false;
       layoutDirty = false;
       dirtyNodes.clear();
-      commitTextContents(frameTextEntries);
+      if (textSnapshotDiffers) commitTextContents(frameTextEntries);
       clearCachedPlan();
       renderOnlyDirty = true;
       renderOnlyGeneration += 1;
@@ -4278,7 +4324,7 @@ export function createAirRuntime(deps) {
       renderOnlyDirty = true;
     }
     const frameTextEntries = scanTextContents();
-    promoteChangedTextNodes(frameTextEntries);
+    const textSnapshotDiffers = promoteChangedTextNodes(frameTextEntries);
     if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
       // M670: while time-dependent animations exist (or an explicit `setKeyframes` change was
       // flagged), rebuild the render plan render-only (no style resolve / layout / text layout)
@@ -4826,9 +4872,14 @@ export function createAirRuntime(deps) {
       // plan-derived diagnostics mirrors (rendered runs / glyph count) are computed
       // on the build frame and reused instead of re-walking and re-sorting the plan
       // every render-only frame. A plan rebuild recomputes and refreshes them.
+      // M50: the plan-derived counts (`drawnBoxes`, `drawnTextRuns`, `drawnGlyphs`,
+      // `renderedRuns`) persist in the collector until replaced and are identical for
+      // a reused plan, so a reuse frame only refreshes the per-frame `drawCalls` (and
+      // alpha ratio when reported) instead of re-sanitizing the whole run list.
+      const planCountsPersisted = reuseCachedPlan && cachedPlanRenderedRuns !== null;
       let renderedRuns;
       let drawnGlyphs;
-      if (reuseCachedPlan && cachedPlanRenderedRuns !== null) {
+      if (planCountsPersisted) {
         renderedRuns = cachedPlanRenderedRuns;
         drawnGlyphs = cachedPlanDrawnGlyphs;
       } else {
@@ -4841,13 +4892,15 @@ export function createAirRuntime(deps) {
       }
       // M25: one setCounts call per frame (the previous split call re-sanitized the
       // stored renderedRuns inside getCounts for every frame carrying an alpha ratio).
-      const frameCounts = {
-        drawnBoxes: plan.boxes.length,
-        drawnTextRuns: plan.textRuns.length,
-        drawnGlyphs,
-        drawCalls,
-        renderedRuns,
-      };
+      const frameCounts = planCountsPersisted
+        ? { drawCalls }
+        : {
+          drawnBoxes: plan.boxes.length,
+          drawnTextRuns: plan.textRuns.length,
+          drawnGlyphs,
+          drawCalls,
+          renderedRuns,
+        };
       if (drawStats && typeof drawStats.nonBlankAlphaRatio === 'number' && Number.isFinite(drawStats.nonBlankAlphaRatio)) {
         frameCounts.nonBlankAlphaRatio = drawStats.nonBlankAlphaRatio;
       }
@@ -4896,7 +4949,7 @@ export function createAirRuntime(deps) {
       layoutDirty = false;
       if (renderOnlyGeneration === frameRenderOnlyGeneration) renderOnlyDirty = false;
       dirtyNodes.clear();
-      commitTextContents(frameTextEntries);
+      if (textSnapshotDiffers) commitTextContents(frameTextEntries);
       phase = 'publish';
       diagnostics.publish();
       return {
@@ -5013,6 +5066,7 @@ export function createAirRuntime(deps) {
     layoutOfExternal = layoutOfFromDeps;
     dirtyNodes.clear();
     textContentSnapshot = new WeakMap();
+    textContentEntryCount = 0;
     // M874: clear sticky side-band / scroll feed on unmount so a re-init
     // starts from a clean static paint.
     stickyMetaMap = null;
