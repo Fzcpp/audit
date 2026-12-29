@@ -47,7 +47,7 @@ use crate::layout::CompiledStyle;
 use crate::style::{style_from_typed_words, TypedStyleError, TYPED_STYLE_STRIDE_WORDS};
 use crate::v2_tree::{
     merge_touched_ranges, validate_and_build, V2OwnedTreeColumns, V2TreeError, V2TreeOptions,
-    V2ValidatedTree, NONE_TEXT_RUN,
+    V2ValidatedTree, V2_KNOWN_FLAGS_MASK, NONE_TEXT_RUN,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -804,12 +804,242 @@ impl V2Session {
         Ok(self.session_generation)
     }
 
+    /// 仅 `node_patches` 的增量快路径（无结构/样式表/文本表变化）。
+    ///
+    /// 与通用路径逐位等价：只保存被触及行的撤销快照（touched-row undo），按顺序应用补丁后
+    /// 只校验这些行的树级不变量（顺序同 `validate_and_build`：flags → 固有尺寸 → 跨度 →
+    /// `style_id`，再按 `validate_candidate` 校验 `text_run_id` 界），再只对内容确实改变的
+    /// 行推进 `node_gen` 并把其子树区间与旧 `pending_touched` 合并。任何失败按撤销快照逐位
+    /// 恢复；不克隆/重建树、样式表、`external_to_row` 或 `row_output_gen`。含 `parent_index`
+    /// 或 `external_node_id` 补丁、`replace_tree`、追加/删除、样式更新或 `text_run_count`
+    /// 变化的增量不进入此路径（调用方回退通用全量校验路径）。
+    fn apply_patch_only_delta(&mut self, patches: &[V2NodePatch]) -> Result<u64, V2SessionError> {
+        struct RowSnapshot {
+            row: usize,
+            parent_index: i32,
+            style_id: u32,
+            flags: u32,
+            text_run_id: u32,
+            intrinsic_w: f32,
+            intrinsic_h: f32,
+            col_span: u16,
+            row_span: u16,
+            external_node_id: u32,
+        }
+
+        let node_count = self.columns.parent_index.len();
+        let mut targets: Vec<usize> = Vec::with_capacity(patches.len());
+        for patch in patches {
+            let row = match patch.selector {
+                V2RowSelector::Row(row) => {
+                    if row as usize >= node_count {
+                        return Err(V2SessionError::RowOutOfRange { row, node_count });
+                    }
+                    row as usize
+                }
+                V2RowSelector::External(external_node_id) => {
+                    match self.external_to_row.get(&external_node_id).copied() {
+                        Some(row) => row as usize,
+                        None => {
+                            return Err(V2SessionError::UnknownExternalNodeId {
+                                external_node_id,
+                            })
+                        }
+                    }
+                }
+            };
+            targets.push(row);
+        }
+
+        let mut unique_targets = targets.clone();
+        unique_targets.sort_unstable();
+        unique_targets.dedup();
+        let mut undo: Vec<RowSnapshot> = Vec::with_capacity(unique_targets.len());
+        for &row in &unique_targets {
+            undo.push(RowSnapshot {
+                row,
+                parent_index: self.columns.parent_index[row],
+                style_id: self.columns.style_id[row],
+                flags: self.columns.flags[row],
+                text_run_id: self.columns.text_run_id[row],
+                intrinsic_w: self.columns.intrinsic_w[row],
+                intrinsic_h: self.columns.intrinsic_h[row],
+                col_span: self.columns.col_span[row],
+                row_span: self.columns.row_span[row],
+                external_node_id: self.columns.external_node_id[row],
+            });
+        }
+        let restore = |columns: &mut V2OwnedTreeColumns, undo: &[RowSnapshot]| {
+            for snapshot in undo {
+                let row = snapshot.row;
+                columns.parent_index[row] = snapshot.parent_index;
+                columns.style_id[row] = snapshot.style_id;
+                columns.flags[row] = snapshot.flags;
+                columns.text_run_id[row] = snapshot.text_run_id;
+                columns.intrinsic_w[row] = snapshot.intrinsic_w;
+                columns.intrinsic_h[row] = snapshot.intrinsic_h;
+                columns.col_span[row] = snapshot.col_span;
+                columns.row_span[row] = snapshot.row_span;
+                columns.external_node_id[row] = snapshot.external_node_id;
+            }
+        };
+
+        for (patch, &row) in patches.iter().zip(targets.iter()) {
+            if let Some(value) = patch.style_id {
+                self.columns.style_id[row] = value;
+            }
+            if let Some(value) = patch.flags {
+                self.columns.flags[row] = value;
+            }
+            if let Some(value) = patch.text_run_id {
+                self.columns.text_run_id[row] = value;
+            }
+            if let Some(value) = patch.intrinsic_w {
+                self.columns.intrinsic_w[row] = value;
+            }
+            if let Some(value) = patch.intrinsic_h {
+                self.columns.intrinsic_h[row] = value;
+            }
+            if let Some(value) = patch.col_span {
+                self.columns.col_span[row] = value;
+            }
+            if let Some(value) = patch.row_span {
+                self.columns.row_span[row] = value;
+            }
+        }
+
+        let style_count = self.styles.len();
+        for snapshot in &undo {
+            let row = snapshot.row;
+            let flags = self.columns.flags[row];
+            let unknown = flags & !V2_KNOWN_FLAGS_MASK;
+            if unknown != 0 {
+                restore(&mut self.columns, &undo);
+                return Err(V2SessionError::Tree(V2TreeError::UnknownFlags {
+                    node: row,
+                    bits: unknown,
+                }));
+            }
+            let intrinsic_w = self.columns.intrinsic_w[row];
+            let intrinsic_h = self.columns.intrinsic_h[row];
+            if !intrinsic_w.is_finite() || !intrinsic_h.is_finite() {
+                restore(&mut self.columns, &undo);
+                return Err(V2SessionError::Tree(V2TreeError::NonFiniteIntrinsic {
+                    node: row,
+                }));
+            }
+            if intrinsic_w < 0.0 || intrinsic_h < 0.0 {
+                restore(&mut self.columns, &undo);
+                return Err(V2SessionError::Tree(V2TreeError::NegativeIntrinsic {
+                    node: row,
+                }));
+            }
+            let col_span = self.columns.col_span[row];
+            let row_span = self.columns.row_span[row];
+            if col_span == 0 || row_span == 0 {
+                restore(&mut self.columns, &undo);
+                return Err(V2SessionError::Tree(V2TreeError::InvalidSpan {
+                    node: row,
+                    col_span,
+                    row_span,
+                }));
+            }
+            let style_id = self.columns.style_id[row];
+            if u64::from(style_id) >= style_count as u64 {
+                restore(&mut self.columns, &undo);
+                return Err(V2SessionError::Tree(V2TreeError::StyleIdOutOfRange {
+                    node: row,
+                    style_id,
+                    style_count,
+                }));
+            }
+        }
+        let text_run_count = self.text_run_count;
+        for snapshot in &undo {
+            let row = snapshot.row;
+            let text_run_id = self.columns.text_run_id[row];
+            if text_run_id != NONE_TEXT_RUN && text_run_id >= text_run_count {
+                restore(&mut self.columns, &undo);
+                return Err(V2SessionError::TextRunIdOutOfRange {
+                    node: row,
+                    text_run_id,
+                    text_run_count,
+                });
+            }
+        }
+
+        let mut changed_rows: Vec<u32> = Vec::new();
+        for snapshot in &undo {
+            let row = snapshot.row;
+            let changed = snapshot.parent_index != self.columns.parent_index[row]
+                || snapshot.style_id != self.columns.style_id[row]
+                || snapshot.flags != self.columns.flags[row]
+                || snapshot.text_run_id != self.columns.text_run_id[row]
+                || snapshot.intrinsic_w.to_bits() != self.columns.intrinsic_w[row].to_bits()
+                || snapshot.intrinsic_h.to_bits() != self.columns.intrinsic_h[row].to_bits()
+                || snapshot.col_span != self.columns.col_span[row]
+                || snapshot.row_span != self.columns.row_span[row]
+                || snapshot.external_node_id != self.columns.external_node_id[row];
+            if changed {
+                changed_rows.push(row as u32);
+            }
+        }
+        if changed_rows.is_empty() {
+            self.session_generation += 1;
+            return Ok(self.session_generation);
+        }
+        let merged_pending = {
+            let mut dirty_roots: Vec<u32> = Vec::with_capacity(changed_rows.len());
+            dirty_roots.extend_from_slice(&changed_rows);
+            for &(start, end) in &self.pending_touched {
+                for position in start as usize..end as usize {
+                    dirty_roots.push(self.tree.preorder_row(position));
+                }
+            }
+            match merge_touched_ranges(&dirty_roots, &self.tree) {
+                Ok(merged) => merged,
+                Err(error) => {
+                    restore(&mut self.columns, &undo);
+                    return Err(error.into());
+                }
+            }
+        };
+
+        // ---- Commit: no fallible operations below this line ----
+        for &row in &changed_rows {
+            let index = row as usize;
+            self.node_gen[index] = self.node_gen[index].saturating_add(1);
+        }
+        self.pending_touched = merged_pending;
+        self.session_generation += 1;
+        Ok(self.session_generation)
+    }
+
     /// 应用节点/样式/文本增量，原子提交；返回提交后的 `session_generation`。
     ///
-    /// 候选状态在局部副本上完成全部构建与校验（详见 [`V2SessionDelta`] 文档的顺序），
-    /// 任何失败返回 `Err` 且 `self` 逐位不变；全部通过后一次提交并重算变化行、
-    /// `node_gen`、`pending_touched`。
+    /// 仅 `node_patches`（无结构/样式表/文本表变化）的增量走 [`Self::apply_patch_only_delta`]
+    /// 快路径（touched-row undo 快照，不克隆列/样式表、不重建树索引）；其余增量在局部副本上
+    /// 完成全部构建与校验（详见 [`V2SessionDelta`] 文档的顺序）。任何失败返回 `Err` 且 `self`
+    /// 逐位不变；全部通过后一次提交并重算变化行、`node_gen`、`pending_touched`。
     pub fn apply_delta(&mut self, delta: V2SessionDelta) -> Result<u64, V2SessionError> {
+        // 快路径准入：仅非结构、非样式表、非文本表行数变化的节点列补丁（空会话回退通用路径
+        // 以保留 EmptyTree 等全量校验语义）。
+        let patch_only = self.node_count() > 0
+            && delta.replace_tree.is_none()
+            && delta.append_rows.is_empty()
+            && delta.remove_rows.is_empty()
+            && delta.style_updates.is_empty()
+            && delta
+                .text_run_count
+                .map_or(true, |count| count == self.text_run_count)
+            && delta
+                .node_patches
+                .iter()
+                .all(|patch| patch.parent_index.is_none() && patch.external_node_id.is_none());
+        if patch_only {
+            return self.apply_patch_only_delta(&delta.node_patches);
+        }
+
         // ---- Candidate tree columns (local until commit) ----
         let mut cand_cols = match delta.replace_tree {
             Some(cols) => cols,
@@ -865,9 +1095,23 @@ impl V2Session {
         apply_removals(&mut cand_cols, &delta.remove_rows)?;
 
         // ---- Candidate style table (local until commit) ----
-        let mut cand_styles = self.styles.clone();
-        let mut cand_words = self.style_raw_words.clone();
-        let mut cand_gen = self.style_gen.clone();
+        // 无样式更新的增量不克隆已解码样式表（O(styles) CompiledStyle + 128-word 记录）。
+        let has_style_updates = !delta.style_updates.is_empty();
+        let mut cand_styles = if has_style_updates {
+            self.styles.clone()
+        } else {
+            Vec::new()
+        };
+        let mut cand_words = if has_style_updates {
+            self.style_raw_words.clone()
+        } else {
+            Vec::new()
+        };
+        let mut cand_gen = if has_style_updates {
+            self.style_gen.clone()
+        } else {
+            Vec::new()
+        };
         for (style_id, words) in &delta.style_updates {
             let id = *style_id as usize;
             if id > cand_gen.len() {
@@ -903,7 +1147,12 @@ impl V2Session {
         }
 
         let text_run_count = delta.text_run_count.unwrap_or(self.text_run_count);
-        let tree = validate_candidate(&cand_cols, cand_styles.len(), text_run_count)?;
+        let style_count = if has_style_updates {
+            cand_styles.len()
+        } else {
+            self.styles.len()
+        };
+        let tree = validate_candidate(&cand_cols, style_count, text_run_count)?;
         let new_external_to_row = build_external_to_row(&cand_cols);
         let forced = structural_dirty_mask(
             &self.columns,
@@ -916,7 +1165,11 @@ impl V2Session {
             &self.node_gen,
             &self.style_gen,
             &cand_cols,
-            &cand_gen,
+            if has_style_updates {
+                &cand_gen
+            } else {
+                &self.style_gen
+            },
             &forced,
         );
         let pending_touched = compute_pending_touched(
@@ -938,9 +1191,11 @@ impl V2Session {
         self.node_gen = node_gen;
         self.row_output_gen = row_output_gen;
         self.external_to_row = new_external_to_row;
-        self.styles = cand_styles;
-        self.style_raw_words = cand_words;
-        self.style_gen = cand_gen;
+        if has_style_updates {
+            self.styles = cand_styles;
+            self.style_raw_words = cand_words;
+            self.style_gen = cand_gen;
+        }
         self.text_run_count = text_run_count;
         self.pending_touched = pending_touched;
         self.session_generation += 1;
@@ -3425,5 +3680,285 @@ mod tests {
             vec![100, 101, 103],
             "row 3 shifts to row 2 after removing leaf row 2"
         );
+    }
+
+    fn style_table_of(session: &V2Session) -> Vec<Vec<u32>> {
+        session
+            .style_raw_words_flat()
+            .chunks(TYPED_STYLE_STRIDE_WORDS)
+            .map(|chunk| chunk.to_vec())
+            .collect()
+    }
+
+    fn apply_patch_to_columns(columns: &mut V2OwnedTreeColumns, patch: &V2NodePatch) {
+        let row = match patch.selector {
+            V2RowSelector::Row(row) => row as usize,
+            V2RowSelector::External(external) => columns
+                .external_node_id
+                .iter()
+                .position(|&value| value == external)
+                .expect("external id present in oracle columns"),
+        };
+        if let Some(value) = patch.style_id {
+            columns.style_id[row] = value;
+        }
+        if let Some(value) = patch.flags {
+            columns.flags[row] = value;
+        }
+        if let Some(value) = patch.text_run_id {
+            columns.text_run_id[row] = value;
+        }
+        if let Some(value) = patch.intrinsic_w {
+            columns.intrinsic_w[row] = value;
+        }
+        if let Some(value) = patch.intrinsic_h {
+            columns.intrinsic_h[row] = value;
+        }
+        if let Some(value) = patch.col_span {
+            columns.col_span[row] = value;
+        }
+        if let Some(value) = patch.row_span {
+            columns.row_span[row] = value;
+        }
+    }
+
+    #[test]
+    fn apply_delta_patch_fast_path_matches_set_full_tree_oracle() {
+        let mut session = baseline_session();
+        let mut oracle = session.clone();
+        let before_columns = session.columns().clone();
+        let styles = style_table_of(&session);
+
+        let delta = V2SessionDelta {
+            node_patches: vec![
+                V2NodePatch::at_external(103)
+                    .with_intrinsic(33.0, 44.0)
+                    .with_text_run_id(1)
+                    .with_row_span(2),
+                V2NodePatch::at_row(2)
+                    .with_col_span(3)
+                    .with_flags(V2NodeFlags::FIXED)
+                    .with_style_id(0),
+                // 同一行重复补丁：后者覆盖前者。
+                V2NodePatch::at_row(2).with_col_span(1),
+                // -0.0 与 +0.0 位模式不同：按列变化推进 node_gen（非负仍合法）。
+                V2NodePatch::at_row(1).with_intrinsic_w(-0.0),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(session.apply_delta(delta).unwrap(), 2);
+
+        let mut expected_columns = before_columns;
+        expected_columns.intrinsic_w[3] = 33.0;
+        expected_columns.intrinsic_h[3] = 44.0;
+        expected_columns.text_run_id[3] = 1;
+        expected_columns.row_span[3] = 2;
+        expected_columns.col_span[2] = 1;
+        expected_columns.flags[2] = V2NodeFlags::FIXED;
+        expected_columns.style_id[2] = 0;
+        expected_columns.intrinsic_w[1] = -0.0;
+        assert_eq!(
+            oracle
+                .set_full_tree(V2SessionInput {
+                    columns: expected_columns.clone(),
+                    styles,
+                    text_run_count: 4,
+                })
+                .unwrap(),
+            2
+        );
+
+        assert_eq!(session.columns(), &expected_columns);
+        assert_eq!(session.node_gen(), &[1, 2, 2, 2]);
+        assert_eq!(session.pending_touched(), oracle.pending_touched());
+        assert_eq!(session.pending_touched(), &[(1, 4)]);
+        assert_eq!(session.serialize_state_hash(), oracle.serialize_state_hash());
+        assert_eq!(session.node_gen(), oracle.node_gen());
+        assert_eq!(session.row_output_gen(), oracle.row_output_gen());
+        assert_eq!(session.style_gen(), oracle.style_gen());
+        assert_eq!(session.session_generation(), oracle.session_generation());
+
+        let plan = session.relayout_begin(&[], 800.0, 600.0, 0.0, 0.0).unwrap();
+        let oracle_plan = oracle.relayout_begin(&[], 800.0, 600.0, 0.0, 0.0).unwrap();
+        assert_eq!(plan.touched_subtree_ranges, oracle_plan.touched_subtree_ranges);
+        assert_eq!(
+            plan.touched_rows().collect::<Vec<_>>(),
+            oracle_plan.touched_rows().collect::<Vec<_>>()
+        );
+        assert_eq!(plan.touched_rows().collect::<Vec<_>>(), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn apply_delta_patch_fast_path_sequence_and_noop_match_oracle() {
+        let mut session = baseline_session();
+        let mut oracle = session.clone();
+        let steps: Vec<V2SessionDelta> = vec![
+            // no-op 补丁（值与原值相同）：代数推进，但 node_gen / pending_touched 不变。
+            V2SessionDelta {
+                node_patches: vec![V2NodePatch::at_row(1)
+                    .with_style_id(1)
+                    .with_intrinsic(0.0, 0.0)],
+                ..Default::default()
+            },
+            V2SessionDelta {
+                node_patches: vec![V2NodePatch::at_row(3).with_text_run_id(0)],
+                ..Default::default()
+            },
+            V2SessionDelta {
+                node_patches: vec![
+                    V2NodePatch::at_row(3).with_flags(V2NodeFlags::HAS_TEXT | V2NodeFlags::FIXED),
+                    V2NodePatch::at_row(2).with_intrinsic(7.0, 8.0),
+                ],
+                ..Default::default()
+            },
+            // 值等于原值（col_span 原本就是 2）：no-op，且不清空累积 pending。
+            V2SessionDelta {
+                node_patches: vec![V2NodePatch::at_external(102).with_col_span(2)],
+                ..Default::default()
+            },
+            V2SessionDelta {
+                node_patches: vec![V2NodePatch::at_row(2).with_col_span(3)],
+                ..Default::default()
+            },
+        ];
+        let mut expected_generation = 1u64;
+        for (step, delta) in steps.into_iter().enumerate() {
+            expected_generation += 1;
+            let mut expected_columns = oracle.columns().clone();
+            for patch in &delta.node_patches {
+                apply_patch_to_columns(&mut expected_columns, patch);
+            }
+            let styles = style_table_of(&oracle);
+            let text_run_count = oracle.text_run_count();
+            assert_eq!(session.apply_delta(delta).unwrap(), expected_generation, "step {step}");
+            assert_eq!(
+                oracle
+                    .set_full_tree(V2SessionInput {
+                        columns: expected_columns,
+                        styles,
+                        text_run_count,
+                    })
+                    .unwrap(),
+                expected_generation,
+                "oracle step {step}"
+            );
+            assert_eq!(
+                session.serialize_state_hash(),
+                oracle.serialize_state_hash(),
+                "fast path state hash must equal set_full_tree oracle at step {step}"
+            );
+            assert_eq!(session.columns(), oracle.columns(), "columns at step {step}");
+            assert_eq!(session.node_gen(), oracle.node_gen(), "node_gen at step {step}");
+            assert_eq!(
+                session.pending_touched(),
+                oracle.pending_touched(),
+                "pending_touched at step {step}"
+            );
+            assert_eq!(
+                session.row_output_gen(),
+                oracle.row_output_gen(),
+                "row_output_gen at step {step}"
+            );
+            assert_eq!(session.style_gen(), oracle.style_gen(), "style_gen at step {step}");
+        }
+        // 第 0/3 步 no-op 不推 node_gen；row 3 在步骤 1、2 各 +1，row 2 在步骤 2、4 各 +1。
+        assert_eq!(session.node_gen(), &[1, 1, 3, 3]);
+    }
+
+    #[test]
+    fn apply_delta_patch_fast_path_rolls_back_touched_rows_on_error() {
+        let mut session = baseline_session();
+        let before = session.clone();
+        let hash = session.serialize_state_hash();
+
+        // 同一笔里前两条合法补丁已写入候选，第三条非法 → 全部 touched 行按快照恢复。
+        assert_delta_rejected(
+            &mut session,
+            &before,
+            hash,
+            V2SessionDelta {
+                node_patches: vec![
+                    V2NodePatch::at_row(1).with_intrinsic(12.0, 13.0),
+                    V2NodePatch::at_row(2).with_flags(V2NodeFlags::FIXED),
+                    V2NodePatch::at_row(3).with_flags(1 << 12),
+                ],
+                ..Default::default()
+            },
+            |error| {
+                matches!(
+                    error,
+                    V2SessionError::Tree(V2TreeError::UnknownFlags {
+                        node: 3,
+                        bits: 0x1000
+                    })
+                )
+            },
+        );
+
+        // 同一行先后两次补丁（先合法后非法）：恢复到触及前快照（col_span 2）。
+        assert_delta_rejected(
+            &mut session,
+            &before,
+            hash,
+            V2SessionDelta {
+                node_patches: vec![
+                    V2NodePatch::at_row(2).with_col_span(3),
+                    V2NodePatch::at_row(2).with_col_span(0),
+                ],
+                ..Default::default()
+            },
+            |error| {
+                matches!(
+                    error,
+                    V2SessionError::Tree(V2TreeError::InvalidSpan {
+                        node: 2,
+                        col_span: 0,
+                        row_span: 1
+                    })
+                )
+            },
+        );
+
+        // 错误顺序与通用路径一致：validate_and_build（行号升序的 style_id 校验）先于
+        // text_run_id 校验，行号小的 text_run_id 越界不掩盖行号大的 style_id 越界。
+        let style_and_text_delta = V2SessionDelta {
+            node_patches: vec![
+                V2NodePatch::at_row(1).with_text_run_id(9),
+                V2NodePatch::at_row(2).with_style_id(99),
+            ],
+            ..Default::default()
+        };
+        assert_delta_rejected(&mut session, &before, hash, style_and_text_delta, |error| {
+            matches!(
+                error,
+                V2SessionError::Tree(V2TreeError::StyleIdOutOfRange {
+                    node: 2,
+                    style_id: 99,
+                    style_count: 3
+                })
+            )
+        });
+        let mut oracle_columns = before.columns().clone();
+        oracle_columns.text_run_id[1] = 9;
+        oracle_columns.style_id[2] = 99;
+        let mut oracle = before.clone();
+        let oracle_error = oracle
+            .apply_delta(V2SessionDelta {
+                replace_tree: Some(oracle_columns),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(
+            oracle_error,
+            V2SessionError::Tree(V2TreeError::StyleIdOutOfRange {
+                node: 2,
+                style_id: 99,
+                style_count: 3
+            })
+        ));
+
+        assert_eq!(session.session_generation(), 1);
+        assert_eq!(session.serialize_state_hash(), hash);
+        assert!(session == before);
     }
 }

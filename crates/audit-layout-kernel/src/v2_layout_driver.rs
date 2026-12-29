@@ -315,13 +315,15 @@ pub(crate) struct StyleSyncStats {
 /// ABI v2 typed StyleTable 解码缓存。
 ///
 /// 调用方持有已编译样式槽（`0..style_count` 对应基础 StyleTable）；本结构只保存每个
-/// style_id 上次解码的 `(style_gen, 128-word 内容哈希)` 与累计解码计数。缓存键同时包含
-/// `style_gen` 与记录哈希：同一会话无变化提交直接复用；两个不同会话 gen 相同但记录不同
-/// 也不会误复用。
+/// style_id 上次解码的 `(style_gen, 128-word 内容哈希, 侧表内容哈希)` 与累计解码计数。缓存键
+/// 同时包含 `style_gen`、记录哈希与侧表哈希：同一会话无变化提交直接复用；两个不同会话 gen
+/// 相同但记录不同也不会误复用；侧表仅部分 style 变化时只重解码内容改变的 style_id。
 #[derive(Clone, Debug, Default)]
 pub(crate) struct V2StyleTableCache {
     gens: Vec<u64>,
     hashes: Vec<u64>,
+    side_hashes: Vec<u64>,
+    last_decoded_ids: Vec<u32>,
     decode_count: u64,
 }
 
@@ -350,10 +352,22 @@ impl V2StyleTableCache {
         &self.hashes
     }
 
+    /// 当前已同步的各 style_id 侧表内容哈希（与输入表对齐）。
+    pub(crate) fn style_side_hashes(&self) -> &[u64] {
+        &self.side_hashes
+    }
+
+    /// 最近一次成功 `sync` 实际重解码的 style_id（升序，空表示全部缓存命中）。
+    pub(crate) fn decoded_ids(&self) -> &[u32] {
+        &self.last_decoded_ids
+    }
+
     /// 丢弃解码缓存（侧表内容变化时强制下一次 `sync` 按新覆盖重解码全部 style）。
     pub(crate) fn clear(&mut self) {
         self.gens.clear();
         self.hashes.clear();
+        self.side_hashes.clear();
+        self.last_decoded_ids.clear();
     }
 
     /// 同步基础样式到 `styles[0..style_gens.len()]`。
@@ -388,7 +402,9 @@ impl V2StyleTableCache {
         debug_assert!(styles.len() >= self.gens.len());
 
         let mut hashes: Vec<u64> = Vec::with_capacity(style_count);
+        let mut side_hashes: Vec<u64> = Vec::with_capacity(style_count);
         let mut pending: Vec<(usize, CompiledStyle)> = Vec::new();
+        let mut decoded_ids: Vec<u32> = Vec::new();
         let mut decoded = 0u32;
         let mut reused = 0u32;
         for id in 0..style_count {
@@ -396,10 +412,14 @@ impl V2StyleTableCache {
             let words = &flat_words[start..start + TYPED_STYLE_STRIDE_WORDS];
             let hash = hash_style_words(words);
             hashes.push(hash);
+            let side_hash = side_tables.style_hash(id as u32);
+            side_hashes.push(side_hash);
             let cached = id < self.gens.len()
                 && id < styles.len()
                 && self.gens[id] == style_gens[id]
-                && self.hashes[id] == hash;
+                && self.hashes[id] == hash
+                && id < self.side_hashes.len()
+                && self.side_hashes[id] == side_hash;
             if cached {
                 reused += 1;
             } else {
@@ -413,6 +433,7 @@ impl V2StyleTableCache {
                     source,
                 })?;
                 pending.push((id, compiled));
+                decoded_ids.push(id as u32);
                 decoded += 1;
             }
         }
@@ -427,6 +448,8 @@ impl V2StyleTableCache {
         }
         self.gens = style_gens.to_vec();
         self.hashes = hashes;
+        self.side_hashes = side_hashes;
+        self.last_decoded_ids = decoded_ids;
         self.decode_count = self.decode_count.saturating_add(u64::from(decoded));
         Ok(StyleSyncStats { decoded, reused })
     }
@@ -846,6 +869,21 @@ fn style_signature_match(
         && previous_hashes.get(index) == current_hashes.get(index)
 }
 
+/// 脏行推导用的完整样式签名：基础样式 `(style_gen, 记录哈希)` 或该 style 的侧表内容哈希
+/// 任一变化即视为行样式改变（侧表变化不推进 `style_gen`，必须靠侧表哈希单独标脏）。
+fn style_signature_match_with_side(
+    previous_gens: &[u64],
+    previous_hashes: &[u64],
+    previous_side_hashes: &[u64],
+    current_gens: &[u64],
+    current_hashes: &[u64],
+    current_side_hashes: &[u64],
+    style_id: u32,
+) -> bool {
+    style_signature_match(previous_gens, previous_hashes, current_gens, current_hashes, style_id)
+        && previous_side_hashes.get(style_id as usize) == current_side_hashes.get(style_id as usize)
+}
+
 // ---------------------------------------------------------------------------
 // Driver
 // ---------------------------------------------------------------------------
@@ -861,8 +899,10 @@ fn style_signature_match(
 /// 时两个新会话的 `node_gen` 都从 1 开始，因此增量分支还做**血缘碰撞检测**：若某行
 /// `node_gen` 与上次相同、但该行 9 列或引用 style 的 `(style_gen, 记录哈希)` 与上次不同，
 /// 则判定上次运行来自别的会话状态并强制全量失效（全脏行 + 清空引擎缓存/scratch；
-/// 已解码样式缓存保留）。结构边变化（parent_index 改写）还会显式标脏旧父行。输出仍是
-/// 每次引擎求值后的全量最新行（`out_boxes` 逐槽位提取），不手写局部盒缓存。
+/// 已解码样式缓存保留）。结构边变化（parent_index 改写）还会显式标脏旧父行。侧表变化各
+/// style 独立：只有内容哈希改变的 style_id 重新解码，引用这些样式（或受 flags 覆盖）的行
+/// 在增量分支按侧表哈希差异标脏，其余行与引擎缓存继续复用。输出仍是每次引擎求值后的
+/// 全量最新行（`out_boxes` 逐槽位提取），不手写局部盒缓存。
 pub struct V2LayoutDriver {
     style_cache: V2StyleTableCache,
     /// 当前生效的 ABI v2 侧表（grid/table/display 覆盖）；驱动解码样式时按 style_id 合并。
@@ -881,9 +921,10 @@ pub struct V2LayoutDriver {
     last_node_gen: Vec<u64>,
     /// 上次成功运行的 9 列快照（bit 比较），用于跨会话血缘碰撞与旧父行标脏。
     last_columns: V2OwnedTreeColumns,
-    /// 上次成功运行同步后的 StyleTable 签名 `(style_gen[], 记录哈希[])`。
+    /// 上次成功运行同步后的 StyleTable 签名 `(style_gen[], 记录哈希[], 侧表哈希[])`。
     last_style_gens: Vec<u64>,
     last_style_hashes: Vec<u64>,
+    last_style_side_hashes: Vec<u64>,
     last_text_inputs: Vec<Option<V2TextInput>>,
     layout_run_count: u64,
 }
@@ -911,6 +952,7 @@ impl V2LayoutDriver {
             last_columns: V2OwnedTreeColumns::default(),
             last_style_gens: Vec::new(),
             last_style_hashes: Vec::new(),
+            last_style_side_hashes: Vec::new(),
             last_text_inputs: Vec::new(),
             layout_run_count: 0,
         }
@@ -930,17 +972,59 @@ impl V2LayoutDriver {
         self.last_columns = V2OwnedTreeColumns::default();
         self.last_style_gens.clear();
         self.last_style_hashes.clear();
+        self.last_style_side_hashes.clear();
         self.last_text_inputs.clear();
     }
 
-    /// 更新 ABI v2 侧表；内容变化时丢弃已解码样式与引擎缓存，强制下一次 `run` 全量重排。
+    /// 更新 ABI v2 侧表；内容变化时按 style_id 粒度失效：不整体清空已解码样式缓存
+    /// （`V2StyleTableCache` 逐 style 比对侧表哈希，仅重解码变化 style），只丢弃受影响
+    /// style 的 flags 覆盖槽；引擎子树缓存与上次运行记录保留，下一次 `run` 的逐行样式
+    /// 签名（含侧表哈希）只把引用变化 style 的行及其祖先标脏。
     pub fn set_side_tables(&mut self, side_tables: &V2SideTables) {
         if *side_tables == self.side_tables {
             return;
         }
+        let changed = self.side_tables.changed_style_ids(side_tables);
         self.side_tables = side_tables.clone();
-        self.style_cache.clear();
-        self.reset();
+        self.drop_override_slots_for_styles(&changed);
+    }
+
+    /// 丢弃 `changed_style_ids` 的 flags 覆盖样式槽（其余覆盖槽按 `(style_id, variant)`
+    /// 升序重排，保持确定性下标），不触碰基础样式槽与 `style_cache`。
+    fn drop_override_slots_for_styles(&mut self, changed_style_ids: &[u32]) {
+        if changed_style_ids.is_empty() || self.override_map.is_empty() {
+            return;
+        }
+        let mut kept: Vec<((u32, u32), usize)> = Vec::new();
+        for (&key, &index) in &self.override_map {
+            if changed_style_ids.binary_search(&key.0).is_err() {
+                kept.push((key, index));
+            }
+        }
+        if kept.len() == self.override_map.len() {
+            return;
+        }
+        kept.sort_unstable_by_key(|&(key, _)| key);
+        let base_len = self.style_cache.cached_len();
+        let mut old_slots: Vec<Option<CompiledStyle>> = std::mem::take(&mut self.styles)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let mut new_styles: Vec<CompiledStyle> = Vec::with_capacity(base_len + kept.len());
+        for slot in old_slots.iter_mut().take(base_len) {
+            if let Some(style) = slot.take() {
+                new_styles.push(style);
+            }
+        }
+        self.override_map.clear();
+        for (key, old_index) in kept {
+            if let Some(style) = old_slots.get_mut(old_index).and_then(Option::take) {
+                let new_index = new_styles.len();
+                new_styles.push(style);
+                self.override_map.insert(key, new_index);
+            }
+        }
+        self.styles = new_styles;
     }
 
     /// 当前生效的 ABI v2 侧表。
@@ -1056,9 +1140,13 @@ impl V2LayoutDriver {
         let sync_stats = self
             .style_cache
             .sync(&mut self.styles, flat_words, style_gens, &self.side_tables)?;
-        if sync_stats.decoded > 0 || style_count != prev_base {
+        if style_count != prev_base {
             self.styles.truncate(style_count);
             self.override_map.clear();
+        } else if sync_stats.decoded > 0 {
+            // 只丢弃重解码基础样式对应的 flags 覆盖槽，其余覆盖槽继续复用。
+            let decoded_ids = self.style_cache.decoded_ids().to_vec();
+            self.drop_override_slots_for_styles(&decoded_ids);
         }
 
         let mut style_indices: Vec<usize> = Vec::with_capacity(n);
@@ -1126,6 +1214,7 @@ impl V2LayoutDriver {
         let viewport_same = self.has_last_run && self.last_viewport_bits == viewport_bits;
         let current_style_gens: Vec<u64> = self.style_cache.style_gens().to_vec();
         let current_style_hashes: Vec<u64> = self.style_cache.style_hashes().to_vec();
+        let current_style_side_hashes: Vec<u64> = self.style_cache.style_side_hashes().to_vec();
         let node_gen = session.node_gen();
 
         // 跨会话血缘碰撞检测：同一会话里列/引用样式任何变化都会推进该行 node_gen；若某行
@@ -1173,11 +1262,13 @@ impl V2LayoutDriver {
                     self.last_node_gen.get(row).copied() != Some(node_gen[row]);
                 let text_changed = self.last_text_inputs.get(row) != Some(&current_text_inputs[row]);
                 let columns_changed = !row_columns_bit_equal(&self.last_columns, columns, row);
-                let style_changed = !style_signature_match(
+                let style_changed = !style_signature_match_with_side(
                     &self.last_style_gens,
                     &self.last_style_hashes,
+                    &self.last_style_side_hashes,
                     &current_style_gens,
                     &current_style_hashes,
+                    &current_style_side_hashes,
                     columns.style_id[row],
                 );
                 if node_changed || text_changed || columns_changed || style_changed {
@@ -1333,6 +1424,7 @@ impl V2LayoutDriver {
         self.last_columns = columns.clone();
         self.last_style_gens = current_style_gens;
         self.last_style_hashes = current_style_hashes;
+        self.last_style_side_hashes = current_style_side_hashes;
         self.last_text_inputs = current_text_inputs;
         self.has_last_run = true;
         self.layout_run_count = self.layout_run_count.saturating_add(1);
@@ -3601,5 +3693,168 @@ mod tests {
         assert_close(body.h, 8.0, "body cell h");
         let table_box = box_row(&out, 301);
         assert_close(table_box.h, 21.0, "table height includes caption + rows");
+    }
+
+    fn grid_tracks_px_fr(first_px: f32) -> Vec<u32> {
+        let mut columns = vec![2u32];
+        columns.extend(track_length(SIDE_UNIT_PX, first_px));
+        columns.extend(track_fr(1.0));
+        columns
+    }
+
+    #[test]
+    fn granular_side_table_change_redecodes_only_changed_style_and_matches_fresh_oracle() {
+        let mut root = auto_block();
+        set_width(&mut root, 300.0);
+        let mut grid = words();
+        set_display(&mut grid, "grid");
+        set_width(&mut grid, 300.0);
+        let mut item = auto_block();
+        set_height(&mut item, 20.0);
+        let sibling = block(100.0, 10.0);
+        let session = session_from(
+            vec![root, grid, item, sibling],
+            &[
+                plain(-1, 0, 100),
+                plain(0, 1, 101),
+                plain(1, 2, 102),
+                plain(1, 2, 103),
+                plain(1, 2, 104),
+                plain(0, 3, 105),
+            ],
+        );
+        let stream_a = side_stream(&[(
+            1,
+            vec![(SIDE_FIELD_GRID_TEMPLATE_COLUMNS, grid_tracks_px_fr(100.0))],
+        )]);
+        let tables_a = parse_side_tables_words(&stream_a).unwrap();
+        let mut driver = V2LayoutDriver::new();
+        driver.set_side_tables(&tables_a);
+        let first = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert!(first.stats.full);
+        assert_eq!(first.stats.styles_decoded, 4);
+        assert_eq!(driver.style_decode_count(), 4);
+        assert_box_close(box_row(&first, 102), [0.0, 0.0, 100.0, 20.0], "item a");
+        assert_box_close(box_row(&first, 103), [100.0, 0.0, 200.0, 20.0], "item b");
+        assert_box_close(box_row(&first, 104), [0.0, 20.0, 100.0, 20.0], "item c");
+        assert_box_close(box_row(&first, 105), [0.0, 40.0, 100.0, 10.0], "sibling below grid");
+
+        // 只改 style 1 的 grid 列定义：仅 style 1 重解码，仅引用它的 row 1 + 祖先 root 标脏。
+        let stream_b = side_stream(&[(
+            1,
+            vec![(SIDE_FIELD_GRID_TEMPLATE_COLUMNS, grid_tracks_px_fr(50.0))],
+        )]);
+        let tables_b = parse_side_tables_words(&stream_b).unwrap();
+        driver.set_side_tables(&tables_b);
+        let second = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert!(!second.stats.full, "side table edit keeps incremental path");
+        assert_eq!(second.stats.styles_decoded, 1, "only changed style 1 re-decoded");
+        assert_eq!(second.stats.styles_reused, 3);
+        assert_eq!(driver.style_decode_count(), 5);
+        assert_eq!(second.stats.dirty_rows, 2, "grid row 1 + root ancestor only");
+        assert_eq!(second.stats.override_styles_decoded, 0);
+        assert_box_close(box_row(&second, 102), [0.0, 0.0, 50.0, 20.0], "item a shrunk");
+        assert_box_close(box_row(&second, 103), [50.0, 0.0, 250.0, 20.0], "item b widened");
+        assert_box_close(box_row(&second, 104), [0.0, 20.0, 50.0, 20.0], "item c shrunk");
+        assert_box_close(box_row(&second, 105), [0.0, 40.0, 100.0, 10.0], "sibling unchanged");
+
+        let mut fresh = V2LayoutDriver::new();
+        fresh.set_side_tables(&tables_b);
+        let oracle = run_layout(&mut fresh, &session, 300.0, 600.0, &[]);
+        assert_outputs_bit_equal(&second, &oracle, "granular side-table change vs fresh driver");
+
+        // 清空侧表：只有原来有侧表记录的 style 1 重解码，输出回到无网格轨道状态。
+        let cleared = parse_side_tables_words(&[]).unwrap();
+        driver.set_side_tables(&cleared);
+        let third = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert!(!third.stats.full);
+        assert_eq!(third.stats.styles_decoded, 1, "clearing only re-decodes style 1");
+        assert_eq!(third.stats.styles_reused, 3);
+        let mut fresh_clear = V2LayoutDriver::new();
+        fresh_clear.set_side_tables(&cleared);
+        let oracle_clear = run_layout(&mut fresh_clear, &session, 300.0, 600.0, &[]);
+        assert_outputs_bit_equal(&third, &oracle_clear, "cleared side table vs fresh driver");
+    }
+
+    #[test]
+    fn granular_side_table_change_keeps_unaffected_override_slots() {
+        let mut root = auto_block();
+        set_width(&mut root, 300.0);
+        let mut grid = words();
+        set_display(&mut grid, "grid");
+        set_width(&mut grid, 200.0);
+        let mut item = auto_block();
+        set_height(&mut item, 20.0);
+        let hidden_style = block(100.0, 10.0);
+        let specs = vec![
+            plain(-1, 0, 100),
+            plain(0, 1, 101),
+            Spec { parent: 1, style_id: 2, external: 102, flags: 0, intrinsic: None },
+            Spec {
+                parent: 0,
+                style_id: 3,
+                external: 103,
+                flags: V2NodeFlags::DISPLAY_NONE,
+                intrinsic: None,
+            },
+        ];
+        let session = session_from(vec![root, grid, item, hidden_style], &specs);
+        let stream_a = side_stream(&[(
+            1,
+            vec![(SIDE_FIELD_GRID_TEMPLATE_COLUMNS, grid_tracks_px_fr(50.0))],
+        )]);
+        let tables_a = parse_side_tables_words(&stream_a).unwrap();
+        let mut driver = V2LayoutDriver::new();
+        driver.set_side_tables(&tables_a);
+        let first = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert_eq!(first.stats.styles_decoded, 4);
+        assert_eq!(first.stats.override_styles_decoded, 1);
+        assert_eq!(driver.cached_style_slot_count(), 5);
+
+        // 只改 style 1 的侧表：style 3 的 DISPLAY_NONE 覆盖槽保持缓存，不重解码。
+        let stream_b = side_stream(&[(
+            1,
+            vec![(SIDE_FIELD_GRID_TEMPLATE_COLUMNS, grid_tracks_px_fr(120.0))],
+        )]);
+        let tables_b = parse_side_tables_words(&stream_b).unwrap();
+        driver.set_side_tables(&tables_b);
+        let second = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert!(!second.stats.full);
+        assert_eq!(second.stats.styles_decoded, 1, "only style 1");
+        assert_eq!(second.stats.override_styles_decoded, 0, "style 3 override slot reused");
+        assert_eq!(driver.cached_style_slot_count(), 5);
+        assert_eq!(second.stats.dirty_rows, 2, "grid row + root");
+        assert_eq!(box_row(&second, 103).box_flags, 0, "hidden row stays hidden");
+        let mut fresh = V2LayoutDriver::new();
+        fresh.set_side_tables(&tables_b);
+        let oracle = run_layout(&mut fresh, &session, 300.0, 600.0, &[]);
+        assert_outputs_bit_equal(&second, &oracle, "override reuse vs fresh driver");
+
+        // 再改 style 3 的侧表：其覆盖槽被丢弃并重解码；style 1 的基础样式复用缓存。
+        let stream_c = side_stream(&[
+            (
+                1,
+                vec![(SIDE_FIELD_GRID_TEMPLATE_COLUMNS, grid_tracks_px_fr(120.0))],
+            ),
+            (3, vec![(SIDE_FIELD_TABLE_LAYOUT, vec![1])]),
+        ]);
+        let tables_c = parse_side_tables_words(&stream_c).unwrap();
+        driver.set_side_tables(&tables_c);
+        let third = run_layout(&mut driver, &session, 300.0, 600.0, &[]);
+        assert!(!third.stats.full);
+        assert_eq!(third.stats.styles_decoded, 1, "only style 3");
+        assert_eq!(third.stats.styles_reused, 3);
+        assert_eq!(third.stats.override_styles_decoded, 1, "style 3 override rebuilt");
+        assert_eq!(driver.cached_style_slot_count(), 5);
+        assert_eq!(third.stats.dirty_rows, 2, "hidden row 3 + root");
+        let mut fresh_c = V2LayoutDriver::new();
+        fresh_c.set_side_tables(&tables_c);
+        let oracle_c = run_layout(&mut fresh_c, &session, 300.0, 600.0, &[]);
+        assert_outputs_bit_equal(&third, &oracle_c, "override rebuild vs fresh driver");
+        assert_eq!(
+            box_row(&third, 103).box_flags,
+            0,
+            "hidden row stays hidden after side flip"
+        );
     }
 }
