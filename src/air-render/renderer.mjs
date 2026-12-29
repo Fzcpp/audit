@@ -598,13 +598,29 @@ function planItemRequiresCanonicalization(item, clipAncestry) {
   try { hasCarrier = planItemHasCanonicalizationCarrier(item); } catch (_e) { hasCarrier = true; }
   if (!hasCarrier) {
     if (planItemHasConicGradient(item)) return true;
-    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
-    const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
-    if (role === 'outline' || role === 'form-control') return true;
-    // M1415: tree-inherited clip (ancestor item may live in another slice)
-    // is a repack trigger carried by nodeId, not by an item-level key.
-    if (clipAncestry && planItemInheritsTreeClip(item, clipAncestry)) return true;
-    return false;
+    let roleProbeFailed = false;
+    try {
+      const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+      const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
+      if (role === 'outline' || role === 'form-control') {
+        // M51 R2 (rev-m51-r1 P2-1): mirror planItemHasOutline /
+        // planItemHasFormControl — a pure band item whose packed slots
+        // already carry the OUTLINE/FORM_CONTROL bit needs no repack.
+        const mask = role === 'outline' ? INSTANCE_FLAGS.OUTLINE : INSTANCE_FLAGS.FORM_CONTROL;
+        const flags = Math.round(finiteNumber(item.flags, 0));
+        if ((flags & mask) === 0) {
+          const flagsInner = inner && inner.flags !== undefined ? Math.round(finiteNumber(inner.flags, 0)) : 0;
+          if ((flagsInner & mask) === 0) return true;
+        }
+      }
+    } catch (_e) { roleProbeFailed = true; }
+    if (!roleProbeFailed) {
+      // M1415: tree-inherited clip (ancestor item may live in another slice)
+      // is a repack trigger carried by nodeId, not by an item-level key.
+      if (clipAncestry && planItemInheritsTreeClip(item, clipAncestry)) return true;
+      return false;
+    }
+    // Hostile role/flags getter: fall through to the full sweep below.
   }
   const flags = Math.round(finiteNumber(item.flags, 0));
   if (item.shadow && (flags & SHADOW_FLAG_MASK) === 0) return true;
