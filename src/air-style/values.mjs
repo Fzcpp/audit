@@ -872,6 +872,9 @@ function parseColorFunction(text) {
   return null;
 }
 
+const parseColorCache = new Map();
+const PARSE_COLOR_CACHE_LIMIT = 512;
+
 /**
  * Parse a CSS color into normalized `{ r, g, b, a }` floats (0..1 each).
  * Supports #rgb/#rgba/#rrggbb/#rrggbbaa, rgb()/rgba() both comma and space/slash
@@ -915,6 +918,20 @@ export function parseColor(text, currentColor = null, mixDepth = 0) {
   const trimmed = text.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
+  if (lower === 'currentcolor' || mixDepth !== 0 || lower.includes('color-mix(')) {
+    return parseColorUncached(trimmed, lower, currentColor, mixDepth);
+  }
+  const hit = parseColorCache.get(trimmed);
+  if (hit !== undefined) {
+    return hit === null ? null : { r: hit.r, g: hit.g, b: hit.b, a: hit.a };
+  }
+  const result = parseColorUncached(trimmed, lower, currentColor, mixDepth);
+  if (parseColorCache.size >= PARSE_COLOR_CACHE_LIMIT) parseColorCache.clear();
+  parseColorCache.set(trimmed, result === null ? null : { r: result.r, g: result.g, b: result.b, a: result.a });
+  return result;
+}
+
+function parseColorUncached(trimmed, lower, currentColor, mixDepth) {
   if (lower === 'currentcolor') {
     if (!currentColor) return null;
     if (typeof currentColor === 'string') return parseColor(currentColor, null, mixDepth);
@@ -2513,6 +2530,9 @@ export function isLogicalProperty(prop) {
   return LOGICAL_WROTE_SIDES.includes(String(prop).trim().toLowerCase());
 }
 
+const shorthandLonghandsCache = new Map();
+const SHORTHAND_LONGHANDS_CACHE_LIMIT = 512;
+
 /**
  * Static list of longhand property names produced by a shorthand (or `[prop]`
  * for a longhand). Used for `initial` / `unset` resets.
@@ -2520,7 +2540,16 @@ export function isLogicalProperty(prop) {
  * @returns {string[]}
  */
 export function shorthandLonghands(prop) {
-  const p = String(prop).toLowerCase();
+  const key = String(prop).toLowerCase();
+  const hit = shorthandLonghandsCache.get(key);
+  if (hit !== undefined) return hit;
+  const result = shorthandLonghandsUncached(key);
+  if (shorthandLonghandsCache.size >= SHORTHAND_LONGHANDS_CACHE_LIMIT) shorthandLonghandsCache.clear();
+  shorthandLonghandsCache.set(key, result);
+  return result;
+}
+
+function shorthandLonghandsUncached(p) {
   if (LOGICAL_SHORTHAND_PROPS.includes(p)) return logicalShorthandLonghands(p);
   if (TRBL_SHORTHANDS[p]) return TRBL_SHORTHANDS[p].slice();
   if (p === 'border' || p === 'border-top' || p === 'border-right' || p === 'border-bottom' || p === 'border-left') {
@@ -3104,6 +3133,9 @@ function expandTextStroke(value) {
   };
 }
 
+const expandShorthandCache = new Map();
+const EXPAND_SHORTHAND_CACHE_LIMIT = 1024;
+
 /**
  * Expand a supported CSS shorthand into a kebab-case longhand map.
  * Unsupported shorthands and unresolved `var()` return null so the
@@ -3129,6 +3161,16 @@ function expandTextStroke(value) {
  */
 export function expandShorthand(prop, value) {
   if (typeof prop !== 'string' || typeof value !== 'string') return null;
+  const key = prop + '\u0001' + value;
+  const hit = expandShorthandCache.get(key);
+  if (hit !== undefined) return hit;
+  const result = expandShorthandUncached(prop, value);
+  if (expandShorthandCache.size >= EXPAND_SHORTHAND_CACHE_LIMIT) expandShorthandCache.clear();
+  expandShorthandCache.set(key, result);
+  return result;
+}
+
+function expandShorthandUncached(prop, value) {
   const p = prop.trim().toLowerCase();
   const v = value.trim();
   if (!v) return null;
@@ -3249,6 +3291,8 @@ function findVarEnd(text, start) {
  */
 export function resolveVars(text, lookup, options = {}) {
   if (typeof text !== 'string' || typeof lookup !== 'function') return null;
+  // No `var(` substring means the scan below would copy the input verbatim.
+  if (text.indexOf('var(') < 0) return text;
   const maxDepth = options.maxDepth === undefined ? VAR_MAX_DEPTH : options.maxDepth;
   const resolveString = (input, depth, active) => {
     if (depth > maxDepth) return null;

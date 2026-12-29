@@ -288,6 +288,76 @@ function tablesState(tables) {
   return state;
 }
 
+// Per side-tables container memo for `addSideRowRuntime` results. The
+// contract interns a row by scanning every existing row and recomputing its
+// canonical key each time (O(table rows) deep serialization per emission);
+// the emitter emits the same handful of rows over and over, so it remembers
+// row-key -> row id for the current table state. The memo validates the
+// table array identity, its length and its last row before every hit, so
+// rows appended or replaced through `addSideRowRuntime` / `addSideRow` (or a
+// replaced table array) always invalidate it and the next lookup falls back
+// to the contract's own scan. Row keys use the exact canonical form of
+// `sideRowRuntimeKey` (type tags, sorted object keys, -0 normalized) so a
+// memo hit is only ever returned for a row the contract itself would dedupe.
+const ROW_INTERN_MEMO = new WeakMap();
+
+function emitRowKey(value, depth) {
+  if (depth > 32) return undefined;
+  if (value === null) return 'n';
+  const t = typeof value;
+  if (t === 'number') return '#' + (value === 0 ? 0 : value);
+  if (t === 'boolean') return value ? 't' : 'f';
+  if (t === 'string') return 's' + JSON.stringify(value);
+  if (Array.isArray(value)) {
+    let out = '[';
+    for (let i = 0; i < value.length; i += 1) {
+      const item = emitRowKey(value[i], depth + 1);
+      if (item === undefined) return undefined;
+      if (i > 0) out += ',';
+      out += item;
+    }
+    return out + ']';
+  }
+  if (t === 'object') {
+    const keys = Object.keys(value).sort();
+    let out = '{';
+    for (let i = 0; i < keys.length; i += 1) {
+      const item = emitRowKey(value[keys[i]], depth + 1);
+      if (item === undefined) return undefined;
+      if (i > 0) out += ',';
+      out += JSON.stringify(keys[i]) + ':' + item;
+    }
+    return out + '}';
+  }
+  return undefined;
+}
+
+function internSideRow(tables, tableKind, row) {
+  if (tables === null || typeof tables !== 'object') return addSideRowRuntime(tables, tableKind, row);
+  const table = tables[tableKind];
+  if (!Array.isArray(table)) return addSideRowRuntime(tables, tableKind, row);
+  const key = emitRowKey(row, 0);
+  if (key === undefined) return addSideRowRuntime(tables, tableKind, row);
+  let byKind = ROW_INTERN_MEMO.get(tables);
+  if (byKind === undefined) {
+    byKind = new Map();
+    ROW_INTERN_MEMO.set(tables, byKind);
+  }
+  const lastRow = table.length > 0 ? table[table.length - 1] : null;
+  let memo = byKind.get(tableKind);
+  if (memo === undefined || memo.table !== table || memo.length !== table.length || memo.lastRow !== lastRow) {
+    memo = { table, length: table.length, lastRow, ids: new Map() };
+    byKind.set(tableKind, memo);
+  }
+  const hit = memo.ids.get(key);
+  if (hit !== undefined) return hit;
+  const id = addSideRowRuntime(tables, tableKind, row);
+  memo.length = table.length;
+  memo.lastRow = table.length > 0 ? table[table.length - 1] : null;
+  memo.ids.set(key, id);
+  return id;
+}
+
 /**
  * Return the live string→u32 interner attached to a side-tables container
  * (`createSideTables()`). Ids start at 1; 0 means none. The interner is
@@ -1212,23 +1282,40 @@ function backgroundKeywordList(raw, codeMap, fallback, label) {
   return parts.map((p) => (codeMap ? codeMap[p] : fallback));
 }
 
+const BG_SIZE_LIST_CACHE = new Map();
+const BG_POSITION_LIST_CACHE = new Map();
+const BG_LIST_CACHE_LIMIT = 256;
+
 function normalizeBackgroundSizeLayers(resolved) {
   const raw = resolved.background ? resolved.background.size : null;
   if (typeof raw !== 'string' || !raw.trim()) return null;
-  if (raw.trim().toLowerCase() === 'initial' || raw.trim().toLowerCase() === 'unset') return null;
-  const canonical = parseBackgroundSize(raw);
-  if (canonical === null) return null;
-  return splitCssList(canonical);
+  const hit = BG_SIZE_LIST_CACHE.get(raw);
+  if (hit !== undefined) return hit;
+  let result = null;
+  const lower = raw.trim().toLowerCase();
+  if (lower !== 'initial' && lower !== 'unset') {
+    const canonical = parseBackgroundSize(raw);
+    if (canonical !== null) result = splitCssList(canonical);
+  }
+  if (BG_SIZE_LIST_CACHE.size >= BG_LIST_CACHE_LIMIT) BG_SIZE_LIST_CACHE.clear();
+  BG_SIZE_LIST_CACHE.set(raw, result);
+  return result;
 }
 
 function normalizeBackgroundPositionLayers(resolved) {
   const raw = resolved.background ? resolved.background.position : null;
   if (typeof raw !== 'string' || !raw.trim()) return null;
+  const hit = BG_POSITION_LIST_CACHE.get(raw);
+  if (hit !== undefined) return hit;
+  let result = null;
   const lower = raw.trim().toLowerCase();
-  if (lower === 'initial' || lower === 'unset') return null;
-  const canonical = parseBackgroundPosition(raw);
-  if (canonical === null) return null;
-  return splitCssList(canonical);
+  if (lower !== 'initial' && lower !== 'unset') {
+    const canonical = parseBackgroundPosition(raw);
+    if (canonical !== null) result = splitCssList(canonical);
+  }
+  if (BG_POSITION_LIST_CACHE.size >= BG_LIST_CACHE_LIMIT) BG_POSITION_LIST_CACHE.clear();
+  BG_POSITION_LIST_CACHE.set(raw, result);
+  return result;
 }
 
 function layerValue(list, index, fallback) {
@@ -1260,7 +1347,7 @@ function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds
     if (layer.type === 'gradient') {
       kind = SIDE_V2_BG_LAYER_KIND.gradient;
       const gradientRow = gradientRowFromParsed(layer.gradient, resolved, ctx);
-      gradientRef = addSideRowRuntime(tables, 'gradients', gradientRow);
+      gradientRef = internSideRow(tables, 'gradients', gradientRow);
       gradientIds.push(gradientRef);
     } else if (layer.type === 'url') {
       kind = SIDE_V2_BG_LAYER_KIND.image;
@@ -1274,7 +1361,7 @@ function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds
           objectPositionX: unsetAxis(),
           objectPositionY: unsetAxis(),
         };
-        id = addSideRowRuntime(tables, 'images', row);
+        id = internSideRow(tables, 'images', row);
         layerImageIds[index] = id;
       }
       imageRef = id;
@@ -1314,7 +1401,7 @@ function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds
       attachment: BG_ATTACHMENT_CODE[attachmentLow],
     };
   });
-  const rowId = addSideRowRuntime(tables, 'backgroundLayers', { layers: rowLayers });
+  const rowId = internSideRow(tables, 'backgroundLayers', { layers: rowLayers });
   return { rowId, gradientIds, imageIds };
 }
 
@@ -1787,10 +1874,26 @@ function objectFitCode(keyword) {
   return code;
 }
 
+const OBJECT_POSITION_CACHE = new Map();
+const OBJECT_POSITION_CACHE_LIMIT = 512;
+
 function objectPositionAxes(text, resolved, ctx) {
   if (typeof text !== 'string' || !text.trim()) {
     return { x: unsetAxis(), y: unsetAxis() };
   }
+  const fontSize = typeof resolved.fontSize === 'number' && Number.isFinite(resolved.fontSize) ? resolved.fontSize : 16;
+  const rootFontSize = typeof resolved.rootFontSize === 'number' && Number.isFinite(resolved.rootFontSize) ? resolved.rootFontSize : 16;
+  const vp = ctx && ctx.viewport && typeof ctx.viewport === 'object' ? ctx.viewport : null;
+  const cacheKey = `${text}\u0001${fontSize}\u0001${rootFontSize}\u0001${vp ? vp.width : 'x'}\u0001${vp ? vp.height : 'x'}`;
+  const cached = OBJECT_POSITION_CACHE.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const axes = computeObjectPositionAxes(text, resolved, ctx);
+  if (OBJECT_POSITION_CACHE.size >= OBJECT_POSITION_CACHE_LIMIT) OBJECT_POSITION_CACHE.clear();
+  OBJECT_POSITION_CACHE.set(cacheKey, axes);
+  return axes;
+}
+
+function computeObjectPositionAxes(text, resolved, ctx) {
   const tokens = splitValueTokens(text.trim().toLowerCase());
   if (tokens.length === 0) return { x: unsetAxis(), y: unsetAxis() };
   if (tokens.length <= 2) {
@@ -2025,7 +2128,7 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   // gradients: record-level GRAD_REF handle (word 108) — also interned by bgLayers.
   if (resolved.gradient !== null && resolved.gradient !== undefined) {
     const row = gradientRowFromParsed(resolved.gradient, resolved, ctx);
-    refs.gradients = addSideRowRuntime(tables, 'gradients', row);
+    refs.gradients = internSideRow(tables, 'gradients', row);
   }
 
   // shadows: single-target rows, or one combined row when both are present.
@@ -2033,31 +2136,31 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   const boxShadow = styleShadows && Array.isArray(styleShadows.boxShadow) ? styleShadows.boxShadow : [];
   const textShadow = styleShadows && Array.isArray(styleShadows.textShadow) ? styleShadows.textShadow : [];
   if (boxShadow.length > 0 && textShadow.length > 0) {
-    refs.shadows = addSideRowRuntime(tables, 'shadows', combinedShadowsRow(boxShadow, textShadow));
+    refs.shadows = internSideRow(tables, 'shadows', combinedShadowsRow(boxShadow, textShadow));
   } else if (boxShadow.length > 0) {
-    refs.shadows = addSideRowRuntime(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.box, boxShadow, 'boxShadow'));
+    refs.shadows = internSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.box, boxShadow, 'boxShadow'));
   } else if (textShadow.length > 0) {
-    refs.shadows = addSideRowRuntime(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.text, textShadow, 'textShadow'));
+    refs.shadows = internSideRow(tables, 'shadows', shadowsRowFromLayers(SIDE_V2_SHADOW_TARGET.text, textShadow, 'textShadow'));
   }
 
   // transforms (word 110)
   const transformRow = transformRowFromResolved(resolved, boxExtras, ctx);
-  if (transformRow !== null) refs.transforms = addSideRowRuntime(tables, 'transforms', transformRow);
+  if (transformRow !== null) refs.transforms = internSideRow(tables, 'transforms', transformRow);
 
   // clipShapes (word 111)
   if (boxExtras && boxExtras.clipPath !== null && boxExtras.clipPath !== undefined) {
     const clipRow = clipShapeRowFromPath(boxExtras.clipPath, resolved, ctx);
-    refs.clipShapes = addSideRowRuntime(tables, 'clipShapes', clipRow);
+    refs.clipShapes = internSideRow(tables, 'clipShapes', clipRow);
   }
 
   // filters / backdropFilters (words 112, 113)
   if (boxExtras && Array.isArray(boxExtras.filter) && boxExtras.filter.length > 0) {
     const row = filterRowFromChain(boxExtras.filter, state, 'filter');
-    refs.filters = addSideRowRuntime(tables, 'filters', row);
+    refs.filters = internSideRow(tables, 'filters', row);
   }
   if (boxExtras && Array.isArray(boxExtras.backdropFilter) && boxExtras.backdropFilter.length > 0) {
     const row = filterRowFromChain(boxExtras.backdropFilter, state, 'backdropFilter');
-    refs.backdropFilters = addSideRowRuntime(tables, 'backdropFilters', row);
+    refs.backdropFilters = internSideRow(tables, 'backdropFilters', row);
   }
 
   // images: single-url resource row + objectFit/objectPosition (word 119) and
@@ -2079,7 +2182,7 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
       objectPositionX: pos.x,
       objectPositionY: pos.y,
     };
-    imagesWordId = addSideRowRuntime(tables, 'images', row);
+    imagesWordId = internSideRow(tables, 'images', row);
     if (singleUrl !== null && layers) {
       for (let i = 0; i < layers.length; i += 1) {
         if (layers[i] && layers[i].type === 'url' && layers[i].url === singleUrl) layerImageIds[i] = imagesWordId;
@@ -2096,19 +2199,19 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
 
   // gridTracks (word 115)
   const gridRow = gridTracksRowFromStyle(resolved.gridStyle, resolved, ctx, state);
-  if (gridRow !== null) refs.gridTracks = addSideRowRuntime(tables, 'gridTracks', gridRow);
+  if (gridRow !== null) refs.gridTracks = internSideRow(tables, 'gridTracks', gridRow);
 
   // animations (word 116)
   const animRow = animationsRowFromStyle(resolved.animationStyle, state);
-  if (animRow !== null) refs.animations = addSideRowRuntime(tables, 'animations', animRow);
+  if (animRow !== null) refs.animations = internSideRow(tables, 'animations', animRow);
 
   // textExtras (word 117); flex-basis overflow kinds ride this row.
   const textRow = textExtrasRowFromResolved(resolved, state, computedWhiteSpace, flexBasisInfo);
-  if (textRow !== null) refs.textExtras = addSideRowRuntime(tables, 'textExtras', textRow);
+  if (textRow !== null) refs.textExtras = internSideRow(tables, 'textExtras', textRow);
 
   // tableStyles (word 118)
   const tableRow = tableStylesRowFromStyle(resolved.tableStyle, resolved, ctx);
-  if (tableRow !== null) refs.tableStyles = addSideRowRuntime(tables, 'tableStyles', tableRow);
+  if (tableRow !== null) refs.tableStyles = internSideRow(tables, 'tableStyles', tableRow);
 
   const words = buildStyleRecordV2WithSideRefs(fields, refs);
 

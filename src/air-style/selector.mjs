@@ -866,6 +866,22 @@ function attrItemValue(item) {
   return null;
 }
 
+function asciiFoldEquals(name, lowerName) {
+  const n = name.length;
+  if (n !== lowerName.length) return false;
+  for (let i = 0; i < n; i++) {
+    let c = name.charCodeAt(i);
+    if (c >= 65 && c <= 90) c += 32;
+    else if (c >= 128) return name.toLowerCase() === lowerName;
+    if (c !== lowerName.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function attrItemNameMatches(name, lowerName) {
+  return name === lowerName || asciiFoldEquals(name, lowerName);
+}
+
 function lookupAttrItems(attrs, lowerName) {
   // Shared scan for array / NamedNodeMap-like attribute containers:
   // numeric indices, `item(i)`, or plain {name, value} entries.
@@ -875,7 +891,7 @@ function lookupAttrItems(attrs, lowerName) {
       const len = Math.min(attrs.length, 100000);
       for (let i = 0; i < len; i++) {
         const item = attrs.item(i);
-        if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
+        if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
           return normalizeAttrValue(attrItemValue(item));
         }
       }
@@ -884,7 +900,7 @@ function lookupAttrItems(attrs, lowerName) {
     if (Array.isArray(attrs)) {
       for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
         const item = attrs[i];
-        if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
+        if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
           return normalizeAttrValue(attrItemValue(item));
         }
       }
@@ -894,7 +910,7 @@ function lookupAttrItems(attrs, lowerName) {
       const len = Math.min(attrs.length, 100000);
       for (let i = 0; i < len; i++) {
         const item = attrs[i];
-        if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
+        if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
           return normalizeAttrValue(attrItemValue(item));
         }
       }
@@ -914,7 +930,7 @@ function lookupAttributeRaw(node, lowerName) {
       if (typeof attrs.get === 'function' && typeof attrs.has === 'function') {
         if (attrs.has(lowerName)) return normalizeAttrValue(attrs.get(lowerName));
         for (const [k, v] of attrs) {
-          if (typeof k === 'string' && k.toLowerCase() === lowerName) return normalizeAttrValue(v);
+          if (typeof k === 'string' && attrItemNameMatches(k, lowerName)) return normalizeAttrValue(v);
         }
         return null;
       }
@@ -924,19 +940,22 @@ function lookupAttributeRaw(node, lowerName) {
         if (isArrayLike(attrs)) {
           for (let i = 0; i < Math.min(attrs.length, 100000); i++) {
             const item = attrs[i];
-            if (item && typeof item.name === 'string' && item.name.toLowerCase() === lowerName) {
+            if (item && typeof item.name === 'string' && attrItemNameMatches(item.name, lowerName)) {
               return normalizeAttrValue(attrItemValue(item));
             }
           }
         }
         return null;
       }
-      const scanned = lookupAttrItems(attrs, lowerName);
-      if (scanned !== undefined && scanned !== null) return scanned;
-      if (scanned === null && (Array.isArray(attrs) || isArrayLike(attrs))) return null;
+      if (typeof attrs === 'object' && (Array.isArray(attrs) || typeof attrs.item === 'function' || isArrayLike(attrs))) {
+        const scanned = lookupAttrItems(attrs, lowerName);
+        if (scanned !== undefined) return scanned;
+      }
       if (typeof attrs === 'object' && !Array.isArray(attrs)) {
-        for (const k of Object.keys(attrs)) {
-          if (k.toLowerCase() === lowerName) return normalizeAttrValue(attrs[k]);
+        const keys = Object.keys(attrs);
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (attrItemNameMatches(k, lowerName)) return normalizeAttrValue(attrs[k]);
         }
       }
     }
@@ -1055,29 +1074,40 @@ export function getClassName(node) {
   return enumerableClassListString(node);
 }
 
-function classSet(node) {
-  const raw = getClassName(node);
-  const set = new Set();
-  if (raw) {
-    for (const part of raw.split(/[\t\n\f\r ]+/)) if (part) set.add(part);
-    return set;
+function isCssWhitespaceCode(c) {
+  return c === 32 || c === 9 || c === 10 || c === 12 || c === 13;
+}
+
+function classStringHasToken(raw, token) {
+  const tlen = token.length;
+  if (tlen === 0) return false;
+  const len = raw.length;
+  let from = 0;
+  while (from <= len - tlen) {
+    const idx = raw.indexOf(token, from);
+    if (idx < 0) return false;
+    const before = idx === 0 ? 32 : raw.charCodeAt(idx - 1);
+    const end = idx + tlen;
+    const after = end === len ? 32 : raw.charCodeAt(end);
+    if (isCssWhitespaceCode(before) && isCssWhitespaceCode(after)) return true;
+    from = idx + 1;
   }
-  // No enumerable class source (e.g. contains-only classList): membership
-  // is answered lazily by classListContains(), keeping `.cls` correct
-  // without inventing an empty class string.
-  return set;
+  return false;
 }
 
 function hasClassToken(node, token) {
   // A non-empty className string is authoritative; only fall back to the
   // classList when no string source exists (mirrors getClassName order,
   // which already consulted the `class` attribute first).
-  if (classNameString(node)) return classSet(node).has(token);
-  const raw = getClassName(node);
-  if (raw) {
-    for (const part of raw.split(/[\t\n\f\r ]+/)) if (part === token) return true;
-    return false;
+  if (typeof token !== 'string') return false;
+  const fromClassName = classNameString(node);
+  if (fromClassName) {
+    const fromAttr = lookupAttributeRaw(node, 'class');
+    const raw = fromAttr !== null ? fromAttr : fromClassName;
+    return raw ? classStringHasToken(raw, token) : false;
   }
+  const raw = getClassName(node);
+  if (raw) return classStringHasToken(raw, token);
   return classListContains(node, token);
 }
 
@@ -1150,6 +1180,62 @@ export function resolvePseudoStates(pseudoStates, node) {
     return EMPTY_STATES;
   }
   return EMPTY_STATES;
+}
+
+// Allocation-free membership test equivalent to
+// `resolvePseudoStates(pseudoStates, node).includes(name)`. Every shape
+// resolvePseudoStates accepts is answered without building/sorting the
+// normalized state array; `name` must already be lower-case.
+function stateValueIncludes(v, name) {
+  if (v === undefined || v === null || v === false) return false;
+  if (typeof v === 'string') return v.toLowerCase() === name;
+  if (v instanceof Set || Array.isArray(v)) {
+    for (const s of v) if (String(s).toLowerCase() === name) return true;
+    return false;
+  }
+  if (typeof v === 'object') {
+    const keys = Object.keys(v);
+    for (let i = 0; i < keys.length; i++) {
+      if (v[keys[i]] && keys[i].toLowerCase() === name) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function resolvePseudoStatesIncludes(pseudoStates, node, name) {
+  if (pseudoStates === undefined || pseudoStates === null) return false;
+  if (typeof pseudoStates === 'function') return stateValueIncludes(pseudoStates(node), name);
+  if (pseudoStates instanceof Set || Array.isArray(pseudoStates) || typeof pseudoStates === 'string') {
+    return stateValueIncludes(pseudoStates, name);
+  }
+  if (pseudoStates instanceof Map || (typeof WeakMap !== 'undefined' && pseudoStates instanceof WeakMap)) {
+    let v = pseudoStates.get(node);
+    if (v === undefined && node && node.nodeId !== undefined) {
+      v = pseudoStates.get(node.nodeId);
+      if (v === undefined) v = pseudoStates.get(String(node.nodeId));
+    }
+    return stateValueIncludes(v, name);
+  }
+  if (typeof pseudoStates === 'object') {
+    const keys = Object.keys(pseudoStates);
+    let booleanOnly = true;
+    for (let i = 0; i < keys.length; i++) {
+      if (typeof pseudoStates[keys[i]] !== 'boolean') {
+        booleanOnly = false;
+        break;
+      }
+    }
+    if (booleanOnly) {
+      for (let i = 0; i < keys.length; i++) {
+        if (pseudoStates[keys[i]] && keys[i].toLowerCase() === name) return true;
+      }
+      return false;
+    }
+    if (node && node.nodeId !== undefined) return stateValueIncludes(pseudoStates[node.nodeId], name);
+    return false;
+  }
+  return false;
 }
 
 function elementSiblings(node) {
@@ -1435,7 +1521,7 @@ function isInFirstLegendOf(node, fieldset) {
 }
 
 function isEffectivelyDisabled(node, pseudoStates) {
-  if (resolvePseudoStates(pseudoStates, node).includes('disabled')) return true;
+  if (resolvePseudoStatesIncludes(pseudoStates, node, 'disabled')) return true;
   if (getAttribute(node, 'disabled') !== null || node.disabled === true) return true;
   const tag = tagUpper(node);
   let inOptgroupScope = tag === 'OPTION';
@@ -1463,8 +1549,24 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
   switch (simple.kind) {
     case 'universal':
       return true;
-    case 'type':
-      return String(node.tagName).toUpperCase() === simple.name;
+    case 'type': {
+      const tn = node.tagName;
+      if (typeof tn === 'string') {
+        const want = simple.name;
+        if (typeof want === 'string' && tn.length === want.length) {
+          let i = 0;
+          for (; i < tn.length; i++) {
+            let c = tn.charCodeAt(i);
+            if (c > 127) break;
+            if (c >= 97 && c <= 122) c -= 32;
+            if (c !== want.charCodeAt(i)) return false;
+          }
+          if (i === tn.length) return true;
+        }
+        return tn.toUpperCase() === simple.name;
+      }
+      return String(tn).toUpperCase() === simple.name;
+    }
     case 'id':
       return getId(node) === simple.name;
     case 'class':
@@ -1473,7 +1575,7 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
       return matchAttribute(simple, node);
     case 'pseudo': {
       const name = simple.name;
-      if (STATE_PSEUDOS.has(name)) return resolvePseudoStates(pseudoStates, node).includes(name);
+      if (STATE_PSEUDOS.has(name)) return resolvePseudoStatesIncludes(pseudoStates, node, name);
       if (name === 'disabled') {
         if (!DISABLEABLE_TAGS.has(tagUpper(node))) return false;
         return isEffectivelyDisabled(node, pseudoStates);
@@ -1484,7 +1586,7 @@ function matchSimple(simple, node, pseudoStates, depth = 0) {
       }
       if (name === 'checked') {
         return getAttribute(node, 'checked') !== null || node.checked === true
-          || resolvePseudoStates(pseudoStates, node).includes('checked');
+          || resolvePseudoStatesIncludes(pseudoStates, node, 'checked');
       }
       if (name === 'first-child') return elementIndex(node) === 1;
       if (name === 'last-child') {
@@ -1561,7 +1663,8 @@ function matchComplexFrom(complex, index, node, pseudoStates, depth = 0) {
     return p ? matchComplexFrom(complex, index - 1, p, pseudoStates, depth + 1) : false;
   }
   if (comb === ' ') {
-    const seen = new Set([node]);
+    const seen = ancestorSeenSet(depth);
+    seen.add(node);
     let p = parentElement(node);
     while (p && !seen.has(p)) {
       if (matchComplexFrom(complex, index - 1, p, pseudoStates, depth + 1)) return true;
@@ -1575,7 +1678,8 @@ function matchComplexFrom(complex, index, node, pseudoStates, depth = 0) {
     return prev ? matchComplexFrom(complex, index - 1, prev, pseudoStates, depth + 1) : false;
   }
   if (comb === '~') {
-    const seen = new Set([node]);
+    const seen = ancestorSeenSet(depth);
+    seen.add(node);
     let prev = prevElementSibling(node);
     while (prev && !seen.has(prev)) {
       if (matchComplexFrom(complex, index - 1, prev, pseudoStates, depth + 1)) return true;
@@ -1585,6 +1689,22 @@ function matchComplexFrom(complex, index, node, pseudoStates, depth = 0) {
     return false;
   }
   return false;
+}
+
+// Reusable cycle-guard sets indexed by recursion depth. matchComplexFrom
+// only recurses at depth+1, so a depth slot is never live twice at once and
+// clearing on entry keeps the semantics of the previous per-call `Set`.
+const ancestorSeenPool = [];
+
+function ancestorSeenSet(depth) {
+  let seen = ancestorSeenPool[depth];
+  if (seen === undefined) {
+    seen = new Set();
+    ancestorSeenPool[depth] = seen;
+  } else {
+    seen.clear();
+  }
+  return seen;
 }
 
 function matchComplex(complex, node, pseudoStates, depth = 0) {
@@ -1616,6 +1736,19 @@ function complexMatchSpec(complex) {
   return [specComponent(s[0]), specComponent(s[1]), specComponent(s[2])];
 }
 
+// Shared zero specificity for non-matching results (callers never mutate it;
+// matched results still receive a fresh triple).
+const EMPTY_SPEC = Object.freeze([0, 0, 0]);
+
+function compareSpecValues(a, b) {
+  for (let i = 0; i < 3; i++) {
+    const x = a[i] || 0;
+    const y = b[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
 /**
  * Match against an AST (or selector string) and report the highest specificity
  * among the complex selectors that matched. Used by the resolver for cascade
@@ -1631,21 +1764,22 @@ function complexMatchSpec(complex) {
 export function matchSelector(ast, vnode, pseudoStates = null) {
   try {
     const complexes = toComplexList(resolveAstForMatch(ast));
-    if (!complexes) return { matched: false, specificity: [0, 0, 0] };
-    let matched = false;
-    let best = [0, 0, 0];
-    for (const complex of complexes) {
+    if (!complexes) return { matched: false, specificity: EMPTY_SPEC };
+    let best = null;
+    for (let i = 0; i < complexes.length; i++) {
+      const complex = complexes[i];
       if (!complex || typeof complex !== 'object' || complex.pseudoElement) continue;
       if (!matchComplex(complex, vnode, pseudoStates)) continue;
-      const spec = complexMatchSpec(complex);
-      if (!matched || compareSpecificity(spec, best) > 0) {
-        matched = true;
-        best = spec;
+      if (best === null) {
+        best = complexMatchSpec(complex);
+      } else {
+        const spec = complexMatchSpec(complex);
+        if (compareSpecValues(spec, best) > 0) best = spec;
       }
     }
-    return { matched, specificity: matched ? best : [0, 0, 0] };
+    return best === null ? { matched: false, specificity: EMPTY_SPEC } : { matched: true, specificity: best };
   } catch {
-    return { matched: false, specificity: [0, 0, 0] };
+    return { matched: false, specificity: EMPTY_SPEC };
   }
 }
 
@@ -1664,23 +1798,24 @@ export function matchSelector(ast, vnode, pseudoStates = null) {
 export function matchPseudoElementSelector(ast, vnode, pseudoElement, pseudoStates = null) {
   try {
     const wanted = normalizePseudoElement(pseudoElement);
-    if (wanted === null) return { matched: false, specificity: [0, 0, 0] };
+    if (wanted === null) return { matched: false, specificity: EMPTY_SPEC };
     const complexes = toComplexList(resolveAstForMatch(ast));
-    if (!complexes) return { matched: false, specificity: [0, 0, 0] };
-    let matched = false;
-    let best = [0, 0, 0];
-    for (const complex of complexes) {
+    if (!complexes) return { matched: false, specificity: EMPTY_SPEC };
+    let best = null;
+    for (let i = 0; i < complexes.length; i++) {
+      const complex = complexes[i];
       if (!complex || typeof complex !== 'object' || complex.pseudoElement !== wanted) continue;
       if (!matchComplex(complex, vnode, pseudoStates, 0)) continue;
-      const spec = complexMatchSpec(complex);
-      if (!matched || compareSpecificity(spec, best) > 0) {
-        matched = true;
-        best = spec;
+      if (best === null) {
+        best = complexMatchSpec(complex);
+      } else {
+        const spec = complexMatchSpec(complex);
+        if (compareSpecValues(spec, best) > 0) best = spec;
       }
     }
-    return { matched, specificity: matched ? best : [0, 0, 0] };
+    return best === null ? { matched: false, specificity: EMPTY_SPEC } : { matched: true, specificity: best };
   } catch {
-    return { matched: false, specificity: [0, 0, 0] };
+    return { matched: false, specificity: EMPTY_SPEC };
   }
 }
 
