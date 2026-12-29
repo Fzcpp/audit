@@ -8,8 +8,11 @@
  * same rules/tree corpus.
  *
  * M195 rebuilt the committed unified core after M180 (font arena input
- * staging) and M182 (style UST1 payload + audit-ust1 feature gate); before
- * that rebuild the core still emitted legacy SST1 v2.
+ * staging) and M182 (style UST1 payload + audit-ust1 feature gate); M227
+ * refreshed it again (with the v2 artifact) after M209 layout zero-copy
+ * inputs and M210 render-plan abi-v2 shadows/backgroundLayers, keeping the
+ * same ABI surface; before the M195 rebuild the core still emitted legacy
+ * SST1 v2.
  */
 
 import test from 'node:test';
