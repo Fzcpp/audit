@@ -248,3 +248,202 @@ test('M56 focus predicates: tag reuse preserves focusability matrix', () => {
   const order = collectTabOrder(d.documentElement).map((n) => n.id);
   assert.deepEqual(order, ['legendBtn', 'plainBtn', 's1', 'textInput', 'disDiv']);
 });
+
+// --- M56 round2 rework: P1-1 full-snapshot settled cache validation ---
+
+test('M56 P1-1: settled cache follows in-place API longhand updates at late indices', () => {
+  const d = createVirtualDocument();
+  const e1 = d.createElement('div');
+  const e2 = d.createElement('div');
+  d.body.appendChild(e1);
+  d.body.appendChild(e2);
+  const s1 = e1.style;
+  s1.color = 'red';
+  s1.backgroundColor = 'blue';
+  s1.marginTop = '1px';
+  s1.paddingTop = '2px';
+  s1.fontSize = '16px';
+  s1.display = 'none';
+  assert.deepEqual(
+    s1._entries.map((x) => x[0]),
+    ['color', 'backgroundColor', 'marginTop', 'paddingTop', 'fontSize', 'display'],
+  );
+  assert.equal(readStyleInfo(s1).displayNone, true, 'primed displayNone');
+  s1.display = 'block';
+  assert.equal(s1.display, 'block', 'proxy follows API write');
+  assert.equal(s1._entries[5][0], 'display', 'longhand replaced in place at index 5');
+  assert.equal(readStyleInfo(s1).displayNone, false, 'cached info invalidated by late-index in-place write');
+  s1.setProperty('display', 'flex');
+  assert.equal(readStyleInfo(s1).displayNone, false);
+  s1.setProperty('display', 'none');
+  assert.equal(readStyleInfo(s1).displayNone, true);
+
+  const s2 = e2.style;
+  s2.color = 'red';
+  s2.backgroundColor = 'blue';
+  s2.marginTop = '1px';
+  s2.paddingTop = '2px';
+  s2.overflowX = 'hidden';
+  assert.deepEqual(
+    s2._entries.map((x) => x[0]),
+    ['color', 'backgroundColor', 'marginTop', 'paddingTop', 'overflowX'],
+  );
+  assert.deepEqual([readStyleInfo(s2).overflowClipX, readStyleInfo(s2).overflowClipY], [true, false]);
+  s2.overflowX = 'visible';
+  assert.equal(s2.overflowX, 'visible');
+  assert.equal(s2._entries[4][0], 'overflowX', 'overflowX replaced in place at index 4');
+  assert.deepEqual([readStyleInfo(s2).overflowClipX, readStyleInfo(s2).overflowClipY], [false, false]);
+  s2.setProperty('overflowX', 'scroll');
+  assert.deepEqual([readStyleInfo(s2).overflowClipX, readStyleInfo(s2).overflowClipY], [true, false]);
+});
+
+test('M56 P1-1: hit test follows late-index display and overflowX API updates', () => {
+  const d = createVirtualDocument();
+  d.body.innerHTML = '<div id="t"></div><div id="u"></div><div id="p"><div id="k"></div></div>';
+  const t = d.getElementById('t');
+  const u = d.getElementById('u');
+  const p = d.getElementById('p');
+  const k = d.getElementById('k');
+  const layout = new Map();
+  layout.set(t, { x: 0, y: 0, width: 50, height: 50 });
+  layout.set(u, { x: 100, y: 0, width: 10, height: 10 });
+  layout.set(p, { x: 0, y: 100, width: 50, height: 50 });
+  layout.set(k, { x: 40, y: 110, width: 40, height: 40 });
+  const hit = (px, py) => hitTestDocument({ doc: d, x: px, y: py, getLayoutOf: (n) => layout.get(n) || null });
+  const fillers = [
+    ['color', 'red'], ['backgroundColor', 'blue'], ['marginTop', '1px'],
+    ['paddingTop', '2px'], ['fontSize', '16px'],
+  ];
+  for (const [prop, value] of fillers) {
+    t.style[prop] = value;
+    p.style[prop] = value;
+  }
+  t.style.display = 'none';
+  p.style.overflowX = 'hidden';
+  assert.equal(t.style._entries.length, 6);
+  assert.equal(t.style._entries[5][0], 'display');
+  assert.equal(p.style._entries[5][0], 'overflowX');
+  assert.equal(hit(25, 25), null, 'display:none@5 prunes t');
+  t.style.display = 'block';
+  assert.equal(hit(25, 25)?.target, t, 'display:block picked up after late-index API write');
+  assert.equal(hit(70, 120), null, 'overflowX:hidden@5 clips overflowing child k');
+  p.style.overflowX = 'visible';
+  assert.equal(hit(70, 120)?.target, k, 'overflowX:visible picked up after late-index API write');
+  assert.equal(hit(105, 5)?.target, u, 'unrelated sibling unaffected');
+});
+
+test('M56 P1-1: inner-entry mutation invalidates settled info, radius and transform skips', () => {
+  const d = createVirtualDocument();
+  d.body.innerHTML = '<div id="m"></div><div id="r"></div><div id="x"></div>';
+  const m = d.getElementById('m');
+  const r = d.getElementById('r');
+  const x = d.getElementById('x');
+  const layout = new Map();
+  layout.set(m, { x: 0, y: 0, width: 100, height: 100 });
+  layout.set(r, { x: 200, y: 0, width: 100, height: 100 });
+  layout.set(x, { x: 400, y: 0, width: 50, height: 50 });
+  const hit = (px, py) => hitTestDocument({ doc: d, x: px, y: py, getLayoutOf: (n) => layout.get(n) || null });
+  const fillers = [
+    ['color', 'red'], ['backgroundColor', 'blue'], ['marginTop', '1px'],
+    ['paddingTop', '2px'], ['fontSize', '16px'],
+  ];
+  for (const [prop, value] of fillers) {
+    m.style[prop] = value;
+    r.style[prop] = value;
+    x.style[prop] = value;
+  }
+  m.style.display = 'block';
+  r.style.paddingLeft = '3px';
+  x.style.paddingLeft = '3px';
+  // info path: inner-entry value write at index 5.
+  assert.equal(hit(50, 50)?.target, m);
+  assert.equal(readStyleInfo(m.style).displayNone, false);
+  m.style._entries[5][1] = 'none';
+  assert.equal(m.style.display, 'none', 'proxy observes inner-entry write');
+  assert.equal(readStyleInfo(m.style).displayNone, true, 'settled info invalidated by inner-entry write');
+  assert.equal(hit(50, 50), null, 'hit test prunes after inner-entry write');
+  m.style._entries[5][1] = 'block';
+  assert.equal(hit(50, 50)?.target, m, 'hit test restored after inner-entry write back');
+  // radius skip: late entry renamed to a radius longhand in place.
+  assert.equal(readStyleInfo(r.style).displayNone, false);
+  assert.equal(hit(202, 2)?.target, r, 'square corner hits before inner rename');
+  r.style._entries[5][0] = 'borderTopLeftRadius';
+  r.style._entries[5][1] = '20px';
+  assert.equal(r.style.borderTopLeftRadius, '20px', 'proxy observes renamed inner entry');
+  assert.equal(hit(202, 2), null, 'rounded corner excluded after inner rename');
+  assert.equal(hit(250, 50)?.target, r, 'center still hits after radius appears');
+  // transform skip: late entry renamed to transform in place.
+  assert.equal(hit(425, 25)?.target, x, 'untransformed spot hits before inner rename');
+  x.style._entries[5][0] = 'transform';
+  x.style._entries[5][1] = 'translateX(100px)';
+  assert.equal(x.style.transform, 'translateX(100px)', 'proxy observes renamed transform entry');
+  assert.equal(hit(425, 25), null, 'original spot misses after transform appears');
+  assert.equal(hit(525, 25)?.target, x, 'translated spot hits after transform appears');
+});
+
+// --- M56 round2 rework: P1-2 genuine-class brand + proxy-shape admission ---
+
+test('M56 P1-2: forged same-named VStyleDeclaration classes fail closed to legacy reads', () => {
+  // A plain class named VStyleDeclaration whose own fields disagree with
+  // _entries must read like the legacy object, not like the entries path.
+  class VStyleDeclaration {
+    constructor() {
+      this._entries = [['display', 'none', ''], ['visibility', 'hidden', ''], ['overflowX', 'hidden', '']];
+      this.display = 'block';
+      this.visibility = 'visible';
+      this.overflowX = 'visible';
+    }
+  }
+  const fake = new VStyleDeclaration();
+  assert.deepEqual(
+    infoTuple(readStyleInfo(fake)),
+    infoTuple(readStyleInfo({ display: 'block', visibility: 'visible', overflowX: 'visible' })),
+  );
+  assert.equal(readStyleInfo(fake).displayNone, false);
+  assert.equal(readStyleInfo(fake).visibilityState, 'visible');
+  assert.equal(readStyleInfo(fake).overflowClipX, false);
+
+  // Same-named class with only _entries: legacy reads see no own fields.
+  const FakeEntriesOnly = class VStyleDeclaration {
+    constructor() { this._entries = [['display', 'none', '']]; }
+  };
+  const entriesOnly = new FakeEntriesOnly();
+  assert.equal(entriesOnly.display, undefined);
+  assert.deepEqual(infoTuple(readStyleInfo(entriesOnly)), infoTuple(readStyleInfo({})));
+  assert.equal(readStyleInfo(entriesOnly).displayNone, false, 'legacy reads undefined display, not entries');
+
+  // Prototype chain merely carrying a VStyleDeclaration constructor name.
+  const protoSpoof = Object.create({ constructor: function VStyleDeclaration() {} });
+  protoSpoof._entries = [['display', 'none', '']];
+  protoSpoof.display = 'block';
+  assert.equal(readStyleInfo(protoSpoof).displayNone, false);
+
+  // Genuine prototype chain without the proxy trap: instanceof passes and
+  // the prototype length/cssText getters still mirror _entries, so the
+  // proxy-shape sentinel/display cross-check must reject it to legacy.
+  const genuine = vnodeStyle({ display: 'block' });
+  const VStyle = Object.getPrototypeOf(genuine).constructor;
+  const protoInherited = Object.create(VStyle.prototype);
+  protoInherited._entries = [['display', 'none', '']];
+  protoInherited.display = 'block';
+  assert.equal(protoInherited instanceof VStyle, true);
+  assert.equal(protoInherited.length, 1, 'prototype length getter mirrors _entries');
+  assert.equal(protoInherited.cssText, 'display: none', 'prototype cssText getter serializes');
+  assert.deepEqual(infoTuple(readStyleInfo(protoInherited)), infoTuple(readStyleInfo({ display: 'block' })));
+  const protoNoField = Object.create(VStyle.prototype);
+  protoNoField._entries = [['display', 'none', '']];
+  assert.equal(protoNoField instanceof VStyle, true);
+  assert.equal(readStyleInfo(protoNoField).displayNone, false, 'prototype spoof without own field still legacy');
+});
+
+test('M56 P1-2: objects inheriting a genuine declaration stay exact on the entries path', () => {
+  const genuine = vnodeStyle({ display: 'none', overflowX: 'hidden' });
+  const VStyle = Object.getPrototypeOf(genuine).constructor;
+  const wrapper = Object.create(genuine);
+  assert.equal(wrapper instanceof VStyle, true);
+  assert.equal(wrapper.display, 'none');
+  const info = readStyleInfo(wrapper);
+  assert.equal(info.displayNone, true);
+  assert.equal(info.overflowClipX, true);
+  assert.deepEqual(infoTuple(info), infoTuple(readStyleInfo(genuine)));
+});

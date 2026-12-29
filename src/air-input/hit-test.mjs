@@ -85,6 +85,7 @@ import {
   DISPLAY, OVERFLOW, POSITION, POINTER_EVENTS, STYLE_STRIDE_U32, STYLE_U32, VISIBILITY,
   readStyleF32, readStyleI32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import { VStyleDeclaration } from '../air-vnode/style.mjs';
 import {
   compareStackKeys, intersectRects, normalizeLayoutBox,
 } from './geometry.mjs';
@@ -560,6 +561,38 @@ function isNoneTokenString(value) {
     && (t.charCodeAt(2) | 32) === 110 && (t.charCodeAt(3) | 32) === 101;
 }
 
+// M56 round2: content snapshot helpers for admitted VStyleDeclarations.
+// The declaration mutates `_entries` in place for common single-longhand
+// writes (`_setProp` replaces `_entries[idx]` at style.mjs:933 keeping the
+// array identity and length), and direct entry mutation
+// (`_entries[i][1] = ...`) keeps both identity and element identity. A
+// snapshot of name/value/priority for EVERY entry catches all of those at
+// any index. Array swaps carrying identical content remain a cache hit —
+// the cached values are identical by construction.
+function entriesMatchSnapshot(entries, snapshot) {
+  if (!Array.isArray(entries)) return false;
+  const n = entries.length;
+  if (n * 3 !== snapshot.length) return false;
+  for (let i = 0; i < n; i += 1) {
+    const entry = entries[i];
+    if (!Array.isArray(entry)) return false;
+    const j = i * 3;
+    if (entry[0] !== snapshot[j] || entry[1] !== snapshot[j + 1]) return false;
+    const priority = entry[2] === undefined ? '' : entry[2];
+    if (priority !== snapshot[j + 2]) return false;
+  }
+  return true;
+}
+
+function snapshotsEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * M56 round2: VStyleDeclaration entries fast path for readStyleInfo.
  *
@@ -578,48 +611,38 @@ function isNoneTokenString(value) {
  * entries with identical results (empty/missing entry = undeclared).
  *
  * Admission is deliberately narrow so foreign/hostile style objects keep
- * the legacy path exactly: the prototype chain must contain an object
- * whose constructor is named VStyleDeclaration (structural check via
- * constructor name — importing air-vnode/style.mjs here would invert the
- * air-input -> air-vnode dependency direction air-input is careful to
- * avoid outside events.mjs), `_entries` must be an array of triples with
- * string values, camel names must be unique (legacy proxy get returns the
- * FIRST match; a duplicate would make entry-map lookup diverge), and the
- * entries must not mention kebab keys, priorities, or shorthand-only
- * spellings the legacy chain could observe (overflow / pointer-events /
- * z-index as entry names never occur in a genuine declaration, which
- * stores camelCase longhands only — their presence means a forged
- * _entries array, so fall back). Any doubt -> null -> legacy path.
- * Values are fed through the very same classifiers as the legacy reads
- * (visibilityStateOf, pointerEventsStateOf, overflowValueClips, ...), so
- * string semantics (trim/lowercase, numeric parse, global keywords) are
- * byte-identical by construction.
+ * the legacy path exactly:
+ * - brand: the object must be `instanceof VStyleDeclaration` (the genuine
+ *   constructor imported from air-vnode/style.mjs; air-vnode has no
+ *   air-input imports so there is no cycle). A foreign class that merely
+ *   reuses the name `VStyleDeclaration` is rejected.
+ * - proxy shape: `instanceof` alone is still spoofable via
+ *   `Object.create(VStyleDeclaration.prototype)` + own fields, so the get
+ *   trap behaviors the fast path relies on are verified: `length` mirrors
+ *   `_entries.length`, `cssText` is a string, every undeclared property
+ *   read returns '' (the genuine proxy's sentinel, never undefined), and
+ *   the consumed `display` read equals the stored entry (or '' when
+ *   absent). Any mismatch -> null -> legacy property reads.
+ * - entries: `_entries` must be an array of triples with string name and
+ *   value (empty/absent priority only), camel names must be unique (legacy
+ *   proxy get returns the FIRST match; a duplicate would make entry-map
+ *   lookup diverge), and the entries must not mention kebab keys or
+ *   shorthand-only spellings the legacy chain could observe (overflow /
+ *   pointer-events / z-index as entry names never occur in a genuine
+ *   declaration, which stores camelCase longhands only — their presence
+ *   means a hand-edited/forged _entries array, so fall back).
+ * Any doubt -> null -> legacy path. Values are fed through the very same
+ * classifiers as the legacy reads (visibilityStateOf, pointerEventsStateOf,
+ * overflowValueClips, ...), so string semantics (trim/lowercase, numeric
+ * parse, global keywords) are byte-identical by construction.
  */
-function styleEntriesMap(style) {
+function admitStyleEntries(style) {
   if (!style || typeof style !== 'object') return null;
-  let proto = null;
   try {
-    proto = Object.getPrototypeOf(style);
+    if (!(style instanceof VStyleDeclaration)) return null;
   } catch {
     return null;
   }
-  let isVStyle = false;
-  for (let depth = 0; proto && depth < 8; depth += 1) {
-    let ctorName = null;
-    try {
-      const ctor = proto.constructor;
-      ctorName = ctor && typeof ctor === 'function' ? ctor.name : null;
-    } catch {
-      return null;
-    }
-    if (ctorName === 'VStyleDeclaration') { isVStyle = true; break; }
-    try {
-      proto = Object.getPrototypeOf(proto);
-    } catch {
-      return null;
-    }
-  }
-  if (!isVStyle) return null;
   let entries;
   try {
     entries = style._entries;
@@ -627,95 +650,94 @@ function styleEntriesMap(style) {
     return null;
   }
   if (!Array.isArray(entries)) return null;
+  const n = entries.length;
   const map = new Map();
-  for (let i = 0; i < entries.length; i += 1) {
+  const snapshot = new Array(n * 3);
+  for (let i = 0; i < n; i += 1) {
     const entry = entries[i];
     if (!Array.isArray(entry) || entry.length < 2) return null;
     const name = entry[0];
     const value = entry[1];
     if (typeof name !== 'string' || typeof value !== 'string') return null;
-    if (entry[2] !== undefined && entry[2] !== '') return null;
-    // Kebab entry names and shorthand spellings never occur in a genuine
-    // declaration (it stores canonical camelCase longhands; `overflow`
-    // writes expand to overflowX/overflowY). Their presence means the
-    // _entries array is forged — legacy reads could observe them.
+    const priority = entry[2] === undefined ? '' : entry[2];
+    if (priority !== '') return null;
     if (name === 'overflow' || name === 'pointer-events' || name === 'z-index'
       || name.includes('-')) return null;
     if (map.has(name)) return null;
     map.set(name, value);
+    const j = i * 3;
+    snapshot[j] = name;
+    snapshot[j + 1] = value;
+    snapshot[j + 2] = priority;
   }
-  return map;
+  // Genuine proxy get-trap brand checks (see admission docs above).
+  try {
+    if (style.length !== n) return null;
+    if (typeof style.cssText !== 'string') return null;
+    if (style.m56AdmitSentinel !== '') return null;
+    const display = map.get('display');
+    if (style.display !== (display === undefined ? '' : display)) return null;
+  } catch {
+    return null;
+  }
+  return { map, snapshot };
 }
 
 // M56 round2: per-declaration settled cache. Keyed by the style object
-// (WeakMap), validated by `_entries` array identity + length. The
-// VStyleDeclaration proxy replaces `_entries` wholesale on every mutation
-// that goes through its API (set/delete/cssText apply a fresh filtered
-// array — verified in air-vnode/style.mjs set/delete traps), while
-// in-place element writes through the exposed array reference are the
-// established mutation channel of nodes.mjs cloning
-// (`_replaceEntries(this._styleDecl._entriesArray())` also swaps the
-// array), so identity+length validation covers every API mutation.
-// Same-length in-place element replacement (entries[i] = [...]) would
-// keep identity+length and could serve stale info; the entries fast path
-// below additionally requires string values + unique camel names, and
-// the settled entry stores element identities of the first few slots
-// to catch the common in-place rewrites. Deep in-place forgery beyond
-// that falls back only on next array swap — documented residual, same
-// class as any identity-keyed memo. Non-VStyleDeclaration styles never
-// reach here (admission in styleEntriesMap), so plain-object styles
-// always take the legacy path with exact getter semantics.
+// (WeakMap) and validated against the content snapshot captured at
+// admission (name/value/priority of EVERY entry, see entriesMatchSnapshot).
+// Any mutation the genuine declaration supports invalidates the record on
+// the next read: `_setProp` longhand updates replace `_entries[idx]` in
+// place at any index (style.mjs:933), direct entry writes mutate
+// `_entries[i]`, `removeProperty`/empty writes splice, and
+// shorthand/cssText/delete/_replaceEntries swap the array — all of them
+// change at least one snapshotted triple. That keeps the settled info/map
+// byte-identical to the legacy proxy property reads at every call.
+// Non-VStyleDeclaration styles never reach here (admission is
+// `instanceof VStyleDeclaration` + proxy-shape checks), so plain-object and
+// foreign styles always take the legacy path with exact getter semantics.
 const styleInfoCache = new WeakMap();
+
+function settledSnapshotMatches(style, snapshot) {
+  let entries;
+  try { entries = style._entries; } catch { return false; }
+  return entriesMatchSnapshot(entries, snapshot);
+}
+
 function settledStyleInfo(style) {
   try {
     const hit = styleInfoCache.get(style);
     if (!hit || !hit.info) return null;
-    const entries = style._entries;
-    if (!Array.isArray(entries)) return null;
-    if (entries !== hit.entriesRef || entries.length !== hit.length) return null;
-    const probe = hit.probe;
-    for (let i = 0; i < probe.length; i += 1) {
-      if (entries[i] !== probe[i]) return null;
-    }
+    if (!settledSnapshotMatches(style, hit.snapshot)) return null;
     return hit.info;
   } catch {
     return null;
   }
 }
 
-// Validated entries map for a settled VStyleDeclaration (same identity +
-// length + head-probe validation as settledStyleInfo, plus admission via
-// styleEntriesMap on a cache miss). Returns null when the style is not a
-// genuine VStyleDeclaration — callers then use the legacy property reads.
-// The map is rebuilt only when the declaration mutates (array swap on API
-// writes), so repeated hit tests read display/transform/radius values
-// without proxy trap round-trips.
+// Validated entries map for a settled VStyleDeclaration (same snapshot
+// validation as settledStyleInfo, plus admission via admitStyleEntries on
+// a cache miss). Returns null when the style is not a genuine
+// VStyleDeclaration — callers then use the legacy property reads.
 //
 // CACHE COHERENCE (single writer): readStyleInfo is the ONLY caller that
-// populates info; both helpers share ONE cache record per style object
-// via cacheSettledRecord(), which preserves whichever of {info, map} the
-// other path already computed for the SAME _entries array. A stale record
-// (different array) is never merged across: the new array gets exactly
-// the newly computed piece, and the other piece is recomputed from the
-// new array on its next use. Validation (identity + length + head probe)
-// runs on every read, so a record whose array was mutated in place is
-// detected and rebuilt instead of serving stale values — this is what
-// keeps the 1200-sibling perf guards honest: nodes parsed from HTML
-// start with an empty (stable-array) declaration, and any later inline
-// style write swaps the array, invalidating the record exactly once.
-function cacheSettledRecord(style, entries, patch) {
+// populates info; both helpers share ONE cache record per style object via
+// cacheSettledRecord(), which preserves whichever of {info, map} was
+// computed for the SAME snapshot content. A record whose declaration
+// changed is never merged across: the new content gets exactly the newly
+// computed piece, and the other piece is recomputed from the new content
+// on its next use. Validation runs on every read, so an in-place mutation
+// (including _setProp element replacement beyond the head of the array,
+// and inner-entry writes) is detected and rebuilt instead of serving stale
+// values.
+function cacheSettledRecord(style, snapshot, patch) {
   try {
     const prev = styleInfoCache.get(style);
-    const sameArray = prev && prev.entriesRef === entries && prev.length === entries.length;
-    const probe = [];
-    const n = Math.min(entries.length, 4);
-    for (let i = 0; i < n; i += 1) probe.push(entries[i]);
+    const sameContent = prev !== undefined && snapshotsEqual(prev.snapshot, snapshot);
     styleInfoCache.set(style, {
-      entriesRef: entries,
-      length: entries.length,
-      probe,
-      info: patch.info !== undefined ? patch.info : (sameArray ? prev.info : null),
-      map: patch.map !== undefined ? patch.map : (sameArray ? prev.map : null),
+      snapshot,
+      info: patch.info !== undefined ? patch.info : (sameContent ? prev.info : null),
+      map: patch.map !== undefined ? patch.map : (sameContent ? prev.map : null),
     });
   } catch { /* 缓存失败按无缓存处理 */ }
 }
@@ -724,30 +746,14 @@ function settledEntriesMap(style) {
   if (!style || typeof style !== 'object') return null;
   try {
     const hit = styleInfoCache.get(style);
-    if (hit && hit.map) {
-      const entries = style._entries;
-      if (Array.isArray(entries) && entries === hit.entriesRef && entries.length === hit.length) {
-        const probe = hit.probe;
-        let ok = true;
-        for (let i = 0; i < probe.length; i += 1) {
-          if (entries[i] !== probe[i]) { ok = false; break; }
-        }
-        if (ok) return hit.map;
-      }
-    }
+    if (hit && hit.map && settledSnapshotMatches(style, hit.snapshot)) return hit.map;
   } catch {
     return null;
   }
-  const map = styleEntriesMap(style);
-  if (!map) return null;
-  let entries = null;
-  try { entries = style._entries; } catch { entries = null; }
-  if (Array.isArray(entries)) cacheSettledRecord(style, entries, { map });
-  return map;
-}
-
-function rememberStyleInfo(style, entries, info) {
-  cacheSettledRecord(style, entries, { info });
+  const admitted = admitStyleEntries(style);
+  if (!admitted) return null;
+  cacheSettledRecord(style, admitted.snapshot, { map: admitted.map });
+  return admitted.map;
 }
 
 function readEntriesStyleInfo(style, map) {
@@ -931,12 +937,16 @@ export function readStyleInfo(style) {
     const settled = settledStyleInfo(style);
     if (settled) return settled;
     if (isStyleRecordLike(style)) return readRecordStyleInfo(style);
-    const entriesMap = styleEntriesMap(style);
-    if (entriesMap) {
-      const info = readEntriesStyleInfo(style, entriesMap);
-      let entries = null;
-      try { entries = style._entries; } catch { entries = null; }
-      if (Array.isArray(entries)) rememberStyleInfo(style, entries, info);
+    let admitted = null;
+    const cached = styleInfoCache.get(style);
+    if (cached && cached.map && settledSnapshotMatches(style, cached.snapshot)) {
+      admitted = { map: cached.map, snapshot: cached.snapshot };
+    } else {
+      admitted = admitStyleEntries(style);
+    }
+    if (admitted) {
+      const info = readEntriesStyleInfo(style, admitted.map);
+      cacheSettledRecord(style, admitted.snapshot, { info });
       return info;
     }
     return readObjectStyleInfo(style);
@@ -1244,7 +1254,7 @@ export function hitTestDocument(input) {
       // plus a normalize('') attempt. The entries answer is identical:
       // missing entry === '' === absent for both fields (see
       // readCssStyleTransform '' handling). Only taken when the
-      // declaration is genuinely settled (validated _entries identity).
+      // declaration is genuinely settled (validated entries snapshot).
       const settledMap = settledEntriesMap(rawStyle);
       if (settledMap && !settledMap.has('transform') && !settledMap.has('transformRef')) {
         return null;
