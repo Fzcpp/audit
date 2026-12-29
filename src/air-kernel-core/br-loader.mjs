@@ -91,8 +91,10 @@ function errorMessage(e) {
   return e && e.message ? e.message : String(e);
 }
 
-function optionError(message) {
-  return new BrLoaderError(message, BR_ERROR_CODES.INVALID_OPTIONS, { phase: 'options' });
+function optionError(message, cause) {
+  const details = { phase: 'options' };
+  if (cause !== undefined) details.cause = cause;
+  return new BrLoaderError(message, BR_ERROR_CODES.INVALID_OPTIONS, details);
 }
 
 function inputError(message, details = {}) {
@@ -100,21 +102,31 @@ function inputError(message, details = {}) {
 }
 
 // 子视图安全的字节拷贝：ArrayBuffer 整取、任意 ArrayBufferView 按
-// byteOffset/byteLength 取范围，结果为与源脱钩的新 Uint8Array。
+// byteOffset/byteLength 取范围，结果为与源脱钩的新 Uint8Array。detached
+// 缓冲在构造视图时抛原始 TypeError，此处统一收口为编码的 INVALID_INPUT。
 function copyBytes(value) {
-  if (value instanceof ArrayBuffer
-    || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
-    return new Uint8Array(value).slice();
+  try {
+    if (value instanceof ArrayBuffer
+      || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)) {
+      return new Uint8Array(value).slice();
+    }
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+  } catch (e) {
+    throw inputError(`byte source is not readable (detached or invalid view): ${errorMessage(e)}`, { cause: e });
   }
-  return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
 }
 
 export function isWasmBytes(value) {
   if (!isByteSource(value)) return false;
-  const view = value instanceof ArrayBuffer
-    || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
-    ? new Uint8Array(value)
-    : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  let view;
+  try {
+    view = value instanceof ArrayBuffer
+      || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
+      ? new Uint8Array(value)
+      : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  } catch {
+    return false;
+  }
   if (view.byteLength < WASM_MAGIC_BYTES.length) return false;
   for (let i = 0; i < WASM_MAGIC_BYTES.length; i += 1) {
     if (view[i] !== WASM_MAGIC_BYTES[i]) return false;
@@ -153,9 +165,13 @@ function validateDecompressorShape(value, label) {
 // 选项形状校验（fail-fast，与是否走解压路径无关）：畸形选项一律在触碰
 // 输入字节前抛 INVALID_OPTIONS。注意「形状合法但宿主不可用」（如全局无
 // DecompressionStream）不在此处判错，留到真正需要解压时抛
-// DECOMPRESSOR_UNAVAILABLE——纯 wasm 直通路径不要求解压器存在。
-function normalizeOptions(options) {
-  if (!isPlainObject(options)) throw new TypeError('br-loader: options must be a plain object');
+// DECOMPRESSOR_UNAVAILABLE——纯 wasm 直通路径不要求解压器存在。校验期任意
+// 非编码错误（getter 抛错等）在外层 normalizeOptions 统一收口为带 cause 的
+// INVALID_OPTIONS，保证调用方只靠 .code 即可完成错误分类。
+function normalizeOptionsInner(options) {
+  if (!isPlainObject(options)) {
+    throw optionError(`options must be a plain object, got ${describeValue(options)}`);
+  }
   const out = {};
   const encoding = options.encoding === undefined ? 'auto' : options.encoding;
   if (typeof encoding !== 'string' || !ENCODING_SET.has(encoding)) {
@@ -204,6 +220,15 @@ function normalizeOptions(options) {
   return out;
 }
 
+function normalizeOptions(options) {
+  try {
+    return normalizeOptionsInner(options);
+  } catch (e) {
+    if (e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS) throw e;
+    throw optionError(`options validation failed: ${errorMessage(e)}`, e);
+  }
+}
+
 function mergeOptions(base, overrides) {
   const merged = { ...base };
   if (overrides === undefined) return merged;
@@ -213,20 +238,60 @@ function mergeOptions(base, overrides) {
   return merged;
 }
 
+const MAX_UNWRAP_STEPS = 100;
+
+// 故意不写 `await current`：await 对同步自递归 thenable 会在 V8 内部展开
+// 成无限微任务链（PromiseResolveThenableJob 反复入队），连 setTimeout 都
+// 得不到机会（实测：单次 await 自解析 thenable 即可饿死定时器）。直接以
+// (resolve, reject) 回调调用 then 同样有坑：把原始值交给 promise 的
+// resolve() 会再次触发同化展开。所以这里把值捕获进一个无 then 的盒子
+// 再 resolve——解包决策权始终在本函数手里：自引用 identity 立即命中，
+// 互引/深嵌套由步数上限硬顶，同步回调的反复调用由 settled 单次语义吸收。
+function settleThenable(current, thenFn) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    try {
+      thenFn.call(current, (v) => {
+        if (settled) return;
+        settled = true;
+        resolve({ unwrapValue: v });
+      }, (e) => {
+        if (settled) return;
+        settled = true;
+        reject(e);
+      });
+    } catch (e) {
+      if (!settled) {
+        settled = true;
+        reject(e);
+      }
+    }
+  });
+}
+
 async function unwrapInput(input) {
   let current = input;
-  for (;;) {
-    if (current !== null && (typeof current === 'object' || typeof current === 'function')
-      && typeof current.then === 'function') {
-      try {
-        current = await current;
-      } catch (e) {
-        throw inputError(`input promise rejected: ${errorMessage(e)}`, { cause: e });
-      }
-      continue;
+  for (let step = 0; step < MAX_UNWRAP_STEPS; step += 1) {
+    if (current === null || (typeof current !== 'object' && typeof current !== 'function')) return current;
+    let thenFn;
+    try {
+      thenFn = current.then;
+    } catch (e) {
+      throw inputError(`input.then access threw: ${errorMessage(e)}`, { cause: e });
     }
-    return current;
+    if (typeof thenFn !== 'function') return current;
+    let next;
+    try {
+      next = (await settleThenable(current, thenFn)).unwrapValue;
+    } catch (e) {
+      throw inputError(`input promise rejected: ${errorMessage(e)}`, { cause: e });
+    }
+    if (next === current) {
+      throw inputError('input thenable resolved to itself (cycle detected); refusing to unwrap indefinitely');
+    }
+    current = next;
   }
+  throw inputError(`input thenable exceeded ${MAX_UNWRAP_STEPS} unwrap steps; refusing to unwrap indefinitely`);
 }
 
 // 输入归一化为 { bytes: Uint8Array 副本, pathHint: string|null }。
@@ -608,7 +673,13 @@ export async function resolveWasmBytes(input, options = {}) {
  * 尺寸上限与回退语义与 resolveWasmBytes 一致。
  */
 export async function decompressBrotli(input, options = {}) {
-  const opts = normalizeOptions({ ...options, expectWasm: options.expectWasm === undefined ? false : options.expectWasm });
+  const base = normalizeOptions(options);
+  // normalizeOptions 的 expectWasm 缺省是 true；本 API 的缺省 false 只在
+  // 调用方未显式传该键时生效（base 无法区分「显式 true」与「缺省」，
+  // 故读原 options 判断显式性——原 options 已通过 normalize 的形状校验）。
+  const opts = options.expectWasm === undefined
+    ? normalizeOptions({ ...base, expectWasm: false })
+    : base;
   const { bytes } = await materializeInput(input, opts);
   if (bytes.byteLength === 0) {
     throw inputError('input bytes must be non-empty', { inputBytes: 0 });
@@ -679,7 +750,12 @@ function normalizeInstantiateResult(raw) {
  * 在 `cause` 中保留宿主错误。
  */
 export async function instantiateWasmBytes(input, options = {}) {
-  const opts = normalizeOptions({ ...options, expectWasm: options.expectWasm === undefined ? true : options.expectWasm });
+  const base = normalizeOptions(options);
+  // 同 decompressBrotli：缺省强制 true，显式 false 原样保留以便走下方
+  // fail-closed 门；显式 true 本就与缺省同值，无需区分。
+  const opts = options.expectWasm === undefined
+    ? normalizeOptions({ ...base, expectWasm: true })
+    : base;
   if (!opts.expectWasm) {
     throw optionError('instantiateWasmBytes requires expectWasm (wasm magic verification) to be enabled');
   }
@@ -715,13 +791,15 @@ export async function instantiateWasmBytes(input, options = {}) {
 /**
  * 工厂：用一组默认选项绑定出 frozen loader 对象
  * `{ resolve, decompress, instantiate, defaults }`，单次调用可传覆盖项
- * （显式 undefined 视为不覆盖）。默认选项在创建期即校验形状（fail-fast）。
+ * （显式 undefined 视为不覆盖）。默认选项在创建期即校验形状（fail-fast），
+ * 且行为自创建时的归一化快照 `base` 合并——调用方事后修改原选项对象不会
+ * 泄漏进 loader 行为，`defaults` 与实际行为始终一致。
  */
 export function createBrLoader(defaultOptions = {}) {
   const base = normalizeOptions(defaultOptions);
-  const resolve = (input, overrides) => resolveNormalized(input, normalizeOptions(mergeOptions(defaultOptions, overrides)));
-  const decompress = (input, overrides) => decompressBrotli(input, mergeOptions(defaultOptions, overrides));
-  const instantiate = (input, overrides) => instantiateWasmBytes(input, mergeOptions(defaultOptions, overrides));
+  const resolve = (input, overrides) => resolveNormalized(input, normalizeOptions(mergeOptions(base, overrides)));
+  const decompress = (input, overrides) => decompressBrotli(input, mergeOptions(base, overrides));
+  const instantiate = (input, overrides) => instantiateWasmBytes(input, mergeOptions(base, overrides));
   return Object.freeze({
     resolve,
     decompress,

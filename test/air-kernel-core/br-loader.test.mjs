@@ -515,3 +515,91 @@ test('decompressor returning a non-byte result fails closed with INVALID_RESULT 
     (e) => e.code === BR_ERROR_CODES.INVALID_RESULT && e.cause === 'garbage',
   );
 });
+
+// --- Review round 2 regressions (P2-1/P2-2/P2-3 + detached/then-getter minors) ---
+
+test('non-object and getter-throwing options reject as coded INVALID_OPTIONS (P2-1)', async () => {
+  for (const bad of [null, [], 42, 'x']) {
+    await assert.rejects(
+      resolveWasmBytes(WASM_STUB, bad),
+      (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS,
+      `options ${JSON.stringify(bad)} should be rejected with INVALID_OPTIONS`,
+    );
+    await assert.rejects(
+      decompressBrotli(COMP_STUB, bad),
+      (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS,
+    );
+  }
+  const evilOpts = {};
+  Object.defineProperty(evilOpts, 'encoding', {
+    enumerable: true,
+    get() { throw new Error('getter boom'); },
+  });
+  await assert.rejects(
+    resolveWasmBytes(WASM_STUB, evilOpts),
+    (e) => e instanceof BrLoaderError
+      && e.code === BR_ERROR_CODES.INVALID_OPTIONS
+      && e.cause && e.cause.message === 'getter boom',
+  );
+  assert.throws(
+    () => createBrLoader(evilOpts),
+    (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_OPTIONS && e.cause.message === 'getter boom',
+  );
+});
+
+test('self-resolving thenable input rejects INVALID_INPUT instead of hanging (P2-2)', { timeout: 5000 }, async () => {
+  const evil = { then(res) { res(evil); } };
+  await assert.rejects(
+    resolveWasmBytes(evil),
+    (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_INPUT,
+  );
+  await assert.rejects(
+    resolveWasmBytes({ bytes: evil }),
+    (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_INPUT,
+  );
+  const a = { then(res) { res(b); } };
+  const b = { then(res) { res(a); } };
+  await assert.rejects(
+    resolveWasmBytes(a),
+    (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_INPUT,
+  );
+  const throwingThen = {};
+  Object.defineProperty(throwingThen, 'then', {
+    get() { throw new Error('then boom'); },
+  });
+  await assert.rejects(
+    resolveWasmBytes(throwingThen),
+    (e) => e instanceof BrLoaderError
+      && e.code === BR_ERROR_CODES.INVALID_INPUT
+      && e.cause && e.cause.message === 'then boom',
+  );
+});
+
+test('createBrLoader binds a creation-time snapshot: later caller mutation cannot leak in (P2-3)', async () => {
+  const d = { decompressor: fakeDecompressor(WASM_STUB), maxOutputBytes: 1024 };
+  const loader = createBrLoader(d);
+  d.maxOutputBytes = 4;
+  d.decompressor = async () => { throw new Error('mutated decompressor must not run'); };
+  const res = await loader.resolve(COMP_STUB);
+  assert.equal(res.source, 'injected');
+  assert.equal(loader.defaults.maxOutputBytes, 1024);
+  const out = await loader.decompress(COMP_STUB);
+  assert.deepEqual([...out], [...WASM_STUB]);
+  // per-call overrides still win over the snapshot
+  await assert.rejects(
+    loader.resolve(COMP_STUB, { maxOutputBytes: 4 }),
+    (e) => e.code === BR_ERROR_CODES.SIZE_LIMIT_EXCEEDED,
+  );
+});
+
+test('detached ArrayBuffer input fails closed with coded INVALID_INPUT, isWasmBytes stays pure', async () => {
+  const buf = new ArrayBuffer(8);
+  new Uint8Array(buf).set(WASM_STUB);
+  structuredClone(buf, { transfer: [buf] });
+  assert.equal(buf.byteLength, 0);
+  assert.equal(isWasmBytes(buf), false);
+  await assert.rejects(
+    resolveWasmBytes(buf),
+    (e) => e instanceof BrLoaderError && e.code === BR_ERROR_CODES.INVALID_INPUT,
+  );
+});
