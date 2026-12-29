@@ -241,7 +241,7 @@ test('M24 enhanced wrapper caches intercepted method closures and keeps live tra
   const m2 = ctx.measureText('Hi');
   assert.equal(m1.width, 12);
   assert.equal(m2.width, 12);
-  assert.equal(typeof m1.actualBoundingBoxAscent, 'number');
+  assert.deepEqual(Object.keys(m1), ['width'], 'enhanced measureText forwards the host result verbatim');
   assert.equal(raw.opLog.filter((n) => n === 'measureText').length, measureCallsBefore + 2);
 
   // Tracked state still answers live after the closures were cached.
@@ -276,8 +276,8 @@ test('M24 shared-context enhanced upgrade still routes the plain wrapper to enha
   // The enhanced co-owner upgraded the shared wrapper state in place.
   assert.equal(wrapperA.measureText, wrapperA.measureText, 'upgraded wrapper memoizes enhanced methods');
   const metrics = wrapperA.measureText('Hi');
-  assert.equal(typeof metrics.actualBoundingBoxAscent, 'number');
-  assert.equal(metrics.actualBoundingBoxLeft, 0);
+  assert.deepEqual(metrics, { width: 12 }, 'upgraded wrapper forwards the host result verbatim');
+  assert.equal('actualBoundingBoxLeft' in metrics, false);
 });
 
 test('M24 dirty sub-rect uses scalar transform AABB and in-place union', () => {

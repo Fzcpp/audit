@@ -4,7 +4,9 @@
 //   - game/**：原游戏 site/ 整目录逐字节副本（排除 *.map 与旧 __audit）
 //   - rules.apr1：离线预烘焙 APR1 规则表（bakeGameSiteRulesSync，Phase F R-5 默认预烘焙）
 //   - keyframes.json：@keyframes 旁路 sidecar（与规则表同源，防止切换预烘焙后静默丢动画）
-//   - font.faf1：可选 FontAsset（仅在显式 --font/options.fontPath 提供宿主 TTF 时烘焙）
+//   - font.faf1：FontAsset（显式 --font/options.fontPath 提供宿主 TTF 时烘焙），是浏览器
+//     适配运行时唯一的字体度量真源；未提供 --font 的产物运行时会 fail-closed
+//     （ADAPTER_FONT_ASSET_REQUIRED），不再回退 Canvas measureText 度量
 //   - scene.json：确定性元数据（schema=audit-air1-project/2，无时间戳/绝对路径；含 prebake 清单）
 // 共享引擎资产写入 <out-root>/__engine/（每次构建幂等重生成/覆盖，不删其它游戏目录）。
 //

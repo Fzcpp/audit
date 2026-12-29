@@ -81,38 +81,53 @@ test('M911 default off: measureText/GetTransform/getLineDash pass through verbat
   assert.equal(ctx.getTransform().e, 0, 'un-enhanced wrapper never tracks the matrix');
 });
 
-test('M911 enhanced measureText synthesizes full TextMetrics from host width and font size', () => {
+test('M911 enhanced measureText forwards the host TextMetrics verbatim (no synthesized boxes)', () => {
   const { backend, el, ctx } = setup(true);
   const v0 = backend.getDirtyVersion(el);
   const m = ctx.measureText('Hello');
+  assert.deepEqual(Object.keys(m), ['width'], 'width-only host result stays width-only');
   assert.equal(m.width, 30);
-  assert.equal(m.actualBoundingBoxLeft, 0);
-  assert.equal(m.actualBoundingBoxRight, 30);
-  assert.ok(Math.abs(m.fontBoundingBoxAscent - 7.2) < 1e-9, '0.72em of 10px');
-  assert.ok(Math.abs(m.fontBoundingBoxDescent - 2.1) < 1e-9, '0.21em of 10px');
-  assert.ok(Math.abs(m.actualBoundingBoxAscent - 7.2) < 1e-9, 'capital H reaches full ascent');
-  assert.equal(m.actualBoundingBoxDescent, 0);
-  const lower = ctx.measureText('gym');
-  assert.ok(Math.abs(lower.actualBoundingBoxAscent - 5) < 1e-9, 'x-height letters only');
-  assert.ok(Math.abs(lower.actualBoundingBoxDescent - 2.1) < 1e-9, 'g/y descend');
+  for (const key of [
+    'actualBoundingBoxLeft', 'actualBoundingBoxRight',
+    'fontBoundingBoxAscent', 'fontBoundingBoxDescent',
+    'actualBoundingBoxAscent', 'actualBoundingBoxDescent',
+  ]) {
+    assert.equal(key in m, false, `no synthetic ${key} field on a host that does not report it`);
+  }
   const empty = ctx.measureText('');
+  assert.deepEqual(Object.keys(empty), ['width']);
   assert.equal(empty.width, 0);
-  assert.equal(empty.actualBoundingBoxAscent, 0);
-  assert.equal(empty.actualBoundingBoxDescent, 0);
-  assert.ok(Math.abs(empty.fontBoundingBoxAscent - 7.2) < 1e-9);
   assert.equal(backend.getDirtyVersion(el), v0, 'measureText stays non-painting');
-  assert.equal(backend.getStats().enhancedMeasureTextCalls, 3);
+  assert.equal(backend.getStats().enhancedMeasureTextCalls, 2);
 });
 
-test('M911 enhanced measureText derives boxes from the parsed font size', () => {
-  const { ctx } = setup(true);
-  ctx.font = 'bold 20px serif';
-  const m = ctx.measureText('A');
-  assert.ok(Math.abs(m.fontBoundingBoxAscent - 14.4) < 1e-9);
-  assert.ok(Math.abs(m.actualBoundingBoxAscent - 14.4) < 1e-9);
-  ctx.font = '16px sans-serif';
-  const m2 = ctx.measureText('x');
-  assert.ok(Math.abs(m2.actualBoundingBoxAscent - 8) < 1e-9);
+test('M911 enhanced measureText returns the host native TextMetrics object unchanged across fonts', () => {
+  const sentinel = { width: 12.5, fontBoundingBoxAscent: 99, actualBoundingBoxAscent: 7 };
+  const ctx = {
+    canvas: null,
+    font: '10px sans-serif',
+    measureText(text) {
+      if (text === 'A') return sentinel;
+      return { width: 4, actualBoundingBoxRight: 4 };
+    },
+    fillRect() {},
+    save() {},
+    restore() {},
+  };
+  const canvas = { width: 100, height: 100, getContext: (kind) => (kind === '2d' ? ctx : null) };
+  ctx.canvas = canvas;
+  const backend = createCanvasBackend({ enhanceContext: true, createHostCanvas: () => canvas });
+  const el = createVirtualCanvasElement({ width: 100, height: 100 });
+  const wrapped = backend.getContext(el, '2d');
+  wrapped.font = 'bold 20px serif';
+  const first = wrapped.measureText('A');
+  assert.equal(first, sentinel, 'host object identity is preserved');
+  assert.deepEqual(first, sentinel);
+  assert.equal(first.fontBoundingBoxAscent, 99, 'parsed font size never overrides host ascent');
+  assert.equal(first.actualBoundingBoxAscent, 7, 'text histogram never overrides host actual ascent');
+  wrapped.font = '16px sans-serif';
+  const second = wrapped.measureText('x');
+  assert.deepEqual(second, { width: 4, actualBoundingBoxRight: 4 });
 });
 
 test('M911 enhanced getTransform returns isolated copies; tracked matrix follows transform ops', () => {
@@ -288,12 +303,11 @@ test('M911 enhanced stats expose enhanceContext flag', () => {
 
 test('M911 P2-1 hostile toString/getters/index getters never throw on enhanced path', () => {
   const { ctx } = setup(true);
-  // measureText({ toString() { throw } }) — String(text) guarded -> ''.
+  // measureText({ toString() { throw } }) — the host throws; the enhanced
+  // path degrades to undefined (fail closed) and never fabricates metrics.
   const throwingString = { toString() { throw new Error('boom'); } };
   assert.doesNotThrow(() => ctx.measureText(throwingString));
-  const m = ctx.measureText(throwingString);
-  assert.equal(m.width, 0, 'unstringifiable text degrades to empty metrics');
-  assert.equal(m.actualBoundingBoxAscent, 0);
+  assert.equal(ctx.measureText(throwingString), undefined, 'host throw degrades to undefined, no synthetic metrics');
   // setTransform({ get a() { throw }, ... }) — property reads guarded -> NaN.
   ctx.translate(10, 20);
   const hostileMatrix = {
@@ -413,9 +427,8 @@ test('M911 P2-4 shared raw context: later enhanced owner upgrades the shared wra
   assert.equal(c1, c2, 'one shared wrapper instance for one raw context');
   // After upgrade both handles are enhanced and stats tell the truth.
   const m = c1.measureText('hello');
+  assert.deepEqual(Object.keys(m), ['width'], 'upgraded wrapper forwards the host TextMetrics verbatim');
   assert.equal(m.width, 30);
-  assert.ok(Math.abs(m.fontBoundingBoxAscent - 7.2) < 1e-9, 'upgraded wrapper synthesizes TextMetrics');
-  assert.ok(m.actualBoundingBoxRight === 30);
   assert.equal(enhanced.getStats().enhanceContext, true);
   assert.equal(enhanced.getStats().enhancedMeasureTextCalls, 1);
   assert.equal(plain.getStats().enhanceContext, true, 'plain backend reports effective (upgraded) state');

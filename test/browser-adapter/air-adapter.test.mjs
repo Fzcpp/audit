@@ -287,19 +287,28 @@ test('bootAirAdapter 启动失败：ready=false、error 形状、dataset=error �
     location: { href: 'https://example.github.io/lowpoly-game/audit/fake-game/index.html' },
     document: doc,
     performance: { now: () => 0 },
-    // 无 fetch：触发可诊断的启动失败
+    // 无 fetch：在 FontAsset 预烘焙门之后触发可诊断的启动失败
   };
   win.window = win;
-  const adapter = await bootAirAdapter({ gameId: 'fake-game', entry: 'index.html', engineBase: '../__engine/', gameBase: './game/' }, { window: win, document: doc });
+  const adapter = await bootAirAdapter({
+    gameId: 'fake-game',
+    entry: 'index.html',
+    engineBase: '../__engine/',
+    gameBase: './game/',
+    prebake: { rules: 'rules.apr1', keyframes: 'keyframes.json', fontAsset: { file: 'font.faf1', family: 'FakeSans' } },
+  }, { window: win, document: doc });
   assert.equal(win.__auditAdapter, adapter);
   assert.equal(adapter.schema, 'audit-air1-adapter/1');
   assert.equal(adapter.kind, 'air1-webgl2');
   assert.equal(adapter.ready, false);
   assert.deepEqual(adapter.renderedText, []);
-  assert.equal(adapter.error && typeof adapter.error, 'object');
+  assert.equal(adapter.error && typeof adapter.error === 'object', true);
   assert.equal(adapter.error.name, 'AirAdapterError');
   assert.equal(typeof adapter.error.code, 'string');
-  assert.ok(['FONT_SHAPER_WASM_FETCH_FAILED', 'GAME_ENTRY_FETCH_FAILED'].includes(adapter.error.code), `got ${adapter.error.code}`);
+  assert.ok(
+    ['FONT_SHAPER_WASM_FETCH_FAILED', 'GAME_ENTRY_FETCH_FAILED', 'ADAPTER_FONT_ASSET_FETCH_FAILED'].includes(adapter.error.code),
+    `got ${adapter.error.code}`,
+  );
   assert.equal(typeof adapter.error.message, 'string');
   assert.ok(adapter.error.message.length > 0);
   assert.equal(doc.documentElement.dataset.auditAdapterState, 'error');
@@ -309,6 +318,63 @@ test('bootAirAdapter 启动失败：ready=false、error 形状、dataset=error �
   assert.ok(el.textContent.includes('AIR1 适配启动失败'));
   assert.ok(el.textContent.includes(adapter.error.message));
   assert.equal(appended.includes(el), true);
+});
+
+test('bootAirAdapter 缺预烘焙 FontAsset 时 fail-closed（ADAPTER_FONT_ASSET_REQUIRED，不回退 Canvas measureText）', async () => {
+  const created = [];
+  const appended = [];
+  const el = {
+    id: '',
+    textContent: '',
+    style: {},
+    setAttribute(name, value) { this[name] = value; },
+  };
+  const doc = {
+    documentElement: { dataset: {} },
+    body: {
+      children: [],
+      appendChild(node) {
+        appended.push(node);
+        this.children.push(node);
+        return node;
+      },
+    },
+    createElement(tag) {
+      created.push(tag);
+      if (tag === 'div') return el;
+      if (tag === 'canvas') return { width: 0, height: 0, getContext: () => null };
+      throw new Error(`unexpected tag ${tag}`);
+    },
+    getElementById(id) { return id === 'air-adapter-error' && appended.includes(el) ? el : null; },
+  };
+  let fetchCalls = 0;
+  const win = {
+    location: { href: 'https://example.github.io/lowpoly-game/audit/fake-game/index.html' },
+    document: doc,
+    performance: { now: () => 0 },
+    fetch: () => { fetchCalls += 1; throw new Error('fetch must not run'); },
+  };
+  win.window = win;
+  const adapter = await bootAirAdapter({
+    gameId: 'fake-game',
+    entry: 'index.html',
+    engineBase: '../__engine/',
+    gameBase: './game/',
+    prebake: { rules: 'rules.apr1', keyframes: 'keyframes.json' },
+  }, { window: win, document: doc });
+  assert.equal(adapter.ready, false);
+  assert.equal(adapter.error && adapter.error.name, 'AirAdapterError');
+  assert.equal(adapter.error.code, 'ADAPTER_FONT_ASSET_REQUIRED');
+  assert.ok(adapter.error.message.includes('FontAsset'));
+  assert.equal(fetchCalls, 0, 'fail-closed 发生在任何资源抓取之前');
+  assert.equal(created.includes('canvas'), false, '不再铸造 Canvas 度量 canvas 回退');
+  assert.equal(doc.documentElement.dataset.auditAdapterState, 'error');
+  assert.equal(el.id, 'air-adapter-error');
+  assert.equal(appended.includes(el), true);
+  // 无 prebake（旧产物）同样 fail-closed。
+  const legacy = await bootAirAdapter({ gameId: 'fake-game', entry: 'index.html', engineBase: '../__engine/', gameBase: './game/' }, { window: win, document: doc });
+  assert.equal(legacy.error && legacy.error.code, 'ADAPTER_FONT_ASSET_REQUIRED');
+  assert.equal(fetchCalls, 0);
 });
 
 test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧 overlay', () => {
@@ -324,9 +390,14 @@ test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧
   for (const rel of [
     "'../../../src/air-web-boot/index.mjs'",
     "'../../../src/air-platform/browser-host.mjs'",
-    "'../../../src/air-platform/browser-font-metrics.mjs'",
     "'../../air-sample-runner/browser-boot.mjs'",
   ]) {
     assert.equal(src.includes(rel), true, `缺少相对导入 ${rel}`);
   }
+  // M189: the Canvas measureText metrics provider fallback is gone; the only
+  // metrics source is the baked FontAsset, and its absence fails closed.
+  assert.equal(src.includes('browser-font-metrics'), false, '不得再导入 Canvas measureText 度量提供器');
+  assert.equal(src.includes('createBrowserMetricsProvider'), false, '不得再创建 Canvas measureText 度量提供器');
+  assert.equal(src.includes('metricsProvider'), false, '不得向 boot 注入 Canvas metricsProvider 回退');
+  assert.equal(src.includes('ADAPTER_FONT_ASSET_REQUIRED'), true, '缺 FontAsset 时必须 fail-closed 错误码');
 });

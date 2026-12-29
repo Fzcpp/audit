@@ -103,10 +103,10 @@
 //   default off): a Proxy cannot fix host behaviors once the game already
 //   holds a raw reference, nor synthesize capabilities the host lacks
 //   (M657 pins undefined roundRect on a deficient host). With enhanceContext
-//   the wrapper intercepts measureText (full TextMetrics synthesized from
-//   the host width: actualBoundingBoxLeft/Right, fontBoundingBoxAscent/
-//   Descent from the parsed font size, actualBoundingBoxAscent/Descent
-//   estimated from the text code-unit histogram), fillText/strokeText
+//   the wrapper intercepts measureText as a host-authoritative pass-through
+//   (the host's native TextMetrics is returned verbatim — no boxes or em
+//   ratios are synthesized; a missing/throwing host method degrades to
+//   undefined), fillText/strokeText
 //   maxWidth forwarded verbatim (a capable host condenses natively; no
 //   pre-scale shim is applied), getTransform/setTransform/resetTransform/
 //   save/restore/translate/rotate/scale/transform through a tracked affine
@@ -891,19 +891,15 @@ function registerWrappedOwner(context, owner) {
   function enhancedMethod(name) {
     if (name === 'measureText') {
       return (...args) => {
-        const host = callEnhanced(name, args);
-        let hostWidth = NaN;
-        try {
-          hostWidth = host && typeof host.width === 'number' ? host.width : NaN;
-        } catch {
-          hostWidth = NaN;
-        }
+        // Canvas 2D is a host API: the host's native TextMetrics is the
+        // only measurement truth here. Forward it verbatim (same as the
+        // plain path) — never synthesize actual/font boxes from em ratios.
+        // callEnhanced degrades a missing/throwing host method to undefined.
+        const result = callEnhanced(name, args);
         for (const owner of owners) {
           if (typeof owner.onMeasureText === 'function') owner.onMeasureText();
         }
-        const text = args.length > 0 ? args[0] : undefined;
-        const font = readStateProp(context, 'font');
-        return synthesizeTextMetrics(hostWidth, text, parseFontSizePx(font));
+        return result;
       };
     }
     if (name === 'getTransform') {
@@ -1602,53 +1598,6 @@ function parseFontSizePx(font) {
   if (!m) return 10;
   const n = Number(m[1]);
   return Number.isFinite(n) && n > 0 ? n : 10;
-}
-
-// Full TextMetrics from the host width plus font-size-derived boxes.
-// actualBoundingBox* is estimated from the text code-unit histogram:
-// full-height glyphs (caps/digits/CJK-class) reach ~0.72em above the
-// baseline, ascenders ~0.72em, x-height letters ~0.5em, descenders
-// (g/j/p/q/y/comma) ~0.21em below. Empty text reports zero actual boxes
-// while fontBoundingBox* stays font-derived, per spec.
-function synthesizeTextMetrics(hostWidth, text, fontSize) {
-  const width = Number.isFinite(hostWidth) && hostWidth >= 0 ? hostWidth : 0;
-  // P2-1: a throwing toString()/valueOf degrades to '' (empty metrics),
-  // never a throw through the enhanced path.
-  let str = '';
-  if (text !== undefined && text !== null) {
-    try {
-      str = String(text);
-    } catch {
-      str = '';
-    }
-  }
-  const ascent0 = 0.72 * fontSize;
-  const descent0 = 0.21 * fontSize;
-  let actualAscent = 0;
-  let actualDescent = 0;
-  if (str.length > 0) {
-    let hasFull = false;
-    let hasX = false;
-    let hasDesc = false;
-    for (let i = 0; i < str.length; i += 1) {
-      const ch = str[i];
-      const code = str.charCodeAt(i);
-      if ((code >= 65 && code <= 90) || (code >= 48 && code <= 57) || code >= 0x2e80) hasFull = true;
-      if (code >= 97 && code <= 122) hasX = true;
-      if (ch === 'g' || ch === 'j' || ch === 'p' || ch === 'q' || ch === 'y' || ch === ',') hasDesc = true;
-    }
-    actualAscent = hasFull ? ascent0 : hasX ? 0.5 * fontSize : ascent0;
-    actualDescent = hasDesc ? descent0 : 0;
-  }
-  return {
-    width,
-    actualBoundingBoxLeft: 0,
-    actualBoundingBoxRight: width,
-    fontBoundingBoxAscent: ascent0,
-    fontBoundingBoxDescent: descent0,
-    actualBoundingBoxAscent: actualAscent,
-    actualBoundingBoxDescent: actualDescent,
-  };
 }
 
 // WebIDL sequence<unrestricted double> conversion for setLineDash:
