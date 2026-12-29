@@ -2,12 +2,12 @@
 /**
  * 主界面视觉与交互自动回归门 CLI（M494）。
  *
- * 对每款游戏 × 每个视口：原版主界面 vs Audit 适配页双采截图 + 文本快照，
- * 然后跑硬检查（文字完整性 recall / 编造占位文本 / 文字重叠 / 可比面积 >=0.5 /
- * UI 像素比对 paintRatio+blobMax / boot+点击交互），产出 report.json、
- * 每 case 的 original.png / audit.png（带 3D 背景全图）、original-ui.png / audit-ui.png
- * （两边同法临时隐藏原游戏 canvas 与 #floaters/.floater 后截图并恢复，用于像素比对）、
- * diff-mask.png 与左原版/右 Audit 并排对比拼图。
+ * 对每款游戏 × 每个视口：原版主界面 vs Audit AIR1 适配页双采整页截图 + 文本快照，
+ * 然后跑硬检查（文字完整性 recall / 编造占位文本 / 文字重叠 / 重复渲染 /
+ * 整页帧像素对拍 tol24 / boot+点击交互），产出 report.json、
+ * 每 case 的 original.png / audit.png（带 3D 背景全图，像素对拍即用这两张整页帧）、
+ * air1-pixel-diff.json 与左原版/右 Audit 并排对比拼图。唯一受支持 adapter 是
+ * kind==='air1-webgl2'；其余（含缺失）一律 missing-adapter fail-closed。
  *
  * 用法:
  *   node tools/visual-regression/main-screen-gate.mjs --site-root <已构建总站 site 目录> [选项]
@@ -28,8 +28,8 @@
  *                           默认降级标 unverified 且不计 pass
  *   --reports-allow         显式允许把报告写进 audit 仓的 reports/ 目录（默认拒绝）；
  *                           报告目录由 --out 决定，命中 reports（大小写不敏感）且无此开关则退出 2
- *   --flow-only-original    只对每款原版入口跑逐款已核实点击流程断言（M499），跳过像素比对/截图，
- *                           报告写 flowOnlyOriginal 数组，flowsPassed===flowsTotal 时 exit 0 否则 exit 1
+ *   --flow-only-original    已退役（原版 DOM flow 随 overlay 一并删除）：恒 fail-closed
+ *                           （missing-adapter，exit 1），报告仍写 flowOnlyOriginal 数组留痕
  *   --help                  打印本用法
  *
  * 退出码：0 = 全部 case 通过；1 = 门指标未通过；2 = 参数/环境错误（缺 site-root、
@@ -46,16 +46,15 @@
  *  Chrome: --chrome > CHROME 环境变量 > 自动探测（win32 Program Files/(x86)，
  *    linux /usr/bin/google-chrome、chromium、chromium-browser），找不到退出 2。
  *
- * 接口契约：Audit 页须提供 window.__auditAdapter.ready 与推荐的
- * renderedText=[{text, rect:[x,y,w,h], source:'webgl'|'dom'}]，详见 CONTRACT.md。
- * 未暴露 renderedText 时自动回退（drawnTexts/textRuns → DOM 可见文字合并），
- * 并标记 degradedSnapshot=true 记入 limitations。
+ * 接口契约：Audit 页须提供 window.__auditAdapter（kind==='air1-webgl2'）的
+ * ready/renderedText，详见 CONTRACT.md。renderedText 缺失/空标
+ * degradedSnapshot=true 记入 limitations 并 fail-closed，不回退 DOM 文本。
  *
  * AIR1 终态适配页（kind==='air1-webgl2'）：整页只有 #air-canvas（零 DOM UI），
- * 本门走独立口径——boot 核 dataset.auditAdapterState/schema/error、文本只认
+ * 本门走唯一口径——boot 核 dataset.auditAdapterState/schema/error、文本只认
  * renderedText（禁止 DOM 降级）、像素用整页帧对拍（tol24，禁止隐藏 canvas）、
- * flow 按 renderedText 文案映射真实点击；详见 CONTRACT.md §6 与 air1.mjs。
- * 旧 overlay 页面（kind 缺省/overlay）沿用上文全部旧口径，行为不变。
+ * flow 按 renderedText 文案映射真实点击；详见 CONTRACT.md §2 与 air1.mjs。
+ * 旧 overlay 模式已退役：kind 缺失/非 air1-webgl2 一律 missing-adapter fail-closed。
  */
 
 import fs from 'node:fs';
@@ -70,18 +69,10 @@ import {
   DEFAULT_GATE_THRESHOLDS,
   resolveGateThresholds,
   normalizeText,
-  isRequiredSourceText,
-  computeRecall,
-  findFabricatedTexts,
-  countTextOverlaps,
-  computeMaskedPaintDiff,
-  findFlatTextRegions,
-  countDuplicateRenderedTexts,
   evaluateCaseGate,
   buildGateSummary,
 } from './checks.mjs';
-import { FLOW_CASES, FLOW_GAME_IDS, expectInBrowser } from './flow-cases.mjs';
-import { MIN_COMPARABLE_AREA_RATIO } from './checks.mjs';
+import { FLOW_CASES, FLOW_GAME_IDS } from './flow-cases.mjs';
 import {
   classifyAdapterKind,
   evaluateAir1Boot,
@@ -110,7 +101,7 @@ export {
 
 export const TOOL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
 export const AUDIT_DIR = path.resolve(TOOL_DIR, '..', '..');
-export { DEFAULT_GATE_THRESHOLDS, MIN_COMPARABLE_AREA_RATIO };
+export { DEFAULT_GATE_THRESHOLDS };
 
 export const DEFAULT_GAMES = Object.freeze([
   'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road',
@@ -120,10 +111,8 @@ export const DEFAULT_VIEWPORTS = Object.freeze(['1280x800', '390x844']);
 export const CTA_PREFERRED_TEXTS = Object.freeze([
   '开始游戏', '开始对战', '开始奔跑', '开始切水果', '开始练习', '开始闯关', '开始过马路',
 ]);
-export const AUDIT_BADGE_SIZE = Object.freeze({ width: 220, height: 36 });
 export const SLOT_OWNER = 'audit-visual-regression-m494';
 
-const ORIGINAL_WAIT_MS = 3500;
 const SCREENSHOT_TIMELINE_MS = 3600;
 const NAV_TIMEOUT_MS = 30000;
 export const FLOW_VIEWPORT = Object.freeze({ width: 1280, height: 800, label: '1280x800' });
@@ -131,7 +120,6 @@ export const RANDOM_SEED = 20261226;
 export const RANDOM_SEED_NOTE = '测试固定 Math.random 种子（20261226）以消除开局随机数差异';
 export const FLOATER_EXCLUDE_SELECTOR = '#floaters, .floater';
 export const FLOATER_EXCLUDE_NOTE = '与 3D canvas 背景一致，采样排除 #floaters/.floater 瞬时动画飘字';
-export const PIXEL_SOURCE_NOTE = 'original-ui.png vs audit-ui.png (原游戏 canvas 与飘字临时 visibility:hidden 后恢复, 仅遮浮标)';
 export const AIR1_PIXEL_SOURCE_NOTE =
   'original.png vs audit.png 整页帧对拍 (tol24; AIR1 页仅 #air-canvas 故禁止隐藏 canvas, 原版亦不隐藏其 canvas)';
 
@@ -643,69 +631,6 @@ export function loadGamesJsonMap(siteRoot) {
 
 // ---------------------------------------------------------------------------
 // Audit 快照合并（纯函数，供单测钉住回退口径）
-function normalizeRectValue(rect) {
-  if (Array.isArray(rect) && rect.length >= 4 && rect.slice(0, 4).every((v) => typeof v === 'number' && Number.isFinite(v))) {
-    return [rect[0], rect[1], rect[2], rect[3]];
-  }
-  if (rect && typeof rect === 'object') {
-    const x = rect.x; const y = rect.y;
-    const w = typeof rect.w === 'number' ? rect.w : rect.width;
-    const h = typeof rect.h === 'number' ? rect.h : rect.height;
-    if ([x, y, w, h].every((v) => typeof v === 'number' && Number.isFinite(v))) return [x, y, w, h];
-  }
-  return null;
-}
-
-function normalizeRenderedItem(item, defaultSource) {
-  if (typeof item === 'string') {
-    return { text: normalizeText(item), rect: null, source: defaultSource, occluded: false };
-  }
-  if (!item || typeof item !== 'object') return { text: null, rect: null, source: defaultSource, occluded: false };
-  const source = item.source === 'webgl' || item.source === 'dom' ? item.source : defaultSource;
-  return {
-    text: normalizeText(item.text),
-    rect: normalizeRectValue(item.rect),
-    source,
-    occluded: item.occluded === true,
-  };
-}
-
-/**
- * 按 CONTRACT.md 的级序合并 Audit 文本快照：
- * 1 renderedText（严格）> 2a drawnTextRuns/textRuns/drawnTexts（严格）
- * > 2b DOM 可见文字（+drawn 若有，此级实际只在前两级皆无时到达）。
- * 前两级皆无 → degraded=true，snapshotLevel='dom-fallback'。
- */
-export function mergeAuditSnapshot(snapshot) {
-  const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
-  let items = [];
-  let level = 'dom-fallback';
-  let degraded = true;
-  if (Array.isArray(snap.renderedText)) {
-    items = snap.renderedText.map((it) => normalizeRenderedItem(it, 'unknown'));
-    level = 'renderedText';
-    degraded = false;
-  } else {
-    const drawn = ['drawnTextRuns', 'textRuns', 'drawnTexts'].map((k) => snap[k]).find((v) => Array.isArray(v));
-    if (Array.isArray(drawn)) {
-      items = drawn.map((it) => normalizeRenderedItem(it, 'webgl'));
-      level = 'drawnTexts';
-      degraded = false;
-    } else {
-      const dom = Array.isArray(snap.domTexts) ? snap.domTexts : [];
-      items = dom.map((it) => normalizeRenderedItem(it, 'dom'));
-      level = 'dom-fallback';
-      degraded = true;
-    }
-  }
-  const unknownSourceCount = items.filter((it) => it.source === 'unknown').length;
-  const webglTexts = items.filter((it) => it.source === 'webgl' || it.source === 'unknown');
-  return { renderedTexts: items, webglTexts, level, degraded, unknownSourceCount };
-}
-
-// ---------------------------------------------------------------------------
-// 页面内采集脚本（page.evaluate 传入真函数，不拼字符串动态代码执行）
-// 两页共用：可见文本遍历（与任务 A 口径一致）+ CTA 定位
 export async function collectVisibleTextsInPage() {
   const TEXT_NORM = (t) => String(t || '').replace(/\s+/g, ' ').trim();
   const isVisible = (el) => {
@@ -788,160 +713,6 @@ export async function collectVisibleTextsInPage() {
 }
 
 // Audit 页快照：读 __auditAdapter 各通道原文（不在页面内做判定，合并逻辑在 Node 侧）。
-export async function collectAuditSnapshotInPage() {
-  const before = typeof window !== 'undefined' ? window.__auditAdapter : null;
-  if (before && before.ready === true && typeof before.refresh === 'function') {
-    try { before.refresh(); } catch { /* refresh 异常时仍读当前快照，由硬门如实裁决 */ }
-  }
-  const TEXT_NORM = (t) => String(t || '').replace(/\s+/g, ' ').trim();
-  const isVisible = (el) => {
-    const style = window.getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
-    let opacity = 1;
-    let node = el;
-    while (node && node.nodeType === 1) {
-      const s = window.getComputedStyle(node);
-      const own = Number(s.opacity);
-      if (Number.isFinite(own)) opacity *= own;
-      node = node.parentElement;
-    }
-    return opacity > 0.05;
-  };
-  const domTexts = [];
-  if (document.body) {
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-      acceptNode(node) {
-        const parent = node.parentElement;
-        if (!parent) return NodeFilter.FILTER_REJECT;
-        let anc = parent;
-        while (anc) {
-          const t = anc.tagName;
-          if (t === 'SCRIPT' || t === 'STYLE' || t === 'SVG') return NodeFilter.FILTER_REJECT;
-          anc = anc.parentElement;
-        }
-        if (TEXT_NORM(node.nodeValue).length === 0) return NodeFilter.FILTER_REJECT;
-        if (parent.closest && parent.closest('#floaters, .floater')) return NodeFilter.FILTER_REJECT;
-        if (!isVisible(parent)) return NodeFilter.FILTER_REJECT;
-        return NodeFilter.FILTER_ACCEPT;
-      },
-    });
-    let current;
-    while ((current = walker.nextNode())) {
-      const range = document.createRange();
-      range.selectNodeContents(current);
-      const r = range.getBoundingClientRect();
-      if (r.width > 1 && r.height > 1) {
-        domTexts.push({ text: TEXT_NORM(current.nodeValue), rect: [r.left, r.top, r.width, r.height], source: 'dom' });
-      }
-    }
-  }
-  const adapter = window.__auditAdapter || null;
-  const adapterKeys = adapter && typeof adapter === 'object' ? Object.keys(adapter) : [];
-  return {
-    ready: adapter ? adapter.ready : undefined,
-    hasAdapter: Boolean(adapter),
-    adapterKeys,
-    renderedText: adapter && Array.isArray(adapter.renderedText) ? adapter.renderedText : null,
-    drawnTextRuns: adapter && Array.isArray(adapter.drawnTextRuns) ? adapter.drawnTextRuns : null,
-    textRuns: adapter && Array.isArray(adapter.textRuns) ? adapter.textRuns : null,
-    drawnTexts: adapter && Array.isArray(adapter.drawnTexts) ? adapter.drawnTexts : null,
-    domTexts,
-    innerText: document.body ? document.body.innerText || '' : '',
-  };
-}
-
-const fingerprintText = (value) => {
-  const text = String(value || '');
-  let h1 = 0x811c9dc5;
-  for (let i = 0; i < text.length; i += 1) {
-    h1 ^= text.charCodeAt(i);
-    h1 = Math.imul(h1, 0x01000193) >>> 0;
-  }
-  return { length: text.length, fnv1a32: `0x${h1.toString(16).padStart(8, '0')}` };
-};
-
-function sleepMs(ms) {
-  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
-}
-
-// ---------------------------------------------------------------------------
-// 掩码与 diff 图（pngjs，纯 Node 侧）
-export function buildUiPixelMaskRects(badgeRect, width, height, padPx = 24) {
-  const pad = Number.isFinite(padPx) && padPx >= 0 ? padPx : 0;
-  if (badgeRect && Number.isFinite(badgeRect.x) && Number.isFinite(badgeRect.y)
-    && Number(badgeRect.w) > 0 && Number(badgeRect.h) > 0) {
-    const x0 = Math.max(0, badgeRect.x - pad);
-    const y0 = Math.max(0, badgeRect.y - pad);
-    const x1 = Math.min(width, badgeRect.x + badgeRect.w + pad);
-    const y1 = Math.min(height, badgeRect.y + badgeRect.h + pad);
-    if (x1 > x0 && y1 > y0) return [{ x: x0, y: y0, w: x1 - x0, h: y1 - y0 }];
-  }
-  return [];
-}
-
-export function buildMaskRects(canvasMaskRects, width, height) {
-  const rects = [];
-  for (const c of Array.isArray(canvasMaskRects) ? canvasMaskRects : []) {
-    if (c && typeof c.x === 'number') rects.push({ x: c.x, y: c.y, w: c.w, h: c.h });
-    else if (Array.isArray(c)) rects.push({ x: c[0], y: c[1], w: c[2], h: c[3] });
-  }
-  rects.push({
-    x: width - AUDIT_BADGE_SIZE.width,
-    y: height - AUDIT_BADGE_SIZE.height,
-    w: AUDIT_BADGE_SIZE.width,
-    h: AUDIT_BADGE_SIZE.height,
-  });
-  return rects;
-}
-
-export function maskedPixelCount(width, height, maskRects) {
-  const clipped = [];
-  for (const r of maskRects || []) {
-    const x0 = Math.max(0, Math.floor(r.x));
-    const y0 = Math.max(0, Math.floor(r.y));
-    const x1 = Math.min(width, Math.ceil(r.x + r.w));
-    const y1 = Math.min(height, Math.ceil(r.y + r.h));
-    if (x1 > x0 && y1 > y0) clipped.push({ x0, y0, x1, y1 });
-  }
-  clipped.sort((a, b) => (a.y0 - b.y0) || (a.x0 - b.x0));
-  let covered = 0;
-  const coverage = [];
-  for (const rect of clipped) {
-    let added = 0;
-    for (let y = rect.y0; y < rect.y1; y += 1) {
-      let runStart = -1;
-      for (let x = rect.x0; x <= rect.x1; x += 1) {
-        const inside = x < rect.x1 && coverage.some((c) => c.y === y && x >= c.x0 && x < c.x1);
-        if (!inside && runStart === -1) runStart = x;
-        if ((inside || x === rect.x1) && runStart !== -1) {
-          added += x - runStart;
-          coverage.push({ y, x0: runStart, x1: x });
-          runStart = -1;
-        }
-      }
-    }
-    covered += added;
-  }
-  return { maskedPixels: covered, comparablePixels: width * height - covered };
-}
-
-export function buildDiffMaskPng(PNG, original, audit, diffResult) {
-  const { width, height } = diffResult;
-  const png = new PNG({ width, height });
-  const mask = diffResult.diffMask;
-  const data = png.data;
-  for (let i = 0; i < width * height; i += 1) {
-    const o = i * 4;
-    if (mask[i]) {
-      data[o] = 255; data[o + 1] = 40; data[o + 2] = 40; data[o + 3] = 255;
-    } else {
-      const base = audit && audit.data ? audit.data[o] : 255;
-      data[o] = base; data[o + 1] = base; data[o + 2] = base; data[o + 3] = 255;
-    }
-  }
-  return PNG.sync.write(png);
-}
-
 export function buildCompareSheet(PNG, pairs) {
   const list = (pairs || []).filter((p) => p && p.left && p.right);
   if (list.length === 0) return null;
@@ -998,73 +769,8 @@ export function buildCompareSheet(PNG, pairs) {
 
 // ---------------------------------------------------------------------------
 // 单 case 采集编排
-export async function hideOriginalCanvasesForUiShotInPage() {
-  const saved = [];
-  const seen = new Set();
-  const hideOne = (el) => {
-    if (!el || seen.has(el)) return;
-    seen.add(el);
-    saved.push({
-      el,
-      value: el.style.getPropertyValue('visibility'),
-      priority: el.style.getPropertyPriority('visibility'),
-    });
-    el.style.setProperty('visibility', 'hidden', 'important');
-  };
-  for (const c of Array.from(document.querySelectorAll('canvas'))) {
-    const z = Number(window.getComputedStyle(c).zIndex);
-    if ((Number.isFinite(z) && z >= 2147483000) || c.id === 'audit-ui-canvas') continue;
-    hideOne(c);
-  }
-  for (const f of Array.from(document.querySelectorAll('#floaters, .floater'))) {
-    hideOne(f);
-  }
-  window.__vrSavedVis = saved;
-  return saved.length;
-}
-
-export async function restoreOriginalCanvasesAfterUiShotInPage() {
-  const saved = Array.isArray(window.__vrSavedVis) ? window.__vrSavedVis : [];
-  for (const item of saved) {
-    if (!item || !item.el) continue;
-    if (item.value) item.el.style.setProperty('visibility', item.value, item.priority || '');
-    else item.el.style.removeProperty('visibility');
-  }
-  try { delete window.__vrSavedVis; } catch { window.__vrSavedVis = undefined; }
-  return saved.length;
-}
-
-export async function collectAuditBadgeRectInPage() {
-  const badge = document.getElementById('audit-ui-badge');
-  if (!badge) return null;
-  const r = badge.getBoundingClientRect();
-  if (!(r.width > 0) || !(r.height > 0)) return null;
-  return { x: r.left, y: r.top, w: r.width, h: r.height };
-}
-
-export async function collectAuditBadgeClickableInPage() {
-  const badge = document.getElementById('audit-ui-badge');
-  if (!badge) return { badgeClickable: false, reason: 'badge 不存在', hitTag: null };
-  const link = badge.querySelector('a') || badge;
-  const r = link.getBoundingClientRect();
-  if (!(r.width > 0 && r.height > 0)) return { badgeClickable: false, reason: '链接尺寸为 0', hitTag: null };
-  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-  const pe = window.getComputedStyle(link).pointerEvents;
-  const ok = Boolean(hit && (link === hit || link.contains(hit)) && pe !== 'none');
-  return { badgeClickable: ok, hitTag: hit ? hit.tagName : null };
-}
-
 async function waitForScreenshotTimeline(page) {
   await page.waitForFunction((ms) => performance.now() >= ms, SCREENSHOT_TIMELINE_MS, { timeout: 15000 }).catch(() => {});
-}
-
-async function captureUiScreenshot(page) {
-  await page.evaluate(hideOriginalCanvasesForUiShotInPage);
-  try {
-    return await page.screenshot({ type: 'png' });
-  } finally {
-    await page.evaluate(restoreOriginalCanvasesAfterUiShotInPage);
-  }
 }
 
 function attachPageErrorCollector(page) {
@@ -1091,18 +797,13 @@ async function collectOriginal(browser, cfg, viewport, caseDir) {
     await waitForScreenshotTimeline(page);
     const snapshot = await page.evaluate(collectVisibleTextsInPage);
     const shot = await page.screenshot({ type: 'png' });
-    // 原版侧口径与 Audit 侧 adapterKind 无关：overlay 路径的像素差需要 UI 截图，
-    // AIR1 路径整页对拍需要原版整页 (已在上方 shot)。两侧 uiScreenshot 在 runGate 按需消费，
-    // 原版不因 Audit 是 AIR1 而被改口径（整页截图两边都不隐藏 canvas，见 CONTRACT §6.3）。
-    const uiShot = await captureUiScreenshot(page);
+    // 整页帧对拍只需要原版整页截图；两边都不隐藏 canvas（见 CONTRACT §2.3）。
     fs.mkdirSync(caseDir, { recursive: true });
     fs.writeFileSync(path.join(caseDir, 'original.png'), shot);
-    fs.writeFileSync(path.join(caseDir, 'original-ui.png'), uiShot);
     detach();
     return {
       snapshot,
       screenshot: shot,
-      uiScreenshot: uiShot,
       pageErrors: collected.errors.slice(),
     };
   } finally {
@@ -1137,44 +838,22 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
       bootError = `等待 window.__auditAdapter.ready 超时 ${cfg.bootTimeoutMs}ms（页面未暴露 ready 或 ready 恒非 true）`;
     }
     await waitForScreenshotTimeline(page);
-    // AIR1 终态页：kind/schema/dataset/error 与 renderedText 一并采集（零 DOM UI，
-    // 不查 DOM 文本）；旧 overlay 页该探针只多读几个字段，.snapshot 仍走旧采集器。
+    // AIR1 终态页：kind/schema/dataset/error 与 renderedText 一并采集（零 DOM UI，不查 DOM 文本）。
+    // kind 非 air1-webgl2（含缺失）由 classifyAdapterKind 归一为 missing-adapter，boot 硬门 fail-closed。
     const air1Snapshot = await page.evaluate(collectAir1SnapshotInPage).catch(() => null);
     const classified = classifyAdapterKind(air1Snapshot || {});
-    const isAir1 = classified.adapterKind === 'air1';
-    if (isAir1 && !bootError) {
-      const bootCheck = evaluateAir1Boot(air1Snapshot, { timedOut: bootTimedOut });
-      if (bootCheck.bootError) bootError = bootCheck.bootError;
-    }
-    const snapshot = await page.evaluate(collectAuditSnapshotInPage);
-    // 旧路径口径以 snapshot 为准（K4 级序/drawnTexts 回退不变）。AIR1 路径下 snapshot.renderedText
-    // 与 air1Snapshot.renderedText 同源（同一 __auditAdapter），但文本判定走 deriveAir1TextEvidence
-    // 只认 renderedText，绝不读 snapshot.domTexts。
+    const bootCheck = evaluateAir1Boot(air1Snapshot, { timedOut: bootTimedOut });
+    if (!bootError && bootCheck.bootError) bootError = bootCheck.bootError;
     const shot = await page.screenshot({ type: 'png' });
-    let uiShot = null;
-    if (!isAir1) {
-      // 旧 overlay：隐藏原游戏 canvas 后的 UI 截图（AIR1 页整页只有 #air-canvas，禁止此步）。
-      uiShot = await captureUiScreenshot(page);
-    }
-    const badgeRect = isAir1 ? null : await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
-    const badgeClickInfo = isAir1
-      ? { badgeClickable: false, hitTag: null }
-      : await page.evaluate(collectAuditBadgeClickableInPage).catch(() => ({ badgeClickable: false, hitTag: null }));
     fs.mkdirSync(caseDir, { recursive: true });
     fs.writeFileSync(path.join(caseDir, 'audit.png'), shot);
-    if (uiShot) fs.writeFileSync(path.join(caseDir, 'audit-ui.png'), uiShot);
     detach();
     return {
-      snapshot,
       air1Snapshot,
       adapterKind: classified.adapterKind,
       adapterKindRaw: classified.kind,
       adapterSchema: classified.schema,
       screenshot: shot,
-      uiScreenshot: uiShot,
-      badgeRect,
-      badgeClickable: badgeClickInfo ? badgeClickInfo.badgeClickable !== false : false,
-      badgeClickHitTag: badgeClickInfo ? (badgeClickInfo.hitTag || null) : null,
       bootError,
       bootTimedOut,
       pageErrors: collected.errors.slice(),
@@ -1182,114 +861,6 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
   } finally {
     detach();
     await context.close().catch(() => {});
-  }
-}
-
-export function buildClickCandidatePoints(rect, insetRatio = 0.12) {
-  if (!rect || !(Number(rect.width) > 0) || !(Number(rect.height) > 0)) return [];
-  const left = Number(rect.x);
-  const top = Number(rect.y);
-  const width = Number(rect.width);
-  const height = Number(rect.height);
-  const points = [{ x: left + width / 2, y: top + height / 2 }];
-  const insetX = width * insetRatio;
-  const insetY = height * insetRatio;
-  for (const fx of [0, 0.5, 1]) {
-    for (const fy of [0, 0.5, 1]) {
-      const x = left + insetX + (width - 2 * insetX) * fx;
-      const y = top + insetY + (height - 2 * insetY) * fy;
-      if (!points.some((p) => Math.abs(p.x - x) < 1e-6 && Math.abs(p.y - y) < 1e-6)) {
-        points.push({ x, y });
-      }
-    }
-  }
-  return points;
-}
-
-export function filterClickablePoints(points, hitFn) {
-  const list = Array.isArray(points) ? points : [];
-  const isHit = typeof hitFn === 'function' ? hitFn : () => false;
-  for (const pt of list) {
-    if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
-    if (isHit(pt) === true) return pt;
-  }
-  return null;
-}
-
-function clickablePointInPage(sel) {
-  const describe = (node) => {
-    if (!node) return 'null';
-    const tag = String(node.tagName || node.nodeName || 'unknown').toLowerCase();
-    const id = node.id ? `#${node.id}` : '';
-    const rawClass = typeof node.className === 'string'
-      ? node.className
-      : (node.classList ? Array.from(node.classList).join(' ') : '');
-    const cls = rawClass ? `.${rawClass.trim().split(/\s+/).slice(0, 3).join('.')}` : '';
-    return `${tag}${id}${cls}`.slice(0, 120);
-  };
-  let el = null;
-  try {
-    el = document.querySelector(sel);
-  } catch {
-    return { found: false, blockedBy: null, reason: 'selector-invalid' };
-  }
-  if (!el) return { found: false, blockedBy: null, reason: 'element-missing' };
-  if (el.disabled) return { found: false, blockedBy: describe(el), reason: 'element-disabled' };
-  if (typeof el.closest === 'function' && el.closest('[inert]')) {
-    return { found: false, blockedBy: describe(el.closest('[inert]')), reason: 'inert-ancestor' };
-  }
-  const cs = window.getComputedStyle(el);
-  if (el.hidden || !cs || cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0.01) {
-    return { found: false, blockedBy: null, reason: 'element-not-visible' };
-  }
-  let cur = el.parentElement;
-  let guard = 0;
-  while (cur && guard < 200) {
-    guard += 1;
-    if (cur.hidden) return { found: false, blockedBy: describe(cur), reason: 'ancestor-hidden' };
-    const acs = window.getComputedStyle(cur);
-    if (acs && (acs.display === 'none' || acs.visibility === 'hidden')) {
-      return { found: false, blockedBy: describe(cur), reason: 'ancestor-hidden' };
-    }
-    if (cur === document.body || cur === document.documentElement) break;
-    cur = cur.parentElement;
-  }
-  const r = el.getBoundingClientRect();
-  if (!(r.width > 0 && r.height > 0)) return { found: false, blockedBy: null, reason: 'empty-rect' };
-
-  const points = [{ x: r.x + r.width / 2, y: r.y + r.height / 2 }];
-  const insetX = r.width * 0.12;
-  const insetY = r.height * 0.12;
-  for (const fx of [0, 0.5, 1]) {
-    for (const fy of [0, 0.5, 1]) {
-      const x = r.x + insetX + (r.width - 2 * insetX) * fx;
-      const y = r.y + insetY + (r.height - 2 * insetY) * fy;
-      if (!points.some((p) => Math.abs(p.x - x) < 1e-6 && Math.abs(p.y - y) < 1e-6)) {
-        points.push({ x, y });
-      }
-    }
-  }
-  const isTargetHit = (hit) => Boolean(hit && (hit === el || (typeof el.contains === 'function' && el.contains(hit))));
-  let firstBlocker = null;
-  for (const pt of points) {
-    const hit = document.elementFromPoint(pt.x, pt.y);
-    if (isTargetHit(hit)) return { found: true, x: pt.x, y: pt.y, blockedBy: null };
-    if (!firstBlocker && hit) firstBlocker = describe(hit);
-  }
-  return { found: false, blockedBy: firstBlocker, reason: 'all-candidates-occluded' };
-}
-
-function elementCenterInPage(sel) {
-  const hit = clickablePointInPage(sel);
-  return hit && hit.found ? { x: hit.x, y: hit.y } : null;
-}
-
-function elementEnabledInPage(sel) {
-  try {
-    const el = document.querySelector(sel);
-    return Boolean(el) && !el.disabled && !(typeof el.closest === 'function' && el.closest('[inert]'));
-  } catch {
-    return false;
   }
 }
 
@@ -1303,7 +874,7 @@ export function renderedTextSignature(renderedText) {
 }
 
 /**
- * AIR1 flow：零 DOM UI 页无法用 selector 点击。方案（合同 §6.4）：
+ * AIR1 flow：零 DOM UI 页无法用 selector 点击。方案（合同 §2.4）：
  * 按 flow-cases 每步的 text（或 selector 启发式，见 resolveFlowStepText）在
  * __auditAdapter.renderedText 中找目标文案 rect 中心，用 page.mouse.click 真实点击 canvas；
  * 点击前后 renderedText 签名必须变化，且（若 flowCase/expectText 有后续文案）后续文案须出现，
@@ -1447,128 +1018,6 @@ export async function runAir1GameFlow(browser, cfg, flowCase, gameId, pageSetup 
   }
 }
 
-export async function runGameFlow(browser, cfg, flowCase, gameId) {
-  const targetUrl = cfg.url || cfg.auditUrl || cfg.originalUrl || null;
-  const result = {
-    flowPass: false,
-    stepsRun: 0,
-    stepsTotal: flowCase && Array.isArray(flowCase.steps) ? flowCase.steps.length : 0,
-    reason: null,
-    failed: [],
-    pageErrorsAfterClick: 0,
-  };
-  if (!flowCase || !Array.isArray(flowCase.steps) || !flowCase.expect) {
-    result.reason = `游戏 ${gameId} 缺少 FLOW_CASES 用例定义（fail-closed）`;
-    result.failed.push('flow-case-missing');
-    return result;
-  }
-  if (!targetUrl) {
-    result.reason = `游戏 ${gameId} flow 目标 URL 为空`;
-    result.failed.push('target-url-missing');
-    return result;
-  }
-  const context = await browser.newContext({
-    viewport: { width: FLOW_VIEWPORT.width, height: FLOW_VIEWPORT.height },
-    deviceScaleFactor: 1,
-  });
-  await installDeterministicRandom(context);
-  let page = null;
-  let detach = () => {};
-  let collected = { errors: [], detach: () => {} };
-  let errorsBefore = 0;
-  try {
-    page = await context.newPage();
-    collected = attachPageErrorCollector(page);
-    detach = collected.detach;
-    await page.goto(targetUrl, { waitUntil: 'load', timeout: NAV_TIMEOUT_MS });
-    if (cfg.waitAdapterReady !== false) {
-      await page.waitForFunction(
-        () => Boolean(window.__auditAdapter) && window.__auditAdapter.ready === true,
-        null,
-        { timeout: cfg.bootTimeoutMs || 25000 },
-      );
-    } else {
-      await page.waitForTimeout(ORIGINAL_WAIT_MS);
-    }
-    await page.waitForTimeout(500);
-    errorsBefore = collected.errors.length;
-
-    for (let index = 0; index < flowCase.steps.length; index += 1) {
-      const step = flowCase.steps[index];
-      const timeout = step.optional ? 3000 : 15000;
-      if (step.waitSelector) {
-        const handle = await page.waitForSelector(step.waitSelector, { state: 'visible', timeout }).catch(() => null);
-        if (!handle && step.optional) continue;
-        if (!handle) {
-          throw new Error(`第 ${index + 1} 步前置 waitSelector ${step.waitSelector} 在 ${timeout}ms 内不可见`);
-        }
-      }
-      if (step.enabled === true) {
-        const enabledOk = await page.waitForFunction(elementEnabledInPage, step.selector, { timeout }).catch(() => null);
-        if (!enabledOk && step.optional) continue;
-        if (!enabledOk) {
-          throw new Error(`第 ${index + 1} 步 ${step.selector} 在 ${timeout}ms 内未启用（disabled）`);
-        }
-      }
-      const hit = await page.evaluate(clickablePointInPage, step.selector);
-      if (!hit || hit.found !== true || !Number.isFinite(hit.x) || !Number.isFinite(hit.y)) {
-        if (step.optional) continue;
-        const detail = hit && hit.blockedBy
-          ? `被 ${hit.blockedBy} 遮挡/拦截（${hit.reason || 'unclickable'}）`
-          : `不可点击（${(hit && hit.reason) || '元素不存在或不可见'}）`;
-        throw new Error(`第 ${index + 1} 步 ${step.selector} ${detail}，未执行鼠标点击`);
-      }
-      await page.mouse.click(hit.x, hit.y);
-      result.stepsRun += 1;
-      await page.waitForTimeout(350);
-    }
-
-    result.pageErrorsAfterClick = collected.errors.length - errorsBefore;
-    try {
-      await page.waitForFunction(
-        expectInBrowser,
-        { condition: flowCase, expect: flowCase.expect, forWait: true },
-        { timeout: 15000 },
-      );
-    } catch (waitErr) {
-      result.reason = String(waitErr && waitErr.message ? waitErr.message : waitErr).split('\n')[0];
-    }
-    const expectResult = await page.evaluate(expectInBrowser, { condition: flowCase, expect: flowCase.expect });
-    result.failed = Array.isArray(expectResult.failed) ? Array.from(expectResult.failed) : [];
-    result.pageErrorsAfterClick = collected.errors.length - errorsBefore;
-    result.flowPass = expectResult.ok === true && result.pageErrorsAfterClick === 0;
-    if (!result.flowPass) {
-      const parts = [];
-      if (expectResult.ok !== true) parts.push(`flow 断言未满足: ${result.failed.join(', ') || result.reason || '未知'}`);
-      else if (result.reason) parts.push(result.reason);
-      if (result.pageErrorsAfterClick > 0) parts.push(`点击后新增 pageerror ${result.pageErrorsAfterClick} 个: ${collected.errors.slice(errorsBefore, errorsBefore + 3).join(' | ')}`);
-      result.reason = parts.join('；') || 'flow 未通过';
-    } else {
-      result.reason = null;
-    }
-    detach();
-    return result;
-  } catch (err) {
-    result.flowPass = false;
-    const msg = String(err && err.message ? err.message : err);
-    result.reason = result.reason ? `${result.reason}；${msg}` : msg;
-    result.pageErrorsAfterClick = Math.max(0, collected.errors.length - errorsBefore);
-    if (page) {
-      try {
-        const state = await page.evaluate(expectInBrowser, { condition: flowCase, expect: flowCase.expect });
-        if (state && Array.isArray(state.failed)) result.failed = Array.from(state.failed);
-      } catch { /* 页面已崩溃或关闭时保留已记录 failed */ }
-      if (result.pageErrorsAfterClick > 0) {
-        result.reason += `；点击后新增 pageerror ${result.pageErrorsAfterClick} 个: ${collected.errors.slice(errorsBefore, errorsBefore + 3).join(' | ')}`;
-      }
-    }
-    return result;
-  } finally {
-    detach();
-    await context.close().catch(() => {});
-  }
-}
-
 export function buildFlowSummary(flowResults, expectedGameIds) {
   const ids = Array.isArray(expectedGameIds) ? expectedGameIds : [];
   const list = Array.isArray(flowResults) ? flowResults : [];
@@ -1682,13 +1131,13 @@ export async function runGate(options) {
   const thresholds = thresholdsPack.thresholds;
   const limitations = [
     '像素与文本指标来自本机 Chrome 采集窗口（windowValid=false），非正式干净窗；阈值为初版，实测基线收敛后再收紧。',
-    `像素比对改用 ${PIXEL_SOURCE_NOTE}：两边均在 performance.now()>=${SCREENSHOT_TIMELINE_MS}ms 对齐时间轴截完整带 3D 背景的 original.png/audit.png（供人审与 compare-sheet）后，再同法临时 visibility:hidden 原游戏 canvas（跳过 zIndex>=2147483000 或 id=audit-ui-canvas 的覆盖层 canvas）与 #floaters/.floater 截 original-ui.png/audit-ui.png 并立即恢复原 visibility；布局不动，像素差只遮 Audit 右下角 #audit-ui-badge 实际 rect（不存在则不遮）。canvasMaskRects 仅留档参考，不再作为像素掩码。可比像素面积占比 comparableRatio < ${MIN_COMPARABLE_AREA_RATIO} 为硬失败（非 warn），杜绝全屏掩码空门假绿。`,
-    '未暴露 window.__auditAdapter.renderedText 时回退 DOM 可见文字/drawnTexts，标 degradedSnapshot=true 且三项文本硬检查 unverified（除非显式 --allow-degraded-snapshot）。',
+    `像素比对：${AIR1_PIXEL_SOURCE_NOTE}。两边均在 performance.now()>=${SCREENSHOT_TIMELINE_MS}ms 对齐时间轴截完整带 3D 背景的 original.png/audit.png（供人审与 compare-sheet），两边都不隐藏 canvas；无 UI 掩码截图、无浮标掩码，canvasMaskRects 仅留档参考。可比面积恒为全帧（comparableRatio=1）。`,
+    'kind 非 air1-webgl2（含 __auditAdapter 缺失）一律 missing-adapter fail-closed；不存在旧 DOM overlay 回退（renderedText 缺失/空标 degradedSnapshot=true 且三项文本硬检查 unverified，默认不计 pass）。',
     RANDOM_SEED_NOTE + '（原版、Audit 与 flow 页面 context 在 goto 前注入同一 mulberry32 序列）。',
-    FLOATER_EXCLUDE_NOTE + '（#floaters 容器或 .floater 元素内由 rAF 推进、存活约 780ms 的瞬时伤害数字不参与 sourceTexts 与降级 DOM 文本采样；recallMin 等阈值不变）。',
-    '交互门已替换为 FLOW_CASES 逐款已核实点击流程（M496 实测选择器 + 状态断言，fail-closed）：每款在 1280x800 独立 context 跑一次 Audit flow，点击前用 elementFromPoint 在几何中心与内缩 12% 的 3x3 网格候选点中选首个命中目标/子孙的未遮挡点（全遮挡不点击并写明遮挡元素），可见性沿祖先链检查 hidden/display/visibility，summary.pass 额外要求 flowsPassed === flowsTotal。',
+    FLOATER_EXCLUDE_NOTE + '（#floaters 容器或 .floater 元素内由 rAF 推进、存活约 780ms 的瞬时伤害数字不参与 sourceTexts 采样；recallMin 等阈值不变）。',
+    '交互门为 FLOW_CASES 逐款已核实点击流程的 AIR1 文案映射版（fail-closed）：每款在 1280x800 独立 context 跑一次 Audit flow，按 renderedText 文案 rect 中心真实点击 canvas，点击前后文本签名须变化、后续文案须出现、点击后新增 pageerror=0；summary.pass 额外要求 flowsPassed === flowsTotal。',
     'renderedText 项带 occluded:true 表示中心被无关不透明覆盖层遮挡，仅豁免文字重叠几何假阳性（recall 仍照常要求其出现，阈值不放宽）。',
-    'AIR1 终态适配页（kind=air1-webgl2）走独立口径：boot 核 dataset.auditAdapterState=ready/schema=audit-air1-adapter/1/__auditAdapter.error，文本只认 renderedText（全部纳入编造拦截，空 renderedText fail-closed，禁止 DOM 降级），像素用整页帧对拍 tol24（禁止隐藏 canvas，原版整页亦不隐藏其 canvas；阈值 diffRatioMax=0.02/meanAbsMax=4/tol=24 来源 suite-gate TOL24_THRESHOLD 与 DEFAULT_SUITE boot 界，初始值），flow 按 renderedText 文案映射真实点击（无法映射记 notApplicable 并判 fail，不伪造通过）。旧 overlay 路径（kind 缺省/overlay）沿用上文全部旧口径不变。',
+    'AIR1 终态适配页（kind=air1-webgl2）唯一口径：boot 核 dataset.auditAdapterState=ready/schema=audit-air1-adapter/1/__auditAdapter.error，文本只认 renderedText（全部纳入编造拦截，空 renderedText fail-closed，禁止 DOM 降级），像素用整页帧对拍 tol24（禁止隐藏 canvas，原版整页亦不隐藏其 canvas；阈值 diffRatioMax=0.02/meanAbsMax=4/tol=24 来源 suite-gate TOL24_THRESHOLD 与 DEFAULT_SUITE boot 界，初始值），flow 按 renderedText 文案映射真实点击（无法映射记 notApplicable 并判 fail，不伪造通过）。旧 overlay 路径已退役。',
     ...thresholdsPack.notes,
   ];
 
@@ -1728,31 +1177,20 @@ export async function runGate(options) {
     });
 
     if (args.flowOnlyOriginal) {
-      const flowOnlyOriginal = [];
-      for (const gameId of args.games) {
-        const originalUrl = resolveFlowOriginalUrl(server.url, siteRoot, gameId, gamesJson);
-        const flowCase = FLOW_CASES[gameId] || null;
-        const flow = await runGameFlow(
-          browser,
-          { url: originalUrl, waitAdapterReady: false },
-          flowCase,
-          gameId,
-        );
-        const item = {
-          game: gameId,
-          label: flowCase ? flowCase.label : null,
-          url: originalUrl,
-          flowPass: flow.flowPass,
-          stepsRun: flow.stepsRun,
-          stepsTotal: flow.stepsTotal,
-          reason: flow.reason,
-          failed: flow.failed,
-          pageErrorsAfterClick: flow.pageErrorsAfterClick,
-        };
-        flowOnlyOriginal.push(item);
-        flowResults.push(item);
-      }
-      const flowSummary = buildFlowSummary(flowOnlyOriginal, args.games);
+      // 旧 DOM flow（runGameFlow）已随 overlay 退役；原版页没有 AIR1 adapter，
+      // 本模式无可执行口径，一律 fail-closed（exit 1 经 summary.pass=false），不伪造通过。
+      const flowOnlyOriginal = args.games.map((gameId) => ({
+        game: gameId,
+        label: FLOW_CASES[gameId] ? FLOW_CASES[gameId].label : null,
+        url: resolveFlowOriginalUrl(server.url, siteRoot, gameId, gamesJson),
+        flowPass: false,
+        stepsRun: 0,
+        stepsTotal: FLOW_CASES[gameId] ? FLOW_CASES[gameId].steps.length : 0,
+        reason: 'missing-adapter: --flow-only-original 的原版 DOM flow 已退役（仅支持 AIR1 适配页 flow），fail-closed',
+        failed: ['missing-adapter'],
+        pageErrorsAfterClick: 0,
+      }));
+      const flowSummary = buildFlowSummary([], args.games);
       const report = {
         schema: GATE_SCHEMA,
         gateType: 'flow-only-original',
@@ -1769,11 +1207,11 @@ export async function runGate(options) {
           flowsTotal: flowSummary.flowsTotal,
           flowsPassed: flowSummary.flowsPassed,
           flowOnlyOriginal: true,
-          pass: flowSummary.pass,
+          pass: false,
         },
         flowOnlyOriginal,
         cases: [],
-        limitations: [RANDOM_SEED_NOTE, '--flow-only-original 模式仅验证原版逐款点击流程断言，跳过像素比对与 Audit 页面。'],
+        limitations: [RANDOM_SEED_NOTE, '--flow-only-original 已退役：原版 DOM flow 无 AIR1 口径，fail-closed（见 CONTRACT.md §2）。'],
       };
       fs.mkdirSync(outDir, { recursive: true });
       writeJsonLf(path.join(outDir, 'report.json'), report);
@@ -1785,40 +1223,14 @@ export async function runGate(options) {
       const auditRel = resolveAuditEntryRel(gameId);
       const gameInfo = gamesJson.get(gameId) || {};
       const auditConfigured = Boolean(gameInfo.auditUrl) || isFile(path.join(siteRoot, auditRel));
-      // flow 分流：先探测适配页 kind（轻量 goto+ready 探针在独立 context 内由
-      // runGameFlow/runAir1GameFlow 自己完成，这里仅决定用哪个 runner；探针失败按
-      // overlay 走旧路径并在 case 层由 boot 硬门判 fail，不在此吞错放水）。
-      let flowAdapterKind = 'overlay';
-      try {
-        const probeCtx = await browser.newContext({
-          viewport: { width: FLOW_VIEWPORT.width, height: FLOW_VIEWPORT.height },
-          deviceScaleFactor: 1,
-        });
-        await installDeterministicRandom(probeCtx);
-        const probePage = await probeCtx.newPage();
-        await probePage.goto(`${server.url}/${auditRel}`, { waitUntil: 'load', timeout: NAV_TIMEOUT_MS }).catch(() => {});
-        await probePage.waitForFunction(
-          () => Boolean(window.__auditAdapter) && window.__auditAdapter.ready === true,
-          null,
-          { timeout: 25000 },
-        ).catch(() => {});
-        const probeSnap = await probePage.evaluate(collectAir1SnapshotInPage).catch(() => null);
-        flowAdapterKind = classifyAdapterKind(probeSnap || {}).adapterKind;
-        await probeCtx.close().catch(() => {});
-      } catch { /* 探针异常按 overlay，case/boot 门会判 fail */ }
-      const flow = flowAdapterKind === 'air1'
-        ? await runAir1GameFlow(
-          browser,
-          { auditUrl: `${server.url}/${auditRel}`, bootTimeoutMs: 25000 },
-          FLOW_CASES[gameId] || null,
-          gameId,
-        )
-        : await runGameFlow(
-          browser,
-          { auditUrl: `${server.url}/${auditRel}`, waitAdapterReady: true, bootTimeoutMs: 25000 },
-          FLOW_CASES[gameId] || null,
-          gameId,
-        );
+      // 唯一 flow 口径：AIR1 文案点击。kind 非 air1-webgl2 时 runAir1GameFlow 的 boot
+      // 探针自然落空并 fail-closed；case 层另有 missing-adapter 硬门，双口径同判不放水。
+      const flow = await runAir1GameFlow(
+        browser,
+        { auditUrl: `${server.url}/${auditRel}`, bootTimeoutMs: 25000 },
+        FLOW_CASES[gameId] || null,
+        gameId,
+      );
       flowResults.push({ game: gameId, ...flow });
       for (const viewport of viewportList) {
         const caseId = `${gameId}@${viewport.label}`;
@@ -1839,7 +1251,7 @@ export async function runGate(options) {
           sourceTexts: [],
           renderedTexts: [],
           canvasMaskRects: [],
-          pixelSource: PIXEL_SOURCE_NOTE,
+          pixelSource: AIR1_PIXEL_SOURCE_NOTE,
           pixelMaskRects: [],
           cta: null,
           flow: viewport.label === FLOW_VIEWPORT.label
@@ -1871,116 +1283,56 @@ export async function runGate(options) {
           const pageInnerText = sourceSnapshot.innerText || '';
 
           const audit = await collectAudit(browser, { auditUrl: baseCase.auditUrl, bootTimeoutMs: thresholds.bootTimeoutMs }, viewport, caseDir);
-          const adapterKind = audit.adapterKind || 'overlay';
-          const isAir1 = adapterKind === 'air1';
+          const adapterKind = audit.adapterKind;
           baseCase.adapterKind = adapterKind;
           baseCase.adapterSchema = audit.adapterSchema || null;
           baseCase.datasetState = audit.air1Snapshot && typeof audit.air1Snapshot.datasetState !== 'undefined'
             ? audit.air1Snapshot.datasetState : null;
-          const merged = mergeAuditSnapshot(audit.snapshot || {});
+          const evidence = deriveAir1TextEvidence(audit.air1Snapshot || {});
+          const air1Boot = evaluateAir1Boot(audit.air1Snapshot || {}, { timedOut: audit.bootTimedOut === true });
+          const textMetrics = evaluateAir1Texts(sourceTexts, evidence, pageInnerText, thresholds);
+          baseCase.renderedTexts = evidence.renderedTexts;
+          baseCase.snapshotLevel = evidence.snapshotLevel;
 
-          let textMetrics = null;
-          let air1Boot = null;
-          if (isAir1) {
-            const evidence = deriveAir1TextEvidence(audit.air1Snapshot || audit.snapshot || {});
-            air1Boot = evaluateAir1Boot(audit.air1Snapshot || {}, { timedOut: audit.bootTimedOut === true });
-            textMetrics = evaluateAir1Texts(sourceTexts, evidence, pageInnerText, thresholds);
-            baseCase.renderedTexts = evidence.renderedTexts;
-            baseCase.snapshotLevel = evidence.snapshotLevel;
-          } else {
-            const rec = computeRecall(sourceTexts, merged.renderedTexts);
-            const ov = countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
-            const dupOld = countDuplicateRenderedTexts(merged.renderedTexts);
-            textMetrics = {
-              recall: rec.recall,
-              recallTotal: rec.total,
-              recallMatched: rec.matched,
-              missingTexts: rec.missingTexts,
-              fabricatedTexts: findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText),
-              textOverlapCount: ov.textOverlapCount,
-              totalOverlapPairs: ov.totalOverlapPairs,
-              textOverlaps: ov.textOverlaps,
-              duplicateRenderedCount: dupOld.duplicateCount,
-              duplicateRenderedSamples: dupOld.samples,
-              degradedSnapshot: merged.degraded,
-              snapshotLevel: merged.level,
-              emptyRenderedText: false,
-              invalidRectCount: 0,
-              unknownSourceCount: merged.unknownSourceCount,
-            };
-            baseCase.renderedTexts = merged.renderedTexts;
-            baseCase.snapshotLevel = merged.level;
-          }
-          const recallResult = { recall: textMetrics.recall, total: textMetrics.recallTotal, matched: textMetrics.recallMatched, missingTexts: textMetrics.missingTexts };
-
-          const maskRects = isAir1 ? [] : buildUiPixelMaskRects(audit.badgeRect, viewport.width, viewport.height);
-          baseCase.pixelMaskRects = maskRects;
-          baseCase.pixelSource = isAir1 ? AIR1_PIXEL_SOURCE_NOTE : PIXEL_SOURCE_NOTE;
+          baseCase.pixelMaskRects = [];
+          baseCase.pixelSource = AIR1_PIXEL_SOURCE_NOTE;
           const canvasArea = (baseCase.canvasMaskRects || []).reduce((sum, r) => sum + Math.max(0, r.w) * Math.max(0, r.h), 0);
           const canvasAreaRatio = (viewport.width * viewport.height) > 0 ? canvasArea / (viewport.width * viewport.height) : 0;
 
-          let paint = null;
           let paintError = null;
-          let flatTextRegions = null;
           let air1Pixel = null;
-          if (isAir1) {
-            // AIR1 整页帧对拍：original.png vs audit.png（两边都不隐藏 canvas；原版在
-            // collectOriginal 已截整页，Audit 侧禁止 captureUiScreenshot 隐藏 #air-canvas）。
-            try {
-              const origFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original.png')));
-              const auditFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit.png')));
-              air1Pixel = evaluateAir1PixelDiff(
-                { width: origFullPng.width, height: origFullPng.height, data: origFullPng.data },
-                { width: auditFullPng.width, height: auditFullPng.height, data: auditFullPng.data },
-                thresholds,
-              );
-              const air1Metrics = {
-                viewport: viewport.label,
-                adapterKind,
-                schema: audit.adapterSchema || null,
-                datasetState: baseCase.datasetState,
-                pixelSource: AIR1_PIXEL_SOURCE_NOTE,
-                tolerance: air1Pixel.metrics.tolerance,
-                diffRatio: air1Pixel.metrics.diffRatio,
-                diffPixels: air1Pixel.metrics.diffPixels,
-                totalPixels: air1Pixel.metrics.totalPixels,
-                inkMass: air1Pixel.metrics.inkMass,
-                maxDelta: air1Pixel.metrics.maxDelta,
-                meanAbsDiff: air1Pixel.metrics.meanAbsDiff,
-                thresholds: air1Pixel.thresholds,
-                pass: air1Pixel.pass,
-                reasons: air1Pixel.reasons,
-              };
-              fs.writeFileSync(path.join(caseDir, 'air1-pixel-diff.json'), JSON.stringify(air1Metrics, null, 2) + '\n');
-              if (!compareSheets.has(viewport.label)) compareSheets.set(viewport.label, []);
-              compareSheets.get(viewport.label).push({ left: origFullPng, right: auditFullPng, game: gameId });
-            } catch (err) {
-              paintError = String(err && err.message ? err.message : err);
-            }
-          } else {
-            try {
-              const origUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original-ui.png')));
-              const auditUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit-ui.png')));
-              flatTextRegions = findFlatTextRegions(
-                sourceTexts,
-                { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
-                { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
-              );
-              paint = computeMaskedPaintDiff(
-                { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
-                { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
-                maskRects,
-                { pixelThreshold: thresholds.pixelAbsDiffThreshold },
-              );
-              const diffPng = buildDiffMaskPng(PNG, origUiPng, auditUiPng, paint);
-              fs.writeFileSync(path.join(caseDir, 'diff-mask.png'), diffPng);
-              const origFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original.png')));
-              const auditFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit.png')));
-              if (!compareSheets.has(viewport.label)) compareSheets.set(viewport.label, []);
-              compareSheets.get(viewport.label).push({ left: origFullPng, right: auditFullPng, game: gameId });
-            } catch (err) {
-              paintError = String(err && err.message ? err.message : err);
-            }
+          // AIR1 整页帧对拍：original.png vs audit.png（两边都不隐藏 canvas，
+          // Audit 侧整页只有 #air-canvas，隐藏它等于隐藏被测对象本身）。
+          try {
+            const origFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original.png')));
+            const auditFullPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit.png')));
+            air1Pixel = evaluateAir1PixelDiff(
+              { width: origFullPng.width, height: origFullPng.height, data: origFullPng.data },
+              { width: auditFullPng.width, height: auditFullPng.height, data: auditFullPng.data },
+              thresholds,
+            );
+            const air1Metrics = {
+              viewport: viewport.label,
+              adapterKind,
+              schema: audit.adapterSchema || null,
+              datasetState: baseCase.datasetState,
+              pixelSource: AIR1_PIXEL_SOURCE_NOTE,
+              tolerance: air1Pixel.metrics.tolerance,
+              diffRatio: air1Pixel.metrics.diffRatio,
+              diffPixels: air1Pixel.metrics.diffPixels,
+              totalPixels: air1Pixel.metrics.totalPixels,
+              inkMass: air1Pixel.metrics.inkMass,
+              maxDelta: air1Pixel.metrics.maxDelta,
+              meanAbsDiff: air1Pixel.metrics.meanAbsDiff,
+              thresholds: air1Pixel.thresholds,
+              pass: air1Pixel.pass,
+              reasons: air1Pixel.reasons,
+            };
+            fs.writeFileSync(path.join(caseDir, 'air1-pixel-diff.json'), JSON.stringify(air1Metrics, null, 2) + '\n');
+            if (!compareSheets.has(viewport.label)) compareSheets.set(viewport.label, []);
+            compareSheets.get(viewport.label).push({ left: origFullPng, right: auditFullPng, game: gameId });
+          } catch (err) {
+            paintError = String(err && err.message ? err.message : err);
           }
 
           const flowClickErrors = viewport.label === FLOW_VIEWPORT.label ? flow.pageErrorsAfterClick : 0;
@@ -1994,15 +1346,13 @@ export async function runGate(options) {
             textOverlapCount: textMetrics.textOverlapCount,
             totalOverlapPairs: textMetrics.totalOverlapPairs,
             textOverlaps: textMetrics.textOverlaps,
-            pixelSource: isAir1 ? AIR1_PIXEL_SOURCE_NOTE : PIXEL_SOURCE_NOTE,
-            totalPixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.totalPixels : null) : (paint ? paint.totalPixels : null),
-            maskedPixels: isAir1 ? 0 : (paint ? paint.maskedPixels : null),
-            comparablePixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.countedPixels : null) : (paint ? paint.comparablePixels : null),
-            paintDiffPixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.diffPixels : null) : (paint ? paint.paintDiffPixels : null),
-            paintRatio: isAir1 ? null : (paint ? paint.paintRatio : null),
-            blobMax: isAir1 ? null : (paint ? paint.blobMax : null),
-            comparableRatio: isAir1 ? 1 : (paint ? paint.comparableRatio : null),
-            comparableAreaRatio: isAir1 ? 1 : (paint ? paint.comparableAreaRatio : null),
+            pixelSource: AIR1_PIXEL_SOURCE_NOTE,
+            totalPixels: air1Pixel ? air1Pixel.metrics.totalPixels : null,
+            maskedPixels: 0,
+            comparablePixels: air1Pixel ? air1Pixel.metrics.countedPixels : null,
+            paintDiffPixels: air1Pixel ? air1Pixel.metrics.diffPixels : null,
+            comparableRatio: 1,
+            comparableAreaRatio: 1,
             comparableAreaMinRatio: thresholds.comparableAreaMinRatio,
             canvasMaskAreaRatio: canvasAreaRatio,
             degradedSnapshot: textMetrics.degradedSnapshot,
@@ -2014,21 +1364,15 @@ export async function runGate(options) {
             flow: viewport.label === FLOW_VIEWPORT.label ? baseCase.flow : undefined,
             pageErrorsAfterClick: flowClickErrors,
             paintError: paintError || undefined,
-            flatTextCount: isAir1 ? null : (flatTextRegions ? flatTextRegions.length : null),
-            flatTextSamples: flatTextRegions ? flatTextRegions.slice(0, 5) : [],
             duplicateRenderedCount: textMetrics.duplicateRenderedCount,
             duplicateRenderedSamples: textMetrics.duplicateRenderedSamples,
-            badgeClickable: audit.badgeClickable !== false,
-            badgeClickHitTag: audit.badgeClickHitTag || null,
             adapterKind,
             adapterSchema: audit.adapterSchema || null,
             datasetState: baseCase.datasetState,
-          };
-          if (isAir1) {
-            metrics.emptyRenderedText = textMetrics.emptyRenderedText;
-            metrics.invalidRectCount = textMetrics.invalidRectCount;
-            metrics.bootPrecheckPass = Boolean(air1Boot && !air1Boot.bootError && !audit.bootTimedOut);
-            metrics.air1PixelDiff = air1Pixel ? {
+            emptyRenderedText: textMetrics.emptyRenderedText,
+            invalidRectCount: textMetrics.invalidRectCount,
+            bootPrecheckPass: Boolean(air1Boot && !air1Boot.bootError && !audit.bootTimedOut && adapterKind === 'air1'),
+            air1PixelDiff: air1Pixel ? {
               pass: air1Pixel.pass,
               reasons: air1Pixel.reasons,
               diffRatio: air1Pixel.metrics.diffRatio,
@@ -2042,23 +1386,16 @@ export async function runGate(options) {
               tolNote: air1Pixel.tolNote,
               diffBoundingBox: air1Pixel.diffBoundingBox,
               topRegions: air1Pixel.topRegions,
-            } : null;
-            metrics.air1FlowPass = viewport.label === FLOW_VIEWPORT.label
-              ? (flow.adapterKind === 'air1'
-                ? (flow.notApplicable === true ? null : flow.flowPass === true)
-                : null)
-              : null;
-            metrics.air1FlowReason = flow.reason || null;
-            if (paintError) {
-              metrics.bootError = metrics.bootError || `AIR1 整页像素比对失败（fail-closed）: ${paintError}`;
-            }
+            } : null,
+            air1FlowPass: viewport.label === FLOW_VIEWPORT.label
+              ? (flow.notApplicable === true ? null : flow.flowPass === true)
+              : null,
+            air1FlowReason: flow.reason || null,
+          };
+          if (paintError) {
+            metrics.bootError = metrics.bootError || `AIR1 整页像素比对失败（fail-closed）: ${paintError}`;
           }
-          if (paint && paint.comparableRatio < 0.9) {
-            metrics.warnings = [`掩码后剩余可比对面积为 ${(paint.comparableRatio * 100).toFixed(1)}%（硬门下限 ${(MIN_COMPARABLE_AREA_RATIO * 100).toFixed(0)}%）`];
-          }
-          if (paintError && !isAir1) metrics.bootError = metrics.bootError || `像素比对失败（fail-closed）: ${paintError}`;
-
-          if (isAir1 && air1Boot && air1Boot.bootError && !metrics.bootError) {
+          if (air1Boot && air1Boot.bootError && !metrics.bootError) {
             metrics.bootError = air1Boot.bootError;
           }
 

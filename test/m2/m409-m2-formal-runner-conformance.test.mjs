@@ -466,8 +466,7 @@ function makeM343Traces(games = ['clash-royale', 'boxhead']) {
   };
   const traces = [];
   for (const gameId of games) {
-    for (const arm of ['native', 'opt-in', 'opt-in-again', 'native-again']) {
-      const isOptIn = arm.startsWith('opt-in');
+    for (const arm of ['native', 'native-again']) {
       traces.push({
         gameId,
         arm,
@@ -478,9 +477,7 @@ function makeM343Traces(games = ['clash-royale', 'boxhead']) {
         completedArm: true,
         expectedSteps: 1,
         eventTap: tap,
-        optInReadback: isOptIn
-          ? { installed: true, tierCounts: { l1: 3 }, fallbackEventsByReason: { X: 0 }, stats: {} }
-          : { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null },
+        optInReadback: { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null },
       });
     }
   }
@@ -493,7 +490,7 @@ function makeM343FormalCompliantReport() {
     games: ['clash-royale', 'boxhead'],
     environment: { platform: 'win32-x64', fake: true, fixture: SYNTHETIC_DISCLAIMER },
     generatedAt: FIXED_GENERATED_AT,
-    bundleInjection: { status: 'injected', ok: true, sha256: 'a'.repeat(64) },
+    bundleInjection: { status: 'absent', ok: true },
   });
   assert.equal(report.ok, true, 'M343 synthetic fixture must be green');
   assert.equal(report.p0Projection.formalSchemaCompliant, false);

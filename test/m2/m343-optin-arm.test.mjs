@@ -1,4 +1,6 @@
-// M343: pure-Node toothy tests for tools/m2/optin-arm.mjs.
+// M155 (ex-M343): pure-Node toothy tests for tools/m2/optin-arm.mjs. The
+// audit opt-in arms are retired: only native/native-again determinism
+// remains, and stale opt-in traces/arms fail closed.
 // No browser is started; the in-page tap is exercised in a vm context with a
 // fake EventTarget/element tree, and the P0 comparison/verdict/report layers
 // are driven by hand-built traces.
@@ -268,7 +270,7 @@ test('M343 teeth: event tap init script is standalone/serializable and seeds Mat
 // In-page opt-in readback
 // ---------------------------------------------------------------------------
 
-test('M343 teeth: readOptinReadbackInPage reads the readback hook / manager+coordinator fallbacks without throwing', () => {
+test('M155: readOptinReadbackInPage is a stale-bundle detector (absent vs present, never throws)', () => {
   const runIn = (setup) => {
     const ctx = vm.createContext({});
     if (setup) vm.runInContext(setup, ctx);
@@ -276,59 +278,26 @@ test('M343 teeth: readOptinReadbackInPage reads the readback hook / manager+coor
   };
   const empty = runIn('');
   assert.equal(empty.installed, false);
-  assert.equal(empty.installError, null);
+  assert.equal(empty.present, false);
+  assert.equal(empty.tierCounts, null);
 
   const hooked = runIn(`globalThis.__auditOptinReadback = () => ({ installed: true, tierCounts: { l1: 2 }, fallbackEventsByReason: { BRIDGE_REJECT: 1 }, stats: { l1Writes: 2 } });`);
+  assert.equal(hooked.present, true, 'stale readback hook must be detected');
   assert.equal(hooked.installed, true);
-  assert.equal(hooked.source, 'readback-hook');
   assert.deepEqual(hooked.tierCounts, { l1: 2 });
   assert.deepEqual(hooked.fallbackEventsByReason, { BRIDGE_REJECT: 1 });
+  assert.equal(optinArmVerdict('native', hooked).ok, false, 'stale bundle present fails the native verdict closed');
 
-  const managerOnly = runIn(`globalThis.__auditOptInManager = { getStats: () => ({ tierCounts: { l1: 5 }, l1Writes: 5 }) };`);
-  assert.equal(managerOnly.source, 'manager-getStats');
-  assert.equal(managerOnly.installed, true);
-  assert.deepEqual(managerOnly.tierCounts, { l1: 5 });
-  assert.equal(managerOnly.fallbackEventsByReason, null);
+  const managerOnly = runIn(`globalThis.__auditOptInManager = { getStats: () => ({ tierCounts: { l1: 5 } }) };`);
+  assert.equal(managerOnly.present, true);
+  assert.equal(managerOnly.tierCounts, null, 'detector does not compose stats; presence alone fails closed');
 
-  const withCoord = runIn(`
-    globalThis.__auditOptInManager = { getStats: () => ({ tierCounts: { l1: 5 } }) };
-    globalThis.__auditCircuitCoordinator = { getStats: () => ({ fallbackEventsByReason: { CIRCUIT_OPEN: 2 } }) };
-  `);
-  assert.deepEqual(withCoord.tierCounts, { l1: 5 });
-  assert.deepEqual(withCoord.fallbackEventsByReason, { CIRCUIT_OPEN: 2 });
-
-  // Real UnifiedCircuitCoordinator shape: snapshot() (no getStats), with
-  // manager.getStats() returning runtimeTierCounts=null.
-  const withSnapshotCoord = runIn(`
-    globalThis.__auditOptInManager = { getStats: () => ({ tierCounts: null, l1Writes: 5 }) };
-    globalThis.__auditCircuitCoordinator = { snapshot: () => ({ fallbackEventsByReason: { CIRCUIT_OPEN: 1 }, metrics: { tierCounts: { l1: 3 } } }) };
-  `);
-  assert.equal(withSnapshotCoord.source, 'manager-getStats');
-  assert.equal(withSnapshotCoord.installed, true);
-  assert.deepEqual(withSnapshotCoord.tierCounts, { l1: 3 }, 'coordinator snapshot() fills tierCounts when manager runtimeTierCounts is null');
-  assert.deepEqual(withSnapshotCoord.fallbackEventsByReason, { CIRCUIT_OPEN: 1 });
-  assert.equal(optinArmVerdict('opt-in', withSnapshotCoord).ok, true);
-
-  const snapshotCoordOnly = runIn(`
-    globalThis.__auditUnifiedCircuitCoordinator = { snapshot: () => ({ fallbackEventsByReason: { CIRCUIT_OPEN: 0, BRIDGE_REJECT: 2 }, metrics: { tierCounts: { l1: 4, l2: 1, l3: 0 } } }) };
-  `);
-  assert.equal(snapshotCoordOnly.source, 'circuit-coordinator');
-  assert.equal(snapshotCoordOnly.installed, true);
-  assert.deepEqual(snapshotCoordOnly.tierCounts, { l1: 4, l2: 1, l3: 0 });
-  assert.deepEqual(snapshotCoordOnly.fallbackEventsByReason, { CIRCUIT_OPEN: 0, BRIDGE_REJECT: 2 });
-  assert.equal(optinArmVerdict('opt-in', snapshotCoordOnly).ok, true);
-
-  const coordDirectMapOnly = runIn(`globalThis.__auditCircuitCoordinator = { fallbackEventsByReason: { CIRCUIT_OPEN: 0 } };`);
-  assert.deepEqual(coordDirectMapOnly.fallbackEventsByReason, { CIRCUIT_OPEN: 0 });
-  assert.equal(coordDirectMapOnly.tierCounts, null);
-  assert.equal(optinArmVerdict('opt-in', coordDirectMapOnly).ok, false, 'coord-only without tierCounts still fails closed');
-
-  const errored = runIn(`globalThis.__auditOptinInstallError = 'install failed'; globalThis.__auditOptinReadback = () => ({ installed: true, tierCounts: { l1: 1 }, fallbackEventsByReason: { OTHER: 0 } });`);
-  assert.equal(errored.installError, 'install failed');
+  const coordOnly = runIn(`globalThis.__auditCircuitCoordinator = {};`);
+  assert.equal(coordOnly.present, true);
 
   const throwing = runIn(`globalThis.__auditOptinReadback = () => { throw new Error('readback boom'); };`);
-  assert.equal(throwing.installed, false);
-  assert.match(throwing.installError, /readback boom/);
+  assert.equal(throwing.present, true, 'a throwing stale hook is still detected as present');
+  assert.equal(throwing.tierCounts, null);
 });
 
 // ---------------------------------------------------------------------------
@@ -538,68 +507,53 @@ function goodReadback(overrides = {}) {
   };
 }
 
-test('M343 teeth: optinArmVerdict fails closed on missing/partial/garbled stats and returns fresh sorted copies', () => {
-  assert.equal(optinArmVerdict('native', null).installStatus, 'not-applicable');
+test('M155: optinArmVerdict — native absent ok, stale bundle fails closed, retired arms unknown', () => {
+  assert.equal(optinArmVerdict('native', null).installStatus, 'absent');
   assert.equal(optinArmVerdict('native', null).ok, true);
   assert.equal(optinArmVerdict('native-again', null).ok, true);
+  assert.equal(optinArmVerdict('native', { installed: false, present: false }).ok, true);
   assert.equal(optinArmVerdict('wat', null).ok, false);
   assert.equal(optinArmVerdict('wat', null).installStatus, 'unknown-arm');
-
-  assert.equal(optinArmVerdict('opt-in', null).installStatus, 'missing-stats');
-  assert.equal(optinArmVerdict('opt-in', null).ok, false);
-  assert.equal(optinArmVerdict('opt-in', undefined).installStatus, 'missing-stats');
-  assert.equal(optinArmVerdict('opt-in', { installed: false, tierCounts: { l1: 1 }, fallbackEventsByReason: { OTHER: 0 } }).installStatus, 'missing-stats');
-  assert.equal(optinArmVerdict('opt-in', goodReadback({ installError: 'boom' })).installStatus, 'install-error');
-  assert.equal(optinArmVerdict('opt-in', goodReadback({ installError: 'boom' })).ok, false);
-  assert.equal(optinArmVerdict('opt-in', goodReadback({ installError: 42 })).installStatus, 'install-error');
-
-  const missingTier = optinArmVerdict('opt-in', goodReadback({ tierCounts: undefined }));
-  assert.equal(missingTier.installStatus, 'invalid-stats');
-  assert.ok(missingTier.problems.some((p) => p.startsWith('tierCounts:')));
-  const missingFallback = optinArmVerdict('opt-in', goodReadback({ fallbackEventsByReason: undefined }));
-  assert.equal(missingFallback.installStatus, 'invalid-stats');
-  assert.ok(missingFallback.problems.some((p) => p.startsWith('fallbackEventsByReason:')));
-
-  for (const badTier of [{}, { l1: -1 }, { l1: NaN }, { l1: Infinity }, { l1: '3' }, { l1: 1.5 }, { __proto__: null, l1: 1 }, [1, 2], 'x']) {
-    const v = optinArmVerdict('opt-in', goodReadback({ tierCounts: badTier }));
-    if (badTier && typeof badTier === 'object' && !Array.isArray(badTier) && Object.keys(badTier).length === 1 && Object.values(badTier)[0] === 1) {
-      // { __proto__: null, l1: 1 } is a valid null-prototype count map {l1:1}
-      assert.equal(v.ok, true);
-    } else {
-      assert.equal(v.ok, false, `tierCounts ${JSON.stringify(badTier)} must fail closed`);
-      assert.equal(v.installStatus, 'invalid-stats');
-    }
+  // retired opt-in arms are unknown arms now (never a silent native pass)
+  for (const arm of ['opt-in', 'opt-in-again', 'audit', 'optin']) {
+    const v = optinArmVerdict(arm, null);
+    assert.equal(v.ok, false, `${arm} must fail closed`);
+    assert.equal(v.installStatus, 'unknown-arm');
   }
-  for (const badFb of [{}, { CIRCUIT_OPEN: -1 }, { CIRCUIT_OPEN: NaN }, { CIRCUIT_OPEN: '0' }, null]) {
-    const v = optinArmVerdict('opt-in', goodReadback({ fallbackEventsByReason: badFb }));
-    assert.equal(v.ok, false, `fallbackEventsByReason ${JSON.stringify(badFb)} must fail closed`);
-  }
+  // stale bundle present on a native arm fails closed, with disclosure copies
+  const stale = optinArmVerdict('native', { installed: true, present: true, tierCounts: { l1: 2 }, fallbackEventsByReason: { CIRCUIT_OPEN: 1 }, stats: { l1Writes: 2 } });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.installStatus, 'stale-bundle-present');
+  assert.equal(stale.present, true);
+  assert.deepEqual(stale.tierCounts, { l1: 2 });
+  assert.equal(Object.isFrozen(stale), true);
+  // garbled stale stats stay fail-closed (null maps), presence still reported
+  const garbled = optinArmVerdict('native', { installed: true, present: true, tierCounts: { l1: -1 }, fallbackEventsByReason: null });
+  assert.equal(garbled.ok, false);
+  assert.equal(garbled.tierCounts, null);
+});
 
-  const getterBoom = goodReadback();
-  Object.defineProperty(getterBoom, 'tierCounts', { enumerable: true, get() { throw new Error('boom'); } });
-  assert.equal(optinArmVerdict('opt-in', getterBoom).ok, false);
-  assert.ok(optinArmVerdict('opt-in', getterBoom).problems.some((p) => p.includes('getter-threw')));
-
-  const input = goodReadback();
-  const verdict = optinArmVerdict('opt-in', input);
-  assert.equal(verdict.ok, true);
-  assert.equal(verdict.installStatus, 'installed');
-  assert.deepEqual(Object.keys(verdict.tierCounts), ['kernelSteps', 'l1', 'l2', 'l3', 'measureTextCalls'], 'returned map is sorted copy');
-  assert.notEqual(verdict.tierCounts, input.tierCounts, 'returned map is a fresh copy, not the input reference');
-  assert.equal(Object.isFrozen(verdict.tierCounts), true, 'returned map is frozen (cannot mutate input through it)');
-  assert.equal(Object.isFrozen(verdict), true);
-  assert.equal(input.tierCounts.l1, 3);
-  assert.equal(optinArmVerdict('opt-in', input).tierCounts.l1, 3);
-
-  const snake = optinArmVerdict('opt-in', { installed: true, tier_counts: { l1: 1 }, fallback_events_by_reason: { OTHER: 0 } });
-  assert.equal(snake.ok, true, 'snake_case readback aliases accepted');
-  const np = Object.create(null);
-  np.installed = true;
-  np.tierCounts = Object.create(null);
-  np.tierCounts.l1 = 2;
-  np.fallbackEventsByReason = Object.create(null);
-  np.fallbackEventsByReason.OTHER = 0;
-  assert.equal(optinArmVerdict('opt-in', np).ok, true, 'null-prototype readback accepted');
+test('M155: optinArmVerdict returns a fresh frozen stats copy and never freezes caller input', () => {
+  const input = {
+    installed: true,
+    present: true,
+    tierCounts: { l1: 2 },
+    fallbackEventsByReason: { CIRCUIT_OPEN: 1 },
+    stats: { l1Writes: 2, nested: { a: 1 } },
+  };
+  const before = JSON.stringify(input);
+  const v = optinArmVerdict('native', input);
+  assert.equal(JSON.stringify(input), before, 'input must not be mutated');
+  assert.equal(Object.isFrozen(input), false, 'input must not be frozen');
+  assert.equal(Object.isFrozen(input.stats), false, 'input.stats must not be frozen');
+  assert.equal(Object.isFrozen(input.stats.nested), false, 'nested input stats must not be frozen');
+  assert.notEqual(v.stats, input.stats, 'stats must be a fresh copy');
+  assert.deepEqual(v.stats, { l1Writes: 2, nested: { a: 1 } });
+  assert.equal(Object.isFrozen(v.stats), true);
+  input.stats.nested.a = 99;
+  input.stats.extra = true;
+  assert.equal(v.stats.nested.a, 1, 'mutating input afterwards must not affect the verdict');
+  assert.equal('extra' in v.stats, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -666,7 +620,7 @@ function fakeBrowserFor(handlers = {}) {
             }
             return { installed: true, version: 'm2-event-tap/1', order: 0, dropped: 0, events: [], error: null };
           }
-          if (name === 'readOptinReadbackInPage') return { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
+          if (name === 'readOptinReadbackInPage') return { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
           throw new Error(`unexpected evaluate ${name}`);
         },
       };
@@ -680,47 +634,44 @@ function fakeBrowserFor(handlers = {}) {
   return { browser, log };
 }
 
-test('M343 teeth: armProfile canonicalizes aliases and marks only opt-in arms as bundle-injecting', () => {
-  assert.deepEqual([...OPTIN_DUAL_ARMS], ['native', 'opt-in', 'opt-in-again', 'native-again']);
-  assert.equal(canonicalArmName('optin'), 'opt-in');
-  assert.equal(canonicalArmName('opt_in'), 'opt-in');
+test('M155: armProfile — only native/native-again remain; opt-in/audit aliases fail closed', () => {
+  assert.deepEqual([...OPTIN_DUAL_ARMS], ['native', 'native-again']);
   assert.equal(canonicalArmName('native_again'), 'native-again');
-  assert.equal(canonicalArmName('audit'), 'opt-in');
+  assert.equal(canonicalArmName('nativeagain'), 'native-again');
+  assert.equal(canonicalArmName('optin'), null);
+  assert.equal(canonicalArmName('opt_in'), null);
+  assert.equal(canonicalArmName('opt-in'), null);
+  assert.equal(canonicalArmName('opt-in-again'), null);
+  assert.equal(canonicalArmName('audit'), null);
   assert.equal(canonicalArmName('wat'), null);
   assert.equal(armProfile('native').injectOptInBundle, false);
   assert.equal(armProfile('native-again').injectOptInBundle, false);
-  assert.equal(armProfile('opt-in').injectOptInBundle, true);
-  assert.equal(armProfile('opt-in-again').injectOptInBundle, true);
-  assert.equal(armProfile('opt-in').role, 'opt-in');
+  assert.equal(armProfile('native').role, 'native');
+  assert.throws(() => armProfile('opt-in'), RangeError);
+  assert.throws(() => armProfile('audit'), RangeError);
   assert.throws(() => armProfile('nope'), RangeError);
 });
 
-test('M343 teeth: runTrajectoryArm rejects missing inputs and fails closed when the opt-in arm has no bundle', async () => {
+test('M155: runTrajectoryArm rejects missing inputs and retired arms; bundleScript option is ignored', async () => {
   const { browser } = fakeBrowserFor();
   await assert.rejects(() => runTrajectoryArm({}), RangeError);
   await assert.rejects(() => runTrajectoryArm({ arm: 'native', game: tinyGame(), browser: {}, payload: {} }), TypeError);
   await assert.rejects(() => runTrajectoryArm({ arm: 'wat', game: tinyGame(), browser, payload: {} }), RangeError);
+  await assert.rejects(() => runTrajectoryArm({ arm: 'opt-in', game: tinyGame(), browser, payload: {} }), RangeError);
+  await assert.rejects(() => runTrajectoryArm({ arm: 'audit', game: tinyGame(), browser, payload: {} }), RangeError);
 
   const payload = {
     snapshotScript: 'function snapshotInPage(){return {};}',
     serverUrl: 'http://127.0.0.1:1',
-    bundleScript: null,
+    bundleScript: 'globalThis.__stale = 1;',
   };
-  const trace = await runTrajectoryArm({ arm: 'opt-in', game: tinyGame(), browser, payload });
-  assert.equal(trace.completedArm, false);
-  assert.equal(trace.steps.length, 0);
-  assert.match(trace.flowError, /bundleScript/);
-  assert.equal(trace.installStatus, 'missing-stats');
-  assert.equal(trace.optInArmOk, false);
-  assert.equal(trace.eventTap.installed, false);
-  assert.match(trace.eventTap.error, /event tap not installed/);
-  // native arm with the same payload (no bundle needed) completes its trajectory
-  const nativeTrace = await runTrajectoryArm({ arm: 'native', game: tinyGame(), browser, payload });
-  assert.equal(nativeTrace.flowError, null);
-  assert.equal(nativeTrace.steps.length, 5);
-  assert.equal(nativeTrace.completedArm, true);
-  assert.equal(nativeTrace.steps[4].action, 'waitMs');
-  assert.equal(nativeTrace.installStatus, 'not-applicable');
+  const trace = await runTrajectoryArm({ arm: 'native', game: tinyGame(), browser, payload });
+  assert.equal(trace.flowError, null, 'a stale bundleScript option must not block or alter the native pass');
+  assert.equal(trace.steps.length, 5);
+  assert.equal(trace.completedArm, true);
+  assert.equal(trace.installStatus, 'absent');
+  assert.equal(trace.optInArmOk, true);
+  assert.equal(trace.optInStats, null);
 });
 
 test('M343 teeth: executeStepAction shares the remote-worker semantics (waitFor attached, force, waitMs cap, unknown action)', async () => {
@@ -773,7 +724,7 @@ test('M343 teeth: runTrajectoryArm records pageErrors with the step they occurre
     serverUrl: 'http://127.0.0.1:1',
     bundleScript: 'globalThis.__x = 1;',
   };
-  const trace = await runTrajectoryArm({ arm: 'opt-in', game: tinyGame(), browser, payload });
+  const trace = await runTrajectoryArm({ arm: 'native', game: tinyGame(), browser, payload });
   assert.equal(trace.completedArm, true, 'a step failure does not abort the trajectory');
   const bad = trace.steps[1];
   assert.equal(bad.name, 's1');
@@ -842,24 +793,27 @@ function traceFor(gameId, arm, opts = {}) {
     eventTap: opts.eventTap !== undefined ? opts.eventTap : defaultTap(),
     optInReadback: opts.optInReadback !== undefined
       ? opts.optInReadback
-      : (isOptIn ? goodReadback() : { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null }),
+      : { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null },
   };
 }
 
 const OPTIN = ARM_OPTIN;
-const INJECTED = Object.freeze({ status: 'injected', ok: true });
+const ABSENT = Object.freeze({ status: 'absent', ok: true });
+const INJECTED = ABSENT;
 
 function fourTraces(gameId = 'clash-royale', overrides = {}) {
+  // M155: only the two native passes remain. overrides.optIn/optInAgain are
+  // folded onto native/nativeAgain respectively so legacy divergent-arm
+  // fixtures now diverge the determinism counterpart instead.
+  const merged = (a, b) => ({ ...(a || {}), ...(b || {}) });
   return [
-    traceFor(gameId, ARM_NATIVE, overrides.native || {}),
-    traceFor(gameId, ARM_OPTIN, overrides.optIn || {}),
-    traceFor(gameId, ARM_OPTIN_AGAIN, overrides.optInAgain || {}),
-    traceFor(gameId, ARM_NATIVE_AGAIN, overrides.nativeAgain || {}),
+    traceFor(gameId, ARM_NATIVE, merged(overrides.native, overrides.optIn)),
+    traceFor(gameId, ARM_NATIVE_AGAIN, merged(overrides.nativeAgain, overrides.optInAgain)),
   ];
 }
 
-test('M343 teeth: buildOptInP0Section passes only when all four arms agree on snapshots, events, install and pageErrors', () => {
-  const input = { rawTraces: fourTraces(), games: ['clash-royale'], environment: { fake: true }, generatedAt: '2026-12-26T00:00:00.000Z', bundleInjection: { status: 'injected', ok: true, sha256: 'a'.repeat(64) } };
+test('M343 teeth: buildOptInP0Section passes only when both native passes agree on snapshots, events and pageErrors', () => {
+  const input = { rawTraces: fourTraces(), games: ['clash-royale'], environment: { fake: true }, generatedAt: '2026-12-26T00:00:00.000Z', bundleInjection: { status: 'absent', ok: true } };
   const before = JSON.stringify(input);
   const report = buildOptInP0Section(input);
   assert.equal(JSON.stringify(input), before, 'input traces must not be mutated');
@@ -868,7 +822,6 @@ test('M343 teeth: buildOptInP0Section passes only when all four arms agree on sn
   assert.equal(report.stats.games, 1);
   assert.equal(report.stats.p0PassedGames, 1);
   assert.equal(report.stats.allP0Passed, true);
-  assert.equal(report.stats.allOptInInstalled, true);
   assert.equal(report.stats.allEventsMatched, true);
   assert.equal(report.stats.allPageErrorsZero, true);
   assert.equal(report.bundleInjectionOk, true);
@@ -886,8 +839,8 @@ test('M343 teeth: buildOptInP0Section passes only when all four arms agree on sn
   const projSnap = report.p0Projection.snapshot;
   assert.equal(projSnap.compared, 1);
   assert.equal(projSnap.passed, 1);
-  assert.equal(projSnap.onlyReference, 0, 'identical four-arm snapshots measure an exact 0');
-  assert.equal(projSnap.onlyAdapted, 0, 'identical four-arm snapshots measure an exact 0');
+  assert.equal(projSnap.onlyReference, 0, 'identical native passes measure an exact 0');
+  assert.equal(projSnap.onlyAdapted, 0, 'identical native passes measure an exact 0');
   assert.equal(projSnap.onlyReferenceMeasured, true);
   assert.equal(projSnap.onlyAdaptedMeasured, true);
   assert.equal(projSnap.nodeDiffMeasured, true);
@@ -907,24 +860,21 @@ test('M343 teeth: buildOptInP0Section passes only when all four arms agree on sn
   assert.equal(report.p0Projection.pageErrors.perGame[0].crashes, null);
   const g = report.gameResults[0];
   assert.equal(g.p0Pass, true);
-  assert.equal(g.optInMatchesNative, true);
-  assert.equal(g.optInMatchesNativeAgain, true);
   assert.equal(g.nativeDeterministic, true);
-  assert.equal(g.optInDeterministic, true);
-  assert.equal(g.optInInstall.installStatus, 'installed');
-  assert.deepEqual(g.optInStats.tierCounts, goodReadback().tierCounts);
-  assert.deepEqual(g.optInStats.fallbackEventsByReason, goodReadback().fallbackEventsByReason);
+  assert.equal(g.optInInstall.installStatus, 'absent');
+  assert.equal(g.optInInstallAgain.installStatus, 'absent');
+  assert.equal(g.optInStats, null);
+  assert.equal(g.optInStatsAgain, null);
   assert.equal(g.eventComparison.pass, true);
   assert.equal(g.eventComparison.totalReference, 2);
   assert.equal(g.firstDivergentStep, null);
   // returned report is frozen and it is a copy (mutating it throws / does not touch inputs)
   assert.equal(Object.isFrozen(report), true);
-  assert.equal(Object.isFrozen(g.optInStats.tierCounts), true);
 });
 
 test('M343 teeth: buildOptInP0Section fails closed on missing traces, duplicate keys, flowError, failed steps and install failures', () => {
   // missing opt-in trace
-  const missing = buildOptInP0Section({ rawTraces: fourTraces().filter((t) => t.arm !== ARM_OPTIN), games: ['clash-royale'] });
+  const missing = buildOptInP0Section({ rawTraces: fourTraces().filter((t) => t.arm !== ARM_NATIVE_AGAIN), games: ['clash-royale'] });
   assert.equal(missing.ok, false);
   assert.equal(missing.stats.p0PassedGames, 0);
   assert.match(missing.gameResults[0].error, /missing trace/);
@@ -941,50 +891,52 @@ test('M343 teeth: buildOptInP0Section fails closed on missing traces, duplicate 
 
   // flowError on one arm breaks determinism/agreement even with equal steps
   const flow = buildOptInP0Section({
-    rawTraces: fourTraces('clash-royale', { optInAgain: { flowError: 'goto died', steps: [] } }),
+    rawTraces: fourTraces('clash-royale', { nativeAgain: { flowError: 'goto died', steps: [] } }),
     games: ['clash-royale'],
   });
   assert.equal(flow.ok, false);
   const fg = flow.gameResults[0];
-  assert.equal(fg.optInDeterministic, false);
+  assert.equal(fg.nativeDeterministic, false);
   assert.equal(fg.p0Pass, false);
-  assert.ok(fg.missingArms.includes('optInAgain'));
-  assert.equal(fg.missingReasons.optInAgain, 'flow-error');
+  assert.ok(fg.missingArms.includes('nativeAgain'));
+  assert.equal(fg.missingReasons.nativeAgain, 'flow-error');
 
   // step ok=false mismatch breaks agreement
   const failedStep = buildOptInP0Section({
     rawTraces: fourTraces('clash-royale', {
-      optIn: { steps: [{ index: 0, name: 's0', action: 'click', ok: false, error: { message: 'click timeout' }, snapshot: { root: { node: 'element', tag: 'div', id: 'app', attrs: { class: 'a' }, rect: { x: 0, y: 10, width: 100, height: 50 }, children: [{ node: 'text', text: 'hi' }] }, screens: {}, probes: {} } }] },
+      nativeAgain: { steps: [{ index: 0, name: 's0', action: 'click', ok: false, error: { message: 'click timeout' }, snapshot: { root: { node: 'element', tag: 'div', id: 'app', attrs: { class: 'a' }, rect: { x: 0, y: 10, width: 100, height: 50 }, children: [{ node: 'text', text: 'hi' }] }, screens: {}, probes: {} } }] },
     }),
     games: ['clash-royale'],
   });
   assert.equal(failedStep.ok, false);
-  assert.equal(failedStep.gameResults[0].optInMatchesNative, false);
+  assert.equal(failedStep.gameResults[0].nativeDeterministic, false);
   assert.equal(failedStep.gameResults[0].firstDivergentStep.stepIndex, 0);
-  assert.deepEqual(failedStep.gameResults[0].failedSteps.optIn, ['s0']);
+  assert.deepEqual(failedStep.gameResults[0].failedSteps.nativeAgain, ['s0']);
 
   // completedArm=false (incomplete arm) is missing, never a pass
   const incomplete = buildOptInP0Section({
-    rawTraces: fourTraces('clash-royale', { optIn: { completedArm: false } }),
+    rawTraces: fourTraces('clash-royale', { nativeAgain: { completedArm: false } }),
     games: ['clash-royale'],
   });
   assert.equal(incomplete.ok, false);
-  assert.equal(incomplete.gameResults[0].missingReasons.optIn, 'incomplete-arm');
+  assert.equal(incomplete.gameResults[0].missingReasons.nativeAgain, 'incomplete-arm');
 
-  // install failure: snapshots + events identical but opt-in readback invalid
+  // stale-bundle failure: snapshots + events identical but a retired
+  // opt-in bundle is detected in one native pass
   const badInstall = buildOptInP0Section({
-    rawTraces: fourTraces('clash-royale', { optIn: { optInReadback: { installed: true, tierCounts: { l1: 1 }, fallbackEventsByReason: {} } } }),
+    rawTraces: fourTraces('clash-royale', { nativeAgain: { optInReadback: { installed: true, present: true, tierCounts: { l1: 1 }, fallbackEventsByReason: {} } } }),
     games: ['clash-royale'],
   });
   assert.equal(badInstall.ok, false);
   const bg = badInstall.gameResults[0];
-  assert.equal(bg.optInInstall.installStatus, 'invalid-stats');
-  assert.equal(bg.optInMatchesNative, false);
-  assert.equal(bg.optInStats, null);
+  assert.equal(bg.optInInstallAgain.installStatus, 'stale-bundle-present');
+  assert.equal(bg.nativeDeterministic, true, 'snapshots/events still deterministically agree');
+  assert.notEqual(bg.optInStatsAgain, null, 'stale stats are disclosed for the report');
+  assert.equal(bg.optInStatsAgain.tierCounts.l1, 1);
   assert.equal(bg.behaviorPass, false);
 });
 
-test('M343 teeth: four arms failing the same step identically still fail closed (P0 never green on shared failure)', () => {
+test('M343 teeth: both native passes failing the same step identically still fail closed (P0 never green on shared failure)', () => {
   const failedClick = () => ({
     steps: [{
       index: 1,
@@ -1009,16 +961,14 @@ test('M343 teeth: four arms failing the same step identically still fail closed 
     games: ['clash-royale'],
     bundleInjection: INJECTED,
   });
-  assert.equal(report.ok, false, 'identical failure across all four arms must not pass');
+  assert.equal(report.ok, false, 'identical failure across both native passes must not pass');
   const g = report.gameResults[0];
   assert.equal(g.p0Pass, false);
   assert.equal(g.behaviorPass, false);
   assert.equal(g.pageErrorsZero, false);
   assert.equal(g.snapshotDeterministic, false);
-  assert.equal(g.snapshotMatchesNative, false);
-  assert.equal(g.snapshotMatchesNativeAgain, false);
-  assert.deepEqual([...g.missingArms].sort(), ['native', 'nativeAgain', 'optIn', 'optInAgain']);
-  for (const arm of ['native', 'nativeAgain', 'optIn', 'optInAgain']) {
+  assert.deepEqual([...g.missingArms].sort(), ['native', 'nativeAgain']);
+  for (const arm of ['native', 'nativeAgain']) {
     assert.equal(g.missingReasons[arm], 'failed-step');
     assert.equal(g.stepFailures[arm].firstReason, 'failed-step');
     assert.deepEqual(g.stepFailures[arm].failedSteps, ['start-battle']);
@@ -1035,7 +985,7 @@ test('M343 teeth: four arms failing the same step identically still fail closed 
   assert.match(md, /ok=false: start-battle/);
 });
 
-test('M343 teeth: four arms with the same snapshot.error (or missing snapshot) fail closed', () => {
+test('M343 teeth: both native passes with the same snapshot.error (or missing snapshot) fail closed', () => {
   const errSteps = () => ({
     steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { error: 'snapshot function not installed' } }],
   });
@@ -1054,9 +1004,7 @@ test('M343 teeth: four arms with the same snapshot.error (or missing snapshot) f
   assert.equal(g.p0Pass, false);
   assert.equal(g.behaviorPass, false);
   assert.equal(g.snapshotDeterministic, false);
-  assert.equal(g.snapshotMatchesNative, false);
-  assert.equal(g.snapshotMatchesNativeAgain, false);
-  for (const arm of ['native', 'nativeAgain', 'optIn', 'optInAgain']) {
+  for (const arm of ['native', 'nativeAgain']) {
     assert.equal(g.missingReasons[arm], 'snapshot-error');
     assert.deepEqual(g.stepFailures[arm].snapshotErrorSteps, ['s0']);
   }
@@ -1081,10 +1029,10 @@ test('M343 teeth: four arms with the same snapshot.error (or missing snapshot) f
   });
   assert.equal(missing.ok, false);
   assert.equal(missing.gameResults[0].missingReasons.native, 'snapshot-missing');
-  assert.equal(missing.gameResults[0].snapshotMatchesNative, false);
+  assert.equal(missing.gameResults[0].snapshotDeterministic, false);
 });
 
-test('M343 teeth: settleError / seekError on all four arms identically fail closed; settleTimedOut stays tolerated', () => {
+test('M343 teeth: settleError / seekError on both native passes identically fail closed; settleTimedOut stays tolerated', () => {
   const withStep = (patch) => ({
     steps: [{
       index: 0,
@@ -1106,13 +1054,12 @@ test('M343 teeth: settleError / seekError on all four arms identically fail clos
       games: ['clash-royale'],
       bundleInjection: INJECTED,
     });
-    assert.equal(report.ok, false, `${field} must fail even when identical on all four arms`);
+    assert.equal(report.ok, false, `${field} must fail even when identical on both native passes`);
     const g = report.gameResults[0];
     assert.equal(g.p0Pass, false);
     assert.equal(g.behaviorPass, false);
-    assert.equal(g.snapshotMatchesNative, false, 'a failed step on either compared arm invalidates snapshot agreement');
     assert.equal(g.snapshotDeterministic, false);
-    for (const arm of ['native', 'nativeAgain', 'optIn', 'optInAgain']) {
+    for (const arm of ['native', 'nativeAgain']) {
       assert.equal(g.missingReasons[arm], reason);
       assert.deepEqual(g.stepFailures[arm][listKey], ['s0']);
     }
@@ -1129,10 +1076,10 @@ test('M343 teeth: settleError / seekError on all four arms identically fail clos
 test('M343 teeth: buildOptInP0Section event mismatches / missing taps fail closed independently of snapshot agreement', () => {
   const changed = defaultTap();
   changed.events[1] = { ...changed.events[1], defaultPrevented: false };
-  const ev = buildOptInP0Section({ rawTraces: fourTraces('clash-royale', { optIn: { eventTap: changed } }), games: ['clash-royale'] });
+  const ev = buildOptInP0Section({ rawTraces: fourTraces('clash-royale', { native: { eventTap: changed } }), games: ['clash-royale'] });
   const g = ev.gameResults[0];
   assert.equal(ev.ok, false);
-  assert.equal(g.optInMatchesNative, false, 'identical DOM snapshots cannot mask an event divergence');
+  assert.equal(g.nativeDeterministic, false, 'identical DOM snapshots cannot mask an event divergence');
   assert.equal(g.eventComparison.pass, false);
   assert.equal(g.eventComparison.reason, 'event-sequence-mismatch');
   assert.equal(g.eventComparison.firstMismatch.index, 1);
@@ -1140,14 +1087,14 @@ test('M343 teeth: buildOptInP0Section event mismatches / missing taps fail close
   assert.equal(g.behaviorPass, false);
 
   const missingTap = buildOptInP0Section({
-    rawTraces: fourTraces('clash-royale', { optIn: { eventTap: { installed: false, dropped: 0, events: [], error: 'tap not installed' } } }),
+    rawTraces: fourTraces('clash-royale', { native: { eventTap: { installed: false, dropped: 0, events: [], error: 'tap not installed' } } }),
     games: ['clash-royale'],
   });
   assert.equal(missingTap.ok, false);
   assert.equal(missingTap.gameResults[0].eventComparison.reason, 'missing-tap');
 
   const truncated = buildOptInP0Section({
-    rawTraces: fourTraces('clash-royale', { optIn: { eventTap: { ...defaultTap(), dropped: 1 } } }),
+    rawTraces: fourTraces('clash-royale', { native: { eventTap: { ...defaultTap(), dropped: 1 } } }),
     games: ['clash-royale'],
   });
   assert.equal(truncated.ok, false);
@@ -1172,8 +1119,6 @@ test('M343 teeth: installed-but-empty event taps fail closed (no-events, no vacu
     rawTraces: fourTraces('clash-royale', {
       native: { eventTap: emptyTap },
       nativeAgain: { eventTap: emptyTap },
-      optIn: { eventTap: emptyTap },
-      optInAgain: { eventTap: emptyTap },
     }),
     games: ['clash-royale'],
     bundleInjection: INJECTED,
@@ -1182,10 +1127,9 @@ test('M343 teeth: installed-but-empty event taps fail closed (no-events, no vacu
   const g = report.gameResults[0];
   assert.equal(g.p0Pass, false);
   assert.equal(g.behaviorPass, false);
-  assert.equal(g.optInMatchesNative, false);
+  assert.equal(g.nativeDeterministic, false);
   assert.equal(g.eventComparison.pass, false);
   assert.equal(g.eventComparison.reason, 'no-events');
-  assert.equal(g.eventComparisonAgain.reason, 'no-events');
   assert.equal(g.eventDeterminism.pass, false);
   assert.equal(report.stats.allEventsMatched, false);
   assert.equal(report.stats.eventMatchedGames, 0);
@@ -1211,8 +1155,6 @@ test('M343 teeth: installed-but-empty event taps fail closed (no-events, no vacu
     rawTraces: fourTraces('clash-royale', {
       native: { eventTap: emptyTap, ...failedClick() },
       nativeAgain: { eventTap: emptyTap, ...failedClick() },
-      optIn: { eventTap: emptyTap, ...failedClick() },
-      optInAgain: { eventTap: emptyTap, ...failedClick() },
     }),
     games: ['clash-royale'],
     bundleInjection: INJECTED,
@@ -1235,8 +1177,8 @@ test('M343 teeth: pageErrors are attributed per arm and break p0Pass even when b
   });
   assert.equal(report.ok, false);
   const g = report.gameResults[0];
-  assert.deepEqual(g.pageErrors, { native: 0, nativeAgain: 0, optIn: 1, optInAgain: 0 });
-  assert.deepEqual(g.consoleErrors, { native: 0, nativeAgain: 1, optIn: 0, optInAgain: 0 });
+  assert.deepEqual(g.pageErrors, { native: 1, nativeAgain: 0 });
+  assert.deepEqual(g.consoleErrors, { native: 0, nativeAgain: 1 });
   assert.equal(g.behaviorPass, true, 'behavior/events/install still agree');
   assert.equal(g.pageErrorsZero, false);
   assert.equal(g.p0Pass, false, 'pageErrors>0 fails p0Pass');
@@ -1244,14 +1186,13 @@ test('M343 teeth: pageErrors are attributed per arm and break p0Pass even when b
   assert.deepEqual(report.pageErrorSummary.gamesWithPageErrors, ['clash-royale']);
   assert.equal(report.pageErrorSummary.allZero, false);
   assert.equal(report.stats.allPageErrorsZero, false);
-  assert.equal(report.stats.optInPageErrorsTotal, 1);
   assert.equal(report.p0Projection.pageErrors.perGame[0].measured, true);
   assert.equal(report.p0Projection.pageErrors.perGame[0].pageErrors, 1);
 
   // missing arm => pageErrors unknown, never a measured zero
-  const unknown = buildOptInP0Section({ rawTraces: fourTraces().filter((t) => t.arm !== ARM_OPTIN_AGAIN), games: ['clash-royale'] });
+  const unknown = buildOptInP0Section({ rawTraces: fourTraces().filter((t) => t.arm !== ARM_NATIVE_AGAIN), games: ['clash-royale'] });
   assert.equal(unknown.gameResults[0].pageErrorsZero, false);
-  assert.equal(unknown.gameResults[0].missingArms.includes('optInAgain'), true);
+  assert.equal(unknown.gameResults[0].missingArms.includes('nativeAgain'), true);
   assert.equal(unknown.pageErrorSummary.perGame[0].missing, true);
   assert.equal(unknown.pageErrorSummary.allZero, false);
 });
@@ -1305,48 +1246,46 @@ test('M343 teeth: snapshot caliber is strict geometry (zero tolerance) and reuse
   assert.equal(explicitNone.ok, false, 'explicit [] regions compares the subtree and fails');
 });
 
-test('M343 teeth: buildOptInP0Section rejects unknown games, empty games, and requires explicit bundleInjection status=injected', () => {
+test('M155: buildOptInP0Section rejects unknown/empty games; bundle gate now requires status=absent', () => {
   assert.throws(() => buildOptInP0Section({ rawTraces: [], games: [] }), TypeError);
   assert.throws(() => buildOptInP0Section({ rawTraces: [], games: ['not-a-game'] }), /Unsupported M2 game/);
-  // omitted bundleInjection is fail-closed (never default-green)
+  // omitted bundleInjection is treated as absent (no bundle exists any more)
   const omitted = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'] });
-  assert.equal(omitted.ok, false, 'omitted bundleInjection must fail closed');
-  assert.equal(omitted.bundleInjectionOk, false);
-  assert.equal(omitted.stats.p0PassedGames, 0);
-  assert.equal(omitted.gameResults[0].p0Pass, false);
-  assert.equal(omitted.gameResults[0].bundleInjected, false);
-  assert.equal(omitted.p0Projection.evidenceGateOk, false);
-  assert.equal(omitted.p0Projection.snapshot.passed, 0, 'projection passed counts are gated when bundle is not injected');
-  assert.equal(omitted.p0Projection.events.passed, 0);
+  assert.equal(omitted.ok, true, 'omitted bundleInjection means absent in M155');
+  assert.equal(omitted.bundleInjectionOk, true);
+  assert.equal(omitted.stats.p0PassedGames, 1);
+  assert.equal(omitted.gameResults[0].p0Pass, true);
+  assert.equal(omitted.p0Projection.evidenceGateOk, true);
+  assert.equal(omitted.p0Projection.snapshot.passed, 1);
+  assert.equal(omitted.p0Projection.events.passed, 1);
   const omittedMd = renderOptInMarkdownReport(omitted);
-  assert.match(omittedMd, /bundleInjection 未提供/);
-  assert.match(omittedMd, /全部游戏 P0 通过：\*\*否\*\*/);
-  assert.match(omittedMd, /\| clash-royale \|.*\| 未通过 \|/);
-  assert.doesNotMatch(omittedMd, /全部游戏 P0 通过：\*\*是\*\*/);
-  // pending bundle injection can never yield ok / p0Pass true
-  const pending = buildOptInP0Section({
-    rawTraces: fourTraces(),
-    games: ['clash-royale'],
-    bundleInjection: { status: 'pending-integration', ok: false },
-  });
-  assert.equal(pending.ok, false, 'pending bundle injection can never yield ok=true');
-  assert.equal(pending.bundleInjectionOk, false);
-  assert.equal(pending.stats.p0PassedGames, 0);
-  assert.equal(pending.gameResults[0].p0Pass, false, 'per-game p0Pass agrees with the bundle gate');
-  const pendingMd = renderOptInMarkdownReport(pending);
-  assert.match(pendingMd, /非 injected → fail-closed/);
-  // any other status string or non-object bundleInjection is fail-closed too
-  const wrongStatus = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: { status: 'built', ok: true } });
-  assert.equal(wrongStatus.ok, false);
-  assert.equal(wrongStatus.gameResults[0].p0Pass, false);
-  const badType = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: 'injected' });
-  assert.equal(badType.ok, false);
-  assert.equal(badType.gameResults[0].p0Pass, false);
-  // explicit status=injected passes the bundle gate
-  const injected = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: INJECTED });
-  assert.equal(injected.ok, true);
-  assert.equal(injected.bundleInjectionOk, true);
-  assert.equal(injected.gameResults[0].p0Pass, true);
+  assert.match(omittedMd, /全部游戏 P0 通过：\*\*是\*\*/);
+  assert.doesNotMatch(omittedMd, /status=injected/);
+  // explicit absent passes the gate
+  const absent = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: { status: 'absent', ok: true } });
+  assert.equal(absent.ok, true);
+  assert.equal(absent.bundleInjectionOk, true);
+  // the retired injected status (and every other status) fails closed
+  for (const status of ['injected', 'pending-integration', 'built']) {
+    const bad = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: { status, ok: true } });
+    assert.equal(bad.ok, false, `status=${status} must fail closed`);
+    assert.equal(bad.bundleInjectionOk, false);
+    assert.equal(bad.stats.p0PassedGames, 0);
+    assert.equal(bad.gameResults[0].p0Pass, false);
+    assert.equal(bad.gameResults[0].bundleInjected, false);
+  }
+  // present-but-malformed bundleInjection must fail closed (only omitted or
+  // {status:'absent'} is accepted)
+  for (const malformed of ['injected', null, 42, [], { ok: true }]) {
+    const badType = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: malformed });
+    assert.equal(badType.ok, false, `malformed bundleInjection ${JSON.stringify(malformed)} must fail closed`);
+    assert.equal(badType.bundleInjectionOk, false);
+    assert.equal(badType.stats.p0PassedGames, 0);
+    assert.equal(badType.gameResults[0].p0Pass, false);
+    assert.match(badType.bundleInjectionGate, /bundleInjection/);
+  }
+  const malformedMd = renderOptInMarkdownReport(buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: 'injected' }));
+  assert.match(malformedMd, /bundleInjection 畸形/);
 });
 
 test('M343 teeth: p0Projection measures snapshot truncation and node-set onlyReference/onlyAdapted from raw traces', () => {
@@ -1380,7 +1319,7 @@ test('M343 teeth: p0Projection measures snapshot truncation and node-set onlyRef
   const snapProj = report.p0Projection.snapshot;
   assert.equal(snapProj.truncated, 1);
   assert.deepEqual(snapProj.truncatedGames, ['clash-royale']);
-  assert.equal(snapProj.truncationDetail[0].arms.optIn.childCountTruncated, 1);
+  assert.equal(snapProj.truncationDetail[0].arms.nativeAgain.childCountTruncated, 1);
   assert.equal(snapProj.onlyReference, 0);
   assert.equal(snapProj.onlyAdapted, 0);
   assert.equal(snapProj.onlyReferenceMeasured, true);
@@ -1391,7 +1330,7 @@ test('M343 teeth: p0Projection measures snapshot truncation and node-set onlyRef
   const depthSnap = () => ({ root: { node: 'element', tag: 'div', id: 'app', attrs: {}, children: [{ node: 'element', tag: 'span', attrs: {}, childCount: 3 }] }, screens: {}, probes: {} });
   const depthTrace = (arm) => traceFor('clash-royale', arm, { steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: depthSnap() }] });
   const depthReport = buildOptInP0Section({
-    rawTraces: [depthTrace(ARM_NATIVE), depthTrace(ARM_OPTIN), depthTrace(ARM_OPTIN_AGAIN), depthTrace(ARM_NATIVE_AGAIN)],
+    rawTraces: [depthTrace(ARM_NATIVE), depthTrace(ARM_NATIVE_AGAIN)],
     games: ['clash-royale'],
     bundleInjection: INJECTED,
   });
@@ -1403,7 +1342,7 @@ test('M343 teeth: p0Projection measures snapshot truncation and node-set onlyRef
   const longText = 'x'.repeat(400);
   const textTrace = (arm) => traceFor('clash-royale', arm, { text: longText });
   const textReport = buildOptInP0Section({
-    rawTraces: [textTrace(ARM_NATIVE), textTrace(ARM_OPTIN), textTrace(ARM_OPTIN_AGAIN), textTrace(ARM_NATIVE_AGAIN)],
+    rawTraces: [textTrace(ARM_NATIVE), textTrace(ARM_NATIVE_AGAIN)],
     games: ['clash-royale'],
     bundleInjection: INJECTED,
   });
@@ -1411,49 +1350,51 @@ test('M343 teeth: p0Projection measures snapshot truncation and node-set onlyRef
   assert.equal(textReport.p0Projection.snapshot.truncated, 1);
 
   // missing trace => truncation unmeasured, disclosed as such
-  const missing = buildOptInP0Section({ rawTraces: fourTraces().filter((t) => t.arm !== ARM_OPTIN), games: ['clash-royale'], bundleInjection: INJECTED });
+  const missing = buildOptInP0Section({ rawTraces: fourTraces().filter((t) => t.arm !== ARM_NATIVE_AGAIN), games: ['clash-royale'], bundleInjection: INJECTED });
   assert.deepEqual(missing.p0Projection.snapshot.unmeasuredGames, ['clash-royale']);
-  assert.equal(missing.gameResults[0].snapshotTruncation.arms.optIn.measured, false);
-  assert.equal(missing.p0Projection.snapshot.onlyReference, null, 'missing adapted arm fails closed to unmeasured, never 0');
+  assert.equal(missing.gameResults[0].snapshotTruncation.arms.nativeAgain.measured, false);
+  assert.equal(missing.p0Projection.snapshot.onlyReference, null, 'missing determinism pass fails closed to unmeasured, never 0');
   assert.equal(missing.p0Projection.snapshot.onlyAdapted, null);
   assert.equal(missing.p0Projection.snapshot.onlyReferenceMeasured, false);
   assert.equal(missing.p0Projection.snapshot.onlyAdaptedMeasured, false);
   assert.equal(missing.p0Projection.snapshot.nodeDiffDetail[0].measured, false);
-  assert.equal(missing.p0Projection.snapshot.nodeDiffDetail[0].reason, 'optIn:missing-trace');
+  assert.equal(missing.p0Projection.snapshot.nodeDiffDetail[0].reason, 'nativeAgain:missing-trace');
   assert.ok(missing.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyReference: unmeasured')));
   assert.ok(missing.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyAdapted: unmeasured')));
 });
 
-test('M343 teeth: markdown renderer is honest about missing stats, event mismatches and non-timing scope', () => {
+test('M155: markdown renderer is honest about stale-bundle detection, determinism and non-timing scope', () => {
   const report = buildOptInP0Section({
     rawTraces: fourTraces('clash-royale', {
-      optIn: { optInReadback: { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null } },
+      nativeAgain: { optInReadback: { installed: true, present: true, tierCounts: { l1: 1 }, fallbackEventsByReason: {} } },
     }),
     games: ['clash-royale'],
     generatedAt: '2026-12-26T00:00:00.000Z',
   });
   const md = renderOptInMarkdownReport(report);
-  assert.match(md, /opt-in 实验臂双跑 P0 报告/);
-  assert.match(md, /非正式计时窗/);
-  assert.match(md, /非计时窗/);
+  assert.match(md, /原生确定性双跑 P0 报告/);
+  assert.match(md, /非正式计时窗|非计时窗/);
   assert.match(md, /fail-closed/);
-  assert.match(md, /opt-in 安装状态：status=missing-stats ok=false/);
-  assert.match(md, /opt-in tierCounts\/fallbackEventsByReason：无/);
+  assert.match(md, /残留 bundle 检出：native\[present=false status=absent\] native-again\[present=true status=stale-bundle-present\]/);
+  assert.match(md, /残留 bundle tierCounts（仅披露，native-again）/);
   assert.match(md, /clash-royale/);
-  assert.match(md, /opt-in 与 native 一致（两遍）：\*\*否\*\*/);
+  assert.match(md, /检出残留 bundle/);
   const okMd = renderOptInMarkdownReport(buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: INJECTED }));
   assert.match(okMd, /全部游戏 P0 通过：\*\*是\*\*/);
-  assert.match(okMd, /opt-in tierCounts：/);
+  assert.doesNotMatch(okMd, /残留 bundle tierCounts/);
 });
 
-test('M343 teeth: compareOptInGame direct call returns missing-trace result and never throws on absent traces', () => {
-  const r = compareOptInGame({ gameId: 'clash-royale', native: traceFor('clash-royale', ARM_NATIVE), optIn: null });
+test('M155: compareOptInGame direct call returns missing-trace result and never throws on absent traces', () => {
+  const r = compareOptInGame({ gameId: 'clash-royale', native: traceFor('clash-royale', ARM_NATIVE) });
   assert.equal(r.p0Pass, false);
   assert.match(r.error, /missing trace/);
-  assert.equal(r.optInInstall.installStatus, 'missing-stats');
-  assert.deepEqual([...r.missingArms].sort(), ['nativeAgain', 'optIn', 'optInAgain'].sort());
+  assert.equal(r.optInInstall.installStatus, 'absent');
+  assert.deepEqual([...r.missingArms].sort(), ['nativeAgain']);
+  // a stale opt-in arm passed positionally is ignored (retired), never compared
+  const r2 = compareOptInGame({ gameId: 'clash-royale', native: traceFor('clash-royale', ARM_NATIVE), nativeAgain: traceFor('clash-royale', ARM_NATIVE_AGAIN), optIn: traceFor('clash-royale', ARM_OPTIN) });
+  assert.equal(r2.p0Pass, true, 'retired optIn field is ignored; the two native passes agree');
   // missing ignoredDomRegions for an unknown game still throws loudly (fail-closed game whitelist)
-  assert.throws(() => compareOptInGame({ gameId: 'unknown-game', native: null, optIn: null }), /Unsupported M2 game/);
+  assert.throws(() => compareOptInGame({ gameId: 'unknown-game' }), /Unsupported M2 game/);
 });
 
 test('M343 teeth: optin-arm.mjs stays browser-free (no node: imports, no chromium launch)', () => {
@@ -1461,69 +1402,53 @@ test('M343 teeth: optin-arm.mjs stays browser-free (no node: imports, no chromiu
   assert.ok(!/from\s+['"]node:/.test(src), 'optin-arm.mjs must not import node: builtins');
   assert.ok(!/chromium\.launch|puppeteer|require\(['"]playwright/.test(src), 'optin-arm.mjs must not launch a browser');
   assert.ok(!/g\.__auditCircuitCoordinator\s*\|\|\s*g\.__auditCircuitCoordinator\b/.test(src), 'no dead self-alias for the coordinator global');
-  assert.ok(/typeof coord\.snapshot === 'function'/.test(src), 'coordinator fallback supports UnifiedCircuitCoordinator.snapshot()');
+  assert.ok(!/payload\.bundleScript[\s\S]{0,120}addInitScript\(bundleScript\)/.test(src), 'no bundle injection path remains (M155)');
+  assert.ok(src.includes('stale-bundle-present'), 'stale opt-in bundle detector remains fail-closed');
   assert.equal(getGameSteps('clash-royale').length, 14, 'fixture sanity: M310 clash trajectory length');
 });
 
-test('M343 teeth: snapshot/flow verdicts match the shared base caliber across normal and edge cases', () => {
-  // F-5b note: the former cross-check against compareGameTraces' bridge-guard
-  // slot was removed with the bridge arm; the opt-in verdicts are now pinned
-  // directly against compareTraces / compareStepSnapshots (the shared base
-  // caliber both comparators build on).
+test('M155: snapshot/flow verdicts match the shared base caliber (native determinism)', () => {
   const cases = [
     ['identical', {}],
-    ['geometry-0.5px', { optIn: { rectY: 10.5 } }],
-    ['flow-error-optin', { optIn: { flowError: 'goto died', steps: [] } }],
-    ['failed-step-mismatch', { optIn: { steps: [{ index: 0, name: 's0', action: 'waitMs', ok: false, error: { message: 'x' }, snapshot: { root: { node: 'element', tag: 'div', id: 'app', attrs: { class: 'a' }, rect: { x: 0, y: 10, width: 100, height: 50 }, children: [{ node: 'text', text: 'hi' }] }, screens: {}, probes: {} } }] } }],
-    ['class-diff', { optIn: { cls: 'b' } }],
+    ['geometry-0.5px', { nativeAgain: { rectY: 10.5 } }],
+    ['flow-error-nativeagain', { nativeAgain: { flowError: 'goto died', steps: [] } }],
+    ['failed-step-mismatch', { nativeAgain: { steps: [{ index: 0, name: 's0', action: 'waitMs', ok: false, error: { message: 'x' }, snapshot: { root: { node: 'element', tag: 'div', id: 'app', attrs: { class: 'a' }, rect: { x: 0, y: 10, width: 100, height: 50 }, children: [{ node: 'text', text: 'hi' }] }, screens: {}, probes: {} } }] } }],
+    ['class-diff', { nativeAgain: { cls: 'b' } }],
   ];
   for (const [label, overrides] of cases) {
     for (const ignoreRects of [false, true]) {
       const traces = fourTraces('clash-royale', overrides);
       const native = traces[0];
-      const optIn = traces[1];
-      const nativeAgain = traces[3];
-      const ours = compareOptInGame({ gameId: 'clash-royale', native, nativeAgain, optIn, optInAgain: traces[2], ignoreRects });
+      const nativeAgain = traces[1];
+      const ours = compareOptInGame({ gameId: 'clash-royale', native, nativeAgain, ignoreRects });
       const meta = { caseId: 'clash-royale', ignoreRects };
       const baseDet = compareTraces(native, nativeAgain, meta);
-      const baseAgree = compareTraces(native, optIn, meta);
-      assert.equal(ours.nativeDeterministic, baseDet.matched && (native.flowError || null) === (nativeAgain.flowError || null), `${label} ignoreRects=${ignoreRects}: nativeDeterministic`);
-      assert.equal(ours.snapshotMatchesNative, baseAgree.matched, `${label}: snapshot agreement`);
-      // optInMatchesNative additionally requires the opt-in install verdict
-      // and event-tap agreement (both equal in these fixtures except the
-      // flow-error case, where the agreement verdict must be false either way).
-      if (label === 'flow-error-optin') {
-        assert.equal(ours.optInMatchesNative, false, `${label} ignoreRects=${ignoreRects}: flow-error agreement`);
-      }
-      const baseFirst = firstStepDiff(native, optIn, { ignoreRects });
-      assert.equal(ours.firstDivergentStep?.stepIndex ?? null, baseFirst?.stepIndex ?? null, `${label} ignoreRects=${ignoreRects}: first divergent step index`);
+      assert.equal(ours.nativeDeterministic, baseDet.matched && (native.flowError || null) === (nativeAgain.flowError || null) && ours.missingArms.length === 0, `${label} ignoreRects=${ignoreRects}: nativeDeterministic`);
+      assert.equal(ours.snapshotDeterministic, baseDet.matched && ours.missingArms.length === 0, `${label}: snapshot determinism`);
+      const baseFirst = firstStepDiff(native, nativeAgain, { ignoreRects });
+      assert.equal(ours.firstDivergentStep?.stepIndex ?? null, (oursNativeDeterministic(ours) ? null : baseFirst?.stepIndex) ?? null, `${label} ignoreRects=${ignoreRects}: first divergent step index`);
     }
   }
+  function oursNativeDeterministic(o) { return o.nativeDeterministic === true; }
   // ignored-region caliber (random-dice default #floaters child subtree)
   const rdNative = traceFor('random-dice', ARM_NATIVE, { steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: 'ui', attrs: {}, children: [{ node: 'element', tag: 'div', id: 'floaters', attrs: {}, children: [{ node: 'text', text: 'A' }] }] }, screens: {}, probes: {} } }] });
-  const rdNativeAgain = traceFor('random-dice', ARM_NATIVE_AGAIN, { steps: rdNative.steps });
-  const rdOptIn = traceFor('random-dice', ARM_OPTIN, { steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: 'ui', attrs: {}, children: [{ node: 'element', tag: 'div', id: 'floaters', attrs: {}, children: [{ node: 'text', text: 'B' }] }] }, screens: {}, probes: {} } }] });
-  const rdOptInAgain = traceFor('random-dice', ARM_OPTIN_AGAIN, { steps: rdOptIn.steps });
-  const oursRd = compareOptInGame({ gameId: 'random-dice', native: rdNative, nativeAgain: rdNativeAgain, optIn: rdOptIn, optInAgain: rdOptInAgain });
-  assert.equal(oursRd.optInMatchesNative, true);
-  assert.equal(oursRd.snapshotMatchesNative, true);
-  const strictRd = compareOptInGame({ gameId: 'random-dice', native: rdNative, nativeAgain: rdNativeAgain, optIn: rdOptIn, optInAgain: rdOptInAgain, ignoredDomRegions: [] });
-  assert.equal(strictRd.optInMatchesNative, false);
+  const rdNativeAgain = traceFor('random-dice', ARM_NATIVE_AGAIN, { steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: { node: 'element', tag: 'div', id: 'ui', attrs: {}, children: [{ node: 'element', tag: 'div', id: 'floaters', attrs: {}, children: [{ node: 'text', text: 'B' }] }] }, screens: {}, probes: {} } }] });
+  const oursRd = compareOptInGame({ gameId: 'random-dice', native: rdNative, nativeAgain: rdNativeAgain });
+  assert.equal(oursRd.nativeDeterministic, true);
+  assert.equal(oursRd.snapshotDeterministic, true);
+  const strictRd = compareOptInGame({ gameId: 'random-dice', native: rdNative, nativeAgain: rdNativeAgain, ignoredDomRegions: [] });
+  assert.equal(strictRd.nativeDeterministic, false);
   // live-field caliber (clash battleState.timerText)
-  const liveOpts = {
+  const liveTraces = fourTraces('clash-royale', {
     native: { probes: { battleState: { timerText: '3:00' } } },
     nativeAgain: { probes: { battleState: { timerText: '3:01' } } },
-    optIn: { probes: { battleState: { timerText: '2:59' } } },
-    optInAgain: { probes: { battleState: { timerText: '2:58' } } },
-  };
-  const liveTraces = fourTraces('clash-royale', liveOpts);
-  const oursLive = compareOptInGame({ gameId: 'clash-royale', native: liveTraces[0], nativeAgain: liveTraces[3], optIn: liveTraces[1], optInAgain: liveTraces[2] });
+  });
+  const oursLive = compareOptInGame({ gameId: 'clash-royale', native: liveTraces[0], nativeAgain: liveTraces[1] });
   assert.equal(oursLive.nativeDeterministic, true);
-  assert.equal(oursLive.optInMatchesNative, true);
-  // M343 is intentionally stricter than base on a flowError'd native arm:
+  // M155 keeps the stricter-than-base rule on a flowError'd native arm:
   // an incomplete arm is never "deterministic" even if both passes failed alike.
   const nfTraces = fourTraces('clash-royale', { native: { flowError: 'native died', steps: [] }, nativeAgain: { flowError: 'native died', steps: [] } });
-  const oursNf = compareOptInGame({ gameId: 'clash-royale', native: nfTraces[0], nativeAgain: nfTraces[3], optIn: nfTraces[1], optInAgain: nfTraces[2] });
+  const oursNf = compareOptInGame({ gameId: 'clash-royale', native: nfTraces[0], nativeAgain: nfTraces[1] });
   assert.equal(oursNf.nativeDeterministic, false);
   assert.equal(oursNf.p0Pass, false);
   assert.deepEqual([...oursNf.missingArms].sort(), ['native', 'nativeAgain']);
@@ -1532,7 +1457,6 @@ test('M343 teeth: snapshot/flow verdicts match the shared base caliber across no
 test('M343 teeth: trace map keys preserve game::arm pairing and canonicalize arm aliases (optin/native_again)', () => {
   const traces = fourTraces('clash-royale');
   const aliased = traces.map((tr) => {
-    if (tr.arm === ARM_OPTIN) return { ...tr, arm: 'optin' };
     if (tr.arm === ARM_NATIVE_AGAIN) return { ...tr, arm: 'native_again' };
     return tr;
   });
@@ -1540,7 +1464,7 @@ test('M343 teeth: trace map keys preserve game::arm pairing and canonicalize arm
   assert.equal(report.ok, true, 'alias arm names are canonicalized into the same game::arm key');
   assert.equal(report.stats.p0PassedGames, 1);
   // the same arm label from a DIFFERENT game must not satisfy this game's pairing
-  const crossGame = [traceFor('boxhead', ARM_NATIVE), traceFor('boxhead', ARM_OPTIN), traceFor('boxhead', ARM_OPTIN_AGAIN), traceFor('boxhead', ARM_NATIVE_AGAIN)];
+  const crossGame = [traceFor('boxhead', ARM_NATIVE), traceFor('boxhead', ARM_NATIVE_AGAIN)];
   const cross = buildOptInP0Section({ rawTraces: crossGame, games: ['clash-royale'] });
   assert.equal(cross.ok, false);
   assert.match(cross.gameResults[0].error, /missing trace/);
@@ -1576,8 +1500,6 @@ function buildWithRoots(roots, section = {}) {
   return buildOptInP0Section({
     rawTraces: [
       traceWithRoot('clash-royale', ARM_NATIVE, roots.native),
-      traceWithRoot('clash-royale', ARM_OPTIN, roots.optIn),
-      traceWithRoot('clash-royale', ARM_OPTIN_AGAIN, roots.optInAgain),
       traceWithRoot('clash-royale', ARM_NATIVE_AGAIN, roots.nativeAgain),
     ],
     games: ['clash-royale'],
@@ -1607,38 +1529,37 @@ test('M343 teeth: onlyReference/onlyAdapted measure the exact snapshot node-set 
   assert.equal(refExtraSnap.onlyAdapted, 0);
   assert.deepEqual(refExtraSnap.nodeDiffDetail[0].divergedSteps, [{ index: 0, name: 's0', onlyReference: 1, onlyAdapted: 0 }]);
 
-  // element node only in the adapted arm, in BOTH adapted passes: counted once (worst pair), not doubled
+  // element node only in the native-again pass
   const adaptedExtra = rootSetFixture();
-  adaptedExtra.optIn.children.push({ node: 'element', tag: 'em', attrs: {} });
-  adaptedExtra.optInAgain.children.push({ node: 'element', tag: 'em', attrs: {} });
+  adaptedExtra.nativeAgain.children.push({ node: 'element', tag: 'em', attrs: {} });
   const adaptedExtraSnap = projectionSnapshot(buildWithRoots(adaptedExtra));
   assert.equal(adaptedExtraSnap.onlyReference, 0);
   assert.equal(adaptedExtraSnap.onlyAdapted, 1);
 
-  // text node only in one adapted pass: 1 onlyAdapted (the other adapted pass cannot mask it)
+  // text node only in the native-again pass
   const textExtra = rootSetFixture();
-  textExtra.optInAgain.children.push({ node: 'text', text: 'only-adapted' });
+  textExtra.nativeAgain.children.push({ node: 'text', text: 'only-adapted' });
   const textExtraSnap = projectionSnapshot(buildWithRoots(textExtra));
   assert.equal(textExtraSnap.onlyReference, 0);
   assert.equal(textExtraSnap.onlyAdapted, 1);
 
-  // text node missing from one adapted pass (present in reference and the other pass): 1 onlyReference
+  // text node missing from the native-again pass
   const textMissing = rootSetFixture();
-  textMissing.optIn.children = [];
+  textMissing.nativeAgain.children = [];
   const textMissingSnap = projectionSnapshot(buildWithRoots(textMissing));
   assert.equal(textMissingSnap.onlyReference, 1);
   assert.equal(textMissingSnap.onlyAdapted, 0);
 
   // text content change: the reference text node form and the adapted text node form each exist on one side only
   const textChanged = rootSetFixture();
-  textChanged.optIn.children[0].text = 'ho';
+  textChanged.nativeAgain.children[0].text = 'ho';
   const textChangedSnap = projectionSnapshot(buildWithRoots(textChanged));
   assert.equal(textChangedSnap.onlyReference, 1);
   assert.equal(textChangedSnap.onlyAdapted, 1);
 
   // attribute only on the adapted side: 1/1 (same path, different node signature)
   const attrChanged = rootSetFixture();
-  attrChanged.optIn.attrs.class = 'b';
+  attrChanged.nativeAgain.attrs.class = 'b';
   const attrChangedSnap = projectionSnapshot(buildWithRoots(attrChanged));
   assert.equal(attrChangedSnap.onlyReference, 1);
   assert.equal(attrChangedSnap.onlyAdapted, 1);
@@ -1652,7 +1573,7 @@ test('M343 teeth: onlyReference/onlyAdapted measure the exact snapshot node-set 
 
   // geometry: strict caliber includes rect in the node signature; ignoreRects=true excludes it
   const rectShift = rootSetFixture();
-  rectShift.optIn.rect.y = 10.5;
+  rectShift.nativeAgain.rect.y = 10.5;
   const strictRectSnap = projectionSnapshot(buildWithRoots(rectShift));
   assert.equal(strictRectSnap.onlyReference, 1);
   assert.equal(strictRectSnap.onlyAdapted, 1);
@@ -1666,7 +1587,7 @@ test('M343 teeth: onlyReference/onlyAdapted measure the exact snapshot node-set 
 
   // two extra adapted nodes: exact count of 2
   const twoExtra = rootSetFixture();
-  twoExtra.optIn.children.push({ node: 'text', text: 'x' }, { node: 'text', text: 'y' });
+  twoExtra.nativeAgain.children.push({ node: 'text', text: 'x' }, { node: 'text', text: 'y' });
   const twoExtraSnap = projectionSnapshot(buildWithRoots(twoExtra));
   assert.equal(twoExtraSnap.onlyReference, 0);
   assert.equal(twoExtraSnap.onlyAdapted, 2);
@@ -1678,12 +1599,12 @@ test('M343 teeth: onlyReference/onlyAdapted measure the exact snapshot node-set 
   step1Adapted.children.push({ node: 'element', tag: 'i', attrs: {} });
   const multiStep = (arm) => traceFor('clash-royale', arm, {
     steps: [
-      { index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: arm === ARM_NATIVE || arm === ARM_NATIVE_AGAIN ? step0Native : nodeRootFixture(), screens: {}, probes: {} } },
-      { index: 1, name: 's1', action: 'waitMs', ok: true, snapshot: { root: arm === ARM_OPTIN || arm === ARM_OPTIN_AGAIN ? step1Adapted : nodeRootFixture(), screens: {}, probes: {} } },
+      { index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: arm === ARM_NATIVE ? step0Native : nodeRootFixture(), screens: {}, probes: {} } },
+      { index: 1, name: 's1', action: 'waitMs', ok: true, snapshot: { root: arm === ARM_NATIVE_AGAIN ? step1Adapted : nodeRootFixture(), screens: {}, probes: {} } },
     ],
   });
   const multiReport = buildOptInP0Section({
-    rawTraces: [multiStep(ARM_NATIVE), multiStep(ARM_OPTIN), multiStep(ARM_OPTIN_AGAIN), multiStep(ARM_NATIVE_AGAIN)],
+    rawTraces: [multiStep(ARM_NATIVE), multiStep(ARM_NATIVE_AGAIN)],
     games: ['clash-royale'],
     bundleInjection: INJECTED,
   });
@@ -1694,19 +1615,19 @@ test('M343 teeth: onlyReference/onlyAdapted measure the exact snapshot node-set 
     { index: 0, name: 's0', onlyReference: 1, onlyAdapted: 0 },
     { index: 1, name: 's1', onlyReference: 0, onlyAdapted: 1 },
   ]);
-  assert.equal(multiReport.gameResults[0].snapshotMatchesNative, false, 'a node divergence also fails the strict snapshot comparison');
+  assert.equal(multiReport.gameResults[0].snapshotDeterministic, false, 'a node divergence also fails the strict snapshot determinism');
   assert.equal(multiReport.p0Projection.snapshot.passed, 0);
 
   // multi-game sum: clash-royale reference-only node + boxhead adapted-only node => 1/1
   const gameTrace = (gameId, arm) => {
     const root = nodeRootFixture();
     if (gameId === 'clash-royale' && arm === ARM_NATIVE) root.children.push({ node: 'element', tag: 'span', attrs: {} });
-    if (gameId === 'boxhead' && arm === ARM_OPTIN) root.children.push({ node: 'text', text: 'extra' });
+    if (gameId === 'boxhead' && arm === ARM_NATIVE_AGAIN) root.children.push({ node: 'text', text: 'extra' });
     return traceWithRoot(gameId, arm, root);
   };
   const games = ['clash-royale', 'boxhead'];
   const multiGameReport = buildOptInP0Section({
-    rawTraces: games.flatMap((gameId) => [ARM_NATIVE, ARM_OPTIN, ARM_OPTIN_AGAIN, ARM_NATIVE_AGAIN].map((arm) => gameTrace(gameId, arm))),
+    rawTraces: games.flatMap((gameId) => [ARM_NATIVE, ARM_NATIVE_AGAIN].map((arm) => gameTrace(gameId, arm))),
     games,
     bundleInjection: INJECTED,
   });
@@ -1722,13 +1643,11 @@ test('M343 teeth: onlyReference/onlyAdapted measure the exact snapshot node-set 
   const liveRoots = rootSetFixture();
   const liveTraces = [
     traceWithRoot('clash-royale', ARM_NATIVE, liveRoots.native),
-    traceWithRoot('clash-royale', ARM_OPTIN, liveRoots.optIn),
-    traceWithRoot('clash-royale', ARM_OPTIN_AGAIN, liveRoots.optInAgain),
     traceWithRoot('clash-royale', ARM_NATIVE_AGAIN, liveRoots.nativeAgain),
   ];
   const copyReport = buildOptInP0Section({ rawTraces: liveTraces, games: ['clash-royale'], bundleInjection: INJECTED });
   liveTraces[1].steps[0].snapshot.root.children.push({ node: 'text', text: 'mutated-after-build' });
-  liveRoots.optIn.children.push({ node: 'element', tag: 'del', attrs: {} });
+  liveRoots.nativeAgain.children.push({ node: 'element', tag: 'del', attrs: {} });
   assert.equal(copyReport.p0Projection.snapshot.onlyReference, 0);
   assert.equal(copyReport.p0Projection.snapshot.onlyAdapted, 0);
   assert.equal(Object.isFrozen(copyReport.p0Projection.snapshot.nodeDiffDetail), true);
@@ -1752,7 +1671,7 @@ test('M343 teeth: node-set accounting reuses the declared ignored DOM region cal
   const trace = (arm, text) => traceFor('random-dice', arm, {
     steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: snap(text) }],
   });
-  const raw = [trace(ARM_NATIVE, 'random-A'), trace(ARM_OPTIN, 'random-B'), trace(ARM_OPTIN_AGAIN, 'random-C'), trace(ARM_NATIVE_AGAIN, 'random-D')];
+  const raw = [trace(ARM_NATIVE, 'random-A'), trace(ARM_NATIVE_AGAIN, 'random-D')];
   const withRegion = buildOptInP0Section({ rawTraces: raw, games: ['random-dice'], bundleInjection: INJECTED });
   assert.equal(withRegion.ok, true);
   assert.equal(withRegion.p0Projection.snapshot.onlyReference, 0);
@@ -1768,8 +1687,6 @@ test('M343 teeth: node-set accounting reuses the declared ignored DOM region cal
 test('M343 teeth: onlyReference/onlyAdapted fail closed (null + measured=false) on missing, incomplete and malformed traces', () => {
   const baseTraces = () => ([
     traceWithRoot('clash-royale', ARM_NATIVE, nodeRootFixture()),
-    traceWithRoot('clash-royale', ARM_OPTIN, nodeRootFixture()),
-    traceWithRoot('clash-royale', ARM_OPTIN_AGAIN, nodeRootFixture()),
     traceWithRoot('clash-royale', ARM_NATIVE_AGAIN, nodeRootFixture()),
   ]);
   const buildMutated = (mutate) => {
@@ -1778,24 +1695,24 @@ test('M343 teeth: onlyReference/onlyAdapted fail closed (null + measured=false) 
     return buildOptInP0Section({ rawTraces: next, games: ['clash-royale'], bundleInjection: INJECTED });
   };
   const cases = [
-    ['missing opt-in trace', (t) => t.filter((x) => x.arm !== ARM_OPTIN), 'optIn:missing-trace'],
+    ['missing native-again trace', (t) => t.filter((x) => x.arm !== ARM_NATIVE_AGAIN), 'nativeAgain:missing-trace'],
     ['missing native-again trace (four-arm evidence required)', (t) => t.filter((x) => x.arm !== ARM_NATIVE_AGAIN), 'nativeAgain:missing-trace'],
-    ['opt-in trace not an object', (t) => { t[1] = 'garbage'; return t; }, 'optIn:missing-trace'],
-    ['flowError on opt-in', (t) => { t[1].flowError = 'goto died'; t[1].steps = []; return t; }, 'optIn:flow-error'],
-    ['empty steps', (t) => { t[1].steps = []; return t; }, 'optIn:no-steps'],
-    ['non-array steps', (t) => { t[1].steps = 'not-an-array'; return t; }, 'optIn:no-steps'],
-    ['incomplete arm', (t) => { t[1].completedArm = false; return t; }, 'optIn:incomplete-arm'],
-    ['step ok=false on native-again', (t) => { t[3].steps[0].ok = false; return t; }, 'nativeAgain:failed-step'],
-    ['snapshot.error on opt-in', (t) => { t[1].steps[0].snapshot = { error: 'snapshot evaluate died' }; return t; }, 'optIn:snapshot-error'],
-    ['missing snapshot object', (t) => { delete t[1].steps[0].snapshot; return t; }, 'optIn:snapshot-missing'],
-    ['garbled snapshot (string)', (t) => { t[1].steps[0].snapshot = 'garbage'; return t; }, 'optIn:snapshot-missing'],
-    ['null root', (t) => { t[1].steps[0].snapshot.root = null; return t; }, 'optIn:snapshot-root-missing@step0'],
-    ['array root', (t) => { t[1].steps[0].snapshot.root = []; return t; }, 'optIn:snapshot-root-missing@step0'],
-    ['unknown node kind', (t) => { t[1].steps[0].snapshot.root = { node: 'bogus' }; return t; }, 'optIn:malformed-tree:invalid-node-kind@step0'],
-    ['missing node kind', (t) => { t[1].steps[0].snapshot.root = { tag: 'div' }; return t; }, 'optIn:malformed-tree:invalid-node-kind@step0'],
-    ['children not an array', (t) => { t[1].steps[0].snapshot.root.children = { 0: { node: 'text', text: 'x' } }; return t; }, 'optIn:malformed-tree:children-not-array@step0'],
-    ['null child', (t) => { t[1].steps[0].snapshot.root.children.push(null); return t; }, 'optIn:malformed-tree:child-not-object@step0'],
-    ['cyclic snapshot root reference', (t) => { const root = t[1].steps[0].snapshot.root; root.children.push(root); return t; }, 'optIn:malformed-tree:cycle@step0'],
+    ['native-again trace not an object', (t) => { t[1] = 'garbage'; return t; }, 'nativeAgain:missing-trace'],
+    ['flowError on native-again', (t) => { t[1].flowError = 'goto died'; t[1].steps = []; return t; }, 'nativeAgain:flow-error'],
+    ['empty steps', (t) => { t[1].steps = []; return t; }, 'nativeAgain:no-steps'],
+    ['non-array steps', (t) => { t[1].steps = 'not-an-array'; return t; }, 'nativeAgain:no-steps'],
+    ['incomplete arm', (t) => { t[1].completedArm = false; return t; }, 'nativeAgain:incomplete-arm'],
+    ['step ok=false on native-again', (t) => { t[1].steps[0].ok = false; return t; }, 'nativeAgain:failed-step'],
+    ['snapshot.error on opt-in', (t) => { t[1].steps[0].snapshot = { error: 'snapshot evaluate died' }; return t; }, 'nativeAgain:snapshot-error'],
+    ['missing snapshot object', (t) => { delete t[1].steps[0].snapshot; return t; }, 'nativeAgain:snapshot-missing'],
+    ['garbled snapshot (string)', (t) => { t[1].steps[0].snapshot = 'garbage'; return t; }, 'nativeAgain:snapshot-missing'],
+    ['null root', (t) => { t[1].steps[0].snapshot.root = null; return t; }, 'nativeAgain:snapshot-root-missing@step0'],
+    ['array root', (t) => { t[1].steps[0].snapshot.root = []; return t; }, 'nativeAgain:snapshot-root-missing@step0'],
+    ['unknown node kind', (t) => { t[1].steps[0].snapshot.root = { node: 'bogus' }; return t; }, 'nativeAgain:malformed-tree:invalid-node-kind@step0'],
+    ['missing node kind', (t) => { t[1].steps[0].snapshot.root = { tag: 'div' }; return t; }, 'nativeAgain:malformed-tree:invalid-node-kind@step0'],
+    ['children not an array', (t) => { t[1].steps[0].snapshot.root.children = { 0: { node: 'text', text: 'x' } }; return t; }, 'nativeAgain:malformed-tree:children-not-array@step0'],
+    ['null child', (t) => { t[1].steps[0].snapshot.root.children.push(null); return t; }, 'nativeAgain:malformed-tree:child-not-object@step0'],
+    ['cyclic snapshot root reference', (t) => { const root = t[1].steps[0].snapshot.root; root.children.push(root); return t; }, 'nativeAgain:malformed-tree:cycle@step0'],
     ['over-deep snapshot chain (514 nodes)', (t) => {
       let node = t[1].steps[0].snapshot.root;
       for (let i = 0; i < 513; i += 1) {
@@ -1804,10 +1721,10 @@ test('M343 teeth: onlyReference/onlyAdapted fail closed (null + measured=false) 
         node = child;
       }
       return t;
-    }, 'optIn:malformed-tree:too-deep@step0'],
-    ['step count mismatch', (t) => { t[2].steps.push({ index: 1, name: 's1', action: 'waitMs', ok: true, snapshot: { root: nodeRootFixture(), screens: {}, probes: {} } }); return t; }, 'optInAgain:step-count-mismatch(2!=1)'],
-    ['settleError on opt-in', (t) => { t[1].steps[0].settleError = 'settle crashed'; return t; }, 'optIn:settle-error'],
-    ['seekError on opt-in', (t) => { t[1].steps[0].seekError = 'seek crashed'; return t; }, 'optIn:seek-error'],
+    }, 'nativeAgain:malformed-tree:too-deep@step0'],
+    ['step count mismatch', (t) => { t[1].steps.push({ index: 1, name: 's1', action: 'waitMs', ok: true, snapshot: { root: nodeRootFixture(), screens: {}, probes: {} } }); return t; }, 'nativeAgain:step-count-mismatch(2!=1)'],
+    ['settleError on opt-in', (t) => { t[1].steps[0].settleError = 'settle crashed'; return t; }, 'nativeAgain:settle-error'],
+    ['seekError on opt-in', (t) => { t[1].steps[0].seekError = 'seek crashed'; return t; }, 'nativeAgain:seek-error'],
   ];
   for (const [label, mutate, reasonPrefix] of cases) {
     const report = buildMutated(mutate);
@@ -1958,4 +1875,129 @@ test('M343 teeth: buildOptInP0Section derives formalSchemaCompliant from formalS
   assert.match(md, /onlyReference=0 onlyAdapted=0/);
   assert.match(md, /正式 schema 缺项（17 项）/);
   assert.match(md, /pageErrors\.perGame\.clash-royale\.nonFavicon404: unmeasured/);
+});
+
+test('M155 teeth: detector-error fails closed (behaviorPass/p0Pass/report.ok false) even when both native traces agree', () => {
+  const detectorError = { installed: false, present: false, installError: 'readback evaluate failed', tierCounts: null, fallbackEventsByReason: null, stats: null };
+  const traces = fourTraces('clash-royale', { native: { optInReadback: detectorError }, nativeAgain: { optInReadback: detectorError } });
+  const report = buildOptInP0Section({ rawTraces: traces, games: ['clash-royale'] });
+  const g = report.gameResults[0];
+  assert.equal(g.nativeDeterministic, true, 'snapshots/events still agree; only the detector errored');
+  assert.equal(g.detectorOk, false);
+  assert.equal(g.behaviorPass, false, 'detector-error must fail behaviorPass closed');
+  assert.equal(g.p0Pass, false, 'detector-error must fail p0Pass closed');
+  assert.equal(g.optInInstall.installStatus, 'detector-error');
+  assert.equal(g.optInInstall.ok, false);
+  assert.equal(g.optInInstall.installError, 'readback evaluate failed');
+  assert.equal(g.optInInstallAgain.installStatus, 'detector-error');
+  assert.equal(g.optInStats, null);
+  assert.equal(report.stats.allDetectorOk, false);
+  assert.equal(report.stats.allP0Passed, false);
+  assert.equal(report.ok, false, 'detector-error must fail the whole section closed');
+
+  // one arm detector-error is enough (the other arm is clean)
+  const oneArmed = buildOptInP0Section({ rawTraces: fourTraces('clash-royale', { native: { optInReadback: detectorError } }), games: ['clash-royale'] });
+  assert.equal(oneArmed.gameResults[0].optInInstall.installStatus, 'detector-error');
+  assert.equal(oneArmed.gameResults[0].optInInstallAgain.installStatus, 'absent');
+  assert.equal(oneArmed.gameResults[0].detectorOk, false);
+  assert.equal(oneArmed.gameResults[0].p0Pass, false);
+  assert.equal(oneArmed.ok, false);
+
+  const direct = compareOptInGame({ gameId: 'clash-royale', native: traces[0], nativeAgain: traces[1] });
+  assert.equal(direct.detectorOk, false);
+  assert.equal(direct.behaviorPass, false);
+  assert.equal(direct.p0Pass, false);
+});
+
+test('M155 teeth: readOptinReadbackInPage evaluate throwing -> detector-error trace -> p0Pass/report.ok false', async () => {
+  const { browser } = fakeBrowserFor({
+    evaluate(name) {
+      if (name === 'readOptinReadbackInPage') throw new Error('readback evaluate exploded');
+      return undefined;
+    },
+  });
+  const payload = { snapshotScript: 'function snapshotInPage(){return {};}', serverUrl: 'http://127.0.0.1:1' };
+  const game = tinyGame();
+  const nativeTrace = await runTrajectoryArm({ arm: 'native', game, browser, payload });
+  const nativeAgainTrace = await runTrajectoryArm({ arm: 'native-again', game, browser, payload });
+  for (const trace of [nativeTrace, nativeAgainTrace]) {
+    assert.equal(trace.optInInstall.installStatus, 'detector-error');
+    assert.equal(trace.optInArmOk, false);
+    assert.equal(trace.installStatus, 'detector-error');
+    assert.match(String(trace.optInReadback.installError), /readback evaluate exploded/);
+    assert.match(String(trace.installError), /readback evaluate exploded/);
+  }
+  const cmp = compareOptInGame({ gameId: 'clash-royale', native: nativeTrace, nativeAgain: nativeAgainTrace });
+  assert.equal(cmp.optInInstall.installStatus, 'detector-error');
+  assert.equal(cmp.optInInstallAgain.installStatus, 'detector-error');
+  assert.equal(cmp.optInInstall.ok, false);
+  assert.equal(cmp.detectorOk, false);
+  assert.equal(cmp.behaviorPass, false);
+  assert.equal(cmp.p0Pass, false);
+
+  const report = buildOptInP0Section({ rawTraces: [nativeTrace, nativeAgainTrace], games: ['clash-royale'] });
+  assert.equal(report.ok, false);
+  assert.equal(report.stats.allP0Passed, false);
+  assert.equal(report.stats.allDetectorOk, false);
+  assert.equal(report.gameResults[0].p0Pass, false);
+  assert.equal(report.gameResults[0].behaviorPass, false);
+  assert.equal(report.gameResults[0].detectorOk, false);
+  assert.equal(report.gameResults[0].optInInstall.installStatus, 'detector-error');
+  assert.equal(report.gameResults[0].optInInstallAgain.installStatus, 'detector-error');
+});
+
+test('M155 teeth: trace verdict falls back to stored optInInstall without dropping detector-error/unknown-arm', () => {
+  const withoutReadback = (arm, stored) => {
+    const t = traceFor('clash-royale', arm);
+    delete t.optInReadback;
+    t.optInInstall = stored;
+    t.optInStats = null;
+    return t;
+  };
+  const detStored = (arm) => ({
+    arm, installStatus: 'detector-error', ok: false, installed: false, present: false,
+    installError: 'boom', tierCounts: null, fallbackEventsByReason: null, stats: null, problems: ['detector-error'],
+  });
+  const detCmp = compareOptInGame({
+    gameId: 'clash-royale',
+    native: withoutReadback(ARM_NATIVE, detStored('native')),
+    nativeAgain: withoutReadback(ARM_NATIVE_AGAIN, detStored('native-again')),
+  });
+  assert.equal(detCmp.optInInstall.installStatus, 'detector-error');
+  assert.equal(detCmp.optInInstall.ok, false);
+  assert.equal(detCmp.optInInstall.installError, 'boom');
+  assert.equal(detCmp.optInInstallAgain.installStatus, 'detector-error');
+  assert.equal(detCmp.detectorOk, false);
+  assert.equal(detCmp.p0Pass, false);
+
+  const unknownStored = (arm, label) => ({
+    arm: label, installStatus: 'unknown-arm', ok: false, installed: false, present: false,
+    installError: 'unknown-arm: retired', tierCounts: null, fallbackEventsByReason: null, stats: null, problems: ['unknown-arm'],
+  });
+  const unknownCmp = compareOptInGame({
+    gameId: 'clash-royale',
+    native: withoutReadback(ARM_NATIVE, unknownStored('native', 'opt-in')),
+    nativeAgain: withoutReadback(ARM_NATIVE_AGAIN, unknownStored('native-again', 'opt-in-again')),
+  });
+  assert.equal(unknownCmp.optInInstall.installStatus, 'unknown-arm');
+  assert.equal(unknownCmp.optInInstall.ok, false);
+  assert.equal(unknownCmp.optInInstall.arm, 'opt-in');
+  assert.equal(unknownCmp.optInInstallAgain.installStatus, 'unknown-arm');
+  assert.equal(unknownCmp.optInInstallAgain.arm, 'opt-in-again');
+  assert.equal(unknownCmp.detectorOk, false);
+  assert.equal(unknownCmp.p0Pass, false);
+
+  const absentStored = (arm) => ({
+    arm, installStatus: 'absent', ok: true, installed: false, present: false,
+    installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null, problems: [],
+  });
+  const absentCmp = compareOptInGame({
+    gameId: 'clash-royale',
+    native: withoutReadback(ARM_NATIVE, absentStored('native')),
+    nativeAgain: withoutReadback(ARM_NATIVE_AGAIN, absentStored('native-again')),
+  });
+  assert.equal(absentCmp.optInInstall.installStatus, 'absent');
+  assert.equal(absentCmp.optInInstallAgain.installStatus, 'absent');
+  assert.equal(absentCmp.detectorOk, true);
+  assert.equal(absentCmp.p0Pass, true);
 });

@@ -3,9 +3,10 @@
  *
  * 本模块纯 Node、无浏览器、无文件 IO（像素统计复用
  * `tools/air-visual-diff/diff.mjs` 的 `computeVisualDiff`，浏览器侧采集函数
- * 序列化进 page.evaluate）。旧 overlay 路径（adapterKind 缺省/overlay）完全不读本模块。
+ * 序列化进 page.evaluate）。唯一受支持 adapter 是 kind==='air1-webgl2'；其余
+ * （含缺失）归一为 missing-adapter 并由硬门 fail-closed，无 overlay 回退。
  *
- * AIR1 契约（CONTRACT.md §6）：`window.__auditAdapter = { schema:'audit-air1-adapter/1',
+ * AIR1 契约（CONTRACT.md §2）：`window.__auditAdapter = { schema:'audit-air1-adapter/1',
  * kind:'air1-webgl2', ready, renderedText:[{text,rect,source:'webgl'}], error }`；
  * 首帧后 ready=true 且 `document.documentElement.dataset.auditAdapterState='ready'`，失败为 'error'。
  * 页面零 DOM UI（只有引擎 #air-canvas），整页截图含 UI+3D，禁止隐藏 canvas 逻辑、禁止 DOM 文本降级。
@@ -13,13 +14,13 @@
 
 import { computeVisualDiff } from '../air-visual-diff/diff.mjs';
 import { normalizeText, computeRecall, findFabricatedTexts, countTextOverlaps, countDuplicateRenderedTexts } from './checks.mjs';
-import { AIR1_ADAPTER_KIND } from './checks.mjs';
+import { AIR1_ADAPTER_KIND, MISSING_ADAPTER_KIND } from './checks.mjs';
 
 /** AIR1 适配契约的 schema 字符串（window.__auditAdapter.schema 期望值）。 */
 export const AIR1_SCHEMA = 'audit-air1-adapter/1';
 
 /**
- * AIR1 整页帧像素门阈值（初始值，见 CONTRACT.md §6.3 来源说明）。
+ * AIR1 整页帧像素门阈值（初始值，见 CONTRACT.md §2.3 来源说明）。
  * tolerance=24 取 suite-gate TOL24_THRESHOLD；diffRatioMax=0.02 / meanAbsMax=4 取 suite-gate
  * DEFAULT_SUITE 各游戏 boot 屏幕界（tol24Max=0.02、meanAbsMax=4）。只准收紧（resolveGateThresholds）。
  */
@@ -35,25 +36,22 @@ export const AIR1_DATASET_ERROR = 'error';
 
 /**
  * 把一次 Audit 页采集结果归一成 adapterKind 口径。
- * 仅 `kind==='air1-webgl2'`（且 schema 为 AIR1 契约或页面自报 air1）判 AIR1；
- * 其余（含 __auditAdapter 缺失）判 overlay，保留旧路径全部行为。
+ * 仅 `kind==='air1-webgl2'` 判 air1；其余（含 __auditAdapter 缺失、旧 overlay、未知 kind）
+ * 一律判 missing-adapter（fail-closed），不存在 overlay 回退口径。
  */
 export function classifyAdapterKind(snapshot) {
   const snap = snapshot && typeof snapshot === 'object' ? snapshot : {};
   const kind = typeof snap.kind === 'string' ? snap.kind : null;
+  const schema = typeof snap.schema === 'string' ? snap.schema : null;
   if (kind === AIR1_ADAPTER_KIND) {
-    const schema = typeof snap.schema === 'string' ? snap.schema : null;
     return { adapterKind: 'air1', kind, schema, schemaOk: schema === AIR1_SCHEMA };
   }
-  if (kind === 'overlay' || kind === null) {
-    return { adapterKind: 'overlay', kind: kind || 'overlay', schema: typeof snap.schema === 'string' ? snap.schema : null, schemaOk: true };
-  }
-  return { adapterKind: 'overlay', kind, schema: typeof snap.schema === 'string' ? snap.schema : null, schemaOk: false };
+  return { adapterKind: MISSING_ADAPTER_KIND, kind, schema, schemaOk: false };
 }
 
 /**
  * AIR1 boot 硬门判定（fail-closed）。
- * 输入采集快照（collectAuditSnapshotInPage 的返回 + datasetState）与等待结果，
+ * 输入采集快照（collectAir1SnapshotInPage 的返回 + datasetState）与等待结果，
  * 返回 { bootError, adapterKind, schema, datasetState, adapterError, renderedTextPresent, renderedTextCount }。
  * bootError 非 null 即该 case fail-closed（不做文本/像素判定）。
  * 判定顺序：等待超时 → adapter.error 非空 → datasetState='error' → schema 不符 →
@@ -73,7 +71,7 @@ export function evaluateAir1Boot(snapshot, options = {}) {
   if (options.timedOut === true) {
     bootError = `AIR1 boot 等待超时（dataset.auditAdapterState=${datasetState || '缺失'}，ready 未置真）`;
   } else if (classified.adapterKind !== 'air1') {
-    bootError = null; // 非 AIR1 页面不在本判定范围（旧 overlay 路径自有 boot 判定）
+    bootError = `missing-adapter: kind=${JSON.stringify(classified.kind)}（仅支持 kind=air1-webgl2，旧 overlay 模式已退役）`;
   } else if (adapterError) {
     bootError = `AIR1 adapter 报错（__auditAdapter.error）: ${adapterError}`;
   } else if (datasetState === AIR1_DATASET_ERROR) {
@@ -159,7 +157,7 @@ function normalizeAir1Rect(rect) {
 }
 
 /**
- * AIR1 文本三硬门 + 去重（recall/编造/重叠/重复），口径与旧 overlay 路径一致：
+ * AIR1 文本三硬门 + 去重（recall/编造/重叠/重复）：
  * recall≥0.98、编造=0（全部 webgl 项纳入）、重叠=0、重复渲染=0。
  * 空 renderedText 时 recall 直接算（候选为空 → recall=0，除非源文本为空，空源由 emptyRenderedText 单独 fail-closed）。
  */
@@ -242,7 +240,7 @@ export function evaluateAir1PixelDiff(originalImg, airImg, thresholds = {}) {
 }
 
 /**
- * flow 步骤的 AIR1 文案映射（flow-cases 每步新增 text 字段，selector 保留供 overlay 路径）。
+ * flow 步骤的 AIR1 文案映射（flow-cases 每步新增 text 字段）。
  * 返回该步在 AIR1 页面应点击的文案候选：优先 step.text，缺失时按 selector 启发式推断
  * （见 resolveFlowStepText）。无候选返回 null（该步在 AIR1 路径 notApplicable→fail-closed）。
  */
@@ -323,8 +321,7 @@ export function renderedTextContains(renderedText, targetText) {
 
 /**
  * 浏览器侧采集（page.evaluate 序列化函数）：读 __auditAdapter 全量契约字段 + dataset 状态。
- * 与 collectAuditSnapshotInPage 并行存在：本函数只新增 kind/schema/error/datasetState 字段，
- * 不改变旧函数任何返回字段口径（旧测试钉住 refresh 同步语义，见 snapshot-refresh-sync）。
+ * 与快照刷新语义一致：读取前先调用 refresh() 同步再读当前快照（见 snapshot-refresh-sync 测试）。
  */
 export async function collectAir1SnapshotInPage() {
   const before = typeof window !== 'undefined' ? window.__auditAdapter : null;

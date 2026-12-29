@@ -110,17 +110,9 @@ function defaultSnapshot() {
   };
 }
 
-function defaultOptInReadback(optIn) {
-  if (optIn) {
-    return {
-      installed: true,
-      installError: null,
-      tierCounts: { l1: 2, l2: 0, l3: 0, kernelSteps: 0 },
-      fallbackEventsByReason: { BRIDGE_REJECT: 0, CIRCUIT_OPEN: 0 },
-      stats: { l1Writes: 2 },
-    };
-  }
-  return { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
+function defaultOptInReadback() {
+  // M155: opt-in arms retired; the detector readback is always absent here.
+  return { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
 }
 
 class FakePage extends EventEmitter {
@@ -310,10 +302,8 @@ function tinySpec(id = 'clash-royale') {
 }
 
 function armForContextIndex(index) {
-  const armIndex = index % 4;
+  const armIndex = index % 2;
   if (armIndex === 0) return 'native';
-  if (armIndex === 1) return 'opt-in';
-  if (armIndex === 2) return 'opt-in-again';
   return 'native-again';
 }
 
@@ -425,9 +415,9 @@ test('M371 normal arm: five channels land in trace, favicon 404 excluded, collec
   assert.deepEqual(trace.consoleErrors, []);
   assert.equal(trace.eventTap.installed, true);
   assert.equal(trace.optInReadback.installed, false);
-  assert.equal(trace.optInInstall.installStatus, 'not-applicable');
+  assert.equal(trace.optInInstall.installStatus, 'absent');
   assert.equal(trace.optInArmOk, true);
-  assert.equal(trace.installStatus, 'not-applicable');
+  assert.equal(trace.installStatus, 'absent');
   assert.equal(trace.installError, null);
   assert.equal(trace.optInStats, null);
 
@@ -451,7 +441,7 @@ test('M371 normal arm: five channels land in trace, favicon 404 excluded, collec
   const probeAt = idx('page.evaluate:whiteScreenProbeInPage');
   const closeAt = idx('context.close');
   assert.ok(idx('page.evaluate:readEventTapInPage') < readoutAt, 'event tap readback precedes collector collect');
-  assert.ok(idx('page.evaluate:readOptinReadbackInPage') < readoutAt, 'opt-in readback precedes collector collect');
+  assert.ok(idx('page.evaluate:readOptinReadbackInPage') < readoutAt, 'stale-bundle detector readback precedes collector collect');
   assert.ok(readoutAt >= 0 && probeAt > readoutAt, 'collect() refreshes rejections before the white-screen probe');
   assert.ok(closeAt > probeAt, 'context.close happens AFTER collect evaluations');
   assert.ok(idx('page.off:pageerror') > probeAt && idx('page.off:pageerror') < closeAt, 'detach removes listeners before close');
@@ -819,12 +809,12 @@ test('M371 local dual-run: 9-game raw traces carry five channels, M349 consumes 
   const allGames = [...M2_GAMES];
   const clashIndex = allGames.indexOf('clash-royale');
   assert.ok(clashIndex >= 0);
-  const dirtyContextIndex = clashIndex * 4 + 1; // clash-royale opt-in arm
+  const dirtyContextIndex = clashIndex * 2 + 1; // clash-royale native-again pass
   const specs = allGames.map((id) => tinySpec(id));
   const { world, browser } = createFakeBrowser({
     behaviorForContext: (index) => {
       const arm = armForContextIndex(index);
-      const optIn = arm === 'opt-in' || arm === 'opt-in-again';
+      const optIn = false;
       if (index === dirtyContextIndex) {
         return {
           optIn,
@@ -848,13 +838,13 @@ test('M371 local dual-run: 9-game raw traces carry five channels, M349 consumes 
   assert.equal(report.slot.status, 'skipped-injected-driver', 'injected driver never takes a browser slot');
   assert.equal(report.slot.chromeLockHeld, false);
   assert.equal(report.environment.chromeLockHeld, false);
-  assert.equal(world.contexts.length, allGames.length * 4);
+  assert.equal(world.contexts.length, allGames.length * 2);
   assert.equal(world.contexts.every((c) => c.closeCalls === 1 && c.listenerCountAtClose === 0), true, 'every arm collected, detached, then closed');
   assert.equal(world.contexts.every((c) => !c.listenerCountAtClose), true);
 
   const raw = JSON.parse(fs.readFileSync(path.join(outDir, 'raw-traces.json'), 'utf8'));
   assert.equal(raw.schemaVersion, M2_PAGEERROR_OPTIN_DUAL_RUN_RAW_SCHEMA_VERSION);
-  assert.equal(raw.traces.length, allGames.length * 4);
+  assert.equal(raw.traces.length, allGames.length * 2);
   for (const trace of raw.traces) {
     // Existing M343 fields preserved.
     for (const key of [
@@ -874,7 +864,7 @@ test('M371 local dual-run: 9-game raw traces carry five channels, M349 consumes 
       assert.equal(Array.isArray(trace[channel]), true);
     }
   }
-  const dirtyTrace = raw.traces.find((tr) => tr.gameId === 'clash-royale' && tr.arm === 'opt-in');
+  const dirtyTrace = raw.traces.find((tr) => tr.gameId === 'clash-royale' && tr.arm === 'native-again');
   assert.ok(dirtyTrace);
   assert.deepEqual(dirtyTrace.pageErrors, [
     { message: 'boom', name: 'Error' },
@@ -896,7 +886,7 @@ test('M371 local dual-run: 9-game raw traces carry five channels, M349 consumes 
   assert.equal(report.ok, false);
   assert.equal(report.p0.ok, false);
   const clashResult = report.p0.gameResults.find((g) => g.gameId === 'clash-royale');
-  assert.equal(clashResult.pageErrors.optIn, 2);
+  assert.equal(clashResult.pageErrors.nativeAgain, 2);
   assert.equal(clashResult.pageErrorsZero, false);
   assert.equal(clashResult.p0Pass, false);
 
@@ -936,10 +926,7 @@ test('M371 local dual-run: clean 9-game run has all five measured channels zero 
   const outDir = tmpDir(t, 'm371-clean-');
   const allGames = [...M2_GAMES];
   const { browser } = createFakeBrowser({
-    behaviorForContext: (index) => {
-      const arm = armForContextIndex(index);
-      return { optIn: arm === 'opt-in' || arm === 'opt-in-again' };
-    },
+    behaviorForContext: () => ({ optIn: false }),
   });
   const report = await runLocalDualRun({
     games: allGames,
@@ -952,7 +939,7 @@ test('M371 local dual-run: clean 9-game run has all five measured channels zero 
   assert.equal(report.ok, true);
   assert.equal(report.p0.stats.p0PassedGames, allGames.length);
   const raw = JSON.parse(fs.readFileSync(path.join(outDir, 'raw-traces.json'), 'utf8'));
-  assert.equal(raw.traces.length, allGames.length * 4);
+  assert.equal(raw.traces.length, allGames.length * 2);
   const section = buildM2PageErrorSection({
     schemaVersion: M2_PAGEERROR_OPTIN_DUAL_RUN_RAW_SCHEMA_VERSION,
     traces: raw.traces,
@@ -978,7 +965,7 @@ test('M371 local dual-run arm-crash placeholder: all five channels unmeasured ar
       if (contextCalls === 2) throw new Error('context boom (arm crash)');
       const context = new FakeContext({
         eventLog: [],
-        behavior: { optIn: contextCalls % 4 === 2 || contextCalls % 4 === 3, eventLog: [] },
+        behavior: { optIn: false, eventLog: [] },
       });
       world.contexts.push(context);
       return context;
@@ -993,11 +980,11 @@ test('M371 local dual-run arm-crash placeholder: all five channels unmeasured ar
   });
   assert.equal(report.status, 'completed');
   assert.equal(report.ok, false, 'a crashed arm fails closed');
-  assert.equal(world.contexts.length, 3, 'other arms still swept');
+  assert.equal(world.contexts.length, 1, 'the other pass still swept');
   const second = report.p0.gameResults[0].missingReasons;
-  assert.ok(second.optIn !== null, 'opt-in arm is missing/incomplete due to the crash');
+  assert.ok(second.nativeAgain !== null, 'native-again pass is missing/incomplete due to the crash');
   const g = report.p0.gameResults[0];
-  assert.equal(g.pageErrors.optIn, 0);
+  assert.equal(g.pageErrors.nativeAgain, 0);
   assert.equal(g.pageErrorsZero, false, 'missing arm is never a measured zero');
   // Arm-crash placeholder trace shape (raw traces are written only with outDir;
   // inspect via a temp outDir in the dedicated run below).
@@ -1010,8 +997,7 @@ test('M371 local dual-run arm-crash placeholder (raw trace): pageErrorCollector 
     async newContext() {
       contextCalls += 1;
       if (contextCalls === 2) throw new Error('context boom (arm crash)');
-      const optIn = contextCalls === 3 || contextCalls === 4;
-      return new FakeContext({ eventLog: [], behavior: { optIn } });
+      return new FakeContext({ eventLog: [], behavior: { optIn: false } });
     },
     async close() {},
   };
@@ -1024,11 +1010,11 @@ test('M371 local dual-run arm-crash placeholder (raw trace): pageErrorCollector 
   });
   assert.equal(report.ok, false);
   const raw = JSON.parse(fs.readFileSync(path.join(outDir, 'raw-traces.json'), 'utf8'));
-  const crashed = raw.traces.find((tr) => tr.arm === 'opt-in');
+  const crashed = raw.traces.find((tr) => tr.arm === 'native-again');
   assert.ok(crashed);
   assert.equal(crashed.gameId, 'clash-royale');
-  assert.equal(crashed.arm, 'opt-in');
-  assert.equal(crashed.role, 'opt-in');
+  assert.equal(crashed.arm, 'native-again');
+  assert.equal(crashed.role, 'native');
   assert.deepEqual(crashed.steps, []);
   assert.deepEqual(crashed.pageErrors, []);
   assert.deepEqual(crashed.consoleErrors, []);
@@ -1037,9 +1023,9 @@ test('M371 local dual-run arm-crash placeholder (raw trace): pageErrorCollector 
   assert.equal(crashed.expectedSteps, 5);
   assert.equal(crashed.eventTap.installed, false);
   assert.equal(crashed.optInReadback.installed, false);
-  assert.equal(crashed.optInInstall.installStatus, 'install-error');
+  assert.equal(crashed.optInInstall.installStatus, 'detector-error');
   assert.equal(crashed.optInArmOk, false);
-  assert.equal(crashed.installStatus, 'install-error');
+  assert.equal(crashed.installStatus, 'detector-error');
   assert.equal(crashed.installError, crashed.flowError);
   for (const name of ['http404s', 'unhandledRejections', 'whiteScreens', 'crashes']) {
     assert.equal(Object.prototype.hasOwnProperty.call(crashed, name), false, `${name} must be absent from crash placeholder`);

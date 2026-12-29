@@ -1,83 +1,53 @@
-// M343: M2 formal opt-in dual-run arm driver & P0 comparison (pure, no node: imports).
+// M155: native-only ABBA trajectory arm driver & P0 comparison (pure, no node: imports).
 //
-// What this module provides
-// -------------------------
-// 1. ONE trajectory-driving interface (`runTrajectoryArm`) for every arm:
-//      - native / native-again : plain Chromium DOM (the Oracle)
-//      - opt-in / opt-in-again : the same unmodified game page with the audit
-//        opt-in experiment bundle injected via page.addInitScript BEFORE game
-//        scripts (no game source edits; the bundle contract is documented in
-//        tools/m2/local-dual-run.mjs PENDING_BUNDLE_INJECTION).
-//    The driver is Playwright-shaped and injectable; this module never
-//    launches a browser.
-// 2. A symmetric event-dispatch tap installed in BOTH arms at document start:
-//    EventTarget.prototype.dispatchEvent and add/removeEventListener are
-//    wrapped to record, in dispatch order, every explicit dispatch and every
-//    listener invocation:
-//      { order, kind, type, target, currentTarget, defaultPrevented }
-//    target/currentTarget are normalized structural DOM paths (never object
-//    identities), so two arms compare byte-stably.
-// 3. Opt-in arm readback: tierCounts / fallbackEventsByReason from the
-//    injected audit bundle. Primary contract:
-//      globalThis.__auditOptinReadback() -> {
-//        installed: true, tierCounts: {...}, fallbackEventsByReason: {...}, stats?: {...}
-//      }
-//    Fallback composition (when no readback hook is exposed):
-//      globalThis.__auditOptInManager.getStats() + globalThis.__auditCircuitCoordinator
-//      (UnifiedCircuitCoordinator shape: snapshot() / legacy getStats() /
-//      direct fallbackEventsByReason property).
-//    Missing / partial / garbled stats fail closed (`optinArmVerdict`).
-// 4. P0 result section structurally aligned with tools/m2/compare.mjs
-//    (schemaVersion `m2-dom-p0-optin/1`): per-step snapshot/geometry via the
-//    strict zero-tolerance trace-normalize caliber, event-sequence comparison,
-//    per-arm pageErrors attribution, native + opt-in determinism, install
-//    verdicts, tier evidence, and one `p0Pass` boolean per game.
+// History: M343 built this module around a phantom audit opt-in bundle
+// (native -> opt-in -> opt-in-again -> native-again, bundle injected via
+// page.addInitScript). src/opt-in was deleted and no such bundle exists
+// in-tree, so the opt-in arms were retired (M155). What remains is the
+// honest, achievable core:
+//   - TWO native arms (native / native-again, ABBA warmup + determinism):
+//     same driver interface, fresh browser context each, symmetric event
+//     tap + snapshot + five-channel page-error collector.
+//   - `audit` is NOT an arm any more: canonicalArmName('audit') returns
+//     null and armProfile('audit') throws, so stale callers fail closed
+//     instead of silently measuring native-vs-native as an audit pass.
+//   - The P0 section (schemaVersion `m2-dom-p0-optin/1`, kept for M354 /
+//     orchestrator wire compatibility) is now a native-vs-native
+//     determinism section: p0Pass requires both native passes complete,
+//     step-clean, event-tap clean, pageErrors zero, and adapter absent
+//     (no __auditOptinReadback / __auditOptInManager present). The
+//     p0Projection stays formalSchemaCompliant=false while pageErrors
+//     only covers pageerror counts for the games in this run.
 //
-// Fail-closed rules (any one of these makes behaviorPass/p0Pass false)
-// ---------------------------------------------------------------------
-//  - missing / duplicated / incomplete arm trace, flowError, 0 steps;
+// Fail-closed rules (any one makes behaviorPass/p0Pass false)
+// -----------------------------------------------------------
+//  - missing / incomplete arm trace, flowError, 0 steps;
 //  - any step `ok === false`, missing snapshot, `snapshot.error`,
-//    `settleError` or `seekError` on ANY arm — even when all four arms fail
+//    `settleError` or `seekError` on ANY arm — even when both arms fail
 //    identically (identical failure is never evidence of agreement);
-//  - event tap missing / errored / truncated (dropped > 0), OR installed but
-//    recording 0 events (`no-events`): an empty event log can never pass.
-//    There is deliberately no empty-events whitelist; a trajectory that
-//    legitimately records no events at all is not P0 event evidence;
-//  - opt-in bundle not installed / invalid tierCounts or fallbackEventsByReason;
+//  - event tap missing / errored / truncated (dropped > 0), OR installed
+//    but recording 0 events (`no-events`);
+//  - a stale audit opt-in bundle detected in-page (readback hook or
+//    manager present): the arm is no longer plain native, fail closed;
+//  - the stale-bundle detector itself errored (readback evaluate threw /
+//    installError present -> `detector-error`, `detectorOk=false`): absence
+//    cannot be claimed, so behaviorPass/p0Pass fail closed;
 //  - pageErrors > 0 on any arm, or unknown because an arm is missing;
-//  - `bundleInjection` absent or `status !== 'injected'` (whole section fails;
-//    every game `p0Pass` is forced false).
+//  - `bundleInjection` present with any status other than 'absent' or
+//    present-but-malformed (whole section fails; every game `p0Pass` is
+//    forced false).
 //
 // Honesty boundaries
 // ------------------
-//  - This is a behavior/event P0 dual-run section. It measures NO timing
-//    (frameMs / wallToSettled / windowValid are absent); it cannot be read as
-//    an M2 performance gate or a formal M2 gate verdict.
-//  - `p0Projection` is a formal-schema-shaped projection whose
-//    `formalSchemaCompliant` flag is derived from an itemized gap list
-//    (`formalSchemaGaps`) and stays false while any gap remains. Snapshot
-//    onlyReference/onlyAdapted ARE measured as the node-set difference
-//    between the reference arm (native) and the adapted arms (opt-in /
-//    opt-in-again) over each step's normalized snapshot tree: a node key is
-//    the structural path plus the normalized node's own fields (everything
-//    except `children`, `rect` excluded when ignoreRects=true). A key only in
-//    the reference set counts toward onlyReference, a key only in the adapted
-//    set toward onlyAdapted. Missing/incomplete/step-failed/malformed traces
-//    fail closed to null + measured=false — never a fabricated 0.
-//    `snapshot.truncated` is measured from raw snapshot truncation markers
-//    (bounded, disclosure-only). pageErrors still only covers pageerror
-//    counts for the games in this run (nonFavicon404 / unhandledRejections /
-//    whiteScreens / crashes and the 9-game sweep remain unmeasured), which is
-//    listed item by item in `formalSchemaGaps`.
-//  - The opt-in arm only counts as an audit opt-in measurement when the
-//    bundle installed and the readback returned valid tierCounts AND
-//    fallbackEventsByReason. A missing install never degrades to
-//    native-vs-native self-agreement.
-//  - A missing/errored/truncated/empty event tap fails the event comparison closed.
-//  - The addEventListener tap observes listener invocations (including native
-//    activation such as `el.click()` / Playwright input); the dispatchEvent
-//    tap observes explicit JS dispatchEvent calls. Both are recorded in one
-//    ordered log; `kind` distinguishes them.
+//  - Behavior/event P0 determinism section. It measures NO timing
+//    (frameMs / wallToSettled / windowValid are absent); it cannot be
+//    read as an M2 performance gate or a formal M2 gate verdict, and it
+//    no longer measures any audit arm at all.
+//  - `p0Projection.snapshot.onlyReference/onlyAdapted`, `truncated` and
+//    the itemized `formalSchemaGaps` keep their M343 semantics; the
+//    node-set difference is now native vs native-again (worst of the
+//    single determinism pair), fail-closed to null + measured=false on
+//    any missing/incomplete/malformed trace — never a fabricated 0.
 
 import { normalizeTrace, compareTraces, normalizeNode } from './trace-normalize.mjs';
 import { M2_FORMAL_GAMES, M2_FORMAL_PREFERRED_GAMES } from './formal-gate-schema.mjs';
@@ -106,16 +76,17 @@ export const M2_FORMAL_SEED = 1592594996;
 
 export const ARM_NATIVE = 'native';
 export const ARM_NATIVE_AGAIN = 'native-again';
+// Retired (M155): the phantom audit opt-in bundle arms. Kept as exported
+// constants only so stale imports fail loudly at armProfile() instead of
+// silently disappearing; canonicalArmName() no longer resolves them.
 export const ARM_OPTIN = 'opt-in';
 export const ARM_OPTIN_AGAIN = 'opt-in-again';
 
-// ABBA schedule for one game: native first/last, opt-in in the middle. Both
-// native passes and both opt-in passes use the SAME driver interface and a
-// fresh browser context each; only the opt-in passes receive the bundle.
+// ABBA determinism schedule: two plain-native passes. The audit arm is
+// gone (src/opt-in deleted, no bundle in-tree); calling armProfile with
+// 'opt-in' / 'opt-in-again' / 'audit' throws RangeError (fail closed).
 export const OPTIN_DUAL_ARMS = Object.freeze([
   ARM_NATIVE,
-  ARM_OPTIN,
-  ARM_OPTIN_AGAIN,
   ARM_NATIVE_AGAIN,
 ]);
 
@@ -124,14 +95,6 @@ const ARM_ALIASES = Object.freeze({
   'native-again': ARM_NATIVE_AGAIN,
   native_again: ARM_NATIVE_AGAIN,
   nativeagain: ARM_NATIVE_AGAIN,
-  'opt-in': ARM_OPTIN,
-  optin: ARM_OPTIN,
-  opt_in: ARM_OPTIN,
-  audit: ARM_OPTIN,
-  'opt-in-again': ARM_OPTIN_AGAIN,
-  optin_again: ARM_OPTIN_AGAIN,
-  opt_in_again: ARM_OPTIN_AGAIN,
-  'optin-again': ARM_OPTIN_AGAIN,
 });
 
 export const EVENT_RECORD_FIELDS = Object.freeze([
@@ -142,10 +105,6 @@ export const EVENT_RECORD_FIELDS = Object.freeze([
   'currentTarget',
   'defaultPrevented',
 ]);
-
-// ---------------------------------------------------------------------------
-// Safe accessors: own properties only, getters read at most once, never throw
-// ---------------------------------------------------------------------------
 
 const READ_FAILED = Symbol('optin-arm-read-failed');
 
@@ -287,12 +246,11 @@ export function canonicalArmName(value) {
 
 export function armProfile(arm) {
   const canonical = canonicalArmName(arm);
-  if (!canonical) throw new RangeError(`unknown opt-in dual-run arm: ${safeShow(arm)}`);
-  const optIn = canonical === ARM_OPTIN || canonical === ARM_OPTIN_AGAIN;
+  if (!canonical) throw new RangeError(`unknown dual-run arm (audit opt-in arms retired in M155; only native/native-again remain): ${safeShow(arm)}`);
   return Object.freeze({
     arm: canonical,
-    role: optIn ? 'opt-in' : 'native',
-    injectOptInBundle: optIn,
+    role: 'native',
+    injectOptInBundle: false,
     eventTap: true,
     snapshot: true,
     freshContext: true,
@@ -971,224 +929,121 @@ export function compareEventTaps(expectedTapRaw, actualTapRaw, options = {}) {
 // In-page opt-in readback & pure install verdict (fail-closed)
 // ---------------------------------------------------------------------------
 
+/**
+ * Stale-bundle detector (in-page, serializable): the retired audit opt-in
+ * bundle exposed __auditOptinReadback / __auditOptInManager /
+ * __auditCircuitCoordinator. Their presence means this "native" pass is not
+ * plain native any more -> optinArmVerdict fails closed. Never throws.
+ */
 export function readOptinReadbackInPage() {
-  const out = {
-    installed: false,
-    installError: null,
-    tierCounts: null,
-    fallbackEventsByReason: null,
-    stats: null,
-    source: null,
-  };
-  const g = typeof globalThis !== 'undefined' ? globalThis : {};
-  const readErr = () => {
+  const g = typeof globalThis !== 'undefined' ? globalThis : null;
+  if (!g) return { installed: false, present: false, tierCounts: null, fallbackEventsByReason: null, stats: null };
+  const hasHook = typeof g.__auditOptinReadback === 'function';
+  const hasManager = Boolean(g.__auditOptInManager && typeof g.__auditOptInManager === 'object');
+  const hasCoordinator = Boolean(g.__auditCircuitCoordinator && typeof g.__auditCircuitCoordinator === 'object');
+  const present = hasHook || hasManager || hasCoordinator;
+  let tierCounts = null;
+  let fallbackEventsByReason = null;
+  let stats = null;
+  if (present) {
     try {
-      const err = g.__auditOptinInstallError;
-      if (err !== undefined && err !== null && err !== '') return String(err && err.stack ? err.stack : err).slice(0, 800);
-    } catch { /* ignore */ }
-    return null;
-  };
-  try {
-    const installErr = readErr();
-    if (installErr) out.installError = installErr;
-    const readbackHook = g.__auditOptinReadback;
-    if (typeof readbackHook === 'function') {
-      out.source = 'readback-hook';
-      const raw = readbackHook();
+      const raw = hasHook ? g.__auditOptinReadback() : null;
       if (raw && typeof raw === 'object') {
-        if (raw.installError !== undefined && raw.installError !== null && raw.installError !== '') {
-          out.installError = String(raw.installError).slice(0, 800);
-        }
-        if (raw.tierCounts !== undefined) out.tierCounts = raw.tierCounts;
-        if (raw.fallbackEventsByReason !== undefined) out.fallbackEventsByReason = raw.fallbackEventsByReason;
-        if (raw.stats !== undefined) out.stats = raw.stats;
-        if (raw.installed !== undefined) out.installed = raw.installed === true;
-        else out.installed = out.installError === null;
+        tierCounts = raw.tierCounts !== undefined ? raw.tierCounts : null;
+        fallbackEventsByReason = raw.fallbackEventsByReason !== undefined ? raw.fallbackEventsByReason : null;
+        stats = raw.stats !== undefined ? raw.stats : null;
       }
-    } else {
-      const mgr = g.__auditOptInManager || g.__auditOptinManager;
-      const coord = g.__auditCircuitCoordinator || g.__auditUnifiedCircuitCoordinator;
-      if (mgr && typeof mgr.getStats === 'function') {
-        const st = mgr.getStats();
-        out.source = 'manager-getStats';
-        if (st && typeof st === 'object') {
-          if (st.tierCounts !== undefined) out.tierCounts = st.tierCounts;
-          if (st.fallbackEventsByReason !== undefined) out.fallbackEventsByReason = st.fallbackEventsByReason;
-          out.stats = st;
-          if (out.installError === null) out.installed = true;
-        }
-      }
-      if (coord) {
-        // Real UnifiedCircuitCoordinator shape: snapshot() (and the direct
-        // fallbackEventsByReason map); legacy getStats() stays supported.
-        let cs = null;
-        if (typeof coord.snapshot === 'function') cs = coord.snapshot();
-        else if (typeof coord.getStats === 'function') cs = coord.getStats();
-        if (cs && typeof cs === 'object') {
-          if (!out.source) out.source = 'circuit-coordinator';
-          if (cs.fallbackEventsByReason !== undefined) out.fallbackEventsByReason = cs.fallbackEventsByReason;
-          if (out.tierCounts === null && cs.metrics && cs.metrics.tierCounts) out.tierCounts = cs.metrics.tierCounts;
-          if (out.installError === null && out.source !== 'manager-getStats') out.installed = true;
-        } else if (coord.fallbackEventsByReason && typeof coord.fallbackEventsByReason === 'object') {
-          if (out.fallbackEventsByReason === null) out.fallbackEventsByReason = Object.assign({}, coord.fallbackEventsByReason);
-        }
-      }
-      if (out.installError !== null) out.installed = false;
-    }
-  } catch (err) {
-    out.installError = String(err && err.stack ? err.stack : err).slice(0, 800);
-    out.installed = false;
+    } catch { /* verdict fails closed on present=true regardless */ }
+  }
+  return { installed: present, present, tierCounts, fallbackEventsByReason, stats };
+}
+
+function normalizeCountMap(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out = {};
+  for (const key of Object.keys(value)) {
+    const v = value[key];
+    if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v) || v < 0) return null;
+    out[key] = v;
   }
   return out;
 }
 
-function normalizeCountMap(value) {
-  if (!isObjectRecord(value)) return { ok: false, problems: ['not-object'], value: null };
-  let keys;
-  try { keys = Object.keys(value); } catch { return { ok: false, problems: ['keys-unreadable'], value: null }; }
-  if (keys.length === 0) return { ok: false, problems: ['empty'], value: null };
-  const out = {};
-  const problems = [];
-  for (const key of keys.slice().sort()) {
-    if (key.length === 0 || key === '__proto__' || key === 'constructor' || key === 'prototype') {
-      problems.push(`bad-key:${key.slice(0, 40)}`);
-      continue;
-    }
-    const raw = safeGet(value, key);
-    if (raw === READ_FAILED) { problems.push(`${key}:getter-threw`); continue; }
-    if (typeof raw !== 'number' || !Number.isFinite(raw) || !Number.isInteger(raw) || raw < 0) {
-      problems.push(`${key}:invalid-count`);
-      continue;
-    }
-    Object.defineProperty(out, key, { value: raw === 0 ? 0 : raw, enumerable: true, writable: true, configurable: true });
-  }
-  return { ok: problems.length === 0, problems, value: problems.length === 0 ? out : null };
-}
-
-// Pure install verdict, mirroring the former tools/m2/bridge-verdict.mjs semantics
-//   - native arms                     -> not-applicable, ok=true
-//   - opt-in + install error          -> install-error,  ok=false
-//   - opt-in + missing/false install  -> missing-stats,  ok=false
-//   - opt-in + bad tier/fallback map  -> invalid-stats,  ok=false
-//   - opt-in + valid readback         -> installed,      ok=true
-// Returned objects are fresh copies (sorted keys); input is never mutated.
+/**
+ * Native-arm verdict (fail-closed). The retired opt-in arms are unknown here.
+ *  - native/native-again + no stale bundle present -> ok=true ('absent')
+ *  - native/native-again + stale bundle present    -> ok=false ('stale-bundle-present')
+ *  - any other arm (incl. 'opt-in'/'audit')        -> ok=false ('unknown-arm')
+ * tierCounts/fallbackEventsByReason are still normalized when a stale
+ * bundle is detected, purely for report disclosure.
+ */
 export function optinArmVerdict(arm, readback) {
   const canonical = canonicalArmName(arm);
   if (!canonical) {
     return deepFreeze({
-      arm: null,
+      arm: typeof arm === 'string' ? arm : null,
       installStatus: 'unknown-arm',
       ok: false,
-      installError: `unknown arm: ${safeShow(arm)}`,
+      installed: false,
+      present: false,
+      installError: 'unknown-arm: audit opt-in arms retired in M155 (only native/native-again remain)',
       tierCounts: null,
       fallbackEventsByReason: null,
       stats: null,
       problems: ['unknown-arm'],
     });
   }
-  if (canonical === ARM_NATIVE || canonical === ARM_NATIVE_AGAIN) {
+  const rb = readback && typeof readback === 'object' ? readback : {};
+  const present = rb.present === true || rb.installed === true;
+  const installError = typeof rb.installError === 'string' && rb.installError ? rb.installError : null;
+  if (!present && installError) {
+    // Detector itself errored (e.g. arm crashed before readback): absence
+    // cannot be claimed, fail closed instead of a misleading absent/ok.
     return deepFreeze({
       arm: canonical,
-      installStatus: 'not-applicable',
+      installStatus: 'detector-error',
+      ok: false,
+      installed: false,
+      present: false,
+      installError,
+      tierCounts: null,
+      fallbackEventsByReason: null,
+      stats: null,
+      problems: ['detector-error'],
+    });
+  }
+  if (!present) {
+    return deepFreeze({
+      arm: canonical,
+      installStatus: 'absent',
       ok: true,
-      installError: null,
+      installed: false,
+      present: false,
+      installError,
       tierCounts: null,
       fallbackEventsByReason: null,
       stats: null,
       problems: [],
     });
   }
-  if (!isObjectRecord(readback)) {
-    return deepFreeze({
-      arm: canonical,
-      installStatus: 'missing-stats',
-      ok: false,
-      installError: null,
-      tierCounts: null,
-      fallbackEventsByReason: null,
-      stats: null,
-      problems: ['readback-missing'],
-    });
-  }
-  const errField = readField(readback, ['installError', 'error', 'install_error']);
-  if (errField.failed) {
-    return deepFreeze({
-      arm: canonical, installStatus: 'install-error', ok: false, installError: 'installError unreadable',
-      tierCounts: null, fallbackEventsByReason: null, stats: null, problems: ['install-error-unreadable'],
-    });
-  }
-  if (errField.present && typeof errField.value === 'string' && errField.value.trim() !== '') {
-    return deepFreeze({
-      arm: canonical, installStatus: 'install-error', ok: false, installError: errField.value.slice(0, 800),
-      tierCounts: null, fallbackEventsByReason: null, stats: null, problems: ['install-error'],
-    });
-  }
-  if (errField.present && errField.value !== null && errField.value !== undefined && typeof errField.value !== 'string') {
-    return deepFreeze({
-      arm: canonical, installStatus: 'install-error', ok: false, installError: 'installError invalid type',
-      tierCounts: null, fallbackEventsByReason: null, stats: null, problems: ['install-error-invalid'],
-    });
-  }
-  const installedField = readField(readback, ['installed']);
-  if (installedField.failed || !installedField.present || installedField.value !== true) {
-    const problem = installedField.failed
-      ? 'installed-getter-threw'
-      : (!installedField.present ? 'installed-missing' : 'installed-false');
-    return deepFreeze({
-      arm: canonical, installStatus: 'missing-stats', ok: false, installError: null,
-      tierCounts: null, fallbackEventsByReason: null, stats: null, problems: [problem],
-    });
-  }
-  const problems = [];
-  const tierField = readField(readback, ['tierCounts', 'tier_counts']);
-  let tier = { ok: false, problems: ['missing'], value: null };
-  if (tierField.failed) tier = { ok: false, problems: ['getter-threw'], value: null };
-  else if (tierField.present) tier = normalizeCountMap(tierField.value);
-  if (!tier.ok) problems.push(`tierCounts:${tier.problems.join('+')}`);
-  const fallbackField = readField(readback, ['fallbackEventsByReason', 'fallback_events_by_reason']);
-  let fallback = { ok: false, problems: ['missing'], value: null };
-  if (fallbackField.failed) fallback = { ok: false, problems: ['getter-threw'], value: null };
-  else if (fallbackField.present) fallback = normalizeCountMap(fallbackField.value);
-  if (!fallback.ok) problems.push(`fallbackEventsByReason:${fallback.problems.join('+')}`);
-  if (problems.length) {
-    return deepFreeze({
-      arm: canonical,
-      installStatus: 'invalid-stats',
-      ok: false,
-      installError: null,
-      tierCounts: tier.ok ? tier.value : null,
-      fallbackEventsByReason: fallback.ok ? fallback.value : null,
-      stats: null,
-      problems,
-    });
-  }
-  const statsField = readField(readback, ['stats']);
-  let stats = null;
-  if (statsField.present && !statsField.failed) {
-    const copied = snapshotData(statsField.value);
-    stats = copied === undefined ? null : copied;
-  }
+  const tierCounts = normalizeCountMap(rb.tierCounts);
+  const fallbackEventsByReason = normalizeCountMap(rb.fallbackEventsByReason);
+  const statsCopy = rb.stats !== undefined ? snapshotData(rb.stats) : null;
+  const problems = ['stale-bundle-present'];
+  if (installError) problems.push('install-error');
   return deepFreeze({
     arm: canonical,
-    installStatus: 'installed',
-    ok: true,
-    installError: null,
-    tierCounts: tier.value,
-    fallbackEventsByReason: fallback.value,
-    stats,
-    problems: [],
+    installStatus: 'stale-bundle-present',
+    ok: false,
+    installed: true,
+    present: true,
+    installError,
+    tierCounts,
+    fallbackEventsByReason,
+    stats: statsCopy === undefined ? null : statsCopy,
+    problems,
   });
 }
-
-// ---------------------------------------------------------------------------
-// M371: M2 page-error five-channel collector wiring (fail-closed; mirrors
-// M361 remote-worker semantics). Every local dual-run arm attaches the M356
-// collector right after newPage (before any addInitScript), collects + detaches
-// it BEFORE context.close(), spreads ONLY measured `traceChannels` into the
-// arm trace, and records `pageErrorCollector` metadata. Unmeasured channels
-// stay absent from the trace (never a fabricated 0), and the legacy trace
-// fields keep their existing names/semantics.
-// ---------------------------------------------------------------------------
 
 export const M2_OPTIN_PAGEERROR_CHANNELS = Object.freeze([
   'pageErrors',
@@ -1657,13 +1512,6 @@ export async function executeStepAction(page, step, timeoutMs = 20000) {
   throw new Error(`unknown action ${String(action)}`);
 }
 
-// Drive ONE arm of the dual-run with the SAME code path for native and opt-in.
-// The ONLY per-arm difference is `profile.injectOptInBundle` (the audit bundle
-// init script registered BEFORE the event tap so both arms start the tap at
-// the same observable point). Both arms get: one fresh context, one page,
-// seeded Math.random (when payload.seed is set), the event tap, the snapshot
-// fn, the identical step sequence, settle/seek waits, and both end-of-arm
-// readbacks (event tap + opt-in readback) so driver work stays symmetric.
 export async function runTrajectoryArm(options = {}) {
   const opts = isObjectRecord(options) ? options : {};
   const profile = armProfile(ownProp(opts, 'arm'));
@@ -1725,13 +1573,9 @@ export async function runTrajectoryArm(options = {}) {
     if (payload.seed !== undefined && payload.seed !== null) {
       await page.addInitScript(randomSeedInitScriptSource(payload.seed));
     }
-    if (profile.injectOptInBundle) {
-      const bundleScript = ownProp(payload, 'bundleScript');
-      if (typeof bundleScript !== 'string' || bundleScript.trim() === '') {
-        throw new Error('opt-in arm requires payload.bundleScript (audit bundle injection point)');
-      }
-      await page.addInitScript(bundleScript);
-    }
+    // M155: no bundle injection on any arm. A caller-supplied
+    // payload.bundleScript is ignored (never evaluated) so a stale
+    // opt-in bundle can never silently turn a native pass into an audit pass.
     const eventTapOpt = ownProp(payload, 'eventTapScript');
     const eventTapScript = typeof eventTapOpt === 'string' && eventTapOpt
       ? eventTapOpt
@@ -1835,7 +1679,7 @@ export async function runTrajectoryArm(options = {}) {
       try {
         optInRaw = await withStepTimeout(page.evaluate(readOptinReadbackInPage), 15000, `readOptIn(${game.id}/${arm})`);
       } catch (err) {
-        optInRaw = { installed: false, installError: clipMessage(err, 400), tierCounts: null, fallbackEventsByReason: null, stats: null };
+        optInRaw = { installed: false, present: false, installError: clipMessage(err, 400), tierCounts: null, fallbackEventsByReason: null, stats: null };
       }
       // M371: collect (refresh rejections + white probe) and detach BEFORE the
       // normal context.close(); a close while attached is recorded by the
@@ -1862,13 +1706,13 @@ export async function runTrajectoryArm(options = {}) {
       }
     } else {
       eventTapRaw = { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'no page created' };
-      optInRaw = { installed: false, installError: 'no page created', tierCounts: null, fallbackEventsByReason: null, stats: null };
+      optInRaw = { installed: false, present: false, installError: 'no page created', tierCounts: null, fallbackEventsByReason: null, stats: null };
     }
     if (!collectorOutcome) collectorOutcome = buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
     try { await context.close(); } catch { /* ignore */ }
   }
   const eventTap = snapshotData(eventTapRaw) || { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'event tap readback missing' };
-  const optInReadback = snapshotData(optInRaw) || { installed: false, installError: 'opt-in readback missing', tierCounts: null, fallbackEventsByReason: null, stats: null };
+  const optInReadback = snapshotData(optInRaw) || { installed: false, present: false, installError: 'stale-bundle detector readback missing', tierCounts: null, fallbackEventsByReason: null, stats: null };
   const verdict = optinArmVerdict(arm, optInReadback);
   const completedArm = flowError == null && steps.length === game.steps.length;
   const collectorResult = collectorOutcome || buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
@@ -1885,7 +1729,7 @@ export async function runTrajectoryArm(options = {}) {
     eventTap,
     optInReadback,
     optInInstall: verdict,
-    optInStats: verdict.ok && verdict.installStatus === 'installed'
+    optInStats: verdict.present === true
       ? { tierCounts: verdict.tierCounts, fallbackEventsByReason: verdict.fallbackEventsByReason, stats: verdict.stats }
       : null,
     optInArmOk: verdict.ok,
@@ -1906,37 +1750,56 @@ export async function runTrajectoryArm(options = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// P0 comparison & report section (aligned with tools/m2/compare.mjs)
+// P0 comparison & report section (native determinism; schema kept for wire
+// compatibility with M354 / the formal-window orchestrator)
 // ---------------------------------------------------------------------------
 
 function traceOptInVerdict(trace, armName) {
   if (!trace || typeof trace !== 'object') return optinArmVerdict(armName, null);
   const readback = ownProp(trace, 'optInReadback');
-  if (readback !== undefined && readback !== READ_FAILED) {
+  if (readback !== undefined && readback !== READ_FAILED && readback && typeof readback === 'object') {
     return optinArmVerdict(armName, readback);
   }
   const stored = ownProp(trace, 'optInInstall');
   if (stored !== undefined && stored !== READ_FAILED && isObjectRecord(stored)) {
     const status = ownProp(stored, 'installStatus');
-    if (status === 'installed') {
+    if (status === 'unknown-arm') {
+      const storedArm = ownProp(stored, 'arm');
+      return optinArmVerdict(
+        typeof storedArm === 'string' && storedArm && canonicalArmName(storedArm) === null ? storedArm : 'retired-opt-in-arm',
+        null,
+      );
+    }
+    const present = ownProp(stored, 'present') === true || status === 'stale-bundle-present';
+    if (present) {
       return optinArmVerdict(armName, {
         installed: true,
+        present: true,
         installError: ownProp(stored, 'installError') ?? null,
         tierCounts: ownProp(stored, 'tierCounts'),
         fallbackEventsByReason: ownProp(stored, 'fallbackEventsByReason'),
         stats: ownProp(stored, 'stats'),
       });
     }
-    const installError = ownProp(stored, 'installError');
-    if (typeof installError === 'string' && installError) return optinArmVerdict(armName, { installed: false, installError });
-    return optinArmVerdict(armName, { installed: false });
+    // A stored non-absent verdict (detector-error / install-error /
+    // unknown status / explicit ok:false) is preserved as fail-closed; only
+    // an explicit absent ok verdict may fall back to absent.
+    const storedError = ownProp(stored, 'installError');
+    const storedOk = ownProp(stored, 'ok');
+    const failedStatus = typeof status === 'string' && status && status !== 'absent';
+    if ((typeof storedError === 'string' && storedError) || storedOk === false || failedStatus) {
+      const error = typeof storedError === 'string' && storedError
+        ? storedError
+        : `stored installStatus=${String(status)} (not absent)`;
+      return optinArmVerdict(armName, { installed: false, present: false, installError: error });
+    }
+    return optinArmVerdict(armName, { installed: false, present: false });
   }
-  // Composite trace without an explicit readback: only accept valid
-  // optInStats as installed, never a bare boolean.
   const stats = ownProp(trace, 'optInStats');
   if (isObjectRecord(stats)) {
     return optinArmVerdict(armName, {
       installed: true,
+      present: true,
       tierCounts: ownProp(stats, 'tierCounts'),
       fallbackEventsByReason: ownProp(stats, 'fallbackEventsByReason'),
       stats: ownProp(stats, 'stats') ?? null,
@@ -1945,9 +1808,6 @@ function traceOptInVerdict(trace, armName) {
   return optinArmVerdict(armName, null);
 }
 
-// firstStepDiff is reused from compare.mjs (its return shape names the
-// compared arm's ok flag `otherOk`). Tag an arm-specific alias so the
-// opt-in report reads honestly without changing the shared comparator.
 function tagStepDiff(diff, aliasKey) {
   if (!diff) return null;
   return { ...diff, [aliasKey]: diff.otherOk };
@@ -1977,12 +1837,6 @@ function traceStepsOf(trace) {
   return Array.isArray(steps) ? steps : [];
 }
 
-// Reasons a single trace step makes an arm fail closed. Identical failure on
-// every arm is still a failure: the P0 dual-run may never turn a trajectory
-// that did not actually execute (selector dead, snapshot fn missing, settle or
-// seek crashed) into a green comparison. `settleTimedOut` is deliberately NOT
-// in this list: it is the documented internal settle-wait deadline fallback
-// (recorded honestly, not an error); `settleError` IS an error.
 function stepFailureReasons(step) {
   if (!step || typeof step !== 'object' || Array.isArray(step)) return ['step-not-object'];
   const reasons = [];
@@ -2041,12 +1895,6 @@ function traceStepFailures(trace) {
   if (extra.length) out.otherReasons = extra;
   return out;
 }
-
-// ---------------------------------------------------------------------------
-// Raw snapshot truncation measurement (snapshot.mjs bounds: maxChildren=24,
-// maxDepth=7, maxTextLen=400; normalizeNode drops childCountTruncated, so we
-// measure the raw traces directly for honest projection disclosure).
-// ---------------------------------------------------------------------------
 
 const SNAPSHOT_TEXT_CLIP_LIMIT = 400;
 
@@ -2126,38 +1974,12 @@ function armIncompleteReason(trace) {
   return null;
 }
 
-// ---------------------------------------------------------------------------
-// onlyReference / onlyAdapted: measured snapshot node-set difference.
-//
-// Reference arm = `native` (the Oracle); adapted arms = `opt-in` and
-// `opt-in-again`. Two agreement pairs are measured on every step:
-// (native, opt-in) and (native, opt-in-again) — the same pairs as the
-// `agreement` / `agreementAgain` snapshot comparison. Every snapshot root tree
-// is normalized with the SAME caliber as compareTraces (structuralChildren
-// whitespace filtering, run-id normalization, declared ignored DOM regions) and
-// each normalized node becomes a key:
-//     `${structuralPath}@${canonicalSignature}`
-// where the signature is every own field of the normalized node except
-// `children` (`rect` is excluded when ignoreRects=true so the account matches
-// the relaxed compare caliber). onlyReference = |referenceKeys \ adaptedKeys|,
-// onlyAdapted = |adaptedKeys \ referenceKeys| summed over all steps and games;
-// each step takes the worst (max) of the two agreement pairs
-// (native↔opt-in, native↔opt-in-again) so neither adapted pass masks the
-// other and one divergent node is counted once. A node / text node /
-// attribute that exists on only one side yields a positive count instead of a
-// silent 0.
-//
-// Fail-closed: if ANY of the four arm traces is missing, incomplete
-// (armIncompleteReason), has a different step count, or contains a malformed
-// snapshot tree (non-object root, unknown node kind, non-array children,
-// cycle, over-deep), the game is unmeasured and the section-level values stay
-// null with onlyReferenceMeasured/onlyAdaptedMeasured=false. A fabricated or
-// truncated trace can never masquerade as a measured 0.
-// ---------------------------------------------------------------------------
-
+// onlyReference / onlyAdapted: measured snapshot node-set difference between
+// the two native determinism passes (native vs native-again). Fail-closed:
+// any missing/incomplete/malformed trace => measured=false, null counts.
 const SNAPSHOT_NODE_KINDS = new Set(['element', 'text', 'comment', 'other']);
 const SNAPSHOT_NODE_DIFF_MAX_DEPTH = 512;
-const SNAPSHOT_NODE_DIFF_ARMS = Object.freeze(['native', 'nativeAgain', 'optIn', 'optInAgain']);
+const SNAPSHOT_NODE_DIFF_ARMS = Object.freeze(['native', 'nativeAgain']);
 
 function canonicalSignatureValue(value) {
   if (value === null || typeof value !== 'object') return value;
@@ -2177,8 +1999,6 @@ function snapshotNodeSignature(node, includeRect) {
   return parts.join('|');
 }
 
-// Validate the raw snapshot tree shape before normalization (normalizeNode
-// silently tolerates non-array children): null when valid, else a short reason.
 function rawSnapshotTreeProblem(root) {
   if (!root || typeof root !== 'object' || Array.isArray(root)) return 'root-not-object';
   const seen = new Set();
@@ -2210,9 +2030,6 @@ function rawSnapshotTreeProblem(root) {
   return null;
 }
 
-// Reject cyclic / over-deep raw snapshot trees before compareOptInGame runs
-// recursive normalization: those inputs must fail closed, never throw
-// RangeError. Returns `${arm}:malformed-tree:${problem}@step${i}` or null.
 function fatalSnapshotTreeReason(armTraces) {
   for (const arm of SNAPSHOT_NODE_DIFF_ARMS) {
     const trace = ownProp(armTraces, arm);
@@ -2270,8 +2087,6 @@ function nodeKeySetDiff(referenceKeys, adaptedKeys) {
   return { onlyReference, onlyAdapted };
 }
 
-// Measure one game's onlyReference/onlyAdapted from its four ABBA traces.
-// Never throws: any malformed shape fails closed (measured=false, null counts).
 function measureSnapshotNodeDiff(armTraces, opts = {}) {
   const out = { measured: false, onlyReference: null, onlyAdapted: null, reason: null, divergedSteps: [] };
   try {
@@ -2321,24 +2136,17 @@ function measureSnapshotNodeDiff(armTraces, opts = {}) {
         }
         sets[arm] = keySet.keys;
       }
-      const pair1 = nodeKeySetDiff(sets.native, sets.optIn);
-      const pair2 = nodeKeySetDiff(sets.native, sets.optInAgain);
-      // Worst of the two agreement pairs (native↔opt-in, native↔opt-in-again):
-      // neither pass can mask a divergence seen by the other, and one missing /
-      // extra node is still counted once (not doubled) when both adapted passes
-      // diverge identically.
-      const stepOnlyReference = Math.max(pair1.onlyReference, pair2.onlyReference);
-      const stepOnlyAdapted = Math.max(pair1.onlyAdapted, pair2.onlyAdapted);
-      onlyReference += stepOnlyReference;
-      onlyAdapted += stepOnlyAdapted;
-      if (stepOnlyReference > 0 || stepOnlyAdapted > 0) {
+      const pair = nodeKeySetDiff(sets.native, sets.nativeAgain);
+      onlyReference += pair.onlyReference;
+      onlyAdapted += pair.onlyAdapted;
+      if (pair.onlyReference > 0 || pair.onlyAdapted > 0) {
         const step = safeGet(stepsByArm.native, i);
         const nameRaw = ownProp(step, 'name');
         divergedSteps.push({
           index: i,
           name: typeof nameRaw === 'string' && nameRaw ? nameRaw : `#${i}`,
-          onlyReference: stepOnlyReference,
-          onlyAdapted: stepOnlyAdapted,
+          onlyReference: pair.onlyReference,
+          onlyAdapted: pair.onlyAdapted,
         });
       }
     }
@@ -2352,20 +2160,8 @@ function measureSnapshotNodeDiff(armTraces, opts = {}) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Formal schema compliance for the M343 p0Projection.
-//
-// `formalSchemaCompliant` is never hardcoded: it is true only when this
-// itemized gap list is empty. The checks mirror the M339 M2 formal schema
-// (tools/m2/formal-gate-schema.mjs validateP0 / validatePageErrors) and the
-// M354 consumer contract: p0.games must be M2 games including the preferred
-// pair; p0.snapshot must be ignoreRects=false with measured onlyReference /
-// onlyAdapted / compared / passed / truncated; p0.events compared / passed /
-// truncated; pageErrors must cover all nine M2 games with measured=true, all
-// five channels (pageErrors / nonFavicon404 / unhandledRejections /
-// whiteScreens / crashes), all five totals and an empty missingGames list.
-// ---------------------------------------------------------------------------
-
+// Formal schema compliance for the p0Projection (unchanged caliber from
+// M343): true only when the itemized gap list is empty.
 const OPTIN_P0_PAGE_ERROR_CHANNELS = Object.freeze([
   'pageErrors', 'nonFavicon404', 'unhandledRejections', 'whiteScreens', 'crashes',
 ]);
@@ -2498,11 +2294,11 @@ function projectionNoteText(formalSchemaCompliant, formalSchemaGaps) {
   const gapsText = formalSchemaCompliant
     ? '缺项为空'
     : `缺项 ${formalSchemaGaps.length} 项逐项列在 formalSchemaGaps（${formalSchemaGaps.slice(0, 6).join('；')}${formalSchemaGaps.length > 6 ? `；…其余 ${formalSchemaGaps.length - 6} 项见 formalSchemaGaps` : ''}）`;
-  return `M343 P0 投影（formalSchemaCompliant=${formalSchemaCompliant}；${gapsText}）：p0.snapshot.onlyReference/onlyAdapted 按参考臂(native)与适配臂(opt-in/opt-in-again)每一步规范化快照节点集合差实测（节点 key=规范结构路径+规范化节点签名，签名不含 children 子树；ignoreRects=true 时签名不含 rect），每一步取两对比较 (native↔opt-in, native↔opt-in-again) 中较大的一对、再对全部步骤与全部游戏求和；任一条臂 trace 缺失/不完整/步骤失败/步数不一致/快照畸形时 fail-closed 为未测量（null + onlyReferenceMeasured/onlyAdaptedMeasured=false，不冒充 0）。p0.snapshot.truncated 从原始 trace 实测（childCountTruncated>maxChildren=24 / 深度截断 childCount>0 且无 children / 文本达到 400 上限），是有界快照的披露值，不单独作为本参考节 p0Pass 的否决项（正式 evaluator 的 truncated===0 条件须由正式 producer 重新实测）。p0.pageErrors 只测本次 games 的 pageerror 计数，nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量（null），不是九款全量巡检；formalSchemaCompliant 仅在 formalSchemaGaps 为空时为 true。bundleInjection 非显式 injected 或存在重复 trace 键时 evidenceGateOk=false，snapshot.passed/events.passed 记 0。`;
+  return `M343 P0 投影（formalSchemaCompliant=${formalSchemaCompliant}；${gapsText}）：p0.snapshot.onlyReference/onlyAdapted 按两遍原生臂 (native/native-again) 每一步规范化快照节点集合差实测（节点 key=规范结构路径+规范化节点签名，签名不含 children 子树；ignoreRects=true 时签名不含 rect），对全部步骤与全部游戏求和；任一条臂 trace 缺失/不完整/步骤失败/步数不一致/快照畸形时 fail-closed 为未测量（null + onlyReferenceMeasured/onlyAdaptedMeasured=false，不冒充 0）。p0.snapshot.truncated 从原始 trace 实测（childCountTruncated>maxChildren=24 / 深度截断 childCount>0 且无 children / 文本达到 400 上限），是有界快照的披露值，不单独作为本参考节 p0Pass 的否决项（正式 evaluator 的 truncated===0 条件须由正式 producer 重新实测）。p0.pageErrors 只测本次 games 的 pageerror 计数，nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量（null），不是九款全量巡检；formalSchemaCompliant 仅在 formalSchemaGaps 为空时为 true。bundleInjection 存在且 status 非 absent 时 evidenceGateOk=false，snapshot.passed/events.passed 记 0。M155 起无 audit opt-in 臂：适配臂概念已退役，本节只测原生确定性。`;
 }
 
-function eventComparisonSummary(native, optIn) {
-  const comparison = compareEventTaps(ownProp(native, 'eventTap'), ownProp(optIn, 'eventTap'));
+function eventComparisonSummary(native, counterpart) {
+  const comparison = compareEventTaps(ownProp(native, 'eventTap'), ownProp(counterpart, 'eventTap'));
   return {
     pass: comparison.pass,
     reason: comparison.reason,
@@ -2518,7 +2314,7 @@ function eventComparisonSummary(native, optIn) {
   };
 }
 
-function missingGameResult({ gameId, regions, native, nativeAgain, optIn, optInAgain, liveProbeFields }) {
+function missingGameResult({ gameId, regions, native, nativeAgain, liveProbeFields }) {
   const has = (t) => !!t && typeof t === 'object' && !Array.isArray(t);
   const countOrNull = (t) => (has(t) ? pageErrorCount(t) : null);
   const consoleOrNull = (t) => (has(t) ? consoleErrorCount(t) : null);
@@ -2530,66 +2326,47 @@ function missingGameResult({ gameId, regions, native, nativeAgain, optIn, optInA
   const missingReasons = {
     native: armIncompleteReason(native),
     nativeAgain: armIncompleteReason(nativeAgain),
-    optIn: armIncompleteReason(optIn),
-    optInAgain: armIncompleteReason(optInAgain),
   };
   const missingArms = Object.keys(missingReasons).filter((k) => missingReasons[k] !== null);
-  const verdictOptIn = optinArmVerdict(ARM_OPTIN, null);
-  const verdictOptInAgain = optinArmVerdict(ARM_OPTIN_AGAIN, null);
   const summarize = (t) => (has(t) ? summarizeTrace(t, liveProbeFields) : { steps: 0 });
   return {
     gameId,
     nativeDeterministic: false,
-    optInDeterministic: false,
-    optInMatchesNative: false,
-    optInMatchesNativeAgain: false,
+    detectorOk: false,
     behaviorPass: false,
     pageErrorsZero: false,
     p0Pass: false,
     ignoredDomRegions: regions,
-    error: `missing trace(s): native=${has(native)} nativeAgain=${has(nativeAgain)} optIn=${has(optIn)} optInAgain=${has(optInAgain)}`,
+    error: `missing trace(s): native=${has(native)} nativeAgain=${has(nativeAgain)}`,
     missingArms,
     missingReasons,
     determinismDiffs: [],
-    optInDeterminismDiffs: [],
-    agreementDiffs: [],
-    agreementAgainDiffs: [],
     snapshotDeterministic: false,
-    snapshotMatchesNative: false,
-    snapshotMatchesNativeAgain: false,
     flowDeterministic: false,
-    optInFlowDeterministic: false,
-    flowAgreeing: false,
-    flowAgreeingAgain: false,
     firstDivergentStep: null,
     firstNativeDivergentStep: null,
-    firstOptInAgainDivergentStep: null,
-    summaries: { native: summarize(native), nativeAgain: summarize(nativeAgain), optIn: summarize(optIn), optInAgain: summarize(optInAgain) },
+    summaries: { native: summarize(native), nativeAgain: summarize(nativeAgain) },
     failedSteps: {
       native: has(native) ? failedStepNames(native) : [],
       nativeAgain: has(nativeAgain) ? failedStepNames(nativeAgain) : [],
-      optIn: has(optIn) ? failedStepNames(optIn) : [],
-      optInAgain: has(optInAgain) ? failedStepNames(optInAgain) : [],
     },
-    pageErrors: { native: countOrNull(native), nativeAgain: countOrNull(nativeAgain), optIn: countOrNull(optIn), optInAgain: countOrNull(optInAgain) },
-    consoleErrors: { native: consoleOrNull(native), nativeAgain: consoleOrNull(nativeAgain), optIn: consoleOrNull(optIn), optInAgain: consoleOrNull(optInAgain) },
-    flowErrors: { native: flowOf(native), nativeAgain: flowOf(nativeAgain), optIn: flowOf(optIn), optInAgain: flowOf(optInAgain) },
+    pageErrors: { native: countOrNull(native), nativeAgain: countOrNull(nativeAgain) },
+    consoleErrors: { native: consoleOrNull(native), nativeAgain: consoleOrNull(nativeAgain) },
+    flowErrors: { native: flowOf(native), nativeAgain: flowOf(nativeAgain) },
     stepFailures: {
       native: traceStepFailures(native),
       nativeAgain: traceStepFailures(nativeAgain),
-      optIn: traceStepFailures(optIn),
-      optInAgain: traceStepFailures(optInAgain),
     },
-    snapshotTruncation: truncationSummary({ native, nativeAgain, optIn, optInAgain }),
-    optInInstall: verdictOptIn,
-    optInInstallAgain: verdictOptInAgain,
+    snapshotTruncation: truncationSummary({ native, nativeAgain }),
+    optInInstall: optinArmVerdict(ARM_NATIVE, null),
+    optInInstallAgain: optinArmVerdict(ARM_NATIVE_AGAIN, null),
     optInStats: null,
     optInStatsAgain: null,
     eventComparison: {
       pass: false,
       reason: 'missing-trace',
       expected: describeEventTap(ownProp(native, 'eventTap')),
-      actual: describeEventTap(ownProp(optIn, 'eventTap')),
+      actual: describeEventTap(ownProp(nativeAgain, 'eventTap')),
       matchedCount: 0,
       totalReference: 0,
       totalCandidate: 0,
@@ -2598,13 +2375,10 @@ function missingGameResult({ gameId, regions, native, nativeAgain, optIn, optInA
       firstMismatch: null,
       mismatches: [],
     },
-    eventDeterminism: { pass: false, nativeDeterministic: false, optInDeterministic: false, agreementAgain: false },
+    eventDeterminism: { pass: false, nativeDeterministic: false },
   };
 }
 
-// Fail-closed result for a cyclic / over-deep snapshot tree: summarizes only
-// sanitized copies (root removed) so no recursive normalizer can overflow,
-// and forces every pass flag false.
 function sanitizeTraceForFailClosedSummary(trace) {
   if (!trace || typeof trace !== 'object' || Array.isArray(trace)) return trace;
   const steps = Array.isArray(trace.steps) ? trace.steps : null;
@@ -2621,21 +2395,17 @@ function sanitizeTraceForFailClosedSummary(trace) {
   };
 }
 
-function malformedTreeGameResult({ gameId, regions, native, nativeAgain, optIn, optInAgain, liveProbeFields, reason }) {
+function malformedTreeGameResult({ gameId, regions, native, nativeAgain, liveProbeFields, reason }) {
   const base = missingGameResult({
     gameId,
     regions,
     native: sanitizeTraceForFailClosedSummary(native),
     nativeAgain: sanitizeTraceForFailClosedSummary(nativeAgain),
-    optIn: sanitizeTraceForFailClosedSummary(optIn),
-    optInAgain: sanitizeTraceForFailClosedSummary(optInAgain),
     liveProbeFields,
   });
   const missingReasons = {
     native: armIncompleteReason(native),
     nativeAgain: armIncompleteReason(nativeAgain),
-    optIn: armIncompleteReason(optIn),
-    optInAgain: armIncompleteReason(optInAgain),
   };
   return deepFreeze(snapshotData({
     ...base,
@@ -2646,32 +2416,26 @@ function malformedTreeGameResult({ gameId, regions, native, nativeAgain, optIn, 
   }));
 }
 
-// Compare one game's four ABBA arm traces. All flags fail closed on missing
-// traces/steps, flowError, ANY step failure on ANY arm (ok=false, missing
-// snapshot, snapshot.error, settleError, seekError — even if all four arms
-// failed identically), failed opt-in install, bad/unusable/empty event taps,
-// or pageErrors (pageErrorsZero is part of p0Pass).
+// Compare one game's two native determinism passes. All flags fail closed
+// on missing traces/steps, flowError, ANY step failure on ANY arm, a
+// stale opt-in bundle in either pass, bad/unusable/empty event taps, or
+// pageErrors (pageErrorsZero is part of p0Pass).
 export function compareOptInGame(options = {}) {
   const opts = isObjectRecord(options) ? options : {};
   const gameId = String(ownProp(opts, 'gameId') ?? '');
   const native = ownProp(opts, 'native');
   const nativeAgain = ownProp(opts, 'nativeAgain');
-  const optIn = ownProp(opts, 'optIn');
-  const optInAgain = ownProp(opts, 'optInAgain');
   const ignoreRects = ownProp(opts, 'ignoreRects') === true;
   const liveProbeFieldsRaw = ownProp(opts, 'liveProbeFields');
   const liveProbeFields = liveProbeFieldsRaw !== undefined ? liveProbeFieldsRaw : LIVE_PROBE_FIELDS;
   const regionsRaw = ownProp(opts, 'ignoredDomRegions');
   const regions = regionsRaw !== undefined ? regionsRaw : getGameIgnoredDomRegions(gameId);
   const has = (t) => !!t && typeof t === 'object' && !Array.isArray(t);
-  if (!has(native) || !has(optIn)) {
-    return deepFreeze(snapshotData(missingGameResult({ gameId, regions, native, nativeAgain, optIn, optInAgain, liveProbeFields })));
+  if (!has(native) || !has(nativeAgain)) {
+    return deepFreeze(snapshotData(missingGameResult({ gameId, regions, native, nativeAgain, liveProbeFields })));
   }
   const meta = { caseId: gameId, maxDiffs: 16, ignoreRects, liveProbeFields, ignoredDomRegions: regions };
   const determinism = compareTraces(native, nativeAgain, meta);
-  const optInDeterminism = compareTraces(optIn, optInAgain, meta);
-  const agreement = compareTraces(native, optIn, meta);
-  const agreementAgain = compareTraces(native, optInAgain, meta);
   const flowOf = (t) => {
     if (!has(t)) return null;
     const f = ownProp(t, 'flowError');
@@ -2679,72 +2443,40 @@ export function compareOptInGame(options = {}) {
   };
   const nFlow = flowOf(native);
   const naFlow = flowOf(nativeAgain);
-  const oFlow = flowOf(optIn);
-  const oaFlow = flowOf(optInAgain);
   const flowDeterministic = nFlow === naFlow;
-  const optInFlowDeterministic = oFlow === oaFlow;
-  const flowAgreeing = nFlow === oFlow;
-  const flowAgreeingAgain = nFlow === oaFlow;
-  const verdictOptIn = traceOptInVerdict(optIn, ARM_OPTIN);
-  const verdictOptInAgain = traceOptInVerdict(optInAgain, ARM_OPTIN_AGAIN);
+  const verdictNative = traceOptInVerdict(native, ARM_NATIVE);
+  const verdictNativeAgain = traceOptInVerdict(nativeAgain, ARM_NATIVE_AGAIN);
   const missingReasons = {
     native: armIncompleteReason(native),
     nativeAgain: armIncompleteReason(nativeAgain),
-    optIn: armIncompleteReason(optIn),
-    optInAgain: armIncompleteReason(optInAgain),
   };
   const missingArms = Object.keys(missingReasons).filter((k) => missingReasons[k] !== null);
   const anyMissing = missingArms.length > 0;
-  const eventAgreement = compareEventTaps(ownProp(native, 'eventTap'), ownProp(optIn, 'eventTap'));
-  const eventAgreementAgain = compareEventTaps(ownProp(native, 'eventTap'), ownProp(optInAgain, 'eventTap'));
   const eventNativeDet = compareEventTaps(ownProp(native, 'eventTap'), ownProp(nativeAgain, 'eventTap'));
-  const eventOptInDet = compareEventTaps(ownProp(optIn, 'eventTap'), ownProp(optInAgain, 'eventTap'));
   const nativeDeterministic = determinism.matched && flowDeterministic && eventNativeDet.pass
     && missingReasons.native === null && missingReasons.nativeAgain === null;
-  const optInDeterministic = optInDeterminism.matched && optInFlowDeterministic && eventOptInDet.pass
-    && missingReasons.optIn === null && missingReasons.optInAgain === null;
-  const optInMatchesNative = agreement.matched && flowAgreeing && verdictOptIn.ok === true
-    && eventAgreement.pass && missingReasons.native === null && missingReasons.optIn === null;
-  const optInMatchesNativeAgain = agreementAgain.matched && flowAgreeingAgain && verdictOptInAgain.ok === true
-    && eventAgreementAgain.pass && missingReasons.native === null && missingReasons.optInAgain === null;
   const failures = {
     native: traceStepFailures(native),
     nativeAgain: traceStepFailures(nativeAgain),
-    optIn: traceStepFailures(optIn),
-    optInAgain: traceStepFailures(optInAgain),
   };
-  const nativeArmsClean = failures.native.total === 0 && failures.nativeAgain.total === 0;
-  const optInArmsClean = failures.optIn.total === 0 && failures.optInAgain.total === 0;
   const anyStepFailures = Object.values(failures).some((f) => f.total > 0);
-  const behaviorPass = nativeDeterministic && optInDeterministic && optInMatchesNative && optInMatchesNativeAgain
-    && !anyMissing && !anyStepFailures;
-  // Snapshot flags require clean arms: a failed/missing/snapshot.error step on
-  // either compared arm means the snapshot comparison is NOT valid evidence.
-  const snapshotDeterministic = determinism.matched && optInDeterminism.matched && nativeArmsClean && optInArmsClean;
-  const snapshotMatchesNative = agreement.matched && failures.native.total === 0 && failures.optIn.total === 0;
-  const snapshotMatchesNativeAgain = agreementAgain.matched && failures.native.total === 0 && failures.optInAgain.total === 0;
-  const snapshotTruncation = truncationSummary({ native, nativeAgain, optIn, optInAgain });
+  const staleBundlePresent = verdictNative.present === true || verdictNativeAgain.present === true;
+  const detectorOk = verdictNative.ok === true && verdictNativeAgain.ok === true;
+  const behaviorPass = nativeDeterministic && !anyMissing && !anyStepFailures && !staleBundlePresent && detectorOk;
+  const snapshotDeterministic = determinism.matched && failures.native.total === 0 && failures.nativeAgain.total === 0;
+  const snapshotTruncation = truncationSummary({ native, nativeAgain });
   const pageErrors = {
     native: pageErrorCount(native),
     nativeAgain: pageErrorCount(nativeAgain),
-    optIn: pageErrorCount(optIn),
-    optInAgain: pageErrorCount(optInAgain),
   };
-  const pageErrorsZero = !anyMissing && pageErrors.native === 0 && pageErrors.nativeAgain === 0
-    && pageErrors.optIn === 0 && pageErrors.optInAgain === 0;
+  const pageErrorsZero = !anyMissing && pageErrors.native === 0 && pageErrors.nativeAgain === 0;
   const p0Pass = behaviorPass && pageErrorsZero;
-  const firstDiffRaw = optInMatchesNative ? null : firstStepDiff(native, optIn, { ignoreRects, liveProbeFields, ignoredDomRegions: regions });
-  const firstNativeDiffRaw = nativeDeterministic ? null : firstStepDiff(native, nativeAgain, { ignoreRects, liveProbeFields, ignoredDomRegions: regions });
-  const firstOptInAgainDiffRaw = optInMatchesNativeAgain ? null : firstStepDiff(native, optInAgain, { ignoreRects, liveProbeFields, ignoredDomRegions: regions });
+  const firstDiffRaw = nativeDeterministic ? null : firstStepDiff(native, nativeAgain, { ignoreRects, liveProbeFields, ignoredDomRegions: regions });
   const result = {
     gameId,
     nativeDeterministic,
-    optInDeterministic,
-    optInMatchesNative,
-    optInMatchesNativeAgain,
     snapshotDeterministic,
-    snapshotMatchesNative,
-    snapshotMatchesNativeAgain,
+    detectorOk,
     behaviorPass,
     pageErrorsZero,
     p0Pass,
@@ -2752,53 +2484,37 @@ export function compareOptInGame(options = {}) {
     missingArms,
     missingReasons,
     determinismDiffs: determinism.diffs || [],
-    optInDeterminismDiffs: optInDeterminism.diffs || [],
-    agreementDiffs: agreement.diffs || [],
-    agreementAgainDiffs: agreementAgain.diffs || [],
     flowDeterministic,
-    optInFlowDeterministic,
-    flowAgreeing,
-    flowAgreeingAgain,
-    firstDivergentStep: tagStepDiff(firstDiffRaw, 'optInOk'),
-    firstNativeDivergentStep: tagStepDiff(firstNativeDiffRaw, 'nativeAgainOk'),
-    firstOptInAgainDivergentStep: tagStepDiff(firstOptInAgainDiffRaw, 'optInOk'),
+    firstDivergentStep: tagStepDiff(firstDiffRaw, 'nativeAgainOk'),
+    firstNativeDivergentStep: tagStepDiff(firstDiffRaw, 'nativeAgainOk'),
     summaries: {
       native: summarizeTrace(native, liveProbeFields),
       nativeAgain: summarizeTrace(nativeAgain, liveProbeFields),
-      optIn: summarizeTrace(optIn, liveProbeFields),
-      optInAgain: summarizeTrace(optInAgain, liveProbeFields),
     },
     failedSteps: {
       native: failedStepNames(native),
       nativeAgain: failedStepNames(nativeAgain),
-      optIn: failedStepNames(optIn),
-      optInAgain: failedStepNames(optInAgain),
     },
     pageErrors,
     consoleErrors: {
       native: consoleErrorCount(native),
       nativeAgain: consoleErrorCount(nativeAgain),
-      optIn: consoleErrorCount(optIn),
-      optInAgain: consoleErrorCount(optInAgain),
     },
-    flowErrors: { native: nFlow, nativeAgain: naFlow, optIn: oFlow, optInAgain: oaFlow },
+    flowErrors: { native: nFlow, nativeAgain: naFlow },
     stepFailures: failures,
     snapshotTruncation,
-    optInInstall: verdictOptIn,
-    optInInstallAgain: verdictOptInAgain,
-    optInStats: verdictOptIn.ok && verdictOptIn.installStatus === 'installed'
-      ? { tierCounts: verdictOptIn.tierCounts, fallbackEventsByReason: verdictOptIn.fallbackEventsByReason, stats: verdictOptIn.stats }
+    optInInstall: verdictNative,
+    optInInstallAgain: verdictNativeAgain,
+    optInStats: verdictNative.present === true
+      ? { tierCounts: verdictNative.tierCounts, fallbackEventsByReason: verdictNative.fallbackEventsByReason, stats: verdictNative.stats }
       : null,
-    optInStatsAgain: verdictOptInAgain.ok && verdictOptInAgain.installStatus === 'installed'
-      ? { tierCounts: verdictOptInAgain.tierCounts, fallbackEventsByReason: verdictOptInAgain.fallbackEventsByReason, stats: verdictOptInAgain.stats }
+    optInStatsAgain: verdictNativeAgain.present === true
+      ? { tierCounts: verdictNativeAgain.tierCounts, fallbackEventsByReason: verdictNativeAgain.fallbackEventsByReason, stats: verdictNativeAgain.stats }
       : null,
-    eventComparison: eventComparisonSummary(native, optIn),
-    eventComparisonAgain: eventComparisonSummary(native, optInAgain),
+    eventComparison: eventComparisonSummary(native, nativeAgain),
     eventDeterminism: {
-      pass: eventNativeDet.pass && eventOptInDet.pass,
+      pass: eventNativeDet.pass,
       nativeDeterministic: eventNativeDet.pass,
-      optInDeterministic: eventOptInDet.pass,
-      agreementAgain: eventAgreementAgain.pass,
     },
   };
   return deepFreeze(snapshotData(result));
@@ -2809,14 +2525,11 @@ function summarizeOptInPageErrors(gameResults) {
     const missingArms = Array.isArray(g.missingArms) ? g.missingArms.slice() : [];
     const missing = !!g.error || missingArms.length > 0;
     const armCount = (value) => (typeof value === 'number' && Number.isFinite(value) ? value : 0);
-    const total = armCount(g.pageErrors?.native) + armCount(g.pageErrors?.nativeAgain)
-      + armCount(g.pageErrors?.optIn) + armCount(g.pageErrors?.optInAgain);
+    const total = armCount(g.pageErrors?.native) + armCount(g.pageErrors?.nativeAgain);
     return {
       gameId: g.gameId,
       native: g.pageErrors?.native ?? null,
       nativeAgain: g.pageErrors?.nativeAgain ?? null,
-      optIn: g.pageErrors?.optIn ?? null,
-      optInAgain: g.pageErrors?.optInAgain ?? null,
       total,
       missing,
       missingArms,
@@ -2833,10 +2546,9 @@ function summarizeOptInPageErrors(gameResults) {
   };
 }
 
-// Build the P0 result section. `rawTraces` are traces produced by
-// runTrajectoryArm (or hand-built equivalents); arms are matched by
-// gameId::canonical(arm). Duplicate trace keys, missing arms and unusable
-// taps fail closed (ok=false). Returned report is a deep-frozen copy.
+// Build the P0 result section from two native determinism traces per game.
+// Duplicate trace keys, missing arms and unusable taps fail closed
+// (ok=false). Returned report is a deep-frozen copy.
 export function buildOptInP0Section(input = {}) {
   const spec = isObjectRecord(input) ? input : {};
   const gamesRaw = ownProp(spec, 'games');
@@ -2853,8 +2565,6 @@ export function buildOptInP0Section(input = {}) {
   const overrideRegionsRaw = ownProp(spec, 'ignoredDomRegions');
   let ignoredRegions = declaredRegions;
   if (Array.isArray(overrideRegionsRaw)) {
-    // Array shorthand applies the same region list to every swept game
-    // ([] disables every declared region; explicit override, honored verbatim).
     ignoredRegions = {};
     const listCopy = snapshotData(overrideRegionsRaw) || [];
     if (listCopy.length) for (const gameId of games) ignoredRegions[gameId] = snapshotData(listCopy);
@@ -2890,34 +2600,35 @@ export function buildOptInP0Section(input = {}) {
     byKey.set(key, trace);
   }
   const bundleInjectionRaw = ownProp(spec, 'bundleInjection');
-  const bundleInjection = bundleInjectionRaw !== undefined && isObjectRecord(bundleInjectionRaw)
+  const bundleInjectionProvided = bundleInjectionRaw !== undefined;
+  const bundleInjectionCopy = bundleInjectionProvided && isObjectRecord(bundleInjectionRaw)
     ? snapshotData(bundleInjectionRaw)
     : null;
-  // Fail-closed: the audit bundle must be EXPLICITLY reported as injected.
-  // A missing bundleInjection (or any other status) fails the whole section
-  // and forces every game's p0Pass false — there is no per-game green when
-  // the opt-in arm was not actually injected.
-  const bundleOk = bundleInjection !== null && bundleInjection.status === 'injected';
-  const bundleGateReason = bundleOk ? null : (bundleInjection === null
-    ? 'bundleInjection missing (must be { status: "injected" })'
-    : `bundleInjection status=${String(bundleInjection.status)} (must be "injected")`);
+  const bundleInjection = isObjectRecord(bundleInjectionCopy) ? bundleInjectionCopy : null;
+  // M155: there is no audit bundle to inject. The gate now requires the
+  // explicit absence marker { status: 'absent' } (or a missing field,
+  // treated as absent for backward compatibility with callers that never
+  // set it). Any other status — notably the retired 'injected' — and any
+  // present-but-malformed value (non-object, null, unreadable) fails the
+  // whole section closed.
+  const bundleOk = !bundleInjectionProvided
+    || (bundleInjection !== null && bundleInjection.status === 'absent');
+  const bundleGateReason = bundleOk ? null : (bundleInjection !== null
+    ? `bundleInjection status=${String(bundleInjection.status)} (must be "absent"; audit opt-in bundle retired in M155)`
+    : 'bundleInjection malformed (present but not a {status:"absent"} object; audit opt-in bundle retired in M155)');
   const gameResults = [];
   const nodeDiffResults = [];
   for (const gameId of games) {
     const native = byKey.get(`${gameId}::${ARM_NATIVE}`);
     const nativeAgain = byKey.get(`${gameId}::${ARM_NATIVE_AGAIN}`);
-    const optIn = byKey.get(`${gameId}::${ARM_OPTIN}`);
-    const optInAgain = byKey.get(`${gameId}::${ARM_OPTIN_AGAIN}`);
     const regions = Object.prototype.hasOwnProperty.call(ignoredRegions, gameId) ? ignoredRegions[gameId] : [];
-    const fatalTreeReason = fatalSnapshotTreeReason({ native, nativeAgain, optIn, optInAgain });
+    const fatalTreeReason = fatalSnapshotTreeReason({ native, nativeAgain });
     const result = fatalTreeReason !== null
       ? malformedTreeGameResult({
         gameId,
         regions,
         native,
         nativeAgain,
-        optIn,
-        optInAgain,
         liveProbeFields: effectiveLiveFields,
         reason: fatalTreeReason,
       })
@@ -2925,14 +2636,12 @@ export function buildOptInP0Section(input = {}) {
         gameId,
         native,
         nativeAgain,
-        optIn,
-        optInAgain,
         ignoreRects,
         liveProbeFields: effectiveLiveFields,
         ignoredDomRegions: regions,
       });
     const nodeDiff = measureSnapshotNodeDiff(
-      { native, nativeAgain, optIn, optInAgain },
+      { native, nativeAgain },
       { ignoredDomRegions: regions, includeRect: ignoreRects !== true },
     );
     nodeDiffResults.push({
@@ -2964,42 +2673,34 @@ export function buildOptInP0Section(input = {}) {
     games: gameResults.length,
     totalSteps,
     nativeDeterministicGames: gameResults.filter((g) => g.nativeDeterministic === true).length,
-    optInDeterministicGames: gameResults.filter((g) => g.optInDeterministic === true).length,
-    optInMatchedGames: gameResults.filter((g) => g.optInMatchesNative === true).length,
-    optInMatchedBothGames: gameResults.filter((g) => g.optInMatchesNative === true && g.optInMatchesNativeAgain === true).length,
-    optInInstalledGames: gameResults.filter((g) => g.optInInstall?.ok === true).length,
-    optInInstalledBothGames: gameResults.filter((g) => g.optInInstall?.ok === true && g.optInInstallAgain?.ok === true).length,
-    optInDeterministicEventGames: gameResults.filter((g) => g.eventDeterminism?.pass === true).length,
     eventMatchedGames: gameResults.filter((g) => g.eventComparison?.pass === true).length,
     behaviorPassedGames: gameResults.filter((g) => g.behaviorPass === true).length,
     stepFailureGames: gameResults.filter((g) => g.stepFailures && Object.values(g.stepFailures).some((f) => f && f.total > 0)).length,
     snapshotTruncatedGames: gameResults.filter((g) => g.snapshotTruncation?.anyTruncated === true).length,
     pageErrorsZeroGames: gameResults.filter((g) => g.pageErrorsZero === true).length,
     p0PassedGames: gameResults.filter((g) => g.p0Pass === true).length,
-    optInPageErrorsTotal: gameResults.reduce((acc, g) => acc + (g.pageErrors?.optIn || 0) + (g.pageErrors?.optInAgain || 0), 0),
     totalPageErrors: pageErrorSummary.totalPageErrors,
     allPageErrorsZero: pageErrorSummary.allZero,
-    allOptInMatched: gameResults.length > 0 && gameResults.every((g) => g.optInMatchesNative === true && g.optInMatchesNativeAgain === true),
     allNativeDeterministic: gameResults.length > 0 && gameResults.every((g) => g.nativeDeterministic === true),
-    allOptInDeterministic: gameResults.length > 0 && gameResults.every((g) => g.optInDeterministic === true),
-    allOptInInstalled: gameResults.length > 0 && gameResults.every((g) => g.optInInstall?.ok === true && g.optInInstallAgain?.ok === true),
     allEventsMatched: gameResults.length > 0 && gameResults.every((g) => g.eventComparison?.pass === true && g.eventDeterminism?.pass === true),
+    allDetectorOk: gameResults.length > 0 && gameResults.every((g) => g.detectorOk === true),
     allBehaviorPassed: gameResults.length > 0 && gameResults.every((g) => g.behaviorPass === true),
     allP0Passed: gameResults.length > 0 && gameResults.every((g) => g.p0Pass === true),
-    bundleInjected: bundleOk,
+    bundleInjected: false,
+    bundleAbsent: bundleOk,
     ignoredDomRegionsGames: Object.keys(ignoredRegions).length,
     duplicateTraceKeys: duplicateTraceKeys.slice(),
   };
   const snapshotCompared = gameResults.length;
   const projectionEvidenceOk = bundleOk && duplicateTraceKeys.length === 0;
   const snapshotPassed = projectionEvidenceOk
-    ? gameResults.filter((g) => g.snapshotMatchesNative === true && g.snapshotMatchesNativeAgain === true && g.snapshotDeterministic === true).length
+    ? gameResults.filter((g) => g.snapshotDeterministic === true).length
     : 0;
   const eventsCompared = gameResults.length;
   const eventsPassed = projectionEvidenceOk
-    ? gameResults.filter((g) => g.eventComparison?.pass === true && g.eventComparisonAgain?.pass === true && g.eventDeterminism?.pass === true).length
+    ? gameResults.filter((g) => g.eventComparison?.pass === true && g.eventDeterminism?.pass === true).length
     : 0;
-  const eventsTruncated = gameResults.filter((g) => g.eventComparison?.truncated === true || g.eventComparisonAgain?.truncated === true).length;
+  const eventsTruncated = gameResults.filter((g) => g.eventComparison?.truncated === true).length;
   const snapshotTruncationDetail = gameResults.map((g) => {
     const arms = g.snapshotTruncation?.arms || {};
     const pick = (key) => {
@@ -3017,7 +2718,7 @@ export function buildOptInP0Section(input = {}) {
       gameId: g.gameId,
       anyTruncated: g.snapshotTruncation?.anyTruncated === true,
       unmeasured: g.snapshotTruncation?.unmeasured === true,
-      arms: { native: pick('native'), nativeAgain: pick('nativeAgain'), optIn: pick('optIn'), optInAgain: pick('optInAgain') },
+      arms: { native: pick('native'), nativeAgain: pick('nativeAgain') },
     };
   });
   const snapshotTruncatedGames = snapshotTruncationDetail.filter((d) => d.anyTruncated).map((d) => d.gameId);
@@ -3091,7 +2792,7 @@ export function buildOptInP0Section(input = {}) {
     schemaVersion: OPTIN_P0_SCHEMA_VERSION,
     mission: 'M343',
     generatedAt: typeof generatedAtRaw === 'string' && generatedAtRaw ? generatedAtRaw : new Date().toISOString(),
-    graphNote: '同源码、同一 M310 声明式交互轨迹在原生 Chromium DOM（Oracle）与 audit opt-in 实验臂（原版页面 + 审计 bundle addInitScript 注入，不改游戏源码）双跑；ABBA 顺序（native→opt-in→opt-in-again→native-again），每臂独立 fresh context；对拍项为每步状态快照（strict 几何零容差，ignoreRects=false 默认）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序，dispatchEvent+监听器 tap 双臂对称安装，已安装但 0 条事件按 no-events fail-closed）、native 与 opt-in 双确定性自证、opt-in 安装与 tierCounts/fallbackEventsByReason 回读、pageErrors 逐臂归因。任一步骤 ok=false、快照缺失/snapshot.error、settleError 或 seekError（即使四臂同错同败）、事件 tap 缺失/截断/0 事件、bundleInjection 非显式 status="injected"、任一臂 pageErrors>0 均使 p0Pass/ok=false。非计时窗：不测 frameMs/wallToSettled，不构成 M2 性能硬门或正式门结论；formal gate 评估由 schema/evaluator 另行负责；p0Projection 为正式 schema 口径的投影：snapshot.onlyReference/onlyAdapted 按参考臂(native)与适配臂(opt-in/opt-in-again)每一步规范化快照节点集合差实测（缺失/不完整/步骤失败/畸形 trace 时 fail-closed 为未测量 null），truncated 从原始快照实测披露，pageErrors 仅 pageerror 计数且只覆盖本次 games；formalSchemaCompliant 由逐项缺项列表 formalSchemaGaps 判定（当前 pageErrors 只测 pageerror 计数，缺项非空，保持 false）。',
+    graphNote: '同源码、同一 M310 声明式交互轨迹在原生 Chromium DOM 双跑确定性（native/native-again，ABBA 两遍原生，每臂独立 fresh context）；对拍项为每步状态快照（strict 几何零容差，ignoreRects=false 默认）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序，dispatchEvent+监听器 tap 双臂对称安装，已安装但 0 条事件按 no-events fail-closed）。任一步骤 ok=false、快照缺失/snapshot.error、settleError 或 seekError（即使两臂同错同败）、事件 tap 缺失/截断/0 事件、残留 audit opt-in bundle 被检出或残留 bundle 检测器自身报错（detector-error）、任一臂 pageErrors>0 均使 p0Pass/ok=false。M155 起 audit opt-in 臂已退役（src/opt-in 删除、无 bundle；本节只测原生确定性，不冒充 audit 测量）。非计时窗：不测 frameMs/wallToSettled，不构成 M2 性能硬门或正式门结论；formal gate 评估由 schema/evaluator 另行负责；p0Projection 为正式 schema 口径的投影：snapshot.onlyReference/onlyAdapted 按两遍原生臂每一步规范化快照节点集合差实测（缺失/不完整/步骤失败/畸形 trace 时 fail-closed 为未测量 null），truncated 从原始快照实测披露，pageErrors 仅 pageerror 计数且只覆盖本次 games；formalSchemaCompliant 由逐项缺项列表 formalSchemaGaps 判定（当前 pageErrors 只测 pageerror 计数，缺项非空，保持 false）。',
     ignoreRects,
     ignoreLiveFields: !!(effectiveLiveFields && Object.keys(effectiveLiveFields).length),
     liveFieldNames: liveFieldNames(effectiveLiveFields),
@@ -3104,7 +2805,7 @@ export function buildOptInP0Section(input = {}) {
     environment: isObjectRecord(environmentRaw) ? snapshotData(environmentRaw) : {},
     p0Projection,
     stats,
-    ok: stats.allP0Passed && stats.allPageErrorsZero && stats.allOptInInstalled && duplicateTraceKeys.length === 0 && bundleOk,
+    ok: stats.allP0Passed && stats.allDetectorOk && stats.allPageErrorsZero && duplicateTraceKeys.length === 0 && bundleOk,
     gameResults,
   };
   return deepFreeze(snapshotData(report));
@@ -3134,7 +2835,7 @@ function renderFirstDiff(lines, label, diff) {
 export function renderOptInMarkdownReport(report) {
   const r = report && typeof report === 'object' ? report : {};
   const lines = [];
-  lines.push('# M2 真游戏 Chrome opt-in 实验臂双跑 P0 报告（M343）');
+  lines.push('# M2 真游戏 Chrome 原生确定性双跑 P0 报告（M343/M155）');
   lines.push('');
   lines.push(`- 生成时间：${r.generatedAt}`);
   lines.push(`- 口径：\`${r.schemaVersion}\`；ignoreRects=${r.ignoreRects === true ? 'true（几何不纳入比对）' : 'false（严格含几何）'}；ignoreLiveFields=${r.ignoreLiveFields === true ? `true（墙钟字段不纳入比对：${(r.liveFieldNames || []).join(', ')}；原始值保留在 trace 的 live 区）` : 'false'}`);
@@ -3143,30 +2844,30 @@ export function renderOptInMarkdownReport(report) {
     ? `- 已知随机 DOM 区域局部忽略（按游戏显式声明；只忽略所列节点的子子树且不纳入比对，节点本身/其余 DOM/probes 照常比对）：${regionNames.join('、')}`
     : '- 已知随机 DOM 区域局部忽略：无');
   if (r.bundleInjection) {
-    lines.push(`- 审计 bundle 注入：status=${mdCell(r.bundleInjection.status)}${r.bundleInjection.sha256 ? ` sha256=${mdCell(r.bundleInjection.sha256)}` : ''}${r.bundleInjection.bytes ? ` bytes=${r.bundleInjection.bytes}` : ''}${r.bundleInjection.status === 'injected' ? '' : '（非 injected → fail-closed，全部游戏 P0 未通过）'}`);
+    lines.push(`- audit bundle 状态：status=${mdCell(r.bundleInjection.status)}${r.bundleInjection.sha256 ? ` sha256=${mdCell(r.bundleInjection.sha256)}` : ''}${r.bundleInjection.bytes ? ` bytes=${r.bundleInjection.bytes}` : ''}${r.bundleInjection.status === 'absent' ? '（无 audit 臂，符合 M155 口径）' : '（非 absent → fail-closed，全部游戏 P0 未通过；audit opt-in 臂已退役）'}`);
+  } else if (r.bundleInjectionGate) {
+    lines.push(`- audit bundle 状态：bundleInjection 畸形（${mdCell(r.bundleInjectionGate)}）→ fail-closed；audit opt-in 臂已退役。`);
   } else {
-    lines.push('- 审计 bundle 注入：bundleInjection 未提供（必须显式 status="injected"，缺省 fail-closed，全部游戏 P0 未通过）');
+    lines.push('- audit bundle 状态：未提供 bundleInjection（视为 absent；M155 口径下无 audit 臂）。');
   }
   lines.push(`- 说明：${r.graphNote}`);
   lines.push(`- 环境：${mdCell(JSON.stringify(r.environment))}`);
   lines.push('');
   lines.push('## 总览');
   lines.push('');
-  lines.push('| 游戏 | 步数 | native 确定性 | opt-in 确定性 | opt-in 与 native 一致 | 事件序列一致 | opt-in 安装 | native pageErrors | opt-in pageErrors | P0 |');
-  lines.push('|---|---:|---|---|---|---|---|---:|---:|---|');
+  lines.push('| 游戏 | 步数 | native 确定性 | 事件序列一致 | native pageErrors | P0 |');
+  lines.push('|---|---:|---|---|---:|---|');
   for (const g of r.gameResults || []) {
-    const inst = g.optInInstall?.installStatus || '-';
-    lines.push(`| ${mdCell(g.gameId)} | ${g.summaries?.native?.steps ?? '-'} | ${g.nativeDeterministic ? '是' : '否'} | ${g.optInDeterministic ? '是' : '否'} | ${g.optInMatchesNative ? '是' : '否'} | ${g.eventComparison?.pass ? '是' : '否'} | ${mdCell(inst)} | ${g.pageErrors?.native ?? '-'} | ${g.pageErrors?.optIn ?? '-'} | ${g.p0Pass ? '通过' : '未通过'} |`);
+    const stale = g.optInInstall?.present === true || g.optInInstallAgain?.present === true;
+    lines.push(`| ${mdCell(g.gameId)} | ${g.summaries?.native?.steps ?? '-'} | ${g.nativeDeterministic ? '是' : '否'} | ${g.eventComparison?.pass ? '是' : '否'} | ${g.pageErrors?.native ?? '-'} | ${g.p0Pass ? '通过' : '未通过'}${stale ? '（检出残留 bundle）' : ''} |`);
   }
   lines.push('');
   const stats = r.stats || {};
   lines.push(`- 全部游戏 P0 通过：**${stats.allP0Passed ? '是' : '否'}**（${stats.p0PassedGames}/${stats.games} 款）`);
-  lines.push(`- opt-in 与 native 一致（两遍）：**${stats.allOptInMatched ? '是' : '否'}**（${stats.optInMatchedBothGames}/${stats.games} 款）`);
-  lines.push(`- native 双遍确定：**${stats.allNativeDeterministic ? '是' : '否'}**（${stats.nativeDeterministicGames}/${stats.games} 款）；opt-in 双遍确定：**${stats.allOptInDeterministic ? '是' : '否'}**（${stats.optInDeterministicGames}/${stats.games} 款）`);
-  lines.push(`- opt-in 安装（tierCounts + fallbackEventsByReason 回读有效）：**${stats.allOptInInstalled ? '是' : '否'}**（${stats.optInInstalledBothGames}/${stats.games} 款；未安装/统计无效的臂不计一致）`);
+  lines.push(`- native 双遍确定：**${stats.allNativeDeterministic ? '是' : '否'}**（${stats.nativeDeterministicGames}/${stats.games} 款）`);
   lines.push(`- 事件序列一致：**${stats.allEventsMatched ? '是' : '否'}**（${stats.eventMatchedGames}/${stats.games} 款）`);
-  lines.push(`- opt-in 臂 pageErrors 合计：${stats.optInPageErrorsTotal}；全部臂 pageErrors 合计：${stats.totalPageErrors ?? '-'}（pageerror=0 巡检：${stats.allPageErrorsZero ? '是（全部游戏全臂 0）' : '否（见各游戏行）'}）`);
-  lines.push(`- 步骤/快照失败：任一臂出现 ok=false / 快照缺失 / snapshot.error / settleError / seekError 即判 P0 未通过（即使四臂同错同败）；本次含步骤失败的游戏数：${stats.stepFailureGames ?? 0}/${stats.games}；含快照截断披露的游戏数：${stats.snapshotTruncatedGames ?? 0}/${stats.games}`);
+  lines.push(`- 全部臂 pageErrors 合计：${stats.totalPageErrors ?? '-'}（pageerror=0 巡检：${stats.allPageErrorsZero ? '是（全部游戏全臂 0）' : '否（见各游戏行）'}）`);
+  lines.push(`- 步骤/快照失败：任一臂出现 ok=false / 快照缺失 / snapshot.error / settleError / seekError 即判 P0 未通过（即使两臂同错同败）；本次含步骤失败的游戏数：${stats.stepFailureGames ?? 0}/${stats.games}；含快照截断披露的游戏数：${stats.snapshotTruncatedGames ?? 0}/${stats.games}`);
   const proj = r.p0Projection;
   if (proj && proj.snapshot) {
     lines.push(`- P0 投影：formalSchemaCompliant=${proj.formalSchemaCompliant === true}（formalSchemaGaps ${Array.isArray(proj.formalSchemaGaps) ? proj.formalSchemaGaps.length : 0} 项）；snapshot compared=${proj.snapshot.compared} passed=${proj.snapshot.passed} truncated=${proj.snapshot.truncated}（onlyReference=${proj.snapshot.onlyReference === null || proj.snapshot.onlyReference === undefined ? '未测量' : proj.snapshot.onlyReference} onlyAdapted=${proj.snapshot.onlyAdapted === null || proj.snapshot.onlyAdapted === undefined ? '未测量' : proj.snapshot.onlyAdapted}）；events compared=${proj.events?.compared ?? '-'} passed=${proj.events?.passed ?? '-'} truncated=${proj.events?.truncated ?? '-'}；pageErrors 仅 pageerror 计数、仅覆盖本次 games（${(proj.pageErrors?.gamesCovered || []).join(', ')}）`);
@@ -3180,10 +2881,10 @@ export function renderOptInMarkdownReport(report) {
     lines.push('');
     if (g.error) lines.push(`- 错误：${mdCell(g.error)}`);
     if (g.duplicateTraceError) lines.push(`- 重复 trace 键：${mdCell(g.duplicateTraceError)}`);
-    if (g.bundleInjected === false) lines.push(`- bundle 注入门：未通过（${mdCell(g.bundleInjectionGate || 'bundleInjection 非 injected')}）→ p0Pass=false`);
+    if (g.bundleInjected === false) lines.push(`- bundle 状态门：未通过（${mdCell(g.bundleInjectionGate || 'bundleInjection 非 absent')}）→ p0Pass=false`);
     const stepFailureParts = [];
     const sf = g.stepFailures || {};
-    for (const [key, label] of [['native', 'native'], ['nativeAgain', 'native-again'], ['optIn', 'opt-in'], ['optInAgain', 'opt-in-again']]) {
+    for (const [key, label] of [['native', 'native'], ['nativeAgain', 'native-again']]) {
       const f = sf[key];
       if (!f || f.total === 0) continue;
       const bits = [];
@@ -3199,8 +2900,6 @@ export function renderOptInMarkdownReport(report) {
     const failedParts = [
       failed.native?.length ? `native: ${failed.native.join(', ')}` : '',
       failed.nativeAgain?.length ? `native-again: ${failed.nativeAgain.join(', ')}` : '',
-      failed.optIn?.length ? `opt-in: ${failed.optIn.join(', ')}` : '',
-      failed.optInAgain?.length ? `opt-in-again: ${failed.optInAgain.join(', ')}` : '',
     ].filter(Boolean);
     const flowFailed = Object.entries(g.flowErrors || {}).filter(([, v]) => v).map(([k]) => k);
     if (failedParts.length) lines.push(`- 失败步骤（ok=false）：${mdCell(failedParts.join('；'))}`);
@@ -3210,18 +2909,19 @@ export function renderOptInMarkdownReport(report) {
       lines.push(`- 缺失/不完整臂：${g.missingArms.map((k) => `${k}(${reasons[k] || 'incomplete'})`).join(', ')}`);
     }
     if (!failedParts.length && !flowFailed.length && !g.missingArms?.length && !g.error) lines.push('- 失败步骤：无（全臂 ok=true）。');
-    lines.push(`- pageErrors：native=${g.pageErrors?.native ?? '-'}，native-again=${g.pageErrors?.nativeAgain ?? '-'}，opt-in=${g.pageErrors?.optIn ?? '-'}，opt-in-again=${g.pageErrors?.optInAgain ?? '-'}`);
+    lines.push(`- pageErrors：native=${g.pageErrors?.native ?? '-'}，native-again=${g.pageErrors?.nativeAgain ?? '-'}`);
     if (g.flowErrors?.native) lines.push(`- native flowError：${mdCell(g.flowErrors.native)}`);
-    if (g.flowErrors?.optIn) lines.push(`- opt-in flowError：${mdCell(g.flowErrors.optIn)}`);
     const inst = g.optInInstall;
-    if (inst) {
-      lines.push(`- opt-in 安装状态：status=${mdCell(inst.installStatus)} ok=${inst.ok === true}${inst.installError ? ` installError=${mdCell(inst.installError)}` : ''}${inst.problems?.length ? ` problems=${mdCell(inst.problems.join(', '))}` : ''}`);
+    const instAgain = g.optInInstallAgain;
+    if (inst || instAgain) {
+      const fmt = (v) => (v ? `present=${v.present === true} status=${mdCell(v.installStatus)}${v.installError ? ` installError=${mdCell(v.installError)}` : ''}` : 'missing');
+      lines.push(`- 残留 bundle 检出：native[${fmt(inst)}] native-again[${fmt(instAgain)}]`);
     }
-    if (g.optInStats) {
-      lines.push(`- opt-in tierCounts：${mdCell(JSON.stringify(g.optInStats.tierCounts))}`);
-      lines.push(`- opt-in fallbackEventsByReason：${mdCell(JSON.stringify(g.optInStats.fallbackEventsByReason))}`);
-    } else {
-      lines.push('- opt-in tierCounts/fallbackEventsByReason：无（未安装或统计无效，该臂不计一致）。');
+    for (const [label, stats] of [['native', g.optInStats], ['native-again', g.optInStatsAgain]]) {
+      if (stats) {
+        lines.push(`- 残留 bundle tierCounts（仅披露，${label}）：${mdCell(JSON.stringify(stats.tierCounts))}`);
+        lines.push(`- 残留 bundle fallbackEventsByReason（仅披露，${label}）：${mdCell(JSON.stringify(stats.fallbackEventsByReason))}`);
+      }
     }
     const ev = g.eventComparison;
     if (ev) {
@@ -3229,10 +2929,9 @@ export function renderOptInMarkdownReport(report) {
       if (ev.firstMismatch) lines.push(`  - 首个事件分歧：${mdCell(JSON.stringify(ev.firstMismatch).slice(0, 300))}`);
     }
     renderFirstDiff(lines, 'native 确定性首个分歧步骤', g.firstNativeDivergentStep);
-    renderFirstDiff(lines, '首个 opt-in 分歧步骤', g.firstDivergentStep);
     lines.push('');
   }
-  lines.push('> 证据分层：本报告为本地 Chrome 可注入驱动的 opt-in 实验臂双跑 P0 参考节（非正式计时窗，不测 frameMs/wallToSettled，不作 M2 性能硬门/正式门结论）。比较项为每步可观察状态（屏幕可见性、计数、文本、dataset/属性、checked/disabled、几何；ignoreRects=true 时几何不纳入；ignoreLiveFields=true 时按游戏声明的墙钟计时文本字段移入 trace 的 live 区，不纳入比对）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序；dispatchEvent 显式派发 + addEventListener 监听器调用，双臂对称安装）、native 与 opt-in 双确定性自证、opt-in 安装回读（tierCounts 与 fallbackEventsByReason 均须为真实有效非负整数计数，缺失即 fail-closed）与 pageErrors 逐臂归因；任何 trace 缺失、臂未完成、任一步骤 ok=false、快照缺失或 snapshot.error、settleError/seekError、事件 tap 缺失/截断/0 事件（no-events）、bundleInjection 非显式 status="injected" 或 pageErrors>0 均判未通过。p0Projection 的 snapshot.onlyReference/onlyAdapted 按参考臂(native)与适配臂(opt-in/opt-in-again)每一步规范化快照节点集合差实测（缺失/不完整/步骤失败/畸形 trace 时 fail-closed 为未测量 null）；snapshot.truncated 从原始快照实测披露；pageErrors 仅 pageerror 计数且只覆盖本次 games（nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量）；formalSchemaCompliant 仅在逐项缺项列表 formalSchemaGaps 为空时为 true。');
+  lines.push('> 证据分层：本报告为本地 Chrome 可注入驱动的原生确定性双跑 P0 参考节（M155 起无 audit opt-in 臂；非正式计时窗，不测 frameMs/wallToSettled，不作 M2 性能硬门/正式门结论）。比较项为每步可观察状态（屏幕可见性、计数、文本、dataset/属性、checked/disabled、几何；ignoreRects=true 时几何不纳入；墙钟计时文本字段按游戏声明移入 live 区不纳入比对）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序；dispatchEvent 显式派发 + addEventListener 监听器调用，双臂对称安装）、残留 bundle 检出与 pageErrors 逐臂归因；任何 trace 缺失、臂未完成、任一步骤 ok=false、快照缺失或 snapshot.error、settleError/seekError、事件 tap 缺失/截断/0 事件（no-events）、残留 bundle 被检出或 pageErrors>0 均判未通过。p0Projection 的 snapshot.onlyReference/onlyAdapted 按两遍原生臂每一步规范化快照节点集合差实测（缺失/不完整/步骤失败/畸形 trace 时 fail-closed 为未测量 null）；snapshot.truncated 从原始快照实测披露；pageErrors 仅 pageerror 计数且只覆盖本次 games（nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量）；formalSchemaCompliant 仅在逐项缺项列表 formalSchemaGaps 为空时为 true。');
   lines.push('');
   return lines.join('\n');
 }

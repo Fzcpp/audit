@@ -1734,7 +1734,7 @@ function validateP0ArmReport(raw, ctx, errors) {
       if (games !== null && stats.games !== games.length) {
         addError(errors, 'p0-claim-mismatch', 'p0.stats.games', `p0.stats.games=${describe(stats.games)} 与 games.length=${games.length} 不一致`);
       }
-      for (const key of ['allP0Passed', 'allPageErrorsZero', 'allOptInInstalled', 'allBehaviorPassed', 'allEventsMatched', 'allOptInMatched', 'allNativeDeterministic', 'allOptInDeterministic', 'bundleInjected']) {
+      for (const key of ['allP0Passed', 'allPageErrorsZero', 'allBehaviorPassed', 'allEventsMatched', 'allNativeDeterministic', 'bundleAbsent']) {
         const f = ownField(stats, key);
         if (!f.present || f.value !== true) {
           addError(errors, 'p0-claim-mismatch', `p0.stats.${key}`, `p0 报告 ok=true 但 stats.${key}=${describe(f.present ? f.value : undefined)}（必须为 true）`);
@@ -1747,7 +1747,7 @@ function validateP0ArmReport(raw, ctx, errors) {
           }
         }
       }
-      for (const key of ['totalPageErrors', 'optInPageErrorsTotal']) {
+      for (const key of ['totalPageErrors']) {
         if (stats[key] !== 0) {
           addError(errors, 'p0-claim-mismatch', `p0.stats.${key}`, `p0 报告 ok=true 但 stats.${key}=${describe(stats[key])} 必须为 0`);
         }
@@ -1782,8 +1782,8 @@ function validateP0ArmReport(raw, ctx, errors) {
   }
   if (ownField(raw, 'bundleInjection').present) {
     const bi = raw.bundleInjection;
-    if (!isPlainObject(bi) || bi.status !== 'injected') {
-      addError(errors, 'p0-claim-mismatch', 'p0.bundleInjection.status', `p0 报告 ok=true 但 bundleInjection.status=${describe(isPlainObject(bi) ? bi.status : bi)}（必须为 "injected"）`);
+    if (!isPlainObject(bi) || bi.status !== 'absent') {
+      addError(errors, 'p0-claim-mismatch', 'p0.bundleInjection.status', `p0 报告 ok=true 但 bundleInjection.status=${describe(isPlainObject(bi) ? bi.status : bi)}（必须为 "absent"；M155 起无 audit opt-in 臂）`);
     }
   }
 

@@ -70,14 +70,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 const LOCAL_RUN_PATH = path.join(AUDIT_ROOT, 'tools', 'm2', 'local-dual-run.mjs');
 const BUNDLE = 'globalThis.__auditOptinReadback = () => ({ installed: true, tierCounts: { l1: 1 }, fallbackEventsByReason: { OTHER: 0 } });';
-const SCHEDULE = Object.freeze(['native', 'opt-in', 'opt-in-again', 'native-again']);
+const SCHEDULE = Object.freeze(['native', 'native-again']);
 const ARM_FAILED_STEP_KEY = Object.freeze({
   native: 'native',
-  'opt-in': 'optIn',
-  'opt-in-again': 'optInAgain',
   'native-again': 'nativeAgain',
 });
-const FAILED_STEP_KEYS = Object.freeze(['native', 'nativeAgain', 'optIn', 'optInAgain']);
+const FAILED_STEP_KEYS = Object.freeze(['native', 'nativeAgain']);
 
 // ---------------------------------------------------------------------------
 // Playwright-shaped fake browser (fresh context per arm; no Chrome launched)
@@ -118,17 +116,8 @@ function createFakeWorld(config = {}) {
       error: null,
     };
   }
-  function defaultReadback(runInfo) {
-    if (runInfo.arm === 'opt-in' || runInfo.arm === 'opt-in-again') {
-      return {
-        installed: true,
-        installError: null,
-        tierCounts: { l1: 2, l2: 0, l3: 0, kernelSteps: 0 },
-        fallbackEventsByReason: { BRIDGE_REJECT: 0, CIRCUIT_OPEN: 0 },
-        stats: { l1Writes: 2 },
-      };
-    }
-    return { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
+  function defaultReadback() {
+    return { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
   }
   function makePage(runInfo) {
     const page = {
@@ -242,7 +231,7 @@ function createFakeWorld(config = {}) {
 
 function pagesForGame(world, gameId) {
   const list = world.perGame.get(gameId) || [];
-  assert.deepEqual(list.map((r) => r.arm), SCHEDULE, `${gameId} must run strict ABBA order`);
+  assert.deepEqual(list.map((r) => r.arm), SCHEDULE, `${gameId} must run native/native-again determinism order`);
   return list.map((runInfo) => {
     const context = world.contexts[runInfo.contextId - 1];
     assert.ok(context && context.pages.length === 1, `expected one page for ${gameId}/${runInfo.arm}`);
@@ -430,9 +419,9 @@ test('M392 runLocalDualRun default specs run sweep-safe steps for clash-royale/b
   assert.equal(report.p0.stats.games, 3);
   assert.equal(report.p0.stats.p0PassedGames, 3);
   assert.equal(report.p0.stats.allPageErrorsZero, true);
-  assert.equal(world.contexts.length, 12, '3 games x 4 ABBA arms, fresh context per arm');
+  assert.equal(world.contexts.length, 6, '3 games x 2 native passes, fresh context per arm');
   assert.equal(world.contexts.every((c) => c.closed === true), true, 'every fake context closed');
-  assert.equal(world.runs.length, 12);
+  assert.equal(world.runs.length, 6);
   assert.equal(Object.prototype.hasOwnProperty.call(report, 'formal'), false, 'default path stays M310-shaped (no formal section)');
   assert.equal(Object.prototype.hasOwnProperty.call(report.environment, 'trajectorySource'), false, 'default path stays M310-shaped (no environment.trajectorySource)');
   assert.equal(world.browserClosed, false, 'injected browser is never closed by the runner');

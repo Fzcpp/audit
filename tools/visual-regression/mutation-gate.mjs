@@ -5,10 +5,9 @@
  * 对每款目标游戏在真实 Chrome 里先跑未变异基线（要求目标硬检查为绿，否则判
  * vacuousBaseline，绝不把基线本来就红的项算作抓到变异），再在全新 browser context
  * 注入对应真实缺陷变异（不改 checks.mjs、不放宽任何阈值），要求：
- * AIR1 专属四项（air1-no-ready/air1-renderedtext-missing/air1-fabricated/air1-blank-canvas）
- * 只在 kind='air1-webgl2' 页有意义：overlay 基线必然 vacuousBaseline 如实登记，
- * 不拿 overlay 冒充 AIR1 抓获；AIR1 页跑旧 overlay spec 时 baseline 的 AIR1 门
- * 以主门同口径判定（collectAuditCase 按 adapterKind 分流，见 CONTRACT.md §6）。
+ * 全部变异只在 kind='air1-webgl2' 页有意义（唯一受支持 adapter）：基线必须是
+ * air1 且目标检查为绿才算非空洞；missing-adapter 基线一律 vacuousBaseline
+ * 如实登记，绝不拿非 AIR1 页冒充抓获（collectAuditCase 与主门同口径，见 CONTRACT.md §2）。
  *   - 变异后目标检查 checks[targetCheck] === false（degraded 特判 checks.degraded===true）；
  *   - 变异后门整体判定 evaluation.pass === false；
  *   - 变异确实已施加（window.__mutationApplied === true，flow 为脚本已注入）。
@@ -37,25 +36,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   DEFAULT_GATE_THRESHOLDS,
   resolveGateThresholds,
-  computeRecall,
-  findFabricatedTexts,
-  countTextOverlaps,
-  computeMaskedPaintDiff,
-  findFlatTextRegions,
-  countDuplicateRenderedTexts,
   evaluateCaseGate,
 } from './checks.mjs';
 import { FLOW_CASES } from './flow-cases.mjs';
 import {
   GateCliError,
   collectVisibleTextsInPage,
-  collectAuditSnapshotInPage,
-  mergeAuditSnapshot,
-  hideOriginalCanvasesForUiShotInPage,
-  restoreOriginalCanvasesAfterUiShotInPage,
-  collectAuditBadgeRectInPage,
-  collectAuditBadgeClickableInPage,
-  buildUiPixelMaskRects,
   installDeterministicRandom,
   resolveOriginalEntryRel,
   resolveAuditEntryRel,
@@ -66,7 +52,6 @@ import {
   findSlotsDir,
   resolveChromeExecutable,
   loadPlaywrightAndPng,
-  runGameFlow,
   runAir1GameFlow,
 } from './main-screen-gate.mjs';
 import {
@@ -98,63 +83,45 @@ export const SETTLE_EXTRA_MS = 600;
 export const MUTATION_SPECS = Object.freeze([
   Object.freeze({
     id: 'missing-texts',
-    title: '删除部分可见文本（renderedText 移除 + DOM 隐藏）',
+    title: '删除部分可见文本（renderedText 移除）',
     targetCheck: 'recallPass',
     scope: 'case',
+    adapterKind: 'air1',
   }),
   Object.freeze({
     id: 'fabricated-label',
     title: '注入原版不存在的 WebGL 占位文本',
     targetCheck: 'fabricatedPass',
     scope: 'case',
+    adapterKind: 'air1',
   }),
   Object.freeze({
     id: 'overlap-pair',
     title: '注入高交叠比且中心距达标的重叠文本对',
     targetCheck: 'overlapPass',
     scope: 'case',
-  }),
-  Object.freeze({
-    id: 'large-color-blob',
-    title: '大面积异色遮挡块（paintRatio 超上限）',
-    targetCheck: 'paintPass',
-    scope: 'case',
-  }),
-  Object.freeze({
-    id: 'localized-blob',
-    title: '局部高连通异色块（面积占比低但 blobMax 超限）',
-    targetCheck: 'blobPass',
-    scope: 'case',
-  }),
-  Object.freeze({
-    id: 'area-mask-gaming',
-    title: '放大审计徽标使像素掩码吞掉 >50% 视口',
-    targetCheck: 'areaPass',
-    scope: 'case',
-  }),
-  Object.freeze({
-    id: 'degraded-snapshot',
-    title: '破坏 __auditAdapter.renderedText 契约触发降级快照',
-    targetCheck: 'degraded',
-    scope: 'case',
-  }),
-  Object.freeze({
-    id: 'flat-box-over-text',
-    title: '纯色块盖住可见文字但保留 renderedText',
-    targetCheck: 'textInkPass',
-    scope: 'case',
+    adapterKind: 'air1',
   }),
   Object.freeze({
     id: 'duplicate-rendered-item',
     title: '同一字符串以两份重叠矩形上报/双画',
     targetCheck: 'duplicateTextPass',
     scope: 'case',
+    adapterKind: 'air1',
   }),
   Object.freeze({
-    id: 'badge-occluded-by-layer',
-    title: '高层遮罩拦截浮标切回原版点击',
-    targetCheck: 'badgePass',
+    id: 'degraded-snapshot',
+    title: '破坏 __auditAdapter.renderedText 契约触发降级快照',
+    targetCheck: 'degraded',
     scope: 'case',
+    adapterKind: 'air1',
+  }),
+  Object.freeze({
+    id: 'large-color-blob',
+    title: '大面积异色遮挡块（整页 tol24 差异超限）',
+    targetCheck: 'air1PixelPass',
+    scope: 'case',
+    adapterKind: 'air1',
   }),
   Object.freeze({
     id: 'flow-click-blocked',
@@ -162,11 +129,7 @@ export const MUTATION_SPECS = Object.freeze([
     targetCheck: 'flowPass',
     scope: 'flow',
   }),
-  // ---- AIR1 专属负例（kind=air1-webgl2 路径；旧 overlay 负例全部保留在上）----
-  // 浏览器 harness 里这四项变异脚本在 AIR1 页仅靠改写 __auditAdapter/dataset/渲染
-  // 即可施加（不依赖 DOM，Harness 与主门同用 collectAir1SnapshotInPage 口径）；
-  // overlay 页跑到 AIR1 spec 时 baseline 必然先红（adapterKind!=='air1'）→ vacuous，
-  // 属预期如实登记（主门在 overlay 页不读 AIR1 门，变异门也不得拿 overlay 基线冒充）。
+  // ---- AIR1 专属负例（kind=air1-webgl2 唯一路径）----
   Object.freeze({
     id: 'air1-no-ready',
     title: 'AIR1：ready 恒 false/dataset 非 ready → air1BootPass 红',
@@ -197,10 +160,11 @@ export const MUTATION_SPECS = Object.freeze([
   }),
 ]);
 
+
 const SPEC_BY_ID = new Map(MUTATION_SPECS.map((s) => [s.id, s]));
 const CASE_TARGET_CHECKS = new Set([
-  'recallPass', 'fabricatedPass', 'overlapPass', 'areaPass', 'paintPass', 'blobPass',
-  'textInkPass', 'duplicateTextPass', 'badgePass',
+  'recallPass', 'fabricatedPass', 'overlapPass', 'duplicateTextPass',
+  'air1BootPass', 'air1TextPass', 'air1PixelPass',
 ]);
 void CASE_TARGET_CHECKS;
 
@@ -279,9 +243,9 @@ export function assessCaseMutation(spec, baseline, mutated) {
 
   let baselineTargetPass = false;
   let mutatedTargetPass = false;
-  if (spec && spec.adapterKind === 'air1') {
-    // AIR1 专属：基线必须先是 air1 且目标检查为绿，变异后目标检查为红才算抓到；
-    // overlay 基线（无 air1BootPass 等键）一律 vacuousBaseline，如实登记不冒充。
+  if (spec && spec.adapterKind === 'air1' && targetCheck !== 'degraded') {
+    // 基线必须先是 air1 且目标检查为绿，变异后目标检查为红才算抓到；
+    // missing-adapter 基线（adapterKind!=='air1'）一律 vacuousBaseline，如实登记不冒充。
     baselineTargetPass = baseOk
       && baseline.metrics && baseline.metrics.adapterKind === 'air1'
       && baseline.evaluation.checks && baseline.evaluation.checks[targetCheck] === true;
@@ -290,9 +254,11 @@ export function assessCaseMutation(spec, baseline, mutated) {
       && mutated.evaluation.checks && mutated.evaluation.checks[targetCheck] === false;
   } else if (targetCheck === 'degraded') {
     baselineTargetPass = baseOk
+      && baseline.metrics.adapterKind === 'air1'
       && baseline.metrics.degradedSnapshot === false
       && baseline.evaluation.checks.recallPass === true;
     mutatedTargetPass = mutOk
+      && mutated.metrics.adapterKind === 'air1'
       && mutated.metrics.degradedSnapshot === true
       && mutated.evaluation.checks.degraded === true;
   } else {
@@ -326,8 +292,8 @@ export function assessCaseMutation(spec, baseline, mutated) {
     ok: caught,
     ...(baselineRunError ? { baselineError: String(baselineRunError) } : {}),
     ...(mutatedRunError ? { mutatedError: String(mutatedRunError) } : {}),
-    ...(targetCheck === 'paintPass' || (mutOk && typeof mutated.evaluation.checks.paintPass === 'boolean')
-      ? { paintPassStillTrue: Boolean(mutOk && mutated.evaluation.checks.paintPass === true) } : {}),
+    ...(targetCheck === 'air1PixelPass' || (mutOk && typeof mutated.evaluation.checks.air1PixelPass === 'boolean')
+      ? { air1PixelPassStillTrue: Boolean(mutOk && mutated.evaluation.checks.air1PixelPass === true) } : {}),
   };
 }
 
@@ -408,25 +374,6 @@ function pageMutationMain(mutId) {
       }
     }, 100);
     return timer;
-  }
-
-  function findDomParentsForTexts(targetTexts) {
-    var parents = [];
-    if (!document.body) return parents;
-    var wanted = {};
-    for (var i = 0; i < targetTexts.length; i += 1) {
-      wanted[String(targetTexts[i]).replace(/\s+/g, ' ').trim()] = true;
-    }
-    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
-    var node;
-    while ((node = walker.nextNode())) {
-      var norm = String(node.nodeValue || '').replace(/\s+/g, ' ').trim();
-      if (!norm || !wanted[norm]) continue;
-      var p = node.parentElement;
-      if (!p || p.id === 'audit-ui-badge') continue;
-      if (parents.indexOf(p) === -1) parents.push(p);
-    }
-    return parents;
   }
 
   function insertFixedBlob(id, leftPct, topPct, widthPct, heightPct) {
@@ -532,11 +479,8 @@ function pageMutationMain(mutId) {
     return;
   }
 
-  if (mutId === 'large-color-blob' || mutId === 'localized-blob') {
-    var place = function () {
-      if (mutId === 'large-color-blob') insertFixedBlob('__mut_blob_big', 8, 8, 42, 42);
-      else insertFixedBlob('__mut_blob_local', 10, 10, 20, 20);
-    };
+  if (mutId === 'large-color-blob') {
+    var place = function () { insertFixedBlob('__mut_blob_big', 8, 8, 42, 42); };
     place();
     setInterval(place, 100);
     window.__mutationApplied = true;
@@ -609,13 +553,6 @@ function pageMutationMain(mutId) {
         if (!item || typeof item.text !== 'string') return true;
         return !drop[item.text.replace(/\s+/g, ' ').trim()];
       });
-      var parents = findDomParentsForTexts(toRemove);
-      for (var p = 0; p < parents.length; p += 1) {
-        var st = parents[p].style;
-        if (st.getPropertyValue('visibility') !== 'hidden' || st.getPropertyPriority('visibility') !== 'important') {
-          st.setProperty('visibility', 'hidden', 'important');
-        }
-      }
       window.__mutRemovedCount = toRemove.length;
       return adapter;
     }, function () {
@@ -676,88 +613,6 @@ function pageMutationMain(mutId) {
     return;
   }
 
-  if (mutId === 'area-mask-gaming') {
-    startIntervalGuard(function () {
-      var badge = document.getElementById('audit-ui-badge');
-      if (badge) {
-        badge.style.position = 'fixed';
-        badge.style.left = '5vw';
-        badge.style.top = '5vh';
-        badge.style.width = '90vw';
-        badge.style.height = '90vh';
-        badge.style.right = 'auto';
-        badge.style.bottom = 'auto';
-        badge.style.transform = 'none';
-        badge.style.maxWidth = 'none';
-        badge.style.maxHeight = 'none';
-        window.__mutAreaMethod = 'dom-badge-rect';
-      } else {
-        window.__mutAreaMethod = 'synthetic-badge-rect';
-      }
-      window.__mutAreaApplied = true;
-    }, 600);
-    return;
-  }
-
-  if (mutId === 'flat-box-over-text') {
-    var coverRect = null;
-    var coverBg = 'rgb(30,36,30)';
-    var ensureFlatCover = function () {
-      if (!coverRect) {
-        var ad = window.__auditAdapter;
-        var list = ad && Array.isArray(ad.renderedText) ? ad.renderedText : [];
-        var want = [];
-        for (var i = 0; i < list.length; i += 1) {
-          var it = list[i];
-          if (!it || it.occluded === true) continue;
-          var r = it.rect;
-          if (!Array.isArray(r) || !(r[2] >= 40 && r[3] >= 16)) continue;
-          var t = String(it.text || '').replace(/\s+/g, '');
-          if (t.length < 2) continue;
-          want.push({ text: t, top: r[1], w: r[2] });
-        }
-        want.sort(function (a, b) { return (a.top - b.top) || (b.w - a.w); });
-        if (!want.length || !document.body) return;
-        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
-        var best = null;
-        var node;
-        while ((node = walker.nextNode())) {
-          var norm = String(node.nodeValue || '').replace(/\s+/g, '');
-          if (!norm) continue;
-          for (var j = 0; j < want.length; j += 1) {
-            if (norm === want[j].text) {
-              var cand = { node: node, rank: j };
-              if (!best || cand.rank < best.rank) best = cand;
-              break;
-            }
-          }
-        }
-        if (!best) return;
-        var p = best.node.parentElement;
-        var rg = document.createRange();
-        rg.selectNodeContents(best.node);
-        var rr = rg.getBoundingClientRect();
-        if (!(rr.width >= 8 && rr.height >= 8 && rr.width * rr.height <= 40000)) return;
-        coverRect = [rr.left, rr.top, rr.width, rr.height];
-        window.__mutFlatCoverRect = coverRect.slice();
-        window.__mutFlatCoverBg = coverBg;
-      }
-      if (!document.body) return;
-      var div = document.getElementById('__mut_flat_cover');
-      if (!div) {
-        div = document.createElement('div');
-        div.id = '__mut_flat_cover';
-        div.style.cssText = 'position:fixed;left:' + coverRect[0] + 'px;top:' + coverRect[1] + 'px;width:' + coverRect[2] + 'px;height:' + coverRect[3]
-          + 'px;background:' + coverBg + ';z-index:2147483640;pointer-events:none;';
-        document.body.appendChild(div);
-      }
-      window.__mutationApplied = true;
-    };
-    ensureFlatCover();
-    setInterval(ensureFlatCover, 100);
-    return;
-  }
-
   if (mutId === 'duplicate-rendered-item') {
     wrapAdapterPublication(function (adapter) {
       if (!adapter || typeof adapter !== 'object' || !Array.isArray(adapter.renderedText)) return adapter;
@@ -795,33 +650,21 @@ function pageMutationMain(mutId) {
     return;
   }
 
-  if (mutId === 'badge-occluded-by-layer') {
-    var ensureBadgeCover = function () {
-      if (!document.body) return;
-      var div = document.getElementById('__mut_badge_cover');
-      if (!div) {
-        div = document.createElement('div');
-        div.id = '__mut_badge_cover';
-        div.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;z-index:2147483646;background:rgba(0,0,0,0.01);pointer-events:auto;';
-        document.body.appendChild(div);
-      }
-      window.__mutationApplied = true;
-    };
-    ensureBadgeCover();
-    setInterval(ensureBadgeCover, 50);
-    return;
-  }
-
   if (mutId === 'degraded-snapshot') {
-    var degradedObj = {
-      ready: true,
-      renderedText: null,
-      drawnTextRuns: null,
-      textRuns: null,
-      drawnTexts: null,
-    };
-    wrapAdapterPublication(function () {
-      return degradedObj;
+    // Preserve the AIR1 adapter identity (kind + schema) so the page is still
+    // classified as air1-webgl2 and the gate reaches its degraded-snapshot
+    // check; only the renderedText contract is broken (null -> degraded).
+    wrapAdapterPublication(function (adapter) {
+      var base = adapter && typeof adapter === 'object' ? adapter : {};
+      return {
+        kind: typeof base.kind === 'string' ? base.kind : 'air1-webgl2',
+        schema: typeof base.schema === 'string' ? base.schema : 'audit-air1-adapter/1',
+        ready: true,
+        renderedText: null,
+        drawnTextRuns: null,
+        textRuns: null,
+        drawnTexts: null,
+      };
     }, null);
     window.__mutDegradedInstalled = true;
     return;
@@ -974,15 +817,6 @@ export function startMutationServer(siteRoot) {
 
 // ---------------------------------------------------------------------------
 // 浏览器采集（与 main-screen-gate.mjs 1026–1104 同口径，每个 context 独立并关闭）
-async function captureUiScreenshot(page) {
-  await page.evaluate(hideOriginalCanvasesForUiShotInPage);
-  try {
-    return await page.screenshot({ type: 'png' });
-  } finally {
-    await page.evaluate(restoreOriginalCanvasesAfterUiShotInPage);
-  }
-}
-
 async function collectOriginalForGame(browser, { baseUrl, siteRoot, gameId, PNG }) {
   const entryRel = resolveOriginalEntryRel(siteRoot, gameId);
   if (!entryRel) {
@@ -1001,8 +835,6 @@ async function collectOriginalForGame(browser, { baseUrl, siteRoot, gameId, PNG 
     const snapshot = await page.evaluate(collectVisibleTextsInPage);
     const fullShotBuf = await page.screenshot({ type: 'png' });
     const fullPng = PNG.sync.read(fullShotBuf);
-    const uiShotBuf = await captureUiScreenshot(page);
-    const png = PNG.sync.read(uiShotBuf);
     const sourceTexts = (snapshot.texts || [])
       .map((t) => ({ text: String((t && t.text) || '').replace(/\s+/g, ' ').trim(), rect: t && t.rect ? t.rect : null }))
       .filter((t) => t.text);
@@ -1010,10 +842,8 @@ async function collectOriginalForGame(browser, { baseUrl, siteRoot, gameId, PNG 
       originalUrl,
       sourceTexts,
       pageInnerText: snapshot.innerText || '',
-      origUiImg: { width: png.width, height: png.height, data: png.data },
       originalFullImg: { width: fullPng.width, height: fullPng.height, data: fullPng.data },
       originalFullPngBuffer: fullShotBuf,
-      originalUiPngBuffer: uiShotBuf,
     };
   } finally {
     await context.close().catch(() => {});
@@ -1022,7 +852,6 @@ async function collectOriginalForGame(browser, { baseUrl, siteRoot, gameId, PNG 
 
 async function collectAuditCase(browser, {
   auditUrl,
-  origUiImg,
   originalFullImg,
   sourceTexts,
   pageInnerText,
@@ -1076,113 +905,52 @@ async function collectAuditCase(browser, {
     const air1Snapshot = await page.evaluate(collectAir1SnapshotInPage).catch(() => null);
     const classified = classifyAdapterKind(air1Snapshot || {});
     const adapterKind = classified.adapterKind;
-    const isAir1 = adapterKind === 'air1';
-    const air1Boot = isAir1 ? evaluateAir1Boot(air1Snapshot, {}) : null;
-    const snapshot = await page.evaluate(collectAuditSnapshotInPage);
-    const merged = mergeAuditSnapshot(snapshot);
-    // AIR1 页整页只有 #air-canvas：禁止 captureUiScreenshot 隐藏 canvas；整页截图即审计帧。
-    // overlay 页保持旧 UI 截图口径不变。
+    const air1Boot = evaluateAir1Boot(air1Snapshot, {});
+    // 整页只有 #air-canvas：整页截图即审计帧，禁止隐藏 canvas 的 UI 截图口径。
     const fullShotBuf = await page.screenshot({ type: 'png' });
-    const uiShotBuf = isAir1 ? fullShotBuf : await captureUiScreenshot(page);
-    const png = PNG.sync.read(uiShotBuf);
-    const auditUiImg = { width: png.width, height: png.height, data: png.data };
-    const badgeRect = isAir1 ? null : await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
-    const badgeClickInfo = await page.evaluate(collectAuditBadgeClickableInPage).catch(() => ({ badgeClickable: false, hitTag: null }));
+    const png = PNG.sync.read(fullShotBuf);
+    const auditImg = { width: png.width, height: png.height, data: png.data };
     const pageFlag = await page.evaluate(() => ({
       mutationApplied: window.__mutationApplied === true,
-      mutAreaMethod: typeof window.__mutAreaMethod === 'string' ? window.__mutAreaMethod : null,
       removedCount: typeof window.__mutRemovedCount === 'number' ? window.__mutRemovedCount : null,
-    })).catch(() => ({ mutationApplied: false, mutAreaMethod: null, removedCount: null }));
+    })).catch(() => ({ mutationApplied: false, removedCount: null }));
 
-    let maskMethod = 'badge-default';
-    let maskRects;
-    if (specId === 'area-mask-gaming' && !isBaseline) {
-      const badgeBigEnough = badgeRect && badgeRect.w >= VIEWPORT.width * 0.8 && badgeRect.h >= VIEWPORT.height * 0.8;
-      if (badgeBigEnough) {
-        maskRects = buildUiPixelMaskRects(badgeRect, VIEWPORT.width, VIEWPORT.height);
-        maskMethod = 'dom-badge-rect';
-      } else {
-        maskRects = buildUiPixelMaskRects(
-          { x: 0, y: 0, w: VIEWPORT.width * 0.9, h: VIEWPORT.height * 0.9 },
-          VIEWPORT.width,
-          VIEWPORT.height,
-        );
-        maskMethod = 'synthetic-badge-rect';
-      }
-    } else {
-      maskRects = buildUiPixelMaskRects(badgeRect, VIEWPORT.width, VIEWPORT.height);
-    }
-
-    let paint = null;
     let paintError = null;
     let air1Pixel = null;
     let air1Texts = null;
-    if (isAir1) {
-      try {
-        const refFull = originalFullImg || origUiImg;
-        air1Pixel = evaluateAir1PixelDiff(refFull, auditUiImg, thresholds);
-      } catch (err) {
-        paintError = String(err && err.message ? err.message : err);
-      }
-      const evidence = deriveAir1TextEvidence(air1Snapshot || snapshot || {});
-      air1Texts = evaluateAir1Texts(sourceTexts, evidence, pageInnerText || '', thresholds);
-    } else {
-      try {
-        paint = computeMaskedPaintDiff(origUiImg, auditUiImg, maskRects, {
-          pixelThreshold: thresholds.pixelAbsDiffThreshold,
-        });
-      } catch (err) {
-        paintError = String(err && err.message ? err.message : err);
-      }
+    try {
+      air1Pixel = evaluateAir1PixelDiff(originalFullImg, auditImg, thresholds);
+    } catch (err) {
+      paintError = String(err && err.message ? err.message : err);
     }
-
-    const recallResult = isAir1 && air1Texts
-      ? { recall: air1Texts.recall, total: air1Texts.recallTotal, matched: air1Texts.recallMatched, missingTexts: air1Texts.missingTexts }
-      : computeRecall(sourceTexts, merged.renderedTexts);
-    const fabricated = isAir1 && air1Texts ? air1Texts.fabricatedTexts
-      : findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText || '');
-    const overlaps = isAir1 && air1Texts
-      ? { textOverlapCount: air1Texts.textOverlapCount, textOverlaps: air1Texts.textOverlaps }
-      : countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
-    const flatRegions = isAir1 ? [] : findFlatTextRegions(sourceTexts, origUiImg, auditUiImg);
-    const dupRendered = isAir1 && air1Texts
-      ? { duplicateCount: air1Texts.duplicateRenderedCount, samples: air1Texts.duplicateRenderedSamples }
-      : countDuplicateRenderedTexts(merged.renderedTexts);
+    const evidence = deriveAir1TextEvidence(air1Snapshot || {});
+    air1Texts = evaluateAir1Texts(sourceTexts, evidence, pageInnerText || '', thresholds);
 
     const metrics = {
       adapterKind,
-      flatTextCount: isAir1 ? null : flatRegions.length,
-      flatTextSamples: flatRegions.slice(0, 5),
-      duplicateRenderedCount: dupRendered.duplicateCount,
-      duplicateRenderedSamples: dupRendered.samples,
-      badgeClickable: badgeClickInfo ? badgeClickInfo.badgeClickable !== false : false,
-      badgeClickHitTag: badgeClickInfo ? (badgeClickInfo.hitTag || null) : null,
-      recall: recallResult.recall,
-      recallTotal: recallResult.total,
-      recallMatched: recallResult.matched,
-      missingTexts: recallResult.missingTexts,
-      fabricatedTexts: fabricated,
-      textOverlapCount: overlaps.textOverlapCount,
-      textOverlaps: overlaps.textOverlaps,
-      totalPixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.totalPixels : null) : (paint ? paint.totalPixels : null),
-      maskedPixels: isAir1 ? 0 : (paint ? paint.maskedPixels : null),
-      comparablePixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.countedPixels : null) : (paint ? paint.comparablePixels : null),
-      paintDiffPixels: isAir1 ? (air1Pixel ? air1Pixel.metrics.diffPixels : null) : (paint ? paint.paintDiffPixels : null),
-      paintRatio: isAir1 ? null : (paint ? paint.paintRatio : null),
-      blobMax: isAir1 ? null : (paint ? paint.blobMax : null),
-      comparableRatio: isAir1 ? 1 : (paint ? paint.comparableRatio : null),
-      comparableAreaRatio: isAir1 ? 1 : (paint ? paint.comparableRatio : null),
-      degradedSnapshot: isAir1 && air1Texts ? air1Texts.degradedSnapshot : merged.degraded,
+      duplicateRenderedCount: air1Texts.duplicateRenderedCount,
+      duplicateRenderedSamples: air1Texts.duplicateRenderedSamples,
+      recall: air1Texts.recall,
+      recallTotal: air1Texts.recallTotal,
+      recallMatched: air1Texts.recallMatched,
+      missingTexts: air1Texts.missingTexts,
+      fabricatedTexts: air1Texts.fabricatedTexts,
+      textOverlapCount: air1Texts.textOverlapCount,
+      textOverlaps: air1Texts.textOverlaps,
+      totalPixels: air1Pixel ? air1Pixel.metrics.totalPixels : null,
+      maskedPixels: 0,
+      comparablePixels: air1Pixel ? air1Pixel.metrics.countedPixels : null,
+      paintDiffPixels: air1Pixel ? air1Pixel.metrics.diffPixels : null,
+      comparableRatio: 1,
+      comparableAreaRatio: 1,
+      degradedSnapshot: air1Texts.degradedSnapshot,
       bootError: bootError || paintError || null,
       pageErrorsAfterClick: 0,
-    };
-    if (isAir1) {
-      metrics.emptyRenderedText = air1Texts ? air1Texts.emptyRenderedText : true;
-      metrics.bootPrecheckPass = Boolean(air1Boot && !air1Boot.bootError && !bootError);
-      if (!metrics.bootError && air1Boot && air1Boot.bootError) metrics.bootError = air1Boot.bootError;
-      metrics.auditPageErrors = pageErrors.slice();
-      metrics.auditPageErrorCount = pageErrors.length;
-      metrics.air1PixelDiff = air1Pixel ? {
+      emptyRenderedText: air1Texts.emptyRenderedText,
+      bootPrecheckPass: Boolean(air1Boot && !air1Boot.bootError && !bootError && adapterKind === 'air1'),
+      auditPageErrors: pageErrors.slice(),
+      auditPageErrorCount: pageErrors.length,
+      air1PixelDiff: air1Pixel ? {
         pass: air1Pixel.pass,
         reasons: air1Pixel.reasons,
         diffRatio: air1Pixel.metrics.diffRatio,
@@ -1193,11 +961,12 @@ async function collectAuditCase(browser, {
         meanAbsDiff: air1Pixel.metrics.meanAbsDiff,
         tolerance: air1Pixel.metrics.tolerance,
         thresholds: air1Pixel.thresholds,
-      } : null;
-      metrics.air1FlowPass = null; // case 变异不跑 flow；flow 变异走 flow scope 单独判定
-      metrics.datasetState = air1Snapshot ? air1Snapshot.datasetState : null;
-      metrics.adapterSchema = classified.schema;
-    }
+      } : null,
+      air1FlowPass: null, // case 变异不跑 flow；flow 变异走 flow scope 单独判定
+      datasetState: air1Snapshot ? air1Snapshot.datasetState : null,
+      adapterSchema: classified.schema,
+    };
+    if (!metrics.bootError && air1Boot && air1Boot.bootError) metrics.bootError = air1Boot.bootError;
     const evaluation = evaluateCaseGate(metrics, {
       thresholds,
       allowDegradedSnapshot: false,
@@ -1207,19 +976,14 @@ async function collectAuditCase(browser, {
       auditUrl,
       metrics,
       evaluation,
-      badgeRect,
-      maskRects,
-      maskMethod,
       bootError: metrics.bootError,
       mutationApplied: pageFlag.mutationApplied,
       mutationWaitError,
       removedCount: pageFlag.removedCount,
-      mutAreaMethod: pageFlag.mutAreaMethod,
-      snapshotLevel: isAir1 && air1Texts ? air1Texts.snapshotLevel : merged.level,
-      renderedTextCount: isAir1 && air1Texts ? air1Texts.recallTotal : merged.renderedTexts.length,
+      snapshotLevel: air1Texts.snapshotLevel,
+      renderedTextCount: air1Texts.recallTotal,
       adapterKind,
       pageErrors: pageErrors.slice(0, 10),
-      auditUiPngBuffer: uiShotBuf,
       auditFullPngBuffer: fullShotBuf,
     };
   } catch (err) {
@@ -1237,7 +1001,7 @@ async function collectAuditCase(browser, {
 
 function compactAuditRun(run) {
   if (!run) return null;
-  const { auditUiPngBuffer, auditFullPngBuffer, ...rest } = run;
+  const { auditFullPngBuffer, ...rest } = run;
   return rest;
 }
 
@@ -1303,11 +1067,12 @@ export async function runMutationGate(args, options = {}) {
       const original = await collectOriginalForGame(browser, {
         baseUrl: server.url, siteRoot, gameId, PNG,
       });
-      fs.writeFileSync(path.join(gameArtifactDir, 'original-ui.png'), original.originalUiPngBuffer);
+      if (original.originalFullPngBuffer) {
+        fs.writeFileSync(path.join(gameArtifactDir, 'original.png'), original.originalFullPngBuffer);
+      }
 
       const baseline = await collectAuditCase(browser, {
         auditUrl: normalAuditUrl,
-        origUiImg: original.origUiImg,
         originalFullImg: original.originalFullImg,
         sourceTexts: original.sourceTexts,
         pageInnerText: original.pageInnerText,
@@ -1316,8 +1081,8 @@ export async function runMutationGate(args, options = {}) {
         isBaseline: true,
         specId: 'baseline',
       });
-      if (baseline.auditUiPngBuffer) {
-        fs.writeFileSync(path.join(gameArtifactDir, 'baseline-audit-ui.png'), baseline.auditUiPngBuffer);
+      if (baseline.auditFullPngBuffer) {
+        fs.writeFileSync(path.join(gameArtifactDir, 'baseline-audit.png'), baseline.auditFullPngBuffer);
       }
 
       for (const spec of MUTATION_SPECS) {
@@ -1325,7 +1090,6 @@ export async function runMutationGate(args, options = {}) {
         const mutUrl = `${normalAuditUrl}?__mut=${encodeURIComponent(spec.id)}`;
         const mutated = await collectAuditCase(browser, {
           auditUrl: mutUrl,
-          origUiImg: original.origUiImg,
           originalFullImg: original.originalFullImg,
           sourceTexts: original.sourceTexts,
           pageInnerText: original.pageInnerText,
@@ -1334,8 +1098,8 @@ export async function runMutationGate(args, options = {}) {
           isBaseline: false,
           specId: spec.id,
         });
-        if (mutated.auditUiPngBuffer) {
-          fs.writeFileSync(path.join(gameArtifactDir, `${spec.id}-audit-ui.png`), mutated.auditUiPngBuffer);
+        if (mutated.auditFullPngBuffer) {
+          fs.writeFileSync(path.join(gameArtifactDir, `${spec.id}-audit.png`), mutated.auditFullPngBuffer);
         }
         const verdict = assessCaseMutation(spec, baseline, mutated);
         results.push({
@@ -1350,7 +1114,6 @@ export async function runMutationGate(args, options = {}) {
               ? mutated.metrics ? mutated.metrics.degradedSnapshot : null
               : (mutated.evaluation && mutated.evaluation.checks ? mutated.evaluation.checks[spec.targetCheck] : null),
           },
-          maskMethod: mutated.maskMethod || null,
           removedCount: mutated.removedCount !== undefined ? mutated.removedCount : null,
           baseline: compactAuditRun(baseline),
           mutated: compactAuditRun(mutated),
@@ -1372,22 +1135,21 @@ export async function runMutationGate(args, options = {}) {
           reason: `FLOW_CASES 缺少游戏 ${gameId} 的流程定义（fail-closed）`,
         });
       } else {
-        // flow 分流与主门一致：AIR1 页用 runAir1GameFlow（文案点击），overlay 用 runGameFlow。
-        // baseline 的 adapterKind 已在 collectAuditCase 探得，直接复用不另开探针 context。
-        const flowIsAir1 = baseline && baseline.adapterKind === 'air1';
-        const runFlow = flowIsAir1 ? runAir1GameFlow : runGameFlow;
-        const baseFlowCfg = flowIsAir1
-          ? { auditUrl: normalAuditUrl, bootTimeoutMs: 25000 }
-          : { auditUrl: normalAuditUrl, waitAdapterReady: true, bootTimeoutMs: 25000 };
-        const mutFlowCfg = flowIsAir1
-          ? { auditUrl: `${normalAuditUrl}?__mut=${encodeURIComponent(flowSpec.id)}`, bootTimeoutMs: 25000 }
-          : {
-            auditUrl: `${normalAuditUrl}?__mut=${encodeURIComponent(flowSpec.id)}`,
-            waitAdapterReady: true,
-            bootTimeoutMs: 25000,
-          };
-        const baseFlow = await runFlow(browser, baseFlowCfg, flowCase, gameId);
-        const mutFlow = await runFlow(browser, mutFlowCfg, flowCase, gameId);
+        // flow 唯一口径与主门一致：runAir1GameFlow（文案点击）。基线 adapterKind
+        // 已在 collectAuditCase 探得；非 air1 基线时 flow 探针落空 fail-closed，
+        // assessFlowMutation 判 vacuousBaseline，不另开 overlay runner。
+        const baseFlow = await runAir1GameFlow(
+          browser,
+          { auditUrl: normalAuditUrl, bootTimeoutMs: 25000 },
+          flowCase,
+          gameId,
+        );
+        const mutFlow = await runAir1GameFlow(
+          browser,
+          { auditUrl: `${normalAuditUrl}?__mut=${encodeURIComponent(flowSpec.id)}`, bootTimeoutMs: 25000 },
+          flowCase,
+          gameId,
+        );
         const verdict = assessFlowMutation(flowSpec, baseFlow, mutFlow);
         results.push({
           ...verdict,

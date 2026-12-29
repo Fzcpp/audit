@@ -1,8 +1,8 @@
-// M343: pure-Node toothy tests for tools/m2/local-dual-run.mjs.
+// M155 (ex-M343): pure-Node toothy tests for tools/m2/local-dual-run.mjs.
 // No Chrome/Playwright is launched: a Playwright-shaped fake browser drives
-// the ABBA runner, and the real-launch path is exercised with a fake
-// `chromium.launch` returning the same fake browser. Slot tests use temp
-// `.team/slots` directories only.
+// the two-pass native determinism runner (opt-in arms retired), and the
+// real-launch path is exercised with a fake `chromium.launch` returning
+// the same fake browser. Slot tests use temp `.team/slots` directories only.
 // M371: the legacy fake page/context below has no off()/on() cleanup hooks, so
 // the wired M356 collector fails closed (attach-failed) exactly as before —
 // no existing M343 assertion is relaxed; the five-channel path is covered by
@@ -22,7 +22,7 @@ import {
   DEFAULT_OUT_DIR,
   READY_SELECTORS,
   SCREEN_SELECTORS,
-  PENDING_BUNDLE_INJECTION,
+  ABSENT_BUNDLE_INJECTION,
   normalizeGameIds,
   buildGameSpec,
   resolveOutDir,
@@ -46,7 +46,7 @@ const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 const LOCAL_RUN_PATH = path.join(AUDIT_ROOT, 'tools', 'm2', 'local-dual-run.mjs');
 
 const BUNDLE = 'globalThis.__auditOptinReadback = () => ({ installed: true, tierCounts: { l1: 1 }, fallbackEventsByReason: { OTHER: 0 } });';
-const SCHEDULE = ['native', 'opt-in', 'opt-in-again', 'native-again'];
+const SCHEDULE = ['native', 'native-again'];
 
 function tmpDir(t, prefix = 'm343-dual-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -118,17 +118,8 @@ function createFakeWorld(config = {}) {
       error: null,
     };
   }
-  function defaultReadback(runInfo) {
-    if (runInfo.arm === 'opt-in' || runInfo.arm === 'opt-in-again') {
-      return {
-        installed: true,
-        installError: null,
-        tierCounts: { l1: 2, l2: 0, l3: 0, kernelSteps: 0 },
-        fallbackEventsByReason: { BRIDGE_REJECT: 0, CIRCUIT_OPEN: 0 },
-        stats: { l1Writes: 2 },
-      };
-    }
-    return { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
+  function defaultReadback() {
+    return { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null };
   }
   function makePage(runInfo) {
     const page = {
@@ -254,7 +245,7 @@ function readJson(file) {
 // ABBA / symmetry / fresh context
 // ---------------------------------------------------------------------------
 
-test('M343 teeth: local dual-run executes strict ABBA with a fresh context per arm, symmetric driver ops and bundle only on opt-in arms', async (t) => {
+test('M343 teeth: local dual-run executes native/native-again determinism with a fresh context per arm and symmetric driver ops (no bundle anywhere)', async (t) => {
   const outDir = tmpDir(t, 'm343-out-');
   const { world, browser } = createFakeWorld();
   const report = await runLocalDualRun({
@@ -267,13 +258,14 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
   assert.equal(report.schemaVersion, LOCAL_DUAL_RUN_SCHEMA_VERSION);
   assert.equal(report.status, 'completed');
   assert.equal(report.ok, true);
-  assert.equal(report.abbaOrder.join(','), 'native,opt-in,opt-in-again,native-again');
+  assert.equal(report.abbaOrder.join(','), 'native,native-again');
   assert.equal(report.freshContextPerArm, true);
   assert.equal(report.slot.status, 'skipped-injected-driver');
   assert.equal(report.slot.chromeLockHeld, false);
-  assert.equal(report.bundleInjection.status, 'injected');
+  assert.equal(report.bundleInjection.status, 'absent');
+  assert.equal(report.bundleInjection.ok, true);
   assert.equal(report.bundleInjection.gameSourceModified, false);
-  assert.equal(report.bundleInjection.sha256, crypto.createHash('sha256').update(BUNDLE, 'utf8').digest('hex'));
+  assert.equal(report.bundleInjection.sha256, null);
   assert.equal(report.environment.formalWindow, false);
   assert.equal(report.environment.timingMeasured, false);
   assert.equal(report.environment.chromeLockHeld, false);
@@ -285,20 +277,18 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
   assert.equal(Object.prototype.hasOwnProperty.call(report.environment, 'trajectorySource'), false);
 
   // ABBA order + fresh context per arm
-  assert.equal(world.runs.length, 4);
+  assert.equal(world.runs.length, 2);
   assert.deepEqual(world.runs.map((r) => r.arm), SCHEDULE);
-  assert.equal(world.contexts.length, 4, 'one fresh context per arm');
-  assert.equal(new Set(world.contexts.map((c) => c.id)).size, 4);
-  assert.deepEqual(world.contexts.map((c) => c.closed), [true, true, true, true], 'every context closed');
-  assert.deepEqual(world.runs.map((r) => r.contextId), [1, 2, 3, 4], 'each arm used its own context');
+  assert.equal(world.contexts.length, 2, 'one fresh context per arm');
+  assert.equal(new Set(world.contexts.map((c) => c.id)).size, 2);
+  assert.deepEqual(world.contexts.map((c) => c.closed), [true, true], 'every context closed');
+  assert.deepEqual(world.runs.map((r) => r.contextId), [1, 2], 'each arm used its own context');
   assert.equal(world.runs[0].context.opts.viewport.width, 390);
   assert.equal(world.runs[0].context.opts.viewport.height, 844);
 
-  // init scripts: seed + tap + snapshot symmetric on all four; bundle only on the two opt-in passes
+  // init scripts: seed + tap + snapshot symmetric on both passes; never a bundle
   assert.deepEqual(world.runs.map((r) => r.page.initScripts), [
     ['seed', 'event-tap', 'snapshot'],
-    ['seed', 'bundle', 'event-tap', 'snapshot'],
-    ['seed', 'bundle', 'event-tap', 'snapshot'],
     ['seed', 'event-tap', 'snapshot'],
   ]);
 
@@ -315,7 +305,7 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
   assert.equal(evalNames.filter((n) => n === 'seekInfiniteInPage').length, 5);
   assert.equal(evalNames.filter((n) => n === 'resumeInfiniteInPage').length, 5);
   assert.equal(evalNames.filter((n) => n === 'readEventTapInPage').length, 1, 'event tap readback runs on EVERY arm');
-  assert.equal(evalNames.filter((n) => n === 'readOptinReadbackInPage').length, 1, 'opt-in readback runs on EVERY arm (symmetric driver work)');
+  assert.equal(evalNames.filter((n) => n === 'readOptinReadbackInPage').length, 1, 'stale-bundle detector readback runs on EVERY arm (symmetric driver work)');
   assert.equal(evalNames[evalNames.length - 2], 'readEventTapInPage');
   assert.equal(evalNames[evalNames.length - 1], 'readOptinReadbackInPage');
 
@@ -325,16 +315,15 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
   assert.equal(p0.stats.games, 1);
   assert.equal(p0.stats.totalSteps, 5);
   assert.equal(p0.stats.p0PassedGames, 1);
-  assert.equal(p0.stats.allOptInInstalled, true);
   assert.equal(p0.stats.allEventsMatched, true);
   assert.equal(p0.stats.allPageErrorsZero, true);
   const g = p0.gameResults[0];
   assert.equal(g.gameId, 'clash-royale');
   assert.equal(g.p0Pass, true);
-  assert.equal(g.optInInstall.installStatus, 'installed');
-  assert.equal(g.optInInstallAgain.installStatus, 'installed');
-  assert.deepEqual(g.optInStats.tierCounts, { l1: 2, l2: 0, l3: 0, kernelSteps: 0 });
-  assert.deepEqual(g.optInStats.fallbackEventsByReason, { BRIDGE_REJECT: 0, CIRCUIT_OPEN: 0 });
+  assert.equal(g.optInInstall.installStatus, 'absent');
+  assert.equal(g.optInInstallAgain.installStatus, 'absent');
+  assert.equal(g.optInStats, null);
+  assert.equal(g.optInStatsAgain, null);
   assert.equal(g.eventComparison.pass, true);
   assert.equal(g.eventComparison.totalReference, 2);
 
@@ -360,7 +349,7 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
     }
   }
   const md = fs.readFileSync(path.join(outDir, 'OPTIN-DUAL-RUN-REPORT.md'), 'utf8');
-  assert.match(md, /opt-in 实验臂双跑 P0 报告/);
+  assert.match(md, /原生确定性双跑 P0 报告/);
   assert.match(md, /非计时窗/);
   assert.match(md, /全部游戏 P0 通过：\*\*是\*\*/);
 });
@@ -384,10 +373,10 @@ test('M343 teeth: two games run ABBA independently and default games are the M2 
     gameSpecs: [tinySpec('clash-royale'), tinySpec('boxhead')],
   });
   assert.equal(report.ok, true);
-  assert.equal(world.runs.length, 8);
-  assert.deepEqual(world.runs.slice(0, 4).map((r) => `${r.gameId}:${r.arm}`), SCHEDULE.map((a) => `clash-royale:${a}`));
-  assert.deepEqual(world.runs.slice(4).map((r) => `${r.gameId}:${r.arm}`), SCHEDULE.map((a) => `boxhead:${a}`));
-  assert.equal(world.contexts.length, 8);
+  assert.equal(world.runs.length, 4);
+  assert.deepEqual(world.runs.slice(0, 2).map((r) => `${r.gameId}:${r.arm}`), SCHEDULE.map((a) => `clash-royale:${a}`));
+  assert.deepEqual(world.runs.slice(2).map((r) => `${r.gameId}:${r.arm}`), SCHEDULE.map((a) => `boxhead:${a}`));
+  assert.equal(world.contexts.length, 4);
   assert.equal(report.p0.stats.games, 2);
   assert.deepEqual(report.p0.gameResults.map((g) => g.gameId), ['clash-royale', 'boxhead']);
   assert.equal(report.p0.stats.p0PassedGames, 2);
@@ -420,7 +409,7 @@ test('M343 teeth: local dual-run end-to-end p0Projection reports measured node-s
         rect: { x: 0, y: 0, width: 390, height: 844 },
         children: [{ node: 'text', text: 'step-' + stepIndex }],
       };
-      if (runInfo.arm === 'opt-in' && stepIndex === 2) root.children = [];
+      if (runInfo.arm === 'native-again' && stepIndex === 2) root.children = [];
       return { root, screens: { '#screen-title': { hidden: stepIndex > 1, childCount: 1 } }, probes: {} };
     },
   });
@@ -428,10 +417,9 @@ test('M343 teeth: local dual-run end-to-end p0Projection reports measured node-s
   assert.equal(report.status, 'completed');
   assert.equal(report.ok, false, 'a dropped node must fail the P0 comparison');
   const g = report.p0.gameResults[0];
-  assert.equal(g.snapshotMatchesNative, false);
-  assert.equal(g.snapshotMatchesNativeAgain, true);
+  assert.equal(g.snapshotDeterministic, false);
   const snapProj = report.p0.p0Projection.snapshot;
-  assert.equal(snapProj.onlyReference, 1, 'exactly the text node dropped from the opt-in snapshot is reference-only');
+  assert.equal(snapProj.onlyReference, 1, 'exactly the text node dropped from the native-again snapshot is reference-only');
   assert.equal(snapProj.onlyAdapted, 0);
   assert.equal(snapProj.onlyReferenceMeasured, true);
   assert.equal(snapProj.onlyAdaptedMeasured, true);
@@ -454,39 +442,39 @@ test('M343 teeth: local dual-run end-to-end p0Projection reports measured node-s
 
 test('M343 teeth: pageErrors are attributed to the offending arm only and fail p0Pass', async () => {
   const { world, browser } = createFakeWorld({
-    pageErrors: [{ when: 'click', arm: 'opt-in', selector: '#start-battle', message: 'optin-pageerror' }],
+    pageErrors: [{ when: 'click', arm: 'native', selector: '#start-battle', message: 'native-pageerror' }],
     consoleErrors: [{ when: 'click', arm: 'native-again', selector: '#start-battle', message: 'native-console-error' }],
   });
   const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser, gameSpecs: [tinySpec()] });
   assert.equal(report.status, 'completed');
   assert.equal(report.ok, false);
   const g = report.p0.gameResults[0];
-  assert.deepEqual(g.pageErrors, { native: 0, nativeAgain: 0, optIn: 1, optInAgain: 0 });
-  assert.deepEqual(g.consoleErrors, { native: 0, nativeAgain: 1, optIn: 0, optInAgain: 0 });
-  assert.equal(g.behaviorPass, true, 'behavior/events/install still agree');
+  assert.deepEqual(g.pageErrors, { native: 1, nativeAgain: 0 });
+  assert.deepEqual(g.consoleErrors, { native: 0, nativeAgain: 1 });
+  assert.equal(g.behaviorPass, true, 'behavior/events/detector still agree');
   assert.equal(g.pageErrorsZero, false);
   assert.equal(g.p0Pass, false);
   assert.equal(report.p0.pageErrorSummary.totalPageErrors, 1);
   assert.deepEqual(report.p0.pageErrorSummary.perGame[0].missingArms, []);
   assert.equal(report.p0.stats.allPageErrorsZero, false);
   // raw trace carries the step attribution for the one arm that errored
-  const optInRun = world.runs.find((r) => r.arm === 'opt-in');
-  assert.ok(optInRun);
+  const nativeRun = world.runs.find((r) => r.arm === 'native');
+  assert.ok(nativeRun);
   const traces = world.runs.map((r) => r.page);
-  assert.equal(traces.length, 4);
+  assert.equal(traces.length, 2);
   // console-only error on native-again must not change pageErrors counts
   assert.equal(g.pageErrors.nativeAgain, 0);
 });
 
 test('M343 teeth: console-only errors are reported without failing pageErrorsZero/p0Pass', async () => {
   const { browser } = createFakeWorld({
-    consoleErrors: [{ when: 'click', arm: 'opt-in', selector: '#start-battle', message: 'console-only' }],
+    consoleErrors: [{ when: 'click', arm: 'native', selector: '#start-battle', message: 'console-only' }],
   });
   const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser, gameSpecs: [tinySpec()] });
   assert.equal(report.ok, true);
   const g = report.p0.gameResults[0];
-  assert.equal(g.consoleErrors.optIn, 1);
-  assert.equal(g.pageErrors.optIn, 0);
+  assert.equal(g.consoleErrors.native, 1);
+  assert.equal(g.pageErrors.native, 0);
   assert.equal(g.pageErrorsZero, true);
   assert.equal(g.p0Pass, true);
 });
@@ -494,101 +482,99 @@ test('M343 teeth: console-only errors are reported without failing pageErrorsZer
 test('M343 teeth: settle timeouts are recorded per step honestly without faking a pass/failure', async (t) => {
   const outDir = tmpDir(t, 'm343-settle-');
   const { world, browser } = createFakeWorld({
-    settleFor: (runInfo) => (runInfo.arm === 'opt-in'
+    settleFor: (runInfo) => (runInfo.arm === 'native-again'
       ? { settledAt: 2, timedOut: true, timedOutCount: 2 }
       : { settledAt: 1, timedOut: false, timedOutCount: 0 }),
   });
   const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser, gameSpecs: [tinySpec()], outDir });
   assert.equal(report.ok, true);
-  assert.equal(world.runs.length, 4);
+  assert.equal(world.runs.length, 2);
   const raw = readJson(path.join(outDir, 'raw-traces.json'));
-  const optInTrace = raw.traces.find((tr) => tr.arm === 'opt-in');
-  assert.equal(optInTrace.steps.every((s) => s.settleTimedOut === true && s.settleTimedOutCount === 2), true, 'internal settle deadline fallback recorded on every step');
+  const againTrace = raw.traces.find((tr) => tr.arm === 'native-again');
+  assert.equal(againTrace.steps.every((s) => s.settleTimedOut === true && s.settleTimedOutCount === 2), true, 'internal settle deadline fallback recorded on every step');
   const nativeTrace = raw.traces.find((tr) => tr.arm === 'native');
   assert.equal(nativeTrace.steps.every((s) => s.settleTimedOut === undefined), true);
 });
 
 test('M343 teeth: step failure, snapshot error and goto flowError fail closed but keep sweeping the other arms', async (t) => {
-  // step failure on opt-in click only
+  // step failure on native-again click only
   const clickWorld = createFakeWorld({
-    clickThrowsFor: (runInfo, sel) => (runInfo.arm === 'opt-in' && sel === '#start-battle' ? 'click timeout (simulated)' : null),
+    clickThrowsFor: (runInfo, sel) => (runInfo.arm === 'native-again' && sel === '#start-battle' ? 'click timeout (simulated)' : null),
   });
   const clickReport = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: clickWorld.browser, gameSpecs: [tinySpec()] });
   assert.equal(clickReport.ok, false);
-  assert.equal(clickWorld.world.runs.length, 4, 'fault isolation: all four arms still ran');
+  assert.equal(clickWorld.world.runs.length, 2, 'fault isolation: both passes still ran');
   const cg = clickReport.p0.gameResults[0];
   assert.equal(cg.behaviorPass, false);
-  assert.deepEqual(cg.failedSteps.optIn, ['step-1-click']);
+  assert.deepEqual(cg.failedSteps.nativeAgain, ['step-1-click']);
   assert.equal(cg.firstDivergentStep.stepIndex, 1);
-  assert.equal(cg.optInMatchesNative, false);
+  assert.equal(cg.nativeDeterministic, false);
 
-  // snapshot error on opt-in step 2
+  // snapshot error on native-again step 2
   const snapWorld = createFakeWorld({
-    snapshotThrowsFor: (runInfo, stepIndex) => (runInfo.arm === 'opt-in' && stepIndex === 2 ? 'snapshot evaluate died' : null),
+    snapshotThrowsFor: (runInfo, stepIndex) => (runInfo.arm === 'native-again' && stepIndex === 2 ? 'snapshot evaluate died' : null),
   });
   const snapOut = tmpDir(t, 'm343-snap-');
   const snapReport = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: snapWorld.browser, gameSpecs: [tinySpec()], outDir: snapOut });
   assert.equal(snapReport.ok, false);
   const snapRaw = readJson(path.join(snapOut, 'raw-traces.json'));
-  const optInSnapTrace = snapRaw.traces.find((tr) => tr.arm === 'opt-in');
-  assert.match(optInSnapTrace.steps[1].snapshot.error, /snapshot evaluate died/);
-  assert.equal(optInSnapTrace.steps[0].ok, true);
+  const againSnapTrace = snapRaw.traces.find((tr) => tr.arm === 'native-again');
+  assert.match(againSnapTrace.steps[1].snapshot.error, /snapshot evaluate died/);
+  assert.equal(againSnapTrace.steps[0].ok, true);
   assert.equal(snapReport.p0.gameResults[0].p0Pass, false);
 
-  // goto flowError on opt-in: arm missing, others sweep
+  // goto flowError on native-again: pass missing, the other pass sweeps
   const gotoWorld = createFakeWorld({
-    gotoThrowsFor: (runInfo) => (runInfo.arm === 'opt-in' ? 'goto exploded' : null),
+    gotoThrowsFor: (runInfo) => (runInfo.arm === 'native-again' ? 'goto exploded' : null),
   });
   const gotoOut = tmpDir(t, 'm343-goto-');
   const gotoReport = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: gotoWorld.browser, gameSpecs: [tinySpec()], outDir: gotoOut });
   assert.equal(gotoReport.ok, false);
-  assert.equal(gotoWorld.world.runs.length, 4);
-  assert.equal(gotoWorld.world.contexts.length, 4);
+  assert.equal(gotoWorld.world.runs.length, 2);
+  assert.equal(gotoWorld.world.contexts.length, 2);
   assert.equal(gotoWorld.world.contexts.every((c) => c.closed === true), true, 'contexts closed even when goto throws');
   const gg = gotoReport.p0.gameResults[0];
-  assert.equal(gg.missingReasons.optIn, 'flow-error');
-  assert.ok(gg.missingArms.includes('optIn'));
+  assert.equal(gg.missingReasons.nativeAgain, 'flow-error');
+  assert.ok(gg.missingArms.includes('nativeAgain'));
   assert.equal(gg.pageErrorsZero, false, 'incomplete arm pageErrors is unknown, never a measured zero');
   assert.equal(gg.p0Pass, false);
   const gotoRaw = readJson(path.join(gotoOut, 'raw-traces.json'));
-  const gotoOptIn = gotoRaw.traces.find((tr) => tr.arm === 'opt-in');
-  assert.match(gotoOptIn.flowError, /goto exploded/);
-  assert.equal(gotoOptIn.steps.length, 0);
-  assert.equal(gotoOptIn.completedArm, false);
+  const gotoAgain = gotoRaw.traces.find((tr) => tr.arm === 'native-again');
+  assert.match(gotoAgain.flowError, /goto exploded/);
+  assert.equal(gotoAgain.steps.length, 0);
+  assert.equal(gotoAgain.completedArm, false);
 });
 
-test('M343 teeth: identical step failure on all four arms fails closed end-to-end', async () => {
+test('M155: identical step failure on both native passes fails closed end-to-end', async () => {
   const failWorld = createFakeWorld({
     clickThrowsFor: (runInfo, sel) => (sel === '#start-battle' ? 'click timeout (all arms)' : null),
   });
   const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: failWorld.browser, gameSpecs: [tinySpec()] });
-  assert.equal(failWorld.world.runs.length, 4, 'all four arms still ran');
+  assert.equal(failWorld.world.runs.length, 2, 'both passes still ran');
   assert.equal(report.status, 'completed');
-  assert.equal(report.ok, false, 'identical click failure on all four arms must not be green');
+  assert.equal(report.ok, false, 'identical click failure on both passes must not be green');
   const g = report.p0.gameResults[0];
   assert.equal(g.p0Pass, false);
   assert.equal(g.behaviorPass, false);
-  assert.deepEqual([...g.missingArms].sort(), ['native', 'nativeAgain', 'optIn', 'optInAgain']);
-  for (const arm of ['native', 'nativeAgain', 'optIn', 'optInAgain']) {
+  assert.deepEqual([...g.missingArms].sort(), ['native', 'nativeAgain']);
+  for (const arm of ['native', 'nativeAgain']) {
     assert.equal(g.missingReasons[arm], 'failed-step');
     assert.deepEqual(g.stepFailures[arm].failedSteps, ['step-1-click']);
   }
   assert.equal(report.p0.stats.p0PassedGames, 0);
 });
 
-test('M343 teeth: identical snapshot error on all four arms fails closed end-to-end', async () => {
+test('M155: identical snapshot error on both native passes fails closed end-to-end', async () => {
   const snapWorld = createFakeWorld({
     snapshotThrowsFor: (runInfo, stepIndex) => (stepIndex === 2 ? 'snapshot evaluate died (all arms)' : null),
   });
   const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: snapWorld.browser, gameSpecs: [tinySpec()] });
-  assert.equal(report.ok, false, 'identical snapshot.error on all four arms must not be green');
+  assert.equal(report.ok, false, 'identical snapshot.error on both passes must not be green');
   const g = report.p0.gameResults[0];
   assert.equal(g.p0Pass, false);
   assert.equal(g.behaviorPass, false);
   assert.equal(g.snapshotDeterministic, false);
-  assert.equal(g.snapshotMatchesNative, false);
-  assert.equal(g.snapshotMatchesNativeAgain, false);
-  for (const arm of ['native', 'nativeAgain', 'optIn', 'optInAgain']) {
+  for (const arm of ['native', 'nativeAgain']) {
     assert.deepEqual(g.stepFailures[arm].snapshotErrorSteps, ['step-1-click']);
     assert.equal(g.stepFailures[arm].failedSteps.includes('step-1-click'), true, 'runTrajectoryArm marks the step ok=false when its snapshot threw');
   }
@@ -600,96 +586,80 @@ test('M343 teeth: identical snapshot error on all four arms fails closed end-to-
 // Bundle injection interface: pending / invalid / buildBundle
 // ---------------------------------------------------------------------------
 
-test('M343 teeth: missing or invalid bundle fails closed as pending-integration, never launches the driver, and records the injection point', async (t) => {
-  const outDir = tmpDir(t, 'm343-pending-');
+test('M155: no bundle is needed or injected — missing/invalid/buildBundle options are ignored and the run proceeds natively', async (t) => {
+  const outDir = tmpDir(t, 'm155-absent-');
   const { world, browser } = createFakeWorld();
   let newContextCalls = 0;
   const spyBrowser = { async newContext(...args) { newContextCalls += 1; return browser.newContext(...args); }, async close() {} };
-  const report = await runLocalDualRun({ games: ['clash-royale'], browser: spyBrowser, outDir });
-  assert.equal(report.status, 'pending-integration');
-  assert.equal(report.ok, false);
-  assert.equal(report.p0, null);
-  assert.equal(newContextCalls, 0, 'no browser context created without a bundle');
-  assert.equal(world.contexts.length, 0);
-  assert.equal(report.bundleInjection.status, 'pending-integration');
-  assert.equal(report.bundleInjection.ok, false);
+  const report = await runLocalDualRun({ games: ['clash-royale'], browser: spyBrowser, gameSpecs: [tinySpec()], outDir });
+  assert.equal(report.status, 'completed', 'no pending-integration state any more');
+  assert.equal(report.ok, true);
+  assert.equal(newContextCalls, 2, 'both native passes ran without any bundle');
+  assert.equal(world.contexts.length, 2);
+  assert.equal(report.bundleInjection.status, 'absent');
+  assert.equal(report.bundleInjection.ok, true);
   assert.equal(report.bundleInjection.gameSourceModified, false);
-  assert.match(report.bundleInjection.injectionPoint, /page\.addInitScript\(bundleScript\)/);
-  assert.match(report.bundleInjection.contract, /__auditOptinReadback/);
-  assert.match(report.bundleInjection.contract, /__auditCircuitCoordinator\.snapshot\(\)/, 'contract names the real UnifiedCircuitCoordinator snapshot() shape');
-  assert.equal(report.bundleInjection.pendingIntegrationPoint.expectedGlobals.includes('__auditUnifiedCircuitCoordinator'), true);
-  assert.deepEqual(report.bundleInjection.pendingIntegrationPoint.requiredReadback, ['installed', 'tierCounts', 'fallbackEventsByReason']);
-  assert.deepEqual([...report.bundleInjection.pendingIntegrationPoint.requiredReadback], ['installed', 'tierCounts', 'fallbackEventsByReason']);
-  assert.equal(report.slot.status, 'not-acquired');
-  assert.equal(report.slot.chromeLockHeld, false);
-  assert.deepEqual(Object.keys(PENDING_BUNDLE_INJECTION).includes('injectionPoint'), true);
-  // pending report written to out/, no raw traces / markdown
-  assert.deepEqual(fs.readdirSync(outDir), ['optin-dual-run-results.json']);
-  assert.equal(readJson(path.join(outDir, 'optin-dual-run-results.json')).status, 'pending-integration');
+  assert.match(report.bundleInjection.injectionPoint, /never evaluated/);
+  assert.match(report.bundleInjection.contract, /stale-bundle detector/);
+  assert.equal(report.bundleInjection.pendingIntegrationPoint, undefined);
+  assert.equal(ABSENT_BUNDLE_INJECTION.status, 'absent');
+  assert.deepEqual(Object.keys(ABSENT_BUNDLE_INJECTION).includes('injectionPoint'), true);
+  assert.deepEqual(
+    fs.readdirSync(outDir).sort(),
+    ['OPTIN-DUAL-RUN-REPORT.md', 'optin-dual-run-results.json', 'raw-traces.json'].sort(),
+  );
+  assert.equal(readJson(path.join(outDir, 'optin-dual-run-results.json')).status, 'completed');
 
-  // invalid bundle script (node builtin require) is rejected before any driver use
-  const invalid = await runLocalDualRun({ games: ['clash-royale'], browser: spyBrowser, bundleScript: 'const fs = require("node:fs");' });
-  assert.equal(invalid.status, 'pending-integration');
-  assert.match(invalid.reason, /invalid bundle script/);
-  assert.equal(newContextCalls, 0);
-
-  // buildBundle throw is also fail-closed
-  const threw = await runLocalDualRun({ games: ['clash-royale'], browser: spyBrowser, buildBundle: async () => { throw new Error('bundler offline'); } });
-  assert.equal(threw.status, 'pending-integration');
-  assert.match(threw.reason, /buildBundle threw: bundler offline/);
-
-  // buildBundle success runs with the returned script and records its sha256
-  const built = createFakeWorld({ bundleMarker: '/*built*/globalThis.__x=1;' });
-  const ok = await runLocalDualRun({
+  // a garbage or throwing bundle option is IGNORED (never evaluated, never injected)
+  const invalid = await runLocalDualRun({ games: ['clash-royale'], browser: spyBrowser, gameSpecs: [tinySpec()], bundleScript: 'const fs = require("node:fs");' });
+  assert.equal(invalid.status, 'completed');
+  assert.equal(invalid.ok, true);
+  const threw = await runLocalDualRun({
+    games: ['clash-royale'], browser: spyBrowser, gameSpecs: [tinySpec()],
+    buildBundle: async () => { throw new Error('bundler offline'); },
+  });
+  assert.equal(threw.status, 'completed', 'buildBundle is never invoked any more');
+  assert.equal(threw.ok, true);
+  const built = await runLocalDualRun({
     games: ['clash-royale'],
-    browser: built.browser,
+    browser: spyBrowser,
     gameSpecs: [tinySpec()],
     buildBundle: async () => '/*built*/globalThis.__x=1;',
   });
-  assert.equal(ok.status, 'completed');
-  assert.equal(ok.ok, true);
-  assert.equal(ok.bundleInjection.source, 'options.buildBundle()');
-  assert.equal(ok.bundleInjection.sha256, crypto.createHash('sha256').update('/*built*/globalThis.__x=1;', 'utf8').digest('hex'));
+  assert.equal(built.status, 'completed');
+  assert.equal(built.ok, true);
+  assert.equal(built.bundleInjection.status, 'absent');
+  assert.equal(built.bundleInjection.sha256, null, 'ignored buildBundle output is never fingerprinted or injected');
 });
 
 // ---------------------------------------------------------------------------
 // End-to-end fail-closed readback / event tap through the runner
 // ---------------------------------------------------------------------------
 
-test('M343 teeth: missing opt-in readback or bad stats fail closed end-to-end (no native-vs-native pass)', async () => {
-  const noReadback = createFakeWorld({
-    optinReadbackFor: (runInfo) => (runInfo.arm === 'opt-in' || runInfo.arm === 'opt-in-again'
-      ? { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null }
-      : { installed: false, installError: null, tierCounts: null, fallbackEventsByReason: null }),
+test('M155: a stale opt-in bundle detected in either native pass fails closed end-to-end', async () => {
+  const stale = createFakeWorld({
+    optinReadbackFor: (runInfo) => (runInfo.arm === 'native-again'
+      ? { installed: true, present: true, tierCounts: { l1: 1 }, fallbackEventsByReason: { OTHER: 0 }, stats: null }
+      : { installed: false, present: false, installError: null, tierCounts: null, fallbackEventsByReason: null }),
   });
-  const r1 = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: noReadback.browser, gameSpecs: [tinySpec()] });
+  const r1 = await runLocalDualRun({ games: ['clash-royale'], browser: stale.browser, gameSpecs: [tinySpec()] });
   assert.equal(r1.ok, false);
-  assert.equal(r1.p0.stats.allOptInInstalled, false);
-  assert.equal(r1.p0.gameResults[0].optInInstall.installStatus, 'missing-stats');
-  assert.equal(r1.p0.gameResults[0].optInMatchesNative, false, 'native-vs-native self-agreement must not pass');
-  assert.equal(r1.p0.gameResults[0].behaviorPass, false);
+  assert.equal(r1.p0.gameResults[0].optInInstallAgain.installStatus, 'stale-bundle-present');
+  assert.equal(r1.p0.gameResults[0].optInInstallAgain.present, true);
+  assert.equal(r1.p0.gameResults[0].nativeDeterministic, true, 'snapshots/events still deterministically agree');
+  assert.equal(r1.p0.gameResults[0].behaviorPass, false, 'stale bundle presence breaks behaviorPass');
   assert.equal(r1.p0.gameResults[0].p0Pass, false);
+  assert.notEqual(r1.p0.gameResults[0].optInStatsAgain, null, 'stale stats disclosed for the report');
+  assert.equal(r1.p0.gameResults[0].optInStatsAgain.tierCounts.l1, 1);
 
-  const badStats = createFakeWorld({
-    optinReadbackFor: (runInfo) => ({
-      installed: true,
-      installError: null,
-      tierCounts: runInfo.arm.startsWith('opt-in') ? { l1: 1 } : null,
-      fallbackEventsByReason: null,
-      stats: null,
-    }),
+  // a stale hook that carries no stats is still detected purely by presence
+  const staleBare = createFakeWorld({
+    optinReadbackFor: () => ({ installed: true, present: true, tierCounts: null, fallbackEventsByReason: null }),
   });
-  const r2 = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: badStats.browser, gameSpecs: [tinySpec()] });
+  const r2 = await runLocalDualRun({ games: ['clash-royale'], browser: staleBare.browser, gameSpecs: [tinySpec()] });
   assert.equal(r2.ok, false);
-  assert.equal(r2.p0.gameResults[0].optInInstall.installStatus, 'invalid-stats');
-
-  const installError = createFakeWorld({
-    optinReadbackFor: (runInfo) => ({ installed: false, installError: 'bundle install threw', tierCounts: null, fallbackEventsByReason: null }),
-  });
-  const r3 = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser: installError.browser, gameSpecs: [tinySpec()] });
-  assert.equal(r3.ok, false);
-  assert.equal(r3.p0.gameResults[0].optInInstall.installStatus, 'install-error');
-  assert.match(r3.p0.gameResults[0].optInInstall.installError, /bundle install threw/);
+  assert.equal(r2.p0.gameResults[0].optInInstall.installStatus, 'stale-bundle-present');
+  assert.deepEqual(r2.p0.gameResults[0].optInStats, { tierCounts: null, fallbackEventsByReason: null, stats: null }, 'stale-present stats object disclosed with null maps');
 });
 
 test('M343 teeth: missing/truncated/mismatched event taps fail closed end-to-end', async () => {
@@ -701,7 +671,7 @@ test('M343 teeth: missing/truncated/mismatched event taps fail closed end-to-end
       dropped: 0,
       events: [
         { order: 1, kind: 'dispatch', type: 'click', target: 'button#start', currentTarget: 'button#start', defaultPrevented: false },
-        { order: 2, kind: 'listener', type: 'click', target: 'button#start', currentTarget: 'button#start', defaultPrevented: runInfo.arm.startsWith('opt-in') },
+        { order: 2, kind: 'listener', type: 'click', target: 'button#start', currentTarget: 'button#start', defaultPrevented: runInfo.arm === 'native-again' },
       ],
       error: null,
     }),
@@ -721,7 +691,7 @@ test('M343 teeth: missing/truncated/mismatched event taps fail closed end-to-end
   assert.equal(r2.p0.gameResults[0].eventComparison.reason, 'tap-truncated');
 
   const missingWorld = createFakeWorld({
-    eventTapFor: (runInfo) => (runInfo.arm === 'opt-in'
+    eventTapFor: (runInfo) => (runInfo.arm === 'native-again'
       ? { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'tap not installed' }
       : { installed: true, version: 'm2-event-tap/1', order: 0, dropped: 0, events: [], error: null }),
   });
@@ -749,7 +719,7 @@ test('M343 teeth: default seed is the M2 formal seed 1592594996 in both arms; ex
   const { world, browser } = createFakeWorld();
   const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser, gameSpecs: [tinySpec()] });
   assert.equal(report.environment.seed, 1592594996);
-  assert.deepEqual(world.runs.map((r) => r.page.initScripts[0]), ['seed', 'seed', 'seed', 'seed']);
+  assert.deepEqual(world.runs.map((r) => r.page.initScripts[0]), ['seed', 'seed']);
   assert.equal(world.runs.every((r) => r.page.initScriptSources[0].includes('state=1592594996>>>0')), true, 'seed script uses the formal seed in every arm');
 
   const { world: w2, browser: b2 } = createFakeWorld();
@@ -1047,20 +1017,8 @@ test('M343 teeth: parseArgs validates flags and defaults to the preferred games 
   assert.equal(parseArgs(['--help']).help, true);
 });
 
-test('M343 teeth: CLI without a bundle exits 2 with a pending-integration out/ report and never starts Chrome', (t) => {
-  const outDir = tmpDir(t, 'm343-cli-');
-  const cli = spawnSync(process.execPath, [LOCAL_RUN_PATH, '--games', 'clash-royale', '--out-dir', outDir], { encoding: 'utf8', timeout: 30000 });
-  assert.equal(cli.status, 2, `pending CLI must exit 2: stderr=${cli.stderr}`);
-  const stdout = JSON.parse(cli.stdout);
-  assert.equal(stdout.status, 'pending-integration');
-  assert.equal(stdout.ok, false);
-  assert.match(stdout.reason, /no audit bundle supplied/);
-  assert.deepEqual(fs.readdirSync(outDir), ['optin-dual-run-results.json']);
-  const written = readJson(path.join(outDir, 'optin-dual-run-results.json'));
-  assert.equal(written.schemaVersion, LOCAL_DUAL_RUN_SCHEMA_VERSION);
-  assert.equal(written.status, 'pending-integration');
-  assert.equal(written.bundleInjection.status, 'pending-integration');
-
+test('M155: CLI without a bundle runs natively (no pending state); --bundle-script is accepted but ignored', (t) => {
+  const outDir = tmpDir(t, 'm155-cli-');
   const help = spawnSync(process.execPath, [LOCAL_RUN_PATH, '--help'], { encoding: 'utf8', timeout: 30000 });
   assert.equal(help.status, 0);
   assert.equal(help.stdout.trim(), LOCAL_DUAL_RUN_USAGE);
@@ -1069,9 +1027,12 @@ test('M343 teeth: CLI without a bundle exits 2 with a pending-integration out/ r
   assert.equal(badArg.status, 2);
   assert.match(badArg.stderr, /Unknown argument/);
 
-  const missingBundle = spawnSync(process.execPath, [LOCAL_RUN_PATH, '--bundle-script', path.join(outDir, 'nope.js'), '--out-dir', outDir], { encoding: 'utf8', timeout: 30000 });
-  assert.equal(missingBundle.status, 2);
-  assert.match(missingBundle.stderr, /failed to read --bundle-script/);
+  // --bundle-script with a missing file is no longer read at all: the run
+  // proceeds to the browser-launch path and fails there (exit 1, not 2),
+  // proving the file was never opened for injection.
+  const missingBundle = spawnSync(process.execPath, [LOCAL_RUN_PATH, '--bundle-script', path.join(outDir, 'nope.js'), '--out-dir', outDir], { encoding: 'utf8', timeout: 60000 });
+  assert.notEqual(missingBundle.status, 2, 'missing bundle file must not be a CLI read error any more');
+  assert.doesNotMatch(missingBundle.stderr + missingBundle.stdout, /failed to read --bundle-script/);
 });
 
 test('M343 teeth: buildGameSpec reuses M310 steps/probes and supports validated extra steps', () => {

@@ -2,7 +2,8 @@
 //
 // Scope: the cold-deck trajectory (title -> deck, clickSel `[data-action="play"]`
 // -> `#screen-deck`, see tools/bench-baseline/page-hooks.mjs BLOCK_SPECS) measured
-// on two arms -- the audit opt-in arm and the native (original Chrome) arm --
+// on two arms -- the audit engine arm ('audit', a timing arm only; the retired
+// opt-in bundle arm no longer exists) and the native (original Chrome) arm --
 // under the docs/06 caliber:
 //   - dual caliber, never mixed: peak frameMs (caliber A) and click-to-settled
 //     wall clock wallToSettled (caliber B, >=3 clean rAF + gl.finish checkpoint,

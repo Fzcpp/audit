@@ -671,12 +671,13 @@ test('m364: runOptinDual explicit games override is forwarded; real M343 pending
   await drivers.runOptinDual({ games: { preferred: ['clash-royale', 'boxhead'] } });
   assert.deepEqual(seenOptions.games, ['boxhead']);
 
-  // Default runner is the REAL M343 runLocalDualRun: without a bundle it returns
-  // status 'pending-integration', ok=false and never launches Chrome/slot.
+  // Default runner is the REAL runLocalDualRun (M155: no bundle needed):
+  // without an injected browser it now proceeds to launch and fails closed
+  // as slot-unavailable (no real .team in this fixture), never pending.
   const realDrivers = createM2FormalWindowDrivers({ dualRun: { games: ['clash-royale', 'boxhead'] } });
   const err = await expectDriverError(() => realDrivers.runOptinDual({}), 'optin-dual-not-completed', 'runOptinDual');
-  assert.equal(err.details.status, 'pending-integration');
-  assert.match(err.message, /pending-integration/);
+  assert.equal(err.details.status, 'slot-unavailable');
+  assert.match(err.message, /slot-unavailable/);
 });
 
 test('m364: runOptinDual fails closed on schema/status/ok/p0 shape violations, runner throws and option violations', async () => {
