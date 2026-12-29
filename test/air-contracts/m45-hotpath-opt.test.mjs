@@ -300,6 +300,53 @@ test('M45: externally duplicated earlier row interns to the earliest id', () => 
   assert.equal(tables.gradients.length, 3, 'no new row appended');
 });
 
+test('M45: corrupt row before an index hit still throws (prefix re-keyed)', () => {
+  const tables = createSideTables();
+  const rowB = { kind: 2, angle: 90, stops: [] };
+  assert.equal(addSideRowRuntime(tables, 'gradients', cloneSideRow(GRADIENT_ROW)), 1);
+  assert.equal(addSideRowRuntime(tables, 'gradients', rowB), 2);
+  // Replace row 1 with an unkeyable row behind the index's back, then add
+  // B (index hit at 2). The base linear scan keys row 1 first and throws;
+  // the index shortcut must not return 2 silently. (P2-1 residual r2.)
+  tables.gradients[0] = { bad: () => 1 };
+  assert.throws(
+    () => addSideRowRuntime(tables, 'gradients', cloneSideRow(rowB)),
+    TypeError,
+  );
+});
+
+test('M45: throwing-getter row before an index hit still throws', () => {
+  const tables = createSideTables();
+  const rowB = { kind: 2, angle: 90, stops: [] };
+  assert.equal(addSideRowRuntime(tables, 'gradients', cloneSideRow(GRADIENT_ROW)), 1);
+  assert.equal(addSideRowRuntime(tables, 'gradients', rowB), 2);
+  const poison = {};
+  Object.defineProperty(poison, 'kind', {
+    enumerable: true,
+    get() { throw new TypeError('getter boom'); },
+  });
+  tables.gradients[0] = poison;
+  assert.throws(
+    () => addSideRowRuntime(tables, 'gradients', cloneSideRow(rowB)),
+    TypeError,
+  );
+});
+
+test('M45: replacement-created earlier duplicate interns to the earliest id', () => {
+  const tables = createSideTables();
+  const rowB = { kind: 2, angle: 90, stops: [] };
+  // Insert B first, then A: index maps A -> 2.
+  assert.equal(addSideRowRuntime(tables, 'gradients', cloneSideRow(rowB)), 1);
+  assert.equal(addSideRowRuntime(tables, 'gradients', cloneSideRow(GRADIENT_ROW)), 2);
+  // Replace row 1 in place with a clone of A -> [A, A]. Base returns the
+  // first match (1); the index shortcut must not win with the later id 2.
+  // (P2-1 residual r2 — the replace-in-place arrangement, distinct from
+  // the unshift arrangement covered above.)
+  tables.gradients[0] = cloneSideRow(GRADIENT_ROW);
+  assert.equal(addSideRowRuntime(tables, 'gradients', cloneSideRow(GRADIENT_ROW)), 1);
+  assert.equal(tables.gradients.length, 2, 'no new row appended');
+});
+
 test('M45: fail-closed guards unchanged (unknown kind / bad container)', () => {
   const tables = createSideTables();
   assert.throws(() => addSideRowRuntime(tables, 'nope', {}), TypeError);

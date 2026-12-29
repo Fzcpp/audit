@@ -581,17 +581,17 @@ function isSideTableKindRuntime(tableKind) {
 // Per-container interning indexes (M45): canonical row key -> 1-based id,
 // one Map per table kind, kept in a WeakMap keyed by the container so the
 // index lifetime follows the container and no enumerable state leaks onto
-// the caller's tables object. The scan below is the correctness oracle: an
-// index hit is re-verified against the stored row's canonical key before
-// it is trusted, and any detectable drift (rows appended/replaced/spliced
-// outside addSideRowRuntime, a foreign container shape) falls back to the
-// linear scan, which also rebuilds the index. Row *contents* are never
-// trusted after insertion — rows are deep-copied canonical clones, and a
-// caller mutating a stored row in place changes its recomputed key, which
-// the re-verification catches and the scan then resolves truthfully. Rows
+// the caller's tables object. The base linear scan remains the correctness
+// oracle: an index hit is served only after the rows before it have been
+// re-keyed in scan order, unguarded — so under external drift (rows
+// appended/replaced/spliced or mutated in place outside
+// addSideRowRuntime) a corrupt or throwing-getter earlier row throws
+// exactly as base, an earlier duplicate wins, and the hit row itself is
+// re-verified before its id is returned. Any mismatch falls through to
+// the full scan below, which also rebuilds drifted index entries. Rows
 // that no longer canonicalize at all (non-typed values, excessive nesting)
-// are fail-closed: their key-computation TypeError propagates, exactly as
-// the unindexed linear scan did — corrupt tables are never silently skipped.
+// are fail-closed: their key-computation TypeError propagates — corrupt
+// tables are never silently skipped.
 const SIDE_TABLE_INDEXES = new WeakMap();
 
 function sideTableIndexFor(tables, tableKind) {
@@ -623,11 +623,24 @@ export function addSideRowRuntime(tables, tableKind, row) {
   const index = sideTableIndexFor(tables, tableKind);
   const hit = index.get(key);
   if (hit !== undefined && hit >= 1 && hit <= table.length) {
-    // Re-verify: the stored row must still canonicalize to the same key.
-    // A caller who replaced/spliced/mutated rows behind our back misses
-    // here and takes the scan path, exactly as before this index existed.
-    // Key-computation errors propagate (fail-closed): a stored row that no
-    // longer canonicalizes must throw, not be silently skipped.
+    // Base-exact prefix verification: key every row before the hit in
+    // scan order, unguarded. A corrupt/throwing-getter earlier row throws
+    // exactly as the base linear scan did (fail-closed — never silently
+    // skipped); an earlier row canonicalizing to the same key is the
+    // first match and wins, so repair the index to it and return it.
+    let earlier = false;
+    for (let i = 0; i < hit - 1; i += 1) {
+      if (sideRowRuntimeKey(table[i], 0) === key) {
+        index.set(key, i + 1);
+        earlier = true;
+        break;
+      }
+    }
+    if (earlier) return index.get(key);
+    // Re-verify the hit row itself: it must still canonicalize to the
+    // same key. A caller who replaced/spliced/mutated rows behind our
+    // back misses here and takes the full scan path below, exactly as
+    // before this index existed.
     if (sideRowRuntimeKey(table[hit - 1], 0) === key) return hit;
   }
   for (let i = 0; i < table.length; i += 1) {
