@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use ttf_parser::gpos::{PairAdjustment, PositioningSubtable};
-use ttf_parser::gsub::{LigatureSubstitution, SubstitutionSubtable};
+use ttf_parser::gsub::{LigatureSet, LigatureSubstitution, SubstitutionSubtable};
 use ttf_parser::opentype_layout::{
     ChainedContextLookup, ClassDefinition, ContextLookup, Coverage, LayoutTable,
 };
@@ -340,20 +340,7 @@ fn collect_gsub_lookup_indices(face: &Face<'_>, tags: &[&[u8; 4]]) -> Vec<u16> {
     lookup_indices
 }
 
-/// True when a single GSUB ligature subtable has a rule starting at `start` whose trailing
-/// components match `glyphs[start + 1..]`.
-fn ligature_subtable_matches(
-    lig: &LigatureSubstitution<'_>,
-    glyphs: &[GlyphId],
-    start: usize,
-) -> bool {
-    let first = glyphs[start];
-    let Some(set_index) = lig.coverage.get(first) else {
-        return false;
-    };
-    let Some(set) = lig.ligature_sets.get(set_index) else {
-        return false;
-    };
+fn ligature_set_matches(set: &LigatureSet<'_>, glyphs: &[GlyphId], start: usize) -> bool {
     for record in set.into_iter() {
         let components = record.components;
         if components.is_empty() {
@@ -381,8 +368,35 @@ fn ligature_subtable_matches(
     false
 }
 
-fn coverage_contains(coverage: &Coverage<'_>, glyph: GlyphId) -> bool {
-    coverage.get(glyph).is_some()
+/// True when a single GSUB ligature subtable has a rule starting at `start` whose trailing
+/// components match `glyphs[start + 1..]`.
+fn ligature_subtable_matches(
+    lig: &LigatureSubstitution<'_>,
+    glyphs: &[GlyphId],
+    start: usize,
+) -> bool {
+    let first = glyphs[start];
+    let Some(set_index) = lig.coverage.get(first) else {
+        return false;
+    };
+    let Some(set) = lig.ligature_sets.get(set_index) else {
+        return false;
+    };
+    ligature_set_matches(&set, glyphs, start)
+}
+
+/// Same as [`ligature_subtable_matches`] but reuses a coverage index already resolved by the
+/// glyph candidate cache (skips the per-call coverage parse/binary search).
+fn ligature_subtable_matches_covered(
+    lig: &LigatureSubstitution<'_>,
+    glyphs: &[GlyphId],
+    start: usize,
+    set_index: u16,
+) -> bool {
+    let Some(set) = lig.ligature_sets.get(set_index) else {
+        return false;
+    };
+    ligature_set_matches(&set, glyphs, start)
 }
 
 /// True when any GSUB `liga`/`clig` ligature rule starting with glyph `first` has trailing
@@ -410,41 +424,27 @@ fn has_ligature_match(
     false
 }
 
-fn context_lookup_matches(
+fn context_lookup_matches_covered(
     ctx: &ContextLookup<'_>,
     glyphs: &[GlyphId],
     start: usize,
+    coverage_index: u16,
 ) -> bool {
-    let first = glyphs[start];
     match ctx {
-        ContextLookup::Format1 { coverage, sets } => {
-            coverage_contains(coverage, first)
-                && sets
-                    .get(coverage.get(first).unwrap_or(0))
-                    .is_some_and(|set| {
-                        set.into_iter().any(|rule| {
-                            glyph_seq_matches(rule.input.into_iter(), glyphs, start)
-                        })
-                    })
-        }
-        ContextLookup::Format2 {
-            coverage,
-            classes,
-            sets,
-        } => coverage_contains(coverage, first)
-            && sets.get(classes.get(first)).is_some_and(|set| {
+        ContextLookup::Format1 { sets, .. } => sets.get(coverage_index).is_some_and(|set| {
+            set.into_iter().any(|rule| {
+                glyph_seq_matches(rule.input.into_iter(), glyphs, start)
+            })
+        }),
+        ContextLookup::Format2 { classes, sets, .. } => {
+            let first = glyphs[start];
+            sets.get(classes.get(first)).is_some_and(|set| {
                 set.into_iter().any(|rule| {
                     class_seq_matches(rule.input.into_iter(), classes, glyphs, start)
                 })
-            }),
-        ContextLookup::Format3 {
-            coverage,
-            coverages,
-            lookups: _,
-        } => {
-            if !coverage_contains(coverage, first) {
-                return false;
-            }
+            })
+        }
+        ContextLookup::Format3 { coverages, .. } => {
             let mut pos = start + 1;
             for i in 0..coverages.len() {
                 let Some(cov) = coverages.get(i) else {
@@ -460,72 +460,54 @@ fn context_lookup_matches(
     }
 }
 
-fn chained_context_lookup_matches(
+fn chained_context_lookup_matches_covered(
     chain: &ChainedContextLookup<'_>,
     glyphs: &[GlyphId],
     start: usize,
+    coverage_index: u16,
 ) -> bool {
     let first = glyphs[start];
     match chain {
-        ChainedContextLookup::Format1 { coverage, sets } => {
-            coverage_contains(coverage, first)
-                && sets
-                    .get(coverage.get(first).unwrap_or(0))
-                    .is_some_and(|set| {
-                        set.into_iter().any(|rule| {
-                            let input_len = rule.input.len() as usize;
-                            backtrack_glyph_matches(rule.backtrack, glyphs, start)
-                                && glyph_seq_matches(rule.input.into_iter(), glyphs, start)
-                                && seq_after_matches(
-                                    rule.lookahead.into_iter(),
-                                    glyphs,
-                                    start + 1 + input_len,
-                                )
-                        })
-                    })
+        ChainedContextLookup::Format1 { sets, .. } => {
+            sets.get(coverage_index).is_some_and(|set| {
+                set.into_iter().any(|rule| {
+                    let input_len = rule.input.len() as usize;
+                    backtrack_glyph_matches(rule.backtrack, glyphs, start)
+                        && glyph_seq_matches(rule.input.into_iter(), glyphs, start)
+                        && seq_after_matches(
+                            rule.lookahead.into_iter(),
+                            glyphs,
+                            start + 1 + input_len,
+                        )
+                })
+            })
         }
         ChainedContextLookup::Format2 {
-            coverage,
             backtrack_classes,
             input_classes,
             lookahead_classes,
             sets,
-        } => {
-            coverage_contains(coverage, first)
-                && sets
-                    .get(input_classes.get(first))
-                    .is_some_and(|set| {
-                        set.into_iter().any(|rule| {
-                            let input_len = rule.input.len() as usize;
-                            backtrack_class_matches(
-                                rule.backtrack,
-                                backtrack_classes,
-                                glyphs,
-                                start,
-                            ) && class_seq_matches(
-                                rule.input.into_iter(),
-                                input_classes,
-                                glyphs,
-                                start,
-                            ) && class_after_matches(
-                                rule.lookahead.into_iter(),
-                                lookahead_classes,
-                                glyphs,
-                                start + 1 + input_len,
-                            )
-                        })
-                    })
-        }
+            ..
+        } => sets.get(input_classes.get(first)).is_some_and(|set| {
+            set.into_iter().any(|rule| {
+                let input_len = rule.input.len() as usize;
+                backtrack_class_matches(rule.backtrack, backtrack_classes, glyphs, start)
+                    && class_seq_matches(rule.input.into_iter(), input_classes, glyphs, start)
+                    && class_after_matches(
+                        rule.lookahead.into_iter(),
+                        lookahead_classes,
+                        glyphs,
+                        start + 1 + input_len,
+                    )
+            })
+        }),
         ChainedContextLookup::Format3 {
-            coverage,
             backtrack_coverages,
             input_coverages,
             lookahead_coverages,
             lookups: _,
+            ..
         } => {
-            if !coverage_contains(coverage, first) {
-                return false;
-            }
             for i in 0..backtrack_coverages.len() {
                 let pos = start.checked_sub((backtrack_coverages.len() - i) as usize);
                 let Some(cov) = backtrack_coverages.get(i) else {
@@ -566,14 +548,29 @@ fn contextual_subtable_matches(
     glyphs: &[GlyphId],
     start: usize,
 ) -> bool {
+    let Some(coverage_index) = subtable.coverage().get(glyphs[start]) else {
+        return false;
+    };
+    contextual_subtable_matches_covered(subtable, glyphs, start, coverage_index)
+}
+
+/// Same as [`contextual_subtable_matches`] but reuses a coverage index already resolved by
+/// the glyph candidate cache (a reverse-chaining single substitution whose coverage matched
+/// always reports a contextual match, without re-parsing the subtable coverage).
+fn contextual_subtable_matches_covered(
+    subtable: &SubstitutionSubtable<'_>,
+    glyphs: &[GlyphId],
+    start: usize,
+    coverage_index: u16,
+) -> bool {
     match subtable {
-        SubstitutionSubtable::Context(ctx) => context_lookup_matches(ctx, glyphs, start),
+        SubstitutionSubtable::Context(ctx) => {
+            context_lookup_matches_covered(ctx, glyphs, start, coverage_index)
+        }
         SubstitutionSubtable::ChainContext(chain) => {
-            chained_context_lookup_matches(chain, glyphs, start)
+            chained_context_lookup_matches_covered(chain, glyphs, start, coverage_index)
         }
-        SubstitutionSubtable::ReverseChainSingle(rev) => {
-            rev.coverage.get(glyphs[start]).is_some()
-        }
+        SubstitutionSubtable::ReverseChainSingle(_) => true,
         _ => false,
     }
 }
@@ -810,24 +807,21 @@ fn kern_in_face(
     }
 }
 
-const ADVANCE_CACHE_CAPACITY: usize = 1024;
-const KERN_CACHE_CAPACITY: usize = 512;
-const BBOX_CACHE_CAPACITY: usize = 256;
-
-#[derive(Clone, Copy)]
-struct CacheSlot<V> {
-    key: u64,
-    value: V,
-}
+const ADVANCE_CACHE_CAPACITY: usize = 2048;
+const KERN_CACHE_CAPACITY: usize = 2048;
+const BBOX_CACHE_CAPACITY: usize = 512;
+const GLYPH_CACHE_CAPACITY: usize = 1024;
 
 /// Fixed-capacity open-addressed cache keyed by a non-zero `u64` (`0` means empty slot).
 /// Lookups and inserts are bounded by `capacity`; when the load reaches 75% the table is reset
-/// so memory stays flat and probing can never loop on a full table.
+/// so memory stays flat and probing can never loop on a full table. Keys and values live in
+/// separate arrays so the probe loop only touches the 8-byte key slots.
 struct OpenCache<V: Copy + Default> {
     capacity: usize,
     max_load: usize,
     len: usize,
-    slots: Vec<CacheSlot<V>>,
+    keys: Vec<u64>,
+    values: Vec<V>,
 }
 
 #[inline]
@@ -846,23 +840,31 @@ impl<V: Copy + Default> OpenCache<V> {
             capacity,
             max_load: capacity - capacity / 4,
             len: 0,
-            slots: Vec::new(),
+            keys: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        if !self.keys.is_empty() {
+            self.keys.fill(0);
+            self.len = 0;
         }
     }
 
     #[inline]
     fn get(&self, key: u64) -> Option<V> {
-        if self.slots.is_empty() || key == 0 {
+        if self.keys.is_empty() || key == 0 {
             return None;
         }
         let mask = self.capacity - 1;
         let mut idx = (mix_cache_key(key) as usize) & mask;
         loop {
-            let slot = self.slots[idx];
-            if slot.key == key {
-                return Some(slot.value);
+            let slot_key = self.keys[idx];
+            if slot_key == key {
+                return Some(self.values[idx]);
             }
-            if slot.key == 0 {
+            if slot_key == 0 {
                 return None;
             }
             idx = (idx + 1) & mask;
@@ -873,31 +875,25 @@ impl<V: Copy + Default> OpenCache<V> {
         if key == 0 {
             return;
         }
-        if self.slots.is_empty() {
-            self.slots = vec![
-                CacheSlot {
-                    key: 0,
-                    value: V::default(),
-                };
-                self.capacity
-            ];
+        if self.keys.is_empty() {
+            self.keys = vec![0u64; self.capacity];
+            self.values = vec![V::default(); self.capacity];
         }
         if self.len >= self.max_load {
-            for slot in self.slots.iter_mut() {
-                slot.key = 0;
-            }
+            self.keys.fill(0);
             self.len = 0;
         }
         let mask = self.capacity - 1;
         let mut idx = (mix_cache_key(key) as usize) & mask;
         loop {
-            let slot = &mut self.slots[idx];
-            if slot.key == key {
-                slot.value = value;
+            let slot_key = self.keys[idx];
+            if slot_key == key {
+                self.values[idx] = value;
                 return;
             }
-            if slot.key == 0 {
-                *slot = CacheSlot { key, value };
+            if slot_key == 0 {
+                self.keys[idx] = key;
+                self.values[idx] = value;
                 self.len += 1;
                 return;
             }
@@ -916,6 +912,8 @@ struct QueryCaches {
     advance: OpenCache<f32>,
     kern: OpenCache<f32>,
     bbox: OpenCache<BboxCacheValue>,
+    glyph: OpenCache<u32>,
+    shaping_glyphs: Vec<GlyphId>,
 }
 
 impl QueryCaches {
@@ -924,6 +922,8 @@ impl QueryCaches {
             advance: OpenCache::new(ADVANCE_CACHE_CAPACITY),
             kern: OpenCache::new(KERN_CACHE_CAPACITY),
             bbox: OpenCache::new(BBOX_CACHE_CAPACITY),
+            glyph: OpenCache::new(GLYPH_CACHE_CAPACITY),
+            shaping_glyphs: Vec::new(),
         }
     }
 }
@@ -955,143 +955,594 @@ fn bbox_from_cache(value: BboxCacheValue) -> Result<[f32; 4], GlyphBBoxCode> {
 }
 
 #[derive(Clone, Copy)]
-struct GsubSubtableRef {
+struct CoverageRange {
+    start: u16,
+    end: u16,
+    value: u16,
+}
+
+#[derive(Clone, Copy)]
+struct DecodedCoverage {
+    format: u8,
+    offset: u32,
+    len: u32,
+}
+
+const UNDECODED_COVERAGE: DecodedCoverage = DecodedCoverage {
+    format: 0,
+    offset: 0,
+    len: 0,
+};
+
+// Decoded coverage pools are bounded so a hostile or unusually GSUB-heavy font cannot make
+// parse allocate without bound; specs that do not fit fall back to the live table lookup.
+const MAX_DECODED_GLYPH_POOL: usize = 65_536;
+const MAX_DECODED_RANGE_POOL: usize = 16_384;
+const MAX_DECODED_INNER: usize = 4_096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum GsubSpecKind {
+    Ligature,
+    Other,
+    ReverseChain,
+    ContextFormat3,
+    ChainFormat3,
+    InvalidInner,
+}
+
+#[derive(Clone, Copy)]
+struct GsubSubtableSpec {
     lookup_idx: u16,
     subtable_idx: u16,
+    coverage: DecodedCoverage,
+    kind: GsubSpecKind,
+    inner_start: u32,
+    backtrack_len: u16,
+    input_len: u16,
+    lookahead_len: u16,
 }
 
-const GLYPH_CANDIDATE_BUCKETS: usize = 128;
-const GLYPH_CANDIDATE_WAYS: usize = 2;
-const MAX_CANDIDATES_PER_GLYPH: usize = 1024;
-
-#[derive(Default)]
-struct GlyphCandidates {
-    glyph: u16,
-    overflowed: bool,
-    liga: Vec<GsubSubtableRef>,
-    ctx: Vec<GsubSubtableRef>,
-}
-
-/// Two-way set-associative per-glyph cache of GSUB subtables whose coverage contains that first
-/// glyph.
+/// Coverage subtables for the collected GSUB lookups decoded once at parse time.
 ///
-/// `has_ligature_match`/`has_contextual_match` used to walk every collected lookup subtable and
-/// re-parse its coverage for every sequence position (e.g. 42 lookups / 134 subtables per start
-/// on Arial). Caching the covered subtable references per glyph reduces a repeated
-/// `check_supported_shaping_glyphs` call to only the handful of subtables that can match; the
-/// second way keeps adjacent glyph ids from evicting each other on every position.
+/// Candidate matching used to re-parse every lookup subtable and its coverage table for every
+/// new glyph. Decoding the coverage tables into flat pools turns per-glyph candidate collection
+/// into a handful of comparisons and lets the match path reuse the stored coverage index
+/// instead of re-parsing coverage on every check. Format-3 contextual subtables also store
+/// their inner coverages so the common chain/context match does not re-parse the lookup and
+/// subtable on every position.
+#[derive(Default)]
+struct GsubCandidateTables {
+    liga: Vec<GsubSubtableSpec>,
+    ctx: Vec<GsubSubtableSpec>,
+    glyphs: Vec<u16>,
+    ranges: Vec<CoverageRange>,
+    inner: Vec<DecodedCoverage>,
+}
+
+impl GsubCandidateTables {
+    fn decode_coverage(&mut self, coverage: &Coverage<'_>) -> Option<DecodedCoverage> {
+        match coverage {
+            Coverage::Format1 { glyphs } => {
+                let offset = self.glyphs.len() as u32;
+                let len = u32::from(glyphs.len());
+                if self.glyphs.len() + usize::from(glyphs.len()) > MAX_DECODED_GLYPH_POOL {
+                    return None;
+                }
+                for glyph in *glyphs {
+                    self.glyphs.push(glyph.0);
+                }
+                Some(DecodedCoverage {
+                    format: 1,
+                    offset,
+                    len,
+                })
+            }
+            Coverage::Format2 { records } => {
+                let offset = self.ranges.len() as u32;
+                let len = u32::from(records.len());
+                if self.ranges.len() + usize::from(records.len()) > MAX_DECODED_RANGE_POOL {
+                    return None;
+                }
+                for record in *records {
+                    self.ranges.push(CoverageRange {
+                        start: record.start.0,
+                        end: record.end.0,
+                        value: record.value,
+                    });
+                }
+                Some(DecodedCoverage {
+                    format: 2,
+                    offset,
+                    len,
+                })
+            }
+        }
+    }
+
+    /// Mirrors `ttf_parser::opentype_layout::Coverage::get` exactly, including its binary
+    /// search step and `checked_add` coverage-index overflow behaviour on malformed coverage.
+    #[inline]
+    fn coverage_index(&self, coverage: DecodedCoverage, glyph: GlyphId) -> Option<u16> {
+        use std::cmp::Ordering;
+        let len = coverage.len as usize;
+        if len == 0 {
+            return None;
+        }
+        let offset = coverage.offset as usize;
+        if coverage.format == 1 {
+            let glyphs = &self.glyphs[offset..offset + len];
+            let mut size = len;
+            let mut base = 0usize;
+            while size > 1 {
+                let half = size / 2;
+                let mid = base + half;
+                let cmp = GlyphId(glyphs[mid]).cmp(&glyph);
+                base = if cmp == Ordering::Greater { base } else { mid };
+                size -= half;
+            }
+            if GlyphId(glyphs[base]).cmp(&glyph) == Ordering::Equal {
+                Some(base as u16)
+            } else {
+                None
+            }
+        } else {
+            let records = &self.ranges[offset..offset + len];
+            let compare = |record: CoverageRange| {
+                if glyph.0 < record.start {
+                    Ordering::Greater
+                } else if glyph.0 <= record.end {
+                    Ordering::Equal
+                } else {
+                    Ordering::Less
+                }
+            };
+            let mut size = len;
+            let mut base = 0usize;
+            while size > 1 {
+                let half = size / 2;
+                let mid = base + half;
+                let cmp = compare(records[mid]);
+                base = if cmp == Ordering::Greater { base } else { mid };
+                size -= half;
+            }
+            let record = records[base];
+            if compare(record) == Ordering::Equal {
+                record.value.checked_add(glyph.0 - record.start)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn context_format3_matches(
+        &self,
+        spec: &GsubSubtableSpec,
+        glyphs: &[GlyphId],
+        start: usize,
+    ) -> bool {
+        let base = spec.inner_start as usize;
+        let mut pos = start + 1;
+        for i in 0..spec.input_len as usize {
+            let coverage = self.inner[base + i];
+            match glyphs.get(pos) {
+                Some(&g) if self.coverage_index(coverage, g).is_some() => pos += 1,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn chain_format3_matches(
+        &self,
+        spec: &GsubSubtableSpec,
+        glyphs: &[GlyphId],
+        start: usize,
+    ) -> bool {
+        let base = spec.inner_start as usize;
+        let backtrack_len = spec.backtrack_len as usize;
+        for i in 0..backtrack_len {
+            let pos = start.checked_sub(backtrack_len - i);
+            let coverage = self.inner[base + i];
+            match pos.and_then(|p| glyphs.get(p)) {
+                Some(&g) if self.coverage_index(coverage, g).is_some() => {}
+                _ => return false,
+            }
+        }
+        let input_base = base + backtrack_len;
+        let mut pos = start + 1;
+        for i in 0..spec.input_len as usize {
+            let coverage = self.inner[input_base + i];
+            match glyphs.get(pos) {
+                Some(&g) if self.coverage_index(coverage, g).is_some() => pos += 1,
+                _ => return false,
+            }
+        }
+        let lookahead_base = input_base + spec.input_len as usize;
+        let mut pos = start + 1 + spec.input_len as usize;
+        for i in 0..spec.lookahead_len as usize {
+            let coverage = self.inner[lookahead_base + i];
+            match glyphs.get(pos) {
+                Some(&g) if self.coverage_index(coverage, g).is_some() => pos += 1,
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+fn build_gsub_candidate_tables(
+    face: &Face<'_>,
+    liga_lookups: &[u16],
+    ctx_lookups: &[u16],
+) -> GsubCandidateTables {
+    let mut tables = GsubCandidateTables::default();
+    let Some(gsub) = face.tables().gsub else {
+        return tables;
+    };
+    for &lookup_idx in liga_lookups {
+        let Some(lookup) = gsub.lookups.get(lookup_idx) else {
+            continue;
+        };
+        let mut subtable_idx: u16 = 0;
+        for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
+            if matches!(subtable, SubstitutionSubtable::Ligature(_)) {
+                let coverage = tables
+                    .decode_coverage(&subtable.coverage())
+                    .unwrap_or(UNDECODED_COVERAGE);
+                tables.liga.push(GsubSubtableSpec {
+                    lookup_idx,
+                    subtable_idx,
+                    coverage,
+                    kind: GsubSpecKind::Ligature,
+                    inner_start: 0,
+                    backtrack_len: 0,
+                    input_len: 0,
+                    lookahead_len: 0,
+                });
+            }
+            subtable_idx = subtable_idx.saturating_add(1);
+        }
+    }
+    for &lookup_idx in ctx_lookups {
+        let Some(lookup) = gsub.lookups.get(lookup_idx) else {
+            continue;
+        };
+        let mut subtable_idx: u16 = 0;
+        for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
+            let is_contextual = matches!(
+                subtable,
+                SubstitutionSubtable::Context(_)
+                    | SubstitutionSubtable::ChainContext(_)
+                    | SubstitutionSubtable::ReverseChainSingle(_)
+            );
+            if is_contextual {
+                let coverage = tables
+                    .decode_coverage(&subtable.coverage())
+                    .unwrap_or(UNDECODED_COVERAGE);
+                let mut kind = GsubSpecKind::Other;
+                let mut inner_start = 0u32;
+                let mut backtrack_len = 0u16;
+                let mut input_len = 0u16;
+                let mut lookahead_len = 0u16;
+                match &subtable {
+                    SubstitutionSubtable::ReverseChainSingle(_) => {
+                        kind = GsubSpecKind::ReverseChain;
+                    }
+                    SubstitutionSubtable::Context(ContextLookup::Format3 {
+                        coverages,
+                        ..
+                    }) => {
+                        let input_total = coverages.len();
+                        inner_start = tables.inner.len() as u32;
+                        let mut all_present = true;
+                        let mut budget_ok =
+                            tables.inner.len() + usize::from(input_total) <= MAX_DECODED_INNER;
+                        if budget_ok {
+                            for i in 0..input_total {
+                                let Some(cov) = coverages.get(i) else {
+                                    all_present = false;
+                                    break;
+                                };
+                                let Some(decoded) = tables.decode_coverage(&cov) else {
+                                    budget_ok = false;
+                                    break;
+                                };
+                                tables.inner.push(decoded);
+                            }
+                        }
+                        if all_present && budget_ok {
+                            input_len = input_total;
+                            kind = GsubSpecKind::ContextFormat3;
+                        } else {
+                            tables.inner.truncate(inner_start as usize);
+                            if !all_present {
+                                kind = GsubSpecKind::InvalidInner;
+                            }
+                        }
+                    }
+                    SubstitutionSubtable::ChainContext(ChainedContextLookup::Format3 {
+                        backtrack_coverages,
+                        input_coverages,
+                        lookahead_coverages,
+                        ..
+                    }) => {
+                        let bt_total = backtrack_coverages.len();
+                        let in_total = input_coverages.len();
+                        let la_total = lookahead_coverages.len();
+                        inner_start = tables.inner.len() as u32;
+                        let total = usize::from(bt_total)
+                            + usize::from(in_total)
+                            + usize::from(la_total);
+                        let mut all_present = true;
+                        let mut budget_ok =
+                            tables.inner.len() + total <= MAX_DECODED_INNER;
+                        if budget_ok {
+                            'decode: {
+                                for i in 0..bt_total {
+                                    let Some(cov) = backtrack_coverages.get(i) else {
+                                        all_present = false;
+                                        break 'decode;
+                                    };
+                                    let Some(decoded) = tables.decode_coverage(&cov) else {
+                                        budget_ok = false;
+                                        break 'decode;
+                                    };
+                                    tables.inner.push(decoded);
+                                }
+                                for i in 0..in_total {
+                                    let Some(cov) = input_coverages.get(i) else {
+                                        all_present = false;
+                                        break 'decode;
+                                    };
+                                    let Some(decoded) = tables.decode_coverage(&cov) else {
+                                        budget_ok = false;
+                                        break 'decode;
+                                    };
+                                    tables.inner.push(decoded);
+                                }
+                                for i in 0..la_total {
+                                    let Some(cov) = lookahead_coverages.get(i) else {
+                                        all_present = false;
+                                        break 'decode;
+                                    };
+                                    let Some(decoded) = tables.decode_coverage(&cov) else {
+                                        budget_ok = false;
+                                        break 'decode;
+                                    };
+                                    tables.inner.push(decoded);
+                                }
+                            }
+                        }
+                        if all_present && budget_ok {
+                            backtrack_len = bt_total;
+                            input_len = in_total;
+                            lookahead_len = la_total;
+                            kind = GsubSpecKind::ChainFormat3;
+                        } else {
+                            tables.inner.truncate(inner_start as usize);
+                            if !all_present {
+                                kind = GsubSpecKind::InvalidInner;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                tables.ctx.push(GsubSubtableSpec {
+                    lookup_idx,
+                    subtable_idx,
+                    coverage,
+                    kind,
+                    inner_start,
+                    backtrack_len,
+                    input_len,
+                    lookahead_len,
+                });
+            }
+            subtable_idx = subtable_idx.saturating_add(1);
+        }
+    }
+    tables
+}
+
+#[derive(Clone, Copy)]
+struct GsubSubtableRef {
+    spec_idx: u32,
+    coverage_index: u16,
+}
+
+const MAX_CANDIDATES_PER_GLYPH: usize = 1024;
+const MAX_CACHED_GLYPHS: usize = 4096;
+const MAX_CANDIDATE_REFS: usize = 16384;
+
+#[derive(Clone, Copy, Default)]
+struct GlyphCandidateEntry {
+    overflowed: bool,
+    liga_start: u16,
+    liga_len: u16,
+    ctx_start: u16,
+    ctx_len: u16,
+}
+
+struct GlyphCandidateView<'a> {
+    overflowed: bool,
+    liga: &'a [GsubSubtableRef],
+    ctx: &'a [GsubSubtableRef],
+}
+
+/// Direct-indexed per-glyph cache of GSUB subtables whose coverage contains that first glyph.
+///
+/// A bounded two-way set-associative cache keyed by a hash of the glyph id used to let
+/// colliding glyph ids evict each other with a fixed victim slot: on Arial, `S`/`o`/`1` all
+/// mapped to one bucket, so hot sequences rebuilt those glyphs' candidate lists from the full
+/// GSUB table on every position. Indexing directly by glyph id keeps every cached glyph
+/// resident (the whole table resets once `MAX_CACHED_GLYPHS`/`MAX_CANDIDATE_REFS` is reached)
+/// and stores candidate references in shared arenas instead of per-glyph `Vec`s.
 struct GlyphCandidateCache {
-    slots: Vec<[Option<GlyphCandidates>; GLYPH_CANDIDATE_WAYS]>,
+    glyph_count: usize,
+    slots: Vec<u32>,
+    entries: Vec<GlyphCandidateEntry>,
+    liga_refs: Vec<GsubSubtableRef>,
+    ctx_refs: Vec<GsubSubtableRef>,
+    scratch_liga: Vec<GsubSubtableRef>,
+    scratch_ctx: Vec<GsubSubtableRef>,
+    #[cfg(test)]
+    builds: usize,
 }
 
 impl GlyphCandidateCache {
-    fn new() -> Self {
-        Self { slots: Vec::new() }
+    fn new(glyph_count: usize) -> Self {
+        Self {
+            glyph_count,
+            slots: Vec::new(),
+            entries: Vec::new(),
+            liga_refs: Vec::new(),
+            ctx_refs: Vec::new(),
+            scratch_liga: Vec::new(),
+            scratch_ctx: Vec::new(),
+            #[cfg(test)]
+            builds: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.slots.fill(0);
+        self.entries.clear();
+        self.liga_refs.clear();
+        self.ctx_refs.clear();
+    }
+
+    fn ensure<'a>(
+        &'a mut self,
+        tables: &'a GsubCandidateTables,
+        gsub: Option<&LayoutTable<'_>>,
+        glyph: GlyphId,
+    ) -> GlyphCandidateView<'a> {
+        if self.slots.is_empty() {
+            self.slots = vec![0u32; self.glyph_count.max(1)];
+        }
+        let glyph_idx = usize::from(glyph.0);
+        if glyph_idx >= self.slots.len() {
+            self.scratch_liga.clear();
+            self.scratch_ctx.clear();
+            let overflowed = push_glyph_candidates(
+                tables,
+                gsub,
+                glyph,
+                &mut self.scratch_liga,
+                &mut self.scratch_ctx,
+            );
+            if overflowed {
+                self.scratch_liga.clear();
+                self.scratch_ctx.clear();
+            }
+            return GlyphCandidateView {
+                overflowed,
+                liga: &self.scratch_liga,
+                ctx: &self.scratch_ctx,
+            };
+        }
+        let slot = self.slots[glyph_idx];
+        if slot != 0 {
+            let entry = self.entries[slot as usize - 1];
+            return GlyphCandidateView {
+                overflowed: entry.overflowed,
+                liga: &self.liga_refs
+                    [entry.liga_start as usize..entry.liga_start as usize + entry.liga_len as usize],
+                ctx: &self.ctx_refs
+                    [entry.ctx_start as usize..entry.ctx_start as usize + entry.ctx_len as usize],
+            };
+        }
+        if self.entries.len() >= MAX_CACHED_GLYPHS
+            || self.liga_refs.len() + self.ctx_refs.len() >= MAX_CANDIDATE_REFS
+        {
+            self.reset();
+        }
+        let liga_start = self.liga_refs.len();
+        let ctx_start = self.ctx_refs.len();
+        let overflowed = push_glyph_candidates(
+            tables,
+            gsub,
+            glyph,
+            &mut self.liga_refs,
+            &mut self.ctx_refs,
+        );
+        if overflowed {
+            self.liga_refs.truncate(liga_start);
+            self.ctx_refs.truncate(ctx_start);
+        }
+        #[cfg(test)]
+        {
+            self.builds += 1;
+        }
+        self.slots[glyph_idx] = self.entries.len() as u32 + 1;
+        self.entries.push(GlyphCandidateEntry {
+            overflowed,
+            liga_start: liga_start as u16,
+            liga_len: (self.liga_refs.len() - liga_start) as u16,
+            ctx_start: ctx_start as u16,
+            ctx_len: (self.ctx_refs.len() - ctx_start) as u16,
+        });
+        let entry = self.entries[self.entries.len() - 1];
+        GlyphCandidateView {
+            overflowed: entry.overflowed,
+            liga: &self.liga_refs
+                [entry.liga_start as usize..entry.liga_start as usize + entry.liga_len as usize],
+            ctx: &self.ctx_refs
+                [entry.ctx_start as usize..entry.ctx_start as usize + entry.ctx_len as usize],
+        }
     }
 }
 
-fn build_glyph_candidates(
-    gsub: &LayoutTable<'_>,
-    liga_lookups: &[u16],
-    ctx_lookups: &[u16],
+fn spec_coverage_index(
+    tables: &GsubCandidateTables,
+    gsub: Option<&LayoutTable<'_>>,
+    spec: &GsubSubtableSpec,
     glyph: GlyphId,
-) -> GlyphCandidates {
-    let mut out = GlyphCandidates {
-        glyph: glyph.0,
-        overflowed: false,
-        liga: Vec::new(),
-        ctx: Vec::new(),
-    };
+) -> Option<u16> {
+    if spec.coverage.format != 0 {
+        return tables.coverage_index(spec.coverage, glyph);
+    }
+    let lookup = gsub?.lookups.get(spec.lookup_idx)?;
+    let subtable = lookup
+        .subtables
+        .get::<SubstitutionSubtable<'_>>(spec.subtable_idx)?;
+    subtable.coverage().get(glyph)
+}
+
+fn push_glyph_candidates(
+    tables: &GsubCandidateTables,
+    gsub: Option<&LayoutTable<'_>>,
+    glyph: GlyphId,
+    liga_out: &mut Vec<GsubSubtableRef>,
+    ctx_out: &mut Vec<GsubSubtableRef>,
+) -> bool {
     let mut total = 0usize;
-    'build: {
-        for &lookup_idx in liga_lookups {
-            let Some(lookup) = gsub.lookups.get(lookup_idx) else {
-                continue;
-            };
-            let mut subtable_idx: u16 = 0;
-            for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
-                if matches!(subtable, SubstitutionSubtable::Ligature(_))
-                    && subtable.coverage().get(glyph).is_some()
-                {
-                    total += 1;
-                    if total > MAX_CANDIDATES_PER_GLYPH {
-                        out.overflowed = true;
-                        out.liga.clear();
-                        out.ctx.clear();
-                        break 'build;
-                    }
-                    out.liga.push(GsubSubtableRef {
-                        lookup_idx,
-                        subtable_idx,
-                    });
-                }
-                subtable_idx = subtable_idx.saturating_add(1);
+    for (spec_idx, spec) in tables.liga.iter().enumerate() {
+        if let Some(coverage_index) = spec_coverage_index(tables, gsub, spec, glyph) {
+            total += 1;
+            if total > MAX_CANDIDATES_PER_GLYPH {
+                return true;
             }
-        }
-        for &lookup_idx in ctx_lookups {
-            let Some(lookup) = gsub.lookups.get(lookup_idx) else {
-                continue;
-            };
-            let mut subtable_idx: u16 = 0;
-            for subtable in lookup.subtables.into_iter::<SubstitutionSubtable<'_>>() {
-                let is_contextual = matches!(
-                    subtable,
-                    SubstitutionSubtable::Context(_)
-                        | SubstitutionSubtable::ChainContext(_)
-                        | SubstitutionSubtable::ReverseChainSingle(_)
-                );
-                if is_contextual && subtable.coverage().get(glyph).is_some() {
-                    total += 1;
-                    if total > MAX_CANDIDATES_PER_GLYPH {
-                        out.overflowed = true;
-                        out.liga.clear();
-                        out.ctx.clear();
-                        break 'build;
-                    }
-                    out.ctx.push(GsubSubtableRef {
-                        lookup_idx,
-                        subtable_idx,
-                    });
-                }
-                subtable_idx = subtable_idx.saturating_add(1);
-            }
+            liga_out.push(GsubSubtableRef {
+                spec_idx: spec_idx as u32,
+                coverage_index,
+            });
         }
     }
-    out
-}
-
-fn ensure_glyph_candidates<'a>(
-    cache: &'a mut GlyphCandidateCache,
-    gsub: &LayoutTable<'_>,
-    liga_lookups: &[u16],
-    ctx_lookups: &[u16],
-    glyph: GlyphId,
-) -> &'a GlyphCandidates {
-    if cache.slots.is_empty() {
-        cache.slots.resize_with(GLYPH_CANDIDATE_BUCKETS, || [None, None]);
+    for (spec_idx, spec) in tables.ctx.iter().enumerate() {
+        if let Some(coverage_index) = spec_coverage_index(tables, gsub, spec, glyph) {
+            total += 1;
+            if total > MAX_CANDIDATES_PER_GLYPH {
+                return true;
+            }
+            ctx_out.push(GsubSubtableRef {
+                spec_idx: spec_idx as u32,
+                coverage_index,
+            });
+        }
     }
-    let bucket_idx = (mix_cache_key(u64::from(glyph.0)) as usize) & (GLYPH_CANDIDATE_BUCKETS - 1);
-    let hit_way = (0..GLYPH_CANDIDATE_WAYS).find(|&way| match &cache.slots[bucket_idx][way] {
-        Some(cands) => cands.glyph == glyph.0,
-        None => false,
-    });
-    if let Some(way) = hit_way {
-        return cache.slots[bucket_idx][way].as_ref().expect("checked Some");
-    }
-    let built = build_glyph_candidates(gsub, liga_lookups, ctx_lookups, glyph);
-    let victim = if cache.slots[bucket_idx][0].is_none() {
-        0
-    } else if cache.slots[bucket_idx][1].is_none() {
-        1
-    } else {
-        1
-    };
-    let cands = cache.slots[bucket_idx][victim].get_or_insert_with(GlyphCandidates::default);
-    cands.glyph = built.glyph;
-    cands.overflowed = built.overflowed;
-    cands.liga = built.liga;
-    cands.ctx = built.ctx;
-    cands
+    false
 }
 
 /// Cached metrics for one parsed face at one font size.
@@ -1099,7 +1550,9 @@ fn ensure_glyph_candidates<'a>(
 /// The parsed `ttf_parser::Face` is retained for the lifetime of the value so queries
 /// (`advance_of`, `kern_of`, `glyph_bbox`, `fill_advances`, `check_supported_shaping`) do not
 /// re-run table screening and table parsing on every call. Per-code-point results are memoized
-/// in bounded caches; a new `FaceMetrics::parse` replaces the caches wholesale.
+/// in bounded caches; a new `FaceMetrics::parse` starts with empty caches. `Engine::parse_face`
+/// can also switch the resident size in place when the staged font bytes and face index are
+/// unchanged, dropping only size-scaled caches while keeping the parsed face and GSUB tables.
 pub struct FaceMetrics {
     // `face` borrows `font_bytes`'s heap allocation: declared first so it is dropped before
     // `font_bytes` is freed. `font_bytes` is a `Box<[u8]>` whose heap buffer does not move when
@@ -1116,6 +1569,7 @@ pub struct FaceMetrics {
     gpos_kern_lookups: Vec<u16>,
     gsub_liga_lookups: Vec<u16>,
     gsub_context_lookups: Vec<u16>,
+    gsub_tables: GsubCandidateTables,
     caches: RefCell<QueryCaches>,
     gsub_candidates: RefCell<GlyphCandidateCache>,
 }
@@ -1157,6 +1611,9 @@ impl FaceMetrics {
         let gsub_liga_lookups = collect_gsub_lookup_indices(&face, &GSUB_LIGA_TAGS);
         let gsub_context_lookups =
             collect_gsub_lookup_indices(&face, &[b"ccmp", b"locl", b"rlig", b"dist", b"abvm", b"blwm"]);
+        let gsub_tables =
+            build_gsub_candidate_tables(&face, &gsub_liga_lookups, &gsub_context_lookups);
+        let glyph_count = usize::from(face.number_of_glyphs());
 
         // SAFETY: `face` borrows only from `font_bytes`'s heap allocation. That allocation is
         // owned by the `Box<[u8]>` moved into `Self` (a `Box` move does not move the heap
@@ -1177,9 +1634,36 @@ impl FaceMetrics {
             gpos_kern_lookups,
             gsub_liga_lookups,
             gsub_context_lookups,
+            gsub_tables,
             caches: RefCell::new(QueryCaches::new()),
-            gsub_candidates: RefCell::new(GlyphCandidateCache::new()),
+            gsub_candidates: RefCell::new(GlyphCandidateCache::new(glyph_count)),
         })
+    }
+
+    pub(crate) fn matches_source(&self, bytes: &[u8], face_index: u32) -> bool {
+        self.face_index == face_index
+            && self.font_bytes.len() == bytes.len()
+            && self.font_bytes.as_ref() == bytes
+    }
+
+    #[inline]
+    pub(crate) fn font_size_matches(&self, font_size_px: f32) -> bool {
+        self.font_size_px.to_bits() == font_size_px.to_bits()
+    }
+
+    /// Switch the resident size while keeping the parsed face, decoded GSUB tables and
+    /// size-independent caches (glyph map, glyph candidate lists, font-unit bounding boxes):
+    /// only size-scaled advance/kerning results are dropped.
+    pub(crate) fn reuse_for_size(&mut self, font_size_px: f32) {
+        self.font_size_px = font_size_px;
+        let caches = self.caches.get_mut();
+        caches.advance.clear();
+        caches.kern.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn glyph_candidate_builds(&self) -> usize {
+        self.gsub_candidates.borrow().builds
     }
 
     #[inline]
@@ -1235,7 +1719,8 @@ impl FaceMetrics {
     /// `Some(GlyphId(0))` for the mandatory `U+FFFF` sentinel and for wrap-to-0 deltas).
     pub fn glyph_bbox(&self, code_point: u32) -> Result<[f32; 4], GlyphBBoxCode> {
         let key = u64::from(code_point) + 1;
-        if let Some(cached) = self.caches.borrow_mut().bbox.get(key) {
+        let mut caches = self.caches.borrow_mut();
+        if let Some(cached) = caches.bbox.get(key) {
             return bbox_from_cache(cached);
         }
         let result = self.glyph_bbox_uncached(code_point);
@@ -1246,7 +1731,7 @@ impl FaceMetrics {
                 rect: [0.0; 4],
             },
         };
-        self.caches.borrow_mut().bbox.insert(key, cached);
+        caches.bbox.insert(key, cached);
         result
     }
 
@@ -1283,7 +1768,8 @@ impl FaceMetrics {
             return 0.0;
         }
         let key = ((u64::from(left_cp) + 1) << 32) | u64::from(right_cp);
-        if let Some(value) = self.caches.borrow_mut().kern.get(key) {
+        let mut caches = self.caches.borrow_mut();
+        if let Some(value) = caches.kern.get(key) {
             return value;
         }
         let value = kern_in_face(
@@ -1294,7 +1780,7 @@ impl FaceMetrics {
             left_cp,
             right_cp,
         );
-        self.caches.borrow_mut().kern.insert(key, value);
+        caches.kern.insert(key, value);
         value
     }
 
@@ -1306,11 +1792,14 @@ impl FaceMetrics {
         if code_points.len() < 2 || !self.has_gsub_rules() {
             return ShapingCode::Ok;
         }
-        let mut glyphs = Vec::with_capacity(code_points.len());
+        let mut caches = self.caches.borrow_mut();
+        caches.shaping_glyphs.clear();
+        caches.shaping_glyphs.reserve(code_points.len());
         for &cp in code_points {
-            glyphs.push(self.glyph_for_code_point(cp));
+            let glyph = self.glyph_for_code_point_cached(&mut caches.glyph, cp);
+            caches.shaping_glyphs.push(glyph);
         }
-        self.check_supported_shaping_glyphs(&glyphs)
+        self.check_supported_shaping_glyphs(&caches.shaping_glyphs)
     }
 
     #[inline]
@@ -1319,10 +1808,34 @@ impl FaceMetrics {
     }
 
     #[inline]
-    pub(crate) fn glyph_for_code_point(&self, cp: u32) -> GlyphId {
-        match char::from_u32(cp) {
+    fn glyph_for_code_point_cached(&self, cache: &mut OpenCache<u32>, cp: u32) -> GlyphId {
+        let key = u64::from(cp) + 1;
+        if let Some(glyph) = cache.get(key) {
+            return GlyphId(glyph as u16);
+        }
+        let glyph = match char::from_u32(cp) {
             Some(ch) => self.face.glyph_index(ch).unwrap_or(GlyphId(0)),
             None => GlyphId(0),
+        };
+        cache.insert(key, u32::from(glyph.0));
+        glyph
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn glyph_for_code_point(&self, cp: u32) -> GlyphId {
+        let mut caches = self.caches.borrow_mut();
+        self.glyph_for_code_point_cached(&mut caches.glyph, cp)
+    }
+
+    pub(crate) fn fill_glyphs_le_bytes(&self, input: &[u8], out: &mut Vec<GlyphId>) {
+        out.clear();
+        out.reserve(input.len() / 4);
+        let mut caches = self.caches.borrow_mut();
+        for chunk in input.chunks_exact(4) {
+            let cp = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let glyph = self.glyph_for_code_point_cached(&mut caches.glyph, cp);
+            out.push(glyph);
         }
     }
 
@@ -1336,13 +1849,7 @@ impl FaceMetrics {
         let mut cache = self.gsub_candidates.borrow_mut();
         for start in 0..glyphs.len() {
             let first = glyphs[start];
-            let candidates = ensure_glyph_candidates(
-                &mut cache,
-                &gsub,
-                &self.gsub_liga_lookups,
-                &self.gsub_context_lookups,
-                first,
-            );
+            let candidates = cache.ensure(&self.gsub_tables, Some(&gsub), first);
             if candidates.overflowed {
                 if !self.gsub_liga_lookups.is_empty()
                     && has_ligature_match(&gsub, &self.gsub_liga_lookups, glyphs, start)
@@ -1356,31 +1863,63 @@ impl FaceMetrics {
                 }
                 continue;
             }
-            for entry in &candidates.liga {
-                let Some(lookup) = gsub.lookups.get(entry.lookup_idx) else {
+            for entry in candidates.liga {
+                let spec = &self.gsub_tables.liga[entry.spec_idx as usize];
+                let Some(lookup) = gsub.lookups.get(spec.lookup_idx) else {
                     continue;
                 };
                 let Some(subtable) =
-                    lookup.subtables.get::<SubstitutionSubtable<'_>>(entry.subtable_idx)
+                    lookup.subtables.get::<SubstitutionSubtable<'_>>(spec.subtable_idx)
                 else {
                     continue;
                 };
                 if let SubstitutionSubtable::Ligature(lig) = subtable {
-                    if ligature_subtable_matches(&lig, glyphs, start) {
+                    if ligature_subtable_matches_covered(
+                        &lig,
+                        glyphs,
+                        start,
+                        entry.coverage_index,
+                    ) {
                         return ShapingCode::UnsupportedLigature;
                     }
                 }
             }
-            for entry in &candidates.ctx {
-                let Some(lookup) = gsub.lookups.get(entry.lookup_idx) else {
+            for entry in candidates.ctx {
+                let spec = &self.gsub_tables.ctx[entry.spec_idx as usize];
+                match spec.kind {
+                    GsubSpecKind::ReverseChain => return ShapingCode::UnsupportedContextual,
+                    GsubSpecKind::InvalidInner => continue,
+                    GsubSpecKind::ContextFormat3 => {
+                        if self
+                            .gsub_tables
+                            .context_format3_matches(spec, glyphs, start)
+                        {
+                            return ShapingCode::UnsupportedContextual;
+                        }
+                        continue;
+                    }
+                    GsubSpecKind::ChainFormat3 => {
+                        if self.gsub_tables.chain_format3_matches(spec, glyphs, start) {
+                            return ShapingCode::UnsupportedContextual;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                let Some(lookup) = gsub.lookups.get(spec.lookup_idx) else {
                     continue;
                 };
                 let Some(subtable) =
-                    lookup.subtables.get::<SubstitutionSubtable<'_>>(entry.subtable_idx)
+                    lookup.subtables.get::<SubstitutionSubtable<'_>>(spec.subtable_idx)
                 else {
                     continue;
                 };
-                if contextual_subtable_matches(&subtable, glyphs, start) {
+                if contextual_subtable_matches_covered(
+                    &subtable,
+                    glyphs,
+                    start,
+                    entry.coverage_index,
+                ) {
                     return ShapingCode::UnsupportedContextual;
                 }
             }
@@ -1938,7 +2477,10 @@ mod m1216_shaper_tests {
                 assert_eq!(second, expected, "cached candidate vs fallback for {seq:?}");
             }
         }
-        // Real system font with large GSUB coverage (skipped when unavailable).
+        // Real system font with large GSUB coverage. This portion is best-effort:
+        // on hosts without any of these system fonts it is skipped entirely and the
+        // fixture loop above remains the mandatory gate (real-font absence must not
+        // fail the suite).
         for path in [
             "C:/Windows/Fonts/arial.ttf",
             "C:/Windows/Fonts/calibri.ttf",
@@ -1950,6 +2492,9 @@ mod m1216_shaper_tests {
                 "AVATAR ToWa Rd fi fl ff fi fl",
                 "WAVE AV Ta Va Yo Te 0123",
                 "Score 12345 quick brown fox jumps over the lazy dog",
+                "i\u{0301}",
+                " \u{0323}",
+                "i\u{0308} \u{0323} fi",
             ] {
                 let cps: Vec<u32> = text.chars().map(|ch| ch as u32).collect();
                 let expected = brute_force(&real, &cps);
@@ -2028,11 +2573,11 @@ mod m1216_shaper_tests {
         }
         {
             let caches = m.caches.borrow();
-            assert!(caches.advance.slots.len() <= ADVANCE_CACHE_CAPACITY);
+            assert!(caches.advance.keys.len() <= ADVANCE_CACHE_CAPACITY);
             assert!(caches.advance.len <= caches.advance.max_load);
-            assert!(caches.kern.slots.len() <= KERN_CACHE_CAPACITY);
+            assert!(caches.kern.keys.len() <= KERN_CACHE_CAPACITY);
             assert!(caches.kern.len <= caches.kern.max_load);
-            assert!(caches.bbox.slots.len() <= BBOX_CACHE_CAPACITY);
+            assert!(caches.bbox.keys.len() <= BBOX_CACHE_CAPACITY);
             assert!(caches.bbox.len <= caches.bbox.max_load);
         }
         for &cp in &many {
@@ -2070,5 +2615,525 @@ mod m1216_shaper_tests {
             slice_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             bytes_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
+    }
+
+    fn check_decoded_gsub_coverage_parity(m: &FaceMetrics) {
+        let Some(gsub) = m.face.tables().gsub else {
+            return;
+        };
+        let mut glyphs: Vec<u16> = (0..m.face.number_of_glyphs()).collect();
+        glyphs.extend([0xFFFF, 0x8000, m.face.number_of_glyphs()]);
+        for (name, specs) in [("liga", &m.gsub_tables.liga), ("ctx", &m.gsub_tables.ctx)] {
+            for (spec_idx, spec) in specs.iter().enumerate() {
+                let lookup = gsub.lookups.get(spec.lookup_idx).expect("spec lookup");
+                let subtable = lookup
+                    .subtables
+                    .get::<SubstitutionSubtable<'_>>(spec.subtable_idx)
+                    .expect("spec subtable");
+                let live_coverage = subtable.coverage();
+                for &g in &glyphs {
+                    assert_eq!(
+                        m.gsub_tables.coverage_index(spec.coverage, GlyphId(g)),
+                        live_coverage.get(GlyphId(g)),
+                        "{name} spec {spec_idx} glyph {g}"
+                    );
+                }
+                match (&subtable, spec.kind) {
+                    (
+                        SubstitutionSubtable::Context(ContextLookup::Format3 {
+                            coverages, ..
+                        }),
+                        GsubSpecKind::ContextFormat3,
+                    ) => {
+                        let base = spec.inner_start as usize;
+                        assert_eq!(spec.input_len, coverages.len());
+                        for i in 0..coverages.len() {
+                            let live = coverages.get(i).expect("live inner coverage");
+                            let decoded = m.gsub_tables.inner[base + i as usize];
+                            for &g in &glyphs {
+                                assert_eq!(
+                                    m.gsub_tables.coverage_index(decoded, GlyphId(g)),
+                                    live.get(GlyphId(g)),
+                                    "{name} spec {spec_idx} inner {i} glyph {g}"
+                                );
+                            }
+                        }
+                    }
+                    (
+                        SubstitutionSubtable::ChainContext(ChainedContextLookup::Format3 {
+                            backtrack_coverages,
+                            input_coverages,
+                            lookahead_coverages,
+                            ..
+                        }),
+                        GsubSpecKind::ChainFormat3,
+                    ) => {
+                        let base = spec.inner_start as usize;
+                        let bt = backtrack_coverages.len() as usize;
+                        let inputs = input_coverages.len() as usize;
+                        assert_eq!(spec.backtrack_len, bt as u16);
+                        assert_eq!(spec.input_len, inputs as u16);
+                        assert_eq!(spec.lookahead_len, lookahead_coverages.len());
+                        for i in 0..bt {
+                            let live = backtrack_coverages.get(i as u16).unwrap();
+                            let decoded = m.gsub_tables.inner[base + i];
+                            for &g in &glyphs {
+                                assert_eq!(
+                                    m.gsub_tables.coverage_index(decoded, GlyphId(g)),
+                                    live.get(GlyphId(g)),
+                                    "{name} spec {spec_idx} backtrack {i} glyph {g}"
+                                );
+                            }
+                        }
+                        for i in 0..inputs {
+                            let live = input_coverages.get(i as u16).unwrap();
+                            let decoded = m.gsub_tables.inner[base + bt + i];
+                            for &g in &glyphs {
+                                assert_eq!(
+                                    m.gsub_tables.coverage_index(decoded, GlyphId(g)),
+                                    live.get(GlyphId(g)),
+                                    "{name} spec {spec_idx} input {i} glyph {g}"
+                                );
+                            }
+                        }
+                        let la_base = base + bt + inputs;
+                        for i in 0..lookahead_coverages.len() as usize {
+                            let live = lookahead_coverages.get(i as u16).unwrap();
+                            let decoded = m.gsub_tables.inner[la_base + i];
+                            for &g in &glyphs {
+                                assert_eq!(
+                                    m.gsub_tables.coverage_index(decoded, GlyphId(g)),
+                                    live.get(GlyphId(g)),
+                                    "{name} spec {spec_idx} lookahead {i} glyph {g}"
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The decoded GSUB coverage pools and stored coverage indexes must answer exactly like the
+    /// live `ttf-parser` coverage tables for every glyph of the fixture (always) and of real
+    /// system fonts when present; the real-font portion is skipped on hosts without
+    /// Arial/Calibri/DejaVu so the suite stays green there.
+    #[test]
+    fn decoded_gsub_coverage_matches_live_tables() {
+        let fixture_font = fixture::build_minimal_ttf_with_gsub();
+        let m = FaceMetrics::parse(&fixture_font, 0, 16.0).unwrap();
+        assert!(!m.gsub_tables.liga.is_empty());
+        assert!(!m.gsub_tables.ctx.is_empty());
+        check_decoded_gsub_coverage_parity(&m);
+
+        // Best-effort real-font parity: skipped silently when none of the known
+        // system fonts exists on this host; the fixture check above is mandatory.
+        for path in [
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/calibri.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ] {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Ok(real) = FaceMetrics::parse(&bytes, 0, 16.0) else {
+                continue;
+            };
+            check_decoded_gsub_coverage_parity(&real);
+        }
+    }
+
+    #[test]
+    fn glyph_candidate_cache_keeps_colliding_glyphs_and_handles_bounds() {
+        let mut tables = GsubCandidateTables::default();
+        tables.glyphs.extend_from_slice(&[20, 54, 82]);
+        tables.liga.push(GsubSubtableSpec {
+            lookup_idx: 0,
+            subtable_idx: 0,
+            coverage: DecodedCoverage {
+                format: 1,
+                offset: 0,
+                len: 3,
+            },
+            kind: GsubSpecKind::Ligature,
+            inner_start: 0,
+            backtrack_len: 0,
+            input_len: 0,
+            lookahead_len: 0,
+        });
+        tables.ranges.push(CoverageRange {
+            start: 100,
+            end: 120,
+            value: 7,
+        });
+        tables.ranges.push(CoverageRange {
+            start: 130,
+            end: 130,
+            value: 9,
+        });
+        tables.ctx.push(GsubSubtableSpec {
+            lookup_idx: 1,
+            subtable_idx: 2,
+            coverage: DecodedCoverage {
+                format: 2,
+                offset: 0,
+                len: 2,
+            },
+            kind: GsubSpecKind::Other,
+            inner_start: 0,
+            backtrack_len: 0,
+            input_len: 0,
+            lookahead_len: 0,
+        });
+
+        let mut cache = GlyphCandidateCache::new(200);
+        // All three glyphs used to hash into one two-way bucket; keep them resident together
+        // and interleave lookups for 100 rounds without rebuilding.
+        for _ in 0..100 {
+            let v54 = cache.ensure(&tables, None, GlyphId(54));
+            assert_eq!(v54.liga.len(), 1);
+            assert_eq!(v54.liga[0].spec_idx, 0);
+            assert_eq!(v54.liga[0].coverage_index, 1);
+            assert!(v54.ctx.is_empty());
+            let v20 = cache.ensure(&tables, None, GlyphId(20));
+            assert_eq!(v20.liga[0].coverage_index, 0);
+            let v82 = cache.ensure(&tables, None, GlyphId(82));
+            assert_eq!(v82.liga[0].coverage_index, 2);
+            let v110 = cache.ensure(&tables, None, GlyphId(110));
+            assert!(v110.liga.is_empty());
+            assert_eq!(v110.ctx.len(), 1);
+            assert_eq!(v110.ctx[0].spec_idx, 0);
+            assert_eq!(v110.ctx[0].coverage_index, 17);
+            let v130 = cache.ensure(&tables, None, GlyphId(130));
+            assert_eq!(v130.ctx[0].coverage_index, 9);
+        }
+        assert_eq!(cache.builds, 5, "repeated lookups must reuse cached entries");
+        assert_eq!(cache.entries.len(), 5);
+
+        // Out-of-range glyph ids (malformed cmap results) use the scratch path and never grow
+        // the resident cache.
+        let entries_before = cache.entries.len();
+        let builds_before = cache.builds;
+        let v_oor = cache.ensure(&tables, None, GlyphId(200));
+        assert!(v_oor.liga.is_empty() && v_oor.ctx.is_empty());
+        let v_oor_54 = cache.ensure(&tables, None, GlyphId(54));
+        assert_eq!(v_oor_54.liga[0].coverage_index, 1);
+        assert_eq!(cache.entries.len(), entries_before);
+        assert_eq!(cache.builds, builds_before);
+
+        // A glyph whose candidate list exceeds MAX_CANDIDATES_PER_GLYPH is cached as overflowed
+        // with empty lists (the caller falls back to the live scan) and not rebuilt.
+        let mut overflow_tables = GsubCandidateTables::default();
+        overflow_tables.glyphs.push(7);
+        for i in 0..=MAX_CANDIDATES_PER_GLYPH {
+            overflow_tables.liga.push(GsubSubtableSpec {
+                lookup_idx: i as u16,
+                subtable_idx: 0,
+                coverage: DecodedCoverage {
+                    format: 1,
+                    offset: 0,
+                    len: 1,
+                },
+                kind: GsubSpecKind::Ligature,
+                inner_start: 0,
+                backtrack_len: 0,
+                input_len: 0,
+                lookahead_len: 0,
+            });
+        }
+        let mut overflow_cache = GlyphCandidateCache::new(16);
+        let view = overflow_cache.ensure(&overflow_tables, None, GlyphId(7));
+        assert!(view.overflowed);
+        assert!(view.liga.is_empty() && view.ctx.is_empty());
+        let builds = overflow_cache.builds;
+        let view_again = overflow_cache.ensure(&overflow_tables, None, GlyphId(7));
+        assert!(view_again.overflowed && view_again.liga.is_empty());
+        assert_eq!(overflow_cache.builds, builds);
+
+        // Past MAX_CACHED_GLYPHS the cache resets as a whole and keeps working, bounded.
+        let mut bounded = GlyphCandidateCache::new(5000);
+        for g in 0..5000u16 {
+            let view = bounded.ensure(&tables, None, GlyphId(g));
+            if g == 20 || g == 54 || g == 82 {
+                assert_eq!(view.liga.len(), 1);
+            } else {
+                assert!(view.liga.is_empty());
+            }
+            assert!(bounded.entries.len() <= MAX_CACHED_GLYPHS);
+            assert!(bounded.liga_refs.len() + bounded.ctx_refs.len() <= MAX_CANDIDATE_REFS);
+        }
+        let v54 = bounded.ensure(&tables, None, GlyphId(54));
+        assert_eq!(v54.liga[0].coverage_index, 1);
+        assert!(bounded.entries.len() <= MAX_CACHED_GLYPHS);
+        assert!(bounded.liga_refs.len() + bounded.ctx_refs.len() <= MAX_CANDIDATE_REFS);
+    }
+
+    /// Repeating `check_supported_shaping` (and interleaving sequences whose glyphs collided in
+    /// the old two-way candidate cache) must never rebuild candidate entries for cached glyphs.
+    /// The fixture portion is mandatory; the real-font portion runs only when one of the known
+    /// system fonts is present on the host and is skipped otherwise.
+    #[test]
+    fn repeated_shaping_reuses_candidate_entries_without_rebuilds() {
+        let fixture_font = fixture::build_minimal_ttf_with_gsub();
+        let m = FaceMetrics::parse(&fixture_font, 0, 16.0).unwrap();
+        assert_eq!(
+            m.check_supported_shaping(&[65, 86]),
+            ShapingCode::UnsupportedLigature
+        );
+        assert_eq!(m.check_supported_shaping(&[86, 65]), ShapingCode::Ok);
+        let builds = m.glyph_candidate_builds();
+        assert!(builds > 0);
+        for _ in 0..50 {
+            assert_eq!(
+                m.check_supported_shaping(&[65, 86]),
+                ShapingCode::UnsupportedLigature
+            );
+            assert_eq!(m.check_supported_shaping(&[86, 65]), ShapingCode::Ok);
+        }
+        assert_eq!(m.glyph_candidate_builds(), builds);
+
+        // Best-effort real-font reuse check: skipped when no known system font
+        // is available on this host; the fixture loop above is mandatory.
+        for path in [
+            "C:/Windows/Fonts/arial.ttf",
+            "C:/Windows/Fonts/calibri.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ] {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Ok(real) = FaceMetrics::parse(&bytes, 0, 16.0) else {
+                continue;
+            };
+            let text = "Score 12345  WAVE AV Ta Va Yo Te 0123  The quick brown fox  fi fl ff ffi ffl  中文测试 i\u{0301} \u{0323}";
+            let cps: Vec<u32> = text.chars().map(|c| c as u32).collect();
+            let expected = real.check_supported_shaping(&cps);
+            assert_ne!(expected, ShapingCode::Ok, "{path}");
+            let builds = real.glyph_candidate_builds();
+            assert!(builds > 0, "{path}");
+            for _ in 0..100 {
+                assert_eq!(real.check_supported_shaping(&cps), expected, "{path}");
+            }
+            assert_eq!(
+                real.glyph_candidate_builds(),
+                builds,
+                "{path} rebuilt glyph candidates on repeated shaping"
+            );
+            let seqs = [
+                "Score 12345",
+                "WAVE AV",
+                "The quick brown fox",
+                "fi fl ff",
+                "0123456789",
+            ];
+            let seq_expected: Vec<ShapingCode> = seqs
+                .iter()
+                .map(|s| {
+                    let cps: Vec<u32> = s.chars().map(|c| c as u32).collect();
+                    real.check_supported_shaping(&cps)
+                })
+                .collect();
+            let builds = real.glyph_candidate_builds();
+            for _ in 0..50 {
+                for (i, s) in seqs.iter().enumerate() {
+                    let cps: Vec<u32> = s.chars().map(|c| c as u32).collect();
+                    assert_eq!(real.check_supported_shaping(&cps), seq_expected[i], "{path} {s}");
+                }
+            }
+            assert_eq!(
+                real.glyph_candidate_builds(),
+                builds,
+                "{path} rebuilt after interleaving colliding glyph sequences"
+            );
+        }
+        // No hard requirement on real-font presence: absence just means the loop
+        // above never ran and the mandatory fixture coverage stands.
+    }
+
+    #[test]
+    fn glyph_cache_and_le_bytes_fill_match_direct_cmap() {
+        for ttf in [
+            fixture::build_minimal_ttf_with_gsub(),
+            fixture::build_minimal_ttf_with_outlines(),
+        ] {
+            let m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+            let mut cps: Vec<u32> = (0u32..300).collect();
+            cps.extend([
+                0x4E00,
+                0x4E01,
+                0x0301,
+                0xFE0F,
+                0x1F600,
+                0xD800,
+                0xDFFF,
+                0xFFFF,
+                0x10FFFF,
+                0x110000,
+                u32::MAX,
+            ]);
+            let mut bytes = Vec::new();
+            for &cp in &cps {
+                bytes.extend_from_slice(&cp.to_le_bytes());
+                let direct = match char::from_u32(cp) {
+                    Some(ch) => m.face.glyph_index(ch).unwrap_or(GlyphId(0)),
+                    None => GlyphId(0),
+                };
+                assert_eq!(m.glyph_for_code_point(cp), direct, "cp U+{cp:X}");
+                assert_eq!(m.glyph_for_code_point(cp), direct, "repeat cp U+{cp:X}");
+            }
+            let mut out = Vec::new();
+            m.fill_glyphs_le_bytes(&bytes, &mut out);
+            assert_eq!(out.len(), cps.len());
+            for (i, &cp) in cps.iter().enumerate() {
+                assert_eq!(out[i], m.glyph_for_code_point(cp), "fill {i} U+{cp:X}");
+            }
+            {
+                let caches = m.caches.borrow();
+                assert!(caches.glyph.keys.len() <= GLYPH_CACHE_CAPACITY);
+                assert!(caches.glyph.len <= caches.glyph.max_load);
+                assert!(caches.shaping_glyphs.is_empty());
+            }
+            for cp in 0x2000u32..0x4000 {
+                let _ = m.glyph_for_code_point(cp);
+            }
+            {
+                let caches = m.caches.borrow();
+                assert!(caches.glyph.keys.len() <= GLYPH_CACHE_CAPACITY);
+                assert!(caches.glyph.len <= caches.glyph.max_load);
+            }
+            for &cp in &cps {
+                let direct = match char::from_u32(cp) {
+                    Some(ch) => m.face.glyph_index(ch).unwrap_or(GlyphId(0)),
+                    None => GlyphId(0),
+                };
+                assert_eq!(m.glyph_for_code_point(cp), direct, "post-reset U+{cp:X}");
+            }
+        }
+    }
+
+    #[test]
+    fn decoded_format3_context_and_chain_matching_positive_and_negative() {
+        let mut tables = GsubCandidateTables::default();
+        // Format1 pool: offset 0 = [10] (Context3 main), 1 = [9] (chain backtrack),
+        // 2 = [40] (chain main), 3 = [30] (chain lookahead).
+        tables.glyphs = vec![10, 9, 40, 30];
+        // Format2 pool: offset 0 = range 20..=22 with coverage index base 0.
+        tables.ranges = vec![CoverageRange {
+            start: 20,
+            end: 22,
+            value: 0,
+        }];
+        tables.inner = vec![
+            // Context3 input coverage: glyphs 20..=22.
+            DecodedCoverage {
+                format: 2,
+                offset: 0,
+                len: 1,
+            },
+            // Chain3 inner block: backtrack [9], input 20..=22, lookahead [30].
+            DecodedCoverage {
+                format: 1,
+                offset: 1,
+                len: 1,
+            },
+            DecodedCoverage {
+                format: 2,
+                offset: 0,
+                len: 1,
+            },
+            DecodedCoverage {
+                format: 1,
+                offset: 3,
+                len: 1,
+            },
+        ];
+        let context_spec = GsubSubtableSpec {
+            lookup_idx: 0,
+            subtable_idx: 0,
+            coverage: DecodedCoverage {
+                format: 1,
+                offset: 0,
+                len: 1,
+            },
+            kind: GsubSpecKind::ContextFormat3,
+            inner_start: 0,
+            backtrack_len: 0,
+            input_len: 1,
+            lookahead_len: 0,
+        };
+        let chain_spec = GsubSubtableSpec {
+            lookup_idx: 0,
+            subtable_idx: 1,
+            coverage: DecodedCoverage {
+                format: 1,
+                offset: 2,
+                len: 1,
+            },
+            kind: GsubSpecKind::ChainFormat3,
+            inner_start: 1,
+            backtrack_len: 1,
+            input_len: 1,
+            lookahead_len: 1,
+        };
+
+        let g = |ids: &[u16]| ids.iter().map(|&id| GlyphId(id)).collect::<Vec<_>>();
+
+        // Context Format3: main glyph 10 at start, following glyph must be in 20..=22.
+        assert!(tables.context_format3_matches(&context_spec, &g(&[10, 20]), 0));
+        assert!(tables.context_format3_matches(&context_spec, &g(&[10, 22]), 0));
+        assert!(!tables.context_format3_matches(&context_spec, &g(&[10, 23]), 0));
+        assert!(!tables.context_format3_matches(&context_spec, &g(&[10]), 0));
+        assert!(!tables.context_format3_matches(&context_spec, &g(&[10, 19]), 0));
+
+        // Chain Format3: backtrack 9 before start, main 40 at start, input 20..=22,
+        // lookahead 30 after the input.
+        assert!(tables.chain_format3_matches(&chain_spec, &g(&[9, 40, 20, 30]), 1));
+        assert!(tables.chain_format3_matches(&chain_spec, &g(&[9, 40, 22, 30]), 1));
+        assert!(!tables.chain_format3_matches(&chain_spec, &g(&[8, 40, 20, 30]), 1));
+        assert!(!tables.chain_format3_matches(&chain_spec, &g(&[9, 40, 23, 30]), 1));
+        assert!(!tables.chain_format3_matches(&chain_spec, &g(&[9, 40, 20, 31]), 1));
+        assert!(!tables.chain_format3_matches(&chain_spec, &g(&[9, 40, 20]), 1));
+        // Underflowing backtrack position and out-of-range start must be false, not panics.
+        assert!(!tables.chain_format3_matches(&chain_spec, &g(&[40, 20, 30]), 0));
+        assert!(!tables.chain_format3_matches(&chain_spec, &g(&[9, 40, 20, 30]), 4));
+    }
+
+    #[test]
+    fn undecoded_coverage_specs_fall_back_to_live_lookup_and_pools_are_bounded() {
+        let ttf = fixture::build_minimal_ttf_with_gsub();
+        let m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+        let gsub = m.face.tables().gsub.unwrap();
+        assert!(!m.gsub_tables.liga.is_empty());
+
+        let mut tables = GsubCandidateTables::default();
+        for spec in &m.gsub_tables.liga {
+            let mut undecoded = *spec;
+            undecoded.coverage = UNDECODED_COVERAGE;
+            tables.liga.push(undecoded);
+        }
+        let mut cache = GlyphCandidateCache::new(usize::from(m.face.number_of_glyphs()));
+        let covered = cache.ensure(&tables, Some(&gsub), GlyphId(1));
+        assert_eq!(covered.liga.len(), 1);
+        assert_eq!(covered.liga[0].coverage_index, 0);
+        let uncovered = cache.ensure(&tables, Some(&gsub), GlyphId(2));
+        assert!(uncovered.liga.is_empty());
+        // Without a live table reference undecoded specs yield no candidates (never panic).
+        let mut no_gsub_cache = GlyphCandidateCache::new(8);
+        let none = no_gsub_cache.ensure(&tables, None, GlyphId(1));
+        assert!(none.liga.is_empty());
+
+        // A pool at capacity refuses further decoding; the builder keeps the undecoded
+        // sentinel and the live-table fallback above stays available.
+        let mut full = GsubCandidateTables::default();
+        full.glyphs = vec![0u16; MAX_DECODED_GLYPH_POOL];
+        let spec = m.gsub_tables.liga[0];
+        let lookup = gsub.lookups.get(spec.lookup_idx).unwrap();
+        let subtable = lookup
+            .subtables
+            .get::<SubstitutionSubtable<'_>>(spec.subtable_idx)
+            .unwrap();
+        assert!(full.decode_coverage(&subtable.coverage()).is_none());
+        assert_eq!(full.glyphs.len(), MAX_DECODED_GLYPH_POOL);
     }
 }
