@@ -315,15 +315,16 @@ test('explicit program per batch counts programSwitches accurately and binds cus
   assert.ok(gl.callsOf('useProgram').some(([p]) => p === pAlt));
 });
 
-test('GPU instance buffer grows in power-of-two steps on large drawPlan and is reused later', () => {
+test('GPU instance buffer grows to exact instance capacity on large drawPlan (no power-of-two over-allocation) and is reused later', () => {
   const { r } = createRenderer({ initialCapacity: 16 });
   const initialBytes = r.instanceBufferBytes;
+  assert.equal(initialBytes, 16 * INSTANCE_STRIDE_BYTES, 'initial capacity is exact, not power-of-two rounded');
   const large = new Float32Array(1000 * INSTANCE_STRIDE_FLOATS);
   r.beginFrame();
   const s1 = r.drawPlan({ instances: large, count: 1000, batchesInfo: [{ firstInstance: 0, count: 1000 }] });
   r.endFrame();
   assert.ok(s1.instanceBufferBytes > initialBytes);
-  assert.equal(s1.instanceBufferBytes & (s1.instanceBufferBytes - 1), 0, 'instanceBufferBytes is power of two');
+  assert.equal(s1.instanceBufferBytes, 1000 * INSTANCE_STRIDE_BYTES, 'growth sizing is exact (1000 * 176), no power-of-two over-allocation');
 
   const grown = s1.instanceBufferBytes;
   r.beginFrame();

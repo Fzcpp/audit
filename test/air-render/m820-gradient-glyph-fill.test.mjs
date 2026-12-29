@@ -264,8 +264,11 @@ test('M820 renderer repack: plan item with textGradient canonicalizes through dr
   const stats = r.drawPlan({ items, instances: packed, count: 1, textures: [tex] });
   r.endFrame();
   assert.equal(stats.instanceCount, 1);
-  const uploaded = gl.callsOf('bufferSubData').map((c) => c[2]).find((v) => v && v.length >= INSTANCE_STRIDE_FLOATS);
-  assert.ok(uploaded, 'instance buffer uploaded');
+  const uploadedView = gl.callsOf('bufferSubData').map((c) => c[2]).find((v) => v && v.byteLength >= INSTANCE_STRIDE_FLOATS * 4);
+  assert.ok(uploadedView, 'instance buffer uploaded');
+  const uploaded = uploadedView instanceof Float32Array
+    ? uploadedView
+    : new Float32Array(uploadedView.buffer, uploadedView.byteOffset, uploadedView.byteLength >>> 2);
   const offFlags = INSTANCE_ATTRIBS.find((a) => a.name === 'aParams').offsetFloats + 3;
   assert.equal(Math.round(uploaded[offFlags]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL, INSTANCE_FLAGS.GLYPH_GRADIENT_FILL,
     'repack stamped the gradient fill bit');

@@ -84,8 +84,12 @@
  *   stencilMask(0) on top of the ambient state and returns a descriptor with `restore()`)
  *   or use `withClip(shapes, drawSubtreeFn)`, which pushes, applies the content state,
  *   runs the callback, restores state and pops in `finally` even when the callback throws.
- *   pop() leaves the parent's content stencil state applied while parent levels remain
- *   active, and restores the exact entry ambient snapshot once the stack becomes empty.
+ *   `drawClipped(shape, drawContent)` is the single-level hot path: for an empty stack it
+ *   captures the ambient state once for push + content overlay + pop/clear (instead of
+ *   three snapshot/replay passes) and restores it once at the end; nested stacks fall back
+ *   to the exact push/pop sequence. pop() leaves the parent's content stencil state
+ *   applied while parent levels remain active, and restores the exact entry ambient
+ *   snapshot once the stack becomes empty.
  *
  * DI / RENDERING CONTRACT:
  *   The module owns NO shader program, buffer or VAO. `options.drawGeometry(vertices,
@@ -1441,6 +1445,128 @@ export function createStencilClipStack(gl, options = {}) {
     return activeMask;
   }
 
+  // Single-shape clipped draw with a single ambient-state capture for
+  // push(mask clear + coverage) + content overlay + pop(clear), instead of
+  // capturing/replaying a full GL snapshot for every phase. Only valid for a
+  // fresh (empty) stack; nested stacks fall back to the exact push/pop
+  // sequence so parent-level content overlays stay intact. Returns a push-like
+  // result ({ mode: 'stencil' | 'fbo-overflow', depth, ... }); overflow never
+  // touches GL or leaves a frame on the stack (net same as push + pop).
+  function drawClipped(shape, drawContent) {
+    if (typeof drawContent !== 'function') {
+      throw clipTypeError('INVALID_OPTIONS', 'drawClipped requires a draw callback function');
+    }
+    const normalized = normalizeShapeOrThrow(shape);
+    let stencilLevel = 0;
+    for (const frame of frames) {
+      if (frame.mode === 'stencil') stencilLevel += 1;
+    }
+    const depth = frames.length + 1;
+    if (stencilLevel >= maxDepth) {
+      if (overflowMode === 'throw') {
+        const err = clipRangeError(
+          'DEPTH_EXCEEDED',
+          `clip nesting depth ${depth} exceeds the stencil bit budget of ${maxDepth} levels; an FBO mask overflow layer is required for deeper nesting`,
+        );
+        err.depth = depth;
+        err.maxDepth = maxDepth;
+        err.activeMask = activeMask;
+        throw err;
+      }
+      return {
+        mode: 'fbo-overflow',
+        reason: 'clip-depth-exceeded',
+        depth,
+        level: null,
+        bit: 0,
+        activeMask,
+        bounds: normalized.bounds.slice(),
+        maxDepth,
+      };
+    }
+    if (frames.length > 0) {
+      const pushed = pushNormalized(normalized);
+      if (pushed.mode !== 'stencil') return pushed;
+      try {
+        const descriptor = buildDescriptor();
+        try {
+          drawContent(descriptor);
+        } finally {
+          if (descriptor && typeof descriptor.restore === 'function') descriptor.restore();
+        }
+      } finally {
+        pop();
+      }
+      return pushed;
+    }
+    const level = 0;
+    const bit = 1;
+    const bounds = normalized.bounds.slice();
+    const before = captureGlState(gl);
+    try {
+      applyMaskBuildState(gl);
+      clearBitRegion(level, bit, bounds, 'push');
+      callIf(gl, 'stencilMask', bit);
+      callIf(gl, 'stencilFunc', enumOf(gl, 'ALWAYS'), 0, 0);
+      callIf(gl, 'stencilOp', enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'INVERT'));
+      if (setClipScissor) setClipScissor(bounds.slice());
+      drawGeometry(flattenTriangles(normalized.triangles), enumOf(gl, 'TRIANGLES'));
+    } catch (err) {
+      restoreGlState(gl, before);
+      throw err;
+    }
+    activeMask |= bit;
+    const stored = { mode: 'stencil', level, bit, depth: 1, bounds, activeMask };
+    frames.push(stored);
+    const descriptor = {
+      stencilTest: true,
+      stencilFunc: enumOf(gl, 'EQUAL'),
+      ref: activeMask,
+      mask: activeMask,
+      stencilMask: 0,
+      stencilOp: [enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP'), enumOf(gl, 'KEEP')],
+      depth,
+      activeStencilDepth: 1,
+      overflowDepth: 0,
+      emptyDepth: 0,
+      activeMask,
+      overflow: false,
+      empty: false,
+      mode: 'stencil',
+      bits: [bit],
+      restore() {},
+    };
+    try {
+      restoreGlState(gl, before);
+      applyContentOverlay(gl, activeMask);
+      drawContent(descriptor);
+    } finally {
+      try {
+        // Restore ambient state first so the pop clear runs under the same
+        // state push's finally left behind, then clear the bit and finish
+        // with one ambient restore (same observable state as push+pop).
+        restoreGlState(gl, before);
+        applyMaskBuildState(gl);
+        clearBitRegion(level, bit, bounds, 'pop');
+      } finally {
+        frames.pop();
+        entryState = null;
+        recomputeCounts();
+        restoreGlState(gl, before);
+      }
+    }
+    return {
+      mode: 'stencil',
+      depth,
+      level,
+      bit,
+      activeMask: bit,
+      bounds,
+      fillRule: normalized.fillRule,
+      triangleCount: normalized.triangles.length,
+    };
+  }
+
   function getState() {
     const replay = frames.map((frame) => ({
       mode: frame.mode,
@@ -1477,6 +1603,7 @@ export function createStencilClipStack(gl, options = {}) {
     pushEmpty,
     pop,
     withClip,
+    drawClipped,
     prepareForContentDraw,
     getActiveMask,
     getState,
