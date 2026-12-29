@@ -707,6 +707,32 @@ test('review r3 P2-1 regression: honest assembly-mock GL (no getUniform, no unif
   assert.equal(direct.premultipliedAlpha, true);
 });
 
+test('M153: flat uniform state record mismatch fails closed before the composite draw', () => {
+  // Flat-record GL shape (no getUniform, no program.uniformValues Map): an
+  // own `state.uniform_<name>` record that disagrees with the required
+  // upload must fail closed instead of being accepted as a record-free GL.
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  env.gl.viewport(0, 0, 320, 240);
+  const pool = createFboPool({ gl: env.gl, maxWidth: 1024, maxHeight: 1024 });
+  assert.equal(typeof env.gl.getUniform, 'undefined', 'mock GL starts without getUniform');
+  const realUniform1i = env.gl.uniform1i.bind(env.gl);
+  env.gl.__backdropState = { uniform_u_premultiplyBg: 0 };
+  env.gl.uniform1i = () => {};
+  try {
+    assert.throws(
+      () => runBackdropPass({ gl: env.gl, fboPool: pool, region: [20, 20, 160, 120], blurPx: 5 }),
+      (err) => err instanceof Error
+        && /uniform u_premultiplyBg upload failed \(expected 1, read back 0\)/.test(err.message),
+      'flat-record mismatch on the required consume-as-is upload must fail closed before the composite draw',
+    );
+  } finally {
+    env.gl.uniform1i = realUniform1i;
+    delete env.gl.__backdropState;
+  }
+  assert.ok(env.state.drawHistory.length < 6, 'composite never drew with the stale flat uniform record');
+  assert.equal(pool.getStats().inUse, 0, 'handles released after the fail-closed throw');
+});
+
 test('review r2 P2-1: dropped u_premultiplyBg consume-as-is fails closed when getUniform returns undefined (blurPx > 0)', () => {
   const env = installTrackingGetUniform(createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 }));
   env.gl.viewport(0, 0, 320, 240);

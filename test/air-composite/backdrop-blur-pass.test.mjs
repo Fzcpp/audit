@@ -982,6 +982,38 @@ test('opacity 0 item composites with zero alpha contribution via computeBackdrop
   assert.deepEqual(ref, [0, 0, 0, 0], 'opacity=0 produces zero premultiplied source -> destination pixels unchanged under ONE/ONE_MINUS_SRC_ALPHA');
 });
 
+test('M153: backdrop.radiusY without top-level item.radiusY fails closed; top-level pair still normalizes', () => {
+  // Legacy/foreign shape: vertical radii nested only under backdrop.
+  // buildRenderPlan always stamps the top-level (radius, radiusY) pair, so
+  // a backdrop-only radiusY must be rejected, not silently paired.
+  const nestedOnly = makeItem({
+    radius: [8, 8, 8, 8],
+    backdrop: { blur: 6, radius: [8, 8, 8, 8], radiusY: [4, 4, 4, 4] },
+  });
+  assert.throws(
+    () => computeBackdropBlurRegion(nestedOnly),
+    (err) => err && err.code === BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM
+      && /backdrop\.radiusY without top-level item\.radiusY/.test(err.message),
+  );
+
+  // Canonical top-level elliptical pair normalizes rx against width and
+  // ry against height (distinct verticalRadii preserved).
+  const canonical = makeItem({ radius: [8, 8, 8, 8], radiusY: [4, 4, 4, 4] });
+  const region = computeBackdropBlurRegion(canonical);
+  assert.deepEqual(region.verticalRadii, [4, 4, 4, 4]);
+  assert.deepEqual(region.radius, [8, 8, 8, 8]);
+
+  // backdrop.radius (horizontal fallback) without any radiusY stays legal;
+  // only the radiusY fallback was removed.
+  const horizontalFallback = makeItem({
+    radius: undefined,
+    backdrop: { blur: 6, radius: [6, 6, 6, 6] },
+  });
+  const region2 = computeBackdropBlurRegion(horizontalFallback);
+  assert.deepEqual(region2.radius, [6, 6, 6, 6]);
+  assert.deepEqual(region2.verticalRadii, [6, 6, 6, 6]);
+});
+
 test('mutation negative checks: dropping blur scale, opacity forward, or ordering guard would fail assertions', () => {
   const calls = [];
   const pass = createBackdropBlurPass({

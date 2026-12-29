@@ -468,6 +468,67 @@ test('group-fbo: drawGroupContent hook replaces renderer.drawPlan and still comp
   assert.equal(pool2.getStats().inUse, 0);
 });
 
+test('group-fbo: default pipeline lazily materializes the backdrop-owned pool at group execution (M153)', () => {
+  const env = createMockGL({ defaultViewportWidth: VIEWPORT.width, defaultViewportHeight: VIEWPORT.height });
+  const host = makeTarget(env, VIEWPORT.width, VIEWPORT.height);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, VIEWPORT.width, VIEWPORT.height);
+  const pipeline = createCompositePipeline({ gl: env.gl, viewport: { ...VIEWPORT } });
+  assert.equal(pipeline.fboPool, null, 'no pool is allocated before group execution');
+  const { plan, packed } = groupPlan({ mode: 'multiply' });
+  const { renderer, calls } = makeRecordingRenderer(env);
+  const result = pipeline.applyGroups(groupCtx(plan, packed, renderer));
+  assert.equal(result.ok, true);
+  assert.equal(result.appliedCount, 1);
+  assert.equal(result.groups[0].blendId, 1);
+  assert.equal(calls.length, 1);
+  assert.notEqual(calls[0].boundFramebuffer, host.fb);
+  assert.equal(env.state.framebuffers.draw, host.fb);
+  assert.equal(typeof pipeline.fboPool.acquire, 'function');
+  assert.equal(typeof pipeline.fboPool.release, 'function');
+  assert.equal(pipeline.getStats().ownsFboPool, true, 'backdrop pass owns the lazily created pool');
+  assert.equal(pipeline.getStats().poolInUse, 0);
+  pipeline.dispose();
+  assert.equal(pipeline.fboPool, null, 'dispose releases the owned pool');
+});
+
+test('group-fbo: a GL that cannot create pool FBOs fails closed at group execution without a pipeline-owned fallback pool (M153)', () => {
+  const env = createMockGL({ defaultViewportWidth: VIEWPORT.width, defaultViewportHeight: VIEWPORT.height });
+  const host = makeTarget(env, VIEWPORT.width, VIEWPORT.height);
+  env.gl.bindFramebuffer(env.gl.DRAW_FRAMEBUFFER, host.fb);
+  env.gl.viewport(0, 0, VIEWPORT.width, VIEWPORT.height);
+  // Keep pool creation blocked through applyGroups: the backdrop pass
+  // canCreatePoolFor gate requires createTexture/createFramebuffer.
+  const realCreateTexture = env.gl.createTexture;
+  const realCreateFramebuffer = env.gl.createFramebuffer;
+  delete env.gl.createTexture;
+  delete env.gl.createFramebuffer;
+  let pipeline;
+  let error;
+  try {
+    pipeline = createCompositePipeline({ gl: env.gl, viewport: { ...VIEWPORT } });
+    assert.equal(pipeline.fboPool, null, 'no explicit/backdrop-owned pool is available');
+    const { plan, packed } = groupPlan({ mode: 'multiply' });
+    const { renderer } = makeRecordingRenderer(env);
+    try {
+      pipeline.applyGroups(groupCtx(plan, packed, renderer));
+    } catch (err) {
+      error = err;
+    }
+    assert.equal(pipeline.fboPool, null, 'no pipeline-owned fallback pool was allocated');
+    assert.equal(pipeline.getStats().groupFailures, 1);
+    assert.equal(pipeline.getStats().ownsFboPool, false);
+  } finally {
+    env.gl.createTexture = realCreateTexture;
+    env.gl.createFramebuffer = realCreateFramebuffer;
+    if (pipeline) pipeline.dispose();
+  }
+  assert.ok(error instanceof RenderContractError, 'expected RenderContractError');
+  assert.equal(error.code, 'RENDER_CONTRACT_INVALID');
+  assert.ok(error.errors.some((entry) => entry.field === 'fboPool'));
+  assert.match(error.message, /group FBO/);
+});
+
 test('group-fbo: disposed pipeline rejects applyGroups fail-closed', () => {
   const { env, pipeline } = setup();
   void env;

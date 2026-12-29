@@ -57,10 +57,12 @@ function makeLegacyRadialItem(overrides = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// R2-P1: legacy M520 radial gradient radius is not shadowed by border-radius
+// R2-P1 (M153): legacy M520 radial plan layout fails closed; canonical and
+// non-plan radial specs keep their radii. No producer emits the legacy
+// extra=[stopCount, opacity, ?, radius] layout without stopBase any more.
 // ---------------------------------------------------------------------------
 
-test('R2-P1 legacy radial plan item radius resolves from gradient.radius / extra[3], not border-radius array', () => {
+test('R2-P1 legacy radial plan item fails closed instead of resolving radius from gradient.radius / extra[3]', () => {
   assert.equal(RENDER_KIND.RADIAL_GRAD, 3);
   const item = makeLegacyRadialItem();
   assert.equal(item.kind, 3);
@@ -68,10 +70,12 @@ test('R2-P1 legacy radial plan item radius resolves from gradient.radius / extra
   assert.deepEqual(item.extra, [2, 1, 0, 40]);
   assert.equal(item.gradient.radius, 40);
 
-  const direct = createInstanceFields(item, new GradientTableBuilder({ initialTexels: 16 }));
-  assert.deepEqual(direct.aExtra, [40, 40, 0, 0], 'createInstanceFields must use scalar radius 40, not half box [100,50]');
-  assert.notDeepEqual(direct.aExtra, [100, 50, 0, 0]);
-  assert.deepEqual(direct.aPosSize, [0, 0, 200, 100]);
+  assert.throws(
+    () => createInstanceFields(item, new GradientTableBuilder({ initialTexels: 16 })),
+    /legacy M520 gradient plan item rejected/,
+  );
+  assert.throws(() => groupInstances([item], undefined, {}), /legacy M520 gradient plan item rejected/);
+  assert.throws(() => new RenderBatcher().batch([item]), /legacy M520 gradient plan item rejected/);
 
   const fromExtraOnly = makeLegacyRadialItem({
     gradient: {
@@ -79,8 +83,10 @@ test('R2-P1 legacy radial plan item radius resolves from gradient.radius / extra
       stops: [{ offset: 0, color: [1, 0, 0, 1] }, { offset: 1, color: [0, 0, 1, 1] }],
     },
   });
-  const fieldsFromExtra = createInstanceFields(fromExtraOnly, new GradientTableBuilder({ initialTexels: 16 }));
-  assert.deepEqual(fieldsFromExtra.aExtra, [40, 40, 0, 0], 'legacy extra[3] radius used when gradient.radius is absent');
+  assert.throws(
+    () => createInstanceFields(fromExtraOnly, new GradientTableBuilder({ initialTexels: 16 })),
+    /legacy M520 gradient plan item rejected/,
+  );
 });
 
 test('R2-P1 canonical radial items and non-plan radial specs keep their radii', () => {
@@ -111,21 +117,22 @@ test('R2-P1 canonical radial items and non-plan radial specs keep their radii', 
   }, new GradientTableBuilder({ initialTexels: 16 }));
   assert.deepEqual(nonPlan.aExtra, [40, 40, 0, 0], 'non-plan spec with array border-radius still uses gradient.radius');
 
-  const grouped = groupInstances([makeLegacyRadialItem()], undefined, {});
+  // groupInstances / RenderBatcher keep working for the canonical item.
+  const grouped = groupInstances([canonical], undefined, {});
   assert.deepEqual(
     Array.from(grouped.instances.slice(ATTRIB_OFF.aExtra, ATTRIB_OFF.aExtra + 4)),
-    [40, 40, 0, 0],
-    'groupInstances repacks legacy radial radius',
+    [55, 33, 7, -3],
+    'groupInstances packs the canonical radial item',
   );
-  const batched = new RenderBatcher().batch([makeLegacyRadialItem()]);
+  const batched = new RenderBatcher().batch([canonical]);
   assert.deepEqual(
     Array.from(batched.instances.slice(ATTRIB_OFF.aExtra, ATTRIB_OFF.aExtra + 4)),
-    [40, 40, 0, 0],
-    'RenderBatcher.batch repacks legacy radial radius',
+    [55, 33, 7, -3],
+    'RenderBatcher.batch packs the canonical radial item',
   );
 });
 
-test('R2-P1 drawPlan repack of legacy radial plan item fetches aExtra [40,40,0,0]', () => {
+test('R2-P1 drawPlan repack of legacy radial plan item fails closed (M153)', () => {
   const item = makeLegacyRadialItem();
   const plan = {
     items: [item],
@@ -146,16 +153,11 @@ test('R2-P1 drawPlan repack of legacy radial plan item fetches aExtra [40,40,0,0
   const gl = createMockGL2();
   const r = createWebGL2Renderer({ gl, width: 800, height: 600, dpr: 1 });
   const before = gl.state.draws.length;
-  r.beginFrame({ plan, packed, viewport: plan.viewport });
-  const stats = r.drawPlan(plan, packed, { viewport: plan.viewport });
-  r.endFrame();
-
-  assert.equal(stats.drawCalls, 1);
-  assert.equal(stats.instanceCount, 1);
-  const draws = instancedDrawsSince(gl, before);
-  assert.equal(draws.length, 1);
-  assert.deepEqual(fetchAttrib(draws[0], 'aExtra', 0), [40, 40, 0, 0], 'fetched radial radii must be [40,40], not half box [100,50]');
-  assert.deepEqual(fetchAttrib(draws[0], 'aPosSize', 0), [0, 0, 200, 100]);
+  assert.throws(
+    () => r.drawPlan(plan, packed, { viewport: plan.viewport }),
+    /legacy M520 gradient plan item rejected/,
+  );
+  assert.equal(instancedDrawsSince(gl, before).length, 0, 'no instance drawn for the rejected legacy radial item');
 });
 
 // ---------------------------------------------------------------------------

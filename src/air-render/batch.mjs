@@ -15,9 +15,11 @@
  *       `aUVRect[0..1]`（与径向同槽）；from/center 经 `conicGradientGeometry`
  *       归一（见下方 M900 段）。
  *     纹理/字形类：`[0, 0, 0, 0]`（未用）
- * - 显式 `aExtra` 是唯一原样写入的四元组；`extra` 只在能识别为 M520 plan item（`role` + `extra` + `rect`）
- *   时按 M520 的两种历史布局（旧 `[aux0, opacity, aux2, aux3]`、新规范槽位）解释，其余情况按上述规范槽位解释。
- *   `gradient` / `shadow` / `stops` 总是映射进规范槽位。
+ * - 显式 `aExtra` 是唯一原样写入的四元组；`extra` 只在能识别为 plan item（`role` + `extra` + `rect`）
+ *   时按规范槽位解释，其余情况按上述规范槽位解释。
+ *   `gradient` / `shadow` / `stops` 总是映射进规范槽位。旧 M520 布局
+ *   （影子 `[0, opacity, blur, spread]`、渐变/径向 `[stopCount, opacity, ...]` 且无 stopBase）
+ *   无任何生产者产出，`createInstanceFields` 直接抛 TypeError 拒绝。
  * - M520 plan item 的 color 已乘过 opacity（`opacity` 另存于 item.opacity），plan item 形状下不再重复乘 opacity。
  * - M1492 椭圆圆角：`aRadius` 写水平半径 `[rxTL, rxTR, rxBR, rxBL]`，`aRadiusY` 写垂直半径
  *   `[ryTL, ryTR, ryBR, ryBL]`；输入支持拆分字段（`aRadius`/`aRadiusY` 或 `radius`/`radiusY`）与
@@ -1494,13 +1496,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
 
   const hadShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
   let shadowEncoding = null;
-  let legacyPlanShadow = false;
   if (shadowSpec) {
     shadowEncoding = resolveShadowEncoding(shadowSpec);
-    flags |= shadowEncoding.flags;
-    // Legacy M520 (f28560b6) shadow items: role='shadow', flags=0, extra=[0, opacity, blur, spread] and the
-    // rect was already offset/expanded by (x, y, spread). Reconstruct the unexpanded element rect so the shader
-    // applies blur/spread/offset itself (new M520 items carry flags + unexpanded rect already).
+    // Fail closed on the legacy M520 plan shape (f28560b6): role='shadow',
+    // flags=0, extra=[0, opacity, blur, spread] with a pre-offset/expanded
+    // rect. Current buildRenderPlan emits canonical slots (flags set,
+    // extra=[blur, spread, offsetX, offsetY], unexpanded rect); no producer
+    // emits the legacy shape, so it is rejected instead of reinterpreted.
     const opacityForLegacy = pick('opacity');
     const looksLegacyExtra = planExtra && planExtra.length >= 4
       && finiteOr(planExtra[0], -1) === 0
@@ -1509,14 +1511,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       && finiteOr(planExtra[2], NaN) === shadowEncoding.blur
       && finiteOr(planExtra[3], NaN) === shadowEncoding.spread;
     if (!hadShadowFlag && planShape && pick('role') === 'shadow' && looksLegacyExtra) {
-      legacyPlanShadow = true;
-      posSize = [
-        posSize[0] - shadowEncoding.offsetX + shadowEncoding.spread,
-        posSize[1] - shadowEncoding.offsetY + shadowEncoding.spread,
-        Math.max(0, posSize[2] - shadowEncoding.spread * 2),
-        Math.max(0, posSize[3] - shadowEncoding.spread * 2),
-      ];
+      throw new TypeError('air-render: legacy M520 shadow plan item rejected (extra=[0, opacity, blur, spread] without shadow flags); use canonical shadow slots with flags and unexpanded rect');
     }
+    flags |= shadowEncoding.flags;
   }
   if (pick('outerShadow') === true) flags |= INSTANCE_FLAGS.OUTER_SHADOW;
   if (pick('insetShadow') === true) flags |= INSTANCE_FLAGS.INSET_SHADOW;
@@ -1557,7 +1554,12 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
 
   const isGradientKind = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD
     || kind === CONIC_GRAD_KIND;
-  const legacyPlanGradient = Boolean(
+  // Fail closed on the legacy M520 gradient plan shape: plan item with a
+  // gradient spec, no explicit stopBase, and extra=[stopCount, opacity,
+  // angle|?, radius] (extra[1] duplicating opacity, extra[0] duplicating
+  // stops.length). Current buildRenderPlan emits canonical slots with
+  // interned stopBase/stopCount; no producer emits the legacy layout.
+  if (
     isGradientKind
     && planShape
     && gradientSpec
@@ -1567,12 +1569,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     && pick('opacity') !== undefined
     && planExtra[1] === pick('opacity')
     && stops
-    && planExtra[0] === stops.length,
-  );
+    && planExtra[0] === stops.length
+  ) {
+    throw new TypeError('air-render: legacy M520 gradient plan item rejected (extra=[stopCount, opacity, ...] without stopBase); use canonical gradient slots with interned stopBase/stopCount');
+  }
 
 
   const explicitAExtra = pick('aExtra');
-  const genericExtra = Array.isArray(rawExtra) && !legacyPlanShadow && !legacyPlanGradient ? rawExtra : null;
+  const genericExtra = Array.isArray(rawExtra) ? rawExtra : null;
   let aExtra;
   let radialUV = null;
 
@@ -1588,7 +1592,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   } else if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) {
     if (shadowEncoding) {
       aExtra = shadowEncoding.aExtra.slice();
-    } else if (planShape && planExtra && !legacyPlanShadow) {
+    } else if (planShape && planExtra) {
       aExtra = readVec4(planExtra, VEC4_ZERO);
     } else {
       const enc = resolveShadowEncoding({
@@ -1606,12 +1610,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     let slotBase;
     let slotCount;
     let slotBorder;
-    if (legacyPlanGradient) {
-      angleRaw = angleRaw !== undefined ? angleRaw : planExtra[2];
-      slotBase = 0;
-      slotCount = planExtra[0];
-      slotBorder = 0;
-    } else if (planShape && planExtra) {
+    if (planShape && planExtra) {
       if (angleRaw === undefined) angleRaw = planExtra[0];
       slotBase = planExtra[1];
       slotCount = planExtra[2];
@@ -1634,10 +1633,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     let slotRy;
     let slotCx;
     let slotCy;
-    let legacyRadius;
-    if (legacyPlanGradient) {
-      legacyRadius = planExtra[3];
-    } else if (planShape && planExtra) {
+    if (planShape && planExtra) {
       slotRx = planExtra[0];
       slotRy = planExtra[1];
       slotCx = planExtra[2];
@@ -1661,8 +1657,6 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
       radius = finiteOr(gradientSpec.radius, NaN);
     } else if (typeof specRadius === 'number' && Number.isFinite(specRadius)) {
       radius = specRadius;
-    } else if (legacyRadius !== undefined && Number.isFinite(finiteOr(legacyRadius, NaN))) {
-      radius = finiteOr(legacyRadius, NaN);
     } else {
       radius = NaN;
     }
