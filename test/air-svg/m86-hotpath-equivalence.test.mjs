@@ -25,9 +25,16 @@ import { parseSvg, makeDoc, fakeDecoder } from './helpers.mjs';
 //    on the next serialize, cssText assignment round-trips, an empty
 //    declaration list is final and never falls through to a stale style
 //    attribute), while uncorroborated `_entries`-shaped fakes keep the
-//    pre-existing cssText/plain-object verdicts;
+//    pre-existing cssText/plain-object verdicts; shapes the cssText
+//    channel would serialize differently (background shorthand
+//    synthesis, cssFloat/lowercase-vendor names, comment/quote/escape
+//    values, trailing !important, non-`important` priorities) defer back
+//    to that channel;
 //  - sanitizeStyleDecls' token-free fast path keeps good declarations
 //    byte-identical and runs the full fail-closed scan for hostile ones;
+//    paint props always take the clean-then-validate path (xmlSafeText
+//    drops noncharacters, unpaired surrogates throw) and non-paint values
+//    with XML-invalid code units stay out of the verbatim fast path;
 //  - registry signature walks iterate the live Map entries instead of a
 //    materialized pair array (quiet refresh stays unchanged, a silent
 //    mutation invalidates exactly once).
@@ -47,6 +54,19 @@ function duckSvg(pathStyle, pathAttrs) {
     }],
     _attrs: new Map([['viewBox', '0 0 24 24']]),
     style: {},
+  };
+}
+
+function corroboratedStyle(entries, cssText) {
+  return {
+    _entries: entries,
+    get length() { return entries.length; },
+    item(i) { const e = entries[i]; return e ? e[0] : ''; },
+    getPropertyValue(name) {
+      const hit = entries.find((e) => e[0] === name);
+      return hit ? hit[1] : '';
+    },
+    get cssText() { return cssText; },
   };
 }
 
@@ -203,6 +223,81 @@ test('M86 sanitizeStyleDecls fast path keeps good decls, fails hostile closed', 
   }
 });
 
+test('M86 r1 paint declarations keep clean-then-validate verdicts', () => {
+  const realStyle = (prop, value) => {
+    const doc = makeDoc();
+    const host = doc.createElement('div');
+    host.innerHTML = '<svg viewBox="0 0 24 24"><path d="M0 0"/></svg>';
+    doc.body.appendChild(host);
+    host.firstChild.childNodes[0].style.setProperty(prop, value);
+    return host.firstChild;
+  };
+  // Noncharacter: xmlSafeText drops it before paint validation, leaving a
+  // valid value that is emitted (`redX`). A verbatim fast path would let
+  // the raw value hit the paint validator, which rejects hasXmlInvalidChar.
+  assert.match(serializeSvgNode(realStyle('fill', 'red\ufffeX'), { width: 24, height: 24 }), /fill: redX/);
+  // Comment-bearing entry: the cssText channel strips comments in
+  // parseStyleDecls, so the declaration still emits `fill: red`.
+  assert.match(serializeSvgNode(realStyle('fill', 'red /*c*/'), { width: 24, height: 24 }), /style="fill: red"/);
+  // Unpaired surrogate: xmlSafeText still throws TypeError.
+  assert.throws(
+    () => serializeSvgNode(realStyle('fill', 'red\ud800X'), { width: 24, height: 24 }),
+    TypeError,
+  );
+  // Plain-object paint values take the same clean-then-validate path.
+  assert.match(serializeSvgNode(duckSvg({ fill: 'red\ufffeX' }), { width: 24, height: 24 }), /fill: redX/);
+  assert.throws(
+    () => serializeSvgNode(duckSvg({ fill: 'red\ud800X' }), { width: 24, height: 24 }),
+    TypeError,
+  );
+  const plainComment = serializeSvgNode(duckSvg({ fill: 'red /*c*/' }), { width: 24, height: 24 });
+  assert.equal(plainComment.includes('style='), false, plainComment);
+});
+
+test('M86 r1 entries fast path defers cssText-only shapes', () => {
+  const doc = makeDoc();
+  const host = doc.createElement('div');
+  host.innerHTML = '<svg viewBox="0 0 24 24"><path d="M0 0"/></svg>';
+  doc.body.appendChild(host);
+  host.firstChild.childNodes[0].style.background = 'red';
+  const bgOut = serializeSvgNode(host.firstChild, { width: 24, height: 24 });
+  assert.match(bgOut, /style="background: red"/);
+  assert.equal(bgOut.includes('background-image'), false, bgOut);
+
+  const bgFake = duckSvg(corroboratedStyle([
+    ['backgroundImage', 'none', ''], ['backgroundPositionX', '0%', ''], ['backgroundPositionY', '0%', ''],
+    ['backgroundSize', 'auto', ''], ['backgroundRepeat', 'repeat', ''], ['backgroundAttachment', 'scroll', ''],
+    ['backgroundOrigin', 'border-box', ''], ['backgroundClip', 'border-box', ''], ['backgroundColor', 'red', ''],
+  ], 'background: red'));
+  const bgFakeOut = serializeSvgNode(bgFake, { width: 24, height: 24 });
+  assert.match(bgFakeOut, /style="background: red"/);
+  assert.equal(bgFakeOut.includes('background-image'), false, bgFakeOut);
+
+  const floatFake = duckSvg(corroboratedStyle([['cssFloat', 'left', '']], 'float: left'));
+  const floatOut = serializeSvgNode(floatFake, { width: 24, height: 24 });
+  assert.match(floatOut, /style="float: left"/);
+  assert.equal(floatOut.includes('css-float'), false, floatOut);
+
+  const commentFake = duckSvg(corroboratedStyle([['fill', 'red /*c*/', '']], 'fill: red /*c*/'));
+  assert.match(serializeSvgNode(commentFake, { width: 24, height: 24 }), /style="fill: red"/);
+
+  const vendorFake = duckSvg(corroboratedStyle([['webkitTransform', 'scale(2)', '']], '-webkit-transform: scale(3)'));
+  assert.match(
+    serializeSvgNode(vendorFake, { width: 24, height: 24 }),
+    /style="-webkit-transform: scale\(3\)"/,
+  );
+
+  const priorityFake = duckSvg(corroboratedStyle([['fill', 'red', 'foo']], 'fill: red !important'));
+  assert.match(serializeSvgNode(priorityFake, { width: 24, height: 24 }), /style="fill: red !important"/);
+
+  const quoteFake = duckSvg(corroboratedStyle(
+    [['fill', 'red "oops', ''], ['stroke', 'blue', '']],
+    'fill: red "oops; stroke: blue',
+  ));
+  const quoteOut = serializeSvgNode(quoteFake, { width: 24, height: 24 });
+  assert.equal(quoteOut.includes('style='), false, quoteOut);
+});
+
 test('M86 registry signature walk over live entries keeps invalidation verdicts', () => {
   const doc = makeDoc();
   const host = doc.createElement('div');
@@ -253,6 +348,15 @@ test('M86 source invariants hold (fused scan, shared clean, entries guard)', () 
   // + cssText presence must all be checked before trusting `_entries`.
   assert.match(serialize, /style\.getPropertyValue !== 'function'/);
   assert.match(serialize, /typeof style\.item !== 'function'/);
+  // r1: the fast path defers background shorthand synthesis, cssFloat and
+  // lowercase-vendor prop names back to the cssText channel, and the
+  // sanitizeStyleDecls verbatim path excludes paint props + XML-invalid
+  // code units so paint values keep clean-then-validate semantics.
+  assert.match(serialize, /backgroundShorthandWouldSynth\(entries\)/);
+  assert.match(serialize, /e\[0\] === 'cssFloat'/);
+  assert.match(serialize, /LOWER_VENDOR_STYLE_RE\.test\(e\[0\]\)/);
+  assert.match(serialize, /!isPaintServerProp\(prop\)\s*\n\s*&& typeof raw === 'string'/);
+  assert.match(serialize, /!hasXmlInvalidChar\(raw\)/);
   // Registry Map channels return the live iterator, never a spread copy.
   assert.equal(/\[\.\.\.node\._attrs\.entries\(\)\]/.test(registry), false);
   assert.equal(/node\._attrs\.entries\(\)/.test(registry), true);

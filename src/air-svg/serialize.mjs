@@ -2209,9 +2209,45 @@ function parseStyleDecls(text) {
 // trusted when the object corroborates the VStyleDeclaration shape
 // (length/item/getPropertyValue/cssText presence) AND every entry is a
 // clean triple whose value survives the cssText round trip byte-for-byte
-// (trimmed, no top-level `;` that parseStyleDecls would split on, prop
-// name in the sanitizer's domain). Any deviation returns null and the
-// caller keeps the pre-existing cssText/plain-object channels verbatim.
+// (trimmed, no `;`, comment, quote, escape or trailing `!important` that
+// parseStyleDecls would split or strip, prop name in the sanitizer's
+// domain, priority only '' or 'important', no cssFloat/lowercase-vendor
+// prop names the cssText channel normalizes differently, and no
+// background longhand set that serializeEntries would fold into the
+// `background` shorthand). Any deviation returns null and the caller keeps
+// the pre-existing cssText/plain-object channels verbatim.
+const BACKGROUND_SYNTH_NAMES = Object.freeze([
+  'backgroundImage', 'backgroundPositionX', 'backgroundPositionY', 'backgroundSize',
+  'backgroundRepeat', 'backgroundAttachment', 'backgroundOrigin', 'backgroundClip',
+  'backgroundColor',
+]);
+// A lowercase vendor-prefixed camel name is normalized to a leading `-` by
+// air-vnode's styleNameToKebab but not by normalizeStyleProp, so the cssText
+// round trip would produce a different prop name.
+const LOWER_VENDOR_STYLE_RE = /^(?:webkit|moz|ms|o)[A-Z]/;
+
+// air-vnode's VStyleDeclaration.cssText (serializeEntries) synthesizes one
+// `background: …` declaration when all nine background longhands are
+// present at the same priority, instead of the nine longhands the entries
+// list holds. When that synthesis fires, reading `_entries` directly would
+// emit longhands where the cssText channel emits the shorthand, so the
+// fast path is rejected and the caller pays the cssText/parse round trip.
+function backgroundShorthandWouldSynth(entries) {
+  let prio = null;
+  for (let ni = 0; ni < BACKGROUND_SYNTH_NAMES.length; ni += 1) {
+    const name = BACKGROUND_SYNTH_NAMES[ni];
+    let hit = null;
+    for (let ei = 0; ei < entries.length; ei += 1) {
+      if (entries[ei][0] === name) { hit = entries[ei]; break; }
+    }
+    if (!hit) return false;
+    const p = hit[2] || '';
+    if (prio === null) prio = p;
+    else if (p !== prio) return false;
+  }
+  return true;
+}
+
 function entriesStyleDecls(style) {
   try {
     const entries = style ? style._entries : null;
@@ -2228,12 +2264,24 @@ function entriesStyleDecls(style) {
         return null;
       }
       if (e[0] === 'cssText' || e[0] === 'length') return null;
+      // cssText maps cssFloat and lowercase vendor camels differently from
+      // normalizeStyleProp; keep those shapes on the cssText channel.
+      if (e[0] === 'cssFloat' || LOWER_VENDOR_STYLE_RE.test(e[0])) return null;
+      // cssText only ever suffixes a truthy priority as ` !important`.
+      if (e[2] !== '' && e[2] !== 'important') return null;
       const value = e[1];
       if (!value || value !== value.trim() || value.includes(';')) return null;
+      // parseStyleDecls strips CSS comments, parses quotes/escapes while
+      // splitting and splits a trailing `!important` into the priority
+      // flag; any of those would change the declaration vs. the raw entry.
+      if (value.includes('/*') || value.includes('*/')) return null;
+      if (value.includes('"') || value.includes("'") || value.includes('\\')) return null;
+      if (/\s*!\s*important\s*$/i.test(value)) return null;
       const prop = normalizeStyleProp(e[0]);
       if (!CSS_PROP_NAME_RE.test(prop.toLowerCase())) return null;
       out.push({ prop, value, important: e[2] === 'important' });
     }
+    if (backgroundShorthandWouldSynth(entries)) return null;
     return out;
   } catch {
     return null;
@@ -2315,17 +2363,24 @@ function sanitizeStyleDecls(decls) {
     const prop = d.prop.toLowerCase();
     if (!CSS_PROP_NAME_RE.test(prop)) continue;
     if (prop === 'behavior' || prop === '-moz-binding' || prop === 'binding') continue;
-    // M86 round-3: declarations arriving from the `_entries` fast path
-    // (and parseStyleDecls) already carry trimmed, xml-cleaned values; the
-    // sanitizer re-read below only copies them. A value that cannot enter
-    // the fast path verbatim (surrogate, control char, comment, escape,
-    // quote, url()/resource token, `;{}`) still runs the full scan via
-    // sanitizeCssDeclarationValue, so the emitted declaration and the
-    // drop verdict are unchanged.
+    // M86 round-3 r1: the verbatim fast path is limited to non-paint props
+    // and to values with no XML-invalid code unit (hasXmlInvalidChar covers
+    // noncharacters and unpaired surrogates, which CSS_DECL_SAFE_NOSCAN_RE
+    // does not exclude). Under those conditions sanitizeCssDeclarationValue
+    // would apply xmlSafeText (a no-op), trim (a no-op) and then the same
+    // token-free shortcut, returning the value verbatim.
+    // Paint-server props always go through sanitizePaintServerValue: base
+    // xmlSafeText-cleans the value (dropping noncharacters) before the
+    // paint validation/recovery runs, so a detect-and-drop guard would
+    // diverge from the clean-then-validate verdict. Values outside the fast
+    // path (surrogate, control char, comment, escape, quote, url()/resource
+    // token, `;{}`) still run the full fail-closed scans.
     const raw = d.value;
     let value = null;
-    if (typeof raw === 'string' && raw && raw === raw.trim()
-      && CSS_DECL_SAFE_NOSCAN_RE.test(raw) && !UNSAFE_ATTR_TOKEN_RE.test(raw)) {
+    if (!isPaintServerProp(prop)
+      && typeof raw === 'string' && raw && raw === raw.trim()
+      && CSS_DECL_SAFE_NOSCAN_RE.test(raw) && !UNSAFE_ATTR_TOKEN_RE.test(raw)
+      && !hasXmlInvalidChar(raw)) {
       value = raw;
     } else {
       value = isPaintServerProp(prop)
