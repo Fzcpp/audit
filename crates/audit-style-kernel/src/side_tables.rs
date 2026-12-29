@@ -22,16 +22,25 @@ pub const SIDE_TABLE_COUNT: usize = 12;
 pub struct SideLength {
     pub value: f64,
     pub unit: u32,
+    pub px_term: Option<f64>,
 }
 
 impl SideLength {
     pub fn unset() -> Self {
-        Self { value: 0.0, unit: 0 }
+        Self { value: 0.0, unit: 0, px_term: None }
     }
     pub fn new(value: f64, unit: u32) -> Self {
         Self {
             value: if value == 0.0 { 0.0 } else { value },
             unit,
+            px_term: None,
+        }
+    }
+    pub fn with_px_term(value: f64, unit: u32, px_term: Option<f64>) -> Self {
+        Self {
+            value: if value == 0.0 { 0.0 } else { value },
+            unit,
+            px_term,
         }
     }
 }
@@ -61,7 +70,7 @@ impl AxisPos {
             keyword: 0,
             unit: len.unit,
             value: len.value,
-            px_term: None,
+            px_term: len.px_term,
         }
     }
     pub fn keyword(code: u32) -> Self {
@@ -452,6 +461,13 @@ impl Sink {
     fn length(&mut self, l: &SideLength) {
         self.f64(l.value);
         self.u32(l.unit);
+        match l.px_term {
+            Some(v) => {
+                self.u8(1);
+                self.f64(v);
+            }
+            None => self.u8(0),
+        }
     }
     fn axis(&mut self, a: &AxisPos) {
         self.u32(a.kind);

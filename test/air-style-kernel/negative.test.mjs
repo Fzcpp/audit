@@ -156,6 +156,8 @@ test('M15 r2 P2-1: env() in non-custom declarations fails closed (error 2, zeroe
     ['env-clip', { 'clip-path': 'inset(calc(5px + env(safe-area-inset-left)))' }],
     ['env-objpos', { 'object-position': 'calc(10px + env(safe-area-inset-left)) 25%' }],
     ['env-width', { width: 'env(safe-area-inset-top)' }],
+    ['env-background-sh', { background: 'env(unknown-var, #ff0000)' }],
+    ['env-background-grad', { background: 'linear-gradient(red, env(safe-area-inset-bottom))' }],
     ['env-var-pad', { '--x': 'env(unknown-var, 12px)', 'padding-left': 'var(--x)' }],
     ['env-var-filter', { '--x': 'blur(env(safe-area-inset-left))', filter: 'var(--x)' }],
   ];
@@ -186,11 +188,17 @@ test('M15 P2-2: parity-safe invalid values keep error 0 (JS drop/default semanti
     { selector: '.unused-env-var', declarations: { '--x': 'env(unknown-var, 12px)', color: '#ff0000' } },
     { selector: '.bad-unit', declarations: { width: '2rch' } },
     { selector: '.table-bad', declarations: { 'caption-side': 'top-outside' } },
+    // background shorthand values the JS expander rejects too: the declaration
+    // is dropped on both sides (never a kernel-only silent divergence).
+    { selector: '.bg-sh-bad', declarations: { background: 'bogus' } },
+    { selector: '.bg-sh-two-colors', declarations: { background: 'red, blue' } },
   ];
   const root = doc([
     el('div', { className: 'unused-env-var' }),
     el('div', { className: 'bad-unit' }),
     el('div', { className: 'table-bad' }),
+    el('div', { className: 'bg-sh-bad' }),
+    el('div', { className: 'bg-sh-two-colors' }),
   ]);
   const run = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT }));
   assert.equal(run.status, 0);
@@ -198,7 +206,7 @@ test('M15 P2-2: parity-safe invalid values keep error 0 (JS drop/default semanti
   for (const { node, index } of elementNodeIndices(root)) {
     byClass.set(node.className, index);
   }
-  for (const cls of ['unused-env-var', 'bad-unit', 'table-bad']) {
+  for (const cls of ['unused-env-var', 'bad-unit', 'table-bad', 'bg-sh-bad', 'bg-sh-two-colors']) {
     assert.equal(run.errors[byClass.get(cls)], 0, `${cls} stays parity-safe (error 0)`);
   }
 });

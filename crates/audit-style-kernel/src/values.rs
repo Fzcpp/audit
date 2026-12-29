@@ -2221,6 +2221,7 @@ pub fn is_known_shorthand(prop: &str) -> bool {
             | "border-bottom"
             | "border-left"
             | "text-stroke"
+            | "background"
             | "animation"
             | "transition"
     )
@@ -2259,6 +2260,16 @@ pub fn shorthand_longhands(prop: &str) -> Vec<&'static str> {
         "gap" | "grid-gap" => vec!["row-gap", "column-gap"],
         "overflow" => vec!["overflow-x", "overflow-y"],
         "text-stroke" => vec!["text-stroke-width", "text-stroke-color"],
+        "background" => vec![
+            "background-image",
+            "background-position",
+            "background-size",
+            "background-repeat",
+            "background-attachment",
+            "background-origin",
+            "background-clip",
+            "background-color",
+        ],
         _ => Vec::new(),
     }
 }
@@ -2589,10 +2600,301 @@ pub fn expand_shorthand(prop: &str, value: &str, current: Option<Color>) -> Opti
             expand_border(&p, v, current)
         }
         "text-stroke" => expand_text_stroke(v),
+        "background" => expand_background(v),
         "animation" => expand_animation_shorthand(v),
         "transition" => expand_transition_shorthand(v),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// `background` shorthand (port of `expandBackground` in values.mjs)
+// ---------------------------------------------------------------------------
+
+fn is_bg_position_keyword(low: &str) -> bool {
+    matches!(low, "left" | "right" | "top" | "bottom" | "center")
+}
+
+fn is_bg_repeat_keyword(low: &str) -> bool {
+    matches!(low, "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "round" | "space")
+}
+
+fn is_bg_attachment_keyword(low: &str) -> bool {
+    matches!(low, "scroll" | "fixed" | "local")
+}
+
+fn is_bg_box_keyword(low: &str) -> bool {
+    matches!(low, "padding-box" | "border-box" | "content-box" | "text")
+}
+
+fn is_plain_keyword_token(tok: &str) -> bool {
+    !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+}
+
+/// Split one shorthand layer at the single top-level `/` (size separator).
+/// Returns `Ok((head, None))` without a slash, `Ok((head, Some(size)))` with
+/// one slash, `Err(())` with more than one slash.
+fn split_background_layer_slash(layer_text: &str) -> Result<(String, Option<String>), ()> {
+    let chars: Vec<char> = layer_text.chars().collect();
+    let mut cuts: Vec<usize> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '(' {
+            depth += 1;
+        } else if c == ')' {
+            depth = (depth - 1).max(0);
+        } else if c == '/' && depth == 0 {
+            cuts.push(i);
+        }
+        i += 1;
+    }
+    if cuts.is_empty() {
+        return Ok((layer_text.to_string(), None));
+    }
+    if cuts.len() > 1 {
+        return Err(());
+    }
+    let cut = cuts[0];
+    let head: String = chars[..cut].iter().collect();
+    let size: String = chars[cut + 1..].iter().collect();
+    Ok((head, Some(size)))
+}
+
+struct BgLayerScan {
+    saw_none: bool,
+    image: Option<String>,
+    color: Option<String>,
+    repeat: Option<String>,
+    attachment: Option<String>,
+    boxes: Vec<String>,
+    is_final_layer: bool,
+}
+
+impl BgLayerScan {
+    fn consume_other(&mut self, tok: &str) -> bool {
+        let low = tok.to_lowercase();
+        if low == "none" {
+            self.saw_none = true;
+            return true;
+        }
+        if low.starts_with("url(") || is_gradient_function_start(tok) {
+            if self.image.is_some() {
+                return false;
+            }
+            self.image = Some(tok.to_string());
+            return true;
+        }
+        if low == "currentcolor" || parse_color(tok, None).is_some() {
+            if self.color.is_some() {
+                return false;
+            }
+            if !self.is_final_layer {
+                return false;
+            }
+            self.color = Some(tok.to_string());
+            return true;
+        }
+        if is_bg_repeat_keyword(&low) {
+            if self.repeat.is_some() {
+                return false;
+            }
+            self.repeat = Some(low);
+            return true;
+        }
+        if is_bg_attachment_keyword(&low) {
+            if self.attachment.is_some() {
+                return false;
+            }
+            self.attachment = Some(low);
+            return true;
+        }
+        if is_bg_box_keyword(&low) {
+            self.boxes.push(low);
+            return true;
+        }
+        false
+    }
+}
+
+pub fn expand_background(value: &str) -> Option<Vec<(String, String)>> {
+    let layer_texts = split_top_level(value, ',');
+    if layer_texts.is_empty() {
+        return None;
+    }
+    let mut color: Option<String> = None;
+    let mut images: Vec<String> = Vec::new();
+    let mut positions: Vec<String> = Vec::new();
+    let mut sizes: Vec<String> = Vec::new();
+    let mut repeats: Vec<String> = Vec::new();
+    let mut attachments: Vec<String> = Vec::new();
+    let mut origins: Vec<String> = Vec::new();
+    let mut clips: Vec<String> = Vec::new();
+    let mut saw_none = false;
+    let layer_count = layer_texts.len();
+    for (layer_index, raw_layer) in layer_texts.iter().enumerate() {
+        let layer_text = trim_ws(raw_layer).to_string();
+        if layer_text.is_empty() {
+            return None;
+        }
+        let (head, size_text_raw) = split_background_layer_slash(&layer_text).ok()?;
+        let is_final_layer = layer_index == layer_count - 1;
+        let tokens = split_value_tokens(&head);
+        let mut size_text: Option<String> = None;
+        let mut position_tokens: Vec<String> = Vec::new();
+        let mut after_leading: Vec<String> = Vec::new();
+        if let Some(size_text_raw) = &size_text_raw {
+            let size_tokens_raw = split_value_tokens(size_text_raw);
+            let mut size_count = 0usize;
+            if !size_tokens_raw.is_empty() {
+                let first_low = size_tokens_raw[0].to_lowercase();
+                if first_low == "cover" || first_low == "contain" {
+                    size_count = 1;
+                } else if size_tokens_raw.len() >= 2 {
+                    let second = &size_tokens_raw[1];
+                    let second_low = second.to_lowercase();
+                    if second_low == "auto" || is_bg_position_length_token(second) {
+                        size_count = 2;
+                    } else {
+                        size_count = 1;
+                    }
+                } else {
+                    size_count = 1;
+                }
+            }
+            if size_count == 0 {
+                return None;
+            }
+            size_text = Some(parse_bg_size_layer(&size_tokens_raw[..size_count])?);
+            after_leading = size_tokens_raw[size_count..].to_vec();
+        }
+        let mut scan = BgLayerScan {
+            saw_none: false,
+            image: None,
+            color: None,
+            repeat: None,
+            attachment: None,
+            boxes: Vec::new(),
+            is_final_layer,
+        };
+        for tok in &tokens {
+            let low = tok.to_lowercase();
+            if is_bg_position_keyword(&low) || is_bg_position_length_token(tok) {
+                if scan.consume_other(tok) {
+                    continue;
+                }
+                position_tokens.push(tok.clone());
+                continue;
+            }
+            if !scan.consume_other(tok) {
+                if is_bg_repeat_keyword(&low)
+                    || is_bg_attachment_keyword(&low)
+                    || is_bg_box_keyword(&low)
+                    || low == "currentcolor"
+                    || parse_color(tok, None).is_some()
+                {
+                    return None;
+                }
+                if is_plain_keyword_token(tok) {
+                    continue;
+                }
+                return None;
+            }
+        }
+        for tok in &after_leading {
+            if !scan.consume_other(tok) {
+                let low = tok.to_lowercase();
+                if is_plain_keyword_token(tok) && !is_bg_position_keyword(&low) {
+                    continue;
+                }
+                return None;
+            }
+        }
+        if scan.saw_none {
+            saw_none = true;
+        }
+        if scan.boxes.len() > 2 {
+            return None;
+        }
+        if scan.image.is_none() && scan.color.is_some() && !saw_none {
+            if color.is_none() {
+                color = scan.color.clone();
+            }
+            continue;
+        }
+        let mut layer_position = "0% 0%".to_string();
+        if !position_tokens.is_empty() {
+            layer_position = parse_bg_position_layer(&position_tokens)?;
+        }
+        if size_text_raw.is_some() && position_tokens.is_empty() {
+            return None;
+        }
+        images.push(scan.image.clone().unwrap_or_else(|| "none".to_string()));
+        positions.push(layer_position);
+        sizes.push(size_text.unwrap_or_else(|| "auto".to_string()));
+        repeats.push(scan.repeat.unwrap_or_else(|| "repeat".to_string()));
+        attachments.push(scan.attachment.unwrap_or_else(|| "scroll".to_string()));
+        origins.push(
+            scan.boxes
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "padding-box".to_string()),
+        );
+        clips.push(if scan.boxes.len() >= 2 {
+            scan.boxes[1].clone()
+        } else if let Some(first) = scan.boxes.first() {
+            first.clone()
+        } else {
+            "border-box".to_string()
+        });
+        if let Some(layer_color) = scan.color {
+            color = Some(layer_color);
+        }
+    }
+    if images.is_empty() {
+        images.push("none".to_string());
+        positions.push("0% 0%".to_string());
+        sizes.push("auto".to_string());
+        repeats.push("repeat".to_string());
+        attachments.push("scroll".to_string());
+        origins.push("padding-box".to_string());
+        clips.push("border-box".to_string());
+    }
+    let has_image = images.iter().any(|img| img != "none");
+    if color.is_none() && !has_image && !saw_none {
+        return None;
+    }
+    Some(vec![
+        ("background-image".to_string(), images.join(", ")),
+        ("background-position".to_string(), positions.join(", ")),
+        ("background-size".to_string(), sizes.join(", ")),
+        ("background-repeat".to_string(), repeats.join(", ")),
+        ("background-attachment".to_string(), attachments.join(", ")),
+        ("background-origin".to_string(), origins.join(", ")),
+        ("background-clip".to_string(), clips.join(", ")),
+        (
+            "background-color".to_string(),
+            color.unwrap_or_else(|| "transparent".to_string()),
+        ),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -2630,20 +2932,52 @@ pub fn check_math_provably_negative(expression: &str) -> bool {
 // Angles / transforms
 // ---------------------------------------------------------------------------
 
+/// JS `parseAngleDegrees` number syntax: plain decimal (no exponent), matching
+/// `/^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i`.
+fn is_angle_number_token(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0usize;
+    if b[i] == b'+' || b[i] == b'-' {
+        i += 1;
+    }
+    let start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    let had_int = i > start;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start && !had_int {
+            return false;
+        }
+    } else if !had_int {
+        return false;
+    }
+    i == b.len()
+}
+
 pub fn parse_angle_degrees(text: &str) -> Option<f64> {
     let s = trim_ws(text).to_lowercase();
+    // `grad` must be tested before `rad`: "100grad" ends with both suffixes.
     let (num_str, unit) = if let Some(p) = s.strip_suffix("deg") {
         (p, "deg")
-    } else if let Some(p) = s.strip_suffix("rad") {
-        (p, "rad")
     } else if let Some(p) = s.strip_suffix("grad") {
         (p, "grad")
+    } else if let Some(p) = s.strip_suffix("rad") {
+        (p, "rad")
     } else if let Some(p) = s.strip_suffix("turn") {
         (p, "turn")
     } else {
         return None;
     };
-    if !is_number_token(num_str) {
+    if !is_angle_number_token(num_str) {
         return None;
     }
     let value: f64 = num_str.parse().ok()?;
@@ -4102,14 +4436,11 @@ pub enum BgImageLayer {
 
 fn is_gradient_function_start(part: &str) -> bool {
     let lower = part.to_lowercase();
-    let prefix_trimmed = if lower.starts_with("-webkit-") || lower.starts_with("-moz-") || lower.starts_with("-ms-") {
-        match lower.find('-') {
-            Some(i) => &lower[i + 1..],
-            None => &lower[..],
-        }
-    } else {
-        &lower[..]
-    };
+    let prefix_trimmed = lower
+        .strip_prefix("-webkit-")
+        .or_else(|| lower.strip_prefix("-moz-"))
+        .or_else(|| lower.strip_prefix("-ms-"))
+        .unwrap_or(&lower);
     let prefix_trimmed = prefix_trimmed.strip_prefix("repeating-").unwrap_or(prefix_trimmed);
     prefix_trimmed.starts_with("linear-gradient(")
         || prefix_trimmed.starts_with("radial-gradient(")
@@ -4184,8 +4515,13 @@ fn parse_gradient_function(text: &str, current: Option<Color>) -> Option<Gradien
         return None;
     }
     let mut name = lower[..open].to_string();
-    if name.starts_with("-webkit-") || name.starts_with("-moz-") || name.starts_with("-ms-") {
-        name = name[name.find('-').unwrap() + 1..].to_string();
+    let stripped = name
+        .strip_prefix("-webkit-")
+        .or_else(|| name.strip_prefix("-moz-"))
+        .or_else(|| name.strip_prefix("-ms-"))
+        .map(|s| s.to_string());
+    if let Some(rest) = stripped {
+        name = rest;
     }
     let repeating = name.starts_with("repeating-");
     if repeating {
@@ -6038,6 +6374,82 @@ mod tests {
         assert_eq!(trans[1].duration, 0.2);
         assert!(parse_animation_shorthand("spin -1s linear").is_none());
         assert!(parse_transition_shorthand("opacity 1s 2s 3s").is_none());
+    }
+
+    #[test]
+    fn grad_angles_and_background_shorthand() {
+        // P1-1: `grad` must not be swallowed by the `rad` suffix check.
+        assert_eq!(parse_angle_degrees("100grad"), Some(90.0));
+        assert_eq!(parse_angle_degrees("50grad"), Some(45.0));
+        assert_eq!(parse_angle_degrees("200grad"), Some(180.0));
+        assert!((parse_angle_degrees("1rad").unwrap() - 57.29577951308232).abs() < 1e-12);
+        assert!(parse_angle_degrees("100gra").is_none());
+        let c = ctx();
+        match parse_transform("rotate(100grad)", &c) {
+            TransformOutcome::Ok(t) => {
+                assert!(t.matrix[0].abs() < 1e-12);
+                assert!((t.matrix[1] - 1.0).abs() < 1e-12);
+                assert!((t.matrix[2] + 1.0).abs() < 1e-12);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let g = parse_gradient("linear-gradient(100grad, red, blue)", None).unwrap();
+        assert_eq!(g.angle, Some(90.0));
+        let cg = parse_gradient("conic-gradient(from 100grad, red, blue)", None).unwrap();
+        assert_eq!(cg.angle, Some(90.0));
+        let prefixed = parse_gradient("-webkit-linear-gradient(100grad, red, blue)", None).unwrap();
+        assert_eq!(prefixed.angle, Some(90.0));
+        assert!(is_gradient_function_start("-webkit-linear-gradient(red, blue)"));
+        assert!(is_gradient_function_start("-moz-repeating-radial-gradient(red, blue)"));
+        assert!(!is_gradient_function_start("-webkit-foo-gradient(red, blue)"));
+
+        // P1-2: background shorthand expands like JS `expandBackground`.
+        let plain = expand_shorthand("background", "#ff0000", None).unwrap();
+        assert_eq!(
+            plain,
+            vec![
+                ("background-image".to_string(), "none".to_string()),
+                ("background-position".to_string(), "0% 0%".to_string()),
+                ("background-size".to_string(), "auto".to_string()),
+                ("background-repeat".to_string(), "repeat".to_string()),
+                ("background-attachment".to_string(), "scroll".to_string()),
+                ("background-origin".to_string(), "padding-box".to_string()),
+                ("background-clip".to_string(), "border-box".to_string()),
+                ("background-color".to_string(), "#ff0000".to_string()),
+            ]
+        );
+        let hsl = expand_shorthand("background", "hsl(120 100% 50%)", None).unwrap();
+        assert_eq!(hsl[0].1, "none");
+        assert_eq!(hsl[7].1, "hsl(120 100% 50%)");
+        let grad = expand_shorthand(
+            "background",
+            "radial-gradient(circle, red, blue) no-repeat center / cover padding-box content-box fixed",
+            None,
+        )
+        .unwrap();
+        assert_eq!(grad[0].1, "radial-gradient(circle, red, blue)");
+        assert_eq!(grad[1].1, "center center");
+        assert_eq!(grad[2].1, "cover");
+        assert_eq!(grad[3].1, "no-repeat");
+        assert_eq!(grad[4].1, "fixed");
+        assert_eq!(grad[5].1, "padding-box");
+        assert_eq!(grad[6].1, "content-box");
+        assert_eq!(grad[7].1, "transparent");
+        let multi = expand_shorthand("background", "linear-gradient(red, blue), url(a.png) center / 50% 50% no-repeat, #00ff00", None).unwrap();
+        assert_eq!(multi[0].1, "linear-gradient(red, blue), url(a.png)");
+        assert_eq!(multi[1].1, "0% 0%, center center");
+        assert_eq!(multi[2].1, "auto, 50% 50%");
+        assert_eq!(multi[3].1, "repeat, no-repeat");
+        assert_eq!(multi[4].1, "scroll, scroll");
+        assert_eq!(multi[5].1, "padding-box, padding-box");
+        assert_eq!(multi[6].1, "border-box, border-box");
+        assert_eq!(multi[7].1, "#00ff00");
+        assert!(expand_shorthand("background", "bogus", None).is_none());
+        assert!(expand_shorthand("background", "red, blue", None).is_none());
+        assert!(expand_shorthand("background", "10px / cover", None).is_none());
+        assert!(expand_shorthand("background", "url(a.png) / cover / auto", None).is_none());
+        assert!(expand_shorthand("background", "", None).is_none());
+        assert!(expand_shorthand("background", "none", None).is_some());
     }
 
 }

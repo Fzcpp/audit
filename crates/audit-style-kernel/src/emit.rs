@@ -68,12 +68,12 @@ fn length_from_unit_enum(value: f64, unit: &LenUnit) -> Result<SideLength, NodeE
     Ok(SideLength::new(value, length_unit_code(unit)?))
 }
 
-fn calc_length_or_linear_with_term(
+fn calc_length_or_linear(
     expression: &str,
     entry: &ComputedEntry,
     viewport_w: f64,
     viewport_h: f64,
-) -> Result<(SideLength, Option<f64>), NodeError> {
+) -> Result<SideLength, NodeError> {
     let ctx = len_ctx(entry, viewport_w, viewport_h);
     if expression.contains('%') {
         let lower = expression.to_lowercase();
@@ -103,48 +103,31 @@ fn calc_length_or_linear_with_term(
             return Err(err_non_rep());
         }
         if pct != 0.0 && v0 != 0.0 {
-            return Ok((SideLength::new(pct, SIDE_U2_LINEAR), Some(v0)));
+            // Mirrors JS `calcLengthOrLinear`: percentage-affine calc() rides
+            // unit `linear` with the constant px term on the row.
+            return Ok(SideLength::with_px_term(pct, SIDE_U2_LINEAR, Some(v0)));
         }
         if pct != 0.0 {
-            return Ok((SideLength::new(pct, SIDE_U2_PERCENT), None));
+            return Ok(SideLength::new(pct, SIDE_U2_PERCENT));
         }
-        return Ok((SideLength::new(v0, SIDE_U2_PX), None));
+        return Ok(SideLength::new(v0, SIDE_U2_PX));
     }
     let res = evaluate_calc(expression, &ctx).ok_or_else(err_non_rep)?;
     if !res.is_length || !res.value.is_finite() {
         return Err(err_non_rep());
     }
-    Ok((SideLength::new(res.value, SIDE_U2_PX), None))
+    Ok(SideLength::new(res.value, SIDE_U2_PX))
 }
 
-fn calc_length_or_linear(expression: &str, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<SideLength, NodeError> {
-    let (len, px_term) = calc_length_or_linear_with_term(expression, entry, viewport_w, viewport_h)?;
-    // The plain `length` row shape has no pxTerm slot; a percentage-bearing
-    // linear calc() is only representable on axis kind 3 (edgeOffset).
-    if px_term.is_some() {
-        return Err(err_non_rep());
-    }
-    Ok(len)
-}
-
-fn length_from_css_token_with_term(
-    token: &str,
-    entry: &ComputedEntry,
-    viewport_w: f64,
-    viewport_h: f64,
-) -> Result<(SideLength, Option<f64>), NodeError> {
+fn length_from_css_token(token: &str, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<SideLength, NodeError> {
     let parsed = parse_length(token).ok_or_else(err_non_rep)?;
     if parsed.unit == LenUnit::Calc {
-        return calc_length_or_linear_with_term(&parsed.expression, entry, viewport_w, viewport_h);
+        return calc_length_or_linear(&parsed.expression, entry, viewport_w, viewport_h);
     }
     if parsed.unit == LenUnit::Auto || parsed.unit == LenUnit::None {
         return Err(err_non_rep());
     }
-    Ok((length_from_unit_enum(parsed.value, &parsed.unit)?, None))
-}
-
-fn length_from_css_token(token: &str, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<SideLength, NodeError> {
-    Ok(length_from_css_token_with_term(token, entry, viewport_w, viewport_h)?.0)
+    length_from_unit_enum(parsed.value, &parsed.unit)
 }
 
 // ---------------------------------------------------------------------------
@@ -767,7 +750,7 @@ fn radius_from_item(item: &ClipValue, entry: &ComputedEntry, viewport_w: f64, vi
                 keyword: 0,
                 unit: len.unit,
                 value: len.value,
-                px_term: None,
+                px_term: len.px_term,
             })
         }
         ClipValue::Offset { .. } => Err(err_non_rep()),
@@ -804,7 +787,7 @@ fn axis_from_clip_position(item: &ClipValue, entry: &ComputedEntry, viewport_w: 
                 keyword: 0,
                 unit: len.unit,
                 value: len.value,
-                px_term: None,
+                px_term: len.px_term,
             })
         }
         ClipValue::Offset { keyword, offset } => {
@@ -815,7 +798,7 @@ fn axis_from_clip_position(item: &ClipValue, entry: &ComputedEntry, viewport_w: 
                 keyword: code,
                 unit: len.unit,
                 value: len.value,
-                px_term: None,
+                px_term: len.px_term,
             })
         }
     }
@@ -1025,13 +1008,13 @@ fn bg_position_keyword_code(k: &str) -> Option<u32> {
     position_keyword_code(k)
 }
 
-fn axis_from_length_with_term(len: SideLength, px_term: Option<f64>) -> AxisPos {
+fn axis_from_length(len: SideLength) -> AxisPos {
     AxisPos {
         kind: AXIS_KIND_LENGTH,
         keyword: 0,
         unit: len.unit,
         value: len.value,
-        px_term,
+        px_term: len.px_term,
     }
 }
 
@@ -1040,8 +1023,8 @@ fn background_position_axis(token: &str, entry: &ComputedEntry, viewport_w: f64,
     if let Some(code) = bg_position_keyword_code(&low) {
         return Ok(AxisPos::keyword(code));
     }
-    let (len, px_term) = length_from_css_token_with_term(token, entry, viewport_w, viewport_h)?;
-    Ok(axis_from_length_with_term(len, px_term))
+    let len = length_from_css_token(token, entry, viewport_w, viewport_h)?;
+    Ok(axis_from_length(len))
 }
 
 fn position_offset_axis(
@@ -1052,13 +1035,13 @@ fn position_offset_axis(
     viewport_h: f64,
 ) -> Result<AxisPos, NodeError> {
     let code = position_keyword_code(&trim_ws(edge_token).to_lowercase()).ok_or_else(err_non_rep)?;
-    let (len, px_term) = length_from_css_token_with_term(offset_token, entry, viewport_w, viewport_h)?;
+    let len = length_from_css_token(offset_token, entry, viewport_w, viewport_h)?;
     Ok(AxisPos {
         kind: AXIS_KIND_EDGE_OFFSET,
         keyword: code,
         unit: len.unit,
         value: len.value,
-        px_term,
+        px_term: len.px_term,
     })
 }
 

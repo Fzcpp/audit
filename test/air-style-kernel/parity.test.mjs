@@ -275,6 +275,41 @@ test('M15 corpus parity: 128-word StyleRecord v2 rows + typed side tables (JS re
     transformRows.some((row) => row.matrix[1] !== 0 || row.matrix[2] !== 0),
     'corpus must exercise rotate/skew transform matrices',
   );
+  // Slice 2 r2 spot checks: grad angles normalize to degrees everywhere
+  // (review P1-1) and background shorthand declarations intern the same
+  // gradient/backgroundLayers rows as their longhand equivalents (review P1-2).
+  assert.ok(
+    transformRows.some((row) => row.matrix[0] === 0 && row.matrix[1] === 1 && row.matrix[2] === -1 && row.matrix[3] === 0),
+    'corpus must exercise rotate(100grad) as the exact 90deg matrix',
+  );
+  assert.ok(
+    run.sideTables.gradients.some((g) => g.angle.value === 90 && g.angle.unit === 1),
+    'corpus must exercise 100grad linear/conic gradient angle normalization (90deg)',
+  );
+  const filterSteps = run.sideTables.filters.flatMap((row) => row.steps);
+  assert.ok(
+    filterSteps.some((s) => s.kind === 9 && s.value === 90),
+    'corpus must exercise hue-rotate(100grad) as a 90deg hue-rotate filter step',
+  );
+  // Percentage-affine calc() lengths carry unit `linear` + a pxTerm on the
+  // length row (mirrors JS `calcLengthOrLinear`) across gradient, background,
+  // transform-origin and clip rows.
+  assert.ok(
+    run.sideTables.gradients.some((g) => g.center.x.pxTerm !== undefined || g.stops.some((s) => s.offset.pxTerm !== undefined)),
+    'corpus must exercise gradient center/stop pxTerm lengths',
+  );
+  assert.ok(
+    bgLayers.some((layer) => layer.sizeX.pxTerm !== undefined),
+    'corpus must exercise background-size pxTerm lengths',
+  );
+  assert.ok(
+    transformRows.some((row) => row.originX.pxTerm !== undefined),
+    'corpus must exercise transform-origin pxTerm lengths',
+  );
+  assert.ok(
+    run.sideTables.clipShapes.some((shape) => shape.insetTop.pxTerm !== undefined),
+    'corpus must exercise clip-path pxTerm lengths',
+  );
 
   // Literal spot checks (independent of the parity comparison).
   const byIndex = new Map(expected.indexed.map(({ node, index }) => [describeNode(node), index]));

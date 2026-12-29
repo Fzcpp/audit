@@ -126,7 +126,12 @@ class LeReader {
     return [this.f64(), this.f64(), this.f64(), this.f64()];
   }
   length() {
-    return { value: this.f64(), unit: this.u32() };
+    const value = this.f64();
+    const unit = this.u32();
+    const hasPxTerm = this.u8();
+    const out = { value, unit };
+    if (hasPxTerm === 1) out.pxTerm = this.f64();
+    return out;
   }
   axis() {
     const kind = this.u32();

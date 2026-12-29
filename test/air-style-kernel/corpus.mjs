@@ -410,6 +410,40 @@ export const CORPUS_RULES = [
   { selector: '.anim-bad', declarations: { animation: 'spin 1s 2s 3s' } },
   { selector: '.trans-bad', declarations: { transition: 'opacity 1s 2s 3s' } },
   { selector: '.anim-timing-bad', declarations: { animation: 'spin 1s steps(1, jump-none)' } },
+  // ---- Slice 2 r2: grad angle unit (P1-1) ----
+  { selector: '.t-rotate-grad', declarations: { transform: 'rotate(100grad)' } },
+  { selector: '.t-rot3d-grad', declarations: { transform: 'rotate3d(0, 0, 1, 100grad)' } },
+  { selector: '.t-skew-grad', declarations: { transform: 'skew(100grad, 200grad)' } },
+  { selector: '.grad-linear-grad', declarations: { 'background-image': 'linear-gradient(100grad, #ff0000, #0000ff)' } },
+  { selector: '.grad-conic-grad', declarations: { 'background-image': 'conic-gradient(from 100grad, red, blue)' } },
+  { selector: '.filter-hue-grad', declarations: { filter: 'hue-rotate(100grad)' } },
+  // ---- Slice 2 r2: background shorthand (P1-2) ----
+  { selector: '.bg-sh-color', declarations: { background: '#ff0000' } },
+  { selector: '.bg-sh-hsl', declarations: { background: 'hsl(120 100% 50%)' } },
+  { selector: '.bg-sh-radial', declarations: { background: 'radial-gradient(circle, red, blue) center / cover no-repeat' } },
+  { selector: '.bg-sh-conic', declarations: { background: 'conic-gradient(red, blue) 25% 75%' } },
+  {
+    selector: '.bg-sh-multi',
+    declarations: {
+      background: 'linear-gradient(red, blue) left 10px top / 100px 50px repeat-x padding-box, url("b.png") right 10% bottom 20px no-repeat content-box fixed',
+    },
+  },
+  {
+    selector: '.bg-sh-var',
+    declarations: {
+      '--bg': 'radial-gradient(circle, red, blue)',
+      background: 'var(--bg) center / cover',
+    },
+  },
+  { selector: '.bg-sh-bad', declarations: { background: 'bogus' } },
+  { selector: '.bg-sh-two-colors', declarations: { background: 'red, blue' } },
+  // ---- Slice 2 r2: percentage-calc pxTerm rows (SideLength pxTerm) ----
+  { selector: '.grad-pxterm', declarations: { 'background-image': 'radial-gradient(circle at calc(10% + 2px) 20%, red, blue)' } },
+  { selector: '.grad-stop-pxterm', declarations: { 'background-image': 'linear-gradient(red calc(10% + 2px), blue)' } },
+  { selector: '.bg-sh-pxterm', declarations: { background: 'linear-gradient(red, blue) -10px -20px / calc(50% + 1px) 20%' } },
+  { selector: '.bg-size-pxterm', declarations: { 'background-image': 'linear-gradient(red, blue)', 'background-size': 'calc(50% + 1px) 20%' } },
+  { selector: '.t-origin-pxterm', declarations: { transform: 'rotate(10deg)', 'transform-origin': 'calc(10% + 2px) 20%' } },
+  { selector: '.clip-pxterm', declarations: { 'clip-path': 'inset(calc(10% + 2px))' } },
 ];
 
 export function buildCorpus() {
@@ -599,6 +633,27 @@ export function buildCorpus() {
     el('div', { className: 'anim-bad' }),
     el('div', { className: 'trans-bad' }),
     el('div', { className: 'anim-timing-bad' }),
+    // ---- Slice 2 r2 nodes ----
+    el('div', { className: 't-rotate-grad' }),
+    el('div', { className: 't-rot3d-grad' }),
+    el('div', { className: 't-skew-grad' }),
+    el('div', { className: 'grad-linear-grad' }),
+    el('div', { className: 'grad-conic-grad' }),
+    el('div', { className: 'filter-hue-grad' }),
+    el('div', { className: 'bg-sh-color' }),
+    el('div', { className: 'bg-sh-hsl' }),
+    el('div', { className: 'bg-sh-radial' }),
+    el('div', { className: 'bg-sh-conic' }),
+    el('div', { className: 'bg-sh-multi' }),
+    el('div', { className: 'bg-sh-var' }),
+    el('div', { className: 'bg-sh-bad' }),
+    el('div', { className: 'bg-sh-two-colors' }),
+    el('div', { className: 'grad-pxterm' }),
+    el('div', { className: 'grad-stop-pxterm' }),
+    el('div', { className: 'bg-sh-pxterm' }),
+    el('div', { className: 'bg-size-pxterm' }),
+    el('div', { className: 't-origin-pxterm' }),
+    el('div', { className: 'clip-pxterm' }),
   ];
   const root = doc(topLevel);
   return { root, viewport: VIEWPORT };
