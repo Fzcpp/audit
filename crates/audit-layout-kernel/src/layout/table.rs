@@ -101,7 +101,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut groups: Vec<(usize, usize, usize)> = Vec::new();
         let mut caps_top: Vec<usize> = Vec::new();
         let mut caps_bottom: Vec<usize> = Vec::new();
-        self.table_collect(index, &mut src_rows, &mut groups, &mut caps_top, &mut caps_bottom);
+        self.table_collect(index, collapse, &mut src_rows, &mut groups, &mut caps_top, &mut caps_bottom);
 
         let mut occupied: Vec<Vec<bool>> = Vec::new();
         let mut cells: Vec<TCell> = Vec::new();
@@ -165,6 +165,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     pub(super) fn table_collect(
         &self,
         parent: usize,
+        collapse: bool,
         src_rows: &mut Vec<(Option<usize>, Vec<usize>)>,
         groups: &mut Vec<(usize, usize, usize)>,
         caps_top: &mut Vec<usize>,
@@ -185,7 +186,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 "table-row-group" | "table-header-group" | "table-footer-group" => {
                     let start = src_rows.len();
-                    self.table_collect(kid, src_rows, groups, caps_top, caps_bottom);
+                    self.table_collect(kid, collapse, src_rows, groups, caps_top, caps_bottom);
                     groups.push((kid, start, src_rows.len()));
                 }
                 "table-row" => {
@@ -200,15 +201,65 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         }
                         cells.push(cell);
                     }
+                    // CSS 2.1 §17.6.1.1: in the separated borders model, a row whose
+                    // cells all have `empty-cells: hide` and no visible content behaves
+                    // as if the row itself had `display: none` (removed from the grid).
+                    if !collapse && self.row_hidden_by_empty_cells(&cells) {
+                        continue;
+                    }
                     src_rows.push((Some(kid), cells));
                 }
                 "table-column" | "table-column-group" => {}
                 _ => {
                     // 匿名行：这个子盒自成一格（不额外加内边距）。
+                    if !collapse && self.row_hidden_by_empty_cells(&[kid]) {
+                        continue;
+                    }
                     src_rows.push((None, vec![kid]));
                 }
             }
         }
+    }
+
+    /// `empty-cells` is an inherited property (CSS 2.1 §17.6.1.1): resolve the nearest
+    /// ancestor declaration, defaulting to `show`.
+    fn effective_empty_cells(&self, index: usize) -> &'a str {
+        let mut cursor = Some(index);
+        while let Some(node) = cursor {
+            let value = self.style_of(node).raw("emptyCells");
+            if !value.is_empty() {
+                return value;
+            }
+            cursor = self.nodes.parent(node);
+        }
+        "show"
+    }
+
+    /// CSS 2.1 §17.6.1.1 "visible content": any character other than ASCII CR, LF,
+    /// tab or space, or any non-display:none descendant content / replaced intrinsic.
+    fn node_has_visible_content(&self, index: usize) -> bool {
+        if self.nodes.text(index).chars().any(|ch| !matches!(ch, '\r' | '\n' | '\t' | ' ')) {
+            return true;
+        }
+        if self.nodes.intrinsic(index).is_some() {
+            return true;
+        }
+        for kid in self.nodes.children(index).iter().copied() {
+            if self.is_display_none(kid) {
+                continue;
+            }
+            if self.node_has_visible_content(kid) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn row_hidden_by_empty_cells(&self, cells: &[usize]) -> bool {
+        !cells.is_empty()
+            && cells.iter().all(|&cell| {
+                self.effective_empty_cells(cell) == "hide" && !self.node_has_visible_content(cell)
+            })
     }
 
 

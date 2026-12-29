@@ -2,8 +2,10 @@
 //! ABI v2 layout side tables (`air_layout_set_side_tables`).
 //!
 //! The typed 128-word `StyleRecord v2` deliberately carries only hot scalar layout fields.
-//! Grid templates/placement, table formatting properties and raw UA table display values are
-//! supplied through this separate, purely numeric u32 word stream keyed by `style_id`:
+//! Grid templates/placement, table formatting properties, raw UA table display values,
+//! `text-overflow` (with an optional measured ellipsis advance), transform percentage flags
+//! and numeric `vertical-align` are supplied through this separate, purely numeric u32 word
+//! stream keyed by `style_id`:
 //!
 //! ```text
 //! word 0: magic   = SIDE_TABLE_MAGIC (0x4149_5253, "AIRS")
@@ -44,6 +46,9 @@
 //! | 15 | border-spacing | `[count(1|2), unit, f32bits, (unit, f32bits)?]` |
 //! | 16 | caption-side | `[1=top, 2=bottom]` |
 //! | 17 | empty-cells | `[1=show, 2=hide]` |
+//! | 18 | text-overflow | `[1=clip, 2=ellipsis, (optional) ellipsis_advance f32bits]` |
+//! | 19 | transform pct flags | `[flags]` (subset of `TRANSFORM_PCT_MASK`) |
+//! | 20 | vertical-align | `[unit, f32bits]` (unit = `SIDE_UNIT_*`; numeric length/percentage) |
 //!
 //! Track list payload: `[track_count, trackNode...]`.
 //! `trackNode` kinds match `SIDE_V2_GRID_TRACK_KIND`:
@@ -71,6 +76,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+
+use super::rich_output::TRANSFORM_PCT_MASK;
 
 /// Stream magic (`"AIRS"` when written as big-endian bytes).
 pub(crate) const SIDE_TABLE_MAGIC: u32 = 0x4149_5253;
@@ -101,6 +108,13 @@ pub(crate) const SIDE_FIELD_BORDER_COLLAPSE: u32 = 14;
 pub(crate) const SIDE_FIELD_BORDER_SPACING: u32 = 15;
 pub(crate) const SIDE_FIELD_CAPTION_SIDE: u32 = 16;
 pub(crate) const SIDE_FIELD_EMPTY_CELLS: u32 = 17;
+pub(crate) const SIDE_FIELD_TEXT_OVERFLOW: u32 = 18;
+pub(crate) const SIDE_FIELD_TRANSFORM_PCT_FLAGS: u32 = 19;
+pub(crate) const SIDE_FIELD_VERTICAL_ALIGN: u32 = 20;
+
+/// `text-overflow` side field codes (`SIDE_FIELD_TEXT_OVERFLOW`).
+pub(crate) const SIDE_TEXT_OVERFLOW_CLIP: u32 = 1;
+pub(crate) const SIDE_TEXT_OVERFLOW_ELLIPSIS: u32 = 2;
 
 /// Display override codes (`SIDE_FIELD_DISPLAY_OVERRIDE`).
 pub(crate) const SIDE_DISPLAY_NONE: u32 = 1;
@@ -218,14 +232,22 @@ pub(crate) struct V2TableSide {
     pub(crate) empty_cells: Option<&'static str>,
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct V2SideStyle {
     pub(crate) display_override: Option<&'static str>,
     pub(crate) grid: V2GridSide,
     pub(crate) table: V2TableSide,
+    /// `text-overflow` keyword (`clip` / `ellipsis`).
+    pub(crate) text_overflow: Option<&'static str>,
+    /// 实测省略号 `…`（U+2026）advance（px）提示；与 `text_overflow` 成对用于内核截断。
+    pub(crate) ellipsis_advance: Option<f32>,
+    /// transform 百分比分量位掩码（`TRANSFORM_PCT_MASK` 子集）。
+    pub(crate) transform_pct_flags: u32,
+    /// 数值 `vertical-align` 规范原文（`"{v}px"` / `"{v}%"` / ...），覆盖 word 85 枚举。
+    pub(crate) vertical_align: Option<String>,
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub(crate) struct V2SideTables {
     styles: BTreeMap<u32, V2SideStyle>,
 }
@@ -283,6 +305,16 @@ impl V2SideTables {
             hash_opt(&mut hash, style.table.border_spacing.as_deref());
             hash_opt(&mut hash, style.table.caption_side);
             hash_opt(&mut hash, style.table.empty_cells);
+            hash_opt(&mut hash, style.text_overflow);
+            match style.ellipsis_advance {
+                None => hash_u32(&mut hash, 0),
+                Some(value) => {
+                    hash_u32(&mut hash, 1);
+                    hash_u32(&mut hash, value.to_bits());
+                }
+            }
+            hash_u32(&mut hash, style.transform_pct_flags);
+            hash_opt(&mut hash, style.vertical_align.as_deref());
         }
         hash
     }
@@ -675,6 +707,44 @@ fn parse_field(style: &mut V2SideStyle, field_id: u32, payload: &[u32]) -> Resul
                 other => return Err(SideTableError::InvalidEnum("empty_cells", other)),
             });
         }
+        SIDE_FIELD_TEXT_OVERFLOW => {
+            if payload.is_empty() || payload.len() > 2 {
+                return Err(SideTableError::InvalidPayload("text_overflow"));
+            }
+            style.text_overflow = Some(match payload[0] {
+                SIDE_TEXT_OVERFLOW_CLIP => "clip",
+                SIDE_TEXT_OVERFLOW_ELLIPSIS => "ellipsis",
+                other => return Err(SideTableError::InvalidEnum("text_overflow", other)),
+            });
+            if payload.len() == 2 {
+                let value = f32::from_bits(payload[1]);
+                if !value.is_finite() || value < 0.0 {
+                    return Err(SideTableError::InvalidF32("text_overflow_ellipsis_advance"));
+                }
+                style.ellipsis_advance = Some(value);
+            }
+        }
+        SIDE_FIELD_TRANSFORM_PCT_FLAGS => {
+            expect_len(payload, 1, "transform_pct_flags")?;
+            let flags = payload[0];
+            if flags & !TRANSFORM_PCT_MASK != 0 {
+                return Err(SideTableError::InvalidPayload("transform_pct_flags"));
+            }
+            style.transform_pct_flags = flags;
+        }
+        SIDE_FIELD_VERTICAL_ALIGN => {
+            expect_len(payload, 2, "vertical_align")?;
+            let unit = payload[0];
+            let value = f32::from_bits(payload[1]);
+            if !value.is_finite() {
+                return Err(SideTableError::InvalidF32("vertical_align"));
+            }
+            let suffix = unit_suffix(unit)?;
+            let mut raw = String::new();
+            push_f32(&mut raw, value);
+            raw.push_str(suffix);
+            style.vertical_align = Some(raw);
+        }
         other => return Err(SideTableError::UnknownField(other)),
     }
     Ok(())
@@ -982,5 +1052,69 @@ mod tests {
             vec![(SIDE_FIELD_GRID_COLUMN_START, vec![SIDE_LINE_NAME, 1, 2, b'a' as u32, b' ' as u32])],
         )]);
         assert_eq!(parse_side_tables_words(&bad_line_name), Err(SideTableError::InvalidName));
+    }
+
+    #[test]
+    fn parses_text_overflow_transform_pct_and_numeric_vertical_align_fields() {
+        let stream = build_stream(&[
+            (
+                2,
+                vec![
+                    (SIDE_FIELD_TEXT_OVERFLOW, vec![SIDE_TEXT_OVERFLOW_ELLIPSIS, 0x41200000]),
+                    (SIDE_FIELD_TRANSFORM_PCT_FLAGS, vec![1 | 4]),
+                    (SIDE_FIELD_VERTICAL_ALIGN, vec![SIDE_UNIT_PX, 10.5f32.to_bits()]),
+                ],
+            ),
+            (
+                3,
+                vec![
+                    (SIDE_FIELD_TEXT_OVERFLOW, vec![SIDE_TEXT_OVERFLOW_CLIP]),
+                    (SIDE_FIELD_VERTICAL_ALIGN, vec![SIDE_UNIT_PERCENT, 250.0f32.to_bits()]),
+                ],
+            ),
+        ]);
+        let parsed = parse_side_tables_words(&stream).expect("new side fields parse");
+        let style2 = parsed.style(2).expect("style 2");
+        assert_eq!(style2.text_overflow, Some("ellipsis"));
+        assert_eq!(style2.ellipsis_advance, Some(10.0));
+        assert_eq!(style2.transform_pct_flags, 1 | 4);
+        assert_eq!(style2.vertical_align.as_deref(), Some("10.5px"));
+        let style3 = parsed.style(3).expect("style 3");
+        assert_eq!(style3.text_overflow, Some("clip"));
+        assert_eq!(style3.ellipsis_advance, None);
+        assert_eq!(style3.vertical_align.as_deref(), Some("250%"));
+        assert_ne!(parsed.state_hash(), V2SideTables::default().state_hash());
+
+        // Malformed payloads fail closed.
+        let bad_overflow_code = build_stream(&[(1, vec![(SIDE_FIELD_TEXT_OVERFLOW, vec![9])])]);
+        assert_eq!(
+            parse_side_tables_words(&bad_overflow_code),
+            Err(SideTableError::InvalidEnum("text_overflow", 9))
+        );
+        let bad_overflow_len = build_stream(&[(1, vec![(SIDE_FIELD_TEXT_OVERFLOW, vec![2, 1, 2])])]);
+        assert_eq!(
+            parse_side_tables_words(&bad_overflow_len),
+            Err(SideTableError::InvalidPayload("text_overflow"))
+        );
+        let bad_ellipsis_advance = build_stream(&[(
+            1,
+            vec![(SIDE_FIELD_TEXT_OVERFLOW, vec![SIDE_TEXT_OVERFLOW_ELLIPSIS, (-1.0f32).to_bits()])],
+        )]);
+        assert_eq!(
+            parse_side_tables_words(&bad_ellipsis_advance),
+            Err(SideTableError::InvalidF32("text_overflow_ellipsis_advance"))
+        );
+        let bad_pct_bits = build_stream(&[(1, vec![(SIDE_FIELD_TRANSFORM_PCT_FLAGS, vec![1 | (1 << 9)])])]);
+        assert_eq!(
+            parse_side_tables_words(&bad_pct_bits),
+            Err(SideTableError::InvalidPayload("transform_pct_flags"))
+        );
+        let bad_valign_unit = build_stream(&[(1, vec![(SIDE_FIELD_VERTICAL_ALIGN, vec![99, 1.0f32.to_bits()])])]);
+        assert_eq!(parse_side_tables_words(&bad_valign_unit), Err(SideTableError::InvalidUnit(99)));
+        let bad_valign_value = build_stream(&[(1, vec![(SIDE_FIELD_VERTICAL_ALIGN, vec![SIDE_UNIT_PX, f32::NAN.to_bits()])])]);
+        assert_eq!(
+            parse_side_tables_words(&bad_valign_value),
+            Err(SideTableError::InvalidF32("vertical_align"))
+        );
     }
 }

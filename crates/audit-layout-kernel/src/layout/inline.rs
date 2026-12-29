@@ -266,6 +266,34 @@ pub(super) struct InlineItem {
     pub(super) force_break: bool,
 }
 
+/// 行内包装盒的水平 chrome（内边距 + 边框）占位项：只推进游标、不发盒、不撑行高，
+/// 让 wrapper 的水平 padding/border 参与同一行内流的宽度与折行计算。
+fn inline_chrome_item(width: f32) -> InlineItem {
+    InlineItem {
+        first: None,
+        index: None,
+        is_space: false,
+        width: finite_nonneg(width),
+        ascent: 0.0,
+        descent: 0.0,
+        line_metrics: Some((0.0, 0.0)),
+        margin_left: 0.0,
+        margin_right: 0.0,
+        margin_top: 0.0,
+        margin_bottom: 0.0,
+        valign: String::new(),
+        valign_kind: VALIGN_BASELINE,
+        valign_raise: 0.0,
+        valign_offset: 0.0,
+        is_text: false,
+        run: None,
+        start: 0,
+        end: 0,
+        space: false,
+        force_break: false,
+    }
+}
+
 #[inline(never)]
 fn note_vertical_cold(item: &InlineItem, item_ascent: f32, item_descent: f32, _x_height: f32, ascent: &mut f32, descent: &mut f32) {
     // M1223: sanitize non-finite metrics; M1505: only baseline-aligned items join the
@@ -1562,12 +1590,30 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let before_runs = flow_owners.len();
                 let before_wrappers = wrappers.len();
                 if self.v2_flow_children_all_inline(kid) {
+                    let kid_font = if crate::layout::WASM_BODY3_FAST {
+                        self.font_size_for(kid_style, font_size)
+                    } else {
+                        self.font_size_of(kid, font_size)
+                    };
+                    let padding = self.padding_edges(kid, kid_style, cw, kid_font);
+                    let border = self.border_edges(kid, kid_style, cw, kid_font);
+                    let chrome_left = finite_nonneg(padding.left) + finite_nonneg(border.left);
+                    let chrome_right = finite_nonneg(padding.right) + finite_nonneg(border.right);
                     wrappers.push(kid);
+                    let content_start = items.len();
                     let got = self.collect_v2_inline_flow(
                         kid, cw, ch, font_size, base, first_strut_line, strut,
                         items, flow_owners, wrappers, depth + 1,
                     );
-                    if got && items.len() > before_items {
+                    if got && items.len() > content_start && items.len() > before_items {
+                        // Inline box chrome: left padding/border precedes the first fragment
+                        // item, right padding/border follows the last fragment item.
+                        if chrome_left > 0.0 {
+                            items.insert(content_start, inline_chrome_item(chrome_left));
+                        }
+                        if chrome_right > 0.0 {
+                            items.push(inline_chrome_item(chrome_right));
+                        }
                         pushed_any = true;
                         continue;
                     }
@@ -2108,13 +2154,33 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         .and_then(|slot| slot.as_ref())
                         .map(|entry| entry.lines.clone())
                         .unwrap_or_default();
-                    let rect = [
+                    // Wrapper horizontal padding/border accumulates around the flattened child
+                    // bounds (the horizontal chrome also advanced the inline flow); vertical
+                    // padding/border on non-replaced inlines is visual overflow only
+                    // (CSS 2.1 §9.4.2 / §10.8.1) and does not expand the reported box.
+                    let wrapper_style = self.style_of(wrapper);
+                    let wrapper_font = if crate::layout::WASM_BODY3_FAST {
+                        self.font_size_for(wrapper_style, font_size)
+                    } else {
+                        self.font_size_of(wrapper, font_size)
+                    };
+                    let padding = self.padding_edges(wrapper, wrapper_style, cw, wrapper_font);
+                    let border = self.border_edges(wrapper, wrapper_style, cw, wrapper_font);
+                    let pad_l = finite_nonneg(padding.left) + finite_nonneg(border.left);
+                    let pad_r = finite_nonneg(padding.right) + finite_nonneg(border.right);
+                    let content = [
                         min_x,
                         min_y,
                         finite_nonneg(max_x - min_x),
                         finite_nonneg(max_y - min_y),
                     ];
-                    self.set_out(wrapper, Some(BoxRecord { rect, content: rect, lines }));
+                    let rect = [
+                        finite_or_zero(min_x - pad_l),
+                        finite_or_zero(min_y),
+                        finite_nonneg(content[2] + pad_l + pad_r),
+                        finite_nonneg(content[3]),
+                    ];
+                    self.set_out(wrapper, Some(BoxRecord { rect, content, lines }));
                     self.mark_touched(wrapper);
                 }
             }
