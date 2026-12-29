@@ -438,6 +438,7 @@ const STOCK_RESOLVER_METHODS = Object.freeze({
   getFlexBasis: STOCK_RESOLVER_PROTO.getFlexBasis,
   _lookupSideEntry: STOCK_RESOLVER_PROTO._lookupSideEntry,
   _prepareContext: STOCK_RESOLVER_PROTO._prepareContext,
+  _depPseudoKey: STOCK_RESOLVER_PROTO._depPseudoKey,
 });
 
 function isArrayLikeKidList(value) {
@@ -786,23 +787,54 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     }
   }
 
-  function stockContextKey(viewport, validation) {
+  // Prepared resolver context (keeps `pseudoStates` + `contextKey`), cached
+  // once per layout pass in the validation token. Returns null when the
+  // resolver cannot prepare a context.
+  function stockPreparedContext(viewport, validation) {
     if (!isStockResolverMethod('_prepareContext')) return null;
     try {
       const vp = resolveViewport(viewport);
       if (validation && validation.viewport === vp && validation.contextKeyResolved) {
-        return validation.contextKey;
+        return validation.preparedContext || null;
       }
       const prepared = resolver._prepareContext(vp ? { viewport: vp } : undefined);
       const key = prepared && typeof prepared.contextKey === 'string' ? prepared.contextKey : null;
       if (validation && validation.viewport === vp) {
         validation.contextKey = key;
+        validation.preparedContext = key === null ? null : prepared;
         validation.contextKeyResolved = true;
       }
-      return key;
+      return key === null ? null : prepared;
     } catch (_contextError) {
       return null;
     }
+  }
+
+  // Mirrors the resolver's own `depPseudoKey` cache-hit test
+  // (`_resolveElementInternal`): when rules read relative dynamic pseudo
+  // states (`:hover`/`:active`/`:focus*` on ancestors, siblings or
+  // descendants via `:has()`), a cached entry is only current while the live
+  // dependency key matches the one captured at resolve time. Computed with
+  // the prepared context's pseudo-state source (a fresh wrapper object, so
+  // the memoized prepared context is never mutated) and memoized per node in
+  // the validation token. Returns null when the key cannot be computed
+  // (fail closed to resolver accessors).
+  function stockDepPseudoKey(node, pseudoStates, viewport, validation) {
+    if (!isStockResolverMethod('_depPseudoKey')) return null;
+    const vp = resolveViewport(viewport);
+    const cache = validation && validation.depKeyCache && validation.viewport === vp
+      ? validation.depKeyCache
+      : null;
+    if (cache && cache.has(node)) return cache.get(node);
+    let key;
+    try {
+      key = resolver._depPseudoKey(node, null, { pseudoStates });
+    } catch (_depKeyError) {
+      return null;
+    }
+    if (typeof key !== 'string') return null;
+    if (cache) cache.set(node, key);
+    return key;
   }
 
   // Validation tokens are created per `layoutTree` call by
@@ -825,18 +857,29 @@ export function createResolverLayoutHooks(resolver, options = {}) {
 
   // Cache reads are only served for a stock `StyleResolver` whose entry is
   // clean, resolved in the current context, and matches the node/ancestor
-  // input snapshots captured at resolve time. Non-stock resolvers (fakes,
-  // subclasses, wrappers) keep the plain `_lookupSideEntry` read they were
-  // constructed against; stale/missing stock entries fall back to accessors.
+  // input snapshots plus relative dynamic pseudo dependency keys captured at
+  // resolve time. Non-stock resolvers (fakes, subclasses, wrappers) keep the
+  // plain `_lookupSideEntry` read they were constructed against; stale/missing
+  // stock entries fall back to accessors.
   function computeFreshSideEntry(node, viewport, validation) {
     const entry = sideEntryOf(node);
     if (!isStockResolverMethod('_lookupSideEntry')) return entry;
     if (!entry || typeof entry !== 'object') return null;
     if (entry.dirty === true) return null;
     if (!isElementNode(node)) return null;
-    const contextKey = stockContextKey(viewport, validation);
+    const prepared = stockPreparedContext(viewport, validation);
+    const contextKey = prepared && typeof prepared.contextKey === 'string' ? prepared.contextKey : null;
     if (contextKey === null || entry.contextKey !== contextKey) return null;
     if (!entry.inputSnap || !nodeInputsMatchSnap(node, entry.inputSnap)) return null;
+    const pseudoDeps = !!resolver._elemPseudoDepMask;
+    // `_elemPseudoDepMask` covers element entries only; pseudo-element
+    // entries (`_pseudoElemDepMasks`) are never served from this path — they
+    // go through `resolvePseudo` / `getPseudoContent`, which revalidate.
+    const pseudoStates = prepared.pseudoStates;
+    if (pseudoDeps) {
+      const depKey = stockDepPseudoKey(node, pseudoStates, viewport, validation);
+      if (depKey === null || entry.depPseudoKey !== depKey) return null;
+    }
     const chain = [];
     let cur = node;
     let guard = 0;
@@ -853,6 +896,10 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       if (!linkEntry || typeof linkEntry !== 'object' || linkEntry.dirty === true) return null;
       if (linkEntry.contextKey !== contextKey) return null;
       if (linkEntry.parentFingerprint !== inherited) return null;
+      if (pseudoDeps) {
+        const linkDepKey = stockDepPseudoKey(link, pseudoStates, viewport, validation);
+        if (linkDepKey === null || linkEntry.depPseudoKey !== linkDepKey) return null;
+      }
       if (link !== node && (!linkEntry.inputSnap || !nodeInputsMatchSnap(link, linkEntry.inputSnap))) return null;
       inherited = linkEntry.inheritedFingerprint;
     }
@@ -2940,7 +2987,14 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
   // side-entry freshness and the resolver context key are validated once per
   // node per call instead of once per hook call.
   const validation = isPlainObject(viewport)
-    ? { viewport, entryCache: new Map(), contextKey: null, contextKeyResolved: false }
+    ? {
+      viewport,
+      entryCache: new Map(),
+      depKeyCache: new Map(),
+      contextKey: null,
+      preparedContext: null,
+      contextKeyResolved: false,
+    }
     : null;
   // M790: explicit caller hooks/defaults always win over the resolver-backed
   // text-overflow adapter (engine backfills `layoutOptions.textOverflow`).
