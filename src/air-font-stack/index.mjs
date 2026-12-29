@@ -81,90 +81,85 @@ export function fontStackError(code, message, details = undefined) {
 // combining marks (incl. VS), ZWJ sequences, skin-tone modifiers and RI
 // pairs always stay with their base. Intl.Segmenter is deliberately not
 // used so the host stays browser/wx/Node-agnostic.
-function isCombiningMark(cp) {
-  return (cp >= 0x300 && cp <= 0x36f)
-    || (cp >= 0x483 && cp <= 0x489)
-    || (cp >= 0x591 && cp <= 0x5bd)
-    || cp === 0x5bf || (cp >= 0x5c1 && cp <= 0x5c2) || (cp >= 0x5c4 && cp <= 0x5c5) || cp === 0x5c7
-    || (cp >= 0x610 && cp <= 0x61a)
-    || (cp >= 0x64b && cp <= 0x65f) || cp === 0x670
-    || (cp >= 0x6d6 && cp <= 0x6dc) || (cp >= 0x6df && cp <= 0x6e4)
-    || (cp >= 0x6e7 && cp <= 0x6e8) || (cp >= 0x6ea && cp <= 0x6ed)
-    || (cp >= 0x711 && cp <= 0x730) || (cp >= 0x74a && cp <= 0x74a)
-    || (cp >= 0x7a6 && cp <= 0x7b0) || (cp >= 0x7eb && cp <= 0x7f3)
-    || (cp >= 0x816 && cp <= 0x819) || (cp >= 0x81b && cp <= 0x823) || (cp >= 0x825 && cp <= 0x829) || (cp >= 0x82d && cp <= 0x82d) || (cp >= 0x859 && cp <= 0x85b)
-    || (cp >= 0x8d3 && cp <= 0x902) || (cp >= 0x93a && cp <= 0x93c)
-    || (cp >= 0x941 && cp <= 0x948) || (cp >= 0x94d && cp <= 0x94d) || (cp >= 0x951 && cp <= 0x957) || (cp >= 0x962 && cp <= 0x963)
-    || (cp >= 0x981 && cp <= 0x983) || cp === 0x9bc || (cp >= 0x9c1 && cp <= 0x9c4)
-    || (cp >= 0x9cd && cp <= 0x9cd) || (cp >= 0x9e2 && cp <= 0x9e3) || (cp >= 0xfe00 && cp <= 0xfe0f)
-    || (cp >= 0xfe20 && cp <= 0xfe2f) || (cp >= 0x101fd && cp <= 0x102e0) || (cp >= 0x10376 && cp <= 0x1037a)
-    || (cp >= 0x10a01 && cp <= 0x10a03) || (cp >= 0x17b4 && cp <= 0x17d3) || (cp >= 0x180b && cp <= 0x180d) || (cp >= 0x18a9 && cp <= 0x18aa)
-    || (cp >= 0x1ab0 && cp <= 0x1ac0) || (cp >= 0x1dc0 && cp <= 0x1dff) || (cp >= 0x20d0 && cp <= 0x20f0)
-    || (cp >= 0x302a && cp <= 0x302f) || (cp >= 0x3099 && cp <= 0x309a)
-    || (cp >= 0xa66f && cp <= 0xa672) || (cp >= 0xa674 && cp <= 0xa67d) || (cp >= 0xa69e && cp <= 0xa69f)
-    || (cp >= 0xa6f0 && cp <= 0xa6f1) || (cp >= 0xa802 && cp <= 0xa806)
-    || (cp >= 0x1d165 && cp <= 0x1d169) || (cp >= 0x1d16d && cp <= 0x1d172) || (cp >= 0x1d17b && cp <= 0x1d182) || (cp >= 0x1d185 && cp <= 0x1d18b) || (cp >= 0x1d1aa && cp <= 0x1d1ad)
-    || (cp >= 0x1d242 && cp <= 0x1d244) || (cp >= 0x1da00 && cp <= 0x1da36) || (cp >= 0x1da3b && cp <= 0x1da6c) || (cp >= 0x1da75 && cp <= 0x1da75) || (cp >= 0x1da84 && cp <= 0x1da84)
-    || (cp >= 0x1da9b && cp <= 0x1da9f) || (cp >= 0x1daa1 && cp <= 0x1daaf) || (cp >= 0x1e000 && cp <= 0x1e006) || (cp >= 0x1e008 && cp <= 0x1e018) || (cp >= 0x1e01b && cp <= 0x1e021) || (cp >= 0x1e023 && cp <= 0x1e024) || (cp >= 0x1e026 && cp <= 0x1e02a) || (cp >= 0x1e08f && cp <= 0x1e08f) || (cp >= 0x1e130 && cp <= 0x1e136) || (cp >= 0x1e2ae && cp <= 0x1e2ae) || (cp >= 0x1e2ec && cp <= 0x1e2ef) || (cp >= 0x1e4ec && cp <= 0x1e4ef)
-    || (cp >= 0x1e5ee && cp <= 0x1e5ef) || (cp >= 0x1e6e3 && cp <= 0x1e6e3) || (cp >= 0x1e6e6 && cp <= 0x1e6e6) || (cp >= 0x1e6ee && cp <= 0x1e6ef) || (cp >= 0x1e6f5 && cp <= 0x1e6f5) || (cp >= 0x1e8d0 && cp <= 0x1e8d6) || (cp >= 0x1e944 && cp <= 0x1e94a)
-    || (cp >= 0xe0020 && cp <= 0xe007f) || (cp >= 0xe0100 && cp <= 0xe01ef);
+// The range tables below are the exact sets the previous predicate
+// chains tested, sorted and overlap-merged, flattened to [lo, hi, ...]
+// pairs so membership is a flat-index bisection over two parallel
+// number arrays instead of nested range objects.
+function makeRangeMembership(ranges) {
+  const bounds = new Int32Array(ranges.length * 2);
+  for (let i = 0; i < ranges.length; i += 1) {
+    bounds[i * 2] = ranges[i][0];
+    bounds[i * 2 + 1] = ranges[i][1];
+  }
+  const count = ranges.length;
+  return function contains(cp) {
+    let lo = 0;
+    let hi = count - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const at = mid * 2;
+      if (cp < bounds[at]) hi = mid - 1;
+      else if (cp > bounds[at + 1]) lo = mid + 1;
+      else return true;
+    }
+    return false;
+  };
 }
 
-function isEmojiPictographic(cp) {
-  // Astral pictographs are broad (a missed ZWJ second element would split
-  // a sequence); the BMP ranges below stay enumerated.
-  if (cp >= 0x1f000 && cp <= 0x1faff) return true;
-  return (cp >= 0x1f004 && cp <= 0x1f004) || (cp >= 0x1f0cf && cp <= 0x1f0cf) || (cp >= 0x1f18e && cp <= 0x1f18e)
-    || (cp >= 0x1f191 && cp <= 0x1f19a) || (cp >= 0x1f201 && cp <= 0x1f20f) || (cp >= 0x1f21a && cp <= 0x1f21a)
-    || (cp >= 0x1f22f && cp <= 0x1f22f) || (cp >= 0x1f232 && cp <= 0x1f23a) || (cp >= 0x1f23c && cp <= 0x1f23f)
-    || (cp >= 0x1f249 && cp <= 0x1f25f) || (cp >= 0x1f266 && cp <= 0x1f266) || (cp >= 0x1f321 && cp <= 0x1f324)
-    || (cp >= 0x1f393 && cp <= 0x1f393) || (cp >= 0x1f396 && cp <= 0x1f397) || (cp >= 0x1f399 && cp <= 0x1f399)
-    || (cp >= 0x1f39b && cp <= 0x1f39b) || (cp >= 0x1f39e && cp <= 0x1f39e) || (cp >= 0x1f3f0 && cp <= 0x1f3f3)
-    || (cp >= 0x1f3f5 && cp <= 0x1f3f7) || (cp >= 0x1f3fa && cp <= 0x1f3fa) || (cp >= 0x1f400 && cp <= 0x1f400)
-    || (cp >= 0x1f4fd && cp <= 0x1f4ff) || (cp >= 0x1f53d && cp <= 0x1f53d) || (cp >= 0x1f549 && cp <= 0x1f549)
-    || (cp >= 0x1f54e && cp <= 0x1f54e) || (cp >= 0x1f550 && cp <= 0x1f567) || (cp >= 0x1f57a && cp <= 0x1f587)
-    || (cp >= 0x1f58a && cp <= 0x1f58d) || (cp >= 0x1f590 && cp <= 0x1f590) || (cp >= 0x1f595 && cp <= 0x1f596)
-    || (cp >= 0x1f5a4 && cp <= 0x1f5a8) || (cp >= 0x1f5b1 && cp <= 0x1f5b2) || (cp >= 0x1f5bc && cp <= 0x1f5bc)
-    || (cp >= 0x1f5c2 && cp <= 0x1f5c4) || (cp >= 0x1f5d1 && cp <= 0x1f5d3) || (cp >= 0x1f5dc && cp <= 0x1f5de)
-    || (cp >= 0x1f5e1 && cp <= 0x1f5e3) || (cp >= 0x1f5e8 && cp <= 0x1f5e8) || (cp >= 0x1f5ef && cp <= 0x1f5ef)
-    || (cp >= 0x1f5f3 && cp <= 0x1f5f3) || (cp >= 0x1f5fa && cp <= 0x1f64f) || (cp >= 0x1f680 && cp <= 0x1f6c5)
-    || (cp >= 0x1f6cb && cp <= 0x1f6d2) || (cp >= 0x1f6d5 && cp <= 0x1f6e5) || (cp >= 0x1f6e9 && cp <= 0x1f6eb)
-    || (cp >= 0x1f6f0 && cp <= 0x1f6f3) || (cp >= 0x1f6ff && cp <= 0x1f6ff) || (cp >= 0x1f7da && cp <= 0x1f7ff)
-    || (cp >= 0x1f80c && cp <= 0x1f80f) || (cp >= 0x1f848 && cp <= 0x1f84f) || (cp >= 0x1f85a && cp <= 0x1f85f)
-    || (cp >= 0x1f888 && cp <= 0x1f88f) || (cp >= 0x1f8ae && cp <= 0x1f8af) || (cp >= 0x1f8bc && cp <= 0x1f8bf)
-    || (cp >= 0x1f8c2 && cp <= 0x1f8cf) || (cp >= 0x1f8d9 && cp <= 0x1f8ff) || (cp >= 0x1f90c && cp <= 0x1f93a)
-    || (cp >= 0x1f93c && cp <= 0x1f945) || (cp >= 0x1f947 && cp <= 0x1f9ff) || (cp >= 0x1fa58 && cp <= 0x1fa5f)
-    || (cp >= 0x1fa6e && cp <= 0x1faff) || (cp >= 0x1fc00 && cp <= 0x1fffd)
-    // BMP emoji ranges also recognised by the fallback shaper path.
-    || (cp >= 0x203c && cp <= 0x203c) || (cp >= 0x2049 && cp <= 0x2049) || (cp >= 0x2122 && cp <= 0x2122)
-    || (cp >= 0x2139 && cp <= 0x2139) || (cp >= 0x2194 && cp <= 0x2199) || (cp >= 0x21a9 && cp <= 0x21aa)
-    || (cp >= 0x231a && cp <= 0x231b) || (cp >= 0x2328 && cp <= 0x2328) || (cp >= 0x23cf && cp <= 0x23cf)
-    || (cp >= 0x23e9 && cp <= 0x23f3) || (cp >= 0x23f8 && cp <= 0x23fa) || (cp >= 0x24c2 && cp <= 0x24c2)
-    || (cp >= 0x25aa && cp <= 0x25ab) || (cp >= 0x25b6 && cp <= 0x25b6) || (cp >= 0x25c0 && cp <= 0x25c0)
-    || (cp >= 0x25fb && cp <= 0x25fe) || (cp >= 0x2600 && cp <= 0x2604) || (cp >= 0x260e && cp <= 0x260e)
-    || (cp >= 0x2611 && cp <= 0x2611) || (cp >= 0x2614 && cp <= 0x2615) || (cp >= 0x2618 && cp <= 0x2618)
-    || (cp >= 0x261d && cp <= 0x261d) || (cp >= 0x2620 && cp <= 0x2620) || (cp >= 0x2622 && cp <= 0x2623)
-    || (cp >= 0x2626 && cp <= 0x2626) || (cp >= 0x262a && cp <= 0x262a) || (cp >= 0x262e && cp <= 0x262f)
-    || (cp >= 0x2638 && cp <= 0x263a) || (cp >= 0x2640 && cp <= 0x2640) || (cp >= 0x2642 && cp <= 0x2642)
-    || (cp >= 0x2648 && cp <= 0x2653) || (cp >= 0x265f && cp <= 0x2663) || (cp >= 0x2660 && cp <= 0x2663)
-    || (cp >= 0x2665 && cp <= 0x2668) || (cp >= 0x267b && cp <= 0x267b) || (cp >= 0x267e && cp <= 0x267f)
-    || (cp >= 0x2692 && cp <= 0x2697) || (cp >= 0x2699 && cp <= 0x2699) || (cp >= 0x269b && cp <= 0x269c)
-    || (cp >= 0x26a0 && cp <= 0x26a1) || (cp >= 0x26a7 && cp <= 0x26a7) || (cp >= 0x26aa && cp <= 0x26ab)
-    || (cp >= 0x26b0 && cp <= 0x26b1) || (cp >= 0x26bd && cp <= 0x26be) || (cp >= 0x26c4 && cp <= 0x26c5)
-    || (cp >= 0x26c8 && cp <= 0x26c8) || (cp >= 0x26ce && cp <= 0x26cf) || (cp >= 0x26d1 && cp <= 0x26d1)
-    || (cp >= 0x26d3 && cp <= 0x26d4) || (cp >= 0x26e9 && cp <= 0x26ea) || (cp >= 0x26f0 && cp <= 0x26f5)
-    || (cp >= 0x26f7 && cp <= 0x26fa) || (cp >= 0x26fd && cp <= 0x26fd) || (cp >= 0x2702 && cp <= 0x2702)
-    || (cp >= 0x2705 && cp <= 0x2705) || (cp >= 0x2708 && cp <= 0x270d) || (cp >= 0x270f && cp <= 0x270f)
-    || (cp >= 0x2712 && cp <= 0x2712) || (cp >= 0x2714 && cp <= 0x2714) || (cp >= 0x2716 && cp <= 0x2716)
-    || (cp >= 0x271d && cp <= 0x271d) || (cp >= 0x2721 && cp <= 0x2721) || (cp >= 0x2728 && cp <= 0x2728)
-    || (cp >= 0x2733 && cp <= 0x2734) || (cp >= 0x2744 && cp <= 0x2744) || (cp >= 0x2747 && cp <= 0x2747)
-    || (cp >= 0x274c && cp <= 0x274c) || (cp >= 0x274e && cp <= 0x274e) || (cp >= 0x2753 && cp <= 0x2755)
-    || (cp >= 0x2757 && cp <= 0x2757) || (cp >= 0x2763 && cp <= 0x2764) || (cp >= 0x2795 && cp <= 0x2797)
-    || (cp >= 0x27a1 && cp <= 0x27a1) || (cp >= 0x27b0 && cp <= 0x27b0) || (cp >= 0x27bf && cp <= 0x27bf)
-    || (cp >= 0x2934 && cp <= 0x2935) || (cp >= 0x2b05 && cp <= 0x2b05) || (cp >= 0x2b07 && cp <= 0x2b07)
-    || (cp >= 0x2b1b && cp <= 0x2b1c) || (cp >= 0x2b50 && cp <= 0x2b50) || (cp >= 0x2b55 && cp <= 0x2b55)
-    || (cp >= 0x3030 && cp <= 0x3030) || (cp >= 0x303d && cp <= 0x303d) || (cp >= 0x3297 && cp <= 0x3297) || (cp >= 0x3299 && cp <= 0x3299);
-}
+const COMBINING_MARK_RANGES = Object.freeze([
+  [0x300, 0x36f], [0x483, 0x489], [0x591, 0x5bd], [0x5bf, 0x5bf],
+  [0x5c1, 0x5c2], [0x5c4, 0x5c5], [0x5c7, 0x5c7], [0x610, 0x61a],
+  [0x64b, 0x65f], [0x670, 0x670], [0x6d6, 0x6dc], [0x6df, 0x6e4],
+  [0x6e7, 0x6e8], [0x6ea, 0x6ed], [0x711, 0x730], [0x74a, 0x74a],
+  [0x7a6, 0x7b0], [0x7eb, 0x7f3], [0x816, 0x819], [0x81b, 0x823],
+  [0x825, 0x829], [0x82d, 0x82d], [0x859, 0x85b], [0x8d3, 0x902],
+  [0x93a, 0x93c], [0x941, 0x948], [0x94d, 0x94d], [0x951, 0x957],
+  [0x962, 0x963], [0x981, 0x983], [0x9bc, 0x9bc], [0x9c1, 0x9c4],
+  [0x9cd, 0x9cd], [0x9e2, 0x9e3], [0x17b4, 0x17d3], [0x180b, 0x180d],
+  [0x18a9, 0x18aa], [0x1ab0, 0x1ac0], [0x1dc0, 0x1dff], [0x20d0, 0x20f0],
+  [0x302a, 0x302f], [0x3099, 0x309a], [0xa66f, 0xa672], [0xa674, 0xa67d],
+  [0xa69e, 0xa69f], [0xa6f0, 0xa6f1], [0xa802, 0xa806], [0xfe00, 0xfe0f],
+  [0xfe20, 0xfe2f], [0x101fd, 0x102e0], [0x10376, 0x1037a], [0x10a01, 0x10a03],
+  [0x1d165, 0x1d169], [0x1d16d, 0x1d172], [0x1d17b, 0x1d182], [0x1d185, 0x1d18b],
+  [0x1d1aa, 0x1d1ad], [0x1d242, 0x1d244], [0x1da00, 0x1da36], [0x1da3b, 0x1da6c],
+  [0x1da75, 0x1da75], [0x1da84, 0x1da84], [0x1da9b, 0x1da9f], [0x1daa1, 0x1daaf],
+  [0x1e000, 0x1e006], [0x1e008, 0x1e018], [0x1e01b, 0x1e021], [0x1e023, 0x1e024],
+  [0x1e026, 0x1e02a], [0x1e08f, 0x1e08f], [0x1e130, 0x1e136], [0x1e2ae, 0x1e2ae],
+  [0x1e2ec, 0x1e2ef], [0x1e4ec, 0x1e4ef], [0x1e5ee, 0x1e5ef], [0x1e6e3, 0x1e6e3],
+  [0x1e6e6, 0x1e6e6], [0x1e6ee, 0x1e6ef], [0x1e6f5, 0x1e6f5], [0x1e8d0, 0x1e8d6],
+  [0x1e944, 0x1e94a], [0xe0020, 0xe007f], [0xe0100, 0xe01ef],
+].map((range) => Object.freeze(range)));
+
+const isCombiningMark = makeRangeMembership(COMBINING_MARK_RANGES);
+
+const EMOJI_PICTOGRAPHIC_RANGES = Object.freeze([
+  [0x203c, 0x203c], [0x2049, 0x2049], [0x2122, 0x2122], [0x2139, 0x2139],
+  [0x2194, 0x2199], [0x21a9, 0x21aa], [0x231a, 0x231b], [0x2328, 0x2328],
+  [0x23cf, 0x23cf], [0x23e9, 0x23f3], [0x23f8, 0x23fa], [0x24c2, 0x24c2],
+  [0x25aa, 0x25ab], [0x25b6, 0x25b6], [0x25c0, 0x25c0], [0x25fb, 0x25fe],
+  [0x2600, 0x2604], [0x260e, 0x260e], [0x2611, 0x2611], [0x2614, 0x2615],
+  [0x2618, 0x2618], [0x261d, 0x261d], [0x2620, 0x2620], [0x2622, 0x2623],
+  [0x2626, 0x2626], [0x262a, 0x262a], [0x262e, 0x262f], [0x2638, 0x263a],
+  [0x2640, 0x2640], [0x2642, 0x2642], [0x2648, 0x2653], [0x265f, 0x2663],
+  [0x2665, 0x2668], [0x267b, 0x267b], [0x267e, 0x267f], [0x2692, 0x2697],
+  [0x2699, 0x2699], [0x269b, 0x269c], [0x26a0, 0x26a1], [0x26a7, 0x26a7],
+  [0x26aa, 0x26ab], [0x26b0, 0x26b1], [0x26bd, 0x26be], [0x26c4, 0x26c5],
+  [0x26c8, 0x26c8], [0x26ce, 0x26cf], [0x26d1, 0x26d1], [0x26d3, 0x26d4],
+  [0x26e9, 0x26ea], [0x26f0, 0x26f5], [0x26f7, 0x26fa], [0x26fd, 0x26fd],
+  [0x2702, 0x2702], [0x2705, 0x2705], [0x2708, 0x270d], [0x270f, 0x270f],
+  [0x2712, 0x2712], [0x2714, 0x2714], [0x2716, 0x2716], [0x271d, 0x271d],
+  [0x2721, 0x2721], [0x2728, 0x2728], [0x2733, 0x2734], [0x2744, 0x2744],
+  [0x2747, 0x2747], [0x274c, 0x274c], [0x274e, 0x274e], [0x2753, 0x2755],
+  [0x2757, 0x2757], [0x2763, 0x2764], [0x2795, 0x2797], [0x27a1, 0x27a1],
+  [0x27b0, 0x27b0], [0x27bf, 0x27bf], [0x2934, 0x2935], [0x2b05, 0x2b05],
+  [0x2b07, 0x2b07], [0x2b1b, 0x2b1c], [0x2b50, 0x2b50], [0x2b55, 0x2b55],
+  [0x3030, 0x3030], [0x303d, 0x303d], [0x3297, 0x3297], [0x3299, 0x3299],
+  [0x1f000, 0x1faff], [0x1fc00, 0x1fffd],
+].map((range) => Object.freeze(range)));
+
+// Astral pictographs are broad (a missed ZWJ second element would split
+// a sequence); the BMP ranges stay enumerated in the table above.
+const isEmojiPictographic = makeRangeMembership(EMOJI_PICTOGRAPHIC_RANGES);
 
 const STACK_EP_TAIL_NONE = 0;
 const STACK_EP_TAIL_EXTEND = 1;
@@ -203,10 +198,9 @@ function errorMessage(err) {
 }
 
 function isPlainObject(value) {
-  return value !== null
-    && typeof value === 'object'
-    && !Array.isArray(value)
-    && Object.prototype.toString.call(value) === '[object Object]';
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 function isThenable(value) {
@@ -329,11 +323,7 @@ export const CJK_CODE_POINT_RANGES = Object.freeze([
 export function isCjkCodePoint(cp) {
   if (typeof cp !== 'number' || !Number.isInteger(cp) || cp < 0 || cp > 0x10ffff
     || (cp >= 0xd800 && cp <= 0xdfff)) return false;
-  for (const [lo, hi] of CJK_CODE_POINT_RANGES) {
-    if (cp >= lo && cp <= hi) return true;
-    if (cp < lo) return false;
-  }
-  return false;
+  return isCjkRangeMembership(cp);
 }
 
 function normalizeCodePointRanges(value, optionName) {
@@ -362,13 +352,16 @@ function normalizeCodePointRanges(value, optionName) {
   return Object.freeze(out);
 }
 
+const isCjkRangeMembership = makeRangeMembership(CJK_CODE_POINT_RANGES);
+
 function inRanges(ranges, cp) {
   let lo = 0;
   let hi = ranges.length - 1;
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1;
-    if (cp < ranges[mid][0]) hi = mid - 1;
-    else if (cp > ranges[mid][1]) lo = mid + 1;
+    const range = ranges[mid];
+    if (cp < range[0]) hi = mid - 1;
+    else if (cp > range[1]) lo = mid + 1;
     else return true;
   }
   return false;
@@ -427,6 +420,10 @@ export const GENERIC_FONT_FAMILIES = Object.freeze({
   fangsong: 'FangSong',
 });
 
+// Own-key set for resolveGenericFamily: a bare property read would walk
+// the prototype chain ('constructor', '__proto__', ... must stay null).
+const GENERIC_FONT_FAMILY_SET = new Set(Object.keys(GENERIC_FONT_FAMILIES));
+
 /**
  * Resolve a CSS generic font family keyword to a concrete Windows family name.
  * Matching is case-insensitive and whitespace-trimmed. Returns null for non-generic names.
@@ -439,8 +436,7 @@ export function resolveGenericFamily(name) {
   }
   const key = name.trim().toLowerCase();
   if (!key) return null;
-  if (Object.prototype.hasOwnProperty.call(GENERIC_FONT_FAMILIES, key)) return GENERIC_FONT_FAMILIES[key];
-  return null;
+  return GENERIC_FONT_FAMILY_SET.has(key) ? GENERIC_FONT_FAMILIES[key] : null;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -546,8 +542,16 @@ function parseFontFamilyListInternal(cssValue) {
         continue;
       }
       if (ch === '\n' || ch === '\r' || ch === '\f') fail('unterminated quoted font family name', start);
-      out += ch;
-      pos += 1;
+      // Bulk-copy the plain run up to the next quote/backslash/newline
+      // instead of appending one code unit at a time.
+      let runEnd = pos + 1;
+      while (runEnd < length) {
+        const rc = source[runEnd];
+        if (rc === quote || rc === '\\' || rc === '\n' || rc === '\r' || rc === '\f') break;
+        runEnd += 1;
+      }
+      out += source.slice(pos, runEnd);
+      pos = runEnd;
     }
     if (!closed) fail('unterminated quoted font family name', start);
     if (out.length === 0) fail('empty quoted font family name', start);
@@ -596,8 +600,17 @@ function parseFontFamilyListInternal(cssValue) {
         continue;
       }
       if (!isIdentChar(ch)) fail(`unexpected character '${ch}' in unquoted font family name`, pos);
-      out += ch;
-      pos += 1;
+      // Bulk-copy the plain ident run (stops at whitespace, comma,
+      // backslash, quotes or any non-ident character, which the next
+      // iteration then handles/fails exactly as before).
+      let runEnd = pos + 1;
+      while (runEnd < length) {
+        const rc = source[runEnd];
+        if (rc === '\\' || rc === ',' || rc === '"' || rc === "'" || isCssWhitespace(rc) || !isIdentChar(rc)) break;
+        runEnd += 1;
+      }
+      out += source.slice(pos, runEnd);
+      pos = runEnd;
     }
     if (state !== 'body') fail('invalid unquoted font family name', tokenStart);
     return out;
@@ -1098,17 +1111,14 @@ function cmapFormat12or13HasCodePoint(view, offset, cp, format) {
  * @param {number} [faceIndex]
  * @returns {boolean}
  */
-export function fontHasCodePoint(bytes, codePoint, faceIndex = 0) {
-  const fontBytes = toFontBytes(bytes);
-  const cp = normalizeCodePoint(codePoint);
-  if (!Number.isInteger(faceIndex) || faceIndex < 0) {
-    throw fontStackError(FONT_STACK_ERROR.INVALID_FACE_INDEX, `faceIndex must be a non-negative integer, got ${String(faceIndex)}`, { faceIndex });
-  }
-  if (fontBytes.byteLength < 12) {
-    throw fontStackError(FONT_STACK_ERROR.INVALID_FONT_BYTES, 'malformed font bytes: font header is truncated');
-  }
-  const view = new DataView(fontBytes.buffer, fontBytes.byteOffset, fontBytes.byteLength);
+// Per-bytes identity memo for the resolved cmap subtable. Keyed by the
+// exact Uint8Array instance handed to fontHasCodePoint (identity, not
+// content), so a fresh copy of the same font re-derives its table while a
+// reused buffer (the coverage-cache path above) skips the directory scan.
+// Only successful resolutions are cached; every error path re-throws.
+const cmapSubtableCache = new WeakMap();
 
+function resolveCmapSubtable(view, faceIndex) {
   let sfntOffset = 0;
   const magic = readU32(view, 0, 'font header');
   if (magic === 0x74746366) {
@@ -1177,6 +1187,33 @@ export function fontHasCodePoint(bytes, codePoint, faceIndex = 0) {
       FONT_STACK_ERROR.UNSUPPORTED_CMAP,
       'font cmap has no supported Unicode subtable (formats 0, 4, 6, 12 or 13)',
     );
+  }
+  return best;
+}
+
+export function fontHasCodePoint(bytes, codePoint, faceIndex = 0) {
+  const fontBytes = toFontBytes(bytes);
+  const cp = normalizeCodePoint(codePoint);
+  if (!Number.isInteger(faceIndex) || faceIndex < 0) {
+    throw fontStackError(FONT_STACK_ERROR.INVALID_FACE_INDEX, `faceIndex must be a non-negative integer, got ${String(faceIndex)}`, { faceIndex });
+  }
+  if (fontBytes.byteLength < 12) {
+    throw fontStackError(FONT_STACK_ERROR.INVALID_FONT_BYTES, 'malformed font bytes: font header is truncated');
+  }
+  let byFaceIndex = cmapSubtableCache.get(fontBytes);
+  let best = byFaceIndex === undefined ? undefined : byFaceIndex.get(faceIndex);
+  let view = null;
+  if (best === undefined) {
+    view = new DataView(fontBytes.buffer, fontBytes.byteOffset, fontBytes.byteLength);
+    best = resolveCmapSubtable(view, faceIndex);
+    if (byFaceIndex === undefined) {
+      byFaceIndex = new Map();
+      cmapSubtableCache.set(fontBytes, byFaceIndex);
+    }
+    byFaceIndex.set(faceIndex, best);
+  }
+  if (view === null) {
+    view = new DataView(fontBytes.buffer, fontBytes.byteOffset, fontBytes.byteLength);
   }
   switch (best.format) {
     case 0: return cmapFormat0HasCodePoint(view, best.offset, cp);
@@ -1455,12 +1492,24 @@ export function createFontStack(options = {}) {
     }
     const weight = opts.weight === undefined ? 400 : normalizeWeight(opts.weight);
     const style = opts.style === undefined ? 'normal' : normalizeStyle(opts.style);
+    const withCjk = cjkAutoFallback && !opts.noCjkAutoFallback;
+    let cacheKey = null;
+    if (typeof cssFamilyList === 'string') {
+      cacheKey = `${withCjk ? 'c' : 'p'}|${weight}|${style}|${cssFamilyList}`;
+      const cached = coverageChainCache.get(cacheKey);
+      if (cached !== undefined) return cached;
+    }
     const chain = resolveChainInternal(cssFamilyList, weight, style);
-    if (!cjkAutoFallback) return chain;
-    if (opts.noCjkAutoFallback) return chain;
-    const seen = new Set(chain);
-    for (const key of CJK_FALLBACK_KEYS) {
-      appendFamilyFace(chain, seen, key, weight, style);
+    if (withCjk) {
+      const seen = new Set(chain);
+      for (const key of CJK_FALLBACK_KEYS) {
+        appendFamilyFace(chain, seen, key, weight, style);
+      }
+    }
+    if (cacheKey !== null) {
+      if (coverageChainCache.size >= COVERAGE_CHAIN_CACHE_LIMIT) coverageChainCache.clear();
+      Object.freeze(chain);
+      coverageChainCache.set(cacheKey, chain);
     }
     return chain;
   }
@@ -1470,18 +1519,27 @@ export function createFontStack(options = {}) {
   // promises). Bounds map growth per face to cmap-chunk granularity.
   const coverageCache = new WeakMap();
   const COVERAGE_CACHE_LIMIT = 4096;
+  // Resolved-chain memo: repeated (css, weight, style) coverage lookups
+  // over the same pool reuse the built chain instead of re-matching every
+  // family. Keys carry the noCjkAutoFallback flag so the two chain shapes
+  // never collide; failures are never cached and clears follow the same
+  // clear-on-overflow policy as the parse caches.
+  const coverageChainCache = new Map();
+  const COVERAGE_CHAIN_CACHE_LIMIT = 256;
   function cachedCoverage(face, cp) {
     let byCp = coverageCache.get(face);
     if (!byCp) {
       byCp = new Map();
       coverageCache.set(face, byCp);
     }
-    if (byCp.has(cp)) return byCp.get(cp);
-    const hit = lookupCoverage(face, cp);
-    if (isThenable(hit)) return hit;
-    byCp.set(cp, hit === true);
+    const hit = byCp.get(cp);
+    if (hit !== undefined) return hit;
+    const probed = lookupCoverage(face, cp);
+    if (isThenable(probed)) return probed;
+    const verdict = probed === true;
+    byCp.set(cp, verdict);
     if (byCp.size > COVERAGE_CACHE_LIMIT) byCp.clear();
-    return hit === true;
+    return verdict;
   }
 
   function hasCodePoint(face, codePoint) {
@@ -1520,14 +1578,23 @@ export function createFontStack(options = {}) {
   }
 
   function pickForCodePoint(chain, cp) {
-    const visit = (index) => {
-      if (index >= chain.length) return null;
-      const face = chain[index];
-      const hit = cachedCoverage(face, cp);
-      if (isThenable(hit)) return hit.then((covered) => (covered ? face : visit(index + 1)));
-      return hit ? face : visit(index + 1);
+    // Iterative on the synchronous path (the common case) so long chains
+    // never grow the call stack; recursion only continues past an async
+    // probe, which is inherently sequential anyway.
+    let index = 0;
+    const step = () => {
+      while (index < chain.length) {
+        const face = chain[index];
+        index += 1;
+        const hit = cachedCoverage(face, cp);
+        if (isThenable(hit)) {
+          return hit.then((covered) => (covered ? face : step()));
+        }
+        if (hit) return face;
+      }
+      return null;
     };
-    return visit(0);
+    return step();
   }
 
   /**
@@ -1623,8 +1690,9 @@ export function createFontStack(options = {}) {
       const last = runs.length > 0 ? runs[runs.length - 1] : null;
       if (last && last.face === face && last.covered === covered) {
         last.end = cluster.end;
-        last.text = text.slice(last.start, cluster.end);
-        for (const cp of cluster.codePoints) last.codePoints.push(cp);
+        for (let i = 0; i < cluster.codePoints.length; i += 1) {
+          last.codePoints.push(cluster.codePoints[i]);
+        }
         return;
       }
       runs.push({
@@ -1652,6 +1720,8 @@ export function createFontStack(options = {}) {
         }
         mergeOutcome(cluster, outcome);
       }
+      // Slice run text once at the end; merging only extended `end`.
+      for (const run of runs) run.text = text.slice(run.start, run.end);
       return runs;
     };
     return loop();
