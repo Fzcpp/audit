@@ -105,6 +105,12 @@ import {
   MAX_MASK_POINTS,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
+import {
+  readTrackedActiveTexture,
+  readTrackedTextureBinding,
+  readTrackedViewport,
+  snapshotTrackedGLState,
+} from './gl-state-tracker.mjs';
 
 const BACKDROP_BLUR_KIND = 8;
 
@@ -327,60 +333,14 @@ function copyGlVec4(raw) {
   return out.every(Number.isFinite) ? out : null;
 }
 
+// M36: read entry state through the shared per-context tracker cache (seeded
+// once, kept current through wrapped setters) instead of polling ~20
+// getParameter/isEnabled values plus activeTexture round-trips per snapshot.
+// `finiteQuads` preserves this module's finite-only viewport/scissor
+// validation and `clearColorFiniteGuard: false` its length-guard-only
+// clear-color read; the restore/transition helpers below are unchanged.
 function snapshotGLState(gl) {
-  const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
-  const mergedDraw = drawRaw !== undefined ? drawRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
-  const drawFb = mergedDraw !== undefined ? mergedDraw : null;
-  const readRaw = safeGetParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
-  const readFb = readRaw !== undefined ? readFbValue(readRaw, drawFb) : drawFb;
-  const viewport = copyGlVec4(safeGetParameter(gl, enumOf(gl, 'VIEWPORT')));
-  const scissorBox = copyGlVec4(safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX')));
-  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
-  const texture0 = enumOf(gl, 'TEXTURE0');
-  const activeTex = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
-
-  callIf(gl, 'activeTexture', texture0);
-  const unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  let activeBinding;
-  if (activeTex !== texture0) {
-    callIf(gl, 'activeTexture', activeTex);
-    activeBinding = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-  }
-  callIf(gl, 'activeTexture', activeTex);
-
-  const clearRaw = safeGetParameter(gl, enumOf(gl, 'COLOR_CLEAR_VALUE'));
-  const clearColor = clearRaw && clearRaw.length >= 4
-    ? [Number(clearRaw[0]), Number(clearRaw[1]), Number(clearRaw[2]), Number(clearRaw[3])]
-    : null;
-  const caps = {};
-  if (typeof gl.isEnabled === 'function') {
-    for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
-      caps[key] = Boolean(callIf(gl, 'isEnabled', enumOf(gl, key)));
-    }
-  }
-  const blend = [
-    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_ALPHA')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_ALPHA')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_RGB')),
-    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_ALPHA')),
-  ];
-  return {
-    hasStateQuery: typeof gl.getParameter === 'function',
-    drawFb: drawFb || null,
-    readFb: readFb === undefined ? (drawFb || null) : readFb,
-    viewport,
-    scissorBox,
-    activeTex,
-    unit0Binding: unit0Raw === undefined ? null : unit0Raw,
-    activeBinding: activeBinding === undefined ? null : activeBinding,
-    prog: safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM')) || null,
-    vao: safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING')),
-    clearColor,
-    caps,
-    blend,
-  };
+  return snapshotTrackedGLState(gl, { finiteQuads: true, clearColorFiniteGuard: false });
 }
 
 function readFbValue(value, fallback) {
@@ -1161,17 +1121,9 @@ export function clampSourceTextureToEdge(gl, texture) {
   if (!gl || typeof gl.texParameteri !== 'function') return false;
   const textureTarget = enumOf(gl, 'TEXTURE_2D');
   const texture0 = enumOf(gl, 'TEXTURE0');
-  const savedActiveRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
-  const savedActive = savedActiveRaw === undefined || savedActiveRaw === null ? texture0 : savedActiveRaw;
-  let prevTex = null;
-  if (savedActive === texture0) {
-    const raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-    prevTex = raw === undefined ? null : raw;
-  } else {
-    callIf(gl, 'activeTexture', texture0);
-    const raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
-    prevTex = raw === undefined ? null : raw;
-  }
+  // M36: tracked reads (no per-call getParameter / activeTexture round-trip).
+  const savedActive = readTrackedActiveTexture(gl);
+  const prevTex = readTrackedTextureBinding(gl, texture0);
   let ok = true;
   try {
     callIf(gl, 'activeTexture', texture0);
@@ -1534,7 +1486,7 @@ function resolveTargetViewport(gl, viewportInput, scale, label) {
     );
   }
 
-  const raw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
+  const raw = readTrackedViewport(gl);
   if (raw && typeof raw.length === 'number' && raw.length >= 4) {
     const vx = Number(raw[0]);
     const vy = Number(raw[1]);

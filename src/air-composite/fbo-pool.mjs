@@ -1,4 +1,12 @@
 import { RenderContractError } from '../air-contracts/scene-validate.mjs';
+import {
+  readTrackedActiveTexture,
+  readTrackedDrawFramebuffer,
+  readTrackedReadFramebuffer,
+  readTrackedRenderbuffer,
+  readTrackedTextureBinding,
+  readTrackedViewport,
+} from './gl-state-tracker.mjs';
 const GL_FALLBACK = Object.freeze({
   TEXTURE_2D: 0x0de1,
   TEXTURE_MIN_FILTER: 0x2801,
@@ -197,7 +205,24 @@ export function createFboPool(options = {}) {
   let trackedViewport = null;
   let disposed = false;
 
+  // M36: binding/viewport reads go through the shared per-context tracker
+  // (seeded once, kept current through wrapped setters) instead of polling
+  // getParameter on every acquire/release/createSlot. When the context has a
+  // query channel the tracker is authoritative — including a real null
+  // binding — so no query is issued. Without getParameter the tracker never
+  // wraps setters, so the legacy pool-mirror + query fallback below applies
+  // unchanged (`tracked*` above stay updated alongside each pool-issued
+  // setter, exactly as before).
+  const trackerAuthoritative = () => Boolean(gl && typeof gl.getParameter === 'function');
+
   function getBoundDrawFramebuffer() {
+    if (trackerAuthoritative()) {
+      const tracked = readTrackedDrawFramebuffer(gl);
+      if (tracked !== undefined) {
+        trackedDrawFramebuffer = tracked;
+        return trackedDrawFramebuffer;
+      }
+    }
     const value = safeParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
     const merged = value === undefined ? safeParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING')) : value;
     if (merged !== undefined) {
@@ -208,6 +233,13 @@ export function createFboPool(options = {}) {
   }
 
   function getBoundReadFramebuffer() {
+    if (trackerAuthoritative()) {
+      const tracked = readTrackedReadFramebuffer(gl);
+      if (tracked !== undefined) {
+        trackedReadFramebuffer = tracked;
+        return trackedReadFramebuffer;
+      }
+    }
     const value = safeParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
     if (value !== undefined) {
       trackedReadFramebuffer = value;
@@ -217,6 +249,13 @@ export function createFboPool(options = {}) {
   }
 
   function getBoundRenderbuffer() {
+    if (trackerAuthoritative()) {
+      const tracked = readTrackedRenderbuffer(gl);
+      if (tracked !== undefined) {
+        trackedRenderbuffer = tracked;
+        return trackedRenderbuffer;
+      }
+    }
     const value = safeParameter(gl, enumOf(gl, 'RENDERBUFFER_BINDING'));
     if (value !== undefined) {
       trackedRenderbuffer = value;
@@ -226,6 +265,13 @@ export function createFboPool(options = {}) {
   }
 
   function getBoundTexture() {
+    if (trackerAuthoritative()) {
+      const tracked = readTrackedTextureBinding(gl, readTrackedActiveTexture(gl));
+      if (tracked !== undefined) {
+        trackedTexture = tracked;
+        return trackedTexture;
+      }
+    }
     const value = safeParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
     if (value !== undefined) {
       trackedTexture = value;
@@ -235,9 +281,14 @@ export function createFboPool(options = {}) {
   }
 
   function getViewport() {
-    const raw = safeParameter(gl, enumOf(gl, 'VIEWPORT'));
+    const raw = readTrackedViewport(gl);
     if (raw && typeof raw.length === 'number' && raw.length >= 4) {
-      trackedViewport = [raw[0], raw[1], raw[2], raw[3]];
+      trackedViewport = [Number(raw[0]), Number(raw[1]), Number(raw[2]), Number(raw[3])];
+      return trackedViewport;
+    }
+    const queried = safeParameter(gl, enumOf(gl, 'VIEWPORT'));
+    if (queried && typeof queried.length === 'number' && queried.length >= 4) {
+      trackedViewport = [queried[0], queried[1], queried[2], queried[3]];
       return trackedViewport;
     }
     return trackedViewport ? trackedViewport.slice() : null;
