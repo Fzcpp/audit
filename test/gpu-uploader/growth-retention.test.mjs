@@ -305,7 +305,9 @@ test('markDirtyRanges supports unordered/overlapping/zero-length ranges and exac
     [20, 40], // duplicate
   ]);
   assert.equal(count, 8);
-  assert.equal(uploader.pendingDirtyCount, 7, 'zero-length range not queued as dirty');
+  // 7 non-empty submissions queue 6 pending pairs: [40,60) touches the
+  // [20,40) tail (gap 0 <= mergeGapBytes 0) and extends it in place.
+  assert.equal(uploader.pendingDirtyCount, 6, 'zero-length range not queued; touching tail pair coalesced');
   const ranges = uploader.getDirtyRanges();
   assert.deepEqual(ranges, [
     { byteOffset: 20, byteLength: 40 }, // [20,40) + [40,60) -> [20,60)
