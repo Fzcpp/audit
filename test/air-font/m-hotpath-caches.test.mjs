@@ -512,6 +512,67 @@ test('hotpath: provider memos honor in-place mutation of fallback-chain arrays (
   assert.equal(fbProvider.getMetrics(fbList).family, 'ChainB');
 });
 
+test('hotpath: provider target memo honors defaults-chain mutation and fingerprint delimiters (P2-1 residual)', () => {
+  const shaper = new AirFontShaper(makeMockShaperExports());
+  shaper.openFace(new Uint8Array(16), { family: 'ChainA', sizePx: 16, weight: 500 });
+  shaper.openFace(new Uint8Array(16), { family: 'ChainB', sizePx: 16, weight: 600 });
+  shaper.openFace(new Uint8Array(16), { family: 'ChainC', sizePx: 16, weight: 700 });
+
+  // The defaults fallback chain is merged by computeTarget on every call in
+  // the base code, so in-place mutation of the defaults array passed at
+  // construction must re-resolve a memoized per-face target.
+  const defaults = { fallbackFamilies: ['ChainA'] };
+  const provider = shaper.toMetricsProvider(defaults);
+  const face = { family: 'Missing', sizePx: 16 };
+  assert.equal(provider.getMetrics(face).weight, 500);
+  defaults.fallbackFamilies[0] = 'ChainB';
+  assert.equal(provider.getMetrics(face).weight, 600);
+  defaults.fallbackFamilies.push('ChainC');
+  defaults.fallbackFamilies[0] = 'Missing2';
+  assert.equal(provider.getMetrics(face).weight, 700);
+  defaults.fallbackFamilies.length = 0;
+  assert.throws(
+    () => provider.getMetrics(face),
+    (e) => e.code === FONT_SHAPER_ERROR.FACE_NOT_FOUND,
+  );
+  defaults.fallbackFamilies.push('ChainA');
+  assert.equal(provider.getMetrics(face).weight, 500);
+
+  // String-level defaults (fallbackFamily) mutate by reassignment on the
+  // defaults bag after construction.
+  const strDefaults = { fallbackFamily: 'ChainA' };
+  const strProvider = shaper.toMetricsProvider(strDefaults);
+  const strFace = { family: 'Missing', sizePx: 16 };
+  assert.equal(strProvider.getMetrics(strFace).weight, 500);
+  strDefaults.fallbackFamily = 'ChainB';
+  assert.equal(strProvider.getMetrics(strFace).weight, 600);
+
+  // Length-prefixed fingerprint: an element embedding the old \x00 delimiter
+  // plus a forged index segment must not alias a multi-element chain. The
+  // forged single-name chain resolves to no registered face (FACE_NOT_FOUND),
+  // exactly like the base code with no memo.
+  const plain = shaper.toMetricsProvider();
+  const crafted = { family: 'Missing', fallbacks: ['ChainA', 'ChainB'], sizePx: 16 };
+  assert.equal(plain.getMetrics(crafted).weight, 500);
+  crafted.fallbacks = ['ChainA\x001:string:ChainB'];
+  assert.throws(
+    () => plain.getMetrics(crafted),
+    (e) => e.code === FONT_SHAPER_ERROR.FACE_NOT_FOUND,
+  );
+  const craftedFb = shaper.toFallbackMetricsProvider({
+    coverage: { hasCodePoint: (_descriptor, cp) => cp === 65 },
+    autoChain: false,
+  });
+  const craftedFace = { family: 'Missing', fallbacks: ['ChainA', 'ChainB'], sizePx: 16 };
+  assert.equal(craftedFb.getMetrics(craftedFace).family, 'ChainA');
+  craftedFace.fallbacks = ['ChainA\x001:string:ChainB'];
+  assert.equal(craftedFace.fallbacks.length, 1);
+  assert.throws(
+    () => craftedFb.getMetrics(craftedFace),
+    (e) => e.code === FONT_SHAPER_ERROR.FACE_NOT_FOUND,
+  );
+});
+
 test('hotpath: toFallbackMetricsProvider caches chain/resolution/descriptors and invalidates correctly', () => {
   const shaper = new AirFontShaper(makeMockShaperExports());
   shaper.openFace(new Uint8Array(16), { family: 'Latin', sizePx: 16 });

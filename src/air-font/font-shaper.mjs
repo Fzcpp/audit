@@ -487,16 +487,19 @@ function fallbackFamilyList(target, label) {
 // Joining the actual values (not just reference + length) means an array
 // mutated in place — element writes and pushes included — misses the memo
 // and is re-resolved, matching the pre-memo contract where descriptors may
-// be mutated between queries. Returns null for descriptor objects, which
-// fall back to reference identity.
+// be mutated between queries. Every element is length-prefixed so a crafted
+// element embedding the \x00 delimiter plus an index pattern cannot collide
+// with a multi-element fingerprint. Returns null for descriptor objects,
+// which fall back to reference identity.
 function chainValueFingerprint(value) {
   if (value === undefined || value === null) return '';
-  if (typeof value === 'string') return `s:${value}`;
+  if (typeof value === 'string') return `s:${value.length}:${value}`;
   if (Array.isArray(value)) {
-    let fingerprint = 'a:';
+    let fingerprint = `a:${value.length}:`;
     for (let i = 0; i < value.length; i += 1) {
       const item = value[i];
-      fingerprint += `${i}:${typeof item}:${String(item)}\x00`;
+      const text = String(item);
+      fingerprint += `${i}:${typeof item}:${text.length}:${text}\x00`;
     }
     return fingerprint;
   }
@@ -1398,11 +1401,22 @@ export class AirFontShaper {
     const shaper = this;
     const defaultFamily = defaults.family;
     const defaultSizePx = defaults.sizePx !== undefined ? defaults.sizePx : defaults.fontSizePx;
-    const defaultFallbacks = defaults.fallbackFamilies !== undefined
+    // Captured by reference on purpose: the pre-memo code re-read this chain
+    // on every call, so in-place mutation (array element writes/pushes, or
+    // reassignment of fallbackFamily/fallbacks on the defaults bag) must be
+    // honored by the memo fingerprints below.
+    const captureDefaultFallbacks = () => (defaults.fallbackFamilies !== undefined
       ? defaults.fallbackFamilies
-      : (defaults.fallbacks !== undefined ? defaults.fallbacks : defaults.fallbackFamily);
+      : (defaults.fallbacks !== undefined ? defaults.fallbacks : defaults.fallbackFamily));
+    let defaultFallbacks = captureDefaultFallbacks();
     const defaultVariations = defaults.variations !== undefined ? defaults.variations : undefined;
     if (defaultVariations !== undefined) canonicalVariations(defaultVariations, 'defaults.variations');
+    // computeTarget merges the captured defaults chain into every per-face
+    // target, so the chain value is part of the target memo's validity:
+    // fingerprint it (refreshed when an entry is recomputed) instead of
+    // trusting the captured reference, so in-place mutation of the caller's
+    // defaults array re-resolves exactly as the pre-memo code did.
+    let defaultFallbacksFp = chainValueFingerprint(defaultFallbacks);
     // Default-target memo: with no face argument the resolved target is a pure
     // function of the fixed defaults (plus null/undefined for sizePx), so
     // build it once instead of per query.
@@ -1458,6 +1472,7 @@ export class AirFontShaper {
       && chainFieldMatches(entry.fallbackFamiliesFp, entry.fallbackFamilies, face.fallbackFamilies)
       && chainFieldMatches(entry.fallbacksFp, entry.fallbacks, face.fallbacks)
       && chainFieldMatches(entry.fallbackFamilyFp, entry.fallbackFamily, face.fallbackFamily)
+      && chainFieldMatches(entry.defaultFallbacksFp, entry.defaultFallbacksRef, defaultFallbacks)
       && entry.variations === face.variations
       && entry.epoch === shaper._facesEpoch;
     const resolveTarget = (face) => {
@@ -1468,6 +1483,9 @@ export class AirFontShaper {
             || (face.fallbacks !== undefined && face.fallbacks !== null)
             || (face.fallbackFamily !== undefined && face.fallbackFamily !== null);
           const needsDefaultVariations = defaultVariations !== undefined && face.variations === undefined;
+          // The defaults chain is re-captured per call so reassignment on the
+          // defaults bag (and in-place array mutation) is honored.
+          defaultFallbacks = captureDefaultFallbacks();
           // Nothing to merge or inject: the bag already is the target (the
           // overwhelmingly common case for layoutText faces), so skip the
           // per-bag memo bookkeeping entirely.
@@ -1475,6 +1493,10 @@ export class AirFontShaper {
           const entry = targetCache.get(face);
           if (entry && fingerprintValid(entry, face)) return entry.target;
           const target = computeTarget(face);
+          // The defaults chain may have been mutated in place since the
+          // provider snapshot; refresh the fingerprint so the new entry
+          // stays valid until the next mutation.
+          defaultFallbacksFp = chainValueFingerprint(defaultFallbacks);
           targetCache.set(face, {
             target,
             family: face.family,
@@ -1493,6 +1515,8 @@ export class AirFontShaper {
             fallbacksFp: chainValueFingerprint(face.fallbacks),
             fallbackFamily: face.fallbackFamily,
             fallbackFamilyFp: chainValueFingerprint(face.fallbackFamily),
+            defaultFallbacksRef: defaultFallbacks,
+            defaultFallbacksFp,
             variations: face.variations,
             epoch: shaper._facesEpoch,
           });
