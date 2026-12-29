@@ -374,7 +374,10 @@ test('invalid bindFramebuffer target is counted in invalidTargetFboBinds, not re
   assert.equal(s.redundantFboBinds, 0);
   assert.equal(s.fboSwitches, 0);
   assert.equal(s.fboBindCalls, s.fboSwitches + s.redundantFboBinds + s.invalidTargetFboBinds);
-  assert.equal(gl.getError(), 0x0500, 'delegation to native bindFramebuffer still happens (INVALID_ENUM surfaces)');
+  // M72: snapshotCounters() drains the ORIGINAL getError at the frame boundary, so the pending
+  // INVALID_ENUM surfaces as glErrorLastCode in THIS snapshot and the host flag is already clear.
+  assert.equal(s.glErrorLastCode, 0x0500, 'snapshot-boundary drain surfaces the pending INVALID_ENUM');
+  assert.equal(gl.getError(), 0, 'drain cleared the host flag; delegation still happened (error was set and drained)');
 
   // Feed to evaluator: invalidTargetFboBinds=1 with fboSwitches=0, redundant=0 satisfies 3-way sum, not flagged for fbo partition.
 });

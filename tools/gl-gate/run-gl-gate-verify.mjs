@@ -6,7 +6,7 @@
 //       Pure Node fake-GL self-check (no network, no ssh, no browser). Used by node --test.
 //   node tools/gl-gate/run-gl-gate-verify.mjs [--out-dir audit/reports/gl-gate] [--host audit-tencent]
 //       Orchestrates real Chromium verification on Tencent Cloud:
-//         - uploads gl-counter-init.mjs, gl-gate-evaluator.mjs, baseline-integration.mjs, run-gl-gate-verify.mjs via tar over ssh
+//         - uploads gl-counter-init.mjs, gl-gate-evaluator.mjs, baseline-integration.mjs, m1-evidence-adapter.mjs, run-gl-gate-verify.mjs via tar over ssh
 //         - creates remote work dir with `mktemp -d /tmp/m101-gl-gate-XXXXXX`
 //         - runs Chromium INSIDE `audit-with-browser-lock` (AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900)
 //           with args ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader']
@@ -29,6 +29,8 @@ import {
 } from './gl-counter-init.mjs';
 import {
   evaluateGlGates,
+  evaluateFinalFormInvariants,
+  FINAL_FORM_INVARIANT_SCHEMA,
   GL_GATE_THRESHOLDS,
 } from './gl-gate-evaluator.mjs';
 import {
@@ -465,6 +467,76 @@ export function runEvaluatorNegativeTests() {
   return { pass: allPass, negativeCases: cases, positiveControls: posControls.map((p) => ({ name: p.name, pass: p.pass, gateStatus: p.result ? p.result.gateStatus : p.gateStatus })) };
 }
 
+export function runFinalFormInvariantMockCheck() {
+  const env = createMockGl();
+  const sandbox = {
+    WebGL2RenderingContext: env.FakeWebGL2RenderingContext,
+    HTMLCanvasElement: env.FakeHTMLCanvasElement,
+    Uint8Array,
+    Float32Array,
+    WeakMap,
+    WeakSet,
+  };
+  vm.runInNewContext(buildAuditGlCounterInitScript({ patchPrototype: false, patchGetContext: false, autoWrapPrototype: false }), sandbox);
+  const api = sandbox[AUDIT_GL_GATE_GLOBAL];
+  const gl = new env.FakeWebGL2RenderingContext();
+  api.wrapContext(gl);
+  api.resetAllStateForTesting();
+
+  const buf = gl.createBuffer();
+  const tex = gl.createTexture();
+  const prog = gl.createProgram();
+  const frames = [];
+  const drawSteadyFrame = () => {
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.useProgram(prog);
+    api.runInUiPass('batch', () => {
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 4);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    });
+  };
+  drawSteadyFrame();
+  frames.push({ ...api.snapshotCounters(), phase: 'warmup' });
+  for (let i = 0; i < 3; i += 1) {
+    drawSteadyFrame();
+    frames.push({ ...api.snapshotCounters(), phase: 'steady' });
+  }
+  // Teardown frame: the boundary between the last steady frame and teardown is
+  // deliberately NOT a steady interval (the evaluator only checks consecutive steady pairs);
+  // the final snapshot is tagged 'teardown' so its resourceDeletes delta is never counted
+  // as steady-state churn while resourceLive === 0 is still enforced.
+  gl.deleteBuffer(buf);
+  gl.deleteTexture(tex);
+  gl.deleteProgram(prog);
+  frames.push({ ...api.snapshotCounters(), phase: 'teardown' });
+
+  const selfCheck = api.wrapSelfCheck(gl);
+  const result = evaluateFinalFormInvariants(frames, { wrapperSelfCheck: selfCheck });
+  const steadyMeasured = frames
+    .filter((f) => f.phase === 'steady')
+    .map((f) => ({
+      fboStateQueryCalls: f.fboStateQueryCalls,
+      programStateQueryCalls: f.programStateQueryCalls,
+      vaoStateQueryCalls: f.vaoStateQueryCalls,
+      readPixelsCalls: f.readPixelsCalls,
+      resourceCreates: f.resourceCreates,
+      resourceDeletes: f.resourceDeletes,
+      resourceLive: f.resourceLive,
+      glErrorLastCode: f.glErrorLastCode,
+    }));
+  return {
+    pass: result.pass === true,
+    schema: FINAL_FORM_INVARIANT_SCHEMA,
+    gateStatus: result.gateStatus,
+    reasonCodes: result.reasonCodes,
+    failures: result.failures,
+    invalidReasons: result.invalidReasons,
+    checks: result.checks,
+    steadyMeasured,
+    mockLiveHandles: [...env.state.resources].filter((h) => env.state.liveResources.has(h)).length,
+  };
+}
+
 function assertCondition(cond, message, details) {
   if (!cond) {
     const err = new Error(`Assertion failed: ${message}`);
@@ -494,7 +566,24 @@ export function createMockGl() {
     pixels: new Uint8Array(4 * 16 * 16),
     drawSerial: 0,
     lastTexSize: null,
+    resources: [],
+    liveResources: new Set(),
+    queryCalls: 0,
+    errorFlag: 0,
   };
+  let nextResourceId = 1;
+  function makeResource(kind) {
+    const handle = { kind, id: nextResourceId };
+    nextResourceId += 1;
+    state.resources.push(handle);
+    state.liveResources.add(handle);
+    state.calls.push([kind === 'buffer' ? 'createBuffer' : `create${kind[0].toUpperCase()}${kind.slice(1)}`]);
+    return handle;
+  }
+  function deleteResource(kind, handle) {
+    if (handle && state.liveResources.has(handle)) state.liveResources.delete(handle);
+    state.calls.push([`delete${kind[0].toUpperCase()}${kind.slice(1)}`]);
+  }
   function FakeWebGL2RenderingContext() {
     this.FRAMEBUFFER = 0x8D40;
     this.DRAW_FRAMEBUFFER = 0x8CA9;
@@ -582,13 +671,50 @@ export function createMockGl() {
     return undefined;
   };
   proto.getParameter = function getParameter(pname) {
+    state.queryCalls += 1;
     if (pname === 0x0D33) return 8192;
     if (pname === 0x8CA6) return this._drawFbo;
     if (pname === 0x8CAA) return this._readFbo;
     if (pname === 0x8B8D) return this._currentProgram;
     return 0;
   };
-  proto.getError = function getError() { return 0; };
+  proto.getError = function getError() {
+    const code = state.errorFlag || 0;
+    state.errorFlag = 0;
+    return code;
+  };
+  proto.isEnabled = function isEnabled(cap) {
+    state.queryCalls += 1;
+    return false;
+  };
+  for (const [createName, kind] of [
+    ['createBuffer', 'buffer'],
+    ['createTexture', 'texture'],
+    ['createProgram', 'program'],
+    ['createShader', 'shader'],
+    ['createFramebuffer', 'framebuffer'],
+    ['createRenderbuffer', 'renderbuffer'],
+    ['createVertexArray', 'vertexArray'],
+    ['createSampler', 'sampler'],
+    ['createTransformFeedback', 'transformFeedback'],
+    ['createQuery', 'query'],
+  ]) {
+    proto[createName] = function () { return makeResource(kind); };
+  }
+  for (const [deleteName, kind] of [
+    ['deleteBuffer', 'buffer'],
+    ['deleteTexture', 'texture'],
+    ['deleteProgram', 'program'],
+    ['deleteShader', 'shader'],
+    ['deleteFramebuffer', 'framebuffer'],
+    ['deleteRenderbuffer', 'renderbuffer'],
+    ['deleteVertexArray', 'vertexArray'],
+    ['deleteSampler', 'sampler'],
+    ['deleteTransformFeedback', 'transformFeedback'],
+    ['deleteQuery', 'query'],
+  ]) {
+    proto[deleteName] = function (handle) { deleteResource(kind, handle); };
+  }
 
   function FakeHTMLCanvasElement() {
     this._ctx = null;
@@ -890,6 +1016,7 @@ export function runLocalMockSelfCheck(options = {}) {
 
   const evaluatorNegatives = runEvaluatorNegativeTests();
   const baselineIntegration = runBaselineIntegrationSelfCheck();
+  const finalFormInvariants = runFinalFormInvariantMockCheck();
 
   const sections = {
     fboProgramUniform: { pass: Object.values(fboChecks).every(Boolean), checks: fboChecks, measured: pickCountersFields(fboSnap) },
@@ -919,6 +1046,7 @@ export function runLocalMockSelfCheck(options = {}) {
       noProxy: !usesProxyConstructor,
     },
     baselineIntegrationHelpers: baselineIntegration,
+    finalFormInvariants,
   };
 
   const allPass = Object.values(sections).every((s) => s.pass === true);
@@ -2550,7 +2678,7 @@ export function runRemoteVerification(options = {}) {
     const stageToolDir = path.join(staging, 'tools', 'gl-gate');
     fs.mkdirSync(stageToolDir, { recursive: true });
     fs.writeFileSync(path.join(staging, 'package.json'), '{"name":"m101-gl-gate-remote","private":true,"type":"module"}\n', 'utf8');
-    for (const f of ['gl-counter-init.mjs', 'gl-gate-evaluator.mjs', 'baseline-integration.mjs', 'run-gl-gate-verify.mjs']) {
+    for (const f of ['gl-counter-init.mjs', 'gl-gate-evaluator.mjs', 'baseline-integration.mjs', 'm1-evidence-adapter.mjs', 'run-gl-gate-verify.mjs']) {
       fs.copyFileSync(path.join(SCRIPT_DIR, f), path.join(stageToolDir, f));
     }
 

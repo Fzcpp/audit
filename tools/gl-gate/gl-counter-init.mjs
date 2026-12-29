@@ -34,6 +34,19 @@
 //   contexts); unwrapAllInstances:false is an explicit opt-out that verifyUnwrapped reports honestly.
 // - wrapSelfCheck() is strictly read-only on snapshot() (including passEnters/passExits) and fails closed
 //   when the wrapper install is incomplete (protoPatchFailedCount/errors => wrapperInstallOk=false).
+// - Final-form invariant counters (M72, additive in AUDIT_GL_COUNTER_VERSION 2):
+//     * fboStateQueryCalls / programStateQueryCalls / vaoStateQueryCalls count sync state queries
+//       (getParameter for the matching binding pnames) of the wrapped context. A steady render path
+//       must issue ZERO of them between two consecutive snapshotCounters() reads; queries issued by
+//       host infrastructure outside the measured window are reset away by resetCounters().
+//     * glErrorCalls counts wrapped user getError() calls; glErrorLastCode is the code of the most
+//       recent drain. snapshotCounters() drains every known context through its ORIGINAL getError
+//       (readback-exempt diagnostics, never counted as a state query and never counted in
+//       glErrorCalls), so a pending host error surfaces in the next snapshot's glErrorLastCode.
+//     * resourceCreates / resourceDeletes / resourceLive count create*/delete* handle methods across
+//       buffers, textures, programs, shaders, framebuffers, renderbuffers, vertex arrays, samplers,
+//       transformFeedback objects and queries. resourceLive must reach 0 after a clean teardown and
+//       a steady frame must not create/delete any resource.
 
 export const AUDIT_GL_COUNTER_VERSION = 2;
 export const AUDIT_GL_GATE_GLOBAL = '__auditGlGate';
@@ -96,6 +109,14 @@ export const GL_COUNTER_FIELDS = Object.freeze([
   'texSubImage2DCalls',
   'resolveBlitCalls',
   'readPixelsCalls',
+  'fboStateQueryCalls',
+  'programStateQueryCalls',
+  'vaoStateQueryCalls',
+  'glErrorCalls',
+  'glErrorLastCode',
+  'resourceCreates',
+  'resourceDeletes',
+  'resourceLive',
 ]);
 
 export function normalizeUiPassKind(kind) {
@@ -139,6 +160,12 @@ export function buildAuditGlCounterInitScript(options = {}) {
   var TARGET_DRAW_FRAMEBUFFER = 0x8CA9;
   var TARGET_READ_FRAMEBUFFER = 0x8CA8;
   var TARGET_ARRAY_BUFFER = 0x8892;
+  // Binding pnames whose getParameter read is a synchronous state query.
+  var PN_FRAMEBUFFER_BINDING = 0x8CA6;
+  var PN_DRAW_FRAMEBUFFER_BINDING = 0x8CA9;
+  var PN_READ_FRAMEBUFFER_BINDING = 0x8CA8;
+  var PN_CURRENT_PROGRAM = 0x8B8D;
+  var PN_VERTEX_ARRAY_BINDING = 0x85B5;
 
   var UNIFORM_METHODS = [
     'uniform1f', 'uniform2f', 'uniform3f', 'uniform4f',
@@ -333,6 +360,16 @@ export function buildAuditGlCounterInitScript(options = {}) {
     if (id !== st.lastProgramId) {
       st.lastProgramId = id;
       c.programSwitches += 1;
+    }
+  }
+
+  function countStateQuery(pname) {
+    if (pname === PN_FRAMEBUFFER_BINDING || pname === PN_DRAW_FRAMEBUFFER_BINDING || pname === PN_READ_FRAMEBUFFER_BINDING) {
+      c.fboStateQueryCalls += 1;
+    } else if (pname === PN_CURRENT_PROGRAM) {
+      c.programStateQueryCalls += 1;
+    } else if (pname === PN_VERTEX_ARRAY_BINDING) {
+      c.vaoStateQueryCalls += 1;
     }
   }
 
@@ -551,6 +588,60 @@ export function buildAuditGlCounterInitScript(options = {}) {
       return orig.apply(this, arguments);
     };
   }
+  function wrapGetParameter(orig) {
+    return function () {
+      countStateQuery(arguments.length > 0 ? arguments[0] : 0);
+      return orig.apply(this, arguments);
+    };
+  }
+  function wrapGetError(orig) {
+    return function () {
+      var code = orig.apply(this, arguments);
+      c.glErrorCalls += 1;
+      c.glErrorLastCode = (typeof code === 'number' && Number.isFinite(code)) ? (code | 0) : 0;
+      return code;
+    };
+  }
+  var liveResourceHandles = typeof WeakSet === 'function' ? new WeakSet() : null;
+  var liveResourceCount = 0;
+  function wrapCreateResource(orig) {
+    return function () {
+      var created = orig.apply(this, arguments);
+      if (created !== null && created !== undefined) {
+        if (liveResourceHandles) {
+          if (!liveResourceHandles.has(created)) {
+            liveResourceHandles.add(created);
+            liveResourceCount += 1;
+            c.resourceCreates += 1;
+          }
+        } else {
+          c.resourceCreates += 1;
+          liveResourceCount += 1;
+        }
+        c.resourceLive = liveResourceCount;
+      }
+      return created;
+    };
+  }
+  function wrapDeleteResource(orig) {
+    return function () {
+      var handle = arguments.length > 0 ? arguments[0] : null;
+      var result = orig.apply(this, arguments);
+      // WebGL delete* with a null handle is a specified no-op: never drive resourceLive negative.
+      // Deleting a handle that was never created through this wrapper (pre-existing context
+      // resources created before wrapping) is not a tracked lifetime event at all.
+      if (handle !== null && handle !== undefined) {
+        var tracked = liveResourceHandles ? liveResourceHandles.has(handle) : false;
+        if (tracked) {
+          liveResourceHandles.delete(handle);
+          liveResourceCount -= 1;
+          c.resourceDeletes += 1;
+          c.resourceLive = liveResourceCount;
+        }
+      }
+      return result;
+    };
+  }
   function wrapBindBuffer(orig, st) {
     if (st) {
       return function () {
@@ -677,6 +768,28 @@ export function buildAuditGlCounterInitScript(options = {}) {
     vertexAttribPointer: wrapVertexAttribPointer,
     bufferData: wrapBufferData,
     bufferSubData: wrapBufferSubData,
+    getParameter: wrapGetParameter,
+    getError: wrapGetError,
+    createBuffer: wrapCreateResource,
+    createTexture: wrapCreateResource,
+    createProgram: wrapCreateResource,
+    createShader: wrapCreateResource,
+    createFramebuffer: wrapCreateResource,
+    createRenderbuffer: wrapCreateResource,
+    createVertexArray: wrapCreateResource,
+    createSampler: wrapCreateResource,
+    createTransformFeedback: wrapCreateResource,
+    createQuery: wrapCreateResource,
+    deleteBuffer: wrapDeleteResource,
+    deleteTexture: wrapDeleteResource,
+    deleteProgram: wrapDeleteResource,
+    deleteShader: wrapDeleteResource,
+    deleteFramebuffer: wrapDeleteResource,
+    deleteRenderbuffer: wrapDeleteResource,
+    deleteVertexArray: wrapDeleteResource,
+    deleteSampler: wrapDeleteResource,
+    deleteTransformFeedback: wrapDeleteResource,
+    deleteQuery: wrapDeleteResource,
   };
 
   function listMethodNames(target) {
@@ -1112,7 +1225,39 @@ export function buildAuditGlCounterInitScript(options = {}) {
     };
   }
 
+  function rawGetErrorFor(ctx) {
+    try {
+      var rec = contextRecords ? contextRecords.get(ctx) : null;
+      if (rec && rec.mode === 'instance' && Array.isArray(rec.applied)) {
+        for (var i = 0; i < rec.applied.length; i += 1) {
+          if (rec.applied[i].name === 'getError') return rec.applied[i].orig;
+        }
+      }
+      var protoEntry = protoOriginalsByName['getError'];
+      if (protoEntry && typeof protoEntry.orig === 'function') return protoEntry.orig;
+      if (ctx && typeof ctx.getError === 'function' && !ctx.getError.__auditGlWrapped) return ctx.getError;
+    } catch (e) { /* fall through to null */ }
+    return null;
+  }
+
+  function drainGlErrors() {
+    // Diagnostic drain at snapshot boundaries: one ORIGINAL getError() per known context.
+    // getError is a readback exemption (never a state query, never counted in glErrorCalls);
+    // it clears the host error flag so the NEXT snapshot reports the next frame's errors only.
+    for (var i = 0; i < knownContexts.length; i += 1) {
+      var ctx = knownContexts[i];
+      try {
+        var raw = rawGetErrorFor(ctx);
+        if (raw) {
+          var code = raw.call(ctx);
+          c.glErrorLastCode = (typeof code === 'number' && Number.isFinite(code)) ? (code | 0) : 0;
+        }
+      } catch (e) { /* hostile contexts must not break snapshotting */ }
+    }
+  }
+
   function snapshotCounters() {
+    drainGlErrors();
     var out = {};
     for (var i = 0; i < FIELD_NAMES.length; i += 1) {
       var name = FIELD_NAMES[i];
@@ -1130,7 +1275,13 @@ export function buildAuditGlCounterInitScript(options = {}) {
   function resetCounters(options) {
     var opts = options && typeof options === 'object' ? options : {};
     // Only clear per-window counters. Never clear shadow bindings, uiPassDepth stack, or underflow records.
-    for (var i = 0; i < FIELD_NAMES.length; i += 1) c[FIELD_NAMES[i]] = 0;
+    // Final-form lifetime counters (resourceCreates/resourceDeletes/resourceLive) are absolute
+    // since wrapper installation and intentionally survive resetCounters(), so the identity
+    // resourceLive === resourceCreates - resourceDeletes holds in every snapshot.
+    for (var i = 0; i < FIELD_NAMES.length; i += 1) {
+      if (FIELD_NAMES[i] === 'resourceCreates' || FIELD_NAMES[i] === 'resourceDeletes' || FIELD_NAMES[i] === 'resourceLive') continue;
+      c[FIELD_NAMES[i]] = 0;
+    }
     if (opts.includeScopeState === true) {
       uiPassDepth = 0;
       buildRunDepth = 0;
@@ -1171,6 +1322,11 @@ export function buildAuditGlCounterInitScript(options = {}) {
       fboSwitchTargetSum: snap.fboSwitches === snap.fboSwitchesFramebuffer + snap.fboSwitchesDrawFramebuffer + snap.fboSwitchesReadFramebuffer,
       uiDrawKindPartition: snap.glDrawCallsUi === snap.instanceDrawCalls + snap.nonInstancedDrawCallsUi + snap.zeroInstanceDrawCallsUi,
       programSwitchSubset: snap.programSwitches <= snap.useProgramCalls,
+      fboStateQueriesNonNegative: Number.isInteger(snap.fboStateQueryCalls) && snap.fboStateQueryCalls >= 0,
+      programStateQueriesNonNegative: Number.isInteger(snap.programStateQueryCalls) && snap.programStateQueryCalls >= 0,
+      vaoStateQueriesNonNegative: Number.isInteger(snap.vaoStateQueryCalls) && snap.vaoStateQueryCalls >= 0,
+      glErrorClean: snap.glErrorLastCode === 0,
+      resourceLifetimeBalanced: snap.resourceLive === snap.resourceCreates - snap.resourceDeletes,
       nonNegative: FIELD_NAMES.every(function (k) { return Number.isInteger(snap[k]) && snap[k] >= 0; }),
     };
   }
@@ -1196,7 +1352,9 @@ export function buildAuditGlCounterInitScript(options = {}) {
   }
 
   function wrapSelfCheck(targetGl) {
-    // Read-only: performs zero GL calls, never mutates counters, FBO/program bindings or pixels.
+    // Read-only on counters/pixels: performs zero state-mutating GL calls. The only GL entry
+    // points exercised are the snapshot-boundary getError() drains (readback-exempt diagnostics),
+    // whose per-context call count is restored before returning so snapshot() stays identical.
     var gl = targetGl || null;
     var checks = {
       contextWrapperInstalled: false,
