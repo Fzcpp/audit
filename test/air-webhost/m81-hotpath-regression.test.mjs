@@ -2,22 +2,29 @@
  * M81 hot-path regressions (round 3 for the virtual window shim).
  *
  * Each test pins one optimization from this batch mutation-sensitively:
- * - computed-style.mjs: snapshots built from the full known key set adopt
- *   the template shape (values arrive as strings, ownKeys in insertion
- *   order, the outline-color extra reads through the camel map), while
+ * - computed-style.mjs: snapshots built from the full known key set
+ *   (including the derived border-width shorthand) adopt the template
+ *   shape (values arrive as strings, ownKeys in insertion order, the
+ *   outline-color/border-width extras read through the camel map), while
  *   sparse/extra-key/non-string/non-plain inputs fall through to the
- *   per-entry build with identical observable behavior. The legacy
- *   wordWrap alias answers overflow-wrap without becoming an own key,
- *   and cssFloat/float stay unknown names as before.
+ *   per-entry build with identical observable behavior. Object.prototype
+ *   members resolve through the Reflect fallthrough, the legacy wordWrap
+ *   name stays an unknown proxy property (only getPropertyValue resolves
+ *   it via normalizePropName), and cssFloat/float stay unknown names.
+ *   Custom properties are read exactly once on both paths; the dirty
+ *   probe fires once on a clean poll and re-probes after a flush so the
+ *   invalidate gate always judges post-flush state.
  * - timers.mjs: the platform queue maintains its pending count and
  *   earliest deadline incrementally, so adding N pending timeouts no
  *   longer scans the queue per add; cancelling the earliest record,
  *   interval re-arm, platform-frame records (never counted pending),
  *   and disposing all keep the pump schedule and pendingCount exact.
  * - url.mjs: VURLSearchParams.toString() memoizes the serialized query
- *   against the entries identity+version; every mutator (append/set/
+ *   against the entries identity+version in a WeakMap (no own cache
+ *   fields, frozen params keep working); every mutator (append/set/
  *   delete/sort) and every entries-swap path (VURL search/href setters,
- *   _replaceParts) invalidates it, so href stays in sync exactly.
+ *   _replaceParts) invalidates it, and entry pairs are frozen so in-place
+ *   mutation cannot desync the memo from get(), so href stays in sync.
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,8 +35,9 @@ import {
   COMPUTED_STYLE_PROPERTIES,
   COMPUTED_STYLE_INITIAL_VALUES,
 } from '../../src/air-webhost/index.mjs';
+import { getSnapshotFastPathAdoptions } from '../../src/air-webhost/computed-style.mjs';
 import { createPlatformTimerQueue } from '../../src/air-webhost/timers.mjs';
-import { VURL } from '../../src/air-webhost/url.mjs';
+import { VURL, VURLSearchParams } from '../../src/air-webhost/url.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
@@ -46,29 +54,37 @@ function fullValues(overrides = {}) {
       values[key] = COMPUTED_STYLE_INITIAL_VALUES[key];
     }
   }
+  values['border-width'] = '0px';
   for (const [key, value] of Object.entries(overrides)) values[key] = value;
   return values;
 }
 
 test('M81 computed style: full-key-set snapshots adopt the template without changing reads', () => {
+  const before = getSnapshotFastPathAdoptions();
   const snap = new ComputedStyleSnapshot({
     values: fullValues({ color: 'rgb(255, 0, 0)', 'margin-top': '4px' }),
     custom: { '--brand': 'blue' },
   });
+  assert.equal(getSnapshotFastPathAdoptions(), before + 1);
   assert.equal(snap.color, 'rgb(255, 0, 0)');
   assert.equal(snap.marginTop, '4px');
   assert.equal(snap['--brand'], 'blue');
   assert.equal(snap.getPropertyValue('color'), 'rgb(255, 0, 0)');
   assert.equal(snap.getPropertyValue('margin-top'), '4px');
-  // outline-color rides INITIAL_VALUES but sits outside the indexable list.
+  // outline-color rides INITIAL_VALUES but sits outside the indexable list;
+  // border-width is the derived shorthand buildSnapshotValues appends.
   assert.equal(snap.outlineColor, 'rgb(0, 0, 0)');
   assert.equal(Object.keys(snap).includes('outlineColor'), true);
+  assert.equal(snap.borderWidth, '0px');
+  assert.equal(Object.keys(snap).includes('borderWidth'), true);
   assert.equal(snap.length, COMPUTED_STYLE_PROPERTIES.length);
   assert.equal(snap.item(COMPUTED_STYLE_PROPERTIES.length), '');
-  // Legacy alias answers without becoming an enumerable own key.
-  assert.equal(snap.wordWrap, 'normal');
+  // wordWrap is not a proxy property; only getPropertyValue normalizes it.
+  assert.equal(snap.wordWrap, undefined);
   assert.equal(Object.keys(snap).includes('wordWrap'), false);
-  assert.equal('wordWrap' in snap, true);
+  assert.equal('wordWrap' in snap, false);
+  assert.equal(Object.getOwnPropertyDescriptor(snap, 'wordWrap'), undefined);
+  assert.equal(snap.getPropertyValue('wordWrap'), 'normal');
   // cssFloat/float carried no values key before and still read undefined.
   assert.equal(snap.cssFloat, undefined);
   assert.equal(snap.float, undefined);
@@ -96,10 +112,12 @@ test('M81 computed style: sparse, extra-key and non-string inputs keep the slow-
   assert.equal(sparse.zzz, '1');
   assert.deepEqual(Object.keys(sparse), ['color', 'zzz']);
   assert.equal(sparse['--missing'], undefined);
+  const beforeExtra = getSnapshotFastPathAdoptions();
   const extra = new ComputedStyleSnapshot({
     values: { ...fullValues({ color: 'rgb(0, 128, 0)' }), bogus: 'x' },
     custom: {},
   });
+  assert.equal(getSnapshotFastPathAdoptions(), beforeExtra);
   assert.equal(extra.color, 'rgb(0, 128, 0)');
   assert.equal(extra.bogus, 'x');
   assert.equal(Object.keys(extra).includes('bogus'), true);
@@ -122,6 +140,127 @@ test('M81 computed style: sparse, extra-key and non-string inputs keep the slow-
   assert.equal(Object.keys(fromInherited).includes('color'), false);
 });
 
+test('M81 computed style: Object.prototype members and wordWrap keep the per-entry trap semantics', () => {
+  const shapes = [
+    { values: fullValues({ color: 'rgb(255, 0, 0)' }), custom: { '--brand': 'blue' } },
+    { values: { color: 'red', zzz: '1' }, custom: {} },
+  ];
+  for (const data of shapes) {
+    const snap = new ComputedStyleSnapshot(data);
+    assert.equal(typeof snap.toString, 'function');
+    assert.equal(String(snap), '[object Object]');
+    assert.equal('toString' in snap, true);
+    assert.equal(Object.getOwnPropertyDescriptor(snap, 'toString'), undefined);
+    assert.equal(snap.constructor, ComputedStyleSnapshot);
+    assert.equal('constructor' in snap, true);
+    assert.equal(typeof snap.hasOwnProperty, 'function');
+    assert.equal(typeof snap.valueOf, 'function');
+    assert.equal(typeof snap.toLocaleString, 'function');
+    assert.equal(snap.__proto__, Object.getPrototypeOf(snap));
+    assert.equal('__proto__' in snap, true);
+    assert.equal(Object.getOwnPropertyDescriptor(snap, '__proto__'), undefined);
+    // wordWrap stays unknown to the proxy traps; only getPropertyValue
+    // resolves it through normalizePropName.
+    assert.equal(snap.wordWrap, undefined);
+    assert.equal('wordWrap' in snap, false);
+    assert.equal(Object.getOwnPropertyDescriptor(snap, 'wordWrap'), undefined);
+    assert.equal(Object.keys(snap).includes('wordWrap'), false);
+  }
+  assert.equal(new ComputedStyleSnapshot(shapes[0]).getPropertyValue('wordWrap'), 'normal');
+  assert.equal(new ComputedStyleSnapshot(shapes[1]).getPropertyValue('wordWrap'), '');
+});
+
+test('M81 computed style: custom-property values are read once and coerced like the slow path', () => {
+  let calls = 0;
+  const custom = {};
+  Object.defineProperty(custom, '--once', {
+    enumerable: true,
+    configurable: true,
+    get() { calls += 1; return calls === 1 ? '7' : 7; },
+  });
+  const before = getSnapshotFastPathAdoptions();
+  const snap = new ComputedStyleSnapshot({ values: fullValues(), custom });
+  assert.equal(getSnapshotFastPathAdoptions(), before + 1);
+  assert.equal(calls, 1);
+  assert.equal(snap['--once'], '7');
+  assert.equal(typeof snap['--once'], 'string');
+  assert.equal(snap.getPropertyValue('--once'), '7');
+
+  let calls2 = 0;
+  const custom2 = {};
+  Object.defineProperty(custom2, '--num', {
+    enumerable: true,
+    configurable: true,
+    get() { calls2 += 1; return calls2 === 1 ? 7 : '7'; },
+  });
+  const snap2 = new ComputedStyleSnapshot({ values: fullValues(), custom: custom2 });
+  assert.equal(calls2, 1);
+  assert.equal(snap2['--num'], '7');
+  assert.equal(typeof snap2['--num'], 'string');
+
+  let calls3 = 0;
+  const custom3 = {};
+  Object.defineProperty(custom3, '--nil', {
+    enumerable: true,
+    configurable: true,
+    get() { calls3 += 1; return calls3 === 1 ? undefined : 'late'; },
+  });
+  const snap3 = new ComputedStyleSnapshot({ values: fullValues(), custom: custom3 });
+  assert.equal(calls3, 1);
+  assert.equal(snap3['--nil'], '');
+});
+
+test('M81 computed style: dirty-probe memo keeps first-poll and clean-poll counts exact', () => {
+  const doc = createVirtualDocument();
+  const compiled = compileCssTextsToRules(['div { color: red; }']);
+  const resolver = new StyleResolver();
+  resolver.setRules(compiled.rules);
+  resolver.setKeyframes(compiled.keyframes || []);
+  let probes = 0;
+  let invalidations = 0;
+  const originalProbe = doc.hasPendingDirty.bind(doc);
+  doc.hasPendingDirty = () => {
+    probes += 1;
+    return originalProbe();
+  };
+  const originalInvalidate = resolver.invalidate.bind(resolver);
+  resolver.invalidate = (node) => {
+    invalidations += 1;
+    return originalInvalidate(node);
+  };
+  const service = createComputedStyleService({ doc, resolver });
+  const el = doc.createElement('div');
+  doc.documentElement.appendChild(el);
+  // Document setup leaves a pending dirty record: first poll flushes and
+  // re-probes for the gate so the now-clean document does not invalidate.
+  let style = service.getComputedStyle(el);
+  assert.equal(style.color, 'rgb(255, 0, 0)');
+  assert.equal(probes, 2);
+  assert.equal(invalidations, 0);
+  // Truly clean poll saves one probe and never invalidates.
+  probes = 0;
+  invalidations = 0;
+  style = service.getComputedStyle(el);
+  assert.equal(style.color, 'rgb(255, 0, 0)');
+  assert.equal(probes, 1);
+  assert.equal(invalidations, 0);
+  // Inline mutation: flush runs, the post-flush re-probe still sees dirty
+  // work and invalidates exactly once, matching the pre-memo gate.
+  probes = 0;
+  invalidations = 0;
+  el.style.setProperty('color', 'rgb(0, 128, 0)');
+  style = service.getComputedStyle(el);
+  assert.equal(style.color, 'rgb(0, 128, 0)');
+  assert.equal(probes, 2);
+  assert.equal(invalidations, 1);
+  probes = 0;
+  invalidations = 0;
+  style = service.getComputedStyle(el);
+  assert.equal(style.color, 'rgb(0, 128, 0)');
+  assert.equal(probes, 1);
+  assert.equal(invalidations, 0);
+});
+
 test('M81 computed style: service polls stay exact across the template path', () => {
   const doc = createVirtualDocument();
   const compiled = compileCssTextsToRules(['div { color: red; --brand: blue; margin-top: 4px; } span { display: inline; }']);
@@ -131,16 +270,37 @@ test('M81 computed style: service polls stay exact across the template path', ()
   const service = createComputedStyleService({ doc, resolver });
   const el = doc.createElement('div');
   doc.documentElement.appendChild(el);
+  const beforeAdopt = getSnapshotFastPathAdoptions();
   let style = service.getComputedStyle(el);
+  assert.equal(getSnapshotFastPathAdoptions(), beforeAdopt + 1, 'service snapshot must adopt the template fast path');
   assert.equal(style.color, 'rgb(255, 0, 0)');
   assert.equal(style['--brand'], 'blue');
   assert.equal(style.marginTop, '4px');
-  assert.equal(style.wordWrap, 'normal');
+  assert.equal(style.wordWrap, undefined);
+  assert.equal('wordWrap' in style, false);
+  assert.equal(style.getPropertyValue('wordWrap'), 'normal');
+  // The service-built snapshot carries every template key (including the
+  // derived border-width shorthand) plus the custom property.
+  const templateKebab = new Set([
+    ...COMPUTED_STYLE_PROPERTIES,
+    ...Object.keys(COMPUTED_STYLE_INITIAL_VALUES),
+    'border-width',
+  ]);
+  const toCamel = (kebab) => kebab.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+  const serviceKeys = Object.keys(style);
+  assert.equal(serviceKeys.length, templateKebab.size + 1);
+  assert.equal(serviceKeys.includes('borderWidth'), true);
+  assert.equal(style.borderWidth, style.getPropertyValue('border-width'));
+  for (const kebab of templateKebab) {
+    assert.equal(serviceKeys.includes(toCamel(kebab)), true, `service snapshot missing ${toCamel(kebab)}`);
+  }
+  const pollAdoptStart = getSnapshotFastPathAdoptions();
   for (let i = 0; i < 200; i += 1) {
     style = service.getComputedStyle(el);
     assert.equal(style.color, 'rgb(255, 0, 0)');
     assert.equal(style['--brand'], 'blue');
   }
+  assert.equal(getSnapshotFastPathAdoptions(), pollAdoptStart + 200);
   el.style.setProperty('color', 'rgb(0, 128, 0)');
   assert.equal(service.getComputedStyle(el).color, 'rgb(0, 128, 0)');
   el.style.setProperty('--brand', 'green');
@@ -273,6 +433,36 @@ test('M81 url: searchParams serialization memo tracks every mutation', () => {
     assert.equal(u.searchParams.toString(), 'k=v&k2=v2');
     assert.equal(u.searchParams.get('k'), 'v');
   }
+});
+
+test('M81 url: frozen params stay readable and frozen pairs keep the memo in sync', () => {
+  const fresh = new VURLSearchParams('a=1&b=2');
+  Object.freeze(fresh);
+  assert.equal(fresh.toString(), 'a=1&b=2');
+  assert.equal(fresh.toString(), 'a=1&b=2');
+  // The memo never adds own fields to the params instance.
+  assert.deepEqual(Object.keys(fresh), ['_entries']);
+
+  const u = new VURL('https://ex.com/p?x=1&y=2');
+  Object.freeze(u.searchParams);
+  assert.equal(u.searchParams.toString(), 'x=1&y=2');
+  assert.equal(u.href, 'https://ex.com/p?x=1&y=2');
+  assert.deepEqual(Object.keys(u.searchParams), ['_entries', '_onChange']);
+
+  // Shallow-frozen params still allow array-backed mutations like before.
+  const u2 = new VURL('https://ex.com/p?m=1');
+  Object.freeze(u2.searchParams);
+  u2.searchParams.append('n', '2');
+  assert.equal(u2.href, 'https://ex.com/p?m=1&n=2');
+  assert.equal(u2.searchParams.toString(), 'm=1&n=2');
+
+  // Entry pairs are frozen, so private in-place mutation cannot desync the
+  // memo from get().
+  const p = new VURLSearchParams('c=3');
+  assert.equal(p.toString(), 'c=3');
+  assert.throws(() => { p._entries[0][1] = '9'; }, TypeError);
+  assert.equal(p.get('c'), '3');
+  assert.equal(p.toString(), 'c=3');
 });
 
 test('M81 url: sort stays stable by name at volume', () => {

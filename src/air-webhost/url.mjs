@@ -706,6 +706,24 @@ function toParamsString(value) {
   return String(value);
 }
 
+// Serialized-query memo (M81) lives in a WeakMap, not on the params
+// instance: toString() is a read-only operation and must keep working on
+// Object.freeze'd params, and adding own properties would change the
+// object's enumerable shape. Entry pairs are frozen so in-place mutation
+// of a returned/private pair cannot desync the memo from get()/toString().
+const PARAMS_MEMO = new WeakMap();
+function paramsMemoState(params) {
+  let state = PARAMS_MEMO.get(params);
+  if (!state) {
+    state = { version: 0, cachedVersion: -1, entries: null, text: '' };
+    PARAMS_MEMO.set(params, state);
+  }
+  return state;
+}
+function paramsEntry(name, value) {
+  return Object.freeze([name, value]);
+}
+
 /**
  * Pure JS application/x-www-form-urlencoded URLSearchParams implementation
  * exposed on the virtual window (or replaced by an injected env constructor).
@@ -716,21 +734,13 @@ function toParamsString(value) {
 export class VURLSearchParams {
   constructor(init) {
     this._entries = [];
-    // Serialized-query memo (M81): toString() re-encodes every entry on
-    // each call, but the owning VURL calls it after every single params
-    // mutation to rebuild href. Stash the last serialization with the
-    // entries-array identity+version it was built from; mutations bump
-    // the version (and array-replacing setters swap identity), so a
-    // repeat toString() with no intervening mutation is O(1).
-    this._stringCache = null;
-    this._entriesVersion = 0;
     if (init === undefined || init === null) return;
     if (typeof init === 'string') {
       this._parseString(init);
       return;
     }
     if (init instanceof VURLSearchParams) {
-      for (const [name, value] of init._entries) this._entries.push([name, value]);
+      for (const [name, value] of init._entries) this._entries.push(paramsEntry(name, value));
       return;
     }
     const readPair = (pair) => {
@@ -744,7 +754,7 @@ export class VURLSearchParams {
       if (items.length !== 2) {
         throw new TypeError('Each query pair must be an iterable [name, value] tuple');
       }
-      return [toParamsString(items[0]), toParamsString(items[1])];
+      return paramsEntry(toParamsString(items[0]), toParamsString(items[1]));
     };
     if (Array.isArray(init)) {
       for (const pair of init) this._entries.push(readPair(pair));
@@ -755,7 +765,7 @@ export class VURLSearchParams {
       return;
     }
     if (typeof init === 'object') {
-      for (const key of Object.keys(init)) this._entries.push([String(key), toParamsString(init[key])]);
+      for (const key of Object.keys(init)) this._entries.push(paramsEntry(String(key), toParamsString(init[key])));
       return;
     }
     this._parseString(toParamsString(init));
@@ -770,20 +780,20 @@ export class VURLSearchParams {
       const eq = part.indexOf('=');
       const rawName = eq >= 0 ? part.slice(0, eq) : part;
       const rawValue = eq >= 0 ? part.slice(eq + 1) : '';
-      this._entries.push([percentDecode(rawName), percentDecode(rawValue)]);
+      this._entries.push(paramsEntry(percentDecode(rawName), percentDecode(rawValue)));
     }
   }
 
   get size() { return this._entries.length; }
 
   _notifyChange() {
-    this._entriesVersion += 1;
+    paramsMemoState(this).version += 1;
     if (typeof this._onChange === 'function') this._onChange();
   }
 
   append(...args) {
     requireParamsArgument(args, 'append');
-    this._entries.push([toParamsString(args[0]), toParamsString(args[1])]);
+    this._entries.push(paramsEntry(toParamsString(args[0]), toParamsString(args[1])));
     this._notifyChange();
   }
 
@@ -842,14 +852,14 @@ export class VURLSearchParams {
     for (const [key, existing] of this._entries) {
       if (key === target) {
         if (!found) {
-          next.push([target, nextValue]);
+          next.push(paramsEntry(target, nextValue));
           found = true;
         }
         continue;
       }
-      next.push([key, existing]);
+      next.push(paramsEntry(key, existing));
     }
-    if (!found) next.push([target, nextValue]);
+    if (!found) next.push(paramsEntry(target, nextValue));
     this._entries = next;
     this._notifyChange();
   }
@@ -891,14 +901,17 @@ export class VURLSearchParams {
   }
 
   toString() {
-    const cache = this._stringCache;
-    if (cache && cache.entries === this._entries && cache.version === this._entriesVersion) {
-      return cache.text;
+    const state = paramsMemoState(this);
+    const entries = this._entries;
+    if (state.entries === entries && state.cachedVersion === state.version) {
+      return state.text;
     }
-    const text = this._entries
+    const text = entries
       .map(([key, value]) => percentEncodeQueryComponent(key) + '=' + percentEncodeQueryComponent(value))
       .join('&');
-    this._stringCache = { entries: this._entries, version: this._entriesVersion, text };
+    state.entries = entries;
+    state.cachedVersion = state.version;
+    state.text = text;
     return text;
   }
 }
