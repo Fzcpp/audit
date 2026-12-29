@@ -1735,25 +1735,33 @@ function v1WordsToV2(v1, node, env, record, capture = null) {
 
 
 function mathDecompForRow(env, node, record) {
+  // Explicit hook contract first: `getMathLengthDecomps` / `mathLengthDecomps`
+  // on the layout call context (assembly hooks, runtime, callers). The typed
+  // record side channel `record.mathLengthDecomps` is the fallback for direct
+  // resolver-record layout; the legacy hidden `__airMathLengths` property is
+  // never consulted (stale records carrying it fall back to the viewport-folded
+  // PX slot, i.e. fail closed).
+  const asTable = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
   let table = null;
   if (env && typeof env.getMathLengthDecomps === 'function') {
-    try { table = env.getMathLengthDecomps(node, null); } catch (_mathHookErr) { table = null; }
+    try { table = asTable(env.getMathLengthDecomps(node, null)); } catch (_mathHookErr) { table = null; }
   }
   if (!table && env && env.mathLengthDecomps) {
     const src = env.mathLengthDecomps;
     try {
-      if (typeof src === 'function') table = src(node);
-      else if (typeof src.get === 'function') table = src.get(node);
-      else if (src && typeof src === 'object') table = src[node];
+      let raw = null;
+      if (typeof src === 'function') raw = src(node);
+      else if (typeof src.get === 'function') raw = src.get(node);
+      else if (src && typeof src === 'object') raw = src[node];
+      table = asTable(raw);
     } catch (_mathTableErr) { table = null; }
   }
   if (!table && record && typeof record === 'object') {
     try {
-      const attached = record.__airMathLengths;
-      if (attached && typeof attached === 'object') table = attached;
+      table = asTable(record.mathLengthDecomps);
     } catch (_attachedErr) { table = null; }
   }
-  return table && typeof table === 'object' ? table : null;
+  return table;
 }
 
 function mathDecompBranchValue(branch, base, snapshot, vp, rootFontSize) {

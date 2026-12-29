@@ -3585,18 +3585,18 @@ const CALC_INSET_PROPS = new Set(['left', 'right', 'top', 'bottom']);
 
 // M1441: min/max-width and min/max-height math expressions keep their
 // percentage terms for layout instead of folding them against the viewport.
-// The decomposition is attached to the StyleRecord under `__airMathLengths`
-// (the channel air-layout reads via MATH_LENGTH_KEY) and folded against the
-// containing block in clampWidthConstraint / clampHeightConstraint and the
-// flex main-size paths. The plain PX slot still carries the viewport-folded
-// value for every other reader.
+// The decomposition travels on the typed side channel: `entry.mathLengthDecomps`
+// (read through `getMathLengthDecomps`) mirrored as the declared, frozen
+// `record.mathLengthDecomps` field consumed by air-layout's mathDecompForRow,
+// and is folded against the containing block in clampWidthConstraint /
+// clampHeightConstraint and the flex main-size paths. The plain PX slot still
+// carries the viewport-folded value for every other reader.
 const MATH_CONSTRAINT_KEYS = Object.freeze({
   'min-width': 'minWidth',
   'max-width': 'maxWidth',
   'min-height': 'minHeight',
   'max-height': 'maxHeight',
 });
-const MATH_LENGTHS_KEY = '__airMathLengths';
 
 function splitMathFunctionArgs(inner) {
   const args = [];
@@ -6004,12 +6004,22 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     writeStyleF32(rec, slot + 1, v);
   }
   if (constraintMath) {
-    try {
-      Object.defineProperty(rec, MATH_LENGTHS_KEY, {
-        value: constraintMath, enumerable: false, writable: true, configurable: true,
-      });
-    } catch (_mathLengthsError) { /* record stays usable without the decomposition channel */ }
+    for (const key of Object.keys(constraintMath)) {
+      const decomp = constraintMath[key];
+      if (!decomp || typeof decomp !== 'object') continue;
+      if (Array.isArray(decomp.branches)) {
+        for (const branch of decomp.branches) {
+          if (branch && typeof branch === 'object') Object.freeze(branch);
+        }
+        Object.freeze(decomp.branches);
+      }
+      Object.freeze(decomp);
+    }
+    Object.freeze(constraintMath);
   }
+  // Typed side channel: a declared, frozen record field instead of a hidden
+  // property; the resolver side entry mirrors the same object.
+  rec.mathLengthDecomps = constraintMath;
 
   for (const prop of FLOAT_PX_SLOT_PROPS) {
     const raw = effective.get(prop);
@@ -6266,6 +6276,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     counterSet,
     counterIncrement,
     calcLengths: hasCalcLengths ? calcLengths : null,
+    mathLengthDecomps: constraintMath,
     flexBasis,
     textStroke,
     textPaint,
@@ -7044,6 +7055,33 @@ export class StyleResolver {
     }
     const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
     return entry ? (entry.calcLengths || null) : null;
+  }
+
+  /**
+   * Read the typed constraint math-length decomposition of a resolved node
+   * (or of its resolved pseudo-element): `{ minWidth?, maxWidth?, minHeight?,
+   * maxHeight? }` where each entry is the affine `{ pct, px }` / branch
+   * decomposition produced by the resolver (the declared frozen side channel —
+   * also mirrored on `record.mathLengthDecomps` for air-layout). Returns null when the node has
+   * no math min/max constraint, is unresolved, or is not an element. Mirrors
+   * `getCalcLengths`'s argument handling (pseudo-element string or options).
+   *
+   * @param {object} node
+   * @param {string|{viewport?:{width:number,height:number}, env?:object, media?:object, pseudoStates?:*}} [pseudoElementOrOptions]
+   * @returns {{minWidth?:object, maxWidth?:object, minHeight?:object, maxHeight?:object}|null}
+   */
+  getMathLengthDecomps(node, pseudoElementOrOptions) {
+    if (
+      pseudoElementOrOptions !== null
+      && typeof pseudoElementOrOptions === 'object'
+      && !Array.isArray(pseudoElementOrOptions)
+    ) {
+      if (!isElementNode(node)) return null;
+      const entry = this._resolveEntryWithOptions(node, pseudoElementOrOptions);
+      return entry ? (entry.mathLengthDecomps || null) : null;
+    }
+    const entry = this._lookupSideEntry(node, pseudoElementOrOptions);
+    return entry ? (entry.mathLengthDecomps || null) : null;
   }
 
   /**

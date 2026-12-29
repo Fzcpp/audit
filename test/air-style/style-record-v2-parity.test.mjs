@@ -2364,15 +2364,19 @@ test('M1468 emitted words, side tables and decode view contain zero strings / CS
   for (const forbidden of ['linear-gradient', 'radial-gradient', 'conic-gradient', 'rgba(', 'rgb(', 'calc(', 'translate(', 'rotate(', 'cubic-bezier', 'steps(', '__airMathLengths', 'https://', 'monospace']) {
     assert.equal(serialized.includes(forbidden), false, `artifacts must not contain CSS text "${forbidden}"`);
   }
-  // legacy record keeps its non-enumerable math channel; v2 has none
+  // legacy v1 record keeps the typed mathLengthDecomps side channel; neither
+  // the v2 words nor the legacy record carry the banned hidden key
   const resolver2 = new StyleResolver();
   resolver2.setRules(RULES);
   const root2 = buildFixture();
   const res2 = resolver2.resolveTree(root2, { viewport: VP });
   const mathNode = collectElements(root2).find((n) => n.className === 'math-a');
-  const legacyMath = res2.styles.get(mathNode).__airMathLengths;
-  assert.ok(legacyMath && legacyMath.minWidth, 'legacy v1 record exposes __airMathLengths for constraint math');
-  assert.equal(EMIT_SRC_TEXT.includes('__airMathLengths'), true, 'emitter documents the banned hidden key explicitly');
+  const legacyRec = res2.styles.get(mathNode);
+  assert.equal('__airMathLengths' in legacyRec, false, 'legacy v1 record carries no hidden __airMathLengths key');
+  const legacyMath = legacyRec.mathLengthDecomps;
+  assert.ok(legacyMath && legacyMath.minWidth, 'legacy v1 record exposes typed mathLengthDecomps for constraint math');
+  assert.equal(resolver2.getMathLengthDecomps(mathNode), legacyMath, 'resolver getter returns the same typed side data');
+  assert.equal(EMIT_SRC_TEXT.includes('__airMathLengths'), false, 'emitter mentions no banned hidden key');
   assert.equal(/\brequire\s*\(/.test(EMIT_SRC_TEXT), false);
   assert.equal(/\bprocess\b/.test(EMIT_SRC_TEXT), false);
   assert.equal(EMIT_SRC_TEXT.includes('node:'), false, 'emitter must not import node: modules');

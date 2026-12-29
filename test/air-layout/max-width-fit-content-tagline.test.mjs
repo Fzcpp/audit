@@ -447,18 +447,24 @@ test('M1441 max-width calc/min/clamp percentages fold against containing block, 
   );
   assert.ok(Math.abs(c2.res.nodes.get(c2.target).w - 540) <= 1e-6, `min(540px,100%) of 700 -> 540, got ${c2.res.nodes.get(c2.target).w}`);
 
-  // Decomposition channel: resolver attaches a non-enumerable __airMathLengths
-  // object with the affine pct/px branch; the PX slot stays viewport-folded.
+  // Typed side channel: resolver exposes the decomposition through
+  // getMathLengthDecomps and mirrors it on the declared frozen
+  // record.mathLengthDecomps field; the banned hidden __airMathLengths key is
+  // gone and the PX slot stays viewport-folded.
   const rec = c.resolver.resolveNode(c.target, { viewport: VP1000 });
-  const attached = rec.__airMathLengths;
-  assert.ok(attached && typeof attached === 'object', 'resolver attaches __airMathLengths to the StyleRecord');
-  assert.equal(Object.prototype.propertyIsEnumerable.call(rec, '__airMathLengths'), false, 'attached decomposition is non-enumerable');
+  assert.equal('__airMathLengths' in rec, false, 'legacy hidden math channel is gone');
+  assert.equal(Object.prototype.hasOwnProperty.call(rec, '__airMathLengths'), false, 'record owns no hidden math key');
+  assert.ok(rec.mathLengthDecomps && typeof rec.mathLengthDecomps === 'object', 'resolver mirrors the decomposition on the typed record field');
+  assert.equal(Object.isFrozen(rec.mathLengthDecomps), true, 'typed decomposition is frozen');
+  const attached = c.resolver.getMathLengthDecomps(c.target, { viewport: VP1000 });
+  assert.ok(attached && typeof attached === 'object', 'resolver exposes getMathLengthDecomps side data');
+  assert.equal(attached, rec.mathLengthDecomps, 'getter and typed record field share one decomposition object');
   assert.equal(readStyleU32(rec, STYLE_U32.MAX_W_U), UNIT.PX, 'plain slot remains PX for other readers');
   assert.ok(JSON.stringify(attached.maxWidth.branches) === JSON.stringify([{ pct: 0, px: 540 }, { pct: 100, px: 0 }]),
     `min(540px,100%) branches: ${JSON.stringify(attached.maxWidth && attached.maxWidth.branches)}`);
   const recCalc = a.resolver.resolveNode(a.target, { viewport: VP1000 });
-  assert.equal(recCalc.__airMathLengths.maxWidth.pct, 100);
-  assert.equal(recCalc.__airMathLengths.maxWidth.px, -40);
+  assert.equal(recCalc.mathLengthDecomps.maxWidth.pct, 100);
+  assert.equal(recCalc.mathLengthDecomps.maxWidth.px, -40);
 });
 
 test('M1441 math max-width works on grid/flex items and min-width/max-height fold against containing block', () => {
