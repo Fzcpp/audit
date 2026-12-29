@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 
 import {
   collectTabOrder,
-  createAirInputBridge,
+  createAirInputBridge as createAirInputBridgeCore,
   isActivatableElement,
   isFocusableElement,
   isNaturallyFocusable,
@@ -16,6 +16,8 @@ import {
   tabIndexOf,
 } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 function docWith(html) {
   const d = createVirtualDocument();

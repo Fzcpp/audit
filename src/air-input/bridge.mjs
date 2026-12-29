@@ -24,7 +24,11 @@
  *   缺省纠偏不介入。宿主未配置矩形来源时 client 坐标按原样使用（与既有调用方一致）。
  *
  * ## 命中与层叠
- * 见 hit-test.mjs：布局矩形经 `options.getLayoutOf(node)` 或节点 `_layoutRect()`/`getBoundingClientRect()`
+ * 生产命中测试由统一核心 `air_hit_*` 命名空间（core ABI v2，`CAP_HIT_TEST = 0x100`）承担：
+ * 桥把活文档树经 `hit1-pack.mjs` 打包为 HIT1 场景并调用 `hit-core-adapter.mjs`（`options.core` /
+ * `unifiedCore` / `hitCore` 显式注入，或 `getCore` / `hitCoreProvider` 惰性提供；缺核心时命中
+ * 失败关闭为无命中并累加 `stats.hitTestErrors`，JS oracle `hit-test.mjs` 仅测试使用、不在生产导入）。
+ * 布局矩形经 `options.getLayoutOf(node)` 或节点 `_layoutRect()`/`getBoundingClientRect()`
  * 与 `doc._layoutProvider` 读取；非零 zIndex 开启层叠上下文，按 [负 z → 常规流 → 正 z] + 前序树序决胜。
  * 无命中时事件目标回退为根元素；文本节点命中上溯到父元素。
  *
@@ -336,8 +340,9 @@ import {
   parseOverscrollBehavior, parseTouchAction,
 } from './geometry.mjs';
 import {
-  defaultGetLayoutOf, defaultStyleOfNode, hitTestDocument, readStyleInfo,
-} from './hit-test.mjs';
+  defaultHitLayoutOf, defaultHitStyleOfNode, readHitStyleExclusion,
+} from './hit1-pack.mjs';
+import { createHitCoreAdapter } from './hit-core-adapter.mjs';
 import {
   collectRadioGroupMembers, firstSummaryChildOf,
   isActivatableElement, isDisabledForInteraction, isFocusableElement,
@@ -627,6 +632,11 @@ function isMouseCompatiblePointer(pointerType, compatEnabled) {
  *   getBoxExtras?: (node: object) => any,
  *   sideTables?: object | (() => object),
  *   getSideTables?: () => object,
+ *   core?: object,
+ *   unifiedCore?: object,
+ *   hitCore?: object,
+ *   getCore?: () => object|null,
+ *   hitCoreProvider?: () => object|null,
  *   viewportToDocument?: (x: number, y: number, ctx: { viewport: object, event: any }) => any,
  *   canvasRectOf?: () => ({ left?: number, top?: number, width?: number, height?: number } | null),
  *   getCanvasRect?: () => ({ left?: number, top?: number, width?: number, height?: number } | null),
@@ -672,6 +682,26 @@ export function createAirInputBridge(options = {}) {
   const boxExtrasOption = typeof opts.boxExtrasOf === 'function'
     ? opts.boxExtrasOf
     : (typeof opts.getBoxExtras === 'function' ? opts.getBoxExtras : null);
+  // Production hit-testing authority: the unified core `air_hit_*` namespace
+  // (core ABI v2, CAP_HIT_TEST). An explicit core handle is validated eagerly
+  // (fail-closed: invalid / missing CAP_HIT_TEST throws a typed
+  // HitCoreAdapterError); a provider callback is resolved lazily per hit test
+  // (the web boot creates the bridge before the core is loaded); without a
+  // core, hit tests fail closed (no hit, error counter increments) — the JS
+  // oracle in hit-test.mjs is test-only and never imported here.
+  const coreOption = opts.core !== undefined ? opts.core
+    : (opts.unifiedCore !== undefined ? opts.unifiedCore
+      : (opts.hitCore !== undefined ? opts.hitCore : null));
+  const getCoreOption = typeof opts.getCore === 'function'
+    ? opts.getCore
+    : (typeof opts.hitCoreProvider === 'function'
+      ? opts.hitCoreProvider
+      : (typeof opts.coreProvider === 'function' ? opts.coreProvider : null));
+  let hitAdapter = null;
+  let hitAdapterCore = null;
+  if (coreOption !== null && coreOption !== undefined) {
+    hitAdapter = createHitCoreAdapter({ core: coreOption });
+  }
   // M662：preventScroll=true 时桥驱动焦点不做 scroll-into-view（对齐 FocusOptions.preventScroll）。
   const preventScrollOnFocus = opts.preventScroll === true;
   // M887：默认滚动链（wheel）与 touch-action 手势接管门控开关（缺省启用）。
@@ -691,7 +721,7 @@ export function createAirInputBridge(options = {}) {
     wheel: 0, contextmenu: 0, keydown: 0, keyup: 0, keypress: 0,
     clicks: 0, keyboardClicks: 0, dblclicks: 0, auxclicks: 0, compatMouse: 0, suppressedDuplicates: 0,
     wheelScrolled: 0, scrollEvents: 0, touchScrollCancels: 0,
-    hitTests: 0, hits: 0, misses: 0,
+    hitTests: 0, hits: 0, misses: 0, hitTestErrors: 0,
     focusChanges: 0, blurChanges: 0, tabMoves: 0,
     captureSets: 0, captureReleases: 0, implicitCaptures: 0,
     connects: 0, disconnects: 0, disposes: 0,
@@ -820,7 +850,7 @@ export function createAirInputBridge(options = {}) {
       stats.errors += 1;
     }
     // 文档级侧表回退（附加式）：桥选项未提供侧表时读取 doc._transformSideTables
-    // （对象或返回对象的函数），与 hitTestDocument 的入参回退保持同一契约。
+    // （对象或返回对象的函数），与打包器/适配器的入参回退保持同一契约。
     try {
       const attached = doc._transformSideTables;
       if (typeof attached === 'function') {
@@ -834,6 +864,24 @@ export function createAirInputBridge(options = {}) {
     return null;
   }
 
+  function ensureHitAdapter() {
+    if (hitAdapter) return hitAdapter;
+    if (!getCoreOption) return null;
+    let core;
+    try {
+      core = getCoreOption();
+    } catch {
+      stats.errors += 1;
+      return null;
+    }
+    if (core === null || core === undefined) return null;
+    if (core !== hitAdapterCore) {
+      hitAdapter = createHitCoreAdapter({ core });
+      hitAdapterCore = core;
+    }
+    return hitAdapter;
+  }
+
   function styleOf(node) {
     if (customStyleOf) {
       try {
@@ -843,11 +891,11 @@ export function createAirInputBridge(options = {}) {
         return null;
       }
     }
-    return defaultStyleOfNode(node);
+    return defaultHitStyleOfNode(node);
   }
 
   function styleInfoOf(node) {
-    return readStyleInfo(styleOf(node));
+    return readHitStyleExclusion(styleOf(node));
   }
 
   function isStyleExcluded(node) {
@@ -857,7 +905,7 @@ export function createAirInputBridge(options = {}) {
 
   function layoutOf(node) {
     try {
-      return customLayoutOf ? customLayoutOf(node) : defaultGetLayoutOf(doc, node);
+      return customLayoutOf ? customLayoutOf(node) : defaultHitLayoutOf(doc, node);
     } catch {
       stats.errors += 1;
       return null;
@@ -962,9 +1010,29 @@ export function createAirInputBridge(options = {}) {
   // ---- 命中测试 ----
   function performHitTest(x, y) {
     stats.hitTests += 1;
-    const res = hitTestDocument({
-      doc, x, y, getLayoutOf: layoutOf, styleOf, boxExtrasOf, sideTables: resolveSideTables(),
-    });
+    let adapter = null;
+    try {
+      adapter = ensureHitAdapter();
+    } catch {
+      adapter = null;
+    }
+    if (!adapter) {
+      stats.hitTestErrors += 1;
+      stats.errors += 1;
+      state.lastHit = null;
+      return null;
+    }
+    let res = null;
+    try {
+      res = adapter.hitTestDocument({
+        doc, x, y, getLayoutOf: layoutOf, styleOf, boxExtrasOf, sideTables: resolveSideTables(),
+      });
+    } catch {
+      stats.hitTestErrors += 1;
+      stats.errors += 1;
+      state.lastHit = null;
+      return null;
+    }
     if (res) {
       stats.hits += 1;
       state.lastHit = { target: res.target, path: res.path.slice(), x, y };
@@ -4610,6 +4678,11 @@ export function createAirInputBridge(options = {}) {
       restoreCaptureApi(node, entry);
     }
     state.captureApi.clear();
+    if (hitAdapter && typeof hitAdapter.dispose === 'function') {
+      try { hitAdapter.dispose(); } catch { /* dispose is best-effort */ }
+    }
+    hitAdapter = null;
+    hitAdapterCore = null;
     stats.disposes += 1;
     return true;
   }
@@ -4700,6 +4773,7 @@ export function createAirInputBridge(options = {}) {
         }
         : null,
       lastEvent: state.lastEvent ? { ...state.lastEvent } : null,
+      hitCore: hitAdapter && typeof hitAdapter.report === 'function' ? hitAdapter.report() : null,
       stats: { ...stats },
     };
   }

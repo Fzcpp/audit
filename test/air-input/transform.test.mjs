@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 
 import {
   DEFAULT_TRANSFORM_ORIGIN, IDENTITY_TRANSFORM, TRANSFORM_DETERMINANT_EPSILON,
-  composeTransformMatrix, getHitRect, hitTestDocument, inverseTransform, inverseTransformPoint,
+  composeTransformMatrix, getHitRect, inverseTransform, inverseTransformPoint,
   isIdentityTransform, multiplyTransforms, normalizeTransformMatrix, readStyleTransform,
   resolveTransformOrigin, resolveTransformRef, transformPoint, transformRectAabb,
 } from '../../src/air-input/index.mjs';
+import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import {
   AUX_NONE, STYLE_U32, createStyleRecord, writeStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';

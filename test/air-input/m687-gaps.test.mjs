@@ -8,13 +8,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  createAirInputBridge,
+  createAirInputBridge as createAirInputBridgeCore,
   isDisabledForInteraction,
 } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import {
   OVERFLOW, STYLE_U32, createStyleRecord, writeStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 function scene(html) {
   const d = createVirtualDocument();

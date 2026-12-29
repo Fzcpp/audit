@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  BRIDGE_INPUT_TYPES, createAirInputBridge, hitTestDocument, readStyleTransform,
-} from '../../src/air-input/index.mjs';
+import { BRIDGE_INPUT_TYPES, createAirInputBridge as createAirInputBridgeCore, readStyleTransform } from '../../src/air-input/index.mjs';
+import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { ev, makeHarness, rect } from './helpers.mjs';
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 function hitScene() {
   const d = createVirtualDocument();

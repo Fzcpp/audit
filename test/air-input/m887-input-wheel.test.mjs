@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
-import { createAirInputBridge } from '../../src/air-input/index.mjs';
+import { createAirInputBridge as createAirInputBridgeCore } from '../../src/air-input/index.mjs';
 import { parseTouchAction, parseOverscrollBehavior, normalizeWheelDeltas } from '../../src/air-input/geometry.mjs'
   ;
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 /**
  * M887：wheel 默认滚动链（overscroll 传播边界）与 touch-action 手势门控。
  * - wheel 未被阻止时逐轴消费到可滚动祖先：overflow visible/clip 不消费、

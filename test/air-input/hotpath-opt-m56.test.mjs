@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { hitTestDocument, readStyleInfo } from '../../src/air-input/hit-test.mjs';
+import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import {
-  collectTabOrder, createAirInputBridge, isActivatableElement, isFocusableElement,
-} from '../../src/air-input/index.mjs';
+  collectTabOrder, createAirInputBridge as createAirInputBridgeCore, isActivatableElement, isFocusableElement } from '../../src/air-input/index.mjs';
+import { hitTestDocument } from '../../src/air-input/hit-test.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { VStyleDeclaration } from '../../src/air-vnode/style.mjs';
+import { getHitCore } from './helpers.mjs';
+const createAirInputBridge = (options = {}) => createAirInputBridgeCore({ core: getHitCore(), ...options });
 
 // M56 round2: parity tests for the VStyleDeclaration entries fast path,
 // the settled style-info cache, settled transform/radius skips, bridge
