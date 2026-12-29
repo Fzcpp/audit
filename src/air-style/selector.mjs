@@ -1667,7 +1667,6 @@ function matchTypeSimple(simple, node) {
   const tn = node.tagName;
   const want = simple.name;
   if (typeof tn === 'string') {
-    if (tn === want) return true;
     if (typeof want === 'string' && tn.length === want.length) {
       let i = 0;
       for (; i < tn.length; i++) {

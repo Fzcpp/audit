@@ -495,6 +495,39 @@ test('M74 plain attribute container fast path ignores inherited prototype keys',
   assert.equal(getAttribute({ attributes: nullProto }, 'class'), 'proto');
 });
 
+test('M74 non-uppercase AST type names never match case-identical tagName (base parity)', () => {
+  const node = { tagName: 'div', nodeType: 1, className: '', attributes: {} };
+
+  // Hand-built / un-normalized AST: parser-produced lists always uppercase
+  // type names, but caller-supplied AST objects may not. Base matching only
+  // accepts a type name that equals the upper-cased tag, so a lower-case
+  // (or mixed-case) name never matched even against a lower-case tagName.
+  for (const name of ['div', 'Div', 'dIv']) {
+    const ast = parseSelectorList('DIV');
+    ast.selectors[0].parts[0].simples[0].name = name;
+    assert.equal(matchSelector(ast, node).matched, false, `AST type name '${name}' must not match tagName 'div'`);
+    const resolver = new StyleResolver().setRules([
+      { selector: ast, declarations: { color: 'rgb(7, 8, 9)' }, order: 0 },
+    ]);
+    const rec = resolver.resolveNode(el('div', { className: '' }), { viewport: VP });
+    assert.deepEqual(rgb255(rec), [0, 0, 0], `AST type name '${name}' contributes no color via the resolver`);
+    const bare = el('div', { className: '' });
+    bare.tagName = 'div';
+    assert.deepEqual(rgb255(resolver.resolveNode(bare, { viewport: VP })), [0, 0, 0], `AST type name '${name}' contributes no color for a lower-case tagName node`);
+  }
+
+  // Canonical uppercase AST names keep matching both tagName casings.
+  for (const tagName of ['div', 'DIV', 'Div']) {
+    const canonical = el('div', { className: '' });
+    canonical.tagName = tagName;
+    const resolver = new StyleResolver().setRules([
+      { selector: parseSelectorList('DIV'), declarations: { color: 'rgb(7, 8, 9)' }, order: 0 },
+    ]);
+    assert.equal(matchSelector(parseSelectorList('DIV'), canonical).matched, true);
+    assert.deepEqual(rgb255(resolver.resolveNode(canonical, { viewport: VP })), [7, 8, 9]);
+  }
+});
+
 test('M74 string-parsed rule selector ASTs are frozen so the prefilter cannot go stale', () => {
   const resolver = new StyleResolver().setRules([
     { selector: '.a', declarations: { color: 'rgb(10, 20, 30)' }, order: 0 },
