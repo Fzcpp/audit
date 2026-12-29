@@ -4,6 +4,7 @@ import { createMockGL, GL_CONSTANTS as GL } from './helpers.mjs';
 import { createFboPool } from '../../src/air-composite/fbo-pool.mjs';
 import { createLayerCompositor } from '../../src/air-composite/group-layer.mjs';
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
+import { readTrackedViewport } from '../../src/air-composite/gl-state-tracker.mjs';
 
 // GL-state tracking regression coverage: composite-pipeline and group-layer
 // seed their snapshot state once per GL context (getParameter/isEnabled) and
@@ -566,5 +567,229 @@ test('gl-state-tracker: applyGroups reuses the tracked snapshot across frames, i
   assertHostState(env, host, 'applyGroups failure rollback');
   assert.equal(queries.count() - beforeFailure, 0, 'applyGroups failure rollback issues zero state queries');
   assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+// Mirrors air-web-boot's M990 letterbox proxy (boot.mjs installGlViewportProxy):
+// un-bypassed default-framebuffer viewport()/scissor() calls are mapped into
+// the letterbox native rect; bypassed calls and non-default framebuffers pass
+// through verbatim. Keeps the same marker properties on the wrappers and on the
+// context, and the same identity-guarded dispose check.
+function installLetterboxProxy(env, mapping) {
+  const gl = env.gl;
+  const originalViewport = gl.viewport;
+  const originalScissor = gl.scissor;
+  const state = {
+    original: originalViewport,
+    originalScissor,
+    gl,
+    bypass: false,
+    wrappedViewport: null,
+    wrappedScissor: null,
+  };
+  const shouldMap = () => {
+    if (state.bypass) return false;
+    let boundFbo;
+    try {
+      boundFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING);
+    } catch {
+      boundFbo = null;
+    }
+    return boundFbo === null || boundFbo === undefined;
+  };
+  const wrappedViewport = function airViewportProxy(x, y, w, h) {
+    if (!shouldMap()) return originalViewport.call(this, x, y, w, h);
+    const [nx, ny, nw, nh] = mapping(Number(x), Number(y), Number(w), Number(h));
+    return originalViewport.call(this, nx, ny, nw, nh);
+  };
+  const wrappedScissor = function airScissorProxy(x, y, w, h) {
+    if (!shouldMap()) return originalScissor.call(this, x, y, w, h);
+    const [nx, ny, nw, nh] = mapping(Number(x), Number(y), Number(w), Number(h));
+    return originalScissor.call(this, nx, ny, nw, nh);
+  };
+  Object.defineProperty(wrappedViewport, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
+  Object.defineProperty(wrappedScissor, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
+  state.wrappedViewport = wrappedViewport;
+  state.wrappedScissor = wrappedScissor;
+  gl.viewport = wrappedViewport;
+  gl.scissor = wrappedScissor;
+  Object.defineProperty(gl, '__airViewportProxyState', { value: state, configurable: true, enumerable: false });
+  Object.defineProperty(gl, '__airScissorProxyState', { value: state, configurable: true, enumerable: false });
+  return {
+    state,
+    withBypass(fn) {
+      const prev = state.bypass;
+      state.bypass = true;
+      try {
+        return fn();
+      } finally {
+        state.bypass = prev;
+      }
+    },
+    restore() {
+      let restored = false;
+      if (typeof gl.viewport === 'function'
+        && gl.viewport.__airViewportProxyState === state
+        && typeof state.original === 'function') {
+        gl.viewport = state.original;
+        restored = true;
+      }
+      if (typeof gl.scissor === 'function'
+        && gl.scissor.__airScissorProxyState === state
+        && typeof state.originalScissor === 'function') {
+        gl.scissor = state.originalScissor;
+        restored = true;
+      }
+      if (gl.__airViewportProxyState === state) delete gl.__airViewportProxyState;
+      if (gl.__airScissorProxyState === state) delete gl.__airScissorProxyState;
+      return restored;
+    },
+  };
+}
+
+test('gl-state-tracker: pre-installed letterbox viewport/scissor proxy keeps applied native state and dispose identity', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  // Default framebuffer bound: the un-bypassed letterbox mapping applies.
+  const host = createHostState(env, {
+    fb: null,
+    viewport: [0, 60, 320, 240],
+    scissorBox: [13, 74, 210, 120],
+  });
+  applyHostState(env, host);
+  const proxy = installLetterboxProxy(env, (x, y, w, h) => [x, y + 60, w, h]);
+  const queries = instrumentStateQueries(env);
+  const pool = createQueryFreePool(env);
+  const comp = createLayerCompositor({ gl: env.gl, fboPool: pool });
+
+  proxy.withBypass(() => {
+    const h = comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] });
+    mutateDuringPass(env, host);
+    comp.endGroup(h);
+  });
+  assertHostState(env, host, 'first group under proxy');
+  assert.equal(env.gl.viewport, proxy.state.wrappedViewport, 'tracker leaves the letterbox proxy wrapper installed');
+  assert.equal(env.gl.scissor, proxy.state.wrappedScissor, 'tracker leaves the scissor proxy wrapper installed');
+  assert.equal(env.gl.viewport.__airViewportProxyState, proxy.state, 'viewport dispose marker intact');
+  assert.equal(env.gl.scissor.__airScissorProxyState, proxy.state, 'scissor dispose marker intact');
+  assert.ok(queries.count() > 0, 'first snapshot seeds tracked state with the proxy installed');
+
+  // Un-bypassed game writes go through the proxy: virtual coords land at the
+  // native rect. The tracker must record the applied native rect, not the args.
+  env.gl.viewport(0, 0, 320, 240);
+  env.gl.scissor(0, 0, 100, 50);
+  assert.deepEqual(env.state.viewport, [0, 60, 320, 240]);
+  assert.deepEqual(env.state.scissorBox, [0, 60, 100, 50]);
+  assert.deepEqual(readTrackedViewport(env.gl), [0, 60, 320, 240], 'tracked viewport reports the applied native rect');
+  const entry = { ...host, scissorBox: [0, 60, 100, 50] };
+
+  const before = queries.count();
+  const isEnabledBefore = queries.isEnabledCalls();
+  const paramsBeforeCycle = new Map(queries.params);
+  proxy.withBypass(() => {
+    const h = comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] });
+    mutateDuringPass(env, host);
+    comp.endGroup(h);
+  });
+  assertHostState(env, entry, 'second group after un-bypassed game write');
+  // Proxy-mode snapshots fall back to getParameter only for the two mapped
+  // fields; every other tracked field stays query-free.
+  const deltas = new Map();
+  for (const [pname, count] of queries.params.entries()) {
+    const delta = count - (paramsBeforeCycle.get(pname) || 0);
+    if (delta > 0) deltas.set(pname, delta);
+  }
+  for (const pname of deltas.keys()) {
+    assert.ok(
+      pname === GL.VIEWPORT || pname === GL.SCISSOR_BOX,
+      `proxy-mode snapshot must not poll parameter 0x${Number(pname).toString(16)}`,
+    );
+  }
+  const delta = queries.count() - before;
+  assert.ok(delta > 0 && delta <= 4, `proxy-mode snapshot queries only the mapped fields (${delta})`);
+  assert.equal(queries.isEnabledCalls() - isEnabledBefore, 0, 'proxy mode never polls isEnabled');
+  assert.ok((deltas.get(GL.VIEWPORT) || 0) > 0, 'VIEWPORT re-read for the snapshot');
+  assert.ok((deltas.get(GL.SCISSOR_BOX) || 0) > 0, 'SCISSOR_BOX re-read for the snapshot');
+
+  // Boot dispose: identity-guarded proxy restore must still succeed.
+  assert.equal(proxy.restore(), true, 'identity-guarded proxy dispose restores the original methods');
+  assert.equal(env.gl.viewport, proxy.state.original, 'original viewport method restored');
+  assert.equal(env.gl.scissor, proxy.state.originalScissor, 'original scissor method restored');
+  assert.equal(env.gl.__airViewportProxyState, undefined, 'viewport context marker cleared');
+  assert.equal(env.gl.__airScissorProxyState, undefined, 'scissor context marker cleared');
+
+  // Once the proxy is gone the tracker wraps the raw methods on the next
+  // snapshot (one-time re-query) and returns to zero state queries.
+  env.gl.viewport(7, 8, 300, 200);
+  env.gl.scissor(9, 10, 90, 40);
+  const beforeAdopt = queries.count();
+  const adopted = comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] });
+  mutateDuringPass(env, entry);
+  comp.endGroup(adopted);
+  const postDisposeEntry = { ...host, viewport: [7, 8, 300, 200], scissorBox: [9, 10, 90, 40] };
+  assertHostState(env, postDisposeEntry, 'group after proxy restore');
+  assert.equal(queries.count() - beforeAdopt, 2, 'proxy restore triggers one-time VIEWPORT/SCISSOR_BOX re-query');
+
+  const beforeSteady = queries.count();
+  const steady = comp.beginGroup({ opacity: 0.5, bounds: [10, 20, 100, 60] });
+  mutateDuringPass(env, postDisposeEntry);
+  comp.endGroup(steady);
+  assertHostState(env, postDisposeEntry, 'steady group after re-adoption');
+  assert.equal(queries.count() - beforeSteady, 0, 'tracking is query-free again after re-adopting the raw methods');
+  assert.equal(pool.getStats().inUse, 0);
+  assert.deepEqual(env.errors, []);
+});
+
+test('gl-state-tracker: letterbox proxy installed on top of tracker wrappers still tracks mapped state and dispose identity', () => {
+  const env = createMockGL({ defaultViewportWidth: 320, defaultViewportHeight: 240 });
+  const host = createHostState(env, {
+    fb: null,
+    viewport: [0, 60, 320, 240],
+    scissorBox: [13, 74, 210, 120],
+  });
+  applyHostState(env, host);
+  const queries = instrumentStateQueries(env);
+  const pipeline = createCompositePipeline({
+    gl: env.gl,
+    layers: [{
+      name: 'mutator',
+      run: () => { mutateDuringPass(env, host, { cull: false }); },
+    }],
+  });
+
+  // Seed the tracker before the proxy exists: it wraps the raw viewport/scissor.
+  assert.equal(pipeline.composite(compositeCtx()).ok, true);
+  assertHostState(env, host, 'seed before proxy install');
+  const seeded = queries.count();
+  assert.ok(seeded > 0);
+
+  // Boot installs the letterbox proxy on top of the tracker wrappers: the
+  // proxy forwards mapped args into the tracker wrapper underneath.
+  const proxy = installLetterboxProxy(env, (x, y, w, h) => [x, y + 60, w, h]);
+  env.gl.viewport(0, 0, 320, 240);
+  env.gl.scissor(0, 0, 100, 50);
+  assert.deepEqual(env.state.viewport, [0, 60, 320, 240]);
+  assert.deepEqual(env.state.scissorBox, [0, 60, 100, 50]);
+  const entry = { ...host, scissorBox: [0, 60, 100, 50] };
+
+  const before = queries.count();
+  proxy.withBypass(() => {
+    assert.equal(pipeline.composite(compositeCtx()).ok, true);
+  });
+  assertHostState(env, entry, 'composite under proxy-over-tracker');
+  assert.equal(queries.count() - before, 0, 'mapped state tracked through the wrapped chain with zero queries');
+  assert.equal(env.gl.viewport.__airViewportProxyState, proxy.state, 'viewport proxy marker intact');
+  assert.equal(env.gl.scissor.__airScissorProxyState, proxy.state, 'scissor proxy marker intact');
+
+  // Dispose restores the tracker wrappers underneath, which keep tracking.
+  assert.equal(proxy.restore(), true, 'identity-guarded proxy dispose restores the underlying wrappers');
+  assert.equal(env.gl.viewport, proxy.state.original, 'tracker viewport wrapper restored');
+  assert.equal(env.gl.scissor, proxy.state.originalScissor, 'tracker scissor wrapper restored');
+  env.gl.viewport(5, 6, 300, 200);
+  env.gl.scissor(7, 8, 90, 40);
+  const postDisposeEntry = { ...host, viewport: [5, 6, 300, 200], scissorBox: [7, 8, 90, 40] };
+  const beforeDisposeFrame = queries.count();
+  assert.equal(pipeline.composite(compositeCtx()).ok, true);
+  assertHostState(env, postDisposeEntry, 'composite after proxy dispose');
+  assert.equal(queries.count() - beforeDisposeFrame, 0, 'zero queries after proxy dispose');
   assert.deepEqual(env.errors, []);
 });

@@ -10,6 +10,12 @@
  *   - the first snapshot seeds the fields once from getParameter/isEnabled;
  *   - state-mutating GL methods on the context are wrapped once per context so
  *     external writers (renderer, Three, host callbacks) keep the cache in sync;
+ *   - pre-installed transform wrappers on viewport/scissor (air-web-boot's
+ *     letterbox proxy, marked `__airViewportProxyState`/`__airScissorProxyState`)
+ *     map caller args before they reach GL: those methods are left unwrapped
+ *     (preserving the proxy and its dispose identity marker) and their two
+ *     fields are read from GL per snapshot; once the proxy is restored the raw
+ *     methods are wrapped and tracking resumes;
  *   - snapshots copy cached values only, never call getParameter per frame;
  *   - contexts whose methods cannot be wrapped (frozen/exotic host objects, no
  *     getParameter) transparently fall back to the previous per-snapshot read.
@@ -112,6 +118,8 @@ function createTrackerState() {
     tracked: false,
     hasGetParameter: false,
     hasIsEnabled: false,
+    proxyViewport: false,
+    proxyScissor: false,
     drawFb: null,
     readFb: null,
     viewport: null,
@@ -131,6 +139,8 @@ function createTrackerState() {
 function readStateFromGL(state, gl) {
   state.hasGetParameter = Boolean(gl && typeof gl.getParameter === 'function');
   state.hasIsEnabled = Boolean(gl && typeof gl.isEnabled === 'function');
+  state.proxyViewport = false;
+  state.proxyScissor = false;
   const texture0 = enumOf(gl, 'TEXTURE0');
   if (!state.hasGetParameter) {
     state.drawFb = null;
@@ -297,10 +307,86 @@ const STATE_MUTATORS = Object.freeze([
   }],
 ]);
 
+const PROXY_FIELDS = Object.freeze([
+  Object.freeze({
+    flag: 'proxyViewport',
+    method: 'viewport',
+    marker: '__airViewportProxyState',
+    pname: 'VIEWPORT',
+    stateKey: 'viewport',
+  }),
+  Object.freeze({
+    flag: 'proxyScissor',
+    method: 'scissor',
+    marker: '__airScissorProxyState',
+    pname: 'SCISSOR_BOX',
+    stateKey: 'scissorBox',
+  }),
+]);
+const PROXY_VIEWPORT_FIELD = PROXY_FIELDS[0];
+const PROXY_FIELD_BY_METHOD = new Map(PROXY_FIELDS.map((field) => [field.method, field]));
+const STATE_MUTATOR_BY_NAME = new Map(STATE_MUTATORS);
+
+// A pre-installed transform wrapper (air-web-boot's M990 letterbox proxy) maps
+// caller args before forwarding to GL, so the raw args are not the applied
+// state. Boot marks its viewport/scissor wrappers and the context with the
+// proxy state object; detect either marker (the scissor wrapper marker is
+// best-effort, hence the state.wrappedScissor fallback).
+function transformProxyInstalled(gl, field) {
+  if (!gl) return false;
+  let fn;
+  try {
+    fn = gl[field.method];
+  } catch {
+    return false;
+  }
+  if (typeof fn !== 'function') return false;
+  try {
+    if (fn[field.marker]) return true;
+  } catch {
+    // Unreadable marker: fall through to the context marker check.
+  }
+  let marker;
+  try {
+    marker = gl[field.marker];
+  } catch {
+    marker = null;
+  }
+  if (!marker || typeof marker !== 'object') return false;
+  try {
+    return marker.wrappedScissor === fn || marker.wrapped === fn;
+  } catch {
+    return false;
+  }
+}
+
+function makeTrackedMutator(gl, state, original, update) {
+  return function trackedGLStateMutator(...args) {
+    const result = original.apply(gl, args);
+    try {
+      update(state, gl, args);
+    } catch {
+      // Cache bookkeeping must never turn a successful GL call into a throw.
+    }
+    return result;
+  };
+}
+
 function installStateWrappers(gl, state) {
   const installed = [];
+  const prevProxyViewport = state.proxyViewport;
+  const prevProxyScissor = state.proxyScissor;
+  state.proxyViewport = false;
+  state.proxyScissor = false;
   try {
     for (const [name, update] of STATE_MUTATORS) {
+      const proxyField = PROXY_FIELD_BY_METHOD.get(name);
+      if (proxyField && transformProxyInstalled(gl, proxyField)) {
+        // Leave the proxy function object (and its dispose marker) intact and
+        // read the applied transform from GL per snapshot instead.
+        state[proxyField.flag] = true;
+        continue;
+      }
       let original;
       try {
         original = gl[name];
@@ -308,15 +394,7 @@ function installStateWrappers(gl, state) {
         continue;
       }
       if (typeof original !== 'function') continue;
-      const wrapped = function trackedGLStateMutator(...args) {
-        const result = original.apply(gl, args);
-        try {
-          update(state, gl, args);
-        } catch {
-          // Cache bookkeeping must never turn a successful GL call into a throw.
-        }
-        return result;
-      };
+      const wrapped = makeTrackedMutator(gl, state, original, update);
       gl[name] = wrapped;
       if (gl[name] !== wrapped) throw new Error('GL state tracker wrapper was not installed');
       installed.push([name, original]);
@@ -330,8 +408,55 @@ function installStateWrappers(gl, state) {
         // Best-effort rollback; snapshots still fall back to raw getParameter reads.
       }
     }
+    state.proxyViewport = prevProxyViewport;
+    state.proxyScissor = prevProxyScissor;
     return false;
   }
+}
+
+function queryQuad(gl, key) {
+  return toQuad(safeGetParameter(gl, enumOf(gl, key)));
+}
+
+// The proxy was restored (boot dispose) and the raw method is back: read the
+// applied value once, then wrap the raw method so later snapshots are query-free
+// again. Returns false (keep querying per snapshot) when wrapping is impossible.
+function tryAdoptTransform(gl, state, field) {
+  if (!state.hasGetParameter || !gl) return false;
+  let original;
+  try {
+    original = gl[field.method];
+  } catch {
+    return false;
+  }
+  if (typeof original !== 'function') return false;
+  const update = STATE_MUTATOR_BY_NAME.get(field.method);
+  if (!update) return false;
+  const value = queryQuad(gl, field.pname);
+  const wrapped = makeTrackedMutator(gl, state, original, update);
+  try {
+    gl[field.method] = wrapped;
+    if (gl[field.method] !== wrapped) {
+      gl[field.method] = original;
+      return false;
+    }
+  } catch {
+    try {
+      if (gl[field.method] === wrapped) gl[field.method] = original;
+    } catch {
+      // Best-effort rollback; snapshots keep querying this field.
+    }
+    return false;
+  }
+  state[field.stateKey] = value;
+  state[field.flag] = false;
+  return true;
+}
+
+function refreshProxiedTransform(gl, state, field) {
+  if (!state[field.flag]) return;
+  if (!transformProxyInstalled(gl, field) && tryAdoptTransform(gl, state, field)) return;
+  state[field.stateKey] = queryQuad(gl, field.pname);
 }
 
 const TRACKERS = new WeakMap();
@@ -390,6 +515,7 @@ function capsFor(state, gl, names, present) {
 }
 
 function baseSnapshotFields(gl, state) {
+  for (const field of PROXY_FIELDS) refreshProxiedTransform(gl, state, field);
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = state.activeTex === undefined ? texture0 : state.activeTex;
   const unit0Binding = bindingForUnit(gl, state, texture0);
@@ -483,6 +609,7 @@ export function snapshotLayerCompositorGLState(gl) {
 
 export function readTrackedViewport(gl) {
   const state = ensureState(gl);
+  refreshProxiedTransform(gl, state, PROXY_VIEWPORT_FIELD);
   return state.viewport ? state.viewport.slice() : null;
 }
 
