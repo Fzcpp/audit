@@ -85,7 +85,7 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 - **愿景（ADR-030）**：持久 Rust 核心（`vnode/style/layout/render-plan` 常驻 wasm 线性内存）+ 零拷贝 typed-array ABI；JS 只留不可回避的宿主薄壳（WebGL2 `gl.*` 与 GLSL 编译、canvas 文字栅格、`wx.*`/DOM/事件/网络/FS 桥、游戏可见的最小 `VirtualDocument` 对象层）。新增引擎计算默认 Rust crate + wasm，禁止在 JS 重复实现同一计算。
 - **双端同核心（ADR-028）**：微信小游戏合集（普通分包）为最终交付与正式验收平台，以 L4 真机为准；浏览器为同核心一等宿主与日常主工作流（含像素/性能先行门），两端均不用浏览器 DOM 排版显示，像素都画进 `<canvas>` WebGL2。
 - **迁移纪律**：按真实 Chrome profiling 量热点、每步跑 parity/像素/性能/冷启门再切；不承诺 wasm 一定更小（`.wasm.br` + 胶水 vs minified JS + br 须双口径实测）；不做一次性全量重写；每个硬切 PR 同删被替代 JS 实现（蓝图 §1.2「不留双轨开关」），回滚靠 `git revert`。
-- **当前诚实基线**【代码实证】：布局 wasm 790,805 B / 37 exports / 0 imports；FontShaper wasm 176,642 B / 18 exports / 0 imports；引擎 bundle 4,017,320 B / 93 modules（仅官方硬限：主包 4 MiB / 总包 30 MiB / 独立分包 4 MiB，ADR-029）；全量 `node --test` 13,791 tests / 13,776 pass / 15 skipped / 0 fail（§0.1b 口径）。**没有任何 `windowValid=true` 正式窗证据表明当前引擎比原版 DOM 快；M1/M2 正式硬门未通过。**
+- **当前诚实基线**【代码实证】：布局 wasm 本 Tower 基线（`9173dc54`）为 813,246 B / 37 exports / 0 imports（`Fzcpp/audit main` wave3 坐标为 §0.1b 的 790,805 B / 37 exports，#273 后、M2 布局收尾前合入，两坐标均保留不混写）；FontShaper wasm 176,642 B / 18 exports / 0 imports（两坐标一致）；引擎 bundle 4,017,320 B / 93 modules（仅官方硬限：主包 4 MiB / 总包 30 MiB / 独立分包 4 MiB，ADR-029）；全量 `node --test` 13,791 tests / 13,776 pass / 15 skipped / 0 fail（§0.1b 口径）。**没有任何 `windowValid=true` 正式窗证据表明当前引擎比原版 DOM 快；M1/M2 正式硬门未通过。**
 
 #### 0.7.2 性能路线（顺序即优先级，按热点迁移，不按文件大小）
 
@@ -103,7 +103,7 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 
 **M8 — Rust style/cascade 内核设计（merged survey，报告 `20261229-survey-style-rust-tower-survey-summary.md`）**：
 
-- 现行 JS 样式链：`resolver.mjs`（8,072 行，`computeElementEntry` :5058、`resolveTree` :7233、`resolveDirty` :7847、`expandDirty` :7643）+ `selector.mjs`（`matchSelector` :1631）+ `style-record-v2-emit.mjs`（`buildStyleRecordV2FromResolved` :1980 双发 v1+v2）+ `values.mjs`（6,053 行正典解析器）。
+- 现行 JS 样式链：`resolver.mjs`（8,072 行，`computeElementEntry` :5058、`resolveTree` :7233、`resolveDirty` :7847、`expandDirty` :7643）+ `selector.mjs`（`matchSelector` :1631）+ `style-record-v2-emit.mjs`（`buildStyleRecordV2FromResolved` :1980 双发 v1+v2）+ `values.mjs`（6,469 行正典解析器，基线 `9173dc54` 实测）。
 - 纯 Node 合成探针（526 节点 / 12 规则，非浏览器、非正式窗）：冷全量 `resolveTree` 约 237–256 ms，暖缓存命中约 32–56 ms，单叶 `resolveDirty` 约 0.93–1.0 ms，`matchSelector` 约 1.23µs/规则次（12 规则时约占冷计算 3%，规则数增大时按 O(节点×规则) 线性增长——现行无 bucket 索引，APR1 的 `selectorBuckets` 解出但未用）。
 - 设计结论：新增 `air_style_*` ABI（同 crate `audit-layout-kernel` 单 wasm、0 imports、共享内存，layout 行在 wasm 内直读 style 行零拷贝）；规则原生吃 APR1 v1 字节；DOM 快照 SoA + 串池 intern；bucket 索引选择器匹配；Rust 级联 + v2 128 字行 + 12 类 side 表；增量 mutation ops + dirty 扇出与 JS `expandDirty` 同语义。首个 PoC 切片 = 全树 resolve parity（对 JS resolver 逐节点深等 + 两次运行逐字节确定性 + 变异负例有牙），不接运行链、不删 JS；第二切片增量 dirty；第三切片 facade 硬切并删 JS 级联/发射。收益数字只给 Node ABBA 预期区间并标注【估算/推断】，明确禁止换算成浏览器时延。
 - 附带发现三条：v2 paint 枚举字 86–88/107 有声明有解码无发射（M6 合入后是否已补齐须以 M6 合入树为准，本节不重断言）；`docs/00` §0.1 过渡期行曾滞后（本节 §0.7 与 §0.1b 已是现行口径）；APR1 `selectorBuckets` 未被 resolver 使用。
