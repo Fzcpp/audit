@@ -6,7 +6,8 @@
  * shared memory identity), capability-gated binding construction for the four
  * namespaces (layout/style/render/font), M113/M114 injection payload shapes
  * verified against the real dist wasm artifacts and their adapters, M103
- * session registries, M104 shared arena wiring, and fail-closed missing
+ * session registries, non-allocating rust-owned arena metadata (M169: JS
+ * never bump-allocates over core.memory), and fail-closed missing
  * export / ABI / memory / option errors.
  */
 
@@ -15,6 +16,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
+  CORE_BOOTSTRAP_ARENA_OWNER,
+  CORE_BOOTSTRAP_ARENA_SOURCE,
   CORE_BOOTSTRAP_ERROR as E,
   CORE_BOOTSTRAP_NAMESPACES,
   CORE_BOOTSTRAP_SCHEMA,
@@ -23,6 +26,7 @@ import {
   bootstrapCore,
   validateBootstrapCore,
 } from '../../src/air-kernel-core/core-bootstrap.mjs';
+import { SharedArena } from '../../src/air-kernel-core/shared-arena.mjs';
 import {
   CORE_CAP,
   CORE_KNOWN_MASK,
@@ -227,9 +231,19 @@ test('M133 real unified audit-core (capabilities 0x7e, 112 exports) validates wi
     E.CAPABILITIES_MISMATCH,
     (err) => err.capabilities === 0 && err.probeCapabilities === 0x7e,
   );
+  // M169: arena is non-allocating rust-owned metadata, never a raw JS
+  // SharedArena bump allocator over core.memory (offset 0 / __heap_base).
+  assert.equal(boot.arena, boot.rustOwnedArena);
+  assert.equal(boot.arena.source, 'rust-owned');
+  assert.equal(boot.arena.owner, 'rust');
+  assert.equal(boot.arena.jsAllocates, false);
+  assert.equal(boot.arena.memory, real.memory);
   assert.equal(boot.arena.bufferByteLength, real.memory.buffer.byteLength);
-  const reservation = boot.arena.reserve(16, { align: 4 });
-  assert.equal(reservation.byteLength, 16);
+  assert.equal(boot.arena.capacityBytes, real.memory.buffer.byteLength);
+  assert.ok(Object.isFrozen(boot.arena));
+  assert.ok(!(boot.arena instanceof SharedArena));
+  assert.equal(typeof boot.arena.reserve, 'undefined');
+  assert.equal(typeof boot.arena.allocU8, 'undefined');
 });
 
 test('M133 mock capabilities-0 skeleton core still validates with no bindings and fails closed on require', () => {
@@ -864,12 +878,33 @@ test('M118 source stays browser/wx-safe: LF, no node: imports, no default switch
     assert.doesNotMatch(executable, new RegExp(`\\b${token}\\b`));
   }
   const imports = [...raw.matchAll(/^import[\s\S]*?from\s+'([^']+)'/gm)].map((match) => match[1]);
-  assert.ok(imports.length >= 4);
+  assert.ok(imports.length >= 3);
   for (const spec of imports) {
     assert.ok(spec.startsWith('./'), `unexpected import ${spec}`);
     assert.ok(
-      ['./capability-router.mjs', './core-loader.mjs', './session-lifecycle.mjs', './shared-arena.mjs'].includes(spec),
+      ['./capability-router.mjs', './core-loader.mjs', './session-lifecycle.mjs'].includes(spec),
       `unexpected import ${spec}`,
     );
   }
+  // M169: no raw JS bump allocator over core.memory anywhere in the source
+  // (executable code or comments): createSharedArena / SharedArena / offset-0
+  // cursor must stay out of core-bootstrap entirely.
+  assert.doesNotMatch(raw, /\bcreateSharedArena\b/);
+  assert.doesNotMatch(raw, /\bSharedArena\b/);
+  assert.doesNotMatch(executable, /\bcreateSharedArena\s*\(/);
+});
+
+test('M169 bootstrapCore never allocates over core.memory: wasm bytes untouched after bootstrap', () => {
+  const real = loadWasmExports(WASM_URLS.core);
+  const before = new Uint8Array(real.memory.buffer).slice(0, 4096);
+  const boot = bootstrapCore({ exports: real, memory: real.memory, capabilities: 0x7e });
+  assert.equal(boot.arena.source, CORE_BOOTSTRAP_ARENA_SOURCE);
+  assert.equal(CORE_BOOTSTRAP_ARENA_SOURCE, 'rust-owned');
+  assert.equal(CORE_BOOTSTRAP_ARENA_OWNER, 'rust');
+  assert.equal(boot.rustOwnedArena.jsAllocates, false);
+  assert.deepEqual(new Uint8Array(real.memory.buffer).slice(0, 4096), before);
+  // describe() stays truthful without inventing a JS arena.
+  const summary = boot.describe();
+  assert.equal(summary.capabilities, 0x7e);
+  assert.equal(summary.schema, CORE_BOOTSTRAP_SCHEMA);
 });

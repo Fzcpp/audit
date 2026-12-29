@@ -35,8 +35,15 @@
  *
  * M103/M104 wiring: `namespaces.<ns>.sessions` is the namespace's
  * `createSessionLifecycle` registry (layout/style/render; font is a single
- * process-global engine with no session handle) and `arena` is a
- * `SharedArena` over the shared memory.
+ * process-global engine with no session handle). The top-level `arena`
+ * (alias `rustOwnedArena`) is deliberately non-allocating metadata only
+ * (`source: 'rust-owned'`, `owner: 'rust'`, `jsAllocates: false`, live
+ * `capacityBytes` / `bufferByteLength`): the canonical allocator is the
+ * Rust-owned CoreArena inside `audit_core.wasm`
+ * (`crates/audit-core/src/arena.rs`), so JS must never bump-allocate over
+ * `core.memory` — offset 0 is wasm static data and `__heap_base` is the
+ * Rust heap, both of which a JS shared-arena cursor starting at 0 would
+ * overwrite.
  *
  * Pure JS: imports only sibling `air-kernel-core` modules, no `node:`
  * built-ins, no DOM/host globals, no dynamic code generation, LF endings.
@@ -57,7 +64,6 @@ import {
   CORE_NAMESPACE_EXPORTS,
 } from './core-loader.mjs';
 import { createSessionLifecycle } from './session-lifecycle.mjs';
-import { createSharedArena } from './shared-arena.mjs';
 
 export const CORE_BOOTSTRAP_SCHEMA = 'air-kernel-core-bootstrap/1';
 export const CORE_BOOTSTRAP_NAMESPACES = CORE_NAMESPACES;
@@ -115,9 +121,44 @@ export const CORE_BOOTSTRAP_ERROR = Object.freeze({
   NAMESPACE_ABI_PROBE_FAILED: 'CORE_BOOTSTRAP_NAMESPACE_ABI_PROBE_FAILED',
   NAMESPACE_ABI_VERSION_MISMATCH: 'CORE_BOOTSTRAP_NAMESPACE_ABI_VERSION_MISMATCH',
   SESSION_INVALID: 'CORE_BOOTSTRAP_SESSION_INVALID',
-  ARENA_INVALID: 'CORE_BOOTSTRAP_ARENA_INVALID',
   BINDING_UNAVAILABLE: 'CORE_BOOTSTRAP_BINDING_UNAVAILABLE',
 });
+
+/**
+ * Non-allocating arena metadata: the canonical allocator is the Rust-owned
+ * CoreArena (`crates/audit-core/src/arena.rs`) inside the unified core, so
+ * this module never builds a JS bump allocator over `core.memory`.
+ * Frozen metadata reports the live backing capacity (re-read
+ * from `memory.buffer.byteLength` on every access, because `memory.grow`
+ * detaches the old buffer and grows the new one) and explicitly forbids JS
+ * allocation over wasm memory.
+ */
+export const CORE_BOOTSTRAP_ARENA_SOURCE = 'rust-owned';
+export const CORE_BOOTSTRAP_ARENA_OWNER = 'rust';
+
+function buildRustOwnedArenaMetadata(memory) {
+  const metadata = {
+    source: CORE_BOOTSTRAP_ARENA_SOURCE,
+    owner: CORE_BOOTSTRAP_ARENA_OWNER,
+    jsAllocates: false,
+    memory,
+  };
+  Object.defineProperties(metadata, {
+    capacityBytes: {
+      enumerable: true,
+      get() {
+        return memory.buffer.byteLength;
+      },
+    },
+    bufferByteLength: {
+      enumerable: true,
+      get() {
+        return memory.buffer.byteLength;
+      },
+    },
+  });
+  return Object.freeze(metadata);
+}
 
 const FLATTENED_DETAIL_KEYS = Object.freeze([
   'namespace',
@@ -674,16 +715,10 @@ export function bootstrapCore(core, options) {
     }
   }
 
-  let arena;
-  try {
-    arena = createSharedArena(memory);
-  } catch (error) {
-    fail(
-      CORE_BOOTSTRAP_ERROR.ARENA_INVALID,
-      `core-bootstrap: shared arena could not be created over core.memory: ${errorMessage(error)}`,
-      { cause: error, source: error && error.code },
-    );
-  }
+  // Non-allocating metadata only: the Rust-owned CoreArena is canonical, so
+  // JS never bump-allocates over core.memory (offset 0 / __heap_base).
+  const rustOwnedArena = buildRustOwnedArenaMetadata(memory);
+  const arena = rustOwnedArena;
 
   const capabilitiesInfo = describeCapabilities(mask);
   const namespaceKeys = CORE_NAMESPACES.slice();
@@ -696,6 +731,7 @@ export function bootstrapCore(core, options) {
     capabilities: mask,
     capabilitiesInfo,
     arena,
+    rustOwnedArena,
     namespaces,
     bindings,
     canUse(namespace) {

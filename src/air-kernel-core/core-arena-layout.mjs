@@ -4,10 +4,22 @@
  * (`font` / `style` / `layout` / `render`, cf. `capability-router.mjs`).
  *
  * This module is the JS half of the M112 CoreArena design
- * (`docs/13-P6-PERSISTENT-CORE.md` §7, `docs/14-*` §5): one shared linear
+ * (`docs/13-P6-PERSISTENT-CORE.md` §7,
+ * `docs/14-P6-SIDETABLE-METRICS-DESIGN.md` §5): one shared linear
  * memory, one deterministic slot table, every namespace staging its inputs
  * in its own slot. It performs no I/O and imports only `./shared-arena.mjs`
  * (no `node:` built-ins), so it is safe for browser, Node and wx bundles.
+ *
+ * Ownership boundary (M169): the canonical allocator is the Rust-owned
+ * CoreArena inside `audit_core.wasm` (`crates/audit-core/src/arena.rs`).
+ * This JS layout layer must never allocate over `core.memory` of the
+ * loaded unified core — offset 0 holds wasm static data and
+ * `__heap_base` (~1,140,752) starts the Rust heap, so a JS bump cursor
+ * starting at 0 would overwrite both. A `CoreArenaLayout` may only wrap a
+ * caller-owned `SharedArena` or a caller-owned raw buffer/memory that is
+ * not the unified core's memory; `core-bootstrap.mjs` exposes only
+ * non-allocating rust-owned metadata and never hands this layout a core
+ * memory to allocate from.
  *
  * Slot table (deterministic):
  * - Slots are allocated lazily, in first-`ensure` order, from the arena's
