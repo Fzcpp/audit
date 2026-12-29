@@ -1031,9 +1031,11 @@ function combinedShadowsRow(boxLayers, textLayers) {
   };
 }
 
-function transformRowFromResolved(resolved, boxExtras, ctx) {
+function transformRowFromResolved(resolved, computedBox, ctx) {
   const record = resolved.transformRecord;
-  const origin = boxExtras && boxExtras.transformOrigin ? boxExtras.transformOrigin : null;
+  const origin = computedBox && computedBox.relevant !== false && computedBox.transformOrigin
+    ? computedBox.transformOrigin
+    : null;
   if (record === null && origin === null) return null;
   let matrix;
   let translatePercentX = 0;
@@ -1438,14 +1440,16 @@ function layerValue(list, index, fallback) {
 
 function buildBackgroundLayersRow(resolved, layers, state, tables, layerImageIds, ctx) {
   if (!Array.isArray(layers) || layers.length === 0) return { rowId: 0, gradientIds: [], imageIds: [] };
-  const boxExtras = resolved.boxExtras;
+  const computedBox = resolved.computedBox;
   const sizeList = normalizeBackgroundSizeLayers(resolved);
   const positionList = normalizeBackgroundPositionLayers(resolved);
   const repeatList = splitCssList(resolved.background && typeof resolved.background.repeat === 'string' ? resolved.background.repeat : '');
   const clipRawList = splitCssList(resolved.background && typeof resolved.background.clip === 'string' ? resolved.background.clip : '');
   const originList = splitCssList(resolved.background && typeof resolved.background.origin === 'string' ? resolved.background.origin : '');
   const attachmentList = splitCssList(resolved.background && typeof resolved.background.attachment === 'string' ? resolved.background.attachment : '');
-  const boxClipFallback = boxExtras && typeof boxExtras.backgroundClip === 'string' ? boxExtras.backgroundClip : 'border-box';
+  const boxClipFallback = computedBox && computedBox.relevant !== false && typeof computedBox.backgroundClip === 'string'
+    ? computedBox.backgroundClip
+    : 'border-box';
 
   const gradientIds = [];
   const imageIds = [];
@@ -2043,10 +2047,11 @@ function whiteSpaceCode(keyword, label) {
 }
 
 function textExtrasRowFromResolved(resolved, state, fallbackWhiteSpace, flexBasisInfo) {
-  const boxExtras = resolved.boxExtras;
+  const computedBox = resolved.computedBox;
+  const boxPresent = computedBox !== null && computedBox !== undefined && computedBox.relevant !== false;
   const flexKind = flexBasisInfo && flexBasisInfo.kind !== SIDE_V2_FLEX_BASIS_KIND.unset ? flexBasisInfo.kind : 0;
-  if (boxExtras === null && (resolved.fontFamily === null || resolved.fontFamily === undefined) && flexKind === 0) return null;
-  const extras = boxExtras || {};
+  if (!boxPresent && (resolved.fontFamily === null || resolved.fontFamily === undefined) && flexKind === 0) return null;
+  const extras = boxPresent ? computedBox : {};
   const stroke = extras.textStroke && typeof extras.textStroke === 'object' ? extras.textStroke : null;
   const fill = Array.isArray(extras.textFillColor) ? extras.textFillColor : null;
   const fvn = Array.isArray(extras.fontVariantNumeric) ? extras.fontVariantNumeric : ['normal'];
@@ -2329,8 +2334,10 @@ function buildLayoutFields(resolved, ctx) {
   fields.textAlign = optionalEnumKeyword(STYLE_V2_ENUM.textAlign, textAlign, 'textAlign');
 
   const legacyWhiteSpace = legacyEnumName(LEGACY_WHITE_SPACE, u32(STYLE_U32.WHITE_SPACE), 'white-space');
-  const computedWhiteSpace = resolved.boxExtras && typeof resolved.boxExtras.whiteSpace === 'string'
-    ? resolved.boxExtras.whiteSpace
+  const computedWhiteSpace = resolved.computedBox
+    && resolved.computedBox.relevant !== false
+    && typeof resolved.computedBox.whiteSpace === 'string'
+    ? resolved.computedBox.whiteSpace
     : legacyWhiteSpace;
   fields.whiteSpace = optionalEnumKeyword(STYLE_V2_ENUM.whiteSpace, computedWhiteSpace, 'whiteSpace');
 
@@ -2379,7 +2386,7 @@ function buildLayoutFields(resolved, ctx) {
  * output; no strings are copied into the record):
  *   {
  *     record,            // legacy 80-word StyleRecord view (f32/u32/i32)
- *     boxExtras,         // getBoxExtras(node) | null
+ *     computedBox,       // resolver computed box side channel (M240) | null
  *     gridStyle,         // getGridStyle(node) | null
  *     tableStyle,        // getTableStyle(node) | null
  *     flexBasis,         // getFlexBasis(node) | null
@@ -2424,7 +2431,8 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   }
   const tables = ctx.tables;
   const state = tablesState(tables);
-  const boxExtras = resolved.boxExtras === undefined ? null : resolved.boxExtras;
+  const computedBox = resolved.computedBox === undefined ? null : resolved.computedBox;
+  const boxPresent = computedBox !== null && computedBox.relevant !== false;
   const refs = {};
 
   const { fields, computedWhiteSpace, flexBasisInfo, displayKeyword } = buildLayoutFields(resolved, ctx);
@@ -2448,23 +2456,23 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   }
 
   // transforms (word 110)
-  const transformRow = transformRowFromResolved(resolved, boxExtras, ctx);
+  const transformRow = transformRowFromResolved(resolved, computedBox, ctx);
   if (transformRow !== null) refs.transforms = internSideRow(tables, 'transforms', transformRow);
   const transformPctFlags = transformRow !== null ? rev1TransformPctFlagsFromRow(transformRow) : 0;
 
   // clipShapes (word 111)
-  if (boxExtras && boxExtras.clipPath !== null && boxExtras.clipPath !== undefined) {
-    const clipRow = clipShapeRowFromPath(boxExtras.clipPath, resolved, ctx);
+  if (boxPresent && computedBox.clipPath !== null && computedBox.clipPath !== undefined) {
+    const clipRow = clipShapeRowFromPath(computedBox.clipPath, resolved, ctx);
     refs.clipShapes = internSideRow(tables, 'clipShapes', clipRow);
   }
 
   // filters / backdropFilters (words 112, 113)
-  if (boxExtras && Array.isArray(boxExtras.filter) && boxExtras.filter.length > 0) {
-    const row = filterRowFromChain(boxExtras.filter, state, 'filter');
+  if (boxPresent && Array.isArray(computedBox.filter) && computedBox.filter.length > 0) {
+    const row = filterRowFromChain(computedBox.filter, state, 'filter');
     refs.filters = internSideRow(tables, 'filters', row);
   }
-  if (boxExtras && Array.isArray(boxExtras.backdropFilter) && boxExtras.backdropFilter.length > 0) {
-    const row = filterRowFromChain(boxExtras.backdropFilter, state, 'backdropFilter');
+  if (boxPresent && Array.isArray(computedBox.backdropFilter) && computedBox.backdropFilter.length > 0) {
+    const row = filterRowFromChain(computedBox.backdropFilter, state, 'backdropFilter');
     refs.backdropFilters = internSideRow(tables, 'backdropFilters', row);
   }
 
@@ -2476,9 +2484,9 @@ export function buildStyleRecordV2FromResolved(resolved, context) {
   const layerImageIds = layers ? new Array(layers.length).fill(0) : [];
   const singleUrl = typeof resolved.image === 'string' ? resolved.image : null;
   let imagesWordId = 0;
-  if (boxExtras !== null || singleUrl !== null) {
-    const fitCode = boxExtras !== null ? objectFitCode(boxExtras.objectFit) : SIDE_V2_OBJECT_FIT.unset;
-    const pos = boxExtras !== null ? objectPositionAxes(boxExtras.objectPosition, resolved, ctx) : { x: unsetAxis(), y: unsetAxis() };
+  if (boxPresent || singleUrl !== null) {
+    const fitCode = boxPresent ? objectFitCode(computedBox.objectFit) : SIDE_V2_OBJECT_FIT.unset;
+    const pos = boxPresent ? objectPositionAxes(computedBox.objectPosition, resolved, ctx) : { x: unsetAxis(), y: unsetAxis() };
     const row = {
       resourceId: singleUrl !== null ? internId(state.resources, singleUrl, 'image') : 0,
       intrinsicWidth: 0,
@@ -2645,7 +2653,7 @@ export function emitStyleRecordV2ForNode(resolver, node, options = {}) {
     : null;
   const resolved = {
     record,
-    boxExtras: resolver.getBoxExtras(node, pseudoElement),
+    computedBox: entry ? entry.computedBox : null,
     gridStyle: resolver.getGridStyle(node, pseudoElement),
     tableStyle: resolver.getTableStyle(node, pseudoElement),
     flexBasis: resolver.getFlexBasis(node, pseudoElement),

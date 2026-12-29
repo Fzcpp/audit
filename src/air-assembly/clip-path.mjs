@@ -1149,6 +1149,10 @@ function resolveClipPathWithRefBox(clipPath, box, ctx) {
  * verbatim. Records without a clip-path, or whose clip-path cannot fully
  * resolve against `box`, are returned unchanged (by reference). Never
  * throws and never mutates the input.
+ * M240: resolvedClipPath/clipBox are the explicit clip geometry computed
+ * channel (validateClipGeometryRecord), not BoxExtras contract fields; the
+ * runtime provider still stamps them onto the provider record, and
+ * render-plan reads them from explicit style fields / raw extras.
  *
  * @param {*} extras box-extras record (or null / non-object)
  * @param {*} box laid-out border box of the clipped element

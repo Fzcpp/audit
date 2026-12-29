@@ -145,6 +145,14 @@
  * fontVariantNumeric, animation, transition, textStroke }`): `buildRenderPlan` accepts an optional `boxExtrasOf(node)` (alias
  * `getBoxExtras`) provider, called at most once per node per plan. The record feeds
  * `normalizeStyle(raw, sideTables, extras)`:
+ *   - `resolvedClipPath` / `clipBox` (M240): layout-box derived clip geometry left the BoxExtras
+ *     contract (`BOX_EXTRAS_FIELDS` / `validateBoxExtrasRecord`). The runtime provider
+ *     (`attachResolvedClipPath`) still stamps them onto the extras record, and plain styles may carry
+ *     them explicitly (`style.resolvedClipPath` / `style.clipBox`); `mergeBoxExtrasFields` reads the
+ *     computed pair from the explicit style fields first, then raw extras objects, and
+ *     `normalizeBoxExtras` no longer emits them. The explicit normalized-style fields
+ *     (`style.resolvedClipPath` / `style.clipBox`) remain the sole consumer channel; orphan geometry
+ *     (no symbolic clip) is cleared here as before. Contract: `validateClipGeometryRecord`.
  *   - `fontStyle` / `whiteSpace` / `wordBreak` / `overflowWrap` (M819/M184): normalized keyword strings
  *     carried on plain and StyleRecord normalized styles. On the StyleRecord path the v2 `textExtras`
  *     row owns them when present+decoded (`whiteSpace` preserves `break-spaces`, which the frozen
@@ -310,9 +318,9 @@
  * `objectFit` / `objectPosition`) and the `textExtras` row (word 117: `textStroke`, `textFillColor`,
  * `fontVariantNumeric`, `fontStyle`, `whiteSpace` incl. `break-spaces`, `wordBreak`, `overflowWrap`):
  * a present+decoded row skips those BoxExtras fields, while an absent (word 0) or undecodable row
- * falls back to extras. Unrepresented fields stay on the legacy path (clip-path resolved
- * geometry, textOverflow/decoration/selection, mix-blend/isolation, backgroundClip, textGradient,
- * radial gradients with authored descriptor, conic gradients). A v2-only input (no extras record at
+ * falls back to extras. Unrepresented fields stay on the legacy path (textOverflow/decoration/selection, mix-blend/isolation,
+ * backgroundClip, textGradient, radial gradients with authored descriptor, conic gradients, and the
+ * M240 explicit clip-geometry computed channel `resolvedClipPath`/`clipBox`). A v2-only input (no extras record at
  * all) trusts a present row as the sole source. `buildRenderPlan` also accepts optional
  * `styleRecordV2Of(node, pseudo)` and `styleRecordV2SideTables` (or `sideTablesV2`) inputs and reads
  * the resolver-stamped `node.styleRecordV2` when no provider is given; explicit `boxExtrasOf` /
@@ -6525,9 +6533,11 @@ export function createTransitionRegistry(options = {}) {
 }
 
 /**
- * Pure: normalize one `resolver.getBoxExtras(node)` side record into cloned, defaulted fields
+ * Pure: normalize one `resolver.getBoxExtras(node)` side record into cloned, defaulted BoxExtras fields
  * (`{ objectFit, objectPosition, clipPath, filter, backdropFilter, fontVariantNumeric, animation, transition, textStroke, transformOrigin }`).
  * Returns null for non-objects. Invalid object-fit values become null; non-array filter chains become [].
+ * M240: `resolvedClipPath` / `clipBox` are no longer BoxExtras contract fields and are not emitted here;
+ * `mergeBoxExtrasFields` reads the computed clip-geometry channel from explicit style fields / raw extras.
  */
 const BACKGROUND_CLIP_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
 
@@ -6583,8 +6593,6 @@ export function normalizeBoxExtras(raw, options) {
       ? null
       : (objectPositionRaw !== undefined && objectPositionRaw !== null ? cloneExtraValue(objectPositionRaw) : null),
     clipPath: !skipClipPath && raw.clipPath && typeof raw.clipPath === 'object' && !Array.isArray(raw.clipPath) ? cloneExtraValue(raw.clipPath) : null,
-    resolvedClipPath: raw.resolvedClipPath && typeof raw.resolvedClipPath === 'object' && !Array.isArray(raw.resolvedClipPath) ? cloneExtraValue(raw.resolvedClipPath) : null,
-    clipBox: raw.clipBox && typeof raw.clipBox === 'object' && !Array.isArray(raw.clipBox) ? cloneExtraValue(raw.clipBox) : null,
     filter: skipFilter ? [] : normalizeFilterChain(raw.filter),
     backdropFilter: skipBackdropFilter ? [] : normalizeFilterChain(raw.backdropFilter !== undefined ? raw.backdropFilter : raw.backdrop_filter),
     fontVariantNumeric: skipFontVariantNumeric
@@ -6672,11 +6680,27 @@ function mergeBoxExtrasFields(explicit, extras, options) {
   if (box && box.backdropFilter.length > 0) backdropBlur = backdropBlurFromFilterChain(box.backdropFilter);
   let clipPath = explicit.clipPath !== undefined ? explicit.clipPath : null;
   if (clipPath === null && box && box.clipPath !== null) clipPath = box.clipPath;
-  // M745: resolved geometry only rides along with a symbolic clip it covers.
+  // M745/M240: resolved geometry only rides along with a symbolic clip it covers. It left the
+  // BoxExtras contract (computed channel): read the explicit normalized-style fields first, then
+  // the raw extras record the runtime clip-resolution provider stamps (cloned like textGradient).
   let resolvedClipPath = explicit.resolvedClipPath !== undefined ? explicit.resolvedClipPath : null;
-  if (resolvedClipPath === null && box && box.resolvedClipPath !== null) resolvedClipPath = box.resolvedClipPath;
+  if (resolvedClipPath === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+    try {
+      const rawResolved = extras.resolvedClipPath;
+      if (rawResolved && typeof rawResolved === 'object' && !Array.isArray(rawResolved)) resolvedClipPath = cloneExtraValue(rawResolved);
+    } catch (_resolvedClipError) {
+      resolvedClipPath = null;
+    }
+  }
   let clipBox = explicit.clipBox !== undefined ? explicit.clipBox : null;
-  if (clipBox === null && box && box.clipBox !== null) clipBox = box.clipBox;
+  if (clipBox === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+    try {
+      const rawClipBox = extras.clipBox;
+      if (rawClipBox && typeof rawClipBox === 'object' && !Array.isArray(rawClipBox)) clipBox = cloneExtraValue(rawClipBox);
+    } catch (_clipBoxError) {
+      clipBox = null;
+    }
+  }
   if (!skipClipPath && (clipPath === null || resolvedClipPath === null)) { resolvedClipPath = null; clipBox = null; }
   let filter = explicit.filter !== undefined ? explicit.filter : null;
   if (filter === null && box) filter = box.filter;

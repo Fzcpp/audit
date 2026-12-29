@@ -1,15 +1,18 @@
-// M858: table style side table (tableLayout / borderCollapse /
+// M858 + M240: table style side table (tableLayout / borderCollapse /
 // borderSpacing / captionSide / emptyCells) and background size/position
-// token validators on BoxExtras, mirroring the real producers:
+// token validators, mirroring the real producers:
 // - air-vnode style-grammar.mjs keyword/length grammars + the
 //   CSSStyleDeclaration longhand store (author strings kept verbatim);
-// - air-style values.mjs parseLength grammar for length tokens;
-// - air-assembly background-layers / air-runtime normalizeBoxExtras
-//   channels stay untouched: absent fields validate, and the seven new
-//   fields drop through normalizeBoxExtras (no consumer invented here).
-// Mutation teeth: dropping a BOX_EXTRAS_FIELDS entry or a per-field check
-// turns the self-check / rejection tests red; dropping the CSSStyleDeclaration
-// parity pins turns the producer test red.
+// - air-style values.mjs parseLength grammar for length tokens.
+// M240 retires the seven names from BOX_EXTRAS_FIELDS: the table record is
+// validated through validateTableStyleRecord (resolver getTableStyle / v2
+// tableStyles row), the background tokens through validateBackgroundSizeRecord
+// / validateBackgroundPositionRecord (per-layer backgroundLayers row), strict
+// BoxExtras validation rejects all seven as unknown retired fields, and
+// normalizeBoxExtras never emits them. Mutation teeth: re-declaring a retired
+// name, dropping a per-field check or a canonical check turns the self-check /
+// rejection tests red; dropping the CSSStyleDeclaration parity pins turns the
+// producer test red.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -20,6 +23,7 @@ import {
   BOX_EXTRAS_FIELDS,
   CAPTION_SIDE_KEYWORDS,
   EMPTY_CELLS_KEYWORDS,
+  RETIRED_BOX_EXTRAS_FIELDS,
   TABLE_LAYOUT_KEYWORDS,
   TABLE_STYLE_DEFAULT,
   TABLE_STYLE_FIELDS,
@@ -37,6 +41,7 @@ import { normalizeBoxExtras } from '../../src/air-runtime/render-plan.mjs';
 import { doc, el } from '../air-style/helpers.mjs';
 
 const VP = { width: 1000, height: 800 };
+const RETIRED_SEVEN = ['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition'];
 
 test('M858 keyword tables and defaults mirror the producer vocabularies', () => {
   assert.deepEqual([...TABLE_LAYOUT_KEYWORDS], ['auto', 'fixed']);
@@ -52,9 +57,13 @@ test('M858 keyword tables and defaults mirror the producer vocabularies', () => 
   }
 });
 
-test('M858 BOX_EXTRAS_FIELDS declares the five table fields and both background tokens', () => {
-  for (const field of ['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']) {
-    assert.ok(BOX_EXTRAS_FIELDS.includes(field), `${field} must be declared`);
+test('M240 retired table/background tokens leave BOX_EXTRAS_FIELDS and fail strict BoxExtras validation', () => {
+  for (const field of RETIRED_SEVEN) {
+    assert.equal(BOX_EXTRAS_FIELDS.includes(field), false, `${field} must not be a BoxExtras field`);
+    assert.equal(RETIRED_BOX_EXTRAS_FIELDS.includes(field), true, `${field} must be listed as retired`);
+    const r = validateBoxExtrasRecord({ [field]: 'fixed' }, { strict: true });
+    assert.equal(r.ok, false, `${field} on BoxExtras must fail strict validation`);
+    assert.match(r.errors.join(' '), new RegExp(`${field} is not a declared field`));
   }
   assert.equal(new Set(BOX_EXTRAS_FIELDS).size, BOX_EXTRAS_FIELDS.length, 'BOX_EXTRAS_FIELDS stays duplicate-free');
 });
@@ -68,38 +77,35 @@ test('M858 table keywords accept only canonical lowercase enums (or null/absent)
   ];
   for (const [field, keywords] of cases) {
     for (const good of keywords) {
-      assert.equal(validateBoxExtrasRecord({ [field]: good }, { strict: true }).ok, true, `${field}=${good}`);
       assert.equal(validateTableStyleRecord({ [field]: good }, { strict: true }).ok, true, `tableStyle.${field}=${good}`);
     }
-    assert.equal(validateBoxExtrasRecord({ [field]: null }, { strict: true }).ok, true, `${field}=null`);
-    assert.equal(validateBoxExtrasRecord({}).ok, true, `${field} absent`);
+    assert.equal(validateTableStyleRecord({ [field]: null }, { strict: true }).ok, true, `${field}=null`);
+    assert.equal(validateTableStyleRecord({}).ok, true, `${field} absent`);
     for (const bad of ['bogus', 'FIXED', 'Auto', '', ' fixed', 0, true, [], {}]) {
-      const r = validateBoxExtrasRecord({ [field]: bad }, { strict: true });
-      assert.equal(r.ok, false, `${field}=${JSON.stringify(bad)} must fail`);
+      const r = validateTableStyleRecord({ [field]: bad }, { strict: true });
+      assert.equal(r.ok, false, `tableStyle.${field}=${JSON.stringify(bad)} must fail`);
       assert.match(r.errors.join(' '), new RegExp(field));
-      assert.equal(validateBoxExtrasRecord({ [field]: bad }).ok, false, `${field} must fail non-strict`);
-      assert.equal(validateTableStyleRecord({ [field]: bad }).ok, false, `tableStyle.${field} must fail`);
+      assert.equal(validateTableStyleRecord({ [field]: bad }).ok, false, `tableStyle.${field} must fail non-strict`);
+      assert.equal(validateBoxExtrasRecord({ [field]: bad }, { strict: true }).ok, false, `${field} on BoxExtras stays rejected (retired)`);
     }
     const bomb = { get [field]() { throw new Error('hostile'); } };
-    assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, `${field} throwing getter fails closed`);
     assert.equal(validateTableStyleRecord(bomb).ok, false, `tableStyle.${field} throwing getter fails closed`);
+    assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, `${field} on BoxExtras throwing getter fails closed`);
   }
-  assert.equal(validateBoxExtrasRecord({ captionSide: 'left' }).ok, false, 'captionSide left/right are field-mapper values, not the M823 subset');
-  assert.equal(validateBoxExtrasRecord({ emptyCells: 'hidden' }).ok, false, 'emptyCells uses show|hide, not visibility keywords');
+  assert.equal(validateTableStyleRecord({ captionSide: 'left' }).ok, false, 'captionSide left/right are field-mapper values, not the M823 subset');
+  assert.equal(validateTableStyleRecord({ emptyCells: 'hidden' }).ok, false, 'emptyCells uses show|hide, not visibility keywords');
 });
 
 test('M858 borderSpacing accepts one or two non-negative length tokens only', () => {
   for (const good of ['0', '0px', '2px', '2px 4px', '1.5em', '10PX', 'calc(2px + 3px)', 'calc(2px + 3px) 4px']) {
-    assert.equal(validateBoxExtrasRecord({ borderSpacing: good }, { strict: true }).ok, true, `borderSpacing=${good}`);
-    assert.equal(validateTableStyleRecord({ borderSpacing: good }).ok, true, `tableStyle.borderSpacing=${good}`);
+    assert.equal(validateTableStyleRecord({ borderSpacing: good }, { strict: true }).ok, true, `tableStyle.borderSpacing=${good}`);
   }
-  assert.equal(validateBoxExtrasRecord({ borderSpacing: null }, { strict: true }).ok, true);
-  assert.equal(validateBoxExtrasRecord({}).ok, true);
+  assert.equal(validateTableStyleRecord({ borderSpacing: null }, { strict: true }).ok, true);
+  assert.equal(validateTableStyleRecord({}).ok, true);
   for (const bad of ['-2px', '-0.5px', '50%', '10%', 'auto', 'auto auto', '1px 2px 3px', 'bogus', '10deg', '10', '', '  ', 'calc(100% - 10px)', 'calc(-2px)', 2, ['2px'], {}]) {
-    const r = validateBoxExtrasRecord({ borderSpacing: bad }, { strict: true });
+    const r = validateTableStyleRecord({ borderSpacing: bad }, { strict: true });
     assert.equal(r.ok, false, `borderSpacing=${JSON.stringify(bad)} must fail`);
     assert.match(r.errors.join(' '), /borderSpacing/);
-    assert.equal(validateBoxExtrasRecord({ borderSpacing: bad }).ok, false, 'must fail non-strict too');
   }
   // Producer parity: every accepted non-calc token parses via parseLength
   // as a non-negative length without a percentage unit.
@@ -113,35 +119,29 @@ test('M858 borderSpacing accepts one or two non-negative length tokens only', ()
 
 test('M858 backgroundSize validates per-layer size tokens', () => {
   for (const good of ['auto', 'cover', 'contain', '100px', '50%', '100px 50%', 'auto auto', 'auto 50%', 'calc(100% - 10px) auto', '100px 50%, contain', 'cover, 10px', '0']) {
-    assert.equal(validateBoxExtrasRecord({ backgroundSize: good }, { strict: true }).ok, true, `backgroundSize=${good}`);
-    assert.equal(validateBackgroundSizeRecord(good, { strict: true }).ok, true, `backgroundSizeRecord=${good}`);
+    assert.equal(validateBackgroundSizeRecord(good, { strict: true }).ok, true, `backgroundSize=${good}`);
   }
   assert.equal(validateBackgroundSizeRecord(null).ok, true);
   assert.equal(validateBackgroundSizeRecord(undefined).ok, true);
-  assert.equal(validateBoxExtrasRecord({}).ok, true);
   for (const bad of ['cover contain', 'contain cover', 'cover 100px', 'bogus', 'COVER', 'Cover', '', ' ', '100px 50% 10px', 'auto auto auto', '10deg', 'none', ',', '100px,', ',100px', 100, ['cover'], {}]) {
-    const r = validateBoxExtrasRecord({ backgroundSize: bad }, { strict: true });
+    const r = validateBackgroundSizeRecord(bad, { strict: true });
     assert.equal(r.ok, false, `backgroundSize=${JSON.stringify(bad)} must fail`);
     assert.match(r.errors.join(' '), /backgroundSize/);
-    assert.equal(validateBackgroundSizeRecord(bad).ok, false, 'must fail non-strict too');
   }
   const bomb = { get backgroundSize() { throw new Error('hostile'); } };
-  assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, 'throwing getter fails closed');
   assert.equal(validateBackgroundSizeRecord(bomb).ok, false);
+  assert.equal(validateBoxExtrasRecord(bomb, { strict: true }).ok, false, 'throwing retired getter fails closed');
 });
 
 test('M858 backgroundPosition validates per-layer position tokens including 4-value form', () => {
   for (const good of ['left', 'center', 'top', '10px', '50%', 'center top', 'left top', '10px 20%', 'right 10px bottom 20px', 'left 10px top', 'calc(100% - 10px) center', 'center top, right bottom', 'left, 10px 20px']) {
-    assert.equal(validateBoxExtrasRecord({ backgroundPosition: good }, { strict: true }).ok, true, `backgroundPosition=${good}`);
-    assert.equal(validateBackgroundPositionRecord(good, { strict: true }).ok, true, `backgroundPositionRecord=${good}`);
+    assert.equal(validateBackgroundPositionRecord(good, { strict: true }).ok, true, `backgroundPosition=${good}`);
   }
   assert.equal(validateBackgroundPositionRecord(null).ok, true);
-  assert.equal(validateBoxExtrasRecord({}).ok, true);
   for (const bad of ['auto', 'auto auto', 'cover', 'bogus junk', '', ' ', 'left right top bottom center', '10deg', 'none', ',', 'left,', 0, ['left'], {}]) {
-    const r = validateBoxExtrasRecord({ backgroundPosition: bad }, { strict: true });
+    const r = validateBackgroundPositionRecord(bad, { strict: true });
     assert.equal(r.ok, false, `backgroundPosition=${JSON.stringify(bad)} must fail`);
     assert.match(r.errors.join(' '), /backgroundPosition/);
-    assert.equal(validateBackgroundPositionRecord(bad).ok, false, 'must fail non-strict too');
   }
 });
 
@@ -164,10 +164,10 @@ test('M858 table style record passes TABLE_STYLE_DEFAULT and closes shape in str
   }
   const full = { tableLayout: 'fixed', borderCollapse: 'collapse', borderSpacing: '2px 4px', captionSide: 'bottom', emptyCells: 'hide' };
   assert.deepEqual(validateTableStyleRecord(full, { strict: true }), { ok: true, errors: [] });
-  assert.deepEqual(validateBoxExtrasRecord(full, { strict: true }), { ok: true, errors: [] });
+  assert.equal(validateBoxExtrasRecord(full, { strict: true }).ok, false, 'the table record is not a BoxExtras shape (M240)');
 });
 
-test('M858 real CSSStyleDeclaration longhand values validate on BoxExtras (producer parity)', () => {
+test('M858 real CSSStyleDeclaration longhand values validate on their side records (producer parity)', () => {
   // The real producer of these strings today is air-vnode: the grammar
   // accepts the value and the declaration block stores it verbatim.
   const good = [
@@ -188,22 +188,27 @@ test('M858 real CSSStyleDeclaration longhand values validate on BoxExtras (produ
     decl.setProperty(prop, value);
     assert.equal(decl.getPropertyValue(prop), value, `${prop} stored verbatim`);
   }
-  for (const [prop, value] of [
-    ['backgroundSize', 'cover'], ['backgroundSize', '100px 50%'], ['backgroundSize', 'calc(100% - 10px) auto'],
-    ['backgroundPosition', 'center top'], ['backgroundPosition', 'right 10px bottom 20px'],
-    ['borderSpacing', '2px 4px'], ['tableLayout', 'fixed'], ['borderCollapse', 'collapse'],
-    ['captionSide', 'bottom'], ['emptyCells', 'hide'],
+  for (const [prop, value, validate] of [
+    ['backgroundSize', 'cover', validateBackgroundSizeRecord], ['backgroundSize', '100px 50%', validateBackgroundSizeRecord],
+    ['backgroundSize', 'calc(100% - 10px) auto', validateBackgroundSizeRecord],
+    ['backgroundPosition', 'center top', validateBackgroundPositionRecord], ['backgroundPosition', 'right 10px bottom 20px', validateBackgroundPositionRecord],
+    ['borderSpacing', '2px 4px', (v) => validateTableStyleRecord({ borderSpacing: v })],
+    ['tableLayout', 'fixed', (v) => validateTableStyleRecord({ tableLayout: v })],
+    ['borderCollapse', 'collapse', (v) => validateTableStyleRecord({ borderCollapse: v })],
+    ['captionSide', 'bottom', (v) => validateTableStyleRecord({ captionSide: v })],
+    ['emptyCells', 'hide', (v) => validateTableStyleRecord({ emptyCells: v })],
   ]) {
     assert.equal(isValidLonghandValue(prop, value), true, `grammar accepts ${prop}=${value}`);
-    assert.equal(validateBoxExtrasRecord({ [prop]: value }, { strict: true }).ok, true, `contract accepts ${prop}`);
+    assert.equal(validate(value, { strict: true }).ok, true, `contract accepts ${prop}=${value}`);
+    assert.equal(validateBoxExtrasRecord({ [prop]: value }, { strict: true }).ok, false, `BoxExtras rejects retired ${prop}`);
   }
   // Grammar dynamic pass-through values stay valid contract tokens here too
   // (calc forms above); grammar-rejected garbage stays rejected.
   for (const bad of ['cover contain', 'auto auto']) {
     assert.equal(isValidLonghandValue('backgroundSize', bad), bad === 'auto auto');
   }
-  assert.equal(validateBoxExtrasRecord({ backgroundSize: 'cover contain' }).ok, false);
-  assert.equal(validateBoxExtrasRecord({ backgroundPosition: 'auto auto' }).ok, false);
+  assert.equal(validateBackgroundSizeRecord('cover contain').ok, false);
+  assert.equal(validateBackgroundPositionRecord('auto auto').ok, false);
 });
 
 test('M858 real resolver records stay strict-valid and normalize channel drops the seven fields', () => {
@@ -215,40 +220,35 @@ test('M858 real resolver records stay strict-valid and normalize channel drops t
   const t = el('table', { className: 't' });
   const plain = el('div', { className: 'plain' });
   r.resolveTree(doc([t, plain]), { viewport: VP });
-  // Pre-fix probe: getBoxExtras returns null for both (resolver emits none
-  // of the seven); the contract must not invent resolver emission. Absent
-  // fields and the backgroundLayers side channel validate instead.
-  assert.equal(r.getBoxExtras(t), null, 'resolver does not emit the table/background tokens through BoxExtras today');
+  // getBoxExtras returns null for both (resolver emits none of the seven); the
+  // table record rides getTableStyle and the background layers ride
+  // getBackgroundLayers instead.
+  assert.equal(r.getBoxExtras(t), null, 'resolver does not emit the table/background tokens through BoxExtras');
   assert.deepEqual(r.getBackgroundLayers(t), [{ type: 'url', url: 'a.png' }]);
   assert.deepEqual(validateBoxExtrasRecord({ backgroundLayers: r.getBackgroundLayers(t) }, { strict: true }), { ok: true, errors: [] });
   assert.deepEqual(validateBoxExtrasRecord(r.getBoxExtras(plain), { strict: true }), { ok: true, errors: [] });
-  // The additive slot record carrying the author values strict-validates,
-  // and normalizeBoxExtras (air-runtime) drops all seven without error.
+  const tableRecord = r.getTableStyle(t);
+  assert.ok(tableRecord && tableRecord.tableLayout === 'fixed', 'resolver getTableStyle delivers the table record');
+  assert.deepEqual(validateTableStyleRecord(tableRecord, { strict: true }), { ok: true, errors: [] });
+  // A legacy BoxExtras record carrying the author values fails strict validation,
+  // and normalizeBoxExtras (air-runtime) drops all seven without emitting them.
   const slot = { tableLayout: 'fixed', borderCollapse: 'collapse', borderSpacing: '2px 4px', captionSide: 'bottom', emptyCells: 'hide', backgroundSize: 'cover', backgroundPosition: 'center top' };
-  assert.deepEqual(validateBoxExtrasRecord(slot, { strict: true }), { ok: true, errors: [] });
+  assert.equal(validateBoxExtrasRecord(slot, { strict: true }).ok, false, 'retired slot record fails strict validation');
   const normalized = normalizeBoxExtras(slot);
-  assert.equal(normalized.tableLayout, undefined, 'normalizeBoxExtras drops table fields today (no consumer)');
-  assert.equal(normalized.backgroundSize, undefined, 'normalizeBoxExtras drops background tokens today');
+  for (const field of RETIRED_SEVEN) {
+    assert.equal(normalized[field], undefined, `normalizeBoxExtras drops retired ${field}`);
+  }
   assert.deepEqual(validateBoxExtrasRecord(normalized, { strict: true }), { ok: true, errors: [] });
 });
 
-test('M858 mutation teeth: dropping a declaration or canonical check turns the self-check red', () => {
-  for (const dropped of ['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']) {
+test('M858 mutation teeth: re-declaring a retired field or breaking a canonical check turns the self-check red', () => {
+  for (const retired of RETIRED_SEVEN) {
     const mutated = validateSideRecordContracts({
-      boxExtrasFields: BOX_EXTRAS_FIELDS.filter((f) => f !== dropped),
+      boxExtrasFields: [...BOX_EXTRAS_FIELDS, retired],
     });
-    assert.equal(mutated.ok, false, `dropping ${dropped} must fail self-check`);
-    assert.match(mutated.errors.join(' '), new RegExp(`BOX_EXTRAS_FIELDS must declare ${dropped}`));
+    assert.equal(mutated.ok, false, `re-declaring ${retired} must fail self-check`);
+    assert.match(mutated.errors.join(' '), new RegExp(`BOX_EXTRAS_FIELDS must not declare retired ${retired}`));
   }
-  const brokenExtras = validateSideRecordContracts({
-    validators: {
-      validateBoxExtrasRecord: (record, options) => (record && Object.prototype.hasOwnProperty.call(record, 'tableLayout')
-        ? { ok: false, errors: ['injected'] }
-        : { ok: true, errors: [] }),
-    },
-  });
-  assert.equal(brokenExtras.ok, false);
-  assert.match(brokenExtras.errors.join(' '), /table style and background token/);
   for (const [fnName, pattern] of [
     ['validateTableStyleRecord', /validateTableStyleRecord rejects/],
     ['validateBackgroundSizeRecord', /validateBackgroundSizeRecord rejects/],
@@ -260,4 +260,9 @@ test('M858 mutation teeth: dropping a declaration or canonical check turns the s
     assert.equal(broken.ok, false, `${fnName} injection must fail self-check`);
     assert.match(broken.errors.join(' '), pattern);
   }
+  const acceptsEverything = validateSideRecordContracts({
+    validators: { validateBoxExtrasRecord: () => ({ ok: true, errors: [] }) },
+  });
+  assert.equal(acceptsEverything.ok, false, 'an accept-all BoxExtras validator must fail the self-check');
+  assert.match(acceptsEverything.errors.join(' '), /validateBoxExtrasRecord/);
 });

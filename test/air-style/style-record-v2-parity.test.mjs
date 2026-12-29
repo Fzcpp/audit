@@ -2436,7 +2436,7 @@ test('M1468 emitter module API: buildStyleRecordV2FromResolved + emitStyleRecord
     const handle = (slot) => readStyleU32(record, slot);
     const resolvedSnapshot = {
       record,
-      boxExtras: resolver.getBoxExtras(node),
+      computedBox: entry.computedBox,
       gridStyle: resolver.getGridStyle(node),
       tableStyle: resolver.getTableStyle(node),
       flexBasis: resolver.getFlexBasis(node),

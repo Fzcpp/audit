@@ -339,7 +339,7 @@ test('M1057 accessor-only resolver (no resolveNode) converts em against its own 
 
 test('M1057 break-spaces white-space forwards (keyword the u32 slot cannot express)', () => {
   const hooks = createResolverLayoutHooks({
-    getBoxExtras: () => ({ whiteSpace: 'break-spaces', wordBreak: 'keep-all', overflowWrap: 'break-word', fontStyle: 'oblique 10deg' }),
+    _lookupSideEntry: () => ({ computedBox: { relevant: true, whiteSpace: 'break-spaces', wordBreak: 'keep-all', overflowWrap: 'break-word', fontStyle: 'oblique 10deg' } }),
   }, { viewport: VP });
   const style = hooks.getTextStyle(NODE, VP);
   assert.equal(style.whiteSpace, 'break-spaces');
@@ -374,7 +374,7 @@ test('M1057 never-throws and omits fields on hostile resolvers / records', () =>
     { resolveNode: () => null },
     { _lookupSideEntry: () => null },
     { _lookupSideEntry: () => ({ effective: { get() { throw new Error('boom'); } } }) },
-    { getBoxExtras: () => { throw new Error('boom'); } },
+    { _lookupSideEntry: () => { throw new Error('boom'); } },
     { getTextStyle: () => { throw new Error('boom'); } },
   ];
   for (const resolver of hostile) {

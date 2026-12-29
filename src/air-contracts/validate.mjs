@@ -40,8 +40,10 @@ import {
   ANIMATION_FIELDS,
   ANIMATION_STYLE_FIELDS,
   BOX_EXTRAS_FIELDS,
+  CLIP_GEOMETRY_FIELDS,
   GRID_STYLE_FIELDS,
   GRID_TRACK_KIND_NAMES,
+  RETIRED_BOX_EXTRAS_FIELDS,
   TEXT_STROKE_COLOR_FIELDS,
   TEXT_STROKE_DEFAULT,
   TEXT_STROKE_FIELDS,
@@ -54,6 +56,7 @@ import {
   validateAnimationStyleRecord,
   validateBoxExtrasRecord,
   validateClipBoxRecord,
+  validateClipGeometryRecord,
   validateClipPathRecord,
   validateFilterChainRecord,
   validateFontVariantNumericRecord,
@@ -266,6 +269,7 @@ export function validateSideRecordContracts(overrides) {
     validateGridStyleRecord,
     validateBoxExtrasRecord,
     validateClipPathRecord,
+    validateClipGeometryRecord,
     validateResolvedClipPathRecord,
     validateClipBoxRecord,
     validateObjectFitRecord,
@@ -316,8 +320,11 @@ export function validateSideRecordContracts(overrides) {
       errors.push('BOX_EXTRAS_FIELDS is not readable');
     }
   }
-  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric', 'tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']) {
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'clipPath', 'objectFit', 'objectPosition', 'filter', 'backdropFilter', 'fontVariantNumeric']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
+  }
+  for (const retired of RETIRED_BOX_EXTRAS_FIELDS) {
+    if (boxList.includes(retired)) errors.push(`BOX_EXTRAS_FIELDS must not declare retired ${retired}`);
   }
   if (!tosGot.ok || transformOriginSlot !== 'transformOrigin' || (boxIsArray && boxList.includes(transformOriginSlot))) {
     errors.push('TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD must be the additive transformOrigin slot outside BOX_EXTRAS_FIELDS');
@@ -397,7 +404,8 @@ export function validateSideRecordContracts(overrides) {
     ['validateBoxExtrasRecord', 'rejects its canonical typography keywords shape', () => validators.validateBoxExtrasRecord({ whiteSpace: 'break-spaces', wordBreak: 'keep-all', overflowWrap: 'anywhere' }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical shadow layers shape', () => validators.validateBoxExtrasRecord({ boxShadow: [{ offsetX: 2, offsetY: 3, blur: 4, spread: 0, color: { r: 0, g: 0, b: 0, a: 1 }, inset: false }], textShadow: [{ offsetX: 0, offsetY: 1, blur: 0, spread: 0, color: { r: 1, g: 0, b: 0, a: 1 }, inset: false }] }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical backgroundClip/textFillColor shape', () => validators.validateBoxExtrasRecord({ backgroundClip: 'text', textFillColor: [0, 0, 0, 0] }, { strict: true })],
-    ['validateBoxExtrasRecord', 'rejects its canonical clip-path/resolved shape', () => validators.validateBoxExtrasRecord({ clipPath: { type: 'circle', radius: { type: 'length', value: 10, unit: 'px' }, position: { x: { type: 'keyword', value: 'center' }, y: { type: 'keyword', value: 'center' } } }, resolvedClipPath: { type: 'circle', center: { x: 5, y: 5 }, radius: 10 }, clipBox: { x: 0, y: 0, w: 100, h: 40 } }, { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical clip-path shape', () => validators.validateBoxExtrasRecord({ clipPath: { type: 'circle', radius: { type: 'length', value: 10, unit: 'px' }, position: { x: { type: 'keyword', value: 'center' }, y: { type: 'keyword', value: 'center' } } } }, { strict: true })],
+    ['validateClipGeometryRecord', 'rejects its canonical clip geometry shape', () => validators.validateClipGeometryRecord({ resolvedClipPath: { type: 'circle', center: { x: 5, y: 5 }, radius: 10 }, clipBox: { x: 0, y: 0, w: 100, h: 40 } }, { strict: true })],
     ['validateClipPathRecord', 'rejects its canonical shape', () => validators.validateClipPathRecord({ type: 'polygon', fillRule: 'nonzero', points: [{ x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } }, { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 0, unit: 'px' } }, { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 100, unit: '%' } }] }, { strict: true })],
     ['validateResolvedClipPathRecord', 'rejects its canonical shape', () => validators.validateResolvedClipPathRecord({ type: 'circle', center: { x: 5, y: 5 }, radius: 10 }, { strict: true })],
     ['validateClipBoxRecord', 'rejects its canonical shape', () => validators.validateClipBoxRecord({ x: 0, y: 0, w: 100, h: 40 }, { strict: true })],
@@ -409,7 +417,6 @@ export function validateSideRecordContracts(overrides) {
     ['validateFilterChainRecord', 'rejects its canonical shape', () => validators.validateFilterChainRecord([{ type: 'blur', value: 2 }, { type: 'drop-shadow', offsetX: 1, offsetY: 2, blur: 3, color: { r: 1, g: 0, b: 0, a: 1 } }], { strict: true })],
     ['validateFontVariantNumericRecord', 'rejects its canonical shape', () => validators.validateFontVariantNumericRecord(['tabular-nums'], { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical object-fit/filter/font-variant shape', () => validators.validateBoxExtrasRecord({ objectFit: 'cover', objectPosition: '50% 50%', filter: [{ type: 'blur', value: 2 }], backdropFilter: [], fontVariantNumeric: ['tabular-nums'] }, { strict: true })],
-    ['validateBoxExtrasRecord', 'rejects its canonical table style and background token shape', () => validators.validateBoxExtrasRecord({ tableLayout: 'fixed', borderCollapse: 'collapse', borderSpacing: '2px 4px', captionSide: 'bottom', emptyCells: 'hide', backgroundSize: 'cover', backgroundPosition: 'center top' }, { strict: true })],
     ['validateTableStyleRecord', 'rejects its canonical shape', () => validators.validateTableStyleRecord({ tableLayout: 'auto', borderCollapse: 'separate', borderSpacing: '0px', captionSide: 'top', emptyCells: 'show' }, { strict: true })],
     ['validateBackgroundSizeRecord', 'rejects its canonical shape', () => validators.validateBackgroundSizeRecord('100px 50%', { strict: true })],
     ['validateBackgroundPositionRecord', 'rejects its canonical shape', () => validators.validateBackgroundPositionRecord('right 10px bottom 20px', { strict: true })],
@@ -427,6 +434,20 @@ export function validateSideRecordContracts(overrides) {
       okValue = got.ok && got.value === true;
     }
     if (!okValue) errors.push(`${fnName} ${message}`);
+  }
+  // M240: retired BoxExtras fields must fail closed in strict mode while the
+  // computed clip-geometry channel closes against CLIP_GEOMETRY_FIELDS.
+  for (const retired of RETIRED_BOX_EXTRAS_FIELDS) {
+    let rejected = false;
+    try {
+      rejected = validators.validateBoxExtrasRecord({ [retired]: null }, { strict: true }).ok === false;
+    } catch {
+      rejected = false;
+    }
+    if (!rejected) errors.push(`validateBoxExtrasRecord must reject retired field ${retired} in strict mode`);
+  }
+  if (!safeIsArray(CLIP_GEOMETRY_FIELDS) || !CLIP_GEOMETRY_FIELDS.includes('resolvedClipPath') || !CLIP_GEOMETRY_FIELDS.includes('clipBox')) {
+    errors.push('CLIP_GEOMETRY_FIELDS must declare resolvedClipPath and clipBox');
   }
   return { ok: errors.length === 0, errors };
 }

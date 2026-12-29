@@ -686,44 +686,66 @@ test('M184 layout-options getTextStyle prefers the v2 textExtras row and skips g
   assert.equal(v2OnlyStyle.overflowWrap, 'anywhere');
 });
 
-test('M184 layout-options getTextStyle keeps getBoxExtras as the absent/undecodable-row fallback', () => {
-  // Absent row (word 0): extras fallback supplies the keywords.
+test('M240 layout-options getTextStyle uses entry.computedBox as the absent/undecodable-row fallback (getBoxExtras no longer read)', () => {
+  // Absent row (word 0): the computed box side channel supplies the keywords.
   {
     const { words, tables } = v2TextRecord(null);
     let extrasReads = 0;
     const hooks = createResolverLayoutHooks({
       getStyleRecordV2: () => words,
       getStyleRecordV2SideTables: () => tables,
+      _lookupSideEntry: () => ({
+        computedBox: { relevant: true, fontStyle: 'oblique 10deg', whiteSpace: 'break-spaces', wordBreak: 'break-word', overflowWrap: 'break-word' },
+      }),
       getBoxExtras: () => {
         extrasReads += 1;
-        return { fontStyle: 'oblique 10deg', whiteSpace: 'break-spaces', wordBreak: 'break-word', overflowWrap: 'break-word' };
+        return { fontStyle: 'normal', whiteSpace: 'normal', wordBreak: 'normal', overflowWrap: 'normal' };
       },
     }, { viewport: LAYOUT_VP });
     const style = hooks.getTextStyle({ nodeType: 1, tagName: 'DIV' }, LAYOUT_VP);
-    assert.equal(extrasReads, 1, 'absent row falls back to getBoxExtras');
+    assert.equal(extrasReads, 0, 'absent row reads computedBox, never getBoxExtras');
     assert.equal(style.fontStyle, 'oblique 10deg');
     assert.equal(style.whiteSpace, 'break-spaces');
     assert.equal(style.wordBreak, 'break-word');
     assert.equal(style.overflowWrap, 'break-word');
   }
-  // Undecodable row (unknown whiteSpace code): extras fallback, no row value leaks.
+  // Undecodable row (unknown whiteSpace code): computedBox fallback, no row value leaks.
   {
     const { words, tables } = v2TextRecord(makeTextExtrasRow({ whiteSpace: 99, fontStyle: SIDE_V2_FONT_STYLE.oblique, wordBreak: SIDE_V2_WORD_BREAK.breakAll }));
     let extrasReads = 0;
     const hooks = createResolverLayoutHooks({
       getStyleRecordV2: () => words,
       getStyleRecordV2SideTables: () => tables,
+      _lookupSideEntry: () => ({
+        computedBox: { relevant: true, fontStyle: 'italic', whiteSpace: 'pre-wrap', wordBreak: 'keep-all', overflowWrap: 'anywhere' },
+      }),
       getBoxExtras: () => {
         extrasReads += 1;
-        return { fontStyle: 'italic', whiteSpace: 'pre-wrap', wordBreak: 'keep-all', overflowWrap: 'anywhere' };
+        return { fontStyle: 'normal', whiteSpace: 'normal', wordBreak: 'normal', overflowWrap: 'normal' };
       },
     }, { viewport: LAYOUT_VP });
     const style = hooks.getTextStyle({ nodeType: 1, tagName: 'DIV' }, LAYOUT_VP);
-    assert.equal(extrasReads, 1, 'undecodable row falls back to getBoxExtras');
+    assert.equal(extrasReads, 0, 'undecodable row reads computedBox, never getBoxExtras');
     assert.equal(style.fontStyle, 'italic');
     assert.equal(style.whiteSpace, 'pre-wrap');
     assert.equal(style.wordBreak, 'keep-all');
     assert.equal(style.overflowWrap, 'anywhere');
+  }
+  // A computedBox marked irrelevant (no box-extras declaration) is not consulted.
+  {
+    const { words, tables } = v2TextRecord(null);
+    const hooks = createResolverLayoutHooks({
+      getStyleRecordV2: () => words,
+      getStyleRecordV2SideTables: () => tables,
+      _lookupSideEntry: () => ({
+        computedBox: { relevant: false, fontStyle: 'italic', whiteSpace: 'break-spaces', wordBreak: 'keep-all', overflowWrap: 'anywhere' },
+      }),
+    }, { viewport: LAYOUT_VP });
+    const style = hooks.getTextStyle({ nodeType: 1, tagName: 'DIV' }, LAYOUT_VP) || {};
+    assert.equal(style.fontStyle, undefined, 'irrelevant computedBox does not supply typography');
+    assert.equal(style.whiteSpace, undefined);
+    assert.equal(style.wordBreak, undefined);
+    assert.equal(style.overflowWrap, undefined);
   }
   // Undecodable row with no extras channel: the row is not partially trusted.
   {
@@ -832,7 +854,7 @@ test('M184 layout-options real resolver: element and ::before text styles come f
   assert.equal(pseudoStyle.overflowWrap, 'break-word');
 });
 
-test('M184 layout-options inherited fontStyle reads the ancestor v2 textExtras row before getBoxExtras', () => {
+test('M184/M240 layout-options inherited fontStyle reads the ancestor v2 textExtras row before computedBox', () => {
   const ancestor = { nodeType: 1, tagName: 'SECTION', parentNode: null };
   const child = { nodeType: 3, parentNode: ancestor };
   const { words, tables } = v2TextRecord(makeTextExtrasRow({ fontStyle: SIDE_V2_FONT_STYLE.oblique }));
@@ -855,23 +877,25 @@ test('M184 layout-options inherited fontStyle reads the ancestor v2 textExtras r
   assert.equal(style.fontStyle, 'oblique', 'ancestor row fontStyle reaches the descendant');
   assert.equal(ancestorExtrasReads.length, 0, 'ancestor getBoxExtras not read while the row owns fontStyle');
 
-  // Control: an absent ancestor row (word 0) falls back to ancestor getBoxExtras.
+  // Control: an absent ancestor row (word 0) falls back to the ancestor computedBox.
+  // The direct parent has no entry so the inherited-fontStyle walk reaches the
+  // grandparent's computed box side channel.
+  const grandAncestor = { nodeType: 1, tagName: 'ARTICLE', parentNode: null };
+  const middle = { nodeType: 1, tagName: 'SECTION', parentNode: grandAncestor };
+  const grandChild = { nodeType: 3, parentNode: middle };
   const empty = v2TextRecord(null);
   const fallbackReads = [];
   const control = createResolverLayoutHooks({
     resolveNode: () => null,
-    _lookupSideEntry: () => null,
-    getStyleRecordV2: (node) => (node === ancestor ? empty.words : null),
+    _lookupSideEntry: (node) => (node === grandAncestor ? { computedBox: { relevant: true, fontStyle: 'italic' } } : null),
+    getStyleRecordV2: (node) => (node === grandAncestor ? empty.words : null),
     getStyleRecordV2SideTables: () => empty.tables,
     getBoxExtras: (node) => {
-      if (node === ancestor) {
-        fallbackReads.push(node);
-        return { fontStyle: 'italic' };
-      }
-      return null;
+      fallbackReads.push(node);
+      throw new Error('getBoxExtras must not be read (M240)');
     },
   }, { viewport: LAYOUT_VP });
-  const fallbackStyle = control.getTextStyle(child, LAYOUT_VP);
-  assert.equal(fallbackStyle.fontStyle, 'italic', 'absent ancestor row falls back to getBoxExtras');
-  assert.equal(fallbackReads.length, 1);
+  const fallbackStyle = control.getTextStyle(grandChild, LAYOUT_VP) || {};
+  assert.equal(fallbackStyle.fontStyle, 'italic', 'absent ancestor row falls back to the ancestor computedBox');
+  assert.equal(fallbackReads.length, 0, 'getBoxExtras is never consulted');
 });

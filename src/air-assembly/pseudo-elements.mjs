@@ -47,8 +47,8 @@
  *         `getPseudoContent`, or no descriptor survives, so callers can leave runtime
  *         `deps.pseudoElements` unset and keep plans byte-identical.
  *     Box extras are not attached here: the runtime receives `pseudoBoxExtrasOf(node, pseudo)` as a
- *     live provider (`getBoxExtras`), which `buildRenderPlan` consults once per normalized pseudo
- *     style.
+ *     live provider (resolver getBoxExtras, M240 derived from entry.computedBox), which
+ *     `buildRenderPlan` consults once per normalized pseudo style.
  *
  * Pure JS, browser-safe: no Node builtins, no host globals, no eval, LF endings.
  */
