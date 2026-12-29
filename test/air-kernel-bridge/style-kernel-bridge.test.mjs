@@ -26,13 +26,18 @@ import {
   STYLE_KERNEL_RECORD_WORDS,
   STYLE_KERNEL_REQUIRED_EXPORTS,
   STYLE_KERNEL_SIDE_TABLE_COUNT,
+  STYLE_KERNEL_SST1_GRID_LINE_NAMES_POOL,
   STYLE_KERNEL_SST1_STRING_POOLS,
   STYLE_KERNEL_SST1_STRING_POOL_COUNT,
+  STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES,
   STYLE_KERNEL_SST1_VERSION,
   STYLE_KERNEL_TREE_ERROR,
   STYLE_KERNEL_UST1_MAGIC,
   STYLE_KERNEL_UST1_VERSION,
   STYLE_KERNEL_WASM_RELATIVE_PATH,
+  TREE_FLAG_SCHEMA_REV1,
+  TREE_FLAG_SAFE_AREA_INSETS,
+  TREE_FLAG_UA_DEFAULTS,
   apr1StatusToJsErrorName,
   collectElementNodeIndices,
   createStyleKernelBridge,
@@ -54,6 +59,7 @@ import {
   STYLE_V2_WORD,
 } from '../../src/air-contracts/style-record-v2.mjs';
 import { SIDE_TABLE_KIND } from '../../src/air-contracts/style-side-tables-core.mjs';
+import { decodeUst1 } from '../../src/air-contracts/ust1-codec.mjs';
 import {
   createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,
@@ -727,35 +733,19 @@ test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables an
   assert.equal(run.abiVersion, 1);
   assert.equal(run.nodeCount, run.records.length);
   assert.equal(run.nodeCount, run.errors.length);
-  assert.equal(run.ok, false);
-  assert.equal(run.errorCount, CORPUS_FAIL_CLOSED.length);
-  assert.equal(run.nodeErrors.length, CORPUS_FAIL_CLOSED.length);
+  assert.equal(CORPUS_FAIL_CLOSED.length, 0, 'M236 corpus has no fail-closed nodes');
+  assert.equal(run.ok, true);
+  assert.equal(run.errorCount, 0);
+  assert.equal(run.nodeErrors.length, 0);
 
   const failClosedCount = expected.indexed.filter(({ node }) => isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET)).length;
-  assert.equal(failClosedCount, CORPUS_FAIL_CLOSED.length, 'corpus must contain every fail-closed env node');
-  assert.equal(run.recomputedCount, expected.indexed.length - failClosedCount);
+  assert.equal(failClosedCount, 0, 'M236 corpus must contain no fail-closed env nodes');
+  assert.equal(run.recomputedCount, expected.indexed.length);
 
   for (const { node, index } of expected.indexed) {
-    if (isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET)) {
-      assert.equal(run.errors[index], 2, `fail-closed env node ${describeNode(node)} must report error 2`);
-      assert.ok(run.records[index].every((w) => w === 0), `fail-closed env node ${describeNode(node)} record must be zeroed`);
-    } else {
-      assert.equal(run.errors[index], 0, `unexpected row error ${run.errors[index]} for ${describeNode(node)}`);
-    }
+    assert.equal(run.errors[index], 0, `unexpected row error ${run.errors[index]} for ${describeNode(node)}`);
   }
-  for (const entry of run.nodeErrors) {
-    assert.equal(entry.code, STYLE_KERNEL_NODE_ERROR.UNSUPPORTED);
-    assert.equal(entry.name, 'UNSUPPORTED');
-    assert.equal(entry.errorCode, STYLE_KERNEL_ERROR.NODE_UNSUPPORTED);
-    assert.ok(entry.message.length > 0);
-    assert.equal(expected.indexed.some(({ index }) => index === entry.nodeIndex), true);
-  }
-  assert.deepEqual(
-    run.nodeErrors.map((entry) => entry.nodeIndex),
-    expected.indexed
-      .filter(({ node }) => isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET))
-      .map(({ index }) => index),
-  );
+  assert.deepEqual(run.nodeErrors, []);
 
   assertRecordsParity(run, expectedRev0, CORPUS_FAIL_CLOSED_SET);
 
@@ -867,20 +857,23 @@ test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables an
   const f32bits = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
   assert.equal(run.records[guestIdx][93], f32bits(10 / 255));
 
+  // M236: env() resolves to 0px when the AST1 safe-area header block is
+  // absent (desktop default), matching the JS emitter viewport.
   const envCalc = expected.indexed.find(({ node }) => String(node.className || '') === 'env-calc');
   assert.ok(envCalc);
-  const jsEnvCalc = expected.failClosedJs.get(envCalc.node);
+  const jsEnvCalc = expected.records.get(envCalc.node);
   assert.equal(jsEnvCalc[STYLE_V2_WORD.PADDING_LEFT_UNIT], STYLE_V2_UNIT.px);
   assert.equal(jsEnvCalc[STYLE_V2_WORD.PADDING_LEFT_VALUE], 0x41200000);
-  assert.equal(run.errors[envCalc.index], 2);
-  assert.ok(run.records[envCalc.index].every((w) => w === 0));
+  assert.equal(run.errors[envCalc.index], 0);
+  assert.equal(run.records[envCalc.index][STYLE_V2_WORD.PADDING_LEFT_VALUE], 0x41200000);
 
   const envFilter = expected.indexed.find(({ node }) => String(node.className || '') === 'env-filter');
   assert.ok(envFilter);
-  const jsEnvFilter = expected.failClosedJs.get(envFilter.node);
+  const jsEnvFilter = expected.records.get(envFilter.node);
   assert.notEqual(jsEnvFilter[STYLE_V2_SIDE_REF.filterChainId], 0, 'JS emits a filter row for blur(env(...))');
-  assert.equal(run.errors[envFilter.index], 2);
-  assert.ok(run.records[envFilter.index].every((w) => w === 0));
+  assert.equal(run.errors[envFilter.index], 0);
+  assert.notEqual(run.records[envFilter.index][STYLE_V2_SIDE_REF.filterChainId], 0);
+  assert.equal(run.sideTables.filters[run.records[envFilter.index][STYLE_V2_SIDE_REF.filterChainId] - 1].steps[0].value, 0);
 
   // Positional argument form produces the same result.
   const positional = bridge.resolve(CORPUS_RULES_BYTES, CORPUS_TREE_BYTES, { allowNodeErrors: true });
@@ -893,9 +886,15 @@ test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables an
 });
 
 test('M67 resolve is fail-closed by default on typed node errors; allowNodeErrors exposes them', () => {
+  // M236: unknown env() without a fallback is the remaining fail-closed
+  // node-level case (the corpus grid/env nodes now resolve with error 0).
+  const failClosedRules = rulesToApr1([
+    { selector: '.bad-env', declarations: { 'padding-left': 'env(no-such-var)' } },
+  ]);
+  const failClosedTree = encodeTree(doc([el('div', { className: 'bad-env' })]), { viewport: VIEWPORT });
   const thrown = (() => {
     try {
-      bridge.resolve({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES });
+      bridge.resolve({ rules: failClosedRules, tree: failClosedTree });
       return null;
     } catch (err) {
       return err;
@@ -906,9 +905,22 @@ test('M67 resolve is fail-closed by default on typed node errors; allowNodeError
   assert.equal(thrown.status, null);
   assert.equal(thrown.details.operation, 'resolve');
   assert.equal(thrown.details.rowErrorCode, 2);
-  assert.equal(thrown.details.nodeErrors.length, CORPUS_FAIL_CLOSED.length);
-  assert.equal(thrown.details.nodeIndexes.length, CORPUS_FAIL_CLOSED.length);
+  assert.equal(thrown.details.nodeErrors.length, 1);
+  assert.equal(thrown.details.nodeIndexes.length, 1);
+  assert.deepEqual(thrown.details.nodeIndexes, [1]);
   assert.ok(thrown.details.nodeErrors.every((entry) => entry.code === 2 && entry.errorCode === STYLE_KERNEL_ERROR.NODE_UNSUPPORTED));
+  const exposed = bridge.resolve({ rules: failClosedRules, tree: failClosedTree, allowNodeErrors: true });
+  assert.equal(exposed.ok, false);
+  assert.equal(exposed.errorCount, 1);
+  assert.equal(exposed.errors[1], 2);
+  assert.ok(exposed.records[1].every((w) => w === 0));
+
+  // The M236 corpus (grid + safe-area env rules) resolves under the strict default.
+  const corpus = bridge.resolve({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES });
+  assert.equal(corpus.ok, true);
+  assert.equal(corpus.errorCount, 0);
+  assert.deepEqual(corpus.nodeErrors, []);
+  assert.equal(corpus.nodeCount, corpus.records.length);
 
   // A fully supported tree resolves under the strict default and reports ok.
   const simpleRules = rulesToApr1([{ selector: '.ok', declarations: { color: '#ff0000' } }]);
@@ -1121,7 +1133,7 @@ function f32Hex(value) {
 // 6. Fail-closed node error coverage
 // ---------------------------------------------------------------------------
 
-test('M67 supported slice-2 features resolve; out-of-slice features fail closed with typed row error 2 and zeroed records', () => {
+test('M67 supported features resolve; unknown env() still fails closed with typed row error 2 and zeroed records', () => {
   const rules = [
     { selector: '.ok', declarations: { color: '#ff0000', width: '10px' } },
     { selector: '.rot', declarations: { transform: 'rotate(30deg)' } },
@@ -1131,6 +1143,7 @@ test('M67 supported slice-2 features resolve; out-of-slice features fail closed 
     { selector: '.gridt', declarations: { display: 'grid', 'grid-template-columns': '1fr 1fr' } },
     { selector: '.calc-env', declarations: { width: 'env(safe-area-inset-top)' } },
     { selector: '.env-calc-pad', declarations: { 'padding-left': 'calc(10px + env(safe-area-inset-left))' } },
+    { selector: '.nofb-env', declarations: { width: 'env(no-such-var)' } },
   ];
   const root = doc([
     el('div', { className: 'ok' }),
@@ -1141,6 +1154,7 @@ test('M67 supported slice-2 features resolve; out-of-slice features fail closed 
     el('div', { className: 'gridt' }),
     el('div', { className: 'calc-env' }),
     el('div', { className: 'env-calc-pad' }),
+    el('div', { className: 'nofb-env' }),
   ]);
   const rulesBytes = rulesToApr1(rules);
   const treeBytes = encodeTree(root, { viewport: VIEWPORT });
@@ -1154,19 +1168,22 @@ test('M67 supported slice-2 features resolve; out-of-slice features fail closed 
   assert.equal(run.records[okIdx][93], 0x3f800000);
   assert.equal(run.records[okIdx][7], 1);
   assert.equal(run.records[okIdx][8], 0x41200000);
-  // Slice 2 supports rotate transforms, animations, hsl colors and conic
-  // gradients: they resolve with error 0 and a non-zeroed record.
-  for (const cls of ['rot', 'anim', 'hsl', 'grad-conic']) {
+  // Slice 2 + M236 support rotate transforms, animations, hsl colors, conic
+  // gradients, grid track side tables and safe-area env(): they resolve with
+  // error 0 and a non-zeroed record.
+  for (const cls of ['rot', 'anim', 'hsl', 'grad-conic', 'gridt', 'calc-env', 'env-calc-pad']) {
     const idx = byClass.get(cls);
-    assert.equal(run.errors[idx], 0, `${cls} must resolve in slice 2`);
+    assert.equal(run.errors[idx], 0, `${cls} must resolve in slice 2 / M236`);
     assert.ok(run.records[idx].some((w) => w !== 0), `${cls} record must not be zeroed`);
   }
-  for (const cls of ['gridt', 'calc-env', 'env-calc-pad']) {
+  assert.equal(run.sideTables.gridTracks.length, 1, 'gridt emits a gridTracks side row');
+  assert.equal(run.sideRowCounts[SIDE_TABLE_KIND.indexOf('gridTracks')], 1);
+  for (const cls of ['nofb-env']) {
     const idx = byClass.get(cls);
     assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
     assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
   }
-  assert.equal(run.nodeErrors.length, 3);
+  assert.equal(run.nodeErrors.length, 1);
   for (const entry of run.nodeErrors) {
     assert.equal(entry.code, STYLE_KERNEL_NODE_ERROR.UNSUPPORTED);
     assert.equal(entry.name, 'UNSUPPORTED');
@@ -1175,8 +1192,8 @@ test('M67 supported slice-2 features resolve; out-of-slice features fail closed 
   assert.throws(
     () => bridge.resolve({ rules: rulesBytes, tree: treeBytes }),
     hasCode(STYLE_KERNEL_ERROR.NODE_UNSUPPORTED, (err) => {
-      assert.equal(err.details.nodeErrors.length, 3);
-      assert.equal(err.details.nodeIndex, byClass.get('gridt'));
+      assert.equal(err.details.nodeErrors.length, 1);
+      assert.equal(err.details.nodeIndex, byClass.get('nofb-env'));
     }),
   );
 
@@ -1293,8 +1310,8 @@ test('M67 rev1 corpus parity: schemaRev 1 tree matches the JS rev1 records, side
   assert.equal(run.status, 0);
   assert.equal(run.rulesStatus, 0);
   assert.equal(run.treeStatus, 0);
-  assert.equal(run.ok, false);
-  assert.equal(run.errorCount, CORPUS_FAIL_CLOSED.length);
+  assert.equal(run.ok, true);
+  assert.equal(run.errorCount, 0);
   assert.deepEqual(run.errors, rev0Run.errors);
   assert.equal(run.recomputedCount, rev0Run.recomputedCount);
   assert.deepEqual(Array.from(run.sideBytes), Array.from(rev0Run.sideBytes), 'rev1 only extends record words');
@@ -1495,8 +1512,10 @@ test('M67/M116/M182 decodeSideTables: UST1 v1 live dump matches reference decode
   legacyTrailing.set(emptyHeader);
   assert.throws(() => decodeSideTables(legacyTrailing), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
 
-  // Non-zero gridTracks counts are out of slice; a non-zero animations count
-  // without row bytes is rejected as truncated.
+  // M236: a non-zero gridTracks count without row bytes is rejected as
+  // truncated (the full gridTracks row format is covered by the dedicated
+  // M236 SST1 test below); a non-zero animations count without row bytes is
+  // rejected as truncated too.
   const unexpectedGrid = emptyHeader.slice();
   new DataView(unexpectedGrid.buffer, unexpectedGrid.byteOffset, unexpectedGrid.byteLength)
     .setUint32(4 + 4 + 4 + 7 * 4, 1, true);
@@ -1508,6 +1527,433 @@ test('M67/M116/M182 decodeSideTables: UST1 v1 live dump matches reference decode
     truncatedAnimations.byteLength,
   ).setUint32(4 + 4 + 4 + 8 * 4, 1, true);
   assert.throws(() => decodeSideTables(truncatedAnimations), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
+});
+
+// ---------------------------------------------------------------------------
+// 8b. M236: AST1 safe-area insets + gridTracks UST1/SST1 decoding
+// ---------------------------------------------------------------------------
+
+test('M236 encodeTree safe-area insets: TREE_FLAG_SAFE_AREA_INSETS bit2 + four f64 insets, byte-identical to the M15 harness', () => {
+  const root = doc([el('div', { className: 'e', children: [textNode('x')] })]);
+  const viewport = { width: 320, height: 480 };
+  const insets = { top: 47, right: 5, bottom: 34, left: 2 };
+  assert.equal(TREE_FLAG_UA_DEFAULTS, 1);
+  assert.equal(TREE_FLAG_SCHEMA_REV1, 2);
+  assert.equal(TREE_FLAG_SAFE_AREA_INSETS, 4);
+
+  const legacy = encodeTree(root, { viewport });
+  const withInsets = encodeTree(root, { viewport, safeAreaInsets: insets });
+  assert.deepEqual(
+    Array.from(withInsets),
+    Array.from(referenceEncodeTree(root, { viewport, safeAreaInsets: insets })),
+  );
+  assert.deepEqual(Array.from(legacy), Array.from(referenceEncodeTree(root, { viewport })));
+  assert.equal(withInsets.length, legacy.length + 32, 'four f64 insets append 32 bytes');
+  const legacyView = new DataView(legacy.buffer, legacy.byteOffset, legacy.byteLength);
+  const insetsView = new DataView(withInsets.buffer, withInsets.byteOffset, withInsets.byteLength);
+  assert.equal(legacyView.getUint32(36, true), TREE_FLAG_UA_DEFAULTS, 'absent safeAreaInsets keeps bit2 clear');
+  assert.equal(legacyView.getUint32(36, true) & TREE_FLAG_SAFE_AREA_INSETS, 0);
+  assert.equal(insetsView.getUint32(36, true), TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SAFE_AREA_INSETS);
+  assert.equal(insetsView.getFloat64(40, true), 47);
+  assert.equal(insetsView.getFloat64(48, true), 5);
+  assert.equal(insetsView.getFloat64(56, true), 34);
+  assert.equal(insetsView.getFloat64(64, true), 2);
+  // The node payload starts after the 32-byte inset block.
+  assert.deepEqual(Array.from(withInsets.subarray(72)), Array.from(legacy.subarray(40)));
+
+  // Array form, clamping, missing fields and schemaRev combos mirror the harness.
+  assert.deepEqual(
+    Array.from(encodeTree(root, { viewport, safeAreaInsets: [47, 5, 34, 2] })),
+    Array.from(withInsets),
+  );
+  const clamped = encodeTree(root, { viewport, safeAreaInsets: { top: -3, right: 4, bottom: -0, left: 0.5 } });
+  const clampedView = new DataView(clamped.buffer, clamped.byteOffset, clamped.byteLength);
+  assert.equal(clampedView.getUint32(36, true) & TREE_FLAG_SAFE_AREA_INSETS, TREE_FLAG_SAFE_AREA_INSETS);
+  assert.equal(clampedView.getFloat64(40, true), 0);
+  assert.equal(clampedView.getFloat64(48, true), 4);
+  assert.equal(clampedView.getFloat64(56, true), 0);
+  assert.equal(clampedView.getFloat64(64, true), 0.5);
+  const partial = encodeTree(root, { viewport, safeAreaInsets: { left: 9 } });
+  const partialView = new DataView(partial.buffer, partial.byteOffset, partial.byteLength);
+  assert.deepEqual([0, 1, 2, 3].map((i) => partialView.getFloat64(40 + i * 8, true)), [0, 0, 0, 9]);
+  const rev1Insets = { viewport, schemaRev: 1, safeAreaInsets: insets };
+  const rev1Bytes = encodeTree(root, rev1Insets);
+  assert.deepEqual(Array.from(rev1Bytes), Array.from(referenceEncodeTree(root, rev1Insets)));
+  const rev1View = new DataView(rev1Bytes.buffer, rev1Bytes.byteOffset, rev1Bytes.byteLength);
+  assert.equal(
+    rev1View.getUint32(36, true),
+    TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1 | TREE_FLAG_SAFE_AREA_INSETS,
+  );
+
+  // Non-finite or non-numeric insets fail closed typed.
+  for (const bad of [NaN, Infinity, -Infinity, 'nope']) {
+    assert.throws(
+      () => encodeTree(root, { viewport, safeAreaInsets: { top: bad } }),
+      hasCode(STYLE_KERNEL_ERROR.INVALID_TREE, (err) => assert.equal(err.details.key, 'top')),
+      `safeAreaInsets.top ${String(bad)} must fail closed`,
+    );
+  }
+});
+
+test('M236 encodeTree safe-area insets resolve env() through the kernel bridge', () => {
+  const rules = rulesToApr1([
+    { selector: '.top', declarations: { width: 'env(safe-area-inset-top)' } },
+    { selector: '.pad', declarations: { 'padding-left': 'calc(10px + env(safe-area-inset-left))' } },
+    { selector: '.filter', declarations: { filter: 'blur(env(safe-area-inset-left))' } },
+  ]);
+  const root = doc([
+    el('div', { className: 'top' }),
+    el('div', { className: 'pad' }),
+    el('div', { className: 'filter' }),
+  ]);
+  const byClass = new Map();
+  for (const { node, index } of collectElementNodeIndices(root)) byClass.set(node.className, index);
+  const f32bits = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
+  const insets = { top: 47, right: 5, bottom: 34, left: 2 };
+
+  const insetRun = bridge.resolve({
+    rules,
+    tree: encodeTree(root, { viewport: VIEWPORT, safeAreaInsets: insets }),
+  });
+  assert.equal(insetRun.ok, true);
+  assert.equal(insetRun.records[byClass.get('top')][STYLE_V2_WORD.WIDTH_UNIT], STYLE_V2_UNIT.px);
+  assert.equal(insetRun.records[byClass.get('top')][STYLE_V2_WORD.WIDTH_VALUE], f32bits(47));
+  assert.equal(insetRun.records[byClass.get('pad')][STYLE_V2_WORD.PADDING_LEFT_VALUE], f32bits(12));
+  const filterRef = insetRun.records[byClass.get('filter')][STYLE_V2_SIDE_REF.filterChainId];
+  assert.notEqual(filterRef, 0);
+  assert.equal(insetRun.sideTables.filters[filterRef - 1].steps[0].value, 2);
+
+  const legacyRun = bridge.resolve({ rules, tree: encodeTree(root, { viewport: VIEWPORT }) });
+  assert.equal(legacyRun.ok, true);
+  assert.equal(legacyRun.records[byClass.get('top')][STYLE_V2_WORD.WIDTH_VALUE], 0, 'flag clear -> 0px insets');
+  assert.equal(legacyRun.records[byClass.get('pad')][STYLE_V2_WORD.PADDING_LEFT_VALUE], f32bits(10));
+});
+
+test('M236 decodeUst1SideTables accepts gridTracks rows (masks 0x07/0x0f/0x17/0x1f), extension fields and the fifth gridLineNames pool', () => {
+  const maskRules = [
+    ['base', { display: 'grid', 'grid-template-columns': '1fr' }, 0x07],
+    ['auto-cols', { display: 'grid', 'grid-template-columns': '1fr', 'grid-auto-columns': '40px' }, 0x0f],
+    ['auto-rows', { display: 'grid', 'grid-template-columns': '1fr', 'grid-auto-rows': '20px' }, 0x17],
+    ['auto-both', { display: 'grid', 'grid-template-columns': '1fr', 'grid-auto-columns': '40px', 'grid-auto-rows': '20px' }, 0x1f],
+  ];
+  for (const [name, declarations, expectedMask] of maskRules) {
+    const rules = rulesToApr1([{ selector: `.${name}`, declarations }]);
+    const tree = encodeTree(doc([el('div', { className: name })]), { viewport: VIEWPORT });
+    const run = bridge.resolve({ rules, tree });
+    assert.equal(run.ok, true, `${name} resolves`);
+    const decoded = decodeUst1(run.sideBytes);
+    assert.equal(decoded.directory[7].fieldMaskLo, expectedMask, `${name} gridTracks UST1 field mask`);
+    assert.equal(run.sideTables.gridTracks.length, 1, `${name} gridTracks row decoded`);
+    assert.equal(run.sideTables.gridTracks[0].axis, 1);
+    assert.equal(run.sideRowCounts[SIDE_TABLE_KIND.indexOf('gridTracks')], 1);
+    assert.deepEqual(run.sideTables, decodeUst1SideTables(run.sideBytes));
+    assert.deepEqual(run.sideTables, referenceDecodeUst1SideTables(run.sideBytes));
+    assert.deepEqual(run.sideTables, referenceDecodeSideTables(run.sideBytes));
+    assert.equal('gridLineNames' in run.sideTables, false, `${name}: no named lines keeps 4-pool shape`);
+    assert.equal(Object.keys(run.sideTables).length, STYLE_KERNEL_SIDE_TABLE_COUNT + STYLE_KERNEL_SST1_STRING_POOL_COUNT);
+  }
+
+  const gridRules = [
+    {
+      selector: '.g-lines',
+      declarations: {
+        display: 'grid',
+        'grid-template-columns': '1fr',
+        'grid-column-start': 'header',
+        'grid-column-end': 'span 2 header',
+        'grid-row-start': '2',
+        'grid-row-end': 'span 3',
+      },
+    },
+    {
+      selector: '.g-names',
+      declarations: {
+        display: 'grid',
+        'grid-template-columns': '[col-a] 1fr [col-b] 2fr [col-c]',
+        'grid-template-rows': '[row-a] 10px [row-b]',
+        'grid-column-start': 'main',
+        'grid-row-end': 'span row-a',
+      },
+    },
+    {
+      selector: '.g-af',
+      declarations: { display: 'grid', 'grid-template-columns': '1fr', 'grid-auto-flow': 'column dense' },
+    },
+    {
+      selector: '.g-auto',
+      declarations: {
+        display: 'grid',
+        'grid-template-columns': '1fr',
+        'grid-auto-rows': 'minmax(10px, 1fr)',
+        'grid-auto-columns': '50px 2fr',
+      },
+    },
+    {
+      selector: '.g-repeat',
+      declarations: {
+        display: 'grid',
+        'grid-template-columns': 'repeat(2, 10px 20px) repeat(auto-fill, minmax(40px, 1fr))',
+      },
+    },
+    {
+      selector: '.g-calc',
+      declarations: { display: 'grid', 'grid-template-columns': 'calc(10px + env(safe-area-inset-left)) 1fr' },
+    },
+  ];
+  const root = doc(gridRules.map((rule) => el('div', { className: rule.selector.slice(1) })));
+  const run = bridge.resolve({ rules: rulesToApr1(gridRules), tree: encodeTree(root, { viewport: VIEWPORT }) });
+  assert.equal(run.ok, true);
+  const decoded = decodeUst1(run.sideBytes);
+  assert.equal(decoded.directory[7].fieldMaskLo, 0x1f, 'auto track payload sets bits 3/4');
+  assert.deepEqual(run.sideTables, decodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(run.sideTables, referenceDecodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(run.sideTables, referenceDecodeSideTables(run.sideBytes));
+  assert.equal(
+    Object.keys(run.sideTables).length,
+    STYLE_KERNEL_SIDE_TABLE_COUNT + STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES,
+  );
+  assert.equal(
+    Object.keys(run.sideTables).at(-1),
+    STYLE_KERNEL_SST1_GRID_LINE_NAMES_POOL,
+    'gridLineNames pool appended after the four legacy pools',
+  );
+  const gridLineNames = run.sideTables.gridLineNames;
+  assert.ok(Array.isArray(gridLineNames) && gridLineNames.length > 0);
+  for (const expected of ['header', 'col-a', 'col-b', 'col-c', 'row-a', 'row-b', 'main']) {
+    assert.ok(gridLineNames.includes(expected), `gridLineNames pool carries ${expected}`);
+  }
+
+  const rows = run.sideTables.gridTracks;
+  assert.equal(rows.length, gridRules.length);
+  const linesRow = rows[0];
+  assert.deepEqual(linesRow.columnStart, { kind: 3, value: 1, name: gridLineNames.indexOf('header') + 1 });
+  assert.deepEqual(linesRow.columnEnd, { kind: 4, value: 2, name: gridLineNames.indexOf('header') + 1 });
+  assert.deepEqual(linesRow.rowStart, { kind: 1, value: 2, name: 0 });
+  assert.deepEqual(linesRow.rowEnd, { kind: 2, value: 3, name: 0 });
+  assert.equal(linesRow.flags, 1);
+  assert.equal('autoFlow' in linesRow, false, 'CSS-initial autoFlow omitted');
+  assert.equal('autoColumns' in linesRow, false);
+  assert.equal('autoRows' in linesRow, false);
+
+  const namesRow = rows[1];
+  assert.equal(namesRow.axis, 3);
+  assert.deepEqual(namesRow.tracks.map((t) => t.kind), [9, 3, 9, 3, 9]);
+  assert.equal(gridLineNames[namesRow.tracks[0].nameIds[0] - 1], 'col-a');
+  assert.equal(gridLineNames[namesRow.tracks[2].nameIds[0] - 1], 'col-b');
+  assert.equal(gridLineNames[namesRow.tracks[4].nameIds[0] - 1], 'col-c');
+  assert.equal(gridLineNames[namesRow.columnStart.name - 1], 'main');
+  assert.equal(namesRow.rowEnd.kind, 4);
+  assert.equal(gridLineNames[namesRow.rowEnd.name - 1], 'row-a');
+
+  const afRow = rows[2];
+  assert.equal(afRow.autoFlow, 6, 'column dense = COLUMN|DENSE');
+  assert.equal(afRow.flags, 1, 'explicit flag');
+
+  const autoRow = rows[3];
+  assert.equal(autoRow.autoColumns.length, 2);
+  assert.equal(autoRow.autoColumns[0].value, 50);
+  assert.equal(autoRow.autoRows[0].kind, 6, 'minmax auto row');
+  assert.equal(autoRow.autoRows[0].max.kind, 3);
+
+  const repeatRow = rows[4];
+  assert.equal(repeatRow.tracks[0].kind, 8);
+  assert.equal(repeatRow.tracks[0].countKind, 1);
+  assert.equal(repeatRow.tracks[0].count, 2);
+  assert.equal(repeatRow.tracks[1].countKind, 2, 'auto-fill repeat');
+  assert.equal(repeatRow.tracks[1].tracks[0].kind, 6);
+  assert.equal('flags' in repeatRow, false, 'base row carries no extension payload');
+
+  const calcRow = rows[5];
+  assert.equal(calcRow.tracks[0].unit, 1);
+  assert.equal(calcRow.tracks[0].value, 10, 'emit-time env insets are 0 like the JS emitter');
+});
+
+function sst1Fixture({ gridRows = [], gridLineNames = [] } = {}) {
+  const out = [];
+  const u8 = (v) => out.push(v & 0xff);
+  const u32 = (v) => out.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+  const f64 = (v) => {
+    const buf = new ArrayBuffer(8);
+    new DataView(buf).setFloat64(0, v, true);
+    out.push(...new Uint8Array(buf));
+  };
+  const bool = (v) => u8(v ? 1 : 0);
+  const str = (s) => {
+    u32(s.length);
+    for (let i = 0; i < s.length; i += 1) {
+      const u = s.charCodeAt(i);
+      u8(u & 0xff);
+      u8((u >>> 8) & 0xff);
+    }
+  };
+  const track = (t) => {
+    u32(t.kind);
+    u32(t.unit);
+    f64(t.value);
+    bool(t.pxTerm !== undefined);
+    if (t.pxTerm !== undefined) f64(t.pxTerm);
+    u32(t.countKind);
+    u32(t.count);
+    for (const child of [t.min, t.max, t.fitValue]) {
+      bool(child !== null);
+      if (child !== null) track(child);
+    }
+    u32(t.tracks.length);
+    for (const child of t.tracks) track(child);
+    u32(t.nameIds.length);
+    for (const id of t.nameIds) u32(id);
+  };
+  const trackList = (list) => {
+    u32(list.length);
+    for (const t of list) track(t);
+  };
+  const line = (l) => {
+    u32(l.kind);
+    u32(l.value);
+    u32(l.name);
+  };
+  out.push(0x53, 0x53, 0x54, 0x31);
+  u32(STYLE_KERNEL_SST1_VERSION);
+  u32(STYLE_KERNEL_SIDE_TABLE_COUNT);
+  const gridKind = SIDE_TABLE_KIND.indexOf('gridTracks');
+  for (let kind = 0; kind < STYLE_KERNEL_SIDE_TABLE_COUNT; kind += 1) {
+    if (kind !== gridKind) {
+      u32(0);
+      continue;
+    }
+    u32(gridRows.length);
+    for (const row of gridRows) {
+      u32(row.axis);
+      trackList(row.tracks);
+      trackList(row.columnTracks);
+      trackList(row.rowTracks);
+      u32(row.autoFlow);
+      line(row.columnStart);
+      line(row.columnEnd);
+      line(row.rowStart);
+      line(row.rowEnd);
+      u32(row.flags);
+      trackList(row.autoColumns);
+      trackList(row.autoRows);
+    }
+  }
+  const hasGridLineNames = gridLineNames.length > 0;
+  u32(hasGridLineNames
+    ? STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES
+    : STYLE_KERNEL_SST1_STRING_POOL_COUNT);
+  for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) {
+    if (pool === 'resources') {
+      u32(1);
+      str('bg.png');
+    } else {
+      u32(0);
+    }
+  }
+  if (hasGridLineNames) {
+    u32(gridLineNames.length);
+    for (const name of gridLineNames) str(name);
+  }
+  return Uint8Array.from(out);
+}
+
+test('M236 legacy SST1 v2 decoder accepts gridTracks rows and the optional fifth gridLineNames pool', () => {
+  const trackNode = (overrides = {}) => ({
+    kind: 2,
+    unit: 1,
+    value: 40,
+    countKind: 0,
+    count: 0,
+    min: null,
+    max: null,
+    fitValue: null,
+    tracks: [],
+    nameIds: [],
+    ...overrides,
+  });
+  const gridRow = {
+    axis: 3,
+    tracks: [
+      trackNode({ kind: 9, unit: 0, value: 0, nameIds: [1] }),
+      trackNode({
+        kind: 6,
+        unit: 0,
+        value: 0,
+        min: trackNode(),
+        max: trackNode({ kind: 3, value: 1 }),
+      }),
+    ],
+    columnTracks: [trackNode({ unit: 8, value: 10, pxTerm: 2 })],
+    rowTracks: [trackNode()],
+    autoFlow: 6,
+    columnStart: { kind: 3, value: 1, name: 1 },
+    columnEnd: { kind: 4, value: 2, name: 1 },
+    rowStart: { kind: 1, value: 2, name: 0 },
+    rowEnd: { kind: 2, value: 3, name: 0 },
+    flags: 1,
+    autoColumns: [trackNode({ value: 40 })],
+    autoRows: [trackNode({ value: 20 })],
+  };
+  const fivePoolBytes = sst1Fixture({ gridRows: [gridRow], gridLineNames: ['header'] });
+  const decoded = decodeSideTables(fivePoolBytes);
+  assert.deepEqual(decoded, referenceDecodeSst1(fivePoolBytes));
+  assert.equal(decoded.gridTracks.length, 1);
+  const row = decoded.gridTracks[0];
+  assert.equal(row.axis, 3);
+  assert.equal(row.autoFlow, 6);
+  assert.equal(row.flags, 1);
+  assert.deepEqual(row.columnStart, { kind: 3, value: 1, name: 1 });
+  assert.deepEqual(row.columnEnd, { kind: 4, value: 2, name: 1 });
+  assert.deepEqual(row.rowStart, { kind: 1, value: 2, name: 0 });
+  assert.deepEqual(row.rowEnd, { kind: 2, value: 3, name: 0 });
+  assert.equal(row.tracks[0].kind, 9);
+  assert.deepEqual(row.tracks[0].nameIds, [1]);
+  assert.equal(row.tracks[0].pxTerm, 0);
+  assert.equal(row.tracks[1].min.value, 40);
+  assert.equal(row.tracks[1].max.kind, 3);
+  assert.equal(row.columnTracks[0].unit, 8);
+  assert.equal(row.columnTracks[0].pxTerm, 2);
+  assert.equal(row.autoColumns[0].value, 40);
+  assert.equal(row.autoRows[0].value, 20);
+  assert.deepEqual(decoded.gridLineNames, ['header']);
+  assert.deepEqual(decoded.resources, ['bg.png']);
+  assert.equal(
+    Object.keys(decoded).length,
+    STYLE_KERNEL_SIDE_TABLE_COUNT + STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES,
+  );
+  assert.equal(STYLE_KERNEL_SST1_GRID_LINE_NAMES_POOL, 'gridLineNames');
+  assert.equal(STYLE_KERNEL_SST1_STRING_POOL_COUNT_WITH_GRID_LINE_NAMES, 5);
+
+  // Legacy 4-pool dumps with gridTracks rows omit the gridLineNames key.
+  const fourPoolBytes = sst1Fixture({ gridRows: [gridRow] });
+  const fourPool = decodeSideTables(fourPoolBytes);
+  assert.deepEqual(fourPool, referenceDecodeSst1(fourPoolBytes));
+  assert.equal('gridLineNames' in fourPool, false);
+  assert.equal(fourPool.gridTracks.length, 1);
+  assert.equal(
+    Object.keys(fourPool).length,
+    STYLE_KERNEL_SIDE_TABLE_COUNT + STYLE_KERNEL_SST1_STRING_POOL_COUNT,
+  );
+
+  // Pool counts outside 4/5 fail closed; truncated gridTracks rows too.
+  const emptyFour = sst1Fixture({});
+  const poolCountOffset = 4 + 4 + 4 + STYLE_KERNEL_SIDE_TABLE_COUNT * 4;
+  for (const badCount of [3, 6]) {
+    const badPool = emptyFour.slice();
+    new DataView(badPool.buffer, badPool.byteOffset, badPool.byteLength)
+      .setUint32(poolCountOffset, badCount, true);
+    assert.throws(
+      () => decodeSideTables(badPool),
+      hasCode(STYLE_KERNEL_ERROR.SST1_INVALID, (err) => assert.equal(err.details.poolCount, badCount)),
+      `pool count ${badCount} must fail closed`,
+    );
+  }
+  for (const cut of [12 + (SIDE_TABLE_KIND.indexOf('gridTracks') + 2) * 4, fivePoolBytes.length - 3]) {
+    assert.throws(
+      () => decodeSideTables(fivePoolBytes.slice(0, cut)),
+      hasCode(STYLE_KERNEL_ERROR.SST1_INVALID),
+      `truncated SST1 at ${cut}`,
+    );
+  }
 });
 
 // ---------------------------------------------------------------------------
