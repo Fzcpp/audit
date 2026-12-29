@@ -118,9 +118,9 @@
 - **在途（未合入，不记入上表完成项；本表只编码 merged / in-flight，台账子状态与快照之后的分支尖只登记在台账）**：M31（尖 `6548b4dd`）、M40（尖 `996c8ed2`）、M41（尖 `1e0bdb42`）、M48（尖 `b89b7f32`）均已核非基线祖先；M42 与 M49–M65 为 in-flight（快照时点分支尖见 `docs/09` §0.7.4 台账注记，快照后尖变动只登记在台账）。分支自测数字以合入时重跑为准，本节不重断言。
 - **未通过/未测**【未证实待验】：`windowValid=true` 正式 A/B 账本仍未产出（M30/M47 仅工具链落盘，硬件 runner 为 M65 计划项）；M1/M2 正式硬门仍未通过；L3/L4 未验；F-2/R-5（main 口径）/R-6/T-1/T-2 未做（R-5 在 Tower 基线已由 M5 落地）。全量 `node --test` 数字仍为 §0.1b 口径（13,791 tests），r6 未重跑全量补数。
 
-### 0.1f 2026-12-29 P6 统一核心真链接波次（M115–M147 组，Tower 合入尖 `4b5c4c59`，mission as-of `73b42ed1`，M148 同步）证据对照表
+### 0.1f 2026-12-29 P6 统一核心真链接波次（M115–M147 组 + M136/M140/M146，Tower 合入尖 `659e887d`，mission as-of `73b42ed1`，M148 同步（r2 rebase））证据对照表
 
-> 基点 `audit-tower-base` 合入尖 **`4b5c4c59`**（M144 merge）；mission as-of 为其父 **`73b42ed1`**（M147 merge）。`ac493eaa..4b5c4c59` 共 46 提交 / 21 merge（`git log` 实测）。五份 dist wasm 于 `4b5c4c59` 树以 Node `WebAssembly.Module.exports/imports` + 实例化（core）+ `sha256sum` 实测【代码实证】；测试数只引各合入提交/PR 已声明的定向套件，本任务未重跑 cargo/全量，不补未跑数字。与 §0.1b–§0.1e（`main` wave3 / Tower 第二波次）是不同坐标线，§0.1c 的骨架口径由本节 supersede、历史行保留。
+> 基点 `audit-tower-base` 合入尖 **`659e887d`**（M146 merge；含 M136 `51f40bf9`、M140 `51076f55`）；mission as-of 为 **`73b42ed1`**（M147 merge）。`ac493eaa..4b5c4c59` 共 46 提交 / 21 merge（`git log` 实测，r1 时点行保留），其后至 `659e887d` 另合入 M136/M140/M146 三个 merge。五份 dist wasm 于 `659e887d` 树（与 `4b5c4c59` 逐份字节/sha 一致）以 Node `WebAssembly.Module.exports/imports` + 实例化（core）+ `sha256sum` 实测【代码实证】；测试数只引各合入提交/PR 已声明的定向套件，本任务未重跑 cargo/全量，不补未跑数字。与 §0.1b–§0.1e（`main` wave3 / Tower 第二波次）是不同坐标线，§0.1c 的骨架口径由本节 supersede、历史行保留。
 
 | Mission / 合入 sha | 做了什么 | 产物与诚实边界 |
 |---|---|---|
@@ -145,12 +145,16 @@
 | M133 `38e2f9a5`（`289f0380`） | bootstrap 测试 pin 真实 caps `0x7e` / 112 exports | 仅测试期望更新（`core-bootstrap.test.mjs`） |
 | M144 `4b5c4c59`（`4faa2132`） | UST1 Stage-0 golden corpus（`test/air-ust1/` corpus + 11 golden JSON + manifest） | 15 文件 +5,218 行，纯测试夹具；UST1 编解码器本身（M134/M135）未合入 |
 | M147 `73b42ed1`（`6e4551fe`） | core gate 对真实 `audit_core` dist 的 pin 测试 | 新增 `test/air-core-gate/core-dist-pin.test.mjs` 211 行；门工具对在树产物的回归钉 |
+| M136 `51f40bf9`（`a5b76924`） | StyleRecord v2 schema rev1 contracts + strict decoder | `src/air-contracts/` rev1 契约与严格解码已合入；M141 emit / M142 consume 未合入，rev1 未闭环 |
+| M140 `51076f55`（`98051033`） | FAF1 v2 units-based JS codec（v1 read-only compat） | JS 编解码已合入；M139 Rust crate completed 未合入、M143 接线 completed 未合入，字体权威未切默认 |
+| M146 `659e887d`（`3a0036b4` + r1 `7c80fa4b`） | CoreArena slot layout JS protocol over SharedArena（fail-closed reset probe、maxBytes fresh cap、syncing generation、opt-in strictCursor） | JS 协议已合入；M138 Rust `CoreArena` 模块 completed 未合入、统一核心未接线，零拷贝未在运行链生效 |
 
 **口径注记（P6 真链接波次）**：
 
-- **wasm 实测**【代码实证】（`4b5c4c59` 树）：统一核心 **1,498,628 B / 112 exports / 0 imports / 单 `memory`**（`087db090…cfd03`，abi 1 / caps `0x7e`）；独立四产物布局 **886,395 B / 37 / 0**（`63add7fc…b65d4f`）、样式 **541,537 B / 18 / 0**（`acfd7d9d…407`）、渲染计划 **122,163 B / 46 / 0**（`af59047f…206`）、字体 **188,478 B / 18 / 0**（`4ff50a71…cb`）。独立合计 1,738,573 B 仅作参考，统一后去重通常不同，不承诺更小（ADR-030）；体积为 provenance，无自设字节预算门（ADR-029）。
-- **在途（completed/active 未合入，不记入上表完成项）**【台账实测，`tower.status`】：M134 UST1 Rust codec（active）、M135 UST1 JS codec + ASV2 translator（active）、M136 StyleRecord v2 rev1 contracts（completed，分支尖 `0f0a86f9` 非基线祖先）、M137 设计文档登记（active，文档未落盘）、M138 CoreArena Rust 模块（active）、M139 FAF1 v2 Rust crate（active）、M140 FAF1 v2 JS codec（active）、M141 style rev1 emit（active）、M142 layout rev1 consume（active）、M143 text-layout 字体权威接线（active）、M145 legacy removal inventory（completed 未合入）、M146 CoreArena JS slot protocol（completed，评审 `fix-then-merge` 待合入）；M112 survey 仍停 `0c419b9b` 未合入。
-- **未通过/未测**【未证实待验】：运行时默认仍走旧独立产物/纯 JS（M129–M132 均 opt-in/注入）；ASV2/SST1/AIRS 未统一（UST1 仅 Stage-0 golden）；零拷贝 arena 未接线（M138/M146 未合入）；字体权威未切默认（M143 未合入）；`windowValid=true` 正式 A/B、M1/M2 硬门、L3/L4 仍未通过/未验。本任务未重跑 `cargo test`/全量 `node --test`，不补未跑数字。
+- **wasm 实测**【代码实证】（`659e887d` 树，与 `4b5c4c59` 逐份一致）：统一核心 **1,498,628 B / 112 exports / 0 imports / 单 `memory`**（`087db090…cfd03`，abi 1 / caps `0x7e`）；独立四产物布局 **886,395 B / 37 / 0**（`63add7fc…b65d4f`）、样式 **541,537 B / 18 / 0**（`acfd7d9d…407`）、渲染计划 **122,163 B / 46 / 0**（`af59047f…206`）、字体 **188,478 B / 18 / 0**（`4ff50a71…cb`）。独立合计 1,738,573 B 仅作参考，统一后去重通常不同，不承诺更小（ADR-030）；体积为 provenance，无自设字节预算门（ADR-029）。
+- **已合入增补（r2，`4b5c4c59..659e887d`）**：M136、M140、M146 三行已记入上表（见上表末三行），不再列为在途。
+- **在途（completed/active 未合入，不记入上表完成项）**【台账实测，`tower.status`，r2 时点】：M134 UST1 Rust codec（completed 未合入）、M135 UST1 JS codec + ASV2 translator（active）、M137 设计文档登记（active，文档未落盘）、M138 CoreArena Rust 模块（completed 未合入）、M139 FAF1 v2 Rust crate（completed 未合入）、M141 style rev1 emit（completed 未合入）、M142 layout rev1 consume（active）、M143 text-layout 字体权威接线（completed 未合入）；M112 survey 与 M145 legacy removal inventory 为 survey-merge 结案（台账 `merged`、零 diff，分支分别停 `0c419b9b`，设计/清单未落盘、删除未执行）。
+- **未通过/未测**【未证实待验】：运行时默认仍走旧独立产物/纯 JS（M129–M132 均 opt-in/注入）；ASV2/SST1/AIRS 未统一（UST1 仅 Stage-0 golden，M134/M135 未合入）；零拷贝 arena 未接线至运行链（M146 JS 协议已合入，M138 Rust 模块 completed 未合入）；字体权威未切默认（M140 已合入，M139/M143 completed 未合入）；StyleRecord rev1 未闭环（M136 已合入，M141 completed 未合入、M142 active）；`windowValid=true` 正式 A/B、M1/M2 硬门、L3/L4 仍未通过/未验。本任务未重跑 `cargo test`/全量 `node --test`，不补未跑数字。
 
 ### 0.2 明确**未通过 / 未测**的硬门与结论（诚实红线）
 
