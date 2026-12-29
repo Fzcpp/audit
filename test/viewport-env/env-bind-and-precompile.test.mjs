@@ -1,8 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { SECTION_SCHEMA, SEC_ENV_BIND } from '../../tools/compiler/compile-templates.mjs';
-import { ENV_BIND_STRIDE as IR_ENV_BIND_STRIDE, SEC_ENV_BIND as IR_SEC_ENV_BIND } from '../../src/ir-loader/format.mjs';
 import {
   SEC_ENV_BIND_TYPE,
   ENV_BIND_STRIDE,
@@ -19,14 +17,9 @@ import {
 } from '../../src/viewport-env/env-state.mjs';
 import { EnvDependencyRegistry } from '../../src/viewport-env/dependency-tracker.mjs';
 
-test('SEC_ENV_BIND (0x0001) constants and field order match compiler schema and spec §8.4/§8.5', () => {
-  assert.equal(SEC_ENV_BIND, 0x0001);
-  assert.equal(SEC_ENV_BIND_TYPE, SEC_ENV_BIND);
-  assert.equal(IR_SEC_ENV_BIND, SEC_ENV_BIND);
-  assert.equal(IR_ENV_BIND_STRIDE, 32);
+test('SEC_ENV_BIND (0x0001) constants and field order match spec §8.4/§8.5', () => {
+  assert.equal(SEC_ENV_BIND_TYPE, 0x0001);
   assert.equal(ENV_BIND_STRIDE, 32);
-  assert.equal(SECTION_SCHEMA.SEC_ENV_BIND.stride, 32);
-  assert.deepEqual(ENV_BIND_FIELDS, [...SECTION_SCHEMA.SEC_ENV_BIND.fields]);
   assert.deepEqual(ENV_BIND_FIELDS, [
     'bindFlags', 'layoutDprBits', 'renderScaleBits', 'viewportWidthBits',
     'viewportHeightBits', 'rootFontPxBits', 'baselineOffBits', 'reserved',

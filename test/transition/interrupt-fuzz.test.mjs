@@ -2,7 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { TransitionController } from '../../src/transition/timeline.mjs';
 import { TransitionManager } from '../../src/transition/color-tween.mjs';
-import { applySlotOps, SET_F32, APPLY_STATE_PATCH } from '../../src/ir/slots.mjs';
+
+function setF32Oracle(view, byteOffset, value) {
+  view[byteOffset / 4] = value;
+}
+
+function applyPatchOracle(view, table) {
+  for (const [byteOffset, , value] of table) setF32Oracle(view, byteOffset, value);
+}
 
 // Deterministic LCG pseudo-random source (fixed seeds -> reproducible failures).
 function makeRand(seed) {
@@ -34,7 +41,7 @@ const SCALAR_EASINGS = [
   'steps(1, jump-start)', 'steps(3, jump-none)', 'steps(4, jump-both)', 'steps(5)',
 ];
 
-test('M123 fuzz: TransitionController 5200 random interrupt steps settle byte-equal to direct applySlotOps, never non-finite mid-flight', { timeout: 20000 }, () => {
+test('M123 fuzz: TransitionController 5200 random interrupt steps settle byte-equal to direct typed-array oracle, never non-finite mid-flight', { timeout: 20000 }, () => {
   const rand = makeRand(0x1234ABCD);
   const lanes = 8;
   const view = new Float32Array(lanes);
@@ -68,7 +75,7 @@ test('M123 fuzz: TransitionController 5200 random interrupt steps settle byte-eq
     } else {
       ctrl.start(byteOffset, view[laneIdx], toVal, spec, now);
     }
-    applySlotOps({ f32: oracle }, [[SET_F32, byteOffset, toVal]]);
+    setF32Oracle(oracle, byteOffset, toVal);
 
     // Occasional same-target rewrite must not restart (CSS §3) but also must not
     // change the settled oracle value.
@@ -98,10 +105,10 @@ test('M123 fuzz: TransitionController 5200 random interrupt steps settle byte-eq
   // Final settle: advance far past every end time (step + injected clock agree).
   ctrl.step(now + 1000000);
   assert.equal(ctrl.activeCount, 0);
-  assertByteEqualView(view, oracle, 'Controller final settle vs applySlotOps oracle');
+  assertByteEqualView(view, oracle, 'Controller final settle vs typed-array oracle');
 
   // State-patch batch path: a whole patch table applied through transitions must
-  // also settle byte-equal to applying the same table via applySlotOps at once.
+  // also settle byte-equal to applying the same table directly to the oracle.
   const patchView = new Float32Array(4);
   const patchOracle = new Float32Array(4);
   const patchCtrl = new TransitionController({ target: patchView });
@@ -109,14 +116,14 @@ test('M123 fuzz: TransitionController 5200 random interrupt steps settle byte-eq
     [0, 'f32', 1.25], [4, 'f32', -3.5], [8, 'f32', 42], [12, 'f32', 0.001],
   ];
   patchCtrl.applyPatch(table.map(([byteOffset, , value]) => ({ byteOffset, value })), 'all 120ms ease-in-out', 0, true);
-  applySlotOps({ f32: patchOracle }, [[APPLY_STATE_PATCH, table]]);
+  applyPatchOracle(patchOracle, table);
   patchCtrl.step(60);
   assertAllFinite(patchView, 'applyPatch mid-flight');
   patchCtrl.step(10000);
-  assertByteEqualView(patchView, patchOracle, 'applyPatch settle vs APPLY_STATE_PATCH oracle');
+  assertByteEqualView(patchView, patchOracle, 'applyPatch settle vs patch-table oracle');
 });
 
-test('M123 fuzz: TransitionManager scalar+color 5200 random interrupt steps settle byte-equal to direct applySlotOps, never non-finite', { timeout: 20000 }, () => {
+test('M123 fuzz: TransitionManager scalar+color 5200 random interrupt steps settle byte-equal to direct typed-array oracle, never non-finite', { timeout: 20000 }, () => {
   const rand = makeRand(0x5EED123);
   const lanes = 8;
   const view = new Float32Array(lanes);
@@ -141,7 +148,7 @@ test('M123 fuzz: TransitionManager scalar+color 5200 random interrupt steps sett
       const track = mgr.getTrack(view, byteOffset);
       if (track && track.active) interrupts += 1;
       mgr.startProperty(view, byteOffset, undefined, toVal, { duration, delay, easing }, now);
-      applySlotOps({ f32: oracle }, [[SET_F32, byteOffset, toVal]]);
+      setF32Oracle(oracle, byteOffset, toVal);
     } else {
       // RGBA color block on lanes 4..7 (both premul modes; alpha frequently 0).
       // Scalar ops stay on lanes 0..3: a scalar retarget inside a color block's
@@ -156,7 +163,7 @@ test('M123 fuzz: TransitionManager scalar+color 5200 random interrupt steps sett
       if (track && track.active) interrupts += 1;
       mgr.startProperty(view, byteOffset, undefined, toVal, { duration, delay, easing, premul: rand() < 0.5 }, now);
       for (let k = 0; k < 4; k += 1) {
-        applySlotOps({ f32: oracle }, [[SET_F32, byteOffset + k * 4, toVal[k]]]);
+        setF32Oracle(oracle, byteOffset + k * 4, toVal[k]);
       }
     }
     mgr.tick(now);
@@ -177,7 +184,7 @@ test('M123 fuzz: TransitionManager scalar+color 5200 random interrupt steps sett
 
   mgr.tick(now + 1000000);
   assert.equal(mgr.activeCount, 0);
-  assertByteEqualView(view, oracle, 'Manager final settle vs applySlotOps oracle');
+  assertByteEqualView(view, oracle, 'Manager final settle vs typed-array oracle');
 });
 
 test('M123 fuzz: 150+ consecutive same-lane interrupts (no settle between) land byte-equal on the last target', () => {
@@ -192,7 +199,7 @@ test('M123 fuzz: 150+ consecutive same-lane interrupts (no settle between) land 
     for (let i = 0; i < 200; i += 1) {
       lastTo = Math.round((rand() * 2 - 1) * 100) / 11;
       ctrl.start(0, lastTo, { duration: 100, delay: Math.floor(rand() * 40) - 20, easing: SCALAR_EASINGS[Math.floor(rand() * SCALAR_EASINGS.length)] }, now);
-      applySlotOps({ f32: oracle }, [[SET_F32, 0, lastTo]]);
+      setF32Oracle(oracle, 0, lastTo);
       now += 1;
       ctrl.step(now);
       assertAllFinite(view, `Controller chain interrupt ${i}`);
@@ -215,7 +222,7 @@ test('M123 fuzz: 150+ consecutive same-lane interrupts (no settle between) land 
         easing: rand() < 0.5 ? 'linear' : 'cubic-bezier(0.68, -0.55, 0.26, 1.55)',
         premul: i % 2 === 0,
       }, now);
-      for (let k = 0; k < 4; k += 1) applySlotOps({ f32: oracle }, [[SET_F32, k * 4, toVal[k]]]);
+      for (let k = 0; k < 4; k += 1) setF32Oracle(oracle, k * 4, toVal[k]);
       now += 1;
       mgr.tick(now);
       assertAllFinite(view, `Manager color chain interrupt ${i}`);

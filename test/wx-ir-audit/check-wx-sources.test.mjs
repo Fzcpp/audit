@@ -345,7 +345,7 @@ test('stripCommentsAndStrings pure function masks comments and strings while pre
 test('CLI rejects invalid arguments and missing paths with exit code 2, and supports --help', () => {
   assert.equal(runCliProcess([], AUDIT_DIR).status, 2);
   assert.equal(runCliProcess(['/nonexistent/path/that/does/not/exist-12345'], AUDIT_DIR).status, 2);
-  assert.equal(runCliProcess(['--unknown-flag', 'src/ir'], AUDIT_DIR).status, 2);
+  assert.equal(runCliProcess(['--unknown-flag', 'src/air-runtime'], AUDIT_DIR).status, 2);
   assert.equal(runCliProcess(['--help'], AUDIT_DIR).status, 0);
   assert.throws(() => parseCheckWxSourcesArgs(['--out']), /requires a value/);
 });

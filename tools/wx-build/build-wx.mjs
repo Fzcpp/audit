@@ -56,8 +56,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
-import { buildContainer, buildStringsSection, openContainer } from '../../src/ir/container.mjs';
-import { SEC_ENV_BIND, SEC_STRINGS } from '../../src/ir-loader/format.mjs';
+import { buildContainer, buildStringsSection, openContainer, SEC_ENV_BIND, SEC_STRINGS } from './air1-container.mjs';
 import {
   PROBE_LOG_PREFIX,
   WASM_URL_RE,
@@ -1012,7 +1011,7 @@ export function launcherGameJs(plan) {
   // 小游戏主包启动器（纯 IIFE，无 App()）：触发 wx.loadSubpackage；
   // 分包根 game.js 由宿主在加载成功时自动执行，成功回调里跑最小 L3 探针：
   // 经 wx.getFileSystemManager().readFileSync 读分包 AIR1 package.bin，
-  // 以与 src/ir/container.mjs openContainer 一致的布局（28B 头 + 20B 目录
+  // 以与 tools/wx-build/air1-container.mjs openContainer 一致的布局（28B 头 + 20B 目录
   // 项）验 sections/bytes，再按冻结区段表（docs/07 §9.2，SEC_STRINGS=0x0002
   // elementStride=0）校验字符串池（池头 stringCount 与目录 elementCount
   // 一致，与 wx-entry 自带只读 AIR1 解码口径一致），并尽力触达 WXWebAssembly.instantiate

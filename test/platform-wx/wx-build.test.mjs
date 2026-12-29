@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { createHash } from 'node:crypto';
 
 import {
   WX_BUILD_MARKER_FILE,
@@ -16,7 +17,13 @@ import {
   runCli,
   slugFromAir1Path,
 } from '../../tools/wx-build/build-wx.mjs';
-import { openContainer } from '../../src/ir/container.mjs';
+import {
+  buildContainer,
+  buildStringsSection,
+  openContainer,
+  SEC_ENV_BIND,
+  SEC_STRINGS,
+} from '../../tools/wx-build/air1-container.mjs';
 import { inspectWxPackageDir, runPackageGate } from '../../tools/wx-package-gate/package-gate.mjs';
 import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 
@@ -35,6 +42,43 @@ test('buildMinimalAir1 produces a valid AIR1 container', () => {
   const container = openContainer(bytes);
   assert.equal(container.magic, 'AIR1');
   assert.ok(container.sections.length >= 2);
+});
+
+test('inlined AIR1 container builder is byte-deterministic and matches pre-inline golden bytes', () => {
+  const toU8 = (b) => (b instanceof Uint8Array ? b : new Uint8Array(b));
+  const sha256 = (b) => createHash('sha256').update(Buffer.from(toU8(b))).digest('hex');
+
+  const minimal = buildMinimalAir1();
+  assert.equal(minimal.byteLength, 168);
+  assert.equal(sha256(minimal), '8bcc37d0fc03a02f94dadd522e434d196724e2e063fd4f00cc9f427abf6e0bbe');
+  assert.deepEqual(buildMinimalAir1(), minimal);
+
+  const envBind = new Uint32Array(8);
+  envBind[0] = 1;
+  envBind[1] = 390;
+  envBind[2] = 844;
+  envBind[3] = 2;
+  envBind[4] = 0x12345678;
+  envBind[5] = 16;
+  envBind[6] = 7;
+  envBind[7] = 0;
+  const rich = buildContainer({
+    schemaHash: 0xdeadbeef,
+    engineHash: 0x12345678,
+    fontProfileHash: 7,
+    flags: 0,
+    sections: [
+      { sectionType: SEC_ENV_BIND, elementStride: 32, elementCount: 1, bytes: new Uint8Array(envBind.buffer) },
+      buildStringsSection(['audit-wx-build-template', '', '中文字符', 'emoji:😀', 'plain-ascii'], SEC_STRINGS),
+    ],
+  });
+  assert.equal(rich.byteLength, 228);
+  assert.equal(sha256(rich), '537b580dbf620e9708e194e8226aee4b12480c03dd6638e5a8f7e5020189b69e');
+  const opened = openContainer(rich);
+  assert.deepEqual(opened.sections.map((s) => [s.sectionType, s.elementStride, s.elementCount, s.byteOffset, s.byteLength]), [
+    [SEC_ENV_BIND, 32, 1, 68, 32],
+    [SEC_STRINGS, 0, 5, 100, 128],
+  ]);
 });
 
 test('synthetic build writes main+subpackage layout and passes package gate', () => {

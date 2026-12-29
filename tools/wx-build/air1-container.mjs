@@ -1,50 +1,183 @@
-import {
-  ByteReader,
-  ByteWriter,
-  asUint8Array,
-  checkRange,
-  encodeUtf16Units,
-  readFixedAscii,
-} from './bytes.mjs';
+// 构建期内联 AIR1 容器最小实现（tools/wx-build 专用，纯 Node，不进 wx bundle）。
+// 原构建链复用已退役 IR 包的容器实现与区段常量；
+// F-7 把 build-wx 与相关测试所需的最小常量/函数内联在此，
+// 保持 AIR1 package.bin 的生成字节与内联前逐字节一致（28B 固定头 + 20B 目录项、
+// 4 字节对齐、LE 编码、SEC_ENV_BIND=0x0001 / SEC_STRINGS=0x0002）。
+// 运行时 src/ 与 wx bundle 不得引用本模块。
+
+export const SEC_ENV_BIND = 0x0001;
+export const SEC_STRINGS = 0x0002;
 
 export const MAGIC = 'AIR1';
-// Plain Uint8Array, like LK2_MAGIC_BYTES/LKO2_MAGIC_BYTES in sibling modules.
-// A genuine typed array cannot be made read-only (index writes cannot be
-// intercepted, and .buffer/.subarray expose the live store), while a Proxy
-// facade would break ArrayBuffer.isView/structuredClone and buildContainer's
-// view acceptance. Internal callers use the MAGIC string, so mutating this
-// export cannot corrupt containers built or opened by this module.
-export const MAGIC_BYTES = Uint8Array.of(0x41, 0x49, 0x52, 0x31);
 export const FORMAT_VERSION = 1;
 export const FIXED_HEADER_SIZE = 28;
 export const DIRECTORY_ENTRY_SIZE = 20;
-export const SECTION_DIRECTORY_ENTRY_SIZE = DIRECTORY_ENTRY_SIZE;
+export const STRING_POOL_HEADER_SIZE = 12;
 
-export const HEADER_OFFSETS = Object.freeze({
-  magic: 0,
-  formatVersion: 4,
-  headerSize: 6,
-  flags: 8,
-  schemaHash: 12,
-  engineHash: 16,
-  fontProfileHash: 20,
-  sectionCount: 24,
-  reserved: 26,
-});
+function asUint8Array(source) {
+  if (source instanceof Uint8Array) return source;
+  if (ArrayBuffer.isView(source)) {
+    return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  }
+  if (source instanceof ArrayBuffer || Object.prototype.toString.call(source) === '[object ArrayBuffer]') {
+    return new Uint8Array(source);
+  }
+  if (typeof SharedArrayBuffer !== 'undefined' && source instanceof SharedArrayBuffer) {
+    return new Uint8Array(source);
+  }
+  throw new TypeError('Expected a Uint8Array or ArrayBuffer');
+}
 
-export const DIRECTORY_OFFSETS = Object.freeze({
-  sectionType: 0,
-  flags: 2,
-  elementStride: 4,
-  elementCount: 8,
-  byteOffset: 12,
-  byteLength: 16,
-});
+function checkRange(bytes, byteOffset, size, label = 'byte access') {
+  if (!Number.isInteger(byteOffset) || byteOffset < 0) {
+    throw new RangeError(`${label}: invalid byte offset ${byteOffset}`);
+  }
+  if (!Number.isInteger(size) || size < 0) {
+    throw new RangeError(`${label}: invalid byte length ${size}`);
+  }
+  if (byteOffset + size > bytes.byteLength) {
+    throw new RangeError(`${label}: out of bounds (offset=${byteOffset}, size=${size}, byteLength=${bytes.byteLength})`);
+  }
+}
 
-const STRING_POOL_HEADER_SIZE = 12;
-const POOL_CHUNK = 8192;
+function assertInt(value, min, max, label) {
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${label}: expected integer in [${min}, ${max}], got ${value}`);
+  }
+}
 
-export function align4(value) {
+function assertU32(value, label = 'u32') {
+  assertInt(value, 0, 0xffffffff, label);
+}
+
+function readFixedAscii(source, byteOffset = 0, fixedLength) {
+  const bytes = asUint8Array(source);
+  if (fixedLength === undefined) throw new TypeError('readFixedAscii: fixedLength is required');
+  assertInt(fixedLength, 0, 0x7fffffff, 'readFixedAscii length');
+  checkRange(bytes, byteOffset, fixedLength, 'readFixedAscii');
+  let out = '';
+  for (let i = 0; i < fixedLength; i += 1) {
+    const b = bytes[byteOffset + i];
+    if (b > 0x7f) throw new RangeError(`readFixedAscii: non-ASCII byte ${b} at offset ${byteOffset + i}`);
+    out += String.fromCharCode(b);
+  }
+  return out;
+}
+
+function writeFixedAscii(target, byteOffset, str, fixedLength) {
+  if (typeof str !== 'string') throw new TypeError('writeFixedAscii: expected string value');
+  assertInt(fixedLength, 0, 0x7fffffff, 'writeFixedAscii length');
+  const bytes = asUint8Array(target);
+  checkRange(bytes, byteOffset, fixedLength, 'writeFixedAscii');
+  const limit = Math.min(str.length, fixedLength);
+  for (let i = 0; i < limit; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code > 0x7f) throw new RangeError(`writeFixedAscii: non-ASCII code unit ${code} at index ${i}`);
+  }
+  for (let i = 0; i < fixedLength; i += 1) {
+    bytes[byteOffset + i] = i < str.length ? str.charCodeAt(i) : 0;
+  }
+  return bytes;
+}
+
+function encodeUtf16Units(str) {
+  if (typeof str !== 'string') throw new TypeError(`encodeUtf16Units: expected string, got ${typeof str}`);
+  const out = new Uint16Array(str.length);
+  for (let i = 0; i < str.length; i += 1) out[i] = str.charCodeAt(i);
+  return out;
+}
+
+class ByteReader {
+  constructor(source, byteOffset = 0, byteLength) {
+    const bytes = asUint8Array(source);
+    const length = byteLength === undefined ? bytes.byteLength - byteOffset : byteLength;
+    checkRange(bytes, byteOffset, length, 'ByteReader');
+    this._bytes = byteOffset === 0 && length === bytes.byteLength ? bytes : bytes.subarray(byteOffset, byteOffset + length);
+    this.view = new DataView(this._bytes.buffer, this._bytes.byteOffset, this._bytes.byteLength);
+    this.offset = 0;
+  }
+
+  _check(size) {
+    checkRange(this._bytes, this.offset, size, 'ByteReader');
+  }
+
+  u16() {
+    this._check(2);
+    const value = this.view.getUint16(this.offset, true);
+    this.offset += 2;
+    return value;
+  }
+
+  u32() {
+    this._check(4);
+    const value = this.view.getUint32(this.offset, true);
+    this.offset += 4;
+    return value;
+  }
+}
+
+class ByteWriter {
+  constructor(initial) {
+    if (typeof initial === 'number') {
+      if (!Number.isInteger(initial) || initial < 0) throw new RangeError(`ByteWriter: invalid capacity ${initial}`);
+      this.bytes = new Uint8Array(initial);
+      this.fixed = false;
+    } else {
+      this.bytes = asUint8Array(initial);
+      this.fixed = true;
+    }
+    this.view = new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
+    this.length = 0;
+  }
+
+  reserve(extra) {
+    assertInt(extra, 0, 0x7fffffff, 'ByteWriter.reserve');
+    const needed = this.length + extra;
+    if (needed <= this.bytes.byteLength) return;
+    if (this.fixed) {
+      throw new RangeError(`ByteWriter: out of bounds (need ${needed}, capacity ${this.bytes.byteLength})`);
+    }
+    let nextCapacity = Math.max(16, this.bytes.byteLength * 2);
+    while (nextCapacity < needed) nextCapacity *= 2;
+    const next = new Uint8Array(nextCapacity);
+    next.set(this.bytes.subarray(0, this.length));
+    this.bytes = next;
+    this.view = new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
+  }
+
+  u16(value) {
+    assertInt(value, 0, 0xffff, 'ByteWriter.u16');
+    this.reserve(2);
+    this.view.setUint16(this.length, value, true);
+    this.length += 2;
+    return this;
+  }
+
+  u32(value) {
+    assertU32(value, 'ByteWriter.u32');
+    this.reserve(4);
+    this.view.setUint32(this.length, value, true);
+    this.length += 4;
+    return this;
+  }
+
+  fixedAscii(str, fixedLength) {
+    assertInt(fixedLength, 0, 0x7fffffff, 'ByteWriter.fixedAscii length');
+    if (typeof str !== 'string') throw new TypeError('ByteWriter.fixedAscii: expected string value');
+    this.reserve(fixedLength);
+    const startLength = this.length;
+    try {
+      writeFixedAscii(this.bytes, this.length, str, fixedLength);
+    } catch (error) {
+      this.bytes.fill(0, startLength, startLength + fixedLength);
+      throw error;
+    }
+    this.length += fixedLength;
+    return this;
+  }
+}
+
+function align4(value) {
   if (!Number.isSafeInteger(value) || value < 0) throw new RangeError(`align4: expected safe integer, got ${value}`);
   return Math.ceil(value / 4) * 4;
 }
@@ -324,17 +457,8 @@ export function openContainer(arrayBuffer, options = {}) {
     if (byteOffset > bytes.byteLength || byteLength > bytes.byteLength - byteOffset) {
       throw new Error(`openContainer: section[${i}] range [${byteOffset}, ${byteOffset + byteLength}) exceeds byteLength ${bytes.byteLength}`);
     }
-    // P2-1 layering (SPEC §8.7.3): this generic guard checks the *declared*
-    // product only. Sections whose own deeper layer owns an exact expected
-    // stride must surface that layer's rejection instead of this generic
-    // message: SEC_STRINGS (0x0002) must have stride 0 (string-pool /
-    // load-template layer), and the LK2 sections 0x0011..0x0013 must match their
-    // bake schemas (lk2-sections). Those shapes therefore fall through by
-    // default; every other section type stays fail-closed here. Explicit
-    // opt-outs (allowInconsistentStrideCount / validateStrideCount:false)
-    // still open any shape for callers that own the rejection themselves.
     const deferToDeeperLayer =
-      sectionType === 0x0002 ? elementStride !== 0 : sectionType >= 0x0011 && sectionType <= 0x0013;
+      sectionType === SEC_STRINGS ? elementStride !== 0 : sectionType >= 0x0011 && sectionType <= 0x0013;
     if (
       elementStride > 0 &&
       elementCount * elementStride !== byteLength &&
@@ -414,33 +538,6 @@ export function createStringPool(offsetsOrPool, maybeUnits) {
   return { offsets, units };
 }
 
-export function getString(pool, idx) {
-  const offsets = pool && pool.offsets;
-  const units = pool && pool.units;
-  if (!offsets || !units) throw new TypeError('getString: pool must contain offsets and units');
-  if (!Number.isInteger(idx) || idx < 0 || idx >= offsets.length - 1) {
-    throw new RangeError(`getString: string index ${idx} out of range [0, ${Math.max(0, offsets.length - 1)})`);
-  }
-  const start = offsets[idx];
-  const end = offsets[idx + 1];
-  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end > units.length) {
-    throw new RangeError(`getString: corrupt offsets [${start}, ${end}) for units.length=${units.length}`);
-  }
-  if (start === end) return '';
-  const parts = [];
-  for (let pos = start; pos < end; pos += POOL_CHUNK) {
-    const next = Math.min(end, pos + POOL_CHUNK);
-    const slice = typeof units.subarray === 'function' ? units.subarray(pos, next) : units.slice(pos, next);
-    parts.push(String.fromCharCode.apply(null, slice));
-  }
-  return parts.join('');
-}
-
-export function stringPoolByteLength(pool) {
-  const normalized = createStringPool(pool);
-  return STRING_POOL_HEADER_SIZE + normalized.offsets.length * 4 + normalized.units.length * 2;
-}
-
 export function encodeStringPool(poolOrStrings) {
   const isPoolObject = poolOrStrings && poolOrStrings.offsets !== undefined && poolOrStrings.units !== undefined;
   const pool = isPoolObject ? createStringPool(poolOrStrings) : buildStringPool(poolOrStrings);
@@ -456,36 +553,6 @@ export function encodeStringPool(poolOrStrings) {
   return out;
 }
 
-export function decodeStringPool(source, byteOffset = 0) {
-  const bytes = asUint8Array(source);
-  checkRange(bytes, byteOffset, STRING_POOL_HEADER_SIZE, 'decodeStringPool');
-  const r = new ByteReader(bytes, byteOffset, STRING_POOL_HEADER_SIZE);
-  const stringCount = r.u32();
-  const unitCount = r.u32();
-  const reserved = r.u32();
-  if (reserved !== 0) throw new Error(`decodeStringPool: reserved header field must be 0, got ${reserved}`);
-
-  const offsetCount = stringCount + 1;
-  const totalByteLength = STRING_POOL_HEADER_SIZE + offsetCount * 4 + unitCount * 2;
-  checkRange(bytes, byteOffset, totalByteLength, 'decodeStringPool');
-  const offsetsAbs = bytes.byteOffset + byteOffset + STRING_POOL_HEADER_SIZE;
-  const unitsAbs = offsetsAbs + offsetCount * 4;
-  if (offsetsAbs % 4 !== 0) throw new RangeError(`decodeStringPool: offsets byte offset ${offsetsAbs} is not 4-byte aligned`);
-  if (unitsAbs % 2 !== 0) throw new RangeError(`decodeStringPool: units byte offset ${unitsAbs} is not 2-byte aligned`);
-
-  const offsets = new Uint32Array(bytes.buffer, offsetsAbs, offsetCount);
-  const units = new Uint16Array(bytes.buffer, unitsAbs, unitCount);
-  let prev = 0;
-  for (let i = 0; i < offsets.length; i += 1) {
-    const value = offsets[i];
-    if (value < prev || value > unitCount) {
-      throw new Error(`decodeStringPool: corrupt offsets[${i}] = ${value} (prev=${prev}, unitCount=${unitCount})`);
-    }
-    prev = value;
-  }
-  return { offsets, units };
-}
-
 export function buildStringsSection(strings, sectionType, flags = 0) {
   u16(sectionType, 'sectionType');
   u16(flags, 'flags');
@@ -498,8 +565,4 @@ export function buildStringsSection(strings, sectionType, flags = 0) {
     elementCount: pool.offsets.length - 1,
     bytes: data,
   };
-}
-
-export function readStringPoolFromContainer(container, sectionIndex) {
-  return decodeStringPool(container.viewU8(sectionIndex), 0);
 }

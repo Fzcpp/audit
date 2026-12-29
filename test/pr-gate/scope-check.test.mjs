@@ -11,8 +11,8 @@ import {
 } from '../../tools/pr-gate/scope-check.mjs';
 
 test('stripAuditPrefix：外层 audit/ 前缀归一化，内层根相对不变（【代码实证】双调用形态）', () => {
-  assert.equal(stripAuditPrefix('audit/src/ir/bytes.mjs'), 'src/ir/bytes.mjs');
-  assert.equal(stripAuditPrefix('src/ir/bytes.mjs'), 'src/ir/bytes.mjs');
+  assert.equal(stripAuditPrefix('audit/src/air-runtime/runtime.mjs'), 'src/air-runtime/runtime.mjs');
+  assert.equal(stripAuditPrefix('src/air-runtime/runtime.mjs'), 'src/air-runtime/runtime.mjs');
   assert.equal(stripAuditPrefix('tools\\pr-gate\\scope-check.mjs'), 'tools/pr-gate/scope-check.mjs');
 });
 
@@ -28,7 +28,7 @@ test('正常用例：改动全部落在声明 scope 内时 ok', () => {
 
 test('正常用例：audit/ 前缀两种写法等价命中同一声明', () => {
   const result = checkScope({
-    changedFiles: ['audit/src/ir/bytes.mjs'],
+    changedFiles: ['audit/src/air-runtime/runtime.mjs'],
     declaredScope: ['src/**'],
   });
   assert.equal(result.ok, true);
@@ -63,7 +63,7 @@ test('污染类用例：out/、verify-output/、target/、.tower/、*.log 即使
     assert.equal(result.ok, false, pollutionPath);
     assert.equal(result.pollution.length, 1, pollutionPath);
   }
-  assert.equal(isPollutionFile('src/ir/bytes.mjs'), false);
+  assert.equal(isPollutionFile('src/air-runtime/runtime.mjs'), false);
 });
 
 test('parseDeclaredScope：只取 Scope 段内反引号路径，段外不计入', () => {

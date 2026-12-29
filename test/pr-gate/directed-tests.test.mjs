@@ -55,10 +55,10 @@ test('双形态归一化：audit/ 前缀清单与根相对清单得到同一映�
 
 test('多模块映射：多个子目录改动合并排序后一次定向执行', () => {
   const result = resolveDirectedTests({
-    changedFiles: ['tools/pr-gate/scope-check.mjs', 'src/ir/bytes.mjs'],
+    changedFiles: ['tools/pr-gate/scope-check.mjs', 'src/air-runtime/runtime.mjs'],
   });
   assert.ok(result.mapped.includes('pr-gate'));
-  assert.ok(result.mapped.includes('ir'));
+  assert.ok(result.mapped.includes('air-runtime'));
   assert.equal(result.fallback, false);
   const sorted = [...result.mapped].sort();
   assert.deepEqual(result.mapped, sorted);
