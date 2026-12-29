@@ -4,13 +4,13 @@ Single Rust `cdylib` + `rlib` wasm core combining `audit-layout-kernel`,
 `audit-style-kernel`, `audit-render-plan-kernel` and `audit-font-shaper` into
 one module with one shared linear memory and 0 imports. All four kernels are
 linked as path dependencies; each namespace module re-exports the kernel's
-`core_embed` surface and invokes its `init` / `force_link` hook so all 109
-C ABI exports survive LTO and wasm section GC.
+`core_embed` surface and invokes its `init` / `force_link` hook so all 109 v1
+(156 v2) C ABI exports survive LTO and wasm section GC.
 
 Cargo feature `abi-v2` (default off, M211) selects the additive core ABI
 version 2 profile: it enables the layout / render-plan `abi-v2` exports and
 links the `audit-hit-kernel`, `audit-svg-kernel` and `audit-anim-kernel`
-namespaces (157 exports = 154 functions + 3 linker exports, `air_core_abi_version`
+namespaces (159 exports = 156 functions + 3 linker exports, `air_core_abi_version`
 = 2, `air_core_capabilities` = `0xffe`).
 
 ## Current exports (linked build, core ABI v1 default)
@@ -48,9 +48,10 @@ default v1 build (`112` exports / ABI 1 / `0x7e`):
     `CAP_RENDER_EXT 0x800` (7 additive render-plan exports)
   - bit 0 and bits 12..31 reserved (must be 0); known mask `0xffe`
     (`KNOWN_CAPABILITIES`), namespace mask `0x71e`
-- 0 imports, one shared `memory`; exactly 157 exports = 154 function exports
-  (2 core + 40 layout + 15 style + 50 render-plan + 15 font + 11 hit + 9 svg
-  + 12 anim) + `memory`, `__data_end`, `__heap_base`.
+- 0 imports, one shared `memory`; exactly 159 exports = 156 function exports
+  (2 core + 40 layout + 15 style + 52 render-plan + 15 font + 11 hit + 9 svg
+  + 12 anim) + `memory`, `__data_end`, `__heap_base` (M234: the 2 M231
+  render-plan text-shadow output exports join the 50-name surface).
 - Namespace ABI versions: layout 2, style 1, render-plan 3, hit 1, svg 1,
   anim 1; font has no version export.
 - Committed artifact: `dist-v2/audit_core.wasm` (+ deterministic Brotli twin
@@ -76,7 +77,7 @@ default v1 build (`112` exports / ABI 1 / `0x7e`):
 - `src/layout.rs`, `src/style.rs`, `src/render_plan.rs`, `src/font.rs` —
   namespace modules re-exporting the linked kernel's `core_embed`, pinning
   the export-name lists (34 / 15 / 43 / 15 under v1; layout 40 and
-  render-plan 50 under `abi-v2`) and capability bits, and calling the
+  render-plan 52 under `abi-v2`) and capability bits, and calling the
   kernel's `init` / `force_link`.
 - `src/hit.rs`, `src/svg.rs`, `src/anim.rs` — feature `abi-v2` namespace
   modules for the 11 `air_hit_*`, 9 `air_svg_*` and 12 `air_anim_*` exports
@@ -102,14 +103,14 @@ default v1 build (`112` exports / ABI 1 / `0x7e`):
   capability bits, export counts (109 unique names, prefixes), namespace
   linkage to the embedded `core_embed` tables, init/force-link idempotence,
   a linked-namespace ABI smoke, and `ABI.md` coverage; feature-gated
-  (`#[cfg(feature = "abi-v2")]`) v2 live-linkage tests pin the 40 / 50 / 11
-  / 9 / 12 export tables, 154-function union, `0xffe` capabilities and
+  (`#[cfg(feature = "abi-v2")]`) v2 live-linkage tests pin the 40 / 52 / 11
+  / 9 / 12 export tables, 156-function union, `0xffe` capabilities and
   hit/svg/anim init + session lifecycles.
 - `scripts/build-wasm.mjs` — offline/locked wasm release build, dist install,
   verification, and optional two-build determinism check (`--abi 1|2`,
   `--out-dir`, `--verify-only`).
 - `scripts/verify-wasm.mjs` — 0-import / exact-112-export (v1) or
-  exact-157-export (v2) / ABI behavior verifier for `dist/audit_core.wasm`
+  exact-159-export (v2) / ABI behavior verifier for `dist/audit_core.wasm`
   or `dist-v2/audit_core.wasm`.
 - `dist/audit_core.wasm` — committed linked v1 wasm artifact.
 - `dist/audit_core.wasm.br` + `dist/wasm-core-pack.manifest.json` —
@@ -118,8 +119,8 @@ default v1 build (`112` exports / ABI 1 / `0x7e`):
   refreshed by M195, refreshed by M227, refreshed by M224, see Provenance).
 - `dist-v2/audit_core.wasm` + `dist-v2/audit_core.wasm.br` +
   `dist-v2/wasm-core-pack.manifest.json` — committed deterministic core ABI
-  v2 artifact (M211, refreshed by M227, refreshed by M224; 157 exports /
-  ABI 2 / `0xffe`) and its Brotli twin and manifest.
+  v2 artifact (M211, refreshed by M227, refreshed by M224, refreshed by M234;
+  159 exports / ABI 2 / `0xffe`) and its Brotli twin and manifest.
 
 ## Build and test
 
@@ -148,21 +149,26 @@ building.
 
 ## Provenance
 
-- `dist/audit_core.wasm`: 1591946 B, sha256
-  `9a72c3e4bd5e2bec363e1031e1c0154f6cb04da5061390a004497bbeb6428d66`,
+- `dist/audit_core.wasm`: 1596009 B, sha256
+  `3b1b445d2ba8dfae75f90a23e19f4c54eb02e57c52202f12fe1ebfb2a5405e7e`,
   0 imports, 1 memory, 112 exports (`memory`, `__data_end`, `__heap_base` +
   109 function exports), `air_core_abi_version` (-> 1),
-  `air_core_capabilities` (-> 0x7e). Rebuilt deterministically by M224
+  `air_core_capabilities` (-> 0x7e). Rebuilt deterministically by M234
   (two fresh-target offline `--locked` builds byte-identical) against the
-  renumbered `audit-ust1` gridTracks mask and the current merged kernels
-  (M209 layout zero-copy inputs, M210 render-plan abi-v2, M212 style
-  zero-copy input, M214 svg adapter, M230 arena handoff registry; previous
-  M227 build: 1592061 B /
-  `a72a401e2aba483d53f5e1eb87051141e5b9a780bf6ba12f07e01f52347c70e0`);
-  exports 112 / imports 0 / capabilities 0x7e are unchanged. The M227
-  rebuild carried M209 `audit-layout-kernel` zero-copy arena-borrowed
-  layout inputs and M210 `audit-render-plan-kernel` abi-v2 shadows /
-  backgroundLayers expansion (previous M195 build: 1585210 B /
+  current merged kernels (M213 font-shaper arena zero-copy input, M224
+  `audit-ust1` gridTracks renumber, M231 render-plan abi-v2 filters /
+  backdrop / text-shadow — the v1 profile links the feature-off 43-export
+  render-plan surface); previous M224 build: 1591946 B /
+  `9a72c3e4bd5e2bec363e1031e1c0154f6cb04da5061390a004497bbeb6428d66`;
+  previous M227 build: 1592061 B /
+  `a72a401e2aba483d53f5e1eb87051141e5b9a780bf6ba12f07e01f52347c70e0`.
+  The M224 rebuild carried the renumbered `audit-ust1` gridTracks mask and
+  the merged kernels (M209 layout zero-copy inputs, M210 render-plan abi-v2,
+  M212 style zero-copy input, M214 svg adapter, M230 arena handoff
+  registry); exports 112 / imports 0 / capabilities 0x7e are unchanged.
+  The M227 rebuild carried M209 `audit-layout-kernel` zero-copy
+  arena-borrowed layout inputs and M210 `audit-render-plan-kernel` abi-v2
+  shadows / backgroundLayers expansion (previous M195 build: 1585210 B /
   `4a937cbcddf02979a08ec1fcbd49369826b4461d765a7c9da5145448a94bc7a7`).
   The M195
   rebuild followed the merged base carrying M180 `audit-font-shaper`
@@ -179,53 +185,59 @@ building.
   `createStyleKernelBridge` resolves the live UST1 v1 payload through the
   unified core (`test/air-kernel-core/style-unified-core-sst1.test.mjs`).
 - `dist/audit_core.wasm.br` (M173, refreshed by M179, refreshed by M195,
-  refreshed by M227, refreshed by M224):
+  refreshed by M227, refreshed by M224, refreshed by M234):
   deterministic Brotli twin of the committed `dist/audit_core.wasm`,
   produced by `tools/wasm-pack/pack-wasm-br.mjs --core` (schema
   `audit-wasm-core-pack/1`, brotli quality 11 / lgwin 22 / generic):
-  434695 B, sha256
-  `bdb9a1411562d80f5e438f5640dbc663028f92adceee96738fca7db9b73d1356`,
-  ratio 0.2731 vs the 1591946 B raw wasm (previous M227 twin: 434788 B /
-  `015f5e8d58268909d00ab0847da33a681d415c535be8046082e6200477199f6d`);
+  436546 B, sha256
+  `8c45dc8111bd6a7499428c0808a131a24aab4220e18349eaffcc40d74239982b`,
+  ratio 0.2735 vs the 1596009 B raw wasm (previous M224 twin: 434695 B /
+  `bdb9a1411562d80f5e438f5640dbc663028f92adceee96738fca7db9b73d1356`);
   decompresses byte-identically
   to `dist/audit_core.wasm`. The twin and its deterministic manifest
   `dist/wasm-core-pack.manifest.json` are committed together with the
   wasm. `test/air-core-gate/core-dist-pin.test.mjs` pins the twin
   present + round-trip in both `auto` and `required` gate modes and
   re-validates the manifest via `validateCoreManifest`.
-- `dist-v2/audit_core.wasm` (M211, refreshed by M227, refreshed by M224):
-  2157087 B, sha256
-  `a11b901e24495affbdab75e2a1acb47a4f32885bd80265cfa2ade51882fccb78`,
-  0 imports, 1 memory, 157 exports (`memory`, `__data_end`, `__heap_base` +
-  154 function exports), `air_core_abi_version` (-> 2),
-  `air_core_capabilities` (-> 0xffe). Rebuilt deterministically by M224 via
+- `dist-v2/audit_core.wasm` (M211, refreshed by M227, refreshed by M224,
+  refreshed by M234):
+  2177994 B, sha256
+  `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`,
+  0 imports, 1 memory, 159 exports (`memory`, `__data_end`, `__heap_base` +
+  156 function exports), `air_core_abi_version` (-> 2),
+  `air_core_capabilities` (-> 0xffe). Rebuilt deterministically by M234 via
   `node crates/audit-core/scripts/build-wasm.mjs --abi 2 --deterministic`
   (two fresh-target offline `--locked` builds byte-identical, both sha256
-  `a11b901e24495affbdab75e2a1acb47a4f32885bd80265cfa2ade51882fccb78`)
-  from the same base as the v1 rebuild (previous M227 build: 2157453 B /
+  `874e370c2d87a3fccccc54b50ff6b6eb801252345355474e87db3df318b9eb3c`)
+  against M213 font / M224 ust1 / M231 render-plan kernels (M231 adds the 2
+  text-shadow output exports, render-plan 50 -> 52, functions 154 -> 156,
+  exports 157 -> 159; previous M224 build: 2157087 B /
+  `a11b901e24495affbdab75e2a1acb47a4f32885bd80265cfa2ade51882fccb78`;
+  previous M227 build: 2157453 B /
   `71d65b2a9555fec0507220aa78b65cf038c3afce47a03f41bbb27b94f071bed3`;
   M211 build: 2147427 B /
   `6d25d0783375996d75f2a5ccbcd4a56a8791fb3b4e0ad4e791cc1c92195953fc`),
   using the `abi-v2` Cargo feature linking `audit-layout-kernel/abi-v2` (+6
-  exports), `audit-render-plan-kernel/abi-v2` (+7 exports),
-  `audit-hit-kernel` (11 `air_hit_*`), `audit-svg-kernel` (9 `air_svg_*`)
+  exports), `audit-render-plan-kernel/abi-v2` (+9 exports: 7 Phase 4 +
+  the 2 M231 text-shadow output exports), `audit-hit-kernel` (11
+  `air_hit_*`), `audit-svg-kernel` (9 `air_svg_*`)
   and `audit-anim-kernel` (12 `air_anim_*`). Both profiles were rebuilt
-  together by M227 and again by M224; the `abi-v2` feature stays default
+  together by M227, M224 and M234; the `abi-v2` feature stays default
   off, so the default build keeps 112 exports / ABI 1 / `0x7e` and the v2
-  build keeps 157 exports / ABI 2 / `0xffe`.
+  build keeps 159 exports / ABI 2 / `0xffe`.
   `test/air-core-gate/core-v2-dist-pin.test.mjs` and
   `test/air-kernel-core/core-abi-v2-artifact.test.mjs` pin the v2 artifact,
   twin/manifest, CLI gates, live loader/bootstrap profiles and v1
   export-surface separation.
 - `dist-v2/audit_core.wasm.br` (M211, refreshed by M227, refreshed by
-  M224): deterministic Brotli twin of the
+  M224, refreshed by M234): deterministic Brotli twin of the
   committed `dist-v2/audit_core.wasm`, produced by
   `tools/wasm-pack/pack-wasm-br.mjs --core --in crates/audit-core/dist-v2/audit_core.wasm --out crates/audit-core/dist-v2`
   (schema `audit-wasm-core-pack/1`, brotli quality 11 / lgwin 22 / generic):
-  548527 B, sha256
-  `02fdcc86933ad68c0e6d7f246e73098eb93fa043672dd9f5d7fc0bfbace2afe1`,
-  ratio 0.2543 vs the 2157087 B raw wasm (previous M227 twin: 548113 B /
-  `4ff3e140eceedac9fd7d3efbf15acfc0afc38b22c0ab59eb60608c9473b94722`);
+  553761 B, sha256
+  `2a9759808cf5144560c81c75c091e8ab008d01de9cde7beb744c984f7a8610c5`,
+  ratio 0.2543 vs the 2177994 B raw wasm (previous M224 twin: 548527 B /
+  `02fdcc86933ad68c0e6d7f246e73098eb93fa043672dd9f5d7fc0bfbace2afe1`);
   decompresses byte-identically to
   `dist-v2/audit_core.wasm`; manifest
   `dist-v2/wasm-core-pack.manifest.json` committed alongside.

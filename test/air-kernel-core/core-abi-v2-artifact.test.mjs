@@ -1,11 +1,16 @@
-// M211: live real-artifact profile tests for the JS kernel-core loaders
+// M211/M234: live real-artifact profile tests for the JS kernel-core loaders
 // against the committed core ABI v2 wasm artifact
-// (crates/audit-core/dist-v2/audit_core.wasm, 157 exports / abi 2 / 0xffe).
+// (crates/audit-core/dist-v2/audit_core.wasm, 159 exports = 156 functions +
+// memory / __data_end / __heap_base / abi 2 / 0xffe; M234 rebuild carries the
+// two M231 render-plan text-shadow output exports).
 //
 // The existing abi-v2-profile tests cover the JS-side v2 tables with
 // synthetic export objects; this file pins the actual linked wasm module:
-//   - core-loader loadCoreWasm({ abi: 2 }) accepts dist-v2 and validates all
-//     154 functions + memory + abiVersion 2 + capabilities 0xffe
+//   - core-loader loadCoreWasm({ abi: 2 }) accepts dist-v2 and validates its
+//     required 154-function subset + memory + abiVersion 2 + capabilities
+//     0xffe (the out-of-scope core-loader pinned table still covers the
+//     pre-M231 154-function subset; the artifact's 156th/157th functions,
+//     air_render_text_shadow_count / _ptr, are asserted directly below)
 //   - default abi 1 rejects dist-v2 fail-closed (ABI_VERSION_MISMATCH)
 //   - v1 committed dist still loads under the default abi 1 profile and is
 //     rejected under abi 2 (MISSING_EXPORT, 45 exports short)
@@ -53,11 +58,15 @@ test('M211 core-loader: committed dist-v2 wasm loads under abi: 2 and is rejecte
   assert.equal(core.exports.air_core_abi_version(), CORE_ABI_VERSION_V2);
   assert.equal(core.capabilities, 0xffe);
   assert.equal(core.memory, core.exports.memory);
-  assert.equal(Object.keys(core.exports).length, 157);
+  assert.equal(Object.keys(core.exports).length, 159);
   for (const name of CORE_FUNCTION_EXPORTS_V2) {
     assert.equal(typeof core.exports[name], 'function', `dist-v2 must export ${name}`);
   }
   assert.equal(CORE_FUNCTION_EXPORTS_V2.length, 154);
+  for (const name of ['air_render_text_shadow_count', 'air_render_text_shadow_ptr']) {
+    assert.equal(typeof core.exports[name], 'function', `dist-v2 must export M231 ${name}`);
+    assert.equal(Object.keys(core.exports).includes(name), true);
+  }
 
   // Re-validating the real exports object under the v2 profile agrees.
   const revalidated = validateCoreExports(core.exports, { abi: 2 });

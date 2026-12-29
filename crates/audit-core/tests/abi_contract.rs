@@ -19,7 +19,7 @@ const EXPECTED_TOTAL_EXPORTS: usize = 109;
 
 /// The 109-function core ABI v1 contract, independent of the active Cargo
 /// feature profile: under `abi-v2` the layout/render modules expose their 40
-/// / 50-name v2 tables, so the 13 additive v2 names are filtered back out.
+/// / 52-name v2 tables, so the 15 additive v2 names are filtered back out.
 fn all_contract_exports() -> Vec<&'static str> {
     let mut names = Vec::with_capacity(EXPECTED_TOTAL_EXPORTS);
     names.extend_from_slice(&CORE_EXPORT_NAMES);
@@ -277,7 +277,7 @@ fn abi_md_mentions_only_known_export_identifiers() {
             if token.starts_with(prefix) && token.len() > prefix.len() {
                 assert!(
                     known.contains(token),
-                    "ABI.md mentions export-like identifier `{token}` outside the 154-function v1+v2 contract"
+                    "ABI.md mentions export-like identifier `{token}` outside the 156-function v1+v2 contract"
                 );
                 break;
             }
@@ -339,10 +339,11 @@ fn readme_links_contract_and_build_entry_points() {
 
 // ---------------------------------------------------------------------------
 // Core ABI v2 expected tables (M199 §7-§8, dual-artifact compatibility
-// window C1). The v1 tests above stay authoritative for the committed v1
-// artifact; these tables pin the additive v2 surface the kernel-export
-// and cutover work compares against:
-//   154 function exports + memory / __data_end / __heap_base = 157 exports
+// window C1, M231 additive render text-shadow output exports). The v1 tests
+// above stay authoritative for the committed v1 artifact; these tables pin
+// the additive v2 surface the kernel-export and cutover work compares
+// against:
+//   156 function exports + memory / __data_end / __heap_base = 159 exports
 //   caps 0xffe (bits 1..11; bit 0 reserved, bits 12..31 reserved)
 //   new namespaces: air_hit_ (11), air_svg_ (9), air_anim_ (12)
 //   namespace ABIs: layout stays 2, style 1, render 3; hit/svg/anim are 1.
@@ -357,7 +358,7 @@ const ABI_V2_ADDED_LAYOUT_EXPORTS: [&str; 6] = [
     "air_layout_text_out_ptr",
 ];
 
-const ABI_V2_ADDED_RENDER_EXPORTS: [&str; 7] = [
+const ABI_V2_ADDED_RENDER_EXPORTS: [&str; 9] = [
     "air_render_clip_table_height",
     "air_render_clip_table_len",
     "air_render_clip_table_ptr",
@@ -365,6 +366,8 @@ const ABI_V2_ADDED_RENDER_EXPORTS: [&str; 7] = [
     "air_render_draw_item_count",
     "air_render_draw_items_ptr",
     "air_render_set_side_tables",
+    "air_render_text_shadow_count",
+    "air_render_text_shadow_ptr",
 ];
 
 const ABI_V2_HIT_EXPORTS: [&str; 11] = [
@@ -414,8 +417,8 @@ const ABI_V2_CAP_SVG: u32 = 0x200;
 const ABI_V2_CAP_ANIM: u32 = 0x400;
 const ABI_V2_CAP_RENDER_EXT: u32 = 0x800;
 const ABI_V2_KNOWN_CAPABILITIES: u32 = 0xffe;
-const ABI_V2_EXPECTED_FUNCTION_EXPORTS: usize = 154;
-const ABI_V2_EXPECTED_EXPORTS: usize = 157;
+const ABI_V2_EXPECTED_FUNCTION_EXPORTS: usize = 156;
+const ABI_V2_EXPECTED_EXPORTS: usize = 159;
 
 fn abi_v2_function_exports() -> Vec<&'static str> {
     let mut names = all_contract_exports();
@@ -436,9 +439,9 @@ fn abi_v2_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(
         ABI_V2_EXPECTED_EXPORTS,
         ABI_V2_EXPECTED_FUNCTION_EXPORTS + 3,
-        "154 functions + memory/__data_end/__heap_base = 157 exports"
+        "156 functions + memory/__data_end/__heap_base = 159 exports"
     );
-    assert_eq!(v2.len() - v1.len(), 45, "v2 adds 6+7+11+9+12 = 45 functions");
+    assert_eq!(v2.len() - v1.len(), 47, "v2 adds 6+9+11+9+12 = 47 functions");
 
     let unique: BTreeSet<&str> = v2.iter().copied().collect();
     assert_eq!(unique.len(), ABI_V2_EXPECTED_FUNCTION_EXPORTS, "duplicate v2 export name");
@@ -450,14 +453,14 @@ fn abi_v2_expected_tables_are_additive_and_counts_match_survey() {
     assert_eq!(count("air_core_"), 2);
     assert_eq!(count("air_layout_"), 40);
     assert_eq!(count("air_style_"), 15);
-    assert_eq!(count("air_render_"), 50);
+    assert_eq!(count("air_render_"), 52);
     assert_eq!(count("fs_"), 15);
     assert_eq!(count("air_hit_"), ABI_V2_HIT_EXPORTS.len());
     assert_eq!(count("air_svg_"), ABI_V2_SVG_EXPORTS.len());
     assert_eq!(count("air_anim_"), ABI_V2_ANIM_EXPORTS.len());
 
     assert_eq!(ABI_V2_ADDED_LAYOUT_EXPORTS.len(), 6);
-    assert_eq!(ABI_V2_ADDED_RENDER_EXPORTS.len(), 7);
+    assert_eq!(ABI_V2_ADDED_RENDER_EXPORTS.len(), 9);
     assert_eq!(ABI_V2_HIT_EXPORTS.len(), 11);
     assert_eq!(ABI_V2_SVG_EXPORTS.len(), 9);
     assert_eq!(ABI_V2_ANIM_EXPORTS.len(), 12);
@@ -487,6 +490,8 @@ fn abi_v2_new_namespace_prefixes_are_disjoint_and_carry_abi_version() {
         "air_render_set_side_tables",
         "air_render_draw_items_ptr",
         "air_render_clip_table_ptr",
+        "air_render_text_shadow_count",
+        "air_render_text_shadow_ptr",
     ] {
         assert!(
             ABI_V2_ADDED_LAYOUT_EXPORTS.contains(&old) || ABI_V2_ADDED_RENDER_EXPORTS.contains(&old),
@@ -573,8 +578,8 @@ fn abi_md_and_readme_document_v2_profile() {
         );
     }
     for needle in [
-        "154",
-        "157",
+        "156",
+        "159",
         "0xffe",
         "0x80",
         "0x100",
@@ -592,7 +597,7 @@ fn abi_md_and_readme_document_v2_profile() {
     ] {
         assert!(ABI_MD.contains(needle), "ABI.md must document v2 token {needle}");
     }
-    for needle in ["abi-v2", "dist-v2", "157", "0xffe"] {
+    for needle in ["abi-v2", "dist-v2", "159", "0xffe"] {
         assert!(README_MD.contains(needle), "README.md must mention v2 token {needle}");
     }
 }
@@ -654,7 +659,7 @@ mod abi_v2_linked {
     }
 
     #[test]
-    fn abi_v2_namespace_tables_match_linked_kernels_and_union_is_154() {
+    fn abi_v2_namespace_tables_match_linked_kernels_and_union_is_156() {
         let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
         assert_eq!(set(layout::EXPORT_NAMES), set(&layout::core_embed::EXPORTS));
         assert_eq!(
@@ -681,13 +686,13 @@ mod abi_v2_linked {
 
         assert_eq!(layout::EXPORT_NAMES.len(), 40);
         assert_eq!(style::EXPORT_NAMES.len(), 15);
-        assert_eq!(render_plan::EXPORT_NAMES.len(), 50);
+        assert_eq!(render_plan::EXPORT_NAMES.len(), 52);
         assert_eq!(font::EXPORT_NAMES.len(), 15);
         assert_eq!(hit::EXPORT_NAMES.len(), 11);
         assert_eq!(svg::EXPORT_NAMES.len(), 9);
         assert_eq!(anim::EXPORT_NAMES.len(), 12);
         assert_eq!(layout::core_embed::EXPORTS.len(), 40);
-        assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 50);
+        assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 52);
         assert_eq!(hit::core_embed::EXPORT_FUNCTION_NAMES.len(), 11);
         assert_eq!(svg::core_embed::EXPORT_FUNCTION_NAMES.len(), 9);
         assert_eq!(anim::core_embed::EXPORT_FUNCTION_NAMES.len(), 12);
@@ -736,10 +741,10 @@ mod abi_v2_linked {
         assert_eq!(render_plan::init(), 0);
         assert_eq!(render_plan::init(), 0);
         let render_symbols = render_plan::core_embed::export_symbols();
-        assert_eq!(render_symbols.len(), 50);
+        assert_eq!(render_symbols.len(), 52);
         let render_addresses: BTreeSet<usize> =
             render_symbols.iter().map(|s| s.address).collect();
-        assert_eq!(render_addresses.len(), 50, "render exports must be distinct");
+        assert_eq!(render_addresses.len(), 52, "render exports must be distinct");
         assert!(render_addresses.iter().all(|&address| address != 0));
 
         font::init();
@@ -784,6 +789,11 @@ mod abi_v2_linked {
             audit_render_plan_kernel::wasm_abi::air_render_clip_table_height(0),
             0
         );
+        assert_eq!(
+            audit_render_plan_kernel::wasm_abi::air_render_text_shadow_count(0),
+            0
+        );
+        assert!(audit_render_plan_kernel::wasm_abi::air_render_text_shadow_ptr(0).is_null());
 
         // Session lifecycle through the three new namespaces.
         let hit_handle = audit_hit_kernel::wasm_abi::air_hit_session_new();

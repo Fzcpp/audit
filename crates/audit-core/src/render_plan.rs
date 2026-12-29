@@ -1,9 +1,9 @@
-//! Render-plan namespace (`air_render_*`, 43 exports by default; 50 under
+//! Render-plan namespace (`air_render_*`, 43 exports by default; 52 under
 //! Cargo feature `abi-v2`) linked from `audit-render-plan-kernel` as an
 //! `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-render-plan-kernel/src/wasm_abi.rs`
-//! (standalone ABI v3, 0 imports, 43 default function exports + 7 additive
+//! (standalone ABI v3, 0 imports, 43 default function exports + 9 additive
 //! `abi-v2` CAP_RENDER_EXT exports + `memory` / `__data_end` / `__heap_base`;
 //! input/output row layouts are documented in
 //! `crates/audit-render-plan-kernel/ABI.md`). The kernel's `core_embed` module
@@ -64,8 +64,9 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_render_unsupported_node",
 ];
 
-/// The 50 `air_render_*` exports under core ABI v2: the 43 v1 exports plus
-/// the 7 additive CAP_RENDER_EXT side-table / clip-table / draw-map exports.
+/// The 52 `air_render_*` exports under core ABI v2: the 43 v1 exports plus
+/// the 9 additive CAP_RENDER_EXT exports (7 side-table / clip-table /
+/// draw-map exports from M206/M210 + the 2 M231 text-shadow output exports).
 #[cfg(feature = "abi-v2")]
 pub const EXPORT_NAMES: &[&str] = &[
     "air_render_abi_version",
@@ -115,13 +116,15 @@ pub const EXPORT_NAMES: &[&str] = &[
     "air_render_set_tree",
     "air_render_set_viewport",
     "air_render_style_stride_u32",
+    "air_render_text_shadow_count",
+    "air_render_text_shadow_ptr",
     "air_render_transform_stride_u32",
     "air_render_unsupported_feature",
     "air_render_unsupported_node",
 ];
 
 /// Initialize the embedded render-plan kernel and retain its active C ABI
-/// exports (`43` by default, `50` under feature `abi-v2`).
+/// exports (`43` by default, `52` under feature `abi-v2`).
 ///
 /// Delegates to [`core_embed::init`]; idempotent and returns `0` (`STATUS_OK`).
 pub fn init() -> u32 {

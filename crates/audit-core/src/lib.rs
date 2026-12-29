@@ -19,8 +19,8 @@
 //!   `memory` / `__data_end` / `__heap_base`); capabilities `0x7e`.
 //!   Committed artifact: `dist/audit_core.wasm` (+ `.wasm.br` twin +
 //!   manifest).
-//! - **`abi-v2` on: core ABI version 2.** 157 combined exports (154
-//!   functions: the 109 v1 functions + 6 additive `air_layout_*` + 7 additive
+//! - **`abi-v2` on: core ABI version 2.** 159 combined exports (156
+//!   functions: the 109 v1 functions + 6 additive `air_layout_*` + 9 additive
 //!   `air_render_*` + 11 `air_hit_*` + 9 `air_svg_*` + 12 `air_anim_*`, plus
 //!   the three linker exports); capabilities `0xffe` (bits 1..11).
 //!   Committed artifact: `dist-v2/audit_core.wasm` (+ `.wasm.br` twin +
@@ -65,7 +65,7 @@ pub const CAP_LAYOUT: u32 = 1 << 1;
 /// Capability bit: the style namespace (15 `air_style_*` exports) is linked.
 pub const CAP_STYLE: u32 = 1 << 2;
 /// Capability bit: the render-plan namespace is linked (43 `air_render_*`
-/// exports under v1, 50 under abi-v2 with `CAP_RENDER_EXT`).
+/// exports under v1, 52 under abi-v2 with `CAP_RENDER_EXT`).
 pub const CAP_RENDER_PLAN: u32 = 1 << 3;
 /// Capability bit: the font-shaper namespace (15 `fs_*` exports) is linked.
 pub const CAP_FONT: u32 = 1 << 4;
@@ -91,9 +91,10 @@ pub const CAP_SVG: u32 = 1 << 9;
 /// (12 `air_anim_*` exports) is linked.
 #[cfg(feature = "abi-v2")]
 pub const CAP_ANIM: u32 = 1 << 10;
-/// Core ABI v2 only (bit 11, `0x800`): the 7 additive render-plan exports
+/// Core ABI v2 only (bit 11, `0x800`): the 9 additive render-plan exports
 /// (`air_render_set_side_tables`, `air_render_clip_table_*`,
-/// `air_render_draw_item*`) are linked.
+/// `air_render_draw_item*`, and the M231 `air_render_text_shadow_count` /
+/// `air_render_text_shadow_ptr` output table exports) are linked.
 #[cfg(feature = "abi-v2")]
 pub const CAP_RENDER_EXT: u32 = 1 << 11;
 
