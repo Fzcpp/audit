@@ -105,8 +105,9 @@ function sameBytesInRect(a, strideA, b, strideB, rect, bpp = 1) {
     if (ra + rowBytes > a.length || rb + rowBytes > b.length) return false;
     const words = Math.floor(rowBytes / 4);
     let rowEqual = true;
-    if (words > 0 && ra % 4 === 0 && rb % 4 === 0
-      && a instanceof Uint8Array && b instanceof Uint8Array && a.constructor === b.constructor) {
+    if (words > 0
+      && a instanceof Uint8Array && b instanceof Uint8Array && a.constructor === b.constructor
+      && (a.byteOffset + ra) % 4 === 0 && (b.byteOffset + rb) % 4 === 0) {
       const wa = new Uint32Array(a.buffer, a.byteOffset + ra, words);
       const wb = new Uint32Array(b.buffer, b.byteOffset + rb, words);
       for (let wi = 0; wi < words; wi += 1) {

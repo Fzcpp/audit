@@ -209,3 +209,55 @@ test('M53 uploader word-wise dedupe: unchanged rects upload nothing across align
     up.destroyAll();
   }
 });
+
+test('M53 uploader dedupe is alignment-safe for unaligned subarray page data (byteOffset 1/2)', () => {
+  for (const off of [1, 2]) {
+    const W = 128;
+    const H = 128;
+    const gl = createMockGL();
+    const tm = createTextureManager({ gl });
+    const backingBuf = new Uint8Array(W * H + off).fill(5);
+    const page = {
+      width: W,
+      height: H,
+      format: 'r8',
+      pageIndex: 0,
+      data: backingBuf.subarray(off, off + W * H),
+    };
+    assert.equal(page.data.byteOffset, off, `fixture: view is ${off}-byte unaligned`);
+    const up = createGlyphAtlasUploader({ page, textureManager: tm });
+    up.flush();
+    const handle = up.getTexture(0);
+    // Aligned rect origin (x=0,y=0 offsets are 4-aligned in view space), so
+    // the word path must additionally require view byteOffset alignment and
+    // fall back bytewise instead of throwing RangeError.
+    up.markDirty(0, { x: 0, y: 0, w: 16, h: 16 });
+    assert.equal(up.flush().textureUploads, 0, `offset ${off}: unchanged rect dedupes without throwing`);
+    const idx = 4 * W + 4;
+    page.data[idx] = 77;
+    up.markDirty(0, { x: 0, y: 0, w: 16, h: 16 });
+    assert.equal(up.flush().textureUploads, 1, `offset ${off}: changed rect uploads once`);
+    assert.equal(handle.backing[idx], 77, `offset ${off}: changed byte lands pixel-exact`);
+    up.destroyAll();
+  }
+  // Same unaligned-subarray case via new Uint8Array(buf, 1, N) at an aligned rect origin.
+  {
+    const W = 128;
+    const H = 128;
+    const buf = new ArrayBuffer(W * H + 1);
+    const full = new Uint8Array(buf).fill(5);
+    const gl = createMockGL();
+    const tm = createTextureManager({ gl });
+    const page = { width: W, height: H, format: 'r8', pageIndex: 0, data: new Uint8Array(buf, 1, W * H) };
+    assert.equal(page.data.byteOffset, 1);
+    const up = createGlyphAtlasUploader({ page, textureManager: tm });
+    up.flush();
+    up.markDirty(0, { x: 4, y: 4, w: 16, h: 16 });
+    assert.equal(up.flush().textureUploads, 0, 'Uint8Array(buf,1,N) page dedupes without throwing');
+    full[1 + 4 * W + 4] = 88;
+    up.markDirty(0, { x: 4, y: 4, w: 16, h: 16 });
+    assert.equal(up.flush().textureUploads, 1, 'Uint8Array(buf,1,N) changed rect uploads');
+    assert.equal(up.getTexture(0).backing[4 * W + 4], 88);
+    up.destroyAll();
+  }
+});
