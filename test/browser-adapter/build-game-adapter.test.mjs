@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,9 +14,16 @@ import {
   ENGINE_BASE,
   ENGINE_DIR_NAME,
   GAME_BASE,
+  PREBAKE_FONT_ASSET_FILENAME,
+  PREBAKE_FONT_ASSET_FORMAT,
+  PREBAKE_KEYFRAMES_FILENAME,
+  PREBAKE_KEYFRAMES_FORMAT,
+  PREBAKE_RULES_FILENAME,
+  PREBAKE_RULES_FORMAT,
   SCENE_MODE,
   SCENE_SCHEMA,
   assertValidGameId,
+  bakeGamePrebake,
   buildGameAdapter,
   buildSceneMetadata,
   copyEngineAssets,
@@ -26,6 +34,9 @@ import {
   resolveGameEntry,
   toPosix,
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
+import { bakeGameSiteRulesSync } from '../../tools/air-compiler/bake-rules.mjs';
+import { decodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import { decodeFontAsset } from '../../tools/font-asset-bake/font-asset-format.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
@@ -112,6 +123,97 @@ function makeEngineFixture(tmp) {
   return engineRoot;
 }
 
+function sha256Hex(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+// 最小合法 TTF 夹具（纯字节构造，不提交任何字体二进制）：cmap format 4 覆盖全部可打印
+// ASCII 0x20..0x7E，各 95 个字形等宽 500 units，供应 FontAsset 烘焙测试。
+function makeAsciiTtf() {
+  const pushU16 = (arr, v) => { arr.push((v >>> 8) & 0xff, v & 0xff); };
+  const pushI16 = (arr, v) => pushU16(arr, v < 0 ? v + 0x10000 : v);
+  const pushU32 = (arr, v) => {
+    arr.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+  };
+  const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
+  const first = 0x20;
+  const last = 0x7e;
+  const glyphCount = last - first + 2;
+  const unitsPerEm = 1000;
+  const cmap = bytesOf((b) => {
+    pushU16(b, 0); pushU16(b, 2);
+    pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
+    pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
+    pushU16(b, 4); pushU16(b, 32); pushU16(b, 0);
+    pushU16(b, 4); pushU16(b, 4); pushU16(b, 1); pushU16(b, 0);
+    for (const e of [last, 0xffff]) pushU16(b, e);
+    pushU16(b, 0);
+    for (const s of [first, 0xffff]) pushU16(b, s);
+    for (const d of [1 - first, 1]) pushI16(b, d);
+    for (let i = 0; i < 2; i += 1) pushU16(b, 0);
+  });
+  const head = bytesOf((b) => {
+    pushU32(b, 0x00010000); pushU32(b, 0x00010000); pushU32(b, 0); pushU32(b, 0x5f0f3cf5);
+    pushU16(b, 0x0003); pushU16(b, unitsPerEm);
+    pushU32(b, 0); pushU32(b, 0); pushU32(b, 0); pushU32(b, 0);
+    pushI16(b, 0); pushI16(b, -200); pushI16(b, 1000); pushI16(b, 800);
+    pushU16(b, 0); pushU16(b, 8); pushI16(b, 2); pushI16(b, 0); pushI16(b, 0);
+  });
+  const hhea = bytesOf((b) => {
+    pushU32(b, 0x00010000);
+    pushI16(b, 800); pushI16(b, -200); pushI16(b, 0);
+    pushU16(b, 500); pushI16(b, 0); pushI16(b, 0); pushI16(b, 500);
+    pushI16(b, 1); pushI16(b, 0); pushI16(b, 0);
+    for (let i = 0; i < 4; i += 1) pushI16(b, 0);
+    pushI16(b, 0); pushU16(b, glyphCount);
+  });
+  const maxp = bytesOf((b) => {
+    pushU32(b, 0x00010000); pushU16(b, glyphCount);
+    for (let i = 0; i < 13; i += 1) pushU16(b, 0);
+  });
+  const hmtx = bytesOf((b) => {
+    // glyph 0 (.notdef) 宽 1000，其余字形 500：FontAsset 覆盖探针按 advance != .notdef 判定。
+    for (let i = 0; i < glyphCount; i += 1) { pushU16(b, i === 0 ? 1000 : 500); pushI16(b, 0); }
+  });
+  const loca = bytesOf((b) => {
+    for (let i = 0; i <= glyphCount; i += 1) pushU16(b, 0);
+  });
+  const tables = [
+    ['cmap', cmap],
+    ['glyf', new Uint8Array(0)],
+    ['head', head],
+    ['hhea', hhea],
+    ['hmtx', hmtx],
+    ['loca', loca],
+    ['maxp', maxp],
+  ].sort((a, c) => (a[0] < c[0] ? -1 : a[0] > c[0] ? 1 : 0));
+  const numTables = tables.length;
+  let entrySelector = 0;
+  while ((1 << (entrySelector + 1)) <= numTables) entrySelector += 1;
+  const searchRange = (1 << entrySelector) * 16;
+  const rangeShift = numTables * 16 - searchRange;
+  const headerSize = 12 + numTables * 16;
+  const out = new Uint8Array(headerSize + tables.reduce((sum, [, data]) => sum + ((data.length + 3) & ~3), 0));
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x00010000);
+  dv.setUint16(4, numTables);
+  dv.setUint16(6, searchRange);
+  dv.setUint16(8, entrySelector);
+  dv.setUint16(10, rangeShift);
+  let offset = headerSize;
+  for (let i = 0; i < numTables; i += 1) {
+    const [tag, data] = tables[i];
+    const rec = 12 + i * 16;
+    for (let k = 0; k < 4; k += 1) out[rec + k] = tag.charCodeAt(k);
+    dv.setUint32(rec + 4, 0);
+    dv.setUint32(rec + 8, offset);
+    dv.setUint32(rec + 12, data.length);
+    out.set(data, offset);
+    offset += (data.length + 3) & ~3;
+  }
+  return out;
+}
+
 function makeGameWithSite(gamesRoot, id, title, entry) {
   const gameDir = path.join(gamesRoot, id);
   writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, title, entry }, null, 2)}\n`);
@@ -150,21 +252,27 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
   const beta = buildGameAdapter({ gameId: 'beta-game', gamesRoot, engineRoot, outRoot });
   assert.equal(alpha.ok, true);
   assert.equal(beta.ok, true);
-  assert.deepEqual(alpha.scene, {
-    schema: SCENE_SCHEMA,
-    gameId: 'alpha-game',
-    title: '阿尔法游戏',
-    entry: 'game.html',
-    engineBase: ENGINE_BASE,
-    gameBase: GAME_BASE,
-    mode: SCENE_MODE,
-  });
+  assert.equal(alpha.scene.schema, SCENE_SCHEMA);
+  assert.equal(alpha.scene.gameId, 'alpha-game');
+  assert.equal(alpha.scene.title, '阿尔法游戏');
+  assert.equal(alpha.scene.entry, 'game.html');
+  assert.equal(alpha.scene.engineBase, ENGINE_BASE);
+  assert.equal(alpha.scene.gameBase, GAME_BASE);
+  assert.equal(alpha.scene.mode, SCENE_MODE);
+  assert.equal(alpha.scene.prebake.rules, PREBAKE_RULES_FILENAME);
+  assert.equal(alpha.scene.prebake.keyframes, PREBAKE_KEYFRAMES_FILENAME);
+  assert.deepEqual(Object.keys(alpha.scene), [
+    'schema', 'gameId', 'title', 'entry', 'engineBase', 'gameBase', 'mode', 'prebake',
+  ]);
 
   for (const [id, entry] of [['alpha-game', 'game.html'], ['beta-game', 'index.html']]) {
     const gameOut = path.join(outRoot, id);
     const files = collectRelFiles(gameOut);
     assert.equal(files.includes('index.html'), true, `${id} 应有宿主 index.html`);
     assert.equal(files.includes('scene.json'), true, `${id} 应有 scene.json`);
+    assert.equal(files.includes(PREBAKE_RULES_FILENAME), true, `${id} 应有预烘焙 rules.apr1`);
+    assert.equal(files.includes(PREBAKE_KEYFRAMES_FILENAME), true, `${id} 应有 @keyframes sidecar`);
+    assert.equal(files.includes(`game/${PREBAKE_RULES_FILENAME}`), false, `${id} 预烘焙产物不得混入 game/ 原站副本`);
     assert.equal(files.includes(`game/${entry}`), true, `${id} 应保留原入口文件 game/${entry}`);
     assert.equal(files.includes('game/src/main.js'), true, `${id} 应复制 game/src/main.js`);
     assert.equal(files.includes('game/ui/style.css'), true, `${id} 应复制 game/ui/style.css`);
@@ -177,7 +285,7 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
     const sceneRaw = readText(path.join(gameOut, 'scene.json'));
     const scene = JSON.parse(sceneRaw);
     assert.deepEqual(Object.keys(scene), [
-      'schema', 'gameId', 'title', 'entry', 'engineBase', 'gameBase', 'mode',
+      'schema', 'gameId', 'title', 'entry', 'engineBase', 'gameBase', 'mode', 'prebake',
     ]);
     assert.equal(scene.schema, 'audit-air1-project/2');
     assert.equal(scene.gameId, id);
@@ -187,6 +295,31 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
     assert.equal(scene.mode, 'air1-webgl2');
     assertNoRuntimeMarker(sceneRaw, `${id} scene.json`);
     assertNoMachineAbsPath(sceneRaw, `${id} scene.json`);
+
+    // 预烘焙 rules.apr1 + keyframes.json：字节/哈希与 scene 清单一致，APR1 头部有效。
+    const rulesBytes = fs.readFileSync(path.join(gameOut, PREBAKE_RULES_FILENAME));
+    const keyframesRaw = readText(path.join(gameOut, PREBAKE_KEYFRAMES_FILENAME));
+    const keyframesDoc = JSON.parse(keyframesRaw);
+    assert.equal(rulesBytes.subarray(0, 4).toString('latin1'), 'APR1');
+    const decoded = decodePrecompiledRules(new Uint8Array(rulesBytes));
+    assert.equal(scene.prebake.rulesFormat, PREBAKE_RULES_FORMAT);
+    assert.equal(scene.prebake.rulesBytes, rulesBytes.byteLength);
+    assert.equal(scene.prebake.rulesSha256, sha256Hex(rulesBytes));
+    assert.equal(scene.prebake.ruleCount, decoded.rules.length);
+    assert.equal(scene.prebake.keyframesFormat, PREBAKE_KEYFRAMES_FORMAT);
+    assert.equal(scene.prebake.keyframesBytes, fs.statSync(path.join(gameOut, PREBAKE_KEYFRAMES_FILENAME)).size);
+    assert.equal(scene.prebake.keyframesSha256, sha256Hex(fs.readFileSync(path.join(gameOut, PREBAKE_KEYFRAMES_FILENAME))));
+    assert.equal(scene.prebake.keyframesCount, keyframesDoc.keyframes.length);
+    assert.equal(keyframesDoc.format, PREBAKE_KEYFRAMES_FORMAT);
+    assert.equal(keyframesDoc.version, 1);
+    assert.equal(keyframesDoc.sourceCssSha256, scene.prebake.sourceCssSha256);
+    assert.equal(scene.prebake.rulesVersion, 1);
+    assert.equal(scene.prebake.keyframesVersion, 1);
+    assert.equal(Number.isInteger(scene.prebake.diagnosticsCount), true);
+    assert.equal(scene.prebake.rules, PREBAKE_RULES_FILENAME);
+    assert.equal(scene.prebake.keyframes, PREBAKE_KEYFRAMES_FILENAME);
+    assertNoRuntimeMarker(keyframesRaw, `${id} keyframes.json`);
+    assertNoMachineAbsPath(keyframesRaw, `${id} keyframes.json`);
 
     const indexText = readText(path.join(gameOut, 'index.html'));
     assert.equal(indexText.includes(`../__engine/${ADAPTER_RUNTIME_REL}`), true, `${id} 宿主页应导入共享 AIR1 适配运行时`);
@@ -267,6 +400,9 @@ test('旧 overlay 运行时与 overrides 已从构建链清除', () => {
   assert.equal(adapterSrc.includes('createBrowserMetricsProvider'), true, 'air-adapter 应使用浏览器字体度量');
   assert.equal(adapterSrc.includes('window.__auditAdapter'), true, 'air-adapter 应发布 __auditAdapter');
   assert.equal(adapterSrc.includes('auditAdapterState'), true, 'air-adapter 应设置 dataset 状态');
+  assert.equal(adapterSrc.includes('resolveAdapterPrebakeBootOptions'), true, 'air-adapter 应解析 scene.prebake 并以预烘焙默认为 boot 输入');
+  assert.equal(adapterSrc.includes('allowCssTextCompile'), true, 'air-adapter 应支持显式 allowCssTextCompile 回退');
+  assert.equal(adapterSrc.includes('bootOptions.prebake'), true, 'air-adapter 应转发 prebake 描述符');
 });
 
 test('真实引擎根构建：共享 __engine 复制双 wasm 与运行时最小集合', (t) => {
@@ -399,4 +535,117 @@ test('copyEngineAssets 可直接调用且校验引擎根', (t) => {
   assert.equal(res.copiedFiles >= 8, true);
   assert.equal(fs.existsSync(path.join(outRoot, ENGINE_DIR_NAME, 'src', 'air-web-boot', 'index.mjs')), true);
   assert.throws(() => copyEngineAssets({ engineRoot: path.join(tmp, 'missing'), outRoot }), /引擎根目录不存在/);
+});
+
+test('预烘焙默认：@keyframes 侧车、诊断计数与 bakeGameSiteRulesSync 字节等价', (t) => {
+  const { tmp, gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const id = 'keyframe-game';
+  const gameDir = path.join(gamesRoot, id);
+  writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, title: 'Keyframe Game', entry: 'index.html' })}\n`);
+  const siteDir = path.join(gameDir, 'site');
+  writeText(
+    path.join(siteDir, 'index.html'),
+    '<!doctype html><html><head><style>@keyframes pulse { from { opacity: 0; } to { opacity: 1; } } .card { animation: pulse 1s linear; width: 80px; color: #123456; }</style></head><body><div class="card">hi</div></body></html>\n',
+  );
+  const result = buildGameAdapter({ gameId: id, gamesRoot, engineRoot, outRoot });
+  assert.equal(result.ok, true);
+  const gameOut = path.join(outRoot, id);
+  const rulesBytes = fs.readFileSync(path.join(gameOut, PREBAKE_RULES_FILENAME));
+  const keyframesDoc = JSON.parse(readText(path.join(gameOut, PREBAKE_KEYFRAMES_FILENAME)));
+  assert.equal(result.prebake.ruleCount, 1);
+  assert.equal(result.prebake.keyframesCount, 1);
+  assert.ok(result.prebake.diagnosticsCount >= 1, '@keyframes 诊断应计入 diagnosticsCount');
+  assert.equal(result.scene.prebake.keyframesCount, 1);
+  assert.equal(keyframesDoc.keyframes.length, 1);
+  assert.equal(keyframesDoc.keyframes[0].name, 'pulse');
+  assert.deepEqual(keyframesDoc.keyframes[0].frames.map((f) => f.offset), [0, 1]);
+  assert.equal(keyframesDoc.keyframes[0].frames[0].declarations.opacity, '0');
+  assert.equal(keyframesDoc.keyframes[0].frames[1].declarations.opacity, '1');
+  // 与直接 bakeGameSiteRulesSync 逐字节一致（离线烘焙单一事实源）。
+  const direct = bakeGameSiteRulesSync({ siteDir, entryHtml: 'index.html' });
+  assert.equal(Buffer.compare(rulesBytes, Buffer.from(direct.bytes)), 0);
+  assert.equal(direct.keyframes.length, 1);
+  assert.equal(sha256Hex(rulesBytes), result.scene.prebake.rulesSha256);
+  assert.equal(sha256Hex(fs.readFileSync(path.join(gameOut, PREBAKE_KEYFRAMES_FILENAME))), result.scene.prebake.keyframesSha256);
+  assert.equal(keyframesDoc.sourceCssSha256, direct.sourceCssSha256);
+  assert.equal(result.scene.prebake.sourceCssSha256, direct.sourceCssSha256);
+});
+
+test('预烘焙失败闭合：缺失本地外链样式表时构建失败且不留下游戏半成品', (t) => {
+  const { gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const id = 'broken-css-game';
+  const gameDir = path.join(gamesRoot, id);
+  writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, entry: 'index.html' })}\n`);
+  writeText(
+    path.join(gameDir, 'site', 'index.html'),
+    '<!doctype html><html><head><link rel="stylesheet" href="./missing.css"></head><body><div>x</div></body></html>\n',
+  );
+  assert.throws(
+    () => buildGameAdapter({ gameId: id, gamesRoot, engineRoot, outRoot }),
+    /预烘焙规则失败/,
+  );
+  assert.equal(fs.existsSync(path.join(outRoot, id)), false, '构建失败不得留下游戏目录');
+});
+
+test('可选 FontAsset：显式 --font 烘焙 font.faf1，缺字形 fail-closed；无 --font 不产生 font.faf1', (t) => {
+  const { tmp, gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const ttfPath = path.join(tmp, 'ascii-fixture.ttf');
+  fs.writeFileSync(ttfPath, makeAsciiTtf());
+
+  // ASCII-only 站点：FontAsset 覆盖全部可打印 ASCII 字形。
+  const id = 'ascii-game';
+  const gameDir = path.join(gamesRoot, id);
+  writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, title: 'Ascii Game', entry: 'index.html' })}\n`);
+  writeText(
+    path.join(gameDir, 'site', 'index.html'),
+    '<!doctype html><html><head><style>.box { width: 24px; height: 12px; color: #ffffff; }</style></head><body><div class="box">A V 1 2 3</div></body></html>\n',
+  );
+  const built = buildGameAdapter({ gameId: id, gamesRoot, engineRoot, outRoot, fontPath: ttfPath, fontAssetFamily: 'TestSans' });
+  const gameOut = path.join(outRoot, id);
+  assert.equal(fs.existsSync(path.join(gameOut, PREBAKE_FONT_ASSET_FILENAME)), true, '应写出 font.faf1');
+  const fontBytes = fs.readFileSync(path.join(gameOut, PREBAKE_FONT_ASSET_FILENAME));
+  const decoded = decodeFontAsset(new Uint8Array(fontBytes));
+  const manifest = built.scene.prebake.fontAsset;
+  assert.equal(manifest.file, PREBAKE_FONT_ASSET_FILENAME);
+  assert.equal(manifest.format, PREBAKE_FONT_ASSET_FORMAT);
+  assert.equal(manifest.formatVersion, 1);
+  assert.equal(manifest.family, 'TestSans');
+  assert.equal(manifest.bytes, fontBytes.byteLength);
+  assert.equal(manifest.sha256, sha256Hex(fontBytes));
+  assert.equal(manifest.fontHash, decoded.fontHash);
+  assert.equal(manifest.glyphCount, decoded.glyphCount);
+  assert.equal(manifest.kernPairCount, decoded.kernPairs.length);
+  assert.ok(manifest.codePointCount >= 95, '字符集至少包含可打印 ASCII');
+  assertNoRuntimeMarker(JSON.stringify(manifest), 'scene.prebake.fontAsset');
+  assertNoMachineAbsPath(JSON.stringify(manifest), 'scene.prebake.fontAsset');
+
+  // 无 --font：不产生 font.faf1，scene.prebake 无 fontAsset 字段。
+  const plain = buildGameAdapter({ gameId: 'beta-game', gamesRoot, engineRoot, outRoot });
+  assert.equal(fs.existsSync(path.join(outRoot, 'beta-game', PREBAKE_FONT_ASSET_FILENAME)), false);
+  assert.equal('fontAsset' in plain.scene.prebake, false);
+
+  // 站点含非 ASCII 文本时 ASCII 字体缺字形 → 构建 fail-closed。
+  assert.throws(
+    () => buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot, outRoot, fontPath: ttfPath }),
+    /缺少.*字形.*FontAsset 烘焙 fail-closed/,
+  );
+  assert.equal(fs.existsSync(path.join(outRoot, 'alpha-game')), false, 'FontAsset 缺字形失败不得留下半成品');
+});
+
+test('parseArgs 支持 --font 与 --font-family，CLI 构建携带可选 FontAsset', (t) => {
+  const { tmp, gamesRoot, engineRoot, outRoot } = makeEnv(t);
+  const parsed = parseArgs(['--game', 'g', '--games-root', '/g', '--out-root', '/o', '--font', '/tmp/x.ttf', '--font-family=TestSans']);
+  assert.equal(parsed.font, '/tmp/x.ttf');
+  assert.equal(parsed.fontFamily, 'TestSans');
+  const ttfPath = path.join(tmp, 'cli.ttf');
+  fs.writeFileSync(ttfPath, makeAsciiTtf());
+  const id = 'cli-ascii';
+  const gameDir = path.join(gamesRoot, id);
+  writeText(path.join(gameDir, 'lowpoly.json'), `${JSON.stringify({ id, entry: 'index.html' })}\n`);
+  writeText(path.join(gameDir, 'site', 'index.html'), '<!doctype html><html><body><div>ASCII 123</div></body></html>\n');
+  const run = spawnSync(process.execPath, [BUILDER, '--game', id, '--games-root', gamesRoot, '--engine-root', engineRoot, '--out-root', outRoot, '--font', ttfPath, '--font-family', 'CliFont'], { encoding: 'utf8' });
+  assert.equal(run.status, 0, `CLI 构建应成功：${run.stderr}`);
+  assert.equal(fs.existsSync(path.join(outRoot, id, PREBAKE_FONT_ASSET_FILENAME)), true);
+  const scene = JSON.parse(readText(path.join(outRoot, id, 'scene.json')));
+  assert.equal(scene.prebake.fontAsset.family, 'CliFont');
 });
