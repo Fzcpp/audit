@@ -799,3 +799,15 @@ test('source hygiene: no node: imports, no eval/Function, LF only', () => {
   assert.equal(src.includes('\r\n'), false);
   assert.ok(src.includes("from './shared-arena.mjs'"));
 });
+
+// M169: the design citation must name the landed doc, never a wildcard.
+test('M169 header cites docs/14-P6-SIDETABLE-METRICS-DESIGN.md and forbids allocating over core.memory', () => {
+  const src = readFileSync(
+    fileURLToPath(new URL('../../src/air-kernel-core/core-arena-layout.mjs', import.meta.url)),
+    'utf8',
+  );
+  assert.ok(src.includes('docs/14-P6-SIDETABLE-METRICS-DESIGN.md'));
+  assert.equal(/docs\/14-\*/.test(src), false, 'wildcard docs/14-* reference must not remain');
+  assert.ok(src.includes('must never allocate over `core.memory`'));
+  assert.ok(src.includes('crates/audit-core/src/arena.rs'));
+});
