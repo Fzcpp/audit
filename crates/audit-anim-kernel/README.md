@@ -1,0 +1,129 @@
+# audit-anim-kernel
+
+Standalone Rust kernel for core ABI v2 Phase 6/4d animation/transition
+sampling (M199 §6, M203): namespace `air_anim_*`, ABI version 1, 12 exports,
+0 imports, capability bit `CAP_ANIM` (`0x400`). Not linked into `audit-core`
+yet; the crate ships its own `cdylib`/`rlib` build, `core_embed` embedding
+surface and committed `dist/audit_anim_kernel.wasm`.
+
+## What it does
+
+- `air_anim_set_side_tables` decodes a **non-canonical UST1 v1** side-table
+  stream (`crates/audit-ust1`) fail-closed, rejecting canonical streams and
+  semantically invalid `animations` rows. Table 8 `animations` rows carry
+  structured animation/transition entries (M112 StyleRecord v2 side table);
+  the merged UTF-8 string pool carries the `keyframesRef` keyframe names and
+  the transition `propertyId` names.
+- `air_anim_set_keyframes` decodes a **KEY1** keyframes blob (header +
+  KeyframeRow + StopRow + string pool) fail-closed.
+- `air_anim_sample(handle, time_ms: f64, styles, style_word_count, tree,
+  node_word_count, flags)` samples every AnimNodeRow at a virtual clock
+  (`startMs = 0`):
+  - bit0 enables pure per-time CSS animation sampling
+    (`sampleAnimatedStyle` semantics: delay/iteration/direction/fill/paused,
+    per-segment easing, multi-record composition + endpoint synthesis,
+    premultiplied color mixing, transform/border-width/radius interpolation,
+    discrete border-style flips, the CSS visibility rule, box/text shadow
+    list interpolation with inset-mismatch discrete fallback, and the
+    two-pass `currentColor` evaluation);
+  - bit1 enables the stateful CSS transition registry keyed by
+    `(node_id, pseudo)` (`createTransitionRegistry` / `sampleTransitionTrack`
+    semantics: baseline snapshot, start/retarget/cancel tracks, settle and
+    drop, transition-over-animation composition, pruning by visited node id
+    set).
+- Output is a full sampled 128-word StyleRecord v2 row per AnimNodeRow
+  (`air_anim_styles_ptr/count`) plus, when a transform/shadow/text-shadow
+  override was applied, a complete non-canonical UST1 v1 stream
+  (`air_anim_side_tables_ptr/word_count`) with the appended transform/shadow
+  rows and repointed side-ref words (0 words when no side-table override).
+
+See [`ABI.md`](ABI.md) for the exact export signatures, row layouts, status
+codes and pointer-lifetime rules.
+
+## Shared CSS value parser (no duplicate parser, no export leak)
+
+All CSS value parsing (colors incl. `currentColor`, lengths/calc, transforms,
+shadow lists, `background`/`border` shorthand expansion, animation/transition
+shorthands) is reused verbatim from
+`crates/audit-style-kernel/src/values.rs` through a path module include:
+
+```rust
+#[path = "../../audit-style-kernel/src/values.rs"]
+pub mod values;
+```
+
+This is deliberate: a path dependency on `audit-style-kernel` as an rlib
+would pull its 15 `#[no_mangle] air_style_*` exports into this crate's
+standalone cdylib (verified with a scratch crate: the wasm exported
+`air_style_*` alongside the probe export). The path include keeps the
+standalone export surface at exactly the 12 `air_anim_*` functions while
+sharing one parser implementation. A future shared `audit-css-values` crate
+can replace the include without behaviour changes.
+
+The CSS Easing Level 1 engine (`linear` / bezier keywords /
+`cubic-bezier()` / `steps()` with all six positions) is ported in
+`src/easing.rs` from `src/transition/easing.mjs` (that engine is not part of
+`values.rs` and has no Rust port yet).
+
+## Modules
+
+| module | role |
+|---|---|
+| `lib.rs` | constants, status codes, module wiring, `values` path include |
+| `values.rs` (`#[path]` include) | shared CSS value parser from audit-style-kernel |
+| `easing.rs` | CSS Easing Level 1 port (`evaluate_timing_function`) |
+| `key1.rs` | KEY1 blob decoder + declaration block parser |
+| `tree.rs` | AnimNodeRow decoder/validator (bounds, pseudo, cycles) |
+| `anim.rs` | UST1 `animations` row → structured animation/transition records |
+| `style_row.rs` | StyleRecord v2 paint/ref decoding + static shadow/transform split |
+| `sample.rs` | `sampleAnimatedStyle` port (pure per-time sampling) |
+| `transition.rs` | `createTransitionRegistry` / `sampleTransitionTrack` port |
+| `output.rs` | apply overrides to a 128-word row + maintain output UST1 tables |
+| `session.rs` | `KernelSession` (atomic mutating calls, output buffers, registry) |
+| `wasm_abi.rs` | 12 `air_anim_*` C ABI exports (feature `wasm-abi`, default on) |
+| `core_embed.rs` | rlib embedding surface (`EXPORT_FUNCTION_NAMES`, `init`, …) |
+
+## Build and test
+
+```bash
+# Rust unit tests (includes the reused values parser tests)
+cargo test --offline --locked --manifest-path crates/audit-anim-kernel/Cargo.toml
+
+# Standalone wasm (deterministic release build)
+cargo build --release --target wasm32-unknown-unknown --offline --locked \
+  --manifest-path crates/audit-anim-kernel/Cargo.toml
+cp crates/audit-anim-kernel/target/wasm32-unknown-unknown/release/audit_anim_kernel.wasm \
+  crates/audit-anim-kernel/dist/audit_anim_kernel.wasm
+
+# JS ABI / parity / negative / hygiene suites (need the committed dist wasm)
+node --test test/air-anim-kernel/
+```
+
+Building without the default `wasm-abi` feature (`--no-default-features`)
+omits the `#[no_mangle]` exports and keeps only the Rust API / `core_embed`
+initializer for future linking into `audit-core` (`CAP_ANIM = 0x400`).
+
+Committed dist provenance: `dist/audit_anim_kernel.wasm` 15 exports
+(12 functions + `memory` / `__data_end` / `__heap_base`), 0 imports,
+438,173 B, sha256
+`f61d8671343d989ac9e5117ec23fa480231e994a95f1a302f3b5aea12f202bb9`
+(M203 rework r1, built in-place from this worktree with two fresh
+`CARGO_TARGET_DIR`s producing identical bytes; see ABI.md for the
+cross-checkout path caveat).
+
+## Known scope limits (as delivered)
+
+- The ABI has no viewport / root-font-size input; sampling uses the JS
+  defaults (`viewport {0,0}`, `rootFontSize 16`, `percentBase = fontSize`)
+  exactly as `sampleAnimatedStyle` does when those inputs are omitted.
+- `recordElapsedMs` (runtime pause-tracking override) is not part of the ABI;
+  `playState: paused` samples at elapsed 0 (delay/fill still apply).
+- Output side tables are emitted only when a transform/shadow/textShadow
+  override was applied; the returned stream is a full re-encoding of the
+  input document plus appended rows (input streams that cannot be
+  re-encoded are rejected at `set_side_tables`).
+- `air_anim_sample` consumes two input tables from one staging allocation
+  (`air_anim_input_ensure(styleBytes + nodeBytes)`; nodes at
+  `base + styleBytes`). See `ABI.md`.
+- Not wired into `audit-core`/runtime yet (M199 Phase 6 cutover remains a
+  later mission).
