@@ -39,7 +39,18 @@
  *     `options.fontAssets` (family -> asset map, Map, ordered array, or a single asset) supply
  *     baked metrics/advances/kerns. Raw FAF1 bytes are decoded once via `decodeFontAsset`;
  *     plain objects are canonicalized through `encodeFontAsset` -> `decodeFontAsset` so sparse
- *     tables are sorted and validated identically to binary input.
+ *     tables are sorted and validated identically to binary input. Under the FAF1 v2 encode
+ *     default (M159) plain-object input follows an explicit, fail-closed policy:
+ *       - an explicit `version: 1` or `version: 2` is honored (`version: 1` keeps the legacy
+ *         px layout; `version: 2` requires the v2 units fields);
+ *       - a version-less units-shaped v2 object (carrying `advancesUnits` plus
+ *         `ascenderUnits` / `descenderUnits` / `lineGapUnits`) encodes through the v2 default;
+ *       - a version-less legacy px-shaped object (`advances` / `ascent` / `descent` /
+ *         `lineGap` / `xHeight` / `kernPairs` without any v2 units field) is ambiguous under
+ *         the v2 default and fails closed with `AIR_ASSEMBLY_INVALID_OPTIONS`
+ *         (`details.reason = 'FAF1_LEGACY_PX_OBJECT_AMBIGUOUS'`): callers must set
+ *         `version: 1` explicitly or migrate the object to v2 units fields. The encode
+ *         version is never guessed silently.
  *   - Units: FAF1 stores advances, kern deltas and face metrics in px at the baked
  *     `asset.fontSizePx` (see font-asset.mjs header + tools/font-asset-bake). A requested
  *     `sizePx` therefore scales by `sizePx / asset.fontSizePx` (which equals design-unit
@@ -153,6 +164,29 @@ function explicitFontAssetFamily(rawInput) {
   return null;
 }
 
+// FAF1 v2 units fields vs legacy v1 px fields (see src/air-font/font-asset.mjs header).
+// A version-less plain object carrying v2 units fields is units-shaped and takes the v2
+// default; one carrying only legacy px fields is ambiguous under the M159 v2 default.
+const V2_UNITS_ASSET_FIELDS = Object.freeze([
+  'advancesUnits', 'ascenderUnits', 'descenderUnits', 'lineGapUnits', 'xHeightUnits', 'kernPairsUnits',
+]);
+const LEGACY_PX_ASSET_FIELDS = Object.freeze([
+  'advances', 'ascent', 'descent', 'lineGap', 'xHeight', 'kernPairs',
+]);
+
+function hasDefinedAssetField(input, fields) {
+  for (const field of fields) {
+    if (input[field] !== undefined) return true;
+  }
+  return false;
+}
+
+function isAmbiguousLegacyPxFontAssetObject(input) {
+  if (input.version !== undefined) return false;
+  return hasDefinedAssetField(input, LEGACY_PX_ASSET_FIELDS)
+    && !hasDefinedAssetField(input, V2_UNITS_ASSET_FIELDS);
+}
+
 function normalizeFontAssetValue(input, label) {
   if (isBinaryFontAssetInput(input)) {
     try {
@@ -166,9 +200,28 @@ function normalizeFontAssetValue(input, label) {
     }
   }
   if (input && typeof input === 'object' && !Array.isArray(input)) {
+    let ambiguousLegacyPx = false;
+    try {
+      ambiguousLegacyPx = isAmbiguousLegacyPxFontAssetObject(input);
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAssemblyFontEngine: ${label} is not a valid FontAsset object: ${errorMessage(err)}`,
+        { cause: err },
+      );
+    }
+    if (ambiguousLegacyPx) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAssemblyFontEngine: ${label} is not a valid FontAsset object: version-less legacy px-shaped object is ambiguous under the FAF1 v2 encode default; set version: 1 to encode the legacy v1 px layout explicitly or supply v2 units fields (advancesUnits, ascenderUnits, descenderUnits, lineGapUnits)`,
+        { reason: 'FAF1_LEGACY_PX_OBJECT_AMBIGUOUS' },
+      );
+    }
     try {
       // Canonical round-trip: sorts sparse tables, normalizes kern/interval shapes and
-      // validates every field through the same codec that produced the bytes.
+      // validates every field through the same codec that produced the bytes. Explicit
+      // `version` fields route through encodeFontAsset's own version resolution;
+      // version-less units-shaped objects take the FAF1 v2 default.
       return decodeFontAsset(encodeFontAsset(input));
     } catch (err) {
       throw airAssemblyError(
@@ -794,7 +847,8 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
  *   (wins over FontAsset and shaper metrics; FontAsset options are still validated)
  * @param {object|Uint8Array|ArrayBuffer} [options.fontAsset] FontAsset (decoded object, encode-shape
  *   object, `{ family?, asset|fontAsset|bytes }` descriptor, or raw FAF1 bytes) backing the
- *   metrics provider in FontAsset mode (M1498)
+ *   metrics provider in FontAsset mode (M1498). Plain objects need an explicit `version` or
+ *   v2 units fields (version-less legacy px-shaped objects fail closed; see file header)
  * @param {object|Array|Map} [options.fontAssets] additional FontAssets for family lookup and the
  *   missing-glyph fallback chain: `{ family: assetOrBytes }` map, Map, ordered array, or a single
  *   asset; when every supplied asset lacks a code point strict mode throws

@@ -85,21 +85,23 @@ function captureMissingAdvance(fn, label) {
   return thrown;
 }
 
+// Fixtures are FAF1 v2 units-shaped encode inputs (M159 default; no explicit version
+// needed because the units fields make the shape unambiguous).
 // unitsPerEm 1000 / fontSizePx 1000 => design units numerically equal baked px;
 // at sizePx 20 the scale is 20 / 1000 = 0.02.
 function simpleAsset() {
   return {
     unitsPerEm: 1000,
     fontSizePx: 1000,
-    ascent: 800,
-    descent: 200,
-    lineGap: 40,
-    xHeight: 500,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 40,
+    xHeightUnits: 500,
     faceIndex: 0,
     fontHash: 0x0badf00d,
     codePoints: [0x20, 0x41, 0x42, 0x56, 0x4e2d, 0x6700, 0x1f600],
-    advances: [250, 620, 640, 700, 1000, 1000, 950],
-    kernPairs: [
+    advancesUnits: [250, 620, 640, 700, 1000, 1000, 950],
+    kernPairsUnits: [
       [0x41, 0x56, -40],
       [0x56, 0x41, -30],
     ],
@@ -112,21 +114,22 @@ function simpleAsset() {
 }
 
 // unitsPerEm 2048 differs from fontSizePx 16 on purpose: proves scaling uses
-// fontSizePx and the header unitsPerEm reaches getMetrics verbatim.
+// fontSizePx and the header unitsPerEm reaches getMetrics verbatim. Units are
+// px * 2048 / 16, which round-trips the exact px values below.
 function unitsAsset() {
   return {
     unitsPerEm: 2048,
     fontSizePx: 16,
-    ascent: 13.5,
-    descent: 3.5,
-    lineGap: 0.5,
-    xHeight: 7.25,
+    ascenderUnits: 1728,
+    descenderUnits: 448,
+    lineGapUnits: 64,
+    xHeightUnits: 928,
     faceIndex: 3,
     fontHash: 0x5eedf00d,
     // Intentionally unsorted: the engine must canonicalize through the codec.
     codePoints: [0x6700, 0x41, 0x56, 0x1f600],
-    advances: [32, 8, 9.5, 30.5],
-    kernPairs: [[0x41, 0x56, -1.25]],
+    advancesUnits: [4096, 1024, 1216, 3904],
+    kernPairsUnits: [[0x41, 0x56, -160]],
     coverageIntervals: [
       { start: 0x41, end: 0x56 },
       { start: 0x6600, end: 0x67ff },
@@ -139,14 +142,14 @@ function partialCoverageAsset() {
   return {
     unitsPerEm: 1000,
     fontSizePx: 1000,
-    ascent: 800,
-    descent: 200,
-    lineGap: 0,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 0,
     faceIndex: 0,
     fontHash: 0x13572468,
     codePoints: [0x41, 0x42],
-    advances: [600, 600],
-    kernPairs: [[0x41, 0x42, -50]],
+    advancesUnits: [600, 600],
+    kernPairsUnits: [[0x41, 0x42, -50]],
     // 0x42 carries a baked advance entry but is excluded from coverage (a
     // baked .notdef-like advance); it must be treated as missing, never used.
     coverageIntervals: [{ start: 0x41, end: 0x41 }],
@@ -157,14 +160,14 @@ function latinFallbackAsset() {
   return {
     unitsPerEm: 1000,
     fontSizePx: 1000,
-    ascent: 800,
-    descent: 200,
-    lineGap: 40,
+    ascenderUnits: 800,
+    descenderUnits: 200,
+    lineGapUnits: 40,
     faceIndex: 0,
     fontHash: 0x11111111,
     codePoints: [0x20, 0x41, 0x56],
-    advances: [250, 620, 700],
-    kernPairs: [[0x41, 0x56, -40]],
+    advancesUnits: [250, 620, 700],
+    kernPairsUnits: [[0x41, 0x56, -40]],
     coverageIntervals: [{ start: 0x20, end: 0x7e }],
   };
 }
@@ -173,14 +176,15 @@ function cjkFallbackAsset() {
   return {
     unitsPerEm: 2048,
     fontSizePx: 1000,
-    ascent: 820,
-    descent: 180,
-    lineGap: 20,
+    // px * 2048 / 1000; each value decodes back to the exact px metrics below.
+    ascenderUnits: 1679.36,
+    descenderUnits: 368.64,
+    lineGapUnits: 40.96,
     faceIndex: 1,
     fontHash: 0x22222222,
     codePoints: [0x6700, 0x1f600],
-    advances: [1000, 950],
-    kernPairs: [[0x6700, 0x1f600, -60]],
+    advancesUnits: [2048, 1945.6],
+    kernPairsUnits: [[0x6700, 0x1f600, -122.88]],
     coverageIntervals: [
       { start: 0x6700, end: 0x6700 },
       { start: 0x1f600, end: 0x1f600 },
@@ -708,19 +712,25 @@ test('M1498 real shaper wasm + TTF fixture: baked metrics/advances/kern drive la
     const advances = Array.from(shaper.getAdvances(face, codePoints), (v) => Math.fround(Number(v)));
     const kernAV = Math.fround(Number(shaper.getKern(face, 65, 86)));
     closeTo(kernAV, -1, 1e-6, 'fixture kern A,V = -50 units * 20/1000');
+    // The shaper reports px at the bake size; FAF1 v2 stores font units.
+    const fontSizePx = 20;
+    const pxToUnits = (valuePx) => {
+      const units = Math.fround((Math.fround(valuePx) * m.unitsPerEm) / fontSizePx);
+      return units === 0 ? 0 : units;
+    };
 
     const bytes = encodeFontAsset({
       unitsPerEm: m.unitsPerEm,
-      fontSizePx: 20,
-      ascent: m.ascent,
-      descent: m.descent,
-      lineGap: m.lineGap,
-      xHeight: null,
+      fontSizePx,
+      ascenderUnits: pxToUnits(m.ascent),
+      descenderUnits: pxToUnits(m.descent),
+      lineGapUnits: pxToUnits(m.lineGap),
+      xHeightUnits: null,
       faceIndex: 0,
       fontHash: m.fontHash !== undefined ? m.fontHash : 0,
       codePoints,
-      advances,
-      kernPairs: [[65, 86, kernAV]],
+      advancesUnits: advances.map(pxToUnits),
+      kernPairsUnits: [[65, 86, pxToUnits(kernAV)]],
       coverageIntervals: [
         { start: 65, end: 65 },
         { start: 86, end: 86 },
@@ -878,9 +888,19 @@ test('M1498 invalid FontAsset options fail closed with INVALID_OPTIONS / SHAPER_
   );
   assert.throws(
     () => createAssemblyFontEngine({
-      fontAsset: { unitsPerEm: 1000, fontSizePx: 1000, codePoints: [65, 65], advances: [1, 2] },
+      fontAsset: {
+        unitsPerEm: 1000,
+        fontSizePx: 1000,
+        ascenderUnits: 800,
+        descenderUnits: 200,
+        lineGapUnits: 0,
+        codePoints: [65, 65],
+        advancesUnits: [600, 600],
+      },
     }),
-    (err) => err && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS && /FontAsset object/.test(err.message),
+    (err) => err && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS
+      && /FontAsset object/.test(err.message)
+      && /duplicate codePoint/.test(err.message),
     'duplicate sparse code points in an object asset are rejected',
   );
   assert.throws(
@@ -902,6 +922,85 @@ test('M1498 invalid FontAsset options fail closed with INVALID_OPTIONS / SHAPER_
     () => createAssemblyFontEngine({ fontAsset: SIMPLE_BYTES, fontBytes: new Uint8Array([1, 2, 3]) }),
     (err) => err && err.code === AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
     'opening raw fontBytes still requires a shaper',
+  );
+});
+
+test('M159 FontAsset plain-object policy: explicit version or v2 units accepted, version-less legacy px fails closed', () => {
+  const legacyPx = {
+    unitsPerEm: 1000,
+    fontSizePx: 1000,
+    ascent: 800,
+    descent: 200,
+    lineGap: 40,
+    xHeight: 500,
+    codePoints: [0x41],
+    advances: [620],
+    kernPairs: [],
+  };
+
+  // Version-less legacy px objects are ambiguous under the FAF1 v2 default: fail closed
+  // with the typed INVALID_OPTIONS error and a migration hint instead of guessing v1.
+  assert.throws(
+    () => createAssemblyFontEngine({ fontAsset: legacyPx, fontFamily: 'LegacyPx' }),
+    (err) => err
+      && err.name === 'AirAssemblyError'
+      && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS
+      && /FontAsset object/.test(err.message)
+      && /version: 1/.test(err.message)
+      && /advancesUnits/.test(err.message)
+      && err.details
+      && err.details.reason === 'FAF1_LEGACY_PX_OBJECT_AMBIGUOUS',
+    'version-less legacy px object fails closed with actionable typed error',
+  );
+
+  // Explicit version: 1 opts into the legacy v1 px encode path.
+  const explicitV1 = createAssemblyFontEngine({
+    fontAsset: { ...legacyPx, version: 1 },
+    fontFamily: 'LegacyPx',
+  });
+  try {
+    assert.equal(explicitV1.fontAssetBacked, true);
+    assert.equal(explicitV1.metricsProvider.getAdvance({ family: 'LegacyPx', sizePx: 20 }, 0x41), 12.4);
+  } finally {
+    explicitV1.dispose();
+  }
+
+  // A decoded v1 object carries version: 1 and re-encodes through the explicit v1 route.
+  const decodedV1 = decodeFontAsset(new Uint8Array(readFileSync(FAF1_FIXTURE_URL)));
+  assert.equal(decodedV1.version, 1);
+  const v1ObjectEngine = createAssemblyFontEngine({ fontAsset: decodedV1, fontFamily: 'FixtureSans' });
+  try {
+    assert.equal(v1ObjectEngine.metricsProvider.getAdvance({ family: 'FixtureSans', sizePx: 32 }, 0x41), 21);
+  } finally {
+    v1ObjectEngine.dispose();
+  }
+
+  // Version-less units-shaped v2 objects encode through the v2 default.
+  const unitsObject = unitsAsset();
+  assert.equal('version' in unitsObject, false);
+  const fromUnits = createAssemblyFontEngine({ fontAsset: unitsObject, fontFamily: 'UnitsFace' });
+  try {
+    assert.equal(fromUnits.fontAssetBacked, true);
+    assert.equal(fromUnits.metricsProvider.getAdvance({ family: 'UnitsFace', sizePx: 32 }, 0x41), 16);
+  } finally {
+    fromUnits.dispose();
+  }
+
+  // Explicit version: 2 with px-only fields fails closed in the v2 codec.
+  assert.throws(
+    () => createAssemblyFontEngine({ fontAsset: { ...legacyPx, version: 2 }, fontFamily: 'LegacyPx' }),
+    (err) => err && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS && /advancesUnits/.test(err.message),
+    'explicit version: 2 requires v2 units fields',
+  );
+
+  // A version-less mixed object (px fields plus units metrics but no advancesUnits) fails closed too.
+  assert.throws(
+    () => createAssemblyFontEngine({
+      fontAsset: { ...legacyPx, ascenderUnits: 800, descenderUnits: 200, lineGapUnits: 40 },
+      fontFamily: 'LegacyPx',
+    }),
+    (err) => err && err.code === AIR_ASSEMBLY_ERROR.INVALID_OPTIONS && /advancesUnits/.test(err.message),
+    'mixed px/units object without advancesUnits fails closed',
   );
 });
 
