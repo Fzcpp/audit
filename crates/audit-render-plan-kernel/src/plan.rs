@@ -753,7 +753,10 @@ impl<'a> Walker<'a> {
     /// feature `abi-v2` from the staged UST1 backgroundLayers table. Without
     /// UST1 side tables (or with an empty backgroundLayers table) the ref
     /// keeps the pre-slice fail-closed behavior (feature 7). Unsupported layer
-    /// kinds / repeating or conic layers fail closed feature 7.
+    /// kinds / repeating or conic layers fail closed feature 7. Gradient stop
+    /// offsets resolve with `normalizeLayerGradient` layer semantics against
+    /// the node's layout rect (px length stops scale by the gradient line
+    /// length / radial rx).
     #[cfg(feature = "abi-v2")]
     fn resolve_background_layers(
         &self,
@@ -780,7 +783,8 @@ impl<'a> Walker<'a> {
         let Some(row) = rows.get(index) else {
             return Err(PlanError::protocol("background-layers-ref-out-of-range"));
         };
-        match resolve_ust1_background_layers(row, &view.ust1.document.tables.gradients) {
+        let rect = node.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        match resolve_ust1_background_layers(row, &view.ust1.document.tables.gradients, &rect) {
             Ok(Some(layers)) => Ok(Some((bref, layers))),
             Ok(None) => Ok(None),
             Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {

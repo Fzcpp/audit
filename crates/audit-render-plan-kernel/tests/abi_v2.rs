@@ -4,8 +4,9 @@
 
 use audit_render_plan_kernel as kernel;
 use audit_render_plan_kernel::side_tables::{
-    clip_table_width_texels, decode_side_tables, resolve_ust1_clip_shape, resolve_ust1_gradient,
-    resolve_ust1_transform, ClipTableBuilder, ResolvedClipShape, RowResolveError,
+    clip_table_width_texels, decode_side_tables, resolve_ust1_background_layers,
+    resolve_ust1_clip_shape, resolve_ust1_gradient, resolve_ust1_transform, ClipTableBuilder,
+    ResolvedClipShape, RowResolveError,
 };
 use audit_render_plan_kernel::wasm_abi;
 use audit_render_plan_kernel::{
@@ -2459,6 +2460,35 @@ fn background_layers_negative_matrix_fail_closed() {
                 layers: vec![bg_layer(2, 1, 0)],
             });
         }),
+        // em length stop (needs font metrics the layer slice does not carry)
+        Box::new(|t| {
+            t.gradients.push(linear_gradient_row(
+                180.0,
+                false,
+                vec![
+                    stop(3, 2.0, [1.0, 0.0, 0.0, 1.0]),
+                    stop(2, 100.0, [0.0, 0.0, 1.0, 1.0]),
+                ],
+            ));
+            t.background_layers.push(BackgroundLayersRow {
+                layers: vec![bg_layer(2, 1, 0)],
+            });
+        }),
+        // linear calc length stop (unit 8, decomposed calc the layer grammar
+        // does not resolve)
+        Box::new(|t| {
+            t.gradients.push(linear_gradient_row(
+                180.0,
+                false,
+                vec![
+                    stop(8, 50.0, [1.0, 0.0, 0.0, 1.0]),
+                    stop(2, 100.0, [0.0, 0.0, 1.0, 1.0]),
+                ],
+            ));
+            t.background_layers.push(BackgroundLayersRow {
+                layers: vec![bg_layer(2, 1, 0)],
+            });
+        }),
     ];
     for (index, mutate) in cases.iter().enumerate() {
         let handle = new_session();
@@ -2481,6 +2511,85 @@ fn background_layers_negative_matrix_fail_closed() {
     set_basic(handle, &nodes, &[], &with_bg_layers_ref(style_row(), 1));
     assert_eq!(wasm_abi::air_render_build(handle), STATUS_UNSUPPORTED_FEATURE);
     assert_eq!(wasm_abi::air_render_unsupported_feature(handle), 7);
+    wasm_abi::air_render_session_free(handle);
+}
+
+#[test]
+fn background_layers_px_length_stops_use_layer_gradient_semantics() {
+    // 100x100 box, linear 180deg, stops px 10 / px 50: normalizeLayerGradient
+    // scales px offsets by 1/linearGradientLineLength(180, 100, 100) = 1/100,
+    // giving [0.1, 0.5]. The legacy word 108 resolver keeps its unset-position
+    // mapping for non-percent length units ([0, 1]).
+    let row = linear_gradient_row(
+        180.0,
+        false,
+        vec![
+            stop(1, 10.0, [1.0, 0.0, 0.0, 1.0]),
+            stop(1, 50.0, [0.0, 0.0, 1.0, 1.0]),
+        ],
+    );
+    let rect = [0.0, 0.0, 100.0, 100.0];
+    let layer_row = BackgroundLayersRow {
+        layers: vec![bg_layer(2, 1, 0)],
+    };
+    let layers = resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&row), &rect)
+        .unwrap()
+        .unwrap();
+    assert_eq!(layers.len(), 1);
+    assert!((layers[0].stops[0].offset - 0.1).abs() < 1e-12);
+    assert!((layers[0].stops[1].offset - 0.5).abs() < 1e-12);
+    assert_eq!(layers[0].stops[0].color, [1.0, 0.0, 0.0, 1.0]);
+
+    let legacy = resolve_ust1_gradient(&row).unwrap();
+    assert_eq!(legacy.stops[0].offset, 0.0);
+    assert_eq!(legacy.stops[1].offset, 1.0);
+
+    // Radial default geometry scales px offsets by 1/rx where rx = w/2 * sqrt(2)
+    // for the default farthest-corner ellipse.
+    let radial = radial_default_row(
+        false,
+        vec![
+            stop(1, 10.0, [0.0, 1.0, 0.0, 1.0]),
+            stop(1, 70.0, [0.0, 0.0, 0.0, 1.0]),
+        ],
+    );
+    let rx = 50.0 * 2.0f64.sqrt();
+    let radial_layers =
+        resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&radial), &rect)
+            .unwrap()
+            .unwrap();
+    assert!((radial_layers[0].stops[0].offset - 10.0 * (1.0 / rx)).abs() < 1e-12);
+    assert!((radial_layers[0].stops[1].offset - 70.0 * (1.0 / rx)).abs() < 1e-12);
+
+    // Zero-size rect has no usable scale: px stops fall back to omitted
+    // positions ([0, 1]) like JS `hasUsableScale = false`.
+    let zero_rect = [0.0, 0.0, 0.0, 0.0];
+    let zero_layers =
+        resolve_ust1_background_layers(&layer_row, std::slice::from_ref(&row), &zero_rect)
+            .unwrap()
+            .unwrap();
+    assert_eq!(zero_layers[0].stops[0].offset, 0.0);
+    assert_eq!(zero_layers[0].stops[1].offset, 1.0);
+
+    // Full build: the gradient table carries the scaled offsets (0.1, 0.5).
+    let nodes = node(-1, 0, 0, 89, 0, u32::MAX, 0, Some([0.0, 0.0, 100.0, 100.0]));
+    let handle = new_session();
+    set_basic(handle, &nodes, &[], &with_bg_layers_ref(style_row(), 1));
+    let mut tables = empty_tables();
+    tables.gradients.push(row);
+    tables.background_layers.push(layer_row);
+    assert_eq!(set_side_tables(handle, &stream(&doc(tables))), STATUS_OK);
+    assert_eq!(wasm_abi::air_render_build(handle), STATUS_OK);
+    let items = items_f32(handle);
+    assert_eq!(wasm_abi::air_render_item_count(handle), 1);
+    assert_eq!(item_row(&items, 0)[ITEM_OFF_KIND], 2.0);
+    let grad = grad_table_of(handle);
+    assert_eq!(grad.0, 1); // present
+    assert_eq!(grad.3, 2); // stopCount
+    assert_eq!(grad.4, 4); // usedTexels
+    let data = &grad.6;
+    assert!((f32::from_bits(data[4]) - 0.1).abs() < 1e-6);
+    assert!((f32::from_bits(data[12]) - 0.5).abs() < 1e-6);
     wasm_abi::air_render_session_free(handle);
 }
 

@@ -16,6 +16,14 @@ import {
 const ABI_V2_WASM_PATH = process.env.AUDIT_RENDER_ABI_V2_WASM
   || path.join(REPO_ROOT, 'out', 'abi-v2', 'audit_render_plan_kernel.wasm');
 
+const ABI_V2_SKIP = existsSync(ABI_V2_WASM_PATH)
+  ? false
+  : `abi-v2 wasm not built at ${ABI_V2_WASM_PATH} (cargo build --offline --release --target wasm32-unknown-unknown --features abi-v2 --manifest-path crates/audit-render-plan-kernel/Cargo.toml, then copy to out/abi-v2/audit_render_plan_kernel.wasm)`;
+
+function abiV2Test(name, fn) {
+  test(name, { skip: ABI_V2_SKIP }, fn);
+}
+
 const STATUS_OK = 0;
 const STATUS_PROTOCOL_ERROR = 2;
 const STATUS_UNSUPPORTED_FEATURE = 3;
@@ -67,6 +75,7 @@ function baseDoc() {
 }
 
 const stopPct = (pct, color) => ({ offset: len(2, pct), color });
+const stopPx = (px, color) => ({ offset: len(1, px), color });
 
 function linearRow(angleDeg, stops) {
   return {
@@ -167,10 +176,8 @@ function freeHandle(kernel, result) {
 // Shadow parity (box-shadow layer lists: outer/inset, spread, blur, color)
 // ---------------------------------------------------------------------------
 
-test('abi-v2 parity: box-shadow layers emit outer/inset shadow items matching JS', async () => {
+abiV2Test('abi-v2 parity: box-shadow layers emit outer/inset shadow items matching JS', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   const b = new SceneBuilder({ width: 300, height: 200 });
   const shadowLayers = [
     { x: 4, y: 6, blur: 8, spread: 2, color: [1, 0, 0, 0.5] },
@@ -218,10 +225,8 @@ test('abi-v2 parity: box-shadow layers emit outer/inset shadow items matching JS
   freeHandle(kernel, result);
 });
 
-test('abi-v2 parity: legacy gradient keeps inset shadows before the gradient item', async () => {
+abiV2Test('abi-v2 parity: legacy gradient keeps inset shadows before the gradient item', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   const b = new SceneBuilder({ width: 300, height: 200 });
   const grad = {
     kind: 'linear',
@@ -273,10 +278,8 @@ test('abi-v2 parity: legacy gradient keeps inset shadows before the gradient ite
   freeHandle(kernel, result);
 });
 
-test('abi-v2 parity: box shadow + text child sharing parent style row', async () => {
+abiV2Test('abi-v2 parity: box shadow + text child sharing parent style row', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   const b = new SceneBuilder({ width: 200, height: 120 });
   const shadowLayers = [{ x: 3, y: 4, blur: 5, spread: 1, color: [0, 0, 0, 0.5] }];
   const shadowHandle = b.addShadow(shadowLayers);
@@ -308,10 +311,8 @@ test('abi-v2 parity: box shadow + text child sharing parent style row', async ()
 // backgroundLayers parity (multi-layer gradients, color box, border, shadows)
 // ---------------------------------------------------------------------------
 
-test('abi-v2 parity: multi-layer backgroundLayers expands bg color, layers bottom-to-top, border, inset shadow', async () => {
+abiV2Test('abi-v2 parity: multi-layer backgroundLayers expands bg color, layers bottom-to-top, border, inset shadow', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   const b = new SceneBuilder({ width: 300, height: 200 });
   const linearGrad = {
     kind: 'linear',
@@ -386,10 +387,8 @@ test('abi-v2 parity: multi-layer backgroundLayers expands bg color, layers botto
   freeHandle(kernel, result);
 });
 
-test('abi-v2 parity: single-layer backgroundLayers keeps the gradient ref aux handle', async () => {
+abiV2Test('abi-v2 parity: single-layer backgroundLayers keeps the gradient ref aux handle', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   const b = new SceneBuilder({ width: 200, height: 120 });
   const grad = {
     kind: 'linear',
@@ -428,10 +427,70 @@ test('abi-v2 parity: single-layer backgroundLayers keeps the gradient ref aux ha
   freeHandle(kernel, result);
 });
 
-test('abi-v2 parity: backgroundLayers with no bg color paints layers then border-only box', async () => {
+abiV2Test('abi-v2 parity: backgroundLayers px-length stops scale like normalizeLayerGradient', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
 
+  const b = new SceneBuilder({ width: 300, height: 200 });
+  const linearLengthGrad = {
+    kind: 'linear',
+    angle: 180,
+    stops: [
+      { position: null, length: { value: 10, unit: 'px' }, color: [1, 0, 0, 1] },
+      { position: null, length: { value: 50, unit: 'px' }, color: [0, 0, 1, 1] },
+    ],
+  };
+  const radialLengthGrad = {
+    kind: 'radial',
+    stops: [
+      { position: null, length: { value: 10, unit: 'px' }, color: [0, 1, 0, 1] },
+      { position: null, length: { value: 70, unit: 'px' }, color: [0, 0, 0, 1] },
+    ],
+  };
+  const parent = b.addElement({
+    nodeId: 34,
+    rect: [0, 0, 100, 100],
+    style: {
+      bgLayersRef: 0,
+      backgroundLayers: [{ type: 'gradient', gradient: linearLengthGrad }],
+    },
+  });
+  b.addElement({
+    nodeId: 35,
+    parent,
+    rect: [120, 0, 100, 100],
+    style: {
+      bgLayersRef: 1,
+      backgroundLayers: [{ type: 'gradient', gradient: radialLengthGrad }],
+    },
+  });
+  const doc = baseDoc();
+  doc.tables.gradients = [
+    linearRow(180, [stopPx(10, [1, 0, 0, 1]), stopPx(50, [0, 0, 1, 1])]),
+    radialRow([stopPx(10, [0, 1, 0, 1]), stopPx(70, [0, 0, 0, 1])]),
+  ];
+  doc.tables.backgroundLayers = [
+    { layers: [bgLayer({ gradientRef: 1 })] },
+    { layers: [bgLayer({ gradientRef: 2 })] },
+  ];
+  const scene = b.buildJsScene();
+  const result = runScene(scene, doc, kernel);
+  assertParity(scene, result, 'backgroundLayers px length stops');
+
+  // 100x100 linear 180deg: line length 100 -> stops [0.1, 0.5].
+  // 100x100 default radial: rx = 50*sqrt(2) -> stops [10/rx, 70/rx].
+  const grad = result.gradTable;
+  assert.equal(grad.stopCount, 4);
+  const offset = (i) => grad.data[i * 8 + 4];
+  assert.ok(Math.abs(offset(0) - 0.1) < 1e-6);
+  assert.ok(Math.abs(offset(1) - 0.5) < 1e-6);
+  const rx = 50 * Math.sqrt(2);
+  assert.ok(Math.abs(offset(2) - 10 / rx) < 1e-6);
+  assert.ok(Math.abs(offset(3) - 70 / rx) < 1e-6);
+  freeHandle(kernel, result);
+});
+
+abiV2Test('abi-v2 parity: backgroundLayers with no bg color paints layers then border-only box', async () => {
+  const kernel = abiV2Kernel();
   const b = new SceneBuilder({ width: 200, height: 120 });
   const grad = {
     kind: 'linear',
@@ -476,10 +535,8 @@ function elementScene(styleExtra, docMutator) {
   return { scene: b.buildJsScene(), doc };
 }
 
-test('abi-v2 negatives: shadow refs fail closed on empty table, out-of-range and text layers', async () => {
+abiV2Test('abi-v2 negatives: shadow refs fail closed on empty table, out-of-range and text layers', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   // Empty shadows table + word 109 -> feature 2
   {
     const { scene, doc } = elementScene({ shadowRef: 0 });
@@ -542,10 +599,8 @@ test('abi-v2 negatives: shadow refs fail closed on empty table, out-of-range and
   }
 });
 
-test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, out-of-range and unsupported layers', async () => {
+abiV2Test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, out-of-range and unsupported layers', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   // Empty backgroundLayers table + word 114 -> feature 7
   {
     const { scene, doc } = elementScene({ bgLayersRef: 0 });
@@ -627,6 +682,26 @@ test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, out-of
         d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
       },
     },
+    {
+      label: 'em length stop',
+      doc: (d) => {
+        d.tables.gradients = [linearRow(180, [
+          { offset: len(3, 2), color: [1, 0, 0, 1] },
+          stopPct(100, [0, 0, 1, 1]),
+        ])];
+        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+      },
+    },
+    {
+      label: 'linear calc length stop',
+      doc: (d) => {
+        d.tables.gradients = [linearRow(180, [
+          { offset: len(8, 50), color: [1, 0, 0, 1] },
+          stopPct(100, [0, 0, 1, 1]),
+        ])];
+        d.tables.backgroundLayers = [{ layers: [bgLayer({ gradientRef: 1 })] }];
+      },
+    },
   ];
   for (const { label, doc: mutate } of unsupportedDocs) {
     const { scene, doc } = elementScene({ bgLayersRef: 0 }, mutate);
@@ -646,10 +721,8 @@ test('abi-v2 negatives: backgroundLayers refs fail closed on empty table, out-of
   }
 });
 
-test('abi-v2 negatives: filters/backdropFilters stay fail-closed even with staged rows', async () => {
+abiV2Test('abi-v2 negatives: filters/backdropFilters stay fail-closed even with staged rows', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   for (const [word, feature] of [[112, 5], [113, 6]]) {
     const { scene, doc } = elementScene({}, (d) => {
       const step = {
@@ -674,10 +747,8 @@ test('abi-v2 negatives: filters/backdropFilters stay fail-closed even with stage
   }
 });
 
-test('abi-v2 negatives: text-node own style rows ignore 114 but validate own 109 shadow rows', async () => {
+abiV2Test('abi-v2 negatives: text-node own style rows ignore 114 but validate own 109 shadow rows', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   const buildTextScene = (word, value, docMutator) => {
     const b = new SceneBuilder({ width: 200, height: 120 });
     const parent = b.addElement({ nodeId: 50, rect: [0, 0, 100, 60], style: { bgColor: [0.2, 0.2, 0.2, 1] } });
@@ -743,10 +814,8 @@ test('abi-v2 negatives: text-node own style rows ignore 114 but validate own 109
   }
 });
 
-test('abi-v2: shadow/backgroundLayers items stay in the identity draw map and instance packing', async () => {
+abiV2Test('abi-v2: shadow/backgroundLayers items stay in the identity draw map and instance packing', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   const b = new SceneBuilder({ width: 300, height: 200 });
   const grad = {
     kind: 'linear',
@@ -804,10 +873,8 @@ test('abi-v2: shadow/backgroundLayers items stay in the identity draw map and in
   freeHandle(kernel, result);
 });
 
-test('abi-v2: box shadow row with explicit node count matches JS for multi-node paint order', async () => {
+abiV2Test('abi-v2: box shadow row with explicit node count matches JS for multi-node paint order', async () => {
   const kernel = abiV2Kernel();
-  if (!existsSync(ABI_V2_WASM_PATH)) return;
-
   const b = new SceneBuilder({ width: 300, height: 200 });
   const shadowLayers = [
     { x: 2, y: 2, blur: 4, spread: 1, color: [0.5, 0.5, 0.5, 0.75] },

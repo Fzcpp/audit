@@ -513,9 +513,10 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   against the box, other percentage units stay adapter-normalized),
   `transform-origin` supplied without any transform side row (the kernel only
   reads origins through word 110 rows; see item 2c), clip-path shapes / clip
-  table (`ClipShapeTableBuilder` /`packed.clipTable` stays fail-closed via
-  word 111 feature 4; rectangular clips remain per-instance `aClipRect` like
-  JS), pseudo elements, selection highlights, text decorations, ellipsis, text
+  table outside the `abi-v2` slice (legacy inputs carry no clip-shape rows so
+  word 111 keeps its pre-slice feature 4 failure; under `abi-v2` table 3
+  clipShapes resolve into the clip table — see Consumption; rectangular clips
+  remain per-instance `aClipRect` like JS), pseudo elements, selection highlights, text decorations, ellipsis, text
   fill / background-clip:text, text gradients, style-level
   `-webkit-text-stroke` (only glyph row strokes are supported),
   animations/transitions sampling, ellipsis.
@@ -552,9 +553,9 @@ slice; they are listed so no caller mistakes the prototype for full parity:
   mirroring `aMatLoc1` / `aMatLoc2`), while `boxes`
   mirrors and `plan.gradTable` metadata beyond data/width/stopCount/usedTexels/
   version (e.g. builder reuse across frames) are not modelled.
-- **Instance/batch prep**: no clip table (`clipRect` only; `packed.clipTable`
-  is produced by JS only for resolved clip-path geometry, which stays fail
-  closed here), no draw-plan filtering
+- **Instance/batch prep**: no clip table outside `abi-v2` (legacy rows carry
+  `clipRect` only; under `abi-v2` the clip table is produced from word 111
+  clipShapes — see Consumption), no draw-plan filtering
   (`createDrawRenderPlan` markers; shadow and backgroundLayers gradient items
   are ordinary drawable items in the identity draw map), no per-side instance
   expansion, no
@@ -697,9 +698,12 @@ The pre-M210 M206 feature-off artifact was 124,747 B, sha256
 `c8d210f6f178ab2f5e0efefd20d9f65367e39e214db219dffd029b8eb18e2663` (same 46
 exports; byte difference is toolchain provenance, not a behavior change). The
 feature-on parity artifact (not committed; built for
-`test/air-render-plan-kernel/abi-v2*.test.mjs`) is 244,120 B, sha256
-`17c11740983fec776369393e697169f0b198d506f50249c714644b337dda3836`, 0 imports,
-53 exports (50 functions), also deterministic across fresh target dirs.
+`test/air-render-plan-kernel/abi-v2*.test.mjs`) is 257,332 B, sha256
+`4e3536eb0c031b09c07463bbbc5f336c31bc7967ad051df01baa24b902b0cb05`, 0 imports,
+53 exports (50 functions); the M210 r1 layer-gradient fix (linear
+`linearGradientLineLength` / radial `radialGeometryOf` px-stop scaling) adds
+the libm `sin`/`cos` code for non-axis linear angles, growing the feature-on
+artifact from the M210 first-cut 244,120 B / `17c11740...`.
 
 ## ABI v2 — Phase 4 render side tables, clip table, draw map (Cargo feature `abi-v2`)
 
@@ -755,7 +759,9 @@ namespace keeps `air_render_abi_version() == 3` and adds 7 exports
   linear(4)/repeating radial(5) map to the normalized gradient
   (`legacyGradientFromV2Row` + `normalizeGradient` semantics): angle deg or
   unset (default 180), percent stop offsets -> value/100, unset and
-  non-percent length stop units -> omitted position. Conic kinds (3/6),
+  non-percent length stop units -> omitted position (the backgroundLayers
+  word 114 path resolves px stops against the element rect instead; see
+  Background layers below). Conic kinds (3/6),
   non-default radial geometry (anything other than center 50%/50%, ellipse,
   farthest-corner, unset sizes), non-deg angle units and linear(8) stop offsets
   fail closed as `STATUS_UNSUPPORTED_FEATURE` feature 1. Out-of-range refs are
@@ -820,7 +826,19 @@ namespace keeps `air_render_abi_version() == 3` and adds 7 exports
   image/url layers (need the host resource map + texture pages), color/text
   layer kinds (not decoded by the JS v2 row decoder), repeating layer
   gradients, conic gradients and non-default radial geometry fail closed as
-  `STATUS_UNSUPPORTED_FEATURE` feature 7. A gradient ref outside the gradients
+  `STATUS_UNSUPPORTED_FEATURE` feature 7. Stop offsets follow
+  `normalizeLayerGradient`: percent(2) -> value/100; px(1) length stops scale
+  by `1 / linearGradientLineLength(angle, w, h)` (`|w*sin| + |h*cos|` at the
+  gradient angle) for linear gradients or by
+  `1 / radialGeometryOf(gradient, rect).rx` for default radial gradients,
+  where `rect` is the element layout rect (so 100x100 linear 180deg with px
+  10 / px 50 stops -> offsets `[0.1, 0.5]`); when the scale is unusable
+  (zero-size rect) px stops become omitted positions like JS
+  `hasUsableScale = false`; em/rem/vw/vh/ch, autoKeyword and linear(8) calc
+  stop units need font/viewport context or decomposed lengths the slice does
+  not carry and fail closed feature 7 (the legacy word 108 path keeps mapping
+  non-percent length units to omitted positions like `normalizeGradient`).
+  A gradient ref outside the gradients
   table is `background-layers-ref-out-of-range`. Emission mirrors JS:
   background color box first (`extra = [0,0,0,0]`, `auxHandle = -1`), then
   gradient layers bottom-to-top (last listed layer first; each item's
@@ -878,15 +896,21 @@ M210 (Phase 4b, 2026-12-30) coverage: `tests/abi_v2.rs` adds
 `shadow_rows_negative_matrix_fail_closed`,
 `background_layers_ust1_rows_expand_layers_and_match_order`,
 `background_layers_single_layer_uses_gradient_ref_aux_handle`,
-`background_layers_negative_matrix_fail_closed`,
+`background_layers_px_length_stops_use_layer_gradient_semantics` (r1: px
+stops resolve `[0.1, 0.5]` for 100x100 linear 180deg, radial rx scaling,
+zero-size fallback to omitted positions, full-build gradient table check,
+legacy word 108 keeps `[0, 1]`),
+`background_layers_negative_matrix_fail_closed` (includes em and linear(8)
+stop-unit fail-closed cases),
 `text_node_own_style_rows_ignore_bg_layers_and_validate_shadow_rows` and
 `filters_and_backdrop_filters_stay_fail_closed_with_rows_staged`;
-`test/air-render-plan-kernel/abi-v2-shadows-bg.test.mjs` adds 12 tests
-(7 JS-oracle parity scenes for shadow layers / legacy-gradient inset slot /
+`test/air-render-plan-kernel/abi-v2-shadows-bg.test.mjs` adds 13 tests
+(8 JS-oracle parity scenes for shadow layers / legacy-gradient inset slot /
 shared-style text child / multi-layer backgroundLayers / single-layer
-backgroundLayers aux handle / dashed-border layers / instance packing + 5
-negative-matrix and text-node tests). Run results at commit time: Rust
-feature-off 7 + 12 + 21 passed (abi_v2 target only compiles with the feature),
-Rust feature-on 23 + 7 + 12 + 21 passed, `node --test
-test/air-render-plan-kernel/*.test.mjs` 59 passed / 0 failed (12 new + 47
-existing, including the abi-v2 UST1/clip-table parity suite).
+backgroundLayers aux handle / px-length stop offsets linear + radial /
+dashed-border layers / instance packing + 5 negative-matrix and text-node
+tests). Run results at commit time: Rust feature-off 7 + 12 + 21 passed
+(abi_v2 target only compiles with the feature), Rust feature-on 24 + 7 + 12 +
+21 passed, `node --test test/air-render-plan-kernel/*.test.mjs` 60 passed / 0
+failed (13 new + 47 existing, including the abi-v2 UST1/clip-table parity
+suite).

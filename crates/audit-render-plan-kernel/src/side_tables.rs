@@ -18,7 +18,9 @@
 //!   slice and fail closed as unsupported feature 2,
 //! - backgroundLayers (table 6, word 114) -> multi-layer gradient lists
 //!   mirroring `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient`
-//!   (non-repeating linear / default radial gradient layers); image/url
+//!   (non-repeating linear / default radial gradient layers; px-length stop
+//!   offsets scale against the element rect by the gradient line length or
+//!   radial rx, while em/rem/vw/vh/ch/linear stop units fail closed); image/url
 //!   layers, color/text layers, repeating layers and conic gradients fail
 //!   closed as unsupported feature 7.
 //!
@@ -36,7 +38,7 @@ use audit_ust1::{
 };
 
 use crate::gradient::{
-    resolve_gradient_stop_offsets, GradientKind, NormalizedGradient,
+    radial_geometry_of, resolve_gradient_stop_offsets, GradientKind, NormalizedGradient,
 };
 use crate::transform::{
     OriginAxis, TransformRow, ORIGIN_UNIT_PERCENT, ORIGIN_UNIT_PX, ORIGIN_UNIT_UNSET,
@@ -197,17 +199,16 @@ fn origin_axis(len: &Length) -> Result<OriginAxis, RowResolveError> {
     Ok(OriginAxis { unit, value })
 }
 
-/// Map a UST1 gradients row (table 0) to the kernel's normalized gradient.
-///
-/// Mirrors JS `legacyGradientFromV2Row` + `normalizeGradient`: kinds
-/// linear(1)/radial(2) and their repeating variants(4/5); conic(3/6) and
-/// non-default radial geometry (anything other than center 50%/50%, ellipse,
-/// farthest-corner, unset sizes) fail closed as unsupported. Angle accepts deg
-/// or unset (defaults to 180); other angle units fail closed as unsupported.
-/// Stop offsets: percent(2) -> value/100, unset(0) and non-percent length
-/// units (1,3..=7,9) -> omitted position (JS `readStopOffset` yields null),
-/// linear(8) -> unsupported.
-pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, RowResolveError> {
+struct GradientHeader {
+    base_kind: u32,
+    repeating: bool,
+    angle: f64,
+}
+
+/// Decode the shared gradient header (kind, repeating flag, angle, default
+/// radial geometry check) consumed by both the legacy word 108 resolver and
+/// the backgroundLayers word 114 layer resolver.
+fn gradient_header(row: &GradientRow) -> Result<GradientHeader, RowResolveError> {
     let (base_kind, repeating) = match row.kind {
         1 => (1u32, false),
         2 => (2u32, false),
@@ -238,6 +239,27 @@ pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, Ro
             return Err(RowResolveError::Unsupported);
         }
     }
+    Ok(GradientHeader {
+        base_kind,
+        repeating,
+        angle,
+    })
+}
+
+/// Map a UST1 gradients row (table 0) to the kernel's normalized gradient with
+/// legacy word 108 semantics.
+///
+/// Mirrors JS `legacyGradientFromV2Row` + `normalizeGradient`: kinds
+/// linear(1)/radial(2) and their repeating variants(4/5); conic(3/6) and
+/// non-default radial geometry (anything other than center 50%/50%, ellipse,
+/// farthest-corner, unset sizes) fail closed as unsupported. Angle accepts deg
+/// or unset (defaults to 180); other angle units fail closed as unsupported.
+/// Stop offsets: percent(2) -> value/100, unset(0) and non-percent length
+/// units (1,3..=7,9) -> omitted position (JS `readStopOffset` yields null),
+/// linear(8) -> unsupported. The backgroundLayers path instead resolves length
+/// stops through [`resolve_ust1_layer_gradient`].
+pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, RowResolveError> {
+    let header = gradient_header(row)?;
     if row.stops.is_empty() {
         return Err(RowResolveError::Protocol("gradient-row-invalid"));
     }
@@ -263,21 +285,149 @@ pub fn resolve_ust1_gradient(row: &GradientRow) -> Result<NormalizedGradient, Ro
     }
     let stops = resolve_gradient_stop_offsets(&entries);
     Ok(NormalizedGradient {
-        kind: if base_kind == 2 {
+        kind: if header.base_kind == 2 {
             GradientKind::Radial
         } else {
             GradientKind::Linear
         },
         stops,
-        angle,
+        angle: header.angle,
         descriptor: None,
         radius: None,
         rx: None,
         ry: None,
         center_x: None,
         center_y: None,
-        repeating,
+        repeating: header.repeating,
     })
+}
+
+enum LayerStopOffset {
+    Offset(Option<f64>),
+    LengthPx(f64),
+}
+
+fn layer_stop_offset(stop: &audit_ust1::GradientStop) -> Result<LayerStopOffset, RowResolveError> {
+    match stop.offset.unit {
+        0 => Ok(LayerStopOffset::Offset(None)),
+        2 => Ok(LayerStopOffset::Offset(Some(
+            stop.offset.value as f64 / 100.0,
+        ))),
+        1 => Ok(LayerStopOffset::LengthPx(stop.offset.value as f64)),
+        // em/rem/vw/vh/ch need font metrics / viewport context this slice does
+        // not carry; linear(8) is a decomposed calc length and autoKeyword(7)
+        // is not a stop unit in the emitter grammar. All fail closed feature 7.
+        3 | 4 | 5 | 6 | 7 | 8 | 9 => Err(RowResolveError::Unsupported),
+        _ => Err(RowResolveError::Protocol("gradient-row-invalid")),
+    }
+}
+
+fn normalize_gradient_angle(angle: f64) -> f64 {
+    let mod360 = angle % 360.0;
+    if mod360 < 0.0 {
+        mod360 + 360.0
+    } else {
+        mod360
+    }
+}
+
+fn axis_aligned_sin_cos(angle_deg: f64) -> (f64, f64) {
+    let normalized = normalize_gradient_angle(angle_deg);
+    if normalized <= 1e-6 {
+        return (0.0, 1.0);
+    }
+    if (normalized - 90.0).abs() <= 1e-6 {
+        return (1.0, 0.0);
+    }
+    if (normalized - 180.0).abs() <= 1e-6 {
+        return (0.0, -1.0);
+    }
+    if (normalized - 270.0).abs() <= 1e-6 {
+        return (-1.0, 0.0);
+    }
+    let rad = (normalized * std::f64::consts::PI) / 180.0;
+    (rad.sin(), rad.cos())
+}
+
+fn linear_gradient_line_length(angle_deg: f64, w: f64, h: f64) -> f64 {
+    let (sin, cos) = axis_aligned_sin_cos(angle_deg);
+    (w * sin).abs() + (h * cos).abs()
+}
+
+/// Resolve a UST1 gradients row with `normalizeLayerGradient` stop semantics
+/// for the backgroundLayers path (word 114).
+///
+/// `rect` is the element layout rect `[x, y, w, h]`. px(1) length stops scale
+/// by `1 / linearGradientLineLength(angle, w, h)` for linear gradients or by
+/// `1 / radialGeometryOf(gradient, rect).rx` for radial gradients, matching
+/// JS `normalizeLayerGradient`. When the scale is unusable (zero-size rect)
+/// px stops become omitted positions like JS `hasUsableScale = false`. Units
+/// the kernel cannot resolve (em/rem/vw/vh/ch, linear calc, autoKeyword) fail
+/// closed as unsupported feature 7 instead of silently becoming omitted
+/// positions.
+pub fn resolve_ust1_layer_gradient(
+    row: &GradientRow,
+    rect: &[f64; 4],
+) -> Result<NormalizedGradient, RowResolveError> {
+    let header = gradient_header(row)?;
+    if row.stops.is_empty() {
+        return Err(RowResolveError::Protocol("gradient-row-invalid"));
+    }
+    let mut raw: Vec<(LayerStopOffset, [f64; 4])> = Vec::with_capacity(row.stops.len());
+    for stop in &row.stops {
+        let c = stop.color;
+        raw.push((
+            layer_stop_offset(stop)?,
+            [
+                clamp01(c[0] as f64),
+                clamp01(c[1] as f64),
+                clamp01(c[2] as f64),
+                clamp01(c[3] as f64),
+            ],
+        ));
+    }
+    let mut gradient = NormalizedGradient {
+        kind: if header.base_kind == 2 {
+            GradientKind::Radial
+        } else {
+            GradientKind::Linear
+        },
+        stops: Vec::new(),
+        angle: header.angle,
+        descriptor: None,
+        radius: None,
+        rx: None,
+        ry: None,
+        center_x: None,
+        center_y: None,
+        repeating: header.repeating,
+    };
+    let px_scale = if header.base_kind == 2 {
+        let geometry = radial_geometry_of(&gradient, rect);
+        let rx = geometry[0];
+        if rx > 0.0 && rx.is_finite() {
+            Some(1.0 / rx)
+        } else {
+            None
+        }
+    } else {
+        let line_length = linear_gradient_line_length(header.angle, rect[2], rect[3]);
+        if line_length > 0.0 && line_length.is_finite() {
+            Some(1.0 / line_length)
+        } else {
+            None
+        }
+    };
+    let mut entries: Vec<(Option<f64>, [f64; 4])> = Vec::with_capacity(raw.len());
+    for (offset, color) in raw {
+        let resolved = match offset {
+            LayerStopOffset::Offset(offset) => offset,
+            LayerStopOffset::LengthPx(px) => px_scale.map(|scale| px * scale),
+        };
+        entries.push((resolved, color));
+    }
+    gradient.stops = resolve_gradient_stop_offsets(&entries);
+    Ok(gradient)
 }
 
 /// Concrete resolved box-shadow layer mirroring `normalizeShadowLayer`: blur
@@ -362,15 +512,18 @@ pub fn resolve_ust1_shadow(row: &ShadowsRow) -> Result<Vec<ResolvedShadowLayer>,
 /// `legacyBackgroundLayersFromV2Row` + `normalizeLayerGradient`.
 ///
 /// Only kind 2 (`gradient`) layers whose `gradientRef` resolves to a supported
-/// non-repeating linear / default-radial gradient are in slice. Image/url
-/// layers (need the host resource map + texture pages), color/text layer kinds
-/// (not decoded by the JS v2 row decoder) and repeating / conic / non-default
+/// non-repeating linear / default-radial gradient are in slice; stop offsets
+/// follow the layer semantics of [`resolve_ust1_layer_gradient`] (px length
+/// stops scale against `rect`, the element layout rect). Image/url layers
+/// (need the host resource map + texture pages), color/text layer kinds (not
+/// decoded by the JS v2 row decoder) and repeating / conic / non-default
 /// radial gradients fail closed as unsupported feature 7. A gradient ref that
 /// points outside the gradients table is a protocol error; an empty layer list
 /// resolves to `None` (no layers path).
 pub fn resolve_ust1_background_layers(
     row: &BackgroundLayersRow,
     gradients: &[GradientRow],
+    rect: &[f64; 4],
 ) -> Result<Option<Vec<NormalizedGradient>>, RowResolveError> {
     if row.layers.is_empty() {
         return Ok(None);
@@ -387,7 +540,7 @@ pub fn resolve_ust1_background_layers(
                 let Some(gradient_row) = gradients.get(index) else {
                     return Err(RowResolveError::Protocol("background-layers-ref-out-of-range"));
                 };
-                match resolve_ust1_gradient(gradient_row) {
+                match resolve_ust1_layer_gradient(gradient_row, rect) {
                     Ok(gradient) if !gradient.repeating => out.push(gradient),
                     Ok(_) => return Err(RowResolveError::Unsupported),
                     Err(RowResolveError::Unsupported) => return Err(RowResolveError::Unsupported),
