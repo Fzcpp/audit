@@ -8,7 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
@@ -17,6 +17,7 @@ import {
   createRecordingEvaluator,
   readFontShaperWasm,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 

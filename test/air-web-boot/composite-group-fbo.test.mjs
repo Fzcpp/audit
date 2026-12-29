@@ -15,7 +15,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
 import { createMockGL } from '../air-composite/helpers.mjs';
 import { packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
@@ -26,6 +26,7 @@ import {
   createRecordingEvaluator,
   createStubAssemblyFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="menu">MENU</div><script>setup</script></body></html>';

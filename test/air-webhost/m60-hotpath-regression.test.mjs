@@ -43,7 +43,7 @@ import { formatConsoleArgs } from '../../src/air-webhost/console.mjs';
 import { parseUrl, resolveUrl, VURL } from '../../src/air-webhost/url.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 test('M60 events: self-removal mid-dispatch does not skip the next listener, at volume', () => {
   const doc = createVirtualDocument();

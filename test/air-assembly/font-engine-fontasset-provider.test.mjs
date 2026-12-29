@@ -48,7 +48,7 @@ import {
   createAssemblyFontEngine,
 } from '../../src/air-assembly/font-engine.mjs';
 import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/errors.mjs';
-import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { buildTestTtf, createFakePlatform } from './helpers.mjs';
 
 const FONT_SHAPER_WASM_URL = new URL(

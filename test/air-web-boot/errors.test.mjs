@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { createAirGameBoot as createRealAirGameBoot } from '../../src/air-web-boot/index.mjs';
 import {
   createFakeEnv,
   createFakeHost,
@@ -13,6 +14,24 @@ import {
 } from './helpers.mjs';
 
 const BASE = 'https://games.test/err/index.html';
+const EMPTY_RULES = { version: 1, rules: [] };
+// W3.2: boots are always fail-closed prebaked; error-path tests inject an
+// empty baked rule table + inline keyframes so the intended phase is reached.
+function createAirGameBoot(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return createRealAirGameBoot(input);
+  if (input.options !== undefined && input.options !== null
+    && (typeof input.options !== 'object' || Array.isArray(input.options))) {
+    return createRealAirGameBoot(input);
+  }
+  const options = input.options && typeof input.options === 'object' ? { ...input.options } : {};
+  if (options.precompiledRules === undefined && options.prebake === undefined && options.precompiledRulesUrl === undefined) {
+    options.precompiledRules = EMPTY_RULES;
+    if (options.keyframes === undefined && options.keyframesUrl === undefined && options.keyframesOf === undefined) {
+      options.keyframes = [];
+    }
+  }
+  return createRealAirGameBoot({ ...input, options });
+}
 const SIMPLE_HTML = '<html><body><p>err-page</p></body></html>';
 
 function baseDeps(extra = {}) {
@@ -175,11 +194,11 @@ test('HTML can be fetched through env.fetch text/bytes responses and injected fe
   }
 });
 
-test('external stylesheet fetch failure fails closed with CSS_LOAD_FAILED and disposes resources', async () => {
+test('external stylesheet links are never fetched; missing rules.apr1 fails closed and disposes resources', async () => {
   const html = '<html><head><link rel="stylesheet" href="css/missing.css"></head><body><p>x</p></body></html>';
   const fetchTable = createFetchTable({ [BASE]: html });
   const { createAssembly } = baseDeps();
-  const boot = createAirGameBoot({
+  const boot = createRealAirGameBoot({
     env: createFakeEnv().env,
     baseUrl: BASE,
     fetchText: fetchTable.fetchText,
@@ -187,25 +206,30 @@ test('external stylesheet fetch failure fails closed with CSS_LOAD_FAILED and di
     options: { deps: { createAssembly } },
   });
   await assert.rejects(boot.init(), (err) => {
-    assert.equal(err.code, CODES.CSS_LOAD_FAILED);
-    assert.equal(err.details.url, 'https://games.test/err/css/missing.css');
-    assert.match(err.message, /missing\.css/);
+    assert.equal(err.code, CODES.PRECOMPILED_RULES_REQUIRED);
+    assert.equal(err.details.url, 'https://games.test/err/rules.apr1');
+    assert.equal(fetchTable.requests.some((r) => String(r.url).includes('missing.css')), false, 'stylesheet never fetched');
     return true;
   });
-  assert.equal(boot.webhost.disposed, true);
+  assert.equal(boot.webhost, null, 'webhost is never created when the prebake rules fail');
   assert.equal(boot.canvasBackend.getStats().disposed, true);
   assert.equal(boot.state, 'failed');
   boot.dispose();
 });
 
-test('real AIR1 assembly requires shaper bytes and fails closed with SHAPER_REQUIRED', async () => {
-  const boot = createAirGameBoot({
+test('real AIR1 assembly without FontAsset metrics or unified core fails closed with SHAPER_REQUIRED', async () => {
+  const boot = createRealAirGameBoot({
     env: createFakeEnv().env,
-    options: { html: SIMPLE_HTML },
+    options: {
+      html: SIMPLE_HTML,
+      precompiledRules: EMPTY_RULES,
+      keyframes: [],
+      layoutWasmUrl: 'https://games.test/err/layout.wasm',
+    },
   });
   await assert.rejects(boot.init(), (err) => {
     assert.equal(err.code, CODES.SHAPER_REQUIRED);
-    assert.match(err.message, /shaperWasmBytes/);
+    assert.match(err.message, /FontAsset|unified core/);
     assert.equal(boot.state, 'failed');
     return true;
   });

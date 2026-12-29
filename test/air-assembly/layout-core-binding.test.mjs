@@ -7,11 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  AIR_ASSEMBLY_ERROR,
-  createAir1RuntimeAssembly,
-  resolveAssemblyLayoutCoreOptions,
-} from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR, resolveAssemblyLayoutCoreOptions } from '../../src/air-assembly/index.mjs';
 import {
   clearDefaultLayoutWasmExports,
   setDefaultLayoutWasmSource,
@@ -23,8 +19,10 @@ import {
   readFontShaperWasm,
   readLayoutWasm,
 } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 
 const FONT_WASM = readFontShaperWasm();
+const EMPTY_RULES = { version: 1, rules: [] };
 const LAYOUT_WASM = readLayoutWasm();
 const BOX_HTML = '<div id="box" style="width:120px;height:40px;background:#ff0000"></div>';
 
@@ -343,6 +341,7 @@ test('M132 real createWxAirBoot forwards layoutInstance/layoutWasmInstance throu
         html: BOX_HTML,
         fontWasmBytes: FONT_WASM,
         fontMetricsProvider: metricsProvider,
+        precompiledRules: EMPTY_RULES,
         ...layoutOption(instance),
       });
       try {
@@ -377,6 +376,7 @@ test('M132 legacy default path is unchanged: process default wasm renders and ab
     platform,
     shaperWasmBytes: FONT_WASM,
     html: BOX_HTML,
+    legacyWasm: true,
   });
   try {
     const ready = await handle.ready;
@@ -385,7 +385,7 @@ test('M132 legacy default path is unchanged: process default wasm renders and ab
     assert.equal(ready.layoutWasm && ready.layoutWasm.error && ready.layoutWasm.error.code, AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED);
     assert.ok(
       platform.__state.fetchCalls.some((url) => String(url).includes('audit_layout_kernel.wasm')),
-      'legacy auto-loader still fetches the standalone layout kernel when no source is injected',
+      'legacy auto-loader fetches the standalone layout kernel with legacyWasm: true',
     );
   } finally {
     closeHandle(handle);
@@ -400,7 +400,7 @@ test('M132 legacy default path is unchanged: process default wasm renders and ab
 test('M132 conflicting bindings across aliases or options/layoutOptions fail closed at assembly construction', () => {
   const a = freshLayout();
   const b = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>' };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
 
   const exportConflict = expectAssemblyError(
     () => createAir1RuntimeAssembly({
@@ -517,7 +517,7 @@ test('M132 conflicting bindings across aliases or options/layoutOptions fail clo
 
 test('M132 resolver enforces M113 capability mask rules and cross-checks exports.air_core_capabilities() (P2-2)', () => {
   const { real, funcs } = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>' };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
 
   // Invalid wrapper masks: reserved bit 0, unknown bits outside 0x7e, missing LAYOUT bit.
   const invalidMasks = [
@@ -635,7 +635,7 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
 
 test('M132 malformed layout bindings, memories and capability masks fail closed with typed errors', () => {
   const a = freshLayout();
-  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>' };
+  const base = { platform: createFakePlatform({}), shaperWasmBytes: FONT_WASM, html: '<div></div>', precompiledRules: EMPTY_RULES };
 
   expectAssemblyError(
     () => createAir1RuntimeAssembly({ ...base, unifiedCore: 42 }),

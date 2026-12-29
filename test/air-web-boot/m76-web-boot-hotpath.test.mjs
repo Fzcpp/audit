@@ -9,7 +9,6 @@ import assert from 'node:assert/strict';
 
 import {
   createAirGameBoot,
-  airWebBootError,
   AIR_WEB_BOOT_ERROR as CODES,
 } from '../../src/air-web-boot/index.mjs';
 import { bakeCssTextsToPrecompiled } from '../../tools/air-compiler/bake-rules.mjs';
@@ -188,140 +187,92 @@ test('M76 prebake: explicit keyframesOf provider suppresses the sidecar fetch en
   }
 });
 
-test('M76 CSS prefetch: distinct external stylesheets are issued up front, awaited in document order, duplicates fetch once', async () => {
+test('M76 W3.2: external stylesheet links are never fetched or compiled; default prebake assets drive the boot', async () => {
   const html = '<html><head>'
     + '<link rel="stylesheet" href="./a.css"><link rel="stylesheet" href="./b.css">'
     + '<link rel="stylesheet" href="./a.css"><link rel="stylesheet" href="./c.css">'
     + '</head><body><div class="x">x</div></body></html>';
-  const started = [];
-  const gates = new Map();
-  const gateFor = (url) => {
-    if (!gates.has(url)) gates.set(url, deferred());
-    return gates.get(url);
-  };
-  const fetchText = (url) => {
-    if (url === BASE) return Promise.resolve(html);
-    started.push(url);
-    return gateFor(url).promise;
-  };
-  const fetchBytes = (url) => Promise.reject(new Error(`unexpected bytes fetch ${url}`));
-  const { boot, stub } = makeBoot({ fetchText, fetchBytes });
-  try {
-    const initPromise = boot.init();
-    // All three distinct URLs are in flight before any of them settles, in
-    // document order; the duplicate a.css issues exactly one fetch.
-    await waitForStarted(started, 3, 'css prefetch overlap');
-    assert.deepEqual(started, [CSS_A, CSS_B, CSS_C]);
-    // Settle out of order: collection order must still follow the document.
-    gateFor(CSS_C).resolve('.c { color: green; }');
-    gateFor(CSS_B).resolve('.b { color: blue; }');
-    gateFor(CSS_A).resolve('.a { color: red; }');
-    await initPromise;
-    assert.equal(stub.instances.length, 1);
-    assert.deepEqual(stub.instances[0].record.options.cssTexts, [
-      '.a { color: red; }',
-      '.b { color: blue; }',
-      '.a { color: red; }',
-      '.c { color: green; }',
-    ], 'cssTexts stay in document order regardless of settle order');
-    assert.equal(started.filter((u) => u === CSS_A).length, 1, 'duplicate href fetched once');
-  } finally {
-    boot.dispose();
-  }
-});
-
-// P2-1 regression (review round 1): after the await loop aborts on an early
-// entry, later prefetch chains are never awaited, so they must settle blind
-// ({ ok | error } entries) and can never surface as unhandled rejections.
-// Covers both abort flavors: dispose-before-first-settle (the first entry's
-// checkDisposed throws DISPOSED; a late second fetch resolving must be
-// swallowed) and a boot-error fetch failure on the first entry (a late
-// second fetch resolving after dispose must still be swallowed).
-for (const scenario of ['dispose-abort', 'boot-error-abort']) {
-  test(`M76 CSS prefetch P2-1 ${scenario}: late-settling second stylesheet produces no unhandled rejection`, async () => {
-    const html = '<html><head>'
-      + '<link rel="stylesheet" href="./a.css"><link rel="stylesheet" href="./b.css">'
-      + '</head><body><div class="x">x</div></body></html>';
-    const started = [];
-    const gates = { [CSS_A]: deferred(), [CSS_B]: deferred() };
-    const bootError = airWebBootError(
-      CODES.CSS_LOAD_FAILED,
-      'air-web-boot: failed to load stylesheet (gated boot-error fixture)',
-      { url: CSS_A },
-    );
-    const fetchText = (url) => {
-      if (url === BASE) return Promise.resolve(html);
-      started.push(url);
-      return gates[url].promise;
-    };
-    const fetchBytes = (url) => Promise.reject(new Error(`unexpected bytes fetch ${url}`));
-    const { boot, stub } = makeBoot({ fetchText, fetchBytes });
-    const unhandled = [];
-    const onUnhandled = (reason) => { unhandled.push(reason); };
-    process.on('unhandledRejection', onUnhandled);
-    try {
-      const initPromise = boot.init();
-      // Both stylesheet fetches are issued up front, in document order.
-      await waitForStarted(started, 2, 'P2-1 prefetch issuance');
-      assert.deepEqual(started, [CSS_A, CSS_B]);
-      if (scenario === 'dispose-abort') {
-        boot.dispose();
-        gates[CSS_A].resolve('.a { color: red; }');
-        await assert.rejects(
-          initPromise,
-          (err) => err.name === 'AirWebBootError' && err.code === CODES.DISPOSED,
-          'init rejects DISPOSED from the first entry check',
-        );
-      } else {
-        gates[CSS_A].reject(bootError);
-        await assert.rejects(
-          initPromise,
-          (err) => err === bootError,
-          'init rejects with the first entry boot error, unchanged',
-        );
-        boot.dispose();
-      }
-      // Late settle of the abandoned second chain: on the pre-fix code the
-      // ok-handler checkDisposed threw DISPOSED into a chain nobody awaited.
-      gates[CSS_B].resolve('.b { color: blue; }');
-      await new Promise((r) => setTimeout(r, 25));
-      assert.equal(stub.instances.length, 0, 'assembly never created');
-      assert.deepEqual(
-        unhandled.map((e) => (e && e.code) || String(e)),
-        [],
-        'no unhandled rejection from the abandoned prefetch chain',
-      );
-    } finally {
-      process.removeListener('unhandledRejection', onUnhandled);
-      boot.dispose();
-    }
-  });
-}
-
-test('M76 CSS prefetch: a failed stylesheet still fails closed with CSS_LOAD_FAILED at its document position', async () => {
-  const html = '<html><head>'
-    + '<link rel="stylesheet" href="./a.css"><link rel="stylesheet" href="./b.css">'
-    + '<link rel="stylesheet" href="./c.css">'
-    + '</head><body><div class="x">x</div></body></html>';
+  const baked = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; }']);
   const fetchTable = createFetchTable({
     [BASE]: html,
-    [CSS_A]: '.a { color: red; }',
-    [CSS_C]: '.c { color: green; }',
-    // CSS_B deliberately missing: prefetch records the failure, step 9 throws.
+    [RULES_URL]: baked,
+    [KEYFRAMES_URL]: keyframesSidecarText(),
+    [CSS_A]: new Error('external CSS must not be fetched'),
+    [CSS_B]: new Error('external CSS must not be fetched'),
+    [CSS_C]: new Error('external CSS must not be fetched'),
   });
   const { boot, stub } = makeBoot({
     fetchText: fetchTable.fetchText,
     fetchBytes: fetchTable.fetchBytes,
   });
   try {
-    await assert.rejects(
-      boot.init(),
-      (err) => err.name === 'AirWebBootError'
-        && err.code === CODES.CSS_LOAD_FAILED
-        && err.details && err.details.url === CSS_B,
-    );
-    assert.equal(stub.instances.length, 0, 'assembly never created on stylesheet failure');
+    await boot.init();
+    assert.equal(stub.instances.length, 1);
+    assert.deepEqual(stub.instances[0].record.options.cssTexts, [], 'no CSS text collected');
+    assert.deepEqual(stub.instances[0].record.options.precompiledRules, baked);
+    assert.equal(fetchTable.requests.some((r) => r.url === CSS_A || r.url === CSS_B || r.url === CSS_C), false, 'stylesheet URLs never fetched');
+    assert.equal(fetchTable.requests.some((r) => r.url === RULES_URL), true);
+    assert.equal(fetchTable.requests.some((r) => r.url === KEYFRAMES_URL), true);
+    const diag = boot.getDiagnostics();
+    assert.equal(diag.css.prebaked, true);
+    assert.equal(diag.css.textCount, 0);
+    assert.equal(diag.prebake.rulesSource, 'prebake-default');
   } finally {
     boot.dispose();
+  }
+});
+
+test('M76 W3.2: a missing external stylesheet never blocks boot, while missing rules.apr1 still fails closed', async () => {
+  const html = '<html><head>'
+    + '<link rel="stylesheet" href="./a.css"><link rel="stylesheet" href="./b.css">'
+    + '<link rel="stylesheet" href="./c.css">'
+    + '</head><body><div class="x">x</div></body></html>';
+  const baked = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; }']);
+
+  // CSS_B deliberately missing: stylesheets are never fetched in W3.2 mode,
+  // so the missing file cannot fail the boot.
+  {
+    const fetchTable = createFetchTable({
+      [BASE]: html,
+      [RULES_URL]: baked,
+      [KEYFRAMES_URL]: keyframesSidecarText(),
+      [CSS_A]: '.a { color: red; }',
+      [CSS_C]: '.c { color: green; }',
+    });
+    const { boot, stub } = makeBoot({
+      fetchText: fetchTable.fetchText,
+      fetchBytes: fetchTable.fetchBytes,
+    });
+    try {
+      await boot.init();
+      assert.equal(stub.instances.length, 1);
+      assert.equal(fetchTable.requests.some((r) => r.url === CSS_B), false);
+      assert.deepEqual(stub.instances[0].record.options.cssTexts, []);
+    } finally {
+      boot.dispose();
+    }
+  }
+
+  // Missing rules.apr1 always fails closed at the boot-level rules code.
+  {
+    const fetchTable = createFetchTable({
+      [BASE]: html,
+      [KEYFRAMES_URL]: keyframesSidecarText(),
+    });
+    const { boot, stub } = makeBoot({
+      fetchText: fetchTable.fetchText,
+      fetchBytes: fetchTable.fetchBytes,
+    });
+    try {
+      await assert.rejects(
+        boot.init(),
+        (err) => err.name === 'AirWebBootError'
+          && err.code === CODES.PRECOMPILED_RULES_REQUIRED
+          && err.details && err.details.url === RULES_URL,
+      );
+      assert.equal(stub.instances.length, 0, 'assembly never created on missing rules');
+    } finally {
+      boot.dispose();
+    }
   }
 });

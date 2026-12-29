@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
-import { AIR_ASSEMBLY_ERROR, createAir1RuntimeAssembly, createAssemblyFontEngine } from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR, createAssemblyFontEngine } from '../../src/air-assembly/index.mjs';
 import {
   createMultiFaceResolver,
   encodeFontFamilySideTableValue,
@@ -19,6 +19,7 @@ import {
   decodeDrawInstances,
   assertClose,
 } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const LATIN = buildTestTtf({ codePoints: [65, 86], advances: [600, 620] });

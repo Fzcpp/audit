@@ -17,13 +17,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createFakeEnv,
   createRecordingEvaluator,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const GL_HTML = '<html><body><canvas id="gl" width="640" height="360"></canvas><script>setupgl</script></body></html>';
 const VIEWPORT = { width: 640, height: 360, dpr: 1 };

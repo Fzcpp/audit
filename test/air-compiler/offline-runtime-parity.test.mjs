@@ -12,7 +12,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+
 import { matchesMedia } from '../../src/air-style/resolver.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import { parseColor } from '../../src/air-style/values.mjs';
@@ -28,6 +28,7 @@ import {
   encodePrecompiledRules,
 } from '../../tools/air-compiler/precompiled-rules.mjs';
 import { el, doc, textNode } from '../air-style/helpers.mjs';
+import { compileCssTextsToRules } from './css-text-test-helper.mjs';
 
 // ---- stylesheet spec -> both CSS text and fake CSSOM -----------------------
 

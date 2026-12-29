@@ -17,10 +17,13 @@ import {
   createFakeEnv,
   createFetchTable,
   buildTestTtf,
+  readLayoutWasm,
 } from './helpers.mjs';
 
 const BASE = 'https://games.test/shaper-gate/index.html';
 const SIMPLE_HTML = '<html><body><div class="box">Hi</div></body></html>';
+const EMPTY_RULES = { version: 1, rules: [] };
+const LAYOUT_WASM = readLayoutWasm();
 
 // FAF1 v2 units-shaped fixture (unitsPerEm 1000 / fontSizePx 1000 => units == px);
 // bare encodeFontAsset uses the M159 v2 default without a version field.
@@ -52,6 +55,11 @@ function makeRealBoot(extraOptions = {}, extraInput = {}) {
     ...extraInput,
     options: {
       html: SIMPLE_HTML,
+      precompiledRules: EMPTY_RULES,
+      keyframes: [],
+      // Explicit layout wasm disables the default unified-core fetch so the
+      // FontAsset/shaper gate is exercised in isolation (no core capability).
+      layoutWasmBytes: LAYOUT_WASM,
       ...extraOptions,
     },
   });
@@ -116,35 +124,19 @@ test('M154 real assembly: no shaper, no core and no FontAsset metrics still fail
   }
 });
 
-test('M154 real assembly: FontAsset metrics do not exempt a boot that opens raw faces (fontBytes needs a shaper)', async () => {
-  const boot = makeRealBoot({
-    fontAsset: simpleAssetBytes(),
-    fontBytes: buildTestTtf(),
-    fontFamily: 'TestSans',
-  });
-  try {
-    await assert.rejects(boot.init(), (err) => {
-      // The boot gate must not pre-empt the font-engine contract: it either
-      // throws SHAPER_REQUIRED itself or the assembly surfaces the same
-      // typed code (mapped from AIR_ASSEMBLY_SHAPER_REQUIRED).
-      assert.equal(err.code, CODES.SHAPER_REQUIRED, `expected ${CODES.SHAPER_REQUIRED}, got ${err && err.code}: ${err && err.message}`);
-      return true;
-    });
-  } finally {
-    boot.dispose();
-  }
-
-  const multiFace = makeRealBoot({
-    fontAsset: simpleAssetBytes(),
-    fontFaces: [{ family: 'TestSans', bytes: buildTestTtf() }],
-  });
-  try {
-    await assert.rejects(multiFace.init(), (err) => {
-      assert.equal(err.code, CODES.SHAPER_REQUIRED, `expected ${CODES.SHAPER_REQUIRED}, got ${err && err.code}: ${err && err.message}`);
-      return true;
-    });
-  } finally {
-    multiFace.dispose();
+test('M154 real assembly: legacy raw-face options fail closed at the factory (baked FontAsset supersedes them)', async () => {
+  for (const [label, options] of [
+    ['fontBytes', { fontAsset: simpleAssetBytes(), fontBytes: buildTestTtf(), fontFamily: 'TestSans' }],
+    ['fontFaces', { fontAsset: simpleAssetBytes(), fontFaces: [{ family: 'TestSans', bytes: buildTestTtf() }] }],
+  ]) {
+    assert.throws(
+      () => makeRealBoot(options),
+      (err) => {
+        assert.equal(err.code, CODES.INVALID_OPTIONS, `${label}: expected INVALID_OPTIONS, got ${err && err.code}`);
+        assert.match(err.message, new RegExp(label));
+        return true;
+      },
+    );
   }
 });
 

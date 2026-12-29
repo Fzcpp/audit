@@ -12,7 +12,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { createBootClock, createFrameQueue } from '../../src/air-web-boot/platform.mjs';
 import { resourceTargetDelete, resourceTargetSetIfAbsent } from '../../src/air-web-boot/images.mjs';
 import {
@@ -29,6 +29,7 @@ import {
   createStubPresenterFactory,
   utf8Bytes,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="box">hi</div><script>run()</script></body></html>';

@@ -11,12 +11,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createFakeEnv,
   createRecordingEvaluator,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const VP = { width: 1000, height: 900, dpr: 1 };
 const LETTERBOX = { x: 0, y: 75, w: 1000, h: 750 };

@@ -19,7 +19,7 @@ import assert from 'node:assert/strict';
 
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 import {
   buildLayoutCallContext,
   createResolverLayoutHooks,

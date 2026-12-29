@@ -5,7 +5,7 @@ import { createAirWebHost, createComputedStyleService } from '../../src/air-webh
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { layoutTree } from '../air-layout/helpers.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { STYLE_U32, writeStyleU32, createStyleRecord } from '../../src/air-contracts/style-contract.mjs';
 
 const VP = { width: 1000, height: 900 };

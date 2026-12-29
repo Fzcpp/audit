@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { createSvgResolverBridge, resolveDocumentImageUrl } from '../../src/air-web-boot/images.mjs';
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
@@ -15,6 +15,7 @@ import {
   readFontShaperWasm,
   utf8Bytes,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/game/index.html';

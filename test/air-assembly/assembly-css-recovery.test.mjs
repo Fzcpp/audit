@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 import {
-  compileCssTextsToRules,
   combineMediaQueries,
   parseCssTextToRules,
   splitTopLevelCss,
 } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import {
   createFakePlatform,
   createMockGL2,
@@ -77,9 +77,10 @@ test('partial invalid selector list renders through the assembly while keeping s
     assert.equal(result.instanceCount, 1);
     const stats = handle.getStats().css;
     assert.equal(stats.ruleCount, 1);
+    assert.equal(stats.sourceCount, 0, 'no runtime CSS text compile');
     assert.equal(stats.skippedRules, 0);
-    assert.equal(stats.skippedSelectors.length, 1);
-    assert.equal(stats.skippedSelectors[0].selector, '.bad..syntax');
+    assert.equal(stats.skippedSelectors.length, 0);
+    assert.ok(stats.precompiledDiagnosticsCount >= 1, 'baked diagnostics record the dropped selector');
     const [instance] = decodeDrawInstances(gl);
     assertClose(assert, instance.posSize[2], 40);
     assertClose(assert, instance.posSize[3], 20);

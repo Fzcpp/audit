@@ -699,3 +699,70 @@ export function assertClose(assert, actual, expected, eps = 1e-4, message = '') 
   assert.ok(Number.isFinite(actual), `${message} expected finite number, got ${actual}`);
   assert.ok(Math.abs(actual - expected) <= eps, `${message} expected ${actual} ~= ${expected} (eps ${eps})`);
 }
+
+// Phase F W3.2 test adapter: the runtime assembly no longer compiles CSS text
+// at runtime (precompiledRules is required, non-empty cssTexts rejected). Tests
+// that pass cssTexts to exercise assembly behavior bake them offline here; the
+// fail-closed contract itself is covered by m228-prebake-fail-closed and
+// precompiled-boot-wiring, which import the real factory.
+import {
+  createAir1RuntimeAssembly as createRealAir1RuntimeAssembly,
+} from '../../src/air-assembly/assembly.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+
+function collectInlineStyleTextsFromHtml(html) {
+  const out = [];
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  const source = String(html);
+  let match;
+  while ((match = re.exec(source)) !== null) out.push(match[1]);
+  return out;
+}
+
+export function createAir1RuntimeAssembly(options = {}) {
+  if (!options || typeof options !== 'object') return createRealAir1RuntimeAssembly(options);
+  let precompiledRules;
+  let cssTexts;
+  let html;
+  let doc;
+  try {
+    precompiledRules = options.precompiledRules;
+    if (precompiledRules !== undefined) return createRealAir1RuntimeAssembly(options);
+    cssTexts = options.cssTexts;
+    html = options.html;
+    doc = options.doc;
+  } catch {
+    return createRealAir1RuntimeAssembly(options);
+  }
+  if (cssTexts !== undefined && cssTexts !== null) {
+    if (!Array.isArray(cssTexts) || !cssTexts.every((entry) => typeof entry === 'string')) {
+      return createRealAir1RuntimeAssembly(options);
+    }
+  }
+  const injected = Array.isArray(cssTexts) ? cssTexts : [];
+  const derived = doc !== undefined && doc !== null
+    ? []
+    : collectInlineStyleTextsFromHtml(typeof html === 'string' ? html : '');
+  const texts = [...derived, ...injected];
+  const baked = texts.length > 0
+    ? bakeCssTextsToPrecompiledTable(texts)
+    : { table: { version: 1, rules: [] }, keyframes: [] };
+  const rest = {};
+  for (const key of Object.keys(options)) {
+    if (key === 'cssTexts' || key === 'precompiledRules') continue;
+    try {
+      rest[key] = options[key];
+    } catch {
+      return createRealAir1RuntimeAssembly(options);
+    }
+  }
+  const handle = createRealAir1RuntimeAssembly({ ...rest, precompiledRules: baked.table });
+  if (baked.keyframes.length > 0 && handle && handle.styleResolver && typeof handle.styleResolver.setKeyframes === 'function') {
+    try {
+      handle.styleResolver.setKeyframes(baked.keyframes);
+    } catch {
+      // resolver keeps its own keyframes validation
+    }
+  }
+  return handle;
+}

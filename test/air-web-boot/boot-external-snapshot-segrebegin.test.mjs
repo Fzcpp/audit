@@ -24,13 +24,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { collectRootNodeIds } from '../../src/air-web-boot/scene-pass-graph.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
 import { writeRenderInstance } from '../../src/air-render/batch.mjs';
 import { INSTANCE_STRIDE_FLOATS, RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { createFakeEnv, createRecordingEvaluator, createMockGL2 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const WIDTH = 1000;
 const HEIGHT = 900;

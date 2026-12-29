@@ -17,10 +17,20 @@ import {
 } from '../../src/air-web-boot/resources.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { createFakeEnv, createMockGL2, readFontShaperWasm, readLayoutWasm } from './helpers.mjs';
 
 const PLAIN = 'https://cdn.test/game/kernel.wasm';
 const BR = 'https://cdn.test/game/kernel.wasm.br';
+const EMPTY_RULES = { version: 1, rules: [] };
+function m109TestFontAssetBytes() {
+  return encodeFontAsset({
+    unitsPerEm: 1000, fontSizePx: 1000, ascenderUnits: 800, descenderUnits: 200, lineGapUnits: 40,
+    xHeightUnits: 500, faceIndex: 0, fontHash: 0x0badf00d,
+    codePoints: [0x20, 0x78], advancesUnits: [250, 620], kernPairsUnits: [],
+    coverageIntervals: [{ start: 0x20, end: 0x7e }],
+  });
+}
 
 function wasmBytes(payload = [0xaa, 0xbb]) {
   return Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...payload]);
@@ -431,7 +441,16 @@ test('M109 loader.fetchWasm integrates with pending tracking (whenReady drains a
 
 test('M109 boot: layout wasm loads from .wasm.br when the plain candidate 404s (real assembly)', async () => {
   const html = '<html><body><div class="x">x</div></body></html>';
-  const BASE = 'https://games.test/m109/index.html';
+  const EMPTY_RULES = { version: 1, rules: [] };
+function m109TestFontAssetBytes() {
+  return encodeFontAsset({
+    unitsPerEm: 1000, fontSizePx: 1000, ascenderUnits: 800, descenderUnits: 200, lineGapUnits: 40,
+    xHeightUnits: 500, faceIndex: 0, fontHash: 0x0badf00d,
+    codePoints: [0x20, 0x78], advancesUnits: [250, 620], kernPairsUnits: [],
+    coverageIntervals: [{ start: 0x20, end: 0x7e }],
+  });
+}
+const BASE = 'https://games.test/m109/index.html';
   const LAYOUT_PLAIN = 'https://games.test/m109/audit_layout_kernel.wasm';
   const LAYOUT_BR = `${LAYOUT_PLAIN}.br`;
   const layoutBytes = readLayoutWasm();
@@ -447,9 +466,8 @@ test('M109 boot: layout wasm loads from .wasm.br when the plain candidate 404s (
       if (url === LAYOUT_BR) return Promise.resolve(new Uint8Array(layoutBr));
       return Promise.reject(new Error(`404 ${url}`));
     },
-    shaperWasmBytes: readFontShaperWasm(),
     layoutWasmUrl: LAYOUT_PLAIN,
-    options: { decompressBrotli: zlibDecompress },
+    options: { decompressBrotli: zlibDecompress, precompiledRules: EMPTY_RULES, keyframes: [], fontAsset: m109TestFontAssetBytes() },
   });
   try {
     await boot.init();
@@ -471,9 +489,8 @@ test('M109 boot: explicit layoutWasmUrl with plain+brotli both missing fails clo
     baseUrl: BASE,
     fetchText: (url) => (url === BASE ? Promise.resolve(html) : Promise.reject(new Error(`404 ${url}`))),
     fetchBytes: (url) => Promise.reject(new Error(`404 ${url}`)),
-    shaperWasmBytes: readFontShaperWasm(),
     layoutWasmUrl: LAYOUT_PLAIN,
-    options: { decompressBrotli: zlibDecompress },
+    options: { decompressBrotli: zlibDecompress, precompiledRules: EMPTY_RULES, keyframes: [], fontAsset: m109TestFontAssetBytes() },
   });
   try {
     await assert.rejects(boot.init(), (err) => {

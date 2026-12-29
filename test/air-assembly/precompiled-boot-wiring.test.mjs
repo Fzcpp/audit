@@ -22,7 +22,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
-import { BASE_HIDE_RULES, compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { BASE_HIDE_RULES } from '../../src/air-assembly/css-text.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { parseSelectorList } from '../../src/air-style/selector.mjs';
 import {
@@ -39,6 +39,7 @@ import {
   createMockGL2,
   readFontShaperWasm,
 } from './helpers.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const bakerModule = await import('../../tools/air-compiler/bake-rules.mjs');
 const codecModule = await import('../../tools/air-compiler/precompiled-rules.mjs');
@@ -52,7 +53,7 @@ const {
   main: bakeCliMain,
 } = bakerModule;
 const { decodePrecompiledRules, encodePrecompiledRules } = codecModule;
-const { createFakeEnv, createFetchTable, createStubAssemblyFactory } = webBootHelpers;
+const { createFakeEnv, createFetchTable, createStubAssemblyFactory, readCoreWasm } = webBootHelpers;
 
 const WASM = readFontShaperWasm();
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -74,14 +75,18 @@ function buildAssembly({ html, cssTexts = [], precompiledRules, viewport = VIEWP
     viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
   });
   const doc = buildDocumentFromHtml(html);
+  // W3.2: the runtime never compiles CSS text; tests that pass cssTexts bake
+  // them offline into the APR1 table the assembly requires.
+  const rules = precompiledRules !== undefined
+    ? precompiledRules
+    : bakeCssTextsToPrecompiledTable(cssTexts).table;
   const options = {
     platform,
     shaperWasmBytes: WASM,
     doc,
-    cssTexts,
+    precompiledRules: rules,
     viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
   };
-  if (precompiledRules !== undefined) options.precompiledRules = precompiledRules;
   if (composite !== undefined) options.composite = composite;
   const handle = createAir1RuntimeAssembly(options);
   return { handle, doc, platform };
@@ -361,7 +366,7 @@ test('M1469 precompiled rules match compiled CSS computed styles across elements
 
     const statsA = baseline.handle.getStats().css;
     const statsB = precompiled.handle.getStats().css;
-    assert.equal(statsA.precompiled, false);
+    assert.equal(statsA.precompiled, true, 'baseline is baked too (runtime CSS text compile removed)');
     assert.equal(statsB.precompiled, true, 'precompiled branch is active');
     assert.equal(statsB.sourceCount, 0, 'static cssSources were not compiled');
     assert.equal(statsB.ruleCount, baked.ruleCount);
@@ -485,7 +490,7 @@ function documentQueryAll(doc, selector) {
 
 // ---- 3. bypass proof ------------------------------------------------------
 
-test('M1469 precompiled path bypasses compileCssTextsToRules on static cssTexts (conflicting sentinel proof)', async () => {
+test('M1469 precompiled path: runtime cssTexts are rejected fail-closed and never applied over the precompiled table', async () => {
   const bytes = await bakeCssTextsToPrecompiled(['.x { color: #00ff00; width: 42px; }']);
   const html = '<html><body><div class="x"></div></body></html>';
   const sentinelCssTexts = [
@@ -493,42 +498,49 @@ test('M1469 precompiled path bypasses compileCssTextsToRules on static cssTexts 
     'broken..selector { color: blue; }',
   ];
 
-  // Control: with the normal path the sentinel rules apply and the invalid
-  // selector is recorded in cssStats.
-  const control = buildAssembly({ html, cssTexts: sentinelCssTexts });
-  try {
-    const controlRec = resolveRecord(control.handle, control.doc.querySelector('.x'), VIEWPORT_WIDE);
-    assertColorClose(colorOf(controlRec, STYLE_U32.COLOR_R), [1, 0, 0, 1], 'control sentinel color');
-    assertClose(readStyleF32(controlRec, STYLE_U32.WIDTH_V), 999, 'control sentinel width');
-    assertClose(readStyleF32(controlRec, STYLE_U32.HEIGHT_V), 77, 'control sentinel height');
-    assert.equal(control.handle.getStats().css.skippedSelectors.length, 1, 'control compiled sentinel invalid selector');
-  } finally {
-    control.handle.dispose();
-  }
+  // Control: supplying non-empty cssTexts now fails closed instead of compiling
+  // CSS text at runtime.
+  assert.throws(
+    () => createAir1RuntimeAssembly({
+      platform: createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT_WIDE }),
+      shaperWasmBytes: WASM,
+      html,
+      cssTexts: sentinelCssTexts,
+      precompiledRules: bytes,
+    }),
+    (err) => {
+      assert.equal(err.name, 'AirAssemblyError');
+      assert.equal(err.code, 'AIR_ASSEMBLY_INVALID_OPTIONS');
+      assert.match(err.message, /cssTexts is no longer supported/);
+      return true;
+    },
+  );
 
-  // Precompiled path with the same conflicting/unparseable cssTexts: none of
-  // the sentinel rules or selector diagnostics appear; computed style comes
-  // only from the precompiled table.
-  const pre = buildAssembly({ html, cssTexts: sentinelCssTexts, precompiledRules: bytes });
+  // Precompiled path alone: computed style comes only from the baked table.
+  const pre = buildAssembly({ html, precompiledRules: bytes });
   try {
     const rec = resolveRecord(pre.handle, pre.doc.querySelector('.x'), VIEWPORT_WIDE);
-    assertColorClose(colorOf(rec, STYLE_U32.COLOR_R), [0, 1, 0, 1], 'precompiled color wins over sentinel');
-    assertClose(readStyleF32(rec, STYLE_U32.WIDTH_V), 42, 'precompiled width wins over sentinel');
+    assertColorClose(colorOf(rec, STYLE_U32.COLOR_R), [0, 1, 0, 1], 'precompiled color');
+    assertClose(readStyleF32(rec, STYLE_U32.WIDTH_V), 42, 'precompiled width');
     assertClose(readStyleF32(rec, STYLE_U32.HEIGHT_V), 0, 'sentinel height was never compiled');
     const cssStats = pre.handle.getStats().css;
     assert.equal(cssStats.precompiled, true);
     assert.equal(cssStats.sourceCount, 0, 'static css text sources were not collected/compiled');
     assert.equal(cssStats.ruleCount, 1);
     assert.equal(cssStats.skippedRules, 0);
-    assert.equal(cssStats.skippedSelectors.length, 0, 'compileCssTextsToRules did not run on sentinel cssTexts');
+    assert.equal(cssStats.skippedSelectors.length, 0);
     assert.equal(cssStats.parseErrors.length, 0);
   } finally {
     pre.handle.dispose();
   }
 
-  // Decoded table objects are accepted directly with identical results.
+  // Decoded table objects are accepted directly with identical results; a
+  // document <style> carrying conflicting rules is never compiled.
   const table = decodePrecompiledRules(bytes);
-  const viaTable = buildAssembly({ html, cssTexts: sentinelCssTexts, precompiledRules: table });
+  const viaTable = buildAssembly({
+    html: '<html><head><style>.x { color: #ff0000 !important; width: 999px; }</style></head><body><div class="x"></div></body></html>',
+    precompiledRules: table,
+  });
   try {
     const rec = resolveRecord(viaTable.handle, viaTable.doc.querySelector('.x'), VIEWPORT_WIDE);
     assertColorClose(colorOf(rec, STYLE_U32.COLOR_R), [0, 1, 0, 1], 'table object color');
@@ -550,7 +562,6 @@ test('M1469 precompiled path rejects truncated/corrupted APR1 bytes and malforme
         platform,
         shaperWasmBytes: WASM,
         html: '<html><body><div class="x">x</div></body></html>',
-        cssTexts: ['.x { color: red; }'],
         precompiledRules,
       }),
       (err) => {
@@ -750,7 +761,7 @@ test('M1469 air-web-boot forwards precompiledRules and fetches precompiledRulesU
       baseUrl: BOOT_BASE,
       fetchText: fetchTable.fetchText,
       fetchBytes: fetchTable.fetchBytes,
-      options: { precompiledRules: bytes, deps: { createAssembly: stub } },
+      options: { precompiledRules: bytes, keyframes: [], deps: { createAssembly: stub } },
     });
     try {
       await boot.init();
@@ -772,7 +783,7 @@ test('M1469 air-web-boot forwards precompiledRules and fetches precompiledRulesU
       baseUrl: BOOT_BASE,
       fetchText: fetchTable.fetchText,
       fetchBytes: fetchTable.fetchBytes,
-      options: { precompiledRulesUrl: RULES_URL, deps: { createAssembly: stub } },
+      options: { precompiledRulesUrl: RULES_URL, keyframes: [], deps: { createAssembly: stub } },
     });
     try {
       await boot.init();
@@ -800,7 +811,7 @@ test('M1469 air-web-boot forwards precompiledRules and fetches precompiledRulesU
       baseUrl: BOOT_BASE,
       fetchText: fetchTable.fetchText,
       fetchBytes: fetchTable.fetchBytes,
-      options: { precompiledRulesUrl: RULES_URL, deps: { createAssembly: stub } },
+      options: { precompiledRulesUrl: RULES_URL, keyframes: [], deps: { createAssembly: stub } },
     });
     try {
       await assert.rejects(
@@ -857,8 +868,7 @@ test('M1469 air-web-boot real assembly consumes fetched precompiledRulesUrl byte
     baseUrl: BOOT_BASE,
     fetchText: fetchTable.fetchText,
     fetchBytes: fetchTable.fetchBytes,
-    shaperWasmBytes: WASM,
-    options: { precompiledRulesUrl: RULES_URL },
+    options: { precompiledRulesUrl: RULES_URL, keyframes: [], coreWasm: readCoreWasm() },
   });
   try {
     await boot.init();
@@ -870,7 +880,7 @@ test('M1469 air-web-boot real assembly consumes fetched precompiledRulesUrl byte
     assert.equal(cssStats.precompiled, true);
     assert.equal(cssStats.ruleCount, 1);
     assert.equal(cssStats.sourceCount, 0, 'inline <style> text was not compiled on the precompiled boot path');
-    assert.ok(boot.cssTexts.length >= 1, 'boot still records the collected css sources');
+    assert.equal(boot.cssTexts.length, 0, 'boot does not collect CSS text at runtime');
   } finally {
     boot.dispose();
   }
@@ -1183,8 +1193,7 @@ test('M1469 R1 P1 regression: precompiledRulesUrl works through global env.fetch
   const boot = createAirGameBoot({
     env: envBundle.env,
     baseUrl: BOOT_BASE,
-    shaperWasmBytes: WASM,
-    options: { precompiledRulesUrl: RULES_URL },
+    options: { precompiledRulesUrl: RULES_URL, keyframes: [], coreWasm: readCoreWasm() },
   });
   try {
     await boot.init();
@@ -1212,7 +1221,7 @@ test('M1469 R1 P1 regression: precompiledRulesUrl works through global env.fetch
   const failingBoot = createAirGameBoot({
     env: failingEnv.env,
     baseUrl: BOOT_BASE,
-    options: { precompiledRulesUrl: RULES_URL, deps: { createAssembly: stub } },
+    options: { precompiledRulesUrl: RULES_URL, keyframes: [], deps: { createAssembly: stub } },
   });
   try {
     await assert.rejects(
@@ -1366,13 +1375,14 @@ test('M1469 R1 P2 regression: precompiled path preserves M1002 stylesheet backdr
 });
 
 function resolveRecordViaTextPath(rule) {
+  void rule;
   const platform = createFakePlatform({ gl: createMockGL2({}), viewport: VIEWPORT_WIDE });
   const doc = buildDocumentFromHtml('<html><body><div class="card">x</div></body></html>');
   const handle = createAir1RuntimeAssembly({
     platform,
     shaperWasmBytes: WASM,
     doc,
-    cssTexts: ['.card { color: lab(50% 10 10) !important; }'],
+    precompiledRules: bakeCssTextsToPrecompiledTable(['.card { color: lab(50% 10 10) !important; }']).table,
   });
   try {
     return resolveRecord(handle, doc.querySelector('.card'), VIEWPORT_WIDE);

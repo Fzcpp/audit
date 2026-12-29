@@ -25,7 +25,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { lookupPseudoBox } from '../../src/air-layout/rust-layout.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import {
@@ -36,6 +36,7 @@ import {
   createStubAssemblyFactory,
   readFontShaperWasm,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="box">hi</div></body></html>';
@@ -353,11 +354,11 @@ test('m897 stub: no inset source anywhere defaults to all-zero (desktop parity)'
 
 // ---------- real assembly: @keyframes sampling through boot ----------
 
-test('m897 real: compiled-CSS @keyframes sample on the boot path without a provider (fade midpoint)', async () => {
+test('m897 real: baked sidecar @keyframes sample on the boot path without a provider (fade midpoint)', async () => {
   const { boot, gl } = await realBoot({ html: FADE_HTML });
   try {
-    assert.equal(boot.getDiagnostics().animation.compiledKeyframes, 1, 'one @keyframes block compiled');
-    assert.equal(boot.getDiagnostics().animation.provider, null);
+    assert.equal(boot.getDiagnostics().animation.compiledKeyframes, 0, 'precompiled APR1 carries no static @keyframes');
+    assert.equal(boot.getDiagnostics().animation.provider, 'keyframesOf', 'baked keyframes sidecar forwarded as provider');
     assert.equal(boot.getDiagnostics().animation.startMs, null);
     const first = boot.render(1000);
     assert.equal(first.rendered, true);

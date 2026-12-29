@@ -21,11 +21,14 @@
  * is backed by the air-style resolver cascade through the computed-style
  * service (see computed-style.mjs for the full contract). A borrowed resolver
  * injected via `styleResolver` / `getComputedStyleResolver` always wins; until
- * one exists the host lazily owns ONE resolver bound to its own `doc` (fed
- * from injected `cssTexts` + the document's current `<style>`/`<link>` texts,
- * recompiled when that text signature changes). `attachStyleResolver`,
- * `detachStyleResolver` and `setComputedCssTexts` are exposed on the handle;
- * the single shared document tree is never duplicated.
+ * one exists the host lazily owns ONE resolver bound to its own `doc` fed by
+ * the caller's decoded `options.precompiledRules` (`{ rules }` table, APR1
+ * bytes decoded by air-web-boot). Runtime CSS text compilation is removed:
+ * `options.cssTexts` / `getComputedCssTexts` are rejected fail-closed, and the
+ * host-owned resolver throws when a document carries stylesheet text but no
+ * precompiled rules were supplied. `attachStyleResolver` and
+ * `detachStyleResolver` are exposed on the handle; the single shared document
+ * tree is never duplicated.
  */
 import { VEvent, addListener as addWindowListener, removeListener as removeWindowListener, dispatchTo as dispatchWindowTo } from '../air-vnode/events.mjs';
 import {
@@ -49,7 +52,6 @@ import { VURLSearchParams } from './url.mjs';
 import { createResizeObserverService } from './resize-observer.mjs';
 import { createComputedStyleService } from './computed-style.mjs';
 import { StyleResolver } from '../air-style/resolver.mjs';
-import { compileCssTextsToRules } from '../air-assembly/css-text.mjs';
 
 const NAVIGATOR_DEFAULTS = Object.freeze({
   userAgent: 'AirWebHost/1.0',
@@ -445,7 +447,8 @@ function hostWalkElements(doc, visit) {
   }
 }
 
-// Document-order stylesheet texts for the host-owned single-document resolver:
+// Document-order stylesheet texts for the host-owned single-document resolver
+// guard (detects stylesheet text when no precompiled rules were supplied):
 // `<style>` element texts and fetched `<link rel="stylesheet">` texts
 // interleaved in document order, then injected entries with no matching link.
 // Mirrors the previous owned collection contract so cascade order, media
@@ -502,6 +505,14 @@ function collectHostStylesheetTexts(doc, injectedEntries) {
     out.push(text);
   }
   return out;
+}
+
+function normalizeHostPrecompiledRulesOption(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.rules)) {
+    throw new TypeError('createAirWebHost: options.precompiledRules must be a decoded rule table { rules: [...] } (runtime CSS text compilation is removed; decode APR1 bytes with air-assembly normalizePrecompiledRulesOption)');
+  }
+  return value;
 }
 
 export function createAirWebHost(options = {}) {
@@ -704,9 +715,8 @@ export function createAirWebHost(options = {}) {
   // `getComputedStyleResolver` supplier returns the assembly resolver. Until
   // that borrowed resolver exists (standalone bare host, or boot game scripts
   // running before the AIR assembly is created) the host keeps ONE lazy
-  // resolver bound to its own `doc` — the same single document tree — fed
-  // from `cssTexts` plus the document's current `<style>`/`<link>` texts and
-  // invalidated whenever that text set's signature changes. An injected
+  // resolver bound to its own `doc`, fed from the decoded
+  // `options.precompiledRules` table (no CSS text compilation). An injected
   // `options.getComputedStyle` / `env.getComputedStyle` hook wins over the
   // built-in service entirely, while the service stays available on the
   // handle for direct use.
@@ -723,53 +733,61 @@ export function createAirWebHost(options = {}) {
     : (env.mapComputedNode && typeof env.mapComputedNode === 'function'
       ? env.mapComputedNode
       : null);
-  const computedCssTexts = Array.isArray(options.cssTexts)
+  // Host-owned computed-style rules (Phase F W3.2 final form): runtime CSS text
+  // compilation is removed. A caller may hand the host the decoded rule table
+  // (`options.precompiledRules` / `env.precompiledRules`, e.g. baked rules.apr1
+  // decoded by air-web-boot); non-empty CSS text inputs are rejected
+  // fail-closed instead of being compiled.
+  const injectedCssTextsRaw = options.cssTexts !== undefined && options.cssTexts !== null
     ? options.cssTexts
-    : (Array.isArray(env.cssTexts) ? env.cssTexts : []);
-  // M991: lazy computed-style hooks. `getComputedStyleResolver` supplies a
+    : (env.cssTexts !== undefined && env.cssTexts !== null ? env.cssTexts : null);
+  if (injectedCssTextsRaw !== null) {
+    if (!Array.isArray(injectedCssTextsRaw)) {
+      throw new TypeError('createAirWebHost: options.cssTexts must be an array of CSS strings (runtime CSS text compilation is removed; pass options.precompiledRules)');
+    }
+    for (let i = 0; i < injectedCssTextsRaw.length; i += 1) {
+      if (typeof injectedCssTextsRaw[i] !== 'string') {
+        throw new TypeError(`createAirWebHost: options.cssTexts[${i}] must be a string`);
+      }
+    }
+    if (injectedCssTextsRaw.some((entry) => entry.trim() !== '')) {
+      throw new TypeError('createAirWebHost: options.cssTexts is no longer supported (runtime CSS text compilation is removed; pass options.precompiledRules decoded from baked rules.apr1)');
+    }
+  }
+  if (typeof options.getComputedCssTexts === 'function' || typeof env.getComputedCssTexts === 'function') {
+    throw new TypeError('createAirWebHost: getComputedCssTexts is no longer supported (runtime CSS text compilation is removed; pass options.precompiledRules)');
+  }
+  const hostPrecompiledRules = normalizeHostPrecompiledRulesOption(
+    options.precompiledRules !== undefined && options.precompiledRules !== null
+      ? options.precompiledRules
+      : env.precompiledRules,
+  );
+  // M991: lazy computed-style hook. `getComputedStyleResolver` supplies a
   // borrowed resolver that only exists after host creation (boot's assembly
-  // resolver); `getComputedCssTexts` supplies fetched stylesheet texts
-  // (boot's ordered cssTexts, link sheets included) that arrive after the
-  // initial fetch. Both are re-polled on every resolve.
+  // resolver); re-polled on every resolve.
   const lazyComputedResolver = typeof options.getComputedStyleResolver === 'function'
     ? options.getComputedStyleResolver
     : (typeof env.getComputedStyleResolver === 'function' ? env.getComputedStyleResolver : null);
-  const lazyComputedCssTexts = typeof options.getComputedCssTexts === 'function'
-    ? options.getComputedCssTexts
-    : (typeof env.getComputedCssTexts === 'function' ? env.getComputedCssTexts : null);
 
   // Host-owned single-document resolver fallback: created lazily, reused for
-  // the host lifetime, rules rebuilt whenever the document style text set
-  // changes (style textContent edit, style add/remove, late cssTexts fetch).
+  // the host lifetime, fed once from the decoded precompiled rule table. No
+  // CSS text is ever compiled at runtime; a document carrying stylesheet text
+  // without supplied precompiled rules fails closed instead of silently
+  // resolving UA defaults.
   let hostDocumentResolver = null;
-  let hostDocumentRuleSignature = null;
-  let hostCssTextsOverride = null;
-  function hostInjectedCssTexts() {
-    if (hostCssTextsOverride !== null) return hostCssTextsOverride.slice();
-    let lazyTexts = [];
-    if (lazyComputedCssTexts) {
-      try {
-        const supplied = lazyComputedCssTexts();
-        if (Array.isArray(supplied)) lazyTexts = supplied;
-      } catch {
-        lazyTexts = [];
-      }
-    }
-    return computedCssTexts.concat(lazyTexts);
-  }
   function getHostDocumentResolver() {
     if (!hostDocumentResolver) {
+      if (hostPrecompiledRules === null) {
+        const texts = collectHostStylesheetTexts(doc, []);
+        if (texts.length > 0) {
+          throw new Error('AirWebHost: host-owned getComputedStyle requires options.precompiledRules (or a borrowed styleResolver); runtime CSS text compilation is removed (bake rules.apr1 with tools/air-compiler/bake-rules.mjs)');
+        }
+      }
       hostDocumentResolver = new StyleResolver({ uaDefaults: options.uaDefaults !== false });
-      hostDocumentRuleSignature = null;
-    }
-    const texts = collectHostStylesheetTexts(doc, hostInjectedCssTexts());
-    const signature = texts.join('\n---\n');
-    if (signature !== hostDocumentRuleSignature) {
-      const compiled = compileCssTextsToRules(texts);
-      hostDocumentResolver.setRules(compiled.rules);
-      const keyframes = compiled.keyframes || (compiled.stats && compiled.stats.keyframes);
-      hostDocumentResolver.setKeyframes(keyframes || []);
-      hostDocumentRuleSignature = signature;
+      if (hostPrecompiledRules !== null) {
+        hostDocumentResolver.setRules(hostPrecompiledRules.rules);
+        hostDocumentResolver.setKeyframes([]);
+      }
     }
     return hostDocumentResolver;
   }
@@ -805,13 +823,21 @@ export function createAirWebHost(options = {}) {
     getViewport: getViewportCopy,
     resolver: borrowedStyleResolver,
     mapNode: borrowedNodeMapper,
-    cssTexts: computedCssTexts,
     getResolver: getResolverForService,
-    getCssTexts: lazyComputedCssTexts,
     uaDefaults: options.uaDefaults,
   });
   function hostGetComputedStyle(element, pseudoElement) {
     if (injectedComputedHook) return injectedComputedHook(element, pseudoElement);
+    // Fail closed before the computed-style service swallows a supplier error:
+    // with no borrowed/attached resolver and no decoded precompiledRules, a
+    // document carrying stylesheet text cannot be resolved without compiling
+    // CSS text at runtime (removed).
+    if (hostPrecompiledRules === null && computedStyleService.getResolver() === null) {
+      const texts = collectHostStylesheetTexts(doc, []);
+      if (texts.length > 0) {
+        throw new Error('AirWebHost: host-owned getComputedStyle requires options.precompiledRules (or a borrowed styleResolver); runtime CSS text compilation is removed (bake rules.apr1 with tools/air-compiler/bake-rules.mjs)');
+      }
+    }
     return computedStyleService.getComputedStyle(element, pseudoElement);
   }
 
@@ -1481,8 +1507,6 @@ export function createAirWebHost(options = {}) {
     try { mediaTracker.clear(); } catch { /* ignore */ }
     try { computedStyleService.dispose(); } catch { /* ignore */ }
     hostDocumentResolver = null;
-    hostDocumentRuleSignature = null;
-    hostCssTextsOverride = null;
     try { resizeObserverService.dispose(); } catch { /* ignore */ }
     if (doc._eventErrorHandler === docEventErrorHandler) {
       doc._eventErrorHandler = previousEventErrorHandler === undefined ? null : previousEventErrorHandler;
@@ -1515,10 +1539,6 @@ export function createAirWebHost(options = {}) {
     computedStyleService,
     attachStyleResolver: (resolver, mapper) => computedStyleService.attachResolver(resolver, mapper),
     detachStyleResolver: () => computedStyleService.detachResolver(),
-    setComputedCssTexts: (texts) => {
-      hostCssTextsOverride = Array.isArray(texts) ? texts.slice() : [];
-      computedStyleService.setCssTexts(texts);
-    },
     setTimeout: timerService.setTimeout,
     clearTimeout: timerService.clearTimeout,
     setInterval: timerService.setInterval,

@@ -13,10 +13,11 @@ import { readFileSync } from 'node:fs';
 import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
 
 import {
-  createAirGameBoot,
+  createAirGameBoot as createRealAirGameBoot,
   resolveCoreWasmUrl,
   resolveCoreWasmUrlCandidates,
 } from '../../src/air-web-boot/index.mjs';
+import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import { AIR_WEB_BOOT_ERROR as CODES, isAirWebBootError } from '../../src/air-web-boot/errors.mjs';
 import { CORE_FUNCTION_EXPORTS } from '../../src/air-kernel-core/core-loader.mjs';
 import { AirFontShaper, createFontShaper } from '../../src/air-font/font-shaper.mjs';
@@ -38,6 +39,32 @@ const BASE = 'https://games.test/m129/index.html';
 const CORE_PLAIN = 'https://games.test/m129/audit_core.wasm';
 const CORE_BR = `${CORE_PLAIN}.br`;
 const SIMPLE_HTML = '<html><body><p>m129</p></body></html>';
+const EMPTY_RULES = { version: 1, rules: [] };
+function m129FontAssetBytes() {
+  return encodeFontAsset({
+    unitsPerEm: 1000, fontSizePx: 1000, ascenderUnits: 800, descenderUnits: 200, lineGapUnits: 40,
+    xHeightUnits: 500, faceIndex: 0, fontHash: 0x0badf00d,
+    codePoints: [0x20, 0x41, 0x56], advancesUnits: [250, 620, 620], kernPairsUnits: [],
+    coverageIntervals: [{ start: 0x20, end: 0x7e }],
+  });
+}
+// W3.2: boots are always fail-closed prebaked; tests inject an empty baked
+// rule table + inline keyframes so core-loading behavior is exercised.
+function createAirGameBoot(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return createRealAirGameBoot(input);
+  if (input.options !== undefined && input.options !== null
+    && (typeof input.options !== 'object' || Array.isArray(input.options))) {
+    return createRealAirGameBoot(input);
+  }
+  const options = input.options && typeof input.options === 'object' ? { ...input.options } : {};
+  if (options.precompiledRules === undefined && options.prebake === undefined && options.precompiledRulesUrl === undefined) {
+    options.precompiledRules = EMPTY_RULES;
+    if (options.keyframes === undefined && options.keyframesUrl === undefined && options.keyframesOf === undefined) {
+      options.keyframes = [];
+    }
+  }
+  return createRealAirGameBoot({ ...input, options });
+}
 
 function readDist(rel) {
   const buf = readFileSync(new URL(`../../${rel}`, import.meta.url));
@@ -202,7 +229,7 @@ test('M129 candidate resolution mirrors the layout contract (default rel + overr
   assert.equal(resolveCoreWasmUrlCandidates(null, CORE_PLAIN)[0], CORE_PLAIN);
 });
 
-test('M129 default boot keeps the legacy path: no core fetch, no assembly unifiedCore, diagnostics disabled', async () => {
+test('M129 default stub-assembly boot without a core form: no core fetch, no assembly unifiedCore, diagnostics disabled', async () => {
   const calls = [];
   const { boot, stubAssembly } = stubBoot({
     fetchBytes: (url) => { calls.push(url); return Promise.reject(new Error(`unexpected fetch ${url}`)); },
@@ -616,13 +643,11 @@ test('M129 core opt-in skips the legacy layout wasm fetch and the shaper gate', 
   }
 });
 
-test('M129 core path still honors explicit legacy layout/shaper bytes alongside unifiedCore', async () => {
+test('M129 core path forwards explicit layout bytes alongside unifiedCore; legacy shaper bytes fail closed', async () => {
   const layoutBytes = readLayoutWasm();
-  const shaperBytes = readFontShaperWasm();
   const stubAssembly = createStubAssemblyFactory();
   const boot = createAirGameBoot({
     env: createFakeEnv().env,
-    shaperWasmBytes: shaperBytes,
     layoutWasmBytes: layoutBytes,
     options: {
       html: SIMPLE_HTML,
@@ -634,11 +659,19 @@ test('M129 core path still honors explicit legacy layout/shaper bytes alongside 
     await boot.init();
     const record = stubAssembly.instances[0].record;
     assert.equal(record.options.unifiedCore, boot.core);
-    assert.equal(record.options.layoutWasmBytes, layoutBytes, 'explicit layout bytes win verbatim');
-    assert.equal(record.options.shaperWasmBytes, shaperBytes, 'explicit shaper bytes win verbatim');
+    assert.equal(record.options.layoutWasmBytes, layoutBytes, 'explicit layout bytes forward verbatim');
+    assert.equal('shaperWasmBytes' in record.options, false, 'legacy shaper bytes are never forwarded');
   } finally {
     boot.dispose();
   }
+  assert.throws(
+    () => createAirGameBoot({
+      env: createFakeEnv().env,
+      shaperWasmBytes: readFontShaperWasm(),
+      options: { html: SIMPLE_HTML, unifiedCore: { exports: graftedCore(0x7e).exports } },
+    }),
+    (err) => err.name === 'AirWebBootError' && err.code === CODES.INVALID_OPTIONS && /shaperWasmBytes/.test(err.message),
+  );
 });
 
 test('M132 real assembly core-only boot consumes unifiedCore in layout, font and runtime without legacy wasm', async () => {
@@ -646,7 +679,7 @@ test('M132 real assembly core-only boot consumes unifiedCore in layout, font and
     new WebAssembly.Module(readDist('crates/audit-core/dist/audit_core.wasm')),
   );
   const rawExports = coreInstance.exports;
-  const coreCalls = { sessionNew: 0, setTree: 0, parseFace: 0 };
+  const coreCalls = { sessionNew: 0, setTree: 0 };
   const spyExports = {};
   for (const key of Object.keys(rawExports)) {
     const value = rawExports[key];
@@ -654,13 +687,10 @@ test('M132 real assembly core-only boot consumes unifiedCore in layout, font and
       spyExports[key] = (...args) => { coreCalls.sessionNew += 1; return value(...args); };
     } else if (key === 'air_layout_set_tree') {
       spyExports[key] = (...args) => { coreCalls.setTree += 1; return value(...args); };
-    } else if (key === 'fs_parse_face') {
-      spyExports[key] = (...args) => { coreCalls.parseFace += 1; return value(...args); };
     } else {
       spyExports[key] = value;
     }
   }
-  const ttf = buildTestTtf();
   const gl = createMockGL2({});
   const envBundle = createFakeEnv({ gl });
   const html = '<html><body><div id="box" style="width:120px;height:40px;font-family:TestSans;font-size:20px;background:#ff0000">A</div></body></html>';
@@ -677,8 +707,8 @@ test('M132 real assembly core-only boot consumes unifiedCore in layout, font and
       },
       options: {
         html,
-        fontBytes: ttf,
-        fontFamily: 'TestSans',
+        fontAsset: m129FontAssetBytes(),
+        fontAssetFamily: 'TestSans',
         coreWasm: { exports: spyExports },
         renderPlanKernelResolver: (source) => {
           resolverSources.push(source);
@@ -701,9 +731,8 @@ test('M132 real assembly core-only boot consumes unifiedCore in layout, font and
     assert.equal(resolverSources[0].unifiedCore, boot.core, 'runtime resolver receives the boot core handle');
     const frame = boot.render(16);
     assert.equal(frame.rendered, true, 'frame renders with the default layout wasm cleared (needsAutoLayoutWasm exemption)');
-    assert.ok(frame.assembly.drawnGlyphs > 0, 'text glyphs drawn through the core-derived shaper');
+    assert.ok(frame.assembly.drawnGlyphs > 0, 'text glyphs drawn with the baked FontAsset metrics');
     assert.ok(coreCalls.sessionNew > 0 && coreCalls.setTree > 0, 'layout engine ran through the unified core exports');
-    assert.ok(coreCalls.parseFace > 0, 'font engine parsed the face through the unified core exports');
     assert.ok(gl.state.draws.length >= 1);
     const box = handle.runtime.getLayoutBox(boot.doc.getElementById('box'));
     assert.ok(box && box.w === 120 && box.h === 40, `box laid out via core layout, got ${box && box.w}x${box && box.h}`);

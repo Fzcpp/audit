@@ -1,7 +1,7 @@
 /**
  * air-web-boot: original game page bootstrap on VirtualDocument + air-webhost.
  *
- * `createAirGameBoot({ env, host?, baseUrl, fetchBytes?, fetchText?, shaperWasmBytes?, viewport?, options? })`
+ * `createAirGameBoot({ env, host?, baseUrl, fetchBytes?, fetchText?, viewport?, options? })`
  * returns a boot handle with async `init()` / `start()`, synchronous idempotent `dispose()`,
  * and frame orchestration `render(timestamp)` / `frame(timestamp)`.
  *
@@ -58,37 +58,39 @@
  *      `canvas.getContext('webgl2')` receives the shared WebGL2 context (passthrough).
  *   4. Attach the layout feedback provider (`doc._layoutProvider`) backed by AIR1 runtime layout
  *      boxes once the assembly lays out (viewport root fallback before that).
- *   5. Create air-webhost `createAirWebHost({ doc, env, platform, viewport, baseUrl })` so the
- *      game sees virtual window/document globals, timers, location/history and DOM events.
- *   6. Prefetch the initial document's external `<link rel="stylesheet">` texts with the injected
- *      loader before game scripts run (browser parity: pending stylesheets block scripts and the
- *      initial layout needs the page CSS). The cache is keyed by resolved URL; scripts still run
- *      before the final CSS list is collected so script-added/mutated styles participate.
+ *   5. Load the prebaked CSS/keyframes contract fail-closed before the webhost exists: rules
+ *      come from `options.prebake` / `options.precompiledRules` / `options.precompiledRulesUrl`
+ *      or the default `rules.apr1`; `@keyframes` from `options.prebake.keyframes*` /
+ *      `options.keyframes` / `options.keyframesUrl` or the default `keyframes.json`. Missing or
+ *      invalid assets fail closed (`AIR_WEB_BOOT_PRECOMPILED_RULES_REQUIRED` /
+ *      `AIR_WEB_BOOT_PRECOMPILED_RULES_INVALID` / `AIR_WEB_BOOT_KEYFRAMES_REQUIRED` /
+ *      `AIR_WEB_BOOT_KEYFRAMES_INVALID`); runtime CSS text collection/compilation is removed.
+ *      The decoded rule table is handed to the webhost so init-time `getComputedStyle` sees the
+ *      baked cascade before the assembly exists.
+ *   6. Create air-webhost `createAirWebHost({ doc, env, platform, viewport, baseUrl,
+ *      precompiledRules })` so the game sees virtual window/document globals, timers,
+ *      location/history and DOM events.
  *   7. Run scripts through webhost `runScripts`: classic inline/external scripts in document
  *      order, then deferred module scripts, then DOMContentLoaded on the document and load on
  *      the window. External scripts are fetched relative to the document base with the injected
  *      loader. Script failures are recorded; by default (`scriptErrors: 'throw'`) init fails
  *      closed with SCRIPT_LOAD_FAILED / SCRIPT_ERROR (`allowScriptErrors: true` / `'record'`
  *      keeps the boot alive with errors recorded).
- *   7b. Collect `<style>` texts and `<link rel="stylesheet">` sheets in document order after
- *      scripts (reusing the prefetched texts for unchanged external URLs, fetching new ones) and
- *      feed the combined list to the assembly.
  *   8. Pipeline mode is fixed to the unified WebGL2 scene-pass pipeline (`PIPELINE_MODE =
  *      'webgl2'`); legacy `options.mode` values are accepted but ignored.
  *   9. Create the air-input bridge over `doc` connected to `platform.onInput` (hit testing via
  *      the layout feedback provider).
  *  10. Create the AIR1 runtime assembly (`createAir1RuntimeAssembly`) for the page DOM UI using
- *      the live document's serialized HTML (script mutations included, `<style>` elements
- *      removed because their texts are passed in order via `cssTexts`), plus fonts/shaper and a
+ *      the live document's serialized HTML (script mutations included; `<style>` elements are
+ *      never compiled at runtime), the baked `precompiledRules` table, the keyframes provider
+ *      from the sidecar, a baked FontAsset for font metrics, and a
  *      composite hook (M737: forwards to a boot-owned default air-composite pipeline when no user
  *      composite is set, so BACKDROP_BLUR items are consumed instead of dropped; an explicit
- *      `options.composite` still wins verbatim). Font/image/layout options (`fontFaces`, `fontFamilies`, `fontBytes`,
- *      `fontFamily`, `images`, `decodeImage`, `layoutOptions`, ...) are validated
- *      by the factory and forwarded verbatim; M897 also forwards the animation
- *      sampling channel (`options.animationStartMs`, `options.keyframesOf`,
- *      `options.getKeyframes`) so a host-pinned clock origin / explicit keyframes
- *      provider reaches the runtime (absent both, the resolver registry fed from
- *      compiled CSS text samples game `@keyframes` on the boot path).
+ *      `options.composite` still wins verbatim). Image/layout options (`images`, `decodeImage`,
+ *      `layoutOptions`, ...) are validated by the factory and forwarded verbatim; M897 also
+ *      forwards the animation sampling channel (`options.animationStartMs`,
+ *      `options.keyframesOf`, `options.getKeyframes`) so a host-pinned clock origin / explicit
+ *      keyframes provider reaches the runtime.
  *      `resourceMap` caller entries seed the live
  *      boot resource map passed on as `options.resourceMap` (see the image/SVG wiring below).
  *      Explicit host options (`contextAttributes`, `canvas`, `gl`) are validated and forwarded
@@ -139,38 +141,35 @@
  * `runtime.getLayoutBox(node)` query, falling back to the per-pass layout result snapshot
  * captured through the same layout engine.
  *
- * Precompiled CSS rules (M1469, opt-in; Phase F R-5 prebake default):
- * `options.precompiledRules` (APR1 Uint8Array/ArrayBuffer bytes or a decoded
- * `{ version, rules }` table) is forwarded verbatim to
- * `createAir1RuntimeAssembly` as `assemblyOptions.precompiledRules`.
- * `options.precompiledRulesUrl` fetches the APR1 asset through the boot
- * resource loader before assembly creation and forwards the resulting bytes
- * (Response-like results from global `env.fetch` are unwrapped via
- * `arrayBuffer()`); the two options are mutually exclusive. An explicitly
- * requested asset that fails to fetch or yields no bytes fails closed with
- * `AIR_WEB_BOOT_CSS_LOAD_FAILED` (never a silent fallback to compiled CSS
- * text).
+ * Precompiled CSS rules and the fail-closed prebake contract (M1469 + Phase F W3.2):
+ * Web boot is ALWAYS fail-closed prebaked. `options.precompiledRules` (APR1
+ * Uint8Array/ArrayBuffer bytes or a decoded `{ version, rules }` table) is
+ * forwarded verbatim to `createAir1RuntimeAssembly` as
+ * `assemblyOptions.precompiledRules`. `options.precompiledRulesUrl` fetches the
+ * APR1 asset through the boot resource loader before the webhost/assembly exist
+ * and forwards the resulting bytes (Response-like results from global
+ * `env.fetch` are unwrapped via `arrayBuffer()`); the two options are mutually
+ * exclusive. An explicitly requested asset that fails to fetch or yields no
+ * bytes fails closed with `AIR_WEB_BOOT_CSS_LOAD_FAILED`.
  *
- * Phase F R-5 Web prebake default: `options.prebake` (`true` or
- * `{ rules?, rulesUrl?, keyframes?, keyframesUrl? }`) turns on the prebaked
- * contract. With `prebake: true` the boot defaults to `rules.apr1` and
- * `keyframes.json` resolved against the boot base URL and loads both
- * fail-closed (`AIR_WEB_BOOT_PRECOMPILED_RULES_REQUIRED` /
+ * `options.prebake` (`true` or `{ rules?, rulesUrl?, keyframes?, keyframesUrl? }`)
+ * refines the prebaked contract and is optional: with no prebake /
+ * precompiledRules / keyframes options the boot resolves `rules.apr1` and
+ * `keyframes.json` against the boot base URL and loads both fail-closed
+ * (`AIR_WEB_BOOT_PRECOMPILED_RULES_REQUIRED` /
  * `AIR_WEB_BOOT_PRECOMPILED_RULES_INVALID` / `AIR_WEB_BOOT_KEYFRAMES_REQUIRED`
- * / `AIR_WEB_BOOT_KEYFRAMES_INVALID`); a prebaked template never falls back
- * silently to compiling CSS text and never silently drops `@keyframes`.
- * Keyframes sidecar blocks are forwarded as the assembly `keyframesOf`
- * provider, and the runtime CSS text prefetch/collection/compile is skipped
- * entirely (direct precompiled load). `options.allowCssTextCompile: true` is
- * the explicit dev fallback: it disables the `prebake` descriptor (legacy CSS
- * text compilation) unless an explicit `precompiledRules` /
- * `precompiledRulesUrl` is supplied. `options.keyframes` (blocks/provider
- * alias) and `options.keyframesUrl` (sidecar URL, fail-closed) forward an
- * explicit keyframes source even without `prebake`.
- * With none of these options the boot path is unchanged (static CSS texts
- * keep going through the assembly's `compileCssTextsToRules` path).
+ * / `AIR_WEB_BOOT_KEYFRAMES_INVALID`). A prebaked template never falls back to
+ * compiling CSS text and never silently drops `@keyframes`. Keyframes sidecar
+ * blocks are forwarded as the assembly `keyframesOf` provider. The runtime CSS
+ * text prefetch/collection/compile path is deleted: `<style>`/`<link>` texts are
+ * never fetched or compiled at runtime, `boot.cssTexts` stays empty, and the
+ * assembly receives only the precompiled rules. `options.keyframes`
+ * (blocks/provider alias) and `options.keyframesUrl` (sidecar URL, fail-closed)
+ * forward an explicit keyframes source. The retired options
+ * `options.allowCssTextCompile` and non-empty `options.cssTexts` fail closed
+ * with `AIR_WEB_BOOT_INVALID_OPTIONS`.
  *
- * FontAsset metrics (Phase F F-2, opt-in): `options.fontAsset` (FAF1 bytes /
+ * FontAsset metrics (Phase F F-2/F-3): `options.fontAsset` (FAF1 bytes /
  * ArrayBuffer / typed array, a decoded FontAsset object, or a
  * `{ family?, asset|fontAsset|bytes }` descriptor) and `options.fontAssets`
  * (the same values as a family -> asset map, Map, ordered array, or a single
@@ -187,14 +186,14 @@
  * `fontAssets` vs `fontAssetsUrl`); the primary and multi forms may be
  * combined. An explicitly requested URL asset that fails to fetch or yields
  * no bytes fails closed with `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` (never a
- * silent fallback to shaper or 0.5em guessed metrics). With no FontAsset
- * option the boot path is unchanged. A FontAsset-only boot (M154: resolved
- * `fontAsset`/`fontAssets` metrics and no raw `fontBytes`/`fontFaces`/
- * `fontFamilies` face for a shaper to open) needs no `shaperWasmBytes` /
- * `options.shaper`, matching the font-engine contract; with neither a
- * shaper, the unified core, nor FontAsset metrics, init still fails closed
- * with `SHAPER_REQUIRED` on the legacy path (the default real-assembly path
- * boots the unified core, M183).
+ * silent fallback to shaper or 0.5em guessed metrics). Legacy raw-face/shaper
+ * options (`shaperWasmBytes`, `shaper`, `fontBytes`, `fontFaces`,
+ * `fontFamilies`, `metricsProvider`, `rasterizeGlyph`, `rasterizeMissingGlyphs`,
+ * `legacyWasm`) are removed and fail closed with `AIR_WEB_BOOT_INVALID_OPTIONS`
+ * — the baked FontAsset contract (plus the unified core) supersedes them. A
+ * boot without FontAsset metrics still needs the unified core; otherwise init
+ * fails closed with `SHAPER_REQUIRED` (the default real-assembly path boots the
+ * unified core, M183).
  *
  * Document images and inline SVG resources (M566):
  *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
@@ -379,10 +378,10 @@
  * `options.coreWasmUrl` / `input.coreWasmUrl` (or `options.unifiedCore` /
  * `input.unifiedCore`, or `options.coreWasm` / `input.coreWasm`) stay
  * supported and remain mutually exclusive; absent all three, boot resolves
- * the default core candidates whenever the caller supplied no explicit
- * legacy standalone wasm inputs (layout/shaper bytes, modules, instances,
- * exports, an explicit `layoutWasmUrl`, or `options.shaper`) and did not
- * opt into the legacy path with `legacyWasm: true`. Custom
+ * the default core candidates unless the caller supplied an explicit legacy
+ * layout wasm input (layout bytes, modules, instances, exports, or an
+ * explicit `layoutWasmUrl`; the legacy shaper/font/`legacyWasm` options are
+ * removed and fail closed). Custom
  * `deps.createAssembly` factories keep the legacy opt-in behavior (pass an
  * explicit core form to forward a core to a custom factory). Init resolves
  * candidates via `resolveCoreWasmUrlCandidates` (default
@@ -409,12 +408,10 @@
  * the layout auto-loader exemption); `options.renderPlanKernelResolver` and
  * pre-resolved `options.renderPlanKernel` / `renderPlanBridge` /
  * `renderPlanCore` are forwarded verbatim to the assembly so the runtime
- * render-plan kernel can resolve from the core. Explicit legacy wasm inputs
- * (`layoutWasmBytes`/`shaperWasmBytes`/...) and `legacyWasm: true` keep the
- * standalone path (boot fetches standalone `audit_layout_kernel.wasm` only
- * for `legacyWasm: true` or an explicit `layoutWasmUrl`; explicit bytes
- * always win over the core inside the assembly). `legacyWasm` is mutually
- * exclusive with the three explicit core forms. The `deps.loadCoreWasm` seam
+ * render-plan kernel can resolve from the core. Explicit legacy layout wasm
+ * inputs keep the standalone path (boot fetches standalone
+ * `audit_layout_kernel.wasm` only for an explicit `layoutWasmUrl`; explicit
+ * bytes always win over the core inside the assembly). The `deps.loadCoreWasm` seam
  * (function) replaces the core-loader call for hosts that instantiate cores
  * themselves; `deps.WebAssembly` / `options.WebAssembly` is forwarded as the
  * injected WA namespace (`null` explicitly disables the ambient fallback).
@@ -434,7 +431,7 @@ import { createCanvasTexturePresenter } from '../air-canvas-host/texture-present
 import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
 import { collectBackdropBlurItems, isBackdropBlurItem } from '../air-composite/backdrop-blur-pass.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
-import { createAir1RuntimeAssembly } from '../air-assembly/assembly.mjs';
+import { createAir1RuntimeAssembly, normalizePrecompiledRulesOption as decodePrecompiledRuleTable } from '../air-assembly/assembly.mjs';
 import { normalizeSafeAreaInsetsInput } from '../viewport-env/safe-area.mjs';
 import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
 import { createAudioShim } from '../air-audio/index.mjs';
@@ -462,7 +459,6 @@ import {
 import {
   attrOf,
   createResourceLoader,
-  collectCssSources,
   collectScriptEntries,
   findMainCanvas,
   isNodeConnected,
@@ -860,6 +856,24 @@ function validateFactoryInput(input) {
   const options = opts && typeof opts === 'object' ? opts : {};
   const deps = isObjectLike(options.deps) && !Array.isArray(options.deps) ? options.deps : {};
 
+  // Phase F W3.2 final form: legacy raw-face/shaper/wasm option forwarding is
+  // removed — the baked FontAsset contract (fontAsset/fontAssets) and the
+  // unified core supersede them. Passing any of these fails closed.
+  const LEGACY_BOOT_OPTION_KEYS = [
+    'shaperWasmBytes', 'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
+    'metricsProvider', 'rasterizeGlyph', 'rasterizeMissingGlyphs', 'legacyWasm',
+  ];
+  const passedLegacyKeys = LEGACY_BOOT_OPTION_KEYS.filter((key) => (
+    (input[key] !== undefined && input[key] !== null)
+    || (options[key] !== undefined && options[key] !== null)
+  ));
+  if (passedLegacyKeys.length > 0) {
+    throw airWebBootError(
+      CODES.INVALID_OPTIONS,
+      `createAirGameBoot: legacy options (${passedLegacyKeys.join(', ')}) are no longer supported; use the baked FontAsset contract (options.fontAsset/fontAssets) and the unified core`,
+    );
+  }
+
   let host = null;
   if (input.host !== undefined && input.host !== null) {
     const check = (() => {
@@ -967,26 +981,6 @@ function validateFactoryInput(input) {
   }
 
   const isPlainObjectOption = (value) => isObjectLike(value) && typeof value !== 'function' && !Array.isArray(value);
-  if (options.fontFaces !== undefined && options.fontFaces !== null) {
-    if (!Array.isArray(options.fontFaces)) {
-      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.fontFaces must be an array of face descriptors');
-    }
-    for (let i = 0; i < options.fontFaces.length; i += 1) {
-      if (!isPlainObjectOption(options.fontFaces[i])) {
-        throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.fontFaces[${i}] must be a face descriptor object`);
-      }
-    }
-  }
-  if (options.fontFamilies !== undefined && options.fontFamilies !== null) {
-    const chain = Array.isArray(options.fontFamilies) ? options.fontFamilies : [options.fontFamilies];
-    for (let i = 0; i < chain.length; i += 1) {
-      const entry = chain[i];
-      const isNameList = Array.isArray(entry) && entry.every((name) => typeof name === 'string');
-      if (typeof entry !== 'string' && !isNameList && !isPlainObjectOption(entry)) {
-        throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.fontFamilies[${i}] must be a family name, name list or descriptor object`);
-      }
-    }
-  }
   if (options.images !== undefined && options.images !== null) {
     try {
       normalizeImageDescriptors(options.images);
@@ -1057,6 +1051,12 @@ function validateFactoryInput(input) {
         throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: options.cssTexts[${i}] must be a string`);
       }
     }
+    if (cssTexts.some((text) => text.trim() !== '')) {
+      throw airWebBootError(
+        CODES.INVALID_OPTIONS,
+        'createAirGameBoot: options.cssTexts is no longer supported (runtime CSS text compilation removed; bake rules.apr1 with tools/air-compiler/bake-rules.mjs and pass options.precompiledRules/prebake)',
+      );
+    }
   }
 
   // Precompiled CSS rules (M1469, opt-in): APR1 bytes / ArrayBuffer or a
@@ -1089,59 +1089,57 @@ function validateFactoryInput(input) {
     );
   }
 
-  // Phase F R-5 Web prebake default: `options.prebake` (true or descriptor)
-  // selects the prebaked rules/keyframes contract; `options.allowCssTextCompile`
-  // is the explicit legacy-text fallback. See the module header comment.
-  let allowCssTextCompile = false;
+  // Phase F W3.2: `options.prebake` (true or descriptor) refines the always-on
+  // fail-closed prebake contract; `allowCssTextCompile` is removed.
   if (options.allowCssTextCompile !== undefined && options.allowCssTextCompile !== null) {
-    if (typeof options.allowCssTextCompile !== 'boolean') {
-      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.allowCssTextCompile must be a boolean');
-    }
-    allowCssTextCompile = options.allowCssTextCompile;
+    throw airWebBootError(
+      CODES.INVALID_OPTIONS,
+      'createAirGameBoot: options.allowCssTextCompile is no longer supported (runtime CSS text compilation removed; bake rules.apr1 with tools/air-compiler/bake-rules.mjs)',
+    );
   }
-  let prebake = null;
-  if (options.prebake !== undefined && options.prebake !== null && options.prebake !== false) {
-    if (options.prebake === true) {
-      prebake = { rules: null, rulesUrl: null, keyframes: null, keyframesUrl: null };
-    } else if (isPlainObjectOption(options.prebake)) {
-      const rawPrebake = options.prebake;
-      const normalized = { rules: null, rulesUrl: null, keyframes: null, keyframesUrl: null };
-      if (rawPrebake.rules !== undefined && rawPrebake.rules !== null) {
-        if (!isPrecompiledRulesValue(rawPrebake.rules)) {
-          throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.rules must be APR1 Uint8Array/ArrayBuffer bytes or a decoded rule table object');
-        }
-        normalized.rules = rawPrebake.rules;
+  let prebake = { rules: null, rulesUrl: null, keyframes: null, keyframesUrl: null };
+  if (options.prebake === undefined || options.prebake === null) {
+    // default prebake descriptor (rules.apr1 + keyframes.json)
+  } else if (options.prebake === true) {
+    // default prebake descriptor (rules.apr1 + keyframes.json)
+  } else if (isPlainObjectOption(options.prebake)) {
+    const rawPrebake = options.prebake;
+    const normalized = { rules: null, rulesUrl: null, keyframes: null, keyframesUrl: null };
+    if (rawPrebake.rules !== undefined && rawPrebake.rules !== null) {
+      if (!isPrecompiledRulesValue(rawPrebake.rules)) {
+        throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.rules must be APR1 Uint8Array/ArrayBuffer bytes or a decoded rule table object');
       }
-      if (rawPrebake.rulesUrl !== undefined && rawPrebake.rulesUrl !== null) {
-        if (typeof rawPrebake.rulesUrl !== 'string' || rawPrebake.rulesUrl.trim() === '') {
-          throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.rulesUrl must be a non-empty URL/path string');
-        }
-        normalized.rulesUrl = rawPrebake.rulesUrl.trim();
-      }
-      if (normalized.rules !== null && normalized.rulesUrl !== null) {
-        throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.rules and options.prebake.rulesUrl are mutually exclusive');
-      }
-      if (rawPrebake.keyframes !== undefined && rawPrebake.keyframes !== null) {
-        validateKeyframeProviderValue('options.prebake.keyframes', rawPrebake.keyframes);
-        normalized.keyframes = rawPrebake.keyframes;
-      }
-      if (rawPrebake.keyframesUrl !== undefined && rawPrebake.keyframesUrl !== null) {
-        if (typeof rawPrebake.keyframesUrl !== 'string' || rawPrebake.keyframesUrl.trim() === '') {
-          throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.keyframesUrl must be a non-empty URL/path string');
-        }
-        normalized.keyframesUrl = rawPrebake.keyframesUrl.trim();
-      }
-      if (normalized.keyframes !== null && normalized.keyframesUrl !== null) {
-        throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.keyframes and options.prebake.keyframesUrl are mutually exclusive');
-      }
-      prebake = normalized;
-    } else {
-      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake must be a boolean or an object { rules?, rulesUrl?, keyframes?, keyframesUrl? }');
+      normalized.rules = rawPrebake.rules;
     }
-    if ((precompiledRules !== null || precompiledRulesUrl !== null)
-      && (prebake.rules !== null || prebake.rulesUrl !== null)) {
-      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake rules and options.precompiledRules/precompiledRulesUrl are mutually exclusive');
+    if (rawPrebake.rulesUrl !== undefined && rawPrebake.rulesUrl !== null) {
+      if (typeof rawPrebake.rulesUrl !== 'string' || rawPrebake.rulesUrl.trim() === '') {
+        throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.rulesUrl must be a non-empty URL/path string');
+      }
+      normalized.rulesUrl = rawPrebake.rulesUrl.trim();
     }
+    if (normalized.rules !== null && normalized.rulesUrl !== null) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.rules and options.prebake.rulesUrl are mutually exclusive');
+    }
+    if (rawPrebake.keyframes !== undefined && rawPrebake.keyframes !== null) {
+      validateKeyframeProviderValue('options.prebake.keyframes', rawPrebake.keyframes);
+      normalized.keyframes = rawPrebake.keyframes;
+    }
+    if (rawPrebake.keyframesUrl !== undefined && rawPrebake.keyframesUrl !== null) {
+      if (typeof rawPrebake.keyframesUrl !== 'string' || rawPrebake.keyframesUrl.trim() === '') {
+        throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.keyframesUrl must be a non-empty URL/path string');
+      }
+      normalized.keyframesUrl = rawPrebake.keyframesUrl.trim();
+    }
+    if (normalized.keyframes !== null && normalized.keyframesUrl !== null) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake.keyframes and options.prebake.keyframesUrl are mutually exclusive');
+    }
+    prebake = normalized;
+  } else {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake must be a boolean or an object { rules?, rulesUrl?, keyframes?, keyframesUrl? }');
+  }
+  if ((precompiledRules !== null || precompiledRulesUrl !== null)
+    && (prebake.rules !== null || prebake.rulesUrl !== null)) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.prebake rules and options.precompiledRules/precompiledRulesUrl are mutually exclusive');
   }
   let keyframesAlias = null;
   if (options.keyframes !== undefined && options.keyframes !== null) {
@@ -1232,15 +1230,6 @@ function validateFactoryInput(input) {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.scriptErrors must be "throw" or "record"');
   }
 
-  const shaperWasmBytes = input.shaperWasmBytes !== undefined ? input.shaperWasmBytes : options.shaperWasmBytes;
-  if (shaperWasmBytes !== undefined && shaperWasmBytes !== null) {
-    const bytesLike = shaperWasmBytes instanceof ArrayBuffer
-      || ArrayBuffer.isView(shaperWasmBytes)
-      || Array.isArray(shaperWasmBytes);
-    if (!bytesLike) {
-      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: shaperWasmBytes must be Uint8Array/ArrayBuffer bytes');
-    }
-  }
   const layoutWasmBytes = input.layoutWasmBytes !== undefined ? input.layoutWasmBytes : options.layoutWasmBytes;
   if (layoutWasmBytes !== undefined && layoutWasmBytes !== null) {
     const bytesLike = layoutWasmBytes instanceof ArrayBuffer
@@ -1279,11 +1268,11 @@ function validateFactoryInput(input) {
   // accepted; the three explicit forms remain mutually exclusive. Absent all
   // three, the real AIR1 assembly resolves the default
   // `crates/audit-core/dist/audit_core.wasm` candidates unless the caller
-  // supplied explicit legacy standalone wasm inputs (layout/shaper bytes,
-  // exports, instances, modules or an explicit `layoutWasmUrl`) or the
-  // explicit `legacyWasm: true` legacy option. A custom `deps.createAssembly`
-  // factory never receives the implicit default core (pass an explicit core
-  // form to forward one). Unknown shapes fail closed at factory time.
+  // supplied explicit legacy layout wasm inputs (layout bytes, exports,
+  // instances, modules or an explicit `layoutWasmUrl`). A custom
+  // `deps.createAssembly` factory never receives the implicit default core
+  // (pass an explicit core form to forward one). Unknown shapes fail closed
+  // at factory time.
   const coreWasmUrlRaw = input.coreWasmUrl !== undefined ? input.coreWasmUrl : options.coreWasmUrl;
   if (coreWasmUrlRaw !== undefined && coreWasmUrlRaw !== null && typeof coreWasmUrlRaw !== 'string') {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: coreWasmUrl must be a string');
@@ -1309,14 +1298,6 @@ function validateFactoryInput(input) {
     .filter((flag) => flag === true).length;
   if (explicitCoreForms > 1) {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.coreWasmUrl, options.unifiedCore and options.coreWasm are mutually exclusive');
-  }
-  const legacyWasmRaw = input.legacyWasm !== undefined ? input.legacyWasm : options.legacyWasm;
-  if (legacyWasmRaw !== undefined && legacyWasmRaw !== null && typeof legacyWasmRaw !== 'boolean') {
-    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: legacyWasm must be a boolean');
-  }
-  const legacyWasm = legacyWasmRaw === true;
-  if (legacyWasm && explicitCoreForms > 0) {
-    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.legacyWasm is mutually exclusive with coreWasmUrl/unifiedCore/coreWasm');
   }
   // Explicit legacy standalone-wasm inputs: same forwarding surface the
   // assembly consumes (M132) plus `layoutWasmUrl` and the shaper options. Any
@@ -1347,14 +1328,11 @@ function validateFactoryInput(input) {
   const explicitLegacyLayoutSource = hasPresentInput(input, LEGACY_LAYOUT_INPUT_KEYS)
     || hasPresentInput(options, LEGACY_LAYOUT_INPUT_KEYS)
     || hasPresentInput(layoutOptionsInput, LEGACY_LAYOUT_INPUT_KEYS);
-  const explicitLegacyShaperSource = (shaperWasmBytes !== undefined && shaperWasmBytes !== null)
-    || hasPresentInput(options, ['shaper'])
-    || hasPresentInput(input, ['shaper']);
-  const explicitLegacyWasm = explicitLegacyLayoutSource || explicitLegacyShaperSource;
+  const explicitLegacyWasm = explicitLegacyLayoutSource;
   const createAssemblyFnForDefault = typeof deps.createAssembly === 'function' ? deps.createAssembly : createAir1RuntimeAssembly;
   const usingRealAssemblyDefault = createAssemblyFnForDefault === createAir1RuntimeAssembly;
-  const coreEnabled = !legacyWasm
-    && (explicitCoreForms === 1 || (usingRealAssemblyDefault && !explicitLegacyWasm));
+  const coreEnabled = explicitCoreForms === 1
+    || (usingRealAssemblyDefault && !explicitLegacyWasm);
   const coreWasm = coreWasmRaw !== undefined && coreWasmRaw !== null ? coreWasmRaw : null;
   const unifiedCore = unifiedCoreRaw !== undefined && unifiedCoreRaw !== null ? unifiedCoreRaw : null;
   const loadCoreWasmFn = typeof options.loadCoreWasm === 'function' ? options.loadCoreWasm
@@ -1440,7 +1418,6 @@ function validateFactoryInput(input) {
     viewportExplicit: viewportOption !== undefined && viewportOption !== null,
     fetchBytes: input.fetchBytes || options.fetchBytes || deps.fetchBytes || null,
     fetchText: input.fetchText || options.fetchText || deps.fetchText || null,
-    shaperWasmBytes: shaperWasmBytes !== undefined ? shaperWasmBytes : null,
     layoutWasmBytes: layoutWasmBytes !== undefined ? layoutWasmBytes : null,
     layoutWasmModule: layoutWasmModule !== undefined ? layoutWasmModule : null,
     layoutWasmInstance: layoutWasmInstance !== undefined ? layoutWasmInstance : null,
@@ -1450,17 +1427,14 @@ function validateFactoryInput(input) {
     decompressBrotli,
     decompressBr,
     coreEnabled,
-    legacyWasm,
     coreWasmUrl,
     coreWasm,
     unifiedCore,
     loadCoreWasmFn,
     coreWebAssembly,
     composite: composite || null,
-    cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
     precompiledRules,
     precompiledRulesUrl,
-    allowCssTextCompile,
     prebake,
     keyframesAlias,
     keyframesUrl,
@@ -1614,7 +1588,7 @@ export function createAirGameBoot(input = {}) {
   let baseUrlResolved = null;
   let cssSources = [];
   let cssTexts = [];
-  let prebakeSkipCssText = false;
+  const prebakeSkipCssText = true;
   let scriptSummary = null;
   let layoutStatsSnapshot = null;
   let teardownErrors = [];
@@ -6574,10 +6548,6 @@ export function createAirGameBoot(input = {}) {
   }
 
   async function runInit() {
-    // Phase F R-5: prebake descriptor (unless the explicit legacy CSS text
-    // fallback is requested) skips runtime CSS text prefetch/collection
-    // entirely; the assembly consumes the precompiled APR1 rules directly.
-    prebakeSkipCssText = cfg.prebake !== null && cfg.allowCssTextCompile !== true;
     // 1. Host platform
     if (cfg.host) {
       host = cfg.host;
@@ -6731,6 +6701,274 @@ export function createAirGameBoot(input = {}) {
     }
     boot.frameQueue = gameFrameQueue;
 
+    // 6b. Prebaked CSS rules + @keyframes sidecar (Phase F W3.2 fail-closed
+    //     default): explicit bytes/table pass through verbatim;
+    //     `options.precompiledRulesUrl`, `options.prebake.rulesUrl`, or the
+    //     default `rules.apr1` are fetched through the boot loader before the
+    //     webhost/scripts/assembly exist. Fail closed: a missing/invalid
+    //     prebaked asset throws instead of compiling CSS text at runtime.
+    //     M76 r2: the rules fetch and the keyframes-sidecar fetch below are
+    //     independent (the sidecar does not depend on the rules bytes), so both
+    //     are started before either is awaited: on a slow network the two round
+    //     trips overlap instead of serializing. Error precedence, codes and
+    //     fail-closed checks stay exactly as the sequential version — rules
+    //     errors still surface first, and a rules-side failure rejects before
+    //     the sidecar is parsed. The sidecar start is deferred by one microtask
+    //     (Promise.resolve().then) so a synchronous fetcher throw cannot escape
+    //     before the rules fetch is even issued; the tracked wrapper also keeps
+    //     an abandoned sidecar rejection handled when rules fail first.
+    const prebakeRequested = true;
+    let rulesSource = null;
+    let resolvedPrecompiledRules = cfg.precompiledRules;
+    if (resolvedPrecompiledRules !== null) {
+      rulesSource = 'explicit';
+    } else if (cfg.precompiledRulesUrl !== null) {
+      rulesSource = 'explicit-url';
+    } else if (cfg.prebake.rules !== null) {
+      resolvedPrecompiledRules = cfg.prebake.rules;
+      rulesSource = 'prebake-bytes';
+    } else if (cfg.prebake.rulesUrl !== null) {
+      rulesSource = 'prebake-url';
+    } else {
+      rulesSource = 'prebake-default';
+    }
+    let resolvedRulesUrl = null;
+    // Keyframes sidecar classification is hoisted ahead of the rules fetch so
+    // its start can be issued concurrently; resolution/parse stays in 11b2.
+    const explicitKeyframesProvider = cfg.keyframesOf !== null || cfg.getKeyframes !== null;
+    let keyframesKind = null;
+    let keyframesRef = null;
+    if (!explicitKeyframesProvider) {
+      if (cfg.keyframesAlias !== null) {
+        keyframesKind = 'inline';
+      } else if (cfg.keyframesUrl !== null) {
+        keyframesKind = 'url';
+        keyframesRef = cfg.keyframesUrl;
+      } else if (cfg.prebake.keyframes !== null) {
+        keyframesKind = 'inline';
+      } else if (cfg.prebake.keyframesUrl !== null) {
+        keyframesKind = 'url';
+        keyframesRef = cfg.prebake.keyframesUrl;
+      } else {
+        // Fail-closed default sidecar: switching to precompiled rules must
+        // never silently drop animations.
+        keyframesKind = 'prebake-default';
+        keyframesRef = PREBAKE_DEFAULT_KEYFRAMES_FILE;
+      }
+    }
+    const keyframesFetchUrl = (keyframesKind === 'url' || keyframesKind === 'prebake-default')
+      ? resolveBootAssetUrl(baseUrlResolved, keyframesRef)
+      : null;
+    const keyframesFetch = keyframesFetchUrl !== null
+      ? Promise.resolve()
+        .then(() => loader.fetchText(keyframesFetchUrl))
+        .then(
+          (text) => ({ ok: true, text }),
+          (error) => ({ ok: false, error }),
+        )
+      : null;
+    if (resolvedPrecompiledRules === null && rulesSource === 'explicit-url') {
+      const rulesUrl = cfg.precompiledRulesUrl;
+      let fetched;
+      try {
+        fetched = await loader.fetchBytes(rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: failed to fetch precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
+      try {
+        resolvedPrecompiledRules = await resolveFetchedPrecompiledRules(fetched, rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: failed to load precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
+      if (resolvedPrecompiledRules === null) {
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: precompiled rules fetch from ${rulesUrl} did not return bytes`,
+          { url: rulesUrl },
+        );
+      }
+    } else if (resolvedPrecompiledRules === null && rulesSource === 'prebake-url') {
+      const rulesUrl = resolveBootAssetUrl(baseUrlResolved, cfg.prebake.rulesUrl);
+      resolvedRulesUrl = rulesUrl;
+      let fetched;
+      try {
+        fetched = await loader.fetchBytes(rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: failed to fetch precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
+      try {
+        resolvedPrecompiledRules = await resolveFetchedPrecompiledRules(fetched, rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.CSS_LOAD_FAILED,
+          `air-web-boot: failed to load precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
+      if (!isApr1RuleTableBytes(resolvedPrecompiledRules)) {
+        throw airWebBootError(
+          CODES.PRECOMPILED_RULES_INVALID,
+          `air-web-boot: precompiled rules from ${rulesUrl} are not valid APR1 bytes (magic/header check failed)`,
+          { url: rulesUrl },
+        );
+      }
+    } else if (resolvedPrecompiledRules === null && rulesSource === 'prebake-default') {
+      const rulesUrl = resolveBootAssetUrl(baseUrlResolved, PREBAKE_DEFAULT_RULES_FILE);
+      resolvedRulesUrl = rulesUrl;
+      let fetched;
+      try {
+        fetched = await loader.fetchBytes(rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.PRECOMPILED_RULES_REQUIRED,
+          `air-web-boot: precompiled rules "${rulesUrl}" are missing; bake them at build time (tools/air-compiler/bake-rules.mjs writes rules.apr1) — silent CSS text fallback is removed and forbidden`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
+      try {
+        resolvedPrecompiledRules = await resolveFetchedPrecompiledRules(fetched, rulesUrl);
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        throw airWebBootError(
+          CODES.PRECOMPILED_RULES_INVALID,
+          `air-web-boot: precompiled rules from ${rulesUrl} are not valid APR1 bytes: ${errorMessage(err)}`,
+          { url: rulesUrl, cause: err },
+        );
+      }
+      checkDisposed('precompiled-rules');
+      if (!isApr1RuleTableBytes(resolvedPrecompiledRules)) {
+        throw airWebBootError(
+          CODES.PRECOMPILED_RULES_INVALID,
+          `air-web-boot: precompiled rules from ${rulesUrl} are not valid APR1 bytes (magic/header check failed)`,
+          { url: rulesUrl },
+        );
+      }
+    }
+    if (resolvedPrecompiledRules !== null
+      && (rulesSource === 'prebake-bytes' || rulesSource === 'prebake-url' || rulesSource === 'prebake-default')) {
+      const ruleBytes = precompiledRulesBytesOf(resolvedPrecompiledRules);
+      if (ruleBytes !== null && !isApr1RuleTableBytes(ruleBytes)) {
+        throw airWebBootError(
+          CODES.PRECOMPILED_RULES_INVALID,
+          'air-web-boot: precompiled rules are not valid APR1 bytes (magic/header check failed)',
+          resolvedRulesUrl ? { url: resolvedRulesUrl } : undefined,
+        );
+      }
+    }
+
+    // 11b2. @keyframes sidecar / provider resolution: an explicit provider
+    //       (`keyframesOf` / `getKeyframes`) wins; otherwise `options.keyframes`
+    //       / `options.keyframesUrl`, or in prebake mode the prebake descriptor's
+    //       keyframes or the default `keyframes.json` sidecar. Fail closed:
+    //       switching to precompiled rules must never silently drop animations.
+    //       M76 r2: the URL sidecar kinds were already started alongside the
+    //       rules fetch in 11b; this step only awaits/gates that fetch and
+    //       parses, preserving the sequential error precedence (rules first).
+    let resolvedKeyframesProvider = null;
+    let keyframesSource = null;
+    let resolvedKeyframesUrl = null;
+    if (!explicitKeyframesProvider) {
+      if (keyframesKind === 'inline') {
+        resolvedKeyframesProvider = normalizeKeyframesBootValue(
+          cfg.keyframesAlias !== null ? cfg.keyframesAlias : cfg.prebake.keyframes,
+        );
+      } else if (keyframesKind === 'url' || keyframesKind === 'prebake-default') {
+        const keyframesUrl = resolveBootAssetUrl(baseUrlResolved, keyframesRef);
+        resolvedKeyframesUrl = keyframesUrl;
+        let fetched;
+        if (keyframesFetch !== null && keyframesFetchUrl === keyframesUrl) {
+          fetched = await keyframesFetch;
+        } else {
+          // Fallback sequential fetch (classification raced classification):
+          // only reachable when the hoisted kind was gated off in 11b, e.g.
+          // a prebake-default sidecar whose rules source resolved late.
+          let text;
+          try {
+            text = await loader.fetchText(keyframesUrl);
+          } catch (err) {
+            if (isAirWebBootError(err)) throw err;
+            throw airWebBootError(
+              CODES.KEYFRAMES_REQUIRED,
+              `air-web-boot: @keyframes sidecar "${keyframesUrl}" is missing or unreadable; switching to precompiled rules must never silently drop animations (bake it with tools/browser-adapter or pass an explicit keyframes/keyframesOf provider)`,
+              { url: keyframesUrl, cause: err },
+            );
+          }
+          fetched = { ok: true, text };
+        }
+        if (!fetched.ok) {
+          const err = fetched.error;
+          if (isAirWebBootError(err)) throw err;
+          throw airWebBootError(
+            CODES.KEYFRAMES_REQUIRED,
+            `air-web-boot: @keyframes sidecar "${keyframesUrl}" is missing or unreadable; switching to precompiled rules must never silently drop animations (bake it with tools/browser-adapter or pass an explicit keyframes/keyframesOf provider)`,
+            { url: keyframesUrl, cause: err },
+          );
+        }
+        const text = fetched.text;
+        checkDisposed('keyframes');
+        if (typeof text !== 'string' || text.trim() === '') {
+          throw airWebBootError(CODES.KEYFRAMES_INVALID, `air-web-boot: @keyframes sidecar "${keyframesUrl}" is empty`, { url: keyframesUrl });
+        }
+        resolvedKeyframesProvider = parseKeyframesSidecarText(text, keyframesUrl);
+      }
+      keyframesSource = keyframesKind;
+    }
+    // The webhost's host-owned computed-style resolver needs the decoded rule
+    // table before scripts run (init-time getComputedStyle); malformed APR1
+    // bytes/tables fail closed here with the boot-level rules code.
+    let hostPrecompiledRulesTable = null;
+    try {
+      hostPrecompiledRulesTable = decodePrecompiledRuleTable(resolvedPrecompiledRules);
+    } catch (err) {
+      throw airWebBootError(
+        CODES.PRECOMPILED_RULES_INVALID,
+        `air-web-boot: precompiled rules are not a valid APR1 table: ${errorMessage(err)}`,
+        resolvedRulesUrl ? { url: resolvedRulesUrl, cause: err } : { cause: err },
+      );
+    }
+    if (hostPrecompiledRulesTable === null) {
+      throw airWebBootError(
+        CODES.PRECOMPILED_RULES_INVALID,
+        'air-web-boot: precompiled rules must be APR1 bytes or a decoded { rules } table',
+        resolvedRulesUrl ? { url: resolvedRulesUrl } : undefined,
+      );
+    }
+    const keyframesProviderActive = resolvedKeyframesProvider !== null
+      && !(Array.isArray(resolvedKeyframesProvider) && resolvedKeyframesProvider.length === 0);
+    if (rulesSource !== null || keyframesSource !== null || explicitKeyframesProvider) {
+      boot.prebake = {
+        enabled: prebakeRequested,
+        rulesSource: rulesSource || null,
+        keyframesSource: keyframesSource || (explicitKeyframesProvider ? 'provider' : null),
+        rulesUrl: resolvedRulesUrl,
+        keyframesUrl: resolvedKeyframesUrl,
+        keyframesCount: Array.isArray(resolvedKeyframesProvider) ? resolvedKeyframesProvider.length : null,
+        cssTextSkipped: prebakeSkipCssText,
+      };
+    }
+
     // 7. Virtual webhost
     const evaluator = resolveEvaluator();
     const webhostOptions = {
@@ -6741,14 +6979,13 @@ export function createAirGameBoot(input = {}) {
       baseUrl: baseUrlResolved,
       loadBytes: (url, meta) => loader.loadScriptBytes(url, meta),
       // M991: the window computed-style surface on the live (virtual) nodes
-      // uses the single tree's resolver: the assembly StyleResolver (which
-      // owns every inline/link stylesheet text in document order, media
-      // included) is adopted lazily once the assembly handle exists, and
-      // resolves the queried node directly on the same document.
+      // uses the single tree's resolver: the assembly StyleResolver is adopted
+      // lazily once the assembly handle exists; before that the host-owned
+      // resolver uses the decoded precompiled rule table (no CSS text compile).
       [`get${'Computed'}StyleResolver`]: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
         ? handle.styleResolver
         : null),
-      getComputedCssTexts: () => cssTexts.slice(),
+      precompiledRules: hostPrecompiledRulesTable,
     };
     // M640: pin the webhost clock to the boot clock so game timers,
     // `performance.now()` and the frame tick share one instant. A caller
@@ -6810,55 +7047,6 @@ export function createAirGameBoot(input = {}) {
       boot.audioInstalled = true;
     }
 
-    // 7c. External stylesheet prefetch: in a real browser pending stylesheets block script
-    //     execution, and the initial layout pass must see the page CSS. Fetch external
-    //     stylesheets already present in the initial document before running game scripts;
-    //     the post-script collection below reuses this cache for unchanged URLs and still
-    //     fetches script-added/mutated styles in document order.
-    const prefetchedCss = new Map();
-    if (!prebakeSkipCssText) {
-      // M76 r2: issue every distinct external fetch up front so the round
-      // trips overlap instead of serializing one stylesheet at a time.
-      // Observable order is preserved exactly: the chains settle blind into
-      // { ok, text | error } entries (they never reject), are awaited in
-      // document order, and the await loop below runs `checkDisposed` after
-      // each entry in that same order and rethrows a boot error at the
-      // first URL that carries it — identical to the sequential loop. A
-      // chain behind an aborting entry is never awaited, but because it
-      // can only settle into a recorded entry it cannot surface as an
-      // unhandled rejection either.
-      const prefetchChain = [];
-      for (const source of collectCssSources(doc, baseUrlResolved)) {
-        if (source.kind !== 'external' || !source.url || prefetchedCss.has(source.url)) continue;
-        // Reserve the URL synchronously so a duplicate <link> in the same
-        // document issues exactly one fetch, exactly like the sequential
-        // loop (which recorded it in prefetchedCss before moving on).
-        prefetchedCss.set(source.url, null);
-        const url = source.url;
-        prefetchChain.push({
-          url,
-          pending: Promise.resolve()
-            .then(() => loader.fetchText(url))
-            .then(
-              (text) => ({ ok: true, text }),
-              (err) => ({ ok: false, error: err }),
-            ),
-        });
-      }
-      for (const { url, pending } of prefetchChain) {
-        const entry = await pending;
-        if (entry.ok) {
-          checkDisposed('css-prefetch');
-          prefetchedCss.set(url, entry);
-        } else if (isAirWebBootError(entry.error)) {
-          throw entry.error;
-        } else {
-          prefetchedCss.set(url, entry);
-        }
-      }
-      checkDisposed('css-prefetch');
-    }
-
     // 8. Script execution (classic inline/external then deferred module, then lifecycle events)
     const scriptErrorsMode = cfg.scriptErrorsMode;
     try {
@@ -6914,45 +7102,13 @@ export function createAirGameBoot(input = {}) {
       );
     }
 
-    // 9. CSS sources (inline styles + external stylesheet links, in document order, after
-    //    scripts so script-added style/link elements participate in the cascade).
-    //    Phase F R-5: in prebake mode the rules come from the precompiled APR1 table
-    //    (step 11b) and the runtime CSS text prefetch/collection is skipped entirely.
+    // 9. CSS texts are never fetched or compiled at runtime (Phase F W3.2):
+    //    rules come from the baked precompiled APR1 table loaded in 6b. The
+    //    diagnostics surface stays stable with empty sources/text lists.
     cssSources = [];
     cssTexts = [];
-    if (!prebakeSkipCssText) {
-      const rawCssSources = collectCssSources(doc, baseUrlResolved);
-      for (const source of rawCssSources) {
-        if (source.kind === 'inline') {
-          cssSources.push({ kind: 'inline', index: source.index, media: source.media, length: source.text.length });
-          if (source.text.trim() !== '') cssTexts.push(source.text);
-          continue;
-        }
-        let text;
-        const cachedCss = prefetchedCss.get(source.url);
-        if (cachedCss && cachedCss.ok) {
-          text = cachedCss.text;
-        } else if (cachedCss && !cachedCss.ok) {
-          const cause = cachedCss.error;
-          throw airWebBootError(CODES.CSS_LOAD_FAILED, `air-web-boot: failed to load stylesheet ${source.url}: ${errorMessage(cause)}`, { url: source.url, href: source.href, cause });
-        } else {
-          try {
-            text = await loader.fetchText(source.url);
-          } catch (err) {
-            if (isAirWebBootError(err)) throw err;
-            throw airWebBootError(CODES.CSS_LOAD_FAILED, `air-web-boot: failed to load stylesheet ${source.url}: ${errorMessage(err)}`, { url: source.url, href: source.href, cause: err });
-          }
-          checkDisposed('css');
-        }
-        cssSources.push({ kind: 'external', index: source.index, href: source.href, url: source.url, media: source.media, length: text.length, prefetched: Boolean(cachedCss && cachedCss.ok) });
-        if (text.trim() !== '') cssTexts.push(text);
-      }
-      for (const extra of cfg.cssTexts) {
-        if (extra.trim() !== '') cssTexts.push(extra);
-      }
-    }
-    boot.cssSources = cssSources.map((s) => ({ ...s }));
-    boot.cssTexts = cssTexts.slice();
+    boot.cssSources = [];
+    boot.cssTexts = [];
     boot.scriptElements = collectScriptEntries(doc);
     // Register/scan inline SVG nodes now; decoding is deferred to the post-assembly refresh so
     // the style bridge (live->assembly resolver) is present for the first baked raster.
@@ -7110,266 +7266,6 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
-    // 11b. Precompiled CSS rules (M1469; Phase F R-5 prebake default): explicit
-    //      bytes/table pass through verbatim; `options.precompiledRulesUrl`,
-    //      `options.prebake.rulesUrl`, or the default `rules.apr1` are fetched
-    //      through the boot loader before the assembly exists. Fail closed: a
-    //      missing/invalid prebaked asset throws instead of silently falling
-    //      back to compiled CSS text. `allowCssTextCompile: true` disables the
-    //      `prebake` descriptor (legacy CSS text fallback); explicit
-    //      `precompiledRules`/`precompiledRulesUrl` still win.
-    // M76 r2: the rules fetch and the keyframes-sidecar fetch below are
-    // independent (the sidecar does not depend on the rules bytes), so both
-    // are started before either is awaited: on a slow network the two round
-    // trips overlap instead of serializing. Error precedence, codes and
-    // fail-closed checks stay exactly as the sequential version — rules
-    // errors still surface first, and a rules-side failure rejects before
-    // the sidecar is parsed. The sidecar start is deferred by one microtask
-    // (Promise.resolve().then) so a synchronous fetcher throw cannot escape
-    // before the rules fetch is even issued; the tracked wrapper also keeps
-    // an abandoned sidecar rejection handled when rules fail first.
-    const prebakeRequested = cfg.prebake !== null && cfg.allowCssTextCompile !== true;
-    let rulesSource = null;
-    let resolvedPrecompiledRules = cfg.precompiledRules;
-    if (resolvedPrecompiledRules !== null) {
-      rulesSource = 'explicit';
-    } else if (cfg.precompiledRulesUrl !== null) {
-      rulesSource = 'explicit-url';
-    } else if (prebakeRequested) {
-      if (cfg.prebake.rules !== null) {
-        resolvedPrecompiledRules = cfg.prebake.rules;
-        rulesSource = 'prebake-bytes';
-      } else if (cfg.prebake.rulesUrl !== null) {
-        rulesSource = 'prebake-url';
-      } else {
-        rulesSource = 'prebake-default';
-      }
-    }
-    let resolvedRulesUrl = null;
-    // Keyframes sidecar classification is hoisted ahead of the rules fetch so
-    // its start can be issued concurrently; resolution/parse stays in 11b2.
-    const explicitKeyframesProvider = cfg.keyframesOf !== null || cfg.getKeyframes !== null;
-    let keyframesKind = null;
-    let keyframesRef = null;
-    if (!explicitKeyframesProvider) {
-      if (cfg.keyframesAlias !== null) {
-        keyframesKind = 'inline';
-      } else if (cfg.keyframesUrl !== null) {
-        keyframesKind = 'url';
-        keyframesRef = cfg.keyframesUrl;
-      } else if (prebakeRequested) {
-        if (cfg.prebake.keyframes !== null) {
-          keyframesKind = 'inline';
-        } else if (cfg.prebake.keyframesUrl !== null) {
-          keyframesKind = 'url';
-          keyframesRef = cfg.prebake.keyframesUrl;
-        } else if (resolvedPrecompiledRules !== null) {
-          keyframesKind = 'prebake-default';
-          keyframesRef = PREBAKE_DEFAULT_KEYFRAMES_FILE;
-        } else if (rulesSource === 'explicit-url' || rulesSource === 'prebake-url'
-          || rulesSource === 'prebake-default') {
-          // Fetched rules source still pending: classify as prebake-default so
-          // the sidecar fetch below can overlap the rules fetch. The M5 gate
-          // is preserved by program order: a rules failure throws in 11b
-          // before 11b2 ever awaits/parses the sidecar, so error precedence
-          // and the fail-closed contract are unchanged (only a doomed
-          // read-only sidecar request may have fired on the failure path).
-          keyframesKind = 'prebake-default';
-          keyframesRef = PREBAKE_DEFAULT_KEYFRAMES_FILE;
-        }
-      }
-    }
-    const keyframesFetchUrl = (keyframesKind === 'url' || keyframesKind === 'prebake-default')
-      ? resolveBootAssetUrl(baseUrlResolved, keyframesRef)
-      : null;
-    const keyframesFetch = keyframesFetchUrl !== null
-      ? Promise.resolve()
-        .then(() => loader.fetchText(keyframesFetchUrl))
-        .then(
-          (text) => ({ ok: true, text }),
-          (error) => ({ ok: false, error }),
-        )
-      : null;
-    if (resolvedPrecompiledRules === null && rulesSource === 'explicit-url') {
-      const rulesUrl = cfg.precompiledRulesUrl;
-      let fetched;
-      try {
-        fetched = await loader.fetchBytes(rulesUrl);
-      } catch (err) {
-        if (isAirWebBootError(err)) throw err;
-        throw airWebBootError(
-          CODES.CSS_LOAD_FAILED,
-          `air-web-boot: failed to fetch precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
-          { url: rulesUrl, cause: err },
-        );
-      }
-      checkDisposed('precompiled-rules');
-      try {
-        resolvedPrecompiledRules = await resolveFetchedPrecompiledRules(fetched, rulesUrl);
-      } catch (err) {
-        if (isAirWebBootError(err)) throw err;
-        throw airWebBootError(
-          CODES.CSS_LOAD_FAILED,
-          `air-web-boot: failed to load precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
-          { url: rulesUrl, cause: err },
-        );
-      }
-      checkDisposed('precompiled-rules');
-      if (resolvedPrecompiledRules === null) {
-        throw airWebBootError(
-          CODES.CSS_LOAD_FAILED,
-          `air-web-boot: precompiled rules fetch from ${rulesUrl} did not return bytes`,
-          { url: rulesUrl },
-        );
-      }
-    } else if (resolvedPrecompiledRules === null && rulesSource === 'prebake-url') {
-      const rulesUrl = resolveBootAssetUrl(baseUrlResolved, cfg.prebake.rulesUrl);
-      resolvedRulesUrl = rulesUrl;
-      let fetched;
-      try {
-        fetched = await loader.fetchBytes(rulesUrl);
-      } catch (err) {
-        if (isAirWebBootError(err)) throw err;
-        throw airWebBootError(
-          CODES.CSS_LOAD_FAILED,
-          `air-web-boot: failed to fetch precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
-          { url: rulesUrl, cause: err },
-        );
-      }
-      checkDisposed('precompiled-rules');
-      try {
-        resolvedPrecompiledRules = await resolveFetchedPrecompiledRules(fetched, rulesUrl);
-      } catch (err) {
-        if (isAirWebBootError(err)) throw err;
-        throw airWebBootError(
-          CODES.CSS_LOAD_FAILED,
-          `air-web-boot: failed to load precompiled rules from ${rulesUrl}: ${errorMessage(err)}`,
-          { url: rulesUrl, cause: err },
-        );
-      }
-      checkDisposed('precompiled-rules');
-      if (!isApr1RuleTableBytes(resolvedPrecompiledRules)) {
-        throw airWebBootError(
-          CODES.PRECOMPILED_RULES_INVALID,
-          `air-web-boot: precompiled rules from ${rulesUrl} are not valid APR1 bytes (magic/header check failed)`,
-          { url: rulesUrl },
-        );
-      }
-    } else if (resolvedPrecompiledRules === null && rulesSource === 'prebake-default') {
-      const rulesUrl = resolveBootAssetUrl(baseUrlResolved, PREBAKE_DEFAULT_RULES_FILE);
-      resolvedRulesUrl = rulesUrl;
-      let fetched;
-      try {
-        fetched = await loader.fetchBytes(rulesUrl);
-      } catch (err) {
-        if (isAirWebBootError(err)) throw err;
-        throw airWebBootError(
-          CODES.PRECOMPILED_RULES_REQUIRED,
-          `air-web-boot: precompiled rules "${rulesUrl}" are missing; bake them at build time (tools/browser-adapter writes rules.apr1) — silent CSS text fallback is forbidden (pass allowCssTextCompile: true only for an explicit dev fallback)`,
-          { url: rulesUrl, cause: err },
-        );
-      }
-      checkDisposed('precompiled-rules');
-      try {
-        resolvedPrecompiledRules = await resolveFetchedPrecompiledRules(fetched, rulesUrl);
-      } catch (err) {
-        if (isAirWebBootError(err)) throw err;
-        throw airWebBootError(
-          CODES.PRECOMPILED_RULES_INVALID,
-          `air-web-boot: precompiled rules from ${rulesUrl} are not valid APR1 bytes: ${errorMessage(err)}`,
-          { url: rulesUrl, cause: err },
-        );
-      }
-      checkDisposed('precompiled-rules');
-      if (!isApr1RuleTableBytes(resolvedPrecompiledRules)) {
-        throw airWebBootError(
-          CODES.PRECOMPILED_RULES_INVALID,
-          `air-web-boot: precompiled rules from ${rulesUrl} are not valid APR1 bytes (magic/header check failed)`,
-          { url: rulesUrl },
-        );
-      }
-    }
-    if (resolvedPrecompiledRules !== null
-      && (rulesSource === 'prebake-bytes' || rulesSource === 'prebake-url' || rulesSource === 'prebake-default')) {
-      const ruleBytes = precompiledRulesBytesOf(resolvedPrecompiledRules);
-      if (ruleBytes !== null && !isApr1RuleTableBytes(ruleBytes)) {
-        throw airWebBootError(
-          CODES.PRECOMPILED_RULES_INVALID,
-          'air-web-boot: precompiled rules are not valid APR1 bytes (magic/header check failed)',
-          resolvedRulesUrl ? { url: resolvedRulesUrl } : undefined,
-        );
-      }
-    }
-
-    // 11b2. @keyframes sidecar / provider resolution: an explicit provider
-    //       (`keyframesOf` / `getKeyframes`) wins; otherwise `options.keyframes`
-    //       / `options.keyframesUrl`, or in prebake mode the prebake descriptor's
-    //       keyframes or the default `keyframes.json` sidecar. Fail closed:
-    //       switching to precompiled rules must never silently drop animations.
-    //       M76 r2: the URL sidecar kinds were already started alongside the
-    //       rules fetch in 11b; this step only awaits/gates that fetch and
-    //       parses, preserving the sequential error precedence (rules first).
-    let resolvedKeyframesProvider = null;
-    let keyframesSource = null;
-    let resolvedKeyframesUrl = null;
-    if (!explicitKeyframesProvider) {
-      if (keyframesKind === 'inline') {
-        resolvedKeyframesProvider = normalizeKeyframesBootValue(
-          cfg.keyframesAlias !== null ? cfg.keyframesAlias : cfg.prebake.keyframes,
-        );
-      } else if (keyframesKind === 'url' || keyframesKind === 'prebake-default') {
-        const keyframesUrl = resolveBootAssetUrl(baseUrlResolved, keyframesRef);
-        resolvedKeyframesUrl = keyframesUrl;
-        let fetched;
-        if (keyframesFetch !== null && keyframesFetchUrl === keyframesUrl) {
-          fetched = await keyframesFetch;
-        } else {
-          // Fallback sequential fetch (classification raced classification):
-          // only reachable when the hoisted kind was gated off in 11b, e.g.
-          // a prebake-default sidecar whose rules source resolved late.
-          let text;
-          try {
-            text = await loader.fetchText(keyframesUrl);
-          } catch (err) {
-            if (isAirWebBootError(err)) throw err;
-            throw airWebBootError(
-              CODES.KEYFRAMES_REQUIRED,
-              `air-web-boot: @keyframes sidecar "${keyframesUrl}" is missing or unreadable; switching to precompiled rules must never silently drop animations (bake it with tools/browser-adapter or pass an explicit keyframes/keyframesOf provider)`,
-              { url: keyframesUrl, cause: err },
-            );
-          }
-          fetched = { ok: true, text };
-        }
-        if (!fetched.ok) {
-          const err = fetched.error;
-          if (isAirWebBootError(err)) throw err;
-          throw airWebBootError(
-            CODES.KEYFRAMES_REQUIRED,
-            `air-web-boot: @keyframes sidecar "${keyframesUrl}" is missing or unreadable; switching to precompiled rules must never silently drop animations (bake it with tools/browser-adapter or pass an explicit keyframes/keyframesOf provider)`,
-            { url: keyframesUrl, cause: err },
-          );
-        }
-        const text = fetched.text;
-        checkDisposed('keyframes');
-        if (typeof text !== 'string' || text.trim() === '') {
-          throw airWebBootError(CODES.KEYFRAMES_INVALID, `air-web-boot: @keyframes sidecar "${keyframesUrl}" is empty`, { url: keyframesUrl });
-        }
-        resolvedKeyframesProvider = parseKeyframesSidecarText(text, keyframesUrl);
-      }
-      keyframesSource = keyframesKind;
-    }
-    if (rulesSource !== null || keyframesSource !== null || explicitKeyframesProvider) {
-      boot.prebake = {
-        enabled: prebakeRequested,
-        rulesSource: rulesSource || null,
-        keyframesSource: keyframesSource || (explicitKeyframesProvider ? 'provider' : null),
-        rulesUrl: resolvedRulesUrl,
-        keyframesUrl: resolvedKeyframesUrl,
-        keyframesCount: Array.isArray(resolvedKeyframesProvider) ? resolvedKeyframesProvider.length : null,
-        cssTextSkipped: prebakeSkipCssText,
-      };
-    }
-
     // 11c. FontAsset metrics (Phase F F-2, opt-in): explicit byte/object
     //      values pass through verbatim; `options.fontAssetUrl` /
     //      `options.fontAssetsUrl` fetch FAF1 bytes through the boot loader
@@ -7433,28 +7329,23 @@ export function createAirGameBoot(input = {}) {
     // 12. AIR1 runtime assembly
     const createAssemblyFn = typeof deps.createAssembly === 'function' ? deps.createAssembly : createAir1RuntimeAssembly;
     const usingRealAssembly = createAssemblyFn === createAir1RuntimeAssembly;
-    // M154: a FontAsset-only boot needs no wasm shaper. The assembly
-    // font-engine already allows exactly that shape (`fontAssetMode &&
-    // !opensRawFaces`: baked FAF1 metrics, no raw face opened in a shaper),
-    // so mirror it here on the resolved (post-URL-fetch) assets. Raw-face
-    // options (`fontBytes` / `fontFaces` / `fontFamilies`) still need a
-    // shaper (or the core), and with neither shaper, core, nor FontAsset
-    // metrics the boot fails closed below instead of delegating a boot
-    // configuration mistake to a downstream assembly failure.
-    const opensRawFaces = (options.fontBytes !== undefined && options.fontBytes !== null)
-      || (options.fontFaces !== undefined && options.fontFaces !== null)
-      || (options.fontFamilies !== undefined && options.fontFamilies !== null);
-    const fontAssetOnlyMetrics = !opensRawFaces
-      && (hasFontAssetMetricsValue(resolvedFontAsset) || hasFontAssetMetricsValue(resolvedFontAssets));
-    if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper && !cfg.coreEnabled && !fontAssetOnlyMetrics) {
-      throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: shaperWasmBytes (audit_font_shaper.wasm), options.shaper, a FontAsset (options.fontAsset/options.fontAssets or their URL forms), or the unified core is required for the AIR1 runtime assembly', {});
+    // M154/Phase F W3.2: legacy raw-face options are rejected at the factory;
+    // a FontAsset-backed boot needs no wasm shaper (the assembly font-engine
+    // allows baked FAF1 metrics with no raw face opened in a shaper), and the
+    // default real-assembly path boots the unified core. With neither the
+    // unified core nor FontAsset metrics init fails closed here instead of
+    // delegating a boot configuration mistake to a downstream assembly failure.
+    const fontAssetOnlyMetrics = hasFontAssetMetricsValue(resolvedFontAsset)
+      || hasFontAssetMetricsValue(resolvedFontAssets);
+    if (usingRealAssembly && !cfg.coreEnabled && !fontAssetOnlyMetrics) {
+      throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: a FontAsset (options.fontAsset/options.fontAssets or their URL forms) or the unified core is required for the AIR1 runtime assembly (legacy shaperWasmBytes/shaper options are removed)', {});
     }
     // M183 unified core (default): resolve/fetch `audit_core.wasm` through the
     // same candidate + M109 br-fallback discipline as the layout kernel,
     // instantiate via the air-kernel-core loader contract, and expose the
     // validated handle on `boot.core` / `boot.unifiedCore`. The real AIR1
-    // assembly boots this way unless explicit legacy wasm inputs or the
-    // explicit `legacyWasm: true` legacy option were supplied, or one of the
+    // assembly boots this way unless explicit legacy layout wasm inputs were
+    // supplied, or one of the
     // explicit core forms (`coreWasmUrl`/`unifiedCore`/`coreWasm`) selects the
     // source. A core that cannot load fails closed with a typed
     // `AIR_WEB_BOOT_CORE_WASM_*` code — never a silent standalone fallback.
@@ -7578,8 +7469,8 @@ export function createAirGameBoot(input = {}) {
     }
     // Layout kernel wasm (legacy standalone path only): explicit
     // bytes/module/instance/exports win; otherwise the standalone
-    // `audit_layout_kernel.wasm` is fetched only for the explicit legacy
-    // option (`legacyWasm: true`) or an explicit `layoutWasmUrl` override.
+    // `audit_layout_kernel.wasm` is fetched only for an explicit
+    // `layoutWasmUrl` override.
     // M183: the default real-assembly path is the unified core forwarded as
     // `unifiedCore` (explicit layout binding), so no standalone layout fetch
     // happens by default. M109: when the caller opts into the wasm.br
@@ -7600,7 +7491,7 @@ export function createAirGameBoot(input = {}) {
       ? layoutOptions.layoutWasmUrl
       : null;
     const layoutUrlOverride = cfg.layoutWasmUrl || layoutOptionsUrl;
-    if (usingRealAssembly && !explicitLayoutSource && !cfg.coreEnabled && (cfg.legacyWasm || layoutUrlOverride !== null)) {
+    if (usingRealAssembly && !explicitLayoutSource && !cfg.coreEnabled && layoutUrlOverride !== null) {
       const envHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
         ? env.location.href
         : null;
@@ -8045,8 +7936,7 @@ export function createAirGameBoot(input = {}) {
     if (cfg.animationStartMs !== null) assemblyOptions.animationStartMs = cfg.animationStartMs;
     if (cfg.keyframesOf) assemblyOptions.keyframesOf = cfg.keyframesOf;
     else if (cfg.getKeyframes) assemblyOptions.getKeyframes = cfg.getKeyframes;
-    else if (resolvedKeyframesProvider !== null) assemblyOptions.keyframesOf = resolvedKeyframesProvider;
-    if (cfg.shaperWasmBytes) assemblyOptions.shaperWasmBytes = cfg.shaperWasmBytes;
+    else if (keyframesProviderActive) assemblyOptions.keyframesOf = resolvedKeyframesProvider;
     // M129/M132/M183: a validated unified-core handle rides to the assembly
     // verbatim (default real-assembly source: layout engine injection,
     // FONT-capability shaper wrapping, RENDER-capability runtime render-plan
@@ -8058,10 +7948,10 @@ export function createAirGameBoot(input = {}) {
     }
     for (const key of [
       'layoutWasmBytes', 'layoutWasmModule', 'layoutWasmInstance', 'layoutExports', 'layoutWasmUrl',
-      'shaper', 'fontBytes', 'fontFaces', 'fontFamilies', 'fontFamily', 'loadFont',
-      'rasterizeGlyph', 'rasterizeMissingGlyphs', 'images', 'decodeImage',
+      'fontFamily', 'loadFont',
+      'images', 'decodeImage',
       'resourceMap', 'externalTextures', 'layoutOptions', 'resolverOptions', 'rendererOptions',
-      'atlasOptions', 'metricsProvider', 'passThroughUnknownFamily', 'defaultFontSizePx',
+      'atlasOptions', 'passThroughUnknownFamily', 'defaultFontSizePx',
       'fontAsset', 'fontAssets', 'fontAssetFamily', 'strictFontAsset',
       'defaultFontWeight', 'defaultFontStyle', 'faceIndex', 'bootPrewarmMs', 'packOptions',
       'maxTextureBytes', 'publishDiagnostics',
@@ -8073,9 +7963,6 @@ export function createAirGameBoot(input = {}) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
     if (cfg.layoutWasmUrl && !assemblyOptions.layoutWasmUrl) assemblyOptions.layoutWasmUrl = cfg.layoutWasmUrl;
-    // M183: explicit legacy opt-in reaches the assembly so it keeps the legacy
-    // standalone layout kernel fetch when boot did not pin bytes itself.
-    if (cfg.legacyWasm) assemblyOptions.legacyWasm = true;
     // M966: forward enriched diagnostics snapshots (finite `lastFrame.layoutMs`,
     // `timing.bootTotalMs` / `layoutFirstMs`) to caller publishDiagnostics or the
     // host's own publisher (`window.__audit` via BrowserHost). Never throws on
@@ -8119,7 +8006,7 @@ export function createAirGameBoot(input = {}) {
       }
       animationInfo = {
         startMs: cfg.animationStartMs,
-        provider: cfg.keyframesOf ? 'keyframesOf' : (cfg.getKeyframes ? 'getKeyframes' : (resolvedKeyframesProvider !== null ? 'keyframesOf' : null)),
+        provider: cfg.keyframesOf ? 'keyframesOf' : (cfg.getKeyframes ? 'getKeyframes' : (keyframesProviderActive ? 'keyframesOf' : null)),
         compiledKeyframes,
       };
       boot.animation = { ...animationInfo };

@@ -24,7 +24,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { createCompositePipeline } from '../../src/air-composite/composite-pipeline.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { RenderContractError } from '../../src/air-contracts/scene-validate.mjs';
@@ -34,6 +34,7 @@ import {
   createStubAssemblyFactory,
   utf8Bytes,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="menu" style="position:fixed;inset:0">MENU</div><script>setup</script></body></html>';

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 import {
   createFakePlatform,
   createMockGL2,
@@ -134,7 +134,7 @@ test('inline <style> text is auto-collected and applied to class selectors', () 
     const result = handle.renderFrame(12);
     assert.equal(result.rendered, true);
     const css = handle.getStats().css;
-    assert.equal(css.sourceCount, 1);
+    assert.equal(css.sourceCount, 0, 'precompiled path compiles no CSS text');
     assert.equal(css.ruleCount, 1);
     assert.equal(css.skippedRules, 0);
     const [instance] = decodeDrawInstances(gl);
@@ -166,7 +166,8 @@ test('injected cssTexts cascade after inline <style>, source order breaks ties, 
     assertClose(assert, hero.posSize[2], 40, 1e-4, 'class rule specificity beats later type rule');
     assert.ok(colorMatches(ord.color, [0, 0, 1, 1]), `expected .ord later source-order blue, got ${ord.color}`);
     assertClose(assert, ord.posSize[2], 10, 1e-4, 'class rule specificity beats later type rule');
-    assert.equal(handle.getStats().css.sourceCount, 5, '1 inline style source + 4 injected cssTexts');
+    assert.equal(handle.getStats().css.sourceCount, 0, 'precompiled path compiles no CSS text');
+    assert.equal(handle.getStats().css.ruleCount, 6, '2 inline style rules + 4 injected cssText rules baked');
   } finally {
     closeHandle(handle);
   }
@@ -378,8 +379,9 @@ test('invalid selector rule is skipped while valid rules still apply', () => {
     handle.renderFrame(10);
     const css = handle.getStats().css;
     assert.equal(css.ruleCount, 1);
-    assert.ok(css.skippedRules >= 1);
-    assert.equal(css.skippedSelectors.length, 1);
+    assert.equal(css.skippedRules, 0);
+    assert.equal(css.skippedSelectors.length, 0);
+    assert.ok(css.precompiledDiagnosticsCount >= 1, 'baked diagnostics record the skipped selector');
     const [instance] = decodeDrawInstances(gl);
     assert.ok(colorMatches(instance.color, [0, 1, 0, 1]));
   } finally {

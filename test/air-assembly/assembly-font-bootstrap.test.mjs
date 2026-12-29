@@ -4,11 +4,7 @@ import assert from 'node:assert/strict';
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import {
-  AIR_ASSEMBLY_ERROR,
-  createAir1RuntimeAssembly,
-  createAssemblyFontEngine,
-  browserBootstrapAir1,
-} from '../../src/air-assembly/index.mjs';
+  AIR_ASSEMBLY_ERROR, createAssemblyFontEngine, browserBootstrapAir1 } from '../../src/air-assembly/index.mjs';
 import {
   createFakePlatform,
   createFakeBrowserEnv,
@@ -17,8 +13,13 @@ import {
   buildTestTtf,
   decodeDrawInstances,
 } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const EMPTY_RULES = { version: 1, rules: [] };
+function bootBrowserAir1(options) {
+  return browserBootstrapAir1({ precompiledRules: EMPTY_RULES, ...options });
+}
 const TTF = buildTestTtf();
 
 function closeHandle(handle) {
@@ -129,7 +130,7 @@ test('loadFont override is forwarded by createAir1RuntimeAssembly and browserBoo
 
   const fake = createFakeBrowserEnv({ width: 320, height: 240, dpr: 1 });
   const browserCalls = [];
-  const browserHandle = browserBootstrapAir1({
+  const browserHandle = bootBrowserAir1({
     env: fake.env,
     viewport: { width: 320, height: 240, dpr: 1 },
     shaperWasmBytes: WASM,
@@ -156,7 +157,7 @@ test('loadFont override is forwarded by createAir1RuntimeAssembly and browserBoo
 
 test('browserBootstrapAir1 registers fontBytes as an env FontFace and rasterizes via 2D canvas with the loaded family', async () => {
   const fake = createFakeBrowserEnv({ width: 640, height: 480, dpr: 1 });
-  const handle = browserBootstrapAir1({
+  const handle = bootBrowserAir1({
     env: fake.env,
     viewport: { width: 320, height: 240, dpr: 1 },
     shaperWasmBytes: WASM,
@@ -206,7 +207,7 @@ test('browserBootstrapAir1 registers fontBytes as an env FontFace and rasterizes
 
 test('unknown CSS font family rasterizes under the registered browser family', async () => {
   const fake = createFakeBrowserEnv({ width: 640, height: 480, dpr: 1 });
-  const handle = browserBootstrapAir1({
+  const handle = bootBrowserAir1({
     env: fake.env,
     viewport: { width: 320, height: 240, dpr: 1 },
     shaperWasmBytes: WASM,
@@ -285,7 +286,7 @@ test('loadFont rejection fails frames closed with FONT_LOAD_FAILED diagnostics a
 
 test('browserBootstrapAir1 surfaces host loadFont rejection as a closed failure without substituted glyphs', async () => {
   const fake = createFakeBrowserEnv({ FontFace: null, width: 640, height: 480, dpr: 1 });
-  const handle = browserBootstrapAir1({
+  const handle = bootBrowserAir1({
     env: fake.env,
     viewport: { width: 320, height: 240, dpr: 1 },
     shaperWasmBytes: WASM,

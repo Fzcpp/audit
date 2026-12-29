@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import {
   createFakeEnv,
@@ -18,6 +18,7 @@ import {
   createStubPresenterFactory,
   utf8Bytes,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const BOOT_PAGE_BASE = IMAGE_PAGE_BASE + 0x10000;

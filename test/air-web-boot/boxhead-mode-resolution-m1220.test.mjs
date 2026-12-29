@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 import {
   createFakeEnv,
@@ -15,6 +15,7 @@ import {
   createFakeHostCanvasFactory,
   createVirtualCanvasElement,
 } from '../air-canvas-host/helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 // M1220: boxhead (real-Chrome M1214) ends at mode="canvas2d" +
 // sharedGlFrames=0 with a black 3D stage, while metro-dash / random-dice /

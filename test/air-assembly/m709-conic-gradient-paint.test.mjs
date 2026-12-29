@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 import {
   CONIC_PAINT_UNSUPPORTED_TYPE,
   adaptBackgroundLayersForPaint,

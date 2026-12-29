@@ -31,13 +31,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import {
   createFakeEnv,
   createRecordingEvaluator,
   createStubAssemblyFactory as createBaseStubAssemblyFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 // Single-tree stub: the assembly owns the live document the boot created
 // (`assemblyOptions.doc`), and layout nodes are keyed by that document's nodes.

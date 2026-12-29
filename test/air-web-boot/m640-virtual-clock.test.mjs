@@ -16,7 +16,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import {
   createBootClock,
@@ -30,6 +30,7 @@ import {
   createStubAssemblyFactory,
   createStubPresenterFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="box">hi</div></body></html>';

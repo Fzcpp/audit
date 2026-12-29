@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { installGlSourceUnwrap } from '../../src/air-web-boot/gl-sources.mjs';
 import { createCanvasBackend } from '../../src/air-canvas-host/canvas-backend.mjs';
 import {
@@ -10,6 +10,7 @@ import {
   createStubAssemblyFactory,
   createStubPresenterFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 // M1192: boot injects installGlSourceUnwrap into the canvas backend it
 // creates, so EVERY WebGL2 context vended through the backend (shared
