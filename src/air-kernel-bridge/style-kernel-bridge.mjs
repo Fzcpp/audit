@@ -945,6 +945,12 @@ function abiViolation(message, details = {}) {
 function writeInput(exportsObj, bytes) {
   const ptr = exportsObj.air_style_input_ensure(bytes.length) >>> 0;
   if (bytes.length > 0) {
+    if (ptr === 0) {
+      throw abiViolation('air_style_input_ensure returned pointer 0 for non-empty input', {
+        ptr,
+        length: bytes.length,
+      });
+    }
     const buffer = exportsObj.memory.buffer;
     if (ptr + bytes.length > buffer.byteLength) {
       throw abiViolation(

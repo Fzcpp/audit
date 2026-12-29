@@ -1472,3 +1472,153 @@ test('M67 large input/output across wasm memory growth: input copy and output re
     session.dispose();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 10. M178 writeInput fail-closed on air_style_input_ensure === 0 (over-cap)
+// ---------------------------------------------------------------------------
+
+function fakeExportsWithEnsure({
+  ensureResult = 0,
+  registerStatus = 0,
+  treeStatus = 0,
+  memoryBytes = 1024,
+  sessionHandle = 7,
+} = {}) {
+  const memory = { buffer: new ArrayBuffer(memoryBytes) };
+  const calls = { ensure: [], register: [], setTree: [], sessionNew: 0, sessionFree: [] };
+  const exportsObj = { memory };
+  for (const name of STYLE_KERNEL_REQUIRED_EXPORTS) {
+    if (name === 'memory') continue;
+    exportsObj[name] = () => 0;
+  }
+  exportsObj.air_style_abi_version = () => 1;
+  exportsObj.air_style_session_new = () => {
+    calls.sessionNew += 1;
+    return sessionHandle;
+  };
+  exportsObj.air_style_session_free = (handle) => {
+    calls.sessionFree.push(handle >>> 0);
+  };
+  exportsObj.air_style_input_ensure = (length) => {
+    calls.ensure.push(length >>> 0);
+    return ensureResult;
+  };
+  exportsObj.air_style_register_rules = (handle, ptr, length) => {
+    calls.register.push([handle >>> 0, ptr >>> 0, length >>> 0]);
+    return registerStatus;
+  };
+  exportsObj.air_style_set_tree = (handle, ptr, length) => {
+    calls.setTree.push([handle >>> 0, ptr >>> 0, length >>> 0]);
+    return treeStatus;
+  };
+  return { exportsObj, memory, calls };
+}
+
+test('M178 writeInput fails closed with typed ABI_VIOLATION when air_style_input_ensure returns 0 (over-cap), without writing linear memory', () => {
+  const rulesBytes = rulesToApr1([{ selector: '.a', declarations: { color: '#112233' } }]);
+  const treeBytes = encodeTree(doc([el('div', { className: 'a' })]), { viewport: VIEWPORT });
+
+  assert.ok(rulesBytes.length > 0, 'rules fixture must be non-empty so the ptr===0 guard is reachable');
+  assert.ok(treeBytes.length > 0, 'tree fixture must be non-empty so the ptr===0 guard is reachable');
+
+  // Memory pre-filled with a sentinel byte so any stray write at address 0 is
+  // directly observable after the failed staging attempt.
+  const sentinel = 0xa5;
+
+  // registerRules path (via bridge.resolve, which stages rules first).
+  {
+    const { exportsObj, memory, calls } = fakeExportsWithEnsure({ ensureResult: 0 });
+    new Uint8Array(memory.buffer).fill(sentinel);
+    const failingBridge = createStyleKernelBridge({ wasmExports: exportsObj });
+    assert.throws(
+      () => failingBridge.resolve({ rules: rulesBytes, tree: treeBytes }),
+      hasCode(STYLE_KERNEL_ERROR.ABI_VIOLATION, (err) => {
+        assert.equal(err.details.operation, undefined, 'writeInput abiViolation carries no operation field');
+        assert.equal(err.details.ptr, 0);
+        assert.equal(err.details.length, rulesBytes.length);
+        assert.ok(err.message.includes('pointer 0'), `message must name the null pointer: ${err.message}`);
+      }),
+    );
+    assert.deepEqual(calls.ensure, [rulesBytes.length], 'ensure called exactly once with the rules length');
+    assert.deepEqual(calls.register, [], 'register_rules must not be reached when staging fails closed');
+    assert.deepEqual(calls.setTree, [], 'set_tree must not be reached when staging fails closed');
+    assert.ok(
+      new Uint8Array(memory.buffer).every((b) => b === sentinel),
+      'no byte may be written at linear-memory address 0 (or anywhere) on over-cap',
+    );
+  }
+
+  // setTree path (via a live session): rules stage at a valid pointer, tree
+  // staging returns 0 and must fail closed before set_tree is invoked.
+  {
+    const sentinelPtr = 16;
+    const { exportsObj, memory, calls } = fakeExportsWithEnsure({ ensureResult: sentinelPtr });
+    new Uint8Array(memory.buffer).fill(sentinel);
+    let ensureCalls = 0;
+    exportsObj.air_style_input_ensure = (length) => {
+      ensureCalls += 1;
+      calls.ensure.push(length >>> 0);
+      // First call (rules) succeeds; every later call (tree) is over-cap.
+      return ensureCalls === 1 ? sentinelPtr : 0;
+    };
+    const failingBridge = createStyleKernelBridge({ wasmExports: exportsObj });
+    const session = failingBridge.createSession();
+    try {
+      session.registerRules(rulesBytes);
+      assert.deepEqual(calls.register, [[7, sentinelPtr, rulesBytes.length]], 'rules staged at the valid pointer');
+      assert.throws(
+        () => session.setTree(treeBytes),
+        hasCode(STYLE_KERNEL_ERROR.ABI_VIOLATION, (err) => {
+          assert.equal(err.details.ptr, 0);
+          assert.equal(err.details.length, treeBytes.length);
+        }),
+      );
+      assert.deepEqual(calls.setTree, [], 'set_tree must not be reached when tree staging fails closed');
+      // Bytes outside the legitimately staged rules region are untouched;
+      // bytes at address 0..16 in particular prove no write at address 0.
+      const view = new Uint8Array(memory.buffer);
+      assert.ok(view.subarray(0, sentinelPtr).every((b) => b === sentinel), 'address 0 region must stay untouched');
+      assert.deepEqual(Array.from(view.subarray(sentinelPtr, sentinelPtr + rulesBytes.length)), Array.from(rulesBytes));
+    } finally {
+      session.dispose();
+    }
+  }
+});
+
+test('M178 writeInput normal staging: non-zero ensure pointer receives the exact input bytes', () => {
+  const rulesBytes = rulesToApr1([{ selector: '.a', declarations: { color: '#112233' } }]);
+  const treeBytes = encodeTree(doc([el('div', { className: 'a' })]), { viewport: VIEWPORT });
+
+  const ptr = 512;
+  const { exportsObj, memory, calls } = fakeExportsWithEnsure({ ensureResult: ptr });
+  const stagingBridge = createStyleKernelBridge({ wasmExports: exportsObj });
+  const session = stagingBridge.createSession();
+  try {
+    session.registerRules(rulesBytes);
+    session.setTree(treeBytes);
+    assert.deepEqual(calls.ensure, [rulesBytes.length, treeBytes.length]);
+    assert.deepEqual(calls.register, [[7, ptr, rulesBytes.length]]);
+    assert.deepEqual(calls.setTree, [[7, ptr, treeBytes.length]]);
+    const staged = new Uint8Array(memory.buffer, ptr, treeBytes.length);
+    assert.deepEqual(Array.from(staged), Array.from(treeBytes), 'tree bytes staged verbatim at the ensure pointer');
+  } finally {
+    session.dispose();
+  }
+});
+
+test('M178 writeInput allows a zero-length input with ensure returning 0 (no write)', () => {
+  const { exportsObj, memory, calls } = fakeExportsWithEnsure({ ensureResult: 0 });
+  new Uint8Array(memory.buffer).fill(0x3c);
+  const zeroBridge = createStyleKernelBridge({ wasmExports: exportsObj });
+  const session = zeroBridge.createSession();
+  try {
+    // Empty input reaches the kernel (which will reject it) rather than the
+    // ptr===0 guard: the guard only fires for non-empty staged bytes.
+    session.registerRules(new Uint8Array(0));
+    assert.deepEqual(calls.ensure, [0]);
+    assert.deepEqual(calls.register, [[7, 0, 0]]);
+    assert.ok(new Uint8Array(memory.buffer).every((b) => b === 0x3c), 'zero-length staging writes nothing');
+  } finally {
+    session.dispose();
+  }
+});
