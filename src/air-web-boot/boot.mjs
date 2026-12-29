@@ -193,7 +193,8 @@
  * `fontFamilies` face for a shaper to open) needs no `shaperWasmBytes` /
  * `options.shaper`, matching the font-engine contract; with neither a
  * shaper, the unified core, nor FontAsset metrics, init still fails closed
- * with `SHAPER_REQUIRED`.
+ * with `SHAPER_REQUIRED` on the legacy path (the default real-assembly path
+ * boots the unified core, M183).
  *
  * Document images and inline SVG resources (M566):
  *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
@@ -373,27 +374,32 @@
  * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
  * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
- * Unified core wasm (M129, opt-in): `options.coreWasmUrl` /
- * `input.coreWasmUrl` (or `options.unifiedCore` / `input.unifiedCore`, or
- * `options.coreWasm` / `input.coreWasm`) enables the optional
- * `audit_core.wasm` loading path. Without any of them the boot path is
- * unchanged (legacy layout/shaper wasm resolution, no `unifiedCore` assembly
- * option, `boot.core === null`). When enabled, init resolves candidates via
- * `resolveCoreWasmUrlCandidates` (default `crates/audit-core/dist/
- * audit_core.wasm` relative to the game base, root-relative and bare-relative
- * fallbacks; an explicit URL resolves against the bases only), fetches each
- * candidate through `loader.fetchWasm` (plain preferred, `.wasm.br` fallback
- * per M109 when `wasmBr`/`allowWasmBr` or an injected decompressor opts in,
- * 64 MiB `maxBytes` cap, magic checked) or the legacy plain
- * `fetchBytes` + unwrap path otherwise, then instantiates and validates via
- * `src/air-kernel-core/core-loader.mjs` `loadCoreWasmAsync` (ABI version,
- * capability mask, all 109 function exports + `memory`). A prebuilt
- * `coreWasm` (bytes / `WebAssembly.Module` / instance / exports / injected
- * loader function) skips fetching entirely. Every failure fails closed:
- * `AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED` (no candidate yielded bytes),
- * `AIR_WEB_BOOT_CORE_WASM_LOAD_FAILED` (core-loader rejection), or
- * `AIR_WEB_BOOT_CORE_WASM_INVALID` (invalid namespace capability bits) —
- * never a silent legacy fallback once the caller opted in. On success the
+ * Unified core wasm (M129/M183, default): the real AIR1 runtime assembly
+ * boots the single `audit_core.wasm` by default. Explicit sources
+ * `options.coreWasmUrl` / `input.coreWasmUrl` (or `options.unifiedCore` /
+ * `input.unifiedCore`, or `options.coreWasm` / `input.coreWasm`) stay
+ * supported and remain mutually exclusive; absent all three, boot resolves
+ * the default core candidates whenever the caller supplied no explicit
+ * legacy standalone wasm inputs (layout/shaper bytes, modules, instances,
+ * exports, an explicit `layoutWasmUrl`, or `options.shaper`) and did not
+ * opt into the legacy path with `legacyWasm: true`. Custom
+ * `deps.createAssembly` factories keep the legacy opt-in behavior (pass an
+ * explicit core form to forward a core to a custom factory). Init resolves
+ * candidates via `resolveCoreWasmUrlCandidates` (default
+ * `crates/audit-core/dist/audit_core.wasm` relative to the game base,
+ * root-relative and bare-relative fallbacks; an explicit URL resolves
+ * against the bases only), fetches each candidate through `loader.fetchWasm`
+ * (plain preferred, `.wasm.br` fallback per M109 when `wasmBr`/
+ * `allowWasmBr` or an injected decompressor opts in, 64 MiB `maxBytes` cap,
+ * magic checked) or the legacy plain `fetchBytes` + unwrap path otherwise,
+ * then instantiates and validates via `src/air-kernel-core/core-loader.mjs`
+ * `loadCoreWasmAsync` (ABI version, capability mask, all 109 function
+ * exports + `memory`). A prebuilt `coreWasm` (bytes / `WebAssembly.Module` /
+ * instance / exports / injected loader function) skips fetching entirely.
+ * Every failure fails closed: `AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED` (no
+ * candidate yielded bytes), `AIR_WEB_BOOT_CORE_WASM_LOAD_FAILED` (core-loader
+ * rejection), or `AIR_WEB_BOOT_CORE_WASM_INVALID` (invalid namespace
+ * capability bits) — never a silent standalone fallback. On success the
  * validated `{ exports, memory, capabilities }` handle is exposed as
  * `boot.core` (with `boot.unifiedCore` as an alias), forwarded verbatim to
  * the assembly as `options.unifiedCore`, and reported (capabilities + the
@@ -403,12 +409,15 @@
  * the layout auto-loader exemption); `options.renderPlanKernelResolver` and
  * pre-resolved `options.renderPlanKernel` / `renderPlanBridge` /
  * `renderPlanCore` are forwarded verbatim to the assembly so the runtime
- * render-plan kernel can resolve from the core. Explicit `coreWasmUrl` /
- * `unifiedCore` / `coreWasm` sources are mutually exclusive. The
- * `deps.loadCoreWasm` seam (function) replaces the core-loader call for
- * hosts that instantiate cores themselves; `deps.WebAssembly` /
- * `options.WebAssembly` is forwarded as the injected WA namespace
- * (`null` explicitly disables the ambient fallback).
+ * render-plan kernel can resolve from the core. Explicit legacy wasm inputs
+ * (`layoutWasmBytes`/`shaperWasmBytes`/...) and `legacyWasm: true` keep the
+ * standalone path (boot fetches standalone `audit_layout_kernel.wasm` only
+ * for `legacyWasm: true` or an explicit `layoutWasmUrl`; explicit bytes
+ * always win over the core inside the assembly). `legacyWasm` is mutually
+ * exclusive with the three explicit core forms. The `deps.loadCoreWasm` seam
+ * (function) replaces the core-loader call for hosts that instantiate cores
+ * themselves; `deps.WebAssembly` / `options.WebAssembly` is forwarded as the
+ * injected WA namespace (`null` explicitly disables the ambient fallback).
  *
  * Pure JS: zero Node imports, no ambient host globals (window/document/fetch/globalThis are
  * reached only through the injected env/options/deps), no eval / Function constructor.
@@ -1263,12 +1272,18 @@ function validateFactoryInput(input) {
   const decompressBr = typeof options.decompressBr === 'function' ? options.decompressBr : null;
   const wasmBrEnabled = wasmBrRaw === true || decompressBrotli !== null || decompressBr !== null;
 
-  // M129 unified-core opt-in (see the module header): explicit URL, a
-  // prebuilt `unifiedCore` handle, or a `coreWasm` source (bytes / module /
-  // instance / exports / loader function). The three explicit forms are
-  // mutually exclusive; absent all three the boot path is unchanged and no
-  // core option is forwarded to the assembly. Unknown shapes fail closed at
-  // factory time instead of surfacing as assembly failures.
+  // M183 unified-core default (see the module header): the unified
+  // `audit_core.wasm` is the default real-assembly boot source. Explicit URL
+  // (`coreWasmUrl`), a prebuilt `unifiedCore` handle, or a `coreWasm` source
+  // (bytes / module / instance / exports / loader function) are still
+  // accepted; the three explicit forms remain mutually exclusive. Absent all
+  // three, the real AIR1 assembly resolves the default
+  // `crates/audit-core/dist/audit_core.wasm` candidates unless the caller
+  // supplied explicit legacy standalone wasm inputs (layout/shaper bytes,
+  // exports, instances, modules or an explicit `layoutWasmUrl`) or the
+  // explicit `legacyWasm: true` legacy option. A custom `deps.createAssembly`
+  // factory never receives the implicit default core (pass an explicit core
+  // form to forward one). Unknown shapes fail closed at factory time.
   const coreWasmUrlRaw = input.coreWasmUrl !== undefined ? input.coreWasmUrl : options.coreWasmUrl;
   if (coreWasmUrlRaw !== undefined && coreWasmUrlRaw !== null && typeof coreWasmUrlRaw !== 'string') {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: coreWasmUrl must be a string');
@@ -1295,7 +1310,51 @@ function validateFactoryInput(input) {
   if (explicitCoreForms > 1) {
     throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.coreWasmUrl, options.unifiedCore and options.coreWasm are mutually exclusive');
   }
-  const coreEnabled = explicitCoreForms === 1;
+  const legacyWasmRaw = input.legacyWasm !== undefined ? input.legacyWasm : options.legacyWasm;
+  if (legacyWasmRaw !== undefined && legacyWasmRaw !== null && typeof legacyWasmRaw !== 'boolean') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: legacyWasm must be a boolean');
+  }
+  const legacyWasm = legacyWasmRaw === true;
+  if (legacyWasm && explicitCoreForms > 0) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.legacyWasm is mutually exclusive with coreWasmUrl/unifiedCore/coreWasm');
+  }
+  // Explicit legacy standalone-wasm inputs: same forwarding surface the
+  // assembly consumes (M132) plus `layoutWasmUrl` and the shaper options. Any
+  // present value keeps the legacy standalone path (no implicit core fetch);
+  // the unified core still wins when one of the three explicit core forms is
+  // also supplied (explicit shaper/layout bytes keep winning over core
+  // capabilities inside the assembly).
+  const LEGACY_LAYOUT_INPUT_KEYS = [
+    'layoutCore', 'core', 'unifiedCore',
+    'layoutExports', 'wasmExports', 'layoutWasmExports', 'exports', 'coreExports',
+    'layoutInstance', 'wasmInstance', 'layoutWasmInstance', 'instance',
+    'memory', 'sharedMemory', 'wasmMemory', 'layoutMemory', 'coreMemory',
+    'layoutWasmBytes', 'layoutWasmModule', 'wasmBytes', 'wasmModule',
+    'WebAssemblyModule', 'webAssemblyModule', 'layoutWasmUrl',
+  ];
+  const hasPresentInput = (source, keys) => {
+    if (!source || typeof source !== 'object') return false;
+    for (const key of keys) {
+      let value;
+      try { value = source[key]; } catch { value = undefined; }
+      if (value !== undefined && value !== null) return true;
+    }
+    return false;
+  };
+  const layoutOptionsInput = options.layoutOptions && typeof options.layoutOptions === 'object' && !Array.isArray(options.layoutOptions)
+    ? options.layoutOptions
+    : null;
+  const explicitLegacyLayoutSource = hasPresentInput(input, LEGACY_LAYOUT_INPUT_KEYS)
+    || hasPresentInput(options, LEGACY_LAYOUT_INPUT_KEYS)
+    || hasPresentInput(layoutOptionsInput, LEGACY_LAYOUT_INPUT_KEYS);
+  const explicitLegacyShaperSource = (shaperWasmBytes !== undefined && shaperWasmBytes !== null)
+    || hasPresentInput(options, ['shaper'])
+    || hasPresentInput(input, ['shaper']);
+  const explicitLegacyWasm = explicitLegacyLayoutSource || explicitLegacyShaperSource;
+  const createAssemblyFnForDefault = typeof deps.createAssembly === 'function' ? deps.createAssembly : createAir1RuntimeAssembly;
+  const usingRealAssemblyDefault = createAssemblyFnForDefault === createAir1RuntimeAssembly;
+  const coreEnabled = !legacyWasm
+    && (explicitCoreForms === 1 || (usingRealAssemblyDefault && !explicitLegacyWasm));
   const coreWasm = coreWasmRaw !== undefined && coreWasmRaw !== null ? coreWasmRaw : null;
   const unifiedCore = unifiedCoreRaw !== undefined && unifiedCoreRaw !== null ? unifiedCoreRaw : null;
   const loadCoreWasmFn = typeof options.loadCoreWasm === 'function' ? options.loadCoreWasm
@@ -1391,6 +1450,7 @@ function validateFactoryInput(input) {
     decompressBrotli,
     decompressBr,
     coreEnabled,
+    legacyWasm,
     coreWasmUrl,
     coreWasm,
     unifiedCore,
@@ -7389,12 +7449,15 @@ export function createAirGameBoot(input = {}) {
     if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper && !cfg.coreEnabled && !fontAssetOnlyMetrics) {
       throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: shaperWasmBytes (audit_font_shaper.wasm), options.shaper, a FontAsset (options.fontAsset/options.fontAssets or their URL forms), or the unified core is required for the AIR1 runtime assembly', {});
     }
-    // M129 unified core (opt-in): resolve/fetch `audit_core.wasm` through the
+    // M183 unified core (default): resolve/fetch `audit_core.wasm` through the
     // same candidate + M109 br-fallback discipline as the layout kernel,
     // instantiate via the air-kernel-core loader contract, and expose the
-    // validated handle on `boot.core` / `boot.unifiedCore`. An explicitly
-    // opted-in core that cannot load fails closed with a typed
-    // `AIR_WEB_BOOT_CORE_WASM_*` code — never a silent legacy fallback.
+    // validated handle on `boot.core` / `boot.unifiedCore`. The real AIR1
+    // assembly boots this way unless explicit legacy wasm inputs or the
+    // explicit `legacyWasm: true` legacy option were supplied, or one of the
+    // explicit core forms (`coreWasmUrl`/`unifiedCore`/`coreWasm`) selects the
+    // source. A core that cannot load fails closed with a typed
+    // `AIR_WEB_BOOT_CORE_WASM_*` code — never a silent standalone fallback.
     let resolvedCore = null;
     if (cfg.coreEnabled) {
       const loadCore = async (coreOptions) => {
@@ -7474,8 +7537,8 @@ export function createAirGameBoot(input = {}) {
         let lastCoreUrl = coreUrls[0] || null;
         for (const candidateUrl of coreUrls) {
           try {
-            if (cfg.wasmBr === true && typeof loader.fetchWasm === 'function') {
-              fetchedCore = await loader.fetchWasm(candidateUrl, { maxBytes: 64 * 1024 * 1024, preferBr: true });
+            if (typeof loader.fetchWasm === 'function') {
+              fetchedCore = await loader.fetchWasm(candidateUrl, { maxBytes: 64 * 1024 * 1024, preferBr: cfg.wasmBr === true });
             } else {
               const fetchedBytes = await loader.fetchBytes(candidateUrl, { maxBytes: 64 * 1024 * 1024 });
               const bytes = await unwrapLayoutWasmBytes(fetchedBytes, candidateUrl);
@@ -7513,9 +7576,13 @@ export function createAirGameBoot(input = {}) {
       boot.unifiedCore = resolvedCore;
       checkDisposed('core-wasm');
     }
-    // Layout kernel wasm: explicit bytes/module/instance/exports win; otherwise
-    // fetch audit_layout_kernel.wasm relative to the game base URL (or an
-    // explicit layoutWasmUrl). M109: when the caller opts into the wasm.br
+    // Layout kernel wasm (legacy standalone path only): explicit
+    // bytes/module/instance/exports win; otherwise the standalone
+    // `audit_layout_kernel.wasm` is fetched only for the explicit legacy
+    // option (`legacyWasm: true`) or an explicit `layoutWasmUrl` override.
+    // M183: the default real-assembly path is the unified core forwarded as
+    // `unifiedCore` (explicit layout binding), so no standalone layout fetch
+    // happens by default. M109: when the caller opts into the wasm.br
     // fallback (`wasmBr`/`allowWasmBr` or an injected decompressor), each
     // candidate is loaded via `loader.fetchWasm` (plain preferred, brotli
     // probed only after a plain failure, size-capped and magic-checked);
@@ -7529,11 +7596,15 @@ export function createAirGameBoot(input = {}) {
       || (layoutOptions && (layoutOptions.layoutWasmBytes || layoutOptions.layoutWasmModule
         || layoutOptions.layoutWasmInstance || layoutOptions.layoutExports || layoutOptions.layoutWasmExports)),
     );
-    if (usingRealAssembly && !explicitLayoutSource && !cfg.coreEnabled) {
+    const layoutOptionsUrl = layoutOptions && typeof layoutOptions.layoutWasmUrl === 'string' && layoutOptions.layoutWasmUrl.length > 0
+      ? layoutOptions.layoutWasmUrl
+      : null;
+    const layoutUrlOverride = cfg.layoutWasmUrl || layoutOptionsUrl;
+    if (usingRealAssembly && !explicitLayoutSource && !cfg.coreEnabled && (cfg.legacyWasm || layoutUrlOverride !== null)) {
       const envHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
         ? env.location.href
         : null;
-      const layoutUrls = resolveLayoutKernelUrlCandidates(baseUrlResolved, cfg.layoutWasmUrl, envHref);
+      const layoutUrls = resolveLayoutKernelUrlCandidates(baseUrlResolved, layoutUrlOverride, envHref);
       let lastLayoutError = null;
       let lastLayoutUrl = layoutUrls[0] || null;
       for (const candidateUrl of layoutUrls) {
@@ -7554,7 +7625,7 @@ export function createAirGameBoot(input = {}) {
         }
       }
       if (!resolvedLayoutWasmBytes) {
-        if (cfg.layoutWasmUrl) {
+        if (layoutUrlOverride) {
           throw airWebBootError(
             CODES.LAYOUT_WASM_FETCH_FAILED,
             `air-web-boot: failed to fetch layout kernel wasm from ${lastLayoutUrl}: ${errorMessage(lastLayoutError)}`,
@@ -7976,10 +8047,10 @@ export function createAirGameBoot(input = {}) {
     else if (cfg.getKeyframes) assemblyOptions.getKeyframes = cfg.getKeyframes;
     else if (resolvedKeyframesProvider !== null) assemblyOptions.keyframesOf = resolvedKeyframesProvider;
     if (cfg.shaperWasmBytes) assemblyOptions.shaperWasmBytes = cfg.shaperWasmBytes;
-    // M129/M132: a validated unified-core handle rides to the assembly
-    // verbatim (layout engine injection, FONT-capability shaper wrapping,
-    // RENDER-capability runtime render-plan source). Explicit caller
-    // layout/shaper bytes still win over it.
+    // M129/M132/M183: a validated unified-core handle rides to the assembly
+    // verbatim (default real-assembly source: layout engine injection,
+    // FONT-capability shaper wrapping, RENDER-capability runtime render-plan
+    // source). Explicit caller layout/shaper bytes still win over it.
     if (resolvedCore !== null) assemblyOptions.unifiedCore = resolvedCore;
     if (resolvedLayoutWasmBytes) assemblyOptions.layoutWasmBytes = resolvedLayoutWasmBytes;
     for (const layoutKey of ['layoutWasmModule', 'layoutWasmInstance', 'layoutExports']) {
@@ -8002,6 +8073,9 @@ export function createAirGameBoot(input = {}) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
     if (cfg.layoutWasmUrl && !assemblyOptions.layoutWasmUrl) assemblyOptions.layoutWasmUrl = cfg.layoutWasmUrl;
+    // M183: explicit legacy opt-in reaches the assembly so it keeps the legacy
+    // standalone layout kernel fetch when boot did not pin bytes itself.
+    if (cfg.legacyWasm) assemblyOptions.legacyWasm = true;
     // M966: forward enriched diagnostics snapshots (finite `lastFrame.layoutMs`,
     // `timing.bootTotalMs` / `layoutFirstMs`) to caller publishDiagnostics or the
     // host's own publisher (`window.__audit` via BrowserHost). Never throws on

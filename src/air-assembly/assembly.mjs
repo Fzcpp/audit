@@ -106,7 +106,13 @@
  *     capability masks or same-key `layoutWasmBytes`/module/source values across `options`
  *     and `layoutOptions` throw `AirAssemblyError` (`LAYOUT_CORE_BINDING_CONFLICT` /
  *     `LAYOUT_CORE_BINDING_INVALID`). Injected bindings and explicit wasm sources skip the
- *     standalone auto-loader; the legacy default loader path is unchanged when absent.
+ *     standalone auto-loader. M183: the standalone default `audit_layout_kernel.wasm`
+ *     autoload is no longer the default — the default layout source is the unified-core
+ *     binding forwarded by boot; the standalone fetch runs only with an explicit
+ *     `layoutWasmUrl` or the explicit legacy option `legacyWasm: true` (or when a process
+ *     default layout wasm source is registered by a test helper). With no layout source
+ *     at all, `ready` resolves `{ ok: false, layoutWasm: { ok: false, error } }` with
+ *     `AirAssemblyError(LAYOUT_WASM_FAILED)` instead of fetching standalone.
  *   - M132 unified-core end-to-end: a binding whose capability mask advertises the FONT
  *     namespace (`1 << 4`) supplies the font shaper (`createFontShaper({ exports })` over
  *     the same shared exports/memory) when `shaper` / `shaperWasmBytes` are absent — explicit
@@ -2013,6 +2019,18 @@ export function createAir1RuntimeAssembly(options = {}) {
   const composite = normalizeComposite(options.composite);
   const compositeOptions = normalizeCompositeOptions(options.compositeOptions);
   const baseUrl = typeof options.baseUrl === 'string' ? options.baseUrl : null;
+  // M183 legacy standalone layout-kernel opt-in. The default is the unified
+  // core binding (or an explicit layout source / layoutWasmUrl); the default
+  // standalone `audit_layout_kernel.wasm` auto-fetch only runs with
+  // `legacyWasm: true`. Invalid shapes fail closed here.
+  const legacyWasmRaw = options.legacyWasm;
+  if (legacyWasmRaw !== undefined && legacyWasmRaw !== null && typeof legacyWasmRaw !== 'boolean') {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.legacyWasm must be a boolean',
+    );
+  }
+  const legacyWasmOptIn = legacyWasmRaw === true;
   const imageSpecs = normalizeImageDescriptors(options.images);
   // M821: inline-svg wiring. Default-on for assembly-only hosts; `options.svg: false`
   // or an explicit caller bridge (unless `options.svgResources: true`) keeps the
@@ -2734,13 +2752,34 @@ export function createAir1RuntimeAssembly(options = {}) {
     const baseCancelFrame = typeof options.cancelFrame === 'function'
       ? options.cancelFrame
       : (handle) => effectivePlatform.cancelFrame(handle);
-    const needsAutoLayoutWasm = !hasDefaultLayoutWasmSource()
-      && !layoutCoreResolution.hasExplicitLayoutSource;
+    const explicitLayoutWasmUrl = (typeof options.layoutWasmUrl === 'string' && options.layoutWasmUrl.length > 0)
+      || (typeof userLayoutOptions.layoutWasmUrl === 'string' && userLayoutOptions.layoutWasmUrl.length > 0);
+    const layoutLegacyOptIn = legacyWasmOptIn || userLayoutOptions.legacyWasm === true;
+    // M183: the default layout source is the unified-core binding forwarded by
+    // boot, or an explicit layout source / layoutWasmUrl. The standalone
+    // `audit_layout_kernel.wasm` auto-fetch only runs for the explicit legacy
+    // opt-in (`legacyWasm: true`) or an explicit layoutWasmUrl; with no source
+    // at all the assembly fails closed on `ready` instead of fetching the
+    // standalone kernel by default.
+    const hasDefaultLayoutSource = hasDefaultLayoutWasmSource();
+    const needsAutoLayoutWasm = !hasDefaultLayoutSource
+      && !layoutCoreResolution.hasExplicitLayoutSource
+      && (explicitLayoutWasmUrl || layoutLegacyOptIn);
+    const layoutSourceMissing = !hasDefaultLayoutSource
+      && !layoutCoreResolution.hasExplicitLayoutSource
+      && !needsAutoLayoutWasm;
     let fontGatePending = fontState === 'pending';
     let imageGatePending = imagesState === 'pending';
     let svgGatePending = svgState === 'pending';
     let layoutGatePending = needsAutoLayoutWasm;
     if (layoutGatePending) layoutState = 'pending';
+    if (layoutSourceMissing) {
+      layoutState = 'failed';
+      layoutError = airAssemblyError(
+        AIR_ASSEMBLY_ERROR.LAYOUT_WASM_FAILED,
+        'createAir1RuntimeAssembly: no layout wasm source: pass a unified-core binding (unifiedCore/layoutCore/layoutExports), explicit layoutWasmBytes/layoutWasmModule/layoutWasmInstance/layoutExports, an explicit layoutWasmUrl, or legacyWasm: true for the legacy standalone audit_layout_kernel.wasm fetch',
+      );
+    }
     const gatingEnabled = fontGatePending || imageGatePending || svgGatePending || layoutGatePending;
     let frameGateHeld = gatingEnabled;
     let gateSeq = 1;
@@ -3452,12 +3491,15 @@ export function createAir1RuntimeAssembly(options = {}) {
         try { runtime.handleDirty([{ node: root, mask: null }]); } catch { /* already dirty */ }
         return { ok: true, loaded: true, url: loadedUrl, error: null };
       })()
-      : Promise.resolve({ ok: true, loaded: false, url: null, error: null });
+      : (layoutSourceMissing
+        ? Promise.resolve({ ok: false, loaded: false, url: null, error: layoutError })
+        : Promise.resolve({ ok: true, loaded: false, url: null, error: null }));
+    const awaitsLayoutResult = needsAutoLayoutWasm || layoutSourceMissing;
 
     const readyParts = [fontPromise];
     if (imagePromise) readyParts.push(imagePromise);
     if (svgPromise) readyParts.push(svgPromise);
-    if (needsAutoLayoutWasm) readyParts.push(layoutWasmPromise);
+    if (awaitsLayoutResult) readyParts.push(layoutWasmPromise);
     const combineReadyParts = (results) => {
       const fontResult = results[0];
       let cursor = 1;
@@ -3466,7 +3508,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       let layoutResult = null;
       if (imagePromise) { imageResult = results[cursor]; cursor += 1; }
       if (svgPromise) { svgResult = results[cursor]; cursor += 1; }
-      if (needsAutoLayoutWasm) { layoutResult = results[cursor]; cursor += 1; }
+      if (awaitsLayoutResult) { layoutResult = results[cursor]; cursor += 1; }
       const combined = { ...fontResult };
       const parts = [fontResult];
       if (imagePromise) {
@@ -3477,7 +3519,7 @@ export function createAir1RuntimeAssembly(options = {}) {
         combined.svg = svgResult;
         parts.push(svgResult);
       }
-      if (needsAutoLayoutWasm) {
+      if (awaitsLayoutResult) {
         combined.layoutWasm = layoutResult;
         parts.push(layoutResult);
       }
