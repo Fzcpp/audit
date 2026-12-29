@@ -647,9 +647,10 @@ export async function runPerfHarness(options = {}) {
 
   // M16: per-phase cross-round summary + optional ABBA comparison. The ABBA
   // comparison is only emitted when the caller supplied `abbaRuns` (recorded
-  // arm/timings pairs, programmatic API only -- the CLI is a plan stub and
-  // never produces abbaRuns); its windowValid claim still requires this
-  // window to be valid, so a dirty window stays reference-only.
+  // arm/timings pairs, programmatic API only -- the CLI records the plan only
+  // and never produces abbaRuns; the paired executor is abba-runner.mjs); its
+  // windowValid claim still requires this window to be valid, so a dirty
+  // window stays reference-only.
   const phaseSummary = {};
   for (const field of PHASE_TIMING_FIELDS) phaseSummary[field] = summary.timing[field] || null;
   const abbaComparison = Array.isArray(options.abbaRuns)

@@ -172,12 +172,12 @@ function isFinitePositive(v) {
  * Window validity protocol (all conditions must hold, missing/wrong-typed fields fail closed).
  */
 /**
- * M16: ABBA pairing plan (pure plan, plan-only stub: nothing executes it).
- * With `pairs` pairs (default 1) the arm order is A B B A repeated per
- * pair, e.g. pairs=2 -> A B B A A B B A. Invalid arm labels or pair
- * counts fail closed with an empty order plus a reason -- never a
- * silently truncated plan. Pure; does not schedule anything. The CLI
- * records this plan in the report only; no arm is run automatically and
+ * M16: ABBA pairing plan. Pure; builds the order only -- executing the plan
+ * and reducing the collected runs is M30's abba-runner.mjs. With `pairs`
+ * pairs (default 1) the arm order is A B B A repeated per pair, e.g.
+ * pairs=2 -> A B B A A B B A. Invalid arm labels or pair counts fail closed
+ * with an empty order plus a reason -- never a silently truncated plan. The
+ * CLI records this plan in the report only; no arm is run automatically and
  * abbaComparison stays null from the CLI (see run-air-perf.mjs).
  */
 export function buildAbbaOrder(arms, pairs = 1) {
