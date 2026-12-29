@@ -117,8 +117,77 @@ function needsCommentBoundarySpace(prev, next) {
  */
 export function stripCssComments(text) {
   const src = String(text == null ? '' : text);
+  // M43 hot path: the common stylesheet/declaration text carries no comment
+  // at all. A single indexOf probe returns the source verbatim (escape
+  // semantics are untouched because nothing is ever re-scanned char by
+  // char), skipping the per-character string building entirely on the
+  // comment-free path. When a comment marker exists, a cheap state-only
+  // probe of the prefix decides whether that first marker is a real
+  // comment (normal state: bulk-copy the prefix and resume the scan there)
+  // or is protected inside a string / escape / bare url(...) (fall back to
+  // the full scan from the start, preserving historical semantics).
+  const firstComment = src.indexOf('/*');
+  if (firstComment < 0) return src;
   let out = '';
   let i = 0;
+  {
+    let state = 0; // 0 = normal, 1 = in string, 2 = in bare url(...)
+    let quote = null;
+    let protectedAt = false;
+    let si = 0;
+    while (si < firstComment) {
+      const c = src[si];
+      if (state === 1) {
+        if (c === '\\') {
+          const width = consumeCssEscape(src, si);
+          si += width > 0 ? width : 1;
+          if (si > firstComment) { protectedAt = true; break; }
+          continue;
+        }
+        if (c === quote) { state = 0; quote = null; }
+        si += 1;
+        continue;
+      }
+      if (state === 2) {
+        if (c === '\\') {
+          const width = consumeCssEscape(src, si);
+          si += width > 0 ? width : 1;
+          if (si > firstComment) { protectedAt = true; break; }
+          continue;
+        }
+        if (c === ')') state = 0;
+        si += 1;
+        continue;
+      }
+      if (c === '\\') {
+        const width = consumeCssEscape(src, si);
+        si += width > 0 ? width : 1;
+        if (si > firstComment) { protectedAt = true; break; }
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        state = 1;
+        quote = c;
+        si += 1;
+        continue;
+      }
+      if (
+        (c === 'u' || c === 'U') &&
+        src.slice(si, si + 4).toLowerCase() === 'url(' &&
+        !isIdentChar(src[si - 1]) &&
+        isBareUrlStart(src, si)
+      ) {
+        state = 2;
+        si += 4;
+        continue;
+      }
+      si += 1;
+    }
+    if (!protectedAt && state === 0) {
+      out = src.slice(0, firstComment);
+      i = firstComment;
+    }
+  }
   while (i < src.length) {
     const ch = src[i];
     if (ch === '\\') {

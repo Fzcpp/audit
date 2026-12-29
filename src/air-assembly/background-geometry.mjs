@@ -82,6 +82,8 @@ export const MAX_BACKGROUND_TILES = 1024;
 
 const BG_REPEAT_KEYWORDS = new Set(['repeat', 'no-repeat', 'space', 'round']);
 const BG_BOX_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box']);
+// M43: hoisted out of `resolveBackgroundGeometry` (was rebuilt per call).
+const BG_CLIP_KEYWORDS = new Set(['border-box', 'padding-box', 'content-box', 'text']);
 
 function safeGet(obj, key) {
   try {
@@ -140,6 +142,38 @@ function keywordToken(keyword) {
   return { type: 'keyword', keyword, offset: null };
 }
 
+// M43: memo for the canonical re-parse inside the entry parsers below.
+// `parseBackgroundSizeEntry` / `parseBackgroundPositionEntry` delegate to
+// the canonical air-style parsers, which re-split and re-tokenize the full
+// text on every call — and `resolveBackgroundGeometry` re-parses the same
+// longhand strings for every node carrying a background, every frame.
+// Inputs are bounded declaration strings (a `<bg-size>`/`<bg-position>`
+// entry), so a small LRU-free map with a hard cap (cleared wholesale at the
+// cap, mirroring the assembly parse caches) bounds memory to a few hundred
+// short strings. The cached values are the *canonical strings* (or null)
+// the parsers return — never record objects — so callers keep receiving
+// fresh records per call and a mutation of one result cannot poison later
+// ones. Non-string input skips the cache exactly as before.
+const BG_ENTRY_CANONICAL_CACHE_LIMIT = 512;
+const bgSizeCanonicalCache = new Map();
+const bgPositionCanonicalCache = new Map();
+function cachedCanonicalSize(text) {
+  const hit = bgSizeCanonicalCache.get(text);
+  if (hit !== undefined) return hit;
+  const value = parseBackgroundSize(text);
+  if (bgSizeCanonicalCache.size >= BG_ENTRY_CANONICAL_CACHE_LIMIT) bgSizeCanonicalCache.clear();
+  bgSizeCanonicalCache.set(text, value);
+  return value;
+}
+function cachedCanonicalPosition(text) {
+  const hit = bgPositionCanonicalCache.get(text);
+  if (hit !== undefined) return hit;
+  const value = parseBackgroundPosition(text);
+  if (bgPositionCanonicalCache.size >= BG_ENTRY_CANONICAL_CACHE_LIMIT) bgPositionCanonicalCache.clear();
+  bgPositionCanonicalCache.set(text, value);
+  return value;
+}
+
 // True for a single declaration entry (no top-level comma list); the
 // canonical list parsers accept comma lists, but these entry-level exports
 // contractually parse one layer only.
@@ -196,7 +230,7 @@ function entryFromCanonicalPosition(canonical) {
 // `parseBackgroundSize` currently accepts them.
 export function parseBackgroundSizeEntry(text) {
   if (!isSingleEntryText(text)) return fallbackSizeEntry();
-  const canonical = parseBackgroundSize(text);
+  const canonical = cachedCanonicalSize(text);
   if (canonical === null) return fallbackSizeEntry();
   const tokens = splitValueTokens(canonical);
   const axis = (token, allowKeyword) => {
@@ -231,7 +265,7 @@ export function parsePositionToken(token) {
   if (typeof token !== 'string') return null;
   const trimmed = token.trim();
   if (!trimmed) return null;
-  const canonical = parseBackgroundPosition(trimmed);
+  const canonical = cachedCanonicalPosition(trimmed);
   if (canonical === null) return null;
   const tokens = splitValueTokens(canonical);
   if (tokens.length !== 2) return null;
@@ -253,7 +287,7 @@ export function parsePositionToken(token) {
 // to 0% 0%.
 export function parseBackgroundPositionEntry(text) {
   if (!isSingleEntryText(text)) return fallbackPositionEntry();
-  const canonical = parseBackgroundPosition(text);
+  const canonical = cachedCanonicalPosition(text);
   if (canonical === null) return fallbackPositionEntry();
   return entryFromCanonicalPosition(canonical) || fallbackPositionEntry();
 }
@@ -381,8 +415,7 @@ export function resolveBackgroundGeometry(effective, ctx = {}) {
     const positionList = splitList(positionRaw)?.map(parseBackgroundPositionEntry) || null;
     const repeatList = splitList(repeatRaw)?.map(parseBackgroundRepeatEntry) || null;
     const originList = parseBackgroundBoxList(originRaw, BG_BOX_KEYWORDS);
-    const clipAllowed = new Set([...BG_BOX_KEYWORDS, 'text']);
-    const clipList = parseBackgroundBoxList(clipRaw, clipAllowed);
+    const clipList = parseBackgroundBoxList(clipRaw, BG_CLIP_KEYWORDS);
     const sizes = cycleList(sizeList, layerCount, () => ({ kind: 'length', width: null, height: null }));
     const positions = cycleList(positionList, layerCount, () => parseBackgroundPositionEntry('0% 0%'));
     const repeats = cycleList(repeatList, layerCount, () => ({ x: 'repeat', y: 'repeat' }));
@@ -449,15 +482,27 @@ export function backgroundGeometryForNode(resolver, node, pseudoElement, ctx = {
     if (!entry) return null;
     const effectiveRes = safeGet(entry, 'effective');
     if (!effectiveRes.ok) return null;
+    // M43: one root-font-size read serves both slots. The previous code
+    // called `resolver.getRootFontSize(node, { viewport })` twice per node
+    // per frame (once as the fontSize fallback, once unconditionally for
+    // rootFontSize). The stock resolver re-resolves the node on each call;
+    // a single read is byte-identical because both slots received the same
+    // value when the fallback fired, and the entry-field read below covers
+    // the non-fallback case without a resolver call.
     let fontSize = finiteNumber(safeGet(entry, 'fontSize').value);
-    if (fontSize === null && typeof resolver.getRootFontSize === 'function') {
-      const root = safeCall(resolver.getRootFontSize, resolver, [node, { viewport: ctx.viewport }]);
-      fontSize = root.ok ? finiteNumber(root.value) : null;
-    }
-    let rootFontSize = null;
-    if (typeof resolver.getRootFontSize === 'function') {
+    let rootFontSize = finiteNumber(safeGet(entry, 'rootFontSizeForChildren').value);
+    if (rootFontSize === null && typeof resolver.getRootFontSize === 'function') {
       const root = safeCall(resolver.getRootFontSize, resolver, [node, { viewport: ctx.viewport }]);
       rootFontSize = root.ok ? finiteNumber(root.value) : null;
+      if (fontSize === null) fontSize = rootFontSize;
+    } else if (fontSize === null) {
+      // Stock entry without a finite root-font-size field: keep the
+      // historical fallback (one resolver read) rather than the field's
+      // absence silently dropping to the 16px default below.
+      if (typeof resolver.getRootFontSize === 'function') {
+        const root = safeCall(resolver.getRootFontSize, resolver, [node, { viewport: ctx.viewport }]);
+        fontSize = root.ok ? finiteNumber(root.value) : null;
+      }
     }
     return resolveBackgroundGeometry(effectiveRes.value, {
       layerCount: ctx.layerCount,
