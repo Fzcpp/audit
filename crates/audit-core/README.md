@@ -1,16 +1,18 @@
-# audit-core — unified persistent core (P6 bootstrap)
+# audit-core — unified persistent core (P6)
 
-Single Rust `cdylib` + `rlib` wasm core that will combine
-`audit-layout-kernel`, `audit-style-kernel`, `audit-render-plan-kernel` and
-`audit-font-shaper` into one module with one shared linear memory and 0
-imports. This bootstrap skeleton creates the crate, pins the namespace/export
-contract, and exports the core ABI; no namespace is linked yet.
+Single Rust `cdylib` + `rlib` wasm core combining `audit-layout-kernel`,
+`audit-style-kernel`, `audit-render-plan-kernel` and `audit-font-shaper` into
+one module with one shared linear memory and 0 imports. All four kernels are
+linked as path dependencies; each namespace module re-exports the kernel's
+`core_embed` surface and invokes its `init` / `force_link` hook so all 107
+C ABI exports survive LTO and wasm section GC.
 
-## Current exports (bootstrap build)
+## Current exports (linked build)
 
 - `air_core_abi_version() -> u32` — returns `1`.
-- `air_core_capabilities() -> u32` — linked-namespace bitmask; returns `0`
-  in the bootstrap build (no namespace linked yet):
+- `air_core_capabilities() -> u32` — linked-namespace bitmask; returns
+  `0x7e` in this build (all four namespaces linked, shared memory, zero-copy
+  arena):
   - bit 0 `0x01`: reserved, must be 0 under core ABI v1
   - bit 1 `0x02`: layout namespace (34 `air_layout_*` exports)
   - bit 2 `0x04`: style namespace (15 `air_style_*` exports)
@@ -21,28 +23,30 @@ contract, and exports the core ABI; no namespace is linked yet.
   - bits 7..31: reserved, must be 0 under core ABI v1 (known mask `0x7e`)
 - linker exports: `memory` (one shared memory), `__data_end`, `__heap_base`.
 - 0 imports; module instantiates with `{}`.
-
-The full 109-function union contract (2 core + 34 + 15 + 43 + 15, names
-preserved verbatim) is in [`ABI.md`](ABI.md).
+- Exactly 112 exports: 109 functions (2 core + 34 + 15 + 43 + 15) + 3 linker
+  exports. The full union contract is in [`ABI.md`](ABI.md).
 
 ## File map
 
-- `Cargo.toml`, `Cargo.lock` — isolated `[workspace]`, `cdylib` + `rlib`, no
-  dependencies, `opt-level = "s"`, LTO, `codegen-units = 1`, `panic = "abort"`,
-  `strip = true`.
-- `src/lib.rs` — core ABI version/capability constants and the two
-  `#[no_mangle] extern "C"` core exports.
+- `Cargo.toml`, `Cargo.lock` — isolated `[workspace]`, `cdylib` + `rlib`,
+  path dependencies on the four kernel crates, `opt-level = "s"`, LTO,
+  `codegen-units = 1`, `panic = "abort"`, `strip = true`.
+- `src/lib.rs` — core ABI version/capability constants, the two
+  `#[no_mangle] extern "C"` core exports, and `init_linked_namespaces`, which
+  calls each namespace's init/force-link hook.
 - `src/layout.rs`, `src/style.rs`, `src/render_plan.rs`, `src/font.rs` —
-  namespace skeleton modules pinning the export-name lists (34 / 15 / 43 / 15)
-  and capability bits; the namespace implementations are linked in later.
+  namespace modules re-exporting the linked kernel's `core_embed`, pinning
+  the export-name lists (34 / 15 / 43 / 15) and capability bits, and calling
+  the kernel's `init` / `force_link`.
 - `tests/abi_contract.rs` — unit tests for core ABI version/capabilities,
-  capability bits, export counts (109 unique names, prefixes), and
-  `ABI.md` coverage.
+  capability bits, export counts (109 unique names, prefixes), namespace
+  linkage to the embedded `core_embed` tables, init/force-link idempotence,
+  a linked-namespace ABI smoke, and `ABI.md` coverage.
 - `scripts/build-wasm.mjs` — offline/locked wasm release build, dist install,
   verification, and optional two-build determinism check.
-- `scripts/verify-wasm.mjs` — 0-import / export-surface / ABI behavior
+- `scripts/verify-wasm.mjs` — 0-import / exact-112-export / ABI behavior
   verifier for `dist/audit_core.wasm`.
-- `dist/audit_core.wasm` — committed bootstrap wasm artifact.
+- `dist/audit_core.wasm` — committed linked wasm artifact.
 
 ## Build and test
 
@@ -51,6 +55,7 @@ cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml
 node crates/audit-core/scripts/build-wasm.mjs
 node crates/audit-core/scripts/build-wasm.mjs --deterministic
 node crates/audit-core/scripts/verify-wasm.mjs crates/audit-core/dist/audit_core.wasm
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-off --probe-abi
 ```
 
 `build-wasm.mjs` builds with
@@ -60,12 +65,13 @@ copies `audit_core.wasm` to `dist/`, and verifies the artifact.
 byte-identical output; `--verify-only` checks the committed artifact without
 building.
 
-## Provenance (bootstrap)
+## Provenance
 
-- `dist/audit_core.wasm`: 158 B, sha256
-  `cd8bebd7bd3e379b9c8248b9d99f1c75222aea8619782fdb32be3158fa88b441`,
-  0 imports, exports `memory`, `__data_end`, `__heap_base`,
-  `air_core_abi_version` (-> 1), `air_core_capabilities` (-> 0).
+- `dist/audit_core.wasm`: 1497332 B, sha256
+  `0021245240b9c178382ae252fbaa2accf271cb096cea37e61c6301662629cdd1`,
+  0 imports, 1 memory, 112 exports (`memory`, `__data_end`, `__heap_base` +
+  109 function exports), `air_core_abi_version` (-> 1),
+  `air_core_capabilities` (-> 0x7e).
 - Size/sha256 are provenance only (no asserted size budget).
 - Byte-identical rebuild holds for two fresh `CARGO_TARGET_DIR` offline
   `--locked` builds of the same source path; cross-path builds embed source

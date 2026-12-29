@@ -1,15 +1,17 @@
-//! Font-shaper namespace skeleton (`fs_*`, 15 exports).
+//! Font-shaper namespace (`fs_*`, 15 exports) linked from `audit-font-shaper`
+//! as an `rlib` dependency.
 //!
 //! Export contract source: `crates/audit-font-shaper/src/lib.rs` (standalone
 //! 0 imports, 15 function exports + `memory` / `__data_end` / `__heap_base`;
-//! no ABI version export). The font shaper is embedded into this crate as an
-//! rlib in a later integration step; until then this module only pins the
-//! namespace export-name list and its capability bit.
+//! no ABI version export). The kernel's `core_embed` module is re-exported
+//! here; [`init`] retains all 15 C ABI exports through LTO and wasm section GC.
 
-/// Capability bit set in `air_core_capabilities()` once this namespace is linked.
+pub use audit_font_shaper::core_embed;
+
+/// Capability bit set in `air_core_capabilities()` while this namespace is linked.
 pub const CAPABILITY_BIT: u32 = crate::CAP_FONT;
 
-/// The 15 `fs_*` exports that the unified core must preserve verbatim.
+/// The 15 `fs_*` exports that the unified core preserves verbatim.
 pub const EXPORT_NAMES: &[&str] = &[
     "fs_advance_of",
     "fs_ascender_px",
@@ -27,3 +29,11 @@ pub const EXPORT_NAMES: &[&str] = &[
     "fs_parse_face",
     "fs_units_per_em",
 ];
+
+/// Retain every `fs_*` C ABI export in the unified core artifact.
+///
+/// Delegates to [`core_embed::init`] (this kernel exposes no separate
+/// force-link hook; `init` black-boxes all 15 export addresses).
+pub fn init() {
+    core_embed::init()
+}

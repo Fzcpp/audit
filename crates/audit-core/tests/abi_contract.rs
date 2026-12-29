@@ -29,16 +29,78 @@ fn core_abi_version_is_one() {
 }
 
 #[test]
-fn bootstrap_capabilities_are_zero_and_within_known_mask() {
+fn linked_capabilities_are_canonical_mask_and_within_known_mask() {
     let capabilities = air_core_capabilities();
-    assert_eq!(LINKED_CAPABILITIES, 0, "bootstrap links no namespace yet");
-    assert_eq!(capabilities, 0);
+    assert_eq!(
+        LINKED_CAPABILITIES,
+        CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT | CAP_SHARED_MEMORY | CAP_ZERO_COPY_ARENA
+    );
+    assert_eq!(LINKED_CAPABILITIES, 0x7e);
+    assert_eq!(LINKED_CAPABILITIES, KNOWN_CAPABILITIES);
+    assert_eq!(capabilities, 0x7e);
     assert_eq!(capabilities & !KNOWN_CAPABILITIES, 0);
     assert_eq!(capabilities & CAP_RESERVED_BIT0, 0, "bit 0 is reserved");
+    assert_eq!(capabilities & NAMESPACE_CAPABILITIES, NAMESPACE_CAPABILITIES);
+    assert_eq!(capabilities & CAP_SHARED_MEMORY, CAP_SHARED_MEMORY);
+    assert_eq!(capabilities & CAP_ZERO_COPY_ARENA, CAP_ZERO_COPY_ARENA);
     assert_eq!(KNOWN_CAPABILITIES, 0x7e);
     assert_eq!(KNOWN_CAPABILITIES.count_ones(), 6);
     assert_eq!(NAMESPACE_CAPABILITIES, 0x1e);
     assert_eq!(NAMESPACE_CAPABILITIES.count_ones(), 4);
+}
+
+#[test]
+fn namespace_export_lists_match_linked_kernel_embed_tables() {
+    let set = |names: &[&'static str]| names.iter().copied().collect::<BTreeSet<_>>();
+    assert_eq!(
+        set(layout::EXPORT_NAMES),
+        set(&layout::core_embed::EXPORTS)
+    );
+    assert_eq!(
+        set(style::EXPORT_NAMES),
+        set(&style::core_embed::ABI_FUNCTION_EXPORTS)
+    );
+    assert_eq!(
+        set(render_plan::EXPORT_NAMES),
+        set(&render_plan::core_embed::EXPORT_FUNCTION_NAMES)
+    );
+    assert_eq!(set(font::EXPORT_NAMES), set(&font::core_embed::EXPORTS));
+    assert_eq!(layout::core_embed::EXPORTS.len(), 34);
+    assert_eq!(style::core_embed::ABI_FUNCTION_EXPORTS.len(), 15);
+    assert_eq!(render_plan::core_embed::EXPORT_FUNCTION_NAMES.len(), 43);
+    assert_eq!(font::core_embed::EXPORTS.len(), 15);
+}
+
+#[test]
+fn namespace_init_and_force_link_are_idempotent_and_retain_exports() {
+    assert_eq!(layout::force_link(), layout::EXPORT_NAMES.len());
+    assert_eq!(layout::force_link(), 34);
+    assert_eq!(layout::init(), layout::core_embed::V2_ABI_VERSION);
+    assert_eq!(layout::init(), 2);
+
+    style::force_link();
+    style::force_link();
+    style::init();
+    style::init();
+    assert_eq!(style::core_embed::abi_version(), 1);
+
+    assert_eq!(render_plan::init(), 0);
+    assert_eq!(render_plan::init(), 0);
+    let render_symbols = render_plan::core_embed::export_symbols();
+    assert_eq!(render_symbols.len(), 43);
+    let render_addresses: BTreeSet<usize> = render_symbols.iter().map(|s| s.address).collect();
+    assert_eq!(render_addresses.len(), 43, "render exports must be distinct");
+    assert!(render_addresses.iter().all(|&address| address != 0));
+    assert_eq!(
+        render_plan::core_embed::ABI_VERSION,
+        audit_render_plan_kernel::AIR_RENDER_ABI_VERSION
+    );
+
+    font::init();
+    font::init();
+
+    assert_eq!(air_core_abi_version(), 1);
+    assert_eq!(air_core_capabilities(), 0x7e);
 }
 
 #[test]
@@ -192,6 +254,41 @@ fn abi_md_mentions_only_known_export_identifiers() {
             }
         }
     }
+}
+
+#[test]
+fn linked_namespaces_answer_through_the_shared_core() {
+    assert_eq!(layout::core_embed::abi_version(), 2);
+    assert_eq!(style::core_embed::abi_version(), 1);
+    assert_eq!(render_plan::core_embed::ABI_VERSION, 3);
+    assert_eq!(
+        layout::core_embed::v2_abi::air_layout_output_stride(),
+        136
+    );
+    assert_eq!(
+        audit_render_plan_kernel::wasm_abi::air_render_item_stride_floats(),
+        72
+    );
+    assert_eq!(font::core_embed::exports::fs_units_per_em(), 0);
+    assert_eq!(font::core_embed::exports::fs_line_height_px(), 0.0);
+
+    let layout_handle = layout::core_embed::v2_abi::air_layout_session_new();
+    assert_ne!(layout_handle, 0);
+    let style_handle = style::core_embed::session_new();
+    assert_ne!(style_handle, 0);
+    let render_handle = audit_render_plan_kernel::wasm_abi::air_render_session_new();
+    assert_ne!(render_handle, 0);
+
+    assert!(!font::core_embed::exports::fs_input_ensure_capacity(8).is_null());
+    assert_eq!(air_core_capabilities(), 0x7e);
+    assert_eq!(air_core_abi_version(), 1);
+
+    assert!(style::core_embed::session_free(style_handle));
+    layout::core_embed::v2_abi::air_layout_session_free(layout_handle);
+    assert_eq!(
+        audit_render_plan_kernel::wasm_abi::air_render_session_free(render_handle),
+        1
+    );
 }
 
 #[test]

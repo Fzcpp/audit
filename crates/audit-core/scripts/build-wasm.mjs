@@ -55,6 +55,7 @@ function summarize(bytes) {
     memories: verified.memories,
     globals: verified.globals,
     functions: verified.functions,
+    exportCount: verified.exportCount,
     abiVersion: verified.abiVersion,
     capabilities: verified.capabilities,
   };

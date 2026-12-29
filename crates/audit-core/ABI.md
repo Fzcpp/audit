@@ -1,19 +1,22 @@
-# audit-core — unified persistent core ABI contract (version 1, bootstrap)
+# audit-core — unified persistent core ABI contract (version 1, linked)
 
-Status: **bootstrap skeleton**. `air_core_abi_version()` returns `1`. This
-build links no namespace yet, so `air_core_capabilities()` returns `0` and
-only the two core function exports plus the linker exports (`memory`,
-`__data_end`, `__heap_base`) are present. This document defines the complete
-109-function union contract that the integrated unified module must preserve
-verbatim when the layout, style, render-plan and font-shaper namespaces are
-linked into this crate.
+Status: **linked**. `air_core_abi_version()` returns `1`. All four namespaces
+(layout, style, render-plan, font-shaper) are linked into this crate, so
+`air_core_capabilities()` returns `0x7e` and the module exports the complete
+109-function union plus the three linker exports (`memory`, `__data_end`,
+`__heap_base`) = 112 exports. This document defines that union contract,
+preserved verbatim from the four standalone crates.
 
 ## 1. Module-level contract
 
 ### 1.1 Artifact and target
 
-- Crate: `crates/audit-core` (`[workspace]` isolated, `cdylib` + `rlib`, no
-  dependencies in the bootstrap).
+- Crate: `crates/audit-core` (`[workspace]` isolated, `cdylib` + `rlib`), with
+  path dependencies on the four kernel crates (`audit-layout-kernel`,
+  `audit-style-kernel`, `audit-render-plan-kernel`, `audit-font-shaper`). Each
+  namespace module re-exports the kernel's `core_embed` surface and calls its
+  `init` / `force_link` hook so every C ABI export stays live through LTO and
+  wasm section GC.
 - Target: `wasm32-unknown-unknown`; committed artifact
   `crates/audit-core/dist/audit_core.wasm`.
 - **0 imports**: no WASI, no `env` host functions, tables, memories or
@@ -22,6 +25,9 @@ linked into this crate.
   namespace.
 - Linker-generated exports: `memory` (memory), `__data_end` (global),
   `__heap_base` (global). No `start` function.
+- Export set is **exactly 112 entries**: the 109 function exports (2 core +
+  34 layout + 15 style + 43 render-plan + 15 font-shaper) plus the three
+  linker exports. No extra global, table or memory exports.
 - Export names are preserved verbatim from the four standalone crates: no
   renaming, no prefix rewriting, no duplicate names. Namespace prefixes are
   disjoint (`air_layout_`, `air_style_`, `air_render_`, `fs_`), plus the
@@ -52,12 +58,10 @@ linked into this crate.
 
 - Known mask (`KNOWN_CAPABILITIES`): `0x7e` (bits 1..6). Bit 0 is reserved
   and must be `0`; bits 7..31 are reserved and must be `0`.
-- Bootstrap build: `0` (no namespace linked). Integrated target: `0x7e`
-  (all four namespaces linked, shared memory, and zero-copy arena).
-- A namespace bit may only be set when **all** exports of that namespace are
-  present in the module. A build must never advertise a namespace whose
-  exports are absent; consumers fail closed when a required bit is missing or
-  when a required export is missing.
+- This build: `0x7e` (all four namespaces linked, shared memory, and
+  zero-copy arena), equal to `LINKED_CAPABILITIES`. A build must never
+  advertise a namespace whose exports are absent; consumers fail closed when
+  a required bit is missing or when a required export is missing.
 - Consumers should test bits with `(capabilities & MASK) !== 0`.
 
 ### 1.4 Namespace ABI versions
@@ -147,7 +151,11 @@ mentions every export signature.
   Independent of the namespace versions (`air_layout_abi_version` = 2,
   `air_style_abi_version` = 1, `air_render_abi_version` = 3).
 - `air_core_capabilities() -> u32` — returns the linked-namespace bitmask
-  described in §1.3. Bootstrap returns `0`.
+  described in §1.3 (`0x7e` in this build).
+
+Both core exports call the idempotent `init_linked_namespaces` hook
+(layout, style, render-plan and font-shaper `core_embed` initialization and
+force-link), keeping all 109 function exports retained in the linked cdylib.
 
 ## 4. Layout namespace (34 functions, ABI v2)
 
@@ -318,18 +326,26 @@ cargo build --release --offline --locked --target wasm32-unknown-unknown \
 
 `scripts/build-wasm.mjs` builds offline/locked, copies the artifact to
 `crates/audit-core/dist/audit_core.wasm`, and runs the verifier (`0` imports,
-exactly one `memory` export, `__data_end` / `__heap_base` globals, exact
-bootstrap function exports, `air_core_abi_version() == 1`,
-`air_core_capabilities() == 0`). `--deterministic` builds twice into two
-fresh target directories and requires byte-identical output.
-`--verify-only` verifies the committed artifact without building.
+exactly one `memory` export, `__data_end` / `__heap_base` globals, exactly
+112 exports with the 109 function names and no extras,
+`air_core_abi_version() == 1`, `air_core_capabilities() == 0x7e`).
+`--deterministic` builds twice into two fresh target directories and requires
+byte-identical output. `--verify-only` verifies the committed artifact without
+building.
 
-## 9. Bootstrap provenance and limitations
+The standalone unified-core export gate also accepts the committed artifact:
 
-- Committed `dist/audit_core.wasm`: **158 B**, sha256
-  `cd8bebd7bd3e379b9c8248b9d99f1c75222aea8619782fdb32be3158fa88b441`,
-  0 imports, exports = `memory` + `__data_end` + `__heap_base` +
-  `air_core_abi_version` + `air_core_capabilities`.
+```bash
+node tools/air-core-gate/check-core.mjs crates/audit-core/dist/audit_core.wasm --br-off --probe-abi
+```
+
+## 9. Provenance and limitations
+
+- Committed `dist/audit_core.wasm`: **1497332 B**, sha256
+  `0021245240b9c178382ae252fbaa2accf271cb096cea37e61c6301662629cdd1`,
+  0 imports, 1 memory, 112 exports = the 109 function exports above +
+  `memory` + `__data_end` + `__heap_base`; `air_core_abi_version() == 1`,
+  `air_core_capabilities() == 0x7e`.
 - Size and sha256 are provenance only; no size budget is asserted by tests
   or scripts.
 - Byte determinism is verified for two fresh `CARGO_TARGET_DIR` offline
@@ -337,8 +353,7 @@ fresh target directories and requires byte-identical output.
   different source paths are not byte-identical (embedded source paths; see
   `.github/workflows/pr-gate.yml` M1406 note), so cross-path consumers verify
   the export surface and ABI behavior instead of a byte hash.
-- Not yet implemented in this bootstrap: namespace linkage (exports 3–109),
-  capability bits `0x02..0x10` (namespace) and `0x20`/`0x40` (shared memory /
-  zero-copy arena), the JS loader (separate scope), and any runtime wiring.
-  The namespace modules currently pin export-name lists and capability bits
-  only.
+- Not yet implemented in this build: the JS loader (separate scope) and any
+  browser/wx runtime wiring. All four namespaces are linked and export their
+  C ABI over the shared linear memory; loading behavior in browser or wx
+  hosts is not proved by the Rust build or the static gate.

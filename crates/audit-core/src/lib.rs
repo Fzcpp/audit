@@ -1,17 +1,19 @@
-//! Audit unified persistent core — bootstrap skeleton (P6, ADR-030).
+//! Audit unified persistent core (P6, ADR-030).
 //!
-//! This crate is the single persistent wasm module that will host the
-//! layout, style, render-plan and font-shaper namespaces in one linear
-//! memory with 0 imports. The bootstrap build links no namespace yet: it
-//! exports only the core ABI ([`air_core_abi_version`],
-//! [`air_core_capabilities`]) plus the linker-generated `memory` /
-//! `__data_end` / `__heap_base`.
+//! This crate is the single persistent wasm module hosting the layout,
+//! style, render-plan and font-shaper namespaces in one linear memory with
+//! 0 imports. All four kernels are linked as `rlib` path dependencies:
+//! `audit-layout-kernel`, `audit-style-kernel`,
+//! `audit-render-plan-kernel` and `audit-font-shaper`. The namespace modules
+//! below re-export each kernel's `core_embed` surface and invoke its
+//! `init`/`force_link` hook so every `#[no_mangle]` C ABI export survives LTO
+//! and wasm section GC ([`init_linked_namespaces`] is reachable from both
+//! core exports).
 //!
-//! `ABI.md` is the union contract: 109 exports (2 core + 34 `air_layout_*` +
-//! 15 `air_style_*` + 43 `air_render_*` + 15 `fs_*`), names preserved
-//! verbatim from the four standalone crates. The namespace modules below
-//! pin each namespace's export-name list and capability bit; their exports
-//! are wired in when the four crates are embedded as rlib dependencies.
+//! `ABI.md` is the union contract: 112 combined exports (109 functions: 2
+//! core + 34 `air_layout_*` + 15 `air_style_*` + 43 `air_render_*` + 15
+//! `fs_*`, plus the linker-generated `memory` / `__data_end` / `__heap_base`).
+//! Names are preserved verbatim from the four standalone crates.
 
 pub mod font;
 pub mod layout;
@@ -45,14 +47,33 @@ pub const KNOWN_CAPABILITIES: u32 = 0x7e;
 pub const NAMESPACE_CAPABILITIES: u32 =
     CAP_LAYOUT | CAP_STYLE | CAP_RENDER_PLAN | CAP_FONT;
 
-/// Capability bits linked into this build.
-///
-/// The bootstrap skeleton links no namespace yet, so this is 0. Each
-/// namespace integration adds its bit once all of its exports are present.
-pub const LINKED_CAPABILITIES: u32 = 0;
+/// Capability bits linked into this build: all four namespaces, the shared
+/// linear memory, and the zero-copy arena layout (`0x7e`).
+pub const LINKED_CAPABILITIES: u32 = CAP_LAYOUT
+    | CAP_STYLE
+    | CAP_RENDER_PLAN
+    | CAP_FONT
+    | CAP_SHARED_MEMORY
+    | CAP_ZERO_COPY_ARENA;
+
+const _: () = assert!(LINKED_CAPABILITIES == KNOWN_CAPABILITIES);
+const _: () = assert!(LINKED_CAPABILITIES & CAP_RESERVED_BIT0 == 0);
 
 /// The two core ABI exports that must be present in every build.
 pub const CORE_EXPORT_NAMES: [&str; 2] = ["air_core_abi_version", "air_core_capabilities"];
+
+/// Retain and initialize all four linked namespaces.
+///
+/// Each namespace module delegates to its embedded kernel's `init` /
+/// `force_link` hook, which keeps every `#[no_mangle]` C ABI export live
+/// through LTO and wasm section GC. Idempotent.
+#[inline(never)]
+pub fn init_linked_namespaces() {
+    let _ = layout::init();
+    style::init();
+    let _ = render_plan::init();
+    font::init();
+}
 
 /// Core ABI version 1.
 ///
@@ -61,14 +82,16 @@ pub const CORE_EXPORT_NAMES: [&str; 2] = ["air_core_abi_version", "air_core_capa
 /// namespace has no version export.
 #[no_mangle]
 pub extern "C" fn air_core_abi_version() -> u32 {
+    init_linked_namespaces();
     ABI_VERSION
 }
 
 /// Bitmask of linked namespaces (see [`CAP_LAYOUT`], [`CAP_STYLE`],
 /// [`CAP_RENDER_PLAN`], [`CAP_FONT`], [`CAP_SHARED_MEMORY`],
 /// [`CAP_ZERO_COPY_ARENA`]; bit 0 is reserved and bits 7..31 are reserved).
-/// Bootstrap returns 0.
+/// This build returns `0x7e`.
 #[no_mangle]
 pub extern "C" fn air_core_capabilities() -> u32 {
+    init_linked_namespaces();
     LINKED_CAPABILITIES
 }
