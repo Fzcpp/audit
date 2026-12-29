@@ -19,7 +19,13 @@
  *   ?timeout-ms=<ms>      boot frame wait budget
  *   ?script-errors=<mode> `throw` (default, fail-closed) or `record` (still fails closed on
  *                         failed-script/boot-error diagnostics)
- *   ?shaper=<url>         FontShaper wasm URL override
+ *   ?core=<url>           unified `audit_core.wasm` URL override (default root-served
+ *                         `/crates/audit-core/dist/audit_core.wasm` + `.wasm.br` fallback)
+ *   ?shaper=<url>         LEGACY-only standalone FontShaper wasm URL override (explicit opt-in
+ *                         to the legacy standalone layout/shaper path; ignored when a core
+ *                         override is also given)
+ *   ?legacy-wasm=1        LEGACY-only opt-in: boot the standalone layout/shaper wasm path
+ *                         instead of the default unified core
  *   ?fonts=0              disable the server-provided system font manifest for this page
  *   ?preserve-drawing-buffer=0  disable the M566 `preserveDrawingBuffer: true` context override
  *                         (default enabled so the runner screenshot can read webgl2-3d frames)
@@ -153,6 +159,14 @@ function parseEmbeddedDisabled(raw) {
 }
 
 function parseStandaloneEnabled(raw) {
+  if (typeof raw !== 'string') return false;
+  const v = raw.trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'on' || v === 'yes';
+}
+
+// M183: explicit legacy standalone layout/shaper opt-in only; junk never
+// enables it and the default boot path stays on the unified core.
+function parseLegacyWasmEnabled(raw) {
   if (typeof raw !== 'string') return false;
   const v = raw.trim().toLowerCase();
   return v === '1' || v === 'true' || v === 'on' || v === 'yes';
@@ -304,6 +318,12 @@ export function resolveRunnerConfig(options = {}) {
       }
     }
   }
+  // M183: default unified-core boot. Explicit `?core=` picks a core URL;
+  // `?shaper=` / `?legacy-wasm=1` opt into the legacy standalone path.
+  const coreQuery = typeof query.core === 'string' && query.core.trim().length > 0 ? query.core.trim() : null;
+  const coreWasmUrl = coreQuery
+    || (typeof options.coreWasmUrl === 'string' && options.coreWasmUrl.trim().length > 0 ? options.coreWasmUrl.trim() : null);
+  const legacyWasm = parseLegacyWasmEnabled(query['legacy-wasm']) || options.legacyWasm === true;
   return {
     gameId,
     gameBaseUrl,
@@ -312,6 +332,8 @@ export function resolveRunnerConfig(options = {}) {
     minFrames: positiveInt(query['min-frames'], 3),
     timeoutMs: positiveInt(query['timeout-ms'], 15000),
     scriptErrors,
+    coreWasmUrl,
+    legacyWasm,
     shaperUrl: typeof query.shaper === 'string' && query.shaper.length > 0 ? query.shaper : null,
     fontsManifestUrl,
     preserveDrawingBuffer,
@@ -339,6 +361,8 @@ export function renderRunnerPage(options = {}) {
     minFrames: cfg.minFrames,
     timeoutMs: cfg.timeoutMs,
     scriptErrors: cfg.scriptErrors,
+    ...(cfg.coreWasmUrl ? { coreWasmUrl: cfg.coreWasmUrl } : {}),
+    ...(cfg.legacyWasm ? { legacyWasm: true } : {}),
     ...(cfg.shaperUrl ? { shaperUrl: cfg.shaperUrl } : {}),
     ...(cfg.fontsManifestUrl ? { fontsManifestUrl: cfg.fontsManifestUrl } : {}),
     preserveDrawingBuffer: cfg.preserveDrawingBuffer,

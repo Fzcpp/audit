@@ -2,10 +2,16 @@
  * AIR1 static demo boot (browser ESM, zero Node imports).
  *
  * Mounts the merged AIR1 runtime assembly over `air-platform` `createBrowserHost(env)` via
- * `browserBootstrapAir1`. The host environment explicitly wires browser globals into the
- * boundary expected by `browser-host.mjs` (`document` for `air-canvas` creation, `window`,
- * `performance`, rAF/cAF, `FontFace`, `ResizeObserver`, `fetch`, `Blob`, `createImageBitmap`,
- * `realDocument` for offscreen glyph canvases and `document.fonts`, `globalThis` for `__audit`).
+ * `browserBootstrapAir1`. The default boot loads the unified persistent core
+ * `crates/audit-core/dist/audit_core.wasm` (with the `.wasm.br` twin fallback through the
+ * web-boot wasm loader), validates it with `loadCoreWasmAsync`, and forwards the handle as
+ * `unifiedCore` so layout/font run on the shared core. The legacy standalone layout/shaper wasm
+ * path is kept only as an explicit opt-in (`?legacy-wasm=1`, `?shaper=<url>`, or injected
+ * `deps.shaperWasmBytes`/`deps.shaperUrl`/`deps.legacyWasm`). The host environment explicitly
+ * wires browser globals into the boundary expected by `browser-host.mjs` (`document` for
+ * `air-canvas` creation, `window`, `performance`, rAF/cAF, `FontFace`, `ResizeObserver`, `fetch`,
+ * `Blob`, `createImageBitmap`, `realDocument` for offscreen glyph canvases and `document.fonts`,
+ * `globalThis` for `__audit`).
  *
  * Sample UI is parsed into the engine's VirtualDocument (`options.html`), never the host DOM:
  *   - dark background #12121e covering the 800x600 viewport
@@ -29,6 +35,8 @@
 import { browserBootstrapAir1, createAir1RuntimeAssembly } from '../../src/air-assembly/index.mjs';
 import { createBrowserHost, SCREEN_CANVAS_ID } from '../../src/air-platform/browser-host.mjs';
 import { validatePlatform } from '../../src/air-contracts/platform-contract.mjs';
+import { loadCoreWasmAsync } from '../../src/air-kernel-core/core-loader.mjs';
+import { fetchWasmWithLoader } from '../../src/air-web-boot/resources.mjs';
 
 export const AIR_DEMO_VERSION = 'air1-static-demo/1';
 export const AIR_DEMO_VIEWPORT = Object.freeze({ width: 800, height: 600, dpr: 1 });
@@ -47,8 +55,16 @@ export const AIR_DEMO_COLORS = Object.freeze({
   textColor: [0xf8, 0xf9, 0xfa, 255],
 });
 
-export const DEFAULT_SHAPER_URL = new URL(
-  '../../../crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+export const DEFAULT_CORE_URL = new URL(
+  '../../crates/audit-core/dist/audit_core.wasm',
+  import.meta.url,
+).href;
+
+// Legacy-only standalone FontShaper URL; fetched only when the explicit
+// legacy path is requested (`?legacy-wasm=1`, `?shaper=<url>`, or injected
+// legacy deps). The default boot uses DEFAULT_CORE_URL.
+export const LEGACY_SHAPER_URL = new URL(
+  '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm',
   import.meta.url,
 ).href;
 
@@ -161,6 +177,8 @@ export function createBrowserEnvFromGlobals(globals, { documentRef, windowRef } 
     Blob: g.Blob,
     fetch: (url, init) => g.fetch(url, init),
   };
+  const loc = (win && win.location) || g.location;
+  if (loc) env.location = loc;
   if (typeof g.createImageBitmap === 'function') env.createImageBitmap = (blob) => g.createImageBitmap(blob);
   return env;
 }
@@ -202,6 +220,26 @@ async function fetchBinary(fetchFn, url) {
     throw new Error(`fetch failed (${res ? res.status : 'no-response'}) for ${url}`);
   }
   return new Uint8Array(await res.arrayBuffer());
+}
+
+/**
+ * Fetch the unified `audit_core.wasm` bytes through the shared web-boot wasm
+ * loader (plain preferred, `.wasm.br` twin fallback with the injected
+ * DecompressionStream / brotli decompressor, wasm magic checked). Fail-closed:
+ * a missing plain and brotli payload throws a typed AIR_WEB_BOOT_WASM_* error.
+ */
+export async function fetchCoreWasm(fetchFn, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const coreUrl = typeof opts.coreUrl === 'string' && opts.coreUrl.trim() !== ''
+    ? opts.coreUrl.trim()
+    : DEFAULT_CORE_URL;
+  const meta = { maxBytes: 64 * 1024 * 1024, preferBr: true };
+  if (typeof opts.DecompressionStream === 'function') meta.DecompressionStream = opts.DecompressionStream;
+  if (typeof opts.decompressBrotli === 'function') meta.decompressBrotli = opts.decompressBrotli;
+  if (typeof opts.decompressBr === 'function') meta.decompressBr = opts.decompressBr;
+  return fetchWasmWithLoader(coreUrl, meta, {
+    fetchBytes: (url) => fetchFn(url),
+  });
 }
 
 async function resolveOptionalFont(fetchFn, urls) {
@@ -288,7 +326,18 @@ export async function bootAir1StaticDemo(deps = {}) {
   const doc = deps.document || g.document;
   const win = deps.window || g.window || g;
   const params = new URLSearchParams((win.location && win.location.search) || '');
-  const shaperUrl = params.get('shaper') || deps.shaperUrl || DEFAULT_SHAPER_URL;
+  const coreUrl = params.get('core') || deps.coreUrl || DEFAULT_CORE_URL;
+  const legacyParam = params.get('shaper');
+  const legacyQuery = params.get('legacy-wasm');
+  const legacyQueryEnabled = legacyQuery === '1' || legacyQuery === 'true';
+  const hasLegacyShaperOverride = (legacyParam !== null && legacyParam !== '')
+    || (deps.shaperUrl !== undefined && deps.shaperUrl !== null && deps.shaperUrl !== '')
+    || (deps.shaperWasmBytes !== undefined && deps.shaperWasmBytes !== null);
+  const legacyWasm = deps.legacyWasm === true || legacyQueryEnabled || hasLegacyShaperOverride;
+  const legacyShaperBytes = deps.shaperWasmBytes !== undefined && deps.shaperWasmBytes !== null
+    ? deps.shaperWasmBytes
+    : null;
+  const legacyShaperUrl = legacyParam || deps.shaperUrl || (legacyWasm && legacyShaperBytes === null ? LEGACY_SHAPER_URL : null);
   const fontUrls = deps.fontUrls || DEFAULT_FONT_CANDIDATE_URLS;
   const fetchFn = deps.fetch || g.fetch.bind(g);
   const minFrames = Number.isInteger(deps.minFrames) && deps.minFrames >= 2 ? deps.minFrames : 3;
@@ -300,7 +349,10 @@ export async function bootAir1StaticDemo(deps = {}) {
     framesRendered: 0,
     error: null,
     errorCode: null,
-    shaperUrl,
+    coreUrl,
+    core: { loaded: false, url: null, source: null, capabilities: null },
+    legacyWasm,
+    shaperUrl: legacyWasm ? legacyShaperUrl : null,
     font: { loaded: false, url: null, bytes: null, reason: null },
     glInfo: null,
     viewport: { ...AIR_DEMO_VIEWPORT },
@@ -325,6 +377,8 @@ export async function bootAir1StaticDemo(deps = {}) {
       error: state.error,
       errorCode: state.errorCode,
       glInfo: state.glInfo,
+      core: state.core,
+      coreUrl: state.coreUrl,
       font: { loaded: state.font.loaded, url: state.font.url, reason: state.font.reason },
       viewport: state.viewport,
       expectedProbes: state.expectedProbes,
@@ -359,7 +413,6 @@ export async function bootAir1StaticDemo(deps = {}) {
       screenCanvas.style.height = `${AIR_DEMO_VIEWPORT.height}px`;
     }
 
-    const shaperWasmBytes = deps.shaperWasmBytes || await fetchBinary(fetchFn, shaperUrl);
     const disableFont = deps.disableFont === true || params.get('disableFont') === '1';
     const fontHit = disableFont ? null : await resolveOptionalFont(fetchFn, fontUrls);
     const fontFamily = 'AirDemoSans';
@@ -376,6 +429,40 @@ export async function bootAir1StaticDemo(deps = {}) {
 
     const sampleHtml = buildDemoHtml({ includeText: Boolean(fontHit), textFamily: fontFamily });
 
+    // Default: load + validate the unified core and forward it as unifiedCore.
+    // Explicit legacy opt-in: standalone shaper + legacyWasm (auto layout fetch).
+    let coreOptions;
+    if (legacyWasm) {
+      const shaperWasmBytes = legacyShaperBytes || await fetchBinary(fetchFn, legacyShaperUrl || LEGACY_SHAPER_URL);
+      state.shaperUrl = legacyShaperUrl || (legacyShaperBytes !== null ? null : LEGACY_SHAPER_URL);
+      coreOptions = { shaperWasmBytes, legacyWasm: true };
+    } else {
+      let unifiedCore = deps.unifiedCore || null;
+      let fetchedCore = null;
+      if (unifiedCore === null) {
+        if (deps.coreWasmBytes !== undefined && deps.coreWasmBytes !== null) {
+          fetchedCore = { bytes: deps.coreWasmBytes, url: coreUrl, source: 'injected' };
+        } else {
+          fetchedCore = await fetchCoreWasm(fetchFn, {
+            coreUrl,
+            DecompressionStream: g.DecompressionStream,
+            decompressBrotli: deps.decompressBrotli,
+            decompressBr: deps.decompressBr,
+          });
+        }
+        unifiedCore = await loadCoreWasmAsync({ wasmBytes: fetchedCore.bytes });
+      }
+      state.core = {
+        loaded: true,
+        url: fetchedCore ? (fetchedCore.url || coreUrl) : null,
+        source: fetchedCore ? (fetchedCore.source || 'plain') : 'injected',
+        capabilities: unifiedCore.capabilities,
+        ...(fetchedCore && typeof fetchedCore.compressedBytes === 'number' ? { compressedBytes: fetchedCore.compressedBytes } : {}),
+        ...(fetchedCore && typeof fetchedCore.decompressedBytes === 'number' ? { decompressedBytes: fetchedCore.decompressedBytes } : {}),
+      };
+      coreOptions = { unifiedCore };
+    }
+
     // Use browserBootstrapAir1 (wires createBrowserHost + createAir1RuntimeAssembly). Explicitly pass
     // the prebuilt host so getScreenCanvas / getWebGL2Context share the 800x600-pinned canvas.
     handle = browserBootstrapAir1({
@@ -384,7 +471,8 @@ export async function bootAir1StaticDemo(deps = {}) {
       html: sampleHtml,
       cssTexts: [...DEMO_CSS_TEXTS],
       viewport: { ...AIR_DEMO_VIEWPORT },
-      shaperWasmBytes,
+      ...(win && win.location && typeof win.location.href === 'string' ? { baseUrl: win.location.href } : {}),
+      ...coreOptions,
       ...(fontHit ? { fontBytes: fontHit.bytes, fontFamily } : { fontFamily }),
     });
     // Expose createAir1RuntimeAssembly reference on the state marker for auditability of the module pair.

@@ -396,6 +396,14 @@ export async function buildDemoReport(captured, options = {}) {
           status: demoState.status,
           ready: demoState.ready,
           framesRendered: demoState.framesRendered ?? null,
+          core: demoState.core && typeof demoState.core === 'object'
+            ? {
+                loaded: demoState.core.loaded === true,
+                url: demoState.core.url ?? null,
+                source: demoState.core.source ?? null,
+                capabilities: demoState.core.capabilities ?? null,
+              }
+            : null,
           font: demoState.font
             ? { loaded: demoState.font.loaded === true, bytes: demoState.font.bytes ?? null, reason: demoState.font.reason ?? null }
             : null,

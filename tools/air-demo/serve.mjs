@@ -6,7 +6,7 @@
  *   `/boot.mjs`, `/styles.css` -> audit/demo/air1-static/...
  *   `/demo/air1-static/*`      -> audit/demo/air1-static/...
  *   `/src/*`                   -> audit/src/* (relative module imports in air-assembly resolve here)
- *   `/crates/*`                -> audit/crates/* (audit_font_shaper.wasm over HTTP)
+ *   `/crates/*`                -> audit/crates/* (unified `audit-core/dist/audit_core.wasm` + `.wasm.br`)
  *   `/__fonts/<name>.ttf`      -> optional read-only system font candidates (never committed fonts)
  *
  * Security / robustness:
@@ -36,6 +36,7 @@ export const MIME_TYPES = Object.freeze({
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.wasm': 'application/wasm',
+  '.br': 'application/octet-stream',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.txt': 'text/plain; charset=utf-8',
