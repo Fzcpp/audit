@@ -12199,11 +12199,51 @@ mod tests {
         }
     }
 
+    /// M126：非二进制精确的小数 px 取值域，覆盖相对缓存往返 `fl(fl(abs-o)+o) != abs` 的舍入边界。
+    const M126_FRACTIONAL_PX: [f32; 8] = [0.1, 0.3, 0.7, 1.1, 4.7, 13.7, 6.6, 1.2];
+
+    fn m126_fractional_px(rng: &mut M126Rng) -> f32 {
+        M126_FRACTIONAL_PX[rng.below(M126_FRACTIONAL_PX.len() as u32) as usize]
+    }
+
+    fn m126_side_px(rng: &mut M126Rng) -> f32 {
+        if rng.chance(1, 2) {
+            (rng.below(4) as f32) * 1.5
+        } else {
+            m126_fractional_px(rng)
+        }
+    }
+
+    fn m126_border_px(rng: &mut M126Rng) -> f32 {
+        if rng.chance(1, 2) {
+            rng.below(3) as f32
+        } else {
+            [0.1f32, 0.3, 0.7, 1.1][rng.below(4) as usize]
+        }
+    }
+
+    fn m126_intrinsic_px(rng: &mut M126Rng) -> f32 {
+        if rng.chance(1, 2) {
+            (rng.below(5) as f32) * 4.0
+        } else {
+            m126_fractional_px(rng)
+        }
+    }
+
+    fn m126_random_scroll(rng: &mut M126Rng) -> f32 {
+        if rng.chance(1, 2) {
+            ((rng.below(41) as f32) - 20.0) * 0.75
+        } else {
+            ((rng.below(41) as f32) - 20.0) * 0.1
+        }
+    }
+
     fn m126_text_input(text: &str, advances: &[f32], variant: u32) -> V2AbiTextRunInput {
-        let (ascent, descent, line_height) = match variant % 3 {
+        let (ascent, descent, line_height) = match variant % 4 {
             0 => (12.0f32, 4.0f32, 20.0f32),
             1 => (18.0, 6.0, 26.0),
-            _ => (9.0, 3.0, 14.0),
+            2 => (9.0, 3.0, 14.0),
+            _ => (11.7, 3.9, 19.3),
         };
         V2AbiTextRunInput::utf8(text)
             .with_advances(advances.to_vec())
@@ -12258,6 +12298,8 @@ mod tests {
         let mut grid_item = words();
         set_display(&mut grid_item, "block");
         set_height(&mut grid_item, 15.0);
+        let mut bfc = bfc_block(24.0, 24.0);
+        set_padding(&mut bfc, 1.1, 0.3, 0.7, 0.3);
         vec![
             flex_column(240.0, 180.0),
             auto_block(),
@@ -12267,14 +12309,22 @@ mod tests {
             sticky,
             grid,
             grid_item,
-            bfc_block(24.0, 24.0),
+            bfc,
             m126_text_style(true),
         ]
     }
 
     fn m126_random_style(rng: &mut M126Rng) -> Vec<u32> {
-        let w = 24.0 + (rng.below(12) as f32) * 11.0;
-        let h = 8.0 + (rng.below(10) as f32) * 4.25;
+        let w = if rng.chance(1, 2) {
+            24.0 + (rng.below(12) as f32) * 11.0
+        } else {
+            m126_fractional_px(rng) + (rng.below(4) as f32) * 17.0
+        };
+        let h = if rng.chance(1, 2) {
+            8.0 + (rng.below(10) as f32) * 4.25
+        } else {
+            m126_fractional_px(rng) + (rng.below(4) as f32) * 9.0
+        };
         let mut style = match rng.below(8) {
             0 => block(w, h),
             1 => auto_block(),
@@ -12286,39 +12336,39 @@ mod tests {
                 set_display(&mut value, "inline-block");
                 set_width(&mut value, w);
                 set_height(&mut value, h);
-                set_line_height_px_test(&mut value, 18.0);
+                let line_height = [18.0f32, 13.7, 20.0, 17.3][rng.below(4) as usize];
+                set_line_height_px_test(&mut value, line_height);
                 value
             }
             6 => m126_text_style(rng.chance(1, 2)),
-            _ => {
-                let mut value = block(w, h);
-                set_padding(
-                    &mut value,
-                    (rng.below(4) as f32) * 1.5,
-                    (rng.below(4) as f32) * 1.5,
-                    (rng.below(4) as f32) * 1.5,
-                    (rng.below(4) as f32) * 1.5,
-                );
-                value
-            }
+            _ => block(w, h),
         };
-        if rng.chance(1, 4) {
-            set_margin(
-                &mut style,
-                (rng.below(3) as f32) * 2.0,
-                (rng.below(3) as f32) * 2.0,
-                (rng.below(3) as f32) * 2.0,
-                (rng.below(3) as f32) * 2.0,
+        if rng.chance(1, 3) {
+            let (top, right, bottom, left) = (
+                m126_side_px(rng),
+                m126_side_px(rng),
+                m126_side_px(rng),
+                m126_side_px(rng),
             );
+            set_padding(&mut style, top, right, bottom, left);
+        }
+        if rng.chance(1, 4) {
+            let (top, right, bottom, left) = (
+                m126_side_px(rng),
+                m126_side_px(rng),
+                m126_side_px(rng),
+                m126_side_px(rng),
+            );
+            set_margin(&mut style, top, right, bottom, left);
         }
         if rng.chance(1, 3) {
-            set_border(
-                &mut style,
-                rng.below(3) as f32,
-                rng.below(3) as f32,
-                rng.below(3) as f32,
-                rng.below(3) as f32,
+            let (top, right, bottom, left) = (
+                m126_border_px(rng),
+                m126_border_px(rng),
+                m126_border_px(rng),
+                m126_border_px(rng),
             );
+            set_border(&mut style, top, right, bottom, left);
         }
         if rng.chance(1, 3) {
             style[crate::style::TYPED_STYLE_WORD_CLIP_SHAPE_REF] = rng.below(4);
@@ -12335,8 +12385,8 @@ mod tests {
     }
 
     fn m126_clip_shapes(rng: &mut M126Rng) -> Vec<SymbolicClipShape> {
-        let radius = [8.0f32, 14.5, 22.0, 35.0][rng.below(4) as usize];
-        let inset = [1.5f32, 4.0, 8.25, 12.0][rng.below(4) as usize];
+        let radius = [8.0f32, 13.7, 14.5, 22.0, 35.0][rng.below(5) as usize];
+        let inset = [1.1f32, 1.5, 4.0, 4.7, 8.25, 12.0][rng.below(6) as usize];
         vec![
             SymbolicClipShape::Circle {
                 radius: ShapeRadius::Length(ShapeLength::Px(radius)),
@@ -12365,7 +12415,7 @@ mod tests {
             SIDE_TEXT_OVERFLOW_ELLIPSIS, SIDE_TRACK_KIND_FR, SIDE_TRACK_KIND_LENGTH,
             SIDE_UNIT_PX,
         };
-        let first = [35.0f32, 60.0, 90.0, 120.0][rng.below(4) as usize];
+        let first = [35.0f32, 44.7, 60.0, 90.0, 120.0, 13.7][rng.below(6) as usize];
         let mut tracks = vec![2u32];
         tracks.extend_from_slice(&[SIDE_TRACK_KIND_LENGTH, SIDE_UNIT_PX, first.to_bits()]);
         tracks.extend_from_slice(&[SIDE_TRACK_KIND_FR, 1.0f32.to_bits()]);
@@ -12374,7 +12424,7 @@ mod tests {
             vec![(SIDE_FIELD_GRID_TEMPLATE_COLUMNS, tracks)],
         )];
         if include_overflow {
-            let advance = [6.0f32, 10.0, 14.0][rng.below(3) as usize];
+            let advance = [6.0f32, 10.0, 14.0, 0.1, 4.7][rng.below(5) as usize];
             records.push((
                 9,
                 vec![(
@@ -12441,7 +12491,12 @@ mod tests {
         let mut advances = Vec::with_capacity(len);
         for _ in 0..len {
             text.push(ALPHABET[rng.below(8) as usize]);
-            advances.push(4.0 + (rng.below(13) as f32) * 0.75);
+            let advance = if rng.chance(1, 2) {
+                4.0 + (rng.below(13) as f32) * 0.75
+            } else {
+                m126_fractional_px(rng) + (rng.below(4) as f32) * 7.0
+            };
+            advances.push(advance);
         }
         (text, advances)
     }
@@ -12807,7 +12862,10 @@ mod tests {
                                 patch = patch.with_text_run_id(rng.below(text_run_count.max(1)));
                             }
                             3 => {
-                                let choices = [0.0f32, 5.0, 12.5, 20.0, 33.5, -0.0, 48.0];
+                                let choices = [
+                                    0.0f32, 5.0, 12.5, 20.0, 33.5, -0.0, 48.0, 0.1, 0.7, 1.1,
+                                    4.7, 13.7,
+                                ];
                                 let w = choices[rng.below(choices.len() as u32) as usize];
                                 let h = choices[rng.below(choices.len() as u32) as usize];
                                 patch = patch.with_intrinsic(w, h);
@@ -12830,13 +12888,12 @@ mod tests {
                             }
                             _ => {
                                 let (flags, run) = m126_random_flags(&mut rng, text_run_count);
+                                let w = m126_intrinsic_px(&mut rng);
+                                let h = m126_intrinsic_px(&mut rng);
                                 patch = patch
                                     .with_style_id(rng.below(style_count))
                                     .with_flags(flags)
-                                    .with_intrinsic(
-                                        (rng.below(5) as f32) * 4.0,
-                                        (rng.below(5) as f32) * 3.0,
-                                    );
+                                    .with_intrinsic(w, h);
                                 if let Some(run) = run {
                                     patch = patch.with_text_run_id(run);
                                 }
@@ -12878,7 +12935,7 @@ mod tests {
                     for _ in 0..update_count {
                         let run_id = rng.below(text_run_count.max(1));
                         let (text, advances) = m126_random_text(&mut rng);
-                        let variant = rng.below(3);
+                        let variant = rng.below(4);
                         text_run_updates
                             .push((run_id, m126_text_input(&text, &advances, variant)));
                     }
@@ -12887,7 +12944,7 @@ mod tests {
                     if grow {
                         let next_id = text_run_count;
                         let (text, advances) = m126_random_text(&mut rng);
-                        let variant = rng.below(3);
+                        let variant = rng.below(4);
                         text_run_updates
                             .push((next_id, m126_text_input(&text, &advances, variant)));
                         text_run_count_update = Some(next_id + 1);
@@ -12919,8 +12976,10 @@ mod tests {
                         if let Some(run) = run {
                             row = row.with_text_run_id(run);
                         }
-                        let w = [0.0f32, 8.0, 16.0, 24.0][rng.below(4) as usize];
-                        let h = [0.0f32, 6.0, 12.0, 18.0][rng.below(4) as usize];
+                        let w = [0.0f32, 8.0, 16.0, 24.0, 0.1, 0.7, 4.7, 13.7]
+                            [rng.below(8) as usize];
+                        let h = [0.0f32, 6.0, 12.0, 18.0, 0.3, 1.1, 4.7, 13.7]
+                            [rng.below(8) as usize];
                         row = row.with_intrinsic(w, h);
                         row = row.with_spans(1 + rng.below(3) as u16, 1 + rng.below(2) as u16);
                         append_rows.push(row);
@@ -13052,24 +13111,29 @@ mod tests {
                     }
                     "dirty"
                 } else if mode_roll < 74 {
-                    h.scroll_x = ((rng.below(41) as f32) - 20.0) * 0.75;
-                    h.scroll_y = ((rng.below(41) as f32) - 20.0) * 0.75;
+                    h.scroll_x = m126_random_scroll(&mut rng);
+                    h.scroll_y = m126_random_scroll(&mut rng);
                     "scroll"
                 } else if mode_roll < 81 {
-                    h.dpr = [0.5f32, 1.0, 1.25, 1.5, 2.0][rng.below(5) as usize];
+                    h.dpr = [0.5f32, 1.0, 1.1, 1.25, 1.5, 2.0][rng.below(6) as usize];
                     "dpr"
                 } else if mode_roll < 91 {
-                    h.viewport_w =
-                        [180.0f32, 200.0, 240.0, 280.0, 300.0, 320.0][rng.below(6) as usize];
-                    h.viewport_h =
-                        [140.0f32, 160.0, 180.0, 200.0, 220.0][rng.below(5) as usize];
+                    h.viewport_w = [
+                        180.0f32, 200.0, 240.0, 280.0, 300.0, 320.0, 179.3, 200.7, 241.1,
+                        299.7,
+                    ][rng.below(10) as usize];
+                    h.viewport_h = [
+                        140.0f32, 160.0, 180.0, 200.0, 220.0, 139.7, 160.1, 181.3, 199.7,
+                    ][rng.below(9) as usize];
                     "viewport"
                 } else {
-                    h.viewport_w = [180.0f32, 240.0, 300.0, 320.0][rng.below(4) as usize];
-                    h.viewport_h = [140.0f32, 180.0, 200.0, 220.0][rng.below(4) as usize];
-                    h.scroll_x = ((rng.below(41) as f32) - 20.0) * 0.75;
-                    h.scroll_y = ((rng.below(41) as f32) - 20.0) * 0.75;
-                    h.dpr = [0.5f32, 1.0, 1.5, 2.0][rng.below(4) as usize];
+                    h.viewport_w =
+                        [180.0f32, 240.0, 300.0, 320.0, 200.7, 299.7][rng.below(6) as usize];
+                    h.viewport_h =
+                        [140.0f32, 180.0, 200.0, 220.0, 160.1, 199.7][rng.below(6) as usize];
+                    h.scroll_x = m126_random_scroll(&mut rng);
+                    h.scroll_y = m126_random_scroll(&mut rng);
+                    h.dpr = [0.5f32, 1.0, 1.1, 1.5, 2.0][rng.below(5) as usize];
                     "all"
                 };
 
@@ -13171,6 +13235,73 @@ mod tests {
             fresh2.output_rows()[3].to_le_bytes(),
             "baseline/height of inline-block text row must match fresh full bit-exact"
         );
+    }
+
+    #[test]
+    fn m126_same_origin_relative_cache_restore_decimal_matches_fresh_full() {
+        // 回归：BFC 子树原点 origin_y = fl(0.1 + 1.1) = f32 1.2，后代 leaf 绝对 y = f32 6.6；
+        // fl(fl(6.6 - 1.2) + 1.2) = 6.5999994 != 6.6（差 1 ulp）。同原点相对缓存恢复
+        // 必须按 miss 重排（或逐 bit 精确恢复），输出与 fresh full oracle 逐 bit 一致。
+        let mut bfc = bfc_block(100.0, 100.0);
+        set_padding(&mut bfc, 1.1, 0.0, 0.0, 0.0);
+        let mut inner1 = auto_block();
+        set_padding(&mut inner1, 0.7, 0.0, 0.0, 0.0);
+        let mut inner2 = auto_block();
+        set_padding(&mut inner2, 4.7, 0.0, 0.0, 0.0);
+        let styles = vec![
+            flex_column(300.0, 200.0),
+            block(100.0, 0.1),
+            block(10.0, 5.0),
+            bfc,
+            inner1,
+            inner2,
+            block(50.0, 10.0),
+        ];
+        let specs = [
+            spec(-1, 0, 100),
+            spec(0, 1, 101),
+            spec(1, 2, 102),
+            spec(0, 3, 103),
+            spec(3, 4, 104),
+            spec(4, 5, 105),
+            spec(5, 6, 106),
+        ];
+        let mut session = build_session(styles, &specs);
+        relayout_now(&mut session);
+        let leaf_before = session.output_rows()[6].rect_border[1];
+        assert_eq!(
+            leaf_before.to_bits(),
+            0x40d3_3333,
+            "fixture leaf y must be f32 6.6, got {leaf_before} ({:#x})",
+            leaf_before.to_bits()
+        );
+        let mut fresh0 = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh0);
+        assert_outputs_bit_exact(&session, &fresh0, "decimal cache reproducer frame 1");
+
+        session
+            .apply_delta(V2AbiDelta {
+                node_patches: vec![V2NodePatch::at_row(2).with_intrinsic(20.0, 20.0)],
+                ..Default::default()
+            })
+            .expect("decimal cache reproducer delta");
+        let report = relayout_now(&mut session);
+        assert!(!report.output_reused, "delta must trigger incremental relayout");
+        let leaf_after = session.output_rows()[6].rect_border[1];
+        assert_eq!(
+            leaf_after.to_bits(),
+            0x40d3_3333,
+            "leaf y must stay f32 6.6 after same-origin cache frame, got {leaf_after} ({:#x})",
+            leaf_after.to_bits()
+        );
+        let mut fresh = fresh_oracle_from_state(&session);
+        relayout_now(&mut fresh);
+        assert_eq!(
+            session.output_rows()[6].to_le_bytes(),
+            fresh.output_rows()[6].to_le_bytes(),
+            "leaf row must match fresh full oracle bit-exact"
+        );
+        assert_outputs_bit_exact(&session, &fresh, "decimal cache reproducer after delta");
     }
 
     // ---- M126: measure memo budgets / LRU ----
@@ -13344,7 +13475,7 @@ mod tests {
                 let text_run_count = session.text_run_count();
                 let run_id = rng.below(text_run_count);
                 let (text, advances) = m126_random_text(&mut rng);
-                let variant = rng.below(3);
+                let variant = rng.below(4);
                 session
                     .apply_delta(V2AbiDelta {
                         text_run_updates: vec![(
@@ -13366,7 +13497,7 @@ mod tests {
             } else if roll < 45 {
                 let next_id = session.text_run_count();
                 let (text, advances) = m126_random_text(&mut rng);
-                let variant = rng.below(3);
+                let variant = rng.below(4);
                 session
                     .apply_delta(V2AbiDelta {
                         text_run_count: Some(next_id + 1),
@@ -13404,13 +13535,15 @@ mod tests {
             h.node_count = session.node_count() as u32;
             h.style_count = session.style_count() as u32;
             h.text_run_count = session.text_run_count();
-            h.root_font_size = [8.0f32, 12.0, 16.0, 20.0, 24.0, 32.0][rng.below(6) as usize];
+            h.root_font_size =
+                [8.0f32, 12.0, 13.7, 16.0, 17.3, 20.0, 24.0, 32.0][rng.below(8) as usize];
             if rng.chance(1, 2) {
-                h.scroll_x = ((rng.below(21) as f32) - 10.0) * 0.5;
-                h.scroll_y = ((rng.below(21) as f32) - 10.0) * 0.5;
+                let scale = if rng.chance(1, 2) { 0.5 } else { 0.1 };
+                h.scroll_x = ((rng.below(21) as f32) - 10.0) * scale;
+                h.scroll_y = ((rng.below(21) as f32) - 10.0) * scale;
             }
             if rng.chance(1, 4) {
-                h.dpr = [0.5f32, 1.0, 1.5, 2.0][rng.below(4) as usize];
+                h.dpr = [0.5f32, 1.0, 1.1, 1.5, 2.0][rng.below(5) as usize];
             }
             let report = session.relayout(&h, &[]).expect("memo relayout valid");
             let text_rows = session
