@@ -566,10 +566,11 @@ function readObjectStyleInfo(style) {
   // 显式 static 时忽略 zIndex（CSS），flex/grid 项除外；缺 position 字段保持旧行为。
   const positionRaw = style.position !== undefined ? style.position : undefined;
   const positionStr = lowerString(positionRaw);
+  // 仅字符串 display 命中 flex/grid 关键字（数值 DISPLAY 枚举在 plain-object
+  // 路径上不计数，与基线 `FLEX_GRID_DISPLAYS.has(lowerString(display)||'')` 一致：
+  // lowerString(数值) === null 故从不命中；数值枚举只在 StyleRecord 路径生效）。
   const isFlexGridItem = style.isFlexItem === true || style.isGridItem === true
-    || (display === DISPLAY.FLEX || display === DISPLAY.INLINE_FLEX
-      || display === DISPLAY.GRID || display === DISPLAY.INLINE_GRID
-      || (typeof display === 'string' && FLEX_GRID_DISPLAYS.has(display.trim().toLowerCase())));
+    || (typeof display === 'string' && FLEX_GRID_DISPLAYS.has(display.trim().toLowerCase()));
   const effectiveZ = (positionStr === 'static' && !isFlexGridItem) ? 0 : zIndex;
 
   let opacityFormsContext = false;

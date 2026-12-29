@@ -8,6 +8,7 @@ import {
   multiplyTransforms, normalizeRect, offsetPointOf, screenToLocalPoint,
 } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { DISPLAY } from '../../src/air-contracts/style-contract.mjs';
 
 function makeScene() {
   const d = createVirtualDocument();
@@ -87,6 +88,26 @@ test('M21 readStyleInfo display/zIndex fast paths keep legacy semantics', () => 
   assert.equal(readStyleInfo({ transform: [2, 0, 0, 2, 0, 0] }).stackingContext, true);
   assert.equal(readStyleInfo({ transform: 'none' }).stackingContext, false);
   assert.equal(readStyleInfo({ transform: ' NONE ' }).stackingContext, false);
+});
+
+// P2-1 回归（review-m21-input r1）：plain-object 样式携带数值 DISPLAY 枚举时，
+// 基线口径从不把数值枚举算作 flex/grid 项（`lowerString(数值)===null`），故
+// static+zIndex 的 effectiveZ 必须为 0；仅字符串关键字与 isFlexItem/isGridItem
+// 标志才豁免。数值 DISPLAY.NONE 仍按旧口径判 displayNone（对照，勿误伤）。
+test('M21 readStyleInfo numeric DISPLAY enum does not count as flex/grid item (base parity)', () => {
+  for (const display of [DISPLAY.FLEX, DISPLAY.INLINE_FLEX, DISPLAY.GRID, DISPLAY.INLINE_GRID]) {
+    const info = readStyleInfo({ display, position: 'static', zIndex: 5 });
+    assert.equal(info.effectiveZ, 0, `numeric display ${display} with static must ignore zIndex`);
+    assert.equal(info.stackingContext, false, `numeric display ${display} must not form stacking context via zIndex`);
+  }
+  // String keyword keeps applying zIndex (fast path unchanged).
+  assert.equal(readStyleInfo({ display: 'flex', position: 'static', zIndex: 5 }).effectiveZ, 5);
+  assert.equal(readStyleInfo({ display: ' FLEX ', position: 'static', zIndex: 5 }).effectiveZ, 5);
+  assert.equal(readStyleInfo({ isFlexItem: true, display: 'block', position: 'static', zIndex: 5 }).effectiveZ, 5);
+  // Numeric enum neighbours keep legacy behaviour on this path.
+  assert.equal(readStyleInfo({ display: DISPLAY.NONE }).displayNone, true, 'numeric DISPLAY.NONE still honoured');
+  assert.equal(readStyleInfo({ display: DISPLAY.BLOCK, position: 'static', zIndex: 5 }).effectiveZ, 0);
+  assert.equal(readStyleInfo({ display: DISPLAY.FLEX, zIndex: 5 }).effectiveZ, 5, 'missing position field keeps legacy behaviour');
 });
 
 // --- hit-test: overflow 裁剪 + 定位祖先矩形只变换一次的等价场景 ---
