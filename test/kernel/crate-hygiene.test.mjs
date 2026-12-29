@@ -40,6 +40,7 @@ test('ported Rust files carry typora c8b2f04 PolyForm attribution header and cra
 
 test('kernel v2 ABI tests are LF-normalized', () => {
   const files = [
+    'm209-arena-zero-copy-input.test.mjs',
     'm522-line-output.test.mjs',
     'crate-hygiene.test.mjs',
     'v2-abi-exports.test.mjs',

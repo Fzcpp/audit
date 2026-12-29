@@ -46,8 +46,8 @@
 use crate::layout::CompiledStyle;
 use crate::style::{style_from_typed_words, TypedStyleError, TYPED_STYLE_STRIDE_WORDS};
 use crate::v2_tree::{
-    merge_touched_ranges, validate_and_build, V2OwnedTreeColumns, V2TreeError, V2TreeOptions,
-    V2ValidatedTree, V2_KNOWN_FLAGS_MASK, NONE_TEXT_RUN,
+    merge_touched_ranges, validate_and_build, V2OwnedTreeColumns, V2TreeColumns, V2TreeError,
+    V2TreeOptions, V2ValidatedTree, V2_KNOWN_FLAGS_MASK, NONE_TEXT_RUN,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -278,6 +278,69 @@ pub struct V2SessionDelta {
     pub text_run_count: Option<u32>,
 }
 
+/// 借用版增量输入（FFI 零拷贝路径）：节点列替换视图与扁平 style word 表直接借用输入切片，
+/// `style_update_words.len()` 必须等于 `style_update_ids.len() * 128`。
+///
+/// 语义与校验顺序与 [`V2SessionDelta`] 完全一致；唯一差别是 style 记录直接按 128 word
+/// 步长从借用切片解码，不构造逐条 `Vec<u32>` 中间副本。
+#[derive(Clone, Debug)]
+pub struct V2SessionDeltaView<'a> {
+    /// 整表替换节点列借用视图（可选）。
+    pub replace_tree: Option<V2TreeColumns<'a>>,
+    /// 逐行局部列补丁（顺序应用）。
+    pub node_patches: &'a [V2NodePatch],
+    /// 追加到行表末尾的新行（顺序应用）。
+    pub append_rows: &'a [V2NewRow],
+    /// 要删除的已有行（在补丁/追加之后解析）。
+    pub remove_rows: &'a [V2RowSelector],
+    /// style upsert id 列表。
+    pub style_update_ids: &'a [u32],
+    /// 扁平 128 word 记录表（长度 = `style_update_ids.len() * 128`）。
+    pub style_update_words: &'a [u32],
+    /// 新文本运行表行数；`None` 沿用当前值。
+    pub text_run_count: Option<u32>,
+}
+
+/// style upsert 来源抽象：所有权路径（`(id, Vec<u32>)`）与借用扁平路径共享同一提交核心。
+enum StyleUpdatesSource<'a> {
+    Pairs(&'a [(u32, &'a [u32])]),
+    Flat {
+        ids: &'a [u32],
+        words: &'a [u32],
+    },
+}
+
+impl<'a> StyleUpdatesSource<'a> {
+    fn len(&self) -> usize {
+        match self {
+            StyleUpdatesSource::Pairs(list) => list.len(),
+            StyleUpdatesSource::Flat { ids, .. } => ids.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> (u32, &'a [u32]) {
+        match self {
+            StyleUpdatesSource::Pairs(list) => list[index],
+            StyleUpdatesSource::Flat { ids, words } => {
+                let ids: &'a [u32] = ids;
+                let words: &'a [u32] = words;
+                let start = index * TYPED_STYLE_STRIDE_WORDS;
+                (ids[index], &words[start..start + TYPED_STYLE_STRIDE_WORDS])
+            }
+        }
+    }
+}
+
+/// 增量输入里的可选整表替换节点列来源（所有权或借用视图）。
+enum ColumnsReplacement<'a> {
+    Owned(V2OwnedTreeColumns),
+    Borrowed(V2TreeColumns<'a>),
+}
+
 // ---------------------------------------------------------------------------
 // Error
 // ---------------------------------------------------------------------------
@@ -299,6 +362,8 @@ pub enum V2SessionError {
     },
     /// style 表行数超出 u32 索引容量。
     TooManyStyles { count: usize },
+    /// 扁平 style word 表长度不是 128 word 步长的整数倍或与 `style_count` 不匹配。
+    StyleTableLengthMismatch { style_count: usize, words: usize },
     /// 节点带文本但 `text_run_id >= text_run_count`。
     TextRunIdOutOfRange {
         node: usize,
@@ -347,6 +412,10 @@ impl fmt::Display for V2SessionError {
             V2SessionError::TooManyStyles { count } => {
                 write!(f, "style_count {count} exceeds u32 index capacity")
             }
+            V2SessionError::StyleTableLengthMismatch { style_count, words } => write!(
+                f,
+                "flat style table has {words} words, expected {style_count} * {TYPED_STYLE_STRIDE_WORDS}"
+            ),
             V2SessionError::TextRunIdOutOfRange {
                 node,
                 text_run_id,
@@ -668,7 +737,52 @@ impl V2Session {
     /// 行级 diff：未变化行保持 `node_gen` / 对应 `style_gen` 原值（幂等全量提交不推进代次），
     /// 变化行推进代次并按 `pending_touched` 规则合并 touched 区间。
     pub fn set_full_tree(&mut self, input: V2SessionInput) -> Result<u64, V2SessionError> {
-        let style_count = input.styles.len();
+        let V2SessionInput {
+            columns,
+            styles,
+            text_run_count,
+        } = input;
+        let style_count = styles.len();
+        let records = styles.iter().map(|words| words.as_slice());
+        self.set_full_tree_records(columns, style_count, records, text_run_count)
+    }
+
+    /// 全量替换树与 typed StyleTable（借用列视图 + 扁平 128 word 步长 style 表）。
+    ///
+    /// FFI 零拷贝路径：逐条 style 记录直接从借用切片解码并写入会话自有 `style_raw_words`，
+    /// 不构造 `Vec<Vec<u32>>` 中间副本。校验顺序、原子性与 [`Self::set_full_tree`] 逐位一致。
+    pub fn set_full_tree_flat(
+        &mut self,
+        columns: &V2TreeColumns<'_>,
+        flat_style_words: &[u32],
+        text_run_count: u32,
+    ) -> Result<u64, V2SessionError> {
+        let style_count = flat_style_words.len() / TYPED_STYLE_STRIDE_WORDS;
+        if flat_style_words.len() % TYPED_STYLE_STRIDE_WORDS != 0 {
+            return Err(V2SessionError::StyleTableLengthMismatch {
+                style_count,
+                words: flat_style_words.len(),
+            });
+        }
+        let columns = V2OwnedTreeColumns::from_view(columns);
+        self.set_full_tree_records(
+            columns,
+            style_count,
+            flat_style_words.chunks_exact(TYPED_STYLE_STRIDE_WORDS),
+            text_run_count,
+        )
+    }
+
+    fn set_full_tree_records<'r, I>(
+        &mut self,
+        columns: V2OwnedTreeColumns,
+        style_count: usize,
+        style_records: I,
+        text_run_count: u32,
+    ) -> Result<u64, V2SessionError>
+    where
+        I: Iterator<Item = &'r [u32]>,
+    {
         if style_count > u32::MAX as usize {
             return Err(V2SessionError::TooManyStyles { count: style_count });
         }
@@ -679,7 +793,13 @@ impl V2Session {
         let mut cand_styles: Vec<CompiledStyle> = Vec::with_capacity(style_count);
         let mut cand_words: Vec<u32> = Vec::with_capacity(total_words);
         let mut cand_gen: Vec<u64> = Vec::with_capacity(style_count);
-        for (id, words) in input.styles.iter().enumerate() {
+        for (id, words) in style_records.enumerate() {
+            if id >= style_count {
+                return Err(V2SessionError::StyleTableLengthMismatch {
+                    style_count,
+                    words: (id + 1) * TYPED_STYLE_STRIDE_WORDS,
+                });
+            }
             let compiled = style_from_typed_words(words).map_err(|source| {
                 V2SessionError::StyleDecode {
                     style_id: id as u32,
@@ -701,20 +821,26 @@ impl V2Session {
             cand_styles.push(compiled);
             cand_gen.push(gen);
         }
+        if cand_styles.len() != style_count {
+            return Err(V2SessionError::StyleTableLengthMismatch {
+                style_count,
+                words: cand_styles.len() * TYPED_STYLE_STRIDE_WORDS,
+            });
+        }
 
-        let tree = validate_candidate(&input.columns, style_count, input.text_run_count)?;
-        let new_external_to_row = build_external_to_row(&input.columns);
+        let tree = validate_candidate(&columns, style_count, text_run_count)?;
+        let new_external_to_row = build_external_to_row(&columns);
         let forced = structural_dirty_mask(
             &self.columns,
             &self.external_to_row,
-            &input.columns,
+            &columns,
             &new_external_to_row,
         );
         let (node_gen, changed_rows) = compute_row_generations(
             &self.columns,
             &self.node_gen,
             &self.style_gen,
-            &input.columns,
+            &columns,
             &cand_gen,
             &forced,
         );
@@ -727,12 +853,12 @@ impl V2Session {
             &tree,
         )?;
 
-        let new_n = input.columns.parent_index.len();
+        let new_n = columns.parent_index.len();
         let mut row_output_gen = self.row_output_gen.clone();
         row_output_gen.resize(new_n, 0);
 
         // ---- Atomic commit: no fallible operations below this line ----
-        self.columns = input.columns;
+        self.columns = columns;
         self.tree = tree;
         self.node_gen = node_gen;
         self.row_output_gen = row_output_gen;
@@ -740,7 +866,7 @@ impl V2Session {
         self.styles = cand_styles;
         self.style_raw_words = cand_words;
         self.style_gen = cand_gen;
-        self.text_run_count = input.text_run_count;
+        self.text_run_count = text_run_count;
         self.pending_touched = pending_touched;
         self.session_generation += 1;
         Ok(self.session_generation)
@@ -1022,27 +1148,81 @@ impl V2Session {
     /// 完成全部构建与校验（详见 [`V2SessionDelta`] 文档的顺序）。任何失败返回 `Err` 且 `self`
     /// 逐位不变；全部通过后一次提交并重算变化行、`node_gen`、`pending_touched`。
     pub fn apply_delta(&mut self, delta: V2SessionDelta) -> Result<u64, V2SessionError> {
+        let V2SessionDelta {
+            replace_tree,
+            node_patches,
+            append_rows,
+            remove_rows,
+            style_updates,
+            text_run_count,
+        } = delta;
+        let style_pairs: Vec<(u32, &[u32])> = style_updates
+            .iter()
+            .map(|(style_id, words)| (*style_id, words.as_slice()))
+            .collect();
+        self.apply_delta_core(
+            replace_tree.map(ColumnsReplacement::Owned),
+            &node_patches,
+            &append_rows,
+            &remove_rows,
+            StyleUpdatesSource::Pairs(&style_pairs),
+            text_run_count,
+        )
+    }
+
+    /// 借用版增量提交（FFI 零拷贝路径）；语义与校验顺序与 [`Self::apply_delta`] 逐位一致。
+    pub fn apply_delta_view(&mut self, delta: V2SessionDeltaView<'_>) -> Result<u64, V2SessionError> {
+        let expected_words = delta
+            .style_update_ids
+            .len()
+            .checked_mul(TYPED_STYLE_STRIDE_WORDS);
+        if expected_words != Some(delta.style_update_words.len()) {
+            return Err(V2SessionError::StyleTableLengthMismatch {
+                style_count: delta.style_update_ids.len(),
+                words: delta.style_update_words.len(),
+            });
+        }
+        self.apply_delta_core(
+            delta.replace_tree.map(ColumnsReplacement::Borrowed),
+            delta.node_patches,
+            delta.append_rows,
+            delta.remove_rows,
+            StyleUpdatesSource::Flat {
+                ids: delta.style_update_ids,
+                words: delta.style_update_words,
+            },
+            delta.text_run_count,
+        )
+    }
+
+    fn apply_delta_core(
+        &mut self,
+        replace_tree: Option<ColumnsReplacement<'_>>,
+        node_patches: &[V2NodePatch],
+        append_rows: &[V2NewRow],
+        remove_rows: &[V2RowSelector],
+        style_updates: StyleUpdatesSource<'_>,
+        text_run_count: Option<u32>,
+    ) -> Result<u64, V2SessionError> {
         // 快路径准入：仅非结构、非样式表、非文本表行数变化的节点列补丁（空会话回退通用路径
         // 以保留 EmptyTree 等全量校验语义）。
         let patch_only = self.node_count() > 0
-            && delta.replace_tree.is_none()
-            && delta.append_rows.is_empty()
-            && delta.remove_rows.is_empty()
-            && delta.style_updates.is_empty()
-            && delta
-                .text_run_count
-                .map_or(true, |count| count == self.text_run_count)
-            && delta
-                .node_patches
+            && replace_tree.is_none()
+            && append_rows.is_empty()
+            && remove_rows.is_empty()
+            && style_updates.is_empty()
+            && text_run_count.map_or(true, |count| count == self.text_run_count)
+            && node_patches
                 .iter()
                 .all(|patch| patch.parent_index.is_none() && patch.external_node_id.is_none());
         if patch_only {
-            return self.apply_patch_only_delta(&delta.node_patches);
+            return self.apply_patch_only_delta(node_patches);
         }
 
         // ---- Candidate tree columns (local until commit) ----
-        let mut cand_cols = match delta.replace_tree {
-            Some(cols) => cols,
+        let mut cand_cols = match replace_tree {
+            Some(ColumnsReplacement::Owned(cols)) => cols,
+            Some(ColumnsReplacement::Borrowed(view)) => V2OwnedTreeColumns::from_view(&view),
             None => self.columns.clone(),
         };
         check_column_lengths(&cand_cols)?;
@@ -1051,7 +1231,7 @@ impl V2Session {
                 count: cand_cols.parent_index.len(),
             }));
         }
-        for patch in &delta.node_patches {
+        for patch in node_patches {
             let row = resolve_selector(&cand_cols, patch.selector)? as usize;
             if let Some(value) = patch.parent_index {
                 cand_cols.parent_index[row] = value;
@@ -1081,7 +1261,7 @@ impl V2Session {
                 cand_cols.external_node_id[row] = value;
             }
         }
-        for new_row in &delta.append_rows {
+        for new_row in append_rows {
             cand_cols.parent_index.push(new_row.parent_index);
             cand_cols.style_id.push(new_row.style_id);
             cand_cols.flags.push(new_row.flags);
@@ -1092,11 +1272,11 @@ impl V2Session {
             cand_cols.row_span.push(new_row.row_span);
             cand_cols.external_node_id.push(new_row.external_node_id);
         }
-        apply_removals(&mut cand_cols, &delta.remove_rows)?;
+        apply_removals(&mut cand_cols, remove_rows)?;
 
         // ---- Candidate style table (local until commit) ----
         // 无样式更新的增量不克隆已解码样式表（O(styles) CompiledStyle + 128-word 记录）。
-        let has_style_updates = !delta.style_updates.is_empty();
+        let has_style_updates = !style_updates.is_empty();
         let mut cand_styles = if has_style_updates {
             self.styles.clone()
         } else {
@@ -1113,17 +1293,18 @@ impl V2Session {
             Vec::new()
         };
         let old_style_len = self.styles.len();
-        for (style_id, words) in &delta.style_updates {
-            let id = *style_id as usize;
+        for index in 0..style_updates.len() {
+            let (style_id, words) = style_updates.get(index);
+            let id = style_id as usize;
             if id > cand_gen.len() {
                 return Err(V2SessionError::StyleUpdateOutOfRange {
-                    style_id: *style_id,
+                    style_id,
                     style_count: cand_gen.len(),
                 });
             }
             let compiled = style_from_typed_words(words).map_err(|source| {
                 V2SessionError::StyleDecode {
-                    style_id: *style_id,
+                    style_id,
                     source,
                 }
             })?;
@@ -1148,10 +1329,8 @@ impl V2Session {
         if has_style_updates {
             // Coalesce per-style generations within one atomic delta: multiple upserts of the
             // same style compare final committed words only (+1 max), matching set_full_tree.
-            let mut touched: Vec<usize> = delta
-                .style_updates
-                .iter()
-                .map(|(style_id, _)| *style_id as usize)
+            let mut touched: Vec<usize> = (0..style_updates.len())
+                .map(|index| style_updates.get(index).0 as usize)
                 .collect();
             touched.sort_unstable();
             touched.dedup();
@@ -1171,7 +1350,7 @@ impl V2Session {
             }
         }
 
-        let text_run_count = delta.text_run_count.unwrap_or(self.text_run_count);
+        let text_run_count = text_run_count.unwrap_or(self.text_run_count);
         let style_count = if has_style_updates {
             cand_styles.len()
         } else {

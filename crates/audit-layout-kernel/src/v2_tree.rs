@@ -215,6 +215,21 @@ impl V2OwnedTreeColumns {
     pub fn as_columns(&self) -> V2TreeColumns<'_> {
         V2TreeColumns::from_owned(self)
     }
+
+    /// 从借用列视图拷贝构造所有权容器（每列一次 `to_vec`，不含中间副本）。
+    pub fn from_view(columns: &V2TreeColumns<'_>) -> Self {
+        Self {
+            parent_index: columns.parent_index.to_vec(),
+            style_id: columns.style_id.to_vec(),
+            flags: columns.flags.to_vec(),
+            text_run_id: columns.text_run_id.to_vec(),
+            intrinsic_w: columns.intrinsic_w.to_vec(),
+            intrinsic_h: columns.intrinsic_h.to_vec(),
+            col_span: columns.col_span.to_vec(),
+            row_span: columns.row_span.to_vec(),
+            external_node_id: columns.external_node_id.to_vec(),
+        }
+    }
 }
 
 /// ABI v2 树校验错误。所有字段都足以定位出错的行号/列名，便于宿主对拍与报错。
