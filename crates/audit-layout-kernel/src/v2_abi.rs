@@ -76,7 +76,7 @@
 //! | 行表 `x/w/baseline_y/start/end/line_index` | `V2LayoutDriver` 真实 `LineBox`（直通） | 始终可用 |
 //! | 行表 `y/h` | 由本会话暂存文本度量的 `line_ascent/line_box_height`（缺省 `ascent/normal_line_height`）确定性计算 | 始终可用（`y = baseline_y - line_ascent`） |
 //! | `external_node_id` | 来自 `columns.external_node_id`（driver 回带） | 始终可用 |
-//! | `flags_out` | 节点 flags（display_none/fixed/pseudo/sticky/transform_cb）+ 行基线位 + 本模块确定性 clip 求解（clipped/fixed_clip_escaped）+ 伪盒 kind 位（[`V2_ABI_FLAG_PSEUDO_BEFORE/AFTER`]） | 逐行可用（ellipsis / transform pct 仍 pending） |
+//! | `flags_out` | 节点 flags（display_none/fixed/pseudo/sticky/transform_cb）+ 行基线位 + 本模块确定性 clip 求解（clipped/fixed_clip_escaped）+ 伪盒 kind 位（[`V2_ABI_FLAG_PSEUDO_BEFORE/AFTER`]）+ ellipsis 位（[`V2_ABI_FLAG_ELLIPSIS`]）+ transform pct 位（[`V2_ABI_FLAG_PCT_TRANSFORM`]） | 逐行可用（ellipsis / transform pct 标志已由本模块输出） |
 //! | `paint_order_key` | 由 typed StyleTable 的 z-index word + 已校验前序位置确定性计算 | 始终可用 |
 //! | `rect_margin` | 由 driver border box + typed StyleTable 四边 margin word 确定性计算（仅当四边均为 px/未设置） | 逐行可用；auto / % / em 等返回 `None` |
 //! | `clip_rect` + `FLAG_CLIPPED` / `FLAG_FIXED_CLIP_ESCAPED` | 由节点 overflow word + 可解 padding box（border width 全为 px/未设置）+ 视口 + fixed 逃逸语义确定性求解 | 逐行可用；祖先链任一 clip 盒不可解返回 `None` |
@@ -85,7 +85,7 @@
 //! | `sticky_index` / sticky 表 | 真实 `layout::positioning::solve_sticky_tree`（节点 flags/style `position:sticky` + inset 槽 + Header `scroll_x/y` 视口 + 最近祖先 content box 钳制），前序求解后按输出行映射 | 逐行可用；sticky 行经 `apply_sticky_rows` 回填 `rect_margin` 为位移后 margin box |
 //! | `clip_resolved` / resolved clip 几何表 | 真实 `layout::clip_resolve::resolve_clip_shape_for_box`（typed style word 111 `clipShapeRef` → `clipShapes` 侧表，1-based；`air_layout_set_clip_shapes` 注册 word 流） | 逐行可用；成功求解且非 `None` 形状写入可变长 word 表 |
 //! | 伪盒合成行 / 伪盒元数据表 | `layout::pseudo_box::synthesize_pseudo_rows`（`air_layout_set_pseudo_specs` 注册 `OriginPseudoSpecs`；展开为前序行交给真实引擎布局，输出 `FLAG_PSEUDO` + before/after 位，`air_layout_pseudo_ptr/count` 暴露 `(node_row, origin_row, pseudo_kind)`） | 存在伪规格时输出行数 = 展开行数；无规格时保持原始行序 |
-//! | `FLAG_ELLIPSIS` / `LINE_FLAG_ELLIPSIS` | 单行 nowrap/pre 文本行在 clipping 父盒溢出 + 样式链（side 表 `text-overflow`）声明 ellipsis + 省略号 advance 可测（side 表提示或 FontAsset `…` advance）时截断到父内容宽 | 逐行可用；无法实测省略号宽时 fail-safe 不截断不置位 |
+//! | `FLAG_ELLIPSIS` / `LINE_FLAG_ELLIPSIS` | 单行 nowrap/pre 文本行在 clipping 父盒溢出 + 样式链（side 表 `text-overflow`）声明 ellipsis + 省略号 advance 可测（side 表提示或 FontAsset `…` advance）时按扩展字素簇（UAX #29，同 `src/air-font/grapheme-break.mjs`）截断到父内容宽 | 逐行可用；无法实测省略号宽时 fail-safe 不截断不置位。**契约**：`LINE_FLAG_ELLIPSIS` 置位行的 `[start_char, end_char)` 末字符槽（`end_char - 1`）是保留给 `…`（U+2026）的虚拟占位槽，源前缀为 `[start_char, end_char - 1)`（可为空），末槽不消费源文本字符、`end_char` 之后仍可能有未显示源文本；消费方渲染 `源前缀 + "…"` |
 //! | `FLAG_PCT_TRANSFORM` / `transform_pct_flags` | side 表 `transform pct flags`（`TRANSFORM_PCT_MASK` 子集）直通 | 逐行可用；无侧表记录为 0 |
 //! | touched 行/区间、`row_output_gen`、`line_gen` | `V2Session::relayout_begin/mark_relayout_complete` 与按行行盒 diff | 始终可用（`relayout` 成功后） |
 //!
@@ -123,6 +123,7 @@ use crate::layout::font_run_bridge::{
     build_text_input as build_font_run_text_input, FontRunBridgeError, TextRunFontSpec,
     TextTransformMode, WhiteSpaceMode,
 };
+use crate::layout::grapheme::cluster_boundaries;
 use crate::layout::pseudo_box::{
     synthesize_pseudo_rows, OriginPseudoSpecs, PseudoBoxError, PseudoBoxSpec, PseudoInputRow,
     PSEUDO_KIND_AFTER, PSEUDO_KIND_BEFORE, PSEUDO_KIND_NONE,
@@ -320,7 +321,8 @@ pub const V2_ABI_FLAG_FIXED_CLIP_ESCAPED: u32 = FLAG_FIXED_CLIP_ESCAPED;
 pub const V2_ABI_LINE_FLAG_FIRST: u32 = LINE_FLAG_FIRST;
 /// 行表 `flags` bit1：节点末行。
 pub const V2_ABI_LINE_FLAG_LAST: u32 = LINE_FLAG_LAST;
-/// 行表 `flags` bit2：该行以省略号截断（落在节点末行）。
+/// 行表 `flags` bit2：该行以省略号截断（落在节点末行）。置位行的 `[start_char, end_char)`
+/// 末字符槽（`end_char - 1`）为 U+2026 `…` 的虚拟占位槽，源前缀是 `[start_char, end_char - 1)`。
 pub const V2_ABI_LINE_FLAG_ELLIPSIS: u32 = LINE_FLAG_ELLIPSIS;
 /// `sticky_index` 哨兵：非 sticky 行。
 pub const V2_ABI_STICKY_INDEX_NONE: i32 = RICH_STICKY_INDEX_NONE;
@@ -3383,7 +3385,8 @@ impl V2AbiSession {
 
         // text-overflow: ellipsis（CSS Text 3 §5.2 / 旧 JS 引擎同口径）：单行 nowrap/pre
         // 文本行在 clipping 父盒里溢出、样式链声明 ellipsis、且省略号 advance 可实测时，
-        // 取最长可容纳前缀 + `…`，把盒宽与末行宽截到父内容宽，并置节点/行省略号标志。
+        // 按扩展字素簇（UAX #29）取最长可容纳源前缀 + `…`，把盒宽与末行宽截到父内容宽，
+        // 并置节点/行省略号标志。字素簇边界保证组合记号 / VS / ZWJ 序列 / RI 对不被切半。
         let mut ellipsis_applied = vec![false; n];
         for row in 0..n {
             if !has_box[row] || line_counts[row] != 1 {
@@ -3454,15 +3457,31 @@ impl V2AbiSession {
             if chars.is_empty() || input.advances.len() != chars.len() {
                 continue;
             }
-            let mut best: Option<usize> = None;
+            // Truncate only at extended grapheme cluster boundaries (UAX #29, same
+            // segmentation as the shared JS `grapheme-break.mjs` helper): combining
+            // marks, variation selectors, ZWJ emoji sequences, regional indicator
+            // pairs and Hangul/Indic clusters are never cut in half. `best` is the
+            // scalar count of the kept source prefix (always a cluster boundary, and
+            // the final cluster is always dropped so the ellipsis replaces content).
+            let boundaries = cluster_boundaries(&chars);
+            let cluster_count = boundaries.len().saturating_sub(1);
+            let mut best: Option<usize> = if ellipsis_advance <= budget + 1e-3 {
+                Some(0)
+            } else {
+                None
+            };
             let mut prefix = 0.0f32;
-            for kept in 0..chars.len() {
-                if kept > 0 {
-                    prefix += finite_non_negative(input.advances[kept - 1]);
+            for cluster_index in 0..cluster_count.saturating_sub(1) {
+                let start = boundaries[cluster_index];
+                let end = boundaries[cluster_index + 1];
+                let mut cluster_width = 0.0f32;
+                for advance in &input.advances[start..end] {
+                    cluster_width += finite_non_negative(*advance);
                 }
-                if prefix + ellipsis_advance <= budget + 1e-3 {
-                    best = Some(kept);
-                } else if kept > 0 {
+                if prefix + cluster_width + ellipsis_advance <= budget + 1e-3 {
+                    prefix += cluster_width;
+                    best = Some(end);
+                } else {
                     break;
                 }
             }
@@ -3471,6 +3490,11 @@ impl V2AbiSession {
             let slot = line_starts[row] as usize;
             if let Some(line) = lines.get_mut(slot) {
                 line.w = finite_non_negative(budget);
+                // Line box contract: `[start_char, end_char)` is the kept source prefix
+                // plus one reserved trailing slot (`end_char - 1`) for the rendered
+                // U+2026 ellipsis. The reserved slot does not consume a source scalar;
+                // consumers render `source[start_char..end_char - 1] + "…"` (the kept
+                // prefix may be empty, in which case `end_char - start_char == 1`).
                 line.end_char = line
                     .start_char
                     .saturating_add(kept as u32)
@@ -9364,6 +9388,34 @@ mod tests {
         out
     }
 
+    fn ellipsis_session(text: &str, advances: &[f32], root_width: f32) -> V2AbiSession {
+        use crate::layout::side_tables::{
+            SIDE_FIELD_TEXT_OVERFLOW, SIDE_TEXT_OVERFLOW_ELLIPSIS,
+        };
+        let mut root = auto_block();
+        set_width(&mut root, root_width);
+        set_enum_word(&mut root, TYPED_STYLE_WORD_OVERFLOW, &TYPED_STYLE_OVERFLOW_KEYWORDS, "hidden");
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_enum_word(&mut text_style, TYPED_STYLE_WORD_WHITE_SPACE, &TYPED_STYLE_WHITE_SPACE_KEYWORDS, "nowrap");
+        let styles = vec![root, text_style];
+        let specs = [spec(-1, 0, 100), text_spec(0, 1, 101)];
+        let mut session = build_session_with(
+            styles,
+            &specs,
+            &[(0, run_advances(text, advances))],
+            1,
+            (300.0, 200.0),
+        );
+        let stream = side_stream_abi(&[(
+            1,
+            vec![(SIDE_FIELD_TEXT_OVERFLOW, vec![SIDE_TEXT_OVERFLOW_ELLIPSIS, 10.0f32.to_bits()])],
+        )]);
+        session.set_side_tables_words(&stream).expect("side tables accepted");
+        relayout_now(&mut session);
+        session
+    }
+
     fn set_line_height_px_test(target: &mut [u32], value: f32) {
         target[TYPED_STYLE_WORD_LINE_HEIGHT_KIND] =
             crate::style::TYPED_STYLE_LINE_HEIGHT_KIND_PX;
@@ -9507,6 +9559,113 @@ mod tests {
             rows[1].rect_border,
             [child[0] - 5.0, child[1], child[2] + 12.0, child[3]]
         );
+    }
+
+    #[test]
+    fn m2_inline_wrapper_left_chrome_follows_first_content_across_wrap() {
+        let mut root = words();
+        set_display(&mut root, "block");
+        set_width(&mut root, 24.0);
+        set_line_height_px_test(&mut root, 20.0);
+        let mut wrapper = words();
+        set_display(&mut wrapper, "inline");
+        set_padding(&mut wrapper, 0.0, 0.0, 0.0, 5.0);
+        set_line_height_px_test(&mut wrapper, 20.0);
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_line_height_px_test(&mut text_style, 20.0);
+        let styles = vec![root, wrapper, text_style];
+        let specs = [
+            spec(-1, 0, 100),
+            text_spec(0, 2, 101),
+            spec(0, 1, 102),
+            text_spec(2, 2, 103),
+        ];
+        let mut session = build_session_with(
+            styles,
+            &specs,
+            &[
+                (0, run_advances("\u{7532}", &[10.0])),
+                (1, run_advances("\u{4e59}\u{4e19}", &[10.0, 3.0])),
+            ],
+            2,
+            (300.0, 200.0),
+        );
+        session
+            .apply_delta(V2AbiDelta {
+                node_patches: vec![V2NodePatch::at_row(3).with_text_run_id(1)],
+                ..Default::default()
+            })
+            .expect("row 3 text run id patch");
+        relayout_now(&mut session);
+        let rows = session.output_rows();
+        let lines = session.output_lines();
+        let leading: Vec<_> = lines.iter().filter(|line| line.node_row == 1).collect();
+        let wrapped: Vec<_> = lines.iter().filter(|line| line.node_row == 3).collect();
+        assert_eq!(leading.len(), 1);
+        assert_eq!(wrapped.len(), 1);
+        assert_close(leading[0].x, 0.0, "leading run starts at line origin");
+        assert_close(leading[0].w, 10.0, "leading run width");
+        // Root width 24: leading 10 + left chrome 5 + first wrapper glyph 10 does not
+        // fit, so the wrapper content wraps as a unit carrying the left chrome with it.
+        assert_close(wrapped[0].x, 5.0, "wrapped wrapper content keeps left chrome");
+        assert_close(wrapped[0].w, 13.0, "wrapped content width");
+        assert_eq!((wrapped[0].start_char, wrapped[0].end_char), (0, 2));
+        assert_close(rows[3].rect_border[0], 5.0, "wrapped text x");
+        assert_eq!(rows[2].rect_content, rows[3].rect_border);
+        assert_close(rows[2].rect_border[0], 0.0, "wrapper border includes left chrome");
+        assert_close(rows[2].rect_border[2], 18.0, "wrapper width = 13 + left chrome 5");
+        assert_close(
+            rows[0].rect_border[3],
+            rows[2].rect_border[1] + rows[2].rect_border[3],
+            "two lines: leading line plus wrapper line",
+        );
+    }
+
+    #[test]
+    fn m2_inline_wrapper_right_chrome_does_not_create_orphan_line() {
+        let mut root = words();
+        set_display(&mut root, "block");
+        set_width(&mut root, 15.0);
+        set_line_height_px_test(&mut root, 20.0);
+        let mut wrapper = words();
+        set_display(&mut wrapper, "inline");
+        set_padding(&mut wrapper, 0.0, 6.0, 0.0, 4.0);
+        set_border(&mut wrapper, 0.0, 1.0, 0.0, 1.0);
+        set_line_height_px_test(&mut wrapper, 20.0);
+        let mut text_style = words();
+        set_display(&mut text_style, "inline-block");
+        set_line_height_px_test(&mut text_style, 20.0);
+        let styles = vec![root, wrapper, text_style];
+        let specs = [spec(-1, 0, 100), spec(0, 1, 101), text_spec(1, 2, 102)];
+        let mut session = build_session_with(
+            styles,
+            &specs,
+            &[(0, run_advances("\u{4e00}\u{4e8c}\u{4e09}", &[10.0, 10.0, 10.0]))],
+            1,
+            (300.0, 200.0),
+        );
+        relayout_now(&mut session);
+        let rows = session.output_rows();
+        let lines = session.output_lines();
+        assert_eq!(lines.len(), 3, "three wrapped text lines, no chrome-only line");
+        assert_close(lines[0].x, 5.0, "first line starts after left chrome");
+        assert_close(lines[0].w, 10.0, "first line content width");
+        assert_close(lines[1].x, 0.0, "middle line starts at content edge");
+        assert_close(lines[2].x, 0.0, "last line starts at content edge");
+        assert_close(lines[2].w, 10.0, "last line content width");
+        // An orphan right-chrome item would wrap onto a fourth line and make the root
+        // block taller than the 3-line text box; the right chrome must ride the last
+        // content item instead.
+        assert_close(
+            rows[0].rect_border[3],
+            rows[2].rect_border[3],
+            "root height equals 3-line text box (no orphan chrome line)",
+        );
+        assert_eq!(rows[1].rect_content, rows[2].rect_border);
+        assert_close(rows[1].rect_border[0], -5.0, "wrapper border includes left chrome");
+        assert_close(rows[1].rect_border[2], 27.0, "wrapper width = content 15 + chrome 12");
+        assert_close(rows[1].rect_border[3], rows[2].rect_border[3], "wrapper height = content");
     }
 
     #[test]
@@ -9680,6 +9839,58 @@ mod tests {
         session.set_side_tables_words(&stream).expect("side tables accepted");
         relayout_now(&mut session);
         assert_eq!(session.output_rows()[1].flags_out & V2_ABI_FLAG_ELLIPSIS, 0);
+    }
+
+    #[test]
+    fn m2_ellipsis_truncates_at_grapheme_cluster_boundaries() {
+        // Combining mark: "a\u{0301}b" = clusters [a+acute (12px)], [b (10px)].
+        // Budget 20 with a 10px ellipsis cannot fit the first cluster (12 + 10 > 20),
+        // so only "…" fits (end_char 1). Scalar truncation would have kept the bare
+        // "a" (end_char 2) and split the combining mark onto the dropped suffix.
+        let text = "a\u{0301}b";
+        let session = ellipsis_session(text, &[10.0, 2.0, 10.0], 20.0);
+        let lines = session.output_lines();
+        assert_eq!(lines.len(), 1);
+        let chars: Vec<char> = text.chars().collect();
+        let prefix: String = chars
+            [lines[0].start_char as usize..(lines[0].end_char - 1) as usize]
+            .iter()
+            .collect();
+        assert_eq!(prefix, "", "only ellipsis fits; kept prefix is empty");
+        assert_eq!((lines[0].start_char, lines[0].end_char), (0, 1));
+        assert_ne!(lines[0].flags & V2_ABI_LINE_FLAG_ELLIPSIS, 0);
+        assert_ne!(session.output_rows()[1].flags_out & V2_ABI_FLAG_ELLIPSIS, 0);
+        assert_close(lines[0].w, 20.0, "clamped to parent content width");
+
+        // "a\u{0301}bc" keeps the complete first cluster: source prefix is
+        // [start_char, end_char - 1) = "a\u{0301}" (2 scalars + 1 virtual slot).
+        let text = "a\u{0301}bc";
+        let session = ellipsis_session(text, &[10.0, 2.0, 10.0, 10.0], 30.0);
+        let lines = session.output_lines();
+        assert_eq!(lines.len(), 1);
+        let chars: Vec<char> = text.chars().collect();
+        let prefix: String = chars
+            [lines[0].start_char as usize..(lines[0].end_char - 1) as usize]
+            .iter()
+            .collect();
+        assert_eq!(prefix, "a\u{0301}", "kept prefix ends at a cluster boundary");
+        assert_eq!((lines[0].start_char, lines[0].end_char), (0, 3));
+        assert_ne!(lines[0].flags & V2_ABI_LINE_FLAG_ELLIPSIS, 0);
+
+        // ZWJ emoji: family sequence is one 5-scalar cluster; budget 14 cannot fit
+        // cluster + ellipsis (12 + 10 > 14), and scalar truncation must not split it.
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}x";
+        let session = ellipsis_session(family, &[4.0, 0.0, 4.0, 0.0, 4.0, 5.0], 14.0);
+        let lines = session.output_lines();
+        assert_eq!((lines[0].start_char, lines[0].end_char), (0, 1));
+        assert_ne!(lines[0].flags & V2_ABI_LINE_FLAG_ELLIPSIS, 0);
+
+        // Regional indicator pair: one 2-scalar cluster (20px); budget 16 cannot fit it
+        // with the ellipsis and must not keep a lone half-flag scalar.
+        let session = ellipsis_session("\u{1f1e8}\u{1f1f3}x", &[10.0, 10.0, 10.0], 16.0);
+        let lines = session.output_lines();
+        assert_eq!((lines[0].start_char, lines[0].end_char), (0, 1));
+        assert_ne!(lines[0].flags & V2_ABI_LINE_FLAG_ELLIPSIS, 0);
     }
 
     #[test]

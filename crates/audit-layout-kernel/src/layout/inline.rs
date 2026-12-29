@@ -266,31 +266,31 @@ pub(super) struct InlineItem {
     pub(super) force_break: bool,
 }
 
-/// 行内包装盒的水平 chrome（内边距 + 边框）占位项：只推进游标、不发盒、不撑行高，
-/// 让 wrapper 的水平 padding/border 参与同一行内流的宽度与折行计算。
-fn inline_chrome_item(width: f32) -> InlineItem {
-    InlineItem {
-        first: None,
-        index: None,
-        is_space: false,
-        width: finite_nonneg(width),
-        ascent: 0.0,
-        descent: 0.0,
-        line_metrics: Some((0.0, 0.0)),
-        margin_left: 0.0,
-        margin_right: 0.0,
-        margin_top: 0.0,
-        margin_bottom: 0.0,
-        valign: String::new(),
-        valign_kind: VALIGN_BASELINE,
-        valign_raise: 0.0,
-        valign_offset: 0.0,
-        is_text: false,
-        run: None,
-        start: 0,
-        end: 0,
-        space: false,
-        force_break: false,
+/// 行内包装盒的水平 chrome（内边距 + 边框）折叠进首/末真实内容项的左右外边距：
+/// 左 chrome 跟随首个内容片段、右 chrome 跟随末个内容片段，换行时不会与内容分离
+/// （CSS 2.1 §9.4.2 inline 分片）。
+fn fold_wrapper_chrome(items: &mut [InlineItem], chrome_left: f32, chrome_right: f32) {
+    if items.is_empty() {
+        return;
+    }
+    let chrome_left = finite_nonneg(chrome_left);
+    let chrome_right = finite_nonneg(chrome_right);
+    if chrome_left > 0.0 {
+        // 折叠空白与强制换行项在行首可能被裁掉/单独置位，优先挂到真实内容项；
+        // 纯空白/纯 <br> 内容退回首项保持原有宽度推进。
+        if let Some(first) = items.iter_mut().find(|item| !item.space && !item.force_break) {
+            first.margin_left = finite_or_zero(first.margin_left) + chrome_left;
+        } else {
+            items[0].margin_left = finite_or_zero(items[0].margin_left) + chrome_left;
+        }
+    }
+    if chrome_right > 0.0 {
+        if let Some(last) = items.iter_mut().rev().find(|item| !item.space && !item.force_break) {
+            last.margin_right = finite_or_zero(last.margin_right) + chrome_right;
+        } else {
+            let last = items.len() - 1;
+            items[last].margin_right = finite_or_zero(items[last].margin_right) + chrome_right;
+        }
     }
 }
 
@@ -1606,14 +1606,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         items, flow_owners, wrappers, depth + 1,
                     );
                     if got && items.len() > content_start && items.len() > before_items {
-                        // Inline box chrome: left padding/border precedes the first fragment
-                        // item, right padding/border follows the last fragment item.
-                        if chrome_left > 0.0 {
-                            items.insert(content_start, inline_chrome_item(chrome_left));
-                        }
-                        if chrome_right > 0.0 {
-                            items.push(inline_chrome_item(chrome_right));
-                        }
+                        // Inline box horizontal chrome stays bound to the first/last real
+                        // content item across line breaks (folded into their margins).
+                        let content_end = items.len();
+                        fold_wrapper_chrome(&mut items[content_start..content_end], chrome_left, chrome_right);
                         pushed_any = true;
                         continue;
                     }
@@ -2154,10 +2150,13 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                         .and_then(|slot| slot.as_ref())
                         .map(|entry| entry.lines.clone())
                         .unwrap_or_default();
-                    // Wrapper horizontal padding/border accumulates around the flattened child
-                    // bounds (the horizontal chrome also advanced the inline flow); vertical
-                    // padding/border on non-replaced inlines is visual overflow only
-                    // (CSS 2.1 §9.4.2 / §10.8.1) and does not expand the reported box.
+                    // Wrapper horizontal padding/border is folded into the first/last content
+                    // item margins during flow collection (it tracks line fragments and
+                    // advances the flow); the wrapper border box expands the child union by
+                    // its own padding+border once. Vertical padding/border on non-replaced
+                    // inlines is visual overflow only (CSS 2.1 §9.4.2 / §10.8.1) and does not
+                    // expand the reported box. For multi-line wrappers the box remains a
+                    // single union expansion (not per-fragment padding).
                     let wrapper_style = self.style_of(wrapper);
                     let wrapper_font = if crate::layout::WASM_BODY3_FAST {
                         self.font_size_for(wrapper_style, font_size)

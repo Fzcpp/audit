@@ -78,6 +78,7 @@ mod engine;
 mod flex;
 pub(crate) mod font_advance;
 pub(crate) mod font_run_bridge;
+pub(crate) mod grapheme;
 mod grid;
 pub(crate) mod numparse;
 pub(crate) mod rich_output;
