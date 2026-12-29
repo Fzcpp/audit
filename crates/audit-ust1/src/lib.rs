@@ -1,0 +1,30 @@
+//! audit-ust1 — UST1 unified side-table binary codec (M112 Stage 0).
+//!
+//! Dependency-free, wasm-compatible implementation of the UST1 stream:
+//! 16-word header, 12-entry table directory, 12 canonical side tables,
+//! validated UTF-8 string pool, FNV-1a checksum, strict fail-closed
+//! decode/validate and deterministic canonical sort/dedup.
+//!
+//! See `README.md` for the complete binary layout and field order.
+
+#![forbid(unsafe_code)]
+
+mod canonical;
+pub mod checksum;
+pub mod codec;
+pub mod constants;
+pub mod decode;
+pub mod encode;
+pub mod error;
+pub mod types;
+pub mod validate;
+
+pub use canonical::canonicalize;
+pub use checksum::{compute_checksum, fnv1a32, update_checksum};
+pub use codec::{encode_row_words, SideRowRef};
+pub use constants::*;
+pub use decode::{decode, decode_clearable, decode_with_header, validate_bytes};
+pub use encode::{encode, encode_canonical};
+pub use error::Ust1Error;
+pub use types::*;
+pub use validate::validate_document;

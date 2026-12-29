@@ -1,0 +1,19 @@
+[package]
+name = "audit-ust1"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Audit UST1 unified side-table binary codec (M112 Stage 0): canonical layout, strict fail-closed decode/validate, deterministic canonical sort/dedup"
+
+[workspace]
+
+[lib]
+name = "audit_ust1"
+crate-type = ["rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
