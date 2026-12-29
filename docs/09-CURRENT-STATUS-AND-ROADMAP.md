@@ -160,8 +160,6 @@ M1503/M1505 的 JS 语义已由 PR #262 移植进 Rust 主线并经 #268 硬切�
 ---
 
 > 本文回答三个问题：**当前主干真实做完了什么（真实落盘可核对）**、**当前所处的阶段（用户授权的持续自治高并行推进阶段，ADR-023）与 MS1 六道验收闸的历史/工具定位**、**下一阶段持续推进的方向与未通过的整体硬门**。
-
-> 本文回答三个问题：**当前主干真实做完了什么（真实落盘可核对）**、**当前所处的阶段（用户授权的持续自治高并行推进阶段，ADR-023）与 MS1 六道验收闸的历史/工具定位**、**下一阶段持续推进的方向与未通过的整体硬门**。
 >
 > 所有定量证据均可在 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) 找到对应来源 JSON/MD 与适用边界；操作步骤见 [`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；硬门与里程碑规则以 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)、[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 和 [`DECISIONS.md`](DECISIONS.md)（ADR-001～ADR-023，含 ADR-021 Rust 自有化、ADR-022 开源公开仓与 `audit-lab` 接入总站、ADR-023 持续自治推进授权）为准。
 >
