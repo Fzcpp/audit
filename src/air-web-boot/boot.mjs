@@ -188,7 +188,12 @@
  * combined. An explicitly requested URL asset that fails to fetch or yields
  * no bytes fails closed with `AIR_WEB_BOOT_FONT_ASSET_LOAD_FAILED` (never a
  * silent fallback to shaper or 0.5em guessed metrics). With no FontAsset
- * option the boot path is unchanged.
+ * option the boot path is unchanged. A FontAsset-only boot (M154: resolved
+ * `fontAsset`/`fontAssets` metrics and no raw `fontBytes`/`fontFaces`/
+ * `fontFamilies` face for a shaper to open) needs no `shaperWasmBytes` /
+ * `options.shaper`, matching the font-engine contract; with neither a
+ * shaper, the unified core, nor FontAsset metrics, init still fails closed
+ * with `SHAPER_REQUIRED`.
  *
  * Document images and inline SVG resources (M566):
  *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
@@ -656,6 +661,36 @@ function validateFontAssetsOptionValue(value) {
     CODES.INVALID_OPTIONS,
     'createAirGameBoot: options.fontAssets must be a family -> asset map, Map, array of FontAssets/FAF1 bytes, or a single FontAsset',
   );
+}
+
+// M154: whether a resolved FontAsset value actually carries metrics for the
+// shaper gate. Factory validation already rejected shapes that can never be
+// a FontAsset; this only distinguishes present metrics from empty slots
+// (empty bytes / `[]` / `{}` / empty Map), which must not exempt a boot
+// from the shaper requirement. Deep FAF1 validation stays with the
+// font-engine, so a non-empty but invalid asset still fails closed there.
+function hasFontAssetMetricsValue(value) {
+  if (value === null || value === undefined) return false;
+  if (isFontAssetBytesLike(value)) return value.byteLength > 0;
+  if (Array.isArray(value)) return value.length > 0 && value.some((entry) => hasFontAssetMetricsValue(entry));
+  if (typeof Map !== 'undefined' && value instanceof Map) {
+    if (value.size === 0) return false;
+    for (const entry of value.values()) {
+      if (hasFontAssetMetricsValue(entry)) return true;
+    }
+    return false;
+  }
+  if (isFontAssetDescriptorLike(value)) {
+    const inner = value.asset !== undefined ? value.asset
+      : (value.fontAsset !== undefined ? value.fontAsset : value.bytes);
+    return hasFontAssetMetricsValue(inner);
+  }
+  if (isFontAssetObjectLike(value) && (value.codePoints !== undefined || value.advances !== undefined)) return true;
+  if (isFontAssetObjectLike(value)) {
+    const keys = Object.keys(value);
+    return keys.length > 0 && keys.some((key) => hasFontAssetMetricsValue(value[key]));
+  }
+  return false;
 }
 
 // `loader.fetchBytes` passes Response-like results through unchanged (global
@@ -7338,8 +7373,21 @@ export function createAirGameBoot(input = {}) {
     // 12. AIR1 runtime assembly
     const createAssemblyFn = typeof deps.createAssembly === 'function' ? deps.createAssembly : createAir1RuntimeAssembly;
     const usingRealAssembly = createAssemblyFn === createAir1RuntimeAssembly;
-    if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper && !cfg.coreEnabled) {
-      throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: shaperWasmBytes (audit_font_shaper.wasm) or options.shaper is required for the AIR1 runtime assembly', {});
+    // M154: a FontAsset-only boot needs no wasm shaper. The assembly
+    // font-engine already allows exactly that shape (`fontAssetMode &&
+    // !opensRawFaces`: baked FAF1 metrics, no raw face opened in a shaper),
+    // so mirror it here on the resolved (post-URL-fetch) assets. Raw-face
+    // options (`fontBytes` / `fontFaces` / `fontFamilies`) still need a
+    // shaper (or the core), and with neither shaper, core, nor FontAsset
+    // metrics the boot fails closed below instead of delegating a boot
+    // configuration mistake to a downstream assembly failure.
+    const opensRawFaces = (options.fontBytes !== undefined && options.fontBytes !== null)
+      || (options.fontFaces !== undefined && options.fontFaces !== null)
+      || (options.fontFamilies !== undefined && options.fontFamilies !== null);
+    const fontAssetOnlyMetrics = !opensRawFaces
+      && (hasFontAssetMetricsValue(resolvedFontAsset) || hasFontAssetMetricsValue(resolvedFontAssets));
+    if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper && !cfg.coreEnabled && !fontAssetOnlyMetrics) {
+      throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: shaperWasmBytes (audit_font_shaper.wasm), options.shaper, a FontAsset (options.fontAsset/options.fontAssets or their URL forms), or the unified core is required for the AIR1 runtime assembly', {});
     }
     // M129 unified core (opt-in): resolve/fetch `audit_core.wasm` through the
     // same candidate + M109 br-fallback discipline as the layout kernel,
