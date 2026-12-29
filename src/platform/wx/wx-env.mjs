@@ -693,7 +693,16 @@ class ShimFileSystem {
     if (this._packageFiles.has(np)) return { found: true, value: null, inPackage: true, packageOnly: true };
     return { found: false };
   }
+  // M77 hot path: the manager object is built once and reused. Callers
+  // hammer getFileSystemManager() per I/O op (e.g. wx-entry readSyncBytes
+  // per package file); rebuilding ~26 closures per call dominated FS
+  // latency. Identity is stable and all state lives on `self` (the env's
+  // ShimFileSystem), so reuse is transparent. Methods close over `self`
+  // captured at first build — same isolation as before.
+  _manager = null;
+
   getFileSystemManager() {
+    if (this._manager) return this._manager;
     const self = this;
     const env = this._env;
     const callbacks = (opts, api) => {
@@ -867,7 +876,7 @@ class ShimFileSystem {
       self._addParentDirs(normalizePath(saved));
       return saved;
     };
-    return {
+    const managerOf = {
       readFile(opts) {
         const o = isPlainObject(opts) ? opts : {};
         const cb = callbacks(o, 'readFile');
@@ -1165,6 +1174,8 @@ class ShimFileSystem {
         return { size, digest: '' };
       },
     };
+    this._manager = managerOf;
+    return this._manager;
   }
   // 供 wx-env 内部解析图片/子包文件时查询
   hasFile(p) { return this._lookup(normalizePath(p)).found; }
@@ -1193,65 +1204,115 @@ function copyBytes(v) {
   return out;
 }
 
+// M77 hot path: module-level base64 decode LUT (charCode -> sextet, -1 for
+// padding/whitespace-skipped chars, -2 for '=').
+const B64_LUT = (() => {
+  const lut = new Int8Array(128).fill(-1);
+  const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  for (let i = 0; i < alpha.length; i += 1) lut[alpha.charCodeAt(i)] = i;
+  lut[0x3d] = -2; // '='
+  return lut;
+})();
+
 function stringToBytes(s, encoding) {
   const enc = encoding === 'base64' ? 'base64' : 'utf8';
   if (enc === 'base64') {
     // 纯 JS base64 解码（不依赖宿主 TextDecoder/btoa）。
-    const clean = String(s).replace(/\s+/g, '');
-    const lut = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    const out = [];
+    // M77 hot path: single-pass LUT decode. Byte-identical to the previous
+    // strip-whitespace + indexOf scan: whitespace chars are skipped,
+    // unknown/non-ASCII chars are skipped (-1), '=' terminates the stream.
+    const str = String(s);
+    // Upper bound: 3 output bytes per 4 sextets; one pass exactly sized.
+    const out = new Uint8Array((str.length * 3) >> 2);
+    let n = 0;
     let val = 0; let bits = 0;
-    for (let i = 0; i < clean.length; i += 1) {
-      const ch = clean[i];
-      if (ch === '=') break;
-      const idx = lut.indexOf(ch);
+    for (let i = 0; i < str.length; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 128) continue;
+      const idx = B64_LUT[code];
+      if (idx === -2) break;
       if (idx < 0) continue;
       val = (val << 6) | idx; bits += 6;
-      if (bits >= 8) { bits -= 8; out.push((val >> bits) & 0xff); }
+      if (bits >= 8) { bits -= 8; out[n] = (val >> bits) & 0xff; n += 1; }
     }
-    return Uint8Array.from(out);
+    return n === out.length ? out : out.subarray(0, n);
   }
   // utf8 编码（纯 JS，codePoint 迭代）。
-  const out = [];
-  for (const ch of String(s)) {
-    const cp = ch.codePointAt(0);
-    if (cp < 0x80) out.push(cp);
-    else if (cp < 0x800) { out.push(0xc0 | (cp >> 6), 0x80 | (cp & 63)); }
-    else if (cp < 0x10000) { out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); }
-    else { out.push(0xf0 | (cp >> 12), 0x80 | ((cp >> 10) & 63), 0x80 | ((cp >> 4) & 63), 0x80 | (cp & 63)); }
+  // M77 hot path: direct pre-sized writes instead of a growing JS-number
+  // array + Uint8Array.from gap. All-ASCII fast path (the overwhelmingly
+  // common shim string) returns an exact-sized copy with no slicing waste.
+  // Non-ASCII path over-allocates (worst case 3 bytes/char for BMP) then
+  // slices to the true byte count; codePoint semantics (including lone
+  // surrogates) are unchanged.
+  const str = String(s);
+  let ascii = true;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str.charCodeAt(i) >= 0x80) { ascii = false; break; }
   }
-  return Uint8Array.from(out);
+  if (ascii) {
+    const out = new Uint8Array(str.length);
+    for (let i = 0; i < str.length; i += 1) out[i] = str.charCodeAt(i);
+    return out;
+  }
+  const out = new Uint8Array(str.length * 3);
+  let n = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    let cp = str.codePointAt(i);
+    if (cp > 0xffff) i += 1; // consume the low surrogate too
+    if (cp < 0x80) out[n++] = cp;
+    else if (cp < 0x800) { out[n++] = 0xc0 | (cp >> 6); out[n++] = 0x80 | (cp & 63); }
+    else if (cp < 0x10000) { out[n++] = 0xe0 | (cp >> 12); out[n++] = 0x80 | ((cp >> 6) & 63); out[n++] = 0x80 | (cp & 63); }
+    else { out[n++] = 0xf0 | (cp >> 12); out[n++] = 0x80 | ((cp >> 10) & 63); out[n++] = 0x80 | ((cp >> 4) & 63); out[n++] = 0x80 | (cp & 63); }
+  }
+  return n === out.length ? out : out.subarray(0, n);
 }
 
 function bytesToString(bytes, encoding) {
   const enc = encoding === 'base64' ? 'base64' : 'utf8';
   if (enc === 'base64') {
     const lut = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-    let out = '';
+    // M77 hot path: collect 4-char groups in an array, join once, instead
+    // of repeated += rope growth. Group math is unchanged.
+    const parts = [];
     for (let i = 0; i < bytes.length; i += 3) {
       const a = bytes[i]; const b = i + 1 < bytes.length ? bytes[i + 1] : 0; const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
-      out += lut[a >> 2];
-      out += lut[((a & 3) << 4) | (b >> 4)];
-      out += i + 1 < bytes.length ? lut[((b & 15) << 2) | (c >> 2)] : '=';
-      out += i + 2 < bytes.length ? lut[(c & 15) | (a & 3)] : '=';
+      parts.push(
+        lut[a >> 2],
+        lut[((a & 3) << 4) | (b >> 4)],
+        i + 1 < bytes.length ? lut[((b & 15) << 2) | (c >> 2)] : '=',
+        i + 2 < bytes.length ? lut[(c & 15) | (a & 3)] : '=',
+      );
     }
-    return out;
+    return parts.join('');
   }
-  let out = '';
+  // M77 hot path: accumulate code units in a plain array and build the
+  // string in bounded chunks with String.fromCharCode(...chunk) instead of
+  // repeated += concatenation. Chunking (8192 units) keeps the spread
+  // argument count far below engine stack limits for large inputs; the
+  // lenient decode arms (short lead bytes falling through to U+FFFD) and
+  // the fromCodePoint-equivalent 4-byte handling are unchanged.
+  const chunks = [];
+  let chunk = [];
   let i = 0;
   while (i < bytes.length) {
     const b = bytes[i];
-    if (b < 0x80) { out += String.fromCharCode(b); i += 1; }
+    if (b < 0x80) { chunk.push(b); i += 1; }
     else if ((b & 0xe0) === 0xc0 && i + 1 < bytes.length) {
-      out += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i + 1] & 63)); i += 2;
+      chunk.push(((b & 0x1f) << 6) | (bytes[i + 1] & 63)); i += 2;
     } else if ((b & 0xf0) === 0xe0 && i + 2 < bytes.length) {
-      out += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63)); i += 3;
+      chunk.push(((b & 0x0f) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63)); i += 3;
     } else if ((b & 0xf8) === 0xf0 && i + 3 < bytes.length) {
       const cp = ((b & 0x07) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
-      out += String.fromCodePoint(cp); i += 4;
-    } else { out += '�'; i += 1; }
+      // fromCodePoint-equivalent: one unit below U+10000, a surrogate pair
+      // at/above it (the original pushed cp via fromCodePoint directly).
+      if (cp < 0x10000) chunk.push(cp);
+      else { const v = cp - 0x10000; chunk.push(0xd800 + (v >> 10), 0xdc00 + (v & 0x3ff)); }
+      i += 4;
+    } else { chunk.push(0xfffd); i += 1; }
+    if (chunk.length >= 8192) { chunks.push(String.fromCharCode(...chunk)); chunk = []; }
   }
-  return out;
+  if (chunk.length > 0) chunks.push(String.fromCharCode(...chunk));
+  return chunks.join('');
 }
 
 // ---------------------------------------------------------------------------
@@ -1338,7 +1399,12 @@ export function createWxEnv(options = {}) {
       const fontSize = ctx.fontSize;
       let w = s.length * fontSize * 0.6;
       if (s.length > 0) {
-        const spaces = s.split(' ').length - 1;
+        // M77 hot path: count U+0020 without allocating a split() array
+        // (identical count: split(' ').length - 1 === space occurrences).
+        let spaces = 0;
+        for (let i = 0; i < s.length; i += 1) {
+          if (s.charCodeAt(i) === 0x20) spaces += 1;
+        }
         w += _letterSpacingPx * s.length + _wordSpacingPx * spaces;
       }
       return {
@@ -1642,12 +1708,65 @@ export function createWxEnv(options = {}) {
   // UTF-8 字节数（KiB, 向上取整）。真机 wx 以 KiB 计且含键名；空存储为 0。
   // 旧形态恒 0 会让「已存多少」类消费者永远读到空。limitSize 仍 10240 KiB。
   const utf8ByteLength = (s) => stringToBytes(String(s)).length;
-  const storageCurrentSizeKiB = () => {
+  // M77 hot path: getStorageInfoSync() (and its async twin) re-scanned every
+  // key + re-encoded every value as UTF-8 on every call. Maintain the total
+  // byte count incrementally — recomputed only when a key is set/removed/
+  // cleared, from that key alone, via the same utf8ByteLength(JSON) formula
+  // (so the reported currentSize is byte-identical to the full rescan).
+  let storageBytesTotal = 0;
+  // Per-entry byte sizes, cached at set time so overwrite/remove never
+  // re-encodes the evicted value (matters when the old value is large).
+  const storageEntryBytes = new Map();
+  const storageValueBytes = (k, v) => utf8ByteLength(k) + utf8ByteLength(JSON.stringify(v === undefined ? null : v));
+  const recomputeStorageBytes = () => {
     let bytes = 0;
+    storageEntryBytes.clear();
     for (const [k, v] of storageMap) {
-      bytes += utf8ByteLength(k) + utf8ByteLength(JSON.stringify(v === undefined ? null : v));
+      const b = storageValueBytes(k, v);
+      storageEntryBytes.set(k, b);
+      bytes += b;
     }
-    return bytes === 0 ? 0 : Math.ceil(bytes / 1024);
+    storageBytesTotal = bytes;
+  };
+  const storageCurrentSizeKiB = () => (storageBytesTotal === 0 ? 0 : Math.ceil(storageBytesTotal / 1024));
+
+  // M77 hot path: values crossing the storage boundary used to be cloned by
+  // JSON.stringify+JSON.parse on BOTH set and get (a full serialize+parse
+  // round-trip per access). Values are already validated JSON-serializable
+  // by cloneStorageValue before storage, so a structured deep copy of the
+  // stored (plain JSON) value is byte-identical to the JSON round-trip for
+  // every value this store can hold — and strictly cheaper (no string
+  // intermediate). Reject-path semantics are unchanged (the validation call
+  // below still runs and throws WX_SHIM_INVALID_STORAGE before any copy).
+  const cloneJsonValue = (v) => {
+    if (Array.isArray(v)) {
+      const out = new Array(v.length);
+      for (let i = 0; i < v.length; i += 1) out[i] = cloneJsonValue(v[i]);
+      return out;
+    }
+    if (v !== null && typeof v === 'object') {
+      const out = {};
+      for (const k of Object.keys(v)) {
+        // `out['__proto__'] = v` would hit the Object.prototype setter
+        // (silently dropping the entry and replacing the clone's prototype)
+        // instead of creating the own data property the JSON round-trip
+        // produces — stored values can legitimately carry own __proto__
+        // keys via JSON.parse. Define those safely; plain assignment is
+        // kept for every other key (hot path).
+        if (k === '__proto__') {
+          Object.defineProperty(out, k, {
+            value: cloneJsonValue(v[k]),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          out[k] = cloneJsonValue(v[k]);
+        }
+      }
+      return out;
+    }
+    return v;
   };
   const storageInfoPayload = () => ({
     keys: [...storageMap.keys()].sort(),
@@ -1889,17 +2008,32 @@ export function createWxEnv(options = {}) {
     getStorageSync(key) {
       assertStorageKey(key, 'getStorageSync');
       if (!storageMap.has(key)) return '';
-      return cloneStorageValue(storageMap.get(key));
+      // M77: stored values are already validated plain JSON — copy directly
+      // (JSON.parse(JSON.stringify(v)) would be identical but far pricier).
+      return cloneJsonValue(storageMap.get(key));
     },
     setStorageSync(key, value) {
       assertStorageKey(key, 'setStorageSync');
-      storageMap.set(key, cloneStorageValue(value));
+      const stored = cloneStorageValue(value); // validation + detached copy (unchanged)
+      const prev = storageEntryBytes.get(key);
+      if (prev !== undefined) storageBytesTotal -= prev;
+      storageMap.set(key, stored);
+      const next = storageValueBytes(key, stored);
+      storageEntryBytes.set(key, next);
+      storageBytesTotal += next;
+      // Self-heal byte accounting if the incremental total ever drifts
+      // (e.g. a future mutating path bypasses the upkeep above): recompute
+      // only when the running total goes negative, never on the hot path.
+      if (storageBytesTotal < 0) recomputeStorageBytes();
     },
     removeStorageSync(key) {
       assertStorageKey(key, 'removeStorageSync');
+      const prev = storageEntryBytes.get(key);
+      if (prev !== undefined) storageBytesTotal -= prev;
+      storageEntryBytes.delete(key);
       storageMap.delete(key);
     },
-    clearStorageSync() { storageMap.clear(); },
+    clearStorageSync() { storageMap.clear(); storageEntryBytes.clear(); storageBytesTotal = 0; },
     getStorageInfoSync() {
       return storageInfoPayload();
     },
@@ -1908,20 +2042,32 @@ export function createWxEnv(options = {}) {
     getStorage: storageCallback('getStorage', (o) => {
       const key = assertStorageKey(o.key, 'getStorage');
       if (!storageMap.has(key)) throw Object.assign(new Error('data not found'), { errCode: 'WX_SHIM_STORAGE_NOT_FOUND' });
-      return { data: cloneStorageValue(storageMap.get(key)) };
+      return { data: cloneJsonValue(storageMap.get(key)) };
     }),
     setStorage: storageCallback('setStorage', (o) => {
       const key = assertStorageKey(o.key, 'setStorage');
-      storageMap.set(key, cloneStorageValue(o.data));
+      const stored = cloneStorageValue(o.data); // validation + detached copy (unchanged)
+      const prev = storageEntryBytes.get(key);
+      if (prev !== undefined) storageBytesTotal -= prev;
+      storageMap.set(key, stored);
+      const next = storageValueBytes(key, stored);
+      storageEntryBytes.set(key, next);
+      storageBytesTotal += next;
+      if (storageBytesTotal < 0) recomputeStorageBytes();
       return {};
     }),
     removeStorage: storageCallback('removeStorage', (o) => {
       const key = assertStorageKey(o.key, 'removeStorage');
+      const prev = storageEntryBytes.get(key);
+      if (prev !== undefined) storageBytesTotal -= prev;
+      storageEntryBytes.delete(key);
       storageMap.delete(key);
       return {};
     }),
     clearStorage: storageCallback('clearStorage', () => {
       storageMap.clear();
+      storageEntryBytes.clear();
+      storageBytesTotal = 0;
       return {};
     }),
 
