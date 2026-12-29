@@ -1558,12 +1558,18 @@ fn push_glyph_candidates(
 /// in bounded caches; a new `FaceMetrics::parse` starts with empty caches. `Engine::parse_face`
 /// can also switch the resident size in place when the staged font bytes and face index are
 /// unchanged, dropping only size-scaled caches while keeping the parsed face and GSUB tables.
-pub struct FaceMetrics {
-    // `face` borrows `font_bytes`'s heap allocation: declared first so it is dropped before
-    // `font_bytes` is freed. `font_bytes` is a `Box<[u8]>` whose heap buffer does not move when
-    // the struct is moved, and its bytes are never mutated after construction.
-    face: Face<'static>,
-    font_bytes: Box<[u8]>,
+///
+/// M213 zero-copy: [`FaceMetrics::parse`] borrows the caller's font bytes (`'a`) directly — no
+/// owned copy of the input blob is made. An owned backing store is only materialized when
+/// [`FaceMetrics::into_owned`] or the `Engine` copy-on-restage escape runs (the arena Font slot
+/// must be reused for code points while the parsed face stays queryable).
+pub struct FaceMetrics<'a> {
+    // `face` borrows either the caller's slice (`'a`, zero-copy) or, when `owned` is `Some`,
+    // that `Box<[u8]>`'s heap allocation. `face` is declared before `owned` so it is dropped
+    // before the backing allocation is freed; a `Box` move does not move its heap buffer.
+    face: Face<'a>,
+    font_bytes: &'a [u8],
+    owned: Option<Box<[u8]>>,
     font_hash: u32,
     face_index: u32,
     units_per_em: u32,
@@ -1579,7 +1585,7 @@ pub struct FaceMetrics {
     gsub_candidates: RefCell<GlyphCandidateCache>,
 }
 
-impl std::fmt::Debug for FaceMetrics {
+impl std::fmt::Debug for FaceMetrics<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FaceMetrics")
             .field("font_hash", &self.font_hash)
@@ -1590,13 +1596,48 @@ impl std::fmt::Debug for FaceMetrics {
     }
 }
 
-impl FaceMetrics {
-    pub fn parse(bytes: &[u8], face_index: u32, font_size_px: f32) -> Result<Self, ShaperError> {
+impl<'a> FaceMetrics<'a> {
+    /// Parse and strictly screen a face directly from the borrowed `bytes` slice (zero-copy:
+    /// the input blob is never copied; `FaceMetrics` borrows it for `'a`).
+    pub fn parse(
+        bytes: &'a [u8],
+        face_index: u32,
+        font_size_px: f32,
+    ) -> Result<Self, ShaperError> {
+        Self::parse_with_backing(bytes, None, face_index, font_size_px)
+    }
+
+    /// Parse a face from an owned boxed buffer, keeping the box alive inside the returned
+    /// `FaceMetrics<'static>` so the borrowed `Face` stays valid (copy-on-restage escape).
+    pub(crate) fn parse_owned(
+        bytes: Box<[u8]>,
+        face_index: u32,
+        font_size_px: f32,
+    ) -> Result<FaceMetrics<'static>, ShaperError> {
+        let ptr = bytes.as_ptr();
+        let len = bytes.len();
+        // SAFETY: `bytes` is moved into the returned `FaceMetrics` (`owned` field, declared
+        // after `face`/`font_bytes`) and its heap buffer is never mutated or moved while the
+        // `Box` lives; the references therefore stay valid for the value's lifetime.
+        let static_bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
+        FaceMetrics::<'static>::parse_with_backing(
+            static_bytes,
+            Some(bytes),
+            face_index,
+            font_size_px,
+        )
+    }
+
+    fn parse_with_backing(
+        bytes: &'a [u8],
+        owned: Option<Box<[u8]>>,
+        face_index: u32,
+        font_size_px: f32,
+    ) -> Result<Self, ShaperError> {
         if !font_size_px.is_finite() || font_size_px < 0.0 {
             return Err(ShaperError::InvalidFontSize);
         }
-        let font_bytes: Box<[u8]> = bytes.to_vec().into_boxed_slice();
-        let face = crate::safety::parse_face(&font_bytes, face_index)?;
+        let face = crate::safety::parse_face(bytes, face_index)?;
         check_cmap_unicode_formats(&face)?;
         let units_per_em = face.units_per_em();
         if units_per_em == 0 {
@@ -1604,10 +1645,10 @@ impl FaceMetrics {
         }
 
         let hhea = face.tables().hhea;
-        let font_hash = fnv1a_32(&font_bytes);
+        let font_hash = fnv1a_32(bytes);
         let gpos_kern_lookups = if face.tables().gpos.is_some() {
             crate::safety::filter_safe_gpos_pair_lookups(
-                crate::safety::raw_table_bytes(&font_bytes, face_index, b"GPOS"),
+                crate::safety::raw_table_bytes(bytes, face_index, b"GPOS"),
                 collect_gpos_kern_lookups(&face),
             )
         } else {
@@ -1620,15 +1661,10 @@ impl FaceMetrics {
             build_gsub_candidate_tables(&face, &gsub_liga_lookups, &gsub_context_lookups);
         let glyph_count = usize::from(face.number_of_glyphs());
 
-        // SAFETY: `face` borrows only from `font_bytes`'s heap allocation. That allocation is
-        // owned by the `Box<[u8]>` moved into `Self` (a `Box` move does not move the heap
-        // buffer), the bytes are never mutated afterwards, and `face` is declared before
-        // `font_bytes` so it is dropped first.
-        let face: Face<'static> = unsafe { std::mem::transmute(face) };
-
         Ok(Self {
             face,
-            font_bytes,
+            font_bytes: bytes,
+            owned,
             font_hash,
             face_index,
             units_per_em: u32::from(units_per_em),
@@ -1645,10 +1681,94 @@ impl FaceMetrics {
         })
     }
 
+    /// Copy the source font bytes into an owned backing store so the metrics no longer borrows
+    /// the arena slot / caller slice. The rebuilt face answers bit-identically; cached metrics
+    /// (parsed GSUB tables, candidate cache, glyph/bbox caches) are moved over unchanged.
+    pub fn into_owned(self) -> Result<FaceMetrics<'static>, ShaperError> {
+        let FaceMetrics {
+            face: _old_face,
+            font_bytes,
+            owned: _old_owned,
+            font_hash,
+            face_index,
+            units_per_em,
+            ascender_units,
+            descender_units,
+            line_gap_units,
+            font_size_px,
+            gpos_kern_lookups,
+            gsub_liga_lookups,
+            gsub_context_lookups,
+            gsub_tables,
+            caches,
+            gsub_candidates,
+        } = self;
+        // Copy while `_old_owned` (if any) is still alive; `font_bytes` may point into it.
+        // `_old_owned` stays alive until the end of this function so the old borrowed
+        // `Face`/slice references never outlive their backing allocation.
+        let owned: Box<[u8]> = font_bytes.to_vec().into_boxed_slice();
+        let ptr = owned.as_ptr();
+        let len = owned.len();
+        // SAFETY: `owned` is moved into the returned `FaceMetrics` and its heap buffer is
+        // never mutated or moved while the `Box` lives.
+        let static_bytes: &'static [u8] = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let face = crate::safety::parse_face(static_bytes, face_index)?;
+        check_cmap_unicode_formats(&face)?;
+        Ok(FaceMetrics {
+            face,
+            font_bytes: static_bytes,
+            owned: Some(owned),
+            font_hash,
+            face_index,
+            units_per_em,
+            ascender_units,
+            descender_units,
+            line_gap_units,
+            font_size_px,
+            gpos_kern_lookups,
+            gsub_liga_lookups,
+            gsub_context_lookups,
+            gsub_tables,
+            caches,
+            gsub_candidates,
+        })
+    }
+
+    /// Address of the font bytes backing this value (zero-copy proof for tests: equals the
+    /// arena slot base / caller slice address while borrowed, differs after owning).
+    pub fn source_ptr(&self) -> *const u8 {
+        self.font_bytes.as_ptr()
+    }
+
+    /// Byte length of the backing font source.
+    pub fn source_len(&self) -> usize {
+        self.font_bytes.len()
+    }
+
+    /// True when the source bytes live in an owned backing allocation rather than a borrow.
+    pub fn has_owned_backing(&self) -> bool {
+        self.owned.is_some()
+    }
+
+    /// Face index this face was parsed at.
+    pub(crate) fn face_index(&self) -> u32 {
+        self.face_index
+    }
+
+    /// Font size in px this face is currently scaled to.
+    pub(crate) fn font_size_px(&self) -> f32 {
+        self.font_size_px
+    }
+
+    /// Cheap source identity check used by `Engine::parse_face` to reuse the resident
+    /// face. When the metrics borrows the arena slot, `parse_face` has already verified the
+    /// staged bytes against the recorded FNV hash (an in-place mutation of the same buffer
+    /// would otherwise alias here), so pointer equality is sufficient for the borrowed case;
+    /// an owned backing store compares bytes.
     pub(crate) fn matches_source(&self, bytes: &[u8], face_index: u32) -> bool {
         self.face_index == face_index
             && self.font_bytes.len() == bytes.len()
-            && self.font_bytes.as_ref() == bytes
+            && (std::ptr::eq(self.font_bytes.as_ptr(), bytes.as_ptr()) || self.font_bytes == bytes)
     }
 
     #[inline]
@@ -1973,9 +2093,12 @@ mod m1216_shaper_tests {
     use super::*;
     use crate::fixture;
 
-    fn metrics_at(size: f32) -> FaceMetrics {
-        FaceMetrics::parse(&fixture::build_minimal_ttf(), 0, size)
+    fn metrics_at(size: f32) -> FaceMetrics<'static> {
+        let ttf = fixture::build_minimal_ttf();
+        FaceMetrics::parse(&ttf, 0, size)
             .expect("fixture must parse at any finite size >= 0")
+            .into_owned()
+            .expect("owned rebase of a parsed fixture must succeed")
     }
 
     /// -0.0 font size is a valid zero size (IEEE: -0.0 < 0.0 is false);

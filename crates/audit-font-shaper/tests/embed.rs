@@ -263,9 +263,9 @@ fn core_embed_reexports_public_engine_and_metrics_api() {
         std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
     }
     assert_eq!(engine.parse_face(0, 16.0), 0);
-    assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
-    assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
-    assert!((engine.metrics().unwrap().kern_of(65, 86) - -0.8).abs() < 1e-4);
+    assert_eq!(engine.units_per_em(), 1000);
+    assert!((engine.advance_of(65) - 9.6).abs() < 1e-4);
+    assert!((engine.kern_of(65, 86) - -0.8).abs() < 1e-4);
 
     let metrics = core_embed::FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
     assert_eq!(metrics.units_per_em(), 1000);
