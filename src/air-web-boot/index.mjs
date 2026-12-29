@@ -27,13 +27,18 @@ export {
 } from './images.mjs';
 export { GL_SOURCE_UPLOAD_METHODS, glSourceArgIndex, installGlSourceUnwrap, resolveGlUploadSource } from './gl-sources.mjs';
 export {
+  CORE_WASM_REL,
+  CORE_WASM_ROOT_PATH,
   createResourceLoader,
   createWasmLoader,
   decompressWasmBr,
   fetchWasmWithLoader,
   isWasmBrUrl,
+  resolveCoreWasmUrl,
+  resolveCoreWasmUrlCandidates,
   wasmBrUrl,
 } from './resources.mjs';
+export { resolveLayoutKernelUrl, resolveLayoutKernelUrlCandidates } from './boot.mjs';
 export {
   buildScenePassGraph,
   bufferedInstanceCount,

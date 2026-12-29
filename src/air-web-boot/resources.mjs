@@ -63,6 +63,11 @@
  *   or a failed/oversized plain fetch are rethrown typed, nothing is
  *   invented. `maxBytes` caps the compressed payload first and the
  *   decompressed payload second; the wasm magic header is verified.
+ * - `resolveCoreWasmUrlCandidates(baseUrl, override, envHref)` (M129):
+ *   unified-core candidate resolution mirroring `resolveLayoutKernelUrlCandidates`
+ *   with `crates/audit-core/dist/audit_core.wasm` as the default relative path;
+ *   an explicit override is resolved against the bases only (no root/relative
+ *   fallbacks), mirroring the layout override contract.
  */
 
 import { resolveUrl, defaultBaseHref } from '../air-webhost/url.mjs';
@@ -913,6 +918,50 @@ export function createWasmLoader(config) {
       return fetchWasmWithLoaderImpl(url, merged, opts);
     },
   };
+}
+
+// ---- unified core candidate resolution (M129) ----
+// Mirrors `resolveLayoutKernelUrlCandidates` in boot.mjs exactly, with the
+// unified persistent core (`crates/audit-core/dist/audit_core.wasm`, ADR-030)
+// as the default relative path. An explicit override is resolved against the
+// bases only (no root/`rel` fallbacks), mirroring the layout override contract.
+export const CORE_WASM_REL = 'crates/audit-core/dist/audit_core.wasm';
+export const CORE_WASM_ROOT_PATH = `/${CORE_WASM_REL}`;
+
+export function resolveCoreWasmUrlCandidates(baseUrl, override, envHref = null) {
+  const custom = typeof override === 'string' && override.length > 0 ? override : null;
+  const rel = custom || CORE_WASM_REL;
+  const bases = [];
+  for (const candidate of [baseUrl, envHref]) {
+    if (typeof candidate === 'string' && candidate.length > 0 && !bases.includes(candidate)) {
+      bases.push(candidate);
+    }
+  }
+  const urls = [];
+  const push = (value) => {
+    if (typeof value === 'string' && value.length > 0 && !urls.includes(value)) urls.push(value);
+  };
+  for (const base of bases) {
+    try {
+      if (typeof URL === 'function') {
+        if (!custom && /^[a-z][a-z0-9+.-]*:/i.test(base)) {
+          push(new URL(CORE_WASM_ROOT_PATH, base).href);
+        }
+        push(new URL(rel, base).href);
+      }
+    } catch (_coreUrlError) {
+      const trimmed = base.split('#')[0].split('?')[0];
+      const slash = trimmed.lastIndexOf('/');
+      push(slash >= 0 ? `${trimmed.slice(0, slash + 1)}${rel}` : rel);
+    }
+  }
+  if (!custom) push(CORE_WASM_ROOT_PATH);
+  push(rel);
+  return urls;
+}
+
+export function resolveCoreWasmUrl(baseUrl, override, envHref = null) {
+  return resolveCoreWasmUrlCandidates(baseUrl, override, envHref)[0];
 }
 
 /**
