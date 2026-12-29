@@ -32,31 +32,24 @@ pub const UST1_KNOWN_FLAGS: u32 = FLAG_CANONICAL_SORTED_ROWS | FLAG_HAS_STRING_P
 /// gridTracks field-mask bits (extension fields appended after base fields).
 pub const GRID_EXT_AUTO_FLOW: u32 = 1 << 0;
 pub const GRID_EXT_PLACEMENT: u32 = 1 << 1;
-pub const GRID_EXT_TEMPLATE_AREAS: u32 = 1 << 2;
-pub const GRID_EXT_AREA: u32 = 1 << 3;
-pub const GRID_EXT_FLAGS: u32 = 1 << 4;
+pub const GRID_EXT_FLAGS: u32 = 1 << 2;
 /// `autoColumns` track list (payload-derived: bit set iff some row is non-empty).
-pub const GRID_EXT_AUTO_COLUMNS: u32 = 1 << 5;
+pub const GRID_EXT_AUTO_COLUMNS: u32 = 1 << 3;
 /// `autoRows` track list (payload-derived: bit set iff some row is non-empty).
-pub const GRID_EXT_AUTO_ROWS: u32 = 1 << 6;
+pub const GRID_EXT_AUTO_ROWS: u32 = 1 << 4;
 pub const GRID_KNOWN_FIELD_MASK: u32 = GRID_EXT_AUTO_FLOW
     | GRID_EXT_PLACEMENT
-    | GRID_EXT_TEMPLATE_AREAS
-    | GRID_EXT_AREA
     | GRID_EXT_FLAGS
     | GRID_EXT_AUTO_COLUMNS
     | GRID_EXT_AUTO_ROWS;
-/// Bits every canonical gridTracks table mask carries (0x1f). The full
+/// Bits every canonical gridTracks table mask carries (0x07). The full
 /// canonical mask is [`crate::codec::grid_tracks_field_mask`]: it adds
-/// bit5/bit6 from the table payload so tables without auto-track payload
-/// keep mask 0x1f and their pre-extension bytes.
+/// bit3/bit4 from the table payload.
 pub const GRID_CANONICAL_BASE_FIELD_MASK: u32 = GRID_EXT_AUTO_FLOW
     | GRID_EXT_PLACEMENT
-    | GRID_EXT_TEMPLATE_AREAS
-    | GRID_EXT_AREA
     | GRID_EXT_FLAGS;
 pub const GRID_CANONICAL_FIELD_MASK: u32 = GRID_CANONICAL_BASE_FIELD_MASK;
-/// Payload-derived gridTracks mask bits (bit5 autoColumns, bit6 autoRows).
+/// Payload-derived gridTracks mask bits (bit3 autoColumns, bit4 autoRows).
 pub const GRID_PAYLOAD_FIELD_MASK: u32 = GRID_EXT_AUTO_COLUMNS | GRID_EXT_AUTO_ROWS;
 
 /// textExtras field-mask bit for the appended `fontChainId` word.
@@ -73,8 +66,7 @@ pub const GRID_AUTO_FLOW_KNOWN: u32 =
 
 /// gridTracks extension `flags` bits (explicit vs absent/empty).
 pub const GRID_FLAG_EXPLICIT: u32 = 1 << 0;
-pub const GRID_FLAG_TEMPLATE_AREAS_PRESENT: u32 = 1 << 1;
-pub const GRID_FLAGS_KNOWN: u32 = GRID_FLAG_EXPLICIT | GRID_FLAG_TEMPLATE_AREAS_PRESENT;
+pub const GRID_FLAGS_KNOWN: u32 = GRID_FLAG_EXPLICIT;
 
 /// Grid line record kinds mirror the AIRS line payload kinds.
 pub const GRID_LINE_AUTO: u32 = 0;
@@ -176,8 +168,8 @@ pub const fn known_field_mask(kind: TableKind) -> u32 {
 }
 
 /// Canonical field-mask bits emitted by this encoder and required when the
-/// canonical flag is set. For `gridTracks` this is the base mask `0x1f`:
-/// the full per-table mask adds bit5/bit6 from the payload via
+/// canonical flag is set. For `gridTracks` this is the base mask `0x07`:
+/// the full per-table mask adds bit3/bit4 from the payload via
 /// [`crate::codec::grid_tracks_field_mask`].
 pub const fn canonical_field_mask(kind: TableKind) -> u32 {
     match kind {
@@ -204,12 +196,6 @@ pub(crate) const fn min_row_words(kind: TableKind, field_mask: u32) -> usize {
             }
             if field_mask & GRID_EXT_PLACEMENT != 0 {
                 n += 12;
-            }
-            if field_mask & GRID_EXT_TEMPLATE_AREAS != 0 {
-                n += 1;
-            }
-            if field_mask & GRID_EXT_AREA != 0 {
-                n += 1;
             }
             if field_mask & GRID_EXT_FLAGS != 0 {
                 n += 1;

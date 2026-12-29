@@ -55,21 +55,20 @@ separate empty-pool encoding exists.
 - `fieldMaskHi` must be `0`; `fieldMaskLo` may only carry known v1 extension
   bits. `fieldMask` declares which optional/extension fields are present in
   the row encoding of that table. The encoder writes the canonical base
-  masks (`0x1f` / `0x01` / `0`); for `gridTracks` bits 5/6 are derived from
-  the table payload (set iff at least one row carries a non-empty list), so
-  tables without auto-track payload keep mask `0x1f` and their pre-extension
-  bytes. A decoder accepts any subset of known bits 0..4 in non-canonical
-  streams, defaulting absent extension fields to zero; bits 5/6 must match
-  the decoded payload in every stream (mismatch fails closed as
+  masks (`0x07` / `0x01` / `0`); for `gridTracks` bits 3/4 are derived from
+  the table payload (set iff at least one row carries a non-empty list).
+  A decoder accepts any subset of known bits 0..2 in non-canonical streams,
+  defaulting absent extension fields to zero; bits 3/4 must match the
+  decoded payload in every stream (mismatch fails closed as
   `NonCanonicalFieldMask`):
-  - `gridTracks` (kind 7) known mask `0x7f`: bit0 `autoFlow`, bit1 placement
-    lines (`columnStart/columnEnd/rowStart/rowEnd`), bit2 `templateAreas`,
-    bit3 `area`, bit4 `flags`, bit5 `autoColumns`, bit6 `autoRows`.
+  - `gridTracks` (kind 7) known mask `0x1f`: bit0 `autoFlow`, bit1 placement
+    lines (`columnStart/columnEnd/rowStart/rowEnd`), bit2 `flags`, bit3
+    `autoColumns`, bit4 `autoRows`.
   - `textExtras` (kind 9) known mask `0x01`: bit0 `fontChainId`.
   - all other kinds must use mask `0`.
-- Canonical mask: gridTracks requires base bits 0..4 (`0x1f`) plus bits 5/6
-  derived from the payload (`0x1f | (autoColumns payload ? 0x20 : 0) |
-  (autoRows payload ? 0x40 : 0)`); textExtras requires `0x01`; every other
+- Canonical mask: gridTracks requires base bits 0..2 (`0x07`) plus bits 3/4
+  derived from the payload (`0x07 | (autoColumns payload ? 0x08 : 0) |
+  (autoRows payload ? 0x10 : 0)`); textExtras requires `0x01`; every other
   table requires `0`.
 - `rowsOffsetWords` must equal the running cursor: rows start at word 88 and
   every table's rows are contiguous in kind order (empty tables point at the
@@ -103,6 +102,16 @@ encode; canonical streams (flag bit0 set) reject `-0.0` bit patterns.
 Booleans are word `0` or `1`; enums/u32/i32 are raw u32 words.
 
 ## Row field order (canonical, ASV2-compatible with UST1 additions)
+
+M224 ASV2 layout note: the ASV2 binary codec keeps version `2` but
+`gridTracks` rows now unconditionally encode the extension fields in the
+same order as UST1 (autoFlow, four GridLines, flags, autoColumns, autoRows)
+after the base fields; pre-M224 ASV2 v2 streams carrying gridTracks rows
+fail closed on decode (no compatibility reader is kept), and the regenerated
+golden corpus is the only pinned v2 gridTracks byte source. Pre-M224 UST1
+streams with gridTracks rows also fail closed (`0x7f` unknown bits; old
+canonical base `0x1f` now means base `0x07` plus payload-derived bits
+`0x18` without payload -> non-canonical).
 
 Shared shapes:
 
@@ -156,20 +165,16 @@ rowTracks[count, TrackNode*]` then extension fields in bit order:
 - bit1: `columnStart, columnEnd, rowStart, rowEnd` (`GridLine` = `[kind u32,
   value u32, name StringId]`, kind 0 auto / 1 integer / 2 span / 3 named /
   4 span named; mirrors AIRS line payload kinds)
-- bit2: `templateAreas StringId`
-- bit3: `area StringId`
-- bit4: `flags u32` (bit0 explicit, bit1 templateAreasPresent; known `0x3`;
-  rule: `templateAreasPresent` clear requires `template_areas == 0`, set
-  allows `0` for explicit-empty or a valid StringId; `explicit` must be set
+- bit2: `flags u32` (bit0 explicit; known `0x1`; rule: `explicit` must be set
   whenever any extension payload is non-default (including non-empty
-  `autoColumns`/`autoRows` lists) or `templateAreasPresent` is set; `explicit`
-  set with an all-default payload means explicitly declared empty grid data
-  and is valid; unknown flag bits rejected)
-- bit5: `autoColumns` track list (`count u32, TrackNode*`; payload-derived
+  `autoColumns`/`autoRows` lists); `explicit` set with an all-default payload
+  means explicitly declared empty grid data and is valid; unknown flag bits
+  rejected)
+- bit3: `autoColumns` track list (`count u32, TrackNode*`; payload-derived
   mask bit, non-empty when set, empty/absent means the CSS initial `auto`
   track). Track node rules match `tracks` (count 1..=4096, depth <= 8,
   StringIds into the pool).
-- bit6: `autoRows` track list (same encoding and rules as bit5).
+- bit4: `autoRows` track list (same encoding and rules as bit3).
 
 `TrackNode` = `kind, unit, value f32, pxTerm f32, countKind, count,
 [minPresent, TrackNode?], [maxPresent, TrackNode?],
@@ -204,7 +209,7 @@ gradients, images first; remap filter `shadowRef` and background layer
 `gradientRef`/`imageRef`; then every remaining table), deduplicating rows by
 canonical encoded bytes and sorting them by little-endian byte lexicographic
 order. Row ids are 1-based positions in the canonical table. `encode_canonical`
-sets flag bit0 and emits canonical masks (gridTracks bits 5/6 derive from the
+sets flag bit0 and emits canonical masks (gridTracks bits 3/4 derive from the
 table payload); `decode` with flag bit0 verifies canonical masks, strictly
 ascending rows and strictly ascending strings. Canonicalization remaps
 StringIds inside `autoColumns`/`autoRows` track nodes too.
@@ -250,10 +255,13 @@ itself (default features) still produces the standalone parity harness wasm.
 `crates/audit-ust1/dist/audit_ust1.wasm` is the committed `cdylib` artifact
 (0 imports, 11 functions + `memory`/`__data_end`/`__heap_base`, built from
 this crate's source with `cargo build --release --offline --locked --target
-wasm32-unknown-unknown`). Provenance of the committed bytes (M207): 217,608 B,
-sha256 `daafcbf344eafbd89558682c700bac1136d38971b6c1544c020815c30b0b110a`,
+wasm32-unknown-unknown`). Provenance of the committed bytes (M224): 216,960 B,
+sha256 `6b6d59ab7876c462625466ba78d96791b2e26d0b877bd74e0f9cbc4917642d7c`,
 rustc 1.96.1 (two fresh `CARGO_TARGET_DIR` builds of the same source tree
-were byte-identical). Previous M182 provenance: 215,871 B, sha256
+were byte-identical; gridTracks extension bits 2..4 after deleting the dead
+templateAreas/area fields). Previous M207 provenance: 217,608 B,
+sha256 `daafcbf344eafbd89558682c700bac1136d38971b6c1544c020815c30b0b110a`.
+Previous M182 provenance: 215,871 B, sha256
 `d61b4308d20e700081cd23bdb86e6ecb39fceec70f55b4a7ac5ad1ece67d4abb`. The
 committed bytes were regenerated in M182 after the
 wasm ABI was feature-gated (`[features] default = ["wasm-abi"]`; a crate

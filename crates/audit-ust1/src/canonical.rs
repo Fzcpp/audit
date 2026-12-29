@@ -255,8 +255,6 @@ fn remap_string_refs(tables: &mut SideTables, map: &[u32]) -> Result<(), Ust1Err
         }
     }
     for row in &mut tables.grid_tracks {
-        row.template_areas = map_string_id(row.template_areas, map)?;
-        row.area = map_string_id(row.area, map)?;
         remap_line_strings(&mut row.column_start, map)?;
         remap_line_strings(&mut row.column_end, map)?;
         remap_line_strings(&mut row.row_start, map)?;

@@ -103,9 +103,10 @@
  * (`GridLine` records, initial `auto` omitted, named line names interned in
  * the gridLineNames pool), `autoColumns`/`autoRows` track lists (initial
  * `[{type:'auto'}]` omitted) and `flags` explicit. Rows whose gridStyle is
- * all CSS-initial keep the exact pre-extension shape and bytes;
- * `templateAreas`/`area` are not exposed by the v1 resolver gridStyle and
- * stay unemitted. `flex-basis: content`,
+ * all CSS-initial emit no extension fields. `templateAreas`/`area` are not
+ * exposed by the v1 resolver gridStyle and no CSS producer exists, so the
+ * dead wire fields were removed from the UST1/ASV2 schemas (unknown keys
+ * fail closed). `flex-basis: content`,
  * `ch` and linear flex-basis ride the textExtras row
  * (`flexBasisKind` 1/2/3) because the frozen Rust layout unit tag stops at
  * `autoKeyword` (7). Unnamed animations emit `keyframesRef: 0`, transition

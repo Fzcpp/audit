@@ -10,9 +10,30 @@
  * Single schema object for every side table. `fields` lists top-level row
  * fields in binary order; `arrays` lists variable-length child arrays with
  * their bounds and element fields. Field types: u32, i32, f32, bool, enum,
- * color, length, angle, lengthPair, axisPosition, radius, f32[] (fixed or
- * variable by context), length[], trackNode, trackNode[], u32[].
+ * color, length, angle, lengthPair, axisPosition, radius, gridLine, f32[]
+ * (fixed or variable by context), length[], trackNode, trackNode[], u32[].
+ *
+ * M224 ASV2 layout note: gridTracks rows unconditionally encode the UST1
+ * gridTracks extension after the base fields (autoFlow u32, four GridLines
+ * of [kind, value, name], flags u32, autoColumns track list, autoRows track
+ * list). The ASV2 version word stays 2 (no version bump): pre-M224 v2
+ * streams that carry gridTracks rows fail closed on decode, and the
+ * regenerated golden corpus is the only pinned v2 gridTracks byte source.
  */
+const TRACK_NODE_ELEMENT_FIELDS = Object.freeze([
+  Object.freeze({ name: 'kind', type: 'enum' }),
+  Object.freeze({ name: 'unit', type: 'u32' }),
+  Object.freeze({ name: 'value', type: 'f32' }),
+  Object.freeze({ name: 'pxTerm', type: 'f32' }),
+  Object.freeze({ name: 'countKind', type: 'enum' }),
+  Object.freeze({ name: 'count', type: 'u32' }),
+  Object.freeze({ name: 'min', type: 'trackNode|null' }),
+  Object.freeze({ name: 'max', type: 'trackNode|null' }),
+  Object.freeze({ name: 'fitValue', type: 'trackNode|null' }),
+  Object.freeze({ name: 'tracks', type: 'trackNode[]' }),
+  Object.freeze({ name: 'nameIds', type: 'u32[]' }),
+]);
+
 export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
   gradients: Object.freeze({
     tableIndex: 0,
@@ -222,25 +243,45 @@ export const SIDE_TABLES_V2_SCHEMA = Object.freeze({
       Object.freeze({ name: 'tracks', type: 'array<trackNode>' }),
       Object.freeze({ name: 'columnTracks', type: 'array<trackNode>' }),
       Object.freeze({ name: 'rowTracks', type: 'array<trackNode>' }),
+      Object.freeze({ name: 'autoFlow', type: 'u32' }),
+      Object.freeze({ name: 'columnStart', type: 'gridLine' }),
+      Object.freeze({ name: 'columnEnd', type: 'gridLine' }),
+      Object.freeze({ name: 'rowStart', type: 'gridLine' }),
+      Object.freeze({ name: 'rowEnd', type: 'gridLine' }),
+      Object.freeze({ name: 'flags', type: 'u32' }),
+      Object.freeze({ name: 'autoColumns', type: 'array<trackNode>' }),
+      Object.freeze({ name: 'autoRows', type: 'array<trackNode>' }),
     ]),
     arrays: Object.freeze([
       Object.freeze({
         name: 'tracks',
         min: 1,
         max: 4096,
-        elementFields: Object.freeze([
-          Object.freeze({ name: 'kind', type: 'enum' }),
-          Object.freeze({ name: 'unit', type: 'u32' }),
-          Object.freeze({ name: 'value', type: 'f32' }),
-          Object.freeze({ name: 'pxTerm', type: 'f32' }),
-          Object.freeze({ name: 'countKind', type: 'enum' }),
-          Object.freeze({ name: 'count', type: 'u32' }),
-          Object.freeze({ name: 'min', type: 'trackNode|null' }),
-          Object.freeze({ name: 'max', type: 'trackNode|null' }),
-          Object.freeze({ name: 'fitValue', type: 'trackNode|null' }),
-          Object.freeze({ name: 'tracks', type: 'trackNode[]' }),
-          Object.freeze({ name: 'nameIds', type: 'u32[]' }),
-        ]),
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
+      }),
+      Object.freeze({
+        name: 'columnTracks',
+        min: 0,
+        max: 4096,
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
+      }),
+      Object.freeze({
+        name: 'rowTracks',
+        min: 0,
+        max: 4096,
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
+      }),
+      Object.freeze({
+        name: 'autoColumns',
+        min: 0,
+        max: 4096,
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
+      }),
+      Object.freeze({
+        name: 'autoRows',
+        min: 0,
+        max: 4096,
+        elementFields: TRACK_NODE_ELEMENT_FIELDS,
       }),
     ]),
   }),

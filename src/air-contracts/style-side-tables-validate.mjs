@@ -45,6 +45,9 @@ import {
   SIDE_V2_GRID_AXIS,
   SIDE_V2_GRID_REPEAT_KIND,
   SIDE_V2_GRID_TRACK_KIND,
+  SIDE_V2_GRID_AUTO_FLOW,
+  SIDE_V2_GRID_FLAG,
+  SIDE_V2_GRID_LINE_KIND,
   SIDE_V2_ITERATION_KIND,
   SIDE_V2_OBJECT_FIT,
   SIDE_V2_OVERFLOW_WRAP,
@@ -1061,6 +1064,61 @@ function validateTrackNode(track, label, errors, depth, ancestors) {
   }
 }
 
+const GRID_LINE_FIELDS = Object.freeze(['kind', 'value', 'name']);
+
+function validateGridLineValue(value, label, errors) {
+  if (!isPlainRecord(value)) {
+    errors.push(`${label} must be a plain { kind, value, name } grid line, got ${describeValue(value)}`);
+    return false;
+  }
+  checkUnknownFields(value, GRID_LINE_FIELDS, label, errors);
+  const kindRes = readField(value, 'kind', label, errors);
+  const valueRes = readField(value, 'value', label, errors);
+  const nameRes = readField(value, 'name', label, errors);
+  let kind = null;
+  let lineValue = 0;
+  let lineName = 0;
+  if (kindRes.ok) {
+    if (!Number.isInteger(kindRes.value) || kindRes.value < SIDE_V2_GRID_LINE_KIND.auto
+      || kindRes.value > SIDE_V2_GRID_LINE_KIND.spanNamed) {
+      errors.push(`${label}.kind must be 0 (auto), 1 (integer), 2 (span), 3 (named) or 4 (span named), got ${describeValue(kindRes.value)}`);
+    } else {
+      kind = kindRes.value;
+    }
+  }
+  if (valueRes.ok) {
+    if (!isU32Code(valueRes.value)) {
+      errors.push(`${label}.value must be a u32 integer, got ${describeValue(valueRes.value)}`);
+    } else {
+      lineValue = valueRes.value;
+    }
+  }
+  if (nameRes.ok) {
+    if (!isU32Code(nameRes.value)) {
+      errors.push(`${label}.name must be a u32 integer, got ${describeValue(nameRes.value)}`);
+    } else {
+      lineName = nameRes.value;
+    }
+  }
+  if (kind === null) return lineValue !== 0 || lineName !== 0;
+  if (kind === SIDE_V2_GRID_LINE_KIND.auto) {
+    if (lineValue !== 0 || lineName !== 0) {
+      errors.push(`${label} auto grid line must carry value 0 and name 0`);
+    }
+  } else if (kind === SIDE_V2_GRID_LINE_KIND.integer) {
+    if (lineName !== 0) errors.push(`${label}.name must be 0 for integer grid lines`);
+  } else if (kind === SIDE_V2_GRID_LINE_KIND.span) {
+    if (lineName !== 0) errors.push(`${label}.name must be 0 for span grid lines`);
+    if ((lineValue | 0) < 1) errors.push(`${label}.value must be a positive i32 span count`);
+  } else if (kind === SIDE_V2_GRID_LINE_KIND.named) {
+    if (lineName === 0) errors.push(`${label}.name must be a nonzero grid line name id for named grid lines`);
+  } else {
+    if (lineName === 0) errors.push(`${label}.name must be a nonzero grid line name id for span named grid lines`);
+    if ((lineValue | 0) < 1) errors.push(`${label}.value must be a positive i32 span count`);
+  }
+  return kind !== SIDE_V2_GRID_LINE_KIND.auto || lineValue !== 0 || lineName !== 0;
+}
+
 function validateGridTracksRow(row, label, errors) {
   validateEnum(row, 'axis', label, errors, SIDE_V2_GRID_AXIS);
   const axisRes = safeGet(row, 'axis');
@@ -1097,6 +1155,88 @@ function validateGridTracksRow(row, label, errors) {
         errors.push(`${label}.${field} must be absent or empty unless axis is both`);
       }
     }
+  }
+
+  // UST1 gridTracks extension fields (optional; absent = CSS-initial defaults).
+  let autoFlow = 0;
+  const autoFlowRes = safeGet(row, 'autoFlow');
+  if (!autoFlowRes.ok) {
+    errors.push(`${label}.autoFlow could not be read`);
+  } else if (autoFlowRes.value !== undefined) {
+    if (!isU32Code(autoFlowRes.value)) {
+      errors.push(`${label}.autoFlow must be a u32 integer, got ${describeValue(autoFlowRes.value)}`);
+    } else if ((autoFlowRes.value & ~SIDE_V2_GRID_AUTO_FLOW.known) !== 0) {
+      errors.push(`${label}.autoFlow has unknown bits 0x${(autoFlowRes.value >>> 0).toString(16)}`);
+    } else if ((autoFlowRes.value & SIDE_V2_GRID_AUTO_FLOW.row) !== 0
+      && (autoFlowRes.value & SIDE_V2_GRID_AUTO_FLOW.column) !== 0) {
+      errors.push(`${label}.autoFlow must not set row and column bits together`);
+    } else {
+      autoFlow = autoFlowRes.value;
+    }
+  }
+
+  let hasLinePayload = false;
+  for (const field of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+    const res = safeGet(row, field);
+    if (!res.ok) {
+      errors.push(`${label}.${field} could not be read`);
+      continue;
+    }
+    if (res.value === undefined) continue;
+    if (validateGridLineValue(res.value, `${label}.${field}`, errors)) hasLinePayload = true;
+  }
+
+  let flags = 0;
+  const flagsRes = safeGet(row, 'flags');
+  if (!flagsRes.ok) {
+    errors.push(`${label}.flags could not be read`);
+  } else if (flagsRes.value !== undefined) {
+    if (!isU32Code(flagsRes.value)) {
+      errors.push(`${label}.flags must be a u32 integer, got ${describeValue(flagsRes.value)}`);
+    } else if ((flagsRes.value & ~SIDE_V2_GRID_FLAG.known) !== 0) {
+      errors.push(`${label}.flags has unknown bits 0x${(flagsRes.value >>> 0).toString(16)}`);
+    } else {
+      flags = flagsRes.value;
+    }
+  }
+
+  const validateAutoTracks = (field) => {
+    const res = safeGet(row, field);
+    if (!res.ok) {
+      errors.push(`${label}.${field} could not be read`);
+      return 0;
+    }
+    if (res.value === undefined) return 0;
+    const fieldLabel = `${label}.${field}`;
+    if (!safeIsArray(res.value)) {
+      errors.push(`${fieldLabel} must be an array, got ${describeValue(res.value)}`);
+      return 0;
+    }
+    const length = safeArrayLength(res.value);
+    if (length < 0) {
+      errors.push(`${fieldLabel} length could not be read`);
+      return 0;
+    }
+    if (length > SIDE_TABLES_V2_MAX_CHILDREN) {
+      errors.push(`${fieldLabel} has ${length} entries, exceeding the supported limit ${SIDE_TABLES_V2_MAX_CHILDREN}`);
+      return 0;
+    }
+    for (let i = 0; i < length; i += 1) {
+      const entry = safeGet(res.value, i);
+      if (!entry.ok) {
+        errors.push(`${fieldLabel}[${i}] could not be read`);
+        continue;
+      }
+      validateTrackNode(entry.value, `${fieldLabel}[${i}]`, errors, 1, ancestors);
+    }
+    return length;
+  };
+  const autoColumnsLength = validateAutoTracks('autoColumns');
+  const autoRowsLength = validateAutoTracks('autoRows');
+
+  const hasPayload = autoFlow !== 0 || hasLinePayload || autoColumnsLength > 0 || autoRowsLength > 0;
+  if (hasPayload && (flags & SIDE_V2_GRID_FLAG.explicit) === 0) {
+    errors.push(`${label}.flags must set the explicit bit when extension payload is present`);
   }
 }
 
@@ -1436,7 +1576,7 @@ const ROW_FIELDS_BY_KIND = Object.freeze({
   filters: Object.freeze(['steps']),
   backdropFilters: Object.freeze(['steps']),
   backgroundLayers: Object.freeze(['layers']),
-  gridTracks: Object.freeze(['axis', 'tracks', 'columnTracks', 'rowTracks']),
+  gridTracks: Object.freeze(['axis', 'tracks', 'columnTracks', 'rowTracks', 'autoFlow', 'columnStart', 'columnEnd', 'rowStart', 'rowEnd', 'flags', 'autoColumns', 'autoRows']),
   animations: Object.freeze(['entries']),
   textExtras: Object.freeze(['hasTextStroke', 'textStrokeWidth', 'textStrokeColor', 'hasTextFillColor', 'textFillColor', 'fontVariantNumericMask', 'fontFamilyId', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'flexBasisKind', 'flexBasisValue', 'flexBasisPxTerm']),
   tableStyles: Object.freeze(['tableLayout', 'borderCollapse', 'borderSpacingX', 'borderSpacingY', 'borderSpacingCount', 'captionSide', 'emptyCells']),

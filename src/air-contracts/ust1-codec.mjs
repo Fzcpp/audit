@@ -26,34 +26,32 @@
  *   (bytes 56..60) treated as zero.
  *
  * Rows follow the ASV2 canonical field order. UST1 extensions:
- *   - gridTracks tableVersion 1 fieldMask bits (known 0x7f, base canonical
- *     0x1f, payload-derived bits 5/6):
+ *   - gridTracks tableVersion 1 fieldMask bits (known 0x1f, base canonical
+ *     0x07, payload-derived bits 3/4):
  *     bit0 autoFlow u32 (bit0 row, bit1 column, bit2 dense; known 0x7)
  *     bit1 columnStart, columnEnd, rowStart, rowEnd (GridLine =
  *          [kind u32, value u32, name StringId]; kinds 0 auto, 1 integer,
  *          2 span, 3 named, 4 span named)
- *     bit2 templateAreas StringId
- *     bit3 area StringId
- *     bit4 flags u32 (bit0 explicit, bit1 templateAreasPresent; known 0x3)
- *     bit5 autoColumns track list (count + TrackNode*) — payload-derived:
+ *     bit2 flags u32 (bit0 explicit; known 0x1)
+ *     bit3 autoColumns track list (count + TrackNode*) — payload-derived:
  *          set in the table mask iff at least one row has a non-empty list;
  *          absent/empty means the CSS initial `auto` track.
- *     bit6 autoRows track list (same rules as bit5).
+ *     bit4 autoRows track list (same rules as bit3).
  *   - textExtras tableVersion 1 fieldMask bit0 (known 0x01, canonical 0x01):
  *     fontChainId u32 appended after flexBasisPxTerm.
- *   The encoder writes the canonical base masks (0x1f / 0x01 / 0) plus
- *   gridTracks bits 5/6 derived from the table payload, so gridTracks
- *   tables without auto-track payload keep mask 0x1f and their exact
- *   pre-extension bytes. Non-canonical decoders accept any subset of the
- *   known bits 0..4 (absent extension fields default to zero); bits 5/6
- *   must always match the decoded payload. Canonical decoders require base
- *   bits 0..4 on gridTracks, exact 0x01 on textExtras, plus strictly
- *   ascending, deduplicated strings/rows.
+ *   The encoder writes the canonical base masks (0x07 / 0x01 / 0) plus
+ *   gridTracks bits 3/4 derived from the table payload, so gridTracks
+ *   tables without auto-track payload keep mask 0x07. Non-canonical decoders
+ *   accept any subset of the known bits 0..2 (absent extension fields default
+ *   to zero); bits 3/4 must always match the decoded payload. Canonical
+ *   decoders require base bits 0..2 on gridTracks, exact 0x01 on textExtras,
+ *   plus strictly ascending, deduplicated strings/rows.
  *
  * StringId fields (0 = none, otherwise 1..stringCount): images.resourceId,
  * filters/backdropFilters steps[].resourceId, animations entries[].keyframesRef
- * and propertyId, textExtras.fontFamilyId, gridTracks trackNode.nameIds[],
- * gridTracks extension GridLine.name / templateAreas / area.
+ * and propertyId, textExtras.fontFamilyId, gridTracks trackNode.nameIds[]
+ * (tracks/columnTracks/rowTracks/autoColumns/autoRows), gridTracks extension
+ * GridLine.name.
  * TableRef fields (0 = none, otherwise 1..target rowCount):
  * backgroundLayers layers[].gradientRef (gradients), layers[].imageRef (images),
  * filters/backdropFilters steps[].shadowRef (shadows).
@@ -106,27 +104,21 @@ export const UST1_KNOWN_FLAGS = UST1_FLAG_CANONICAL_SORTED_ROWS | UST1_FLAG_HAS_
 
 export const UST1_GRID_EXT_AUTO_FLOW = 1 << 0;
 export const UST1_GRID_EXT_PLACEMENT = 1 << 1;
-export const UST1_GRID_EXT_TEMPLATE_AREAS = 1 << 2;
-export const UST1_GRID_EXT_AREA = 1 << 3;
-export const UST1_GRID_EXT_FLAGS = 1 << 4;
-export const UST1_GRID_EXT_AUTO_COLUMNS = 1 << 5;
-export const UST1_GRID_EXT_AUTO_ROWS = 1 << 6;
+export const UST1_GRID_EXT_FLAGS = 1 << 2;
+export const UST1_GRID_EXT_AUTO_COLUMNS = 1 << 3;
+export const UST1_GRID_EXT_AUTO_ROWS = 1 << 4;
 export const UST1_GRID_KNOWN_FIELD_MASK = UST1_GRID_EXT_AUTO_FLOW
   | UST1_GRID_EXT_PLACEMENT
-  | UST1_GRID_EXT_TEMPLATE_AREAS
-  | UST1_GRID_EXT_AREA
   | UST1_GRID_EXT_FLAGS
   | UST1_GRID_EXT_AUTO_COLUMNS
   | UST1_GRID_EXT_AUTO_ROWS;
-/** Base canonical mask (0x1f) always written for gridTracks tables. */
+/** Base canonical mask (0x07) always written for gridTracks tables. */
 export const UST1_GRID_CANONICAL_BASE_FIELD_MASK = UST1_GRID_EXT_AUTO_FLOW
   | UST1_GRID_EXT_PLACEMENT
-  | UST1_GRID_EXT_TEMPLATE_AREAS
-  | UST1_GRID_EXT_AREA
   | UST1_GRID_EXT_FLAGS;
-/** Canonical base mask; the effective mask adds bits 5/6 from the payload. */
+/** Canonical base mask; the effective mask adds bits 3/4 from the payload. */
 export const UST1_GRID_CANONICAL_FIELD_MASK = UST1_GRID_CANONICAL_BASE_FIELD_MASK;
-/** Payload-derived gridTracks mask bits (bit5 autoColumns, bit6 autoRows). */
+/** Payload-derived gridTracks mask bits (bit3 autoColumns, bit4 autoRows). */
 export const UST1_GRID_PAYLOAD_FIELD_MASK = UST1_GRID_EXT_AUTO_COLUMNS | UST1_GRID_EXT_AUTO_ROWS;
 
 export const UST1_TEXT_EXTRAS_EXT_FONT_CHAIN_ID = 1 << 0;
@@ -141,8 +133,7 @@ export const UST1_GRID_AUTO_FLOW_KNOWN = UST1_GRID_AUTO_FLOW_ROW
   | UST1_GRID_AUTO_FLOW_DENSE;
 
 export const UST1_GRID_FLAG_EXPLICIT = 1 << 0;
-export const UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT = 1 << 1;
-export const UST1_GRID_FLAGS_KNOWN = UST1_GRID_FLAG_EXPLICIT | UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT;
+export const UST1_GRID_FLAGS_KNOWN = UST1_GRID_FLAG_EXPLICIT;
 
 export const UST1_GRID_LINE_AUTO = 0;
 export const UST1_GRID_LINE_INTEGER = 1;
@@ -155,8 +146,6 @@ export const UST1_FNV1A32_PRIME = 0x01000193;
 
 const GRID_EXT_AUTO_FLOW_BIT = UST1_GRID_EXT_AUTO_FLOW;
 const GRID_EXT_PLACEMENT_BIT = UST1_GRID_EXT_PLACEMENT;
-const GRID_EXT_TEMPLATE_AREAS_BIT = UST1_GRID_EXT_TEMPLATE_AREAS;
-const GRID_EXT_AREA_BIT = UST1_GRID_EXT_AREA;
 const GRID_EXT_FLAGS_BIT = UST1_GRID_EXT_FLAGS;
 const GRID_EXT_AUTO_COLUMNS_BIT = UST1_GRID_EXT_AUTO_COLUMNS;
 const GRID_EXT_AUTO_ROWS_BIT = UST1_GRID_EXT_AUTO_ROWS;
@@ -184,11 +173,11 @@ function canonicalFieldMask(kind) {
 }
 
 /**
- * Canonical field mask for a gridTracks table: base canonical mask 0x1f
- * plus bit5 autoColumns / bit6 autoRows when at least one row carries a
- * non-empty list. Works on normalized rows (`autoColumns`/`autoRows`
- * arrays); tables without auto-track payload keep mask 0x1f so their bytes
- * stay identical to the pre-extension encoding.
+ * Canonical field mask for a gridTracks table: base canonical mask 0x07
+ * (autoFlow bit0, placement lines bit1, flags bit2) plus bit3 autoColumns /
+ * bit4 autoRows when at least one row carries a non-empty list. Works on
+ * normalized rows (`autoColumns`/`autoRows` arrays); rows without auto-track
+ * payload keep the base mask 0x07.
  *
  * @param {object[]} rows gridTracks rows (normalized or public shape)
  * @returns {number}
@@ -221,8 +210,6 @@ function minRowWords(kind, fieldMaskLo) {
       let n = 4;
       if (fieldMaskLo & GRID_EXT_AUTO_FLOW_BIT) n += 1;
       if (fieldMaskLo & GRID_EXT_PLACEMENT_BIT) n += 12;
-      if (fieldMaskLo & GRID_EXT_TEMPLATE_AREAS_BIT) n += 1;
-      if (fieldMaskLo & GRID_EXT_AREA_BIT) n += 1;
       if (fieldMaskLo & GRID_EXT_FLAGS_BIT) n += 1;
       if (fieldMaskLo & GRID_EXT_AUTO_COLUMNS_BIT) n += 1;
       if (fieldMaskLo & GRID_EXT_AUTO_ROWS_BIT) n += 1;
@@ -533,7 +520,7 @@ const ROW_KEYS_BY_KIND = Object.freeze({
   gridTracks: new Set([
     'axis', 'tracks', 'columnTracks', 'rowTracks',
     'autoFlow', 'columnStart', 'columnEnd', 'rowStart', 'rowEnd',
-    'templateAreas', 'area', 'flags', 'autoColumns', 'autoRows',
+    'flags', 'autoColumns', 'autoRows',
   ]),
   animations: new Set(['entries']),
   textExtras: new Set([
@@ -912,8 +899,6 @@ function normalizeRow(kind, row, label) {
       const columnEndRes = readOptionalProp(row, 'columnEnd', label);
       const rowStartRes = readOptionalProp(row, 'rowStart', label);
       const rowEndRes = readOptionalProp(row, 'rowEnd', label);
-      const templateAreasRes = readOptionalProp(row, 'templateAreas', label);
-      const areaRes = readOptionalProp(row, 'area', label);
       const flagsRes = readOptionalProp(row, 'flags', label);
       const autoColumnsRes = readOptionalProp(row, 'autoColumns', label);
       const autoRowsRes = readOptionalProp(row, 'autoRows', label);
@@ -924,12 +909,6 @@ function normalizeRow(kind, row, label) {
       const columnEnd = normalizeGridLine(columnEndRes.value, `${label}.columnEnd`);
       const rowStart = normalizeGridLine(rowStartRes.value, `${label}.rowStart`);
       const rowEnd = normalizeGridLine(rowEndRes.value, `${label}.rowEnd`);
-      const templateAreas = templateAreasRes.present
-        ? normalizeU32Value(templateAreasRes.value, `${label}.templateAreas`)
-        : 0;
-      const area = areaRes.present
-        ? normalizeU32Value(areaRes.value, `${label}.area`)
-        : 0;
       const autoColumns = autoColumnsRes.present
         ? normalizeTrackList(autoColumnsRes.value, `${label}.autoColumns`)
         : [];
@@ -943,15 +922,12 @@ function normalizeRow(kind, row, label) {
         const lineSet = (line) => line.kind !== 0 || line.value !== 0 || line.name !== 0;
         const payload = autoFlow !== 0
           || lineSet(columnStart) || lineSet(columnEnd) || lineSet(rowStart) || lineSet(rowEnd)
-          || templateAreas !== 0 || area !== 0
           || autoColumns.length !== 0 || autoRows.length !== 0;
-        const templateAreasPresent = templateAreas !== 0 || templateAreasRes.present;
         const anyExtPresent = autoFlowRes.present || columnStartRes.present || columnEndRes.present
-          || rowStartRes.present || rowEndRes.present || templateAreasRes.present || areaRes.present
+          || rowStartRes.present || rowEndRes.present
           || autoColumnsRes.present || autoRowsRes.present;
-        const explicit = payload || templateAreasPresent || anyExtPresent;
-        flags = (explicit ? UST1_GRID_FLAG_EXPLICIT : 0)
-          | (templateAreasPresent ? UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT : 0);
+        const explicit = payload || anyExtPresent;
+        flags = explicit ? UST1_GRID_FLAG_EXPLICIT : 0;
       }
       return {
         axis: readU32Field(row, 'axis', label),
@@ -963,8 +939,6 @@ function normalizeRow(kind, row, label) {
         columnEnd,
         rowStart,
         rowEnd,
-        templateAreas,
-        area,
         flags,
         autoColumns,
         autoRows,
@@ -1545,27 +1519,18 @@ function validateGridTracksRow(row, ctx) {
   validateGridLine(row.columnEnd, ctx, 'gridTracks.columnEnd');
   validateGridLine(row.rowStart, ctx, 'gridTracks.rowStart');
   validateGridLine(row.rowEnd, ctx, 'gridTracks.rowEnd');
-  checkStringRef(row.templateAreas, ctx, 'gridTracks.templateAreas');
-  checkStringRef(row.area, ctx, 'gridTracks.area');
   if (row.autoColumns.length !== 0) validateTrackList(row.autoColumns, ctx, 'gridTracks.autoColumns');
   if (row.autoRows.length !== 0) validateTrackList(row.autoRows, ctx, 'gridTracks.autoRows');
   if ((row.flags & ~UST1_GRID_FLAGS_KNOWN) !== 0) {
     throw new RangeError(`invalid enum code ${row.flags} at gridTracks.flags`);
   }
-  const templateAreasPresent = (row.flags & UST1_GRID_FLAG_TEMPLATE_AREAS_PRESENT) !== 0;
   const explicit = (row.flags & UST1_GRID_FLAG_EXPLICIT) !== 0;
-  if (!templateAreasPresent && row.templateAreas !== 0) {
-    checkInvalidValue(row.templateAreas, 'gridTracks.templateAreas');
-  }
   const lineSet = (line) => line.kind !== 0 || line.value !== 0 || line.name !== 0;
   const hasExtensionPayload = row.autoFlow !== 0
     || lineSet(row.columnStart)
     || lineSet(row.columnEnd)
     || lineSet(row.rowStart)
     || lineSet(row.rowEnd)
-    || row.templateAreas !== 0
-    || row.area !== 0
-    || templateAreasPresent
     || row.autoColumns.length !== 0
     || row.autoRows.length !== 0;
   if (hasExtensionPayload && !explicit) checkInvalidValue(row.flags, 'gridTracks.flags');
@@ -1934,8 +1899,6 @@ function encodeRowWords(kind, row, fieldMaskLo) {
         pushLineWords(out, row.rowStart);
         pushLineWords(out, row.rowEnd);
       }
-      if (fieldMaskLo & UST1_GRID_EXT_TEMPLATE_AREAS) out.push(row.templateAreas >>> 0);
-      if (fieldMaskLo & UST1_GRID_EXT_AREA) out.push(row.area >>> 0);
       if (fieldMaskLo & UST1_GRID_EXT_FLAGS) out.push(row.flags >>> 0);
       if (fieldMaskLo & UST1_GRID_EXT_AUTO_COLUMNS) pushTrackListWords(out, row.autoColumns, 'gridTracks.autoColumns');
       if (fieldMaskLo & UST1_GRID_EXT_AUTO_ROWS) pushTrackListWords(out, row.autoRows, 'gridTracks.autoRows');
@@ -2303,8 +2266,6 @@ function decodeGridTracksRow(r, fieldMaskLo) {
     columnEnd: { kind: 0, value: 0, name: 0 },
     rowStart: { kind: 0, value: 0, name: 0 },
     rowEnd: { kind: 0, value: 0, name: 0 },
-    templateAreas: 0,
-    area: 0,
     flags: 0,
     autoColumns: [],
     autoRows: [],
@@ -2316,8 +2277,6 @@ function decodeGridTracksRow(r, fieldMaskLo) {
     row.rowStart = r.line('gridTracks.rowStart');
     row.rowEnd = r.line('gridTracks.rowEnd');
   }
-  if (fieldMaskLo & UST1_GRID_EXT_TEMPLATE_AREAS) row.templateAreas = r.u32('gridTracks.templateAreas');
-  if (fieldMaskLo & UST1_GRID_EXT_AREA) row.area = r.u32('gridTracks.area');
   if (fieldMaskLo & UST1_GRID_EXT_FLAGS) row.flags = r.u32('gridTracks.flags');
   if (fieldMaskLo & UST1_GRID_EXT_AUTO_COLUMNS) row.autoColumns = r.trackList('gridTracks.autoColumns');
   if (fieldMaskLo & UST1_GRID_EXT_AUTO_ROWS) row.autoRows = r.trackList('gridTracks.autoRows');
@@ -2543,8 +2502,6 @@ function remapStringRefs(tables, map) {
     }
   }
   for (const row of tables.gridTracks) {
-    row.templateAreas = mapStringId(row.templateAreas, map);
-    row.area = mapStringId(row.area, map);
     row.columnStart.name = mapStringId(row.columnStart.name, map);
     row.columnEnd.name = mapStringId(row.columnEnd.name, map);
     row.rowStart.name = mapStringId(row.rowStart.name, map);
@@ -3183,7 +3140,7 @@ function toPublicRow(kind, row) {
       const hasExt = row.autoFlow !== 0
         || lineSet(row.columnStart) || lineSet(row.columnEnd)
         || lineSet(row.rowStart) || lineSet(row.rowEnd)
-        || row.templateAreas !== 0 || row.area !== 0 || row.flags !== 0
+        || row.flags !== 0
         || row.autoColumns.length !== 0 || row.autoRows.length !== 0;
       if (hasExt) {
         out.autoFlow = row.autoFlow;
@@ -3191,8 +3148,6 @@ function toPublicRow(kind, row) {
         out.columnEnd = publicGridLine(row.columnEnd);
         out.rowStart = publicGridLine(row.rowStart);
         out.rowEnd = publicGridLine(row.rowEnd);
-        out.templateAreas = row.templateAreas;
-        out.area = row.area;
         out.flags = row.flags;
         out.autoColumns = row.autoColumns.map(publicTrack);
         out.autoRows = row.autoRows.map(publicTrack);
@@ -3460,36 +3415,6 @@ const STRING_POOL_CATEGORIES = Object.freeze([
   'gridLineNames',
 ]);
 
-const GRID_EXTENSION_ROW_KEYS = Object.freeze([
-  'autoFlow', 'columnStart', 'columnEnd', 'rowStart', 'rowEnd',
-  'templateAreas', 'area', 'flags', 'autoColumns', 'autoRows',
-]);
-
-// UST1-only gridTracks extension fields are not part of the ASV2 schema:
-// validate/encode ASV2 projections of rows that carry them, while the UST1
-// output keeps (and remaps) the extension payload.
-function projectAsv2Tables(tables) {
-  const out = {};
-  for (const key of Object.keys(tables)) {
-    if (key !== 'gridTracks') {
-      out[key] = tables[key];
-      continue;
-    }
-    const rows = tables[key];
-    out[key] = Array.isArray(rows)
-      ? rows.map((row) => {
-        if (!isPlainRecord(row)) return row;
-        const projected = {};
-        for (const rowKey of Object.keys(row)) {
-          if (!GRID_EXTENSION_ROW_KEYS.includes(rowKey)) projected[rowKey] = row[rowKey];
-        }
-        return projected;
-      })
-      : rows;
-  }
-  return out;
-}
-
 function insertPoolEntry(entry, id, text, label) {
   if (entry.byId.has(id)) {
     if (entry.byId.get(id) !== text) throw new RangeError(`${label} defines id ${id} twice`);
@@ -3635,7 +3560,7 @@ function asv2ToUst1Internal(input, options) {
   if (input instanceof Uint8Array || input instanceof ArrayBuffer) {
     tables = decodeSideTablesV2(toByteView(input));
   } else if (isPlainRecord(input)) {
-    const errors = collectSideTablesErrors(projectAsv2Tables(input));
+    const errors = collectSideTablesErrors(input);
     if (errors.length > 0) throw new RangeError(`invalid ASV2 tables: ${errors[0]}`);
     tables = input;
   } else {
@@ -3696,12 +3621,6 @@ function asv2ToUst1Internal(input, options) {
             if (isPlainRecord(line) && typeof line.name === 'number') {
               line.name = intern('gridLineNames', line.name);
             }
-          }
-          if (row.templateAreas !== undefined && row.templateAreas !== 0) {
-            throw new RangeError(`gridTracks row ${i} templateAreas has no ASV2 string pool category`);
-          }
-          if (row.area !== undefined && row.area !== 0) {
-            throw new RangeError(`gridTracks row ${i} area has no ASV2 string pool category`);
           }
           break;
         }
@@ -3764,13 +3683,6 @@ function ust1ToAsv2Internal(input, options) {
     const outRows = new Array(rows.length);
     for (let i = 0; i < rows.length; i += 1) {
       const src = rows[i];
-      if (kind === 'gridTracks') {
-        for (const key of GRID_EXTENSION_ROW_KEYS) {
-          if (OWN.call(src, key)) {
-            throw new RangeError(`gridTracks row ${i} carries UST1 extended field ${key} not representable in ASV2`);
-          }
-        }
-      }
       if (kind === 'textExtras' && OWN.call(src, 'fontChainId')) {
         throw new RangeError(`textExtras row ${i} carries UST1 fontChainId not representable in ASV2`);
       }
@@ -3800,6 +3712,18 @@ function ust1ToAsv2Internal(input, options) {
           if (Array.isArray(row.rowTracks)) {
             for (const node of row.rowTracks) mapTrackNameIdsReverse(node, lookup);
           }
+          if (Array.isArray(row.autoColumns)) {
+            for (const node of row.autoColumns) mapTrackNameIdsReverse(node, lookup);
+          }
+          if (Array.isArray(row.autoRows)) {
+            for (const node of row.autoRows) mapTrackNameIdsReverse(node, lookup);
+          }
+          for (const lineKey of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+            const line = row[lineKey];
+            if (isPlainRecord(line) && typeof line.name === 'number') {
+              line.name = lookup('gridLineNames', line.name);
+            }
+          }
           break;
         }
         default:
@@ -3815,8 +3739,9 @@ function ust1ToAsv2Internal(input, options) {
 /**
  * Translate UST1 bytes (or a decoded UST1 object) back to ASV2 bytes.
  * Every referenced UST1 string must resolve through `options.stringPools`
- * to its ASV2 numeric id. UST1-only gridTracks extension fields and
- * textExtras.fontChainId are rejected fail-closed.
+ * to its ASV2 numeric id. The gridTracks extension (autoFlow, placement
+ * lines, flags, autoColumns/autoRows) is representable in ASV2 and
+ * round-trips; UST1-only textExtras.fontChainId is rejected fail-closed.
  *
  * @param {Uint8Array|ArrayBuffer|object} input
  * @param {{ stringPools?: object, canonical?: boolean }} [options]
