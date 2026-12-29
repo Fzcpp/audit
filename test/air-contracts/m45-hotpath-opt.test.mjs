@@ -273,6 +273,33 @@ test('M45: containers intern independently', () => {
   assert.equal(b.gradients.length, 2);
 });
 
+test('M45: externally pushed unkeyable row still throws on next intern (fail-closed)', () => {
+  const tables = createSideTables();
+  assert.equal(addSideRowRuntime(tables, 'gradients', cloneSideRow(GRADIENT_ROW)), 1);
+  // Corrupt the stored table behind the index's back: the original linear
+  // scan keys every stored row unguarded, so this must throw TypeError out
+  // of the scan on the next add — never silently skip the corrupt row and
+  // append a duplicate. (R1 P2-1 regression: try/catch swallow removed.)
+  tables.gradients.push({ bad: () => 1 });
+  assert.throws(
+    () => addSideRowRuntime(tables, 'gradients', { kind: 2, angle: 90, stops: [] }),
+    TypeError,
+  );
+});
+
+test('M45: externally duplicated earlier row interns to the earliest id', () => {
+  const tables = createSideTables();
+  const rowB = { kind: 2, angle: 90, stops: [] };
+  assert.equal(addSideRowRuntime(tables, 'gradients', cloneSideRow(GRADIENT_ROW)), 1);
+  assert.equal(addSideRowRuntime(tables, 'gradients', rowB), 2);
+  // Externally duplicate row A at the front: the index still maps A -> 2,
+  // but the linear-scan oracle returns the FIRST match (id 1). The index
+  // shortcut must not win over an earlier duplicate. (R1 P2-1 regression.)
+  tables.gradients.unshift(cloneSideRow(GRADIENT_ROW)); // now [A, A, B]
+  assert.equal(addSideRowRuntime(tables, 'gradients', cloneSideRow(GRADIENT_ROW)), 1);
+  assert.equal(tables.gradients.length, 3, 'no new row appended');
+});
+
 test('M45: fail-closed guards unchanged (unknown kind / bad container)', () => {
   const tables = createSideTables();
   assert.throws(() => addSideRowRuntime(tables, 'nope', {}), TypeError);

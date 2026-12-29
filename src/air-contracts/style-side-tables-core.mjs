@@ -588,7 +588,10 @@ function isSideTableKindRuntime(tableKind) {
 // linear scan, which also rebuilds the index. Row *contents* are never
 // trusted after insertion — rows are deep-copied canonical clones, and a
 // caller mutating a stored row in place changes its recomputed key, which
-// the re-verification catches and the scan then resolves truthfully.
+// the re-verification catches and the scan then resolves truthfully. Rows
+// that no longer canonicalize at all (non-typed values, excessive nesting)
+// are fail-closed: their key-computation TypeError propagates, exactly as
+// the unindexed linear scan did — corrupt tables are never silently skipped.
 const SIDE_TABLE_INDEXES = new WeakMap();
 
 function sideTableIndexFor(tables, tableKind) {
@@ -623,21 +626,12 @@ export function addSideRowRuntime(tables, tableKind, row) {
     // Re-verify: the stored row must still canonicalize to the same key.
     // A caller who replaced/spliced/mutated rows behind our back misses
     // here and takes the scan path, exactly as before this index existed.
-    let storedKey;
-    try {
-      storedKey = sideRowRuntimeKey(table[hit - 1], 0);
-    } catch {
-      storedKey = undefined;
-    }
-    if (storedKey === key) return hit;
+    // Key-computation errors propagate (fail-closed): a stored row that no
+    // longer canonicalizes must throw, not be silently skipped.
+    if (sideRowRuntimeKey(table[hit - 1], 0) === key) return hit;
   }
   for (let i = 0; i < table.length; i += 1) {
-    let existingKey;
-    try {
-      existingKey = sideRowRuntimeKey(table[i], 0);
-    } catch {
-      continue;
-    }
+    const existingKey = sideRowRuntimeKey(table[i], 0);
     if (existingKey === key) {
       index.set(key, i + 1);
       return i + 1;
