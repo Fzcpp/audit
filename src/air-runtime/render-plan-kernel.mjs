@@ -26,6 +26,15 @@
  * LAYOUT, bit2 STYLE, bit3 RENDER, bit4 FONT, bit5 SHARED_MEMORY, bit6
  * ZERO_COPY_ARENA (`AIR_CORE_KNOWN_CAPABILITIES` = 0b1111110).
  *
+ * This module (and its bridge import) is intentionally kept out of
+ * `runtime.mjs`'s static import graph so the wx shared engine bundle does not
+ * carry the adapter/bridge for the default pure-JS `buildRenderPlan` frame
+ * path. Host boot resolves raw sources here — `resolveRenderPlanKernel(source)`
+ * or `resolveRuntimeRenderPlanKernel(deps)`, both re-exported from
+ * `air-runtime/index.mjs` — and injects the resolved handle, bridge, factory or
+ * resolver into `createAirRuntime` (`deps.renderPlanKernel` /
+ * `deps.renderPlanKernelResolver` / `runtime.setRenderPlanKernel`).
+ *
  * Pure JS + WebAssembly only: no Node built-ins, no host globals, LF endings.
  */
 
@@ -1058,13 +1067,18 @@ export function createRenderPlanKernel(options) {
 }
 
 /**
- * Resolve the optional render-plan kernel from runtime `deps`. Supported
- * injections (at most one): `renderPlanKernel` (any `createRenderPlanKernel`
- * source, including a unified-core `{ exports, memory }` pair, a bridge, or
- * standalone wasm bytes/options), `renderPlanBridge`, `renderPlanCore` /
- * `unifiedCore`, or `renderPlanWasmBytes` / `renderPlanWasmModule` /
- * `renderPlanWasmExports`. Absent injections return `null` (default runtime
- * behavior unchanged); malformed or conflicting injections fail closed.
+ * Host-boot helper: resolve the optional render-plan kernel from runtime
+ * `deps`. Supported injections (at most one): `renderPlanKernel` (any
+ * `createRenderPlanKernel` source, including a unified-core `{ exports, memory }`
+ * pair, a bridge, or standalone wasm bytes/options), `renderPlanBridge`,
+ * `renderPlanCore` / `unifiedCore`, or `renderPlanWasmBytes` /
+ * `renderPlanWasmModule` / `renderPlanWasmExports`. Absent injections return
+ * `null` (default runtime behavior unchanged); malformed or conflicting
+ * injections fail closed. Host boot passes the returned handle to
+ * `createAirRuntime({ ...deps, renderPlanKernel: handle })` (dropping the raw
+ * alias keys), or injects `renderPlanKernelResolver: resolveRenderPlanKernel`
+ * alongside the raw source so `createAirRuntime` resolves it through this
+ * module without `runtime.mjs` importing it.
  */
 export function resolveRuntimeRenderPlanKernel(deps) {
   if (!isObjectLike(deps)) return null;

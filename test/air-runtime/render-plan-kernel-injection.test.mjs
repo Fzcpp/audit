@@ -23,7 +23,10 @@ import {
   resolveRenderPlanKernel,
   resolveRuntimeRenderPlanKernel,
 } from '../../src/air-runtime/render-plan-kernel.mjs';
-import { createAirRuntime } from '../../src/air-runtime/runtime.mjs';
+import {
+  RuntimeRenderPlanKernelError,
+  createAirRuntime,
+} from '../../src/air-runtime/runtime.mjs';
 import * as airRuntime from '../../src/air-runtime/index.mjs';
 
 const WASM_PATH = fileURLToPath(new URL('../../crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm', import.meta.url));
@@ -70,12 +73,20 @@ function unifiedExports(split, options = {}) {
   return out;
 }
 
+function freshUnifiedCore(options = {}) {
+  const split = splitInstanceExports();
+  return { split, memory: split.memory, coreExports: unifiedExports(split, options) };
+}
+
 function expectKernelError(fn, code, check) {
   assert.throws(fn, (err) => {
+    // Adapter errors (`RenderPlanKernelError`) and runtime-local kernel errors
+    // (`RuntimeRenderPlanKernelError`, same name/code contract) are both accepted.
     assert.ok(
-      err instanceof RenderPlanKernelError,
+      err instanceof RenderPlanKernelError || err instanceof RuntimeRenderPlanKernelError,
       `expected RenderPlanKernelError(${code}), got ${err && err.name}: ${err && err.message}`,
     );
+    assert.equal(err.name, 'RenderPlanKernelError');
     assert.equal(err.code, code, `error code ${err.code} != ${code}: ${err.message}`);
     if (check) {
       const result = check(err);
@@ -91,6 +102,8 @@ test('M114 module contract: constants, applied export surface and real wasm expo
   assert.equal(typeof airRuntime.resolveRuntimeRenderPlanKernel, 'function');
   assert.equal(airRuntime.RENDER_PLAN_KERNEL_ERROR, RENDER_PLAN_KERNEL_ERROR);
   assert.equal(airRuntime.RenderPlanKernelError, RenderPlanKernelError);
+  assert.equal(airRuntime.RuntimeRenderPlanKernelError, RuntimeRenderPlanKernelError);
+  assert.equal(new RuntimeRenderPlanKernelError('x', 'CODE').name, 'RenderPlanKernelError');
   assert.equal(RENDER_PLAN_KERNEL_ABI_VERSION, 3);
   assert.equal(AIR_CORE_ABI_VERSION, 1);
   assert.deepEqual(AIR_CORE_CAPABILITY, Object.freeze({
@@ -754,27 +767,32 @@ function makeRuntimeDeps(extra = {}) {
   return { root, deps, drawn };
 }
 
-test('M114 runtime wiring: default frames unchanged, injected kernel invoke/dispose, fail-closed construction', () => {
+test('M114 runtime wiring: default unchanged, resolved handle injection, invoke/dispose, frame parity', () => {
   // Default (no kernel dependency): renderPlanKernel is null, invocation fails closed, frames render.
   const baseline = makeRuntimeDeps();
   const baselineRuntime = createAirRuntime(baseline.deps);
   assert.equal(baselineRuntime.renderPlanKernel, null);
+  assert.equal(typeof baselineRuntime.setRenderPlanKernel, 'function');
   baselineRuntime.init({ root: baseline.root });
   baselineRuntime.renderFrame(16);
   assert.equal(baseline.drawn.length, 1);
   expectKernelError(
     () => baselineRuntime.invokeRenderPlanKernel(EMPTY_INPUT),
     RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE,
+    (err) => err instanceof RuntimeRenderPlanKernelError,
   );
   assert.equal(baselineRuntime.disposeRenderPlanKernel(), false);
   baselineRuntime.stop();
 
-  // Injected unified-core exports + memory: kernel is resolved/validated and invocable.
-  const split = splitInstanceExports();
-  const coreExports = unifiedExports(split);
-  const injected = makeRuntimeDeps({ renderPlanKernel: { exports: coreExports, memory: split.memory } });
+  // Host boot resolves raw unified-core { exports, memory } with the adapter (exported from
+  // air-runtime/index.mjs) and injects the resolved handle. runtime.mjs itself never imports
+  // the adapter/bridge, keeping both out of the wx shared engine bundle module graph.
+  const { memory, coreExports } = freshUnifiedCore();
+  const kernel = resolveRenderPlanKernel({ exports: coreExports, memory });
+  assert.equal(kernel.mode, 'unified-core');
+  const injected = makeRuntimeDeps({ renderPlanKernel: kernel });
   const injectedRuntime = createAirRuntime(injected.deps);
-  assert.ok(injectedRuntime.renderPlanKernel);
+  assert.equal(injectedRuntime.renderPlanKernel, kernel);
   assert.equal(injectedRuntime.renderPlanKernel.mode, 'unified-core');
   assert.equal(injectedRuntime.renderPlanKernel.capabilities, AIR_CORE_CAPABILITY.RENDER | AIR_CORE_CAPABILITY.SHARED_MEMORY);
   injectedRuntime.init({ root: injected.root });
@@ -795,6 +813,7 @@ test('M114 runtime wiring: default frames unchanged, injected kernel invoke/disp
 
   // Disposing the kernel closes the handle but leaves the runtime frame path working.
   assert.equal(injectedRuntime.disposeRenderPlanKernel(), true);
+  assert.equal(kernel.disposed, true);
   assert.equal(injectedRuntime.renderPlanKernel, null);
   expectKernelError(
     () => injectedRuntime.invokeRenderPlanKernel(EMPTY_INPUT),
@@ -805,45 +824,455 @@ test('M114 runtime wiring: default frames unchanged, injected kernel invoke/disp
   assert.equal(injected.drawn.length, 2);
   injectedRuntime.stop();
 
-  // Runtime construction fails closed for invalid injections.
+  // Host-boot one-call resolution: resolveRuntimeRenderPlanKernel(deps) -> handle -> deps.renderPlanKernel.
+  const bootSplit = splitInstanceExports();
+  const bootHandle = resolveRuntimeRenderPlanKernel({
+    unifiedCore: { exports: unifiedExports(bootSplit), memory: bootSplit.memory },
+  });
+  assert.equal(bootHandle.mode, 'unified-core');
+  const bootRuntime = createAirRuntime(makeRuntimeDeps({ renderPlanKernel: bootHandle }).deps);
+  assert.equal(bootRuntime.renderPlanKernel, bootHandle);
+  assert.equal(bootRuntime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(bootRuntime.disposeRenderPlanKernel(), true);
+  bootRuntime.stop();
+});
+
+test('M114 runtime injection: resolver, factory and alias paths resolve through the adapter', () => {
+  const make = (extra) => {
+    const made = makeRuntimeDeps(extra);
+    return { ...made, runtime: createAirRuntime(made.deps) };
+  };
+
+  // Injected resolver receives the raw source; runtime.mjs never resolves raw exports itself.
+  const viaKernel = freshUnifiedCore();
+  const resolvedViaKernel = make({
+    renderPlanKernel: { exports: viaKernel.coreExports, memory: viaKernel.memory },
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  });
+  assert.equal(resolvedViaKernel.runtime.renderPlanKernel.mode, 'unified-core');
+  assert.equal(resolvedViaKernel.runtime.renderPlanKernel.capabilities, AIR_CORE_CAPABILITY.RENDER | AIR_CORE_CAPABILITY.SHARED_MEMORY);
+  assert.equal(resolvedViaKernel.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(resolvedViaKernel.runtime.disposeRenderPlanKernel(), true);
+  resolvedViaKernel.runtime.stop();
+
+  // Raw alias fields are normalized into adapter options and resolved through the resolver.
+  const viaCoreCore = freshUnifiedCore();
+  const viaCore = make({
+    renderPlanCore: { exports: viaCoreCore.coreExports, memory: viaCoreCore.memory },
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  });
+  assert.equal(viaCore.runtime.renderPlanKernel.mode, 'unified-core');
+  assert.equal(viaCore.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaCore.runtime.disposeRenderPlanKernel(), true);
+  viaCore.runtime.stop();
+
+  const viaUnified = freshUnifiedCore();
+  const viaUnifiedCore = make({
+    unifiedCore: { exports: viaUnified.coreExports, memory: viaUnified.memory },
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  });
+  assert.equal(viaUnifiedCore.runtime.renderPlanKernel.mode, 'unified-core');
+  assert.equal(viaUnifiedCore.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaUnifiedCore.runtime.disposeRenderPlanKernel(), true);
+  viaUnifiedCore.runtime.stop();
+
+  const viaBytesAlias = make({
+    renderPlanWasmBytes: WASM_BYTES,
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  });
+  assert.equal(viaBytesAlias.runtime.renderPlanKernel.mode, 'standalone');
+  assert.equal(viaBytesAlias.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaBytesAlias.runtime.disposeRenderPlanKernel(), true);
+  viaBytesAlias.runtime.stop();
+
+  const viaModuleAlias = make({
+    renderPlanWasmModule: WASM_MODULE,
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  });
+  assert.equal(viaModuleAlias.runtime.renderPlanKernel.mode, 'standalone');
+  assert.equal(viaModuleAlias.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaModuleAlias.runtime.disposeRenderPlanKernel(), true);
+  viaModuleAlias.runtime.stop();
+
+  const viaExportsAlias = make({
+    renderPlanWasmExports: new WebAssembly.Instance(WASM_MODULE, {}).exports,
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  });
+  assert.equal(viaExportsAlias.runtime.renderPlanKernel.mode, 'standalone');
+  assert.equal(viaExportsAlias.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaExportsAlias.runtime.disposeRenderPlanKernel(), true);
+  viaExportsAlias.runtime.stop();
+
+  const viaOptionsObject = make({
+    renderPlanKernel: { wasmBytes: WASM_BYTES },
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  });
+  assert.equal(viaOptionsObject.runtime.renderPlanKernel.mode, 'standalone');
+  assert.equal(viaOptionsObject.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaOptionsObject.runtime.disposeRenderPlanKernel(), true);
+  viaOptionsObject.runtime.stop();
+
+  const bridgeOwner = createRenderPlanKernel({ wasmBytes: WASM_BYTES });
+  const viaBridgeAlias = make({
+    renderPlanBridge: bridgeOwner.bridge,
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  });
+  assert.equal(viaBridgeAlias.runtime.renderPlanKernel.mode, 'bridge');
+  assert.equal(viaBridgeAlias.runtime.renderPlanKernel.ownedBridge, false);
+  assert.equal(viaBridgeAlias.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaBridgeAlias.runtime.disposeRenderPlanKernel(), false);
+  viaBridgeAlias.runtime.stop();
+  assert.equal(bridgeOwner.dispose(), true);
+
+  // Factory function in deps.renderPlanKernel (called once with the runtime deps).
+  const factoryCore = freshUnifiedCore();
+  let factoryCalls = 0;
+  const viaFactory = make({
+    renderPlanKernel: (depsArg) => {
+      factoryCalls += 1;
+      assert.equal(typeof depsArg, 'object');
+      return resolveRenderPlanKernel({ exports: factoryCore.coreExports, memory: factoryCore.memory });
+    },
+  });
+  assert.equal(factoryCalls, 1);
+  assert.equal(viaFactory.runtime.renderPlanKernel.mode, 'unified-core');
+  assert.equal(viaFactory.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaFactory.runtime.disposeRenderPlanKernel(), true);
+  viaFactory.runtime.stop();
+
+  // Resolver without a source acts as a factory; null keeps the default (no kernel) path.
+  const viaResolverFactory = make({
+    renderPlanKernelResolver: () => resolveRenderPlanKernel({ wasmBytes: WASM_BYTES }),
+  });
+  assert.equal(viaResolverFactory.runtime.renderPlanKernel.mode, 'standalone');
+  assert.equal(viaResolverFactory.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaResolverFactory.runtime.disposeRenderPlanKernel(), true);
+  viaResolverFactory.runtime.stop();
+
+  const nullFactory = make({ renderPlanKernel: () => null });
+  assert.equal(nullFactory.runtime.renderPlanKernel, null);
   expectKernelError(
-    () => createAirRuntime(makeRuntimeDeps({
-      renderPlanKernel: {
-        exports: unifiedExports(split, { caps: AIR_CORE_CAPABILITY.SHARED_MEMORY }),
-        memory: split.memory,
-      },
-    }).deps),
-    RENDER_PLAN_KERNEL_ERROR.CAPABILITY_UNSUPPORTED,
+    () => nullFactory.runtime.invokeRenderPlanKernel(EMPTY_INPUT),
+    RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE,
   );
+  nullFactory.runtime.stop();
+
+  const nullResolverFactory = make({ renderPlanKernelResolver: () => null });
+  assert.equal(nullResolverFactory.runtime.renderPlanKernel, null);
+  nullResolverFactory.runtime.stop();
+
+  // Bare bridge accepted directly without a resolver: wrapped as a non-owned mode 'bridge' handle,
+  // and the caller's RenderPlanBridge stays live after the wrapper is disposed.
+  const owner = createRenderPlanKernel({ wasmBytes: WASM_BYTES });
+  const viaBridgeDeps = make({ renderPlanBridge: owner.bridge });
+  const bridgeKernel = viaBridgeDeps.runtime.renderPlanKernel;
+  assert.equal(bridgeKernel.mode, 'bridge');
+  assert.equal(bridgeKernel.ownedBridge, false);
+  assert.equal(bridgeKernel.bridge, owner.bridge);
+  assert.equal(bridgeKernel.abiVersion, 3);
+  assert.equal(bridgeKernel.capabilities, null);
+  assert.equal(bridgeKernel.coreAbiVersion, null);
+  assert.equal(bridgeKernel.hasCapability(AIR_CORE_CAPABILITY.RENDER), false);
+  assert.equal(bridgeKernel.describe().mode, 'bridge');
+  assert.equal(bridgeKernel.describe().ownedBridge, false);
+  assert.equal(viaBridgeDeps.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(bridgeKernel.buildSnapshot(SNAPSHOT_SCENE).itemCount, 1);
+  assert.equal(bridgeKernel.tryBuild(EMPTY_INPUT).ok, true);
+  assert.equal(viaBridgeDeps.runtime.disposeRenderPlanKernel(), false, 'bare bridge wrapper is non-owned');
+  assert.equal(bridgeKernel.disposed, true);
+  expectKernelError(() => bridgeKernel.build(EMPTY_INPUT), RENDER_PLAN_KERNEL_ERROR.DISPOSED);
+  assert.equal(owner.build(EMPTY_INPUT).itemCount, 0, 'owner bridge remains usable after wrapper dispose');
+  viaBridgeDeps.runtime.stop();
+  assert.equal(owner.dispose(), true);
+
+  // Minimal duck-typed bridge: invoke/buildSnapshot/tryBuild wrapper behavior.
+  const echoedCalls = [];
+  const minimalBridge = {
+    build(input) {
+      echoedCalls.push(input);
+      return { echoed: input };
+    },
+  };
+  const minimal = make({ renderPlanKernel: minimalBridge });
+  assert.equal(minimal.runtime.renderPlanKernel.mode, 'bridge');
+  assert.equal(minimal.runtime.renderPlanKernel.abiVersion, null);
+  assert.deepEqual(minimal.runtime.invokeRenderPlanKernel({ marker: 1 }), { echoed: { marker: 1 } });
+  const echoedTry = minimal.runtime.renderPlanKernel.tryBuild({ marker: 2 });
+  assert.equal(echoedTry.ok, true);
+  assert.deepEqual(echoedTry.result, { echoed: { marker: 2 } });
   expectKernelError(
-    () => createAirRuntime(makeRuntimeDeps({ renderPlanKernel: { exports: {}, memory: split.memory } }).deps),
-    RENDER_PLAN_KERNEL_ERROR.MISSING_EXPORTS,
+    () => minimal.runtime.renderPlanKernel.buildSnapshot(SNAPSHOT_SCENE),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+    (err) => /buildSnapshot/.test(err.message),
   );
+  assert.equal(minimal.runtime.disposeRenderPlanKernel(), false);
+  minimal.runtime.stop();
+
+  const failingMinimal = make({ renderPlanKernel: { build() { throw new Error('invoke failed'); } } });
+  const failedTry = failingMinimal.runtime.renderPlanKernel.tryBuild({});
+  assert.equal(failedTry.ok, false);
+  assert.equal(failedTry.error.message, 'invoke failed');
+  assert.throws(() => failingMinimal.runtime.invokeRenderPlanKernel({}), /invoke failed/);
+  assert.equal(failingMinimal.runtime.disposeRenderPlanKernel(), false);
+  failingMinimal.runtime.stop();
+
+  // A resolved handle passed through the renderPlanBridge alias is kept as-is (mode preserved).
+  const handleCore = freshUnifiedCore();
+  const handleKernel = resolveRenderPlanKernel({ exports: handleCore.coreExports, memory: handleCore.memory });
+  const viaBridgeHandle = make({ renderPlanBridge: handleKernel });
+  assert.equal(viaBridgeHandle.runtime.renderPlanKernel, handleKernel);
+  assert.equal(viaBridgeHandle.runtime.renderPlanKernel.mode, 'unified-core');
+  assert.equal(viaBridgeHandle.runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(viaBridgeHandle.runtime.disposeRenderPlanKernel(), true);
+  viaBridgeHandle.runtime.stop();
+});
+
+test('M114 runtime fail-closed: raw sources need host-boot resolution, conflicts and invalid sources reject', () => {
+  const { memory, coreExports } = freshUnifiedCore();
+
+  // Raw unified-core exports + memory / wasm sources passed straight to runtime without a
+  // resolver fail closed: runtime.mjs must not import the adapter/bridge to resolve them.
+  for (const extra of [
+    { renderPlanKernel: { exports: coreExports, memory } },
+    { unifiedCore: { exports: coreExports, memory } },
+    { renderPlanCore: { exports: coreExports, memory } },
+    { renderPlanWasmBytes: WASM_BYTES },
+    { renderPlanWasmModule: WASM_MODULE },
+    { renderPlanWasmExports: new WebAssembly.Instance(WASM_MODULE, {}).exports },
+  ]) {
+    expectKernelError(
+      () => createAirRuntime(makeRuntimeDeps(extra).deps),
+      RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+      (err) => /resolveRenderPlanKernel/.test(err.message),
+    );
+  }
   expectKernelError(
     () => createAirRuntime(makeRuntimeDeps({ renderPlanKernel: {} }).deps),
     RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+    (err) => /resolveRenderPlanKernel/.test(err.message),
   );
   expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanKernel: 'nope' }).deps),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+  );
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanBridge: {} }).deps),
+    RENDER_PLAN_KERNEL_ERROR.BRIDGE_INVALID,
+  );
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanBridge: { build: 'nope' } }).deps),
+    RENDER_PLAN_KERNEL_ERROR.BRIDGE_INVALID,
+  );
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanBridge: { build() {}, disposed: true } }).deps),
+    RENDER_PLAN_KERNEL_ERROR.BRIDGE_DISPOSED,
+  );
+  const hostileBridge = {};
+  Object.defineProperty(hostileBridge, 'build', { get() { throw new Error('bridge boom'); } });
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanBridge: hostileBridge }).deps),
+    RENDER_PLAN_KERNEL_ERROR.BRIDGE_INVALID,
+    (err) => err.field === 'build' && /bridge boom/.test(err.message),
+  );
+
+  // Disposed / hostile already-resolved handles fail closed at construction.
+  const disposedCore = freshUnifiedCore();
+  const disposedKernel = resolveRenderPlanKernel({ exports: disposedCore.coreExports, memory: disposedCore.memory });
+  assert.equal(disposedKernel.build(EMPTY_INPUT).itemCount, 0);
+  assert.equal(disposedKernel.dispose(), true);
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanKernel: disposedKernel }).deps),
+    RENDER_PLAN_KERNEL_ERROR.DISPOSED,
+  );
+  const hostileHandle = {};
+  Object.defineProperty(hostileHandle, 'invoke', { get() { throw new Error('invoke boom'); } });
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanKernel: hostileHandle }).deps),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+    (err) => err.field === 'invoke' && /invoke boom/.test(err.message),
+  );
+  const hostileDisposed = { invoke() {} };
+  Object.defineProperty(hostileDisposed, 'disposed', { get() { throw new Error('disposed boom'); } });
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanKernel: hostileDisposed }).deps),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+    (err) => /disposed boom/.test(err.message),
+  );
+  const hostileDeps = makeRuntimeDeps().deps;
+  Object.defineProperty(hostileDeps, 'renderPlanKernel', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('deps boom'); },
+  });
+  expectKernelError(
+    () => createAirRuntime(hostileDeps),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS,
+    (err) => err.key === 'renderPlanKernel',
+  );
+
+  // Conflicting sources fail closed.
+  const conflictKernel = resolveRenderPlanKernel({ wasmBytes: WASM_BYTES });
+  expectKernelError(
     () => createAirRuntime(makeRuntimeDeps({
-      renderPlanKernel: { exports: coreExports, memory: split.memory },
+      renderPlanKernel: conflictKernel,
       renderPlanBridge: { build() {} },
     }).deps),
     RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS,
+    (err) => Array.isArray(err.conflict)
+      && err.conflict.includes('renderPlanKernel')
+      && err.conflict.includes('renderPlanBridge'),
+  );
+  conflictKernel.dispose();
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanKernelResolver: 'nope' }).deps),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_OPTIONS,
+    (err) => err.key === 'renderPlanKernelResolver',
   );
 
-  // Alternate runtime deps aliases resolve identically (bridge / standalone bytes).
-  const owner = createRenderPlanKernel({ wasmBytes: WASM_BYTES });
-  const viaBridgeDeps = makeRuntimeDeps({ renderPlanBridge: owner.bridge });
-  const viaBridgeRuntime = createAirRuntime(viaBridgeDeps.deps);
-  assert.equal(viaBridgeRuntime.renderPlanKernel.mode, 'bridge');
-  assert.equal(viaBridgeRuntime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
-  viaBridgeRuntime.stop();
-  owner.dispose();
+  // Adapter fail-closed checks propagate untouched through the resolver (typed adapter errors).
+  const badCapsCore = freshUnifiedCore({ caps: AIR_CORE_CAPABILITY.SHARED_MEMORY });
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({
+      renderPlanKernel: { exports: badCapsCore.coreExports, memory: badCapsCore.memory },
+      renderPlanKernelResolver: resolveRenderPlanKernel,
+    }).deps),
+    RENDER_PLAN_KERNEL_ERROR.CAPABILITY_UNSUPPORTED,
+    (err) => err instanceof RenderPlanKernelError,
+  );
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({
+      renderPlanKernel: { exports: {}, memory },
+      renderPlanKernelResolver: resolveRenderPlanKernel,
+    }).deps),
+    RENDER_PLAN_KERNEL_ERROR.MISSING_EXPORTS,
+    (err) => err instanceof RenderPlanKernelError,
+  );
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({
+      renderPlanKernel: { wasmBytes: new Uint8Array([0, 1, 2, 3]) },
+      renderPlanKernelResolver: resolveRenderPlanKernel,
+    }).deps),
+    RENDER_PLAN_KERNEL_ERROR.BRIDGE_INVALID,
+    (err) => err instanceof RenderPlanKernelError && err.bridgeCode === RENDER_PLAN_BRIDGE_ERROR.WASM_COMPILE_FAILED,
+  );
 
-  const viaBytesDeps = makeRuntimeDeps({ renderPlanWasmBytes: WASM_BYTES });
-  const viaBytesRuntime = createAirRuntime(viaBytesDeps.deps);
-  assert.equal(viaBytesRuntime.renderPlanKernel.mode, 'standalone');
-  assert.equal(viaBytesRuntime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
-  assert.equal(viaBytesRuntime.disposeRenderPlanKernel(), true);
-  viaBytesRuntime.stop();
+  // Resolver returning null / a raw source / throwing fails closed.
+  const badResolverDeps = (resolver) => makeRuntimeDeps({
+    unifiedCore: { exports: coreExports, memory },
+    renderPlanKernelResolver: resolver,
+  }).deps;
+  expectKernelError(
+    () => createAirRuntime(badResolverDeps(() => null)),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+  );
+  expectKernelError(
+    () => createAirRuntime(badResolverDeps(() => ({ exports: coreExports, memory }))),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+  );
+  expectKernelError(
+    () => createAirRuntime(badResolverDeps(() => { throw 'resolver string boom'; })),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+    (err) => /resolver string boom/.test(err.message) && err.cause === 'resolver string boom',
+  );
+  expectKernelError(
+    () => createAirRuntime(badResolverDeps(() => { throw new TypeError('resolver error boom'); })),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+    (err) => err.cause instanceof TypeError && /resolver error boom/.test(err.message),
+  );
+
+  // Factory failures fail closed; typed adapter errors from a factory propagate untouched.
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({
+      renderPlanKernel: () => ({ exports: coreExports, memory }),
+    }).deps),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+  );
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({ renderPlanKernel: () => { throw 42; } }).deps),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+    (err) => err.cause === 42,
+  );
+  expectKernelError(
+    () => createAirRuntime(makeRuntimeDeps({
+      renderPlanKernel: () => {
+        const zeroCaps = freshUnifiedCore({ caps: 0 });
+        return resolveRenderPlanKernel({ exports: zeroCaps.coreExports, memory: zeroCaps.memory });
+      },
+    }).deps),
+    RENDER_PLAN_KERNEL_ERROR.CAPABILITY_UNSUPPORTED,
+    (err) => err instanceof RenderPlanKernelError,
+  );
+});
+
+test('M114 runtime setRenderPlanKernel: late wiring, replacement, resolver path and fail-closed', () => {
+  const made = makeRuntimeDeps();
+  const runtime = createAirRuntime(made.deps);
+  assert.equal(runtime.renderPlanKernel, null);
+  assert.equal(typeof runtime.setRenderPlanKernel, 'function');
+  expectKernelError(
+    () => runtime.invokeRenderPlanKernel(EMPTY_INPUT),
+    RENDER_PLAN_KERNEL_ERROR.KERNEL_UNAVAILABLE,
+  );
+
+  // Late wiring of a resolved handle.
+  const lateCore = freshUnifiedCore();
+  const handle = resolveRenderPlanKernel({ exports: lateCore.coreExports, memory: lateCore.memory });
+  assert.equal(runtime.setRenderPlanKernel(handle), handle);
+  assert.equal(runtime.renderPlanKernel, handle);
+  assert.equal(runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(runtime.disposeRenderPlanKernel(), true);
+  assert.equal(runtime.renderPlanKernel, null);
+
+  // null clears; a factory replaces; a bare bridge wraps as non-owned mode 'bridge'.
+  assert.equal(runtime.setRenderPlanKernel(null), null);
+  assert.equal(runtime.renderPlanKernel, null);
+  const owner = createRenderPlanKernel({ wasmBytes: WASM_BYTES });
+  const installed = runtime.setRenderPlanKernel(() => owner.bridge);
+  assert.equal(installed.mode, 'bridge');
+  assert.equal(installed.ownedBridge, false);
+  assert.equal(runtime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(runtime.disposeRenderPlanKernel(), false, 'factory bridge wrapper is non-owned');
+  assert.equal(owner.dispose(), true);
+
+  // Raw sources need the resolver configured at construction (host boot injects it).
+  const { memory, coreExports } = freshUnifiedCore();
+  expectKernelError(
+    () => runtime.setRenderPlanKernel({ exports: coreExports, memory }),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+  );
+  expectKernelError(
+    () => runtime.setRenderPlanKernel({}),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+  );
+  expectKernelError(
+    () => runtime.setRenderPlanKernel({ build: 'nope' }),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+  );
+  const disposedSplit = splitInstanceExports();
+  const disposedHandle = resolveRenderPlanKernel({ exports: unifiedExports(disposedSplit), memory: disposedSplit.memory });
+  assert.equal(disposedHandle.build(EMPTY_INPUT).itemCount, 0);
+  assert.equal(disposedHandle.dispose(), true);
+  expectKernelError(
+    () => runtime.setRenderPlanKernel(disposedHandle),
+    RENDER_PLAN_KERNEL_ERROR.DISPOSED,
+  );
+  assert.equal(runtime.renderPlanKernel, null);
+  runtime.stop();
+
+  // Resolver-configured runtime accepts raw sources through the setter API.
+  const resolverRuntime = createAirRuntime(makeRuntimeDeps({
+    renderPlanKernelResolver: resolveRenderPlanKernel,
+  }).deps);
+  assert.equal(resolverRuntime.renderPlanKernel, null);
+  const resolverCore = freshUnifiedCore();
+  const lateKernel = resolverRuntime.setRenderPlanKernel({ exports: resolverCore.coreExports, memory: resolverCore.memory });
+  assert.equal(lateKernel.mode, 'unified-core');
+  assert.equal(resolverRuntime.invokeRenderPlanKernel(EMPTY_INPUT).itemCount, 0);
+  assert.equal(resolverRuntime.disposeRenderPlanKernel(), true);
+  assert.equal(resolverRuntime.disposeRenderPlanKernel(), false);
+  expectKernelError(
+    () => resolverRuntime.setRenderPlanKernel({}),
+    RENDER_PLAN_KERNEL_ERROR.INVALID_SOURCE,
+  );
+  resolverRuntime.stop();
 });
