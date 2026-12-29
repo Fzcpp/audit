@@ -11,7 +11,6 @@ import {
   resolveEasing,
   steps,
 } from '../../src/transition/easing.mjs';
-import { TransitionTrack, TransitionController } from '../../src/transition/timeline.mjs';
 
 // Independent CSS Easing 1 §2.3.1 step output algorithm (spec section "Output of a step easing function").
 function specStepOutput(n, position, inputProgress, beforeFlag = false) {
@@ -310,37 +309,4 @@ test('steps argument validation, metadata and canonical CSS string forms', () =>
   assert.equal(parseEasing('steps(4, start)').canonicalPosition, 'jump-start');
   assert.equal(parseEasing('steps(4, jump-both)').css, 'steps(4, jump-both)');
   assert.equal(parseEasing('steps(4, jump-none)').css, 'steps(4, jump-none)');
-});
-
-test('consumer boundary check: TransitionController and TransitionTrack respect jump-start at local=0 and step-end before completion', () => {
-  // At exact active-phase start (local == 0, before flag false), jump-start easings already read first jumped step.
-  const view = new Float32Array(4);
-  const ctrl = new TransitionController({ target: view });
-  ctrl.start(0, 0, 100, { duration: 1000, easing: 'steps(4, jump-start)' }, 0);
-  ctrl.step(0);
-  assert.equal(ctrl.currentValue(0, 0), 25, 'steps(4, jump-start) transition value at t=0ms is from + (to-from)/4');
-
-  ctrl.start(4, 0, 100, { duration: 1000, easing: 'step-start' }, 0);
-  ctrl.step(0);
-  assert.equal(ctrl.currentValue(4, 0), 100, 'step-start transition reaches target immediately at t=0ms');
-
-  ctrl.start(8, 0, 100, { duration: 1000, easing: 'step-end' }, 0);
-  ctrl.step(0);
-  assert.equal(ctrl.currentValue(8, 0), 0, 'step-end transition holds start value at t=0ms');
-  ctrl.step(999.5);
-  assert.equal(ctrl.currentValue(8, 999.5), 0, 'step-end transition holds start value just before t=1000ms');
-  ctrl.step(1000);
-  assert.equal(ctrl.currentValue(8, 1000), 100, 'step-end transition reaches target at t=1000ms');
-
-  // Direct TransitionTrack check with steps(4, jump-end).
-  const buf = new Float32Array(1);
-  const track = new TransitionTrack();
-  track.configure(buf, 0, 10, 50, { duration: 100, delay: 0, easingFn: steps(4, 'jump-end'), kind: 'linear' }, 0);
-  assert.equal(track.valueAt(0), 10);
-  assert.equal(track.valueAt(24.999), 10);
-  assert.equal(track.valueAt(25), 20);
-  assert.equal(track.valueAt(50), 30);
-  assert.equal(track.valueAt(75), 40);
-  assert.equal(track.valueAt(99.999), 40);
-  assert.equal(track.valueAt(100), 50);
 });

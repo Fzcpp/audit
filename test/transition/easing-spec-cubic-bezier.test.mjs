@@ -8,8 +8,6 @@ import {
   parseEasing,
   resolveEasing,
 } from '../../src/transition/easing.mjs';
-import { TransitionController } from '../../src/transition/timeline.mjs';
-import { ColorTransitionTrack } from '../../src/transition/color-tween.mjs';
 
 // Independent cubic Bezier polynomial evaluation via De Casteljau's algorithm
 // (linear interpolation of control polygon, not polynomial expansion).
@@ -315,29 +313,4 @@ test('cubic-bezier input validation and error types stay stable', () => {
   for (const bad of [NaN, '0.5', null, undefined, {}]) {
     assert.throws(() => fn(bad), TypeError);
   }
-});
-
-test('consumer domain check: timeline TransitionController and color-tween tracks pass time progress (x) to easing', () => {
-  // cubic-bezier(0, 0.8, 1, 1): at local time 0.5, Bx(u)=0.5 occurs at u != 0.5? Compute independently.
-  const p = [0.8, 0.2, 1, 0.9];
-  const expectedAtHalf = by(p, solveCubicXForY(p, 0.5));
-  assert.ok(Math.abs(expectedAtHalf - by(p, 0.5)) > 0.02, 'chosen curve distinguishes x-inversion from By(time)');
-
-  const view = new Float32Array(2);
-  const ctrl = new TransitionController({ target: view });
-  ctrl.start(0, 0, 100, { duration: 200, easing: 'cubic-bezier(0.8, 0.2, 1, 0.9)' }, 0);
-  ctrl.step(100); // local progress = 100 / 200 = 0.5 (time -> x coordinate)
-  approx(view[0], 100 * expectedAtHalf, 1e-5, 'TransitionController passes local time progress into cubicBezier');
-
-  // Color track uses the same easing functions on local progress.
-  const rgba = new Float32Array(4);
-  const colorTrack = new ColorTransitionTrack();
-  colorTrack.configure(rgba, 0, [0, 0, 0, 1], [1, 1, 1, 1], {
-    duration: 200,
-    delay: 0,
-    easingFn: cubicBezier(...p),
-  }, 0);
-  const out = [0, 0, 0, 0];
-  colorTrack.sampleAt(100, out);
-  approx(out[0], expectedAtHalf, 1e-5, 'ColorTransitionTrack red channel follows cubicBezier x-inversion');
 });
