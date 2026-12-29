@@ -62,6 +62,16 @@
  *     (same ancestor clipping semantics as the previous engine), `scrollWidth`
  *     is approximated from descendant extents for clipping containers.
  *
+ * Wasm source injection: besides the standalone `audit_layout_kernel.wasm`
+ * bytes/module/default loaders, hosts on the unified persistent core may pass
+ * `layoutExports` / `layoutCore` / `exports` (an exports table, an Instance, or
+ * a `{ exports, memory }` wrapper) plus an optional shared `memory` /
+ * `sharedMemory` / `wasmMemory` option. Injected bindings fail closed on
+ * missing/non-callable `air_layout_*` exports, invalid or conflicting memory,
+ * unsupported `air_layout_abi_version`, and (when present) a malformed
+ * `air_core_abi_version` / `air_core_capabilities` namespace contract
+ * (layout capability bit required).
+ *
  * Pure JS + WebAssembly only: no Node built-ins, no host DOM globals, no
  * TextEncoder/TextDecoder, no dynamic code generation, LF endings.
  */
@@ -102,6 +112,15 @@ export const RUST_LAYOUT_SOURCE = 'wasm';
 export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
 
 const V2_VERSION = 2;
+// Unified persistent core contract (crates/audit-core, ADR-030):
+// `air_core_abi_version() -> 1`, `air_core_capabilities() -> u32` bitmask with
+// the layout namespace bit set (reserved bit 0 = 0, known bits 1..6; mirrors
+// src/air-kernel-core/capability-router.mjs CORE_CAP / CORE_KNOWN_MASK).
+const CORE_ABI_VERSION = 1;
+const CORE_CAP_LAYOUT = 1 << 1;
+const CORE_KNOWN_MASK = 0x7e;
+const CORE_ABI_EXPORT = 'air_core_abi_version';
+const CORE_CAP_EXPORT = 'air_core_capabilities';
 const HEADER_FULL = 1;
 const HEADER_INCREMENTAL = 2;
 const HEADER_BYTES = 48;
@@ -222,6 +241,8 @@ const REQUIRED_EXPORTS = Object.freeze([
   'air_layout_set_side_tables',
 ]);
 
+const REQUIRED_FUNCTIONS = Object.freeze(REQUIRED_EXPORTS.filter((name) => name !== 'memory'));
+
 const V2W = STYLE_V2_WORD;
 const V2U = STYLE_V2_UNIT;
 
@@ -263,11 +284,20 @@ export function hasDefaultLayoutWasmSource() {
   return Boolean(defaultWasmExports || defaultWasmSource);
 }
 
+function isObjectLike(value) {
+  return Boolean(value && (typeof value === 'object' || typeof value === 'function'));
+}
+
+function isMemoryLike(memory) {
+  return Boolean(memory && typeof memory === 'object'
+    && memory.buffer && typeof memory.buffer.byteLength === 'number');
+}
+
 function looksLikeExports(obj) {
   return Boolean(obj && typeof obj === 'object'
-    && typeof obj.air_layout_session_new === 'function'
-    && typeof obj.air_layout_set_tree === 'function'
-    && obj.memory && obj.memory.buffer);
+    && typeof safeGet(obj, 'air_layout_session_new') === 'function'
+    && typeof safeGet(obj, 'air_layout_set_tree') === 'function'
+    && isMemoryLike(safeGet(obj, 'memory')));
 }
 
 function instantiateSync(bytes, WA) {
@@ -284,19 +314,221 @@ function instantiateSync(bytes, WA) {
   }
 }
 
-function resolveWasmExports(options) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const direct = [
-    opts.layoutExports,
-    opts.wasmExports,
-    opts.layoutWasmExports,
-    opts.layoutInstance && opts.layoutInstance.exports,
-    opts.wasmInstance && opts.wasmInstance.exports,
-    opts.layoutWasmInstance && opts.layoutWasmInstance.exports,
-  ];
-  for (let i = 0; i < direct.length; i += 1) {
-    if (looksLikeExports(direct[i])) return direct[i];
+// Inline layout engines still use the standalone `audit_layout_kernel.wasm`.
+// Hosts on the unified persistent core (crates/audit-core, ADR-030) may
+// instead inject the core instance's layout-namespace exports plus the shared
+// linear memory: a `{ exports, memory }` core/instance binding, a plain
+// exports table, or an Instance, with an optional shared `memory` option
+// (same option-naming groups as the render-plan kernel injection contract).
+// The default standalone bytes/module/default-source loader path is unchanged.
+const CORE_INJECTION_KEYS = Object.freeze(['layoutCore', 'core', 'unifiedCore']);
+const EXPORTS_INJECTION_KEYS = Object.freeze([
+  'layoutExports',
+  'wasmExports',
+  'layoutWasmExports',
+  'exports',
+  'coreExports',
+]);
+const INSTANCE_INJECTION_KEYS = Object.freeze([
+  'layoutInstance',
+  'wasmInstance',
+  'layoutWasmInstance',
+  'instance',
+]);
+const MEMORY_INJECTION_KEYS = Object.freeze([
+  'memory',
+  'sharedMemory',
+  'wasmMemory',
+  'layoutMemory',
+  'coreMemory',
+]);
+
+function withResolvedMemory(exportsObj, memory) {
+  if (!memory || safeGet(exportsObj, 'memory') === memory) return exportsObj;
+  const bound = {};
+  for (const key of Object.keys(exportsObj)) bound[key] = exportsObj[key];
+  bound.memory = memory;
+  return bound;
+}
+
+function extractInjectedBinding(value) {
+  if (!isObjectLike(value)) return null;
+  const directExports = safeGet(value, 'exports');
+  const instance = safeGet(value, 'instance');
+  let nested = null;
+  if (directExports !== undefined && directExports !== null) {
+    nested = directExports;
+  } else if (instance && safeGet(instance, 'exports') !== undefined && safeGet(instance, 'exports') !== null) {
+    nested = safeGet(instance, 'exports');
   }
+  if (nested !== null) {
+    if (!isObjectLike(nested)) return null;
+    let capabilities = safeGet(value, 'capabilities');
+    if (capabilities === undefined || capabilities === null) capabilities = safeGet(value, 'airCoreCapabilities');
+    return {
+      exports: nested,
+      wrapperMemory: safeGet(value, 'memory'),
+      capabilities,
+      wrapper: true,
+    };
+  }
+  return { exports: value, wrapperMemory: undefined, capabilities: undefined, wrapper: false };
+}
+
+function resolveInjectedMemory(options, candidate) {
+  const entries = [];
+  const push = (source, value) => {
+    if (value !== undefined && value !== null) entries.push({ source, value });
+  };
+  push('exports.memory', safeGet(candidate.exports, 'memory'));
+  push('injected.memory', candidate.wrapperMemory);
+  for (let i = 0; i < MEMORY_INJECTION_KEYS.length; i += 1) {
+    const key = MEMORY_INJECTION_KEYS[i];
+    push(`options.${key}`, options[key]);
+  }
+  const seen = new Set();
+  let chosen = null;
+  let chosenSource = null;
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (isObjectLike(entry.value)) {
+      if (seen.has(entry.value)) continue;
+      seen.add(entry.value);
+    }
+    if (!isMemoryLike(entry.value)) {
+      return {
+        memory: null,
+        provided: true,
+        error: new RustLayoutError(
+          `rust-layout: injected memory from ${entry.source} is not a WebAssembly.Memory-like object with a buffer`,
+          'AIR_LAYOUT_MEMORY_INVALID',
+          { stage: 'init', source: entry.source },
+        ),
+      };
+    }
+    if (chosen === null) {
+      chosen = entry.value;
+      chosenSource = entry.source;
+    } else {
+      return {
+        memory: null,
+        provided: true,
+        error: new RustLayoutError(
+          `rust-layout: conflicting shared memories injected (${chosenSource} vs ${entry.source})`,
+          'AIR_LAYOUT_MEMORY_CONFLICT',
+          { stage: 'init', sources: [chosenSource, entry.source] },
+        ),
+      };
+    }
+  }
+  return { memory: chosen, provided: entries.length > 0, source: chosenSource, error: null };
+}
+
+function resolveInjectedBinding(options) {
+  const sourceGroups = [
+    { label: 'core', keys: CORE_INJECTION_KEYS },
+    { label: 'exports', keys: EXPORTS_INJECTION_KEYS },
+    { label: 'instance', keys: INSTANCE_INJECTION_KEYS },
+  ];
+  const presentGroups = [];
+  for (let g = 0; g < sourceGroups.length; g += 1) {
+    const group = sourceGroups[g];
+    const found = [];
+    for (let i = 0; i < group.keys.length; i += 1) {
+      const value = options[group.keys[i]];
+      if (value !== undefined && value !== null) found.push({ key: group.keys[i], value });
+    }
+    if (found.length > 0) presentGroups.push({ label: group.label, found });
+  }
+  if (presentGroups.length > 1) {
+    const conflict = presentGroups.flatMap((group) => group.found.map((entry) => entry.key));
+    return {
+      binding: null,
+      error: new RustLayoutError(
+        `rust-layout: options combine multiple wasm injection sources (${conflict.join(', ')})`,
+        'AIR_LAYOUT_INJECTION_CONFLICT',
+        { stage: 'init', conflict },
+      ),
+    };
+  }
+  let key = null;
+  let raw;
+  if (presentGroups.length === 1) {
+    const group = presentGroups[0];
+    for (let i = 1; i < group.found.length; i += 1) {
+      if (group.found[i].value !== group.found[0].value) {
+        const conflict = group.found.map((entry) => entry.key);
+        return {
+          binding: null,
+          error: new RustLayoutError(
+            `rust-layout: options provide conflicting ${group.label} injection values (${conflict.join(', ')})`,
+            'AIR_LAYOUT_INJECTION_CONFLICT',
+            { stage: 'init', conflict },
+          ),
+        };
+      }
+    }
+    key = group.found[0].key;
+    raw = group.found[0].value;
+  }
+  const hasMemoryOption = MEMORY_INJECTION_KEYS.some((name) => options[name] !== undefined && options[name] !== null);
+  if (key === null && !hasMemoryOption) return null;
+  if (key === null) {
+    const memoryOnly = resolveInjectedMemory(options, { exports: {}, wrapperMemory: undefined });
+    if (memoryOnly.error) return { binding: null, error: memoryOnly.error };
+    const missing = missingExports(memoryOnly.memory ? { memory: memoryOnly.memory } : {});
+    return {
+      binding: null,
+      error: new RustLayoutError(
+        `rust-layout: shared memory was injected without layout wasm exports (missing: ${missing.join(', ')})`,
+        'AIR_LAYOUT_WASM_INCOMPLETE',
+        { stage: 'init', missing },
+      ),
+    };
+  }
+  const candidate = extractInjectedBinding(raw);
+  if (!candidate) {
+    return {
+      binding: null,
+      error: new RustLayoutError(
+        `rust-layout: ${key} is not an exports table, wasm instance, or { exports, memory } binding`,
+        'AIR_LAYOUT_WASM_INCOMPLETE',
+        { stage: 'init', missing: REQUIRED_EXPORTS.slice(), source: key },
+      ),
+    };
+  }
+  const memoryResult = resolveInjectedMemory(options, candidate);
+  if (memoryResult.error) return { binding: null, error: memoryResult.error };
+  const memory = memoryResult.memory;
+  const exportsObj = candidate.exports;
+  const bound = memory ? withResolvedMemory(exportsObj, memory) : exportsObj;
+  const missing = missingExports(bound);
+  if (missing.length > 0) {
+    return {
+      binding: null,
+      error: new RustLayoutError(
+        `rust-layout: wasm module is missing ABI v2 exports: ${missing.join(', ')}`,
+        'AIR_LAYOUT_WASM_INCOMPLETE',
+        { stage: 'init', missing, source: key },
+      ),
+    };
+  }
+  return {
+    binding: {
+      api: bound,
+      memory,
+      injected: true,
+      wrapperCapabilities: candidate.capabilities,
+      source: key,
+    },
+    error: null,
+  };
+}
+
+function resolveWasmBinding(options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const injected = resolveInjectedBinding(opts);
+  if (injected) return injected;
   const WA = opts.WebAssemblyModule
     || opts.webAssemblyModule
     || (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
@@ -311,29 +543,187 @@ function resolveWasmExports(options) {
     if (!cand) continue;
     if (WA && typeof WA.Module === 'function' && cand instanceof WA.Module) {
       const ex = instantiateSync(cand, WA);
-      if (looksLikeExports(ex)) return ex;
+      if (looksLikeExports(ex)) {
+        return {
+          binding: { api: ex, memory: ex.memory, injected: false, wrapperCapabilities: undefined, source: 'bytes' },
+          error: null,
+        };
+      }
       continue;
     }
     if (cand instanceof ArrayBuffer || ArrayBuffer.isView(cand) || Array.isArray(cand)) {
       const ex = instantiateSync(cand, WA);
-      if (looksLikeExports(ex)) return ex;
+      if (looksLikeExports(ex)) {
+        return {
+          binding: { api: ex, memory: ex.memory, injected: false, wrapperCapabilities: undefined, source: 'bytes' },
+          error: null,
+        };
+      }
     }
   }
-  if (looksLikeExports(defaultWasmExports)) return defaultWasmExports;
+  if (looksLikeExports(defaultWasmExports)) {
+    return {
+      binding: { api: defaultWasmExports, memory: defaultWasmExports.memory, injected: false, wrapperCapabilities: undefined, source: 'default' },
+      error: null,
+    };
+  }
   if (defaultWasmSource && !defaultWasmInstantiated) {
     defaultWasmInstantiated = true;
     const ex = instantiateSync(defaultWasmSource, WA);
     if (looksLikeExports(ex)) {
       defaultWasmExports = ex;
-      return ex;
+      return {
+        binding: { api: ex, memory: ex.memory, injected: false, wrapperCapabilities: undefined, source: 'default' },
+        error: null,
+      };
     }
   }
-  return null;
+  return { binding: null, error: null };
 }
 
 function missingExports(exportsObj) {
-  if (!exportsObj || typeof exportsObj !== 'object') return REQUIRED_EXPORTS.slice();
-  return REQUIRED_EXPORTS.filter((name) => exportsObj[name] === undefined);
+  if (!isObjectLike(exportsObj)) return REQUIRED_EXPORTS.slice();
+  const missing = [];
+  if (!isMemoryLike(safeGet(exportsObj, 'memory'))) missing.push('memory');
+  for (let i = 0; i < REQUIRED_FUNCTIONS.length; i += 1) {
+    if (typeof safeGet(exportsObj, REQUIRED_FUNCTIONS[i]) !== 'function') missing.push(REQUIRED_FUNCTIONS[i]);
+  }
+  return missing;
+}
+
+function checkLayoutAbiVersion(exportsObj) {
+  let version;
+  try {
+    version = exportsObj.air_layout_abi_version();
+  } catch (err) {
+    throw new RustLayoutError(
+      `rust-layout: air_layout_abi_version threw: ${err && err.message ? err.message : String(err)}`,
+      'AIR_LAYOUT_ABI_VERSION',
+      { stage: 'init', cause: err },
+    );
+  }
+  if (typeof version !== 'number' || !Number.isInteger(version) || (version >>> 0) !== V2_VERSION) {
+    throw new RustLayoutError(
+      `rust-layout: unsupported air_layout ABI version ${String(version)} (expected ${V2_VERSION})`,
+      'AIR_LAYOUT_ABI_VERSION',
+      { stage: 'init', expected: V2_VERSION, actual: version },
+    );
+  }
+}
+
+function validateCapabilityMask(raw, source) {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 0xffffffff) {
+    throw new RustLayoutError(
+      `rust-layout: ${source} returned an invalid air_core capability mask ${String(raw)}`,
+      'AIR_LAYOUT_CAPABILITY_INVALID',
+      { stage: 'init', source },
+    );
+  }
+  const mask = raw >>> 0;
+  if ((mask & 1) !== 0) {
+    throw new RustLayoutError(
+      `rust-layout: ${source} sets reserved air_core capability bit 0 (mask ${mask})`,
+      'AIR_LAYOUT_CAPABILITY_INVALID',
+      { stage: 'init', source, mask },
+    );
+  }
+  const unknown = (mask & ~CORE_KNOWN_MASK) >>> 0;
+  if (unknown !== 0) {
+    throw new RustLayoutError(
+      `rust-layout: ${source} carries unknown air_core capability bits (mask ${mask})`,
+      'AIR_LAYOUT_CAPABILITY_INVALID',
+      { stage: 'init', source, mask, unknownBits: unknown },
+    );
+  }
+  if ((mask & CORE_CAP_LAYOUT) === 0) {
+    throw new RustLayoutError(
+      `rust-layout: ${source} does not advertise the layout namespace capability (mask ${mask}, need bit ${CORE_CAP_LAYOUT})`,
+      'AIR_LAYOUT_CAPABILITY_MISSING',
+      { stage: 'init', source, mask },
+    );
+  }
+  return mask;
+}
+
+function readWrapperCapabilityMask(value) {
+  if (typeof value === 'number') return value;
+  if (isObjectLike(value)) {
+    const mask = safeGet(value, 'mask');
+    if (typeof mask === 'number') return mask;
+  }
+  return value;
+}
+
+function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
+  const coreAbi = safeGet(exportsObj, CORE_ABI_EXPORT);
+  const coreCaps = safeGet(exportsObj, CORE_CAP_EXPORT);
+  const hasAbi = coreAbi !== undefined;
+  const hasCaps = coreCaps !== undefined;
+  let exportMask = null;
+  if (hasAbi || hasCaps) {
+    if (!hasAbi || !hasCaps) {
+      const missing = !hasAbi ? CORE_ABI_EXPORT : CORE_CAP_EXPORT;
+      throw new RustLayoutError(
+        `rust-layout: unified core exports are incomplete (missing ${missing})`,
+        'AIR_LAYOUT_CORE_EXPORTS_INCOMPLETE',
+        { stage: 'init', missing },
+      );
+    }
+    if (typeof coreAbi !== 'function') {
+      throw new RustLayoutError(
+        `rust-layout: unified core export ${CORE_ABI_EXPORT} is not a function`,
+        'AIR_LAYOUT_CAPABILITY_INVALID',
+        { stage: 'init', source: CORE_ABI_EXPORT },
+      );
+    }
+    if (typeof coreCaps !== 'function') {
+      throw new RustLayoutError(
+        `rust-layout: unified core export ${CORE_CAP_EXPORT} is not a function`,
+        'AIR_LAYOUT_CAPABILITY_INVALID',
+        { stage: 'init', source: CORE_CAP_EXPORT },
+      );
+    }
+    let coreVersion;
+    try {
+      coreVersion = coreAbi();
+    } catch (err) {
+      throw new RustLayoutError(
+        `rust-layout: ${CORE_ABI_EXPORT} threw: ${err && err.message ? err.message : String(err)}`,
+        'AIR_LAYOUT_CORE_ABI_VERSION',
+        { stage: 'init', cause: err },
+      );
+    }
+    if (typeof coreVersion !== 'number' || !Number.isInteger(coreVersion) || (coreVersion >>> 0) !== CORE_ABI_VERSION) {
+      throw new RustLayoutError(
+        `rust-layout: unsupported air_core ABI version ${String(coreVersion)} (expected ${CORE_ABI_VERSION})`,
+        'AIR_LAYOUT_CORE_ABI_VERSION',
+        { stage: 'init', expected: CORE_ABI_VERSION, actual: coreVersion },
+      );
+    }
+    let rawMask;
+    try {
+      rawMask = coreCaps();
+    } catch (err) {
+      throw new RustLayoutError(
+        `rust-layout: ${CORE_CAP_EXPORT} threw: ${err && err.message ? err.message : String(err)}`,
+        'AIR_LAYOUT_CAPABILITY_INVALID',
+        { stage: 'init', source: CORE_CAP_EXPORT, cause: err },
+      );
+    }
+    exportMask = validateCapabilityMask(rawMask, CORE_CAP_EXPORT);
+  }
+  let wrapperMask = null;
+  if (wrapperCapabilities !== undefined && wrapperCapabilities !== null) {
+    wrapperMask = validateCapabilityMask(readWrapperCapabilityMask(wrapperCapabilities), 'capabilities');
+  }
+  if (exportMask !== null && wrapperMask !== null && exportMask !== wrapperMask) {
+    throw new RustLayoutError(
+      `rust-layout: injected capabilities mask ${wrapperMask} disagrees with ${CORE_CAP_EXPORT}() mask ${exportMask}`,
+      'AIR_LAYOUT_CAPABILITY_INVALID',
+      { stage: 'init', expected: exportMask, actual: wrapperMask },
+    );
+  }
+  return exportMask !== null ? exportMask : wrapperMask;
 }
 
 // ---------------------------------------------------------------------------
@@ -1923,6 +2313,8 @@ export class RustLayoutError extends Error {
       for (const key of ['stage', 'status', 'call']) {
         if (details[key] !== undefined) this[key] = details[key];
       }
+      this.details = Object.freeze({ ...details });
+      if (details.cause !== undefined) this.cause = details.cause;
     }
   }
 }
@@ -2702,7 +3094,11 @@ function encodeSideTableStream(records) {
 
 export function createRustLayout(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
-  let wasm = resolveWasmExports(opts);
+  let resolved = resolveWasmBinding(opts);
+  let wasmBinding = resolved.binding;
+  let wasm = wasmBinding ? wasmBinding.api : null;
+  let wasmError = resolved.error;
+  let wasmValidated = false;
   let sessionHandle = 0;
   let lastSubmission = null;
   let lastOutputSnapshot = null;
@@ -2710,7 +3106,16 @@ export function createRustLayout(options = {}) {
   const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
 
   function ensureWasm() {
-    if (!wasm) wasm = resolveWasmExports(opts);
+    if (wasmError) throw wasmError;
+    if (!wasm) {
+      resolved = resolveWasmBinding(opts);
+      if (resolved.error) {
+        wasmError = resolved.error;
+        throw wasmError;
+      }
+      wasmBinding = resolved.binding;
+      wasm = wasmBinding ? wasmBinding.api : null;
+    }
     if (!wasm) {
       throw new RustLayoutError(
         'rust-layout: audit_layout_kernel.wasm ABI v2 exports are required (pass layoutExports / layoutWasmBytes / layoutWasmModule)',
@@ -2718,21 +3123,18 @@ export function createRustLayout(options = {}) {
         { stage: 'init' },
       );
     }
-    const missing = missingExports(wasm);
-    if (missing.length > 0) {
-      throw new RustLayoutError(
-        `rust-layout: wasm module is missing ABI v2 exports: ${missing.join(', ')}`,
-        'AIR_LAYOUT_WASM_INCOMPLETE',
-        { stage: 'init' },
-      );
-    }
-    const version = typeof wasm.air_layout_abi_version === 'function' ? wasm.air_layout_abi_version() : 0;
-    if ((version >>> 0) !== V2_VERSION) {
-      throw new RustLayoutError(
-        `rust-layout: unsupported air_layout ABI version ${version} (expected ${V2_VERSION})`,
-        'AIR_LAYOUT_ABI_VERSION',
-        { stage: 'init' },
-      );
+    if (!wasmValidated) {
+      const missing = missingExports(wasm);
+      if (missing.length > 0) {
+        throw new RustLayoutError(
+          `rust-layout: wasm module is missing ABI v2 exports: ${missing.join(', ')}`,
+          'AIR_LAYOUT_WASM_INCOMPLETE',
+          { stage: 'init', missing },
+        );
+      }
+      checkLayoutAbiVersion(wasm);
+      validateUnifiedCoreBinding(wasm, wasmBinding ? wasmBinding.wrapperCapabilities : undefined);
+      wasmValidated = true;
     }
     return wasm;
   }
@@ -5184,14 +5586,28 @@ export function createRustLayout(options = {}) {
     resetStats,
     dispose,
     getCapabilities() {
+      let binding = wasmBinding;
+      let error = wasmError;
+      if (!binding && !error) {
+        const refreshed = resolveWasmBinding(opts);
+        binding = refreshed.binding;
+        error = refreshed.error;
+      }
+      const api = binding ? binding.api : null;
+      const detailMissing = error && error.details && Array.isArray(error.details.missing)
+        ? error.details.missing.slice()
+        : REQUIRED_EXPORTS.slice();
+      const wasmInfo = {
+        available: Boolean(api),
+        injected: Boolean(binding && binding.injected),
+        exports: api ? Object.keys(api) : [],
+        missingExports: api ? missingExports(api) : detailMissing,
+      };
+      if (error) wasmInfo.error = { code: error.code || 'RUST_LAYOUT_ERROR', message: error.message };
       return {
         engine: RUST_LAYOUT_ENGINE_NAME,
         source: RUST_LAYOUT_SOURCE,
-        wasm: {
-          available: Boolean(wasm || resolveWasmExports(opts)),
-          exports: wasm ? Object.keys(wasm) : [],
-          missingExports: wasm ? missingExports(wasm) : REQUIRED_EXPORTS.slice(),
-        },
+        wasm: wasmInfo,
       };
     },
   };
