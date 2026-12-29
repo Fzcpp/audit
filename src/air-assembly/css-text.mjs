@@ -1,8 +1,10 @@
 /**
- * Pure-JS CSS text extraction for the AIR1 runtime assembly.
+ * Pure-JS CSS text parsing for the AIR1 build/runtime stack.
  *
- * Turns `<style>` text and injected CSS strings into the rule list accepted by
- * `air-style/resolver.mjs` (`StyleResolver.setRules`):
+ * Parses stylesheet text (the offline bake-rules tool (air-compiler)
+ * consumes `parseCssTextToRules`; declarations feed `layout-options.mjs`) into
+ * rule records accepted by `air-style/resolver.mjs`
+ * (`StyleResolver.setRules`):
  *   { selector, declarations: [{ prop, value, important }], media, order }
  *
  * Supported: comments, qualified rules, declaration lists, `!important`, `@media <query>` blocks
@@ -21,11 +23,11 @@
  * (`@font-face`, `@layer`, ...) are skipped and counted in stats. Block comments are replaced
  * by a single space where the neighbouring characters would otherwise glue into a different
  * token; comment-like text inside quoted strings and `url(...)` tokens is preserved.
- * Invalid complex selectors are dropped individually (browser-like recovery); a rule whose
- * selector list has no valid complex selector left is skipped entirely.
+ * This module is build-time parsing only (selector validation and rule compilation
+ * happen offline in the air-compiler bake-rules tool -> APR1); the runtime never
+ * compiles CSS text.
  */
 
-import { parseSelectorList } from '../air-style/selector.mjs';
 import { parseKeyframes } from '../air-style/values.mjs';
 
 /** Selector matching elements that must not produce layout/render boxes. */
@@ -893,88 +895,4 @@ export function collectStyleTexts(doc, cssTexts = []) {
     }
   }
   return out;
-}
-
-/**
- * Compile CSS source texts into resolver rules. Each top-level complex selector in a selector list
- * is validated on its own and invalid ones are dropped individually (browser-like recovery); a rule
- * with no valid complex selector left is skipped and counted in skippedRules.
- * @param {string[]} cssTexts
- * @returns {{ rules: Array<object>, stats: object }}
- */
-export function compileCssTextsToRules(cssTexts = []) {
-  const state = {
-    rules: [],
-    keyframes: [],
-    imports: [],
-    skippedRules: 0,
-    skippedSelectors: [],
-    parseErrors: [],
-    order: 0,
-    importOrder: 0,
-  };
-  const sources = Array.isArray(cssTexts) ? cssTexts : [];
-  let sourceIndex = 0;
-  for (const text of sources) {
-    if (typeof text !== 'string' || !text.trim()) {
-      sourceIndex += 1;
-      continue;
-    }
-    const parsed = parseCssTextToRules(text, { startOrder: state.order, startImportOrder: state.importOrder });
-    state.order = parsed.nextOrder;
-    state.importOrder = parsed.nextImportOrder;
-    state.skippedRules += parsed.skippedRules;
-    for (const message of parsed.parseErrors) state.parseErrors.push(`css[${sourceIndex}]: ${message}`);
-    for (const rule of parsed.rules) state.rules.push(rule);
-    if (Array.isArray(parsed.keyframes)) for (const entry of parsed.keyframes) state.keyframes.push(entry);
-    if (Array.isArray(parsed.imports)) for (const entry of parsed.imports) state.imports.push(entry);
-    sourceIndex += 1;
-  }
-  const validRules = [];
-  const recordInvalidSelector = (selectorText, err) => {
-    state.skippedSelectors.push({
-      selector: selectorText.slice(0, 120),
-      message: err && typeof err.message === 'string' ? err.message : String(err),
-    });
-  };
-  for (const rule of state.rules) {
-    const compact = String(rule.selector).trim();
-    const parts = splitTopLevelCss(compact, ',').map((part) => part.trim());
-    const kept = [];
-    for (const part of parts) {
-      if (!part) {
-        recordInvalidSelector('', new Error('empty selector in selector list'));
-        continue;
-      }
-      try {
-        parseSelectorList(part);
-        kept.push(part);
-      } catch (err) {
-        recordInvalidSelector(part, err);
-      }
-    }
-    if (kept.length === 0) {
-      state.skippedRules += 1;
-      continue;
-    }
-    if (kept.length === parts.length) {
-      validRules.push(rule);
-    } else {
-      validRules.push({ ...rule, selector: kept.join(', ') });
-    }
-  }
-  return {
-    rules: validRules,
-    keyframes: state.keyframes,
-    imports: state.imports,
-    stats: {
-      sourceCount: sources.length,
-      ruleCount: validRules.length,
-      keyframesCount: state.keyframes.length,
-      imports: state.imports,
-      skippedRules: state.skippedRules,
-      skippedSelectors: state.skippedSelectors,
-      parseErrors: state.parseErrors,
-    },
-  };
 }

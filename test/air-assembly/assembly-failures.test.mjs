@@ -25,6 +25,7 @@ import {
 } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
+const EMPTY_RULES = { version: 1, rules: [] };
 
 function expectAssemblyError(fn, code, messagePattern = null) {
   let caught = null;
@@ -59,7 +60,7 @@ test('invalid options and missing or incomplete platform fail closed with struct
 
 test('option validation rejects bad html, cssTexts, viewport and composite shapes', () => {
   const platform = createFakePlatform({});
-  const base = { platform, shaperWasmBytes: WASM };
+  const base = { platform, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES };
   expectAssemblyError(() => createAir1RuntimeAssembly({ ...base, html: 42 }), AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, /html/);
   expectAssemblyError(() => createAir1RuntimeAssembly({ ...base, cssTexts: '.a{color:red}' }), AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, /cssTexts/);
   expectAssemblyError(() => createAir1RuntimeAssembly({ ...base, cssTexts: ['ok', 7] }), AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, /cssTexts\[1\]/);
@@ -72,15 +73,15 @@ test('option validation rejects bad html, cssTexts, viewport and composite shape
 test('missing or invalid shaper wasm fails closed before creating GL resources', () => {
   const platform = createFakePlatform({});
   expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform, html: '<div></div>' }),
+    () => createAir1RuntimeAssembly({ platform, html: '<div></div>', precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
   );
   expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform, html: '<div></div>', shaperWasmBytes: new Uint8Array(0) }),
+    () => createAir1RuntimeAssembly({ platform, html: '<div></div>', shaperWasmBytes: new Uint8Array(0), precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.SHAPER_REQUIRED,
   );
   const err = expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform, html: '<div></div>', shaperWasmBytes: new Uint8Array([1, 2, 3, 4]) }),
+    () => createAir1RuntimeAssembly({ platform, html: '<div></div>', shaperWasmBytes: new Uint8Array([1, 2, 3, 4]), precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
   );
   assert.ok(err.cause instanceof Error, 'shaper error preserves original cause');
@@ -95,6 +96,7 @@ test('invalid fontBytes fails closed with FONT_OPEN_FAILED', () => {
       html: '<div></div>',
       shaperWasmBytes: WASM,
       fontBytes: new Uint8Array(128).fill(7),
+      precompiledRules: EMPTY_RULES,
     }),
     AIR_ASSEMBLY_ERROR.FONT_OPEN_FAILED,
   );
@@ -104,7 +106,7 @@ test('invalid fontBytes fails closed with FONT_OPEN_FAILED', () => {
 test('null WebGL2 context and platform WebGL2 errors map to WEBGL2_UNAVAILABLE', () => {
   const nullPlatform = createFakePlatform({ getWebGL2Context: () => null });
   const err1 = expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform: nullPlatform, html: '<div></div>', shaperWasmBytes: WASM }),
+    () => createAir1RuntimeAssembly({ platform: nullPlatform, html: '<div></div>', shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.WEBGL2_UNAVAILABLE,
     /WebGL2/,
   );
@@ -116,7 +118,7 @@ test('null WebGL2 context and platform WebGL2 errors map to WEBGL2_UNAVAILABLE',
     },
   });
   const err2 = expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform: throwPlatform, html: '<div></div>', shaperWasmBytes: WASM }),
+    () => createAir1RuntimeAssembly({ platform: throwPlatform, html: '<div></div>', shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.WEBGL2_UNAVAILABLE,
     /WebGL2 required: no fallback/,
   );
@@ -126,7 +128,7 @@ test('null WebGL2 context and platform WebGL2 errors map to WEBGL2_UNAVAILABLE',
 test('texture manager failure and renderer failure surface structured errors', () => {
   const badGlPlatform = createFakePlatform({ getWebGL2Context: () => ({}) });
   const err1 = expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform: badGlPlatform, html: '<div></div>', shaperWasmBytes: WASM }),
+    () => createAir1RuntimeAssembly({ platform: badGlPlatform, html: '<div></div>', shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.TEXTURE_MANAGER_FAILED,
   );
   assert.ok(err1.cause instanceof Error);
@@ -137,7 +139,7 @@ test('texture manager failure and renderer failure surface structured errors', (
   };
   const badRendererPlatform = createFakePlatform({ getWebGL2Context: () => gl });
   const err2 = expectAssemblyError(
-    () => createAir1RuntimeAssembly({ platform: badRendererPlatform, html: '<div></div>', shaperWasmBytes: WASM }),
+    () => createAir1RuntimeAssembly({ platform: badRendererPlatform, html: '<div></div>', shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.RENDERER_FAILED,
     /mock shader failure/,
   );
@@ -151,6 +153,7 @@ test('rasterizeMissingGlyphs:false fails the frame closed on visible text with d
     html: '<div style="font-size:20px;color:#fff;width:200px;height:40px">A</div>',
     shaperWasmBytes: WASM,
     rasterizeMissingGlyphs: false,
+    precompiledRules: EMPTY_RULES,
   });
   try {
     const result = handle.renderFrame(10);
@@ -174,6 +177,7 @@ test('rasterizer returning no glyph fails the frame closed instead of blank gree
     platform,
     html: '<div style="font-size:20px;color:#fff;width:200px;height:40px">AB</div>',
     shaperWasmBytes: WASM,
+    precompiledRules: EMPTY_RULES,
   });
   try {
     const result = handle.renderFrame(10);
@@ -189,7 +193,7 @@ test('rasterizer returning no glyph fails the frame closed instead of blank gree
 test('browserBootstrapAir1 requires injected env or prebuilt host and validates the host contract', () => {
   expectAssemblyError(() => browserBootstrapAir1(null), AIR_ASSEMBLY_ERROR.INVALID_OPTIONS);
   expectAssemblyError(
-    () => browserBootstrapAir1({ html: '<div></div>', shaperWasmBytes: WASM }),
+    () => browserBootstrapAir1({ html: '<div></div>', shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.BROWSER_ENV_REQUIRED,
     /options\.env/,
   );
@@ -201,7 +205,7 @@ test('browserBootstrapAir1 requires injected env or prebuilt host and validates 
   assert.ok(err.details.missing.includes('createDocumentShim'));
   const fake = createFakeBrowserEnv({});
   expectAssemblyError(
-    () => browserBootstrapAir1({ env: fake.env, viewport: { width: -5, height: 10 }, shaperWasmBytes: WASM }),
+    () => browserBootstrapAir1({ env: fake.env, viewport: { width: -5, height: 10 }, shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
   );
 });
@@ -214,6 +218,7 @@ test('browserBootstrapAir1 renders through the browser host shell and publishes 
     html: '<div style="width:100%;height:30px;background:#123456"></div>',
     viewport: { width: 320, height: 240, dpr: 1 },
     shaperWasmBytes: WASM,
+    precompiledRules: EMPTY_RULES,
     fetchBytes: (url) => {
       fetchCalls.push(url);
       return Promise.resolve(new Uint8Array([4, 5, 6]));
@@ -248,7 +253,7 @@ test('browserBootstrapAir1 renders through the browser host shell and publishes 
 test('browserBootstrapAir1 surfaces WebGL2 absence as WEBGL2_UNAVAILABLE', () => {
   const fake = createFakeBrowserEnv({ webgl2: null });
   const err = expectAssemblyError(
-    () => browserBootstrapAir1({ env: fake.env, html: '<div></div>', shaperWasmBytes: WASM }),
+    () => browserBootstrapAir1({ env: fake.env, html: '<div></div>', shaperWasmBytes: WASM, precompiledRules: EMPTY_RULES }),
     AIR_ASSEMBLY_ERROR.WEBGL2_UNAVAILABLE,
     /WebGL2 required: no fallback/,
   );
@@ -263,6 +268,7 @@ test('browserBootstrapAir1 accepts a prebuilt host without env and exposes host/
     host,
     html: '<div style="width:100%;height:10px;background:#ff0000"></div>',
     shaperWasmBytes: WASM,
+    precompiledRules: EMPTY_RULES,
   });
   try {
     assert.equal(handle.host, host);
@@ -288,7 +294,9 @@ test('index.mjs re-exports the assembly surface and CSS parser handles usable ru
   assert.equal(typeof airAssembly.createPlatformView, 'function');
   assert.equal(typeof airAssembly.resolveViewportOption, 'function');
   assert.equal(typeof airAssembly.parseCssTextToRules, 'function');
-  assert.equal(typeof airAssembly.compileCssTextsToRules, 'function');
+  assert.equal('compileCssTextsToRules' in airAssembly, false, 'runtime CSS text compiler removed');
+  assert.equal(typeof airAssembly.decodePrecompiledRules, 'function');
+  assert.equal(typeof airAssembly.normalizePrecompiledRulesOption, 'function');
   assert.equal(typeof airAssembly.collectStyleTexts, 'function');
   assert.equal(typeof airAssembly.AIR_ASSEMBLY_ERROR, 'object');
   assert.ok(Array.isArray(airAssembly.BASE_HIDE_RULES));
@@ -410,6 +418,7 @@ test('test files stay pure Node with no third-party imports', () => {
     const imports = [...raw.matchAll(/^import[\s\S]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
     for (const spec of imports) {
       const ok = spec.startsWith('node:') || spec.startsWith('../../src/air-') || spec.startsWith('./')
+        || spec.startsWith('../air-compiler/') || spec.startsWith('../../tools/air-compiler/')
         || spec === '../../src/platform/wx/wx-air-boot.mjs';
       assert.ok(ok, `${file} imports disallowed module ${spec}`);
     }
@@ -423,6 +432,7 @@ test('dispose cancels the pending scheduled frame and drained frames emit no dra
     platform,
     html: '<div style="width:10px;height:10px;background:#ff0000"></div>',
     shaperWasmBytes: WASM,
+    precompiledRules: EMPTY_RULES,
   });
   assert.equal(platform.__state.queue.size, 1, 'init schedules one runtime frame');
   const scheduledId = platform.__state.queue.keys().next().value;

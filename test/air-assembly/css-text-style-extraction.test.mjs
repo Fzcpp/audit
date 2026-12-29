@@ -1,12 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  parseCssDeclarations,
-  parseCssTextToRules,
-  compileCssTextsToRules,
-  stripCssComments,
-} from '../../src/air-assembly/css-text.mjs';
+import { parseCssDeclarations, parseCssTextToRules, stripCssComments } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 function declMap(declarations) {
   const map = new Map();

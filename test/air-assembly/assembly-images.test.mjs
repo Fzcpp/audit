@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { AIR_ASSEMBLY_ERROR, createAir1RuntimeAssembly } from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR } from '../../src/air-assembly/index.mjs';
 import {
   IMAGE_PAGE_BASE,
   createImageResourceLoader,
@@ -21,6 +21,7 @@ import {
   colorMatches,
   assertClose,
 } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const TTF = buildTestTtf();

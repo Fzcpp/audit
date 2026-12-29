@@ -9,7 +9,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import {
   DISPLAY,
   STYLE_U32,
@@ -23,6 +23,7 @@ import {
   readFontShaperWasm,
   buildTestTtf,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const VP = Object.freeze({ width: 800, height: 600, dpr: 1 });
@@ -251,9 +252,8 @@ test('single-doc visibility: hidden, class, aria/data attribute and inline style
 
 test('single-doc text: textContent, data, nodeValue writes and appended text update glyph runs and layout widths', async () => {
   const css = 'body { margin: 0; } #t { font-family: TestSans; font-size: 20px; color: rgb(255, 255, 255); }';
-  const { boot } = await createRealBoot(css, '<div id="t">abc</div>', { font: true });
+  const { boot } = await createRealBoot(css, '<div id="t">abc</div>');
   try {
-    assert.equal(boot.runtimeHandle.fontState, 'loaded');
     const r1 = boot.render(16);
     assert.equal(r1.rendered, true);
     assert.equal(r1.assembly.drawnGlyphs, 3);

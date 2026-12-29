@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import {
   createFakeEnv,
@@ -13,6 +13,7 @@ import {
   readFontShaperWasm,
   buildTestTtf,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/perf-timing/index.html';
 const DOM_HTML = '<html><body><div id="box" style="width:120px;height:40px">hi</div></body></html>';

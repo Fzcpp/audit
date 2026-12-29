@@ -1,14 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  stripCssComments,
-  parseCssDeclarations,
-  splitTopLevelCss,
-  parseCssTextToRules,
-  compileCssTextsToRules,
-  parseCssImport,
-} from '../../src/air-assembly/css-text.mjs';
+import { stripCssComments, parseCssDeclarations, splitTopLevelCss, parseCssTextToRules, parseCssImport } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 test('m1047 stripCssComments: comment between name/number chars becomes one space (no token gluing)', () => {
   assert.equal(stripCssComments('margin: 0/*c*/0;'), 'margin: 0 0;');

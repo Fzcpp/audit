@@ -1,28 +1,38 @@
-// P1-1 regression: a standalone host (no borrowed resolver) still resolves
-// getComputedStyle from its single document's <style>/cssTexts cascade via the
-// host-owned lazy StyleResolver, and recompiles rules immediately when style
-// text/elements change. Borrowed resolvers still win when supplied.
+// P1-1 regression (Phase F W3.2): a standalone host (no borrowed resolver)
+// resolves getComputedStyle from its single document through the host-owned
+// lazy StyleResolver fed by the decoded precompiled rule table; runtime CSS
+// text compilation is removed (non-empty cssTexts rejected, host-owned
+// resolver fails closed on stylesheet text without precompiledRules).
+// Borrowed resolvers still win when supplied.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createAirWebHost } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const VIEWPORT = { width: 800, height: 600, dpr: 1 };
 
-test('host-owned resolver: standalone host resolves <style> + cssTexts cascade and pseudo elements on its single doc', () => {
+function rulesTableFor(cssTexts) {
+  return bakeCssTextsToPrecompiledTable(cssTexts).table;
+}
+
+test('host-owned resolver: standalone host resolves the decoded precompiled rules table and pseudo elements on its single doc', () => {
   const doc = buildDocumentFromHtml(
     '<html><head><style>'
-    + '#x { display: flex; width: 50px; height: 30px; color: rgb(10, 20, 30); }'
-    + '#x::before { content: "pre"; display: block; color: rgb(200, 30, 40); }'
-    + '</style></head><body><div id="x"></div></body></html>',
+    + '#x { display: block; width: 99px; }'
+    + '</style></head><body><div id="x"></div><div class="hud"></div></body></html>',
   );
   const host = createAirWebHost({
     doc,
     viewport: VIEWPORT,
-    cssTexts: [{ href: './game.css', text: '.hud { display: grid; color: rgb(200, 100, 50); }' }],
+    precompiledRules: rulesTableFor([
+      '#x { display: flex; width: 50px; height: 30px; color: rgb(10, 20, 30); }'
+      + '#x::before { content: "pre"; display: block; color: rgb(200, 30, 40); }'
+      + '.hud { display: grid; color: rgb(200, 100, 50); }',
+    ]),
   });
   try {
     const x = doc.getElementById('x');
@@ -39,10 +49,7 @@ test('host-owned resolver: standalone host resolves <style> + cssTexts cascade a
     assert.equal(before.display, 'block');
     assert.equal(before.color, 'rgb(200, 30, 40)');
 
-    // Injected cssTexts without a matching <link> append to the host cascade.
-    const hud = doc.createElement('div');
-    hud.className = 'hud';
-    doc.body.appendChild(hud);
+    const hud = doc.querySelector('.hud');
     const hs = host.window.getComputedStyle(hud);
     assert.equal(hs.display, 'grid');
     assert.equal(hs.color, 'rgb(200, 100, 50)');
@@ -51,55 +58,92 @@ test('host-owned resolver: standalone host resolves <style> + cssTexts cascade a
   }
 });
 
-test('host-owned resolver: style text edit, style add/remove and setComputedCssTexts invalidate stale rules immediately', () => {
-  const doc = buildDocumentFromHtml(
-    '<html><head><style id="sheet">#x { color: rgb(1, 2, 3); width: 10px; }</style></head><body><div id="x"></div></body></html>',
-  );
-  const host = createAirWebHost({ doc, viewport: VIEWPORT });
-  try {
-    const x = doc.getElementById('x');
-    const initial = host.window.getComputedStyle(x);
-    assert.equal(initial.color, 'rgb(1, 2, 3)');
-    assert.equal(initial.width, '10px');
+test('host-owned resolver: CSS text compilation is removed (no precompiledRules fails closed, <style> edits are not compiled, cssTexts rejected)', () => {
+  // A document carrying stylesheet text without precompiledRules fails closed
+  // instead of compiling CSS text or silently resolving UA defaults.
+  {
+    const doc = buildDocumentFromHtml(
+      '<html><head><style id="sheet">#x { color: rgb(1, 2, 3); width: 10px; }</style></head><body><div id="x"></div></body></html>',
+    );
+    const host = createAirWebHost({ doc, viewport: VIEWPORT });
+    try {
+      const x = doc.getElementById('x');
+      assert.throws(
+        () => host.window.getComputedStyle(x),
+        /precompiledRules.*CSS text compilation is removed/s,
+      );
+    } finally {
+      host.dispose();
+    }
+  }
 
-    // Editing the existing <style> textContent recompiles the host resolver.
-    const sheet = doc.getElementById('sheet');
-    sheet.textContent = '#x { color: rgb(4, 5, 6); width: 44px; } #x::after { content: "after-new"; display: flex; }';
-    const edited = host.window.getComputedStyle(x);
-    assert.equal(edited.color, 'rgb(4, 5, 6)', 'edited style text is picked up immediately');
-    assert.equal(edited.width, '44px');
-    const after = host.window.getComputedStyle(x, '::after');
-    assert.equal(after.getPropertyValue('content'), '"after-new"');
-    assert.equal(after.display, 'flex');
+  // With precompiledRules the host-owned resolver keeps the baked rules; live
+  // <style> text edits / added style elements are never compiled at runtime.
+  {
+    const doc = buildDocumentFromHtml(
+      '<html><head><style id="sheet">#x { color: rgb(1, 2, 3); width: 10px; }</style></head><body><div id="x"></div></body></html>',
+    );
+    const host = createAirWebHost({
+      doc,
+      viewport: VIEWPORT,
+      precompiledRules: rulesTableFor(['#x { color: rgb(1, 2, 3); width: 10px; }']),
+    });
+    try {
+      const x = doc.getElementById('x');
+      const initial = host.window.getComputedStyle(x);
+      assert.equal(initial.color, 'rgb(1, 2, 3)');
+      assert.equal(initial.width, '10px');
 
-    // Appending a new <style> element participates in the cascade.
-    const extra = doc.createElement('style');
-    extra.textContent = '#x { width: 77px; color: rgb(8, 9, 10); }';
-    doc.head.appendChild(extra);
-    const withExtra = host.window.getComputedStyle(x);
-    assert.equal(withExtra.width, '77px');
-    assert.equal(withExtra.color, 'rgb(8, 9, 10)');
+      const sheet = doc.getElementById('sheet');
+      sheet.textContent = '#x { color: rgb(4, 5, 6); width: 44px; }';
+      const edited = host.window.getComputedStyle(x);
+      assert.equal(edited.color, 'rgb(1, 2, 3)', 'style text edits are not compiled');
+      assert.equal(edited.width, '10px');
 
-    // Removing it reverts to the remaining rule.
-    doc.head.removeChild(extra);
-    const removed = host.window.getComputedStyle(x);
-    assert.equal(removed.width, '44px');
-    assert.equal(removed.color, 'rgb(4, 5, 6)');
+      const extra = doc.createElement('style');
+      extra.textContent = '#x { width: 77px; color: rgb(8, 9, 10); }';
+      doc.head.appendChild(extra);
+      const withExtra = host.window.getComputedStyle(x);
+      assert.equal(withExtra.width, '10px');
+      assert.equal(withExtra.color, 'rgb(1, 2, 3)');
 
-    // Clearing all style text falls back to UA defaults.
-    sheet.textContent = '';
-    const cleared = host.window.getComputedStyle(x);
-    assert.equal(cleared.display, 'block');
-    assert.equal(cleared.width, 'auto');
-    assert.equal(cleared.color, 'rgb(0, 0, 0)');
+      // Inline style mutations still resolve live on the same tree.
+      x.style.color = 'rgb(9, 8, 7)';
+      const inline = host.window.getComputedStyle(x);
+      assert.equal(inline.color, 'rgb(9, 8, 7)');
+    } finally {
+      host.dispose();
+    }
+  }
 
-    // setComputedCssTexts updates the host-owned rule input and invalidates.
-    host.setComputedCssTexts(['#x { display: flex; color: rgb(9, 8, 7); }']);
-    const injected = host.window.getComputedStyle(x);
-    assert.equal(injected.display, 'flex');
-    assert.equal(injected.color, 'rgb(9, 8, 7)');
-  } finally {
-    host.dispose();
+  // Retired CSS text inputs fail closed at factory time.
+  {
+    const doc = buildDocumentFromHtml('<html><body><div id="x"></div></body></html>');
+    assert.throws(
+      () => createAirWebHost({ doc, viewport: VIEWPORT, cssTexts: ['#x { color: red; }'] }),
+      /cssTexts is no longer supported/,
+    );
+    assert.throws(
+      () => createAirWebHost({ doc, viewport: VIEWPORT, cssTexts: '#x { color: red; }' }),
+      /cssTexts must be an array/,
+    );
+    assert.throws(
+      () => createAirWebHost({ doc, viewport: VIEWPORT, getComputedCssTexts: () => ['#x { color: red; }'] }),
+      /getComputedCssTexts is no longer supported/,
+    );
+    assert.throws(
+      () => createAirWebHost({ doc, viewport: VIEWPORT, precompiledRules: new Uint8Array(16) }),
+      /precompiledRules must be a decoded rule table/,
+    );
+    const plain = createAirWebHost({ doc, viewport: VIEWPORT });
+    try {
+      assert.equal('setComputedCssTexts' in plain, false, 'setComputedCssTexts removed');
+      // No stylesheet text + no rules: UA defaults still resolve.
+      const x = doc.getElementById('x');
+      assert.equal(plain.window.getComputedStyle(x).display, 'block');
+    } finally {
+      plain.dispose();
+    }
   }
 });
 
@@ -117,9 +161,11 @@ test('host-owned resolver: borrowed getComputedStyleResolver wins when present a
     doc,
     viewport: VIEWPORT,
     getComputedStyleResolver: () => supplied,
+    precompiledRules: rulesTableFor(['#x { display: block; color: rgb(10, 20, 30); }']),
   });
   try {
-    // Before the borrowed resolver exists the host fallback resolves <style>.
+    // Before the borrowed resolver exists the host fallback resolves the
+    // decoded precompiled rules.
     const early = host.window.getComputedStyle(x);
     assert.equal(early.display, 'block');
     assert.equal(early.color, 'rgb(10, 20, 30)');

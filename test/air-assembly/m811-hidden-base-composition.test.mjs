@@ -3,11 +3,9 @@ import assert from 'node:assert/strict';
 
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import {
-  BASE_HIDE_RULES,
-  HIDDEN_SELECTOR,
-  compileCssTextsToRules,
-} from '../../src/air-assembly/css-text.mjs';
+  BASE_HIDE_RULES, HIDDEN_SELECTOR } from '../../src/air-assembly/css-text.mjs';
 import { DISPLAY, STYLE_U32, readStyleU32 } from '../../src/air-contracts/style-contract.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 // Local node fixtures (same shape as test/air-style/helpers.mjs, inlined
 // because air-assembly tests may only import node:, ../../src/air-* or ./).

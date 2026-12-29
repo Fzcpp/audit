@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
 import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 import { STYLE_U32, readStyleF32 } from '../../src/air-contracts/style-contract.mjs';
 import {
   createFakeEnv,
@@ -17,6 +17,7 @@ import {
   createStubAssemblyFactory,
   createStubPresenterFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/fix/index.html';
@@ -637,21 +638,23 @@ test('P1-6 dispose while awaiting assembly readiness disposes the assembly once 
   assert.equal(disposeCalls, 1);
 });
 
-test('P1-6 dispose during an in-flight external CSS fetch aborts init as DISPOSED without creating the assembly', async () => {
+test('P1-6 dispose during an in-flight prebake rules fetch aborts init as DISPOSED without creating the assembly', async () => {
   const envBundle = createFakeEnv();
-  let resolveCss;
-  let cssRequested = false;
+  let resolveRules;
+  let rulesRequested = false;
   let factoryCalls = 0;
   const boot = createAirGameBoot({
     env: envBundle.env,
     baseUrl: BASE,
-    fetchText(url) {
-      cssRequested = true;
+    fetchText: (url) => (url === BASE
+      ? Promise.resolve('<html><body><p>css</p></body></html>')
+      : Promise.reject(new Error(`404 ${url}`))),
+    fetchBytes(url) {
+      rulesRequested = true;
       void url;
-      return new Promise((resolve) => { resolveCss = resolve; });
+      return new Promise((resolve) => { resolveRules = resolve; });
     },
     options: {
-      html: '<html><head><link rel="stylesheet" href="css/a.css"></head><body><p>css</p></body></html>',
       deps: {
         createAssembly: () => {
           factoryCalls += 1;
@@ -661,16 +664,16 @@ test('P1-6 dispose during an in-flight external CSS fetch aborts init as DISPOSE
     },
   });
   const p = boot.init();
-  for (let i = 0; i < 50 && !cssRequested; i += 1) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(cssRequested, true);
-  assert.ok(resolveCss);
+  for (let i = 0; i < 50 && !rulesRequested; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rulesRequested, true);
+  assert.ok(resolveRules);
   boot.dispose();
-  resolveCss('.x{color:red}');
+  resolveRules(new Uint8Array(0));
   await assert.rejects(p, (err) => err.code === CODES.DISPOSED);
   assert.equal(factoryCalls, 0);
-  assert.equal(boot.webhost.disposed, true);
+  assert.equal(boot.webhost, null, 'webhost was never created before the rules fetch settled');
   assert.equal(boot.canvasBackend.getStats().disposed, true);
-  assert.equal(boot.inputBridge, null, 'input bridge was not created after dispose interrupted CSS loading');
+  assert.equal(boot.inputBridge, null, 'input bridge was not created after dispose interrupted prebake rules loading');
   assert.equal(boot.doc._layoutProvider, null);
   assert.equal(boot.state, 'disposed');
 });

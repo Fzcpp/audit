@@ -18,9 +18,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createFakeEnv, createRecordingEvaluator } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const VIEWPORT = { width: 640, height: 360, dpr: 1 };
 const BACKDROP_ITEM = { kind: 8, role: 'backdrop-blur' };

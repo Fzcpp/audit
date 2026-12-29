@@ -1,12 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  compileCssTextsToRules,
-  parseCssTextToRules,
-} from '../../src/air-assembly/css-text.mjs';
+import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseKeyframes } from '../../src/air-style/values.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const VP = { width: 800, height: 600 };
 

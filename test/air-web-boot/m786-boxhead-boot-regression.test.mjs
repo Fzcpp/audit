@@ -17,12 +17,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import {
   createFakeEnv,
   createRecordingEvaluator,
   createStubAssemblyFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 

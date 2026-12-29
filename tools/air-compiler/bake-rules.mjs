@@ -11,14 +11,14 @@
  *   1. At-rules/rules/blocks are parsed with the runtime CSS text parser
  *      (`parseCssTextToRules` from `src/air-assembly/css-text.mjs`) so rule
  *      boundaries, declaration text, `@media` combining and `order` numbering
- *      match the runtime `compileCssTextsToRules` path exactly.
+ *      match the parser's rule records exactly.
  *   2. Every top-level selector-list branch is compiled offline to a resolver
  *      selector AST: `compileSelector` (tools/air-compiler/selector-compile.mjs)
  *      -> `mapCompilerSelectorAstToResolverAst` (rule-adapter.mjs). Branches the
  *      offline compiler rejects (pseudo-elements such as `::before`/`::after`
  *      are explicitly unsupported by selector-compile; some nested forms) fall
  *      back to the runtime selector parser `parseSelectorList` so runtime-valid
- *      branches keep an AST identical to `compileCssTextsToRules` output and
+ *      branches keep the same selector AST shape as the parsed rule records and
  *      the resolver still receives a materialized AST (no selector string
  *      tokenization at boot).
  *   3. The table `{ version: 1, rules, diagnostics }` is encoded with
@@ -47,9 +47,8 @@
  *   - `:nth-*()` pseudo `arg` metadata keeps the offline compiler's canonical
  *     An+B spelling (`2n` -> `even`, `2n+1` -> `odd`); the resolver matches by
  *     the decoded `a`/`b`/`of` fields, so computed styles are unchanged.
- *   - `@media` queries stay raw text strings (matching runtime
- *     `compileCssTextsToRules` output) so `matchesMedia` evaluates them
- *     identically to the text-compiled path.
+ *   - `@media` queries stay raw text strings so `matchesMedia` evaluates them
+ *     identically in the resolver.
  *
  * `bakeGameSiteRules` reads a game site directory (`game.html` then
  * `index.html` entry; inline `<style>` texts and local relative `<link

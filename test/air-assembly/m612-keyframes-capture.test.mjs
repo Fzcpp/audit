@@ -1,11 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {
-  compileCssTextsToRules,
-  parseCssTextToRules,
-} from '../../src/air-assembly/css-text.mjs';
+import { parseCssTextToRules } from '../../src/air-assembly/css-text.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 test('m612 @keyframes are captured without producing rules', () => {
   const css = [

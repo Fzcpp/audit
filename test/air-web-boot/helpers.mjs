@@ -19,6 +19,12 @@ export function readLayoutWasm() {
   return new Uint8Array(fs.readFileSync(LAYOUT_WASM_URL));
 }
 
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+
+export function readCoreWasm() {
+  return new Uint8Array(fs.readFileSync(CORE_WASM_URL));
+}
+
 setDefaultLayoutWasmSource(readLayoutWasm());
 
 export function utf8Bytes(text) {
@@ -1066,4 +1072,241 @@ export function createStubPresenterFactory(options = {}) {
   }
   createPresenter.instances = instances;
   return createPresenter;
+}
+
+
+// ---- W3.2 test adapter ----------------------------------------------------
+// The real air-web-boot is always fail-closed prebaked (rules.apr1 +
+// keyframes.json) and rejects legacy shaper/font/CSS-text options. Tests in
+// this directory that exercise unrelated boot pipeline behavior use this
+// adapter: inline <style> texts / options.cssTexts are baked offline into a
+// precompiled rule table, a missing rules.apr1 + keyframes.json fetch is
+// synthesized from the fetched HTML, legacy options are stripped, and the
+// unified core wasm is injected for the real assembly. The fail-closed
+// contract itself is covered by web-prebake-default.test.mjs and
+// m76-web-boot-hotpath.test.mjs, which import the real factory.
+import {
+  createAirGameBoot as createRealAirGameBoot,
+} from '../../src/air-web-boot/boot.mjs';
+import { bakeCssTextsToPrecompiledTable } from '../../tools/air-compiler/bake-rules.mjs';
+
+const LEGACY_BOOT_OPTION_KEYS = [
+  'shaperWasmBytes', 'shaper', 'fontBytes', 'fontFaces', 'fontFamilies',
+  'metricsProvider', 'rasterizeGlyph', 'rasterizeMissingGlyphs', 'legacyWasm',
+  'allowCssTextCompile',
+];
+
+let cachedCoreWasm = null;
+function bootTestCoreWasm() {
+  if (cachedCoreWasm === null) cachedCoreWasm = readCoreWasm();
+  return cachedCoreWasm;
+}
+
+function bootTestExtractStyleTexts(html) {
+  const out = [];
+  if (typeof html !== 'string') return out;
+  const re = /<style[^>]*>([\s\S]*?)<\/style>/gi;
+  let match;
+  while ((match = re.exec(html)) !== null) out.push(match[1]);
+  return out;
+}
+
+function bootTestIsRulesUrl(url) {
+  return typeof url === 'string' && /(?:^|\/)rules\.apr1(?:$|\?)/.test(url);
+}
+function bootTestIsKeyframesUrl(url) {
+  return typeof url === 'string' && /(?:^|\/)keyframes\.json(?:$|\?)/.test(url);
+}
+
+function bootTestBakedFor(html, extraTexts) {
+  const texts = [...bootTestExtractStyleTexts(html), ...(extraTexts || [])];
+  if (texts.length === 0) {
+    return { table: { version: 1, rules: [] }, bytes: bakeCssTextsToPrecompiledTable([]).bytes, keyframes: [] };
+  }
+  const baked = bakeCssTextsToPrecompiledTable(texts);
+  return { table: baked.table, bytes: baked.bytes, keyframes: baked.keyframes };
+}
+
+function bootTestHasExplicitPrebake(input, opts) {
+  return (opts.prebake !== undefined && opts.prebake !== null)
+    || (opts.precompiledRules !== undefined && opts.precompiledRules !== null)
+    || (opts.precompiledRulesUrl !== undefined && opts.precompiledRulesUrl !== null)
+    || (opts.keyframes !== undefined && opts.keyframes !== null)
+    || (opts.keyframesUrl !== undefined && opts.keyframesUrl !== null)
+    || (opts.keyframesOf !== undefined && opts.keyframesOf !== null)
+    || (opts.getKeyframes !== undefined && opts.getKeyframes !== null);
+}
+
+function bootTestHasExplicitWasm(opts) {
+  return ['coreWasm', 'coreWasmUrl', 'unifiedCore'].some((key) => opts[key] !== undefined && opts[key] !== null);
+}
+
+function bootTestLooksLikeApr1(value) {
+  if (!(value instanceof Uint8Array) || value.byteLength < 16) return false;
+  return value[0] === 0x41 && value[1] === 0x50 && value[2] === 0x52 && value[3] === 0x31;
+}
+
+function bootTestLooksLikeKeyframesSidecar(text) {
+  if (typeof text !== 'string') return false;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && parsed.version === 1 && Array.isArray(parsed.keyframes);
+  } catch {
+    return false;
+  }
+}
+
+function bootTestIsBytesLike(value) {
+  return value instanceof ArrayBuffer || ArrayBuffer.isView(value) || Array.isArray(value);
+}
+
+function bootTestIsPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value);
+}
+
+function bootTestShouldStripLegacy(key, value) {
+  if (value === undefined || value === null) return false;
+  switch (key) {
+    case 'shaperWasmBytes':
+    case 'fontBytes':
+      return bootTestIsBytesLike(value);
+    case 'shaper':
+      return typeof value === 'function' || bootTestIsPlainObject(value);
+    case 'fontFaces':
+      return Array.isArray(value) && value.every((entry) => bootTestIsPlainObject(entry));
+    case 'fontFamilies': {
+      const chain = Array.isArray(value) ? value : [value];
+      return chain.every((entry) => typeof entry === 'string'
+        || (Array.isArray(entry) && entry.every((name) => typeof name === 'string'))
+        || bootTestIsPlainObject(entry));
+    }
+    case 'rasterizeGlyph':
+    case 'metricsProvider':
+      return typeof value === 'function' || bootTestIsPlainObject(value);
+    case 'rasterizeMissingGlyphs':
+    case 'legacyWasm':
+    case 'allowCssTextCompile':
+      return typeof value === 'boolean';
+    default:
+      return true;
+  }
+}
+
+function bootTestCleanInput(input) {
+  const nextInput = { ...input };
+  const nextOptions = input.options && typeof input.options === 'object' ? { ...input.options } : {};
+  for (const key of LEGACY_BOOT_OPTION_KEYS) {
+    if (bootTestShouldStripLegacy(key, nextInput[key])) delete nextInput[key];
+    if (bootTestShouldStripLegacy(key, nextOptions[key])) delete nextOptions[key];
+  }
+  return { nextInput, nextOptions };
+}
+
+export function createAirGameBoot(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return createRealAirGameBoot(input);
+  if (input.options !== undefined && input.options !== null
+    && (typeof input.options !== 'object' || Array.isArray(input.options))) {
+    return createRealAirGameBoot(input);
+  }
+  let opts;
+  try {
+    opts = input.options && typeof input.options === 'object' ? input.options : {};
+  } catch {
+    return createRealAirGameBoot(input);
+  }
+  const hasExplicitRules = (opts.prebake !== undefined && opts.prebake !== null)
+    || (opts.precompiledRules !== undefined && opts.precompiledRules !== null)
+    || (opts.precompiledRulesUrl !== undefined && opts.precompiledRulesUrl !== null);
+  if (hasExplicitRules) {
+    const { nextInput, nextOptions } = bootTestCleanInput(input);
+    nextInput.options = nextOptions;
+    return createRealAirGameBoot(nextInput);
+  }
+  const hasExplicitKeyframes = (opts.keyframes !== undefined && opts.keyframes !== null)
+    || (opts.keyframesUrl !== undefined && opts.keyframesUrl !== null)
+    || (opts.keyframesOf !== undefined && opts.keyframesOf !== null)
+    || (opts.getKeyframes !== undefined && opts.getKeyframes !== null);
+  const extraCssTexts = [];
+  if (Array.isArray(opts.cssTexts)) {
+    for (const entry of opts.cssTexts) {
+      if (typeof entry === 'string' && entry.trim() !== '') extraCssTexts.push(entry);
+    }
+  }
+  const { nextInput, nextOptions } = bootTestCleanInput(input);
+  delete nextOptions.cssTexts;
+  delete nextInput.cssTexts;
+
+  const inlineHtml = typeof nextOptions.html === 'string'
+    ? nextOptions.html
+    : (typeof nextInput.html === 'string' ? nextInput.html : null);
+  let capturedHtml = inlineHtml;
+  let cachedBaked = inlineHtml !== null ? bootTestBakedFor(inlineHtml, extraCssTexts) : null;
+  const bakedForCaptured = () => {
+    if (cachedBaked === null) cachedBaked = bootTestBakedFor(capturedHtml, extraCssTexts);
+    return cachedBaked;
+  };
+
+  const baseUrl = nextInput.baseUrl !== undefined ? nextInput.baseUrl : nextOptions.baseUrl;
+  const origFetchText = nextInput.fetchText || nextOptions.fetchText || null;
+  const origFetchBytes = nextInput.fetchBytes || nextOptions.fetchBytes || null;
+  const bakedKeyframesText = () => JSON.stringify({
+    format: 'audit-web-keyframes/1',
+    version: 1,
+    keyframes: bakedForCaptured().keyframes,
+  });
+  const fetchText = async (url, ...rest) => {
+    if (!hasExplicitKeyframes && bootTestIsKeyframesUrl(url)) {
+      if (origFetchText) {
+        try {
+          const text = await origFetchText(url, ...rest);
+          if (bootTestLooksLikeKeyframesSidecar(text)) return text;
+        } catch {
+          // fall through to baked sidecar
+        }
+      }
+      return bakedKeyframesText();
+    }
+    if (origFetchText) {
+      const text = await origFetchText(url, ...rest);
+      if (capturedHtml === null && typeof text === 'string' && url === baseUrl) {
+        capturedHtml = text;
+        cachedBaked = null;
+      }
+      return text;
+    }
+    throw new Error('no fetchText available for ' + String(url));
+  };
+  const fetchBytes = async (url, ...rest) => {
+    if (bootTestIsRulesUrl(url)) {
+      if (origFetchBytes) {
+        try {
+          const value = await origFetchBytes(url, ...rest);
+          if (bootTestLooksLikeApr1(value)) return value;
+        } catch {
+          // fall through to baked rules
+        }
+      }
+      return bakedForCaptured().bytes;
+    }
+    if (origFetchBytes) return origFetchBytes(url, ...rest);
+    throw new Error('no fetchBytes available for ' + String(url));
+  };
+  if (nextOptions.html === undefined && nextInput.html === undefined && baseUrl) {
+    nextInput.fetchText = fetchText;
+    nextInput.fetchBytes = fetchBytes;
+  } else {
+    const baked = bakedForCaptured();
+    nextOptions.precompiledRules = baked.table;
+    if (!hasExplicitKeyframes) nextOptions.keyframes = baked.keyframes;
+    if (origFetchBytes) nextInput.fetchBytes = fetchBytes;
+    if (origFetchText) nextInput.fetchText = fetchText;
+  }
+
+  const deps = nextOptions.deps && typeof nextOptions.deps === 'object' ? nextOptions.deps : null;
+  const usesCustomAssembly = Boolean(deps && typeof deps.createAssembly === 'function');
+  if (!usesCustomAssembly && !bootTestHasExplicitWasm(nextOptions) && nextInput.coreWasm === undefined) {
+    nextOptions.coreWasm = bootTestCoreWasm();
+  }
+  nextInput.options = nextOptions;
+  return createRealAirGameBoot(nextInput);
 }

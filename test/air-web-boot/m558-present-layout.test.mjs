@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import {
   GL_SOURCE_UPLOAD_METHODS,
   glSourceArgIndex,
@@ -24,6 +24,7 @@ import {
   createStubPresenterFactory,
   readFontShaperWasm,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 
@@ -245,7 +246,7 @@ test('scene-pass-graph: slice views drop full-plan batches and keep only below-c
   assert.equal(packed.batches, batches, 'source pack batches survive');
 });
 
-test('css prefetch: initial external stylesheets fetch before scripts, cache is reused, script-added css fetches after', async () => {
+test('W3.2: initial and script-added external stylesheets are never fetched or compiled', async () => {
   const log = [];
   const base = 'https://games.test/prefetch/';
   const html = [
@@ -288,22 +289,22 @@ test('css prefetch: initial external stylesheets fetch before scripts, cache is 
   });
   try {
     await boot.init();
-    const cssIdx = log.indexOf(`text:${base}css/a.css`);
-    const evalIdx = log.indexOf('eval:game.js');
-    const lateIdx = log.indexOf(`text:${base}css/late.css`);
-    assert.ok(cssIdx >= 0 && evalIdx > cssIdx, `expected CSS before script, got ${JSON.stringify(log)}`);
-    assert.ok(lateIdx > evalIdx, 'script-added stylesheet fetched after scripts');
-    assert.equal(log.filter((e) => e === `text:${base}css/a.css`).length, 1, 'prefetched stylesheet is not refetched');
-    assert.deepEqual(boot.cssTexts, ['.a{color:red}', '.late{outline:0}']);
-    assert.equal(boot.cssSources[0].prefetched, true);
-    assert.equal(boot.cssSources[1].prefetched, false);
-    assert.equal(boot.getDiagnostics().css.textCount, 2);
+    assert.equal(log.some((entry) => entry.includes('css/a.css')), false, 'initial stylesheet never fetched');
+    assert.equal(log.some((entry) => entry.includes('css/late.css')), false, 'script-added stylesheet never fetched');
+    assert.ok(log.includes('eval:game.js'), 'scripts still execute');
+    assert.deepEqual(boot.cssTexts, [], 'no runtime CSS text collection');
+    assert.deepEqual(boot.cssSources, []);
+    assert.equal(boot.getDiagnostics().css.textCount, 0);
+    assert.equal(boot.getDiagnostics().css.prebaked, true);
+    const assemblyOptions = stub.instances[0].record.options;
+    assert.deepEqual(assemblyOptions.cssTexts, []);
+    assert.ok(assemblyOptions.precompiledRules, 'precompiled rules reach the assembly');
   } finally {
     boot.dispose();
   }
 });
 
-test('css prefetch: failed initial stylesheet still runs scripts then fails closed with CSS_LOAD_FAILED', async () => {
+test('W3.2: a missing external stylesheet never fails the boot; scripts still run', async () => {
   const base = 'https://games.test/prefetch-fail/';
   const html = '<html><head><link rel="stylesheet" href="css/missing.css"></head><body><canvas id="c"></canvas><script src="g.js"></script></body></html>';
   let evals = 0;
@@ -324,15 +325,14 @@ test('css prefetch: failed initial stylesheet still runs scripts then fails clos
       deps: { createAssembly: stub },
     },
   });
-  await assert.rejects(boot.init(), (err) => {
-    assert.equal(err.code, 'AIR_WEB_BOOT_CSS_LOAD_FAILED');
-    assert.equal(err.details.url, `${base}css/missing.css`);
-    return true;
-  });
-  assert.equal(evals, 1, 'scripts still execute before the deferred stylesheet failure surfaces');
-  assert.equal(boot.state, 'failed');
-  assert.equal(boot.webhost.disposed, true);
-  boot.dispose();
+  try {
+    await boot.init();
+    assert.equal(evals, 1, 'scripts still run');
+    assert.equal(stub.instances.length, 1, 'assembly created despite missing stylesheet');
+    assert.deepEqual(boot.cssTexts, []);
+  } finally {
+    boot.dispose();
+  }
 });
 
 test('real assembly canvas2d: initial layout + resize notification resizes the game canvas to the viewport', async () => {
@@ -737,7 +737,7 @@ test('real assembly webgl2-3d: shared native context uploads unwrap virtual canv
   }
 });
 
-test('real assembly fonts: fontBytes loaded plus canvas2d initial resize uploads the resized backing', async () => {
+test('real assembly canvas2d: initial resize uploads the resized backing', async () => {
   const ttf = buildTestTtf();
   const html = [
     '<html><head><style>html,body{margin:0;height:100%}body{background:#05080f}#game{display:block;width:100%;height:100%}</style></head>',
@@ -766,13 +766,10 @@ test('real assembly fonts: fontBytes loaded plus canvas2d initial resize uploads
       html,
       viewport: { width: 800, height: 600, dpr: 1 },
       evaluator: evaluator.evaluate,
-      fontBytes: ttf,
-      fontFamily: 'TestSans',
     },
   });
   try {
     await boot.init();
-    assert.equal(boot.runtimeHandle.fontState, 'loaded');
     assert.equal(boot.doc.getElementById('game').width, 800);
     assert.equal(boot.doc.getElementById('game').height, 600);
     const result = boot.render(20);

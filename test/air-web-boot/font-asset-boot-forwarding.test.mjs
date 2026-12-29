@@ -18,7 +18,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
 import { encodeFontAsset } from '../../src/air-font/font-asset.mjs';
 import {
   createFakeEnv,
@@ -26,6 +26,7 @@ import {
   createFetchTable,
   createStubAssemblyFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const BASE = 'https://games.test/font-asset/index.html';
 const SIMPLE_HTML = '<html><body><p>font page</p><script>noop</script></body></html>';

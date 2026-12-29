@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
 import { defaultBaseHref } from '../../src/air-webhost/index.mjs';
 import {
   createFakeEnv,
@@ -9,6 +9,8 @@ import {
   createFetchTable,
   createStubAssemblyFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
+import { decodePrecompiledRules } from '../../src/air-assembly/assembly.mjs';
 
 const BASE = 'https://games.test/box/index.html';
 
@@ -104,7 +106,7 @@ test('options.html bypasses HTML fetch and falls back to the default base url', 
   }
 });
 
-test('inline styles and linked stylesheets are collected in document order and fed to the assembly', async () => {
+test('inline styles are baked offline; linked stylesheets are never fetched or compiled', async () => {
   const html = [
     '<html><head>',
     '<style>.a{color:red}</style>',
@@ -118,8 +120,8 @@ test('inline styles and linked stylesheets are collected in document order and f
   ].join('');
   const fetchTable = createFetchTable({
     [BASE]: html,
-    'https://games.test/box/css/theme.css': '.card{width:120px;height:40px;background:#f00}',
-    'https://cdn.test/normalize.css': '*{margin:0}',
+    'https://games.test/box/css/theme.css': new Error('external stylesheet must not be fetched'),
+    'https://cdn.test/normalize.css': new Error('external stylesheet must not be fetched'),
     'https://games.test/box/js/game.js': 'game();',
   });
   const { stubAssembly, boot } = makeBoot({
@@ -130,35 +132,22 @@ test('inline styles and linked stylesheets are collected in document order and f
   });
   try {
     await boot.init();
-    const expected = [
-      '.a{color:red}',
-      '.card{width:120px;height:40px;background:#f00}',
-      '.b{color:blue}',
-      '*{margin:0}',
-      '.extra{color:green}',
-    ];
-    assert.deepEqual(boot.cssTexts, expected);
-    assert.deepEqual(boot.cssSources.map((s) => s.kind), ['inline', 'external', 'inline', 'external']);
-    assert.equal(boot.cssSources[1].url, 'https://games.test/box/css/theme.css');
-    assert.equal(boot.cssSources[2].media, 'screen');
-    assert.deepEqual(boot.getDiagnostics().css.textCount, 5);
+    assert.deepEqual(boot.cssTexts, [], 'no runtime CSS text collection');
+    assert.deepEqual(boot.cssSources, []);
+    assert.equal(boot.getDiagnostics().css.textCount, 0);
+    assert.equal(boot.getDiagnostics().css.prebaked, true);
+    assert.equal(fetchTable.requests.some((r) => String(r.url).includes('theme.css')), false, 'external stylesheet never fetched');
+    assert.equal(fetchTable.requests.some((r) => String(r.url).includes('normalize.css')), false, 'remote stylesheet never fetched');
     const assemblyOptions = stubAssembly.instances[0].record.options;
-    assert.deepEqual(assemblyOptions.cssTexts, expected);
+    assert.deepEqual(assemblyOptions.cssTexts, [], 'no CSS text reaches the assembly');
+    assert.ok(assemblyOptions.precompiledRules instanceof Uint8Array, 'baked precompiled rules reach the assembly');
+    assert.equal(decodePrecompiledRules(assemblyOptions.precompiledRules).rules.length, 3, '2 inline <style> rules + 1 injected cssText baked offline');
     assert.equal(assemblyOptions.doc, boot.doc, 'assembly receives the single live VirtualDocument (no HTML round-trip)');
     assert.equal('html' in assemblyOptions, false, 'no serialized HTML snapshot is passed to the assembly');
     assert.equal(assemblyOptions.baseUrl, BASE);
     assert.equal(boot.assemblyHtmlInfo, null, 'no assembly HTML snapshot is built');
     assert.ok(boot.doc.querySelector('.card'), 'live document keeps its styled element');
     assert.ok(boot.doc.querySelectorAll('style').length >= 2, 'style elements stay in the live document');
-    assert.equal(boot.scriptElements.some((entry) => entry.src === 'js/game.js'), true, 'script element travels in the live document');
-    assert.deepEqual(fetchTable.requests.map((r) => r.url), [
-      BASE,
-      'https://games.test/box/css/theme.css',
-      'https://cdn.test/normalize.css',
-      'https://games.test/box/js/game.js',
-    ], 'initial stylesheets are prefetched before game scripts execute');
-    assert.equal(boot.cssSources[1].prefetched, true);
-    assert.equal(boot.cssSources[3].prefetched, true);
   } finally {
     boot.dispose();
   }
@@ -260,15 +249,13 @@ test('external scripts and stylesheets resolve relative to <base href>', async (
   });
   try {
     await boot.init();
-    assert.deepEqual(fetchTable.requests.map((r) => r.url), [
-      BASE,
-      'https://games.test/assets/css/x.css',
-      'https://games.test/assets/js/game.js',
-    ], 'base-href stylesheet is prefetched before the script');
+    const requested = fetchTable.requests.map((r) => r.url);
+    assert.equal(requested[0], BASE);
+    assert.ok(requested.includes('https://games.test/assets/js/game.js'), 'base-href script resolved');
+    assert.equal(requested.some((url) => url.includes('css/x.css')), false, 'stylesheet never fetched');
     assert.deepEqual(evaluator.calls.map((c) => c.meta.url), ['https://games.test/assets/js/game.js']);
-    assert.deepEqual(boot.cssTexts, ['.x{color:#123456}']);
-    assert.equal(boot.cssSources[0].href, 'css/x.css');
-    assert.equal(boot.cssSources[0].url, 'https://games.test/assets/css/x.css');
+    assert.deepEqual(boot.cssTexts, []);
+    assert.deepEqual(boot.cssSources, []);
   } finally {
     boot.dispose();
   }
@@ -457,9 +444,13 @@ test('script-created DOM and styles are captured in the assembly HTML snapshot a
   });
   try {
     await boot.init();
-    assert.deepEqual(boot.cssTexts, ['.base{color:#000}', '.hud{color:#fff}']);
+    assert.deepEqual(boot.cssTexts, [], 'no runtime CSS text collection (script-added style not compiled)');
     const assemblyOptions = stubAssembly.instances[0].record.options;
-    assert.deepEqual(assemblyOptions.cssTexts, boot.cssTexts);
+    assert.deepEqual(assemblyOptions.cssTexts, []);
+    const bakedRules = Array.isArray(assemblyOptions.precompiledRules && assemblyOptions.precompiledRules.rules)
+      ? assemblyOptions.precompiledRules.rules
+      : decodePrecompiledRules(assemblyOptions.precompiledRules).rules;
+    assert.equal(bakedRules.length, 1, 'only the initial inline <style> is baked offline');
     assert.equal(assemblyOptions.doc, boot.doc, 'assembly receives the live document including script-added nodes');
     assert.equal('html' in assemblyOptions, false, 'no serialized HTML snapshot is passed to the assembly');
     assert.equal(boot.assemblyHtmlInfo, null);

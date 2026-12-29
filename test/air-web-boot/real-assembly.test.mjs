@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { validateDiagnosticsSnapshot } from '../../src/air-contracts/diagnostics-contract.mjs';
 import {
   createFakeEnv,
@@ -11,6 +11,8 @@ import {
   createRecordingEvaluator,
   createFetchTable,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
+import { createAirGameBoot as createRealAirGameBoot } from '../../src/air-web-boot/index.mjs';
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/real/index.html';
@@ -295,33 +297,14 @@ test('real assembly with canvas2d and no present hook draws the built-in present
   }
 });
 
-test('real assembly with shaper wasm + fontBytes registers the face and renders text glyphs', async () => {
-  const ttf = buildTestTtf();
-  const html = '<html><body><div style="font-family: TestSans; font-size: 20px; color: #ffffff; width: 200px; height: 40px">A</div></body></html>';
-  const gl = createMockGL2({});
-  const envBundle = createFakeEnv({ gl });
-  const boot = createAirGameBoot({
-    env: envBundle.env,
-    baseUrl: undefined,
-    shaperWasmBytes: WASM,
-    options: { html, fontBytes: ttf, fontFamily: 'TestSans' },
-  });
-  try {
-    await boot.init();
-    assert.equal(boot.runtimeHandle.fontState, 'loaded');
-    assert.equal(envBundle.fontFaces.length, 1);
-    assert.equal(envBundle.fontFaces[0].family, 'TestSans');
-    assert.equal(envBundle.fontFacesAdded.length, 1, 'FontFace registered on env.realDocument.fonts');
-    const result = boot.render(16);
-    assert.equal(result.rendered, true);
-    assert.ok(result.assembly.drawnGlyphs > 0, `expected drawn glyphs, got ${result.assembly.drawnGlyphs}`);
-    assert.ok(result.assembly.drawnTextRuns > 0);
-    assert.ok(gl.state.draws.length >= 1);
-    assert.deepEqual(validateDiagnosticsSnapshot(boot.runtimeHandle.diagnostics()), { ok: true, errors: [] });
-    const diag = boot.getDiagnostics();
-    assert.equal(diag.assembly.fontState, 'loaded');
-    assert.equal(diag.assembly.diagnostics.drawnGlyphs > 0, true);
-  } finally {
-    boot.dispose();
-  }
+test('legacy shaper/fontBytes boot options fail closed at the factory (baked FontAsset/unified core supersede them)', () => {
+  const env = createFakeEnv().env;
+  assert.throws(
+    () => createRealAirGameBoot({ env, baseUrl: undefined, shaperWasmBytes: WASM, options: { html: '<div>A</div>' } }),
+    (err) => err.code === 'AIR_WEB_BOOT_INVALID_OPTIONS' && /shaperWasmBytes/.test(err.message),
+  );
+  assert.throws(
+    () => createRealAirGameBoot({ env, baseUrl: undefined, options: { html: '<div>A</div>', fontBytes: buildTestTtf(), fontFamily: 'TestSans' } }),
+    (err) => err.code === 'AIR_WEB_BOOT_INVALID_OPTIONS' && /fontBytes/.test(err.message),
+  );
 });

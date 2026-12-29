@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createGlyphAtlas } from '../../src/air-font/glyph-atlas.mjs';
 import { invalidateAtlasContent, trackAtlasMutations } from '../../src/air-assembly/atlas-tracker.mjs';
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
-import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { createAssemblyTexturePipeline } from '../../src/air-assembly/texture-pipeline.mjs';
 import {
   createFakePlatform,

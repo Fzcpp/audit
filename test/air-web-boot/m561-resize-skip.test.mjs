@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import {
   createFakeEnv,
   createFakeHost,
   createRecordingEvaluator,
   createStubAssemblyFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 // M561 regression: ResizeObserver reports the observed screen canvas once on subscribe and
 // again after applyScreenCanvasSizing touches its style. The boot host-resize callback used to

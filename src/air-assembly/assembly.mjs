@@ -169,21 +169,24 @@
  *     `AirAssemblyError(IMAGE_DECODE_FAILED)`. `options.resourceMap` entries win over decoded
  *     image entries for the same src.
  *
- * Precompiled CSS rules (M1469):
- *   - `options.precompiledRules` accepts APR1 bytes (`Uint8Array`/`ArrayBuffer`)
- *     or a decoded `{ version: 1, rules }` table (materialized selector ASTs,
- *     no selector string). The assembly decodes bytes with its own pure-JS APR1
- *     reader and feeds `StyleResolver.setRules` through the AST branch, skipping
- *     `compileCssTextsToRules(cssSources)` for the static stylesheets entirely
- *     (`cssStats.precompiled === true`, `sourceCount: 0`, `ruleCount` = table
- *     rule count). `BASE_HIDE_RULES` stays prepended, the clip-path /
- *     backdrop-filter recovery side tables read the decoded rules, and
- *     `setKeyframes` is still invoked with the (empty) static keyframe list,
- *     preserving the text-compiled path's assembly steps. Malformed or truncated
- *     bytes/tables fail closed with `AirAssemblyError(CSS_TEXT_INVALID)`. Live
- *     DOM mutations (class / attribute / inline style / pseudo-state changes)
- *     continue resolving incrementally on the same resolver; dynamic CSS text
- *     paths (e.g. host-owned resolvers recompiling CSS text) are untouched.
+ * Precompiled CSS rules (M1469, Phase F W3.2 final form):
+ *   - `options.precompiledRules` is REQUIRED and accepts APR1 bytes
+ *     (`Uint8Array`/`ArrayBuffer`) or a decoded `{ version: 1, rules }` table
+ *     (materialized selector ASTs, no selector string). The assembly decodes
+ *     bytes with its own pure-JS APR1 reader and feeds `StyleResolver.setRules`
+ *     through the AST branch (`cssStats.precompiled === true`, `sourceCount: 0`,
+ *     `ruleCount` = table rule count). Runtime CSS text compilation is removed:
+ *     a missing `precompiledRules` fails closed with
+ *     `AirAssemblyError(CSS_TEXT_INVALID)`, and non-empty `options.cssTexts` is
+ *     rejected fail-closed with `AirAssemblyError(INVALID_OPTIONS)`.
+ *     `BASE_HIDE_RULES` stays prepended, the clip-path / backdrop-filter
+ *     recovery side tables read the decoded rules, and `setKeyframes` is still
+ *     invoked with the (empty) static keyframe list, preserving the text-compiled
+ *     path's assembly steps. Malformed or truncated bytes/tables fail closed
+ *     with `AirAssemblyError(CSS_TEXT_INVALID)`. Live DOM mutations (class /
+ *     attribute / inline style / pseudo-state changes) continue resolving
+ *     incrementally on the same resolver; static `@keyframes` come from the
+ *     host's sidecar (`options.keyframesOf` / `options.getKeyframes`).
  *
  * Viewport / frame loop:
  *   - `platform.onResize` is subscribed (unsubscribed on `dispose()`) and the live viewport is also
@@ -192,11 +195,10 @@
  *   - `handle.renderFrame(timestamp?)` first flushes pending document dirty batches (so imperative
  *     rendering after DOM/style/text mutations renders the new state) and then delegates to the
  *     runtime frame.
- *   - CSS `@keyframes` are captured by the CSS text compiler, registered on the resolver
- *     (`setKeyframes`, later same-name block wins) and sampled per frame by the runtime render
- *     plan against the frame timestamp (origin `options.animationStartMs`, default 0).
- *     `options.keyframesOf` / `options.getKeyframes` forward an explicit provider that beats the
- *     resolver registry (M656); without a clock or provider frames stay on the static style.
+ *   - CSS `@keyframes` are registered by the host from the baked sidecar via
+ *     `options.keyframesOf` / `options.getKeyframes` (explicit provider beats
+ *     the resolver registry, M656); without a clock or provider frames stay on
+ *     the static style.
  *     `options.animationStyleOf` / `options.getAnimationStyle` forward structured animation
  *     records and `options.animationAutoPlay: false` disables runtime autoplay tracking.
  *   - CSS transitions (M896): air-runtime only samples transitions when the caller owns a
@@ -250,7 +252,7 @@ import { createAirRuntime } from '../air-runtime/runtime.mjs';
 import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
 import { AIR_ASSEMBLY_ERROR, AirAssemblyError, airAssemblyError, errorMessage } from './errors.mjs';
 import { createPlatformView, normalizeViewportLoose, resolveViewportOption } from './platform-view.mjs';
-import { BASE_HIDE_RULES, collectStyleTexts, compileCssTextsToRules } from './css-text.mjs';
+import { BASE_HIDE_RULES } from './css-text.mjs';
 import { createAssemblyFontEngine } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 import {
@@ -1581,7 +1583,7 @@ function apr1ReadBucket(reader, ruleCount) {
   return { key, ruleIndices };
 }
 
-function apr1DecodeRules(bytes) {
+export function decodePrecompiledRules(bytes) {
   let view;
   if (bytes instanceof Uint8Array) {
     view = bytes;
@@ -1656,10 +1658,10 @@ function apr1DecodeRules(bytes) {
   return table;
 }
 
-function normalizePrecompiledRulesOption(value) {
+export function normalizePrecompiledRulesOption(value) {
   if (value === undefined || value === null) return null;
   if (value instanceof Uint8Array || (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer)) {
-    return apr1DecodeRules(value);
+    return decodePrecompiledRules(value);
   }
   if (!isPlainObject(value)) {
     throw new TypeError('precompiled rules: expected APR1 Uint8Array/ArrayBuffer bytes or a decoded rule table object');
@@ -1891,24 +1893,23 @@ function withResolverTransformTable(callerTables, resolver) {
  * @param {object} options
  * @param {object} [options.doc] existing VirtualDocument to own as the single
  *   live tree (scripts, style, layout and runtime share this one document; no
- *   HTML serialization or re-parse happens when supplied). `cssTexts` is then
- *   the sole stylesheet source (inline `<style>` texts are already collected
- *   there in document order); `options.html` is ignored when `options.doc` is set.
+ *   HTML serialization or re-parse happens when supplied); `options.html` is
+ *   ignored when `options.doc` is set. `<style>` texts are never compiled.
  * @param {string} [options.html]
- * @param {string[]} [options.cssTexts]
- * @param {Uint8Array|ArrayBuffer|object} [options.precompiledRules] precompiled APR1
- *   CSS rule table bytes or an already-decoded `{ version: 1, rules }` table. When
- *   present the static CSS texts (`cssSources`) are NOT passed through
- *   `compileCssTextsToRules`; the decoded rules (materialized selector ASTs, no
- *   selector string tokenization) feed `StyleResolver.setRules` directly after
- *   `BASE_HIDE_RULES`, and the clip/backdrop recovery lists and `setKeyframes`
- *   wiring keep the same assembly steps as the text-compiled path. Malformed /
- *   truncated bytes or a malformed table fail closed with
- *   `AirAssemblyError(CSS_TEXT_INVALID)`. Live DOM mutations (class / attribute /
- *   inline-style changes and pseudo states) still resolve incrementally on the
- *   same resolver. Static `@keyframes` and `@import` are not representable in
- *   APR1 (see the offline baker's diagnostics); `cssStats.precompiled` marks the
- *   path and `precompiledDiagnosticsCount` mirrors the table's diagnostics.
+ * @param {string[]} [options.cssTexts] removed: non-empty CSS texts fail closed
+ *   with `AirAssemblyError(INVALID_OPTIONS)` (runtime CSS text compilation
+ *   is gone; bake rules with bake-rules.mjs).
+ * @param {Uint8Array|ArrayBuffer|object} options.precompiledRules REQUIRED precompiled APR1
+ *   CSS rule table bytes or an already-decoded `{ version: 1, rules }` table. The
+ *   decoded rules (materialized selector ASTs, no selector string tokenization) feed
+ *   `StyleResolver.setRules` directly after `BASE_HIDE_RULES`, and the clip/backdrop
+ *   recovery lists and `setKeyframes` wiring keep the same assembly steps as the
+ *   former text-compiled path. Missing, malformed or truncated bytes or a malformed
+ *   table fail closed with `AirAssemblyError(CSS_TEXT_INVALID)`. Live DOM mutations
+ *   (class / attribute / inline-style changes and pseudo states) still resolve
+ *   incrementally on the same resolver. Static `@keyframes` and `@import` are not
+ *   representable in APR1 (see the offline baker's diagnostics); `cssStats.precompiled`
+ *   marks the path and `precompiledDiagnosticsCount` mirrors the table's diagnostics.
  * @param {string} [options.baseUrl]
  * @param {{width:number,height:number,dpr?:number}|Function} [options.viewport]
  * @param {object} options.platform AirHostPlatform implementation
@@ -2006,6 +2007,12 @@ export function createAir1RuntimeAssembly(options = {}) {
   }
   const html = providedDoc ? '' : normalizeHtml(options.html);
   const cssTexts = normalizeCssTexts(options.cssTexts);
+  if (cssTexts.length > 0) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.cssTexts is no longer supported (runtime CSS text compilation removed; pass options.precompiledRules baked as rules.apr1 by bake-rules.mjs)',
+    );
+  }
   let precompiledTable = null;
   try {
     precompiledTable = normalizePrecompiledRulesOption(options.precompiledRules);
@@ -2014,6 +2021,12 @@ export function createAir1RuntimeAssembly(options = {}) {
       AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
       `createAir1RuntimeAssembly: invalid precompiled rules: ${errorMessage(err)}`,
       { cause: err },
+    );
+  }
+  if (precompiledTable === null) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
+      'createAir1RuntimeAssembly: options.precompiledRules (APR1 bytes or decoded rule table) is required; runtime CSS text compilation is removed (bake rules with bake-rules.mjs)',
     );
   }
   const composite = normalizeComposite(options.composite);
@@ -2268,33 +2281,24 @@ export function createAir1RuntimeAssembly(options = {}) {
     const root = doc.documentElement || doc.body || doc;
 
     // With a caller-owned document (`options.doc`), `<style>` elements remain
-    // in the live DOM and their texts are already part of the ordered
-    // `cssTexts` list; scanning the document again would parse every inline
-    // stylesheet twice.
-    // Precompiled rules (`options.precompiledRules`, APR1 bytes or a decoded
-    // table) replace the static `compileCssTextsToRules(cssSources)` pass:
-    // the texts stay uncompiled on this path and the decoded AST rules feed
-    // `setRules` directly. Live DOM / class / inline-style mutations keep
-    // resolving incrementally on the same resolver; only the static initial
-    // rule build is replaced.
-    const cssSources = precompiledTable !== null
-      ? []
-      : (providedDoc ? cssTexts.slice() : collectStyleTexts(doc, cssTexts));
-    const compiled = precompiledTable !== null
-      ? {
-        rules: precompiledTable.rules,
-        keyframes: [],
-        imports: [],
-        stats: {
-          sourceCount: 0,
-          ruleCount: precompiledTable.rules.length,
-          keyframesCount: 0,
-          skippedRules: 0,
-          skippedSelectors: [],
-          parseErrors: [],
-        },
-      }
-      : compileCssTextsToRules(cssSources);
+    // in the live DOM; their texts are never compiled at runtime. Precompiled
+    // rules (`options.precompiledRules`, APR1 bytes or a decoded table) are the
+    // only static rule source: the decoded AST rules feed `setRules` directly.
+    // Live DOM / class / inline-style mutations keep resolving incrementally on
+    // the same resolver.
+    const compiled = {
+      rules: precompiledTable.rules,
+      keyframes: [],
+      imports: [],
+      stats: {
+        sourceCount: 0,
+        ruleCount: precompiledTable.rules.length,
+        keyframesCount: 0,
+        skippedRules: 0,
+        skippedSelectors: [],
+        parseErrors: [],
+      },
+    };
     // M915: keep the winning clip-path declaration of every compiled rule for
     // extras recovery (forms the resolver cascade rejects never reach the
     // computed entry); recovery re-parses with clip-path.mjs at extras time.
@@ -2329,14 +2333,14 @@ export function createAir1RuntimeAssembly(options = {}) {
       } catch { /* skip hostile rule records */ }
     }
     cssStats = {
-      sourceCount: cssSources.length,
+      sourceCount: 0,
       ruleCount: compiled.stats.ruleCount,
       keyframesCount: compiled.stats.keyframesCount || 0,
       skippedRules: compiled.stats.skippedRules,
       skippedSelectors: compiled.stats.skippedSelectors,
       parseErrors: compiled.stats.parseErrors,
-      precompiled: precompiledTable !== null,
-      precompiledDiagnosticsCount: precompiledTable !== null && Array.isArray(precompiledTable.diagnostics)
+      precompiled: true,
+      precompiledDiagnosticsCount: Array.isArray(precompiledTable.diagnostics)
         ? precompiledTable.diagnostics.length
         : 0,
     };

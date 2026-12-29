@@ -16,7 +16,7 @@ import {
   mapWithConcurrency,
   parseFontFamilyList,
 } from '../../src/air-web-boot/resources.mjs';
-import { createAirGameBoot } from '../../src/air-web-boot/boot.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { createFakeEnv, createFetchTable, createStubAssemblyFactory } from './helpers.mjs';
 
@@ -513,7 +513,9 @@ test('legacy createResourceLoader behavior preserved: precedence, return types, 
   });
   try {
     await boot.init();
-    assert.deepEqual(boot.cssTexts, ['#x{color:red}']);
+    assert.deepEqual(boot.cssTexts, [], 'no runtime CSS text collection');
+    assert.equal(fetchTable.requests.some((r) => String(r.url).includes('a.css')), false, 'external stylesheet never fetched');
+    assert.ok(createAssembly.instances[0].record.options.precompiledRules, 'baked precompiled rules reach the assembly');
     assert.equal(boot.doc.getElementById('x').textContent, 'hi');
     assert.equal(createAssembly.instances.length, 1);
   } finally {

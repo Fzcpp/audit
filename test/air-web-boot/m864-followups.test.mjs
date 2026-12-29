@@ -41,7 +41,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { collectRootNodeIds } from '../../src/air-web-boot/scene-pass-graph.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../../src/air-contracts/instance-layout.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
@@ -51,6 +51,7 @@ import {
   createMockGL2,
   createRecordingEvaluator,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const VP = [0, 0, 1000, 900];
 const NO_CLIP = [0, 0, -1, 0];

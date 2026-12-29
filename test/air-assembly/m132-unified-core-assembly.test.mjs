@@ -13,11 +13,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
-import {
-  AIR_ASSEMBLY_ERROR,
-  createAir1RuntimeAssembly,
-  createAssemblyFontEngine,
-} from '../../src/air-assembly/index.mjs';
+import { AIR_ASSEMBLY_ERROR, createAssemblyFontEngine } from '../../src/air-assembly/index.mjs';
 import {
   AirFontShaper,
   FONT_SHAPER_REQUIRED_FUNCTIONS,
@@ -33,6 +29,7 @@ import {
   readFontShaperWasm,
   readLayoutWasm,
 } from './helpers.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 
 const FONT_WASM = readFontShaperWasm();
 const LAYOUT_WASM = readLayoutWasm();

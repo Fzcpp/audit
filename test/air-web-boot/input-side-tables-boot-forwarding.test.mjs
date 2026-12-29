@@ -30,7 +30,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+
 import { createAirInputBridge } from '../../src/air-input/bridge.mjs';
 import { STYLE_U32 } from '../../src/air-contracts/style-contract.mjs';
 import {
@@ -40,6 +40,7 @@ import {
   createRecordingEvaluator,
   createStubAssemblyFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/side-tables/index.html';

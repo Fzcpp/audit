@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 
 import { RENDER_KIND } from '../../src/air-contracts/instance-layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
-import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { createBackdropBlurPass } from '../../src/air-composite/backdrop-blur-pass.mjs';
 import {
   createBackdropCapableGL2,

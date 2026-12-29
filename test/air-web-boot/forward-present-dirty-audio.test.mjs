@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
 import { createLayoutFeedback } from '../../src/air-web-boot/layout.mjs';
 import { DIRTY } from '../../src/air-contracts/vnode-contract.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
@@ -18,6 +18,7 @@ import {
   createStubAssemblyFactory,
   createStubPresenterFactory,
 } from './helpers.mjs';
+import { createAirGameBoot } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/m552/index.html';
@@ -130,13 +131,10 @@ test('factory validates fontFaces/fontFamilies/images/decodeImage/layoutOptions/
   valid.dispose();
 });
 
-test('assembly receives fontFaces/fontFamilies/images/decodeImage/layoutOptions/resourceMap and host receives contextAttributes/canvas/gl', async () => {
+test('assembly receives images/decodeImage/layoutOptions/resourceMap and host receives contextAttributes/canvas/gl', async () => {
   const envBundle = createFakeEnv();
   const hostBundle = createFakeHost({ gl: envBundle.gl });
   const hostCalls = [];
-  const ttf = buildTestTtf();
-  const fontFaces = [{ family: 'Latin', bytes: ttf }, { family: 'Cjk', bytes: ttf, weight: 700 }];
-  const fontFamilies = ['Latin', ['Cjk']];
   const images = [{ src: 'hero.png', filter: 'nearest' }];
   const decodeImage = () => ({ data: new Uint8Array(16), width: 2, height: 2 });
   const layoutOptions = { engine: 'js' };
@@ -150,8 +148,6 @@ test('assembly receives fontFaces/fontFamilies/images/decodeImage/layoutOptions/
     baseUrl: BASE,
     fetchText: () => Promise.resolve('<html><body><p>x</p></body></html>'),
     options: {
-      fontFaces,
-      fontFamilies,
       images,
       decodeImage,
       layoutOptions,
@@ -174,8 +170,8 @@ test('assembly receives fontFaces/fontFamilies/images/decodeImage/layoutOptions/
     assert.equal(hostCalls[0].env, envBundle.env);
     assert.deepEqual(hostCalls[0].hostOptions, { contextAttributes, canvas, gl });
     const assemblyOptions = stubAssembly.instances[0].record.options;
-    assert.equal(assemblyOptions.fontFaces, fontFaces);
-    assert.equal(assemblyOptions.fontFamilies, fontFamilies);
+    assert.equal('fontFaces' in assemblyOptions, false, 'legacy fontFaces is not forwarded');
+    assert.equal('fontFamilies' in assemblyOptions, false, 'legacy fontFamilies is not forwarded');
     assert.equal(assemblyOptions.images, images);
     assert.equal(assemblyOptions.decodeImage, decodeImage);
     assert.equal(assemblyOptions.layoutOptions, layoutOptions);
@@ -187,8 +183,7 @@ test('assembly receives fontFaces/fontFamilies/images/decodeImage/layoutOptions/
   }
 });
 
-test('real assembly receives fontFaces/fontFamilies/images/decodeImage and registers both faces plus decoded image texture', async () => {
-  const ttf = buildTestTtf();
+test('real assembly receives images/decodeImage and registers the decoded image texture', async () => {
   const html = [
     '<html><head><style>#txt{font-family: TestSans; font-size: 20px; color: #ffffff; width: 200px; height: 40px}</style></head>',
     '<body><div id="txt">A</div><img id="pic" src="hero.png" style="width:20px;height:20px"><script>noop</script></body></html>',
@@ -198,23 +193,15 @@ test('real assembly receives fontFaces/fontFamilies/images/decodeImage and regis
     decodeCalls.push({ input, src: descriptor ? descriptor.src : null });
     return { data: new Uint8Array(4 * 2 * 2), width: 2, height: 2 };
   };
-  const fontFaces = [
-    { family: 'TestSans', bytes: ttf },
-    { family: 'TestCjk', bytes: ttf, weight: 700 },
-  ];
-  const fontFamilies = ['TestSans', ['TestCjk']];
   const gl = createMockGL2({});
   const envBundle = createFakeEnv({ gl });
   const evaluator = createRecordingEvaluator();
   const boot = createAirGameBoot({
     env: envBundle.env,
     baseUrl: BASE,
-    shaperWasmBytes: WASM,
     options: {
       html,
       evaluator: evaluator.evaluate,
-      fontFaces,
-      fontFamilies,
       images: [{ src: 'hero.png', filter: 'nearest' }],
       decodeImage,
     },
@@ -222,9 +209,6 @@ test('real assembly receives fontFaces/fontFamilies/images/decodeImage and regis
   try {
     await boot.init();
     assert.equal(boot.mode, 'webgl2');
-    assert.equal(boot.runtimeHandle.fontState, 'loaded', 'multi-face font registration completed through boot');
-    assert.equal(envBundle.fontFaces.length, 2, 'both configured font faces reached the host FontFace registration');
-    assert.deepEqual(envBundle.fontFaces.map((face) => face.family).sort(), ['TestCjk', 'TestSans']);
     assert.equal(boot.runtimeHandle.imageState, 'ready', 'image descriptors decoded before ready resolved');
     assert.equal(decodeCalls.length, 1);
     assert.equal(decodeCalls[0].src, 'hero.png');
@@ -237,9 +221,7 @@ test('real assembly receives fontFaces/fontFamilies/images/decodeImage and regis
 
     const first = boot.render(16);
     assert.equal(first.rendered, true);
-    assert.ok(first.assembly.drawnGlyphs > 0, `expected glyphs from the forwarded faces, got ${first.assembly.drawnGlyphs}`);
     const diag = boot.getDiagnostics();
-    assert.equal(diag.assembly.fontState, 'loaded');
     assert.equal(diag.assembly.stats.images.loaded, 1);
     assert.equal(diag.assembly.stats.images.requested, 1);
     assert.equal(diag.assembly.stats.textures.imageTextures, 1);
@@ -247,7 +229,6 @@ test('real assembly receives fontFaces/fontFamilies/images/decodeImage and regis
   } finally {
     boot.dispose();
   }
-  assert.equal(envBundle.fontFaces[0].status, 'loaded');
 });
 
 // ---------------------------------------------------------------------------

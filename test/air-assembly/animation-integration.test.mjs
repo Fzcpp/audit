@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
-import { createAir1RuntimeAssembly } from '../../src/air-assembly/assembly.mjs';
+
+import { createAir1RuntimeAssembly } from './helpers.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
 import { parseKeyframes } from '../../src/air-style/values.mjs';
 import { sampleAnimatedStyle } from '../../src/air-runtime/render-plan.mjs';
@@ -12,6 +12,7 @@ import {
   readFontShaperWasm,
   decodeDrawInstances,
 } from './helpers.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 const WASM = readFontShaperWasm();
 const VP = { width: 800, height: 600 };
@@ -187,7 +188,7 @@ test('m656 all-caps keyframe property names animate through the sampler', () => 
 test('m656 assembly samples CSS keyframes against the frame timestamp end to end', () => {
   const { gl, handle } = buildAssembly([FADE_CSS]);
   try {
-    assert.equal(handle.getStats().css.keyframesCount, 1);
+    assert.equal(handle.getStats().css.keyframesCount, 0, 'precompiled APR1 carries no static @keyframes; the resolver/provider supplies them');
     handle.renderFrame(1000);
     close(alphaOf(gl), 0.5, 1e-6, 'painted alpha at the 2s fade midpoint');
   } finally {

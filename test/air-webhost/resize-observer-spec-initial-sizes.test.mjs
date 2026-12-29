@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { createAirWebHost, createResizeObserverService } from '../../src/air-webhost/index.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/index.mjs';
 import { StyleResolver } from '../../src/air-style/resolver.mjs';
-import { compileCssTextsToRules } from '../../src/air-assembly/css-text.mjs';
+import { compileCssTextsToRules } from '../air-compiler/css-text-test-helper.mjs';
 
 function makeResolver(cssTexts) {
   const compiled = compileCssTextsToRules(cssTexts);
@@ -194,7 +194,11 @@ test('m1011: contentRect subtracts padding/border when computed style is reachab
 test('m1011: border-box observation does not re-notify when only padding changes the content box', async () => {
   const doc = buildDocumentFromHtml('<html><body><div id="app"></div></body></html>');
   const css = ['#app { padding-left: 10px; padding-right: 10px; }'];
-  const host = createAirWebHost({ doc, viewport: { width: 800, height: 600, dpr: 1 }, cssTexts: css });
+  const host = createAirWebHost({
+    doc,
+    viewport: { width: 800, height: 600, dpr: 1 },
+    precompiledRules: { version: 1, rules: compileCssTextsToRules(css).rules },
+  });
   const app = doc.getElementById('app');
   let padding = 10;
   app.getBoundingClientRect = () => ({
