@@ -601,6 +601,21 @@ function snapshotsEqual(a, b) {
 // the admitted residue is exactly the behaviorally-equivalent class
 // (all reads agree with `_entries`, hence entries results == legacy
 // results), which no in-tree construction produces.
+//
+// Round 3 (review-m56-input-r3 P2-1) extends the set with the two reads
+// the settled consumers additionally perform:
+// - `fontSize` (borderRadiiOf resolves em/rem radius tokens against it) —
+//   an ordinary longhand, entries-derived like the others;
+// - the nested `style.boxExtras.transformOrigin` read (via
+//   readCssTransformOriginField in transform-parse.mjs when a transform
+//   entry exists). A genuine declaration never stores a real nested
+//   object there: a `boxExtras` entry is the STRING the writer stored
+//   ('[object Object]' for an object assignment), and strings have no
+//   usable transformOrigin, so the legacy nested read is always
+//   unusable (undefined) on a genuine declaration — see
+//   consumedBoxExtrasTransformOrigin below. Admission therefore
+//   requires the nested read to be unusable exactly as on a genuine
+//   declaration; a forged nested object is rejected to legacy.
 const CONSUMED_STYLE_READS = [
   'display', 'visibility', 'pointerEvents', 'pointer-events',
   'zIndex', 'z-index', 'position', 'opacity', 'isolation',
@@ -611,8 +626,17 @@ const CONSUMED_STYLE_READS = [
   'borderTopRightRadius', 'border-top-right-radius',
   'borderBottomRightRadius', 'border-bottom-right-radius',
   'borderBottomLeftRadius', 'border-bottom-left-radius',
-  'isFlexItem', 'isGridItem',
+  'isFlexItem', 'isGridItem', 'fontSize',
 ];
+
+// The nested boxExtras transformOrigin legacy consumers would obtain:
+// readCssTransformOriginField's `usable` predicate (undefined/null and
+// empty-or-whitespace strings count as absent). Admission requires the
+// nested read to stay unusable, byte-identical to a genuine declaration
+// whose boxExtras entry (if any) is a stored string.
+function isUsableTransformOriginValue(v) {
+  return v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '');
+}
 
 // Border-radius corner normalization in the declaration's shorthand
 // synthesis (style.mjs normalizeRadiusLonghandValue): 1 token as-is,
@@ -831,6 +855,13 @@ function admitStyleEntries(style) {
       const expected = consumedReadValue(map, name);
       if (style[name] !== expected) return null;
     }
+    // Nested boxExtras read (round 3): genuine declarations expose only
+    // the stored-string boxExtras (or ''), whose transformOrigin is
+    // unusable — require exactly that; a forged nested object with a
+    // usable transformOrigin is rejected to the legacy path.
+    const extras = style.boxExtras;
+    if (extras && typeof extras === 'object'
+      && isUsableTransformOriginValue(extras.transformOrigin)) return null;
   } catch {
     return null;
   }

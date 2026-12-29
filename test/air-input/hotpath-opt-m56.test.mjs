@@ -6,6 +6,7 @@ import {
   collectTabOrder, createAirInputBridge, isActivatableElement, isFocusableElement,
 } from '../../src/air-input/index.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { VStyleDeclaration } from '../../src/air-vnode/style.mjs';
 
 // M56 round2: parity tests for the VStyleDeclaration entries fast path,
 // the settled style-info cache, settled transform/radius skips, bridge
@@ -500,6 +501,7 @@ function consumedExpectations(entriesObj) {
     'border-bottom-left-radius': g['border-bottom-left-radius'] ?? '',
     isFlexItem: g.isFlexItem ?? '',
     isGridItem: g.isGridItem ?? '',
+    fontSize: g.fontSize ?? '',
   };
 }
 
@@ -565,6 +567,7 @@ test('M56 P2-1: defineProperty proto spoof with a diverging consumed field fails
     ['border-top-left-radius', '9px'],
     ['isFlexItem', true],
     ['isGridItem', true],
+    ['fontSize', '100px'],
   ];
   for (const [field, forged] of divergences) {
     const fields = { _entries: entries, length: 3, cssText: 'x', m56AdmitSentinel: '', ...expect };
@@ -626,4 +629,143 @@ test('M56 P1-2: objects inheriting a genuine declaration stay exact on the entri
   assert.equal(info.displayNone, true);
   assert.equal(info.overflowClipX, true);
   assert.deepEqual(infoTuple(info), infoTuple(readStyleInfo(genuine)));
+});
+
+// --- M56 round2 rework round 3: review-m56-input-r3 P2-1 residual reads ---
+// The settled style's consumers perform two reads the round-2 admission
+// did not verify: `fontSize` (borderRadiiOf resolves em/rem radius
+// tokens against it) and the nested `style.boxExtras.transformOrigin`
+// (readCssTransformOriginField, reached when a transform entry exists).
+// A defineProperty spoof diverging only there must fail closed to legacy
+// so hit geometry follows its own fields, never the forged nested read.
+
+function spoofScene(styleObj, box) {
+  const d = createVirtualDocument();
+  d.body.innerHTML = '<div id="t"></div>';
+  const t = d.getElementById('t');
+  Object.defineProperty(t, 'style', {
+    value: styleObj, writable: true, enumerable: true, configurable: true,
+  });
+  const layout = new Map([[t, box]]);
+  const hits = (pts) => pts.map(([x, y]) => hitTestDocument({
+    doc: d, x, y, getLayoutOf: (n) => layout.get(n) || null,
+  })?.target === t);
+  return { d, t, hits };
+}
+
+function forgedProtoStyle(fields) {
+  const s = Object.create(VStyleDeclaration.prototype);
+  for (const [name, value] of Object.entries(fields)) {
+    Object.defineProperty(s, name, {
+      value, writable: true, enumerable: true, configurable: true,
+    });
+  }
+  return s;
+}
+
+function emptyConsumedFields() {
+  return {
+    display: '', visibility: '', pointerEvents: '', 'pointer-events': '',
+    zIndex: '', 'z-index': '', position: '', opacity: '', isolation: '',
+    overflowX: '', 'overflow-x': '', overflowY: '', 'overflow-y': '', overflow: '',
+    transform: '', transformRef: '', transformOrigin: '', 'transform-origin': '',
+    borderRadius: '', 'border-radius': '', radius: '',
+    borderTopLeftRadius: '', 'border-top-left-radius': '',
+    borderTopRightRadius: '', 'border-top-right-radius': '',
+    borderBottomRightRadius: '', 'border-bottom-right-radius': '',
+    borderBottomLeftRadius: '', 'border-bottom-left-radius': '',
+    isFlexItem: '', isGridItem: '', fontSize: '',
+  };
+}
+
+test('M56 P2-1 r3: forged fontSize on a defineProperty spoof fails closed to legacy radius geometry', () => {
+  const box = { x: 0, y: 0, width: 100, height: 100 };
+  const pts = [[10, 10], [50, 50]];
+  const entries = [['borderTopLeftRadius', '1em', '']];
+  const base = {
+    _entries: entries, length: 1, cssText: 'x', m56AdmitSentinel: '',
+    ...emptyConsumedFields(),
+    borderTopLeftRadius: '1em', 'border-top-left-radius': '1em',
+  };
+  // Entries say no fontSize (legacy '' -> parseFloat NaN -> 16px em base):
+  // the 1em top-left corner admits (10,10).
+  const absent = spoofScene(forgedProtoStyle({ ...base }), box);
+  assert.deepEqual(absent.hits(pts), [true, true], 'absent fontSize spoof hits corner');
+  // Forged fontSize='100px' only: admission must reject, and the legacy
+  // own-field read (100px em base) must clip the corner — matching the
+  // plain-object legacy twin exactly.
+  const forged = spoofScene(forgedProtoStyle({ ...base, fontSize: '100px' }), box);
+  const twin = spoofScene({ borderTopLeftRadius: '1em', fontSize: '100px' }, box);
+  assert.deepEqual(forged.hits(pts), [false, true], 'forged fontSize clips corner via legacy read');
+  assert.deepEqual(forged.hits(pts), twin.hits(pts), 'forged fontSize equals plain legacy twin');
+  // Genuine control: an authored fontSize entry admits and clips too.
+  const genuine = spoofScene((() => {
+    const d = createVirtualDocument();
+    const e = d.createElement('div');
+    d.body.appendChild(e);
+    e.style.borderTopLeftRadius = '1em';
+    e.style.fontSize = '100px';
+    return e.style;
+  })(), box);
+  assert.deepEqual(genuine.hits(pts), [false, true], 'genuine fontSize entry clips corner');
+});
+
+test('M56 P2-1 r3: forged nested boxExtras.transformOrigin fails closed to legacy transform geometry', () => {
+  const box = { x: 0, y: 0, width: 100, height: 50 };
+  const pts = [[50, 25], [75, 25], [90, 25], [-10, 25], [-25, 50], [25, -10], [50, 60], [10, 10]];
+  const entries = [['transform', 'rotate(90deg)', '']];
+  const base = {
+    _entries: entries, length: 1, cssText: 'x', m56AdmitSentinel: '',
+    ...emptyConsumedFields(),
+    transform: 'rotate(90deg)',
+  };
+  // No nested extras: default (center) origin geometry.
+  const absent = spoofScene(forgedProtoStyle({ ...base }), box);
+  assert.deepEqual(
+    absent.hits(pts),
+    [true, true, false, false, false, false, true, false],
+    'absent boxExtras spoof uses default origin',
+  );
+  // Forged nested object only: admission must reject, and the legacy
+  // nested read ('0 0') must govern — matching the plain legacy twin.
+  const forged = spoofScene(forgedProtoStyle({
+    ...base, boxExtras: { transformOrigin: '0 0' },
+  }), box);
+  const twin = spoofScene({ transform: 'rotate(90deg)', boxExtras: { transformOrigin: '0 0' } }, box);
+  assert.deepEqual(
+    forged.hits(pts),
+    [false, false, false, true, true, false, false, false],
+    'forged boxExtras origin governs via legacy read',
+  );
+  assert.deepEqual(forged.hits(pts), twin.hits(pts), 'forged boxExtras equals plain legacy twin');
+  // Genuine control: authored transformOrigin entry gives the same hits.
+  const genuine = spoofScene((() => {
+    const d = createVirtualDocument();
+    const e = d.createElement('div');
+    d.body.appendChild(e);
+    e.style.transform = 'rotate(90deg)';
+    e.style.transformOrigin = '0 0';
+    return e.style;
+  })(), box);
+  assert.deepEqual(
+    genuine.hits(pts),
+    [false, false, false, true, true, false, false, false],
+    'genuine transformOrigin entry control',
+  );
+  // A genuine declaration whose boxExtras entry is a stored string
+  // ('[object Object]') must still admit: the nested read is unusable.
+  const withStringExtras = spoofScene((() => {
+    const d = createVirtualDocument();
+    const e = d.createElement('div');
+    d.body.appendChild(e);
+    e.style.transform = 'rotate(90deg)';
+    e.style.boxExtras = { transformOrigin: '0 0' };
+    return e.style;
+  })(), box);
+  assert.equal(withStringExtras.t.style.boxExtras, '[object Object]', 'genuine boxExtras stores string');
+  assert.deepEqual(
+    withStringExtras.hits(pts),
+    [true, true, false, false, false, false, true, false],
+    'genuine string boxExtras stays unusable (default origin)',
+  );
 });
