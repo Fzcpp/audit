@@ -66,7 +66,7 @@
  * All host access (font bytes, rasterizer, wasm) is injected; no ambient globals are read.
  */
 
-import { createFontShaper } from '../air-font/font-shaper.mjs';
+import { createFontShaper, validateFontShaperExports } from '../air-font/font-shaper.mjs';
 import { createGlyphAtlas, emitGlyphQuads as emitGlyphQuadsImpl } from '../air-font/glyph-atlas.mjs';
 import { layoutText as layoutTextImpl } from '../air-font/text-layout.mjs';
 import {
@@ -782,6 +782,9 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
  * @param {object} options
  * @param {Uint8Array|ArrayBuffer} [options.shaperWasmBytes]
  * @param {object} [options.shaper] prebuilt AirFontShaper-compatible instance
+ * @param {object} [options.shaperExports] unified-core exports table (M132) wrapped through
+ *   `createFontShaper({ exports })` when `shaper`/`shaperWasmBytes` are absent (FONT capability
+ *   gating happens in the assembly; explicit `shaperWasmBytes` still wins)
  * @param {Uint8Array|ArrayBuffer} [options.fontBytes] optional face bytes opened in the shaper
  * @param {Array<object>} [options.fontFaces] multi-face descriptors `{ family, bytes, weight?, style?, faceIndex? }`
  * @param {Array<string|string[]|object>} [options.fontFamilies] fallback chain descriptors
@@ -921,10 +924,35 @@ export function createAssemblyFontEngine(options = {}) {
   let ownsShaper = false;
   if (!shaper) {
     const wasmBytes = toBytes(options.shaperWasmBytes);
+    const shaperWasmBytesProvided = options.shaperWasmBytes !== undefined && options.shaperWasmBytes !== null;
+    const shaperExports = options.shaperExports && typeof options.shaperExports === 'object'
+      ? options.shaperExports
+      : null;
     if (!wasmBytes || wasmBytes.byteLength === 0) {
       const opensRawFaces = multiFace !== null
         || (options.fontBytes !== undefined && options.fontBytes !== null);
-      if (fontAssetMode && !opensRawFaces) {
+      if (shaperExports && !shaperWasmBytesProvided) {
+        // M132: unified-core binding with the FONT namespace supplied no
+        // explicit shaper bytes; wrap the shared core exports (same memory).
+        const exportCheck = validateFontShaperExports(shaperExports);
+        if (!exportCheck.ok) {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
+            `createAssemblyFontEngine: unified-core exports are missing font shaper exports: ${exportCheck.missing.join(', ')}`,
+            { missing: exportCheck.missing },
+          );
+        }
+        try {
+          shaper = createFontShaper({ exports: shaperExports });
+          ownsShaper = true;
+        } catch (err) {
+          throw airAssemblyError(
+            AIR_ASSEMBLY_ERROR.SHAPER_FAILED,
+            `createAssemblyFontEngine: failed to create font shaper from unified-core exports: ${errorMessage(err)}`,
+            { cause: err },
+          );
+        }
+      } else if (fontAssetMode && !opensRawFaces) {
         // FontAsset mode: baked FAF1 assets are the runtime metrics truth; no wasm shaper needed.
       } else {
         throw airAssemblyError(

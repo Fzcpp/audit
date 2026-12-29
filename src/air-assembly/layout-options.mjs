@@ -179,6 +179,13 @@
  *   - `StyleResolver#getGridStyle` alignment keywords outside air-layout's supported set (for
  *     example two-word `first baseline`) degrade to air-layout's fallback alignment.
  *
+ *   - M132 layout unified-core binding forwarding: `resolveAssemblyLayoutCoreOptions(options,
+ *     layoutOptions)` merges the air-layout M113 injection aliases (`unifiedCore` / `layoutCore` /
+ *     `core`, `layoutExports` / instance keys, shared-memory keys) from top-level options and
+ *     `options.layoutOptions` into the engine option object, fails closed on conflicting/invalid
+ *     bindings, and reports injected capability bits (`LAYOUT_CORE_CAP_*`) plus whether an
+ *     explicit layout source was supplied (the assembly skips its standalone wasm auto-loader).
+ *
  * Pure JS, browser-safe: no Node builtins, no host globals.
  */
 
@@ -205,6 +212,7 @@ import {
 import { isElementNode, matchSelector } from '../air-style/selector.mjs';
 import { matchesMedia, StyleResolver } from '../air-style/resolver.mjs';
 import { parseCssDeclarations } from './css-text.mjs';
+import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { readStyleF32, readStyleU32, STYLE_U32, TEXT_ALIGN, WHITE_SPACE } from '../air-contracts/style-contract.mjs';
 import {
   adaptPseudoContentForLayout,
@@ -3182,4 +3190,396 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     }
   }
   return call;
+}
+
+// ---------------------------------------------------------------------------
+// M132: layout unified-core binding forwarding.
+// Kept in this already-bundled module (instead of its own file) so the wx
+// shared engine bundle module closure stays at the pinned 97/94 count.
+// ---------------------------------------------------------------------------
+
+export const LAYOUT_CORE_BINDING_KEYS = Object.freeze(['layoutCore', 'core', 'unifiedCore']);
+export const LAYOUT_EXPORTS_KEYS = Object.freeze([
+  'layoutExports', 'wasmExports', 'layoutWasmExports', 'exports', 'coreExports',
+]);
+export const LAYOUT_INSTANCE_KEYS = Object.freeze([
+  'layoutInstance', 'wasmInstance', 'layoutWasmInstance', 'instance',
+]);
+export const LAYOUT_MEMORY_KEYS = Object.freeze([
+  'memory', 'sharedMemory', 'wasmMemory', 'layoutMemory', 'coreMemory',
+]);
+export const LAYOUT_WASM_SOURCE_KEYS = Object.freeze([
+  'layoutWasmBytes', 'layoutWasmModule', 'wasmBytes', 'wasmModule',
+]);
+export const LAYOUT_WASM_HOST_KEYS = Object.freeze(['WebAssemblyModule', 'webAssemblyModule']);
+export const LAYOUT_INJECTION_KEYS = Object.freeze([
+  ...LAYOUT_CORE_BINDING_KEYS,
+  ...LAYOUT_EXPORTS_KEYS,
+  ...LAYOUT_INSTANCE_KEYS,
+  ...LAYOUT_MEMORY_KEYS,
+]);
+export const LAYOUT_FORWARD_KEYS = Object.freeze([
+  ...LAYOUT_INJECTION_KEYS,
+  ...LAYOUT_WASM_SOURCE_KEYS,
+  ...LAYOUT_WASM_HOST_KEYS,
+]);
+
+// Unified-core capability bits (crates/audit-core ABI AST1; mirrors
+// src/air-kernel-core/capability-router.mjs CORE_CAP, reserved bit 0 = 0).
+export const LAYOUT_CORE_CAP_LAYOUT = 1 << 1;
+export const LAYOUT_CORE_CAP_RENDER = 1 << 3;
+export const LAYOUT_CORE_CAP_FONT = 1 << 4;
+
+const INJECTION_GROUPS = Object.freeze([
+  Object.freeze({ group: 'core', keys: LAYOUT_CORE_BINDING_KEYS }),
+  Object.freeze({ group: 'exports', keys: LAYOUT_EXPORTS_KEYS }),
+  Object.freeze({ group: 'instance', keys: LAYOUT_INSTANCE_KEYS }),
+  Object.freeze({ group: 'memory', keys: LAYOUT_MEMORY_KEYS }),
+]);
+
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function present(value) {
+  return value !== undefined && value !== null;
+}
+
+function safeGet(target, key) {
+  try {
+    return target ? target[key] : undefined;
+  } catch (_error) {
+    return undefined;
+  }
+}
+
+function isMemoryLike(memory) {
+  if (!memory || typeof memory !== 'object') return false;
+  try {
+    return Boolean(memory.buffer) && typeof memory.buffer.byteLength === 'number';
+  } catch (_bufferError) {
+    return false;
+  }
+}
+
+function bindingInvalid(message, details) {
+  return airAssemblyError(AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_INVALID, message, details);
+}
+
+function bindingConflict(message, details) {
+  return airAssemblyError(AIR_ASSEMBLY_ERROR.LAYOUT_CORE_BINDING_CONFLICT, message, details);
+}
+
+function readOption(source, key, label) {
+  try {
+    return source[key];
+  } catch (err) {
+    const qualified = `${label}.${key}`;
+    throw bindingInvalid(
+      `createAir1RuntimeAssembly: ${qualified} getter threw: ${errorMessage(err)}`,
+      { source: qualified, key, scope: label, cause: err },
+    );
+  }
+}
+
+// Mirrors air-layout's M113 normalization: an exports table, an Instance, an
+// `{ exports, memory, capabilities? }` wrapper, or a `{ instance }` wrapper.
+function extractInjectedBinding(value) {
+  if (!isObjectLike(value)) return null;
+  const directExports = safeGet(value, 'exports');
+  const instance = safeGet(value, 'instance');
+  let nested = null;
+  if (present(directExports)) {
+    nested = directExports;
+  } else if (instance && present(safeGet(instance, 'exports'))) {
+    nested = safeGet(instance, 'exports');
+  }
+  if (nested !== null) {
+    if (!isObjectLike(nested)) return null;
+    let capabilities = safeGet(value, 'capabilities');
+    if (!present(capabilities)) capabilities = safeGet(value, 'airCoreCapabilities');
+    return {
+      exports: nested,
+      wrapperMemory: safeGet(value, 'memory'),
+      capabilities,
+      wrapper: true,
+    };
+  }
+  return { exports: value, wrapperMemory: undefined, capabilities: undefined, wrapper: false };
+}
+
+function readCapabilityMask(raw) {
+  if (typeof raw === 'number') {
+    return Number.isInteger(raw) && raw >= 0 && raw <= 0xffffffff ? { valid: true, mask: raw } : { valid: false, mask: null };
+  }
+  if (isObjectLike(raw)) {
+    const mask = safeGet(raw, 'mask');
+    if (typeof mask === 'number') {
+      return Number.isInteger(mask) && mask >= 0 && mask <= 0xffffffff ? { valid: true, mask } : { valid: false, mask: null };
+    }
+  }
+  return { valid: false, mask: null };
+}
+
+function chooseBindingValue(entries) {
+  for (const entry of entries) {
+    if (present(entry.candidate.capabilities)) return entry.value;
+  }
+  for (const entry of entries) {
+    if (entry.candidate.wrapper) return entry.value;
+  }
+  return entries[0].value;
+}
+
+function readExportsCapabilityMask(exportsObj) {
+  const fn = safeGet(exportsObj, 'air_core_capabilities');
+  if (typeof fn !== 'function') return null;
+  let raw;
+  try {
+    raw = fn();
+  } catch (_probeError) {
+    return null;
+  }
+  const parsed = readCapabilityMask(raw);
+  return parsed.valid ? parsed.mask : null;
+}
+
+function chooseRuntimeCoreSource(bindingEntries) {
+  const named = bindingEntries.filter((entry) => entry.key === 'unifiedCore');
+  const pool = named.length > 0 ? named : bindingEntries;
+  const ordered = [...pool].sort((a, b) => {
+    if (a.label === b.label) return 0;
+    return a.label === 'options' ? -1 : 1;
+  });
+  return chooseBindingValue(ordered);
+}
+
+/**
+ * Return an exports table with the binding's shared memory attached. Mirrors
+ * air-layout's M113 `withResolvedMemory` so a `{ exports, memory }` binding whose
+ * exports table omits `memory` can also feed `createFontShaper({ exports })`.
+ */
+export function bindLayoutExportsMemory(exportsObj, memory) {
+  if (!memory || safeGet(exportsObj, 'memory') === memory) return exportsObj;
+  const bound = {};
+  try {
+    for (const key of Object.keys(exportsObj)) bound[key] = safeGet(exportsObj, key);
+  } catch (_keysError) {
+    return exportsObj;
+  }
+  bound.memory = memory;
+  return bound;
+}
+
+/**
+ * Merge top-level assembly options and `options.layoutOptions` into the object
+ * handed to `createLayoutEngine`, enforcing fail-closed binding rules.
+ *
+ * @param {object} options top-level `createAir1RuntimeAssembly` options
+ * @param {object} userLayoutOptions sanitized `options.layoutOptions` object
+ * @returns {{ layoutEngineOptions: object, hasExplicitLayoutSource: boolean, injected: boolean,
+ *   binding: null | { exports: object, memory: object|null, sources: string[], capabilities?: number } }}
+ */
+export function resolveAssemblyLayoutCoreOptions(options, userLayoutOptions) {
+  const top = isPlainObject(options) ? options : {};
+  const user = isPlainObject(userLayoutOptions) ? userLayoutOptions : {};
+  const scopes = [
+    { label: 'layoutOptions', values: user },
+    { label: 'options', values: top },
+  ];
+
+  // Read every known forwarding key once per scope so getters cannot change
+  // values between the conflict pass and the merge pass.
+  const observed = [];
+  for (const scope of scopes) {
+    for (const key of LAYOUT_FORWARD_KEYS) {
+      const value = readOption(scope.values, key, scope.label);
+      if (present(value)) observed.push({ key, label: scope.label, value });
+    }
+  }
+
+  const bindingEntries = [];
+  const memoryEntries = [];
+  const observedByScope = new Map(scopes.map((scope) => [scope.label, new Map()]));
+  for (const item of observed) {
+    observedByScope.get(item.label).set(item.key, item.value);
+  }
+
+  for (const scope of scopes) {
+    const seen = observedByScope.get(scope.label);
+    for (const { group, keys } of INJECTION_GROUPS) {
+      for (const key of keys) {
+        if (!seen.has(key)) continue;
+        const value = seen.get(key);
+        const source = `${scope.label}.${key}`;
+        if (group === 'memory') {
+          memoryEntries.push({ key, source, label: scope.label, value });
+          continue;
+        }
+        const candidate = extractInjectedBinding(value);
+        if (!candidate) {
+          throw bindingInvalid(
+            `createAir1RuntimeAssembly: ${source} is not a layout wasm exports table, wasm instance, or { exports, memory } binding`,
+            { source, key, scope: scope.label },
+          );
+        }
+        bindingEntries.push({ key, source, label: scope.label, group, value, candidate });
+      }
+    }
+  }
+
+  let primary = null;
+  let resolvedCapabilityMask = null;
+  let resolvedMemory = null;
+  const capabilitySources = [];
+  if (bindingEntries.length > 0) {
+    primary = bindingEntries[0];
+    for (let i = 1; i < bindingEntries.length; i += 1) {
+      if (bindingEntries[i].candidate.exports !== primary.candidate.exports) {
+        throw bindingConflict(
+          `createAir1RuntimeAssembly: conflicting layout wasm bindings (${bindingEntries.map((entry) => entry.source).join(', ')})`,
+          { conflict: bindingEntries.map((entry) => entry.source), group: 'exports', keys: bindingEntries.map((entry) => entry.key) },
+        );
+      }
+    }
+    const capabilityEntries = [];
+    for (const entry of bindingEntries) {
+      if (!present(entry.candidate.capabilities)) continue;
+      const parsed = readCapabilityMask(entry.candidate.capabilities);
+      if (!parsed.valid) {
+        throw bindingInvalid(
+          `createAir1RuntimeAssembly: ${entry.source} capabilities mask is invalid`,
+          { source: entry.source, key: entry.key, scope: entry.label, capabilities: entry.candidate.capabilities },
+        );
+      }
+      capabilityEntries.push({ entry, mask: parsed.mask });
+    }
+    for (let i = 1; i < capabilityEntries.length; i += 1) {
+      if (capabilityEntries[i].mask !== capabilityEntries[0].mask) {
+        throw bindingConflict(
+          `createAir1RuntimeAssembly: injected layout capabilities masks disagree (${capabilityEntries.map((item) => item.entry.source).join(', ')})`,
+          {
+            conflict: capabilityEntries.map((item) => item.entry.source),
+            expected: capabilityEntries[0].mask,
+            actual: capabilityEntries[i].mask,
+            group: 'capabilities',
+          },
+        );
+      }
+    }
+    if (capabilityEntries.length > 0) {
+      resolvedCapabilityMask = capabilityEntries[0].mask;
+      for (const item of capabilityEntries) capabilitySources.push(item.entry.source);
+    } else {
+      const exportsCapabilities = readExportsCapabilityMask(primary.candidate.exports);
+      if (exportsCapabilities !== null) {
+        resolvedCapabilityMask = exportsCapabilities;
+        capabilitySources.push(`${primary.source}.exports.air_core_capabilities`);
+      }
+    }
+
+    const memoryCandidates = [];
+    const exportsMemory = safeGet(primary.candidate.exports, 'memory');
+    if (present(exportsMemory)) {
+      memoryCandidates.push({ source: `${primary.source}.exports.memory`, value: exportsMemory });
+    }
+    for (const entry of bindingEntries) {
+      if (present(entry.candidate.wrapperMemory)) {
+        memoryCandidates.push({ source: `${entry.source}.memory`, value: entry.candidate.wrapperMemory });
+      }
+    }
+    for (const entry of memoryEntries) {
+      memoryCandidates.push({ source: entry.source, value: entry.value });
+    }
+    const seenMemories = new Set();
+    let chosenSource = null;
+    for (const item of memoryCandidates) {
+      if (!isMemoryLike(item.value)) {
+        throw bindingInvalid(
+          `createAir1RuntimeAssembly: layout memory from ${item.source} is not a WebAssembly.Memory-like object with a buffer`,
+          { source: item.source, group: 'memory' },
+        );
+      }
+      if (seenMemories.has(item.value)) continue;
+      seenMemories.add(item.value);
+      if (resolvedMemory === null) {
+        resolvedMemory = item.value;
+        chosenSource = item.source;
+      } else {
+        throw bindingConflict(
+          `createAir1RuntimeAssembly: conflicting shared layout memories (${chosenSource} vs ${item.source})`,
+          { conflict: [chosenSource, item.source], group: 'memory' },
+        );
+      }
+    }
+  } else {
+    const seenMemories = new Set();
+    let chosenSource = null;
+    for (const entry of memoryEntries) {
+      if (!isMemoryLike(entry.value)) {
+        throw bindingInvalid(
+          `createAir1RuntimeAssembly: layout memory from ${entry.source} is not a WebAssembly.Memory-like object with a buffer`,
+          { source: entry.source, group: 'memory' },
+        );
+      }
+      if (seenMemories.has(entry.value)) continue;
+      seenMemories.add(entry.value);
+      if (resolvedMemory === null) {
+        resolvedMemory = entry.value;
+        chosenSource = entry.source;
+      } else {
+        throw bindingConflict(
+          `createAir1RuntimeAssembly: conflicting shared layout memories (${chosenSource} vs ${entry.source})`,
+          { conflict: [chosenSource, entry.source], group: 'memory' },
+        );
+      }
+    }
+  }
+
+  const merged = { ...user };
+
+  for (const key of [...LAYOUT_CORE_BINDING_KEYS, ...LAYOUT_EXPORTS_KEYS, ...LAYOUT_INSTANCE_KEYS]) {
+    const entries = bindingEntries.filter((entry) => entry.key === key);
+    if (entries.length > 0) merged[key] = chooseBindingValue(entries);
+  }
+  for (const key of LAYOUT_MEMORY_KEYS) {
+    const entries = memoryEntries.filter((entry) => entry.key === key);
+    if (entries.length > 0) merged[key] = entries[0].value;
+  }
+  for (const key of [...LAYOUT_WASM_SOURCE_KEYS, ...LAYOUT_WASM_HOST_KEYS]) {
+    const entries = [];
+    for (const scope of scopes) {
+      const value = observedByScope.get(scope.label).get(key);
+      if (value !== undefined) entries.push({ source: `${scope.label}.${key}`, value });
+    }
+    if (entries.length === 0) continue;
+    for (let i = 1; i < entries.length; i += 1) {
+      if (entries[i].value !== entries[0].value) {
+        throw bindingConflict(
+          `createAir1RuntimeAssembly: conflicting ${key} values across options and layoutOptions (${entries.map((entry) => entry.source).join(', ')})`,
+          { conflict: entries.map((entry) => entry.source), key, group: 'source' },
+        );
+      }
+    }
+    merged[key] = entries[0].value;
+  }
+
+  const hasExplicitLayoutSource = [...LAYOUT_INJECTION_KEYS, ...LAYOUT_WASM_SOURCE_KEYS]
+    .some((key) => present(safeGet(merged, key)));
+
+  return {
+    layoutEngineOptions: merged,
+    hasExplicitLayoutSource,
+    injected: bindingEntries.length > 0 || memoryEntries.length > 0,
+    binding: primary === null
+      ? null
+      : {
+        exports: primary.candidate.exports,
+        memory: resolvedMemory,
+        sources: bindingEntries.map((entry) => entry.source),
+        capabilities: resolvedCapabilityMask,
+        capabilitySources,
+        sourceValue: chooseRuntimeCoreSource(bindingEntries),
+      },
+  };
 }
