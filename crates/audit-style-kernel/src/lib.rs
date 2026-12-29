@@ -21,6 +21,7 @@ pub mod cascade;
 pub mod contract;
 pub mod core_embed;
 pub mod emit;
+pub mod rev1;
 pub mod selector;
 pub mod side_tables;
 pub mod tree;

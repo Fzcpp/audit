@@ -30,6 +30,36 @@ Standalone Rust prototype for the ADR-030 / M8-survey style kernel slice:
   origin/attachment), `animations` (animation + transition entries with
   keyframes/property string ids), `textExtras`, `tableStyles`, `images`.
   `gridTracks` stays empty in this slice.
+- **StyleRecord v2 schema rev 1 (opt-in, M141)**: when the AST1 header flag
+  bit1 (`TREE_FLAG_SCHEMA_REV1 = 1 << 1`) is set, emitted records carry
+  word 0 = 1 and the rev1 extension words from M112 (contract mirrored by
+  `src/air-contracts/style-record-v2.mjs` M136 `decodeStyleRecordV2Strict`):
+  - word 120 `displayOverride`: raw display keyword as `SIDE_DISPLAY_*`
+    (0 unset, 1..21; e.g. `table-row` = 14, `table-cell` = 21) so
+    table-internal displays degraded to `block` in layout word 1 survive;
+  - word 121 `textOverflow`: 0 unset, 1 `clip`, 2 `ellipsis`
+    (case-insensitive exact keyword; any other value stays 0);
+  - words 122/123 `verticalAlign` unit/value: numeric only, unit 0 none,
+    1 px, 2 %, 3 em, 4 rem, 5 vw, 6 vh, word 123 = f32 bits (0 when unit 0);
+    grammar mirrors M117 `sideVerticalAlignPayload` (plain zero -> px 0;
+    `ch`, `calc()` and keywords stay 0/0);
+  - word 124 `fontChainId`: 0 placeholder until the font chain registry lands;
+  - word 125 `transformPctFlags`: translate percentage bits derived from the
+    transforms side row (bits 0/1 = x/y, mask `0xf`; scale percentage flags
+    stay unset like M117 field 19);
+  - words 126/127 reserved zero.
+  Words 1..119 (layout fields, paint/font words, side refs) are identical to
+  the rev0 record. With flag bit1 clear (default) the 128-word record is
+  byte-identical to the pre-rev1 emitter (word 0 = 0, words 120..127 zero),
+  so existing rev0 consumers and the committed `crates/audit-core` link keep
+  their exact output. `rev1::validate_style_record` (`src/rev1.rs`) strictly
+  validates both revs with the M136 error vocabulary
+  (`ReservedWordNonZero`, `UnsupportedSchemaRev`, `InvalidEnum`,
+  `InvalidUnit`, `UnitValueMismatch`, `NonFiniteF32`,
+  `FontChainOutOfRange`, `InvalidTransformPctFlags`,
+  `TransformPctFlagsMismatch`). The emitter runs this validator as a release
+  fail-closed self-check before returning a record (an invalid record fails
+  the row with error 1 and rolls back interned side rows).
 - **Slice 2 value families** (parity against `src/air-style/values.mjs` +
   `style-record-v2-emit.mjs`):
   - color functions: `hsl()/hsla()/hwb()/lab()/lch()/oklab()/oklch()/color()`
@@ -178,6 +208,12 @@ Exports (`air_style_*` namespace):
 - `air_style_side_bytes_ptr/len(handle)` (SST1 v2 raw side-table dump incl.
   the four string intern pools), `air_style_side_row_count(handle, kind 0..11)`
 
+The ABI version stays `1`: rev1 emission is opt-in through the AST1 tree
+flag and the default rev0 record output plus the 18-export surface are
+unchanged, so no ABI bump is needed for this slice. The M112 planned
+`air_style_abi_version` `1 -> 2` bump is deferred to the coordinated UST1
+cutover where the JS bridge and unified core are updated in the same change.
+
 Pointers are valid until the next mutating call.
 
 All ABI state (session handle table and shared input scratch) lives in
@@ -210,7 +246,9 @@ module keeps exactly 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
 ### AST1 tree snapshot (input, `src/tree.rs` documented)
 
 Header `AST1`, version 1, node_count, viewport w/h f64, defaultFontSize f64,
-flags (bit0 UA defaults), then per node: parent i32 (-1 root), kind u8
+flags (bit0 UA defaults, bit1 `TREE_FLAG_SCHEMA_REV1` opts into StyleRecord
+v2 schema rev 1 emission; bit1 clear keeps rev0), then per node: parent i32
+(-1 root), kind u8
 (0 element / 1 text / 2 document / 3 comment), flags u32 (bit0 disabled,
 bit1 checked, bit2 non-empty text), pseudo_state_bits u32 (hover=1, active=2,
 focus=4, focus-visible=8, focus-within=16, disabled=32, checked=64, enabled=128),
@@ -272,7 +310,7 @@ node --test test/air-style-kernel/*.test.mjs
 
 ## Verification status
 
-- `cargo test --offline --locked`: 33 unit + 7 `core_embed` integration = 40
+- `cargo test --offline --locked`: 44 unit + 7 `core_embed` integration = 51
   passed / 0 failed (APR1 decode, values
   incl. `grad` angles / prefixed gradients / `background` shorthand expansion
   and affine percentage-calc decomposition, selector incl. per-node
@@ -290,7 +328,7 @@ node --test test/air-style-kernel/*.test.mjs
   fail-closed atomic rejection, multi-session and cross-thread
   isolation, session-owned `KernelSession` API, raw-ABI handle/input edges, and
   a source guard against mutable static globals).
-- `node --test test/air-style-kernel/*.test.mjs`: 16 passed / 0 failed:
+- `node --test test/air-style-kernel/*.test.mjs`: 22 passed / 0 failed:
   - APR1 decode parity: valid corpus table + truncation/header corruptions +
     every single-byte mutation (accept/reject parity with JS; error kind
     parity on structural corruptions);
@@ -325,6 +363,19 @@ node --test test/air-style-kernel/*.test.mjs
     JS resolves the values (spot checks: JS `padding-left: calc(10px +
     env(safe-area-inset-left))` = 10px, JS `filter: blur(env(...))` emits a
     filter row);
+  - M141 rev1 parity (`rev1.test.mjs` + the rev1 case in `parity.test.mjs`,
+    corpus adds display/text-overflow/vertical-align/transform rev1 nodes):
+    default rev0 tree output stays byte-identical to JS rev0; the opt-in
+    `schemaRev: 1` tree emits word 0 = 1, keeps words 1..119 identical to the
+    rev0 record/JS emitter, leaves 126/127 zero, sets `fontChainId` 0, and
+    matches the JS-resolved `displayOverride` (all 19 raw displays incl.
+    table internals -> 14..21), `textOverflow`, numeric `verticalAlign`
+    unit/value and transform-row-derived `transformPctFlags` per node; the
+    side-table dump is byte-identical between rev0/rev1 trees; rev1
+    determinism; strict rev0/rev1 validation negatives (rev0 nonzero
+    120..127, unsupported rev, reserved 126/127, invalid display/text-overflow/
+    unit, unit-0 nonzero value, non-finite f32, fontChainId out of registry
+    range, transform flags out of mask/mismatch) and boundary accepts;
   - mutation teeth: one flipped word in the expected record and one rule
     declaration change are detected;
   - determinism: repeated runs/fresh sessions produce identical bytes;
@@ -336,8 +387,10 @@ node --test test/air-style-kernel/*.test.mjs
     functions, 18 module exports incl. `air_style_input_ptr`), JS ↔
     `contract.rs` word/unit/enum/ref cross-check plus slice-2 enum cross-check
     (gradient kind/shape/size, axis kind, animation
-    easing/steps/iteration/direction/fill/play state), and Rust ↔ JS SST1
-    version/pool-count constant cross-check;
+    easing/steps/iteration/direction/fill/play state), Rust ↔ JS SST1
+    version/pool-count constant cross-check, and M141 rev1 constant
+    cross-check (words 120..127, SIDE_DISPLAY 1..21, textOverflow,
+    verticalAlign units, transform pct mask, AST1 rev1 flag bit, ABI stays 1);
   - fail-closed negatives: unsupported nodes report error 2 with zeroed rows
     while supported siblings still resolve; remaining out-of-slice grid
     template/auto track families report error 2; `env()` in non-custom
@@ -357,11 +410,25 @@ node --test test/air-style-kernel/*.test.mjs
     orphans); ABI out-of-bounds ptr/len returns status 11 (no wasm trap) and
     `air_style_input_ptr` matches `air_style_input_ensure`; invalid APR1/tree
     rejected atomically.
-- wasm artifact: `dist/audit_style_kernel.wasm` (541,537 B, sha256
-  `acfd7d9d4652dae675758f73526f1043de7dc3a2f70bb9b4c8c92f8b6a290407`),
+  - M141 rev1 (in addition to the preceding): `rev1::tests` cover rev0
+    reserved-zero rejection for every word 120..127, rev1 field decoding,
+    unsupported rev, reserved 126/127, invalid displayOverride/textOverflow/
+    verticalAlign unit, unit-0-nonzero-value mismatch, non-finite f32,
+    fontChainId registry bounds, transformPctFlags mask and expected-flag
+    mismatch, transform flag derivation, expected flags via transform ref,
+    and the 21-value display code table; `cascade::tests::
+    rev1_tree_emits_rev1_words_and_keeps_layout_words` verifies the AST1
+    `TREE_FLAG_SCHEMA_REV1` opt-in emits words 120..125, keeps words 1..119
+    identical to rev0, keeps rev0 words 120..127 zero, and every emitted rev1
+    record validates; `tree::tests::
+    schema_rev_header_flag_defaults_to_rev0_and_opts_into_rev1` covers the
+    header flag.
+- wasm artifact: `dist/audit_style_kernel.wasm` (544,935 B, sha256
+  `02e67e887a4cdbda7552f4716d5bc65c0208d022a75ae035037f5110ec13f172`),
   0 imports, 18 exports (`memory`, 15 `air_style_*`, `__data_end`,
-  `__heap_base`); an offline rebuild in a clean temp `CARGO_TARGET_DIR` is
-  byte-identical. The thread-local state holder adds ~3.6 KB over the former
+  `__heap_base`); an offline rebuild in two clean temp `CARGO_TARGET_DIR`s is
+  byte-identical (M141 adds the rev1 words/validator logic and the opt-in
+  tree flag; ABI version stays 1). The thread-local state holder adds ~3.6 KB over the former
   mutable-static build while keeping the export surface unchanged; M116 adds
   the SST1 v2 pool trailer + Rust decoder while keeping the 15-function ABI
   and 18-export surface unchanged.

@@ -11,6 +11,7 @@ use crate::cascade::{
     AnimationStyle, ComputedEntry, FlexRecord, NodeError, NODE_ERR_NON_REPRESENTABLE,
 };
 use crate::contract::*;
+use crate::rev1::{side_display_code, transform_pct_flags_from_row};
 use crate::side_tables::*;
 use crate::values::{
     self, clamp01, evaluate_calc, is_number_token, parse_background_position,
@@ -180,7 +181,7 @@ fn write_px_len(words: &mut [u32; 128], unit_word: usize, value_word: usize, bit
     words[value_word] = bits;
 }
 
-fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<(), NodeError> {
+fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<&'static str, NodeError> {
     let rec = &entry.record;
     // display
     let display_name = legacy_enum_name(LEGACY_DISPLAY, rec.read_u32(L_DISPLAY), "display")?;
@@ -322,7 +323,91 @@ fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<
     words[W_Z_INDEX_KIND] = Z_KIND_INTEGER;
     words[W_Z_INDEX_VALUE] = rec.read_i32(L_Z_INDEX) as u32;
     // order / aspect-ratio / vertical-align are not written by the JS emitter.
-    Ok(())
+    Ok(display_name)
+}
+
+// ---------------------------------------------------------------------------
+// Rev1 extension words 120..125 (M112)
+// ---------------------------------------------------------------------------
+
+/// Rev1 word 121: `clip` -> 1, `ellipsis` -> 2, everything else unset (0).
+fn text_overflow_code(entry: &ComputedEntry) -> u32 {
+    match entry.effective.get("text-overflow") {
+        Some(raw) => match trim_ws(raw).to_lowercase().as_str() {
+            "clip" => TEXT_OVERFLOW_CLIP,
+            "ellipsis" => TEXT_OVERFLOW_ELLIPSIS,
+            _ => TEXT_OVERFLOW_UNSET,
+        },
+        None => TEXT_OVERFLOW_UNSET,
+    }
+}
+
+/// Mirrors the JS `sideVerticalAlignPayload` zero regex `^[+-]?0+(?:\.0*)?$`.
+fn is_zero_number_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while i < bytes.len() && bytes[i] == b'0' {
+        i += 1;
+    }
+    if i == int_start {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i] == b'0' {
+            i += 1;
+        }
+    }
+    i == bytes.len()
+}
+
+/// Rev1 words 122/123: numeric `vertical-align` only, matching the M117 AIRS
+/// field 20 payload grammar (`px/%/em/rem/vw/vh` and plain zero -> px 0).
+/// Keywords, `ch`, `calc()` and invalid values stay unset (0 / 0).
+fn vertical_align_numeric(entry: &ComputedEntry) -> (u32, u32) {
+    let raw = match entry.effective.get("vertical-align") {
+        Some(v) => trim_ws(v).to_lowercase(),
+        None => return (VA_UNIT_NONE, 0),
+    };
+    if raw.is_empty() {
+        return (VA_UNIT_NONE, 0);
+    }
+    if is_zero_number_token(&raw) {
+        return (VA_UNIT_PX, 0);
+    }
+    let suffixes: &[(&str, u32)] = &[
+        ("rem", VA_UNIT_REM),
+        ("px", VA_UNIT_PX),
+        ("em", VA_UNIT_EM),
+        ("vw", VA_UNIT_VW),
+        ("vh", VA_UNIT_VH),
+        ("%", VA_UNIT_PERCENT),
+    ];
+    for (suffix, unit) in suffixes {
+        if let Some(num) = raw.strip_suffix(suffix) {
+            if !is_number_token(num) {
+                return (VA_UNIT_NONE, 0);
+            }
+            let value: f64 = match num.parse() {
+                Ok(v) => v,
+                Err(_) => return (VA_UNIT_NONE, 0),
+            };
+            if !value.is_finite() {
+                return (VA_UNIT_NONE, 0);
+            }
+            let f = value as f32;
+            if !f.is_finite() {
+                return (VA_UNIT_NONE, 0);
+            }
+            let bits = if f == 0.0 { 0 } else { f.to_bits() };
+            return (*unit, bits);
+        }
+    }
+    (VA_UNIT_NONE, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1710,12 +1795,13 @@ pub(crate) fn emit_node(
     side_tables: &mut SideTables,
     viewport_w: f64,
     viewport_h: f64,
+    schema_rev: u32,
 ) -> Result<[u32; 128], NodeError> {
     if let Some(err) = entry.error {
         return Err(err);
     }
     let mut words = [0u32; 128];
-    write_layout_fields(&mut words, entry)?;
+    let raw_display = write_layout_fields(&mut words, entry)?;
 
     // 1. gradients (record-level single gradient)
     let mut gradient_ref = 0u32;
@@ -1730,7 +1816,9 @@ pub(crate) fn emit_node(
     }
     // 3. transforms
     let mut transform_ref = 0u32;
+    let mut transform_pct_flags = 0u32;
     if let Some(row) = transform_row(entry, viewport_w, viewport_h)? {
+        transform_pct_flags = transform_pct_flags_from_row(&row);
         transform_ref = side_tables.intern_transform(row);
     }
     // 4. clipShapes
@@ -1935,5 +2023,33 @@ pub(crate) fn emit_node(
         let value = rec.read_f32(*slot) as f64;
         words[*word] = f32_bits(value)?;
     }
+
+    // Rev1 extension words 120..125. Rev0 inputs leave them zero and keep
+    // word 0 == 0 so the legacy 128-word record stays byte-identical.
+    if schema_rev == STYLE_SCHEMA_REV_1 {
+        words[W_SCHEMA_REV] = STYLE_SCHEMA_REV_1;
+        words[W_DISPLAY_OVERRIDE] = side_display_code(raw_display).ok_or_else(err_non_rep)?;
+        words[W_TEXT_OVERFLOW] = text_overflow_code(entry);
+        let (va_unit, va_value_bits) = vertical_align_numeric(entry);
+        words[W_VERTICAL_ALIGN_UNIT] = va_unit;
+        words[W_VERTICAL_ALIGN_VALUE] = va_value_bits;
+        // Placeholder until the font chain registry comes online (M112).
+        words[W_FONT_CHAIN_ID] = 0;
+        words[W_TRANSFORM_PCT_FLAGS] = transform_pct_flags;
+    }
+    // Release fail-closed self-check: an invalid rev0/rev1 record would fail
+    // the row (error 1 + side-table rollback) instead of being emitted.
+    let validation = if schema_rev == STYLE_SCHEMA_REV_1 {
+        crate::rev1::validate_style_record(
+            &words,
+            &crate::rev1::ValidateOptions {
+                font_chain_registry_size: None,
+                expected_transform_pct_flags: Some(transform_pct_flags),
+            },
+        )
+    } else {
+        crate::rev1::validate_style_record(&words, &crate::rev1::ValidateOptions::default())
+    };
+    validation.map_err(|_| err_non_rep())?;
     Ok(words)
 }

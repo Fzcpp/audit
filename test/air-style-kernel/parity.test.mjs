@@ -26,12 +26,26 @@ import {
   SIDE_TABLE_KIND,
 } from '../../src/air-contracts/style-side-tables.mjs';
 import {
+  STYLE_U32,
+  readStyleU32,
+} from '../../src/air-contracts/style-contract.mjs';
+import {
   createStyleRecordV2EmitContext,
   decodeStyleRecordV2Fields,
   emitStyleRecordV2ForNode,
   getStyleRecordV2Interner,
 } from '../../src/air-style/style-record-v2-emit.mjs';
 import { CORPUS_FAIL_CLOSED, CORPUS_RULES, buildCorpus, VIEWPORT } from './corpus.mjs';
+import {
+  REV1_WORD,
+  STYLE_SCHEMA_REV_V0,
+  STYLE_SCHEMA_REV_V1,
+  displayOverrideCodeFromLegacyCode,
+  expectedTransformPctFlags,
+  textOverflowCode,
+  validateStyleRecord,
+  verticalAlignFromRaw,
+} from './rev1.mjs';
 import { encodeTree, elementNodeIndices } from './tree-encode.mjs';
 import { decodeSst1 as referenceDecodeSst1, runKernel, SST1_STRING_POOLS, SST1_VERSION } from './wasm.mjs';
 
@@ -70,11 +84,12 @@ function expectedFromJs(rulesBytes, failClosed = new Set()) {
   resolver.setRules(decoded.rules);
   const { root } = buildCorpus();
   const pseudoStates = (node) => node.__pseudoStates || [];
-  resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates });
+  const tree = resolver.resolveTree(root, { viewport: VIEWPORT, pseudoStates });
   const context = createStyleRecordV2EmitContext({ viewport: VIEWPORT });
   const indexed = elementNodeIndices(root);
   const records = new Map();
   const failClosedJs = new Map();
+  const rev1Expect = new Map();
   for (const { node } of indexed) {
     if (failClosed.has(String(node.className || ''))) {
       // JS resolves env() values; emit into a throwaway context so the main
@@ -96,8 +111,20 @@ function expectedFromJs(rulesBytes, failClosed = new Set()) {
     });
     assert.ok(words instanceof Uint32Array, 'JS emitter must return a 128-word record');
     records.set(node, words);
+    const sideEntry = typeof resolver._lookupSideEntry === 'function'
+      ? resolver._lookupSideEntry(node)
+      : null;
+    const effective = sideEntry && sideEntry.effective && typeof sideEntry.effective.get === 'function'
+      ? sideEntry.effective
+      : null;
+    const legacyRecord = tree.styles.get(node);
+    rev1Expect.set(node, {
+      displayOverride: displayOverrideCodeFromLegacyCode(readStyleU32(legacyRecord, STYLE_U32.DISPLAY)),
+      textOverflow: textOverflowCode(effective ? effective.get('text-overflow') : undefined),
+      verticalAlign: verticalAlignFromRaw(effective ? effective.get('vertical-align') : undefined),
+    });
   }
-  return { root, indexed, records, failClosedJs, tables: context.tables };
+  return { root, indexed, records, failClosedJs, rev1Expect, tables: context.tables };
 }
 
 function isFailClosedNode(node, failClosed) {
@@ -456,4 +483,113 @@ test('M15 determinism: repeated runs and fresh sessions produce identical bytes'
   for (let i = 0; i < a.records.length; i += 1) {
     assert.deepEqual(Array.from(a.records[i]), Array.from(b.records[i]), `record ${i}`);
   }
+});
+
+test('M141 rev1 corpus parity: opt-in schema rev1 words 120-125, strict validation and rev0 layout identity', async () => {
+  const rulesBytes = rulesToApr1(CORPUS_RULES);
+  const { root } = buildCorpus();
+  const treeBytesRev0 = encodeTree(root, { viewport: VIEWPORT });
+  const treeBytesRev1 = encodeTree(root, { viewport: VIEWPORT, schemaRev: 1 });
+  const failClosed = new Set(CORPUS_FAIL_CLOSED);
+  const expected = expectedFromJs(rulesBytes, failClosed);
+  const rev0 = await runKernel(rulesBytes, treeBytesRev0);
+  const rev1 = await runKernel(rulesBytes, treeBytesRev1);
+  assert.equal(rev0.status, 0);
+  assert.equal(rev1.status, 0);
+  assert.deepEqual(rev0.errors, rev1.errors);
+  assert.equal(rev1.recomputedCount, rev0.recomputedCount);
+  // rev1 only extends record words; the side-table dump is byte-identical.
+  assert.deepEqual(Array.from(rev1.sideBytes), Array.from(rev0.sideBytes));
+  // Default (rev0) tree keeps the full 128-word JS rev0 parity.
+  assertRecordsParity(rev0, expected, failClosed);
+
+  for (const { node, index } of expected.indexed) {
+    const label = describeNode(node);
+    if (isFailClosedNode(node, failClosed)) {
+      assert.equal(rev1.errors[index], 2, `rev1 fail-closed ${label}`);
+      assert.ok(rev1.records[index].every((w) => w === 0), `rev1 zeroed fail-closed ${label}`);
+      continue;
+    }
+    assert.equal(rev1.errors[index], 0, `rev1 row error ${rev1.errors[index]} for ${label}`);
+    const actual = Array.from(rev1.records[index]);
+    const base = Array.from(rev0.records[index]);
+    const js = Array.from(expected.records.get(node));
+    assert.equal(actual[0], STYLE_SCHEMA_REV_V1, `rev1 schema word ${label}`);
+    assert.equal(actual[REV1_WORD.RESERVED_126], 0, `rev1 reserved 126 ${label}`);
+    assert.equal(actual[REV1_WORD.RESERVED_127], 0, `rev1 reserved 127 ${label}`);
+    for (let word = 1; word < 120; word += 1) {
+      assert.equal(actual[word], js[word], `rev1 layout word ${word} must match JS rev0 emitter for ${label}`);
+      assert.equal(actual[word], base[word], `rev1 layout word ${word} must equal rev0 record for ${label}`);
+    }
+    const expect = expected.rev1Expect.get(node);
+    assert.ok(expect, `rev1 expectation for ${label}`);
+    assert.equal(actual[REV1_WORD.DISPLAY_OVERRIDE], expect.displayOverride, `displayOverride ${label}`);
+    assert.equal(actual[REV1_WORD.TEXT_OVERFLOW], expect.textOverflow, `textOverflow ${label}`);
+    assert.equal(actual[REV1_WORD.VERTICAL_ALIGN_UNIT], expect.verticalAlign.unit, `verticalAlign unit ${label}`);
+    assert.equal(actual[REV1_WORD.VERTICAL_ALIGN_VALUE], expect.verticalAlign.valueBits, `verticalAlign value ${label}`);
+    assert.equal(actual[REV1_WORD.FONT_CHAIN_ID], 0, `fontChainId placeholder ${label}`);
+    const expectedFlags = expectedTransformPctFlags(js, expected.tables.transforms);
+    assert.ok(expectedFlags !== null, `JS transform ref in range for ${label}`);
+    assert.equal(actual[REV1_WORD.TRANSFORM_PCT_FLAGS], expectedFlags, `transformPctFlags ${label}`);
+    const decoded = validateStyleRecord(actual, {
+      fontChainRegistrySize: 0,
+      expectedTransformPctFlags: expectedFlags,
+    });
+    assert.equal(decoded.schemaRev, STYLE_SCHEMA_REV_V1);
+    const rev0Decoded = validateStyleRecord(base);
+    assert.equal(rev0Decoded.schemaRev, STYLE_SCHEMA_REV_V0);
+  }
+
+  // Explicit rev1 spot checks on corpus cases (independent of JS-derived expectations).
+  const byClass = new Map();
+  for (const { node, index } of expected.indexed) {
+    byClass.set(String(node.className || ''), index);
+  }
+  const f32bits = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
+  const expectWord = (cls, word, value, message) => {
+    const idx = byClass.get(cls);
+    assert.ok(idx !== undefined, `corpus must contain .${cls}`);
+    assert.equal(rev1.records[idx][word], value, message);
+  };
+  expectWord('rv1-display-inline-table', REV1_WORD.DISPLAY_OVERRIDE, 10, 'inline-table override');
+  expectWord('rv1-display-table-row-group', REV1_WORD.DISPLAY_OVERRIDE, 15, 'table-row-group override');
+  expectWord('rv1-display-table-header-group', REV1_WORD.DISPLAY_OVERRIDE, 16, 'table-header-group override');
+  expectWord('rv1-display-table-footer-group', REV1_WORD.DISPLAY_OVERRIDE, 17, 'table-footer-group override');
+  expectWord('rv1-display-table-column-group', REV1_WORD.DISPLAY_OVERRIDE, 20, 'table-column-group override');
+  expectWord('rv1-display-table-column', REV1_WORD.DISPLAY_OVERRIDE, 19, 'table-column override');
+  expectWord('rv1-display-table-caption', REV1_WORD.DISPLAY_OVERRIDE, 18, 'table-caption override');
+  expectWord('rv1-display-contents', REV1_WORD.DISPLAY_OVERRIDE, 12, 'contents override');
+  expectWord('rv1-display-inline-flex', REV1_WORD.DISPLAY_OVERRIDE, 6, 'inline-flex override');
+  expectWord('rv1-display-grid', REV1_WORD.DISPLAY_OVERRIDE, 7, 'grid override');
+  expectWord('rv1-overflow-ellipsis', REV1_WORD.TEXT_OVERFLOW, 2, 'text-overflow ellipsis');
+  expectWord('rv1-overflow-clip', REV1_WORD.TEXT_OVERFLOW, 1, 'text-overflow clip');
+  expectWord('rv1-overflow-bad', REV1_WORD.TEXT_OVERFLOW, 0, 'invalid text-overflow stays unset');
+  expectWord('rv1-valign-px', REV1_WORD.VERTICAL_ALIGN_UNIT, 1, 'vertical-align px unit');
+  expectWord('rv1-valign-px', REV1_WORD.VERTICAL_ALIGN_VALUE, f32bits(2), 'vertical-align 2px value');
+  expectWord('rv1-valign-pct', REV1_WORD.VERTICAL_ALIGN_UNIT, 2, 'vertical-align % unit');
+  expectWord('rv1-valign-pct', REV1_WORD.VERTICAL_ALIGN_VALUE, f32bits(-10), 'vertical-align -10% value');
+  expectWord('rv1-valign-em', REV1_WORD.VERTICAL_ALIGN_UNIT, 3, 'vertical-align em unit');
+  expectWord('rv1-valign-em', REV1_WORD.VERTICAL_ALIGN_VALUE, f32bits(0.5), 'vertical-align 0.5em value');
+  expectWord('rv1-valign-rem', REV1_WORD.VERTICAL_ALIGN_UNIT, 4, 'vertical-align rem unit');
+  expectWord('rv1-valign-vw', REV1_WORD.VERTICAL_ALIGN_UNIT, 5, 'vertical-align vw unit');
+  expectWord('rv1-valign-vh', REV1_WORD.VERTICAL_ALIGN_UNIT, 6, 'vertical-align vh unit');
+  expectWord('rv1-valign-zero', REV1_WORD.VERTICAL_ALIGN_UNIT, 1, 'vertical-align 0 -> px unit');
+  expectWord('rv1-valign-zero', REV1_WORD.VERTICAL_ALIGN_VALUE, 0, 'vertical-align 0 -> zero value');
+  expectWord('rv1-valign-keyword', REV1_WORD.VERTICAL_ALIGN_UNIT, 0, 'keyword vertical-align stays unset');
+  expectWord('rv1-valign-keyword', REV1_WORD.VERTICAL_ALIGN_VALUE, 0, 'keyword vertical-align value 0');
+  expectWord('rv1-valign-ch', REV1_WORD.VERTICAL_ALIGN_UNIT, 0, 'ch unit stays unset');
+  expectWord('rv1-valign-ch', REV1_WORD.VERTICAL_ALIGN_VALUE, 0, 'ch unit value 0');
+  expectWord('rv1-valign-calc', REV1_WORD.VERTICAL_ALIGN_UNIT, 0, 'calc() stays unset');
+  expectWord('rv1-valign-calc', REV1_WORD.VERTICAL_ALIGN_VALUE, 0, 'calc() value 0');
+  expectWord('rv1-transform-pct', REV1_WORD.TRANSFORM_PCT_FLAGS, 3, 'translate(50%,25%) flags 3');
+  expectWord('rv1-transform-x-pct', REV1_WORD.TRANSFORM_PCT_FLAGS, 1, 'translateX(50%) flags 1');
+  expectWord('rv1-transform-y-pct', REV1_WORD.TRANSFORM_PCT_FLAGS, 2, 'translateY(25%) flags 2');
+  expectWord('rv1-transform-px', REV1_WORD.TRANSFORM_PCT_FLAGS, 0, 'px translate flags 0');
+  expectWord('t-rotate', REV1_WORD.TRANSFORM_PCT_FLAGS, 0, 'rotation-only flags 0');
+  const tableCellIdx = expected.indexed.find(({ node }) => String(node.tagName).toLowerCase() === 'td').index;
+  assert.equal(rev1.records[tableCellIdx][REV1_WORD.DISPLAY_OVERRIDE], 21, 'td -> table-cell override');
+  assert.equal(rev1.records[tableCellIdx][STYLE_V2_WORD.DISPLAY], 13, 'td layout display stays table-cell');
+  const trIdx = expected.indexed.find(({ node }) => String(node.tagName).toLowerCase() === 'tr').index;
+  assert.equal(rev1.records[trIdx][REV1_WORD.DISPLAY_OVERRIDE], 14, 'tr -> table-row override');
+  assert.equal(rev1.records[trIdx][STYLE_V2_WORD.DISPLAY], 2, 'tr layout display degrades to block');
 });

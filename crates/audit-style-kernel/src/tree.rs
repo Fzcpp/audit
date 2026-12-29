@@ -8,7 +8,9 @@
 //!   f64 viewport_width
 //!   f64 viewport_height
 //!   f64 default_font_size
-//!   u32 flags (bit0 = UA default rules enabled)
+//!   u32 flags (bit0 = UA default rules enabled, bit1 = emit StyleRecord v2
+//!       schema rev 1 words 120..125; bit1 clear keeps rev0 records
+//!       byte-identical to the pre-rev1 emitter)
 //!   node_count x node:
 //!     i32 parent (-1 for root)
 //!     u8  kind (0 element, 1 text, 2 document, 3 comment)
@@ -23,6 +25,12 @@
 
 pub const TREE_MAGIC: [u8; 4] = *b"AST1";
 pub const TREE_VERSION: u32 = 1;
+
+/// Header `flags` bit0: apply the UA default rule sheet (existing behavior).
+pub const TREE_FLAG_UA_DEFAULTS: u32 = 1 << 0;
+/// Header `flags` bit1: emit StyleRecord v2 schema rev 1 (words 120..125).
+/// Clear keeps the legacy rev-0 128-word records byte-identical.
+pub const TREE_FLAG_SCHEMA_REV1: u32 = 1 << 1;
 
 pub const KIND_ELEMENT: u8 = 0;
 pub const KIND_TEXT: u8 = 1;
@@ -82,6 +90,9 @@ pub struct Tree {
     pub viewport_h: f64,
     pub default_font_size: f64,
     pub ua_defaults: bool,
+    /// Emitted StyleRecord schema rev (0 default, 1 when
+    /// `TREE_FLAG_SCHEMA_REV1` is set in the AST1 header flags).
+    pub schema_rev: u32,
     pub nodes: Vec<TreeNode>,
 }
 
@@ -253,7 +264,8 @@ pub fn decode_tree(bytes: &[u8]) -> Result<Tree, u32> {
         viewport_w,
         viewport_h,
         default_font_size,
-        ua_defaults: (flags & 1) != 0,
+        ua_defaults: (flags & TREE_FLAG_UA_DEFAULTS) != 0,
+        schema_rev: if (flags & TREE_FLAG_SCHEMA_REV1) != 0 { 1 } else { 0 },
         nodes,
     })
 }
@@ -266,11 +278,32 @@ pub fn split_class_tokens(raw: &str) -> Vec<String> {
 }
 
 /// Test helper: encode a tree to AST1 bytes (used by Rust unit tests).
+/// Default flags enable UA defaults (`TREE_FLAG_UA_DEFAULTS`) and keep
+/// schema rev 0.
 #[cfg(test)]
 pub fn encode_tree_for_test(
     viewport_w: f64,
     viewport_h: f64,
     default_font_size: f64,
+    nodes: &[(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)],
+) -> Vec<u8> {
+    encode_tree_with_flags_for_test(
+        viewport_w,
+        viewport_h,
+        default_font_size,
+        TREE_FLAG_UA_DEFAULTS,
+        nodes,
+    )
+}
+
+/// Test helper: same as [`encode_tree_for_test`] with explicit AST1 header
+/// flags (e.g. `TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1`).
+#[cfg(test)]
+pub fn encode_tree_with_flags_for_test(
+    viewport_w: f64,
+    viewport_h: f64,
+    default_font_size: f64,
+    flags: u32,
     nodes: &[(i32, u8, u32, u32, &str, &str, &str, Vec<(&str, &str)>, Vec<(&str, &str, bool)>)],
 ) -> Vec<u8> {
     fn push_str(out: &mut Vec<u8>, s: &str) {
@@ -287,7 +320,7 @@ pub fn encode_tree_for_test(
     out.extend_from_slice(&viewport_w.to_le_bytes());
     out.extend_from_slice(&viewport_h.to_le_bytes());
     out.extend_from_slice(&default_font_size.to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
     for (parent, kind, flags, pseudo, tag, id, class, attrs, inline) in nodes {
         out.extend_from_slice(&parent.to_le_bytes());
         out.push(*kind);
@@ -361,5 +394,33 @@ mod tests {
         assert_eq!(decode_tree(&parent_bad).unwrap_err(), TREE_ERR_BAD_PARENT);
         parent_bad.clear();
         assert_eq!(decode_tree(&parent_bad).unwrap_err(), TREE_ERR_TRUNCATED);
+    }
+
+    #[test]
+    fn schema_rev_header_flag_defaults_to_rev0_and_opts_into_rev1() {
+        let nodes = [(-1, KIND_ELEMENT, 0, 0, "DIV", "", "", vec![], vec![])];
+        let rev0 = decode_tree(&encode_tree_for_test(10.0, 10.0, 16.0, &nodes)).unwrap();
+        assert_eq!(rev0.schema_rev, 0);
+        assert!(rev0.ua_defaults);
+        let rev1 = decode_tree(&encode_tree_with_flags_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_UA_DEFAULTS | TREE_FLAG_SCHEMA_REV1,
+            &nodes,
+        ))
+        .unwrap();
+        assert_eq!(rev1.schema_rev, 1);
+        assert!(rev1.ua_defaults);
+        let rev1_only = decode_tree(&encode_tree_with_flags_for_test(
+            10.0,
+            10.0,
+            16.0,
+            TREE_FLAG_SCHEMA_REV1,
+            &nodes,
+        ))
+        .unwrap();
+        assert_eq!(rev1_only.schema_rev, 1);
+        assert!(!rev1_only.ua_defaults);
     }
 }

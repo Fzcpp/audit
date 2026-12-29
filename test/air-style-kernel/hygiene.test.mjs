@@ -243,3 +243,72 @@ test('M15 slice2 contract cross-check: gradient / axis / animation enums match c
   eq('PLAY_STATE_RUNNING', SIDE_V2_PLAY_STATE.running, 'play state running');
   eq('PLAY_STATE_PAUSED', SIDE_V2_PLAY_STATE.paused, 'play state paused');
 });
+
+test('M141 rev1 contract cross-check: words 120-127, enum/unit tables, transform mask and AST1 rev1 flag', () => {
+  const treeRs = readFileSync(
+    new URL('../../crates/audit-style-kernel/src/tree.rs', import.meta.url),
+    'utf8',
+  ).replace(/\r\n?/g, '\n');
+  // Rev1 word layout (M112) and schema rev markers.
+  assert.equal(rustConst('STYLE_SCHEMA_REV_0'), 0);
+  assert.equal(rustConst('STYLE_SCHEMA_REV_1'), 1);
+  assert.equal(rustUsizeConst('W_DISPLAY_OVERRIDE'), 120);
+  assert.equal(rustUsizeConst('W_TEXT_OVERFLOW'), 121);
+  assert.equal(rustUsizeConst('W_VERTICAL_ALIGN_UNIT'), 122);
+  assert.equal(rustUsizeConst('W_VERTICAL_ALIGN_VALUE'), 123);
+  assert.equal(rustUsizeConst('W_FONT_CHAIN_ID'), 124);
+  assert.equal(rustUsizeConst('W_TRANSFORM_PCT_FLAGS'), 125);
+  assert.equal(rustUsizeConst('W_RESERVED_126'), 126);
+  assert.equal(rustUsizeConst('W_RESERVED_127'), 127);
+  // displayOverride 1..21 matches layout SIDE_DISPLAY_* (M136 contract table).
+  const displayCodes = {
+    SIDE_DISPLAY_NONE: 1,
+    SIDE_DISPLAY_BLOCK: 2,
+    SIDE_DISPLAY_INLINE: 3,
+    SIDE_DISPLAY_INLINE_BLOCK: 4,
+    SIDE_DISPLAY_FLEX: 5,
+    SIDE_DISPLAY_INLINE_FLEX: 6,
+    SIDE_DISPLAY_GRID: 7,
+    SIDE_DISPLAY_INLINE_GRID: 8,
+    SIDE_DISPLAY_TABLE: 9,
+    SIDE_DISPLAY_INLINE_TABLE: 10,
+    SIDE_DISPLAY_LIST_ITEM: 11,
+    SIDE_DISPLAY_CONTENTS: 12,
+    SIDE_DISPLAY_FLOW_ROOT: 13,
+    SIDE_DISPLAY_TABLE_ROW: 14,
+    SIDE_DISPLAY_TABLE_ROW_GROUP: 15,
+    SIDE_DISPLAY_TABLE_HEADER_GROUP: 16,
+    SIDE_DISPLAY_TABLE_FOOTER_GROUP: 17,
+    SIDE_DISPLAY_TABLE_CAPTION: 18,
+    SIDE_DISPLAY_TABLE_COLUMN: 19,
+    SIDE_DISPLAY_TABLE_COLUMN_GROUP: 20,
+    SIDE_DISPLAY_TABLE_CELL: 21,
+  };
+  assert.equal(rustConst('SIDE_DISPLAY_UNSET'), 0);
+  for (const [name, value] of Object.entries(displayCodes)) {
+    assert.equal(rustConst(name), value, name);
+  }
+  // textOverflow / vertical-align unit tags / transformPctFlags bits.
+  assert.equal(rustConst('TEXT_OVERFLOW_UNSET'), 0);
+  assert.equal(rustConst('TEXT_OVERFLOW_CLIP'), 1);
+  assert.equal(rustConst('TEXT_OVERFLOW_ELLIPSIS'), 2);
+  assert.equal(rustConst('VA_UNIT_NONE'), 0);
+  assert.equal(rustConst('VA_UNIT_PX'), 1);
+  assert.equal(rustConst('VA_UNIT_PERCENT'), 2);
+  assert.equal(rustConst('VA_UNIT_EM'), 3);
+  assert.equal(rustConst('VA_UNIT_REM'), 4);
+  assert.equal(rustConst('VA_UNIT_VW'), 5);
+  assert.equal(rustConst('VA_UNIT_VH'), 6);
+  assert.equal(rustConst('TRANSFORM_PCT_TRANSLATE_X'), 1);
+  assert.equal(rustConst('TRANSFORM_PCT_TRANSLATE_Y'), 2);
+  assert.equal(rustConst('TRANSFORM_PCT_SCALE_X'), 4);
+  assert.equal(rustConst('TRANSFORM_PCT_SCALE_Y'), 8);
+  assert.equal(rustConst('TRANSFORM_PCT_MASK'), 15);
+  // AST1 header flag bit1 opts into rev1 emission; bit0 remains UA defaults.
+  assert.ok(treeRs.includes('pub const TREE_FLAG_UA_DEFAULTS: u32 = 1 << 0;'));
+  assert.ok(treeRs.includes('pub const TREE_FLAG_SCHEMA_REV1: u32 = 1 << 1;'));
+  // ABI version stays 1: rev1 is opt-in through the tree flag, default rev0
+  // output and the 18-export surface are unchanged.
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(loadWasmBytes()), {});
+  assert.equal(instance.exports.air_style_abi_version(), 1);
+});
