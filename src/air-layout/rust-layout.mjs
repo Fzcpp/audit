@@ -66,11 +66,15 @@
  * bytes/module/default loaders, hosts on the unified persistent core may pass
  * `layoutExports` / `layoutCore` / `exports` (an exports table, an Instance, or
  * a `{ exports, memory }` wrapper) plus an optional shared `memory` /
- * `sharedMemory` / `wasmMemory` option. Injected bindings fail closed on
+ * `sharedMemory` / `wasmMemory` option. Options that normalize to the same
+ * exports table and shared memory object (for example an Instance forwarded
+ * alongside its `.exports`, as wx-air-boot does) are one binding; differing
+ * bindings or memories fail closed. Injected bindings fail closed on
  * missing/non-callable `air_layout_*` exports, invalid or conflicting memory,
  * unsupported `air_layout_abi_version`, and (when present) a malformed
  * `air_core_abi_version` / `air_core_capabilities` namespace contract
- * (layout capability bit required).
+ * (layout capability bit required). Validation failures are cached and
+ * reported by `getCapabilities()` (`available: false` plus `error`).
  *
  * Pure JS + WebAssembly only: no Node built-ins, no host DOM globals, no
  * TextEncoder/TextDecoder, no dynamic code generation, LF endings.
@@ -375,13 +379,19 @@ function extractInjectedBinding(value) {
   return { exports: value, wrapperMemory: undefined, capabilities: undefined, wrapper: false };
 }
 
-function resolveInjectedMemory(options, candidate) {
+function resolveInjectedMemory(options, candidates) {
   const entries = [];
   const push = (source, value) => {
     if (value !== undefined && value !== null) entries.push({ source, value });
   };
-  push('exports.memory', safeGet(candidate.exports, 'memory'));
-  push('injected.memory', candidate.wrapperMemory);
+  if (candidates.length > 0) push('exports.memory', safeGet(candidates[0].candidate.exports, 'memory'));
+  let wrapperMemorySeen = false;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const wrapperMemory = candidates[i].candidate.wrapperMemory;
+    if (wrapperMemory === undefined || wrapperMemory === null) continue;
+    push(wrapperMemorySeen ? `injected.${candidates[i].key}.memory` : 'injected.memory', wrapperMemory);
+    wrapperMemorySeen = true;
+  }
   for (let i = 0; i < MEMORY_INJECTION_KEYS.length; i += 1) {
     const key = MEMORY_INJECTION_KEYS[i];
     push(`options.${key}`, options[key]);
@@ -430,51 +440,24 @@ function resolveInjectedBinding(options) {
     { label: 'exports', keys: EXPORTS_INJECTION_KEYS },
     { label: 'instance', keys: INSTANCE_INJECTION_KEYS },
   ];
-  const presentGroups = [];
+  // Normalize every injection option to its exports table before comparing:
+  // hosts such as wx-air-boot legitimately forward both an Instance and its
+  // `.exports` (layoutExports + layoutInstance / layoutWasmInstance). Aliases
+  // that normalize to the same exports object (and the same shared memory)
+  // are one binding; only differing bindings or memories fail closed.
+  const entries = [];
   for (let g = 0; g < sourceGroups.length; g += 1) {
     const group = sourceGroups[g];
-    const found = [];
     for (let i = 0; i < group.keys.length; i += 1) {
-      const value = options[group.keys[i]];
-      if (value !== undefined && value !== null) found.push({ key: group.keys[i], value });
+      const key = group.keys[i];
+      const value = options[key];
+      if (value !== undefined && value !== null) entries.push({ key, group: group.label, value });
     }
-    if (found.length > 0) presentGroups.push({ label: group.label, found });
-  }
-  if (presentGroups.length > 1) {
-    const conflict = presentGroups.flatMap((group) => group.found.map((entry) => entry.key));
-    return {
-      binding: null,
-      error: new RustLayoutError(
-        `rust-layout: options combine multiple wasm injection sources (${conflict.join(', ')})`,
-        'AIR_LAYOUT_INJECTION_CONFLICT',
-        { stage: 'init', conflict },
-      ),
-    };
-  }
-  let key = null;
-  let raw;
-  if (presentGroups.length === 1) {
-    const group = presentGroups[0];
-    for (let i = 1; i < group.found.length; i += 1) {
-      if (group.found[i].value !== group.found[0].value) {
-        const conflict = group.found.map((entry) => entry.key);
-        return {
-          binding: null,
-          error: new RustLayoutError(
-            `rust-layout: options provide conflicting ${group.label} injection values (${conflict.join(', ')})`,
-            'AIR_LAYOUT_INJECTION_CONFLICT',
-            { stage: 'init', conflict },
-          ),
-        };
-      }
-    }
-    key = group.found[0].key;
-    raw = group.found[0].value;
   }
   const hasMemoryOption = MEMORY_INJECTION_KEYS.some((name) => options[name] !== undefined && options[name] !== null);
-  if (key === null && !hasMemoryOption) return null;
-  if (key === null) {
-    const memoryOnly = resolveInjectedMemory(options, { exports: {}, wrapperMemory: undefined });
+  if (entries.length === 0 && !hasMemoryOption) return null;
+  if (entries.length === 0) {
+    const memoryOnly = resolveInjectedMemory(options, []);
     if (memoryOnly.error) return { binding: null, error: memoryOnly.error };
     const missing = missingExports(memoryOnly.memory ? { memory: memoryOnly.memory } : {});
     return {
@@ -486,21 +469,41 @@ function resolveInjectedBinding(options) {
       ),
     };
   }
-  const candidate = extractInjectedBinding(raw);
-  if (!candidate) {
-    return {
-      binding: null,
-      error: new RustLayoutError(
-        `rust-layout: ${key} is not an exports table, wasm instance, or { exports, memory } binding`,
-        'AIR_LAYOUT_WASM_INCOMPLETE',
-        { stage: 'init', missing: REQUIRED_EXPORTS.slice(), source: key },
-      ),
-    };
+  const candidates = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i];
+    const candidate = extractInjectedBinding(entry.value);
+    if (!candidate) {
+      return {
+        binding: null,
+        error: new RustLayoutError(
+          `rust-layout: ${entry.key} is not an exports table, wasm instance, or { exports, memory } binding`,
+          'AIR_LAYOUT_WASM_INCOMPLETE',
+          { stage: 'init', missing: REQUIRED_EXPORTS.slice(), source: entry.key },
+        ),
+      };
+    }
+    candidates.push({ key: entry.key, group: entry.group, candidate });
   }
-  const memoryResult = resolveInjectedMemory(options, candidate);
+  const primary = candidates[0];
+  for (let i = 1; i < candidates.length; i += 1) {
+    if (candidates[i].candidate.exports !== primary.candidate.exports) {
+      const conflict = entries.map((entry) => entry.key);
+      return {
+        binding: null,
+        error: new RustLayoutError(
+          `rust-layout: options provide conflicting wasm injection bindings (${conflict.join(', ')})`,
+          'AIR_LAYOUT_INJECTION_CONFLICT',
+          { stage: 'init', conflict },
+        ),
+      };
+    }
+  }
+  const key = primary.key;
+  const memoryResult = resolveInjectedMemory(options, candidates);
   if (memoryResult.error) return { binding: null, error: memoryResult.error };
   const memory = memoryResult.memory;
-  const exportsObj = candidate.exports;
+  const exportsObj = primary.candidate.exports;
   const bound = memory ? withResolvedMemory(exportsObj, memory) : exportsObj;
   const missing = missingExports(bound);
   if (missing.length > 0) {
@@ -513,12 +516,17 @@ function resolveInjectedBinding(options) {
       ),
     };
   }
+  const wrapperCapabilities = [];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const caps = candidates[i].candidate.capabilities;
+    if (caps !== undefined && caps !== null) wrapperCapabilities.push(caps);
+  }
   return {
     binding: {
       api: bound,
       memory,
       injected: true,
-      wrapperCapabilities: candidate.capabilities,
+      wrapperCapabilities: wrapperCapabilities.length > 0 ? wrapperCapabilities : undefined,
       source: key,
     },
     error: null,
@@ -713,8 +721,20 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
     exportMask = validateCapabilityMask(rawMask, CORE_CAP_EXPORT);
   }
   let wrapperMask = null;
-  if (wrapperCapabilities !== undefined && wrapperCapabilities !== null) {
-    wrapperMask = validateCapabilityMask(readWrapperCapabilityMask(wrapperCapabilities), 'capabilities');
+  const wrapperValues = Array.isArray(wrapperCapabilities)
+    ? wrapperCapabilities
+    : (wrapperCapabilities === undefined || wrapperCapabilities === null ? [] : [wrapperCapabilities]);
+  for (let i = 0; i < wrapperValues.length; i += 1) {
+    const mask = validateCapabilityMask(readWrapperCapabilityMask(wrapperValues[i]), 'capabilities');
+    if (wrapperMask === null) {
+      wrapperMask = mask;
+    } else if (wrapperMask !== mask) {
+      throw new RustLayoutError(
+        `rust-layout: injected capabilities masks disagree (${wrapperMask} vs ${mask})`,
+        'AIR_LAYOUT_CAPABILITY_INVALID',
+        { stage: 'init', expected: wrapperMask, actual: mask },
+      );
+    }
   }
   if (exportMask !== null && wrapperMask !== null && exportMask !== wrapperMask) {
     throw new RustLayoutError(
@@ -3099,11 +3119,48 @@ export function createRustLayout(options = {}) {
   let wasm = wasmBinding ? wasmBinding.api : null;
   let wasmError = resolved.error;
   let wasmValidated = false;
+  let wasmValidationError = null;
   let sessionHandle = 0;
   let lastSubmission = null;
   let lastOutputSnapshot = null;
   let disposed = false;
   const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
+
+  function validateWasmBinding(binding) {
+    const api = binding.api;
+    const missing = missingExports(api);
+    if (missing.length > 0) {
+      return new RustLayoutError(
+        `rust-layout: wasm module is missing ABI v2 exports: ${missing.join(', ')}`,
+        'AIR_LAYOUT_WASM_INCOMPLETE',
+        { stage: 'init', missing },
+      );
+    }
+    try {
+      checkLayoutAbiVersion(api);
+      validateUnifiedCoreBinding(api, binding.wrapperCapabilities);
+    } catch (err) {
+      if (err instanceof RustLayoutError) return err;
+      return new RustLayoutError(
+        `rust-layout: wasm binding validation failed: ${err && err.message ? err.message : String(err)}`,
+        'RUST_LAYOUT_ERROR',
+        { stage: 'init', cause: err },
+      );
+    }
+    return null;
+  }
+
+  // Cache ABI/capability validation failures per engine so getCapabilities()
+  // reports the same fail-closed error that layout calls throw.
+  function ensureValidatedBinding() {
+    if (wasmValidated) return null;
+    if (wasmValidationError) return wasmValidationError;
+    if (!wasmBinding || !wasmBinding.api) return null;
+    wasmValidationError = validateWasmBinding(wasmBinding);
+    if (wasmValidationError) return wasmValidationError;
+    wasmValidated = true;
+    return null;
+  }
 
   function ensureWasm() {
     if (wasmError) throw wasmError;
@@ -3123,19 +3180,8 @@ export function createRustLayout(options = {}) {
         { stage: 'init' },
       );
     }
-    if (!wasmValidated) {
-      const missing = missingExports(wasm);
-      if (missing.length > 0) {
-        throw new RustLayoutError(
-          `rust-layout: wasm module is missing ABI v2 exports: ${missing.join(', ')}`,
-          'AIR_LAYOUT_WASM_INCOMPLETE',
-          { stage: 'init', missing },
-        );
-      }
-      checkLayoutAbiVersion(wasm);
-      validateUnifiedCoreBinding(wasm, wasmBinding ? wasmBinding.wrapperCapabilities : undefined);
-      wasmValidated = true;
-    }
+    const validationError = ensureValidatedBinding();
+    if (validationError) throw validationError;
     return wasm;
   }
 
@@ -5593,12 +5639,15 @@ export function createRustLayout(options = {}) {
         binding = refreshed.binding;
         error = refreshed.error;
       }
+      if (!error && binding && binding.api) {
+        error = binding === wasmBinding ? ensureValidatedBinding() : validateWasmBinding(binding);
+      }
       const api = binding ? binding.api : null;
       const detailMissing = error && error.details && Array.isArray(error.details.missing)
         ? error.details.missing.slice()
         : REQUIRED_EXPORTS.slice();
       const wasmInfo = {
-        available: Boolean(api),
+        available: Boolean(api) && !error,
         injected: Boolean(binding && binding.injected),
         exports: api ? Object.keys(api) : [],
         missingExports: api ? missingExports(api) : detailMissing,

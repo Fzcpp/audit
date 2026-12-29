@@ -406,8 +406,12 @@ test('M113 layout and unified-core ABI/capability checks fail closed', () => {
 test('M113 conflicting injection options fail closed instead of picking one silently', () => {
   const real = freshExports();
   const funcs = funcsOnly(real);
+  const otherReal = freshExports();
   expectLayoutError(
-    createRustLayout({ layoutExports: funcs, memory: real.memory, core: { exports: funcs, memory: real.memory } }),
+    createRustLayout({
+      layoutExports: { exports: funcs, memory: real.memory },
+      core: { exports: funcsOnly(otherReal), memory: otherReal.memory },
+    }),
     'AIR_LAYOUT_INJECTION_CONFLICT',
     (err) => assert.deepEqual(err.details.conflict, ['core', 'layoutExports']),
   );
@@ -417,7 +421,6 @@ test('M113 conflicting injection options fail closed instead of picking one sile
     'AIR_LAYOUT_INJECTION_CONFLICT',
     (err) => assert.deepEqual(err.details.conflict, ['layoutExports', 'layoutInstance']),
   );
-  const otherReal = freshExports();
   expectLayoutError(
     createRustLayout({ layoutExports: funcs, exports: funcsOnly(otherReal), memory: real.memory }),
     'AIR_LAYOUT_INJECTION_CONFLICT',
@@ -431,6 +434,80 @@ test('M113 conflicting injection options fail closed instead of picking one sile
   // Same value repeated under two aliases of the same source group is allowed.
   const engine = createRustLayout({ layoutExports: funcs, wasmExports: funcs, memory: real.memory });
   assert.deepEqual(layoutWith(engine), layoutWith(createRustLayout()));
+  // Same normalized exports + memory across aliases/groups is one binding.
+  const sameEngine = createRustLayout({
+    layoutExports: { exports: funcs, memory: real.memory },
+    core: { exports: funcs, memory: real.memory },
+  });
+  assert.deepEqual(layoutWith(sameEngine), layoutWith(createRustLayout()));
+  // Same normalized exports but differing wrapper memories still fail closed.
+  expectLayoutError(
+    createRustLayout({
+      layoutCore: { exports: funcs, memory: otherReal.memory },
+      layoutExports: { exports: funcs, memory: real.memory },
+    }),
+    'AIR_LAYOUT_MEMORY_CONFLICT',
+    (err) => assert.deepEqual(err.details.sources, ['injected.memory', 'injected.layoutExports.memory']),
+  );
+  // Same normalized exports but disagreeing wrapper capability masks fail closed.
+  expectLayoutError(
+    createRustLayout({
+      layoutCore: { exports: funcs, memory: real.memory, capabilities: 0x02 },
+      layoutExports: { exports: funcs, memory: real.memory, capabilities: 0x06 },
+    }),
+    'AIR_LAYOUT_CAPABILITY_INVALID',
+    (err) => {
+      assert.equal(err.details.expected, 0x02);
+      assert.equal(err.details.actual, 0x06);
+    },
+  );
+});
+
+test('M113 instance forwarded alongside its exports normalizes to one binding (wx-air-boot wiring)', () => {
+  const expected = layoutWith(createRustLayout());
+  {
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES));
+    const engine = createRustLayout({ layoutExports: instance.exports, layoutWasmInstance: instance });
+    const caps = engine.getCapabilities();
+    assert.equal(caps.wasm.available, true);
+    assert.equal(caps.wasm.injected, true);
+    assert.deepEqual(layoutWith(engine), expected);
+  }
+  {
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES));
+    const engine = createRustLayout({ layoutExports: instance.exports, layoutInstance: instance });
+    assert.deepEqual(layoutWith(engine), expected);
+  }
+  {
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES));
+    const engine = createRustLayout({
+      layoutExports: instance.exports,
+      layoutInstance: instance,
+      layoutWasmInstance: instance,
+    });
+    assert.deepEqual(layoutWith(engine), expected);
+  }
+  {
+    // createWxAirBoot derives layoutExports from layoutInstance/layoutWasmInstance
+    // and forwards both into the assembly's layout engine options.
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES));
+    const engine = createLayoutEngine({
+      layoutExports: instance.exports,
+      layoutInstance: instance,
+      layoutWasmInstance: instance,
+    });
+    assert.deepEqual(layoutWith(engine), expected);
+  }
+  {
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES));
+    const engine = createRustLayout({
+      layoutExports: instance.exports,
+      layoutInstance: { exports: instance.exports, memory: instance.exports.memory },
+      layoutWasmInstance: instance,
+      memory: instance.exports.memory,
+    });
+    assert.deepEqual(layoutWith(engine), expected);
+  }
 });
 
 test('M113 createLayoutEngine fails closed for invalid injected binding instead of using default wasm', () => {
@@ -446,4 +523,67 @@ test('M113 createLayoutEngine fails closed for invalid injected binding instead 
     );
   }
   engine.dispose();
+});
+
+test('M113 getCapabilities surfaces cached ABI/capability validation failures', () => {
+  {
+    const real = freshExports();
+    const engine = createRustLayout({
+      layoutExports: { exports: { ...funcsOnly(real), air_layout_abi_version: () => 3 }, memory: real.memory },
+    });
+    const before = engine.getCapabilities();
+    assert.equal(before.wasm.available, false);
+    assert.equal(before.wasm.injected, true);
+    assert.equal(before.wasm.error.code, 'AIR_LAYOUT_ABI_VERSION');
+    assert.deepEqual(before.wasm.missingExports, []);
+    expectLayoutError(engine, 'AIR_LAYOUT_ABI_VERSION');
+    const after = engine.getCapabilities();
+    assert.equal(after.wasm.available, false);
+    assert.equal(after.wasm.error.code, 'AIR_LAYOUT_ABI_VERSION');
+  }
+  {
+    const real = freshExports();
+    const engine = createRustLayout({
+      layoutExports: { exports: withCore(funcsOnly(real), () => 2, () => 0x02), memory: real.memory },
+    });
+    expectLayoutError(engine, 'AIR_LAYOUT_CORE_ABI_VERSION');
+    const caps = engine.getCapabilities();
+    assert.equal(caps.wasm.available, false);
+    assert.equal(caps.wasm.error.code, 'AIR_LAYOUT_CORE_ABI_VERSION');
+    assert.deepEqual(caps.wasm.missingExports, []);
+  }
+  {
+    const real = freshExports();
+    const engine = createRustLayout({
+      layoutExports: { exports: withCore(funcsOnly(real), () => 1, undefined), memory: real.memory },
+    });
+    expectLayoutError(engine, 'AIR_LAYOUT_CORE_EXPORTS_INCOMPLETE');
+    const caps = engine.getCapabilities();
+    assert.equal(caps.wasm.available, false);
+    assert.equal(caps.wasm.error.code, 'AIR_LAYOUT_CORE_EXPORTS_INCOMPLETE');
+  }
+  {
+    const real = freshExports();
+    const engine = createRustLayout({
+      layoutExports: { exports: withCore(funcsOnly(real), () => 1, () => 0x0c), memory: real.memory },
+    });
+    expectLayoutError(engine, 'AIR_LAYOUT_CAPABILITY_MISSING');
+    const caps = engine.getCapabilities();
+    assert.equal(caps.wasm.available, false);
+    assert.equal(caps.wasm.error.code, 'AIR_LAYOUT_CAPABILITY_MISSING');
+  }
+  {
+    const real = freshExports();
+    const engine = createRustLayout({
+      layoutExports: {
+        exports: withCore(funcsOnly(real), () => 1, () => 0x02),
+        memory: real.memory,
+        capabilities: 0x06,
+      },
+    });
+    expectLayoutError(engine, 'AIR_LAYOUT_CAPABILITY_INVALID');
+    const caps = engine.getCapabilities();
+    assert.equal(caps.wasm.available, false);
+    assert.equal(caps.wasm.error.code, 'AIR_LAYOUT_CAPABILITY_INVALID');
+  }
 });
