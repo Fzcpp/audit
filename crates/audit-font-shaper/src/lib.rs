@@ -36,6 +36,7 @@
 mod safety;
 mod shaper;
 
+pub mod core_embed;
 pub mod fixture;
 
 pub use shaper::{

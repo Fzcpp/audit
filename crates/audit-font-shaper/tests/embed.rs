@@ -1,0 +1,276 @@
+//! Embedding contract tests: the crate is consumed here as an `rlib`, the same
+//! way `audit-core` links it, and the committed standalone wasm must keep its
+//! 18-export / 0-import ABI.
+
+use audit_font_shaper::core_embed;
+use audit_font_shaper::core_embed::exports::*;
+use audit_font_shaper::fixture;
+use std::collections::BTreeSet;
+
+struct WasmExport {
+    name: String,
+    kind: &'static str,
+}
+
+struct WasmContract {
+    imports: usize,
+    exports: Vec<WasmExport>,
+}
+
+fn read_u32_leb(bytes: &[u8], pos: &mut usize) -> u32 {
+    let mut result = 0u32;
+    let mut shift = 0u32;
+    loop {
+        let byte = bytes[*pos];
+        *pos += 1;
+        result |= u32::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return result;
+        }
+        shift += 7;
+        assert!(shift < 35, "malformed u32 LEB128");
+    }
+}
+
+fn export_kind(byte: u8) -> &'static str {
+    match byte {
+        0 => "func",
+        1 => "table",
+        2 => "memory",
+        3 => "global",
+        other => panic!("unknown wasm export kind {other}"),
+    }
+}
+
+fn inspect_wasm(bytes: &[u8]) -> WasmContract {
+    assert_eq!(&bytes[..4], b"\0asm");
+    assert_eq!(&bytes[4..8], &[1, 0, 0, 0]);
+    let mut pos = 8usize;
+    let mut imports = 0usize;
+    let mut exports = Vec::new();
+    while pos < bytes.len() {
+        let id = bytes[pos];
+        pos += 1;
+        let size = read_u32_leb(bytes, &mut pos) as usize;
+        let section_end = pos + size;
+        if id == 2 {
+            let count = read_u32_leb(bytes, &mut pos) as usize;
+            assert_eq!(count, 0, "wasm must have zero imports");
+            imports = count;
+        } else if id == 7 {
+            let count = read_u32_leb(bytes, &mut pos) as usize;
+            for _ in 0..count {
+                let name_len = read_u32_leb(bytes, &mut pos) as usize;
+                let name = String::from_utf8(bytes[pos..pos + name_len].to_vec())
+                    .expect("export name must be UTF-8");
+                pos += name_len;
+                let kind = export_kind(bytes[pos]);
+                pos += 1;
+                let _index = read_u32_leb(bytes, &mut pos);
+                exports.push(WasmExport { name, kind });
+            }
+        }
+        pos = section_end;
+    }
+    WasmContract { imports, exports }
+}
+
+fn stage_font(bytes: &[u8]) {
+    let ptr = fs_input_ensure_capacity(bytes.len() as u32);
+    assert!(!ptr.is_null());
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    }
+    assert_eq!(fs_input_capacity(), bytes.len() as u32);
+    assert_eq!(fs_input_ptr(), ptr);
+}
+
+fn stage_code_points(code_points: &[u32]) {
+    let mut bytes = Vec::with_capacity(code_points.len() * 4);
+    for cp in code_points {
+        bytes.extend_from_slice(&cp.to_le_bytes());
+    }
+    let ptr = fs_input_ensure_capacity(bytes.len() as u32);
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+    }
+}
+
+#[test]
+fn core_embed_init_is_idempotent_and_export_list_is_unique() {
+    core_embed::init();
+    core_embed::init();
+    assert_eq!(core_embed::NAMESPACE, "font");
+    assert_eq!(core_embed::EXPORT_COUNT, 15);
+    assert_eq!(core_embed::EXPORTS.len(), 15);
+    let unique: BTreeSet<&str> = core_embed::EXPORTS.iter().copied().collect();
+    assert_eq!(unique.len(), 15, "duplicate names in core_embed::EXPORTS");
+    for name in core_embed::EXPORTS {
+        assert!(name.starts_with("fs_"), "unexpected export name {name}");
+        assert_ne!(name, "memory");
+        assert_ne!(name, "__data_end");
+        assert_ne!(name, "__heap_base");
+    }
+}
+
+#[test]
+fn source_has_no_duplicate_no_mangle_exports_or_memory_definition() {
+    let lib_rs = include_str!("../src/lib.rs");
+    let core_embed_rs = include_str!("../src/core_embed.rs");
+    let code_lines = |source: &'static str| -> Vec<&'static str> {
+        source
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with("//"))
+            .collect()
+    };
+    let lib_lines = code_lines(lib_rs);
+    let core_embed_lines = code_lines(core_embed_rs);
+    assert_eq!(
+        lib_lines
+            .iter()
+            .filter(|line| **line == "#[no_mangle]")
+            .count(),
+        core_embed::EXPORT_COUNT
+    );
+    assert_eq!(
+        core_embed_lines
+            .iter()
+            .filter(|line| **line == "#[no_mangle]")
+            .count(),
+        0
+    );
+    for name in core_embed::EXPORTS {
+        assert!(
+            lib_lines
+                .iter()
+                .any(|line| line.starts_with(&format!("pub extern \"C\" fn {name}("))),
+            "missing ABI definition for {name}"
+        );
+    }
+    for line in lib_lines.iter().chain(core_embed_lines.iter()) {
+        assert!(!line.contains("export_name = \"memory\""));
+        assert!(!line.contains("export_name = \"__data_end\""));
+        assert!(!line.contains("export_name = \"__heap_base\""));
+    }
+}
+
+#[test]
+fn committed_wasm_exports_exact_contract_with_zero_imports() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("dist")
+        .join("audit_font_shaper.wasm");
+    let bytes = std::fs::read(&path).expect("committed audit_font_shaper.wasm must exist");
+    let contract = inspect_wasm(&bytes);
+    assert_eq!(contract.imports, 0);
+    assert_eq!(
+        contract.exports.len(),
+        18,
+        "18 exports = 15 fs_* + memory/data_end/heap_base"
+    );
+
+    let names: BTreeSet<&str> = contract.exports.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names.len(), 18, "wasm export names must be unique");
+
+    let mut fs_names: Vec<&str> = contract
+        .exports
+        .iter()
+        .filter(|e| e.name.starts_with("fs_"))
+        .map(|e| e.name.as_str())
+        .collect();
+    fs_names.sort_unstable();
+    let mut expected = core_embed::EXPORTS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(fs_names, expected);
+
+    let funcs: Vec<&WasmExport> = contract
+        .exports
+        .iter()
+        .filter(|e| e.kind == "func")
+        .collect();
+    assert_eq!(funcs.len(), 15);
+    assert!(funcs.iter().all(|e| e.name.starts_with("fs_")));
+
+    let memories: Vec<&WasmExport> = contract
+        .exports
+        .iter()
+        .filter(|e| e.kind == "memory")
+        .collect();
+    assert_eq!(memories.len(), 1, "exactly one linear memory export");
+    assert_eq!(memories[0].name, "memory");
+
+    for global in ["__data_end", "__heap_base"] {
+        let found: Vec<&WasmExport> = contract
+            .exports
+            .iter()
+            .filter(|e| e.name == global && e.kind == "global")
+            .collect();
+        assert_eq!(found.len(), 1, "{global} must be a single global export");
+    }
+}
+
+#[test]
+fn embedded_ffi_exports_work_through_core_embed() {
+    core_embed::init();
+    let ttf = fixture::build_minimal_ttf();
+    stage_font(&ttf);
+    assert_eq!(fs_parse_face(0, 16.0), 0);
+    assert_eq!(fs_units_per_em(), 1000);
+    assert_ne!(fs_font_hash(), 0);
+    assert!((fs_ascender_px() - 12.8).abs() < 1e-4);
+    assert!((fs_descender_px() - -3.2).abs() < 1e-4);
+    assert!((fs_line_height_px() - 16.0).abs() < 1e-4);
+    assert!((fs_advance_of(65) - 9.6).abs() < 1e-4);
+    assert!((fs_advance_of(86) - 9.92).abs() < 1e-4);
+    assert!((fs_kern_of(65, 86) - -0.8).abs() < 1e-4);
+    assert!((fs_kern_of(86, 65) - -0.48).abs() < 1e-4);
+
+    let cps = [65u32, 0x1F600, 0x4E00];
+    stage_code_points(&cps);
+    assert_eq!(fs_fill_advances(cps.len() as u32), cps.len() as u32);
+    let out = fs_output_ptr();
+    assert!(!out.is_null());
+    let values = unsafe { [*out, *out.add(1), *out.add(2)] };
+    assert!((values[0] - 9.6).abs() < 1e-4);
+    assert!((values[1] - 8.0).abs() < 1e-4);
+    assert!((values[2] - 16.0).abs() < 1e-4);
+
+    assert_eq!(fs_check_shaping(cps.len() as u32), 0);
+
+    let gsub = fixture::build_minimal_ttf_with_gsub();
+    stage_font(&gsub);
+    assert_eq!(fs_parse_face(0, 16.0), 0);
+    stage_code_points(&[65, 86]);
+    assert_eq!(fs_check_shaping(2), 41);
+
+    let outlined = fixture::build_minimal_ttf_with_outlines();
+    stage_font(&outlined);
+    assert_eq!(fs_parse_face(0, 16.0), 0);
+    assert_eq!(fs_glyph_bbox(65), 0);
+    let out = fs_output_ptr();
+    let bbox = unsafe { [*out, *out.add(1), *out.add(2), *out.add(3)] };
+    assert_eq!(bbox, [-20.0, -10.0, 580.0, 720.0]);
+    assert_eq!(fs_glyph_bbox(0x4E01), 2);
+}
+
+#[test]
+fn core_embed_reexports_public_engine_and_metrics_api() {
+    let ttf = fixture::build_minimal_ttf();
+    let mut engine = core_embed::Engine::new();
+    let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+    unsafe {
+        std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+    }
+    assert_eq!(engine.parse_face(0, 16.0), 0);
+    assert_eq!(engine.metrics().unwrap().units_per_em(), 1000);
+    assert!((engine.metrics().unwrap().advance_of(65) - 9.6).abs() < 1e-4);
+    assert!((engine.metrics().unwrap().kern_of(65, 86) - -0.8).abs() < 1e-4);
+
+    let metrics = core_embed::FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+    assert_eq!(metrics.units_per_em(), 1000);
+    assert_eq!(core_embed::fnv1a_32(b"a"), 0xe40c_292c);
+    assert!(core_embed::is_combining_mark_or_variation_selector(0x0301));
+    assert_eq!(core_embed::ShaperError::InvalidFontSize.code(), 7);
+    assert_eq!(core_embed::ShapingCode::UnsupportedLigature.code(), 41);
+    assert_eq!(core_embed::GlyphBBoxCode::NoGlyph.code(), 2);
+}
