@@ -34,9 +34,10 @@
  *     memory, or a memory option) must resolve without conflict;
  *   - injected unified-core surfaces (`air_core_abi_version` /
  *     `air_core_capabilities`, any `air_core_*` or foreign namespace key, or a
- *     wrapper-declared capability mask) must report core ABI version 1, a valid
- *     capability mask (reserved bit 0 clear, no bits outside 0x7e) carrying the
- *     font namespace bit (0x10), and wrapper masks must agree with export masks;
+ *     wrapper-declared capability mask) must report a supported core ABI
+ *     version (2, or legacy 1), a valid capability mask (reserved bit 0
+ *     clear, no bits outside 0xffe) carrying the font namespace bit (0x10),
+ *     and wrapper masks must agree with export masks;
  *   - every export call is wrapped: traps become EXPORT_CALL_FAILED, malformed
  *     result types/ranges become INVALID_RESULT, and native failure statuses map
  *     to typed errors (`PARSE_FAILED`, `GLYPH_BBOX_FAILED`,
@@ -58,7 +59,8 @@
  */
 
 export const FONT_CORE_NAMESPACE = 'font';
-export const FONT_CORE_ABI_VERSION = 1;
+export const FONT_CORE_ABI_VERSION = 2;
+export const FONT_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2]);
 
 export const FONT_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1 << 0,
@@ -70,7 +72,7 @@ export const FONT_CORE_CAPABILITY = Object.freeze({
   ZERO_COPY_ARENA: 1 << 6,
 });
 
-export const FONT_CORE_KNOWN_CAPABILITIES = 0x7e;
+export const FONT_CORE_KNOWN_CAPABILITIES = 0xffe;
 
 export const FONT_CORE_REQUIRED_FUNCTIONS = Object.freeze([
   'fs_input_ptr',
@@ -614,9 +616,11 @@ function callCoreProbe(probeFn, exportName, exportsObj, fail, source) {
 }
 
 function validateCoreAbiVersion(coreAbi, source, fail) {
-  if (typeof coreAbi !== 'number' || !Number.isInteger(coreAbi) || coreAbi !== FONT_CORE_ABI_VERSION) {
-    fail('CORE_ABI_VERSION_MISMATCH', `core ABI version ${typeof coreAbi === 'number' ? String(coreAbi) : describeValue(coreAbi)} is unsupported (expected ${FONT_CORE_ABI_VERSION})`, {
+  if (typeof coreAbi !== 'number' || !Number.isInteger(coreAbi)
+    || FONT_CORE_SUPPORTED_ABI_VERSIONS.indexOf(coreAbi) === -1) {
+    fail('CORE_ABI_VERSION_MISMATCH', `core ABI version ${typeof coreAbi === 'number' ? String(coreAbi) : describeValue(coreAbi)} is unsupported (expected ${FONT_CORE_SUPPORTED_ABI_VERSIONS.join(' or ')})`, {
       expected: FONT_CORE_ABI_VERSION,
+      supported: FONT_CORE_SUPPORTED_ABI_VERSIONS,
       actual: typeof coreAbi === 'number' ? coreAbi : describeValue(coreAbi),
       abiVersion: coreAbi,
       source,

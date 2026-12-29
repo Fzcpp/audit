@@ -25,7 +25,7 @@ import {
   createStubPresenterFactory,
   utf8Bytes,
 } from './helpers.mjs';
-import { createAirGameBoot } from './helpers.mjs';
+import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const GL_HTML = '<html><body><canvas id="gl" width="300" height="150"></canvas><img id="pic" src="hero.png"><div id="menu" style="position:fixed;inset:0">MENU</div><script>setup</script></body></html>';
@@ -64,6 +64,7 @@ function mediaGatedBoot({ html = GL_HTML, bootOptions = {}, fetch } = {}) {
       html,
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
+      coreWasm: readCoreWasm(),
       ...bootOptions,
       deps: { createAssembly: stub },
     },
@@ -262,6 +263,7 @@ test('m717: STALE svg ensure rejection (entry invalidated mid-decode) does not p
       mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
+      coreWasm: readCoreWasm(),
       deps: { createAssembly: stub },
     },
   });
@@ -329,6 +331,7 @@ test('m717 r2: CAP_EXCEEDED scan overflow stays out of boot svg diagnostics (reg
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
       svgOptions: { maxEntries: 1 },
+      coreWasm: readCoreWasm(),
       deps: { createAssembly: stub },
     },
   });
@@ -404,6 +407,7 @@ test('m717 r3: boot handler skip keeps CAP_EXCEEDED ensure rejection out of last
       mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
+      coreWasm: readCoreWasm(),
       deps: { createAssembly: stub },
     },
   });

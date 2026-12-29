@@ -325,7 +325,7 @@ const REAL_BOOT_HTML = '<html><body><div>hi</div></body></html>';
 let cachedCoreWasm = null;
 function readCoreWasmBytes() {
   if (cachedCoreWasm === null) {
-    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url));
     cachedCoreWasm = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
   }
   return cachedCoreWasm;
@@ -334,7 +334,16 @@ function readCoreWasmBytes() {
 function realBootFactory(fakeHost, fakeEnv) {
   let bootRef = null;
   const createBoot = (input) => {
-    bootRef = createAirGameBoot({ ...input, host: fakeHost.host, env: fakeEnv.env });
+    bootRef = createAirGameBoot({
+      ...input,
+      host: fakeHost.host,
+      env: fakeEnv.env,
+      options: {
+        precompiledRules: { version: 1, rules: [] },
+        keyframes: [],
+        ...(input && input.options ? input.options : {}),
+      },
+    });
     createBoot.boot = bootRef;
     return bootRef;
   };

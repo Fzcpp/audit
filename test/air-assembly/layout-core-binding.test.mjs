@@ -522,7 +522,7 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
   // Invalid wrapper masks: reserved bit 0, unknown bits outside 0x7e, missing LAYOUT bit.
   const invalidMasks = [
     [0x03, 'reserved-bit-set'],
-    [0x82, 'unknown-bits'],
+    [0x1002, 'unknown-bits'],
     [0x10, 'missing-layout-bit'],
     [{ mask: 0x04 }, 'missing-layout-bit'],
   ];
@@ -550,7 +550,7 @@ test('M132 resolver enforces M113 capability mask rules and cross-checks exports
   // Invalid masks returned by exports.air_core_capabilities() fail closed as well.
   const invalidExportCaps = [
     [() => 0x03, 'reserved-bit-set'],
-    [() => 0x82, 'unknown-bits'],
+    [() => 0x1002, 'unknown-bits'],
     [() => 0x10, 'missing-layout-bit'],
   ];
   for (const [airCoreCapabilities, reason] of invalidExportCaps) {

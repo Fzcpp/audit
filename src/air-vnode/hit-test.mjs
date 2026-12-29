@@ -1,6 +1,10 @@
 /**
  * air-vnode 命中测试（M924 / M194）：委托到唯一规范实现 `src/air-input/hit-test.mjs`。
  *
+ * M233 起生产 `VirtualDocument.elementFromPoint/elementsFromPoint` 走统一核心
+ * `air_hit_*` 适配器（`hit-core-adapter.mjs`），本文件仅保留为测试用 oracle
+ * re-export（JS 命中 oracle 不再被 `document.mjs` 或任何生产模块导入）。
+ *
  * 几何经节点自身的 `_layoutRect()` / `_layoutRects()` 与文档级
  * `_layoutProvider` 读取（与 nodes.mjs 的 getBoundingClientRect 同一坐标
  * 空间：视口 CSS px，即 clientX/clientY 空间），样式经节点 `styleRecord`

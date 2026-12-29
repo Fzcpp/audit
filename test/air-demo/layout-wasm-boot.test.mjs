@@ -1,5 +1,5 @@
 // M215: the demo boot tests now exercise the single unified core
-// (`crates/audit-core/dist/audit_core.wasm` + `.wasm.br`). No standalone
+// (`crates/audit-core/dist-v2/audit_core.wasm` + `.wasm.br`). No standalone
 // per-kernel dist (`audit_layout_kernel.wasm` / `audit_font_shaper.wasm`) is
 // fetched on any path, and a missing core fails closed
 // (`AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED`) with no silent fallback.
@@ -28,7 +28,7 @@ function readDist(rel) {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
 }
 
-const CORE_WASM = readDist('crates/audit-core/dist/audit_core.wasm');
+const CORE_WASM = readDist('crates/audit-core/dist-v2/audit_core.wasm');
 const BOX_HTML = '<div id="box" style="position:absolute;left:12px;top:18px;width:140px;height:50px;background:#e63946"></div>';
 const STANDALONE_MARKERS = ['audit_layout_kernel', 'audit_font_shaper', 'audit-style-kernel', 'audit-render-plan-kernel', 'audit-hit-kernel', 'audit-svg-kernel', 'audit-anim-kernel'];
 
@@ -46,9 +46,9 @@ test.after(() => {
 test('unified core URL candidates prefer origin root over game base directory', () => {
   const base = 'http://127.0.0.1:8765/game/brick-breaker/index.html?x=1';
   const list = resolveCoreWasmUrlCandidates(base);
-  assert.equal(list[0], 'http://127.0.0.1:8765/crates/audit-core/dist/audit_core.wasm');
+  assert.equal(list[0], 'http://127.0.0.1:8765/crates/audit-core/dist-v2/audit_core.wasm');
   assert.equal(resolveCoreWasmUrl(base), list[0]);
-  assert.ok(list.includes('http://127.0.0.1:8765/game/brick-breaker/crates/audit-core/dist/audit_core.wasm'));
+  assert.ok(list.includes('http://127.0.0.1:8765/game/brick-breaker/crates/audit-core/dist-v2/audit_core.wasm'));
 
   const custom = resolveCoreWasmUrlCandidates(base, '/custom/audit_core.wasm');
   assert.equal(custom[0], 'http://127.0.0.1:8765/custom/audit_core.wasm');
@@ -57,7 +57,7 @@ test('unified core URL candidates prefer origin root over game base directory', 
 test('createAirGameBoot default unified-core boot fetches audit_core.wasm, never standalone kernel dists, runs core layout', async () => {
   clearDefaultLayoutWasmExports();
   const baseUrl = 'http://127.0.0.1:18765/game/sample/';
-  const coreUrl = 'http://127.0.0.1:18765/crates/audit-core/dist/audit_core.wasm';
+  const coreUrl = 'http://127.0.0.1:18765/crates/audit-core/dist-v2/audit_core.wasm';
   const calls = [];
   const gl = createMockGL2({});
   const envBundle = createFakeEnv({ gl });
@@ -71,11 +71,11 @@ test('createAirGameBoot default unified-core boot fetches audit_core.wasm, never
         if (String(url) === coreUrl) return Promise.resolve(CORE_WASM);
         return Promise.reject(new Error(`404 ${url}`));
       },
-      options: { html: BOX_HTML },
+      options: { html: BOX_HTML, precompiledRules: { version: 1, rules: [] }, keyframes: [] },
     });
     await boot.init();
     assert.ok(boot.core, 'default boot loads the unified core');
-    assert.equal(boot.core.capabilities, 0x7e);
+    assert.equal(boot.core.capabilities, 0xffe);
     assert.deepEqual(calls, [coreUrl], 'only the default unified core is fetched');
     assertNoStandaloneRequests(calls, 'default boot');
     const handle = boot.runtimeHandle;
@@ -107,7 +107,7 @@ test('createAirGameBoot fails closed CORE_WASM_FETCH_FAILED when the core is mis
         calls.push(String(url));
         return Promise.reject(new Error(`404 ${url}`));
       },
-      options: { html: '<div>hello</div>' },
+      options: { html: '<div>hello</div>', precompiledRules: { version: 1, rules: [] }, keyframes: [] },
     });
     await assert.rejects(boot.init(), (err) => {
       assert.equal(isAirWebBootError(err), true);
@@ -151,13 +151,14 @@ function createPlatform(overrides = {}) {
 test('createAir1RuntimeAssembly with unifiedCore handle renders from the core, fetches no wasm, and disposes cleanly', async () => {
   clearDefaultLayoutWasmExports();
   assert.equal(hasDefaultLayoutWasmSource(), false);
-  const coreHandle = await loadCoreWasmAsync({ wasmBytes: CORE_WASM });
+  const coreHandle = await loadCoreWasmAsync({ wasmBytes: CORE_WASM, abi: 2 });
   const platform = createPlatform();
   const handle = createAir1RuntimeAssembly({
     platform,
     baseUrl: 'http://127.0.0.1:18767/game/sample/',
     html: '<div id="box" style="position:absolute;left:10px;top:20px;width:120px;height:40px"></div>',
     unifiedCore: coreHandle,
+    precompiledRules: { version: 1, rules: [] },
     viewport: { width: 400, height: 300, dpr: 1 },
   });
   try {

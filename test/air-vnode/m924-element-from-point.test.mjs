@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { attachHitCore, v2HitCore } from './hit-core-fixture.mjs';
 import {
   OVERFLOW, STYLE_U32, createStyleRecord, writeStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
@@ -9,7 +10,8 @@ import {
 function makeDoc(provider) {
   const d = createVirtualDocument();
   if (provider !== undefined) d._layoutProvider = provider;
-  return d;
+  // M233: document hit queries run in-core (air_hit_*, CAP_HIT_TEST).
+  return attachHitCore(d);
 }
 function boxProvider(map) {
   return (node) => map.get(node) ?? null;
@@ -531,4 +533,27 @@ test('clash-royale drag-drop gate shape: elementFromPoint + closest on overlappi
   const field = d.elementFromPoint(400, 200);
   assert.equal(field, canvas);
   assert.equal(field.closest('.battle-bottom, .battle-top, .pause-float, .battle-notice, .countdown'), null);
+});
+
+
+test('M233 fail-closed: elementFromPoint/elementsFromPoint return null/[] without a core; provider resolves lazily', () => {
+  const map = new Map();
+  const d = createVirtualDocument();
+  d._layoutProvider = (node) => map.get(node) ?? null;
+  d.body.innerHTML = '<div id="a"></div>';
+  const a = d.getElementById('a');
+  map.set(a, { x: 0, y: 0, width: 50, height: 50 });
+  assert.equal(d.elementFromPoint(10, 10), null, 'no core -> null');
+  assert.deepEqual(d.elementsFromPoint(10, 10), [], 'no core -> []');
+  let core = null;
+  d.setHitCoreProvider(() => core);
+  assert.equal(d.elementFromPoint(10, 10), null, 'provider returning null -> null');
+  assert.deepEqual(d.elementsFromPoint(10, 10), []);
+  core = v2HitCore();
+  assert.equal(d.elementFromPoint(10, 10), a, 'provider core -> hit');
+  d.setHitCoreProvider(null);
+  assert.equal(d.elementFromPoint(10, 10), null, 'cleared provider -> fail closed');
+  d.setHitCoreProvider(v2HitCore());
+  assert.deepEqual(d.elementsFromPoint(10, 10), [a], 'direct core handle form');
+  assert.equal(d.elementFromPoint(500, 500), null, 'out-of-viewport stays null with a core');
 });

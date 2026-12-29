@@ -19,7 +19,7 @@ export function readLayoutWasm() {
   return new Uint8Array(fs.readFileSync(LAYOUT_WASM_URL));
 }
 
-const CORE_WASM_URL = new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url);
+const CORE_WASM_URL = new URL('../../crates/audit-core/dist-v2/audit_core.wasm', import.meta.url);
 
 export function readCoreWasm() {
   return new Uint8Array(fs.readFileSync(CORE_WASM_URL));

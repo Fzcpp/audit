@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import * as canonical from '../../src/air-input/hit-test.mjs';
 import * as vnodeHit from '../../src/air-vnode/hit-test.mjs';
 import { createVirtualDocument } from '../../src/air-vnode/index.mjs';
+import { attachHitCore } from './hit-core-fixture.mjs';
 
 test('M194 air-vnode hit-test re-exports the canonical air-input implementation', () => {
   assert.equal(vnodeHit.collectHitElementsAtPoint, canonical.collectHitElementsAtPoint);
@@ -21,6 +22,7 @@ test('M194 air-vnode hit-test re-exports the canonical air-input implementation'
 
 test('M194 collectHitElementsAtPoint and hitTestDocument share one traversal/order result', () => {
   const d = createVirtualDocument();
+  attachHitCore(d);
   const map = new Map();
   d._layoutProvider = (n) => map.get(n) ?? null;
   d.body.innerHTML = '<div id="back"></div><div id="front"><span id="kid"></span></div>';
@@ -52,4 +54,13 @@ test('M194 collectHitElementsAtPoint honors doc-level transform side tables like
   assert.deepEqual(vnodeHit.collectHitElementsAtPoint(d, 80, 20), [moved], 'transformed position hits');
   const top = canonical.hitTestDocument({ doc: d, x: 80, y: 20 });
   assert.equal(top.target, moved);
+});
+
+
+test('M233 VirtualDocument routes elementFromPoint through the core hit adapter (no JS oracle import)', () => {
+  const source = readFileSync(new URL('../../src/air-vnode/document.mjs', import.meta.url), 'utf8');
+  assert.match(source, /from '\.\.\/air-input\/hit-core-adapter\.mjs'/);
+  const hitImport = source.match(/import\s*\{([^}]*)\}\s*from\s*'\.\/hit-test\.mjs'/);
+  assert.ok(hitImport, 'document.mjs still imports readViewportSize from ./hit-test.mjs');
+  assert.equal(hitImport[1].includes('collectHitElementsAtPoint'), false, 'document.mjs must not import the JS hit oracle collector');
 });

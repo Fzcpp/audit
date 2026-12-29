@@ -18,13 +18,15 @@
  *     explicit `memory` argument must be the same object),
  *   - unified-core surfaces (an explicit `core` / `unifiedCore` wrapper, or
  *     `air_core_*` probes / extra `air_layout_*` `air_style_*` `fs_*`
- *     namespaces on the exports object) require `air_core_abi_version()` === 1
- *     and a valid `air_core_capabilities()` mask: reserved bit 0 clear, no bits
- *     outside the known mask, RENDER bit (bit 3) set.
+ *     namespaces on the exports object) require `air_core_abi_version()` === 2
+ *     (M233: legacy ABI 1 stays accepted) and a valid
+ *     `air_core_capabilities()` mask: reserved bit 0 clear, no bits outside
+ *     the known mask, RENDER bit (bit 3) set.
  *
- * Capability bits mirror the P6 core router contract: bit0 reserved, bit1
+ * Capability bits mirror the P6 core ABI v2 contract: bit0 reserved, bit1
  * LAYOUT, bit2 STYLE, bit3 RENDER, bit4 FONT, bit5 SHARED_MEMORY, bit6
- * ZERO_COPY_ARENA (`AIR_CORE_KNOWN_CAPABILITIES` = 0b1111110).
+ * ZERO_COPY_ARENA, bit7 TEXT, bit8 HIT_TEST, bit9 SVG, bit10 ANIM, bit11
+ * RENDER_EXT (`AIR_CORE_KNOWN_CAPABILITIES` = 0xffe).
  *
  * This module (and its bridge import) is intentionally kept out of
  * `runtime.mjs`'s static import graph so the wx shared engine bundle does not
@@ -62,7 +64,8 @@ import {
 export { RENDER_PLAN_BRIDGE_ERROR, RenderPlanBridgeError };
 
 export const RENDER_PLAN_KERNEL_ABI_VERSION = RENDER_PLAN_BRIDGE_ABI_VERSION;
-export const AIR_CORE_ABI_VERSION = 1;
+export const AIR_CORE_ABI_VERSION = 2;
+export const AIR_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2]);
 export const AIR_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1,
   LAYOUT: 2,
@@ -72,7 +75,7 @@ export const AIR_CORE_CAPABILITY = Object.freeze({
   SHARED_MEMORY: 32,
   ZERO_COPY_ARENA: 64,
 });
-export const AIR_CORE_KNOWN_CAPABILITIES = 0b1111110;
+export const AIR_CORE_KNOWN_CAPABILITIES = 0xffe;
 export const RENDER_PLAN_KERNEL_REQUIRED_EXPORTS = RENDER_PLAN_BRIDGE_REQUIRED_FUNCTIONS;
 export const RENDER_PLAN_KERNEL_STRIDES = Object.freeze({
   itemFloats: ITEM_STRIDE_FLOATS,
@@ -769,11 +772,12 @@ function validateUnifiedCoreSurface(exportsObj, explicitCore, probes) {
       { probe: 'air_core_abi_version', cause: error },
     );
   }
-  if (typeof coreAbi !== 'number' || !Number.isInteger(coreAbi) || coreAbi !== AIR_CORE_ABI_VERSION) {
+  if (typeof coreAbi !== 'number' || !Number.isInteger(coreAbi)
+    || AIR_CORE_SUPPORTED_ABI_VERSIONS.indexOf(coreAbi) === -1) {
     throw kernelError(
-      `render-plan kernel core ABI version ${String(coreAbi)} is unsupported (expected ${AIR_CORE_ABI_VERSION})`,
+      `render-plan kernel core ABI version ${String(coreAbi)} is unsupported (expected ${AIR_CORE_SUPPORTED_ABI_VERSIONS.join(' or ')})`,
       RENDER_PLAN_KERNEL_ERROR.CORE_ABI_VERSION_MISMATCH,
-      { abiVersion: coreAbi, expected: AIR_CORE_ABI_VERSION },
+      { abiVersion: coreAbi, expected: AIR_CORE_ABI_VERSION, supported: AIR_CORE_SUPPORTED_ABI_VERSIONS },
     );
   }
   let mask;

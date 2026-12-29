@@ -147,13 +147,15 @@ export const RUST_LAYOUT_SOURCE = 'wasm';
 export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
 
 const V2_VERSION = 2;
-// Unified persistent core contract (crates/audit-core, ADR-030):
-// `air_core_abi_version() -> 1`, `air_core_capabilities() -> u32` bitmask with
-// the layout namespace bit set (reserved bit 0 = 0, known bits 1..6; mirrors
-// src/air-kernel-core/capability-router.mjs CORE_CAP / CORE_KNOWN_MASK).
+// Unified persistent core contract (crates/audit-core, ADR-030 / ABI v2 §10):
+// `air_core_abi_version() -> 1|2` (M233: ABI v2 core handles accepted),
+// `air_core_capabilities() -> u32` bitmask with the layout namespace bit set
+// (reserved bit 0 = 0, known bits 1..11 = 0xffe; v1 0x7e handles stay a valid
+// subset). Mirrors src/air-kernel-core/capability-router.mjs.
+const CORE_ABI_VERSIONS = Object.freeze([1, 2]);
 const CORE_ABI_VERSION = 1;
 const CORE_CAP_LAYOUT = 1 << 1;
-const CORE_KNOWN_MASK = 0x7e;
+const CORE_KNOWN_MASK = 0xffe;
 const CORE_ABI_EXPORT = 'air_core_abi_version';
 const CORE_CAP_EXPORT = 'air_core_capabilities';
 const HEADER_FULL = 1;
@@ -867,11 +869,12 @@ function validateUnifiedCoreBinding(exportsObj, wrapperCapabilities) {
         { stage: 'init', cause: err },
       );
     }
-    if (typeof coreVersion !== 'number' || !Number.isInteger(coreVersion) || (coreVersion >>> 0) !== CORE_ABI_VERSION) {
+    if (typeof coreVersion !== 'number' || !Number.isInteger(coreVersion)
+      || CORE_ABI_VERSIONS.indexOf(coreVersion >>> 0) === -1) {
       throw new RustLayoutError(
-        `rust-layout: unsupported air_core ABI version ${String(coreVersion)} (expected ${CORE_ABI_VERSION})`,
+        `rust-layout: unsupported air_core ABI version ${String(coreVersion)} (expected ${CORE_ABI_VERSIONS.join(' or ')})`,
         'AIR_LAYOUT_CORE_ABI_VERSION',
-        { stage: 'init', expected: CORE_ABI_VERSION, actual: coreVersion },
+        { stage: 'init', expected: CORE_ABI_VERSION, supported: CORE_ABI_VERSIONS, actual: coreVersion },
       );
     }
     let rawMask;

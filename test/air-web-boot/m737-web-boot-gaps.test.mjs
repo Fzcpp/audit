@@ -34,7 +34,7 @@ import {
   createStubAssemblyFactory,
   utf8Bytes,
 } from './helpers.mjs';
-import { createAirGameBoot } from './helpers.mjs';
+import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 
 const BASE = 'https://games.test/game/index.html';
 const DOM_HTML = '<html><body><div id="menu" style="position:fixed;inset:0">MENU</div><script>setup</script></body></html>';
@@ -316,6 +316,7 @@ test('m737 G2: svg.renderPlanSupported stays false and M711-decoded SVG reaches 
       mode: 'webgl2',
       virtualTime: 0,
       evaluator: createRecordingEvaluator().evaluate,
+      coreWasm: readCoreWasm(),
       deps: { createAssembly: stub },
     },
   });

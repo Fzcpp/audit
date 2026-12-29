@@ -88,7 +88,8 @@ export const RENDER_PLAN_BRIDGE_ABI_VERSION = 3;
 /** Canonical 64 MiB `audit-arena` total cap for the shared Render input slot. */
 export const RENDER_PLAN_STAGING_MAX_BYTES = 64 * 1024 * 1024;
 
-export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION = 1;
+export const RENDER_PLAN_BRIDGE_CORE_ABI_VERSION = 2;
+export const RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS = Object.freeze([1, 2]);
 export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY = Object.freeze({
   RESERVED: 1,
   LAYOUT: 2,
@@ -98,7 +99,7 @@ export const RENDER_PLAN_BRIDGE_CORE_CAPABILITY = Object.freeze({
   SHARED_MEMORY: 32,
   ZERO_COPY_ARENA: 64,
 });
-export const RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES = 0b1111110;
+export const RENDER_PLAN_BRIDGE_CORE_KNOWN_CAPABILITIES = 0xffe;
 
 export const ITEM_STRIDE_FLOATS = 72;
 export const ITEM_MATRIX_STRIDE_FLOATS = 8;
@@ -1094,11 +1095,11 @@ function validateRenderPlanCoreContract(exportsObj, surface, wrapperCapabilities
   }
   if (typeof abiVersion !== 'number'
     || !Number.isInteger(abiVersion)
-    || abiVersion !== RENDER_PLAN_BRIDGE_CORE_ABI_VERSION) {
+    || RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS.indexOf(abiVersion) === -1) {
     throw new RenderPlanBridgeError(
-      `render-plan unified-core ABI version ${String(abiVersion)} is unsupported (expected ${RENDER_PLAN_BRIDGE_CORE_ABI_VERSION})`,
+      `render-plan unified-core ABI version ${String(abiVersion)} is unsupported (expected ${RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS.join(' or ')})`,
       RENDER_PLAN_BRIDGE_ERROR.CORE_ABI_VERSION_MISMATCH,
-      { abiVersion, expected: RENDER_PLAN_BRIDGE_CORE_ABI_VERSION },
+      { abiVersion, expected: RENDER_PLAN_BRIDGE_CORE_ABI_VERSION, supported: RENDER_PLAN_BRIDGE_CORE_SUPPORTED_ABI_VERSIONS },
     );
   }
   let rawMask;

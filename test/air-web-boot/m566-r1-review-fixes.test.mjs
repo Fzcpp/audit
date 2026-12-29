@@ -7,6 +7,7 @@ import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
 import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
 import { StyleResolver } from '../../src/air-style/index.mjs';
 import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import { loadCoreWasm } from '../../src/air-kernel-core/core-loader.mjs';
 import {
   createFakeEnv,
   createMockGL2,
@@ -15,7 +16,7 @@ import {
   readFontShaperWasm,
   utf8Bytes,
 } from './helpers.mjs';
-import { createAirGameBoot } from './helpers.mjs';
+import { createAirGameBoot, readCoreWasm } from './helpers.mjs';
 
 const WASM = readFontShaperWasm();
 const BASE = 'https://games.test/game/index.html';
@@ -58,6 +59,7 @@ function createStubBoot(options = {}) {
       html: options.html,
       mode: options.mode,
       evaluator: options.evaluator || createRecordingEvaluator().evaluate,
+      coreWasm: readCoreWasm(),
       ...(options.bootOptions || {}),
       deps: { createAssembly: stub, ...(options.deps || {}) },
     },
@@ -129,7 +131,8 @@ test('m566 r1 P2-1: createSvgResolverBridge resolves the same-tree node through 
   assert.equal(cached.effective.get('fill'), '#00ff00');
   assert.equal(bridge._rules.length, 0, 'normal cascade rules are filtered out of the reset scan (no reset keywords)');
 
-  const markup = serializeSvgNode(svg, { resolveStyle: bridge });
+  const svgCore = loadCoreWasm({ wasmBytes: readCoreWasm(), abi: 2 });
+  const markup = serializeSvgNode(svg, { resolveStyle: bridge, svgCore });
   assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
   assert.match(markup, /<path[^>]*fill="#00ff00"/);
   assert.match(markup, /<path[^>]*color="rgb\(10, 20, 30\)"/);
