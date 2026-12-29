@@ -8,6 +8,11 @@
 use std::cell::RefCell;
 
 use audit_arena::{capacity, stage_ensure, ARENA_MAX_BYTES, RENDER_SLOT};
+#[cfg(feature = "abi-v3")]
+use audit_arena::handoff::{
+    self, SegmentError, KIND_LAYOUT_CHILDREN, KIND_LAYOUT_TREE_LINKS, KIND_STYLE_ROWS,
+    KIND_STYLE_UST1,
+};
 
 use crate::session::RenderSession;
 use crate::{
@@ -26,6 +31,11 @@ thread_local! {
 /// cap return null instead of attempting an unbounded allocation and leave the
 /// Render slot layout, capacities and cursors unchanged.
 pub const MAX_STAGE_BYTES: u64 = ARENA_MAX_BYTES as u64;
+
+/// Maximum row count of a `STYLE_ROWS` handoff segment: 64 MiB / 512 B
+/// (M218 I1). One 512-byte `StyleRecord` v2 row is 128 u32 words.
+#[cfg(feature = "abi-v3")]
+pub const MAX_STYLE_SEGMENT_ROWS: usize = 131_072;
 
 /// Touch the thread-local session table so an embedding `core_embed::init`
 /// call initializes it on the current thread without allocating or clearing
@@ -120,6 +130,83 @@ unsafe fn copy_u32_words(ptr: *const u32, count: usize, cap_words: usize) -> Res
     }
     let slice = std::slice::from_raw_parts(ptr, count);
     Ok(slice.to_vec())
+}
+
+/// Stable `handoff-*` protocol error string for a handoff segment error
+/// (M237 §1.3 render mapping). All handoff failures return
+/// `STATUS_PROTOCOL_ERROR` with this diagnostic in `protocol_error`.
+#[cfg(feature = "abi-v3")]
+fn handoff_protocol_error(err: SegmentError) -> &'static str {
+    match err {
+        SegmentError::Ok => "",
+        SegmentError::InvalidId => "handoff-invalid-id",
+        SegmentError::KindMismatch => "handoff-kind",
+        SegmentError::LenMismatch => "handoff-len",
+        SegmentError::Misaligned => "handoff-misaligned",
+        SegmentError::StaleGeneration | SegmentError::StaleEpoch => "handoff-stale",
+        SegmentError::TableFullOrOom => "handoff-capacity",
+        SegmentError::InvalidOwner => "handoff-owner",
+        SegmentError::InvalidArgument => "handoff-argument",
+        SegmentError::Unsupported => "handoff-unsupported",
+    }
+}
+
+/// Record a handoff protocol failure on the session (`protocol_error` only;
+/// staged inputs and previous outputs stay untouched) and return
+/// `STATUS_PROTOCOL_ERROR`.
+#[cfg(feature = "abi-v3")]
+fn fail_handoff(session: &mut RenderSession, code: &'static str) -> u32 {
+    session.protocol_error = code;
+    crate::STATUS_PROTOCOL_ERROR
+}
+
+/// Resolve a live handoff segment of `kind` to borrowed `u32` words.
+///
+/// Validation order: live id / staleness (`desc`), kind, byte length aligned
+/// to `stride_bytes`, unit count `<= max_units`, then `handoff::resolve` with
+/// the descriptor length and required align 4 (validates the descriptor
+/// alignment and pointer alignment). The returned slice borrows the producer
+/// buffer and is only valid inside the calling export (the consumer copies
+/// once into its session); zero-length segments yield `&[]` without touching
+/// the pointer. On any failure the session `protocol_error` is set to the
+/// matching `handoff-*` / capacity / length code and no other state changes.
+#[cfg(feature = "abi-v3")]
+fn borrow_segment_words<'a>(
+    session: &mut RenderSession,
+    segment_id: u32,
+    kind: u32,
+    stride_bytes: u32,
+    max_units: usize,
+) -> Result<&'a [u32], u32> {
+    let desc = match handoff::desc(segment_id) {
+        Ok(desc) => desc,
+        Err(err) => return Err(fail_handoff(session, handoff_protocol_error(err))),
+    };
+    if desc.kind != kind {
+        return Err(fail_handoff(session, "handoff-kind"));
+    }
+    if stride_bytes == 0 || desc.len % stride_bytes != 0 {
+        return Err(fail_handoff(session, "handoff-len"));
+    }
+    if desc.len as u64 / stride_bytes as u64 > max_units as u64 {
+        return Err(fail_handoff(session, "handoff-capacity"));
+    }
+    let bytes = match handoff::resolve(segment_id, kind, desc.len, 4) {
+        Ok(bytes) => bytes,
+        Err(err) => return Err(fail_handoff(session, handoff_protocol_error(err))),
+    };
+    if bytes.is_empty() {
+        return Ok(&[]);
+    }
+    // SAFETY: `handoff::resolve` validated a non-null 4-byte-aligned pointer
+    // (required align 4) and `desc.len` is a non-zero multiple of
+    // `stride_bytes` (a multiple of 4), so the byte slice is a valid `&[u32]`
+    // and the borrow is call-scoped (copied into the session before return).
+    let (prefix, words, suffix) = unsafe { bytes.align_to::<u32>() };
+    if !prefix.is_empty() || !suffix.is_empty() {
+        return Err(fail_handoff(session, "handoff-misaligned"));
+    }
+    Ok(words)
 }
 
 #[no_mangle]
@@ -675,4 +762,113 @@ pub extern "C" fn air_render_text_shadow_ptr(handle: u32) -> *const f32 {
             None => std::ptr::null(),
         }
     })
+}
+
+// ---- Render ABI v3 handoff segment consumers (M237 §3.3, M243) ----
+//
+// Compiled only under Cargo feature `abi-v3 = ["abi-v2"]` (default off): the
+// v1 (43 functions / 46 exports) and abi-v2 (52 functions / 55 exports)
+// artifacts stay unchanged. Each export resolves one or two live
+// `audit-arena` handoff segments and copies the borrowed words once into the
+// session; handoff failures map to `STATUS_PROTOCOL_ERROR` with a `handoff-*`
+// diagnostic and leave staged inputs + outputs untouched.
+
+/// Resolve a `STYLE_ROWS` segment (`kind 1`, 512-byte rows, align 4, rows
+/// <= 131072) and replace the session style rows with a single copy (no
+/// staging `Vec`). Handles: `STATUS_OK` / `STATUS_PROTOCOL_ERROR` (with
+/// `handoff-*` protocol error) / `STATUS_INVALID_HANDLE`. Failure leaves the
+/// previous styles and every output untouched.
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+pub extern "C" fn air_render_set_styles_from_segment(handle: u32, segment_id: u32) -> u32 {
+    match with_session(handle, |s| {
+        let words = match borrow_segment_words(
+            s,
+            segment_id,
+            KIND_STYLE_ROWS,
+            (STYLE_STRIDE_U32 * core::mem::size_of::<u32>()) as u32,
+            MAX_STYLE_SEGMENT_ROWS,
+        ) {
+            Ok(words) => words,
+            Err(status) => return status,
+        };
+        let status = s.set_styles_from_slice(words);
+        if status == crate::STATUS_OK {
+            s.protocol_error = "";
+        }
+        status
+    }) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+/// Resolve a `STYLE_UST1` segment (`kind 2`, non-canonical UST1 v1 stream
+/// words, len%4==0, align 4, words <= `MAX_SIDE_TABLE_WORDS`) and stage it
+/// through the existing `abi-v2` `RenderSession::set_side_tables` consumer
+/// (canonical/empty/malformed streams stay atomic with the `ust1-*`
+/// diagnostics; handoff failures report `handoff-*`).
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+pub extern "C" fn air_render_set_side_tables_from_segment(handle: u32, segment_id: u32) -> u32 {
+    match with_session(handle, |s| {
+        let words = match borrow_segment_words(
+            s,
+            segment_id,
+            KIND_STYLE_UST1,
+            core::mem::size_of::<u32>() as u32,
+            crate::side_tables::MAX_SIDE_TABLE_WORDS,
+        ) {
+            Ok(words) => words,
+            Err(status) => return status,
+        };
+        s.set_side_tables(words)
+    }) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
+}
+
+/// Resolve a `LAYOUT_TREE_LINKS` segment (`kind 11`, 48-byte = 12-u32 node
+/// rows, align 4, rows <= `MAX_NODES`) and a `LAYOUT_CHILDREN` segment
+/// (`kind 12`, u32 CSR words, align 4, children <= `MAX_CHILDREN`) and copy
+/// both once into the session tree. Either segment failing leaves the
+/// previous nodes/children and every output untouched.
+#[cfg(feature = "abi-v3")]
+#[no_mangle]
+pub extern "C" fn air_render_set_tree_from_segments(
+    handle: u32,
+    nodes_segment_id: u32,
+    children_segment_id: u32,
+) -> u32 {
+    match with_session(handle, |s| {
+        let nodes = match borrow_segment_words(
+            s,
+            nodes_segment_id,
+            KIND_LAYOUT_TREE_LINKS,
+            (NODE_STRIDE_U32 * core::mem::size_of::<u32>()) as u32,
+            crate::session::MAX_NODES,
+        ) {
+            Ok(words) => words,
+            Err(status) => return status,
+        };
+        let children = match borrow_segment_words(
+            s,
+            children_segment_id,
+            KIND_LAYOUT_CHILDREN,
+            core::mem::size_of::<u32>() as u32,
+            crate::session::MAX_CHILDREN,
+        ) {
+            Ok(words) => words,
+            Err(status) => return status,
+        };
+        let status = s.set_tree(nodes, children);
+        if status == crate::STATUS_OK {
+            s.protocol_error = "";
+        }
+        status
+    }) {
+        Some(status) => status,
+        None => STATUS_INVALID_HANDLE,
+    }
 }

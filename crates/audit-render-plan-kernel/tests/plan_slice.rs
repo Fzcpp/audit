@@ -266,10 +266,32 @@ fn style_decode_defaults_and_paint_words() {
     let style = decode_style(&hidden).unwrap();
     assert!(style.overflow_x_clips && style.overflow_y_clips);
 
-    // schema rev != 0 and reserved word non-zero are protocol errors
+    // schema rev / reserved words: rev 0 requires words 120..127 zero; rev 1
+    // (words 120..125 payload) is accepted only under Cargo feature `abi-v3`;
+    // rev >= 2 and rev1 reserved words 126/127 stay protocol errors.
     let mut bad = style_row();
     bad[0] = 1;
+    #[cfg(not(feature = "abi-v3"))]
     assert_eq!(decode_style(&bad), Err(StyleError::Protocol));
+    #[cfg(feature = "abi-v3")]
+    {
+        assert!(decode_style(&bad).is_ok(), "rev1 accepted under abi-v3");
+        let mut rev2 = style_row();
+        rev2[0] = 2;
+        assert_eq!(decode_style(&rev2), Err(StyleError::Protocol));
+        for w in 120..126 {
+            let mut rev1 = style_row();
+            rev1[0] = 1;
+            rev1[w] = 7;
+            assert!(decode_style(&rev1).is_ok(), "rev1 payload word {w}");
+        }
+        for w in [126usize, 127] {
+            let mut rev1 = style_row();
+            rev1[0] = 1;
+            rev1[w] = 1;
+            assert_eq!(decode_style(&rev1), Err(StyleError::Protocol), "rev1 reserved word {w}");
+        }
+    }
     let mut bad = style_row();
     bad[120] = 1;
     assert_eq!(decode_style(&bad), Err(StyleError::Protocol));

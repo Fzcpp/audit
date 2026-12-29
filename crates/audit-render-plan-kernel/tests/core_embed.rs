@@ -130,7 +130,7 @@ fn metadata_describes_46_export_abi_contract() {
         assert_eq!(core_embed::WASM_EXPORT_COUNT, 46);
         assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
     }
-    #[cfg(feature = "abi-v2")]
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
     {
         assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 52);
         assert_eq!(core_embed::WASM_EXPORT_COUNT, 55);
@@ -158,6 +158,40 @@ fn metadata_describes_46_export_abi_contract() {
             );
         }
         // Every v1 export stays present in the v2 list.
+        for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
+            assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
+        }
+    }
+    #[cfg(feature = "abi-v3")]
+    {
+        assert_eq!(core_embed::EXPORT_FUNCTION_COUNT, 55);
+        assert_eq!(core_embed::WASM_EXPORT_COUNT, 58);
+        assert_eq!(core_embed::V1_EXPORT_FUNCTION_NAMES.len(), 43);
+        // The 9 abi-v2 additive exports plus the 3 M243 handoff consumers.
+        for added in [
+            "air_render_set_side_tables",
+            "air_render_clip_table_len",
+            "air_render_clip_table_ptr",
+            "air_render_clip_table_width",
+            "air_render_clip_table_height",
+            "air_render_draw_item_count",
+            "air_render_draw_items_ptr",
+            "air_render_text_shadow_count",
+            "air_render_text_shadow_ptr",
+            "air_render_set_side_tables_from_segment",
+            "air_render_set_styles_from_segment",
+            "air_render_set_tree_from_segments",
+        ] {
+            assert!(
+                core_embed::EXPORT_FUNCTION_NAMES.contains(&added),
+                "missing abi-v3 export {added}"
+            );
+            assert!(
+                !core_embed::V1_EXPORT_FUNCTION_NAMES.contains(&added),
+                "{added} must not be part of the v1 export list"
+            );
+        }
+        // Every v1 export stays present in the v3 list.
         for name in core_embed::V1_EXPORT_FUNCTION_NAMES {
             assert!(core_embed::EXPORT_FUNCTION_NAMES.contains(&name));
         }
@@ -214,7 +248,8 @@ fn committed_wasm_matches_embed_contract() {
     let shape = parse_wasm(&bytes);
 
     // The committed standalone artifact is the v1 (feature off) build: 43
-    // function exports / 46 total exports, also while testing with abi-v2 on.
+    // function exports / 46 total exports, also while testing with abi-v2 /
+    // abi-v3 on.
     #[cfg(not(feature = "abi-v2"))]
     let expected_names: Vec<&str> = core_embed::EXPORT_FUNCTION_NAMES.to_vec();
     #[cfg(feature = "abi-v2")]
@@ -291,10 +326,13 @@ fn source_has_no_extra_no_mangle_exports() {
         }
     }
     // Source text always declares the 43 v1 exports plus the 9 `abi-v2`
-    // gated exports; only the active build compiles the latter in.
+    // gated exports plus the 3 `abi-v3` gated exports; only the active build
+    // compiles the gated ones in.
     #[cfg(not(feature = "abi-v2"))]
-    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9);
-    #[cfg(feature = "abi-v2")]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 9 + 3);
+    #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
+    assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT + 3);
+    #[cfg(feature = "abi-v3")]
     assert_eq!(total_no_mangle, core_embed::EXPORT_FUNCTION_COUNT);
 }
 
@@ -335,6 +373,21 @@ fn export_symbols_table_matches_names_and_addresses() {
         by_name("air_render_set_transforms"),
         wasm_abi::air_render_set_transforms as *const () as usize
     );
+    #[cfg(feature = "abi-v3")]
+    {
+        assert_eq!(
+            by_name("air_render_set_styles_from_segment"),
+            wasm_abi::air_render_set_styles_from_segment as *const () as usize
+        );
+        assert_eq!(
+            by_name("air_render_set_side_tables_from_segment"),
+            wasm_abi::air_render_set_side_tables_from_segment as *const () as usize
+        );
+        assert_eq!(
+            by_name("air_render_set_tree_from_segments"),
+            wasm_abi::air_render_set_tree_from_segments as *const () as usize
+        );
+    }
 }
 
 #[test]

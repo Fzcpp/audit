@@ -41,6 +41,14 @@ pub const WORD_TRANSFORM_REF: usize = 110;
 pub const WORD_SIDE_REF_UNSUPPORTED_FIRST: usize = 109;
 pub const WORD_SIDE_REF_LAST: usize = 119;
 pub const WORD_RESERVED_FIRST: usize = 120;
+/// StyleRecord v2 schema rev 0 (legacy) / rev 1 (M112 extension words
+/// 120..125). Rev 1 is accepted only under Cargo feature `abi-v3`; v1/v2
+/// artifacts keep rejecting any rev non-zero record byte-identically.
+pub const SCHEMA_REV_0: u32 = 0;
+pub const SCHEMA_REV_1: u32 = 1;
+/// First word after the rev1 extension payload (words 120..125) that stays
+/// reserved and must be zero in rev 0 and rev 1 records.
+pub const WORD_RESERVED_REV1_FIRST: usize = 126;
 
 pub const UNIT_UNSET: u32 = 0;
 pub const UNIT_PX: u32 = 1;
@@ -150,14 +158,19 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
     if row.len() < STYLE_V2_STRIDE_WORDS {
         return Err(StyleError::Protocol);
     }
-    if row[WORD_SCHEMA_REV] != 0 {
-        return Err(StyleError::Protocol);
-    }
-    for &word in &row[WORD_RESERVED_FIRST..STYLE_V2_STRIDE_WORDS] {
-        if word != 0 {
+    #[cfg(not(feature = "abi-v3"))]
+    {
+        if row[WORD_SCHEMA_REV] != 0 {
             return Err(StyleError::Protocol);
         }
+        for &word in &row[WORD_RESERVED_FIRST..STYLE_V2_STRIDE_WORDS] {
+            if word != 0 {
+                return Err(StyleError::Protocol);
+            }
+        }
     }
+    #[cfg(feature = "abi-v3")]
+    validate_schema_and_reserved(row)?;
 
     let display_code = decode_enum(row, WORD_DISPLAY, 14)?;
     let display_none = display_code == DISPLAY_NONE_CODE;
@@ -322,7 +335,12 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
 /// JS calls `getStyle(child)` on every child (including `display:none` and
 /// text nodes) before pruning.
 pub fn decode_z_index(row: &[u32]) -> Result<i32, StyleError> {
+    #[cfg(not(feature = "abi-v3"))]
     if row.len() < STYLE_V2_STRIDE_WORDS || row[WORD_SCHEMA_REV] != 0 {
+        return Err(StyleError::Protocol);
+    }
+    #[cfg(feature = "abi-v3")]
+    if row.len() < STYLE_V2_STRIDE_WORDS || !schema_rev_supported(row[WORD_SCHEMA_REV]) {
         return Err(StyleError::Protocol);
     }
     match row[WORD_Z_INDEX_KIND] {
@@ -330,4 +348,38 @@ pub fn decode_z_index(row: &[u32]) -> Result<i32, StyleError> {
         1 => Ok(row[WORD_Z_INDEX_VALUE] as i32),
         _ => Err(StyleError::Unsupported(crate::FEATURE_UNKNOWN_ENUM)),
     }
+}
+
+/// Under `abi-v3` (M243) schema rev 0 keeps the legacy reserved-word rule
+/// (all of words 120..127 zero) and rev 1 accepts the M112 extension payload
+/// in words 120..125 while still requiring reserved words 126/127 to be
+/// zero (matching `crates/audit-style-kernel/src/rev1.rs`). Rev >= 2 fails
+/// closed as a protocol error; rev1 payload words are not consumed by the
+/// render slice (no silent reinterpretation).
+#[cfg(feature = "abi-v3")]
+fn validate_schema_and_reserved(row: &[u32]) -> Result<(), StyleError> {
+    match row[WORD_SCHEMA_REV] {
+        SCHEMA_REV_0 => {
+            for &word in &row[WORD_RESERVED_FIRST..STYLE_V2_STRIDE_WORDS] {
+                if word != 0 {
+                    return Err(StyleError::Protocol);
+                }
+            }
+            Ok(())
+        }
+        SCHEMA_REV_1 => {
+            for &word in &row[WORD_RESERVED_REV1_FIRST..STYLE_V2_STRIDE_WORDS] {
+                if word != 0 {
+                    return Err(StyleError::Protocol);
+                }
+            }
+            Ok(())
+        }
+        _ => Err(StyleError::Protocol),
+    }
+}
+
+#[cfg(feature = "abi-v3")]
+fn schema_rev_supported(rev: u32) -> bool {
+    rev == SCHEMA_REV_0 || rev == SCHEMA_REV_1
 }
