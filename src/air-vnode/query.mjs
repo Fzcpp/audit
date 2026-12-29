@@ -26,6 +26,26 @@
  */
 import { parseClassList, isAncestorFieldsetDisabled, tagUpperMatches } from './helpers.mjs';
 
+// Shadow gates for the _attrs fast reads (M82 round 3): prototype method
+// identities captured lazily on the first VNode-shaped element seen (null
+// until then; identity proves no own shadow on getAttribute/hasAttribute).
+let ElementProtoGetAttribute = null;
+let ElementProtoHasAttribute = null;
+function attrProtoOf(el) {
+  const proto = Object.getPrototypeOf(el);
+  if (proto && ElementProtoGetAttribute === null) {
+    try {
+      const ga = proto.getAttribute;
+      const ha = proto.hasAttribute;
+      if (typeof ga === 'function' && typeof ha === 'function') {
+        ElementProtoGetAttribute = ga;
+        ElementProtoHasAttribute = ha;
+      }
+    } catch { /* exotic prototype: fast reads stay disabled */ }
+  }
+  return null;
+}
+
 export class SelectorSyntaxError extends TypeError {
   constructor(message, selector) {
     super(message);
@@ -37,10 +57,45 @@ export class SelectorSyntaxError extends TypeError {
 
 function isElement(n) { return !!(n && n.nodeType === 1); }
 function readAttr(el, name) {
+  // M82 round 3: VElement fast read (_attrs) behind the getAttribute shadow
+  // gate (prototype identity, same family as tagUpperMatches). Shadowed /
+  // false nodes keep the public getAttribute path verbatim.
+  const attrs = el && el._attrs;
+  if (attrs && typeof attrs.get === 'function') {
+    if (ElementProtoGetAttribute === null) attrProtoOf(el);
+    if (el.getAttribute === ElementProtoGetAttribute) {
+      const key = typeof el._attrKey === 'function' ? el._attrKey(name) : String(name);
+      const v = attrs.get(key);
+      return v === undefined ? null : v;
+    }
+  }
   if (typeof el.getAttribute === 'function') return el.getAttribute(name);
   return null;
 }
+/**
+ * Shadow-gated `_attrs.has` fast read for external predicates (M82 r3):
+ * returns true when `el` may be answered from `_attrs` directly, i.e. `_attrs`
+ * exposes `has` and `el.hasAttribute` is still the captured prototype method
+ * (no own shadow). False elements keep the public `hasAttribute` path.
+ * Exported so document.mjs links/anchors share the same gate as hasAttr —
+ * an own `hasAttribute` shadow used to be honoured by those getters.
+ */
+export function hasAttrFastOk(el) {
+  const attrs = el && el._attrs;
+  if (!attrs || typeof attrs.has !== 'function') return false;
+  if (ElementProtoHasAttribute === null) attrProtoOf(el);
+  return el.hasAttribute === ElementProtoHasAttribute;
+}
 function hasAttr(el, name) {
+  // M82 round 3: same VElement fast read + shadow gate as readAttr.
+  const attrs = el && el._attrs;
+  if (attrs && typeof attrs.has === 'function') {
+    if (ElementProtoHasAttribute === null) attrProtoOf(el);
+    if (el.hasAttribute === ElementProtoHasAttribute) {
+      const key = typeof el._attrKey === 'function' ? el._attrKey(name) : String(name);
+      return attrs.has(key);
+    }
+  }
   if (typeof el.hasAttribute === 'function') return el.hasAttribute(name);
   return readAttr(el, name) !== null;
 }
@@ -526,7 +581,7 @@ function sameTypeSiblings(el) {
   const out = [];
   for (let i = 0; i < kids.length; i++) {
     const s = kids[i];
-    if (s.nodeType === 1 && String(s.tagName || '').toUpperCase() === tag) out.push(s);
+    if (s.nodeType === 1 && tagUpperMatches(s, tag)) out.push(s);
   }
   return out;
 }
@@ -558,7 +613,7 @@ function typeIndexOf(el) {
   for (let i = 0; i < kids.length; i++) {
     const c = kids[i];
     if (c === el) return idx;
-    if (c.nodeType === 1 && String(c.tagName || '').toUpperCase() === tag) idx++;
+    if (c.nodeType === 1 && tagUpperMatches(c, tag)) idx++;
   }
   return -1;
 }
@@ -569,7 +624,7 @@ function typeCountOf(el) {
   let n = 0;
   for (let i = 0; i < kids.length; i++) {
     const c = kids[i];
-    if (c.nodeType === 1 && String(c.tagName || '').toUpperCase() === tag) n++;
+    if (c.nodeType === 1 && tagUpperMatches(c, tag)) n++;
   }
   return n;
 }

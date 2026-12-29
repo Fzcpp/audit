@@ -53,10 +53,10 @@
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
 import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs';
-import { queryAll, queryOne, collectElements, collectMatchingElements, makeNodeList } from './query.mjs';
+import { queryAll, queryOne, collectElements, collectMatchingElements, makeNodeList, hasAttrFastOk } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
-import { SVG_NS, compareTreeOrder, parseClassTokenList, tagUpperMatches } from './helpers.mjs';
+import { SVG_NS, compareTreeOrder, classTokensMatch, tagUpperMatches } from './helpers.mjs';
 import { collectHitElementsAtPoint, readViewportSize } from './hit-test.mjs';
 
 /** WebIDL double 转换：Number(v)；抛错的 valueOf/Symbol.toPrimitive 一律降级为 NaN。 */
@@ -458,9 +458,7 @@ export class VirtualDocument extends VNode {
     return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => t === '*' || tagUpperMatches(e, t))); // M63
   }
   getElementsByClassName(cls) {
-    const tokens = parseClassTokenList(cls); // M63
-    if (!tokens.length) return makeNodeList([]);
-    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => { const a = e._cls; if (Array.isArray(a)) { for (const tk of tokens) if (a.indexOf(tk) < 0) return false; return true; } return tokens.every((tk) => e.classList.contains(tk)); }));
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => classTokensMatch(e, cls))); // M82 round 3
   }
   getElementsByName(name) {
     const v = String(name);
@@ -489,10 +487,27 @@ export class VirtualDocument extends VNode {
   get embeds() { return this._elementsByTagList('embed'); }
   get plugins() { return this._elementsByTagList('object'); }
   get links() {
-    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => (e._tagLower === 'a' || e._tagLower === 'area') && typeof e.hasAttribute === 'function' && e.hasAttribute('href'))); // M63
+    // M82 round 3: _attrs 直读（与 getElementsByName 同快路）；hasAttribute
+    // own-shadow 经 query.mjs 的 prototype-identity 闸（hasAttrFastOk）拦截后
+    // 回退公共方法口径（基线 hasAttribute 语义不变），假节点无 _attrs 时同回退（M63）。
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => {
+      if (e._tagLower !== 'a' && e._tagLower !== 'area') return false;
+      if (hasAttrFastOk(e)) {
+        const key = typeof e._attrKey === 'function' ? e._attrKey('href') : 'href';
+        return e._attrs.has(key);
+      }
+      return typeof e.hasAttribute === 'function' && e.hasAttribute('href');
+    })); // M63+M82
   }
   get anchors() {
-    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => e._tagLower === 'a' && typeof e.hasAttribute === 'function' && e.hasAttribute('name'))); // M63
+    return makeNodeList(collectMatchingElements(this.documentElement || this, true, (e) => {
+      if (e._tagLower !== 'a') return false;
+      if (hasAttrFastOk(e)) {
+        const key = typeof e._attrKey === 'function' ? e._attrKey('name') : 'name';
+        return e._attrs.has(key);
+      }
+      return typeof e.hasAttribute === 'function' && e.hasAttribute('name');
+    })); // M63+M82
   }
   get applets() { return this._elementsByTagList('applet'); }
   get scripts() { return this._elementsByTagList('script'); }

@@ -26,11 +26,43 @@ import { canonicalAttrName, canonicalSvgTagName } from './helpers.mjs';
  */
 // Serializers emit NBSP as &nbsp; (HTML fragment serialization), so a
 // parse->serialize->parse round trip preserves U+00A0 and stays byte stable.
+const ESCAPE_TEXT_FIRST_RE = /[&<>\u00a0]/;
 export function escapeText(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\u00a0/g, '&nbsp;');
+  // M82 round 3: native search for the first special (fast no-special path,
+  // byte-identical verdict to the chained-replace oracle), then a single
+  // manual pass from there (each source char emitted once, so &amp; stays
+  // &amp;amp; exactly like the oracle).
+  const str = String(s);
+  const first = str.search(ESCAPE_TEXT_FIRST_RE);
+  if (first < 0) return str;
+  const n = str.length;
+  let out = str.slice(0, first);
+  for (let i = first; i < n; i++) {
+    const c = str[i];
+    if (c === '&') out += '&amp;';
+    else if (c === '<') out += '&lt;';
+    else if (c === '>') out += '&gt;';
+    else if (c === '\u00a0') out += '&nbsp;';
+    else out += c;
+  }
+  return out;
 }
+const ESCAPE_ATTR_FIRST_RE = /[&"\u00a0]/;
 export function escapeAttr(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/\u00a0/g, '&nbsp;');
+  // M82 round 3: same shape as escapeText; oracle = & " NBSP only.
+  const str = String(s);
+  const first = str.search(ESCAPE_ATTR_FIRST_RE);
+  if (first < 0) return str;
+  const n = str.length;
+  let out = str.slice(0, first);
+  for (let i = first; i < n; i++) {
+    const c = str[i];
+    if (c === '&') out += '&amp;';
+    else if (c === '"') out += '&quot;';
+    else if (c === '\u00a0') out += '&nbsp;';
+    else out += c;
+  }
+  return out;
 }
 function entityTable(cpMap) {
   const out = { __proto__: null };
@@ -215,62 +247,101 @@ const LEGACY_NAMED_ENTITIES = entityTable({
 });
 // Longest-first so prefix collisions (..&notit;) resolve like the spec table.
 const LEGACY_NAMES_LONGEST_FIRST = Object.keys(LEGACY_NAMED_ENTITIES).sort((a, b) => b.length - a.length);
+// M82 round 3: legacy lookup by first char. Each bucket keeps longest-first
+// order (the sort above is stable per V8/ES2019, so bucket order = global
+// order restricted to that first char — byte-identical winner selection),
+// and position 1 of every candidate equals the source char by construction.
+const LEGACY_FIRST_CHAR = Object.create(null);
+for (const _ln of LEGACY_NAMES_LONGEST_FIRST) {
+  const _fc = _ln[0];
+  if (!LEGACY_FIRST_CHAR[_fc]) LEGACY_FIRST_CHAR[_fc] = [];
+  LEGACY_FIRST_CHAR[_fc].push(_ln);
+}
 function mapNumericRef(cp) {
   // HTML tokenization: NUL, surrogates and out-of-range -> U+FFFD; C1 -> table.
   if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return '\uFFFD';
   const mapped = cp >= 0x80 && cp <= 0x9f ? (C1_REMAP[cp] ?? cp) : cp;
   try { return String.fromCodePoint(mapped); } catch { return '\uFFFD'; }
 }
+function isDigitCh(c) { return c >= '0' && c <= '9'; }
+function isHexCh(c) { return isDigitCh(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+function isAlphaCh(c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
+function isAlnumCh(c) { return isAlphaCh(c) || isDigitCh(c); }
 export function decodeEntities(input, opts) {
   const s = String(input);
   const inAttribute = !!(opts && opts.inAttribute);
-  // Single linear pass: semicolon forms first, then legacy/numeric-nosemi.
+  // M82 round 3: single linear pass WITHOUT per-& slice/regex allocation.
+  // Order is the oracle's: semicolon numeric, semicolon named (table hit
+  // only), no-semicolon numeric, legacy (longest prefix, attribute-blocked
+  // when followed by [0-9A-Za-z=]). Scans run in place on `s`.
   let out = '';
   let i = 0;
-  while (i < s.length) {
+  const n = s.length;
+  while (i < n) {
     const amp = s.indexOf('&', i);
     if (amp < 0) { out += s.slice(i); break; }
     out += s.slice(i, amp);
-    const rest = s.slice(amp);
-    let m = /^&(#(?:x|X)[0-9a-fA-F]+|#\d+);/.exec(rest);
-    if (m) {
-      const body = m[1];
-      const cp = body[1] === 'x' || body[1] === 'X'
-        ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-      out += mapNumericRef(cp);
-      i = amp + m[0].length;
-      continue;
-    }
-    m = /^&([a-zA-Z][a-zA-Z0-9]*);/.exec(rest);
-    if (m && Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, m[1])) {
-      out += NAMED_ENTITIES[m[1]];
-      i = amp + m[0].length;
-      continue;
-    }
-    // Numeric reference without semicolon (parse error, still consumed).
-    m = /^&(#(?:x|X)[0-9a-fA-F]+|#\d+)/.exec(rest);
-    if (m) {
-      const body = m[1];
-      const cp = body[1] === 'x' || body[1] === 'X'
-        ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-      out += mapNumericRef(cp);
-      i = amp + m[0].length;
-      continue;
-    }
-    // Legacy named reference without semicolon: longest table prefix wins
-    // (pre-sorted, so the first startswith hit is the longest).
-    let matched = null;
-    for (const name of LEGACY_NAMES_LONGEST_FIRST) {
-      if (rest.startsWith(`&${name}`)) { matched = name; break; }
-    }
-    if (matched) {
-      const after = rest[matched.length + 1];
-      const blocked = inAttribute && after !== undefined && /[0-9A-Za-z=]/.test(after);
-      if (!blocked) {
-        out += LEGACY_NAMED_ENTITIES[matched];
-        i = amp + matched.length + 1;
-        continue;
+    const p = amp + 1;
+    if (p >= n) { out += '&'; i = n; break; }
+    const c1 = s[p];
+    // Numeric forms (#[0-9] / #x hex). Semicolon consumed when present.
+    if (c1 === '#') {
+      const q = p + 1;
+      if (q < n && (s[q] === 'x' || s[q] === 'X')) {
+        let r = q + 1;
+        while (r < n && isHexCh(s[r])) r++;
+        if (r > q + 1) {
+          out += mapNumericRef(parseInt(s.slice(q + 1, r), 16));
+          i = s[r] === ';' ? r + 1 : r;
+          continue;
+        }
+      } else {
+        let r = q;
+        while (r < n && isDigitCh(s[r])) r++;
+        if (r > q) {
+          out += mapNumericRef(parseInt(s.slice(q, r), 10));
+          i = s[r] === ';' ? r + 1 : r;
+          continue;
+        }
       }
+      out += '&';
+      i = amp + 1;
+      continue;
+    }
+    if (isAlphaCh(c1)) {
+      // Named with semicolon: greedy alnum run terminated by ';'.
+      let r = p + 1;
+      while (r < n && isAlnumCh(s[r])) r++;
+      if (s[r] === ';') {
+        const name = s.slice(p, r);
+        if (Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, name)) {
+          out += NAMED_ENTITIES[name];
+          i = r + 1;
+          continue;
+        }
+      }
+      // Legacy (no-semicolon): longest table prefix within the bucket of
+      // the first character (bucket built longest-first, M82).
+      const bucket = LEGACY_FIRST_CHAR[c1];
+      let matched = null;
+      if (bucket) {
+        for (let b = 0; b < bucket.length; b++) {
+          const name = bucket[b];
+          if (s.startsWith(name, p)) { matched = name; break; }
+        }
+      }
+      if (matched) {
+        const after = s[p + matched.length];
+        const blocked = inAttribute && after !== undefined && (isAlnumCh(after) || after === '=');
+        if (!blocked) {
+          out += LEGACY_NAMED_ENTITIES[matched];
+          i = p + matched.length;
+          continue;
+        }
+      }
+      out += '&';
+      i = amp + 1;
+      continue;
     }
     out += '&';
     i = amp + 1;
