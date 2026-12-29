@@ -1,0 +1,21 @@
+[package]
+name = "audit-style-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Audit style kernel PoC: native APR1 v1 decode, bucket-indexed selector matching, cascade and StyleRecord v2 emission (prototype, not wired to runtime)"
+
+[workspace]
+
+[lib]
+name = "audit_style_kernel"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

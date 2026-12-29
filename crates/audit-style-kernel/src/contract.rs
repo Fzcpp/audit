@@ -1,0 +1,460 @@
+//! Frozen StyleRecord v2 + v1 contract constants (mirrors
+//! `src/air-contracts/style-record-v2.mjs` and `style-contract.mjs`).
+
+// ---- StyleRecord v2 word indices (STYLE_V2_WORD) ----
+pub const W_SCHEMA_REV: usize = 0;
+pub const W_DISPLAY: usize = 1;
+pub const W_POSITION: usize = 2;
+pub const W_BOX_SIZING: usize = 3;
+pub const W_OVERFLOW: usize = 4;
+pub const W_OVERFLOW_X: usize = 5;
+pub const W_OVERFLOW_Y: usize = 6;
+pub const W_WIDTH_UNIT: usize = 7;
+pub const W_WIDTH_VALUE: usize = 8;
+pub const W_HEIGHT_UNIT: usize = 9;
+pub const W_HEIGHT_VALUE: usize = 10;
+pub const W_MIN_WIDTH_UNIT: usize = 11;
+pub const W_MIN_WIDTH_VALUE: usize = 12;
+pub const W_MAX_WIDTH_UNIT: usize = 13;
+pub const W_MAX_WIDTH_VALUE: usize = 14;
+pub const W_MIN_HEIGHT_UNIT: usize = 15;
+pub const W_MIN_HEIGHT_VALUE: usize = 16;
+pub const W_MAX_HEIGHT_UNIT: usize = 17;
+pub const W_MAX_HEIGHT_VALUE: usize = 18;
+pub const W_MARGIN_TOP_UNIT: usize = 19;
+pub const W_MARGIN_TOP_VALUE: usize = 20;
+pub const W_MARGIN_RIGHT_UNIT: usize = 21;
+pub const W_MARGIN_RIGHT_VALUE: usize = 22;
+pub const W_MARGIN_BOTTOM_UNIT: usize = 23;
+pub const W_MARGIN_BOTTOM_VALUE: usize = 24;
+pub const W_MARGIN_LEFT_UNIT: usize = 25;
+pub const W_MARGIN_LEFT_VALUE: usize = 26;
+pub const W_PADDING_TOP_UNIT: usize = 27;
+pub const W_PADDING_TOP_VALUE: usize = 28;
+pub const W_PADDING_RIGHT_UNIT: usize = 29;
+pub const W_PADDING_RIGHT_VALUE: usize = 30;
+pub const W_PADDING_BOTTOM_UNIT: usize = 31;
+pub const W_PADDING_BOTTOM_VALUE: usize = 32;
+pub const W_PADDING_LEFT_UNIT: usize = 33;
+pub const W_PADDING_LEFT_VALUE: usize = 34;
+pub const W_BORDER_TOP_WIDTH_UNIT: usize = 35;
+pub const W_BORDER_TOP_WIDTH_VALUE: usize = 36;
+pub const W_BORDER_RIGHT_WIDTH_UNIT: usize = 37;
+pub const W_BORDER_RIGHT_WIDTH_VALUE: usize = 38;
+pub const W_BORDER_BOTTOM_WIDTH_UNIT: usize = 39;
+pub const W_BORDER_BOTTOM_WIDTH_VALUE: usize = 40;
+pub const W_BORDER_LEFT_WIDTH_UNIT: usize = 41;
+pub const W_BORDER_LEFT_WIDTH_VALUE: usize = 42;
+pub const W_TOP_UNIT: usize = 43;
+pub const W_TOP_VALUE: usize = 44;
+pub const W_RIGHT_UNIT: usize = 45;
+pub const W_RIGHT_VALUE: usize = 46;
+pub const W_BOTTOM_UNIT: usize = 47;
+pub const W_BOTTOM_VALUE: usize = 48;
+pub const W_LEFT_UNIT: usize = 49;
+pub const W_LEFT_VALUE: usize = 50;
+pub const W_ROW_GAP_UNIT: usize = 51;
+pub const W_ROW_GAP_VALUE: usize = 52;
+pub const W_COLUMN_GAP_UNIT: usize = 53;
+pub const W_COLUMN_GAP_VALUE: usize = 54;
+pub const W_GAP_UNIT: usize = 55;
+pub const W_GAP_VALUE: usize = 56;
+pub const W_FLEX_DIRECTION: usize = 57;
+pub const W_FLEX_WRAP: usize = 58;
+pub const W_FLEX_GROW_KIND: usize = 59;
+pub const W_FLEX_GROW_VALUE: usize = 60;
+pub const W_FLEX_SHRINK_KIND: usize = 61;
+pub const W_FLEX_SHRINK_VALUE: usize = 62;
+pub const W_FLEX_BASIS_UNIT: usize = 63;
+pub const W_FLEX_BASIS_VALUE: usize = 64;
+pub const W_ORDER_KIND: usize = 65;
+pub const W_ORDER_VALUE: usize = 66;
+pub const W_JUSTIFY_CONTENT: usize = 67;
+pub const W_ALIGN_ITEMS: usize = 68;
+pub const W_ALIGN_SELF: usize = 69;
+pub const W_ALIGN_CONTENT: usize = 70;
+pub const W_JUSTIFY_ITEMS: usize = 71;
+pub const W_JUSTIFY_SELF: usize = 72;
+pub const W_ASPECT_RATIO_KIND: usize = 73;
+pub const W_ASPECT_RATIO_VALUE: usize = 74;
+pub const W_FONT_SIZE_KIND: usize = 75;
+pub const W_FONT_SIZE_VALUE: usize = 76;
+pub const W_LINE_HEIGHT_KIND: usize = 77;
+pub const W_LINE_HEIGHT_VALUE: usize = 78;
+pub const W_TEXT_ALIGN: usize = 79;
+pub const W_WHITE_SPACE: usize = 80;
+pub const W_Z_INDEX_KIND: usize = 81;
+pub const W_Z_INDEX_VALUE: usize = 82;
+pub const W_OPACITY_KIND: usize = 83;
+pub const W_OPACITY_VALUE: usize = 84;
+pub const W_VERTICAL_ALIGN: usize = 85;
+
+// Paint / font words.
+pub const W_BORDER_STYLE: usize = 86;
+pub const W_VISIBILITY: usize = 87;
+pub const W_POINTER_EVENTS: usize = 88;
+pub const W_BG_COLOR_R: usize = 89;
+pub const W_BG_COLOR_G: usize = 90;
+pub const W_BG_COLOR_B: usize = 91;
+pub const W_BG_COLOR_A: usize = 92;
+pub const W_COLOR_R: usize = 93;
+pub const W_COLOR_G: usize = 94;
+pub const W_COLOR_B: usize = 95;
+pub const W_COLOR_A: usize = 96;
+pub const W_BORDER_COLOR_R: usize = 97;
+pub const W_BORDER_COLOR_G: usize = 98;
+pub const W_BORDER_COLOR_B: usize = 99;
+pub const W_BORDER_COLOR_A: usize = 100;
+pub const W_RADIUS_TL: usize = 101;
+pub const W_RADIUS_TR: usize = 102;
+pub const W_RADIUS_BR: usize = 103;
+pub const W_RADIUS_BL: usize = 104;
+pub const W_LETTER_SPACING: usize = 105;
+pub const W_FONT_WEIGHT: usize = 106;
+pub const W_TEXT_TRANSFORM: usize = 107;
+
+// Side-table ref words.
+pub const W_GRADIENT_REF: usize = 108;
+pub const W_SHADOW_REF: usize = 109;
+pub const W_TRANSFORM_REF: usize = 110;
+pub const W_CLIP_SHAPE_REF: usize = 111;
+pub const W_FILTER_REF: usize = 112;
+pub const W_BACKDROP_FILTER_REF: usize = 113;
+pub const W_BG_LAYERS_REF: usize = 114;
+pub const W_GRID_TRACKS_REF: usize = 115;
+pub const W_ANIMATION_REF: usize = 116;
+pub const W_TEXT_EXTRAS_REF: usize = 117;
+pub const W_TABLE_STYLE_REF: usize = 118;
+pub const W_IMAGE_REF: usize = 119;
+
+// StyleRecord v2 unit tags (STYLE_V2_UNIT).
+pub const U2_NONE: u32 = 0;
+pub const U2_PX: u32 = 1;
+pub const U2_PERCENT: u32 = 2;
+pub const U2_EM: u32 = 3;
+pub const U2_REM: u32 = 4;
+pub const U2_VW: u32 = 5;
+pub const U2_VH: u32 = 6;
+pub const U2_AUTO: u32 = 7;
+
+pub const KIND_UNSET: u32 = 0;
+pub const KIND_VALUE: u32 = 1;
+pub const LINE_KIND_UNSET: u32 = 0;
+pub const LINE_KIND_UNITLESS: u32 = 1;
+pub const LINE_KIND_PX: u32 = 2;
+pub const LINE_KIND_NORMAL: u32 = 3;
+pub const Z_KIND_UNSET: u32 = 0;
+pub const Z_KIND_INTEGER: u32 = 1;
+pub const Z_KIND_AUTO: u32 = 2;
+
+// ---- Legacy StyleRecord v1 80-word slots (STYLE_U32) ----
+pub const L_DISPLAY: usize = 0;
+pub const L_POSITION: usize = 1;
+pub const L_LEFT_U: usize = 2;
+pub const L_LEFT_V: usize = 3;
+pub const L_TOP_U: usize = 4;
+pub const L_TOP_V: usize = 5;
+pub const L_RIGHT_U: usize = 6;
+pub const L_RIGHT_V: usize = 7;
+pub const L_BOTTOM_U: usize = 8;
+pub const L_BOTTOM_V: usize = 9;
+pub const L_WIDTH_U: usize = 10;
+pub const L_WIDTH_V: usize = 11;
+pub const L_HEIGHT_U: usize = 12;
+pub const L_HEIGHT_V: usize = 13;
+pub const L_MIN_W_U: usize = 14;
+pub const L_MIN_W_V: usize = 15;
+pub const L_MAX_W_U: usize = 16;
+pub const L_MAX_W_V: usize = 17;
+pub const L_MIN_H_U: usize = 18;
+pub const L_MIN_H_V: usize = 19;
+pub const L_MAX_H_U: usize = 20;
+pub const L_MAX_H_V: usize = 21;
+pub const L_BOX_SIZING: usize = 22;
+pub const L_MT: usize = 23;
+pub const L_ML: usize = 24;
+pub const L_MR: usize = 25;
+pub const L_MB: usize = 26;
+pub const L_PT: usize = 27;
+pub const L_PL: usize = 28;
+pub const L_PR: usize = 29;
+pub const L_PB: usize = 30;
+pub const L_BT: usize = 31;
+pub const L_BL: usize = 32;
+pub const L_BR: usize = 33;
+pub const L_BB: usize = 34;
+pub const L_BORDER_STYLE: usize = 35;
+pub const L_BG_COLOR_R: usize = 36;
+pub const L_BG_COLOR_G: usize = 37;
+pub const L_BG_COLOR_B: usize = 38;
+pub const L_BG_COLOR_A: usize = 39;
+pub const L_COLOR_R: usize = 40;
+pub const L_COLOR_G: usize = 41;
+pub const L_COLOR_B: usize = 42;
+pub const L_COLOR_A: usize = 43;
+pub const L_RADIUS_TL: usize = 44;
+pub const L_RADIUS_TR: usize = 45;
+pub const L_RADIUS_BR: usize = 46;
+pub const L_RADIUS_BL: usize = 47;
+pub const L_OPACITY: usize = 48;
+pub const L_Z_INDEX: usize = 49;
+pub const L_OVERFLOW_X: usize = 50;
+pub const L_OVERFLOW_Y: usize = 51;
+pub const L_FLEX_DIR: usize = 52;
+pub const L_FLEX_WRAP: usize = 53;
+pub const L_ALIGN_ITEMS: usize = 54;
+pub const L_JUSTIFY: usize = 55;
+pub const L_FLEX_GROW: usize = 56;
+pub const L_FLEX_SHRINK: usize = 57;
+pub const L_GAP_X: usize = 58;
+pub const L_GAP_Y: usize = 59;
+pub const L_FONT_SIZE: usize = 60;
+pub const L_LINE_HEIGHT: usize = 61;
+pub const L_LETTER_SPACING: usize = 62;
+pub const L_FONT_WEIGHT: usize = 63;
+pub const L_TEXT_ALIGN: usize = 64;
+pub const L_WHITE_SPACE: usize = 65;
+pub const L_TEXT_TRANSFORM: usize = 66;
+pub const L_VISIBILITY: usize = 67;
+pub const L_POINTER_EVENTS: usize = 68;
+pub const L_GRAD_REF: usize = 69;
+pub const L_BG_IMAGE_RES_ID: usize = 70;
+pub const L_BORDER_COLOR_R: usize = 71;
+pub const L_BORDER_COLOR_G: usize = 72;
+pub const L_BORDER_COLOR_B: usize = 73;
+pub const L_BORDER_COLOR_A: usize = 74;
+pub const L_AUX_SHADOW_REF: usize = 75;
+pub const L_TRANSFORM_REF: usize = 76;
+pub const L_BACKDROP_BLUR: usize = 77;
+pub const L_FONT_FAMILY_STR_ID: usize = 78;
+pub const L_FLAGS: usize = 79;
+
+// Legacy UNIT codes.
+pub const U1_PX: u32 = 0;
+pub const U1_PCT: u32 = 1;
+pub const U1_AUTO: u32 = 2;
+pub const U1_EM: u32 = 3;
+pub const U1_REM: u32 = 4;
+pub const U1_VW: u32 = 5;
+pub const U1_VH: u32 = 6;
+pub const U1_NONE: u32 = 7;
+
+pub const AUX_NONE: u32 = 0xffff_ffff;
+
+// Legacy DISPLAY codes.
+pub const D_NONE: u32 = 0;
+pub const D_BLOCK: u32 = 1;
+pub const D_INLINE: u32 = 2;
+pub const D_INLINE_BLOCK: u32 = 3;
+pub const D_FLEX: u32 = 4;
+pub const D_INLINE_FLEX: u32 = 5;
+pub const D_GRID: u32 = 6;
+pub const D_INLINE_GRID: u32 = 7;
+pub const D_CONTENTS: u32 = 8;
+pub const D_TABLE: u32 = 9;
+pub const D_INLINE_TABLE: u32 = 10;
+pub const D_TABLE_ROW_GROUP: u32 = 11;
+pub const D_TABLE_HEADER_GROUP: u32 = 12;
+pub const D_TABLE_FOOTER_GROUP: u32 = 13;
+pub const D_TABLE_ROW: u32 = 14;
+pub const D_TABLE_CELL: u32 = 15;
+pub const D_TABLE_COLUMN_GROUP: u32 = 16;
+pub const D_TABLE_COLUMN: u32 = 17;
+pub const D_TABLE_CAPTION: u32 = 18;
+
+// Legacy enum codes.
+pub const BORDER_STYLE_NONE: u32 = 0;
+pub const BORDER_STYLE_SOLID: u32 = 1;
+pub const BORDER_STYLE_DASHED: u32 = 2;
+pub const BORDER_STYLE_DOTTED: u32 = 3;
+
+// STYLE_V2_ENUM codes.
+pub const V2_DISPLAY: &[(&str, u32)] = &[
+    ("none", 1),
+    ("block", 2),
+    ("inline", 3),
+    ("inline-block", 4),
+    ("flex", 5),
+    ("inline-flex", 6),
+    ("grid", 7),
+    ("inline-grid", 8),
+    ("table", 9),
+    ("list-item", 10),
+    ("contents", 11),
+    ("inline-table", 12),
+    ("table-cell", 13),
+    ("flow-root", 14),
+];
+pub const V2_POSITION: &[(&str, u32)] = &[
+    ("static", 1),
+    ("relative", 2),
+    ("absolute", 3),
+    ("fixed", 4),
+    ("sticky", 5),
+];
+pub const V2_BOX_SIZING: &[(&str, u32)] = &[("content-box", 1), ("border-box", 2)];
+pub const V2_OVERFLOW: &[(&str, u32)] = &[
+    ("visible", 1),
+    ("hidden", 2),
+    ("scroll", 3),
+    ("auto", 4),
+    ("clip", 5),
+];
+pub const V2_FLEX_DIRECTION: &[(&str, u32)] = &[
+    ("row", 1),
+    ("row-reverse", 2),
+    ("column", 3),
+    ("column-reverse", 4),
+];
+pub const V2_FLEX_WRAP: &[(&str, u32)] = &[("nowrap", 1), ("wrap", 2), ("wrap-reverse", 3)];
+pub const V2_ALIGNMENT: &[(&str, u32)] = &[
+    ("stretch", 1),
+    ("flex-start", 2),
+    ("flex-end", 3),
+    ("center", 4),
+    ("baseline", 5),
+    ("start", 6),
+    ("end", 7),
+    ("normal", 8),
+    ("auto", 9),
+    ("space-between", 10),
+    ("space-around", 11),
+    ("space-evenly", 12),
+    ("left", 13),
+    ("right", 14),
+    ("flow-start", 15),
+    ("flow-end", 16),
+    ("safe center", 17),
+    ("unsafe center", 18),
+    ("self-start", 19),
+    ("self-end", 20),
+    ("top", 21),
+    ("bottom", 22),
+];
+pub const V2_TEXT_ALIGN: &[(&str, u32)] = &[
+    ("left", 1),
+    ("right", 2),
+    ("center", 3),
+    ("justify", 4),
+    ("start", 5),
+    ("end", 6),
+    ("-webkit-center", 7),
+    ("match-parent", 8),
+    ("justify-all", 9),
+];
+pub const V2_WHITE_SPACE: &[(&str, u32)] = &[
+    ("normal", 1),
+    ("nowrap", 2),
+    ("pre", 3),
+    ("pre-wrap", 4),
+    ("pre-line", 5),
+    ("break-spaces", 6),
+];
+
+pub fn lookup(table: &[(&str, u32)], key: &str) -> Option<u32> {
+    table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+// Side-table enum codes (SIDE_V2_*).
+pub const SIDE_U2_UNSET: u32 = 0;
+pub const SIDE_U2_PX: u32 = 1;
+pub const SIDE_U2_PERCENT: u32 = 2;
+pub const SIDE_U2_EM: u32 = 3;
+pub const SIDE_U2_REM: u32 = 4;
+pub const SIDE_U2_VW: u32 = 5;
+pub const SIDE_U2_VH: u32 = 6;
+pub const SIDE_U2_AUTO: u32 = 7;
+pub const SIDE_U2_LINEAR: u32 = 8;
+pub const SIDE_U2_CH: u32 = 9;
+
+pub const BG_LAYER_COLOR: u32 = 1;
+pub const BG_LAYER_GRADIENT: u32 = 2;
+pub const BG_LAYER_IMAGE: u32 = 3;
+
+pub const GRADIENT_KIND_LINEAR: u32 = 1;
+pub const GRADIENT_KIND_REPEATING_LINEAR: u32 = 4;
+
+pub const SHADOW_TARGET_BOX: u32 = 1;
+pub const SHADOW_TARGET_TEXT: u32 = 2;
+pub const SHADOW_TARGET_COMBINED: u32 = 3;
+
+pub const CLIP_KIND_POLYGON: u32 = 1;
+pub const CLIP_KIND_INSET: u32 = 2;
+pub const CLIP_KIND_CIRCLE: u32 = 3;
+pub const CLIP_KIND_ELLIPSE: u32 = 4;
+
+pub const FILL_RULE_NONZERO: u32 = 1;
+pub const FILL_RULE_EVENODD: u32 = 2;
+
+pub const POS_KEYWORD_LEFT: u32 = 1;
+pub const POS_KEYWORD_RIGHT: u32 = 2;
+pub const POS_KEYWORD_TOP: u32 = 3;
+pub const POS_KEYWORD_BOTTOM: u32 = 4;
+pub const POS_KEYWORD_CENTER: u32 = 5;
+
+pub const FILTER_KIND_BLUR: u32 = 1;
+pub const FILTER_KIND_BRIGHTNESS: u32 = 2;
+pub const FILTER_KIND_CONTRAST: u32 = 3;
+pub const FILTER_KIND_GRAYSCALE: u32 = 4;
+pub const FILTER_KIND_INVERT: u32 = 5;
+pub const FILTER_KIND_OPACITY: u32 = 6;
+pub const FILTER_KIND_SATURATE: u32 = 7;
+pub const FILTER_KIND_SEPIA: u32 = 8;
+pub const FILTER_KIND_HUE_ROTATE: u32 = 9;
+pub const FILTER_KIND_URL: u32 = 10;
+pub const FILTER_KIND_DROP_SHADOW: u32 = 11;
+
+pub const FONT_STYLE_NORMAL: u32 = 1;
+pub const FONT_STYLE_ITALIC: u32 = 2;
+pub const FONT_STYLE_OBLIQUE: u32 = 3;
+
+pub const WORD_BREAK_NORMAL: u32 = 1;
+pub const WORD_BREAK_BREAK_ALL: u32 = 2;
+pub const WORD_BREAK_KEEP_ALL: u32 = 3;
+pub const WORD_BREAK_BREAK_WORD: u32 = 4;
+
+pub const OVERFLOW_WRAP_NORMAL: u32 = 1;
+pub const OVERFLOW_WRAP_BREAK_WORD: u32 = 2;
+pub const OVERFLOW_WRAP_ANYWHERE: u32 = 3;
+
+pub const TABLE_LAYOUT_AUTO: u32 = 1;
+pub const TABLE_LAYOUT_FIXED: u32 = 2;
+pub const BORDER_COLLAPSE_SEPARATE: u32 = 1;
+pub const BORDER_COLLAPSE_COLLAPSE: u32 = 2;
+pub const CAPTION_SIDE_TOP: u32 = 1;
+pub const CAPTION_SIDE_BOTTOM: u32 = 2;
+pub const CAPTION_SIDE_LEFT: u32 = 3;
+pub const CAPTION_SIDE_RIGHT: u32 = 4;
+pub const EMPTY_CELLS_SHOW: u32 = 1;
+pub const EMPTY_CELLS_HIDE: u32 = 2;
+
+pub const OBJECT_FIT_FILL: u32 = 1;
+pub const OBJECT_FIT_CONTAIN: u32 = 2;
+pub const OBJECT_FIT_COVER: u32 = 3;
+pub const OBJECT_FIT_NONE: u32 = 4;
+pub const OBJECT_FIT_SCALE_DOWN: u32 = 5;
+
+pub const BG_SIZE_UNSET: u32 = 0;
+pub const BG_SIZE_AUTO: u32 = 1;
+pub const BG_SIZE_COVER: u32 = 2;
+pub const BG_SIZE_CONTAIN: u32 = 3;
+pub const BG_SIZE_EXPLICIT: u32 = 4;
+
+pub const BG_REPEAT_UNSET: u32 = 0;
+pub const BG_REPEAT_REPEAT: u32 = 1;
+pub const BG_REPEAT_NO_REPEAT: u32 = 2;
+pub const BG_REPEAT_SPACE: u32 = 3;
+pub const BG_REPEAT_ROUND: u32 = 4;
+
+pub const BG_CLIP_BORDER_BOX: u32 = 1;
+pub const BG_CLIP_PADDING_BOX: u32 = 2;
+pub const BG_CLIP_CONTENT_BOX: u32 = 3;
+pub const BG_CLIP_TEXT: u32 = 4;
+
+pub const BG_ORIGIN_BORDER_BOX: u32 = 1;
+pub const BG_ORIGIN_PADDING_BOX: u32 = 2;
+pub const BG_ORIGIN_CONTENT_BOX: u32 = 3;
+
+pub const BG_ATTACHMENT_SCROLL: u32 = 1;
+pub const BG_ATTACHMENT_FIXED: u32 = 2;
+pub const BG_ATTACHMENT_LOCAL: u32 = 3;

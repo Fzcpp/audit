@@ -1,0 +1,184 @@
+/**
+ * AST1 tree snapshot encoder (JS side) mirroring
+ * `crates/audit-style-kernel/src/tree.rs`.
+ */
+
+export const TREE_MAGIC = 'AST1';
+export const TREE_VERSION = 1;
+
+const PSEUDO_BITS = Object.freeze({
+  hover: 1 << 0,
+  active: 1 << 1,
+  focus: 1 << 2,
+  'focus-visible': 1 << 3,
+  'focus-within': 1 << 4,
+  disabled: 1 << 5,
+  checked: 1 << 6,
+  enabled: 1 << 7,
+});
+
+class Writer {
+  constructor() {
+    this.out = [];
+  }
+  u8(v) {
+    this.out.push(v & 0xff);
+  }
+  u32(v) {
+    this.out.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+  }
+  i32(v) {
+    this.u32(v >>> 0);
+  }
+  f64(v) {
+    const buf = new ArrayBuffer(8);
+    new DataView(buf).setFloat64(0, v, true);
+    const bytes = new Uint8Array(buf);
+    for (const b of bytes) this.out.push(b);
+  }
+  ascii(s) {
+    for (let i = 0; i < s.length; i += 1) this.out.push(s.charCodeAt(i) & 0xff);
+  }
+  string(s) {
+    const units = [];
+    for (let i = 0; i < s.length; i += 1) units.push(s.charCodeAt(i));
+    this.u32(units.length);
+    for (const u of units) {
+      this.out.push(u & 0xff, (u >>> 8) & 0xff);
+    }
+  }
+  toUint8Array() {
+    return Uint8Array.from(this.out);
+  }
+}
+
+function collectNodes(root) {
+  const nodes = [];
+  const visit = (node, parentIndex) => {
+    const index = nodes.length;
+    nodes.push({ node, parentIndex });
+    for (const child of node.childNodes || []) visit(child, index);
+  };
+  visit(root, -1);
+  return nodes;
+}
+
+function pseudoBitsOf(node) {
+  const states = node.__pseudoStates;
+  if (!states) return 0;
+  let bits = 0;
+  for (const s of states) {
+    const bit = PSEUDO_BITS[String(s).toLowerCase()];
+    if (bit) bits |= bit;
+  }
+  return bits;
+}
+
+function isElement(node) {
+  return typeof node.tagName === 'string' && node.tagName.length > 0 && node.tagName[0] !== '#';
+}
+
+/**
+ * Encode a resolver virtual tree (`doc()` / `el()` / `textNode()` from
+ * test/air-style/helpers.mjs) into AST1 bytes.
+ * @param {object} root
+ * @param {{viewport:{width:number,height:number}, defaultFontSize?:number, uaDefaults?:boolean}} options
+ * @returns {Uint8Array}
+ */
+export function encodeTree(root, options) {
+  const vp = options.viewport || { width: 0, height: 0 };
+  const defaultFontSize = options.defaultFontSize === undefined ? 16 : options.defaultFontSize;
+  const flags = options.uaDefaults === false ? 0 : 1;
+  const entries = collectNodes(root);
+  const w = new Writer();
+  w.ascii(TREE_MAGIC);
+  w.u32(TREE_VERSION);
+  w.u32(entries.length);
+  w.f64(vp.width || 0);
+  w.f64(vp.height || 0);
+  w.f64(defaultFontSize);
+  w.u32(flags);
+  for (const { node, parentIndex } of entries) {
+    w.i32(parentIndex);
+    let kind = 0;
+    if (node.tagName === '#DOCUMENT') kind = 2;
+    else if (node.tagName === '#TEXT' || node.tagName === '#CDATA_SECTION_NODE') kind = 1;
+    else if (node.tagName === '#COMMENT') kind = 3;
+    w.u8(kind);
+    let nodeFlags = 0;
+    if (isElement(node)) {
+      if (node.disabled === true) nodeFlags |= 1;
+      if (node.checked === true) nodeFlags |= 2;
+    }
+    const text = typeof node.textContent === 'string' ? node.textContent : '';
+    const hasChildren = Array.isArray(node.childNodes) && node.childNodes.length > 0;
+    if (kind === 1) {
+      if (text.length > 0) nodeFlags |= 4;
+    } else if (!hasChildren && text.length > 0) {
+      nodeFlags |= 4;
+    }
+    w.u32(nodeFlags);
+    w.u32(pseudoBitsOf(node));
+    w.string(typeof node.tagName === 'string' ? node.tagName : '');
+    w.string(typeof node.id === 'string' ? node.id : '');
+    w.string(typeof node.className === 'string' ? node.className : '');
+    const attrs = node.attributes && typeof node.attributes === 'object' ? node.attributes : {};
+    const attrEntries = Object.entries(attrs);
+    w.u32(attrEntries.length);
+    for (const [k, v] of attrEntries) {
+      w.string(String(k));
+      w.string(v === true ? '' : String(v));
+    }
+    const inline = [];
+    const style = node.style;
+    if (typeof style === 'string') {
+      throw new Error('encodeTree: string style not supported in this PoC adapter');
+    }
+    if (style && typeof style === 'object') {
+      for (const key of Object.keys(style)) {
+        if (key === 'cssText' || key === 'length') continue;
+        const val = style[key];
+        if (val === null || val === undefined || typeof val === 'function') continue;
+        if (typeof val === 'object') {
+          if (val.value !== undefined && val.value !== null) {
+            inline.push([key, String(val.value), val.important === true]);
+          }
+          continue;
+        }
+        inline.push([key, String(val), false]);
+      }
+    }
+    w.u32(inline.length);
+    for (const [prop, value, important] of inline) {
+      w.string(prop);
+      w.string(value);
+      w.u8(important ? 1 : 0);
+    }
+  }
+  return w.toUint8Array();
+}
+
+export function collectElementNodes(root) {
+  const out = [];
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (isElement(node)) out.push(node);
+    for (const child of node.childNodes || []) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
+/** Map each element node to its AST1 node index (pre-order over all nodes). */
+export function elementNodeIndices(root) {
+  const out = [];
+  let index = 0;
+  const walk = (node) => {
+    const current = index;
+    index += 1;
+    if (isElement(node)) out.push({ node, index: current });
+    for (const child of node.childNodes || []) walk(child);
+  };
+  walk(root);
+  return out;
+}

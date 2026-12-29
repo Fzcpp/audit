@@ -1,0 +1,248 @@
+/**
+ * M15 fail-closed negative tests: unsupported features produce typed per-row
+ * error codes (never silent defaults) and zeroed records, while supported
+ * sibling nodes in the same table still resolve.
+ */
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { parseSelectorList } from '../../src/air-style/selector.mjs';
+import { encodePrecompiledRules } from '../../tools/air-compiler/precompiled-rules.mjs';
+import { doc, el } from '../air-style/helpers.mjs';
+import { encodeTree, elementNodeIndices } from './tree-encode.mjs';
+import { instantiateKernel, runKernel } from './wasm.mjs';
+
+const VIEWPORT = { width: 1000, height: 800 };
+
+function rulesToApr1(rules) {
+  return encodePrecompiledRules({
+    version: 1,
+    rules: rules.map((rule, index) => {
+      const ast = parseSelectorList(rule.selector);
+      return {
+        selector: ast,
+        declarations: Object.entries(rule.declarations).map(([prop, value]) => ({
+          prop,
+          value: String(value),
+          important: false,
+        })),
+        media: null,
+        specificity: ast.specificity,
+        order: index,
+      };
+    }),
+  });
+}
+
+test('M15 unsupported features yield NODE_ERR_UNSUPPORTED (2) per row without poisoning other rows', async () => {
+  const rules = [
+    { selector: '.ok', declarations: { color: '#ff0000', width: '10px' } },
+    { selector: '.rot', declarations: { transform: 'rotate(30deg)' } },
+    { selector: '.anim', declarations: { animation: 'spin 1s linear' } },
+    { selector: '.gridt', declarations: { display: 'grid', 'grid-template-columns': '1fr 1fr' } },
+    { selector: '.calc-env', declarations: { width: 'env(safe-area-inset-top)' } },
+  ];
+  const root = doc([
+    el('div', { className: 'ok' }),
+    el('div', { className: 'rot' }),
+    el('div', { className: 'anim' }),
+    el('div', { className: 'gridt' }),
+    el('div', { className: 'calc-env' }),
+  ]);
+  const run = await runKernel(
+    rulesToApr1(rules),
+    encodeTree(root, { viewport: VIEWPORT }),
+  );
+  assert.equal(run.status, 0);
+  const byClass = new Map();
+  for (const { node, index } of elementNodeIndices(root)) {
+    byClass.set(node.className, index);
+  }
+  const okIdx = byClass.get('ok');
+  assert.equal(run.errors[okIdx], 0);
+  // color #ff0000 -> color word 93 = 1.0f32 bits, width 10px -> px tag + 10.0f32 bits
+  assert.equal(run.records[okIdx][93], 0x3f800000);
+  assert.equal(run.records[okIdx][7], 1);
+  assert.equal(run.records[okIdx][8], 0x41200000);
+  for (const cls of ['rot', 'anim', 'gridt', 'calc-env']) {
+    const idx = byClass.get(cls);
+    assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
+    assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
+  }
+});
+
+test('M15 invalid APR1/tree inputs are rejected atomically (previous rules/tree kept)', async () => {
+  const goodRules = rulesToApr1([{ selector: '.ok', declarations: { color: '#00ff00' } }]);
+  const treeBytes = encodeTree(doc([el('div', { className: 'ok' })]), { viewport: VIEWPORT });
+  const run = await runKernel(goodRules, treeBytes);
+  assert.equal(run.rulesStatus, 0);
+  assert.equal(run.status, 0);
+  assert.equal(run.errors[0] === undefined ? 0 : run.errors[0], 0);
+
+  // Bad tree magic -> 100 + TREE_ERR_MAGIC(1) = 101; bad rules magic -> 2.
+  const badTree = treeBytes.slice();
+  badTree[0] = 0x58;
+  const badRun = await runKernel(goodRules, badTree);
+  assert.equal(badRun.treeStatus, 101);
+  assert.equal(badRun.rulesStatus, 0);
+  assert.equal(badRun.status, 0);
+
+  const badRules = goodRules.slice();
+  badRules[0] = 0x58;
+  const badRulesRun = await runKernel(badRules, treeBytes);
+  assert.equal(badRulesRun.rulesStatus, 2);
+  assert.equal(badRulesRun.treeStatus, 0);
+  // resolve is not called when registration failed -> no output rows
+  assert.equal(badRulesRun.nodeCount, 0);
+});
+
+test('M15 P2-2: out-of-slice value families fail closed (error 2, zeroed rows)', async () => {
+  const cases = [
+    ['hsl', { color: 'hsl(120 100% 50%)' }],
+    ['hwb', { 'background-color': 'hwb(120 0% 0%)' }],
+    ['lab', { color: 'lab(50% 40 59.5)' }],
+    ['mix', { color: 'color-mix(in srgb, red 50%, blue)' }],
+    ['colorfn', { color: 'color(display-p3 1 0 0)' }],
+    ['radial', { 'background-image': 'radial-gradient(circle, #ff0000, #0000ff)' }],
+    ['radial-rep', { 'background-image': 'repeating-radial-gradient(circle, red, blue 10px)' }],
+    ['conic', { 'background-image': 'conic-gradient(red, blue)' }],
+    ['objpos3', { 'object-position': 'left 10px top' }],
+    ['objpos4', { 'object-position': 'left 10px top 20px' }],
+    ['hsl-stop', { 'background-image': 'linear-gradient(90deg, hsl(0 100% 50%), blue)' }],
+    ['hsl-shadow', { 'box-shadow': '1px 1px hsl(0 100% 50%)' }],
+    ['hsl-border', { border: '1px solid hsl(0 100% 50%)' }],
+    ['hsl-fill', { 'text-fill-color': 'hsl(0 100% 50%)' }],
+  ];
+  const rules = cases.map(([cls, declarations], i) => ({
+    selector: '.' + cls,
+    declarations,
+    index: i,
+  }));
+  const root = doc(cases.map(([cls]) => el('div', { className: cls })));
+  const run = await runKernel(
+    rulesToApr1(rules.map(({ selector, declarations, index }) => ({ selector, declarations, index }))),
+    encodeTree(root, { viewport: VIEWPORT }),
+  );
+  assert.equal(run.status, 0);
+  const byClass = new Map();
+  for (const { node, index } of elementNodeIndices(root)) {
+    byClass.set(node.className, index);
+  }
+  for (const [cls] of cases) {
+    const idx = byClass.get(cls);
+    assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
+    assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
+  }
+});
+
+test('M15 r2 P2-1: env() in non-custom declarations fails closed (error 2, zeroed rows)', async () => {
+  const cases = [
+    ['env-calc-pad', { 'padding-left': 'calc(10px + env(safe-area-inset-left))' }],
+    ['env-fallback', { 'padding-left': 'env(unknown-var, 12px)' }],
+    ['env-shorthand', { padding: 'env(unknown-var, 12px)' }],
+    ['env-radius', { 'border-radius': 'calc(4px + env(safe-area-inset-left))' }],
+    ['env-borderw', { 'border-width': 'env(unknown-var, 2px)' }],
+    ['env-letter', { 'letter-spacing': 'env(unknown-var, 2px)' }],
+    ['env-margin', { 'margin-top': 'calc(10px + env(safe-area-inset-left))' }],
+    ['env-gap', { gap: 'calc(5px + env(safe-area-inset-left))' }],
+    ['env-flex', { 'flex-basis': 'calc(5px + env(safe-area-inset-left))' }],
+    ['env-font', { 'font-size': 'calc(5px + env(safe-area-inset-left))' }],
+    ['env-lineheight', { 'line-height': 'calc(5px + env(safe-area-inset-left))' }],
+    ['env-filter', { filter: 'blur(env(safe-area-inset-left))' }],
+    ['env-filter-calc', { filter: 'blur(calc(5px + env(safe-area-inset-left)))' }],
+    ['env-backdrop', { 'backdrop-filter': 'blur(env(unknown-var, 4px))' }],
+    ['env-shadow', { 'box-shadow': '1px 1px calc(5px + env(safe-area-inset-left))' }],
+    ['env-textshadow', { 'text-shadow': '1px 1px calc(5px + env(safe-area-inset-left))' }],
+    ['env-transform', { transform: 'translateX(calc(5px + env(safe-area-inset-left)))' }],
+    ['env-clip', { 'clip-path': 'inset(calc(5px + env(safe-area-inset-left)))' }],
+    ['env-objpos', { 'object-position': 'calc(10px + env(safe-area-inset-left)) 25%' }],
+    ['env-width', { width: 'env(safe-area-inset-top)' }],
+    ['env-var-pad', { '--x': 'env(unknown-var, 12px)', 'padding-left': 'var(--x)' }],
+    ['env-var-filter', { '--x': 'blur(env(safe-area-inset-left))', filter: 'var(--x)' }],
+  ];
+  const rules = cases.map(([cls, declarations], i) => ({
+    selector: '.' + cls,
+    declarations,
+    index: i,
+  }));
+  const root = doc(cases.map(([cls]) => el('div', { className: cls })));
+  const run = await runKernel(
+    rulesToApr1(rules.map(({ selector, declarations, index }) => ({ selector, declarations, index }))),
+    encodeTree(root, { viewport: VIEWPORT }),
+  );
+  assert.equal(run.status, 0);
+  const byClass = new Map();
+  for (const { node, index } of elementNodeIndices(root)) {
+    byClass.set(node.className, index);
+  }
+  for (const [cls] of cases) {
+    const idx = byClass.get(cls);
+    assert.equal(run.errors[idx], 2, `${cls} must report NODE_ERR_UNSUPPORTED`);
+    assert.ok(run.records[idx].every((w) => w === 0), `${cls} record must be zeroed`);
+  }
+});
+
+test('M15 P2-2: parity-safe invalid values keep error 0 (JS drop/default semantics)', async () => {
+  const rules = [
+    { selector: '.unused-env-var', declarations: { '--x': 'env(unknown-var, 12px)', color: '#ff0000' } },
+    { selector: '.bad-unit', declarations: { width: '2rch' } },
+    { selector: '.table-bad', declarations: { 'caption-side': 'top-outside' } },
+  ];
+  const root = doc([
+    el('div', { className: 'unused-env-var' }),
+    el('div', { className: 'bad-unit' }),
+    el('div', { className: 'table-bad' }),
+  ]);
+  const run = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT }));
+  assert.equal(run.status, 0);
+  const byClass = new Map();
+  for (const { node, index } of elementNodeIndices(root)) {
+    byClass.set(node.className, index);
+  }
+  for (const cls of ['unused-env-var', 'bad-unit', 'table-bad']) {
+    assert.equal(run.errors[byClass.get(cls)], 0, `${cls} stays parity-safe (error 0)`);
+  }
+});
+
+test('M15 P2-2: mid-emit error rolls back interned side rows (no orphans in SST1)', async () => {
+  const rules = [
+    {
+      selector: '.orphan',
+      declarations: {
+        'background-image': 'linear-gradient(90deg, #ff0000, #00ff00)',
+        'background-position': 'left 10px top',
+      },
+    },
+  ];
+  const root = doc([el('div', { className: 'orphan' })]);
+  const run = await runKernel(rulesToApr1(rules), encodeTree(root, { viewport: VIEWPORT }));
+  assert.equal(run.status, 0);
+  assert.equal(run.errors[1], 2, '3/4-value background-position reports error 2');
+  assert.ok(run.records[1].every((w) => w === 0), 'record must stay zeroed');
+  assert.deepEqual(run.sideTables.gradients, [], 'no orphan gradient row after rollback');
+  assert.deepEqual(run.sideTables.backgroundLayers, [], 'no orphan backgroundLayers row');
+  assert.deepEqual(run.sideTables.images, [], 'no orphan images row');
+  assert.deepEqual(run.sideTables.textExtras, [], 'no orphan textExtras row');
+});
+
+test('M15 P2-3: ABI bounds check returns status 11 for out-of-bounds ptr/len', async () => {
+  const instance = await instantiateKernel();
+  const ex = instance.exports;
+  const session = ex.air_style_session_new();
+  try {
+    const memBytes = ex.memory.buffer.byteLength;
+    assert.equal(ex.air_style_register_rules(session, memBytes + 16, 8), 11, 'ptr beyond memory -> 11');
+    assert.equal(ex.air_style_register_rules(session, 0xfffffff0, 64), 11, 'u32 overflow -> 11');
+    assert.equal(ex.air_style_register_rules(session, memBytes - 2, 4), 11, 'ptr+len crosses end -> 11');
+    assert.equal(ex.air_style_set_tree(session, memBytes, 1), 11, 'set_tree OOB -> 11');
+    assert.equal(ex.air_style_set_tree(session, 0xffffffff, 2), 11, 'set_tree overflow -> 11');
+    assert.equal(ex.air_style_register_rules(0, memBytes + 16, 8), 10, 'bad handle is reported first');
+    const ptr = ex.air_style_input_ensure(16);
+    assert.notEqual(ptr, 0);
+    assert.equal(ex.air_style_input_ptr(), ptr, 'air_style_input_ptr mirrors input_ensure');
+    assert.equal(ex.air_style_register_rules(session, 999999999, 0), 1, 'len 0 is an empty (truncated) APR1 blob');
+  } finally {
+    ex.air_style_session_free(session);
+  }
+});

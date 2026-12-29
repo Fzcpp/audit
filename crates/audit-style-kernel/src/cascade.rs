@@ -1,0 +1,2740 @@
+//! Cascade, custom properties, shorthand expansion, inheritance and computed
+//! legacy-record fields. Port of the supported subset of
+//! `src/air-style/resolver.mjs` `computeElementEntry` + helper functions.
+//!
+//! Out of the PoC slice (typed `NODE_ERR_UNSUPPORTED` row error when a node
+//! needs them): grid tracks/lines, animation/transition, pseudo-elements,
+//! rotate/skew transforms, radial/conic gradients, env() in any non-custom
+//! declaration value (including calc(), unknown-name fallbacks, shorthands,
+//! side-table properties and var()-resolved custom properties),
+//! hsl/hwb/lab/color()/color-mix colors (color-bearing declarations), 3/4-value
+//! object-position and background-position edge offsets. Other invalid values
+//! (unknown units, caption-side keywords outside top/bottom/left/right) follow
+//! JS drop/default handling and stay error 0.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::apr1::RuleTable;
+use crate::contract::*;
+use crate::emit::emit_node;
+use crate::selector::{get_attribute, node_id, pseudo_bit_for_name, MediaEnv, SelectorIndex};
+use crate::side_tables::SideTables;
+use crate::tree::Tree;
+use crate::values::{
+    self, clamp01, evaluate_calc, expand_shorthand, is_known_shorthand, is_number_token,
+    parse_alignment_keyword, parse_background_image_layers, parse_border_collapse,
+    parse_border_spacing, parse_caption_side,
+    parse_clip_path, parse_color, parse_empty_cells, parse_filter_list, parse_flex_basis,
+    parse_font_style, parse_font_variant_numeric, parse_length, parse_number_or_percent,
+    parse_shadow_list, parse_table_layout, parse_transform, parse_transform_origin,
+    resolve_font_size, resolve_font_weight, resolve_length, resolve_line_height,
+    resolve_px_value, resolve_vars, split_top_level, split_value_tokens, shorthand_longhands,
+    trim_ws, BgImageLayer, ClipShape, Color, FlexBasis, FilterStep, LenUnit, LengthCtx,
+    LinearGradient, ShadowLayer, TransformOrigin, TransformOutcome, TransformResult,
+};
+
+pub const NODE_ERR_NONE: u32 = 0;
+pub const NODE_ERR_NON_REPRESENTABLE: u32 = 1;
+pub const NODE_ERR_UNSUPPORTED: u32 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeError(pub u32);
+
+impl NodeError {
+    fn non_representable() -> Self {
+        NodeError(NODE_ERR_NON_REPRESENTABLE)
+    }
+    fn unsupported() -> Self {
+        NodeError(NODE_ERR_UNSUPPORTED)
+    }
+}
+
+const INHERITED_PROPS: &[&str] = &[
+    "color",
+    "font-size",
+    "font-weight",
+    "font-family",
+    "font-style",
+    "line-height",
+    "letter-spacing",
+    "text-align",
+    "white-space",
+    "text-transform",
+    "visibility",
+    "pointer-events",
+    "text-shadow",
+    "font-variant-numeric",
+    "text-stroke-width",
+    "text-stroke-color",
+    "text-fill-color",
+    "word-break",
+    "overflow-wrap",
+    "border-collapse",
+    "border-spacing",
+];
+
+fn is_inherited_prop(p: &str) -> bool {
+    INHERITED_PROPS.contains(&p)
+}
+
+const ANIMATION_LONGHANDS: &[&str] = &[
+    "animation-name",
+    "animation-duration",
+    "animation-delay",
+    "animation-timing-function",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+];
+const TRANSITION_LONGHANDS: &[&str] = &[
+    "transition-property",
+    "transition-duration",
+    "transition-delay",
+    "transition-timing-function",
+];
+
+const BOX_EXTRAS_PROPS: &[&str] = &[
+    "object-fit",
+    "object-position",
+    "clip-path",
+    "background-clip",
+    "text-fill-color",
+    "filter",
+    "backdrop-filter",
+    "font-variant-numeric",
+    "font-style",
+    "white-space",
+    "word-break",
+    "overflow-wrap",
+    "box-shadow",
+    "text-shadow",
+    "animation",
+    "transition",
+    "transform-origin",
+    "animation-name",
+    "animation-duration",
+    "animation-delay",
+    "animation-timing-function",
+    "animation-iteration-count",
+    "animation-direction",
+    "animation-fill-mode",
+    "animation-play-state",
+    "transition-property",
+    "transition-duration",
+    "transition-delay",
+    "transition-timing-function",
+];
+
+const TABLE_STYLE_PROPS: &[&str] = &[
+    "table-layout",
+    "border-collapse",
+    "border-spacing",
+    "caption-side",
+    "empty-cells",
+];
+
+const MARGIN_LONGHANDS: &[&str] = &["margin-top", "margin-right", "margin-bottom", "margin-left"];
+const GRID_EXTRA_LONGHANDS: &[&str] = &["justify-items", "align-items", "align-self", "justify-self"];
+
+fn is_side_table_cascade_prop(prop: &str) -> bool {
+    if MARGIN_LONGHANDS.contains(&prop) {
+        return true;
+    }
+    if GRID_EXTRA_LONGHANDS.contains(&prop) {
+        return true;
+    }
+    matches!(
+        prop,
+        "margin"
+            | "content"
+            | "counter-reset"
+            | "counter-set"
+            | "counter-increment"
+            | "background-clip"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "grid-auto-rows"
+            | "grid-auto-columns"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row-start"
+            | "grid-row-end"
+            | "grid-auto-flow"
+            | "column-gap"
+            | "row-gap"
+            | "grid-column"
+            | "grid-row"
+            | "grid-area"
+            | "grid-template"
+            | "place-items"
+            | "place-self"
+            | "gap"
+            | "grid-gap"
+            | "text-stroke"
+            | "text-stroke-width"
+            | "text-stroke-color"
+            | "object-fit"
+            | "object-position"
+            | "clip-path"
+            | "text-fill-color"
+            | "filter"
+            | "backdrop-filter"
+            | "font-variant-numeric"
+            | "font-style"
+            | "white-space"
+            | "word-break"
+            | "overflow-wrap"
+            | "box-shadow"
+            | "text-shadow"
+            | "animation"
+            | "transition"
+            | "transform-origin"
+            | "flex-basis"
+            | "flex"
+            | "table-layout"
+            | "border-collapse"
+            | "border-spacing"
+            | "caption-side"
+            | "empty-cells"
+            | "mix-blend-mode"
+            | "isolation"
+            | "text-decoration"
+    ) || ANIMATION_LONGHANDS.contains(&prop)
+        || TRANSITION_LONGHANDS.contains(&prop)
+        || prop.starts_with("grid-")
+}
+
+fn is_grid_related_prop(prop: &str) -> bool {
+    prop.starts_with("grid-") || GRID_EXTRA_LONGHANDS.contains(&prop)
+}
+
+/// Properties whose values may carry a color token; used by the fail-closed
+/// scan for color functions outside the kernel's supported subset.
+fn value_can_carry_color(prop: &str) -> bool {
+    prop == "color"
+        || prop.ends_with("-color")
+        || prop.starts_with("border")
+        || prop.starts_with("background")
+        || prop.starts_with("outline")
+        || prop == "box-shadow"
+        || prop == "text-shadow"
+        || prop == "filter"
+        || prop == "backdrop-filter"
+        || prop == "text-stroke"
+        || prop == "column-rule"
+        || prop == "text-decoration"
+}
+
+pub(crate) fn normalize_property_name(prop: &str) -> String {
+    let mut p = trim_ws(prop).to_string();
+    if p.is_empty() {
+        return String::new();
+    }
+    if p.starts_with("--") {
+        return p;
+    }
+    // camelCase -> kebab-case at real word boundaries
+    let chars: Vec<char> = p.chars().collect();
+    let mut out = String::new();
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if c.is_ascii_uppercase() {
+            let prev = if i > 0 { Some(chars[i - 1]) } else { None };
+            let next = if i + 1 < chars.len() { Some(chars[i + 1]) } else { None };
+            let prev_lower = prev.map(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).unwrap_or(false);
+            let acronym_break = prev.map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+                && next.map(|c| c.is_ascii_lowercase()).unwrap_or(false);
+            if prev_lower || acronym_break {
+                out.push('-');
+            }
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    p = out;
+    // strip vendor prefix (-webkit-/webkit- etc.)
+    for prefix in ["-webkit-", "-moz-", "-ms-", "-o-", "webkit-", "moz-", "ms-", "o-"] {
+        if let Some(rest) = p.strip_prefix(prefix) {
+            p = rest.to_string();
+            break;
+        }
+    }
+    if p == "word-wrap" {
+        return "overflow-wrap".to_string();
+    }
+    p
+}
+
+pub(crate) fn split_important(raw_value: &str, important: bool) -> (String, bool) {
+    let mut value = trim_ws(raw_value).to_string();
+    let mut imp = important;
+    let lower = value.to_lowercase();
+    if let Some(idx) = lower.rfind('!') {
+        let after = trim_ws(&value[idx + 1..]).to_lowercase();
+        if after == "important" {
+            // JS regex `^(.*?)\s*!\s*important\s*$` strips the FIRST `!important`
+            let mut m = None;
+            let bytes = lower.as_bytes();
+            for (i, b) in bytes.iter().enumerate() {
+                if *b == b'!' {
+                    let rest = trim_ws(&value[i + 1..]).to_lowercase();
+                    if rest == "important" {
+                        let prefix = trim_ws(&value[..i]).to_string();
+                        m = Some(prefix);
+                        break;
+                    }
+                }
+            }
+            if let Some(prefix) = m {
+                value = prefix;
+                imp = true;
+            }
+        }
+    }
+    (value, imp)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ComputedEntry {
+    pub font_size: f64,
+    pub root_font_size_for_children: f64,
+    pub font_weight: f64,
+    pub letter_spacing: f64,
+    pub color: Color,
+    pub raw_custom: BTreeMap<String, String>,
+    pub effective: BTreeMap<String, String>,
+    pub inherited_effective: BTreeMap<String, String>,
+    pub enum_computed: HashMap<String, u32>,
+    pub text_shadow: Vec<ShadowLayer>,
+    pub box_shadow: Vec<ShadowLayer>,
+    pub text_stroke: Option<TextStroke>,
+    pub text_paint: Option<TextPaint>,
+    pub clip_path: Option<ClipShape>,
+    pub box_extras: Option<BoxExtras>,
+    pub white_space: String,
+    pub word_break: String,
+    pub overflow_wrap: String,
+    pub flex_basis: Option<FlexBasis>,
+    pub flex_class: FlexClass,
+    pub transform: Option<TransformResult>,
+    pub background_layers: Option<Vec<BgImageLayer>>,
+    pub single_gradient: Option<LinearGradient>,
+    pub single_url: Option<String>,
+    pub font_family: Option<String>,
+    pub margin_auto: [bool; 4],
+    pub table_style: Option<TableStyle>,
+    pub grid_style: Option<GridStyle>,
+    pub record: LegacyRecord,
+    pub error: Option<NodeError>,
+}
+
+impl Default for ComputedEntry {
+    fn default() -> Self {
+        Self {
+            font_size: 16.0,
+            root_font_size_for_children: 16.0,
+            font_weight: 400.0,
+            letter_spacing: 0.0,
+            color: Color::BLACK,
+            raw_custom: BTreeMap::new(),
+            effective: BTreeMap::new(),
+            inherited_effective: BTreeMap::new(),
+            enum_computed: HashMap::new(),
+            text_shadow: Vec::new(),
+            box_shadow: Vec::new(),
+            text_stroke: None,
+            text_paint: None,
+            clip_path: None,
+            box_extras: None,
+            white_space: "normal".to_string(),
+            word_break: "normal".to_string(),
+            overflow_wrap: "normal".to_string(),
+            flex_basis: None,
+            flex_class: FlexClass::unset(),
+            transform: None,
+            background_layers: None,
+            single_gradient: None,
+            single_url: None,
+            font_family: None,
+            margin_auto: [false; 4],
+            table_style: None,
+            grid_style: None,
+            record: LegacyRecord::new(),
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TextStroke {
+    pub width: f64,
+    pub color: Color,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TextPaint {
+    pub background_clip: Option<String>,
+    pub text_fill_color: Option<[f64; 4]>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BoxExtras {
+    pub object_fit: String,
+    pub object_position: String,
+    pub clip_path: Option<ClipShape>,
+    pub filter: Vec<FilterStep>,
+    pub backdrop_filter: Vec<FilterStep>,
+    pub font_variant_numeric: Vec<String>,
+    pub font_style: String,
+    pub white_space: String,
+    pub word_break: String,
+    pub overflow_wrap: String,
+    pub background_clip: Option<String>,
+    pub text_fill_color: Option<[f64; 4]>,
+    pub transform_origin: Option<TransformOrigin>,
+    pub text_stroke: Option<TextStroke>,
+}
+
+impl Default for BoxExtras {
+    fn default() -> Self {
+        Self {
+            object_fit: "fill".to_string(),
+            object_position: "50% 50%".to_string(),
+            clip_path: None,
+            filter: Vec::new(),
+            backdrop_filter: Vec::new(),
+            font_variant_numeric: vec!["normal".to_string()],
+            font_style: "normal".to_string(),
+            white_space: "normal".to_string(),
+            word_break: "normal".to_string(),
+            overflow_wrap: "normal".to_string(),
+            background_clip: None,
+            text_fill_color: None,
+            transform_origin: None,
+            text_stroke: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TableStyle {
+    pub table_layout: String,
+    pub border_collapse: String,
+    pub border_spacing: String,
+    pub caption_side: String,
+    pub empty_cells: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct GridStyle {
+    pub align_self: String,
+    pub justify_self: String,
+    pub justify_items: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum FlexRecord {
+    None,
+    Number(f64),
+    Auto,
+    Length { value: f64, unit: u32 },
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FlexClass {
+    pub record: FlexRecord,
+    pub kind: u32,
+    pub value: f64,
+    pub px_term: f64,
+}
+
+impl FlexClass {
+    pub fn unset() -> Self {
+        Self {
+            record: FlexRecord::None,
+            kind: 0,
+            value: 0.0,
+            px_term: 0.0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Legacy 80-word record
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct LegacyRecord {
+    pub words: [u32; 80],
+}
+
+impl LegacyRecord {
+    pub fn new() -> Self {
+        let mut rec = Self { words: [0; 80] };
+        rec.write_defaults();
+        rec
+    }
+
+    fn write_defaults(&mut self) {
+        self.words = [0; 80];
+        self.words[L_DISPLAY] = D_BLOCK;
+        self.words[L_POSITION] = 0; // static
+        self.words[L_BOX_SIZING] = 0; // content-box
+        self.words[L_BORDER_STYLE] = BORDER_STYLE_NONE;
+        for key in [
+            L_LEFT_U, L_TOP_U, L_RIGHT_U, L_BOTTOM_U, L_WIDTH_U, L_HEIGHT_U, L_MIN_W_U, L_MAX_W_U,
+            L_MIN_H_U, L_MAX_H_U,
+        ] {
+            self.words[key] = if key == L_MAX_W_U || key == L_MAX_H_U { U1_NONE } else { U1_AUTO };
+            self.words[key + 1] = 0;
+        }
+        self.words[L_BG_COLOR_A] = 0f32.to_bits();
+        self.words[L_COLOR_A] = 1f32.to_bits();
+        self.words[L_BORDER_COLOR_A] = 1f32.to_bits();
+        self.words[L_OPACITY] = 1f32.to_bits();
+        self.words[L_Z_INDEX] = 0;
+        self.words[L_OVERFLOW_X] = 0;
+        self.words[L_OVERFLOW_Y] = 0;
+        self.words[L_FLEX_DIR] = 0;
+        self.words[L_FLEX_WRAP] = 0;
+        self.words[L_ALIGN_ITEMS] = 0;
+        self.words[L_JUSTIFY] = 0;
+        self.words[L_FLEX_GROW] = 0f32.to_bits();
+        self.words[L_FLEX_SHRINK] = 1f32.to_bits();
+        self.words[L_FONT_SIZE] = 16f32.to_bits();
+        self.words[L_LINE_HEIGHT] = (19.2f64 as f32).to_bits();
+        self.words[L_FONT_WEIGHT] = 400f32.to_bits();
+        self.words[L_TEXT_ALIGN] = 0;
+        self.words[L_WHITE_SPACE] = 0;
+        self.words[L_TEXT_TRANSFORM] = 0;
+        self.words[L_VISIBILITY] = 0;
+        self.words[L_POINTER_EVENTS] = 0;
+        self.words[L_GRAD_REF] = AUX_NONE;
+        self.words[L_BG_IMAGE_RES_ID] = AUX_NONE;
+        self.words[L_AUX_SHADOW_REF] = AUX_NONE;
+        self.words[L_TRANSFORM_REF] = AUX_NONE;
+        self.words[L_FONT_FAMILY_STR_ID] = AUX_NONE;
+        self.words[L_FLAGS] = 0;
+    }
+
+    pub fn write_u32(&mut self, slot: usize, value: u32) {
+        self.words[slot] = value;
+    }
+
+    pub fn write_f32(&mut self, slot: usize, value: f64) {
+        let f = value as f32;
+        self.words[slot] = if f == 0.0 { 0 } else { f.to_bits() };
+    }
+
+    pub fn write_i32(&mut self, slot: usize, value: i32) {
+        self.words[slot] = value as u32;
+    }
+
+    pub fn read_u32(&self, slot: usize) -> u32 {
+        self.words[slot]
+    }
+
+    pub fn read_f32(&self, slot: usize) -> f32 {
+        f32::from_bits(self.words[slot])
+    }
+
+    pub fn read_i32(&self, slot: usize) -> i32 {
+        self.words[slot] as i32
+    }
+
+    pub fn write_color(&mut self, base: usize, c: Color) {
+        self.write_f32(base, c.r);
+        self.write_f32(base + 1, c.g);
+        self.write_f32(base + 2, c.b);
+        self.write_f32(base + 3, c.a);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Declaration collection
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub(crate) struct Decl {
+    pub prop: String,
+    pub value: String,
+    pub important: bool,
+    pub inline: bool,
+    pub ua: bool,
+    pub specificity: [u32; 3],
+    pub order: f64,
+    pub index: u32,
+}
+
+fn compare_priority(a: &Decl, b: &Decl) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.ua != b.ua {
+        return if a.ua { Ordering::Less } else { Ordering::Greater };
+    }
+    if a.important != b.important {
+        return if a.important { Ordering::Greater } else { Ordering::Less };
+    }
+    if a.inline != b.inline {
+        return if a.inline { Ordering::Greater } else { Ordering::Less };
+    }
+    for i in 0..3 {
+        if a.specificity[i] != b.specificity[i] {
+            return a.specificity[i].cmp(&b.specificity[i]);
+        }
+    }
+    if a.order != b.order {
+        return if a.order < b.order { Ordering::Less } else { Ordering::Greater };
+    }
+    a.index.cmp(&b.index)
+}
+
+struct UaRule {
+    selector: &'static str,
+    decls: &'static [(&'static str, &'static str)],
+}
+
+const UA_DEFAULT_RULES: &[UaRule] = &[
+    UaRule {
+        selector: "span, a, b, strong, em, i, kbd, small, code, label, sub, sup, mark, samp, var, abbr, cite, q, u, s, del, ins, time, dfn, font",
+        decls: &[("display", "inline")],
+    },
+    UaRule {
+        selector: "div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, body, html, section, article, header, footer, nav, main, aside, figure, figcaption, blockquote, pre, hr, form, fieldset, legend, dl, dt, dd, address, details, summary",
+        decls: &[("display", "block")],
+    },
+    UaRule {
+        selector: "button, input, select, textarea",
+        decls: &[("display", "inline-block")],
+    },
+    UaRule { selector: "table", decls: &[("display", "table")] },
+    UaRule { selector: "caption", decls: &[("display", "table-caption")] },
+    UaRule { selector: "colgroup", decls: &[("display", "table-column-group")] },
+    UaRule { selector: "col", decls: &[("display", "table-column")] },
+    UaRule { selector: "thead", decls: &[("display", "table-header-group")] },
+    UaRule { selector: "tbody", decls: &[("display", "table-row-group")] },
+    UaRule { selector: "tfoot", decls: &[("display", "table-footer-group")] },
+    UaRule { selector: "tr", decls: &[("display", "table-row")] },
+    UaRule { selector: "td, th", decls: &[("display", "table-cell")] },
+    UaRule { selector: "b, strong, h1, h2, h3, h4, h5, h6, th", decls: &[("font-weight", "bold")] },
+    UaRule { selector: "h1", decls: &[("font-size", "2em"), ("margin", "1.34em 0")] },
+    UaRule { selector: "h2", decls: &[("font-size", "1.5em"), ("margin", "1.245em 0")] },
+    UaRule { selector: "h3", decls: &[("font-size", "1.17em"), ("margin", "1.17em 0")] },
+    UaRule { selector: "h4", decls: &[("font-size", "1em"), ("margin", "1.33em 0")] },
+    UaRule { selector: "h5", decls: &[("font-size", "0.83em"), ("margin", "1.3861em 0")] },
+    UaRule { selector: "h6", decls: &[("font-size", "0.67em"), ("margin", "1.5611em 0")] },
+    UaRule { selector: "kbd, code, pre, samp, tt", decls: &[("font-family", "monospace")] },
+    UaRule { selector: "em, i", decls: &[("font-style", "italic")] },
+    UaRule { selector: "small", decls: &[("font-size", "smaller")] },
+    UaRule { selector: "sub, sup", decls: &[("font-size", "smaller"), ("line-height", "normal")] },
+    UaRule { selector: "pre", decls: &[("white-space", "pre")] },
+    UaRule { selector: "p, dl, pre", decls: &[("margin", "1em 0")] },
+    UaRule { selector: "ul, ol", decls: &[("margin", "1em 0"), ("padding", "0 0 0 40px")] },
+    UaRule { selector: "blockquote, figure", decls: &[("margin", "1em 40px")] },
+    UaRule { selector: "dd", decls: &[("margin-left", "40px")] },
+    UaRule { selector: "hr", decls: &[("margin", "0.5em 0")] },
+];
+
+fn collect_ua_declarations(tree: &Tree, node_index: u32, out: &mut Vec<Decl>) {
+    let node = &tree.nodes[node_index as usize];
+    if get_attribute(tree, node_index, "hidden").is_some() {
+        out.push(Decl {
+            prop: "display".to_string(),
+            value: "none".to_string(),
+            important: false,
+            inline: false,
+            ua: true,
+            specificity: [0, 1, 0],
+            order: -999999.0,
+            index: 0,
+        });
+    }
+    let tag = node.tag.to_lowercase();
+    if tag.is_empty() {
+        return;
+    }
+    for (rule_index, rule) in UA_DEFAULT_RULES.iter().enumerate() {
+        let applies = rule
+            .selector
+            .split(',')
+            .map(|t| trim_ws(t).to_lowercase())
+            .any(|t| t == tag);
+        if !applies {
+            continue;
+        }
+        let order = -1_000_000.0 + rule_index as f64;
+        for (j, (prop, value)) in rule.decls.iter().enumerate() {
+            let (norm_prop, _) = (prop.to_string(), ());
+            out.push(Decl {
+                prop: norm_prop,
+                value: value.to_string(),
+                important: false,
+                inline: false,
+                ua: true,
+                specificity: [0, 0, 1],
+                order,
+                index: j as u32,
+            });
+        }
+    }
+}
+
+fn collect_inline_declarations(tree: &Tree, node_index: u32, out: &mut Vec<Decl>) {
+    let node = &tree.nodes[node_index as usize];
+    let mut index = 0u32;
+    for (raw_prop, raw_value, raw_important) in &node.inline {
+        let name = normalize_property_name(raw_prop);
+        if name.is_empty() {
+            continue;
+        }
+        let (value, important) = split_important(raw_value, *raw_important);
+        if value.is_empty() {
+            continue;
+        }
+        out.push(Decl {
+            prop: name,
+            value,
+            important,
+            inline: true,
+            ua: false,
+            specificity: [0, 0, 0],
+            order: 0.0,
+            index,
+        });
+        index += 1;
+    }
+}
+
+fn longhands_of(prop: &str) -> Vec<String> {
+    if is_known_shorthand(prop) {
+        shorthand_longhands(prop).into_iter().map(|s| s.to_string()).collect()
+    } else {
+        vec![prop.to_string()]
+    }
+}
+
+fn is_css_wide_keyword(lower: &str) -> bool {
+    matches!(lower, "inherit" | "initial" | "unset" | "revert" | "revert-layer")
+}
+
+fn is_valid_margin_value(text: &str, opts: &FilterOpts) -> bool {
+    let t = trim_ws(text);
+    if t.is_empty() {
+        return false;
+    }
+    if t.to_lowercase() == "auto" {
+        return true;
+    }
+    if let Some(len) = parse_length(t) {
+        if len.unit == LenUnit::None {
+            return false;
+        }
+        if len.unit == LenUnit::Calc {
+            let ctx = LengthCtx {
+                parent_font_size: opts.length_ctx.parent_font_size,
+                root_font_size: opts.length_ctx.root_font_size,
+                viewport_w: opts.length_ctx.viewport_w,
+                viewport_h: opts.length_ctx.viewport_h,
+                percent_base: Some(opts.length_ctx.viewport_w),
+            };
+            if let Some(res) = evaluate_calc(&len.expression, &ctx) {
+                if res.is_length && res.value.is_finite() {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return len.value.is_finite();
+    }
+    false
+}
+
+struct FilterOpts {
+    current_color: Color,
+    length_ctx: LengthCtx,
+}
+
+fn is_valid_side_value(prop: &str, text: &str, opts: &FilterOpts) -> bool {
+    let t = trim_ws(text);
+    if t.is_empty() {
+        return false;
+    }
+    let low = t.to_lowercase();
+    match prop {
+        "table-layout" => parse_table_layout(t).is_some(),
+        "border-collapse" => parse_border_collapse(t).is_some(),
+        "border-spacing" => parse_border_spacing(t, &opts.length_ctx).is_some(),
+        "caption-side" => parse_caption_side(t).is_some(),
+        "empty-cells" => parse_empty_cells(t).is_some(),
+        "column-gap" | "row-gap" => {
+            if low == "normal" {
+                return true;
+            }
+            let len = match parse_length(t) {
+                Some(l) => l,
+                None => return false,
+            };
+            if len.unit == LenUnit::Auto || len.unit == LenUnit::None {
+                return false;
+            }
+            if len.unit == LenUnit::Calc {
+                let ctx = LengthCtx {
+                    parent_font_size: opts.length_ctx.parent_font_size,
+                    root_font_size: opts.length_ctx.root_font_size,
+                    viewport_w: opts.length_ctx.viewport_w,
+                    viewport_h: opts.length_ctx.viewport_h,
+                    percent_base: Some(if prop == "row-gap" {
+                        opts.length_ctx.viewport_h
+                    } else {
+                        opts.length_ctx.viewport_w
+                    }),
+                };
+                return match evaluate_calc(&len.expression, &ctx) {
+                    Some(res) => res.is_length && res.value.is_finite() && res.value >= 0.0,
+                    None => false,
+                };
+            }
+            len.value >= 0.0
+        }
+        "justify-items" | "align-items" | "align-self" | "justify-self" => {
+            parse_alignment_keyword(prop, t).is_some()
+        }
+        "object-fit" => matches!(low.as_str(), "fill" | "contain" | "cover" | "none" | "scale-down"),
+        "object-position" => values::parse_object_position(t).is_some(),
+        "clip-path" => low == "none" || parse_clip_path(t).is_some(),
+        "filter" | "backdrop-filter" => parse_filter_list(t, opts.current_color, &opts.length_ctx).is_some(),
+        "background-clip" => matches!(low.as_str(), "border-box" | "padding-box" | "content-box" | "text"),
+        "text-fill-color" => low == "currentcolor" || parse_color(t, Some(opts.current_color)).is_some(),
+        "font-variant-numeric" => parse_font_variant_numeric(t).is_some(),
+        "font-style" => parse_font_style(t).is_some(),
+        "white-space" => matches!(low.as_str(), "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line" | "break-spaces"),
+        "word-break" => matches!(low.as_str(), "normal" | "break-all" | "keep-all" | "break-word"),
+        "overflow-wrap" => matches!(low.as_str(), "normal" | "break-word" | "anywhere"),
+        "box-shadow" | "text-shadow" => {
+            if low == "none" {
+                return true;
+            }
+            parse_shadow_list(t, Some(opts.current_color), &opts.length_ctx).is_some()
+        }
+        "transform-origin" => parse_transform_origin(t).is_some(),
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => is_valid_margin_value(t, opts),
+        "text-stroke-width" => {
+            let len = match parse_length(t) {
+                Some(l) => l,
+                None => return false,
+            };
+            if matches!(len.unit, LenUnit::Auto | LenUnit::None | LenUnit::Percent) {
+                return false;
+            }
+            if len.unit == LenUnit::Calc {
+                let ctx = LengthCtx {
+                    parent_font_size: opts.length_ctx.parent_font_size,
+                    root_font_size: opts.length_ctx.root_font_size,
+                    viewport_w: opts.length_ctx.viewport_w,
+                    viewport_h: opts.length_ctx.viewport_h,
+                    percent_base: Some(opts.length_ctx.viewport_w),
+                };
+                return match evaluate_calc(&len.expression, &ctx) {
+                    Some(res) => res.is_length && res.value.is_finite() && res.value >= 0.0,
+                    None => false,
+                };
+            }
+            len.value.is_finite() && len.value >= 0.0
+        }
+        "text-stroke-color" => {
+            low == "currentcolor" || parse_color(t, Some(opts.current_color)).is_some()
+        }
+        "flex-basis" => {
+            let parsed = match parse_flex_basis(t) {
+                Some(p) => p,
+                None => return false,
+            };
+            if let FlexBasis::Calc { expression } = parsed {
+                let ctx = LengthCtx {
+                    parent_font_size: opts.length_ctx.parent_font_size,
+                    root_font_size: opts.length_ctx.root_font_size,
+                    viewport_w: opts.length_ctx.viewport_w,
+                    viewport_h: opts.length_ctx.viewport_h,
+                    percent_base: Some(opts.length_ctx.viewport_w),
+                };
+                return match evaluate_calc(&expression, &ctx) {
+                    Some(res) => res.is_length && res.value.is_finite() && res.value >= 0.0,
+                    None => false,
+                };
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn is_valid_side_shorthand(prop: &str, value: &str, opts: &FilterOpts) -> bool {
+    match prop {
+        "margin" => {
+            if let Some(expanded) = expand_shorthand(prop, value, None) {
+                for lp in MARGIN_LONGHANDS {
+                    let v = expanded
+                        .iter()
+                        .find(|(k, _)| k == lp)
+                        .map(|(_, v)| v.as_str())
+                        .unwrap_or("");
+                    if !is_valid_side_value(lp, v, opts) {
+                        return false;
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        "flex" => {
+            if let Some(expanded) = expand_shorthand(prop, value, None) {
+                let basis = expanded
+                    .iter()
+                    .find(|(k, _)| k == "flex-basis")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                is_valid_side_value("flex-basis", basis, opts)
+            } else {
+                false
+            }
+        }
+        "text-stroke" => {
+            if let Some(expanded) = expand_shorthand(prop, value, None) {
+                let w = expanded
+                    .iter()
+                    .find(|(k, _)| k == "text-stroke-width")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let c = expanded
+                    .iter()
+                    .find(|(k, _)| k == "text-stroke-color")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                is_valid_side_value("text-stroke-width", w, opts)
+                    && is_valid_side_value("text-stroke-color", c, opts)
+            } else {
+                false
+            }
+        }
+        "gap" | "grid-gap" => {
+            if let Some(expanded) = expand_shorthand(prop, value, None) {
+                let r = expanded
+                    .iter()
+                    .find(|(k, _)| k == "row-gap")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                let c = expanded
+                    .iter()
+                    .find(|(k, _)| k == "column-gap")
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                is_valid_side_value("row-gap", r, opts) && is_valid_side_value("column-gap", c, opts)
+            } else {
+                false
+            }
+        }
+        _ => true,
+    }
+}
+
+/// Filter one declaration list exactly like `filterSideTableDecls`.
+fn filter_side_table_decls(
+    candidates: &[Decl],
+    lookup: &dyn Fn(&str) -> Option<String>,
+    opts: &FilterOpts,
+    accept_all_normal: bool,
+) -> Vec<Decl> {
+    let mut sorted: Vec<Decl> = candidates.to_vec();
+    sorted.sort_by(compare_priority);
+    let mut accepted: Vec<Decl> = Vec::new();
+    for d in sorted {
+        let prop = d.prop.clone();
+        if prop.starts_with("--") {
+            set_decl(&mut accepted, d);
+            continue;
+        }
+        if prop == "color" {
+            let value = match resolve_vars(&d.value, lookup) {
+                Some(v) => v,
+                None => continue,
+            };
+            let value = trim_ws(&value).to_string();
+            if value.is_empty() {
+                continue;
+            }
+            let lower = value.to_lowercase();
+            if is_css_wide_keyword(&lower) {
+                set_decl(&mut accepted, d);
+                continue;
+            }
+            if parse_color(&value, Some(opts.current_color)).is_some() {
+                set_decl(&mut accepted, d);
+            }
+            continue;
+        }
+        if !is_side_table_cascade_prop(&prop) {
+            if accept_all_normal {
+                set_decl(&mut accepted, d);
+            } else {
+                set_decl(&mut accepted, d);
+            }
+            continue;
+        }
+        let value = match resolve_vars(&d.value, lookup) {
+            Some(v) => v,
+            None => continue,
+        };
+        let value = trim_ws(&value).to_string();
+        if value.is_empty() {
+            continue;
+        }
+        let lower = value.to_lowercase();
+        if is_css_wide_keyword(&lower) {
+            set_decl(&mut accepted, d);
+            continue;
+        }
+        if is_known_shorthand(&prop) {
+            if is_valid_side_shorthand(&prop, &value, opts) {
+                set_decl(&mut accepted, d);
+            }
+            continue;
+        }
+        if is_valid_side_value(&prop, &value, opts) {
+            set_decl(&mut accepted, d);
+        }
+    }
+    accepted
+}
+
+fn set_decl(list: &mut Vec<Decl>, d: Decl) {
+    if let Some(existing) = list.iter_mut().find(|x| x.prop == d.prop) {
+        *existing = d;
+    } else {
+        list.push(d);
+    }
+}
+
+struct LonghandMap {
+    longhands: HashMap<String, String>,
+    reset_longhands: HashSet<String>,
+}
+
+fn build_longhand_map(
+    sorted_winners: &[Decl],
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> LonghandMap {
+    let mut longhands: HashMap<String, String> = HashMap::new();
+    let mut reset_longhands: HashSet<String> = HashSet::new();
+    for d in sorted_winners {
+        let value = match resolve_vars(&d.value, lookup) {
+            Some(v) => v,
+            None => continue,
+        };
+        let value = trim_ws(&value).to_string();
+        if value.is_empty() {
+            continue;
+        }
+        let mut lower = value.to_lowercase();
+        if matches!(lower.as_str(), "unset" | "revert" | "revert-layer") {
+            lower = if is_inherited_prop(&d.prop) {
+                "inherit".to_string()
+            } else {
+                "initial".to_string()
+            };
+        }
+        if lower == "initial" {
+            for lp in longhands_of(&d.prop) {
+                reset_longhands.insert(lp.clone());
+                if is_inherited_prop(&lp) {
+                    longhands.insert(lp, "initial".to_string());
+                } else {
+                    longhands.remove(&lp);
+                }
+            }
+            continue;
+        }
+        if lower == "inherit" {
+            for lp in longhands_of(&d.prop) {
+                longhands.insert(lp, "inherit".to_string());
+            }
+            continue;
+        }
+        if is_known_shorthand(&d.prop) {
+            if let Some(expanded) = expand_shorthand(&d.prop, &value, None) {
+                for (lp, v) in expanded {
+                    longhands.insert(lp, v);
+                }
+            }
+            continue;
+        }
+        longhands.insert(d.prop.clone(), value);
+    }
+    LonghandMap {
+        longhands,
+        reset_longhands,
+    }
+}
+
+fn first_defined<'a>(effective: &'a BTreeMap<String, String>, props: &[&str]) -> Option<&'a String> {
+    for p in props {
+        if let Some(v) = effective.get(*p) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn percent_decomp(expression: &str, ctx: LengthCtx) -> Option<(f64, f64)> {
+    if expression.to_lowercase().contains("env(") {
+        return None;
+    }
+    let lower = expression.to_lowercase();
+    if lower.contains("min(") || lower.contains("max(") || lower.contains("clamp(") {
+        return None;
+    }
+    let eval_at = |base: f64| -> Option<f64> {
+        let c = LengthCtx {
+            parent_font_size: ctx.parent_font_size,
+            root_font_size: ctx.root_font_size,
+            viewport_w: ctx.viewport_w,
+            viewport_h: ctx.viewport_h,
+            percent_base: Some(base),
+        };
+        let res = evaluate_calc(expression, &c)?;
+        if res.is_length && res.value.is_finite() {
+            Some(res.value)
+        } else {
+            None
+        }
+    };
+    let v0 = eval_at(0.0)?;
+    let v100 = eval_at(100.0)?;
+    let v200 = eval_at(200.0)?;
+    let pct = v100 - v0;
+    if (v200 - (v0 + 2.0 * pct)).abs() > 1e-6 {
+        return None;
+    }
+    Some((pct, v0))
+}
+
+fn classify_flex_basis(
+    flex_basis: &Option<FlexBasis>,
+    font_size: f64,
+    root_font_size: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<FlexClass, NodeError> {
+    let fb = match flex_basis {
+        None => return Ok(FlexClass::unset()),
+        Some(fb) => fb,
+    };
+    match fb {
+        FlexBasis::Auto => Ok(FlexClass {
+            record: FlexRecord::Auto,
+            kind: 0,
+            value: 0.0,
+            px_term: 0.0,
+        }),
+        FlexBasis::Content => Ok(FlexClass {
+            record: FlexRecord::None,
+            kind: 1,
+            value: 0.0,
+            px_term: 0.0,
+        }),
+        FlexBasis::Length { value, unit } => match unit {
+            LenUnit::Px => Ok(FlexClass {
+                record: FlexRecord::Number(*value),
+                kind: 0,
+                value: 0.0,
+                px_term: 0.0,
+            }),
+            LenUnit::Percent => Ok(FlexClass {
+                record: FlexRecord::Length {
+                    value: *value,
+                    unit: U2_PERCENT,
+                },
+                kind: 0,
+                value: 0.0,
+                px_term: 0.0,
+            }),
+            LenUnit::Em => Ok(FlexClass {
+                record: FlexRecord::Length { value: *value, unit: U2_EM },
+                kind: 0,
+                value: 0.0,
+                px_term: 0.0,
+            }),
+            LenUnit::Rem => Ok(FlexClass {
+                record: FlexRecord::Length { value: *value, unit: U2_REM },
+                kind: 0,
+                value: 0.0,
+                px_term: 0.0,
+            }),
+            LenUnit::Vw => Ok(FlexClass {
+                record: FlexRecord::Length { value: *value, unit: U2_VW },
+                kind: 0,
+                value: 0.0,
+                px_term: 0.0,
+            }),
+            LenUnit::Vh => Ok(FlexClass {
+                record: FlexRecord::Length { value: *value, unit: U2_VH },
+                kind: 0,
+                value: 0.0,
+                px_term: 0.0,
+            }),
+            LenUnit::Ch => Ok(FlexClass {
+                record: FlexRecord::None,
+                kind: 2,
+                value: *value,
+                px_term: 0.0,
+            }),
+            _ => Err(NodeError::non_representable()),
+        },
+        FlexBasis::Calc { expression } => {
+            let ctx = LengthCtx::new(font_size, root_font_size, viewport_w, viewport_h)
+                .with_percent_base(viewport_w);
+            if expression.contains('%') {
+                let (pct, px) = match percent_decomp(expression, ctx) {
+                    Some(v) => v,
+                    None => return Err(NodeError::non_representable()),
+                };
+                if pct != 0.0 && px != 0.0 {
+                    return Ok(FlexClass {
+                        record: FlexRecord::None,
+                        kind: 3,
+                        value: pct,
+                        px_term: px,
+                    });
+                }
+                if pct != 0.0 {
+                    return Ok(FlexClass {
+                        record: FlexRecord::Length {
+                            value: pct,
+                            unit: U2_PERCENT,
+                        },
+                        kind: 0,
+                        value: 0.0,
+                        px_term: 0.0,
+                    });
+                }
+                return Ok(FlexClass {
+                    record: FlexRecord::Number(px),
+                    kind: 0,
+                    value: 0.0,
+                    px_term: 0.0,
+                });
+            }
+            let res = match evaluate_calc(expression, &ctx) {
+                Some(res) if res.is_length && res.value.is_finite() => res,
+                _ => return Err(NodeError::non_representable()),
+            };
+            Ok(FlexClass {
+                record: FlexRecord::Number(res.value),
+                kind: 0,
+                value: 0.0,
+                px_term: 0.0,
+            })
+        }
+    }
+}
+
+struct InheritedEnumSlot {
+    prop: &'static str,
+    slot: usize,
+    map: &'static [(&'static str, u32)],
+    fallback: u32,
+}
+
+const TEXT_ALIGN_MAP: &[(&str, u32)] = &[
+    ("left", 0),
+    ("center", 1),
+    ("right", 2),
+    ("justify", 3),
+    ("start", 4),
+    ("end", 5),
+];
+const WHITE_SPACE_LEGACY_MAP: &[(&str, u32)] = &[
+    ("normal", 0),
+    ("nowrap", 1),
+    ("pre", 2),
+    ("pre-wrap", 3),
+    ("pre-line", 4),
+];
+const TEXT_TRANSFORM_MAP: &[(&str, u32)] = &[
+    ("none", 0),
+    ("uppercase", 1),
+    ("lowercase", 2),
+    ("capitalize", 3),
+];
+const VISIBILITY_MAP: &[(&str, u32)] = &[("visible", 0), ("hidden", 1), ("collapse", 2)];
+const POINTER_EVENTS_MAP: &[(&str, u32)] = &[("auto", 0), ("none", 1)];
+
+const INHERITED_ENUM_SLOTS: &[InheritedEnumSlot] = &[
+    InheritedEnumSlot { prop: "text-align", slot: L_TEXT_ALIGN, map: TEXT_ALIGN_MAP, fallback: 0 },
+    InheritedEnumSlot { prop: "white-space", slot: L_WHITE_SPACE, map: WHITE_SPACE_LEGACY_MAP, fallback: 0 },
+    InheritedEnumSlot { prop: "text-transform", slot: L_TEXT_TRANSFORM, map: TEXT_TRANSFORM_MAP, fallback: 0 },
+    InheritedEnumSlot { prop: "visibility", slot: L_VISIBILITY, map: VISIBILITY_MAP, fallback: 0 },
+    InheritedEnumSlot { prop: "pointer-events", slot: L_POINTER_EVENTS, map: POINTER_EVENTS_MAP, fallback: 0 },
+];
+
+const DISPLAY_MAP: &[(&str, u32)] = &[
+    ("none", 0),
+    ("block", 1),
+    ("inline", 2),
+    ("inline-block", 3),
+    ("flex", 4),
+    ("inline-flex", 5),
+    ("grid", 6),
+    ("inline-grid", 7),
+    ("contents", 8),
+    ("table", 9),
+    ("inline-table", 10),
+    ("table-row-group", 11),
+    ("table-header-group", 12),
+    ("table-footer-group", 13),
+    ("table-row", 14),
+    ("table-cell", 15),
+    ("table-column-group", 16),
+    ("table-column", 17),
+    ("table-caption", 18),
+];
+const POSITION_MAP: &[(&str, u32)] = &[
+    ("static", 0),
+    ("relative", 1),
+    ("absolute", 2),
+    ("fixed", 3),
+    ("sticky", 4),
+];
+const BOX_SIZING_MAP: &[(&str, u32)] = &[("content-box", 0), ("border-box", 1)];
+const OVERFLOW_MAP: &[(&str, u32)] = &[
+    ("visible", 0),
+    ("hidden", 1),
+    ("scroll", 2),
+    ("auto", 3),
+    ("clip", 4),
+];
+const FLEX_DIRECTION_MAP: &[(&str, u32)] = &[
+    ("row", 0),
+    ("row-reverse", 1),
+    ("column", 2),
+    ("column-reverse", 3),
+];
+const FLEX_WRAP_MAP: &[(&str, u32)] = &[("nowrap", 0), ("wrap", 1), ("wrap-reverse", 2)];
+const ALIGN_ITEMS_MAP: &[(&str, u32)] = &[
+    ("stretch", 0),
+    ("flex-start", 1),
+    ("flex-end", 2),
+    ("center", 3),
+    ("baseline", 4),
+    ("start", 5),
+    ("end", 6),
+    ("normal", 7),
+];
+const JUSTIFY_MAP: &[(&str, u32)] = &[
+    ("flex-start", 0),
+    ("start", 0),
+    ("center", 1),
+    ("flex-end", 2),
+    ("end", 2),
+    ("space-between", 3),
+    ("space-around", 4),
+    ("space-evenly", 5),
+    ("normal", 6),
+];
+const BORDER_WIDTH_KEYWORDS: &[(&str, f64)] = &[("thin", 1.0), ("medium", 3.0), ("thick", 5.0)];
+
+fn lookup_u32(map: &[(&str, u32)], key: &str) -> Option<u32> {
+    map.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+fn write_unit_slot(rec: &mut LegacyRecord, slot: usize, unit: u32, value: f64) {
+    rec.write_u32(slot, unit);
+    rec.write_f32(slot + 1, value);
+}
+
+fn resolve_font_size_first(
+    own: Option<&String>,
+    parent_font_size: f64,
+    root_font_size: f64,
+    default_font_size: f64,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> f64 {
+    if let Some(value) = own {
+        let lv = value.to_lowercase();
+        if lv == "initial" {
+            return default_font_size;
+        }
+        if lv != "inherit" {
+            if let Some(v) = resolve_font_size(value, parent_font_size, root_font_size, viewport_w, viewport_h) {
+                return v;
+            }
+        }
+    }
+    parent_font_size
+}
+
+fn normalize_white_space_keyword(raw: Option<&String>, fallback: &str) -> String {
+    if let Some(v) = raw {
+        let low = trim_ws(v).to_lowercase();
+        if matches!(low.as_str(), "normal" | "nowrap" | "pre" | "pre-wrap" | "pre-line" | "break-spaces") {
+            return low;
+        }
+    }
+    fallback.to_string()
+}
+
+fn normalize_simple_keyword(raw: Option<&String>, allowed: &[&str], fallback: &str) -> String {
+    if let Some(v) = raw {
+        let low = trim_ws(v).to_lowercase();
+        if allowed.contains(&low.as_str()) {
+            return low;
+        }
+    }
+    fallback.to_string()
+}
+
+fn white_space_by_enum(code: u32) -> &'static str {
+    match code {
+        0 => "normal",
+        1 => "nowrap",
+        2 => "pre",
+        3 => "pre-wrap",
+        4 => "pre-line",
+        _ => "normal",
+    }
+}
+
+pub struct ResolveOutput {
+    pub records: Vec<[u32; 128]>,
+    pub errors: Vec<u32>,
+    pub side_tables: SideTables,
+    pub resolved_nodes: u32,
+}
+
+pub fn resolve_all(table: &RuleTable, tree: &Tree) -> ResolveOutput {
+    let env = MediaEnv::from_tree(tree);
+    let index = SelectorIndex::build(table);
+    let node_count = tree.nodes.len();
+    let mut out = ResolveOutput {
+        records: vec![[0u32; 128]; node_count],
+        errors: vec![0u32; node_count],
+        side_tables: SideTables::default(),
+        resolved_nodes: 0,
+    };
+    let mut entries: Vec<Option<ComputedEntry>> = vec![None; node_count];
+    for node_index in 0..node_count {
+        let node = &tree.nodes[node_index as usize];
+        if !node.is_element() {
+            continue;
+        }
+        let parent_entry = node
+            .parent
+            .and_then(|p| entries[p as usize].as_ref());
+        let entry = resolve_node(table, tree, &index, &env, node_index as u32, parent_entry);
+        let side_snapshot = out.side_tables.snapshot();
+        match emit_node(&entry, &mut out.side_tables, tree.viewport_w, tree.viewport_h) {
+            Ok(words) => {
+                out.records[node_index] = words;
+                out.errors[node_index] = NODE_ERR_NONE;
+                out.resolved_nodes += 1;
+            }
+            Err(err) => {
+                out.side_tables.restore(side_snapshot);
+                if entry.error.is_none() {
+                    out.errors[node_index] = err.0;
+                }
+            }
+        }
+        if let Some(err) = entry.error {
+            out.errors[node_index] = err.0;
+        }
+        entries[node_index] = Some(entry);
+    }
+    out
+}
+
+fn resolve_node(
+    table: &RuleTable,
+    tree: &Tree,
+    index: &SelectorIndex,
+    env: &MediaEnv,
+    node_index: u32,
+    parent: Option<&ComputedEntry>,
+) -> ComputedEntry {
+    let viewport_w = tree.viewport_w;
+    let viewport_h = tree.viewport_h;
+    let default_font_size = tree.default_font_size;
+
+    let mut decls: Vec<Decl> = Vec::new();
+    for (rule_index, spec) in index.matching_rules(table, tree, node_index, env) {
+        let rule = &table.rules[rule_index as usize];
+        let mut normalized_index = 0u32;
+        for d in &rule.decls {
+            let prop = normalize_property_name(&table.string_lossy(d.prop));
+            if prop.is_empty() {
+                continue;
+            }
+            let raw_value = table.string_lossy(d.value);
+            let (value, important) = split_important(&raw_value, d.important);
+            if value.is_empty() {
+                continue;
+            }
+            decls.push(Decl {
+                prop,
+                value,
+                important,
+                inline: false,
+                ua: false,
+                specificity: spec.0,
+                order: rule.order,
+                index: normalized_index,
+            });
+            normalized_index += 1;
+        }
+    }
+    if tree.ua_defaults {
+        collect_ua_declarations(tree, node_index, &mut decls);
+    }
+    collect_inline_declarations(tree, node_index, &mut decls);
+
+    // cascadeRaw: priority sort, last (highest priority) declaration wins.
+    let mut sorted_all = decls.clone();
+    sorted_all.sort_by(compare_priority);
+    let mut winners: Vec<Decl> = Vec::new();
+    for d in &sorted_all {
+        set_decl(&mut winners, d.clone());
+    }
+
+    let parent_custom = parent.map(|p| p.raw_custom.clone()).unwrap_or_default();
+    let mut raw_custom = parent_custom;
+    for d in &winners {
+        if !d.prop.starts_with("--") {
+            continue;
+        }
+        let kw = trim_ws(&d.value).to_lowercase();
+        if kw == "initial" {
+            raw_custom.remove(&d.prop);
+        } else if kw == "inherit" || kw == "unset" {
+            // keep inherited entry
+        } else {
+            raw_custom.insert(d.prop.clone(), d.value.clone());
+        }
+    }
+    let lookup = |name: &str| -> Option<String> { raw_custom.get(name).cloned() };
+
+    // Fail-closed detection for JS-supported value families the kernel slice
+    // does not implement. Without this the declaration would be silently
+    // dropped and the row would diverge with error 0.
+    let mut unsupported_value = false;
+    for d in &decls {
+        if d.prop.starts_with("--") {
+            continue;
+        }
+        let value = match resolve_vars(&d.value, &lookup) {
+            Some(v) => trim_ws(&v).to_string(),
+            None => continue,
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let prop = d.prop.as_str();
+        if values::has_env_function(&value) {
+            // env()/safe-area resolution is out of the PoC slice while the JS
+            // resolver implements it (known safe-area names, unknown-name
+            // fallbacks, calc(), filter/shadow/transform/clip-path values).
+            // Fail closed for every non-custom property instead of silently
+            // dropping the declaration.
+            unsupported_value = true;
+        } else if value_can_carry_color(prop) && values::has_unsupported_color_function(&value) {
+            unsupported_value = true;
+        } else if prop.starts_with("background")
+            && values::has_unsupported_gradient_function(&value)
+        {
+            unsupported_value = true;
+        } else if prop == "object-position" && values::is_unsupported_object_position(&value) {
+            unsupported_value = true;
+        }
+    }
+
+    let parent_font_size = parent.map(|p| p.font_size).unwrap_or(default_font_size);
+    let root_font_size = parent
+        .map(|p| p.root_font_size_for_children)
+        .unwrap_or(default_font_size);
+    let parent_color = parent.map(|p| p.color).unwrap_or(Color::BLACK);
+
+    let mut filter_opts = FilterOpts {
+        current_color: parent_color,
+        length_ctx: LengthCtx::new(parent_font_size, root_font_size, viewport_w, viewport_h),
+    };
+
+    let mut normal_decls: Vec<Decl> = Vec::new();
+    let mut side_decls: Vec<Decl> = Vec::new();
+    for d in &decls {
+        if !d.prop.starts_with("--") && is_side_table_cascade_prop(&d.prop) {
+            side_decls.push(d.clone());
+        } else {
+            normal_decls.push(d.clone());
+        }
+    }
+    let filtered_normal = filter_side_table_decls(&normal_decls, &lookup, &filter_opts, true);
+    let mut normal_sorted: Vec<Decl> = filtered_normal
+        .iter()
+        .filter(|d| !d.prop.starts_with("--"))
+        .cloned()
+        .collect();
+    normal_sorted.sort_by(compare_priority);
+    let normal_longhands = build_longhand_map(&normal_sorted, &lookup).longhands;
+
+    let font_size = resolve_font_size_first(
+        normal_longhands.get("font-size"),
+        parent_font_size,
+        root_font_size,
+        default_font_size,
+        viewport_w,
+        viewport_h,
+    );
+    let root_font_size_for_children = parent
+        .map(|p| p.root_font_size_for_children)
+        .unwrap_or(font_size);
+    let rem_base = root_font_size_for_children;
+    filter_opts.length_ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h);
+    let accepted_side = filter_side_table_decls(&side_decls, &lookup, &filter_opts, false);
+    let mut filtered_winners = filtered_normal;
+    for d in accepted_side {
+        set_decl(&mut filtered_winners, d);
+    }
+
+    let mut declared_side_props: HashSet<String> = HashSet::new();
+    for d in &filtered_winners {
+        if d.prop.starts_with("--") {
+            continue;
+        }
+        for lp in longhands_of(&d.prop) {
+            declared_side_props.insert(lp);
+        }
+        declared_side_props.insert(d.prop.clone());
+    }
+    let mut all_decl_props: HashSet<String> = HashSet::new();
+    for d in &decls {
+        if d.prop.starts_with("--") {
+            continue;
+        }
+        all_decl_props.insert(d.prop.clone());
+        for lp in longhands_of(&d.prop) {
+            all_decl_props.insert(lp);
+        }
+    }
+    let mut sorted_winners: Vec<Decl> = filtered_winners
+        .iter()
+        .filter(|d| !d.prop.starts_with("--"))
+        .cloned()
+        .collect();
+    sorted_winners.sort_by(compare_priority);
+
+    let longhand_map = build_longhand_map(&sorted_winners, &lookup);
+    let longhands = &longhand_map.longhands;
+    let reset_longhands = &longhand_map.reset_longhands;
+
+    // Effective values.
+    let mut effective: BTreeMap<String, String> = BTreeMap::new();
+    let mut initial_set: HashSet<String> = HashSet::new();
+    let mut inherited_longhands: HashSet<String> = HashSet::new();
+    for (p, v) in longhands {
+        let lv = v.to_lowercase();
+        if lv == "initial" {
+            initial_set.insert(p.clone());
+            continue;
+        }
+        if lv == "inherit" {
+            inherited_longhands.insert(p.clone());
+            if let Some(parent) = parent {
+                let pv = parent
+                    .effective
+                    .get(p)
+                    .or_else(|| parent.inherited_effective.get(p));
+                if let Some(pv) = pv {
+                    effective.insert(p.clone(), pv.clone());
+                }
+            }
+            continue;
+        }
+        effective.insert(p.clone(), v.clone());
+    }
+    let parent_inherited = parent.map(|p| &p.inherited_effective);
+    for p in INHERITED_PROPS {
+        if effective.contains_key(*p) || initial_set.contains(*p) {
+            continue;
+        }
+        if let Some(pi) = parent_inherited {
+            if let Some(v) = pi.get(*p) {
+                effective.insert((*p).to_string(), v.clone());
+            }
+        }
+    }
+    let mut inherited_effective: BTreeMap<String, String> = BTreeMap::new();
+    for p in INHERITED_PROPS {
+        if let Some(v) = effective.get(*p) {
+            inherited_effective.insert((*p).to_string(), v.clone());
+        }
+    }
+
+    let mut entry = ComputedEntry {
+        font_size,
+        root_font_size_for_children,
+        raw_custom,
+        effective: effective.clone(),
+        inherited_effective,
+        ..ComputedEntry::default()
+    };
+
+    let mut rec = LegacyRecord::new();
+    rec.write_f32(L_FONT_SIZE, font_size);
+
+    // color
+    let mut color = if initial_set.contains("color") {
+        Color::BLACK
+    } else {
+        parent_color
+    };
+    if let Some(raw) = effective.get("color") {
+        if let Some(c) = parse_color(raw, Some(parent_color)) {
+            color = c;
+        }
+    }
+    rec.write_color(L_COLOR_R, color);
+    entry.color = color;
+
+    if let Some(raw) = effective.get("background-color") {
+        if let Some(c) = parse_color(raw, Some(color)) {
+            rec.write_color(L_BG_COLOR_R, c);
+        }
+    }
+    if let Some(raw) = first_defined(
+        &effective,
+        &[
+            "border-color",
+            "border-top-color",
+            "border-right-color",
+            "border-bottom-color",
+            "border-left-color",
+        ],
+    ) {
+        if let Some(c) = parse_color(raw, Some(color)) {
+            rec.write_color(L_BORDER_COLOR_R, c);
+        }
+    }
+    if let Some(raw) = first_defined(
+        &effective,
+        &[
+            "border-style",
+            "border-top-style",
+            "border-right-style",
+            "border-bottom-style",
+            "border-left-style",
+        ],
+    ) {
+        let low = trim_ws(raw).to_lowercase();
+        let code = match low.as_str() {
+            "none" | "hidden" => Some(0u32),
+            "solid" => Some(1),
+            "dashed" => Some(2),
+            "dotted" => Some(3),
+            _ => None,
+        };
+        if let Some(code) = code {
+            rec.write_u32(L_BORDER_STYLE, code);
+        }
+    }
+
+    // font-weight
+    let mut font_weight = parent.map(|p| p.font_weight).unwrap_or(400.0);
+    if let Some(v) = longhands.get("font-weight") {
+        let lv = v.to_lowercase();
+        if lv == "initial" {
+            font_weight = 400.0;
+        } else if lv != "inherit" {
+            if let Some(w) = resolve_font_weight(v, font_weight) {
+                font_weight = w;
+            }
+        }
+    }
+    rec.write_f32(L_FONT_WEIGHT, font_weight);
+    entry.font_weight = font_weight;
+
+    // line-height
+    let mut line_height = font_size * 1.2;
+    if let Some(raw) = effective.get("line-height") {
+        if let Some(lh) = resolve_line_height(raw, font_size, parent_font_size, rem_base, viewport_w, viewport_h) {
+            line_height = lh;
+        }
+    }
+    rec.write_f32(L_LINE_HEIGHT, line_height);
+
+    // letter-spacing
+    let mut letter_spacing = if initial_set.contains("letter-spacing") {
+        0.0
+    } else {
+        parent.map(|p| p.letter_spacing).unwrap_or(0.0)
+    };
+    if let Some(raw) = effective.get("letter-spacing") {
+        let inherited_from_parent = parent_inherited
+            .map(|pi| pi.contains_key("letter-spacing") && !longhands.contains_key("letter-spacing"))
+            .unwrap_or(false)
+            && parent.is_some();
+        if !inherited_longhands.contains("letter-spacing") && !inherited_from_parent {
+            let s = trim_ws(raw).to_lowercase();
+            if s == "normal" {
+                letter_spacing = 0.0;
+            } else {
+                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h);
+                if let Some(px) = resolve_px_value(raw, &ctx) {
+                    letter_spacing = px;
+                }
+            }
+        }
+    }
+    rec.write_f32(L_LETTER_SPACING, letter_spacing);
+    entry.letter_spacing = letter_spacing;
+
+    // inherited enum slots
+    for slot in INHERITED_ENUM_SLOTS {
+        let mut value: Option<u32> = None;
+        if let Some(raw) = effective.get(slot.prop) {
+            if let Some(code) = lookup_u32(slot.map, &trim_ws(raw).to_lowercase()) {
+                value = Some(code);
+            }
+        }
+        let resolved = match value {
+            Some(v) => v,
+            None => {
+                if !initial_set.contains(slot.prop) {
+                    if let Some(parent) = parent {
+                        if let Some(v) = parent.enum_computed.get(slot.prop) {
+                            *v
+                        } else {
+                            slot.fallback
+                        }
+                    } else {
+                        slot.fallback
+                    }
+                } else {
+                    slot.fallback
+                }
+            }
+        };
+        rec.write_u32(slot.slot, resolved);
+        entry.enum_computed.insert(slot.prop.to_string(), resolved);
+    }
+
+    // non-inherited enum slots
+    let enum_slots: &[(&str, usize, &[(&str, u32)])] = &[
+        ("display", L_DISPLAY, DISPLAY_MAP),
+        ("position", L_POSITION, POSITION_MAP),
+        ("box-sizing", L_BOX_SIZING, BOX_SIZING_MAP),
+        ("overflow-x", L_OVERFLOW_X, OVERFLOW_MAP),
+        ("overflow-y", L_OVERFLOW_Y, OVERFLOW_MAP),
+        ("flex-direction", L_FLEX_DIR, FLEX_DIRECTION_MAP),
+        ("flex-wrap", L_FLEX_WRAP, FLEX_WRAP_MAP),
+        ("align-items", L_ALIGN_ITEMS, ALIGN_ITEMS_MAP),
+        ("justify-content", L_JUSTIFY, JUSTIFY_MAP),
+    ];
+    for (prop, slot, map) in enum_slots {
+        if let Some(raw) = effective.get(*prop) {
+            if let Some(code) = lookup_u32(map, &trim_ws(raw).to_lowercase()) {
+                rec.write_u32(*slot, code);
+            }
+        }
+    }
+
+    // font-family
+    if let Some(raw) = effective.get("font-family") {
+        entry.font_family = Some(trim_ws(raw).to_string());
+    }
+
+    // shadows
+    let shadow_ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h)
+        .with_percent_base(viewport_w);
+    let mut text_shadow: Vec<ShadowLayer> = if initial_set.contains("text-shadow") {
+        Vec::new()
+    } else {
+        parent.map(|p| p.text_shadow.clone()).unwrap_or_default()
+    };
+    if let Some(raw) = effective.get("text-shadow") {
+        if trim_ws(raw).to_lowercase() == "none" {
+            text_shadow = Vec::new();
+        } else if let Some(parsed) = parse_shadow_list(raw, Some(color), &shadow_ctx) {
+            text_shadow = parsed;
+        }
+    }
+    let mut box_shadow: Vec<ShadowLayer> = Vec::new();
+    if let Some(raw) = effective.get("box-shadow") {
+        if trim_ws(raw).to_lowercase() == "none" {
+            box_shadow = Vec::new();
+        } else if let Some(parsed) = parse_shadow_list(raw, Some(color), &shadow_ctx) {
+            box_shadow = parsed;
+        }
+    }
+    entry.text_shadow = text_shadow.clone();
+    entry.box_shadow = box_shadow.clone();
+
+    // computed typography strings
+    let legacy_ws = *entry.enum_computed.get("white-space").unwrap_or(&0);
+    let white_space = normalize_white_space_keyword(
+        effective.get("white-space"),
+        white_space_by_enum(legacy_ws),
+    );
+    let word_break = normalize_simple_keyword(
+        effective.get("word-break"),
+        &["normal", "break-all", "keep-all", "break-word"],
+        "normal",
+    );
+    let overflow_wrap = normalize_simple_keyword(
+        effective.get("overflow-wrap"),
+        &["normal", "break-word", "anywhere"],
+        "normal",
+    );
+    entry.white_space = white_space.clone();
+    entry.word_break = word_break.clone();
+    entry.overflow_wrap = overflow_wrap.clone();
+
+    // transform
+    if let Some(raw) = effective.get("transform") {
+        if trim_ws(raw).to_lowercase() != "none" {
+            match parse_transform(raw) {
+                TransformOutcome::Ok(t) => entry.transform = Some(t),
+                TransformOutcome::Invalid => {}
+                TransformOutcome::Unsupported => {
+                    entry.error = Some(NodeError::unsupported());
+                }
+            }
+        }
+    }
+
+    // background-image layers
+    if let Some(raw) = effective.get("background-image") {
+        if let Some(layers) = parse_background_image_layers(raw, Some(color)) {
+            if layers.len() == 1 {
+                match &layers[0] {
+                    BgImageLayer::Gradient(g) => {
+                        let has_length_stop = g.stops.iter().any(|s| s.length.is_some());
+                        if !has_length_stop {
+                            entry.single_gradient = Some(g.clone());
+                        }
+                    }
+                    BgImageLayer::Url(url) => {
+                        entry.single_url = Some(url.clone());
+                    }
+                }
+            }
+            entry.background_layers = Some(layers);
+        }
+    }
+
+    // UNIT_SLOTS
+    let unit_slots: &[(&str, usize, bool)] = &[
+        ("left", L_LEFT_U, false),
+        ("top", L_TOP_U, true),
+        ("right", L_RIGHT_U, false),
+        ("bottom", L_BOTTOM_U, true),
+        ("width", L_WIDTH_U, false),
+        ("height", L_HEIGHT_U, true),
+        ("min-width", L_MIN_W_U, false),
+        ("max-width", L_MAX_W_U, false),
+        ("min-height", L_MIN_H_U, true),
+        ("max-height", L_MAX_H_U, true),
+    ];
+    let mut calc_lengths: Vec<(String, (f64, f64))> = Vec::new();
+    for (prop, slot, height_base) in unit_slots {
+        let raw = match effective.get(*prop) {
+            Some(r) => r,
+            None => continue,
+        };
+        if raw.to_lowercase().contains("env(") {
+            // env()/safe-area is out of the PoC slice.
+            entry.error = Some(NodeError::unsupported());
+            continue;
+        }
+        let len = match parse_length(raw) {
+            Some(l) => l,
+            None => continue,
+        };
+        let percent_base = if *height_base { viewport_h } else { viewport_w };
+        match len.unit {
+            LenUnit::None => {
+                if *prop != "max-width" && *prop != "max-height" {
+                    continue;
+                }
+                write_unit_slot(&mut rec, *slot, U1_NONE, 0.0);
+            }
+            LenUnit::Calc => {
+                if matches!(*prop, "left" | "right" | "top" | "bottom") {
+                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+                    if let Some((pct, px)) = percent_decomp(&len.expression, ctx) {
+                        if pct != 0.0 {
+                            let margin_prop = format!("margin-{prop}");
+                            let margin_raw = effective.get(&margin_prop);
+                            let margin_is_auto = margin_raw
+                                .map(|m| trim_ws(m).to_lowercase() == "auto")
+                                .unwrap_or(false);
+                            if !margin_is_auto {
+                                calc_lengths.push(((*prop).to_string(), (pct, px)));
+                                write_unit_slot(&mut rec, *slot, U1_PCT, pct);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h)
+                    .with_percent_base(percent_base);
+                if let Some(px) = resolve_length(&len, &ctx) {
+                    if px.is_finite() {
+                        write_unit_slot(&mut rec, *slot, U1_PX, px);
+                    }
+                }
+            }
+            LenUnit::Auto => {
+                if *prop == "max-width" || *prop == "max-height" {
+                    continue;
+                }
+                write_unit_slot(&mut rec, *slot, U1_AUTO, 0.0);
+            }
+            LenUnit::Px => write_unit_slot(&mut rec, *slot, U1_PX, len.value),
+            LenUnit::Em => write_unit_slot(&mut rec, *slot, U1_PX, len.value * parent_font_size),
+            LenUnit::Rem => write_unit_slot(&mut rec, *slot, U1_PX, len.value * rem_base),
+            LenUnit::Percent => write_unit_slot(&mut rec, *slot, U1_PCT, len.value),
+            LenUnit::Vw => write_unit_slot(&mut rec, *slot, U1_VW, len.value),
+            LenUnit::Vh => write_unit_slot(&mut rec, *slot, U1_VH, len.value),
+            LenUnit::Ch => continue,
+        }
+    }
+
+    // FLOAT_PX_SLOTS
+    let float_px_slots: &[(&str, usize)] = &[
+        ("margin-top", L_MT),
+        ("margin-left", L_ML),
+        ("margin-right", L_MR),
+        ("margin-bottom", L_MB),
+        ("padding-top", L_PT),
+        ("padding-left", L_PL),
+        ("padding-right", L_PR),
+        ("padding-bottom", L_PB),
+        ("border-top-width", L_BT),
+        ("border-left-width", L_BL),
+        ("border-right-width", L_BR),
+        ("border-bottom-width", L_BB),
+        ("border-top-left-radius", L_RADIUS_TL),
+        ("border-top-right-radius", L_RADIUS_TR),
+        ("border-bottom-right-radius", L_RADIUS_BR),
+        ("border-bottom-left-radius", L_RADIUS_BL),
+    ];
+    for (prop, slot) in float_px_slots {
+        let raw = match effective.get(*prop) {
+            Some(r) => r,
+            None => continue,
+        };
+        let px = if prop.starts_with("border-") && prop.ends_with("-width") {
+            let low = trim_ws(raw).to_lowercase();
+            if let Some((_, v)) = BORDER_WIDTH_KEYWORDS.iter().find(|(k, _)| *k == low) {
+                Some(*v)
+            } else {
+                let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+                resolve_px_value(raw, &ctx)
+            }
+        } else {
+            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+            resolve_px_value(raw, &ctx)
+        };
+        if let Some(px) = px {
+            rec.write_f32(*slot, px);
+        }
+    }
+    for (prop, (_, px)) in &calc_lengths {
+        let margin_slot = match prop.as_str() {
+            "left" => L_ML,
+            "right" => L_MR,
+            "top" => L_MT,
+            "bottom" => L_MB,
+            _ => continue,
+        };
+        let current = rec.read_f32(margin_slot) as f64;
+        let base = if current.is_finite() { current } else { 0.0 };
+        rec.write_f32(margin_slot, base + px);
+    }
+
+    // row-gap / column-gap
+    if let Some(raw) = effective.get("row-gap") {
+        if trim_ws(raw).to_lowercase() != "normal" {
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+                .with_percent_base(viewport_h);
+            if let Some(px) = resolve_px_value(raw, &ctx) {
+                if px.is_finite() && px >= 0.0 {
+                    rec.write_f32(L_GAP_Y, px);
+                }
+            }
+        }
+    }
+    if let Some(raw) = effective.get("column-gap") {
+        if trim_ws(raw).to_lowercase() != "normal" {
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+                .with_percent_base(viewport_w);
+            if let Some(px) = resolve_px_value(raw, &ctx) {
+                if px.is_finite() && px >= 0.0 {
+                    rec.write_f32(L_GAP_X, px);
+                }
+            }
+        }
+    }
+
+    // opacity
+    if let Some(raw) = effective.get("opacity") {
+        let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+        if let Some(v) = parse_number_or_percent(raw, &ctx) {
+            rec.write_f32(L_OPACITY, v.min(1.0).max(0.0));
+        }
+    }
+    // z-index
+    if let Some(raw) = effective.get("z-index") {
+        let s = trim_ws(raw).to_lowercase();
+        if s == "auto" {
+            rec.write_i32(L_Z_INDEX, 0);
+        } else if is_integer_token(&s) {
+            if let Ok(v) = s.parse::<i64>() {
+                rec.write_i32(L_Z_INDEX, v as i32);
+            }
+        }
+    }
+    // flex-grow / flex-shrink
+    for (prop, slot) in [("flex-grow", L_FLEX_GROW), ("flex-shrink", L_FLEX_SHRINK)] {
+        let raw = match effective.get(prop) {
+            Some(r) => r,
+            None => continue,
+        };
+        let s = trim_ws(raw).to_string();
+        let lower = s.to_lowercase();
+        if lower.starts_with("calc(")
+            || lower.starts_with("clamp(")
+            || lower.starts_with("min(")
+            || lower.starts_with("max(")
+        {
+            let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+            if let Some(res) = evaluate_calc(&s, &ctx) {
+                if !res.is_length && res.value.is_finite() && res.value >= 0.0 {
+                    rec.write_f32(slot, res.value);
+                }
+            }
+            continue;
+        }
+        if !is_number_token(&s) {
+            continue;
+        }
+        if let Ok(n) = s.parse::<f64>() {
+            if n.is_finite() && n >= 0.0 {
+                rec.write_f32(slot, n);
+            }
+        }
+    }
+    // backdrop-filter record blur slot
+    if let Some(raw) = effective.get("backdrop-filter") {
+        let s = trim_ws(raw).to_lowercase();
+        if s == "none" {
+            rec.write_f32(L_BACKDROP_BLUR, 0.0);
+        } else {
+            let lower_raw = raw.to_lowercase();
+            if let Some(pos) = lower_raw.find("blur(") {
+                let arg_start = pos + 5;
+                let chars: Vec<char> = raw.chars().collect();
+                let lower_chars: Vec<char> = lower_raw.chars().collect();
+                let mut depth = 1i32;
+                let mut arg_end: Option<usize> = None;
+                let mut i = arg_start;
+                while i < chars.len() {
+                    if chars[i] == '(' {
+                        depth += 1;
+                    } else if chars[i] == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            arg_end = Some(i);
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                if let Some(end) = arg_end {
+                    let _ = lower_chars;
+                    let arg: String = chars[arg_start..end].iter().collect();
+                    let arg = trim_ws(&arg);
+                    let ctx = LengthCtx::new(parent_font_size, rem_base, viewport_w, viewport_h);
+                    if let Some(px) = resolve_px_value(arg, &ctx) {
+                        rec.write_f32(L_BACKDROP_BLUR, px.max(0.0));
+                    }
+                }
+            }
+        }
+    }
+
+    // margin auto flags
+    let is_auto = |prop: &str| -> bool {
+        effective
+            .get(prop)
+            .map(|v| trim_ws(v).to_lowercase() == "auto")
+            .unwrap_or(false)
+    };
+    entry.margin_auto = [
+        is_auto("margin-top"),
+        is_auto("margin-right"),
+        is_auto("margin-bottom"),
+        is_auto("margin-left"),
+    ];
+
+    // flex-basis
+    let has_flex_basis_decl = declared_side_props.contains("flex-basis") || longhands.contains_key("flex-basis");
+    if has_flex_basis_decl {
+        let raw = effective.get("flex-basis").map(|s| s.as_str()).unwrap_or("auto");
+        let parsed = parse_flex_basis(raw).unwrap_or(FlexBasis::Auto);
+        let value = match parsed {
+            FlexBasis::Calc { expression } => {
+                let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+                    .with_percent_base(viewport_w);
+                match resolve_length(
+                    &values::Length {
+                        value: 0.0,
+                        unit: LenUnit::Calc,
+                        expression: expression.clone(),
+                    },
+                    &ctx,
+                ) {
+                    Some(px) if px.is_finite() => {
+                        if px < 0.0 {
+                            None
+                        } else {
+                            Some(FlexBasis::Length { value: px, unit: LenUnit::Px })
+                        }
+                    }
+                    _ => Some(FlexBasis::Calc { expression }),
+                }
+            }
+            other => Some(other),
+        };
+        if let Some(v) = value {
+            entry.flex_basis = Some(v);
+            match classify_flex_basis(&entry.flex_basis, font_size, rem_base, viewport_w, viewport_h) {
+                Ok(fc) => entry.flex_class = fc,
+                Err(err) => {
+                    entry.error = Some(err);
+                }
+            }
+        }
+        // when value resolved to None (negative calc), JS buildFlexBasis returns null and
+        // classifyFlexBasis receives null -> unset.
+    }
+
+    // text-stroke
+    let width_touched = declared_side_props.contains("text-stroke-width");
+    let color_touched = declared_side_props.contains("text-stroke-color");
+    let width_inherited = inherited_longhands.contains("text-stroke-width");
+    let parent_stroke = parent.and_then(|p| p.text_stroke.clone());
+    if width_touched || color_touched || parent_stroke.is_some() {
+        let width = if width_touched && !width_inherited {
+            match effective.get("text-stroke-width") {
+                None => 0.0,
+                Some(raw) => {
+                    let len = parse_length(raw);
+                    let mut px: Option<f64> = None;
+                    if let Some(l) = len {
+                        if !matches!(l.unit, LenUnit::Auto | LenUnit::None | LenUnit::Percent) {
+                            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+                                .with_percent_base(viewport_w);
+                            px = resolve_length(&l, &ctx);
+                        }
+                    }
+                    match px {
+                        Some(v) if v.is_finite() && v >= 0.0 => v,
+                        _ => parent_stroke.as_ref().map(|s| s.width).unwrap_or(0.0),
+                    }
+                }
+            }
+        } else {
+            parent_stroke.as_ref().map(|s| s.width).unwrap_or(0.0)
+        };
+        let mut stroke_color = color;
+        if let Some(raw_color) = effective.get("text-stroke-color") {
+            if let Some(parsed) = parse_color(raw_color, Some(color)) {
+                stroke_color = parsed;
+            } else if let Some(ps) = &parent_stroke {
+                stroke_color = ps.color;
+            }
+        }
+        entry.text_stroke = Some(TextStroke {
+            width,
+            color: stroke_color,
+        });
+    }
+
+    // textPaint
+    let clip_touched = declared_side_props.contains("background-clip");
+    let fill_touched = declared_side_props.contains("text-fill-color");
+    let parent_paint = parent.and_then(|p| p.text_paint.clone());
+    if clip_touched || fill_touched || parent_paint.is_some() {
+        let mut background_clip: Option<String> = None;
+        if let Some(clip_raw) = effective.get("background-clip") {
+            let low = trim_ws(clip_raw).to_lowercase();
+            if matches!(low.as_str(), "border-box" | "padding-box" | "content-box" | "text") {
+                background_clip = Some(low);
+            }
+        }
+        let mut text_fill_color: Option<[f64; 4]> = parent_paint
+            .as_ref()
+            .and_then(|p| p.text_fill_color);
+        if let Some(fill_raw) = effective.get("text-fill-color") {
+            if let Some(parsed) = parse_color(fill_raw, Some(color)) {
+                text_fill_color = Some([parsed.r, parsed.g, parsed.b, parsed.a]);
+            } else if trim_ws(fill_raw).to_lowercase() == "currentcolor" {
+                text_fill_color = Some([color.r, color.g, color.b, color.a]);
+            }
+        }
+        let clip_is_none_or_border = match &background_clip {
+            None => true,
+            Some(c) => c == "border-box",
+        };
+        if clip_is_none_or_border {
+            if text_fill_color.is_some() {
+                entry.text_paint = Some(TextPaint {
+                    background_clip: None,
+                    text_fill_color,
+                });
+            }
+        } else {
+            entry.text_paint = Some(TextPaint {
+                background_clip,
+                text_fill_color,
+            });
+        }
+    }
+
+    // animation / transition declarations are out of slice
+    for p in &all_decl_props {
+        if p == "animation" || p == "transition" || ANIMATION_LONGHANDS.contains(&p.as_str()) || TRANSITION_LONGHANDS.contains(&p.as_str()) {
+            entry.error = Some(NodeError::unsupported());
+        }
+    }
+
+    // grid style
+    let display_code = rec.read_u32(L_DISPLAY);
+    let grid_relevant = display_code == D_GRID
+        || display_code == D_INLINE_GRID
+        || declared_side_props.iter().any(|p| is_grid_related_prop(p));
+    if grid_relevant {
+        // grid template tracks are out of slice when present.
+        for prop in ["grid-template-columns", "grid-template-rows", "grid-auto-rows", "grid-auto-columns"] {
+            if let Some(raw) = effective.get(prop) {
+                let low = trim_ws(raw).to_lowercase();
+                if !low.is_empty() && low != "none" {
+                    entry.error = Some(NodeError::unsupported());
+                }
+            }
+        }
+        let read_align = |prop: &str, fallback: &str| -> String {
+            effective
+                .get(prop)
+                .and_then(|raw| parse_alignment_keyword(prop, raw))
+                .unwrap_or_else(|| fallback.to_string())
+        };
+        entry.grid_style = Some(GridStyle {
+            align_self: read_align("align-self", "auto"),
+            justify_self: read_align("justify-self", "auto"),
+            justify_items: read_align("justify-items", "normal"),
+        });
+    }
+
+    // table style
+    let table_relevant = TABLE_STYLE_PROPS
+        .iter()
+        .any(|p| declared_side_props.contains(*p) || effective.contains_key(*p));
+    if table_relevant {
+        let read_kw = |prop: &str, parser: fn(&str) -> Option<&'static str>, initial: &str| -> String {
+            match effective.get(prop) {
+                None => initial.to_string(),
+                Some(raw) => parser(raw).unwrap_or(initial).to_string(),
+            }
+        };
+        let table_layout = read_kw("table-layout", parse_table_layout, "auto");
+        let border_collapse = read_kw("border-collapse", parse_border_collapse, "separate");
+        let caption_side = read_kw("caption-side", parse_caption_side, "top");
+        let empty_cells = read_kw("empty-cells", parse_empty_cells, "show");
+        let mut border_spacing = "0px".to_string();
+        if let Some(raw) = effective.get("border-spacing") {
+            let ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+                .with_percent_base(viewport_w);
+            if let Some(tokens) = parse_border_spacing(raw, &ctx) {
+                border_spacing = tokens.join(" ");
+            }
+        }
+        entry.table_style = Some(TableStyle {
+            table_layout,
+            border_collapse,
+            border_spacing,
+            caption_side,
+            empty_cells,
+        });
+    }
+
+    // boxExtras
+    let box_relevant = entry.text_stroke.is_some()
+        || entry.text_paint.is_some()
+        || !box_shadow.is_empty()
+        || !text_shadow.is_empty()
+        || word_break != "normal"
+        || overflow_wrap != "normal"
+        || effective
+            .get("transform")
+            .map(|v| trim_ws(v).to_lowercase() != "none")
+            .unwrap_or(false)
+        || declared_side_props
+            .iter()
+            .any(|p| BOX_EXTRAS_PROPS.contains(&p.as_str()))
+        || all_decl_props
+            .iter()
+            .any(|p| BOX_EXTRAS_PROPS.contains(&p.as_str()))
+        || effective
+            .keys()
+            .any(|p| BOX_EXTRAS_PROPS.contains(&p.as_str()));
+    if box_relevant {
+        let mut extras = BoxExtras::default();
+        if let Some(fit_raw) = effective.get("object-fit") {
+            let low = trim_ws(fit_raw).to_lowercase();
+            if matches!(low.as_str(), "fill" | "contain" | "cover" | "none" | "scale-down") {
+                extras.object_fit = low;
+            }
+        }
+        if let Some(pos_raw) = effective.get("object-position") {
+            if let Some(parsed) = values::parse_object_position(pos_raw) {
+                extras.object_position = parsed;
+            }
+        }
+        let parent_clip = parent.and_then(|p| p.clip_path.clone());
+        if let Some(clip_raw) = effective.get("clip-path") {
+            if trim_ws(clip_raw).to_lowercase() != "none" {
+                if let Some(parsed) = parse_clip_path(clip_raw) {
+                    extras.clip_path = Some(parsed.clone());
+                    entry.clip_path = Some(parsed);
+                } else if let Some(pc) = parent_clip {
+                    extras.clip_path = Some(pc.clone());
+                    entry.clip_path = Some(pc);
+                }
+            }
+        }
+        let filter_ctx = LengthCtx::new(font_size, rem_base, viewport_w, viewport_h)
+            .with_percent_base(viewport_w);
+        if let Some(filter_raw) = effective.get("filter") {
+            if let Some(parsed) = parse_filter_list(filter_raw, color, &filter_ctx) {
+                extras.filter = parsed;
+            }
+        }
+        if let Some(backdrop_raw) = effective.get("backdrop-filter") {
+            if let Some(parsed) = parse_filter_list(backdrop_raw, color, &filter_ctx) {
+                extras.backdrop_filter = parsed;
+            }
+        }
+        if let Some(fvn_raw) = effective.get("font-variant-numeric") {
+            if let Some(parsed) = parse_font_variant_numeric(fvn_raw) {
+                extras.font_variant_numeric = parsed;
+            }
+        }
+        if let Some(fs_raw) = effective.get("font-style") {
+            if let Some(parsed) = parse_font_style(fs_raw) {
+                extras.font_style = parsed.to_string();
+            }
+        }
+        extras.white_space = white_space.clone();
+        extras.word_break = word_break.clone();
+        extras.overflow_wrap = overflow_wrap.clone();
+        extras.background_clip = entry
+            .text_paint
+            .as_ref()
+            .and_then(|p| p.background_clip.clone());
+        extras.text_fill_color = entry.text_paint.as_ref().and_then(|p| p.text_fill_color);
+        if let Some(origin_raw) = effective.get("transform-origin") {
+            if let Some(parsed) = parse_transform_origin(origin_raw) {
+                extras.transform_origin = Some(parsed);
+            }
+        } else if effective
+            .get("transform")
+            .map(|v| trim_ws(v).to_lowercase() != "none")
+            .unwrap_or(false)
+        {
+            extras.transform_origin = Some(TransformOrigin {
+                x: "50%".to_string(),
+                y: "50%".to_string(),
+                z: None,
+            });
+        }
+        extras.text_stroke = entry.text_stroke.clone();
+        entry.box_extras = Some(extras);
+    } else {
+        entry.clip_path = None;
+    }
+
+    entry.record = rec;
+    if unsupported_value {
+        entry.error = Some(NodeError::unsupported());
+    }
+    let _ = reset_longhands;
+    let _ = node_id;
+    let _ = pseudo_bit_for_name;
+    let _ = split_top_level;
+    let _ = split_value_tokens;
+    let _ = clamp01;
+    entry
+}
+
+fn is_integer_token(s: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    if let Some(c) = chars.peek() {
+        if *c == '+' || *c == '-' {
+            chars.next();
+        }
+    }
+    let mut any = false;
+    for c in chars {
+        if !c.is_ascii_digit() {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apr1::{decode_apr1, RuleTable};
+    use crate::tree::{decode_tree, encode_tree_for_test, KIND_DOCUMENT, KIND_ELEMENT};
+
+    fn enc_str(w: &mut Vec<u8>, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        w.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            w.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+
+    fn enc_spec(w: &mut Vec<u8>, s: [u32; 3]) {
+        for v in s {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn class_rule(class: &str, decls: &[(&str, &str)], order: f64) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(1); // LIST
+        enc_spec(&mut w, [0, 1, 0]);
+        enc_str(&mut w, &format!(".{class}"));
+        w.extend_from_slice(&1u32.to_le_bytes()); // complexes
+        // complex
+        w.push(2);
+        enc_spec(&mut w, [0, 1, 0]);
+        w.push(0);
+        w.extend_from_slice(&1u32.to_le_bytes()); // parts
+        // compound
+        w.push(3);
+        enc_spec(&mut w, [0, 1, 0]);
+        w.push(0);
+        w.extend_from_slice(&1u32.to_le_bytes()); // simples
+        // class simple
+        w.push(7);
+        enc_spec(&mut w, [0, 1, 0]);
+        enc_str(&mut w, class);
+        w.extend_from_slice(&0u32.to_le_bytes()); // combinators
+        // declarations
+        w.extend_from_slice(&(decls.len() as u32).to_le_bytes());
+        for (prop, value) in decls {
+            enc_str(&mut w, prop);
+            enc_str(&mut w, value);
+            w.push(0);
+        }
+        w.push(0); // media null
+        enc_spec(&mut w, [0, 1, 0]);
+        w.extend_from_slice(&order.to_le_bytes());
+        w.push(0);
+        w.push(0);
+        w.push(0);
+        w
+    }
+
+    fn table(rules: &[Vec<u8>]) -> RuleTable {
+        let mut w = Vec::new();
+        w.extend_from_slice(&crate::apr1::APR1_MAGIC);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(&(rules.len() as u32).to_le_bytes());
+        for r in rules {
+            w.extend_from_slice(r);
+        }
+        decode_apr1(&w).expect("decode test rules")
+    }
+
+    #[test]
+    fn resolves_supported_node_to_v2_words() {
+        let rules = table(&[class_rule(
+            "a",
+            &[("color", "#ff0000"), ("width", "10px"), ("display", "flex")],
+            0.0,
+        )]);
+        let tree_bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "a", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors, vec![0, 0]);
+        assert_eq!(out.resolved_nodes, 1);
+        let words = out.records[1];
+        assert_eq!(words[W_DISPLAY], 5, "display flex");
+        assert_eq!(words[W_WIDTH_UNIT], U2_PX);
+        assert_eq!(words[W_WIDTH_VALUE], 0x41200000, "10.0f32 bits");
+        assert_eq!(words[W_COLOR_R], 0x3f800000, "color red r=1.0f32");
+        assert_eq!(words[W_COLOR_A], 0x3f800000, "color alpha=1.0f32");
+        assert_eq!(words[W_SCHEMA_REV], 0);
+        for w in 120..128 {
+            assert_eq!(words[w], 0, "reserved word {w}");
+        }
+    }
+
+    #[test]
+    fn unsupported_declarations_report_typed_row_error() {
+        let rules = table(&[
+            class_rule("a", &[("color", "#00ff00")], 0.0),
+            class_rule("rot", &[("transform", "rotate(10deg)")], 1.0),
+            class_rule("anim", &[("animation", "x 1s linear")], 2.0),
+        ]);
+        let tree_bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "a", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "rot", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "anim", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors[1], NODE_ERR_NONE);
+        assert_eq!(out.errors[2], NODE_ERR_UNSUPPORTED);
+        assert_eq!(out.errors[3], NODE_ERR_UNSUPPORTED);
+        assert!(out.records[2].iter().all(|&w| w == 0));
+        assert!(out.records[3].iter().all(|&w| w == 0));
+        assert_eq!(out.resolved_nodes, 1);
+    }
+
+    #[test]
+    fn normalize_property_name_and_important() {
+        assert_eq!(normalize_property_name("backgroundColor"), "background-color");
+        assert_eq!(normalize_property_name("-webkit-text-stroke"), "text-stroke");
+        assert_eq!(normalize_property_name("word-wrap"), "overflow-wrap");
+        assert_eq!(normalize_property_name("--myVar"), "--myVar");
+        assert_eq!(split_important(" 1px  solid ", false), ("1px  solid".to_string(), false));
+        assert_eq!(split_important("red !important", false), ("red".to_string(), true));
+    }
+
+    #[test]
+    fn unsupported_value_families_report_typed_row_error() {
+        let rules = table(&[
+            class_rule("hsl", &[("color", "hsl(120 100% 50%)")], 0.0),
+            class_rule("mix", &[("color", "color-mix(in srgb, red 50%, blue)")], 1.0),
+            class_rule("radial", &[("background-image", "radial-gradient(circle, #ff0000, #0000ff)")], 2.0),
+            class_rule("conic", &[("background-image", "conic-gradient(red, blue)")], 3.0),
+            class_rule("obj3", &[("object-position", "left 10px top")], 4.0),
+            class_rule("obj4", &[("object-position", "left 10px top 20px")], 5.0),
+            class_rule("hslstop", &[("background-image", "linear-gradient(90deg, hsl(0 100% 50%), blue)")], 6.0),
+            class_rule("hslshadow", &[("box-shadow", "1px 1px hsl(0 100% 50%)")], 7.0),
+            class_rule("hslborder", &[("border", "1px solid hsl(0 100% 50%)")], 8.0),
+            class_rule("ok", &[("color", "#00ff00")], 9.0),
+        ]);
+        let tree_bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "hsl", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "mix", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "radial", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "conic", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "obj3", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "obj4", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "hslstop", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "hslshadow", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "hslborder", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors[0], NODE_ERR_NONE);
+        for idx in 1..=9 {
+            assert_eq!(out.errors[idx], NODE_ERR_UNSUPPORTED, "node {idx} must fail closed");
+            assert!(out.records[idx].iter().all(|&w| w == 0), "node {idx} record must be zeroed");
+        }
+        assert_eq!(out.errors[10], NODE_ERR_NONE);
+        assert_eq!(out.resolved_nodes, 1);
+    }
+
+    #[test]
+    fn env_functions_fail_closed_for_non_custom_declarations() {
+        let rules = table(&[
+            class_rule("envcalc", &[("padding-left", "calc(10px + env(safe-area-inset-left))")], 0.0),
+            class_rule("envfallback", &[("padding-left", "env(unknown-var, 12px)")], 1.0),
+            class_rule("envpad", &[("padding", "env(unknown-var, 12px)")], 2.0),
+            class_rule("envfilter", &[("filter", "blur(env(safe-area-inset-left))")], 3.0),
+            class_rule("envbackdrop", &[("backdrop-filter", "blur(env(unknown-var, 4px))")], 4.0),
+            class_rule("envshadow", &[("box-shadow", "1px 1px calc(5px + env(safe-area-inset-left))")], 5.0),
+            class_rule("envtransform", &[("transform", "translateX(calc(5px + env(safe-area-inset-left)))")], 6.0),
+            class_rule("envclip", &[("clip-path", "inset(calc(5px + env(safe-area-inset-left)))")], 7.0),
+            class_rule("envobj", &[("object-position", "calc(10px + env(safe-area-inset-left)) 25%")], 8.0),
+            class_rule("envfont", &[("font-size", "calc(5px + env(safe-area-inset-left))")], 9.0),
+            class_rule("envvar", &[("--x", "env(unknown-var, 12px)"), ("padding-left", "var(--x)")], 10.0),
+            class_rule("unused", &[("--x", "env(unknown-var, 12px)"), ("color", "#00ff00")], 11.0),
+            class_rule("ok", &[("color", "#ff0000")], 12.0),
+        ]);
+        let tree_bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envcalc", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envfallback", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envpad", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envfilter", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envbackdrop", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envshadow", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envtransform", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envclip", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envobj", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envfont", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "envvar", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "unused", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "", "ok", vec![], vec![]),
+            ],
+        );
+        let tree = decode_tree(&tree_bytes).unwrap();
+        let out = resolve_all(&rules, &tree);
+        assert_eq!(out.errors[0], NODE_ERR_NONE);
+        for idx in 1..=11 {
+            assert_eq!(out.errors[idx], NODE_ERR_UNSUPPORTED, "node {idx} must fail closed");
+            assert!(out.records[idx].iter().all(|&w| w == 0), "node {idx} record must be zeroed");
+        }
+        // An unreferenced custom property holding env() is not a declaration
+        // value itself; it stays error 0 like the JS resolver.
+        assert_eq!(out.errors[12], NODE_ERR_NONE);
+        assert_eq!(out.errors[13], NODE_ERR_NONE);
+        assert_eq!(out.resolved_nodes, 2);
+    }
+}
