@@ -78,4 +78,4 @@
 - [`docs/10-ENGINEERING-HANDBOOK.md`](docs/10-ENGINEERING-HANDBOOK.md) — 工程手册（**顶部 §0 为当前单仓命令与预检 SOP**，下方为历史条目）
 - [`docs/11-EVIDENCE-LEDGER.md`](docs/11-EVIDENCE-LEDGER.md) — 证据台账（**顶部 §0 为当前 `main` 证据坐标**，下方为各批次历史证据）
 - [`docs/12-WORKFLOW-PR-FLOW.md`](docs/12-WORKFLOW-PR-FLOW.md) — GitLab Flow（`Fzcpp/audit/main`）PR 协作工作流
-- [`docs/13-P6-PERSISTENT-CORE.md`](docs/13-P6-PERSISTENT-CORE.md) — P6 持久核心统一计划：单 cdylib／单内存／112 导出契约、分阶段抽取、SST1×AIRS 边表缺口、字体度量单一权威、零拷贝 arena、`.wasm.br` 双端加载、门禁矩阵与风险回退（as-of Tower 基线 `0c419b9b`，M66 survey＋M94–M114 波次；白名单登记缺口见其 §12）
+- [`docs/13-P6-PERSISTENT-CORE.md`](docs/13-P6-PERSISTENT-CORE.md) — P6 持久核心统一计划：单 cdylib／单内存／112 导出契约、分阶段抽取、SST1×AIRS 边表缺口、字体度量单一权威、零拷贝 arena、`.wasm.br` 双端加载、门禁矩阵与风险回退（as-of Tower 基线 `0c419b9b`，M66 survey＋M94–M114 波次）

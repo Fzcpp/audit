@@ -7,7 +7,7 @@
 ## 0. 证据分层与 as-of 口径
 
 - 【代码实证】四 crate 当前产物于基线 `0c419b9b` 本仓实测（`WebAssembly.Module.exports/imports`＋文件字节）：布局 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` **882,801 B / 37 exports / 0 imports**（34 个 `air_layout_*`＋`memory`＋`__data_end`/`__heap_base`）；样式 `crates/audit-style-kernel/dist/audit_style_kernel.wasm` **536,591 B / 18 exports / 0 imports**（15 个 `air_style_*`＋3 个通用）；渲染计划 `crates/audit-render-plan-kernel/dist/audit_render_plan_kernel.wasm` **121,888 B / 46 exports / 0 imports**（43 个 `air_render_*`＋3 个通用）；字体 `crates/audit-font-shaper/dist/audit_font_shaper.wasm` **188,465 B / 18 exports / 0 imports**（15 个 `fs_*`＋3 个通用）。四者均为 `crate-type = ["cdylib", "rlib"]`、0 imports【代码实证】（`crates/*/Cargo.toml`）。
-- 【代码实证】四份原始导出合计 37＋18＋46＋18 = **119** 项，其中每个 crate 各有一份 `memory`/`__data_end`/`__heap_base`（四份通用导出，统一后只保留一份 3 项）。**112 项是统一 ABI 的目标契约数**（34＋15＋43＋15＝107 个命名空间函数＋`air_core_abi_version`＋`air_core_capabilities`＋`memory`＋`__data_end`＋`__heap_base` = 112），由 M94 任务单定义、M111 门工具按此校验、M110 报告校验器按此复核【任务单口径】。119→112 的差额 7 项＝重复通用导出收敛 9 项（12→3）减新增核心导出 2 项（`air_core_abi_version`/`air_core_capabilities`）；其成立前提是四命名空间函数面在抽取时不增减（布局 34、样式 15、渲染 43、字体 15（各命名空间当前导出总数减 `memory`/`__data_end`/`__heap_base` 六类通用项后），统一后以 `air_core_abi_version` 单一版本出口替代四个 `*_abi_version`）。**最终导出清单以 M94 落盘的 `crates/audit-core/ABI.md` 与 M111 门工具的期望表为准**；若抽取中函数面变更，须同步修订本数并经评审，不得静默漂移。
+- 【代码实证】四份原始导出合计 37＋18＋46＋18 = **119** 项，其中每个 crate 各有一份 `memory`/`__data_end`/`__heap_base`（四份通用导出，统一后只保留一份 3 项）。**112 项是统一 ABI 的目标契约数**（34＋15＋43＋15＝107 个命名空间函数＋`air_core_abi_version`＋`air_core_capabilities`＋`memory`＋`__data_end`＋`__heap_base` = 112），由 M94 任务单定义、M111 门工具按此校验、M110 报告校验器按此复核【任务单口径】。119→112 的差额 7 项＝重复通用导出收敛 9 项（12→3，四个 crate 各一份的 `memory`/`__data_end`/`__heap_base` 三项收敛为一份三项）减新增核心导出 2 项（`air_core_abi_version`/`air_core_capabilities`）；其成立前提是四命名空间函数面在抽取时不增减（布局 34、样式 15、渲染 43、字体 15，各命名空间当前导出总数减该 crate 的 `memory`/`__data_end`/`__heap_base` 三项通用导出），且各命名空间原有 `*_abi_version` 出口原样保留（布局/样式/渲染有 `*_abi_version`，字体 `fs_*` 无，与核心版本出口并存，版本语义在 `ABI.md` 逐项对照）。**最终导出清单以 M94 落盘的 `crates/audit-core/ABI.md` 与 M111 门工具的期望表为准**；若抽取中函数面变更，须同步修订本数并经评审，不得静默漂移。
 - 【未证实待验】统一核心的总体积、Brotli 压缩比、冷实例化与冷挂载耗时均未实测；四份 raw 合计约 1.73 MB 仅为上限参考（统一后共享同一份 std/运行时与单一内存，去重后通常更小，但不承诺数值）【估算/推断】。不承诺 wasm 一定更小（ADR-030）。
 
 ## 1. 目标
@@ -26,9 +26,9 @@
 
 | 命名空间 | 函数数 | 前缀 | 来源 crate | 备注 |
 |---|---|---|---|---|
-| 布局 | 34 | `air_layout_*` | `audit-layout-kernel` | 含 `air_layout_abi_version`（统一后由核心版本出口取代则减 1、核心出口补 1，净数不变；见 §0 口径） |
-| 样式 | 15 | `air_style_*` | `audit-style-kernel` | 含 `air_style_abi_version`，同上 |
-| 渲染计划 | 43 | `air_render_*` | `audit-render-plan-kernel` | 含 `air_render_abi_version`，同上 |
+| 布局 | 34 | `air_layout_*` | `audit-layout-kernel` | 含 `air_layout_abi_version`，统一后原样保留，与核心版本出口并存（见 §0 算术口径） |
+| 样式 | 15 | `air_style_*` | `audit-style-kernel` | 含 `air_style_abi_version`，原样保留同上 |
+| 渲染计划 | 43 | `air_render_*` | `audit-render-plan-kernel` | 含 `air_render_abi_version`，原样保留同上 |
 | 字体 shaping | 15 | `fs_*` | `audit-font-shaper` | 无独立版本出口（现 18 项＝15 函数＋3 通用） |
 | 核心 | 2 | `air_core_*` | `audit-core` | `air_core_abi_version() -> u32`（初值 1）、`air_core_capabilities() -> u32`（位掩码，逐位定义见 `ABI.md`） |
 | 通用 | 3 | — | cdylib | `memory`、`__data_end`、`__heap_base`（四 crate 各一份，统一后一份） |
@@ -158,15 +158,16 @@ M112 须产出：统一 side 表数据结构（建议以 `style_id` 为唯一行
 | M114 | `air-runtime` 渲染命名空间注入臂（默认不变） | 在途 |
 | 后续（待派） | 样式/渲染/字体 kernel 抽取进 core、注入臂切默认、arena 实施、独立四产物退役 | 未派发；以 `docs/09` §0 台账滚动登记 |
 
-注：M112 的产出文件 `docs/14-P6-SIDETABLE-METRICS-DESIGN.md` 与本文同属 P6 文档族；两文的白名单登记与 smoke 更新由其 owner 任务处理（见 §12）。
+注：M112 的产出文件 `docs/14-P6-SIDETABLE-METRICS-DESIGN.md` 与本文同属 P6 文档族，落盘时须同步登记入白名单（见 §12）。
 
-## 12. 文档登记与已知治理缺口
+## 12. 文档登记与关联更新
 
-- 本文按 M108 任务单新建。项目现行文档白名单（`AGENTS.md` §1 与 `test/smoke.test.mjs` 的 `EXPECTED_DOC_FILENAMES`）仍为 14 篇（00–12＋`DECISIONS.md`），且 smoke 强制「README 等文件中出现的每个 `NN-*.md` 引用都必须在白名单内、且每个白名单文件都必须出现在 README 导航」。**本文与 M112 的 `14-P6-SIDETABLE-METRICS-DESIGN.md` 入白名单需要同步修 `test/smoke.test.mjs` 与 `AGENTS.md` §1**，该修改属于本任务 scope（`docs/**`＋`README.md`）之外，已登记 finding 待 owner 处理；在其合入前 `node --test test/smoke.test.mjs` 会因白名单缺口转红（见 §13 验证记录）。在途处理期间本仓口径：P6 文档族以本节声明临时登记，合入白名单后删除本注记。
+- 本文按 M108 任务单新建，已于本批提交登记入白名单：`AGENTS.md` §1 白名单扩为 15 篇（00～13＋`DECISIONS.md`）、`test/smoke.test.mjs` 的 `EXPECTED_DOC_FILENAMES` 增加 `13-P6-PERSISTENT-CORE.md`（评审 P1-1 修复，经 r1 定性「先登记后合入」）。M112 的 `14-P6-SIDETABLE-METRICS-DESIGN.md` 落盘时须按同法一并登记（在册之前不得在 README 导航以链接形式引用）。
 - 关联更新：`README.md` 当前状态段与文档导航新增本文指针；`09-CURRENT-STATUS-AND-ROADMAP.md` §0.6 方向 7 增加 P6 子条、§0 新增 P6 坐标注记；`ARCHITECTURE-NO-COMPROMISE.md` 顶部状态栏增加 P6 增补行。M1/M2 正式 `windowValid=true` 硬门仍未通过，本文不改变该结论。
 
 ## 13. 验证记录（本文落盘时实测）
 
 - 四 crate 产物字节/导出/导入：见 §0（基线 `0c419b9b` 本机 Node `WebAssembly.Module` 实测）。
 - 相对链接：本文相对链接只指向既有落盘文档与同目录文件；`docs/14-P6-SIDETABLE-METRICS-DESIGN.md` 为规划引用（M112 在途，未落盘前链接目标不存在，合入后自动成立）。
+- `node --test test/smoke.test.mjs`：白名单登记后 6/6 exit 0（登记前为 5 pass / 1 fail，唯一红项即白名单断言；评审 r1 已复现并定性为 P1-1）。
 - `git diff --check`：提交前执行并记录于任务报告。
