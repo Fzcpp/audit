@@ -891,4 +891,37 @@
   - 把所有 JS 盲目塞进 wasm 或一次性全量重写：GL/宿主桥不可进 wasm，且泛型/字符串逻辑可能更大，风险不可控；否决。
   - 运行时 JS 自解压执行（eval/new Function）：微信 JSVM 禁止，否决。
 - **可推翻条件**：仅用户本人可改终态架构方向；官方硬门与数值不放宽。
-- **关联**：ADR-021（Rust 自有化）、ADR-025/028（微信终局与双端同核心）、ADR-029（包体硬限）、`docs/00` §1.0、`docs/ARCHITECTURE-NO-COMPROMISE.md`、`docs/09` §0.6、`AGENTS.md` 硬约束。
+- **关联**：ADR-021（Rust 自有化）、ADR-025/028（微信终局与双端同核心）、ADR-029（包体硬限）、`docs/00` §1.0、`docs/ARCHITECTURE-NO-COMPROMISE.md`、`docs/09` §0.6、`AGENTS.md` 硬约束。 另见开放议题 **OI-001**（MoonBit 作为内核语言候选，未决，仅记录权衡）。
+
+---
+
+## 开放议题 OI-001：MoonBit 候选替代 Rust 作为内核语言（未决，仅记录权衡，2026-12-29）
+
+- **状态**：未决；本条不是 ADR，不改变 ADR-030「重 Rust 轻 JS」现行决策，不产生代码/构建改动。用户 2026-12-29 指示：MoonBit 的权衡取舍之后再定，先把评估记录到文档，方便以后记起。
+- **触发与用户立场**：评估「最终形态是否可用 MoonBit 替代 Rust」时，用户明确表示**不考虑 MoonBit 成熟度不足**，愿意走激进技术路线追求最完美的方案；同时确认「MoonBit 的权衡取舍之后再做」。
+- **已核实外部事实（2026-12-29 检索）**【外部资料】：
+  - MoonBit 1.0 RC 发布于 2026-11-26，编译器稳定、后续只修 bug，目标正式 1.0 为 2027-02-18；core 除 `async`/`archive` 外稳定。Tier-1 后端为 Native 与 Wasm（线性内存），另有 wasm-gc / JS / LLVM 实验后端；支持 `#export_name`、独立 wasm、`import-memory`/`export-memory-name`/`memory-limits` 等配置（[MoonBit 1.0 RC](https://www.moonbitlang.com/blog/moonbit-1-0-rc)、[moon.pkg 配置](https://docs.moonbitlang.com/en/latest/toolchain/moon/package.html)）。
+  - 内存管理：线性 wasm 后端使用引用计数，wasm-gc 后端复用宿主 GC（[FFI 文档](https://docs.moonbitlang.com/en/latest/language/ffi.html)）。
+  - 微信 [WXWebAssembly 官方文档](https://developers.weixin.qq.com/minigame/dev/guide/performance/perf-webassembly.html)（2026-04-09 更新）：`WXWebAssembly.instantiate(path, imports)` 第一参数仅包内路径（支持 `.wasm`/`.wasm.br`）；支持 `Memory`/`Table`/`Global`；导出支持函数/Memory/Table，iOS 暂不支持导出 Global；**未声明支持 wasm-gc，也未声明禁止**，且不提供 `WebAssembly.Module`/`compile`。第三方 2026 指南称微信 wasm-gc「视 V8 内核版本而定，取决于微信内置 V8 版本」，实践中仍以线性内存为主（[WASM 深度指南](https://www.iamos.zone/game/guide/advanced/wasm-deep)）。
+  - 浏览器引擎已支持 wasm-gc：Chrome 119+、Firefox 120+、Safari 18.2+（[WebKit Features in Safari 18.2](https://webkit.org/blog/16301/webkit-features-in-safari-18-2/)）。微信 Android 用 V8、iOS 用 JavaScriptCore，能否吃 wasm-gc 需按客户端版本真机验证（iOS 侧 JSC 18.2 起；旧 iOS 客户端可能不支持）。
+  - 性能证据存在分歧：MoonBit 官方称部分数值计算快于 Rust（[value type 博文](https://www.moonbitlang.com/blog/moonbit-value-type)），第三方横向评测认为 Rust 在高性能/低层控制更成熟、MoonBit 更适合边界清楚的计算组件（[2026 WASM languages 评测](https://asopi.tech/en/blog/20260724_4/)）。
+  - 许可：MoonBit Core 为 Apache-2.0；编译器源码公开但 GitHub 许可标记为 `Other/NOASSERTION`，采用非 OSI 的 MoonBit Public Source License v1（[许可](https://www.moonbitlang.com/licenses/moonbit-public-source-license-v1)）。audit 与主仓同用 PolyForm Noncommercial 1.0.0。
+- **audit 侧对照基线**【代码实证】（同 ADR-030）：layout wasm 790,805 B / 37 exports / 0 imports（Brotli 231,843 B）；font shaper wasm 176,642 B / 18 exports / 0 imports（Brotli 62,587 B）；引擎 bundle 4,017,320 B / 93 modules（gzip 910,568 B / Brotli 681,443 B）；全量 `node --test` 13,791 tests / 13,776 pass / 0 fail / 15 skipped（F-7 等价基线）。
+- **支持 MoonBit 的论点（激进路线视角）**：
+  - wasm-first 语言与工具链，编译快、无 Rust 历史包袱，适合高频迭代与 agent 批量产出。
+  - 代数数据类型/模式匹配切合布局 IR、样式级联、文本 shaping、场景预编译等结构化变换；内置 value types/SIMD；`moon prove` 可把关键不变量写成契约。
+  - 单一工具链覆盖 Native/Wasm/JS，离线构建工具与运行内核可共享语言和类型。
+  - 若微信真机支持 wasm-gc：可省去 MoonBit 自带的引用计数/分配器开销，二进制更小、分配更快，并可用 GC 类型做内部数据结构（ABI 边界仍保持 i32/f64 + memory 缓冲区）。
+  - 可将 ADR-030 的「重 Rust 轻 JS」升级为语言无关的「重 Wasm 轻 JS」，内核语言由实测决定。
+- **反对/风险论点（与成熟度无关的硬约束与代价）**：
+  - **WX wasm-gc 未证实**：若 iOS/Android 客户端或 WXWebAssembly 封装不接受 GC 模块，只能用 MoonBit 线性 wasm 后端（引用计数），wasm-gc 红利落空；需要真机实测并确定最低客户端版本。
+  - **性能不确定**：现有性能数据互相矛盾；layout/shaper 是分支密集、内存访问复杂、对整数/浮点边界敏感的工作负载，必须用真实 kernel 对照，不能靠微基准推断。
+  - **迁移成本**：需重写 layout kernel 与 font shaper（现有 Rust 已 0 imports、ABI v2、大量像素/性能门与测试）；替换需一次性切换，避免 Rust/MoonBit 双内核并存。
+  - **工具链与生态**：失去 Rust 的 wasm-opt/twiggy/DWARF profiling 等成熟工具链与 crate 生态；MoonBit 工具链许可为非 OSI；Windows/Linux CI 可复现性需验证。
+  - **wasm-gc 与 WX API 边界**：WXWebAssembly 不提供 `Module`/`compile`，且导出能力有限（iOS 不支持导出 Global），若 MoonBit 产物 imports/exports 超出支持面会加载失败。
+- **后续若推进的验证路径（P0→P2，尚未实施）**：
+  - P0：同一最小内核分别用 MoonBit `wasm` 与 `wasm-gc` 后端导出 flat ABI；检查 imports/exports、GC opcode；在 Chrome、微信开发者工具、Android 真机、iOS 真机（重点 iOS 18.2 以下）用 `WXWebAssembly.instantiate` 加载；同题对比 Rust 的体积（raw/gzip/brotli）、冷启动、稳态 p50/p99、内存；在 layout 子算法（如测量缓存/断行）上做 Rust vs MoonBit 对照。
+  - P1：若达标，将 layout kernel 一次性迁移并复用现有对拍/像素门；删除 Rust wasm 产物与胶水，不保留双轨。
+  - P2：迁移 font shaper 及后续计算内核与离线工具，JS 仅保留宿主/WebGL2/事件薄壳。
+  - 分叉判定：wasm-gc 真机可用 → 优先 wasm-gc；仅线性 wasm 可用 → 与 Rust 实测对比后决定是否切换；不达标 → 维持 ADR-030 的 Rust 主线，不引入 MoonBit。
+- **参考链接**：见上；另见 ADR-030、ADR-028、ADR-029、`docs/ARCHITECTURE-NO-COMPROMISE.md` §9 R-11。
