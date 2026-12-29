@@ -629,9 +629,9 @@ export function bindWindowEventTarget(target, options = {}) {
         try {
           callListener(rec, event, target);
         } catch (err) {
-          if (tracked) replay.set(event.type, { threw: true, error: err, event });
+          if (tracked) ensureReplay().set(event.type, { threw: true, error: err, event });
           else if (trackedPublic) {
-            replay.set(event.type, { threw: true, error: err, event, reported: true });
+            ensureReplay().set(event.type, { threw: true, error: err, event, reported: true });
             if (onListenerError) {
               try { onListenerError(err, event); } catch { /* ignore */ }
             }
