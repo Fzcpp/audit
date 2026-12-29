@@ -193,7 +193,9 @@ export const WASM_EXPORT_PROFILES = Object.freeze({
 });
 
 const HOST_KINDS = Object.freeze(['wxwebassembly', 'webassembly', 'injected']);
+const HOST_KIND_SET = new Set(HOST_KINDS);
 const LOADER_MODES = Object.freeze(['auto', 'wx-path', 'bytes']);
+const LOADER_MODE_SET = new Set(LOADER_MODES);
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -262,36 +264,56 @@ function optionError(message) {
   return new WxWasmLoaderError(message, WX_WASM_ERROR_CODES.INVALID_OPTIONS, { phase: 'options' });
 }
 
+const WASM_PROFILE_NAMES = Object.freeze(Object.keys(WASM_EXPORT_PROFILES));
+
 function normalizeExpectedExportsList(list, label) {
   if (!Array.isArray(list) || list.length === 0) {
     throw optionError(`${label} must be a non-empty array of export names`);
   }
   const out = [];
+  const seen = new Set();
   for (const name of list) {
     if (typeof name !== 'string' || name.length === 0 || name.trim() !== name) {
       throw optionError(`${label} must contain non-empty export names without surrounding whitespace, got ${describeValue(name)}`);
     }
-    if (!out.includes(name)) out.push(name);
+    if (!seen.has(name)) {
+      seen.add(name);
+      out.push(name);
+    }
   }
   if (out.length === 0) throw optionError(`${label} must be a non-empty array of export names`);
-  return out;
+  return { names: out, seen };
 }
 
 function resolveExpectedExports(options) {
   let expectedNames = null;
+  let expectedSet = null;
   let profileName = null;
   if (options.profile !== undefined) {
     if (typeof options.profile !== 'string' || !Object.prototype.hasOwnProperty.call(WASM_EXPORT_PROFILES, options.profile)) {
-      throw optionError(`options.profile must be one of ${Object.keys(WASM_EXPORT_PROFILES).join(', ')}, got ${describeValue(options.profile)}`);
+      throw optionError(`options.profile must be one of ${WASM_PROFILE_NAMES.join(', ')}, got ${describeValue(options.profile)}`);
     }
     profileName = options.profile;
-    expectedNames = [...WASM_EXPORT_PROFILES[profileName].requiredExports];
+    // Copy-on-write: the frozen profile list itself is never copied when no
+    // extra exports are merged (the common boot/prewarm hot path).
+    expectedNames = WASM_EXPORT_PROFILES[profileName].requiredExports;
+    expectedSet = new Set(expectedNames);
   }
   if (options.expectedExports !== undefined) {
     const extra = normalizeExpectedExportsList(options.expectedExports, 'options.expectedExports');
-    expectedNames = expectedNames
-      ? [...expectedNames, ...extra.filter((name) => !expectedNames.includes(name))]
-      : extra;
+    if (expectedNames) {
+      const merged = [...expectedNames];
+      for (const name of extra.names) {
+        if (!expectedSet.has(name)) {
+          expectedSet.add(name);
+          merged.push(name);
+        }
+      }
+      expectedNames = merged;
+    } else {
+      expectedNames = extra.names;
+      expectedSet = extra.seen;
+    }
   }
   return { expectedNames, profileName };
 }
@@ -384,7 +406,7 @@ function inferHostKind(host) {
 function resolveHost(options) {
   const explicit = Object.prototype.hasOwnProperty.call(options, 'host') && options.host !== undefined;
   if (options.hostKind !== undefined) {
-    if (typeof options.hostKind !== 'string' || !HOST_KINDS.includes(options.hostKind)) {
+    if (typeof options.hostKind !== 'string' || !HOST_KIND_SET.has(options.hostKind)) {
       throw optionError(`options.hostKind must be one of ${HOST_KINDS.join(', ')}, got ${describeValue(options.hostKind)}`);
     }
     if (!explicit) throw optionError('options.hostKind requires an explicit options.host');
@@ -545,6 +567,8 @@ function buildResult(entry) {
     usedByteFallback,
     validatedExports: expected.expectedNames !== null,
     profile: expected.profileName,
+    // Fresh copy: callers may mutate the result without touching the frozen
+    // profile list (copy-on-write in resolveExpectedExports shares it).
     expectedExports: expected.expectedNames ? [...expected.expectedNames] : null,
     exportCount: exportNames.length,
     exportNames,
@@ -572,7 +596,7 @@ export async function instantiateWxWasm(packagePath, options = {}) {
   const cleanPath = cleanPackageWasmPath(packagePath);
 
   const mode = options.mode === undefined ? 'auto' : options.mode;
-  if (typeof mode !== 'string' || !LOADER_MODES.includes(mode)) {
+  if (typeof mode !== 'string' || !LOADER_MODE_SET.has(mode)) {
     throw optionError(`options.mode must be one of ${LOADER_MODES.join(', ')}, got ${describeValue(options.mode)}`);
   }
   if (options.imports !== undefined && !isPlainObject(options.imports)) {

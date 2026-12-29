@@ -514,7 +514,8 @@ export async function createWxAirBoot(options = {}) {
 
     // 4b. Layout kernel wasm (ABI v2). Prefer caller-supplied/prewarmed
     // exports (same instance avoids a second instantiation); otherwise load
-    // once through the wx wasm loader profile (59 exports).
+    // once through the wx wasm loader profile (37 exports: 34 air_layout_*
+    // + memory + 2 internal globals; required list omits the globals).
     let resolvedLayoutExports = options.layoutExports || options.layoutWasmExports
       || (options.layoutInstance && options.layoutInstance.exports)
       || (options.layoutWasmInstance && options.layoutWasmInstance.exports)

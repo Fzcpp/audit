@@ -299,7 +299,11 @@ test('M1491 AIR1 prewarm fails closed with structured stage/code/log lines (no f
       return true;
     },
   );
-  assert.deepEqual(calls, [WX_ENTRY_AUDIT_WASM_PATHS.layout], 'layout failure must not instantiate font wasm');
+  assert.deepEqual(
+    calls,
+    [WX_ENTRY_AUDIT_WASM_PATHS.layout, WX_ENTRY_AUDIT_WASM_PATHS.font],
+    'M26 parallel prewarm starts both stages concurrently; layout failure still dominates the reported stage/code',
+  );
   assert.equal(logs.length, 1);
   assert.match(logs[0], BOOT_FAILED_RE);
   assert.equal(logs[0].includes('boot prewarm ok'), false);
