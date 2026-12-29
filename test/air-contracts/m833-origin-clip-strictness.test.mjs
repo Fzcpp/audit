@@ -28,6 +28,7 @@ import assert from 'node:assert/strict';
 
 import {
   validateBoxExtrasRecord,
+  validateClipGeometryRecord,
   validateResolvedClipPathRecord,
   validateTransformOriginRecord,
 } from '../../src/air-contracts/side-records.mjs';
@@ -237,9 +238,10 @@ test('M833 over-inset resolved rects (negative w/h) stay legal; finite-number ru
   const overInset = resolveClipPathForBox(parseClipPath('inset(60px)'), box);
   assert.deepEqual(overInset, { type: 'inset', rect: { x: 60, y: 60, w: -20, h: -80 }, round: null });
   assert.equal(validateResolvedClipPathRecord(overInset, { strict: true }).ok, true);
-  assert.equal(validateBoxExtrasRecord({ resolvedClipPath: overInset }, { strict: true }).ok, true);
+  assert.equal(validateClipGeometryRecord({ resolvedClipPath: overInset }, { strict: true }).ok, true);
+  assert.equal(validateBoxExtrasRecord({ resolvedClipPath: overInset }, { strict: true }).ok, false, 'resolvedClipPath left the BoxExtras contract (M240)');
   const attached = attachResolvedClipPath({ clipPath: parseClipPath('inset(60px)') }, box);
-  assert.equal(validateBoxExtrasRecord(attached, { strict: true }).ok, true, 'attached over-inset extras strict-validate');
+  assert.equal(validateClipGeometryRecord({ resolvedClipPath: attached.resolvedClipPath, clipBox: attached.clipBox }, { strict: true }).ok, true, 'attached over-inset geometry strict-validates on the computed channel');
   assert.equal(validateBoxExtrasRecord(normalizeBoxExtras(attached), { strict: true }).ok, true, 'normalized over-inset extras strict-validate');
   // zero-size rects are likewise producer-reachable (inset exactly half the box)
   assert.equal(validateResolvedClipPathRecord({ type: 'inset', rect: { x: 50, y: 20, w: 0, h: 0 }, round: null }, { strict: true }).ok, true);

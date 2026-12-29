@@ -70,7 +70,7 @@ function f32bits(value) {
 function baseSnapshot(overrides) {
   return {
     record: createStyleRecord(),
-    boxExtras: null,
+    computedBox: null,
     gridStyle: null,
     tableStyle: null,
     flexBasis: null,

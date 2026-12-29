@@ -98,29 +98,40 @@
  *   校验：validateClipPathInner 按四形、长度载体与关键字形校验，非负半径拒绝
  *   负值与 provablyNegative calc（与 parseClipLengthToken 同型）；未知 type
  *   在契约层拒绝（render-plan 对未知 type 的宽容克隆属消费侧回退，不在此定义）。
- * - resolvedClipPath / clipBox（BoxExtras 字段，M775；M833 补严）：
+ * - resolvedClipPath / clipBox（显式 clip 几何计算通道，M775；M833 补严；M240 移出 BoxExtras）：
  *   air-assembly attachResolvedClipPath 产出（resolveClipPathForBox 绝对 px
- *   几何 + 归一化参考盒）；normalizeBoxExtras 恒发（对象形克隆或 null），
- *   故声明进 BOX_EXTRAS_FIELDS 并按已解析几何形校验。孤儿几何由 render-plan
- *   清理，契约只保证单字段形合法，不在 BoxExtras 层强制 resolved 与 clip
- *   配对。已解析 inset 的 rect 只要求有限数值：偏移过度时 w/h 可为负（与
- *   生产方同型，空几何由消费方按空形处理），不设 w/h>0 约束（那是 clipBox
- *   参考盒的口径）。polygon 点与 circle/ellipse center 的未知附加字段在
- *   strict 模式报错（与 rect 同型封闭）。
+ *   几何 + 归一化参考盒）。二者是依赖布局盒的派生几何，没有 rev0 side 表槽位，
+ *   也不再是 BoxExtras 契约字段（M240 起从 BOX_EXTRAS_FIELDS 与
+ *   validateBoxExtrasInner 移除）：它们经显式归一化样式计算通道
+ *   （normalizeBoxExtras 不再输出，render-plan 从 raw extras/显式
+ *   style.resolvedClipPath/style.clipBox 读取）传递，由
+ *   validateClipGeometryRecord / validateResolvedClipPathRecord /
+ *   validateClipBoxRecord 单独校验。render-plan 清理孤儿几何，契约只保证
+ *   单字段形合法，不强制 resolved 与 clip 配对。已解析 inset 的 rect 只要求
+ *   有限数值：偏移过度时 w/h 可为负（与生产方同型，空几何由消费方按空形
+ *   处理），不设 w/h>0 约束（那是 clipBox 参考盒的口径）。polygon 点与
+ *   circle/ellipse center 的未知附加字段在 strict 模式报错（与 rect 同型封闭）。
  *
- * - tableStyle / background token（BoxExtras 字段，M858）：air-style resolver
- *   当前不经 getBoxExtras 交付 table-layout / border-collapse / border-spacing /
- *   caption-side / empty-cells，也不交付 background-size / background-position
- *   （expandBackground 只保留 image+color）；这些语义的真实产方是 air-vnode
- *   CSSStyleDeclaration 的长手存储（style-grammar 的 bgPositionOk /
- *   backgroundSize 语法与五条 table 关键字语法，值以作者原串存储）。本契约按
- *   「声明即校验」在 BoxExtras 上加性声明七字段并镜像该语法：四条关键字枚举
- *   + borderSpacing 一至二个非负长度 token（无百分比、无 auto）；backgroundSize
- *   逐层 1-2 token（cover/contain 单独成层，auto 或长度/百分比含 calc token）；
- *   backgroundPosition 逐层 1-4 token（关键字/长度/百分比），并经多层逗号列表
- *   与 validateTableStyleRecord / validateBackgroundSizeRecord /
- *   validateBackgroundPositionRecord 单值入口对齐。生产方将来经 extras 交付
- *   时 strict 校验直接通过；缺席合法，normalizeBoxExtras 当前丢弃七者。
+ * - tableStyle / background token（M858；M240 从 BoxExtras 退场）：table-style
+ *   记录（tableLayout / borderCollapse / borderSpacing / captionSide /
+ *   emptyCells）由 resolver getTableStyle 侧记录与 v2 tableStyles 行承载，
+ *   走 validateTableStyleRecord；background-size / background-position 由
+ *   backgroundLayers 行逐层承载，单值校验保留 validateBackgroundSizeRecord /
+ *   validateBackgroundPositionRecord。七个名字在 M240 从 BOX_EXTRAS_FIELDS
+ *   移除（真实 resolver 从不经 getBoxExtras 交付它们），仍出现在 BoxExtras
+ *   记录中的旧值在 strict 模式下按未知字段拒绝（fail-closed），
+ *   normalizeBoxExtras 也不再保留。
+ *
+ * - 残差字段决策（M240，docs/09 W2.3/Wave C）：
+ *   - backgroundClip 保有 BoxExtras 字段：逐层 background-clip 已由
+ *     backgroundLayers 行 clip 码承载（含 text），但 solid textFillColor +
+ *     clip:text 无图层时仍需 plain-style/computed 通道，textExtras 扩展位
+ *     待 UST1 Rust/JS codec 同步（跨 scope），当前保留。
+ *   - textGradient / textDecoration / selectionStyle / mixBlendMode / isolation
+ *     不在 BOX_EXTRAS_FIELDS：无 rev0 v2 槽位，继续走 plain-style/computed
+ *     通道，render-plan 以 typed fail-closed 归一化（未支持 token 在 visit 抛
+ *     RenderContractError），不做静默丢弃；未来经 textExtras 扩展位或 rev2
+ *     word 126/127 编码。
  *
  * 诚实缺口（本任务不做，后续任务另立）：
  * - @keyframes 规则目前在 air-assembly css-text 的提取阶段被跳过并计数，
@@ -171,7 +182,14 @@ export const BACKGROUND_POSITION_KEYWORDS = Object.freeze(['left', 'right', 'top
 export const TABLE_STYLE_FIELDS = Object.freeze(['tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells']);
 export const TABLE_STYLE_DEFAULT = Object.freeze({ tableLayout: 'auto', borderCollapse: 'separate', borderSpacing: '0px', captionSide: 'top', emptyCells: 'show' });
 export const BACKGROUND_TOKEN_FIELDS = Object.freeze(['backgroundSize', 'backgroundPosition']);
-export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'resolvedClipPath', 'clipBox', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers', 'tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']);
+export const BOX_EXTRAS_FIELDS = Object.freeze(['objectFit', 'objectPosition', 'clipPath', 'filter', 'backdropFilter', 'fontVariantNumeric', 'fontStyle', 'whiteSpace', 'wordBreak', 'overflowWrap', 'boxShadow', 'textShadow', 'animation', 'transition', 'backgroundClip', 'textFillColor', 'textStroke', 'backgroundLayers']);
+// M240: fields retired from the BoxExtras record. The clip geometry pair moved
+// to the explicit computed channel (validateClipGeometryRecord); the table
+// style record and background tokens are owned by getTableStyle /
+// validateTableStyleRecord and the backgroundLayers row. strict validation
+// rejects any of these names on a BoxExtras record as an unknown field.
+export const RETIRED_BOX_EXTRAS_FIELDS = Object.freeze(['resolvedClipPath', 'clipBox', 'tableLayout', 'borderCollapse', 'borderSpacing', 'captionSide', 'emptyCells', 'backgroundSize', 'backgroundPosition']);
+export const CLIP_GEOMETRY_FIELDS = Object.freeze(['resolvedClipPath', 'clipBox']);
 export const BACKGROUND_CLIP_KEYWORDS = Object.freeze(['border-box', 'padding-box', 'content-box', 'text']);
 export const TRANSFORM_ORIGIN_BOX_EXTRAS_FIELD = 'transformOrigin';
 export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
@@ -2160,18 +2178,6 @@ function validateBoxExtrasInner(record, strict) {
   } else if (clipPathField.value !== undefined) {
     for (const e of validateClipPathInner(clipPathField.value, strict)) errors.push(e);
   }
-  const resolvedClipPathField = safeGet(record, 'resolvedClipPath');
-  if (!resolvedClipPathField.ok) {
-    errors.push('boxExtras.resolvedClipPath could not be read');
-  } else if (resolvedClipPathField.value !== undefined) {
-    for (const e of validateResolvedClipPathInner(resolvedClipPathField.value, strict)) errors.push(e);
-  }
-  const clipBoxField = safeGet(record, 'clipBox');
-  if (!clipBoxField.ok) {
-    errors.push('boxExtras.clipBox could not be read');
-  } else if (clipBoxField.value !== undefined) {
-    for (const e of validateClipBoxInner(clipBoxField.value, strict)) errors.push(e);
-  }
   const transformOrigin = safeGet(record, 'transformOrigin');
   if (!transformOrigin.ok) {
     errors.push('boxExtras.transformOrigin could not be read');
@@ -2364,6 +2370,44 @@ export function validateClipBoxRecord(record, options) {
     return { ok: errors.length === 0, errors };
   } catch {
     return { ok: false, errors: ['clipBox: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * Validate the explicit clip geometry computed channel (M240):
+ * `{ resolvedClipPath, clipBox }` — the derived geometry pair that left the
+ * BoxExtras contract (layout-box dependent values with no rev0 side slot).
+ * Both fields are optional / null-able; strict mode closes the shape against
+ * CLIP_GEOMETRY_FIELDS so retired BoxExtras names cannot ride here. Never
+ * throws.
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateClipGeometryRecord(record, options) {
+  try {
+    const strict = readStrict(options);
+    const errors = [];
+    if (record === null || record === undefined) return { ok: true, errors };
+    if (!isPlainRecord(record)) {
+      errors.push(`clipGeometry must be a plain object, null, or undefined, got ${describeValue(record)}`);
+      return { ok: false, errors };
+    }
+    checkUnknownFields(record, CLIP_GEOMETRY_FIELDS, 'clipGeometry', strict, errors);
+    const resolved = safeGet(record, 'resolvedClipPath');
+    if (!resolved.ok) errors.push('clipGeometry.resolvedClipPath could not be read');
+    else if (resolved.value !== undefined) {
+      for (const e of validateResolvedClipPathInner(resolved.value, strict)) errors.push(e);
+    }
+    const box = safeGet(record, 'clipBox');
+    if (!box.ok) errors.push('clipGeometry.clipBox could not be read');
+    else if (box.value !== undefined) {
+      for (const e of validateClipBoxInner(box.value, strict)) errors.push(e);
+    }
+    return { ok: errors.length === 0, errors };
+  } catch {
+    return { ok: false, errors: ['clipGeometry: hostile input could not be validated'] };
   }
 }
 
@@ -2881,15 +2925,6 @@ function validateTableStyleFieldsInner(record, label, errors) {
   }
 }
 
-function validateBackgroundTokenFieldsInner(record, label, errors) {
-  const size = safeGet(record, 'backgroundSize');
-  if (!size.ok) errors.push(`${label}.backgroundSize could not be read`);
-  else validateBackgroundSizeInner(size.value, `${label}.backgroundSize`, errors);
-  const position = safeGet(record, 'backgroundPosition');
-  if (!position.ok) errors.push(`${label}.backgroundPosition could not be read`);
-  else validateBackgroundPositionInner(position.value, `${label}.backgroundPosition`, errors);
-}
-
 function validateShallowBoxExtrasFieldsInner(record, strict) {
   const errors = [];
   const objectFit = safeGet(record, 'objectFit');
@@ -2907,8 +2942,6 @@ function validateShallowBoxExtrasFieldsInner(record, strict) {
   const fontVariantNumeric = safeGet(record, 'fontVariantNumeric');
   if (!fontVariantNumeric.ok) errors.push('boxExtras.fontVariantNumeric could not be read');
   else validateFontVariantNumericInner(fontVariantNumeric.value, 'boxExtras.fontVariantNumeric', errors);
-  validateTableStyleFieldsInner(record, 'boxExtras', errors);
-  validateBackgroundTokenFieldsInner(record, 'boxExtras', errors);
   return errors;
 }
 

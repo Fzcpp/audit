@@ -3138,14 +3138,17 @@ function buildAnimationStyle(effective, declared, shorthandRaws) {
   return { animations, transitions, animationText, transitionText };
 }
 
-function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint, parentEntry = null, layoutExtras = {}) {
-  // M712: a declared `transform` (the StyleRecord TRANSFORM_REF side table) makes
-  // the box-extras record relevant even without a `transform-origin` longhand, so
-  // the record can carry the CSS-default origin token explicitly. Downstream
-  // consumers that resolve the side record against the layout box must then apply
-  // the center origin (CSS default 50% 50%) instead of falling back to (0, 0);
-  // the old behavior returned null here and every consumer defaulted the skew/
-  // rotate origin to the box top-left (~13px left for .title-slash).
+// M240: computed box side channel — the single source for the v2 side-row
+// emission (StyleRecord v2 transforms/clipShapes/filters/backdropFilters/
+// images/textExtras/backgroundLayers rows read these fields instead of the
+// legacy BoxExtras record) and for the legacy getBoxExtras record below.
+// Relevance mirrors the old getBoxExtras contract: `relevant` is true when any
+// box-extras longhand is declared/effective, a transform is declared (CSS
+// default origin must ride the transforms row) or text stroke / text paint /
+// non-default shadows / word-break / overflow-wrap apply. Irrelevant entries
+// keep the computed defaults so the emitter fallbacks stay byte-identical to
+// the pre-M240 `boxExtras || {}` path without paying parse cost.
+function buildComputedBox(effective, declared, fontSize, rootFontSize, viewport, color, textStroke, animationStyle, textPaint, parentEntry = null, layoutExtras = {}) {
   let relevant = (textStroke !== null && textStroke !== undefined) || (textPaint !== null && textPaint !== undefined)
     || (layoutExtras && ((layoutExtras.boxShadow && layoutExtras.boxShadow.length > 0)
       || (layoutExtras.textShadow && layoutExtras.textShadow.length > 0)
@@ -3160,7 +3163,30 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
       }
     }
   }
-  if (!relevant) return null;
+  const wsFallback = layoutExtras && layoutExtras.whiteSpace !== undefined ? layoutExtras.whiteSpace : 'normal';
+  const wbFallback = layoutExtras && layoutExtras.wordBreak !== undefined ? layoutExtras.wordBreak : 'normal';
+  const owFallback = layoutExtras && layoutExtras.overflowWrap !== undefined ? layoutExtras.overflowWrap : 'normal';
+  if (!relevant) {
+    return {
+      relevant: false,
+      objectFit: 'fill',
+      objectPosition: '50% 50%',
+      clipPath: null,
+      filter: [],
+      backdropFilter: [],
+      fontVariantNumeric: ['normal'],
+      fontStyle: 'normal',
+      whiteSpace: wsFallback,
+      wordBreak: wbFallback,
+      overflowWrap: owFallback,
+      animation: null,
+      transition: null,
+      backgroundClip: null,
+      textFillColor: null,
+      transformOrigin: null,
+      textStroke: null,
+    };
+  }
   const fitRaw = effective.get('object-fit');
   let objectFit = 'fill';
   if (fitRaw !== undefined) {
@@ -3178,13 +3204,15 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
   if (clipRaw !== undefined && clipRaw.trim().toLowerCase() !== 'none') {
     const parsed = parseClipPath(clipRaw);
     if (parsed !== null) clipPath = parsed;
-    else if (parentEntry && parentEntry.boxExtras && parentEntry.boxExtras.clipPath !== null && parentEntry.boxExtras.clipPath !== undefined) {
+    else if (parentEntry && parentEntry.computedBox && parentEntry.computedBox.clipPath !== null && parentEntry.computedBox.clipPath !== undefined) {
       // M789: `clip-path: inherit` is already copied into `effective` by the
       // generic inherit handling, so a non-none raw value here means the
       // copied parent declaration failed to re-parse (e.g. it was itself
       // inherited `none` or a symbolic calc() shape); fall back to the
       // parent's structured clip. A parent with no clip (clipPath null)
       // yields null (CSS initial), which is the resolved value.
+      clipPath = parentEntry.computedBox.clipPath;
+    } else if (parentEntry && parentEntry.boxExtras && parentEntry.boxExtras.clipPath !== null && parentEntry.boxExtras.clipPath !== undefined) {
       clipPath = parentEntry.boxExtras.clipPath;
     }
   }
@@ -3216,12 +3244,18 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     const parsedStyle = parseFontStyle(fontStyleRaw);
     if (parsedStyle !== null) fontStyle = parsedStyle;
   }
-  const animation = animationStyle ? animationStyle.animationText : null;
-  const transition = animationStyle ? animationStyle.transitionText : null;
-  const backgroundClip = textPaint ? textPaint.backgroundClip : null;
-  const textFillColor = textPaint ? textPaint.textFillColor : null;
   const originRaw = effective.get('transform-origin');
-  const extras = {
+  let transformOrigin = null;
+  if (originRaw !== undefined) {
+    const parsedOrigin = parseTransformOrigin(originRaw);
+    if (parsedOrigin !== null) transformOrigin = parsedOrigin;
+  } else if (effective.has('transform') && effective.get('transform').trim().toLowerCase() !== 'none') {
+    // No transform-origin longhand: expose the CSS initial value so side-record
+    // consumers resolve the origin against the box center, not (0, 0) (M712).
+    transformOrigin = { x: '50%', y: '50%', z: null };
+  }
+  return {
+    relevant: true,
     objectFit,
     objectPosition,
     clipPath,
@@ -3229,25 +3263,44 @@ function buildBoxExtras(effective, declared, fontSize, rootFontSize, viewport, c
     backdropFilter,
     fontVariantNumeric,
     fontStyle,
-    whiteSpace: layoutExtras && layoutExtras.whiteSpace !== undefined ? layoutExtras.whiteSpace : 'normal',
-    wordBreak: layoutExtras && layoutExtras.wordBreak !== undefined ? layoutExtras.wordBreak : 'normal',
-    overflowWrap: layoutExtras && layoutExtras.overflowWrap !== undefined ? layoutExtras.overflowWrap : 'normal',
-    animation,
-    transition,
-    backgroundClip,
-    textFillColor,
+    whiteSpace: wsFallback,
+    wordBreak: wbFallback,
+    overflowWrap: owFallback,
+    animation: animationStyle ? animationStyle.animationText : null,
+    transition: animationStyle ? animationStyle.transitionText : null,
+    backgroundClip: textPaint ? textPaint.backgroundClip : null,
+    textFillColor: textPaint ? textPaint.textFillColor : null,
+    transformOrigin,
+    textStroke: textStroke !== null && textStroke !== undefined ? textStroke : null,
+  };
+}
+
+// Legacy resolver.getBoxExtras record, derived from the M240 computed box side
+// channel. Shape, key presence and value semantics match the pre-M240 builder
+// exactly; the record stays for out-of-scope consumers (air-runtime provider,
+// air-webhost computed style, air-input) until they move to computedBox/v2 rows.
+function buildBoxExtras(computedBox, layoutExtras) {
+  if (!computedBox || !computedBox.relevant) return null;
+  const extras = {
+    objectFit: computedBox.objectFit,
+    objectPosition: computedBox.objectPosition,
+    clipPath: computedBox.clipPath,
+    filter: computedBox.filter,
+    backdropFilter: computedBox.backdropFilter,
+    fontVariantNumeric: computedBox.fontVariantNumeric,
+    fontStyle: computedBox.fontStyle,
+    whiteSpace: computedBox.whiteSpace,
+    wordBreak: computedBox.wordBreak,
+    overflowWrap: computedBox.overflowWrap,
+    animation: computedBox.animation,
+    transition: computedBox.transition,
+    backgroundClip: computedBox.backgroundClip,
+    textFillColor: computedBox.textFillColor,
   };
   if (layoutExtras && layoutExtras.boxShadow && layoutExtras.boxShadow.length > 0) extras.boxShadow = cloneShadowLayers(layoutExtras.boxShadow);
   if (layoutExtras && layoutExtras.textShadow && layoutExtras.textShadow.length > 0) extras.textShadow = cloneShadowLayers(layoutExtras.textShadow);
-  if (originRaw !== undefined) {
-    const parsedOrigin = parseTransformOrigin(originRaw);
-    if (parsedOrigin !== null) extras.transformOrigin = parsedOrigin;
-  } else if (effective.has('transform') && effective.get('transform').trim().toLowerCase() !== 'none') {
-    // No transform-origin longhand: emit the CSS initial value so side-record
-    // consumers resolve the origin against the box center, not (0, 0) (M712).
-    extras.transformOrigin = { x: '50%', y: '50%', z: null };
-  }
-  if (textStroke !== null && textStroke !== undefined) extras.textStroke = textStroke;
+  if (computedBox.transformOrigin !== null) extras.transformOrigin = computedBox.transformOrigin;
+  if (computedBox.textStroke !== null) extras.textStroke = computedBox.textStroke;
   return extras;
 }
 
@@ -5467,7 +5520,7 @@ function emitEntryStyleRecordV2(resolver, entry, viewport) {
   }
   const resolved = {
     record,
-    boxExtras: entry.boxExtras,
+    computedBox: entry.computedBox,
     gridStyle: entry.gridStyle,
     tableStyle: entry.tableStyle,
     flexBasis: entry.flexBasis === undefined ? null : entry.flexBasis,
@@ -6166,7 +6219,9 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     viewport,
   );
   const textPaint = buildTextPaint(effective, declaredSideProps, parentEntry, color);
-  const boxExtras = buildBoxExtras(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint, parentEntry, { boxShadow, textShadow, whiteSpace, wordBreak, overflowWrap });
+  const layoutExtras = { boxShadow, textShadow, whiteSpace, wordBreak, overflowWrap };
+  const computedBox = buildComputedBox(effective, hasLonghandDeclaration, fontSize, remBase, viewport, color, textStroke, animationStyleResult, textPaint, parentEntry, layoutExtras);
+  const boxExtras = buildBoxExtras(computedBox, layoutExtras);
   const animationStyle = animationStyleResult && (animationStyleResult.animations !== null || animationStyleResult.transitions !== null)
     ? { animations: animationStyleResult.animations, transitions: animationStyleResult.transitions }
     : null;
@@ -6208,7 +6263,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const counterSetJson = counterSet === null ? 'null' : JSON.stringify(counterSet);
   const counterIncrementJson = counterIncrement === null ? 'null' : JSON.stringify(counterIncrement);
   const calcLengthsJson = hasCalcLengths ? JSON.stringify(calcLengths) : '{}';
-  const clipPathValue = boxExtras ? boxExtras.clipPath : null;
+  const clipPathValue = computedBox.clipPath;
   const clipPathJson = clipPathValue === null || clipPathValue === undefined ? 'null' : JSON.stringify(clipPathValue);
   const boxShadowValue = shadowGroup ? shadowGroup.boxShadow : null;
   const boxShadowJson = boxShadowValue === null || boxShadowValue === EMPTY_SHADOWS || boxShadowValue.length === 0
@@ -6270,6 +6325,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     enumComputed,
     gridStyle,
     tableStyle,
+    computedBox,
     boxExtras,
     animationStyle,
     animationShorthandRaw: animationStyleResult && !anyAnimationLonghand ? animationRawText : null,
@@ -7218,7 +7274,10 @@ export class StyleResolver {
    * when non-empty effective). Returns null when the
    * node is not resolved, is not an element, was dropped from the cache, or
    * none of those properties is effective on it. Shape and defaults are
-   * described in the module header.
+   * described in the module header. M240: the record is derived from the same
+   * computed box side channel (`entry.computedBox`) the StyleRecord v2
+   * emitter reads; the getter remains for consumers outside the v2 emission
+   * path (air-runtime provider, air-webhost, air-input).
    *
    * @param {object} node
    * @param {string} [pseudoElement]

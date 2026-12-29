@@ -51,8 +51,9 @@
  *     parsers (M1494); border-spacing tokens are emitted lowercased. A purpose-built
  *     `resolver.getTableStyle(node, { viewport })` accessor wins when
  *     present; otherwise the record is read from the cached side entry's
- *     `tableStyle` / `boxExtras` table fields (authored spelling
- *     `border-spacing` / `table-layout` tolerated on the side channel),
+ *     `tableStyle` side record (authored spelling `border-spacing` /
+ *     `table-layout` tolerated on the side channel; the retired BoxExtras
+ *     table fields are no longer read, M240),
  *     resolving lazily through `resolveNode` when needed. Values outside
  *     the canonical table-style grammar (CSS-wide keywords included) are
  *     dropped per field; an all-empty record yields `undefined` ("no
@@ -138,8 +139,10 @@
  *     `resolver.getStyleRecordV2SideTables()` (M184: `fontStyle`,
  *     `whiteSpace` including `break-spaces`, `wordBreak`, `overflowWrap`;
  *     a present+decoded row owns these fields), computed StyleRecord slots /
- *     side-entry fields, and `resolver.getBoxExtras(node)` as the fallback
- *     used only when the v2 row is absent (word 0) or undecodable. Synthetic
+ *     side-entry fields, and the resolver computed box side channel
+ *     (`entry.computedBox`, M240) as the fallback used only when the v2 row is
+ *     absent (word 0) or undecodable (the legacy getBoxExtras record is no
+ *     longer read here). Synthetic
  *     pseudo layout nodes (`{ pseudoOf, pseudo }`) resolve through
  *     `resolvePseudo` / `_lookupSideEntry(origin, pseudo)` and read the same
  *     v2 row / extras channels with the pseudo element. The hook is only exposed
@@ -1467,7 +1470,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         if (!entry || typeof entry !== 'object') return undefined;
         let record;
         try {
-          record = entry.tableStyle !== undefined ? entry.tableStyle : entry.boxExtras;
+          record = entry.tableStyle;
         } catch (_recordReadError) {
           return undefined;
         }
@@ -2428,16 +2431,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       try {
         resolver.resolveNode(current, vp ? { viewport: vp } : undefined);
         // M184: an ancestor's v2 textExtras row owns fontStyle when present and
-        // decodable; getBoxExtras is only the absent/undecodable-row fallback.
+        // decodable; M240: the resolver computed box side channel is the
+        // absent/undecodable-row fallback (legacy getBoxExtras is no longer read).
         const v2Text = v2TextExtrasFieldsFor(current);
+        const entry = resolver._lookupSideEntry(current);
         let raw;
         if (v2Text !== null) {
           if (v2Text.fontStyle !== null) raw = v2Text.fontStyle;
         } else {
-          const ex = typeof resolver.getBoxExtras === 'function' ? resolver.getBoxExtras(current) : null;
-          raw = ex && ex.fontStyle !== undefined ? ex.fontStyle : undefined;
+          const cb = entry && entry.computedBox && entry.computedBox.relevant !== false ? entry.computedBox : null;
+          raw = cb && cb.fontStyle !== undefined ? cb.fontStyle : undefined;
         }
-        const entry = resolver._lookupSideEntry(current);
         if (raw === undefined && entry && entry.effective) raw = sideEffectiveGet(entry.effective, 'font-style');
         const kw = normalizeFontStyleKeyword(raw);
         if (kw !== undefined) return kw;
@@ -2905,8 +2909,8 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       // M184: the StyleRecord v2 textExtras row (word 117) carries the lossless
       // typography keywords (fontStyle / whiteSpace incl. break-spaces /
       // wordBreak / overflowWrap). A present+decoded row fills the remaining
-      // fields and owns them: getBoxExtras is only consulted when the row is
-      // absent (word 0) or undecodable.
+      // fields and owns them: the computed box side channel is only consulted
+      // when the row is absent (word 0) or undecodable (M240).
       const v2Text = v2TextExtrasFieldsFor(targetNode, pseudoElement === null ? undefined : pseudoElement);
       if (v2Text) {
         if (out.fontStyle === undefined && v2Text.fontStyle !== null) out.fontStyle = v2Text.fontStyle;
@@ -2948,38 +2952,32 @@ export function createResolverLayoutHooks(resolver, options = {}) {
         textStyleFieldsFromRecord(record, out, true);
       }
 
-      // Side channels without StyleRecord slots: box extras (fontStyle
-      // and keyword strings including break-spaces). M184: only a fallback
-      // when the v2 textExtras row is absent/undecodable.
-      let boxExtras = null;
-      if (v2Text === null && typeof resolver.getBoxExtras === 'function') {
-        try {
-          boxExtras = pseudoElement !== null
-            ? resolver.getBoxExtras(targetNode, pseudoElement)
-            : resolver.getBoxExtras(targetNode);
-        } catch (_boxExtrasError) {
-          boxExtras = null;
-        }
-      }
-      if (out.fontStyle === undefined && boxExtras && typeof boxExtras === 'object') {
-        const value = normalizeFontStyleKeyword(safeTextField(() => boxExtras.fontStyle));
+      // Side channels without StyleRecord slots: M240 reads the resolver
+      // computed box side channel (fontStyle and keyword strings including
+      // break-spaces); M184: only a fallback when the v2 textExtras row is
+      // absent/undecodable.
+      const computedBox = v2Text === null && entry && entry.computedBox && entry.computedBox.relevant !== false
+        ? entry.computedBox
+        : null;
+      if (out.fontStyle === undefined && computedBox) {
+        const value = normalizeFontStyleKeyword(safeTextField(() => computedBox.fontStyle));
         if (value !== undefined) out.fontStyle = value;
       }
       if (out.fontStyle === undefined && !isElement && !parentEntry) {
         const inheritedStyle = inheritedFontStyleFor(targetNode, vp);
         if (inheritedStyle !== undefined) out.fontStyle = inheritedStyle;
       }
-      if (boxExtras && typeof boxExtras === 'object') {
+      if (computedBox) {
         if (out.whiteSpace === undefined) {
-          const value = normalizeWhiteSpaceKeyword(safeTextField(() => boxExtras.whiteSpace));
+          const value = normalizeWhiteSpaceKeyword(safeTextField(() => computedBox.whiteSpace));
           if (value !== undefined) out.whiteSpace = value;
         }
         if (out.wordBreak === undefined) {
-          const value = normalizeWordBreakKeyword(safeTextField(() => boxExtras.wordBreak));
+          const value = normalizeWordBreakKeyword(safeTextField(() => computedBox.wordBreak));
           if (value !== undefined) out.wordBreak = value;
         }
         if (out.overflowWrap === undefined) {
-          const value = normalizeOverflowWrapKeyword(safeTextField(() => boxExtras.overflowWrap));
+          const value = normalizeOverflowWrapKeyword(safeTextField(() => computedBox.overflowWrap));
           if (value !== undefined) out.overflowWrap = value;
         }
       }
@@ -3129,17 +3127,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   }
   // M1057: computed text-layout options. Same gating as the other
   // side-channel hooks, plus `resolveNode` (the StyleRecord slots
-  // alone can answer), `getBoxExtras` (font-style / word-break /
-  // overflow-wrap live there) and M184 `getStyleRecordV2` (the v2
-  // textExtras row owns those fields when present+decoded): only expose the
-  // hook when the resolver can actually answer through one of those
-  // channels, keeping legacy hook shapes unchanged otherwise.
+  // alone can answer), `_lookupSideEntry` computed box side channel
+  // (font-style / word-break / overflow-wrap live there, M240) and M184
+  // `getStyleRecordV2` (the v2 textExtras row owns those fields when
+  // present+decoded): only expose the hook when the resolver can actually
+  // answer through one of those channels, keeping legacy hook shapes unchanged
+  // otherwise.
   if (
     hasResolver
     && (typeof resolver.getTextStyle === 'function'
       || typeof resolver.resolveNode === 'function'
       || typeof resolver._lookupSideEntry === 'function'
-      || typeof resolver.getBoxExtras === 'function'
       || typeof resolver.getStyleRecordV2 === 'function')
   ) {
     hooks.getTextStyle = textStyleFor;

@@ -12,8 +12,10 @@ import assert from 'node:assert/strict';
 import * as air from '../../src/air-contracts/index.mjs';
 import {
   BOX_EXTRAS_FIELDS,
+  CLIP_GEOMETRY_FIELDS,
   validateBoxExtrasRecord,
   validateClipBoxRecord,
+  validateClipGeometryRecord,
   validateClipPathRecord,
   validateResolvedClipPathRecord,
 } from '../../src/air-contracts/side-records.mjs';
@@ -30,16 +32,20 @@ const CALC = (expression) => ({ type: 'length', value: 0, unit: 'calc', expressi
 const KW = (value) => ({ type: 'keyword', value });
 const CENTER = { x: KW('center'), y: KW('center') };
 
-test('M775 BOX_EXTRAS_FIELDS declares resolvedClipPath and clipBox', () => {
+test('M775 BOX_EXTRAS_FIELDS declares clipPath; M240 moves resolvedClipPath/clipBox to the computed channel', () => {
   assert.ok(BOX_EXTRAS_FIELDS.includes('clipPath'));
-  assert.ok(BOX_EXTRAS_FIELDS.includes('resolvedClipPath'));
-  assert.ok(BOX_EXTRAS_FIELDS.includes('clipBox'));
-  // normalizeBoxExtras always emits the pair (null when unresolved)
+  assert.equal(BOX_EXTRAS_FIELDS.includes('resolvedClipPath'), false, 'resolvedClipPath is not a BoxExtras field (M240)');
+  assert.equal(BOX_EXTRAS_FIELDS.includes('clipBox'), false, 'clipBox is not a BoxExtras field (M240)');
+  assert.deepEqual([...CLIP_GEOMETRY_FIELDS], ['resolvedClipPath', 'clipBox']);
+  // normalizeBoxExtras no longer emits the computed geometry pair
   const normalized = normalizeBoxExtras({ objectFit: 'fill' });
-  assert.equal(normalized.resolvedClipPath, null);
-  assert.equal(normalized.clipBox, null);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'resolvedClipPath'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(normalized, 'clipBox'), false);
   assert.deepEqual(validateBoxExtrasRecord(normalized, { strict: true }), { ok: true, errors: [] });
-  assert.equal(validateBoxExtrasRecord({ resolvedClipPath: null, clipBox: null }, { strict: true }).ok, true);
+  // retired names fail strict BoxExtras validation; the composed record carries them as the computed channel
+  assert.equal(validateBoxExtrasRecord({ resolvedClipPath: null, clipBox: null }, { strict: true }).ok, false);
+  assert.deepEqual(validateBoxExtrasRecord({ clipPath: null }, { strict: true }), { ok: true, errors: [] });
+  assert.deepEqual(validateClipGeometryRecord({ resolvedClipPath: null, clipBox: null }, { strict: true }), { ok: true, errors: [] });
 });
 
 test('M775 real parseClipPath outputs validate in strict mode (all four shapes)', () => {
@@ -120,9 +126,15 @@ test('M775 resolvedClipPath/clipBox validators accept assembly output and reject
     assert.ok(extras.resolvedClipPath, `${css} must resolve`);
     assert.deepEqual(validateResolvedClipPathRecord(extras.resolvedClipPath, { strict: true }), { ok: true, errors: [] }, css);
     assert.deepEqual(validateClipBoxRecord(extras.clipBox, { strict: true }), { ok: true, errors: [] }, css);
-    assert.equal(validateBoxExtrasRecord(extras, { strict: true }).ok, true, `${css} attached extras must strict-validate`);
-    // normalized form (render-plan clone) also validates
-    assert.equal(validateBoxExtrasRecord(normalizeBoxExtras(extras), { strict: true }).ok, true, `${css} normalized extras must strict-validate`);
+    assert.deepEqual(validateClipGeometryRecord({ resolvedClipPath: extras.resolvedClipPath, clipBox: extras.clipBox }, { strict: true }), { ok: true, errors: [] }, css);
+    // attached record: the pair is the explicit computed channel, not BoxExtras fields
+    const { resolvedClipPath: _resolved, clipBox: _box, ...boxFields } = extras;
+    assert.equal(validateBoxExtrasRecord(boxFields, { strict: true }).ok, true, `${css} box fields must strict-validate`);
+    assert.equal(validateBoxExtrasRecord(extras, { strict: true }).ok, false, `${css} attached geometry is not a BoxExtras field`);
+    // normalized form (render-plan clone) drops the pair and validates
+    const normalizedExtras = normalizeBoxExtras(extras);
+    assert.equal(Object.prototype.hasOwnProperty.call(normalizedExtras, 'resolvedClipPath'), false);
+    assert.equal(validateBoxExtrasRecord(normalizedExtras, { strict: true }).ok, true, `${css} normalized extras must strict-validate`);
   }
   assert.equal(validateResolvedClipPathRecord({ type: 'circle', center: { x: 0, y: 0 }, radius: -1 }).ok, false);
   assert.equal(validateResolvedClipPathRecord({ type: 'circle', center: { x: NaN, y: 0 }, radius: 1 }).ok, false);
@@ -137,8 +149,13 @@ test('M775 resolvedClipPath/clipBox validators accept assembly output and reject
   const bomb = { type: 'circle', radius: 1 };
   Object.defineProperty(bomb, 'center', { enumerable: true, get() { throw new Error('boom'); } });
   assert.equal(validateResolvedClipPathRecord(bomb).ok, false);
-  assert.equal(validateBoxExtrasRecord({ resolvedClipPath: { type: 'circle', center: { x: 0, y: 0 }, radius: -2 } }).ok, false);
-  assert.equal(validateBoxExtrasRecord({ clipBox: { x: 0, y: 0, w: -1, h: 5 } }).ok, false);
+  assert.equal(validateClipGeometryRecord({ resolvedClipPath: { type: 'circle', center: { x: 0, y: 0 }, radius: -2 } }).ok, false);
+  assert.equal(validateClipGeometryRecord({ clipBox: { x: 0, y: 0, w: -1, h: 5 } }).ok, false);
+  assert.equal(validateClipGeometryRecord({ resolvedClipPath: { type: 'circle', center: { x: 0, y: 0 }, radius: 1 }, bogus: 1 }, { strict: true }).ok, false, 'strict closes the computed channel shape');
+  assert.equal(validateClipGeometryRecord({ resolvedClipPath: { type: 'circle', center: { x: 0, y: 0 }, radius: 1 }, bogus: 1 }).ok, true, 'non-strict tolerates unknown keys');
+  assert.equal(validateClipGeometryRecord('bogus').ok, false);
+  assert.equal(validateBoxExtrasRecord({ resolvedClipPath: { type: 'circle', center: { x: 0, y: 0 }, radius: -2 } }, { strict: true }).ok, false);
+  assert.equal(validateBoxExtrasRecord({ clipBox: { x: 0, y: 0, w: -1, h: 5 } }, { strict: true }).ok, false);
 });
 
 test('M775 real resolver getBoxExtras with clip-path validates in strict mode', () => {
@@ -155,27 +172,34 @@ test('M775 real resolver getBoxExtras with clip-path validates in strict mode', 
   assert.equal(validateBoxExtrasRecord(normalizeBoxExtras(raw), { strict: true }).ok, true);
 });
 
-test('M775 self-check pins resolvedClipPath/clipBox declarations and canonical clip shapes', () => {
-  for (const dropped of ['resolvedClipPath', 'clipBox']) {
+test('M775 self-check pins clipPath declaration, retired clip geometry and canonical clip shapes', () => {
+  const missingClip = validateSideRecordContracts({
+    boxExtrasFields: BOX_EXTRAS_FIELDS.filter((f) => f !== 'clipPath'),
+  });
+  assert.equal(missingClip.ok, false, 'dropping clipPath must fail the self-check');
+  assert.match(missingClip.errors.join(' '), /BOX_EXTRAS_FIELDS must declare clipPath/);
+  for (const retired of ['resolvedClipPath', 'clipBox']) {
     const mutated = validateSideRecordContracts({
-      boxExtrasFields: BOX_EXTRAS_FIELDS.filter((f) => f !== dropped),
+      boxExtrasFields: [...BOX_EXTRAS_FIELDS, retired],
     });
-    assert.equal(mutated.ok, false, `dropping ${dropped} must fail the self-check`);
-    assert.match(mutated.errors.join(' '), new RegExp(`BOX_EXTRAS_FIELDS must declare ${dropped}`));
+    assert.equal(mutated.ok, false, `re-declaring ${retired} must fail the self-check`);
+    assert.match(mutated.errors.join(' '), new RegExp(`BOX_EXTRAS_FIELDS must not declare retired ${retired}`));
   }
-  const noClipValidator = validateSideRecordContracts({
-    validators: { validateClipPathRecord: () => ({ ok: false, errors: ['injected'] }) },
-  });
-  assert.equal(noClipValidator.ok, false);
-  assert.match(noClipValidator.errors.join(' '), /validateClipPathRecord/);
-  const noResolvedValidator = validateSideRecordContracts({
-    validators: { validateResolvedClipPathRecord: () => ({ ok: false, errors: ['injected'] }) },
-  });
-  assert.equal(noResolvedValidator.ok, false);
-  assert.match(noResolvedValidator.errors.join(' '), /validateResolvedClipPathRecord/);
+  for (const [fnName, pattern] of [
+    ['validateClipPathRecord', /validateClipPathRecord/],
+    ['validateResolvedClipPathRecord', /validateResolvedClipPathRecord/],
+    ['validateClipGeometryRecord', /validateClipGeometryRecord/],
+  ]) {
+    const broken = validateSideRecordContracts({
+      validators: { [fnName]: () => ({ ok: false, errors: ['injected'] }) },
+    });
+    assert.equal(broken.ok, false, `${fnName} injection must fail self-check`);
+    assert.match(broken.errors.join(' '), pattern);
+  }
   assert.equal(validateSideRecordContracts().ok, true);
   assert.equal(air.validateAllContracts().ok, true);
   assert.equal(typeof air.validateClipPathRecord, 'function');
   assert.equal(typeof air.validateResolvedClipPathRecord, 'function');
   assert.equal(typeof air.validateClipBoxRecord, 'function');
+  assert.equal(typeof air.validateClipGeometryRecord, 'function');
 });

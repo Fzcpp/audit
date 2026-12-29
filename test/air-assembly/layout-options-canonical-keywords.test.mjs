@@ -416,14 +416,14 @@ test('M1494 invalid keywords are ignore-on-raw-channel (omitted) and cascade-ign
   // ignores invalid declarations, so a real resolver still supplies the
   // computed default or inherited value.
   const rawInvalid = createResolverLayoutHooks({
-    getBoxExtras: () => ({ whiteSpace: 'banana', wordBreak: 'exceptional', overflowWrap: 'pre-wrap' }),
+    _lookupSideEntry: () => ({ computedBox: { relevant: true, whiteSpace: 'banana', wordBreak: 'exceptional', overflowWrap: 'pre-wrap' } }),
   }, { viewport: VP }).getTextStyle(ELEMENT, VP);
   assert.equal(rawInvalid?.whiteSpace, undefined, 'invalid whiteSpace omitted on raw channel');
   assert.equal(rawInvalid?.wordBreak, undefined, 'invalid wordBreak omitted on raw channel');
   assert.equal(rawInvalid?.overflowWrap, undefined, 'pre-wrap is not an overflow-wrap keyword: omitted');
 
   const rawNormalized = createResolverLayoutHooks({
-    getBoxExtras: () => ({ whiteSpace: '  PRE-WRAP !important ', wordBreak: 'BREAK-ALL', overflowWrap: 'Anywhere' }),
+    _lookupSideEntry: () => ({ computedBox: { relevant: true, whiteSpace: '  PRE-WRAP !important ', wordBreak: 'BREAK-ALL', overflowWrap: 'Anywhere' } }),
   }, { viewport: VP }).getTextStyle(ELEMENT, VP);
   assert.equal(rawNormalized.whiteSpace, 'pre-wrap');
   assert.equal(rawNormalized.wordBreak, 'break-all');
@@ -620,7 +620,7 @@ test('M1494 font-style delegates to canonical parseFontStyle and rejects bare an
   for (const raw of rawValues) {
     const expected = expectedFontStyle(raw);
     const style = createResolverLayoutHooks(
-      { getBoxExtras: () => ({ fontStyle: raw }) },
+      { _lookupSideEntry: () => ({ computedBox: { relevant: true, fontStyle: raw } }) },
       { viewport: VP },
     ).getTextStyle(ELEMENT, VP);
     assert.equal(style?.fontStyle, expected, `font-style raw ${JSON.stringify(raw)}`);

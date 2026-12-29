@@ -23,7 +23,7 @@ test('M1095 backgroundSize two-token layer rejects non-canonical AUTO', () => {
     const r = validateBackgroundSizeRecord(bad);
     assert.equal(r.ok, false, `backgroundSize=${bad} must fail (non-canonical case)`);
     assert.match(r.errors.join(' '), /backgroundSize/);
-    assert.equal(validateBoxExtrasRecord({ backgroundSize: bad }).ok, false, 'BoxExtras form must fail too');
+    assert.equal(validateBoxExtrasRecord({ backgroundSize: bad }, { strict: true }).ok, false, 'retired BoxExtras field rejects in strict mode');
   }
 });
 

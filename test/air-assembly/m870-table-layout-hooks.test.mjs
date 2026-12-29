@@ -83,14 +83,17 @@ test('M870 hook reads the table style record from the side entry (camel + kebab 
   assert.equal(hooks.getTableStyle(doc.createElement('div'), VP), undefined);
 });
 
-test('M870 hook falls back to boxExtras table fields when tableStyle is absent', () => {
+test('M240 hook reads only the tableStyle side record; retired boxExtras table fields are ignored', () => {
   const table = { nodeType: 1, tagName: 'TABLE' };
-  const entry = { boxExtras: { tableLayout: 'fixed', borderSpacing: '0px' } };
-  const resolver = { _lookupSideEntry: () => entry };
-  const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
+  const legacy = createResolverLayoutHooks({
+    _lookupSideEntry: () => ({ boxExtras: { tableLayout: 'fixed', borderSpacing: '0px' } }),
+  }, { viewport: VP });
+  assert.equal(legacy.getTableStyle(table, VP), undefined, 'retired boxExtras table fields are ignored');
+  const entry = { tableStyle: { tableLayout: 'fixed', borderSpacing: '0px' } };
+  const hooks = createResolverLayoutHooks({ _lookupSideEntry: () => entry }, { viewport: VP });
   assert.deepEqual(hooks.getTableStyle(table, VP), { tableLayout: 'fixed', borderSpacing: '0px' });
 
-  // boxExtras without table fields (the current resolver output) yields no declaration.
+  // A side entry without table fields yields no declaration.
   const plain = createResolverLayoutHooks({
     _lookupSideEntry: () => ({ boxExtras: { objectFit: 'fill' } }),
   }, { viewport: VP });

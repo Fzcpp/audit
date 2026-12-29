@@ -81,7 +81,7 @@ function decodeNode(resolver, node, tables) {
 function baseSnapshot(overrides) {
   return {
     record: createStyleRecord(),
-    boxExtras: null,
+    computedBox: null,
     gridStyle: null,
     tableStyle: null,
     flexBasis: null,
@@ -315,7 +315,7 @@ test('object-position 3/4-value and single-token positions emit via <position> r
   const ctx = createStyleRecordV2EmitContext({ viewport: VP });
   const emit = (objectPosition) => {
     const words = buildStyleRecordV2FromResolved(baseSnapshot({
-      boxExtras: { objectFit: 'cover', objectPosition },
+      computedBox: { objectFit: 'cover', objectPosition },
     }), ctx);
     return decodeStyleRecordV2Fields(words, ctx.tables).side.images;
   };

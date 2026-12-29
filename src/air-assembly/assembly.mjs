@@ -771,6 +771,10 @@ function adaptBackdropFilterExtrasForPaint(extras, resolver, node, pseudo, recov
 }
 
 // M915: recover clip-path declarations the resolver's getBoxExtras drops.
+// M240: the resolver computes entry.computedBox.clipPath and getBoxExtras is
+// derived from it; the recovered geometry-box/rect()/xywh() forms still ride
+// the runtime extras record and the explicit clip geometry computed channel
+// (resolvedClipPath/clipBox), which left the BoxExtras contract.
 // StyleResolver only structures polygon/inset/circle/ellipse against the
 // border box (its cascade validator rejects geometry-box prefixes, `rect()`
 // and `xywh()` before they reach the computed entry); those forms arrive with
