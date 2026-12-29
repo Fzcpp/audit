@@ -6,10 +6,11 @@
 //! `src/air-style/style-record-v2-emit.mjs`. Word 108 is the gradient side-ref
 //! id (`0` / `AUX_NONE` = none, otherwise a 1-based gradient row id, decoded
 //! into `gradient_ref`); word 110 is the transform side-ref id (same 1-based
-//! row id convention, decoded into `transform_ref`). Words 109 and 111..119
-//! are the remaining SideRef words; a non-zero value is reported as an
-//! unsupported feature for the slicing contract (the caller decides when to
-//! fail closed).
+//! row id convention, decoded into `transform_ref`). Under Cargo feature
+//! `abi-v2` words 109 (shadow) and 114 (background layers) are decoded into
+//! `shadow_ref` / `background_layers_ref`; the remaining SideRef words
+//! (111..119 minus the consumed ones) are reported as an unsupported feature
+//! for the slicing contract (the caller decides when to fail closed).
 
 use crate::{clamp01, f32_bits_to_f64, finite_or};
 
@@ -92,6 +93,15 @@ pub struct DecodedStyle {
     /// and fails closed with feature code 4.
     #[cfg(feature = "abi-v2")]
     pub clip_shape_ref: Option<u32>,
+    /// StyleRecord v2 word 109 raw shadows side-ref id (1-based row id) under
+    /// Cargo feature `abi-v2`; 0 and `SIDE_REF_NONE` both decode to `None`.
+    #[cfg(feature = "abi-v2")]
+    pub shadow_ref: Option<u32>,
+    /// StyleRecord v2 word 114 raw backgroundLayers side-ref id (1-based row
+    /// id) under Cargo feature `abi-v2`; 0 and `SIDE_REF_NONE` both decode to
+    /// `None`.
+    #[cfg(feature = "abi-v2")]
+    pub background_layers_ref: Option<u32>,
 }
 
 fn decode_enum(row: &[u32], word: usize, max_code: u32) -> Result<u32, StyleError> {
@@ -212,13 +222,28 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         value => Some(value),
     };
 
+    #[cfg(feature = "abi-v2")]
+    let shadow_ref = match row[crate::WORD_SHADOW_REF] {
+        0 | crate::SIDE_REF_NONE => None,
+        value => Some(value),
+    };
+
+    #[cfg(feature = "abi-v2")]
+    let background_layers_ref = match row[crate::WORD_BACKGROUND_LAYERS_REF] {
+        0 | crate::SIDE_REF_NONE => None,
+        value => Some(value),
+    };
+
     let mut side_ref_feature = None;
     for word in WORD_SIDE_REF_UNSUPPORTED_FIRST..=WORD_SIDE_REF_LAST {
         if word == WORD_TRANSFORM_REF {
             continue;
         }
         #[cfg(feature = "abi-v2")]
-        if word == crate::WORD_CLIP_SHAPE_REF {
+        if word == crate::WORD_CLIP_SHAPE_REF
+            || word == crate::WORD_SHADOW_REF
+            || word == crate::WORD_BACKGROUND_LAYERS_REF
+        {
             continue;
         }
         if row[word] != 0 {
@@ -245,6 +270,10 @@ pub fn decode_style(row: &[u32]) -> Result<DecodedStyle, StyleError> {
         side_ref_feature,
         #[cfg(feature = "abi-v2")]
         clip_shape_ref,
+        #[cfg(feature = "abi-v2")]
+        shadow_ref,
+        #[cfg(feature = "abi-v2")]
+        background_layers_ref,
     })
 }
 

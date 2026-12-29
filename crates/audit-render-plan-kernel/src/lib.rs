@@ -32,7 +32,11 @@
 //! decodes a non-canonical UST1 v1 stream (12 tables + pool) and wires the
 //! transforms / gradients / clipShapes tables into the plan, plus the clip
 //! table (`air_render_clip_table_*`) and draw map (`air_render_draw_item_*`)
-//! outputs. `air_render_abi_version` stays 3.
+//! outputs. M210 (Phase 4b) also consumes the shadows (word 109, box-shadow
+//! layer lists) and backgroundLayers (word 114, non-repeating gradient layers)
+//! side tables; text-shadow layers, url/image/repeating background layers and
+//! filters/backdropFilters stay typed fail-closed. `air_render_abi_version`
+//! stays 3.
 
 pub mod core_embed;
 pub mod gradient;
@@ -100,6 +104,14 @@ pub const STATUS_INVALID_ARGUMENT: u32 = 4;
 /// the UST1 clipShapes table) consumed under Cargo feature `abi-v2`.
 #[cfg(feature = "abi-v2")]
 pub const WORD_CLIP_SHAPE_REF: usize = 111;
+/// StyleRecord v2 word 109: `shadows` side-table ref (1-based row id into the
+/// UST1 shadows table) consumed under Cargo feature `abi-v2`.
+#[cfg(feature = "abi-v2")]
+pub const WORD_SHADOW_REF: usize = 109;
+/// StyleRecord v2 word 114: `backgroundLayers` side-table ref (1-based row id
+/// into the UST1 backgroundLayers table) consumed under Cargo feature `abi-v2`.
+#[cfg(feature = "abi-v2")]
+pub const WORD_BACKGROUND_LAYERS_REF: usize = 114;
 
 // Unsupported feature codes (SideRef word 108..119 map to 1..12).
 pub const FEATURE_GRADIENT_TABLE: u32 = 1;
@@ -158,6 +170,8 @@ pub const ROLE_CODE_BACKGROUND: f64 = 1.0;
 pub const ROLE_CODE_BORDER: f64 = 2.0;
 pub const ROLE_CODE_GLYPH: f64 = 3.0;
 pub const ROLE_CODE_GRADIENT: f64 = 4.0;
+/// Box-shadow item role (JS `role: 'shadow'`).
+pub const ROLE_CODE_SHADOW: f64 = 5.0;
 
 pub const KIND_BOX: f64 = 1.0;
 pub const KIND_LINEAR_GRAD: f64 = 2.0;
@@ -166,6 +180,10 @@ pub const KIND_GLYPH: f64 = 5.0;
 
 /// `INSTANCE_FLAGS.GRADIENT_REPEAT` from `src/air-runtime/render-plan.mjs`.
 pub const INSTANCE_FLAG_GRADIENT_REPEAT: u32 = 8;
+/// `INSTANCE_FLAGS.OUTER_SHADOW` / `INSET_SHADOW` from
+/// `src/air-runtime/render-plan.mjs`.
+pub const INSTANCE_FLAG_OUTER_SHADOW: u32 = 1;
+pub const INSTANCE_FLAG_INSET_SHADOW: u32 = 2;
 /// `INSTANCE_FLAGS.GLYPH_STROKE` from `src/air-render/shaders.mjs`.
 pub const INSTANCE_FLAG_GLYPH_STROKE: u32 = 64;
 /// `INSTANCE_FLAGS.CLIP_PATH`.

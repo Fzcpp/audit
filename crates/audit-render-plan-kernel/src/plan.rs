@@ -17,7 +17,11 @@ use crate::style::{
 };
 use crate::transform::{decode_transform, Matrix6};
 #[cfg(feature = "abi-v2")]
-use crate::side_tables::{resolve_ust1_clip_shape, resolve_ust1_gradient, resolve_ust1_transform, ClipTable, ClipTableBuilder, ResolvedClipShape, RowResolveError, SideTableSet};
+use crate::side_tables::{
+    resolve_ust1_background_layers, resolve_ust1_clip_shape, resolve_ust1_gradient, resolve_ust1_shadow,
+    resolve_ust1_transform, ClipTable, ClipTableBuilder, ResolvedClipShape, ResolvedShadowLayer,
+    RowResolveError, SideTableSet,
+};
 use crate::{
     clamp01, f32_bits_to_f64, finite_or, out_f32, DEFAULT_UV, GLYPH_STRIDE_U32,
     GRADIENT_STOP_STRIDE_U32, GRADIENT_STRIDE_U32, IDENTITY_MATRIX, INSTANCE_FLAG_GRADIENT_REPEAT,
@@ -407,6 +411,19 @@ fn clamp_color4(raw: [f64; 4]) -> [f64; 4] {
     }
 }
 
+/// Optional Phase 4b paint inputs (feature `abi-v2`): resolved box-shadow
+/// layers with the shadow row handle, and the resolved backgroundLayers
+/// gradient list (index 0 = topmost / painted last).
+#[derive(Default)]
+struct PaintExtras<'a> {
+    #[cfg(feature = "abi-v2")]
+    shadows: Option<(&'a [ResolvedShadowLayer], f64)>,
+    #[cfg(feature = "abi-v2")]
+    bg_layers: Option<&'a [NormalizedGradient]>,
+    #[cfg(not(feature = "abi-v2"))]
+    _marker: core::marker::PhantomData<&'a ()>,
+}
+
 struct Walker<'a> {
     input: &'a PlanInput<'a>,
     #[cfg_attr(not(feature = "abi-v2"), allow(dead_code))]
@@ -692,6 +709,92 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Resolve the element's shadows side row (word 109) under feature
+    /// `abi-v2` from the staged UST1 shadows table. Without UST1 side tables
+    /// (or with an empty shadows table) the ref keeps the pre-slice fail-closed
+    /// behavior (feature 2). Text-shadow layers fail closed feature 2.
+    #[cfg(feature = "abi-v2")]
+    fn resolve_shadow(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<(u32, Vec<ResolvedShadowLayer>)>, PlanError> {
+        let Some(sref) = style.shadow_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_SHADOW_TABLE,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.shadows;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_SHADOW_TABLE,
+                node: node.node_id,
+            });
+        }
+        let index = (sref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("shadow-ref-out-of-range"));
+        };
+        match resolve_ust1_shadow(row) {
+            Ok(layers) => Ok(Some((sref, layers))),
+            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                feature: crate::FEATURE_SHADOW_TABLE,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
+    /// Resolve the element's backgroundLayers side row (word 114) under
+    /// feature `abi-v2` from the staged UST1 backgroundLayers table. Without
+    /// UST1 side tables (or with an empty backgroundLayers table) the ref
+    /// keeps the pre-slice fail-closed behavior (feature 7). Unsupported layer
+    /// kinds / repeating or conic layers fail closed feature 7. Gradient stop
+    /// offsets resolve with `normalizeLayerGradient` layer semantics against
+    /// the node's layout rect (px length stops scale by the gradient line
+    /// length / radial rx).
+    #[cfg(feature = "abi-v2")]
+    fn resolve_background_layers(
+        &self,
+        node: &NodeRow,
+        style: &DecodedStyle,
+    ) -> Result<Option<(u32, Vec<NormalizedGradient>)>, PlanError> {
+        let Some(bref) = style.background_layers_ref else {
+            return Ok(None);
+        };
+        let Some(view) = self.side.view else {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        };
+        let rows = &view.ust1.document.tables.background_layers;
+        if rows.is_empty() {
+            return Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            });
+        }
+        let index = (bref - 1) as usize;
+        let Some(row) = rows.get(index) else {
+            return Err(PlanError::protocol("background-layers-ref-out-of-range"));
+        };
+        let rect = node.rect.unwrap_or([0.0, 0.0, 0.0, 0.0]);
+        match resolve_ust1_background_layers(row, &view.ust1.document.tables.gradients, &rect) {
+            Ok(Some(layers)) => Ok(Some((bref, layers))),
+            Ok(None) => Ok(None),
+            Err(RowResolveError::Unsupported) => Err(PlanError::Unsupported {
+                feature: crate::FEATURE_BACKGROUND_LAYERS,
+                node: node.node_id,
+            }),
+            Err(RowResolveError::Protocol(msg)) => Err(PlanError::protocol(msg)),
+        }
+    }
+
     fn visit_element(
         &mut self,
         node_index: usize,
@@ -712,6 +815,10 @@ impl<'a> Walker<'a> {
         let transform = self.resolve_transform(node, &style)?;
         #[cfg(feature = "abi-v2")]
         let clip_shape = self.resolve_clip_shape(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let shadow = self.resolve_shadow(node, &style)?;
+        #[cfg(feature = "abi-v2")]
+        let background_layers = self.resolve_background_layers(node, &style)?;
         let (matrix, transform_origin) = match transform.as_ref() {
             Some(t) => (t.matrix, t.origin_px),
             None => (IDENTITY_MATRIX, None),
@@ -738,6 +845,17 @@ impl<'a> Walker<'a> {
                     };
                     #[cfg(feature = "abi-v2")]
                     let paint_item_start = self.items.len();
+                    #[cfg(feature = "abi-v2")]
+                    let extras = PaintExtras {
+                        shadows: shadow.as_ref().map(|(sref, layers)| {
+                            (layers.as_slice(), (*sref - 1) as f64)
+                        }),
+                        bg_layers: background_layers.as_ref().map(|(_, layers)| layers.as_slice()),
+                    };
+                    #[cfg(not(feature = "abi-v2"))]
+                    let extras = PaintExtras {
+                        _marker: core::marker::PhantomData,
+                    };
                     self.paint_box_surface(
                         node_id,
                         &style,
@@ -748,6 +866,7 @@ impl<'a> Walker<'a> {
                         gradient.as_ref(),
                         &matrix,
                         transform_origin,
+                        &extras,
                     );
                     #[cfg(feature = "abi-v2")]
                     if let Some(shape) = clip_shape.as_ref() {
@@ -789,7 +908,7 @@ impl<'a> Walker<'a> {
     fn emit_gradient_item(
         &mut self,
         node_id: i32,
-        gradient_ref: u32,
+        aux_handle: f64,
         gradient: &NormalizedGradient,
         box_radius: &[f64; 4],
         rect: &[f64; 4],
@@ -863,7 +982,7 @@ impl<'a> Walker<'a> {
             uv_rect,
             // The v2 ref word is a 1-based row id; the shader aux handle is the
             // resolver's 0-based row index (`numericHandle(style.gradRef)`).
-            aux_handle: (gradient_ref - 1) as f64,
+            aux_handle,
             flags,
             opacity,
             extra,
@@ -946,6 +1065,102 @@ impl<'a> Walker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_border_only_box(
+        &mut self,
+        node_id: i32,
+        style: &DecodedStyle,
+        screen: &[f64; 4],
+        box_radius: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        opacity: f64,
+        border_pattern: u32,
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
+    ) {
+        let mut border_color = style.border_color;
+        border_color[3] = clamp01(border_color[3] * opacity);
+        self.push_box_item(
+            node_id,
+            screen,
+            box_radius,
+            clip,
+            opacity,
+            crate::TRANSPARENT,
+            border_color,
+            style.border_width,
+            ROLE_CODE_BORDER,
+            border_pattern,
+            style.border_widths,
+            matrix,
+            transform_origin,
+        );
+    }
+
+    #[cfg(feature = "abi-v2")]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_shadow_item(
+        &mut self,
+        node_id: i32,
+        shadow: &ResolvedShadowLayer,
+        shadow_aux: f64,
+        rect: &[f64; 4],
+        screen: &[f64; 4],
+        clip: &Option<[f64; 4]>,
+        box_radius: &[f64; 4],
+        opacity: f64,
+        matrix: &Matrix6,
+        transform_origin: Option<[f64; 2]>,
+    ) {
+        // Shader contract: the shadow draws on the unexpanded element rect;
+        // flags select outer/inset mode and aExtra carries [blur, spread,
+        // offsetX, offsetY]. Cull against the clip using the layer's reach.
+        let reach = shadow.blur.max(0.0) + shadow.spread.abs() + shadow.x.hypot(shadow.y) + 1.0;
+        let cull = [
+            rect[0] + shadow.x - shadow.spread - reach,
+            rect[1] + shadow.y - shadow.spread - reach,
+            rect[2] + shadow.spread * 2.0 + reach * 2.0,
+            rect[3] + shadow.spread * 2.0 + reach * 2.0,
+        ];
+        let cull_screen = to_screen_rect(&cull, &self.input.viewport);
+        if !rect_intersects_clip(&cull_screen, clip) {
+            return;
+        }
+        let mut color = shadow.color;
+        color[3] = clamp01(color[3] * opacity);
+        self.items.push(Item {
+            kind: KIND_BOX,
+            role: crate::ROLE_CODE_SHADOW,
+            node_id,
+            rect: *screen,
+            matrix: *matrix,
+            transform_origin,
+            radius: *box_radius,
+            radius_y: None,
+            color,
+            border_color: crate::TRANSPARENT,
+            border_width: 0.0,
+            clip_rect: *clip,
+            texture_ref: None,
+            tex_or_atlas_page: 0.0,
+            glyph_uvs: None,
+            uv_rect: None,
+            aux_handle: shadow_aux,
+            flags: if shadow.inset {
+                crate::INSTANCE_FLAG_INSET_SHADOW
+            } else {
+                crate::INSTANCE_FLAG_OUTER_SHADOW
+            },
+            opacity,
+            extra: [shadow.blur, shadow.spread, shadow.x, shadow.y],
+            border_widths: None,
+            a_extra: None,
+            border_style: None,
+            text_stroke: None,
+            clip_shape: None,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn paint_box_surface(
         &mut self,
         node_id: i32,
@@ -957,6 +1172,8 @@ impl<'a> Walker<'a> {
         gradient: Option<&(u32, NormalizedGradient)>,
         matrix: &Matrix6,
         transform_origin: Option<[f64; 2]>,
+        #[cfg_attr(not(feature = "abi-v2"), allow(unused_variables))]
+        extras: &PaintExtras<'_>,
     ) {
         let border_visible =
             style.border_width > 0.0 && style.border_style != 0 && style.border_color[3] > 0.0;
@@ -971,13 +1188,131 @@ impl<'a> Walker<'a> {
         let bg_visible = style.bg_color[3] > 0.0;
         let box_radius = resolve_box_radii(style, rect);
 
+        #[cfg(feature = "abi-v2")]
+        let (shadow_layers, shadow_aux): (&[ResolvedShadowLayer], f64) = match extras.shadows {
+            Some((layers, aux)) => (layers, aux),
+            None => (&[], -1.0),
+        };
+        // Outer shadows paint beneath the background/border; inset shadows
+        // paint above them (legacy gradient path keeps its pre-gradient slot).
+        #[cfg(feature = "abi-v2")]
+        for shadow in shadow_layers.iter().filter(|s| !s.inset) {
+            self.emit_shadow_item(
+                node_id,
+                shadow,
+                shadow_aux,
+                rect,
+                screen,
+                clip,
+                &box_radius,
+                opacity,
+                matrix,
+                transform_origin,
+            );
+        }
+
+        // Multi-layer backgroundLayers path (feature abi-v2): background
+        // color box first, then gradient layers bottom-to-top (last listed
+        // layer first), then the border-only box, then inset shadows.
+        #[cfg(feature = "abi-v2")]
+        if let Some(layers) = extras.bg_layers {
+            if !layers.is_empty() {
+                if bg_visible {
+                    let mut fill = style.bg_color;
+                    fill[3] = clamp01(fill[3] * opacity);
+                    self.push_box_item(
+                        node_id,
+                        screen,
+                        &box_radius,
+                        clip,
+                        opacity,
+                        fill,
+                        crate::TRANSPARENT,
+                        0.0,
+                        ROLE_CODE_BACKGROUND,
+                        0,
+                        style.border_widths,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                let multi_layer = layers.len() > 1;
+                let single_aux = if multi_layer {
+                    -1.0
+                } else {
+                    style
+                        .gradient_ref
+                        .map(|r| (r - 1) as f64)
+                        .unwrap_or(-1.0)
+                };
+                for layer in layers.iter().rev() {
+                    self.emit_gradient_item(
+                        node_id,
+                        single_aux,
+                        layer,
+                        &box_radius,
+                        rect,
+                        screen,
+                        clip,
+                        opacity,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                if border_visible {
+                    self.emit_border_only_box(
+                        node_id,
+                        style,
+                        screen,
+                        &box_radius,
+                        clip,
+                        opacity,
+                        border_pattern,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                for shadow in shadow_layers.iter().filter(|s| s.inset) {
+                    self.emit_shadow_item(
+                        node_id,
+                        shadow,
+                        shadow_aux,
+                        rect,
+                        screen,
+                        clip,
+                        &box_radius,
+                        opacity,
+                        matrix,
+                        transform_origin,
+                    );
+                }
+                return;
+            }
+        }
+
         // Legacy single GRAD_REF path: a valid gradient replaces the
         // background box; a visible border still paints as a border-only BOX
-        // item AFTER the gradient (emitItem order).
+        // item AFTER the gradient (emitItem order). Inset shadows keep their
+        // historical pre-gradient slot.
         if let Some((gradient_ref, normalized)) = gradient {
+            #[cfg(feature = "abi-v2")]
+            for shadow in shadow_layers.iter().filter(|s| s.inset) {
+                self.emit_shadow_item(
+                    node_id,
+                    shadow,
+                    shadow_aux,
+                    rect,
+                    screen,
+                    clip,
+                    &box_radius,
+                    opacity,
+                    matrix,
+                    transform_origin,
+                );
+            }
             self.emit_gradient_item(
                 node_id,
-                *gradient_ref,
+                (*gradient_ref - 1) as f64,
                 normalized,
                 &box_radius,
                 rect,
@@ -988,20 +1323,14 @@ impl<'a> Walker<'a> {
                 transform_origin,
             );
             if border_visible {
-                let mut border_color = style.border_color;
-                border_color[3] = clamp01(border_color[3] * opacity);
-                self.push_box_item(
+                self.emit_border_only_box(
                     node_id,
+                    style,
                     screen,
                     &box_radius,
                     clip,
                     opacity,
-                    crate::TRANSPARENT,
-                    border_color,
-                    style.border_width,
-                    ROLE_CODE_BORDER,
                     border_pattern,
-                    style.border_widths,
                     matrix,
                     transform_origin,
                 );
@@ -1010,6 +1339,21 @@ impl<'a> Walker<'a> {
         }
 
         if !bg_visible && !border_visible {
+            #[cfg(feature = "abi-v2")]
+            for shadow in shadow_layers.iter().filter(|s| s.inset) {
+                self.emit_shadow_item(
+                    node_id,
+                    shadow,
+                    shadow_aux,
+                    rect,
+                    screen,
+                    clip,
+                    &box_radius,
+                    opacity,
+                    matrix,
+                    transform_origin,
+                );
+            }
             return;
         }
 
@@ -1050,6 +1394,21 @@ impl<'a> Walker<'a> {
             matrix,
             transform_origin,
         );
+        #[cfg(feature = "abi-v2")]
+        for shadow in shadow_layers.iter().filter(|s| s.inset) {
+            self.emit_shadow_item(
+                node_id,
+                shadow,
+                shadow_aux,
+                rect,
+                screen,
+                clip,
+                &box_radius,
+                opacity,
+                matrix,
+                transform_origin,
+            );
+        }
     }
 
     fn visit_text_node(&mut self, node: &NodeRow, ctx: &WalkCtx) -> Result<(), PlanError> {
@@ -1065,8 +1424,16 @@ impl<'a> Walker<'a> {
         }
         // A gradient ref on a text node's own style row is ignored: JS
         // `visitTextNode` never reads `gradRef`, and a text node sharing its
-        // gradient-parent's row must still paint its glyphs.
+        // gradient-parent's row must still paint its glyphs. The same holds
+        // for backgroundLayers (word 114) and clipShapes (word 111). A shadow
+        // ref (word 109) is box-shadow metadata for elements; a distinct own
+        // style row still validates the referenced row so text-shadow layers
+        // (unsupported glyph metadata) and malformed refs fail closed.
         let distinct_own = ctx.parent_style_row != Some(node.style_row as usize);
+        #[cfg(feature = "abi-v2")]
+        if distinct_own && style.shadow_ref.is_some() {
+            let _ = self.resolve_shadow(node, &style)?;
+        }
         let opacity = clamp01(ctx.opacity * if distinct_own { style.opacity } else { 1.0 });
         let base_style_color = style.color;
         let input: &'a PlanInput<'a> = self.input;
