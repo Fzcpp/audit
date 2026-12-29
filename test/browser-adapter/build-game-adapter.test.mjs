@@ -111,7 +111,6 @@ function makeEngineFixture(tmp) {
   const engineRoot = path.join(tmp, 'engine');
   writeText(path.join(engineRoot, 'src', 'air-web-boot', 'index.mjs'), 'export const FAKE_BOOT = 1;\n');
   writeText(path.join(engineRoot, 'src', 'air-platform', 'browser-host.mjs'), 'export const FAKE_HOST = 1;\n');
-  writeText(path.join(engineRoot, 'src', 'air-platform', 'browser-font-metrics.mjs'), 'export const FAKE_METRICS = 1;\n');
   writeText(path.join(engineRoot, 'tools', 'air-sample-runner', 'browser-boot.mjs'), 'export const FAKE_BROWSER_BOOT = 1;\n');
   writeText(path.join(engineRoot, 'tools', 'air-sample-runner', 'step-clock.mjs'), 'export const FAKE_STEP_CLOCK = 1;\n');
   writeText(
@@ -349,7 +348,6 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
   for (const required of [
     'src/air-web-boot/index.mjs',
     'src/air-platform/browser-host.mjs',
-    'src/air-platform/browser-font-metrics.mjs',
     'tools/air-sample-runner/browser-boot.mjs',
     'tools/air-sample-runner/step-clock.mjs',
     ADAPTER_RUNTIME_REL,
@@ -397,7 +395,10 @@ test('旧 overlay 运行时与 overrides 已从构建链清除', () => {
   assert.equal(/from\s+['"]node:/.test(adapterSrc), false, 'air-adapter 不得导入 node: 模块');
   assert.equal(adapterSrc.includes('overlay.mjs'), false, 'air-adapter 不得引用旧 overlay');
   assert.equal(adapterSrc.includes('createAirGameBoot'), true, 'air-adapter 应使用 createAirGameBoot');
-  assert.equal(adapterSrc.includes('createBrowserMetricsProvider'), true, 'air-adapter 应使用浏览器字体度量');
+  assert.equal(adapterSrc.includes('createBrowserMetricsProvider'), false, 'air-adapter 不得回退 Canvas measureText 度量');
+  assert.equal(adapterSrc.includes('browser-font-metrics'), false, 'air-adapter 不得引用已删除的 Canvas 度量提供器');
+  assert.equal(adapterSrc.includes('ADAPTER_FONT_ASSET_REQUIRED'), true, 'air-adapter 缺 FontAsset 必须 fail-closed');
+  assert.equal(adapterSrc.includes('bootOptions.fontAsset'), true, 'air-adapter 应把预烘焙 FontAsset 字节注入 boot');
   assert.equal(adapterSrc.includes('window.__auditAdapter'), true, 'air-adapter 应发布 __auditAdapter');
   assert.equal(adapterSrc.includes('auditAdapterState'), true, 'air-adapter 应设置 dataset 状态');
   assert.equal(adapterSrc.includes('resolveAdapterPrebakeBootOptions'), true, 'air-adapter 应解析 scene.prebake 并以预烘焙默认为 boot 输入');
@@ -414,7 +415,6 @@ test('真实引擎根构建：共享 __engine 复制双 wasm 与运行时最小�
     'src/air-web-boot/boot.mjs',
     'src/air-web-boot/index.mjs',
     'src/air-platform/browser-host.mjs',
-    'src/air-platform/browser-font-metrics.mjs',
     'tools/air-sample-runner/browser-boot.mjs',
     'tools/air-sample-runner/step-clock.mjs',
     ADAPTER_RUNTIME_REL,
@@ -532,7 +532,7 @@ test('宿主页渲染纯函数：转义、相对 URL 与配置内嵌', () => {
 test('copyEngineAssets 可直接调用且校验引擎根', (t) => {
   const { tmp, engineRoot, outRoot } = makeEnv(t);
   const res = copyEngineAssets({ engineRoot, outRoot });
-  assert.equal(res.copiedFiles >= 8, true);
+  assert.equal(res.copiedFiles >= 7, true);
   assert.equal(fs.existsSync(path.join(outRoot, ENGINE_DIR_NAME, 'src', 'air-web-boot', 'index.mjs')), true);
   assert.throws(() => copyEngineAssets({ engineRoot: path.join(tmp, 'missing'), outRoot }), /引擎根目录不存在/);
 });

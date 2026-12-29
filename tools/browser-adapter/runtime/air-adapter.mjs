@@ -6,10 +6,11 @@
  *     可在 GitHub Pages `/lowpoly-game/audit/<id>/` 子路径下工作）；
  *   - 通过 `createAirGameBoot` 在 VirtualDocument 单树上运行原游戏整页（新 Rust ABI v2
  *     布局 + WebGL2 统一 pass 图），真实页面 DOM 只由引擎创建的唯一 `#air-canvas` 组成；
- *   - 字体度量走浏览器 Canvas 2D `measureText`（`createBrowserMetricsProvider`），
- *     字形栅格走 browser host 自带 canvas rasterizer，无需系统字体文件或 /fonts/manifest；
- *     若 scene.prebake.fontAsset 存在（构建期显式提供了宿主 TTF），则抓取 `font.faf1`
- *     并以 FontAsset 作为度量真源（此时不注入 Canvas metricsProvider）；
+ *   - 字体度量唯一真源是构建期烘焙的 FontAsset：scene.prebake.fontAsset 指向 `font.faf1`，
+ *     启动时抓取字节并以 FontAsset 注入 boot（FAF1 v2 authority）；字形栅格走 browser host
+ *     自带 canvas rasterizer，无需系统字体文件或 /fonts/manifest。缺少预烘焙 FontAsset 的
+ *     产物启动即 fail-closed（`ADAPTER_FONT_ASSET_REQUIRED`），不再回退到 Canvas
+ *     `measureText` 度量提供器；
  *   - 预烘焙默认（Phase F R-5）：scene.prebake 存在时向 boot 传 `prebake` 描述符
  *     （rules.apr1 + keyframes.json 相对宿主页解析的绝对 URL），boot 默认 fail-closed
  *     加载且跳过 CSS 文本收集/编译；显式 `options.allowCssTextCompile: true`（或
@@ -30,7 +31,6 @@
 
 import { createAirGameBoot } from '../../../src/air-web-boot/index.mjs';
 import { createBrowserHost } from '../../../src/air-platform/browser-host.mjs';
-import { createBrowserMetricsProvider } from '../../../src/air-platform/browser-font-metrics.mjs';
 import { createBrowserEnvFromPage, evaluateGameScript } from '../../air-sample-runner/browser-boot.mjs';
 
 export const ADAPTER_SCHEMA = 'audit-air1-adapter/1';
@@ -426,7 +426,6 @@ export async function bootAirAdapter(config = {}, options = {}) {
 
   let baseHost = null;
   let boot = null;
-  let metricsProvider = null;
   let failed = false;
   let readyMarked = false;
   let checkScheduled = false;
@@ -544,15 +543,19 @@ export async function bootAirAdapter(config = {}, options = {}) {
     }
 
     const prebakeBoot = resolveAdapterPrebakeBootOptions(config, options, win.location.href);
+    if (!prebakeBoot.fontAssetUrl) {
+      throw adapterError(
+        'ADAPTER_FONT_ASSET_REQUIRED',
+        '缺少预烘焙 FontAsset（scene.prebake.fontAsset → font.faf1）：浏览器适配以 FontAsset 为唯一字体度量真源，'
+        + '不回退到 Canvas measureText；请以 --font 重新构建该游戏适配产物',
+      );
+    }
     const [shaperWasmBytes, html, fontAssetBytes] = await Promise.all([
       fetchEngineBytes(env, shaperUrl, 'FONT_SHAPER_WASM_FETCH_FAILED'),
       fetchGameHtml(env, entryUrl),
-      prebakeBoot.fontAssetUrl
-        ? fetchEngineBytes(env, prebakeBoot.fontAssetUrl, 'ADAPTER_FONT_ASSET_FETCH_FAILED')
-        : Promise.resolve(null),
+      fetchEngineBytes(env, prebakeBoot.fontAssetUrl, 'ADAPTER_FONT_ASSET_FETCH_FAILED'),
     ]);
 
-    if (!fontAssetBytes) metricsProvider = createBrowserMetricsProvider({ document: doc, globals: win });
     baseHost = createBrowserHost(env, { contextAttributes: { preserveDrawingBuffer: true } });
     const host = wrapAdapterHost(baseHost, hostHooks);
     const evaluator = (code, winRef, meta) => evaluateGameScript(code, winRef, meta, {
@@ -567,12 +570,8 @@ export async function bootAirAdapter(config = {}, options = {}) {
     };
     if (prebakeBoot.allowCssTextCompile) bootOptions.allowCssTextCompile = true;
     if (prebakeBoot.prebake) bootOptions.prebake = prebakeBoot.prebake;
-    if (fontAssetBytes) {
-      bootOptions.fontAsset = fontAssetBytes;
-      if (prebakeBoot.fontAssetFamily) bootOptions.fontAssetFamily = prebakeBoot.fontAssetFamily;
-    } else {
-      bootOptions.metricsProvider = metricsProvider;
-    }
+    bootOptions.fontAsset = fontAssetBytes;
+    if (prebakeBoot.fontAssetFamily) bootOptions.fontAssetFamily = prebakeBoot.fontAssetFamily;
 
     boot = createAirGameBoot({
       env,
