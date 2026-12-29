@@ -130,7 +130,11 @@ async function readTimingFromPage(page, scenario) {
   const raw = await safeEvaluate(page, readTimingMarksInPage, markConfig);
   if (!raw || typeof raw !== 'object' || !raw.timing) {
     return {
-      timing: { bootPrewarmMs: null, mountMs: null, firstFrameMs: null, mountWallMs: null },
+      timing: {
+        bootPrewarmMs: null, mountMs: null, firstFrameMs: null, mountWallMs: null,
+        frameMs: null, layoutMs: null, layoutRan: null, planMs: null, buildMs: null,
+        glUploadMs: null, uploadMs: null, drawMs: null, backdropMs: null,
+      },
       hasAuditTiming: false,
       auditReady: false,
       readFailed: true,
@@ -381,7 +385,13 @@ export async function measureScenario({ browser, context: inputContext, page: in
   const errors = page ? attachErrorCollectors(page) : { pageErrors: ['page unavailable'], consoleErrors: [] };
   const startedAt = Date.now();
   let measurementCompleted = false;
-  let timingResult = { timing: { bootPrewarmMs: null, mountMs: null, firstFrameMs: null, mountWallMs: null } };
+  let timingResult = {
+    timing: {
+      bootPrewarmMs: null, mountMs: null, firstFrameMs: null, mountWallMs: null,
+      frameMs: null, layoutMs: null, layoutRan: null, planMs: null, buildMs: null,
+      glUploadMs: null, uploadMs: null, drawMs: null, backdropMs: null,
+    },
+  };
   let frameSamples = [];
   let probeSnapshot = null;
   let interactionResult = {
@@ -530,8 +540,22 @@ export async function measureScenario({ browser, context: inputContext, page: in
       mountMs: numOrNull(timingResult.timing.mountMs),
       firstFrameMs: numOrNull(timingResult.timing.firstFrameMs),
       mountWallMs: numOrNull(timingResult.timing.mountWallMs),
+      // M16 per-phase last-frame timings (finite >= 0 or honest null; a phase
+      // the page never published stays null, never a fabricated 0).
+      frameMs: numOrNull(timingResult.timing.frameMs),
+      layoutMs: numOrNull(timingResult.timing.layoutMs),
+      layoutRan: typeof timingResult.timing.layoutRan === 'boolean' ? timingResult.timing.layoutRan : null,
+      planMs: numOrNull(timingResult.timing.planMs),
+      buildMs: numOrNull(timingResult.timing.buildMs),
+      glUploadMs: numOrNull(timingResult.timing.glUploadMs) ?? numOrNull(timingResult.timing.uploadMs),
+      drawMs: numOrNull(timingResult.timing.drawMs),
+      backdropMs: numOrNull(timingResult.timing.backdropMs),
     }
-    : { bootPrewarmMs: null, mountMs: null, firstFrameMs: null, mountWallMs: null };
+    : {
+      bootPrewarmMs: null, mountMs: null, firstFrameMs: null, mountWallMs: null,
+      frameMs: null, layoutMs: null, layoutRan: null, planMs: null, buildMs: null,
+      glUploadMs: null, drawMs: null, backdropMs: null,
+    };
 
   return {
     name: (scenario && scenario.name) || options.name || 'scenario',

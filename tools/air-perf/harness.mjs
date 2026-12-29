@@ -22,7 +22,13 @@ import {
   isPerfWindowLockHeld,
   resolvePerfWindowPaths,
 } from './window-lock.mjs';
-import { evaluateWindowValidity, summarizeSamples, computeCpuDrift } from './pure-stats.mjs';
+import {
+  evaluateWindowValidity,
+  summarizeSamples,
+  computeCpuDrift,
+  PHASE_TIMING_FIELDS,
+  summarizeAbbaComparison,
+} from './pure-stats.mjs';
 import { isHardwareGpuRenderer } from './gpu-check.mjs';
 import { measureScenario, readWebglRenderer } from './measure.mjs';
 import { measureNodeCpuMs } from './cpu-calib.mjs';
@@ -111,7 +117,7 @@ export async function drainBeforePerfWindow(options = {}) {
 }
 
 export function summarizeCrossRoundTiming(rounds) {
-  const fields = ['bootPrewarmMs', 'mountMs', 'firstFrameMs', 'mountWallMs'];
+  const fields = ['bootPrewarmMs', 'mountMs', 'firstFrameMs', 'mountWallMs', ...PHASE_TIMING_FIELDS];
   const out = {};
   const notes = [];
   for (const key of fields) {
@@ -631,6 +637,19 @@ export async function runPerfHarness(options = {}) {
   }
   for (const n of summary.timingNotes) unverified.push(n);
 
+  // M16: per-phase cross-round summary + optional ABBA comparison. The ABBA
+  // block is only emitted when the caller supplied `abbaRuns` (recorded
+  // arm/timings pairs); its windowValid claim still requires this window to
+  // be valid, so a dirty window stays reference-only.
+  const phaseSummary = {};
+  for (const field of PHASE_TIMING_FIELDS) phaseSummary[field] = summary.timing[field] || null;
+  const abbaComparison = Array.isArray(options.abbaRuns)
+    ? summarizeAbbaComparison(options.abbaRuns, {
+      windowValid: validity.windowValid,
+      minPairs: options.abbaMinPairs,
+    })
+    : null;
+
   const report = {
     schema: AIR_PERF_REPORT_SCHEMA,
     windowValid: validity.windowValid,
@@ -663,6 +682,10 @@ export async function runPerfHarness(options = {}) {
     },
     rounds: roundResults,
     summary,
+    // M16 recorded-only per-phase summary (same values as summary.timing.*).
+    phaseSummary,
+    abbaPlan: options.abbaPlan && typeof options.abbaPlan === 'object' ? options.abbaPlan : null,
+    abbaComparison,
     cpuCalibration: summary.cpuCalibration,
     lock: {
       teamDir: paths.teamDir,
