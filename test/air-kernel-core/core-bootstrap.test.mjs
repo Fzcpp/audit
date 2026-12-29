@@ -160,18 +160,81 @@ test('M118 module contract: schema, four namespaces, namespace ABI versions and 
   assert.equal(new CoreBootstrapError('x', 'CODE').name, 'CoreBootstrapError');
 });
 
-test('M118 real audit-core skeleton (capabilities 0) validates with no bindings and no default switch', () => {
+test('M133 real unified audit-core (capabilities 0x7e, 112 exports) validates with all bindings and no default switch', () => {
   const real = loadWasmExports(WASM_URLS.core);
   assert.equal(real.air_core_abi_version(), 1);
-  assert.equal(real.air_core_capabilities(), 0);
+  assert.equal(real.air_core_capabilities(), 0x7e);
+  assert.equal(real.air_core_capabilities(), CORE_KNOWN_MASK);
+  assert.equal(Object.keys(real).length, 112);
+  assert.equal(real.air_layout_abi_version(), 2);
+  assert.equal(real.air_style_abi_version(), 1);
+  assert.equal(real.air_render_abi_version(), 3);
   const before = hasDefaultLayoutWasmSource();
-  const boot = bootstrapCore({ exports: real, memory: real.memory, capabilities: 0 });
+  const boot = bootstrapCore({ exports: real, memory: real.memory, capabilities: 0x7e });
   assert.equal(hasDefaultLayoutWasmSource(), before);
   assert.equal(before, false);
   assert.equal(boot.schema, CORE_BOOTSTRAP_SCHEMA);
   assert.equal(boot.abiVersion, 1);
   assert.equal(boot.exports, real);
   assert.equal(boot.memory, real.memory);
+  assert.equal(boot.capabilities, 0x7e);
+  assert.equal(boot.capabilitiesInfo.mask, 0x7e);
+  assert.equal(boot.capabilitiesInfo.sharedMemory, true);
+  assert.equal(boot.capabilitiesInfo.zeroCopyArena, true);
+  assert.equal(boot.capabilitiesInfo.anyNamespace, true);
+  assert.deepEqual(boot.capabilitiesInfo.namespaces, { layout: true, style: true, render: true, font: true });
+  assert.equal(boot.canUse('layout'), true);
+  assert.equal(boot.isAvailable('layout'), true);
+  assert.ok(boot.bindings.layout);
+  assert.ok(boot.bindings.style);
+  assert.ok(boot.bindings.renderPlan);
+  assert.ok(boot.bindings.runtime);
+  assert.ok(boot.bindings.font);
+  const expectedAbiActual = { layout: 2, style: 1, render: 3, font: null };
+  for (const ns of CORE_BOOTSTRAP_NAMESPACES) {
+    const descriptor = boot.namespaces[ns];
+    assert.equal(descriptor.claimed, true, `${ns}.claimed`);
+    assert.equal(descriptor.available, true, `${ns}.available`);
+    assert.equal(descriptor.reason, null, `${ns}.reason`);
+    assert.equal(descriptor.abiVersionActual, expectedAbiActual[ns], `${ns}.abiVersionActual`);
+    assert.ok(descriptor.exports && typeof descriptor.exports === 'object', `${ns}.exports`);
+    assert.equal(descriptor.exports.memory, real.memory, `${ns}.exports.memory`);
+    assert.equal(descriptor.exports.air_core_capabilities(), 0x7e, `${ns}.exports capabilities`);
+    assert.ok(descriptor.binding, `${ns}.binding`);
+    assert.equal(boot.requireBinding(ns), descriptor.binding, `${ns} requireBinding`);
+    if (ns === 'font') {
+      assert.equal(descriptor.sessions, null);
+    } else {
+      assert.ok(descriptor.sessions, `${ns}.sessions`);
+    }
+  }
+  assert.equal(boot.namespaces.layout.binding, boot.bindings.layout);
+  assert.equal(boot.namespaces.style.binding, boot.bindings.style);
+  assert.equal(boot.namespaces.render.binding, boot.bindings.renderPlan);
+  assert.equal(boot.namespaces.font.binding, boot.bindings.font);
+  assert.deepEqual(boot.describe().bindings, { layout: true, style: true, renderPlan: true, runtime: true, font: true });
+  assert.equal(boot.describe().capabilities, 0x7e);
+  expectBootstrapError(() => boot.requireBinding('nope'), E.UNKNOWN_NAMESPACE);
+  const required = bootstrapCore(
+    { exports: real, memory: real.memory, capabilities: 0x7e },
+    { require: ['layout', 'style', 'render', 'font'] },
+  );
+  assert.equal(required.capabilities, 0x7e);
+  // Fail-closed preserved: the old skeleton mask 0 now disagrees with the
+  // real unified-core probe and must be rejected, not silently accepted.
+  expectBootstrapError(
+    () => bootstrapCore({ exports: real, memory: real.memory, capabilities: 0 }),
+    E.CAPABILITIES_MISMATCH,
+    (err) => err.capabilities === 0 && err.probeCapabilities === 0x7e,
+  );
+  assert.equal(boot.arena.bufferByteLength, real.memory.buffer.byteLength);
+  const reservation = boot.arena.reserve(16, { align: 4 });
+  assert.equal(reservation.byteLength, 16);
+});
+
+test('M133 mock capabilities-0 skeleton core still validates with no bindings and fails closed on require', () => {
+  const skeleton = mockCore({ mask: 0 });
+  const boot = bootstrapCore(skeleton);
   assert.equal(boot.capabilities, 0);
   assert.equal(boot.capabilitiesInfo.mask, 0);
   assert.equal(boot.capabilitiesInfo.anyNamespace, false);
@@ -195,13 +258,10 @@ test('M118 real audit-core skeleton (capabilities 0) validates with no bindings 
   expectBootstrapError(() => boot.requireBinding('layout'), E.BINDING_UNAVAILABLE, (err) => err.namespace === 'layout');
   expectBootstrapError(() => boot.requireBinding('nope'), E.UNKNOWN_NAMESPACE);
   expectBootstrapError(
-    () => bootstrapCore({ exports: real, memory: real.memory, capabilities: 0 }, { require: ['layout'] }),
+    () => bootstrapCore(skeleton, { require: ['layout'] }),
     E.CAPABILITY_MISSING,
     (err) => err.namespace === 'layout' && err.capabilityBit === CORE_CAP.LAYOUT && err.capabilities === 0,
   );
-  assert.equal(boot.arena.bufferByteLength, real.memory.buffer.byteLength);
-  const reservation = boot.arena.reserve(16, { align: 4 });
-  assert.equal(reservation.byteLength, 16);
 });
 
 test('M118 capability routing matrix builds only advertised namespace bindings', () => {
