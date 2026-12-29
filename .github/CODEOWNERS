@@ -19,7 +19,6 @@
 
 # 自有 Rust crate 与内核绑定
 /crates/     @Fzcpp
-/kernel/     @Fzcpp
 
 # CI 与模板（本文件所在）
 /.github/    @Fzcpp

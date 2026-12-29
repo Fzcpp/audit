@@ -113,6 +113,29 @@ test('工具映射纯 Node 安全前提：tools/air-gate 与 tools/air-sample-ru
   assert.equal(runner.fallback, false);
 });
 
+test('crate 逐项映射（M150）：style/render/font-metrics 分别落到各自测试目录，不再一律 kernel+air-layout【代码实证】', () => {
+  const style = resolveDirectedTests({ changedFiles: ['crates/audit-style-kernel/src/lib.rs'] });
+  assert.deepEqual(style.mapped, ['air-style-kernel']);
+  assert.equal(style.fallback, false);
+  assert.ok(style.testFiles.some((f) => f.endsWith(join('test', 'air-style-kernel', 'parity.test.mjs'))));
+  const render = resolveDirectedTests({ changedFiles: ['crates/audit-render-plan-kernel/src/lib.rs'] });
+  assert.deepEqual(render.mapped, ['air-render-plan-kernel']);
+  assert.equal(render.fallback, false);
+  const metrics = resolveDirectedTests({ changedFiles: ['crates/audit-font-metrics/src/lib.rs'] });
+  assert.deepEqual(metrics.mapped, ['air-font']);
+  assert.equal(metrics.fallback, false);
+});
+
+test('crate 映射：crates/audit-core/** 统一核心连带 air-kernel-core + air-core-gate + style/render 两域【代码实证】', () => {
+  const result = resolveDirectedTests({ changedFiles: ['crates/audit-core/src/lib.rs'] });
+  assert.deepEqual(result.mapped, ['air-core-gate', 'air-kernel-core', 'air-render-plan-kernel', 'air-style-kernel']);
+  assert.equal(result.fallback, false);
+  assert.deepEqual(result.unmapped, []);
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-kernel-core', 'abi-matrix.test.mjs'))));
+  assert.ok(result.testFiles.some((f) => f.endsWith(join('test', 'air-core-gate', 'core-gate.test.mjs'))));
+  assert.ok(result.testFiles.every((f) => existsSync(f)));
+});
+
 test('兜底文件存在性前提：仓库 smoke 测试文件真实落盘（兜底不是空承诺）', () => {
   assert.equal(existsSync(join(auditRoot, 'test', 'smoke.test.mjs')), true);
 });

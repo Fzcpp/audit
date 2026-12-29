@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -35,7 +35,6 @@ test('必需触发路径齐全：既有目录条目保留，根文档 README.md 
     'test/**',
     '.github/**',
     'crates/**',
-    'kernel/**',
     'docs/**',
     'reports/**',
     'README.md',
@@ -45,7 +44,38 @@ test('必需触发路径齐全：既有目录条目保留，根文档 README.md 
   }
 });
 
+test('已删除的顶层 kernel/ 目录不再列入触发路径（M150：仓库根无 kernel/ 目录，paths 不得含 kernel/**）【代码实证】', () => {
+  assert.equal(existsSync(join(auditRoot, 'kernel')), false, '仓库根不应存在已删除的 kernel/ 目录');
+  assert.equal(triggerPaths.includes('kernel/**'), false, `paths 不应含 kernel/**，实际：${triggerPaths.join(', ')}`);
+});
+
+test('CODEOWNERS 不再单列已删除的顶层 kernel/ 目录（M150-r1：已删 /kernel/ 行，与 README 描述一致）【代码实证】', () => {
+  const codeownersText = readFileSync(join(auditRoot, '.github', 'CODEOWNERS'), 'utf8');
+  const activeLines = codeownersText
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#'));
+  assert.equal(
+    activeLines.some((line) => /^\/kernel\//.test(line)),
+    false,
+    `CODEOWNERS 不应再含 /kernel/ 行（目录已删除），实际生效行：${activeLines.join(' | ')}`,
+  );
+  // 现行路径分工行须保留，避免误删整表：src/tools/test/crates/.github 均在。
+  for (const expected of ['/src/', '/tools/', '/test/', '/crates/', '/.github/']) {
+    assert.ok(
+      activeLines.some((line) => line.startsWith(expected)),
+      `CODEOWNERS 应含 ${expected} 行，实际生效行：${activeLines.join(' | ')}`,
+    );
+  }
+});
+
 const workflowText = readFileSync(workflowPath, 'utf8');
+
+test('deterministic-build 步骤注释口径与全量门一致：verify-wasm 校验 caps=0x7e（不得回潮 caps=0）【代码实证】', () => {
+  assert.doesNotMatch(workflowText, /caps=0(?!x)/, 'workflow 注释不得再写 caps=0（现行 caps=0x7e=126）');
+  assert.match(workflowText, /caps=0x7e/, 'workflow 应注记 caps=0x7e');
+});
 
 function jobBlock(yamlText, jobName) {
   const lines = yamlText.replace(/\r\n?/g, '\n').split('\n');
@@ -89,6 +119,18 @@ test('kernel-gate 配置：ubuntu + 15 分钟超时 + needs directed-tests + rus
   assert.doesNotMatch(kernelGate, /audit_session_new/);
   assert.doesNotMatch(kernelGate, /audit_output_stride/);
   assert.doesNotMatch(kernelGate, /(sha256|md5)\s*[-=]/i);
+});
+
+test('air-core-gate 步为全量必过门（M150）：默认 112 导出期望 + --probe-abi 要求 exit 0；158 B bootstrap 期望失败双轨与 --expect-file 5 导出面已移除【代码实证】', () => {
+  const kernelGate = jobBlock(workflowText, 'kernel-gate');
+  // 全量门本体：committed dist 经 check-core 默认期望（112 导出）+ ABI 探针，任一非零即红。
+  assert.match(kernelGate, /node tools\/air-core-gate\/check-core\.mjs crates\/audit-core\/dist\/audit_core\.wasm --probe-abi/);
+  assert.match(kernelGate, /verify-wasm\.mjs crates\/audit-core\/dist\/audit_core\.wasm/);
+  // 旧 bootstrap 双轨不得回潮：不得再断言 integrated_rc=-ne 1 / 期望失败，也不得再拼 5 导出 expect-file。
+  assert.doesNotMatch(kernelGate, /integrated_rc/);
+  assert.doesNotMatch(kernelGate, /--expect-file/);
+  assert.doesNotMatch(kernelGate, /bootstrap/);
+  assert.doesNotMatch(kernelGate, /158 B/);
 });
 
 test('根文档-only 改动走 directed-tests smoke 兜底：README.md 与 AGENTS.md 均无映射、fallback=true 且上报 unmapped【代码实证】', () => {

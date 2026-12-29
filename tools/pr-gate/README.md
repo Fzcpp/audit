@@ -13,8 +13,8 @@
 | 文件 | 作用 |
 | --- | --- |
 | `.github/pull_request_template.md` | PR 必填项：mission 编号、scope 路径、基线 commit、定向测试命令与真实退出码、硬门未改声明、证据分层标签【代码实证】【估算/推断】【未证实待验】 |
-| `.github/CODEOWNERS` | 按 `src/`、`tools/`、`test/`、`crates/`、`kernel/`、`.github/` 分工占位，owner 用 `@Fzcpp` |
-| `.github/workflows/pr-gate.yml` | 触发 `pull_request` 到 `main` 与 `release/**`（GitLab Flow release-branch 模型）；`scope-guard`、`directed-tests` 与 `kernel-gate` 三个 job（`kernel-gate` needs `directed-tests`，与前两 job 同一 `paths` 触发面、每个 PR 都跑）；路径过滤含 `src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`kernel/**`、`docs/**`、`reports/**`（含 docs-only 与 reports-only PR 也跑三 job，`docs/**`/`reports/**` 无测试映射时走 `unmapped→smoke` 兜底，确保必需检查出现且全绿才能合入；此仅扩大触发面，不放宽判定） |
+| `.github/CODEOWNERS` | 按 `src/`、`tools/`、`test/`、`crates/`、`.github/` 分工占位，owner 用 `@Fzcpp`（已删除的顶层 `kernel/` 目录不再单列，见下方 M150 注） |
+| `.github/workflows/pr-gate.yml` | 触发 `pull_request` 到 `main` 与 `release/**`（GitLab Flow release-branch 模型）；`scope-guard`、`directed-tests` 与 `kernel-gate` 三个 job（`kernel-gate` needs `directed-tests`，与前两 job 同一 `paths` 触发面、每个 PR 都跑）；路径过滤含 `src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`docs/**`、`reports/**`、`README.md`、`AGENTS.md`（含 docs-only 与 reports-only PR 也跑三 job，`docs/**`/`reports/**` 无测试映射时走 `unmapped→smoke` 兜底，确保必需检查出现且全绿才能合入；此仅扩大触发面，不放宽判定） |
 | `tools/pr-gate/scope-check.mjs` | 纯 Node scope-guard：比对 PR diff 文件清单与 PR 正文 Scope 段（或 `--scope` 入参），超出声明 scope 或混入污染类文件直接失败（退出码 1） |
 | `tools/pr-gate/directed-tests.mjs` | 纯 Node 定向测试：按改动路径映射到对应 `test/` 子目录单进程执行，透传子进程真实退出码；无映射时跑 `test/smoke.test.mjs` 兜底 |
 | `test/pr-gate/*.test.mjs` | 上述两个脚本的单测（超 scope、映射缺失、正常三类用例）；`node --test` 自动发现，不改 `package.json` |
@@ -43,16 +43,20 @@ CI 中 `scope-guard` job 的取数优先级：`gh api repos/<owner>/<repo>/pulls
 
 映射缺失兜底：改动路径在 `test/` 找不到同名子目录或子目录无 `*.test.mjs` 时，该路径记入 `unmapped` 上报；全部路径都无映射时定向测试改跑仓库 `test/smoke.test.mjs`，并在日志打出 `fallback=true` 与 `unmapped` 清单，不静默跳过。定向测试集为空（无映射且无 smoke）直接失败。
 
-内核 / crate 路径映射（M1418，补 Rust 改动曾只跑 smoke 的缺口）：
+内核 / crate 路径映射（M1418 补 Rust 改动曾只跑 smoke 的缺口；M150 按现行 crate/测试目录逐项复核）：
+
+> 退役注记（M150 复核）：顶层 `kernel/` 目录（含旧 JS 绑定 `kernel/session.mjs`）与 `src/font-shaper-rs/` 均已物理删除，不再出现在 workflow `paths` 触发过滤与下表映射中；改动若落在已删除的 `kernel/**` 路径上只会走 `unmapped→smoke` 兜底并上报（见 `test/pr-gate/directed-tests.test.mjs` 的退役用例），现行纯 Node v2 ABI 测试集为 `test/kernel/**`，字体绑定测试为 `test/air-font/**`。
 
 | 改动路径 | 定向测试集 |
 | --- | --- |
-| `kernel/**` | `test/kernel/**`（JS 会话层 `kernel/session.mjs` 对已提交 dist wasm 的纯 Node 测试） |
-| `crates/audit-layout-kernel/**` 与其余 `crates/**` | `test/kernel/**` + `test/air-layout/**`（真实布局/会话测试；不跑 `test/air-runtime`——其体量约翻倍，Rust 内核几何由 air-layout + kernel 覆盖） |
-| `crates/audit-font-shaper/**` | `test/font-shaper-rs/**`（该 crate 的 JS 绑定层测试） |
+| `crates/audit-layout-kernel/**` 与其余未单列的 `crates/**` | `test/kernel/**` + `test/air-layout/**`（真实布局/会话测试；不跑 `test/air-runtime`——其体量约翻倍，Rust 内核几何由 air-layout + kernel 覆盖） |
+| `crates/audit-font-shaper/**` 与 `crates/audit-font-metrics/**` | `test/air-font/**`（canonical air-font 绑定测试；旧 `test/font-shaper-rs/**` 与 `src/font-shaper-rs/` 已删除） |
+| `crates/audit-style-kernel/**` | `test/air-style-kernel/**` |
+| `crates/audit-render-plan-kernel/**` | `test/air-render-plan-kernel/**` |
+| `crates/audit-core/**` | `test/air-kernel-core/**` + `test/air-core-gate/**` + `test/air-style-kernel/**` + `test/air-render-plan-kernel/**`（统一核心聚合 layout/style/render/font 命名空间，自身门之外连带 style/render 两域） |
 | `tools/<name>/**`（含 `tools/pr-gate`、`tools/air-gate`、`tools/air-sample-runner`） | 同名 `test/<name>/**`（`tools/air-sample-runner` 的测试全程使用 fake CDP/fake Chrome 子进程，不启动真实 Chrome，故可在无 Chrome 的 GitHub Ubuntu CI 安全运行；`test/air-gate` 同理为纯 Node/vm 模拟） |
 
-`kernel-gate` job（与 `scope-guard`、`directed-tests` 同由 workflow `paths` 触发面覆盖、每个 PR 都跑，`needs: directed-tests`，`timeout-minutes: 15`）：用 `rustup run stable cargo` 显式指定 stable 工具链（避免 runner 默认工具链不一致），依次跑 `cargo test --manifest-path crates/audit-layout-kernel/Cargo.toml --locked`、构建 `wasm32-unknown-unknown` release，并用内联 Node 脚本对**新构建** `crates/audit-layout-kernel/target/wasm32-unknown-unknown/release/audit_layout_kernel.wasm` 与**已提交** `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` 各做导出冒烟：断言 `memory`/`audit_output_stride`/`audit_status`/`audit_session_new` 导出存在、`audit_output_stride()` 为正数、有效视口下 `audit_session_new(...) === 0`。两个 wasm 只做实例化与导出冒烟，不比字节哈希（相同源码在不同构建路径下产物 md5 不同）【代码实证，M1406】。
+`kernel-gate` job（与 `scope-guard`、`directed-tests` 同由 workflow `paths` 触发面覆盖、每个 PR 都跑，`needs: directed-tests`，`timeout-minutes: 15`）：用 `rustup run stable cargo` 显式指定 stable 工具链（避免 runner 默认工具链不一致），依次跑 `cargo test --manifest-path crates/audit-layout-kernel/Cargo.toml --locked`、`cargo test --offline --locked --manifest-path crates/audit-core/Cargo.toml`、统一核心 `build-wasm.mjs --deterministic` 双构建确定性比对（同路径双 target 逐字节一致，不与 committed dist 比字节哈希）+ `verify-wasm.mjs` 全量校验（112 导出面 / abi=1 / caps=0x7e）、`check-core.mjs --probe-abi` 对 committed dist 的 fail-closed 全量门（默认 112 导出期望，exit 0 才算过；M150 已移除 158 B bootstrap 时代的「期望失败 + `--expect-file` 5 导出」双轨），并用内联 Node 脚本对**新构建** `crates/audit-layout-kernel/target/wasm32-unknown-unknown/release/audit_layout_kernel.wasm` 与**已提交** `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` 各做导出冒烟：断言 `memory`/`air_layout_abi_version`/`air_layout_session_new`/`air_layout_session_free`/`air_layout_set_tree`/`air_layout_relayout`/`air_layout_output_stride`/`air_layout_output_count` 导出存在且无旧 `audit_*` 导出，`air_layout_abi_version() === 2`、`air_layout_output_stride() > 0`、`air_layout_session_new() !== 0`。两个 wasm 只做实例化与导出冒烟，不比字节哈希（相同源码在不同构建路径下产物 md5 不同）【代码实证，M1406】。
 
 ## 分支与队列约定（GitLab Flow release-branch 模型，GitHub 实现）
 
