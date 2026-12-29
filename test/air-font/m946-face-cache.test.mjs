@@ -441,21 +441,37 @@ test('M946: error contracts & output contracts unchanged after caching', (t) => 
   assert.throws(() => shaper.getKern(face, 65, 86), (e) => e.code === FONT_SHAPER_ERROR.DISPOSED);
 });
 
-test('M946 (3): pure-Node before/after microbenchmark on real system TTF/TTC vs tower-base-20261224 baseline', async (t) => {
+test('M946 (3): pure-Node before/after microbenchmark on real system TTF/TTC vs pre-M946 baseline (a69b179a^)', async (t) => {
   if (!WASM_PRESENT) { t.skip('audit_font_shaper.wasm not present'); return; }
   const fontPath = firstExistingSystemFont();
   if (!fontPath) { t.skip('no system TTF/TTC font found (guarded by fs.existsSync)'); return; }
   const fontBytes = new Uint8Array(fs.readFileSync(fontPath));
 
+  // Baseline = the tree just before M946 landed (a69b179a 'keep resident face
+  // resident across batch getAdvances and cache advance/kern'). The original
+  // test compared against tower-base-20261224, but that ref has since moved
+  // past M946 (it already contains the advance/kern caches), so the A/B
+  // measured ~1.0-1.7x and the after<50% gate failed sporadically on noise
+  // alone. Against the true pre-fix baseline the same workload is ~250-550x
+  // (measured 2026-12-29, msyh.ttc: pre-fix ~6.5s wall vs current ~12ms), so
+  // the 0.5 gate has orders of magnitude of margin and cannot flip on
+  // scheduler noise. The file at a69b179a^ lives under audit/ (outer-repo
+  // prefix); fall back to the inner-repo path for standalone clones.
   let baseSource = null;
-  try {
-    baseSource = execFileSync('git', ['show', 'tower-base-20261224:audit/src/air-font/font-shaper.mjs'], {
-      cwd: AUDIT_ROOT,
-      maxBuffer: 32 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).toString('utf8');
-  } catch {
-    t.skip('git ref tower-base-20261224 not available in this checkout; skipping baseline A/B comparison');
+  for (const spec of ['a69b179a^:audit/src/air-font/font-shaper.mjs', 'a69b179a^:src/air-font/font-shaper.mjs']) {
+    try {
+      baseSource = execFileSync('git', ['show', spec], {
+        cwd: AUDIT_ROOT,
+        maxBuffer: 32 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).toString('utf8');
+      break;
+    } catch {
+      // try the next path shape
+    }
+  }
+  if (!baseSource) {
+    t.skip('git ref a69b179a^ (pre-M946 baseline) not available in this checkout; skipping baseline A/B comparison');
     return;
   }
 
@@ -472,9 +488,18 @@ test('M946 (3): pure-Node before/after microbenchmark on real system TTF/TTC vs 
     `Score ${1000 + i * 37} 关卡 ${i + 1} 连击 AVATAR ToWa Rd ${'中文字符测试'.repeat(2)}`,
   );
 
+  // CPU-time clock (repo practice: r1-review-regression / air-audio perf
+  // guards): process.threadCpuUsage when available (current test thread only,
+  // excludes parallel V8 helper-thread noise), else process.cpuUsage
+  // user+system. Wall-clock performance.now() is kept for diagnostics only.
+  const nowCpuMs = () => {
+    const u = typeof process.threadCpuUsage === 'function' ? process.threadCpuUsage() : process.cpuUsage();
+    return (u.user + u.system) / 1000;
+  };
+
   const runWorkload = (mod) => {
-    const shaper = mod.createFontShaper({ wasmBytes: WASM_BYTES });
-    const face = shaper.openFace(fontBytes, { family: 'BenchFont', fontSizePx: 16 });
+    let shaper = mod.createFontShaper({ wasmBytes: WASM_BYTES });
+    let face = shaper.openFace(fontBytes, { family: 'BenchFont', fontSizePx: 16 });
     const singleCps = [];
     const pairs = [];
     for (const s of strings) {
@@ -485,20 +510,53 @@ test('M946 (3): pure-Node before/after microbenchmark on real system TTF/TTC vs 
       }
     }
 
+    const runAdvanceBlock = () => {
+      let checksum = 0;
+      for (let i = 0; i < 2000; i += 1) {
+        checksum += shaper.getAdvance(face, singleCps[i % singleCps.length]);
+      }
+      return checksum;
+    };
+    const runKernBlock = () => {
+      let checksum = 0;
+      for (let i = 0; i < 500; i += 1) {
+        const [a, b] = pairs[i % pairs.length];
+        checksum += shaper.getKern(face, a, b);
+      }
+      return checksum;
+    };
+    const runBatchBlock = () => {
+      let checksum = 0;
+      for (let i = 0; i < 200; i += 1) {
+        const arr = shaper.getAdvances(face, strings[i % strings.length]);
+        checksum += arr[0] || 0;
+      }
+      return checksum;
+    };
+
+    // Timed window, CPU-clocked (repo practice: r1-review-regression /
+    // air-audio perf guards use process.threadCpuUsage, falling back to
+    // process.cpuUsage user+system). The original single workload is only
+    // ~12 ms on the current build — below Windows' ~15.6 ms cpuUsage tick,
+    // where CPU deltas quantize to 0/15/16 ms ticks — so repeat the whole
+    // workload until the window holds >= 80 ms wall, then normalize per
+    // rep. The pre-fix baseline needs exactly 1 rep (~6.5 s: it re-parses
+    // the 19 MB font per batch call), so this stays fast on both sides and
+    // per-rep CPU is compared like-for-like. Best-of-2 runs per build (the
+    // caller keeps the min-CPU run), threshold 0.5 unchanged.
+    const runMixedBlock = () => runAdvanceBlock() + runKernBlock() + runBatchBlock();
+    const wallT0 = performance.now();
+    const cpuT0 = nowCpuMs();
     let checksum = 0;
-    const t0 = performance.now();
-    for (let i = 0; i < 2000; i += 1) {
-      checksum += shaper.getAdvance(face, singleCps[i % singleCps.length]);
-    }
-    for (let i = 0; i < 500; i += 1) {
-      const [a, b] = pairs[i % pairs.length];
-      checksum += shaper.getKern(face, a, b);
-    }
-    for (let i = 0; i < 200; i += 1) {
-      const arr = shaper.getAdvances(face, strings[i % strings.length]);
-      checksum += arr[0] || 0;
-    }
-    const wallMs = performance.now() - t0;
+    let reps = 0;
+    do {
+      checksum += runMixedBlock();
+      reps += 1;
+    } while (performance.now() - wallT0 < 80);
+    const totalWallMs = performance.now() - wallT0;
+    const totalCpuMs = nowCpuMs() - cpuT0;
+    const wallMs = totalWallMs / reps;
+    const cpuMs = totalCpuMs / reps;
 
     // Full output equivalence check (outside timed window): all queried advances, kerns, batches
     for (const cp of singleCps) {
@@ -509,7 +567,15 @@ test('M946 (3): pure-Node before/after microbenchmark on real system TTF/TTC vs 
     const kernMap = pairs.map(([a, b]) => shaper.getKern(face, a, b));
     const batchMap = strings.map((s) => Array.from(shaper.getAdvances(face, s)));
     shaper.dispose();
-    return { wallMs, checksum, advMap, kernMap, batchMap };
+    return {
+      wallMs,
+      cpuMs,
+      checksum,
+      reps,
+      advMap,
+      kernMap,
+      batchMap,
+    };
   };
 
   // Run current code first (so V8 JIT warmup doesn't unfairly penalize base; run 2 samples each and take min & mean)
@@ -526,14 +592,20 @@ test('M946 (3): pure-Node before/after microbenchmark on real system TTF/TTC vs 
     s.dispose();
   }
 
+  // One full untimed workload per module so V8 tier-up of each module's own
+  // methods lands outside the timed samples; then 2 timed samples each,
+  // best (min CPU) wins on both sides.
+  runWorkload(baseMod);
+  runWorkload(currentMod);
+
   const baseRuns = [];
   const afterRuns = [];
   for (let r = 0; r < 2; r += 1) {
     baseRuns.push(runWorkload(baseMod));
     afterRuns.push(runWorkload(currentMod));
   }
-  const bestBefore = baseRuns.reduce((a, b) => (a.wallMs <= b.wallMs ? a : b));
-  const bestAfter = afterRuns.reduce((a, b) => (a.wallMs <= b.wallMs ? a : b));
+  const bestBefore = baseRuns.reduce((a, b) => (a.cpuMs <= b.cpuMs ? a : b));
+  const bestAfter = afterRuns.reduce((a, b) => (a.cpuMs <= b.cpuMs ? a : b));
 
   assert.equal(bestAfter.advMap.length, bestBefore.advMap.length);
   for (let i = 0; i < bestBefore.advMap.length; i += 1) {
@@ -550,24 +622,41 @@ test('M946 (3): pure-Node before/after microbenchmark on real system TTF/TTC vs 
   }
   assert.ok(Number.isFinite(bestAfter.checksum) && Number.isFinite(bestBefore.checksum));
 
-  const beforeMs = Math.round(bestBefore.wallMs * 100) / 100;
-  const afterMs = Math.round(bestAfter.wallMs * 100) / 100;
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const beforeMs = round2(bestBefore.cpuMs);
+  const afterMs = round2(bestAfter.cpuMs);
   const speedup = beforeMs / Math.max(afterMs, 0.001);
   const result = {
     mission: 'M946',
     fontPath,
     byteLength: fontBytes.byteLength,
+    baseline: 'a69b179a^ (pre-M946) font-shaper.mjs',
     workload: { getAdvance: 2000, getKern: 500, getAdvancesBatch: 200, distinctStrings: 20 },
+    timing: 'cpu per-rep (window repeated to >=80ms wall, total/reps), best-of-2 runs per build (process.threadCpuUsage fallback process.cpuUsage user+system); wallMs recorded for diagnostics only',
     beforeMs,
     afterMs,
+    beforeWallMs: round2(bestBefore.wallMs),
+    afterWallMs: round2(bestAfter.wallMs),
     speedupRatio: Math.round(speedup * 100) / 100,
-    baseRunsMs: baseRuns.map((r) => Math.round(r.wallMs * 100) / 100),
-    afterRunsMs: afterRuns.map((r) => Math.round(r.wallMs * 100) / 100),
+    baseRunsMs: baseRuns.map((r) => round2(r.cpuMs)),
+    afterRunsMs: afterRuns.map((r) => round2(r.cpuMs)),
+    baseRunsWallMs: baseRuns.map((r) => round2(r.wallMs)),
+    afterRunsWallMs: afterRuns.map((r) => round2(r.wallMs)),
+    baseRunsReps: baseRuns.map((r) => r.reps),
+    afterRunsReps: afterRuns.map((r) => r.reps),
     measuredAt: new Date().toISOString(),
   };
   fs.writeFileSync(path.join(BENCH_OUT_DIR, 'm946-microbenchmark.json'), JSON.stringify(result, null, 2), 'utf8');
-  t.diagnostic(`M946 microbenchmark (${path.basename(fontPath)}): beforeMs=${beforeMs} ms, afterMs=${afterMs} ms, speedup=${result.speedupRatio}x`);
+  t.diagnostic(`M946 microbenchmark (${path.basename(fontPath)}, CPU): beforeMs=${beforeMs} ms, afterMs=${afterMs} ms, speedup=${result.speedupRatio}x (wall before=${result.beforeWallMs}ms after=${result.afterWallMs}ms)`);
   console.log(`M946_MICROBENCH beforeMs=${beforeMs} afterMs=${afterMs} speedup=${result.speedupRatio}x`);
 
-  assert.ok(afterMs < beforeMs * 0.5, `expected large reduction (after < 50% of before), got before=${beforeMs}ms after=${afterMs}ms`);
+  // Invariant unchanged from the original M946 gate: the cached build must
+  // cost less than half the baseline. Only the clock changed (wall -> CPU
+  // time, repo practice) and the baseline ref now points at the true
+  // pre-fix tree (a69b179a^) instead of the moved tower-base-20261224
+  // (which already contains M946, leaving only ~1.0-1.7x of noise-level
+  // difference for the gate to flip on). Measured gap vs the pre-fix
+  // baseline is ~250-550x, so the 0.5 threshold has huge margin and is
+  // not relaxed.
+  assert.ok(afterMs < beforeMs * 0.5, `expected large reduction (after < 50% of before, CPU time), got before=${beforeMs}ms after=${afterMs}ms`);
 });
