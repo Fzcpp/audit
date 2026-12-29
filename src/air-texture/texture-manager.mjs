@@ -1190,16 +1190,31 @@ export function createTextureManager(options = {}) {
   function diffFullPageRects(pixels, shadow, width, height, bpp) {
     const rowStride = width * bpp;
     let rects = [];
+    let pendingRow = null;
+    const flushRun = () => {
+      if (!pendingRow) return;
+      rects.push(pendingRow);
+      pendingRow = null;
+      if (rects.length >= 48) {
+        rects = coalesceDirtyRects(rects, {
+          width,
+          height,
+          maxRects: Math.max(maxDirtyRects, 8),
+          unionAreaRatio,
+        });
+      }
+    };
+    const texelDiffers = (idx) => {
+      for (let b = 0; b < bpp; b += 1) {
+        if (pixels[idx + b] !== shadow[idx + b]) return true;
+      }
+      return false;
+    };
     for (let y = 0; y < height; y += 1) {
       const rowBase = y * rowStride;
       let x = 0;
       while (x < width) {
-        const idx = rowBase + x * bpp;
-        let differs = false;
-        for (let b = 0; b < bpp; b += 1) {
-          if (pixels[idx + b] !== shadow[idx + b]) { differs = true; break; }
-        }
-        if (!differs) {
+        if (!texelDiffers(rowBase + x * bpp)) {
           x += 1;
           continue;
         }
@@ -1207,40 +1222,41 @@ export function createTextureManager(options = {}) {
         let lastDiff = x;
         let scanX = x + 1;
         while (scanX < width) {
-          const sIdx = rowBase + scanX * bpp;
-          let d = false;
-          for (let b = 0; b < bpp; b += 1) {
-            if (pixels[sIdx + b] !== shadow[sIdx + b]) { d = true; break; }
-          }
-          if (d) {
+          if (texelDiffers(rowBase + scanX * bpp)) {
             lastDiff = scanX;
             scanX += 1;
             continue;
           }
           let bridged = -1;
           for (let gap = 1; gap <= 2 && scanX + gap < width; gap += 1) {
-            const gIdx = rowBase + (scanX + gap) * bpp;
-            let gd = false;
-            for (let b = 0; b < bpp; b += 1) {
-              if (pixels[gIdx + b] !== shadow[gIdx + b]) { gd = true; break; }
+            if (texelDiffers(rowBase + (scanX + gap) * bpp)) {
+              bridged = scanX + gap;
+              break;
             }
-            if (gd) { bridged = scanX + gap; break; }
           }
           if (bridged === -1) break;
           scanX = bridged;
         }
-        rects.push({ x: startX, y, w: lastDiff - startX + 1, h: 1 });
-        if (rects.length >= 48) {
-          rects = coalesceDirtyRects(rects, {
-            width,
-            height,
-            maxRects: Math.max(maxDirtyRects, 8),
-            unionAreaRatio,
-          });
+        // M85 R3: merge vertically adjacent runs within this diff — an
+        // edge-adjacent successor (same x-span) extends the pending run
+        // instead of pushing a second rect the final coalesce would fuse
+        // anyway. This only collapses runs coalesceDirtyRects would have
+        // merged with certainty (overlapX > 0 && overlapY >= 0); any other
+        // adjacency (overlapping x-spans on adjacent rows, ratio merges)
+        // still goes through coalesce unchanged.
+        if (pendingRow
+          && pendingRow.y + pendingRow.h === y
+          && pendingRow.x === startX
+          && pendingRow.w === lastDiff - startX + 1) {
+          pendingRow.h += 1;
+        } else {
+          flushRun();
+          pendingRow = { x: startX, y, w: lastDiff - startX + 1, h: 1 };
         }
         x = lastDiff + 1;
       }
     }
+    flushRun();
     return coalesceDirtyRects(rects, { width, height, maxRects: maxDirtyRects, unionAreaRatio });
   }
 
@@ -1297,7 +1313,19 @@ export function createTextureManager(options = {}) {
     if (failed) return false;
     const shadow = atlasGpuShadows.get(rec.texId);
     if (shadow && shadow.length === rec.byteLength) {
-      blitIntoMirror(shadow, rec.width, x, y, width, height, pixels, width, rec.bytesPerPixel);
+      // M85 R3: a full-width sub-rect is one contiguous span of the
+      // preimage — copy it with a single native set() (identical bytes).
+      if (x === 0 && width === rec.width && pixels instanceof Uint8Array) {
+        const start = y * rec.width * rec.bytesPerPixel;
+        const len = height * rec.width * rec.bytesPerPixel;
+        if (start + len <= shadow.length && len <= pixels.length) {
+          shadow.set(pixels.subarray(0, len), start);
+        } else {
+          blitIntoMirror(shadow, rec.width, x, y, width, height, pixels, width, rec.bytesPerPixel);
+        }
+      } else {
+        blitIntoMirror(shadow, rec.width, x, y, width, height, pixels, width, rec.bytesPerPixel);
+      }
     }
     pendingUploadRectsFlushed += 1;
     return byteLength;
