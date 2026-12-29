@@ -1,0 +1,20 @@
+[package]
+name = "audit-render-plan-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+description = "Audit Rust render-plan PoC slice: paint order, clip, box/glyph item emission and 44-float instance packing"
+
+[workspace]
+
+[lib]
+name = "audit_render_plan_kernel"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

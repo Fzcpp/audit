@@ -1,0 +1,196 @@
+//! Session state and safe Rust input/build API for the render-plan slice.
+//!
+//! All input tables are copied into session-owned `Vec<u32>` buffers so the
+//! wasm ABI never borrows host memory past a call. Output buffers (`items`,
+//! `instances`, `batches`) live in the session and are exposed by pointer
+//! until the next mutating call.
+
+use crate::pack::{compute_batches, serialize_batches, write_instance};
+use crate::plan::{build_items, write_item_row, PlanError, PlanInput, Viewport};
+use crate::{
+    GLYPH_STRIDE_U32, INSTANCE_STRIDE_FLOATS, ITEM_STRIDE_FLOATS, NODE_STRIDE_U32,
+    RUN_STRIDE_U32, STATUS_INVALID_ARGUMENT, STATUS_OK, STATUS_PROTOCOL_ERROR,
+    STATUS_UNSUPPORTED_FEATURE, STYLE_STRIDE_U32,
+};
+
+pub const MAX_NODES: usize = 1_000_000;
+pub const MAX_CHILDREN: usize = 4_000_000;
+pub const MAX_STYLES: usize = 1_000_000;
+pub const MAX_RUNS: usize = 1_000_000;
+pub const MAX_GLYPHS: usize = 4_000_000;
+
+pub struct RenderSession {
+    pub width: f32,
+    pub height: f32,
+    pub dpr: f32,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub nodes: Vec<u32>,
+    pub children: Vec<u32>,
+    pub styles: Vec<u32>,
+    pub runs: Vec<u32>,
+    pub glyphs: Vec<u32>,
+    pub items: Vec<f32>,
+    pub instances: Vec<f32>,
+    pub batches: Vec<u32>,
+    pub item_count: u32,
+    pub instance_count: u32,
+    pub batch_count: u32,
+    pub plan_version: u32,
+    pub last_status: u32,
+    pub unsupported_feature: u32,
+    pub unsupported_node: i32,
+    pub protocol_error: &'static str,
+}
+
+impl Default for RenderSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderSession {
+    pub fn new() -> Self {
+        RenderSession {
+            width: 0.0,
+            height: 0.0,
+            dpr: 1.0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            nodes: Vec::new(),
+            children: Vec::new(),
+            styles: Vec::new(),
+            runs: Vec::new(),
+            glyphs: Vec::new(),
+            items: Vec::new(),
+            instances: Vec::new(),
+            batches: Vec::new(),
+            item_count: 0,
+            instance_count: 0,
+            batch_count: 0,
+            plan_version: 0,
+            last_status: STATUS_OK,
+            unsupported_feature: 0,
+            unsupported_node: -1,
+            protocol_error: "",
+        }
+    }
+
+    pub fn set_viewport(&mut self, width: f32, height: f32, dpr: f32, scroll_x: f32, scroll_y: f32) -> u32 {
+        self.width = width;
+        self.height = height;
+        self.dpr = dpr;
+        self.scroll_x = scroll_x;
+        self.scroll_y = scroll_y;
+        STATUS_OK
+    }
+
+    pub fn set_tree(&mut self, nodes: &[u32], children: &[u32]) -> u32 {
+        if nodes.len() % NODE_STRIDE_U32 != 0 {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        if nodes.len() / NODE_STRIDE_U32 > MAX_NODES || children.len() > MAX_CHILDREN {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        self.nodes.clear();
+        self.nodes.extend_from_slice(nodes);
+        self.children.clear();
+        self.children.extend_from_slice(children);
+        STATUS_OK
+    }
+
+    pub fn set_styles(&mut self, rows: &[u32]) -> u32 {
+        if rows.len() % STYLE_STRIDE_U32 != 0 || rows.len() / STYLE_STRIDE_U32 > MAX_STYLES {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        self.styles.clear();
+        self.styles.extend_from_slice(rows);
+        STATUS_OK
+    }
+
+    pub fn set_text(&mut self, runs: &[u32], glyphs: &[u32]) -> u32 {
+        if runs.len() % RUN_STRIDE_U32 != 0
+            || glyphs.len() % GLYPH_STRIDE_U32 != 0
+            || runs.len() / RUN_STRIDE_U32 > MAX_RUNS
+            || glyphs.len() / GLYPH_STRIDE_U32 > MAX_GLYPHS
+        {
+            return STATUS_INVALID_ARGUMENT;
+        }
+        self.runs.clear();
+        self.runs.extend_from_slice(runs);
+        self.glyphs.clear();
+        self.glyphs.extend_from_slice(glyphs);
+        STATUS_OK
+    }
+
+    fn fail(&mut self, status: u32, feature: u32, node: i32, protocol_error: &'static str) -> u32 {
+        self.items.clear();
+        self.instances.clear();
+        self.batches.clear();
+        self.item_count = 0;
+        self.instance_count = 0;
+        self.batch_count = 0;
+        self.last_status = status;
+        self.unsupported_feature = feature;
+        self.unsupported_node = node;
+        self.protocol_error = protocol_error;
+        status
+    }
+
+    /// Build items, packed instances and default-options batches from the
+    /// staged input tables. On any error outputs are cleared (fail-closed)
+    /// and the failure is recorded in `last_status` / `unsupported_*`.
+    pub fn build(&mut self) -> u32 {
+        let viewport = Viewport {
+            width: self.width as f64,
+            height: self.height as f64,
+            dpr: self.dpr as f64,
+            scroll_x: self.scroll_x as f64,
+            scroll_y: self.scroll_y as f64,
+        };
+        let input = PlanInput {
+            viewport,
+            nodes: &self.nodes,
+            children: &self.children,
+            styles: &self.styles,
+            runs: &self.runs,
+            glyphs: &self.glyphs,
+        };
+        let items = match build_items(&input) {
+            Ok(items) => items,
+            Err(PlanError::Protocol(msg)) => {
+                return self.fail(STATUS_PROTOCOL_ERROR, 0, -1, msg);
+            }
+            Err(PlanError::Unsupported { feature, node }) => {
+                return self.fail(STATUS_UNSUPPORTED_FEATURE, feature, node, "");
+            }
+        };
+
+        let mut item_table: Vec<f32> = Vec::with_capacity(items.len() * ITEM_STRIDE_FLOATS);
+        for item in &items {
+            write_item_row(item, &mut item_table);
+        }
+
+        let mut instances: Vec<f32> = vec![0.0; items.len() * INSTANCE_STRIDE_FLOATS];
+        for (i, item) in items.iter().enumerate() {
+            write_instance(&mut instances, i, item);
+        }
+
+        let batches = compute_batches(&instances);
+        let mut batch_table: Vec<u32> = Vec::with_capacity(batches.len() * crate::BATCH_STRIDE_U32);
+        serialize_batches(&batches, &mut batch_table);
+
+        self.items = item_table;
+        self.instances = instances;
+        self.batches = batch_table;
+        self.item_count = items.len() as u32;
+        self.instance_count = items.len() as u32;
+        self.batch_count = batches.len() as u32;
+        self.plan_version = self.plan_version.wrapping_add(1);
+        self.last_status = STATUS_OK;
+        self.unsupported_feature = 0;
+        self.unsupported_node = -1;
+        self.protocol_error = "";
+        STATUS_OK
+    }
+}

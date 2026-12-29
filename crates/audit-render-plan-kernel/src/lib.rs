@@ -1,0 +1,169 @@
+//! Audit render-plan PoC kernel (ADR-030 first slice).
+//!
+//! A narrow, self-contained Rust slice of the JS render-plan pipeline:
+//! boxes + text glyphs from StyleRecord v2 paint rows. It covers
+//! - tree traversal in CSS paint order (z-index sibling ordering),
+//! - overflow clip inheritance (with the M710 root/body degenerate-clip rescue),
+//! - BOX (background / border, solid / dashed / dotted, per-side widths) and
+//!   GLYPH item emission matching `src/air-runtime/render-plan.mjs` `emitItem`,
+//! - instance packing to the 44-float `INSTANCE_ATTRIBS` contract matching
+//!   `renderPlanItemToInstanceFields` + `writeInstance`,
+//! - default-options batch grouping matching `groupInstances` /
+//!   `computeBatchesInto`.
+//!
+//! Everything outside that slice (gradients, shadows, images, filters,
+//! backdrop, groups, transforms, clip-path shapes, pseudo elements, selection,
+//! decorations, ellipsis, animation/transition sampling) is intentionally out
+//! of scope; input rows carrying SideRef words fail closed with status
+//! `STATUS_UNSUPPORTED_FEATURE`. See `ABI.md` for the full input/output
+//! layout and the gap list.
+
+pub mod pack;
+pub mod plan;
+pub mod session;
+pub mod style;
+pub mod wasm_abi;
+
+pub const AIR_RENDER_ABI_VERSION: u32 = 1;
+
+/// Flat output item row stride in f32 words (288 B).
+pub const ITEM_STRIDE_FLOATS: usize = 72;
+/// Instance stride from `src/air-contracts/instance-layout.mjs`.
+pub const INSTANCE_STRIDE_FLOATS: usize = 44;
+pub const INSTANCE_STRIDE_BYTES: u32 = 176;
+/// Batch output row stride in u32 words (32 B).
+pub const BATCH_STRIDE_U32: usize = 8;
+
+/// Input node row stride in u32 words (48 B).
+pub const NODE_STRIDE_U32: usize = 12;
+/// StyleRecord v2 row stride in u32 words (512 B).
+pub const STYLE_STRIDE_U32: usize = 128;
+/// Text run row stride in u32 words (64 B).
+pub const RUN_STRIDE_U32: usize = 16;
+/// Glyph row stride in u32 words (80 B).
+pub const GLYPH_STRIDE_U32: usize = 20;
+
+// Status codes returned by the wasm ABI.
+pub const STATUS_OK: u32 = 0;
+pub const STATUS_INVALID_HANDLE: u32 = 1;
+pub const STATUS_PROTOCOL_ERROR: u32 = 2;
+pub const STATUS_UNSUPPORTED_FEATURE: u32 = 3;
+pub const STATUS_INVALID_ARGUMENT: u32 = 4;
+
+// Unsupported feature codes (SideRef word 108..119 map to 1..12).
+pub const FEATURE_GRADIENT_TABLE: u32 = 1;
+pub const FEATURE_SHADOW_TABLE: u32 = 2;
+pub const FEATURE_TRANSFORM_TABLE: u32 = 3;
+pub const FEATURE_CLIP_SHAPE_TABLE: u32 = 4;
+pub const FEATURE_FILTER_CHAIN: u32 = 5;
+pub const FEATURE_BACKDROP_FILTER_CHAIN: u32 = 6;
+pub const FEATURE_BACKGROUND_LAYERS: u32 = 7;
+pub const FEATURE_GRID_TRACKS: u32 = 8;
+pub const FEATURE_ANIMATIONS: u32 = 9;
+pub const FEATURE_TEXT_EXTRAS: u32 = 10;
+pub const FEATURE_TABLE_STYLE: u32 = 11;
+pub const FEATURE_IMAGES: u32 = 12;
+pub const FEATURE_BORDER_WIDTH_UNIT: u32 = 13;
+pub const FEATURE_UNKNOWN_ENUM: u32 = 14;
+pub const FEATURE_VISIBILITY: u32 = 15;
+
+// Item output row field offsets (f32 words).
+pub const ITEM_OFF_KIND: usize = 0;
+pub const ITEM_OFF_ROLE: usize = 1;
+pub const ITEM_OFF_NODE_ID: usize = 2;
+pub const ITEM_OFF_RECT: usize = 3;
+pub const ITEM_OFF_RADIUS: usize = 7;
+pub const ITEM_OFF_COLOR: usize = 11;
+pub const ITEM_OFF_BORDER_COLOR: usize = 15;
+pub const ITEM_OFF_BORDER_WIDTH: usize = 19;
+pub const ITEM_OFF_CLIP_PRESENT: usize = 20;
+pub const ITEM_OFF_CLIP_RECT: usize = 21;
+pub const ITEM_OFF_TEXTURE_REF: usize = 25;
+pub const ITEM_OFF_TEX_PAGE: usize = 26;
+pub const ITEM_OFF_GLYPH_UVS_PRESENT: usize = 27;
+pub const ITEM_OFF_GLYPH_UVS: usize = 28;
+pub const ITEM_OFF_UV_RECT_PRESENT: usize = 32;
+pub const ITEM_OFF_UV_RECT: usize = 33;
+pub const ITEM_OFF_AUX_HANDLE: usize = 37;
+pub const ITEM_OFF_FLAGS: usize = 38;
+pub const ITEM_OFF_OPACITY: usize = 39;
+pub const ITEM_OFF_EXTRA: usize = 40;
+pub const ITEM_OFF_BORDER_WIDTHS_PRESENT: usize = 44;
+pub const ITEM_OFF_BORDER_WIDTHS: usize = 45;
+pub const ITEM_OFF_A_EXTRA_PRESENT: usize = 49;
+pub const ITEM_OFF_A_EXTRA: usize = 50;
+pub const ITEM_OFF_BORDER_STYLE_PRESENT: usize = 54;
+pub const ITEM_OFF_BORDER_STYLE: usize = 55;
+pub const ITEM_OFF_TEXT_STROKE_PRESENT: usize = 56;
+pub const ITEM_OFF_TEXT_STROKE_WIDTH: usize = 57;
+pub const ITEM_OFF_TEXT_STROKE_COLOR: usize = 58;
+pub const ITEM_OFF_RADIUS_Y_PRESENT: usize = 62;
+pub const ITEM_OFF_RADIUS_Y: usize = 63;
+/// Reserved word 67 carries the textureRef presence flag (1 = numeric ref at
+/// `ITEM_OFF_TEXTURE_REF`, 0 = null); words 68..71 stay reserved.
+pub const ITEM_OFF_TEXTURE_REF_PRESENT: usize = 67;
+
+pub const ROLE_CODE_BACKGROUND: f64 = 1.0;
+pub const ROLE_CODE_BORDER: f64 = 2.0;
+pub const ROLE_CODE_GLYPH: f64 = 3.0;
+
+pub const KIND_BOX: f64 = 1.0;
+pub const KIND_GLYPH: f64 = 5.0;
+
+/// `INSTANCE_FLAGS.GLYPH_STROKE` from `src/air-render/shaders.mjs`.
+pub const INSTANCE_FLAG_GLYPH_STROKE: u32 = 64;
+/// `INSTANCE_FLAGS.CLIP_PATH`.
+pub const INSTANCE_FLAG_CLIP_PATH: u32 = 128;
+/// `INSTANCE_FLAGS.GLYPH_GRADIENT_FILL`.
+pub const INSTANCE_FLAG_GLYPH_GRADIENT_FILL: u32 = 256;
+
+pub const DEFAULT_UV: [f64; 4] = [0.0, 0.0, 1.0, 1.0];
+pub const NO_CLIP: [f64; 4] = [0.0, 0.0, -1.0, 0.0];
+pub const TRANSPARENT: [f64; 4] = [0.0, 0.0, 0.0, 0.0];
+
+#[inline]
+pub(crate) fn clamp01(v: f64) -> f64 {
+    if v.is_nan() || v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+}
+
+#[inline]
+pub(crate) fn finite_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+pub(crate) fn f32_bits_to_f64(word: u32) -> f64 {
+    f32::from_bits(word) as f64
+}
+
+/// Convert to f32 output, canonicalizing -0 to +0 (matches Float32Array store
+/// of JS `value || 0`).
+#[inline]
+pub(crate) fn out_f32(v: f64) -> f32 {
+    let f = v as f32;
+    if f == 0.0 {
+        0.0
+    } else {
+        f
+    }
+}
+
+/// `Number(v) || 0` then Float32Array store, as in `writeInstance`.
+#[inline]
+pub(crate) fn write_f32(v: f64) -> f32 {
+    if v.is_nan() || v == 0.0 {
+        0.0
+    } else {
+        v as f32
+    }
+}
