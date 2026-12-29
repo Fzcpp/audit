@@ -1,0 +1,654 @@
+// M42: minimal dirty rows on the persistent-session delta path.
+//
+// The bridge no longer marks every row dirty before `air_layout_relayout`;
+// it diffs the submission state and sends only changed rows. The kernel
+// restores clean cached subtrees from relative coordinates, which can drift
+// by 1 ulp when a clean subtree moves, so the bridge proves bit-parity
+// against the previous pass's consumer-visible output and expands the dirty
+// set (then all rows, then full `set_tree`) on any divergence.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { createRustLayout, setDefaultLayoutWasmSource } from '../../src/air-layout/rust-layout.mjs';
+import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import {
+  STYLE_U32,
+  createStyleRecord,
+  writeStyleF32,
+  writeStyleU32,
+  UNIT,
+} from '../../src/air-contracts/style-contract.mjs';
+
+const WASM_BYTES = new Uint8Array(
+  fs.readFileSync(new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url)),
+);
+setDefaultLayoutWasmSource(WASM_BYTES);
+const BASE_EXPORTS = new WebAssembly.Instance(new WebAssembly.Module(WASM_BYTES)).exports;
+
+const f32Scratch = new Float32Array(1);
+const u32Scratch = new Uint32Array(f32Scratch.buffer);
+function f32Bits(v) {
+  f32Scratch[0] = v;
+  return u32Scratch[0] >>> 0;
+}
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function measureTextRun({ text }) {
+  let width = 0;
+  for (const ch of text) width += 7 + (ch.codePointAt(0) % 3);
+  return { width, height: 19.2 };
+}
+
+function compareBoxes(label, actual, oracle) {
+  assert.equal(actual.nodes.size, oracle.nodes.size, `${label}: node count`);
+  for (const [node, box] of actual.nodes) {
+    const expect = oracle.nodes.get(node);
+    assert.ok(expect, `${label}: oracle is missing a node`);
+    for (const key of ['x', 'y', 'w', 'h', 'contentX', 'contentY', 'contentW', 'contentH']) {
+      assert.equal(f32Bits(box[key]), f32Bits(expect[key]), `${label}: ${key} bit mismatch (${box[key]} vs ${expect[key]})`);
+    }
+    assert.equal(box.lines.length, expect.lines.length, `${label}: line count`);
+    for (let i = 0; i < box.lines.length; i += 1) {
+      for (const key of ['x', 'y', 'w', 'h']) {
+        assert.equal(
+          f32Bits(box.lines[i][key]),
+          f32Bits(expect.lines[i][key]),
+          `${label}: line[${i}].${key} bit mismatch`,
+        );
+      }
+    }
+  }
+}
+
+// Count submitted layout rows the way rust-layout collects them (text nodes
+// with empty text are skipped; every element counts).
+function countLayoutRows(root) {
+  const seen = new Set();
+  const stack = [root];
+  let rows = 0;
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object' || seen.has(node)) continue;
+    seen.add(node);
+    const textLike = node.nodeType === 3;
+    if (textLike) {
+      const data = typeof node.text === 'string' ? node.text
+        : (typeof node.textContent === 'string' ? node.textContent
+          : (typeof node.data === 'string' ? node.data : ''));
+      if (data === '') continue;
+    }
+    rows += 1;
+    if (textLike) continue;
+    const kids = node.childNodes !== undefined ? node.childNodes : node.children;
+    if (kids) for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+  return rows;
+}
+
+function spiedExports(counters) {
+  const spy = {};
+  for (const key of Object.keys(BASE_EXPORTS)) spy[key] = BASE_EXPORTS[key];
+  spy.air_layout_set_tree = (...args) => {
+    counters.setTree += 1;
+    return BASE_EXPORTS.air_layout_set_tree(...args);
+  };
+  spy.air_layout_apply_delta = (...args) => {
+    counters.applyDelta += 1;
+    return BASE_EXPORTS.air_layout_apply_delta(...args);
+  };
+  spy.air_layout_relayout = (...args) => {
+    counters.relayout += 1;
+    counters.lastDirty = args[3] >>> 0;
+    counters.dirtyCounts.push(counters.lastDirty);
+    return BASE_EXPORTS.air_layout_relayout(...args);
+  };
+  return spy;
+}
+
+function freshBoxes(root, opts) {
+  const fresh = createRustLayout();
+  try {
+    return fresh.layoutTree(root, opts);
+  } finally {
+    fresh.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// v2 fixture fuzzer: random trees + random mutation sequences, every pass
+// bit-compared against a brand new `set_tree` session (fresh full oracle).
+// ---------------------------------------------------------------------------
+
+function buildV2Fuzzer(seed) {
+  const rng = mulberry32(seed);
+  const pick = (values) => values[Math.floor(rng() * values.length)];
+  const int = (lo, hi) => lo + Math.floor(rng() * (hi - lo + 1));
+  const words = ['alpha', 'beta', 'gamma', 'delta'];
+
+  function style(role) {
+    const fields = { display: 'block' };
+    if (role === 'container') {
+      fields.display = pick(['block', 'flex', 'flex']);
+      if (fields.display === 'flex') {
+        fields.flexDirection = pick(['row', 'column']);
+        fields.alignItems = pick(['flex-start', 'stretch', 'center']);
+        fields.gap = int(0, 8);
+      }
+      fields.width = rng() < 0.7 ? pick([200, 260, 320, 360]) : { value: pick([70, 100]), unit: '%' };
+      if (rng() < 0.5) fields.height = int(40, 120);
+    } else {
+      fields.display = pick(['block', 'block', 'inline-block']);
+      fields.width = pick([20, 40, 60, 80, 100]);
+      fields.height = int(10, 40);
+    }
+    if (rng() < 0.4) fields.paddingLeft = int(0, 12);
+    if (rng() < 0.4) fields.paddingTop = int(0, 12);
+    if (rng() < 0.3) fields.marginLeft = pick([0, 4, 8, 'auto']);
+    if (rng() < 0.3) fields.marginTop = int(0, 10);
+    if (rng() < 0.3) fields.borderLeftWidth = int(0, 3);
+    if (rng() < 0.3) fields.fontSize = pick([12, 14, 16, 20]);
+    if (rng() < 0.3) fields.lineHeight = pick([18, 20, 24]);
+    if (rng() < 0.2) fields.whiteSpace = pick(['normal', 'nowrap']);
+    if (role === 'leaf' && rng() < 0.3) fields.flexGrow = int(1, 2);
+    if (role === 'container' && rng() < 0.2) fields.flexGrow = 1;
+    return fields;
+  }
+
+  let elements = [];
+  let texts = [];
+  function build(level) {
+    const role = level >= 2 ? 'leaf' : 'container';
+    const fields = style(role);
+    const node = { nodeType: 1, tagName: 'DIV', childNodes: [] };
+    node.styleRecordV2 = encodeStyleRecordV2(fields);
+    node.__fields = fields;
+    elements.push(node);
+    if (role === 'leaf' && rng() < 0.25) {
+      node.naturalWidth = int(10, 50);
+      node.naturalHeight = int(10, 30);
+    }
+    const kids = int(0, role === 'container' && level < 2 ? 3 : 1);
+    for (let i = 0; i < kids; i += 1) {
+      if (role === 'leaf' && rng() < 0.5) {
+        const text = { nodeType: 3, data: pick(words) + (rng() < 0.4 ? ' ' + pick(words) : '') };
+        texts.push(text);
+        node.childNodes.push(text);
+      } else if (level < 2) {
+        node.childNodes.push(build(level + 1));
+      }
+    }
+    return node;
+  }
+  const root = build(0);
+
+  const setFields = (node, fields) => {
+    node.__fields = fields;
+    node.styleRecordV2 = encodeStyleRecordV2(fields);
+  };
+
+  const ops = [];
+  ops.push(() => {
+    const node = pick(elements);
+    setFields(node, { ...node.__fields, width: 20 + int(0, 180) });
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    setFields(node, { ...node.__fields, paddingLeft: int(0, 20), paddingTop: int(0, 20) });
+  });
+  ops.push(() => {
+    const text = pick(texts);
+    if (text) text.data = pick(words) + (rng() < 0.5 ? ' x' : '');
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    const hidden = node.__fields.display === 'none';
+    setFields(node, { ...node.__fields, display: hidden ? 'block' : 'none' });
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    if (node.naturalWidth !== undefined) {
+      node.naturalWidth = 10 + int(0, 50);
+      node.naturalHeight = 10 + int(0, 30);
+    }
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    setFields(node, {
+      ...node.__fields,
+      height: rng() < 0.5 ? 15 + int(0, 90) : { value: pick([30, 50, 80]), unit: '%' },
+    });
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    setFields(node, { ...node.__fields, flexGrow: rng() < 0.5 ? 0 : 1, flexShrink: rng() < 0.5 ? 1 : 2 });
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    setFields(node, {
+      ...node.__fields,
+      marginLeft: rng() < 0.5 ? 'auto' : int(0, 12),
+      marginTop: rng() < 0.5 ? 'auto' : int(0, 12),
+    });
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    setFields(node, { ...node.__fields, fontSize: 10 + int(0, 16), lineHeight: pick([15, 18, 22, 26]) });
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    setFields(node, { ...node.__fields, width: { value: 5 + int(0, 10), unit: 'rem' } });
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    if (node.__fields.display !== 'flex') return;
+    setFields(node, {
+      ...node.__fields,
+      alignItems: pick(['flex-start', 'stretch', 'center', 'flex-end']),
+      justifyContent: pick(['flex-start', 'center', 'space-between', 'space-evenly']),
+      flexDirection: pick(['row', 'column']),
+    });
+  });
+  ops.push(() => {
+    const node = pick(elements);
+    setFields(node, { ...node.__fields, whiteSpace: pick(['normal', 'nowrap', 'pre-line']) });
+  });
+  const settings = { viewport: { width: 400, height: 300 }, rootFontSize: 16 };
+  ops.push(() => {
+    settings.viewport = {
+      width: 300 + int(0, 300),
+      height: 250 + int(0, 200),
+      scrollX: int(0, 20),
+      scrollY: int(0, 20),
+      dpr: pick([1, 2]),
+    };
+  });
+  ops.push(() => {
+    settings.viewport = {
+      ...settings.viewport,
+      scrollX: int(0, 40),
+      scrollY: int(0, 40),
+    };
+  });
+  ops.push(() => {
+    settings.rootFontSize = pick([12, 14, 16, 20]);
+  });
+  const topology = () => {
+    const node = pick(elements);
+    if (node.childNodes.length > 0 && rng() < 0.5) {
+      node.childNodes.pop();
+    } else {
+      const text = { nodeType: 3, data: 'added' };
+      texts.push(text);
+      node.childNodes.push(text);
+    }
+  };
+  const refreshLiveLists = () => {
+    const liveElements = [];
+    const liveTexts = [];
+    const seen = new Set();
+    const stack = [root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || seen.has(node)) continue;
+      seen.add(node);
+      if (node.nodeType === 3) liveTexts.push(node);
+      else liveElements.push(node);
+      const kids = node.childNodes || [];
+      for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+    elements = liveElements;
+    texts = liveTexts;
+  };
+  return { root, ops, topology, rng, settings, refresh: refreshLiveLists };
+}
+
+test('M42 delta dirty: minimal dirty rows stay bit-identical to fresh full set_tree across fuzz sequences', () => {
+  let minimalPasses = 0;
+  let deltaPasses = 0;
+  for (let seed = 11; seed <= 30; seed += 1) {
+    const fuzz = buildV2Fuzzer(seed);
+    const { root } = fuzz;
+    const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
+    const engine = createRustLayout({ layoutExports: spiedExports(counters) });
+    const { settings } = fuzz;
+    const opts = () => ({
+      viewport: { ...settings.viewport },
+      rootFontSize: settings.rootFontSize,
+      measureTextRun,
+    });
+
+    compareBoxes(`seed ${seed} initial`, engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+    assert.equal(counters.setTree, 1, 'first pass submits the full tree');
+
+    for (let pass = 1; pass <= 14; pass += 1) {
+      const opIndex = Math.floor(fuzz.rng() * fuzz.ops.length);
+      const topologyChange = fuzz.rng() < 0.15;
+      if (topologyChange) {
+        fuzz.topology();
+        fuzz.refresh();
+      } else {
+        fuzz.ops[opIndex]();
+      }
+      const beforeSetTree = counters.setTree;
+      const beforeRelayout = counters.relayout;
+      const result = engine.layoutTree(root, opts());
+      compareBoxes(`seed ${seed} pass ${pass}`, result, freshBoxes(root, opts()));
+      const rowCount = countLayoutRows(root);
+      if (topologyChange) {
+        assert.equal(counters.setTree, beforeSetTree + 1, `seed ${seed} pass ${pass}: topology change uses set_tree`);
+      } else {
+        assert.equal(counters.setTree, beforeSetTree, `seed ${seed} pass ${pass}: style/text change stays on the delta path`);
+        assert.ok(counters.relayout > beforeRelayout, `seed ${seed} pass ${pass}: delta path relayouted`);
+        deltaPasses += 1;
+        if (counters.lastDirty > 0 && counters.lastDirty < rowCount) {
+          minimalPasses += 1;
+        }
+        assert.ok(counters.lastDirty <= rowCount, 'dirty row count never exceeds the submitted row count');
+      }
+    }
+    engine.dispose();
+  }
+  assert.ok(deltaPasses >= 100, `expected a broad delta sample, got ${deltaPasses}`);
+  assert.ok(minimalPasses >= 30, `expected minimal dirty passes, got ${minimalPasses} of ${deltaPasses}`);
+});
+
+test('M42 delta dirty: moved-clean-row ulp drift is detected and repaired by expanding dirty subtrees', () => {
+  const text = { nodeType: 3, data: 'delta x' };
+  const make = (fields, kids = []) => {
+    const node = { nodeType: 1, tagName: 'DIV', childNodes: kids, __fields: fields };
+    node.styleRecordV2 = encodeStyleRecordV2(fields);
+    return node;
+  };
+  const inner = make({ display: 'flex', flexDirection: 'row', alignItems: 'flex-start', gap: 1, width: 320, height: 97, marginTop: 10 }, [
+    make({ display: 'block', width: 100, height: 32, marginLeft: 'auto' }),
+    make({ display: 'inline-block', width: 100, height: 11, borderLeftWidth: 2 }),
+  ]);
+  const hidden = make({ display: 'block', width: 360, paddingTop: 11, lineHeight: 20 }, [
+    { nodeType: 3, data: 'added' },
+  ]);
+  const root = make({ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3, width: 260, height: 69, borderLeftWidth: 1 }, [
+    inner,
+    hidden,
+    text,
+  ]);
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
+  const engine = createRustLayout({ layoutExports: spiedExports(counters) });
+  const opts = { viewport: { width: 400, height: 300 }, measureTextRun };
+  compareBoxes('ulp fixture initial', engine.layoutTree(root, opts), freshBoxes(root, opts));
+
+  // marginLeft change on an unrelated inner row first (stores relative cache entries).
+  const innerFirstChild = inner.childNodes[0];
+  innerFirstChild.styleRecordV2 = encodeStyleRecordV2({ display: 'block', width: 100, height: 32, marginLeft: 0 });
+  compareBoxes('ulp fixture warm', engine.layoutTree(root, opts), freshBoxes(root, opts));
+
+  // Hide the middle flex item: the trailing text moves and a naive clean
+  // restore drifts by 1 ulp, so the parity guard must retry with a dirty set
+  // that includes the moved text row.
+  hidden.styleRecordV2 = encodeStyleRecordV2({ display: 'none', width: 360, paddingTop: 11, lineHeight: 20 });
+  const dirtyBefore = counters.dirtyCounts.length;
+  const result = engine.layoutTree(root, opts);
+  compareBoxes('ulp fixture after move', result, freshBoxes(root, opts));
+  assert.equal(counters.setTree, 1, 'parity repair keeps the persistent session (no set_tree)');
+  const attempts = counters.dirtyCounts.slice(dirtyBefore);
+  assert.ok(attempts.length >= 2, `expected a parity retry, saw dirty counts ${attempts.join(',')}`);
+  assert.ok(attempts[attempts.length - 1] > attempts[0], 'retry expands the dirty set');
+  engine.dispose();
+});
+
+test('M42 delta dirty: unrepaired parity mismatch falls back to the full set_tree path', () => {
+  const make = (fields, kids = []) => {
+    const node = { nodeType: 1, tagName: 'DIV', childNodes: kids, __fields: fields };
+    node.styleRecordV2 = encodeStyleRecordV2(fields);
+    return node;
+  };
+  const lead = make({ display: 'block', width: 60, height: 19.2 });
+  const grow = make({ display: 'block', width: 100, height: 20 });
+  const tailText = { nodeType: 3, data: 'tail' };
+  const root = make({ display: 'flex', flexDirection: 'column', width: 200, alignItems: 'center' }, [
+    lead,
+    grow,
+    make({ display: 'block', width: 50, height: 20 }),
+    tailText,
+  ]);
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
+  // Corruption plan relative to the mutation pass: call 1 (minimal dirty)
+  // corrupts the moved row 3, call 2 (expanded dirty) corrupts the still-clean
+  // leading row 1. Row 1 stays outside the expanded dirty closure, so the
+  // second mismatch exhausts the retry budget and forces the set_tree path.
+  const corruptPlan = new Map();
+  let passRelayouts = 0;
+  let corrupting = false;
+  const exportSpy = spiedExports(counters);
+  const baseRelayout = BASE_EXPORTS.air_layout_relayout;
+  exportSpy.air_layout_relayout = (...args) => {
+    counters.relayout += 1;
+    counters.lastDirty = args[3] >>> 0;
+    counters.dirtyCounts.push(counters.lastDirty);
+    if (corrupting) passRelayouts += 1;
+    const status = baseRelayout(...args);
+    const corruptRow = corrupting ? corruptPlan.get(passRelayouts) : undefined;
+    if ((status >>> 0) === 0 && corruptRow !== undefined) {
+      const handle = args[0] >>> 0;
+      const outPtr = BASE_EXPORTS.air_layout_output_ptr(handle) >>> 0;
+      const outCount = BASE_EXPORTS.air_layout_output_count(handle) >>> 0;
+      if (outPtr !== 0 && corruptRow < outCount) {
+        const mem = new DataView(BASE_EXPORTS.memory.buffer);
+        const offset = outPtr + corruptRow * 136 + 8;
+        mem.setFloat32(offset, mem.getFloat32(offset, true) + 1, true);
+      }
+    }
+    return status;
+  };
+  const engine = createRustLayout({ layoutExports: exportSpy });
+  const opts = { viewport: { width: 400, height: 300 }, measureTextRun };
+  compareBoxes('fallback fixture initial', engine.layoutTree(root, opts), freshBoxes(root, opts));
+
+  // Rows: 0 root, 1 lead, 2 grow, 3 sibling block, 4 tail text. Growing row 2
+  // moves rows 3 and 4; lead stays put and remains clean after expansion.
+  corruptPlan.set(1, 3);
+  corruptPlan.set(2, 1);
+  corrupting = true;
+  passRelayouts = 0;
+  grow.styleRecordV2 = encodeStyleRecordV2({ display: 'block', width: 100, height: 40 });
+  const beforeSetTree = counters.setTree;
+  const result = engine.layoutTree(root, opts);
+  compareBoxes('fallback fixture after corruption', result, freshBoxes(root, opts));
+  assert.equal(passRelayouts, 3, 'two delta attempts then one full-path relayout');
+  assert.equal(counters.setTree, beforeSetTree + 1, 'exhausted parity guard falls back to set_tree');
+  assert.notEqual(lead, null);
+  engine.dispose();
+});
+
+test('M42 delta dirty: delta ABI failure keeps the full set_tree fallback', () => {
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
+  const spy = spiedExports(counters);
+  let failDelta = false;
+  spy.air_layout_apply_delta = (...args) => {
+    counters.applyDelta += 1;
+    if (failDelta) return 10; // V2_ABI_ERR status (TREE) -> structured ABI error
+    return BASE_EXPORTS.air_layout_apply_delta(...args);
+  };
+  const root = {
+    nodeType: 1,
+    tagName: 'DIV',
+    styleRecordV2: encodeStyleRecordV2({ display: 'flex', gap: 4, width: 300 }),
+    childNodes: [
+      { nodeType: 1, tagName: 'DIV', styleRecordV2: encodeStyleRecordV2({ display: 'block', width: 40, height: 20 }) },
+      { nodeType: 1, tagName: 'DIV', styleRecordV2: encodeStyleRecordV2({ display: 'block', width: 60, height: 20 }) },
+    ],
+  };
+  const engine = createRustLayout({ layoutExports: spy });
+  const opts = { viewport: { width: 400, height: 300 }, measureTextRun };
+  compareBoxes('abi fixture initial', engine.layoutTree(root, opts), freshBoxes(root, opts));
+  assert.equal(counters.setTree, 1);
+
+  failDelta = true;
+  root.childNodes[1].styleRecordV2 = encodeStyleRecordV2({ display: 'block', width: 90, height: 20 });
+  const result = engine.layoutTree(root, opts);
+  compareBoxes('abi fixture after failure', result, freshBoxes(root, opts));
+  assert.equal(counters.setTree, 2, 'delta ABI error rebuilds the session with set_tree');
+  engine.dispose();
+});
+
+test('M42 delta dirty: sticky side-band metadata stays bit-identical across delta passes', () => {
+  const make = (fields, kids = []) => {
+    const node = { nodeType: 1, tagName: 'DIV', childNodes: kids, __fields: fields };
+    node.styleRecordV2 = encodeStyleRecordV2(fields);
+    return node;
+  };
+  const sticky = make({ display: 'block', position: 'sticky', top: 10, left: 3, height: 30 });
+  const after = make({ display: 'block', height: 20 });
+  const scroller = make({ display: 'block', overflow: 'auto', width: 300, height: 200 }, [
+    make({ display: 'block', height: 100 }),
+    sticky,
+    after,
+  ]);
+  const root = make({ display: 'block', width: 800 }, [scroller]);
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
+  const engine = createRustLayout({ layoutExports: spiedExports(counters) });
+  const compareSticky = (label, actual, oracle) => {
+    assert.equal(actual.sticky.size, oracle.sticky.size, `${label}: sticky count`);
+    for (const [node, meta] of actual.sticky) {
+      const expect = oracle.sticky.get(node);
+      assert.ok(expect, `${label}: missing oracle sticky meta`);
+      for (const key of ['x', 'y', 'w', 'h']) {
+        assert.equal(f32Bits(meta.box[key]), f32Bits(expect.box[key]), `${label}: sticky.box.${key}`);
+        assert.equal(f32Bits(meta.marginBox[key]), f32Bits(expect.marginBox[key]), `${label}: marginBox.${key}`);
+        assert.equal(f32Bits(meta.cbContentBox[key]), f32Bits(expect.cbContentBox[key]), `${label}: cb.${key}`);
+      }
+      for (const side of ['top', 'right', 'bottom', 'left']) {
+        assert.equal(meta.insets[side], expect.insets[side], `${label}: inset ${side}`);
+        assert.equal(f32Bits(meta.margins[side]), f32Bits(expect.margins[side]), `${label}: margin ${side}`);
+      }
+      assert.deepEqual(meta.recordRange, expect.recordRange, `${label}: recordRange`);
+      assert.equal(meta.flags, expect.flags, `${label}: flags`);
+    }
+  };
+  const opts = () => ({ viewport: { width: 800, height: 400, scrollX: 0, scrollY: 0 }, measureTextRun });
+  compareBoxes('sticky initial', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+  compareSticky('sticky initial', engine.layoutTree(root, opts()), freshBoxes(root, opts()));
+
+  after.styleRecordV2 = encodeStyleRecordV2({ display: 'block', height: 47 });
+  const before = counters.setTree;
+  const boxed = engine.layoutTree(root, opts());
+  const oracle = freshBoxes(root, opts());
+  compareBoxes('sticky after sibling change', boxed, oracle);
+  compareSticky('sticky after sibling change', boxed, oracle);
+  assert.equal(counters.setTree, before, 'sticky pass stays on the delta path');
+
+  // Scroll change keeps the delta path but forces the all-rows dirty branch.
+  const scrolled = engine.layoutTree(root, { viewport: { width: 800, height: 400, scrollX: 0, scrollY: 25 }, measureTextRun });
+  const scrollOracle = freshBoxes(root, { viewport: { width: 800, height: 400, scrollX: 0, scrollY: 25 }, measureTextRun });
+  compareBoxes('sticky after scroll', scrolled, scrollOracle);
+  compareSticky('sticky after scroll', scrolled, scrollOracle);
+  assert.equal(counters.setTree, before, 'scroll change keeps the delta path');
+  engine.dispose();
+});
+
+test('M42 delta dirty: pseudo-active passes keep bit-identical output (all-rows dirty branch)', () => {
+  const beforeRecord = encodeStyleRecordV2({ display: 'inline-block', width: 12, height: 12, marginRight: 4 });
+  const label = { nodeType: 1, tagName: 'DIV', childNodes: [], __fields: { display: 'block', width: 120, height: 20 } };
+  label.styleRecordV2 = encodeStyleRecordV2(label.__fields);
+  const root = { nodeType: 1, tagName: 'DIV', childNodes: [], __fields: { display: 'block', width: 300 } };
+  root.styleRecordV2 = encodeStyleRecordV2(root.__fields);
+  root.childNodes.push({ nodeType: 1, tagName: 'DIV', childNodes: [], styleRecordV2: encodeStyleRecordV2({ display: 'block', width: 84, height: 19.2 }) });
+  root.childNodes.push(label);
+  const hooks = {
+    getPseudoStyle: (node, pseudo) => (node === label && pseudo === '::before' ? beforeRecord : null),
+    getPseudoContent: (node, pseudo) => (node === label && pseudo === '::before' ? '"*"' : undefined),
+  };
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
+  const engine = createRustLayout({ layoutExports: spiedExports(counters) });
+  const opts = () => ({ viewport: { width: 400, height: 300 }, measureTextRun, ...hooks });
+  const comparePseudo = (label2, actual, oracle) => {
+    assert.equal(actual.pseudos.size, oracle.pseudos.size, `${label2}: pseudo origin count`);
+    for (const [origin, byPseudo] of actual.pseudos) {
+      const expect = oracle.pseudos.get(origin);
+      assert.ok(expect, `${label2}: missing oracle pseudo map`);
+      for (const [name, box] of byPseudo) {
+        const expectBox = expect.get(name);
+        assert.ok(expectBox, `${label2}: missing oracle ${name} box`);
+        for (const key of ['x', 'y', 'w', 'h', 'contentX', 'contentY', 'contentW', 'contentH']) {
+          assert.equal(f32Bits(box[key]), f32Bits(expectBox[key]), `${label2}: pseudo ${name}.${key}`);
+        }
+      }
+    }
+  };
+  const first = engine.layoutTree(root, opts());
+  compareBoxes('pseudo initial', first, freshBoxes(root, opts()));
+  comparePseudo('pseudo initial', first, freshBoxes(root, opts()));
+
+  label.styleRecordV2 = encodeStyleRecordV2({ display: 'block', width: 160, height: 24 });
+  const before = counters.setTree;
+  const moved = engine.layoutTree(root, opts());
+  const oracle = freshBoxes(root, opts());
+  compareBoxes('pseudo after width change', moved, oracle);
+  comparePseudo('pseudo after width change', moved, oracle);
+  assert.equal(counters.setTree, before, 'pseudo pass stays on the delta path');
+  assert.ok(counters.dirtyCounts[counters.dirtyCounts.length - 1] >= 2, 'pseudo-active pass submits the full row set');
+  engine.dispose();
+});
+
+// ---------------------------------------------------------------------------
+// v1 records: same guarantee through the v1 -> v2 conversion path.
+// ---------------------------------------------------------------------------
+
+function v1Record(width, height, extra = {}) {
+  const record = createStyleRecord();
+  writeStyleU32(record, STYLE_U32.WIDTH_U, UNIT.PX);
+  writeStyleF32(record, STYLE_U32.WIDTH_V, width);
+  writeStyleU32(record, STYLE_U32.HEIGHT_U, UNIT.PX);
+  writeStyleF32(record, STYLE_U32.HEIGHT_V, height);
+  if (extra.padding !== undefined) {
+    for (const slot of ['PT', 'PR', 'PB', 'PL']) writeStyleF32(record, STYLE_U32[slot], extra.padding);
+  }
+  if (extra.marginLeft !== undefined) writeStyleF32(record, STYLE_U32.ML, extra.marginLeft);
+  return record;
+}
+
+test('M42 delta dirty: v1 record mutations stay bit-identical to fresh full set_tree', () => {
+  const row = () => ({ nodeType: 1, tagName: 'DIV', childNodes: [] });
+  const root = row();
+  root.record = v1Record(300, 100);
+  const a = row();
+  const b = row();
+  const text = { type: 'text', text: 'hello' };
+  b.childNodes.push(text);
+  root.childNodes.push(a, b);
+  writeStyleU32(root.record, STYLE_U32.DISPLAY, 1); // block
+  writeStyleU32(a.record = v1Record(100, 19.2, { padding: 1 }), STYLE_U32.DISPLAY, 1);
+  writeStyleU32(b.record = v1Record(80, 19.2, { marginLeft: 'auto' }), STYLE_U32.DISPLAY, 1);
+  writeStyleF32(a.record, STYLE_U32.ML, NaN);
+  writeStyleF32(b.record, STYLE_U32.ML, NaN);
+
+  const counters = { setTree: 0, applyDelta: 0, relayout: 0, lastDirty: 0, dirtyCounts: [] };
+  const engine = createRustLayout({ layoutExports: spiedExports(counters) });
+  const opts = { viewport: { width: 400, height: 300 }, measureTextRun, getStyleRecord: (node) => node.record || null };
+  compareBoxes('v1 initial', engine.layoutTree(root, opts), freshBoxes(root, opts));
+  const mutations = [
+    () => writeStyleF32(a.record, STYLE_U32.WIDTH_V, 137.3),
+    () => { text.text = 'hello there'; },
+    () => writeStyleF32(a.record, STYLE_U32.PT, 7.1),
+    () => writeStyleF32(b.record, STYLE_U32.HEIGHT_V, 24.7),
+    () => writeStyleU32(a.record, STYLE_U32.DISPLAY, 0), // none
+    () => writeStyleU32(a.record, STYLE_U32.DISPLAY, 1), // block
+    () => writeStyleF32(b.record, STYLE_U32.ML, 5.5),
+    () => writeStyleF32(a.record, STYLE_U32.WIDTH_V, 50.5),
+  ];
+  for (let i = 0; i < mutations.length; i += 1) {
+    mutations[i]();
+    compareBoxes(`v1 pass ${i}`, engine.layoutTree(root, opts), freshBoxes(root, opts));
+    assert.equal(counters.setTree, 1, `v1 pass ${i}: stays on the delta path`);
+  }
+  engine.dispose();
+});
