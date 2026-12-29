@@ -24,6 +24,9 @@
  *     is unmeasured (`null`) and does not count as a layout run. Aborted frames count neither.
  *   - `snapshot()` returns fresh copies; `frozenSnapshot()` returns a deep-frozen snapshot that
  *     callers cannot mutate (attempts throw in strict mode / silently no-op otherwise).
+ *   - `getCounts()` / `setCounts()` return a counts view whose field reads match the stored
+ *     counts; `renderedRuns` is cloned when read (each read is an isolated copy), and the
+ *     view serialises to the same plain object via `toJSON` (`JSON.stringify` parity).
  */
 import {
   AUDIT_ENGINE_TAG,
@@ -136,6 +139,54 @@ export function sanitizeRenderedRuns(runs) {
   }
   return out;
 }
+
+// M50: the collector stores only sanitized run entries, so read paths clone them
+// without re-validating every field (a plain structural copy of the stored shape).
+function copyRenderedRun(run) {
+  const entry = { kind: run.kind, rect: [run.rect[0], run.rect[1], run.rect[2], run.rect[3]], instanceIndex: run.instanceIndex };
+  if (typeof run.text === 'string') entry.text = run.text;
+  return entry;
+}
+
+function copyRenderedRuns(runs) {
+  const out = new Array(runs.length);
+  for (let i = 0; i < runs.length; i += 1) out[i] = copyRenderedRun(runs[i]);
+  return out;
+}
+
+// M50: counts read view. `renderedRuns` is cloned when read (the isolation contract
+// is unchanged), so a caller that discards setCounts' return value (the runtime's
+// per-frame call) does not pay for cloning the committed run list. Field reads match
+// the previous plain counts object.
+const COUNT_VIEW_RUNS = Symbol('countsRenderedRuns');
+function CountsView(boxes, textRuns, glyphs, calls, alpha, runs) {
+  this.drawnBoxes = boxes;
+  this.drawnTextRuns = textRuns;
+  this.drawnGlyphs = glyphs;
+  this.drawCalls = calls;
+  this.nonBlankSample = { alphaPixelRatio: alpha };
+  this[COUNT_VIEW_RUNS] = runs;
+}
+Object.defineProperty(CountsView.prototype, 'renderedRuns', {
+  enumerable: true,
+  configurable: true,
+  get: function renderedRuns() {
+    return copyRenderedRuns(this[COUNT_VIEW_RUNS]);
+  },
+});
+Object.defineProperty(CountsView.prototype, 'toJSON', {
+  configurable: true,
+  value: function toJSON() {
+    return {
+      drawnBoxes: this.drawnBoxes,
+      drawnTextRuns: this.drawnTextRuns,
+      drawnGlyphs: this.drawnGlyphs,
+      drawCalls: this.drawCalls,
+      nonBlankSample: { alphaPixelRatio: this.nonBlankSample.alphaPixelRatio },
+      renderedRuns: copyRenderedRuns(this[COUNT_VIEW_RUNS]),
+    };
+  },
+});
 
 function emptyLastFrame() {
   return {
@@ -276,14 +327,7 @@ export function createDiagnosticsCollector(options = {}) {
   }
 
   function getCounts() {
-    return {
-      drawnBoxes,
-      drawnTextRuns,
-      drawnGlyphs,
-      drawCalls,
-      nonBlankSample: { alphaPixelRatio },
-      renderedRuns: sanitizeRenderedRuns(renderedRuns),
-    };
+    return new CountsView(drawnBoxes, drawnTextRuns, drawnGlyphs, drawCalls, alphaPixelRatio, renderedRuns);
   }
 
   function setReady(flag) {
@@ -319,7 +363,7 @@ export function createDiagnosticsCollector(options = {}) {
       drawnGlyphs,
       drawCalls,
       nonBlankSample: { alphaPixelRatio },
-      renderedRuns: sanitizeRenderedRuns(renderedRuns),
+      renderedRuns: copyRenderedRuns(renderedRuns),
       lastFrame: copyLastFrame(),
       timing: copyTiming(),
       error: lastError,
