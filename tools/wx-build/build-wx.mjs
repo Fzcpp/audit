@@ -204,6 +204,16 @@ export const WX_BUILD_KNOWN_GENERATED = Object.freeze([
   WX_ENTRY_AUDIT_WASM_SUBPACKAGE,
   'shared',
 ]);
+// M58 build hot-path: prebuilt lowercase lookup sets for the two collision
+// guards below (assertSafePackageRelPath / validateWasmUrl). Previously each
+// call re-lowercased the frozen lists and rescanned them; these are derived
+// once at module load from the same frozen sources, so membership results
+// are identical (including the canonical-paths error message order).
+const WX_BUILD_KNOWN_GENERATED_LOWER = new Set(
+  WX_BUILD_KNOWN_GENERATED.map((name) => name.toLowerCase()),
+);
+const CANONICAL_AUDIT_WASM_PATHS_LOWER = Object.values(AUDIT_WASM_PACKAGE_PATHS).map((q) => q.toLowerCase());
+const CANONICAL_AUDIT_WASM_PATH_SET = new Set(CANONICAL_AUDIT_WASM_PATHS_LOWER);
 
 export const EXIT_OK = 0;
 export const EXIT_BUILD_FAILED = 1;
@@ -391,7 +401,12 @@ export function loadTemplateBytes(item, options = {}) {
   if (!stat.isFile()) throw new WxBuildError(`${label}: input is not a file`, 'WX_BUILD_INPUT_NOT_FILE');
   const buf = fs.readFileSync(item.sourcePath);
   const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-  validateAir1Bytes(bytes.slice(), label);
+  // M58: validate the freshly-read buffer in place (openContainer only reads;
+  // asUint8Array returns the same view for Uint8Array input) and return the
+  // single owned copy. Previously the validation input was an extra
+  // bytes.slice() copy of the whole template, doubling peak memory for no
+  // isolation gain (the returned copy was already separate).
+  validateAir1Bytes(bytes, label);
   return bytes.slice();
 }
 
@@ -459,7 +474,7 @@ function assertSafePackageRelPath(value, label, code) {
   const lower = posix.toLowerCase();
   if (
     lower === WX_BUILD_MARKER_FILE.toLowerCase()
-    || WX_BUILD_KNOWN_GENERATED.some((name) => name.toLowerCase() === lower)
+    || WX_BUILD_KNOWN_GENERATED_LOWER.has(lower)
     || lower.startsWith('games/')
     || lower === 'shared'
     || lower.startsWith('shared/')
@@ -481,10 +496,9 @@ export function validateWasmUrl(wasmUrl) {
     throw new WxBuildError(`options.wasmUrl must be a package path ending in .wasm or .wasm.br, got "${wasmUrl}"`, 'WX_BUILD_INVALID_WASM_URL');
   }
   const lower = clean.toLowerCase();
-  const canonicalAuditPaths = Object.values(AUDIT_WASM_PACKAGE_PATHS).map((p) => p.toLowerCase());
   if ((lower === WX_ENTRY_AUDIT_WASM_SUBPACKAGE || lower.startsWith(`${WX_ENTRY_AUDIT_WASM_SUBPACKAGE}/`))
-    && !canonicalAuditPaths.includes(lower)) {
-    throw new WxBuildError(`options.wasmUrl "${wasmUrl}" collides with the ${WX_ENTRY_AUDIT_WASM_SUBPACKAGE} subpackage (only the canonical audit wasm paths ${canonicalAuditPaths.join(', ')} are allowed there)`, 'WX_BUILD_INVALID_WASM_URL');
+    && !CANONICAL_AUDIT_WASM_PATH_SET.has(lower)) {
+    throw new WxBuildError(`options.wasmUrl "${wasmUrl}" collides with the ${WX_ENTRY_AUDIT_WASM_SUBPACKAGE} subpackage (only the canonical audit wasm paths ${CANONICAL_AUDIT_WASM_PATHS_LOWER.join(', ')} are allowed there)`, 'WX_BUILD_INVALID_WASM_URL');
   }
   return clean;
 }
@@ -2242,6 +2256,11 @@ export function planWxBuild(options = {}) {
 export function buildWxPackage(options = {}) {
   const plan = planWxBuild(options);
   const outDir = plan.outDir;
+  // M58: resolve cwd once for the whole write/manifest phase. Previously every
+  // copied-asset / manifest source path re-ran path.resolve(options.cwd ...)
+  // (7 sites); values are identical because options.cwd cannot change mid-build.
+  const cwdAbs = path.resolve(options.cwd || process.cwd());
+  const relFromCwd = (q) => toPosix(path.relative(cwdAbs, q));
 
   // 1) 先对全部模板校验并载入字节（非法 AIR1 在写任何文件之前即拒绝，
   //    outDir 不留半成品）。2) 校验通过后只删除已知生成项并重写，
@@ -2304,7 +2323,7 @@ export function buildWxPackage(options = {}) {
     if (!wasmAsset.sourcePath) continue;
     writeBytesFile(path.join(outDir, wasmAsset.dest), wasmAsset.bytes);
     written.push(wasmAsset.dest);
-    copiedAssets.push({ kind: 'wasm', source: toPosix(path.relative(path.resolve(options.cwd || process.cwd()), wasmAsset.sourcePath)), dest: wasmAsset.dest, bytes: wasmAsset.bytes.byteLength });
+    copiedAssets.push({ kind: 'wasm', source: relFromCwd(wasmAsset.sourcePath), dest: wasmAsset.dest, bytes: wasmAsset.bytes.byteLength });
   }
   if (plan.fontAsset) {
     writeBytesFile(path.join(outDir, plan.fontAsset.dest), plan.fontAsset.bytes);
@@ -2315,7 +2334,7 @@ export function buildWxPackage(options = {}) {
       // （与合成 AIR1 的 '(synthetic)' 同口径）；--font 宿主拷入仍记相对路径。
       source: plan.fontAsset.generated
         ? `(generated:${plan.fontAsset.generated})`
-        : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.fontAsset.sourcePath)),
+        : relFromCwd(plan.fontAsset.sourcePath),
       dest: plan.fontAsset.dest,
       bytes: plan.fontAsset.bytes.byteLength,
     });
@@ -2331,7 +2350,7 @@ export function buildWxPackage(options = {}) {
       kind: 'font',
       source: plan.subpackageFont.generated
         ? `(generated:${plan.subpackageFont.generated})`
-        : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.subpackageFont.sourcePath)),
+        : relFromCwd(plan.subpackageFont.sourcePath),
       dest: plan.subpackageFont.dest,
       bytes: plan.subpackageFont.bytes.byteLength,
     });
@@ -2366,7 +2385,7 @@ export function buildWxPackage(options = {}) {
     const source = isBaked
       ? bakedFontAsset.source
       : (asset.sourcePath
-        ? toPosix(path.relative(path.resolve(options.cwd || process.cwd()), asset.sourcePath))
+        ? relFromCwd(asset.sourcePath)
         : '(bytes)');
     copiedAssets.push({ kind: 'font-asset', source, dest: asset.dest, bytes: asset.bytes.byteLength });
     const manifestEntry = {
@@ -2452,7 +2471,7 @@ export function buildWxPackage(options = {}) {
       : null;
     air1Manifest.push({
       gameId: item.gameId,
-      source: item.synthetic ? '(synthetic)' : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), item.sourcePath)),
+      source: item.synthetic ? '(synthetic)' : relFromCwd(item.sourcePath),
       relPath: binRel,
       bytes: bytes.byteLength,
       templateHtml: templateHtmlManifest,
@@ -2492,7 +2511,7 @@ export function buildWxPackage(options = {}) {
       bytes: bytes.byteLength,
       sha256: sha256Hex(bytes),
       source: wasmAsset.sourcePath
-        ? toPosix(path.relative(path.resolve(options.cwd || process.cwd()), wasmAsset.sourcePath))
+        ? relFromCwd(wasmAsset.sourcePath)
         : '(declared-only)',
       // Only assets build-wx staged itself (auditWasm:true set in plan)
       // carry the strict-placement flag; caller-supplied probe wasm keeps
@@ -2590,7 +2609,7 @@ export function buildWxPackage(options = {}) {
   if (plan.subpackageFont) {
     const sfSource = plan.subpackageFont.generated
       ? `(generated:${plan.subpackageFont.generated})`
-      : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.subpackageFont.sourcePath));
+      : relFromCwd(plan.subpackageFont.sourcePath);
     buildInfo.subpackageFont = {
       gameId: plan.subpackageFont.gameId,
       dest: plan.subpackageFont.dest,

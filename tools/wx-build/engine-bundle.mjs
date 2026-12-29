@@ -1547,6 +1547,7 @@ export function bundleEngine(options = {}) {
   const unminifiedBytes = Buffer.byteLength(code, 'utf8');
   const unminifiedSha256 = sha256Hex(code);
   let finalCode = code;
+  let finalBytes = unminifiedBytes;
   let minifyMeta = null;
   if (minifyEnabled) {
     let minifyResult;
@@ -1562,6 +1563,7 @@ export function bundleEngine(options = {}) {
     finalCode = minifyResult.code;
     validateEs2018Script(finalCode, `${relOf(entryAbs)} bundle (minified)`, 'bundle');
     const bytesAfter = Buffer.byteLength(finalCode, 'utf8');
+    finalBytes = bytesAfter;
     minifyMeta = {
       profile: 'whitespace',
       lineBreakProfile: minifyResult.stats.profile,
@@ -1594,7 +1596,7 @@ export function bundleEngine(options = {}) {
     entryPath: entryAbs,
     entryRel: relOf(entryAbs),
     code: finalCode,
-    bytes: Buffer.byteLength(finalCode, 'utf8'),
+    bytes: finalBytes,
     sha256: sha256Hex(finalCode),
     moduleCount: transformedModules.length,
     loadedModuleCount: loadedModules.length,
