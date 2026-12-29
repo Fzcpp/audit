@@ -19,7 +19,7 @@ function stripComments(text) {
 
 test('air-runtime source has the expected module files and keeps LF line endings', () => {
   const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
-  assert.deepEqual(files, ['diagnostics.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs']);
+  assert.deepEqual(files, ['diagnostics.mjs', 'index.mjs', 'render-anomaly-probe.mjs', 'render-plan-kernel.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs']);
   for (const file of files) {
     const raw = readSource(file);
     assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
@@ -74,9 +74,35 @@ test('air-runtime source reuses air-contracts constants/helpers instead of redef
   assert.doesNotMatch(stripComments(diagnostics), /air-native/, 'engine tag must come from the contract constant');
   assert.match(scheduler, /export function createFrameScheduler/);
   assert.match(index, /export \* from '\.\/render-plan\.mjs'/);
+  assert.match(index, /export \* from '\.\/render-plan-kernel\.mjs'/);
   assert.match(index, /export \* from '\.\/diagnostics\.mjs'/);
   assert.match(index, /export \* from '\.\/scheduler\.mjs'/);
   assert.match(index, /export \* from '\.\/runtime\.mjs'/);
+});
+
+test('runtime.mjs stays decoupled from the render-plan kernel adapter and bridge (wx engine bundle graph)', () => {
+  const runtime = stripComments(readSource('runtime.mjs'));
+  const kernel = readSource('render-plan-kernel.mjs');
+  assert.doesNotMatch(
+    runtime,
+    /\bfrom\s*['"]\.\/render-plan-kernel\.mjs['"]/,
+    'runtime.mjs must not statically import render-plan-kernel.mjs (pulls adapter/bridge into the wx shared engine bundle)',
+  );
+  assert.doesNotMatch(
+    runtime,
+    /\bfrom\s*['"][^'"]*air-kernel-bridge[^'"]*['"]/,
+    'runtime.mjs must not import the air-kernel-bridge modules',
+  );
+  assert.doesNotMatch(
+    runtime,
+    /\bfrom\s*['"][^'"]*render-plan-bridge[^'"]*['"]/,
+    'runtime.mjs must not import the render-plan bridge module',
+  );
+  assert.match(runtime, /export class RuntimeRenderPlanKernelError/);
+  assert.match(runtime, /export function setRenderPlanKernel|setRenderPlanKernel,/);
+  assert.match(runtime, /renderPlanKernelResolver/);
+  assert.match(kernel, /from '\.\.\/air-kernel-bridge\/render-plan-bridge\.mjs'/);
+  assert.match(kernel, /export function resolveRuntimeRenderPlanKernel/);
 });
 
 test('air-runtime test files are pure Node with no third-party imports', () => {
