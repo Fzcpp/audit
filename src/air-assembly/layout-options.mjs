@@ -225,6 +225,9 @@ function isPlainObject(value) {
 // sets. Only `.has()` membership is ever read from them (no mutation), so
 // sharing one frozen set across hook instances cannot change behavior;
 // `TEXT_ALIGN_BY_ENUM`/`WHITE_SPACE_BY_ENUM` are read-only too (`.get()`).
+// M88: the same hoist covers the table-style keyword parser map and the
+// own-declaration prop alias table, previously rebuilt (Object.freeze
+// allocation) on every `createResolverLayoutHooks` call.
 const CSS_WIDE_KEYWORDS = new Set(['initial', 'inherit', 'unset', 'revert', 'revert-layer', 'auto']);
 const VERTICAL_ALIGN_KEYWORDS = new Set(['baseline', 'top', 'middle', 'bottom', 'text-top', 'text-bottom']);
 // Keyword sets mirror air-layout's normalizeFlexAlignValue /
@@ -262,6 +265,16 @@ const TYPOGRAPHY_DECL_PROPS = new Set([
 const TYPOGRAPHY_CASCADE_PROPS = new Set([
   ...TYPOGRAPHY_DECL_PROPS, 'word-wrap',
 ]);
+// M88: table-style keyword parsers + own-declaration prop alias, hoisted
+// from the `createResolverLayoutHooks` closure (built once per hooks
+// construction before). Frozen/read-only; only property reads occur.
+const TABLE_KEYWORD_PARSERS = Object.freeze({
+  tableLayout: parseTableLayout,
+  borderCollapse: parseBorderCollapse,
+  captionSide: parseCaptionSide,
+  emptyCells: parseEmptyCells,
+});
+const PROP_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
 
 function finite(value) {
   return typeof value === 'number' && Number.isFinite(value);
@@ -1326,12 +1339,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // same grammar the resolver applies before writing its side record); the
   // trailing `!important` tolerance stays for hand-built side entries, and
   // border-spacing tokens keep this adapter's lowercase normalization.
-  const TABLE_KEYWORD_PARSERS = Object.freeze({
-    tableLayout: parseTableLayout,
-    borderCollapse: parseBorderCollapse,
-    captionSide: parseCaptionSide,
-    emptyCells: parseEmptyCells,
-  });
+  // (TABLE_KEYWORD_PARSERS lives at module scope — see M88 hoist above.)
 
   function stripTrailingImportant(raw) {
     if (typeof raw !== 'string') return null;
@@ -2102,7 +2110,7 @@ export function createResolverLayoutHooks(resolver, options = {}) {
   // 2px (slot value), not 4px, whereas a child declaring its own
   // `0.1em` at font-size 40px (or `50%` which the resolver folds against
   // viewport width) must resolve against its own font-size.
-  const PROP_ALIASES = Object.freeze({ 'word-wrap': 'overflow-wrap' });
+  // (PROP_ALIASES lives at module scope — see M88 hoist above.)
 
   function normalizeOwnPropName(prop) {
     if (typeof prop !== 'string') return '';

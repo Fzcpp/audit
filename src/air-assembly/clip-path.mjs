@@ -402,8 +402,11 @@ function isInheritClipPath(clipPath) {
   if (!clipPath || typeof clipPath !== 'object' || Array.isArray(clipPath)) return false;
   const type = safeGet(clipPath, 'type');
   if (!type.ok || typeof type.value !== 'string') return false;
-  if (type.value.trim().toLowerCase() === 'inherit') return true;
-  if (type.value.trim().toLowerCase() !== 'keyword') return false;
+  // M88: one trim/lowercase fold serves both verdicts (previously the
+  // type string was folded twice per record probe).
+  const typeKeyword = type.value.trim().toLowerCase();
+  if (typeKeyword === 'inherit') return true;
+  if (typeKeyword !== 'keyword') return false;
   const value = safeGet(clipPath, 'value');
   return value.ok && typeof value.value === 'string' && value.value.trim().toLowerCase() === 'inherit';
 }

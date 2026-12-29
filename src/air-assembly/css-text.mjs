@@ -495,6 +495,19 @@ export function parseCssImport(preludeBody) {
 /** Split text at top-level delimiters (outside quotes, backslash escapes, parentheses, and brackets). */
 export function splitTopLevelCss(text, delimiter) {
   const src = String(text == null ? '' : text);
+  // M88: delimiter-free fast path. When the delimiter never occurs at the
+  // top level the historical scan still returns the whole string as the
+  // sole part — but its unconditional final `src.slice(start)` duplicates
+  // the string, and every caller that immediately trims/maps the parts
+  // (declaration parsing, media combining, selector validation) pays that
+  // copy per block. `indexOf` finds the first occurrence; when the scan
+  // would never split, the source itself is the single part. The probe
+  // only short-circuits the no-split outcome: any delimiter present still
+  // runs the full quote/escape/paren/bracket-aware scan verbatim, so
+  // protected delimiters (quoted, escaped, nested) split identically.
+  if (typeof delimiter === 'string' && delimiter.length === 1 && src.indexOf(delimiter) < 0) {
+    return [src];
+  }
   const parts = [];
   let start = 0;
   let quote = null;
