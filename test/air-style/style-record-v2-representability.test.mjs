@@ -34,6 +34,10 @@ import {
   writeStyleU32,
 } from '../../src/air-contracts/style-contract.mjs';
 import {
+  STYLE_RECORD_V2_SCHEMA_REV_V1,
+  STYLE_V2_REV1_DISPLAY_OVERRIDE,
+  STYLE_V2_REV1_RESERVED_WORDS,
+  STYLE_V2_REV1_WORD,
   STYLE_V2_UNIT,
   STYLE_V2_WORD,
   encodeStyleRecordV2,
@@ -587,7 +591,18 @@ test('paint enum words 86/87/88/107 carry the frozen legacy enum codes', () => {
   assert.equal(plainWords[87], VISIBILITY.VISIBLE);
   assert.equal(plainWords[88], POINTER_EVENTS.AUTO);
   assert.equal(plainWords[107], TEXT_TRANSFORM.NONE);
-  for (let word = 120; word < 128; word += 1) assert.equal(words[word], 0, `reserved word ${word} stays 0`);
+  // Default emission is schema rev 1: displayOverride from the display
+  // keyword, unset textOverflow / verticalAlign / transform flags, fontChainId 0.
+  assert.equal(words[STYLE_V2_WORD.SCHEMA_REV], STYLE_RECORD_V2_SCHEMA_REV_V1);
+  assert.equal(words[STYLE_V2_REV1_WORD.DISPLAY_OVERRIDE], STYLE_V2_REV1_DISPLAY_OVERRIDE.block);
+  assert.equal(words[STYLE_V2_REV1_WORD.TEXT_OVERFLOW], 0);
+  assert.equal(words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_UNIT], 0);
+  assert.equal(words[STYLE_V2_REV1_WORD.VERTICAL_ALIGN_VALUE], 0);
+  assert.equal(words[STYLE_V2_REV1_WORD.FONT_CHAIN_ID], 0);
+  assert.equal(words[STYLE_V2_REV1_WORD.TRANSFORM_PCT_FLAGS], 0);
+  for (const word of STYLE_V2_REV1_RESERVED_WORDS) {
+    assert.equal(words[word], 0, `rev1 reserved word ${word} stays 0`);
+  }
 
   // The pure layout encoder keeps words 86..127 zero; only the emitter layers paint words.
   const plainEncoded = encodeStyleRecordV2({ display: 'flex', width: 10 });

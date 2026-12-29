@@ -5436,8 +5436,8 @@ function nodePseudoKeyFast(pseudoStates, node, ctx) {
 // shape `buildStyleRecordV2FromResolved` reads (the same objects the
 // public side getters return), then emit its 128-word StyleRecord v2 into
 // the resolver's typed side-tables container. Runs exactly once per
-// computed entry — cache hits reuse the words. A rev-0-unrepresentable
-// computed style yields null words plus the emitter error on the entry;
+// computed entry — cache hits reuse the words. An unrepresentable computed
+// style yields null words plus the emitter error on the entry;
 // it never fails the v1 resolve.
 function emitEntryStyleRecordV2(resolver, entry, viewport) {
   const record = entry.record;
@@ -5490,6 +5490,8 @@ function emitEntryStyleRecordV2(resolver, entry, viewport) {
     fontSize: entry.fontSize,
     rootFontSize: entry.rootFontSizeForChildren,
     background,
+    textOverflow: effective && typeof effective.get === 'function' ? effective.get('text-overflow') : undefined,
+    verticalAlign: effective && typeof effective.get === 'function' ? effective.get('vertical-align') : undefined,
     viewport,
   };
   try {
@@ -7378,7 +7380,7 @@ export class StyleResolver {
    * recomputes the cascade or re-emits. Ref words 108..119 address rows in
    * `getStyleRecordV2SideTables()` (this resolver's typed side tables).
    * Returns null when the node is unresolved / not an element / the
-   * pseudo-element is malformed or not resolved, or when the rev-0 emitter
+   * pseudo-element is malformed or not resolved, or when the v2 emitter
    * cannot represent this node's computed style (see
    * `getStyleRecordV2Error`); the legacy 80-word record and side getters
    * stay available in that case.
@@ -7396,7 +7398,7 @@ export class StyleResolver {
    * Read the emitter failure recorded for a resolved node (or its resolved
    * pseudo-element), or null when its v2 record emitted successfully /
    * the node is unresolved. Lets Phase C/D consumers distinguish
-   * "not resolved yet" from "resolved but rev-0 unrepresentable".
+   * "not resolved yet" from "resolved but v2-unrepresentable".
    *
    * @param {object} node
    * @param {string} [pseudoElement]
@@ -7780,7 +7782,7 @@ export class StyleResolver {
    * `env` / `media` duck-types carry pointer/hover/any/aspect state
    * for media evaluation (viewport fields win; M848).
    * @returns {{styles: Map<object, object>, stylesV2: Map<object, Uint32Array|null>, sideTables: object, sideTablesV2: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
-   * `stylesV2` mirrors `styles` node-for-node (null where the rev-0 emitter
+   * `stylesV2` mirrors `styles` node-for-node (null where the v2 emitter
    * cannot represent the node — see `getStyleRecordV2Error`);
    * `sideTablesV2` is the resolver's typed side-table container addressed
    * by those records' ref words 108..119.
