@@ -44,7 +44,22 @@
  *     remaining mismatch throws so the caller rebuilds through full `set_tree`.
  *     Global header / side-table changes and pseudo-active passes keep the
  *     all-rows dirty submission (full recompute on the delta path).
- *   - Text: each text node gets a staged text run built from the host
+ *   - Text (M192 FontAsset path, default when FAF1 bytes are supplied): FAF1
+ *     FontAssets from the assembly font engine (`getFontAssetSources()`) or a
+ *     per-call `fontAssets` option are registered through
+ *     `air_layout_register_font_asset` (ids 1..N, Header.font_asset_id = the
+ *     primary/first asset). Each text run selects its asset by requested CSS
+ *     family (family-bound entries first, then the primary/default asset) and
+ *     is staged with `font_asset_id` + UTF-8 text only; the kernel's
+ *     `font_run_bridge` computes advances, same-face kern, ascent/descent,
+ *     natural line height and explicit line-height boxes from the FontChain
+ *     (no JS per-char scaling / 0.5em / 1.2em / 0.8-0.2 strut heuristics).
+ *     Runs whose asset cannot be resolved (no asset, family/glyph not covered,
+ *     text-transform != none) use the `measureTextRun({ text, style, record })`
+ *     fallback below, and a kernel font error retries the whole pass once on
+ *     that fallback.
+ *   - Text (measureTextRun fallback when no FontAsset is registered): each text
+ *     node gets a staged text run built from the host
  *     `measureTextRun({ text, style, record })` hook: total width/height from
  *     the full run, per-code-point advances from single-char sentinel probes
  *     scaled to the measured run width, and metrics derived from the measured
@@ -112,6 +127,12 @@ import {
   readStyleI32,
   readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import {
+  advanceForCodePoint,
+  codePointInIntervals,
+  decodeFontAsset,
+  encodeFontAsset,
+} from '../air-font/font-asset.mjs';
 
 export const RUST_LAYOUT_SOURCE = 'wasm';
 export const RUST_LAYOUT_ENGINE_NAME = 'air-layout';
@@ -158,6 +179,93 @@ const NONE_TEXT_RUN = 0xffffffff;
 const FONT_ASSET_NONE = 0xffffffff;
 const NONE_EXTERNAL = 0xffffffff;
 const F32_NAN_BITS = 0x7fc00000;
+
+// M192: FontAsset kernel errors that fall back to the measureTextRun JS path
+// (missing glyph / missing or undecodable asset / unsupported font-run spec).
+const FONT_ASSET_FALLBACK_STATUSES = new Set([21, 22, 23, 24, 25, 26, 39]);
+
+function normalizeFontFamilyKey(value) {
+  if (typeof value !== 'string') return '';
+  return value.trim().replace(/^['"]|['"]$/g, '').trim().toLowerCase();
+}
+
+// Comma-separated CSS family list / array -> trimmed family names.
+function parseFontFamilyNames(raw) {
+  if (Array.isArray(raw)) {
+    const names = [];
+    for (let i = 0; i < raw.length; i += 1) {
+      if (typeof raw[i] === 'string' && raw[i].trim() !== '') names.push(raw[i].trim());
+    }
+    return names;
+  }
+  if (typeof raw !== 'string') return [];
+  const names = [];
+  let current = '';
+  let quote = null;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      else current += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === ',') {
+      const trimmed = current.trim();
+      if (trimmed) names.push(trimmed);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  const last = current.trim();
+  if (last) names.push(last);
+  return names;
+}
+
+// Mirrors the Rust FontChain single-face coverage rule: an advance table entry
+// plus, when coverage intervals are baked, membership in them.
+function fontAssetCoversCodePoint(asset, cp) {
+  if (!asset || !Number.isInteger(cp)) return false;
+  const advance = advanceForCodePoint(asset, cp);
+  if (typeof advance !== 'number' || !Number.isFinite(advance)) return false;
+  const coverage = asset.coverageIntervals;
+  if (Array.isArray(coverage) && coverage.length > 0 && !codePointInIntervals(coverage, cp)) return false;
+  return true;
+}
+
+// Conservative coverage probe mirroring font_run_bridge whitespace handling:
+// hard breaks never query the chain, tabs use the space advance, collapsed
+// whitespace needs U+0020. Any uncovered code point -> JS measureTextRun path.
+function fontAssetCoversText(asset, text, whiteSpaceKeyword) {
+  if (!asset || typeof text !== 'string') return false;
+  const kw = typeof whiteSpaceKeyword === 'string' ? whiteSpaceKeyword : 'normal';
+  const preserveSpaces = kw === 'pre' || kw === 'pre-wrap' || kw === 'break-spaces';
+  const preservesBreaks = preserveSpaces || kw === 'pre-line';
+  let needSpace = false;
+  const chars = Array.from(text);
+  for (let i = 0; i < chars.length; i += 1) {
+    const cp = chars[i].codePointAt(0);
+    if (cp === 0x0A || cp === 0x0D) {
+      if (!preservesBreaks) needSpace = true;
+      continue;
+    }
+    if (cp === 0x2028 || cp === 0x2029) continue;
+    if (cp === 0x09) {
+      // Pre/PreWrap tab = space advance * tab-size; other modes fold to space.
+      needSpace = true;
+      continue;
+    }
+    if (cp === 0x0B || cp === 0x0C || cp === 0x85) {
+      if (preserveSpaces) continue;
+      needSpace = true;
+      continue;
+    }
+    if (!fontAssetCoversCodePoint(asset, cp)) return false;
+  }
+  if (needSpace && !fontAssetCoversCodePoint(asset, 0x20)) return false;
+  return true;
+}
 
 const NODE_HAS_TEXT = 1 << 0;
 const NODE_DISPLAY_NONE = 1 << 1;
@@ -3390,6 +3498,7 @@ export function createRustLayout(options = {}) {
   let lastSubmission = null;
   let lastOutputSnapshot = null;
   let disposed = false;
+  let activeFontAssetAttempt = false;
   const stats = { nodeCount: 0, measuredTextNodes: 0, layoutPasses: 0 };
 
   function validateWasmBinding(binding) {
@@ -3466,6 +3575,252 @@ export function createRustLayout(options = {}) {
     sessionHandle = 0;
     lastSubmission = null;
     lastOutputSnapshot = null;
+    sessionFontAssetSig = '';
+    sessionFontAssetIds.clear();
+    sessionFontAssetAssets = null;
+  }
+
+  // ---- M192: FontAsset registration (`air_layout_register_font_asset`) ------
+  // Per-session FontAsset registry: ids are 1..N in declaration order; the
+  // primary entry (or the first entry) is the Header.font_asset_id default and
+  // family-bound entries are selected per text run by the requested CSS family
+  // list. Registration stages FAF1 bytes through the shared Layout slot, so it
+  // runs before the main input arena is written.
+  const fontAssetBytesTokens = new WeakMap();
+  const fontAssetDecodeCache = new WeakMap();
+  let sessionFontAssetSig = '';
+  const sessionFontAssetIds = new Map();
+  let sessionFontAssetAssets = null;
+
+  function fontAssetBytesToken(bytes) {
+    let token = fontAssetBytesTokens.get(bytes);
+    if (token === undefined) {
+      let hash = 0x811c9dc5;
+      for (let i = 0; i < bytes.length; i += 1) {
+        hash ^= bytes[i];
+        hash = Math.imul(hash, 0x01000193);
+      }
+      token = `${bytes.byteLength}:${hash >>> 0}`;
+      fontAssetBytesTokens.set(bytes, token);
+    }
+    return token;
+  }
+
+  function toFontAssetBytes(value) {
+    if (value instanceof Uint8Array) return value;
+    if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (typeof ArrayBuffer !== 'undefined' && typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(value)) {
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    return null;
+  }
+
+  function normalizeFontAssetSources(raw) {
+    if (raw === undefined || raw === null) return [];
+    const out = [];
+    const add = (value, familyHint) => {
+      if (value === undefined || value === null) return;
+      let family = typeof familyHint === 'string' && familyHint.trim() !== '' ? familyHint.trim() : null;
+      let primary = false;
+      let input = value;
+      if (input && typeof input === 'object' && !Array.isArray(input) && toFontAssetBytes(input) === null) {
+        primary = input.primary === true;
+        if (input.codePoints === undefined && input.advances === undefined && input.advancesUnits === undefined
+          && (input.bytes !== undefined || input.asset !== undefined || input.fontAsset !== undefined)) {
+          const inner = input.bytes !== undefined ? input.bytes
+            : (input.asset !== undefined ? input.asset : input.fontAsset);
+          if (!family) {
+            const f = input.family !== undefined ? input.family : input.fontFamily;
+            if (typeof f === 'string' && f.trim() !== '') family = f.trim();
+          }
+          input = inner;
+        } else if (!family) {
+          const f = input.family !== undefined ? input.family : input.fontFamily;
+          if (typeof f === 'string' && f.trim() !== '') family = f.trim();
+        }
+      }
+      let bytes = toFontAssetBytes(input);
+      if (bytes === null) {
+        try {
+          bytes = encodeFontAsset(input);
+        } catch (_encodeError) {
+          bytes = null;
+        }
+      }
+      if (!bytes || bytes.byteLength === 0) return;
+      let decoded = fontAssetDecodeCache.get(bytes);
+      if (decoded === undefined) {
+        try { decoded = decodeFontAsset(bytes); } catch (_decodeError) { decoded = null; }
+        fontAssetDecodeCache.set(bytes, decoded);
+      }
+      if (!decoded) return;
+      out.push({
+        family,
+        familyKey: family ? normalizeFontFamilyKey(family) : '',
+        primary,
+        bytes,
+        decoded,
+      });
+    };
+    const isAssetValue = (value) => value !== null && typeof value === 'object'
+      && (value.codePoints !== undefined || value.advances !== undefined || value.advancesUnits !== undefined);
+    const isDescriptor = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
+      && toFontAssetBytes(value) === null
+      && (value.bytes !== undefined || value.asset !== undefined || value.fontAsset !== undefined);
+    if (Array.isArray(raw)) {
+      for (let i = 0; i < raw.length; i += 1) add(raw[i], null);
+    } else if (typeof Map !== 'undefined' && raw instanceof Map) {
+      for (const [family, value] of raw) add(value, typeof family === 'string' ? family : null);
+    } else if (toFontAssetBytes(raw) !== null || isAssetValue(raw) || isDescriptor(raw)) {
+      add(raw, null);
+    } else if (raw && typeof raw === 'object') {
+      const keys = Object.keys(raw);
+      for (let i = 0; i < keys.length; i += 1) add(raw[keys[i]], keys[i]);
+    }
+    return out;
+  }
+
+  function buildFontAssetPlan(env) {
+    const co = env && env.co ? env.co : {};
+    let raw = safeGet(co, 'fontAssets');
+    if (raw === undefined || raw === null) raw = safeGet(opts, 'fontAssets');
+    if (raw === undefined || raw === null) {
+      const getter = typeof safeGet(co, 'getFontAssets') === 'function'
+        ? safeGet(co, 'getFontAssets')
+        : (typeof safeGet(opts, 'getFontAssets') === 'function' ? safeGet(opts, 'getFontAssets') : null);
+      if (getter) {
+        try { raw = getter(); } catch (_getterError) { raw = null; }
+      }
+    }
+    if (raw === undefined || raw === null) {
+      raw = safeGet(co, 'fontAsset');
+      if (raw === undefined || raw === null) raw = safeGet(opts, 'fontAsset');
+    }
+    const assets = normalizeFontAssetSources(raw);
+    if (assets.length === 0) return null;
+    const byFamily = new Map();
+    let defaultAsset = null;
+    for (let i = 0; i < assets.length; i += 1) {
+      const asset = assets[i];
+      asset.id = i + 1;
+      if (asset.primary && !defaultAsset) defaultAsset = asset;
+      if (asset.familyKey && !byFamily.has(asset.familyKey)) byFamily.set(asset.familyKey, asset);
+    }
+    if (!defaultAsset) defaultAsset = assets[0];
+    let sig = '';
+    for (let i = 0; i < assets.length; i += 1) {
+      const asset = assets[i];
+      sig += `${asset.id}:${asset.familyKey}:${fontAssetBytesToken(asset.bytes)}|`;
+    }
+    return {
+      assets,
+      byFamily,
+      defaultAsset,
+      defaultId: defaultAsset.id,
+      sig,
+      activeIds: new Set(assets.map((asset) => asset.id)),
+    };
+  }
+
+  function registerFontAssetBytes(api, handle, id, bytes) {
+    try {
+      const basePtr = stageInputArena(api, Math.max(1, bytes.byteLength) + 64);
+      const mem = new Uint8Array(api.memory.buffer);
+      mem.set(bytes, basePtr);
+      const status = api.air_layout_register_font_asset(handle, id, basePtr, bytes.byteLength) >>> 0;
+      return status === 0;
+    } catch (_registerError) {
+      return false;
+    }
+  }
+
+  // Exact session/asset-set equality: signature (length+FNV token) first, then
+  // byte-for-byte compare when the caller handed fresh Uint8Array copies so a
+  // hash collision can never reuse a session registered with different bytes.
+  function fontAssetPlanMatchesSession(plan) {
+    const planSig = plan ? plan.sig : '';
+    if (sessionFontAssetSig !== planSig) return false;
+    if (!plan) return true;
+    const prev = sessionFontAssetAssets;
+    if (!prev || prev.length !== plan.assets.length) return false;
+    for (let i = 0; i < prev.length; i += 1) {
+      const a = prev[i];
+      const b = plan.assets[i];
+      if (a.id !== b.id || a.familyKey !== b.familyKey || a.bytes.byteLength !== b.bytes.byteLength) return false;
+      if (a.bytes !== b.bytes) {
+        for (let j = 0; j < a.bytes.length; j += 1) {
+          if (a.bytes[j] !== b.bytes[j]) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  function syncSessionFontAssets(api, handle, plan) {
+    if (!plan) return;
+    if (!fontAssetPlanMatchesSession(plan)) {
+      sessionFontAssetIds.clear();
+      const active = new Set();
+      for (let i = 0; i < plan.assets.length; i += 1) {
+        const asset = plan.assets[i];
+        if (!registerFontAssetBytes(api, handle, asset.id, asset.bytes)) {
+          throw new RustLayoutError(
+            `rust-layout: air_layout_register_font_asset failed for font_asset_id ${asset.id}`,
+            'AIR_LAYOUT_FONT_ASSET_REGISTER',
+            { stage: 'font-asset', fontAssetId: asset.id },
+          );
+        }
+        sessionFontAssetIds.set(asset.id, asset);
+        active.add(asset.id);
+      }
+      sessionFontAssetSig = plan.sig;
+      sessionFontAssetAssets = plan.assets.slice();
+      plan.activeIds = active;
+      return;
+    }
+    plan.activeIds = new Set(sessionFontAssetIds.keys());
+  }
+
+  function requestedFontFamilyNames(env, info, node) {
+    if (env && typeof env.resolveFontFamilyList === 'function') {
+      try {
+        const hooked = env.resolveFontFamilyList(info ? info.snapshot : null, info ? info.record : null, node);
+        const names = parseFontFamilyNames(hooked);
+        if (names.length > 0) return names;
+      } catch (_familyHookError) { /* fall through to style fields */ }
+    }
+    const sources = [info ? info.snapshot : null, info ? info.record : null, node];
+    for (let i = 0; i < sources.length; i += 1) {
+      const src = sources[i];
+      if (!src || typeof src !== 'object') continue;
+      let raw = src.fontFamilyList;
+      if (raw === undefined || raw === null) raw = src.fontFamilyCss;
+      if (raw === undefined || raw === null) raw = src.fontFamily;
+      const names = parseFontFamilyNames(raw);
+      if (names.length > 0) return names;
+    }
+    return [];
+  }
+
+  function selectFontAssetForRun(plan, env, info, node, text) {
+    if (!plan || !plan.activeIds || plan.activeIds.size === 0) return null;
+    if (typeof text !== 'string' || text === '') return null;
+    const snapshot = info && info.snapshot ? info.snapshot : null;
+    const transformKw = snapshot ? snapshot.textTransformKeyword : 'none';
+    if (typeof transformKw === 'string' && transformKw !== 'none') return null;
+    const names = requestedFontFamilyNames(env, info, node);
+    let chosen = null;
+    for (let i = 0; i < names.length; i += 1) {
+      const key = normalizeFontFamilyKey(names[i]);
+      if (!key) continue;
+      const match = plan.byFamily.get(key);
+      if (match && plan.activeIds.has(match.id)) { chosen = match; break; }
+    }
+    if (!chosen) chosen = plan.defaultAsset;
+    if (!chosen || !plan.activeIds.has(chosen.id)) return null;
+    const wsKw = snapshot ? snapshot.whiteSpaceKeyword : 'normal';
+    if (!fontAssetCoversText(chosen.decoded, text, wsKw)) return null;
+    return chosen;
   }
 
   // ---- persistent session delta support -----------------------------------
@@ -3479,7 +3834,10 @@ export function createRustLayout(options = {}) {
 
   function headerSame(a, b) {
     if (!a || !b) return false;
-    return f32Same(a.width, b.width)
+    const aFontId = a.fontAssetId === undefined ? FONT_ASSET_NONE : a.fontAssetId;
+    const bFontId = b.fontAssetId === undefined ? FONT_ASSET_NONE : b.fontAssetId;
+    return aFontId === bFontId
+      && f32Same(a.width, b.width)
       && f32Same(a.height, b.height)
       && f32Same(a.scrollX, b.scrollX)
       && f32Same(a.scrollY, b.scrollY)
@@ -3646,9 +4004,12 @@ export function createRustLayout(options = {}) {
   function runSame(a, b) {
     if (a === b) return true;
     if (!a || !b) return false;
-    return a.text === b.text
-      && f32Same(a.fontSize, b.fontSize)
-      && f32Same(a.ascent, b.ascent)
+    const aFontId = a.fontAssetId === undefined ? FONT_ASSET_NONE : a.fontAssetId;
+    const bFontId = b.fontAssetId === undefined ? FONT_ASSET_NONE : b.fontAssetId;
+    if (aFontId !== bFontId) return false;
+    if (a.text !== b.text || !f32Same(a.fontSize, b.fontSize)) return false;
+    if (aFontId !== FONT_ASSET_NONE) return true;
+    return f32Same(a.ascent, b.ascent)
       && f32Same(a.descent, b.descent)
       && f32Same(a.normalLineHeight, b.normalLineHeight)
       && f32Same(a.lineAscent, b.lineAscent)
@@ -3790,7 +4151,8 @@ export function createRustLayout(options = {}) {
     for (let i = 0; i < runUpdates.length; i += 1) {
       const run = state.runs[runUpdates[i]];
       runBytesOffs[i] = reserve(Math.max(1, run.fontBytes), 1);
-      runAdvOffs[i] = reserve(Math.max(4, run.advances.length * 4), 4);
+      const advCount = run.advances ? run.advances.length : 0;
+      runAdvOffs[i] = reserve(Math.max(4, advCount * 4), 4);
     }
     const sideOff = sideChanged && state.sideTableWords.length > 0
       ? reserve(state.sideTableWords.length * 4, 4)
@@ -3823,7 +4185,7 @@ export function createRustLayout(options = {}) {
     dv.setUint32(headerPtr + 20, state.nodeCount, true);
     dv.setUint32(headerPtr + 24, state.styleCount, true);
     dv.setUint32(headerPtr + 28, state.textRunCount, true);
-    dv.setUint32(headerPtr + 32, FONT_ASSET_NONE, true);
+    dv.setUint32(headerPtr + 32, header.fontAssetId === undefined ? FONT_ASSET_NONE : header.fontAssetId, true);
     dv.setFloat32(headerPtr + 36, header.scrollX, true);
     dv.setFloat32(headerPtr + 40, header.scrollY, true);
     dv.setFloat32(headerPtr + 44, header.dpr, true);
@@ -3857,26 +4219,30 @@ export function createRustLayout(options = {}) {
       const desc = abs(runDescBaseOff) + i * TEXT_DESC_BYTES;
       const bytesPtr = abs(runBytesOffs[i]);
       const advPtr = abs(runAdvOffs[i]);
+      const fontAssetId = run.fontAssetId === undefined ? FONT_ASSET_NONE : run.fontAssetId;
+      const usesFontAsset = fontAssetId !== FONT_ASSET_NONE;
       dv.setUint32(desc + 0, runUpdates[i] >>> 0, true);
       dv.setUint32(desc + 4, 0, true);
       dv.setUint32(desc + 8, bytesPtr, true);
       dv.setUint32(desc + 12, run.fontBytes, true);
-      dv.setUint32(desc + 16, FONT_ASSET_NONE, true);
+      dv.setUint32(desc + 16, usesFontAsset ? fontAssetId : FONT_ASSET_NONE, true);
       dv.setUint32(desc + 20, f32Bits(run.fontSize), true);
       dv.setUint32(desc + 24, 1, true);
-      dv.setUint32(desc + 28, advPtr, true);
-      dv.setUint32(desc + 32, run.advances.length, true);
-      dv.setUint32(desc + 36, 1, true);
-      dv.setFloat32(desc + 40, run.ascent, true);
-      dv.setFloat32(desc + 44, run.descent, true);
-      dv.setFloat32(desc + 48, run.normalLineHeight, true);
-      dv.setFloat32(desc + 52, run.lineAscent, true);
-      dv.setFloat32(desc + 56, run.lineBoxHeight, true);
+      dv.setUint32(desc + 28, usesFontAsset ? 0 : advPtr, true);
+      dv.setUint32(desc + 32, usesFontAsset ? 0 : run.advances.length, true);
+      dv.setUint32(desc + 36, usesFontAsset ? 0 : 1, true);
+      dv.setFloat32(desc + 40, usesFontAsset ? 0 : run.ascent, true);
+      dv.setFloat32(desc + 44, usesFontAsset ? 0 : run.descent, true);
+      dv.setFloat32(desc + 48, usesFontAsset ? 0 : run.normalLineHeight, true);
+      dv.setFloat32(desc + 52, usesFontAsset ? 0 : run.lineAscent, true);
+      dv.setFloat32(desc + 56, usesFontAsset ? 0 : run.lineBoxHeight, true);
       dv.setUint32(desc + 60, F32_NAN_BITS, true);
-      dv.setFloat32(desc + 64, run.xHeight, true);
+      dv.setFloat32(desc + 64, usesFontAsset ? 0 : run.xHeight, true);
       dv.setUint32(desc + 68, 0, true);
       writeUtf8(rawBytes, bytesPtr, run.text);
-      for (let j = 0; j < run.advances.length; j += 1) dv.setFloat32(advPtr + j * 4, run.advances[j], true);
+      if (!usesFontAsset) {
+        for (let j = 0; j < run.advances.length; j += 1) dv.setFloat32(advPtr + j * 4, run.advances[j], true);
+      }
     }
     if (sideOff) {
       const sidePtr = abs(sideOff);
@@ -3993,6 +4359,7 @@ export function createRustLayout(options = {}) {
         ? safeGet(co, 'styleRecordV2SideTables')
         : safeGet(opts, 'styleRecordV2SideTables'),
       measureTextRun: hook(co, 'measureTextRun'),
+      resolveFontFamilyList: hook(co, 'resolveFontFamilyList'),
       getMarginAuto: hook(co, 'getMarginAuto'),
       getVerticalAlign: hook(co, 'getVerticalAlign'),
       getAspectRatio: hook(co, 'getAspectRatio'),
@@ -4412,12 +4779,36 @@ export function createRustLayout(options = {}) {
       advances,
       fontBytes: utf8LengthOf(text),
       fontSize,
+      fontAssetId: FONT_ASSET_NONE,
       ascent,
       descent,
       normalLineHeight: height,
       lineAscent: ascent,
       lineBoxHeight: height,
       xHeight: fontSize * 0.5,
+    };
+  }
+
+  // M192: FontAsset text run. Advances / kern / ascent / descent / natural line
+  // height / explicit line-height line box all come from the Rust
+  // `font_run_bridge` FontChain path in the kernel (no JS per-char scaling,
+  // 0.5em/1.2em guesses or 0.8/0.2 strut). The descriptor carries only the
+  // UTF-8 text + font_asset_id; advances_ptr/metrics_present stay empty so the
+  // kernel materializes metrics from the registered FAF1 FontAsset.
+  function buildFontAssetRun(text, style, fontAssetId) {
+    const fontSize = style && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+    return {
+      text,
+      advances: null,
+      fontBytes: utf8LengthOf(text),
+      fontSize,
+      fontAssetId,
+      ascent: 0,
+      descent: 0,
+      normalLineHeight: 0,
+      lineAscent: 0,
+      lineBoxHeight: 0,
+      xHeight: 0,
     };
   }
 
@@ -4555,7 +4946,7 @@ export function createRustLayout(options = {}) {
 
   // ---- main layout pass ---------------------------------------------------
 
-  function layoutTree(rootNode, callOptions = {}) {
+  function layoutTreeInternal(rootNode, callOptions = {}, passInternal = null) {
     if (disposed) {
       throw new RustLayoutError('rust-layout: layout engine has been disposed', 'AIR_LAYOUT_DISPOSED', { stage: 'layout' });
     }
@@ -4566,6 +4957,11 @@ export function createRustLayout(options = {}) {
     const vp = resolveViewport(callOptions);
     const env = buildEnv(callOptions);
     env.styleRecordV2SideTables = resolveV2SideTables(env);
+    activeFontAssetAttempt = false;
+    const disableFontAssets = Boolean(passInternal && passInternal.disableFontAssets);
+    const fontAssetPlan = !disableFontAssets && typeof api.air_layout_register_font_asset === 'function'
+      ? buildFontAssetPlan(env)
+      : null;
 
     // 1. Collect nodes in DFS preorder (same traversal + guards as the prior engine).
     const nodes = [];
@@ -5034,9 +5430,17 @@ export function createRustLayout(options = {}) {
             if (mode === 'clip' || mode === 'ellipsis') {
               let advance = null;
               if (mode === 'ellipsis') {
-                const measured = measureWidthOf('\u2026', info.snapshot, info.record, env.measureTextRun);
-                if (Number.isFinite(measured) && measured >= 0 && Number.isFinite(Math.fround(measured))) {
-                  advance = f32Bits(measured);
+                // M192: a FontAsset-driven row lets the kernel derive the
+                // ellipsis advance from its FontChain (`ellipsis_advance_for_run`)
+                // when the asset covers U+2026; JS measurement stays the fallback.
+                const ellipsisAsset = selectFontAssetForRun(fontAssetPlan, env, info, node, textOfRows[row]);
+                const rustProvidesEllipsis = ellipsisAsset !== null
+                  && fontAssetCoversCodePoint(ellipsisAsset.decoded, 0x2026);
+                if (!rustProvidesEllipsis) {
+                  const measured = measureWidthOf('\u2026', info.snapshot, info.record, env.measureTextRun);
+                  if (Number.isFinite(measured) && measured >= 0 && Number.isFinite(Math.fround(measured))) {
+                    advance = f32Bits(measured);
+                  }
                 }
               }
               const payload = textOverflowPayload(mode, advance);
@@ -5178,21 +5582,30 @@ export function createRustLayout(options = {}) {
     for (let row = 0; row < n; row += 1) {
       if (!isTextRows[row]) continue;
       const info = meta[row];
-      const run = buildTextRunInput(
-        textOfRows[row],
-        info.snapshot,
-        info.record,
-        env.measureTextRun,
-        charCache,
-        { measuredTextNodes: 0 },
-      );
+      const selectedAsset = selectFontAssetForRun(fontAssetPlan, env, info, nodes[row], textOfRows[row]);
+      let run;
+      if (selectedAsset) {
+        activeFontAssetAttempt = true;
+        run = buildFontAssetRun(textOfRows[row], info.snapshot, selectedAsset.id);
+      } else {
+        run = buildTextRunInput(
+          textOfRows[row],
+          info.snapshot,
+          info.record,
+          env.measureTextRun,
+          charCache,
+          { measuredTextNodes: 0 },
+        );
+      }
       measuredTextNodes += 1;
       run.row = row;
       rowRunId[row] = runs.length;
-      const textWords = meta[row].words.slice(0, STYLE_WORDS);
-      textWords[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
-      textWords[V2W.LINE_HEIGHT_VALUE] = f32Bits(run.normalLineHeight);
-      meta[row].words = textWords;
+      if (!selectedAsset) {
+        const textWords = meta[row].words.slice(0, STYLE_WORDS);
+        textWords[V2W.LINE_HEIGHT_KIND] = STYLE_V2_KIND.lineHeight.px;
+        textWords[V2W.LINE_HEIGHT_VALUE] = f32Bits(run.normalLineHeight);
+        meta[row].words = textWords;
+      }
       runs.push(run);
     }
 
@@ -5245,14 +5658,21 @@ export function createRustLayout(options = {}) {
             textRunId: NONE_TEXT_RUN,
           };
           if (spec.text !== '') {
-            const run = buildTextRunInput(
-              spec.text,
-              pseudoStyle.snapshot,
-              pseudoStyle.record,
-              env.measureTextRun,
-              charCache,
-              { measuredTextNodes: 0 },
-            );
+            const selectedAsset = selectFontAssetForRun(fontAssetPlan, env, pseudoStyle, originNode, spec.text);
+            let run;
+            if (selectedAsset) {
+              activeFontAssetAttempt = true;
+              run = buildFontAssetRun(spec.text, pseudoStyle.snapshot, selectedAsset.id);
+            } else {
+              run = buildTextRunInput(
+                spec.text,
+                pseudoStyle.snapshot,
+                pseudoStyle.record,
+                env.measureTextRun,
+                charCache,
+                { measuredTextNodes: 0 },
+              );
+            }
             measuredTextNodes += 1;
             pseudoEntry.textRunId = runs.length;
             runs.push(run);
@@ -5381,6 +5801,7 @@ export function createRustLayout(options = {}) {
       runs,
       sideTableWords,
     });
+    const headerFontAssetId = fontAssetPlan && fontAssetPlan.defaultAsset ? fontAssetPlan.defaultId : FONT_ASSET_NONE;
     submission.header = {
       width: vp.width,
       height: vp.height,
@@ -5388,9 +5809,16 @@ export function createRustLayout(options = {}) {
       scrollY: vp.scrollY,
       dpr: vp.dpr,
       rootFontSize,
+      fontAssetId: headerFontAssetId,
     };
     let handle = 0;
     let deltaApplied = false;
+    // M192: the session's registered FontAsset set must match this pass exactly
+    // (ids map to specific FAF1 bytes); any change rebuilds the session through
+    // the full set_tree path, which re-registers the assets first.
+    if (sessionHandle && !fontAssetPlanMatchesSession(fontAssetPlan)) {
+      releaseSession();
+    }
     if (lastSubmission && n > 0) {
       try {
         deltaApplied = tryApplyIncrementalDelta(api, submission, {
@@ -5400,6 +5828,7 @@ export function createRustLayout(options = {}) {
           scrollY: vp.scrollY,
           dpr: vp.dpr,
           rootFontSize,
+          fontAssetId: headerFontAssetId,
         });
         if (deltaApplied) handle = sessionHandle;
       } catch (_deltaError) {
@@ -5409,6 +5838,13 @@ export function createRustLayout(options = {}) {
       }
     }
     if (!deltaApplied) {
+    // M192: create the session and register FontAssets before staging the main
+    // input buffer — registration stages FAF1 bytes through the shared Layout
+    // slot, which resets the slot cursor and would overwrite written input.
+    if (fontAssetPlan) {
+      const preHandle = ensureSession(api);
+      syncSessionFontAssets(api, preHandle, fontAssetPlan);
+    }
 
     // 6. Scratch arena plan.
     const allocList = [];
@@ -5440,7 +5876,8 @@ export function createRustLayout(options = {}) {
     for (let r = 0; r < runs.length; r += 1) {
       runDescOffs[r] = reserve(TEXT_DESC_BYTES, 4);
       runBytesOffs[r] = reserve(Math.max(1, runs[r].fontBytes), 1);
-      runAdvancesOffs[r] = reserve(Math.max(4, runs[r].advances.length * 4), 4);
+      const advCount = runs[r].advances ? runs[r].advances.length : 0;
+      runAdvancesOffs[r] = reserve(Math.max(4, advCount * 4), 4);
     }
     const totalBytes = cursor;
     allocList.push(totalBytes);
@@ -5463,7 +5900,7 @@ export function createRustLayout(options = {}) {
     dv.setUint32(headerPtr + 20, n, true);
     dv.setUint32(headerPtr + 24, styleCount, true);
     dv.setUint32(headerPtr + 28, runs.length, true);
-    dv.setUint32(headerPtr + 32, FONT_ASSET_NONE, true);
+    dv.setUint32(headerPtr + 32, fontAssetPlan && fontAssetPlan.defaultAsset ? fontAssetPlan.defaultId : FONT_ASSET_NONE, true);
     dv.setFloat32(headerPtr + 36, vp.scrollX, true);
     dv.setFloat32(headerPtr + 40, vp.scrollY, true);
     dv.setFloat32(headerPtr + 44, vp.dpr, true);
@@ -5499,27 +5936,31 @@ export function createRustLayout(options = {}) {
       const desc = abs(runDescOffs[r]);
       const bytesPtr = abs(runBytesOffs[r]);
       const advPtr = abs(runAdvancesOffs[r]);
+      const fontAssetId = run.fontAssetId === undefined ? FONT_ASSET_NONE : run.fontAssetId;
+      const usesFontAsset = fontAssetId !== FONT_ASSET_NONE;
       dv.setUint32(desc + 0, r, true);
       dv.setUint32(desc + 4, 0, true);
       dv.setUint32(desc + 8, bytesPtr, true);
       dv.setUint32(desc + 12, run.fontBytes, true);
-      dv.setUint32(desc + 16, FONT_ASSET_NONE, true);
+      dv.setUint32(desc + 16, usesFontAsset ? fontAssetId : FONT_ASSET_NONE, true);
       dv.setUint32(desc + 20, f32Bits(run.fontSize), true);
       dv.setUint32(desc + 24, 1, true);
-      dv.setUint32(desc + 28, advPtr, true);
-      dv.setUint32(desc + 32, run.advances.length, true);
-      dv.setUint32(desc + 36, 1, true);
-      dv.setFloat32(desc + 40, run.ascent, true);
-      dv.setFloat32(desc + 44, run.descent, true);
-      dv.setFloat32(desc + 48, run.normalLineHeight, true);
-      dv.setFloat32(desc + 52, run.lineAscent, true);
-      dv.setFloat32(desc + 56, run.lineBoxHeight, true);
+      dv.setUint32(desc + 28, usesFontAsset ? 0 : advPtr, true);
+      dv.setUint32(desc + 32, usesFontAsset ? 0 : run.advances.length, true);
+      dv.setUint32(desc + 36, usesFontAsset ? 0 : 1, true);
+      dv.setFloat32(desc + 40, usesFontAsset ? 0 : run.ascent, true);
+      dv.setFloat32(desc + 44, usesFontAsset ? 0 : run.descent, true);
+      dv.setFloat32(desc + 48, usesFontAsset ? 0 : run.normalLineHeight, true);
+      dv.setFloat32(desc + 52, usesFontAsset ? 0 : run.lineAscent, true);
+      dv.setFloat32(desc + 56, usesFontAsset ? 0 : run.lineBoxHeight, true);
       dv.setUint32(desc + 60, F32_NAN_BITS, true);
-      dv.setFloat32(desc + 64, run.xHeight, true);
+      dv.setFloat32(desc + 64, usesFontAsset ? 0 : run.xHeight, true);
       dv.setUint32(desc + 68, 0, true);
       writeUtf8(rawBytes, bytesPtr, run.text);
-      for (let i = 0; i < run.advances.length; i += 1) {
-        dv.setFloat32(advPtr + i * 4, run.advances[i], true);
+      if (!usesFontAsset) {
+        for (let i = 0; i < run.advances.length; i += 1) {
+          dv.setFloat32(advPtr + i * 4, run.advances[i], true);
+        }
       }
     }
 
@@ -6057,6 +6498,28 @@ export function createRustLayout(options = {}) {
         layoutPasses: stats.layoutPasses,
       },
     };
+  }
+
+  // M192: FontAsset runs are the default when FAF1 bytes are supplied. If the
+  // kernel rejects a FontAsset-driven pass (missing glyph / unsupported font
+  // run spec / decode mismatch), rebuild once on the measureTextRun JS path so
+  // text still lays out; the fallback is per error, never a silent 0.5em guess.
+  function isFontAssetFallbackError(err) {
+    if (!err || typeof err !== 'object') return false;
+    if (err.code === 'AIR_LAYOUT_FONT_ASSET_REGISTER') return true;
+    const status = err.details && typeof err.details === 'object' ? err.details.status : undefined;
+    return typeof status === 'number' && FONT_ASSET_FALLBACK_STATUSES.has(status >>> 0);
+  }
+
+  function layoutTree(rootNode, callOptions = {}) {
+    try {
+      return layoutTreeInternal(rootNode, callOptions, null);
+    } catch (err) {
+      if (!activeFontAssetAttempt || !isFontAssetFallbackError(err)) throw err;
+      activeFontAssetAttempt = false;
+      releaseSession();
+      return layoutTreeInternal(rootNode, callOptions, { disableFontAssets: true });
+    }
   }
 
   function getStats() {

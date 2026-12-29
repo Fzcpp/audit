@@ -2401,6 +2401,19 @@ export function createAir1RuntimeAssembly(options = {}) {
       const callContext = buildLayoutCallContext(ctx, layoutHooks, userLayoutOptions, initialViewport, {
         pseudoEnabled,
       });
+      // M192: FontAsset bytes from the assembly font engine register with the Rust
+      // layout kernel for direct layoutEngine.layoutTree calls too (runtime passes
+      // the same sources per call; explicit caller/layoutOptions sources always win).
+      if (userLayoutOptions.fontAssets !== undefined || userLayoutOptions.fontAsset !== undefined) {
+        callContext.fontAssets = userLayoutOptions.fontAssets !== undefined
+          ? userLayoutOptions.fontAssets
+          : userLayoutOptions.fontAsset;
+      } else if (callContext.fontAssets === undefined && callContext.fontAsset === undefined
+        && typeof callContext.getFontAssets !== 'function'
+        && fontEngine && typeof fontEngine.getFontAssetSources === 'function') {
+        const fontAssetSources = fontEngine.getFontAssetSources();
+        if (fontAssetSources && fontAssetSources.length > 0) callContext.fontAssets = fontAssetSources;
+      }
       // M947: supply resolver transform side tables on every direct layoutTree
       // call so `TRANSFORM_REF` percentage records resolve (`resolvedTransform`).
       // Per-call `sideTables` / `getSideTables` win over `options.layoutOptions`,
