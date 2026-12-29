@@ -16,8 +16,7 @@
  *   - `runFinalFormGate(options, deps)` — async orchestrator over an injected
  *     `deps.runBrowserGateFn` (defaults to `runBrowserGate` from
  *     `./browser-gate.mjs`, which itself only calls the injected `driver`)
- *     and/or `deps.evaluateSampleGateFn` (defaults to `evaluateSampleGate`
- *     from `./sample-gate.mjs`). Browser tests inject fake drivers only.
+ *     and optional `deps.screenshotBytesFn`. Browser tests inject fake drivers only.
  *
  * Pixel hook (`pixel` check): when `originalBytes`/`airBytes` (or
  * `goldenPng`/`screenshotBytes`) are supplied, pixels are ALWAYS recomputed
@@ -49,6 +48,11 @@
  * it is merged into the `runBrowserGate` config under forced strict flags);
  * `evaluateFinalFormGate` rejects `browserGateConfig` on `config` so callers
  * pass explicit final-form options instead of assuming overrides apply.
+ * Whitelisted-but-unused slots are never silently ignored or shadowed:
+ * `sampleGateReport` and `options.probe` are rejected as unknown keys on
+ * `config`, simultaneous `sampleReport` + `report` fails `config`, and
+ * `runFinalFormGate` rejects unknown option keys before `runBrowserGateFn`
+ * is called.
  *
  * Pipeline mode policy: the final-form web pipeline reports
  * `diagnostics.mode === 'webgl2'` (or `report.mode === 'webgl2'`), and the
@@ -118,7 +122,6 @@ const INPUT_KEYS = Object.freeze([
   'expected',
   'recallThresholds',
   'browserGateReport',
-  'sampleGateReport',
   'extraReasons',
 ]);
 const OPTION_KEYS = Object.freeze([
@@ -137,7 +140,6 @@ const OPTION_KEYS = Object.freeze([
   'requireReady',
   'minFrameCount',
   'allowCanvasToDataUrl',
-  'probe',
 ]);
 
 function isPlainObject(v) {
@@ -604,8 +606,10 @@ function failClosedReport(message, checkIds = FINAL_FORM_GATE_CHECK_IDS) {
  * launches processes. `input` evidence sources (any combination; when both
  * `__audit` probe diagnostics and a sample runner report are supplied they
  * cross-check each other and conflicts fail closed):
- *   - `sampleReport` (or `report`): `air-sample-runner/1` report,
- *   - `probe`: `collectAirBrowserEvidenceInPage` result (carries `diagnostics`),
+ *   - `sampleReport` (or `report`; supplying both at once fails `config`
+ *     closed): `air-sample-runner/1` report,
+ *   - `probe` (`input.probe` only; `options.probe` fails `config` closed):
+ *     `collectAirBrowserEvidenceInPage` result (carries `diagnostics`),
  *   - `diagnostics` / `zeroDom` / `screenshot`: direct overrides (conflicts
  *     with report fields fail closed rather than mask),
  *   - `originalBytes` + `airBytes` (or `goldenPng` + `screenshotBytes`) for the
@@ -636,6 +640,9 @@ function evaluateFinalFormGateInner(input, options) {
   if (src.browserGateConfig !== undefined || opts.browserGateConfig !== undefined
     || own(src, 'browserGateConfig') || own(opts, 'browserGateConfig')) {
     configReasons.push('browserGateConfig is only supported by runFinalFormGate; pass explicit options (pixelThresholds, expectedRuns, recallThresholds, requireReady, requireRenderedRuns, minFrameCount, canvasId) to evaluateFinalFormGate');
+  }
+  if (own(src, 'sampleReport') && own(src, 'report')) {
+    configReasons.push('sampleReport and report are aliases for the same slot; supply only one (both supplied, fail-closed)');
   }
   if (src.allowCanvasToDataUrl !== undefined && opts.allowCanvasToDataUrl !== undefined
     && src.allowCanvasToDataUrl !== opts.allowCanvasToDataUrl) {
@@ -1177,13 +1184,13 @@ export function exitCodeForFinalFormGateReport(report) {
  *
  * Options: `{ driver, browserGateConfig, goldenPng, originalBytes, airBytes,
  * expectedRuns, recallThresholds, pixelThresholds, thresholds, tolerance,
- * modeExpect, canvasId, sampleReport, runBrowserGateArgs }`.
+ * tileSize, modeExpect, canvasId, sampleReport, probe, gameId }`.
  */
 const RUN_FINAL_FORM_OPTION_KEYS = Object.freeze([
   'driver', 'browserGateConfig', 'goldenPng', 'originalBytes', 'airBytes',
   'expectedRuns', 'expected', 'recallThresholds', 'pixelThresholds', 'thresholds',
   'tolerance', 'tileSize', 'modeExpect', 'canvasId', 'sampleReport', 'probe',
-  'gameId', 'runBrowserGateArgs',
+  'gameId',
 ]);
 
 export async function runFinalFormGate(options = {}, deps = {}) {
