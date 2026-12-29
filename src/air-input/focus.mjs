@@ -73,6 +73,11 @@ function tagNameOf(el) {
   return raw.toUpperCase();
 }
 
+// M56 round2: focus predicates recomputed tagNameOf (String+toUpperCase)
+// 2-4x per element. The *WithTag helpers below take the caller's
+// already-computed tag (tagNameOf(el)) so each element pays it once;
+// values are identical by construction.
+
 // 祖先链单次上溯的共享判定：合并 isInsideInert / isInsideHidden /
 // isDisabledFieldsetDescendant 三次独立 parentNode 遍历为一次。
 // 每项的短路语义与原三次遍历一致（任一命中即对应谓词为真）；
@@ -87,10 +92,12 @@ function ancestorBarFlags(el, needInert, needHidden, needFieldset) {
   while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
     if (!inert && needInert && isInertElement(cur)) inert = true;
     if (!hidden && needHidden && readAttr(cur, 'hidden') !== null) hidden = true;
-    if (needFieldset && cur !== el && !fieldsetBlocked
-      && tagNameOf(cur) === 'FIELDSET' && isDisabledElement(cur)
-      && !isInsideFieldsetFirstLegend(el, cur)) {
-      fieldsetBlocked = true;
+    if (needFieldset && cur !== el && !fieldsetBlocked) {
+      const curTag = tagNameOf(cur);
+      if (curTag === 'FIELDSET' && isDisabledElementWithTag(cur, curTag)
+        && !isInsideFieldsetFirstLegend(el, cur)) {
+        fieldsetBlocked = true;
+      }
     }
     if ((!needInert || inert) && (!needHidden || hidden) && (!needFieldset || fieldsetBlocked)) break;
     cur = cur.parentNode;
@@ -120,6 +127,17 @@ function isDisableableElement(el) {
 function isDisabledElement(el) {
   if (!el || typeof el !== 'object') return false;
   if (!isDisableableElement(el)) return false;
+  if (el.disabled === true) return true;
+  return readAttr(el, 'disabled') !== null;
+}
+
+// M56 round2: isDisabledElement with the caller's known tag — the tag
+// (and its toUpperCase) is computed once per element instead of once per
+// predicate. `knownTag` must be tagNameOf(el); DISABLEABLE_TAGS membership
+// is the only tag-dependent step, identical to isDisabledElement.
+function isDisabledElementWithTag(el, knownTag) {
+  if (!el || typeof el !== 'object') return false;
+  if (!DISABLEABLE_TAGS.has(knownTag)) return false;
   if (el.disabled === true) return true;
   return readAttr(el, 'disabled') !== null;
 }
@@ -167,12 +185,16 @@ export function firstSummaryChildOf(parent) {
 
 // summary 可聚焦性：非 details 父元素的孤立 summary 保持可聚焦（向后兼容，M662）；
 // details 直接子元素中仅第一个 summary 可聚焦，其余不可（open 与否无关）。
-function isFocusableSummary(el) {
-  if (tagNameOf(el) !== 'SUMMARY') return true;
+function isFocusableSummaryWithTag(el, knownTag) {
+  if (knownTag !== 'SUMMARY') return true;
   const parent = el.parentNode;
   if (!parent || typeof parent !== 'object' || parent.nodeType !== 1) return true;
   if (tagNameOf(parent) !== 'DETAILS') return true;
   return firstSummaryChildOf(parent) === el;
+}
+
+function isFocusableSummary(el) {
+  return isFocusableSummaryWithTag(el, tagNameOf(el));
 }
 
 function firstLegendChildOf(fieldset) {
@@ -200,11 +222,14 @@ function isInsideFieldsetFirstLegend(el, fieldset) {
 }
 
 // 共享判定：元素是否被任一 disabled fieldset 阻断（第一条 legend 子树例外，逐条 fieldset 独立评估）。
+// M56 round2: the tag is read once per ancestor into a local (it was
+// recomputed inside both the FIELDSET test and isDisabledElement).
 function isDisabledFieldsetDescendant(el) {
   let cur = el && typeof el === 'object' ? el.parentNode : null;
   let guard = 0;
   while (cur && typeof cur === 'object' && cur.nodeType === 1 && guard < 100000) {
-    if (tagNameOf(cur) === 'FIELDSET' && isDisabledElement(cur) && !isInsideFieldsetFirstLegend(el, cur)) {
+    const curTag = tagNameOf(cur);
+    if (curTag === 'FIELDSET' && isDisabledElementWithTag(cur, curTag) && !isInsideFieldsetFirstLegend(el, cur)) {
       return true;
     }
     cur = cur.parentNode;
@@ -213,14 +238,20 @@ function isDisabledFieldsetDescendant(el) {
   return false;
 }
 
+// M56 round2: kept for the exported predicate surface (internal callers
+// now pass their already-computed tag inline); semantics unchanged.
 function isFormControlTag(el) {
   const tag = tagNameOf(el);
   return tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
 }
 
-function inputTypeOf(el) {
-  if (tagNameOf(el) !== 'INPUT') return null;
+function inputTypeWithTag(el, knownTag) {
+  if (knownTag !== 'INPUT') return null;
   return String(readAttr(el, 'type') || el.type || 'text').trim().toLowerCase();
+}
+
+function inputTypeOf(el) {
+  return inputTypeWithTag(el, tagNameOf(el));
 }
 
 function buildFormByIdIfNeeded(root, positives, zeros) {
@@ -452,7 +483,7 @@ export function tabIndexAttribute(el) {
 export function isNaturallyFocusable(el) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
   const tag = tagNameOf(el);
-  if (tag === 'SUMMARY') return isFocusableSummary(el);
+  if (tag === 'SUMMARY') return isFocusableSummaryWithTag(el, tag);
   if (FOCUSABLE_TAGS.has(tag)) return true;
   if (tag === 'INPUT') {
     const type = String(readAttr(el, 'type') || el.type || 'text').trim().toLowerCase();
@@ -472,8 +503,9 @@ export function isNaturallyFocusable(el) {
  * @returns {number}
  */
 export function tabIndexOf(el) {
-  if (inputTypeOf(el) === 'hidden') return -1;
-  if (!isFocusableSummary(el)) return -1;
+  const tag = tagNameOf(el);
+  if (inputTypeWithTag(el, tag) === 'hidden') return -1;
+  if (!isFocusableSummaryWithTag(el, tag)) return -1;
   const attr = tabIndexAttribute(el);
   if (attr !== null) return attr;
   return isNaturallyFocusable(el) ? 0 : -1;
@@ -487,15 +519,16 @@ export function tabIndexOf(el) {
  */
 export function isFocusableElement(el, options = {}) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
-  if (inputTypeOf(el) === 'hidden') return false;
-  if (isDisabledElement(el)) return false;
+  const tag = tagNameOf(el);
+  if (inputTypeWithTag(el, tag) === 'hidden') return false;
+  if (isDisabledElementWithTag(el, tag)) return false;
   // inert/hidden/disabled-fieldset 三项祖先判定合并为一次上溯（语义与逐项短路一致）。
-  const needFieldset = isFormControlTag(el);
+  const needFieldset = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
   const flags = ancestorBarFlags(el, true, true, needFieldset);
   if (flags.inert) return false;
   if (needFieldset && flags.fieldsetBlocked) return false;
   if (flags.hidden) return false;
-  if (!isFocusableSummary(el)) return false;
+  if (!isFocusableSummaryWithTag(el, tag)) return false;
   if (typeof options.isExcluded === 'function') {
     let excluded = false;
     try {
@@ -516,14 +549,14 @@ export function isFocusableElement(el, options = {}) {
  */
 export function isActivatableElement(el) {
   if (!el || typeof el !== 'object' || el.nodeType !== 1) return false;
-  if (isDisabledElement(el)) return false;
-  const needFieldset = isFormControlTag(el);
+  const tag = tagNameOf(el);
+  if (isDisabledElementWithTag(el, tag)) return false;
+  const needFieldset = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
   const flags = ancestorBarFlags(el, true, true, needFieldset);
   if (flags.inert) return false;
   if (needFieldset && flags.fieldsetBlocked) return false;
   if (flags.hidden) return false;
-  if (!isFocusableSummary(el)) return false;
-  const tag = tagNameOf(el);
+  if (!isFocusableSummaryWithTag(el, tag)) return false;
   if (tag === 'BUTTON' || tag === 'SUMMARY') return true;
   if (tag === 'INPUT') {
     const type = String(readAttr(el, 'type') || el.type || 'text').trim().toLowerCase();
@@ -596,25 +629,30 @@ export function collectTabOrder(root, options = {}) {
       }
     }
     const tag = tagNameOf(node);
+    const nodeDisabled = isDisabledElementWithTag(node, tag);
     const nodeFieldsetDisabled = fieldsetDisabled
-      || (tag === 'FIELDSET' && isDisabledElement(node));
+      || (tag === 'FIELDSET' && nodeDisabled);
 
-    if (!excluded && !isDisabledElement(node)) {
+    if (!excluded && !nodeDisabled) {
       const isFormControl = tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA';
       const disabledByFieldset = nodeFieldsetDisabled && isFormControl
         && isDisabledFieldsetDescendant(node);
       if (!disabledByFieldset) {
         const attr = tabIndexAttribute(node);
+        // M56 round2: the input type was already resolved in the barred
+        // check below for INPUT nodes; reuse it for the natural probe
+        // instead of re-reading the `type` attribute.
+        const nodeInputType = tag === 'INPUT' ? inputTypeWithTag(node, tag) : null;
         // type=hidden 恒不可聚焦（即使带 tabindex）；第二个+ summary 不可聚焦（M662）。
-        const barred = inputTypeOf(node) === 'hidden' || !isFocusableSummary(node);
+        const barred = nodeInputType === 'hidden' || !isFocusableSummaryWithTag(node, tag);
         if (!barred) {
           // 天然可聚焦判定只在无 tabindex 时需要（多数候选走此路，省一次判定）；
           // 标签分支与 isNaturallyFocusable 同口径，含 summary/link/contenteditable。
           let natural = false;
           if (attr === null) {
-            if (tag === 'SUMMARY') natural = isFocusableSummary(node);
+            if (tag === 'SUMMARY') natural = isFocusableSummaryWithTag(node, tag);
             else if (FOCUSABLE_TAGS.has(tag)) natural = true;
-            else if (tag === 'INPUT') natural = inputTypeOf(node) !== 'hidden';
+            else if (tag === 'INPUT') natural = nodeInputType !== 'hidden';
             else if (tag === 'A' || tag === 'AREA') natural = readAttr(node, 'href') !== null;
             else {
               const editable = readAttr(node, 'contenteditable');

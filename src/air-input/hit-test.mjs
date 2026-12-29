@@ -85,6 +85,7 @@ import {
   DISPLAY, OVERFLOW, POSITION, POINTER_EVENTS, STYLE_STRIDE_U32, STYLE_U32, VISIBILITY,
   readStyleF32, readStyleI32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
+import { VStyleDeclaration } from '../air-vnode/style.mjs';
 import {
   compareStackKeys, intersectRects, normalizeLayoutBox,
 } from './geometry.mjs';
@@ -108,16 +109,38 @@ const EMPTY_STYLE_INFO = Object.freeze({
 // 与既有几何断言逐字一致（`Object.keys`/`deepEqual` 不见新键），但遍历
 // 内部可读出显式声明。`visibilityState`: 'hidden'|'visible'|null；
 // `pointerState`: 'none'|'auto'|null（null = 未声明，须按祖先继承）。
-const STATE_ACCESSOR_KEYS = ['visibilityState', 'pointerState', 'overflowClipX', 'overflowClipY', 'positionStr'];
+// M56 round2: each field is defined individually with a direct descriptor
+// literal (no loop + intermediate array) — defineProperty dominates the
+// VStyleDeclaration profile since every hit test runs it per element.
+// Per-field try/catch preserves the legacy failure mode exactly: a field
+// whose definition throws (frozen/sealed target) stays absent (reads as
+// undefined -> resolve* fallbacks apply), and later fields still install.
 function defineStateAccessors(obj, visibilityState, pointerState, overflowClipX, overflowClipY, positionStr) {
-  const values = [visibilityState, pointerState, overflowClipX, overflowClipY, positionStr];
-  for (let i = 0; i < STATE_ACCESSOR_KEYS.length; i += 1) {
-    try {
-      Object.defineProperty(obj, STATE_ACCESSOR_KEYS[i], {
-        enumerable: false, configurable: true, writable: false, value: values[i],
-      });
-    } catch { /* 冻结/密封目标按无扩展字段处理（遍历侧有回退） */ }
-  }
+  try {
+    Object.defineProperty(obj, 'visibilityState', {
+      enumerable: false, configurable: true, writable: false, value: visibilityState,
+    });
+  } catch { /* 冻结/密封目标按无扩展字段处理（遍历侧有回退） */ }
+  try {
+    Object.defineProperty(obj, 'pointerState', {
+      enumerable: false, configurable: true, writable: false, value: pointerState,
+    });
+  } catch { /* 同上 */ }
+  try {
+    Object.defineProperty(obj, 'overflowClipX', {
+      enumerable: false, configurable: true, writable: false, value: overflowClipX,
+    });
+  } catch { /* 同上 */ }
+  try {
+    Object.defineProperty(obj, 'overflowClipY', {
+      enumerable: false, configurable: true, writable: false, value: overflowClipY,
+    });
+  } catch { /* 同上 */ }
+  try {
+    Object.defineProperty(obj, 'positionStr', {
+      enumerable: false, configurable: true, writable: false, value: positionStr,
+    });
+  } catch { /* 同上 */ }
   return obj;
 }
 
@@ -344,6 +367,12 @@ function isFlexGridContainerStyle(style) {
       return false;
     }
   }
+  // M56 round2: on settled VStyleDeclarations the display value comes from
+  // `_entries` directly (the proxy freezes `display` to the stored string
+  // or '' — see readEntriesStyleInfo parity). isFlexGridDisplayValue('' )
+  // is false, identical to the legacy read of an undeclared display.
+  const settled = settledEntriesMap(style);
+  if (settled) return isFlexGridDisplayValue(settled.get('display'));
   let display = style.display;
   if (display === undefined) display = style['display'];
   return isFlexGridDisplayValue(display);
@@ -532,6 +561,453 @@ function isNoneTokenString(value) {
     && (t.charCodeAt(2) | 32) === 110 && (t.charCodeAt(3) | 32) === 101;
 }
 
+// M56 round2: content snapshot helpers for admitted VStyleDeclarations.
+// The declaration mutates `_entries` in place for common single-longhand
+// writes (`_setProp` replaces `_entries[idx]` at style.mjs:933 keeping the
+// array identity and length), and direct entry mutation
+// (`_entries[i][1] = ...`) keeps both identity and element identity. A
+// snapshot of name/value/priority for EVERY entry catches all of those at
+// any index. Array swaps carrying identical content remain a cache hit —
+// the cached values are identical by construction.
+function entriesMatchSnapshot(entries, snapshot) {
+  if (!Array.isArray(entries)) return false;
+  const n = entries.length;
+  if (n * 3 !== snapshot.length) return false;
+  for (let i = 0; i < n; i += 1) {
+    const entry = entries[i];
+    if (!Array.isArray(entry)) return false;
+    const j = i * 3;
+    if (entry[0] !== snapshot[j] || entry[1] !== snapshot[j + 1]) return false;
+    const priority = entry[2] === undefined ? '' : entry[2];
+    if (priority !== snapshot[j + 2]) return false;
+  }
+  return true;
+}
+
+function snapshotsEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+// M56 round2 (P2 residual): every property read the entries fast path and
+// its settled consumers rely on. Admission compares each read against the
+// value derived from `_entries` (see consumedReadValue); any mismatch
+// fails closed to legacy reads. A defineProperty-forged prototype object
+// whose own fields diverge on ANY consumed read is therefore rejected —
+// the admitted residue is exactly the behaviorally-equivalent class
+// (all reads agree with `_entries`, hence entries results == legacy
+// results), which no in-tree construction produces.
+//
+// Round 3 (review-m56-input-r3 P2-1) extends the set with the two reads
+// the settled consumers additionally perform:
+// - `fontSize` (borderRadiiOf resolves em/rem radius tokens against it) —
+//   an ordinary longhand, entries-derived like the others;
+// - the nested `style.boxExtras.transformOrigin` read (via
+//   readCssTransformOriginField in transform-parse.mjs when a transform
+//   entry exists). A genuine declaration never stores a real nested
+//   object there: a `boxExtras` entry is the STRING the writer stored
+//   ('[object Object]' for an object assignment), and strings have no
+//   usable transformOrigin, so the legacy nested read is always
+//   unusable (undefined) on a genuine declaration — see
+//   consumedBoxExtrasTransformOrigin below. Admission therefore
+//   requires the nested read to be unusable exactly as on a genuine
+//   declaration; a forged nested object is rejected to legacy.
+const CONSUMED_STYLE_READS = [
+  'display', 'visibility', 'pointerEvents', 'pointer-events',
+  'zIndex', 'z-index', 'position', 'opacity', 'isolation',
+  'overflowX', 'overflow-x', 'overflowY', 'overflow-y', 'overflow',
+  'transform', 'transformRef', 'transformOrigin', 'transform-origin',
+  'borderRadius', 'border-radius', 'radius',
+  'borderTopLeftRadius', 'border-top-left-radius',
+  'borderTopRightRadius', 'border-top-right-radius',
+  'borderBottomRightRadius', 'border-bottom-right-radius',
+  'borderBottomLeftRadius', 'border-bottom-left-radius',
+  'isFlexItem', 'isGridItem', 'fontSize',
+];
+
+// The nested boxExtras transformOrigin legacy consumers would obtain:
+// readCssTransformOriginField's `usable` predicate (undefined/null and
+// empty-or-whitespace strings count as absent). Admission requires the
+// nested read to stay unusable, byte-identical to a genuine declaration
+// whose boxExtras entry (if any) is a stored string.
+function isUsableTransformOriginValue(v) {
+  return v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '');
+}
+
+// Border-radius corner normalization in the declaration's shorthand
+// synthesis (style.mjs normalizeRadiusLonghandValue): 1 token as-is,
+// 2 tokens collapsed when equal, anything else -> cannot synthesize.
+function normalizeRadiusCornerTokens(value) {
+  const tokens = value.trim().split(/\s+/).filter((t) => t !== '');
+  if (tokens.length === 1) return tokens[0];
+  if (tokens.length === 2) return tokens[0] === tokens[1] ? tokens[0] : `${tokens[0]} ${tokens[1]}`;
+  return null;
+}
+
+const RADIUS_CORNER_NAMES = [
+  'borderTopLeftRadius', 'borderTopRightRadius',
+  'borderBottomRightRadius', 'borderBottomLeftRadius',
+];
+
+function collapseRadiusValues(values) {
+  if (values.length === 4) {
+    const [t, r, b, l] = values;
+    if (t === r && r === b && b === l) return t;
+    if (t === b && r === l) return `${t} ${r}`;
+    if (r === l) return `${t} ${r} ${b}`;
+    return `${t} ${r} ${b} ${l}`;
+  }
+  if (values.length === 2) {
+    return values[0] === values[1] ? values[0] : `${values[0]} ${values[1]}`;
+  }
+  return null;
+}
+
+// The declaration's borderRadius shorthand synthesis for the four corner
+// longhands in the map ('' when any corner is missing or unnormalizable,
+// matching _synthesizeShorthand: equal priorities are guaranteed here
+// because admission requires the empty priority, so the priority check
+// in the genuine synthesis always passes).
+function synthesizedBorderRadius(map) {
+  const hs = [];
+  const vs = [];
+  for (const name of RADIUS_CORNER_NAMES) {
+    const raw = map.get(name);
+    if (raw === undefined) return '';
+    const norm = normalizeRadiusCornerTokens(raw);
+    if (norm === null) return '';
+    const toks = norm.split(' ');
+    hs.push(toks[0]);
+    vs.push(toks.length === 2 ? toks[1] : toks[0]);
+  }
+  const hStr = collapseRadiusValues(hs);
+  if (hStr === null) return '';
+  if (hs.every((h, i) => h === vs[i])) return hStr;
+  const vStr = collapseRadiusValues(vs);
+  return vStr === null ? '' : `${hStr} / ${vStr}`;
+}
+
+// Value a genuine VStyleDeclaration proxy returns for a consumed property
+// name, derived from the entries map: stored longhand (or ''), kebab
+// reads canonicalize to the camel entry, overflow/borderRadius
+// synthesized from their longhands when fully present.
+function consumedReadValue(map, name) {
+  const isRadiusLonghandSource = name === 'borderTopLeftRadius' || name === 'border-top-left-radius'
+    || name === 'borderTopRightRadius' || name === 'border-top-right-radius'
+    || name === 'borderBottomRightRadius' || name === 'border-bottom-right-radius'
+    || name === 'borderBottomLeftRadius' || name === 'border-bottom-left-radius';
+  if (!isRadiusLonghandSource && name !== 'borderRadius' && name !== 'border-radius') {
+    if (name === 'overflow') {
+      const ox = map.get('overflowX');
+      const oy = map.get('overflowY');
+      if (ox === undefined || oy === undefined) return '';
+      return collapseRadiusValues([ox, oy]);
+    }
+    if (name.includes('-')) {
+      // camelize: overflow-x -> overflowX, pointer-events -> pointerEvents,
+      // z-index -> zIndex, transform-origin -> transformOrigin,
+      // border-top-left-radius -> borderTopLeftRadius, ...
+      const camel = name.replace(/-([a-z])/g, (_m, ch) => ch.toUpperCase());
+      const v = map.get(camel);
+      return v === undefined ? '' : v;
+    }
+    const v = map.get(name);
+    return v === undefined ? '' : v;
+  }
+  if (name === 'borderRadius' || name === 'border-radius') {
+    return synthesizedBorderRadius(map);
+  }
+  // radius longhand or its kebab spelling -> the camel entry
+  const camel = name.includes('-')
+    ? name.replace(/-([a-z])/g, (_m, ch) => ch.toUpperCase())
+    : name;
+  const v = map.get(camel);
+  return v === undefined ? '' : v;
+}
+
+/**
+ * M56 round2: VStyleDeclaration entries fast path for readStyleInfo.
+ *
+ * Why: `style` from air-vnode is a Proxy whose get trap canonicalizes the
+ * property name, linearly scans `_entries`, and synthesizes shorthands on a
+ * miss. A full readObjectStyleInfo pass therefore costs ~50us/node on empty
+ * styles, dominating every hit test. The declaration's own `_entries` array
+ * ([camelName, value, priority] triples) is directly readable through the
+ * proxy (`_`-prefixed props bypass canonicalization), and — critically —
+ * every value the legacy per-property reads would obtain from a genuine
+ * VStyleDeclaration is either the stored entry string (exact for longhands)
+ * or '' (declared-empty / shorthand-synthesis null). Overflow is the one
+ * shorthand readObjectStyleInfo consumes, and VStyleDeclaration expands
+ * `overflow` writes into overflowX/overflowY entries, so the legacy
+ * camel->kebab->shorthand fallback chain collapses to the two longhand
+ * entries with identical results (empty/missing entry = undeclared).
+ *
+ * Admission is deliberately narrow so foreign/hostile style objects keep
+ * the legacy path exactly:
+ * - brand: the object must be `instanceof VStyleDeclaration` (the genuine
+ *   constructor imported from air-vnode/style.mjs; air-vnode has no
+ *   air-input imports so there is no cycle). A foreign class that merely
+ *   reuses the name `VStyleDeclaration` is rejected. `instanceof` alone is
+ *   still forgeable via `Object.create(VStyleDeclaration.prototype)`, so
+ *   admission additionally verifies EVERY property read the entries fast
+ *   path (and its settled-transform/radius/flex consumers) relies on
+ *   against the entries map — see CONSUMED_READS below. Assignment-based
+ *   spoofs fail twice over: `length`/`cssText` are accessor-only on the
+ *   prototype (plain assignment throws), and any other diverging own
+ *   field mismatches a consumed read. A fully-behavior-equivalent foreign
+ *   object (every consumed read agreeing with `_entries`) is
+ *   indistinguishable from the genuine proxy by construction — and
+ *   returning identical values to legacy reads is exactly what admission
+ *   then guarantees, so the residue is behavioral equivalence, not a
+ *   divergence. (A true private brand would require changing
+ *   `src/air-vnode/style.mjs`, outside this mission's scope.)
+ * - entries: `_entries` must be an array of triples with string name and
+ *   value (empty/absent priority only), camel names must be unique (legacy
+ *   proxy get returns the FIRST match; a duplicate would make entry-map
+ *   lookup diverge), and the entries must not mention kebab keys or
+ *   shorthand-only spellings the legacy chain could observe (overflow /
+ *   pointer-events / z-index as entry names never occur in a genuine
+ *   declaration, which stores camelCase longhands only — their presence
+ *   means a hand-edited/forged _entries array, so fall back).
+ * Any doubt -> null -> legacy path. Values are fed through the very same
+ * classifiers as the legacy reads (visibilityStateOf, pointerEventsStateOf,
+ * overflowValueClips, ...), so string semantics (trim/lowercase, numeric
+ * parse, global keywords) are byte-identical by construction.
+ */
+function admitStyleEntries(style) {
+  if (!style || typeof style !== 'object') return null;
+  try {
+    if (!(style instanceof VStyleDeclaration)) return null;
+  } catch {
+    return null;
+  }
+  let entries;
+  try {
+    entries = style._entries;
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(entries)) return null;
+  const n = entries.length;
+  const map = new Map();
+  const snapshot = new Array(n * 3);
+  for (let i = 0; i < n; i += 1) {
+    const entry = entries[i];
+    if (!Array.isArray(entry) || entry.length < 2) return null;
+    const name = entry[0];
+    const value = entry[1];
+    if (typeof name !== 'string' || typeof value !== 'string') return null;
+    const priority = entry[2] === undefined ? '' : entry[2];
+    if (priority !== '') return null;
+    if (name === 'overflow' || name === 'pointer-events' || name === 'z-index'
+      || name.includes('-')) return null;
+    if (map.has(name)) return null;
+    map.set(name, value);
+    const j = i * 3;
+    snapshot[j] = name;
+    snapshot[j + 1] = value;
+    snapshot[j + 2] = priority;
+  }
+  // Genuine proxy get-trap brand checks (see admission docs above):
+  // length/cssText shape, the '' undeclared sentinel, and EVERY consumed
+  // property read compared against the entries-derived value. The
+  // consumed set is exactly what readEntriesStyleInfo plus the settled
+  // consumers (nodeOwnTransform transform/transformRef skip,
+  // radiiForNode radius probe, isFlexGridContainerStyle display read)
+  // would obtain from a genuine proxy:
+  //   longhands          -> entry value, or '' when absent;
+  //   kebab spellings    -> the same camel entry (proxy canonicalizes the
+  //                         name, so 'z-index' reads the zIndex entry);
+  //   pointerEvents      -> when the empty/missing camel falls back to
+  //                         'pointer-events' in the legacy chain, both
+  //                         reads are '' on a genuine proxy, so that
+  //                         fallback stays a no-op — same for the
+  //                         overflowX/overflowY kebab fallbacks;
+  //   overflow shorthand -> synthesized from the longhands when both are
+  //                         present ('x' or 'x y'), else '' (a genuine
+  //                         declaration never stores an `overflow` entry;
+  //                         collapseLonghandValues for 2 values);
+  //   borderRadius       -> the four corner longhands collapsed per the
+  //                         declaration's own synthesis (normalize each
+  //                         corner to 1-2 tokens, `h / v` when the
+  //                         horizontal/vertical quads differ), else '';
+  //                         'radius' is NOT a shorthand longhand, so it
+  //                         reads its own entry verbatim;
+  //   isFlexItem/isGridItem -> stored strings ('true'), never boolean true,
+  //                         so the legacy `=== true` flags are false for
+  //                         every entry value map.get can return.
+  // A hand-crafted object (e.g. Object.create(VStyleDeclaration.prototype)
+  // with defineProperty own fields diverging on any consumed read) fails
+  // closed to the legacy path; only a behaviorally equivalent object —
+  // every consumed read equal to the entries-derived value — is admitted,
+  // and that object's entries results equal its legacy results by
+  // construction. All checks run once per admission (the settled cache
+  // thereafter validates the content snapshot alone).
+  try {
+    if (style.length !== n) return null;
+    if (typeof style.cssText !== 'string') return null;
+    if (style.m56AdmitSentinel !== '') return null;
+    for (const name of CONSUMED_STYLE_READS) {
+      const expected = consumedReadValue(map, name);
+      if (style[name] !== expected) return null;
+    }
+    // Nested boxExtras read (round 3): genuine declarations expose only
+    // the stored-string boxExtras (or ''), whose transformOrigin is
+    // unusable — require exactly that; a forged nested object with a
+    // usable transformOrigin is rejected to the legacy path.
+    const extras = style.boxExtras;
+    if (extras && typeof extras === 'object'
+      && isUsableTransformOriginValue(extras.transformOrigin)) return null;
+  } catch {
+    return null;
+  }
+  return { map, snapshot };
+}
+
+// M56 round2: per-declaration settled cache. Keyed by the style object
+// (WeakMap) and validated against the content snapshot captured at
+// admission (name/value/priority of EVERY entry, see entriesMatchSnapshot).
+// Any mutation the genuine declaration supports invalidates the record on
+// the next read: `_setProp` longhand updates replace `_entries[idx]` in
+// place at any index (style.mjs:933), direct entry writes mutate
+// `_entries[i]`, `removeProperty`/empty writes splice, and
+// shorthand/cssText/delete/_replaceEntries swap the array — all of them
+// change at least one snapshotted triple. That keeps the settled info/map
+// byte-identical to the legacy proxy property reads at every call.
+// Non-VStyleDeclaration styles never reach here (admission is
+// `instanceof VStyleDeclaration` + proxy-shape checks), so plain-object and
+// foreign styles always take the legacy path with exact getter semantics.
+const styleInfoCache = new WeakMap();
+
+function settledSnapshotMatches(style, snapshot) {
+  let entries;
+  try { entries = style._entries; } catch { return false; }
+  return entriesMatchSnapshot(entries, snapshot);
+}
+
+function settledStyleInfo(style) {
+  try {
+    const hit = styleInfoCache.get(style);
+    if (!hit || !hit.info) return null;
+    if (!settledSnapshotMatches(style, hit.snapshot)) return null;
+    return hit.info;
+  } catch {
+    return null;
+  }
+}
+
+// Validated entries map for a settled VStyleDeclaration (same snapshot
+// validation as settledStyleInfo, plus admission via admitStyleEntries on
+// a cache miss). Returns null when the style is not a genuine
+// VStyleDeclaration — callers then use the legacy property reads.
+//
+// CACHE COHERENCE (single writer): readStyleInfo is the ONLY caller that
+// populates info; both helpers share ONE cache record per style object via
+// cacheSettledRecord(), which preserves whichever of {info, map} was
+// computed for the SAME snapshot content. A record whose declaration
+// changed is never merged across: the new content gets exactly the newly
+// computed piece, and the other piece is recomputed from the new content
+// on its next use. Validation runs on every read, so an in-place mutation
+// (including _setProp element replacement beyond the head of the array,
+// and inner-entry writes) is detected and rebuilt instead of serving stale
+// values.
+function cacheSettledRecord(style, snapshot, patch) {
+  try {
+    const prev = styleInfoCache.get(style);
+    const sameContent = prev !== undefined && snapshotsEqual(prev.snapshot, snapshot);
+    styleInfoCache.set(style, {
+      snapshot,
+      info: patch.info !== undefined ? patch.info : (sameContent ? prev.info : null),
+      map: patch.map !== undefined ? patch.map : (sameContent ? prev.map : null),
+    });
+  } catch { /* 缓存失败按无缓存处理 */ }
+}
+
+function settledEntriesMap(style) {
+  if (!style || typeof style !== 'object') return null;
+  try {
+    const hit = styleInfoCache.get(style);
+    if (hit && hit.map && settledSnapshotMatches(style, hit.snapshot)) return hit.map;
+  } catch {
+    return null;
+  }
+  const admitted = admitStyleEntries(style);
+  if (!admitted) return null;
+  cacheSettledRecord(style, admitted.snapshot, { map: admitted.map });
+  return admitted.map;
+}
+
+function readEntriesStyleInfo(style, map) {
+  const display = map.get('display');
+  const displayNone = display !== undefined && isNoneTokenString(display);
+
+  const visibility = map.get('visibility');
+  const visibilityState = visibility === undefined ? null : visibilityStateOf(visibility);
+  const visibilityHidden = visibilityState === 'hidden';
+
+  const pointerEvents = map.get('pointerEvents');
+  const pointerState = pointerEvents === undefined ? null : pointerEventsStateOf(pointerEvents);
+  const pointerEventsNone = pointerState === 'none';
+
+  const rawZ = map.get('zIndex');
+  let zIndex = 0;
+  if (rawZ !== undefined) {
+    const text = rawZ.trim();
+    if (text !== '' && text.toLowerCase() !== 'auto') {
+      const parsed = Number(text);
+      if (Number.isFinite(parsed)) zIndex = Math.trunc(parsed);
+    }
+  }
+  // Genuine VStyleDeclaration never stores isFlexItem/isGridItem entries
+  // (unknown camel props ARE stored verbatim by the permissive writer,
+  // actually — style.isFlexItem = true stores ['isFlexItem','true','']).
+  // Number('true') is NaN, so entry values can never satisfy either flag;
+  // the legacy `=== true` checks are false for every stored string.
+  const positionRaw = map.get('position');
+  const positionStr = positionRaw !== undefined ? lowerString(positionRaw) : null;
+  const isFlexGridItem = typeof display === 'string'
+    && FLEX_GRID_DISPLAYS.has(display.trim().toLowerCase());
+  const effectiveZ = (positionStr === 'static' && !isFlexGridItem) ? 0 : zIndex;
+
+  let opacityFormsContext = false;
+  const rawOpacity = map.get('opacity');
+  if (rawOpacity !== undefined && rawOpacity.trim() !== '') {
+    const parsed = Number(rawOpacity.trim());
+    if (Number.isFinite(parsed) && parsed < 1) opacityFormsContext = true;
+  }
+
+  let transformFormsContext = false;
+  const rawTransform = map.get('transform');
+  if (rawTransform !== undefined && rawTransform !== '') {
+    if (!isNoneTokenString(rawTransform) && rawTransform.trim() !== '') {
+      const m = normalizeTransformMatrixSafe(rawTransform);
+      transformFormsContext = m ? !isIdentityNormalized(m) : true;
+    }
+  }
+  let isolationFormsContext = false;
+  const rawIsolation = map.get('isolation');
+  if (rawIsolation !== undefined && rawIsolation.trim().toLowerCase() === 'isolate') {
+    isolationFormsContext = true;
+  }
+
+  const stackingContext = effectiveZ !== 0 || opacityFormsContext || transformFormsContext || isolationFormsContext;
+  const overflowClipX = overflowValueClips(map.get('overflowX'));
+  const overflowClipY = overflowValueClips(map.get('overflowY'));
+  const resolvedPositionStr = positionRaw !== undefined ? positionStringOf(positionRaw) : null;
+  return defineStateAccessors({
+    displayNone,
+    visibilityHidden,
+    pointerEventsNone,
+    zIndex,
+    effectiveZ,
+    stackingContext,
+  }, visibilityState, pointerState, overflowClipX, overflowClipY, resolvedPositionStr);
+}
+
 function readObjectStyleInfo(style) {
   const display = style.display;
   const displayNone = display === DISPLAY.NONE
@@ -643,7 +1119,21 @@ function isIdentityNormalized(m) {
 export function readStyleInfo(style) {
   if (!style || typeof style !== 'object') return EMPTY_STYLE_INFO;
   try {
+    const settled = settledStyleInfo(style);
+    if (settled) return settled;
     if (isStyleRecordLike(style)) return readRecordStyleInfo(style);
+    let admitted = null;
+    const cached = styleInfoCache.get(style);
+    if (cached && cached.map && settledSnapshotMatches(style, cached.snapshot)) {
+      admitted = { map: cached.map, snapshot: cached.snapshot };
+    } else {
+      admitted = admitStyleEntries(style);
+    }
+    if (admitted) {
+      const info = readEntriesStyleInfo(style, admitted.map);
+      cacheSettledRecord(style, admitted.snapshot, { info });
+      return info;
+    }
     return readObjectStyleInfo(style);
   } catch {
     return EMPTY_STYLE_INFO;
@@ -943,6 +1433,17 @@ export function hitTestDocument(input) {
     if (baseCtxLocal && !rawStyle) return null;
     let info;
     try {
+      // M56 round2: settled VStyleDeclaration with no transform /
+      // transformRef entries — readStyleTransform would read both as ''
+      // (undeclared sentinel) and return null after two proxy round-trips
+      // plus a normalize('') attempt. The entries answer is identical:
+      // missing entry === '' === absent for both fields (see
+      // readCssStyleTransform '' handling). Only taken when the
+      // declaration is genuinely settled (validated entries snapshot).
+      const settledMap = settledEntriesMap(rawStyle);
+      if (settledMap && !settledMap.has('transform') && !settledMap.has('transformRef')) {
+        return null;
+      }
       info = readStyleTransform(rawStyle, sideTables, { boxWidth: box.width, boxHeight: box.height });
     } catch {
       return null;
@@ -1003,36 +1504,64 @@ export function hitTestDocument(input) {
     return false;
   }
 
+  // M56 round2: each candidate field is read ONCE into a local (the legacy
+  // form re-read it up to 3x per field: `!= null && !== '' && !== '0px'`).
+  // On getter-backed styles (VStyleDeclaration proxy) each read pays the
+  // canonicalization trap; values and short-circuit order are unchanged.
   function radiusLonghandOf(src) {
-    return (src.borderTopLeftRadius != null && src.borderTopLeftRadius !== '' && src.borderTopLeftRadius !== '0px' && src.borderTopLeftRadius !== 0)
-      || (src['border-top-left-radius'] != null && src['border-top-left-radius'] !== '')
-      || (src.borderTopRightRadius != null && src.borderTopRightRadius !== '' && src.borderTopRightRadius !== '0px')
-      || (src.borderBottomRightRadius != null && src.borderBottomRightRadius !== '' && src.borderBottomRightRadius !== '0px')
-      || (src.borderBottomLeftRadius != null && src.borderBottomLeftRadius !== '' && src.borderBottomLeftRadius !== '0px');
+    const tl = src.borderTopLeftRadius;
+    if (tl != null && tl !== '' && tl !== '0px' && tl !== 0) return true;
+    const tlk = src['border-top-left-radius'];
+    if (tlk != null && tlk !== '') return true;
+    const tr = src.borderTopRightRadius;
+    if (tr != null && tr !== '' && tr !== '0px') return true;
+    const br = src.borderBottomRightRadius;
+    if (br != null && br !== '' && br !== '0px') return true;
+    const bl = src.borderBottomLeftRadius;
+    if (bl != null && bl !== '' && bl !== '0px') return true;
+    return false;
+  }
+
+  function radiusShorthandOf(src) {
+    const a = src.borderRadius;
+    if (a != null && a !== '' && a !== 0) return true;
+    const b = src['border-radius'];
+    if (b != null && b !== '' && b !== 0) return true;
+    const c = src.radius;
+    return c != null && c !== '' && c !== 0;
   }
 
   function radiiForNode(rawStyle, extras, rawFirst, box) {
     if (!box || !(box.width > 0) || !(box.height > 0)) return null;
     // 单次 try 内直接读取候选字段，无圆角声明时零额外分配立即返回。
+    // M56 round2: settled VStyleDeclaration with ZERO radius entries
+    // (borderRadius / border-radius / radius / four longhands) cannot
+    // have radii — the legacy probe would read every candidate through
+    // the proxy (each '' = undeclared) and conclude the same. Skipping
+    // the probe on the settled path is the single largest remaining
+    // per-visit cost on vnode-styled trees (1200-sibling guard).
     let hasRadius = false;
     let radiusSource = null;
     try {
       if (rawStyle && typeof rawStyle === 'object') {
-        if ((rawStyle.borderRadius != null && rawStyle.borderRadius !== '' && rawStyle.borderRadius !== 0)
-          || (rawStyle['border-radius'] != null && rawStyle['border-radius'] !== '' && rawStyle['border-radius'] !== 0)
-          || (rawStyle.radius != null && rawStyle.radius !== '' && rawStyle.radius !== 0)) hasRadius = true;
+        const settled = settledEntriesMap(rawStyle);
+        if (settled
+          && !settled.has('borderRadius') && !settled.has('border-radius') && !settled.has('radius')
+          && !settled.has('borderTopLeftRadius') && !settled.has('border-top-left-radius')
+          && !settled.has('borderTopRightRadius') && !settled.has('border-top-right-radius')
+          && !settled.has('borderBottomRightRadius') && !settled.has('border-bottom-right-radius')
+          && !settled.has('borderBottomLeftRadius') && !settled.has('border-bottom-left-radius')) {
+          // No radius declared on the style; extras/rawFirst may still
+          // supply one — fall through to their probes below.
+        } else if (radiusShorthandOf(rawStyle)) hasRadius = true;
         else if (radiusLonghandOf(rawStyle)) radiusSource = rawStyle;
       }
       if (!hasRadius && !radiusSource && extras && typeof extras === 'object') {
-        if ((extras.borderRadius != null && extras.borderRadius !== '' && extras.borderRadius !== 0)
-          || (extras['border-radius'] != null && extras['border-radius'] !== '' && extras['border-radius'] !== 0)
-          || (extras.radius != null && extras.radius !== '' && extras.radius !== 0)) hasRadius = true;
+        if (radiusShorthandOf(extras)) hasRadius = true;
         else if (radiusLonghandOf(extras)) radiusSource = extras;
       }
       if (!hasRadius && !radiusSource && rawFirst && typeof rawFirst === 'object') {
-        if ((rawFirst.borderRadius != null && rawFirst.borderRadius !== '' && rawFirst.borderRadius !== 0)
-          || (rawFirst['border-radius'] != null && rawFirst['border-radius'] !== '' && rawFirst['border-radius'] !== 0)
-          || (rawFirst.radius != null && rawFirst.radius !== '' && rawFirst.radius !== 0)) hasRadius = true;
+        if (radiusShorthandOf(rawFirst)) hasRadius = true;
         else if (radiusLonghandOf(rawFirst)) radiusSource = rawFirst;
       }
     } catch {
