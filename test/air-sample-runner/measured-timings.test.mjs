@@ -6,6 +6,7 @@ import {
   parseSamplePollValue,
   shapeDiagnosticsSummary,
   shapeTimingsSummary,
+  summarizePhaseTimings,
 } from '../../tools/air-sample-runner/run-sample.mjs';
 import { shapeBootTimings } from '../../tools/air-sample-runner/browser-boot.mjs';
 import { makePassingProbe, makePassingSample, makePassingScreenshotBytes } from './fixtures.mjs';
@@ -151,6 +152,69 @@ test('timings: buildSampleReport mirrors timings at top level and inside diagnos
   assert.equal(report.perfClaim, false);
 });
 
+test('M16 phase timings: measured, absent and junk phases stay honestly distinguished', () => {
+  const s = summarizePhaseTimings({
+    frameMs: 20, layoutMs: 5, layoutRan: true, planMs: null, buildMs: 4,
+    glUploadMs: 2, drawMs: 10, backdropMs: -1, wallToSettled: 1234,
+  });
+  assert.deepEqual(s.frameMs, { ms: 20, measured: true });
+  assert.deepEqual(s.layoutMs, { ms: 5, measured: true });
+  assert.deepEqual(s.planMs, { ms: null, measured: false });
+  assert.equal(s.buildMs, 4);
+  assert.deepEqual(s.glUploadMs, { ms: 2, measured: true });
+  assert.deepEqual(s.backdropMs, { ms: null, measured: false });
+  assert.deepEqual(s.wallToSettledMs, { ms: 1234, measured: true });
+  assert.equal(s.layoutRan, true);
+  assert.equal(s.layoutShareOfFramePct, 25);
+  assert.equal(s.drawShareOfFramePct, 50);
+  assert.equal(s.planShareOfFramePct, null);
+  assert.equal(s.backdropShareOfFramePct, null);
+
+  // uploadMs alias + junk/null inputs never fabricate a measured 0.
+  assert.equal(summarizePhaseTimings({ uploadMs: 3 }).glUploadMs.ms, 3);
+  const empty = summarizePhaseTimings(null);
+  assert.equal(empty.frameMs.measured, false);
+  assert.equal(empty.layoutShareOfFramePct, null);
+
+  // buildSampleReport mirrors phaseTimings beside timings, recorded-only.
+  const sample = sampleWithTimings({
+    lastFrame: { frameMs: 10, layoutMs: 2, layoutRan: true, uploadMs: 1, drawMs: 5 },
+  }, { wallToSettled: 999 });
+  const report = buildSampleReport({
+    gameId: 'brick-breaker',
+    baseUrl: sample.baseUrl,
+    sample,
+    probe: makePassingProbe(),
+    screenshotBytes: makePassingScreenshotBytes(),
+    consoleMessages: [],
+    pageErrors: [],
+  }, { minFrames: 3 });
+  assert.equal(report.pass, true);
+  assert.equal(report.phaseTimings.frameMs.ms, 10);
+  assert.equal(report.phaseTimings.planMs.measured, false);
+  assert.equal(report.phaseTimings.drawShareOfFramePct, 50);
+  assert.equal(report.windowValid, false);
+});
+
+test('M16 partial/timeout: fail-closed report keeps the measured wallToSettled span', () => {
+  const report = buildSampleReport({
+    gameId: 'brick-breaker',
+    baseUrl: 'http://127.0.0.1:0/game/',
+    sample: makePassingSample(),
+    probe: makePassingProbe(),
+    screenshotBytes: makePassingScreenshotBytes(),
+    consoleMessages: [],
+    pageErrors: [],
+    timedOut: true,
+    wallToSettled: 4321,
+  }, { minFrames: 3 });
+  assert.equal(report.pass, false);
+  assert.equal(report.timedOut, true);
+  assert.ok(report.failedChecks.includes('timeout'));
+  assert.equal(report.timings.wallToSettled, 4321);
+  assert.equal(report.phaseTimings.wallToSettledMs.ms, 4321);
+});
+
 test('timings: parseSamplePollValue carries runner timings and wall span without fabricating', () => {
   const raw = JSON.stringify({
     present: true,
@@ -163,6 +227,14 @@ test('timings: parseSamplePollValue carries runner timings and wall span without
   const parsed = parseSamplePollValue(raw);
   assert.equal(parsed.wallToSettled, 987.5);
   assert.deepEqual(parsed.timings, { frameMs: 7.5, layoutMs: null, glUploadMs: 1 });
+
+  // M16: junk phase values in the boot timings mirror normalize to null.
+  const junkPhases = parseSamplePollValue(JSON.stringify({
+    present: true,
+    ready: true,
+    timings: { frameMs: -5, layoutMs: 'x', drawMs: 8, layoutRan: 'yes' },
+  }));
+  assert.deepEqual(junkPhases.timings, { frameMs: null, layoutMs: null, layoutRan: null, drawMs: 8 });
 
   const junk = parseSamplePollValue(JSON.stringify({
     present: true,

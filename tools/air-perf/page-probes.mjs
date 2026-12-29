@@ -180,12 +180,47 @@ export function readTimingMarksInPage(markConfig) {
   var auditReady = audit ? audit.ready === true : false;
   var mountWallMs = auditReady ? finiteNonNeg(performance.now()) : null;
 
+  // M16 per-phase last-frame timings: read the boot/runtime mirrors the same
+  // way the sample runner does (flat lastFrame, timing summary, nested
+  // lastFrame.timing). Unmeasured/junk phases stay null -- never fabricated 0
+  // (a measured 0 with layoutRan=false is an idle frame, kept distinct).
+  function phasePick(key) {
+    var sources = [lastFrame, t, lastFrame && lastFrame.timing && typeof lastFrame.timing === 'object' ? lastFrame.timing : null];
+    for (var i = 0; i < sources.length; i += 1) {
+      if (sources[i] && typeof sources[i] === 'object') {
+        var v = finiteNonNeg(sources[i][key]);
+        if (v !== null) return v;
+      }
+    }
+    return null;
+  }
+  function boolPick(key) {
+    var sources = [lastFrame, lastFrame && lastFrame.timing && typeof lastFrame.timing === 'object' ? lastFrame.timing : null];
+    for (var i = 0; i < sources.length; i += 1) {
+      if (sources[i] && typeof sources[i][key] === 'boolean') return sources[i][key];
+    }
+    return null;
+  }
+  var glUploadMs = phasePick('glUploadMs');
+  if (glUploadMs === null) glUploadMs = phasePick('uploadMs');
+  var uploadMs = phasePick('uploadMs');
+  if (uploadMs === null) uploadMs = glUploadMs;
+
   return {
     timing: {
       bootPrewarmMs: bootPrewarmMs,
       mountMs: mountMs,
       firstFrameMs: firstFrameMs,
       mountWallMs: mountWallMs,
+      frameMs: phasePick('frameMs'),
+      layoutMs: phasePick('layoutMs'),
+      layoutRan: boolPick('layoutRan'),
+      planMs: phasePick('planMs'),
+      buildMs: phasePick('buildMs'),
+      glUploadMs: glUploadMs,
+      uploadMs: uploadMs,
+      drawMs: phasePick('drawMs'),
+      backdropMs: phasePick('backdropMs'),
     },
     hasAuditTiming: Boolean(t),
     auditReady: auditReady,

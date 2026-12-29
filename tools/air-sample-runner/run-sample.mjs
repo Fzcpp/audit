@@ -1744,7 +1744,19 @@ export function parseSamplePollValue(rawVal) {
         && Number.isFinite(parsed.timings.wallToSettled) && parsed.timings.wallToSettled >= 0
         ? parsed.timings.wallToSettled
         : null),
-    timings: isObjectLike(parsed.timings) ? parsed.timings : null,
+    // M16: normalize the boot-published timings mirror so junk phase values
+    // never reach report consumers verbatim. Only keys the page actually
+    // published survive (deep-equal friendly); each ms value must be a
+    // finite >= 0 number or it becomes honest null.
+    timings: isObjectLike(parsed.timings)
+      ? Object.fromEntries(
+        ['frameMs', 'layoutMs', 'layoutRan', 'planMs', 'buildMs', 'glUploadMs', 'uploadMs', 'drawMs', 'backdropMs', 'wallToSettled']
+          .filter((key) => key in parsed.timings)
+          .map((key) => [key, key === 'layoutRan'
+            ? (typeof parsed.timings[key] === 'boolean' ? parsed.timings[key] : null)
+            : measuredMsOrNull(parsed.timings[key])]),
+      )
+      : null,
     bootOptions: isObjectLike(parsed.bootOptions)
       ? {
         holdClockWhileMediaGated: typeof parsed.bootOptions.holdClockWhileMediaGated === 'boolean'
@@ -1913,8 +1925,15 @@ function firstMeasuredMs(...values) {
  * idle frame from an unmeasured `null` (boot publishes both faithfully).
  * Recorded-only: never fails the report by itself.
  */
-export function shapeTimingsSummary(sample) {
+export function shapeTimingsSummary(sample, captured = {}) {
   const s = isObjectLike(sample) ? sample : {};
+  // M16: a captureFn / partial may carry the runner wall span on the captured
+  // envelope instead of the sample (e.g. timeout partials); fall back to it
+  // when the sample itself has none.
+  const capturedWall = isObjectLike(captured) && typeof captured.wallToSettled === 'number'
+    && Number.isFinite(captured.wallToSettled) && captured.wallToSettled >= 0
+    ? captured.wallToSettled
+    : null;
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
   const lastFrame = diag && isObjectLike(diag.lastFrame) ? diag.lastFrame : null;
   const timing = diag && isObjectLike(diag.timing) ? diag.timing : null;
@@ -1949,7 +1968,7 @@ export function shapeTimingsSummary(sample) {
     // Runner-side wall span (navigation -> screenshot bytes in hand),
     // measured in captureSampleInChrome and attached to the sample poll;
     // absent on captureFn-injected / pre-timing runs stays null.
-    wallToSettled: measuredMsOrNull(s.wallToSettled),
+    wallToSettled: measuredMsOrNull(s.wallToSettled) ?? capturedWall,
   };
 }
 
@@ -2257,7 +2276,7 @@ function shapeBackdropGatesSummary(gates) {
   };
 }
 
-export function shapeDiagnosticsSummary(sample) {
+export function shapeDiagnosticsSummary(sample, captured = {}) {
   const s = isObjectLike(sample) ? sample : {};
   const diag = isObjectLike(s.diagnostics) ? s.diagnostics : null;
   const frames = diag && isObjectLike(diag.frames) ? diag.frames : null;
@@ -2348,7 +2367,7 @@ export function shapeDiagnosticsSummary(sample) {
     backdropGates: diag ? shapeBackdropGatesSummary(diag.backdropGates) : null,
     // Measured last-frame timings (recorded-only; see shapeTimingsSummary).
     // Fields are present on every summary: unmeasured phases read null.
-    timings: shapeTimingsSummary(s),
+    timings: shapeTimingsSummary(s, captured),
   };
 }
 
@@ -2408,6 +2427,50 @@ function shapeFrozenTimelineEvidence(raw) {
   };
 }
 
+/**
+ * M16: summarize a run's per-phase timings for hardware-window comparison.
+ * `timings` is the shaped block from `diagnostics.timings` (or a raw
+ * lastFrame-shaped object). Every phase is reported with an honest measured
+ * flag: a finite >= 0 number is measured, everything else (absent, junk,
+ * negative, NaN/Infinity, null) is null with `*Measured: false` -- never a
+ * fabricated 0. Percentages are null unless both numerator and denominator
+ * are measured and the denominator is > 0. Recorded-only; never gates.
+ */
+export function summarizePhaseTimings(timings) {
+  const t = isObjectLike(timings) ? timings : {};
+  const phase = (value) => {
+    const ms = measuredMsOrNull(value);
+    return { ms, measured: ms !== null };
+  };
+  const pct = (num, den) => {
+    const n = measuredMsOrNull(num);
+    const d = measuredMsOrNull(den);
+    if (n === null || d === null || d <= 0) return null;
+    const v = (n / d) * 100;
+    return Number.isFinite(v) ? v : null;
+  };
+  const frameMs = measuredMsOrNull(t.frameMs);
+  return {
+    frameMs: phase(t.frameMs),
+    layoutMs: phase(t.layoutMs),
+    planMs: phase(t.planMs),
+    buildMs: measuredMsOrNull(t.buildMs),
+    glUploadMs: phase(measuredMsOrNull(t.glUploadMs) !== null ? t.glUploadMs : t.uploadMs),
+    drawMs: phase(t.drawMs),
+    backdropMs: phase(t.backdropMs),
+    wallToSettledMs: phase(t.wallToSettled),
+    layoutRan: typeof t.layoutRan === 'boolean' ? t.layoutRan : null,
+    layoutShareOfFramePct: pct(t.layoutMs, frameMs),
+    drawShareOfFramePct: pct(t.drawMs, frameMs),
+    planShareOfFramePct: pct(t.planMs, frameMs),
+    glUploadShareOfFramePct: pct(
+      measuredMsOrNull(t.glUploadMs) !== null ? t.glUploadMs : t.uploadMs,
+      frameMs,
+    ),
+    backdropShareOfFramePct: pct(t.backdropMs, frameMs),
+  };
+}
+
 export function buildSampleReport(captured = {}, options = {}) {
   const cap = isObjectLike(captured) ? captured : {};
   const opts = isObjectLike(options) ? options : {};
@@ -2442,7 +2505,7 @@ export function buildSampleReport(captured = {}, options = {}) {
     failures.push('runner-exception');
   }
 
-  const diagnostics = shapeDiagnosticsSummary(sample);
+  const diagnostics = shapeDiagnosticsSummary(sample, cap);
   const frameCount = diagnostics.frameCount;
   const minFrames = positiveInt(options.minFrames, DEFAULT_MIN_FRAMES);
   if (sample && sample.ready === true) {
@@ -2879,6 +2942,8 @@ export function buildSampleReport(captured = {}, options = {}) {
     // honest null until a boot phase timer publishes them, and
     // `wallToSettled` is the runner's navigation->screenshot wall span.
     timings: diagnostics.timings,
+    // M16 recorded-only phase summary (never gates; see summarizePhaseTimings).
+    phaseTimings: summarizePhaseTimings(diagnostics.timings),
     screenshot,
     // M808: orphan-profile evidence (recorded-only; never fails the report —
     // a leftover temp profile is sweepable, not a sample failure). Absent on
@@ -4538,6 +4603,15 @@ export async function captureSampleInChrome(options, deps = {}) {
           checkpoints: partial.checkpoints ?? err.partial.checkpoints ?? null,
           stepsTimedOut: partial.stepsTimedOut === true || err.partial.stepsTimedOut === true,
           stepsCount: partial.stepsCount ?? err.partial.stepsCount ?? 0,
+          // M16: keep the runner wall span on the timeout/partial path too
+          // (it was only spread on the success result, so a timed-out run's
+          // report lost the one wall span that was actually measured).
+          ...((typeof partial.wallToSettled === 'number' && Number.isFinite(partial.wallToSettled) && partial.wallToSettled >= 0)
+            || (typeof err.partial.wallToSettled === 'number' && Number.isFinite(err.partial.wallToSettled) && err.partial.wallToSettled >= 0)
+            ? { wallToSettled: (typeof partial.wallToSettled === 'number' && Number.isFinite(partial.wallToSettled) && partial.wallToSettled >= 0)
+                ? partial.wallToSettled
+                : err.partial.wallToSettled }
+            : {}),
           ...(isObjectLike(partial.frozenTimeline) || isObjectLike(err.partial.frozenTimeline)
             ? { frozenTimeline: partial.frozenTimeline ?? err.partial.frozenTimeline ?? null }
             : {}),
@@ -4838,6 +4912,11 @@ export async function runSample(options = {}, deps = {}) {
       profileCleanupCallerOwned: partial.profileCleanupCallerOwned === true,
       profileCleanupPath: typeof partial.profileCleanupPath === 'string' ? partial.profileCleanupPath : null,
       timedOut: partial.timedOut === true,
+      // M16: thread the partial wall span into the fail-closed report so a
+      // timeout still records wallToSettled instead of dropping it.
+      ...(typeof partial.wallToSettled === 'number' && Number.isFinite(partial.wallToSettled) && partial.wallToSettled >= 0
+        ? { wallToSettled: partial.wallToSettled }
+        : {}),
       steps: Array.isArray(partial.steps) ? partial.steps : null,
       checkpoints: Array.isArray(partial.checkpoints) ? partial.checkpoints : null,
       stepsTimedOut: partial.stepsTimedOut === true,

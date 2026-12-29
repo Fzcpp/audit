@@ -24,6 +24,16 @@
  *   --headed                    Launch headed (headless:false) directly
  *   --timeout-ms <ms>           Lock acquisition timeout (default 120000)
  *   --require-valid-window      Exit 1 if report.windowValid === false (otherwise exit 0 when flow completes)
+ *   --hud-stress                Use the deterministic flippy-knife-style 10Hz HUD stress
+ *                               fixture instead of --self-test (one HUD text write per
+ *                               100ms simulated bucket; combinable with --abba-pairs only
+ *                               via --serve-dir/--url for the real game)
+ *   --abba-pairs <n>            ABBA PLAN STUB (executor pending): record an ABBA
+ *                               (A B B A x n, n in [1,1000]) pairing plan in the
+ *                               report only. No arm is executed by this CLI and
+ *                               abbaComparison stays null -- a recorded plan is
+ *                               NOT a paired orig-vs-air measurement. Arm labels
+ *                               default orig/air; see --abba-a/--abba-b.
  *   --help, -h                  Show usage
  *
  * Exit codes:
@@ -37,7 +47,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runPerfHarness } from './harness.mjs';
-import { writeSelfTestFixture } from './fixture.mjs';
+import { writeSelfTestFixture, writeHudStressFixture } from './fixture.mjs';
+import { buildAbbaOrder, ABBA_PAIRS_CAP } from './pure-stats.mjs';
 
 export const AIR_PERF_CLI_EXIT = Object.freeze({
   OK: 0,
@@ -71,6 +82,17 @@ function parsePositiveInt(raw, flag) {
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0 || n > 1000000) {
     throw new CliArgumentError(`Option ${flag} out of range: ${raw}`);
+  }
+  return n;
+}
+
+// --abba-pairs is capped here (exit 2 at parse) at the same bound
+// buildAbbaOrder enforces, so an oversized value fails as an argument
+// error instead of silently recording an invalid empty plan.
+function parseAbbaPairs(raw, flag) {
+  const n = parsePositiveInt(raw, flag);
+  if (n > ABBA_PAIRS_CAP) {
+    throw new CliArgumentError(`Option ${flag} out of range: ${raw} (max ${ABBA_PAIRS_CAP})`);
   }
   return n;
 }
@@ -113,6 +135,10 @@ export function parseArgs(argv) {
     headless: true,
     timeoutMs: 120000,
     requireValidWindow: false,
+    hudStress: false,
+    abbaPairs: null,
+    abbaA: 'orig',
+    abbaB: 'air',
     help: false,
   };
 
@@ -133,6 +159,10 @@ export function parseArgs(argv) {
       case '--headed': args.headless = false; break;
       case '--timeout-ms': args.timeoutMs = parsePositiveInt(requireValue(argv, i, a), a); i += 1; break;
       case '--require-valid-window': args.requireValidWindow = true; break;
+      case '--hud-stress': args.hudStress = true; break;
+      case '--abba-pairs': args.abbaPairs = parseAbbaPairs(requireValue(argv, i, a), a); i += 1; break;
+      case '--abba-a': args.abbaA = requireValue(argv, i, a); i += 1; break;
+      case '--abba-b': args.abbaB = requireValue(argv, i, a); i += 1; break;
       case '--help':
       case '-h':
         args.help = true;
@@ -147,7 +177,16 @@ export function parseArgs(argv) {
   if (args.selfTest && (args.url || args.serveDir)) {
     throw new CliArgumentError('--self-test cannot be combined with --url or --serve-dir');
   }
-  if (!args.selfTest) {
+  if (args.hudStress && args.selfTest) {
+    throw new CliArgumentError('--hud-stress cannot be combined with --self-test');
+  }
+  if (args.hudStress && (args.url || args.serveDir)) {
+    throw new CliArgumentError('--hud-stress cannot be combined with --url or --serve-dir');
+  }
+  if (args.abbaA === args.abbaB) {
+    throw new CliArgumentError('--abba-a and --abba-b must be distinct arm labels');
+  }
+  if (!args.selfTest && !args.hudStress) {
     if (args.url && args.serveDir) {
       throw new CliArgumentError('--url and --serve-dir are mutually exclusive');
     }
@@ -167,7 +206,8 @@ export function formatUsage() {
   return [
     'Usage:',
     '  node audit/tools/air-perf/run-air-perf.mjs --self-test [--out <dir-or-json>] [--rounds N] [--require-valid-window]',
-    '  node audit/tools/air-perf/run-air-perf.mjs (--url <url> | --serve-dir <dir> [--path </index.html>]) [--selector <css>] [--rounds N]',
+    '  node audit/tools/air-perf/run-air-perf.mjs --hud-stress [--out <dir-or-json>] [--rounds N] [--abba-pairs N]  (abba-pairs = plan stub, executor pending)',
+    '  node audit/tools/air-perf/run-air-perf.mjs (--url <url> | --serve-dir <dir> [--path </index.html>]) [--selector <css>] [--rounds N] [--abba-pairs N]  (abba-pairs = plan stub, executor pending)',
     '',
     'Exit codes: 0=completed (and windowValid when --require-valid-window), 1=invalid window with --require-valid-window or run failure, 2=argument error.',
   ].join('\n');
@@ -197,10 +237,24 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   let url = args.url;
   let serveDir = args.serveDir || null;
   let urlPath = args.path || '/index.html';
-  let rounds = args.rounds || (args.selfTest ? 3 : 5);
+  let rounds = args.rounds || (args.selfTest || args.hudStress ? 3 : 5);
   let selector = args.selector;
 
-  if (args.selfTest) {
+  if (args.hudStress) {
+    const fixtureBase = path.join(os.tmpdir(), `air-perf-hud-fixture-${process.pid}-${nowImpl()}`);
+    const fx = writeHudStressFixture(fixtureBase);
+    fixtureCleanup = () => {
+      try { fs.rmSync(fx.dir, { recursive: true, force: true }); } catch { /* ignore */ }
+    };
+    serveDir = fx.dir;
+    urlPath = fx.urlPath;
+    scenario = {
+      name: 'air-perf-hud-stress-10hz',
+      viewport: { width: 390, height: 844 },
+      interactions: [],
+      soakCycles: 0,
+    };
+  } else if (args.selfTest) {
     const fixtureBase = path.join(os.tmpdir(), `air-perf-fixture-${process.pid}-${nowImpl()}`);
     const fx = writeSelfTestFixture(fixtureBase);
     fixtureCleanup = () => {
@@ -239,6 +293,12 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
         interactionRounds: 12,
         idleDurationMs: 2000,
       },
+      // M16: ABBA pairing plan stub (executor pending): pure plan recorded
+      // in the report only -- this CLI runs no arm, produces no abbaRuns,
+      // and abbaComparison stays null. buildAbbaOrder caps pairs at
+      // ABBA_PAIRS_CAP, already enforced at parse (exit 2), so this plan
+      // is valid whenever abbaPairs is set.
+      abbaPlan: args.abbaPairs ? buildAbbaOrder([args.abbaA, args.abbaB], args.abbaPairs) : null,
     });
   } catch (err) {
     stderr(`[air-perf] harness error: ${err && err.message ? err.message : String(err)}`);
@@ -268,6 +328,10 @@ export async function main(argv = process.argv.slice(2), deps = {}) {
   stdout(`[air-perf] windowValid=${report.windowValid} formalGate=${report.formalGate} usedHeadless=${report.chrome && report.chrome.usedHeadless} gpu.isHardwareGpu=${report.gpu && report.gpu.isHardwareGpu}`);
   stdout(`[air-perf] gpu.renderer=${report.gpu ? report.gpu.renderer : null}`);
   stdout(`[air-perf] timing p50(ms): bootPrewarm=${fmt(t.bootPrewarmMs)} mount=${fmt(t.mountMs)} firstFrame=${fmt(t.firstFrameMs)}`);
+  stdout(`[air-perf] phase p50(ms): frame=${fmt(t.frameMs)} layout=${fmt(t.layoutMs)} plan=${fmt(t.planMs)} glUpload=${fmt(t.glUploadMs)} draw=${fmt(t.drawMs)} backdrop=${fmt(t.backdropMs)} wallToSettled=${fmt(t.wallToSettled)}`);
+  if (report.abbaPlan) {
+    stdout(`[air-perf] abbaPlan (plan stub, executor pending; comparison not run) valid=${report.abbaPlan.valid} pairs=${report.abbaPlan.pairs} order=${JSON.stringify(report.abbaPlan.order)}`);
+  }
   const clickSummary = s.interaction && s.interaction.clickToNextPaintMs ? s.interaction.clickToNextPaintMs : null;
   const frameSummary = s.frameStats || null;
   stdout(`[air-perf] frame p50/p95(ms)=${frameSummary ? fmt(frameSummary) : 'null'}/${frameSummary && frameSummary.p95 !== null ? Number(frameSummary.p95).toFixed(3) : 'null'} clickToNextPaint p50/p95(ms)=${clickSummary ? fmt(clickSummary) : 'null'}/${clickSummary && clickSummary.p95 !== null ? Number(clickSummary.p95).toFixed(3) : 'null'}`);
