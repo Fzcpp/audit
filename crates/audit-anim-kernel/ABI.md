@@ -252,7 +252,10 @@ state is thread-local.
   produces the standalone `dist/audit_anim_kernel.wasm` (15 exports / 0
   imports) deterministically for a given checkout path: two fresh
   `CARGO_TARGET_DIR` builds from this worktree are byte-identical.
-  M224 rebuild provenance (renumbered audit-ust1 gridTracks mask):
+  M244 rebuild provenance (added the `grid.rs` path include needed by the
+  M236 `values.rs` grid shorthand expansion): 468,851 B, sha256
+  `214b1e0eab2d90e1e4071ca7d9cbd0f03768fc5d2f32d46b4d595a967b4713d6`;
+  previous M224 rebuild provenance (renumbered audit-ust1 gridTracks mask):
   439,021 B, sha256
   `06ac74b2382396ef203b8dd2a1e96e7469fe5c2c4b1459d973b0ee57eefbce64`;
   previous M203 rework r1 provenance: 438,173 B, sha256

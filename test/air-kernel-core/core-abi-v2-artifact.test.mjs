@@ -1,10 +1,11 @@
-// M211/M234/M239: live real-artifact profile tests for the JS kernel-core loaders
+// M211/M234/M239/M244: live real-artifact profile tests for the JS kernel-core loaders
 // against the committed core ABI v2 wasm artifact
 // (crates/audit-core/dist-v2/audit_core.wasm, 159 exports = 156 functions +
 // memory / __data_end / __heap_base / abi 2 / 0xffe; M234 rebuild carries the
 // two M231 render-plan text-shadow output exports; M239 rebuilt both
-// profiles against the M229 layout UST1 side-table consumer kernel with the
-// same 159 / 156 / abi 2 / 0xffe export surface).
+// profiles against the M229 layout UST1 side-table consumer kernel; M244
+// rebuilt both profiles again against the M236 style gridTracks + env()
+// safe-area kernel, with the same 159 / 156 / abi 2 / 0xffe export surface).
 //
 // The existing abi-v2-profile tests cover the JS-side v2 tables with
 // synthetic export objects; this file pins the actual linked wasm module:
