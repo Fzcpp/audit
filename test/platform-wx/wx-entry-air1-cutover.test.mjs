@@ -904,7 +904,7 @@ test('M1491 (a) canonical subpackage layout: tiny main launcher, audit-engine + 
     assert.equal(built.buildInfo.wasmFiles.length, 2);
     assert.equal(built.buildInfo.auditWasm.stagingMode, 'core');
     assert.equal(built.buildInfo.auditCore.validated, true);
-    assert.equal(built.buildInfo.auditCore.exports, 157);
+    assert.equal(built.buildInfo.auditCore.exports, CORE_WASM_EXPORT_COUNT);
     assert.equal(built.buildInfo.auditCore.imports, 0);
     assert.equal(built.buildInfo.auditCore.br.matchesPlain, true);
     for (const [logicalName, distPath, canonical] of [
@@ -1131,7 +1131,7 @@ test('M1491 (b) engine bundle + createWxEntry().bootGame() renders AIR1 frames i
       assert.equal(controller.platform.getScreenCanvas(), env.state.screenCanvas);
 
       // Unified core loaded once from the audit-wasm subpackage path; the same
-      // exports feed font (audit-core ABI v2 157 exports) and layout.
+      // exports feed font (unified ABI v2 audit-core exports) and layout.
       assert.ok(env.state.wasmCalls.includes(WX_ENTRY_AUDIT_CORE_WASM_PATHS.core), `core must load from ${WX_ENTRY_AUDIT_CORE_WASM_PATHS.core}: ${env.state.wasmCalls.join(',')}`);
       assert.equal(controller.coreWasm.path, WX_ENTRY_AUDIT_CORE_WASM_PATHS.core);
       assert.equal(controller.coreWasm.profile, 'audit-core');

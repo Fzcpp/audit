@@ -512,7 +512,7 @@ test('M186 validateAuditCoreArtifact: real committed pair passes; fake wasm / ba
     () => validateAuditCoreArtifact(core, Buffer.from('definitely-not-brotli', 'utf8')),
     isCode('WX_BUILD_AUDIT_CORE_BR_INVALID'),
   );
-  // Valid standalone font shaper wasm (18 exports, not 157) fails the core export contract.
+  // Valid standalone font shaper wasm (18 exports, not the audit-core surface) fails the core export contract.
   const font = fs.readFileSync(FONT_DIST);
   assert.throws(
     () => validateAuditCoreArtifact(font, brotliCompressSync(font)),

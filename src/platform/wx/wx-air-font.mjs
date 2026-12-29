@@ -38,6 +38,7 @@ import {
   loadWxCoreWasm,
   selectCoreNamespaceExports,
   validateWasmExports,
+  verifyCoreWasmAbi,
 } from './wx-wasm-loader.mjs';
 
 export const WX_AIR_FONT_SCHEMA_VERSION = 'audit-wx-air-font/1';
@@ -456,12 +457,18 @@ export async function createWxFontShaper(options = {}) {
     wasmExports = validateWasmExports(extractWasmExports(rawResult).exportsObj, { profile: WX_AIR_FONT_CORE_PROFILE });
   }
 
+  // M232 P1: enforce the core-level ABI v2 / capability contract on BOTH
+  // paths (preloaded coreExports and loadWxCoreWasm — idempotent for the
+  // loader path). Previously the preloaded branch only ran export-name
+  // validation and relied on the canonical adapter's own probe, which pins
+  // v1 and is skipped once the fs_* namespace projection is passed instead.
+  verifyCoreWasmAbi(wasmExports, 'wx-air-font-core');
+
   let shaper;
-  // M232: the wx loader owns the core-level ABI v2 contract (abi 2 / caps
-  // 0xffe validated above). The canonical font-core adapter still pins its
-  // optional unified-core probe to v1, so it consumes the validated fs_*
-  // namespace projection (15 fs_* functions + shared memory); the core-probe
-  // surface stays on the loader, never re-litigated with a v1 pin here.
+  // The canonical font-core adapter still pins its optional unified-core
+  // probe to v1, so it consumes the validated fs_* namespace projection
+  // (15 fs_* functions + shared memory); the core-probe surface stays on the
+  // wx loader/verifyCoreWasmAbi above, never re-litigated with a v1 pin here.
   let fontNamespaceExports;
   try {
     fontNamespaceExports = selectCoreNamespaceExports(wasmExports, AUDIT_CORE_FONT_EXPORTS, 'wx-font-namespace');

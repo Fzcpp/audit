@@ -151,7 +151,7 @@ export const WX_BUILD_DEFAULT_APPID = 'audit-wx-build';
 export const DEFAULT_OUT_DIR = 'out/wx-build';
 
 // M1460/M1491/M186/M223: canonical audit wasm staging. The single unified
-// persistent core (`crates/audit-core/dist/audit_core.wasm` + its committed
+// persistent core (`crates/audit-core/dist-v2/audit_core.wasm` + its committed
 // brotli twin `audit_core.wasm.br`) at the runtime loader paths
 // (`WX_ENTRY_AUDIT_CORE_WASM_PATHS`) is the ONLY wasm build-wx stages. The
 // retired standalone layout/font shaper wasm is rejected fail-closed.

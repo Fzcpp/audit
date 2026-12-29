@@ -172,7 +172,7 @@ const isLoaderError = (code) => (e) => e instanceof WxWasmLoaderError && e.code 
 
 test('happy path: real loadWxCoreWasm + mock WXWebAssembly bridge yields genuine AirFontShaper from the unified core namespace', async () => {
   assert.equal(WX_AIR_FONT_SCHEMA_VERSION, 'audit-wx-air-font/1');
-  // M186/M223/M232: the unified core ABI v2 (157 exports) is the only font wasm profile.
+  // M186/M223/M232: the unified core ABI v2 (155 required exports) is the only font wasm profile.
   assert.equal(WX_AIR_FONT_CORE_PROFILE, 'audit-core');
   assert.equal(WX_AIR_FONT_CORE_PACKAGE_PATH, 'audit-wasm/audit_core.wasm');
   assert.equal(WASM_EXPORT_PROFILES[WX_AIR_FONT_CORE_PROFILE].expectedExportCount, AUDIT_CORE_EXPORTS.length);
@@ -574,4 +574,32 @@ test('M223 loader cross-check: the retired standalone profile is rejected; the u
   assert.equal(res.profile, 'audit-core');
   assert.equal(res.exportCount, CORE_WASM_EXPORT_COUNT);
   assert.equal(res.validatedExports, true);
+});
+
+test('M232 P1 preloaded coreExports enforces the core ABI v2 / capability contract fail-closed', async () => {
+  const realExports = new WebAssembly.Instance(new WebAssembly.Module(readCoreWasmBytes())).exports;
+  const ok = await createWxFontShaper({ coreExports: realExports });
+  assert.ok(ok.shaper instanceof AirFontShaper);
+  ok.shaper.dispose();
+
+  // Wrong core ABI version (v1) fails closed on the preloaded path.
+  await assert.rejects(
+    () => createWxFontShaper({ coreExports: { ...realExports, air_core_abi_version: () => 1 } }),
+    isLoaderError('WX_WASM_CORE_ABI_INVALID'),
+  );
+  // Missing FONT capability bit (0x10) fails closed.
+  await assert.rejects(
+    () => createWxFontShaper({ coreExports: { ...realExports, air_core_capabilities: () => 0xffe & ~0x10 } }),
+    isLoaderError('WX_WASM_CORE_ABI_INVALID'),
+  );
+  // Missing HIT_TEST capability bit (0x100) fails closed.
+  await assert.rejects(
+    () => createWxFontShaper({ coreExports: { ...realExports, air_core_capabilities: () => 0xffe & ~0x100 } }),
+    isLoaderError('WX_WASM_CORE_ABI_INVALID'),
+  );
+  // Legacy v1 capability mask (0x7e) fails closed.
+  await assert.rejects(
+    () => createWxFontShaper({ coreExports: { ...realExports, air_core_capabilities: () => 0x7e } }),
+    isLoaderError('WX_WASM_CORE_ABI_INVALID'),
+  );
 });
