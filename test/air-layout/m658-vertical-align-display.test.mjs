@@ -130,10 +130,12 @@ test('M658: vertical-align text-bottom aligns to the tallest text bottom', () =>
   assert.equal(res.nodes.get(ib).y, 10);
 });
 
-test('M658: unknown / length vertical-align values fall back to declared baseline', () => {
-  // Declared strings outside the known set align like 'baseline' (y = 10);
-  // non-string hook results (42, null) count as undeclared and keep y = 0.
-  for (const va of ['super', 'sub', '50%', '10px', 'garbage']) {
+test('M658: unknown / keyword vertical-align values keep the legacy baseline fallback', () => {
+  // Declared strings outside the keyword set and outside the numeric AIRS
+  // field 20 grammar align like 'baseline' (y = 10); non-string hook results
+  // (42, null) count as undeclared and keep y = 0. Numeric length/percentage
+  // declarations now ride the kernel vertical-align side slot (CSS raise).
+  for (const va of ['super', 'sub', 'garbage']) {
     const { ib, res } = lineWithIb(va);
     assert.equal(res.nodes.get(ib).y, 10, String(va));
   }

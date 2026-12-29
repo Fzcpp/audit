@@ -90,14 +90,17 @@ test('M926 boot wrapper forwards computed vertical-align and flex order into the
   const ib = findByClass(va.asmDoc.documentElement, 'ib');
   assert.equal(va.res.nodes.get(ib).y, 10, 'baseline dy forwarded on the boot path');
 
-  // r1 P2: a declared length forwards verbatim so the engine maps it to
-  // baseline; dropping it would collapse to the undeclared y=0 top alignment.
+  // r1 P2 / M117: a declared length forwards verbatim and now rides AIRS
+  // field 20; the kernel applies the CSS raise (2em at the default 16px
+  // font-size raises 32px from the true baseline y=4.8 -> y=-27.2) instead of
+  // mapping lengths to the baseline keyword (legacy y=10).
   const len = bootLayout('<html><body><div class="wrap">hi<span class="ib"></span></div></body></html>', [
     decls('.wrap', [['width', '800px']]),
     decls('.ib', [['display', 'inline-block'], ['width', '30px'], ['height', '10px'], ['vertical-align', '2em']], 1),
   ]);
   const lenIb = findByClass(len.asmDoc.documentElement, 'ib');
-  assert.equal(len.res.nodes.get(lenIb).y, 10, 'vertical-align: 2em dy forwarded on the boot path (engine maps to baseline)');
+  assert.ok(Math.abs(len.res.nodes.get(lenIb).y - (-27.2)) < 1e-3,
+    `vertical-align: 2em CSS raise forwarded on the boot path, got ${len.res.nodes.get(lenIb).y}`);
 
   const fx = bootLayout('<html><body><div class="fx"><div class="a"></div><div class="b"></div></div></body></html>', [
     decls('.fx', [['display', 'flex'], ['width', '200px'], ['height', '100px']]),

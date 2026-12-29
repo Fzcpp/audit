@@ -208,6 +208,7 @@ const LINE_OFF_W = 24;
 const LINE_OFF_H = 28;
 const LINE_OFF_BASELINE_Y = 32;
 const LINE_OFF_FLAGS = 36;
+const LINE_FLAG_ELLIPSIS = 1 << 2;
 
 const PSEUDO_OFF_NODE_ROW = 0;
 const PSEUDO_OFF_ORIGIN_ROW = 4;
@@ -1533,7 +1534,7 @@ function buildDefaultWords() {
   return words;
 }
 
-function v1WordsToV2(v1, node, env, record) {
+function v1WordsToV2(v1, node, env, record, capture = null) {
   const words = new Uint32Array(STYLE_WORDS);
   if (!v1) return words;
   const u = (slot) => (v1[slot] >>> 0);
@@ -1623,7 +1624,7 @@ function v1WordsToV2(v1, node, env, record) {
     words[V2W.Z_INDEX_KIND] = STYLE_V2_KIND.zIndex.integer;
     words[V2W.Z_INDEX_VALUE] = zIndex >>> 0;
   }
-  if (node && env) applySideChannelOverrides(words, node, env, null, record || null);
+  if (node && env) applySideChannelOverrides(words, node, env, null, record || null, null, capture);
   return words;
 }
 
@@ -1762,7 +1763,7 @@ function readI32FromWords(v1, slot) {
   return v1[slot] | 0;
 }
 
-function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, flags = null) {
+function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, flags = null, capture = null) {
   if (!words) return;
   // `onlyMissing` is the StyleRecord v2 consumer mode: the 128-word record is
   // authoritative for every field it can carry, so only fields that are still
@@ -1870,6 +1871,7 @@ function applySideChannelOverrides(words, node, env, pseudoDescriptor, record, f
     }
   }
   if (needVerticalAlign && verticalAlign !== null) {
+    if (capture && typeof capture === 'object') capture.verticalAlignRaw = verticalAlign;
     const normalizedVa = normalizeVerticalAlignValue(verticalAlign);
     if (normalizedVa !== null) applyVerticalAlign(words, normalizedVa);
   }
@@ -2441,7 +2443,18 @@ const SIDE_FIELD = Object.freeze({
   BORDER_SPACING: 15,
   CAPTION_SIDE: 16,
   EMPTY_CELLS: 17,
+  TEXT_OVERFLOW: 18,
+  TRANSFORM_PCT_FLAGS: 19,
+  VERTICAL_ALIGN: 20,
 });
+const SIDE_TEXT_OVERFLOW_CLIP = 1;
+const SIDE_TEXT_OVERFLOW_ELLIPSIS = 2;
+const SIDE_TRANSFORM_PCT_TRANSLATE_X = 1 << 0;
+const SIDE_TRANSFORM_PCT_TRANSLATE_Y = 1 << 1;
+const SIDE_TRANSFORM_PCT_SCALE_X = 1 << 2;
+const SIDE_TRANSFORM_PCT_SCALE_Y = 1 << 3;
+const SIDE_TRANSFORM_PCT_MASK = SIDE_TRANSFORM_PCT_TRANSLATE_X | SIDE_TRANSFORM_PCT_TRANSLATE_Y
+  | SIDE_TRANSFORM_PCT_SCALE_X | SIDE_TRANSFORM_PCT_SCALE_Y;
 const SIDE_LEGACY_DISPLAY_TO_CODE = Object.freeze({
   9: 9, 10: 10, 11: 15, 12: 16, 13: 17, 14: 14, 15: 21, 16: 20, 17: 19, 18: 18,
 });
@@ -2758,6 +2771,146 @@ function sideGridAutoFlowBits(raw) {
     else if (tok === 'row') saw = true;
   }
   return saw ? bits : null;
+}
+
+function normalizeSideTextOverflow(raw, depth = 0) {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === 'number') return raw === 1 ? 'ellipsis' : (raw === 0 ? 'clip' : null);
+  if (typeof raw === 'string') {
+    const s = raw.trim().toLowerCase();
+    if (s === 'ellipsis') return 'ellipsis';
+    if (s === 'clip') return 'clip';
+    return null;
+  }
+  if (typeof raw === 'object') {
+    if (depth >= 8) return null;
+    let inner;
+    try {
+      inner = raw.textOverflow !== undefined ? raw.textOverflow
+        : (raw['text-overflow'] !== undefined ? raw['text-overflow']
+          : (raw.value !== undefined ? raw.value : raw.text));
+    } catch (_rawReadError) { return null; }
+    return normalizeSideTextOverflow(inner, depth + 1);
+  }
+  return null;
+}
+
+function readSideTextOverflowFromStyleFields(source) {
+  if (source === null || source === undefined || typeof source !== 'object') return null;
+  try {
+    if (ArrayBuffer.isView(source) || source instanceof ArrayBuffer) return null;
+  } catch (_sourceKindErr) { return null; }
+  try {
+    const raw = source.textOverflow !== undefined ? source.textOverflow : source['text-overflow'];
+    const norm = normalizeSideTextOverflow(raw);
+    if (norm !== null) return norm;
+    const css = source.cssText;
+    if (typeof css === 'string' && css) {
+      let found = null;
+      const decls = css.split(';');
+      for (let i = 0; i < decls.length; i += 1) {
+        const decl = decls[i];
+        const idx = decl.indexOf(':');
+        if (idx < 0) continue;
+        if (decl.slice(0, idx).trim().toLowerCase() === 'text-overflow') {
+          const val = decl.slice(idx + 1).trim();
+          if (val) found = val;
+        }
+      }
+      const fromCss = normalizeSideTextOverflow(found);
+      if (fromCss !== null) return fromCss;
+    }
+    const getProp = source.getPropertyValue;
+    if (typeof getProp === 'function') {
+      const fromProp = normalizeSideTextOverflow(getProp.call(source, 'text-overflow'));
+      if (fromProp !== null) return fromProp;
+    }
+  } catch (_styleFieldErr) { /* ignore hostile style fields */ }
+  return null;
+}
+
+// AIRS field 20 payload: [unit, f32bits]. Only units representable in the
+// frozen SIDE_UNIT_* table (px/%/em/rem/vw/vh) are encoded; keywords and
+// unrepresentable units/lengths return null (fail-closed: no side payload,
+// the legacy keyword word stays authoritative).
+function sideVerticalAlignPayload(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
+  if (!text) return null;
+  if (/^[+-]?0+(?:\.0*)?$/.test(text)) return [SIDE_UNIT_CODE.px, f32Bits(0)];
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%|em|rem|vw|vh)$/.exec(text);
+  if (!m) return null;
+  const unit = SIDE_UNIT_CODE[m[2]];
+  if (!unit) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value) || !Number.isFinite(Math.fround(value))) return null;
+  return [unit, f32Bits(value)];
+}
+
+// AIRS field 19 payload: subset of TRANSFORM_PCT_MASK. Percent translate
+// coefficients come from the resolver v2 transforms row (translatePercentX =
+// pctW[0], translatePercentY = pctH[1], translatePercentCrossX = pctH[0],
+// translatePercentCrossY = pctW[1]). Scale percentage flags have no
+// representable field in the rev-0 transforms row, so they stay unset
+// (fail-closed) rather than being guessed from the folded matrix.
+function sideTransformPctFlagsFromV2Row(row) {
+  if (!row || typeof row !== 'object') return 0;
+  if (!Array.isArray(row.matrix) || row.matrix.length !== 6) return 0;
+  for (let i = 0; i < 6; i += 1) {
+    if (!Number.isFinite(Number(row.matrix[i]))) return 0;
+  }
+  const readPct = (value) => {
+    if (value === undefined || value === null) return 0;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : NaN;
+  };
+  const tx = readPct(row.translatePercentX);
+  const ty = readPct(row.translatePercentY);
+  const cx = readPct(row.translatePercentCrossX);
+  const cy = readPct(row.translatePercentCrossY);
+  if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(cx) || !Number.isFinite(cy)) return 0;
+  let flags = 0;
+  if (tx !== 0 || cx !== 0) flags |= SIDE_TRANSFORM_PCT_TRANSLATE_X;
+  if (ty !== 0 || cy !== 0) flags |= SIDE_TRANSFORM_PCT_TRANSLATE_Y;
+  return flags & SIDE_TRANSFORM_PCT_MASK;
+}
+
+function sideTransformPctFlagsFromLegacyEntry(entry) {
+  if (!entry || typeof entry !== 'object') return 0;
+  try {
+    const readPair = (value) => {
+      if (value === null || value === undefined) return null;
+      if (!Array.isArray(value) && !ArrayBuffer.isView(value)) return null;
+      if (value.length < 2) return null;
+      const a = Number(value[0]);
+      const b = Number(value[1]);
+      return Number.isFinite(a) && Number.isFinite(b) ? [a, b] : null;
+    };
+    const pw = readPair(entry.pctW);
+    const ph = readPair(entry.pctH);
+    let wx = pw ? pw[0] : 0;
+    let wy = pw ? pw[1] : 0;
+    let hx = ph ? ph[0] : 0;
+    let hy = ph ? ph[1] : 0;
+    if (!pw) {
+      if (typeof entry.pctX === 'number') {
+        if (!Number.isFinite(entry.pctX)) return 0;
+        wx = entry.pctX;
+      }
+    }
+    if (!ph) {
+      if (typeof entry.pctY === 'number') {
+        if (!Number.isFinite(entry.pctY)) return 0;
+        hy = entry.pctY;
+      }
+    }
+    let flags = 0;
+    if (wx !== 0 || hx !== 0) flags |= SIDE_TRANSFORM_PCT_TRANSLATE_X;
+    if (wy !== 0 || hy !== 0) flags |= SIDE_TRANSFORM_PCT_TRANSLATE_Y;
+    return flags & SIDE_TRANSFORM_PCT_MASK;
+  } catch (_entryErr) {
+    return 0;
+  }
 }
 
 function sidePickGridValue(gs, keys) {
@@ -3900,6 +4053,7 @@ export function createRustLayout(options = {}) {
     let v1 = recordV1;
     let v2 = recordV2;
     let fromV2Record = v2 !== null;
+    let verticalAlignRaw = null;
 
     if (!pseudoName && v2 === null) {
       let hookedV2 = null;
@@ -3935,11 +4089,15 @@ export function createRustLayout(options = {}) {
       // authoritative input; only fields the record cannot carry yet consult
       // the legacy side-channel hooks.
       v2 = new Uint32Array(v2);
+      const vaCapture = { verticalAlignRaw: null };
       applySideChannelOverrides(v2, pseudoName ? null : node, env, pseudoSpec || null, record, {
         onlyMissing: true,
-      });
+      }, vaCapture);
+      verticalAlignRaw = vaCapture.verticalAlignRaw;
     } else if (!v2 && v1) {
-      v2 = v1WordsToV2(v1, pseudoSpec ? null : node, pseudoSpec ? null : env, pseudoSpec ? null : record);
+      const vaCapture = { verticalAlignRaw: null };
+      v2 = v1WordsToV2(v1, pseudoSpec ? null : node, pseudoSpec ? null : env, pseudoSpec ? null : record, vaCapture);
+      verticalAlignRaw = vaCapture.verticalAlignRaw;
       if (pseudoSpec) {
         const synthetic = pseudoSpec.syntheticPseudoNode || null;
         if (pseudoSpec.marginAuto !== undefined) {
@@ -3964,11 +4122,13 @@ export function createRustLayout(options = {}) {
         const snap2 = styleSnapshotFromV1(v1Again);
         const outAgain = finishStyleMeta(node, env, words, v1Again, snap2, record, pseudoSpec);
         outAgain.fromV2 = fromV2Record;
+        outAgain.verticalAlignRaw = verticalAlignRaw;
         return outAgain;
       }
     }
     const out = finishStyleMeta(node, env, words, v1, snapshot, record, pseudoSpec);
     out.fromV2 = fromV2Record;
+    out.verticalAlignRaw = verticalAlignRaw;
     return out;
   }
 
@@ -4351,6 +4511,7 @@ export function createRustLayout(options = {}) {
           node: nodes[row],
           words,
           pseudoSpec: null,
+          verticalAlignRaw: null,
         };
       } else {
         meta[row] = resolveStyleFor(nodes[row], env, null, null);
@@ -4609,9 +4770,14 @@ export function createRustLayout(options = {}) {
       }
     }
 
-    // 2c. ABI v2 side tables: raw display overrides, grid tracks/placement and
-    // table formatting properties, keyed by style_id (node row index). The
-    // stream is re-sent every layout pass (empty stream clears stale rows).
+    // 2c. ABI v2 side tables: raw display overrides, grid tracks/placement,
+    // table formatting properties, text-overflow (+ measured ellipsis advance),
+    // transform percent flags and numeric vertical-align, keyed by style_id
+    // (node row index). The stream is re-sent every layout pass (empty stream
+    // clears stale rows).
+    let layoutLegacySideTables = null;
+    let layoutLegacyTransformTable = null;
+    let layoutV2Transforms = null;
     const sideTableRecords = [];
     {
       const gridDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'grid');
@@ -4625,11 +4791,143 @@ export function createRustLayout(options = {}) {
         return code === gridDisplayCode || code === inlineGridDisplayCode;
       };
       const tableCtxViewport = { width: vp.width, height: vp.height };
+
+      // Field 18 (text-overflow / ellipsis advance): legacy hook + style
+      // field channels, mirroring the JS ellipsis post-pass below. Text rows
+      // carry the effective mode (hook walk from the text node up through the
+      // ancestor chain, falling back to the engine-level default); element
+      // rows carry their own declaration. The optional U+2026 advance is
+      // measured once per eligible text row via the host measure hook and
+      // omitted (fail-closed) when unmeasurable/non-finite/negative.
+      const textOverflowDefaultRaw = callOptions && callOptions.textOverflow !== undefined
+        ? callOptions.textOverflow
+        : opts.textOverflow;
+      const textOverflowDefault = normalizeSideTextOverflow(textOverflowDefaultRaw);
+      const textOverflowNodeCache = new Map();
+      const declaredTextOverflowAt = (row) => {
+        if (textOverflowNodeCache.has(row)) return textOverflowNodeCache.get(row);
+        let value = null;
+        const rowNode = nodes[row];
+        if (typeof env.getTextOverflow === 'function') {
+          let raw;
+          try { raw = env.getTextOverflow(rowNode, null); } catch (_tfErr) { raw = undefined; }
+          value = normalizeSideTextOverflow(raw);
+        }
+        if (value === null) {
+          const rowInfo = meta[row];
+          if (rowInfo) value = readSideTextOverflowFromStyleFields(rowInfo.record);
+          if (value === null) value = readSideTextOverflowFromStyleFields(rowNode);
+          if (value === null && rowNode && typeof rowNode === 'object') {
+            value = readSideTextOverflowFromStyleFields(safeGet(rowNode, 'style'));
+          }
+        }
+        textOverflowNodeCache.set(row, value);
+        return value;
+      };
+      const textOverflowForTextRow = (row) => {
+        let cursor = row;
+        let hops = 0;
+        while (cursor >= 0 && hops < 10000) {
+          const declared = declaredTextOverflowAt(cursor);
+          if (declared !== null) return declared;
+          cursor = parentRows[cursor];
+          hops += 1;
+        }
+        return textOverflowDefault;
+      };
+      const textOverflowPayload = (mode, advance) => {
+        if (mode !== 'clip' && mode !== 'ellipsis') return null;
+        const payload = [mode === 'ellipsis' ? SIDE_TEXT_OVERFLOW_ELLIPSIS : SIDE_TEXT_OVERFLOW_CLIP];
+        if (advance !== null && advance !== undefined) payload.push(advance >>> 0);
+        return payload;
+      };
+      // Only text-row ancestor elements need the hook-backed text-overflow
+      // lookup for their own side record; unrelated elements skip the hook
+      // fan-out (style-field declarations stay cheap and unconditional).
+      const textAncestorRow = new Uint8Array(n);
       for (let row = 0; row < n; row += 1) {
-        if (isTextRows[row] || hidden[row]) continue;
+        if (!isTextRows[row]) continue;
+        let ancestor = parentRows[row];
+        let hops = 0;
+        while (ancestor >= 0 && ancestor < n && hops < n) {
+          if (textAncestorRow[ancestor] !== 0) break;
+          textAncestorRow[ancestor] = 1;
+          ancestor = parentRows[ancestor];
+          hops += 1;
+        }
+      }
+
+      // Field 19 (transform pct flags): resolver v2 transforms row (ref word
+      // 110) preferred, legacy v1 transforms table fallback, matching the
+      // M922 post-pass below. Read the legacy table once per pass.
+      if (typeof env.getSideTables === 'function') {
+        try { layoutLegacySideTables = env.getSideTables(); } catch (_sideErr) { layoutLegacySideTables = null; }
+      } else if (env.sideTables !== undefined && env.sideTables !== null) {
+        layoutLegacySideTables = typeof env.sideTables === 'function' ? env.sideTables() : env.sideTables;
+      }
+      layoutLegacyTransformTable = layoutLegacySideTables && typeof layoutLegacySideTables === 'object'
+        ? (layoutLegacySideTables.transforms !== undefined ? layoutLegacySideTables.transforms : layoutLegacySideTables.transform)
+        : null;
+      const hasLegacyTransformTable = !!layoutLegacyTransformTable && typeof layoutLegacyTransformTable === 'object';
+      layoutV2Transforms = env.styleRecordV2SideTables && Array.isArray(env.styleRecordV2SideTables.transforms)
+        ? env.styleRecordV2SideTables.transforms
+        : null;
+      const legacyTransformEntryAt = (ref) => {
+        if (!hasLegacyTransformTable) return undefined;
+        try {
+          if (Array.isArray(layoutLegacyTransformTable) || ArrayBuffer.isView(layoutLegacyTransformTable)) return layoutLegacyTransformTable[ref];
+          if (typeof layoutLegacyTransformTable.get === 'function') return layoutLegacyTransformTable.get(ref);
+          if (Object.prototype.hasOwnProperty.call(layoutLegacyTransformTable, ref)) return layoutLegacyTransformTable[ref];
+        } catch (_entryErr) { return undefined; }
+        return undefined;
+      };
+      const transformPctFlagsForRow = (info) => {
+        let entry = null;
+        let fromV2 = false;
+        if (info.v1 && hasLegacyTransformTable) {
+          const ref = info.v1[STYLE_U32.TRANSFORM_REF] >>> 0;
+          if (ref !== AUX_NONE) {
+            const legacyEntry = legacyTransformEntryAt(ref);
+            if (legacyEntry) entry = legacyEntry;
+          }
+        }
+        if (!entry && layoutV2Transforms) {
+          const v2Ref = info.words[V2_TRANSFORM_REF_WORD] >>> 0;
+          if (v2Ref > 0) {
+            const row = layoutV2Transforms[v2Ref - 1];
+            if (row && typeof row === 'object') { entry = row; fromV2 = true; }
+          }
+        }
+        if (!entry) return 0;
+        return fromV2
+          ? sideTransformPctFlagsFromV2Row(entry)
+          : sideTransformPctFlagsFromLegacyEntry(entry);
+      };
+
+      for (let row = 0; row < n; row += 1) {
+        if (hidden[row]) continue;
         const info = meta[row];
         const node = nodes[row];
         const fields = [];
+        if (isTextRows[row]) {
+          const wsKw = info.snapshot && info.snapshot.whiteSpaceKeyword;
+          if (wsKw === 'nowrap' || wsKw === 'pre') {
+            const mode = textOverflowForTextRow(row);
+            if (mode === 'clip' || mode === 'ellipsis') {
+              let advance = null;
+              if (mode === 'ellipsis') {
+                const measured = measureWidthOf('\u2026', info.snapshot, info.record, env.measureTextRun);
+                if (Number.isFinite(measured) && measured >= 0 && Number.isFinite(Math.fround(measured))) {
+                  advance = f32Bits(measured);
+                }
+              }
+              const payload = textOverflowPayload(mode, advance);
+              if (payload) fields.push([SIDE_FIELD.TEXT_OVERFLOW, payload]);
+            }
+          }
+          if (fields.length > 0) sideTableRecords.push([row, fields]);
+          continue;
+        }
         const rawV1Display = info.v1 ? (info.v1[STYLE_U32.DISPLAY] >>> 0) : 0;
         if (rawV1Display >= DISPLAY.TABLE && rawV1Display <= DISPLAY.TABLE_CAPTION) {
           const displayCode = SIDE_LEGACY_DISPLAY_TO_CODE[rawV1Display];
@@ -4723,6 +5021,26 @@ export function createRustLayout(options = {}) {
           }
           if (!tableFields) tableFields = collectSideTableStyle(node, info.record, env, tableCtx);
           for (const f of tableFields) fields.push(f);
+        }
+        let declaredOverflow = null;
+        if (textAncestorRow[row] !== 0) {
+          declaredOverflow = declaredTextOverflowAt(row);
+        } else {
+          declaredOverflow = readSideTextOverflowFromStyleFields(info.record);
+          if (declaredOverflow === null) declaredOverflow = readSideTextOverflowFromStyleFields(node);
+          if (declaredOverflow === null && node && typeof node === 'object') {
+            declaredOverflow = readSideTextOverflowFromStyleFields(safeGet(node, 'style'));
+          }
+        }
+        if (declaredOverflow !== null) {
+          const payload = textOverflowPayload(declaredOverflow, null);
+          if (payload) fields.push([SIDE_FIELD.TEXT_OVERFLOW, payload]);
+        }
+        const transformPctFlags = transformPctFlagsForRow(info);
+        if (transformPctFlags !== 0) fields.push([SIDE_FIELD.TRANSFORM_PCT_FLAGS, [transformPctFlags]]);
+        if (typeof info.verticalAlignRaw === 'string') {
+          const vaPayload = sideVerticalAlignPayload(info.verticalAlignRaw);
+          if (vaPayload) fields.push([SIDE_FIELD.VERTICAL_ALIGN, vaPayload]);
         }
         if (fields.length > 0) sideTableRecords.push([row, fields]);
       }
@@ -5190,7 +5508,13 @@ export function createRustLayout(options = {}) {
             const startChar = outView.getUint32(lb + LINE_OFF_START_CHAR, true);
             const endChar = outView.getUint32(lb + LINE_OFF_END_CHAR, true);
             if (endChar > startChar && startChar < chars.length) {
-              const slice = chars.slice(startChar, Math.min(endChar, chars.length)).join('');
+              const lineFlags = outView.getUint32(lb + LINE_OFF_FLAGS, true);
+              // LINE_FLAG_ELLIPSIS lines reserve the trailing slot (end_char-1)
+              // for the rendered U+2026 ellipsis; the source prefix is
+              // [start_char, end_char - 1).
+              const slice = (lineFlags & LINE_FLAG_ELLIPSIS) !== 0
+                ? `${chars.slice(startChar, Math.min(Math.max(startChar, endChar - 1), chars.length)).join('')}\u2026`
+                : chars.slice(startChar, Math.min(endChar, chars.length)).join('');
               try {
                 Object.defineProperty(line, 'text', {
                   value: slice, enumerable: false, writable: true, configurable: true,
@@ -5242,6 +5566,11 @@ export function createRustLayout(options = {}) {
       if (kind === 0) {
         const sourceText = isTextRows[originRow] ? textOfRows[originRow] : '';
         const box = readBoxAt(rowOffset, sourceText);
+        if ((flagsOut & OUT_ELLIPSIS) !== 0) {
+          box.ellipsis = true;
+          const lineText = box.lines.length > 0 ? box.lines[0].text : undefined;
+          if (typeof lineText === 'string') box.ellipsisText = lineText;
+        }
         boxByRow[originRow] = box;
         nodesMap.set(nodes[originRow], box);
       } else if (kind === 1 || kind === 2) {
@@ -5267,20 +5596,9 @@ export function createRustLayout(options = {}) {
     // The resolver's typed StyleRecord v2 `transforms` side table (ref word 110)
     // is consumed first; legacy v1 `tables.transforms` stays the fallback.
     {
-      const v2Transforms = env.styleRecordV2SideTables && Array.isArray(env.styleRecordV2SideTables.transforms)
-        ? env.styleRecordV2SideTables.transforms
-        : null;
-      let transformTable = null;
-      let tables = null;
-      if (typeof env.getSideTables === 'function') {
-        try { tables = env.getSideTables(); } catch (_sideErr) { tables = null; }
-      } else if (env.sideTables !== undefined && env.sideTables !== null) {
-        tables = typeof env.sideTables === 'function' ? env.sideTables() : env.sideTables;
-      }
-      if (tables && typeof tables === 'object') {
-        transformTable = tables.transforms !== undefined ? tables.transforms : tables.transform;
-      }
-      const hasV1Table = transformTable && typeof transformTable === 'object';
+      const v2Transforms = layoutV2Transforms;
+      const transformTable = layoutLegacyTransformTable;
+      const hasV1Table = !!transformTable && typeof transformTable === 'object';
       if (v2Transforms || hasV1Table) {
         const entryAt = (ref) => {
           if (!hasV1Table) return undefined;
