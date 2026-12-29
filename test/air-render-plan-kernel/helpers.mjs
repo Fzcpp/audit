@@ -1,10 +1,14 @@
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { encodeStyleRecordV2 } from '../../src/air-contracts/style-record-v2.mjs';
+import { groupInstances } from '../../src/air-render/batch.mjs';
 import {
+  buildRenderPlan,
   normalizeTransformOriginRecord,
+  packRenderPlan,
   renderPlanItemToInstanceFields,
 } from '../../src/air-runtime/render-plan.mjs';
 
@@ -889,3 +893,97 @@ export function projectJsBatch(batch) {
 }
 
 export { bitsToF32 };
+
+export function buildReference(scene) {
+  const plan = buildRenderPlan({
+    root: scene.root,
+    styleOf: scene.styleOf,
+    layoutOf: scene.layoutOf,
+    textRunsProvider: scene.textRunsProvider,
+    sideTables: scene.sideTables,
+    viewport: scene.viewport,
+  });
+  const packed = packRenderPlan(plan);
+  const grouped = groupInstances(packed.buffer, packed.instanceCount);
+  return { plan, packed, grouped };
+}
+
+export function assertGradTableParity(kernel, jsGradTable, label) {
+  if (!jsGradTable) {
+    assert.equal(kernel.gradTable.present, false, `${label}: grad table absent`);
+    assert.equal(kernel.gradTable.len, 0, `${label}: grad table len 0`);
+    assert.equal(kernel.gradTable.width, 0, `${label}: grad table width 0`);
+    assert.equal(kernel.gradTable.stopCount, 0, `${label}: grad table stopCount 0`);
+    assert.equal(kernel.gradTable.usedTexels, 0, `${label}: grad table usedTexels 0`);
+    assert.equal(kernel.gradTable.version, 0, `${label}: grad table version 0`);
+    return;
+  }
+  assert.equal(kernel.gradTable.present, true, `${label}: grad table present`);
+  assert.equal(jsGradTable.height, 1, `${label}: JS grad table height`);
+  assert.equal(jsGradTable.texelsPerStop, 2, `${label}: JS grad table texelsPerStop`);
+  assert.equal(jsGradTable.floatsPerStop, 8, `${label}: JS grad table floatsPerStop`);
+  assert.equal(kernel.gradTable.width, jsGradTable.width, `${label}: grad table width`);
+  assert.equal(kernel.gradTable.stopCount, jsGradTable.stopCount, `${label}: grad table stopCount`);
+  assert.equal(kernel.gradTable.usedTexels, jsGradTable.usedTexels, `${label}: grad table usedTexels`);
+  assert.equal(kernel.gradTable.version, jsGradTable.version, `${label}: grad table version`);
+  assert.equal(kernel.gradTable.len, jsGradTable.data.length, `${label}: grad table float length`);
+  assert.equal(kernel.gradTable.len, kernel.gradTable.width * 4, `${label}: width*4 == len`);
+  assert.equal(kernel.gradTable.usedTexels, kernel.gradTable.stopCount * 2, `${label}: stopCount*2 == usedTexels`);
+  assert.deepEqual(
+    Array.from(kernel.gradTable.data),
+    Array.from(jsGradTable.data),
+    `${label}: grad table data parity`,
+  );
+}
+
+export function assertParity(scene, kernel, label) {
+  const { plan, packed, grouped } = buildReference(scene);
+  assert.equal(
+    kernel.status,
+    0,
+    `${label}: kernel build status ${kernel.status} (feature=${kernel.unsupportedFeature}, node=${kernel.unsupportedNode}, error=${kernel.protocolError})`,
+  );
+  assert.equal(kernel.itemCount, plan.items.length, `${label}: item count`);
+  assert.equal(kernel.instanceCount, plan.items.length, `${label}: instance count`);
+  assert.deepEqual(
+    decodeItemRows(kernel.items),
+    plan.items.map(projectJsItem),
+    `${label}: item row parity`,
+  );
+  assert.equal(
+    kernel.itemMatrices.length,
+    plan.items.length * ITEM_MATRIX_STRIDE_FLOATS,
+    `${label}: item matrix table length`,
+  );
+  assert.deepEqual(
+    decodeItemMatrixRows(kernel.itemMatrices),
+    plan.items.map((item) => {
+      const row = projectJsItemMatrix(item);
+      return { matrix: row.slice(0, 6), origin: row.slice(6, 8) };
+    }),
+    `${label}: item matrix / origin table parity`,
+  );
+  const expectedInstances = new Uint8Array(
+    packed.buffer.buffer,
+    packed.buffer.byteOffset,
+    packed.buffer.byteLength,
+  );
+  const actualInstances = new Uint8Array(
+    kernel.instances.buffer,
+    kernel.instances.byteOffset,
+    kernel.instances.byteLength,
+  );
+  assert.equal(actualInstances.length, expectedInstances.length, `${label}: instance byte length`);
+  assert.deepEqual(
+    Array.from(actualInstances),
+    Array.from(expectedInstances),
+    `${label}: instance buffer byte parity`,
+  );
+  assert.deepEqual(
+    decodeBatchRows(kernel.batches),
+    grouped.batches.map(projectJsBatch),
+    `${label}: batch parity`,
+  );
+  assertGradTableParity(kernel, plan.gradTable, label);
+  return { plan, packed, grouped, kernel };
+}
