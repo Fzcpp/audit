@@ -1,0 +1,1441 @@
+//! StyleRecord v2 128-word emitter + typed side-row builders.
+//!
+//! Mirrors `src/air-style/style-record-v2-emit.mjs`
+//! (`buildLayoutFields`, `buildStyleRecordV2FromResolved`, paint words,
+//! `gradientRowFromParsed`, `shadowsRowFromLayers`/`combinedShadowsRow`,
+//! `transformRowFromResolved`, `clipShapeRowFromPath`, `filterRowFromChain`,
+//! `buildBackgroundLayersRow`, `textExtrasRowFromResolved`,
+//! `tableStylesRowFromStyle`) for the documented PoC subset.
+
+use crate::cascade::{
+    ComputedEntry, FlexRecord, NodeError, NODE_ERR_NON_REPRESENTABLE, NODE_ERR_UNSUPPORTED,
+};
+use crate::contract::*;
+use crate::side_tables::*;
+use crate::values::{
+    self, clamp01, evaluate_calc, parse_background_position, parse_background_size, parse_length,
+    parse_object_position, split_top_level, split_value_tokens, trim_ws, BgImageLayer, ClipShape,
+    ClipValue, FilterStep, LenUnit, LinearGradient, TransformOrigin,
+};
+
+fn err_non_rep() -> NodeError {
+    NodeError(NODE_ERR_NON_REPRESENTABLE)
+}
+
+fn f32_bits(value: f64) -> Result<u32, NodeError> {
+    if !value.is_finite() {
+        return Err(err_non_rep());
+    }
+    let f = value as f32;
+    if !f.is_finite() {
+        return Err(err_non_rep());
+    }
+    Ok(if f == 0.0 { 0 } else { f.to_bits() })
+}
+
+fn color_from(c: values::Color) -> [f64; 4] {
+    [clamp01(c.r), clamp01(c.g), clamp01(c.b), clamp01(c.a)]
+}
+
+fn len_ctx(entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> values::LengthCtx {
+    values::LengthCtx::new(
+        entry.font_size,
+        entry.root_font_size_for_children,
+        viewport_w,
+        viewport_h,
+    )
+    .with_percent_base(viewport_w)
+}
+
+fn length_unit_code(unit: &LenUnit) -> Result<u32, NodeError> {
+    match unit {
+        LenUnit::Px => Ok(SIDE_U2_PX),
+        LenUnit::Percent => Ok(SIDE_U2_PERCENT),
+        LenUnit::Em => Ok(SIDE_U2_EM),
+        LenUnit::Rem => Ok(SIDE_U2_REM),
+        LenUnit::Vw => Ok(SIDE_U2_VW),
+        LenUnit::Vh => Ok(SIDE_U2_VH),
+        LenUnit::Ch => Ok(SIDE_U2_CH),
+        _ => Err(err_non_rep()),
+    }
+}
+
+fn length_from_unit_enum(value: f64, unit: &LenUnit) -> Result<SideLength, NodeError> {
+    if !value.is_finite() {
+        return Err(err_non_rep());
+    }
+    Ok(SideLength::new(value, length_unit_code(unit)?))
+}
+
+fn calc_length_or_linear(expression: &str, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<SideLength, NodeError> {
+    let ctx = len_ctx(entry, viewport_w, viewport_h);
+    if expression.contains('%') {
+        // decomposeAffinePercentCalc subset: affine in the percent base
+        // (plain calc; min/max/clamp same-slope branches unsupported here).
+        let lower = expression.to_lowercase();
+        if lower.contains("env(") {
+            return Err(err_non_rep());
+        }
+        let eval_at = |base: f64| -> Option<f64> {
+            let c = values::LengthCtx {
+                parent_font_size: ctx.parent_font_size,
+                root_font_size: ctx.root_font_size,
+                viewport_w: ctx.viewport_w,
+                viewport_h: ctx.viewport_h,
+                percent_base: Some(base),
+            };
+            let res = evaluate_calc(expression, &c)?;
+            if res.is_length && res.value.is_finite() {
+                Some(res.value)
+            } else {
+                None
+            }
+        };
+        let v0 = eval_at(0.0).ok_or_else(err_non_rep)?;
+        let v100 = eval_at(100.0).ok_or_else(err_non_rep)?;
+        let v200 = eval_at(200.0).ok_or_else(err_non_rep)?;
+        let pct = v100 - v0;
+        if (v200 - (v0 + 2.0 * pct)).abs() > 1e-6 {
+            return Err(err_non_rep());
+        }
+        if pct != 0.0 && v0 != 0.0 {
+            // linear ({value: pct, unit: 8, pxTerm}) carries an extra pxTerm key
+            // that this slice's fixed SideLength row does not encode.
+            return Err(err_non_rep());
+        }
+        if pct != 0.0 {
+            return Ok(SideLength::new(pct, SIDE_U2_PERCENT));
+        }
+        return Ok(SideLength::new(v0, SIDE_U2_PX));
+    }
+    let res = evaluate_calc(expression, &ctx).ok_or_else(err_non_rep)?;
+    if !res.is_length || !res.value.is_finite() {
+        return Err(err_non_rep());
+    }
+    Ok(SideLength::new(res.value, SIDE_U2_PX))
+}
+
+fn length_from_css_token(token: &str, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<SideLength, NodeError> {
+    let parsed = parse_length(token).ok_or_else(err_non_rep)?;
+    if parsed.unit == LenUnit::Calc {
+        return calc_length_or_linear(&parsed.expression, entry, viewport_w, viewport_h);
+    }
+    if parsed.unit == LenUnit::Auto || parsed.unit == LenUnit::None {
+        return Err(err_non_rep());
+    }
+    length_from_unit_enum(parsed.value, &parsed.unit)
+}
+
+// ---------------------------------------------------------------------------
+// Layout fields (words 0..85)
+// ---------------------------------------------------------------------------
+
+const LEGACY_DISPLAY: &[&str] = &[
+    "none", "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid",
+    "contents", "table", "inline-table", "table-row-group", "table-header-group",
+    "table-footer-group", "table-row", "table-cell", "table-column-group", "table-column",
+    "table-caption",
+];
+const LEGACY_POSITION: &[&str] = &["static", "relative", "absolute", "fixed", "sticky"];
+const LEGACY_BOX_SIZING: &[&str] = &["content-box", "border-box"];
+const LEGACY_OVERFLOW: &[&str] = &["visible", "hidden", "scroll", "auto", "clip"];
+const LEGACY_FLEX_DIRECTION: &[&str] = &["row", "row-reverse", "column", "column-reverse"];
+const LEGACY_FLEX_WRAP: &[&str] = &["nowrap", "wrap", "wrap-reverse"];
+const LEGACY_ALIGN: &[&str] = &["stretch", "flex-start", "flex-end", "center", "baseline", "start", "end", "normal"];
+const LEGACY_JUSTIFY: &[&str] = &["flex-start", "center", "flex-end", "space-between", "space-around", "space-evenly", "normal"];
+const LEGACY_TEXT_ALIGN: &[&str] = &["left", "center", "right", "justify", "start", "end"];
+
+const TABLE_INTERNAL_DISPLAYS: &[&str] = &[
+    "table-row-group", "table-header-group", "table-footer-group", "table-row",
+    "table-column-group", "table-column", "table-caption",
+];
+
+fn legacy_enum_name<'a>(table: &[&'a str], code: u32, field: &str) -> Result<&'a str, NodeError> {
+    table.get(code as usize).copied().ok_or_else(|| {
+        let _ = field;
+        err_non_rep()
+    })
+}
+
+fn enum_keyword(table: &[(&str, u32)], keyword: &str) -> Result<u32, NodeError> {
+    lookup(table, keyword).ok_or_else(err_non_rep)
+}
+
+fn write_length_field(words: &mut [u32; 128], unit_word: usize, value_word: usize, tag: u32, bits: u32) {
+    if tag == 0 {
+        return;
+    }
+    words[unit_word] = tag;
+    if tag != U2_AUTO {
+        words[value_word] = bits;
+    }
+}
+
+fn legacy_length_field(rec: &crate::cascade::LegacyRecord, unit_slot: usize, allow_auto: bool) -> Result<(u32, u32), NodeError> {
+    let unit = rec.read_u32(unit_slot);
+    let value = rec.read_f32(unit_slot + 1) as f64;
+    match unit {
+        U1_PX => Ok((U2_PX, f32_bits(value)?)),
+        U1_PCT => Ok((U2_PERCENT, f32_bits(value)?)),
+        U1_AUTO => {
+            if allow_auto {
+                Ok((U2_AUTO, 0))
+            } else {
+                Err(err_non_rep())
+            }
+        }
+        U1_EM => Ok((U2_EM, f32_bits(value)?)),
+        U1_REM => Ok((U2_REM, f32_bits(value)?)),
+        U1_VW => Ok((U2_VW, f32_bits(value)?)),
+        U1_VH => Ok((U2_VH, f32_bits(value)?)),
+        U1_NONE => Ok((U2_NONE, 0)),
+        _ => Err(err_non_rep()),
+    }
+}
+
+fn write_px_len(words: &mut [u32; 128], unit_word: usize, value_word: usize, bits: u32) {
+    words[unit_word] = U2_PX;
+    words[value_word] = bits;
+}
+
+fn write_layout_fields(words: &mut [u32; 128], entry: &ComputedEntry) -> Result<(), NodeError> {
+    let rec = &entry.record;
+    // display
+    let display_name = legacy_enum_name(LEGACY_DISPLAY, rec.read_u32(L_DISPLAY), "display")?;
+    let display_keyword = if lookup(V2_DISPLAY, display_name).is_some() {
+        display_name
+    } else if TABLE_INTERNAL_DISPLAYS.contains(&display_name) {
+        "block"
+    } else {
+        return Err(err_non_rep());
+    };
+    words[W_DISPLAY] = enum_keyword(V2_DISPLAY, display_keyword)?;
+    // position / box-sizing
+    let position_name = legacy_enum_name(LEGACY_POSITION, rec.read_u32(L_POSITION), "position")?;
+    words[W_POSITION] = enum_keyword(V2_POSITION, position_name)?;
+    let box_sizing_name = legacy_enum_name(LEGACY_BOX_SIZING, rec.read_u32(L_BOX_SIZING), "box-sizing")?;
+    words[W_BOX_SIZING] = enum_keyword(V2_BOX_SIZING, box_sizing_name)?;
+    // overflow
+    let ox = legacy_enum_name(LEGACY_OVERFLOW, rec.read_u32(L_OVERFLOW_X), "overflow-x")?;
+    let oy = legacy_enum_name(LEGACY_OVERFLOW, rec.read_u32(L_OVERFLOW_Y), "overflow-y")?;
+    words[W_OVERFLOW_X] = enum_keyword(V2_OVERFLOW, ox)?;
+    words[W_OVERFLOW_Y] = enum_keyword(V2_OVERFLOW, oy)?;
+    if ox == oy {
+        words[W_OVERFLOW] = enum_keyword(V2_OVERFLOW, ox)?;
+    }
+    // flex direction / wrap
+    let fd = legacy_enum_name(LEGACY_FLEX_DIRECTION, rec.read_u32(L_FLEX_DIR), "flex-direction")?;
+    words[W_FLEX_DIRECTION] = enum_keyword(V2_FLEX_DIRECTION, fd)?;
+    let fw = legacy_enum_name(LEGACY_FLEX_WRAP, rec.read_u32(L_FLEX_WRAP), "flex-wrap")?;
+    words[W_FLEX_WRAP] = enum_keyword(V2_FLEX_WRAP, fw)?;
+    // align-items / justify-content
+    let ai = legacy_enum_name(LEGACY_ALIGN, rec.read_u32(L_ALIGN_ITEMS), "align-items")?;
+    words[W_ALIGN_ITEMS] = enum_keyword(V2_ALIGNMENT, ai)?;
+    let jc = legacy_enum_name(LEGACY_JUSTIFY, rec.read_u32(L_JUSTIFY), "justify-content")?;
+    words[W_JUSTIFY_CONTENT] = enum_keyword(V2_ALIGNMENT, jc)?;
+    // gridStyle alignment words
+    if let Some(gs) = &entry.grid_style {
+        words[W_ALIGN_SELF] = enum_keyword(V2_ALIGNMENT, &gs.align_self.to_lowercase())?;
+        words[W_JUSTIFY_ITEMS] = enum_keyword(V2_ALIGNMENT, &gs.justify_items.to_lowercase())?;
+        words[W_JUSTIFY_SELF] = enum_keyword(V2_ALIGNMENT, &gs.justify_self.to_lowercase())?;
+    }
+    // text-align
+    let ta = legacy_enum_name(LEGACY_TEXT_ALIGN, rec.read_u32(L_TEXT_ALIGN), "text-align")?;
+    words[W_TEXT_ALIGN] = enum_keyword(V2_TEXT_ALIGN, ta)?;
+    // white-space
+    words[W_WHITE_SPACE] = enum_keyword(V2_WHITE_SPACE, &entry.white_space)?;
+
+    // legacy length slots
+    let length_slots: &[(usize, usize, usize, bool)] = &[
+        (L_LEFT_U, W_LEFT_UNIT, W_LEFT_VALUE, true),
+        (L_TOP_U, W_TOP_UNIT, W_TOP_VALUE, true),
+        (L_RIGHT_U, W_RIGHT_UNIT, W_RIGHT_VALUE, true),
+        (L_BOTTOM_U, W_BOTTOM_UNIT, W_BOTTOM_VALUE, true),
+        (L_WIDTH_U, W_WIDTH_UNIT, W_WIDTH_VALUE, true),
+        (L_HEIGHT_U, W_HEIGHT_UNIT, W_HEIGHT_VALUE, true),
+        (L_MIN_W_U, W_MIN_WIDTH_UNIT, W_MIN_WIDTH_VALUE, true),
+        (L_MAX_W_U, W_MAX_WIDTH_UNIT, W_MAX_WIDTH_VALUE, false),
+        (L_MIN_H_U, W_MIN_HEIGHT_UNIT, W_MIN_HEIGHT_VALUE, true),
+        (L_MAX_H_U, W_MAX_HEIGHT_UNIT, W_MAX_HEIGHT_VALUE, false),
+    ];
+    for (legacy_slot, unit_word, value_word, allow_auto) in length_slots {
+        let (tag, bits) = legacy_length_field(rec, *legacy_slot, *allow_auto)?;
+        write_length_field(words, *unit_word, *value_word, tag, bits);
+    }
+
+    // margins
+    let margin_slots: &[(usize, usize, usize, usize)] = &[
+        (0, L_MT, W_MARGIN_TOP_UNIT, W_MARGIN_TOP_VALUE),
+        (1, L_MR, W_MARGIN_RIGHT_UNIT, W_MARGIN_RIGHT_VALUE),
+        (2, L_MB, W_MARGIN_BOTTOM_UNIT, W_MARGIN_BOTTOM_VALUE),
+        (3, L_ML, W_MARGIN_LEFT_UNIT, W_MARGIN_LEFT_VALUE),
+    ];
+    for (side_idx, legacy_slot, unit_word, value_word) in margin_slots {
+        if entry.margin_auto[*side_idx] {
+            words[*unit_word] = U2_AUTO;
+        } else {
+            let bits = f32_bits(rec.read_f32(*legacy_slot) as f64)?;
+            write_px_len(words, *unit_word, *value_word, bits);
+        }
+    }
+    // padding / border widths
+    let px_slots: &[(usize, usize, usize)] = &[
+        (L_PT, W_PADDING_TOP_UNIT, W_PADDING_TOP_VALUE),
+        (L_PR, W_PADDING_RIGHT_UNIT, W_PADDING_RIGHT_VALUE),
+        (L_PB, W_PADDING_BOTTOM_UNIT, W_PADDING_BOTTOM_VALUE),
+        (L_PL, W_PADDING_LEFT_UNIT, W_PADDING_LEFT_VALUE),
+        (L_BT, W_BORDER_TOP_WIDTH_UNIT, W_BORDER_TOP_WIDTH_VALUE),
+        (L_BR, W_BORDER_RIGHT_WIDTH_UNIT, W_BORDER_RIGHT_WIDTH_VALUE),
+        (L_BB, W_BORDER_BOTTOM_WIDTH_UNIT, W_BORDER_BOTTOM_WIDTH_VALUE),
+        (L_BL, W_BORDER_LEFT_WIDTH_UNIT, W_BORDER_LEFT_WIDTH_VALUE),
+        (L_GAP_Y, W_ROW_GAP_UNIT, W_ROW_GAP_VALUE),
+        (L_GAP_X, W_COLUMN_GAP_UNIT, W_COLUMN_GAP_VALUE),
+    ];
+    for (legacy_slot, unit_word, value_word) in px_slots {
+        let bits = f32_bits(rec.read_f32(*legacy_slot) as f64)?;
+        write_px_len(words, *unit_word, *value_word, bits);
+    }
+
+    // flex-basis
+    match &entry.flex_class.record {
+        FlexRecord::None => {}
+        FlexRecord::Number(v) => {
+            write_length_field(
+                words,
+                W_FLEX_BASIS_UNIT,
+                W_FLEX_BASIS_VALUE,
+                U2_PX,
+                f32_bits(*v)?,
+            );
+        }
+        FlexRecord::Auto => {
+            write_length_field(words, W_FLEX_BASIS_UNIT, W_FLEX_BASIS_VALUE, U2_AUTO, 0);
+        }
+        FlexRecord::Length { value, unit } => {
+            write_length_field(
+                words,
+                W_FLEX_BASIS_UNIT,
+                W_FLEX_BASIS_VALUE,
+                *unit,
+                f32_bits(*value)?,
+            );
+        }
+    }
+
+    // scalars
+    let scalar_slots: &[(usize, usize, usize)] = &[
+        (L_FLEX_GROW, W_FLEX_GROW_KIND, W_FLEX_GROW_VALUE),
+        (L_FLEX_SHRINK, W_FLEX_SHRINK_KIND, W_FLEX_SHRINK_VALUE),
+        (L_FONT_SIZE, W_FONT_SIZE_KIND, W_FONT_SIZE_VALUE),
+        (L_OPACITY, W_OPACITY_KIND, W_OPACITY_VALUE),
+    ];
+    for (legacy_slot, kind_word, value_word) in scalar_slots {
+        words[*kind_word] = KIND_VALUE;
+        words[*value_word] = f32_bits(rec.read_f32(*legacy_slot) as f64)?;
+    }
+    // line-height (always px kind)
+    words[W_LINE_HEIGHT_KIND] = LINE_KIND_PX;
+    words[W_LINE_HEIGHT_VALUE] = f32_bits(rec.read_f32(L_LINE_HEIGHT) as f64)?;
+    // z-index (always integer kind)
+    words[W_Z_INDEX_KIND] = Z_KIND_INTEGER;
+    words[W_Z_INDEX_VALUE] = rec.read_i32(L_Z_INDEX) as u32;
+    // order / aspect-ratio / vertical-align are not written by the JS emitter.
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Side row builders
+// ---------------------------------------------------------------------------
+
+fn gradient_row(entry: &ComputedEntry, g: &LinearGradient, viewport_w: f64, viewport_h: f64) -> Result<GradientRow, NodeError> {
+    let kind = if g.repeating {
+        GRADIENT_KIND_REPEATING_LINEAR
+    } else {
+        GRADIENT_KIND_LINEAR
+    };
+    let (angle_value, angle_unit) = match g.angle {
+        Some(a) => {
+            if !a.is_finite() {
+                return Err(err_non_rep());
+            }
+            (a, 1u32) // SIDE_V2_ANGLE_UNIT.deg
+        }
+        None => (0.0, 0u32),
+    };
+    let mut stops = Vec::with_capacity(g.stops.len());
+    for stop in &g.stops {
+        let offset = if let Some(pos) = stop.position {
+            if !pos.is_finite() {
+                return Err(err_non_rep());
+            }
+            SideLength::new(pos * 100.0, SIDE_U2_PERCENT)
+        } else if let Some(len) = &stop.length {
+            if len.unit == LenUnit::Calc {
+                calc_length_or_linear(&len.expression, entry, viewport_w, viewport_h)?
+            } else {
+                length_from_unit_enum(len.value, &len.unit)?
+            }
+        } else {
+            SideLength::unset()
+        };
+        stops.push(GradientStopRow {
+            offset,
+            color: color_from(stop.color),
+        });
+    }
+    Ok(GradientRow {
+        kind,
+        angle_value,
+        angle_unit,
+        center_x: SideLength::unset(),
+        center_y: SideLength::unset(),
+        end_x: SideLength::unset(),
+        end_y: SideLength::unset(),
+        shape: 0,
+        size_kind: 0,
+        size_x: SideLength::unset(),
+        size_y: SideLength::unset(),
+        stops,
+    })
+}
+
+fn shadow_layer_row(layer: &values::ShadowLayer) -> Result<ShadowLayerRow, NodeError> {
+    for v in [layer.offset_x, layer.offset_y, layer.blur, layer.spread] {
+        if !v.is_finite() {
+            return Err(err_non_rep());
+        }
+    }
+    Ok(ShadowLayerRow {
+        offset_x: layer.offset_x,
+        offset_y: layer.offset_y,
+        blur: layer.blur,
+        spread: layer.spread,
+        color: color_from(layer.color),
+        inset: layer.inset,
+    })
+}
+
+fn build_shadows_row(entry: &ComputedEntry) -> Result<Option<ShadowsRow>, NodeError> {
+    let box_layers = &entry.box_shadow;
+    let text_layers = &entry.text_shadow;
+    if !box_layers.is_empty() && !text_layers.is_empty() {
+        let mut layers = Vec::with_capacity(box_layers.len() + text_layers.len());
+        for l in box_layers {
+            layers.push(shadow_layer_row(l)?);
+        }
+        for l in text_layers {
+            layers.push(shadow_layer_row(l)?);
+        }
+        return Ok(Some(ShadowsRow {
+            target: SHADOW_TARGET_COMBINED,
+            box_layers: box_layers.len() as u32,
+            text_layers: text_layers.len() as u32,
+            layers,
+        }));
+    }
+    if !box_layers.is_empty() {
+        let mut layers = Vec::with_capacity(box_layers.len());
+        for l in box_layers {
+            layers.push(shadow_layer_row(l)?);
+        }
+        return Ok(Some(ShadowsRow {
+            target: SHADOW_TARGET_BOX,
+            box_layers: 0,
+            text_layers: 0,
+            layers,
+        }));
+    }
+    if !text_layers.is_empty() {
+        let mut layers = Vec::with_capacity(text_layers.len());
+        for l in text_layers {
+            layers.push(shadow_layer_row(l)?);
+        }
+        return Ok(Some(ShadowsRow {
+            target: SHADOW_TARGET_TEXT,
+            box_layers: 0,
+            text_layers: 0,
+            layers,
+        }));
+    }
+    Ok(None)
+}
+
+fn transform_row(
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<Option<TransformRow>, NodeError> {
+    let record = entry.transform.as_ref();
+    let origin: Option<&TransformOrigin> = entry
+        .box_extras
+        .as_ref()
+        .and_then(|e| e.transform_origin.as_ref());
+    if record.is_none() && origin.is_none() {
+        return Ok(None);
+    }
+    let matrix = record
+        .map(|r| r.matrix)
+        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    for v in matrix {
+        if !v.is_finite() {
+            return Err(err_non_rep());
+        }
+    }
+    let (translate_percent_x, translate_percent_y, translate_percent_cross_x, translate_percent_cross_y) =
+        match record {
+            Some(r) => {
+                let pw = r.pct_w;
+                let ph = r.pct_h;
+                (pw[0], ph[1], ph[0], pw[1])
+            }
+            None => (0.0, 0.0, 0.0, 0.0),
+        };
+    let mut origin_x = SideLength::unset();
+    let mut origin_y = SideLength::unset();
+    let mut origin_z = SideLength::unset();
+    if let Some(o) = origin {
+        origin_x = length_from_css_token(&o.x, entry, viewport_w, viewport_h)?;
+        origin_y = length_from_css_token(&o.y, entry, viewport_w, viewport_h)?;
+        if let Some(z) = &o.z {
+            origin_z = length_from_css_token(z, entry, viewport_w, viewport_h)?;
+        }
+    }
+    Ok(Some(TransformRow {
+        matrix,
+        origin_x,
+        origin_y,
+        origin_z,
+        translate_percent_x,
+        translate_percent_y,
+        translate_percent_cross_x,
+        translate_percent_cross_y,
+        perspective: SideLength::unset(),
+    }))
+}
+
+fn clip_length(cl: &values::ClipLength, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<SideLength, NodeError> {
+    if cl.unit == LenUnit::Calc {
+        calc_length_or_linear(&cl.expression, entry, viewport_w, viewport_h)
+    } else {
+        length_from_unit_enum(cl.value, &cl.unit)
+    }
+}
+
+fn radius_from_item(item: &ClipValue, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<AxisPos, NodeError> {
+    match item {
+        ClipValue::Keyword(k) => {
+            let code = match k.as_str() {
+                "closest-side" => 1,
+                "farthest-side" => 2,
+                "closest-corner" => 3,
+                "farthest-corner" => 4,
+                _ => return Err(err_non_rep()),
+            };
+            Ok(AxisPos {
+                kind: 2,
+                keyword: code,
+                unit: 0,
+                value: 0.0,
+                px_term: None,
+            })
+        }
+        ClipValue::Length(cl) => {
+            let len = clip_length(cl, entry, viewport_w, viewport_h)?;
+            if len.unit != SIDE_U2_LINEAR && len.value < 0.0 {
+                return Err(err_non_rep());
+            }
+            Ok(AxisPos {
+                kind: 1,
+                keyword: 0,
+                unit: len.unit,
+                value: len.value,
+                px_term: None,
+            })
+        }
+        ClipValue::Offset { .. } => Err(err_non_rep()),
+    }
+}
+
+fn position_keyword_code(k: &str) -> Option<u32> {
+    Some(match k {
+        "left" => POS_KEYWORD_LEFT,
+        "right" => POS_KEYWORD_RIGHT,
+        "top" => POS_KEYWORD_TOP,
+        "bottom" => POS_KEYWORD_BOTTOM,
+        "center" => POS_KEYWORD_CENTER,
+        _ => return None,
+    })
+}
+
+fn axis_from_clip_position(item: &ClipValue, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<AxisPos, NodeError> {
+    match item {
+        ClipValue::Keyword(k) => {
+            let code = position_keyword_code(k).ok_or_else(err_non_rep)?;
+            Ok(AxisPos {
+                kind: 1,
+                keyword: code,
+                unit: 0,
+                value: 0.0,
+                px_term: None,
+            })
+        }
+        ClipValue::Length(cl) => {
+            let len = clip_length(cl, entry, viewport_w, viewport_h)?;
+            Ok(AxisPos {
+                kind: 2,
+                keyword: 0,
+                unit: len.unit,
+                value: len.value,
+                px_term: None,
+            })
+        }
+        ClipValue::Offset { keyword, offset } => {
+            let code = position_keyword_code(keyword).ok_or_else(err_non_rep)?;
+            let len = clip_length(offset, entry, viewport_w, viewport_h)?;
+            Ok(AxisPos {
+                kind: 3,
+                keyword: code,
+                unit: len.unit,
+                value: len.value,
+                px_term: None,
+            })
+        }
+    }
+}
+
+fn clip_shape_row(
+    shape: &ClipShape,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<ClipShapeRow, NodeError> {
+    let mut row = ClipShapeRow {
+        kind: CLIP_KIND_POLYGON,
+        fill_rule: 0,
+        points: Vec::new(),
+        inset_top: SideLength::unset(),
+        inset_right: SideLength::unset(),
+        inset_bottom: SideLength::unset(),
+        inset_left: SideLength::unset(),
+        round_horizontal: Vec::new(),
+        round_vertical: Vec::new(),
+        radius: AxisPos {
+            kind: 0,
+            keyword: 0,
+            unit: 0,
+            value: 0.0,
+            px_term: None,
+        },
+        radius_x: AxisPos {
+            kind: 0,
+            keyword: 0,
+            unit: 0,
+            value: 0.0,
+            px_term: None,
+        },
+        radius_y: AxisPos {
+            kind: 0,
+            keyword: 0,
+            unit: 0,
+            value: 0.0,
+            px_term: None,
+        },
+        position_x: AxisPos::unset(),
+        position_y: AxisPos::unset(),
+        ref_box_x: 0.0,
+        ref_box_y: 0.0,
+        ref_box_w: if viewport_w > 0.0 { viewport_w } else { 1.0 },
+        ref_box_h: if viewport_h > 0.0 { viewport_h } else { 1.0 },
+    };
+    match shape {
+        ClipShape::Polygon { fill_rule, points } => {
+            row.kind = CLIP_KIND_POLYGON;
+            row.fill_rule = if *fill_rule == "evenodd" {
+                FILL_RULE_EVENODD
+            } else {
+                FILL_RULE_NONZERO
+            };
+            for (x, y) in points {
+                row.points.push((
+                    clip_length(x, entry, viewport_w, viewport_h)?,
+                    clip_length(y, entry, viewport_w, viewport_h)?,
+                ));
+            }
+        }
+        ClipShape::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round_horizontal,
+            round_vertical,
+        } => {
+            row.kind = CLIP_KIND_INSET;
+            row.inset_top = clip_length(top, entry, viewport_w, viewport_h)?;
+            row.inset_right = clip_length(right, entry, viewport_w, viewport_h)?;
+            row.inset_bottom = clip_length(bottom, entry, viewport_w, viewport_h)?;
+            row.inset_left = clip_length(left, entry, viewport_w, viewport_h)?;
+            if let Some(horizontal) = round_horizontal {
+                let mut out = Vec::with_capacity(4);
+                for item in horizontal {
+                    let len = clip_length(item, entry, viewport_w, viewport_h)?;
+                    if len.unit != SIDE_U2_LINEAR && len.value < 0.0 {
+                        return Err(err_non_rep());
+                    }
+                    out.push(len);
+                }
+                row.round_horizontal = out;
+                if let Some(vertical) = round_vertical {
+                    let mut outv = Vec::with_capacity(4);
+                    for item in vertical {
+                        let len = clip_length(item, entry, viewport_w, viewport_h)?;
+                        if len.unit != SIDE_U2_LINEAR && len.value < 0.0 {
+                            return Err(err_non_rep());
+                        }
+                        outv.push(len);
+                    }
+                    row.round_vertical = outv;
+                }
+            }
+        }
+        ClipShape::Circle {
+            radius,
+            position_x,
+            position_y,
+        } => {
+            row.kind = CLIP_KIND_CIRCLE;
+            row.radius = radius_from_item(radius, entry, viewport_w, viewport_h)?;
+            row.position_x = axis_from_clip_position(position_x, entry, viewport_w, viewport_h)?;
+            row.position_y = axis_from_clip_position(position_y, entry, viewport_w, viewport_h)?;
+        }
+        ClipShape::Ellipse {
+            radius_x,
+            radius_y,
+            position_x,
+            position_y,
+        } => {
+            row.kind = CLIP_KIND_ELLIPSE;
+            row.radius_x = radius_from_item(radius_x, entry, viewport_w, viewport_h)?;
+            row.radius_y = radius_from_item(radius_y, entry, viewport_w, viewport_h)?;
+            row.position_x = axis_from_clip_position(position_x, entry, viewport_w, viewport_h)?;
+            row.position_y = axis_from_clip_position(position_y, entry, viewport_w, viewport_h)?;
+        }
+    }
+    Ok(row)
+}
+
+fn filter_kind(type_name: &str) -> Option<u32> {
+    Some(match type_name {
+        "blur" => FILTER_KIND_BLUR,
+        "brightness" => FILTER_KIND_BRIGHTNESS,
+        "contrast" => FILTER_KIND_CONTRAST,
+        "grayscale" => FILTER_KIND_GRAYSCALE,
+        "invert" => FILTER_KIND_INVERT,
+        "opacity" => FILTER_KIND_OPACITY,
+        "saturate" => FILTER_KIND_SATURATE,
+        "sepia" => FILTER_KIND_SEPIA,
+        "hue-rotate" => FILTER_KIND_HUE_ROTATE,
+        "url" => FILTER_KIND_URL,
+        "drop-shadow" => FILTER_KIND_DROP_SHADOW,
+        _ => return None,
+    })
+}
+
+fn filter_row_from_chain(steps: &[FilterStep], side_tables: &mut SideTables) -> Result<Option<FiltersRow>, NodeError> {
+    if steps.is_empty() {
+        return Ok(None);
+    }
+    let mut rows = Vec::with_capacity(steps.len());
+    for step in steps {
+        let kind = filter_kind(step.type_name()).ok_or_else(err_non_rep)?;
+        let mut row = FilterStepRow {
+            kind,
+            value: 0.0,
+            resource_id: 0,
+            shadow_ref: 0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            blur: 0.0,
+            color: [0.0, 0.0, 0.0, 0.0],
+        };
+        match step {
+            FilterStep::Url { url } => {
+                row.resource_id = side_tables.intern_resource(url);
+            }
+            FilterStep::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                color,
+            } => {
+                if !offset_x.is_finite() || !offset_y.is_finite() || !blur.is_finite() {
+                    return Err(err_non_rep());
+                }
+                if *blur < 0.0 {
+                    return Err(err_non_rep());
+                }
+                row.offset_x = *offset_x;
+                row.offset_y = *offset_y;
+                row.blur = *blur;
+                row.color = color_from(*color);
+            }
+            FilterStep::Blur { value } => {
+                if !value.is_finite() {
+                    return Err(err_non_rep());
+                }
+                row.value = *value;
+            }
+            FilterStep::HueRotate { value } => {
+                if !value.is_finite() {
+                    return Err(err_non_rep());
+                }
+                row.value = *value;
+            }
+            FilterStep::Adjust { value, .. } => {
+                if !value.is_finite() {
+                    return Err(err_non_rep());
+                }
+                row.value = *value;
+            }
+        }
+        rows.push(row);
+    }
+    Ok(Some(FiltersRow { steps: rows }))
+}
+
+fn bg_position_keyword_code(k: &str) -> Option<u32> {
+    position_keyword_code(k)
+}
+
+fn background_position_axis(token: &str, entry: &ComputedEntry, viewport_w: f64, viewport_h: f64) -> Result<AxisPos, NodeError> {
+    let low = trim_ws(token).to_lowercase();
+    if let Some(code) = bg_position_keyword_code(&low) {
+        return Ok(AxisPos::keyword(code));
+    }
+    let len = length_from_css_token(token, entry, viewport_w, viewport_h)?;
+    Ok(AxisPos::from_length(len))
+}
+
+fn background_size_layer(
+    text: &str,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<(u32, SideLength, SideLength), NodeError> {
+    let low = trim_ws(text).to_lowercase();
+    if low == "cover" {
+        return Ok((BG_SIZE_COVER, SideLength::unset(), SideLength::unset()));
+    }
+    if low == "contain" {
+        return Ok((BG_SIZE_CONTAIN, SideLength::unset(), SideLength::unset()));
+    }
+    if low == "auto" {
+        return Ok((BG_SIZE_AUTO, SideLength::unset(), SideLength::unset()));
+    }
+    let tokens = split_value_tokens(text);
+    if tokens.is_empty() || tokens.len() > 2 {
+        return Err(err_non_rep());
+    }
+    let size_token = |token: &str| -> Result<SideLength, NodeError> {
+        if token.to_lowercase() == "auto" {
+            return Ok(SideLength::new(0.0, SIDE_U2_AUTO));
+        }
+        length_from_css_token(token, entry, viewport_w, viewport_h)
+    };
+    let size_x = size_token(&tokens[0])?;
+    let size_y = if tokens.len() == 2 {
+        size_token(&tokens[1])?
+    } else {
+        SideLength::new(0.0, SIDE_U2_AUTO)
+    };
+    Ok((BG_SIZE_EXPLICIT, size_x, size_y))
+}
+
+fn background_position_layer(
+    text: &str,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<(AxisPos, AxisPos), NodeError> {
+    let mut tokens = split_value_tokens(text);
+    if tokens.is_empty() {
+        return Err(err_non_rep());
+    }
+    if tokens.len() == 1 {
+        if let Some(canonical) = parse_object_position(&tokens[0]) {
+            tokens = split_value_tokens(&canonical);
+        }
+    }
+    if tokens.len() <= 2 {
+        let x_token = tokens[0].clone();
+        let y_token = if tokens.len() == 2 {
+            tokens[1].clone()
+        } else {
+            "center".to_string()
+        };
+        let x = background_position_axis(&x_token, entry, viewport_w, viewport_h)?;
+        let y = background_position_axis(&y_token, entry, viewport_w, viewport_h)?;
+        return Ok((x, y));
+    }
+    // 3/4-value edge+offset positions are outside the PoC slice.
+    Err(NodeError(NODE_ERR_UNSUPPORTED))
+}
+
+fn background_repeat_layer(text: &str) -> Result<(u32, u32), NodeError> {
+    let low = text.to_lowercase();
+    let tokens: Vec<&str> = low.split_whitespace().collect();
+    let code_of = |t: &str| -> Option<u32> {
+        Some(match t {
+            "repeat" => BG_REPEAT_REPEAT,
+            "no-repeat" => BG_REPEAT_NO_REPEAT,
+            "space" => BG_REPEAT_SPACE,
+            "round" => BG_REPEAT_ROUND,
+            _ => return None,
+        })
+    };
+    if tokens.len() == 1 {
+        match tokens[0] {
+            "repeat-x" => return Ok((BG_REPEAT_REPEAT, BG_REPEAT_NO_REPEAT)),
+            "repeat-y" => return Ok((BG_REPEAT_NO_REPEAT, BG_REPEAT_REPEAT)),
+            _ => {}
+        }
+        let code = code_of(tokens[0]).ok_or_else(err_non_rep)?;
+        return Ok((code, code));
+    }
+    if tokens.len() == 2 {
+        let x = code_of(tokens[0]).ok_or_else(err_non_rep)?;
+        let y = code_of(tokens[1]).ok_or_else(err_non_rep)?;
+        return Ok((x, y));
+    }
+    Err(err_non_rep())
+}
+
+fn bg_clip_code(keyword: &str) -> Option<u32> {
+    Some(match keyword {
+        "border-box" => BG_CLIP_BORDER_BOX,
+        "padding-box" => BG_CLIP_PADDING_BOX,
+        "content-box" => BG_CLIP_CONTENT_BOX,
+        "text" => BG_CLIP_TEXT,
+        _ => return None,
+    })
+}
+
+fn bg_origin_code(keyword: &str) -> Option<u32> {
+    Some(match keyword {
+        "border-box" => BG_ORIGIN_BORDER_BOX,
+        "padding-box" => BG_ORIGIN_PADDING_BOX,
+        "content-box" => BG_ORIGIN_CONTENT_BOX,
+        _ => return None,
+    })
+}
+
+fn bg_attachment_code(keyword: &str) -> Option<u32> {
+    Some(match keyword {
+        "scroll" => BG_ATTACHMENT_SCROLL,
+        "fixed" => BG_ATTACHMENT_FIXED,
+        "local" => BG_ATTACHMENT_LOCAL,
+        _ => return None,
+    })
+}
+
+fn split_css_list(raw: Option<&String>) -> Option<Vec<String>> {
+    let text = trim_ws(raw?).to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = split_top_level(&text, ',')
+        .into_iter()
+        .map(|p| trim_ws(&p).to_string())
+        .collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(parts)
+}
+
+fn normalize_background_size_layers(entry: &ComputedEntry) -> Option<Vec<String>> {
+    let raw = entry.effective.get("background-size")?;
+    let trimmed = trim_ws(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_lowercase();
+    if low == "initial" || low == "unset" {
+        return None;
+    }
+    let canonical = parse_background_size(raw)?;
+    split_css_list(Some(&canonical))
+}
+
+fn normalize_background_position_layers(entry: &ComputedEntry) -> Option<Vec<String>> {
+    let raw = entry.effective.get("background-position")?;
+    let trimmed = trim_ws(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_lowercase();
+    if low == "initial" || low == "unset" {
+        return None;
+    }
+    let canonical = parse_background_position(raw)?;
+    split_css_list(Some(&canonical))
+}
+
+fn layer_value<'a>(list: &'a Option<Vec<String>>, index: usize, fallback: &'a str) -> &'a str {
+    match list {
+        Some(items) if !items.is_empty() => items[index % items.len()].as_str(),
+        _ => fallback,
+    }
+}
+
+fn object_fit_code(keyword: &str) -> Option<u32> {
+    Some(match keyword {
+        "fill" => OBJECT_FIT_FILL,
+        "contain" => OBJECT_FIT_CONTAIN,
+        "cover" => OBJECT_FIT_COVER,
+        "none" => OBJECT_FIT_NONE,
+        "scale-down" => OBJECT_FIT_SCALE_DOWN,
+        _ => return None,
+    })
+}
+
+fn object_position_axes(
+    text: &str,
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<(AxisPos, AxisPos), NodeError> {
+    let trimmed = trim_ws(text);
+    if trimmed.is_empty() {
+        return Ok((AxisPos::unset(), AxisPos::unset()));
+    }
+    let tokens = split_value_tokens(&trimmed.to_lowercase());
+    if tokens.is_empty() {
+        return Ok((AxisPos::unset(), AxisPos::unset()));
+    }
+    if tokens.len() <= 2 {
+        let canonical = parse_object_position(&tokens.join(" ")).ok_or_else(err_non_rep)?;
+        let parts = split_value_tokens(&canonical);
+        if parts.len() != 2 {
+            return Err(err_non_rep());
+        }
+        let x = background_position_axis(&parts[0], entry, viewport_w, viewport_h)?;
+        let y = background_position_axis(&parts[1], entry, viewport_w, viewport_h)?;
+        return Ok((x, y));
+    }
+    Err(NodeError(NODE_ERR_UNSUPPORTED))
+}
+
+fn font_variant_mask(keywords: &[String]) -> Result<u32, NodeError> {
+    if keywords.is_empty() {
+        return Ok(0);
+    }
+    let mut mask = 0u32;
+    for kw in keywords {
+        let bit = match kw.as_str() {
+            "normal" => 1,
+            "lining-nums" => 2,
+            "oldstyle-nums" => 4,
+            "proportional-nums" => 8,
+            "tabular-nums" => 16,
+            "diagonal-fractions" => 32,
+            "stacked-fractions" => 64,
+            "ordinal" => 128,
+            "slashed-zero" => 256,
+            _ => return Err(err_non_rep()),
+        };
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+fn font_style_code(keyword: &str) -> Option<u32> {
+    Some(match keyword {
+        "normal" => FONT_STYLE_NORMAL,
+        "italic" => FONT_STYLE_ITALIC,
+        "oblique" => FONT_STYLE_OBLIQUE,
+        _ => return None,
+    })
+}
+
+fn word_break_code(keyword: &str) -> Option<u32> {
+    Some(match keyword {
+        "normal" => WORD_BREAK_NORMAL,
+        "break-all" => WORD_BREAK_BREAK_ALL,
+        "keep-all" => WORD_BREAK_KEEP_ALL,
+        "break-word" => WORD_BREAK_BREAK_WORD,
+        _ => return None,
+    })
+}
+
+fn overflow_wrap_code(keyword: &str) -> Option<u32> {
+    Some(match keyword {
+        "normal" => OVERFLOW_WRAP_NORMAL,
+        "break-word" => OVERFLOW_WRAP_BREAK_WORD,
+        "anywhere" => OVERFLOW_WRAP_ANYWHERE,
+        _ => return None,
+    })
+}
+
+fn text_extras_row(entry: &ComputedEntry, side_tables: &mut SideTables) -> Result<Option<TextExtrasRow>, NodeError> {
+    let flex_kind = entry.flex_class.kind;
+    if entry.box_extras.is_none() && entry.font_family.is_none() && flex_kind == 0 {
+        return Ok(None);
+    }
+    let default_extras = values::parse_font_variant_numeric("normal").unwrap_or_default();
+    let _ = default_extras;
+    let extras = entry.box_extras.clone();
+    let stroke = extras.as_ref().and_then(|e| e.text_stroke.clone());
+    let fill = extras.as_ref().and_then(|e| e.text_fill_color);
+    let fvn = extras
+        .as_ref()
+        .map(|e| e.font_variant_numeric.clone())
+        .unwrap_or_else(|| vec!["normal".to_string()]);
+    let font_style_keyword = extras
+        .as_ref()
+        .map(|e| e.font_style.clone())
+        .unwrap_or_else(|| "normal".to_string());
+    let font_style = font_style_code(&font_style_keyword).ok_or_else(err_non_rep)?;
+    let ws_keyword = extras
+        .as_ref()
+        .map(|e| e.white_space.clone())
+        .unwrap_or_else(|| entry.white_space.clone());
+    let wb_keyword = extras
+        .as_ref()
+        .map(|e| e.word_break.clone())
+        .unwrap_or_else(|| "normal".to_string());
+    let ow_keyword = extras
+        .as_ref()
+        .map(|e| e.overflow_wrap.clone())
+        .unwrap_or_else(|| "normal".to_string());
+    let white_space = lookup(V2_WHITE_SPACE, &ws_keyword).ok_or_else(err_non_rep)?;
+    let word_break = word_break_code(&wb_keyword).ok_or_else(err_non_rep)?;
+    let overflow_wrap = overflow_wrap_code(&ow_keyword).ok_or_else(err_non_rep)?;
+    let font_family_id = match &entry.font_family {
+        Some(family) => side_tables.intern_font_family(family),
+        None => 0,
+    };
+    let text_stroke_width = match &stroke {
+        Some(s) => {
+            if !s.width.is_finite() || s.width < 0.0 {
+                return Err(err_non_rep());
+            }
+            s.width
+        }
+        None => 0.0,
+    };
+    Ok(Some(TextExtrasRow {
+        has_text_stroke: stroke.is_some(),
+        text_stroke_width,
+        text_stroke_color: stroke
+            .as_ref()
+            .map(|s| color_from(s.color))
+            .unwrap_or([0.0, 0.0, 0.0, 0.0]),
+        has_text_fill_color: fill.is_some(),
+        text_fill_color: fill.unwrap_or([0.0, 0.0, 0.0, 0.0]),
+        font_variant_numeric_mask: font_variant_mask(&fvn)?,
+        font_family_id,
+        font_style,
+        white_space,
+        word_break,
+        overflow_wrap,
+        flex_basis_kind: flex_kind,
+        flex_basis_value: entry.flex_class.value,
+        flex_basis_px_term: entry.flex_class.px_term,
+    }))
+}
+
+fn border_spacing_length(len: SideLength) -> Result<SideLength, NodeError> {
+    if len.unit == SIDE_U2_PERCENT || len.unit == SIDE_U2_LINEAR {
+        return Err(err_non_rep());
+    }
+    if !len.value.is_finite() || len.value < 0.0 {
+        return Err(err_non_rep());
+    }
+    Ok(len)
+}
+
+fn table_styles_row(
+    entry: &ComputedEntry,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<Option<TableStylesRow>, NodeError> {
+    let ts = match &entry.table_style {
+        Some(ts) => ts,
+        None => return Ok(None),
+    };
+    let table_layout = match ts.table_layout.as_str() {
+        "auto" => TABLE_LAYOUT_AUTO,
+        "fixed" => TABLE_LAYOUT_FIXED,
+        _ => return Err(err_non_rep()),
+    };
+    let border_collapse = match ts.border_collapse.as_str() {
+        "separate" => BORDER_COLLAPSE_SEPARATE,
+        "collapse" => BORDER_COLLAPSE_COLLAPSE,
+        _ => return Err(err_non_rep()),
+    };
+    let caption_side = match ts.caption_side.as_str() {
+        "top" => CAPTION_SIDE_TOP,
+        "bottom" => CAPTION_SIDE_BOTTOM,
+        "left" => CAPTION_SIDE_LEFT,
+        "right" => CAPTION_SIDE_RIGHT,
+        _ => return Err(err_non_rep()),
+    };
+    let empty_cells = match ts.empty_cells.as_str() {
+        "show" => EMPTY_CELLS_SHOW,
+        "hide" => EMPTY_CELLS_HIDE,
+        _ => return Err(err_non_rep()),
+    };
+    let spacing_text = trim_ws(&ts.border_spacing);
+    let tokens = if spacing_text.is_empty() {
+        Vec::new()
+    } else {
+        split_value_tokens(spacing_text)
+    };
+    if tokens.is_empty() || tokens.len() > 2 {
+        return Err(err_non_rep());
+    }
+    let x = border_spacing_length(length_from_css_token(&tokens[0], entry, viewport_w, viewport_h)?)?;
+    let y = if tokens.len() == 2 {
+        border_spacing_length(length_from_css_token(&tokens[1], entry, viewport_w, viewport_h)?)?
+    } else {
+        SideLength::unset()
+    };
+    Ok(Some(TableStylesRow {
+        table_layout,
+        border_collapse,
+        border_spacing_x: x,
+        border_spacing_y: y,
+        border_spacing_count: tokens.len() as u32,
+        caption_side,
+        empty_cells,
+    }))
+}
+
+pub(crate) fn emit_node(
+    entry: &ComputedEntry,
+    side_tables: &mut SideTables,
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Result<[u32; 128], NodeError> {
+    if let Some(err) = entry.error {
+        return Err(err);
+    }
+    let mut words = [0u32; 128];
+    write_layout_fields(&mut words, entry)?;
+
+    // 1. gradients (record-level single gradient)
+    let mut gradient_ref = 0u32;
+    if let Some(g) = &entry.single_gradient {
+        let row = gradient_row(entry, g, viewport_w, viewport_h)?;
+        gradient_ref = side_tables.intern_gradient(row);
+    }
+    // 2. shadows
+    let mut shadow_ref = 0u32;
+    if let Some(row) = build_shadows_row(entry)? {
+        shadow_ref = side_tables.intern_shadows(row);
+    }
+    // 3. transforms
+    let mut transform_ref = 0u32;
+    if let Some(row) = transform_row(entry, viewport_w, viewport_h)? {
+        transform_ref = side_tables.intern_transform(row);
+    }
+    // 4. clipShapes
+    let mut clip_ref = 0u32;
+    if let Some(shape) = entry.box_extras.as_ref().and_then(|e| e.clip_path.as_ref()) {
+        let row = clip_shape_row(shape, entry, viewport_w, viewport_h)?;
+        clip_ref = side_tables.intern_clip_shape(row);
+    }
+    // 5/6. filters + backdropFilters
+    let mut filter_ref = 0u32;
+    if let Some(extras) = &entry.box_extras {
+        if let Some(row) = filter_row_from_chain(&extras.filter, side_tables)? {
+            filter_ref = side_tables.intern_filters(row);
+        }
+    }
+    let mut backdrop_ref = 0u32;
+    if let Some(extras) = &entry.box_extras {
+        if let Some(row) = filter_row_from_chain(&extras.backdrop_filter, side_tables)? {
+            backdrop_ref = side_tables.intern_backdrop_filters(row);
+        }
+    }
+
+    // 7. images
+    let layers = match &entry.background_layers {
+        Some(l) if !l.is_empty() => Some(l),
+        _ => None,
+    };
+    let single_url = entry.single_url.as_deref();
+    let mut images_word_id = 0u32;
+    let mut layer_image_ids: Vec<u32> = vec![0; layers.map(|l| l.len()).unwrap_or(0)];
+    if entry.box_extras.is_some() || single_url.is_some() {
+        let fit_code = match &entry.box_extras {
+            Some(extras) => object_fit_code(&extras.object_fit).ok_or_else(err_non_rep)?,
+            None => 0,
+        };
+        let (pos_x, pos_y) = match &entry.box_extras {
+            Some(extras) => object_position_axes(&extras.object_position, entry, viewport_w, viewport_h)?,
+            None => (AxisPos::unset(), AxisPos::unset()),
+        };
+        let row = ImagesRow {
+            resource_id: match single_url {
+                Some(url) => side_tables.intern_resource(url),
+                None => 0,
+            },
+            intrinsic_width: 0.0,
+            intrinsic_height: 0.0,
+            object_fit: fit_code,
+            object_position_x: pos_x,
+            object_position_y: pos_y,
+        };
+        images_word_id = side_tables.intern_images(row);
+        if let (Some(url), Some(layers)) = (single_url, layers) {
+            for (i, layer) in layers.iter().enumerate() {
+                if let BgImageLayer::Url(u) = layer {
+                    if u == url && i < layer_image_ids.len() {
+                        layer_image_ids[i] = images_word_id;
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. backgroundLayers
+    let mut bg_layers_ref = 0u32;
+    if let Some(layers) = layers {
+        let size_list = normalize_background_size_layers(entry);
+        let position_list = normalize_background_position_layers(entry);
+        let repeat_list = split_css_list(entry.effective.get("background-repeat"));
+        let clip_list = split_css_list(entry.effective.get("background-clip"));
+        let origin_list = split_css_list(entry.effective.get("background-origin"));
+        let attachment_list = split_css_list(entry.effective.get("background-attachment"));
+        let box_clip_fallback = entry
+            .box_extras
+            .as_ref()
+            .and_then(|e| e.background_clip.clone())
+            .unwrap_or_else(|| "border-box".to_string());
+        let mut row_layers = Vec::with_capacity(layers.len());
+        for (index, layer) in layers.iter().enumerate() {
+            let (kind, gradient_ref_layer, image_ref_layer) = match layer {
+                BgImageLayer::Gradient(g) => {
+                    let row = gradient_row(entry, g, viewport_w, viewport_h)?;
+                    let id = side_tables.intern_gradient(row);
+                    (BG_LAYER_GRADIENT, id, 0u32)
+                }
+                BgImageLayer::Url(url) => {
+                    let mut id = layer_image_ids.get(index).copied().unwrap_or(0);
+                    if id == 0 {
+                        let row = ImagesRow {
+                            resource_id: side_tables.intern_resource(url),
+                            intrinsic_width: 0.0,
+                            intrinsic_height: 0.0,
+                            object_fit: 0,
+                            object_position_x: AxisPos::unset(),
+                            object_position_y: AxisPos::unset(),
+                        };
+                        id = side_tables.intern_images(row);
+                        if index < layer_image_ids.len() {
+                            layer_image_ids[index] = id;
+                        }
+                    }
+                    (BG_LAYER_IMAGE, 0u32, id)
+                }
+            };
+            let size_text = layer_value(&size_list, index, "auto").to_string();
+            let (size_kind, size_x, size_y) =
+                background_size_layer(&size_text, entry, viewport_w, viewport_h)?;
+            let position_text = layer_value(&position_list, index, "0% 0%").to_string();
+            let (position_x, position_y) =
+                background_position_layer(&position_text, entry, viewport_w, viewport_h)?;
+            let repeat_text = layer_value(&repeat_list, index, "repeat").to_string();
+            let (repeat_x, repeat_y) = background_repeat_layer(&repeat_text)?;
+            let clip_text = layer_value(&clip_list, index, &box_clip_fallback).to_string();
+            let clip_low = trim_ws(&clip_text).to_lowercase();
+            let clip_code = bg_clip_code(&clip_low)
+                .or_else(|| bg_clip_code(&box_clip_fallback))
+                .ok_or_else(err_non_rep)?;
+            let origin_text = layer_value(&origin_list, index, "padding-box").to_string();
+            let origin_low = trim_ws(&origin_text).to_lowercase();
+            let origin_code = bg_origin_code(&origin_low).ok_or_else(err_non_rep)?;
+            let attachment_text = layer_value(&attachment_list, index, "scroll").to_string();
+            let attachment_low = trim_ws(&attachment_text).to_lowercase();
+            let attachment_code = bg_attachment_code(&attachment_low).ok_or_else(err_non_rep)?;
+            row_layers.push(BgLayerRow {
+                kind,
+                color: [0.0, 0.0, 0.0, 0.0],
+                gradient_ref: gradient_ref_layer,
+                image_ref: image_ref_layer,
+                size_kind,
+                size_x,
+                size_y,
+                position_x,
+                position_y,
+                repeat_x,
+                repeat_y,
+                clip: clip_code,
+                origin: origin_code,
+                attachment: attachment_code,
+            });
+        }
+        let row_id = side_tables.intern_background_layers(BackgroundLayersRow { layers: row_layers });
+        if row_id != 0 {
+            bg_layers_ref = row_id;
+        }
+    }
+
+    // 9. textExtras
+    let mut text_extras_ref = 0u32;
+    if let Some(row) = text_extras_row(entry, side_tables)? {
+        text_extras_ref = side_tables.intern_text_extras(row);
+    }
+    // 10. tableStyles
+    let mut table_styles_ref = 0u32;
+    if let Some(row) = table_styles_row(entry, viewport_w, viewport_h)? {
+        table_styles_ref = side_tables.intern_table_styles(row);
+    }
+
+    words[W_GRADIENT_REF] = gradient_ref;
+    words[W_SHADOW_REF] = shadow_ref;
+    words[W_TRANSFORM_REF] = transform_ref;
+    words[W_CLIP_SHAPE_REF] = clip_ref;
+    words[W_FILTER_REF] = filter_ref;
+    words[W_BACKDROP_FILTER_REF] = backdrop_ref;
+    words[W_BG_LAYERS_REF] = bg_layers_ref;
+    words[W_GRID_TRACKS_REF] = 0;
+    words[W_ANIMATION_REF] = 0;
+    words[W_TEXT_EXTRAS_REF] = text_extras_ref;
+    words[W_TABLE_STYLE_REF] = table_styles_ref;
+    words[W_IMAGE_REF] = images_word_id;
+
+    // paint/font words
+    let rec = &entry.record;
+    words[W_BORDER_STYLE] = rec.read_u32(L_BORDER_STYLE);
+    words[W_VISIBILITY] = rec.read_u32(L_VISIBILITY);
+    words[W_POINTER_EVENTS] = rec.read_u32(L_POINTER_EVENTS);
+    words[W_TEXT_TRANSFORM] = rec.read_u32(L_TEXT_TRANSFORM);
+    let paint_f32_pairs: &[(usize, usize)] = &[
+        (W_BG_COLOR_R, L_BG_COLOR_R),
+        (W_BG_COLOR_G, L_BG_COLOR_G),
+        (W_BG_COLOR_B, L_BG_COLOR_B),
+        (W_BG_COLOR_A, L_BG_COLOR_A),
+        (W_COLOR_R, L_COLOR_R),
+        (W_COLOR_G, L_COLOR_G),
+        (W_COLOR_B, L_COLOR_B),
+        (W_COLOR_A, L_COLOR_A),
+        (W_BORDER_COLOR_R, L_BORDER_COLOR_R),
+        (W_BORDER_COLOR_G, L_BORDER_COLOR_G),
+        (W_BORDER_COLOR_B, L_BORDER_COLOR_B),
+        (W_BORDER_COLOR_A, L_BORDER_COLOR_A),
+        (W_RADIUS_TL, L_RADIUS_TL),
+        (W_RADIUS_TR, L_RADIUS_TR),
+        (W_RADIUS_BR, L_RADIUS_BR),
+        (W_RADIUS_BL, L_RADIUS_BL),
+        (W_LETTER_SPACING, L_LETTER_SPACING),
+        (W_FONT_WEIGHT, L_FONT_WEIGHT),
+    ];
+    for (word, slot) in paint_f32_pairs {
+        let value = rec.read_f32(*slot) as f64;
+        words[*word] = f32_bits(value)?;
+    }
+    Ok(words)
+}

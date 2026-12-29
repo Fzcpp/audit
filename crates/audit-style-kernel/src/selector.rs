@@ -1,0 +1,1372 @@
+//! Bucket-indexed selector matching.
+//!
+//! Port of `src/air-style/selector.mjs` matching (`matchSelector`,
+//! `matchComplex`, `matchCompound`, `matchSimple`, `:has()` relative chains,
+//! `:nth-*` `of` filters, attribute operators, structural/state pseudos) on
+//! the decoded APR1 AST. `SelectorIndex` builds a rightmost-compound bucket
+//! index at rule-set time so matching is O(candidate rules) instead of
+//! O(rules x nodes). Media evaluation mirrors the supported subset of
+//! `resolver.mjs` `matchesMediaResolved` (bounds objects + dimension/pointer/
+//! hover/reduced-motion media strings).
+
+use std::collections::HashMap;
+
+use crate::apr1::{ComplexId, Media, PseudoKind, RuleTable, Simple, Spec, StrId};
+use crate::tree::{Tree, KIND_TEXT, NODE_FLAG_CHECKED, NODE_FLAG_DISABLED, NODE_FLAG_HAS_TEXT};
+
+pub const PSEUDO_BIT_HOVER: u32 = 1 << 0;
+pub const PSEUDO_BIT_ACTIVE: u32 = 1 << 1;
+pub const PSEUDO_BIT_FOCUS: u32 = 1 << 2;
+pub const PSEUDO_BIT_FOCUS_VISIBLE: u32 = 1 << 3;
+pub const PSEUDO_BIT_FOCUS_WITHIN: u32 = 1 << 4;
+pub const PSEUDO_BIT_DISABLED: u32 = 1 << 5;
+pub const PSEUDO_BIT_CHECKED: u32 = 1 << 6;
+pub const PSEUDO_BIT_ENABLED: u32 = 1 << 7;
+
+pub fn pseudo_bit_for_name(name: &str) -> Option<u32> {
+    Some(match name {
+        "hover" => PSEUDO_BIT_HOVER,
+        "active" => PSEUDO_BIT_ACTIVE,
+        "focus" => PSEUDO_BIT_FOCUS,
+        "focus-visible" => PSEUDO_BIT_FOCUS_VISIBLE,
+        "focus-within" => PSEUDO_BIT_FOCUS_WITHIN,
+        "disabled" => PSEUDO_BIT_DISABLED,
+        "checked" => PSEUDO_BIT_CHECKED,
+        "enabled" => PSEUDO_BIT_ENABLED,
+        _ => return None,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MediaEnv {
+    pub width: f64,
+    pub height: f64,
+    pub pointer: &'static str,
+    pub hover: &'static str,
+    pub any_pointer: &'static str,
+    pub any_hover: &'static str,
+    pub prefers_reduced_motion: &'static str,
+    pub aspect_ratio: Option<f64>,
+}
+
+impl MediaEnv {
+    pub fn from_tree(tree: &Tree) -> Self {
+        let width = tree.viewport_w;
+        let height = tree.viewport_h;
+        Self {
+            width,
+            height,
+            pointer: "fine",
+            hover: "hover",
+            any_pointer: "fine",
+            any_hover: "hover",
+            prefers_reduced_motion: "no-preference",
+            aspect_ratio: if height > 0.0 { Some(width / height) } else { None },
+        }
+    }
+}
+
+fn media_group_matches(group: &str, env: &MediaEnv) -> bool {
+    let trimmed = group.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Split on case-insensitive `\s+and\s+`.
+    let lower = trimmed.to_lowercase();
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let ws_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i + 3 <= bytes.len() && &lower[i..i + 3] == "and" {
+                let after = i + 3;
+                if after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    parts.push(trimmed[start..ws_start].trim().to_string());
+                    i = after;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    start = i;
+                    continue;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    parts.push(trimmed[start..].trim().to_string());
+    for part in &parts {
+        let p = part.trim().to_lowercase();
+        if p.is_empty() {
+            return false;
+        }
+        if p == "all" || p == "screen" || p == "only screen" {
+            continue;
+        }
+        if !media_feature_matches(&p, env) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_feature_value_number(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let t = t.strip_suffix("px").unwrap_or(t).trim();
+    let v: f64 = t.parse().ok()?;
+    if v.is_finite() {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn media_feature_matches(p: &str, env: &MediaEnv) -> bool {
+    let inner = match p.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        Some(i) => i.trim(),
+        None => return false,
+    };
+    if inner == "prefers-reduced-motion" {
+        return env.prefers_reduced_motion == "reduce";
+    }
+    if inner == "pointer" {
+        return env.pointer != "none";
+    }
+    if inner == "any-pointer" {
+        return env.any_pointer != "none";
+    }
+    if inner == "hover" {
+        return env.hover != "none";
+    }
+    if inner == "any-hover" {
+        return env.any_hover != "none";
+    }
+    if let Some((name, value)) = inner.split_once(':') {
+        let name = name.trim();
+        let value = value.trim();
+        match name {
+            "min-width" | "max-width" | "min-height" | "max-height" | "width" | "height" => {
+                let v = match parse_feature_value_number(value) {
+                    Some(v) => v,
+                    None => return false,
+                };
+                return match name {
+                    "min-width" => env.width >= v,
+                    "max-width" => env.width <= v,
+                    "min-height" => env.height >= v,
+                    "max-height" => env.height <= v,
+                    "width" => env.width == v,
+                    "height" => env.height == v,
+                    _ => false,
+                };
+            }
+            "prefers-reduced-motion" => {
+                let want = if value == "reduce" { "reduce" } else { "no-preference" };
+                return env.prefers_reduced_motion == want;
+            }
+            "pointer" | "any-pointer" => {
+                let actual = if name == "pointer" { env.pointer } else { env.any_pointer };
+                return actual == value;
+            }
+            "hover" | "any-hover" => {
+                let actual = if name == "hover" { env.hover } else { env.any_hover };
+                return actual == value;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn media_matches(table: &RuleTable, media: &Media, env: &MediaEnv) -> bool {
+    match media {
+        Media::None => true,
+        Media::Bounds {
+            min_width,
+            max_width,
+            min_height,
+            max_height,
+        } => {
+            if let Some(v) = min_width {
+                if !(env.width >= *v) {
+                    return false;
+                }
+            }
+            if let Some(v) = max_width {
+                if !(env.width <= *v) {
+                    return false;
+                }
+            }
+            if let Some(v) = min_height {
+                if !(env.height >= *v) {
+                    return false;
+                }
+            }
+            if let Some(v) = max_height {
+                if !(env.height <= *v) {
+                    return false;
+                }
+            }
+            true
+        }
+        Media::Str(id) => {
+            let text = table.string_lossy(*id);
+            for group in text.split(',') {
+                if media_group_matches(group, env) {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MatchResult {
+    pub matched: bool,
+    pub specificity: Spec,
+}
+
+#[derive(Debug, Clone)]
+struct IndexEntry {
+    rule_index: u32,
+    complex: ComplexId,
+    spec: Spec,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SelectorIndex {
+    entries: Vec<IndexEntry>,
+    id_buckets: HashMap<String, Vec<u32>>,
+    class_buckets: HashMap<String, Vec<u32>>,
+    type_buckets: HashMap<String, Vec<u32>>,
+    universal: Vec<u32>,
+}
+
+fn compare_spec(a: Spec, b: Spec) -> std::cmp::Ordering {
+    for i in 0..3 {
+        if a.0[i] != b.0[i] {
+            return a.0[i].cmp(&b.0[i]);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+impl SelectorIndex {
+    pub fn build(table: &RuleTable) -> Self {
+        let mut index = SelectorIndex::default();
+        for (rule_index, rule) in table.rules.iter().enumerate() {
+            for &complex_id in &rule.selector.selectors {
+                let complex = table.complex(complex_id);
+                if complex.pseudo_element.is_some() {
+                    // Pseudo-element selectors target ::before/::after, never
+                    // the element itself (out of the PoC element-style slice).
+                    continue;
+                }
+                let entry_id = index.entries.len() as u32;
+                index.entries.push(IndexEntry {
+                    rule_index: rule_index as u32,
+                    complex: complex_id,
+                    spec: complex.spec,
+                });
+                let rightmost = match complex.parts.last() {
+                    Some(&cid) => table.compound(cid),
+                    None => continue,
+                };
+                let mut indexed_by_id = false;
+                let mut classes: Vec<String> = Vec::new();
+                let mut types: Vec<String> = Vec::new();
+                for &sid in &rightmost.simples {
+                    match table.simple(sid) {
+                        Simple::Id { name, .. } => {
+                            index
+                                .id_buckets
+                                .entry(table.string_lossy(*name))
+                                .or_default()
+                                .push(entry_id);
+                            indexed_by_id = true;
+                        }
+                        Simple::Class { name, .. } => classes.push(table.string_lossy(*name)),
+                        Simple::Type { name, .. } => types.push(table.string_lossy(*name)),
+                        _ => {}
+                    }
+                }
+                if indexed_by_id {
+                    continue;
+                }
+                if !classes.is_empty() {
+                    for class in classes {
+                        index.class_buckets.entry(class).or_default().push(entry_id);
+                    }
+                    continue;
+                }
+                if !types.is_empty() {
+                    for t in types {
+                        index.type_buckets.entry(t).or_default().push(entry_id);
+                    }
+                    continue;
+                }
+                index.universal.push(entry_id);
+            }
+        }
+        index
+    }
+
+    fn candidates(&self, tree: &Tree, node_index: u32) -> Vec<u32> {
+        let node = &tree.nodes[node_index as usize];
+        let mut out: Vec<u32> = Vec::new();
+        if let Some(id) = node_id(tree, node_index) {
+            if let Some(list) = self.id_buckets.get(&id) {
+                out.extend_from_slice(list);
+            }
+        }
+        for class in &node.classes {
+            if let Some(list) = self.class_buckets.get(class) {
+                out.extend_from_slice(list);
+            }
+        }
+        let tag = node.tag.to_uppercase();
+        if let Some(list) = self.type_buckets.get(&tag) {
+            out.extend_from_slice(list);
+        }
+        out.extend_from_slice(&self.universal);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// One candidate per rule that may match `node_index`, in rule order.
+    pub fn matching_rules(&self, table: &RuleTable, tree: &Tree, node_index: u32, env: &MediaEnv) -> Vec<(u32, Spec)> {
+        let node = &tree.nodes[node_index as usize];
+        if !node.is_element() {
+            return Vec::new();
+        }
+        let candidates = self.candidates(tree, node_index);
+        let mut out: Vec<(u32, Spec)> = Vec::new();
+        let mut current_rule: Option<u32> = None;
+        let mut best: Option<Spec> = None;
+        for entry_id in candidates {
+            let entry = &self.entries[entry_id as usize];
+            if current_rule != Some(entry.rule_index) {
+                if let (Some(rule_index), Some(spec)) = (current_rule, best) {
+                    out.push((rule_index, spec));
+                }
+                current_rule = Some(entry.rule_index);
+                best = None;
+            }
+            let rule = &table.rules[entry.rule_index as usize];
+            if !media_matches(table, &rule.media, env) {
+                continue;
+            }
+            if !match_complex(table, tree, entry.complex, node_index, node.state_bits()) {
+                continue;
+            }
+            let spec = entry.spec;
+            best = Some(match best {
+                Some(prev) => {
+                    if compare_spec(spec, prev) == std::cmp::Ordering::Greater {
+                        spec
+                    } else {
+                        prev
+                    }
+                }
+                None => spec,
+            });
+        }
+        if let (Some(rule_index), Some(spec)) = (current_rule, best) {
+            out.push((rule_index, spec));
+        }
+        out
+    }
+}
+
+trait NodeStateBits {
+    fn state_bits(&self) -> u32;
+}
+
+impl NodeStateBits for crate::tree::TreeNode {
+    fn state_bits(&self) -> u32 {
+        self.pseudo_bits
+    }
+}
+
+pub fn node_id(tree: &Tree, node_index: u32) -> Option<String> {
+    let node = &tree.nodes[node_index as usize];
+    if !node.id.is_empty() {
+        return Some(node.id.clone());
+    }
+    node.attr("id").map(|s| s.to_string())
+}
+
+pub fn get_attribute(tree: &Tree, node_index: u32, name: &str) -> Option<String> {
+    let node = &tree.nodes[node_index as usize];
+    if let Some(v) = node.attr(name) {
+        return Some(v.to_string());
+    }
+    let lower = name.to_lowercase();
+    if lower == "class" && !node.class_raw.is_empty() {
+        return Some(node.class_raw.clone());
+    }
+    if lower == "id" && !node.id.is_empty() {
+        return Some(node.id.clone());
+    }
+    None
+}
+
+fn ascii_lower(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c })
+        .collect()
+}
+
+fn has_class_token(tree: &Tree, node_index: u32, token: &str) -> bool {
+    let node = &tree.nodes[node_index as usize];
+    if !node.class_raw.is_empty() {
+        return node.classes.iter().any(|c| c == token);
+    }
+    if let Some(raw) = get_attribute(tree, node_index, "class") {
+        return crate::tree::split_class_tokens(&raw).iter().any(|c| c == token);
+    }
+    false
+}
+
+fn match_attribute(tree: &Tree, node_index: u32, name: &str, op: u8, value: Option<&str>, case_insensitive: bool) -> bool {
+    let val = match get_attribute(tree, node_index, name) {
+        Some(v) => v,
+        None => return false,
+    };
+    if op == 0 {
+        return true;
+    }
+    let target = match value {
+        Some(v) => v.to_string(),
+        None => return false,
+    };
+    let (a, b) = if case_insensitive {
+        (ascii_lower(&val), ascii_lower(&target))
+    } else {
+        (val, target)
+    };
+    match op {
+        1 => a == b,
+        2 => {
+            if b.is_empty() || b.chars().any(is_css_ws_char) {
+                return false;
+            }
+            a.split(is_css_ws_char).any(|part| part == b)
+        }
+        3 => a == b || (!b.is_empty() && a.starts_with(&format!("{b}-"))),
+        4 => !b.is_empty() && a.starts_with(&b),
+        5 => !b.is_empty() && a.ends_with(&b),
+        6 => !b.is_empty() && a.contains(&b),
+        _ => false,
+    }
+}
+
+fn is_css_ws_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')
+}
+
+fn element_index(tree: &Tree, node_index: u32) -> usize {
+    let node = &tree.nodes[node_index as usize];
+    match node.parent {
+        None => 1,
+        Some(p) => tree.nodes[p as usize]
+            .child_elements
+            .iter()
+            .position(|&c| c == node_index)
+            .map(|i| i + 1)
+            .unwrap_or(0),
+    }
+}
+
+fn parent_element(tree: &Tree, node_index: u32) -> Option<u32> {
+    let p = tree.nodes[node_index as usize].parent?;
+    if tree.nodes[p as usize].is_element() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn prev_element_sibling(tree: &Tree, node_index: u32) -> Option<u32> {
+    let p = tree.nodes[node_index as usize].parent?;
+    let list = &tree.nodes[p as usize].child_elements;
+    let idx = list.iter().position(|&c| c == node_index)?;
+    if idx == 0 {
+        None
+    } else {
+        Some(list[idx - 1])
+    }
+}
+
+fn next_element_sibling(tree: &Tree, node_index: u32) -> Option<u32> {
+    let p = tree.nodes[node_index as usize].parent?;
+    let list = &tree.nodes[p as usize].child_elements;
+    let idx = list.iter().position(|&c| c == node_index)?;
+    list.get(idx + 1).copied()
+}
+
+fn is_root_element(tree: &Tree, node_index: u32) -> bool {
+    let node = &tree.nodes[node_index as usize];
+    if !node.is_element() {
+        return false;
+    }
+    let parent = match node.parent {
+        None => return true,
+        Some(p) => p,
+    };
+    if tree.nodes[parent as usize].is_element() {
+        return false;
+    }
+    match tree.nodes[parent as usize].child_elements.first() {
+        Some(&first) => first == node_index,
+        None => false,
+    }
+}
+
+fn is_empty_element(tree: &Tree, node_index: u32) -> bool {
+    let node = &tree.nodes[node_index as usize];
+    if !node.child_elements.is_empty() {
+        return false;
+    }
+    if node.children.is_empty() {
+        return (node.flags & NODE_FLAG_HAS_TEXT) == 0;
+    }
+    for &c in &node.children {
+        let child = &tree.nodes[c as usize];
+        if child.is_element() {
+            return false;
+        }
+        if child.kind == KIND_TEXT && (child.flags & NODE_FLAG_HAS_TEXT) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn tag_of(tree: &Tree, node_index: u32) -> String {
+    tree.nodes[node_index as usize].tag.to_uppercase()
+}
+
+fn matches_nth(index: usize, a: f64, b: f64) -> bool {
+    let idx = index as f64;
+    if a == 0.0 {
+        return idx == b;
+    }
+    let diff = idx - b;
+    if diff % a != 0.0 {
+        return false;
+    }
+    diff / a >= 0.0
+}
+
+fn filtered_siblings(table: &RuleTable, tree: &Tree, node_index: u32, of: Option<&[ComplexId]>, of_type: bool, _bits: u32) -> Vec<u32> {
+    let node = &tree.nodes[node_index as usize];
+    let siblings: Vec<u32> = match node.parent {
+        None => vec![node_index],
+        Some(p) => {
+            let list = &tree.nodes[p as usize].child_elements;
+            if list.contains(&node_index) {
+                list.clone()
+            } else {
+                vec![node_index]
+            }
+        }
+    };
+    if let Some(of_list) = of {
+        return siblings
+            .into_iter()
+            .filter(|&s| of_list.iter().any(|&cid| match_complex(table, tree, cid, s, bits_of(tree, s))))
+            .collect();
+    }
+    if of_type {
+        let tag = tag_of(tree, node_index);
+        return siblings
+            .into_iter()
+            .filter(|&s| tag_of(tree, s) == tag)
+            .collect();
+    }
+    siblings
+}
+
+fn bits_of(tree: &Tree, node_index: u32) -> u32 {
+    tree.nodes[node_index as usize].pseudo_bits
+}
+
+fn effective_pseudo_bits(tree: &Tree, node_index: u32, outer_bits: u32) -> u32 {
+    let _ = tree;
+    let _ = node_index;
+    outer_bits
+}
+
+fn is_disableable_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "BUTTON" | "INPUT" | "SELECT" | "TEXTAREA" | "OPTGROUP" | "OPTION" | "FIELDSET" | "OBJECT"
+    )
+}
+
+fn effectively_disabled(table: &RuleTable, tree: &Tree, node_index: u32, bits: u32) -> bool {
+    let node = &tree.nodes[node_index as usize];
+    if (bits & PSEUDO_BIT_DISABLED) != 0 {
+        return true;
+    }
+    if node.attr("disabled").is_some() || (node.flags & NODE_FLAG_DISABLED) != 0 {
+        return true;
+    }
+    // Ancestor fieldset[disabled] (simplified: no first-legend exemption).
+    let tag = tag_of(tree, node_index);
+    let mut in_optgroup_scope = tag == "OPTION";
+    let mut cur = node.parent;
+    let mut guard = 0usize;
+    while let Some(ci) = cur {
+        let c = &tree.nodes[ci as usize];
+        if !c.is_element() {
+            cur = c.parent;
+            continue;
+        }
+        let cur_tag = c.tag.to_uppercase();
+        if cur_tag == "SELECT" {
+            in_optgroup_scope = false;
+        }
+        if cur_tag == "FIELDSET" && (c.attr("disabled").is_some() || (c.flags & NODE_FLAG_DISABLED) != 0) {
+            return true;
+        }
+        if in_optgroup_scope && cur_tag == "OPTGROUP" && (c.attr("disabled").is_some() || (c.flags & NODE_FLAG_DISABLED) != 0) {
+            return true;
+        }
+        let _ = table;
+        cur = c.parent;
+        guard += 1;
+        if guard > 1_000_000 {
+            break;
+        }
+    }
+    false
+}
+
+fn elements_below(tree: &Tree, scope: u32, out: &mut Vec<u32>) {
+    let mut stack: Vec<u32> = Vec::new();
+    let kids = &tree.nodes[scope as usize].children;
+    for &k in kids.iter().rev() {
+        stack.push(k);
+    }
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(scope);
+    let mut budget = 100_000usize;
+    while let Some(cur) = stack.pop() {
+        if out.len() >= budget {
+            break;
+        }
+        if !seen.insert(cur) {
+            continue;
+        }
+        let node = &tree.nodes[cur as usize];
+        if !node.is_element() {
+            for &k in node.children.iter().rev() {
+                stack.push(k);
+            }
+            continue;
+        }
+        out.push(cur);
+        for &k in node.children.iter().rev() {
+            stack.push(k);
+        }
+        budget += 0;
+    }
+}
+
+fn descendants_of(tree: &Tree, scope: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    elements_below(tree, scope, &mut out);
+    out
+}
+
+fn match_has_chain_from(
+    table: &RuleTable,
+    tree: &Tree,
+    parts: &[u32],
+    combinators: &[u8],
+    index: i32,
+    node_index: u32,
+    scope: u32,
+    anchor: u8,
+    bits: u32,
+) -> bool {
+    if index < 0 || index as usize >= parts.len() {
+        return false;
+    }
+    let idx = index as usize;
+    if !match_compound(table, tree, parts[idx], node_index, bits) {
+        return false;
+    }
+    if idx == 0 {
+        return match anchor {
+            // '>' anchor
+            1 => parent_element(tree, node_index) == Some(scope),
+            // '+' anchor
+            2 => prev_element_sibling(tree, node_index) == Some(scope),
+            // '~' anchor
+            3 => {
+                let mut prev = prev_element_sibling(tree, node_index);
+                let mut guard = 0;
+                while let Some(p) = prev {
+                    if p == scope {
+                        return true;
+                    }
+                    prev = prev_element_sibling(tree, p);
+                    guard += 1;
+                    if guard > 1_000_000 {
+                        break;
+                    }
+                }
+                false
+            }
+            // ' ' descendant anchor
+            _ => {
+                let mut p = parent_element(tree, node_index);
+                let mut guard = 0;
+                while let Some(anc) = p {
+                    if anc == scope {
+                        return true;
+                    }
+                    p = parent_element(tree, anc);
+                    guard += 1;
+                    if guard > 1_000_000 {
+                        break;
+                    }
+                }
+                false
+            }
+        };
+    }
+    let comb = combinators[idx - 1];
+    match comb {
+        // '>'
+        1 => match parent_element(tree, node_index) {
+            Some(p) => match_has_chain_from(table, tree, parts, combinators, index - 1, p, scope, anchor, bits),
+            None => false,
+        },
+        // ' ' descendant
+        0 => {
+            let mut p = parent_element(tree, node_index);
+            let mut guard = 0;
+            while let Some(anc) = p {
+                if match_has_chain_from(table, tree, parts, combinators, index - 1, anc, scope, anchor, bits) {
+                    return true;
+                }
+                p = parent_element(tree, anc);
+                guard += 1;
+                if guard > 1_000_000 {
+                    break;
+                }
+            }
+            false
+        }
+        // '+' adjacent sibling
+        2 => match prev_element_sibling(tree, node_index) {
+            Some(prev) => match_has_chain_from(table, tree, parts, combinators, index - 1, prev, scope, anchor, bits),
+            None => false,
+        },
+        // '~' general sibling
+        3 => {
+            let mut prev = prev_element_sibling(tree, node_index);
+            let mut guard = 0;
+            while let Some(p) = prev {
+                if match_has_chain_from(table, tree, parts, combinators, index - 1, p, scope, anchor, bits) {
+                    return true;
+                }
+                prev = prev_element_sibling(tree, p);
+                guard += 1;
+                if guard > 1_000_000 {
+                    break;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn match_has_relative(table: &RuleTable, tree: &Tree, relative: &crate::apr1::Relative, scope: u32, bits: u32) -> bool {
+    let selector = table.complex(relative.selector);
+    let parts = &selector.parts;
+    let combinators = &selector.combinators;
+    if parts.is_empty() {
+        return false;
+    }
+    let mut candidates: Vec<u32> = Vec::new();
+    if relative.anchor == 2 || relative.anchor == 3 {
+        let mut sib = next_element_sibling(tree, scope);
+        let mut guard = 0;
+        while let Some(s) = sib {
+            candidates.push(s);
+            let mut desc = Vec::new();
+            elements_below(tree, s, &mut desc);
+            candidates.extend(desc);
+            if relative.anchor == 2 {
+                break;
+            }
+            sib = next_element_sibling(tree, s);
+            guard += 1;
+            if guard > 100_000 {
+                break;
+            }
+        }
+    } else {
+        candidates = descendants_of(tree, scope);
+    }
+    for cand in candidates {
+        if match_has_chain_from(
+            table,
+            tree,
+            parts,
+            combinators,
+            parts.len() as i32 - 1,
+            cand,
+            scope,
+            relative.anchor,
+            bits,
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn match_simple(table: &RuleTable, tree: &Tree, simple_id: u32, node_index: u32, bits: u32) -> bool {
+    match table.simple(simple_id) {
+        Simple::Universal { .. } => true,
+        Simple::Type { name, .. } => {
+            let node = &tree.nodes[node_index as usize];
+            node.tag.to_uppercase() == table.string_lossy(*name)
+        }
+        Simple::Id { name, .. } => match node_id(tree, node_index) {
+            Some(id) => id == table.string_lossy(*name),
+            None => false,
+        },
+        Simple::Class { name, .. } => has_class_token(tree, node_index, &table.string_lossy(*name)),
+        Simple::Attr {
+            name,
+            op,
+            value,
+            case_insensitive,
+            ..
+        } => {
+            let value_str = value.map(|id| table.string_lossy(id));
+            match_attribute(
+                tree,
+                node_index,
+                &table.string_lossy(*name),
+                *op,
+                value_str.as_deref(),
+                *case_insensitive,
+            )
+        }
+        Simple::Pseudo { name, kind, .. } => {
+            let name_str = table.string_lossy(*name);
+            let node = &tree.nodes[node_index as usize];
+            match kind {
+                PseudoKind::Simple => match name_str.as_str() {
+                    "first-child" => element_index(tree, node_index) == 1,
+                    "last-child" => match node.parent {
+                        None => true,
+                        Some(p) => {
+                            let sibs = &tree.nodes[p as usize].child_elements;
+                            !sibs.is_empty() && *sibs.last().unwrap() == node_index
+                        }
+                    },
+                    "only-child" => match node.parent {
+                        None => true,
+                        Some(p) => {
+                            let sibs = &tree.nodes[p as usize].child_elements;
+                            sibs.len() == 1 && sibs[0] == node_index
+                        }
+                    },
+                    "first-of-type" => {
+                        let list = filtered_siblings(table, tree, node_index, None, true, bits);
+                        !list.is_empty() && list[0] == node_index
+                    }
+                    "last-of-type" => {
+                        let list = filtered_siblings(table, tree, node_index, None, true, bits);
+                        !list.is_empty() && *list.last().unwrap() == node_index
+                    }
+                    "only-of-type" => {
+                        filtered_siblings(table, tree, node_index, None, true, bits).len() == 1
+                    }
+                    "empty" => is_empty_element(tree, node_index),
+                    "root" => is_root_element(tree, node_index),
+                    "disabled" => {
+                        if !is_disableable_tag(&node.tag.to_uppercase()) {
+                            false
+                        } else {
+                            effectively_disabled(table, tree, node_index, bits)
+                        }
+                    }
+                    "enabled" => {
+                        if !is_disableable_tag(&node.tag.to_uppercase()) {
+                            false
+                        } else {
+                            !effectively_disabled(table, tree, node_index, bits)
+                        }
+                    }
+                    "checked" => {
+                        node.attr("checked").is_some()
+                            || (node.flags & NODE_FLAG_CHECKED) != 0
+                            || (bits & PSEUDO_BIT_CHECKED) != 0
+                    }
+                    other => {
+                        if let Some(bit) = pseudo_bit_for_name(other) {
+                            if matches!(other, "hover" | "active" | "focus" | "focus-visible" | "focus-within") {
+                                return (bits & bit) != 0;
+                            }
+                        }
+                        false
+                    }
+                },
+                PseudoKind::Selectors(list) => match name_str.as_str() {
+                    "not" => !list.iter().any(|&cid| match_complex(table, tree, cid, node_index, bits)),
+                    "is" | "where" => list.iter().any(|&cid| match_complex(table, tree, cid, node_index, bits)),
+                    _ => false,
+                },
+                PseudoKind::Has(relatives) => relatives
+                    .iter()
+                    .any(|rel| match_has_relative(table, tree, rel, node_index, bits)),
+                PseudoKind::Nth { a, b, of, .. } => {
+                    let of_type = name_str == "nth-of-type" || name_str == "nth-last-of-type";
+                    let list = filtered_siblings(table, tree, node_index, of.as_deref(), of_type, bits);
+                    let idx = match list.iter().position(|&c| c == node_index) {
+                        Some(i) => i,
+                        None => return false,
+                    };
+                    let index = if name_str == "nth-last-child" || name_str == "nth-last-of-type" {
+                        list.len() - idx
+                    } else {
+                        idx + 1
+                    };
+                    matches_nth(index, *a, *b)
+                }
+            }
+        }
+    }
+}
+
+fn match_compound(table: &RuleTable, tree: &Tree, compound_id: u32, node_index: u32, bits: u32) -> bool {
+    let node = &tree.nodes[node_index as usize];
+    if !node.is_element() {
+        return false;
+    }
+    let compound = table.compound(compound_id);
+    for &sid in &compound.simples {
+        if !match_simple(table, tree, sid, node_index, bits) {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_complex_from(
+    table: &RuleTable,
+    tree: &Tree,
+    complex_id: ComplexId,
+    index: i32,
+    node_index: u32,
+    bits: u32,
+) -> bool {
+    let complex = table.complex(complex_id);
+    if index < 0 || index as usize >= complex.parts.len() {
+        return false;
+    }
+    let idx = index as usize;
+    if !match_compound(table, tree, complex.parts[idx], node_index, bits) {
+        return false;
+    }
+    if idx == 0 {
+        return true;
+    }
+    let comb = complex.combinators[idx - 1];
+    match comb {
+        1 => match parent_element(tree, node_index) {
+            Some(p) => match_complex_from(table, tree, complex_id, index - 1, p, bits),
+            None => false,
+        },
+        0 => {
+            let mut p = parent_element(tree, node_index);
+            let mut guard = 0;
+            while let Some(anc) = p {
+                if match_complex_from(table, tree, complex_id, index - 1, anc, bits) {
+                    return true;
+                }
+                p = parent_element(tree, anc);
+                guard += 1;
+                if guard > 1_000_000 {
+                    break;
+                }
+            }
+            false
+        }
+        2 => match prev_element_sibling(tree, node_index) {
+            Some(prev) => match_complex_from(table, tree, complex_id, index - 1, prev, bits),
+            None => false,
+        },
+        3 => {
+            let mut prev = prev_element_sibling(tree, node_index);
+            let mut guard = 0;
+            while let Some(p) = prev {
+                if match_complex_from(table, tree, complex_id, index - 1, p, bits) {
+                    return true;
+                }
+                prev = prev_element_sibling(tree, p);
+                guard += 1;
+                if guard > 1_000_000 {
+                    break;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn match_complex(table: &RuleTable, tree: &Tree, complex_id: ComplexId, node_index: u32, bits: u32) -> bool {
+    let complex = table.complex(complex_id);
+    if complex.parts.is_empty() {
+        return false;
+    }
+    let _ = effective_pseudo_bits;
+    match_complex_from(
+        table,
+        tree,
+        complex_id,
+        complex.parts.len() as i32 - 1,
+        node_index,
+        bits,
+    )
+}
+
+/// Convenience for tests / callers: match a single rule's list against a node
+/// and return the best matched specificity (mirrors `matchSelector`).
+pub fn match_rule_selector(table: &RuleTable, tree: &Tree, rule_index: usize, node_index: u32, bits: u32) -> MatchResult {
+    let rule = &table.rules[rule_index];
+    let mut matched = false;
+    let mut best = Spec([0, 0, 0]);
+    for &cid in &rule.selector.selectors {
+        let complex = table.complex(cid);
+        if complex.pseudo_element.is_some() {
+            continue;
+        }
+        if match_complex(table, tree, cid, node_index, bits) {
+            let spec = complex.spec;
+            if !matched || compare_spec(spec, best) == std::cmp::Ordering::Greater {
+                matched = true;
+                best = spec;
+            }
+        }
+    }
+    MatchResult {
+        matched,
+        specificity: if matched { best } else { Spec([0, 0, 0]) },
+    }
+}
+
+/// Expose `StrId` so downstream modules can build selector tests without
+/// re-importing the arena type.
+pub type SelectorStrId = StrId;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apr1::{decode_apr1, Spec};
+    use crate::tree::{encode_tree_for_test, KIND_DOCUMENT, KIND_ELEMENT};
+
+    // Minimal hand-built APR1 encoder for tests (same wire format as apr1.rs).
+    fn enc_str(w: &mut Vec<u8>, s: &str) {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        w.extend_from_slice(&(units.len() as u32).to_le_bytes());
+        for u in units {
+            w.extend_from_slice(&u.to_le_bytes());
+        }
+    }
+    fn enc_spec(w: &mut Vec<u8>, s: [u32; 3]) {
+        for v in s {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    fn simple_class(w: &mut Vec<u8>, name: &str, spec: [u32; 3]) {
+        w.push(7);
+        enc_spec(w, spec);
+        enc_str(w, name);
+    }
+    fn simple_attr(w: &mut Vec<u8>, name: &str, op: u8, value: Option<&str>, ci: bool, spec: [u32; 3]) {
+        w.push(8);
+        enc_spec(w, spec);
+        enc_str(w, name);
+        w.push(op);
+        match value {
+            Some(v) => {
+                w.push(1);
+                enc_str(w, v);
+            }
+            None => w.push(0),
+        }
+        w.push(if ci { 1 } else { 0 });
+    }
+    fn simple_pseudo(w: &mut Vec<u8>, name: &str, variant: u8, spec: [u32; 3]) {
+        w.push(9);
+        enc_spec(w, spec);
+        enc_str(w, name);
+        w.push(variant);
+    }
+    fn compound_from_simples(w: &mut Vec<u8>, simples: &[Vec<u8>], spec: [u32; 3]) {
+        w.push(3);
+        enc_spec(w, spec);
+        w.push(0); // no pseudo-element
+        w.extend_from_slice(&(simples.len() as u32).to_le_bytes());
+        for s in simples {
+            w.extend_from_slice(s);
+        }
+    }
+    fn complex_from_compounds(w: &mut Vec<u8>, compounds: &[Vec<u8>], combinators: &[u8], spec: [u32; 3]) {
+        w.push(2);
+        enc_spec(w, spec);
+        w.push(0);
+        w.extend_from_slice(&(compounds.len() as u32).to_le_bytes());
+        for c in compounds {
+            w.extend_from_slice(c);
+        }
+        w.extend_from_slice(&(combinators.len() as u32).to_le_bytes());
+        for c in combinators {
+            w.push(*c);
+        }
+    }
+    fn rule_bytes(complexes: &[Vec<u8>], spec: [u32; 3], order: f64) -> Vec<u8> {
+        let mut w = Vec::new();
+        w.push(1); // LIST
+        enc_spec(&mut w, spec);
+        enc_str(&mut w, ".sel");
+        w.extend_from_slice(&(complexes.len() as u32).to_le_bytes());
+        for c in complexes {
+            w.extend_from_slice(c);
+        }
+        w.extend_from_slice(&0u32.to_le_bytes()); // no declarations
+        w.push(0); // media null
+        enc_spec(&mut w, spec);
+        w.extend_from_slice(&order.to_le_bytes());
+        w.push(0);
+        w.push(0);
+        w.push(0);
+        w
+    }
+    fn table_from_rules(rules: &[Vec<u8>]) -> RuleTable {
+        let mut w = Vec::new();
+        w.extend_from_slice(&crate::apr1::APR1_MAGIC);
+        w.extend_from_slice(&1u32.to_le_bytes());
+        w.extend_from_slice(&0u32.to_le_bytes());
+        w.extend_from_slice(&(rules.len() as u32).to_le_bytes());
+        for r in rules {
+            w.extend_from_slice(r);
+        }
+        decode_apr1(&w).unwrap()
+    }
+    fn class_complex(class: &str) -> Vec<u8> {
+        let c = {
+            let mut v = Vec::new();
+            compound_from_simples(&mut v, &[{
+                let mut s = Vec::new();
+                simple_class(&mut s, class, [0, 1, 0]);
+                s
+            }], [0, 1, 0]);
+            v
+        };
+        let mut v = Vec::new();
+        complex_from_compounds(&mut v, &[c], &[], [0, 1, 0]);
+        v
+    }
+    fn tree_for() -> Tree {
+        let bytes = encode_tree_for_test(
+            1000.0,
+            800.0,
+            16.0,
+            &[
+                (-1, KIND_DOCUMENT, 0, 0, "#DOCUMENT", "", "", vec![], vec![]),
+                (0, KIND_ELEMENT, 0, 0, "DIV", "main", "card active", vec![("data-kind", "row")], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "SPAN", "", "item first", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "SPAN", "", "item", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "SPAN", "", "item last", vec![], vec![]),
+                (1, KIND_ELEMENT, 0, 0, "DIV", "", "row", vec![], vec![]),
+                (5, KIND_ELEMENT, 0, 0, "DIV", "", "badge", vec![], vec![]),
+                (5, KIND_ELEMENT, 0, 0, "DIV", "", "item", vec![], vec![]),
+            ],
+        );
+        crate::tree::decode_tree(&bytes).unwrap()
+    }
+
+    #[test]
+    fn matches_class_id_type_and_bucket_index() {
+        let table = table_from_rules(&[rule_bytes(&[class_complex("card")], [0, 1, 0], 0.0)]);
+        let tree = tree_for();
+        let env = MediaEnv::from_tree(&tree);
+        let index = SelectorIndex::build(&table);
+        let matches = index.matching_rules(&table, &tree, 1, &env);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].1, Spec([0, 1, 0]));
+        assert!(index.matching_rules(&table, &tree, 2, &env).is_empty());
+    }
+
+    #[test]
+    fn matches_combinators_and_attributes() {
+        // .card > .item + .item ~ .last
+        let mut child = Vec::new();
+        compound_from_simples(&mut child, &[{
+            let mut s = Vec::new();
+            simple_class(&mut s, "card", [0, 1, 0]);
+            s
+        }], [0, 1, 0]);
+        let mut item1 = Vec::new();
+        compound_from_simples(&mut item1, &[{
+            let mut s = Vec::new();
+            simple_class(&mut s, "item", [0, 1, 0]);
+            s
+        }], [0, 1, 0]);
+        let mut item2 = Vec::new();
+        compound_from_simples(&mut item2, &[{
+            let mut s = Vec::new();
+            simple_class(&mut s, "item", [0, 1, 0]);
+            s
+        }], [0, 1, 0]);
+        let mut last = Vec::new();
+        compound_from_simples(&mut last, &[{
+            let mut s = Vec::new();
+            simple_class(&mut s, "last", [0, 1, 0]);
+            s
+        }], [0, 1, 0]);
+        let mut complex = Vec::new();
+        complex_from_compounds(&mut complex, &[child, item1, item2, last], &[1, 2, 3], [0, 4, 0]);
+        let mut attr_simple = Vec::new();
+        simple_attr(&mut attr_simple, "data-kind", 1, Some("row"), false, [0, 1, 0]);
+        let mut attr_compound = Vec::new();
+        compound_from_simples(&mut attr_compound, &[attr_simple], [0, 1, 0]);
+        let mut attr_complex = Vec::new();
+        complex_from_compounds(&mut attr_complex, &[attr_compound], &[], [0, 1, 0]);
+        let table = table_from_rules(&[
+            rule_bytes(&[complex], [0, 4, 0], 0.0),
+            rule_bytes(&[attr_complex], [0, 1, 0], 1.0),
+        ]);
+        let tree = tree_for();
+        let env = MediaEnv::from_tree(&tree);
+        let index = SelectorIndex::build(&table);
+        // node 4 is .item.last, preceded by .item preceded by .item under .card
+        let found = index.matching_rules(&table, &tree, 4, &env);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, 0);
+        // node 1 matches [data-kind=row]
+        let found_attr = index.matching_rules(&table, &tree, 1, &env);
+        assert_eq!(found_attr.len(), 1);
+        assert_eq!(found_attr[0].0, 1);
+    }
+
+    #[test]
+    fn structural_pseudos_and_nth() {
+        let tree = tree_for();
+        let env = MediaEnv::from_tree(&tree);
+        // :nth-child(2) rule
+        let mut pseudo = Vec::new();
+        pseudo_pseudo_nth(&mut pseudo, "nth-child", 0.0, 2.0);
+        let mut compound = Vec::new();
+        compound_from_simples(&mut compound, &[pseudo], [0, 1, 0]);
+        let mut complex = Vec::new();
+        complex_from_compounds(&mut complex, &[compound], &[], [0, 1, 0]);
+        let table = table_from_rules(&[rule_bytes(&[complex], [0, 1, 0], 0.0)]);
+        let index = SelectorIndex::build(&table);
+        // node 1's children: nodes 2,3,4,5 => nth-child(2) is node 3
+        let found = index.matching_rules(&table, &tree, 3, &env);
+        assert_eq!(found.len(), 1);
+        assert!(index.matching_rules(&table, &tree, 2, &env).is_empty());
+
+        // :first-child on node 2
+        let mut first = Vec::new();
+        simple_pseudo(&mut first, "first-child", 0, [0, 1, 0]);
+        let mut c2 = Vec::new();
+        compound_from_simples(&mut c2, &[first], [0, 1, 0]);
+        let mut cx2 = Vec::new();
+        complex_from_compounds(&mut cx2, &[c2], &[], [0, 1, 0]);
+        let table2 = table_from_rules(&[rule_bytes(&[cx2], [0, 1, 0], 0.0)]);
+        let idx2 = SelectorIndex::build(&table2);
+        assert_eq!(idx2.matching_rules(&table2, &tree, 2, &env).len(), 1);
+        assert!(idx2.matching_rules(&table2, &tree, 3, &env).is_empty());
+    }
+
+    fn pseudo_pseudo_nth(w: &mut Vec<u8>, name: &str, a: f64, b: f64) {
+        w.push(9);
+        enc_spec(w, [0, 1, 0]);
+        enc_str(w, name);
+        w.push(3); // NTH variant
+        w.extend_from_slice(&a.to_le_bytes());
+        w.extend_from_slice(&b.to_le_bytes());
+        enc_str(w, "2");
+        w.push(0); // no of
+    }
+
+    #[test]
+    fn has_relative_and_media() {
+        // .row:has(> .badge)
+        let mut has = Vec::new();
+        has.push(9);
+        enc_spec(&mut has, [0, 1, 0]);
+        enc_str(&mut has, "has");
+        has.push(2); // HAS variant
+        has.extend_from_slice(&1u32.to_le_bytes()); // one relative
+        has.push(1); // anchor '>'
+        let mut badge_c = Vec::new();
+        compound_from_simples(&mut badge_c, &[{
+            let mut s = Vec::new();
+            simple_class(&mut s, "badge", [0, 1, 0]);
+            s
+        }], [0, 1, 0]);
+        complex_from_compounds(&mut has, &[badge_c], &[], [0, 1, 0]);
+        let row_c = {
+            let mut c = Vec::new();
+            compound_from_simples(&mut c, &[{
+                let mut s = Vec::new();
+                simple_class(&mut s, "row", [0, 1, 0]);
+                s
+            }, has], [0, 2, 0]);
+            c
+        };
+        let mut cx = Vec::new();
+        complex_from_compounds(&mut cx, &[row_c], &[], [0, 2, 0]);
+        let table = table_from_rules(&[rule_bytes(&[cx], [0, 2, 0], 0.0)]);
+        let tree = tree_for();
+        let env = MediaEnv::from_tree(&tree);
+        let index = SelectorIndex::build(&table);
+        assert_eq!(index.matching_rules(&table, &tree, 5, &env).len(), 1);
+        // media bounds: viewport 1000 -> min-width 1200 fails
+        let media_env = MediaEnv::from_tree(&tree);
+        assert!(!media_matches(
+            &table,
+            &Media::Bounds {
+                min_width: Some(1200.0),
+                max_width: None,
+                min_height: None,
+                max_height: None
+            },
+            &media_env
+        ));
+        assert!(media_matches(
+            &table,
+            &Media::Bounds {
+                min_width: None,
+                max_width: Some(1200.0),
+                min_height: None,
+                max_height: None
+            },
+            &media_env
+        ));
+    }
+}

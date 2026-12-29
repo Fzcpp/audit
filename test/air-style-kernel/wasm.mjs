@@ -1,0 +1,350 @@
+/**
+ * Node harness for the audit-style-kernel PoC wasm artifact.
+ *
+ * Loads `crates/audit-style-kernel/dist/audit_style_kernel.wasm`, stages the
+ * APR1 rules blob + AST1 tree blob through the `air_style_*` exports and
+ * returns the per-node 128-word records, row error codes and the SST1 side
+ * table dump. Test-only helper (reads the wasm file through node:fs).
+ */
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+export const WASM_PATH = fileURLToPath(
+  new URL('../../crates/audit-style-kernel/dist/audit_style_kernel.wasm', import.meta.url),
+);
+
+export function loadWasmBytes() {
+  return new Uint8Array(readFileSync(WASM_PATH));
+}
+
+let cachedInstance = null;
+
+export async function instantiateKernel() {
+  if (cachedInstance) return cachedInstance;
+  const bytes = loadWasmBytes();
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  cachedInstance = instance;
+  return instance;
+}
+
+function writeInput(exports, bytes) {
+  const ptr = exports.air_style_input_ensure(bytes.length);
+  const view = new Uint8Array(exports.memory.buffer, ptr, bytes.length);
+  view.set(bytes);
+  return ptr;
+}
+
+/**
+ * Run one full-pipeline resolve in a fresh wasm session.
+ * @param {Uint8Array} rulesBytes APR1 v1 rule table
+ * @param {Uint8Array} treeBytes AST1 tree snapshot
+ * @returns {{status:number, rulesStatus:number, treeStatus:number, nodeCount:number, records:Uint32Array[], errors:number[], sideBytes:Uint8Array, sideTables:object}}
+ */
+export async function runKernel(rulesBytes, treeBytes) {
+  const instance = await instantiateKernel();
+  const exports = instance.exports;
+  const session = exports.air_style_session_new();
+  try {
+    const rulesPtr = writeInput(exports, rulesBytes);
+    const rulesStatus = exports.air_style_register_rules(session, rulesPtr, rulesBytes.length);
+    const treePtr = writeInput(exports, treeBytes);
+    const treeStatus = exports.air_style_set_tree(session, treePtr, treeBytes.length);
+    let status = 0;
+    if (rulesStatus === 0 && treeStatus === 0) {
+      status = exports.air_style_resolve(session);
+    }
+    const nodeCount = exports.air_style_node_count(session);
+    const records = [];
+    const stylesPtr = exports.air_style_styles_ptr(session);
+    if (nodeCount > 0 && stylesPtr !== 0) {
+      // Copy out after resolve; memory may have grown during resolve.
+      const flat = new Uint32Array(exports.memory.buffer, stylesPtr, nodeCount * 128);
+      for (let i = 0; i < nodeCount; i += 1) {
+        records.push(flat.slice(i * 128, (i + 1) * 128));
+      }
+    }
+    const errors = [];
+    const errorsPtr = exports.air_style_errors_ptr(session);
+    if (nodeCount > 0 && errorsPtr !== 0) {
+      const errView = new Uint32Array(exports.memory.buffer, errorsPtr, nodeCount);
+      for (let i = 0; i < nodeCount; i += 1) errors.push(errView[i]);
+    }
+    let sideBytes = new Uint8Array(0);
+    const sidePtr = exports.air_style_side_bytes_ptr(session);
+    const sideLen = exports.air_style_side_bytes_len(session);
+    if (sidePtr !== 0 && sideLen > 0) {
+      sideBytes = new Uint8Array(exports.memory.buffer, sidePtr, sideLen).slice();
+    }
+    const sideTables = sideLen > 0 ? decodeSst1(sideBytes) : null;
+    const recomputedCount = exports.air_style_recomputed_count(session);
+    return { status, rulesStatus, treeStatus, nodeCount, records, errors, sideBytes, sideTables, recomputedCount };
+  } finally {
+    exports.air_style_session_free(session);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// SST1 decoder (must mirror crates/audit-style-kernel/src/side_tables.rs)
+// ---------------------------------------------------------------------------
+
+class LeReader {
+  constructor(bytes) {
+    this.bytes = bytes;
+    this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    this.offset = 0;
+  }
+  ensure(n) {
+    if (this.offset + n > this.bytes.length) throw new Error('SST1 truncated');
+  }
+  ascii(n) {
+    this.ensure(n);
+    let s = '';
+    for (let i = 0; i < n; i += 1) s += String.fromCharCode(this.bytes[this.offset + i]);
+    this.offset += n;
+    return s;
+  }
+  u8() {
+    this.ensure(1);
+    const v = this.bytes[this.offset];
+    this.offset += 1;
+    return v;
+  }
+  u32() {
+    this.ensure(4);
+    const v = this.view.getUint32(this.offset, true);
+    this.offset += 4;
+    return v;
+  }
+  f64() {
+    this.ensure(8);
+    const v = this.view.getFloat64(this.offset, true);
+    this.offset += 8;
+    return v;
+  }
+  color() {
+    return [this.f64(), this.f64(), this.f64(), this.f64()];
+  }
+  length() {
+    return { value: this.f64(), unit: this.u32() };
+  }
+  axis() {
+    const kind = this.u32();
+    const keyword = this.u32();
+    const unit = this.u32();
+    const value = this.f64();
+    const hasPxTerm = this.u8();
+    const out = { kind, keyword, unit, value };
+    if (hasPxTerm === 1) out.pxTerm = this.f64();
+    return out;
+  }
+}
+
+export function decodeSst1(bytes) {
+  const r = new LeReader(bytes);
+  const magic = r.ascii(4);
+  if (magic !== 'SST1') throw new Error(`bad SST1 magic ${magic}`);
+  const version = r.u32();
+  if (version !== 1) throw new Error(`bad SST1 version ${version}`);
+  const tableCount = r.u32();
+  if (tableCount !== 12) throw new Error(`bad SST1 table count ${tableCount}`);
+  const tables = {};
+  // gradients
+  const gradients = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    const kind = r.u32();
+    const angle = { value: r.f64(), unit: r.u32() };
+    const center = { x: r.length(), y: r.length() };
+    const end = { x: r.length(), y: r.length() };
+    const shape = r.u32();
+    const sizeKind = r.u32();
+    const sizeX = r.length();
+    const sizeY = r.length();
+    const stops = [];
+    for (let j = 0, sn = r.u32(); j < sn; j += 1) {
+      stops.push({ offset: r.length(), color: r.color() });
+    }
+    gradients.push({ kind, angle, center, end, shape, sizeKind, sizeX, sizeY, stops });
+  }
+  tables.gradients = gradients;
+  // shadows
+  const shadows = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    const target = r.u32();
+    const boxLayers = r.u32();
+    const textLayers = r.u32();
+    const layers = [];
+    for (let j = 0, ln = r.u32(); j < ln; j += 1) {
+      layers.push({
+        offsetX: r.f64(),
+        offsetY: r.f64(),
+        blur: r.f64(),
+        spread: r.f64(),
+        color: r.color(),
+        inset: r.u8() === 1,
+      });
+    }
+    shadows.push({ target, boxLayers, textLayers, layers });
+  }
+  tables.shadows = shadows;
+  // transforms
+  const transforms = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    const matrix = [r.f64(), r.f64(), r.f64(), r.f64(), r.f64(), r.f64()];
+    const originX = r.length();
+    const originY = r.length();
+    const originZ = r.length();
+    const translatePercentX = r.f64();
+    const translatePercentY = r.f64();
+    const translatePercentCrossX = r.f64();
+    const translatePercentCrossY = r.f64();
+    const perspective = r.length();
+    transforms.push({
+      matrix, originX, originY, originZ,
+      translatePercentX, translatePercentY, translatePercentCrossX, translatePercentCrossY,
+      perspective,
+    });
+  }
+  tables.transforms = transforms;
+  // clipShapes
+  const clipShapes = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    const kind = r.u32();
+    const fillRule = r.u32();
+    const points = [];
+    for (let j = 0, pn = r.u32(); j < pn; j += 1) {
+      points.push({ x: r.length(), y: r.length() });
+    }
+    const insetTop = r.length();
+    const insetRight = r.length();
+    const insetBottom = r.length();
+    const insetLeft = r.length();
+    const roundHorizontal = [];
+    for (let j = 0, hn = r.u32(); j < hn; j += 1) roundHorizontal.push(r.length());
+    const roundVertical = [];
+    for (let j = 0, vn = r.u32(); j < vn; j += 1) roundVertical.push(r.length());
+    const radius = r.axis();
+    const radiusX = r.axis();
+    const radiusY = r.axis();
+    const positionX = r.axis();
+    const positionY = r.axis();
+    const refBoxX = r.f64();
+    const refBoxY = r.f64();
+    const refBoxW = r.f64();
+    const refBoxH = r.f64();
+    clipShapes.push({
+      kind, fillRule, points, insetTop, insetRight, insetBottom, insetLeft,
+      roundHorizontal, roundVertical, radius, radiusX, radiusY,
+      positionX, positionY, refBoxX, refBoxY, refBoxW, refBoxH,
+    });
+  }
+  tables.clipShapes = clipShapes;
+  for (const kindName of ['filters', 'backdropFilters']) {
+    const rows = [];
+    for (let i = 0, n = r.u32(); i < n; i += 1) {
+      const steps = [];
+      for (let j = 0, sn = r.u32(); j < sn; j += 1) {
+        steps.push({
+          kind: r.u32(),
+          value: r.f64(),
+          resourceId: r.u32(),
+          shadowRef: r.u32(),
+          offsetX: r.f64(),
+          offsetY: r.f64(),
+          blur: r.f64(),
+          color: r.color(),
+        });
+      }
+      rows.push({ steps });
+    }
+    tables[kindName] = rows;
+  }
+  // backgroundLayers
+  const backgroundLayers = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    const layers = [];
+    for (let j = 0, ln = r.u32(); j < ln; j += 1) {
+      layers.push({
+        kind: r.u32(),
+        color: r.color(),
+        gradientRef: r.u32(),
+        imageRef: r.u32(),
+        sizeKind: r.u32(),
+        sizeX: r.length(),
+        sizeY: r.length(),
+        positionX: r.axis(),
+        positionY: r.axis(),
+        repeatX: r.u32(),
+        repeatY: r.u32(),
+        clip: r.u32(),
+        origin: r.u32(),
+        attachment: r.u32(),
+      });
+    }
+    backgroundLayers.push({ layers });
+  }
+  tables.backgroundLayers = backgroundLayers;
+  // gridTracks, animations: empty in this slice
+  const gridCount = r.u32();
+  if (gridCount !== 0) throw new Error(`unexpected gridTracks rows ${gridCount}`);
+  tables.gridTracks = [];
+  const animCount = r.u32();
+  if (animCount !== 0) throw new Error(`unexpected animations rows ${animCount}`);
+  tables.animations = [];
+  // textExtras
+  const textExtras = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    const row = {
+      hasTextStroke: r.u8() === 1,
+      textStrokeWidth: r.f64(),
+      textStrokeColor: r.color(),
+      hasTextFillColor: r.u8() === 1,
+      textFillColor: r.color(),
+      fontVariantNumericMask: r.u32(),
+      fontFamilyId: r.u32(),
+      fontStyle: r.u32(),
+      whiteSpace: r.u32(),
+      wordBreak: r.u32(),
+      overflowWrap: r.u32(),
+    };
+    const flexBasisKind = r.u32();
+    if (flexBasisKind !== 0) {
+      row.flexBasisKind = flexBasisKind;
+      row.flexBasisValue = r.f64();
+      row.flexBasisPxTerm = r.f64();
+    }
+    textExtras.push(row);
+  }
+  tables.textExtras = textExtras;
+  // tableStyles
+  const tableStyles = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    tableStyles.push({
+      tableLayout: r.u32(),
+      borderCollapse: r.u32(),
+      borderSpacingX: r.length(),
+      borderSpacingY: r.length(),
+      borderSpacingCount: r.u32(),
+      captionSide: r.u32(),
+      emptyCells: r.u32(),
+    });
+  }
+  tables.tableStyles = tableStyles;
+  // images
+  const images = [];
+  for (let i = 0, n = r.u32(); i < n; i += 1) {
+    images.push({
+      resourceId: r.u32(),
+      intrinsicWidth: r.f64(),
+      intrinsicHeight: r.f64(),
+      objectFit: r.u32(),
+      objectPositionX: r.axis(),
+      objectPositionY: r.axis(),
+    });
+  }
+  tables.images = images;
+  if (r.offset !== bytes.length) {
+    throw new Error(`SST1 trailing bytes: ${bytes.length - r.offset}`);
+  }
+  return tables;
+}
