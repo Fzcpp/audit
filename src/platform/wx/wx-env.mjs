@@ -1746,7 +1746,24 @@ export function createWxEnv(options = {}) {
     }
     if (v !== null && typeof v === 'object') {
       const out = {};
-      for (const k of Object.keys(v)) out[k] = cloneJsonValue(v[k]);
+      for (const k of Object.keys(v)) {
+        // `out['__proto__'] = v` would hit the Object.prototype setter
+        // (silently dropping the entry and replacing the clone's prototype)
+        // instead of creating the own data property the JSON round-trip
+        // produces — stored values can legitimately carry own __proto__
+        // keys via JSON.parse. Define those safely; plain assignment is
+        // kept for every other key (hot path).
+        if (k === '__proto__') {
+          Object.defineProperty(out, k, {
+            value: cloneJsonValue(v[k]),
+            enumerable: true,
+            writable: true,
+            configurable: true,
+          });
+        } else {
+          out[k] = cloneJsonValue(v[k]);
+        }
+      }
       return out;
     }
     return v;

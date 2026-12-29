@@ -281,6 +281,58 @@ test('M77: storage get returns a detached copy (mutation of result cannot pollut
   assert.deepEqual(asyncData, again);
 });
 
+test('M77 R1: storage get preserves own __proto__/constructor keys (JSON round-trip parity, no prototype mutation)', () => {
+  const { wx } = makeEnv();
+  // Payloads must be built via JSON.parse so `__proto__` lands as an OWN
+  // data property (that is how the store can legitimately hold it, via the
+  // unchanged JSON-round-trip set path). The pre-fix cloneJsonValue did a
+  // plain `out[k] = v` on `{}`: for `__proto__` that hits the
+  // Object.prototype setter — the entry silently vanishes and the clone's
+  // prototype is replaced by the payload value (top-level / nested / null).
+  const payloadJson = [
+    '{"__proto__":{"polluted":"yes-m77"},"a":1}',
+    '{"x":{"__proto__":{"polluted":"yes-nested"}}}',
+    '{"__proto__":null,"b":2}',
+    '{"__proto__":[1,2,{"__proto__":"deep"}]}',
+    '[{"__proto__":1},{"k":2}]',
+    '{"constructor":{"prototype":{"polluted":"ctor"}},"prototype":7}',
+    '{"":1,"\\ud800":2,"__proto__":3}',
+  ];
+  for (const json of payloadJson) {
+    const payload = JSON.parse(json);
+    const oracle = JSON.parse(JSON.stringify(payload));
+    wx.setStorageSync('proto-key', payload);
+
+    const got = wx.getStorageSync('proto-key');
+    assert.deepEqual(got, oracle, `get round-trips ${json}`);
+    assert.equal(JSON.stringify(got), JSON.stringify(oracle), `stringify round-trips ${json}`);
+    assert.equal(
+      Object.getPrototypeOf(got),
+      Array.isArray(got) ? Array.prototype : Object.prototype,
+      `prototype untouched for ${json}`,
+    );
+    assert.equal({}.polluted, undefined, 'Object.prototype not polluted');
+    assert.equal(Object.prototype.polluted, undefined, 'Object.prototype not polluted');
+
+    // Detachment still holds for the hazardous keys: mutating the returned
+    // clone (including through its own __proto__ entry) cannot reach the store.
+    const top = Array.isArray(got) ? got[0] : got;
+    if (top && Object.hasOwn(top, '__proto__') && top.__proto__ !== null && typeof top.__proto__ === 'object') {
+      top.__proto__.polluted = 'mutated-clone';
+    }
+    const again = wx.getStorageSync('proto-key');
+    assert.deepEqual(again, oracle, `store detached after clone mutation for ${json}`);
+    assert.equal(Object.getPrototypeOf(Array.isArray(again) ? again[0] : again), Object.prototype);
+
+    // async surface shares the same clone path
+    let asyncData;
+    wx.getStorage({ key: 'proto-key', success: (r) => { asyncData = r.data; } });
+    assert.deepEqual(asyncData, oracle, `async get round-trips ${json}`);
+    wx.removeStorageSync('proto-key');
+  }
+  assert.equal(wx.getStorageSync('proto-key'), '');
+});
+
 test('M77: storage validation still fails closed before any mutation (no partial entry)', () => {
   const { wx } = makeEnv();
   assert.throws(
