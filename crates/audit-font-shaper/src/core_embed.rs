@@ -15,7 +15,7 @@
 pub use crate::shaper::FaceMetrics;
 pub use crate::{
     fnv1a_32, is_combining_mark_or_variation_selector, kern_table_kern_units, Engine,
-    GlyphBBoxCode, ShaperError, ShapingCode,
+    GlyphBBoxCode, ShaperError, ShapingCode, MAX_INPUT_CAPACITY,
 };
 
 /// Namespace label for this kernel in the unified core ABI.
