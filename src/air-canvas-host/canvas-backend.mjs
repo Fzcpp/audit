@@ -354,37 +354,53 @@ function unionDirtyRect(acc, next, cw, ch) {
   if (acc === FULL_DIRTY || next === FULL_DIRTY) return FULL_DIRTY;
   if (next === null || next === undefined) return acc;
   if (acc === null || acc === undefined) return next;
-  const x0 = Math.min(acc.x, next.x);
-  const y0 = Math.min(acc.y, next.y);
-  const x1 = Math.max(acc.x + acc.width, next.x + next.width);
-  const y1 = Math.max(acc.y + acc.height, next.y + next.height);
-  const out = { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+  // `acc` is the record-owned cumulative box (never leaked: peek/consume
+  // return detached clipped copies), so fold in place instead of allocating
+  // a fresh rect for every painting call.
+  const x0 = acc.x < next.x ? acc.x : next.x;
+  const y0 = acc.y < next.y ? acc.y : next.y;
+  const x1 = acc.x + acc.width > next.x + next.width ? acc.x + acc.width : next.x + next.width;
+  const y1 = acc.y + acc.height > next.y + next.height ? acc.y + acc.height : next.y + next.height;
+  acc.x = x0;
+  acc.y = y0;
+  acc.width = x1 - x0;
+  acc.height = y1 - y0;
   const W = Number.isFinite(cw) && cw > 0 ? cw : 0;
   const H = Number.isFinite(ch) && ch > 0 ? ch : 0;
-  if (W > 0 && H > 0 && out.width * out.height > 0.5 * W * H) return FULL_DIRTY;
-  return out;
+  if (W > 0 && H > 0 && acc.width * acc.height > 0.5 * W * H) return FULL_DIRTY;
+  return acc;
 }
 
 // Expand a local-space rect by the affine AABB of its four corners. A
-// non-finite transform faulted 'full'.
+// non-finite transform faulted 'full'. Runs on every transformed paint op,
+// so the corner math is scalar: no temporary arrays/spreads per call.
 function transformRectAABB(rect, matrix) {
   if (!rect || typeof rect !== 'object') return rect;
-  const [a, b, c, d, e, f] = matrix;
-  if (![a, b, c, d, e, f].every((n) => Number.isFinite(n))) return FULL_DIRTY;
-  const corners = [
-    [rect.x, rect.y],
-    [rect.x + rect.width, rect.y],
-    [rect.x, rect.y + rect.height],
-    [rect.x + rect.width, rect.y + rect.height],
-  ].map(([x, y]) => [a * x + c * y + e, b * x + d * y + f]);
-  const xs = corners.map((p) => p[0]);
-  const ys = corners.map((p) => p[1]);
-  return {
-    x: Math.min(...xs),
-    y: Math.min(...ys),
-    width: Math.max(...xs) - Math.min(...xs),
-    height: Math.max(...ys) - Math.min(...ys),
-  };
+  const a = matrix[0];
+  const b = matrix[1];
+  const c = matrix[2];
+  const d = matrix[3];
+  const e = matrix[4];
+  const f = matrix[5];
+  if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)
+    || !Number.isFinite(d) || !Number.isFinite(e) || !Number.isFinite(f)) return FULL_DIRTY;
+  const x0 = rect.x;
+  const y0 = rect.y;
+  const x1 = x0 + rect.width;
+  const y1 = y0 + rect.height;
+  const ax0 = a * x0 + c * y0 + e;
+  const ay0 = b * x0 + d * y0 + f;
+  const ax1 = a * x1 + c * y0 + e;
+  const ay1 = b * x1 + d * y0 + f;
+  const ax2 = a * x0 + c * y1 + e;
+  const ay2 = b * x0 + d * y1 + f;
+  const ax3 = a * x1 + c * y1 + e;
+  const ay3 = b * x1 + d * y1 + f;
+  const minX = Math.min(ax0, ax1, ax2, ax3);
+  const maxX = Math.max(ax0, ax1, ax2, ax3);
+  const minY = Math.min(ay0, ay1, ay2, ay3);
+  const maxY = Math.max(ay0, ay1, ay2, ay3);
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
 }
 
 const FULL_CANVAS_COMPOSITE_OPS = new Set([
@@ -424,10 +440,19 @@ function contextHasShadowOrFilter(ctx) {
     if (!Number.isFinite(blur) || !Number.isFinite(ox) || !Number.isFinite(oy)) return true;
     if (blur > 0 || ox !== 0 || oy !== 0) return true;
     const filter = ctx ? ctx.filter : undefined;
-    if (typeof filter === 'string' && filter.trim() !== '' && filter.trim().toLowerCase() !== 'none') return true;
+    if (typeof filter === 'string') {
+      const lowerFilter = filter.trim().toLowerCase();
+      if (lowerFilter !== '' && lowerFilter !== 'none') return true;
+    }
     const color = ctx ? ctx.shadowColor : undefined;
     if (color === undefined || color === null) return false;
     if (typeof color !== 'string') return true;
+    // Exact sentinel forms skip the whitespace-strip/lowercase regex on the
+    // default-state hot path; every other string still takes the full normalize.
+    if (color === '' || color === 'transparent' || color === 'rgba(0,0,0,0)' || color === '#00000000'
+      || color === 'rgba(0, 0, 0, 0)') {
+      return false;
+    }
     const normalized = color.replace(/\s+/g, '').toLowerCase();
     if (normalized === '' || normalized === 'transparent' || normalized === 'rgba(0,0,0,0)' || normalized === '#00000000') {
       return false;
@@ -503,10 +528,14 @@ function textRectForOp(ctx, name, args) {
   // run length on BOTH sides (covers start/center/right/end + rtl flips
   // without depending on the alignment branch below). The pad keeps its
   // fontPx*2 glyph-overhang margin so the no-spacing bounds are unchanged.
-  const spaceCount = (str.match(/ /g) || []).length;
-  const spacedExtra = str.length * readTextSpacingPx(ctx, 'letterSpacing')
+  const len = str.length;
+  let spaceCount = 0;
+  for (let i = 0; i < len; i += 1) {
+    if (str.charCodeAt(i) === 32) spaceCount += 1;
+  }
+  const spacedExtra = len * readTextSpacingPx(ctx, 'letterSpacing')
     + spaceCount * readTextSpacingPx(ctx, 'wordSpacing');
-  const wEst = str.length * fontPx;
+  const wEst = len * fontPx;
   let align = 'start';
   try {
     const a = ctx.textAlign;
@@ -648,6 +677,10 @@ function registerWrappedOwner(context, owner) {
   }
   const owners = new Set([owner]);
   const bound = new Map();
+  // Enhanced intercepted methods are cached per wrapper too: `save`/`restore`/
+  // `translate`/`drawImage`/... run every frame, and re-reading the host
+  // property + minting a fresh closure per access was avoidable churn.
+  const enhancedBound = new Map();
   // M911: transform/dash tracked state lives on the raw context (shared
   // across owners). Consulted whenever state.enhance is true, including
   // after a later enhanced owner upgrades a plain wrapper (P2-4).
@@ -1015,6 +1048,26 @@ function registerWrappedOwner(context, owner) {
       if (prop === '__raw') return target;
       if (prop === '__unwrappedContext') return target;
       if (prop === '__isAirCanvasContextWrapper') return true;
+      // Hot memo: bound method wrappers never change for a given mode (the
+      // host method set is fixed), so a cached closure answers without the
+      // guarded host property read on every paint/state call. State-prop names
+      // are never cached here, so the tracked-prop logic below is unaffected.
+      if (state.enhance) {
+        const cachedEnhanced = enhancedBound.get(prop);
+        if (cachedEnhanced !== undefined) return cachedEnhanced;
+        // M24 r2 P2-1: enhance mode must also shortcut generic (non-intercepted)
+        // paint methods. Tracked state-prop names are never in bound, so this
+        // lookup cannot shadow the tracked-prop logic below; but a name that
+        // enhancedMethod() now intercepts (shared-context upgrade after a plain
+        // closure was minted) must route through the enhanced path instead.
+        if (!ENHANCED_INTERCEPTED_METHODS.has(name0(prop))) {
+          const cachedPlain = bound.get(prop);
+          if (cachedPlain !== undefined) return cachedPlain;
+        }
+      } else {
+        const cachedBound = bound.get(prop);
+        if (cachedBound !== undefined) return cachedBound;
+      }
       // P2-4: consult state.enhance live so an upgraded share (enhanced
       // owner registering second) routes through enhanced behavior.
       if (state.enhance && NUMERIC_STATE_PROPS.has(prop)) {
@@ -1050,7 +1103,10 @@ function registerWrappedOwner(context, owner) {
       if (typeof value !== 'function') return value;
       if (state.enhance) {
         const intercepted = enhancedMethod(name0(prop));
-        if (intercepted) return intercepted;
+        if (intercepted) {
+          enhancedBound.set(prop, intercepted);
+          return intercepted;
+        }
       }
       if (!bound.has(prop)) {
         const name = String(prop);
@@ -1271,6 +1327,16 @@ const VALID_COMPOSITE_OPS = new Set([
   'xor', 'multiply', 'screen', 'overlay', 'darken', 'lighten', 'color-dodge',
   'color-burn', 'hard-light', 'soft-light', 'difference', 'exclusion', 'hue',
   'saturation', 'color', 'luminosity',
+]);
+
+// M24 r2: the exact handled set of enhancedMethod() below. The Proxy get hot
+// memo consults it so a plain closure minted before a shared-context enhanced
+// upgrade is never served for a name that must now route enhanced; every other
+// method (all generic paint/path/gradient names) answers from the plain memo.
+const ENHANCED_INTERCEPTED_METHODS = new Set([
+  'measureText', 'getTransform', 'setTransform', 'resetTransform', 'save', 'restore',
+  'translate', 'scale', 'rotate', 'transform', 'setLineDash', 'getLineDash',
+  'fillText', 'strokeText', 'drawImage',
 ]);
 
 const NUMERIC_STATE_PROPS = new Set([
@@ -1717,6 +1783,34 @@ function readAttrRaw(element, name) {
   return undefined;
 }
 
+const DIMENSION_CACHE = new WeakMap();
+
+function parseDimensionRaw(attrRaw, propRaw, fallback) {
+  // Attribute is the primary source of truth when it carries a leading digit
+  // run (mirrors the air-vnode unsigned-long reflection in nodes.mjs:
+  // leading whitespace skipped, digit run parsed, trailing junk ignored, so
+  // "42px" reads 42 and "1e3" reads 1 rather than Number()'s 1000). Explicit
+  // "0" still parses to 0 and clamps to a 1px backing downstream.
+  if (attrRaw !== undefined && attrRaw !== null && attrRaw !== '') {
+    // Safe non-negative integer attrs stringify to exact decimal digits, so
+    // the regex parse is equivalent to reading the number directly.
+    if (typeof attrRaw === 'number' && Number.isInteger(attrRaw) && attrRaw >= 0
+      && attrRaw <= Number.MAX_SAFE_INTEGER) {
+      return attrRaw;
+    }
+    const m = /^\s*(\d+)/.exec(String(attrRaw));
+    if (m) {
+      const attrNum = Number(m[1]);
+      if (Number.isFinite(attrNum) && attrNum >= 0) return Math.floor(attrNum);
+    }
+  }
+  if (propRaw !== undefined && propRaw !== null && propRaw !== '') {
+    const propNum = Number(propRaw);
+    if (Number.isFinite(propNum) && propNum >= 0) return Math.floor(propNum);
+  }
+  return fallback;
+}
+
 function readDimension(element, prop) {
   let attrRaw;
   let propRaw;
@@ -1732,23 +1826,34 @@ function readDimension(element, prop) {
   }
 
   const fallback = prop === 'width' ? CANVAS_DEFAULT_WIDTH : CANVAS_DEFAULT_HEIGHT;
-  // Attribute is the primary source of truth when it carries a leading digit
-  // run (mirrors the air-vnode unsigned-long reflection in nodes.mjs:
-  // leading whitespace skipped, digit run parsed, trailing junk ignored, so
-  // "42px" reads 42 and "1e3" reads 1 rather than Number()'s 1000). Explicit
-  // "0" still parses to 0 and clamps to a 1px backing downstream.
-  if (attrRaw !== undefined && attrRaw !== null && attrRaw !== '') {
-    const m = /^\s*(\d+)/.exec(String(attrRaw));
-    if (m) {
-      const attrNum = Number(m[1]);
-      if (Number.isFinite(attrNum) && attrNum >= 0) return Math.floor(attrNum);
+  // The presenter polls getDirtyVersion every frame, which re-reads the raw
+  // attribute/property pair for an unchanged canvas. Primitive raws are
+  // immutable, so identical raws always parse to the same dimension: memoize
+  // per element and skip the String()/regex parse on the poll hot path.
+  const memoizable = isObjectLike(element)
+    && (attrRaw === undefined || typeof attrRaw === 'string' || typeof attrRaw === 'number')
+    && (propRaw === undefined || typeof propRaw === 'string' || typeof propRaw === 'number');
+  let memo = memoizable ? DIMENSION_CACHE.get(element) : null;
+  if (memo) {
+    const slot = memo[prop];
+    if (slot && slot.attrRaw === attrRaw && slot.propRaw === propRaw) return slot.value;
+  }
+  const value = parseDimensionRaw(attrRaw, propRaw, fallback);
+  if (memoizable) {
+    if (!memo) {
+      memo = Object.create(null);
+      DIMENSION_CACHE.set(element, memo);
+    }
+    const slot = memo[prop];
+    if (slot) {
+      slot.attrRaw = attrRaw;
+      slot.propRaw = propRaw;
+      slot.value = value;
+    } else {
+      memo[prop] = { attrRaw, propRaw, value };
     }
   }
-  if (propRaw !== undefined && propRaw !== null && propRaw !== '') {
-    const propNum = Number(propRaw);
-    if (Number.isFinite(propNum) && propNum >= 0) return Math.floor(propNum);
-  }
-  return fallback;
+  return value;
 }
 
 function readBackingDimension(canvas, prop) {
