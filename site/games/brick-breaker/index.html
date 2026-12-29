@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#05080f">
+<title>打砖块 · BRICK BREAKER LOWPOLY</title>
+<meta name="description" content="打砖块复刻版：低多边形霓虹打砖块。两关制、三阶段综合挑战、胶囊强化、连击爆分与棱镜核心首领战，附带无尽与每日模式。">
+<link rel="stylesheet" href="styles.css?v=bfc060af9e">
+</head>
+<body>
+
+<div id="app">
+  <canvas id="game-canvas" aria-label="打砖块游戏画面"></canvas>
+  <div class="crt" aria-hidden="true"></div>
+  <div class="vignette" aria-hidden="true"></div>
+
+  <header class="hud" id="hud" hidden>
+    <div class="hud-left">
+      <div class="hud-score-line">
+        <span>得分</span>
+        <strong id="hud-score">0</strong>
+      </div>
+      <div class="hud-sub">
+        <span>最高 <b id="hud-best">0</b></span>
+        <span class="hud-divider" aria-hidden="true">/</span>
+        <span id="hud-level">霓虹序曲</span>
+      </div>
+    </div>
+
+    <div class="hud-mid" id="hud-boss-wrap" hidden>
+      <span class="hud-boss-label">棱镜核心</span>
+      <div class="boss-track"><i id="hud-boss-fill"></i></div>
+    </div>
+
+    <div class="hud-right">
+      <div class="danger-badge" id="danger-badge" hidden>危险 · 慢镜 <b>×1.00</b></div>
+      <div class="overheat-badge" id="overheat-badge" hidden>过热 · 双倍得分</div>
+      <div class="hud-combo" id="hud-combo" hidden>连击 ×<b id="hud-combo-n">2</b></div>
+      <div class="hud-lives" id="hud-lives" aria-label="剩余生命"></div>
+      <button class="hud-icon" id="btn-mute" type="button" title="音效开关" aria-label="音效开关" aria-pressed="true">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4 9.2v5.6h3.6L12.8 19V5L7.6 9.2H4Z" fill="currentColor"/>
+          <path class="sound-wave" d="M16 8.4a5.1 5.1 0 0 1 0 7.2M18.7 5.7a8.9 8.9 0 0 1 0 12.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          <path class="sound-off" d="m5.2 4.8 13.6 14.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button class="hud-icon" id="btn-pause" type="button" title="暂停（Esc）" aria-label="暂停">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="powerup-bar" id="powerup-bar" hidden aria-live="polite"></div>
+
+  <div class="skill-bar" id="skill-bar" hidden aria-label="主动技能槽">
+    <button class="skill-slot" type="button" data-slot="0"><kbd>1</kbd><span></span></button>
+    <button class="skill-slot" type="button" data-slot="1"><kbd>2</kbd><span></span></button>
+    <button class="skill-slot" type="button" data-slot="2"><kbd>3</kbd><span></span></button>
+  </div>
+
+  <div class="level-banner" id="level-banner" hidden aria-live="polite">
+    <small id="banner-world">世界一 · 霓虹港</small>
+    <strong id="banner-name">霓虹序曲</strong>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- ============================ 标题 ============================ -->
+  <section class="screen screen-title" id="screen-title" aria-labelledby="game-title">
+    <div class="shell">
+      <header class="brand">
+        <p class="eyebrow"><i></i> LOWPOLY ARCADE · 非官方复刻</p>
+        <h1 class="game-title" id="game-title">
+          <span class="title-outline">打砖</span>
+          <span class="title-slash" aria-hidden="true"></span>
+          <span class="title-solid">块</span>
+        </h1>
+        <p class="title-en">BRICK BREAKER <span>·</span> 霓虹弹球</p>
+        <p class="lead">守住底线，把整面砖墙敲成碎片。<br>接胶囊、堆连击，一路打到棱镜核心。</p>
+      </header>
+
+      <div class="title-progress">
+        <span>通关进度</span>
+        <strong id="title-progress">0 / 6 星</strong>
+        <span class="progress-note" id="title-campaign-note">从第一关开始</span>
+      </div>
+
+      <p class="achievement-line">成就 <b id="title-achievements">0 / 12</b> · 按 <kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 主动释放胶囊</p>
+
+      <div class="difficulty-row" role="group" aria-label="选择难度">
+        <span>难度</span>
+        <button class="diff-btn" type="button" data-difficulty="casual">休闲 · 5 命</button>
+        <button class="diff-btn is-active" type="button" data-difficulty="normal">标准 · 3 命</button>
+        <button class="diff-btn" type="button" data-difficulty="hard">硬核 · 2 命</button>
+      </div>
+
+      <div class="mode-grid" role="group" aria-label="选择游戏模式">
+        <button class="mode-card mode-campaign" id="btn-campaign" type="button">
+          <span class="mode-glyph">闯</span>
+          <span class="mode-copy">
+            <b>闯关</b>
+            <small>2 关 · 三阶段 · 首领战</small>
+          </span>
+          <span class="mode-mark" aria-hidden="true"></span>
+        </button>
+        <button class="mode-card mode-endless" id="btn-endless" type="button">
+          <span class="mode-glyph">∞</span>
+          <span class="mode-copy">
+            <b>无尽</b>
+            <small>无限波次 · 分数竞速</small>
+          </span>
+          <span class="mode-best">最高 <b id="title-endless-best">0</b></span>
+          <span class="mode-mark" aria-hidden="true"></span>
+        </button>
+        <button class="mode-card mode-daily" id="btn-daily" type="button">
+          <span class="mode-glyph">日</span>
+          <span class="mode-copy">
+            <b>每日</b>
+            <small>固定种子 · 每天同题</small>
+          </span>
+          <span class="mode-best">最高 <b id="title-daily-best">0</b></span>
+          <span class="mode-mark" aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <ul class="controls" aria-label="操作说明">
+        <li><span class="ctrl-icon">◉</span>鼠标 / 手指移动挡板</li>
+        <li><span class="ctrl-icon">↥</span>空格 / 点击发球或激光</li>
+        <li><span class="ctrl-icon">123</span>释放技能槽中的胶囊</li>
+        <li><span class="ctrl-icon">⏸</span>P / Esc 暂停</li>
+      </ul>
+
+      <footer class="start-foot">
+        <button class="link-btn" id="btn-help" type="button">玩法与图鉴</button>
+        <span class="foot-dot" aria-hidden="true">·</span>
+        <button class="link-btn" id="btn-sound-title" type="button" aria-pressed="true">音效：开</button>
+        <span class="foot-dot" aria-hidden="true">·</span>
+        <button class="link-btn" id="btn-exit" type="button">返回游戏厅</button>
+        <span class="foot-note">同人学习项目 · 美术与音效全部程序生成</span>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ============================ 选关 ============================ -->
+  <section class="screen screen-center" id="screen-level" hidden aria-labelledby="level-title">
+    <div class="panel panel-wide">
+      <p class="eyebrow"><i></i> CAMPAIGN</p>
+      <h2 id="level-title">选择关卡</h2>
+      <p class="panel-lead">通过一关解锁下一关。不丢命并在标准时间内通关，可以拿到三颗星。</p>
+      <div class="level-grid" id="level-grid"></div>
+      <div class="panel-actions panel-actions-row">
+        <button class="btn btn-ghost" id="btn-back" type="button">返回标题</button>
+        <button class="link-btn" id="btn-level-help" type="button">玩法与图鉴</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ 玩法 ============================ -->
+  <section class="screen screen-center" id="screen-help" hidden aria-labelledby="help-title">
+    <div class="panel panel-wide help-panel">
+      <p class="eyebrow"><i></i> FIELD MANUAL</p>
+      <h2 id="help-title">玩法与图鉴</h2>
+
+      <div class="help-grid">
+        <article class="help-card">
+          <h3>操作</h3>
+          <ul class="help-list">
+            <li><b>鼠标 / 手指</b> 移动挡板，落点决定反弹角度。</li>
+            <li><b>空格 / 点击</b> 发球；有激光时连续发射。</li>
+            <li><b>P / Esc</b> 暂停，方向键或 A / D 也能移动。</li>
+          </ul>
+        </article>
+        <article class="help-card">
+          <h3>计分</h3>
+          <ul class="help-list">
+            <li>一次接球之间连续击碎砖块，<b>连击倍率</b>会不断上涨。</li>
+            <li>每块砖的分数由颜色和当前连击共同决定。</li>
+            <li>过关有 <b>2000</b> 分，不丢命再拿 1000 分。</li>
+            <li>每 <b>20000</b> 分奖励一条命，之后每 60000 分再奖励。</li>
+          </ul>
+        </article>
+        <article class="help-card">
+          <h3>砖块</h3>
+          <ul class="help-list brick-list">
+            <li><i style="--c:#5de8ff"></i><b>彩色砖</b> 一击即碎，颜色越暖分越高。</li>
+            <li><i style="--c:#c9d6e8"></i><b>银色砖</b> 有装甲，需要连续击打。</li>
+            <li><i style="--c:#ffd166"></i><b>金色砖</b> 不可破坏，当作反弹墙。</li>
+            <li><i style="--c:#ff6b6b"></i><b>爆炸砖</b> 炸开周围八格，能连锁。</li>
+            <li><i style="--c:#a78bfa"></i><b>分裂砖</b> 碎掉时多放出两个球。</li>
+            <li><i style="--c:#f4c95d"></i><b>神秘砖</b> 必定掉落一个胶囊。</li>
+            <li><i style="--c:#61f3ff"></i><b>传送门</b> 成对出现，球进此出彼。</li>
+            <li><i style="--c:#ff8c42"></i><b>限时砖</b> 九秒后变成装甲砖。</li>
+          </ul>
+        </article>
+        <article class="help-card">
+          <h3>胶囊</h3>
+          <ul class="help-list power-list">
+            <li><i style="--c:#5de8ff">宽</i><b>加宽</b> 挡板变宽 20 秒。</li>
+            <li><i style="--c:#ff5d7d">激</i><b>激光</b> 12 秒内可发射双管激光。</li>
+            <li><i style="--c:#ffb03a">磁</i><b>磁力</b> 接住球后可以重新瞄准。</li>
+            <li><i style="--c:#8dff6a">慢</i><b>减速</b> 小球速度降低 12 秒。</li>
+            <li><i style="--c:#a78bfa">分</i><b>多球</b> 立刻分裂出两个额外小球。</li>
+            <li><i style="--c:#ff7a2f">火</i><b>火球</b> 8 秒内直接烧穿砖块。</li>
+            <li><i style="--c:#61f3ff">盾</i><b>护盾</b> 抵消一次漏球，最多三层。</li>
+            <li><i style="--c:#ffe066">命</i><b>生命</b> 立刻加一条命，最多五条。</li>
+          </ul>
+          <p class="skill-note">胶囊会存入下方技能槽，按 <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> 自行决定何时释放。</p>
+        </article>
+        <article class="help-card">
+          <h3>记录与成就</h3>
+          <div class="leaderboard" id="help-leaderboard"></div>
+          <div class="achievement-list" id="help-achievements"></div>
+        </article>
+      </div>
+
+      <div class="panel-actions panel-actions-row">
+        <button class="btn btn-primary" id="btn-help-back" type="button">看明白了</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ 暂停 ============================ -->
+  <section class="screen screen-center" id="screen-pause" hidden aria-labelledby="pause-title">
+    <div class="panel panel-pause">
+      <span class="panel-seal" aria-hidden="true">止</span>
+      <p class="eyebrow"><i></i> PAUSED</p>
+      <h2 id="pause-title">已暂停</h2>
+      <p class="panel-lead" id="pause-level">霓虹序曲</p>
+      <p class="pause-score">当前得分 <b id="pause-score">0</b></p>
+      <div class="panel-actions">
+        <button class="btn btn-primary" id="btn-resume" type="button">继续 <kbd>Esc</kbd></button>
+        <button class="btn btn-ghost" id="btn-restart-pause" type="button">重新开始本局</button>
+        <button class="btn btn-ghost" id="btn-pause-levels" type="button">选择关卡</button>
+        <button class="btn btn-ghost" id="btn-pause-help" type="button">玩法与图鉴</button>
+        <div class="pause-links">
+          <button class="link-btn" id="btn-pause-sound" type="button" aria-pressed="true">音效：开</button>
+          <button class="link-btn" id="btn-pause-exit" type="button">返回游戏厅</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ 过关 ============================ -->
+  <section class="screen screen-center" id="screen-clear" hidden aria-labelledby="clear-title">
+    <div class="panel panel-clear">
+      <span class="panel-seal" aria-hidden="true">破</span>
+      <p class="eyebrow"><i></i> STAGE CLEAR</p>
+      <h2 id="clear-title">砖墙清除</h2>
+      <p class="panel-lead" id="clear-name">霓虹序曲</p>
+
+      <div class="star-row" id="clear-stars" aria-label="评价星级">
+        <span>☆</span><span>☆</span><span>☆</span>
+      </div>
+
+      <div class="result-score">
+        <span id="clear-score-label">本关得分</span>
+        <strong id="clear-score">0</strong>
+        <em class="record-badge" id="clear-record" hidden>新纪录</em>
+      </div>
+
+      <div class="result-grid">
+        <div><span>用时</span><b id="clear-time">0:00</b></div>
+        <div><span>最高连击</span><b id="clear-combo">0</b></div>
+        <div><span>击碎砖块</span><b id="clear-bricks">0</b></div>
+      </div>
+
+      <div class="panel-actions panel-actions-row">
+        <button class="btn btn-primary" id="btn-next" type="button">下一关 <kbd>Enter</kbd></button>
+        <button class="btn btn-ghost" id="btn-clear-retry" type="button">重玩本关</button>
+        <button class="btn btn-ghost" id="btn-clear-levels" type="button">选择关卡</button>
+        <button class="link-btn" id="btn-clear-menu" type="button">返回标题</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ 失败 ============================ -->
+  <section class="screen screen-center" id="screen-over" hidden aria-labelledby="over-title">
+    <div class="panel panel-over">
+      <span class="panel-seal" aria-hidden="true">終</span>
+      <p class="eyebrow"><i></i> ROUND OVER</p>
+      <h2 id="over-title">球掉光了</h2>
+      <p class="over-reason" id="over-reason">最后一条命也漏掉了</p>
+
+      <div class="result-score">
+        <span>本局得分</span>
+        <strong id="over-score">0</strong>
+        <em class="record-badge" id="over-record" hidden>新纪录</em>
+      </div>
+      <p class="result-best">历史最高 <b id="over-best">0</b></p>
+
+      <div class="result-grid">
+        <div><span>到达</span><b id="over-stage">第 1 关</b></div>
+        <div><span>击碎砖块</span><b id="over-bricks">0</b></div>
+        <div><span>最高连击</span><b id="over-combo">0</b></div>
+      </div>
+
+      <div class="panel-actions panel-actions-row">
+        <button class="btn btn-primary" id="btn-retry" type="button">再来一次 <kbd>R</kbd></button>
+        <button class="btn btn-ghost" id="btn-over-levels" type="button">选择关卡</button>
+        <button class="link-btn" id="btn-over-menu" type="button">返回标题</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ 通关 ============================ -->
+  <section class="screen screen-center" id="screen-victory" hidden aria-labelledby="victory-title">
+    <div class="panel panel-victory">
+      <span class="panel-seal" aria-hidden="true">極</span>
+      <p class="eyebrow"><i></i> CORE BREAKER</p>
+      <h2 id="victory-title">棱镜核心，击破</h2>
+      <p class="panel-lead">两道防线全部清除，棱镜核心停止运转。</p>
+
+      <div class="result-score">
+        <span>最终得分</span>
+        <strong id="victory-score">0</strong>
+      </div>
+
+      <div class="result-grid">
+        <div><span>总用时</span><b id="victory-time">0:00</b></div>
+        <div><span>最高连击</span><b id="victory-combo">0</b></div>
+        <div><span>击碎砖块</span><b id="victory-bricks">0</b></div>
+      </div>
+
+      <div class="panel-actions panel-actions-row">
+        <button class="btn btn-primary" id="btn-victory-again" type="button">重打第二关</button>
+        <button class="btn btn-ghost" id="btn-victory-levels" type="button">选择关卡</button>
+        <button class="link-btn" id="btn-victory-menu" type="button">返回标题</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script type="module" src="game.js?v=6a1421b636"></script>
+</body>
+</html>

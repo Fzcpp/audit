@@ -45,27 +45,27 @@ export const SUPPORTED_INPUT_TYPES = Object.freeze([
   'keyup',
 ]);
 
-export const POINTER_INPUT_TYPES = Object.freeze([
+const POINTER_INPUT_TYPES = Object.freeze([
   'pointerdown',
   'pointermove',
   'pointerup',
   'pointercancel',
 ]);
 
-export const MOUSE_INPUT_TYPES = Object.freeze([
+const MOUSE_INPUT_TYPES = Object.freeze([
   'mousedown',
   'mousemove',
   'mouseup',
 ]);
 
-export const TOUCH_INPUT_TYPES = Object.freeze([
+const TOUCH_INPUT_TYPES = Object.freeze([
   'touchstart',
   'touchmove',
   'touchend',
   'touchcancel',
 ]);
 
-export const KEYBOARD_INPUT_TYPES = Object.freeze(['keydown', 'keyup']);
+const KEYBOARD_INPUT_TYPES = Object.freeze(['keydown', 'keyup']);
 
 /**
  * 直接调用 normalizePointerLike 归一化 touch* 时 pointerId 使用的偏移。

@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#080a10">
+<title>水果忍者 · FRUIT NINJA LOWPOLY</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%232f9b52'/%3E%3Ccircle cx='32' cy='32' r='24' fill='%23ff5a6e'/%3E%3Ccircle cx='24' cy='26' r='2.6' fill='%232a1714'/%3E%3Ccircle cx='40' cy='34' r='2.6' fill='%232a1714'/%3E%3Ccircle cx='30' cy='43' r='2.6' fill='%232a1714'/%3E%3C/svg%3E">
+<meta name="description" content="水果忍者复刻版：低多边形切水果。按住鼠标或手指划过水果，连斩得分，躲开炸弹。经典、街机、禅意三种模式。">
+<link rel="stylesheet" href="styles.css?v=e19f8323e4">
+</head>
+<body>
+
+<div id="app">
+  <canvas id="stage" aria-label="水果忍者游戏画面"></canvas>
+
+  <header class="hud" id="hud" hidden>
+    <div class="hud-block hud-left">
+      <span class="hud-mode" id="hud-mode">经典</span>
+      <div class="hud-score">
+        <span>得分</span>
+        <strong id="score">0</strong>
+      </div>
+      <span class="hud-best">最高 <b id="hud-best">0</b></span>
+    </div>
+
+    <div class="hud-block hud-mid">
+      <div class="lives" id="lives" aria-label="剩余机会"></div>
+      <div class="timer" id="timer-wrap" hidden>
+        <b id="timer">60</b><span>秒</span>
+      </div>
+    </div>
+
+    <div class="hud-block hud-right">
+      <div class="buffs" id="buffs" aria-live="polite"></div>
+      <button class="hud-icon" id="sound-btn" type="button" title="音效开关" aria-label="音效开关" aria-pressed="true">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4 9.2v5.6h3.6L12.8 19V5L7.6 9.2H4Z" fill="currentColor"/>
+          <path class="sound-wave" d="M16 8.4a5.1 5.1 0 0 1 0 7.2M18.7 5.7a8.9 8.9 0 0 1 0 12.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+          <path class="sound-off" d="m5.2 4.8 13.6 14.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button class="hud-icon" id="pause-btn" type="button" title="暂停（Esc）" aria-label="暂停">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M8 5v14M16 5v14" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="combo-banner" id="combo-banner" hidden aria-live="polite">
+    <strong id="combo-text">3 连斩</strong>
+    <span id="combo-bonus">+30</span>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <!-- ============================ 标题页 ============================ -->
+  <section class="screen screen-start" id="screen-start" aria-labelledby="game-title">
+    <div class="start-inner">
+      <header class="brand">
+        <p class="eyebrow"><i></i> LOWPOLY ARCADE · 非官方复刻</p>
+        <h1 id="game-title" class="game-title">
+          <span class="title-outline">水果</span>
+          <span class="title-slash" aria-hidden="true"></span>
+          <span class="title-solid">忍者</span>
+        </h1>
+        <p class="title-en">FRUIT NINJA <span>·</span> 一刀两断</p>
+        <p class="lead">按住鼠标左键或手指，划过飞起的水果。<br>别碰炸弹，连斩会得到额外分数。</p>
+      </header>
+
+      <div class="mode-grid" id="mode-grid" role="group" aria-label="选择游戏模式">
+        <button class="mode-card" type="button" data-mode="classic" aria-pressed="true">
+          <span class="mode-glyph">斬</span>
+          <span class="mode-copy">
+            <b>经典</b>
+            <small>3 条命 · 不限时</small>
+          </span>
+          <span class="mode-best">最高 <b data-best="classic">0</b></span>
+          <i class="mode-mark" aria-hidden="true"></i>
+        </button>
+        <button class="mode-card" type="button" data-mode="arcade" aria-pressed="false">
+          <span class="mode-glyph">刻</span>
+          <span class="mode-copy">
+            <b>街机</b>
+            <small>60 秒 · 特殊香蕉</small>
+          </span>
+          <span class="mode-best">最高 <b data-best="arcade">0</b></span>
+          <i class="mode-mark" aria-hidden="true"></i>
+        </button>
+        <button class="mode-card" type="button" data-mode="zen" aria-pressed="false">
+          <span class="mode-glyph">禅</span>
+          <span class="mode-copy">
+            <b>禅意</b>
+            <small>90 秒 · 无炸弹</small>
+          </span>
+          <span class="mode-best">最高 <b data-best="zen">0</b></span>
+          <i class="mode-mark" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <div class="start-actions">
+        <button class="btn btn-primary btn-start" id="start-btn" type="button">
+          <span>开始斩击</span>
+          <kbd>Enter</kbd>
+        </button>
+      </div>
+
+      <ul class="controls" aria-label="操作说明">
+        <li><span class="ctrl-icon">◉</span>按住左键 / 手指划过水果</li>
+        <li><span class="ctrl-icon">斬</span>一刀切中 3 个以上触发连斩</li>
+        <li><span class="ctrl-icon">✹</span>炸弹会终结经典模式</li>
+      </ul>
+      <p class="career-line" id="career-line">生涯 0 斩 · 0 局 · 最高连斩 0</p>
+
+      <footer class="start-foot">
+        <button class="link-btn" id="start-sound" type="button" aria-pressed="true">音效：开</button>
+        <span class="foot-dot" aria-hidden="true">·</span>
+        <button class="link-btn" id="exit-btn" type="button">返回游戏厅</button>
+        <span class="foot-note">同人学习项目 · 美术与音效全部程序生成</span>
+      </footer>
+    </div>
+  </section>
+
+  <!-- ============================ 暂停 ============================ -->
+  <section class="screen screen-pause" id="screen-pause" hidden aria-labelledby="pause-title">
+    <div class="panel panel-pause">
+      <span class="panel-seal" aria-hidden="true">止</span>
+      <p class="eyebrow"><i></i> PAUSED</p>
+      <h2 id="pause-title">已暂停</h2>
+      <p class="panel-lead">刀先收一收，水果不会跑。</p>
+      <div class="panel-actions">
+        <button class="btn btn-primary" id="resume-btn" type="button">继续斩击 <kbd>Esc</kbd></button>
+        <button class="btn btn-ghost" id="restart-btn" type="button">重新开始</button>
+        <button class="btn btn-ghost" id="pause-menu-btn" type="button">更换模式</button>
+        <button class="link-btn" id="pause-sound" type="button" aria-pressed="true">音效：开</button>
+        <button class="link-btn" id="pause-exit" type="button">返回游戏厅</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============================ 结算 ============================ -->
+  <section class="screen screen-over" id="screen-over" hidden aria-labelledby="over-title">
+    <div class="panel panel-over">
+      <span class="panel-seal" aria-hidden="true">終</span>
+      <p class="eyebrow"><i></i> ROUND OVER</p>
+      <h2 id="over-title">斩击结束</h2>
+      <p class="over-reason" id="over-reason">时间到</p>
+
+      <div class="result-score">
+        <span>本局得分</span>
+        <strong id="final-score">0</strong>
+        <em class="record-badge" id="record-badge" hidden>新纪录</em>
+      </div>
+      <p class="result-best">历史最高 <b id="final-best">0</b></p>
+      <p class="rank-line" id="rank-line" hidden></p>
+
+      <div class="result-grid">
+        <div><span>斩获水果</span><b id="stat-cut">0</b></div>
+        <div><span>最高连斩</span><b id="stat-combo">0</b></div>
+        <div><span>失误 / 炸弹</span><b id="stat-miss">0</b></div>
+      </div>
+
+      <div class="panel-actions panel-actions-row">
+        <button class="btn btn-primary" id="again-btn" type="button">再来一局 <kbd>R</kbd></button>
+        <button class="btn btn-ghost" id="over-menu-btn" type="button">更换模式</button>
+        <button class="link-btn" id="over-exit" type="button">返回游戏厅</button>
+      </div>
+      <p class="panel-hint">按 <kbd>Enter</kbd> 或 <kbd>R</kbd> 直接重开</p>
+    </div>
+  </section>
+</div>
+
+<script type="module" src="game.js?v=8492461da2"></script>
+</body>
+</html>

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17293c"/>
+      <stop offset="1" stop-color="#0b121b"/>
+    </linearGradient>
+    <linearGradient id="blade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.55" stop-color="#dbe7ef"/>
+      <stop offset="1" stop-color="#8fa4b6"/>
+    </linearGradient>
+    <linearGradient id="wood" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#c3945c"/>
+      <stop offset="1" stop-color="#6d4a30"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0" stop-color="#ffcb63" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#ffcb63" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1600" height="900" fill="url(#sky)"/>
+  <g opacity=".5" fill="#1e3f45">
+    <path d="M0 690 250 470 470 690Z"/><path d="M330 690 630 430 930 690Z"/>
+    <path d="M950 690 1240 450 1600 690Z"/>
+  </g>
+  <rect y="700" width="1600" height="200" fill="#215038"/>
+  <rect y="690" width="1600" height="18" fill="#3f8650"/>
+  <g opacity=".3" fill="#63a85b">
+    <path d="m120 700 12-70 14 70Z"/><path d="m240 700 10-52 12 52Z"/>
+    <path d="m1390 700 12-66 14 66Z"/><path d="m1510 700 10-50 12 50Z"/>
+  </g>
+  <ellipse cx="1130" cy="570" rx="420" ry="320" fill="url(#glow)"/>
+  <g transform="translate(1130 610)">
+    <ellipse cx="0" cy="-10" rx="150" ry="48" fill="#e0b477"/>
+    <ellipse cx="0" cy="-16" rx="112" ry="34" fill="none" stroke="#a87a4c" stroke-width="6"/>
+    <ellipse cx="0" cy="-18" rx="52" ry="16" fill="none" stroke="#a87a4c" stroke-width="5"/>
+    <path d="M-150-10 130-10 118 190-138 190Z" fill="url(#wood)"/>
+    <g stroke="#533722" stroke-width="10" opacity=".7">
+      <path d="M-110 10 40 190"/><path d="M-40 0 100 170"/><path d="M80 10-40 180"/>
+    </g>
+  </g>
+  <g transform="translate(620 430) rotate(28)">
+    <path d="M0-300 62-30 40 105-40 105-62-30Z" fill="url(#blade)"/>
+    <path d="M0-300 0 105-40 105-62-30Z" fill="#ffffff" opacity=".35"/>
+    <rect x="-30" y="100" width="60" height="34" rx="8" fill="#37404d"/>
+    <rect x="-25" y="130" width="50" height="190" rx="20" fill="#865c3c"/>
+    <g stroke="#b98a55" stroke-width="8" opacity=".7">
+      <path d="M-25 170h50M-25 210h50M-25 250h50M-25 290h50"/>
+    </g>
+    <circle cx="0" cy="326" r="25" fill="#37404d"/>
+  </g>
+  <g fill="#ffcb63" font-family="PingFang SC, Microsoft YaHei, sans-serif" font-weight="900">
+    <text x="96" y="190" font-size="104" letter-spacing="14">飞刀翻转</text>
+    <text x="100" y="252" font-size="30" letter-spacing="12" opacity=".72">FLIPPY KNIFE · 一刀入木</text>
+  </g>
+  <g fill="#ffcb63" opacity=".85">
+    <path d="M100 300h170v3H100z"/>
+    <path d="m286 285 18 16-18 16-6-7 8-9-8-9z"/>
+  </g>
+</svg>
