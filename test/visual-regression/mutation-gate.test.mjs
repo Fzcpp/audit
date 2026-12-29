@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
+import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -21,7 +22,14 @@ import {
   main,
 } from '../../tools/visual-regression/mutation-gate.mjs';
 import { isAuditReportsPath, resolveOriginalEntryRel } from '../../tools/visual-regression/main-screen-gate.mjs';
-import { evaluateCaseGate, computeRecall } from '../../tools/visual-regression/checks.mjs';
+import { evaluateCaseGate, computeRecall, DEFAULT_GATE_THRESHOLDS } from '../../tools/visual-regression/checks.mjs';
+import {
+  classifyAdapterKind,
+  collectAir1SnapshotInPage,
+  deriveAir1TextEvidence,
+  evaluateAir1Texts,
+  evaluateAir1Boot,
+} from '../../tools/visual-regression/air1.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const TOOL_PATH = path.resolve(HERE, '..', '..', 'tools', 'visual-regression', 'mutation-gate.mjs');
@@ -596,4 +604,107 @@ test('M155 CP3-04 badgePass 已退役：无此 spec/检查键，旧 badgeClickab
   const ev = runEvalWithNewMetrics({ badgeClickable: false, badgeClickHitTag: 'DIV' });
   assert.equal(ev.evaluation.pass, true);
   assert.equal('badgePass' in ev.evaluation.checks, false);
+});
+
+test('M155 MUT-DEGRADED: degraded-snapshot mutation keeps the AIR1 identity and is caught through classifyAdapterKind → evaluateCaseGate → assessCaseMutation', async () => {
+  const injected = injectMutationIntoHtml('<!doctype html><html><body></body></html>', 'degraded-snapshot');
+  const scriptMatch = injected.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'degraded-snapshot must inject a script');
+  const ctx = vm.createContext({
+    window: {
+      __auditAdapter: {
+        kind: 'air1-webgl2',
+        schema: 'audit-air1-adapter/1',
+        ready: true,
+        renderedText: [{ text: '开始游戏', rect: [100, 100, 120, 30], source: 'webgl' }],
+      },
+    },
+    document: {
+      documentElement: { dataset: { auditAdapterState: 'ready' } },
+      getElementById: (id) => (id === 'air-canvas' ? { id } : null),
+    },
+    setInterval: () => 0,
+    clearInterval: () => {},
+  });
+  vm.runInContext(scriptMatch[1], ctx);
+  assert.equal(ctx.window.__mutationApplied, true);
+  assert.equal(ctx.window.__mutDegradedInstalled, true);
+  const degraded = ctx.window.__auditAdapter;
+  assert.equal(degraded.kind, 'air1-webgl2', 'mutation must keep kind=air1-webgl2 (never drop to missing-adapter)');
+  assert.equal(degraded.schema, 'audit-air1-adapter/1', 'mutation must keep the AIR1 schema');
+  assert.equal(degraded.renderedText, null);
+
+  const snap = JSON.parse(JSON.stringify(await vm.runInContext(`(${String(collectAir1SnapshotInPage)})()`, ctx)));
+  assert.equal(snap.kind, 'air1-webgl2');
+  assert.equal(snap.schema, 'audit-air1-adapter/1');
+  assert.equal(snap.renderedText, null);
+  const classified = classifyAdapterKind(snap);
+  assert.equal(classified.adapterKind, 'air1');
+  assert.equal(classified.schemaOk, true);
+
+  const thresholds = DEFAULT_GATE_THRESHOLDS;
+  const sourceTexts = [{ text: '开始游戏', rect: [100, 100, 120, 30] }];
+  const buildRun = (snapshot) => {
+    const boot = evaluateAir1Boot(snapshot, {});
+    const evidence = deriveAir1TextEvidence(snapshot);
+    const texts = evaluateAir1Texts(sourceTexts, evidence, '', thresholds);
+    const kind = classifyAdapterKind(snapshot).adapterKind;
+    const metrics = {
+      adapterKind: kind,
+      duplicateRenderedCount: texts.duplicateRenderedCount,
+      duplicateRenderedSamples: texts.duplicateRenderedSamples,
+      recall: texts.recall,
+      recallTotal: texts.recallTotal,
+      recallMatched: texts.recallMatched,
+      missingTexts: texts.missingTexts,
+      fabricatedTexts: texts.fabricatedTexts,
+      textOverlapCount: texts.textOverlapCount,
+      textOverlaps: texts.textOverlaps,
+      totalPixels: 1000,
+      maskedPixels: 0,
+      comparablePixels: 1000,
+      paintDiffPixels: 0,
+      comparableRatio: 1,
+      comparableAreaRatio: 1,
+      degradedSnapshot: texts.degradedSnapshot,
+      bootError: boot.bootError || null,
+      pageErrorsAfterClick: 0,
+      emptyRenderedText: texts.emptyRenderedText,
+      bootPrecheckPass: Boolean(!boot.bootError && kind === 'air1'),
+      auditPageErrors: [],
+      auditPageErrorCount: 0,
+      air1PixelDiff: { pass: true, reasons: [], diffRatio: 0, meanAbsDiff: 0 },
+      air1FlowPass: true,
+    };
+    return {
+      metrics,
+      evaluation: evaluateCaseGate(metrics, { thresholds, allowDegradedSnapshot: false }),
+      mutationApplied: true,
+    };
+  };
+  const healthySnap = {
+    ready: true,
+    hasAdapter: true,
+    kind: 'air1-webgl2',
+    schema: 'audit-air1-adapter/1',
+    error: null,
+    datasetState: 'ready',
+    hasAirCanvas: true,
+    renderedText: [{ text: '开始游戏', rect: [100, 100, 120, 30], source: 'webgl' }],
+  };
+  const baseline = buildRun(healthySnap);
+  assert.equal(baseline.evaluation.pass, true, 'healthy AIR1 baseline must be green');
+  const mutated = buildRun(snap);
+  assert.equal(mutated.metrics.adapterKind, 'air1');
+  assert.equal(mutated.metrics.degradedSnapshot, true);
+  assert.equal(mutated.evaluation.checks.degraded, true);
+  assert.equal(mutated.evaluation.pass, false);
+
+  const spec = MUTATION_SPECS.find((s) => s.id === 'degraded-snapshot');
+  const verdict = assessCaseMutation(spec, baseline, mutated);
+  assert.equal(verdict.baselineTargetPass, true);
+  assert.equal(verdict.mutatedTargetPass, true, 'real mutation must reach checks.degraded=true on an air1 page');
+  assert.equal(verdict.caught, true);
+  assert.equal(verdict.ok, true);
+  assert.equal(verdict.vacuousBaseline, false);
 });

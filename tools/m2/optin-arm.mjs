@@ -29,9 +29,13 @@
 //    but recording 0 events (`no-events`);
 //  - a stale audit opt-in bundle detected in-page (readback hook or
 //    manager present): the arm is no longer plain native, fail closed;
+//  - the stale-bundle detector itself errored (readback evaluate threw /
+//    installError present -> `detector-error`, `detectorOk=false`): absence
+//    cannot be claimed, so behaviorPass/p0Pass fail closed;
 //  - pageErrors > 0 on any arm, or unknown because an arm is missing;
-//  - `bundleInjection` present with any status other than 'absent'
-//    (whole section fails; every game `p0Pass` is forced false).
+//  - `bundleInjection` present with any status other than 'absent' or
+//    present-but-malformed (whole section fails; every game `p0Pass` is
+//    forced false).
 //
 // Honesty boundaries
 // ------------------
@@ -1024,6 +1028,7 @@ export function optinArmVerdict(arm, readback) {
   }
   const tierCounts = normalizeCountMap(rb.tierCounts);
   const fallbackEventsByReason = normalizeCountMap(rb.fallbackEventsByReason);
+  const statsCopy = rb.stats !== undefined ? snapshotData(rb.stats) : null;
   const problems = ['stale-bundle-present'];
   if (installError) problems.push('install-error');
   return deepFreeze({
@@ -1035,7 +1040,7 @@ export function optinArmVerdict(arm, readback) {
     installError,
     tierCounts,
     fallbackEventsByReason,
-    stats: rb.stats !== undefined ? rb.stats : null,
+    stats: statsCopy === undefined ? null : statsCopy,
     problems,
   });
 }
@@ -1757,7 +1762,15 @@ function traceOptInVerdict(trace, armName) {
   }
   const stored = ownProp(trace, 'optInInstall');
   if (stored !== undefined && stored !== READ_FAILED && isObjectRecord(stored)) {
-    const present = ownProp(stored, 'present') === true || ownProp(stored, 'installStatus') === 'stale-bundle-present';
+    const status = ownProp(stored, 'installStatus');
+    if (status === 'unknown-arm') {
+      const storedArm = ownProp(stored, 'arm');
+      return optinArmVerdict(
+        typeof storedArm === 'string' && storedArm && canonicalArmName(storedArm) === null ? storedArm : 'retired-opt-in-arm',
+        null,
+      );
+    }
+    const present = ownProp(stored, 'present') === true || status === 'stale-bundle-present';
     if (present) {
       return optinArmVerdict(armName, {
         installed: true,
@@ -1768,8 +1781,17 @@ function traceOptInVerdict(trace, armName) {
         stats: ownProp(stored, 'stats'),
       });
     }
-    if (ownProp(stored, 'installStatus') === 'unknown-arm') {
-      return optinArmVerdict(armName, { installed: false, present: false });
+    // A stored non-absent verdict (detector-error / install-error /
+    // unknown status / explicit ok:false) is preserved as fail-closed; only
+    // an explicit absent ok verdict may fall back to absent.
+    const storedError = ownProp(stored, 'installError');
+    const storedOk = ownProp(stored, 'ok');
+    const failedStatus = typeof status === 'string' && status && status !== 'absent';
+    if ((typeof storedError === 'string' && storedError) || storedOk === false || failedStatus) {
+      const error = typeof storedError === 'string' && storedError
+        ? storedError
+        : `stored installStatus=${String(status)} (not absent)`;
+      return optinArmVerdict(armName, { installed: false, present: false, installError: error });
     }
     return optinArmVerdict(armName, { installed: false, present: false });
   }
@@ -2310,6 +2332,7 @@ function missingGameResult({ gameId, regions, native, nativeAgain, liveProbeFiel
   return {
     gameId,
     nativeDeterministic: false,
+    detectorOk: false,
     behaviorPass: false,
     pageErrorsZero: false,
     p0Pass: false,
@@ -2438,7 +2461,8 @@ export function compareOptInGame(options = {}) {
   };
   const anyStepFailures = Object.values(failures).some((f) => f.total > 0);
   const staleBundlePresent = verdictNative.present === true || verdictNativeAgain.present === true;
-  const behaviorPass = nativeDeterministic && !anyMissing && !anyStepFailures && !staleBundlePresent;
+  const detectorOk = verdictNative.ok === true && verdictNativeAgain.ok === true;
+  const behaviorPass = nativeDeterministic && !anyMissing && !anyStepFailures && !staleBundlePresent && detectorOk;
   const snapshotDeterministic = determinism.matched && failures.native.total === 0 && failures.nativeAgain.total === 0;
   const snapshotTruncation = truncationSummary({ native, nativeAgain });
   const pageErrors = {
@@ -2452,6 +2476,7 @@ export function compareOptInGame(options = {}) {
     gameId,
     nativeDeterministic,
     snapshotDeterministic,
+    detectorOk,
     behaviorPass,
     pageErrorsZero,
     p0Pass,
@@ -2575,16 +2600,22 @@ export function buildOptInP0Section(input = {}) {
     byKey.set(key, trace);
   }
   const bundleInjectionRaw = ownProp(spec, 'bundleInjection');
-  const bundleInjection = bundleInjectionRaw !== undefined && isObjectRecord(bundleInjectionRaw)
+  const bundleInjectionProvided = bundleInjectionRaw !== undefined;
+  const bundleInjectionCopy = bundleInjectionProvided && isObjectRecord(bundleInjectionRaw)
     ? snapshotData(bundleInjectionRaw)
     : null;
+  const bundleInjection = isObjectRecord(bundleInjectionCopy) ? bundleInjectionCopy : null;
   // M155: there is no audit bundle to inject. The gate now requires the
   // explicit absence marker { status: 'absent' } (or a missing field,
   // treated as absent for backward compatibility with callers that never
-  // set it). Any other status — notably the retired 'injected' — fails
-  // the whole section closed.
-  const bundleOk = bundleInjection === null || bundleInjection.status === 'absent';
-  const bundleGateReason = bundleOk ? null : `bundleInjection status=${String(bundleInjection.status)} (must be "absent"; audit opt-in bundle retired in M155)`;
+  // set it). Any other status — notably the retired 'injected' — and any
+  // present-but-malformed value (non-object, null, unreadable) fails the
+  // whole section closed.
+  const bundleOk = !bundleInjectionProvided
+    || (bundleInjection !== null && bundleInjection.status === 'absent');
+  const bundleGateReason = bundleOk ? null : (bundleInjection !== null
+    ? `bundleInjection status=${String(bundleInjection.status)} (must be "absent"; audit opt-in bundle retired in M155)`
+    : 'bundleInjection malformed (present but not a {status:"absent"} object; audit opt-in bundle retired in M155)');
   const gameResults = [];
   const nodeDiffResults = [];
   for (const gameId of games) {
@@ -2652,6 +2683,7 @@ export function buildOptInP0Section(input = {}) {
     allPageErrorsZero: pageErrorSummary.allZero,
     allNativeDeterministic: gameResults.length > 0 && gameResults.every((g) => g.nativeDeterministic === true),
     allEventsMatched: gameResults.length > 0 && gameResults.every((g) => g.eventComparison?.pass === true && g.eventDeterminism?.pass === true),
+    allDetectorOk: gameResults.length > 0 && gameResults.every((g) => g.detectorOk === true),
     allBehaviorPassed: gameResults.length > 0 && gameResults.every((g) => g.behaviorPass === true),
     allP0Passed: gameResults.length > 0 && gameResults.every((g) => g.p0Pass === true),
     bundleInjected: false,
@@ -2760,7 +2792,7 @@ export function buildOptInP0Section(input = {}) {
     schemaVersion: OPTIN_P0_SCHEMA_VERSION,
     mission: 'M343',
     generatedAt: typeof generatedAtRaw === 'string' && generatedAtRaw ? generatedAtRaw : new Date().toISOString(),
-    graphNote: '同源码、同一 M310 声明式交互轨迹在原生 Chromium DOM 双跑确定性（native/native-again，ABBA 两遍原生，每臂独立 fresh context）；对拍项为每步状态快照（strict 几何零容差，ignoreRects=false 默认）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序，dispatchEvent+监听器 tap 双臂对称安装，已安装但 0 条事件按 no-events fail-closed）。任一步骤 ok=false、快照缺失/snapshot.error、settleError 或 seekError（即使两臂同错同败）、事件 tap 缺失/截断/0 事件、残留 audit opt-in bundle 被检出、任一臂 pageErrors>0 均使 p0Pass/ok=false。M155 起 audit opt-in 臂已退役（src/opt-in 删除、无 bundle；本节只测原生确定性，不冒充 audit 测量）。非计时窗：不测 frameMs/wallToSettled，不构成 M2 性能硬门或正式门结论；formal gate 评估由 schema/evaluator 另行负责；p0Projection 为正式 schema 口径的投影：snapshot.onlyReference/onlyAdapted 按两遍原生臂每一步规范化快照节点集合差实测（缺失/不完整/步骤失败/畸形 trace 时 fail-closed 为未测量 null），truncated 从原始快照实测披露，pageErrors 仅 pageerror 计数且只覆盖本次 games；formalSchemaCompliant 由逐项缺项列表 formalSchemaGaps 判定（当前 pageErrors 只测 pageerror 计数，缺项非空，保持 false）。',
+    graphNote: '同源码、同一 M310 声明式交互轨迹在原生 Chromium DOM 双跑确定性（native/native-again，ABBA 两遍原生，每臂独立 fresh context）；对拍项为每步状态快照（strict 几何零容差，ignoreRects=false 默认）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序，dispatchEvent+监听器 tap 双臂对称安装，已安装但 0 条事件按 no-events fail-closed）。任一步骤 ok=false、快照缺失/snapshot.error、settleError 或 seekError（即使两臂同错同败）、事件 tap 缺失/截断/0 事件、残留 audit opt-in bundle 被检出或残留 bundle 检测器自身报错（detector-error）、任一臂 pageErrors>0 均使 p0Pass/ok=false。M155 起 audit opt-in 臂已退役（src/opt-in 删除、无 bundle；本节只测原生确定性，不冒充 audit 测量）。非计时窗：不测 frameMs/wallToSettled，不构成 M2 性能硬门或正式门结论；formal gate 评估由 schema/evaluator 另行负责；p0Projection 为正式 schema 口径的投影：snapshot.onlyReference/onlyAdapted 按两遍原生臂每一步规范化快照节点集合差实测（缺失/不完整/步骤失败/畸形 trace 时 fail-closed 为未测量 null），truncated 从原始快照实测披露，pageErrors 仅 pageerror 计数且只覆盖本次 games；formalSchemaCompliant 由逐项缺项列表 formalSchemaGaps 判定（当前 pageErrors 只测 pageerror 计数，缺项非空，保持 false）。',
     ignoreRects,
     ignoreLiveFields: !!(effectiveLiveFields && Object.keys(effectiveLiveFields).length),
     liveFieldNames: liveFieldNames(effectiveLiveFields),
@@ -2773,7 +2805,7 @@ export function buildOptInP0Section(input = {}) {
     environment: isObjectRecord(environmentRaw) ? snapshotData(environmentRaw) : {},
     p0Projection,
     stats,
-    ok: stats.allP0Passed && stats.allPageErrorsZero && duplicateTraceKeys.length === 0 && bundleOk,
+    ok: stats.allP0Passed && stats.allDetectorOk && stats.allPageErrorsZero && duplicateTraceKeys.length === 0 && bundleOk,
     gameResults,
   };
   return deepFreeze(snapshotData(report));
@@ -2813,6 +2845,8 @@ export function renderOptInMarkdownReport(report) {
     : '- 已知随机 DOM 区域局部忽略：无');
   if (r.bundleInjection) {
     lines.push(`- audit bundle 状态：status=${mdCell(r.bundleInjection.status)}${r.bundleInjection.sha256 ? ` sha256=${mdCell(r.bundleInjection.sha256)}` : ''}${r.bundleInjection.bytes ? ` bytes=${r.bundleInjection.bytes}` : ''}${r.bundleInjection.status === 'absent' ? '（无 audit 臂，符合 M155 口径）' : '（非 absent → fail-closed，全部游戏 P0 未通过；audit opt-in 臂已退役）'}`);
+  } else if (r.bundleInjectionGate) {
+    lines.push(`- audit bundle 状态：bundleInjection 畸形（${mdCell(r.bundleInjectionGate)}）→ fail-closed；audit opt-in 臂已退役。`);
   } else {
     lines.push('- audit bundle 状态：未提供 bundleInjection（视为 absent；M155 口径下无 audit 臂）。');
   }

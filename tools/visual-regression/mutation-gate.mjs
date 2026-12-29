@@ -651,15 +651,20 @@ function pageMutationMain(mutId) {
   }
 
   if (mutId === 'degraded-snapshot') {
-    var degradedObj = {
-      ready: true,
-      renderedText: null,
-      drawnTextRuns: null,
-      textRuns: null,
-      drawnTexts: null,
-    };
-    wrapAdapterPublication(function () {
-      return degradedObj;
+    // Preserve the AIR1 adapter identity (kind + schema) so the page is still
+    // classified as air1-webgl2 and the gate reaches its degraded-snapshot
+    // check; only the renderedText contract is broken (null -> degraded).
+    wrapAdapterPublication(function (adapter) {
+      var base = adapter && typeof adapter === 'object' ? adapter : {};
+      return {
+        kind: typeof base.kind === 'string' ? base.kind : 'air1-webgl2',
+        schema: typeof base.schema === 'string' ? base.schema : 'audit-air1-adapter/1',
+        ready: true,
+        renderedText: null,
+        drawnTextRuns: null,
+        textRuns: null,
+        drawnTexts: null,
+      };
     }, null);
     window.__mutDegradedInstalled = true;
     return;

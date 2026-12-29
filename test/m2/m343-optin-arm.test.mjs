@@ -533,6 +533,29 @@ test('M155: optinArmVerdict — native absent ok, stale bundle fails closed, ret
   assert.equal(garbled.tierCounts, null);
 });
 
+test('M155: optinArmVerdict returns a fresh frozen stats copy and never freezes caller input', () => {
+  const input = {
+    installed: true,
+    present: true,
+    tierCounts: { l1: 2 },
+    fallbackEventsByReason: { CIRCUIT_OPEN: 1 },
+    stats: { l1Writes: 2, nested: { a: 1 } },
+  };
+  const before = JSON.stringify(input);
+  const v = optinArmVerdict('native', input);
+  assert.equal(JSON.stringify(input), before, 'input must not be mutated');
+  assert.equal(Object.isFrozen(input), false, 'input must not be frozen');
+  assert.equal(Object.isFrozen(input.stats), false, 'input.stats must not be frozen');
+  assert.equal(Object.isFrozen(input.stats.nested), false, 'nested input stats must not be frozen');
+  assert.notEqual(v.stats, input.stats, 'stats must be a fresh copy');
+  assert.deepEqual(v.stats, { l1Writes: 2, nested: { a: 1 } });
+  assert.equal(Object.isFrozen(v.stats), true);
+  input.stats.nested.a = 99;
+  input.stats.extra = true;
+  assert.equal(v.stats.nested.a, 1, 'mutating input afterwards must not affect the verdict');
+  assert.equal('extra' in v.stats, false);
+});
+
 // ---------------------------------------------------------------------------
 // ARM helpers + shared trajectory driver
 // ---------------------------------------------------------------------------
@@ -1251,8 +1274,18 @@ test('M155: buildOptInP0Section rejects unknown/empty games; bundle gate now req
     assert.equal(bad.gameResults[0].p0Pass, false);
     assert.equal(bad.gameResults[0].bundleInjected, false);
   }
-  const badType = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: 'injected' });
-  assert.equal(badType.ok, true, 'non-object bundleInjection normalizes to null = absent (no bundle exists to inject)');
+  // present-but-malformed bundleInjection must fail closed (only omitted or
+  // {status:'absent'} is accepted)
+  for (const malformed of ['injected', null, 42, [], { ok: true }]) {
+    const badType = buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: malformed });
+    assert.equal(badType.ok, false, `malformed bundleInjection ${JSON.stringify(malformed)} must fail closed`);
+    assert.equal(badType.bundleInjectionOk, false);
+    assert.equal(badType.stats.p0PassedGames, 0);
+    assert.equal(badType.gameResults[0].p0Pass, false);
+    assert.match(badType.bundleInjectionGate, /bundleInjection/);
+  }
+  const malformedMd = renderOptInMarkdownReport(buildOptInP0Section({ rawTraces: fourTraces(), games: ['clash-royale'], bundleInjection: 'injected' }));
+  assert.match(malformedMd, /bundleInjection 畸形/);
 });
 
 test('M343 teeth: p0Projection measures snapshot truncation and node-set onlyReference/onlyAdapted from raw traces', () => {
@@ -1842,4 +1875,129 @@ test('M343 teeth: buildOptInP0Section derives formalSchemaCompliant from formalS
   assert.match(md, /onlyReference=0 onlyAdapted=0/);
   assert.match(md, /正式 schema 缺项（17 项）/);
   assert.match(md, /pageErrors\.perGame\.clash-royale\.nonFavicon404: unmeasured/);
+});
+
+test('M155 teeth: detector-error fails closed (behaviorPass/p0Pass/report.ok false) even when both native traces agree', () => {
+  const detectorError = { installed: false, present: false, installError: 'readback evaluate failed', tierCounts: null, fallbackEventsByReason: null, stats: null };
+  const traces = fourTraces('clash-royale', { native: { optInReadback: detectorError }, nativeAgain: { optInReadback: detectorError } });
+  const report = buildOptInP0Section({ rawTraces: traces, games: ['clash-royale'] });
+  const g = report.gameResults[0];
+  assert.equal(g.nativeDeterministic, true, 'snapshots/events still agree; only the detector errored');
+  assert.equal(g.detectorOk, false);
+  assert.equal(g.behaviorPass, false, 'detector-error must fail behaviorPass closed');
+  assert.equal(g.p0Pass, false, 'detector-error must fail p0Pass closed');
+  assert.equal(g.optInInstall.installStatus, 'detector-error');
+  assert.equal(g.optInInstall.ok, false);
+  assert.equal(g.optInInstall.installError, 'readback evaluate failed');
+  assert.equal(g.optInInstallAgain.installStatus, 'detector-error');
+  assert.equal(g.optInStats, null);
+  assert.equal(report.stats.allDetectorOk, false);
+  assert.equal(report.stats.allP0Passed, false);
+  assert.equal(report.ok, false, 'detector-error must fail the whole section closed');
+
+  // one arm detector-error is enough (the other arm is clean)
+  const oneArmed = buildOptInP0Section({ rawTraces: fourTraces('clash-royale', { native: { optInReadback: detectorError } }), games: ['clash-royale'] });
+  assert.equal(oneArmed.gameResults[0].optInInstall.installStatus, 'detector-error');
+  assert.equal(oneArmed.gameResults[0].optInInstallAgain.installStatus, 'absent');
+  assert.equal(oneArmed.gameResults[0].detectorOk, false);
+  assert.equal(oneArmed.gameResults[0].p0Pass, false);
+  assert.equal(oneArmed.ok, false);
+
+  const direct = compareOptInGame({ gameId: 'clash-royale', native: traces[0], nativeAgain: traces[1] });
+  assert.equal(direct.detectorOk, false);
+  assert.equal(direct.behaviorPass, false);
+  assert.equal(direct.p0Pass, false);
+});
+
+test('M155 teeth: readOptinReadbackInPage evaluate throwing -> detector-error trace -> p0Pass/report.ok false', async () => {
+  const { browser } = fakeBrowserFor({
+    evaluate(name) {
+      if (name === 'readOptinReadbackInPage') throw new Error('readback evaluate exploded');
+      return undefined;
+    },
+  });
+  const payload = { snapshotScript: 'function snapshotInPage(){return {};}', serverUrl: 'http://127.0.0.1:1' };
+  const game = tinyGame();
+  const nativeTrace = await runTrajectoryArm({ arm: 'native', game, browser, payload });
+  const nativeAgainTrace = await runTrajectoryArm({ arm: 'native-again', game, browser, payload });
+  for (const trace of [nativeTrace, nativeAgainTrace]) {
+    assert.equal(trace.optInInstall.installStatus, 'detector-error');
+    assert.equal(trace.optInArmOk, false);
+    assert.equal(trace.installStatus, 'detector-error');
+    assert.match(String(trace.optInReadback.installError), /readback evaluate exploded/);
+    assert.match(String(trace.installError), /readback evaluate exploded/);
+  }
+  const cmp = compareOptInGame({ gameId: 'clash-royale', native: nativeTrace, nativeAgain: nativeAgainTrace });
+  assert.equal(cmp.optInInstall.installStatus, 'detector-error');
+  assert.equal(cmp.optInInstallAgain.installStatus, 'detector-error');
+  assert.equal(cmp.optInInstall.ok, false);
+  assert.equal(cmp.detectorOk, false);
+  assert.equal(cmp.behaviorPass, false);
+  assert.equal(cmp.p0Pass, false);
+
+  const report = buildOptInP0Section({ rawTraces: [nativeTrace, nativeAgainTrace], games: ['clash-royale'] });
+  assert.equal(report.ok, false);
+  assert.equal(report.stats.allP0Passed, false);
+  assert.equal(report.stats.allDetectorOk, false);
+  assert.equal(report.gameResults[0].p0Pass, false);
+  assert.equal(report.gameResults[0].behaviorPass, false);
+  assert.equal(report.gameResults[0].detectorOk, false);
+  assert.equal(report.gameResults[0].optInInstall.installStatus, 'detector-error');
+  assert.equal(report.gameResults[0].optInInstallAgain.installStatus, 'detector-error');
+});
+
+test('M155 teeth: trace verdict falls back to stored optInInstall without dropping detector-error/unknown-arm', () => {
+  const withoutReadback = (arm, stored) => {
+    const t = traceFor('clash-royale', arm);
+    delete t.optInReadback;
+    t.optInInstall = stored;
+    t.optInStats = null;
+    return t;
+  };
+  const detStored = (arm) => ({
+    arm, installStatus: 'detector-error', ok: false, installed: false, present: false,
+    installError: 'boom', tierCounts: null, fallbackEventsByReason: null, stats: null, problems: ['detector-error'],
+  });
+  const detCmp = compareOptInGame({
+    gameId: 'clash-royale',
+    native: withoutReadback(ARM_NATIVE, detStored('native')),
+    nativeAgain: withoutReadback(ARM_NATIVE_AGAIN, detStored('native-again')),
+  });
+  assert.equal(detCmp.optInInstall.installStatus, 'detector-error');
+  assert.equal(detCmp.optInInstall.ok, false);
+  assert.equal(detCmp.optInInstall.installError, 'boom');
+  assert.equal(detCmp.optInInstallAgain.installStatus, 'detector-error');
+  assert.equal(detCmp.detectorOk, false);
+  assert.equal(detCmp.p0Pass, false);
+
+  const unknownStored = (arm, label) => ({
+    arm: label, installStatus: 'unknown-arm', ok: false, installed: false, present: false,
+    installError: 'unknown-arm: retired', tierCounts: null, fallbackEventsByReason: null, stats: null, problems: ['unknown-arm'],
+  });
+  const unknownCmp = compareOptInGame({
+    gameId: 'clash-royale',
+    native: withoutReadback(ARM_NATIVE, unknownStored('native', 'opt-in')),
+    nativeAgain: withoutReadback(ARM_NATIVE_AGAIN, unknownStored('native-again', 'opt-in-again')),
+  });
+  assert.equal(unknownCmp.optInInstall.installStatus, 'unknown-arm');
+  assert.equal(unknownCmp.optInInstall.ok, false);
+  assert.equal(unknownCmp.optInInstall.arm, 'opt-in');
+  assert.equal(unknownCmp.optInInstallAgain.installStatus, 'unknown-arm');
+  assert.equal(unknownCmp.optInInstallAgain.arm, 'opt-in-again');
+  assert.equal(unknownCmp.detectorOk, false);
+  assert.equal(unknownCmp.p0Pass, false);
+
+  const absentStored = (arm) => ({
+    arm, installStatus: 'absent', ok: true, installed: false, present: false,
+    installError: null, tierCounts: null, fallbackEventsByReason: null, stats: null, problems: [],
+  });
+  const absentCmp = compareOptInGame({
+    gameId: 'clash-royale',
+    native: withoutReadback(ARM_NATIVE, absentStored('native')),
+    nativeAgain: withoutReadback(ARM_NATIVE_AGAIN, absentStored('native-again')),
+  });
+  assert.equal(absentCmp.optInInstall.installStatus, 'absent');
+  assert.equal(absentCmp.optInInstallAgain.installStatus, 'absent');
+  assert.equal(absentCmp.detectorOk, true);
+  assert.equal(absentCmp.p0Pass, true);
 });

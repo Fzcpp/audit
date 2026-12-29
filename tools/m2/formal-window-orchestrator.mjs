@@ -2,7 +2,7 @@
 //
 // Why this module exists (M338 step 7 / ADR-024 ruling 4 / docs/06 §4):
 //   The formal M2 gate must be measured in ONE clean window: cold-deck timing
-//   ABBA + P0 opt-in dual-run + 9-game pageErrors sweep + circuit drill, bound
+//   ABBA + P0 native/native-again determinism dual-run + 9-game pageErrors sweep + circuit drill, bound
 //   to the same window's outerMeta and carried through
 //   M354 assembly -> M346 producer -> M339 evaluator. The arm modules exist
 //   (M343/M344/M349/M352/M340/M354/M346/M339); this module wires the phase
@@ -132,7 +132,7 @@ const RAW_PHASES = [
     driver: 'runOptinDual',
     dependsOn: ['timing-abba'],
     output: 'M343 m2-optin-local-dual-run/1 run report -> p0 m2-dom-p0-optin/1 arm report',
-    description: '窗内 P0 dual-run：同源码 native/opt-in ABBA 双跑（M343 本地 runner 报告；提取 p0 臂报告供 M354 装配）',
+    description: '窗内 P0 dual-run：同源码 native/native-again 两遍原生确定性双跑（M343 本地 runner 报告；提取 p0 臂报告供 M354 装配；M155 起无 audit opt-in 臂）',
   },
   {
     id: 'pageerror-sweep',

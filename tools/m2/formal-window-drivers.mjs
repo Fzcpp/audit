@@ -15,8 +15,8 @@
 //     runOptinDual       -> M343 local-dual-run.mjs (runLocalDualRun)
 //     runPageErrorSweep  -> M356 pageerror-collect.mjs (attachPageErrorCollector)
 //                           per game/arm + M349 pageerror-formal.mjs
-//                           (buildM2PageErrorSection pre-validation) + opt-in-arm
-//                           executeStepAction + local-dual-run buildGameSpec
+//                           (buildM2PageErrorSection pre-validation) + optin-arm
+//                           executeStepAction (native/native-again stale-bundle detector) + local-dual-run buildGameSpec
 //                           (entry/readySelector) + M372 getSweepSteps for the
 //                           default sweep-safe trajectory driver (boxhead waits
 //                           for any declared adaptive-quality tier width;
