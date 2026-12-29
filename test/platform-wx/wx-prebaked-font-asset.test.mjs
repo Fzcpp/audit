@@ -214,7 +214,7 @@ test('Phase F F-4/F-5: siteDir + host font auto-bakes deterministic games/<id>/f
     const manifest = built.buildInfo.air1[0].fontAsset;
     assert.ok(manifest, 'air1 manifest records fontAsset');
     assert.equal(manifest.format, 'FAF1');
-    assert.equal(manifest.formatVersion, 1);
+    assert.equal(manifest.formatVersion, 2);
     assert.equal(manifest.baked, true);
     assert.equal(manifest.relPath, fontRel);
     assert.equal(manifest.bytes, fafBytes.byteLength);

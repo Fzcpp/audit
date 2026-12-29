@@ -608,7 +608,7 @@ test('可选 FontAsset：显式 --font 烘焙 font.faf1，缺字形 fail-closed�
   const manifest = built.scene.prebake.fontAsset;
   assert.equal(manifest.file, PREBAKE_FONT_ASSET_FILENAME);
   assert.equal(manifest.format, PREBAKE_FONT_ASSET_FORMAT);
-  assert.equal(manifest.formatVersion, 1);
+  assert.equal(manifest.formatVersion, 2);
   assert.equal(manifest.family, 'TestSans');
   assert.equal(manifest.bytes, fontBytes.byteLength);
   assert.equal(manifest.sha256, sha256Hex(fontBytes));
