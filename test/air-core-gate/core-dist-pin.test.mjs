@@ -7,7 +7,8 @@
 //   exports 112, imports 0, memory 1, capabilities 0x7e, deterministic report,
 //   plus the committed brotli twin audit_core.wasm.br (M173: present and
 //   round-tripping in both auto and required modes; twin+wasm refreshed
-//   by M179 for the M175/M176/M177 arena-backed kernels — size/sha are
+//   by M179 for the M175/M176/M177 arena-backed kernels and by M195 for
+//   the M180 font arena + M182 style UST1 payload kernels — size/sha are
 //   provenance in README/ABI/manifest, not pinned here).
 //
 // The static pass proves the byte-level structure (magic/version, zero

@@ -4,7 +4,8 @@
  * Covers wasm loading/injection (bytes/embeddedBytes/loadBytes sync+async/
  * module/exports), AST1 tree encoding parity with the M15 test harness,
  * full corpus parity against `StyleResolver` + `style-record-v2-emit.mjs`,
- * SST1 side-table decoding parity, typed fail-closed errors, session state
+ * UST1 side-table decoding parity (live payload; legacy SST1 v2 migration
+ * path stays covered), typed fail-closed errors, session state
  * machine + atomicity + disposal, determinism, mutation teeth and wasm memory
  * growth.
  */
@@ -29,12 +30,15 @@ import {
   STYLE_KERNEL_SST1_STRING_POOL_COUNT,
   STYLE_KERNEL_SST1_VERSION,
   STYLE_KERNEL_TREE_ERROR,
+  STYLE_KERNEL_UST1_MAGIC,
+  STYLE_KERNEL_UST1_VERSION,
   STYLE_KERNEL_WASM_RELATIVE_PATH,
   apr1StatusToJsErrorName,
   collectElementNodeIndices,
   createStyleKernelBridge,
   createStyleKernelBridgeAsync,
   decodeSideTables,
+  decodeUst1SideTables,
   describeStyleKernelNodeError,
   encodeTree,
 } from '../../src/air-kernel-bridge/style-kernel-bridge.mjs';
@@ -65,7 +69,12 @@ import {
   encodeTree as referenceEncodeTree,
   elementNodeIndices as referenceElementNodeIndices,
 } from '../air-style-kernel/tree-encode.mjs';
-import { decodeSst1 as referenceDecodeSst1, loadWasmBytes } from '../air-style-kernel/wasm.mjs';
+import {
+  decodeSst1 as referenceDecodeSst1,
+  decodeSideTables as referenceDecodeSideTables,
+  decodeUst1SideTables as referenceDecodeUst1SideTables,
+  loadWasmBytes,
+} from '../air-style-kernel/wasm.mjs';
 import { doc, el, textNode } from '../air-style/helpers.mjs';
 
 const BRIDGE_SOURCE_PATH = fileURLToPath(
@@ -84,6 +93,22 @@ function tablesWithPools(tables) {
   out.keyframes = [...interner.keyframes.keys()];
   out.properties = [...interner.properties.keys()];
   return out;
+}
+
+// M182: the live side-table stream is UST1, which stores f32 row values; the
+// decoded rows are the JS emitter tables projected to f32.
+function f32RoundDeep(value) {
+  if (typeof value === 'number') {
+    const rounded = Math.fround(value);
+    return rounded === 0 ? 0 : rounded;
+  }
+  if (Array.isArray(value)) return value.map(f32RoundDeep);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = f32RoundDeep(value[key]);
+    return out;
+  }
+  return value;
 }
 
 function rulesToApr1(rules) {
@@ -687,7 +712,7 @@ test('M67 encodeTree is byte-identical to the M15 harness and indices map to pre
 // 4. Corpus parity vs StyleResolver + style-record-v2-emit
 // ---------------------------------------------------------------------------
 
-test('M67 corpus parity: 128-word records, typed row errors, SST1 side tables and decoded views match JS', () => {
+test('M67 corpus parity: 128-word records, typed row errors, UST1 side tables and decoded views match JS', () => {
   const expected = expectedFromJs(CORPUS_RULES_BYTES, CORPUS_FAIL_CLOSED_SET);
   const expectedRev0 = projectExpectedRev0(expected);
   const run = bridge.resolve({
@@ -735,21 +760,36 @@ test('M67 corpus parity: 128-word records, typed row errors, SST1 side tables an
   assertRecordsParity(run, expectedRev0, CORPUS_FAIL_CLOSED_SET);
 
   // Raw side-table dump equality (row ids, row fields, row order, interned ids)
-  // plus the SST1 v2 string intern pools matched against the JS interner.
-  assert.equal(STYLE_KERNEL_SST1_VERSION, 2);
+  // plus the UST1 v1 string pool reconstructed into the four category pools.
+  // M182: the live payload is a non-canonical UST1 v1 stream with f32 rows.
+  assert.equal(STYLE_KERNEL_UST1_MAGIC, 'UST1');
+  assert.equal(STYLE_KERNEL_UST1_VERSION, 1);
+  assert.equal(String.fromCharCode(...run.sideBytes.slice(0, 4)), STYLE_KERNEL_UST1_MAGIC);
   const header = new DataView(run.sideBytes.buffer, run.sideBytes.byteOffset, run.sideBytes.byteLength);
-  assert.equal(header.getUint32(4, true), STYLE_KERNEL_SST1_VERSION, 'SST1 header carries bumped version 2');
-  assert.equal(header.getUint32(8, true), STYLE_KERNEL_SIDE_TABLE_COUNT);
-  assert.deepEqual(run.sideTables, tablesWithPools(expected.tables));
+  assert.equal(header.getUint32(4, true), STYLE_KERNEL_UST1_VERSION, 'UST1 header carries version 1');
+  assert.equal(header.getUint32(8, true), 1, 'UST1 schemaRev');
+  assert.equal(header.getUint32(12, true), 1, 'UST1 styleSchemaRev');
+  const flags = header.getUint32(16, true);
+  assert.equal(flags & 1, 0, 'non-canonical insertion-order rows');
+  assert.equal(flags & 2, 2, 'string pool flag set');
+  assert.equal(header.getUint32(24, true), 0, 'styleCount metadata');
+  assert.equal(header.getUint32(28, true), STYLE_KERNEL_SIDE_TABLE_COUNT, 'UST1 table count');
+  assert.equal(header.getUint32(44, true), 16, 'table directory offset words');
+  assert.equal(header.getUint32(48, true), 72, 'table directory words');
+  const expectedSideTables = f32RoundDeep(tablesWithPools(expected.tables));
+  assert.deepEqual(run.sideTables, expectedSideTables);
   for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) {
-    assert.ok(run.sideTables[pool].length > 0, `SST1 string pool ${pool} must be non-empty`);
+    assert.ok(run.sideTables[pool].length > 0, `UST1 string pool ${pool} must be non-empty`);
   }
   assert.deepEqual(run.sideTables.resources, ['bg.png', 'a.png', 'b.png']);
   assert.ok(run.sideTables.fontFamilies.includes('"Test Font", monospace'));
   assert.ok(run.sideTables.keyframes.includes('spin'));
   assert.ok(run.sideTables.properties.includes('opacity'));
-  // Our SST1 decoder agrees with the M15 reference decoder on the same bytes.
-  assert.deepEqual(run.sideTables, referenceDecodeSst1(run.sideBytes));
+  // The magic-dispatching decoder, the UST1 decoder and both M182 reference
+  // decoders agree on the same bytes.
+  assert.deepEqual(run.sideTables, decodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(run.sideTables, referenceDecodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(run.sideTables, referenceDecodeSideTables(run.sideBytes));
   assert.equal(run.sideRowCounts.length, STYLE_KERNEL_SIDE_TABLE_COUNT);
   for (let kind = 0; kind < STYLE_KERNEL_SIDE_TABLE_COUNT; kind += 1) {
     assert.equal(run.sideRowCounts[kind], run.sideTables[SIDE_TABLE_KIND[kind]].length, `row count ${SIDE_TABLE_KIND[kind]}`);
@@ -758,7 +798,7 @@ test('M67 corpus parity: 128-word records, typed row errors, SST1 side tables an
   // Decoded StyleRecord v2 field views agree per node.
   for (const { node, index } of expected.indexed) {
     if (isFailClosedNode(node, CORPUS_FAIL_CLOSED_SET)) continue;
-    const jsView = decodeStyleRecordV2Fields(expectedRev0.records.get(node), expected.tables);
+    const jsView = decodeStyleRecordV2Fields(expectedRev0.records.get(node), expectedSideTables);
     const rustView = decodeStyleRecordV2Fields(run.records[index], run.sideTables);
     assert.deepEqual(rustView, jsView, `decoded view mismatch for ${describeNode(node)}`);
   }
@@ -781,16 +821,16 @@ test('M67 corpus parity: 128-word records, typed row errors, SST1 side tables an
   const gradientCenterX = run.sideTables.gradients.map((row) => row.center.x);
   assert.ok(
     gradientCenterX.some((len) => len.unit === 8 && len.value === 10 && len.pxTerm === 2),
-    'SST1 length rows read the px_term flag and value (linear % + px)',
+    'UST1 length rows read the px_term flag and value (linear % + px)',
   );
   assert.ok(
     gradientCenterX.some((len) => !Object.prototype.hasOwnProperty.call(len, 'pxTerm')),
-    'SST1 length rows without px_term omit the field',
+    'UST1 length rows without px_term omit the field',
   );
   assert.deepEqual(
     SIDE_TABLE_KIND.filter((kind) => !Object.prototype.hasOwnProperty.call(run.sideTables, kind)),
     [],
-    'SST1 decode must expose all 12 side-table kinds',
+    'UST1 decode must expose all 12 side-table kinds',
   );
 
   // Literal spot checks (independent of the parity comparison).
@@ -1165,7 +1205,7 @@ test('M67 supported slice-2 features resolve; out-of-slice features fail closed 
     assert.equal(safeRun.errors[safeByClass.get(cls)], 0, `${cls} stays parity-safe (error 0)`);
   }
 
-  // Mid-emit typed error rolls back interned side rows (no SST1 orphans).
+  // Mid-emit typed error rolls back interned side rows (no side-table orphans).
   // JS `style-record-v2-emit.mjs` throws RangeError for an unknown
   // background-repeat keyword; the kernel reports NODE_ERR_NON_REPRESENTABLE
   // (1) after it already interned the gradient row.
@@ -1192,7 +1232,7 @@ test('M67 supported slice-2 features resolve; out-of-slice features fail closed 
   assert.deepEqual(orphanRun.sideTables.images, []);
   assert.deepEqual(orphanRun.sideTables.textExtras, []);
   assert.deepEqual(orphanRun.sideRowCounts, new Array(STYLE_KERNEL_SIDE_TABLE_COUNT).fill(0));
-  assert.ok(orphanRun.sideBytes.length > 0, 'SST1 header is still emitted');
+  assert.ok(orphanRun.sideBytes.length > 0, 'UST1 header is still emitted');
 
   // Typed node error descriptors cover 0/1/2 and unknown codes.
   assert.deepEqual(describeStyleKernelNodeError(0), {
@@ -1239,6 +1279,7 @@ test('M67 determinism: repeated runs, fresh sessions and fresh bridges produce i
 
 test('M67 rev1 corpus parity: schemaRev 1 tree matches the JS rev1 records, side tables and decoded views', () => {
   const expected = expectedFromJs(CORPUS_RULES_BYTES, CORPUS_FAIL_CLOSED_SET);
+  const expectedSideTables = f32RoundDeep(tablesWithPools(expected.tables));
   const run = bridge.resolve({
     rules: CORPUS_RULES_BYTES,
     tree: CORPUS_TREE_BYTES_REV1,
@@ -1269,7 +1310,7 @@ test('M67 rev1 corpus parity: schemaRev 1 tree matches the JS rev1 records, side
     }
     assert.deepEqual(
       decodeStyleRecordV2Fields(run.records[index], run.sideTables),
-      decodeStyleRecordV2Fields(expected.records.get(node), expected.tables),
+      decodeStyleRecordV2Fields(expected.records.get(node), expectedSideTables),
       `rev1 decoded view mismatch for ${describeNode(node)}`,
     );
   }
@@ -1328,19 +1369,67 @@ test('M67 parity assertions have teeth: a single mutated word or rule change is 
 });
 
 // ---------------------------------------------------------------------------
-// 8. SST1 decoder fail-closed behavior
+// 8. Side-table decoder fail-closed behavior (UST1 live payload + legacy SST1)
 // ---------------------------------------------------------------------------
 
-test('M67/M116 decodeSideTables: SST1 v2 dump matches reference decoder; corrupt/mismatched input throws typed errors', () => {
+test('M67/M116/M182 decodeSideTables: UST1 v1 live dump matches reference decoders; corrupt input fails closed; legacy SST1 v2 stays decodable', () => {
   const run = bridge.resolve({ rules: CORPUS_RULES_BYTES, tree: CORPUS_TREE_BYTES, allowNodeErrors: true });
   const decoded = decodeSideTables(run.sideBytes);
   assert.deepEqual(decoded, run.sideTables);
-  assert.deepEqual(decoded, referenceDecodeSst1(run.sideBytes));
+  assert.deepEqual(decoded, decodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(decoded, referenceDecodeUst1SideTables(run.sideBytes));
+  assert.deepEqual(decoded, referenceDecodeSideTables(run.sideBytes));
   assert.deepEqual(Object.keys(decoded), [...SIDE_TABLE_KIND, ...STYLE_KERNEL_SST1_STRING_POOLS]);
   assert.equal(STYLE_KERNEL_SST1_STRING_POOL_COUNT, 4);
   assert.deepEqual(STYLE_KERNEL_SST1_STRING_POOLS, ['resources', 'fontFamilies', 'keyframes', 'properties']);
+  assert.equal(String.fromCharCode(...run.sideBytes.slice(0, 4)), STYLE_KERNEL_UST1_MAGIC);
 
-  // Minimal empty SST1 v2 header (12 empty tables + 4 empty string pools).
+  // UST1 v1 fail-closed on the live stream: bad magic (unknown magic is
+  // rejected by the magic dispatcher as SST1_INVALID, by the UST1 decoder as
+  // UST1_INVALID), bad version / schemaRev (header fields are checked before
+  // the checksum), corrupt checksum, truncation and trailing bytes.
+  const badMagic = run.sideBytes.slice();
+  badMagic[0] = 0x58;
+  assert.throws(() => decodeSideTables(badMagic), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
+  assert.throws(() => decodeUst1SideTables(badMagic), hasCode(STYLE_KERNEL_ERROR.UST1_INVALID));
+  const badVersion = run.sideBytes.slice();
+  new DataView(badVersion.buffer, badVersion.byteOffset, badVersion.byteLength).setUint32(4, 2, true);
+  assert.throws(
+    () => decodeSideTables(badVersion),
+    hasCode(STYLE_KERNEL_ERROR.UST1_INVALID, (err) => assert.match(err.message, /UST1 version 2/)),
+  );
+  const badSchemaRev = run.sideBytes.slice();
+  new DataView(badSchemaRev.buffer, badSchemaRev.byteOffset, badSchemaRev.byteLength).setUint32(8, 2, true);
+  assert.throws(
+    () => decodeUst1SideTables(badSchemaRev),
+    hasCode(STYLE_KERNEL_ERROR.UST1_INVALID, (err) => assert.match(err.message, /schemaRev 2/)),
+  );
+  const badChecksum = run.sideBytes.slice();
+  badChecksum[badChecksum.length - 1] ^= 0x01;
+  assert.throws(
+    () => decodeSideTables(badChecksum),
+    hasCode(STYLE_KERNEL_ERROR.UST1_INVALID, (err) => assert.match(err.message, /checksum/)),
+  );
+  // Truncation at header and body boundaries (UST1 decoder rejects every cut).
+  for (const cut of [0, 1, 3, 4, 7, 8, 11, 12, 16, 32, 64, run.sideBytes.length - 1]) {
+    assert.throws(
+      () => decodeUst1SideTables(run.sideBytes.slice(0, cut)),
+      hasCode(STYLE_KERNEL_ERROR.UST1_INVALID),
+      `truncated UST1 at ${cut}`,
+    );
+  }
+  // Trailing bytes are rejected (extra word breaks header totalWords).
+  const trailing = new Uint8Array(run.sideBytes.length + 4);
+  trailing.set(run.sideBytes);
+  assert.throws(
+    () => decodeSideTables(trailing),
+    hasCode(STYLE_KERNEL_ERROR.UST1_INVALID, (err) => assert.match(err.message, /totalWords|trailing/)),
+  );
+  // Non-bytes input.
+  assert.throws(() => decodeSideTables('nope'), hasCode(STYLE_KERNEL_ERROR.INVALID_BYTES));
+
+  // Legacy SST1 v2 migration path stays decodable: minimal empty SST1 v2
+  // header (12 empty tables + 4 empty string pools).
   const poolCountOffset = 4 + 4 + 4 + STYLE_KERNEL_SIDE_TABLE_COUNT * 4;
   const emptyHeader = new Uint8Array(poolCountOffset + 4 + STYLE_KERNEL_SST1_STRING_POOL_COUNT * 4);
   emptyHeader.set([0x53, 0x53, 0x54, 0x31], 0); // "SST1"
@@ -1349,16 +1438,14 @@ test('M67/M116 decodeSideTables: SST1 v2 dump matches reference decoder; corrupt
   headerView.setUint32(8, STYLE_KERNEL_SIDE_TABLE_COUNT, true);
   headerView.setUint32(poolCountOffset, STYLE_KERNEL_SST1_STRING_POOL_COUNT, true);
   const empty = decodeSideTables(emptyHeader);
+  assert.deepEqual(empty, referenceDecodeSst1(emptyHeader));
   assert.equal(Object.keys(empty).length, STYLE_KERNEL_SIDE_TABLE_COUNT + STYLE_KERNEL_SST1_STRING_POOL_COUNT);
   for (const kind of SIDE_TABLE_KIND) assert.deepEqual(empty[kind], []);
   for (const pool of STYLE_KERNEL_SST1_STRING_POOLS) assert.deepEqual(empty[pool], []);
 
-  // Bad magic / version / table count / pool count.
-  const badMagic = run.sideBytes.slice();
-  badMagic[0] = 0x58;
-  assert.throws(() => decodeSideTables(badMagic), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
-  const badVersionV1 = run.sideBytes.slice();
-  badVersionV1[4] = 1;
+  // Legacy SST1 bad version / table count / pool count fail closed typed.
+  const badVersionV1 = emptyHeader.slice();
+  new DataView(badVersionV1.buffer, badVersionV1.byteOffset, badVersionV1.byteLength).setUint32(4, 1, true);
   assert.throws(
     () => decodeSideTables(badVersionV1),
     hasCode(STYLE_KERNEL_ERROR.SST1_INVALID, (err) => {
@@ -1367,8 +1454,9 @@ test('M67/M116 decodeSideTables: SST1 v2 dump matches reference decoder; corrupt
       assert.equal(err.details.actualVersion, 1);
     }),
   );
-  const badVersionV3 = run.sideBytes.slice();
-  badVersionV3[4] = STYLE_KERNEL_SST1_VERSION + 1;
+  const badVersionV3 = emptyHeader.slice();
+  new DataView(badVersionV3.buffer, badVersionV3.byteOffset, badVersionV3.byteLength)
+    .setUint32(4, STYLE_KERNEL_SST1_VERSION + 1, true);
   assert.throws(
     () => decodeSideTables(badVersionV3),
     hasCode(STYLE_KERNEL_ERROR.SST1_INVALID, (err) => {
@@ -1376,8 +1464,9 @@ test('M67/M116 decodeSideTables: SST1 v2 dump matches reference decoder; corrupt
       assert.equal(err.details.actualVersion, STYLE_KERNEL_SST1_VERSION + 1);
     }),
   );
-  const badCount = run.sideBytes.slice();
-  badCount[8] = STYLE_KERNEL_SIDE_TABLE_COUNT - 1;
+  const badCount = emptyHeader.slice();
+  new DataView(badCount.buffer, badCount.byteOffset, badCount.byteLength)
+    .setUint32(8, STYLE_KERNEL_SIDE_TABLE_COUNT - 1, true);
   assert.throws(() => decodeSideTables(badCount), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
   const badPoolCount = emptyHeader.slice();
   new DataView(badPoolCount.buffer, badPoolCount.byteOffset, badPoolCount.byteLength)
@@ -1394,20 +1483,18 @@ test('M67/M116 decodeSideTables: SST1 v2 dump matches reference decoder; corrupt
     .setUint32(poolCountOffset + 4, 1, true);
   assert.throws(() => decodeSideTables(truncatedPool), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
 
-  // Truncation at header and body boundaries.
-  for (const cut of [0, 1, 3, 4, 7, 8, 11, 12, 16, 32, 64, run.sideBytes.length - 1]) {
+  // Legacy SST1 truncation and trailing bytes fail closed.
+  for (const cut of [0, 1, 3, 4, 7, 8, 11, 12, 16, 32, 64, emptyHeader.length - 1]) {
     assert.throws(
-      () => decodeSideTables(run.sideBytes.slice(0, cut)),
+      () => decodeSideTables(emptyHeader.slice(0, cut)),
       hasCode(STYLE_KERNEL_ERROR.SST1_INVALID),
-      `truncated SST1 at ${cut}`,
+      `truncated legacy SST1 at ${cut}`,
     );
   }
-  // Trailing bytes are rejected.
-  const trailing = new Uint8Array(run.sideBytes.length + 1);
-  trailing.set(run.sideBytes);
-  assert.throws(() => decodeSideTables(trailing), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
-  // Non-bytes input.
-  assert.throws(() => decodeSideTables('nope'), hasCode(STYLE_KERNEL_ERROR.INVALID_BYTES));
+  const legacyTrailing = new Uint8Array(emptyHeader.length + 1);
+  legacyTrailing.set(emptyHeader);
+  assert.throws(() => decodeSideTables(legacyTrailing), hasCode(STYLE_KERNEL_ERROR.SST1_INVALID));
+
   // Non-zero gridTracks counts are out of slice; a non-zero animations count
   // without row bytes is rejected as truncated.
   const unexpectedGrid = emptyHeader.slice();
