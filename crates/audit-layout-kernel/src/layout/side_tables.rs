@@ -3,9 +3,23 @@
 //!
 //! The typed 128-word `StyleRecord v2` deliberately carries only hot scalar layout fields.
 //! Grid templates/placement, table formatting properties, raw UA table display values,
-//! `text-overflow` (with an optional measured ellipsis advance), transform percentage flags
-//! and numeric `vertical-align` are supplied through this separate, purely numeric u32 word
-//! stream keyed by `style_id`:
+//! `text-overflow`, transform percentage flags and numeric `vertical-align` are supplied
+//! through this separate, purely numeric u32 word stream.
+//!
+//! Two stream formats are accepted (detected by word 0):
+//!
+//! 1. **UST1 (canonical wire format, magic `0x3154_5355`, `"UST1"`)**: the 12-table +
+//!    single UTF-8 string-pool stream decoded by `audit_ust1::decode` (strict
+//!    fail-closed: version/schema revisions, totalWords/truncation, checksum, table
+//!    directory, row/string/canonical rules, StringId/TableRef bounds). Layout rows
+//!    are addressed by the StyleRecord v2 side-table ref words: transforms 110,
+//!    gridTracks 115, textExtras 117, tableStyles 118 (all 12 ref words 108..119 are
+//!    range-validated against the decoded tables). `displayOverride`, `textOverflow`,
+//!    numeric `verticalAlign` and `transformPctFlags` ride StyleRecord rev1 words
+//!    120..125 (the resolver emits rev1 by default).
+//!
+//! 2. **AIRS (legacy, magic `0x4149_5253`, `"AIRS"`, version 1)**: the field word
+//!    stream keyed by `style_id`, kept for legacy tests only:
 //!
 //! ```text
 //! word 0: magic   = SIDE_TABLE_MAGIC (0x4149_5253, "AIRS")
@@ -79,11 +93,24 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use super::rich_output::TRANSFORM_PCT_MASK;
+use audit_ust1::{
+    GridLine as Ust1GridLine, GridTracksRow as Ust1GridTracksRow, Length as Ust1Length,
+    TableKind as Ust1TableKind, TableStylesRow as Ust1TableStylesRow,
+    TextExtrasRow as Ust1TextExtrasRow, TrackNode as Ust1TrackNode,
+    TransformRow as Ust1TransformRow, Ust1Document,
+};
+
+use super::rich_output::{
+    TRANSFORM_PCT_MASK, TRANSFORM_PCT_TRANSLATE_X, TRANSFORM_PCT_TRANSLATE_Y,
+};
+use crate::style::TYPED_STYLE_STRIDE_WORDS;
 
 /// Stream magic (`"AIRS"` when written as big-endian bytes).
 pub(crate) const SIDE_TABLE_MAGIC: u32 = 0x4149_5253;
 pub(crate) const SIDE_TABLE_VERSION: u32 = 1;
+/// Canonical UST1 stream magic (`"UST1"` little-endian bytes, mirrors
+/// `audit_ust1::UST1_MAGIC`).
+pub(crate) const SIDE_TABLE_UST1_MAGIC: u32 = audit_ust1::UST1_MAGIC;
 
 pub(crate) const SIDE_MAX_RECORDS: usize = 65_536;
 pub(crate) const SIDE_MAX_FIELDS: usize = 32;
@@ -220,6 +247,18 @@ pub(crate) enum SideTableError {
     InvalidTrackKind(u32),
     InvalidName,
     InvalidUtf8,
+    /// UST1 stream with an unknown/newer version or schema revision.
+    Ust1UnsupportedVersion,
+    /// UST1 stream truncated or with inconsistent length/word counts.
+    Ust1Truncated,
+    /// UST1 stream rejected by the strict fail-closed codec (bad magic/checksum/
+    /// directory/refs/rows/strings/canonical rules).
+    Ust1Invalid,
+    /// Style table word length is not a multiple of the layout stride (128 words).
+    LayoutStrideMismatch,
+    /// A StyleRecord v2 side-table ref word points past the UST1 table row count
+    /// (payload = ref word index).
+    RefOutOfRange(u32),
 }
 
 impl SideTableError {
@@ -241,6 +280,11 @@ impl SideTableError {
             SideTableError::InvalidTrackKind(_) => 13,
             SideTableError::InvalidName => 14,
             SideTableError::InvalidUtf8 => 15,
+            SideTableError::Ust1UnsupportedVersion => 16,
+            SideTableError::Ust1Truncated => 17,
+            SideTableError::Ust1Invalid => 18,
+            SideTableError::LayoutStrideMismatch => 19,
+            SideTableError::RefOutOfRange(_) => 20,
         }
     }
 }
@@ -299,63 +343,626 @@ impl V2SideStyle {
     }
 }
 
-#[derive(Clone, Default, Debug, PartialEq)]
-pub(crate) struct V2SideTables {
-    styles: BTreeMap<u32, V2SideStyle>,
+#[derive(Clone, Debug)]
+pub(crate) struct Ust1LayoutSide {
+    document: Ust1Document,
+    /// Deterministic content hash over the decoded stream words (order-sensitive:
+    /// UST1 row ids are positional and addressed by StyleRecord ref words).
+    state_hash: u64,
+}
+
+impl PartialEq for Ust1LayoutSide {
+    fn eq(&self, other: &Self) -> bool {
+        self.document == other.document
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum V2SideTables {
+    /// Legacy AIRS stream keyed by `style_id` (kept for legacy tests).
+    Airs(BTreeMap<u32, V2SideStyle>),
+    /// Canonical UST1 side-table stream; rows are resolved per StyleRecord v2
+    /// ref words (110 transforms, 115 gridTracks, 117 textExtras, 118 tableStyles).
+    Ust1(Ust1LayoutSide),
+}
+
+impl Default for V2SideTables {
+    fn default() -> Self {
+        V2SideTables::Airs(BTreeMap::new())
+    }
 }
 
 impl V2SideTables {
+    /// Legacy AIRS style lookup by `style_id`. UST1 side tables are addressed by
+    /// StyleRecord ref words and therefore resolve through [`Self::side_style_for_words`].
     pub(crate) fn style(&self, style_id: u32) -> Option<&V2SideStyle> {
-        self.styles.get(&style_id)
+        match self {
+            V2SideTables::Airs(styles) => styles.get(&style_id),
+            V2SideTables::Ust1(_) => None,
+        }
+    }
+
+    pub(crate) fn is_ust1(&self) -> bool {
+        matches!(self, V2SideTables::Ust1(_))
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.styles.len()
+        match self {
+            V2SideTables::Airs(styles) => styles.len(),
+            V2SideTables::Ust1(side) => side.document.tables.row_counts().iter().sum(),
+        }
     }
 
     /// Deterministic content hash used by `V2AbiSession::state_hash`.
     pub(crate) fn state_hash(&self) -> u64 {
-        let mut hash = SIDE_HASH_OFFSET;
-        side_hash_u32(&mut hash, self.styles.len() as u32);
-        for (&style_id, style) in &self.styles {
-            side_hash_u32(&mut hash, style_id);
-            side_hash_style(&mut hash, style);
+        match self {
+            V2SideTables::Airs(styles) => {
+                let mut hash = SIDE_HASH_OFFSET;
+                side_hash_u32(&mut hash, styles.len() as u32);
+                for (&style_id, style) in styles {
+                    side_hash_u32(&mut hash, style_id);
+                    side_hash_style(&mut hash, style);
+                }
+                hash
+            }
+            V2SideTables::Ust1(side) => side.state_hash,
         }
-        hash
     }
 
     /// 单 style_id 的确定性侧表内容哈希（缺失与存在空记录哈希不同）。
-    /// 供 `V2StyleTableCache` 做逐 style 侧表失效判定：侧表整体变化后，只有内容哈希
-    /// 改变的 style_id 需要重新解码。
+    /// 供 `V2StyleTableCache` 做逐 style 侧表失效判定。UST1 行由 StyleRecord ref
+    /// words 寻址，任一 UST1 变更都可能改变任意 style 的解析结果，因此返回整文档哈希
+    /// （保守全局失效；style words 内容哈希另行覆盖 ref words 变化）。
     pub(crate) fn style_hash(&self, style_id: u32) -> u64 {
-        let mut hash = SIDE_HASH_OFFSET;
-        side_hash_u32(&mut hash, style_id);
-        match self.styles.get(&style_id) {
-            None => side_hash_u32(&mut hash, 0),
-            Some(style) => {
-                side_hash_u32(&mut hash, 1);
-                side_hash_style(&mut hash, style);
+        match self {
+            V2SideTables::Airs(styles) => {
+                let mut hash = SIDE_HASH_OFFSET;
+                side_hash_u32(&mut hash, style_id);
+                match styles.get(&style_id) {
+                    None => side_hash_u32(&mut hash, 0),
+                    Some(style) => {
+                        side_hash_u32(&mut hash, 1);
+                        side_hash_style(&mut hash, style);
+                    }
+                }
+                hash
             }
+            V2SideTables::Ust1(side) => side.state_hash,
         }
-        hash
     }
 
     /// 两个侧表之间内容不同的 style_id（含新增/删除），升序确定性返回。
+    /// UST1 ↔ AIRS 或 UST1 内容变化时由 [`Self::invalidates_all_styles`] 走全量覆盖槽失效。
     pub(crate) fn changed_style_ids(&self, other: &V2SideTables) -> Vec<u32> {
-        let mut changed: Vec<u32> = Vec::new();
-        for (&style_id, style) in &self.styles {
-            if other.styles.get(&style_id) != Some(style) {
-                changed.push(style_id);
+        match (self, other) {
+            (V2SideTables::Airs(mine), V2SideTables::Airs(theirs)) => {
+                let mut changed: Vec<u32> = Vec::new();
+                for (&style_id, style) in mine {
+                    if theirs.get(&style_id) != Some(style) {
+                        changed.push(style_id);
+                    }
+                }
+                for &style_id in theirs.keys() {
+                    if !mine.contains_key(&style_id) {
+                        changed.push(style_id);
+                    }
+                }
+                changed.sort_unstable();
+                changed
             }
+            _ => Vec::new(),
         }
-        for &style_id in other.styles.keys() {
-            if !self.styles.contains_key(&style_id) {
-                changed.push(style_id);
-            }
-        }
-        changed.sort_unstable();
-        changed
     }
+
+    /// Whether a side-table replacement must drop every cached flags-override style
+    /// slot (true for any UST1-involved change: the row mapping is per-style ref based).
+    pub(crate) fn invalidates_all_styles(&self, other: &V2SideTables) -> bool {
+        self != other && (self.is_ust1() || other.is_ust1())
+    }
+
+    /// Validate the layout style table against a decoded UST1 side table:
+    /// the flat style table must be a whole number of 128-word layout strides and
+    /// every non-zero side-table ref word (108..119) must point inside its UST1 table.
+    /// Non-UST1 side tables accept any style table (legacy AIRS path keyed by style_id).
+    pub(crate) fn validate_ust1_refs(
+        &self,
+        flat_style_words: &[u32],
+    ) -> Result<(), SideTableError> {
+        let V2SideTables::Ust1(side) = self else {
+            return Ok(());
+        };
+        if flat_style_words.len() % TYPED_STYLE_STRIDE_WORDS != 0 {
+            return Err(SideTableError::LayoutStrideMismatch);
+        }
+        let tables = &side.document.tables;
+        for words in flat_style_words.chunks_exact(TYPED_STYLE_STRIDE_WORDS) {
+            for kind in Ust1TableKind::ALL {
+                let word_index = kind.ref_word() as usize;
+                let row_ref = words[word_index];
+                if row_ref == 0 {
+                    continue;
+                }
+                let row_count = tables.row_count(kind) as u32;
+                if row_ref > row_count {
+                    return Err(SideTableError::RefOutOfRange(word_index as u32));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the full layout side style for a style record (AIRS: keyed by
+    /// `style_id`; UST1: via the record's ref words).
+    pub(crate) fn side_style_for_words(
+        &self,
+        style_id: u32,
+        words: &[u32],
+    ) -> Option<V2SideStyle> {
+        match self {
+            V2SideTables::Airs(styles) => styles.get(&style_id).cloned(),
+            V2SideTables::Ust1(side) => ust1_side_style(&side.document, words),
+        }
+    }
+
+    /// Effective side `transform_pct_flags` fallback (rev1 word 125 is checked by callers first).
+    pub(crate) fn transform_pct_flags_for_words(&self, style_id: u32, words: &[u32]) -> u32 {
+        match self {
+            V2SideTables::Airs(styles) => styles
+                .get(&style_id)
+                .map(|style| style.transform_pct_flags)
+                .unwrap_or(0),
+            V2SideTables::Ust1(side) => ust1_transform_row(&side.document, words)
+                .map(ust1_transform_pct_flags)
+                .unwrap_or(0),
+        }
+    }
+
+    /// Side `text-overflow` fallback mode (rev1 word 121 is checked by callers first).
+    pub(crate) fn text_overflow_for_words(
+        &self,
+        style_id: u32,
+        words: &[u32],
+    ) -> Option<&'static str> {
+        match self {
+            V2SideTables::Airs(styles) => {
+                styles.get(&style_id).and_then(|style| style.text_overflow)
+            }
+            // UST1 has no text-overflow field: the mode lives in StyleRecord rev1 word 121.
+            V2SideTables::Ust1(_) => None,
+        }
+    }
+
+    /// Host-measured ellipsis advance hint (AIRS field 18). UST1 carries no ellipsis
+    /// advance slot (D-5); the kernel falls back to the FontAsset U+2026 advance.
+    pub(crate) fn ellipsis_advance_for_words(
+        &self,
+        style_id: u32,
+        words: &[u32],
+    ) -> Option<f32> {
+        match self {
+            V2SideTables::Airs(styles) => {
+                styles.get(&style_id).and_then(|style| style.ellipsis_advance)
+            }
+            V2SideTables::Ust1(_) => None,
+        }
+    }
+
+    /// `abi-v2` CSS `word-spacing` px (AIRS field 21 only; UST1 has no slot).
+    #[cfg(feature = "abi-v2")]
+    pub(crate) fn word_spacing_px_for_words(&self, style_id: u32, words: &[u32]) -> Option<f32> {
+        match self {
+            V2SideTables::Airs(styles) => {
+                styles.get(&style_id).and_then(|style| style.word_spacing_px)
+            }
+            V2SideTables::Ust1(_) => None,
+        }
+    }
+
+    /// `abi-v2` tabular-numeric predicate (AIRS field 22 or UST1 textExtras row).
+    #[cfg(feature = "abi-v2")]
+    pub(crate) fn tabular_numeric_for_words(&self, style_id: u32, words: &[u32]) -> bool {
+        match self {
+            V2SideTables::Airs(styles) => styles
+                .get(&style_id)
+                .is_some_and(V2SideStyle::tabular_numeric),
+            V2SideTables::Ust1(side) => {
+                let mask = ust1_text_extras_row(&side.document, words)
+                    .map(|row| row.font_variant_numeric_mask)
+                    .unwrap_or(0);
+                mask & FONT_VARIANT_NUMERIC_TABULAR != 0
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UST1 stream decode + StyleRecord ref-word resolution
+// ---------------------------------------------------------------------------
+
+fn map_ust1_error(error: audit_ust1::Ust1Error) -> SideTableError {
+    use audit_ust1::Ust1Error;
+    match error {
+        Ust1Error::UnsupportedVersion(_)
+        | Ust1Error::UnsupportedSchemaRev(_)
+        | Ust1Error::UnsupportedStyleSchemaRev(_)
+        | Ust1Error::UnsupportedTableVersion { .. } => SideTableError::Ust1UnsupportedVersion,
+        Ust1Error::EmptyStream
+        | Ust1Error::UnalignedLength(_)
+        | Ust1Error::TruncatedHeader
+        | Ust1Error::TruncatedTableDirectory
+        | Ust1Error::Truncated { .. }
+        | Ust1Error::TotalWordsMismatch { .. }
+        | Ust1Error::WordCountOverflow { .. }
+        | Ust1Error::RowCountOverflow { .. }
+        | Ust1Error::StringPoolSizeMismatch { .. }
+        | Ust1Error::StringCountMismatch { .. } => SideTableError::Ust1Truncated,
+        _ => SideTableError::Ust1Invalid,
+    }
+}
+
+fn hash_raw_words(words: &[u32]) -> u64 {
+    let mut hash = SIDE_HASH_OFFSET;
+    side_hash_u32(&mut hash, words.len() as u32);
+    for &word in words {
+        side_hash_u32(&mut hash, word);
+    }
+    hash
+}
+
+fn decode_ust1_words(words: &[u32]) -> Result<V2SideTables, SideTableError> {
+    if words.len() > audit_ust1::UST1_MAX_WORDS {
+        return Err(SideTableError::Ust1Truncated);
+    }
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &word in words {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    let document = audit_ust1::decode(&bytes).map_err(map_ust1_error)?;
+    let state_hash = hash_raw_words(words);
+    Ok(V2SideTables::Ust1(Ust1LayoutSide {
+        document,
+        state_hash,
+    }))
+}
+
+/// Ref word indices in a 128-word StyleRecord v2 (mirror `crate::style`).
+const REF_WORD_TRANSFORMS: usize = 110;
+const REF_WORD_GRID_TRACKS: usize = 115;
+const REF_WORD_TEXT_EXTRAS: usize = 117;
+const REF_WORD_TABLE_STYLES: usize = 118;
+
+/// UST1 `gridTracks` axis enum (`SIDE_V2_GRID_AXIS`: 1 columns, 2 rows, 3 both).
+const UST1_GRID_AXIS_COLUMNS: u32 = 1;
+const UST1_GRID_AXIS_ROWS: u32 = 2;
+const UST1_GRID_AXIS_BOTH: u32 = 3;
+
+fn ust1_ref_row<'a, T>(rows: &'a [T], words: &[u32], word: usize) -> Option<&'a T> {
+    let row_ref = words.get(word).copied().unwrap_or(0);
+    if row_ref == 0 {
+        return None;
+    }
+    rows.get((row_ref - 1) as usize)
+}
+
+fn ust1_transform_row<'a>(doc: &'a Ust1Document, words: &[u32]) -> Option<&'a Ust1TransformRow> {
+    ust1_ref_row(&doc.tables.transforms, words, REF_WORD_TRANSFORMS)
+}
+
+fn ust1_grid_row<'a>(doc: &'a Ust1Document, words: &[u32]) -> Option<&'a Ust1GridTracksRow> {
+    ust1_ref_row(&doc.tables.grid_tracks, words, REF_WORD_GRID_TRACKS)
+}
+
+fn ust1_text_extras_row<'a>(
+    doc: &'a Ust1Document,
+    words: &[u32],
+) -> Option<&'a Ust1TextExtrasRow> {
+    ust1_ref_row(&doc.tables.text_extras, words, REF_WORD_TEXT_EXTRAS)
+}
+
+fn ust1_table_styles_row<'a>(
+    doc: &'a Ust1Document,
+    words: &[u32],
+) -> Option<&'a Ust1TableStylesRow> {
+    ust1_ref_row(&doc.tables.table_styles, words, REF_WORD_TABLE_STYLES)
+}
+
+/// Translate percent translate coefficients of a UST1 transforms row into the
+/// `TRANSFORM_PCT_*` flag subset (mirrors the JS `sideTransformPctFlagsFromV2Row`).
+fn ust1_transform_pct_flags(row: &Ust1TransformRow) -> u32 {
+    let mut flags = 0u32;
+    if row.translate_percent_x != 0.0 || row.translate_percent_cross_x != 0.0 {
+        flags |= TRANSFORM_PCT_TRANSLATE_X;
+    }
+    if row.translate_percent_y != 0.0 || row.translate_percent_cross_y != 0.0 {
+        flags |= TRANSFORM_PCT_TRANSLATE_Y;
+    }
+    flags & TRANSFORM_PCT_MASK
+}
+
+fn ust1_unit_suffix(unit: u32) -> Option<&'static str> {
+    match unit {
+        SIDE_UNIT_PX => Some("px"),
+        SIDE_UNIT_PERCENT => Some("%"),
+        SIDE_UNIT_EM => Some("em"),
+        SIDE_UNIT_REM => Some("rem"),
+        SIDE_UNIT_VW => Some("vw"),
+        SIDE_UNIT_VH => Some("vh"),
+        _ => None,
+    }
+}
+
+fn push_ust1_f32(out: &mut String, value: f32) {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    let _ = write!(out, "{}", normalized);
+}
+
+/// Render a UST1 `TrackNode` as the same canonical track text the AIRS decoder
+/// produces, so the layout engine sees identical raw CSS strings on both paths.
+fn write_ust1_track_node(
+    doc: &Ust1Document,
+    node: &Ust1TrackNode,
+    out: &mut String,
+    depth: usize,
+    budget: &mut usize,
+) -> bool {
+    if depth > SIDE_MAX_TRACK_DEPTH || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    match node.kind {
+        SIDE_TRACK_KIND_AUTO => out.push_str("auto"),
+        SIDE_TRACK_KIND_MIN_CONTENT => out.push_str("min-content"),
+        SIDE_TRACK_KIND_MAX_CONTENT => out.push_str("max-content"),
+        SIDE_TRACK_KIND_LENGTH => {
+            if !node.value.is_finite() {
+                return false;
+            }
+            push_ust1_f32(out, node.value);
+            out.push_str(ust1_unit_suffix(node.unit).unwrap_or("px"));
+        }
+        SIDE_TRACK_KIND_FR => {
+            if !node.value.is_finite() {
+                return false;
+            }
+            push_ust1_f32(out, node.value);
+            out.push_str("fr");
+        }
+        SIDE_TRACK_KIND_MINMAX => {
+            out.push_str("minmax(");
+            let Some(min) = node.min.as_deref() else {
+                return false;
+            };
+            if !write_ust1_track_node(doc, min, out, depth + 1, budget) {
+                return false;
+            }
+            out.push_str(", ");
+            let Some(max) = node.max.as_deref() else {
+                return false;
+            };
+            if !write_ust1_track_node(doc, max, out, depth + 1, budget) {
+                return false;
+            }
+            out.push(')');
+        }
+        SIDE_TRACK_KIND_FIT_CONTENT => {
+            out.push_str("fit-content(");
+            let Some(value) = node.fit_value.as_deref() else {
+                return false;
+            };
+            if !write_ust1_track_node(doc, value, out, depth + 1, budget) {
+                return false;
+            }
+            out.push(')');
+        }
+        SIDE_TRACK_KIND_REPEAT => {
+            match node.count_kind {
+                SIDE_REPEAT_INTEGER => {
+                    let _ = write!(out, "repeat({}, ", node.count);
+                }
+                SIDE_REPEAT_AUTO_FILL => out.push_str("repeat(auto-fill, "),
+                SIDE_REPEAT_AUTO_FIT => out.push_str("repeat(auto-fit, "),
+                _ => return false,
+            }
+            if node.tracks.len() > SIDE_MAX_TRACK_NODES {
+                return false;
+            }
+            for (index, child) in node.tracks.iter().enumerate() {
+                if index > 0 {
+                    out.push(' ');
+                }
+                if !write_ust1_track_node(doc, child, out, depth + 1, budget) {
+                    return false;
+                }
+            }
+            out.push(')');
+        }
+        SIDE_TRACK_KIND_LINE_NAMES => {
+            if node.name_ids.len() > SIDE_MAX_TRACK_NODES {
+                return false;
+            }
+            out.push('[');
+            for (index, &name_id) in node.name_ids.iter().enumerate() {
+                let Some(name) = doc.string_id(name_id) else {
+                    return false;
+                };
+                if index > 0 {
+                    out.push(' ');
+                }
+                out.push_str(name);
+            }
+            out.push(']');
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn ust1_track_list_text(doc: &Ust1Document, tracks: &[Ust1TrackNode]) -> Option<String> {
+    if tracks.len() > SIDE_MAX_TRACK_NODES {
+        return None;
+    }
+    let mut out = String::new();
+    let mut budget = SIDE_MAX_TRACK_NODES;
+    for (index, node) in tracks.iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        if !write_ust1_track_node(doc, node, &mut out, 0, &mut budget) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn ust1_grid_line_text(doc: &Ust1Document, line: &Ust1GridLine) -> Option<String> {
+    let nth = line.value as i32;
+    let render_name = |name: &str, span: bool| -> String {
+        let mut out = String::new();
+        if span {
+            out.push_str("span ");
+        }
+        out.push_str(name);
+        if nth != 1 {
+            let _ = write!(out, " {}", nth);
+        }
+        out
+    };
+    match line.kind {
+        SIDE_LINE_AUTO => None,
+        SIDE_LINE_INTEGER => Some(format!("{}", nth)),
+        SIDE_LINE_SPAN => Some(format!("span {}", (line.value as i32).max(1))),
+        SIDE_LINE_NAME => Some(render_name(doc.string_id(line.name)?, false)),
+        SIDE_LINE_SPAN_NAME => Some(render_name(doc.string_id(line.name)?, true)),
+        _ => None,
+    }
+}
+
+fn ust1_auto_flow_text(bits: u32) -> Option<String> {
+    const ROW: u32 = 1 << 0;
+    const COLUMN: u32 = 1 << 1;
+    const DENSE: u32 = 1 << 2;
+    if bits == 0 || bits & !(ROW | COLUMN | DENSE) != 0 {
+        return None;
+    }
+    if bits & ROW != 0 && bits & COLUMN != 0 {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str(if bits & COLUMN != 0 { "column" } else { "row" });
+    if bits & DENSE != 0 {
+        out.push_str(" dense");
+    }
+    Some(out)
+}
+
+fn ust1_grid_side(doc: &Ust1Document, row: &Ust1GridTracksRow) -> Option<V2GridSide> {
+    let (columns, rows): (&[Ust1TrackNode], &[Ust1TrackNode]) = match row.axis {
+        UST1_GRID_AXIS_COLUMNS => (&row.tracks, &[]),
+        UST1_GRID_AXIS_ROWS => (&[], &row.tracks),
+        UST1_GRID_AXIS_BOTH => (&row.column_tracks, &row.row_tracks),
+        _ => return None,
+    };
+    let mut grid = V2GridSide::default();
+    if !columns.is_empty() {
+        grid.template_columns = Some(ust1_track_list_text(doc, columns)?);
+    }
+    if !rows.is_empty() {
+        grid.template_rows = Some(ust1_track_list_text(doc, rows)?);
+    }
+    if !row.auto_columns.is_empty() {
+        grid.auto_columns = Some(ust1_track_list_text(doc, &row.auto_columns)?);
+    }
+    if !row.auto_rows.is_empty() {
+        grid.auto_rows = Some(ust1_track_list_text(doc, &row.auto_rows)?);
+    }
+    if let Some(flow) = ust1_auto_flow_text(row.auto_flow) {
+        grid.auto_flow = Some(flow);
+    }
+    grid.column_start = ust1_grid_line_text(doc, &row.column_start);
+    grid.column_end = ust1_grid_line_text(doc, &row.column_end);
+    grid.row_start = ust1_grid_line_text(doc, &row.row_start);
+    grid.row_end = ust1_grid_line_text(doc, &row.row_end);
+    Some(grid)
+}
+
+fn ust1_length_text(len: &Ust1Length) -> Option<String> {
+    if len.unit == 0 || !len.value.is_finite() || len.value < 0.0 {
+        return None;
+    }
+    let mut out = String::new();
+    push_ust1_f32(&mut out, len.value);
+    out.push_str(ust1_unit_suffix(len.unit)?);
+    Some(out)
+}
+
+fn ust1_border_spacing_text(row: &Ust1TableStylesRow) -> Result<Option<String>, ()> {
+    if row.border_spacing_count == 0 || row.border_spacing_x.unit == 0 {
+        return Ok(None);
+    }
+    let x = ust1_length_text(&row.border_spacing_x).ok_or(())?;
+    if row.border_spacing_count >= 2 && row.border_spacing_y.unit != 0 {
+        let y = ust1_length_text(&row.border_spacing_y).ok_or(())?;
+        Ok(Some(format!("{x} {y}")))
+    } else {
+        Ok(Some(x))
+    }
+}
+
+fn ust1_table_side(row: &Ust1TableStylesRow) -> Option<V2TableSide> {
+    let table_layout = match row.table_layout {
+        0 => None,
+        1 => Some("auto"),
+        2 => Some("fixed"),
+        _ => return None,
+    };
+    let border_collapse = match row.border_collapse {
+        0 => None,
+        1 => Some("separate"),
+        2 => Some("collapse"),
+        _ => return None,
+    };
+    let caption_side = match row.caption_side {
+        0 => None,
+        1 => Some("top"),
+        2 => Some("bottom"),
+        3 => Some("left"),
+        4 => Some("right"),
+        _ => return None,
+    };
+    let empty_cells = match row.empty_cells {
+        0 => None,
+        1 => Some("show"),
+        2 => Some("hide"),
+        _ => return None,
+    };
+    let border_spacing = ust1_border_spacing_text(row).ok()?;
+    Some(V2TableSide {
+        table_layout,
+        border_collapse,
+        border_spacing,
+        caption_side,
+        empty_cells,
+    })
+}
+
+fn ust1_side_style(doc: &Ust1Document, words: &[u32]) -> Option<V2SideStyle> {
+    let mut style = V2SideStyle::default();
+    if let Some(row) = ust1_transform_row(doc, words) {
+        style.transform_pct_flags = ust1_transform_pct_flags(row);
+    }
+    if let Some(row) = ust1_grid_row(doc, words) {
+        style.grid = ust1_grid_side(doc, row)?;
+    }
+    if let Some(row) = ust1_table_styles_row(doc, words) {
+        style.table = ust1_table_side(row)?;
+    }
+    #[cfg(feature = "abi-v2")]
+    if let Some(row) = ust1_text_extras_row(doc, words) {
+        if row.font_variant_numeric_mask != 0 {
+            style.font_variant_numeric_mask = Some(row.font_variant_numeric_mask);
+        }
+    }
+    Some(style)
 }
 
 const SIDE_HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -894,7 +1501,24 @@ fn parse_field(style: &mut V2SideStyle, field_id: u32, payload: &[u32]) -> Resul
 }
 
 /// Parse and validate an `air_layout_set_side_tables` word stream. Empty input clears the table.
+///
+/// Two wire formats are accepted:
+/// - UST1 (magic `"UST1"` 0x3154_5355): the canonical 12-table + string-pool side-table
+///   stream (`audit_ust1::decode`, strict fail-closed: version/schema, length, checksum,
+///   directory, refs, canonical rules); rows are resolved per StyleRecord v2 ref words.
+/// - Legacy AIRS (magic `"AIRS"` 0x4149_5253): the u32 field stream keyed by `style_id`,
+///   kept for legacy tests only.
 pub(crate) fn parse_side_tables_words(words: &[u32]) -> Result<V2SideTables, SideTableError> {
+    if words.is_empty() {
+        return Ok(V2SideTables::default());
+    }
+    if words[0] == SIDE_TABLE_UST1_MAGIC {
+        return decode_ust1_words(words);
+    }
+    parse_airs_words(words)
+}
+
+fn parse_airs_words(words: &[u32]) -> Result<V2SideTables, SideTableError> {
     if words.is_empty() {
         return Ok(V2SideTables::default());
     }
@@ -944,7 +1568,7 @@ pub(crate) fn parse_side_tables_words(words: &[u32]) -> Result<V2SideTables, Sid
     if cur.remaining() != 0 {
         return Err(SideTableError::TrailingWords);
     }
-    Ok(V2SideTables { styles })
+    Ok(V2SideTables::Airs(styles))
 }
 
 #[cfg(test)]
@@ -1290,6 +1914,249 @@ mod tests {
         assert_eq!(tables_a.changed_style_ids(&tables_a), Vec::<u32>::new());
         assert_eq!(tables_a.changed_style_ids(&tables_empty), vec![1, 4]);
         assert_eq!(tables_empty.changed_style_ids(&tables_b), vec![1, 4, 7]);
+    }
+
+    // ---- UST1 side-table stream (canonical wire format) ----
+
+    fn ust1_track_len(unit: u32, value: f32) -> Ust1TrackNode {
+        Ust1TrackNode {
+            kind: 2,
+            unit,
+            value,
+            ..Ust1TrackNode::simple(2)
+        }
+    }
+
+    fn ust1_track_fr(value: f32) -> Ust1TrackNode {
+        Ust1TrackNode {
+            value,
+            ..Ust1TrackNode::simple(3)
+        }
+    }
+
+    fn ust1_sample_document() -> Ust1Document {
+        use audit_ust1::SideTables as Ust1SideTables;
+        let mut minmax = Ust1TrackNode::simple(6);
+        minmax.min = Some(Box::new(ust1_track_len(SIDE_UNIT_PX, 50.0)));
+        minmax.max = Some(Box::new(ust1_track_fr(1.0)));
+        let mut repeat = Ust1TrackNode::simple(8);
+        repeat.count_kind = SIDE_REPEAT_INTEGER;
+        repeat.count = 2;
+        repeat.tracks = vec![minmax];
+        let mut line_names = Ust1TrackNode::simple(9);
+        line_names.name_ids = vec![1];
+        let grid_row = Ust1GridTracksRow {
+            axis: 1,
+            tracks: vec![
+                repeat,
+                ust1_track_len(SIDE_UNIT_PERCENT, 10.0),
+                line_names,
+                Ust1TrackNode::simple(1),
+            ],
+            auto_flow: 2 | 4,
+            column_start: Ust1GridLine {
+                kind: SIDE_LINE_INTEGER,
+                value: 2,
+                name: 0,
+            },
+            column_end: Ust1GridLine {
+                kind: SIDE_LINE_SPAN,
+                value: 2,
+                name: 0,
+            },
+            row_start: Ust1GridLine {
+                kind: SIDE_LINE_NAME,
+                value: 1,
+                name: 1,
+            },
+            row_end: Ust1GridLine {
+                kind: SIDE_LINE_SPAN_NAME,
+                value: 2,
+                name: 1,
+            },
+            grid_flags: 1,
+            auto_columns: vec![Ust1TrackNode::simple(1)],
+            ..Ust1GridTracksRow::default()
+        };
+        let table_row = Ust1TableStylesRow {
+            table_layout: 2,
+            border_collapse: 2,
+            border_spacing_x: Ust1Length::new(SIDE_UNIT_PX, 5.0, 0.0),
+            border_spacing_y: Ust1Length::new(SIDE_UNIT_PX, 3.0, 0.0),
+            border_spacing_count: 2,
+            caption_side: 2,
+            empty_cells: 2,
+        };
+        let transform_row = Ust1TransformRow {
+            matrix: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            translate_percent_x: 10.0,
+            ..Ust1TransformRow::default()
+        };
+        Ust1Document {
+            style_count: 0,
+            strings: vec!["main".to_string()],
+            tables: Ust1SideTables {
+                grid_tracks: vec![grid_row],
+                table_styles: vec![table_row],
+                transforms: vec![transform_row],
+                ..Ust1SideTables::default()
+            },
+        }
+    }
+
+    fn ust1_words_from_doc(doc: &Ust1Document, canonical: bool) -> Vec<u32> {
+        let bytes = if canonical {
+            audit_ust1::encode_canonical(doc).expect("canonical encode")
+        } else {
+            audit_ust1::encode(doc).expect("encode")
+        };
+        assert_eq!(bytes.len() % 4, 0);
+        bytes
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+            .collect()
+    }
+
+    fn style_words_with_refs(transform: u32, grid: u32, table: u32) -> Vec<u32> {
+        let mut words = vec![0u32; TYPED_STYLE_STRIDE_WORDS];
+        words[REF_WORD_TRANSFORMS] = transform;
+        words[REF_WORD_GRID_TRACKS] = grid;
+        words[REF_WORD_TABLE_STYLES] = table;
+        words
+    }
+
+    #[test]
+    fn ust1_stream_resolves_grid_table_and_transform_side_fields_by_ref_words() {
+        let doc = ust1_sample_document();
+        for canonical in [false, true] {
+            let words = ust1_words_from_doc(&doc, canonical);
+            assert_eq!(words[0], SIDE_TABLE_UST1_MAGIC);
+            let tables = parse_side_tables_words(&words).expect("UST1 stream decodes");
+            assert!(tables.is_ust1());
+            assert_eq!(tables.len(), 3);
+            assert!(tables.validate_ust1_refs(&style_words_with_refs(1, 1, 1)).is_ok());
+
+            let style = tables
+                .side_style_for_words(0, &style_words_with_refs(1, 1, 1))
+                .expect("side style resolves through ref words");
+            assert_eq!(
+                style.grid.template_columns.as_deref(),
+                Some("repeat(2, minmax(50px, 1fr)) 10% [main] auto")
+            );
+            assert_eq!(style.grid.auto_columns.as_deref(), Some("auto"));
+            assert_eq!(style.grid.auto_flow.as_deref(), Some("column dense"));
+            assert_eq!(style.grid.column_start.as_deref(), Some("2"));
+            assert_eq!(style.grid.column_end.as_deref(), Some("span 2"));
+            assert_eq!(style.grid.row_start.as_deref(), Some("main"));
+            assert_eq!(style.grid.row_end.as_deref(), Some("span main 2"));
+            assert_eq!(style.table.table_layout, Some("fixed"));
+            assert_eq!(style.table.border_collapse, Some("collapse"));
+            assert_eq!(style.table.border_spacing.as_deref(), Some("5px 3px"));
+            assert_eq!(style.table.caption_side, Some("bottom"));
+            assert_eq!(style.table.empty_cells, Some("hide"));
+            assert_eq!(style.transform_pct_flags, TRANSFORM_PCT_TRANSLATE_X);
+            assert_eq!(
+                tables.transform_pct_flags_for_words(0, &style_words_with_refs(1, 1, 1)),
+                TRANSFORM_PCT_TRANSLATE_X
+            );
+            // rev1-only fields stay unset on the UST1 side style (rev1 words carry them).
+            assert_eq!(style.display_override, None);
+            assert_eq!(style.text_overflow, None);
+            assert_eq!(style.ellipsis_advance, None);
+            assert_eq!(style.vertical_align, None);
+            // No ref words: no side overrides.
+            let empty = tables
+                .side_style_for_words(0, &style_words_with_refs(0, 0, 0))
+                .expect("empty refs resolve to default side style");
+            assert_eq!(empty, V2SideStyle::default());
+            assert_eq!(tables.transform_pct_flags_for_words(0, &style_words_with_refs(0, 0, 0)), 0);
+            assert_ne!(tables.state_hash(), V2SideTables::default().state_hash());
+        }
+        // Canonical and insertion-order streams decode to equal content.
+        let canonical = parse_side_tables_words(&ust1_words_from_doc(&doc, true)).unwrap();
+        let ordered = parse_side_tables_words(&ust1_words_from_doc(&doc, false)).unwrap();
+        assert_eq!(canonical, ordered);
+        // UST1 changes invalidate all cached override styles.
+        assert!(ordered.invalidates_all_styles(&V2SideTables::default()));
+        assert!(!ordered.invalidates_all_styles(&ordered));
+        assert_eq!(ordered.changed_style_ids(&V2SideTables::default()), Vec::<u32>::new());
+        // Empty input still clears.
+        assert_eq!(parse_side_tables_words(&[]).unwrap(), V2SideTables::default());
+    }
+
+    #[test]
+    fn ust1_stream_rejects_unknown_versions_truncation_refs_and_stride_fail_closed() {
+        let doc = ust1_sample_document();
+        let words = ust1_words_from_doc(&doc, false);
+
+        // Unknown/newer version and schema revisions.
+        let mut newer_version = words.clone();
+        newer_version[1] = 2;
+        assert_eq!(
+            parse_side_tables_words(&newer_version),
+            Err(SideTableError::Ust1UnsupportedVersion)
+        );
+        let mut newer_schema = words.clone();
+        newer_schema[2] = 9;
+        assert_eq!(
+            parse_side_tables_words(&newer_schema),
+            Err(SideTableError::Ust1UnsupportedVersion)
+        );
+        let mut newer_style_schema = words.clone();
+        newer_style_schema[3] = 9;
+        assert_eq!(
+            parse_side_tables_words(&newer_style_schema),
+            Err(SideTableError::Ust1UnsupportedVersion)
+        );
+
+        // Truncation: short header, word-aligned prefix, word count mismatch.
+        assert_eq!(
+            parse_side_tables_words(&words[..4]),
+            Err(SideTableError::Ust1Truncated)
+        );
+        assert_eq!(
+            parse_side_tables_words(&words[..words.len() - 1]),
+            Err(SideTableError::Ust1Truncated)
+        );
+        assert_eq!(
+            parse_side_tables_words(&words[..90]),
+            Err(SideTableError::Ust1Truncated)
+        );
+
+        // Corrupted checksum / body fails closed as invalid.
+        let mut bad_checksum = words.clone();
+        bad_checksum[14] ^= 1;
+        assert_eq!(
+            parse_side_tables_words(&bad_checksum),
+            Err(SideTableError::Ust1Invalid)
+        );
+        let mut bad_magic_tail = words.clone();
+        bad_magic_tail[0] = 0xdead_beef;
+        assert_eq!(parse_side_tables_words(&bad_magic_tail), Err(SideTableError::BadMagic));
+
+        // Out-of-range refs: style records point past the UST1 table row counts.
+        let tables = parse_side_tables_words(&words).unwrap();
+        assert_eq!(
+            tables.validate_ust1_refs(&style_words_with_refs(2, 1, 1)),
+            Err(SideTableError::RefOutOfRange(REF_WORD_TRANSFORMS as u32))
+        );
+        assert_eq!(
+            tables.validate_ust1_refs(&style_words_with_refs(1, 2, 1)),
+            Err(SideTableError::RefOutOfRange(REF_WORD_GRID_TRACKS as u32))
+        );
+        assert_eq!(
+            tables.validate_ust1_refs(&style_words_with_refs(1, 1, 2)),
+            Err(SideTableError::RefOutOfRange(REF_WORD_TABLE_STYLES as u32))
+        );
+        // Layout stride mismatch: flat style words not a multiple of 128.
+        let mut odd = style_words_with_refs(1, 1, 1);
+        odd.pop();
+        assert_eq!(
+            tables.validate_ust1_refs(&odd),
+            Err(SideTableError::LayoutStrideMismatch)
+        );
+        // AIRS side tables are keyed by style_id and impose no ref validation.
+        assert!(V2SideTables::default().validate_ust1_refs(&odd).is_ok());
     }
 }
 

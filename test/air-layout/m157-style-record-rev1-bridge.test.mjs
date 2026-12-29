@@ -173,11 +173,20 @@ test('M157 bridge: rev1 displayOverride table-row drives a block child into a ta
   assert.ok(Math.abs(w2 - (80 * 200) / 180) < 1e-3, `cell2 auto width ${w2}`);
 });
 
-test('M157 bridge: rev1 transformPctFlags nonzero wins over the AIRS fallback; zero falls back', () => {
-  const rows = [
-    { matrix: [1, 0, 0, 1, 0, 0], translatePercentX: 10 }, // AIRS fallback computes bit0
-    { matrix: [1, 0, 0, 1, 0, 0], translatePercentX: 10 },
-  ];
+test('M157 bridge: rev1 transformPctFlags nonzero wins over the UST1 transforms row fallback; zero falls back', () => {
+  const fullRow = (extra = {}) => ({
+    matrix: [1, 0, 0, 1, 0, 0],
+    originX: { unit: 0, value: 0 },
+    originY: { unit: 0, value: 0 },
+    originZ: { unit: 0, value: 0 },
+    translatePercentX: 10,
+    translatePercentY: 0,
+    translatePercentCrossX: 0,
+    translatePercentCrossY: 0,
+    perspective: { unit: 0, value: 0 },
+    ...extra,
+  });
+  const rows = [fullRow(), fullRow({ translatePercentX: 20 })];
   const mk = (rev1Flags) => {
     const words = rev1Flags === null
       ? encodeStyleRecordV2({ display: 'block', width: 20, height: 10 })

@@ -26,8 +26,12 @@
  *     the canonical input; cells the record cannot carry yet (vertical-align /
  *     aspect-ratio / order / flex align) consult the side-channel hooks only
  *     while the corresponding word is unset. Typed StyleRecord v2 side tables
- *     are consumed where layout needs them (tableStyles ref word 118, and the
- *     transforms ref word 110 when no legacy transform table is supplied).
+ *     are consumed through the canonical UST1 side-table stream
+ *     (`air_layout_set_side_tables`): resolver-emitted rows are forwarded 1:1
+ *     (ref words 110 transforms / 115 gridTracks / 117 textExtras / 118
+ *     tableStyles, ...), hook-only rows are synthesized into the same stream,
+ *     and rev1 words 120..125 carry display-override / text-overflow /
+ *     numeric vertical-align / transform-pct flags.
  *     Text nodes inherit the parent element's resolved v2 words directly. Nodes
  *     without a v2 record (raw v1 records in tests/tools) are converted field
  *     by field from the 80-word StyleRecord v1 plus the same side-channel hooks
@@ -104,10 +108,15 @@ import {
 } from '../air-contracts/style-record-v2.mjs';
 import { resolveTransformPercentMatrix } from '../air-style/resolver.mjs';
 import { evaluateCalc } from '../air-style/values.mjs';
+import { getStyleRecordV2Interner } from '../air-style/style-record-v2-emit.mjs';
+import { encodeUst1 } from '../air-contracts/ust1-codec.mjs';
 import {
   SIDE_V2_BORDER_COLLAPSE,
   SIDE_V2_CAPTION_SIDE,
   SIDE_V2_EMPTY_CELLS,
+  SIDE_V2_GRID_AXIS,
+  SIDE_V2_GRID_REPEAT_KIND,
+  SIDE_V2_GRID_TRACK_KIND,
   SIDE_V2_TABLE_LAYOUT,
   SIDE_V2_UNIT as V2_SIDE_UNIT,
 } from '../air-contracts/style-side-tables-core.mjs';
@@ -1064,13 +1073,13 @@ function readV2Words(record) {
   }
 }
 
-// Rev1 word-121 / word-122-123 readers for the AIRS side producers below.
-// The kernel gives rev1 words precedence over the AIRS fallback fields
+// Rev1 word-121 / word-122-123 readers for the side-channel producers below.
+// The kernel gives rev1 words precedence over the side-table fallback fields
 // (M142), so the JS producers must consult them first: a rev1 clip must
-// suppress a hook-declared ellipsis field, and a rev1 numeric
-// vertical-align must win over the legacy keyword capture. Words are the
-// already-validated consumer copies (`meta[row].words`); rev0 rows read
-// all-zero here and keep today's channel behavior untouched.
+// suppress a hook-declared ellipsis, and a rev1 numeric vertical-align must
+// win over the legacy keyword capture. Words are the already-validated
+// consumer copies (`meta[row].words`); rev0 rows read all-zero here and keep
+// today's channel behavior untouched.
 function rev1TextOverflowMode(words) {
   if (!words) return null;
   const code = (words[121] >>> 0);
@@ -2641,35 +2650,28 @@ function rectObj(x, y, w, h) {
 }
 
 // ---------------------------------------------------------------------------
-// ABI v2 side tables (`air_layout_set_side_tables`): word-stream encoder
+// ABI v2 side tables (`air_layout_set_side_tables`): UST1 canonical encoder
 // ---------------------------------------------------------------------------
+// The layout kernel consumes the canonical UST1 side-table stream (12 typed
+// side tables + one UTF-8 string pool, `crates/audit-ust1` wire format) via
+// `air_layout_set_side_tables`. Rows are addressed by StyleRecord v2 side-table
+// ref words (110 transforms, 115 gridTracks, 117 textExtras, 118 tableStyles,
+// ...). Resolver-emitted rows (`getStyleRecordV2SideTables()` + its interner
+// pools) are forwarded 1:1 (same row order -> same 1-based ref ids); rows only
+// reachable from legacy side-channel hooks are synthesized and appended, and
+// the consumer style-word copy receives the new ref word. There is no AIRS
+// fallback in the production path.
 
-const SIDE_TABLE_MAGIC = 0x41495253;
-const SIDE_TABLE_VERSION = 1;
-const SIDE_FIELD = Object.freeze({
-  DISPLAY: 1,
-  GRID_TEMPLATE_COLUMNS: 2,
-  GRID_TEMPLATE_ROWS: 3,
-  GRID_AUTO_COLUMNS: 4,
-  GRID_AUTO_ROWS: 5,
-  GRID_AUTO_FLOW: 6,
-  GRID_COLUMN_START: 7,
-  GRID_COLUMN_END: 8,
-  GRID_ROW_START: 9,
-  GRID_ROW_END: 10,
-  GRID_TEMPLATE_AREAS: 11,
-  GRID_AREA: 12,
-  TABLE_LAYOUT: 13,
-  BORDER_COLLAPSE: 14,
-  BORDER_SPACING: 15,
-  CAPTION_SIDE: 16,
-  EMPTY_CELLS: 17,
-  TEXT_OVERFLOW: 18,
-  TRANSFORM_PCT_FLAGS: 19,
-  VERTICAL_ALIGN: 20,
+const UST1_SIDE_TABLES = Object.freeze([
+  'gradients', 'shadows', 'transforms', 'clipShapes', 'filters', 'backdropFilters',
+  'backgroundLayers', 'gridTracks', 'animations', 'textExtras', 'tableStyles', 'images',
+]);
+const V2_REF_WORD = Object.freeze({
+  TRANSFORMS: 110,
+  GRID_TRACKS: 115,
+  TEXT_EXTRAS: 117,
+  TABLE_STYLES: 118,
 });
-const SIDE_TEXT_OVERFLOW_CLIP = 1;
-const SIDE_TEXT_OVERFLOW_ELLIPSIS = 2;
 const SIDE_TRANSFORM_PCT_TRANSLATE_X = 1 << 0;
 const SIDE_TRANSFORM_PCT_TRANSLATE_Y = 1 << 1;
 const SIDE_TRANSFORM_PCT_SCALE_X = 1 << 2;
@@ -2682,6 +2684,14 @@ const SIDE_LEGACY_DISPLAY_TO_CODE = Object.freeze({
 const SIDE_UNIT_CODE = Object.freeze({ px: 1, '%': 2, em: 3, rem: 4, vw: 5, vh: 6 });
 const SIDE_TRACK_LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%|em|rem|vw|vh)?$/i;
 const SIDE_TRACK_FR_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)fr$/i;
+const UST1_GRID_LINE_INTEGER = 1;
+const UST1_GRID_LINE_SPAN = 2;
+const UST1_GRID_LINE_NAMED = 3;
+const UST1_GRID_LINE_SPAN_NAMED = 4;
+const UST1_GRID_AUTO_FLOW_ROW = 1 << 0;
+const UST1_GRID_AUTO_FLOW_COLUMN = 1 << 1;
+const UST1_GRID_AUTO_FLOW_DENSE = 1 << 2;
+const UST1_GRID_FLAG_EXPLICIT = 1 << 0;
 
 function sideUtf8Bytes(text) {
   const bytes = [];
@@ -2706,12 +2716,6 @@ function sideUtf8Bytes(text) {
   return bytes;
 }
 
-function sideByteBlob(text) {
-  const bytes = sideUtf8Bytes(text);
-  if (bytes.length > 65536) return null;
-  return [bytes.length, ...bytes];
-}
-
 function sideIdentNameValid(name) {
   if (typeof name !== 'string' || name.length === 0) return false;
   for (const ch of name) {
@@ -2720,12 +2724,6 @@ function sideIdentNameValid(name) {
   }
   const len = sideUtf8Bytes(name).length;
   return len > 0 && len <= 1024;
-}
-
-function sideNameBlob(name) {
-  if (!sideIdentNameValid(name)) return null;
-  const bytes = sideUtf8Bytes(name);
-  return [bytes.length, ...bytes];
 }
 
 function sideSplitTopLevel(text, splitter) {
@@ -2821,117 +2819,128 @@ function sideTrackValueText(raw) {
   return '';
 }
 
-function sideTrackNode(token) {
+function ust1AutoTrackNode() {
+  return {
+    kind: SIDE_V2_GRID_TRACK_KIND.auto,
+    unit: 0,
+    value: 0,
+    countKind: 0,
+    count: 0,
+    min: null,
+    max: null,
+    fitValue: null,
+    tracks: [],
+    nameIds: [],
+  };
+}
+
+// Parse one CSS track token into a UST1 TrackNode (mirrors the former AIRS
+// track parser; line names are interned into the UST1 string pool).
+function ust1TrackNodeFromToken(token, ctx) {
   const text = String(token === null || token === undefined ? '' : token).trim();
   if (!text) return null;
   const lower = text.toLowerCase();
-  if (lower === 'auto') return [1];
-  if (lower === 'min-content') return [4];
-  if (lower === 'max-content') return [5];
+  if (lower === 'auto') return ust1AutoTrackNode();
+  if (lower === 'min-content') return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.minContent };
+  if (lower === 'max-content') return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.maxContent };
   if (lower === 'none' || lower === 'subgrid' || lower === 'initial') return null;
   if (text[0] === '[' && text[text.length - 1] === ']') {
     const names = text.slice(1, -1).trim().split(/\s+/).filter(Boolean);
-    const blobs = [];
+    const nameIds = [];
     for (const name of names) {
-      const blob = sideNameBlob(name);
-      if (blob) blobs.push(blob);
+      if (sideIdentNameValid(name)) nameIds.push(ctx.intern(name));
     }
-    if (blobs.length === 0) return null;
-    const out = [9, blobs.length];
-    for (const blob of blobs) out.push(...blob);
-    return out;
+    if (nameIds.length === 0) return null;
+    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.lineNames, nameIds };
   }
   if (lower.startsWith('minmax(') && text.endsWith(')')) {
     const inner = text.slice(7, -1);
     const parts = sideSplitCommas(inner);
-    if (parts.length < 2) return [1];
-    const a = sideTrackNode(parts[0].trim()) || [1];
-    const b = sideTrackNode(parts.slice(1).join(',').trim()) || [1];
-    return [6, ...a, ...b];
+    if (parts.length < 2) return ust1AutoTrackNode();
+    const a = ust1TrackNodeFromToken(parts[0].trim(), ctx) || ust1AutoTrackNode();
+    const b = ust1TrackNodeFromToken(parts.slice(1).join(',').trim(), ctx) || ust1AutoTrackNode();
+    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.minmax, min: a, max: b };
   }
   if (lower.startsWith('fit-content(') && text.endsWith(')')) {
     const inner = text.slice(12, -1);
-    const node = sideTrackNode(inner.trim()) || [1];
-    return [7, ...node];
+    const node = ust1TrackNodeFromToken(inner.trim(), ctx) || ust1AutoTrackNode();
+    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.fitContent, fitValue: node };
   }
   if (lower.startsWith('repeat(') && text.endsWith(')')) {
     const inner = text.slice(7, -1);
     const parts = sideSplitCommas(inner);
-    if (parts.length < 2) return [1];
+    if (parts.length < 2) return ust1AutoTrackNode();
     const countText = parts[0].trim().toLowerCase();
     const restText = parts.slice(1).join(',').trim();
     const restTokens = sideSplitTokens(restText);
-    const nodes = [];
+    const tracks = [];
     for (const tok of restTokens) {
-      const node = sideTrackNode(tok);
-      if (node) nodes.push(node);
+      const node = ust1TrackNodeFromToken(tok, ctx);
+      if (node) tracks.push(node);
     }
-    if (nodes.length === 0) return [1];
-    let repeatKind = 0;
+    if (tracks.length === 0) return ust1AutoTrackNode();
+    let countKind = SIDE_V2_GRID_REPEAT_KIND.unset;
     let count = 0;
-    if (countText === 'auto-fill') { repeatKind = 2; count = 0; }
-    else if (countText === 'auto-fit') { repeatKind = 3; count = 0; }
+    if (countText === 'auto-fill') countKind = SIDE_V2_GRID_REPEAT_KIND.autoFill;
+    else if (countText === 'auto-fit') countKind = SIDE_V2_GRID_REPEAT_KIND.autoFit;
     else {
       const n = Number(countText);
-      if (!Number.isFinite(n) || n < 1) return [1];
-      repeatKind = 1;
+      if (!Number.isFinite(n) || n < 1) return ust1AutoTrackNode();
+      countKind = SIDE_V2_GRID_REPEAT_KIND.integer;
       count = Math.trunc(n) >>> 0;
     }
-    const out = [8, repeatKind, count >>> 0, nodes.length];
-    for (const node of nodes) out.push(...node);
-    return out;
+    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.repeat, countKind, count, tracks };
   }
   const lenMatch = SIDE_TRACK_LENGTH_RE.exec(lower);
   if (lenMatch) {
     const v = Number(lenMatch[1]);
-    if (!Number.isFinite(v)) return [1];
+    if (!Number.isFinite(v)) return ust1AutoTrackNode();
     const unitCode = SIDE_UNIT_CODE[(lenMatch[2] || 'px').toLowerCase()] || 1;
-    return [2, unitCode, f32Bits(v)];
+    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.length, unit: unitCode, value: v };
   }
   const frMatch = SIDE_TRACK_FR_RE.exec(lower);
   if (frMatch) {
     const v = Number(frMatch[1]);
-    if (!Number.isFinite(v) || v < 0) return [1];
-    return [3, f32Bits(v)];
+    if (!Number.isFinite(v) || v < 0) return ust1AutoTrackNode();
+    return { ...ust1AutoTrackNode(), kind: SIDE_V2_GRID_TRACK_KIND.fr, value: v };
   }
-  if (lower.indexOf('(') >= 0) return [1];
-  return [1];
+  return ust1AutoTrackNode();
 }
 
-function sideTrackListPayload(raw) {
+function ust1TrackListFromRaw(raw, ctx) {
+  if (raw === null || raw === undefined) return null;
   const text = sideTrackValueText(raw).trim();
   if (!text) return null;
   const lower = text.toLowerCase();
   if (lower === 'none' || lower === 'initial' || lower === 'subgrid') return null;
   const tokens = sideSplitTokens(text);
-  const nodes = [];
+  const tracks = [];
   for (const tok of tokens) {
-    const node = sideTrackNode(tok);
-    if (node) nodes.push(node);
+    const node = ust1TrackNodeFromToken(tok, ctx);
+    if (node) tracks.push(node);
   }
-  if (nodes.length === 0) return null;
-  const out = [nodes.length];
-  for (const node of nodes) out.push(...node);
-  return out;
+  return tracks.length > 0 ? tracks : null;
 }
 
-function sideGridLinePayload(raw) {
+// Parse one CSS grid-line value into a UST1 GridLine ({ kind, value, name }).
+// Returns null for auto/unset (the UST1 default GridLine 0/0/0).
+function ust1GridLineFromRaw(raw, ctx) {
   if (raw === null || raw === undefined) return null;
   if (typeof raw === 'number') {
     if (!Number.isFinite(raw)) return null;
     const n = Math.trunc(raw);
     if (n === 0) return null;
-    return [1, (n | 0) >>> 0];
+    return { kind: UST1_GRID_LINE_INTEGER, value: (n | 0) >>> 0, name: 0 };
   }
   if (typeof raw !== 'string') return null;
   const text = raw.trim().replace(/\s+/g, ' ');
   if (!text) return null;
   const lower = text.toLowerCase();
-  if (lower === 'auto') return [0];
+  if (lower === 'auto') return null;
   if (/^[+-]?\d+$/.test(lower)) {
     const n = Number(lower);
     if (!Number.isFinite(n) || n === 0) return null;
-    return [1, (n | 0) >>> 0];
+    return { kind: UST1_GRID_LINE_INTEGER, value: (n | 0) >>> 0, name: 0 };
   }
   let span = false;
   let intVal = null;
@@ -2958,40 +2967,49 @@ function sideGridLinePayload(raw) {
     if (name !== null) {
       const nth = intVal === null ? 1 : intVal;
       if (nth < 1) return null;
-      const blob = sideNameBlob(name);
-      if (!blob) return null;
-      return [4, nth >>> 0, ...blob];
+      return { kind: UST1_GRID_LINE_SPAN_NAMED, value: nth >>> 0, name: ctx.intern(name) };
     }
     if (intVal === null || intVal < 1) return null;
-    return [2, intVal >>> 0];
+    return { kind: UST1_GRID_LINE_SPAN, value: intVal >>> 0, name: 0 };
   }
   if (name !== null) {
     const nth = intVal === null ? 1 : intVal;
-    const blob = sideNameBlob(name);
-    if (!blob) return null;
-    return [3, (nth | 0) >>> 0, ...blob];
+    return { kind: UST1_GRID_LINE_NAMED, value: (nth | 0) >>> 0, name: ctx.intern(name) };
   }
   if (intVal === null) return null;
-  return [1, (intVal | 0) >>> 0];
+  return { kind: UST1_GRID_LINE_INTEGER, value: (intVal | 0) >>> 0, name: 0 };
 }
 
-function sideGridAutoFlowBits(raw) {
-  if (raw === null || raw === undefined) return null;
+// CSS grid-auto-flow -> UST1 autoFlow bits (bit0 row, bit1 column, bit2 dense).
+// Returns 0 for the CSS initial row (omitted, matching the resolver emitter).
+function ust1GridAutoFlowBits(raw) {
+  if (raw === null || raw === undefined) return 0;
   if (typeof raw === 'number') {
-    if (!Number.isFinite(raw) || raw < 0 || raw > 3) return null;
-    return Math.trunc(raw) >>> 0;
+    if (!Number.isFinite(raw) || raw < 0 || raw > 7) return 0;
+    const bits = Math.trunc(raw) >>> 0;
+    if ((bits & 3) === 3) return 0;
+    return bits;
   }
-  if (typeof raw !== 'string') return null;
+  if (typeof raw !== 'string') return 0;
   const tokens = raw.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (tokens.length === 0) return null;
-  let bits = 0;
-  let saw = false;
+  if (tokens.length === 0) return 0;
+  let axis = null;
+  let dense = false;
   for (const tok of tokens) {
-    if (tok === 'column') { bits |= 1; saw = true; }
-    else if (tok === 'dense') { bits |= 2; saw = true; }
-    else if (tok === 'row') saw = true;
+    if (tok === 'row' || tok === 'column') {
+      if (axis !== null) return 0;
+      axis = tok;
+    } else if (tok === 'dense') {
+      if (dense) return 0;
+      dense = true;
+    } else {
+      return 0;
+    }
   }
-  return saw ? bits : null;
+  const resolved = axis || 'row';
+  if (resolved === 'row' && !dense) return 0;
+  return (resolved === 'column' ? UST1_GRID_AUTO_FLOW_COLUMN : UST1_GRID_AUTO_FLOW_ROW)
+    | (dense ? UST1_GRID_AUTO_FLOW_DENSE : 0);
 }
 
 function normalizeSideTextOverflow(raw, depth = 0) {
@@ -3050,10 +3068,11 @@ function readSideTextOverflowFromStyleFields(source) {
   return null;
 }
 
-// AIRS field 20 payload: [unit, f32bits]. Only units representable in the
-// frozen SIDE_UNIT_* table (px/%/em/rem/vw/vh) are encoded; keywords and
-// unrepresentable units/lengths return null (fail-closed: no side payload,
-// the legacy keyword word stays authoritative).
+// Numeric vertical-align payload: [unit, f32bits] written into StyleRecord
+// rev1 words 122/123. Only units representable in the frozen SIDE_UNIT_*
+// table (px/%/em/rem/vw/vh) are encoded; keywords and unrepresentable
+// units/lengths return null (fail-closed: no rev1 write, the legacy keyword
+// word stays authoritative).
 function sideVerticalAlignPayload(raw) {
   if (typeof raw !== 'string') return null;
   const text = raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase();
@@ -3068,7 +3087,7 @@ function sideVerticalAlignPayload(raw) {
   return [unit, f32Bits(value)];
 }
 
-// AIRS field 19 payload: subset of TRANSFORM_PCT_MASK. Percent translate
+// Transform percentage flag subset of TRANSFORM_PCT_MASK. Percent translate
 // coefficients come from the resolver v2 transforms row (translatePercentX =
 // pctW[0], translatePercentY = pctH[1], translatePercentCrossX = pctH[0],
 // translatePercentCrossY = pctW[1]). Scale percentage flags have no
@@ -3194,11 +3213,30 @@ function sideGapWord(raw) {
   return { unit, value: v };
 }
 
-function buildGridSideInfo(gs, isGridContainer) {
-  const fields = [];
+function buildGridHookRow(gs, isGridContainer, ctx) {
   let columnGap = null;
   let rowGap = null;
-  if (!gs || typeof gs !== 'object' || Array.isArray(gs)) return { fields, columnGap, rowGap };
+  if (!gs || typeof gs !== 'object' || Array.isArray(gs)) return { gridRow: null, columnGap, rowGap };
+  if (isGridContainer) {
+    const gapRaw = sidePickGridValue(gs, ['gap', 'gridGap', 'grid-gap']);
+    let colRaw = sidePickGridValue(gs, ['columnGap', 'column-gap', 'gridColumnGap', 'grid-column-gap']);
+    let rowRaw = sidePickGridValue(gs, ['rowGap', 'row-gap', 'gridRowGap', 'grid-row-gap']);
+    if (typeof gapRaw === 'number' && Number.isFinite(gapRaw)) {
+      if (colRaw === undefined) colRaw = gapRaw;
+      if (rowRaw === undefined) rowRaw = gapRaw;
+    } else if (typeof gapRaw === 'string') {
+      const toks = gapRaw.trim().split(/\s+/).filter(Boolean);
+      if (toks.length >= 2) {
+        if (rowRaw === undefined) rowRaw = toks[0];
+        if (colRaw === undefined) colRaw = toks[1];
+      } else if (toks.length === 1) {
+        if (rowRaw === undefined) rowRaw = toks[0];
+        if (colRaw === undefined) colRaw = toks[0];
+      }
+    }
+    columnGap = sideGapWord(colRaw);
+    rowGap = sideGapWord(rowRaw);
+  }
   let colsRaw = sidePickGridValue(gs, ['gridTemplateColumns', 'grid-template-columns']);
   let rowsRaw = sidePickGridValue(gs, ['gridTemplateRows', 'grid-template-rows']);
   const templateRaw = sidePickGridValue(gs, ['gridTemplate', 'grid-template']);
@@ -3233,11 +3271,7 @@ function buildGridSideInfo(gs, isGridContainer) {
     }
   }
   const gridAreaRaw = sidePickGridValue(gs, ['gridArea', 'grid-area']);
-  let areaName = null;
   if (gridAreaRaw !== undefined) {
-    if (typeof gridAreaRaw === 'string' && gridAreaRaw.indexOf('/') < 0 && sideIsLineIdent(gridAreaRaw)) {
-      areaName = gridAreaRaw.trim();
-    }
     const expanded = sideGridAreaShorthand(gridAreaRaw);
     if (expanded) {
       if (rowStartRaw === undefined) rowStartRaw = expanded.rowStart;
@@ -3246,53 +3280,46 @@ function buildGridSideInfo(gs, isGridContainer) {
       if (colEndRaw === undefined) colEndRaw = expanded.colEnd;
     }
   }
-  const templateAreasRaw = sidePickGridValue(gs, ['gridTemplateAreas', 'grid-template-areas']);
-  const addField = (id, payload) => {
-    if (payload !== null && payload !== undefined) fields.push([id, payload]);
-  };
-  addField(SIDE_FIELD.GRID_TEMPLATE_COLUMNS, sideTrackListPayload(colsRaw));
-  addField(SIDE_FIELD.GRID_TEMPLATE_ROWS, sideTrackListPayload(rowsRaw));
-  addField(SIDE_FIELD.GRID_AUTO_COLUMNS, sideTrackListPayload(autoColsRaw));
-  addField(SIDE_FIELD.GRID_AUTO_ROWS, sideTrackListPayload(autoRowsRaw));
-  const flowBits = sideGridAutoFlowBits(autoFlowRaw);
-  if (flowBits !== null) addField(SIDE_FIELD.GRID_AUTO_FLOW, [flowBits]);
-  addField(SIDE_FIELD.GRID_COLUMN_START, sideGridLinePayload(colStartRaw));
-  addField(SIDE_FIELD.GRID_COLUMN_END, sideGridLinePayload(colEndRaw));
-  addField(SIDE_FIELD.GRID_ROW_START, sideGridLinePayload(rowStartRaw));
-  addField(SIDE_FIELD.GRID_ROW_END, sideGridLinePayload(rowEndRaw));
-  if (templateAreasRaw !== undefined) {
-    let blob = null;
-    if (typeof templateAreasRaw === 'string') {
-      const trimmed = templateAreasRaw.trim();
-      if (trimmed && trimmed.toLowerCase() !== 'none') blob = sideByteBlob(trimmed);
-    } else if (Array.isArray(templateAreasRaw)) {
-      const rows = templateAreasRaw.filter((s) => typeof s === 'string').map((s) => `"${s}"`).join(' ');
-      if (rows) blob = sideByteBlob(rows);
-    }
-    addField(SIDE_FIELD.GRID_TEMPLATE_AREAS, blob);
+  const columns = ust1TrackListFromRaw(colsRaw, ctx);
+  const rows = ust1TrackListFromRaw(rowsRaw, ctx);
+  const autoColumns = ust1TrackListFromRaw(autoColsRaw, ctx);
+  const autoRows = ust1TrackListFromRaw(autoRowsRaw, ctx);
+  const autoFlow = ust1GridAutoFlowBits(autoFlowRaw);
+  const columnStart = ust1GridLineFromRaw(colStartRaw, ctx);
+  const columnEnd = ust1GridLineFromRaw(colEndRaw, ctx);
+  const rowStart = ust1GridLineFromRaw(rowStartRaw, ctx);
+  const rowEnd = ust1GridLineFromRaw(rowEndRaw, ctx);
+  const hasExt = autoFlow !== 0 || columnStart !== null || columnEnd !== null
+    || rowStart !== null || rowEnd !== null || autoColumns !== null || autoRows !== null;
+  if (columns === null && rows === null && !hasExt) return { gridRow: null, columnGap, rowGap };
+  const row = { axis: SIDE_V2_GRID_AXIS.columns, tracks: [], columnTracks: [], rowTracks: [] };
+  if (columns !== null && rows !== null) {
+    row.axis = SIDE_V2_GRID_AXIS.both;
+    row.tracks = columns;
+    row.columnTracks = columns;
+    row.rowTracks = rows;
+  } else if (columns !== null) {
+    row.axis = SIDE_V2_GRID_AXIS.columns;
+    row.tracks = columns;
+  } else if (rows !== null) {
+    row.axis = SIDE_V2_GRID_AXIS.rows;
+    row.tracks = rows;
+  } else {
+    // Placement/auto-flow-only hook data: UST1 gridTracks rows require a
+    // non-empty template list, so carry one auto track (for a grid child the
+    // template is unused; for a container it names the implicit auto track).
+    row.axis = SIDE_V2_GRID_AXIS.columns;
+    row.tracks = [ust1AutoTrackNode()];
   }
-  if (areaName !== null) addField(SIDE_FIELD.GRID_AREA, sideByteBlob(areaName));
-  if (isGridContainer) {
-    const gapRaw = sidePickGridValue(gs, ['gap', 'gridGap', 'grid-gap']);
-    let colRaw = sidePickGridValue(gs, ['columnGap', 'column-gap', 'gridColumnGap', 'grid-column-gap']);
-    let rowRaw = sidePickGridValue(gs, ['rowGap', 'row-gap', 'gridRowGap', 'grid-row-gap']);
-    if (typeof gapRaw === 'number' && Number.isFinite(gapRaw)) {
-      if (colRaw === undefined) colRaw = gapRaw;
-      if (rowRaw === undefined) rowRaw = gapRaw;
-    } else if (typeof gapRaw === 'string') {
-      const toks = gapRaw.trim().split(/\s+/).filter(Boolean);
-      if (toks.length >= 2) {
-        if (rowRaw === undefined) rowRaw = toks[0];
-        if (colRaw === undefined) colRaw = toks[1];
-      } else if (toks.length === 1) {
-        if (rowRaw === undefined) rowRaw = toks[0];
-        if (colRaw === undefined) colRaw = toks[0];
-      }
-    }
-    columnGap = sideGapWord(colRaw);
-    rowGap = sideGapWord(rowRaw);
-  }
-  return { fields, columnGap, rowGap };
+  if (autoFlow !== 0) row.autoFlow = autoFlow;
+  if (columnStart !== null) row.columnStart = columnStart;
+  if (columnEnd !== null) row.columnEnd = columnEnd;
+  if (rowStart !== null) row.rowStart = rowStart;
+  if (rowEnd !== null) row.rowEnd = rowEnd;
+  if (autoColumns !== null) row.autoColumns = autoColumns;
+  if (autoRows !== null) row.autoRows = autoRows;
+  if (hasExt) row.flags = UST1_GRID_FLAG_EXPLICIT;
+  return { gridRow: row, columnGap, rowGap };
 }
 
 const SIDE_TABLE_KEYWORDS = Object.freeze({
@@ -3345,7 +3372,38 @@ function sideBorderSpacingPx(raw, fontSize, rootFontSize, viewport) {
   return vals.length === 2 ? { x: vals[0], y: vals[1] } : { x: vals[0], y: vals[0] };
 }
 
-function collectSideTableStyle(node, record, env, ctx) {
+function ust1LengthPx(value) {
+  return { value, unit: V2_SIDE_UNIT.px };
+}
+
+function ust1UnsetLength() {
+  return { value: 0, unit: V2_SIDE_UNIT.unset };
+}
+
+// Stable structural key for deduplicating synthesized rows against emitted rows
+// (UST1 non-canonical encode rejects duplicate rows fail-closed).
+function ust1RowKey(value) {
+  if (value === null || value === undefined) return "n";
+  const t = typeof value;
+  if (t === "number") return "#" + (Object.is(value, -0) || value === 0 ? 0 : value);
+  if (t === "boolean") return value ? "t" : "f";
+  if (t === "string") return "s" + JSON.stringify(value);
+  if (Array.isArray(value)) return "[" + value.map(ust1RowKey).join(",") + "]";
+  if (t === "object") {
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (const k of keys) {
+      if (value[k] === undefined) continue;
+      parts.push(JSON.stringify(k) + ":" + ust1RowKey(value[k]));
+    }
+    return "{" + parts.join(",") + "}";
+  }
+  return "u";
+}
+
+// Collect table formatting declarations from the legacy style-field / hook
+// channels into one UST1 tableStyles row (null when nothing is declared).
+function collectUst1TableHookRow(node, record, env, ctx) {
   const state = { tableLayout: null, borderCollapse: null, borderSpacing: null, captionSide: null, emptyCells: null };
   const applyOne = (prop, raw) => {
     if (prop === 'tableLayout' || prop === 'table-layout') {
@@ -3413,73 +3471,202 @@ function collectSideTableStyle(node, record, env, ctx) {
       }
     } catch (_tableHookErr) { /* ignore throwing hooks */ }
   }
-  const fields = [];
-  if (state.tableLayout === 'auto') fields.push([SIDE_FIELD.TABLE_LAYOUT, [1]]);
-  else if (state.tableLayout === 'fixed') fields.push([SIDE_FIELD.TABLE_LAYOUT, [2]]);
-  if (state.borderCollapse === 'separate') fields.push([SIDE_FIELD.BORDER_COLLAPSE, [1]]);
-  else if (state.borderCollapse === 'collapse') fields.push([SIDE_FIELD.BORDER_COLLAPSE, [2]]);
-  if (state.borderSpacing) {
-    const x = state.borderSpacing.x;
-    const y = state.borderSpacing.y;
-    if (Math.abs(x - y) < 1e-9) fields.push([SIDE_FIELD.BORDER_SPACING, [1, 1, f32Bits(x)]]);
-    else fields.push([SIDE_FIELD.BORDER_SPACING, [2, 1, f32Bits(x), 1, f32Bits(y)]]);
+  if (state.tableLayout === null && state.borderCollapse === null && state.borderSpacing === null
+    && state.captionSide === null && state.emptyCells === null) return null;
+  const spacing = state.borderSpacing;
+  const equalSpacing = spacing ? Math.abs(spacing.x - spacing.y) < 1e-9 : false;
+  return {
+    tableLayout: state.tableLayout === 'fixed' ? SIDE_V2_TABLE_LAYOUT.fixed : SIDE_V2_TABLE_LAYOUT.auto,
+    borderCollapse: state.borderCollapse === 'collapse' ? SIDE_V2_BORDER_COLLAPSE.collapse : SIDE_V2_BORDER_COLLAPSE.separate,
+    borderSpacingX: spacing ? ust1LengthPx(spacing.x) : ust1UnsetLength(),
+    borderSpacingY: spacing && !equalSpacing ? ust1LengthPx(spacing.y) : ust1UnsetLength(),
+    borderSpacingCount: spacing ? (equalSpacing ? 1 : 2) : 0,
+    captionSide: state.captionSide === 'bottom' ? SIDE_V2_CAPTION_SIDE.bottom : SIDE_V2_CAPTION_SIDE.top,
+    emptyCells: state.emptyCells === 'hide' ? SIDE_V2_EMPTY_CELLS.hide : SIDE_V2_EMPTY_CELLS.show,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// UST1 side-table document builder (resolver rows + synthesized hook rows)
+// ---------------------------------------------------------------------------
+
+function ust1CloneValue(value) {
+  if (Array.isArray(value)) return value.map(ust1CloneValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) out[key] = ust1CloneValue(value[key]);
+    return out;
   }
-  if (state.captionSide === 'top') fields.push([SIDE_FIELD.CAPTION_SIDE, [1]]);
-  else if (state.captionSide === 'bottom') fields.push([SIDE_FIELD.CAPTION_SIDE, [2]]);
-  if (state.emptyCells === 'show') fields.push([SIDE_FIELD.EMPTY_CELLS, [1]]);
-  else if (state.emptyCells === 'hide') fields.push([SIDE_FIELD.EMPTY_CELLS, [2]]);
-  return fields;
+  return value;
 }
 
-function v2SideLengthPx(len, ctx) {
-  if (!len || typeof len !== 'object') return null;
-  const unit = len.unit >>> 0;
-  const value = Number(len.value);
-  if (!Number.isFinite(value) || value < 0) return null;
-  let px = null;
-  if (unit === V2_SIDE_UNIT.px) px = value;
-  else if (unit === V2_SIDE_UNIT.em) px = value * (Number.isFinite(ctx.fontSize) && ctx.fontSize > 0 ? ctx.fontSize : 16);
-  else if (unit === V2_SIDE_UNIT.rem) px = value * (Number.isFinite(ctx.rootFontSize) && ctx.rootFontSize > 0 ? ctx.rootFontSize : 16);
-  else if (unit === V2_SIDE_UNIT.vw && ctx.viewport) px = (value * ctx.viewport.width) / 100;
-  else if (unit === V2_SIDE_UNIT.vh && ctx.viewport) px = (value * ctx.viewport.height) / 100;
-  return px !== null && Number.isFinite(px) && px >= 0 ? px : null;
+function createUst1TableBuilder() {
+  const tables = {};
+  for (const kind of UST1_SIDE_TABLES) tables[kind] = [];
+  const strings = [];
+  const stringIds = new Map();
+  const intern = (text) => {
+    if (typeof text !== 'string' || text.length === 0) return 0;
+    const existing = stringIds.get(text);
+    if (existing !== undefined) return existing;
+    const id = strings.length + 1;
+    strings.push(text);
+    stringIds.set(text, id);
+    return id;
+  };
+  const rowKeys = {};
+  for (const kind of UST1_SIDE_TABLES) rowKeys[kind] = new Map();
+  return { tables, strings, intern, pools: null, rowKeys };
 }
 
-// Decode a resolver-emitted StyleRecord v2 `tableStyles` side-table row
-// (word 118 ref, 1-based) into the AIRS side-table fields the Rust kernel
-// consumes (`air_layout_set_side_tables` fields 13..17).
-function tableFieldsFromV2Row(row, ctx) {
-  const fields = [];
-  if (!row || typeof row !== 'object') return fields;
-  if ((row.tableLayout >>> 0) === SIDE_V2_TABLE_LAYOUT.auto) fields.push([SIDE_FIELD.TABLE_LAYOUT, [1]]);
-  else if ((row.tableLayout >>> 0) === SIDE_V2_TABLE_LAYOUT.fixed) fields.push([SIDE_FIELD.TABLE_LAYOUT, [2]]);
-  if ((row.borderCollapse >>> 0) === SIDE_V2_BORDER_COLLAPSE.separate) fields.push([SIDE_FIELD.BORDER_COLLAPSE, [1]]);
-  else if ((row.borderCollapse >>> 0) === SIDE_V2_BORDER_COLLAPSE.collapse) fields.push([SIDE_FIELD.BORDER_COLLAPSE, [2]]);
-  const x = v2SideLengthPx(row.borderSpacingX, ctx);
-  let y = v2SideLengthPx(row.borderSpacingY, ctx);
-  if (x !== null) {
-    if (y === null) y = x;
-    if (Math.abs(x - y) < 1e-9) fields.push([SIDE_FIELD.BORDER_SPACING, [1, 1, f32Bits(x)]]);
-    else fields.push([SIDE_FIELD.BORDER_SPACING, [2, 1, f32Bits(x), 1, f32Bits(y)]]);
+function ust1PushRow(ctx, kind, row) {
+  const map = ctx.rowKeys[kind];
+  const key = ust1RowKey(row);
+  const existing = map.get(key);
+  if (existing !== undefined) return existing;
+  ctx.tables[kind].push(row);
+  const id = ctx.tables[kind].length;
+  map.set(key, id);
+  return id;
+}
+
+const UST1_POOL_CATEGORIES = Object.freeze(['resources', 'fontFamilies', 'keyframes', 'properties', 'gridLineNames']);
+
+// Invert the resolver's string->1-based-id interner maps into id->string
+// lookup arrays for UST1 pool remapping.
+function ust1CategoryPools(sideTables) {
+  const pools = {};
+  for (const category of UST1_POOL_CATEGORIES) pools[category] = null;
+  if (!sideTables || typeof sideTables !== 'object') return pools;
+  let interner = null;
+  try { interner = getStyleRecordV2Interner(sideTables); } catch (_internerErr) { interner = null; }
+  if (!interner || typeof interner !== 'object') return pools;
+  for (const category of UST1_POOL_CATEGORIES) {
+    const source = interner[category];
+    if (!source || typeof source.forEach !== 'function') continue;
+    const byId = [];
+    try {
+      source.forEach((id, text) => {
+        if (Number.isInteger(id) && id > 0 && typeof text === 'string') byId[id] = text;
+      });
+    } catch (_poolErr) { continue; }
+    pools[category] = byId;
   }
-  if ((row.captionSide >>> 0) === SIDE_V2_CAPTION_SIDE.top) fields.push([SIDE_FIELD.CAPTION_SIDE, [1]]);
-  else if ((row.captionSide >>> 0) === SIDE_V2_CAPTION_SIDE.bottom) fields.push([SIDE_FIELD.CAPTION_SIDE, [2]]);
-  if ((row.emptyCells >>> 0) === SIDE_V2_EMPTY_CELLS.show) fields.push([SIDE_FIELD.EMPTY_CELLS, [1]]);
-  else if ((row.emptyCells >>> 0) === SIDE_V2_EMPTY_CELLS.hide) fields.push([SIDE_FIELD.EMPTY_CELLS, [2]]);
-  return fields;
+  return pools;
 }
 
-function encodeSideTableStream(records) {
-  if (!records || records.length === 0) return [];
-  const words = [SIDE_TABLE_MAGIC, SIDE_TABLE_VERSION, records.length >>> 0];
-  for (const [styleId, fields] of records) {
-    words.push(styleId >>> 0, fields.length >>> 0);
-    for (const [fieldId, payload] of fields) {
-      words.push(fieldId >>> 0, payload.length >>> 0);
-      for (const word of payload) words.push(word >>> 0);
+function ust1RemapStringId(ctx, category, id, label) {
+  if (id === 0 || id === undefined || id === null) return 0;
+  if (!Number.isInteger(id) || id < 0) {
+    throw new RangeError('rust-layout: UST1 ' + label + ' string id is invalid');
+  }
+  const pool = ctx.pools ? ctx.pools[category] : null;
+  const text = pool ? pool[id] : undefined;
+  if (typeof text !== 'string') {
+    throw new RangeError('rust-layout: UST1 stringPools.' + category + '[' + id + '] is missing (' + label + ')');
+  }
+  return ctx.intern(text);
+}
+
+function ust1RemapTrackNames(ctx, node, label, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 32) return;
+  if (Array.isArray(node.nameIds)) {
+    for (let i = 0; i < node.nameIds.length; i += 1) {
+      node.nameIds[i] = ust1RemapStringId(ctx, 'gridLineNames', node.nameIds[i], label + '.nameIds[' + i + ']');
     }
   }
+  for (const key of ['min', 'max', 'fitValue']) {
+    if (node[key] && typeof node[key] === 'object') {
+      ust1RemapTrackNames(ctx, node[key], label + '.' + key, depth + 1);
+    }
+  }
+  if (Array.isArray(node.tracks)) {
+    for (let i = 0; i < node.tracks.length; i += 1) {
+      ust1RemapTrackNames(ctx, node.tracks[i], label + '.tracks[' + i + ']', depth + 1);
+    }
+  }
+}
+
+// Forward the resolver's typed side tables 1:1 into the UST1 document (same
+// row order => StyleRecord ref words 108..119 keep addressing the same rows).
+// Category string ids are remapped into the single UST1 string pool.
+function appendResolverUst1Tables(ctx, sideTables) {
+  if (!sideTables || typeof sideTables !== 'object') return;
+  ctx.pools = ust1CategoryPools(sideTables);
+  for (const kind of UST1_SIDE_TABLES) {
+    const rows = sideTables[kind];
+    if (!Array.isArray(rows)) continue;
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = ust1CloneValue(rows[i]);
+      const label = kind + '[' + i + ']';
+      switch (kind) {
+        case 'images':
+          row.resourceId = ust1RemapStringId(ctx, 'resources', row.resourceId, label);
+          break;
+        case 'filters':
+        case 'backdropFilters':
+          if (Array.isArray(row.steps)) {
+            for (let s = 0; s < row.steps.length; s += 1) {
+              row.steps[s].resourceId = ust1RemapStringId(ctx, 'resources', row.steps[s].resourceId, label + '.steps[' + s + ']');
+            }
+          }
+          break;
+        case 'textExtras':
+          row.fontFamilyId = ust1RemapStringId(ctx, 'fontFamilies', row.fontFamilyId, label);
+          break;
+        case 'animations':
+          if (Array.isArray(row.entries)) {
+            for (let e = 0; e < row.entries.length; e += 1) {
+              const entry = row.entries[e];
+              entry.keyframesRef = ust1RemapStringId(ctx, 'keyframes', entry.keyframesRef, label + '.entries[' + e + ']');
+              entry.propertyId = ust1RemapStringId(ctx, 'properties', entry.propertyId, label + '.entries[' + e + ']');
+            }
+          }
+          break;
+        case 'gridTracks': {
+          // Dead wire fields removed by M224: never forward them.
+          delete row.templateAreas;
+          delete row.area;
+          for (const key of ['tracks', 'columnTracks', 'rowTracks', 'autoColumns', 'autoRows']) {
+            if (Array.isArray(row[key])) {
+              for (let t = 0; t < row[key].length; t += 1) {
+                ust1RemapTrackNames(ctx, row[key][t], label + '.' + key + '[' + t + ']');
+              }
+            }
+          }
+          for (const key of ['columnStart', 'columnEnd', 'rowStart', 'rowEnd']) {
+            if (row[key] && typeof row[key] === 'object') {
+              row[key].name = ust1RemapStringId(ctx, 'gridLineNames', row[key].name, label + '.' + key + '.name');
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      ctx.tables[kind].push(row);
+      ctx.rowKeys[kind].set(ust1RowKey(row), ctx.tables[kind].length);
+    }
+  }
+}
+
+function ust1WordsFromBytes(bytes) {
+  const words = new Uint32Array(bytes.length >>> 2);
+  for (let i = 0; i < words.length; i += 1) {
+    const b = i * 4;
+    words[i] = (bytes[b] | (bytes[b + 1] << 8) | (bytes[b + 2] << 16) | (bytes[b + 3] << 24)) >>> 0;
+  }
   return words;
+}
+
+function encodeUst1SideTableWords(ctx) {
+  let hasRows = false;
+  for (const kind of UST1_SIDE_TABLES) {
+    if (ctx.tables[kind].length > 0) { hasRows = true; break; }
+  }
+  if (!hasRows) return new Uint32Array(0);
+  const bytes = encodeUst1({ tables: ctx.tables, strings: ctx.strings, styleCount: 0 }, { canonical: false });
+  return ust1WordsFromBytes(bytes);
 }
 
 // ---------------------------------------------------------------------------
@@ -5279,15 +5466,18 @@ export function createRustLayout(options = {}) {
       }
     }
 
-    // 2c. ABI v2 side tables: raw display overrides, grid tracks/placement,
-    // table formatting properties, text-overflow (+ measured ellipsis advance),
-    // transform percent flags and numeric vertical-align, keyed by style_id
-    // (node row index). The stream is re-sent every layout pass (empty stream
-    // clears stale rows).
+    // 2c. ABI v2 side tables: UST1 canonical wire stream (`air_layout_set_side_tables`).
+    // Resolver-emitted typed side tables are forwarded 1:1 into a UST1 document
+    // (same row order => StyleRecord ref words 108..119 keep addressing the same
+    // rows); rows only reachable from legacy side-channel hooks are synthesized and
+    // appended, and the consumer style-word copy receives the new ref word.
+    // Display override / text-overflow / vertical-align / transform-pct flags ride
+    // the StyleRecord rev1 words 120..125 (the resolver emits rev1 by default; the
+    // bridge upgrades rev0 consumer copies when a legacy channel supplies a value).
     let layoutLegacySideTables = null;
     let layoutLegacyTransformTable = null;
     let layoutV2Transforms = null;
-    const sideTableRecords = [];
+    let sideTableWords = new Uint32Array(0);
     {
       const gridDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'grid');
       const inlineGridDisplayCode = enumCodeOf(STYLE_V2_ENUM.display, 'inline-grid');
@@ -5301,13 +5491,59 @@ export function createRustLayout(options = {}) {
       };
       const tableCtxViewport = { width: vp.width, height: vp.height };
 
-      // Field 18 (text-overflow / ellipsis advance): legacy hook + style
-      // field channels, mirroring the JS ellipsis post-pass below. Text rows
-      // carry the effective mode (hook walk from the text node up through the
-      // ancestor chain, falling back to the engine-level default); element
-      // rows carry their own declaration. The optional U+2026 advance is
-      // measured once per eligible text row via the host measure hook and
-      // omitted (fail-closed) when unmeasurable/non-finite/negative.
+      // Legacy transform table (v1 hook channel), read once per pass.
+      if (typeof env.getSideTables === 'function') {
+        try { layoutLegacySideTables = env.getSideTables(); } catch (_sideErr) { layoutLegacySideTables = null; }
+      } else if (env.sideTables !== undefined && env.sideTables !== null) {
+        layoutLegacySideTables = typeof env.sideTables === 'function' ? env.sideTables() : env.sideTables;
+      }
+      layoutLegacyTransformTable = layoutLegacySideTables && typeof layoutLegacySideTables === 'object'
+        ? (layoutLegacySideTables.transforms !== undefined ? layoutLegacySideTables.transforms : layoutLegacySideTables.transform)
+        : null;
+      const hasLegacyTransformTable = !!layoutLegacyTransformTable && typeof layoutLegacyTransformTable === 'object';
+      const resolvedSideTables = resolveV2SideTables(env);
+      layoutV2Transforms = resolvedSideTables && Array.isArray(resolvedSideTables.transforms)
+        ? resolvedSideTables.transforms
+        : null;
+      const legacyTransformEntryAt = (ref) => {
+        if (!hasLegacyTransformTable) return undefined;
+        try {
+          if (Array.isArray(layoutLegacyTransformTable) || ArrayBuffer.isView(layoutLegacyTransformTable)) return layoutLegacyTransformTable[ref];
+          if (typeof layoutLegacyTransformTable.get === 'function') return layoutLegacyTransformTable.get(ref);
+          if (Object.prototype.hasOwnProperty.call(layoutLegacyTransformTable, ref)) return layoutLegacyTransformTable[ref];
+        } catch (_entryErr) { return undefined; }
+        return undefined;
+      };
+      const transformPctFlagsForRow = (info) => {
+        let entry = null;
+        let fromV2 = false;
+        if (info.v1 && hasLegacyTransformTable) {
+          const ref = info.v1[STYLE_U32.TRANSFORM_REF] >>> 0;
+          if (ref !== AUX_NONE) {
+            const legacyEntry = legacyTransformEntryAt(ref);
+            if (legacyEntry) entry = legacyEntry;
+          }
+        }
+        if (!entry && layoutV2Transforms) {
+          const v2Ref = info.words[V2_REF_WORD.TRANSFORMS] >>> 0;
+          if (v2Ref > 0) {
+            const row = layoutV2Transforms[v2Ref - 1];
+            if (row && typeof row === 'object') { entry = row; fromV2 = true; }
+          }
+        }
+        if (!entry) return 0;
+        return fromV2
+          ? sideTransformPctFlagsFromV2Row(entry)
+          : sideTransformPctFlagsFromLegacyEntry(entry);
+      };
+
+      // UST1 document: resolver rows first (1:1 row ids), synthesized rows appended.
+      const ust1 = createUst1TableBuilder();
+      appendResolverUst1Tables(ust1, resolvedSideTables);
+
+      // Text-overflow channel: rev1 word 121 carries the effective mode. Text rows
+      // carry the ancestor-resolved mode (nowrap/pre gate); element rows carry
+      // their own declaration. Mirrors the former AIRS field 18 mode channel.
       const textOverflowDefaultRaw = callOptions && callOptions.textOverflow !== undefined
         ? callOptions.textOverflow
         : opts.textOverflow;
@@ -5317,7 +5553,7 @@ export function createRustLayout(options = {}) {
         if (textOverflowNodeCache.has(row)) return textOverflowNodeCache.get(row);
         let value = null;
         // Rev1 word 121 wins over every legacy channel (M142 precedence):
-        // a rev1 clip must suppress an AIRS ellipsis declaration, and a
+        // a rev1 clip must suppress a hook-declared ellipsis, and a
         // rev1 ellipsis needs no hook/style-field declaration at all.
         const rowInfo0 = meta[row];
         if (rowInfo0) value = rev1TextOverflowMode(rowInfo0.words);
@@ -5349,12 +5585,6 @@ export function createRustLayout(options = {}) {
         }
         return textOverflowDefault;
       };
-      const textOverflowPayload = (mode, advance) => {
-        if (mode !== 'clip' && mode !== 'ellipsis') return null;
-        const payload = [mode === 'ellipsis' ? SIDE_TEXT_OVERFLOW_ELLIPSIS : SIDE_TEXT_OVERFLOW_CLIP];
-        if (advance !== null && advance !== undefined) payload.push(advance >>> 0);
-        return payload;
-      };
       // Only text-row ancestor elements need the hook-backed text-overflow
       // lookup for their own side record; unrelated elements skip the hook
       // fan-out (style-field declarations stay cheap and unconditional).
@@ -5371,90 +5601,54 @@ export function createRustLayout(options = {}) {
         }
       }
 
-      // Field 19 (transform pct flags): resolver v2 transforms row (ref word
-      // 110) preferred, legacy v1 transforms table fallback, matching the
-      // M922 post-pass below. Read the legacy table once per pass.
-      if (typeof env.getSideTables === 'function') {
-        try { layoutLegacySideTables = env.getSideTables(); } catch (_sideErr) { layoutLegacySideTables = null; }
-      } else if (env.sideTables !== undefined && env.sideTables !== null) {
-        layoutLegacySideTables = typeof env.sideTables === 'function' ? env.sideTables() : env.sideTables;
-      }
-      layoutLegacyTransformTable = layoutLegacySideTables && typeof layoutLegacySideTables === 'object'
-        ? (layoutLegacySideTables.transforms !== undefined ? layoutLegacySideTables.transforms : layoutLegacySideTables.transform)
-        : null;
-      const hasLegacyTransformTable = !!layoutLegacyTransformTable && typeof layoutLegacyTransformTable === 'object';
-      layoutV2Transforms = env.styleRecordV2SideTables && Array.isArray(env.styleRecordV2SideTables.transforms)
-        ? env.styleRecordV2SideTables.transforms
-        : null;
-      const legacyTransformEntryAt = (ref) => {
-        if (!hasLegacyTransformTable) return undefined;
-        try {
-          if (Array.isArray(layoutLegacyTransformTable) || ArrayBuffer.isView(layoutLegacyTransformTable)) return layoutLegacyTransformTable[ref];
-          if (typeof layoutLegacyTransformTable.get === 'function') return layoutLegacyTransformTable.get(ref);
-          if (Object.prototype.hasOwnProperty.call(layoutLegacyTransformTable, ref)) return layoutLegacyTransformTable[ref];
-        } catch (_entryErr) { return undefined; }
-        return undefined;
-      };
-      const transformPctFlagsForRow = (info) => {
-        let entry = null;
-        let fromV2 = false;
-        if (info.v1 && hasLegacyTransformTable) {
-          const ref = info.v1[STYLE_U32.TRANSFORM_REF] >>> 0;
-          if (ref !== AUX_NONE) {
-            const legacyEntry = legacyTransformEntryAt(ref);
-            if (legacyEntry) entry = legacyEntry;
-          }
-        }
-        if (!entry && layoutV2Transforms) {
-          const v2Ref = info.words[V2_TRANSFORM_REF_WORD] >>> 0;
-          if (v2Ref > 0) {
-            const row = layoutV2Transforms[v2Ref - 1];
-            if (row && typeof row === 'object') { entry = row; fromV2 = true; }
-          }
-        }
-        if (!entry) return 0;
-        return fromV2
-          ? sideTransformPctFlagsFromV2Row(entry)
-          : sideTransformPctFlagsFromLegacyEntry(entry);
-      };
-
       for (let row = 0; row < n; row += 1) {
         if (hidden[row]) continue;
         const info = meta[row];
         const node = nodes[row];
-        const fields = [];
+        let patched = false;
+        let words = info.words;
+        const mutableWords = () => {
+          if (!patched) {
+            words = words.slice(0, STYLE_WORDS);
+            patched = true;
+          }
+          return words;
+        };
+        // Upgrade a rev0 consumer copy to rev1 before writing extension words
+        // 120..125 (rev0 records must keep all 120..127 zero; rev1 keeps 126..127 zero).
+        const bumpRev1 = () => {
+          const rev = words[0] >>> 0;
+          if (rev === V2_SCHEMA_REV_V1) return true;
+          if (rev !== 0) return false;
+          for (let i = 120; i < 128; i += 1) {
+            if ((words[i] >>> 0) !== 0) return false;
+          }
+          mutableWords()[0] = V2_SCHEMA_REV_V1;
+          return true;
+        };
         if (isTextRows[row]) {
           const wsKw = info.snapshot && info.snapshot.whiteSpaceKeyword;
           if (wsKw === 'nowrap' || wsKw === 'pre') {
             const mode = textOverflowForTextRow(row);
             if (mode === 'clip' || mode === 'ellipsis') {
-              let advance = null;
-              if (mode === 'ellipsis') {
-                // M192: a FontAsset-driven row lets the kernel derive the
-                // ellipsis advance from its FontChain (`ellipsis_advance_for_run`)
-                // when the asset covers U+2026; JS measurement stays the fallback.
-                const ellipsisAsset = selectFontAssetForRun(fontAssetPlan, env, info, node, textOfRows[row]);
-                const rustProvidesEllipsis = ellipsisAsset !== null
-                  && fontAssetCoversCodePoint(ellipsisAsset.decoded, 0x2026);
-                if (!rustProvidesEllipsis) {
-                  const measured = measureWidthOf('\u2026', info.snapshot, info.record, env.measureTextRun);
-                  if (Number.isFinite(measured) && measured >= 0 && Number.isFinite(Math.fround(measured))) {
-                    advance = f32Bits(measured);
-                  }
-                }
-              }
-              const payload = textOverflowPayload(mode, advance);
-              if (payload) fields.push([SIDE_FIELD.TEXT_OVERFLOW, payload]);
+              const code = mode === 'ellipsis' ? 2 : 1;
+              if ((words[121] >>> 0) !== code && bumpRev1()) mutableWords()[121] = code;
             }
           }
-          if (fields.length > 0) sideTableRecords.push([row, fields]);
+          if (patched) info.words = words;
           continue;
         }
-        const rawV1Display = info.v1 ? (info.v1[STYLE_U32.DISPLAY] >>> 0) : 0;
-        if (rawV1Display >= DISPLAY.TABLE && rawV1Display <= DISPLAY.TABLE_CAPTION) {
-          const displayCode = SIDE_LEGACY_DISPLAY_TO_CODE[rawV1Display];
-          if (displayCode) fields.push([SIDE_FIELD.DISPLAY, [displayCode]]);
+
+        // Display override (rev1 word 120): an existing nonzero rev1 word wins;
+        // otherwise the legacy v1 raw table display maps onto the same code table.
+        if ((words[120] >>> 0) === 0) {
+          const rawV1Display0 = info.v1 ? (info.v1[STYLE_U32.DISPLAY] >>> 0) : 0;
+          if (rawV1Display0 >= DISPLAY.TABLE && rawV1Display0 <= DISPLAY.TABLE_CAPTION) {
+            const displayCode = SIDE_LEGACY_DISPLAY_TO_CODE[rawV1Display0];
+            if (displayCode && bumpRev1()) mutableWords()[120] = displayCode;
+          }
         }
+        const rawV1Display = info.v1 ? (info.v1[STYLE_U32.DISPLAY] >>> 0) : 0;
         const isContainer = isGridContainerRow(row);
         const parentRow = parentRows[row];
         const isGridChild = parentRow >= 0 && isGridContainerRow(parentRow);
@@ -5462,19 +5656,21 @@ export function createRustLayout(options = {}) {
           let gs = null;
           try { gs = env.getGridStyle(node); } catch (_gridHookErr) { gs = null; }
           if (gs && typeof gs === 'object' && !Array.isArray(gs)) {
-            const gridInfo = buildGridSideInfo(gs, isContainer);
-            for (const f of gridInfo.fields) fields.push(f);
+            const gridInfo = buildGridHookRow(gs, isContainer, ust1);
+            if (gridInfo.gridRow !== null && (words[V2_REF_WORD.GRID_TRACKS] >>> 0) === 0) {
+              mutableWords()[V2_REF_WORD.GRID_TRACKS] = ust1PushRow(ust1, "gridTracks", gridInfo.gridRow);
+            }
             if (isContainer) {
-              const words = info.words.slice(0, STYLE_WORDS);
               let touched = false;
+              const w = mutableWords();
               if (gridInfo.columnGap) {
-                words[V2W.COLUMN_GAP_UNIT] = gridInfo.columnGap.unit >>> 0;
-                words[V2W.COLUMN_GAP_VALUE] = f32Bits(gridInfo.columnGap.value);
+                w[V2W.COLUMN_GAP_UNIT] = gridInfo.columnGap.unit >>> 0;
+                w[V2W.COLUMN_GAP_VALUE] = f32Bits(gridInfo.columnGap.value);
                 touched = true;
               }
               if (gridInfo.rowGap) {
-                words[V2W.ROW_GAP_UNIT] = gridInfo.rowGap.unit >>> 0;
-                words[V2W.ROW_GAP_VALUE] = f32Bits(gridInfo.rowGap.value);
+                w[V2W.ROW_GAP_UNIT] = gridInfo.rowGap.unit >>> 0;
+                w[V2W.ROW_GAP_VALUE] = f32Bits(gridInfo.rowGap.value);
                 touched = true;
               }
               // Grid content alignment comes from the grid style object; the
@@ -5483,44 +5679,43 @@ export function createRustLayout(options = {}) {
               const justifyRaw = sidePickGridValue(gs, ['justifyContent', 'justify-content']);
               const justifyCode = enumCodeOf(STYLE_V2_ENUM.alignment, sideCleanKeyword(justifyRaw) || 'normal');
               if (justifyCode) {
-                words[V2W.JUSTIFY_CONTENT] = justifyCode >>> 0;
+                w[V2W.JUSTIFY_CONTENT] = justifyCode >>> 0;
                 touched = true;
               }
               const alignContentRaw = sidePickGridValue(gs, ['alignContent', 'align-content']);
               const alignContentCode = enumCodeOf(STYLE_V2_ENUM.alignment, sideCleanKeyword(alignContentRaw) || 'normal');
               if (alignContentCode) {
-                words[V2W.ALIGN_CONTENT] = alignContentCode >>> 0;
+                w[V2W.ALIGN_CONTENT] = alignContentCode >>> 0;
                 touched = true;
               }
-              if (touched) info.words = words;
+              void touched;
             }
           }
         }
         if (isGridChild) {
-          const wTag = info.words[V2W.WIDTH_UNIT] >>> 0;
-          const hTag = info.words[V2W.HEIGHT_UNIT] >>> 0;
+          const wTag = words[V2W.WIDTH_UNIT] >>> 0;
+          const hTag = words[V2W.HEIGHT_UNIT] >>> 0;
           const widthDefinite = wTag !== 0 && wTag !== V2U.autoKeyword;
           const heightDefinite = hTag !== 0 && hTag !== V2U.autoKeyword;
-          const autoLeft = (info.words[V2W.MARGIN_LEFT_UNIT] >>> 0) === V2U.autoKeyword;
-          const autoRight = (info.words[V2W.MARGIN_RIGHT_UNIT] >>> 0) === V2U.autoKeyword;
-          const autoTop = (info.words[V2W.MARGIN_TOP_UNIT] >>> 0) === V2U.autoKeyword;
-          const autoBottom = (info.words[V2W.MARGIN_BOTTOM_UNIT] >>> 0) === V2U.autoKeyword;
+          const autoLeft = (words[V2W.MARGIN_LEFT_UNIT] >>> 0) === V2U.autoKeyword;
+          const autoRight = (words[V2W.MARGIN_RIGHT_UNIT] >>> 0) === V2U.autoKeyword;
+          const autoTop = (words[V2W.MARGIN_TOP_UNIT] >>> 0) === V2U.autoKeyword;
+          const autoBottom = (words[V2W.MARGIN_BOTTOM_UNIT] >>> 0) === V2U.autoKeyword;
           if ((widthDefinite && (autoLeft || autoRight)) || (heightDefinite && (autoTop || autoBottom))) {
             // The kernel grid placement resolves justify-self/align-self but
             // does not redistribute free space to auto margins; map grid-item
             // auto margins onto the equivalent alignment keyword.
-            const words = info.words.slice(0, STYLE_WORDS);
+            const w = mutableWords();
             if (widthDefinite && (autoLeft || autoRight)) {
               const kw = autoLeft && autoRight ? 'center' : (autoLeft ? 'end' : 'start');
               const code = enumCodeOf(STYLE_V2_ENUM.alignment, kw);
-              if (code) words[V2W.JUSTIFY_SELF] = code >>> 0;
+              if (code) w[V2W.JUSTIFY_SELF] = code >>> 0;
             }
             if (heightDefinite && (autoTop || autoBottom)) {
               const kw = autoTop && autoBottom ? 'center' : (autoTop ? 'end' : 'start');
               const code = enumCodeOf(STYLE_V2_ENUM.alignment, kw);
-              if (code) words[V2W.ALIGN_SELF] = code >>> 0;
+              if (code) w[V2W.ALIGN_SELF] = code >>> 0;
             }
-            info.words = words;
           }
         }
         const v2Display = info.words[V2W.DISPLAY] >>> 0;
@@ -5528,23 +5723,18 @@ export function createRustLayout(options = {}) {
           || v2Display === tableDisplayCode
           || v2Display === inlineTableDisplayCode
           || v2Display === tableCellDisplayCode;
-        if (isTableish) {
+        if (isTableish && (words[V2_REF_WORD.TABLE_STYLES] >>> 0) === 0) {
           const tableCtx = {
             fontSize: info.snapshot && Number.isFinite(info.snapshot.fontSize) ? info.snapshot.fontSize : 16,
             rootFontSize,
             viewport: tableCtxViewport,
           };
-          let tableFields = null;
-          const v2TableRef = info.words[V2_TABLE_STYLE_REF_WORD] >>> 0;
-          const v2Tables = env.styleRecordV2SideTables;
-          if (v2TableRef > 0 && v2Tables && Array.isArray(v2Tables.tableStyles)) {
-            const v2Row = v2Tables.tableStyles[v2TableRef - 1];
-            if (v2Row && typeof v2Row === 'object') tableFields = tableFieldsFromV2Row(v2Row, tableCtx);
+          const tableRow = collectUst1TableHookRow(node, info.record, env, tableCtx);
+          if (tableRow !== null) {
+            mutableWords()[V2_REF_WORD.TABLE_STYLES] = ust1PushRow(ust1, "tableStyles", tableRow);
           }
-          if (!tableFields) tableFields = collectSideTableStyle(node, info.record, env, tableCtx);
-          for (const f of tableFields) fields.push(f);
         }
-        let declaredOverflow = rev1TextOverflowMode(info.words);
+        let declaredOverflow = rev1TextOverflowMode(words);
         if (declaredOverflow !== null) {
           // Rev1 word 121 is authoritative for this element row too.
         } else if (textAncestorRow[row] !== 0) {
@@ -5557,22 +5747,30 @@ export function createRustLayout(options = {}) {
           }
         }
         if (declaredOverflow !== null) {
-          const payload = textOverflowPayload(declaredOverflow, null);
-          if (payload) fields.push([SIDE_FIELD.TEXT_OVERFLOW, payload]);
+          const code = declaredOverflow === 'ellipsis' ? 2 : 1;
+          if ((words[121] >>> 0) !== code && bumpRev1()) mutableWords()[121] = code;
         }
-        const transformPctFlags = transformPctFlagsForRow(info);
-        if (transformPctFlags !== 0) fields.push([SIDE_FIELD.TRANSFORM_PCT_FLAGS, [transformPctFlags]]);
-        // Rev1 word 122/123 wins over the AIRS field-20 fallback (M142):
-        // when the record carries a numeric vertical-align, the kernel
-        // applies it directly, so no legacy side payload is emitted.
-        if (typeof info.verticalAlignRaw === 'string' && rev1VerticalAlignUnit(info.words) === 0) {
+        // Rev1 word 122/123 wins over the legacy numeric vertical-align channel:
+        // when the record already carries a numeric vertical-align the legacy
+        // payload is not emitted.
+        if (typeof info.verticalAlignRaw === 'string' && rev1VerticalAlignUnit(words) === 0) {
           const vaPayload = sideVerticalAlignPayload(info.verticalAlignRaw);
-          if (vaPayload) fields.push([SIDE_FIELD.VERTICAL_ALIGN, vaPayload]);
+          if (vaPayload && bumpRev1()) {
+            const w = mutableWords();
+            w[122] = vaPayload[0] >>> 0;
+            w[123] = vaPayload[1] >>> 0;
+          }
         }
-        if (fields.length > 0) sideTableRecords.push([row, fields]);
+        // Transform percent flags: an existing nonzero rev1 word 125 wins (kernel
+        // precedence); otherwise the transforms-row/legacy-table flags are written.
+        const transformPctFlags = transformPctFlagsForRow(info);
+        if (transformPctFlags !== 0 && (words[125] >>> 0) === 0 && bumpRev1()) {
+          mutableWords()[125] = transformPctFlags >>> 0;
+        }
+        if (patched) info.words = words;
       }
+      sideTableWords = encodeUst1SideTableWords(ust1);
     }
-    const sideTableWords = encodeSideTableStream(sideTableRecords);
 
     // 3. Text runs (real text nodes first, then pseudo content texts).
     const runs = [];

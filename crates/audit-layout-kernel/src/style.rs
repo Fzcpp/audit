@@ -1776,14 +1776,31 @@ pub(crate) fn typed_style_rev1_text_overflow(words: &[u32]) -> Option<&'static s
     typed_style_rev1_fields(words).ok().flatten()?.text_overflow()
 }
 
+/// 逐行 transformPctFlags 有效值：rev 1 word 125 非 0 优先，否则回退侧表标志。
+pub(crate) fn effective_transform_pct_flags_with_fallback(
+    words: &[u32],
+    side_flags: u32,
+) -> u32 {
+    typed_style_rev1_transform_pct_flags(words).unwrap_or(side_flags)
+}
+
 /// 逐行 transformPctFlags 有效值：rev 1 word 125 非 0 优先，否则回退 AIRS field 19。
 pub(crate) fn effective_transform_pct_flags(
     words: &[u32],
     side: Option<&crate::layout::side_tables::V2SideStyle>,
 ) -> u32 {
-    typed_style_rev1_transform_pct_flags(words)
-        .or_else(|| side.map(|style| style.transform_pct_flags))
-        .unwrap_or(0)
+    effective_transform_pct_flags_with_fallback(
+        words,
+        side.map(|style| style.transform_pct_flags).unwrap_or(0),
+    )
+}
+
+/// 逐行 text-overflow 有效模式：rev 1 word 121 非 0 优先，否则回退侧表模式。
+pub(crate) fn effective_text_overflow_with_fallback(
+    words: &[u32],
+    side_overflow: Option<&'static str>,
+) -> Option<&'static str> {
+    typed_style_rev1_text_overflow(words).or(side_overflow)
 }
 
 /// 逐行 text-overflow 有效模式：rev 1 word 121 非 0 优先，否则回退 AIRS field 18。
@@ -1791,7 +1808,7 @@ pub(crate) fn effective_text_overflow(
     words: &[u32],
     side: Option<&crate::layout::side_tables::V2SideStyle>,
 ) -> Option<&'static str> {
-    typed_style_rev1_text_overflow(words).or_else(|| side.and_then(|style| style.text_overflow))
+    effective_text_overflow_with_fallback(words, side.and_then(|style| style.text_overflow))
 }
 
 }
