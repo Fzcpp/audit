@@ -35,8 +35,8 @@ pub(crate) fn ensure_thread_local_state() {
 /// bytes and return its pointer in wasm linear memory. The host copies one
 /// input table here and immediately hands the pointer to the matching
 /// `air_render_set_*` export (which copies it into the session). Returns null
-/// for byte counts above `MAX_STAGE_BYTES`; u64 arithmetic keeps the word
-/// count exact on wasm32.
+/// for byte counts above `MAX_STAGE_BYTES` or when the allocation cannot be
+/// reserved; u64 arithmetic keeps the word count exact on wasm32.
 #[no_mangle]
 pub extern "C" fn air_render_input_ensure_capacity(bytes: u32) -> *mut u8 {
     let total_bytes = bytes as u64;
@@ -47,6 +47,10 @@ pub extern "C" fn air_render_input_ensure_capacity(bytes: u32) -> *mut u8 {
     INPUT_STAGE.with(|cell| {
         let mut stage = cell.borrow_mut();
         if stage.len() < words {
+            let additional = words - stage.len();
+            if stage.try_reserve(additional).is_err() {
+                return std::ptr::null_mut();
+            }
             stage.resize(words, 0);
         }
         stage.as_mut_ptr() as *mut u8
@@ -82,6 +86,27 @@ fn read_session<R>(handle: u32, f: impl FnOnce(&RenderSession) -> R) -> Option<R
     })
 }
 
+/// Whether `[ptr, ptr + count * 4)` lies inside the wasm linear memory.
+/// On non-wasm targets the bounds cannot be observed portably; callers pass
+/// host slices there.
+#[cfg(target_arch = "wasm32")]
+fn pointer_range_in_memory(ptr: *const u32, count: usize) -> bool {
+    let start = ptr as usize;
+    let Some(len) = count.checked_mul(std::mem::size_of::<u32>()) else {
+        return false;
+    };
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let memory_bytes = core::arch::wasm32::memory_size(0) * 65536;
+    end <= memory_bytes
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn pointer_range_in_memory(_ptr: *const u32, _count: usize) -> bool {
+    true
+}
+
 unsafe fn copy_u32_words(ptr: *const u32, count: usize, cap_words: usize) -> Result<Vec<u32>, u32> {
     if count == 0 {
         return Ok(Vec::new());
@@ -90,6 +115,9 @@ unsafe fn copy_u32_words(ptr: *const u32, count: usize, cap_words: usize) -> Res
         return Err(STATUS_INVALID_ARGUMENT);
     }
     if count > cap_words {
+        return Err(STATUS_INVALID_ARGUMENT);
+    }
+    if !pointer_range_in_memory(ptr, count) {
         return Err(STATUS_INVALID_ARGUMENT);
     }
     let slice = std::slice::from_raw_parts(ptr, count);

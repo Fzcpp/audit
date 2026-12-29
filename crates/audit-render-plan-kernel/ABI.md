@@ -19,27 +19,27 @@ parity/ABI tests under `test/air-render-plan-kernel/`.
 All parity checks compare against the live JS implementation:
 
 - `src/air-runtime/render-plan.mjs`
-  - `visit` (:10213), `visitTextNode` (:9995), `paintBoxSurface` (:9013,
+  - `visit` (:11752), `visitTextNode` (:11534), `paintBoxSurface` (:10553,
     combined background+border path and the legacy single `GRAD_REF` gradient
-    path), `emitItem` (:8055)
-  - `classifyChildren` (:6934), `contentClipRect` (:6583), `resolveBoxRadii`
-    (:1277), `rectIntersectsClip` (:6165), `toScreenRect` (:6177)
-  - `normalizeGradient` (:5736), `resolveGradientStopOffsets` (:5145),
-    `radialGeometryOf` (:5842) with `parseRadialPosition` (:5786), and
-    `createGradientTableBuilder` (:5963, `addStops` / `build`)
-  - `renderPlanItemToInstanceFields` (:12025), `packRenderPlan` (:11011)
+    path), `emitItem` (:9589)
+  - `classifyChildren` (:8377), `contentClipRect` (:8026), `resolveBoxRadii`
+    (:1323), `rectIntersectsClip` (:7608), `toScreenRect` (:7620)
+  - `normalizeGradient` (:7179), `resolveGradientStopOffsets` (:6588),
+    `radialGeometryOf` (:7285) with `parseRadialPosition` (:7229), and
+    `createGradientTableBuilder` (:7406, `addStops` / `build`)
+  - `renderPlanItemToInstanceFields` (:12025), `packRenderPlan` (:12550)
   - Element transforms: `normalizeMatrix` (:1348),
     `resolveStyleTransformSide` (:1625), `elementLocalTransform` (:9287),
     `layoutBoxResolvedTransform` (:9272), `isPureTranslation` (:9282),
     `resolveTransformPercentMatrix` + `cleanMatrix`
-    (`src/air-style/resolver.mjs` :1862 / :1968),
+    (`src/air-style/resolver.mjs` :1946 / :2052),
     `normalizeTransformOriginRecord` (:4444), `resolveOriginAxisPx` (:4502),
     `resolveTransformOriginPx` (:4526), and the `aMatLoc1` / `aMatLoc2`
     packing slots (`renderPlanItemToInstanceFields` :12025).
 - `src/air-contracts/instance-layout.mjs`: `INSTANCE_ATTRIBS` (:41, 44 floats /
   176 B), `writeInstance` (:73), `RENDER_KIND` (:57)
-- `src/air-render/batch.mjs`: `computeBatchesInto` (:4222), `groupInstances`
-  (:4367, default options)
+- `src/air-render/batch.mjs`: `computeBatchesInto` (:4342), `groupInstances`
+  (:4503, default options)
 - `src/air-contracts/style-record-v2.mjs` (layout words; SideRef words 108..119
   are 1-based row ids, 0 = none) and
   `src/air-style/style-record-v2-emit.mjs` `STYLE_V2_PAINT_WORD` (:178)
@@ -335,9 +335,15 @@ Handle table is a thread-local `RefCell<Vec<Option<RenderSession>>>`; handle
 - `air_render_input_ensure_capacity(bytes) -> ptr`: grows a persistent u32
   staging buffer capped at 1 GiB, returns a 4-byte-aligned pointer in wasm
   memory, or null (0) when `bytes` exceeds the cap (u64 word math, no wasm32
-  wrap). The host must re-create views on `memory.buffer` after every call
-  that can grow memory.
+  wrap) or when the allocation cannot be reserved. The host must re-create
+  views on `memory.buffer` after every call that can grow memory.
 - `air_render_input_capacity_u32() -> u32`
+- Input table pointers passed to the `set_*` exports must be non-null and
+  4-byte aligned when their word count is non-zero, and the whole
+  `[ptr, ptr + count * 4)` range must lie inside the wasm linear memory;
+  any violation (including countable over-the-end ranges and aligned pointers
+  outside memory) returns `STATUS_INVALID_ARGUMENT` before any slicing. A
+  zero word count never dereferences the pointer (null accepted).
 - `air_render_set_viewport(h, width, height, dpr, scroll_x, scroll_y) -> u32`
 - `air_render_set_tree(h, nodes_ptr, node_words, children_ptr, child_words) -> u32`
 - `air_render_set_styles(h, rows_ptr, style_words) -> u32`
@@ -597,16 +603,42 @@ cp crates/audit-render-plan-kernel/target/wasm32-unknown-unknown/release/audit_r
 node --test test/air-render-plan-kernel/*.test.mjs
 ```
 
-Provenance (M97, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
-is 121,888 B, sha256
-`f317c825c9c893bf866721c845117ba539492eb21b4dc6a2b6affe6c5e7ca129`, 0 imports,
-43 function exports + `memory` / `__data_end` / `__heap_base`; two fresh
-`CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical to
-the committed artifact (same sha256; size/sha are provenance only — no exact
+Deterministic fuzz / property coverage (M127): `tests/fuzz_property.rs` (fixed
+SplitMix64 seeds, no external crates) drives random StyleRecord rows, gradient
+and transform rows, `gradient::GradientTableBuilder` stop lists, plan builds
+from raw and structured tables, instance packing / default batch grouping and
+`session::RenderSession` staging/build sequences; every error path must be a
+stable protocol code or an `Unsupported` feature and every success must be
+internally consistent and replay byte-identically. `test/air-render-plan-kernel/fuzz.test.mjs`
+adds 80 seeded randomized scenes checked for full parity against the JS
+`buildRenderPlan` / `packRenderPlan` / `groupInstances` reference, 220
+deterministic raw-table mutations (no trap; fail-closed clearing; deterministic
+replay), u32 range-overflow tables (`child_start + child_count`,
+`glyph_start + glyph_count`, `stop_start + stop_count`), ABI invalid-handle /
+staging-cap / pointer-bounds edge cases, and randomized gradient builders
+(64-stop cap, dedupe, power-of-two capacity).
+
+Hardening added in M127: `node_children` and the `build_plan` precheck compute
+child ranges in u64 (a `child_start + child_count` u32 sum used to wrap on
+wasm32 and turn the `children-range-out-of-bounds` protocol error into an
+out-of-range slice trap); the `set_*` staging copy validates that the pointer
+range lies inside wasm linear memory before slicing (out-of-memory aligned
+pointers return `STATUS_INVALID_ARGUMENT` instead of trapping); staging growth
+uses `Vec::try_reserve` so an allocation failure returns null instead of
+aborting.
+
+Provenance (M127, 2026-12-29): committed `dist/audit_render_plan_kernel.wasm`
+is 122,163 B, sha256
+`af59047f9c4bc17e5500a19027497095d0122653c1eb88cc2f9c17977e2a2056`, 0 imports,
+43 function exports + `memory` / `__data_end` / `__heap_base` (46 exports); three
+fresh `CARGO_TARGET_DIR` offline `--locked` release rebuilds were byte-identical
+to the committed artifact (same sha256; size/sha are provenance only — no exact
 pin is asserted by tests). M97 added the `rlib` embedding API (`core_embed`)
-without changing the ABI version or export names; the rebuild reordered
-function/code indices, so the blob differs from the M70 artifact (121,888 B,
-sha256 `b188023afe81d512bf8b3f1bd879ac9bce8f44083158eb9508f6938f20792e1a`,
-same 46 exports / 0 imports). Prior v2 artifact (M41): 116,355 B, sha256
+without changing the ABI version or export names; its artifact was 121,888 B,
+sha256 `f317c825c9c893bf866721c845117ba539492eb21b4dc6a2b6affe6c5e7ca129`
+(same 46 exports / 0 imports). The M97 rebuild reordered function/code indices,
+so its blob differs from the M70 artifact (121,888 B, sha256
+`b188023afe81d512bf8b3f1bd879ac9bce8f44083158eb9508f6938f20792e1a`). Prior v2
+artifact (M41): 116,355 B, sha256
 `7f56c7cd614d11a6dc837d3c91a6491171bb22231a38ded0cfab949df3374ddb`, 39 function
 exports.

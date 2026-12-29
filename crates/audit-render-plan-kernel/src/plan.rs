@@ -129,6 +129,7 @@ pub struct PlanInput<'a> {
 /// Result of one full build: emitted items plus the `uGradTable` frame built
 /// while emitting legacy `GRAD_REF` gradient items (`None` when no gradient
 /// stops were interned).
+#[derive(Debug)]
 pub struct PlanOutput {
     pub items: Vec<Item>,
     pub grad_table: Option<GradientTable>,
@@ -381,12 +382,15 @@ impl<'a> Walker<'a> {
     }
 
     fn node_children(&self, node: &NodeRow) -> Result<&'a [u32], PlanError> {
-        let start = node.child_start as usize;
-        let end = start + node.child_count as usize;
-        if end > self.input.children.len() {
+        // u64 range math: on wasm32 `usize` is 32-bit and `start + count` would
+        // wrap for hostile `child_start` / `child_count` pairs, turning the
+        // protocol error into an out-of-range slice panic.
+        let start = node.child_start as u64;
+        let end = start + node.child_count as u64;
+        if end > self.input.children.len() as u64 {
             return Err(PlanError::protocol("children-range-out-of-bounds"));
         }
-        Ok(&self.input.children[start..end])
+        Ok(&self.input.children[start as usize..end as usize])
     }
 
     fn subtree_extent(&self, root_index: usize) -> Result<Option<[f64; 4]>, PlanError> {
@@ -1214,11 +1218,13 @@ pub fn build_plan(input: &PlanInput<'_>) -> Result<PlanOutput, PlanError> {
         if row.style_row as usize >= style_count {
             return Err(PlanError::protocol("style-row-out-of-range"));
         }
-        let start = row.child_start as usize;
-        let end = start + row.child_count as usize;
-        if end > input.children.len() {
+        let start = row.child_start as u64;
+        let end = start + row.child_count as u64;
+        if end > input.children.len() as u64 {
             return Err(PlanError::protocol("children-range-out-of-bounds"));
         }
+        let start = start as usize;
+        let end = end as usize;
         if row.kind > NODE_KIND_TEXT {
             return Err(PlanError::protocol("unknown-node-kind"));
         }
