@@ -368,6 +368,43 @@
  * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
  * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
+ * Unified core wasm (M129, opt-in): `options.coreWasmUrl` /
+ * `input.coreWasmUrl` (or `options.unifiedCore` / `input.unifiedCore`, or
+ * `options.coreWasm` / `input.coreWasm`) enables the optional
+ * `audit_core.wasm` loading path. Without any of them the boot path is
+ * unchanged (legacy layout/shaper wasm resolution, no `unifiedCore` assembly
+ * option, `boot.core === null`). When enabled, init resolves candidates via
+ * `resolveCoreWasmUrlCandidates` (default `crates/audit-core/dist/
+ * audit_core.wasm` relative to the game base, root-relative and bare-relative
+ * fallbacks; an explicit URL resolves against the bases only), fetches each
+ * candidate through `loader.fetchWasm` (plain preferred, `.wasm.br` fallback
+ * per M109 when `wasmBr`/`allowWasmBr` or an injected decompressor opts in,
+ * 64 MiB `maxBytes` cap, magic checked) or the legacy plain
+ * `fetchBytes` + unwrap path otherwise, then instantiates and validates via
+ * `src/air-kernel-core/core-loader.mjs` `loadCoreWasmAsync` (ABI version,
+ * capability mask, all 109 function exports + `memory`). A prebuilt
+ * `coreWasm` (bytes / `WebAssembly.Module` / instance / exports / injected
+ * loader function) skips fetching entirely. Every failure fails closed:
+ * `AIR_WEB_BOOT_CORE_WASM_FETCH_FAILED` (no candidate yielded bytes),
+ * `AIR_WEB_BOOT_CORE_WASM_LOAD_FAILED` (core-loader rejection), or
+ * `AIR_WEB_BOOT_CORE_WASM_INVALID` (invalid namespace capability bits) —
+ * never a silent legacy fallback once the caller opted in. On success the
+ * validated `{ exports, memory, capabilities }` handle is exposed as
+ * `boot.core` (with `boot.unifiedCore` as an alias), forwarded verbatim to
+ * the assembly as `options.unifiedCore`, and reported (capabilities + the
+ * winning URL/source) in diagnostics `core`. The real assembly consumes that
+ * binding end-to-end (layout engine injection, FONT-capability font shaper
+ * wrapping, RENDER-capability runtime deps when a resolver is supplied, and
+ * the layout auto-loader exemption); `options.renderPlanKernelResolver` and
+ * pre-resolved `options.renderPlanKernel` / `renderPlanBridge` /
+ * `renderPlanCore` are forwarded verbatim to the assembly so the runtime
+ * render-plan kernel can resolve from the core. Explicit `coreWasmUrl` /
+ * `unifiedCore` / `coreWasm` sources are mutually exclusive. The
+ * `deps.loadCoreWasm` seam (function) replaces the core-loader call for
+ * hosts that instantiate cores themselves; `deps.WebAssembly` /
+ * `options.WebAssembly` is forwarded as the injected WA namespace
+ * (`null` explicitly disables the ambient fallback).
+ *
  * Pure JS: zero Node imports, no ambient host globals (window/document/fetch/globalThis are
  * reached only through the injected env/options/deps), no eval / Function constructor.
  */
@@ -416,9 +453,11 @@ import {
   findMainCanvas,
   isNodeConnected,
   isObjectLike,
+  resolveCoreWasmUrlCandidates,
   resolveDocumentBaseUrl,
   tagLowerOf,
 } from './resources.mjs';
+import { loadCoreWasmAsync } from '../air-kernel-core/core-loader.mjs';
 import { createLayoutFeedback } from './layout.mjs';
 import { installGlSourceUnwrap } from './gl-sources.mjs';
 import { INSTANCE_STRIDE_FLOATS } from '../air-contracts/instance-layout.mjs';
@@ -809,6 +848,21 @@ function validateFactoryInput(input) {
   validateFn('decompressBrotli', input.decompressBrotli);
   validateFn('decompressBrotli', options.decompressBrotli);
   validateFn('decompressBr', options.decompressBr);
+  validateFn('decompressBr', input.decompressBr);
+  // M129 unified-core seam: an injected core loader / WA namespace. The
+  // namespace may be an object or explicit null (disable the ambient
+  // fallback inside the core loader); any other shape fails closed here so
+  // a mis-typed host surfaces INVALID_OPTIONS at factory time.
+  validateFn('loadCoreWasm', options.loadCoreWasm);
+  validateFn('loadCoreWasm', deps.loadCoreWasm);
+  for (const [name, value] of [
+    ['WebAssembly', input.WebAssembly !== undefined ? input.WebAssembly : options.WebAssembly],
+    ['WebAssembly', deps.WebAssembly],
+  ]) {
+    if (value !== undefined && value !== null && (typeof value !== 'object' && typeof value !== 'function')) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, `createAirGameBoot: ${name} must be a WebAssembly namespace object (or null)`);
+    }
+  }
   validateFn('evaluator', options.evaluator);
   validateFn('evaluator', deps.evaluate);
   validateFn('present', options.present);
@@ -818,6 +872,7 @@ function validateFactoryInput(input) {
   validateFn('findMainCanvas', options.findMainCanvas);
   validateFn('getStyleOf', options.getStyleOf);
   validateFn('decodeImage', options.decodeImage);
+  validateFn('renderPlanKernelResolver', options.renderPlanKernelResolver);
   // M897: keyframes providers accept the shapes air-runtime's lookup accepts
   // (function `(name) => frames`, Map, plain `{ name: frames }` object, or a
   // `[{ name, frames }]` list); primitives fail closed.
@@ -1173,6 +1228,47 @@ function validateFactoryInput(input) {
   const decompressBr = typeof options.decompressBr === 'function' ? options.decompressBr : null;
   const wasmBrEnabled = wasmBrRaw === true || decompressBrotli !== null || decompressBr !== null;
 
+  // M129 unified-core opt-in (see the module header): explicit URL, a
+  // prebuilt `unifiedCore` handle, or a `coreWasm` source (bytes / module /
+  // instance / exports / loader function). The three explicit forms are
+  // mutually exclusive; absent all three the boot path is unchanged and no
+  // core option is forwarded to the assembly. Unknown shapes fail closed at
+  // factory time instead of surfacing as assembly failures.
+  const coreWasmUrlRaw = input.coreWasmUrl !== undefined ? input.coreWasmUrl : options.coreWasmUrl;
+  if (coreWasmUrlRaw !== undefined && coreWasmUrlRaw !== null && typeof coreWasmUrlRaw !== 'string') {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: coreWasmUrl must be a string');
+  }
+  const coreWasmUrl = typeof coreWasmUrlRaw === 'string' && coreWasmUrlRaw.trim().length > 0
+    ? coreWasmUrlRaw.trim()
+    : null;
+  const unifiedCoreRaw = input.unifiedCore !== undefined ? input.unifiedCore : options.unifiedCore;
+  if (unifiedCoreRaw !== undefined && unifiedCoreRaw !== null
+    && (!isObjectLike(unifiedCoreRaw) || Array.isArray(unifiedCoreRaw))) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: unifiedCore must be a core handle object ({ exports, memory, capabilities }), exports object, wasm instance, or module');
+  }
+  const coreWasmRaw = input.coreWasm !== undefined ? input.coreWasm : options.coreWasm;
+  if (coreWasmRaw !== undefined && coreWasmRaw !== null) {
+    const coreBytesLike = coreWasmRaw instanceof ArrayBuffer
+      || ArrayBuffer.isView(coreWasmRaw)
+      || Array.isArray(coreWasmRaw);
+    if (!coreBytesLike && typeof coreWasmRaw !== 'function' && !isObjectLike(coreWasmRaw)) {
+      throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: coreWasm must be wasm bytes, a WebAssembly.Module, an instance/exports object, or a loader function returning one of those');
+    }
+  }
+  const explicitCoreForms = [coreWasmUrl !== null, unifiedCoreRaw !== undefined && unifiedCoreRaw !== null, coreWasmRaw !== undefined && coreWasmRaw !== null]
+    .filter((flag) => flag === true).length;
+  if (explicitCoreForms > 1) {
+    throw airWebBootError(CODES.INVALID_OPTIONS, 'createAirGameBoot: options.coreWasmUrl, options.unifiedCore and options.coreWasm are mutually exclusive');
+  }
+  const coreEnabled = explicitCoreForms === 1;
+  const coreWasm = coreWasmRaw !== undefined && coreWasmRaw !== null ? coreWasmRaw : null;
+  const unifiedCore = unifiedCoreRaw !== undefined && unifiedCoreRaw !== null ? unifiedCoreRaw : null;
+  const loadCoreWasmFn = typeof options.loadCoreWasm === 'function' ? options.loadCoreWasm
+    : (typeof deps.loadCoreWasm === 'function' ? deps.loadCoreWasm : null);
+  const coreWebAssembly = input.WebAssembly !== undefined ? input.WebAssembly
+    : (options.WebAssembly !== undefined ? options.WebAssembly
+      : (deps.WebAssembly !== undefined ? deps.WebAssembly : undefined));
+
   for (const key of ['clickThresholdPx', 'clickIntervalMs']) {
     if (options[key] !== undefined && options[key] !== null) {
       if (typeof options[key] !== 'number' || !Number.isFinite(options[key]) || options[key] < 0) {
@@ -1259,6 +1355,12 @@ function validateFactoryInput(input) {
     wasmBr: wasmBrEnabled,
     decompressBrotli,
     decompressBr,
+    coreEnabled,
+    coreWasmUrl,
+    coreWasm,
+    unifiedCore,
+    loadCoreWasmFn,
+    coreWebAssembly,
     composite: composite || null,
     cssTexts: Array.isArray(cssTexts) ? cssTexts.slice() : [],
     precompiledRules,
@@ -1367,6 +1469,7 @@ export function createAirGameBoot(input = {}) {
   let presenter = null;
   let inputBridge = null;
   let handle = null;
+  let coreInfo = null;
   let layoutFeedback = null;
   let bootPlatform = null;
   let bootClock = null;
@@ -1660,6 +1763,8 @@ export function createAirGameBoot(input = {}) {
     canvasBackend: null,
     presenter: null,
     runtimeHandle: null,
+    core: null,
+    unifiedCore: null,
     documentSync: null,
     layout: null,
     frameQueue: null,
@@ -6322,6 +6427,14 @@ export function createAirGameBoot(input = {}) {
       handle = null;
       attempt('assembly', () => { if (typeof h.dispose === 'function') h.dispose(); });
     }
+    // M129: boot owns the unified-core handle it loaded (URL/prebuilt forms);
+    // drop the reference after assembly teardown so post-dispose diagnostics
+    // still report `core.enabled` from `coreInfo` without retaining
+    // the live exports/memory.
+    if (boot.core !== null || boot.unifiedCore !== null) {
+      boot.core = null;
+      boot.unifiedCore = null;
+    }
     if (backend) {
       const b = backend;
       backend = null;
@@ -7225,8 +7338,132 @@ export function createAirGameBoot(input = {}) {
     // 12. AIR1 runtime assembly
     const createAssemblyFn = typeof deps.createAssembly === 'function' ? deps.createAssembly : createAir1RuntimeAssembly;
     const usingRealAssembly = createAssemblyFn === createAir1RuntimeAssembly;
-    if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper) {
+    if (usingRealAssembly && !cfg.shaperWasmBytes && !options.shaper && !cfg.coreEnabled) {
       throw airWebBootError(CODES.SHAPER_REQUIRED, 'air-web-boot: shaperWasmBytes (audit_font_shaper.wasm) or options.shaper is required for the AIR1 runtime assembly', {});
+    }
+    // M129 unified core (opt-in): resolve/fetch `audit_core.wasm` through the
+    // same candidate + M109 br-fallback discipline as the layout kernel,
+    // instantiate via the air-kernel-core loader contract, and expose the
+    // validated handle on `boot.core` / `boot.unifiedCore`. An explicitly
+    // opted-in core that cannot load fails closed with a typed
+    // `AIR_WEB_BOOT_CORE_WASM_*` code — never a silent legacy fallback.
+    let resolvedCore = null;
+    if (cfg.coreEnabled) {
+      const loadCore = async (coreOptions) => {
+        if (cfg.loadCoreWasmFn) {
+          let loaded;
+          try {
+            loaded = await cfg.loadCoreWasmFn(coreOptions);
+          } catch (err) {
+            throw airWebBootError(
+              CODES.CORE_WASM_LOAD_FAILED,
+              `air-web-boot: injected core loader failed: ${errorMessage(err)}`,
+              { cause: err },
+            );
+          }
+          if (!loaded || typeof loaded !== 'object' || !loaded.exports || typeof loaded.exports !== 'object') {
+            throw airWebBootError(
+              CODES.CORE_WASM_LOAD_FAILED,
+              'air-web-boot: injected core loader did not return a validated { exports, memory, capabilities } core handle',
+              {},
+            );
+          }
+          return loaded;
+        }
+        try {
+          return await loadCoreWasmAsync(coreOptions);
+        } catch (err) {
+          throw airWebBootError(
+            CODES.CORE_WASM_LOAD_FAILED,
+            `air-web-boot: unified core wasm failed to load: ${errorMessage(err)}`,
+            { cause: err, coreCode: err && err.code ? err.code : null },
+          );
+        }
+      };
+      const coreOptionsFor = (extra) => {
+        const coreOptions = { ...extra };
+        if (cfg.coreWebAssembly !== undefined) coreOptions.WebAssembly = cfg.coreWebAssembly;
+        return coreOptions;
+      };
+      const CORE_CAP_LAYOUT = 1 << 1;
+      const CORE_CAP_RESERVED = 1 << 0;
+      const CORE_KNOWN_MASK = 0x7e;
+      const assertCoreLayoutCapable = (handleObj) => {
+        const capabilities = handleObj && typeof handleObj.capabilities === 'number' ? handleObj.capabilities >>> 0 : null;
+        const invalid = capabilities === null
+          || (capabilities & CORE_CAP_RESERVED) !== 0
+          || (capabilities & ~CORE_KNOWN_MASK) !== 0
+          || (capabilities & CORE_CAP_LAYOUT) === 0;
+        if (invalid) {
+          throw airWebBootError(
+            CODES.CORE_WASM_INVALID,
+            `air-web-boot: unified core capabilities ${capabilities} do not advertise the layout namespace (bit 1) with a valid mask (reserved bit 0 = 0, known bits 1..6 only)`,
+            { capabilities },
+          );
+        }
+      };
+      if (cfg.unifiedCore !== null) {
+        // A prebuilt handle ({ exports, memory, capabilities }) contributes
+        // its exports table; a bare exports table / instance passes through.
+        const prebuiltExports = cfg.unifiedCore && typeof cfg.unifiedCore === 'object'
+          && cfg.unifiedCore.exports && typeof cfg.unifiedCore.exports === 'object'
+          ? cfg.unifiedCore.exports
+          : cfg.unifiedCore;
+        resolvedCore = await loadCore(coreOptionsFor({ exports: prebuiltExports }));
+        assertCoreLayoutCapable(resolvedCore);
+        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0 };
+      } else if (cfg.coreWasm !== null) {
+        resolvedCore = await loadCore(coreOptionsFor({ loadBytes: cfg.coreWasm }));
+        assertCoreLayoutCapable(resolvedCore);
+        coreInfo = { source: 'prebuilt', url: null, capabilities: resolvedCore.capabilities >>> 0 };
+      } else {
+        const coreEnvHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
+          ? env.location.href
+          : null;
+        const coreUrls = resolveCoreWasmUrlCandidates(baseUrlResolved, cfg.coreWasmUrl, coreEnvHref);
+        let fetchedCore = null;
+        let lastCoreError = null;
+        let lastCoreUrl = coreUrls[0] || null;
+        for (const candidateUrl of coreUrls) {
+          try {
+            if (cfg.wasmBr === true && typeof loader.fetchWasm === 'function') {
+              fetchedCore = await loader.fetchWasm(candidateUrl, { maxBytes: 64 * 1024 * 1024, preferBr: true });
+            } else {
+              const fetchedBytes = await loader.fetchBytes(candidateUrl, { maxBytes: 64 * 1024 * 1024 });
+              const bytes = await unwrapLayoutWasmBytes(fetchedBytes, candidateUrl);
+              fetchedCore = { bytes, url: candidateUrl, source: 'plain', compressedBytes: bytes.byteLength, decompressedBytes: bytes.byteLength };
+            }
+            lastCoreUrl = fetchedCore && typeof fetchedCore.url === 'string' ? fetchedCore.url : candidateUrl;
+            lastCoreError = null;
+            break;
+          } catch (err) {
+            fetchedCore = null;
+            lastCoreError = err;
+            lastCoreUrl = candidateUrl;
+            checkDisposed('core-wasm');
+          }
+        }
+        if (!fetchedCore || !fetchedCore.bytes || fetchedCore.bytes.byteLength === 0) {
+          throw airWebBootError(
+            CODES.CORE_WASM_FETCH_FAILED,
+            `air-web-boot: failed to fetch unified core wasm from ${lastCoreUrl}: ${errorMessage(lastCoreError)}`,
+            { url: lastCoreUrl, cause: lastCoreError },
+          );
+        }
+        checkDisposed('core-wasm');
+        resolvedCore = await loadCore(coreOptionsFor({ wasmBytes: fetchedCore.bytes }));
+        assertCoreLayoutCapable(resolvedCore);
+        coreInfo = {
+          source: fetchedCore.source || 'plain',
+          url: lastCoreUrl,
+          capabilities: resolvedCore.capabilities >>> 0,
+          compressedBytes: typeof fetchedCore.compressedBytes === 'number' ? fetchedCore.compressedBytes : null,
+          decompressedBytes: typeof fetchedCore.decompressedBytes === 'number' ? fetchedCore.decompressedBytes : fetchedCore.bytes.byteLength,
+        };
+      }
+      boot.core = resolvedCore;
+      boot.unifiedCore = resolvedCore;
+      checkDisposed('core-wasm');
     }
     // Layout kernel wasm: explicit bytes/module/instance/exports win; otherwise
     // fetch audit_layout_kernel.wasm relative to the game base URL (or an
@@ -7244,7 +7481,7 @@ export function createAirGameBoot(input = {}) {
       || (layoutOptions && (layoutOptions.layoutWasmBytes || layoutOptions.layoutWasmModule
         || layoutOptions.layoutWasmInstance || layoutOptions.layoutExports || layoutOptions.layoutWasmExports)),
     );
-    if (usingRealAssembly && !explicitLayoutSource) {
+    if (usingRealAssembly && !explicitLayoutSource && !cfg.coreEnabled) {
       const envHref = env && env.location && typeof env.location.href === 'string' && env.location.href.length > 0
         ? env.location.href
         : null;
@@ -7691,6 +7928,11 @@ export function createAirGameBoot(input = {}) {
     else if (cfg.getKeyframes) assemblyOptions.getKeyframes = cfg.getKeyframes;
     else if (resolvedKeyframesProvider !== null) assemblyOptions.keyframesOf = resolvedKeyframesProvider;
     if (cfg.shaperWasmBytes) assemblyOptions.shaperWasmBytes = cfg.shaperWasmBytes;
+    // M129/M132: a validated unified-core handle rides to the assembly
+    // verbatim (layout engine injection, FONT-capability shaper wrapping,
+    // RENDER-capability runtime render-plan source). Explicit caller
+    // layout/shaper bytes still win over it.
+    if (resolvedCore !== null) assemblyOptions.unifiedCore = resolvedCore;
     if (resolvedLayoutWasmBytes) assemblyOptions.layoutWasmBytes = resolvedLayoutWasmBytes;
     for (const layoutKey of ['layoutWasmModule', 'layoutWasmInstance', 'layoutExports']) {
       if (cfg[layoutKey]) assemblyOptions[layoutKey] = cfg[layoutKey];
@@ -7704,6 +7946,10 @@ export function createAirGameBoot(input = {}) {
       'fontAsset', 'fontAssets', 'fontAssetFamily', 'strictFontAsset',
       'defaultFontWeight', 'defaultFontStyle', 'faceIndex', 'bootPrewarmMs', 'packOptions',
       'maxTextureBytes', 'publishDiagnostics',
+      // M132: render-plan kernel sources / resolver reach runtime deps through
+      // air-assembly (a raw RENDER-capable unifiedCore needs the resolver; a
+      // pre-resolved kernel/bridge/core wins over raw forwarding).
+      'renderPlanKernel', 'renderPlanBridge', 'renderPlanCore', 'renderPlanKernelResolver',
     ]) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
@@ -8350,6 +8596,16 @@ export function createAirGameBoot(input = {}) {
         ? safeCall(() => activePresenter.getStats(), null)
         : (boot.presenter && typeof boot.presenter.getStats === 'function' ? safeCall(() => boot.presenter.getStats(), null) : null),
       audio: audioDiagnostics(),
+      core: coreInfo ? {
+        enabled: true,
+        source: coreInfo.source,
+        url: coreInfo.url,
+        capabilities: coreInfo.capabilities,
+        ...(coreInfo.compressedBytes !== null && coreInfo.compressedBytes !== undefined
+          ? { compressedBytes: coreInfo.compressedBytes } : {}),
+        ...(coreInfo.decompressedBytes !== null && coreInfo.decompressedBytes !== undefined
+          ? { decompressedBytes: coreInfo.decompressedBytes } : {}),
+      } : { enabled: false, source: null, url: null, capabilities: null },
       input: activeBridge && typeof activeBridge.getState === 'function'
         ? safeCall(() => {
           const stateSnap = activeBridge.getState();
