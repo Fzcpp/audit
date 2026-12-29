@@ -73,7 +73,7 @@ test('serve-sample: getMimeType covers js/mjs/css/json/wasm/html with default oc
   assert.equal(getMimeType('boot.mjs'), 'text/javascript; charset=utf-8');
   assert.equal(getMimeType('styles.css'), 'text/css; charset=utf-8');
   assert.equal(getMimeType('data.json'), 'application/json; charset=utf-8');
-  assert.equal(getMimeType('audit_font_shaper.wasm'), 'application/wasm');
+  assert.equal(getMimeType('audit_core.wasm'), 'application/wasm');
   assert.equal(getMimeType('index.html'), 'text/html; charset=utf-8');
   assert.equal(getMimeType('UPPER.CSS'), 'text/css; charset=utf-8');
   assert.equal(getMimeType('unknown.bin'), 'application/octet-stream');
@@ -136,7 +136,7 @@ test('serve-sample: resolveSamplePath maps runner, game, src, crates, tools moun
   assert.equal(src.ok, true);
   assert.equal(src.mount, 'src');
 
-  const crates = resolveSamplePath('/crates/audit-font-shaper/dist/audit_font_shaper.wasm', GAME_DIR_OPT);
+  const crates = resolveSamplePath('/crates/audit-core/dist/audit_core.wasm', GAME_DIR_OPT);
   assert.equal(crates.ok, true);
   assert.equal(crates.mount, 'crates');
 
@@ -207,7 +207,7 @@ test('serve-sample: HTTP serves runner page, game files, src/crates/tools with n
       const srcRes = await fetch(`${srv.url}/src/air-web-boot/index.mjs`);
       assert.equal(srcRes.status, 200);
 
-      const wasmRes = await fetch(`${srv.url}/crates/audit-font-shaper/dist/audit_font_shaper.wasm`);
+      const wasmRes = await fetch(`${srv.url}/crates/audit-core/dist/audit_core.wasm`);
       assert.equal(wasmRes.status, 200);
       assert.equal(wasmRes.headers.get('content-type'), 'application/wasm');
 

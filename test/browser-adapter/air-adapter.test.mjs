@@ -21,7 +21,7 @@ import {
   normalizeAdapterEntry,
   protectSharedWebGLContext,
   resolveAdapterBaseUrl,
-  resolveAdapterLegacyWasm,
+  assertNoLegacyAdapterWasm,
   resolveAdapterPrebakeBootOptions,
   resolveAdapterWasmUrls,
   wrapAdapterHost,
@@ -319,7 +319,6 @@ test('bootAirAdapter 启动失败：ready=false、error 形状、dataset=error �
   assert.ok(
     [
       'ADAPTER_CORE_WASM_FETCH_FAILED',
-      'FONT_SHAPER_WASM_FETCH_FAILED',
       'GAME_ENTRY_FETCH_FAILED',
       'ADAPTER_FONT_ASSET_FETCH_FAILED',
     ].includes(adapter.error.code),
@@ -449,50 +448,49 @@ test('bootAirAdapter 默认抓取统一核心路径，不再抓取独立 shaper/
   assert.equal(fetchCalls.includes(`${coreUrl}.br`), false, '无解压器时不探测 .wasm.br');
 });
 
-test('bootAirAdapter 显式 legacyWasm 才抓取独立 shaper 并保留 layoutWasmUrl 路径', async () => {
-  const el = {
-    id: '',
-    textContent: '',
-    style: {},
-    setAttribute(name, value) { this[name] = value; },
-  };
-  const doc = {
-    documentElement: { dataset: {} },
-    body: { children: [], appendChild(node) { this.children.push(node); return node; } },
-    createElement(tag) { return tag === 'div' ? el : null; },
-    getElementById(id) { return id === 'air-adapter-error' ? el : null; },
-  };
-  const fetchCalls = [];
-  const win = {
-    location: { href: 'https://example.github.io/lowpoly-game/audit/fake-game/index.html' },
-    document: doc,
-    performance: { now: () => 0 },
-    fetch: async (url) => {
-      const href = String(url);
-      fetchCalls.push(href);
-      if (href.endsWith('/fake-game/game/index.html')) {
-        return { ok: true, status: 200, async text() { return '<!doctype html><html><body><div>x</div></body></html>'; } };
-      }
-      if (href.endsWith('/fake-game/font.faf1')) {
-        const bytes = new Uint8Array([1, 2, 3, 4]);
-        return { ok: true, status: 200, async arrayBuffer() { return bytes.buffer.slice(0); } };
-      }
-      return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
-    },
-  };
-  win.window = win;
-  const adapter = await bootAirAdapter({
-    gameId: 'fake-game',
-    entry: 'index.html',
-    engineBase: '../__engine/',
-    gameBase: './game/',
-    prebake: { rules: 'rules.apr1', keyframes: 'keyframes.json', fontAsset: { file: 'font.faf1', family: 'FakeSans' } },
-  }, { window: win, document: doc, legacyWasm: true });
-  assert.equal(adapter.ready, false);
-  assert.equal(adapter.error && adapter.error.code, 'FONT_SHAPER_WASM_FETCH_FAILED');
-  const shaperUrl = 'https://example.github.io/lowpoly-game/audit/__engine/crates/audit-font-shaper/dist/audit_font_shaper.wasm';
-  assert.equal(fetchCalls.includes(shaperUrl), true, `legacy 应抓取独立 shaper：${fetchCalls.join(' , ')}`);
-  assert.equal(fetchCalls.some((u) => u.includes('audit-core')), false, 'legacy 不抓取统一核心');
+test('bootAirAdapter 显式 legacyWasm（options/scene）已退役并 fail-closed，不抓取任何独立内核 wasm', async () => {
+  for (const legacyForm of [
+    (cfg) => ({ config: cfg, options: { legacyWasm: true } }),
+    (cfg) => ({ config: { ...cfg, legacyWasm: true }, options: {} }),
+    (cfg) => ({ config: cfg, options: { legacyWasm: 'yes' } }),
+  ]) {
+    const el = {
+      id: '',
+      textContent: '',
+      style: {},
+      setAttribute(name, value) { this[name] = value; },
+    };
+    const doc = {
+      documentElement: { dataset: {} },
+      body: { children: [], appendChild(node) { this.children.push(node); return node; } },
+      createElement(tag) { return tag === 'div' ? el : null; },
+      getElementById(id) { return id === 'air-adapter-error' ? el : null; },
+    };
+    const fetchCalls = [];
+    const config = {
+      gameId: 'fake-game',
+      entry: 'index.html',
+      engineBase: '../__engine/',
+      gameBase: './game/',
+      prebake: { rules: 'rules.apr1', keyframes: 'keyframes.json', fontAsset: { file: 'font.faf1', family: 'FakeSans' } },
+    };
+    const win = {
+      location: { href: 'https://example.github.io/lowpoly-game/audit/fake-game/index.html' },
+      document: doc,
+      performance: { now: () => 0 },
+      fetch: async (url) => {
+        fetchCalls.push(String(url));
+        return { ok: false, status: 404, async arrayBuffer() { return new ArrayBuffer(0); } };
+      },
+    };
+    win.window = win;
+    const { config: cfg2, options: opts2 } = legacyForm(config);
+    const adapter = await bootAirAdapter(cfg2, { window: win, document: doc, ...opts2 });
+    assert.equal(adapter.ready, false);
+    assert.equal(adapter.error && adapter.error.name, 'AirAdapterError');
+    assert.equal(adapter.error.code, 'ADAPTER_LEGACY_WASM_RETIRED');
+    assert.deepEqual(fetchCalls, [], 'legacy 请求在任何资源抓取之前 fail-closed');
+  }
 });
 
 test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧 overlay', () => {
@@ -514,15 +512,20 @@ test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧
   ]) {
     assert.equal(src.includes(rel), true, `缺少相对导入 ${rel}`);
   }
-  // M197: unified audit_core.wasm(+.wasm.br) is the default wasm source; the
-  // standalone shaper/layout fetch stays behind the explicit legacyWasm flag.
+  // M197/M215: unified audit_core.wasm(+.wasm.br) is the only wasm source; the
+  // standalone per-kernel dist paths are gone and legacy requests fail closed.
   assert.equal(src.includes("CORE_WASM_REL_PATH = 'crates/audit-core/dist/audit_core.wasm'"), true);
   assert.equal(src.includes('fetchAdapterCoreWasmBytes'), true);
   assert.equal(src.includes('loadCoreWasmAsync'), true);
   assert.equal(src.includes('unifiedCore'), true);
   assert.equal(src.includes('ADAPTER_CORE_WASM_FETCH_FAILED'), true);
   assert.equal(src.includes('ADAPTER_CORE_WASM_LOAD_FAILED'), true);
-  assert.equal(src.includes('legacyWasm'), true);
+  assert.equal(src.includes('assertNoLegacyAdapterWasm'), true, '退役 legacy 请求必须 fail-closed');
+  assert.equal(src.includes('ADAPTER_LEGACY_WASM_RETIRED'), true);
+  assert.equal(src.includes('crates/audit-font-shaper'), false, '不得引用独立 font shaper dist 路径');
+  assert.equal(src.includes('crates/audit-layout-kernel'), false, '不得引用独立 layout kernel dist 路径');
+  assert.equal(src.includes('SHAPER_WASM_REL_PATH'), false);
+  assert.equal(src.includes('LAYOUT_WASM_REL_PATH'), false);
   // M189: the Canvas measureText metrics provider fallback is gone; the only
   // metrics source is the baked FontAsset, and its absence fails closed.
   assert.equal(src.includes('browser-font-metrics'), false, '不得再导入 Canvas measureText 度量提供器');
@@ -531,30 +534,34 @@ test('air-adapter 源码静态检查：浏览器安全、无绝对 /src、无旧
   assert.equal(src.includes('ADAPTER_FONT_ASSET_REQUIRED'), true, '缺 FontAsset 时必须 fail-closed 错误码');
 });
 
-test('resolveAdapterLegacyWasm：默认统一核心，显式 options/scene legacyWasm 才走独立双 wasm', () => {
-  assert.equal(resolveAdapterLegacyWasm({}, {}), false);
-  assert.equal(resolveAdapterLegacyWasm(null, null), false);
-  assert.equal(resolveAdapterLegacyWasm({ legacyWasm: false }, {}), false);
-  assert.equal(resolveAdapterLegacyWasm({ legacyWasm: true }, {}), true);
-  assert.equal(resolveAdapterLegacyWasm({}, { legacyWasm: true }), true);
-  assert.equal(resolveAdapterLegacyWasm({ legacyWasm: true }, { legacyWasm: false }), false, '显式 runtime 选项优先');
-  assert.throws(
-    () => resolveAdapterLegacyWasm({ legacyWasm: 'yes' }, {}),
-    (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_INVALID_OPTIONS',
-  );
-  assert.throws(
-    () => resolveAdapterLegacyWasm({}, { legacyWasm: 1 }),
-    (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_INVALID_OPTIONS',
-  );
+test('assertNoLegacyAdapterWasm：默认/显式 false 通过，任何 legacy 请求 fail-closed', () => {
+  assert.doesNotThrow(() => assertNoLegacyAdapterWasm({}, {}));
+  assert.doesNotThrow(() => assertNoLegacyAdapterWasm(null, null));
+  assert.doesNotThrow(() => assertNoLegacyAdapterWasm({ legacyWasm: false }, {}));
+  assert.doesNotThrow(() => assertNoLegacyAdapterWasm({ legacyWasm: null }, { legacyWasm: false }));
+  for (const [cfg, opts] of [
+    [{ legacyWasm: true }, {}],
+    [{}, { legacyWasm: true }],
+    [{ legacyWasm: 'yes' }, {}],
+    [{}, { legacyWasm: 1 }],
+    [{ legacyWasm: true }, { legacyWasm: false }],
+  ]) {
+    assert.throws(
+      () => assertNoLegacyAdapterWasm(cfg, opts),
+      (err) => err && err.name === 'AirAdapterError' && err.code === 'ADAPTER_LEGACY_WASM_RETIRED',
+      JSON.stringify([cfg, opts]),
+    );
+  }
 });
 
-test('resolveAdapterWasmUrls：核心/legacy URL 均相对 __engine 基址解析', () => {
+test('resolveAdapterWasmUrls：仅统一核心 URL 相对 __engine 基址解析', () => {
   const base = 'https://example.github.io/lowpoly-game/audit/__engine/';
   const urls = resolveAdapterWasmUrls(base);
+  assert.deepEqual(Object.keys(urls).sort(), ['coreBrUrl', 'coreUrl']);
   assert.equal(urls.coreUrl, `${base}${CORE_WASM_REL_PATH}`);
   assert.equal(urls.coreBrUrl, `${base}${CORE_WASM_REL_PATH}.br`);
-  assert.equal(urls.shaperUrl, `${base}crates/audit-font-shaper/dist/audit_font_shaper.wasm`);
-  assert.equal(urls.layoutWasmUrl, `${base}crates/audit-layout-kernel/dist/audit_layout_kernel.wasm`);
+  assert.equal('shaperUrl' in urls, false);
+  assert.equal('layoutWasmUrl' in urls, false);
   assert.equal(urls.coreUrl.includes('/crates/audit-core/dist/audit_core.wasm'), true);
 });
 

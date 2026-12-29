@@ -6,13 +6,12 @@
  *     可在 GitHub Pages `/lowpoly-game/audit/<id>/` 子路径下工作）；
  *   - 通过 `createAirGameBoot` 在 VirtualDocument 单树上运行原游戏整页（新 Rust ABI v2
  *     布局 + WebGL2 统一 pass 图），真实页面 DOM 只由引擎创建的唯一 `#air-canvas` 组成；
- *   - 默认 wasm 源是统一持久核心 `audit_core.wasm`（`../__engine/crates/audit-core/
+ *   - wasm 源只有统一持久核心 `audit_core.wasm`（`../__engine/crates/audit-core/
  *     dist/audit_core.wasm`，plain 优先、失败后回退 `.wasm.br`）：经 core-loader 校验/
  *     实例化得到 `{ exports, memory, capabilities }` handle，以 `unifiedCore` 交给
- *     `createAirGameBoot` 并转发装配层（layout/font/render 能力由同一核心提供）；默认
- *     不再抓取独立的 `audit_font_shaper.wasm` 或传 `layoutWasmUrl`。显式
- *     `config.legacyWasm: true`／`options.legacyWasm: true` 才保留独立双 wasm 的
- *     legacy 开发路径；
+ *     `createAirGameBoot` 并转发装配层（layout/font/render 能力由同一核心提供）；不再
+ *     抓取任何独立 layout / font-shaper 内核 dist。退役的
+ *     `config.legacyWasm`／`options.legacyWasm` 请求 fail-closed（`ADAPTER_LEGACY_WASM_RETIRED`）；
  *   - 字体度量唯一真源是构建期烘焙的 FontAsset：scene.prebake.fontAsset 指向 `font.faf1`，
  *     启动时抓取字节并以 FontAsset 注入 boot（FAF1 v2 authority）；字形栅格走 browser host
  *     自带 canvas rasterizer，无需系统字体文件或 /fonts/manifest。缺少预烘焙 FontAsset 的
@@ -50,8 +49,6 @@ export const MIN_ADAPTER_DPR = 1;
 export const MAX_ADAPTER_DPR = 2;
 export const FALLBACK_VIEWPORT = Object.freeze({ width: 1280, height: 720, dpr: 1 });
 export const CORE_WASM_REL_PATH = 'crates/audit-core/dist/audit_core.wasm';
-export const LAYOUT_WASM_REL_PATH = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
-export const SHAPER_WASM_REL_PATH = 'crates/audit-font-shaper/dist/audit_font_shaper.wasm';
 
 function adapterError(code, message, cause) {
   const err = new Error(message);
@@ -109,29 +106,25 @@ export function resolveAdapterPrebakeBootOptions(config = {}, options = {}, page
 }
 
 /**
- * 解析默认/legacy wasm 模式：scene.legacyWasm（构建期 --legacy-wasm）或显式
- * options.legacyWasm 才走独立 font-shaper/layout-kernel 双 wasm；默认统一核心。
+ * M215: 独立 font-shaper/layout-kernel 双 wasm 路径已退役；scene.legacyWasm 或显式
+ * options.legacyWasm 的任何非 false 取值都 fail-closed（绝不静默降级或抓取独立 dist）。
  */
-export function resolveAdapterLegacyWasm(config = {}, options = {}) {
+export function assertNoLegacyAdapterWasm(config = {}, options = {}) {
   const cfg = config && typeof config === 'object' ? config : {};
   const opts = options && typeof options === 'object' ? options : {};
-  const raw = opts.legacyWasm !== undefined ? opts.legacyWasm : cfg.legacyWasm;
-  if (raw === undefined || raw === null) return false;
-  if (typeof raw !== 'boolean') {
-    throw adapterError('ADAPTER_INVALID_OPTIONS', `legacyWasm 必须为布尔值：${typeof raw}`);
+  for (const [label, raw] of [['config.legacyWasm', cfg.legacyWasm], ['options.legacyWasm', opts.legacyWasm]]) {
+    if (raw === undefined || raw === null || raw === false) continue;
+    throw adapterError(
+      'ADAPTER_LEGACY_WASM_RETIRED',
+      `${label} 已退役：统一持久核心 audit_core.wasm 是唯一 wasm 源`,
+    );
   }
-  return raw;
 }
 
 export function resolveAdapterWasmUrls(engineBaseUrl) {
   const base = typeof engineBaseUrl === 'string' && engineBaseUrl.length > 0 ? engineBaseUrl : 'http://localhost/';
   const coreUrl = new URL(CORE_WASM_REL_PATH, base).href;
-  return {
-    coreUrl,
-    coreBrUrl: wasmBrUrl(coreUrl),
-    shaperUrl: new URL(SHAPER_WASM_REL_PATH, base).href,
-    layoutWasmUrl: new URL(LAYOUT_WASM_REL_PATH, base).href,
-  };
+  return { coreUrl, coreBrUrl: wasmBrUrl(coreUrl) };
 }
 
 /**
@@ -647,7 +640,7 @@ export async function bootAirAdapter(config = {}, options = {}) {
     const gameBaseUrl = resolveAdapterBaseUrl(win.location.href, config.gameBase || './game/');
     const entry = normalizeAdapterEntry(config.entry);
     const entryUrl = new URL(entry, gameBaseUrl).href;
-    const wasmLegacy = resolveAdapterLegacyWasm(config, options);
+    assertNoLegacyAdapterWasm(config, options);
     const wasmUrls = resolveAdapterWasmUrls(engineBaseUrl);
 
     let env;
@@ -681,12 +674,10 @@ export async function bootAirAdapter(config = {}, options = {}) {
           ? win.DecompressionStream
           : (env && typeof env.DecompressionStream === 'function' ? env.DecompressionStream : undefined)),
     };
-    const wasmPromise = wasmLegacy
-      ? fetchEngineBytes(env, wasmUrls.shaperUrl, 'FONT_SHAPER_WASM_FETCH_FAILED')
-      : (async () => {
-          const fetched = await fetchAdapterCoreWasmBytes(env, wasmUrls.coreUrl, decompressOptions);
-          return loadAdapterCoreWasm(fetched.bytes);
-        })();
+    const wasmPromise = (async () => {
+      const fetched = await fetchAdapterCoreWasmBytes(env, wasmUrls.coreUrl, decompressOptions);
+      return loadAdapterCoreWasm(fetched.bytes);
+    })();
     const [wasmResult, html, fontAssetBytes] = await Promise.all([
       wasmPromise,
       fetchGameHtml(env, entryUrl),
@@ -716,18 +707,12 @@ export async function bootAirAdapter(config = {}, options = {}) {
       baseUrl: gameBaseUrl,
       options: bootOptions,
     };
-    if (wasmLegacy) {
-      bootInput.shaperWasmBytes = wasmResult;
-      bootInput.layoutWasmUrl = wasmUrls.layoutWasmUrl;
-      bootOptions.legacyWasm = true;
-    } else {
-      // 统一核心 handle（layout/font/render 能力位齐全）由 boot 转发给装配层；
-      // RENDER 能力通过 render-plan resolver 消费（runtime 默认 JS 帧路径不变）。
-      bootInput.unifiedCore = wasmResult;
-      bootOptions.renderPlanKernelResolver = typeof options.renderPlanKernelResolver === 'function'
-        ? options.renderPlanKernelResolver
-        : resolveRenderPlanKernel;
-    }
+    // 统一核心 handle（layout/font/render 能力位齐全）由 boot 转发给装配层；
+    // RENDER 能力通过 render-plan resolver 消费（runtime 默认 JS 帧路径不变）。
+    bootInput.unifiedCore = wasmResult;
+    bootOptions.renderPlanKernelResolver = typeof options.renderPlanKernelResolver === 'function'
+      ? options.renderPlanKernelResolver
+      : resolveRenderPlanKernel;
     boot = createAirGameBoot(bootInput);
 
     hostHooks.onSnapshot = (snapshot) => {

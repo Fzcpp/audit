@@ -9,16 +9,15 @@
 //     （ADAPTER_FONT_ASSET_REQUIRED），不再回退 Canvas measureText 度量
 //   - scene.json：确定性元数据（schema=audit-air1-project/2，无时间戳/绝对路径；含 prebake 清单）
 // 共享引擎资产写入 <out-root>/__engine/（每次构建幂等重生成/覆盖，不删其它游戏目录）。
-// 默认 wasm 资产是统一持久核心 `crates/audit-core/dist/audit_core.wasm` 及其
+// wasm 资产只有统一持久核心 `crates/audit-core/dist/audit_core.wasm` 及其
 // `.wasm.br` 孪生（M183/M197），运行期以 unifiedCore 驱动 layout/font/render 能力；
-// 显式 `--legacy-wasm`／`options.legacyWasm: true` 才复制独立的
-// `audit_layout_kernel.wasm` + `audit_font_shaper.wasm`（legacy 开发路径）。
+// 独立 layout / font-shaper 内核 dist 复制路径已退役
+// （`--legacy-wasm`／`options.legacyWasm` 一律 fail-closed）。
 //
 // 用法（与总站 scripts/build-site.mjs 既有调用完全兼容）：
 //   node <auditDir>/tools/browser-adapter/build-game-adapter.mjs \
 //     --game <id> --games-root <abs gamesRoot> --engine-root <abs auditDir> \
 //     --out-root <abs site/audit> [--entry <entry>] [--font <ttf>] [--font-family <family>]
-//     [--legacy-wasm]
 //   node ... --games <id1,id2> ...
 //
 // stdout 成功时每款打印一行单行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}
@@ -62,8 +61,6 @@ export const PREBAKE_FONT_ASSET_VERSION = 2;
 
 export const CORE_WASM_REL_PATH = 'crates/audit-core/dist/audit_core.wasm';
 export const CORE_WASM_BR_REL_PATH = 'crates/audit-core/dist/audit_core.wasm.br';
-export const LEGACY_LAYOUT_WASM_REL_PATH = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
-export const LEGACY_SHAPER_WASM_REL_PATH = 'crates/audit-font-shaper/dist/audit_font_shaper.wasm';
 
 const ENGINE_RUNTIME_ASSET_FILES = Object.freeze([
   { src: 'src', dest: 'src', kind: 'dir' },
@@ -78,20 +75,9 @@ export const ENGINE_ASSET_FILES = Object.freeze([
   { src: CORE_WASM_BR_REL_PATH, dest: CORE_WASM_BR_REL_PATH, kind: 'file' },
 ]);
 
-export const LEGACY_ENGINE_ASSET_FILES = Object.freeze([
-  ...ENGINE_RUNTIME_ASSET_FILES,
-  { src: LEGACY_LAYOUT_WASM_REL_PATH, dest: LEGACY_LAYOUT_WASM_REL_PATH, kind: 'file' },
-  { src: LEGACY_SHAPER_WASM_REL_PATH, dest: LEGACY_SHAPER_WASM_REL_PATH, kind: 'file' },
-]);
-
-export function resolveEngineAssetFiles(legacyWasm = false) {
-  return legacyWasm === true ? LEGACY_ENGINE_ASSET_FILES : ENGINE_ASSET_FILES;
-}
-
-function normalizeLegacyWasmOption(value) {
-  if (value === undefined || value === null) return false;
-  if (typeof value !== 'boolean') fail(`legacyWasm 必须为布尔值：${JSON.stringify(value)}`);
-  return value === true;
+function rejectLegacyWasm(value) {
+  if (value === undefined || value === null || value === false) return;
+  fail('legacyWasm（独立 layout/font-shaper wasm）路径已退役：统一持久核心 audit_core.wasm 是唯一 wasm 源');
 }
 
 function fail(message) {
@@ -310,7 +296,8 @@ export function bakeGamePrebake({
   };
 }
 
-export function buildSceneMetadata({ gameId, title, entry, prebake = null, legacyWasm = false }) {
+export function buildSceneMetadata({ gameId, title, entry, prebake = null, legacyWasm = undefined }) {
+  rejectLegacyWasm(legacyWasm);
   const scene = {
     schema: SCENE_SCHEMA,
     gameId,
@@ -321,7 +308,6 @@ export function buildSceneMetadata({ gameId, title, entry, prebake = null, legac
     mode: SCENE_MODE,
   };
   if (prebake && typeof prebake === 'object') scene.prebake = { ...prebake };
-  if (legacyWasm === true) scene.legacyWasm = true;
   return scene;
 }
 
@@ -357,9 +343,9 @@ export function renderGameIndexHtml({ title, scene }) {
 }
 
 export function validateEngineAssets(engineRootAbs, options = {}) {
-  const legacyWasm = normalizeLegacyWasmOption(options && options.legacyWasm);
+  rejectLegacyWasm(options && options.legacyWasm);
   const missing = [];
-  for (const asset of resolveEngineAssetFiles(legacyWasm)) {
+  for (const asset of ENGINE_ASSET_FILES) {
     const srcAbs = path.join(engineRootAbs, ...asset.src.split('/'));
     if (!fs.existsSync(srcAbs)) {
       missing.push(asset.src);
@@ -377,19 +363,19 @@ export function validateEngineAssets(engineRootAbs, options = {}) {
 /**
  * 幂等重生成/覆盖 <out-root>/__engine/，不触碰 out-root 下其它游戏目录。
  */
-export function copyEngineAssets({ engineRoot, outRoot, legacyWasm = false }) {
+export function copyEngineAssets({ engineRoot, outRoot, legacyWasm = undefined }) {
   const engineRootAbs = path.resolve(engineRoot);
   const outRootAbs = path.resolve(outRoot);
-  const legacyMode = normalizeLegacyWasmOption(legacyWasm);
+  rejectLegacyWasm(legacyWasm);
   if (!fs.existsSync(engineRootAbs) || !fs.statSync(engineRootAbs).isDirectory()) {
     fail(`引擎根目录不存在：${toPosix(engineRootAbs)}`);
   }
-  validateEngineAssets(engineRootAbs, { legacyWasm: legacyMode });
+  validateEngineAssets(engineRootAbs);
   const engineOut = path.join(outRootAbs, ENGINE_DIR_NAME);
   fs.rmSync(engineOut, { recursive: true, force: true });
   fs.mkdirSync(engineOut, { recursive: true });
   let copiedFiles = 0;
-  for (const asset of resolveEngineAssetFiles(legacyMode)) {
+  for (const asset of ENGINE_ASSET_FILES) {
     const srcAbs = path.join(engineRootAbs, ...asset.src.split('/'));
     const dstAbs = path.join(engineOut, ...asset.dest.split('/'));
     if (asset.kind === 'dir') {
@@ -422,13 +408,13 @@ export function buildGameAdapter({
   fontAssetKernScope = undefined,
   fontAssetKernTopN = undefined,
   fontAssetExtraChars = undefined,
-  legacyWasm = false,
+  legacyWasm = undefined,
 }) {
   assertValidGameId(gameId);
-  const legacyMode = normalizeLegacyWasmOption(legacyWasm);
+  rejectLegacyWasm(legacyWasm);
   const outRootAbs = path.resolve(outRoot);
   const engineRootAbs = engineRoot ? path.resolve(engineRoot) : DEFAULT_ENGINE_ROOT;
-  validateEngineAssets(engineRootAbs, { legacyWasm: legacyMode });
+  validateEngineAssets(engineRootAbs);
   const { gameDir, entry, title } = resolveGameEntry({ gameId, gamesRoot, entryArg });
   if (!fs.existsSync(gameDir) || !fs.statSync(gameDir).isDirectory()) {
     fail(`游戏目录不存在：${gameId}（${toPosix(gameDir)}）`);
@@ -458,7 +444,6 @@ export function buildGameAdapter({
   const { copiedFiles: engineFiles } = copyEngineAssets({
     engineRoot: engineRootAbs,
     outRoot: outRootAbs,
-    legacyWasm: legacyMode,
   });
 
   const gameOut = path.join(outRootAbs, gameId);
@@ -487,7 +472,7 @@ export function buildGameAdapter({
   }
 
   // 5) 确定性 scene 元数据与 AIR1 宿主页。
-  const scene = buildSceneMetadata({ gameId, title, entry, prebake: bakedPrebake.prebake, legacyWasm: legacyMode });
+  const scene = buildSceneMetadata({ gameId, title, entry, prebake: bakedPrebake.prebake });
   fs.writeFileSync(path.join(gameOut, 'scene.json'), renderSceneText(scene), 'utf8');
   const indexHtml = renderGameIndexHtml({ title, scene });
   fs.writeFileSync(path.join(gameOut, 'index.html'), indexHtml, 'utf8');
@@ -504,7 +489,6 @@ export function buildGameAdapter({
     prebakeDiagnostics: bakedPrebake.diagnostics,
     copiedFiles: copied,
     engineFiles,
-    legacyWasm: legacyMode,
   };
 }
 
@@ -518,7 +502,6 @@ export function parseArgs(argv = []) {
     entry: null,
     font: null,
     fontFamily: null,
-    legacyWasm: false,
     help: false,
   };
   const args = Array.from(argv);
@@ -569,9 +552,7 @@ export function parseArgs(argv = []) {
       opts.fontFamily = String(r.value).trim();
       i = r.nextIdx;
     } else if (flag === '--legacy-wasm') {
-      if (inlineVal === undefined || inlineVal === 'true') opts.legacyWasm = true;
-      else if (inlineVal === 'false') opts.legacyWasm = false;
-      else fail(`命令行参数 --legacy-wasm 取值非法：${inlineVal}`);
+      fail('命令行参数 --legacy-wasm 已退役：统一持久核心 audit_core.wasm 是唯一 wasm 源');
     } else {
       fail(`不支持的命令行参数：${flag}`);
     }
@@ -584,9 +565,9 @@ export function main(argv = process.argv.slice(2)) {
   if (opts.help) {
     process.stdout.write([
       'Audit AIR1 浏览器适配版项目构建器',
-      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-family <family>] [--legacy-wasm]',
+      '用法：node tools/browser-adapter/build-game-adapter.mjs --game <id> --games-root <dir> --out-root <dir> [--engine-root <dir>] [--entry <entry.html>] [--font <ttf>] [--font-family <family>]',
       '批量：node tools/browser-adapter/build-game-adapter.mjs --games <id1,id2> --games-root <dir> --out-root <dir>',
-      '默认复制统一持久核心 audit_core.wasm + .wasm.br；--legacy-wasm 改为独立的 layout/font-shaper wasm（legacy 开发路径）。',
+      '统一持久核心 audit_core.wasm + .wasm.br 是唯一 wasm 资产（--legacy-wasm 已退役并 fail-closed）。',
       '单款成功输出一行 JSON：{"game":"<id>","ok":true,"out":"<路径>"}；批量时每款一行。',
       '',
     ].join('\n'));
@@ -606,7 +587,7 @@ export function main(argv = process.argv.slice(2)) {
   if (!fs.existsSync(gamesRoot) || !fs.statSync(gamesRoot).isDirectory()) {
     fail(`games 根目录不存在：${toPosix(gamesRoot)}`);
   }
-  validateEngineAssets(engineRoot, { legacyWasm: opts.legacyWasm });
+  validateEngineAssets(engineRoot);
   for (const gameId of gameIds) {
     const result = buildGameAdapter({
       gameId,
@@ -616,7 +597,6 @@ export function main(argv = process.argv.slice(2)) {
       entryArg: opts.entry || undefined,
       fontPath: opts.font || undefined,
       fontAssetFamily: opts.fontFamily || undefined,
-      legacyWasm: opts.legacyWasm,
     });
     process.stdout.write(`${JSON.stringify({ game: result.game, ok: true, out: result.out })}\n`);
   }

@@ -18,7 +18,7 @@ import {
 test('serve: getMimeType covers mjs, wasm, html, css, json, png case-insensitively', () => {
   assert.equal(getMimeType('boot.mjs'), 'text/javascript; charset=utf-8');
   assert.equal(getMimeType('a/b/ASSEMBLY.MJS'), 'text/javascript; charset=utf-8');
-  assert.equal(getMimeType('audit_font_shaper.wasm'), 'application/wasm');
+  assert.equal(getMimeType('audit_core.wasm'), 'application/wasm');
   assert.equal(getMimeType('index.html'), 'text/html; charset=utf-8');
   assert.equal(getMimeType('styles.css'), 'text/css; charset=utf-8');
   assert.equal(getMimeType('data.json'), 'application/json; charset=utf-8');
@@ -122,9 +122,9 @@ test('serve: resolveRequestPath maps root, demo, src and crates to correct roots
   assert.equal(asm.ok, true);
   assert.equal(asm.filePath, path.join(AUDIT_ROOT, 'src', 'air-assembly', 'index.mjs'));
 
-  const wasm = resolveRequestPath('/crates/audit-font-shaper/dist/audit_font_shaper.wasm');
+  const wasm = resolveRequestPath('/crates/audit-core/dist/audit_core.wasm');
   assert.equal(wasm.ok, true);
-  assert.equal(wasm.filePath, path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm'));
+  assert.equal(wasm.filePath, path.join(AUDIT_ROOT, 'crates', 'audit-core', 'dist', 'audit_core.wasm'));
 
   const deep = resolveRequestPath('/demo/air1-static/styles.css');
   assert.equal(deep.ok, true);
@@ -188,7 +188,7 @@ test('serve: HTTP server on ephemeral port serves HTML/MJS/WASM with correct MIM
   assert.equal(css.status, 200);
   assert.match(css.headers.get('content-type'), /text\/css/);
 
-  const wasm = await fetch(`${srv.url}/crates/audit-font-shaper/dist/audit_font_shaper.wasm`);
+  const wasm = await fetch(`${srv.url}/crates/audit-core/dist/audit_core.wasm`);
   assert.equal(wasm.status, 200);
   assert.equal(wasm.headers.get('content-type'), 'application/wasm');
   const wasmBytes = new Uint8Array(await wasm.arrayBuffer());

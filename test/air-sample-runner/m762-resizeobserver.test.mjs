@@ -421,7 +421,6 @@ test('m762: bootSampleInPage evaluator survives a game script observing a virtua
     globals,
     baseUrl: BASE,
     createBoot,
-    shaperWasmBytes: new Uint8Array([1]),
     minFrames: 3,
     timeoutMs: 5000,
   }).then(

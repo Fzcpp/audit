@@ -93,6 +93,17 @@ import {
 
 const HARNESS_HTML = '<html><body><button id="play">play</button><script>window.__m1485Script = true;</script></body></html>';
 
+// M215: the harness boots the single unified core (explicit bytes, no fetch);
+// the retired standalone shaper/layout wasm path is never used.
+let cachedCoreWasm = null;
+function readCoreWasmBytes() {
+  if (cachedCoreWasm === null) {
+    const buf = fs.readFileSync(new URL('../../crates/audit-core/dist/audit_core.wasm', import.meta.url));
+    cachedCoreWasm = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
+  }
+  return cachedCoreWasm;
+}
+
 // ---------------------------------------------------------------------------
 // Real-boot harness (fake page globals + fake host + stub assembly, NO Chrome)
 // ---------------------------------------------------------------------------
@@ -129,8 +140,8 @@ async function bootFrozenHarness({ seed = 1000, minFrames = 1, minGameAgeMs, sea
     globals,
     baseUrl: 'https://games.test/game/',
     createBoot,
+    coreWasm: readCoreWasmBytes(),
     evaluator: recording.evaluate,
-    shaperWasmBytes: new Uint8Array([1]),
     mode: 'dom-ui',
     minFrames,
     timeoutMs: 15000,

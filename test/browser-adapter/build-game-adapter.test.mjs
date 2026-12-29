@@ -16,9 +16,6 @@ import {
   ENGINE_BASE,
   ENGINE_DIR_NAME,
   GAME_BASE,
-  LEGACY_ENGINE_ASSET_FILES,
-  LEGACY_LAYOUT_WASM_REL_PATH,
-  LEGACY_SHAPER_WASM_REL_PATH,
   PREBAKE_FONT_ASSET_FILENAME,
   PREBAKE_FONT_ASSET_FORMAT,
   PREBAKE_KEYFRAMES_FILENAME,
@@ -36,7 +33,6 @@ import {
   parseArgs,
   renderGameIndexHtml,
   renderSceneText,
-  resolveEngineAssetFiles,
   resolveGameEntry,
   toPosix,
 } from '../../tools/browser-adapter/build-game-adapter.mjs';
@@ -47,6 +43,10 @@ import { decodeFontAsset } from '../../tools/font-asset-bake/font-asset-format.m
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const BUILDER = path.join(AUDIT_ROOT, 'tools', 'browser-adapter', 'build-game-adapter.mjs');
+// Retired standalone per-kernel dist paths: fixtures still plant them so tests prove
+// the single-core builder never copies or references them.
+const LEGACY_LAYOUT_DIST = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
+const LEGACY_SHAPER_DIST = 'crates/audit-font-shaper/dist/audit_font_shaper.wasm';
 
 function writeText(fileAbs, text) {
   fs.mkdirSync(path.dirname(fileAbs), { recursive: true });
@@ -125,8 +125,8 @@ function makeEngineFixture(tmp) {
   );
   writeText(path.join(engineRoot, ...CORE_WASM_REL_PATH.split('/')), 'FAKE-CORE-WASM');
   writeText(path.join(engineRoot, ...CORE_WASM_BR_REL_PATH.split('/')), 'FAKE-CORE-WASM-BR');
-  writeText(path.join(engineRoot, ...LEGACY_LAYOUT_WASM_REL_PATH.split('/')), 'FAKE-LAYOUT-WASM');
-  writeText(path.join(engineRoot, ...LEGACY_SHAPER_WASM_REL_PATH.split('/')), 'FAKE-SHAPER-WASM');
+  writeText(path.join(engineRoot, ...LEGACY_LAYOUT_DIST.split('/')), 'FAKE-LAYOUT-WASM');
+  writeText(path.join(engineRoot, ...LEGACY_SHAPER_DIST.split('/')), 'FAKE-SHAPER-WASM');
   return engineRoot;
 }
 
@@ -364,7 +364,7 @@ test('构建两款假游戏：AIR1 宿主页、game 副本、scene 元数据与�
   ]) {
     assert.equal(engineFiles.includes(required), true, `__engine 缺少 ${required}`);
   }
-  for (const legacyRel of [LEGACY_LAYOUT_WASM_REL_PATH, LEGACY_SHAPER_WASM_REL_PATH]) {
+  for (const legacyRel of [LEGACY_LAYOUT_DIST, LEGACY_SHAPER_DIST]) {
     assert.equal(engineFiles.includes(legacyRel), false, `默认 __engine 不应复制独立 wasm ${legacyRel}`);
   }
   assert.equal(readText(path.join(engineOut, ...CORE_WASM_REL_PATH.split('/'))), 'FAKE-CORE-WASM');
@@ -421,7 +421,9 @@ test('旧 overlay 运行时与 overrides 已从构建链清除', () => {
   assert.equal(adapterSrc.includes('loadCoreWasmAsync'), true, 'air-adapter 应经 core-loader 校验统一核心');
   assert.equal(adapterSrc.includes('unifiedCore'), true, 'air-adapter 应向 boot 转发 unifiedCore handle');
   assert.equal(adapterSrc.includes('decompressWasmBr'), true, 'air-adapter 应支持 .wasm.br 回退解压');
-  assert.equal(adapterSrc.includes('legacyWasm'), true, 'air-adapter 应保留显式 legacy 双 wasm 路径');
+  assert.equal(adapterSrc.includes('assertNoLegacyAdapterWasm'), true, 'air-adapter 应对退役 legacy 请求 fail-closed');
+  assert.equal(adapterSrc.includes('crates/audit-font-shaper'), false, 'air-adapter 不得引用独立 shaper dist');
+  assert.equal(adapterSrc.includes('crates/audit-layout-kernel'), false, 'air-adapter 不得引用独立 layout dist');
   assert.equal(adapterSrc.includes('resolveRenderPlanKernel'), true, 'air-adapter 应把 unifiedCore RENDER 能力接到 render-plan resolver');
 });
 
@@ -450,7 +452,7 @@ test('真实引擎根构建：共享 __engine 复制统一核心 wasm(.br) 与�
     assert.ok(srcBuf.length > 1024, `${wasmRel} 源 wasm 应非空`);
     assert.equal(Buffer.compare(srcBuf, dstBuf), 0, `${wasmRel} 应逐字节复制`);
   }
-  for (const legacyRel of [LEGACY_LAYOUT_WASM_REL_PATH, LEGACY_SHAPER_WASM_REL_PATH]) {
+  for (const legacyRel of [LEGACY_LAYOUT_DIST, LEGACY_SHAPER_DIST]) {
     assert.equal(fs.existsSync(path.join(engineOut, ...legacyRel.split('/'))), false, `默认构建不应复制独立 wasm ${legacyRel}`);
   }
   // 真实 README 里的绝对 /src 路径与旧 overlay 都不应出现在产物中。
@@ -460,7 +462,7 @@ test('真实引擎根构建：共享 __engine 复制统一核心 wasm(.br) 与�
   assert.equal(fs.existsSync(path.join(outRoot, 'alpha-game', 'game', '__audit')), false);
 });
 
-test('legacy 显式路径（--legacy-wasm / options.legacyWasm）：复制独立双 wasm 并写入 scene.legacyWasm', (t) => {
+test('legacy 显式路径（--legacy-wasm / options.legacyWasm）已退役并 fail-closed，scene 永不写 legacyWasm', (t) => {
   const { tmp, gamesRoot, outRoot } = makeEnv(t);
   const legacyOnlyEngine = path.join(tmp, 'legacy-only-engine');
   writeText(path.join(legacyOnlyEngine, 'src', 'air-web-boot', 'index.mjs'), 'export const FAKE_BOOT = 1;\n');
@@ -468,52 +470,60 @@ test('legacy 显式路径（--legacy-wasm / options.legacyWasm）：复制独立
   writeText(path.join(legacyOnlyEngine, 'tools', 'air-sample-runner', 'browser-boot.mjs'), 'export const FAKE_BROWSER_BOOT = 1;\n');
   writeText(path.join(legacyOnlyEngine, 'tools', 'air-sample-runner', 'step-clock.mjs'), 'export const FAKE_STEP_CLOCK = 1;\n');
   writeText(path.join(legacyOnlyEngine, ...ADAPTER_RUNTIME_REL.split('/')), 'export async function bootAirAdapter() { return null; }\n');
-  writeText(path.join(legacyOnlyEngine, ...LEGACY_LAYOUT_WASM_REL_PATH.split('/')), 'FAKE-LAYOUT-WASM');
-  writeText(path.join(legacyOnlyEngine, ...LEGACY_SHAPER_WASM_REL_PATH.split('/')), 'FAKE-SHAPER-WASM');
+  writeText(path.join(legacyOnlyEngine, ...LEGACY_LAYOUT_DIST.split('/')), 'FAKE-LAYOUT-WASM');
+  writeText(path.join(legacyOnlyEngine, ...LEGACY_SHAPER_DIST.split('/')), 'FAKE-SHAPER-WASM');
 
-  // 默认统一核心模式对 legacy-only 引擎 fail-closed（缺 audit_core.wasm）。
+  // 只有独立 legacy wasm、缺统一核心的引擎对默认模式 fail-closed（缺 audit_core.wasm）。
   assert.throws(
     () => buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: legacyOnlyEngine, outRoot }),
     /Audit 引擎资产缺失.*audit_core\.wasm/,
   );
-  // 显式 legacy 模式通过并复制独立双 wasm。
-  const legacy = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: legacyOnlyEngine, outRoot, legacyWasm: true });
-  assert.equal(legacy.ok, true);
-  assert.equal(legacy.legacyWasm, true);
-  assert.equal(legacy.scene.legacyWasm, true);
-  const scene = JSON.parse(readText(path.join(outRoot, 'alpha-game', 'scene.json')));
-  assert.equal(scene.legacyWasm, true);
-  const engineFiles = collectRelFiles(path.join(outRoot, ENGINE_DIR_NAME));
-  assert.equal(engineFiles.includes(LEGACY_LAYOUT_WASM_REL_PATH), true);
-  assert.equal(engineFiles.includes(LEGACY_SHAPER_WASM_REL_PATH), true);
-  assert.equal(engineFiles.includes(CORE_WASM_REL_PATH), false);
-  assert.equal(engineFiles.includes(CORE_WASM_BR_REL_PATH), false);
+  // 显式 legacy 选项不再复活独立双 wasm：一律 fail-closed。
+  for (const legacyWasm of [true, 'yes', 1]) {
+    assert.throws(
+      () => buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: legacyOnlyEngine, outRoot, legacyWasm }),
+      /legacyWasm.*已退役/,
+      String(legacyWasm),
+    );
+  }
+  assert.throws(
+    () => copyEngineAssets({ engineRoot: legacyOnlyEngine, outRoot, legacyWasm: true }),
+    /legacyWasm.*已退役/,
+  );
+  assert.throws(
+    () => buildSceneMetadata({ gameId: 'alpha-game', title: 't', entry: 'index.html', legacyWasm: true }),
+    /legacyWasm.*已退役/,
+  );
+  // 显式 false 保持单核心：缺核心仍 fail-closed。
+  assert.throws(
+    () => buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: legacyOnlyEngine, outRoot, legacyWasm: false }),
+    /Audit 引擎资产缺失.*audit_core\.wasm/,
+  );
+  assert.equal(fs.existsSync(path.join(outRoot, 'alpha-game')), false, 'legacy 拒绝不得产出半成品');
 
-  // 默认 build 再次覆盖回统一核心资产，scene 不再带 legacyWasm。
+  // 统一核心引擎：产物只带核心 wasm(.br)，scene 不含 legacyWasm。
   const coreOnlyEngine = makeEngineFixture(path.join(tmp, 'core-only'));
-  const rebuilt = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: coreOnlyEngine, outRoot });
-  assert.equal('legacyWasm' in rebuilt.scene, false);
-  const rebuiltFiles = collectRelFiles(path.join(outRoot, ENGINE_DIR_NAME));
-  assert.equal(rebuiltFiles.includes(CORE_WASM_REL_PATH), true);
-  assert.equal(rebuiltFiles.includes(CORE_WASM_BR_REL_PATH), true);
-  assert.equal(rebuiltFiles.includes(LEGACY_LAYOUT_WASM_REL_PATH), false);
+  const built = buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: coreOnlyEngine, outRoot });
+  assert.equal('legacyWasm' in built, false);
+  assert.equal('legacyWasm' in built.scene, false);
+  const scene = JSON.parse(readText(path.join(outRoot, 'alpha-game', 'scene.json')));
+  assert.equal('legacyWasm' in scene, false);
+  const files = collectRelFiles(path.join(outRoot, ENGINE_DIR_NAME));
+  assert.equal(files.includes(CORE_WASM_REL_PATH), true);
+  assert.equal(files.includes(CORE_WASM_BR_REL_PATH), true);
+  assert.equal(files.includes(LEGACY_LAYOUT_DIST), false);
+  assert.equal(files.includes(LEGACY_SHAPER_DIST), false);
 
-  // CLI --legacy-wasm。
-  const cli = spawnSync(process.execPath, [BUILDER, '--game', 'alpha-game', '--games-root', gamesRoot, '--engine-root', legacyOnlyEngine, '--out-root', path.join(tmp, 'cli', 'audit'), '--legacy-wasm'], { encoding: 'utf8' });
-  assert.equal(cli.status, 0, `CLI legacy 构建应成功：${cli.stderr}`);
-  const cliScene = JSON.parse(readText(path.join(tmp, 'cli', 'audit', 'alpha-game', 'scene.json')));
-  assert.equal(cliScene.legacyWasm, true);
-
-  // 资产清单与默认/legacy 解析。
-  assert.equal(resolveEngineAssetFiles(false), ENGINE_ASSET_FILES);
-  assert.equal(resolveEngineAssetFiles(true), LEGACY_ENGINE_ASSET_FILES);
+  // 资产清单只含统一核心 wasm(.br)，不含任何独立内核 dist。
   assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === CORE_WASM_REL_PATH), true);
   assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === CORE_WASM_BR_REL_PATH), true);
-  assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === LEGACY_LAYOUT_WASM_REL_PATH || a.dest === LEGACY_SHAPER_WASM_REL_PATH), false);
-  assert.equal(LEGACY_ENGINE_ASSET_FILES.some((a) => a.dest === LEGACY_LAYOUT_WASM_REL_PATH), true);
-  assert.equal(LEGACY_ENGINE_ASSET_FILES.some((a) => a.dest === LEGACY_SHAPER_WASM_REL_PATH), true);
-  assert.equal(LEGACY_ENGINE_ASSET_FILES.some((a) => a.dest === CORE_WASM_REL_PATH), false);
-  assert.throws(() => buildGameAdapter({ gameId: 'alpha-game', gamesRoot, engineRoot: legacyOnlyEngine, outRoot, legacyWasm: 'yes' }), /legacyWasm 必须为布尔值/);
+  assert.equal(ENGINE_ASSET_FILES.some((a) => a.dest === LEGACY_LAYOUT_DIST || a.dest === LEGACY_SHAPER_DIST), false);
+
+  // CLI --legacy-wasm 退役：非零退出且不产出目录。
+  const cli = spawnSync(process.execPath, [BUILDER, '--game', 'alpha-game', '--games-root', gamesRoot, '--engine-root', coreOnlyEngine, '--out-root', path.join(tmp, 'cli', 'audit'), '--legacy-wasm'], { encoding: 'utf8' });
+  assert.notEqual(cli.status, 0);
+  assert.match(cli.stderr, /--legacy-wasm 已退役/);
+  assert.equal(fs.existsSync(path.join(tmp, 'cli', 'audit', 'alpha-game')), false);
 });
 
 test('entry 读取顺序：--entry 优先级高于 lowpoly.json', (t) => {
@@ -555,11 +565,10 @@ test('CLI 参数解析、必填校验、子进程输出与批量构建', (t) => 
   const opts = parseArgs(['--game', 'alpha-game', '--games-root', '/tmp/games', '--out-root', '/tmp/out']);
   assert.equal(opts.game, 'alpha-game');
   assert.equal(opts.gamesRoot, '/tmp/games');
-  assert.equal(opts.legacyWasm, false);
-  assert.equal(parseArgs(['--game', 'alpha-game', '--legacy-wasm']).legacyWasm, true);
-  assert.equal(parseArgs(['--game', 'alpha-game', '--legacy-wasm=true']).legacyWasm, true);
-  assert.equal(parseArgs(['--game', 'alpha-game', '--legacy-wasm=false']).legacyWasm, false);
-  assert.throws(() => parseArgs(['--game', 'alpha-game', '--legacy-wasm=maybe']), /--legacy-wasm 取值非法/);
+  assert.equal('legacyWasm' in opts, false);
+  assert.throws(() => parseArgs(['--game', 'alpha-game', '--legacy-wasm']), /--legacy-wasm 已退役/);
+  assert.throws(() => parseArgs(['--game', 'alpha-game', '--legacy-wasm=true']), /--legacy-wasm 已退役/);
+  assert.throws(() => parseArgs(['--game', 'alpha-game', '--legacy-wasm=false']), /--legacy-wasm 已退役/);
   const batch = parseArgs(['--games', 'alpha-game, beta-game', '--games-root=/tmp/games', '--out-root=/tmp/out', '--engine-root=/tmp/engine']);
   assert.deepEqual(batch.games, ['alpha-game', 'beta-game']);
   assert.throws(() => main(['--game', 'x']), /--games-root/);

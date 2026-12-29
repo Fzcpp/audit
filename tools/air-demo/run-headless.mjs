@@ -31,8 +31,6 @@
  *     [--timeout-ms <ms>]          (default 20000 overall boot/frame wait; per-CDP-call timeout 10000)
  *     [--keep-profile]             (keep temp Chrome profile for debugging; cleaned by default)
  *     [--no-font]                  (disable optional font loading -> boxes-only sample)
- *     [--legacy-wasm]              (LEGACY opt-in: boot the standalone layout/shaper wasm path;
- *                                  default is the unified audit_core.wasm(.br) + unifiedCore)
  *     [--dump-dom]                 (strict evidence cross-check: CDP outerHTML + native --dump-dom)
  *     [--ignore-browser-locks]     (skip .team lock/slot guard; for tests only)
  *
@@ -187,7 +185,9 @@ export function buildChromeArgs(options = {}) {
 export function buildHeadlessPageUrl(url, options = {}) {
   const query = [];
   if (options.disableFont) query.push('disableFont=1');
-  if (options.legacyWasm) query.push('legacy-wasm=1');
+  if (options.legacyWasm !== undefined && options.legacyWasm !== null && options.legacyWasm !== false) {
+    throw new Error('--legacy-wasm 已退役：统一核心 audit_core.wasm(.br) 是唯一 wasm 源');
+  }
   if (query.length === 0) return url;
   return url + (String(url).includes('?') ? '&' : '?') + query.join('&');
 }
@@ -205,7 +205,7 @@ export function parseRunnerArgs(argv = process.argv.slice(2)) {
       case '--timeout-ms': options.timeoutMs = Number(next()); break;
       case '--keep-profile': options.keepProfile = true; break;
       case '--no-font': options.disableFont = true; break;
-      case '--legacy-wasm': options.legacyWasm = true; break;
+      case '--legacy-wasm': throw new Error('--legacy-wasm 已退役：统一核心 audit_core.wasm(.br) 是唯一 wasm 源');
       case '--dump-dom': options.dumpDom = true; break;
       case '--ignore-browser-locks': options.ignoreBrowserLocks = true; break;
       case '--help':
@@ -227,7 +227,6 @@ export function formatRunnerHelp() {
     '  --timeout-ms <ms>        Wait budget for frames/readiness (default: 20000)',
     '  --keep-profile           Keep temporary Chrome user-data-dir',
     '  --no-font                Disable optional text label rendering',
-    '  --legacy-wasm            Legacy opt-in: boot the standalone layout/shaper wasm path (default: unified audit_core.wasm(.br))',
     '  --dump-dom               Strict cross-check of hidden evidence (CDP outerHTML + native --dump-dom)',
     '  --ignore-browser-locks   Skip .team lock/slot guard (testing only)',
     'Exit codes: 0 = smoke gate PASS, 1 = FAIL (fail-closed).',

@@ -175,7 +175,6 @@ test('m738 pin: bootSampleInPage applies the pin in the evaluator before game co
     baseUrl: 'http://127.0.0.1:0/game/boxhead/',
     globals,
     createBoot,
-    shaperWasmBytes: new Uint8Array([1, 2, 3]),
     pinRenderScale: 1,
     pinAutoQuality: false,
   });
