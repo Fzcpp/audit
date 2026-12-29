@@ -86,7 +86,7 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
     assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 43);
     #[cfg(feature = "abi-v3")]
-    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 45);
+    assert_eq!(core_embed::STANDALONE_WASM_EXPORT_COUNT, 47);
     // The committed dist artifact is the v1 profile and stays byte-stable
     // across both feature settings (M205 keeps v1 artifact unchanged).
     assert_eq!(
@@ -127,8 +127,8 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
     }
     #[cfg(feature = "abi-v3")]
     {
-        assert_eq!(core_embed::EXPORTS.len(), 42);
-        assert_eq!(core_embed::EXPORT_COUNT, 42);
+        assert_eq!(core_embed::EXPORTS.len(), 44);
+        assert_eq!(core_embed::EXPORT_COUNT, 44);
         for name in &functions {
             assert!(
                 core_embed::EXPORTS.contains(name),
@@ -138,10 +138,12 @@ fn standalone_wasm_keeps_37_exports_and_zero_imports() {
         for name in [
             "air_layout_set_tree_from_segments",
             "air_layout_set_side_tables_ust1_from_segment",
+            "air_layout_publish_segments",
+            "air_layout_segment_id",
         ] {
             assert!(
                 core_embed::EXPORTS.contains(&name),
-                "M242 abi-v3 export {name} must be listed"
+                "M242/M247 abi-v3 export {name} must be listed"
             );
         }
     }
@@ -175,7 +177,7 @@ fn core_embed_init_and_force_link_retain_all_exports() {
     #[cfg(all(feature = "abi-v2", not(feature = "abi-v3")))]
     assert_eq!(core_embed::EXPORT_COUNT, 40);
     #[cfg(feature = "abi-v3")]
-    assert_eq!(core_embed::EXPORT_COUNT, 42);
+    assert_eq!(core_embed::EXPORT_COUNT, 44);
     assert_eq!(core_embed::EXPORTS.len(), core_embed::EXPORT_COUNT);
     assert_eq!(core_embed::export_names(), &core_embed::EXPORTS[..]);
 
