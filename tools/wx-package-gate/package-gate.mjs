@@ -84,7 +84,20 @@ export const AUDIT_WASM_FINAL_FORM = Object.freeze({
 // SHRINK the allowed surface relative to the pinned profile; it may never
 // drop a pinned required export or widen the allowed set (that would be a
 // threshold relaxation). Malformed overrides throw INVALID_ARGUMENTS
-// rather than being silently ignored.
+// rather than being silently ignored -- including a contradictory `kind`
+// for an already-pinned required export (e.g. {name:'memory',
+// kind:'function'}): silently keeping the pin would hide a caller bug, and
+// silently accepting the override would downgrade the pinned kind.
+// Contract note for build-wx auditWasmOverrides callers (M92-R2): those
+// overrides substitute the wasm artifact *bytes* (they stage whatever host
+// file is given, with matching bytes/sha256 accounting), but they are NOT
+// a gate bypass. build-wx's own gate validates the staged artifacts with
+// this exit-code profile over a readable dir, so a substituted artifact
+// must itself be a genuine import-free module carrying the pinned export
+// surface; tiny fake/stub wasm now fails the build gate closed
+// (AUDIT_WASM_FINAL_FORM_*) instead of passing on the size floor alone.
+// Use stageAuditWasm:false / runGate:false for probe-only builds that must
+// ship placeholder wasm.
 export function resolveWasmFinalFormExpectation(logicalName, overrides) {
   const pinned = AUDIT_WASM_FINAL_FORM[logicalName];
   if (!pinned) {
@@ -111,12 +124,25 @@ export function resolveWasmFinalFormExpectation(logicalName, overrides) {
   let allowed = [...pinned.allowedExports];
   if (overrides.requiredExports !== undefined) {
     const extra = normNames(overrides.requiredExports, 'requiredExports');
-    const have = new Set(required.map((r) => r.name));
+    const byName = new Map(required.map((r) => [r.name, r]));
     for (const e of extra) {
-      if (!have.has(e.name)) {
-        required.push({ name: e.name, kind: e.kind || 'function' });
-        have.add(e.name);
+      const existing = byName.get(e.name);
+      if (existing) {
+        // M92-R2: re-listing a pinned required export is fine when the
+        // kind agrees (or is unspecified); a contradictory kind throws
+        // instead of silently winning -- the override contract promises
+        // malformed overrides are never silently ignored.
+        if (e.kind !== null && e.kind !== existing.kind) {
+          throw new PackageGateError(
+            `wasmFinalForm.requiredExports re-lists pinned '${logicalName}' export '${e.name}' with kind '${e.kind}' but the pin requires kind '${existing.kind}' (contradictory override rejected; pins may only be tightened, never reshaped)`,
+            'INVALID_ARGUMENTS',
+          );
+        }
+        continue;
       }
+      const added = { name: e.name, kind: e.kind || 'function' };
+      required.push(added);
+      byName.set(e.name, added);
     }
     // Fail-closed: pinned required exports can never be dropped by an
     // override (a missing pinned export in the override list is ignored,
@@ -208,6 +234,11 @@ function toUint8Array(bytes) {
 // the caller and never a guessed pass. `expected` is
 // { requiredExports: [{name, kind}], allowedExports?: string[] } where kind
 // is a WebAssembly.Module export kind ('function' | 'memory' | ...).
+// Malformed expected entries (non-string/empty required names, non-array
+// requiredExports/allowedExports) fail closed with
+// AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION (M92-R2): silently skipping a
+// malformed entry would collapse the requirement to "nothing required"
+// and pass an arbitrary import-free module.
 export function validateWasmModuleFinalForm(bytes, expected = {}) {
   const fail = (code, message, extra = {}) => ({ pass: false, code, message, ...extra });
   const buf = toUint8Array(bytes);
@@ -237,15 +268,30 @@ export function validateWasmModuleFinalForm(bytes, expected = {}) {
       { importCount: imports.length },
     );
   }
-  const required = Array.isArray(expected.requiredExports) ? expected.requiredExports : [];
-  const allowed = Array.isArray(expected.allowedExports) ? new Set(expected.allowedExports) : null;
+  if (expected !== undefined && (expected === null || typeof expected !== 'object' || Array.isArray(expected))) {
+    return fail('AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION', 'expected must be an object { requiredExports?, allowedExports? } when provided');
+  }
+  const expectation = expected || {};
+  if (expectation.requiredExports !== undefined && !Array.isArray(expectation.requiredExports)) {
+    return fail('AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION', 'expected.requiredExports must be an array of {name, kind} entries');
+  }
+  if (expectation.allowedExports !== undefined && expectation.allowedExports !== null && !Array.isArray(expectation.allowedExports)) {
+    return fail('AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION', 'expected.allowedExports must be an array of export names (or null/undefined for no surface cap)');
+  }
+  const required = Array.isArray(expectation.requiredExports) ? expectation.requiredExports : [];
+  const allowed = Array.isArray(expectation.allowedExports) ? new Set(expectation.allowedExports) : null;
   const byName = new Map(exportsList.map((e) => [e.name, e.kind]));
   const missing = [];
   const wrongKind = [];
   for (const req of required) {
     const name = typeof req === 'string' ? req : req && req.name;
     const kind = typeof req === 'string' ? null : (req && req.kind) || null;
-    if (typeof name !== 'string' || !name) continue;
+    if (typeof name !== 'string' || !name) {
+      return fail(
+        'AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION',
+        `malformed required-export entry ${JSON.stringify(req) ?? String(req)}: every required export must name a non-empty string (refusing to skip it and collapse to "nothing required")`,
+      );
+    }
     if (!byName.has(name)) missing.push(name);
     else if (kind && byName.get(name) !== kind) wrongKind.push(`${name} (want ${kind}, got ${byName.get(name)})`);
   }
@@ -415,6 +461,24 @@ export function resolveAuditWasmMinBytes(overrides) {
   return resolved;
 }
 
+// A *.wasm.br file carrying one of the two audit wasm basenames outside
+// its canonical 'audit-wasm/<name>.wasm.br' path (M92-R2). The runtime
+// loads audit wasm by the canonical path only, but a stray audit-named
+// .br elsewhere in the package is a *shipped* final-form artifact a
+// loader could pick up through another path; it must surface as an
+// explicit rejection, never pass silently as generic bytes.
+export function isStrayAuditWasmBrPath(relPath) {
+  const posix = toPosixPath(relPath).replace(/^\/+/, '');
+  if (!posix.toLowerCase().endsWith('.wasm.br')) return false;
+  const canonical = new Set(Object.values(AUDIT_WASM_BR_PACKAGE_PATHS).map((p) => p.toLowerCase()));
+  if (canonical.has(posix.toLowerCase())) return false;
+  const base = posix.split('/').pop().toLowerCase();
+  const auditBases = new Set(
+    Object.entries(AUDIT_WASM_PACKAGE_PATHS).map(([, p]) => `${p.split('/').pop().toLowerCase()}.br`),
+  );
+  return auditBases.has(base);
+}
+
 // Collect the audit wasm / FontAsset placement facts from an already
 // attributed file list. Pure: takes {path, bytes, ownerType} rows.
 export function collectAuditWasmPlacement(files, subpackages) {
@@ -476,6 +540,17 @@ export function collectAuditWasmPlacement(files, subpackages) {
       subpackageRoot: f.subpackageRoot ?? null,
     }));
   const precompiledRulesInMain = precompiledRulesFiles.filter((f) => f.ownerType === 'main');
+  // M92-R2: audit-named .wasm.br artifacts outside the canonical twin
+  // paths. Legacy layout_kernel.wasm.br is already covered by the legacy
+  // list above; this collects only the two audit basenames misplaced.
+  const strayWasmBrFiles = list
+    .filter((f) => f && typeof f.path === 'string' && isStrayAuditWasmBrPath(f.path))
+    .map((f) => ({
+      path: toPosixPath(f.path),
+      bytes: typeof f.bytes === 'number' ? f.bytes : 0,
+      ownerType: f.ownerType || 'main',
+      subpackageRoot: f.subpackageRoot ?? null,
+    }));
   return {
     auditFiles,
     legacyWasmFiles,
@@ -484,6 +559,7 @@ export function collectAuditWasmPlacement(files, subpackages) {
     precompiledRulesFiles,
     precompiledRulesInMain,
     wasmBrFiles,
+    strayWasmBrFiles,
     subpackageRoots: subs.map((s) => s.root),
   };
 }
@@ -1961,11 +2037,24 @@ export function evaluateWxPackageSizes(input, options = {}) {
             importCount: verdict.importCount ?? null,
             missingExports: verdict.missingExports || [],
             unexpectedExports: verdict.unexpectedExports || [],
+            declaredBytes: found.bytes,
+            readableBytes: rawBytes.length,
           };
           if (!verdict.pass) {
             pass = false;
             code = verdict.code;
             message = `audit wasm '${logicalName}' at '${packagePath}' failed final-form validation (M92): ${verdict.message}`;
+          } else if (found.bytes !== rawBytes.length) {
+            // M92-R2 integrity cross-check: placement/size accounting trusts
+            // the declared `bytes` field; when readable content exists the
+            // two must agree, otherwise a hand-built list input could
+            // declare 60,000 B over a real ~790 KB module (or vice versa)
+            // and pass the floor/manifest checks on the declared number
+            // while different bytes ship. Dir/ZIP inspections derive both
+            // from the same bytes, so this only bites hand-built lists.
+            pass = false;
+            code = 'AUDIT_WASM_DECLARED_SIZE_MISMATCH';
+            message = `audit wasm '${logicalName}' at '${packagePath}' declares ${found.bytes} B but its readable content is ${rawBytes.length} B (M92-R2 declared-vs-readable cross-check; refusing to size-check one number while validating different bytes)`;
           }
         } else {
           finalForm = {
@@ -2045,6 +2134,19 @@ export function evaluateWxPackageSizes(input, options = {}) {
           code = 'AUDIT_WASM_BR_NOT_VERIFIED';
           message = `audit wasm.br '${logicalName}' at '${packagePath}' has no readable bytes in this inspection (pure {path, bytes} manifest); brotli final-form cannot be verified -- refusing to pass on declared size alone (M92 fail-closed)`;
           finalForm = { performed: false, artifactKind: 'wasm.br', reason: 'no readable .wasm.br bytes' };
+        } else if (found.bytes !== rawBr.length) {
+          // M92-R2 declared-vs-readable cross-check (same integrity rule as
+          // the plain twins): never size-account one number while
+          // validating different bytes.
+          pass = false;
+          code = 'AUDIT_WASM_BR_DECLARED_SIZE_MISMATCH';
+          message = `audit wasm.br '${logicalName}' at '${packagePath}' declares ${found.bytes} B but its readable content is ${rawBr.length} B (M92-R2 declared-vs-readable cross-check)`;
+          finalForm = {
+            performed: true,
+            artifactKind: 'wasm.br',
+            declaredBytes: found.bytes,
+            readableBytes: rawBr.length,
+          };
         } else {
           const verdict = validateWasmBrFinalForm(rawBr, expectation, {
             minDecompressedBytes: auditWasmMinBytes[logicalName],
@@ -2057,6 +2159,8 @@ export function evaluateWxPackageSizes(input, options = {}) {
             importCount: verdict.importCount ?? null,
             missingExports: verdict.missingExports || [],
             unexpectedExports: verdict.unexpectedExports || [],
+            declaredBytes: found.bytes,
+            readableBytes: rawBr.length,
           };
           if (!verdict.pass) {
             pass = false;
@@ -2108,6 +2212,36 @@ export function evaluateWxPackageSizes(input, options = {}) {
           ruleSource: 'M92 audit wasm.br final-form (brotli twin of canonical audit wasm; docs/07 section 4)',
         });
       }
+    }
+    // M92-R2: stray audit-named .wasm.br artifacts outside the canonical
+    // twin paths fail closed. A shipped-but-malformed .br a loader might
+    // pick up via another path must never pass silently as generic bytes.
+    // (Legacy layout_kernel.wasm.br is handled by the LEGACY_WASM_PRESENT
+    // loop below, not here.)
+    for (const stray of auditPlacement.strayWasmBrFiles || []) {
+      const message = `audit wasm.br artifact '${stray.path}' (${stray.bytes} B, owner=${stray.ownerType}) is not at a canonical twin path ('${Object.values(AUDIT_WASM_BR_PACKAGE_PATHS).join("' / '")}'); stray final-form .wasm.br files are rejected -- move the brotli twin to its canonical subpackage path or remove it (M92-R2)`;
+      auditWasmChecks.push({
+        logicalName: 'stray-wasm-br',
+        packagePath: stray.path,
+        present: true,
+        bytes: stray.bytes,
+        expectedBytes: null,
+        ownerType: stray.ownerType,
+        pass: false,
+        code: 'AUDIT_WASM_BR_STRAY_PATH',
+        message,
+      });
+      failures.push({
+        kind: 'audit-wasm-placement',
+        code: 'AUDIT_WASM_BR_STRAY_PATH',
+        root: stray.ownerType === 'main' ? null : stray.subpackageRoot,
+        name: 'main',
+        message,
+        file: stray.path,
+        bytes: stray.bytes,
+        severity: 'fail',
+        ruleSource: 'M92-R2 stray audit wasm.br rejection (canonical twins only; docs/07 section 4)',
+      });
     }
     for (const legacy of auditPlacement.legacyWasmFiles) {
       const message = `legacy typora '${LEGACY_TYPORA_WASM_BASENAME}' must never ship in a wx game package (found at '${legacy.path}', ${legacy.bytes} B, owner=${legacy.ownerType}); tools-only artifact`;
@@ -2288,6 +2422,7 @@ export function evaluateWxPackageSizes(input, options = {}) {
       // M92 final-form facts (wasm.br companions + bundle-limits metadata).
       wasmBrPackagePaths: { ...AUDIT_WASM_BR_PACKAGE_PATHS },
       wasmBrFiles: auditPlacement.wasmBrFiles || [],
+      strayWasmBrFiles: auditPlacement.strayWasmBrFiles || [],
       wasmBrMaxDecompressedBytes: AUDIT_WASM_BR_MAX_DECOMPRESSED_BYTES,
       bundleLimitsMetadata: { ...bundleLimitsMetadata },
     },

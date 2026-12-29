@@ -142,24 +142,50 @@ test('M1460 explicit wasmSources keep positions; missing audit slots are filled 
   });
 });
 
-test('M1460 auditWasmOverrides can substitute tiny fake wasm (gate then fails closed on size floor)', () => {
+test('M1460 auditWasmOverrides substitute artifact bytes but do NOT bypass the final-form gate (M92-R2 contract)', () => {
   withTempDir('m1460-override-', (tmp) => {
     const fakeLayout = path.join(tmp, 'fake-layout.wasm');
     const fakeFont = path.join(tmp, 'fake-font.wasm');
     fs.writeFileSync(fakeLayout, Buffer.alloc(60000, 0x61));
     fs.writeFileSync(fakeFont, Buffer.alloc(60000, 0x62));
     const layoutSrc = fs.readFileSync(fakeLayout);
-    const { buildInfo, gate } = buildWxPackage({
+    const fontSrc = fs.readFileSync(fakeFont);
+    const { buildInfo, gate, outDir } = buildWxPackage({
       cwd: tmp,
       synthetic: true,
       gameId: 'audit-smoke',
       outDir: 'out/override',
       auditWasmOverrides: { layout: fakeLayout, font: fakeFont },
     });
+    // Staging still substitutes the override bytes verbatim (bytes/sha256
+    // accounting is exact), but the build gate now final-form-validates
+    // the staged modules over the readable output dir: 60,000 B of filler
+    // clears the historical 50,000 B size floor, yet is not a wasm module
+    // at all, so both logical checks fail closed with BAD_MAGIC. This is
+    // the documented M92-R2 contract -- overrides replace artifacts, never
+    // expectations. Probe-only builds that need placeholder wasm must opt
+    // out explicitly (stageAuditWasm:false / runGate:false).
     const layout = buildInfo.wasmFiles.find((f) => f.logicalName === 'layout');
     assert.equal(layout.bytes, layoutSrc.byteLength);
     assert.equal(layout.sha256, sha256Hex(layoutSrc));
-    assert.equal(gate.pass, true, `60000B fakes clear the 50000B floor: ${JSON.stringify(gate.failures)}`);
+    const font = buildInfo.wasmFiles.find((f) => f.logicalName === 'font');
+    assert.equal(font.bytes, fontSrc.byteLength);
+    assert.equal(font.sha256, sha256Hex(fontSrc));
+    assert.equal(fs.readFileSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.layout)).equals(layoutSrc), true);
+    assert.equal(fs.readFileSync(path.join(outDir, AUDIT_WASM_PACKAGE_PATHS.font)).equals(fontSrc), true);
+
+    assert.equal(gate.pass, false, 'fake overrides must fail the build gate closed (M92-R2)');
+    assert.equal(buildInfo.gatePass, false);
+    for (const logicalName of ['layout', 'font']) {
+      assert.ok(
+        gate.failures.some((f) => f.code === 'AUDIT_WASM_FINAL_FORM_BAD_MAGIC' && f.name === logicalName),
+        `${logicalName} must fail final-form with BAD_MAGIC: ${JSON.stringify(gate.failures)}`,
+      );
+      const check = gate.auditWasmPlacement.checks.find((c) => c.logicalName === logicalName);
+      assert.equal(check.pass, false);
+      assert.equal(check.code, 'AUDIT_WASM_FINAL_FORM_BAD_MAGIC');
+      assert.equal(check.finalForm.performed, true);
+    }
   });
 });
 

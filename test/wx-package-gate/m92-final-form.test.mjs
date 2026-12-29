@@ -20,6 +20,7 @@ import {
   evaluateWxPackageSizes,
   inspectWxPackageDir,
   inspectWxPackageFiles,
+  isStrayAuditWasmBrPath,
   isWasmBrPackagePath,
   normalizeBundleLimitsMetadata,
   resolveWasmFinalFormExpectation,
@@ -157,6 +158,22 @@ test('M92 pinned final-form surfaces mirror the wx-wasm-loader profiles exactly'
   // the pin still applies (relaxation impossible).
   const pinned = resolveWasmFinalFormExpectation('layout', { requiredExports: [] });
   assert.deepEqual([...pinned.requiredNames].sort(), [...AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS].sort());
+
+  // M92-R2: re-listing a pinned required export with its pinned kind (or
+  // no kind) is accepted; a contradictory kind throws INVALID_ARGUMENTS
+  // instead of silently keeping the pin (hides caller bugs otherwise).
+  const relisted = resolveWasmFinalFormExpectation('layout', {
+    requiredExports: [{ name: 'memory', kind: 'memory' }, { name: 'air_layout_abi_version' }],
+  });
+  assert.equal(relisted.requiredExports.find((r) => r.name === 'memory').kind, 'memory');
+  assert.throws(
+    () => resolveWasmFinalFormExpectation('layout', { requiredExports: [{ name: 'memory', kind: 'function' }] }),
+    (err) => err.code === 'INVALID_ARGUMENTS' && /memory/.test(err.message),
+  );
+  assert.throws(
+    () => resolveWasmFinalFormExpectation('font', { requiredExports: [{ name: 'fs_parse_face', kind: 'memory' }] }),
+    (err) => err.code === 'INVALID_ARGUMENTS',
+  );
 });
 
 test('M92 validateWasmModuleFinalForm: real dist wasm passes; stubs/corrupt/imports/wrong-surface fail closed', () => {
@@ -221,6 +238,30 @@ test('M92 validateWasmModuleFinalForm: real dist wasm passes; stubs/corrupt/impo
   );
   assert.equal(extra.pass, false);
   assert.equal(extra.code, 'AUDIT_WASM_FINAL_FORM_UNEXPECTED_EXPORTS');
+
+  // M92-R2: malformed expected entries fail closed instead of being
+  // skipped into a "nothing required" pass over an arbitrary module.
+  for (const badExpected of [
+    { requiredExports: [{ name: '' }] },
+    { requiredExports: [{ name: null }] },
+    { requiredExports: [{ name: 42 }] },
+    { requiredExports: [{}] },
+    { requiredExports: [null] },
+    { requiredExports: 'air_layout_abi_version' },
+    { requiredExports: [], allowedExports: 'memory' },
+    null,
+    [],
+  ]) {
+    const verdict = validateWasmModuleFinalForm(layout, badExpected);
+    assert.equal(verdict.pass, false, `malformed expectation must fail: ${JSON.stringify(badExpected)}`);
+    assert.equal(verdict.code, 'AUDIT_WASM_FINAL_FORM_INVALID_EXPECTATION');
+  }
+  // String-form required entries (shorthand) remain valid input.
+  const shorthand = validateWasmModuleFinalForm(
+    minimalWasm({ exportsList: [{ name: 'memory', kind: 0x02 }] }),
+    { requiredExports: ['memory'], allowedExports: null },
+  );
+  assert.equal(shorthand.pass, true, shorthand.message);
 });
 
 test('M92 validateWasmBrFinalForm: brotli twin passes; plain-bytes/corrupt/oversized/stub fail closed', () => {
@@ -370,17 +411,17 @@ test('M92 package gate: zero-filled stub wasm and corrupt/twin-mismatched .br fa
   assert.equal(corruptGate.pass, false);
   assert.ok(corruptGate.failures.some((f) => f.code === 'AUDIT_WASM_BR_DECOMPRESS_FAILED'));
 
-  // .br in the main package (wrong placement) fails even with valid content.
+  // M92-R2: a stray audit-named .br outside the canonical twin path is
+  // rejected outright (AUDIT_WASM_BR_STRAY_PATH); previously it passed
+  // silently as generic bytes while the plain twins were valid.
   const wrongPlace = gateForFiles([
     ...goodPlainFiles(layout, font),
     { path: 'audit_layout_kernel.wasm.br', bytes: brotliCompressSync(layout).length, bytesContent: brotliCompressSync(layout) },
   ], { requireAuditWasm: true });
-  // A stray main-root .br is not a canonical companion; the gate must at
-  // minimum not crash and must keep the plain checks honest. The canonical
-  // subpackage .br in main position is the strict case:
-  const { layout: l2, font: f2 } = { layout, font };
-  void l2; void f2;
-  assert.equal(typeof wrongPlace.pass, 'boolean');
+  assert.equal(wrongPlace.pass, false);
+  assert.ok(wrongPlace.failures.some((f) => f.code === 'AUDIT_WASM_BR_STRAY_PATH' && f.file === 'audit_layout_kernel.wasm.br'));
+  assert.equal(wrongPlace.auditWasmPlacement.strayWasmBrFiles.length, 1);
+  assert.equal(wrongPlace.auditWasmPlacement.strayWasmBrFiles[0].path, 'audit_layout_kernel.wasm.br');
 
   const brInMain = gateForFiles([
     { path: 'game.js', bytes: 100 },
@@ -499,8 +540,98 @@ test('M92 collectAuditWasmPlacement surfaces wasm.br companions with attribution
   assert.equal(placement.wasmBrFiles[0].artifactKind, 'wasm.br');
   assert.equal(placement.wasmBrFiles[0].ownerType, 'subpackage');
   assert.equal(placement.wasmBrFiles[0].subpackageRoot, 'audit-wasm');
-  // The stray main-root .br is ignored by the canonical collector (only the
-  // pinned subpackage path counts as a companion).
+  // M92-R2: the stray main-root .br is no longer ignored -- the collector
+  // surfaces it separately so evaluate can reject it fail-closed.
+  assert.equal(placement.strayWasmBrFiles.length, 1);
+  assert.equal(placement.strayWasmBrFiles[0].path, 'audit_layout_kernel.wasm.br');
+  assert.equal(placement.strayWasmBrFiles[0].ownerType, 'main');
+  assert.equal(isStrayAuditWasmBrPath('audit-wasm/audit_layout_kernel.wasm.br'), false, 'canonical twin is not stray');
+  assert.equal(isStrayAuditWasmBrPath('audit-wasm/audit_font_shaper.wasm.br'), false);
+  assert.equal(isStrayAuditWasmBrPath('audit_layout_kernel.wasm.br'), true);
+  assert.equal(isStrayAuditWasmBrPath('games/x/audit_font_shaper.wasm.br'), true);
+  assert.equal(isStrayAuditWasmBrPath('kernel.wasm.br'), false, 'non-audit .br probe artifacts are out of this rule');
+  assert.equal(isStrayAuditWasmBrPath('audit-wasm/layout_kernel.wasm.br'), false, 'legacy basename goes through LEGACY_WASM_PRESENT');
+});
+
+test('M92-R2 declared bytes must equal readable content length (plain and .br)', () => {
+  const { layout, font } = loadPrimaryWasm();
+
+  // Reviewer probe: layout declared 60,000 B over the real ~790 KB dist
+  // bytes must NOT pass on the declared number while real bytes validate.
+  const underDeclared = gateForFiles([
+    { path: 'game.js', bytes: 100 },
+    { path: 'game.json', bytes: 50 },
+    { path: LAYOUT_PATH, bytes: 60000, bytesContent: layout },
+    { path: FONT_PATH, bytes: font.length, bytesContent: font },
+    { path: 'audit-wasm/game.js', bytes: 133 },
+  ], { requireAuditWasm: true });
+  assert.equal(underDeclared.pass, false);
+  assert.ok(underDeclared.failures.some((f) => f.code === 'AUDIT_WASM_DECLARED_SIZE_MISMATCH' && f.name === 'layout'));
+
+  // Over-declared plain twin fails the same way (floor checks read the
+  // declared number; content validation must not legitimize it).
+  const overDeclared = gateForFiles([
+    { path: 'game.js', bytes: 100 },
+    { path: 'game.json', bytes: 50 },
+    { path: LAYOUT_PATH, bytes: layout.length, bytesContent: layout },
+    { path: FONT_PATH, bytes: font.length + 10000, bytesContent: font },
+    { path: 'audit-wasm/game.js', bytes: 133 },
+  ], { requireAuditWasm: true });
+  assert.equal(overDeclared.pass, false);
+  assert.ok(overDeclared.failures.some((f) => f.code === 'AUDIT_WASM_DECLARED_SIZE_MISMATCH' && f.name === 'font'));
+
+  // .br twin with a lying declared size fails before content validation.
+  const layoutBr = brotliCompressSync(layout);
+  const brUnderDeclared = gateForFiles([
+    ...goodPlainFiles(layout, font),
+    { path: AUDIT_WASM_BR_PACKAGE_PATHS.layout, bytes: 100, bytesContent: layoutBr },
+  ], { requireAuditWasm: true });
+  assert.equal(brUnderDeclared.pass, false);
+  assert.ok(brUnderDeclared.failures.some((f) => f.code === 'AUDIT_WASM_BR_DECLARED_SIZE_MISMATCH'));
+
+  // Exact declared==readable stays green, and the verdict records both.
+  const exact = gateForFiles(goodPlainFiles(layout, font), { requireAuditWasm: true });
+  assert.equal(exact.pass, true, JSON.stringify(exact.failures));
+  const layoutCheck = exact.auditWasmPlacement.checks.find((c) => c.logicalName === 'layout');
+  assert.equal(layoutCheck.finalForm.declaredBytes, layout.length);
+  assert.equal(layoutCheck.finalForm.readableBytes, layout.length);
+});
+
+test('M92-R2 stray audit .wasm.br anywhere outside the canonical twin path fails closed', () => {
+  const { layout, font } = loadPrimaryWasm();
+  const layoutBr = brotliCompressSync(layout);
+
+  // Stray in a game subpackage (not main, not audit-wasm).
+  const inGameSub = gateForFiles([
+    ...goodPlainFiles(layout, font),
+    { path: 'games/audit-smoke/audit_layout_kernel.wasm.br', bytes: layoutBr.length, bytesContent: layoutBr },
+  ], { requireAuditWasm: true });
+  assert.equal(inGameSub.pass, false);
+  assert.ok(inGameSub.failures.some((f) => f.code === 'AUDIT_WASM_BR_STRAY_PATH'));
+
+  // Stray even when unreadable (pure {path, bytes}): rejection is by path,
+  // so no bytes are needed to fail closed -- but the plain twins keep the
+  // sizing-only verdict, so the stray is the sole failure.
+  const unreadableStray = gateForFiles([
+    { path: 'game.js', bytes: 100 },
+    { path: 'game.json', bytes: 50 },
+    { path: LAYOUT_PATH, bytes: layout.length },
+    { path: FONT_PATH, bytes: font.length },
+    { path: 'audit_font_shaper.wasm.br', bytes: layoutBr.length },
+    { path: 'audit-wasm/game.js', bytes: 133 },
+  ], { requireAuditWasm: true });
+  assert.equal(unreadableStray.pass, false);
+  assert.ok(unreadableStray.failures.some((f) => f.code === 'AUDIT_WASM_BR_STRAY_PATH' && f.file === 'audit_font_shaper.wasm.br'));
+  assert.equal(unreadableStray.failures.filter((f) => f.code.startsWith('AUDIT_WASM')).length, 1);
+
+  // A non-audit probe .wasm.br (e.g. kernel.wasm.br) is untouched by this
+  // rule: with valid plain twins the package still passes.
+  const probeBr = gateForFiles([
+    ...goodPlainFiles(layout, font),
+    { path: 'kernel.wasm.br', bytes: layoutBr.length, bytesContent: layoutBr },
+  ], { requireAuditWasm: true });
+  assert.equal(probeBr.pass, true, JSON.stringify(probeBr.failures));
+  assert.equal(probeBr.auditWasmPlacement.strayWasmBrFiles.length, 0);
 });
 
 test('M92 runPackageGate forwards final-form options without relaxing limits', () => {
